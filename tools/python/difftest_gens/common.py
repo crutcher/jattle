@@ -869,7 +869,9 @@ def swap(tree, old, new):
 
 # Annotation macros on a definition, and hints alone in a body (#2077): lowering drops them.
 DEF_ANNOTATION_MACROS = ["(macrocall (macro_name inline) ?d)", "(macrocall (macro_name noinline) ?d)",
-                         "(macrocall (. Base (macro_name propagate_inbounds)) ?d)"]
+                         "(macrocall (. Base (macro_name propagate_inbounds)) ?d)",
+                         # `@boundscheck blk`, whose block always runs (#2077, the maintainer's answer B).
+                         "(macrocall (macro_name boundscheck) ?d)"]
 BODY_HINTS = ["(macrocall (macro_name inline))", "(macrocall (macro_name noinline))",
               "(macrocall (. Base (macro_name _propagate_inbounds_meta)))"]
 
@@ -1061,9 +1063,13 @@ def gen_def_run_program(c):
         (#2076): lowering drops both. One draw decides both, a quarter each, so that the empty stream's
         program stays short."""
         k = c.draw(15)
+        documentable = True
         if k >> 2 == 3:
-            tree = T(pick(c, DEF_ANNOTATION_MACROS)).fill(d=tree)
-        if k & 3 == 3:
+            macro = pick(c, DEF_ANNOTATION_MACROS)
+            tree = T(macro).fill(d=tree)
+            # `@boundscheck` expands to an `if` around the definition, which Julia's `Docs` can't document.
+            documentable = "boundscheck" not in macro
+        if k & 3 == 3 and documentable:
             tree = T("(doc (string ?s) ?d)").fill(s=atom(pick(c, DOC_TEXTS)), d=tree)
         return tree
 

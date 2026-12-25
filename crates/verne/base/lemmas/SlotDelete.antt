@@ -1,0 +1,653 @@
+-- `Dict`'s slot table, part 4 (#2160): `delete_at`, `delete`, `pop` and `sizehint` keep the table
+-- well-formed, and what each leaves held. Laws about specs/SlotTable.antt; parts 1 to 3 are SlotMap.antt,
+-- SlotRehash.antt and SlotInsert.antt.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, set, length-set, get_or-set_same, get_or-set-ne
+from native.Nat use mod-lt, mod_self, mod-eq_of_lt, mul_assoc, pow-succ'
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+use Rattle.base.specs.SlotTable as st
+from Rattle.base.specs.Lemmas.SlotMap use pos, dist, pos-dist, nxt-pos, nfull, placed, home, Wf, find-sound
+from Rattle.base.specs.Lemmas.SlotRehash use pos-range, at-set-same, at-set-ne, eq-or-ne, holds, hashindex-range, nfull-le,
+  rehash-holds, rehash-wf
+
+-- ## Slots round the table
+
+pub nxt-prv : (sz x : ℕ) → 1 ≤ x → x ≤ sz → st.nxt sz (st.prv sz x) ≡ x
+nxt-prv sz x lo hi = grind (mod_self sz, mod-eq_of_lt {n = x - 1} {m = sz})
+
+pub prv-range : (sz x : ℕ) → 1 ≤ x → x ≤ sz → (1 ≤ st.prv sz x) × (st.prv sz x ≤ sz)
+prv-range sz x lo hi = (grind, grind)
+
+pub nxt-range : (sz x : ℕ) → 0 < sz → (1 ≤ st.nxt sz x) × (st.nxt sz x ≤ sz)
+nxt-range sz x nz = (grind, grind (mod-lt x nz))
+
+pub nxt-ne : (sz x : ℕ) → 2 ≤ sz → 1 ≤ x → x ≤ sz → st.nxt sz x ≢ x
+nxt-ne sz x two lo hi = grind (mod_self sz, mod-eq_of_lt {n = x} {m = sz})
+
+pub nfull-same : (a b : List ℕ) → length a ≡ length b
+  → ((y : ℕ) → st.filled (get_or a y 0) ≡ st.filled (get_or b y 0)) → nfull a ≡ nfull b
+unfolding nfull
+nfull-same [] [] le same = refl
+nfull-same [] (y ∷ b) le same = absurd (omega)
+nfull-same (x ∷ a) [] le same = absurd (omega)
+nfull-same (x ∷ a) (y ∷ b) le same =
+  let r = nfull-same a b (omega (le)) (λ n. same (suc n)) in
+  let s0 : st.filled x ≡ st.filled y = same 0 in
+  grind (r, s0)
+
+-- Counting: two lists that agree on which slots are full, but at one that the first has full.
+pub nfull-drop : (a b : List ℕ) (i : ℕ) → length a ≡ length b
+  → ((y : ℕ) → y ≢ i → st.filled (get_or a y 0) ≡ st.filled (get_or b y 0))
+  → st.filled (get_or a i 0) ≡ true → st.filled (get_or b i 0) ≡ false → nfull a ≡ suc (nfull b)
+unfolding nfull
+nfull-drop [] b i le same fa fb = absurd (cc only fa)
+nfull-drop (x ∷ a) [] i le same fa fb = absurd (omega)
+nfull-drop (x ∷ a) (y ∷ b) zero le same fa fb =
+  let r = nfull-same a b (omega (le)) (λ n. same (suc n) (λ q. absurd (omega (q)))) in
+  grind (fa, fb, r)
+nfull-drop (x ∷ a) (y ∷ b) (suc i) le same fa fb =
+  let r = nfull-drop a b i (omega (le)) (λ n. λ ne. same (suc n) (λ q. ne (omega (q)))) fa fb in
+  let s0 : st.filled x ≡ st.filled y = same 0 (λ q. absurd (omega (q))) in
+  grind (r, s0)
+
+-- ## clear_back
+
+-- Slot `x` emptied: 0 now, not before.
+abbrev pub zeroed : List ℕ → List ℕ → ℕ → Type 0
+zeroed ss0 ss x = (st.at ss x ≡ 0) × (st.at ss0 x ≢ 0)
+
+-- `clear_back`'s work so far on `ss0`, which empties slot `j0` and the tombstones before it: each slot kept
+-- or emptied (and then a tombstone or `j0`), and the slot after an emptied one other than `j0` emptied too.
+pub record Cleared (ss0 : List ℕ) (sz j0 : ℕ) (ss : List ℕ) : Type 0 where
+  pub len : length ss ≡ sz
+  pub ch : (x : ℕ) → 1 ≤ x → (st.at ss x ≡ st.at ss0 x) ⊎ (zeroed ss0 ss x × ((st.at ss0 x ≡ st.deleted) ⊎ (x ≡ j0)))
+  pub cl : (x : ℕ) → 1 ≤ x → x ≤ sz → zeroed ss0 ss x → x ≢ j0 → zeroed ss0 ss (st.nxt sz x)
+
+pub cleared-start : (ss0 : List ℕ) (sz j0 : ℕ) → length ss0 ≡ sz → Cleared ss0 sz j0 ss0
+cleared-start ss0 sz j0 le = record {
+  len = le;
+  ch = λ x. λ lo. inl refl;
+  cl = λ x. λ lo. λ hi. λ z. λ ne. absurd (z.1 z.0) }
+
+-- One slot emptied.
+pub zero-step : (ss0 ss : List ℕ) (sz j0 jj : ℕ) → 1 ≤ j0 → j0 ≤ sz → Cleared ss0 sz j0 ss → 1 ≤ jj → jj ≤ sz
+  → st.at ss jj ≡ st.at ss0 jj → st.at ss0 jj ≢ 0 → (st.at ss0 jj ≡ st.deleted) ⊎ (jj ≡ j0)
+  → (jj ≢ j0 → zeroed ss0 ss (st.nxt sz jj)) → (jj ≢ j0 → st.at ss j0 ≡ 0)
+  → Cleared ss0 sz j0 (set ss (jj - 1) 0) × (st.at (set ss (jj - 1) 0) j0 ≡ 0)
+zero-step ss0 ss sz j0 jj jlo jhi c lo hi same nz tag nx z0 =
+  let nzs : 0 < sz = omega in
+  let S : st.at (set ss (jj - 1) 0) jj ≡ 0 = at-set-same ss jj 0 lo (omega (hi, c.len)) in
+  ( record {
+      len = length-set ss (jj - 1) 0 ∙ c.len;
+      ch = λ x. λ xl. elim (eq-or-ne x jj) [
+        | inl q ↦ inr ((rw q S, rw q nz), rw q tag)
+        | inr q ↦
+            let u : st.at (set ss (jj - 1) 0) x ≡ st.at ss x = at-set-ne ss jj x 0 lo xl q in
+            elim (c.ch x xl) [
+              | inl a ↦ inl (u ∙ a)
+              | inr a ↦ inr ((u ∙ a.0.0, a.0.1), a.1) ] ];
+      cl = λ x. λ xl. λ xh. λ z. λ ne. elim (eq-or-ne x jj) [
+        | inl q ↦
+            let jne : jj ≢ j0 = λ r. ne (q ∙ r) in
+            let two : 2 ≤ sz = elim (eq-or-ne sz 1) [ | inl r ↦ absurd (jne (omega (r, lo, hi, jlo, jhi))) | inr r ↦ grind (r, nzs) ] in
+            let nn = nxt-ne sz jj two lo hi in
+            let nr = nxt-range sz jj nzs in
+            let zz = nx jne in
+            rw q (rw (at-set-ne ss jj (st.nxt sz jj) 0 lo nr.0 nn) zz.0, zz.1)
+        | inr q ↦
+            let u : st.at (set ss (jj - 1) 0) x ≡ st.at ss x = at-set-ne ss jj x 0 lo xl q in
+            let zz = c.cl x xl xh (sym u ∙ z.0, z.1) ne in
+            let nr = nxt-range sz x nzs in
+            elim (eq-or-ne (st.nxt sz x) jj) [
+              | inl r ↦ (rw r S, rw r nz)
+              | inr r ↦ (rw (at-set-ne ss jj (st.nxt sz x) 0 lo nr.0 r) zz.0, zz.1) ] ] },
+    elim (eq-or-ne jj j0) [
+      | inl q ↦ rw (← q) S
+      | inr q ↦ rw (at-set-ne ss jj j0 0 lo jlo (λ r. q (sym r))) (z0 q) ] )
+
+pub cb-branch : (ss0 ss1 : List ℕ) (sz j0 jj c k : ℕ) → 1 ≤ jj → jj ≤ sz → st.at ss0 jj ≢ 0 → st.at ss1 jj ≡ 0
+  → Cleared ss0 sz j0 ss1 → st.at ss1 j0 ≡ 0
+  → (st.at ss1 (st.prv sz jj) ≡ st.at ss0 (st.prv sz jj) → st.at ss0 (st.prv sz jj) ≢ 0
+      → (st.at ss0 (st.prv sz jj) ≡ st.deleted) ⊎ (st.prv sz jj ≡ j0)
+      → (st.prv sz jj ≢ j0 → zeroed ss0 ss1 (st.nxt sz (st.prv sz jj))) → (st.prv sz jj ≢ j0 → st.at ss1 j0 ≡ 0)
+      → (1 ≤ k) ⊎ (st.prv sz jj ≢ j0)
+      → Cleared ss0 sz j0 (st.clear_back ss1 sz (st.prv sz jj) (c + 1) k).0 × (st.at (st.clear_back ss1 sz (st.prv sz jj) (c + 1) k).0 j0 ≡ 0))
+  → (b : Bool) → eqb (st.at ss1 (st.prv sz jj)) st.deleted ≡ b
+  → Cleared ss0 sz j0 (cond b (st.clear_back ss1 sz (st.prv sz jj) (c + 1) k) (ss1, c + 1)).0
+    × (st.at (cond b (st.clear_back ss1 sz (st.prv sz jj) (c + 1) k) (ss1, c + 1)).0 j0 ≡ 0)
+cb-branch ss0 ss1 sz j0 jj c k lo hi nz s1 cl z0 ih true e =
+  let pr = prv-range sz jj lo hi in
+  let eqdel : st.at ss1 (st.prv sz jj) ≡ st.deleted = grind (e) in
+  let same' : st.at ss1 (st.prv sz jj) ≡ st.at ss0 (st.prv sz jj) =
+    elim (cl.ch (st.prv sz jj) pr.0) [ | inl a ↦ a | inr a ↦ absurd (grind (a.0.0, eqdel)) ] in
+  let nz' : st.at ss0 (st.prv sz jj) ≢ 0 = λ q. grind (same', eqdel, q) in
+  let jne : st.prv sz jj ≢ j0 = λ q. grind (z0, eqdel, q) in
+  ih same' nz' (inl (sym same' ∙ eqdel)) (λ u. rw (nxt-prv sz jj lo hi) (s1, nz)) (λ u. z0) (inr jne)
+cb-branch ss0 ss1 sz j0 jj c k lo hi nz s1 cl z0 ih false e = (cl, z0)
+
+-- `clear_back` from slot `jj` with `k` steps: `Cleared`, with `j0` emptied, when it starts at `j0` with a step
+-- to take, or past it.
+pub clear-back-inv : (ss0 : List ℕ) (sz j0 k : ℕ) (ss : List ℕ) (jj c : ℕ) → 1 ≤ j0 → j0 ≤ sz → Cleared ss0 sz j0 ss
+  → 1 ≤ jj → jj ≤ sz → st.at ss jj ≡ st.at ss0 jj → st.at ss0 jj ≢ 0 → (st.at ss0 jj ≡ st.deleted) ⊎ (jj ≡ j0)
+  → (jj ≢ j0 → zeroed ss0 ss (st.nxt sz jj)) → (jj ≢ j0 → st.at ss j0 ≡ 0) → (1 ≤ k) ⊎ (jj ≢ j0)
+  → Cleared ss0 sz j0 (st.clear_back ss sz jj c k).0 × (st.at (st.clear_back ss sz jj c k).0 j0 ≡ 0)
+clear-back-inv ss0 sz j0 zero ss jj c jlo jhi cl lo hi same nz tag nx z0 hk =
+  elim hk [ | inl a ↦ absurd (omega (a)) | inr a ↦ (cl, z0 a) ]
+clear-back-inv ss0 sz j0 (suc k) ss jj c jlo jhi cl lo hi same nz tag nx z0 hk =
+  let zs = zero-step ss0 ss sz j0 jj jlo jhi cl lo hi same nz tag nx z0 in
+  cb-branch ss0 (set ss (jj - 1) 0) sz j0 jj c k lo hi nz (at-set-same ss jj 0 lo (omega (hi, cl.len))) zs.0 zs.1
+    (λ a. λ b. λ d. λ f. λ g. λ h. clear-back-inv ss0 sz j0 k (set ss (jj - 1) 0) (st.prv sz jj) (c + 1) jlo jhi zs.0
+      (prv-range sz jj lo hi).0 (prv-range sz jj lo hi).1 a b d f g h)
+    (eqb (st.at (set ss (jj - 1) 0) (st.prv sz jj)) st.deleted) refl
+
+-- A probe's way to a slot still full can't run into what `clear_back` emptied: the emptied run ends at
+-- `j0`, and the slot after `j0` was empty already.
+pub run-blocked : (ss0 ss : List ℕ) (sz j0 H D n i : ℕ) → 0 < sz → Cleared ss0 sz j0 ss → st.at ss j0 ≡ 0
+  → st.at ss0 (st.nxt sz j0) ≡ 0 → ((i' : ℕ) → i' < D → st.at ss0 (pos sz H i') ≢ 0)
+  → st.at ss (pos sz H D) ≢ 0 → st.at ss0 (pos sz H D) ≢ 0 → i + n ≡ D → zeroed ss0 ss (pos sz H i) → ⊥
+run-blocked ss0 ss sz j0 H D zero i nz cl z0 nx path xs xs0 e z =
+  let q : i ≡ D = omega (e) in
+  xs (rw (← q) z.0)
+run-blocked ss0 ss sz j0 H D (suc n) i nz cl z0 nx path xs xs0 e z =
+  let pr = pos-range sz H i nz in
+  let np : st.nxt sz (pos sz H i) ≡ pos sz H (suc i) = nxt-pos sz H i nz in
+  elim (eq-or-ne (pos sz H i) j0) [
+    | inl q ↦
+        let e0 : st.at ss0 (pos sz H (suc i)) ≡ 0 = rw (← np, q) nx in
+        elim (eq-or-ne (suc i) D) [
+          | inl r ↦ xs0 (rw (← r) e0)
+          | inr r ↦ path (suc i) (omega (e, r)) e0 ]
+    | inr q ↦
+        let z' : zeroed ss0 ss (pos sz H (suc i)) = rw (← np) (cl.cl (pos sz H i) pr.0 pr.1 z q) in
+        run-blocked ss0 ss sz j0 H D n (suc i) nz cl z0 nx path xs xs0 (omega (e)) z' ]
+
+-- ## Dropping a full slot
+
+pub same-full-at : (ss ss' : List ℕ) (x : ℕ) → (st.filled (st.at ss' x) ≡ true → st.at ss' x ≡ st.at ss x)
+  → (st.filled (st.at ss x) ≡ true → st.at ss' x ≡ st.at ss x)
+  → (c : Bool) → st.filled (st.at ss x) ≡ c → (d : Bool) → st.filled (st.at ss' x) ≡ d
+  → st.filled (st.at ss x) ≡ st.filled (st.at ss' x)
+same-full-at ss ss' x kp fk true e d f = rw (fk e) refl
+same-full-at ss ss' x kp fk false e true f = absurd (cc only (e, rw (kp f) at f))
+same-full-at ss ss' x kp fk false e false f = e ∙ sym f
+
+-- Slot `j`, full, no longer full, and every other slot's being full kept, with no probe's way to a full slot
+-- run into an empty one: the table stays well-formed with `count` one less.
+pub drop-wf : (hs : ℕ → ℕ) (t : st.Tab) (j : ℕ) (ss' : List ℕ) (nd ag : ℕ) → Wf hs t → 1 ≤ j → j ≤ length (st.Tab.slots t)
+  → st.filled (st.at (st.Tab.slots t) j) ≡ true → length ss' ≡ length (st.Tab.slots t)
+  → ((x : ℕ) → 1 ≤ x → st.filled (st.at ss' x) ≡ true → st.at ss' x ≡ st.at (st.Tab.slots t) x)
+  → st.filled (st.at ss' j) ≡ false
+  → ((x : ℕ) → 1 ≤ x → x ≢ j → st.filled (st.at (st.Tab.slots t) x) ≡ true → st.at ss' x ≡ st.at (st.Tab.slots t) x)
+  → ((x : ℕ) → 1 ≤ x → x ≤ length (st.Tab.slots t) → st.filled (st.at ss' x) ≡ true
+      → (i : ℕ) → i < dist (length (st.Tab.slots t)) (home hs (st.Tab.slots t) (st.Tab.ents t) x) x
+      → st.at ss' (pos (length (st.Tab.slots t)) (home hs (st.Tab.slots t) (st.Tab.ents t) x) i) ≢ 0)
+  → Wf hs (record t { slots = ss'; ndel = nd; count = st.Tab.count t - 1; age = ag })
+drop-wf hs t j ss' nd ag w lo hi jf L kept jg fk paths =
+  let sameat : (x : ℕ) → 1 ≤ x → x ≢ j → st.filled (st.at (st.Tab.slots t) x) ≡ st.filled (st.at ss' x) =
+    λ x. λ xl. λ ne. same-full-at (st.Tab.slots t) ss' x (kept x xl) (fk x xl ne)
+      (st.filled (st.at (st.Tab.slots t) x)) refl (st.filled (st.at ss' x)) refl in
+  let same : (y : ℕ) → y ≢ j - 1 → st.filled (get_or (st.Tab.slots t) y 0) ≡ st.filled (get_or ss' y 0) =
+    λ y. λ ne.
+      let q : y + 1 - 1 ≡ y = omega in
+      rw (← q) (sameat (y + 1) (omega) (λ r. ne (omega (r)))) in
+  let nd' = nfull-drop (st.Tab.slots t) ss' (j - 1) (sym L) same jf jg in
+  record {
+    ents_len = w.ents_len ∙ sym L;
+    size_ok = rw L w.size_ok;
+    count_is = omega (w.count_is, nd');
+    floor_in = (w.floor_in.0, omega (w.floor_in.1, L));
+    floor_ok = λ x. λ xl. λ xh.
+      let ne : x ≢ j = λ r. cc only (jf, w.floor_ok j lo (subst (λ y. y < st.Tab.idxfloor t) r xh)) in
+      sym (sameat x xl ne) ∙ w.floor_ok x xl xh;
+    placed_all = λ x. λ xl. λ xh. λ f.
+      let kp = kept x xl f in
+      let fo : st.filled (st.at (st.Tab.slots t) x) ≡ true = rw kp at f in
+      let o = w.placed_all x xl (omega (xh, L)) fo in
+      let c0 : st.at ss' x ≡ st.shorthash7 (hs (st.at (st.Tab.ents t) x)) = kp ∙ o.0 in
+      let c1 : dist (length ss') (st.hashindex (hs (st.at (st.Tab.ents t) x)) (length ss')) x ≤ st.Tab.maxprobe t = rw L o.1 in
+      let c2 : (i : ℕ) → i < dist (length ss') (st.hashindex (hs (st.at (st.Tab.ents t) x)) (length ss')) x
+          → st.at ss' (pos (length ss') (st.hashindex (hs (st.at (st.Tab.ents t) x)) (length ss')) i) ≢ 0 =
+        rw L (paths x xl (omega (xh, L)) f) in
+      (c0, c1, c2) }
+
+-- What `delete_at` does to the slots, which `drop-wf` and `drop-holds` need.
+pub record Drop (hs : ℕ → ℕ) (t : st.Tab) (j : ℕ) (ss' : List ℕ) : Type 0 where
+  pub len : length ss' ≡ length (st.Tab.slots t)
+  pub kept : (x : ℕ) → 1 ≤ x → st.filled (st.at ss' x) ≡ true → st.at ss' x ≡ st.at (st.Tab.slots t) x
+  pub gone : st.filled (st.at ss' j) ≡ false
+  pub fk : (x : ℕ) → 1 ≤ x → x ≢ j → st.filled (st.at (st.Tab.slots t) x) ≡ true → st.at ss' x ≡ st.at (st.Tab.slots t) x
+  pub paths : (x : ℕ) → 1 ≤ x → x ≤ length (st.Tab.slots t) → st.filled (st.at ss' x) ≡ true
+    → (i : ℕ) → i < dist (length (st.Tab.slots t)) (home hs (st.Tab.slots t) (st.Tab.ents t) x) x
+    → st.at ss' (pos (length (st.Tab.slots t)) (home hs (st.Tab.slots t) (st.Tab.ents t) x) i) ≢ 0
+
+-- Entry `x` in a full slot other than `j`.
+abbrev pub holds_but : st.Tab → ℕ → ℕ → Type 0
+holds_but t j x = (q : ℕ) × (q ≢ j) × (1 ≤ q) × (q ≤ length (st.Tab.slots t)) × (st.filled (st.at (st.Tab.slots t) q) ≡ true)
+  × (st.at (st.Tab.ents t) q ≡ x)
+
+pub drop-holds : (hs : ℕ → ℕ) (t : st.Tab) (j : ℕ) (ss' : List ℕ) (nd ag : ℕ) → Drop hs t j ss'
+  → ((x : ℕ) → holds (record t { slots = ss'; ndel = nd; count = st.Tab.count t - 1; age = ag }) x → holds_but t j x)
+    × ((x : ℕ) → holds_but t j x → holds (record t { slots = ss'; ndel = nd; count = st.Tab.count t - 1; age = ag }) x)
+drop-holds hs t j ss' nd ag d =
+  ( λ x. λ h.
+      let ne : h.0 ≢ j = λ q. cc only (h.3, rw (← q) at d.gone) in
+      (h.0, ne, h.1, omega (h.2, d.len), rw (d.kept h.0 h.1 h.3) at h.3, h.4),
+    λ x. λ h. (h.0, h.2, omega (h.3, d.len), rw (d.fk h.0 h.2 h.1 h.4) h.4, h.5) )
+
+pub keep-nz : (ss : List ℕ) (p x b : ℕ) → 1 ≤ p → p ≤ length ss → b ≢ 0 → st.at ss x ≢ 0 → st.at (set ss (p - 1) b) x ≢ 0
+keep-nz ss p x b lo hi bz nz =
+  elim (eq-or-ne (x - 1) (p - 1)) [
+    | inl q ↦ rw (q, get_or-set_same ss (p - 1) b 0 (omega)) bz
+    | inr q ↦ rw (get_or-set-ne ss (p - 1) (x - 1) b 0 (λ r. q (sym r))) nz ]
+
+-- A tombstone in slot `j`.
+pub drop-tomb : (hs : ℕ → ℕ) (t : st.Tab) (j : ℕ) → Wf hs t → 1 ≤ j → j ≤ length (st.Tab.slots t)
+  → Drop hs t j (set (st.Tab.slots t) (j - 1) st.deleted)
+drop-tomb hs t j w lo hi =
+  let S : st.at (set (st.Tab.slots t) (j - 1) st.deleted) j ≡ st.deleted = at-set-same (st.Tab.slots t) j st.deleted lo hi in
+  let kept : (x : ℕ) → 1 ≤ x → st.filled (st.at (set (st.Tab.slots t) (j - 1) st.deleted) x) ≡ true
+      → st.at (set (st.Tab.slots t) (j - 1) st.deleted) x ≡ st.at (st.Tab.slots t) x =
+    λ x. λ xl. λ f. elim (eq-or-ne x j) [
+      | inl q ↦ absurd (grind (rw q at f, S))
+      | inr q ↦ at-set-ne (st.Tab.slots t) j x st.deleted lo xl q ] in
+  record {
+    len = length-set (st.Tab.slots t) (j - 1) st.deleted;
+    kept = kept;
+    gone = rw S refl;
+    fk = λ x. λ xl. λ ne. λ f. at-set-ne (st.Tab.slots t) j x st.deleted lo xl ne;
+    paths = λ x. λ xl. λ xh. λ f. λ i. λ lt.
+      let xf : st.filled (st.at (st.Tab.slots t) x) ≡ true = rw (kept x xl f) at f in
+      keep-nz (st.Tab.slots t) j _ st.deleted lo hi (λ q. grind (q)) ((w.placed_all x xl xh xf).2 i lt) }
+
+-- `clear_back`'s slots, when the slot after `j` is empty.
+pub drop-clear : (hs : ℕ → ℕ) (t : st.Tab) (j : ℕ) → Wf hs t → 1 ≤ j → j ≤ length (st.Tab.slots t)
+  → st.filled (st.at (st.Tab.slots t) j) ≡ true → st.at (st.Tab.slots t) (st.nxt (length (st.Tab.slots t)) j) ≡ 0
+  → Drop hs t j (st.clear_back (st.Tab.slots t) (length (st.Tab.slots t)) j 0 (length (st.Tab.slots t))).0
+drop-clear hs t j w lo hi jf nx =
+  let nz : 0 < length (st.Tab.slots t) = omega in
+  let jnz : st.at (st.Tab.slots t) j ≢ 0 = λ q. grind (jf, q) in
+  let cb = clear-back-inv (st.Tab.slots t) (length (st.Tab.slots t)) j (length (st.Tab.slots t)) (st.Tab.slots t) j 0 lo hi
+    (cleared-start (st.Tab.slots t) (length (st.Tab.slots t)) j refl) lo hi refl jnz (inr refl)
+    (λ ne. absurd (ne refl)) (λ ne. absurd (ne refl)) (inl (omega)) in
+  let kept : (x : ℕ) → 1 ≤ x
+      → st.filled (st.at (st.clear_back (st.Tab.slots t) (length (st.Tab.slots t)) j 0 (length (st.Tab.slots t))).0 x) ≡ true
+      → st.at (st.clear_back (st.Tab.slots t) (length (st.Tab.slots t)) j 0 (length (st.Tab.slots t))).0 x ≡ st.at (st.Tab.slots t) x =
+    λ x. λ xl. λ f. elim (cb.0.ch x xl) [ | inl a ↦ a | inr a ↦ absurd (grind (f, a.0.0)) ] in
+  record {
+    len = cb.0.len;
+    kept = kept;
+    gone = rw (cb.1) refl;
+    fk = λ x. λ xl. λ ne. λ f. elim (cb.0.ch x xl) [
+      | inl a ↦ a
+      | inr a ↦ elim a.1 [ | inl d ↦ absurd (grind (f, d)) | inr d ↦ absurd (ne d) ] ];
+    paths = λ x. λ xl. λ xh. λ f. λ i. λ lt.
+      let xf : st.filled (st.at (st.Tab.slots t) x) ≡ true = rw (kept x xl f) at f in
+      let o = w.placed_all x xl xh xf in
+      let hr = hashindex-range (hs (st.at (st.Tab.ents t) x)) (length (st.Tab.slots t)) nz in
+      let back : pos (length (st.Tab.slots t)) (home hs (st.Tab.slots t) (st.Tab.ents t) x)
+          (dist (length (st.Tab.slots t)) (home hs (st.Tab.slots t) (st.Tab.ents t) x) x) ≡ x =
+        pos-dist (length (st.Tab.slots t)) (home hs (st.Tab.slots t) (st.Tab.ents t) x) x hr.0 hr.1 xl xh in
+      let pr = pos-range (length (st.Tab.slots t)) (home hs (st.Tab.slots t) (st.Tab.ents t) x) i nz in
+      elim (cb.0.ch (pos (length (st.Tab.slots t)) (home hs (st.Tab.slots t) (st.Tab.ents t) x) i) pr.0) [
+        | inl a ↦ rw a (o.2 i lt)
+        | inr a ↦ absurd (run-blocked (st.Tab.slots t)
+            (st.clear_back (st.Tab.slots t) (length (st.Tab.slots t)) j 0 (length (st.Tab.slots t))).0
+            (length (st.Tab.slots t)) j (home hs (st.Tab.slots t) (st.Tab.ents t) x)
+            (dist (length (st.Tab.slots t)) (home hs (st.Tab.slots t) (st.Tab.ents t) x) x)
+            (dist (length (st.Tab.slots t)) (home hs (st.Tab.slots t) (st.Tab.ents t) x) x - i) i nz cb.0 cb.1 nx o.2
+            (rw back (λ q. grind (f, q))) (rw back (λ q. grind (xf, q))) (omega (lt)) a.0) ] }
+
+-- ## delete_at and delete
+
+pub delete-at-at : (hs : ℕ → ℕ) (t : st.Tab) (j : ℕ) → Wf hs t → 1 ≤ j → j ≤ length (st.Tab.slots t)
+  → st.filled (st.at (st.Tab.slots t) j) ≡ true
+  → (b : Bool) → eqb (st.at (st.Tab.slots t) (st.nxt (length (st.Tab.slots t)) j)) 0 ≡ b
+  → Wf hs (cond b
+        (record t {
+          slots = (st.clear_back (st.Tab.slots t) (length (st.Tab.slots t)) j 0 (length (st.Tab.slots t))).0;
+          ndel = st.succ_w (st.Tab.ndel t) - (st.clear_back (st.Tab.slots t) (length (st.Tab.slots t)) j 0 (length (st.Tab.slots t))).1;
+          count = st.Tab.count t - 1;
+          age = st.inc (st.Tab.age t) })
+        (record t { slots = set (st.Tab.slots t) (j - 1) st.deleted; ndel = st.succ_w (st.Tab.ndel t); count = st.Tab.count t - 1;
+          age = st.inc (st.Tab.age t) }))
+    × ((x : ℕ) → holds (cond b
+        (record t {
+          slots = (st.clear_back (st.Tab.slots t) (length (st.Tab.slots t)) j 0 (length (st.Tab.slots t))).0;
+          ndel = st.succ_w (st.Tab.ndel t) - (st.clear_back (st.Tab.slots t) (length (st.Tab.slots t)) j 0 (length (st.Tab.slots t))).1;
+          count = st.Tab.count t - 1;
+          age = st.inc (st.Tab.age t) })
+        (record t { slots = set (st.Tab.slots t) (j - 1) st.deleted; ndel = st.succ_w (st.Tab.ndel t); count = st.Tab.count t - 1;
+          age = st.inc (st.Tab.age t) })) x → holds_but t j x)
+    × ((x : ℕ) → holds_but t j x → holds (cond b
+        (record t {
+          slots = (st.clear_back (st.Tab.slots t) (length (st.Tab.slots t)) j 0 (length (st.Tab.slots t))).0;
+          ndel = st.succ_w (st.Tab.ndel t) - (st.clear_back (st.Tab.slots t) (length (st.Tab.slots t)) j 0 (length (st.Tab.slots t))).1;
+          count = st.Tab.count t - 1;
+          age = st.inc (st.Tab.age t) })
+        (record t { slots = set (st.Tab.slots t) (j - 1) st.deleted; ndel = st.succ_w (st.Tab.ndel t); count = st.Tab.count t - 1;
+          age = st.inc (st.Tab.age t) })) x)
+delete-at-at hs t j w lo hi jf true e =
+  let d = drop-clear hs t j w lo hi jf (grind (e)) in
+  let nd = st.succ_w (st.Tab.ndel t) - (st.clear_back (st.Tab.slots t) (length (st.Tab.slots t)) j 0 (length (st.Tab.slots t))).1 in
+  let dh = drop-holds hs t j (st.clear_back (st.Tab.slots t) (length (st.Tab.slots t)) j 0 (length (st.Tab.slots t))).0 nd
+    (st.inc (st.Tab.age t)) d in
+  (drop-wf hs t j (st.clear_back (st.Tab.slots t) (length (st.Tab.slots t)) j 0 (length (st.Tab.slots t))).0 nd (st.inc (st.Tab.age t))
+    w lo hi jf d.len d.kept d.gone d.fk d.paths, dh.0, dh.1)
+delete-at-at hs t j w lo hi jf false e =
+  let d = drop-tomb hs t j w lo hi in
+  let dh = drop-holds hs t j (set (st.Tab.slots t) (j - 1) st.deleted) (st.succ_w (st.Tab.ndel t)) (st.inc (st.Tab.age t)) d in
+  (drop-wf hs t j (set (st.Tab.slots t) (j - 1) st.deleted) (st.succ_w (st.Tab.ndel t)) (st.inc (st.Tab.age t))
+    w lo hi jf d.len d.kept d.gone d.fk d.paths, dh.0, dh.1)
+
+-- `delete_at` of a full slot keeps the table well-formed, and holds exactly the entries of its other full
+-- slots.
+pub delete-at-law : (hs : ℕ → ℕ) (t : st.Tab) (j : ℕ) → Wf hs t → 1 ≤ j → j ≤ length (st.Tab.slots t)
+  → st.filled (st.at (st.Tab.slots t) j) ≡ true
+  → Wf hs (st.delete_at t j) × ((x : ℕ) → holds (st.delete_at t j) x → holds_but t j x)
+    × ((x : ℕ) → holds_but t j x → holds (st.delete_at t j) x)
+delete-at-law hs t j w lo hi jf =
+  delete-at-at hs t j w lo hi jf (eqb (st.at (st.Tab.slots t) (st.nxt (length (st.Tab.slots t)) j)) 0) refl
+
+pub cond-ents : (b : Bool) (A B : st.Tab) (x : List ℕ) → st.Tab.ents A ≡ x → st.Tab.ents B ≡ x → st.Tab.ents (cond b A B) ≡ x
+cond-ents true A B x a c = a
+cond-ents false A B x a c = c
+
+-- `delete_at` leaves the entries alone.
+pub delete-at-ents : (t : st.Tab) (j : ℕ) → st.Tab.ents (st.delete_at t j) ≡ st.Tab.ents t
+delete-at-ents t j = cond-ents _ _ _ (st.Tab.ents t) refl refl
+
+pub delete-wf-at : (hs : ℕ → ℕ) (m : ℕ → Bool) (t : st.Tab) (hk : ℕ) → Wf hs t
+  → (b : Bool) → eqb (st.find m t hk) 0 ≡ b
+  → Wf hs (cond b t (st.delete_at t (st.find m t hk))) × ((x : ℕ) → holds (cond b t (st.delete_at t (st.find m t hk))) x → holds t x)
+delete-wf-at hs m t hk w true e = (w, λ x. λ h. h)
+delete-wf-at hs m t hk w false e =
+  let fs = find-sound m t hk (grind (e)) in
+  let dl = delete-at-law hs t (st.find m t hk) w fs.0 fs.1 fs.2 in
+  (dl.0, λ x. λ h. let r = dl.1 x h in (r.0, r.2, r.3, r.4, r.5))
+
+-- `delete` keeps the table well-formed, and holds only entries it held.
+pub delete-law : (hs : ℕ → ℕ) (m : ℕ → Bool) (t : st.Tab) (hk : ℕ) → Wf hs t
+  → Wf hs (st.delete m t hk) × ((x : ℕ) → holds (st.delete m t hk) x → holds t x)
+delete-law hs m t hk w = delete-wf-at hs m t hk w (eqb (st.find m t hk) 0) refl
+
+-- At most one full slot's entry passes the test: the key is in the table once, if at all.
+abbrev pub once : (ℕ → Bool) → st.Tab → Type 0
+once m t = (q1 q2 : ℕ) → 1 ≤ q1 → q1 ≤ length (st.Tab.slots t) → 1 ≤ q2 → q2 ≤ length (st.Tab.slots t)
+  → st.filled (st.at (st.Tab.slots t) q1) ≡ true → st.filled (st.at (st.Tab.slots t) q2) ≡ true
+  → m (st.at (st.Tab.ents t) q1) ≡ true → m (st.at (st.Tab.ents t) q2) ≡ true → q1 ≡ q2
+
+pub delete-gone-at : (hs : ℕ → ℕ) (m : ℕ → Bool) (t : st.Tab) (hk : ℕ) → Wf hs t → once m t
+  → (b : Bool) → eqb (st.find m t hk) 0 ≡ b → st.find m (cond b t (st.delete_at t (st.find m t hk))) hk ≡ 0
+delete-gone-at hs m t hk w u true e = grind (e)
+delete-gone-at hs m t hk w u false e =
+  let fs = find-sound m t hk (grind (e)) in
+  let dl = delete-at-law hs t (st.find m t hk) w fs.0 fs.1 fs.2 in
+  elim (eq-or-ne (st.find m (st.delete_at t (st.find m t hk)) hk) 0) [
+    | inl a ↦ a
+    | inr ne ↦
+        let fs' = find-sound m (st.delete_at t (st.find m t hk)) hk ne in
+        let hb = dl.1 (st.at (st.Tab.ents t) (st.find m (st.delete_at t (st.find m t hk)) hk))
+          (st.find m (st.delete_at t (st.find m t hk)) hk, fs'.0, fs'.1, fs'.2,
+            ap (λ l. st.at l (st.find m (st.delete_at t (st.find m t hk)) hk)) (delete-at-ents t (st.find m t hk))) in
+        let mq0 : m (st.at (st.Tab.ents t) (st.find m (st.delete_at t (st.find m t hk)) hk)) ≡ true =
+          subst (λ l. m (st.at l (st.find m (st.delete_at t (st.find m t hk)) hk)) ≡ true) (delete-at-ents t (st.find m t hk)) fs'.3 in
+        let mq : m (st.at (st.Tab.ents t) hb.0) ≡ true = ap m hb.5 ∙ mq0 in
+        absurd (hb.1 (u hb.0 (st.find m t hk) hb.2 hb.3 fs.0 fs.1 hb.4 fs.2 mq fs.3)) ]
+
+-- With the key in the table once, `find` misses it after `delete`.
+pub delete-gone : (hs : ℕ → ℕ) (m : ℕ → Bool) (t : st.Tab) (hk : ℕ) → Wf hs t → once m t → st.find m (st.delete m t hk) hk ≡ 0
+delete-gone hs m t hk w u = delete-gone-at hs m t hk w u (eqb (st.find m t hk) 0) refl
+
+-- ## sizehint
+
+-- Doubling from `p` reaches past any `c` that is at most `x` and at most `p * 2 ^ k`.
+pub grow-min : (p x c k : ℕ) → 1 ≤ p → c ≤ x → c ≤ p * 2 ^ k → c ≤ st.grow p x k
+grow-min p x c zero lo cx h = grind (cx, h)
+grow-min p x c (suc k) lo cx h =
+  let h' : c ≤ p * 2 * 2 ^ k = rw (mul_assoc p 2 (2 ^ k), ← pow-succ' 2 k) h in
+  grind (h', grow-min (p * 2) x c k (omega) cx h')
+
+pub tablesz-min-at : (x c : ℕ) → c ≤ 2 ^ 60 → (c ≤ x) ⊎ (c ≤ 16) → (b : Bool) → ltb x 16 ≡ b
+  → c ≤ cond b 16 (st.grow 16 x 64)
+tablesz-min-at x c big h true e = elim h [ | inl a ↦ grind only (a, e) | inr a ↦ a ]
+tablesz-min-at x c big h false e =
+  let cx : c ≤ x = elim h [ | inl a ↦ a | inr a ↦ grind only (a, e) ] in
+  grow-min 16 x c 64 (omega) cx (omega)
+
+pub tablesz-min : (x c : ℕ) → c ≤ 2 ^ 60 → (c ≤ x) ⊎ (c ≤ 16) → c ≤ st.tablesz x
+tablesz-min x c big h = tablesz-min-at x c big h (ltb x 16) refl
+
+pub small-or : (c y : ℕ) → (16 ≤ c → c + 1 ≤ y) → (b : Bool) → ltb c 16 ≡ b → (c + 1 ≤ y) ⊎ (c + 1 ≤ 16)
+small-or c y f true e = inr (grind only (e))
+small-or c y f false e = inl (f (grind only (e)))
+
+-- With the count at most `maxv`, `sizehint`'s size has room for every entry.
+pub hint-room : (t : st.Tab) (n maxv : ℕ) → st.Tab.count t ≤ maxv → st.Tab.count t ≤ st.max_slots
+  → st.Tab.count t < st.tablesz (st.hint_size t n maxv)
+hint-room t n maxv cm cs =
+  let y = (3 * cond (ltb maxv (cond (ltb n (st.Tab.count t)) (st.Tab.count t) n)) maxv (cond (ltb n (st.Tab.count t)) (st.Tab.count t) n) + 1) / 2 in
+  let c1 : st.Tab.count t + 1 ≤ st.tablesz y =
+    tablesz-min y (st.Tab.count t + 1) (omega (cs))
+      (small-or (st.Tab.count t) y (λ a. grind (a, cm)) (ltb (st.Tab.count t) 16) refl) in
+  let c2 : st.Tab.count t + 1 ≤ st.tablesz (st.tablesz y) = tablesz-min (st.tablesz y) (st.Tab.count t + 1) (omega (cs)) (inl c1) in
+  omega only (c2)
+
+pub some-inj : (a b : st.Tab) → some a ≡ some b → a ≡ b
+some-inj a b h = ap (λ o. elim o [ | some x ↦ x | none ↦ a ]) h
+
+pub sizehint-at : (hs : ℕ → ℕ) (t : st.Tab) (n maxv : ℕ) (t' : st.Tab) → Wf hs t → st.Tab.count t ≤ maxv
+  → (b : Bool) → cond b (some t) (st.rehash hs t (st.hint_size t n maxv)) ≡ some t'
+  → Wf hs t' × ((x : ℕ) → holds t x → holds t' x) × ((x : ℕ) → holds t' x → holds t x)
+sizehint-at hs t n maxv t' w cm true r =
+  let q = some-inj t t' r in
+  (subst (λ u. Wf hs u) q w, λ x. λ h. subst (λ u. holds u x) q h, λ x. λ h. subst (λ u. holds u x) (sym q) h)
+sizehint-at hs t n maxv t' w cm false r =
+  let room = hint-room t n maxv cm (omega (w.count_is, nfull-le (st.Tab.slots t), w.size_ok)) in
+  let hd = rehash-holds hs t (st.hint_size t n maxv) t' w room r in
+  (rehash-wf hs t (st.hint_size t n maxv) t' w room r, hd.0, hd.1)
+
+-- `sizehint`, when it gives a table and the count is at most `maxv`: well-formed, the same entries held.
+pub sizehint-law : (hs : ℕ → ℕ) (t : st.Tab) (n maxv : ℕ) (shrink : Bool) (t' : st.Tab) → Wf hs t → st.Tab.count t ≤ maxv
+  → st.sizehint hs t n maxv shrink ≡ some t'
+  → Wf hs t' × ((x : ℕ) → holds t x → holds t' x) × ((x : ℕ) → holds t' x → holds t x)
+sizehint-law hs t n maxv shrink t' w cm r = sizehint-at hs t n maxv t' w cm _ r
+
+-- ## pop
+
+-- What `skip_from` finds: the first full slot of its range, or 0 when there is none.
+abbrev pub found_at : List ℕ → ℕ → ℕ → ℕ → Type 0
+found_at ss j k r = (j ≤ r) × (r < j + k) × (st.filled (st.at ss r) ≡ true)
+  × ((x : ℕ) → j ≤ x → x < r → st.filled (st.at ss x) ≡ false)
+
+abbrev pub none_in : List ℕ → ℕ → ℕ → Type 0
+none_in ss j k = (x : ℕ) → j ≤ x → x < j + k → st.filled (st.at ss x) ≡ false
+
+pub skip-step : (ss : List ℕ) (j k : ℕ) (b : Bool) → st.filled (st.at ss j) ≡ b
+  → ((st.skip_from ss (j + 1) k ≡ 0) × none_in ss (j + 1) k) ⊎ found_at ss (j + 1) k (st.skip_from ss (j + 1) k)
+  → ((st.skip_from ss j (suc k) ≡ 0) × none_in ss j (suc k)) ⊎ found_at ss j (suc k) (st.skip_from ss j (suc k))
+skip-step ss j k true e ih = rw e (inr (omega, omega, e, λ x. λ a. λ c. absurd (omega (a, c))))
+skip-step ss j k false e ih = elim ih [
+  | inl a ↦ rw e (inl (a.0, λ x. λ lo. λ hi. elim (eq-or-ne x j) [
+      | inl q ↦ rw q e
+      | inr q ↦ a.1 x (omega (lo, q)) (omega (hi)) ]))
+  | inr a ↦ rw e (inr (omega (a.0), omega (a.1), a.2, λ x. λ lo. λ hi. elim (eq-or-ne x j) [
+      | inl q ↦ rw q e
+      | inr q ↦ a.3 x (omega (lo, q)) hi ])) ]
+
+pub skip-from-law : (ss : List ℕ) (j k : ℕ)
+  → ((st.skip_from ss j k ≡ 0) × none_in ss j k) ⊎ found_at ss j k (st.skip_from ss j k)
+skip-from-law ss j zero = inl (refl, λ x. λ lo. λ hi. absurd (omega (lo, hi)))
+skip-from-law ss j (suc k) = skip-step ss j k (st.filled (st.at ss j)) refl (skip-from-law ss (j + 1) k)
+
+-- `skip`'s answer: 0 when no slot from its start is full, else the first full one, a slot of the table.
+pub skip-law : (ss : List ℕ) (i : ℕ)
+  → ((st.skip ss i ≡ 0) × none_in ss (cond (eqb i 0) 1 i) (length ss + 1 - cond (eqb i 0) 1 i))
+    ⊎ ((1 ≤ st.skip ss i) × (st.skip ss i ≤ length ss) × (st.filled (st.at ss (st.skip ss i)) ≡ true)
+      × ((x : ℕ) → cond (eqb i 0) 1 i ≤ x → x < st.skip ss i → st.filled (st.at ss x) ≡ false))
+skip-law ss i =
+  let one : 1 ≤ cond (eqb i 0) 1 i = grind in
+  elim (skip-from-law ss (cond (eqb i 0) 1 i) (length ss + 1 - cond (eqb i 0) 1 i)) [
+    | inl a ↦ inl a
+    | inr a ↦ inr (omega (one, a.0), omega (one, a.0, a.1), a.2, a.3) ]
+
+pub lt-or-ge : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+lt-or-ge a b = go (ltb a b) refl
+  where
+    go : (c : Bool) → ltb a b ≡ c → (a < b) ⊎ (b ≤ a)
+    go true e = inl (grind only (e))
+    go false e = inr (grind only (e))
+
+pub wf-cursor : (hs : ℕ → ℕ) (t : st.Tab) (c : ℕ) → Wf hs t → Wf hs (record t { popcursor = c })
+wf-cursor hs t c w = record { ents_len = w.ents_len; size_ok = w.size_ok; count_is = w.count_is; floor_in = w.floor_in;
+  floor_ok = w.floor_ok; placed_all = w.placed_all }
+
+-- `idxfloor` moved up to `skip`'s full slot: still a floor.
+pub wf-floor : (hs : ℕ → ℕ) (t : st.Tab) → Wf hs t → st.skip (st.Tab.slots t) (st.Tab.idxfloor t) ≢ 0
+  → Wf hs (record t { idxfloor = st.skip (st.Tab.slots t) (st.Tab.idxfloor t) })
+wf-floor hs t w ne =
+  let jq : cond (eqb (st.Tab.idxfloor t) 0) 1 (st.Tab.idxfloor t) ≡ st.Tab.idxfloor t = grind (w.floor_in.0) in
+  elim (skip-law (st.Tab.slots t) (st.Tab.idxfloor t)) [
+    | inl a ↦ absurd (ne a.0)
+    | inr a ↦ record { ents_len = w.ents_len; size_ok = w.size_ok; count_is = w.count_is;
+        floor_in = (a.0, omega (a.1));
+        floor_ok = λ x. λ lo. λ hi. elim (lt-or-ge x (st.Tab.idxfloor t)) [
+          | inl b ↦ w.floor_ok x lo b
+          | inr b ↦ a.3 x (omega (b, jq)) hi ];
+        placed_all = w.placed_all } ]
+
+-- What `pop` gives: the entry of a full slot `j`, and a well-formed table holding the entries of the others.
+abbrev pub popped : (ℕ → ℕ) → st.Tab → ℕ → st.Tab → Type 0
+popped hs t e t2 = (j : ℕ) × (1 ≤ j) × (j ≤ length (st.Tab.slots t)) × (st.filled (st.at (st.Tab.slots t) j) ≡ true)
+  × (st.at (st.Tab.ents t) j ≡ e) × Wf hs t2 × ((x : ℕ) → holds t2 x → holds_but t j x) × ((x : ℕ) → holds_but t j x → holds t2 x)
+
+pub pop-at-at : (hs : ℕ → ℕ) (t : st.Tab) (j e : ℕ) (t2 : st.Tab) → Wf hs t → 1 ≤ j → j ≤ length (st.Tab.slots t)
+  → st.filled (st.at (st.Tab.slots t) j) ≡ true
+  → (b : Bool) → cond {A = Option (ℕ × st.Tab)} b none (some (st.at (st.Tab.ents t) j, st.delete_at (record t { popcursor = j + 1 }) j)) ≡ some (e, t2)
+  → popped hs t e t2
+pop-at-at hs t j e t2 w lo hi jf true r = absurd (cc only r)
+pop-at-at hs t j e t2 w lo hi jf false r =
+  let q0 : st.at (st.Tab.ents t) j ≡ e =
+    ap (λ (o : Option (ℕ × st.Tab)). elim o [ | some p ↦ p.0 | none ↦ st.at (st.Tab.ents t) j ]) r in
+  let q1 : st.delete_at (record t { popcursor = j + 1 }) j ≡ t2 =
+    ap (λ (o : Option (ℕ × st.Tab)). elim o [ | some p ↦ p.1 | none ↦ st.delete_at (record t { popcursor = j + 1 }) j ]) r in
+  let dl = delete-at-law hs (record t { popcursor = j + 1 }) j (wf-cursor hs t (j + 1) w) lo hi jf in
+  (j, lo, hi, jf, q0, subst (λ u. Wf hs u) q1 dl.0,
+    λ x. λ h. dl.1 x (subst (λ u. holds u x) (sym q1) h),
+    λ x. λ h. subst (λ u. holds u x) q1 (dl.2 x h))
+
+pub pop-at-law : (hs : ℕ → ℕ) (t : st.Tab) (j e : ℕ) (t2 : st.Tab) → Wf hs t → 1 ≤ j → j ≤ length (st.Tab.slots t)
+  → st.filled (st.at (st.Tab.slots t) j) ≡ true → st.pop_at t j ≡ some (e, t2) → popped hs t e t2
+pop-at-law hs t j e t2 w lo hi jf r = pop-at-at hs t j e t2 w lo hi jf (eqb j 0) r
+
+pub pop-at-zero-at : (b : Bool) (y : Option (ℕ × st.Tab)) (p : ℕ × st.Tab) → b ≡ true → cond {A = Option (ℕ × st.Tab)} b none y ≡ some p → ⊥
+pop-at-zero-at true y p e r = cc only r
+pop-at-zero-at false y p e r = cc only e
+
+pub pop-at-some-at : (b : Bool) (x : ℕ × st.Tab) → b ≡ false → cond {A = Option (ℕ × st.Tab)} b none (some x) ≡ none → ⊥
+pop-at-some-at true x e r = cc only e
+pop-at-some-at false x e r = cc only r
+
+pub pop-floor : (hs : ℕ → ℕ) (t : st.Tab) (e : ℕ) (t2 : st.Tab) → Wf hs t
+  → (b : Bool) → eqb (st.skip (st.Tab.slots t) (st.Tab.idxfloor t)) 0 ≡ b
+  → st.pop_at (cond b t (record t { idxfloor = st.skip (st.Tab.slots t) (st.Tab.idxfloor t) })) (st.skip (st.Tab.slots t) (st.Tab.idxfloor t))
+      ≡ some (e, t2)
+  → popped hs t e t2
+pop-floor hs t e t2 w true e2 r = absurd (pop-at-zero-at _ _ _ e2 r)
+pop-floor hs t e t2 w false e2 r =
+  let ne : st.skip (st.Tab.slots t) (st.Tab.idxfloor t) ≢ 0 = λ q. grind (q, e2) in
+  elim (skip-law (st.Tab.slots t) (st.Tab.idxfloor t)) [
+    | inl a ↦ absurd (ne a.0)
+    | inr a ↦ pop-at-law hs (record t { idxfloor = st.skip (st.Tab.slots t) (st.Tab.idxfloor t) })
+        (st.skip (st.Tab.slots t) (st.Tab.idxfloor t)) e t2 (wf-floor hs t w ne) a.0 a.1 a.2 r ]
+
+pub pop-cursor : (hs : ℕ → ℕ) (t : st.Tab) (e : ℕ) (t2 : st.Tab) → Wf hs t
+  → (b : Bool) → eqb (st.skip (st.Tab.slots t) (st.Tab.popcursor t)) 0 ≡ b
+  → cond b
+      (st.pop_at (cond (eqb (st.skip (st.Tab.slots t) (st.Tab.idxfloor t)) 0) t
+          (record t { idxfloor = st.skip (st.Tab.slots t) (st.Tab.idxfloor t) }))
+        (st.skip (st.Tab.slots t) (st.Tab.idxfloor t)))
+      (st.pop_at t (st.skip (st.Tab.slots t) (st.Tab.popcursor t))) ≡ some (e, t2)
+  → popped hs t e t2
+pop-cursor hs t e t2 w true e1 r = pop-floor hs t e t2 w (eqb (st.skip (st.Tab.slots t) (st.Tab.idxfloor t)) 0) refl r
+pop-cursor hs t e t2 w false e1 r =
+  elim (skip-law (st.Tab.slots t) (st.Tab.popcursor t)) [
+    | inl a ↦ absurd (grind (a.0, e1))
+    | inr a ↦ pop-at-law hs t (st.skip (st.Tab.slots t) (st.Tab.popcursor t)) e t2 w a.0 a.1 a.2 r ]
+
+pub pop-law-at : (hs : ℕ → ℕ) (t : st.Tab) (e : ℕ) (t2 : st.Tab) → Wf hs t
+  → (b : Bool) → cond b none
+      (cond (eqb (st.skip (st.Tab.slots t) (st.Tab.popcursor t)) 0)
+        (st.pop_at (cond (eqb (st.skip (st.Tab.slots t) (st.Tab.idxfloor t)) 0) t
+            (record t { idxfloor = st.skip (st.Tab.slots t) (st.Tab.idxfloor t) }))
+          (st.skip (st.Tab.slots t) (st.Tab.idxfloor t)))
+        (st.pop_at t (st.skip (st.Tab.slots t) (st.Tab.popcursor t)))) ≡ some (e, t2)
+  → popped hs t e t2
+pop-law-at hs t e t2 w true r = absurd (cc only r)
+pop-law-at hs t e t2 w false r = pop-cursor hs t e t2 w (eqb (st.skip (st.Tab.slots t) (st.Tab.popcursor t)) 0) refl r
+
+-- `pop` gives the entry of a full slot, and a well-formed table that holds exactly the entries of the others.
+pub pop-law : (hs : ℕ → ℕ) (t : st.Tab) (e : ℕ) (t2 : st.Tab) → Wf hs t → st.pop t ≡ some (e, t2) → popped hs t e t2
+pop-law hs t e t2 w r = pop-law-at hs t e t2 w (eqb (st.Tab.count t) 0) r
+
+pub nfull-zero : (ss : List ℕ) → ((i : ℕ) → i < length ss → st.filled (get_or ss i 0) ≡ false) → nfull ss ≡ 0
+unfolding nfull
+nfull-zero [] f = refl
+nfull-zero (x ∷ r) f =
+  let ih = nfull-zero r (λ i. λ lt. f (suc i) (omega (lt))) in
+  let f0 : st.filled x ≡ false = f 0 (omega) in
+  grind (ih, f0)
+
+-- No full slot from the floor on: the table is empty.
+pub floor-empty : (hs : ℕ → ℕ) (t : st.Tab) → Wf hs t → st.skip (st.Tab.slots t) (st.Tab.idxfloor t) ≡ 0 → st.Tab.count t ≡ 0
+floor-empty hs t w s0 =
+  let jq : cond (eqb (st.Tab.idxfloor t) 0) 1 (st.Tab.idxfloor t) ≡ st.Tab.idxfloor t = grind (w.floor_in.0) in
+  let none' : none_in (st.Tab.slots t) (cond (eqb (st.Tab.idxfloor t) 0) 1 (st.Tab.idxfloor t))
+      (length (st.Tab.slots t) + 1 - cond (eqb (st.Tab.idxfloor t) 0) 1 (st.Tab.idxfloor t)) =
+    elim (skip-law (st.Tab.slots t) (st.Tab.idxfloor t)) [ | inl a ↦ a.1 | inr a ↦ absurd (omega (a.0, s0)) ] in
+  let nz : nfull (st.Tab.slots t) ≡ 0 = nfull-zero (st.Tab.slots t) (λ i. λ lt.
+    let q : i + 1 - 1 ≡ i = omega in
+    let g : st.filled (st.at (st.Tab.slots t) (i + 1)) ≡ false = elim (lt-or-ge (i + 1) (st.Tab.idxfloor t)) [
+      | inl b ↦ w.floor_ok (i + 1) (omega) b
+      | inr b ↦ none' (i + 1) (omega (b, jq)) (omega (lt, jq, w.floor_in.1)) ] in
+    rw q at g) in
+  omega (w.count_is, nz)
+
+pub pop-none-floor : (hs : ℕ → ℕ) (t : st.Tab) → Wf hs t → eqb (st.Tab.count t) 0 ≡ false
+  → (b : Bool) → eqb (st.skip (st.Tab.slots t) (st.Tab.idxfloor t)) 0 ≡ b
+  → st.pop_at (cond b t (record t { idxfloor = st.skip (st.Tab.slots t) (st.Tab.idxfloor t) })) (st.skip (st.Tab.slots t) (st.Tab.idxfloor t))
+      ≡ none
+  → ⊥
+pop-none-floor hs t w e0 true e2 r = grind (floor-empty hs t w (grind (e2)), e0)
+pop-none-floor hs t w e0 false e2 r = pop-at-some-at _ _ e2 r
+
+pub pop-none-cursor : (hs : ℕ → ℕ) (t : st.Tab) → Wf hs t → eqb (st.Tab.count t) 0 ≡ false
+  → (b : Bool) → eqb (st.skip (st.Tab.slots t) (st.Tab.popcursor t)) 0 ≡ b
+  → cond b
+      (st.pop_at (cond (eqb (st.skip (st.Tab.slots t) (st.Tab.idxfloor t)) 0) t
+          (record t { idxfloor = st.skip (st.Tab.slots t) (st.Tab.idxfloor t) }))
+        (st.skip (st.Tab.slots t) (st.Tab.idxfloor t)))
+      (st.pop_at t (st.skip (st.Tab.slots t) (st.Tab.popcursor t))) ≡ none
+  → ⊥
+pop-none-cursor hs t w e0 true e1 r = pop-none-floor hs t w e0 (eqb (st.skip (st.Tab.slots t) (st.Tab.idxfloor t)) 0) refl r
+pop-none-cursor hs t w e0 false e1 r = pop-at-some-at _ _ e1 r
+
+pub pop-none-at : (hs : ℕ → ℕ) (t : st.Tab) → Wf hs t
+  → (b : Bool) → eqb (st.Tab.count t) 0 ≡ b → cond b none
+      (cond (eqb (st.skip (st.Tab.slots t) (st.Tab.popcursor t)) 0)
+        (st.pop_at (cond (eqb (st.skip (st.Tab.slots t) (st.Tab.idxfloor t)) 0) t
+            (record t { idxfloor = st.skip (st.Tab.slots t) (st.Tab.idxfloor t) }))
+          (st.skip (st.Tab.slots t) (st.Tab.idxfloor t)))
+        (st.pop_at t (st.skip (st.Tab.slots t) (st.Tab.popcursor t)))) ≡ none
+  → st.Tab.count t ≡ 0
+pop-none-at hs t w true e0 r = grind (e0)
+pop-none-at hs t w false e0 r = absurd (pop-none-cursor hs t w e0 (eqb (st.skip (st.Tab.slots t) (st.Tab.popcursor t)) 0) refl r)
+
+-- `pop` gives nothing only when the table is empty.
+pub pop-none : (hs : ℕ → ℕ) (t : st.Tab) → Wf hs t → st.pop t ≡ none → st.Tab.count t ≡ 0
+pop-none hs t w r = pop-none-at hs t w (eqb (st.Tab.count t) 0) refl r

@@ -70,6 +70,10 @@ desugaring drops them:
   `function f end`), as 1.14's JuliaLowering `annotate_meta` does.
 - `@inbounds x` is `x`: Verne always checks bounds, so it differs only where Julia's answer is
   undefined.
+- `@boundscheck blk` is `blk`, and `Base.@_boundscheck` is `true` (the maintainer's answer B): the
+  check always runs. Julia runs it too, except in code it inlines under a caller's `@inbounds`, where
+  it may skip it. Verne inlines nothing, so a program that depends on that skip differs from Julia,
+  and only where Julia's answer would have been undefined.
 - `Base.@propagate_inbounds`, `Base.@nospecializeinfer`, `Base.@constprop s` and
   `Base.@assume_effects e…` keep the definition. `@assume_effects` also keeps a call site's expression.
 - A hint alone gives `nothing`, as a `meta` statement's value: `@inline`, `@nospecialize x` in a body,
@@ -79,7 +83,6 @@ desugaring drops them:
   `@nospecialize(x = v)` has a default.
 
 Some cases stay the macro call and are refused:
-- `@boundscheck`, because whether its block runs depends on inlining;
 - what Julia refuses to expand (`Base.@constprop :wrong`, `@inbounds` with no argument);
 - a macro that `Base` doesn't export, written without `Base.` (`@propagate_inbounds`), which `Main`
   doesn't see.
@@ -354,6 +357,82 @@ a sound inference: `Stable In P x R`, every run of `x` on an input of kind `In` 
 value `R` accepts. `same-run` shows two "every fuel past `k`" claims name one value, so `stable-of`
 turns a claim like `greater` into stability (`greater-stable`). `and-unstable` shows `n > 0 && n`
 stable for neither `Int64` nor `Bool`, from its runs at `n = 5` and `n = 0`.
+
+### A type checker over M4 (`proofs/Check.antt`, #2127)
+
+A checker whose every accepted statement is `Stable` (design on #2127). Its first part is the table of
+builtin calls: a row names a builtin, its arguments' types over `Int64`, `Bool`, `Float64` and
+`Nothing`, and the call's type, as Julia 1.14.0-rc1's `Base.return_types` gives it. `RowOk` says
+`eval`'s builtin agrees: on values of those types the call throws (never `StackOverflowError`) or gives
+a value of the row's type, and leaves Main's globals as they were. `table-ok` proves all 2022 rows, each
+by computing the call on symbolic payloads (`row-0` to `row-4`, by arity); the divisions split on a zero
+divisor and on `typemin ÷ -1` first, `^` on a negative power, and `Bool(x)` on `x` being 0 or 1. `optype-ok`
+gives the row `optype_in` finds. The rows are `Base.return_types` itself, wherever it is one checked type
+(1306 of them `tnone`: no method), as `tools/julia/check_coverage.jl rows` lists them: the arithmetic,
+bitwise, shift and comparison operators, `^`, `mod`, `fld` and `cld` of none, one or two arguments over
+`Int64`, `Bool`, `Float64` and `Nothing`; `+`, `*`, the bitwise operators and the divisions of three
+of those, and `+` and `*` of four numbers; unary `- ! ~`; the conversions `Float64`, `Int64` and `Bool` of
+none to three (but `Int64(::Float64)`,
+whose builtin the kernel can't yet split on a symbolic float); and `println`/`print` of up to three. A script
+quoted in the PRs that added them (#2149, #2178) wrote them. On 10082 sample calls Verne's binary printed what
+Julia printed, but for 15 powers with a float or a negative literal exponent, which Verne refuses (a throw,
+which a row allows; #793, #940).
+
+`proofs/CheckSound.antt` is the checker. `chk n g x ≡ some t` reads "with Main's globals declared by
+`g`, statement `x` has type `t`"; `n` bounds the nesting. `chk` follows `eval`'s own recursion, one rule
+per `eval` clause (`chk_seq`, `chk_call`, `chk_args`, `chk_assign`, `chk_short`, `chk_node`), and each
+rule has its soundness lemma over any evaluator a checker is `Sound` for. `chk-sound` ties them together
+by induction on the nesting: from a state whose globals `g` types (`Typed`), `eval` with fuel `≥ n` gives
+a value of type `t` and a state `g` still types, or throws, but never `StackOverflowError`. That last part
+is what `chk-stable` needs: `stmt-runs` claims nothing of a run that overflows. `chk-stable` makes every
+accepted statement `Stable` for its type; `greater-stable-chk` re-derives `Stable.greater-stable` from it,
+and `and-refused` shows the checker refuses `n > 0 && n`.
+
+Where Julia's inference would conclude otherwise: a global's type is its declaration in `g`, as
+`global n::Int64` declares it (Julia infers `Any` for an undeclared global); inside a statement, `x = e` is
+accepted only for `e` of `x`'s type (Julia converts), while a top-level `x = e` re-declares `x` (below); `a && b` with a right side of type `T ≠ Bool` is refused (Julia gives
+`Union{Bool, T}`); a name is typed if declared, or if Base gives it a constant of a checked type (`nothing`, `Inf`, `NaN`,
+through `base_name`, as Julia infers a `const` global; `nothing-checks`); a chain is checked only when every
+comparison that runs is a `Bool` or throws.
+
+Comparison chains (`a < b <= c`) follow `eval`'s `chain`, `first`, `link` and `finish`. The checker's view of
+a chain's state (`CTy`) is a comparison done with its right operand's type, or an operator waiting for
+its right side, or stopped; `CRes` says what a step of `eval`'s `Chain` claims for it. A chain calls each
+comparison by name (`named_call`), not through the name's value as a call does, so `Check`'s comparisons are
+proved a second time that way (`NamedOk`, `ctable-ok`: each a `Bool`, or no method). A step that always
+throws, an operand of type `tnone` or a comparison with no method, stops the chain: in the first comparison,
+which always runs, the whole chain throws (`cthrow`, type `tnone`: `n < nothing < 1`, `chain-throws`); later,
+since it runs only if every comparison before it held, the chain is a `Bool` or throws (`cstop`: `n < 0 <
+nothing`, `chain-stops`). Nothing after a stop runs, so nothing after it is checked. `chain-sound` makes every
+accepted chain's outcome its type (`fin-stop`, `link-stop`).
+
+`tnone` is Julia's `Union{}`: no value has it, so a statement of type `tnone` always throws (`chk-throws`: no run
+of it goes on). It is the type of a name Base has no value for (`z`, never set: `z-throws`), of a call
+`Base.return_types` finds no method for (the table's `tnone` rows, each proved to throw:
+`nomethod-throws`), of a builtin called with a keyword argument (`kwcall-sound`: the passes run, then
+`MethodError`; `kw-throws`), of any block, call, assignment or `&&`/`||` that runs a `tnone` step
+first (`res-none`), and of `a && b` or `a || b` whose left side is any type but `Bool`: a `TypeError`, as
+Julia's "non-boolean used in boolean context", and the right side never runs (`n && true`, `and-throws`). A
+`tnone` right side of `&&`/`||` leaves the whole a `Bool`. Julia infers `Any`, not
+`Union{}`, for an undeclared global, since it may be set later; the checker's claim holds under `Typed`,
+which binds exactly the declared globals.
+
+A top-level `x = e` re-declares `x` with `e`'s type from then on (layer 10, #2127's option 1a), as an untyped
+Julia global takes any value. `chk_top` is `chk` but for such a statement, whose type is `e`'s whatever `x`
+was declared, and `env_top` is the declarations after it: `(x, t) ∷ g`, which shadows `x`'s old declaration,
+or `g` when `e` throws first. `top-sound` is `chk-sound` for a statement and its declarations: run from a
+state `g` types, it gives a value of its type and a state `env_top` types, or throws. So a program's
+statements check under `g₀, g₁, …`, each the `env_top` of the one before. A re-declared global's old binding
+is replaced, not shadowed, so `Typed` now also asks that the globals' names be distinct (`uniq`, kept by
+`bind`: `bind-uniq`), and `redecl-typed` is the lemma. `n = true` with `n::Int64` is a `Bool` at the top
+level and re-declares `n` (`redecl-checks`, `redecl-env`); inside a statement it is refused (`redecl-inner`).
+An assignment inside an expression still keeps `x`'s type: what a branch leaves would need a join (option 1b).
+
+How far the checker reaches is measured by `tools/python/check_coverage.py`, on programs from eval's M4
+generator; `#2127` records each measurement. `proofs/CheckAgree.antt`, which that tool writes, holds 15
+programs' 78 statements, each the tool's answer, under the declarations before it, as a `refl` proof of the
+kernel's `chk_top`, so the measurement's mirror stays checked against the real one. Lexing those programs in the kernel normalizes `⊻` and
+`≤`, so `lower` names `util/normalize` directly.
 
 ## Running programs
 

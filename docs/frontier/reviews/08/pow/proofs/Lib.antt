@@ -1,0 +1,100 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌≤◌, ◌<◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.pow08.crate.needs use pow_loop-loop-n-preserved-goal
+from Rattle.pow08.specs use loop, sq_hi, sq_lo, odd_hi, odd_lo
+from RattleIeee.Float use Float, is_nan, canonicalize, nan, inf, fin
+from native.Bool use eqb, ltb
+from std.Bool use Bool, true, false, cond
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+
+-- ---- The loop's fuel
+
+-- With `n` at most 1 the loop stops at once, whatever the fuel.
+pub loop-done : (f n : ℕ) (x xnlo y ynlo : Float) → n ≤ 1 → loop f x xnlo y ynlo n ≡ (x, xnlo, y, ynlo)
+loop-done zero n x xnlo y ynlo h = refl
+loop-done (suc f) n x xnlo y ynlo h =
+  let stop : ltb 1 n ≡ false = grind in
+  rw stop refl
+
+-- With `n` above 1, one pass.
+pub loop-pass : (f n : ℕ) (x xnlo y ynlo : Float) → 1 < n →
+  loop (suc f) x xnlo y ynlo n ≡ loop f (sq_hi x) (sq_lo x xnlo) (odd_hi n x y) (odd_lo n x xnlo y ynlo) (n / 2)
+loop-pass f n x xnlo y ynlo h =
+  let go : ltb 1 n ≡ true = grind in
+  rw go refl
+
+-- Any fuel of at least `n` gives the same run: the loop halves `n`, so it makes fewer than `n` passes.
+pub loop-fuel : (f g n : ℕ) (x xnlo y ynlo : Float) → n ≤ f → n ≤ g →
+  loop f x xnlo y ynlo n ≡ loop g x xnlo y ynlo n
+loop-fuel zero zero n x xnlo y ynlo hf hg = refl
+loop-fuel zero (suc g) n x xnlo y ynlo hf hg = sym (loop-done (suc g) n x xnlo y ynlo (omega))
+loop-fuel (suc f) zero n x xnlo y ynlo hf hg = loop-done (suc f) n x xnlo y ynlo (omega)
+loop-fuel (suc f) (suc g) n x xnlo y ynlo hf hg =
+  let cases : (n ≤ 1) ⊎ (1 < n) = omega in
+  elim cases [
+    | inl stops ↦ loop-done (suc f) n x xnlo y ynlo stops ∙ sym (loop-done (suc g) n x xnlo y ynlo stops)
+    | inr goes ↦
+        loop-pass f n x xnlo y ynlo goes
+          ∙ loop-fuel f g (n / 2) (sq_hi x) (sq_lo x xnlo) (odd_hi n x y) (odd_lo n x xnlo y ynlo) (omega) (omega)
+          ∙ sym (loop-pass g n x xnlo y ynlo goes)
+  ]
+
+-- What the code's loop keeps: fuel `n` for `n`, before a pass and after it.
+pub loop-step : (n : ℕ) (x xnlo y ynlo : Float) → 1 < n →
+  loop n x xnlo y ynlo n
+    ≡ loop (n / 2) (sq_hi x) (sq_lo x xnlo) (odd_hi n x y) (odd_lo n x xnlo y ynlo) (n / 2)
+loop-step zero x xnlo y ynlo h = absurd (omega)
+loop-step (suc k) x xnlo y ynlo h =
+  loop-pass k (suc k) x xnlo y ynlo h
+    ∙ loop-fuel k (suc k / 2) (suc k / 2) (sq_hi x) (sq_lo x xnlo) (odd_hi (suc k) x y)
+        (odd_lo (suc k) x xnlo y ynlo) (omega) (omega)
+
+pub loop-exit : (n : ℕ) (x xnlo y ynlo : Float) → n ≤ 1 → loop n x xnlo y ynlo n ≡ (x, xnlo, y, ynlo)
+loop-exit n x xnlo y ynlo h = loop-done n n x xnlo y ynlo h
+
+-- ---- `f64::mul_add`'s result, as its contract gives it (every NaN made canonical): with this, the
+-- default tactic proves `ffma`.
+
+pub canon-nan : (r : Float) → is_nan (canonicalize r) ≡ is_nan r
+canon-nan (nan s q p) = refl
+canon-nan (inf s) = refl
+canon-nan (fin s m e) = refl
+
+-- ---- The code's loop
+
+-- A pass of the code is a pass of `loop`: `x` squared, and `y` times `x` when `n` is odd.
+pub pow_loop-loop-n-preserved {𝓁} : pow_loop-loop-n-preserved-goal {𝓁}
+pow_loop-loop-n-preserved known =
+  let n = known.loop-n.n in
+  let x = known.loop-n.x in
+  let xnlo = known.loop-n.xnlo in
+  let y = known.loop-n.y in
+  let ynlo = known.loop-n.ynlo in
+  let hx : known.fmul-hi-2.result ≡ sq_hi x = known.fmul-hi-2.ensures.value in
+  let hxnlo : known.fadd-xnlo.result ≡ sq_lo x xnlo =
+    cc (known.fadd-xnlo.ensures.value, known.ffma-lo-2.ensures.value, known.fneg-2.ensures.value,
+      known.fmul-hi-2.ensures.value, known.fmul-err.ensures.value, known.fmul-2.ensures.value,
+      known.ftwo.ensures.value) in
+  let hy : (known.if-n-eq1.y ≡ odd_hi n x y) × (known.if-n-eq1.ynlo ≡ odd_lo n x xnlo y ynlo) =
+    elim known.if-n-eq1.branch [
+      | inl way ↦
+          (rw way.if-n-eq1.is (way.y-is ∙ way.fmul-hi.ensures.value),
+           rw way.if-n-eq1.is (cc (way.ynlo-is, way.fadd-ynlo.ensures.value, way.ffma-lo.ensures.value,
+             way.fneg.ensures.value, way.fmul-hi.ensures.value, way.ffma-err.ensures.value,
+             way.fmul.ensures.value)))
+      | inr way ↦
+          let even : eqb (n % 2) 1 ≡ false = grind (way.if-n-eq1.is) in
+          (rw even way.y-is, rw even way.ynlo-is)
+    ] in
+  let target : loop known.n.result known.fmul-hi-2.result known.fadd-xnlo.result known.if-n-eq1.y
+      known.if-n-eq1.ynlo known.n.result
+      ≡ loop known.args.n0 known.args.x0 known.args.xnlo0 known.args.y0 known.args.ynlo0 known.args.n0 =
+    rw (known.n.is, hx, hxnlo, hy.0, hy.1)
+      (sym (loop-step n x xnlo y ynlo known.loop-n-test.is) ∙ known.loop-n.invariant) in
+  target
+
+pub ruleset default_tactic = (auto, canon-nan)

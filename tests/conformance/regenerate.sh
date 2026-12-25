@@ -10,6 +10,8 @@
 # no binary) and records each expectation through `profiles.ts record`: `X.out@PROFILE` is written only
 # where it differs from the reference's `X.out`, and deleted where it has come to equal it. The
 # reference's own files are never touched.
+#
+# With CONFORMANCE_REUSE=1 (presubmit sets it, #2253) Julia's runs are remembered: see `jl` below.
 
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -39,6 +41,70 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# `jl MODE ARGS...`: Julia run on ARGS, a script or a tool and its source. MODE is `split` (its stdout
+# and stderr, each on its own) or `merged` (both on stdout, in the order written).
+#
+# With CONFORMANCE_REUSE=1 a run is remembered (#2253): what Julia writes for a program is a function of
+# the program's bytes and of which Julia runs it, so the run's two streams and its status are kept under
+# the hash of those, and replayed the next time. The key holds the arguments, the last one's bytes (the
+# program), the tools beside it (`tools/*.jl`), Julia's command line, its binary's path, size and time,
+# the `JULIA*` environment, and this folder's path, which a program's output can name. Every expectation
+# is still compared with what Julia gave, remembered or not. Not remembered: a program that mentions
+# reading its surroundings (`$surroundings`: another file, the environment, the clock, chance), and a run
+# that ended by a signal or any status but 0 and 1. The store is `build/reuse/julia-runs` beside the
+# clone's `.git`, shared by its worktrees (or `VERNE_REUSE_DIR`), as tools/typescript/lib/reuse.ts's is.
+remember=${CONFORMANCE_REUSE:-0}
+: > "$work/ran"
+: > "$work/reused"
+surroundings='include\(|include_string|open\(|read\(|readlines\(|readdir\(|eachline\(|readchomp\(|@__DIR__|ENV\[|run\(|pwd\(|cd\(|isfile\(|ispath\(|ccall|Libc\.|getpid|time\(|time_ns\(|rand\(|randn\(|Random|gethostname|homedir\(|tempname\(|mktemp|DEPOT_PATH|LOAD_PATH|objectid\(|pointer'
+if [ "$remember" = 1 ]; then
+  store=${VERNE_REUSE_DIR:-$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/build/reuse}/julia-runs
+  binary=$(readlink -f "${julia[0]}")
+  which_julia=$({ printf '%s\n' "${julia[@]}" "$binary" "$(pwd)"; stat -c '%s %Y' "$binary"; env | { grep '^JULIA' || true; } | LC_ALL=C sort; sha256sum tools/*.jl; } | sha256sum | cut -d ' ' -f 1)
+fi
+jl() {
+  local mode=$1
+  shift
+  local source=${!#}
+  if [ "$remember" != 1 ] || grep -qE "$surroundings" "$source"; then
+    echo >> "$work/ran"
+    if [ "$mode" = merged ]; then "${julia[@]}" "$@" 2>&1; else "${julia[@]}" "$@"; fi
+    return
+  fi
+  local key at code=0
+  key=$({ printf '%s\0' "$which_julia" "$mode" "$@"; sha256sum < "$source"; } | sha256sum | cut -d ' ' -f 1)
+  at=$store/${key:0:2}/$key
+  if [ -f "$at.code" ]; then
+    echo >> "$work/reused"
+  else
+    echo >> "$work/ran"
+    mkdir -p "$store/${key:0:2}"
+    # Written under other names, then renamed, the status last: a run cut short leaves nothing to replay.
+    if [ "$mode" = merged ]; then
+      # Through a pipe, as the caller's was: into a file Julia buffers stdout, and the order differs.
+      { "${julia[@]}" "$@" 2>&1 || code=$?; echo "$code" > "$at.status.$$"; } | cat > "$at.out.$$"
+      code=$(cat "$at.status.$$")
+      rm -f "$at.status.$$"
+      : > "$at.err.$$"
+    else
+      "${julia[@]}" "$@" > "$at.out.$$" 2> "$at.err.$$" || code=$?
+    fi
+    if [ "$code" -gt 1 ]; then
+      cat "$at.out.$$"
+      cat "$at.err.$$" >&2
+      rm -f "$at.out.$$" "$at.err.$$"
+      return "$code"
+    fi
+    mv "$at.out.$$" "$at.out"
+    mv "$at.err.$$" "$at.err"
+    echo "$code" > "$at.code.$$"
+    mv "$at.code.$$" "$at.code"
+  fi
+  cat "$at.out"
+  cat "$at.err" >&2
+  return "$(cat "$at.code")"
+}
+
 # `write TARGET`: stdin, what this profile's Julia gives for the expectation TARGET. The reference's is
 # TARGET; another profile's is `TARGET@PROFILE`, only where it differs.
 write() {
@@ -63,13 +129,13 @@ written() {
 proviso=$("${julia[@]}" ../../tools/julia/reduction_proviso.jl) || { echo "$proviso" >&2; echo "error: the reduction proviso fails" >&2; exit 1; }
 
 for source in lex/*.jl; do
-  written "${source%.jl}.tokens" "${julia[@]}" tools/tokens.jl "$source"
+  written "${source%.jl}.tokens" jl split tools/tokens.jl "$source"
 done
 
 # The expected tokens in fixed/ are written by hand: Julia gets them wrong (ADR 0001). Once Julia gives
 # them too, the bug is fixed upstream, and its case can be closed.
 for source in fixed/*.jl; do
-  if "${julia[@]}" tools/tokens.jl "$source" | cmp -s - "${source%.jl}.tokens"; then
+  if jl split tools/tokens.jl "$source" | cmp -s - "${source%.jl}.tokens"; then
     echo "note: Julia $reference now agrees on $source: close its ADR 0001 case" >&2
   fi
 done
@@ -77,9 +143,9 @@ done
 # A parse test is a source and its `.tree` (#755, parser/check/README.md). The lossless `.green` is
 # optional: rewritten where a test has one, and never added, so a test written as a pair stays one.
 find parse -name '*.jl' | LC_ALL=C sort | while read -r source; do
-  written "${source%.jl}.tree" "${julia[@]}" tools/tree.jl "$source"
+  written "${source%.jl}.tree" jl split tools/tree.jl "$source"
   if [ -f "${source%.jl}.green" ]; then
-    written "${source%.jl}.green" "${julia[@]}" tools/green.jl "$source"
+    written "${source%.jl}.green" jl split tools/green.jl "$source"
   fi
 done
 
@@ -121,7 +187,7 @@ record() {
 # be absent, or stand in for one it lacks, so those two cases are reported and left.
 record_merged() {
   local source=$1 stdout=$2 target=${source%.jl}.merged
-  { "${julia[@]}" "$source" 2>&1 || true; } | normal --merged "$source" > "$work/merged"
+  { jl merged "$source" || true; } | normal --merged "$source" > "$work/merged"
   if [ -n "$profile" ]; then
     if normal "$source" < "$stdout" | cmp -s - "$work/merged"; then
       [ ! -f "$target" ] || echo "note: $source: on $profile the merged stream is stdout alone, and the reference has $target" >&2
@@ -146,7 +212,7 @@ record_merged() {
 for source in run/*.jl; do
   out=$work/out
   err=$work/err
-  if "${julia[@]}" "$source" > "$out" 2> "$err"; then
+  if jl split "$source" > "$out" 2> "$err"; then
     status=ok
   else
     status=$(sed -n 's/^ERROR: \(LoadError: \)\{0,1\}//p' "$err" | head -1)
@@ -160,19 +226,23 @@ done
 # that `julia FILE` writes to stderr, by their modes (by default, the path written FILE, which
 # binary_check.py puts back, #487; and for `reports/`, the stack trace cut, which Verne doesn't write).
 for source in syntax_errors/*.jl reports/*.jl; do
-  { "${julia[@]}" "$source" 2>&1 > /dev/null || true; } | normal "$source" | record "$source" "${source%.jl}.err"
+  { jl split "$source" 2>&1 > /dev/null || true; } | normal "$source" | record "$source" "${source%.jl}.err"
   if merged "$source"; then
-    { "${julia[@]}" "$source" 2> /dev/null || true; } > "$work/out"
+    { jl split "$source" 2> /dev/null || true; } > "$work/out"
     record_merged "$source" "$work/out"
   fi
 done
 
 # Programs Verne must refuse (unsupported/README.md): each must be valid Julia, run without error.
 for source in unsupported/*.jl; do
-  "${julia[@]}" "$source" > /dev/null 2>&1 || { echo "error: Julia doesn't run $source" >&2; exit 1; }
+  jl split "$source" > /dev/null 2>&1 || { echo "error: Julia doesn't run $source" >&2; exit 1; }
 done
 
 # `<:` with type variables (subtype/README.md): Julia's answers to the cases, checked and recorded.
 timeout 300 "${julia[@]}" subtype/cases.jl > "$work/subtype" 2> /dev/null ||
   { "${julia[@]}" subtype/cases.jl 2>&1 > /dev/null | grep -v '^Warning: detected a stack overflow' >&2; exit 1; }
 write subtype/record.txt < "$work/subtype"
+
+if [ "$remember" = 1 ]; then
+  echo "Julia's runs: $(wc -l < "$work/ran") run, $(wc -l < "$work/reused") reused from $store (#2253)"
+fi

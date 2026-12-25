@@ -9,7 +9,7 @@
 
 ghost { from RattleIeee.Bits use of_bits };
 ghost { from RattleIeee.Float use binary64 };
-ghost { from Rattle.bigfloat.types use Nan, Finite };
+ghost { from Rattle.bigfloat.types use Nan, Finite, Nearest };
 
 use core::marker::Model;
 use bigint::BigInt;
@@ -636,6 +636,288 @@ impl BigFloat {
         Some(BigFloat::from_exact(precision, mode, negative, &n, -((r + kk) as i128) - 1))
     }
 
+    /// e^self, rounded to `precision` bits by `mode`, as MPFR's mpfr_exp (`specs.ExpValue`, #1449): NaN
+    /// for NaN, +∞ for +∞, +0 for -∞ and exactly 1 for ±0. A finite value goes by Ziv's strategy: bounds on
+    /// the spec's Taylor brackets at a working precision, which is doubled until they decide the rounding
+    /// (`exp_round`). Far from 0 or very near it, the answer needs no series (`exp_far`): e^x overflows
+    /// or underflows for |x| ≥ 2^65, and is 1 ± less than an ulp for |x| < 2^-(precision + 2). `None` when
+    /// `fuel` rounds don't decide it, and for an x of more than 2^12 bits below 2^-(2^12), never a wrong
+    /// digit.
+    pub fn exp(&self, precision: u64, mode: Mode, fuel: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures sound {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision) × specs.ExpValue mode precision (specs.precision_of self.now) (specs.value_of self.now) (specs.value_of v)
+        }
+    {
+        match self.class {
+            Class::Nan => Some(BigFloat::nan(precision)),
+            Class::Inf => {
+                if self.negative {
+                    Some(BigFloat::zero(precision, false))
+                } else {
+                    Some(BigFloat::inf(precision, false))
+                }
+            }
+            Class::Zero => Some(BigFloat::from_exact(precision, mode, false, &Nat::from_u64(1), 0)),
+            Class::Finite => {
+                if precision >= (1u64 << 30) {
+                    return None;
+                }
+                match BigFloat::exp_far(self.negative, &self.mantissa, self.exponent, self.precision, precision, mode) {
+                    Some(x) => {
+                        return Some(x);
+                    }
+                    None => {}
+                }
+                let mut w = precision + 32;
+                let mut left = fuel;
+                while left > 0 {
+                    left -= 1;
+                    match BigFloat::exp_round(self.negative, &self.mantissa, self.exponent, self.precision, precision, mode, w) {
+                        Some(x) => {
+                            return Some(x);
+                        }
+                        None => {}
+                    }
+                    if w >= (1u64 << 30) {
+                        return None;
+                    }
+                    w = 2 * w;
+                }
+                None
+            }
+        }
+    }
+
+    /// e^x where it needs no series, `x = ± m × 2^(e - q)` (#2175). For |x| ≥ 2^65, e^|x| is past
+    /// 2^(2^63) (`exp-huge`), so e^x overflows (`ExpValue`'s `exp_over`) or underflows (`exp_under`). For
+    /// |x| < 2^-(precision + 2), e^x lies strictly inside (1, 1 + 2^-precision), or for x < 0 inside
+    /// (1 - 2^-(precision + 1), 1), by the first bracket alone (`exp_in`). `None` in between.
+    fn exp_far(negative: bool, m: &Nat, e: i64, q: u64, precision: u64, mode: Mode) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision) × specs.ExpValue mode precision q (specs.big_fin negative m.now e) (specs.value_of v)
+        }
+    {
+        let k = e as i128 - q as i128;
+        let wm = m.bit_length();
+        if (wm == 0) | (wm >= (1u128 << 64)) {
+            return None;
+        }
+        let top = wm as i128 + k;
+        let one = Nat::from_u64(1);
+        if top >= 66 {
+            if negative {
+                return Some(BigFloat::from_exact(precision, mode, false, &one, EMIN - 3));
+            }
+            return Some(BigFloat::from_exact(precision, mode, false, &one, EMAX));
+        }
+        if top + precision as i128 + 2 <= 0 {
+            let ee = -(precision as i128);
+            if negative {
+                let n = one.shl(precision + 1).sub(&one);
+                return Some(BigFloat::from_exact(precision, mode, false, &n.mul_small_add(2, 1), ee - 2));
+            }
+            let n = one.shl(precision);
+            return Some(BigFloat::from_exact(precision, mode, false, &n.mul_small_add(2, 1), ee - 1));
+        }
+        None
+    }
+
+    /// One round of Ziv's strategy for e^x, `x = ± m × 2^(e - q)` (#1449). With `y = |x| = a/d`, the
+    /// spec's level `j` and `z = a/(d·2^j)` below 1/2, it bounds the brackets L_n(z)^(2^j) and
+    /// U_n(z)^(2^j) at `w + 2j + 16` bits (`exp_bounds`); for x < 0 it takes their reciprocals. When the
+    /// bounds put e^x strictly inside one interval (n, n+1)·2^E with n of `precision + 1` bits
+    /// (`exp_decide`), the value is the rounding of its midpoint, which is the spec's (`ExpValue`'s
+    /// `exp_in`). Otherwise `None`, as when |x| is past this layer's range.
+    fn exp_round(negative: bool, m: &Nat, e: i64, q: u64, precision: u64, mode: Mode, w: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        requires sizes { (1 ≤ w) × (w < 2 ^ 31) }
+        ensures {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision) × specs.ExpValue mode precision q (specs.big_fin negative m.now e) (specs.value_of v)
+        }
+    {
+        let k = e as i128 - q as i128;
+        if (k > 90) | (k < -(1i128 << 12)) {
+            return None;
+        }
+        let one = Nat::from_u64(1);
+        let a = if k > 0 { m.shl(k as u64) } else { m.clone() };
+        let d = if k < 0 { one.shl((-k) as u64) } else { one.clone() };
+        let (lo, g, hi, h, wk) = match exp_at(&a, &d, w) {
+            Some((lo, g, hi, h, wk, _n)) => (lo, g, hi, h, wk),
+            None => {
+                return None;
+            }
+        };
+        let decided = if negative {
+            if lo.is_zero() | hi.is_zero() {
+                return None;
+            }
+            let r = 2 * wk + 2;
+            let big = one.shl(r);
+            let rlo = big.divrem(&hi).0;
+            let (q2, r2) = big.divrem(&lo);
+            let rhi = if r2.is_zero() { q2 } else { q2.add(&one) };
+            exp_decide(&rlo, wk as u128, r as u128 + h, &rhi, wk as u128, r as u128 + g, precision)
+        } else {
+            exp_decide(&lo, g, wk as u128, &hi, h, wk as u128, precision)
+        };
+        match decided {
+            Some((nq, ee)) => Some(BigFloat::from_exact(precision, mode, false, &nq.mul_small_add(2, 1), ee - 1)),
+            None => None,
+        }
+    }
+
+    /// log self, rounded to `precision` bits by `mode`, as MPFR's mpfr_log (`specs.LogValue`, #1449): NaN
+    /// for NaN, -∞ and below zero, -∞ for ±0, +∞ for +∞, and exactly +0 for 1. Otherwise Ziv's strategy:
+    /// an approximation, unproved, and then a proof of the interval around it by the spec's brackets of
+    /// the exponential at its ends (`log_round`). `None` when `fuel` rounds don't decide it, and for now
+    /// for an `x` of more than 2^24 bits, never a wrong digit.
+    pub fn log(&self, precision: u64, mode: Mode, fuel: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures sound {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision) × specs.LogValue mode precision (specs.precision_of self.now) (specs.value_of self.now) (specs.value_of v)
+        }
+    {
+        match self.class {
+            Class::Nan => Some(BigFloat::nan(precision)),
+            Class::Inf => {
+                if self.negative {
+                    Some(BigFloat::nan(precision))
+                } else {
+                    Some(BigFloat::inf(precision, false))
+                }
+            }
+            Class::Zero => Some(BigFloat::inf(precision, true)),
+            Class::Finite => {
+                if self.negative {
+                    return Some(BigFloat::nan(precision));
+                }
+                if precision >= (1u64 << 30) {
+                    return None;
+                }
+                let mut w = precision + 32;
+                let mut left = fuel;
+                while left > 0 {
+                    left -= 1;
+                    match BigFloat::log_round(&self.mantissa, self.exponent, self.precision, precision, mode, w) {
+                        Some(x) => {
+                            return Some(x);
+                        }
+                        None => {}
+                    }
+                    if w >= (1u64 << 30) {
+                        return None;
+                    }
+                    w = 2 * w;
+                }
+                None
+            }
+        }
+    }
+
+    /// log 2 rounded to `precision` bits by `mode`, as MPFR's mpfr_const_log2 (#1449): `log` of 2.
+    pub fn const_log2(precision: u64, mode: Mode, fuel: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures sound {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision) × specs.LogValue mode precision 2 (specs.round_exact Nearest 2 false 2 (pos 0)) (specs.value_of v)
+        }
+    {
+        BigFloat::from_bigint(&BigInt::from_i64(2), 2, Mode::Nearest).log(precision, mode, fuel)
+    }
+
+    /// One round of Ziv's strategy for log x, `x = m × 2^(e - q)` above zero (#1449). An approximation t
+    /// of log x comes from `ex·log 2 + 2·atanh((m' - 1)/(m' + 1))` in fixed point, for `x = m'·2^ex` with
+    /// m' in [1, 2) (`atanh_fixed`); nothing rests on it but the chance to decide. Its top `precision + 1`
+    /// bits give an interval (n, n+1)·2^E around |t|, and the round answers only when the spec's brackets
+    /// of the exponential at the ends put x strictly between them (`exp_at`, `lt_scaled`): `LogValue`'s
+    /// `log_above`, or below 1, `log_below`.
+    fn log_round(m: &Nat, e: i64, q: u64, precision: u64, mode: Mode, w: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        requires sizes { (1 ≤ w) × (w < 2 ^ 31) }
+        ensures {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision) × specs.LogValue mode precision q (specs.big_fin false m.now e) (specs.value_of v)
+        }
+    {
+        let k = e as i128 - q as i128;
+        let wm = m.bit_length();
+        if (wm == 0) | (wm >= (1u128 << 24)) {
+            return None;
+        }
+        let kp: u128 = if k > 0 { k as u128 } else { 0 };
+        let kn: u128 = if k < 0 { (-k) as u128 } else { 0 };
+        let one = Nat::from_u64(1);
+        let half = one.shl(wm as u64 - 1);
+        if m.less(&half) {
+            return None;
+        }
+        // x = m'·2^ex with m' = m / 2^(wm - 1) in [1, 2): x is 1 when m' is and ex is 0.
+        let ex = k + wm as i128 - 1;
+        if !half.less(m) {
+            if ex == 0 {
+                return Some(BigFloat::zero(precision, false));
+            }
+        }
+        let big_w = w + wm as u64 + 128;
+        let y = m.sub(&half).shl(big_w).divrem(&m.add(&half)).0;
+        let at = atanh_fixed(&y, big_w);
+        let ln2 = atanh_fixed(&one.shl(big_w).divrem_small(3).0, big_w).mul_small_add(2, 0);
+        let exm = if ex > 0 { ex as u128 } else { (-ex) as u128 };
+        if exm >= (1u128 << 64) {
+            return None;
+        }
+        let scaled = ln2.mul(&Nat::from_u64(exm as u64));
+        let plus = if ex > 0 { at.mul_small_add(2, 0).add(&scaled) } else { at.mul_small_add(2, 0) };
+        let minus = if ex > 0 { Nat::zero() } else { scaled };
+        let s = plus.less(&minus);
+        let mag = if s { minus.sub(&plus) } else { plus.sub(&minus) };
+        let wmag = mag.bit_length();
+        if (wmag == 0) | (wmag >= (1u128 << 40)) {
+            return None;
+        }
+        let n = mag.shl(precision + 1).shr(wmag as u64);
+        if n.bit_length() < precision as u128 + 1 {
+            return None;
+        }
+        let ee = wmag as i128 - (precision as i128 + 1) - big_w as i128;
+        let n1 = n.add(&one);
+        // The ends' exponentials: e^(n·2^E) below x and e^((n+1)·2^E) above it, or below 1,
+        // e^-((n+1)·2^E) below x and e^-(n·2^E) above it.
+        let ep: u64 = if ee > 0 { ee as u64 } else { 0 };
+        let en: u64 = if ee < 0 { (-ee) as u64 } else { 0 };
+        let d = one.shl(en);
+        let lower = if s { n1.shl(ep) } else { n.shl(ep) };
+        let upper = if s { n.shl(ep) } else { n1.shl(ep) };
+        let (blo, bg, bhi, bh, bw) = match exp_at(&lower, &d, w) {
+            Some((lo, g, hi, h, wk, _n)) => (lo, g, hi, h, wk),
+            None => {
+                return None;
+            }
+        };
+        let (alo, ag, ahi, ah, aw) = match exp_at(&upper, &d, w) {
+            Some((lo, g, hi, h, wk, _n)) => (lo, g, hi, h, wk),
+            None => {
+                return None;
+            }
+        };
+        let below = if s { lt_scaled(&one, kn + bw as u128, &m.mul(&blo), kp + bg) } else { lt_scaled(&bhi, bh + kn, m, kp + bw as u128) };
+        if !below {
+            return None;
+        }
+        let above = if s { lt_scaled(&m.mul(&ahi), kp + ah, &one, kn + aw as u128) } else { lt_scaled(m, kp + aw as u128, &alo, ag + kn) };
+        if !above {
+            return None;
+        }
+        Some(BigFloat::from_exact(precision, mode, s, &n.mul_small_add(2, 1), ee - 1))
+    }
+
     /// The order of two finite magnitudes (`specs.abs_cmp`, `mag_cmp` at their last bits): by MPFR
     /// exponent first, since a mantissa has exactly its precision's bits; at one exponent, by the
     /// mantissas aligned.
@@ -909,6 +1191,242 @@ impl BigFloat {
         let least = Nat::from_u64(1).shl(precision - 1);
         BigFloat { precision, class: Class::Finite, negative, mantissa: least, exponent: EMIN as i64 }
     }
+}
+
+/// The numerator and denominator of L_n(a/dd) (`specs.exp_num`, `specs.exp_den`), and a^n (#1449).
+fn exp_series(a: &Nat, dd: &Nat, n: u64) -> (Nat, Nat, Nat)
+    ensures { (result.0 ≡ specs.exp_num a.now dd.now n) × (result.1 ≡ specs.exp_den a.now dd.now n) × (result.2 ≡ a.now ^ n) }
+{
+    let mut num = Nat::from_u64(1);
+    let mut den = Nat::from_u64(1);
+    let mut pw = Nat::from_u64(1);
+    let mut i: u64 = 0;
+    while i < n {
+        i += 1;
+        let c = dd.mul_small_add(i, 0);
+        pw = pw.mul(a);
+        num = num.mul(&c).add(&pw);
+        den = den.mul(&c);
+    }
+    (num, den, pw)
+}
+
+/// How many terms of the series to sum at `w` bits, for z = a/dd with `dd` of `wdd` bits and `a` of `wa`
+/// (#1449): each term is at most z/(k+1) of the one before, and z is below 2^(wa - wdd + 1). Only speed
+/// rests on it.
+fn exp_terms(w: u64, wdd: u128, wa: u128) -> u64 {
+    let gap = if wdd > wa.saturating_add(1) { wdd - wa - 1 } else { 1 };
+    let gap = if gap > (1u128 << 32) { 1u64 << 32 } else { gap as u64 };
+    (w.saturating_add(8) / gap).saturating_add(4)
+}
+
+/// Bounds on the spec's brackets of e^(a/d) raised to 2^j, at about `w` bits (#1449): the level j and
+/// z's denominator are the spec's (`exp_level`, `exp_scale`), and the working precision `wk` has room
+/// for the bits that j squarings lose. What `exp` and `log` prove an interval with. `None` past a level
+/// of 90.
+fn exp_at(a: &Nat, d: &Nat, w: u64) -> Option<(Nat, u128, Nat, u128, u64, u64)>
+    requires { (0 < d.now) × (1 ≤ w) × (w < 2 ^ 31) }
+    ensures low {
+        (lo g hi h wk n : ℕ) → result ≡ Some (lo, g, hi, h, wk, n)
+          → lo * 2 ^ g * specs.exp_den a.now (specs.exp_scale a.now d.now) n ^ (2 ^ specs.exp_level a.now d.now)
+            ≤ specs.exp_num a.now (specs.exp_scale a.now d.now) n ^ (2 ^ specs.exp_level a.now d.now) * 2 ^ wk
+    }
+    ensures high {
+        (lo g hi h wk n : ℕ) → result ≡ Some (lo, g, hi, h, wk, n)
+          → (specs.exp_num a.now (specs.exp_scale a.now d.now) n + a.now ^ n) ^ (2 ^ specs.exp_level a.now d.now) * 2 ^ wk
+            ≤ hi * 2 ^ h * specs.exp_den a.now (specs.exp_scale a.now d.now) n ^ (2 ^ specs.exp_level a.now d.now)
+    }
+    ensures fits { (lo g hi h wk n : ℕ) → result ≡ Some (lo, g, hi, h, wk, n) → (g < 2 ^ 92) × (h < 2 ^ 92) × (wk < 2 ^ 32) }
+{
+    let wa = a.bit_length();
+    let wd = d.bit_length();
+    if (wa >= (1u128 << 64)) | (wd >= (1u128 << 64)) {
+        return None;
+    }
+    if wa + 2 > wd + 90 {
+        return None;
+    }
+    let j = if wa + 2 > wd { (wa + 2 - wd) as u64 } else { 0 };
+    let dd = d.shl(j);
+    let wk = w + 2 * j + 16;
+    let n = exp_terms(wk, dd.bit_length(), wa);
+    let (lo, g, hi, h) = exp_bounds(a, &dd, n, j, wk);
+    Some((lo, g, hi, h, wk, n))
+}
+
+/// atanh(y)·2^w roughly, for `y·2^w` with y at most 1/3 (#1449): Σ y^(2k+1)/(2k+1) in fixed point, each
+/// term truncated. Only `log`'s chance to decide a round rests on it.
+fn atanh_fixed(y: &Nat, w: u64) -> Nat
+    requires { w < 2 ^ 40 }
+{
+    let y2 = y.mul(y).shr(w);
+    let mut term = y.clone();
+    let mut sum = Nat::zero();
+    let mut k: u64 = 0;
+    while (k < w) & !term.is_zero() {
+        sum = sum.add(&term.divrem_small(2 * k + 1).0);
+        term = term.mul(&y2).shr(w);
+        k += 1;
+    }
+    sum
+}
+
+/// `true` when `x·2^ex < y·2^ey`; `false` when not, and when the exponents are 2^32 or more apart
+/// (#1449).
+fn lt_scaled(x: &Nat, ex: u128, y: &Nat, ey: u128) -> bool
+    ensures { result ≡ true → x.now * 2 ^ ex < y.now * 2 ^ ey }
+{
+    if ex >= ey {
+        if ex - ey >= (1u128 << 32) {
+            return false;
+        }
+        x.shl((ex - ey) as u64).less(y)
+    } else {
+        if ey - ex >= (1u128 << 32) {
+            return false;
+        }
+        x.less(&y.shl((ey - ex) as u64))
+    }
+}
+
+/// The bits to drop from a bound of at most 2w + 3 bits to keep w + 1 (#1449), and at least `w`, so that
+/// a squared bound's exponent only grows.
+fn drop_bits(x: &Nat, w: u64) -> u64
+    requires { (x.now ≤ 2 ^ (2 * w + 2)) × (w < 2 ^ 32) }
+    ensures { (w ≤ result) × (result ≤ w + 2) × (x.now < 2 ^ (result + (w + 1))) }
+{
+    let wx = x.bit_length();
+    if wx > (2 * w + 1) as u128 { (wx - (w as u128 + 1)) as u64 } else { w }
+}
+
+/// A lower bound with bits dropped (#1449): `x / 2^t`, at most 2^(w+1), and `t`.
+fn drop_down(x: &Nat, w: u64) -> (Nat, u64)
+    requires { (x.now ≤ 2 ^ (2 * w + 2)) × (w < 2 ^ 32) }
+    ensures { (result.0 * 2 ^ result.1 ≤ x.now) × (result.0 ≤ 2 ^ (w + 1)) × (w ≤ result.1) × (result.1 ≤ w + 2) }
+{
+    let t = drop_bits(x, w);
+    (x.shr(t), t)
+}
+
+/// An upper bound with bits dropped (#1449): `x / 2^t` rounded up, at most 2^(w+1), and `t`.
+fn drop_up(x: &Nat, w: u64) -> (Nat, u64)
+    requires { (x.now ≤ 2 ^ (2 * w + 2)) × (w < 2 ^ 32) }
+    ensures { (x.now ≤ result.0 * 2 ^ result.1) × (result.0 ≤ 2 ^ (w + 1)) × (w ≤ result.1) × (result.1 ≤ w + 2) }
+{
+    let t = drop_bits(x, w);
+    (x.round_at(t, Rounding::AwayFromZero), t)
+}
+
+/// Bounds at `w` bits on the spec's brackets raised to 2^j (#1449): `lo·2^g / 2^w` at most
+/// L_n(a/dd)^(2^j), and `hi·2^h / 2^w` at least U_n(a/dd)^(2^j), squared j times with the dropped bits
+/// rounded outward (`drop_down`, `drop_up`). With z = a/dd below 1/2 the brackets start at most 2
+/// (U_n ≤ U_0 = 2, `lemmas/Exp.antt`'s `high-mono`), so each bound keeps to w + 1 bits and each
+/// exponent at most doubles and adds 2.
+fn exp_bounds(a: &Nat, dd: &Nat, n: u64, j: u64, w: u64) -> (Nat, u128, Nat, u128)
+    requires { (2 * a.now < dd.now) × (j ≤ 90) × (1 ≤ w) × (w < 2 ^ 32) }
+    ensures low { result.0 * 2 ^ result.1 * specs.exp_den a.now dd.now n ^ (2 ^ j) ≤ specs.exp_num a.now dd.now n ^ (2 ^ j) * 2 ^ w }
+    ensures high {
+        (specs.exp_num a.now dd.now n + a.now ^ n) ^ (2 ^ j) * 2 ^ w ≤ result.2 * 2 ^ result.3 * specs.exp_den a.now dd.now n ^ (2 ^ j)
+    }
+    ensures fits { (result.1 < 2 ^ 92) × (result.3 < 2 ^ 92) }
+{
+    let (num, den, pw) = exp_series(a, dd, n);
+    let (lo0, hi0) = ratio_bounds(&num, &num.add(&pw), &den, w);
+    let mut lo = lo0;
+    let mut hi = hi0;
+    let mut g: u128 = 0;
+    let mut h: u128 = 0;
+    let mut i: u64 = 0;
+    while i < j {
+        i += 1;
+        let (l2, t) = drop_down(&lo.mul(&lo), w);
+        let (h2, u) = drop_up(&hi.mul(&hi), w);
+        lo = l2;
+        hi = h2;
+        g = 2 * g + (t - w) as u128;
+        h = 2 * h + (u - w) as u128;
+    }
+    (lo, g, hi, h)
+}
+
+/// Bounds on num/den and top/den at `w` bits that divide only den's top w + 8 bits (#2152), so that they
+/// cost the same whatever the series' size: `num·2^w` over those bits plus one (over den itself when no bits
+/// are dropped) is below, `(top + 1)·2^w`
+/// over them is above, and neither is past 2^(w+1), which top ≤ 2·den makes an upper bound by itself.
+fn ratio_bounds(num: &Nat, top: &Nat, den: &Nat, w: u64) -> (Nat, Nat)
+    requires { (0 < den.now) × (num.now ≤ top.now) × (top.now ≤ 2 * den.now) × (w < 2 ^ 32) }
+    ensures low { result.0 * den.now ≤ num.now * 2 ^ w }
+    ensures high { top.now * 2 ^ w ≤ result.1 * den.now }
+    ensures small { (result.0 ≤ 2 ^ (w + 1)) × (result.1 ≤ 2 ^ (w + 1)) }
+{
+    let one = Nat::from_u64(1);
+    let cap = one.shl(w + 1);
+    let wd = den.bit_length();
+    if wd >= (1u128 << 63) {
+        return (Nat::zero(), cap);
+    }
+    let s: u64 = if wd > w as u128 + 8 { (wd - (w as u128 + 8)) as u64 } else { 0 };
+    let dl = den.shr(s);
+    let bump = if s == 0 { Nat::zero() } else { Nat::from_u64(1) };
+    let lo = num.shr(s).shl(w).divrem(&dl.add(&bump)).0;
+    if dl.is_zero() {
+        return (lo, cap);
+    }
+    let (q, r) = top.shr(s).add(&one).shl(w).divrem(&dl);
+    let up = if r.is_zero() { q } else { q.add(&one) };
+    if cap.less(&up) {
+        return (lo, cap);
+    }
+    (lo, up)
+}
+
+/// The interval (n, n+1)·2^E with `n` of `precision + 1` bits that holds a value strictly (#1449), when
+/// `x·2^px / 2^qx` is below it and `y·2^py / 2^qy` above it: `n` is x's top bits, and `E = px + r - qx`
+/// for the `r` bits below them. `None` when the bounds don't decide it, or are too far apart to compare.
+fn exp_decide(x: &Nat, px: u128, qx: u128, y: &Nat, py: u128, qy: u128, precision: u64) -> Option<(Nat, i128)>
+    requires { (px < 2 ^ 96) × (qx < 2 ^ 96) × (py < 2 ^ 96) × (qy < 2 ^ 96) }
+    ensures low { (n : ℕ) (E : ℤ) → result ≡ Some (n, E) → specs.dy_num n E * 2 ^ qx < x.now * 2 ^ px * specs.dy_den E }
+    ensures high { (n : ℕ) (E : ℤ) → result ≡ Some (n, E) → y.now * 2 ^ py * specs.dy_den E < specs.dy_num (n + 1) E * 2 ^ qy }
+    ensures wide { (n : ℕ) (E : ℤ) → result ≡ Some (n, E) → precision + 1 ≤ width n }
+    ensures bounded {
+        (n : ℕ) (E : ℤ) → result ≡ Some (n, E)
+          → (ltb_ℤ (E -ℤ pos 1) (neg_ℤ (pos (2 ^ 100))) ≡ false) × (ltb_ℤ (pos (2 ^ 100)) (E -ℤ pos 1) ≡ false)
+    }
+{
+    let wx = x.bit_length();
+    if wx < precision as u128 + 1 {
+        return None;
+    }
+    let r = wx - (precision as u128 + 1);
+    if r >= (1u128 << 32) {
+        return None;
+    }
+    let n = x.shr(r as u64);
+    if x.low_bits(r as u64).is_zero() {
+        return None;
+    }
+    if n.bit_length() < precision as u128 + 1 {
+        return None;
+    }
+    // y·2^py / 2^qy < (n+1)·2^(px+r) / 2^qx, by comparing y·2^(py+qx) with (n+1)·2^(px+r+qy).
+    let left = py + qx;
+    let right = px + r + qy;
+    let n1 = n.add(&Nat::from_u64(1));
+    let inside = if left >= right {
+        if left - right >= (1u128 << 32) {
+            return None;
+        }
+        y.shl((left - right) as u64).less(&n1)
+    } else {
+        if right - left >= (1u128 << 32) {
+            return None;
+        }
+        y.less(&n1.shl((right - left) as u64))
+    };
+    if !inside {
+        return None;
+    }
+    Some((n, (px + r) as i128 - qx as i128))
 }
 
 /// The width of `n`, which is at most `b`, as a word (#1665): what lets `ziv_decimal` use a width without

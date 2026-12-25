@@ -1,7 +1,7 @@
 //! bigfloat's tests (#1189): arithmetic that is exact, rounding in each mode, and the special values,
 //! as MPFR gives them.
 
-use super::{BigFloat, Class, Mode};
+use super::{ratio_bounds, BigFloat, Class, Mode};
 use bigint::BigInt;
 use expect::{eq, expect_that_pure, prove_that, Env, Failure, Log, Rng};
 use nat::Nat;
@@ -215,6 +215,131 @@ fn past_the_range() -> u8
         let least = BigFloat::from_decimal_ziv(false, &d, -big, 53, Mode::FromZero, 0);
         expect_that_pure!(log, same(&least, &BigFloat::zero(53, false)), eq(false));
         expect_that_pure!(log, same(&BigFloat::from_decimal_ziv(false, &d, big, 53, Mode::FromZero, 0), &BigFloat::inf(53, false)), eq(true));
+        Ok(())
+    }).finish()
+}
+
+/// e^x at 53 bits by Ziv's strategy (#1449), NaN for `None`.
+fn exp53(x: &BigFloat, mode: Mode) -> BigFloat {
+    match x.exp(53, mode, 8) {
+        Some(r) => r,
+        None => BigFloat::nan(53),
+    }
+}
+
+/// Whether `x` is finite with this mantissa and exponent.
+fn is_parts(x: &BigFloat, mantissa: u64, exponent: i64) -> bool {
+    matches!(x.class(), Class::Finite) && x.mantissa().equal(&Nat::from_u64(mantissa)) && x.exponent() == exponent
+}
+
+#[test]
+#[partial]
+fn exponential() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // e = 0x1.5bf0a8b145769p+1 to nearest, and one unit up rounding up; 1/e = 0x1.78b56362cef38p-2.
+        expect_that_pure!(log, is_parts(&exp53(&int!(1), Mode::Nearest), 0x15bf0a8b145769, 2), eq(true));
+        expect_that_pure!(log, is_parts(&exp53(&int!(1), Mode::Up), 0x15bf0a8b14576a, 2), eq(true));
+        expect_that_pure!(log, is_parts(&exp53(&int!(1), Mode::Down), 0x15bf0a8b145769, 2), eq(true));
+        expect_that_pure!(log, is_parts(&exp53(&int!(-1), Mode::Nearest), 0x178b56362cef38, -1), eq(true));
+        expect_that_pure!(log, exp53(&int!(0), Mode::Nearest).eq(&int!(1)), eq(true));
+        expect_that_pure!(log, exp53(&BigFloat::zero(53, true), Mode::Up).eq(&int!(1)), eq(true));
+        expect_that_pure!(log, matches!(exp53(&BigFloat::nan(53), Mode::Nearest).class(), Class::Nan), eq(true));
+        expect_that_pure!(log, matches!(exp53(&BigFloat::inf(53, false), Mode::Nearest).class(), Class::Inf), eq(true));
+        let z = exp53(&BigFloat::inf(53, true), Mode::Nearest);
+        expect_that_pure!(log, matches!(z.class(), Class::Zero) && !z.is_negative(), eq(true));
+        Ok(())
+    }).finish()
+}
+
+/// log x at 53 bits by Ziv's strategy (#1449), NaN for `None`.
+fn log53(x: &BigFloat, mode: Mode) -> BigFloat {
+    match x.log(53, mode, 8) {
+        Some(r) => r,
+        None => BigFloat::nan(53),
+    }
+}
+
+#[test]
+#[partial]
+fn logarithm() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // log 2 = 0x1.62e42fefa39efp-1 to nearest and rounding down, one unit up rounding up; log 1/2 is
+        // its negation, and log 3 = 0x1.193ea7aad030bp+0 to nearest.
+        expect_that_pure!(log, is_parts(&log53(&int!(2), Mode::Nearest), 0x162e42fefa39ef, 0), eq(true));
+        expect_that_pure!(log, is_parts(&log53(&int!(2), Mode::Down), 0x162e42fefa39ef, 0), eq(true));
+        expect_that_pure!(log, is_parts(&log53(&int!(2), Mode::Up), 0x162e42fefa39f0, 0), eq(true));
+        let lh = log53(&dec!(false, 5, -1), Mode::Nearest);
+        expect_that_pure!(log, lh.is_negative() && lh.mantissa().equal(&Nat::from_u64(0x162e42fefa39ef)), eq(true));
+        expect_that_pure!(log, is_parts(&log53(&int!(3), Mode::Nearest), 0x1193ea7aad030b, 1), eq(true));
+        let l2 = match BigFloat::const_log2(53, Mode::Nearest, 8) {
+            Some(r) => r,
+            None => BigFloat::nan(53),
+        };
+        expect_that_pure!(log, is_parts(&l2, 0x162e42fefa39ef, 0), eq(true));
+        let one = log53(&int!(1), Mode::Up);
+        expect_that_pure!(log, matches!(one.class(), Class::Zero) && !one.is_negative(), eq(true));
+        let z = log53(&BigFloat::zero(53, false), Mode::Nearest);
+        expect_that_pure!(log, matches!(z.class(), Class::Inf) && z.is_negative(), eq(true));
+        expect_that_pure!(log, matches!(log53(&int!(-1), Mode::Nearest).class(), Class::Nan), eq(true));
+        expect_that_pure!(log, matches!(log53(&BigFloat::inf(53, true), Mode::Nearest).class(), Class::Nan), eq(true));
+        let i = log53(&BigFloat::inf(53, false), Mode::Nearest);
+        expect_that_pure!(log, matches!(i.class(), Class::Inf) && !i.is_negative(), eq(true));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn exponential_far() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // Past 2^65 e^x overflows to +∞ (to nearest) or underflows to +0; below 2^-55 at 53 bits it is 1
+        // to nearest, one ulp up rounding up, and one ulp below 1 rounding a negative x down (#2175).
+        let big = int!(1).ldexp(70, 53, Mode::Nearest);
+        let over = exp53(&big, Mode::Nearest);
+        expect_that_pure!(log, matches!(over.class(), Class::Inf) && !over.is_negative(), eq(true));
+        let under = exp53(&big.negate(), Mode::Nearest);
+        expect_that_pure!(log, matches!(under.class(), Class::Zero) && !under.is_negative(), eq(true));
+        let tiny = int!(1).ldexp(-100, 53, Mode::Nearest);
+        expect_that_pure!(log, exp53(&tiny, Mode::Nearest).eq(&int!(1)), eq(true));
+        expect_that_pure!(log, is_parts(&exp53(&tiny, Mode::Up), 0x10000000000001, 1), eq(true));
+        expect_that_pure!(log, is_parts(&exp53(&tiny.negate(), Mode::Down), 0x1fffffffffffff, 0), eq(true));
+        expect_that_pure!(log, exp53(&tiny.negate(), Mode::Up).eq(&int!(1)), eq(true));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn ratio_from_top_bits() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // 10^300/(7·10^299) at 64 bits from the denominator's top 72 bits (#2152): the bounds hold
+        // 10/7·2^64 between them, a few units apart. With no bits dropped they are the floor of
+        // num·2^w/den and the ceiling of (top + 1)·2^w/den: 160/7 and 192/7.
+        let den = Nat::from_u64(7).mul(&Nat::from_u64(10).pow(299));
+        let num = Nat::from_u64(10).pow(300);
+        let top = num.add(&Nat::from_u64(1));
+        let (lo, hi) = ratio_bounds(&num, &top, &den, 64);
+        expect_that_pure!(log, num.shl(64).less(&lo.mul(&den)), eq(false));
+        expect_that_pure!(log, hi.mul(&den).less(&top.shl(64)), eq(false));
+        expect_that_pure!(log, Nat::from_u64(4).less(&hi.sub(&lo)), eq(false));
+        let (lo2, hi2) = ratio_bounds(&Nat::from_u64(10), &Nat::from_u64(11), &Nat::from_u64(7), 4);
+        expect_that_pure!(log, (lo2.to_u64(), hi2.to_u64()), eq((Some(22), Some(28))));
         Ok(())
     }).finish()
 }

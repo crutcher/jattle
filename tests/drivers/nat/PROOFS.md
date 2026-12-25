@@ -1,6 +1,6 @@
 # nat_driver: proof ledger
 
-What `nat_driver` claims, and how each claim stands (#369; the format is `tools/python/proof_ledger.py`'s, which reads only the crates under `crates/` until #1096).
+What `nat_driver` claims, and how each claim stands (#369). It is a driver under `tests/` that keeps a ledger, so `tools/typescript/src/proof_ledger.ts` reads it as a crate's (#1096).
 
 | Id | Claim | Status | Rests on |
 |---|---|---|---|

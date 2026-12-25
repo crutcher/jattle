@@ -1,6 +1,13 @@
 //! A string's bytes by index, as Julia 1.14's `base/strings/string.jl` reads a `String` (`specs/Text.antt`,
 //! #744): `thisind`, `nextind`, `iterate` and `getindex`, test for test. Indices are 1-based.
 
+use lexer::scan::same;
+use base::print;
+use lexer::widths::text_width;
+use syntax::messages::push_escaped_char;
+use syntax::escapes::{hex_digits, oct_digits, c_escape};
+use crate::chars::{char_of_point, Coded};
+
 ghost { use Rattle.eval.specs.Text as tx };
 
 /// Byte `i`, or 0 outside the bytes (`tx.at`).
@@ -174,4 +181,250 @@ pub fn last_index(bs: &[u8]) -> u64
         return 0;
     }
     thisind_in(bs, bs.len() as u64)
+}
+
+/// `bs`, `r` times (`tx.rep`, #2120): `repeat(s, r)`'s bytes.
+pub fn rep(bs: &[u8], r: u64) -> Vec<u8>
+    ensures { result ≡ tx.rep bs.now r }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: u64 = 0;
+    while i < r {
+        out.extend_from_slice(bs);
+        i += 1;
+    }
+    out
+}
+
+/// `startswith(a, b)` of two strings (`tx.starts`, #2120).
+pub fn starts(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ tx.starts a.now b.now }
+{
+    if a.len() < b.len() {
+        return false;
+    }
+    let k = b.len();
+    let head = same(&a[..k], b);
+    if k == 0 {
+        return head;
+    }
+    head & (nextind_in(a, k as u64) == k as u64 + 1)
+}
+
+/// `endswith(a, b)` of two strings (`tx.ends`, #2120).
+pub fn ends(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ tx.ends a.now b.now }
+{
+    if a.len() < b.len() {
+        return false;
+    }
+    let from = a.len() - b.len();
+    let tail = same(&a[from..], b);
+    tail & (thisind_in(a, from as u64 + 1) == from as u64 + 1)
+}
+
+/// Whether `t`'s bytes are in `h`'s (`tx.occurs`, #2120), at every offset that fits.
+pub fn occurs(t: &[u8], h: &[u8]) -> bool
+    ensures { result ≡ tx.occurs t.now h.now }
+{
+    if h.len() < t.len() {
+        return false;
+    }
+    let k = t.len();
+    let last = h.len() - k;
+    let mut found = false;
+    let mut i: usize = 0;
+    while i <= last {
+        found = found | same(&h[i..i + k], t);
+        i += 1;
+    }
+    found
+}
+
+/// `c in s` (`tx.has_char`, #2120): some character's start holds `c`.
+pub fn has_char(bs: &[u8], c: u32) -> bool
+    ensures { result ≡ tx.has_char bs.now c }
+{
+    let mut found = false;
+    let mut j: u64 = 1;
+    while j <= bs.len() as u64 {
+        found = found | (isvalid(bs, j) & (iterate_in(bs, j).0 == c));
+        j += 1;
+    }
+    found
+}
+
+/// The first character's start from `i` on that holds `c` (`tx.find_char`, #2120), 0 if none.
+pub fn find_char(bs: &[u8], c: u32, i: u64) -> u64
+    ensures { result ≡ tx.find_char bs.now c i }
+{
+    let mut j = i;
+    while j <= bs.len() as u64 {
+        if isvalid(bs, j) & (iterate_in(bs, j).0 == c) {
+            return j;
+        }
+        j += 1;
+    }
+    0
+}
+
+/// The first index from `i` where `t`'s bytes are in `h`'s (`tx.find_bytes`, #2120), 0 if none.
+pub fn find_bytes(t: &[u8], h: &[u8], i: u64) -> u64
+    requires { (1 ≤ i) × (i ≤ length h.now + 1) }
+    ensures { result ≡ tx.find_bytes t.now h.now i }
+{
+    if h.len() < t.len() {
+        return 0;
+    }
+    let k = t.len();
+    let last = h.len() - k;
+    let mut p = (i - 1) as usize;
+    while p <= last {
+        if same(&h[p..p + k], t) {
+            return p as u64 + 1;
+        }
+        p += 1;
+    }
+    0
+}
+
+/// `reverse(s)` (`tx.rev_upto`, #2120): the characters, last first.
+pub fn reverse(bs: &[u8]) -> Vec<u8>
+    ensures { result ≡ tx.rev_upto bs.now (length bs.now) }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut j: u64 = bs.len() as u64;
+    while 0 < j {
+        if isvalid(bs, j) {
+            print::print_char(&mut out, iterate_in(bs, j).0);
+        }
+        j -= 1;
+    }
+    out
+}
+
+/// No zero byte (`tx.no_zero`, #2120).
+pub fn no_zero(bs: &[u8]) -> bool
+    ensures { result ≡ tx.no_zero bs.now }
+{
+    let mut i: usize = 0;
+    while i < bs.len() {
+        if bs[i] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `_pad_remainder(p, r)` of a string (`tx.pad_rem`, #2120): `p` through the first character where the
+/// width so far reaches `r`.
+pub fn pad_rem(bs: &[u8], r: u64) -> Vec<u8>
+    ensures { result ≡ tx.pad_rem bs.now r }
+{
+    let mut j: u64 = 1;
+    while j <= bs.len() as u64 {
+        if isvalid(bs, j) {
+            let e = nextind_in(bs, j);
+            let head = &bs[..(e - 1) as usize];
+            if r <= text_width(head) as u64 {
+                return head.to_vec();
+            }
+        }
+        j += 1;
+    }
+    bs.to_vec()
+}
+
+/// Julia's `escape_string(s)` (`tx.escape_str`, #2120): each character as `repr` writes it, but `$` as
+/// itself.
+pub fn escape_str(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ tx.escape_str (length bytes.now) bytes.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    // The spec's fuel: at least what is left, and one less each character.
+    let mut fuel = bytes.len();
+    while i < bytes.len() {
+        if bytes[i] == 36 {
+            out.push(36);
+            i += 1;
+        } else {
+            i += push_escaped_char(&mut out, bytes, i);
+        }
+        fuel -= 1;
+    }
+    out
+}
+
+/// One step of `unescape_string(s)` at byte `i` (`tx.unesc_one`, #2120): the bytes written and where
+/// the next step starts, or none for Julia's `ArgumentError`.
+fn unesc_one(bs: &[u8], i: usize) -> Option<(Vec<u8>, usize)>
+    requires { i < length bs.now }
+    ensures { result ≡ tx.unesc_one bs.now i }
+{
+    let b = bs[i];
+    let mut w: Vec<u8> = Vec::new();
+    if (b != 92) | (bs.len() <= i + 1) {
+        w.push(b);
+        return Some((w, i + 1));
+    }
+    let c = bs[i + 1];
+    if (c == 120) | (c == 117) | (c == 85) {
+        let m: u64 = if c == 120 { 2 } else if c == 117 { 4 } else { 8 };
+        let (n, at, k) = hex_digits(bs, m, i + 1, bs.len());
+        if (k == 1) | (1114111 < n) {
+            return None;
+        }
+        if c == 120 {
+            w.push(n as u8);
+        } else {
+            match char_of_point(n) {
+                Coded::Word(x) => print::print_char(&mut w, x),
+                Coded::Threw(_) => {}
+            }
+        }
+        return Some((w, at + 1));
+    }
+    if (48 <= c) & (c <= 55) {
+        let (n, at) = oct_digits(bs, 2, i + 1, bs.len(), (c - 48) as u64);
+        if 255 < n {
+            return None;
+        }
+        w.push(n as u8);
+        return Some((w, at + 1));
+    }
+    if (c == 39) | (c == 36) | (c == 96) {
+        return None;
+    }
+    match c_escape(c) {
+        Some(v) => {
+            w.push(v);
+            Some((w, i + 2))
+        }
+        None => None,
+    }
+}
+
+/// Julia's `unescape_string(s)` (`tx.unescape`, #2120), or none for its `ArgumentError`.
+pub fn unescape(bs: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ tx.unescape bs.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let mut fuel = bs.len();
+    while fuel > 0 {
+        if bs.len() <= i {
+            return Some(out);
+        }
+        match unesc_one(bs, i) {
+            None => return None,
+            Some((w, j)) => {
+                out.extend_from_slice(&w);
+                i = j;
+            }
+        }
+        fuel -= 1;
+    }
+    Some(out)
 }

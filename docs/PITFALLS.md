@@ -138,6 +138,14 @@ belongs to.
   - **A long chain of calls with an `if` in it** may need a `prove!` partway, to split it. Inside a
     body, `s.old` is what a `&mut s` points to now.
 
+- **A guard in front of a spec that other crates compute must test the operation before the arguments**
+  (#2057, two build cycles of `lower`). `lower`'s proofs compute eval's `call_full` for a builtin's
+  literal name with symbolic arguments. A guard written `g (v ∷ vs) = …`, by cases on the argument list,
+  is stuck there, and every such proof fails far from the edit; `scalar_op o && head_unscalar vs` reduces
+  to `false` from the operation alone. A guard for an operation that a proof runs on a symbolic value
+  (`!` in `reval-iter_r`) goes inside that operation's own cases instead, as `unary` has `!f`. Build
+  `//crates/verne/lower` after any change to `call_full` or `refusing`.
+
 ## Rattle code and contracts
 
 - **A `ghost { from … use }` takes a constructor only under its declared name.** AnTT files accept
@@ -373,8 +381,11 @@ a sibling layer, so the rule is what to do before handing off.
   in one day repaired `canon`, `op_of` and hand-kept ranges in `eval/src/builtins.rt` (#744's layers,
   #1556, #1574 and #1583). Since #1766 a builtin is a row of `eval/builtins.tsv`, numbered by its
   place, and the rest is generated: after a rebase that merged two layers' rows, rerun
-  `bun tools/typescript/src/builtins_table.ts` and take its outputs, never either side's. Handwritten
-  code still compares op numbers until `is_<key>` predicates replace them (#1766's next layer).
+  `bun tools/typescript/src/builtins_table.ts` and take its outputs, never either side's. Test an
+  operation with its generated `ops::is_<key>(o)` (spec `ops.is_<key>`, `ops.OP_<KEY>`), never
+  `o == N`: a number, even a named constant, ends up in the goal's name (`if-o-eq36`), and the
+  predicate's goal is `if-is_colon` (#1766). `builtins.rt`'s `call` chain still has numbers until
+  #1766's last layer.
 - **A change to a driver's wire format lands alone, first.** The `types` driver moved from hex text to
   bytes while three sibling layers added ops in the old format; the driver, `types.jl` and three
   generators each needed a repair in the batch (#1664).
@@ -555,5 +566,5 @@ a sibling layer, so the rule is what to do before handing off.
 
 A crate's `specs/Allows.antt` keys its rows by path, so a root function named `tests` falls under the
 `("tests", unrestricted)` row that is meant for the test module. Its callers then can't prove they do
-nothing else (`goal tests-effects: DoesNoOther (tests-allows …)`). `limits`' test-runner profile is
+nothing else (`goal tests-effects: DoesNoOther (tests-allows …)`). `semantics`' test-runner profile is
 `testing()` for this reason (#1251). Don't name a public function after a module that has a row.

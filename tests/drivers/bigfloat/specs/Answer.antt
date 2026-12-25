@@ -1,0 +1,409 @@
+-- What bigfloat_driver answers (#1883): its operands, as the line's words read them, and the text of
+-- a float (`FloatText`), as `BigFloat`'s accessors give its parts (#1954).
+mod Answer where
+from Prim.Native.Nat use ℕ, ◌^◌, ◌%◌, ◌-◌, ◌+◌, ◌*◌, ◌/◌
+from RattleGenerated.Prelude use Bool, true, false, cond, eqb, ltb, leb, not, ◌&&◌, ◌||◌, Option, Some, None, ◌⊎◌
+from RattleGenerated.Prelude use Result, Ok, Err, length
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+from native.List use get_elem?
+from RattleIntegers.Integer use ℤ, pos, neg_ℤ, magnitude, ltb_ℤ, eqb_ℤ, ◌+ℤ◌, ◌-ℤ◌
+from Rattle.bigint.specs use within, read_signed
+from Rattle.bigfloat.types use Class, Nan, Inf, Zero, Finite, Mode, Nearest, ToZero, FromZero, Up, Down
+from Rattle.bigfloat.specs use Big, Mp, mp, round_exact, ldexp_value, class_of, negative_of, mantissa_of, exponent_of,
+    precision_of, value_of, ExpValue, LogValue, to_int_value, eq_value, lt_value, le_value, total_cmp, mul_value, add_value, div_value,
+    sqrt_value, fma_value, of_float_value, to_f64_bits, decimal_value, neg_big
+from Rattle.nat.specs use read, of_digits, width
+from Rattle.numtext.specs use text_of, text_exact, parse_stopped, parse_result, dec_exp, scale_round
+from Rattle.numtext.types use ParseError, Invalid, TooLarge
+from Rattle.core.specs.Numbers.F64 use to_bits, from_bits
+from Rattle.driver.specs.Answers use When, is
+
+-- ---- Operands
+
+-- An operand, or 0 if there is none.
+abbrev pub or_zero : Option ℤ → ℤ
+or_zero None = pos 0
+or_zero (Some z) = z
+
+-- Operand `i`: the line's word `i`, the operation being word 0, so `xs`'s item `i - 1`; 0 if there
+-- are fewer.
+abbrev pub int : List ℤ → ℕ → ℤ
+int xs i = cond (ltb 0 i) (or_zero (get_elem? xs (i - 1))) (pos 0)
+
+-- The lowest 64 bits of operand `i`'s magnitude: a precision, a mode, a count or a float's bits.
+abbrev pub word_at : List ℤ → ℕ → ℕ
+word_at xs i = magnitude (int xs i) % 2 ^ 64
+
+-- Operand `i` as a signed word, or none if it doesn't fit.
+abbrev pub signed : List ℤ → ℕ → Option ℤ
+signed xs i = within (neg_ℤ (pos (2 ^ 63))) (pos (2 ^ 63)) (int xs i)
+
+-- The precisions that `BigFloat`'s operations take: 1 to 2^62 − 1.
+abbrev pub fits : ℕ → Bool
+fits p = cond (leb 1 p) (ltb p (2 ^ 62)) false
+
+-- The mode that a word names: 0 Nearest, 1 ToZero, 2 FromZero, 3 Up, and Down for the rest.
+abbrev pub mode_of : ℕ → Mode
+mode_of k = cond (eqb k 0) Nearest (cond (eqb k 1) ToZero (cond (eqb k 2) FromZero (cond (eqb k 3) Up Down)))
+
+-- `a` at precision `p` to nearest, as `BigFloat::from_bigint`.
+abbrev pub from_int : ℤ → ℕ → Mp
+from_int a p = mp p (round_exact Nearest p (ltb_ℤ a (pos 0)) (magnitude a) (pos 0))
+
+-- `a × 2^k` at precision `p`, `a` to nearest and then scaled, as `bigfloat.jl`'s `scaled`.
+abbrev pub scale : ℤ → ℕ → ℤ → Mp
+scale a p k = mp p (ldexp_value Nearest p p (round_exact Nearest p (ltb_ℤ a (pos 0)) (magnitude a) (pos 0)) k)
+
+-- `scale` of operands `ia` and `ik`, or none if `k` doesn't fit a word.
+abbrev pub scaled_by : ℤ → ℕ → Option ℤ → Option Mp
+scaled_by _ _ None = None
+scaled_by a p (Some k) = Some (scale a p k)
+
+abbrev pub scaled : List ℤ → ℕ → ℕ → ℕ → Option Mp
+scaled xs ia p ik = scaled_by (int xs ia) p (signed xs ik)
+
+-- ---- A float's text
+
+-- A `-` before a negative number, and nothing before the rest.
+abbrev pub minus : Bool → List ℕ
+minus true = 45 ∷ []
+minus false = []
+
+-- The text of a float with these parts: `nan`; `inf` or `0` with its sign; or `[-]M:E` for
+-- `± 0.M × 2^E`, M in hex and E in decimal with its sign. A NaN's sign isn't read: a value has none.
+abbrev pub Texts : Class → Bool → ℕ → ℤ → List ℕ → Type 0
+Texts Nan _ _ _ t = t ≡ bytes "nan"
+Texts Inf s _ _ t = t ≡ cond s (bytes "-inf") (bytes "inf")
+Texts Zero s _ _ t = t ≡ cond s (bytes "-0") (bytes "0")
+Texts Finite s m e t =
+  (tm : List ℕ) × (te : List ℕ) × (t ≡ minus s ++ (tm ++ (58 ∷ (minus (ltb_ℤ e (pos 0)) ++ te))))
+    × (read 16 tm ≡ Some m) × (read 10 te ≡ Some (magnitude e))
+
+-- `t` is the text of the value `v`.
+abbrev pub FloatText : List ℕ → Big → Type 0
+FloatText t v = Texts (class_of v) (negative_of v) (mantissa_of v) (exponent_of v) t
+
+-- ---- The answers' parts
+
+-- Whether a class is NaN, or finite.
+abbrev pub nan_class : Class → Bool
+nan_class Nan = true
+nan_class _ = false
+
+abbrev pub finite_class : Class → Bool
+finite_class Finite = true
+finite_class _ = false
+
+-- `toint`'s answer: the integer in signed hex, or `toolarge` for a finite value that has none and
+-- `none` for the rest.
+abbrev pub IntText : Option ℤ → Big → List ℕ → Type 0
+IntText (Some n) _ t = read_signed 16 t ≡ Some n
+IntText None v t = t ≡ cond (finite_class (class_of v)) (bytes "toolarge") (bytes "none")
+
+-- A test's answer: `1` or `0`.
+abbrev pub bit : Bool → ℕ
+bit b = cond b 49 48
+
+-- `cmp`'s answer, `eq_lt_le_cmp`: three tests and the total order's sign.
+abbrev pub compared : ℕ → Big → ℕ → Big → List ℕ
+compared p v q w =
+  let c = total_cmp p v q w in
+  bit (eq_value p v q w) ∷ 95 ∷ bit (lt_value p v q w) ∷ 95 ∷ bit (le_value p v q w) ∷ 95
+    ∷ (minus (ltb_ℤ c (pos 0)) ++ (cond (eqb_ℤ c (pos 0)) 48 49 ∷ []))
+
+-- A Float64's pattern is a NaN's: every exponent bit set, and a fraction that isn't 0.
+abbrev pub nan_bits : ℕ → Bool
+nan_bits b = eqb (b / 2 ^ 52 % 2048) 2047 && not (eqb (b % 2 ^ 52) 0)
+
+-- `tof64`'s answer: `nan`, or the pattern in hex.
+abbrev pub BitsText : List ℕ → ℕ → Type 0
+BitsText t b = When (nan_bits b) (t ≡ bytes "nan") (read 16 t ≡ Some b)
+
+-- `digits:exponent`, both in decimal, the exponent with its sign.
+abbrev pub SciText : List ℕ → ℕ → ℤ → Type 0
+SciText t d e =
+  (td : List ℕ) × (te : List ℕ) × (t ≡ td ++ (58 ∷ (minus (ltb_ℤ e (pos 0)) ++ te)))
+    × (read 10 td ≡ Some d) × (read 10 te ≡ Some (magnitude e))
+
+-- Out of the range `[-131072, 131072]` that `sci` takes.
+abbrev pub wide : ℤ → Bool
+wide k = ltb_ℤ k (neg_ℤ (pos 131072)) || ltb_ℤ (pos 131072) k
+
+-- `sci`'s answer for `|v| = num/den`: `m` digits of it rounded, and its decimal exponent, the digits
+-- carried to `10^(m-1)` and the exponent up one when they round to `10^m`.
+abbrev pub SciDigits : List ℕ → ℕ → ℕ → ℕ → Type 0
+SciDigits t num den m =
+  let e = dec_exp num den in
+  let k = pos m -ℤ pos 1 -ℤ e in
+  When (wide k) (t ≡ bytes "toolarge") (
+    let d = scale_round num den k in
+    When (eqb d (10 ^ m)) (SciText t (10 ^ (m - 1)) (e +ℤ pos 1)) (SciText t d e))
+
+-- `sci`'s answer for a finite value `0.mt × 2^e` at precision `p`, as `num/den` with
+-- `num/den = mt × 2^(e - p)`.
+abbrev pub SciFinite : List ℕ → ℕ → ℕ → ℤ → ℕ → Type 0
+SciFinite t p mt e m =
+  let k = e -ℤ pos p in
+  When (wide k) (t ≡ bytes "toolarge") (
+    let num = cond (ltb_ℤ (pos 0) k) (mt * 2 ^ magnitude k) mt in
+    let den = cond (ltb_ℤ k (pos 0)) (2 ^ magnitude k) 1 in
+    When (eqb num 0) (t ≡ bytes "error") (
+      When (leb (2 ^ 62) (width num) || leb (2 ^ 62) (width den)) (t ≡ bytes "toolarge") (
+        SciDigits t num den m)))
+
+-- `sci`'s answer: `special` for a value that isn't finite.
+abbrev pub Sci : List ℕ → ℕ → Big → ℕ → Type 0
+Sci t p v m = When (finite_class (class_of v)) (SciFinite t p (mantissa_of v) (exponent_of v) m) (t ≡ bytes "special")
+
+-- `str`'s answer from one of `numtext`'s texts: it, or why there is none.
+abbrev pub StrOf : Option (List ℕ) → ℕ → List ℕ → Type 0
+StrOf (Some s) _ t = t ≡ s
+StrOf None p t = t ≡ cond (ltb 1048576 p) (bytes "toolarge") (bytes "unsupported")
+
+-- `str`'s answer: `numtext::to_text`'s, which is `text_of` or `text_exact`.
+abbrev pub StrText : List ℕ → ℕ → Big → Type 0
+StrText t p v = StrOf (text_of p v) p t ⊎ StrOf (text_exact p v) p t
+
+-- A parse's answer: the float, or why there is none.
+abbrev pub Parsed : Result Mp ParseError → List ℕ → Type 0
+Parsed (Ok x) t = FloatText t (value_of x)
+Parsed (Err Invalid) t = t ≡ bytes "invalid"
+Parsed (Err TooLarge) t = t ≡ bytes "toolarge"
+
+-- `parse`'s answer for the text's bytes: `numtext::parse`'s, which stops early or reads it all.
+abbrev pub ParseText : List ℕ → List ℕ → ℕ → Mode → Type 0
+ParseText t text p md =
+  When (leb (2 ^ 60) (length text)) (t ≡ bytes "toolarge") (Parsed (parse_stopped md p text) t ⊎ Parsed (parse_result md p text) t)
+
+-- ---- Each operation's answer
+
+-- `error`: a precision that doesn't fit, or a shift that doesn't fit a word.
+abbrev pub Error : List ℕ → Type 0
+Error t = t ≡ bytes "error"
+
+-- The answer from a float that may be missing: `error` if it is.
+abbrev pub OnFloat : Option Mp → (Mp → Type 0) → List ℕ → Type 0
+OnFloat None _ t = Error t
+OnFloat (Some x) k _ = k x
+
+-- The answer from a word that may not fit: `error` if it doesn't.
+abbrev pub OnWord : Option ℤ → (ℤ → Type 0) → List ℕ → Type 0
+OnWord None _ t = Error t
+OnWord (Some k) a _ = a k
+
+-- A Float64 to nearest at precision `p`, from its pattern.
+abbrev pub from_f64 : ℕ → ℕ → Mp
+from_f64 w p = mp p (of_float_value Nearest p (from_bits w))
+
+-- `sqrt`'s answer: `domain` where Julia throws, a NaN from a number that isn't.
+abbrev pub SqrtText : List ℕ → Big → Big → Type 0
+SqrtText t r v = When (nan_class (class_of r) && not (nan_class (class_of v))) (t ≡ bytes "domain") (FloatText t r)
+
+-- `dec`'s bound on the exponent, `DECIMAL_LIMIT`.
+abbrev pub out_of_limit : ℤ → Bool
+out_of_limit e = ltb_ℤ e (neg_ℤ (pos 30000)) || ltb_ℤ (pos 30000) e
+
+-- Each operation's answer, with its operands `xs` (the line's words 1 on).
+
+abbrev pub Frombig : List ℤ → List ℕ → Type 0
+Frombig xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2)) (FloatText t (round_exact (mode_of (w 3)) (w 2) (ltb_ℤ a (pos 0)) (magnitude a) (pos 0))) (Error t)
+
+abbrev pub Mul : List ℤ → List ℕ → Type 0
+Mul xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2) && fits (w 4) && fits (w 5))
+      (FloatText t (mul_value (mode_of (w 6)) (w 5) (w 2) (value_of (from_int a (w 2))) (w 4) (value_of (from_int (int xs 3) (w 4)))))
+      (Error t)
+
+abbrev pub Ldexp : List ℤ → List ℕ → Type 0
+Ldexp xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2) && fits (w 4))
+      (OnWord (signed xs 3) (λ k. FloatText t (ldexp_value (mode_of (w 5)) (w 4) (w 2) (value_of (from_int a (w 2))) k)) t)
+      (Error t)
+
+abbrev pub Toint : List ℤ → List ℕ → Type 0
+Toint xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2))
+      (OnFloat (scaled xs 1 (w 2) 3) (λ x. IntText (to_int_value (mode_of (w 4)) (precision_of x) (value_of x)) (value_of x) t) t)
+      (Error t)
+
+abbrev pub Tointf : List ℤ → List ℕ → Type 0
+Tointf xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2))
+      (IntText (to_int_value (mode_of (w 3)) (w 2) (value_of (from_f64 (w 1) (w 2)))) (value_of (from_f64 (w 1) (w 2))) t)
+      (Error t)
+
+abbrev pub Cmp : List ℤ → List ℕ → Type 0
+Cmp xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2) && fits (w 5))
+      (OnFloat (scaled xs 1 (w 2) 3) (λ x. OnFloat (scaled xs 4 (w 5) 6) (λ y.
+        t ≡ compared (precision_of x) (value_of x) (precision_of y) (value_of y)) t) t)
+      (Error t)
+
+abbrev pub Cmpf : List ℤ → List ℕ → Type 0
+Cmpf xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2) && fits (w 4))
+      (t ≡ compared (w 2) (value_of (from_f64 (w 1) (w 2))) (w 4) (value_of (from_f64 (w 3) (w 4))))
+      (Error t)
+
+abbrev pub Str : List ℤ → List ℕ → Type 0
+Str xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2)) (OnFloat (scaled xs 1 (w 2) 3) (λ x. StrText t (precision_of x) (value_of x)) t) (Error t)
+
+abbrev pub SciOp : List ℤ → List ℕ → Type 0
+SciOp xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2) && not (eqb (w 4) 0))
+      (OnFloat (scaled xs 1 (w 2) 3) (λ x. Sci t (precision_of x) (value_of x) (w 4)) t)
+      (Error t)
+
+abbrev pub Parse : List ℤ → List ℕ → Type 0
+Parse xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2))
+      ((text : List ℕ) × (of_digits 256 text ≡ magnitude a) × ParseText t text (w 2) (mode_of (w 3)))
+      (Error t)
+
+abbrev pub Dec : List ℤ → List ℕ → Type 0
+Dec xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  OnWord (signed xs 2) (λ e.
+      When (fits (w 3) && not (out_of_limit e))
+        (FloatText t (decimal_value (mode_of (w 4)) (w 3) (ltb_ℤ a (pos 0)) (magnitude a) e))
+        (Error t)) t
+
+abbrev pub Decz : List ℤ → List ℕ → Type 0
+Decz xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 3))
+      (OnWord (signed xs 2) (λ e.
+        (t ≡ bytes "unsupported") ⊎ FloatText t (decimal_value (mode_of (w 4)) (w 3) (ltb_ℤ a (pos 0)) (magnitude a) e)) t)
+      (Error t)
+
+abbrev pub Tof64 : List ℤ → List ℕ → Type 0
+Tof64 xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2))
+      (OnFloat (scaled xs 1 (w 2) 3) (λ x. BitsText t (to_bits (from_bits (to_f64_bits (mode_of (w 4)) (precision_of x) (value_of x))))) t)
+      (Error t)
+
+abbrev pub Fromf64 : List ℤ → List ℕ → Type 0
+Fromf64 xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2)) (FloatText t (of_float_value (mode_of (w 3)) (w 2) (from_bits (w 1)))) (Error t)
+
+abbrev pub Fma : List ℤ → List ℕ → Type 0
+Fma xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2) && fits (w 5) && fits (w 8) && fits (w 10))
+      (OnFloat (scaled xs 1 (w 2) 3) (λ x. OnFloat (scaled xs 4 (w 5) 6) (λ y. OnFloat (scaled xs 7 (w 8) 9) (λ z.
+        FloatText t (fma_value (mode_of (w 11)) (w 10) (precision_of x) (value_of x) (precision_of y) (value_of y)
+          (precision_of z) (value_of z))) t) t) t)
+      (Error t)
+
+abbrev pub Sqrt : List ℤ → List ℕ → Type 0
+Sqrt xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2) && fits (w 4))
+      (OnFloat (scaled xs 1 (w 2) 3) (λ x. SqrtText t (sqrt_value (mode_of (w 5)) (w 4) (precision_of x) (value_of x)) (value_of x)) t)
+      (Error t)
+
+-- A value that `BigFloat` gives or doesn't, by fuel or range: `none`, or a float `v` of precision `p`
+-- for which `Spec v` holds, written as `FloatText`.
+abbrev pub MaybeFloat : ℕ → (Mp → Type 0) → List ℕ → Type 0
+MaybeFloat p Spec t = (t ≡ bytes "none") ⊎ ((v : Mp) × (precision_of v ≡ p) × Spec v × FloatText t (value_of v))
+
+-- `exp`'s answer (#1449): `ExpValue` of x, or `none` where `BigFloat::exp` doesn't answer.
+abbrev pub ExpOp : List ℤ → List ℕ → Type 0
+ExpOp xs t =
+  let w = word_at xs in
+  When (fits (w 2) && fits (w 4))
+      (OnFloat (scaled xs 1 (w 2) 3) (λ x.
+        MaybeFloat (w 4) (λ v. ExpValue (mode_of (w 5)) (w 4) (precision_of x) (value_of x) (value_of v)) t) t)
+      (Error t)
+
+-- `log`'s answer (#1449): `LogValue` of x, written as `domain` where it is a NaN from a number (Julia
+-- throws there), or `none` where `BigFloat::log` doesn't answer.
+abbrev pub LogOp : List ℤ → List ℕ → Type 0
+LogOp xs t =
+  let w = word_at xs in
+  When (fits (w 2) && fits (w 4))
+      (OnFloat (scaled xs 1 (w 2) 3) (λ x.
+        (t ≡ bytes "none") ⊎ ((v : Mp) × (precision_of v ≡ w 4)
+          × LogValue (mode_of (w 5)) (w 4) (precision_of x) (value_of x) (value_of v)
+          × SqrtText t (value_of v) (value_of x))) t)
+      (Error t)
+
+-- `log2`'s answer (#1449): log 2 at precision `p`, as `const_log2`'s `LogValue` of 2, or `none` if
+-- `fuel` rounds don't decide it.
+abbrev pub Log2Op : List ℤ → List ℕ → Type 0
+Log2Op xs t =
+  let w = word_at xs in
+  When (fits (w 1))
+      (MaybeFloat (w 1) (λ v. LogValue (mode_of (w 2)) (w 1) 2 (round_exact Nearest 2 false 2 (pos 0)) (value_of v)) t)
+      (Error t)
+
+abbrev pub Arith : List ℕ → List ℤ → List ℕ → Type 0
+Arith op xs t =
+  let w = word_at xs in
+  let a = int xs 1 in
+  When (fits (w 2) && fits (w 5) && fits (w 7))
+      (OnFloat (scaled xs 1 (w 2) 3) (λ x. OnFloat (scaled xs 4 (w 5) 6) (λ y.
+        FloatText t (cond (is op "add") (add_value (mode_of (w 8)) (w 7) (precision_of x) (value_of x) (precision_of y) (value_of y))
+          (cond (is op "sub") (add_value (mode_of (w 8)) (w 7) (precision_of x) (value_of x) (precision_of y) (neg_big (value_of y)))
+            (div_value (mode_of (w 8)) (w 7) (precision_of x) (value_of x) (precision_of y) (value_of y))))) t) t)
+      (Error t)
+
+-- What bigfloat_driver answers to operation `op` with operands `xs` (the line's words 1 on): each
+-- branch is one of `tools/julia/difftest/bigfloat.jl`'s operations, as `answer` takes them, with
+-- `error` where a precision doesn't fit (`fits`) or a shift doesn't fit a word (`signed`).
+abbrev pub Answer : List ℕ → List ℤ → List ℕ → Type 0
+Answer op xs t =
+  let n = length xs + 1 in
+  When (is op "frombig") (Frombig xs t) (
+  When (is op "mul" && leb 7 n) (Mul xs t) (
+  When (is op "ldexp" && leb 6 n) (Ldexp xs t) (
+  When (is op "toint" && leb 5 n) (Toint xs t) (
+  When (is op "tointf" && leb 4 n) (Tointf xs t) (
+  When (is op "cmp" && leb 7 n) (Cmp xs t) (
+  When (is op "cmpf" && leb 5 n) (Cmpf xs t) (
+  When (is op "str" && leb 4 n) (Str xs t) (
+  When (is op "sci" && leb 5 n) (SciOp xs t) (
+  When (is op "parse" && leb 4 n) (Parse xs t) (
+  When (is op "dec" && leb 5 n) (Dec xs t) (
+  When (is op "decz" && leb 5 n) (Decz xs t) (
+  When (is op "tof64" && leb 5 n) (Tof64 xs t) (
+  When (is op "fromf64" && leb 4 n) (Fromf64 xs t) (
+  When (is op "fma" && leb 12 n) (Fma xs t) (
+  When (is op "sqrt" && leb 6 n) (Sqrt xs t) (
+  When (is op "exp" && leb 6 n) (ExpOp xs t) (
+  When (is op "log" && leb 6 n) (LogOp xs t) (
+  When (is op "log2" && leb 4 n) (Log2Op xs t) (
+  When ((is op "add" || is op "sub" || is op "div") && leb 9 n) (Arith op xs t) (
+  t ≡ bytes "unknown"))))))))))))))))))))

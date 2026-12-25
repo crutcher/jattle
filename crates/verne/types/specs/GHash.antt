@@ -1,0 +1,265 @@
+-- The type-hash rule on open types (#1652, item 2): `type_object_id_` (src/builtins.c:431-490 at
+-- v1.14.0-rc1), the `objectid` of a `UnionAll` and of the types inside it, and `type_hash`
+-- (src/jltypes.c:1975-2020) of a type with variables, the wrapper case (`dt->name->wrapper == kj`)
+-- among them. Both read the open store (`GStore.antt`); its `Closed` parts are Stage A's types.
+--
+-- `type_object_id_` differs from `objectid` only where a datatype isn't concrete: it mixes the type
+-- name's `~hash` with its parameters' ids, where `objectid` takes the cached `hash`. A variable is
+-- `(i << 8) + 42`, `i` its binder counted from the innermost; a `UnionAll` mixes its variable's name, its
+-- bounds and its body. `type_hash` unwraps the binders and hashes the body as its cached `hash` was
+-- computed when it was made: a variable as its upper bound.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌
+from RattleGenerated.Prelude use bit_xor
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?, get_or, drop
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl,
+    Param, Declared, Ty, IntValue, BoolValue, SymValue,
+    gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym,
+    builtins-INT64, builtins-BOOL, builtins-NOTHING, builtins-ANYTYPE, builtins-TYPEOFBOTTOM, builtins-UNION, builtins-TYPEEQ,
+    builtins-TYPEEGAL, builtins-TYPENAME_INITS, builtins-TYPENAME_NAME_MODULES, builtins-TYPENAME_PARAM_STARTS,
+    builtins-TYPENAME_PARAM_COUNTS, builtins-TYPENAME_PARAM_LBS, builtins-TYPENAME_PARAM_UBS, build_ids-BUILD_ID_LO,
+    NO_MODULE
+from Rattle.types.specs use typename_name
+from Rattle.types.specs.Flags use isconcretetype, decl_abstract
+use Rattle.types.specs.TypeHash as sth
+use Rattle.base.specs.ObjectId as oi
+use Rattle.base.specs.Hashing as hs
+
+-- ---- `type_object_id_` on Stage A's types
+
+-- A datatype that isn't concrete: its type name's `~hash`, its parameters' ids mixed in (builtins.c:469-476).
+abbrev pub open_dt : ℕ → List ℕ → ℕ
+open_dt tn us = oi.immut_fields (oi.immut_empty tn) us
+
+-- `nothing`'s id, an unbounded `Vararg`'s `N` (builtins.c:478-484).
+abbrev pub nothing_tobj : (ℕ → ℕ → ℕ) → ℕ
+nothing_tobj q = oi.immut_empty (q 2 builtins-NOTHING)
+
+-- A declared type's parameter's id, from the parts' (`o`: 2 a declaration, 1 a type) and `type_hash`
+-- (`q`): an `Int` or a `Bool` by its bytes, a symbol by its own (builtins.c:485-489).
+abbrev pub param_tobj : (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → Param → ℕ
+param_tobj o q (Declared d) = o 2 d
+param_tobj o q (Ty h) = o 1 h
+param_tobj o q (IntValue w) = bit_xor (hs.int64hash w) (q 2 builtins-INT64)
+param_tobj o q (BoolValue b) = bit_xor (oi.int32hash (cond b 1 0)) (q 2 builtins-BOOL)
+param_tobj o q (SymValue s) = hs.symbol_id s
+
+-- Declaration `d`'s: its cached `hash` when it is concrete, else as `open_dt`.
+abbrev pub decl_tobj : (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → List Decl → ℕ → ℕ → Decl → ℕ
+decl_tobj o q ds rt d x =
+  cond (decl_abstract ds d) (open_dt (oi.typename_hash (sth.name_lo rt x) (sth.tn_bytes x)) (map (param_tobj o q) (Decl.params x)))
+    (q 2 d)
+
+-- Node `i`'s: `Any` isn't concrete; `Union{}` and a concrete tuple as `objectid`; a union, `Type{T}` and
+-- `TypeEgal{T}` by their fields (builtins.c:449-458); a tuple that isn't concrete, and a `Vararg` tuple,
+-- as `open_dt`.
+abbrev pub node_tobj : (ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → List Node → List Decl → ℕ → Node → ℕ
+node_tobj o q st ds i Any = open_dt sth.any_tn []
+node_tobj o q st ds i Bottom = oi.immut_empty (q 2 builtins-TYPEOFBOTTOM)
+node_tobj o q st ds i (Nominal d) = o 2 d
+node_tobj o q st ds i (Union xs) = sth.fold_right (λ a b. oi.bitmix (oi.bitmix (q 2 builtins-UNION) a) b) (map (o 1) xs)
+node_tobj o q st ds i (Tuple xs) = cond (isconcretetype st ds i) (q 0 i) (open_dt sth.tuple_tn (map (o 1) xs))
+node_tobj o q st ds i (Vararg xs t) = open_dt sth.tuple_tn (map (o 1) xs ++ (oi.bitmix (o 1 t) (nothing_tobj q) ∷ []))
+node_tobj o q st ds i (TypeOf t) = oi.immut_fields (q 2 builtins-TYPEEQ) (o 1 t ∷ [])
+node_tobj o q st ds i (TypeEgal k t) = oi.immut_fields (q 2 builtins-TYPEEGAL) (o 1 t ∷ [])
+
+-- `type_object_id_` with fuel: `k` 2, declaration `i`'s type; else type `i`.
+abbrev pub tobj : ℕ → List Node → List Decl → ℕ → ℕ → ℕ → ℕ
+tobj zero st ds rt k i = 0
+tobj (suc f) st ds rt k i =
+  cond (eqb k 2)
+    (elim (get_elem? ds i) [ | some x ↦ decl_tobj (tobj f st ds rt) (sth.key (sth.fuel st ds) st ds rt) ds rt i x | none ↦ 0 ])
+    (elim (get_elem? st i) [ | some n ↦ node_tobj (tobj f st ds rt) (sth.key (sth.fuel st ds) st ds rt) st ds i n | none ↦ 0 ])
+
+-- ---- Open types
+
+-- Builtin type name `w`'s hash: its module's build id, 0 where `jl_init_types` made it (as `sth.name_lo`).
+abbrev pub wtn : ℕ → ℕ → ℕ
+wtn rt w =
+  oi.typename_hash
+    (cond (eqb (get_or builtins-TYPENAME_INITS w 0) 1) 0
+      (cond (ltb (get_or builtins-TYPENAME_NAME_MODULES w NO_MODULE) (length build_ids-BUILD_ID_LO))
+        (get_or build_ids-BUILD_ID_LO (get_or builtins-TYPENAME_NAME_MODULES w NO_MODULE) 0) rt))
+    (typename_name w)
+
+-- An applied type's argument's id, from the parts' (`o`) and Stage A's `type_hash` (`q`).
+abbrev pub garg_tobj : (ℕ → ℕ) → (ℕ → ℕ → ℕ) → gstore-GArg → ℕ
+garg_tobj o q (GTy h) = o h
+garg_tobj o q (GInt w) = bit_xor (hs.int64hash w) (q 2 builtins-INT64)
+garg_tobj o q (GBool b) = bit_xor (oi.int32hash (cond b 1 0)) (q 2 builtins-BOOL)
+garg_tobj o q (GSym s) = hs.symbol_id s
+
+-- An open node's `type_object_id_`, from the parts' (`o`), Stage A's (`c`) and Stage A's `type_hash`
+-- (`q`). A variable bound outside the type (`Free`) is a `TypeVar` by its identity: `inthash` of where it
+-- lives, a parameter as ADR 0008's Any class allows.
+abbrev pub node_gtobj : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → gstore-GNode → ℕ
+node_gtobj o c q rt (Closed h) = c h
+node_gtobj o c q rt (App w xs) = open_dt (wtn rt w) (map (garg_tobj o q) xs)
+node_gtobj o c q rt (BVar i) = i * 256 + 42
+node_gtobj o c q rt (Free u) = hs.int64hash u
+node_gtobj o c q rt (All s lb ub b) = oi.bitmix (oi.bitmix (oi.bitmix (hs.symbol_id s) (o lb)) (o ub)) (o b)
+node_gtobj o c q rt (GUnion xs) = sth.fold_right (λ a b. oi.bitmix (oi.bitmix (q 2 builtins-UNION) a) b) (map o xs)
+node_gtobj o c q rt (GTuple xs) = open_dt sth.tuple_tn (map o xs)
+node_gtobj o c q rt (GVararg xs t) = open_dt sth.tuple_tn (map o xs ++ (oi.bitmix (o t) (nothing_tobj q) ∷ []))
+node_gtobj o c q rt (GTypeOf t) = oi.immut_fields (q 2 builtins-TYPEEQ) (o t ∷ [])
+
+abbrev pub gtobj : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → ℕ
+gtobj zero st ds g rt h = 0
+gtobj (suc f) st ds g rt h =
+  elim (get_elem? g h) [
+    | some n ↦ node_gtobj (gtobj f st ds g rt) (tobj (sth.fuel st ds) st ds rt 1) (sth.key (sth.fuel st ds) st ds rt) rt n
+    | none ↦ 0 ]
+
+-- As much fuel as a word holds (2^64 - 1). Shut, so that no check counts it down.
+unfoldable pub gfuel : ℕ
+gfuel = 18446744073709551615
+
+-- `objectid` of an open type: a `UnionAll`'s is `type_object_id_` (builtins.c:514-515).
+abbrev pub g_oid : List Node → List Decl → List gstore-GNode → ℕ → ℕ → ℕ
+g_oid st ds g rt h = gtobj gfuel st ds g rt h
+
+-- ---- `type_hash` of open types
+
+-- Whether Stage A's type `h` is `Union{}`, `Any`, or declaration `d` (a bound coded 0, 1, `2 + d`).
+abbrev pub node_coded : ℕ → Node → Bool
+node_coded k Bottom = eqb k 0
+node_coded k Any = eqb k 1
+node_coded k (Nominal d) = eqb k (d + 2)
+node_coded k other = false
+
+-- Whether open type `h` is the bound coded `k`.
+abbrev pub gnode_coded : List Node → ℕ → gstore-GNode → Bool
+gnode_coded st k (Closed c) = elim (get_elem? st c) [ | some n ↦ node_coded k n | none ↦ false ]
+gnode_coded st k other = false
+
+abbrev pub g_coded : List Node → List gstore-GNode → ℕ → ℕ → Bool
+g_coded st g h k = elim (get_elem? g h) [ | some n ↦ gnode_coded st k n | none ↦ false ]
+
+-- Whether argument `x` is the variable of binder `i`.
+abbrev pub is_bvar : ℕ → gstore-GNode → Bool
+is_bvar i (BVar j) = eqb j i
+is_bvar i other = false
+
+abbrev pub arg_var : List gstore-GNode → ℕ → gstore-GArg → Bool
+arg_var g i (GTy h) = elim (get_elem? g h) [ | some n ↦ is_bvar i n | none ↦ false ]
+arg_var g i other = false
+
+-- Whether the arguments `xs` are the variables of binders `n - 1` down to 0, in order.
+abbrev pub args_vars : List gstore-GNode → ℕ → List gstore-GArg → Bool
+args_vars g n [] = eqb n 0
+args_vars g n (x ∷ xs) = ltb 0 n && (arg_var g (n - 1) x && args_vars g (n - 1) xs)
+
+-- Whether `h`, under binders `k` and on of type name `w`'s parameters, is the rest of `w`'s wrapper: its
+-- binders with the bounds the type name's table gives, then `w` applied to their variables
+-- (`dt->name->wrapper == kj`, jltypes.c:1985).
+abbrev pub wrap_binder : (ℕ → Bool) → List Node → List gstore-GNode → ℕ → ℕ → gstore-GNode → Bool
+wrap_binder p st g w k (All s lb ub b) =
+  g_coded st g lb (get_or builtins-TYPENAME_PARAM_LBS (get_or builtins-TYPENAME_PARAM_STARTS w 0 + k) 0)
+  && (g_coded st g ub (get_or builtins-TYPENAME_PARAM_UBS (get_or builtins-TYPENAME_PARAM_STARTS w 0 + k) 0) && p b)
+wrap_binder p st g w k other = false
+
+abbrev pub wrap_body : List gstore-GNode → ℕ → gstore-GNode → Bool
+wrap_body g w (App v xs) = eqb v w && args_vars g (get_or builtins-TYPENAME_PARAM_COUNTS w 0) xs
+wrap_body g w other = false
+
+abbrev pub wraps : ℕ → List Node → List gstore-GNode → ℕ → ℕ → ℕ → Bool
+wraps zero st g w k h = false
+wraps (suc f) st g w k h =
+  elim (get_elem? g h) [
+    | some n ↦ cond (ltb k (get_or builtins-TYPENAME_PARAM_COUNTS w 0)) (wrap_binder (wraps f st g w (suc k)) st g w k n)
+        (wrap_body g w n)
+    | none ↦ false ]
+
+-- Whether `kj` is type name `w`'s wrapper.
+abbrev pub is_wrapper : List Node → List gstore-GNode → ℕ → ℕ → Bool
+is_wrapper st g kj w = wraps (suc (get_or builtins-TYPENAME_PARAM_COUNTS w 0)) st g w 0 kj
+
+-- Whether the variable `t` admits every type (`typevar_admits_all`, jltypes.c:2024-2031): its lower bound
+-- `Union{}`, and its upper `Any` or such a variable, under the binders `env` (innermost first).
+abbrev pub admits_binder : (List ℕ → ℕ → Bool) → List Node → List gstore-GNode → List ℕ → gstore-GNode → Bool
+admits_binder p st g env (All s lb ub b) = g_coded st g lb 0 && (g_coded st g ub 1 || p env ub)
+admits_binder p st g env other = false
+
+abbrev pub admits_node : (List ℕ → ℕ → Bool) → List Node → List gstore-GNode → List ℕ → gstore-GNode → Bool
+admits_node p st g env (BVar i) = elim (get_elem? env i) [
+  | some a ↦ elim (get_elem? g a) [ | some n ↦ admits_binder p st g (drop (suc i) env) n | none ↦ false ]
+  | none ↦ false ]
+admits_node p st g env other = false
+
+abbrev pub admits : ℕ → List Node → List gstore-GNode → List ℕ → ℕ → Bool
+admits zero st g env t = false
+admits (suc f) st g env t = elim (get_elem? g t) [ | some n ↦ admits_node (admits f st g) st g env n | none ↦ false ]
+
+-- An applied type's argument's `type_hash`, from the parts' (`p`, each its own `kj`) and Stage A's (`q`): an
+-- `Int` or a `Bool` by its `objectid`, a symbol by its own (as `sth.param_key`).
+abbrev pub garg_key : (ℕ → ℕ) → (ℕ → ℕ → ℕ) → gstore-GArg → ℕ
+garg_key p q (GTy h) = p h
+garg_key p q (GInt w) = oi.value_key (bit_xor (hs.int64hash w) (q 2 builtins-INT64))
+garg_key p q (GBool b) = oi.value_key (bit_xor (oi.int32hash (cond b 1 0)) (q 2 builtins-BOOL))
+garg_key p q (GSym s) = oi.value_key (hs.symbol_id s)
+
+-- Binder `a`'s upper bound's `type_hash`, under the binders `env` outside it: a variable's (jltypes.c:1992).
+abbrev pub node_ub : (List ℕ → ℕ → ℕ) → List ℕ → gstore-GNode → ℕ
+node_ub p env (All s lb ub b) = p env ub
+node_ub p env other = 0
+
+abbrev pub ub_key : (List ℕ → ℕ → ℕ) → List gstore-GNode → List ℕ → ℕ → ℕ
+ub_key p g env a = elim (get_elem? g a) [ | some n ↦ node_ub p env n | none ↦ 0 ]
+
+-- Whether `Type{T}`'s `T` is `Type{U}` where `U` admits all.
+abbrev pub typetype : (ℕ → Bool) → gstore-GNode → Bool
+typetype p (GTypeOf u) = p u
+typetype p other = false
+
+abbrev pub typetype_at : List Node → List gstore-GNode → List ℕ → ℕ → Bool
+typetype_at st g env t = elim (get_elem? g t) [ | some n ↦ typetype (admits (suc (length env)) st g env) n | none ↦ false ]
+
+-- An open node's `type_hash`, from the parts' (`p nf env kj h`), Stage A's (`q`) and `nf` (`nofail`),
+-- under the binders `env`, for the call on `kj`:
+-- - a `UnionAll` is its body's, under one more binder (`jl_unwrap_unionall`);
+-- - a variable is its upper bound's, a free one 0 (its bounds aren't in the store);
+-- - an applied type's cached `hash`, made with `nofail` false as it has variables (jltypes.c:2451-2453):
+--   when that is 0, 0 unless `nofail` is set or `kj` is the type name's wrapper, and then the second try
+--   (jltypes.c:1979-1990);
+-- - a tuple's and a `Vararg` tuple's likewise, as Stage A's; a union's with `nofail`, its sides' added;
+-- - `Type{T}` is `typeeq_hash` (jltypes.c:2033-2047): `Core.AnyType`'s where `T` admits all, `TypeEq`'s
+--   for `Type{Type{U}}` where `U` does, else `Type`'s type name and `T`'s hash, 0 for 0.
+abbrev pub node_gkey : (Bool → List ℕ → ℕ → ℕ → ℕ) → (ℕ → ℕ → ℕ) → List Node → List Decl → List gstore-GNode → ℕ → Bool
+  → List ℕ → ℕ → ℕ → gstore-GNode → ℕ
+node_gkey p q st ds g rt nf env kj h (Closed c) = q (cond nf 1 0) c
+node_gkey p q st ds g rt nf env kj h (All s lb ub b) = p nf (h ∷ env) kj b
+node_gkey p q st ds g rt nf env kj h (BVar i) =
+  elim (get_elem? env i) [ | some a ↦ ub_key (λ e u. p nf e u u) g (drop (suc i) env) a | none ↦ 0 ]
+node_gkey p q st ds g rt nf env kj h (Free u) = 0
+node_gkey p q st ds g rt nf env kj h (App w xs) =
+  cond (not (sth.any_zero (map (garg_key (λ x. p false env x x) q) xs)))
+    (oi.typekey_hash (wtn rt w) (map (garg_key (λ x. p false env x x) q) xs))
+    (cond (nf || is_wrapper st g kj w) (oi.typekey_hash (wtn rt w) (map (garg_key (λ x. p true env x x) q) xs)) 0)
+node_gkey p q st ds g rt nf env kj h (GUnion xs) = cond nf (sth.fold_right oi.union_key (map (λ x. p true env x x) xs)) 0
+node_gkey p q st ds g rt nf env kj h (GTuple xs) =
+  cond (not (sth.any_zero (map (λ x. p false env x x) xs)))
+    (oi.typekey_hash sth.tuple_tn (map (λ x. p false env x x) xs))
+    (cond nf (oi.typekey_hash sth.tuple_tn (map (λ x. p true env x x) xs)) 0)
+node_gkey p q st ds g rt nf env kj h (GVararg xs t) =
+  cond (not (sth.any_zero (map (λ x. p false env x x) xs) || eqb (p false env t t) 0))
+    (oi.typekey_hash sth.tuple_tn (map (λ x. p false env x x) xs ++ (oi.vararg_key ∷ p false env t t ∷ [])))
+    (cond nf (oi.typekey_hash sth.tuple_tn (map (λ x. p true env x x) xs ++ (oi.vararg_key ∷ p true env t t ∷ []))) 0)
+node_gkey p q st ds g rt nf env kj h (GTypeOf t) =
+  cond (admits (suc (length env)) st g env t) (q 2 builtins-ANYTYPE) (cond (typetype_at st g env t) (q 2 builtins-TYPEEQ)
+    (cond (eqb (p nf env t t) 0) 0 (oi.typekey_hash (sth.decl_tn rt ds builtins-TYPEEQ) (p nf env t t ∷ []))))
+
+abbrev pub gkey : ℕ → List Node → List Decl → List gstore-GNode → ℕ → Bool → List ℕ → ℕ → ℕ → ℕ
+gkey zero st ds g rt nf env kj h = 0
+gkey (suc f) st ds g rt nf env kj h =
+  elim (get_elem? g h) [ | some n ↦ node_gkey (gkey f st ds g rt) (sth.key (sth.fuel st ds) st ds rt) st ds g rt nf env kj h n | none ↦ 0 ]
+
+-- `jl_type_hash(T)` of an open type: `type_hash` with `nofail` false, the call's `kj` the type itself.
+abbrev pub g_type_key : List Node → List Decl → List gstore-GNode → ℕ → ℕ → ℕ
+g_type_key st ds g rt h = gkey gfuel st ds g rt false [] h h
+
+-- `hash(T, h) = hash(jl_type_hash(T), h)` (base/hashing.jl:45).
+abbrev pub g_hash : List Node → List Decl → List gstore-GNode → ℕ → ℕ → ℕ → ℕ
+g_hash st ds g rt h seed = hs.hash_uint64 (g_type_key st ds g rt h) seed

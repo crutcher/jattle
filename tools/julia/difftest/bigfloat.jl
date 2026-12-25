@@ -89,6 +89,27 @@ OPS = Dict(
         x, y, z = scaled(a, pa, ka), scaled(b, pb, kb), scaled(c, pc, kc)
         show_float(under(() -> fma(x, y, z), p, m))
     end,
+    # The crate's exp gives `none` only for an x below 2^-(2^12) by its scale (exponent less precision)
+    # that isn't below 2^-(p+2), where its answer would need a long series (#2175).
+    "exp" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
+        x = scaled(a, pa, k)
+        if isfinite(x) && !iszero(x)
+            e = exponent(x) + 1
+            (e + p + 2 > 0 && e - precision(x) < -(1 << 12)) && return :none
+        end
+        show_float(under(() -> exp(x), p, m))
+    end,
+    # log (#1449): Julia's log throws a DomainError below zero, where MPFR (and the crate) give NaN.
+    "log" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
+        x = scaled(a, pa, k)
+        try
+            show_float(under(() -> log(x), p, m))
+        catch e
+            e isa DomainError ? :domain : rethrow()
+        end
+    end,
+    # log2 p mode fuel: the crate's fuel is always enough here.
+    "log2" => (p, m, fuel) -> p < 1 ? :error : show_float(under(() -> log(BigFloat(2)), p, m)),
     # Julia's sqrt throws a DomainError below zero, where MPFR (and the crate) give NaN.
     "sqrt" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
         x = scaled(a, pa, k)

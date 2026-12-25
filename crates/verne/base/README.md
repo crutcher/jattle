@@ -20,7 +20,7 @@ beyond M4's (M6 extends these).
 | `ints` | Julia's methods on two integers of any of the ten types or `Bool` (#1645, layer 3), each operand its width (1 for `Bool`), signedness and word (`n.operand`): `arith` (`+ - * & | ⊻` at the promoted type, both operands wrapped), `divs` (`div rem fld cld mod`: Julia's own methods for a `Signed` and an `Unsigned` operand, `mixed_divs`, else at the promoted type; `None` for `DivideError`), `lt` and `eq` (by value), `shift` (of the shifted word's type, by a count of any type), `unary` (`-x`, `~x`), `convert_at`, `value_of`, `wrap_at` and `to_int64` (`Int64(x)`, `None` for `InexactError`). Each finds its result's width and runs `word`'s generic method at that `Word`. |
 | `int_power` | `^` (`specs/IntPower.antt`, #940), called with values: `pow` of `Int64`s, which wraps (`power`, by squaring), 1 or -1 to a negative power, and a `DomainError` with Julia's text for any other base; `bool_pow` of a `Bool` by an `Int64`, a `Bool`. A literal exponent is another function's in Julia, `Base.literal_pow`, which differs for a negative one (`2^-1` is `0.5`): lowering refuses those until it has it. |
 | `print` | Julia's `print` of an `Int64` (`print_int`: a `-`, then the decimal magnitude, `push_decimal`), a `Bool` (`print_bool`) and `nothing` (`print_nothing`), a `Char`'s bytes (`print_char`, `char_bytes`: its top byte, then each next one while a byte below it is set, as Julia's `write(io, ::Char)`, #744), as bytes after what an output `Vec` holds (`specs/Print.antt`). A `Float64` (`print_float`): `NaN` whatever its sign, then the sign, then `Inf`, `0.0`, or its shortest digits (`shortest`) laid out as Julia's `writeshortest` does (`layout`): plain while the decimal point is from 3 places left of the first digit to 6 right (`0.0001`, `123456.789`, `100000.0`), and otherwise `d.ddde±x` (`1.0e6`, `1.5e-7`). `push_escape_raw`: Julia's `escape_raw_string`, for a name printed as `var"…"` (a run of backslashes before a `"` or the end doubled, the `"` escaped). Integers of every width (#1645): `print_word`, a word of its width, signed or not, in decimal (`push_decimal_wide`, forty digits of fuel for 128 bits); `show_hex`, `0x` and a hex digit for each four bits, as `show` writes an unsigned word. |
-| `objectid` | Julia's `objectid` recipe for types and immutable values, the word-level parts (`specs/ObjectId.antt`, #1610), ported from the C at v1.14.0-rc1: `bswap64`, `bitmix` (hashing.h), `int32hash` (hashing.c), `bits_hash` (builtins.c: 1-, 2- and 4-byte signed integers through `int32hash`, 8 bytes through `int64hash`, others through `memhash`), `typename_hash(lo, name)` (datatype.c:85: from the module's `build_id.lo`, 0 for names `jl_init_types` makes), `typekey_hash`'s steps `key_mix`, `key_finish`, `nonzero` and `VARARG_KEY`, with `typekey_hash` of a parameter list (jltypes.c:2062-2085), `union_key`, `typeegal_key`, `value_key` (`type_hash`'s other cases), `svec_fold` (`hash_svec`), `datatype_oid` (a `DataType` with no cached hash) and `immut_id_`'s cases `immut_empty`, `immut_bits`, `immut_fields`. The types crate folds these over a type. Exact where the build id is 0, Profile where it comes from the build-id table (ADR 0008). |
+| `objectid` | Julia's `objectid` recipe for types and immutable values, the word-level parts (`specs/ObjectId.antt`, #1610), ported from the C at v1.14.0-rc1: `bswap64`, `bitmix` (hashing.h), `int32hash` (hashing.c), `bits_hash` (builtins.c: 1, 2 and 4 bytes through `int32hash`, 1 byte sign-extended as an `int8_t`, 2 not, as `jl_load_unaligned_i16` reads a `uint16_t`; 8 bytes through `int64hash`, others through `memhash`), `typename_hash(lo, name)` (datatype.c:85: from the module's `build_id.lo`, 0 for names `jl_init_types` makes), `typekey_hash`'s steps `key_mix`, `key_finish`, `nonzero` and `VARARG_KEY`, with `typekey_hash` of a parameter list (jltypes.c:2062-2085), `union_key`, `typeegal_key`, `value_key` (`type_hash`'s other cases), `svec_fold` (`hash_svec`), `datatype_oid` (a `DataType` with no cached hash) and `immut_id_`'s cases `immut_empty`, `immut_bits`, `immut_fields`. The types crate folds these over a type. Exact where the build id is 0, Profile where it comes from the build-id table (ADR 0008). |
 | `hashing` | Julia's `hash` (`specs/Hashing.antt`, #1543), ported from base/hashing.jl at v1.14.0-rc1 (RFC 09: observable algorithms verbatim): `mix` (`hash_mix`), `hash_uint64` (`hash` of a `UInt64`, and of an `Int64` by its word), `hash_bool`, `hash_bytes` (rapidhash over a byte slice, the `AbstractArray{UInt8}` method) and `hash_integer` (of a sign and a `Nat` magnitude: the magnitude's little-endian bytes, at least one, the sign xored into the seed); across the numeric tower, `hash_float64` (`hash` of a `Float64`), `decompose_float64` and `hash_real` (the generic `hash(x::Real)` on a `decompose` of any size, which `BigInt`, `Rational` and `BigFloat` share, so that equal numbers hash alike; `hash_real_small` for parts of 128 bits). `HASH_SEED` is the seed `hash(x)` uses. `symbol_id` is `objectid` of a `Symbol` from its name's bytes (the hash `jl_symbol` stores: MurmurHash3_x64_128's `memhash`, then `int64hash`, src/symbol.c), which is also its one-argument `hash`; `hash_symbol` is `hash(s, h)` (#1609). The folds of collections (#2040, docs/design/collections.md §5.1): `hash_char`, `hash_string` (the pointer method, the same function as `hash_bytes`), `hash_tuple`, `hash_pair` and `hash_named_tuple` over an `ElemHash` (each element hashed by the caller's rule), and `hash_dict` and `hash_set` over their entries' words, with the seeds `TUPLEHASH_SEED`, `PAIR_SEED`, `HASHA_SEED` and `HASHS_SEED`. `hash` of numbers, characters, strings, symbols and tuples of them is Exact (ADR 0008), so `Dict` order with such keys follows from it. |
 | `slot_table` | `Dict`'s open-addressing table (`specs/SlotTable.antt`, #2042, docs/design/collections.md §5.2), transcribed from base/dict.jl at v1.14.0-rc1: a `Table` of slot bytes (0 empty, 0x7f a tombstone, else `0x80` with the hash's top 7 bits), entry handles and Julia's counters (`ndel`, `count`, `age`, `idxfloor`, `maxprobe`, `popcursor`); `hashindex`, `shorthash7`, `tablesz` (`_tablesz`), `find` (`ht_keyindex`), `probe` (`ht_keyindex2_shorthash!`, with its second loop up to `maxallowed`), `rehash` (`rehash!`), `insert` (`setindex!`: growth when `(count + ndel) * 3 > sz * 2`), `delete` and `delete_at` (`_delete!`, which clears the tombstones before an emptied slot), `skip_deleted`, `pop` (`pop!`), `empty` (`empty!`) and `sizehint` (`sizehint!`). Keys enter as their `hash` words; the caller's `EntryHash` and `EntryMatch` give an entry's hash and compare keys. So the slot layout, and with it iteration order, is Julia's for any key whose `hash` is: Exact for numbers, characters, strings, symbols and tuples of them (ADR 0008). |
 | `shortest` | `shortest(bits)`: a positive finite `Float64`'s shortest decimal, as Julia's Ryu (`Base.Ryu.reduce_shortest`) gives it: the digits (a `Nat`) and the decimal exponent plus 400 (`specs/Shortest.antt`). An exact search over `Nat`, everything scaled by 2^1077 · 10^400: from 10^309 down, the first power of ten at which the float's floor or ceiling lies in its rounding interval (ends included when the significand is even; lopsided at a binade's first float), the nearer of the two, ties to even. Powers of ten above the interval's top are passed by comparison alone. Printing's digits (#289). |
@@ -53,6 +53,56 @@ the crates built on base: `element_is_smaller` (an element of a tuple is smaller
 num den ≡ of_bits binary64 b`), with `near-rounds` (rounding to nearest, ties to even, of a quotient
 within half a unit) and the cases of the bits (`bits-normal`, `bits-edge` at the bottom of a binade,
 `bits-low` for the first binade and the subnormals). eval's `prints-back` builds on it.
+
+[`lemmas/SlotMap.antt`](lemmas/SlotMap.antt), exported as `Rattle.base.specs.Lemmas.SlotMap` for
+`Dict` (#2160): what `specs/SlotTable.antt`'s table means as a collection. Slots round the table, `pos`
+and `dist` (with `pos-zero`, `pos-dist`, `nxt-pos`); `find-sound` (a found slot is full and its entry
+passes the test) and, in a well-formed table, `find-complete` (a full slot whose entry passes the test
+and has the hash is found), from `find_from-sound` and `find_from-reach`. `Wf hs t`, the table's
+invariant: an entry for each slot, at most `max_slots` slots, `count` the full slots (`nfull`),
+`idxfloor` in range with no full slot below it, and each full slot `placed` (its byte is its entry's
+short hash, it is at most `maxprobe` steps from its `home` slot, and no slot on the way is empty);
+`fresh-wf`, `empty-wf`. Iteration: `fulls` (the full slots in order), `skip_from-fulls`, `fulls-head`,
+`fulls-rising` (each slot once), `fulls-sound`, `fulls-complete`; `walk` (`skip_deleted` from a slot,
+then from the slot after each slot met), `walk-all` (from slot 1 it meets `fulls`) and `walk-floor`
+(from `idxfloor` too, in a well-formed table).
+
+[`lemmas/SlotRehash.antt`](lemmas/SlotRehash.antt), exported as `Rattle.base.specs.Lemmas.SlotRehash`
+(#2160, part 2): `rehash-wf` (a `rehash` into a table with room for every entry keeps `Wf`) and
+`rehash-holds` (it keeps exactly the entries `holds` finds in full slots). On the way: `fill-placed`
+(an entry written into a slot that isn't full, with its short hash, reached from its home slot over
+slots that aren't empty, leaves every full slot placed), `place-finds` (`place` stops at the first
+empty slot), `Moving` (the table `rehash` fills: no tombstones, `count` the full slots, each placed)
+with `blank-moving`, `fill-moving`, `moved-moving`, `move-moving` and `moves-moving`, and the entries'
+side, `moved-holds`, `move-holds-at`, `moves-holds` (`held_in`: the old slots' entries); slot helpers
+`pos-range`, `dist-pos`, `pos-before`, `at-set-same`, `at-set-ne`, `keep-nonzero`, `nfull-set`,
+`nfull-le`, `nfull-lt`, `cnt` and `cnt-all`, `tablesz-ge`.
+
+[`lemmas/SlotInsert.antt`](lemmas/SlotInsert.antt), exported as `Rattle.base.specs.Lemmas.SlotInsert`
+(#2160, part 3): `insert-law` (and `insert-ok`, for any number of tries): `insert` of an entry whose
+hash is the key's into a well-formed table gives a well-formed table, and `ins_ok` says what it holds.
+With `Added`, the old entries and the new one, and no entry held before passed the test with the hash
+(`plus`, `absent`). With `Existing x`, the same entries (`same`), `x` among them, passing the test.
+`probe`'s answers: `probe-free` (`free_at`: a slot that isn't full, reached from the key's home slot
+within the new `maxprobe` over slots that aren't empty, from `probe1-free`, `probe2-free` and
+`empty-case`), `probe-absent` (after a free answer no full slot holds the key, by `probe1-find` and
+`find-complete`), `probe-found`. `put-wf`, `put-holds`, `wf-raise`, `settle-wf` (with `grown-room`
+and `tablesz-ge-x`), `rehash-size`, and the branches `ins-at`, `ins-full`, `ins-free-settle`,
+`ins-first`.
+
+[`lemmas/SlotDelete.antt`](lemmas/SlotDelete.antt), exported as `Rattle.base.specs.Lemmas.SlotDelete`
+(#2160, part 4): `delete-at-law`: `delete_at` of a full slot `j` of a well-formed table gives a
+well-formed table that holds exactly the entries of the other full slots (`holds_but`), whether it
+leaves a tombstone (`drop-tomb`) or empties the run back from `j` (`drop-clear`: `Cleared` and
+`clear-back-inv` say what `clear_back` empties, and `run-blocked` that no probe's way to a full slot
+runs into it). `delete-law` (well-formed, holds only what it held) and `delete-gone` (with the key in
+the table once, `once`, `find` misses it after). `pop-law`: the entry of a full slot, and the table
+without it (`popped`), with `wf-floor` for the moved `idxfloor`; `pop-none`: `pop` gives nothing only
+when the table is empty (`floor-empty`). `sizehint-law`: with the count at most `maxv`, the table it
+gives is well-formed and holds the same entries (`hint-room`, by `tablesz-min`). Helpers:
+`skip-from-law`, `skip-law`, `nxt-prv`, `prv-range`, `nxt-range`, `nxt-ne`, `nfull-same`,
+`nfull-drop`, `nfull-zero`, `drop-wf`, `drop-holds`, `grow-min`. Not proved: that `ndel` counts the
+tombstones exactly (`Wf` doesn't track it).
 
 ## How it is checked
 

@@ -112,9 +112,12 @@ def gen_arity(c):
 
 def gen_vtag(c):
     """A value's type: an Int64 most often, then a Float64, a Bool, an integer of another width (4 to 12:
-    `UInt8`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32`, `UInt64`, `Int128`, `UInt128`, #1645), and
-    nothing."""
-    t = [0, 0, 0, 3, 3, 1, 1, 2, 4, 4][c.draw(9)]
+    `UInt8`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32`, `UInt64`, `Int128`, `UInt128`, #1645),
+    nothing, and a kind that is no number (13 to 18, #2057: a symbol, a type, a tuple, a range, a struct's
+    instance, a function)."""
+    t = [0, 0, 0, 3, 3, 1, 1, 2, 4, 4, 13, 13][c.draw(11)]
+    if t == 13:
+        return 13 + c.draw(5)
     return 4 + c.draw(8) if t == 4 else t
 
 
@@ -131,9 +134,56 @@ def gen_vword(c):
     return edgy_word(c)
 
 
+# A division focus (#2166): one call in three is of a dividing or ordering builtin, most often of two
+# integers of other widths and opposite signedness, with small words, half of them negative. `/` of such a
+# pair was wrong for months: each field drawn on its own met one about once in 12,000 cases. The focus is
+# kept on the choices `c`, so a case is still a function of its stream.
+DIVIDING = [34, 34, 34, 34, 34, 3, 5, 7, 8, 9, 20]
+SIGNED_TAGS = [5, 7, 9, 11]
+UNSIGNED_TAGS = [4, 6, 8, 10, 12]
+
+
+def gen_call_builtin(c):
+    """A builtin for a call: `gen_builtin`'s, or one call in three a dividing one (`/` most often, then `÷`,
+    `%`, `mod`, `fld`, `cld` and `<`), which sets the focus."""
+    c.focus = c.draw(2) == 0
+    c.tags = []
+    return DIVIDING[c.draw(len(DIVIDING) - 1)] if c.focus else gen_builtin(c)
+
+
+def gen_call_arity(c):
+    """A call's arity: `gen_arity`'s, or under the focus two, three times in four."""
+    if getattr(c, "focus", False) and c.draw(3) != 0:
+        return 2
+    return gen_arity(c)
+
+
+def gen_call_vtag(c):
+    """A value's type in a call: `gen_vtag`'s, or under the focus, three times in four, an integer of another
+    width: the first of either signedness, each later one of the signedness the one before lacks."""
+    tags = getattr(c, "tags", [])
+    if getattr(c, "focus", False) and c.draw(3) != 0:
+        signed = tags[-1] in UNSIGNED_TAGS if tags and tags[-1] >= 4 else c.draw(1) == 0
+        pool = SIGNED_TAGS if signed else UNSIGNED_TAGS
+        t = pool[c.draw(len(pool) - 1)]
+    else:
+        t = gen_vtag(c)
+    tags.append(t)
+    c.tags = tags
+    return t
+
+
+def gen_call_vword(c):
+    """A value's word in a call: `gen_vword`'s, or under the focus, three times in four, a small one, from
+    -70 to 70."""
+    if getattr(c, "focus", False) and c.draw(3) != 0:
+        return (c.draw(140) - 70) % W
+    return gen_vword(c)
+
+
 # The string builtins (#2120): their count in tools/julia/difftest/eval.jl's STR_NAMES, and the driver's
 # `str_name`. To be ported to TypeScript with the other eval generators (#1989).
-STR_NAMES = 20
+STR_NAMES = 34
 
 
 def gen_str_name(c):
@@ -148,16 +198,18 @@ def gen_str_arity(c):
 
 # The pieces strings are made of. Each is one character as Julia's `iterate` groups bytes: ASCII (letters, a
 # space, the escapes `show` writes, a zero byte), two-, three- and four-byte characters, and bad UTF-8 (a lone
-# continuation byte, a lead cut short, an overlong form, a surrogate, past U+10FFFF, 0xff).
+# continuation byte, a lead cut short, an overlong form, a surrogate, past U+10FFFF, 0xff), and the letters and
+# digits that follow a backslash in an escape (`unescape_string`).
 STR_PIECES = [b"a", b"b", b"Z", b" ", b"\n", b"\t", b'"', b"\\", b"$", b"\x00", "\u00e9".encode(), "\u2200".encode(),
               "\U0001f600".encode(), b"\x80", b"\xbf", b"\xc3", b"\xe2\x88", b"\xf0\x9f\x98", b"\xc0\x80",
-              b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xff"]
+              b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xff", b"x", b"u", b"U", b"7", b"f", b"0"]
 
 
 def gen_str_bytes(c):
-    """A string's bytes: up to eight of `STR_PIECES`."""
+    """A string's bytes: up to eight of `STR_PIECES`, most often two or fewer, so that searches (`occursin`,
+    `startswith`) find a match often enough."""
     out = bytearray()
-    for _ in range(c.draw(8)):
+    for _ in range([0, 1, 1, 1, 2, 2, 3, 5, 8][c.draw(8)]):
         out += STR_PIECES[c.draw(len(STR_PIECES) - 1)]
     return bytes(out)
 
@@ -165,24 +217,40 @@ def gen_str_bytes(c):
 def gen_str_arg(c):
     """A string call's argument, as the driver's `str_arg` reads it: a kind digit, then its payload. A
     `String` most often; an `Int64` index near a string's bounds (-1 to 12, or an edge); a `Char`, one of
-    `STR_PIECES` in Julia's word (the bytes left-aligned), as iterating a string can give it."""
-    k = [2, 2, 2, 1, 1, 3][c.draw(5)]
+    `STR_PIECES` in Julia's word (the bytes left-aligned), as iterating a string can give it; a
+    `UnitRange{Int64}` near a string's bounds, empty sometimes."""
+    k = [2, 2, 2, 1, 1, 3, 4][c.draw(6)]
     if k == 2:
         return int("2" + gen_str_bytes(c).hex(), 16)
     if k == 1:
         i = c.draw(13) - 1 if c.draw(5) else [0, 2**63 - 1, -2**63, 2**62][c.draw(3)]
         return int("1" + format(i % 2**64, "016x"), 16)
+    if k == 4:
+        lo = c.draw(13) - 1
+        hi = lo + c.draw(6) - 2 if c.draw(5) else [-1, 2**63 - 1][c.draw(1)]
+        return int("4" + format(lo % 2**64, "016x") + format(hi % 2**64, "016x"), 16)
     bs = STR_PIECES[c.draw(len(STR_PIECES) - 1)]
     return int("3" + (bs + bytes(4 - len(bs))).hex(), 16)
 
 
+def gen_seq_name(c):
+    """A function of a `seq` line (#2057), by its index in eval.jl's SEQ_NAMES: `length`, `getindex`, `first`,
+    `last`, `iterate`, `lastindex`, `firstindex`."""
+    return c.draw(6)
+
+
 GENERATORS = {
     "intrinsic": gen_intrinsic,
+    "callbuiltin": gen_call_builtin,
+    "callarity": gen_call_arity,
+    "calltag": gen_call_vtag,
+    "callword": gen_call_vword,
     "m4prog": gen_m4_program,
     "builtin": gen_builtin,
     "arity": gen_arity,
     "vtag": gen_vtag,
     "vword": gen_vword,
+    "seqname": gen_seq_name,
     "sname": gen_str_name,
     "sarity": gen_str_arity,
     "sarg": gen_str_arg,
@@ -192,7 +260,8 @@ CRATE = {
     "driver": f"//{crate_path('eval')}/driver:eval_driver_unproved",
     "binary": f"bazel-bin/{crate_path('eval')}/driver/eval_driver_unproved",
     "ops": {
-        "call": ["builtin", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
+        "call": ["callbuiltin", "callarity", "calltag", "callword", "calltag", "callword", "calltag", "callword"],
+        "seq": ["seqname", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
         "run": ["m4prog"],
         "floatlit": ["floatlit"],
         "intr": ["intrinsic", "f64any", "f64any", "f64any"],

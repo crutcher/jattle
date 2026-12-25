@@ -1101,12 +1101,12 @@ fn curly_shape(depth: usize, h: Expr, rev: Vec<Expr>) -> Option<Vec<(Vec<u8>, Op
     Some(acc)
 }
 
-/// How deep a signature's curly may nest (`ds.curly_depth`): the `cli` runtime profile's type depth (RFC 12),
-/// which `limits` proves is at least its parse depth, so that what parses also lowers.
+/// How deep a signature's curly may nest (`ds.curly_depth`): the `cli` `Semantics` profile's type depth (RFC 12),
+/// which `semantics` proves is at least its parse depth, so that what parses also lowers.
 fn type_depth() -> usize
     ensures { result ≡ ds.curly_depth }
 {
-    limits::runtime::cli().limits.type_depth
+    semantics::profile::cli().limits.type_depth
 }
 
 /// A parameter's type (`ds.ptype_of`): a name, or a curly, nested up to `type_depth()`.
@@ -1610,32 +1610,11 @@ fn type_sig(e: Expr) -> Option<(Vec<u8>, Option<Vec<u8>>)>
 }
 
 /// Whether `x` names one of `Core.Intrinsics`' functions that eval runs (`ds.is_intrinsic`, #1595), by
-/// name, so that eval's operation numbers may move.
+/// name: eval's table's intrinsics (#1766).
 pub(crate) fn is_intrinsic(x: &[u8]) -> bool
     ensures { result ≡ ds.is_intrinsic x.now }
 {
-    same(x, b"add_float")
-        | same(x, b"sub_float")
-        | same(x, b"mul_float")
-        | same(x, b"div_float")
-        | same(x, b"neg_float")
-        | same(x, b"abs_float")
-        | same(x, b"copysign_float")
-        | same(x, b"sqrt_llvm")
-        | same(x, b"ceil_llvm")
-        | same(x, b"floor_llvm")
-        | same(x, b"trunc_llvm")
-        | same(x, b"rint_llvm")
-        | same(x, b"fma_float")
-        | same(x, b"muladd_float")
-        | same(x, b"fptosi")
-        | same(x, b"sitofp")
-        | same(x, b"bitcast")
-        | same(x, b"have_fma")
-        | same(x, b"eq_float")
-        | same(x, b"ne_float")
-        | same(x, b"lt_float")
-        | same(x, b"le_float")
+    eval::ops::is_intrinsic_name(x)
 }
 
 /// Whether `m.x`, with `m` desugared, is `Core.Intrinsics.x` or `Base.x` for an intrinsic `x`
@@ -2291,7 +2270,40 @@ fn doc_eq(e: &Expr) -> bool
 fn doc_defines(e: &Expr) -> bool
     ensures { result ≡ ds.doc_defines e.now }
 {
-    doc_kw(e) | doc_eq(e) | (doc_root(Head::Macrocall, e) & fn_def(e))
+    doc_kw(e) | doc_eq(e) | (doc_root(Head::Macrocall, e) & doc_fn_def(e))
+}
+
+/// Whether a macro call's macro keeps a documentable definition (`ds.keeps_def`, #2077): not `@inbounds`
+/// or `@boundscheck`.
+fn keeps_def(e: &Expr) -> bool
+    ensures { result ≡ ds.keeps_def e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::Head(_, _) => match macro_name_of(&p.1) {
+                Some(t) => !(same(&t, b"@inbounds") | same(&t, b"@boundscheck")),
+                None => true,
+            },
+            _ => keeps_def(&p.0),
+        },
+        _ => true,
+    }
+}
+
+/// A definition under macro calls that `Docs` documents (`ds.doc_fn_def`, #2077).
+fn doc_fn_def(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_fn_def e.now }
+{
+    match e {
+        Expr::App(p) => {
+            if doc_root(Head::Macrocall, &p.0) {
+                keeps_def(&p.0) & doc_fn_def(&p.1)
+            } else {
+                fn_def(e)
+            }
+        }
+        _ => false,
+    }
 }
 
 /// `function f(x) … end` (`ds.fn_long`, #2077).
@@ -2527,8 +2539,11 @@ fn annot_kind(t: &[u8], rev: &[Expr]) -> u64
     if same(t, b"@inline") | same(t, b"@noinline") {
         return inline_kind(rev);
     }
-    if same(t, b"@inbounds") {
+    if same(t, b"@inbounds") | same(t, b"@boundscheck") {
         return if rev.len() == 1 { 2 } else { 0 };
+    }
+    if same(t, b"@_boundscheck") {
+        return if rev.len() == 0 { 4 } else { 0 };
     }
     if same(t, b"@propagate_inbounds") | same(t, b"@nospecializeinfer") {
         return one_def(rev);
@@ -2547,6 +2562,7 @@ fn exported_name(t: &[u8]) -> bool
     ensures { result ≡ ds.exported_name t.now }
 {
     same(t, b"@inline") | same(t, b"@noinline") | same(t, b"@nospecialize") | same(t, b"@specialize") | same(t, b"@inbounds")
+        | same(t, b"@boundscheck")
 }
 
 /// Whether `Main` sees the macro `t` as written (`ds.macro_seen`, #2077).
@@ -2583,6 +2599,9 @@ fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
             }
             if kind == 3 {
                 return Core::Lit(Lit::Bool(false));
+            }
+            if kind == 4 {
+                return Core::Lit(Lit::Bool(true));
             }
             rest.push(m);
             generic_from(n, Core::Head(hd), rest)
@@ -2800,7 +2819,7 @@ fn has_dup(xs: &[Vec<u8>]) -> bool
 pub fn desugar_first(src: &[u8]) -> Core
     requires { length src.now < 2 ^ 60 }
 {
-    let (nodes, _) = syntax::validate::parse_validated(limits::difftest().parse_depth, src);
+    let (nodes, _) = syntax::validate::parse_validated(semantics::difftest().parse_depth, src);
     match ast::to_expr(src, &nodes) {
         Some(top) => {
             let (_, mut rev) = spine(top);
@@ -2869,7 +2888,7 @@ pub fn tree_run(src: &[u8]) -> Option<(base::values::Outcome, Vec<u8>)> {
     match ast::from_source(src) {
         Some(x) => {
             let mut out: Vec<u8> = Vec::new();
-            let o = eval::eval::run(limits::testing().fuel, &x, &mut out);
+            let o = eval::eval::run(semantics::testing().fuel, &x, &mut out);
             Some((o, out))
         }
         None => None,

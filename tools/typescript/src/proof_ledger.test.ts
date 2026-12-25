@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkExists, load, missing, parseArgs, pyRepr, Repo, summary, transitive } from "./proof_ledger.ts";
+import { checkExists, ledgerDirs, load, missing, parseArgs, pyRepr, Repo, summary, testLibraries, theoremExists, transitive } from "./proof_ledger.ts";
 
 const LEDGER_HEAD = "| Id | Claim | Status | Rests on |\n|---|---|---|---|\n";
 let root = "";
@@ -178,6 +178,42 @@ test("a crate's ledger has its marks row, and the row claims the marks (#1096)",
   expect(loaded().errors).toEqual([]); // the stack's ledger has no crate, so no marks
 });
 
+test("a library under tests/ opts in by having a ledger, and is read as a crate named by its target (#1096)", () => {
+  for (const d of ["tests/drivers/d/src", "tests/plain/src"]) mkdirSync(join(root, d), { recursive: true });
+  const found = [
+    { pkg: "crates/a", target: "a" },
+    { pkg: "tests/drivers/d", target: "d_driver" },
+    { pkg: "tests/plain", target: "plain" },
+  ];
+  expect([...testLibraries(root, found)]).toEqual([]); // no ledger, no opting in
+  write("tests/drivers/d/PROOFS.md", "# d\n");
+  expect([...testLibraries(root, found)]).toEqual([["d_driver", "tests/drivers/d"]]);
+  mkdirSync(join(root, "tests/other/src"), { recursive: true });
+  write("tests/other/PROOFS.md", "# other\n");
+  expect(() => testLibraries(root, [...found, { pkg: "tests/other", target: "d_driver" }])).toThrow("two ledgers' packages named d_driver");
+
+  // Once in, its rows are checked as a crate's, its marks row is asked for, and --missing counts its contracts.
+  write("tests/drivers/d/src/main.rt", "#![total]\n#![never_panics]\npub fn answer(x: u32) -> u32\n    ensures { result ≡ x }\n{\n    x\n}\n" + "pub fn reply(x: u32) -> u32\n    ensures { result ≡ x }\n{\n    x\n}\n");
+  const both = () => new Repo(root, new Map([["a", "crates/a"], ...testLibraries(root, found)]));
+  ledger(["| `a.f` | f is its spec | proved: `f` | |"]);
+  write("tests/drivers/d/PROOFS.md", "# d\n\n" + LEDGER_HEAD + "| `d_driver.answer` | its answer | proved: `answer` | `a.marks` |\n| `d_driver.gone` | none | proved: `nothing` | |\n");
+  expect(load(both()).errors).toEqual([
+    "tests/drivers/d/PROOFS.md, row 2: `nothing` is no function with an `ensures` and no public theorem of d_driver",
+    "tests/drivers/d/PROOFS.md: no `d_driver.marks` row: a crate's ledger claims its marks, `proved: `marks`` (docs/CRATES.md, Marks)",
+  ]);
+  expect(missing(both()).map(([c, n]) => [c, n])).toEqual([["d_driver", "reply"]]);
+  write("tests/drivers/d/PROOFS.md", "# d\n\n" + LEDGER_HEAD + "| `d_driver.marks` | marks | proved: `marks` | |\n| `d_driver.answer` | its answer | proved: `answer` | `a.marks` |\n| `d_driver.reply` | its reply | proved: `reply` | |\n");
+  expect(load(both()).errors).toEqual([]);
+  expect(missing(both())).toEqual([]);
+});
+
+test("the repository's ledgers include its proved drivers' (#1096)", () => {
+  const dirs = ledgerDirs();
+  expect(dirs.get("bigint_driver")).toBe("tests/drivers/bigint");
+  expect(dirs.get("driver")).toBe("tests/driver");
+  expect(dirs.get("bigint")).toBe("crates/math/bigint");
+});
+
 // What the port adds: the places where JavaScript's regular expressions and Python's differ.
 
 test("a name's word boundary knows Unicode letters, as Python's \\b does", () => {
@@ -207,4 +243,13 @@ test("the command line reads as argparse's", () => {
   expect(parseArgs(["-h"])).toBe("help");
   expect(parseArgs(["--claim"])).toBe("argument --claim: expected one argument");
   expect(parseArgs(["extra"])).toBe("unrecognized arguments: extra");
+});
+
+test("a reject law fixture proves nothing (#843)", () => {
+  for (const side of ["accept", "reject"]) {
+    mkdirSync(join(root, "crates/a/fixtures", side), { recursive: true });
+    write(`crates/a/fixtures/${side}/A.antt`, `pub ${side}-thm : ⊤\n`);
+  }
+  expect(theoremExists(repo(), "a", "accept-thm")).toBe(true);
+  expect(theoremExists(repo(), "a", "reject-thm")).toBe(false);
 });

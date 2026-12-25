@@ -1,0 +1,269 @@
+-- `objectid` and `hash` of Verne's values (#1652, item 1): `jl_object_id_` and `immut_id_`
+-- (src/builtins.c:493-610 at v1.14.0-rc1) folded over a value, from the type-hash rule (`TypeHash.antt`)
+-- and base's words (`ObjectId.antt`), and `hash(x, h)` (base/hashing.jl) for the values Verne has.
+--
+-- A type value whose handle is into the generic store (`ty_g`, an open type of #1236) is outside this
+-- fold, which doesn't see that store: its type's hash and `objectid` are 0 here and its `hash` none,
+-- not Julia's (`ghash` computes an open type's from the generic store).
+--
+-- `immut_id_` takes a value's bytes at once (`bits_hash`) when its type's layout has no pointer and no
+-- padding and is compared by its bits; else it mixes its fields' ids in, a field held by a pointer by its
+-- `objectid` and one held inline by its own `immut_id_` from 0. Each recursion has fuel: a step goes to an
+-- element or a field.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌/◌, ◌^◌
+from RattleGenerated.Prelude use bit_xor
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, get_or
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from Rattle.core.specs.Numbers.F64 use to_bits
+from Rattle.base.specs use Value, Values, int, float, bool, nothing, tuple, range, function, typ, instance, symbol, ref, to_list,
+    str, chr, fixed, IntKind, kind_bits, kind_signed, ty_a, ty_g
+from Rattle.types.types use Node, Union, Decl,
+    builtins-INT64, builtins-FLOAT64, builtins-BOOL, builtins-NOTHING, builtins-UNITRANGE_INT64, builtins-SYMBOL,
+    builtins-DATATYPE, builtins-STRING, builtins-CHAR
+from Rattle.types.specs.Nodes use is_bottom
+from Rattle.types.specs.Flags use isconcretetype
+from Rattle.types.specs.Order use isbits, all_by
+from Rattle.types.specs.Typeof use type_kind, kind_type
+use Rattle.types.specs.TypeHash as sth
+use Rattle.base.specs.ObjectId as oi
+use Rattle.base.specs.Hashing as hs
+
+-- ---- Types
+
+-- A declared type's `hash` (its cached one): the type-hash rule's key of declaration `d`.
+abbrev pub dkey : List Node → List Decl → ℕ → ℕ → ℕ
+dkey st ds rt d = sth.key (sth.fuel st ds) st ds rt 2 d
+
+-- A type value's own type's declaration: its kind (`type_kind`, `TypeofBottom` for `Union{}`).
+abbrev pub kind_decl : List Node → ℕ → ℕ
+kind_decl st h = elim (get_elem? st h) [ | some n ↦ type_kind n | none ↦ builtins-DATATYPE ]
+
+-- `typeof(v)`'s `hash`, from the elements' (`q`): a tuple's type is `Tuple` of its elements' types,
+-- concrete, so its hash is `typekey_hash` of theirs (jltypes.c:2062-2085).
+abbrev pub node_vkey : (Value → ℕ) → List Node → List Decl → ℕ → Value → ℕ
+node_vkey q st ds rt (int w) = dkey st ds rt builtins-INT64
+node_vkey q st ds rt (float x) = dkey st ds rt builtins-FLOAT64
+node_vkey q st ds rt (bool b) = dkey st ds rt builtins-BOOL
+node_vkey q st ds rt nothing = dkey st ds rt builtins-NOTHING
+node_vkey q st ds rt (tuple xs) = oi.typekey_hash sth.tuple_tn (map q (to_list xs))
+node_vkey q st ds rt (range a z) = dkey st ds rt builtins-UNITRANGE_INT64
+node_vkey q st ds rt (function d n) = dkey st ds rt d
+node_vkey q st ds rt (typ (ty_a h) n) = dkey st ds rt (kind_decl st h)
+node_vkey q st ds rt (typ (ty_g g) n) = 0
+node_vkey q st ds rt (instance d n t) = dkey st ds rt d
+node_vkey q st ds rt (symbol s) = dkey st ds rt builtins-SYMBOL
+node_vkey q st ds rt (ref d c n) = dkey st ds rt d
+node_vkey q st ds rt (str s) = dkey st ds rt builtins-STRING
+node_vkey q st ds rt (chr c) = dkey st ds rt builtins-CHAR
+node_vkey q st ds rt (fixed k w) = dkey st ds rt (kind_type k)
+
+abbrev pub vkey : ℕ → List Node → List Decl → ℕ → Value → ℕ
+vkey zero st ds rt v = 0
+vkey (suc f) st ds rt v = node_vkey (vkey f st ds rt) st ds rt v
+
+-- ---- Layouts
+
+-- Whether a value is held inline where its own concrete type is a field's (`jl_islayout_inline`): all
+-- but a `Symbol`, a `String`, a mutable instance, and a type other than `Union{}` (a `DataType` is mutable, and
+-- `Union`, `TypeEq` and `TypeEgal` have `mayinlinealloc` 0, jltypes.c:3597-3629; `TypeofBottom` is a
+-- singleton).
+abbrev pub inline : List Node → Value → Bool
+inline st (symbol s) = false
+inline st (ref d c n) = false
+inline st (str s) = false
+inline st (typ (ty_a h) n) = is_bottom st h
+inline st (typ (ty_g g) n) = false
+inline st other = true
+
+-- Whether type `h` is a `Union` of bits types: a field of that type is held inline, its member chosen by
+-- a selector byte (`union_isinlinable`, datatype.c:403).
+abbrev pub union_node_bits : List Node → List Decl → Node → Bool
+union_node_bits st ds (Union xs) = all_by (isbits (length st) st ds) xs
+union_node_bits st ds other = false
+
+abbrev pub bits_union : List Node → List Decl → ℕ → Bool
+bits_union st ds h = elim (get_elem? st h) [ | some n ↦ union_node_bits st ds n | none ↦ false ]
+
+-- How a struct's field of declared type `h` holds its value: 0 as the value's own type holds it (a
+-- concrete field type is the value's type), 1 inline in a bits union, after which the struct isn't
+-- compared by its bits (datatype.c:775-779), 2 by a pointer.
+abbrev pub field_kind : List Node → List Decl → ℕ → ℕ
+field_kind st ds h = cond (isconcretetype st ds h) 0 (cond (bits_union st ds h) 1 2)
+
+-- The field kinds of declaration `x`'s instances, in order; of declaration `d`'s.
+abbrev pub decl_kinds : List Node → List Decl → Decl → List ℕ
+decl_kinds st ds x = map (field_kind st ds) (Decl.ftypes x)
+
+abbrev pub kinds_of : List Node → List Decl → ℕ → List ℕ
+kinds_of st ds d = elim (get_elem? ds d) [ | some x ↦ decl_kinds st ds x | none ↦ [] ]
+
+-- An image: a value's bytes, the first the lowest, and its alignment, when its layout has no pointer, no
+-- padding, and is compared by its bits (`!haspadding && isbitsegal && npointers == 0`); none otherwise.
+-- Fields are placed in order, each at its alignment (`jl_compute_field_offsets`, datatype.c:761-871):
+-- a gap anywhere, or at the end, is padding. (An alignment is never 0; the checks for it keep `%` total.)
+abbrev pub place : List (Option (List ℕ × ℕ)) → List ℕ → ℕ → Option (List ℕ × ℕ)
+place [] acc al = cond (ltb 0 al && eqb (length acc % al) 0) (some (acc, al)) none
+place (none ∷ r) acc al = none
+place (some p ∷ r) acc al =
+  cond (ltb 0 p.1 && eqb (length acc % p.1) 0) (place r (acc ++ p.0) (cond (ltb al p.1) p.1 al)) none
+
+-- A tuple element's image: its own, when it is held inline.
+abbrev pub elem_img : (Value → Option (List ℕ × ℕ)) → List Node → Value → Option (List ℕ × ℕ)
+elem_img q st x = cond (inline st x) (q x) none
+
+-- A struct field's image, from its kind.
+abbrev pub field_img : (Value → Option (List ℕ × ℕ)) → List Node → ℕ → Value → Option (List ℕ × ℕ)
+field_img q st k x = cond (eqb k 0) (elem_img q st x) none
+
+-- Each field's image, a field past the kinds held by a pointer.
+abbrev pub field_imgs : (Value → Option (List ℕ × ℕ)) → List Node → List ℕ → List Value → List (Option (List ℕ × ℕ))
+field_imgs q st ks [] = []
+field_imgs q st [] (x ∷ xs) = none ∷ field_imgs q st [] xs
+field_imgs q st (k ∷ ks) (x ∷ xs) = field_img q st k x ∷ field_imgs q st ks xs
+
+-- A value's image, from its parts' (`q`): a word's 8 bytes, a `Bool`'s byte, no bytes for a singleton
+-- (`nothing`, a function, `Union{}`), a range's two words, a `Char`'s 4 bytes and a fixed-width integer's
+-- own (each aligned to its size, `Int128`'s and `UInt128`'s to 16), and a tuple's or an immutable
+-- instance's fields placed.
+abbrev pub node_img : (Value → Option (List ℕ × ℕ)) → List Node → List Decl → Value → Option (List ℕ × ℕ)
+node_img q st ds (int w) = some (hs.le_bytes w 8, 8)
+node_img q st ds (float x) = some (hs.le_bytes (to_bits x) 8, 8)
+node_img q st ds (bool b) = some (cond b 1 0 ∷ [], 1)
+node_img q st ds nothing = some ([], 1)
+node_img q st ds (tuple xs) = place (map (elem_img q st) (to_list xs)) [] 1
+node_img q st ds (range a z) = some (hs.le_bytes a 8 ++ hs.le_bytes z 8, 8)
+node_img q st ds (function d n) = some ([], 1)
+node_img q st ds (typ (ty_a h) n) = cond (is_bottom st h) (some ([], 1)) none
+node_img q st ds (typ (ty_g g) n) = none
+node_img q st ds (instance d n (tuple xs)) = place (field_imgs q st (kinds_of st ds d) (to_list xs)) [] 1
+node_img q st ds (instance d n other) = none
+node_img q st ds (symbol s) = none
+node_img q st ds (ref d c n) = none
+node_img q st ds (str s) = none
+node_img q st ds (chr c) = some (hs.le_bytes c 4, 4)
+node_img q st ds (fixed k w) = some (hs.le_bytes w (kind_bits k / 8), kind_bits k / 8)
+
+abbrev pub img : ℕ → List Node → List Decl → Value → Option (List ℕ × ℕ)
+img zero st ds v = none
+img (suc f) st ds v = node_img (img f st ds) st ds v
+
+-- ---- `objectid`
+
+-- `objectid` of a value held by a pointer, given its `immut_id_` from its type's hash (`r`): a symbol's is
+-- its own (symbol.c), a type's the type-hash rule's, a mutable instance's `inthash` of where it lives
+-- (builtins.c:595): Verne's cell number, a parameter as ADR 0008's Any class allows; a `String`'s
+-- `memhash_seed` of its bytes from `0xedc3b677` (builtins.c:552-554).
+abbrev pub string_seed : ℕ
+string_seed = 3989026423
+
+abbrev pub ptr_oid : List Node → List Decl → ℕ → Value → ℕ → ℕ
+ptr_oid st ds rt (symbol s) r = hs.symbol_id s
+ptr_oid st ds rt (typ (ty_a h) n) r = sth.type_oid st ds rt h
+ptr_oid st ds rt (typ (ty_g g) n) r = 0
+ptr_oid st ds rt (ref d c n) r = hs.int64hash c
+ptr_oid st ds rt (str s) r = hs.memhash_seed s string_seed
+ptr_oid st ds rt other r = r
+
+-- A field's or element's id, held inline (`immut_id_` from 0) or by a pointer (its `objectid`), from the
+-- parts' `immut_id_` (`q`) and `typeof`'s hash (`k`).
+abbrev pub part_id : (Value → ℕ → ℕ) → (Value → ℕ) → List Node → List Decl → ℕ → Bool → Value → ℕ
+part_id q k st ds rt held x = cond held (q x 0) (ptr_oid st ds rt x (q x (k x)))
+
+-- A tuple's elements' ids mixed into `h` (builtins.c:514-544).
+abbrev pub elems_id : (Value → ℕ → ℕ) → (Value → ℕ) → List Node → List Decl → ℕ → List Value → ℕ → ℕ
+elems_id q k st ds rt [] h = h
+elems_id q k st ds rt (x ∷ xs) h = elems_id q k st ds rt xs (oi.bitmix h (part_id q k st ds rt (inline st x) x))
+
+-- A struct's fields' ids mixed into `h`, by their kinds (a field past them by a pointer).
+abbrev pub fields_id : (Value → ℕ → ℕ) → (Value → ℕ) → List Node → List Decl → ℕ → List ℕ → List Value → ℕ → ℕ
+fields_id q k st ds rt ks [] h = h
+fields_id q k st ds rt [] (x ∷ xs) h = fields_id q k st ds rt [] xs (oi.bitmix h (part_id q k st ds rt false x))
+fields_id q k st ds rt (j ∷ ks) (x ∷ xs) h =
+  fields_id q k st ds rt ks xs (oi.bitmix h (part_id q k st ds rt (cond (eqb j 0) (inline st x) (eqb j 1)) x))
+
+-- `immut_id_(typeof(v), v, h)` (builtins.c:493-545), given the image (`m`), the parts' (`q`) and
+-- `typeof`'s hash (`k`): `~h` for no bytes, `bits_hash(bytes) ^ h` for an image, and otherwise the
+-- fields mixed in.
+abbrev pub node_iid : (Value → ℕ → ℕ) → (Value → ℕ) → List Node → List Decl → ℕ → Option (List ℕ × ℕ) → Value → ℕ → ℕ
+node_iid q k st ds rt (some p) v h = cond (eqb (length p.0) 0) (oi.immut_empty h) (oi.immut_bits p.0 h)
+node_iid q k st ds rt none (tuple xs) h = elems_id q k st ds rt (to_list xs) h
+node_iid q k st ds rt none (instance d n (tuple xs)) h = fields_id q k st ds rt (kinds_of st ds d) (to_list xs) h
+node_iid q k st ds rt none other h = h
+
+abbrev pub iid : ℕ → List Node → List Decl → ℕ → Value → ℕ → ℕ
+iid zero st ds rt v h = 0
+iid (suc f) st ds rt v h = node_iid (iid f st ds rt) (vkey f st ds rt) st ds rt (img (suc f) st ds v) v h
+
+-- As much fuel as a word holds (2^64 - 1): more than any value's depth. Shut, so that no check counts
+-- the fuel down.
+unfoldable pub vfuel : ℕ
+vfuel = 18446744073709551615
+
+-- `objectid(v)` (builtins.c:577-610): a symbol's, a type's and a mutable instance's as `ptr_oid`, any
+-- other value's `immut_id_` from its type's hash.
+abbrev pub value_oid : List Node → List Decl → ℕ → Value → ℕ
+value_oid st ds rt v = ptr_oid st ds rt v (iid vfuel st ds rt v (vkey vfuel st ds rt v))
+
+-- ---- `hash`
+
+-- `tuplehash_seed` (tuple.jl:606).
+abbrev pub tuplehash_seed : ℕ
+tuplehash_seed = 8633297058295171728
+
+-- A tuple's elements hashed from the right (tuple.jl:607-613): the last into `h ⊻ tuplehash_seed`, then
+-- each into the one after it; none where an element has no hash.
+abbrev pub elems_hash : (Value → ℕ → Option ℕ) → List Value → ℕ → Option ℕ
+elems_hash q [] h = some (bit_xor h tuplehash_seed)
+elems_hash q (x ∷ xs) h = elim (elems_hash q xs h) [ | some k ↦ q x k | none ↦ none ]
+
+-- A signed word whose top bit is `t` (below 64 bits) as `Int64`'s word, sign-extended.
+abbrev pub sext_t : ℕ → ℕ → ℕ
+sext_t t w = cond (leb t w) ((w + 2 ^ 64 - 2 * t) % 2 ^ 64) w
+
+-- A 128-bit integer's `hash` through the generic `Real` method (hashing.jl:199): its sign and magnitude.
+abbrev pub wide_hash : Bool → ℕ → ℕ → ℕ
+wide_hash sg w h = cond (sg && leb (2 ^ 127) w) (hs.hash_real true (2 ^ 128 - w) 0 false 1 h) (hs.hash_real false w 0 false 1 h)
+
+-- A fixed-width integer's `hash` (hashing.jl:75-77): below 128 bits as `Int64`'s word (a signed one
+-- sign-extended), wider through the generic `Real` method.
+abbrev pub fixed_hash : IntKind → ℕ → ℕ → ℕ
+fixed_hash k w h = cond (ltb (kind_bits k) 128)
+  (hs.hash_uint64 (cond (kind_signed k) (sext_t (2 ^ (kind_bits k - 1)) w) w) h) (wide_hash (kind_signed k) w h)
+
+-- `hash(v, h)` from the elements' (`q`): an `Int64` by its word (hashing.jl:75-77), a `Bool` as an
+-- `Int64`, a `Float64` by the numeric tower (:165), a tuple from the right, a symbol and a type (:45) by
+-- their own rules, a range none (an array's hash, not modelled), a `String` by its bytes (:663-667), a
+-- `Char` by base's `hash_char` (char.jl), a fixed-width integer as `fixed_hash`, and any other value by
+-- its `objectid` (:47).
+abbrev pub node_hash : (Value → ℕ → Option ℕ) → List Node → List Decl → ℕ → Value → ℕ → Option ℕ
+node_hash q st ds rt (int w) h = some (hs.hash_uint64 w h)
+node_hash q st ds rt (float x) h = some (hs.hash_float64 (to_bits x) h)
+node_hash q st ds rt (bool b) h = some (hs.hash_bool b h)
+node_hash q st ds rt (tuple xs) h = elems_hash q (to_list xs) h
+node_hash q st ds rt (range a z) h = none
+node_hash q st ds rt (symbol s) h = some (hs.hash_symbol s h)
+node_hash q st ds rt (typ (ty_a t) n) h = some (sth.hash_type st ds rt t h)
+node_hash q st ds rt (typ (ty_g g) n) h = none
+node_hash q st ds rt (str s) h = some (hs.hash_string s h)
+node_hash q st ds rt (chr c) h = some (hs.hash_char c h)
+node_hash q st ds rt (fixed k w) h = some (fixed_hash k w h)
+node_hash q st ds rt other h = some (hs.hash_uint64 (value_oid st ds rt other) h)
+
+abbrev pub vhash : ℕ → List Node → List Decl → ℕ → Value → ℕ → Option ℕ
+vhash zero st ds rt v h = none
+vhash (suc f) st ds rt v h = node_hash (vhash f st ds rt) st ds rt v h
+
+-- `hash(v, h)`.
+abbrev pub value_hash : List Node → List Decl → ℕ → Value → ℕ → Option ℕ
+value_hash st ds rt v h = vhash vfuel st ds rt v h
+
+-- `hash(v)`: `hash(v, HASH_SEED)` (hashing.jl:40), but a symbol's is its `objectid` (:296).
+abbrev pub node_hash1 : List Node → List Decl → ℕ → Value → Option ℕ
+node_hash1 st ds rt (symbol s) = some (hs.symbol_id s)
+node_hash1 st ds rt other = value_hash st ds rt other hs.hash_seed
+
+abbrev pub value_hash1 : List Node → List Decl → ℕ → Value → Option ℕ
+value_hash1 st ds rt v = node_hash1 st ds rt v

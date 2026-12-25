@@ -11,6 +11,10 @@
 #   tools/shell/presubmit.sh --install-hook  make `git push` refuse to update main with a commit
 #                                      that hasn't passed
 #
+# Every run ends with a table of where its time went, a line a step (#2253).
+# PRESUBMIT_FRESH=1 runs every check: without it, the steps that say so report a pass recorded for the
+# same inputs (tools/typescript/lib/reuse.ts, #2253) and don't run it again.
+#
 # A pass writes the commit's hash to build/presubmit.ok, which the hook and ship.sh read. The hook lets
 # every branch but `main` through, and for `main` a commit that the passed commit stands on too.
 #
@@ -66,7 +70,31 @@ fi
 # presubmit_snapshot.sh had copied back, and ship.sh then refused the commit that had passed (#794).
 [ $static = no ] && [ $smoke = no ] && rm -f "$stamp"
 
-step() { echo; echo "== $1"; }
+# Each step is timed (#2253): when the next begins, or the script ends, the one before is closed, and at
+# the end, pass or fail, a table says where the time went, longest first. It is also written to
+# build/presubmit.times (seconds, a tab, the step), which presubmit_snapshot.sh copies back.
+step_names=()
+step_seconds=()
+step_started=
+step_close() {
+  [ -n "$step_started" ] || return 0
+  step_seconds+=("$(awk -v a="$step_started" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.1f", b - a }')")
+  step_started=
+}
+step() { step_close; echo; echo "== $1"; step_names+=("$1"); step_started=$EPOCHREALTIME; }
+times() {
+  step_close
+  [ ${#step_names[@]} -gt 0 ] || return 0
+  mkdir -p build
+  local i
+  for i in "${!step_names[@]}"; do printf '%s\t%s\n' "${step_seconds[$i]}" "${step_names[$i]}"; done > build/presubmit.times
+  echo
+  echo "== Where the time went (build/presubmit.times)"
+  sort -t "$(printf '\t')" -k1,1 -rn build/presubmit.times |
+    awk -F '\t' '{ total += $1; if ($1 >= 1) printf "%7.1f s  %s\n", $1, $2; else small += $1 }
+                  END { if (small > 0) printf "%7.1f s  the steps under a second\n", small; printf "%7.1f s  in all\n", total }'
+}
+trap times EXIT
 fail() { echo "error: $1" >&2; exit 1; }
 
 # The reference Julia, found once (#1772) by the one finder, tools/shell/julia_probe.sh: as `julia`
@@ -168,9 +196,11 @@ tail -3 /tmp/py_tools.$$
 rm -f /tmp/py_tools.$$
 tools/shell/handoff_test.sh > /tmp/handoff_test.$$ 2>&1 || { cat /tmp/handoff_test.$$; rm -f /tmp/handoff_test.$$; fail "tools/shell/handoff_test.sh fails"; }
 rm -f /tmp/handoff_test.$$
-for known in tests/mutants/*.txt; do
+# A crate's one record (NAME.txt) or its records one per file (NAME/, #1710).
+for known in tests/mutants/*.txt tests/mutants/*/; do
+  [ -e "$known" ] || continue
   name=$(basename "$known" .txt)
-  tools/python/mutants.py "$name" --check-known > /dev/null || fail "$known lists a mutant that the source no longer makes"
+  out=$(tools/python/mutants.py "$name" --check-known 2>&1) || { echo "$out"; fail "$known lists a mutant that the source no longer makes, has an unread survivor, or a record with no stamp or no file"; }
 done
 
 if [ -f tools/typescript/package.json ]; then
@@ -202,6 +232,12 @@ step "The lexer's and parser's specs check with AnTT alone (#610)"
 tools/shell/spec_check.sh > /tmp/spec_check.$$ 2>&1 || { tail -20 /tmp/spec_check.$$; rm -f /tmp/spec_check.$$; fail "tools/shell/spec_check.sh fails: the spec tools' standalone project can't be built"; }
 tail -1 /tmp/spec_check.$$
 rm -f /tmp/spec_check.$$
+
+step "The law fixtures: AnTT accepts each use and refuses each false claim, as its header says (#843)"
+# Each crate's fixtures/accept and fixtures/reject, with the antt spec_check.sh runs (tools/typescript/src/law_fixtures.ts).
+bun tools/typescript/src/law_fixtures.ts > /tmp/law_fixtures.$$ 2>&1 || { grep -v '^ok ' /tmp/law_fixtures.$$ | tail -30; rm -f /tmp/law_fixtures.$$; fail "a law fixture isn't judged as its header says: see tools/typescript/src/law_fixtures.ts"; }
+grep -v '^ok ' /tmp/law_fixtures.$$
+rm -f /tmp/law_fixtures.$$
 
 step "Every path an ADR names exists (adr/README.md)"
 bun tools/typescript/src/adr_refs.ts || fail "an ADR names machinery that moved: keep its reference current"
@@ -253,21 +289,28 @@ PY
     echo "no Bazel package changed"
   fi
 
+  # What every crate's comparison also rests on: the pin (the version and its flags), and what the
+  # engine and difftest.py import.
+  imported='tools/reference_julia(_flags)?|tools/typescript/lib/(toolkit|output)\.ts|tools/python/(toolkit|crate_dirs)\.py'
   if have_julia; then
     # The engine (difftest.ts, over lib/pipes.ts), the generators (difftest_gens, over jtree.py, served
     # by difftest_cases.py; and lib/difftest_gens, a crate's at a time, #1971), and what the drivers or
     # the oracles share, test every crate; an oracle's own table, or a crate's generators, its crate.
     shared='tools/typescript/src/difftest\.ts|tools/typescript/lib/(pipes|pyrandom)\.ts|tools/typescript/lib/difftest_gens/(common|index)\.ts|tools/python/(difftest|difftest_cases|jtree)\.py|tools/python/difftest_gens/(common|__init__)\.py|tools/julia/difftest/(oracle|programs|specificity)\.jl'
     for crate in $(bun tools/typescript/src/difftest.ts --crates); do
-      if echo "$changed" | grep -qE "^($(bun tools/typescript/src/crate_dirs.ts "$crate")/|tests/drivers/$crate/|tests/driver/|tools/julia/difftest/$crate\.jl\$|tools/python/difftest_gens/$crate\.py\$|tools/typescript/lib/difftest_gens/$crate\.ts\$|($shared)\$)"; then
+      if echo "$changed" | grep -qE "^($(bun tools/typescript/src/crate_dirs.ts "$crate")/|tests/drivers/$crate/|tests/driver/|tools/julia/difftest/$crate\.jl\$|tools/python/difftest_gens/$crate\.py\$|tools/typescript/lib/difftest_gens/$crate\.ts\$|($shared|$imported)\$)"; then
         step "A short comparison of $crate with Julia $reference_julia"
         bun tools/typescript/src/difftest.ts "$crate" --fuzz 500 --seed 1 || fail "$crate differs from Julia"
       fi
     done
+  else
+    step "Short comparisons with Julia $reference_julia"
+    echo "warning: skipped, since tools/shell/julia_probe.sh finds no Julia $reference_julia" >&2
+    uncompared=", with no comparison with Julia $reference_julia"
   fi
 
   echo
-  echo "The smoke check passed for $(git rev-parse HEAD). It is not a presubmit pass: run the full check on the top of the stack."
+  echo "The smoke check passed for $(git rev-parse HEAD)${uncompared:-}. It is not a presubmit pass: run the full check on the top of the stack."
   exit 0
 fi
 
@@ -278,6 +321,11 @@ if [ $build = yes ]; then
   step "The tests pass"
   bazel test //...
 fi
+
+# Reuse of passes on unchanged inputs (#2253): on, unless PRESUBMIT_FRESH=1 asks for a run that takes
+# nothing on trust. Each step that reuses says so in what it prints.
+reuse=(--reuse)
+if [ "${PRESUBMIT_FRESH:-0}" = 1 ]; then reuse=(); fi
 
 step "verne runs a long file (#310)"
 # A file's top level is one node, and the interpreter recurses along its arguments: 300,000 statements
@@ -299,6 +347,9 @@ if [ $build = yes ] && have_julia; then
   # 1G; the largest, lower's, peaked at about 400 MB on 2026-12-24), where systemd-run is there. The
   # drivers are built already, by `bazel build //...`, so each runs with --no-build and none waits for a
   # Bazel slot.
+  # A crate whose cases, driver, oracle and engine are those of a recorded pass reports that pass and
+  # runs nothing (--reuse, #2253; lib/reuse.ts): the cases are still generated, being part of the key.
+  # PRESUBMIT_FRESH=1 runs every crate.
   crates=$(bun tools/typescript/src/difftest.ts --crates)
   want=${PRESUBMIT_DIFFTESTS:-2}
   limit() {
@@ -315,7 +366,7 @@ if [ $build = yes ] && have_julia; then
   for crate in $crates; do
     while [ "$(jobs -rp | wc -l)" -ge "$(limit)" ]; do wait -n || true; done
     # The subshell has the script's `set -e`, so the status is kept by `||`, not read after.
-    ( "${capped[@]}" bun tools/typescript/src/difftest.ts "$crate" --no-build --fuzz 5000 --seed 1 > "$logs/$crate.log" 2>&1 \
+    ( "${capped[@]}" bun tools/typescript/src/difftest.ts "$crate" --no-build --fuzz 5000 --seed 1 "${reuse[@]}" > "$logs/$crate.log" 2>&1 \
         && echo 0 > "$logs/$crate.code" || echo $? > "$logs/$crate.code" ) &
   done
   wait
@@ -361,7 +412,9 @@ fi
 
 step "The conformance expectations are what Julia $reference_julia gives"
 if have_julia; then
-  tests/conformance/regenerate.sh
+  # Julia's run of a program whose bytes it has run before, under the same Julia, is replayed
+  # (regenerate.sh's `jl`, #2253), unless PRESUBMIT_FRESH=1; each expectation is compared either way.
+  CONFORMANCE_REUSE=$([ ${#reuse[@]} -gt 0 ] && echo 1 || echo 0) tests/conformance/regenerate.sh
   [ -z "$(git status --porcelain tests/conformance)" ] ||
     fail "regenerating changed the expected output: $(git status --porcelain tests/conformance | head -5)"
   echo "unchanged"
@@ -373,10 +426,14 @@ step "A sample of the changed crates' mutants: no new survivor (#117)"
 # Last, since each mutant rebuilds its crate's outputs in bazel-bin, which the steps above run. A few
 # mutants of each crate changed since origin/main (PRESUBMIT_MUTANTS, default 4; 0 skips the step),
 # seeded from the commit, built one at a time, and none started past PRESUBMIT_MUTANTS_BUDGET seconds
-# (default 900). A crate with no tests/mutants/NAME.txt is skipped with a note; only a survivor that
-# its file doesn't list fails.
+# (default 900); only a survivor that its tests/mutants/NAME.txt doesn't list fails. A changed crate
+# with no such file (a big one recorded a file at a time, or none yet, #1710) gets a kill rate:
+# PRESUBMIT_MUTANTS_RATE mutants (default 2) of the whole crate, within PRESUBMIT_MUTANTS_RATE_BUDGET
+# seconds of their own (default 180), failing only on a survivor in a file whose current record
+# doesn't list it. The rates go to build/mutants/rates.tsv; `mutants.py --rates` sums them.
 if [ $build = yes ] && [ "${PRESUBMIT_MUTANTS:-4}" -gt 0 ] && git rev-parse --verify -q origin/main > /dev/null; then
-  tools/python/mutants.py --changed origin/main --count "${PRESUBMIT_MUTANTS:-4}" --budget "${PRESUBMIT_MUTANTS_BUDGET:-900}" ||
+  tools/python/mutants.py --changed origin/main --count "${PRESUBMIT_MUTANTS:-4}" --budget "${PRESUBMIT_MUTANTS_BUDGET:-900}" \
+    --rate-count "${PRESUBMIT_MUTANTS_RATE:-2}" --rate-budget "${PRESUBMIT_MUTANTS_RATE_BUDGET:-180}" ||
     fail "a mutant of a changed crate survived, and tests/mutants/ doesn't list it: see above for how to kill or record it"
   [ -z "$(git status --porcelain)" ] || fail "the mutants left the tree changed: bun tools/typescript/src/plant.ts --restore puts it back"
 else

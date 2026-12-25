@@ -1,0 +1,235 @@
+-- PCRE2's matching, for the subset of RFC 09's Regex section, as Julia 1.14.0-rc1 compiles it: a
+-- backtracker that tries the choices in PCRE2's order and gives the first match, with a number of steps
+-- that runs out as "out of steps", never as a match or a miss.
+--
+-- No parser: a pattern is the tree PCRE2 would compile it to. The subject is a list of units: bytes
+-- under Julia's flag `a`, code points without it. A class is ranges of units, so `\d \w \s` are ASCII
+-- here, as they are under `a`; without `a` they are UCP's classes, which a full spec would take from the
+-- Unicode crate. The rules of the review's difftest are marked (rule 1 to rule 5, in RFC 09's order).
+pub mod Allows
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- What a quantifier's suffix makes it: nothing, `?` or `+`.
+pub data Mode : Type 0 where
+  greedy : Mode
+  lazy : Mode
+  possessive : Mode
+
+pub data Node : Type 0 where
+  unit : ℕ → Node                            -- one literal unit
+  folded : ℕ → Node                          -- one ASCII letter, given lower case, in either case (`i`)
+  any : Bool → Node                          -- `.`, which takes a line feed only under `s` (true)
+  ranges : Bool → List ℕ → Node              -- a class: negated, and its ranges as `lo hi` pairs
+  empty : Node
+  cat : Node → Node → Node
+  alt : Node → Node → Node                   -- the left one first
+  group : ℕ → Node → Node                    -- capture group `g`, from 1
+  rep : ℕ → Option ℕ → Mode → Node → Node    -- `{lo,hi}`, `hi` none for no bound
+  bol : Bool → Node                          -- `^`, true under `m`
+  eol : Bool → Node                          -- `$`, true under `m`
+  start : Node                               -- `\A`
+  finish : Node                              -- `\z`
+  finish_nl : Node                           -- `\Z`
+  boundary : Bool → Node                     -- `\b`, or `\B` (true)
+  look : Bool → Bool → ℕ → Node → Node       -- behind (else ahead), negated, a lookbehind's width
+
+-- Each group's capture: where it starts and ends, if it took part.
+abbrev pub Caps : Type 0
+Caps = List (Option (ℕ × ℕ))
+
+-- No group has taken part yet.
+abbrev pub no_caps : ℕ → Caps
+no_caps zero = []
+no_caps (suc n) = none ∷ no_caps n
+
+-- Group `g`'s capture set to `c` (groups count from 0 here).
+abbrev pub set_cap : Caps → ℕ → Option (ℕ × ℕ) → Caps
+set_cap [] g c = []
+set_cap (x ∷ xs) zero c = c ∷ xs
+set_cap (x ∷ xs) (suc g) c = x ∷ set_cap xs g c
+
+-- What is left to do after a node: the backtracker's stack.
+pub data Frame : Type 0 where
+  next : Node → Frame                                    -- match this node
+  close : ℕ → ℕ → Frame                                  -- group `g`, which opened at `o`, closes here
+  again : ℕ → Option ℕ → Node → ℕ → Frame                -- a greedy or lazy repeat with `k` copies done
+  again_lazy : ℕ → Option ℕ → Node → ℕ → Frame
+  loop_end : Bool → ℕ → Node → ℕ → ℕ → Frame             -- after a copy of an unbounded loop that began at `b`
+  look_done : Frame                                      -- a lookahead's or an atomic body's inner matched
+  behind_done : ℕ → Frame                                -- a lookbehind's inner must end at `e`
+
+pub data Res : Type 0 where
+  hit : ℕ → Caps → Res
+  miss : Res
+  spent : Res
+
+-- A unit at `i` that passes `p`.
+abbrev pub unit_is : List ℕ → ℕ → (ℕ → Bool) → Bool
+unit_is s i p = ltb i (length s) && p (get_or s i 0)
+
+abbrev pub in_ranges : ℕ → List ℕ → Bool
+in_ranges c [] = false
+in_ranges c (lo ∷ []) = false
+in_ranges c (lo ∷ hi ∷ rest) = (leb lo c && leb c hi) || in_ranges c rest
+
+-- ASCII letters, digits and `_`, as `\w` under `a`.
+abbrev pub is_word : ℕ → Bool
+is_word c = (leb 48 c && leb c 57) || (leb 65 c && leb c 90) || (leb 97 c && leb c 122) || eqb c 95
+
+abbrev pub lower : ℕ → ℕ
+lower c = cond (leb 65 c && leb c 90) (c + 32) c
+
+-- The anchors' tests at `i`.
+abbrev pub at_bol : Bool → List ℕ → ℕ → Bool
+at_bol m s i = eqb i 0 || (m && ltb i (length s) && eqb (get_or s (i - 1) 0) 10)
+
+abbrev pub at_eol : Bool → List ℕ → ℕ → Bool
+at_eol m s i = eqb i (length s) || (eqb (get_or s i 0) 10 && ltb i (length s) && (m || eqb (suc i) (length s)))
+
+abbrev pub same : Bool → Bool → Bool
+same a b = cond a b (not b)
+
+abbrev pub at_boundary : List ℕ → ℕ → Bool
+at_boundary s i = not (same (ltb 0 i && is_word (get_or s (i - 1) 0)) (unit_is s i is_word))
+
+-- Do what `stack` asks at `i`, frame by frame, with `f` steps left. Every step costs one, so the
+-- recursion is on `f`. Choices try the preferred way first, and the other only after a miss.
+abbrev pub go : ℕ → List ℕ → List Frame → ℕ → Caps → Res
+go zero s stack i caps = spent
+go (suc f) s [] i caps = hit i caps
+go (suc f) s (next (unit u) ∷ rest) i caps = elim (unit_is s i (λ c. eqb c u))
+      [ true ↦ go f s rest (suc i) caps | false ↦ miss ]
+go (suc f) s (next (folded u) ∷ rest) i caps = elim (unit_is s i (λ c. eqb (lower c) u))
+      [ true ↦ go f s rest (suc i) caps | false ↦ miss ]
+go (suc f) s (next (any dotall) ∷ rest) i caps =
+    elim (unit_is s i (λ c. dotall || not (eqb c 10)))
+      [ true ↦ go f s rest (suc i) caps | false ↦ miss ]
+go (suc f) s (next (ranges negated rs) ∷ rest) i caps =
+    elim (unit_is s i (λ c. cond negated (not (in_ranges c rs)) (in_ranges c rs)))
+      [ true ↦ go f s rest (suc i) caps | false ↦ miss ]
+go (suc f) s (next empty ∷ rest) i caps = go f s rest i caps
+go (suc f) s (next (cat a b) ∷ rest) i caps = go f s (next a ∷ next b ∷ rest) i caps
+go (suc f) s (next (alt a b) ∷ rest) i caps =
+    elim (go f s (next a ∷ rest) i caps) [ hit j c ↦ hit j c | miss ↦ go f s (next b ∷ rest) i caps | spent ↦ spent ]
+go (suc f) s (next (group g a) ∷ rest) i caps = go f s (next a ∷ close g i ∷ rest) i caps
+go (suc f) s (next (rep lo hi greedy a) ∷ rest) i caps = go f s (again lo hi a 0 ∷ rest) i caps
+go (suc f) s (next (rep lo hi lazy a) ∷ rest) i caps = go f s (again_lazy lo hi a 0 ∷ rest) i caps
+-- A possessive repeat matches as a greedy one would, once, and is never backtracked into.
+go (suc f) s (next (rep lo hi possessive a) ∷ rest) i caps =
+    elim (go f s (next (rep lo hi greedy a) ∷ look_done ∷ []) i caps)
+      [ hit j c ↦ go f s rest j c | miss ↦ miss | spent ↦ spent ]
+go (suc f) s (next (bol m) ∷ rest) i caps = elim (at_bol m s i)
+      [ true ↦ go f s rest i caps | false ↦ miss ]
+go (suc f) s (next (eol m) ∷ rest) i caps = elim (at_eol m s i)
+      [ true ↦ go f s rest i caps | false ↦ miss ]
+go (suc f) s (next start ∷ rest) i caps = elim (eqb i 0)
+      [ true ↦ go f s rest i caps | false ↦ miss ]
+go (suc f) s (next finish ∷ rest) i caps = elim (eqb i (length s))
+      [ true ↦ go f s rest i caps | false ↦ miss ]
+go (suc f) s (next finish_nl ∷ rest) i caps =
+    elim (eqb i (length s) || (eqb (suc i) (length s) && eqb (get_or s i 0) 10))
+      [ true ↦ go f s rest i caps | false ↦ miss ]
+go (suc f) s (next (boundary negated) ∷ rest) i caps =
+    elim (cond negated (not (at_boundary s i)) (at_boundary s i))
+      [ true ↦ go f s rest i caps | false ↦ miss ]
+-- A lookaround runs its inner on its own stack. A positive one keeps the captures the inner set.
+go (suc f) s (next (look behind negated w a) ∷ rest) i caps =
+    let inner : Res =
+        elim behind
+          [ true ↦ elim (leb w i) [ true ↦ go f s (next a ∷ behind_done i ∷ []) (i - w) caps | false ↦ miss ]
+          | false ↦ go f s (next a ∷ look_done ∷ []) i caps ] in
+    elim inner
+      [ hit j c ↦ elim negated [ true ↦ miss | false ↦ go f s rest i c ]
+      | miss ↦ elim negated [ true ↦ go f s rest i caps | false ↦ miss ]
+      | spent ↦ spent ]
+go (suc f) s (close g o ∷ rest) i caps = go f s rest i (set_cap caps (g - 1) (some (o, i)))
+-- Rule 2: a bounded repeat is copies of its item, each optional copy nested in the one before, so
+-- `X{0,2}` is `(?:X(?:X)?)?`. Only an unbounded loop stops after a copy that matched nothing.
+-- Rule 1: a copy that sets a capture leaves it set; nothing clears the captures between copies.
+go (suc f) s (again lo hi a k ∷ rest) i caps =
+    elim (ltb k lo)
+      [ true ↦ go f s (next a ∷ again lo hi a (suc k) ∷ rest) i caps
+      | false ↦ elim hi
+          [ some h ↦ elim (leb h k)
+              [ true ↦ go f s rest i caps
+              | false ↦ elim (go f s (next a ∷ again lo (some h) a (suc k) ∷ rest) i caps)
+                  [ hit j c ↦ hit j c | miss ↦ go f s rest i caps | spent ↦ spent ] ]
+          | none ↦ elim (go f s (next a ∷ loop_end true lo a (suc k) i ∷ rest) i caps)
+              [ hit j c ↦ hit j c | miss ↦ go f s rest i caps | spent ↦ spent ] ] ]
+go (suc f) s (again_lazy lo hi a k ∷ rest) i caps =
+    elim (ltb k lo)
+      [ true ↦ go f s (next a ∷ again_lazy lo hi a (suc k) ∷ rest) i caps
+      | false ↦ elim hi
+          [ some h ↦ elim (leb h k)
+              [ true ↦ go f s rest i caps
+              | false ↦ elim (go f s rest i caps)
+                  [ hit j c ↦ hit j c | miss ↦ go f s (next a ∷ again_lazy lo (some h) a (suc k) ∷ rest) i caps
+                  | spent ↦ spent ] ]
+          | none ↦ elim (go f s rest i caps)
+              [ hit j c ↦ hit j c | miss ↦ go f s (next a ∷ loop_end false lo a (suc k) i ∷ rest) i caps
+              | spent ↦ spent ] ] ]
+go (suc f) s (loop_end greedy_loop lo a k b ∷ rest) i caps =
+    elim (eqb i b)
+      [ true ↦ go f s rest i caps
+      | false ↦ elim greedy_loop
+          [ true ↦ go f s (again lo none a k ∷ rest) i caps
+          | false ↦ go f s (again_lazy lo none a k ∷ rest) i caps ] ]
+go (suc f) s (look_done ∷ rest) i caps = hit i caps
+go (suc f) s (behind_done e ∷ rest) i caps = elim (eqb i e)
+      [ true ↦ hit i caps | false ↦ miss ]
+
+-- A search's result: the match's start and end and the captures, from 0.
+pub data Found : Type 0 where
+  found : ℕ → ℕ → Caps → Found
+  no_match : Found
+  out_of_steps : Found
+
+-- The first match, leftmost: from each start in turn, the first way in priority order. `f` steps for
+-- each start.
+abbrev pub search_from : ℕ → ℕ → List ℕ → Node → ℕ → Caps → Found
+search_from f zero s n i caps = no_match
+search_from f (suc k) s n i caps =
+    elim (go f s (next n ∷ []) i caps)
+      [ hit j c ↦ found i j c
+      | miss ↦ elim (ltb i (length s)) [ true ↦ search_from f k s n (suc i) caps | false ↦ no_match ]
+      | spent ↦ out_of_steps ]
+
+-- `match(r, s)` for a pattern tree with `groups` capture groups.
+abbrev pub search : ℕ → Node → ℕ → List ℕ → Found
+search f n groups s = search_from f (suc (length s)) s n 0 (no_caps groups)
+
+-- Rule 3 is the parser's: under `x`, white space may sit between a quantifier and its `?` or `+`. What
+-- the parser does after a quantifier: the mode, and the pattern text left.
+abbrev pub is_space : ℕ → Bool
+is_space c = (leb 9 c && leb c 13) || eqb c 32
+
+abbrev pub mode_after : Bool → List ℕ → Mode × List ℕ
+mode_after x [] = (greedy, [])
+mode_after x (c ∷ rest) =
+    cond (x && is_space c) (mode_after x rest)
+    (cond (eqb c 63) (lazy, rest) (cond (eqb c 43) (possessive, rest) (greedy, c ∷ rest)))
+
+-- Rules 4 and 5 are the parser's too. A quantifier with nothing before it (rule 5) or after an
+-- assertion (rule 4) is PCRE2's compile error "quantifier does not follow a repeatable item".
+pub data Compiled : Type 0 where
+  ok : Node → Compiled
+  not_repeatable : Compiled
+
+abbrev pub is_assertion : Node → Bool
+is_assertion (bol m) = true
+is_assertion (eol m) = true
+is_assertion start = true
+is_assertion finish = true
+is_assertion finish_nl = true
+is_assertion (boundary negated) = true
+is_assertion other = false
+
+-- What the parser makes of a quantifier `{lo,hi}` in mode `m`, given the item before it, if any.
+abbrev pub quantify : Option Node → ℕ → Option ℕ → Mode → Compiled
+quantify none lo hi m = not_repeatable
+quantify (some a) lo hi m = cond (is_assertion a) not_repeatable (ok (rep lo hi m a))

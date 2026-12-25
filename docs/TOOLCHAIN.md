@@ -31,6 +31,15 @@ Rattle's README gives four to six hours on 12 cores, and asks for 32 GiB of memo
 SHA-256 is `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`: the bootstrap is
 reproducible, so a compiler built anywhere at the pin should have this hash (#6).
 
+The bootstrap also leaves AnTT's own program, `rattle/build/cargo/x86_64-unknown-linux-musl/release/antt`.
+`tools/shell/spec_check.sh` and the law fixtures (`tools/typescript/src/law_fixtures.ts`) run it, so presubmit
+fails without it. If `build/rattle` was downloaded, that file is missing. The bootstrap's first step builds it
+alone, with the Rust target added above:
+
+```sh
+(cd ../rattle/rattle && bash -euc 'source bootstrap/steps.sh; build_antt')
+```
+
 ## Pointing Verne at it
 
 `MODULE.bazel` expects the checkout beside this one, at `../rattle`. For a checkout elsewhere, such

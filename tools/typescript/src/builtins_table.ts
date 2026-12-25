@@ -251,6 +251,32 @@ export function code(rows: Row[]): string {
   );
   for (const l of lookupRows(rows)) o.push(`    if same(n, b"${rattleBytes(l.name)}") {`, `        return ${l.row.op};`, `    }`);
   o.push(`    0`, `}`, ``);
+  o.push(
+    `/// Whether \`x\` names one of \`${INTRINSIC_PREFIX}\`' functions that eval runs, by the name a program`,
+    `/// writes (\`spec.is_intrinsic_name\`; lowering's \`is_intrinsic\`, #1595).`,
+    `pub fn is_intrinsic_name(x: &[u8]) -> bool`,
+    `    ensures { result ≡ spec.is_intrinsic_name x.now }`,
+    `{`,
+    ...intr.map((r, i) => `    ${i === 0 ? "" : "| "}same(x, b"${rattleBytes(r.name)}")`.replace(/^    \| /, "        | ")),
+    `}`,
+    ``,
+  );
+  o.push(
+    `// ---- Each operation by its key (#1766): code that tests an operation calls these, never a number, so`,
+    `// that its proof's goals are named by the key (\`if-is_tuple\`) and stay put when rows are added.`,
+    ``,
+  );
+  for (const r of [...ops, ...intr]) o.push(`/// \`${r.name}\`'s operation (\`spec.OP_${r.key.toUpperCase()}\`).`, `pub const OP_${r.key.toUpperCase()}: u64 = ${r.op};`, ``);
+  for (const r of [...ops, ...intr])
+    o.push(
+      `/// Whether operation \`k\` is \`${r.name}\`'s (\`spec.is_${r.key}\`).`,
+      `pub(crate) fn is_${r.key}(k: u64) -> bool`,
+      `    ensures { result ≡ spec.is_${r.key} k }`,
+      `{`,
+      `    k == ${r.op}`,
+      `}`,
+      ``,
+    );
   return o.join("\n");
 }
 
@@ -353,7 +379,25 @@ export function spec(rows: Row[]): string {
     `abbrev pub fn_op : ℕ → Bool`,
     `fn_op k = leb 1 k && leb k OPS${nofn.spec}`,
     ``,
+    `-- Whether \`x\` names one of \`${INTRINSIC_PREFIX}\`' functions that eval runs, by the name a program writes`,
+    `-- (lowering's \`is_intrinsic\`, #1595).`,
+    `abbrev pub is_intrinsic_name : List ℕ → Bool`,
+    `is_intrinsic_name x =`,
+    ...intr.map((r, i) => `  same x (bytes "${anttString(r.name)}")${i === intr.length - 1 ? "" : " ||"}`),
+    ``,
+    `-- ---- Each operation by its key (#1766): its number, \`OP_KEY\`, and the test for it, \`is_KEY\`, which the`,
+    `-- spec and the code use in place of a number.`,
+    ``,
   );
+  for (const r of [...ops, ...intr])
+    o.push(
+      `abbrev pub OP_${r.key.toUpperCase()} : ℕ`,
+      `OP_${r.key.toUpperCase()} = ${r.op}`,
+      ``,
+      `abbrev pub is_${r.key} : ℕ → Bool`,
+      `is_${r.key} k = eqb k OP_${r.key.toUpperCase()}`,
+      ``,
+    );
   return o.join("\n");
 }
 

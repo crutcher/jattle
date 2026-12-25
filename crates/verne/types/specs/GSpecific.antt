@@ -1,5 +1,5 @@
--- Specificity on the open store (#1233 layer 2): Julia 1.14.0-rc1's `jl_type_morespecific` (subtype.c
--- S:7816–7860) where a side has type variables, after the RFC 05 model (docs/frontier/reviews/05/
+-- Specificity on the open store (#1233 layers 2, 3b, 3c and 3d): Julia 1.14.0-rc1's `jl_type_morespecific`
+-- (subtype.c S:7816–7860) where a side has type variables, after the RFC 05 model (docs/frontier/reviews/05/
 -- specificity.jl on `rfc/05`), whose `more_specific` is:
 --
 --   (disjoint(a, b) || has_free(a) || has_free(b)) && return false
@@ -9,33 +9,43 @@
 -- Two closed sides are Stage A's `more_specific` (conservative by definition). A `Free` on either side
 -- gives `false`. `disjoint` is `od_s`, on sides that are handles of either store (`Side`), three-valued:
 -- where it can't read a shape it doesn't know. `ask` is `grefute.sub_open`. Where neither side is under
--- the other, `type_morespecific_` on open terms is layer 3, so the answer is `none`, as it is wherever a
--- `<:` gives up or the disjointness isn't known.
+-- the other, `type_morespecific_` is `ms_g` (layer 3b), the model's `ms` with its environment of opened
+-- variables (`genv`): `tuple_ms`, `datatype_ms` and `params_score` over sides. Where `a <: b` gives up,
+-- Julia's answer is `true` if it holds and `ms`'s if not, so a `true` from `ms_g` still stands. Layer 3c
+-- adds the model's union rules, on Julia's binary nesting (`arm_a`, `arm_b`), and layer 3d its rules for
+-- `Type{…}` and the kinds (`type_a_rule`, `ms_tt`, `kind_eq_rule`). `ms_g` answers `none` for two
+-- `Type{…}`s of which one is a value's (`TypeEgal`), and wherever a `<:` or an equality under the
+-- environment gives up.
 --
 -- `od_s` leaves out the model's second line (two concrete types whose equality is identity are disjoint
 -- unless the same) where a side is open: an open side isn't concrete, and its closed parts reach Stage
 -- A's test, which has the line. A "not disjoint" that Julia would call disjoint is harmless here: the
 -- `<:` asks that follow give `false`, Julia's answer, or `true` only where `a <: b`, which no two
 -- disjoint types with `a` inhabited meet.
-from Prim.Native.Nat use ℕ, suc, zero
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
 from RattleGenerated.Prelude use ⊤
-from native.Bool use eqb, ltb
+from native.Bool use eqb, ltb, leb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
-from Rattle.types.types use Node, Decl, Param, Ty, Declared, IntValue, BoolValue, SymValue, Nominal, Union, Tuple, Vararg,
+from Rattle.types.types use Node, Any, Decl, Param, Ty, Declared, IntValue, BoolValue, SymValue, Nominal, Union, Tuple, Vararg,
     TypeOf, TypeEgal, Bottom, gstore-GNode, gstore-GArg, GTy, GInt, GBool, GSym, App, BVar, Free, All, GUnion, GTuple, GVararg,
     GTypeOf, gsets-Verdict, Yes, No, GaveUp, NO_WRAPPER, builtins-TYPEOFBOTTOM,
     gspecific-Side, OnG, OnA, gspecific-PSide, PT, PV, PU, gspecific-PList, ElemsA, ElemsG, ParamsA, ArgsG,
-    gspecific-Shape, SUnion, STuple, SNamed, SType, SVar, SBottom, SUnknown
-from Rattle.types.specs use find, nominal_le
+    gspecific-Shape, SUnion, STuple, SNamed, SType, SVar, SBottom, SUnknown, gspecific-TupView, NotTup, Tup, genv-Opened, Closed
+from Rattle.types.specs use find, intern, nominal_le
 from Rattle.types.specs.Nodes use is_any_node, is_bottom
 from Rattle.types.specs.Instances use same_bool, same_syms
-from Rattle.types.specs.GNodes use closed_id
-from Rattle.types.specs.GStore use no_free
+from Rattle.types.specs.GNodes use closed_id, free_id
+from Rattle.types.specs.GStore use no_free, free_of, put_g
 from Rattle.types.specs.GMatch use ancestor_of
-from Rattle.types.specs.Specific use more_specific, obviously_disjoint
+from Rattle.types.specs.Specific use more_specific, obviously_disjoint, botparam, term, fuel, under_type
+from Rattle.types.specs.Flags use is_kind
+from Rattle.types.specs.Specific use ms as closed_ms_by
+from Rattle.types.specs.Sets use wf_from
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop
+from Rattle.types.specs.GEnv use num_occurs, open_all, sub_env, eq_env
 from Rattle.types.specs.GRefute use sub_open
 
 -- ---- Three-valued answers: yes, no, don't know
@@ -220,10 +230,11 @@ named_rel ds w d w2 d2 = elim (walk_from ds w d) [ | some e ↦ some (reaches_na
 
 -- ---- `obviously_disjoint` on open terms (the model's `disjoint`)
 
+-- A datatype: a tuple or a named type. `Type{…}` isn't one in 1.14 (a `Core.TypeEq` or `Core.TypeEgal`,
+-- as the model's `istype` keeps them apart; layer 3d).
 abbrev pub dt_shape : gspecific-Shape → Bool
 dt_shape (STuple xs) = true
 dt_shape (SNamed w d ps) = true
-dt_shape SType = true
 dt_shape s = false
 
 abbrev pub bot_shape : gspecific-Shape → Bool
@@ -231,7 +242,7 @@ bot_shape SBottom = true
 bot_shape s = false
 
 -- Two shapes that aren't two tuples or named types: two datatypes it doesn't read; else `Union{}` on
--- either side (a variable is no datatype).
+-- either side (a variable and `Type{…}` are no datatypes).
 abbrev pub od_other : gspecific-Shape → gspecific-Shape → Option Bool
 od_other sx sy = cond (dt_shape sx && dt_shape sy) none (some (bot_shape sx || bot_shape sy))
 
@@ -311,16 +322,916 @@ abbrev mutual
 abbrev pub od_fuel : ℕ
 od_fuel = 4096
 
--- After `a <: b` was asked: yes gives `true`; no needs `type_morespecific_` on open terms (layer 3).
-abbrev pub ms_second : gsets-Verdict → Option Bool
-ms_second (Yes env) = some true
-ms_second v = none
+-- ---- `type_morespecific_` on open terms (#1233 layer 3b), the model's `ms`
+--
+-- The sides are of either store; a binder is opened into `genv`'s environment, its variable `Free id`.
+-- Two closed sides take Stage A's `ms` (the environment can't matter to them), when the store, which
+-- `<:` asks may have grown, is still checked well formed. Answers have three values throughout: a
+-- `none` from a `<:` that gives up, or from a case not followed yet, makes the answer `none` unless the
+-- other operands settle it (`and3`, `or3`). Not followed yet, so `none`: two `Type{…}`s where one is a
+-- value's (`TypeEgal`). Unions
+-- recurse on Julia's binary halves: the first member, and the union of the rest, put in the side's store
+-- where it has two or more members (`arm_b`; Stage A's store for a closed union, the open one else).
+
+-- A side's variable: its environment id.
+abbrev pub var_id : List gstore-GNode → gspecific-Side → Option ℕ
+var_id g (OnG h) = free_id g h
+var_id g (OnA c) = none
+
+-- Shut (`unfoldable`): opened, `free_id`'s cases multiply through every condition that asks it.
+unfoldable pub is_var : List gstore-GNode → gspecific-Side → Bool
+is_var g x = elim (var_id g x) [ | some i ↦ true | none ↦ false ]
+
+-- An entry's bounds, as sides.
+abbrev pub ub_side : List gstore-GNode → List genv-Opened → ℕ → Option gspecific-Side
+ub_side g env i = elim (get_elem? env i) [ | some o ↦ some (norm g (OnG (genv-Opened.ub o))) | none ↦ none ]
+
+abbrev pub lb_side : List gstore-GNode → List genv-Opened → ℕ → Option gspecific-Side
+lb_side g env i = elim (get_elem? env i) [ | some o ↦ some (norm g (OnG (genv-Opened.lb o))) | none ↦ none ]
+
+-- Whether a side has opened variables (the model's `has_free`); a store too big to check says yes.
+abbrev pub free_s : List gstore-GNode → gspecific-Side → Bool
+free_s g (OnG h) = cond (ltb (length g) 4294967296) (not (no_free g h)) true
+free_s g (OnA c) = false
+
+abbrev pub bot_side : List Node → gspecific-Side → Bool
+bot_side st (OnA c) = is_bottom st c
+bot_side st (OnG h) = false
+
+abbrev pub union_node_a : Node → Bool
+union_node_a (Union xs) = true
+union_node_a n = false
+
+abbrev pub union_node_g : gstore-GNode → Bool
+union_node_g (GUnion xs) = true
+union_node_g n = false
+
+abbrev pub union_s : List Node → List gstore-GNode → gspecific-Side → Bool
+union_s st g (OnA c) = elim (get_elem? st c) [ | some n ↦ union_node_a n | none ↦ false ]
+union_s st g (OnG h) = elim (get_elem? g h) [ | some n ↦ union_node_g n | none ↦ false ]
+
+abbrev pub typeish_a : Node → Bool
+typeish_a (TypeOf t) = true
+typeish_a (TypeEgal k t) = true
+typeish_a n = false
+
+abbrev pub typeish_g : gstore-GNode → Bool
+typeish_g (GTypeOf t) = true
+typeish_g n = false
+
+-- `Type{…}`, either form.
+abbrev pub typeish : List Node → List gstore-GNode → gspecific-Side → Bool
+typeish st g (OnA c) = elim (get_elem? st c) [ | some n ↦ typeish_a n | none ↦ false ]
+typeish st g (OnG h) = elim (get_elem? g h) [ | some n ↦ typeish_g n | none ↦ false ]
+
+-- A union or a binder: what a value against a type can't be told against.
+abbrev pub all_node : gstore-GNode → Bool
+all_node (All x l u b) = true
+all_node n = false
+
+abbrev pub all_s : List gstore-GNode → gspecific-Side → Option ℕ
+all_s g (OnG h) = elim (get_elem? g h) [ | some n ↦ cond (all_node n) (some h) none | none ↦ none ]
+all_s g (OnA c) = none
+
+abbrev pub opaque_s : List Node → List gstore-GNode → gspecific-Side → Bool
+opaque_s st g x = union_s st g x || elim (all_s g x) [ | some h ↦ true | none ↦ false ]
+
+-- A side as an open store handle: a closed one through a `Closed` node.
+abbrev pub g_of : gspecific-Side → St (List gstore-GNode) ⊤ ℕ
+g_of (OnG h) g = (done h, g)
+g_of (OnA c) g = put_g (Closed c) g
+
+-- `<:` and equality of sides under the environment (`sub_env`, `eq_env`).
+abbrev pub sub_s3 : List Node → List Decl → List genv-Opened → ℕ → Step ⊤ ℕ × List gstore-GNode
+    → Option Bool × List Node × List gstore-GNode
+sub_s3 st ds env hx (done hy, g) = sub_env st ds g env hx hy
+sub_s3 st ds env hx (stop e, g) = (none, st, g)
+
+abbrev pub sub_s2 : List Node → List Decl → List genv-Opened → gspecific-Side → Step ⊤ ℕ × List gstore-GNode
+    → Option Bool × List Node × List gstore-GNode
+sub_s2 st ds env y (done hx, g) = sub_s3 st ds env hx (g_of y g)
+sub_s2 st ds env y (stop e, g) = (none, st, g)
+
+-- Shut (`unfoldable`), as are `eq_s`, `tlen` and `used_later`: `ms`'s steps compare their calls by the
+-- arguments, and only the code's own answers open them.
+unfoldable pub sub_s : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side → gspecific-Side
+    → Option Bool × List Node × List gstore-GNode
+sub_s st ds g env x y = sub_s2 st ds env y (g_of x g)
+
+abbrev pub eq_s3 : List Node → List Decl → List genv-Opened → ℕ → Step ⊤ ℕ × List gstore-GNode
+    → Option Bool × List Node × List gstore-GNode
+eq_s3 st ds env hx (done hy, g) = eq_env st ds g env hx hy
+eq_s3 st ds env hx (stop e, g) = (none, st, g)
+
+abbrev pub eq_s2 : List Node → List Decl → List genv-Opened → gspecific-Side → Step ⊤ ℕ × List gstore-GNode
+    → Option Bool × List Node × List gstore-GNode
+eq_s2 st ds env y (done hx, g) = eq_s3 st ds env hx (g_of y g)
+eq_s2 st ds env y (stop e, g) = (none, st, g)
+
+unfoldable pub eq_s : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side → gspecific-Side
+    → Option Bool × List Node × List gstore-GNode
+eq_s st ds g env x y = eq_s2 st ds env y (g_of x g)
+
+-- Stage A's `ms` for two closed sides, when the store is still well formed.
+abbrev pub closed_ms : List Node → List Decl → Bool → ℕ → ℕ → Option Bool
+closed_ms st ds inv c d = cond (leb (length st) 4294967296 && wf_from st 0) (some (closed_ms_by (fuel st) st ds inv (term st c) (term st d))) none
+
+abbrev pub usize_max : ℕ
+usize_max = 18446744073709551615
+
+-- ---- Tuples
+
+abbrev pub tview_a : ℕ → Node → gspecific-TupView
+tview_a c (Tuple xs) = Tup (ElemsA c) none
+tview_a c (Vararg xs r) = Tup (ElemsA c) (some (OnA r))
+tview_a c n = NotTup
+
+abbrev pub tview_g : ℕ → gstore-GNode → gspecific-TupView
+tview_g h (GTuple xs) = Tup (ElemsG h) none
+tview_g h (GVararg xs r) = Tup (ElemsG h) (some (OnG r))
+tview_g h n = NotTup
+
+-- A side as a tuple: its elements, and its `Vararg`'s type.
+abbrev pub tview : List Node → List gstore-GNode → gspecific-Side → gspecific-TupView
+tview st g (OnA c) = elim (get_elem? st c) [ | some n ↦ tview_a c n | none ↦ NotTup ]
+tview st g (OnG h) = elim (get_elem? g h) [ | some n ↦ tview_g h n | none ↦ NotTup ]
+
+abbrev pub is_va : Option gspecific-Side → Bool
+is_va (some r) = true
+is_va none = false
+
+-- How many parameters, a `Vararg` one of them.
+abbrev pub tlen_of : ℕ → Option gspecific-Side → ℕ
+tlen_of n r = cond (is_va r) (cond (ltb n usize_max) (suc n) n) n
+
+unfoldable pub tlen : List Node → List Decl → List gstore-GNode → gspecific-PList → Option gspecific-Side → ℕ
+tlen st ds g xs r = tlen_of (plen st ds g xs) r
+
+abbrev pub side_of : gspecific-PSide → Option gspecific-Side
+side_of (PT x) = some x
+side_of p = none
+
+-- Element `j` (from 0; the model's `nth` at `j + 1`): past the fixed ones, the `Vararg`'s type.
+abbrev pub nth_s : List Node → List Decl → List gstore-GNode → gspecific-PList → Option gspecific-Side → ℕ → Option gspecific-Side
+nth_s st ds g xs r j = cond (ltb j (plen st ds g xs)) (side_of (pside_at st ds g xs j)) r
+
+-- `Type{Union{}}` as the model's `bottom_param` reads an element, where this can tell: Stage A's
+-- `botparam` for a closed one or a variable's closed bound; never a tuple or an application.
+abbrev pub botp_ub : List Node → Option gspecific-Side → Option Bool
+botp_ub st (some (OnA c)) = some (botparam (length st) st c)
+botp_ub st x = none
+
+abbrev pub botp_node1 : List Node → List gstore-GNode → List genv-Opened → gstore-GNode → Option Bool
+botp_node1 st g env (Free i) = botp_ub st (ub_side g env i)
+botp_node1 st g env (App w xs) = some false
+botp_node1 st g env (GTuple xs) = some false
+botp_node1 st g env (GVararg xs r) = some false
+botp_node1 st g env (GTypeOf a) = some (bot_s st (norm g (OnG a)))
+botp_node1 st g env n = none
+
+-- A union's member (a union's members aren't unions).
+abbrev pub botp_s1 : List Node → List gstore-GNode → List genv-Opened → gspecific-Side → Option Bool
+botp_s1 st g env (OnA c) = some (botparam (length st) st c)
+botp_s1 st g env (OnG h) = elim (get_elem? g h) [ | some n ↦ botp_node1 st g env n | none ↦ none ]
+
+-- Each member of a union (layer 3c): the model's `bottom_param` takes a union's arms in turn.
+abbrev pub botp_all : List Node → List gstore-GNode → List genv-Opened → List ℕ → Option Bool
+botp_all st g env [] = some true
+botp_all st g env (x ∷ xs) = and3 (botp_s1 st g env (norm g (OnG x))) (botp_all st g env xs)
+
+abbrev pub botp_union : List Node → List gstore-GNode → List genv-Opened → List ℕ → Option Bool
+botp_union st g env [] = some false
+botp_union st g env (x ∷ xs) = botp_all st g env (x ∷ xs)
+
+abbrev pub botp_node : List Node → List gstore-GNode → List genv-Opened → gstore-GNode → Option Bool
+botp_node st g env (GUnion xs) = botp_union st g env xs
+botp_node st g env n = botp_node1 st g env n
+
+abbrev pub botp_s : List Node → List gstore-GNode → List genv-Opened → gspecific-Side → Option Bool
+botp_s st g env (OnA c) = some (botparam (length st) st c)
+botp_s st g env (OnG h) = elim (get_elem? g h) [ | some n ↦ botp_node st g env n | none ↦ none ]
+
+abbrev pub botp_p : List Node → List gstore-GNode → List genv-Opened → gspecific-PSide → Option Bool
+botp_p st g env (PT x) = botp_s st g env (norm g x)
+botp_p st g env p = none
+
+-- Parameter `i`'s flag; the `Vararg` one, and past the end, `false`.
+abbrev pub bp_at : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-PList → ℕ → Option Bool
+bp_at st ds g env xs i = cond (ltb i (plen st ds g xs)) (botp_p st g env (pside_at st ds g xs i)) (some false)
+
+-- Which side has `Type{Union{}}` where the other doesn't, leftmost first: 1 the left, 2 the right, 0
+-- neither (the model's `first_bottom`).
+abbrev pub fb_cmp : Option Bool → Option Bool → Option ℕ → Option ℕ
+fb_cmp (some true) (some false) k = some 1
+fb_cmp (some false) (some true) k = some 2
+fb_cmp (some x) (some y) k = k
+fb_cmp x y k = none
+
+abbrev pub fb_from : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-PList → gspecific-PList → ℕ → Option ℕ
+fb_from zero st ds g env xs ys i = some 0
+fb_from (suc n) st ds g env xs ys i = fb_cmp (bp_at st ds g env xs i) (bp_at st ds g env ys i)
+  (cond (ltb i usize_max) (fb_from n st ds g env xs ys (suc i)) none)
+
+abbrev pub max_n : ℕ → ℕ → ℕ
+max_n a b = cond (ltb a b) b a
+
+-- Whether a variable element is used more than once (the model's `cdiag`, `pdiag` steps).
+abbrev pub diag_of : List gstore-GNode → List genv-Opened → gspecific-Side → Bool
+diag_of g env x = elim (var_id g x) [ | some i ↦ ltb 1 (num_occurs env i) | none ↦ false ]
+
+-- After the loop (the model's last three lines of `tuple_ms`).
+abbrev pub tend : List Node → List Decl → List gstore-GNode → gspecific-PList → Option gspecific-Side → gspecific-PList
+    → Option gspecific-Side → Bool → Bool → Bool → Option Bool × List Node × List gstore-GNode
+tend st ds g xs r ys s cd pd so =
+  cond (is_va r && is_va s && ltb (tlen st ds g ys s) (tlen st ds g xs r) && (not pd || cd)) (some true, st, g)
+    (cond (is_va r && not (is_va s) && not so) (some false, st, g) (some (so || (cd && not pd)), st, g))
+
+-- ---- Parameters of one type name
+
+abbrev pub ptv : List gstore-GNode → gspecific-PSide → Bool
+ptv g (PT x) = is_var g x
+ptv g p = false
+
+abbrev pub pfree : List gstore-GNode → gspecific-PSide → Bool
+pfree g (PT x) = free_s g x
+pfree g p = false
+
+abbrev pub ptype : gspecific-PSide → Bool
+ptype (PV v) = false
+ptype p = true
+
+-- Whether `Free i` occurs in a parameter.
+abbrev pub p_has : List gstore-GNode → ℕ → gspecific-PSide → Bool
+p_has g i (PT (OnG h)) = cond (ltb (length g) 4294967296) (not (free_of g h i)) true
+p_has g i p = false
+
+-- Whether variable `i` occurs in a parameter from `j` on, in `n` steps.
+abbrev pub later_has : ℕ → List Node → List Decl → List gstore-GNode → gspecific-PList → ℕ → ℕ → Bool
+later_has zero st ds g ps i j = false
+later_has (suc n) st ds g ps i j = p_has g i (pside_at st ds g ps j) || cond (ltb j usize_max) (later_has n st ds g ps i (suc j)) false
+
+-- Parameter `i` a variable that a later one uses (the model's `used_later`).
+abbrev pub used_var : List Node → List Decl → List gstore-GNode → gspecific-PList → ℕ → Option gspecific-Side → Bool
+used_var st ds g ps i (some x) = elim (var_id g x) [
+  | some v ↦ cond (ltb i usize_max) (later_has (plen st ds g ps) st ds g ps v (suc i)) false
+  | none ↦ false
+]
+used_var st ds g ps i none = false
+
+unfoldable pub used_later : List Node → List Decl → List gstore-GNode → gspecific-PList → ℕ → Bool
+used_later st ds g ps i = used_var st ds g ps i (side_of (pside_at st ds g ps i))
+
+-- The model's `types_equal`, for parameters without opened variables.
+abbrev pub teq_p : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-PSide → gspecific-PSide
+    → Option Bool × List Node × List gstore-GNode
+teq_p st ds g env (PT x) (PT y) = eq_s st ds g env x y
+teq_p st ds g env (PV v) (PV w) = (some (same_value v w), st, g)
+teq_p st ds g env (PV v) (PT y) = (some false, st, g)
+teq_p st ds g env (PT x) (PV w) = (some false, st, g)
+teq_p st ds g env p q = (none, st, g)
+
+-- `params_score` from its three asks: 1 the left, 2 the right, 0 neither.
+abbrev pub score_eq : Bool → Bool → Option Bool → Option ℕ
+score_eq fp fq (some true) = some (cond (not fp && fq) 1 (cond (fp && not fq) 2 0))
+score_eq fp fq (some false) = some 0
+score_eq fp fq none = none
+
+abbrev pub score_two : Bool → Bool → Option Bool → Option Bool → Option ℕ
+score_two fp fq (some true) e = some 2
+score_two fp fq (some false) e = score_eq fp fq e
+score_two fp fq none e = none
+
+abbrev pub score_fin : Bool → Bool → Option Bool → Option Bool → Option Bool → Option ℕ
+score_fin fp fq (some true) t2 e = some 1
+score_fin fp fq (some false) t2 e = score_two fp fq t2 e
+score_fin fp fq none t2 e = none
+
+-- A value against a type: a variable takes it; a union or a binder isn't followed; else neither.
+abbrev pub score_vt : List Node → List gstore-GNode → gspecific-Side → ℕ → Option ℕ
+score_vt st g y k = cond (is_var g (norm g y)) (some k) (cond (opaque_s st g (norm g y)) none (some 0))
+
+abbrev pub dcmp : ℕ → ℕ → Bool → Bool → Option Bool
+dcmp na nb ad bd = cond (ltb na nb || (bd && not ad)) (some false) (some (ltb nb na || (ad && not bd)))
+
+-- The end of `datatype_ms`.
+abbrev pub dend : ℕ → ℕ → Bool → Bool → Bool → Bool → Option Bool
+dend na nb av bv ad bd = cond av (cond bv (dcmp na nb ad bd) (some true)) (cond bv (some false) (dcmp na nb ad bd))
+
+abbrev pub inc : ℕ → ℕ
+inc k = cond (ltb k 4294967295) (suc k) k
+
+-- The `av`, `bv` steps: a variable against a value.
+-- Shut, as `is_var` is: `datatype_ms`'s step asks both of each pair.
+unfoldable pub av_step : List gstore-GNode → gspecific-PSide → gspecific-PSide → Bool
+av_step g p q = ptv g q && not (ptv g p) && not (ptype p)
+
+unfoldable pub bv_step : List gstore-GNode → gspecific-PSide → gspecific-PSide → Bool
+bv_step g p q = not (av_step g p q) && ptv g p && not (ptv g q) && not (ptype q)
+
+abbrev pub named3 : Option Bool → List Node → List gstore-GNode → Option Bool × List Node × List gstore-GNode
+named3 r st g = (r, st, g)
+
+abbrev pub tv_fin : Option Bool → Option Bool → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+tv_fin left m3 (m4, st, g) = (or3 left (and3 m3 (not3 m4)), st, g)
+
+abbrev pub score_e : Bool → Bool → Option Bool → Option Bool → Option Bool × List Node × List gstore-GNode
+    → Option ℕ × List Node × List gstore-GNode
+score_e fp fq t1 t2 (e, st, g) = (score_fin fp fq t1 t2 e, st, g)
+
+-- `obviously_disjoint` where the store is small enough for its fuel.
+abbrev pub od_l : List Node → List Decl → List gstore-GNode → gspecific-Side → gspecific-Side → Option Bool
+od_l st ds g x y = cond (leb (length st) 4294967296) (od_s od_fuel st ds g x y) none
+
+-- A count up by one where the score is `w`.
+abbrev pub bump : ℕ → ℕ → ℕ → ℕ
+bump k w n = cond (eqb k w) (inc n) n
+
+abbrev pub drop_g : Option Bool × List Node × List gstore-GNode → Option Bool × List Node
+drop_g (r, st, g) = (r, st)
+
+abbrev pub tv_b_eq : List genv-Opened → ℕ → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+tv_b_eq env k (some e, st, g) = (some (e && ltb (num_occurs env k) 2), st, g)
+tv_b_eq env k (none, st, g) = (none, st, g)
+
+abbrev pub not3r : Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+not3r (r, st, g) = (not3 r, st, g)
+
+-- ---- Unions (layer 3c): Julia nests them to the right, `Union{a, b, c}` as `Union(a, Union(b, c))`
+
+abbrev pub union_elems_a : Node → List ℕ
+union_elems_a (Union xs) = xs
+union_elems_a n = []
+
+abbrev pub union_elems_g : gstore-GNode → List ℕ
+union_elems_g (GUnion xs) = xs
+union_elems_g n = []
+
+abbrev pub head_side : Bool → List ℕ → Option gspecific-Side
+head_side on_g [] = none
+head_side on_g (x ∷ xs) = some (cond on_g (OnG x) (OnA x))
+
+-- A union's first arm: its first member.
+abbrev pub arm_a : List Node → List gstore-GNode → gspecific-Side → Option gspecific-Side
+arm_a st g (OnA c) = elim (get_elem? st c) [ | some n ↦ head_side false (union_elems_a n) | none ↦ none ]
+arm_a st g (OnG h) = elim (get_elem? g h) [ | some n ↦ head_side true (union_elems_g n) | none ↦ none ]
+
+abbrev pub fit_side : List Node × ℕ → Option gspecific-Side × List Node
+fit_side (s, h) = cond (ltb h 4294967296) (some (OnA h), s) (none, s)
+
+abbrev pub arm_b_a : List ℕ → List Node → Option gspecific-Side × List Node
+arm_b_a [] st = (none, st)
+arm_b_a (x0 ∷ []) st = (none, st)
+arm_b_a (x0 ∷ x1 ∷ []) st = (some (OnA x1), st)
+arm_b_a (x0 ∷ x1 ∷ x2 ∷ xs) st = fit_side (intern st (Union (x1 ∷ x2 ∷ xs)))
+
+abbrev pub step_side : Step ⊤ ℕ × List gstore-GNode → Option gspecific-Side × List gstore-GNode
+step_side (done h, g) = (some (OnG h), g)
+step_side (stop e, g) = (none, g)
+
+abbrev pub arm_b_g : List ℕ → List gstore-GNode → Option gspecific-Side × List gstore-GNode
+arm_b_g [] g = (none, g)
+arm_b_g (x0 ∷ []) g = (none, g)
+arm_b_g (x0 ∷ x1 ∷ []) g = (some (OnG x1), g)
+arm_b_g (x0 ∷ x1 ∷ x2 ∷ xs) g = step_side (put_g (GUnion (x1 ∷ x2 ∷ xs)) g)
+
+abbrev pub with_g : List gstore-GNode → Option gspecific-Side × List Node → Option gspecific-Side × List Node × List gstore-GNode
+with_g g (o, s) = (o, s, g)
+
+abbrev pub with_st : List Node → Option gspecific-Side × List gstore-GNode → Option gspecific-Side × List Node × List gstore-GNode
+with_st st (o, g) = (o, st, g)
+
+-- A union's second arm: the union of the rest of its members, put in its store where there are two or
+-- more of them.
+abbrev pub arm_b : List Node → List gstore-GNode → gspecific-Side → Option gspecific-Side × List Node × List gstore-GNode
+arm_b st g (OnA c) = elim (get_elem? st c) [ | some n ↦ with_g g (arm_b_a (union_elems_a n) st) | none ↦ (none, st, g) ]
+arm_b st g (OnG h) = elim (get_elem? g h) [ | some n ↦ with_st st (arm_b_g (union_elems_g n) g) | none ↦ (none, st, g) ]
+
+-- `!(ms(b.a, a) || ms(b.b, a))`, given the first.
+abbrev pub ur3 : Option Bool → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+ur3 m1 (m2, st, g) = (not3 (or3 m1 m2), st, g)
+
+-- `m && !ms(b, a)`.
+abbrev pub ub_end : Option Bool → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+ub_end m (r, st, g) = (and3 m (not3 r), st, g)
+
+-- ---- `Type{…}` and the kinds (layer 3d)
+
+-- `Type{T}`'s parameter, in either store; `none` for `TypeEgal`, whose parameter is a value.
+abbrev pub tparam_a : Node → Option gspecific-Side
+tparam_a (TypeOf t) = some (OnA t)
+tparam_a n = none
+
+abbrev pub tparam_g : List gstore-GNode → gstore-GNode → Option gspecific-Side
+tparam_g g (GTypeOf a) = some (norm g (OnG a))
+tparam_g g n = none
+
+abbrev pub tparam_s : List Node → List gstore-GNode → gspecific-Side → Option gspecific-Side
+tparam_s st g (OnA c) = elim (get_elem? st c) [ | some n ↦ tparam_a n | none ↦ none ]
+tparam_s st g (OnG h) = elim (get_elem? g h) [ | some n ↦ tparam_g g n | none ↦ none ]
+
+-- A kind (the model's `is_kind`): `DataType`, `Union`, `UnionAll`, `TypeofBottom`, `TypeEq` or
+-- `TypeEgal`, each closed.
+abbrev pub kind_node_s : Node → Bool
+kind_node_s (Nominal d) = is_kind d
+kind_node_s n = false
+
+abbrev pub kind_s : List Node → gspecific-Side → Bool
+kind_s st (OnA c) = elim (get_elem? st c) [ | some n ↦ kind_node_s n | none ↦ false ]
+kind_s st (OnG h) = false
+
+-- `b <: Type`, where this can tell: Stage A's `under_type` for a closed side; yes for `Type{…}`; no for
+-- a tuple.
+abbrev pub under_type_g : gstore-GNode → Option Bool
+under_type_g (GTypeOf a) = some true
+under_type_g (GTuple xs) = some false
+under_type_g (GVararg xs r) = some false
+under_type_g n = none
+
+abbrev pub under_type_s : List Node → List Decl → List gstore-GNode → gspecific-Side → Option Bool
+under_type_s st ds g (OnA c) = some (under_type (length st) st ds c)
+under_type_s st ds g (OnG h) = elim (get_elem? g h) [ | some n ↦ under_type_g n | none ↦ none ]
+
+-- `Any <: u`, `u` a variable's upper bound: asked through `sub_s` with the store's `Any`; `none` where
+-- the store has none.
+abbrev pub any_le : List Node → List Decl → List gstore-GNode → List genv-Opened → Option gspecific-Side
+    → Option Bool × List Node × List gstore-GNode
+any_le st ds g env (some u) = elim (find st Any) [
+  | some a ↦ cond (ltb a 4294967296) (sub_s st ds g env (OnA a) u) (none, st, g)
+  | none ↦ (none, st, g)
+]
+any_le st ds g env none = (none, st, g)
+
+-- A rule's answer is `some r`; `none` where the rules go on.
+
+-- `!sub(Any, p.ub)` gives `true`; where `Any <: p.ub` the rules go on.
+abbrev pub not_any : Option Bool × List Node × List gstore-GNode → Option (Option Bool) × List Node × List gstore-GNode
+not_any (some true, st, g) = (none, st, g)
+not_any (some false, st, g) = (some (some true), st, g)
+not_any (none, st, g) = (some none, st, g)
+
+-- `sub(Any, q.ub)` gives `true`; where it is no the rules go on.
+abbrev pub yes_any : Option Bool × List Node × List gstore-GNode → Option (Option Bool) × List Node × List gstore-GNode
+yes_any (some true, st, g) = (some (some true), st, g)
+yes_any (some false, st, g) = (none, st, g)
+yes_any (none, st, g) = (some none, st, g)
+
+-- `sub(b, Type)` gives `true`; where it is no the rules go on.
+abbrev pub under_rule : Option Bool → Option (Option Bool)
+under_rule (some true) = some (some true)
+under_rule (some false) = none
+under_rule none = some none
+
+-- `Type{p}` on the left, covariantly: it loses to `TypeofBottom`; `Type{T}` beats a kind unless `T`
+-- takes `Any`; `Type{Union{}}` beats what is under `Type`; any other `Type{p}` beats a kind.
+abbrev pub type_a_p : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side → gspecific-Side
+    → Option (Option Bool) × List Node × List gstore-GNode
+type_a_p st ds g env p y = cond (tob_s st y) (some (some false), st, g) (elim (var_id g p) [
+  | some i ↦ cond (kind_s st y) (not_any (any_le st ds g env (ub_side g env i))) (none, st, g)
+  | none ↦ cond (bot_s st p) (under_rule (under_type_s st ds g y), st, g)
+      (cond (kind_s st y) (some (some true), st, g) (none, st, g))
+])
+
+abbrev pub type_a_rule : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side → gspecific-Side
+    → Option (Option Bool) × List Node × List gstore-GNode
+type_a_rule st ds g env x y = elim (tparam_s st g x) [ | some p ↦ type_a_p st ds g env p y | none ↦ (none, st, g) ]
+
+-- A kind against `Type{T}`, covariantly: the kind is more specific where `T` takes `Any`.
+abbrev pub kind_eq_q : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side
+    → Option (Option Bool) × List Node × List gstore-GNode
+kind_eq_q st ds g env q = elim (var_id g q) [
+  | some k ↦ yes_any (any_le st ds g env (ub_side g env k))
+  | none ↦ (none, st, g)
+]
+
+abbrev pub kind_eq_rule : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side
+    → Option (Option Bool) × List Node × List gstore-GNode
+kind_eq_rule st ds g env y = elim (tparam_s st g y) [ | some q ↦ kind_eq_q st ds g env q | none ↦ (none, st, g) ]
+
+-- Two `Type{…}`'s parameters: whether they may be equal; no where neither has a free variable and they
+-- aren't (the model's `types_equal`).
+abbrev pub tt_eq : List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side → gspecific-Side
+    → Option Bool × List Node × List gstore-GNode
+tt_eq st ds g env p q = cond (free_s g p || free_s g q) (some true, st, g) (eq_s st ds g env p q)
+
+-- `params_score(p, q) == 1`.
+abbrev pub tt_end : Option ℕ × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+tt_end (some n, st, g) = (some (eqb n 1), st, g)
+tt_end (none, st, g) = (none, st, g)
+
+-- ---- `ms`
+
+abbrev mutual
+  -- `ms(a, b)`, in at most `f` steps: `a` more specific than `b`, with the environment `env`; `inv` for
+  -- an invariant position.
+  pub ms_g : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode
+  ms_g zero st ds g env inv a b = (none, st, g)
+  ms_g (suc f) st ds g env inv a b = ms_n f st ds g env inv (norm g a) (norm g b)
+
+  pub ms_n : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode
+  ms_n zero st ds g env inv x y = (none, st, g)
+  ms_n (suc f) st ds g env inv (OnA c) (OnA d) = cond (eqb c d) (some false, st, g) (closed_ms st ds inv c d, st, g)
+  ms_n (suc f) st ds g env inv x y = cond (same_s x y) (some false, st, g) (ms_t f st ds g env inv x y (tview st g x) (tview st g y))
+
+  pub ms_t : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → gspecific-TupView → gspecific-TupView → Option Bool × List Node × List gstore-GNode
+  ms_t zero st ds g env inv x y tx ty = (none, st, g)
+  ms_t (suc f) st ds g env inv x y (Tup xs r) (Tup ys s) =
+    ms_tup f st ds g env inv xs r ys s (fb_from (max_n (tlen st ds g xs r) (tlen st ds g ys s)) st ds g env xs ys 0)
+  ms_t (suc f) st ds g env inv x y tx ty =
+    cond (not inv && any_s st x) (some false, st, g)
+      (cond (not inv && any_s st y && not (is_var g x)) (some true, st, g)
+        (cond (union_s st g x) (ms_ua f st ds g env inv x y)
+          (cond (not inv && typeish st g x) (ty_a f ds env inv x y (type_a_rule st ds g env x y))
+            (ms_r f st ds g env inv x y))))
+
+  -- After `Type{…}` on the left: its rule's answer, or the rules after it.
+  pub ty_a : ℕ → List Decl → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option (Option Bool) × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  ty_a zero ds env inv x y (r, st, g) = (none, st, g)
+  ty_a (suc f) ds env inv x y (some r, st, g) = (r, st, g)
+  ty_a (suc f) ds env inv x y (none, st, g) = ms_r f st ds g env inv x y
+
+  -- The rules after a union and `Type{…}` on the left: a union on the right, two `Type{…}`s, a kind
+  -- against `Type{T}`, then datatypes, variables and binders.
+  pub ms_r : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode
+  ms_r zero st ds g env inv x y = (none, st, g)
+  ms_r (suc f) st ds g env inv x y =
+    cond (union_s st g y) (ms_ub f st ds g env inv x y)
+      (cond (typeish st g x && typeish st g y) (ms_tt f st ds g env x y)
+        (cond (not inv && kind_s st x) (ke f ds env inv x y (kind_eq_rule st ds g env y))
+          (ms_dt f st ds g env inv x y (shape st ds g x) (shape st ds g y))))
+
+  -- A kind on the left: its rule's answer, or datatypes, variables and binders.
+  pub ke : ℕ → List Decl → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option (Option Bool) × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  ke zero ds env inv x y (r, st, g) = (none, st, g)
+  ke (suc f) ds env inv x y (some r, st, g) = (r, st, g)
+  ke (suc f) ds env inv x y (none, st, g) = ms_dt f st ds g env inv x y (shape st ds g x) (shape st ds g y)
+
+  -- Two `Type{…}`s: `false` where their parameters are known different, else `params_score(p, q) == 1`;
+  -- `none` for `TypeEgal`.
+  pub ms_tt : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode
+  ms_tt zero st ds g env x y = (none, st, g)
+  ms_tt (suc f) st ds g env x y = elim (tparam_s st g x) [
+    | some p ↦ elim (tparam_s st g y) [ | some q ↦ tt1 f ds env p q (tt_eq st ds g env p q) | none ↦ (none, st, g) ]
+    | none ↦ (none, st, g)
+  ]
+
+  pub tt1 : ℕ → List Decl → List genv-Opened → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  tt1 zero ds env p q (e, st, g) = (none, st, g)
+  tt1 (suc f) ds env p q (some true, st, g) = tt_end (score f st ds g env (PT p) (PT q))
+  tt1 (suc f) ds env p q (some false, st, g) = (some false, st, g)
+  tt1 (suc f) ds env p q (none, st, g) = (none, st, g)
+
+  -- A union on the left: `b`'s binders opened; else not where `b <: a`; else an arm beats `b`, and, where
+  -- `b` is a union, no arm of `b` beats `a`.
+  pub ms_ua : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode
+  ms_ua zero st ds g env inv x y = (none, st, g)
+  ms_ua (suc f) st ds g env inv x y = elim (all_s g y) [
+    | some k ↦ ms_open_b f st ds inv x (open_all g env k)
+    | none ↦ ua1 f ds env inv x y (sub_s st ds g env y x)
+  ]
+
+  pub ua1 : ℕ → List Decl → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  ua1 zero ds env inv x y (s, st, g) = (none, st, g)
+  ua1 (suc f) ds env inv x y (some true, st, g) = (some false, st, g)
+  ua1 (suc f) ds env inv x y (none, st, g) = (none, st, g)
+  ua1 (suc f) ds env inv x y (some false, st, g) = ua2 f ds env inv x y (arm_a st g x) (arm_b st g x)
+
+  pub ua2 : ℕ → List Decl → List genv-Opened → Bool → gspecific-Side → gspecific-Side → Option gspecific-Side
+      → Option gspecific-Side × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  ua2 zero ds env inv x y xa (xb, st, g) = (none, st, g)
+  ua2 (suc f) ds env inv x y (some xa) (some xb, st, g) = ua3 f ds env inv x y xb (ms_g f st ds g env inv xa y)
+  ua2 (suc f) ds env inv x y xa (xb, st, g) = (none, st, g)
+
+  pub ua3 : ℕ → List Decl → List genv-Opened → Bool → gspecific-Side → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  ua3 zero ds env inv x y xb (m, st, g) = (none, st, g)
+  ua3 (suc f) ds env inv x y xb (some true, st, g) = ua_last f st ds g env inv x y
+  ua3 (suc f) ds env inv x y xb (m, st, g) = ua4 f ds env inv x y m (ms_g f st ds g env inv xb y)
+
+  pub ua4 : ℕ → List Decl → List genv-Opened → Bool → gspecific-Side → gspecific-Side → Option Bool
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  ua4 zero ds env inv x y m1 (m2, st, g) = (none, st, g)
+  ua4 (suc f) ds env inv x y m1 (m2, st, g) = ua5 f st ds g env inv x y (or3 m1 m2)
+
+  pub ua5 : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option Bool → Option Bool × List Node × List gstore-GNode
+  ua5 zero st ds g env inv x y m = (none, st, g)
+  ua5 (suc f) st ds g env inv x y (some true) = ua_last f st ds g env inv x y
+  ua5 (suc f) st ds g env inv x y (some false) = (some false, st, g)
+  ua5 (suc f) st ds g env inv x y none = (none, st, g)
+
+  pub ua_last : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode
+  ua_last zero st ds g env inv x y = (none, st, g)
+  ua_last (suc f) st ds g env inv x y = cond (union_s st g y) (ur1 f ds env inv x (arm_a st g y) (arm_b st g y)) (some true, st, g)
+
+  pub ur1 : ℕ → List Decl → List genv-Opened → Bool → gspecific-Side → Option gspecific-Side
+      → Option gspecific-Side × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  ur1 zero ds env inv x ya (yb, st, g) = (none, st, g)
+  ur1 (suc f) ds env inv x (some ya) (some yb, st, g) = ur2 f ds env inv x yb (ms_g f st ds g env inv ya x)
+  ur1 (suc f) ds env inv x ya (yb, st, g) = (none, st, g)
+
+  pub ur2 : ℕ → List Decl → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  ur2 zero ds env inv x yb (m, st, g) = (none, st, g)
+  ur2 (suc f) ds env inv x yb (some true, st, g) = (some false, st, g)
+  ur2 (suc f) ds env inv x yb (m, st, g) = ur3 m (ms_g f st ds g env inv yb x)
+
+  -- A union on the right (the left none): `a`'s binders opened; else `a` beats an arm, and the union
+  -- doesn't beat `a`.
+  pub ms_ub : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode
+  ms_ub zero st ds g env inv x y = (none, st, g)
+  ms_ub (suc f) st ds g env inv x y = elim (all_s g x) [
+    | some h ↦ ms_open_a f st ds inv y (open_all g env h)
+    | none ↦ ub1 f ds env inv x y (arm_a st g y) (arm_b st g y)
+  ]
+
+  pub ub1 : ℕ → List Decl → List genv-Opened → Bool → gspecific-Side → gspecific-Side → Option gspecific-Side
+      → Option gspecific-Side × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  ub1 zero ds env inv x y ya (yb, st, g) = (none, st, g)
+  ub1 (suc f) ds env inv x y (some ya) (some yb, st, g) = ub2 f ds env inv x y yb (ms_g f st ds g env inv x ya)
+  ub1 (suc f) ds env inv x y ya (yb, st, g) = (none, st, g)
+
+  pub ub2 : ℕ → List Decl → List genv-Opened → Bool → gspecific-Side → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  ub2 zero ds env inv x y yb (m, st, g) = (none, st, g)
+  ub2 (suc f) ds env inv x y yb (some true, st, g) = ub4 f st ds g env inv x y (some true)
+  ub2 (suc f) ds env inv x y yb (m, st, g) = ub3 f ds env inv x y m (ms_g f st ds g env inv x yb)
+
+  pub ub3 : ℕ → List Decl → List genv-Opened → Bool → gspecific-Side → gspecific-Side → Option Bool
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  ub3 zero ds env inv x y m1 (m2, st, g) = (none, st, g)
+  ub3 (suc f) ds env inv x y m1 (m2, st, g) = ub4 f st ds g env inv x y (or3 m1 m2)
+
+  pub ub4 : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option Bool → Option Bool × List Node × List gstore-GNode
+  ub4 zero st ds g env inv x y m = (none, st, g)
+  ub4 (suc f) st ds g env inv x y (some false) = (some false, st, g)
+  ub4 (suc f) st ds g env inv x y m = ub_end m (ms_g f st ds g env inv y x)
+
+  -- Two tuples, once the flags' first difference `k` is known.
+  pub ms_tup : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-PList → Option gspecific-Side
+      → gspecific-PList → Option gspecific-Side → Option ℕ → Option Bool × List Node × List gstore-GNode
+  ms_tup zero st ds g env inv xs r ys s k = (none, st, g)
+  ms_tup (suc f) st ds g env inv xs r ys s none = (none, st, g)
+  ms_tup (suc f) st ds g env inv xs r ys s (some k) =
+    cond (eqb k 1) (some true, st, g) (cond (eqb k 2) (some false, st, g)
+      (cond (eqb (tlen st ds g ys s) 0) (some false, st, g) (cond (eqb (tlen st ds g xs r) 0) (some true, st, g)
+        (tloop f st ds g env inv xs r ys s 0 false false false))))
+
+  pub ms_dt : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → gspecific-Shape → gspecific-Shape → Option Bool × List Node × List gstore-GNode
+  ms_dt zero st ds g env inv x y sx sy = (none, st, g)
+  ms_dt (suc f) st ds g env inv x y (STuple xs) (SNamed w2 d2 qs) = (some false, st, g)
+  ms_dt (suc f) st ds g env inv x y (SNamed w d ps) (STuple ys) = (some false, st, g)
+  ms_dt (suc f) st ds g env inv x y (SNamed w d ps) (SNamed w2 d2 qs) =
+    cond (same_name w d w2 d2) (dloop f st ds g env ps qs 0 0 0 false false false false) (named3 (named_rel ds w d w2 d2) st g)
+  ms_dt (suc f) st ds g env inv x y sx sy = ms_tv f st ds g env inv x y (var_id g x) (var_id g y)
+
+  pub ms_tv : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option ℕ → Option ℕ → Option Bool × List Node × List gstore-GNode
+  ms_tv zero st ds g env inv x y vx vy = (none, st, g)
+  ms_tv (suc f) st ds g env inv x y (some i) (some k) = tv_tv f st ds g env (ub_side g env i) (lb_side g env i) (ub_side g env k) (lb_side g env k)
+  ms_tv (suc f) st ds g env inv x y (some i) none = tv_a f st ds g env inv i y (ub_side g env i)
+  ms_tv (suc f) st ds g env inv x y none (some k) = tv_b f st ds g env inv k x (ub_side g env k)
+  ms_tv (suc f) st ds g env inv x y none none = ms_all f st ds g env inv x y
+
+  -- Two variables: `(ms(a.ub, b.ub) && !ms(a.lb, b.lb)) || (ms(b.lb, a.lb) && !ms(b.ub, a.ub))`.
+  pub tv_tv : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Option gspecific-Side → Option gspecific-Side
+      → Option gspecific-Side → Option gspecific-Side → Option Bool × List Node × List gstore-GNode
+  tv_tv zero st ds g env au al bu bl = (none, st, g)
+  tv_tv (suc f) st ds g env (some au) (some al) (some bu) (some bl) = tv_tv1 f ds env au al bu bl (ms_g f st ds g env false au bu)
+  tv_tv (suc f) st ds g env au al bu bl = (none, st, g)
+
+  pub tv_tv1 : ℕ → List Decl → List genv-Opened → gspecific-Side → gspecific-Side → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  tv_tv1 zero ds env au al bu bl (m1, st, g) = (none, st, g)
+  tv_tv1 (suc f) ds env au al bu bl (m1, st, g) = tv_tv2 f ds env au al bu bl m1 (ms_g f st ds g env false al bl)
+
+  pub tv_tv2 : ℕ → List Decl → List genv-Opened → gspecific-Side → gspecific-Side → gspecific-Side → gspecific-Side
+      → Option Bool → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  tv_tv2 zero ds env au al bu bl m1 (m2, st, g) = (none, st, g)
+  tv_tv2 (suc f) ds env au al bu bl m1 (m2, st, g) = tv_tv3 f ds env au bu (and3 m1 (not3 m2)) (ms_g f st ds g env false bl al)
+
+  pub tv_tv3 : ℕ → List Decl → List genv-Opened → gspecific-Side → gspecific-Side
+      → Option Bool → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  tv_tv3 zero ds env au bu left (m3, st, g) = (none, st, g)
+  tv_tv3 (suc f) ds env au bu left (m3, st, g) = tv_fin left m3 (ms_g f st ds g env false bu au)
+
+  -- A variable `i` against a type `y`.
+  pub tv_a : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → ℕ → gspecific-Side
+      → Option gspecific-Side → Option Bool × List Node × List gstore-GNode
+  tv_a zero st ds g env inv i y au = (none, st, g)
+  tv_a (suc f) st ds g env inv i y none = (none, st, g)
+  tv_a (suc f) st ds g env inv i y (some au) = cond inv
+    (cond (bot_side st au) (some true, st, g) (cond (not (free_s g y)) (some false, st, g) (tv_a_eq f ds env i y au (eq_s st ds g env au y))))
+    (cond (any_s st y && any_s st au && leb 2 (num_occurs env i)) (some true, st, g) (ms_g f st ds g env false au y))
+
+  pub tv_a_eq : ℕ → List Decl → List genv-Opened → ℕ → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  tv_a_eq zero ds env i y au (e, st, g) = (none, st, g)
+  tv_a_eq (suc f) ds env i y au (some true, st, g) = (some (leb 2 (num_occurs env i)), st, g)
+  tv_a_eq (suc f) ds env i y au (some false, st, g) = ms_g f st ds g env false au y
+  tv_a_eq (suc f) ds env i y au (none, st, g) = (none, st, g)
+
+  -- A type `x` against a variable `k`.
+  pub tv_b : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → ℕ → gspecific-Side
+      → Option gspecific-Side → Option Bool × List Node × List gstore-GNode
+  tv_b zero st ds g env inv k x bu = (none, st, g)
+  tv_b (suc f) st ds g env inv k x none = (none, st, g)
+  tv_b (suc f) st ds g env inv k x (some bu) = cond inv
+    (cond (bot_side st bu) (some false, st, g)
+      (cond (free_s g x) (tv_b_free f ds env k x bu (ms_g f st ds g env false x bu))
+        (tv_b_closed f st ds g env x bu (od_l st ds g x bu))))
+    (ms_g f st ds g env false x bu)
+
+  pub tv_b_free : ℕ → List Decl → List genv-Opened → ℕ → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  tv_b_free zero ds env k x bu (m, st, g) = (none, st, g)
+  tv_b_free (suc f) ds env k x bu (some true, st, g) = (some true, st, g)
+  tv_b_free (suc f) ds env k x bu (none, st, g) = (none, st, g)
+  tv_b_free (suc f) ds env k x bu (some false, st, g) = tv_b_eq env k (eq_s st ds g env x bu)
+
+  pub tv_b_closed : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-Side → gspecific-Side
+      → Option Bool → Option Bool × List Node × List gstore-GNode
+  tv_b_closed zero st ds g env x bu d = (none, st, g)
+  tv_b_closed (suc f) st ds g env x bu (some true) = (some false, st, g)
+  tv_b_closed (suc f) st ds g env x bu (some false) = not3r (ms_g f st ds g env false bu x)
+  tv_b_closed (suc f) st ds g env x bu none = (none, st, g)
+
+  -- Binders opened, the left first.
+  pub ms_all : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode
+  ms_all zero st ds g env inv x y = (none, st, g)
+  ms_all (suc f) st ds g env inv x y = elim (all_s g x) [
+    | some h ↦ ms_open_a f st ds inv y (open_all g env h)
+    | none ↦ elim (all_s g y) [ | some k ↦ ms_open_b f st ds inv x (open_all g env k) | none ↦ (some false, st, g) ]
+  ]
+
+  pub ms_open_a : ℕ → List Node → List Decl → Bool → gspecific-Side
+      → Option ℕ × List gstore-GNode × List genv-Opened → Option Bool × List Node × List gstore-GNode
+  ms_open_a zero st ds inv y (o, g, env2) = (none, st, g)
+  ms_open_a (suc f) st ds inv y (some body, g, env2) = ms_g f st ds g env2 inv (OnG body) y
+  ms_open_a (suc f) st ds inv y (none, g, env2) = (none, st, g)
+
+  pub ms_open_b : ℕ → List Node → List Decl → Bool → gspecific-Side
+      → Option ℕ × List gstore-GNode × List genv-Opened → Option Bool × List Node × List gstore-GNode
+  ms_open_b zero st ds inv x (o, g, env2) = (none, st, g)
+  ms_open_b (suc f) st ds inv x (some body, g, env2) = ms_g f st ds g env2 inv x (OnG body)
+  ms_open_b (suc f) st ds inv x (none, g, env2) = (none, st, g)
+
+  -- `tuple_ms`'s loop at element `j`, with `cdiag`, `pdiag` and `some`.
+  pub tloop : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-PList → Option gspecific-Side
+      → gspecific-PList → Option gspecific-Side → ℕ → Bool → Bool → Bool → Option Bool × List Node × List gstore-GNode
+  tloop zero st ds g env inv xs r ys s j cd pd so = (none, st, g)
+  tloop (suc f) st ds g env inv xs r ys s j cd pd so = cond (not (ltb j usize_max)) (none, st, g) (
+    cond (is_va r && is_va s && ltb (tlen st ds g xs r) (suc j) && ltb (tlen st ds g ys s) (suc j)) (tend st ds g xs r ys s cd pd so)
+      (tpair f st ds g env inv xs r ys s j cd pd so (nth_s st ds g xs r j) (nth_s st ds g ys s j)))
+
+  pub tpair : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → Bool → gspecific-PList → Option gspecific-Side
+      → gspecific-PList → Option gspecific-Side → ℕ → Bool → Bool → Bool → Option gspecific-Side → Option gspecific-Side
+      → Option Bool × List Node × List gstore-GNode
+  tpair zero st ds g env inv xs r ys s j cd pd so ce pe = (none, st, g)
+  tpair (suc f) st ds g env inv xs r ys s j cd pd so none none = tend st ds g xs r ys s cd pd so
+  tpair (suc f) st ds g env inv xs r ys s j cd pd so none (some pe) = (some true, st, g)
+  tpair (suc f) st ds g env inv xs r ys s j cd pd so (some ce) none =
+    cond (not (is_va r) && not so) (some false, st, g) (tend st ds g xs r ys s cd pd so)
+  tpair (suc f) st ds g env inv xs r ys s j cd pd so (some ce) (some pe) =
+    tstep1 f ds env inv xs r ys s j (cd || diag_of g env ce) (pd || diag_of g env pe) so ce pe (ms_g f st ds g env inv pe ce)
+
+  pub tstep1 : ℕ → List Decl → List genv-Opened → Bool → gspecific-PList → Option gspecific-Side
+      → gspecific-PList → Option gspecific-Side → ℕ → Bool → Bool → Bool → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  tstep1 zero ds env inv xs r ys s j cd pd so ce pe (m, st, g) = (none, st, g)
+  tstep1 (suc f) ds env inv xs r ys s j cd pd so ce pe (some true, st, g) = (some false, st, g)
+  tstep1 (suc f) ds env inv xs r ys s j cd pd so ce pe (none, st, g) = (none, st, g)
+  tstep1 (suc f) ds env inv xs r ys s j cd pd so ce pe (some false, st, g) = cond (not (ltb j usize_max)) (none, st, g) (
+    cond (is_va r && is_va s && leb (tlen st ds g xs r) (suc j) && leb (tlen st ds g ys s) (suc j) && (so || (cd && not pd)))
+      (some true, st, g) (tstep2 f ds env inv xs r ys s j cd pd so ce pe (ms_g f st ds g env inv ce pe)))
+
+  pub tstep2 : ℕ → List Decl → List genv-Opened → Bool → gspecific-PList → Option gspecific-Side
+      → gspecific-PList → Option gspecific-Side → ℕ → Bool → Bool → Bool → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  tstep2 zero ds env inv xs r ys s j cd pd so ce pe (m, st, g) = (none, st, g)
+  tstep2 (suc f) ds env inv xs r ys s j cd pd so ce pe (some true, st, g) =
+    cond (ltb j usize_max) (tloop f st ds g env inv xs r ys s (suc j) cd pd true) (none, st, g)
+  tstep2 (suc f) ds env inv xs r ys s j cd pd so ce pe (none, st, g) = (none, st, g)
+  tstep2 (suc f) ds env inv xs r ys s j cd pd so ce pe (some false, st, g) =
+    tstep3 f ds env inv xs r ys s j cd pd so ce pe (sub_s st ds g env ce pe)
+
+  pub tstep3 : ℕ → List Decl → List genv-Opened → Bool → gspecific-PList → Option gspecific-Side
+      → gspecific-PList → Option gspecific-Side → ℕ → Bool → Bool → Bool → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  tstep3 zero ds env inv xs r ys s j cd pd so ce pe (m, st, g) = (none, st, g)
+  tstep3 (suc f) ds env inv xs r ys s j cd pd so ce pe (some false, st, g) = (some false, st, g)
+  tstep3 (suc f) ds env inv xs r ys s j cd pd so ce pe (none, st, g) = (none, st, g)
+  tstep3 (suc f) ds env inv xs r ys s j cd pd so ce pe (some true, st, g) = cond (not (ltb j usize_max)) (none, st, g) (
+    cond (eqb (suc j) (tlen st ds g xs r) && eqb (tlen st ds g xs r) (tlen st ds g ys s) && not (is_va r) && is_va s
+        && is_var g ce && is_var g pe && not cd && pd)
+      (tstep4 f ds env inv xs r ys s j cd pd so (eq_s st ds g env ce pe))
+      (tloop f st ds g env inv xs r ys s (suc j) cd pd so))
+
+  pub tstep4 : ℕ → List Decl → List genv-Opened → Bool → gspecific-PList → Option gspecific-Side
+      → gspecific-PList → Option gspecific-Side → ℕ → Bool → Bool → Bool
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  tstep4 zero ds env inv xs r ys s j cd pd so (m, st, g) = (none, st, g)
+  tstep4 (suc f) ds env inv xs r ys s j cd pd so (some true, st, g) = (some false, st, g)
+  tstep4 (suc f) ds env inv xs r ys s j cd pd so (none, st, g) = (none, st, g)
+  tstep4 (suc f) ds env inv xs r ys s j cd pd so (some false, st, g) =
+    cond (ltb j usize_max) (tloop f st ds g env inv xs r ys s (suc j) cd pd so) (none, st, g)
+
+  -- `datatype_ms`'s loop at parameter `i`.
+  pub dloop : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-PList → gspecific-PList → ℕ
+      → ℕ → ℕ → Bool → Bool → Bool → Bool → Option Bool × List Node × List gstore-GNode
+  dloop zero st ds g env ps qs i na nb av bv ad bd = (none, st, g)
+  dloop (suc f) st ds g env ps qs i na nb av bv ad bd = cond (ltb i (plen st ds g ps))
+    (dstep1 f st ds g env ps qs i na nb av bv ad bd (pside_at st ds g ps i) (pside_at st ds g qs i))
+    (dend na nb av bv ad bd, st, g)
+
+  pub dstep1 : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-PList → gspecific-PList → ℕ
+      → ℕ → ℕ → Bool → Bool → Bool → Bool → gspecific-PSide → gspecific-PSide → Option Bool × List Node × List gstore-GNode
+  dstep1 zero st ds g env ps qs i na nb av bv ad bd p q = (none, st, g)
+  dstep1 (suc f) st ds g env ps qs i na nb av bv ad bd p q = cond (not (pfree g p) && not (pfree g q))
+    (dstep2 f ds env ps qs i na nb av bv ad bd p q (teq_p st ds g env p q))
+    (dstep3 f ds env ps qs i na nb av bv ad bd p q (score f st ds g env p q))
+
+  pub dstep2 : ℕ → List Decl → List genv-Opened → gspecific-PList → gspecific-PList → ℕ
+      → ℕ → ℕ → Bool → Bool → Bool → Bool → gspecific-PSide → gspecific-PSide
+      → Option Bool × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  dstep2 zero ds env ps qs i na nb av bv ad bd p q (e, st, g) = (none, st, g)
+  dstep2 (suc f) ds env ps qs i na nb av bv ad bd p q (some false, st, g) = (some false, st, g)
+  dstep2 (suc f) ds env ps qs i na nb av bv ad bd p q (none, st, g) = (none, st, g)
+  dstep2 (suc f) ds env ps qs i na nb av bv ad bd p q (some true, st, g) =
+    dstep3 f ds env ps qs i na nb av bv ad bd p q (score f st ds g env p q)
+
+  pub dstep3 : ℕ → List Decl → List genv-Opened → gspecific-PList → gspecific-PList → ℕ
+      → ℕ → ℕ → Bool → Bool → Bool → Bool → gspecific-PSide → gspecific-PSide
+      → Option ℕ × List Node × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+  dstep3 zero ds env ps qs i na nb av bv ad bd p q (k, st, g) = (none, st, g)
+  dstep3 (suc f) ds env ps qs i na nb av bv ad bd p q (none, st, g) = (none, st, g)
+  dstep3 (suc f) ds env ps qs i na nb av bv ad bd p q (some k, st, g) = cond (not (ltb i usize_max)) (none, st, g) (
+    dloop f st ds g env ps qs (suc i) (bump k 1 na) (bump k 2 nb)
+      (av || av_step g p q) (bv || bv_step g p q) (ad || used_later st ds g ps i) (bd || used_later st ds g qs i))
+
+  -- `params_score`: 1 the left, 2 the right, 0 neither.
+  pub score : ℕ → List Node → List Decl → List gstore-GNode → List genv-Opened → gspecific-PSide → gspecific-PSide
+      → Option ℕ × List Node × List gstore-GNode
+  score zero st ds g env p q = (none, st, g)
+  score (suc f) st ds g env (PT x) (PT y) = score1 f ds env x y (ms_g f st ds g env true x y)
+  score (suc f) st ds g env (PV v) (PV w) = (some 0, st, g)
+  score (suc f) st ds g env (PV v) (PT y) = (score_vt st g y 1, st, g)
+  score (suc f) st ds g env (PT x) (PV w) = (score_vt st g x 2, st, g)
+  score (suc f) st ds g env p q = (none, st, g)
+
+  pub score1 : ℕ → List Decl → List genv-Opened → gspecific-Side → gspecific-Side
+      → Option Bool × List Node × List gstore-GNode → Option ℕ × List Node × List gstore-GNode
+  score1 zero ds env x y (m1, st, g) = (none, st, g)
+  score1 (suc f) ds env x y (m1, st, g) = score2 f ds env x y m1 (ms_g f st ds g env true y x)
+
+  pub score2 : ℕ → List Decl → List genv-Opened → gspecific-Side → gspecific-Side
+      → Option Bool → Option Bool × List Node × List gstore-GNode → Option ℕ × List Node × List gstore-GNode
+  score2 zero ds env x y m1 (m2, st, g) = (none, st, g)
+  score2 (suc f) ds env x y m1 (m2, st, g) =
+    score_e (free_s g x) (free_s g y) (cond (is_var g x || not (free_s g x) || free_s g y) m1 (some false))
+      (cond (is_var g y || not (free_s g y) || free_s g x) m2 (some false)) (eq_s st ds g env x y)
+
+abbrev pub ms_fuel : ℕ
+ms_fuel = 65536
+
+-- After `a <: b` was asked: yes gives `true`; no asks `type_morespecific_` (`ms_g`, from an empty
+-- environment, `a` and `b` as they are).
+-- `type_morespecific_` from an empty environment.
+abbrev pub ms_run : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Option Bool × List Node
+ms_run s ds g a b = drop_g (ms_g ms_fuel s ds g [] false (OnG a) (OnG b))
+
+-- Where `a <: b` gave up, Julia's answer is `true` if it holds and `type_morespecific_`'s if not: a `true`
+-- from the latter is the answer either way; anything else isn't known.
+abbrev pub keep_true : Option Bool × List Node → Option Bool × List Node
+keep_true (some true, s) = (some true, s)
+keep_true (some false, s) = (none, s)
+keep_true (none, s) = (none, s)
+
+-- After `a <: b` was asked: yes gives `true`; no asks `type_morespecific_`.
+abbrev pub ms_second : List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node → Option Bool × List Node
+ms_second ds g a b (Yes env, s) = (some true, s)
+ms_second ds g a b (GaveUp, s) = keep_true (ms_run s ds g a b)
+ms_second ds g a b (No, s) = ms_run s ds g a b
 
 -- After `b <: a` was asked: yes gives `false`; no asks `a <: b`.
 abbrev pub ms_asked : List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node → Option Bool × List Node
 ms_asked ds g a b (Yes env, s) = (some false, s)
 ms_asked ds g a b (GaveUp, s) = (none, s)
-ms_asked ds g a b (No, s) = let r = sub_open s ds g a b in (ms_second r.0, r.1)
+ms_asked ds g a b (No, s) = ms_second ds g a b (sub_open s ds g a b)
 
 abbrev pub ms_od : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Option Bool → Option Bool × List Node
 ms_od st ds g a b (some true) = (some false, st)

@@ -1,0 +1,149 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Divide ⦃this_target : ThisTarget⦄ where
+
+-- Word-wise long division (#122): Knuth's normalization in `divrem_limbs`, which scales both operands
+-- by `2^s` and the remainder back, and `limb_step`'s estimate of a digit from the top limbs, which is
+-- never below it (TAOCP 4.3.1, Theorem A) and is lowered while too large.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌, log2
+from RattleGenerated.Prelude use Bool, ltb, eqb, false, true, ◌⊎◌, inl, inr, List, length
+from native.List use get_or, elements, lengths
+from std.List use [], ◌∷◌, ◌++◌
+from Rattle.core.specs.Numbers.Limbs use AreLimbs, limb_weight
+from Rattle.nat.crate.needs use divrem_limbs-long_divide-q-requires-clause-positive-goal, divrem_limbs-returns-goal,
+    limb_step-loop-cur-init-goal
+from Rattle.nat.crate.proofs.Limbs use value-zero-iff, value_fits, limbs-of-items, limb_weight-suc, weight-pos, value-cons
+from Rattle.nat.crate.proofs.Bits use limb-of-value
+from Rattle.nat.specs use value, Trimmed
+from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use one_shifted
+from native.Bits use two-pow-pos
+from native.Nat use mul-add-div_right, mul-div_left, div-eq_of_lt, lt_of_mul-lt-mul_right, mul-le-mul_right,
+    lt-mul-div-succ, div-mul-le_self, div-lt_iff_lt-mul, mul-le-mul_left, div-div-eq-div-mul, div-add-mod', mod-eq_of_lt
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.core.specs.Traits.Clone use all_equal
+
+-- Scaling back: from `q·(D·m) + r' = A·m` and `r = r' / m`, the unscaled division.
+pub unscale : (q D A r' r t m : ℕ) → 0 < m → q * (D * m) + r' ≡ A * m → r * m + t ≡ r' → t < m → r' < D * m
+    → (q * D + r ≡ A) × (r < D)
+unscale q D A r' r t m pos e1 e2 tl rl =
+    let X = q * D + r in
+    let sum : X * m + t ≡ A * m = grind (e1, e2) in
+    let lhs : (X * m + t) / m ≡ X = mul-add-div_right pos X t ∙ grind (div-eq_of_lt tl) in
+    let rhs : A * m / m ≡ A = mul-div_left A pos in
+    ( sym lhs ∙ ap (λ v. v / m) sum ∙ rhs
+    , lt_of_mul-lt-mul_right m (grind (e2, rl)) )
+
+-- The divisor's top limb isn't 0, so its leading zeros are fewer than 64, and the scale is `2^s`.
+pub scale-pos : (d : List ℕ) (top s scale : ℕ) → 0 < value d → Trimmed d → top ≡ get_or d (length d - 1) 0
+    → (0 < top → log2 top + 1 + s ≡ 64) → scale ≡ 1 * 2 ^ s % 2 ^ 64 → (s < 64) × (scale ≡ 2 ^ s) × (0 < scale)
+scale-pos d top s scale vpos trimmed te lz se =
+    let long : 0 < length d = grind (value-zero-iff d trimmed, vpos) in
+    let tpos : 0 < top = grind (trimmed long, te) in
+    let small : s < 64 = omega only (lz tpos) in
+    let sc : scale ≡ 2 ^ s = se ∙ one_shifted s 64 small in
+    (small, sc, grind (sc, two-pow-pos s))
+
+pub divrem_limbs-long_divide-q-requires-clause-positive {𝓁} : divrem_limbs-long_divide-q-requires-clause-positive-goal {𝓁}
+divrem_limbs-long_divide-q-requires-clause-positive known =
+    let d = known.args.d.now in
+    let sp = scale-pos d known.limb.result known.leading_zeros-s.result known.scale.result known.requires.positive
+      known.requires.trimmed (grind (known.limb.ensures.value, known.len.ensures.value))
+      known.leading_zeros-s.ensures.value.above_one known.scale.is in
+    grind (known.deref-2.ensures.value, known.mul_small_limbs-2.ensures.value, known.requires.positive, sp.2,
+      mul-le-mul_left (value d) sp.2)
+
+pub divrem_limbs-returns {𝓁} : divrem_limbs-returns-goal {𝓁}
+divrem_limbs-returns known =
+    let d = known.args.d.now in
+    let a = known.args.a.now in
+    let sp = scale-pos d known.limb.result known.leading_zeros-s.result known.scale.result known.requires.positive
+      known.requires.trimmed (grind (known.limb.ensures.value, known.len.ensures.value))
+      known.leading_zeros-s.ensures.value.above_one known.scale.is in
+    let m = known.scale.result in
+    let lq = known.long_divide-q in
+    let ds = known.divrem_small_limbs-rest in
+    let vd : value known.deref-2.result.now ≡ value d * m = grind (known.deref-2.ensures.value, known.mul_small_limbs-2.ensures.value) in
+    let va : value known.deref.result.now ≡ value a * m = grind (known.deref.ensures.value, known.mul_small_limbs.ensures.value) in
+    let vr : value known.deref-3.result.now ≡ value lq.result.1 = grind (known.deref-3.ensures.value) in
+    let u = unscale (value lq.result.0) (value d) (value a) (value lq.result.1) (value ds.result.0) ds.result.1 m sp.2
+      (grind (lq.ensures.value, vd, va)) (grind (ds.ensures.value, vr)) ds.ensures.rest (grind (lq.ensures.rest, vd)) in
+    u.0
+
+-- Knuth's Theorem A (TAOCP 4.3.1): dividing the dividend's top part `C / W` by the divisor's top part
+-- `D / W` never gives less than the quotient, so `C < (q + 1)·D`.
+pub estimate-above : (C D W q : ℕ) → 0 < W → 0 < D / W → q ≡ C / W / (D / W) → C < (q + 1) * D
+estimate-above C D W q wpos tpos qe =
+    let T = C / W in
+    let t = D / W in
+    let c1 : C < W * (T + 1) = lt-mul-div-succ C wpos in
+    let c2 : T < t * (q + 1) = grind (lt-mul-div-succ T tpos, qe) in
+    let c3 : W * (T + 1) ≤ W * (t * (q + 1)) = mul-le-mul_left W (omega only (c2)) in
+    let c4 : t * W ≤ D = div-mul-le_self D W in
+    let c5 : t * W * (q + 1) ≤ D * (q + 1) = mul-le-mul_right (q + 1) c4 in
+    grind (c1, c3, c5)
+
+-- A number below `B^(m + 2)` is `h·B + l` in units of `B^m`, for its limbs `h` and `l` at `m + 1` and `m`.
+pub top-two : (cs : List ℕ) (m : ℕ) → AreLimbs cs → value cs < limb_weight (m + 2)
+    → get_or cs (m + 1) 0 * 2 ^ 64 + get_or cs m 0 ≡ value cs / limb_weight m
+top-two cs m fit below =
+    let hv = limb-of-value cs (m + 1) fit in
+    let lv = limb-of-value cs m fit in
+    let w1 = limb_weight-suc m in
+    let w2 : limb_weight (m + 2) ≡ limb_weight (m + 1) * 2 ^ 64 = grind (limb_weight-suc (m + 1)) in
+    let small : value cs / limb_weight (m + 1) < 2 ^ 64 =
+      (div-lt_iff_lt-mul {k = limb_weight (m + 1)} {x = value cs} {y = 2 ^ 64} (weight-pos (m + 1))).1 (grind (below, w2)) in
+    let h : value cs / limb_weight (m + 1) ≡ get_or cs (m + 1) 0 = sym (mod-eq_of_lt small) ∙ hv in
+    let dd : value cs / limb_weight m / 2 ^ 64 ≡ value cs / (limb_weight m * 2 ^ 64) = div-div-eq-div-mul (value cs) (limb_weight m) (2 ^ 64) in
+    let split = div-add-mod' (value cs / limb_weight m) (2 ^ 64) in
+    grind (h, lv, dd, split, w1)
+
+-- The divisor's top limb is its value in units of `B^(n - 1)`, and isn't 0.
+pub top-one : (ds : List ℕ) (m : ℕ) → AreLimbs ds → Trimmed ds → length ds ≡ m + 1
+    → (get_or ds m 0 ≡ value ds / limb_weight m) × (0 < get_or ds m 0)
+top-one ds m fit trimmed len =
+    let lv = limb-of-value ds m fit in
+    let below : value ds < limb_weight (m + 1) = grind (value_fits ds (length ds) fit, len) in
+    let small : value ds / limb_weight m < 2 ^ 64 =
+      (div-lt_iff_lt-mul {k = limb_weight m} {x = value ds} {y = 2 ^ 64} (weight-pos m)).1 (grind (below, limb_weight-suc m)) in
+    ( sym (sym (mod-eq_of_lt small) ∙ lv)
+    , grind (trimmed (omega only (len)), len) )
+
+pub limb_step-loop-cur-init {𝓁} : limb_step-loop-cur-init-goal {𝓁}
+limb_step-loop-cur-init known =
+    let d = known.args.d.now in
+    let rem = known.args.rem.now in
+    let x = known.args.x in
+    let cur = known.borrow-trim.new in
+    let D = value d in
+    let C = value cur in
+    let ap = known.extend_from_slice.ensures.value in
+    let cl : ap.0 ≡ rem = all_equal (λ a b p. p) rem ap.0 ap.1 in
+    let built : value known.borrow-extend_from_slice.new ≡ x + 2 ^ 64 * value rem =
+      grind (known.push.ensures.value, ap.2, cl, known.new-cur.ensures.value, value-cons x rem) in
+    let cv : C ≡ value rem * 2 ^ 64 + x = grind (known.trim.ensures.value, built) in
+    let long : 0 < length d = grind (value-zero-iff d known.requires.trimmed.1, known.requires.below) in
+    let m = length d - 1 in
+    let N : known.len-n.result ≡ m + 1 = grind (known.len-n.ensures.value, long) in
+    let fd = limbs-of-items d known.ranges.d-items in
+    let fc = limbs-of-items known.deref.result.now known.deref.range-items in
+    let same : known.deref.result.now ≡ cur = grind (known.deref.ensures.value, elements, lengths) in
+    let dbelow : D < limb_weight (m + 1) = grind (value_fits d (length d) fd, long) in
+    let cbelow : C < limb_weight (m + 2) =
+      grind (cv, dbelow, known.requires.below, known.ranges.x, limb_weight-suc (m + 1)) in
+    let tt = top-one d m fd known.requires.trimmed.1 (omega only (long)) in
+    let top : known.limb-top.result ≡ D / limb_weight m = grind (known.limb-top.ensures.value, N, tt.0) in
+    let tpos : 0 < D / limb_weight m = grind (top, tt.1, known.limb-top.ensures.value, N) in
+    let bound : C < (known.if-high-top.q + 1) * D =
+      elim known.if-high-top.branch [
+        | inl way ↦ grind (way.q-is, cv, known.requires.below, known.ranges.x)
+        | inr way ↦
+            let tw = top-two known.deref.result.now m fc (grind (same, cbelow)) in
+            let hl : way.q.result ≡ C / limb_weight m / (D / limb_weight m) =
+              grind (way.q.is, tw, same, top, known.limb-high.ensures.value, way.limb.ensures.value,
+                way.deref-else-high-top.ensures.value, known.deref.ensures.value, N) in
+            estimate-above C D (limb_weight m) known.if-high-top.q (weight-pos m) tpos (grind (way.q-is, hl))
+      ] in
+    ( grind (known.mul_small_limbs-prod.ensures.value)
+    , known.mul_small_limbs-prod.ensures.trimmed
+    , known.trim.ensures.trimmed
+    , cv
+    , bound )

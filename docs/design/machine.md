@@ -101,7 +101,7 @@ Recursion depth is part of the semantics on both. The recursion counts its level
 `Limits.call_depth` (`runner`); the machine counts its waiting callers up to the same number. Both raise
 `StackOverflowError` at the same call, with the same process, and both run out of fuel at the same move.
 
-`limits`' `fits` theorem (`call_depth · CALL_FRAME_BYTES` and the parser's levels within the stack) is
+`semantics`' `fits` theorem (`call_depth · CALL_FRAME_BYTES` and the parser's levels within the stack) is
 about the recursion's path, where each level takes host stack. The machine's callers take heap (about 0.8
 KB each), so on its path `fits` is more than is needed; it stays while the recursive path exists.
 

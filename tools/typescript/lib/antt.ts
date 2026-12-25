@@ -17,11 +17,16 @@ import { ROOT } from "./toolkit.ts";
 /** The standalone AnTT project that spec_check.sh sets up: `SPEC_PROJECT`, or build/specdev. */
 export const specProject = () => process.env.SPEC_PROJECT ?? join(ROOT, "build", "specdev");
 
+/** The Rattle checkout: `RATTLE`, or ../rattle beside this repository. */
+const rattleCheckout = () => process.env.RATTLE ?? join(dirname(ROOT), "rattle");
+
 /** The `antt` that Rattle's build made (`RATTLE`, or ../rattle beside this repository). */
 export function anttBinary(): string {
-  const rattle = process.env.RATTLE ?? join(dirname(ROOT), "rattle");
-  return join(rattle, "rattle", "build", "cargo", "x86_64-unknown-linux-musl", "release", "antt");
+  return join(rattleCheckout(), "rattle", "build", "cargo", "x86_64-unknown-linux-musl", "release", "antt");
 }
+
+/** AnTT's `lib/`, which holds its `std` and `native` libraries, in the same checkout (spec_check.sh mounts them). */
+export const anttLib = () => join(rattleCheckout(), "antt", "lib");
 
 export class AnttError extends Error {}
 

@@ -8,15 +8,18 @@
 
 use crate::grefute::sub_open;
 use crate::gsets::Verdict;
-use crate::gstore::{no_free, GArg, GNode};
-use crate::gnodes::closed_id;
+use crate::gstore::{copy_store, free_of, no_free, put_g, GArg, GNode};
+use crate::gnodes::{closed_id, free_id};
+use crate::genv::{eq_env, num_occurs, open_all, sub_env, Opened};
 use crate::instances::same_syms;
 use crate::gmatch::{ancestor_of, copy_param};
 use crate::nodes::{is_any_node, is_bottom};
-use crate::specific::{more_specific, obviously_disjoint};
-use crate::{find, nominal_le, Decl, Node, Param, NO_WRAPPER};
+use crate::specific::{botparam, more_specific, ms, obviously_disjoint, term, under_type};
+use crate::flags::is_kind;
+use crate::{find, intern, nominal_le, well_formed, Decl, Node, Param, NO_WRAPPER};
 
 ghost { use Rattle.types.specs.GSpecific as sgs };
+ghost { use Rattle.types.specs.GStore as sgst };
 ghost { from Rattle.types.specs.Sets use WellFormed };
 ghost { from Prim.Native.Nat use ◌^◌ };
 
@@ -528,7 +531,6 @@ fn dt_shape(s: &Shape) -> bool
     match s {
         Shape::STuple(_) => true,
         Shape::SNamed(_, _, _) => true,
-        Shape::SType => true,
         _ => false,
     }
 }
@@ -778,6 +780,2173 @@ fn od_param(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tuple: bool, p: 
 /// The steps `od_s` takes at most (`sgs.od_fuel`); past them it doesn't know.
 pub const OD_FUEL: usize = 4096;
 
+// ---- `type_morespecific_` on open terms (#1233 layer 3b), the model's `ms`
+
+/// A side as a tuple: its elements, and its `Vararg`'s type.
+#[derive(Drop)]
+pub enum TupView {
+    NotTup,
+    Tup(PList, Option<Side>),
+}
+
+/// A copy of a side.
+fn copy_side(x: &Side) -> Side
+    ensures { result ≡ x.now }
+{
+    match x {
+        Side::OnG(h) => Side::OnG(*h),
+        Side::OnA(c) => Side::OnA(*c),
+    }
+}
+
+/// A copy of an optional side.
+fn copy_opt(x: &Option<Side>) -> Option<Side>
+    ensures { result ≡ x.now }
+{
+    match x {
+        Some(s) => Some(copy_side(s)),
+        None => None,
+    }
+}
+
+/// A side's variable: its environment id (`sgs.var_id`).
+fn var_id(g: &[GNode], x: &Side) -> Option<u32>
+    ensures { result ≡ sgs.var_id g.now x.now }
+{
+    match x {
+        Side::OnG(h) => free_id(g, *h),
+        Side::OnA(_) => None,
+    }
+}
+
+/// Whether a side is a variable (`sgs.is_var`).
+fn is_var(g: &[GNode], x: &Side) -> bool
+    ensures { result ≡ sgs.is_var g.now x.now }
+{
+    let v = var_id(g, x);
+    match v {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// An entry's upper bound, as a side (`sgs.ub_side`).
+fn ub_side(g: &[GNode], env: &[Opened], i: u32) -> Option<Side>
+    ensures { result ≡ sgs.ub_side g.now env.now i }
+{
+    let k = i as usize;
+    if k < env.len() { Some(norm(g, &Side::OnG(env[k].ub))) } else { None }
+}
+
+/// An entry's lower bound, as a side (`sgs.lb_side`).
+fn lb_side(g: &[GNode], env: &[Opened], i: u32) -> Option<Side>
+    ensures { result ≡ sgs.lb_side g.now env.now i }
+{
+    let k = i as usize;
+    if k < env.len() { Some(norm(g, &Side::OnG(env[k].lb))) } else { None }
+}
+
+/// Whether a side has opened variables (`sgs.free_s`).
+fn free_s(g: &[GNode], x: &Side) -> bool
+    ensures { result ≡ sgs.free_s g.now x.now }
+{
+    match x {
+        Side::OnG(h) => {
+            if g.len() < 4294967296 { !no_free(g, *h) } else { true }
+        }
+        Side::OnA(_) => false,
+    }
+}
+
+/// Whether a side is a closed `Union{}` (`sgs.bot_side`).
+fn bot_side(store: &[Node], x: &Side) -> bool
+    ensures { result ≡ sgs.bot_side store.now x.now }
+{
+    match x {
+        Side::OnA(c) => is_bottom(store, *c),
+        Side::OnG(_) => false,
+    }
+}
+
+/// Whether a side is a union (`sgs.union_s`).
+fn union_s(store: &[Node], g: &[GNode], x: &Side) -> bool
+    ensures { result ≡ sgs.union_s store.now g.now x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::Union(_) => true,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::GUnion(_) => true,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Whether a side is `Type{…}` (`sgs.typeish`).
+fn typeish(store: &[Node], g: &[GNode], x: &Side) -> bool
+    ensures { result ≡ sgs.typeish store.now g.now x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::TypeOf(_) => true,
+                    Node::TypeEgal(_, _) => true,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::GTypeOf(_) => true,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// A side's handle, if it is a binder (`sgs.all_s`).
+fn all_s(g: &[GNode], x: &Side) -> Option<u32>
+    ensures { result ≡ sgs.all_s g.now x.now }
+{
+    match x {
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::All(_, _, _, _) => Some(*h),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        Side::OnA(_) => None,
+    }
+}
+
+/// A union or a binder (`sgs.opaque_s`).
+fn opaque_s(store: &[Node], g: &[GNode], x: &Side) -> bool
+    ensures { result ≡ sgs.opaque_s store.now g.now x.now }
+{
+    union_s(store, g, x) || match all_s(g, x) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// A side as an open store handle (`sgs.g_of`).
+fn g_of(g: &mut Vec<GNode>, x: &Side) -> Option<u32>
+    ensures { (sgst.as_step result, g.new) ≡ sgs.g_of x.now g.old }
+{
+    match x {
+        Side::OnG(h) => Some(*h),
+        Side::OnA(c) => put_g(g, GNode::Closed(*c)),
+    }
+}
+
+/// `<:` once both are handles (`sgs.sub_s3`).
+fn sub_s3(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, hx: u32, hy: Option<u32>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.sub_s3 store.old ds.now env.old hx (sgst.as_step hy, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    match hy {
+        Some(k) => sub_env(store, ds, g, env, hx, k),
+        None => None,
+    }
+}
+
+/// `<:` once the left is a handle (`sgs.sub_s2`).
+fn sub_s2(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, y: &Side, hx: Option<u32>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.sub_s2 store.old ds.now env.old y.now (sgst.as_step hx, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    match hx {
+        Some(h) => {
+            let hy = g_of(g, y);
+            sub_s3(store, ds, g, env, h, hy)
+        }
+        None => None,
+    }
+}
+
+/// `x <: y` of sides under the environment (`sgs.sub_s`).
+fn sub_s(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.sub_s store.old ds.now g.old env.old x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    let hx = g_of(g, x);
+    sub_s2(store, ds, g, env, y, hx)
+}
+
+/// Equality once both are handles (`sgs.eq_s3`).
+fn eq_s3(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, hx: u32, hy: Option<u32>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.eq_s3 store.old ds.now env.old hx (sgst.as_step hy, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    match hy {
+        Some(k) => eq_env(store, ds, g, env, hx, k),
+        None => None,
+    }
+}
+
+/// Equality once the left is a handle (`sgs.eq_s2`).
+fn eq_s2(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, y: &Side, hx: Option<u32>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.eq_s2 store.old ds.now env.old y.now (sgst.as_step hx, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    match hx {
+        Some(h) => {
+            let hy = g_of(g, y);
+            eq_s3(store, ds, g, env, h, hy)
+        }
+        None => None,
+    }
+}
+
+/// Equality of sides under the environment (`sgs.eq_s`).
+fn eq_s(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.eq_s store.old ds.now g.old env.old x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    let hx = g_of(g, x);
+    eq_s2(store, ds, g, env, y, hx)
+}
+
+/// Stage A's `ms` for two closed sides, when the store is still well formed (`sgs.closed_ms`).
+fn closed_ms(store: &[Node], ds: &[Decl], inv: bool, c: u32, d: u32) -> Option<bool>
+    ensures { result ≡ sgs.closed_ms store.now ds.now inv c d }
+{
+    if store.len() > 4294967296 {
+        return None;
+    }
+    if !well_formed(store) {
+        return None;
+    }
+    let n = store.len() as u128;
+    let fuel = 4 * (n * (n + 1) + 1);
+    let tc = term(store, c);
+    let td = term(store, d);
+    Some(ms(fuel, store, ds, inv, &tc, &td))
+}
+
+// ---- Tuples
+
+/// A side as a tuple (`sgs.tview`).
+fn tview(store: &[Node], g: &[GNode], x: &Side) -> TupView
+    ensures { result ≡ sgs.tview store.now g.now x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::Tuple(_) => TupView::Tup(PList::ElemsA(*c), None),
+                    Node::Vararg(_, r) => TupView::Tup(PList::ElemsA(*c), Some(Side::OnA(*r))),
+                    _ => TupView::NotTup,
+                }
+            } else {
+                TupView::NotTup
+            }
+        }
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::GTuple(_) => TupView::Tup(PList::ElemsG(*h), None),
+                    GNode::GVararg(_, r) => TupView::Tup(PList::ElemsG(*h), Some(Side::OnG(*r))),
+                    _ => TupView::NotTup,
+                }
+            } else {
+                TupView::NotTup
+            }
+        }
+    }
+}
+
+/// Whether a tuple ends in a `Vararg` (`sgs.is_va`).
+fn is_va(r: &Option<Side>) -> bool
+    ensures { result ≡ sgs.is_va r.now }
+{
+    match r {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// `n` parameters, and one more for a `Vararg` (`sgs.tlen_of`).
+fn tlen_of(n: usize, r: &Option<Side>) -> usize
+    ensures { result ≡ sgs.tlen_of n r.now }
+{
+    if is_va(r) {
+        if n < 18446744073709551615 { n + 1 } else { n }
+    } else {
+        n
+    }
+}
+
+/// How many parameters, a `Vararg` one of them (`sgs.tlen`).
+fn tlen(store: &[Node], ds: &[Decl], g: &[GNode], xs: &PList, r: &Option<Side>) -> usize
+    ensures { result ≡ sgs.tlen store.now ds.now g.now xs.now r.now }
+{
+    let n = plen(store, ds, g, xs);
+    tlen_of(n, r)
+}
+
+/// A type parameter's side (`sgs.side_of`).
+fn side_of(p: &PSide) -> Option<Side>
+    ensures { result ≡ sgs.side_of p.now }
+{
+    match p {
+        PSide::PT(x) => Some(copy_side(x)),
+        _ => None,
+    }
+}
+
+/// Element `j`, past the fixed ones the `Vararg`'s type (`sgs.nth_s`).
+fn nth_s(store: &[Node], ds: &[Decl], g: &[GNode], xs: &PList, r: &Option<Side>, j: usize) -> Option<Side>
+    ensures { result ≡ sgs.nth_s store.now ds.now g.now xs.now r.now j }
+{
+    if j < plen(store, ds, g, xs) {
+        let p = pside_at(store, ds, g, xs, j);
+        side_of(&p)
+    } else {
+        copy_opt(r)
+    }
+}
+
+/// A variable's closed upper bound as `Type{Union{}}` (`sgs.botp_ub`).
+fn botp_ub(store: &[Node], u: &Option<Side>) -> Option<bool>
+    ensures { result ≡ sgs.botp_ub store.now u.now }
+{
+    match u {
+        Some(Side::OnA(c)) => Some(botparam(store.len(), store, *c)),
+        _ => None,
+    }
+}
+
+/// A union's member as `Type{Union{}}`, where this can tell (`sgs.botp_s1`).
+fn botp_s1(store: &[Node], g: &[GNode], env: &[Opened], x: &Side) -> Option<bool>
+    ensures { result ≡ sgs.botp_s1 store.now g.now env.now x.now }
+{
+    match x {
+        Side::OnA(c) => Some(botparam(store.len(), store, *c)),
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::Free(v) => {
+                        let u = ub_side(g, env, *v);
+                        botp_ub(store, &u)
+                    }
+                    GNode::App(_, _) => Some(false),
+                    GNode::GTuple(_) => Some(false),
+                    GNode::GVararg(_, _) => Some(false),
+                    GNode::GTypeOf(a) => {
+                        let p = norm(g, &Side::OnG(*a));
+                        Some(bot_s(store, &p))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Each member of a union as `Type{Union{}}` (`sgs.botp_all`).
+fn botp_all(store: &[Node], g: &[GNode], env: &[Opened], xs: &[u32]) -> Option<bool>
+    ensures { result ≡ sgs.botp_all store.now g.now env.now xs.now }
+{
+    let mut acc: Option<bool> = Some(true);
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        let y = norm(g, &Side::OnG(xs[i]));
+        acc = and3(botp_s1(store, g, env, &y), acc);
+    }
+    acc
+}
+
+/// A union as `Type{Union{}}`: each member (`sgs.botp_union`).
+fn botp_union(store: &[Node], g: &[GNode], env: &[Opened], xs: &[u32]) -> Option<bool>
+    ensures { result ≡ sgs.botp_union store.now g.now env.now xs.now }
+{
+    if xs.len() == 0 {
+        return Some(false);
+    }
+    botp_all(store, g, env, xs)
+}
+
+/// An element as `Type{Union{}}`, where this can tell (`sgs.botp_s`).
+fn botp_s(store: &[Node], g: &[GNode], env: &[Opened], x: &Side) -> Option<bool>
+    ensures { result ≡ sgs.botp_s store.now g.now env.now x.now }
+{
+    match x {
+        Side::OnA(c) => Some(botparam(store.len(), store, *c)),
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::GUnion(xs) => botp_union(store, g, env, xs),
+                    GNode::Free(v) => {
+                        let u = ub_side(g, env, *v);
+                        botp_ub(store, &u)
+                    }
+                    GNode::App(_, _) => Some(false),
+                    GNode::GTuple(_) => Some(false),
+                    GNode::GVararg(_, _) => Some(false),
+                    GNode::GTypeOf(a) => {
+                        let p = norm(g, &Side::OnG(*a));
+                        Some(bot_s(store, &p))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// A parameter as `Type{Union{}}` (`sgs.botp_p`).
+fn botp_p(store: &[Node], g: &[GNode], env: &[Opened], p: &PSide) -> Option<bool>
+    ensures { result ≡ sgs.botp_p store.now g.now env.now p.now }
+{
+    match p {
+        PSide::PT(x) => {
+            let y = norm(g, x);
+            botp_s(store, g, env, &y)
+        }
+        _ => None,
+    }
+}
+
+/// Parameter `i`'s flag (`sgs.bp_at`).
+fn bp_at(store: &[Node], ds: &[Decl], g: &[GNode], env: &[Opened], xs: &PList, i: usize) -> Option<bool>
+    ensures { result ≡ sgs.bp_at store.now ds.now g.now env.now xs.now i }
+{
+    if i < plen(store, ds, g, xs) {
+        let p = pside_at(store, ds, g, xs, i);
+        botp_p(store, g, env, &p)
+    } else {
+        Some(false)
+    }
+}
+
+/// The first difference in flags (`sgs.fb_cmp`).
+fn fb_cmp(x: Option<bool>, y: Option<bool>, k: Option<usize>) -> Option<usize>
+    ensures { result ≡ sgs.fb_cmp x y k }
+{
+    match x {
+        Some(true) => match y {
+            Some(false) => Some(1),
+            Some(true) => k,
+            None => None,
+        },
+        Some(false) => match y {
+            Some(true) => Some(2),
+            Some(false) => k,
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// Which side has `Type{Union{}}` first, from parameter `i`, in `n` steps (`sgs.fb_from`).
+fn fb_from(n: usize, store: &[Node], ds: &[Decl], g: &[GNode], env: &[Opened], xs: &PList, ys: &PList, i: usize) -> Option<usize>
+    ensures { result ≡ sgs.fb_from n store.now ds.now g.now env.now xs.now ys.now i }
+{
+    if n == 0 {
+        return Some(0);
+    }
+    let x = bp_at(store, ds, g, env, xs, i);
+    let y = bp_at(store, ds, g, env, ys, i);
+    let k = if i < 18446744073709551615 { fb_from(n - 1, store, ds, g, env, xs, ys, i + 1) } else { None };
+    fb_cmp(x, y, k)
+}
+
+/// The larger (`sgs.max_n`).
+fn max_n(a: usize, b: usize) -> usize
+    ensures { result ≡ sgs.max_n a b }
+{
+    if a < b { b } else { a }
+}
+
+/// Whether a variable element is used more than once (`sgs.diag_of`).
+fn diag_of(g: &[GNode], env: &[Opened], x: &Side) -> bool
+    ensures { result ≡ sgs.diag_of g.now env.now x.now }
+{
+    match var_id(g, x) {
+        Some(i) => 1 < num_occurs(env, i),
+        None => false,
+    }
+}
+
+/// After the loop (`sgs.tend`).
+fn tend(store: &[Node], ds: &[Decl], g: &[GNode], xs: &PList, r: &Option<Side>, ys: &PList, s: &Option<Side>, cd: bool, pd: bool, so: bool) -> Option<bool>
+    ensures { (result, store.now, g.now) ≡ sgs.tend store.now ds.now g.now xs.now r.now ys.now s.now cd pd so }
+{
+    if is_va(r) && is_va(s) && (tlen(store, ds, g, ys, s) < tlen(store, ds, g, xs, r)) && (!pd || cd) {
+        return Some(true);
+    }
+    if is_va(r) && !is_va(s) && !so {
+        return Some(false);
+    }
+    Some(so || (cd && !pd))
+}
+
+// ---- Parameters of one type name
+
+/// Whether a parameter is a variable (`sgs.ptv`).
+fn ptv(g: &[GNode], p: &PSide) -> bool
+    ensures { result ≡ sgs.ptv g.now p.now }
+{
+    match p {
+        PSide::PT(x) => is_var(g, x),
+        _ => false,
+    }
+}
+
+/// Whether a parameter has opened variables (`sgs.pfree`).
+fn pfree(g: &[GNode], p: &PSide) -> bool
+    ensures { result ≡ sgs.pfree g.now p.now }
+{
+    match p {
+        PSide::PT(x) => free_s(g, x),
+        _ => false,
+    }
+}
+
+/// Whether a parameter is a type (`sgs.ptype`).
+fn ptype(p: &PSide) -> bool
+    ensures { result ≡ sgs.ptype p.now }
+{
+    match p {
+        PSide::PV(_) => false,
+        _ => true,
+    }
+}
+
+/// Whether `Free i` occurs in a parameter (`sgs.p_has`).
+fn p_has(g: &[GNode], i: u32, p: &PSide) -> bool
+    ensures { result ≡ sgs.p_has g.now i p.now }
+{
+    match p {
+        PSide::PT(Side::OnG(h)) => {
+            if g.len() < 4294967296 { !free_of(g, *h, i) } else { true }
+        }
+        _ => false,
+    }
+}
+
+/// Whether variable `i` occurs in a parameter from `j` on, in `n` steps (`sgs.later_has`).
+fn later_has(n: usize, store: &[Node], ds: &[Decl], g: &[GNode], ps: &PList, i: u32, j: usize) -> bool
+    ensures { result ≡ sgs.later_has n store.now ds.now g.now ps.now i j }
+{
+    if n == 0 {
+        return false;
+    }
+    let p = pside_at(store, ds, g, ps, j);
+    if p_has(g, i, &p) {
+        return true;
+    }
+    if j < 18446744073709551615 { later_has(n - 1, store, ds, g, ps, i, j + 1) } else { false }
+}
+
+/// Parameter `i`, as `o`, a variable that a later one uses (`sgs.used_var`).
+fn used_var(store: &[Node], ds: &[Decl], g: &[GNode], ps: &PList, i: usize, o: &Option<Side>) -> bool
+    ensures { result ≡ sgs.used_var store.now ds.now g.now ps.now i o.now }
+{
+    match o {
+        Some(x) => match var_id(g, x) {
+            Some(v) => {
+                if i < 18446744073709551615 { later_has(plen(store, ds, g, ps), store, ds, g, ps, v, i + 1) } else { false }
+            }
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Parameter `i` a variable that a later one uses (`sgs.used_later`).
+fn used_later(store: &[Node], ds: &[Decl], g: &[GNode], ps: &PList, i: usize) -> bool
+    ensures { result ≡ sgs.used_later store.now ds.now g.now ps.now i }
+{
+    let p = pside_at(store, ds, g, ps, i);
+    let o = side_of(&p);
+    used_var(store, ds, g, ps, i, &o)
+}
+
+/// `types_equal` for parameters without opened variables (`sgs.teq_p`).
+fn teq_p(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, p: &PSide, q: &PSide) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.teq_p store.old ds.now g.old env.old p.now q.now }
+    ensures kept { env.new ≡ env.old }
+{
+    match p {
+        PSide::PT(x) => match q {
+            PSide::PT(y) => eq_s(store, ds, g, env, x, y),
+            PSide::PV(_) => Some(false),
+            PSide::PU => None,
+        },
+        PSide::PV(v) => match q {
+            PSide::PV(w) => Some(same_value(v, w)),
+            PSide::PT(_) => Some(false),
+            PSide::PU => None,
+        },
+        PSide::PU => None,
+    }
+}
+
+/// `params_score` after equality (`sgs.score_eq`).
+fn score_eq(fp: bool, fq: bool, e: Option<bool>) -> Option<usize>
+    ensures { result ≡ sgs.score_eq fp fq e }
+{
+    match e {
+        Some(true) => {
+            if !fp && fq {
+                Some(1)
+            } else if fp && !fq {
+                Some(2)
+            } else {
+                Some(0)
+            }
+        }
+        Some(false) => Some(0),
+        None => None,
+    }
+}
+
+/// `params_score` after the second ask (`sgs.score_two`).
+fn score_two(fp: bool, fq: bool, t2: Option<bool>, e: Option<bool>) -> Option<usize>
+    ensures { result ≡ sgs.score_two fp fq t2 e }
+{
+    match t2 {
+        Some(true) => Some(2),
+        Some(false) => score_eq(fp, fq, e),
+        None => None,
+    }
+}
+
+/// `params_score` from its three asks (`sgs.score_fin`).
+fn score_fin(fp: bool, fq: bool, t1: Option<bool>, t2: Option<bool>, e: Option<bool>) -> Option<usize>
+    ensures { result ≡ sgs.score_fin fp fq t1 t2 e }
+{
+    match t1 {
+        Some(true) => Some(1),
+        Some(false) => score_two(fp, fq, t2, e),
+        None => None,
+    }
+}
+
+/// A value against a type (`sgs.score_vt`).
+fn score_vt(store: &[Node], g: &[GNode], y: &Side, k: usize) -> Option<usize>
+    ensures { result ≡ sgs.score_vt store.now g.now y.now k }
+{
+    let z = norm(g, y);
+    if is_var(g, &z) {
+        return Some(k);
+    }
+    if opaque_s(store, g, &z) {
+        return None;
+    }
+    Some(0)
+}
+
+/// `datatype_ms`'s comparison of counts (`sgs.dcmp`).
+fn dcmp(a: usize, b: usize, ad: bool, bd: bool) -> Option<bool>
+    ensures { result ≡ sgs.dcmp a b ad bd }
+{
+    if (a < b) || (bd && !ad) {
+        return Some(false);
+    }
+    Some((b < a) || (ad && !bd))
+}
+
+/// The end of `datatype_ms` (`sgs.dend`).
+fn dend(a: usize, b: usize, av: bool, bv: bool, ad: bool, bd: bool) -> Option<bool>
+    ensures { result ≡ sgs.dend a b av bv ad bd }
+{
+    if av {
+        if bv { dcmp(a, b, ad, bd) } else { Some(true) }
+    } else {
+        if bv { Some(false) } else { dcmp(a, b, ad, bd) }
+    }
+}
+
+/// A count up by one, up to `u32`'s limit (`sgs.inc`).
+fn inc(k: usize) -> usize
+    ensures { result ≡ sgs.inc k }
+{
+    if k < 4294967295 { k + 1 } else { k }
+}
+
+/// A variable against a value, on the left's side (`sgs.av_step`).
+fn av_step(g: &[GNode], p: &PSide, q: &PSide) -> bool
+    ensures { result ≡ sgs.av_step g.now p.now q.now }
+{
+    let a = ptv(g, q);
+    let b = ptv(g, p);
+    let c = ptype(p);
+    a & !b & !c
+}
+
+/// A variable against a value, on the right's side (`sgs.bv_step`).
+fn bv_step(g: &[GNode], p: &PSide, q: &PSide) -> bool
+    ensures { result ≡ sgs.bv_step g.now p.now q.now }
+{
+    let d = av_step(g, p, q);
+    let a = ptv(g, p);
+    let b = ptv(g, q);
+    let c = ptype(q);
+    !d & a & !b & !c
+}
+
+// ---- Unions (layer 3c): Julia nests them to the right
+
+/// A union's first arm, its first member (`sgs.arm_a`).
+fn arm_a(store: &[Node], g: &[GNode], x: &Side) -> Option<Side>
+    ensures { result ≡ sgs.arm_a store.now g.now x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::Union(xs) => match xs.split_first() {
+                        Some((x0, _)) => Some(Side::OnA(*x0)),
+                        None => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::GUnion(xs) => match xs.split_first() {
+                        Some((x0, _)) => Some(Side::OnG(*x0)),
+                        None => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// A closed union's second arm, from its members (`sgs.arm_b_a`): the second member, or the union of all
+/// but the first, interned.
+fn arm_b_a(store: &mut Vec<Node>, xs: &[u32]) -> Option<Side>
+    ensures { (result, store.new) ≡ sgs.arm_b_a xs.now store.old }
+{
+    match xs.split_first() {
+        None => None,
+        Some((_, rest)) => match rest.split_first() {
+            None => None,
+            Some((x1, more)) => {
+                if more.len() == 0 {
+                    return Some(Side::OnA(*x1));
+                }
+                let mut v: Vec<u32> = Vec::new();
+                v.extend_from_slice(rest);
+                let h = intern(store, Node::Union(v));
+                if h < 4294967296 {
+                    Some(Side::OnA(h as u32))
+                } else {
+                    None
+                }
+            }
+        },
+    }
+}
+
+/// An open union's second arm, from its members (`sgs.arm_b_g`): the second member, or the union of all
+/// but the first, put.
+fn arm_b_g(g: &mut Vec<GNode>, xs: &[u32]) -> Option<Side>
+    ensures { (result, g.new) ≡ sgs.arm_b_g xs.now g.old }
+{
+    match xs.split_first() {
+        None => None,
+        Some((_, rest)) => match rest.split_first() {
+            None => None,
+            Some((x1, more)) => {
+                if more.len() == 0 {
+                    return Some(Side::OnG(*x1));
+                }
+                let mut v: Vec<u32> = Vec::new();
+                v.extend_from_slice(rest);
+                match put_g(g, GNode::GUnion(v)) {
+                    Some(h) => Some(Side::OnG(h)),
+                    None => None,
+                }
+            }
+        },
+    }
+}
+
+/// A union's second arm (`sgs.arm_b`): the union of all its members but the first, put in its store
+/// where there are two or more of them.
+fn arm_b(store: &mut Vec<Node>, g: &mut Vec<GNode>, x: &Side) -> Option<Side>
+    ensures { (result, store.new, g.new) ≡ sgs.arm_b store.old g.old x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            if i >= store.len() {
+                return None;
+            }
+            let mut xs: Vec<u32> = Vec::new();
+            match &store[i] {
+                Node::Union(ms) => xs.extend_from_slice(ms),
+                _ => {}
+            }
+            arm_b_a(store, &xs)
+        }
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i >= g.len() {
+                return None;
+            }
+            let mut xs: Vec<u32> = Vec::new();
+            match &g[i] {
+                GNode::GUnion(ms) => xs.extend_from_slice(ms),
+                _ => {}
+            }
+            arm_b_g(g, &xs)
+        }
+    }
+}
+
+/// `!(ms(b.a, a) || ms(b.b, a))`, given both (`sgs.ur3`).
+fn ur3(store: &mut Vec<Node>, g: &mut Vec<GNode>, m1: Option<bool>, m2: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ur3 m1 (m2, store.old, g.old) }
+{
+    not3(or3(m1, m2))
+}
+
+/// `m && !ms(b, a)`, given `ms(b, a)` (`sgs.ub_end`).
+fn ub_end(store: &mut Vec<Node>, g: &mut Vec<GNode>, m: Option<bool>, r: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ub_end m (r, store.old, g.old) }
+{
+    and3(m, not3(r))
+}
+
+// ---- `Type{…}` and the kinds (layer 3d)
+
+/// `Type{T}`'s parameter, in either store (`sgs.tparam_s`); `None` for `TypeEgal`, whose parameter is a
+/// value.
+fn tparam_s(store: &[Node], g: &[GNode], x: &Side) -> Option<Side>
+    ensures { result ≡ sgs.tparam_s store.now g.now x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::TypeOf(t) => Some(Side::OnA(*t)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::GTypeOf(a) => Some(norm(g, &Side::OnG(*a))),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// A kind, closed (`sgs.kind_s`): `DataType`, `Union`, `UnionAll`, `TypeofBottom`, `TypeEq` or `TypeEgal`.
+fn kind_s(store: &[Node], x: &Side) -> bool
+    ensures { result ≡ sgs.kind_s store.now x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::Nominal(d) => is_kind(*d),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        Side::OnG(_) => false,
+    }
+}
+
+/// `b <: Type`, where this can tell (`sgs.under_type_s`).
+fn under_type_s(store: &[Node], ds: &[Decl], g: &[GNode], y: &Side) -> Option<bool>
+    ensures { result ≡ sgs.under_type_s store.now ds.now g.now y.now }
+{
+    match y {
+        Side::OnA(c) => Some(under_type(store.len(), store, ds, *c)),
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::GTypeOf(_) => Some(true),
+                    GNode::GTuple(_) => Some(false),
+                    GNode::GVararg(_, _) => Some(false),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// `Any <: u`, `u` a variable's upper bound (`sgs.any_le`); `None` where the store has no `Any`.
+fn any_le(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, u: &Option<Side>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.any_le store.old ds.now g.old env.old u.now }
+    ensures kept { env.new ≡ env.old }
+{
+    match u {
+        Some(v) => match find(store, &Node::Any) {
+            Some(a) => {
+                if a < 4294967296 {
+                    let w = Side::OnA(a as u32);
+                    sub_s(store, ds, g, env, &w, v)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// `!sub(Any, p.ub)` gives `true`; where `Any <: p.ub` the rules go on (`sgs.not_any`).
+fn not_any(store: &mut Vec<Node>, g: &mut Vec<GNode>, r: Option<bool>) -> Option<Option<bool>>
+    ensures { (result, store.new, g.new) ≡ sgs.not_any (r, store.old, g.old) }
+{
+    match r {
+        Some(true) => None,
+        Some(false) => Some(Some(true)),
+        None => Some(None),
+    }
+}
+
+/// `sub(Any, q.ub)` gives `true`; where it is no the rules go on (`sgs.yes_any`).
+fn yes_any(store: &mut Vec<Node>, g: &mut Vec<GNode>, r: Option<bool>) -> Option<Option<bool>>
+    ensures { (result, store.new, g.new) ≡ sgs.yes_any (r, store.old, g.old) }
+{
+    match r {
+        Some(true) => Some(Some(true)),
+        Some(false) => None,
+        None => Some(None),
+    }
+}
+
+/// `sub(b, Type)` gives `true`; where it is no the rules go on (`sgs.under_rule`).
+fn under_rule(r: Option<bool>) -> Option<Option<bool>>
+    ensures { result ≡ sgs.under_rule r }
+{
+    match r {
+        Some(true) => Some(Some(true)),
+        Some(false) => None,
+        None => Some(None),
+    }
+}
+
+/// `Type{p}` on the left, covariantly (`sgs.type_a_p`): it loses to `TypeofBottom`; `Type{T}` beats a kind
+/// unless `T` takes `Any`; `Type{Union{}}` beats what is under `Type`; any other `Type{p}` beats a kind.
+fn type_a_p(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, p: &Side, y: &Side) -> Option<Option<bool>>
+    ensures { (result, store.new, g.new) ≡ sgs.type_a_p store.old ds.now g.old env.old p.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if tob_s(store, y) {
+        return Some(Some(false));
+    }
+    match var_id(g, p) {
+        Some(i) => {
+            if kind_s(store, y) {
+                let u = ub_side(g, env, i);
+                let r = any_le(store, ds, g, env, &u);
+                not_any(store, g, r)
+            } else {
+                None
+            }
+        }
+        None => {
+            if bot_s(store, p) {
+                under_rule(under_type_s(store, ds, g, y))
+            } else if kind_s(store, y) {
+                Some(Some(true))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// `Type{…}` on the left, covariantly (`sgs.type_a_rule`): its rule's answer, or `None` where the rules go on.
+fn type_a_rule(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, x: &Side, y: &Side) -> Option<Option<bool>>
+    ensures { (result, store.new, g.new) ≡ sgs.type_a_rule store.old ds.now g.old env.old x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    match tparam_s(store, g, x) {
+        Some(p) => type_a_p(store, ds, g, env, &p, y),
+        None => None,
+    }
+}
+
+/// A kind against `Type{q}` (`sgs.kind_eq_q`): the kind is more specific where `q` is a variable that
+/// takes `Any`.
+fn kind_eq_q(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, q: &Side) -> Option<Option<bool>>
+    ensures { (result, store.new, g.new) ≡ sgs.kind_eq_q store.old ds.now g.old env.old q.now }
+    ensures kept { env.new ≡ env.old }
+{
+    match var_id(g, q) {
+        Some(k) => {
+            let u = ub_side(g, env, k);
+            let r = any_le(store, ds, g, env, &u);
+            yes_any(store, g, r)
+        }
+        None => None,
+    }
+}
+
+/// A kind against `Type{T}`, covariantly (`sgs.kind_eq_rule`).
+fn kind_eq_rule(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, y: &Side) -> Option<Option<bool>>
+    ensures { (result, store.new, g.new) ≡ sgs.kind_eq_rule store.old ds.now g.old env.old y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    match tparam_s(store, g, y) {
+        Some(q) => kind_eq_q(store, ds, g, env, &q),
+        None => None,
+    }
+}
+
+/// Whether two `Type{…}`s' parameters may be equal (`sgs.tt_eq`): no where neither has a free variable and
+/// they aren't.
+fn tt_eq(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, p: &Side, q: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tt_eq store.old ds.now g.old env.old p.now q.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if free_s(g, p) | free_s(g, q) {
+        return Some(true);
+    }
+    eq_s(store, ds, g, env, p, q)
+}
+
+/// `params_score(p, q) == 1` (`sgs.tt_end`).
+fn tt_end(store: &mut Vec<Node>, g: &mut Vec<GNode>, n: Option<usize>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tt_end (n, store.old, g.old) }
+{
+    match n {
+        Some(k) => Some(k == 1),
+        None => None,
+    }
+}
+
+// ---- `ms`
+
+/// `ms(a, b)` in at most `f` steps (`sgs.ms_g`): `a` more specific than `b` under the environment, `inv`
+/// for an invariant position; `None` where it can't tell. The environment is as it was after.
+pub fn ms_g(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, a: &Side, b: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_g f store.old ds.now g.old env.old inv a.now b.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let x = norm(g, a);
+    let y = norm(g, b);
+    ms_n(f - 1, store, ds, g, env, inv, &x, &y)
+}
+
+/// `ms` on normalized sides (`sgs.ms_n`): one handle is `false`; two closed are Stage A's.
+fn ms_n(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_n f store.old ds.now g.old env.old inv x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match x {
+        Side::OnA(c) => match y {
+            Side::OnA(d) => {
+                if *c == *d {
+                    return Some(false);
+                }
+                return closed_ms(store, ds, inv, *c, *d);
+            }
+            Side::OnG(_) => {}
+        },
+        Side::OnG(_) => {}
+    }
+    if same_s(x, y) {
+        return Some(false);
+    }
+    let tx = tview(store, g, x);
+    let ty = tview(store, g, y);
+    ms_t(f - 1, store, ds, g, env, inv, x, y, &tx, &ty)
+}
+
+/// Tuples, `Any`, then the rest (`sgs.ms_t`).
+fn ms_t(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, tx: &TupView, ty: &TupView) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_t f store.old ds.now g.old env.old inv x.now y.now tx.now ty.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let h = f - 1;
+    match tx {
+        TupView::Tup(xs, r) => match ty {
+            TupView::Tup(ys, s) => {
+                let n = max_n(tlen(store, ds, g, xs, r), tlen(store, ds, g, ys, s));
+                let k = fb_from(n, store, ds, g, env, xs, ys, 0);
+                return ms_tup(h, store, ds, g, env, inv, xs, r, ys, s, k);
+            }
+            TupView::NotTup => {}
+        },
+        TupView::NotTup => {}
+    }
+    if !inv & any_s(store, x) {
+        return Some(false);
+    }
+    if !inv & any_s(store, y) & !is_var(g, x) {
+        return Some(true);
+    }
+    if union_s(store, g, x) {
+        return ms_ua(h, store, ds, g, env, inv, x, y);
+    }
+    if !inv & typeish(store, g, x) {
+        let r = type_a_rule(store, ds, g, env, x, y);
+        return ty_a(h, store, ds, g, env, inv, x, y, r);
+    }
+    ms_r(h, store, ds, g, env, inv, x, y)
+}
+
+/// After `Type{…}` on the left (`sgs.ty_a`): its rule's answer, or the rules after it.
+fn ty_a(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, r: Option<Option<bool>>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ty_a f ds.now env.old inv x.now y.now (r, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match r {
+        Some(a) => a,
+        None => ms_r(f - 1, store, ds, g, env, inv, x, y),
+    }
+}
+
+/// The rules after a union and `Type{…}` on the left (`sgs.ms_r`): a union on the right, two `Type{…}`s, a
+/// kind against `Type{T}`, then datatypes, variables and binders.
+fn ms_r(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_r f store.old ds.now g.old env.old inv x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let h = f - 1;
+    if union_s(store, g, y) {
+        return ms_ub(h, store, ds, g, env, inv, x, y);
+    }
+    if typeish(store, g, x) & typeish(store, g, y) {
+        return ms_tt(h, store, ds, g, env, x, y);
+    }
+    if !inv & kind_s(store, x) {
+        let r = kind_eq_rule(store, ds, g, env, y);
+        return ke(h, store, ds, g, env, inv, x, y, r);
+    }
+    let sx = shape(store, ds, g, x);
+    let sy = shape(store, ds, g, y);
+    ms_dt(h, store, ds, g, env, inv, x, y, &sx, &sy)
+}
+
+/// A kind on the left (`sgs.ke`): its rule's answer, or datatypes, variables and binders.
+fn ke(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, r: Option<Option<bool>>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ke f ds.now env.old inv x.now y.now (r, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match r {
+        Some(a) => a,
+        None => {
+            let sx = shape(store, ds, g, x);
+            let sy = shape(store, ds, g, y);
+            ms_dt(f - 1, store, ds, g, env, inv, x, y, &sx, &sy)
+        }
+    }
+}
+
+/// Two `Type{…}`s (`sgs.ms_tt`): `false` where their parameters are known different, else
+/// `params_score(p, q) == 1`; `None` for `TypeEgal`.
+fn ms_tt(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_tt f store.old ds.now g.old env.old x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match tparam_s(store, g, x) {
+        Some(p) => match tparam_s(store, g, y) {
+            Some(q) => {
+                let e = tt_eq(store, ds, g, env, &p, &q);
+                tt1(f - 1, store, ds, g, env, &p, &q, e)
+            }
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// After the parameters' equality (`sgs.tt1`).
+fn tt1(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, p: &Side, q: &Side, e: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tt1 f ds.now env.old p.now q.now (e, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match e {
+        Some(true) => {
+            let pp = PSide::PT(copy_side(p));
+            let qq = PSide::PT(copy_side(q));
+            let n = score(f - 1, store, ds, g, env, &pp, &qq);
+            tt_end(store, g, n)
+        }
+        Some(false) => Some(false),
+        None => None,
+    }
+}
+
+/// A union on the left (`sgs.ms_ua`): `b`'s binders opened; else not where `b <: a`; else an arm beats `b`,
+/// and, where `b` is a union, no arm of `b` beats `a`.
+fn ms_ua(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_ua f store.old ds.now g.old env.old inv x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match all_s(g, y) {
+        Some(k) => {
+            let o = open_all(g, env, k);
+            let r = ms_open_b(f - 1, store, ds, g, env, inv, x, o);
+            match o {
+                Some(_) => {
+                    let _ = env.pop();
+                }
+                None => {}
+            }
+            r
+        }
+        None => {
+            let s = sub_s(store, ds, g, env, y, x);
+            ua1(f - 1, store, ds, g, env, inv, x, y, s)
+        }
+    }
+}
+
+/// After `b <: a` (`sgs.ua1`).
+fn ua1(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, s: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ua1 f ds.now env.old inv x.now y.now (s, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match s {
+        Some(true) => Some(false),
+        None => None,
+        Some(false) => {
+            let xa = arm_a(store, g, x);
+            let xb = arm_b(store, g, x);
+            ua2(f - 1, store, ds, g, env, inv, x, y, &xa, &xb)
+        }
+    }
+}
+
+/// With `a`'s arms (`sgs.ua2`).
+fn ua2(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, xa: &Option<Side>, xb: &Option<Side>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ua2 f ds.now env.old inv x.now y.now xa.now (xb.now, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match xa {
+        Some(a) => match xb {
+            Some(b) => {
+                let m = ms_g(f - 1, store, ds, g, env, inv, a, y);
+                ua3(f - 1, store, ds, g, env, inv, x, y, b, m)
+            }
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// After `ms(a.a, b)` (`sgs.ua3`).
+fn ua3(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, xb: &Side, m: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ua3 f ds.now env.old inv x.now y.now xb.now (m, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match m {
+        Some(true) => ua_last(f - 1, store, ds, g, env, inv, x, y),
+        _ => {
+            let m2 = ms_g(f - 1, store, ds, g, env, inv, xb, y);
+            ua4(f - 1, store, ds, g, env, inv, x, y, m, m2)
+        }
+    }
+}
+
+/// After `ms(a.b, b)` (`sgs.ua4`).
+fn ua4(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, m1: Option<bool>, m2: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ua4 f ds.now env.old inv x.now y.now m1 (m2, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    ua5(f - 1, store, ds, g, env, inv, x, y, or3(m1, m2))
+}
+
+/// Whether an arm of `a` beats `b` (`sgs.ua5`).
+fn ua5(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, m: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ua5 f store.old ds.now g.old env.old inv x.now y.now m }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match m {
+        Some(true) => ua_last(f - 1, store, ds, g, env, inv, x, y),
+        Some(false) => Some(false),
+        None => None,
+    }
+}
+
+/// The union rule's last line (`sgs.ua_last`): where `b` is a union, no arm of `b` beats `a`.
+fn ua_last(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ua_last f store.old ds.now g.old env.old inv x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    if union_s(store, g, y) {
+        let ya = arm_a(store, g, y);
+        let yb = arm_b(store, g, y);
+        ur1(f - 1, store, ds, g, env, inv, x, &ya, &yb)
+    } else {
+        Some(true)
+    }
+}
+
+/// With `b`'s arms (`sgs.ur1`).
+fn ur1(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, ya: &Option<Side>, yb: &Option<Side>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ur1 f ds.now env.old inv x.now ya.now (yb.now, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match ya {
+        Some(a) => match yb {
+            Some(b) => {
+                let m = ms_g(f - 1, store, ds, g, env, inv, a, x);
+                ur2(f - 1, store, ds, g, env, inv, x, b, m)
+            }
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// After `ms(b.a, a)` (`sgs.ur2`).
+fn ur2(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, yb: &Side, m: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ur2 f ds.now env.old inv x.now yb.now (m, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match m {
+        Some(true) => Some(false),
+        _ => {
+            let m2 = ms_g(f - 1, store, ds, g, env, inv, yb, x);
+            ur3(store, g, m, m2)
+        }
+    }
+}
+
+/// A union on the right, the left none (`sgs.ms_ub`): `a`'s binders opened; else `a` beats an arm, and
+/// the union doesn't beat `a`.
+fn ms_ub(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_ub f store.old ds.now g.old env.old inv x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match all_s(g, x) {
+        Some(h) => {
+            let o = open_all(g, env, h);
+            let r = ms_open_a(f - 1, store, ds, g, env, inv, y, o);
+            match o {
+                Some(_) => {
+                    let _ = env.pop();
+                }
+                None => {}
+            }
+            r
+        }
+        None => {
+            let ya = arm_a(store, g, y);
+            let yb = arm_b(store, g, y);
+            ub1(f - 1, store, ds, g, env, inv, x, y, &ya, &yb)
+        }
+    }
+}
+
+/// With `b`'s arms (`sgs.ub1`).
+fn ub1(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, ya: &Option<Side>, yb: &Option<Side>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ub1 f ds.now env.old inv x.now y.now ya.now (yb.now, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match ya {
+        Some(a) => match yb {
+            Some(b) => {
+                let m = ms_g(f - 1, store, ds, g, env, inv, x, a);
+                ub2(f - 1, store, ds, g, env, inv, x, y, b, m)
+            }
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// After `ms(a, b.a)` (`sgs.ub2`).
+fn ub2(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, yb: &Side, m: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ub2 f ds.now env.old inv x.now y.now yb.now (m, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match m {
+        Some(true) => ub4(f - 1, store, ds, g, env, inv, x, y, Some(true)),
+        _ => {
+            let m2 = ms_g(f - 1, store, ds, g, env, inv, x, yb);
+            ub3(f - 1, store, ds, g, env, inv, x, y, m, m2)
+        }
+    }
+}
+
+/// After `ms(a, b.b)` (`sgs.ub3`).
+fn ub3(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, m1: Option<bool>, m2: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ub3 f ds.now env.old inv x.now y.now m1 (m2, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    ub4(f - 1, store, ds, g, env, inv, x, y, or3(m1, m2))
+}
+
+/// Whether `a` beats an arm of `b`, then `!ms(b, a)` (`sgs.ub4`).
+fn ub4(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, m: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ub4 f store.old ds.now g.old env.old inv x.now y.now m }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match m {
+        Some(false) => Some(false),
+        _ => {
+            let r = ms_g(f - 1, store, ds, g, env, inv, y, x);
+            ub_end(store, g, m, r)
+        }
+    }
+}
+
+/// Two tuples, once the flags' first difference `k` is known (`sgs.ms_tup`).
+fn ms_tup(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, xs: &PList, r: &Option<Side>, ys: &PList, s: &Option<Side>, k: Option<usize>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_tup f store.old ds.now g.old env.old inv xs.now r.now ys.now s.now k }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match k {
+        None => None,
+        Some(k) => {
+            if k == 1 {
+                Some(true)
+            } else if k == 2 {
+                Some(false)
+            } else if tlen(store, ds, g, ys, s) == 0 {
+                Some(false)
+            } else if tlen(store, ds, g, xs, r) == 0 {
+                Some(true)
+            } else {
+                tloop(f - 1, store, ds, g, env, inv, xs, r, ys, s, 0, false, false, false)
+            }
+        }
+    }
+}
+
+/// Two datatypes: by name, then parameter by parameter (`sgs.ms_dt`).
+fn ms_dt(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, sx: &Shape, sy: &Shape) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_dt f store.old ds.now g.old env.old inv x.now y.now sx.now sy.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let h = f - 1;
+    match sx {
+        Shape::STuple(_) => match sy {
+            Shape::SNamed(_, _, _) => return Some(false),
+            _ => {}
+        },
+        Shape::SNamed(w, d, ps) => match sy {
+            Shape::STuple(_) => return Some(false),
+            Shape::SNamed(w2, d2, qs) => {
+                if same_name(*w, d, *w2, d2) {
+                    return dloop(h, store, ds, g, env, ps, qs, 0, 0, 0, false, false, false, false);
+                }
+                return named_rel(ds, *w, d, *w2, d2);
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    let vx = var_id(g, x);
+    let vy = var_id(g, y);
+    ms_tv(h, store, ds, g, env, inv, x, y, vx, vy)
+}
+
+/// Variables (`sgs.ms_tv`).
+fn ms_tv(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, vx: Option<u32>, vy: Option<u32>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_tv f store.old ds.now g.old env.old inv x.now y.now vx vy }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let h = f - 1;
+    match vx {
+        Some(i) => match vy {
+            Some(k) => {
+                let au = ub_side(g, env, i);
+                let al = lb_side(g, env, i);
+                let bu = ub_side(g, env, k);
+                let bl = lb_side(g, env, k);
+                tv_tv(h, store, ds, g, env, &au, &al, &bu, &bl)
+            }
+            None => {
+                let au = ub_side(g, env, i);
+                tv_a(h, store, ds, g, env, inv, i, y, &au)
+            }
+        },
+        None => match vy {
+            Some(k) => {
+                let bu = ub_side(g, env, k);
+                tv_b(h, store, ds, g, env, inv, k, x, &bu)
+            }
+            None => ms_all(h, store, ds, g, env, inv, x, y),
+        },
+    }
+}
+
+/// Two variables (`sgs.tv_tv`).
+fn tv_tv(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, au: &Option<Side>, al: &Option<Side>, bu: &Option<Side>, bl: &Option<Side>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tv_tv f store.old ds.now g.old env.old au.now al.now bu.now bl.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match au {
+        Some(au) => match al {
+            Some(al) => match bu {
+                Some(bu) => match bl {
+                    Some(bl) => {
+                        let m1 = ms_g(f - 1, store, ds, g, env, false, au, bu);
+                        tv_tv1(f - 1, store, ds, g, env, au, al, bu, bl, m1)
+                    }
+                    None => None,
+                },
+                None => None,
+            },
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// After `ms(a.ub, b.ub)` (`sgs.tv_tv1`).
+fn tv_tv1(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, au: &Side, al: &Side, bu: &Side, bl: &Side, m1: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tv_tv1 f ds.now env.old au.now al.now bu.now bl.now (m1, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let m2 = ms_g(f - 1, store, ds, g, env, false, al, bl);
+    tv_tv2(f - 1, store, ds, g, env, au, al, bu, bl, m1, m2)
+}
+
+/// After `ms(a.lb, b.lb)` (`sgs.tv_tv2`).
+fn tv_tv2(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, au: &Side, al: &Side, bu: &Side, bl: &Side, m1: Option<bool>, m2: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tv_tv2 f ds.now env.old au.now al.now bu.now bl.now m1 (m2, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let left = and3(m1, not3(m2));
+    let m3 = ms_g(f - 1, store, ds, g, env, false, bl, al);
+    tv_tv3(f - 1, store, ds, g, env, au, bu, left, m3)
+}
+
+/// After `ms(b.lb, a.lb)` (`sgs.tv_tv3`).
+fn tv_tv3(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, au: &Side, bu: &Side, left: Option<bool>, m3: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tv_tv3 f ds.now env.old au.now bu.now left (m3, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let m4 = ms_g(f - 1, store, ds, g, env, false, bu, au);
+    or3(left, and3(m3, not3(m4)))
+}
+
+/// A variable `i` against a type `y` (`sgs.tv_a`).
+fn tv_a(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, i: u32, y: &Side, au: &Option<Side>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tv_a f store.old ds.now g.old env.old inv i y.now au.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let au = match au {
+        Some(u) => u,
+        None => return None,
+    };
+    if inv {
+        if bot_side(store, au) {
+            return Some(true);
+        }
+        if !free_s(g, y) {
+            return Some(false);
+        }
+        let e = eq_s(store, ds, g, env, au, y);
+        tv_a_eq(f - 1, store, ds, g, env, i, y, au, e)
+    } else {
+        if any_s(store, y) & any_s(store, au) & (2 <= num_occurs(env, i)) {
+            return Some(true);
+        }
+        ms_g(f - 1, store, ds, g, env, false, au, y)
+    }
+}
+
+/// After `eq(a.ub, b)` (`sgs.tv_a_eq`).
+fn tv_a_eq(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, i: u32, y: &Side, au: &Side, e: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tv_a_eq f ds.now env.old i y.now au.now (e, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match e {
+        Some(true) => Some(2 <= num_occurs(env, i)),
+        Some(false) => ms_g(f - 1, store, ds, g, env, false, au, y),
+        None => None,
+    }
+}
+
+/// A type `x` against a variable `k` (`sgs.tv_b`).
+fn tv_b(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, k: u32, x: &Side, bu: &Option<Side>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tv_b f store.old ds.now g.old env.old inv k x.now bu.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let bu = match bu {
+        Some(u) => u,
+        None => return None,
+    };
+    if inv {
+        if bot_side(store, bu) {
+            return Some(false);
+        }
+        if free_s(g, x) {
+            let m = ms_g(f - 1, store, ds, g, env, false, x, bu);
+            return tv_b_free(f - 1, store, ds, g, env, k, x, bu, m);
+        }
+        let d = od_l(store, ds, g, x, bu);
+        tv_b_closed(f - 1, store, ds, g, env, x, bu, d)
+    } else {
+        ms_g(f - 1, store, ds, g, env, false, x, bu)
+    }
+}
+
+/// After `ms(a, b.ub)` for an `a` with opened variables (`sgs.tv_b_free`).
+fn tv_b_free(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, k: u32, x: &Side, bu: &Side, m: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tv_b_free f ds.now env.old k x.now bu.now (m, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match m {
+        Some(true) => Some(true),
+        None => None,
+        Some(false) => {
+            let e = eq_s(store, ds, g, env, x, bu);
+            tv_b_eq(store, g, env, k, e)
+        }
+    }
+}
+
+/// The last step of `tv_b_free` (`sgs.tv_b_eq`).
+fn tv_b_eq(store: &mut Vec<Node>, g: &mut Vec<GNode>, env: &mut Vec<Opened>, k: u32, e: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tv_b_eq env.old k (e, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    match e {
+        Some(b) => Some(b & (num_occurs(env, k) < 2)),
+        None => None,
+    }
+}
+
+/// `obviously_disjoint` where the store is small enough for its fuel (`sgs.od_l`).
+fn od_l(store: &[Node], ds: &[Decl], g: &[GNode], x: &Side, y: &Side) -> Option<bool>
+    ensures { result ≡ sgs.od_l store.now ds.now g.now x.now y.now }
+{
+    if store.len() <= 4294967296 { od_s(OD_FUEL, store, ds, g, x, y) } else { None }
+}
+
+/// A count up by one where the score is `w` (`sgs.bump`).
+fn bump(k: usize, w: usize, a: usize) -> usize
+    ensures { result ≡ sgs.bump k w a }
+{
+    if k == w { inc(a) } else { a }
+}
+
+/// After `disjoint(a, b.ub)` for an `a` without (`sgs.tv_b_closed`).
+fn tv_b_closed(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, x: &Side, bu: &Side, d: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tv_b_closed f store.old ds.now g.old env.old x.now bu.now d }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match d {
+        Some(true) => Some(false),
+        Some(false) => not3(ms_g(f - 1, store, ds, g, env, false, bu, x)),
+        None => None,
+    }
+}
+
+/// Binders opened, the left first (`sgs.ms_all`).
+fn ms_all(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_all f store.old ds.now g.old env.old inv x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match all_s(g, x) {
+        Some(h) => {
+            let o = open_all(g, env, h);
+            let r = ms_open_a(f - 1, store, ds, g, env, inv, y, o);
+            match o {
+                Some(_) => {
+                    let _ = env.pop();
+                }
+                None => {}
+            }
+            r
+        }
+        None => match all_s(g, y) {
+            Some(k) => {
+                let o = open_all(g, env, k);
+                let r = ms_open_b(f - 1, store, ds, g, env, inv, x, o);
+                match o {
+                    Some(_) => {
+                        let _ = env.pop();
+                    }
+                    None => {}
+                }
+                r
+            }
+            None => Some(false),
+        },
+    }
+}
+
+/// The left's binder opened (`sgs.ms_open_a`).
+fn ms_open_a(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, y: &Side, o: Option<u32>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_open_a f store.old ds.now inv y.now (o, g.old, env.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match o {
+        Some(body) => ms_g(f - 1, store, ds, g, env, inv, &Side::OnG(body), y),
+        None => None,
+    }
+}
+
+/// The right's binder opened (`sgs.ms_open_b`).
+fn ms_open_b(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, o: Option<u32>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_open_b f store.old ds.now inv x.now (o, g.old, env.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match o {
+        Some(body) => ms_g(f - 1, store, ds, g, env, inv, x, &Side::OnG(body)),
+        None => None,
+    }
+}
+
+/// `tuple_ms`'s loop at element `j` (`sgs.tloop`).
+fn tloop(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, xs: &PList, r: &Option<Side>, ys: &PList, s: &Option<Side>, j: usize, cd: bool, pd: bool, so: bool) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tloop f store.old ds.now g.old env.old inv xs.now r.now ys.now s.now j cd pd so }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    if j >= 18446744073709551615 {
+        return None;
+    }
+    if is_va(r) && is_va(s) && (tlen(store, ds, g, xs, r) < j + 1) && (tlen(store, ds, g, ys, s) < j + 1) {
+        return tend(store, ds, g, xs, r, ys, s, cd, pd, so);
+    }
+    let ce = nth_s(store, ds, g, xs, r, j);
+    let pe = nth_s(store, ds, g, ys, s, j);
+    tpair(f - 1, store, ds, g, env, inv, xs, r, ys, s, j, cd, pd, so, &ce, &pe)
+}
+
+/// A pair of elements, or an end (`sgs.tpair`).
+fn tpair(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, xs: &PList, r: &Option<Side>, ys: &PList, s: &Option<Side>, j: usize, cd: bool, pd: bool, so: bool, ce: &Option<Side>, pe: &Option<Side>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tpair f store.old ds.now g.old env.old inv xs.now r.now ys.now s.now j cd pd so ce.now pe.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match ce {
+        None => match pe {
+            None => tend(store, ds, g, xs, r, ys, s, cd, pd, so),
+            Some(_) => Some(true),
+        },
+        Some(c) => match pe {
+            None => {
+                if !is_va(r) && !so {
+                    Some(false)
+                } else {
+                    tend(store, ds, g, xs, r, ys, s, cd, pd, so)
+                }
+            }
+            Some(p) => {
+                let cd2 = cd || diag_of(g, env, c);
+                let pd2 = pd || diag_of(g, env, p);
+                let m = ms_g(f - 1, store, ds, g, env, inv, p, c);
+                tstep1(f - 1, store, ds, g, env, inv, xs, r, ys, s, j, cd2, pd2, so, c, p, m)
+            }
+        },
+    }
+}
+
+/// After `ms(pe, ce)` (`sgs.tstep1`).
+fn tstep1(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, xs: &PList, r: &Option<Side>, ys: &PList, s: &Option<Side>, j: usize, cd: bool, pd: bool, so: bool, ce: &Side, pe: &Side, m: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tstep1 f ds.now env.old inv xs.now r.now ys.now s.now j cd pd so ce.now pe.now (m, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match m {
+        Some(true) => Some(false),
+        None => None,
+        Some(false) => {
+            if j >= 18446744073709551615 {
+                return None;
+            }
+            if is_va(r) && is_va(s) && (tlen(store, ds, g, xs, r) <= j + 1) && (tlen(store, ds, g, ys, s) <= j + 1) && (so || (cd && !pd)) {
+                return Some(true);
+            }
+            let better = ms_g(f - 1, store, ds, g, env, inv, ce, pe);
+            tstep2(f - 1, store, ds, g, env, inv, xs, r, ys, s, j, cd, pd, so, ce, pe, better)
+        }
+    }
+}
+
+/// After `ms(ce, pe)` (`sgs.tstep2`).
+fn tstep2(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, xs: &PList, r: &Option<Side>, ys: &PList, s: &Option<Side>, j: usize, cd: bool, pd: bool, so: bool, ce: &Side, pe: &Side, better: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tstep2 f ds.now env.old inv xs.now r.now ys.now s.now j cd pd so ce.now pe.now (better, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match better {
+        Some(true) => {
+            if j >= 18446744073709551615 {
+                return None;
+            }
+            tloop(f - 1, store, ds, g, env, inv, xs, r, ys, s, j + 1, cd, pd, true)
+        }
+        None => None,
+        Some(false) => {
+            let sb = sub_s(store, ds, g, env, ce, pe);
+            tstep3(f - 1, store, ds, g, env, inv, xs, r, ys, s, j, cd, pd, so, ce, pe, sb)
+        }
+    }
+}
+
+/// After `sub(ce, pe)` (`sgs.tstep3`).
+fn tstep3(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, xs: &PList, r: &Option<Side>, ys: &PList, s: &Option<Side>, j: usize, cd: bool, pd: bool, so: bool, ce: &Side, pe: &Side, sb: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tstep3 f ds.now env.old inv xs.now r.now ys.now s.now j cd pd so ce.now pe.now (sb, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match sb {
+        Some(false) => Some(false),
+        None => None,
+        Some(true) => {
+            if j >= 18446744073709551615 {
+                return None;
+            }
+            let cl = tlen(store, ds, g, xs, r);
+            if (j + 1 == cl) & (cl == tlen(store, ds, g, ys, s)) & !is_va(r) & is_va(s) & is_var(g, ce) & is_var(g, pe) & !cd & pd {
+                let e = eq_s(store, ds, g, env, ce, pe);
+                return tstep4(f - 1, store, ds, g, env, inv, xs, r, ys, s, j, cd, pd, so, e);
+            }
+            tloop(f - 1, store, ds, g, env, inv, xs, r, ys, s, j + 1, cd, pd, so)
+        }
+    }
+}
+
+/// After `eq(ce, pe)` (`sgs.tstep4`).
+fn tstep4(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, xs: &PList, r: &Option<Side>, ys: &PList, s: &Option<Side>, j: usize, cd: bool, pd: bool, so: bool, e: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tstep4 f ds.now env.old inv xs.now r.now ys.now s.now j cd pd so (e, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match e {
+        Some(true) => Some(false),
+        None => None,
+        Some(false) => {
+            if j >= 18446744073709551615 {
+                return None;
+            }
+            tloop(f - 1, store, ds, g, env, inv, xs, r, ys, s, j + 1, cd, pd, so)
+        }
+    }
+}
+
+/// `datatype_ms`'s loop at parameter `i` (`sgs.dloop`).
+fn dloop(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, ps: &PList, qs: &PList, i: usize, a: usize, b: usize, av: bool, bv: bool, ad: bool, bd: bool) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.dloop f store.old ds.now g.old env.old ps.now qs.now i a b av bv ad bd }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    if i < plen(store, ds, g, ps) {
+        let p = pside_at(store, ds, g, ps, i);
+        let q = pside_at(store, ds, g, qs, i);
+        dstep1(f - 1, store, ds, g, env, ps, qs, i, a, b, av, bv, ad, bd, &p, &q)
+    } else {
+        dend(a, b, av, bv, ad, bd)
+    }
+}
+
+/// Parameter `i`'s pair (`sgs.dstep1`).
+fn dstep1(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, ps: &PList, qs: &PList, i: usize, a: usize, b: usize, av: bool, bv: bool, ad: bool, bd: bool, p: &PSide, q: &PSide) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.dstep1 f store.old ds.now g.old env.old ps.now qs.now i a b av bv ad bd p.now q.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    if !pfree(g, p) & !pfree(g, q) {
+        let e = teq_p(store, ds, g, env, p, q);
+        return dstep2(f - 1, store, ds, g, env, ps, qs, i, a, b, av, bv, ad, bd, p, q, e);
+    }
+    let k = score(f - 1, store, ds, g, env, p, q);
+    dstep3(f - 1, store, ds, g, env, ps, qs, i, a, b, av, bv, ad, bd, p, q, k)
+}
+
+/// After `types_equal` (`sgs.dstep2`).
+fn dstep2(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, ps: &PList, qs: &PList, i: usize, a: usize, b: usize, av: bool, bv: bool, ad: bool, bd: bool, p: &PSide, q: &PSide, e: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.dstep2 f ds.now env.old ps.now qs.now i a b av bv ad bd p.now q.now (e, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match e {
+        Some(false) => Some(false),
+        None => None,
+        Some(true) => {
+            let k = score(f - 1, store, ds, g, env, p, q);
+            dstep3(f - 1, store, ds, g, env, ps, qs, i, a, b, av, bv, ad, bd, p, q, k)
+        }
+    }
+}
+
+/// After `params_score` (`sgs.dstep3`).
+fn dstep3(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, ps: &PList, qs: &PList, i: usize, a: usize, b: usize, av: bool, bv: bool, ad: bool, bd: bool, p: &PSide, q: &PSide, k: Option<usize>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.dstep3 f ds.now env.old ps.now qs.now i a b av bv ad bd p.now q.now (k, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match k {
+        None => None,
+        Some(k) => {
+            if i >= 18446744073709551615 {
+                return None;
+            }
+            let a2 = bump(k, 1, a);
+            let b2 = bump(k, 2, b);
+            let av2 = av | av_step(g, p, q);
+            let bv2 = bv | bv_step(g, p, q);
+            let ad2 = ad | used_later(store, ds, g, ps, i);
+            let bd2 = bd | used_later(store, ds, g, qs, i);
+            dloop(f - 1, store, ds, g, env, ps, qs, i + 1, a2, b2, av2, bv2, ad2, bd2)
+        }
+    }
+}
+
+/// `params_score`: 1 the left, 2 the right, 0 neither (`sgs.score`).
+fn score(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, p: &PSide, q: &PSide) -> Option<usize>
+    ensures { (result, store.new, g.new) ≡ sgs.score f store.old ds.now g.old env.old p.now q.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match p {
+        PSide::PT(x) => match q {
+            PSide::PT(y) => {
+                let m1 = ms_g(f - 1, store, ds, g, env, true, x, y);
+                score1(f - 1, store, ds, g, env, x, y, m1)
+            }
+            PSide::PV(_) => score_vt(store, g, x, 2),
+            PSide::PU => None,
+        },
+        PSide::PV(_) => match q {
+            PSide::PV(_) => Some(0),
+            PSide::PT(y) => score_vt(store, g, y, 1),
+            PSide::PU => None,
+        },
+        PSide::PU => None,
+    }
+}
+
+/// After `ms(p, q)` (`sgs.score1`).
+fn score1(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, x: &Side, y: &Side, m1: Option<bool>) -> Option<usize>
+    ensures { (result, store.new, g.new) ≡ sgs.score1 f ds.now env.old x.now y.now (m1, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let m2 = ms_g(f - 1, store, ds, g, env, true, y, x);
+    score2(f - 1, store, ds, g, env, x, y, m1, m2)
+}
+
+/// After `ms(q, p)`: equality, then the score (`sgs.score2`).
+fn score2(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, x: &Side, y: &Side, m1: Option<bool>, m2: Option<bool>) -> Option<usize>
+    ensures { (result, store.new, g.new) ≡ sgs.score2 f ds.now env.old x.now y.now m1 (m2, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let fp = free_s(g, x);
+    let fq = free_s(g, y);
+    let t1 = if is_var(g, x) | !fp | fq { m1 } else { Some(false) };
+    let t2 = if is_var(g, y) | !fq | fp { m2 } else { Some(false) };
+    let e = eq_s(store, ds, g, env, x, y);
+    score_e(store, g, fp, fq, t1, t2, e)
+}
+
+/// The end of `params_score` (`sgs.score_e`).
+fn score_e(store: &mut Vec<Node>, g: &mut Vec<GNode>, fp: bool, fq: bool, t1: Option<bool>, t2: Option<bool>, e: Option<bool>) -> Option<usize>
+    ensures { (result, store.new, g.new) ≡ sgs.score_e fp fq t1 t2 (e, store.old, g.old) }
+{
+    score_fin(fp, fq, t1, t2, e)
+}
+
+/// The steps `ms_g` takes at most (`sgs.ms_fuel`).
+pub const MS_FUEL: usize = 65536;
+
 /// After `b <: a` was asked (`sgs.ms_asked`): yes gives `false`; no asks `a <: b`.
 fn ms_asked(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, v: Verdict) -> Option<bool>
     ensures { (result, store.new) ≡ sgs.ms_asked ds.now g.now a b (v, store.old) }
@@ -787,18 +2956,41 @@ fn ms_asked(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, v: 
         Verdict::GaveUp => None,
         Verdict::No => {
             let w = sub_open(store, ds, g, a, b);
-            ms_second(w)
+            ms_second(store, ds, g, a, b, w)
         }
     }
 }
 
-/// After `a <: b` was asked (`sgs.ms_second`): yes gives `true`; no needs `type_morespecific_` on open
-/// terms (layer 3), so it doesn't know yet.
-fn ms_second(v: Verdict) -> Option<bool>
-    ensures { result ≡ sgs.ms_second v }
+/// After `a <: b` was asked (`sgs.ms_second`): yes gives `true`; no asks `type_morespecific_` (`ms_run`);
+/// where it gave up, a `true` from `ms_run` is still the answer.
+fn ms_second(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, v: Verdict) -> Option<bool>
+    ensures { (result, store.new) ≡ sgs.ms_second ds.now g.now a b (v, store.old) }
 {
     match v {
         Verdict::Yes(_) => Some(true),
+        Verdict::GaveUp => {
+            let r = ms_run(store, ds, g, a, b);
+            keep_true(store, r)
+        }
+        Verdict::No => ms_run(store, ds, g, a, b),
+    }
+}
+
+/// `type_morespecific_` from an empty environment, on a scratch copy of the open store (`sgs.ms_run`).
+fn ms_run(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Option<bool>
+    ensures { (result, store.new) ≡ sgs.ms_run store.old ds.now g.now a b }
+{
+    let mut g2 = copy_store(g);
+    let mut env: Vec<Opened> = Vec::new();
+    ms_g(MS_FUEL, store, ds, &mut g2, &mut env, false, &Side::OnG(a), &Side::OnG(b))
+}
+
+/// A `true` kept, anything else not known (`sgs.keep_true`).
+fn keep_true(store: &mut Vec<Node>, r: Option<bool>) -> Option<bool>
+    ensures { (result, store.new) ≡ sgs.keep_true (r, store.old) }
+{
+    match r {
+        Some(true) => Some(true),
         _ => None,
     }
 }

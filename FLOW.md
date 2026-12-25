@@ -78,7 +78,7 @@ A PR carries only **flow labels**. These say what may be done with the PR. What 
 | Label | Means | Added by | Removed by | Allows |
 |---|---|---|---|---|
 | `handoff` | Handed off: the author is done with it, and the maintainer's agents may take it from here | The maintainer, or the PR's author, including an agent session for the PRs it wrote. **Never an agent for anyone else's work** | The author or the maintainer, to take the work back; it ends when the PR merges or closes | Agents may rebase it, push to its branch, close it as superseded, and merge it |
-| `float` | Keep it up to date, but don't merge it yet | The maintainer, or the PR's author. **Never an agent** | The author or the maintainer, to take it back, or when moving it to `handoff` | Agents may rebase it and push to its branch, and nothing more: never merge or close it |
+| `float` | Keep it up to date, but don't merge it yet | The maintainer, or the PR's author, or the author's own agent if the author has told it to. **Never an agent for anyone else's work** | The author or the maintainer, to take it back, or when moving it to `handoff` | Agents may rebase it and push to its branch, and nothing more: never merge or close it |
 | `mergeable` | Rebased on current `main`, and the full presubmit passed on its exact head | Whoever ran the presubmit, after reading the verdict | Anyone who pushes to it, since a new head needs a new pass; also when `main` moves under it with a conflict | A merge, in its stack's order, by whoever may merge it |
 | `decision` | Waiting on the maintainer | Anyone who reaches a question only the maintainer can answer | The session that acts on the answer, citing it | Nothing: a PR with `decision` is not merged |
 | `claim:exclusive` | The issue's work changes a shared table (the builtins' op numbers, a driver's wire format), so its claim holds its crates alone ([PLANNING.md](docs/PLANNING.md#claiming), the overlap rule) | Whoever files or plans the issue | Whoever finds it no longer true, with a comment | Nothing else to start in its crates while it is In Progress, nor it while anything else is |
@@ -184,7 +184,10 @@ triaged like any handed-off work. To take it back, remove the label.
   full presubmit is not needed, because nothing merges from Float;
 - comment only when something changed: what was rebased, and what conflicted. A conflict that
   needs the author's judgment is left unresolved, with a comment saying where it is, rather than
-  guessed.
+  guessed;
+- when that judgment has been given and an agent takes the work over, say so **on the Float PR
+  first**: what was chosen, by whom, and that the work has started. The author may be working on the
+  same question.
 
 **Re-examining Float work** (the maintainer, 2026-12-25). Porting a Float PR forward is also the
 time to re-read it with the duty of care given to any external PR: does it still fit the design,

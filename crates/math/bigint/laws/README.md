@@ -37,6 +37,11 @@ few limbs, now and then many, each limb an edge value about half the time.
   `r - x^p`, or `r·x^(-p) - 1` for `p < 0`; none just when `m` is 0 or `p < 0` and `gcd(x, m) != 1`.
 - **Binomials** (#2001): `(n + 1)! = n!·(n + 1)`, `0! = 1`, none for a negative `n`; Pascal's rule for
   every integer `n`, `C(n, 0) = 1`, 0 for a negative `k`, and `(-1)^k·C(k - n - 1, k)` for a negative `n`.
+- **Digits** (#2001): `ndigits0z(0, b) == 0`, and for `x != 0` one more than for `x ÷ b` in a positive base
+  or `cld(x, b)` in a negative one; in a positive base `b^(d-1) <= |x| < b^d`; none for a base in `[-1, 1]`;
+  `ndigits` is `max(pad, ndigits0z)`.
+- **Compare** (#2001): `cmp`/`==` with `i64` and `u64` agree with the order; with a float, a whole one
+  compares as its integer, a fractional one is never equal, NaN and `+∞` give `-1`, `-∞` gives `1`.
 - **Floats:** `to_f64` is exact below 2^53, flips only the sign bit on negation and keeps order;
   `floor_f64 <= trunc_f64 <= ceil_f64`, a step apart at most, `round_f64` is one of them, and
   `from_f64` has a value just when the float is whole.

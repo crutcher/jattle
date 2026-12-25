@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cited, check, table, type Case } from "./adr_cases.ts";
+import { type Case, cases, check, cited, table } from "./adr_cases.ts";
 
 test("citations", () => {
   expect(cited("ADR 0001 case 0004", "0004", "x.md")).toBe(true);
@@ -54,4 +54,10 @@ test("each rule's seeded failure is found", () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("cases 0007 and 0008 are listed, each cited in the top-level README's list of Julia's bugs (#2012)", () => {
+  const byNumber = new Map(cases().map((c) => [c.n, c]));
+  expect([byNumber.get("0007")?.issue, byNumber.get("0008")?.issue]).toEqual([537, 189]);
+  for (const n of ["0007", "0008"]) expect(byNumber.get(n)?.places).toContain("README.md");
 });

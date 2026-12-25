@@ -1,0 +1,378 @@
+-- Stage A's `ms` is stable in its fuel (#646, option (b), layer 1; `specs/Specific.antt`). Past a measure of
+-- its two terms, more fuel gives the same answer, and `fuel store` is past it for any two handles' terms.
+--
+-- The measure: a term's `mu` is its largest handle times the store's length, plus its length; a pair's
+-- `meas` is twice the sum, plus one where the left side isn't a union. Every call `ms_step` makes is on a
+-- smaller pair (`ms_step-cong`): a tuple's elements and a `Type{x}`'s `x` are lesser handles; a union's
+-- first arm is one of its handles, or that handle's own union of lesser ones, and its second arm is
+-- shorter; and `union_b`'s swapped call `r us ts` has the union on the left, which drops the one. A
+-- union's members are fewer than the store's handles (`Narrow`, which `union_of`'s sorted, distinct
+-- members meet), so terms stay `Ok`. Stability is then an induction on the bound (`ms-stable`), and
+-- `fuel store`, `4 * (1 + n * (n + 1))`, exceeds `meas` of two handles' terms, at most `4 * n * n + 1`
+-- (`fuel-enough`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, eqb, leb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, subst, ap, ◌∙◌
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from Rattle.types.types use Node, Decl, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal
+from Rattle.types.specs.Sets use all_below, parts_below, WellFormed
+from Rattle.types.specs.Atoms use deep
+from Rattle.types.specs.Specific use term, term_node, single, is_union, arm_a, arm_b, ms, ms_step, tuples, tuple_ms, tloop, nth_elt,
+    union_a, union_b, type_a, both_types, typeof_t, fixed_t, rest_t, fuel, plen as splen
+from Rattle.types.specs.Nodes use fixed_of, rest_of, typeof_of
+from Rattle.types.specs.Lemmas.Premises use all_below-at
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+
+-- ---- The measure
+
+abbrev pub maxh : List ℕ → ℕ
+maxh [] = 0
+maxh (h ∷ hs) = cond (ltb h (maxh hs)) (maxh hs) h
+
+abbrev pub mu : ℕ → List ℕ → ℕ
+mu n ts = maxh ts * n + length ts
+
+abbrev pub meas : ℕ → List ℕ → List ℕ → ℕ
+meas n ts us = 2 * (mu n ts + mu n us) + cond (is_union ts) 0 1
+
+-- A term of handles below `n`, at most `n` of them.
+abbrev pub Ok : ℕ → List ℕ → Type 0
+Ok n ts = (all_below ts n ≡ true) × (length ts ≤ n)
+
+-- A union node's members are no more than the store's handles.
+abbrev pub Narrow : List Node → Type 0
+Narrow store = (h : ℕ) (xs : List ℕ) → get_elem? store h ≡ some (Union xs) → length xs ≤ length store
+
+-- `r` and `r'` agree on `Ok` pairs below `k`.
+abbrev pub Agree : ℕ → ℕ → (Bool → List ℕ → List ℕ → Bool) → (Bool → List ℕ → List ℕ → Bool) → Type 0
+Agree n k r r' = (i : Bool) (x y : List ℕ) → Ok n x → Ok n y → meas n x y < k → r i x y ≡ r' i x y
+
+-- ---- Arithmetic
+
+pub mul-le-l : (a b c : ℕ) → a ≤ b → a * c ≤ b * c
+mul-le-l a b zero h = grind
+mul-le-l a b (suc c) h = grind (mul-le-l a b c h, h)
+
+pub mul-step : (a b d : ℕ) → a < b → a * d + d ≤ b * d
+mul-step a b d h = let m = mul-le-l (suc a) b d (grind (h)) in grind (m)
+
+pub flag-le : (ts : List ℕ) → cond (is_union ts) 0 1 ≤ 1
+flag-le ts = elim (dec (is_union ts)) [ | inl y ↦ grind (y) | inr n ↦ grind (n) ]
+
+-- ---- `maxh`
+
+pub maxh-head : (h : ℕ) (hs : List ℕ) → h ≤ maxh (h ∷ hs)
+maxh-head h hs = elim (dec (ltb h (maxh hs))) [ | inl y ↦ grind (y) | inr n ↦ grind (n) ]
+
+pub maxh-tail : (h : ℕ) (hs : List ℕ) → maxh hs ≤ maxh (h ∷ hs)
+maxh-tail h hs = elim (dec (ltb h (maxh hs))) [ | inl y ↦ grind (y) | inr n ↦ grind (n) ]
+
+pub maxh-lt : (x : ℕ) (xs : List ℕ) (h : ℕ) → all_below (x ∷ xs) h ≡ true → maxh (x ∷ xs) < h
+maxh-lt x [] h a = grind (a)
+maxh-lt x (y ∷ ys) h a =
+  let r = maxh-lt y ys h (grind (a)) in
+  elim (dec (ltb x (maxh (y ∷ ys)))) [ | inl l ↦ grind (l, r) | inr n ↦ grind (n, a) ]
+
+pub below-mono : (xs : List ℕ) (h n : ℕ) → all_below xs h ≡ true → h ≤ n → all_below xs n ≡ true
+below-mono [] h n a le = refl
+below-mono (x ∷ xs) h n a le = let r = below-mono xs h n (grind (a)) le in grind (a, r, le)
+
+-- A term of handles below `h`, at most `n` of them, measures at most `h * n`.
+pub below-mu : (xs : List ℕ) (h n : ℕ) → all_below xs h ≡ true → length xs ≤ n → mu n xs ≤ h * n
+below-mu [] h n a l = grind
+below-mu (x ∷ xs) h n a l =
+  let m = maxh-lt x xs h a in
+  let s = mul-step (maxh (x ∷ xs)) h n m in
+  grind (s, l)
+
+-- ---- Sub-terms
+
+-- A handle's term measures at most `h * n + 1`, and is `Ok`.
+pub term-node-mu : (store : List Node) → WellFormed store → Narrow store → (h : ℕ) → h < length store → (n : Node)
+    → get_elem? store h ≡ some n
+    → (mu (length store) (term store h) ≤ h * length store + 1) × Ok (length store) (term store h)
+term-node-mu store wf nw h hl (Union xs) at =
+  let a : all_below xs h ≡ true = grind (wf h (Union xs) at) in
+  let l : length xs ≤ length store = nw h xs at in
+  let m = below-mu xs h (length store) a l in
+  let t : term store h ≡ xs = grind (at) in
+  (subst (λ q. mu (length store) q ≤ h * length store + 1) (sym t) (grind (m)),
+   subst (λ q. Ok (length store) q) (sym t) (below-mono xs h (length store) a (grind (hl)), l))
+term-node-mu store wf nw h hl n at =
+  let t : term store h ≡ h ∷ [] = grind (at) in
+  (subst (λ q. mu (length store) q ≤ h * length store + 1) (sym t) (grind (hl)),
+   subst (λ q. Ok (length store) q) (sym t) (grind (hl), grind (hl)))
+
+pub term-mu : (store : List Node) → WellFormed store → Narrow store → (h : ℕ) → h < length store
+    → (mu (length store) (term store h) ≤ h * length store + 1) × Ok (length store) (term store h)
+term-mu store wf nw h hl = elim (dec_opt (get_elem? store h)) [
+  | inl y ↦ term-node-mu store wf nw h hl y.0 y.1
+  | inr z ↦
+    let t : term store h ≡ h ∷ [] = grind (z) in
+    (subst (λ q. mu (length store) q ≤ h * length store + 1) (sym t) (grind (hl)),
+     subst (λ q. Ok (length store) q) (sym t) (grind (hl), grind (hl)))
+]
+
+pub single-at : (store : List Node) (ts : List ℕ) (n : Node) → single store ts ≡ some n
+    → (c : ℕ) × (ts ≡ c ∷ []) × (get_elem? store c ≡ some n)
+single-at store [] n e = absurd (grind (e))
+single-at store (c ∷ []) n e = (c, refl, e)
+single-at store (c ∷ k ∷ hs) n e = absurd (grind (e))
+
+-- A term of one handle `c` measures `c * n + 1`.
+pub mu-one : (n c : ℕ) → mu n (c ∷ []) ≡ c * n + 1
+mu-one n c = grind
+
+-- An element of a tuple node at `c` is below `c`.
+pub nth-below : (n : Node) (c j x : ℕ) → parts_below n c ≡ true → nth_elt (fixed_of n) (rest_of n) j ≡ some x → x < c
+nth-below (Tuple xs) c j x p e = all_below-at xs c j x p (grind (e))
+nth-below (Vararg xs r) c j x p e = elim (dec_opt (get_elem? xs j)) [
+  | inl y ↦
+    let yx : y.0 ≡ x = grind (e, y.1) in
+    all_below-at xs c j x (grind (p)) (subst (λ q. get_elem? xs j ≡ some q) yx y.1)
+  | inr z ↦ let rx : r ≡ x = grind (e, z) in grind (p, rx)
+]
+nth-below n c j x p e = absurd (grind (e))
+
+-- An element of a term's tuple: the term is one handle `c`, and the element is below it.
+abbrev pub Elem : List ℕ → Option ℕ → ℕ → Type 0
+Elem cf cr x = (j : ℕ) × (nth_elt cf cr j ≡ some x)
+
+pub elem-below : (store : List Node) → WellFormed store → (ts : List ℕ) (x : ℕ) → Elem (fixed_t store ts) (rest_t store ts) x
+    → (c : ℕ) × (ts ≡ c ∷ []) × (x < c)
+elem-below store wf ts x el = elim (dec_opt (single store ts)) [
+  | inl y ↦
+    let sa = single-at store ts y.0 y.1 in
+    let e : nth_elt (fixed_of y.0) (rest_of y.0) el.0 ≡ some x = grind (el.1, y.1) in
+    (sa.0, sa.1, nth-below y.0 sa.0 el.0 x (wf sa.0 y.0 sa.2) e)
+  | inr z ↦ absurd (grind (el.1, z))
+]
+
+pub typeof-node-below : (n : Node) (c x : ℕ) → parts_below n c ≡ true → typeof_of n ≡ some x → x < c
+typeof-node-below (TypeOf t) c x p e = let tx : t ≡ x = grind (e) in grind (p, tx)
+typeof-node-below (TypeEgal k t) c x p e = let tx : t ≡ x = grind (e) in grind (p, tx)
+typeof-node-below n c x p e = absurd (grind (e))
+
+pub typeof-below : (store : List Node) → WellFormed store → (ts : List ℕ) (x : ℕ) → typeof_t store ts ≡ some x
+    → (c : ℕ) × (ts ≡ c ∷ []) × (x < c)
+typeof-below store wf ts x e = elim (dec_opt (single store ts)) [
+  | inl y ↦
+    let sa = single-at store ts y.0 y.1 in
+    (sa.0, sa.1, typeof-node-below y.0 sa.0 x (wf sa.0 y.0 sa.2) (grind (e, y.1)))
+  | inr z ↦ absurd (grind (e, z))
+]
+
+-- Two handles' terms, each below a handle of the pair: a smaller pair, both ways.
+pub inner-meas : (store : List Node) → WellFormed store → Narrow store → (c d x y : ℕ) → c < length store → d < length store
+    → x < c → y < d
+    → (meas (length store) (term store x) (term store y) < meas (length store) (c ∷ []) (d ∷ []))
+      × (meas (length store) (term store y) (term store x) < meas (length store) (c ∷ []) (d ∷ []))
+      × Ok (length store) (term store x) × Ok (length store) (term store y)
+inner-meas store wf nw c d x y cl dl xc yd =
+  let N = length store in
+  let tx = term-mu store wf nw x (grind (xc, cl)) in
+  let ty = term-mu store wf nw y (grind (yd, dl)) in
+  let sx = mul-step x c N xc in
+  let sy = mul-step y d N yd in
+  let fx = flag-le (term store x) in
+  let fy = flag-le (term store y) in
+  let n1 : 1 ≤ N = grind (cl) in
+  let mc = mu-one N c in
+  let md = mu-one N d in
+  (grind (tx.0, ty.0, sx, sy, fx, n1, mc, md), grind (tx.0, ty.0, sx, sy, fy, n1, mc, md), tx.1, ty.1)
+
+-- A union's arms: the first is a handle's term, the second the rest; each smaller, and `Ok`.
+pub union-shape : (us : List ℕ) → is_union us ≡ true → (h k : ℕ) × (rest : List ℕ) × (us ≡ h ∷ k ∷ rest)
+union-shape [] e = absurd (grind (e))
+union-shape (h ∷ []) e = absurd (grind (e))
+union-shape (h ∷ k ∷ rest) e = (h, k, rest, refl)
+
+pub arm-a-mu1 : (store : List Node) → WellFormed store → Narrow store → (h k : ℕ) (rest : List ℕ) → Ok (length store) (h ∷ k ∷ rest)
+    → (mu (length store) (term store h) < mu (length store) (h ∷ k ∷ rest)) × Ok (length store) (term store h)
+arm-a-mu1 store wf nw h k rest ok =
+  let hl : h < length store = grind (ok.0) in
+  let t = term-mu store wf nw h hl in
+  let mh = maxh-head h (k ∷ rest) in
+  let ml = mul-le-l h (maxh (h ∷ k ∷ rest)) (length store) mh in
+  (grind (t.0, ml), t.1)
+
+pub arm-a-mu : (store : List Node) → WellFormed store → Narrow store → (us : List ℕ) → is_union us ≡ true → Ok (length store) us
+    → (mu (length store) (arm_a store us) < mu (length store) us) × Ok (length store) (arm_a store us)
+arm-a-mu store wf nw us u ok =
+  let sh = union-shape us u in
+  let r = arm-a-mu1 store wf nw sh.0 sh.1 sh.2 (subst (λ q. Ok (length store) q) sh.3 ok) in
+  (subst (λ q. mu (length store) (arm_a store q) < mu (length store) q) (sym sh.3) r.0,
+   subst (λ q. Ok (length store) (arm_a store q)) (sym sh.3) r.1)
+
+pub arm-b-mu : (store : List Node) (us : List ℕ) → is_union us ≡ true → Ok (length store) us
+    → (mu (length store) (arm_b us) < mu (length store) us) × Ok (length store) (arm_b us)
+arm-b-mu store us u ok =
+  let sh = union-shape us u in
+  let ok2 : Ok (length store) (sh.0 ∷ sh.1 ∷ sh.2) = subst (λ q. Ok (length store) q) sh.3 ok in
+  let mt = maxh-tail sh.0 (sh.1 ∷ sh.2) in
+  let ml = mul-le-l (maxh (sh.1 ∷ sh.2)) (maxh (sh.0 ∷ sh.1 ∷ sh.2)) (length store) mt in
+  let r : (mu (length store) (sh.1 ∷ sh.2) < mu (length store) (sh.0 ∷ sh.1 ∷ sh.2)) × Ok (length store) (sh.1 ∷ sh.2) =
+    (grind (ml), (grind (ok2.0), grind (ok2.1))) in
+  (subst (λ q. mu (length store) (arm_b q) < mu (length store) q) (sym sh.3) r.0,
+   subst (λ q. Ok (length store) (arm_b q)) (sym sh.3) r.1)
+
+-- ---- Congruence: `ms_step` asks `r` only on smaller pairs
+
+abbrev pub R : Type 0
+R = Bool → List ℕ → List ℕ → Bool
+
+pub tloop-cong : (r r' : R) (store : List Node) (ds : List Decl) (inv : Bool) (cf : List ℕ) (cr : Option ℕ) (pf : List ℕ)
+    (pr : Option ℕ)
+    → ((x y : ℕ) → Elem cf cr x → Elem pf pr y
+        → (r inv (term store y) (term store x) ≡ r' inv (term store y) (term store x))
+          × (r inv (term store x) (term store y) ≡ r' inv (term store x) (term store y)))
+    → (g i : ℕ) (ahead : Bool) → tloop r store ds inv cf cr pf pr g i ahead ≡ tloop r' store ds inv cf cr pf pr g i ahead
+tloop-cong r r' store ds inv cf cr pf pr H zero i ahead = refl
+tloop-cong r r' store ds inv cf cr pf pr H (suc g) i ahead = elim (dec_opt (nth_elt cf cr i)) [
+  | inl yc ↦ elim (dec_opt (nth_elt pf pr i)) [
+    | inl yp ↦
+      let h = H yc.0 yp.0 (i, yc.1) (i, yp.1) in
+      let ih1 = tloop-cong r r' store ds inv cf cr pf pr H g (suc i) true in
+      let ih2 = tloop-cong r r' store ds inv cf cr pf pr H g (suc i) ahead in
+      grind (yc.1, yp.1, h.0, h.1, ih1, ih2)
+    | inr np ↦ grind (yc.1, np)
+  ]
+  | inr nc ↦ elim (dec_opt (nth_elt pf pr i)) [
+    | inl yp ↦ grind (nc, yp.1)
+    | inr np ↦ grind (nc, np)
+  ]
+]
+
+pub tuples-cong : (r r' : R) (store : List Node) (ds : List Decl) → WellFormed store → Narrow store → (inv : Bool) (ts us : List ℕ)
+    → Ok (length store) ts → Ok (length store) us → Agree (length store) (meas (length store) ts us) r r'
+    → tuples r store ds inv ts us ≡ tuples r' store ds inv ts us
+tuples-cong r r' store ds wf nw inv ts us ot ou ag =
+  let H : (x y : ℕ) → Elem (fixed_t store ts) (rest_t store ts) x → Elem (fixed_t store us) (rest_t store us) y
+        → (r inv (term store y) (term store x) ≡ r' inv (term store y) (term store x))
+          × (r inv (term store x) (term store y) ≡ r' inv (term store x) (term store y)) = λ x y ex ey.
+    let bx = elem-below store wf ts x ex in
+    let by = elem-below store wf us y ey in
+    let ox : Ok (length store) (bx.0 ∷ []) = subst (λ q. Ok (length store) q) bx.1 ot in
+    let oy : Ok (length store) (by.0 ∷ []) = subst (λ q. Ok (length store) q) by.1 ou in
+    let cl : bx.0 < length store = grind (ox.0) in
+    let dl : by.0 < length store = grind (oy.0) in
+    let im = inner-meas store wf nw bx.0 by.0 x y cl dl bx.2 by.2 in
+    let me : meas (length store) ts us ≡ meas (length store) (bx.0 ∷ []) (by.0 ∷ []) = grind (bx.1, by.1) in
+    (ag inv (term store y) (term store x) im.3 im.2 (grind (im.1, me)),
+     ag inv (term store x) (term store y) im.2 im.3 (grind (im.0, me))) in
+  let tl = tloop-cong r r' store ds inv (fixed_t store ts) (rest_t store ts) (fixed_t store us) (rest_t store us) H in
+  grind (tl (suc (splen (fixed_t store ts) (rest_t store ts) + splen (fixed_t store us) (rest_t store us))) 0 false)
+
+pub both_types-cong : (r r' : R) (store : List Node) (ds : List Decl) → WellFormed store → Narrow store → (ts us : List ℕ)
+    → Ok (length store) ts → Ok (length store) us → Agree (length store) (meas (length store) ts us) r r'
+    → both_types r store ds ts us ≡ both_types r' store ds ts us
+both_types-cong r r' store ds wf nw ts us ot ou ag = elim (dec_opt (typeof_t store ts)) [
+  | inl yx ↦ elim (dec_opt (typeof_t store us)) [
+    | inl yy ↦
+      let bx = typeof-below store wf ts yx.0 yx.1 in
+      let by = typeof-below store wf us yy.0 yy.1 in
+      let ox : Ok (length store) (bx.0 ∷ []) = subst (λ q. Ok (length store) q) bx.1 ot in
+      let oy : Ok (length store) (by.0 ∷ []) = subst (λ q. Ok (length store) q) by.1 ou in
+      let im = inner-meas store wf nw bx.0 by.0 yx.0 yy.0 (grind (ox.0)) (grind (oy.0)) bx.2 by.2 in
+      let me : meas (length store) ts us ≡ meas (length store) (bx.0 ∷ []) (by.0 ∷ []) = grind (bx.1, by.1) in
+      let e = ag true (term store yx.0) (term store yy.0) im.2 im.3 (grind (im.0, me)) in
+      grind (yx.1, yy.1, e)
+    | inr zy ↦ grind (yx.1, zy)
+  ]
+  | inr zx ↦ grind (zx)
+]
+
+-- `union_b` is asked with a left side that isn't a union.
+pub union_b-cong : (r r' : R) (store : List Node) (ds : List Decl) → WellFormed store → Narrow store → (inv : Bool) (ts us : List ℕ)
+    → is_union ts ≡ false → Ok (length store) ts → Ok (length store) us → Agree (length store) (meas (length store) ts us) r r'
+    → union_b r store ds inv ts us ≡ union_b r' store ds inv ts us
+union_b-cong r r' store ds wf nw inv ts us nt ot ou ag = elim (dec (is_union us)) [
+  | inl u ↦
+    let a = arm-a-mu store wf nw us u ou in
+    let b = arm-b-mu store us u ou in
+    let fa = flag-le (arm_a store us) in
+    let e1 = ag inv ts (arm_a store us) ot a.1 (grind (a.0, nt)) in
+    let e2 = ag inv ts (arm_b us) ot b.1 (grind (b.0, nt)) in
+    let e3 = ag inv us ts ou ot (grind (u, nt)) in
+    grind (u, e1, e2, e3)
+  | inr nu ↦ let e = both_types-cong r r' store ds wf nw ts us ot ou ag in grind (nu, e)
+]
+
+pub type_a-cong : (r r' : R) (store : List Node) (ds : List Decl) → WellFormed store → Narrow store → (inv : Bool) (ts us : List ℕ)
+    → is_union ts ≡ false → Ok (length store) ts → Ok (length store) us → Agree (length store) (meas (length store) ts us) r r'
+    → type_a r store ds inv ts us ≡ type_a r' store ds inv ts us
+type_a-cong r r' store ds wf nw inv ts us nt ot ou ag =
+  let e = union_b-cong r r' store ds wf nw inv ts us nt ot ou ag in grind (e)
+
+-- `union_a` is asked with a union on the left.
+pub union_a-cong : (r r' : R) (store : List Node) (ds : List Decl) → WellFormed store → Narrow store → (inv : Bool) (ts us : List ℕ)
+    → is_union ts ≡ true → Ok (length store) ts → Ok (length store) us → Agree (length store) (meas (length store) ts us) r r'
+    → union_a r store ds inv ts us ≡ union_a r' store ds inv ts us
+union_a-cong r r' store ds wf nw inv ts us t ot ou ag =
+  let a = arm-a-mu store wf nw ts t ot in
+  let b = arm-b-mu store ts t ot in
+  let fa = flag-le (arm_a store ts) in
+  let fb = flag-le (arm_b ts) in
+  let e1 = ag inv (arm_a store ts) us a.1 ou (grind (a.0, t, fa)) in
+  let e2 = ag inv (arm_b ts) us b.1 ou (grind (b.0, t, fb)) in
+  elim (dec (is_union us)) [
+    | inl u ↦
+      let c = arm-a-mu store wf nw us u ou in
+      let d = arm-b-mu store us u ou in
+      let fc = flag-le (arm_a store us) in
+      let fd = flag-le (arm_b us) in
+      let e3 = ag inv (arm_a store us) ts c.1 ot (grind (c.0, t, fc)) in
+      let e4 = ag inv (arm_b us) ts d.1 ot (grind (d.0, t, fd)) in
+      grind (u, e1, e2, e3, e4)
+    | inr nu ↦ grind (nu, e1, e2)
+  ]
+
+pub ms_step-cong : (r r' : R) (store : List Node) (ds : List Decl) → WellFormed store → Narrow store → (inv : Bool) (ts us : List ℕ)
+    → Ok (length store) ts → Ok (length store) us → Agree (length store) (meas (length store) ts us) r r'
+    → ms_step r store ds inv ts us ≡ ms_step r' store ds inv ts us
+ms_step-cong r r' store ds wf nw inv ts us ot ou ag =
+  let tp = tuples-cong r r' store ds wf nw inv ts us ot ou ag in
+  elim (dec (is_union ts)) [
+    | inl u ↦ let e = union_a-cong r r' store ds wf nw inv ts us u ot ou ag in grind (u, tp, e)
+    | inr nu ↦ let e = type_a-cong r r' store ds wf nw inv ts us nu ot ou ag in grind (nu, tp, e)
+  ]
+
+-- ---- Stability
+
+-- Past `meas`, more fuel doesn't change `ms`'s answer.
+pub ms-stable : (store : List Node) (ds : List Decl) → WellFormed store → Narrow store → (k : ℕ) (inv : Bool) (ts us : List ℕ)
+    → Ok (length store) ts → Ok (length store) us → meas (length store) ts us < k
+    → (f : ℕ) → k ≤ f → ms f store ds inv ts us ≡ ms k store ds inv ts us
+ms-stable store ds wf nw zero inv ts us ot ou lt f le = absurd (grind (lt))
+ms-stable store ds wf nw (suc k) inv ts us ot ou lt zero le = absurd (grind (le))
+ms-stable store ds wf nw (suc k) inv ts us ot ou lt (suc f) le =
+  ms_step-cong (λ i x y. ms f store ds i x y) (λ i x y. ms k store ds i x y) store ds wf nw inv ts us ot ou
+    (λ i x y ox oy l. ms-stable store ds wf nw k i x y ox oy (grind (l, lt)) f (grind (le)))
+
+-- `fuel store` is past `meas` of two handles' terms.
+pub fuel-enough : (store : List Node) → WellFormed store → Narrow store → (a b : ℕ) → a < length store → b < length store
+    → (meas (length store) (term store a) (term store b) < fuel store)
+      × Ok (length store) (term store a) × Ok (length store) (term store b)
+fuel-enough store wf nw a b al bl =
+  let N = length store in
+  let ta = term-mu store wf nw a al in
+  let tb = term-mu store wf nw b bl in
+  let sa = mul-step a N N al in
+  let sb = mul-step b N N bl in
+  let fa = flag-le (term store a) in
+  let dp : fuel store ≡ 4 * suc (N * N + N) = grind in
+  (grind (ta.0, tb.0, sa, sb, fa, dp, al), ta.1, tb.1)
+
+-- So `ms` at `fuel store` on two handles' terms is its answer at any fuel past `meas`.
+pub ms-fuel : (store : List Node) (ds : List Decl) → WellFormed store → Narrow store → (a b : ℕ) → a < length store → b < length store
+    → (inv : Bool) (f : ℕ) → meas (length store) (term store a) (term store b) < f
+    → ms f store ds inv (term store a) (term store b) ≡ ms (fuel store) store ds inv (term store a) (term store b)
+ms-fuel store ds wf nw a b al bl inv f lt =
+  let fe = fuel-enough store wf nw a b al bl in
+  let m = suc (meas (length store) (term store a) (term store b)) in
+  ms-stable store ds wf nw m inv (term store a) (term store b) fe.1 fe.2 (grind) f (grind (lt))
+    ∙ sym (ms-stable store ds wf nw m inv (term store a) (term store b) fe.1 fe.2 (grind) (fuel store) (grind (fe.0)))

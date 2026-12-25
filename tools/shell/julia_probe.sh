@@ -27,6 +27,9 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 want=${VERNE_REFERENCE_JULIA:-$(cat "$root/tools/reference_julia")}
 read -r -a flags < "$root/tools/reference_julia_flags"
+# The caller's environment mustn't change the answer. The first of these makes Julia lower with flisp,
+# whose messages differ; the others change which packages `using` finds (`--project` still works).
+unset JULIA_USE_FLISP_LOWERING JULIA_PROJECT JULIA_LOAD_PATH
 # `+VERSION` is for juliaup's launcher only. The reference's own binary, first on the path, takes it for a file.
 version() { "$@" --startup-file=no -e 'print(VERSION)' 2> /dev/null || true; }
 run=()

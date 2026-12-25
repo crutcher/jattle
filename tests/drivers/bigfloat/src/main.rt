@@ -7,8 +7,9 @@
 //! Proved (#1883, by nat_driver's pattern, #1049): `respond`, the driver's answer to its whole input, is
 //! total and never panics. Each `requires` of `BigFloat` and `numtext` is met by a check that writes
 //! `error` (or `toolarge`) instead: a precision of 0 or of 2^62 and past, a shift that doesn't fit a word.
-//! What each answer is isn't stated: `BigFloat`'s parts (`class`, `mantissa`, `exponent`) have no
-//! contracts to state it with. `main` is the thin host at the system's edge (ADR 0002).
+//! And each answer is `specs/Answer.antt`'s `Answer` for its operation: a float is `FloatText` of its
+//! value, by `BigFloat`'s accessors (#1954), and the value is `BigFloat`'s spec of the operation. `main`
+//! is the thin host at the system's edge (ADR 0002).
 
 #![targets("x86_64-linux")]
 #![total]
@@ -22,10 +23,15 @@ use driver::{lines, low_word, put_nat, put_number, put_word, read_all, words, wr
 use nat::Nat;
 
 ghost { use Rattle.nat.specs as specs_nat };
+ghost { use Rattle.bigfloat.specs as bf };
+ghost { use Rattle.bigfloat_driver.specs.Answer as ans };
+ghost { from Rattle.bigfloat.types use Finite };
+ghost { from RattleIntegers.Integer use magnitude };
 
 /// The precisions that `BigFloat`'s operations take: 1 to 2^62 − 1.
 fn fits(p: u64) -> bool
     ensures { result ≡ true → (1 ≤ p) × (p < 2 ^ 62) }
+    ensures exact { result ≡ ans.fits p }
 {
     (p >= 1) & (p < 4611686018427387904)
 }
@@ -38,7 +44,9 @@ fn width(n: &Nat) -> u128
 }
 
 /// Operand `i` (the line's word `i`, the operation being word 0), or 0 if there are fewer.
-fn int(args: &Vec<BigInt>, i: usize) -> BigInt {
+fn int(args: &Vec<BigInt>, i: usize) -> BigInt
+    ensures { result ≡ ans.int args.now i }
+{
     if (1 <= i) & (i <= args.len()) {
         return args[i - 1].clone();
     }
@@ -46,12 +54,16 @@ fn int(args: &Vec<BigInt>, i: usize) -> BigInt {
 }
 
 /// The lowest 64 bits of operand `i`'s magnitude: a precision, a mode, a count or a float's bits.
-fn word_at(args: &Vec<BigInt>, i: usize) -> u64 {
+fn word_at(args: &Vec<BigInt>, i: usize) -> u64
+    ensures { result ≡ ans.word_at args.now i }
+{
     low_word(&int(args, i).magnitude())
 }
 
 /// Operand `i` as a signed word, or none if it doesn't fit.
-fn signed(args: &Vec<BigInt>, i: usize) -> Option<i64> {
+fn signed(args: &Vec<BigInt>, i: usize) -> Option<i64>
+    ensures { result ≡ ans.signed args.now i }
+{
     int(args, i).to_i64()
 }
 
@@ -59,12 +71,15 @@ fn signed(args: &Vec<BigInt>, i: usize) -> Option<i64> {
 /// `tools/julia/difftest/bigfloat.jl`'s `scaled`; none if `k` doesn't fit a word.
 fn scaled(args: &Vec<BigInt>, ia: usize, p: u64, ik: usize) -> Option<BigFloat>
     requires { (1 ≤ p) × (p < 2 ^ 62) }
+    ensures { result ≡ ans.scaled args.now ia p ik }
 {
     let k = signed(args, ik)?;
     Some(BigFloat::from_bigint(&int(args, ia), p, Mode::Nearest).ldexp(k, p, Mode::Nearest))
 }
 
-fn mode(k: u64) -> Mode {
+fn mode(k: u64) -> Mode
+    ensures { result ≡ ans.mode_of k }
+{
     match k {
         0 => Mode::Nearest,
         1 => Mode::ToZero,
@@ -74,27 +89,35 @@ fn mode(k: u64) -> Mode {
     }
 }
 
-/// A float as an answer: `nan`, `inf`, `-inf`, `0`, `-0`, or `[-]M:E` for `± 0.M × 2^E`.
-fn float_text(x: &BigFloat) -> Vec<u8> {
+/// A finite float's text, `[-]M:E` for `± 0.M × 2^E`: the sign, the mantissa in hex, and the exponent
+/// in decimal with its sign (`ans.Texts Finite`).
+fn finite_text(negative: bool, m: &Nat, e: i64) -> Vec<u8>
+    ensures { ans.Texts Finite negative m.now e result }
+{
     let mut out: Vec<u8> = Vec::new();
-    match x.class() {
-        Class::Nan => out.extend_from_slice(b"nan"),
-        Class::Inf => out.extend_from_slice(if x.is_negative() { b"-inf" } else { b"inf" }),
-        Class::Zero => out.extend_from_slice(if x.is_negative() { b"-0" } else { b"0" }),
-        Class::Finite => {
-            if x.is_negative() {
-                out.push(b'-');
-            }
-            put_nat(&mut out, &x.mantissa());
-            out.push(b':');
-            let e = x.exponent();
-            if e < 0 {
-                out.push(b'-');
-            }
-            put_number(&mut out, e.unsigned_abs() as usize);
-        }
+    if negative {
+        out.push(b'-');
     }
+    put_nat(&mut out, m);
+    out.push(b':');
+    if e < 0 {
+        out.push(b'-');
+    }
+    put_number(&mut out, e.unsigned_abs() as usize);
     out
+}
+
+/// A float as an answer: `nan`, `inf`, `-inf`, `0`, `-0`, or `[-]M:E` for `± 0.M × 2^E`
+/// (`ans.FloatText`, by `BigFloat`'s accessors).
+fn float_text(x: &BigFloat) -> Vec<u8>
+    ensures { ans.FloatText result (bf.value_of x.now) }
+{
+    match x.class() {
+        Class::Nan => word(b"nan"),
+        Class::Inf => word(if x.is_negative() { b"-inf" } else { b"inf" }),
+        Class::Zero => word(if x.is_negative() { b"-0" } else { b"0" }),
+        Class::Finite => finite_text(x.is_negative(), &x.mantissa(), x.exponent()),
+    }
 }
 
 /// A float, or `error` when there is none (a shift that doesn't fit a word).
@@ -106,16 +129,26 @@ fn float_or_error(x: Option<BigFloat>) -> Vec<u8> {
 }
 
 /// `toint`'s and `tointf`'s answer: round(BigInt, x, mode) in signed hex, or why there is none.
-fn to_int(x: &BigFloat, m: u64) -> Vec<u8> {
+fn to_int(x: &BigFloat, m: u64) -> Vec<u8>
+    ensures { ans.IntText (bf.to_int_value (ans.mode_of m) (bf.precision_of x.now) (bf.value_of x.now)) (bf.value_of x.now) result }
+{
     match x.to_bigint(mode(m)) {
         Some(n) => n.to_text(16),
         None => word(if matches!(x.class(), Class::Finite) { b"toolarge" } else { b"none" }),
     }
 }
 
-/// `cmp`'s and `cmpf`'s answer: `eq_lt_le_cmp`.
-fn compare(x: &BigFloat, y: &BigFloat) -> Vec<u8> {
-    let bit = |b: bool| if b { b'1' } else { b'0' };
+/// A test's answer, `1` or `0`.
+fn bit(b: bool) -> u8
+    ensures { result ≡ ans.bit b }
+{
+    if b { b'1' } else { b'0' }
+}
+
+/// `cmp`'s and `cmpf`'s answer: `eq_lt_le_cmp` (`ans.compared`).
+fn compare(x: &BigFloat, y: &BigFloat) -> Vec<u8>
+    ensures { result ≡ ans.compared (bf.precision_of x.now) (bf.value_of x.now) (bf.precision_of y.now) (bf.value_of y.now) }
+{
     let mut out: Vec<u8> = Vec::new();
     out.push(bit(x.eq(y)));
     out.push(b'_');
@@ -131,9 +164,36 @@ fn compare(x: &BigFloat, y: &BigFloat) -> Vec<u8> {
     out
 }
 
+/// `tof64`'s answer: a Float64's pattern in hex, or `nan` (`ans.BitsText`).
+fn bits_text(b: u64) -> Vec<u8>
+    ensures { ans.BitsText result b }
+{
+    if ((b / 4503599627370496) % 2048 == 2047) & (b % 4503599627370496 != 0) {
+        return word(b"nan");
+    }
+    let mut out: Vec<u8> = Vec::new();
+    put_word(&mut out, b);
+    out
+}
+
+/// `digits:exponent`, the digits and the exponent in decimal (`ans.SciText`).
+fn sci_text(d: &Nat, e: i128) -> Vec<u8>
+    requires { magnitude e < 2 ^ 64 }
+    ensures { ans.SciText result d.now e }
+{
+    let mut out = d.to_text(10);
+    out.push(b':');
+    if e < 0 {
+        out.push(b'-');
+    }
+    put_number(&mut out, e.unsigned_abs() as usize);
+    out
+}
+
 /// `sci`'s answer: `m` digits of `|x|` and the decimal exponent, as `digits:exponent`.
 fn scientific(x: &BigFloat, m: u64) -> Vec<u8>
     requires { 1 ≤ m }
+    ensures { ans.Sci result (bf.precision_of x.now) (bf.value_of x.now) m }
 {
     if !matches!(x.class(), Class::Finite) {
         return word(b"special");
@@ -157,213 +217,388 @@ fn scientific(x: &BigFloat, m: u64) -> Vec<u8>
     }
     let d = numtext::round_scaled(&num, &den, t);
     let top = Nat::from_u64(10).pow(m);
-    let (d, e) = if d.equal(&top) { (Nat::from_u64(10).pow(m - 1), e + 1) } else { (d, e) };
-    let mut out = d.to_text(10);
-    out.push(b':');
-    if e < 0 {
-        out.push(b'-');
+    if d.equal(&top) {
+        return sci_text(&Nat::from_u64(10).pow(m - 1), e + 1);
     }
-    put_number(&mut out, e.unsigned_abs() as usize);
-    out
+    sci_text(&d, e)
+}
+
+/// `str`'s answer: `numtext::to_text`'s, or why there is none (`ans.StrText`).
+fn str_text(x: &BigFloat) -> Vec<u8>
+    ensures { ans.StrText result (bf.precision_of x.now) (bf.value_of x.now) }
+{
+    match numtext::to_text(x) {
+        Some(t) => t,
+        None => word(if x.precision() > 1048576 { b"toolarge" } else { b"unsupported" }),
+    }
+}
+
+/// `parse`'s answer for the text `text` (`ans.ParseText`).
+fn parse_text(text: &[u8], p: u64, k: u64) -> Vec<u8>
+    requires { (1 ≤ p) × (p < 2 ^ 62) }
+    ensures { ans.ParseText result text.now p (ans.mode_of k) }
+{
+    if text.len() >= 1152921504606846976 {
+        return word(b"toolarge");
+    }
+    match numtext::parse(text, p, mode(k)) {
+        Ok(x) => float_text(&x),
+        Err(ParseError::Invalid) => word(b"invalid"),
+        Err(ParseError::TooLarge) => word(b"toolarge"),
+    }
 }
 
 /// The answer to an operation `op` whose operands are `args` (the line's words 1 on), on a line of `n`
 /// words.
-fn answer(op: &[u8], args: &Vec<BigInt>) -> Vec<u8> {
+/// `frombig a p mode`: `a` at precision `p`.
+fn frombig_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Frombig args.now result }
+{
+    let p = word_at(args, 2);
+    if !fits(p) {
+        return word(b"error");
+    }
+    float_text(&BigFloat::from_bigint(&int(args, 1), p, mode(word_at(args, 3))))
+}
+
+/// `mul a pa b pb p mode`: the operands are a and b to nearest at their precisions.
+fn mul_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Mul args.now result }
+{
+    let (pa, pb, p) = (word_at(args, 2), word_at(args, 4), word_at(args, 5));
+    if !(fits(pa) & fits(pb) & fits(p)) {
+        return word(b"error");
+    }
+    let x = BigFloat::from_bigint(&int(args, 1), pa, Mode::Nearest);
+    let y = BigFloat::from_bigint(&int(args, 3), pb, Mode::Nearest);
+    float_text(&x.mul(&y, p, mode(word_at(args, 6))))
+}
+
+/// `ldexp a pa k p mode`.
+fn ldexp_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Ldexp args.now result }
+{
+    let (pa, p) = (word_at(args, 2), word_at(args, 4));
+    if !(fits(pa) & fits(p)) {
+        return word(b"error");
+    }
+    let Some(k) = signed(args, 3) else {
+        return word(b"error")
+    };
+    let x = BigFloat::from_bigint(&int(args, 1), pa, Mode::Nearest);
+    float_text(&x.ldexp(k, p, mode(word_at(args, 5))))
+}
+
+/// `toint a pa k mode`: round(BigInt, a × 2^k, mode), in signed hex.
+fn toint_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Toint args.now result }
+{
+    let pa = word_at(args, 2);
+    if !fits(pa) {
+        return word(b"error");
+    }
+    match scaled(args, 1, pa, 3) {
+        Some(x) => to_int(&x, word_at(args, 4)),
+        None => word(b"error"),
+    }
+}
+
+/// `tointf bits pa mode`.
+fn tointf_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Tointf args.now result }
+{
+    let pa = word_at(args, 2);
+    if !fits(pa) {
+        return word(b"error");
+    }
+    to_int(&BigFloat::from_f64(f64::from_bits(word_at(args, 1)), pa, Mode::Nearest), word_at(args, 3))
+}
+
+/// `cmp a pa ka b pb kb`, each scaled: `eq_lt_le_cmp`.
+fn cmp_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Cmp args.now result }
+{
+    let (pa, pb) = (word_at(args, 2), word_at(args, 5));
+    if !(fits(pa) & fits(pb)) {
+        return word(b"error");
+    }
+    match (scaled(args, 1, pa, 3), scaled(args, 4, pb, 6)) {
+        (Some(x), Some(y)) => compare(&x, &y),
+        _ => word(b"error"),
+    }
+}
+
+/// `cmpf bits pa bits pb`: Float64s.
+fn cmpf_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Cmpf args.now result }
+{
+    let (pa, pb) = (word_at(args, 2), word_at(args, 4));
+    if !(fits(pa) & fits(pb)) {
+        return word(b"error");
+    }
+    let x = BigFloat::from_f64(f64::from_bits(word_at(args, 1)), pa, Mode::Nearest);
+    let y = BigFloat::from_f64(f64::from_bits(word_at(args, 3)), pb, Mode::Nearest);
+    compare(&x, &y)
+}
+
+/// `str a pa k`: Julia's string(a × 2^k).
+fn str_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Str args.now result }
+{
+    let pa = word_at(args, 2);
+    if !fits(pa) {
+        return word(b"error");
+    }
+    match scaled(args, 1, pa, 3) {
+        Some(x) => str_text(&x),
+        None => word(b"error"),
+    }
+}
+
+/// `sci a pa k m`: m digits of |a × 2^k| and the decimal exponent, as `digits:exponent`.
+fn sci_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.SciOp args.now result }
+{
+    let (pa, m) = (word_at(args, 2), word_at(args, 4));
+    if !fits(pa) | (m == 0) {
+        return word(b"error");
+    }
+    match scaled(args, 1, pa, 3) {
+        Some(x) => scientific(&x, m),
+        None => word(b"error"),
+    }
+}
+
+/// `parse t p mode`: the text is t's bytes, the most significant first.
+fn parse_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Parse args.now result }
+{
+    let p = word_at(args, 2);
+    if !fits(p) {
+        return word(b"error");
+    }
+    parse_text(&int(args, 1).magnitude().to_digits(256), p, word_at(args, 3))
+}
+
+/// `dec a e p mode`: the decimal a × 10^e, as parse reads "<a>e<e>".
+fn dec_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Dec args.now result }
+{
+    let p = word_at(args, 3);
+    let Some(e) = signed(args, 2) else {
+        return word(b"error")
+    };
+    if !fits(p) | (e < -bigfloat::DECIMAL_LIMIT) | (e > bigfloat::DECIMAL_LIMIT) {
+        return word(b"error");
+    }
+    let a = int(args, 1);
+    float_text(&BigFloat::from_decimal(a.is_negative(), &a.magnitude(), e, p, mode(word_at(args, 4))))
+}
+
+/// `decz a e p mode`: the decimal a × 10^e at any exponent, by Ziv's strategy (#253), or `unsupported` when its rounds don't decide.
+fn decz_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Decz args.now result }
+{
+    let p = word_at(args, 3);
+    if !fits(p) {
+        return word(b"error");
+    }
+    let Some(e) = signed(args, 2) else {
+        return word(b"error")
+    };
+    let a = int(args, 1);
+    match BigFloat::from_decimal_ziv(a.is_negative(), &a.magnitude(), e as i128, p, mode(word_at(args, 4)), 8) {
+        Some(x) => float_text(&x),
+        None => word(b"unsupported"),
+    }
+}
+
+/// `tof64 a pa k mode`: the pattern of Float64(a × 2^k, mode), or `nan`.
+fn tof64_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Tof64 args.now result }
+{
+    let pa = word_at(args, 2);
+    if !fits(pa) {
+        return word(b"error");
+    }
+    let Some(x) = scaled(args, 1, pa, 3) else {
+        return word(b"error")
+    };
+    bits_text(x.to_f64(mode(word_at(args, 4))).to_bits())
+}
+
+/// `fromf64 bits p mode`: the Float64 with that pattern.
+fn fromf64_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Fromf64 args.now result }
+{
+    let p = word_at(args, 2);
+    if !fits(p) {
+        return word(b"error");
+    }
+    float_text(&BigFloat::from_f64(f64::from_bits(word_at(args, 1)), p, mode(word_at(args, 3))))
+}
+
+/// `fma a pa ka b pb kb c pc kc p mode`: x·y + z, each operand as `scaled`.
+fn fma_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Fma args.now result }
+{
+    let (pa, pb, pc, p) = (word_at(args, 2), word_at(args, 5), word_at(args, 8), word_at(args, 10));
+    if !(fits(pa) & fits(pb) & fits(pc) & fits(p)) {
+        return word(b"error");
+    }
+    match (scaled(args, 1, pa, 3), scaled(args, 4, pb, 6), scaled(args, 7, pc, 9)) {
+        (Some(x), Some(y), Some(z)) => float_text(&x.fma(&y, &z, p, mode(word_at(args, 11)))),
+        _ => word(b"error"),
+    }
+}
+
+/// `sqrt a pa k p mode`: `domain` where Julia throws (MPFR's NaN for a number below zero).
+fn sqrt_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Sqrt args.now result }
+{
+    let (pa, p) = (word_at(args, 2), word_at(args, 4));
+    if !(fits(pa) & fits(p)) {
+        return word(b"error");
+    }
+    let Some(x) = scaled(args, 1, pa, 3) else {
+        return word(b"error")
+    };
+    let r = x.sqrt(p, mode(word_at(args, 5)));
+    if matches!(r.class(), Class::Nan) & !matches!(x.class(), Class::Nan) {
+        word(b"domain")
+    } else {
+        float_text(&r)
+    }
+}
+
+/// `exp a pa ka p mode`: e^x by `BigFloat::exp` with 12 rounds of fuel (#1449), or `none` where it
+/// doesn't answer: only for a scale below -2^12 with x not below 2^-(p+2) (#2175).
+fn exp_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.ExpOp args.now result }
+{
+    let (pa, p) = (word_at(args, 2), word_at(args, 4));
+    if !(fits(pa) & fits(p)) {
+        return word(b"error");
+    }
+    let Some(x) = scaled(args, 1, pa, 3) else {
+        return word(b"error")
+    };
+    match x.exp(p, mode(word_at(args, 5)), 12) {
+        Some(r) => float_text(&r),
+        None => word(b"none"),
+    }
+}
+
+/// `log a pa ka p mode`: log x by `BigFloat::log` with 12 rounds of fuel (#1449): `domain` where Julia
+/// throws (MPFR's NaN below zero), `none` if the rounds don't decide it (never, so far).
+fn log_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.LogOp args.now result }
+{
+    let (pa, p) = (word_at(args, 2), word_at(args, 4));
+    if !(fits(pa) & fits(p)) {
+        return word(b"error");
+    }
+    let Some(x) = scaled(args, 1, pa, 3) else {
+        return word(b"error")
+    };
+    match x.log(p, mode(word_at(args, 5)), 12) {
+        Some(r) => domain_text(&r, &x),
+        None => word(b"none"),
+    }
+}
+
+/// `r`, computed from `x`, as an answer: `domain` where it is a NaN from a number (Julia throws there),
+/// else its text (`ans.SqrtText`).
+fn domain_text(r: &BigFloat, x: &BigFloat) -> Vec<u8>
+    ensures { ans.SqrtText result (bf.value_of r.now) (bf.value_of x.now) }
+{
+    if matches!(r.class(), Class::Nan) & !matches!(x.class(), Class::Nan) {
+        word(b"domain")
+    } else {
+        float_text(r)
+    }
+}
+
+/// `log2 p mode fuel`: log 2, as MPFR's `mpfr_const_log2`, by `BigFloat::const_log2` with `fuel` rounds.
+fn log2_answer(args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Log2Op args.now result }
+{
+    let p = word_at(args, 1);
+    if !fits(p) {
+        return word(b"error");
+    }
+    match BigFloat::const_log2(p, mode(word_at(args, 2)), word_at(args, 3)) {
+        Some(r) => float_text(&r),
+        None => word(b"none"),
+    }
+}
+
+/// `add` (`sub`, `div`) `a pa ka b pb kb p mode`: the operands are a × 2^ka and b × 2^kb, as `scaled`.
+fn arith_answer(op: &[u8], args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Arith op.now args.now result }
+{
+    let (pa, pb, p) = (word_at(args, 2), word_at(args, 5), word_at(args, 7));
+    if !(fits(pa) & fits(pb) & fits(p)) {
+        return word(b"error");
+    }
+    let (Some(x), Some(y)) = (scaled(args, 1, pa, 3), scaled(args, 4, pb, 6)) else {
+        return word(b"error")
+    };
+    let m = mode(word_at(args, 8));
+    let r = if is(op, b"add") {
+        x.add(&y, p, m)
+    } else if is(op, b"sub") {
+        x.sub(&y, p, m)
+    } else {
+        x.div(&y, p, m)
+    };
+    float_text(&r)
+}
+
+fn answer(op: &[u8], args: &Vec<BigInt>) -> Vec<u8>
+    ensures { ans.Answer op.now args.now result }
+{
     let n = args.len() + 1;
     if is(op, b"frombig") {
-        let p = word_at(args, 2);
-        if !fits(p) {
-            return word(b"error");
-        }
-        float_text(&BigFloat::from_bigint(&int(args, 1), p, mode(word_at(args, 3))))
+        frombig_answer(args)
     } else if is(op, b"mul") & (n >= 7) {
-        // mul a pa b pb p mode: the operands are a and b to nearest at their precisions.
-        let (pa, pb, p) = (word_at(args, 2), word_at(args, 4), word_at(args, 5));
-        if !(fits(pa) & fits(pb) & fits(p)) {
-            return word(b"error");
-        }
-        let x = BigFloat::from_bigint(&int(args, 1), pa, Mode::Nearest);
-        let y = BigFloat::from_bigint(&int(args, 3), pb, Mode::Nearest);
-        float_text(&x.mul(&y, p, mode(word_at(args, 6))))
+        mul_answer(args)
     } else if is(op, b"ldexp") & (n >= 6) {
-        // ldexp a pa k p mode
-        let (pa, p) = (word_at(args, 2), word_at(args, 4));
-        if !(fits(pa) & fits(p)) {
-            return word(b"error");
-        }
-        let Some(k) = signed(args, 3) else {
-            return word(b"error")
-        };
-        let x = BigFloat::from_bigint(&int(args, 1), pa, Mode::Nearest);
-        float_text(&x.ldexp(k, p, mode(word_at(args, 5))))
+        ldexp_answer(args)
     } else if is(op, b"toint") & (n >= 5) {
-        // toint a pa k mode: round(BigInt, a × 2^k, mode), in signed hex.
-        let pa = word_at(args, 2);
-        if !fits(pa) {
-            return word(b"error");
-        }
-        match scaled(args, 1, pa, 3) {
-            Some(x) => to_int(&x, word_at(args, 4)),
-            None => word(b"error"),
-        }
+        toint_answer(args)
     } else if is(op, b"tointf") & (n >= 4) {
-        // tointf bits pa mode
-        let pa = word_at(args, 2);
-        if !fits(pa) {
-            return word(b"error");
-        }
-        to_int(&BigFloat::from_f64(f64::from_bits(word_at(args, 1)), pa, Mode::Nearest), word_at(args, 3))
+        tointf_answer(args)
     } else if is(op, b"cmp") & (n >= 7) {
-        // cmp a pa ka b pb kb, each scaled: `eq_lt_le_cmp`.
-        let (pa, pb) = (word_at(args, 2), word_at(args, 5));
-        if !(fits(pa) & fits(pb)) {
-            return word(b"error");
-        }
-        match (scaled(args, 1, pa, 3), scaled(args, 4, pb, 6)) {
-            (Some(x), Some(y)) => compare(&x, &y),
-            _ => word(b"error"),
-        }
+        cmp_answer(args)
     } else if is(op, b"cmpf") & (n >= 5) {
-        // cmpf bits pa bits pb: Float64s.
-        let (pa, pb) = (word_at(args, 2), word_at(args, 4));
-        if !(fits(pa) & fits(pb)) {
-            return word(b"error");
-        }
-        let x = BigFloat::from_f64(f64::from_bits(word_at(args, 1)), pa, Mode::Nearest);
-        let y = BigFloat::from_f64(f64::from_bits(word_at(args, 3)), pb, Mode::Nearest);
-        compare(&x, &y)
+        cmpf_answer(args)
     } else if is(op, b"str") & (n >= 4) {
-        // str a pa k: Julia's string(a × 2^k).
-        let pa = word_at(args, 2);
-        if !fits(pa) {
-            return word(b"error");
-        }
-        match scaled(args, 1, pa, 3) {
-            Some(x) => match numtext::to_text(&x) {
-                Some(t) => t,
-                None => word(if x.precision() > 1048576 { b"toolarge" } else { b"unsupported" }),
-            },
-            None => word(b"error"),
-        }
+        str_answer(args)
     } else if is(op, b"sci") & (n >= 5) {
-        // sci a pa k m: m digits of |a × 2^k| and the decimal exponent, as `digits:exponent`.
-        let (pa, m) = (word_at(args, 2), word_at(args, 4));
-        if !fits(pa) | (m == 0) {
-            return word(b"error");
-        }
-        match scaled(args, 1, pa, 3) {
-            Some(x) => scientific(&x, m),
-            None => word(b"error"),
-        }
+        sci_answer(args)
     } else if is(op, b"parse") & (n >= 4) {
-        // parse t p mode: the text is t's bytes, the most significant first.
-        let p = word_at(args, 2);
-        if !fits(p) {
-            return word(b"error");
-        }
-        let text = int(args, 1).magnitude().to_digits(256);
-        if text.len() >= 1152921504606846976 {
-            return word(b"toolarge");
-        }
-        match numtext::parse(&text, p, mode(word_at(args, 3))) {
-            Ok(x) => float_text(&x),
-            Err(ParseError::Invalid) => word(b"invalid"),
-            Err(ParseError::TooLarge) => word(b"toolarge"),
-        }
+        parse_answer(args)
     } else if is(op, b"dec") & (n >= 5) {
-        // dec a e p mode: the decimal a × 10^e, as parse reads "<a>e<e>".
-        let p = word_at(args, 3);
-        let Some(e) = signed(args, 2) else {
-            return word(b"error")
-        };
-        if !fits(p) | (e < -bigfloat::DECIMAL_LIMIT) | (e > bigfloat::DECIMAL_LIMIT) {
-            return word(b"error");
-        }
-        let a = int(args, 1);
-        float_text(&BigFloat::from_decimal(a.is_negative(), &a.magnitude(), e, p, mode(word_at(args, 4))))
+        dec_answer(args)
     } else if is(op, b"decz") & (n >= 5) {
-        // decz a e p mode: the decimal a × 10^e at any exponent, by Ziv's strategy (#253), or
-        // `unsupported` when its rounds don't decide.
-        let p = word_at(args, 3);
-        if !fits(p) {
-            return word(b"error");
-        }
-        let Some(e) = signed(args, 2) else {
-            return word(b"error")
-        };
-        let a = int(args, 1);
-        match BigFloat::from_decimal_ziv(a.is_negative(), &a.magnitude(), e as i128, p, mode(word_at(args, 4)), 8) {
-            Some(x) => float_text(&x),
-            None => word(b"unsupported"),
-        }
+        decz_answer(args)
     } else if is(op, b"tof64") & (n >= 5) {
-        // tof64 a pa k mode: the pattern of Float64(a × 2^k, mode), or `nan`.
-        let pa = word_at(args, 2);
-        if !fits(pa) {
-            return word(b"error");
-        }
-        let Some(x) = scaled(args, 1, pa, 3) else {
-            return word(b"error")
-        };
-        let b = x.to_f64(mode(word_at(args, 4))).to_bits();
-        if ((b / 4503599627370496) % 2048 == 2047) & (b % 4503599627370496 != 0) {
-            word(b"nan")
-        } else {
-            let mut out: Vec<u8> = Vec::new();
-            put_word(&mut out, b);
-            out
-        }
+        tof64_answer(args)
     } else if is(op, b"fromf64") & (n >= 4) {
-        // fromf64 bits p mode: the Float64 with that pattern.
-        let p = word_at(args, 2);
-        if !fits(p) {
-            return word(b"error");
-        }
-        float_text(&BigFloat::from_f64(f64::from_bits(word_at(args, 1)), p, mode(word_at(args, 3))))
+        fromf64_answer(args)
     } else if is(op, b"fma") & (n >= 12) {
-        // fma a pa ka b pb kb c pc kc p mode: x·y + z, each operand as `scaled`.
-        let (pa, pb, pc, p) = (word_at(args, 2), word_at(args, 5), word_at(args, 8), word_at(args, 10));
-        if !(fits(pa) & fits(pb) & fits(pc) & fits(p)) {
-            return word(b"error");
-        }
-        match (scaled(args, 1, pa, 3), scaled(args, 4, pb, 6), scaled(args, 7, pc, 9)) {
-            (Some(x), Some(y), Some(z)) => float_text(&x.fma(&y, &z, p, mode(word_at(args, 11)))),
-            _ => word(b"error"),
-        }
+        fma_answer(args)
     } else if is(op, b"sqrt") & (n >= 6) {
-        // sqrt a pa k p mode: `domain` where Julia throws (MPFR's NaN for a number below zero).
-        let (pa, p) = (word_at(args, 2), word_at(args, 4));
-        if !(fits(pa) & fits(p)) {
-            return word(b"error");
-        }
-        let Some(x) = scaled(args, 1, pa, 3) else {
-            return word(b"error")
-        };
-        let r = x.sqrt(p, mode(word_at(args, 5)));
-        if matches!(r.class(), Class::Nan) & !matches!(x.class(), Class::Nan) {
-            word(b"domain")
-        } else {
-            float_text(&r)
-        }
+        sqrt_answer(args)
+    } else if is(op, b"exp") & (n >= 6) {
+        exp_answer(args)
+    } else if is(op, b"log") & (n >= 6) {
+        log_answer(args)
+    } else if is(op, b"log2") & (n >= 4) {
+        log2_answer(args)
     } else if (is(op, b"add") | is(op, b"sub") | is(op, b"div")) & (n >= 9) {
-        // add (sub, div) a pa ka b pb kb p mode: the operands are a × 2^ka and b × 2^kb, as `scaled`.
-        let (pa, pb, p) = (word_at(args, 2), word_at(args, 5), word_at(args, 7));
-        if !(fits(pa) & fits(pb) & fits(p)) {
-            return word(b"error");
-        }
-        let (Some(x), Some(y)) = (scaled(args, 1, pa, 3), scaled(args, 4, pb, 6)) else {
-            return word(b"error")
-        };
-        let m = mode(word_at(args, 8));
-        let r = if is(op, b"add") {
-            x.add(&y, p, m)
-        } else if is(op, b"sub") {
-            x.sub(&y, p, m)
-        } else {
-            x.div(&y, p, m)
-        };
-        float_text(&r)
+        arith_answer(op, args)
     } else {
         word(b"unknown")
     }
