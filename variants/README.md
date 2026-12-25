@@ -32,6 +32,10 @@ The maintainer's fork of Julia ([`napes/julia`](https://github.com/napes/julia),
 1.14.0-rc1, bug included, until a case is written. Refresh this table when the branch changes
 (`git -C ~/git/julia log --oneline origin/verne/base-1.14.0-rc1..origin/verne/1.14-patches`).
 
+**When one of Julia's own tests expects the bug.** A test in Julia's suite, or in a pull request for it, that
+expects a bug doesn't show that the behaviour is intended. A patch may correct such a test if the bug is shown
+without it, and says which expectation changed and why.
+
 | Patch | What it fixes | Issue | Verne |
 |---|---|---|---|
 | `a05a1add42` | JuliaSyntax: Lex `'` after a string or command as an adjoint | #47 | case [0002](0002-prime-after-closing-delimiter.md) |
