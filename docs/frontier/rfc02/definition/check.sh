@@ -12,7 +12,7 @@ for a in "$HOME"/.local/share/rattle-toolchains/3237c149/antt "$rattle"/antt/tar
 done
 [ -n "$antt" ] || { echo "no antt found: build it in $rattle/antt, or set ANTT" >&2; exit 2; }
 lib=$(cd "$rattle/antt/lib" && pwd)
-printf '{"name": "julia", "mounts": {"std": "%s", "native": "%s/native"}, "native-extensions": ["nat"]}\n' "$lib" "$lib" > antt-project.json
+printf '{"name": "julia", "mounts": {"std": "%s", "native": "%s/native", "text": "%s/native-text"}, "native-extensions": ["nat", "char", "string"]}\n' "$lib" "$lib" "$lib" > antt-project.json
 export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-$PWD/.cache}
 mkdir -p "$ANTT_CACHE_DIR"
 [ $# -gt 0 ] || set -- check src

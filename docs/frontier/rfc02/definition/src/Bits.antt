@@ -1,0 +1,148 @@
+-- The operations on bits: one meaning for every width. A value here is a number below 2 to the power of its width.
+from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, log2, min, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, not, xor, ◌&&◌
+from std.Option use Option, none, some
+from julia.Names use
+    Intrinsic, neg_int, add_int, sub_int, mul_int, sdiv_int, udiv_int, srem_int, urem_int, eq_int, ne_int, slt_int, ult_int, sle_int,
+    ule_int, and_int, or_int, xor_int, not_int, shl_int, lshr_int, ashr_int, bswap_int, ctpop_int, ctlz_int, cttz_int, sext_int, zext_int,
+    trunc_int, checked_sadd_int, checked_uadd_int, checked_ssub_int, checked_usub_int, checked_smul_int, checked_umul_int,
+    checked_sdiv_int, checked_udiv_int, checked_srem_int, checked_urem_int, flipsign_int
+
+-- ---- Reading a number with a sign (two's complement)
+
+abbrev pub negative : ℕ → ℕ → Bool
+negative w a = leb (2 ^ (w - 1)) a
+
+abbrev pub minus : ℕ → ℕ → ℕ
+minus w a = (2 ^ w - a) % 2 ^ w
+
+abbrev pub size_of : ℕ → ℕ → ℕ
+size_of w a = cond (negative w a) (2 ^ w - a) a
+
+-- so that signed numbers compare as plain ones
+abbrev pub lifted : ℕ → ℕ → ℕ
+lifted w a = (a + 2 ^ (w - 1)) % 2 ^ w
+
+abbrev pub with_sign : ℕ → Bool → ℕ → ℕ
+with_sign w neg a = cond neg (minus w a) (a % 2 ^ w)
+
+-- the quotient towards zero, and the remainder with the dividend's sign
+abbrev pub sdiv : ℕ → ℕ → ℕ → ℕ
+sdiv w a b = with_sign w (xor (negative w a) (negative w b)) (size_of w a / size_of w b)
+abbrev pub srem : ℕ → ℕ → ℕ → ℕ
+srem w a b = with_sign w (negative w a) (size_of w a % size_of w b)
+
+-- a signed number of `w` bits as one of `v` bits, `v` at least `w`
+abbrev pub widened : ℕ → ℕ → ℕ → ℕ
+widened w v a = cond (negative w a) (2 ^ v - 2 ^ w + a) a
+
+-- ---- Counting bits
+
+abbrev pub ones : ℕ → ℕ → ℕ
+ones zero a = 0
+ones (suc w) a = a % 2 + ones w (a / 2)
+
+abbrev pub low_zeros : ℕ → ℕ → ℕ
+low_zeros zero a = 0
+low_zeros (suc w) a = cond (eqb (a % 2) 1) 0 (suc (low_zeros w (a / 2)))
+
+abbrev pub high_zeros : ℕ → ℕ → ℕ
+high_zeros w a = cond (eqb a 0) w (w - 1 - log2 a)
+
+-- the bytes in reverse, so many of them
+abbrev pub swapped : ℕ → ℕ → ℕ → ℕ
+swapped zero a done = done
+swapped (suc n) a done = swapped n (a / 256) (done * 256 + a % 256)
+
+-- ---- The rows, by the form of their signature
+
+-- `(x::T, y::T) -> T`
+abbrev pub two : Intrinsic → Option (ℕ → ℕ → ℕ → ℕ)
+two add_int = some (λ w a b. (a + b) % 2 ^ w)
+two sub_int = some (λ w a b. (a + (2 ^ w - b)) % 2 ^ w)
+two mul_int = some (λ w a b. a * b % 2 ^ w)
+two and_int = some (λ w a b. bit_and a b)
+two or_int = some (λ w a b. bit_or a b)
+two xor_int = some (λ w a b. bit_xor a b)
+two flipsign_int = some (λ w a b. cond (negative w b) (minus w a) a)
+two _ = none
+
+-- `(x::T, y::T) -> T`, undefined if `y` is zero, or if the quotient has no place in `T`
+abbrev pub quotient : Intrinsic → Option (ℕ → ℕ → ℕ → ℕ)
+quotient sdiv_int = some sdiv
+quotient udiv_int = some (λ w a b. a / b)
+quotient srem_int = some srem
+quotient urem_int = some (λ w a b. a % b)
+quotient _ = none
+
+abbrev pub fits_quotient : Intrinsic → ℕ → ℕ → ℕ → Bool
+fits_quotient sdiv_int w a b = not (eqb b 0) && not (eqb a (2 ^ (w - 1)) && eqb b (2 ^ w - 1))
+fits_quotient srem_int w a b = not (eqb b 0) && not (eqb a (2 ^ (w - 1)) && eqb b (2 ^ w - 1))
+fits_quotient _ w a b = not (eqb b 0)
+
+-- `(x::T, y::T) -> T`, or a `DivideError`
+abbrev pub checked_quotient : Intrinsic → Option Intrinsic
+checked_quotient checked_sdiv_int = some sdiv_int
+checked_quotient checked_udiv_int = some udiv_int
+checked_quotient checked_srem_int = some srem_int
+checked_quotient checked_urem_int = some urem_int
+checked_quotient _ = none
+
+-- the least number has a remainder by -1, though no quotient
+abbrev pub fits_checked : Intrinsic → ℕ → ℕ → ℕ → Bool
+fits_checked srem_int w a b = not (eqb b 0)
+fits_checked i w a b = fits_quotient i w a b
+
+-- `(x::T, y::S) -> T`: a shift, by any number of places
+abbrev pub shift : Intrinsic → Option (ℕ → ℕ → ℕ → ℕ)
+shift shl_int = some (λ w a n. cond (leb w n) 0 (a * 2 ^ n % 2 ^ w))
+shift lshr_int = some (λ w a n. cond (leb w n) 0 (a / 2 ^ n))
+shift ashr_int = some (λ w a n.
+  let d = 2 ^ min n (w - 1) in
+  cond (negative w a) (2 ^ w - (2 ^ w - a + d - 1) / d) (a / d))
+shift _ = none
+
+-- `(x::T) -> T`
+abbrev pub one : Intrinsic → Option (ℕ → ℕ → ℕ)
+one neg_int = some minus
+one not_int = some (λ w a. 2 ^ w - 1 - a)
+one ctpop_int = some (λ w a. ones w a)
+one ctlz_int = some high_zeros
+one cttz_int = some low_zeros
+one bswap_int = some (λ w a. swapped (w / 8) a 0)
+one _ = none
+
+-- `(x::T, y::T) -> Bool`
+abbrev pub test : Intrinsic → Option (ℕ → ℕ → ℕ → Bool)
+test eq_int = some (λ w a b. eqb a b)
+test ne_int = some (λ w a b. not (eqb a b))
+test slt_int = some (λ w a b. ltb (lifted w a) (lifted w b))
+test ult_int = some (λ w a b. ltb a b)
+test sle_int = some (λ w a b. leb (lifted w a) (lifted w b))
+test ule_int = some (λ w a b. leb a b)
+test _ = none
+
+-- `(T, x::S) -> T`, from a width to another. The answer's width comes first
+abbrev pub convert : Intrinsic → Option (ℕ → ℕ → ℕ → ℕ)
+convert sext_int = some (λ v w a. widened w v a)
+convert zext_int = some (λ v w a. a)
+convert trunc_int = some (λ v w a. a % 2 ^ v)
+convert _ = none
+
+-- `(x::T, y::T) -> Tuple{T, Bool}`: the answer cut to `T`, and whether anything was lost
+abbrev pub lossy : Intrinsic → Option (ℕ → ℕ → ℕ → ℕ × Bool)
+lossy checked_uadd_int = some (λ w a b. ((a + b) % 2 ^ w, leb (2 ^ w) (a + b)))
+lossy checked_usub_int = some (λ w a b. ((a + (2 ^ w - b)) % 2 ^ w, ltb a b))
+lossy checked_umul_int = some (λ w a b. (a * b % 2 ^ w, leb (2 ^ w) (a * b)))
+lossy checked_sadd_int = some (λ w a b.
+  let r = (a + b) % 2 ^ w in
+  (r, not (xor (negative w a) (negative w b)) && xor (negative w a) (negative w r)))
+lossy checked_ssub_int = some (λ w a b.
+  let r = (a + (2 ^ w - b)) % 2 ^ w in
+  (r, xor (negative w a) (negative w b) && xor (negative w a) (negative w r)))
+lossy checked_smul_int = some (λ w a b.
+  let neg = xor (negative w a) (negative w b) in
+  let m = size_of w a * size_of w b in
+  (with_sign w neg m, cond neg (ltb (2 ^ (w - 1)) m) (leb (2 ^ (w - 1)) m)))
+lossy _ = none
