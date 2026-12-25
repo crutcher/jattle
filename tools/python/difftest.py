@@ -461,7 +461,7 @@ def gen_source_text(c):
     """A few lines of Julia dense with what validate_tokens checks: strings and characters with
     escapes (good and bad, and characters of several), float literals at the range edges, and error
     tokens (invisible and unknown characters, invalid UTF-8, `**`, `1.+2`, a hex float without `p`, an
-    unterminated comment), among names, calls and assignments."""
+    unterminated comment, unbalanced bidirectional formatting), among names, calls and assignments."""
 
     def text(n):
         return n.to_bytes((n.bit_length() + 7) // 8, "big")
@@ -480,7 +480,9 @@ def gen_source_text(c):
         if k == 3:
             return ["\u200b".encode(), "\u00a0".encode(), b"\xff", b"\xed\xa0\x80", b"\xf5\x80\x80\x80", "\u2603".encode(), b"\x80"][c.draw(6)]
         if k == 4:
-            return [b"x**y", b"1.+2", b"0x1.8", b"2.x", b"#= open", b"x = 1", b"f(x, 2)", b"[1, 2]"][c.draw(7)]
+            # Last, bidirectional controls (#43): an unbalanced chunk, a balanced one, an unbalanced block comment.
+            return [b"x**y", b"1.+2", b"0x1.8", b"2.x", b"#= open", b"x = 1", b"f(x, 2)", b"[1, 2]",
+                    '"a\u202a"'.encode(), '"\u202c\u202a"'.encode(), "#= \u2067 =#".encode()][c.draw(10)]
         return [b"x", b"y", b"f(", b")", b"+", b"=", b"1", b"begin", b"end"][c.draw(8)]
 
     out = bytearray()
