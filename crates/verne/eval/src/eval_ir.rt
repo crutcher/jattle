@@ -15,11 +15,11 @@ use crate::eval::base_name;
 use lexer::scan::same;
 use crate::define;
 use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Cell, Defs, Event, Process};
-use dispatch::{dispatch, Dispatched};
+use dispatch::{dispatch_cached, new_cache, Dispatched};
 use types::type_of::{lookup_tuple, type_value};
 use types::builtins::{COUNT, FUNCTION, NUMBER};
 use types::flags::decl_abstract;
-use types::{intern, nominal_le, well_formed, Decl, Node};
+use types::{intern, nominal_le, Decl, Node};
 
 ghost { use Rattle.eval.specs.EvalIr as spec };
 ghost { use Rattle.eval.specs.Eval as e };
@@ -29,7 +29,15 @@ ghost { use Rattle.base.specs as bs };
 ghost { from std.List use List, [] };
 ghost { from std.Option use none };
 ghost { from native.List use get_or, replicate };
-ghost { from Prim.Native.Nat use ℕ };
+ghost { from Prim.Native.Nat use ℕ, ◌^◌ };
+ghost { from std.Option use some };
+ghost { from std.Bool use cond };
+ghost { from Rattle.types.specs.Sets use wf_from };
+ghost { use Rattle.dispatch.specs as dps };
+ghost { use Rattle.eval.specs.Process as prs };
+ghost { use Rattle.eval.specs.Define as dd };
+ghost { use Rattle.eval.specs.Ambiguity as ams };
+ghost { from Rattle.types.specs.Sets use WellFormed };
 
 /// A frame (`spec.Frame`): each slot's value, and each statement's once it has run.
 #[derive(Drop)]
@@ -365,7 +373,7 @@ fn empty_process() -> Process {
     Process {
         globals: Vec::new(),
         trace: Vec::new(),
-        defs: Defs { store: Vec::new(), decls: Vec::new(), table: Vec::new(), world: 0 },
+        defs: Defs { store: Vec::new(), decls: Vec::new(), table: Vec::new(), world: 0, cache: new_cache() },
         bodies: None,
         heap: Vec::new(),
     }
@@ -487,6 +495,54 @@ fn call_type(store: &mut Vec<Node>, fv: &Value, vs: &[Value]) -> Option<usize>
     lookup_tuple(store, &all)
 }
 
+/// The type a call is dispatched on, interned (`spec.call_type`), in the definitions' store. Dispatch's
+/// leaf cache (#352) holds for one store, so it is kept only if that added no node, which leaves the store
+/// as it was (`types`' `lookup_tuple-same`), and emptied if not.
+fn call_type_d(defs: &mut Defs, fv: &Value, vs: &[Value]) -> Option<usize>
+    ensures { result ≡ (spec.call_type (prs.Defs.store defs.old) fv.now vs.now).1 }
+    ensures defs { defs.new ≡ dd.with_store (spec.call_type (prs.Defs.store defs.old) fv.now vs.now).0 defs.old }
+{
+    let before = defs.store.len();
+    let ct = call_type(&mut defs.store, fv, vs);
+    if defs.store.len() != before {
+        defs.cache = new_cache();
+    }
+    ct
+}
+
+/// An ambiguity's candidates (`am.ambiguity`), in the definitions' store, which they may grow: so
+/// dispatch's leaf cache is emptied.
+fn ambiguity_d(defs: &mut Defs, bodies: &[CodeInfo], f: &[u8], app: &[usize]) -> (Vec<(Vec<u8>, usize)>, Vec<u8>)
+    requires addressable { length (prs.Defs.store defs.old) ≤ 2 ^ 32 }
+    requires wf { WellFormed (prs.Defs.store defs.old) }
+    ensures cs { result.0 ≡ (ams.ambiguity (prs.Defs.store defs.old) (prs.Defs.decls defs.old) (prs.Defs.table defs.old) bodies.now f.now app.now).1 }
+    ensures tail { result.1 ≡ (ams.ambiguity (prs.Defs.store defs.old) (prs.Defs.decls defs.old) (prs.Defs.table defs.old) bodies.now f.now app.now).2 }
+    ensures defs {
+        defs.new
+          ≡ dd.with_store (ams.ambiguity (prs.Defs.store defs.old) (prs.Defs.decls defs.old) (prs.Defs.table defs.old) bodies.now f.now app.now).0
+              defs.old
+    }
+{
+    let r = ambiguity(&mut defs.store, &defs.decls, &defs.table, bodies, f, app);
+    defs.cache = new_cache();
+    r
+}
+
+/// What a call of type `ct` in world `w` runs, through dispatch's leaf cache (#352): the search's answer
+/// after the store's check, as `dispatch` gives it (`through-search`, since the cache holds for the
+/// definitions: `Defs`' invariant); and the definitions as they were, but for the cache, which the model
+/// leaves out and which still holds after (`keeps-through`).
+fn dispatch_through(defs: &mut Defs, w: u64, ct: u32) -> Option<Dispatched>
+    requires { length (prs.Defs.store defs.old) ≤ 2 ^ 32 }
+    ensures {
+        result ≡ cond (wf_from (prs.Defs.store defs.old) 0)
+          (some (dps.dispatch (prs.Defs.store defs.old) (prs.Defs.decls defs.old) (prs.Defs.table defs.old) w ct)) none
+    }
+    ensures kept { defs.new ≡ defs.old }
+{
+    dispatch_cached(&defs.store, &defs.decls, &defs.table, w, ct, &mut defs.cache)
+}
+
 /// The method a call runs, and its run (`spec.apply`): dispatch on `Tuple{typeof(f), typeof(x)…}` in the
 /// frame's world; the body run in a frame of its own (slot 1 the function, then the arguments), one
 /// level down; `MethodError` if no method applies, with the closest candidates, or the call is
@@ -495,16 +551,17 @@ fn apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, depth: u32, bodies:
     ensures { result ≡ (spec.apply (spec.runner bodies.now depth fuel) bodies.now dl fv.now vs.now m.old).0 }
     ensures { m.new ≡ (spec.apply (spec.runner bodies.now depth fuel) bodies.now dl fv.now vs.now m.old).1 }
 {
-    let Some(ct) = call_type(&mut m.process.defs.store, fv, vs) else {
+    let Some(ct) = call_type_d(&mut m.process.defs, fv, vs) else {
         return Valued::Fail(Exception::Unsupported)
     };
     if (ct >= 4294967296) | (m.process.defs.store.len() > 4294967296) {
         return Valued::Fail(Exception::Unsupported);
     }
-    if !well_formed(&m.process.defs.store) {
-        return Valued::Fail(Exception::Unsupported);
-    }
-    match dispatch(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, m.world, ct as u32) {
+    let found = dispatch_through(&mut m.process.defs, m.world, ct as u32);
+    let Some(d) = found else {
+        return Valued::Fail(Exception::Unsupported)
+    };
+    match d {
         Dispatched::Runs(k) => {
             if k >= m.process.defs.table.len() {
                 return Valued::Fail(Exception::Unsupported);
@@ -543,7 +600,7 @@ fn apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, depth: u32, bodies:
                 Some(b) => b,
                 None => &none,
             };
-            let (cs, tail) = ambiguity(&mut m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &name, &app);
+            let (cs, tail) = ambiguity_d(&mut m.process.defs, bs, &name, &app);
             Valued::Fail(Exception::MethodAmbiguity(name, vs.to_vec(), Box::new((cs, tail))))
         }
     }
@@ -772,6 +829,7 @@ fn new_type(t: &[u8], dc: Decl, m: &mut Machine) -> Stepped
     }
     let k = intern(&mut m.process.defs.store, Node::Nominal(dn as u32));
     m.process.defs.decls.push(dc);
+    m.process.defs.cache = new_cache();
     if k >= 4294967296 {
         return Stepped::Fail(Exception::Unsupported);
     }
