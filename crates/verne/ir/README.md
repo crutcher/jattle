@@ -75,6 +75,18 @@ What a producer of code proves of each statement, a part of `well_formed` at a t
 | `stmt_labels`, `stmts_labels` | A jump's label is among the code's statements (`label_ok`). Lowering proves it with fewer than `top` labels (`lower`'s `lower-labels`); renumbering's `scan-placed` gives a placed label's index. |
 | `ends_ok`, `ends-snoc` | The code has a statement and its last is a terminator; code that ends with one has it. Lowering proves it (`lower`'s `lower-ends`). |
 
+### Dominance from a closed region (`lemmas/Region.antt`, #2035)
+
+How a producer of code proves that a use is dominated without computing `avoiding`:
+`Rattle.ir.specs.Lemmas.Region`.
+
+| Lemma | Says |
+|---|---|
+| `region-dominates` | Take a set `D` of statements without the entry, where every edge into `D` comes from `D` or from `j` (`Closed`). Then `j` dominates each statement of `D`: a path that avoids `j` never enters `D` (`reach-outside`). |
+| `slice-dominates`, `slice-dominates-lin` | In labelled code split as `pre`, `j`'s item, `ys`, `post`, where no jump of `pre` or `post` is to a label `ys` places (`jumps`), `j`'s statement dominates each of `ys`'s. A label `ys` doesn't place is outside `ys`'s statements (`resolve-out`). |
+| `follows-cases`, `jumps_to`, `ljump`, `jumps`, `jumps-to` | An edge falls through or jumps; a labelled jump's label has a property; items whose jumps' labels have it jump only where such labels are placed. |
+| `get-left`, `get-right` | An index into `xs ++ ys`, in `xs` or past it. |
+
 ## Basic blocks
 
 `blocks` cuts the statements into basic blocks as Julia 1.14's `Compiler.compute_basic_blocks`
