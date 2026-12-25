@@ -13,7 +13,8 @@ from native.List use length, get_elem?, get_or, set, replicate, take, drop
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
-from Rattle.base.specs use Value, ref, bool, function, typ, int, float, nothing, tuple, range, of_list, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, method_error, method_ambiguity, method_candidates, type_error_in, instance, symbol, str, to_list, raised, divide_error, error_exception, construct_error, VarScope
+from Rattle.base.specs use Value, ref, bool, function, typ, int, float, nothing, tuple, range, of_list, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, method_error, method_ambiguity, method_candidates, type_error_in, instance, symbol, str, to_list, raised, divide_error, error_exception, construct_error, VarScope,
+    chr, string_index_error, inexact_error, inexact_to, domain_error, bounds_error, field_error, invalid_char_error, code_point_error
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 use Rattle.limits.specs as lim
@@ -42,7 +43,9 @@ use Rattle.eval.specs.Ambiguity as am
 use Rattle.eval.specs.Closest as cl
 from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous
 from Rattle.types.types use Node, Any, TypeOf, Nominal, Decl, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER,
-    builtins-DIVIDEERROR, builtins-ERROREXCEPTION, builtins-UNDEFVARERROR, builtins-METHODERROR, builtins-STACKOVERFLOWERROR
+    builtins-DIVIDEERROR, builtins-ERROREXCEPTION, builtins-UNDEFVARERROR, builtins-METHODERROR, builtins-STACKOVERFLOWERROR,
+    builtins-STRINGINDEXERROR, builtins-INEXACTERROR, builtins-DOMAINERROR, builtins-BOUNDSERROR, builtins-TYPEERROR, builtins-FIELDERROR,
+    builtins-INVALIDCHARERROR_CHAR, builtins-CODEPOINTERROR_UINT32
 use Rattle.types.specs.Flags as fl
 from Rattle.types.specs.Show use show_type, valid_name, decl_name_shown
 from Rattle.types.specs use intern, nominal_le
@@ -174,36 +177,70 @@ exc_instance d n fs = instance d n (tuple (of_list fs))
 abbrev pub type_named : List ℕ → Option Value
 type_named n = elim (type_value n) [ | some t ↦ some (typ t.0 t.1) | none ↦ none ]
 
+-- A type that an exception names by how it prints: what Main binds to the name, if that is a type, else the builtin. A
+-- symbol of the name stands in for one that has no name in Main (`Union{Int64, Nothing}`).
+abbrev pub builtin_named : List ℕ → Value
+builtin_named n = elim (type_named n) [ | some t ↦ t | none ↦ symbol n ]
+
+abbrev pub type_or : List ℕ → Option Value → Value
+type_or n (some (typ h m)) = typ h m
+type_or n other = builtin_named n
+
+abbrev pub named_type : List ℕ → Process → Value
+named_type n p = elim (find n (Process.globals p)) [ | some k ↦ type_or n (held k) | none ↦ builtin_named n ]
+
 -- The value that an exception names as its callee: a builtin's function (`b.fn_of_op`) or type, else what Main
--- binds, else a type. None for a function of Base that Verne names in errors but doesn't have.
-abbrev pub callee_value : List ℕ → Process → Option Value
+-- binds, else a type. A symbol stands in for a function of Base that Verne names in errors but doesn't have.
+abbrev pub callee_value : List ℕ → Process → Value
 callee_value n p = cond (eqb (b.op_of n) 0 || ltb b.OPS (b.op_of n))
-  (elim (find n (Process.globals p)) [ | some k ↦ held k | none ↦ type_named n ])
-  (elim (b.fn_of_op (b.op_of n)) [ | some v ↦ some v | none ↦ type_named n ])
+  (elim (find n (Process.globals p)) [ | some k ↦ elim (held k) [ | some v ↦ v | none ↦ builtin_named n ] | none ↦ builtin_named n ])
+  (elim (b.fn_of_op (b.op_of n)) [ | some v ↦ v | none ↦ builtin_named n ])
 
 abbrev pub scope_name : VarScope → List ℕ
 scope_name main_scope = bytes "Main"
 scope_name local_scope = bytes "local"
 
-abbrev pub method_value : List ℕ → List Value → ℕ → Process → Option Value
-method_value n vs w p = elim (callee_value n p) [
-  | some f ↦ some (exc_instance builtins-METHODERROR (bytes "MethodError") (f ∷ tuple (of_list vs) ∷ int w ∷ []))
-  | none ↦ none
-]
+abbrev pub method_value : List ℕ → List Value → ℕ → Process → Value
+method_value n vs w p = exc_instance builtins-METHODERROR (bytes "MethodError") (callee_value n p ∷ tuple (of_list vs) ∷ int w ∷ [])
 
--- What `e` is in `catch e`: a value of Julia's type for the exception, thrown in world `w`. None for a type that
--- the store doesn't have yet, and for a limit. Stand-ins until they have values: a symbol for `Main` (a `Module`), an
--- `Int` for a world (a `UInt64`).
+-- `InexactError`'s: the function, and the type with the value.
+abbrev pub inexact_value : List ℕ → List ℕ → Value → Process → Value
+inexact_value f t v p = exc_instance builtins-INEXACTERROR (bytes "InexactError") (symbol f ∷ tuple (of_list (named_type t p ∷ v ∷ [])) ∷ [])
+
+-- `BoundsError`'s index: one as it is, several as a tuple.
+abbrev pub index_value : List Value → Value
+index_value (k ∷ []) = k
+index_value ks = tuple (of_list ks)
+
+-- `TypeError`'s: the function, its context (`""` for none), the type expected, and the value.
+abbrev pub type_error_value : List ℕ → List ℕ → List ℕ → Value → Process → Value
+type_error_value f c t v p = exc_instance builtins-TYPEERROR (bytes "TypeError") (symbol f ∷ str c ∷ named_type t p ∷ v ∷ [])
+
+-- What `e` is in `catch e`: a value of Julia's type for the exception, thrown in world `w`. None for a limit, and for
+-- nothing else (`reify-caught`). Stand-ins until they have values: a symbol for `Main` (a `Module`) and for a type or
+-- a function without a value (`builtin_named`), an `Int` for a world (a `UInt64`) and for a code point (a `UInt32`).
 abbrev pub reify : Exception → ℕ → Process → Option Value
 reify (raised v) w p = some v
 reify divide_error w p = some (exc_instance builtins-DIVIDEERROR (bytes "DivideError") [])
 reify (error_exception m) w p = some (exc_instance builtins-ERROREXCEPTION (bytes "ErrorException") (str m ∷ []))
 reify (undef_var_error n s) w p = some (exc_instance builtins-UNDEFVARERROR (bytes "UndefVarError") (symbol n ∷ int w ∷ symbol (scope_name s) ∷ []))
-reify (method_error n vs) w p = method_value n vs w p
-reify (method_candidates n vs cs k) w p = method_value n vs w p
-reify (method_ambiguity n vs cs t) w p = method_value n vs w p
-reify (construct_error n vs) w p = method_value n vs w p
-reify other w p = none
+reify (method_error n vs) w p = some (method_value n vs w p)
+reify (method_candidates n vs cs k) w p = some (method_value n vs w p)
+reify (method_ambiguity n vs cs t) w p = some (method_value n vs w p)
+reify (construct_error n vs) w p = some (method_value n vs w p)
+reify (string_index_error v i) w p = some (exc_instance builtins-STRINGINDEXERROR (bytes "StringIndexError") (v ∷ int i ∷ []))
+reify (inexact_error n v) w p = some (inexact_value n n v p)
+reify (inexact_to f t v) w p = some (inexact_value f t v p)
+reify (domain_error v m) w p = some (exc_instance builtins-DOMAINERROR (bytes "DomainError") (v ∷ str m ∷ []))
+reify (bounds_error v ks) w p = some (exc_instance builtins-BOUNDSERROR (bytes "BoundsError") (v ∷ index_value ks ∷ []))
+reify (type_error v) w p = some (type_error_value (bytes "if") [] (bytes "Bool") v p)
+reify (type_error_in f c t v) w p = some (type_error_value f c t v p)
+reify (field_error t x fs) w p = some (exc_instance builtins-FIELDERROR (bytes "FieldError") (named_type t p ∷ symbol x ∷ []))
+reify (invalid_char_error c) w p = some (exc_instance builtins-INVALIDCHARERROR_CHAR (bytes "Base.InvalidCharError{Char}") (chr c ∷ []))
+reify (code_point_error u) w p = some (exc_instance builtins-CODEPOINTERROR_UINT32 (bytes "Base.CodePointError{UInt32}") (int u ∷ []))
+reify exhausted w p = none
+reify stack_overflow w p = none
+reify unsupported w p = none
 
 -- ---- Catching (RFC 02): the one place that asks whether an exception may be caught, for both evaluators
 
@@ -222,7 +259,7 @@ handling h hs v m = with_world (Handler.world h) (with_handlers hs (with_process
 
 -- What the running activation does with a throw: goes on at its innermost handler's catch block, the exception's
 -- value made now, in the world of the throw; or stops with what leaves the activation. That is the exception as it
--- was, if it may not be caught or no handler is open; `unsupported`, if it has no value yet.
+-- was: it may not be caught, or no handler is open. (`unsupported` for one with no value never happens: `catch-catches`.)
 abbrev pub catch_in : Exception → MS Machine ℕ
 catch_in y m = cond (catchable y)
   (elim (top (handlers m)) [
@@ -771,6 +808,7 @@ eval_ir fuel ci p = let r = run_from ci fuel 1 (entry ci p) in (r.0, Machine.pro
 
 -- What Verne prints for a `MethodError` of callee `f` on `vs` in world `w`: its candidates, worked out now.
 abbrev pub no_method : Option (List CodeInfo) → Value → List Value → ℕ → Process → Exception × Process
+no_method bs (symbol n) vs w p = (method_error n vs, p)
 no_method bs f vs w p = elim (b.builtin_of f) [
   | some n ↦ (cond (is_typ f) (construct_error n vs) (method_error n vs), p)
   | none ↦
@@ -809,6 +847,72 @@ abbrev pub method_in : List Value → Option (Value × List Value × ℕ)
 method_in (f ∷ tuple xs ∷ int w ∷ []) = some (f, to_list xs, w)
 method_in other = none
 
+-- A type's name, or what stands in for it.
+abbrev pub name_in : Value → Option (List ℕ)
+name_in (typ h n) = some n
+name_in (symbol n) = some n
+name_in other = none
+
+abbrev pub string_in : List Value → Option Exception
+string_in (str s ∷ int i ∷ []) = some (string_index_error (str s) i)
+string_in other = none
+
+abbrev pub inexact_of : List ℕ → List Value → Option Exception
+inexact_of f (t ∷ v ∷ []) = elim (name_in t) [ | some n ↦ some (cond (same f n) (inexact_error n v) (inexact_to f n v)) | none ↦ none ]
+inexact_of f other = none
+
+abbrev pub inexact_in : List Value → Option Exception
+inexact_in (symbol f ∷ tuple xs ∷ []) = inexact_of f (to_list xs)
+inexact_in other = none
+
+abbrev pub domain_in : List Value → Option Exception
+domain_in (v ∷ str m ∷ []) = some (domain_error v m)
+domain_in other = none
+
+abbrev pub indices_in : Value → List Value
+indices_in (tuple xs) = to_list xs
+indices_in k = k ∷ []
+
+abbrev pub bounds_in : List Value → Option Exception
+bounds_in (v ∷ k ∷ []) = some (bounds_error v (indices_in k))
+bounds_in other = none
+
+abbrev pub type_in : List Value → Option Exception
+type_in (symbol f ∷ str c ∷ t ∷ v ∷ []) = elim (name_in t) [
+  | some n ↦ some (cond (same f (bytes "if") && same n (bytes "Bool")) (type_error v) (type_error_in f c n v))
+  | none ↦ none
+]
+type_in other = none
+
+-- The fields that there are, worked out from the type, as Julia does; for a declared type only.
+abbrev pub field_in : List Value → Process → Option Exception
+field_in (typ h n ∷ symbol x ∷ []) p = elim (get_elem? (pr.Defs.store (Process.defs p)) h) [
+  | some (Nominal dl) ↦ some (field_error n x (rf.fields_of (pr.Defs.decls (Process.defs p)) dl))
+  | some other ↦ none
+  | none ↦ none
+]
+field_in other p = none
+
+abbrev pub char_in : List Value → Option Exception
+char_in (chr c ∷ []) = some (invalid_char_error c)
+char_in other = none
+
+abbrev pub point_in : List Value → Option Exception
+point_in (int u ∷ []) = cond (ltb u (2 ^ 32)) (some (code_point_error u)) none
+point_in other = none
+
+-- An exception that Verne prints from its fields alone, by its type `d`.
+abbrev pub fields_in : ℕ → List Value → Process → Option Exception
+fields_in d fs p =
+  cond (eqb d builtins-STRINGINDEXERROR) (string_in fs)
+  (cond (eqb d builtins-INEXACTERROR) (inexact_in fs)
+  (cond (eqb d builtins-DOMAINERROR) (domain_in fs)
+  (cond (eqb d builtins-BOUNDSERROR) (bounds_in fs)
+  (cond (eqb d builtins-TYPEERROR) (type_in fs)
+  (cond (eqb d builtins-FIELDERROR) (field_in fs p)
+  (cond (eqb d builtins-INVALIDCHARERROR_CHAR) (char_in fs)
+  (cond (eqb d builtins-CODEPOINTERROR_UINT32) (point_in fs) none)))))))
+
 abbrev pub reported_as : Option (List CodeInfo) → Value → ℕ → List Value → Process → Exception × Process
 reported_as bs v d fs p =
   cond (eqb d builtins-DIVIDEERROR) (divide_error, p)
@@ -818,7 +922,7 @@ reported_as bs v d fs p =
       | some r ↦ (undef_var_error r.0 (cond (same r.1 (bytes "local")) local_scope main_scope), p)
       | none ↦ (own v p, p) ])
   (cond (eqb d builtins-METHODERROR) (elim (method_in fs) [ | some r ↦ no_method bs r.0 r.1 r.2 p | none ↦ (own v p, p) ])
-    (own v p, p)))))
+    (elim (fields_in d fs p) [ | some y ↦ (y, p) | none ↦ (own v p, p) ])))))
 
 -- An exception that leaves the program: what a program threw becomes the exception that Verne prints.
 abbrev pub reported : Option (List CodeInfo) → Exception → Process → Exception × Process

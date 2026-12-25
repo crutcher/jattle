@@ -19,6 +19,7 @@ use dispatch::{dispatch_cached, new_cache, Dispatched};
 use types::show::{push_decl_name, valid_name};
 use types::type_of::{lookup_tuple, type_value};
 use types::builtins::{COUNT, FUNCTION, NUMBER, DIVIDEERROR, ERROREXCEPTION, METHODERROR, STACKOVERFLOWERROR, UNDEFVARERROR};
+use types::builtins::{BOUNDSERROR, CODEPOINTERROR_UINT32, DOMAINERROR, FIELDERROR, INEXACTERROR, INVALIDCHARERROR_CHAR, STRINGINDEXERROR, TYPEERROR};
 use types::flags::decl_abstract;
 use types::{intern, nominal_le, Decl, Node};
 
@@ -878,36 +879,101 @@ fn type_named(n: &[u8]) -> Option<Value>
     }
 }
 
+/// A builtin type by its name, or a symbol of the name (`spec.builtin_named`).
+fn builtin_named(n: &[u8]) -> Value
+    ensures { result ≡ spec.builtin_named n.now }
+{
+    match type_named(n) {
+        Some(t) => t,
+        None => symbol(n),
+    }
+}
+
+/// The type that an exception names by how it prints (`spec.named_type`).
+fn named_type(n: &[u8], p: &Process) -> Value
+    ensures { result ≡ spec.named_type n.now p.now }
+{
+    match find(&p.globals, n) {
+        Some(k) => match held(k) {
+            Some(Value::Type(h, m)) => Value::Type(h, m),
+            _ => builtin_named(n),
+        },
+        None => builtin_named(n),
+    }
+}
+
 /// The value that an exception names as its callee (`spec.callee_value`).
-fn callee_value(n: &[u8], p: &Process) -> Option<Value>
+fn callee_value(n: &[u8], p: &Process) -> Value
     ensures { result ≡ spec.callee_value n.now p.now }
 {
     let k = crate::builtins::op_of(n);
     if (k == 0) | (k > crate::builtins::OPS) {
         return match find(&p.globals, n) {
-            Some(b) => held(b),
-            None => type_named(n),
+            Some(b) => match held(b) {
+                Some(v) => v,
+                None => builtin_named(n),
+            },
+            None => builtin_named(n),
         };
     }
     match crate::builtins::fn_of_op(k) {
-        Some(v) => Some(v),
-        None => type_named(n),
+        Some(v) => v,
+        None => builtin_named(n),
     }
 }
 
-fn method_value(n: &[u8], vs: Vec<Value>, w: u64, p: &Process) -> Option<Value>
+fn method_value(n: &[u8], vs: Vec<Value>, w: u64, p: &Process) -> Value
     ensures { result ≡ spec.method_value n.now vs w p.now }
 {
-    match callee_value(n, p) {
-        Some(f) => {
-            let mut fs: Vec<Value> = Vec::new();
-            fs.push(f);
-            fs.push(Value::Tuple(vs));
-            fs.push(Value::Int(w));
-            Some(exc_instance(METHODERROR, b"MethodError", fs))
-        }
-        None => None,
+    let mut fs: Vec<Value> = Vec::new();
+    fs.push(callee_value(n, p));
+    fs.push(Value::Tuple(vs));
+    fs.push(Value::Int(w));
+    exc_instance(METHODERROR, b"MethodError", fs)
+}
+
+/// Two values, as a list.
+fn two(a: Value, b: Value) -> Vec<Value>
+    ensures { result ≡ a ∷ b ∷ [] }
+{
+    let mut out: Vec<Value> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out
+}
+
+fn inexact_value(f: &[u8], t: &[u8], v: Value, p: &Process) -> Value
+    ensures { result ≡ spec.inexact_value f.now t.now v p.now }
+{
+    let args = two(named_type(t, p), v);
+    exc_instance(INEXACTERROR, b"InexactError", two(symbol(f), Value::Tuple(args)))
+}
+
+/// `BoundsError`'s index (`spec.index_value`): one as it is, several as a tuple.
+fn index_value(ks: Vec<Value>) -> Value
+    ensures { result ≡ spec.index_value ks }
+{
+    if ks.len() == 1 {
+        return ks[0].clone();
     }
+    Value::Tuple(ks)
+}
+
+fn type_error_value(f: &[u8], c: &[u8], t: &[u8], v: Value, p: &Process) -> Value
+    ensures { result ≡ spec.type_error_value f.now c.now t.now v p.now }
+{
+    let mut fs = two(symbol(f), base::values::string(copy_bytes(c)));
+    fs.push(named_type(t, p));
+    fs.push(v);
+    exc_instance(TYPEERROR, b"TypeError", fs)
+}
+
+fn one_value(v: Value) -> Vec<Value>
+    ensures { result ≡ v ∷ [] }
+{
+    let mut out: Vec<Value> = Vec::new();
+    out.push(v);
+    out
 }
 
 /// What `e` is in `catch e` (`spec.reify`): a value of Julia's type for the exception, thrown in world `w`.
@@ -917,27 +983,33 @@ fn reify(e: Exception, w: u64, p: &Process) -> Option<Value>
     match e {
         Exception::Raised(v) => Some(v),
         Exception::DivideError => Some(exc_instance(DIVIDEERROR, b"DivideError", Vec::new())),
-        Exception::ErrorException(m) => {
-            let mut fs: Vec<Value> = Vec::new();
-            fs.push(base::values::string(m));
-            Some(exc_instance(ERROREXCEPTION, b"ErrorException", fs))
-        }
+        Exception::ErrorException(m) => Some(exc_instance(ERROREXCEPTION, b"ErrorException", one_value(base::values::string(m)))),
         Exception::UndefVarError(n, s) => {
             let scope: &[u8] = match s {
                 VarScope::Main => b"Main",
                 VarScope::Local => b"local",
             };
-            let mut fs: Vec<Value> = Vec::new();
-            fs.push(symbol(&n));
-            fs.push(Value::Int(w));
+            let mut fs = two(symbol(&n), Value::Int(w));
             fs.push(symbol(scope));
             Some(exc_instance(UNDEFVARERROR, b"UndefVarError", fs))
         }
-        Exception::MethodError(n, vs) => method_value(&n, vs, w, p),
-        Exception::MethodCandidates(n, vs, _) => method_value(&n, vs, w, p),
-        Exception::MethodAmbiguity(n, vs, _) => method_value(&n, vs, w, p),
-        Exception::ConstructError(n, vs) => method_value(&n, vs, w, p),
-        _ => None,
+        Exception::MethodError(n, vs) => Some(method_value(&n, vs, w, p)),
+        Exception::MethodCandidates(n, vs, _) => Some(method_value(&n, vs, w, p)),
+        Exception::MethodAmbiguity(n, vs, _) => Some(method_value(&n, vs, w, p)),
+        Exception::ConstructError(n, vs) => Some(method_value(&n, vs, w, p)),
+        Exception::StringIndexError(v, i) => Some(exc_instance(STRINGINDEXERROR, b"StringIndexError", two(v, Value::Int(i)))),
+        Exception::InexactError(n, v) => Some(inexact_value(&n, &n, v, p)),
+        Exception::InexactTo(f, t, v) => Some(inexact_value(&f, &t, v, p)),
+        Exception::DomainError(v, m) => Some(exc_instance(DOMAINERROR, b"DomainError", two(v, base::values::string(m)))),
+        Exception::BoundsError(v, ks) => Some(exc_instance(BOUNDSERROR, b"BoundsError", two(v, index_value(ks)))),
+        Exception::TypeError(v) => Some(type_error_value(b"if", b"", b"Bool", v, p)),
+        Exception::TypeErrorIn(f, c, t, v) => Some(type_error_value(&f, &c, &t, v.as_ref().clone(), p)),
+        Exception::FieldError(t, x, _) => Some(exc_instance(FIELDERROR, b"FieldError", two(named_type(&t, p), symbol(&x)))),
+        Exception::InvalidCharError(c) => Some(exc_instance(INVALIDCHARERROR_CHAR, b"Base.InvalidCharError{Char}", one_value(Value::Char(c)))),
+        Exception::CodePointError(u) => Some(exc_instance(CODEPOINTERROR_UINT32, b"Base.CodePointError{UInt32}", one_value(Value::Int(u as u64)))),
+        Exception::Exhausted => None,
+        Exception::StackOverflowError => None,
+        Exception::Unsupported => None,
     }
 }
 
@@ -1121,6 +1193,9 @@ fn no_method(f: &Value, vs: &[Value], w: u64, p: &mut Process, bodies: &Option<V
     ensures { result ≡ (spec.no_method bodies.now f.now vs.now w p.old).0 }
     ensures { p.new ≡ (spec.no_method bodies.now f.now vs.now w p.old).1 }
 {
+    if let Value::Symbol(n) = f {
+        return Exception::MethodError(copy_bytes(n), vs.to_vec());
+    }
     if let Some(n) = crate::builtins::builtin_of(f) {
         return if is_typ(f) { Exception::ConstructError(n, vs.to_vec()) } else { Exception::MethodError(n, vs.to_vec()) };
     }
@@ -1192,6 +1267,187 @@ fn method_in(fs: &[Value]) -> Option<(Value, Vec<Value>, u64)>
     None
 }
 
+/// A type's name, or what stands in for it (`spec.name_in`).
+fn name_in(v: &Value) -> Option<Vec<u8>>
+    ensures { result ≡ spec.name_in v.now }
+{
+    match v {
+        Value::Type(_, n) => Some(copy_bytes(n)),
+        Value::Symbol(n) => Some(copy_bytes(n)),
+        _ => None,
+    }
+}
+
+fn string_in(fs: &[Value]) -> Option<Exception>
+    ensures { result ≡ spec.string_in fs.now }
+{
+    if fs.len() == 2 {
+        if let Value::Str(s) = &fs[0] {
+            if let Value::Int(i) = &fs[1] {
+                return Some(Exception::StringIndexError(base::values::string(copy_bytes(s)), *i));
+            }
+        }
+    }
+    None
+}
+
+/// `InexactError`'s arguments: the type and the value (`spec.inexact_of`).
+fn inexact_of(f: &[u8], xs: &[Value]) -> Option<Exception>
+    ensures { result ≡ spec.inexact_of f.now xs.now }
+{
+    if xs.len() == 2 {
+        let Some(n) = name_in(&xs[0]) else {
+            return None
+        };
+        let v = xs[1].clone();
+        if same(f, &n) {
+            return Some(Exception::InexactError(n, v));
+        }
+        return Some(Exception::InexactTo(Box::new(copy_bytes(f)), Box::new(n), v));
+    }
+    None
+}
+
+fn inexact_in(fs: &[Value]) -> Option<Exception>
+    ensures { result ≡ spec.inexact_in fs.now }
+{
+    if fs.len() == 2 {
+        if let Value::Symbol(f) = &fs[0] {
+            if let Value::Tuple(xs) = &fs[1] {
+                return inexact_of(f, xs);
+            }
+        }
+    }
+    None
+}
+
+fn domain_in(fs: &[Value]) -> Option<Exception>
+    ensures { result ≡ spec.domain_in fs.now }
+{
+    if fs.len() == 2 {
+        if let Value::Str(m) = &fs[1] {
+            return Some(Exception::DomainError(fs[0].clone(), copy_bytes(m)));
+        }
+    }
+    None
+}
+
+/// `BoundsError`'s indices, from its field (`spec.indices_in`).
+fn indices_in(k: &Value) -> Vec<Value>
+    ensures { result ≡ spec.indices_in k.now }
+{
+    match k {
+        Value::Tuple(xs) => xs.to_vec(),
+        k => one_value(k.clone()),
+    }
+}
+
+fn bounds_in(fs: &[Value]) -> Option<Exception>
+    ensures { result ≡ spec.bounds_in fs.now }
+{
+    if fs.len() == 2 {
+        return Some(Exception::BoundsError(fs[0].clone(), indices_in(&fs[1])));
+    }
+    None
+}
+
+fn type_in(fs: &[Value]) -> Option<Exception>
+    ensures { result ≡ spec.type_in fs.now }
+{
+    if fs.len() == 4 {
+        if let Value::Symbol(f) = &fs[0] {
+            if let Value::Str(c) = &fs[1] {
+                let Some(n) = name_in(&fs[2]) else {
+                    return None
+                };
+                let v = fs[3].clone();
+                if same(f, b"if") & same(&n, b"Bool") {
+                    return Some(Exception::TypeError(v));
+                }
+                return Some(Exception::TypeErrorIn(Box::new(copy_bytes(f)), Box::new(copy_bytes(c)), Box::new(n), Box::new(v)));
+            }
+        }
+    }
+    None
+}
+
+/// A `FieldError`, its type's fields worked out again (`spec.field_in`).
+fn field_in(fs: &[Value], p: &Process) -> Option<Exception>
+    ensures { result ≡ spec.field_in fs.now p.now }
+{
+    if fs.len() == 2 {
+        if let Value::Type(h, n) = &fs[0] {
+            if let Value::Symbol(x) = &fs[1] {
+                let h = *h as usize;
+                if h >= p.defs.store.len() {
+                    return None;
+                }
+                return match &p.defs.store[h] {
+                    Node::Nominal(dl) => Some(Exception::FieldError(Box::new(copy_bytes(n)), Box::new(copy_bytes(x)),
+                        Box::new(crate::reflect::fields_of(&p.defs.decls, *dl)))),
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
+}
+
+fn char_in(fs: &[Value]) -> Option<Exception>
+    ensures { result ≡ spec.char_in fs.now }
+{
+    if fs.len() == 1 {
+        if let Value::Char(c) = &fs[0] {
+            return Some(Exception::InvalidCharError(*c));
+        }
+    }
+    None
+}
+
+fn point_in(fs: &[Value]) -> Option<Exception>
+    ensures { result ≡ spec.point_in fs.now }
+{
+    if fs.len() == 1 {
+        if let Value::Int(u) = &fs[0] {
+            if *u < 4294967296 {
+                return Some(Exception::CodePointError(*u as u32));
+            }
+        }
+    }
+    None
+}
+
+/// An exception that Verne prints from its fields alone, by its type `d` (`spec.fields_in`).
+fn fields_in(d: u32, fs: &[Value], p: &Process) -> Option<Exception>
+    ensures { result ≡ spec.fields_in d fs.now p.now }
+{
+    if d == STRINGINDEXERROR {
+        return string_in(fs);
+    }
+    if d == INEXACTERROR {
+        return inexact_in(fs);
+    }
+    if d == DOMAINERROR {
+        return domain_in(fs);
+    }
+    if d == BOUNDSERROR {
+        return bounds_in(fs);
+    }
+    if d == TYPEERROR {
+        return type_in(fs);
+    }
+    if d == FIELDERROR {
+        return field_in(fs, p);
+    }
+    if d == INVALIDCHARERROR_CHAR {
+        return char_in(fs);
+    }
+    if d == CODEPOINTERROR_UINT32 {
+        return point_in(fs);
+    }
+    None
+}
+
 /// A value of declaration `d` with fields `fs`, thrown and not caught (`spec.reported_as`).
 fn reported_as(v: Value, d: u32, fs: &[Value], p: &mut Process, bodies: &Option<Vec<CodeInfo>>) -> Exception
     ensures { result ≡ (spec.reported_as bodies.now v d fs.now p.old).0 }
@@ -1223,6 +1479,9 @@ fn reported_as(v: Value, d: u32, fs: &[Value], p: &mut Process, bodies: &Option<
             Some((f, vs, w)) => no_method(&f, &vs, w, p, bodies),
             None => own(v, p),
         };
+    }
+    if let Some(y) = fields_in(d, fs, p) {
+        return y;
     }
     own(v, p)
 }

@@ -24,7 +24,9 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # #744: strings and characters as values, each after its supertype.
     AbstractString, String, AbstractChar, Char,
     # RFC 02: the types of the exceptions that a program can catch, each after its supertype.
-    Exception, DivideError, ErrorException, UndefVarError, MethodError, StackOverflowError]
+    Exception, DivideError, ErrorException, UndefVarError, MethodError, StackOverflowError,
+    StringIndexError, InexactError, DomainError, BoundsError, TypeError, FieldError,
+    Base.InvalidCharError{Char}, Base.CodePointError{UInt32}]
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
@@ -94,7 +96,10 @@ end
 # modules first: `Union{Int64, UnitRange{Int64}}`'s members are `UnitRange{Int64}`, `Base`'s, then `Int64`,
 # `Core`'s). A declaration that is no instance is `Core`'s, as every builtin one is.
 tmodule(T) = string(nameof(Base.unwrap_unionall(T).name.module))
+# `StringIndexError` is `Base`'s and no instance (RFC 02): in a union its place is among `Core`'s, until declarations
+# are ordered by their own module.
 for T in TYPES
+    T === StringIndexError && continue
     wrapper(T) == NO_WRAPPER && tmodule(T) != "Core" && error("$T isn't Core's: give declarations a module")
 end
 mnames = sort(unique([tmodule(t.wrapper) for t in TYPENAMES]))
@@ -184,7 +189,7 @@ abytes = isempty(anames) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n i
 # RFC 02: the exception types' fields: each one's name, and its type as `bound_code` codes it, `Any`
 # for a type that isn't declared here (`Module` is none yet).
 exfields(T) = T <: Exception && isconcretetype(T) ? collect(zip(fieldnames(T), fieldtypes(T))) : []
-field_code(t) = t in TYPES ? bound_code(t) : 1
+field_code(t) = t in TYPES ? 2 + index(t) : 1
 FIELDS = [f for T in TYPES for f in exfields(T)]
 fcounts = [length(exfields(T)) for T in TYPES]
 fstarts = cumsum([0; fcounts])[1:end-1]

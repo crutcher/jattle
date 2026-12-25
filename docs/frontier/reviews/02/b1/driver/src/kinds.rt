@@ -1,0 +1,147 @@
+//! RFC 02: every exception that Verne throws, caught: its type, its fields, and what it prints when it is thrown on. Each
+//! case is a program of `docs/frontier/rfc02/exceptions/exceptions.jl` by hand, and expects what Julia 1.14.0-rc1 prints.
+
+use crate::values::{catches, closes, core, declares, does, field, leaves, new, no_bodies, none, open, returned, shows, sym};
+use crate::{base, global, int, Case};
+use base::values::Value;
+use ir::{Operand, Stmt};
+
+const MINUS_ONE: u64 = 18446744073709551615;
+
+fn lit(v: Value) -> Operand {
+    Operand::Literal(v)
+}
+
+fn text(b: &[u8]) -> Operand {
+    lit(base::values::string(b.to_vec()))
+}
+
+fn string_index(s: &mut Vec<Stmt>) {
+    does(s, base(b"getindex"), vec![text(b"a\xc3\xa9"), int(3)]);
+}
+
+fn inexact(s: &mut Vec<Stmt>) {
+    does(s, global(b"Int64"), vec![lit(Value::Float(2.5))]);
+}
+
+fn inexact_to(s: &mut Vec<Stmt>) {
+    does(s, global(b"Char"), vec![int(MINUS_ONE)]);
+}
+
+fn code_point(s: &mut Vec<Stmt>) {
+    does(s, global(b"Char"), vec![int(2097152)]);
+}
+
+fn invalid_char(s: &mut Vec<Stmt>) {
+    does(s, global(b"Int64"), vec![lit(Value::Char(4278190080))]);
+}
+
+fn domain(s: &mut Vec<Stmt>) {
+    does(s, base(b"^"), vec![int(2), int(MINUS_ONE)]);
+}
+
+fn bounds(s: &mut Vec<Stmt>) {
+    let x = lit(Value::Tuple(vec![Value::Int(1), Value::Int(2)]));
+    does(s, base(b"getindex"), vec![x, int(3)]);
+}
+
+fn bounds_two(s: &mut Vec<Stmt>) {
+    does(s, base(b"getindex"), vec![lit(Value::Range(1, 3)), int(2), int(5)]);
+}
+
+fn not_bool(s: &mut Vec<Stmt>) {
+    let next = s.len() + 2;
+    s.push(Stmt::GotoIfNot(int(1), next));
+}
+
+fn not_type(s: &mut Vec<Stmt>) {
+    does(s, core(b"fieldtype"), vec![int(1), int(1)]);
+}
+
+fn s_first(s: &mut Vec<Stmt>) {
+    declares(s, b"S", false);
+}
+
+fn no_field(s: &mut Vec<Stmt>) {
+    let x = new(s, b"S", vec![int(1)]);
+    does(s, base(b"getproperty"), vec![x, sym(b"b")]);
+}
+
+fn no_fields(s: &mut Vec<Stmt>) {
+    does(s, base(b"getproperty"), vec![int(1), sym(b"x")]);
+}
+
+fn no_tuple_field(s: &mut Vec<Stmt>) {
+    let x = lit(Value::Tuple(vec![Value::Int(1), Value::Int(2)]));
+    does(s, base(b"getproperty"), vec![x, sym(b"x")]);
+}
+
+fn construct(s: &mut Vec<Stmt>) {
+    does(s, global(b"Int64"), vec![text(b"a")]);
+}
+
+fn no_less(s: &mut Vec<Stmt>) {
+    let x = lit(Value::Tuple(vec![Value::Int(1)]));
+    let y = lit(Value::Tuple(vec![Value::Nothing]));
+    does(s, base(b"<"), vec![x, y]);
+}
+
+/// Caught: its type, then each of `names`' fields, then that it is an `Exception`.
+fn shown(cs: &mut Vec<Case>, name: &'static [u8], before: fn(&mut Vec<Stmt>), tried: fn(&mut Vec<Stmt>), names: Vec<&'static [u8]>, out: &'static [u8]) {
+    let mut s = Vec::new();
+    before(&mut s);
+    let t = open(&mut s);
+    tried(&mut s);
+    let e = catches(&mut s, t);
+    shows(&mut s, core(b"typeof"), vec![Operand::Ssa(e)]);
+    for x in names {
+        field(&mut s, e, x);
+    }
+    shows(&mut s, core(b"isa"), vec![Operand::Ssa(e), global(b"Exception")]);
+    closes(&mut s, t, e);
+    returned(cs, name, s, Vec::new(), out);
+}
+
+pub fn all(cs: &mut Vec<Case>) {
+    shown(cs, b"StringIndexError", none, string_index, vec![b"string", b"index"], b"StringIndexError\na\xc3\xa9\n3\ntrue\n");
+    leaves(cs, b"uncaught: StringIndexError", none, string_index, no_bodies, b"StringIndexError",
+        b"StringIndexError: invalid index [3], valid nearby index [2]=>'\xc3\xa9'", b"StringIndexError");
+    shown(cs, b"InexactError", none, inexact, vec![b"func", b"args"], b"InexactError\nInt64\n(Int64, 2.5)\ntrue\n");
+    leaves(cs, b"uncaught: InexactError", none, inexact, no_bodies, b"InexactError", b"InexactError: Int64(2.5)", b"InexactError");
+    shown(cs, b"InexactError of trunc", none, inexact_to, vec![b"func", b"args"], b"InexactError\ntrunc\n(UInt32, -1)\ntrue\n");
+    leaves(cs, b"uncaught: InexactError of trunc", none, inexact_to, no_bodies, b"InexactError", b"InexactError: trunc(UInt32, -1)", b"InexactError");
+    shown(cs, b"CodePointError", none, code_point, vec![b"code"], b"Base.CodePointError{UInt32}\n2097152\ntrue\n");
+    leaves(cs, b"uncaught: CodePointError", none, code_point, no_bodies, b"CodePointError", b"Base.CodePointError{UInt32}(0x00200000)",
+        b"Base.CodePointError{UInt32}");
+    shown(cs, b"InvalidCharError", none, invalid_char, vec![b"char"], b"Base.InvalidCharError{Char}\n\xff\ntrue\n");
+    leaves(cs, b"uncaught: InvalidCharError", none, invalid_char, no_bodies, b"InvalidCharError", b"Base.InvalidCharError{Char}('\\xff')",
+        b"Base.InvalidCharError{Char}");
+    shown(cs, b"DomainError", none, domain, vec![b"val"], b"DomainError\n-1\ntrue\n");
+    leaves(cs, b"uncaught: DomainError", none, domain, no_bodies, b"DomainError", b"DomainError with -1:", b"DomainError");
+    shown(cs, b"BoundsError", none, bounds, vec![b"a", b"i"], b"BoundsError\n(1, 2)\n3\ntrue\n");
+    leaves(cs, b"uncaught: BoundsError", none, bounds, no_bodies, b"BoundsError",
+        b"BoundsError: attempt to access Tuple{Int64, Int64} at index [3]", b"BoundsError");
+    shown(cs, b"BoundsError, two indices", none, bounds_two, vec![b"a", b"i"], b"BoundsError\n1:3\n(2, 5)\ntrue\n");
+    leaves(cs, b"uncaught: BoundsError, two indices", none, bounds_two, no_bodies, b"BoundsError",
+        b"BoundsError: attempt to access 3-element UnitRange{Int64} at index [2, 5]", b"BoundsError");
+    shown(cs, b"TypeError of if", none, not_bool, vec![b"func", b"context", b"expected", b"got"], b"TypeError\nif\n\nBool\n1\ntrue\n");
+    leaves(cs, b"uncaught: TypeError of if", none, not_bool, no_bodies, b"TypeError", b"TypeError: non-boolean (Int64) used in boolean context", b"TypeError");
+    shown(cs, b"TypeError", none, not_type, vec![b"func", b"context", b"expected", b"got"], b"TypeError\nfieldtype\n\nDataType\n1\ntrue\n");
+    leaves(cs, b"uncaught: TypeError", none, not_type, no_bodies, b"TypeError",
+        b"TypeError: in fieldtype, expected DataType, got a value of type Int64", b"TypeError");
+    shown(cs, b"FieldError", s_first, no_field, vec![b"type", b"field"], b"FieldError\nS\nb\ntrue\n");
+    leaves(cs, b"uncaught: FieldError", s_first, no_field, no_bodies, b"FieldError",
+        b"FieldError: type S has no field `b`, available fields: `n`", b"FieldError");
+    shown(cs, b"FieldError of Int64", none, no_fields, vec![b"type", b"field"], b"FieldError\nInt64\nx\ntrue\n");
+    leaves(cs, b"uncaught: FieldError of Int64", none, no_fields, no_bodies, b"FieldError",
+        b"FieldError: type Int64 has no field `x`; Int64 has no fields at all.", b"FieldError");
+    // Not Julia's: a tuple's `type` is `Tuple{Int64, Int64}` there, and its text names the fields.
+    shown(cs, b"FieldError of a tuple", none, no_tuple_field, vec![b"type", b"field"], b"FieldError\nTuple\nx\ntrue\n");
+    leaves(cs, b"uncaught: FieldError of a tuple", none, no_tuple_field, no_bodies, b"Raised", b"FieldError(Tuple, :x)", b"FieldError");
+    shown(cs, b"MethodError of a type", none, construct, vec![b"f", b"args"], b"MethodError\nInt64\n(\"a\",)\ntrue\n");
+    leaves(cs, b"uncaught: MethodError of a type", none, construct, no_bodies, b"MethodError", b"MethodError: no method matching Int64(::String)", b"MethodError");
+    // `e.f` is a symbol here, which prints alike.
+    shown(cs, b"MethodError of isless", none, no_less, vec![b"f", b"args"], b"MethodError\nisless\n(1, nothing)\ntrue\n");
+    leaves(cs, b"uncaught: MethodError of isless", none, no_less, no_bodies, b"MethodError",
+        b"MethodError: no method matching isless(::Int64, ::Nothing)", b"MethodError");
+}
