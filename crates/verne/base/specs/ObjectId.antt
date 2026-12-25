@@ -1,0 +1,134 @@
+-- Julia's `objectid` recipe for types and immutable values (#1610, RFC 08 §1, ADR 0008), the word-level
+-- parts, transcribed from the C runtime at v1.14.0-rc1 (the branch verne/base-1.14.0-rc1 of the Julia
+-- checkout): src/support/hashing.{h,c}, src/datatype.c, src/jltypes.c and src/builtins.c. Words are ℕs
+-- below 2^64; an `unsigned` (32 bits) is a ℕ below 2^32. Each definition names the lines it transcribes.
+-- `objectid` of a value is a `uintptr_t`; a type's cached `hash` is an `unsigned`.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌
+from RattleGenerated.Prelude use bit_xor
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌
+from Rattle.base.specs.Int64 use W
+from Rattle.base.specs.Hashing use int64hash, le, memhash, symbol_id, wadd
+
+-- `2^32`, an `unsigned`'s range.
+abbrev pub W32 : ℕ
+W32 = 2 ^ 32
+
+-- `bswap_64` (hashing.h:31): the word's eight bytes in the other order. `bsw x k` is the big-endian
+-- reading of `x`'s `k` lowest bytes, the lowest first.
+abbrev pub bsw : ℕ → ℕ → ℕ
+bsw x zero = 0
+bsw x (suc k) = bsw x k * 256 + x / 256 ^ k % 256
+
+abbrev pub bswap64 : ℕ → ℕ
+bswap64 x = bsw x 8
+
+-- `bitmix(a, b) = int64hash(a ^ bswap_64(b))` on 64 bits (hashing.h:28-32).
+abbrev pub bitmix : ℕ → ℕ → ℕ
+bitmix a b = int64hash (bit_xor a (bswap64 b))
+
+-- `int32hash` (hashing.c:17-26), in its six steps, on `uint32_t`.
+abbrev pub w32add : ℕ → ℕ → ℕ
+w32add a b = (a + b) % W32
+
+abbrev pub i32h1 : ℕ → ℕ
+i32h1 a = w32add (w32add a 2127912214) (a * 2 ^ 12 % W32)
+
+abbrev pub i32h2 : ℕ → ℕ
+i32h2 a = bit_xor (bit_xor a 3345072700) (a / 2 ^ 19)
+
+abbrev pub i32h3 : ℕ → ℕ
+i32h3 a = w32add (w32add a 374761393) (a * 2 ^ 5 % W32)
+
+abbrev pub i32h4 : ℕ → ℕ
+i32h4 a = bit_xor (w32add a 3550635116) (a * 2 ^ 9 % W32)
+
+abbrev pub i32h5 : ℕ → ℕ
+i32h5 a = w32add (w32add a 4251993797) (a * 2 ^ 3 % W32)
+
+abbrev pub i32h6 : ℕ → ℕ
+i32h6 a = bit_xor (bit_xor a 3042594569) (a / 2 ^ 16)
+
+abbrev pub int32hash : ℕ → ℕ
+int32hash a = i32h6 (i32h5 (i32h4 (i32h3 (i32h2 (i32h1 a)))))
+
+-- A signed `k`-byte integer's word, converted to `uint32_t` (`int32hash`'s argument): sign-extended,
+-- mod 2^32.
+abbrev pub sext32 : ℕ → ℕ → ℕ
+sext32 v k = cond (leb (2 ^ (8 * k - 1)) v) ((v + W32 - 2 ^ (8 * k)) % W32) v
+
+-- `bits_hash` (builtins.c:391-408) of an immutable value's bytes: through `int32hash` for 1, 2 and 4
+-- bytes (read as signed integers), `int64hash` for 8, and `memhash` for any other size.
+abbrev pub bits_hash : List ℕ → ℕ
+bits_hash bs =
+  cond (eqb (length bs) 1) (int32hash (sext32 (le bs 0 1) 1))
+    (cond (eqb (length bs) 2) (int32hash (sext32 (le bs 0 2) 2))
+      (cond (eqb (length bs) 4) (int32hash (le bs 0 4))
+        (cond (eqb (length bs) 8) (int64hash (le bs 0 8))
+          (memhash bs))))
+
+-- A type name's hash (datatype.c:85): `bitmix(bitmix(module ? module->build_id.lo : 0, name->hash),
+-- 0xa1ada1da)`, from the build id's low word (0 for a name `jl_init_types` makes, whose module is NULL)
+-- and the name's bytes.
+abbrev pub typename_hash : ℕ → List ℕ → ℕ
+typename_hash lo name = bitmix (bitmix lo (symbol_id name)) 2712510938
+
+-- `typekey_hash` (jltypes.c:2062-2085), in parts: a parameter's `unsigned` hash mixed in
+-- (`hash = bitmix(hashp, hash)`, kept to 32 bits), an unbounded `Vararg`'s constant mixed in, and the
+-- finish from the type name's hash (`bitmix(~tn->hash, hash)`, 0 made 1).
+abbrev pub key_mix : ℕ → ℕ → ℕ
+key_mix p h = bitmix p h % W32
+
+abbrev pub vararg_key : ℕ
+vararg_key = 105835179
+
+abbrev pub nonzero : ℕ → ℕ
+nonzero h = cond (eqb h 0) 1 h
+
+abbrev pub key_finish : ℕ → ℕ → ℕ
+key_finish tn h = nonzero (bitmix (W - 1 - tn) h % W32)
+
+-- The parameters' hashes folded from 3, then the finish: a type with no `Vararg` parameter.
+abbrev pub key_fold : List ℕ → ℕ → ℕ
+key_fold [] h = h
+key_fold (p ∷ ps) h = key_fold ps (key_mix p h)
+
+abbrev pub typekey_hash : ℕ → List ℕ → ℕ
+typekey_hash tn ps = key_finish tn (key_fold ps 3)
+
+-- `type_hash` of a `Union` (jltypes.c:1996-2006), from its two sides' hashes: their sum as an
+-- `unsigned`, 0 made 1.
+abbrev pub union_key : ℕ → ℕ → ℕ
+union_key a b = nonzero ((a + b) % W32)
+
+-- `typeegal_hash` (jltypes.c:2049-2053), from `TypeEgal`'s type name's hash and the parameter's.
+abbrev pub typeegal_key : ℕ → ℕ → ℕ
+typeegal_key tn h = nonzero (bitmix tn h % W32)
+
+-- `type_hash` of a value that is no type (jltypes.c:2016-2019): its `objectid` kept to 32 bits, 0 made 1.
+abbrev pub value_key : ℕ → ℕ
+value_key oid = nonzero (oid % W32)
+
+-- `hash_svec` (builtins.c:412-422): each element's `objectid` mixed in from 0.
+abbrev pub svec_fold : List ℕ → ℕ → ℕ
+svec_fold [] h = h
+svec_fold (u ∷ us) h = svec_fold us (bitmix h u)
+
+-- `objectid` of a `DataType` whose cached `hash` is 0 (builtins.c:561-565): `bitmix(~name->hash,
+-- hash_svec(parameters))`.
+abbrev pub datatype_oid : ℕ → List ℕ → ℕ
+datatype_oid tn us = bitmix (W - 1 - tn) (svec_fold us 0)
+
+-- `immut_id_` (builtins.c:493-545) of an instance of a type whose `hash` is `h`: `~h` when it has no
+-- bytes, `bits_hash(bytes) ^ h` when its bytes hold no pointer or padding, and else its fields'
+-- `objectid`s mixed in, a field that is undefined as 0.
+abbrev pub immut_empty : ℕ → ℕ
+immut_empty h = W - 1 - h
+
+abbrev pub immut_bits : List ℕ → ℕ → ℕ
+immut_bits bs h = bit_xor (bits_hash bs) h
+
+abbrev pub immut_fields : ℕ → List ℕ → ℕ
+immut_fields h us = svec_fold us h
