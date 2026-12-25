@@ -264,7 +264,90 @@ function subopen_of(t)
     a <: b ? "yes" : "no"
 end
 
+# `gnorm` (#1370): `n` (1 to 3) free `TypeVar`s, `T1`…, by bound codes (`gnorm_vars`), and a program
+# over them: `open_body`'s steps, `Union` of 2 to 4 (16 + m), and `top where Tk` (111 + k). Parameters
+# are normalized as Julia normalizes them when it applies a type (`normalize_unionalls`), and the result
+# depends on what its type caches already hold (#1370's decision): each case runs in a fresh process
+# (`gnorm_case.jl`), as the driver starts from fresh stores.
+function gnorm_vars(codes)
+    vars = Any[]
+    for (k, code) in enumerate(codes)
+        lb, ub = code == 1 ? (Union{}, Integer) : code == 2 ? (Integer, Any) : code == 3 ? (Int64, Int64) :
+                 code == 4 ? (Union{}, Int64) : code == 5 ? (Union{}, Union{}) :
+                 code == 6 && k > 1 ? (Union{}, vars[k-1]) : (Union{}, Any)
+        push!(vars, TypeVar(Symbol("T", k), lb, ub))
+    end
+    vars
+end
+
+# A `gnorm` program's top, printed in hex; `error` where Julia throws or it doesn't read; `empty`.
+function gnorm_here(t)
+    bs = bytes_of(t)
+    isempty(bs) && return "error"
+    n = Int(bs[1])
+    (1 <= n <= 3 && length(bs) >= 1 + n) || return "error"
+    vars = gnorm_vars(bs[2:1+n])
+    os = Any[]
+    try
+        for b in bs[2+n:end]
+            kind, m = b ÷ 16, Int(b % 16)
+            if b < 16
+                push!(os, LEAVES[b + 1])
+            elseif b == 66
+                push!(os, UnitRange{Int64})
+            elseif 80 <= b < 80 + n
+                push!(os, vars[b - 79])
+            elseif 112 <= b < 112 + n
+                isempty(os) && continue
+                push!(os, UnionAll(vars[b - 111], pop!(os)))
+            elseif b == 96
+                isempty(os) && continue
+                push!(os, AbstractVector{pop!(os)})
+            elseif b == 64
+                isempty(os) && continue
+                push!(os, Type{pop!(os)})
+            elseif kind == 1 && 2 <= m <= 4
+                length(os) >= m || continue
+                xs = os[end-m+1:end]; resize!(os, length(os) - m)
+                push!(os, Union{xs...})
+            elseif kind == 2 && m <= 4
+                length(os) >= m || continue
+                xs = os[end-m+1:end]; resize!(os, length(os) - m)
+                push!(os, Tuple{xs...})
+            elseif kind == 3 && m <= 3
+                length(os) >= m + 1 || continue
+                xs = os[end-m:end]; resize!(os, length(os) - m - 1)
+                push!(os, Tuple{xs[1:m]..., Vararg{xs[end]}})
+            end
+        end
+    catch
+        return "error"
+    end
+    isempty(os) ? "empty" : bytes2hex(codeunits(repr(os[end])))
+end
+
+# The next case's process, started while the one before runs, so that its start-up isn't waited for.
+const GNORM_NEXT = Ref{Any}(nothing)
+
+gnorm_start() = open(`$(Base.julia_cmd()) --startup-file=no $(joinpath(@__DIR__, "gnorm_case.jl"))`, "r+")
+
+function gnorm_of(t)
+    p = GNORM_NEXT[] === nothing ? gnorm_start() : GNORM_NEXT[]
+    GNORM_NEXT[] = gnorm_start()
+    try
+        println(p, string(t, base = 16))
+        flush(p)
+        answer = readline(p)
+        close(p)
+        isempty(answer) ? "error" : answer
+    catch
+        "error"
+    end
+end
+
 const OPS = Dict(
+    # Parameters normalized when applied, over free `TypeVar`s and `where` (#1370).
+    "gnorm" => gnorm_of,
     # `<:` with ∀ variables on the left (#1385).
     "subopen" => subopen_of,
     # A run of binders' values guessed by `sub_env`, against Julia's static parameters (#1230).

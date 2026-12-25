@@ -2166,6 +2166,72 @@ def gen_subopen_program(c):
     return int.from_bytes(bytes(out), "big")
 
 
+# `gnorm`'s `where Tk` step (111 + k), and its leaves: concrete, abstract, `Any`, now and then `Union{}`.
+WHERE_OF = 112
+GNORM_LEAVES = [INT64, INT8, INTEGER, REAL, ANY, BOOL, SIGNED, UNITRANGE]
+
+
+def gnorm_term(c, scope, fresh, depth, member=False):
+    """A `gnorm` term over the variables in `scope`, as program bytes that push one type. `fresh` is the
+    list of variables made so far: a `where` makes the next (up to 3), and its body mentions it. A
+    union's `member` is never `AbstractVector{…}`: one known difference is left out, Julia's printing
+    of a union's members shown by an alias after the others (`show_unionaliases`, #1590)."""
+    k = c.draw(11) if depth < 3 else c.draw(3)
+    if member and k == 7:
+        k = 6
+    if k < 3 and scope:
+        return bytes([BINDER + scope[c.draw(len(scope) - 1)]])
+    if k < 4 or (k < 3 and not scope):
+        return bytes([GNORM_LEAVES[c.draw(len(GNORM_LEAVES) - 1)] if c.draw(15) else BOTTOM])
+    if k < 6 and len(fresh) < 3:
+        v = len(fresh)
+        fresh.append(v)
+        inner = scope + [v]
+        # The body mentions its variable: as an element beside others, or alone under a constructor.
+        m = c.draw(2)
+        shape = c.draw(4)
+        parts = [bytes([BINDER + v])] + [gnorm_term(c, inner, fresh, depth + 1, shape == 0) for _ in range(m)]
+        if c.draw(1):
+            parts = parts[::-1]
+        if shape == 0 and m:
+            body = b"".join(parts) + bytes([UNION_OF + m + 1])
+        elif shape == 1 and m:
+            body = b"".join(parts) + bytes([VARARG_OF + m])
+        elif shape == 2:
+            body = parts[0] + bytes([TYPE_OF if member else [ABSTRACTVECTOR, TYPE_OF][c.draw(1)]])
+        else:
+            body = b"".join(parts) + bytes([TUPLE_OF + m + 1])
+        return body + bytes([WHERE_OF + v])
+    if k == 6:
+        return gnorm_term(c, scope, fresh, depth + 1) + bytes([TYPE_OF])
+    if k == 7:
+        return gnorm_term(c, scope, fresh, depth + 1) + bytes([ABSTRACTVECTOR])
+    if k == 8:
+        return (gnorm_term(c, scope, fresh, depth + 1, True) + gnorm_term(c, scope, fresh, depth + 1, True)
+                + bytes([UNION_OF + 2]))
+    m = c.draw(2)
+    return b"".join(gnorm_term(c, scope, fresh, depth + 1) for _ in range(m + 1)) + bytes([VARARG_OF + m if k == 11 else TUPLE_OF + m + 1])
+
+
+def gen_gnorm_program(c):
+    """A `gnorm` case (#1370): up to 3 variables `T1`… with bound codes (none, `<:Integer`, `>:Integer`,
+    `Int64<:T<:Int64`, `<:Int64`, `<:Union{}`, `<:` the one before), each made by a `where` around a
+    body that mentions it (`gnorm_term`), and the whole applied, mostly as a tuple's element, so that
+    Julia normalizes it (#1228): `Tuple{p}`, `Tuple{p, leaf}`, `Tuple{Vararg{p}}`, `AbstractVector{p}`,
+    `Union{p, leaf}`, `Type{p}`, or `p` itself."""
+    fresh = []
+    t = c.draw(8)
+    body = gnorm_term(c, [], fresh, 0, t == 6)
+    if not fresh:
+        fresh.append(0)
+        body = body + bytes([BINDER]) + bytes([TUPLE_OF + 2, WHERE_OF])
+    leaf = bytes([GNORM_LEAVES[c.draw(len(GNORM_LEAVES) - 1)]])
+    top = [bytes([TUPLE_OF + 1]), bytes([TUPLE_OF + 1]), bytes([TUPLE_OF + 1]), leaf + bytes([TUPLE_OF + 2]),
+           bytes([VARARG_OF]), bytes([ABSTRACTVECTOR]), leaf + bytes([UNION_OF + 2]), bytes([TYPE_OF]), b""][t]
+    codes = [[0, 0, 1, 2, 3, 4, 4, 5, 6, 6][c.draw(9)] for _ in fresh]
+    return int.from_bytes(bytes([len(fresh)] + codes) + body + top, "big")
+
+
 # Leaves for specificity, most telling first: the numeric tower, `Any`, then the kinds and the rest.
 MS_LEAVES = [INT64, INTEGER, REAL, ANY, SIGNED, FLOAT64, INT8, DATATYPE, UNION_T, TYPEOFBOTTOM, TYPEEQ, UNIONALL,
              BOOL, NOTHING, NUMBER, BOTTOM]
@@ -2389,7 +2455,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -2477,6 +2543,7 @@ CRATES = {
             "layout": ["typeprog"],
             "subenv": ["subenvprog"],
             "subopen": ["subopenprog"],
+            "gnorm": ["gnormprog"],
         },
     },
     "lower": {

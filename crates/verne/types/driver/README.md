@@ -12,7 +12,7 @@ bazel build //crates/verne/types/driver:types_driver_unproved
 printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_unproved
 ```
 
-- **Input:** `normal p`, `idem p`, `sub p`, `ms p`, `dispatch p`, `typeof p`, `flags p`, `layout p`, `subenv p` or `subopen p`, a program as its bytes in hex. Each byte is:
+- **Input:** `normal p`, `idem p`, `sub p`, `ms p`, `dispatch p`, `typeof p`, `flags p`, `layout p`, `subenv p`, `subopen p` or `gnorm p`, a program as its bytes in hex. Each byte is:
   - a leaf, 0 to 15: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`, `Real`, `Integer`, `Signed`,
     `Any`, `Union{}`, `Number`, `DataType`, `Union`, `UnionAll`, `Core.TypeEq`, `Core.TypeofBottom`;
   - 66: `UnitRange{Int64}`;
@@ -38,6 +38,17 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   `Int64<:T<:Int64`), and an open program for its body (as `subenv`'s body). It prints `yes` where
   `gsearch::search_open` shows `a <: b`, `refused` where it gives up, `error` for a program it can't
   read. Julia's side gives `yes` or `no` for `a <: b`.
+- **`gnorm p`** (#1370, #1369): `p` is `n` (1 to 3) free variables `T1`…, each one's bound code (0
+  none, 1 `<:Integer`, 2 `>:Integer`, 3 `Int64<:T<:Int64`, 4 `<:Int64`, 5 `<:Union{}`, 6 `<:` the
+  variable before it), and a program built with Julia's constructors over the open store: leaves (and
+  66), `80 + k` for variable `k`, unions of 2 to 4 (`gunion::union_g`), tuples and `Vararg` tuples
+  (`gsettle::apply_tuple_g`), `Type{top}` (64, `typeof_g`), `AbstractVector{top}` (96,
+  `gsettle::apply_g`) and `top where T{k+1}` (`112 + k`, `gstore::union_all`). Applying a type
+  normalizes its parameters (`gsettle::normalize_g`, Julia's `normalize_unionalls`). It prints the top
+  as Julia does, in hex (`gshow::show_open`); `error` where Julia throws or the program doesn't read;
+  `refused` where a step declines. Julia's type caches give the first spelling of `==` parameters to
+  every later one, so Julia's side runs each case in a fresh process (`gnorm_case.jl`), as the driver
+  starts each from fresh stores.
 - **Output:** for `layout`, the top type's `SIZE ALIGN POINTERS OFFSET,…`, or `none`. For `flags`, the top type's `isconcretetype`, `isdispatchtuple` and `isbitstype` as three
   digits (`1` for true). For `dispatch` (#640), `p`'s first byte is `n` and the rest a program: its top type is a call's, and the `n` below it the signatures of a table, defined in order (entry `k` live from world `k + 1`, the call in world `n + 1`); `runs k`, `none` or `ambiguous` (`dispatch::dispatch`), `bad` where a signature or the call isn't a tuple. For `typeof` (#652), `p` builds a value instead: bytes 0 to 4 push `1`, `1.0`, `true`, `nothing` and `1:3`, 5 to 9 the types `Int64`, `Union{}`, `Union{Bool, Int64}`, `Type{Int64}` and `Tuple{Int64}` (#1004), and `32 + n` makes a tuple of the top `n`; its type as `show_type` prints it, in hex (`typeof_value`). For `ms`, two digits: whether the type below the top is more specific than the top, then the reverse (`more_specific`, #638), `short` for fewer than two types. For `sub`, `true` or `false` for whether the type below the top is `<:` the top
   (`is_subtype`), `short` for fewer than two types. For `idem`, `same` if normalizing the top union's components again gives it back, else `differs`; Julia's side compares by `===`, so the two agree where re-normalizing changes a union (#588). For `normal`, the top type as Julia prints it, in hex; `error` where Julia throws ("Tuple field type
@@ -49,6 +60,6 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   whole input, and the tests check `respond` on cases from the regression file, against what the driver
   wrote for them when the difftest agreed with Julia.
 - **Unproved:** it only parses the programs and writes the answers. What it prints comes from
-  `sub_env` (for `subenv`), `search_open` (for `subopen`), `union_of`, `tuple_of`, `show_type`, `is_subtype_fast` (for `sub`), `more_specific` (for `ms`), `dispatch::dispatch` (for `dispatch`), the flags and `isbits`, each proved to its spec.
+  `sub_env` (for `subenv`), `search_open` (for `subopen`), `apply_g`, `apply_tuple_g`, `union_g` and `show_open` (for `gnorm`), `union_of`, `tuple_of`, `show_type`, `is_subtype_fast` (for `sub`), `more_specific` (for `ms`), `dispatch::dispatch` (for `dispatch`), the flags and `isbits`, each proved to its spec.
 - **Against Julia:** `tools/python/difftest.py types` compares every answer with Julia's. A driver that
   mapped `Real` to `Integer` made 181 of 1,000 cases differ.
