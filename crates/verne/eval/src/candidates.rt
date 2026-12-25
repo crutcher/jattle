@@ -1,0 +1,212 @@
+//! The closest candidates Julia lists for a builtin's `MethodError` (#1682, `specs/Candidates.antt`),
+//! computed from Base's methods as `base_methods`' tables give them. Each function is its spec's.
+
+use base::print::append;
+use base::values::Value;
+use crate::base_methods::{CANDS, ROWS, TEXT, many, row};
+use crate::closest::ranked;
+
+ghost { use Rattle.eval.specs.Candidates as cd };
+ghost { from native.List use length, get_elem?, get_or, take, drop };
+
+/// A value's kind, as the tables number them (`cd.kind`).
+pub fn kind(v: &Value) -> u64
+    ensures { result ≡ cd.kind v.now }
+{
+    match v {
+        Value::Int(_) => 0,
+        Value::Float(_) => 1,
+        Value::Bool(_) => 2,
+        Value::Nothing => 3,
+        Value::Str(_) => 4,
+        Value::Char(_) => 5,
+        Value::Symbol(_) => 6,
+        Value::Tuple(_) => 7,
+        Value::Range(_, _) => 8,
+        Value::Function(_, _) => 9,
+        Value::Type(_, _) => 10,
+        _ => 11,
+    }
+}
+
+/// The kind of argument `i`, 0 past the arguments (`cd.kind_at`).
+pub fn kind_at(vs: &[Value], i: usize) -> u64
+    ensures { result ≡ cd.kind_at vs.now i }
+{
+    if i < vs.len() {
+        kind(&vs[i])
+    } else {
+        0
+    }
+}
+
+/// Whether mask `m` has kind `k`'s bit (`cd.in_mask`).
+pub fn in_mask(m: u64, k: u64) -> bool
+    ensures { result ≡ cd.in_mask m k }
+{
+    if k < 64 {
+        (m >> k) % 2 == 1
+    } else {
+        false
+    }
+}
+
+/// Word `i` of a table, 0 past its end.
+fn word(t: &[u32], i: u64) -> u64
+    ensures { result ≡ get_or t.now i 0 }
+    ensures small { result < 2 ^ 32 }
+{
+    if i < t.len() as u64 {
+        t[i as usize] as u64
+    } else {
+        0
+    }
+}
+
+/// The text at `s` in the pool, `l` bytes of it, appended (`cd.text`).
+fn pool_text(s: u64, l: u64, out: &mut Vec<u8>)
+    requires { s < 2 ^ 32 }
+    requires { l < 2 ^ 32 }
+    ensures { out.new ≡ out.old ++ cd.pool_text s l }
+{
+    let mut k: u64 = 0;
+    // At most `l` bytes, and none past the pool's end, as `take` of `drop` gives them.
+    while (k < l) & (s + k < TEXT.len() as u64) {
+        out.push(TEXT[(s + k) as usize]);
+        k += 1;
+    }
+}
+
+/// The text whose start is candidate `c`'s word `f` (`cd.ctext`).
+fn ctext(c: u64, f: u64, out: &mut Vec<u8>)
+    requires { c < 2 ^ 40 }
+    requires { f ≤ 20 }
+    ensures { out.new ≡ out.old ++ cd.ctext c f }
+{
+    pool_text(word(&CANDS, 22 * c + f), word(&CANDS, 22 * c + f + 1), out);
+}
+
+/// Candidate `c`'s line and score for kinds `k0` and `k1`, with no site (`cd.cands`' element).
+fn scored(c: u64, k0: u64, k1: u64) -> (Vec<u8>, usize, usize)
+    requires { c < 2 ^ 40 }
+    ensures { result ≡ (cd.line c k0 k1, 0, cd.score c k0 k1) }
+{
+    let m0 = in_mask(word(&CANDS, 22 * c + 10), k0);
+    let m1 = if (word(&CANDS, 22 * c + 19) != 0) & m0 {
+        (k1 == k0) & in_mask(word(&CANDS, 22 * c + 18), k1)
+    } else {
+        in_mask(word(&CANDS, 22 * c + 18), k1)
+    };
+    let s0 = if m0 { word(&CANDS, 22 * c + 12) } else { 0 };
+    let b0 = if in_mask(word(&CANDS, 22 * c + 13), k0) { 1 } else { 0 };
+    let s1 = if m1 { word(&CANDS, 22 * c + 20) } else { 0 };
+    let b1 = if in_mask(word(&CANDS, 22 * c + 21), k1) { 1 } else { 0 };
+    let mut out: Vec<u8> = Vec::new();
+    append(&mut out, b"  ");
+    ctext(c, 0, &mut out);
+    ctext(c, if m0 { 6 } else { 8 }, &mut out);
+    ctext(c, if m1 { 14 } else { 16 }, &mut out);
+    ctext(c, 2, &mut out);
+    out.push(10);
+    append(&mut out, b"   @ ");
+    ctext(c, 4, &mut out);
+    out.push(10);
+    (out, 0, (s0 + b0 + (s1 + b1)) as usize)
+}
+
+/// `n` candidates from `c` on, scored (`cd.cands`).
+fn cands(c: u64, n: u64, k0: u64, k1: u64) -> Vec<(Vec<u8>, usize, usize)>
+    requires { c < 2 ^ 32 }
+    requires { n < 2 ^ 32 }
+    ensures { result ≡ cd.cands c n k0 k1 }
+{
+    let mut out: Vec<(Vec<u8>, usize, usize)> = Vec::new();
+    let mut i: u64 = 0;
+    while i < n {
+        out.push(scored(c + i, k0, k1));
+        i += 1;
+    }
+    out
+}
+
+/// Word `f` of the row of function `o` called with `n` arguments (`cd.rword`).
+fn rword(o: u64, n: u64, f: u64) -> u64
+    requires { f ≤ 20 }
+    ensures { result ≡ cd.rword o n f }
+    ensures small { result < 2 ^ 32 }
+{
+    let r = row(o, n);
+    word(&ROWS, 15 * (if r > 0 { r - 1 } else { 0 }) + f)
+}
+
+/// Whether Julia's closest candidates for a `MethodError` of function `o` with `n` arguments of kinds
+/// `k0` and `k1` are the tables' (`cd.listed_kinds`).
+pub fn listed_kinds(o: u64, n: u64, k0: u64, k1: u64) -> bool
+    ensures { result ≡ cd.listed_kinds o n k0 k1 }
+{
+    if row(o, n) == 0 {
+        return false;
+    }
+    if n > 2 {
+        return false;
+    }
+    if (k0 >= 11) | (k1 >= 11) {
+        return false;
+    }
+    let m = if n == 2 { k0 } else { 0 };
+    let b = if n == 2 { k1 } else { k0 };
+    in_mask(rword(o, n, 4 + m), b)
+}
+
+/// Whether every value is of a kind the tables know (`cd.known_all`).
+fn known_all(vs: &[Value]) -> bool
+    ensures { result ≡ cd.known_all vs.now }
+{
+    for v in vs {
+        if kind(v) >= 11 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The count of arguments whose row a call of `n` reads (`cd.row_count`).
+fn row_count(n: u64) -> u64
+    ensures { result ≡ cd.row_count n }
+{
+    if n <= 2 { n } else { 2 }
+}
+
+/// The same, of arguments `vs` (`cd.listed`).
+pub fn listed(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ cd.listed o vs.now }
+{
+    let n = vs.len() as u64;
+    if n <= 2 {
+        return listed_kinds(o, n, kind_at(vs, 0), kind_at(vs, 1));
+    }
+    many(o) & known_all(vs) & listed_kinds(o, 2, kind_at(vs, 0), kind_at(vs, 1))
+}
+
+/// The first three lines of function `o`'s closest candidates for arguments `vs`, appended
+/// (`cd.closest`).
+pub fn closest(o: u64, vs: &[Value], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ cd.closest o vs.now }
+{
+    let n = row_count(vs.len() as u64);
+    let cs = cands(rword(o, n, 2), rword(o, n, 3), kind_at(vs, 0), kind_at(vs, 1));
+    let rs = ranked(4, &cs);
+    let mut j: usize = 0;
+    while (j < 3) & (j < rs.len()) {
+        append(out, &rs[j].0);
+        j += 1;
+    }
+}
+
+/// Whether every argument is a string, and there is one (`cd.strings`).
+pub fn strings(vs: &[Value]) -> bool
+    ensures { result ≡ cd.strings vs.now }
+{
+    let n = vs.len();
+    (n >= 1) & (kind_at(vs, 0) == 4) & ((n < 2) | (kind_at(vs, 1) == 4))
+}

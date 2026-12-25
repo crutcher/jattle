@@ -714,10 +714,10 @@ fn strings_from_string_repr_and_star() -> u8
         expect_that_pure!(log, outcome(b"repr", two(s(b"text/plain"), Value::Int(1))), eq(Outcome::Thrown(base::values::Exception::Unsupported)));
         expect_that_pure!(log, outcome(b"repr", Vec::new()), eq(no_method(b"repr", Vec::new())));
         expect_that_pure!(log, outcome(b"repr", three(Value::Int(1), Value::Int(2), Value::Int(3))), eq(no_method(b"repr", three(Value::Int(1), Value::Int(2), Value::Int(3)))));
-        // `*` of strings and characters alone is their `string`; with a number, refused.
+        // `*` of strings and characters alone is their `string`; with a number, no method (#1682).
         expect_that_pure!(log, outcome(b"*", three(s(b"a"), Value::Char(0x62000000), s(b"c"))), eq(Outcome::Ok(s(b"abc"))));
         expect_that_pure!(log, outcome(b"*", one(Value::Char(0x71000000))), eq(Outcome::Ok(s(b"q"))));
-        expect_that_pure!(log, outcome(b"*", two(s(b"a"), Value::Int(1))), eq(Outcome::Thrown(base::values::Exception::Unsupported)));
+        expect_that_pure!(log, outcome(b"*", two(s(b"a"), Value::Int(1))), eq(no_method(b"*", two(s(b"a"), Value::Int(1)))));
         Ok(())
     }).finish()
 }
@@ -855,8 +855,8 @@ fn strings_in_order_and_isequal() -> u8
         expect_that_pure!(log, outcome(b"isequal", two(s(b"a"), s(b"a"))), eq(yes()));
         expect_that_pure!(log, outcome(b"isequal", two(s(b"a"), Value::Int(1))), eq(no()));
         expect_that_pure!(log, outcome(b"isequal", two(Value::Int(1), Value::Int(1))), eq(Outcome::Thrown(base::values::Exception::Unsupported)));
-        // A string and a character have no `isless`: refused.
-        expect_that_pure!(log, outcome(b"<", two(s(b"a"), Value::Char(0x62000000))), eq(Outcome::Thrown(base::values::Exception::Unsupported)));
+        // A string and a character have no `isless`: its `MethodError` (#1682).
+        expect_that_pure!(log, outcome(b"<", two(s(b"a"), Value::Char(0x62000000))), eq(no_method(b"isless", two(s(b"a"), Value::Char(0x62000000)))));
         Ok(())
     }).finish()
 }
@@ -934,7 +934,8 @@ fn character_arithmetic() -> u8
         expect_that_pure!(log, outcome(b"Char", one(Value::Nothing)), eq(refused()));
         expect_that_pure!(log, outcome(b"Char", Vec::new()), eq(refused()));
         expect_that_pure!(log, outcome(b"Char", two(int(1), int(2))), eq(refused()));
-        // `-(::Integer, ::Char)` has no method, and `Bool(c)` names a `UInt32`: refused.
+        // `-(::Int64, ::Char)` has no method, but Julia's candidates name `LinearAlgebra`'s file at a path in
+        // its installation (#1682); `Bool(c)` names a `UInt32`: refused.
         expect_that_pure!(log, outcome(b"-", two(int(1), ch(0x61000000))), eq(refused()));
         expect_that_pure!(log, outcome(b"Bool", one(ch(0x61000000))), eq(refused()));
         Ok(())
@@ -1011,8 +1012,7 @@ fn builtin_types_without_a_method() -> u8
     {
         let refused = || Outcome::Thrown(Exception::Unsupported);
         let s = |b: &[u8]| base::values::string(b.to_vec());
-        // No argument whose type meets one of the type's methods (#1649): Julia's `MethodError` with Base's
-        // candidates, whatever the number of arguments.
+        // No method in Julia (#1649, #1682): its `MethodError` with Base's candidates.
         expect_that_pure!(log, outcome(b"Int64", one(Value::Nothing)), eq(no_constructor(b"Int64", one(Value::Nothing))));
         expect_that_pure!(log, outcome(b"Float64", one(s(b"a"))), eq(no_constructor(b"Float64", one(s(b"a")))));
         expect_that_pure!(log, outcome(b"Bool", Vec::new()), eq(no_constructor(b"Bool", Vec::new())));
@@ -1020,9 +1020,10 @@ fn builtin_types_without_a_method() -> u8
         // Of one number, the conversion, as before.
         expect_that_pure!(log, outcome(b"Int64", one(Value::Float(2.0))), eq(Outcome::Ok(Value::Int(2))));
         expect_that_pure!(log, outcome(b"Bool", one(Value::Int(1))), eq(Outcome::Ok(Value::Bool(true))));
-        // A number among several arguments, a character to `Bool`, or an instance: refused.
-        expect_that_pure!(log, outcome(b"Int64", two(Value::Int(1), Value::Int(2))), eq(refused()));
-        expect_that_pure!(log, outcome(b"Float64", two(Value::Nothing, Value::Bool(true))), eq(refused()));
+        // Several arguments, numbers among them: no method either, with Base's candidates scored (#1682).
+        expect_that_pure!(log, outcome(b"Int64", two(Value::Int(1), Value::Int(2))), eq(no_constructor(b"Int64", two(Value::Int(1), Value::Int(2)))));
+        expect_that_pure!(log, outcome(b"Float64", two(Value::Nothing, Value::Bool(true))), eq(no_constructor(b"Float64", two(Value::Nothing, Value::Bool(true)))));
+        // A character to `Bool`, or an instance: refused.
         expect_that_pure!(log, outcome(b"Bool", one(Value::Char(0x61000000))), eq(refused()));
         expect_that_pure!(log, outcome(b"Int64", one(inst(200, b"P", Vec::new()))), eq(refused()));
         Ok(())
@@ -1031,32 +1032,111 @@ fn builtin_types_without_a_method() -> u8
 
 #[test]
 #[partial]
-fn foreign_text_calls_have_no_method() -> u8
+fn text_calls_without_a_method() -> u8
     always io { ⊤ }
 {
     Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
     {
         let s = |b: &[u8]| base::values::string(b.to_vec());
         let c = || Value::Char(0x61000000);
-        // Arguments foreign to the operation (#1675): no method, its arguments as Julia names them, the
-        // comparisons' as `isless`'s.
+        // No method in Julia, and `candidates` lists Base's candidates (#1675, #1682): its arguments as Julia
+        // names them, the comparisons' as `isless`'s.
         expect_that_pure!(log, outcome(b"-", two(s(b"a"), s(b"b"))), eq(no_method(b"-", two(s(b"a"), s(b"b")))));
         expect_that_pure!(log, outcome(b"-", one(s(b"a"))), eq(no_method(b"-", one(s(b"a")))));
         expect_that_pure!(log, outcome(b"+", two(s(b"a"), Value::Nothing)), eq(no_method(b"+", two(s(b"a"), Value::Nothing))));
         expect_that_pure!(log, outcome(b"/", two(c(), c())), eq(no_method(b"/", two(c(), c()))));
         expect_that_pure!(log, outcome(b"%", two(s(b"a"), Value::Nothing)), eq(no_method(b"rem", two(s(b"a"), Value::Nothing))));
         expect_that_pure!(log, outcome(b"<<", two(c(), s(b"b"))), eq(no_method(b"<<", two(c(), s(b"b")))));
-        // Not foreign, so Julia's candidates depend on Base's methods (#1682): refused. A character meets
-        // `+`'s `AbstractChar` methods, a string `*`'s and `isless`'s, an `Int64` most.
+        expect_that_pure!(log, outcome(b"+", two(c(), c())), eq(no_method(b"+", two(c(), c()))));
+        expect_that_pure!(log, outcome(b"*", two(s(b"a"), Value::Int(1))), eq(no_method(b"*", two(s(b"a"), Value::Int(1)))));
+        expect_that_pure!(log, outcome(b"<", two(s(b"a"), c())), eq(no_method(b"isless", two(s(b"a"), c()))));
+        expect_that_pure!(log, outcome(b">", two(s(b"a"), Value::Nothing)), eq(no_method(b"isless", two(Value::Nothing, s(b"a")))));
+        expect_that_pure!(log, outcome(b"-", two(s(b"a"), Value::Int(1))), eq(no_method(b"-", two(s(b"a"), Value::Int(1)))));
+        // More than two, where every method takes at most two: the first two's list (`many`).
+        expect_that_pure!(log, outcome(b"-", three(s(b"a"), s(b"b"), s(b"c"))), eq(no_method(b"-", three(s(b"a"), s(b"b"), s(b"c")))));
+        expect_that_pure!(log, outcome(b"<<", three(c(), s(b"b"), Value::Int(1))), eq(no_method(b"<<", three(c(), s(b"b"), Value::Int(1)))));
+        // `÷` of strings: Julia's error is the three-argument `div` with a `RoundingMode` (#420); `+` of three
+        // strings folds, and has a method of more than two; `!` of a string waits on `lower`'s proofs (#1735);
+        // and Julia's candidates for `1 - 'a'` name `LinearAlgebra`'s file at a path in its installation: refused.
         let refused = || Outcome::Thrown(base::values::Exception::Unsupported);
-        expect_that_pure!(log, outcome(b"+", two(c(), c())), eq(refused()));
-        expect_that_pure!(log, outcome(b"*", two(s(b"a"), Value::Int(1))), eq(refused()));
-        expect_that_pure!(log, outcome(b"<", two(s(b"a"), Value::Nothing)), eq(refused()));
-        expect_that_pure!(log, outcome(b"-", two(s(b"a"), Value::Int(1))), eq(refused()));
-        // `÷` of strings: Julia's error is the three-argument `div` with a `RoundingMode` (#420); three strings
-        // fold: refused.
         expect_that_pure!(log, outcome(b"\xc3\xb7", two(s(b"a"), s(b"b"))), eq(refused()));
-        expect_that_pure!(log, outcome(b"-", three(s(b"a"), s(b"b"), s(b"c"))), eq(refused()));
+        expect_that_pure!(log, outcome(b"+", three(s(b"a"), s(b"b"), s(b"c"))), eq(refused()));
+        expect_that_pure!(log, outcome(b"!", one(s(b"a"))), eq(refused()));
+        expect_that_pure!(log, outcome(b"-", two(Value::Int(1), c())), eq(refused()));
+        Ok(())
+    }).finish()
+}
+
+/// A value of each kind `candidates` knows, but functions and types.
+fn kind_samples() -> Vec<Value> {
+    let mut v = Vec::new();
+    v.push(Value::Int(1));
+    v.push(Value::Float(1.5));
+    v.push(Value::Bool(true));
+    v.push(Value::Nothing);
+    v.push(base::values::string(b"a".to_vec()));
+    v.push(Value::Char(0x61000000));
+    v.push(Value::Symbol(Box::new(b"s".to_vec())));
+    v.push(tuple(one(Value::Int(1))));
+    v.push(Value::Range(1, 2));
+    v
+}
+
+/// Every call of `name` with one or two of `kind_samples`, a string or a character among them, whose
+/// `MethodError` `candidates` lists: Julia's function is `reported` (by its code `code`), the two arguments
+/// swapped when `swap`, and of one argument too when `unary` (`<(x)` is a function). Each throws that
+/// `MethodError`, but for the calls `kind_refusing` refuses first (#2057): `+`, `-`, `*`, `/` and `mod` with a
+/// range, and `rem` and `mod` of a type.
+fn listed_calls_throw(log: &mut Log, name: &[u8], reported: &[u8], code: u64, swap: bool, unary: bool)
+{
+    let ks = kind_samples();
+    let texts = |v: &Value| match v { Value::Str(_) => true, Value::Char(_) => true, _ => false };
+    let range = |v: &Value| match v { Value::Range(_, _) => true, _ => false };
+    let typ = |v: &Value| match v { Value::Type(_, _) => true, _ => false };
+    let refused = |a: &Value, b: &Value| ((code == 1) | (code == 2) | (code == 3) | (code == 6) | (code == 27)) & (range(a) | range(b))
+        | ((code == 5) | (code == 6)) & typ(b);
+    for a in &ks {
+        if unary && texts(a) && crate::candidates::listed(code, &one(a.clone())) {
+            expect_that_pure!(log, outcome(name, one(a.clone())), eq(no_method(reported, one(a.clone()))));
+        }
+        for b in &ks {
+            let julia = if swap { two(b.clone(), a.clone()) } else { two(a.clone(), b.clone()) };
+            if (texts(a) | texts(b)) && !refused(a, b) && crate::candidates::listed(code, &julia) {
+                expect_that_pure!(log, outcome(name, two(a.clone(), b.clone())), eq(no_method(reported, julia)));
+            }
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn listed_text_calls_throw_their_method_error() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+    {
+        listed_calls_throw(log, b"+", b"+", 1, false, true);
+        listed_calls_throw(log, b"-", b"-", 2, false, true);
+        listed_calls_throw(log, b"*", b"*", 3, false, true);
+        listed_calls_throw(log, b"div", b"div", 4, false, true);
+        listed_calls_throw(log, b"%", b"rem", 5, false, true);
+        listed_calls_throw(log, b"mod", b"mod", 6, false, true);
+        listed_calls_throw(log, b"fld", b"fld", 7, false, true);
+        listed_calls_throw(log, b"cld", b"cld", 8, false, true);
+        listed_calls_throw(log, b"&", b"&", 9, false, true);
+        listed_calls_throw(log, b"|", b"|", 10, false, true);
+        listed_calls_throw(log, b"xor", b"xor", 11, false, true);
+        listed_calls_throw(log, b"<<", b"<<", 12, false, true);
+        listed_calls_throw(log, b">>", b">>", 13, false, true);
+        listed_calls_throw(log, b">>>", b">>>", 14, false, true);
+        listed_calls_throw(log, b"~", b"~", 24, false, true);
+        listed_calls_throw(log, b"/", b"/", 27, false, true);
+        listed_calls_throw(log, b"^", b"^", 49, false, true);
+        listed_calls_throw(log, b"isless", b"isless", 56, false, true);
+        listed_calls_throw(log, b"<", b"isless", 56, false, false);
+        listed_calls_throw(log, b"<=", b"isless", 56, false, false);
+        listed_calls_throw(log, b">", b"isless", 56, true, false);
+        listed_calls_throw(log, b">=", b"isless", 56, true, false);
         Ok(())
     }).finish()
 }

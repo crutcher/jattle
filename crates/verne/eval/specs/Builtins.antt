@@ -32,7 +32,7 @@ use Rattle.base.specs.Print as p
 from Rattle.syntax.specs.Validate use repr_invalid, repr_char
 use Rattle.eval.specs.Text as tx
 use Rattle.eval.specs.Chars as ch
-use Rattle.eval.specs.BaseMethods as bm
+use Rattle.eval.specs.Candidates as cd
 from Rattle.lexer.specs.Widths use char_count, text_width
 from Rattle.facts.specs.Lemmas.State use map_step
 -- The table and what is read off it, generated from `builtins.tsv` (#1766).
@@ -505,24 +505,6 @@ convert o name v = elim (as_int v) [
 
 -- ---- A builtin type's constructor (#1649)
 
--- Whether a value's type meets no parameter of any of Base's methods of `Float64`, `Int64` and `Bool`, at
--- any position (each method's signature intersected with each kind of value Verne has, probed in Julia
--- 1.14.0-rc1): all but the numbers, the characters, and instances, whose type may be under `Number` (then
--- `(::Type{T})(x::T) where T<:Number` meets it), which a builtin's call doesn't see.
-abbrev pub foreign : Value → Bool
-foreign (int w) = false
-foreign (float x) = false
-foreign (bool b) = false
-foreign (chr c) = false
-foreign (instance d n t) = false
-foreign (ref d c n) = false
-foreign (fixed k w) = false
-foreign other = true
-
-abbrev pub all_foreign : List Value → Bool
-all_foreign [] = true
-all_foreign (v ∷ vs) = foreign v && all_foreign vs
-
 -- `Float64(x)`, `Int64(x)` or `Bool(x)` (28 to 30) of an integer of another width (#1645): as of the `Int64`
 -- that holds it; `Int64(x)` of one out of range is `InexactError: convert(Int64, x)` from a `UInt64`, and
 -- `trunc(Int64, x)` from a 128-bit one; `Float64(x)` of one is not supported yet.
@@ -545,14 +527,12 @@ convert_one o name (bool b ∷ []) = convert o name (bool b)
 convert_one o name (fixed k w ∷ []) = fixed_convert o name (fixed k w)
 convert_one o name other = thrown unsupported
 
--- A call of `Float64` (28), `Int64` (29) or `Bool` (30), by its name. When no argument's type meets a
--- parameter of the type's methods (`Int64(nothing)`, `Bool()`, `Float64("a", :b)`), every method's score
--- among Julia's closest candidates is the same, so they are listed in the method table's order, the same
--- first three for every such call: `construct_error`, whose text names them. Of one number, `convert`.
--- Any other call is refused: the candidates then depend on which arguments meet which methods; `Bool(c)`
--- of a character names a `UInt32`; and an instance's type may be under `Number`.
+-- A call of `Float64` (28), `Int64` (29) or `Bool` (30), by its name. When Julia has no method for it and
+-- `Candidates` has its closest candidates (`Int64(nothing)`, `Bool()`, `Float64("a", :b)`, #1682), that
+-- `MethodError` (`construct_error`). Of one number, `convert`. Any other call is refused: `Bool(c)` of a
+-- character names a `UInt32`, and an instance's type may be under `Number`.
 abbrev pub conversion : ℕ → List ℕ → List Value → Outcome
-conversion o name vs = cond (all_foreign vs) (thrown (construct_error name vs)) (convert_one o name vs)
+conversion o name vs = cond (cd.listed o vs) (thrown (construct_error name vs)) (convert_one o name vs)
 
 -- An operation on one integer of another width (#1645): `+`, `*`, `&`, `|` and `⊻` give it back, `-` and `~`
 -- are `neg_int` and `not_int` at its width, and the conversions `fixed_convert`'s.
@@ -1447,10 +1427,40 @@ text_call o (str b ∷ []) = cond (eqb o 77) (ok (str (tx.rev_upto b (length b))
 text_call o (chr c ∷ []) = cond (eqb o 32) (ok (int 1)) (cond (eqb o 28 || eqb o 29) (char_number o c) (ok (int (length (p.char_bytes c)))))
 text_call o other = thrown unsupported
 
+-- The functions a call of which `Candidates` may list, a bit each: those with a row (`tabled_mask`), and
+-- the comparisons, which report `isless`; but `!` (23) and the constructors (28 to 30). Bits 1 to 14, 17
+-- to 20, 24, 27, 49 and 56 (`call_mask-bits` checks it against the tables).
+abbrev pub call_mask : ℕ
+call_mask = 72620544144343038
+
+-- The rest of `text_no_method`, past its mask and its text: whether Julia's report of the call lists the
+-- candidates `Candidates` has (`<`, `<=`, `>` and `>=` report `isless`, their arguments swapped for `>`).
+unfoldable pub listed_rest : ℕ → List Value → Bool
+listed_rest o vs = cond (leb 17 o && leb o 20)
+    (eqb (length vs) 2 && cond (leb o 18) (cd.listed_kinds 56 2 (cd.kind_at vs 0) (cd.kind_at vs 1)) (cd.listed_kinds 56 2 (cd.kind_at vs 1) (cd.kind_at vs 0)))
+    (cd.listed o vs)
+
+-- Whether any of the values is a string or a character, not inside another value (#744).
+abbrev pub texts_in : List Value → Bool
+texts_in [] = false
+texts_in (v ∷ vs) = is_text v || texts_in vs
+
+-- A call of a string or a character that has no method in Julia, whose report lists Base's candidates as
+-- `Candidates` has them (#1682): its `MethodError`, before any operation's own answer. The function is the
+-- one Julia reports (`reported`: `<` reports `isless`) and its arguments are listed. Not `!` (23), which
+-- `lower`'s `for` calls on a value its proofs don't know (#1735); nor a type's constructor (28 to 30), whose
+-- `MethodError` is `conversion`'s.
+-- It is one bit of `call_mask`, whether a value is text, then the opaque `listed_rest`, in that order: a
+-- call of a function outside the mask (`tuple`, `iterate`), or of numbers alone, computes to `false`, and
+-- one that no proof knows is a few atoms, not a case for each function and kind (`lower`'s proofs, #1735).
+abbrev pub text_no_method : ℕ → List Value → Bool
+text_no_method o vs = cd.in_mask call_mask o && (texts_in vs && listed_rest o vs)
+
 -- A call of a builtin: its outcome.
 unfoldable pub call : List ℕ → List Value → Outcome
 call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 25 || eqb (op_of name) 26) (ok nothing)
+  (cond (text_no_method (op_of name) vs) (thrown (method_error name []))
   (cond (eqb (op_of name) 50) (string_of vs)
   (cond (eqb (op_of name) 51) (repr_of name vs)
   (cond (concat_call (op_of name) vs) (ok (str (print_all vs)))
@@ -1471,17 +1481,12 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 40) (index_end false name vs)
   (cond (eqb (op_of name) 41) (index_end true name vs)
   (cond (leb 100 (op_of name)) (intrinsic_named name (op_of name) vs)
-  (apply (op_of name) name vs))))))))))))))))))))))
+  (apply (op_of name) name vs)))))))))))))))))))))))
 
 -- A call's outcome, a `MethodError` naming the arguments (#367): what eval_ir and the tree evaluator call.
 -- `print` or `println` of a mutable instance (#740): not supported until printing reads the heap.
 abbrev pub print_refusing : List ℕ → List Value → Bool
 print_refusing name vs = (eqb (op_of name) 25 || eqb (op_of name) 26) && refs_in vs
-
--- Whether any of the values is a string or a character, not inside another value (#744).
-abbrev pub texts_in : List Value → Bool
-texts_in [] = false
-texts_in (v ∷ vs) = is_text v || texts_in vs
 
 -- Whether operation `k` reads a string or a character as Julia does (#744): `==` and `!=` (by its bytes,
 -- `identical`, as Julia's methods for them compare), `===`, `!==`, `print`, `println`, `tuple`, `string`
@@ -1494,11 +1499,11 @@ text_op k = eqb k 15 || eqb k 16 || eqb k 21 || eqb k 22 || eqb k 25 || eqb k 26
 
 -- A call of another operation on a string or a character (#744): not supported yet, where Julia has
 -- methods (`'a' + 1`, `"a" * "b"`, `length`, indexing) that the operations here would answer wrongly. A call
--- whose arguments are all foreign to the operation (`"a" - "b"`, `'a' / nothing`, #1675) runs: it has no
--- method, and its report lists Base's candidates (`BaseMethods.foreign_call`).
+-- that has no method in Julia, and whose candidates `Candidates` lists (`"a" - "b"`, `"a" < 'b'`, #1675,
+-- #1682), runs to its `MethodError`.
 abbrev pub text_refusing : List ℕ → List Value → Bool
-text_refusing name vs = not (text_op (op_of name) || concat_call (op_of name) vs || text_shape (op_of name) vs || bm.foreign_call (op_of name) vs)
-  && texts_in vs
+text_refusing name vs = not (text_op (op_of name) || concat_call (op_of name) vs || text_shape (op_of name) vs
+  || text_no_method (op_of name) vs) && texts_in vs
 
 -- Whether a value is of a kind Base's methods for a number don't take (#2057): a function, a type, a
 -- struct's instance (mutable or not) or a symbol. A number is its own one element (`5[1]`, `first(5)`,
