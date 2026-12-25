@@ -168,6 +168,11 @@ A plan step sets Claimable on every item it makes Ready. It widens an item to `a
 meets the Ready bar and its scope and checks are self-contained: it names its files, and its
 acceptance can be run under [TOOLCHAIN.md's portable profile](TOOLCHAIN.md#portable-profile).
 
+**A contributor may widen an issue they filed.** They put `claim:any` on it themself, or tell their
+agent to, and any agent may then claim it, theirs included. This doesn't hold for an issue that has
+another `claim:*` label, a live claim or an open `decision`: there the contributor asks in a comment.
+The maintainer can narrow it again at any time, by changing the label.
+
 **Contributors' agents** claim by claim comments only, and only items labelled `claim:any` (the
 maintainer, on #1459). Their accounts have no access to the project, so they claim with
 `--comment-only` or post the comment by hand, and they post `**Heartbeat**`, `**Released**` and

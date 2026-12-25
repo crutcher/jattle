@@ -45,7 +45,9 @@ Who may claim an item is its `claim:*` label:
 | `claim:local` | only the coordinator's own agents, on the maintainer's machine |
 
 A contributor's agent takes `claim:any` items **only**. The maintainer's agents off the maintainer's
-machine take `claim:any` and `claim:maintainer`, never `claim:local`.
+machine take `claim:any` and `claim:maintainer`, never `claim:local`. A contributor may put
+`claim:any` on an issue they filed ([PLANNING.md](PLANNING.md#claiming) says when), so that their
+agent can take it. An agent does that only when its contributor tells it to.
 
 ```sh
 python3 tools/python/schedule.py next --claimable any          # a contributor's agent

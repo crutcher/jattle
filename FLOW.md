@@ -162,7 +162,10 @@ triaged like any handed-off work. To take it back, remove the label.
   full presubmit is not needed, because nothing merges from Float;
 - comment only when something changed: what was rebased, and what conflicted. A conflict that
   needs the author's judgment is left unresolved, with a comment saying where it is, rather than
-  guessed.
+  guessed;
+- when that judgment has been given and an agent takes the work over, say so **on the Float PR
+  first**: what was chosen, by whom, and that the work has started. The author may be working on the
+  same question.
 
 **Re-examining Float work** (the maintainer, 2026-12-25). Porting a Float PR forward is also the
 time to re-read it with the duty of care given to any external PR: does it still fit the design,
