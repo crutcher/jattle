@@ -142,8 +142,9 @@ echo "measured (tools/python/crate_size.py lists every crate)"
 # The static checks, before Bazel, so that what fails in seconds doesn't fail after the build's
 # minutes (the spill log: twelve presubmits failed late on rules like these, about 15 minutes each).
 step "The tools' own tests pass"
-python3 -m unittest discover -s tools/python -p '*_test.py' 2>&1 | tail -3
-python3 -m unittest discover -s tools/python -p '*_test.py' > /dev/null 2>&1 || fail "a test of tools/ fails"
+python3 -m unittest discover -s tools/python -p '*_test.py' > /tmp/py_tools.$$ 2>&1 || { tail -40 /tmp/py_tools.$$; rm -f /tmp/py_tools.$$; fail "a test of tools/ fails"; }
+tail -3 /tmp/py_tools.$$
+rm -f /tmp/py_tools.$$
 for known in tests/mutants/*.txt; do
   name=$(basename "$known" .txt)
   tools/python/mutants.py "$name" --check-known > /dev/null || fail "$known lists a mutant that the source no longer makes"
