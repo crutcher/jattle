@@ -1,0 +1,262 @@
+-- isqrt(x) is the integer square root of x, and throws for a negative x
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌, log2
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-le_self, pow-add, mul-div_left, mul-le-mul_right
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow, mul-two-pow-lt-two-pow
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from base.Image use image, isqrt_fn
+from base.Kernel use Vals, back, bool, done, int, nothing, obj, raised, flt, tup, sym, str, more, empty
+from base.Statements use i64, W, Isqrt_right
+from base.Fast use fast
+from base.Logic use go, here, via, value_of, throw_of
+from base.Run use calling, Returns, Throws
+from base.Words use add, ashr, below_zero, mag, mul, quot, quot_leaves, differ, band, same_word, sle, slt, sub, word, unit, digits, nearest, root, from_whole, fsqrt, ftrunc
+from base.Gcd use ashr_small, slt_small
+from base.IsqrtNum use Root, Sq, Close, M, digits_pos, root_spec, near_zero, near_low, bounds, whole, newton, small_r
+
+-- ---- the words
+quot_small : (x s : ℕ) → x < 2 ^ 63 → s < 2 ^ 63 → quot 64 x s ≡ x / s
+unfolding quot word mag below_zero differ
+quot_small x s hx hs =
+  let a : leb 9223372036854775808 x ≡ false = grind (hx) in
+  let b : leb 9223372036854775808 s ≡ false = grind (hs) in
+  let l = div-le_self x s in
+  rw (a, b) (omega (l, hx))
+
+no_leave : (x s : ℕ) → x < 2 ^ 63 → quot_leaves 64 x s ≡ false
+unfolding quot_leaves
+no_leave x s hx =
+  let e : eqb x 9223372036854775808 ≡ false = grind (hx) in
+  rw (e) refl
+
+word_small : (s : ℕ) → s < 2 ^ 63 → word 64 false s ≡ s
+unfolding word
+word_small s hs = omega
+
+add_small : (a b : ℕ) → a + b < 2 ^ 63 → add 64 a b ≡ a + b
+unfolding add
+add_small a b h = omega
+
+mul_small : (a b : ℕ) → a * b < 2 ^ 63 → mul 64 a b ≡ a * b
+unfolding mul
+mul_small a b h = omega
+
+sub_one : (t : ℕ) → 0 < t → t < 2 ^ 63 → sub 64 t 1 ≡ t - 1
+unfolding sub
+sub_one t p h = omega
+
+one_pos : sle 64 0 1 ≡ true
+unfolding sle
+one_pos = refl
+
+-- ---- the double's part
+from_zero : from_whole 0 ≡ 0
+unfolding from_whole
+from_zero = rw (near_zero) refl
+
+from_is : (x : ℕ) → from_whole x ≡ nearest (x * unit * 2)
+unfolding from_whole
+from_is x = refl
+
+trunc_is : (u : ℕ) → ftrunc u ≡ u / unit * unit
+unfolding ftrunc
+trunc_is u = refl
+
+unit_pow : (p : ℕ) × (unit ≡ 2 ^ p) × (60 ≤ p) × (p < 1100)
+unfolding unit
+unit_pow = (1074, refl, omega, omega)
+
+four_pow : (k : ℕ) → 4 ^ k ≡ 2 ^ (2 * k)
+four_pow zero = refl
+four_pow (suc k) =
+  let e : 2 * suc k ≡ 2 + 2 * k = omega in
+  let a : 4 ^ suc k ≡ 4 * 4 ^ k = omega in
+  let b : 2 ^ (2 + 2 * k) ≡ 4 * 2 ^ (2 * k) = pow-add 2 2 (2 * k) in
+  let c : 2 ^ (2 * suc k) ≡ 4 * 2 ^ (2 * k) = ap (λ v. 2 ^ v) e ∙ b in
+  omega (a, c, four_pow k)
+
+fuel : (n : ℕ) → n < 4 ^ suc (digits n / 2)
+fuel n = go (eqb n 0) refl
+  where
+    go : (c : Bool) → eqb n 0 ≡ c → n < 4 ^ suc (digits n / 2)
+    go true e =
+      let z : n ≡ 0 = grind (e) in
+      let p = two-pow-le-two-pow 0 (2 * suc (digits n / 2)) omega in
+      omega (z, p, four_pow (suc (digits n / 2)))
+    go false e =
+      let pos : 0 < n = grind (e) in
+      let d = digits_pos n pos in
+      let le : suc (log2 n) ≤ 2 * suc (digits n / 2) = omega (d) in
+      let p = two-pow-le-two-pow (suc (log2 n)) (2 * suc (digits n / 2)) le in
+      omega (p, lt-log2_self n, four_pow (suc (digits n / 2)))
+
+sqrt_is : (F : ℕ) → (R : ℕ) → R ≡ root (suc (digits (F * unit * 4) / 2)) (F * unit * 4)
+  → fsqrt F ≡ nearest (cond (eqb (R * R) (F * unit * 4)) R (R - R % 2 + 1))
+unfolding fsqrt
+sqrt_is F R e = rw (← e) refl
+
+sqrt_form : (F : ℕ) → (R : ℕ) × (R' : ℕ) × Sq R (F * unit * 4) × ((R' ≡ R) ⊎ (R' ≡ R - R % 2 + 1)) × (fsqrt F ≡ nearest R')
+sqrt_form F =
+  let N = F * unit * 4 in
+  let R = root (suc (digits N / 2)) N in
+  let sq = root_spec (suc (digits N / 2)) N (fuel N) in
+  let R' = cond (eqb (R * R) N) R (R - R % 2 + 1) in
+  (R, R', sq, pick R (eqb (R * R) N), sqrt_is F R refl)
+  where
+    pick : (R : ℕ) (c : Bool) → (cond c R (R - R % 2 + 1) ≡ R) ⊎ (cond c R (R - R % 2 + 1) ≡ R - R % 2 + 1)
+    pick R true = inl refl
+    pick R false = inr refl
+
+-- s is what comes out of the double's root
+pub the_root : (x r : ℕ) → 0 < x → x < 2 ^ 63 → Sq r x → r < 3037000500
+  → (s : ℕ) × (ftrunc (fsqrt (from_whole x)) ≡ s * unit) × Root x r s
+the_root x r px hx sq hr =
+  let (p, up, p60, p1100) = unit_pow in
+  let F = from_whole x in
+  let (R, R', rs, st, gf) = sqrt_form F in
+  let c : Close unit x (nearest R') = bounds p x F R R' unit up p60 px (from_is x) rs st in
+  let pu : 0 < unit = omega (up, two-pow-le-two-pow 0 p omega) in
+  let G = fsqrt F in
+  let c' : Close unit x G = rw (gf) c in
+  let s = G / unit in
+  (s, trunc_is G, whole x unit G r pu px hx sq c' omega)
+
+-- ---- the machine
+pub at_zero : fast 9 (calling [ isqrt_fn, i64 0 ] []) ≡ done (i64 0)
+unfolding same_word band
+at_zero = refl
+
+abbrev held : ℕ → Vals
+held x = more (flt true (from_whole (18446744073709551616 - x))) (more (obj 33 (more (tup (more (sym 14) (more (str 8) (more (sym 14) (more (str 9) empty))))) (more (bool false) (more nothing empty)))) empty)
+
+throws_neg : (x : ℕ) → eqb x 0 ≡ false → leb 9223372036854775808 x ≡ true → ltb 0 (from_whole (18446744073709551616 - x) + 0) ≡ true
+  → Throws [ isqrt_fn, i64 x ] 18
+unfolding same_word band below_zero mag
+throws_neg x e n l = throw_of [ isqrt_fn, i64 x ] 18 (held x) (via 112 (raised (obj 18 (held x))) (rw (e, n, from_zero, l) refl) here)
+
+run_up : (x s t : ℕ) → eqb x 0 ≡ false → leb 9223372036854775808 x ≡ false → ltb (from_whole x) 0 ≡ false
+  → ftrunc (fsqrt (from_whole x)) ≡ s * unit
+  → ltb (s * unit) (2 ^ 1137) ≡ true → ftrunc (s * unit) ≡ s * unit → leb (s * unit) (s * unit) ≡ true → s * unit - s * unit ≡ 0
+  → leb 9223372036854775808 (s * unit / unit) ≡ false → word 64 false (s * unit / unit) ≡ s
+  → eqb s 0 ≡ false → quot_leaves 64 x s ≡ false → quot 64 x s ≡ x / s
+  → add 64 s (x / s) ≡ s + x / s → ashr 64 (s + x / s) 1 ≡ t → sle 64 0 1 ≡ true
+  → (c : Bool) → slt 64 x (mul 64 t t) ≡ c
+  → fast (cond c 565 560) (calling [ isqrt_fn, i64 x ] []) ≡ done (int 0 (cond c (sub 64 t 1) t))
+unfolding same_word band below_zero mag
+run_up x s t e n l h1 h2 h3 h4 h5 h6 h7 e0 nl qs ad sh op true last = rw (e, n, from_zero, l, h1, h2, h3, h4, h5, near_zero, from_zero, h6, h7, e0, nl, qs, ad, op, sh, last) refl
+run_up x s t e n l h1 h2 h3 h4 h5 h6 h7 e0 nl qs ad sh op false last = rw (e, n, from_zero, l, h1, h2, h3, h4, h5, near_zero, from_zero, h6, h7, e0, nl, qs, ad, op, sh, last) refl
+
+-- ---- together
+below : (s : ℕ) → s < 2 ^ 32 → ltb (s * unit) (2 ^ 1137) ≡ true
+below s h =
+  let (p, up, p60, p1100) = unit_pow in
+  let a = mul-two-pow-lt-two-pow 32 p 1137 s h (omega (p1100)) in
+  let b : s * unit < 2 ^ 1137 = rw (up) a in
+  grind (b)
+
+lt_zero : (n : ℕ) → ltb n 0 ≡ false
+lt_zero n = grind
+
+pick : (x r t : ℕ) → r * r ≤ x → x < suc r * suc r → r < 3037000500 → (c : Bool) → ltb x (t * t) ≡ c → r ≤ t → t ≤ r + 1 → t * t < 2 ^ 63 → (d : Bool) → leb t r ≡ d → cond c (sub 64 t 1) t ≡ r
+pick x r t lower upper hr true e lo hi small2 true f =
+  let a : t ≡ r = grind (f, lo) in
+  let b = ap (λ v. v * v) a in
+  let g : x < t * t = grind (e) in
+  absurd (omega (g, b, lower))
+pick x r t lower upper hr true e lo hi small2 false f =
+  let a : t ≡ r + 1 = grind (f, hi) in
+  let small : t < 2 ^ 63 = omega (a, hr) in
+  sub_one t (omega (a)) small ∙ omega (a)
+pick x r t lower upper hr false e lo hi small2 true f = grind (f, lo)
+pick x r t lower upper hr false e lo hi small2 false f =
+  let a : t ≡ r + 1 = grind (f, hi) in
+  let b = ap (λ v. v * v) a in
+  let g : t * t ≤ x = grind (e) in
+  let h : suc r * suc r ≡ (r + 1) * (r + 1) = omega in
+  absurd (omega (g, b, h, upper))
+
+flip_ : {a b c : Bool} → a ≡ b → a ≡ c → b ≡ c
+flip_ p q = rw (← p) q
+
+positive : (x : ℕ) → 0 < x → x < 2 ^ 63 → (r : ℕ) → Sq r x → Returns [ isqrt_fn, i64 x ] (i64 r)
+positive x px hx r sq =
+  let hr : r < 3037000500 = small_r x r hx sq.0 in
+  let (s, trc, rt) = the_root x r px hx sq hr in
+  let t = (s + x / s) / 2 in
+  let nw = newton x r s hx px sq hr rt in
+  let (lo, hi, over, sum) = nw in
+  let sm : t * t < 2 ^ 63 = square t lo hi over (leb t r) refl in
+  let c = slt 64 x (mul 64 t t) in
+  let res = choose t c refl lo hi sm in
+  value_of [ isqrt_fn, i64 x ] (i64 r) (via (cond c 565 560) (done (i64 r)) (run s t refl c refl hr rt trc sum lo hi over ∙ ap (λ v. done (int 0 v)) res) here)
+  where
+    square : (t : ℕ) → r ≤ t → t ≤ r + 1 → (t ≡ r + 1 → (r + 1) * (r + 1) < 2 ^ 63) → (d : Bool) → leb t r ≡ d → t * t < 2 ^ 63
+    square t lo hi over true e =
+      let a : t ≡ r = grind (e, lo) in
+      let b = ap (λ v. v * v) a in
+      omega (b, sq.0, hx)
+    square t lo hi over false e =
+      let a : t ≡ r + 1 = grind (e, hi) in
+      let b = ap (λ v. v * v) a in
+      omega (b, over a)
+    choose : (t : ℕ) (c : Bool) → slt 64 x (mul 64 t t) ≡ c → r ≤ t → t ≤ r + 1 → t * t < 2 ^ 63 → cond c (sub 64 t 1) t ≡ r
+    choose t c e lo hi small2 =
+      let m = mul_small t t small2 in
+      let l : ltb x (t * t) ≡ c = flip_ (slt_small x (t * t) hx small2) (flip_ (ap (λ v. slt 64 x v) m) e) in
+      pick x r t sq.0 sq.1 (small_r x r hx sq.0) c l lo hi small2 (leb t r) refl
+    run : (s t : ℕ) → t ≡ (s + x / s) / 2 → (c : Bool) → slt 64 x (mul 64 t t) ≡ c → r < 3037000500 → Root x r s → ftrunc (fsqrt (from_whole x)) ≡ s * unit
+      → s + x / s < 2 ^ 63 → r ≤ t → t ≤ r + 1 → (t ≡ r + 1 → (r + 1) * (r + 1) < 2 ^ 63)
+      → fast (cond c 565 560) (calling [ isqrt_fn, i64 x ] []) ≡ done (int 0 (cond c (sub 64 t 1) t))
+    run s t et c e hr rt trc sum lo hi over =
+      let (p, up, p60, p1100) = unit_pow in
+      let (ps, sr, rs, ed) = rt in
+      let s32 : s < 2 ^ 32 = omega (sr, hr) in
+      let s63 : s < 2 ^ 63 = omega (sr, hr) in
+      let md : s * unit / unit ≡ s = mul-div_left s {n = unit} (omega (up, two-pow-le-two-pow 0 p omega)) in
+      let idem : ftrunc (s * unit) ≡ s * unit = trunc_is (s * unit) ∙ ap (λ v. v * unit) md in
+      let nl : leb 9223372036854775808 (s * unit / unit) ≡ false = rw (md) (grind (s63)) in
+      let wd : word 64 false (s * unit / unit) ≡ s = ap (λ v. word 64 false v) md ∙ word_small s s63 in
+      let e0 : eqb s 0 ≡ false = grind (ps) in
+      let ex : eqb x 0 ≡ false = grind (px) in
+      let nx : leb 9223372036854775808 x ≡ false = grind (hx) in
+      let le : leb (s * unit) (s * unit) ≡ true = grind in
+      let p2 : 2 ^ 1 ≡ 2 = omega in
+      let h2 : (s + x / s) / 2 ^ 1 ≡ (s + x / s) / 2 = ap (λ v. (s + x / s) / v) p2 in
+      let half : (s + x / s) / 2 ^ 1 ≡ t = omega (h2, et) in
+      run_up x s t ex nx (lt_zero (from_whole x)) trc (below s s32) idem le (omega) nl wd e0 (no_leave x s hx) (quot_small x s hx s63)
+        (add_small s (x / s) sum) (ashr_small (s + x / s) 1 sum omega ∙ half) one_pos c e
+
+pub isqrt_right : Isqrt_right
+isqrt_right x hw = (ok, bad (leb 9223372036854775808 x) refl)
+  where
+    ok : x < 2 ^ 63 → (r : ℕ) × (Returns [ isqrt_fn, i64 x ] (i64 r)) × (r * r ≤ x) × (x < suc r * suc r)
+    ok hx = go (eqb x 0) refl
+      where
+        go : (c : Bool) → eqb x 0 ≡ c → (r : ℕ) × (Returns [ isqrt_fn, i64 x ] (i64 r)) × (r * r ≤ x) × (x < suc r * suc r)
+        go true e =
+          let z : x ≡ 0 = grind (e) in
+          let at0 : Returns [ isqrt_fn, i64 0 ] (i64 0) = value_of [ isqrt_fn, i64 0 ] (i64 0) (via 9 (done (i64 0)) at_zero here) in
+          (0, rw (z) at0, omega (z), omega (z))
+        go false e =
+          let px : 0 < x = grind (e) in
+          let small : x < 4 ^ 32 = omega (hx) in
+          let sq = root_spec 32 x small in
+          (root 32 x, positive x px hx (root 32 x) sq, sq.0, sq.1)
+    bad : (n : Bool) → leb 9223372036854775808 x ≡ n → 2 ^ 63 ≤ x → Throws [ isqrt_fn, i64 x ] 18
+    bad false e h = absurd (grind (e, h))
+    bad true e h =
+      let ex : eqb x 0 ≡ false = grind (h) in
+      let (p, up, p60, p1100) = unit_pow in
+      let w : x < 18446744073709551616 = omega (hw) in
+      let m : 1 ≤ 18446744073709551616 - x = omega (w) in
+      let pu : 0 < unit = omega (up, two-pow-le-two-pow 0 p omega) in
+      let one = mul-le-mul_right unit m in
+      let sp : 2 ^ suc p ≡ 2 * 2 ^ p = omega in
+      let big : 2 ^ 53 ≤ (18446744073709551616 - x) * unit * 2 = omega (one, up, two-pow-le-two-pow 60 p p60) in
+      let low : 2 ^ p ≤ nearest ((18446744073709551616 - x) * unit * 2) = near_low ((18446744073709551616 - x) * unit * 2) p big (omega (one, up, sp)) in
+      let F = from_whole (18446744073709551616 - x) in
+      let pos : 0 < F = omega (low, from_is (18446744073709551616 - x), up, pu) in
+      throws_neg x ex e (grind (pos))
