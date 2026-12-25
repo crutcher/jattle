@@ -884,7 +884,7 @@ function rec!(g, l)
             for it in copy(events)
                 all_ || all(q -> ready(g, q[1]), it.guard) || continue
                 a, b = split_(g, it.guard); foreach(q -> bit(g, q[1]), b)
-                when(g, a) do; (x, w) = isempty(b) ? (0, true) : allbits(g, b); out!(g, "EVB", x, w ? 1 : 0, 1, what(g, it), it.seq); end
+                when(g, a) do; (x, w) = isempty(b) ? (0, true) : allbits(g, b); out!(g, "EVB", x, w ? 1 : 0, 1, what(g, it), it.seq, findfirst(==((it.kind, it.what)), g.sites)); end
                 filter!(!=(it), events)
             end
         end

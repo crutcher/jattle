@@ -18,7 +18,7 @@ pub struct Machine {
     /// Old contents of what a block has stored before its end.
     /// A branch: the lanes that take it, and whether they were moved to the front.
     amask: [u64; W], apacked: bool, aall: bool,
-    log: Vec<(*mut u8, u64, u32)>, logging: bool, clash: bool, ranges: Vec<Range>, site: u32, fr: Frames,
+    log: Vec<(*mut u8, u64, u32)>, logging: bool, clash: bool, ranges: Vec<Range>, site: u32, fr: Frames, halt: bool,
 }
 /// All places `base + step * lane` that a block has touched of one array: how far apart the bases lie.
 #[derive(Copy, Clone, Default)]
@@ -27,7 +27,7 @@ struct Range { any: bool, stores: bool, first: i64, lo: i64, hi: i64, gcd: u64, 
 /// Frames of a recursion: one for each depth. A frame holds up to 512 calls, in columns of its own. `regs` are the columns (and sets of
 /// bits) that the function's body uses; `root` says which lane of the loop a call belongs to.
 #[derive(Default)]
-struct Frames { regs: Vec<(usize, bool)>, place: Vec<usize>, cells: Vec<Vec<u64>>, root: Vec<Vec<u64>>, depth: usize, body: (usize, usize), on: bool, calls: u64, fail: Option<(usize, u32)>, mixed: bool, over: bool }
+struct Frames { regs: Vec<(usize, bool)>, place: Vec<usize>, cells: Vec<Vec<u64>>, root: Vec<Vec<u64>>, depth: usize, body: (usize, usize), on: bool, calls: u64, fail: Option<(usize, u32, u32)>, mixed: bool, over: bool }
 const DEEPEST: usize = 400; const MOST: u64 = 1 << 32;
 
 const GO: u32 = 0; const LEFT: u32 = 1; const STOP: u32 = 2;
@@ -165,7 +165,7 @@ impl Machine {
                         let mut x = if i[1] == 0 { m[w] } else { m[w] & (if i[2] != 0 { self.bits(i[1])[w] } else { !self.bits(i[1])[w] }) };
                         while x != 0 {
                             let l = w * 64 + x.trailing_zeros() as usize; x &= x - 1; let b = *root.add(l) as usize;
-                            match self.fr.fail { Some((c, k)) => { if k != i[4] { self.fr.mixed = true; } if b < c { self.fr.fail = Some((b, k)); } } None => self.fr.fail = Some((b, i[4])) }
+                            match self.fr.fail { Some((c, _, k)) => { if k != i[6] { self.fr.mixed = true; } if b < c { self.fr.fail = Some((b, i[4], i[6])); } } None => self.fr.fail = Some((b, i[4], i[6])) }
                         }
                         w += 1;
                     }
@@ -388,7 +388,14 @@ impl Machine {
         loop {
             self.n = cap; self.ev = false; self.inner = false; self.live = 0; self.bids = std::ptr::null(); self.cids = std::ptr::null(); self.clash = false;
             self.logging = i[5] != 0 && cap > 1; self.log.clear(); for r in self.ranges.iter_mut() { r.any = false; }
-            self.run(pc, exits);
+            self.halt = false;
+            if self.run(pc, exits) == STOP || self.halt {
+                // Something that the lanes can't do together: take back what was stored and go with half of them. If one lane alone can't, give up.
+                while let Some((p, x, w)) = self.log.pop() { write(p, w, x); }
+                self.halt = false; self.logging = false;
+                if cap == 1 { return STOP; }
+                cap = (self.n.min(cap) / 2).max(1); limit = cap; continue;
+            }
             if self.clash || self.logging && self.ev && !self.log.is_empty() {
                 // Take back what was stored, and go only as far as nothing happens. One lane alone is always right.
                 while let Some((p, x, w)) = self.log.pop() { write(p, w, x); }
@@ -483,8 +490,8 @@ impl Machine {
         let from: Vec<*mut u64> = (ret..end).map(|q| self.r[self.code[q][2] as usize]).collect();
         self.leave(&old); (self.n, self.live, self.inner) = (n0, live0, inner0); (self.amask, self.apacked, self.aall) = around;
         for (q, v) in (ret..end).zip(from) { let a = self.code[q]; let d = self.r[a[1] as usize]; for (t, &l) in who.iter().enumerate() { *d.add(l) = if a[3] != 0 { *v } else { *v.add(t) }; } }
-        if self.fr.over || self.fr.mixed { self.site = i[7]; return STOP; }
-        if let Some((lane, k)) = self.fr.fail {
+        if self.fr.over || self.fr.mixed { self.site = i[7]; self.halt = true; return STOP; }
+        if let Some((lane, k, _)) = self.fr.fail {
             self.accept(lane, i[6], true, k);
             if live0 != 0 { for l in 0..n0 { let b = if self.bids.is_null() { l } else { *self.bids.add(l) as usize }; if b >= self.ev_lane { let k = self.bits_mut(live0 as u32); k[l / 64] &= !(1 << (l % 64)); } } }
             else { self.n = self.n.min(if inner0 { self.ev_lane } else { self.ev_lane + 1 }); }
@@ -573,7 +580,7 @@ pub unsafe extern "C" fn lanes_new(code: *const u32, len: usize, ns: usize, nb: 
     let at = at.add(nb * W); for k in 0..nv { r.push(at.add(k * gap)); }
     Box::into_raw(Box::new(Machine { code, t: ops::table().0, own: r.clone(), r, arr: vec![Arr { p: std::ptr::null_mut(), len: 0 }; na], _cells: cells, saved: Vec::new(),
         n: 1, live: 0, bids: std::ptr::null(), cids: std::ptr::null(), inner: false, leaving: [0; W], gone: Vec::with_capacity(B), ev: false, ev_lane: 0, ev_seq: 0, ev_fail: false, ev_k: 0, lane: 0, amask: [0; W], apacked: false, aall: false,
-        log: Vec::new(), logging: false, clash: false, ranges: vec![Range::default(); na], site: 0, fr: Frames::default() }))
+        log: Vec::new(), logging: false, clash: false, ranges: vec![Range::default(); na], site: 0, fr: Frames::default(), halt: false }))
 } }
 /// Runs it. Numbers `first ..` are the inputs. Gives 0, or 1 + the place where it failed or gave up.
 #[unsafe(no_mangle)]

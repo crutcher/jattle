@@ -575,10 +575,12 @@ function deadend!(u, fr, b, g)
         for i in c.blocks[b].stmts
             st = c.ci.code[i]
             st isa Expr || continue
+            w = writes(c.ci, i, "the code before an error", Set{Any}()); w === nothing || (item!(u, :giveup, g, "an error after something is written: $w"); return)
             if st.head === :invoke && c.ci.ssavaluetypes[i] === Union{}; name = throws(mitype(st)); @goto found
             elseif st.head === :call && resolve(st.args[1]) === Core.throw; T = argty(c.ci, st.args[2]); name = T isa DataType ? string(nameof(T)) : name; @goto found; end
         end
-        s = filter(x -> x > 0, c.blocks[b].succs); isempty(s) && break
+        s = unique(filter(x -> x > 0, c.blocks[b].succs)); isempty(s) && break
+        length(s) == 1 || (item!(u, :giveup, g, "several ways to an error"); return)
         b = first(s)
     end
     @label found
@@ -803,7 +805,7 @@ end
 
 function call(u, mi, a::Vector{Val}, ty, g)
     if ty === Union{}
-        item!(u, :fail, g, throws(mi)); return Undef()
+        w = base(mi.def) ? nothing : writer(mi); w === nothing ? item!(u, :fail, g, throws(mi)) : item!(u, :giveup, g, "an error after something is written: $w"); return Undef()
     end
     haskey(u.recof, mi) && return reccall(u, u.recof[mi], a, g)
     if any(==(mi), u.stack); throw(Recursive(mi)); end
@@ -1003,26 +1005,33 @@ function isrecursive(mi)
         false
     end
 end
-"""
-The rule for frames, on typed code: a block of calls may share a frame if no code that they can reach writes. Gives `nothing`, or what writes.
-Code that can't be followed counts as writing.
-"""
+const READS = Any[Core.getfield, Core.memoryrefget, Core.memoryrefnew, Core.memoryrefoffset, Core.memoryref_isassigned, Core.:(===), Core.isa, Core.typeassert,
+    Core.typeof, Core.tuple, Core.ifelse, Core.sizeof, Core.nfields, Core.isdefined, Core.throw, Core.throw_methoderror, Core.apply_type, Core.svec, Core.:(<:), Core.fieldtype]
+# Functions of Base that build a text for an error. They write only to memory of their own.
+texts(m) = m.name in (:string, :print_to_string, :_string, :LazyString, :lazy_str)
+base(m) = m isa Method && parentmodule(m.module) in (Base, Core, Main.Base) && !(m.module === Main) || m isa Method && m.module in (Base, Core)
+"What a statement writes that can be seen from outside, or `nothing`. What can't be followed counts as writing."
+function writes(ci, i, name, seen)
+    st = ci.code[i]; st isa Expr || return nothing
+    if st.head === :foreigncall; return "$name calls C"
+    elseif st.head === :invoke
+        mi = mitype(st); m = mi.def
+        base(m) && (ci.ssavaluetypes[i] === Union{} || texts(m)) && return nothing       # Base's own errors
+        return writer(mi, seen)
+    elseif st.head === :call
+        f = resolve(st.args[1])
+        f isa Core.IntrinsicFunction && return nameof(f) === :llvmcall || contains(string(nameof(f)), r"set|swap|replace|modify|fence") ? "$name writes through a pointer" : nothing
+        any(x -> x === f, READS) || return f isa Core.Builtin ? "$name uses $(nameof(f))" : "$name calls what is known only while running"
+    elseif !(st.head in (:new, :splatnew, :boundscheck, :static_parameter, :gc_preserve_begin, :gc_preserve_end, :meta, :loopinfo, :inbounds, :aliasscope, :popaliasscope, :leave, :pop_exception))
+        return "$name has a statement $(st.head)"
+    end
+    nothing
+end
+"The rule for frames, on typed code: a block of calls may share a frame if no code that they can reach writes. Gives `nothing`, or what writes."
 function writer(mi, seen=Set{Any}())
     mi in seen && return nothing; push!(seen, mi); length(seen) > 200 && return "too much code to follow"
-    code = try; codeof(mi)[1]; catch; return "code that can't be read: $(mi.def.name)"; end
-    for (i, st) in enumerate(code.ci.code)
-        st isa Expr || continue
-        if st.head === :foreigncall; return "$(mi.def.name) calls C"
-        elseif st.head === :invoke
-            code.ci.ssavaluetypes[i] === Union{} && continue
-            w = writer(mitype(st), seen); w === nothing || return w
-        elseif st.head === :call
-            f = resolve(st.args[1])
-            f isa Core.IntrinsicFunction && (nameof(f) in (:pointerset, :atomic_pointerset, :llvmcall) ? (return "$(mi.def.name) writes through a pointer") : continue)
-            f in (Core.memoryrefset!, Core.setfield!) && return "$(mi.def.name) stores"
-            f isa Core.Builtin || return "$(mi.def.name) calls what is known only while running"
-        end
-    end
+    ci = try; codeof(mi)[1].ci; catch; return "$(mi.def.name) can't be read"; end
+    for i in eachindex(ci.code); w = writes(ci, i, mi.def.name, seen); w === nothing || return w; end
     nothing
 end
 
