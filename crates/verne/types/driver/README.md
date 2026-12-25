@@ -33,7 +33,7 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   called at `a` (`jl_type_intersection_with_env`), `no` where `a <: b` is false, and `open` where Julia
   leaves a parameter undefined (`f(::Tuple{T,T}) where T>:Integer` at `(1, true)`), which any answer
   agrees with: `sub_env`'s values are checked by `try_env`, so any it gives shows `a <: b`.
-- **`subopen p`** (#1385): `p` is a left side, the byte 255, and a right side. A side is `n` (1 or 2 on
+- **`subopen p`** (#1385, #1386): `p` is a left side, the byte 255, and a right side. A side is `n` (1 or 2 on
   the left, 0 to 2 on the right), each binder's bounds outermost first (as `subenv`'s, and 3 for
   `Int64<:T<:Int64`), and an open program for its body (as `subenv`'s body). It prints `yes` where
   `gsearch::search_open` shows `a <: b`, `refused` where it gives up, `error` for a program it can't
