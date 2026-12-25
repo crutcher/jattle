@@ -1,16 +1,15 @@
-# bigfloat_driver_unproved: BigFloat's operations, a line at a time
+# bigfloat_driver: BigFloat's operations, a line at a time
 
 Runs [`BigFloat`](../../../crates/math/bigfloat)'s operations on lines of standard input, for the differential test against
 Julia's MPFR-backed `BigFloat` ([`tools/python/difftest.py`](../../../tools/python/difftest.py) `bigfloat`).
-`BigFloat` is proved; this driver is unproved because it only reads and writes, through
-[`driver`](../../driver)'s IO and hex, which are std's `io::write_all` and `Nat`'s own proved
-text.
+It is proved total and never to panic, by the pattern of [`nat_driver`](../nat) (#1049, #1883). Its IO
+is [`driver`](../../driver)'s, which is std's.
 
 ## Running it
 
 ```sh
-bazel build //tests/drivers/bigfloat:bigfloat_driver_unproved
-printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/bigfloat_driver_unproved
+bazel build //tests/drivers/bigfloat:bigfloat_driver
+printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/bigfloat_driver
 # 3:2
 # domain
 ```
@@ -25,18 +24,32 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
   - `sqrt a pa ka p mode`
   - `add`, `sub`, `div`: `a pa ka b pb kb p mode`
 - **Output:** one line for each operation: `nan`, `inf`, `-inf`, `0`, `-0`, or `[-]M:E` for
-  `± 0.M × 2^E`, with `M` in hex and `E` in decimal. `error` for a precision of 0, `domain` for a `sqrt`
-  where Julia throws (a NaN from a number that wasn't one), and `unknown` otherwise.
+  `± 0.M × 2^E`, with `M` in hex and `E` in decimal. `error` for a precision of 0 or of 2^62 and past
+  (what `BigFloat`'s `requires` allow), or a shift or decimal exponent that doesn't fit a signed word;
+  `domain` for a `sqrt` where Julia throws (a NaN from a number that wasn't one); `malformed` for an
+  operand that isn't a signed number in hex; and `unknown` otherwise. Precisions, modes, counts and
+  float bits are read as the lowest 64 bits of their operand's magnitude.
 - **A line of fewer than four words gives no output line,** so the answers no longer line up with the
   input; `difftest.py` stops when the counts differ.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.
 
 ## How it is checked
 
-- **Tests** (`src/tests.rt`, #1189): `main` is a thin host over `respond`, the driver's answer to its
-  whole input, and the tests check `respond` on cases from the regression file, against what the driver
-  wrote for them when the difftest agreed with Julia.
-- **Unproved,** and not tested on its own: only through the differential test.
+- **Proofs** (#1883), listed in [`PROOFS.md`](PROOFS.md): `respond`, the driver's answer to its whole
+  input, is total and never panics. Every slice of a line is in bounds (`testfiles`' `Spans`), and every
+  `requires` of `BigFloat` and `numtext` is met by a check that writes `error` or `toolarge`. Before the
+  proof, a precision of 0 to `toint` or `cmp`, a malformed operand, or a shift past a word broke a
+  contract or panicked; now each gives an answer line. `main` is the thin host at the system's edge (ADR
+  0002), accepted by inspection.
+- **Not proved:** what each answer is. `BigFloat`'s parts (`class`, `is_negative`, `mantissa`,
+  `exponent`) have no contracts, so nothing can say what `float_text` writes. With contracts on them, an
+  Answer spec like `bigint_driver`'s would follow. Nor which line and words an answer is for (`Spans`
+  only).
+- **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
+  crates under `crates/` today (#1096).
+- **Tests** (`src/tests.rt`, #1189): the tests check `respond` on cases from the regression file,
+  against what the driver wrote for them when the difftest agreed with Julia, and on the edges the proof
+  made total.
 - **The differential test:** `tools/python/difftest.py bigfloat` builds the driver, runs generated cases
   through it and through Julia's oracle ([`tools/julia/difftest/oracle.jl`](../../../tools/julia/difftest/oracle.jl),
   with [`tools/julia/difftest/bigfloat.jl`](../../../tools/julia/difftest/bigfloat.jl)), and reports each

@@ -12,7 +12,7 @@ const natPkg = [...found].find(([pkg, target]) => target === "nat" && pkg.starts
 
 test("finds libraries and binaries by package", () => {
   expect(natPkg).not.toBe("");
-  expect(found.get("tests/drivers/bigfloat")).toBe("bigfloat_driver_unproved");
+  expect(found.get("tests/drivers/bigfloat")).toBe("bigfloat_driver");
   // Two crates are named laws; each is found under its own package.
   expect(found.get(natPkg + "/laws")).toBe("laws");
   const bigint = [...found].find(([pkg, target]) => target === "bigint" && pkg.startsWith("crates/"))?.[0];
