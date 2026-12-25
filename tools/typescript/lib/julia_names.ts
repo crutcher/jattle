@@ -1,6 +1,6 @@
 /**
  * Julia's name for each of Verne's token kinds, as JuliaSyntax prints them (#829: ported from
- * `tests/conformance/lexer/julia_names.py`, which stays for its Python importers: `spec_lex.py`,
+ * `tests/conformance/lexer/julia_names.py`, which stays for its Python importers:
  * `spec_parse.py` and the syntax matchers' `names.py`). `julia_names.test.ts` checks that the two
  * copies' tables are the same, so change both.
  */

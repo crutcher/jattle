@@ -41,14 +41,14 @@ export function cases(): Case[] {
       file: "0002-prime-after-closing-delimiter.md",
       issue: 47,
       what: "A `'` after a closing quote opens a character, swallowing the code after it",
-      places: ["tools/python/spec_lex.py", "tools/python/spec_parse.py", "tools/python/difftest_gens/cli.py", "tests/conformance/fixed/README.md", `${lexer}/README.md`],
+      places: ["tools/typescript/src/spec_lex.ts", "tools/python/spec_parse.py", "tools/python/difftest_gens/cli.py", "tests/conformance/fixed/README.md", `${lexer}/README.md`],
     },
     {
       n: "0003",
       file: "0003-prime-after-suffixed-prime.md",
       issue: 370,
       what: "A `'` after a suffixed adjoint opens a character, swallowing the code after it (new in 1.14)",
-      places: ["tools/python/spec_lex.py", "tests/conformance/fixed/README.md"],
+      places: ["tools/typescript/src/spec_lex.ts", "tests/conformance/fixed/README.md"],
     },
     {
       n: "0004",
