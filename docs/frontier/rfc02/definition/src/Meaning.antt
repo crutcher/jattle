@@ -5,9 +5,11 @@ from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 use std.M as M
-from julia.State use Datum, Doing, Ending, Input, Request, State, Thread, answers, quiet, waiting
+from julia.State use
+    Datum, Defs, Doing, Ending, Input, Request, State, Stop, Text, Thread, Val, answers, exits, quiet, returned, stops, uncaught, waiting
 from julia.Lists use each, join, nth
 from julia.Maps use get
+from julia.Types use decl, typeof
 from julia.Rows use Judge
 from julia.Step use move
 
@@ -38,8 +40,26 @@ over_stays J ((i, u) ∷ l) s e o = ap (run J l) (still i u) ∙ over_stays J l 
 
 -- ---- What the host sees
 
+-- How a run ended, as far as anybody outside can see. **No value is in it,** since a value may hold an object's name, and an engine may have no names.
+-- So of an exception that nobody caught, the host learns the name of its type. Its text isn't the host's to write, for `showerror` is Julia code and
+-- nothing runs any more: a program that wants it written does so before it ends, as rc1's own `Base._start` does, and then it's in the requests.
+pub data End : Type 0 where
+  came_back : End
+  fell : Text → End
+  left : ℕ → End
+  stopped : Stop → End
+
+abbrev pub type_name : Defs → Val → Text
+type_name D v = elim (decl D (typeof v)) [ some d ↦ d.name | none ↦ [] ]
+
+abbrev pub end_of : Defs → Ending → End
+end_of D (returned v) = came_back
+end_of D (uncaught v) = fell (type_name D v)
+end_of D (exits n) = left n
+end_of D (stops w) = stopped w
+
 pub data Sight : Type 0 where
-  ended : Ending → Sight
+  ended : End → Sight
   waits : List (Option Request) → Sight  -- one for each thread, and none if it goes on by itself
 
 abbrev pub request_of : Doing → Option Request
@@ -50,7 +70,7 @@ abbrev pub wants : State → Thread → Option Request
 wants s th = elim (get th.runs s.tasks) [ some T ↦ request_of T.doing | none ↦ none ]
 
 abbrev pub view : State → Sight
-view s = elim s.over [ some e ↦ ended e | none ↦ waits (each (wants s) s.threads) ]
+view s = elim s.over [ some e ↦ ended (end_of s.defs e) | none ↦ waits (each (wants s) s.threads) ]
 
 -- The tree of a program: at each point what the host sees, and below it one tree for each thread that may move and each input.
 abbrev pub Way : Sight → Type 0
@@ -79,10 +99,7 @@ abbrev pub look : Log → Tree → Sight
 look [] t = (M.out Sight Way t).0
 look (p ∷ l) t = down (look l) p (M.out Sight Way t).0 (M.out Sight Way t).1
 
-abbrev pub view_of : List Thread → (Thread → Option Request) → Option Ending → Sight
-view_of ths f o = elim o [ some e ↦ ended e | none ↦ waits (each f ths) ]
-
-view_over : (s : State) (e : Ending) → s.over ≡ some e → view s ≡ ended e
+view_over : (s : State) (e : Ending) → s.over ≡ some e → view s ≡ ended (end_of s.defs e)
 view_over s e p = rw p refl
 
 -- **The tree holds what every run shows.**
@@ -93,7 +110,7 @@ look_is J ((i, u) ∷ l) s = rw (tree_is J s) (go s.over refl (look_is J l (move
     go : (o : Option Ending) → s.over ≡ o → look l (tree J (move J i u s)) ≡ view (run J l (move J i u s))
         → down (look l) (i, u) (view s) (λ w. tree J (below J s (view s) w)) ≡ view (run J l (move J i u s))
     go (some e) p ih =
-      let stays : view (run J l (move J i u s)) ≡ ended e = ap view (over_stays J ((i, u) ∷ l) s e p) ∙ view_over s e p in
+      let stays : view (run J l (move J i u s)) ≡ ended (end_of s.defs e) = ap view (over_stays J ((i, u) ∷ l) s e p) ∙ view_over s e p in
       rw p (rw p at (sym stays))
     go none p ih = rw p (rw p at ih)
 

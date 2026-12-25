@@ -32,7 +32,7 @@ The state is in [src/State.antt](src/State.antt), 300 lines; the moves are in [s
 
 ## What an engine can rely on
 
-- **Observable:** the requests in order, and the ending. An engine may represent all the rest as it likes.
+- **Observable:** the requests in order, and how the run ended, without the value: `End` in `src/Meaning.antt`. An engine may represent all the rest as it likes.
 - A `Memory` of plain data starts as zero bytes, not as garbage; of a union of plain types that is its first member. A field that `new` left out is a `gap` if it could be undefined in Julia, and zero bytes if it's plain data.
 - `intrinsics` ([src/Names.antt](src/Names.antt)) is in rc1's order: an intrinsic's bits are its place there.
 - In doubt, stop with a `Stop`. Never return a plausible value.
