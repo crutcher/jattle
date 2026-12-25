@@ -87,7 +87,8 @@ old, or there is none, run a pass (below) before picking feature work.
   separate from the "blocked by" links, which still say what can start (the tracker's Dependencies
   view, leftmost column, "Can start now"). If nothing in the current iteration can start, take the
   next iteration's highest-ranked item that can.
-- The iterations are derived from the order (`schedule.py sync`). An issue ranked above an issue it
+- The iterations are derived from the order (`schedule.py sync --apply`; without `--apply` it only
+  prints the plan). An issue ranked above an issue it
   waits on can land in an earlier iteration than its blocker: `sync` names it, and the tracker's
   Schedule view draws its arrow in red. Its blocker still goes first.
 - Claim it ([PLANNING.md](PLANNING.md#claiming)) with `tools/python/schedule.py claim N --agent
