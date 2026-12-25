@@ -364,11 +364,15 @@ A checker whose every accepted statement is `Stable` (design on #2127). Its firs
 builtin calls: a row names a builtin, its arguments' types over `Int64`, `Bool`, `Float64` and
 `Nothing`, and the call's type, as Julia 1.14.0-rc1's `Base.return_types` gives it. `RowOk` says
 `eval`'s builtin agrees: on values of those types the call throws (never `StackOverflowError`) or gives
-a value of the row's type, and leaves Main's globals as they were. `table-ok` proves all 201 rows, each
-by computing the call on symbolic payloads (`row-2`, `row-1`); the divisions split on a zero divisor
-and on `typemin ÷ -1` first. `optype-ok` gives the row `optype_in` finds. The rows were written
-from the Julia probe by a script, quoted in the PR that added them; Verne's binary printed what
-Julia printed for each row on 1045 sample calls.
+a value of the row's type, and leaves Main's globals as they were. `table-ok` proves all 511 rows, each
+by computing the call on symbolic payloads (`row-0` to `row-3`, by arity); the divisions split on a zero
+divisor and on `typemin ÷ -1` first, and `^` on a negative power. `optype-ok` gives the row `optype_in`
+finds. The rows are `Base.return_types` itself, wherever it is one checked type, for the arithmetic,
+bitwise, shift and comparison operators, `^`, `mod`, `fld` and `cld` of two arguments, `+ * & | xor ⊻` of
+one and of three, unary `- ! ~`, and `println`/`print` of up to three; a Julia probe and a script, quoted
+in the PRs that added them (#2149, layer 5), wrote them. On 2780 sample calls Verne's binary printed what
+Julia printed, but for 15 powers with a float or a negative literal exponent, which Verne refuses (a throw,
+which a row allows; #793, #940).
 
 `proofs/CheckSound.antt` is the checker. `chk n g x ≡ some t` reads "with Main's globals declared by
 `g`, statement `x` has type `t`"; `n` bounds the nesting. `chk` follows `eval`'s own recursion, one rule
