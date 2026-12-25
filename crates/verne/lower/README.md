@@ -363,11 +363,34 @@ reserved in it. Each derivation is a step of facts' `PSt Gen`:
 - `kw_body_name f`: `#f#kw_body#k`, from the counter, in desugaring, before any closure of its statement;
 - `generator_name others f`: `#f@generator##i`.
 
-`name_all` names a list of `Naming`s in turn (`Control`'s `mapM`). Closures aren't lowered yet (M7, #26):
-closure conversion will name each closure, in its order, from the module's `Gen`, which the run keeps
-across statements; until then nothing in lowering calls these. The tests in `src/mangle_tests.rt` name
-rc1's programs' closures in rc1's order and compare with the names rc1 made. `gensym()` is not this: its
+`name_all` names a list of `Naming`s in turn (`Control`'s `mapM`). `Gen` is `eval`'s: the process keeps
+Main's (`Process.naming`) across statements (#1578). The tests in `src/mangle_tests.rt` name rc1's
+programs' closures in rc1's order and compare with the names rc1 made. `gensym()` is not this: its
 counter is the process's (`src/symbol.c:129`), compared up to renaming (M12, #1448).
+
+## Closures (`specs/Closures.antt`, #1578)
+
+`x -> …` and `function (x) … end` desugar to `lambda` (its name `#->#` or `#anon#`, where it starts, its
+parameters as a method's, its body); a method below the top scope is a local function, which its name
+takes as a local's value. Resolution makes either a closure (`r_closure`): its body is a method's scope,
+inside the enclosing scopes with a frame between them that binds each local visible there to an id of
+the closure's own (after its parameters), so its body reads such a variable as its own; it keeps the
+captures its body uses (`used_caps`, by `uses`). A statement that defines anything names its closures
+before it is lowered (`Run.antt`'s `stmt_tree`): `Closures.antt`'s `named` collects each closure's name
+stack in rc1's conversion order, a closure before those in its body (`site_names`, `site_ats`), names
+them all from Main's `Gen` with every global's name as the module's bindings (`Run.antt`'s `all_names`),
+and puts each name in its closure (`renamed`, found by where it starts); the process keeps the state
+after (`after_lower`'s `set_naming`).
+
+Lowering (`Lower.antt`'s closures section): a closure that uses no capture is a struct of its own under
+`Core.Function` (`closure_type`), a method on it defined with no name, its signature's first type the
+struct (`closure_method`), and a new instance where it stands (`closure_node`). Inside a method or
+another closure, its type and method are defined first (`hoist`, before the enclosing method's
+`define_method`), and the body only makes it (`strip`: a `new` of the type). A closure that captures, or
+whose parameters' kinds aren't allowed, is unsupported where it stands. Calling one is `eval`'s
+`user_call` on an instance (#1578 layer 1). The tests in `src/closures_tests.rt` run closures and
+compare their types' names with rc1's; `tools/python/difftest.py`'s `gen_closure_run_program` makes
+programs of them for `difftest lower run`.
 
 ## How it is checked
 

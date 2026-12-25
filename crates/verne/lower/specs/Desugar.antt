@@ -18,7 +18,7 @@ from Rattle.syntax.types use Comparison
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
-from Rattle.lexer.types use KwWhere, Supertype
+from Rattle.lexer.types use KwWhere, Supertype, Arrow
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.base.specs.Print use decimal
 from RattleGenerated.Prelude use min
@@ -93,6 +93,10 @@ pub data Core : Type 0 where
   -- A method's definition (#656): its function's name, where the definition starts (its first byte,
   -- #642), its parameters (a `Tuple` head over `param`s), and its body.
   method : List ℕ → ℕ → Core → Core → Core
+  -- An anonymous function (#1578): `x -> body` (named `#->#`, as JuliaLowering names it) or
+  -- `function (x) … end` (`#anon#`); where it starts (its first byte, which finds its closure's name in
+  -- lowering); its parameters (a `Tuple` head over `param`s, as a method's); and its body.
+  lambda : List ℕ → ℕ → Core → Core → Core
   -- A parameter: its name, and its type (none: untyped, so `Any`).
   param : List ℕ → Option PType → Core
   -- `abstract type t end` and `abstract type t <: s end` (#740): the type's name, and its supertype's
@@ -116,6 +120,7 @@ csize (loop_for l it b) = csize it + csize b + 1
 csize (seq a b) = csize a + csize b + 1
 csize (destructure p sp v) = csize p + csize v + 1
 csize (method f at ps b) = csize ps + csize b + 1
+csize (lambda self at ps b) = csize ps + csize b + 1
 csize other = 1
 
 -- `f` applied to the arguments, the first first.
@@ -434,8 +439,15 @@ def_args d at (e_sym f _ ∷ ps) body =
   cond (has_default ps) (defaults_def d f at ps body) (method f at (capply (head Tuple) (map param_of ps)) body)
 def_args d at other body = bad
 
+-- An anonymous function's parameters, a tuple's elements (#1578): each a parameter, as a method's. One
+-- with a default isn't supported yet (a closure of several methods), nor are keywords.
+abbrev pub lambda_params : List Expr → Core
+lambda_params ps = cond (has_default ps) bad (capply (head Tuple) (map param_of ps))
+
+-- `function (x) … end` (#1578): its signature a tuple of its parameters.
 abbrev pub def_shape : (Expr → Core) → ℕ → Expr → List Expr → Core → Core
-def_shape d at (e_head g sp) args body = cond (same_head g Call) (def_args d at args body) bad
+def_shape d at (e_head g sp) args body = cond (same_head g Call) (def_args d at args body)
+  (cond (same_head g Tuple) (lambda (bytes "#anon#") at (lambda_params args) body) bad)
 def_shape d at other args body = bad
 
 -- A definition starting at byte `at`: its signature and body.
@@ -483,6 +495,7 @@ def_any d at sig body = cond (is_where sig) (def_where d at sig body) (def_of d 
 -- puts the program's run past its first definition.
 abbrev pub has_def : Core → Bool
 has_def (method f at ps b) = true
+has_def (lambda self at ps b) = true
 has_def (fn_decl f) = true
 has_def (type_decl t s) = true
 has_def (struct_decl at t s m ns ts) = true
@@ -756,6 +769,17 @@ intrinsic_path other x = false
 abbrev pub dot_name : Core → List ℕ → Core
 dot_name m x = cond (intrinsic_path m x) (core_ref x) (capply (head (HeadToken Dot)) (m ∷ quoted x ∷ []))
 
+-- `x -> body` (#1578), as ast gives it (Julia's `Expr`): one parameter alone (`x`, `x::Int`), more in
+-- a tuple (`(x, y)`, `(x,)`), and a block for keyword parameters (`(a; b=1)`), which aren't supported.
+abbrev pub arrow_shape : (Expr → Core) → ℕ → Expr → Expr → List Expr → Expr → Core
+arrow_shape d at p (e_head g sp) ps body = cond (same_head g Tuple) (lambda (bytes "#->#") at (lambda_params ps) (d body))
+  (cond (same_head g Block) bad (lambda (bytes "#->#") at (lambda_params (p ∷ [])) (d body)))
+arrow_shape d at p other ps body = lambda (bytes "#->#") at (lambda_params (p ∷ [])) (d body)
+
+abbrev pub arrow_of : (Expr → Core) → ℕ → List Expr → Core
+arrow_of d at (p ∷ body ∷ []) = arrow_shape d at p (spine p).0 (spine p).1 body
+arrow_of d at other = bad
+
 -- `a.x`, a name after a dot, which ast quotes (#740, #296 layer 6): `getproperty(a, :x)`, as Julia
 -- lowers it; an intrinsic's path, its name (`dot_name`, #1595). Any other dot isn't supported.
 abbrev pub dot_of : (Expr → Core) → List Expr → Core
@@ -784,7 +808,8 @@ by_head d h sp args =
                   (cond (same_head h (HeadToken Amp)) invalid
                     (cond (same_head h (HeadToken KwFunction)) (function_of d (Span.start sp) args)
                       (cond (same_head h (HeadToken KwAbstract)) (abstract_of args)
-                        (cond (same_head h (HeadToken KwStruct)) (struct_of (Span.start sp) args) (generic d h args)))))))))))))))))
+                        (cond (same_head h (HeadToken KwStruct)) (struct_of (Span.start sp) args)
+                          (cond (same_head h (HeadToken Arrow)) (arrow_of d (Span.start sp) args) (generic d h args))))))))))))))))))
 
 -- `a.x`'s object and field, when the object is a name (#740): what `a.x op= v` may read twice.
 abbrev pub name_getter : Core → Option (List ℕ × List ℕ)

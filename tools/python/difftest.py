@@ -1432,9 +1432,68 @@ def gen_type_run_program(c):
     return int.from_bytes(b"\n".join(stmts), "big")
 
 
+def gen_closure_run_program(c):
+    """Programs with closures to run (#1578): anonymous functions (`x -> …`, `(x, y) -> …`, typed
+    parameters, `function (x) … end`) assigned to globals, a closure passed to a function, a local
+    function in a `let`, a closure in a method's body and in another closure's body, a tuple of closures;
+    then calls of them, printed. Each closure's type is named from Main's counter, so the order of
+    statements matters to the names, though nothing prints them yet. No closure reads a variable of an
+    enclosing scope (captures aren't lowered yet), and none is called with arguments it has no method
+    for (verne doesn't show that `MethodError` yet): `run` doesn't take refusals."""
+    small = lambda: b"%d" % c.draw(9)
+
+    def body(params):
+        p = lambda: params[c.draw(len(params) - 1)]
+        forms = [p() + b" + " + small(), p() + b" * " + small() + b" - " + small(), b"div(" + p() + b", 2)",
+                 b"rem(" + p() + b", 3)", b"(" + p() + b" < " + small() + b")", b"-" + p()]
+        if len(params) > 1:
+            forms.append(params[0] + b" - " + params[1])
+        return pick(c, forms)
+
+    def anon(name):
+        k = c.draw(4)
+        if k == 0:
+            return name + b" = x -> " + body([b"x"])
+        if k == 1:
+            return name + b" = (x, y) -> " + body([b"x", b"y"])
+        if k == 2:
+            return name + b" = (x::Int) -> " + body([b"x"])
+        if k == 3:
+            return name + b" = function (x)\n    " + body([b"x"]) + b"\nend"
+        return name + b" = x -> (inner = y -> " + body([b"y"]) + b"; inner(x) + 1)"
+
+    stmts = []
+    for k in range(1 + c.draw(3)):
+        name = b"f%d" % k
+        form = c.draw(5)
+        if form <= 2:
+            stmt = anon(name)
+            stmts.append(stmt)
+            two = b"(x, y)" in stmt
+            stmts.append(b"println(" + name + b"(" + b", ".join([small()] * (2 if two else 1)) + b"))")
+        elif form == 3:
+            stmts.append(b"let a = " + small() + b"\n    g(z) = " + body([b"z"]) + b"\n    println(g(" + small() + b"))\nend")
+        elif form == 4:
+            stmts.append(b"function h" + name + b"(a)\n    k = x -> " + body([b"x"]) + b"\n    k(a) + 1\nend")
+            stmts.append(b"println(h" + name + b"(" + small() + b"))")
+        else:
+            stmts.append(b"function ap(f, v)\n    f(v)\nend")
+            stmts.append(b"println(ap(x -> " + body([b"x"]) + b", " + small() + b"))")
+    if c.draw(3) == 0:
+        stmts.append(b"pair = (x -> x + 1, x -> x * 2)\nsecond = pair[2]\nprintln(second(" + small() + b"))")
+    stmts.append(b"nothing")
+    return int.from_bytes(b"\n".join(stmts) + b"\n", "big")
+
+
 def gen_lower_run_program(c):
-    """For lowering's runs: a quarter programs with definitions (`gen_def_run_program`), the rest M5's."""
-    return gen_def_run_program(c) if c.draw(3) == 0 else gen_m5_run_program(c)
+    """For lowering's runs: a quarter programs with definitions (`gen_def_run_program`), a quarter with
+    closures (`gen_closure_run_program`, #1578), the rest M5's."""
+    k = c.draw(3)
+    if k == 0:
+        return gen_def_run_program(c)
+    if k == 1:
+        return gen_closure_run_program(c)
+    return gen_m5_run_program(c)
 
 
 def gen_scope_known(c):

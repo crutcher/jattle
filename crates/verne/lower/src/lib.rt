@@ -5,6 +5,7 @@
 //! Lowering (#24): desugaring `ast`'s `Expr` to a small core (`specs/Desugar.antt`, #334), then scope
 //! resolution, then linearizing to `ir`'s CodeInfo.
 
+pub mod closures;
 pub mod linearize;
 pub mod mangle;
 pub mod reval;
@@ -132,6 +133,9 @@ pub enum Core {
     FnDecl(Vec<u8>),
     /// A method's definition: its function's name, then its parameters and its body (#656).
     Method(Vec<u8>, usize, Box<(Core, Core)>),
+    /// An anonymous function (#1578): its name (`#->#` or `#anon#`), where it starts, then its parameters
+    /// and its body.
+    Lambda(Vec<u8>, usize, Box<(Core, Core)>),
     /// A parameter: its name, and its type's name (none: untyped).
     Param(Vec<u8>, Option<PType>),
     /// `abstract type t <: s end` (#740): the type's name, and its supertype's (none: `Any`).
@@ -169,6 +173,7 @@ impl Model for Core {
     ghost Destructure = { λ pair sp. ds.destructure pair.0 sp pair.1 };
     ghost FnDecl = { ds.fn_decl };
     ghost Method = { λ f at pair. ds.method f at pair.0 pair.1 };
+    ghost Lambda = { λ f at pair. ds.lambda f at pair.0 pair.1 };
     ghost Param = { ds.param };
     ghost TypeDecl = { ds.type_decl };
     ghost StructDecl = { ds.struct_decl };
@@ -1056,9 +1061,55 @@ fn def_of(n: u64, at: usize, sig: Expr, body: Core) -> Core
     let (h, rev) = spine(sig);
     match h {
         Expr::Head(hd, _) => {
-            if same_head(hd, Head::Call) { def_args(n, at, rev, body) } else { Core::Bad }
+            if same_head(hd, Head::Call) {
+                def_args(n, at, rev, body)
+            } else if same_head(hd, Head::Tuple) {
+                // `function (x) … end` (#1578).
+                Core::Lambda(b"#anon#".to_vec(), at, Box::new((lambda_params(rev), body)))
+            } else {
+                Core::Bad
+            }
         }
         _ => Core::Bad,
+    }
+}
+
+/// An anonymous function's parameters, given the latest first (`ds.lambda_params`, #1578): a tuple of
+/// them, or unsupported with a default.
+fn lambda_params(rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.lambda_params (reverse rev) }
+{
+    if has_default(&rev) { Core::Bad } else { params_from(Core::Head(Head::Tuple), rev) }
+}
+
+/// `x -> body` starting at byte `at`, its parameters (one alone, or a tuple) and body given the latest
+/// first (`ds.arrow_of`, #1578).
+fn arrow_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.arrow_of (ds.dsg n) at (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 2 {
+        return Core::Bad;
+    }
+    let Some(ps) = rest.pop() else {
+        return Core::Bad
+    };
+    let Some(body) = rest.pop() else {
+        return Core::Bad
+    };
+    let p = ast::copy_expr(&ps);
+    let (h, args) = spine(ps);
+    match h {
+        Expr::Head(hd, _) => {
+            if same_head(hd, Head::Tuple) {
+                Core::Lambda(b"#->#".to_vec(), at, Box::new((lambda_params(args), dsg(n, body))))
+            } else if same_head(hd, Head::Block) {
+                Core::Bad
+            } else {
+                Core::Lambda(b"#->#".to_vec(), at, Box::new((lambda_params(vec![p]), dsg(n, body))))
+            }
+        }
+        _ => Core::Lambda(b"#->#".to_vec(), at, Box::new((lambda_params(vec![p]), dsg(n, body)))),
     }
 }
 
@@ -1103,6 +1154,16 @@ fn has_default(rev: &[Expr]) -> bool
     }
 }
 
+/// A parameter's name and type (`ds.pair_of`); none for anything else.
+fn pair_of(c: Core) -> Option<(Vec<u8>, Option<PType>)>
+    ensures { result ≡ ds.pair_of c }
+{
+    match c {
+        Core::Param(x, t) => Some((x, t)),
+        _ => None,
+    }
+}
+
 /// One more parameter, by its spine (`ds.step_shape`): with a default, or required.
 fn step(req: &mut Vec<(Vec<u8>, Option<PType>)>, opt: &mut Vec<(Vec<u8>, Option<PType>, Expr)>, ok: &mut bool, h: Expr, rev: Vec<Expr>)
     ensures { (req.new, opt.new, ok.new) ≡ ds.step_shape (req.old, opt.old, ok.old) h (reverse rev) }
@@ -1115,9 +1176,9 @@ fn step(req: &mut Vec<(Vec<u8>, Option<PType>)>, opt: &mut Vec<(Vec<u8>, Option<
         let mut rest = rev;
         match rest.pop() {
             Some(p) => match rest.pop() {
-                Some(v) => match param_of(p) {
-                    Core::Param(x, t) => opt.push((x, t, v)),
-                    _ => *ok = false,
+                Some(v) => match pair_of(param_of(p)) {
+                    Some((x, t)) => opt.push((x, t, v)),
+                    None => *ok = false,
                 },
                 None => *ok = false,
             },
@@ -1238,6 +1299,7 @@ pub fn has_def(c: &Core) -> bool
 {
     match c {
         Core::Method(_, _, _) => true,
+        Core::Lambda(_, _, _) => true,
         Core::FnDecl(_) => true,
         Core::TypeDecl(_, _) => true,
         Core::StructDecl(_, _, _, _, _, _) => true,
@@ -1948,6 +2010,10 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     if same_head(hd, Head::Token(TokenKind::KwStruct)) {
         return struct_of(sp.start, rev);
     }
+    // `x -> body` (#1578).
+    if same_head(hd, Head::Token(TokenKind::Arrow)) {
+        return arrow_of(n, sp.start, rev);
+    }
     generic_from(n, Core::Head(hd), rev)
 }
 
@@ -2138,3 +2204,6 @@ mod lower_tests;
 
 #[cfg(test)]
 mod mangle_tests;
+
+#[cfg(test)]
+mod closures_tests;

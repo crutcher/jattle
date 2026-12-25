@@ -28,7 +28,7 @@ from Rattle.lower.specs.Desugar use is_intrinsic
 from Rattle.lower.specs.Desugar use core_ref as c_core_ref, ssa_let as c_ssa_let, ssa_ref as c_ssa_ref
 from Rattle.lower.specs.Desugar use lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
     app as c_app, assign, decl_local, decl_global, scope, let_in, loop_for, next_elem, seq as c_seq, bad as c_bad,
-    destructure, pnames, next_outer, the_elem, kw_repeat, invalid, mem, fn_decl, method, param, type_decl, struct_decl
+    destructure, pnames, next_outer, the_elem, kw_repeat, invalid, mem, fn_decl, method, param, type_decl, struct_decl, lambda
 
 -- ---- Names (compared by `lexer`'s `same`)
 
@@ -62,6 +62,10 @@ direct (c_ssa_let x a b) = join (direct a) (direct b)
 direct (destructure p sp v) = join (record { assigned = pnames p; decls = [] }) (direct v)
 direct (let_in k x v body) = direct v
 direct (loop_for l it body) = join (direct it) (direct body)
+-- A method assigns its function's name (#1578): below the top scope it is a local function, whose closure
+-- the name takes, as an assignment's value (at the top, a name the block assigns is a global, as a
+-- method's function is).
+direct (method f at ps body) = record { assigned = f ∷ []; decls = [] }
 direct other = none_direct
 
 -- ---- Bindings, frames and the state
@@ -146,6 +150,12 @@ pub data Res : Type 0 where
   -- by id (`#self#`, its parameters, then its locals); its parameters' types (none: `Any`); and its body,
   -- resolved in an id space of its own.
   r_method : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Res
+  -- A closure (#1578): an anonymous function, or a local one; its name (`#->#`, `#anon#`, or a local
+  -- function's), where it starts, its body's binding names by id (`#self#`, its parameters, then what it
+  -- may capture, then its locals), its parameters' types, the captures its body uses (each a name, its id
+  -- in the body, and the id of the enclosing scope's local it is), and its body, resolved in an id space of
+  -- its own.
+  r_closure : List ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Res
   r_bad : Res
 
 -- How many nodes a resolved tree has: a measure for recursion over it.
@@ -160,6 +170,7 @@ rsize (r_seq a b) = rsize a + rsize b + 1
 rsize (r_ssa_let x a b) = rsize a + rsize b + 1
 rsize (r_destructure p v) = rsize p + rsize v + 1
 rsize (r_method f at ns ts b) = rsize b + 1
+rsize (r_closure self at ns ts cs b) = rsize b + 1
 rsize other = 1
 
 -- The lowering error (`syntax: ...`): a `local` and a `global` of one name in one block, by the kind
@@ -353,6 +364,7 @@ jl_first (c_seq a b) = or_else (jl_first a) (jl_first b)
 jl_first (c_ssa_let x a b) = or_else (jl_first a) (jl_first b)
 jl_first (destructure p sp v) = cond (short p v) (some short_tuple) (jl_first v)
 jl_first (method f at ps b) = jl_first b
+jl_first (lambda self at ps b) = jl_first b
 jl_first kw_repeat = some repeated_kw
 jl_first other = none
 
@@ -367,6 +379,7 @@ has_invalid (c_seq a b) = has_invalid a || has_invalid b
 has_invalid (c_ssa_let x a b) = has_invalid a || has_invalid b
 has_invalid (destructure p sp v) = has_invalid p || has_invalid v
 has_invalid (method f at ps b) = has_invalid b
+has_invalid (lambda self at ps b) = has_invalid b
 has_invalid invalid = true
 has_invalid other = false
 
@@ -421,6 +434,100 @@ method_open known env ps body st = elim (params ps) [
       let o = open_method known env pt.0 (direct body) body st1 in
       some (o.0, o.1, o.2, pt.1)
   | none ↦ none
+]
+
+-- ---- Closures (#1578)
+
+-- The enclosing frames' bindings, innermost first.
+abbrev pub all_binds : List Frame → List (List ℕ × Bound)
+all_binds [] = []
+all_binds (f ∷ fs) = Frame.binds f ++ all_binds fs
+
+-- The locals among the bindings, each name's first binding (its innermost), after the names `seen`: what a
+-- closure there may capture, each a name and its id.
+abbrev pub visible_in : List (List ℕ) → List (List ℕ × Bound) → List (List ℕ × ℕ)
+visible_in seen [] = []
+visible_in seen ((x, b) ∷ bs) = cond (has seen x) (visible_in seen bs) (elim b [
+  | local k ↦ (x, k) ∷ visible_in (seen ++ x ∷ []) bs
+  | declared ↦ visible_in (seen ++ x ∷ []) bs
+  | implicit ↦ visible_in (seen ++ x ∷ []) bs
+])
+
+-- Possible captures, each visible local with an id of the closure's own, from `i` on, and the enclosing
+-- scope's id: (name, id in the closure, id outside).
+abbrev pub cap_ids : ℕ → List (List ℕ × ℕ) → List (List ℕ × ℕ × ℕ)
+cap_ids i [] = []
+cap_ids i ((x, k) ∷ vs) = (x, i, k) ∷ cap_ids (min (i + 1) 18446744073709551615) vs
+
+-- A closure's possible captures, below scopes `env`, after its `n` parameters (and `#self#`).
+abbrev pub caps_of : List Frame → ℕ → List (List ℕ × ℕ × ℕ)
+caps_of env n = cap_ids (min (n + 1) 18446744073709551615) (visible_in [] (all_binds env))
+
+abbrev pub cap_binds : List (List ℕ × ℕ × ℕ) → List (List ℕ × Bound)
+cap_binds [] = []
+cap_binds ((x, i, k) ∷ cs) = (x, local i) ∷ cap_binds cs
+
+-- The captures' frame, between a closure's scope and the enclosing ones: each name is the closure's own.
+abbrev pub cap_frame : List (List ℕ × ℕ × ℕ) → Frame
+cap_frame cs = record { top = false; binds = cap_binds cs }
+
+abbrev pub cap_names : List (List ℕ × ℕ × ℕ) → List (List ℕ)
+cap_names [] = []
+cap_names ((x, i, k) ∷ cs) = x ∷ cap_names cs
+
+-- Whether a resolved tree uses binding `k` of its id space: reads it, assigns it, takes an element into
+-- it, or holds a closure that captures it.
+abbrev pub caps_use : ℕ → List (List ℕ × ℕ × ℕ) → Bool
+caps_use k [] = false
+caps_use k ((x, i, j) ∷ cs) = eqb j k || caps_use k cs
+
+abbrev pub uses : ℕ → Res → Bool
+uses k (slot j) = eqb j k
+uses k (set_slot j v) = eqb j k || uses k v
+uses k (take_slot j) = eqb j k
+uses k (r_app f a) = uses k f || uses k a
+uses k (set_global x v) = uses k v
+uses k (block ids b) = uses k b
+uses k (init j v b) = eqb j k || uses k v || uses k b
+uses k (loop l it b) = uses k it || uses k b
+uses k (r_seq a b) = uses k a || uses k b
+uses k (r_ssa_let x a b) = uses k a || uses k b
+uses k (r_destructure p v) = uses k p || uses k v
+uses k (r_closure self at ns ts cs b) = caps_use k cs
+uses k other = false
+
+-- The captures a closure's body uses.
+abbrev pub used_caps : Res → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ)
+used_caps b [] = []
+used_caps b ((x, i, k) ∷ cs) = cond (uses i b) ((x, i, k) ∷ used_caps b cs) (used_caps b cs)
+
+-- A closure's state, as its body starts: its own names (`#self#`, its parameters, its possible
+-- captures), and a parameter named twice an error.
+abbrev pub closure_st : List (List ℕ) → List (List ℕ × ℕ × ℕ) → State → State
+closure_st ns cs st =
+  let st0 : State = record { names = bytes "#self#" ∷ ns ++ cap_names cs; warns = State.warns st; err = State.err st } in
+  elim (first_dup ns) [ | some x ↦ fail st0 (dup_param x) | none ↦ st0 ]
+
+-- A local function's closure is its name's value; an anonymous function's is the expression's.
+abbrev pub closure_fin : Bool → List Frame → List ℕ → Res × State → Res × State
+closure_fin lf env f r = cond lf (write env f r.0, r.1) r
+
+-- A closure resolved (none: a parameter isn't supported): a method's scope, inside the enclosing ones,
+-- with the captures' frame between them, which binds each local visible there to a new id of the
+-- closure's (after its parameters), which its body reads and assigns as its own. `go` resolves its body
+-- in the frames given (`res`, by the caller). Then the captures its body uses, and the enclosing scope's
+-- names again.
+abbrev pub closure_case : List (List ℕ) → List Frame → Bool → List ℕ → ℕ → Core → Core → State
+    → (List Frame → State → Res × State) → Res × State
+closure_case known env lf self at ps body st go = elim (params ps) [
+  | some pt ↦
+      let cs = caps_of env (length pt.0) in
+      let o = open_method known (cap_frame cs ∷ env) pt.0 (direct body) body (closure_st pt.0 cs st) in
+      let rb = go (o.0 ∷ cap_frame cs ∷ env) o.2 in
+      closure_fin lf env self
+        (r_closure self at (State.names rb.1) pt.1 (used_caps rb.0 cs) (block o.1 rb.0),
+         record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 })
+  | none ↦ closure_fin lf env self (r_bad, st)
 ]
 
 abbrev pub res : List (List ℕ) → List Frame → Bool → Core → State → Res × State
@@ -484,7 +591,10 @@ res known env h (method f at ps body) st = cond (at_top env) (elim (method_open 
       let back : State = record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 } in
       (r_method f at (State.names rb.1) mo.3 (block mo.1 rb.0), back)
   | none ↦ (r_bad, st)
-]) (r_bad, st)
+-- Below the top scope, a local function (#1578): its closure, which `f` takes.
+]) (closure_case known env true f at ps body st (λ e s. res known e true body s))
+-- An anonymous function (#1578).
+res known env h (lambda self at ps body) st = closure_case known env false self at ps body st (λ e s. res known e true body s)
 
 abbrev pub start : State
 start = record { names = []; warns = []; err = none }

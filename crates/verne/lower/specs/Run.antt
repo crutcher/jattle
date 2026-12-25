@@ -18,9 +18,11 @@ from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
 from Rattle.ir.specs use CodeInfo
 from Rattle.ir.specs.Linear use renumber
 from Rattle.eval.specs.Process use Process, Global, emit, uncaught, start, assigned, constant, declared, imported, Event, emit_all, log, soft_scope, with_bodies
+from Rattle.eval.specs.Process use Gen, set_naming
+from Rattle.lower.specs.Closures use named
 from Rattle.eval.specs.EvalIr use eval_ir, eval_ir_in, finished, out_of_fuel, Result as RunResult, prog_bodies
 from Rattle.lower.specs.Desugar use desugar, has_def
-from Rattle.lower.specs.Scopes use resolve, State, Error
+from Rattle.lower.specs.Scopes use resolve, State, Error, Res
 from RattleGenerated.Prelude use Result, Ok, Err
 from Rattle.lower.specs.Lower use lower, lower_at, defs_at, body_of, Def
 from native.List use length
@@ -52,12 +54,27 @@ names (g ∷ gs) = elim (Global.kind g) [ | assigned v ↦ Global.name g ∷ nam
 abbrev pub base_of : ℕ → a.Expr → ℕ
 base_of k e = cond (has_def (desugar e)) k 0
 
--- A statement lowered and numbered after `k` method bodies, with `known` the globals that exist; or the
--- lowering error.
-abbrev pub lower_stmt : List (List ℕ) → ℕ → a.Expr → Result CodeInfo Error
-lower_stmt known k e =
+-- Every global's name (#1578): the bindings a name lowering reserves (`h##0`) is not one of.
+abbrev pub all_names : List Global → List (List ℕ)
+all_names [] = []
+all_names (g ∷ gs) = Global.name g ∷ all_names gs
+
+-- A statement's resolved tree to lower, with `known` the globals that exist: when it defines anything
+-- (a closure is a definition), its closures named from Main's naming state `g`, `others` Main's bindings
+-- (#1578).
+abbrev pub stmt_tree : List (List ℕ) → List (List ℕ) → Gen → a.Expr → Res
+stmt_tree known others g e = cond (has_def (desugar e)) (named others g (resolve known (desugar e)).0).0 (resolve known (desugar e)).0
+
+-- Main's naming state after the statement is lowered.
+abbrev pub stmt_gen : List (List ℕ) → List (List ℕ) → Gen → a.Expr → Gen
+stmt_gen known others g e = cond (has_def (desugar e)) (named others g (resolve known (desugar e)).0).1 g
+
+-- A statement lowered and numbered after `k` method bodies, with `known` the globals that exist, and
+-- Main's bindings and naming state; or the lowering error.
+abbrev pub lower_stmt : List (List ℕ) → List (List ℕ) → Gen → ℕ → a.Expr → Result CodeInfo Error
+lower_stmt known others g k e =
   let q = resolve known (desugar e) in
-  elim (State.err q.1) [ | none ↦ Ok (renumber (lower_at (State.names q.1) (base_of k e) q.0)) | some x ↦ Err x ]
+  elim (State.err q.1) [ | none ↦ Ok (renumber (lower_at (State.names q.1) (base_of k e) (stmt_tree known others g e))) | some x ↦ Err x ]
 
 -- Method bodies lowered and numbered.
 abbrev pub bodies_code : List Def → List CodeInfo
@@ -66,10 +83,10 @@ bodies_code (d ∷ ds) = renumber (body_of d) ∷ bodies_code ds
 
 -- A statement's method bodies (#656), in the order its `define_method`s number them; none if it defines
 -- no method.
-abbrev pub stmt_bodies : List (List ℕ) → ℕ → a.Expr → List CodeInfo
-stmt_bodies known k e =
+abbrev pub stmt_bodies : List (List ℕ) → List (List ℕ) → Gen → ℕ → a.Expr → List CodeInfo
+stmt_bodies known others g k e =
   let q = resolve known (desugar e) in
-  cond (has_def (desugar e)) (bodies_code (defs_at (State.names q.1) (base_of k e) q.0)) []
+  cond (has_def (desugar e)) (bodies_code (defs_at (State.names q.1) (base_of k e) (stmt_tree known others g e))) []
 
 -- A statement's warnings, with `known` the globals that exist: each name, and where it is first
 -- assigned in its block (#360).
@@ -115,17 +132,21 @@ ended_of r = elim r.0 [
   | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) r.1) | ok w ↦ go_on w r.1 ]
 ]
 
--- A statement run once it has lowered (or not).
+-- A statement run once it has lowered (or not): it runs with Main's naming state as its lowering left
+-- it (#1578).
 abbrev pub after_lower : ℕ → a.Expr → Process → Result CodeInfo Error → Step
 after_lower fuel e p lo = elim lo [
   | Err x ↦ stop (lowering_error x) p
   | Ok ci ↦ ended_of (run_code fuel ci
-      (next_bodies (Process.bodies p) (has_def (desugar e)) (stmt_bodies (names (Process.globals p)) (length (prog_bodies (Process.bodies p))) e))
-      (emit_all (logs_of (stmt_warns (names (Process.globals p)) e)) p))
+      (next_bodies (Process.bodies p) (has_def (desugar e))
+        (stmt_bodies (names (Process.globals p)) (all_names (Process.globals p)) (Process.naming p) (length (prog_bodies (Process.bodies p))) e))
+      (emit_all (logs_of (stmt_warns (names (Process.globals p)) e))
+        (set_naming (stmt_gen (names (Process.globals p)) (all_names (Process.globals p)) (Process.naming p) e) p)))
 ]
 
 abbrev pub run_one : ℕ → a.Expr → Process → Step
-run_one fuel e p = after_lower fuel e p (lower_stmt (names (Process.globals p)) (length (prog_bodies (Process.bodies p))) e)
+run_one fuel e p = after_lower fuel e p
+  (lower_stmt (names (Process.globals p)) (all_names (Process.globals p)) (Process.naming p) (length (prog_bodies (Process.bodies p))) e)
 
 -- The statements run in turn from process `p`, each with `fuel` steps; `v` is the value of the last
 -- one run so far.

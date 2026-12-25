@@ -1279,6 +1279,7 @@ fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
             emit(LStmt::Atom(LOperand::Global(Module::Main, f)), b)
         }
         Res::Method(f, at, ns, ts, body) => method_node(f, at, ns, ts, *body, b),
+        Res::Closure(t, at, ns, ts, cs, body) => closure_node(t, at, ns, ts, cs, *body, b),
         Res::TypeDecl(t, s) => {
             emit_(LStmt::DeclareType(t, sup_operand(s)), b);
             LOperand::Literal(Value::Nothing)
@@ -1420,8 +1421,125 @@ fn method_node(f: Vec<u8>, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, 
         return unsupported(b);
     }
     declared(&f, b);
-    method_def(copy(&f), at, ns, ts, body, b);
+    hoist(&body, b);
+    method_def(copy(&f), at, ns, ts, strip(&body), b);
     emit(LStmt::Atom(LOperand::Global(Module::Main, f)), b)
+}
+
+// ---- Closures (#1578)
+
+/// Whether a closure is lowered yet (`lw.closure_ok`): no capture used, its parameters' kinds allowed.
+fn closure_ok(ts: &[Option<PType>], cs: &[(Vec<u8>, usize, usize)]) -> bool
+    ensures { result ≡ lw.closure_ok ts.now cs.now }
+{
+    match cs.split_first() {
+        None => va_ok(ts),
+        Some(_) => false,
+    }
+}
+
+/// A method's or closure's body, its closures made where they stand (`lw.strip`).
+fn strip(r: &Res) -> Res
+    ensures { result ≡ lw.strip r.now }
+{
+    match r {
+        Res::Closure(t, _, _, ts, cs, _) => {
+            if closure_ok(ts, cs) { Res::New(copy(t), Vec::new(), Vec::new()) } else { Res::Bad }
+        }
+        Res::App(p) => Res::App(Box::new((strip(&p.0), strip(&p.1)))),
+        Res::SetSlot(k, v) => Res::SetSlot(*k, Box::new(strip(v))),
+        Res::SetGlobal(x, v) => Res::SetGlobal(copy(x), Box::new(strip(v))),
+        Res::Block(ids, body) => Res::Block(ids.to_vec(), Box::new(strip(body))),
+        Res::Init(k, p) => Res::Init(*k, Box::new((strip(&p.0), strip(&p.1)))),
+        Res::Loop(l, p) => Res::Loop(*l, Box::new((strip(&p.0), strip(&p.1)))),
+        Res::Seq(p) => Res::Seq(Box::new((strip(&p.0), strip(&p.1)))),
+        Res::SsaLet(x, p) => Res::SsaLet(copy(x), Box::new((strip(&p.0), strip(&p.1)))),
+        Res::Destructure(p) => Res::Destructure(Box::new((strip(&p.0), strip(&p.1)))),
+        other => crate::reval::dup_res(other),
+    }
+}
+
+/// A closure's method (`lw.closure_method`): its types after the closure's own, its `define_method` with
+/// no name, its body kept, the world advanced.
+fn closure_method(t: &[u8], at: usize, ns: &[Vec<u8>], ts: &[Option<PType>], body: &Res, b: &mut Build)
+    ensures { b.new ≡ lw.closure_method t.now at ns.now ts.now body.now b.old }
+{
+    let isva = last_va(ts);
+    let mut ops = type_ops(ts, b);
+    let k = b.base.saturating_add(b.defs.len());
+    let mut all: Vec<LOperand> = Vec::new();
+    all.push(LOperand::Global(Module::Main, copy(t)));
+    all.append(&mut ops);
+    emit_(LStmt::DefineMethod(Vec::new(), all, k), b);
+    b.defs.push(Def { names: crate::reval::copy_names(ns), nargs: ts.len().saturating_add(1), isva, body: strip(body), site: at });
+    emit_(LStmt::LatestWorld, b);
+}
+
+/// A closure's type, the world advanced (`lw.closure_type`).
+fn closure_type(t: &[u8], b: &mut Build)
+    ensures { b.new ≡ lw.closure_type t.now b.old }
+{
+    emit_(LStmt::DeclareStruct(copy(t), LOperand::Global(Module::Core, b"Function".to_vec()), false, Vec::new(), Vec::new()), b);
+    emit_(LStmt::LatestWorld, b);
+}
+
+/// The types and methods of the closures in a tree, in naming order (`lw.hoist`).
+fn hoist(r: &Res, b: &mut Build)
+    ensures { b.new ≡ lw.hoist r.now b.old }
+{
+    match r {
+        Res::Closure(t, at, ns, ts, cs, body) => {
+            if closure_ok(ts, cs) {
+                closure_type(t, b);
+                hoist(body, b);
+                closure_method(t, *at, ns, ts, body, b);
+            }
+        }
+        Res::App(p) => {
+            hoist(&p.0, b);
+            hoist(&p.1, b);
+        }
+        Res::SetSlot(_, v) => hoist(v, b),
+        Res::SetGlobal(_, v) => hoist(v, b),
+        Res::Block(_, body) => hoist(body, b),
+        Res::Init(_, p) => {
+            hoist(&p.0, b);
+            hoist(&p.1, b);
+        }
+        Res::Loop(_, p) => {
+            hoist(&p.0, b);
+            hoist(&p.1, b);
+        }
+        Res::Seq(p) => {
+            hoist(&p.0, b);
+            hoist(&p.1, b);
+        }
+        Res::SsaLet(_, p) => {
+            hoist(&p.0, b);
+            hoist(&p.1, b);
+        }
+        Res::Destructure(p) => {
+            hoist(&p.0, b);
+            hoist(&p.1, b);
+        }
+        _ => {}
+    }
+}
+
+/// A closure where it stands at top level (`lw.closure_node`): its type and method, then a new instance.
+fn closure_node(t: Vec<u8>, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, cs: Vec<(Vec<u8>, usize, usize)>, body: Res, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.closure_node t at ns ts cs body b.old).0 }
+    ensures { b.new ≡ (lw.closure_node t at ns ts cs body b.old).1 }
+{
+    if !closure_ok(&ts, &cs) {
+        return unsupported(b);
+    }
+    closure_type(&t, b);
+    hoist(&body, b);
+    closure_method(&t, at, &ns, &ts, &body, b);
+    let mut xs: Vec<LOperand> = Vec::new();
+    xs.push(LOperand::Global(Module::Main, t));
+    emit(LStmt::NewStruct(xs), b)
 }
 
 /// A method's `define_method` and its body kept, the world advanced (`lw.method_def`).

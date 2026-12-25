@@ -9,6 +9,7 @@ use syntax::parser::same_head;
 use syntax::tree::Head;
 
 ghost { use Rattle.lower.specs.Scopes as sc };
+ghost { use Rattle.lower.specs.Desugar as ds };
 ghost { from native.List use length };
 
 /// What a name is bound to in a frame (`sc.Bound`).
@@ -134,6 +135,10 @@ pub enum Res {
     /// each flagged one converted to its field's type first (the converting constructor's).
     New(Vec<u8>, Vec<Vec<u8>>, Vec<bool>),
     Method(Vec<u8>, usize, Vec<Vec<u8>>, Vec<Option<PType>>, Box<Res>),
+    /// A closure (#1578): its name, where it starts, its body's binding names by id, its parameters'
+    /// types, the captures its body uses (a name, its id in the body, the enclosing scope's id), and its
+    /// body, in an id space of its own.
+    Closure(Vec<u8>, usize, Vec<Vec<u8>>, Vec<Option<PType>>, Vec<(Vec<u8>, usize, usize)>, Box<Res>),
     Bad,
 }
 
@@ -166,6 +171,7 @@ impl Model for Res {
     ghost TypeDecl = { sc.r_type_decl };
     ghost StructDecl = { sc.r_struct_decl };
     ghost New = { sc.r_new };
+    ghost Closure = { sc.r_closure };
     ghost Bad = { sc.r_bad };
 }
 
@@ -285,6 +291,8 @@ fn direct(c: &Core) -> Direct
             let mine = Direct { assigned: crate::pnames(&p.0), decls: Vec::new() };
             join(mine, direct(&p.1))
         }
+        // A method assigns its function's name (#1578): below the top scope, a local function's.
+        Core::Method(f, _, _) => Direct { assigned: one(copy(f)), decls: Vec::new() },
         _ => none_direct(),
     }
 }
@@ -681,6 +689,7 @@ fn jl_first(c: &Core) -> Option<Error>
         }
         Core::KwRepeat => Some(Error::RepeatedKw),
         Core::Method(_, _, p) => jl_first(&p.1),
+        Core::Lambda(_, _, p) => jl_first(&p.1),
         _ => None,
     }
 }
@@ -709,6 +718,7 @@ fn has_invalid(c: &Core) -> bool
         Core::SsaLet(_, p) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::Destructure(p, _) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::Method(_, _, p) => has_invalid(&p.1),
+        Core::Lambda(_, _, p) => has_invalid(&p.1),
         Core::Invalid => true,
         _ => false,
     }
@@ -829,9 +839,15 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             if at_top(env) { (Res::StructDecl(at, t, s, m, ns, ts), st) } else { (Res::Bad, st) }
         }
         Core::Param(_, _) => (Res::Bad, st),
+        Core::Lambda(f, at, p) => {
+            let (ps, body) = *p;
+            closure_res(known, env, false, f, at, ps, body, st)
+        }
         Core::Method(f, at, p) => {
             if !at_top(env) {
-                return (Res::Bad, st);
+                // A local function (#1578): its closure, which `f` takes.
+                let (ps, body) = *p;
+                return closure_res(known, env, true, f, at, ps, body, st);
             }
             let (ps, body) = *p;
             if let None = params(&ps) {
@@ -848,6 +864,191 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
                     (Res::Method(f, at, names, ts, Box::new(Res::Block(ids, Box::new(rb)))), State { names: outer, warns, err })
                 }
             }
+        }
+    }
+}
+
+// ---- Closures (#1578)
+
+/// A frame's bindings, copied.
+fn copy_binds(bs: &[(Vec<u8>, Bound)]) -> Vec<(Vec<u8>, Bound)>
+    ensures { result ≡ bs.now }
+{
+    let mut out: Vec<(Vec<u8>, Bound)> = Vec::new();
+    for b in bs {
+        out.push((copy(&b.0), b.1));
+    }
+    out
+}
+
+/// The enclosing frames' bindings, innermost first (`sc.all_binds`).
+fn all_binds(env: &[Frame]) -> Vec<(Vec<u8>, Bound)>
+    ensures { result ≡ sc.all_binds env.now }
+{
+    let mut out: Vec<(Vec<u8>, Bound)> = Vec::new();
+    for f in env {
+        let mut more = copy_binds(&f.binds);
+        out.append(&mut more);
+    }
+    out
+}
+
+/// The locals among the bindings, each name's innermost (`sc.visible_in`).
+fn visible(bs: &[(Vec<u8>, Bound)]) -> Vec<(Vec<u8>, usize)>
+    ensures { result ≡ sc.visible_in [] bs.now }
+{
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut out: Vec<(Vec<u8>, usize)> = Vec::new();
+    for b in bs {
+        if !has(&seen, &b.0) {
+            seen.push(copy(&b.0));
+            match b.1 {
+                Bound::Local(k) => out.push((copy(&b.0), k)),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Possible captures (`sc.cap_ids`): each visible local with an id of the closure's from `i`.
+fn cap_ids(i: usize, vs: Vec<(Vec<u8>, usize)>) -> Vec<(Vec<u8>, usize, usize)>
+    ensures { result ≡ sc.cap_ids i vs }
+{
+    let mut out: Vec<(Vec<u8>, usize, usize)> = Vec::new();
+    let mut j = i;
+    for v in vs {
+        let (x, k) = v;
+        out.push((x, j, k));
+        j = j.saturating_add(1);
+    }
+    out
+}
+
+/// A closure's possible captures below the frames, after its `n` parameters (`sc.caps_of`).
+fn caps_of(env: &[Frame], n: usize) -> Vec<(Vec<u8>, usize, usize)>
+    ensures { result ≡ sc.caps_of env.now n }
+{
+    cap_ids(n.saturating_add(1), visible(&all_binds(env)))
+}
+
+/// The captures' frame's bindings (`sc.cap_binds`).
+fn cap_binds(cs: &[(Vec<u8>, usize, usize)]) -> Vec<(Vec<u8>, Bound)>
+    ensures { result ≡ sc.cap_binds cs.now }
+{
+    let mut out: Vec<(Vec<u8>, Bound)> = Vec::new();
+    for c in cs {
+        out.push((copy(&c.0), Bound::Local(c.1)));
+    }
+    out
+}
+
+/// The captures' names (`sc.cap_names`).
+fn cap_names(cs: &[(Vec<u8>, usize, usize)]) -> Vec<Vec<u8>>
+    ensures { result ≡ sc.cap_names cs.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for c in cs {
+        out.push(copy(&c.0));
+    }
+    out
+}
+
+/// Whether a closure's captures take binding `k` (`sc.caps_use`).
+fn caps_use(k: usize, cs: &[(Vec<u8>, usize, usize)]) -> bool
+    ensures { result ≡ sc.caps_use k cs.now }
+{
+    for c in cs {
+        if c.2 == k {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a resolved tree uses binding `k` of its id space (`sc.uses`).
+pub fn uses_slot(k: usize, r: &Res) -> bool
+    ensures { result ≡ sc.uses k r.now }
+{
+    match r {
+        Res::Slot(j) => *j == k,
+        Res::SetSlot(j, v) => (*j == k) | uses_slot(k, v),
+        Res::TakeSlot(j) => *j == k,
+        Res::App(p) => uses_slot(k, &p.0) | uses_slot(k, &p.1),
+        Res::SetGlobal(_, v) => uses_slot(k, v),
+        Res::Block(_, b) => uses_slot(k, b),
+        Res::Init(j, p) => (*j == k) | uses_slot(k, &p.0) | uses_slot(k, &p.1),
+        Res::Loop(_, p) => uses_slot(k, &p.0) | uses_slot(k, &p.1),
+        Res::Seq(p) => uses_slot(k, &p.0) | uses_slot(k, &p.1),
+        Res::SsaLet(_, p) => uses_slot(k, &p.0) | uses_slot(k, &p.1),
+        Res::Destructure(p) => uses_slot(k, &p.0) | uses_slot(k, &p.1),
+        Res::Closure(_, _, _, _, cs, _) => caps_use(k, cs),
+        _ => false,
+    }
+}
+
+/// The captures a closure's body uses (`sc.used_caps`).
+fn used_caps(b: &Res, cs: Vec<(Vec<u8>, usize, usize)>) -> Vec<(Vec<u8>, usize, usize)>
+    ensures { result ≡ sc.used_caps b.now cs }
+{
+    let mut out: Vec<(Vec<u8>, usize, usize)> = Vec::new();
+    for c in cs {
+        if uses_slot(c.1, b) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A closure's state as its body starts (`sc.closure_st`).
+fn closure_st(ns: &[Vec<u8>], cs: &[(Vec<u8>, usize, usize)], st: State) -> State
+    ensures { result ≡ sc.closure_st ns.now cs.now st }
+{
+    let State { names: _, warns, err } = st;
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    names.push(b"#self#".to_vec());
+    let mut rest = crate::reval::copy_names(ns);
+    names.append(&mut rest);
+    let mut capn = cap_names(cs);
+    names.append(&mut capn);
+    let mut st0 = State { names, warns, err };
+    if let Some(x) = first_dup(ns) {
+        fail(&mut st0, Error::DupParam(x));
+    }
+    st0
+}
+
+/// A local function's closure is its name's value; an anonymous function's is the expression's
+/// (`sc.closure_fin`).
+fn closure_fin(lf: bool, env: &[Frame], f: Vec<u8>, r: Res, st: State) -> (Res, State)
+    ensures { result ≡ sc.closure_fin lf env.now f (r, st) }
+{
+    if lf { (write(env, f, r), st) } else { (r, st) }
+}
+
+/// A closure resolved (`sc.closure_case`, its body by `sc.res`): a local function's when `lf`.
+fn closure_res(known: &[Vec<u8>], env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at: usize, ps: Core, body: Core, st: State) -> (Res, State)
+    ensures { result ≡ sc.closure_case known.now env.old lf f at ps body st (λ e s. sc.res known.now e true body s) }
+    ensures same { env.new ≡ env.old }
+{
+    match params(&ps) {
+        None => closure_fin(lf, env, f, Res::Bad, st),
+        Some((ns, ts)) => {
+            let cs = caps_of(env, ns.len());
+            let outer = crate::reval::copy_names(&st.names);
+            let st0 = closure_st(&ns, &cs, st);
+            let d = direct(&body);
+            env.insert(0, Frame { top: false, binds: cap_binds(&cs) });
+            let (fr, ids, st1) = open_method(known, env, &ns, &d, &body, st0);
+            env.insert(0, fr);
+            let (rb, st2) = res(known, env, true, body, st1);
+            env.remove(0);
+            env.remove(0);
+            let State { names, warns, err } = st2;
+            let used = used_caps(&rb, cs);
+            let g = copy(&f);
+            let r = Res::Closure(f, at, names, ts, used, Box::new(Res::Block(ids, Box::new(rb))));
+            closure_fin(lf, env, g, r, State { names: outer, warns, err })
         }
     }
 }

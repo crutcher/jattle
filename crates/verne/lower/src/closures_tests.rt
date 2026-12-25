@@ -1,0 +1,159 @@
+//! Closures lowered (#1578): anonymous and local functions run as Julia runs them, their types named as
+//! Julia 1.14.0-rc1 names them, from Main's naming state across a program's statements.
+
+use base::values::{Exception, Value};
+use eval::eval_ir::{Root, Run};
+use eval::process::{stdout_of, Process};
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+
+use crate::parse_top;
+use crate::run::{run_program_by, Ended};
+
+/// A program run through lowering by evaluator `root` (#921): how it ended and the process after (none
+/// if it doesn't parse or lower).
+fn run_closures(root: Root, src: &[u8]) -> Option<(Run, Process)> {
+    if src.len() >= 0x1000000000000000 {
+        return None;
+    }
+    match parse_top(src) {
+        Some(top) => {
+            let (ended, p) = run_program_by(root, 1000000, top);
+            match ended {
+                Ended::Ran(o) => Some((Run::Finished(o), p)),
+                Ended::RanOut => Some((Run::OutOfFuel, p)),
+                Ended::LoweringError(_) => None,
+            }
+        }
+        None => None,
+    }
+}
+
+/// How a program ended, and what it printed, by evaluator `root`.
+fn ended_by(root: Root, src: &[u8]) -> Option<(Run, Vec<u8>)> {
+    match run_closures(root, src) {
+        Some((r, p)) => {
+            let mut out = Vec::new();
+            stdout_of(&p.trace, &mut out);
+            Some((r, out))
+        }
+        None => None,
+    }
+}
+
+/// How a program ended, and what it printed, by the recursion.
+fn ended(src: &[u8]) -> Option<(Run, Vec<u8>)> {
+    ended_by(Root::Recursion, src)
+}
+
+/// The names of Main's bindings that start with `#`, in order, joined by spaces: the closures' types.
+fn hashed(src: &[u8]) -> String {
+    let mut s = String::new();
+    if let Some((_, p)) = run_closures(Root::Recursion, src) {
+        for g in &p.globals {
+            if g.name.len() > 0 && g.name[0] == b'#' {
+                if s.len() > 0 {
+                    s.push(' ');
+                }
+                for &b in &g.name {
+                    s.push(b as char);
+                }
+            }
+        }
+    }
+    s
+}
+
+fn text(t: &str) -> String {
+    let mut s = String::new();
+    s.push_str(t);
+    s
+}
+
+fn printed(t: &[u8]) -> Option<(Run, Vec<u8>)> {
+    Some((Run::returned(Value::Nothing), t.to_vec()))
+}
+
+/// Anonymous functions, `function (x) … end`, a closure passed to a function, a local function in a
+/// `let`, a closure in a method's body, and closures of closures: each called, as Julia prints them.
+#[test]
+#[partial]
+fn runs_closures() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, ended(b"f = x -> x + 1\nprintln(f(2))\n"), eq(printed(b"3\n")));
+        expect_that_pure!(log, ended(b"g = function (a, b) a * b end\nprintln(g(3, 4))\n"), eq(printed(b"12\n")));
+        expect_that_pure!(log, ended(b"function apply(h, v)\n  h(v)\nend\nprintln(apply(y -> y * 10, 5))\n"), eq(printed(b"50\n")));
+        expect_that_pure!(log, ended(b"let\n  sq(z) = z * z\n  println(sq(7))\nend\n"), eq(printed(b"49\n")));
+        expect_that_pure!(log, ended(b"function outer(n)\n  h = y -> y * 2\n  h(n) + 1\nend\nprintln(outer(4))\n"), eq(printed(b"9\n")));
+        // A closure in a closure's body, defined before the outer one's method.
+        expect_that_pure!(log, ended(b"f = x -> (g = y -> y + 1; g(x) * 2)\nprintln(f(3))\n"), eq(printed(b"8\n")));
+        // Typed parameters dispatch: a closure has one method, so a call of another type has none.
+        expect_that_pure!(log, ended(b"f = (x::Int) -> x + 1\nprintln(f(1))\n"), eq(printed(b"2\n")));
+        // A closure called with the wrong number of arguments: Julia's `MethodError`, not shown yet.
+        expect_that_pure!(log, ended(b"f = x -> x\nf(1, 2)\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        // A closure that uses a variable of an enclosing scope: captures come in a later layer.
+        expect_that_pure!(log, ended(b"let\n  a = 1\n  f = x -> x + a\n  f(1)\nend\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        Ok(())
+    }).finish()
+}
+
+/// The machine's root (#921) runs closures as the recursion does.
+#[test]
+#[partial]
+fn runs_closures_by_the_machine() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let progs: [&[u8]; 5] = [
+            b"f = x -> x + 1\nprintln(f(2))\n",
+            b"function apply(h, v)\n  h(v)\nend\nprintln(apply(y -> y * 10, 5))\n",
+            b"f = x -> (g = y -> y + 1; g(x) * 2)\nprintln(f(3))\n",
+            b"let\n  sq(z) = z * z\n  println(sq(7))\nend\n",
+            b"f = x -> x\nf(1, 2)\n",
+        ];
+        for src in progs {
+            expect_that_pure!(log, ended_by(Root::Machine, src), eq(ended_by(Root::Recursion, src)));
+        }
+        Ok(())
+    }).finish()
+}
+
+/// The closures' type names, as rc1 names them for the same program (run as a file; `names(Main; all =
+/// true)` filtered to `#`, less rc1's own `#outer` and its `##meta#` binding):
+///
+/// ```julia
+/// f = x -> x + 1                                  # #1#2
+/// g = function (a, b) a * b end                   # #3#4
+/// function outer(n)                               # inside a named function: outer's reserved names
+///     h = y -> y * 2                              # #outer##0#outer##1, the counter left alone
+///     h(n) + 1
+/// end
+/// let
+///     sq(z) = z * z                               # #sq#sq##0
+///     sq(3)
+/// end
+/// k = (x -> x, y -> y)                            # #5#6, #7#8: the counter, across statements
+/// ```
+#[test]
+#[partial]
+fn names_closures_as_rc1_does() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let src = b"f = x -> x + 1\ng = function (a, b) a * b end\nfunction outer(n)\n    h = y -> y * 2\n    h(n) + 1\nend\nlet\n    sq(z) = z * z\n    sq(3)\nend\nk = (x -> x, y -> y)\n";
+        expect_that_pure!(log, hashed(src), eq(text("#1#2 #3#4 #outer##0#outer##1 #sq#sq##0 #5#6 #7#8")));
+        // A closure's body's closure, named after it: rc1 gives `#1#2`, then `#3#4`.
+        expect_that_pure!(log, hashed(b"f = x -> (y -> y)\n"), eq(text("#1#2 #3#4")));
+        Ok(())
+    }).finish()
+}
