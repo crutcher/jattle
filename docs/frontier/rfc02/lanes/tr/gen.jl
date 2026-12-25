@@ -335,8 +335,12 @@ function sreg(g, i)
     x.op === :const && return constreg(g, x.imm)
     x.op in (:input, :dim) && return inputreg(g, x)
     if g.mode[end] === :serial && kindof(g, i) === :A && !any(d -> haskey(d, i), g.scopes[g.base+1:end])
-        r = find(g, -i); r === nothing && error("an affine value has no column in serial code")
-        d = new(g, :s); out!(g, "LDL", d, r); return note!(g, i, d)
+        r = find(g, -i); d = new(g, :s)
+        if r !== nothing; out!(g, "LDL", d, r); return note!(g, i, d); end
+        r = find(g, i)               # its number for lane 0
+        if r !== nothing; out!(g, "LNA", d, r, sreg(g, g.step[i])); return note!(g, i, d); end
+        x.op in (:phi, :out) && error("an affine value isn't there in serial code")
+        rs = [sreg(g, a) for a in x.args]; out!(g, string(x.op), d, rs...); return note!(g, i, d)
     end
     r = find(g, i)
     if r !== nothing
@@ -907,11 +911,12 @@ function group!(g, q)
             end
         end
     end
-    for n in gr.nodes, a in node(g, n).args; ing(a) || kindof(g, a) === :U || operand_(g, a); end
-    for f in gr.phis; a = L.next[node(g, f).imm[2]]; ing(a) || kindof(g, a) === :U || operand_(g, a); end
+    outside(a) = ing(a) ? nothing : kindof(g, a) === :V ? operand_(g, a) : kindof(g, a) === :A ? (sreg(g, a); sreg(g, g.step[a])) : ready(g, a) ? sreg(g, a) : nothing
+    for n in gr.nodes; foreach(outside, node(g, n).args); end
+    for f in gr.phis; outside(L.next[node(g, f).imm[2]]); end
     for it in gr.items
-        foreach(z -> ing(z[1]) || kindof(g, z[1]) === :U || operand_(g, z[1]), it.guard)
-        it.kind === :store && foreach(z -> ing(z) || kindof(g, z) === :U || operand_(g, z), [it.what[2]; [v[2] for v in it.what[3]]])
+        foreach(z -> outside(z[1]), it.guard)
+        it.kind === :store && foreach(outside, [it.what[2]; [v[2] for v in it.what[3]]])
     end
     cols = Dict{Int,R}(i => new(g, node(g, i).bool ? :b : :v) for i in gr.nodes if column(i))
     for (_, d) in cols; push!(g.keep, (d, here(g))); end

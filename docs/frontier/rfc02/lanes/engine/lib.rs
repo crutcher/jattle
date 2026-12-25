@@ -27,7 +27,7 @@ const GO: u32 = 0; const LEFT: u32 = 1; const STOP: u32 = 2;
 macro_rules! ops { ($($name:ident)*) => { #[allow(non_camel_case_types, clippy::upper_case_acronyms)] #[derive(Copy, Clone, PartialEq)] #[repr(u32)] enum C { $($name),* } const NAMES: &[&str] = &[$(stringify!($name)),*]; }; }
 ops! {
     NOP ULOOP UIF LEAVES FAILS BLOCK CAPN CAPU EVB EVA VLOOP LVB CAPV CAPS CAPB CAPK PK PKB LASTV LASTB LASTA ADVA SWAP CLRB IDX
-    SER LDL LDB STL STB SEV LDC LDG LDS STC STG STS SSTS OUT FLUSH OWN BAND BOR BXOR BNOT BANDN BFILL CMPA FOLD GFOLD VFOLD
+    SER LNA LDL LDB STL STB SEV LDC LDG LDS STC STG STS SSTS OUT FLUSH OWN BAND BOR BXOR BNOT BANDN BFILL CMPA FOLD GFOLD VFOLD
     mov add sub mul and or xor shl lshr ashr sdiv udiv srem urem ctpop ctlz cttz bswap bitrev eq ne slt sle ult ule not select
     fadd fsub fmul fdiv fneg fabs fsqrt ffloor fceil ftrunc frint fma fmin fmax fcopysign feq fne flt fle
     hadd hsub hmul hdiv hneg habs hsqrt hfloor hceil htrunc hrint hma hmin hmax hcopysign heq hne hlt hle
@@ -200,6 +200,7 @@ impl Machine {
                     while l < n { self.lane = l; if self.run(pc, i[1] as usize) == LEFT { break; } l += 1; }
                     pc = i[1] as usize;
                 }
+                C::LNA => { let x = self.s(i[2]).wrapping_add(self.s(i[3]).wrapping_mul(self.lane as u64)); self.set(i[1], x); }
                 C::LDL => { let x = *self.r[i[2] as usize].add(self.lane); self.set(i[1], x); }
                 C::LDB => { let l = self.lane; let x = *self.r[i[2] as usize].add(l / 64) >> (l % 64) & 1; self.set(i[1], x); }
                 C::STL => { let x = self.s(i[2]); *self.r[i[1] as usize].add(self.lane) = x; }
@@ -336,7 +337,7 @@ impl Machine {
     /// Turns of a loop as lanes. i = [op, end, exits, latch, which, may store before the end]
     unsafe fn block(&mut self, i: &[u32; 8], pc: usize) -> u32 { unsafe {
         let (end, exits, latch) = (i[1] as usize, i[2] as usize, i[3] as usize);
-        let mut cap = B; let mut limit = B;
+        let mut cap = B; let mut limit = B; let around = (self.n, self.inner);
         loop {
             self.n = cap; self.ev = false; self.inner = false; self.live = 0; self.bids = std::ptr::null(); self.cids = std::ptr::null(); self.clash = false;
             self.logging = i[5] != 0 && cap > 1; self.log.clear(); for r in self.ranges.iter_mut() { r.any = false; }
@@ -351,7 +352,7 @@ impl Machine {
             if self.ev && self.n == self.ev_lane + 1 {
                 if self.ev_fail { self.site = self.ev_k; return STOP; }
                 if i[4] != 0 { self.set(i[4], self.ev_k as u64); }
-                self.run(exits, latch); return GO;
+                self.run(exits, latch); (self.n, self.inner) = around; self.ev = false; return GO;
             }
             self.run(latch, end);
             cap = if cap < limit { 1 } else { limit };

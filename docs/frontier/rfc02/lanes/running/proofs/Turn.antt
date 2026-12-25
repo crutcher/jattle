@@ -1,0 +1,71 @@
+-- One turn of the loop, for any instruction.
+from RattleGenerated.Prelude use ThisTarget
+mod Turn ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Sequences.Slice use LendsBetween
+from Rattle.running.crate.invariants use Going
+from Rattle.running.specs.Base use Fits, Lane, Made, cell
+from RattleOwnership.References use MutValue
+from native.List use drop, elements, length, lengths, take
+from std.List use List, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (z mid : List ℕ) (q : ℕ) (size : length z ≡ 8) (room : q + 8 ≤ length mid) where
+  -- The slice after a vector is stored at `q`, as `index_mut` and `copy_to_slice` leave it.
+  abbrev pub stored : List ℕ
+  stored = (take q (take (q + 8) mid) ++ (z ++ drop 8 (drop q (take (q + 8) mid)))) ++ drop (q + 8) mid
+
+  pub before : (l : ℕ) → l < q → cell stored l ≡ cell mid l
+  before l h = grind (elements, lengths)
+
+  pub within : (i : ℕ) → i < 8 → cell stored (q + i) ≡ cell z i
+  within i h = grind (elements, lengths)
+
+  pub beyond : (l : ℕ) → q + 8 ≤ l → cell stored l ≡ cell mid l
+  beyond l h = grind (elements, lengths)
+
+  turned : {allowed : Lane} {n : ℕ} {a b c old : List ℕ}
+      → Going allowed n q a b c old mid
+      → q < n
+      → ((i : ℕ) → i < 8 → allowed (cell a (q + i)) (cell b (q + i)) (cell c (q + i)) (cell z i))
+      → Going allowed n (q + 8) a b c old stored
+  turned {allowed} {a} {b} {c} {old} (made, whole, _) more each =
+      (record {
+        same_length = grind (lengths, made.same_length);
+        written = λ l h. split l (cases l h);
+        kept = λ l h. beyond l h ∙ made.kept l omega;
+      }, omega, omega)
+    where
+      cases : (l : ℕ) → l < q + 8 → (l < q) ⊎ ((i : ℕ) × (i < 8) × (l ≡ q + i))
+      cases l h = let either : (l < q) ⊎ (q ≤ l) = omega in elim either [ inl low ↦ inl low | inr high ↦ inr (l - q, omega, omega) ]
+      split : (l : ℕ) → (l < q) ⊎ ((i : ℕ) × (i < 8) × (l ≡ q + i)) → allowed (cell a l) (cell b l) (cell c l) (cell stored l)
+      split l (inl low) = subst (allowed _ _ _) (sym (before l low)) (made.written l low)
+      split l (inr (i, small, is)) =
+          subst (λ l. allowed (cell a l) (cell b l) (cell c l) (cell stored l)) (sym is)
+            (subst (allowed _ _ _) (sym (within i small)) (each i small))
+
+-- What `index_mut` and `copy_to_slice` leave, put together.
+pub after_store : (q : ℕ) (mid : List ℕ) {new z : List ℕ} {part : MutValue (List ℕ)}
+    → LendsBetween (record { old = mid; new = new }) q (q + 8) part
+    → part.new ≡ z ++ drop 8 part.old
+    → new ≡ (take q (take (q + 8) mid) ++ (z ++ drop 8 (drop q (take (q + 8) mid)))) ++ drop (q + 8) mid
+after_store q mid {z} (lent, back) copied =
+    back ∙ ap (λ p. (take q (take (q + 8) mid) ++ p) ++ drop (q + 8) mid) (copied ∙ ap (λ o. z ++ drop 8 o) lent)
+
+-- An instruction owes only its lanes: what each word of its vector is.
+pub turn : {allowed : Lane} {n q next : ℕ} {a b c old mid new z : List ℕ} {part : MutValue (List ℕ)}
+    → Fits n a b c old
+    → Going allowed n q a b c old mid
+    → q < n
+    → LendsBetween (record { old = mid; new = new }) q (q + 8) part
+    → part.new ≡ z ++ drop 8 part.old
+    → next ≡ q + 8
+    → length z ≡ 8
+    → ((i : ℕ) → i < 8 → allowed (cell a (q + i)) (cell b (q + i)) (cell c (q + i)) (cell z i))
+    → Going allowed n next a b c old new
+turn {n} {q} {a} {b} {c} {old} {mid} {z} fits going more lends copied on size each =
+    let room : q + 8 ≤ length mid = omega (fits.in_d, going.0.same_length, going.1, going.2) in
+    subst (λ q. Going _ n q a b c old _) (sym on)
+      (subst (Going _ n (q + 8) a b c old) (sym (after_store q mid lends copied)) (turned z mid q size room going more each))
