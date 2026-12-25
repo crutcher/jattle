@@ -63,6 +63,18 @@ Every operation in #97's list is done. Text is [`numtext`](../../util/numtext)'s
   (`root_value`), with `halves-even` and `halves-odd` matching Rust's truncated `k % 2` and `k / 2`
   with the spec's `modulo` and `floor_div`.
 
+- **The exponential and the logarithm** (#1449; the code is still to come). Neither has a rational
+  value to round, so the spec states one textbook fact: the Taylor brackets of `e^z` for a rational
+  `z ≥ 0`, `L_n(z) ≤ e^z ≤ L_n(z) + z^n/n!` when `2z ≤ n + 1`. The real value enters only as the cut
+  these brackets make. `e^y` is `(e^z)^(2^j)` at `z = y/2^j`, so the brackets raised to `2^j` bound it
+  too. The spec fixes `j` by the size of `y` (`exp_level`), which puts `z` below 1/2.
+  - `ExpAbove` and `ExpBelow` say that a bracket shows `e^(±a/d)` above or below a ratio.
+  - `ExpValue` rounds the midpoint of any interval `(n, n+1)·2^E` that the cut puts `e^x` strictly
+    inside, with `n` of at least `p + 1` bits, as for quotients. `LogValue` does the same with `x`
+    between the exponentials of the interval's ends.
+  - `lemmas/Exp.antt` proves the cut consistent: every lower bracket is at most every upper one
+    (`exp-cut`), so a certified interval of one width is the only one (`exp-in-unique`).
+
 ## Representation
 
 `BigFloat { precision, class, negative, mantissa, exponent }`, with the invariant
