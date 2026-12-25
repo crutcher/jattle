@@ -1,5 +1,5 @@
 /**
- * Julia's name for each of Verne's token kinds, as JuliaSyntax prints them (#829: ported from
+ * Julia's name for each of Verne's token kinds and tree heads, as JuliaSyntax prints them (#829: ported from
  * `tests/conformance/lexer/julia_names.py`, which stays for its Python importers:
  * `spec_parse.py` and the syntax matchers' `names.py`). `julia_names.test.ts` checks that the two
  * copies' tables are the same, so change both.
@@ -98,3 +98,37 @@ export function juliaTokenName(kind: string, point: number, text: Uint8Array): s
   if (first !== undefined && !isAlnumChar(first) && text.length > b.length && sameBytes(text.subarray(0, b.length), b)) return "Operator";
   return juliaName(kind);
 }
+
+/**
+ * Julia's name for each tree head (`Head` in crates/verne/syntax/src/tree.rt) whose name isn't its
+ * Verne name in lower case, as JuliaSyntax's `untokenize` prints it.
+ */
+export const HEAD_NAMES: Record<string, string> = {
+  StringLit: "string",
+  Cmdstring: "cmdstring",
+  CharLit: "char",
+  MacroName: "macro_name",
+  TypedHcat: "typed_hcat",
+  TypedVcat: "typed_vcat",
+  TypedNcat: "typed_ncat",
+  TypedComprehension: "typed_comprehension",
+  DotEq: ".=",
+  DotOpEq: ".op=",
+  DotAndAnd: ".&&",
+  DotOrOr: ".||",
+  DotPrime: ".'",
+  StrMacroName: "StrMacroName",
+  CmdMacroName: "CmdMacroName",
+  Placeholder: "Placeholder",
+  Error: "error",
+  ErrorInvalidEscapeSequence: "ErrorInvalidEscapeSequence",
+  ErrorNumericOverflow: "ErrorNumericOverflow",
+  ErrorOverLongCharacter: "ErrorOverLongCharacter",
+  Tombstone: "TOMBSTONE",
+  OpEq: "op=",
+  DotsIdentifier: "DotsIdentifier",
+  Splat: "...",
+};
+
+/** A tree head's name in Julia, from its Verne name. */
+export const juliaHeadName = (head: string) => (Object.hasOwn(HEAD_NAMES, head) ? (HEAD_NAMES[head] as string) : head.toLowerCase());

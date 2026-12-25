@@ -132,8 +132,8 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
 - **Generated files are not edited by hand.** [`tools/typescript/src/classes.ts`](../../../tools/typescript/src/classes.ts), under
   the reference Julia, writes `specs/Classes.antt`, `src/classes.rt` and `lemmas/Classes.antt` from
   JuliaSyntax and from `Kind`, `Prec` and `Head`; rerun it when any of them changes. When `Kind` or
-  `Head` changes, also rerun `matchers/names.py`; a new head may need a name in `spec_parse.py`'s
-  `HEAD_NAMES`.
+  `Head` changes, also rerun `matchers/names.py`; a new head may need a name in
+  `tests/conformance/lexer/julia_names.py`'s `HEAD_NAMES` (and its TypeScript copy).
 - **The crate is over the size budget:** 13,400 lines against
   [`tools/typescript/src/crate_size.ts`](../../../tools/typescript/src/crate_size.ts)'s 10,000 (#143), and an edit reproves all of it,
   in about 39 s. While working, check one module with

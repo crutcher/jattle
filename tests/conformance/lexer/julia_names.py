@@ -1,4 +1,4 @@
-"""Julia's name for each of Verne's token kinds, as JuliaSyntax prints them. Used by
+"""Julia's name for each of Verne's token kinds and tree heads, as JuliaSyntax prints them. Used by
 tools/python/spec_parse.py and crates/verne/syntax/matchers/names.py.
 tools/typescript/lib/julia_names.ts is its TypeScript copy, for classes.ts and spec_lex.ts: change both (a test
 compares their tables)."""
@@ -77,3 +77,21 @@ def julia_token_name(kind, point, text):
     if base and not base[0].isalnum() and len(text) > len(base.encode()) and text.startswith(base.encode()):
         return "Operator"
     return julia_name(kind)
+
+
+# Julia's name for each tree head (`Head` in crates/verne/syntax/src/tree.rt) whose name isn't its
+# Verne name in lower case, as JuliaSyntax's `untokenize` prints it.
+HEAD_NAMES = {
+    "StringLit": "string", "Cmdstring": "cmdstring", "CharLit": "char", "MacroName": "macro_name",
+    "TypedHcat": "typed_hcat", "TypedVcat": "typed_vcat", "TypedNcat": "typed_ncat",
+    "TypedComprehension": "typed_comprehension", "DotEq": ".=", "DotOpEq": ".op=", "DotAndAnd": ".&&",
+    "DotOrOr": ".||", "DotPrime": ".'", "StrMacroName": "StrMacroName", "CmdMacroName": "CmdMacroName",
+    "Placeholder": "Placeholder", "Error": "error", "ErrorInvalidEscapeSequence": "ErrorInvalidEscapeSequence",
+    "ErrorNumericOverflow": "ErrorNumericOverflow", "ErrorOverLongCharacter": "ErrorOverLongCharacter",
+    "Tombstone": "TOMBSTONE", "OpEq": "op=", "DotsIdentifier": "DotsIdentifier", "Splat": "...",
+}
+
+
+def julia_head_name(head):
+    """A tree head's name in Julia, from its Verne name."""
+    return HEAD_NAMES.get(head, head.lower())
