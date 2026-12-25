@@ -1,0 +1,462 @@
+//! `objectid` and `hash` of Verne's values (#1652, item 1; `specs/ValueHash.antt`): `jl_object_id_` and
+//! `immut_id_` (src/builtins.c at v1.14.0-rc1) folded over a value, from the type-hash rule
+//! (`typehash`) and base's words (`base::objectid`), and `hash(x, h)` (base/hashing.jl). A value's
+//! bytes are hashed at once when its type's layout has no pointer and no padding (`img`); otherwise its
+//! fields' ids are mixed in, each held inline or by a pointer as Julia lays the type out. A mutable
+//! instance's `objectid` is Verne's choice from its cell (Any, ADR 0008).
+
+use base::hashing::{hash_bool, hash_char, hash_float64, hash_real_small, hash_string, hash_symbol, hash_uint64, int64hash, memhash_seed, symbol_id,
+    HASH_SEED};
+use base::objectid::{bitmix, immut_bits, immut_empty, typekey_hash};
+use base::values::{wide, TyRef, Value};
+use crate::builtins::{BOOL, CHAR, DATATYPE, FLOAT64, INT128, INT16, INT32, INT64, INT8, NOTHING, STRING, SYMBOL, UINT128, UINT16,
+    UINT32, UINT64, UINT8, UNITRANGE_INT64};
+use crate::flags::is_concrete;
+use crate::order::isbits;
+use crate::type_of::type_kind;
+use crate::typehash::{bottom_at, fuel, hash_type, key, tuple_tn, type_oid};
+use crate::{Decl, Node};
+
+ghost { use Rattle.types.specs.ValueHash as vh };
+ghost { use Rattle.base.specs.Hashing as hs };
+ghost { from native.List use length, drop, get_elem? };
+ghost { from std.List use map };
+
+/// A declared type's `hash` (`vh.dkey`): the type-hash rule's key of declaration `d`.
+pub fn dkey(st: &[Node], ds: &[Decl], rt: u64, d: u32) -> u32
+    ensures { result ≡ vh.dkey st.now ds.now rt d }
+{
+    key(fuel(st, ds), st, ds, rt, 2, d)
+}
+
+/// A type value's own type's declaration (`vh.kind_decl`): its kind.
+fn kind_decl(st: &[Node], h: u32) -> u32
+    ensures { result ≡ vh.kind_decl st.now h }
+{
+    let i = h as usize;
+    if i >= st.len() {
+        return DATATYPE;
+    }
+    type_kind(&st[i])
+}
+
+/// `typeof(v)`'s `hash`, with fuel `f` (`vh.vkey`).
+pub fn vkey(f: usize, st: &[Node], ds: &[Decl], rt: u64, v: &Value) -> u32
+    ensures { result ≡ vh.vkey f st.now ds.now rt v.now }
+{
+    if f == 0 {
+        return 0;
+    }
+    if let Value::Tuple(xs) = v {
+        let mut ks: Vec<u32> = Vec::new();
+        for x in xs {
+            ks.push(vkey(f - 1, st, ds, rt, x));
+        }
+        return typekey_hash(tuple_tn(), &ks);
+    }
+    match v {
+        Value::Int(_) => dkey(st, ds, rt, INT64),
+        Value::Float(_) => dkey(st, ds, rt, FLOAT64),
+        Value::Bool(_) => dkey(st, ds, rt, BOOL),
+        Value::Nothing => dkey(st, ds, rt, NOTHING),
+        Value::Tuple(_) => 0,
+        Value::Range(_, _) => dkey(st, ds, rt, UNITRANGE_INT64),
+        Value::Function(d, _) => dkey(st, ds, rt, *d),
+        Value::Type(TyRef::TyA(h), _) => dkey(st, ds, rt, kind_decl(st, *h)),
+        Value::Type(TyRef::TyG(_), _) => 0,
+        Value::Instance(d, _, _) => dkey(st, ds, rt, *d),
+        Value::Symbol(_) => dkey(st, ds, rt, SYMBOL),
+        Value::Ref(d, _, _) => dkey(st, ds, rt, *d),
+        Value::Str(_) => dkey(st, ds, rt, STRING),
+        Value::Char(_) => dkey(st, ds, rt, CHAR),
+        Value::UInt8(_) => dkey(st, ds, rt, UINT8),
+        Value::Int8(_) => dkey(st, ds, rt, INT8),
+        Value::UInt16(_) => dkey(st, ds, rt, UINT16),
+        Value::Int16(_) => dkey(st, ds, rt, INT16),
+        Value::UInt32(_) => dkey(st, ds, rt, UINT32),
+        Value::Int32(_) => dkey(st, ds, rt, INT32),
+        Value::UInt64(_) => dkey(st, ds, rt, UINT64),
+        Value::Int128(_, _) => dkey(st, ds, rt, INT128),
+        Value::UInt128(_, _) => dkey(st, ds, rt, UINT128),
+    }
+}
+
+/// Whether a value is held inline where its own type is a field's (`vh.inline`).
+pub fn inline(st: &[Node], v: &Value) -> bool
+    ensures { result ≡ vh.inline st.now v.now }
+{
+    match v {
+        Value::Symbol(_) => false,
+        Value::Ref(_, _, _) => false,
+        Value::Str(_) => false,
+        Value::Type(TyRef::TyA(h), _) => bottom_at(st, *h),
+        Value::Type(TyRef::TyG(_), _) => false,
+        _ => true,
+    }
+}
+
+/// Whether type `h` is a `Union` of bits types (`vh.bits_union`).
+fn bits_union(st: &[Node], ds: &[Decl], h: u32) -> bool
+    ensures { result ≡ vh.bits_union st.now ds.now h }
+{
+    let i = h as usize;
+    if i >= st.len() {
+        return false;
+    }
+    match &st[i] {
+        Node::Union(xs) => {
+            for &y in xs {
+                if !isbits(st.len(), st, ds, y) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// How a struct's field of declared type `h` holds its value (`vh.field_kind`): 0 as the value's type
+/// does, 1 inline in a bits union, 2 by a pointer.
+fn field_kind(st: &[Node], ds: &[Decl], h: u32) -> u8
+    ensures { result ≡ vh.field_kind st.now ds.now h }
+{
+    if is_concrete(st, ds, h) {
+        0
+    } else if bits_union(st, ds, h) {
+        1
+    } else {
+        2
+    }
+}
+
+/// The field kinds of declaration `x`'s instances (`vh.decl_kinds`).
+fn decl_kinds(st: &[Node], ds: &[Decl], x: &Decl) -> Vec<u8>
+    ensures { result ≡ vh.decl_kinds st.now ds.now x.now }
+{
+    let mut ks: Vec<u8> = Vec::new();
+    for &h in &x.ftypes {
+        ks.push(field_kind(st, ds, h));
+    }
+    ks
+}
+
+/// The field kinds of declaration `d`'s instances (`vh.kinds_of`).
+fn kinds_of(st: &[Node], ds: &[Decl], d: u32) -> Vec<u8>
+    ensures { result ≡ vh.kinds_of st.now ds.now d }
+{
+    let i = d as usize;
+    if i >= ds.len() {
+        return Vec::new();
+    }
+    decl_kinds(st, ds, &ds[i])
+}
+
+/// A word's `n` low bytes, the lowest first (`hs.le_bytes w n`).
+fn le_n(w: u128, n: u64) -> Vec<u8>
+    ensures { result ≡ hs.le_bytes w n }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut u = w;
+    let mut i: u64 = 0;
+    while i < n {
+        out.push((u % 256) as u8);
+        u = u / 256;
+        i += 1;
+    }
+    out
+}
+
+/// A word's 8 bytes, the lowest first (`hs.le_bytes w 8`).
+fn word_bytes(w: u64) -> Vec<u8>
+    ensures { result ≡ hs.le_bytes w 8 }
+{
+    le_n(w as u128, 8)
+}
+
+/// A value's image, with fuel `f` (`vh.img`): its bytes and alignment when its type's layout has no
+/// pointer and no padding and is compared by its bits; `None` otherwise.
+pub fn img(f: usize, st: &[Node], ds: &[Decl], v: &Value) -> Option<(Vec<u8>, u64)>
+    ensures { result ≡ vh.img f st.now ds.now v.now }
+{
+    if f == 0 {
+        return None;
+    }
+    if let Value::Tuple(xs) = v {
+        let mut acc: Vec<u8> = Vec::new();
+        let mut al: u64 = 1;
+        for x in xs {
+            let child = if inline(st, x) { img(f - 1, st, ds, x) } else { None };
+            let Some((bs, a)) = child else {
+                return None
+            };
+            if a == 0 {
+                return None;
+            }
+            if (acc.len() as u64) % a != 0 {
+                return None;
+            }
+            acc.extend_from_slice(&bs);
+            if al < a {
+                al = a;
+            }
+        }
+        if al == 0 {
+            return None;
+        }
+        if (acc.len() as u64) % al != 0 {
+            return None;
+        }
+        return Some((acc, al));
+    }
+    if let Value::Instance(d, _, t) = v {
+        if let Value::Tuple(xs) = t.as_ref() {
+            let ks = kinds_of(st, ds, *d);
+            let mut acc: Vec<u8> = Vec::new();
+            let mut al: u64 = 1;
+            let mut i: usize = 0;
+            while i < xs.len() {
+                let k: u8 = if i < ks.len() { ks[i] } else { 2 };
+                let child = if k == 0 {
+                    if inline(st, &xs[i]) { img(f - 1, st, ds, &xs[i]) } else { None }
+                } else {
+                    None
+                };
+                let Some((bs, a)) = child else {
+                    return None
+                };
+                if a == 0 {
+                    return None;
+                }
+                if (acc.len() as u64) % a != 0 {
+                    return None;
+                }
+                acc.extend_from_slice(&bs);
+                if al < a {
+                    al = a;
+                }
+                i += 1;
+            }
+            if al == 0 {
+                return None;
+            }
+            if (acc.len() as u64) % al != 0 {
+                return None;
+            }
+            return Some((acc, al));
+        }
+    }
+    match v {
+        Value::Int(w) => Some((word_bytes(*w), 8)),
+        Value::Float(x) => Some((word_bytes(x.to_bits()), 8)),
+        Value::Bool(b) => {
+            let mut bs: Vec<u8> = Vec::new();
+            bs.push(if *b { 1 } else { 0 });
+            Some((bs, 1))
+        }
+        Value::Nothing => Some((Vec::new(), 1)),
+        Value::Tuple(_) => None,
+        Value::Range(a, z) => {
+            let mut bs = word_bytes(*a);
+            bs.extend_from_slice(&word_bytes(*z));
+            Some((bs, 8))
+        }
+        Value::Function(_, _) => Some((Vec::new(), 1)),
+        Value::Type(TyRef::TyG(_), _) => None,
+        Value::Type(TyRef::TyA(h), _) => {
+            if bottom_at(st, *h) {
+                Some((Vec::new(), 1))
+            } else {
+                None
+            }
+        }
+        Value::Instance(_, _, _) => None,
+        Value::Symbol(_) => None,
+        Value::Ref(_, _, _) => None,
+        Value::Str(_) => None,
+        Value::Char(c) => Some((le_n(*c as u128, 4), 4)),
+        Value::UInt8(w) => Some((le_n(*w as u128, 1), 1)),
+        Value::Int8(w) => Some((le_n(*w as u128, 1), 1)),
+        Value::UInt16(w) => Some((le_n(*w as u128, 2), 2)),
+        Value::Int16(w) => Some((le_n(*w as u128, 2), 2)),
+        Value::UInt32(w) => Some((le_n(*w as u128, 4), 4)),
+        Value::Int32(w) => Some((le_n(*w as u128, 4), 4)),
+        Value::UInt64(w) => Some((le_n(*w as u128, 8), 8)),
+        Value::Int128(hi, lo) => Some((le_n(wide(*hi, *lo), 16), 16)),
+        Value::UInt128(hi, lo) => Some((le_n(wide(*hi, *lo), 16), 16)),
+    }
+}
+
+/// The seed of a `String`'s `objectid` (builtins.c:554, `vh.string_seed`).
+const STRING_SEED: u64 = 3989026423;
+
+/// A signed word whose top bit is `top` (below 64 bits) as `Int64`'s word, sign-extended (`vh.sext_t`).
+fn sext(w: u64, top: u64) -> u64
+    requires { 1 ≤ top }
+    requires { top < 2 ^ 63 }
+    requires { w < 2 * top }
+    ensures { result ≡ vh.sext_t top w }
+{
+    if w >= top {
+        w + ((u64::MAX - 2 * top) + 1)
+    } else {
+        w
+    }
+}
+
+/// `hash` of a 128-bit integer through the generic `Real` method (hashing.jl:199), signed or not (`vh.wide_hash`).
+fn wide_hash(signed: bool, hi: u64, lo: u64, h: u64) -> u64
+    ensures { result ≡ vh.wide_hash signed (hi * 2 ^ 64 + lo) h }
+{
+    let w = wide(hi, lo);
+    if signed & (w >= 170141183460469231731687303715884105728) {
+        hash_real_small(true, (u128::MAX - w) + 1, 0, false, 1, h)
+    } else {
+        hash_real_small(false, w, 0, false, 1, h)
+    }
+}
+
+/// `objectid` of a value held by a pointer, given its `immut_id_` from its type's hash (`vh.ptr_oid`).
+pub fn ptr_oid(st: &[Node], ds: &[Decl], rt: u64, v: &Value, r: u64) -> u64
+    ensures { result ≡ vh.ptr_oid st.now ds.now rt v.now r }
+{
+    match v {
+        Value::Symbol(s) => symbol_id(s),
+        Value::Type(TyRef::TyA(h), _) => type_oid(st, ds, rt, *h),
+        Value::Type(TyRef::TyG(_), _) => 0,
+        Value::Ref(_, c, _) => int64hash(*c as u64),
+        Value::Str(bs) => memhash_seed(bs, STRING_SEED),
+        _ => r,
+    }
+}
+
+/// `immut_id_(typeof(v), v, h)`, with fuel `f` (`vh.iid`).
+pub fn iid(f: usize, st: &[Node], ds: &[Decl], rt: u64, v: &Value, h: u64) -> u64
+    ensures { result ≡ vh.iid f st.now ds.now rt v.now h }
+{
+    if f == 0 {
+        return 0;
+    }
+    if let Some((bs, _)) = img(f, st, ds, v) {
+        return if bs.len() == 0 { immut_empty(h) } else { immut_bits(&bs, h) };
+    }
+    if let Value::Tuple(xs) = v {
+        let mut acc = h;
+        for x in xs {
+            let u = if inline(st, x) {
+                iid(f - 1, st, ds, rt, x, 0)
+            } else {
+                ptr_oid(st, ds, rt, x, iid(f - 1, st, ds, rt, x, vkey(f - 1, st, ds, rt, x) as u64))
+            };
+            acc = bitmix(acc, u);
+        }
+        return acc;
+    }
+    if let Value::Instance(d, _, t) = v {
+        if let Value::Tuple(xs) = t.as_ref() {
+            let ks = kinds_of(st, ds, *d);
+            let mut acc = h;
+            let mut i: usize = 0;
+            while i < xs.len() {
+                let held = if i < ks.len() {
+                    if ks[i] == 0 { inline(st, &xs[i]) } else { ks[i] == 1 }
+                } else {
+                    false
+                };
+                let u = if held {
+                    iid(f - 1, st, ds, rt, &xs[i], 0)
+                } else {
+                    ptr_oid(st, ds, rt, &xs[i], iid(f - 1, st, ds, rt, &xs[i], vkey(f - 1, st, ds, rt, &xs[i]) as u64))
+                };
+                acc = bitmix(acc, u);
+                i += 1;
+            }
+            return acc;
+        }
+    }
+    h
+}
+
+/// Fuel for a value: more than any value's depth (`vh.vfuel`).
+fn vfuel() -> usize
+    ensures { result ≡ vh.vfuel }
+{
+    usize::MAX
+}
+
+/// `objectid(v)` (`vh.value_oid`).
+pub fn value_oid(st: &[Node], ds: &[Decl], rt: u64, v: &Value) -> u64
+    ensures { result ≡ vh.value_oid st.now ds.now rt v.now }
+{
+    let f = vfuel();
+    ptr_oid(st, ds, rt, v, iid(f, st, ds, rt, v, vkey(f, st, ds, rt, v) as u64))
+}
+
+/// `tuplehash_seed` (tuple.jl:606, `vh.tuplehash_seed`).
+const TUPLEHASH_SEED: u64 = 8633297058295171728;
+
+/// `hash(v, h)`, with fuel `f` (`vh.vhash`): `None` for a range, or a tuple holding one.
+pub fn vhash(f: usize, st: &[Node], ds: &[Decl], rt: u64, v: &Value, h: u64) -> Option<u64>
+    ensures { result ≡ vh.vhash f st.now ds.now rt v.now h }
+{
+    if f == 0 {
+        return None;
+    }
+    if let Value::Tuple(xs) = v {
+        let mut acc = h ^ TUPLEHASH_SEED;
+        let mut j = xs.len();
+        while j > 0 {
+            j -= 1;
+            match vhash(f - 1, st, ds, rt, &xs[j], acc) {
+                Some(k) => acc = k,
+                None => return None,
+            }
+        }
+        return Some(acc);
+    }
+    match v {
+        Value::Int(w) => Some(hash_uint64(*w, h)),
+        Value::Float(x) => Some(hash_float64(x.to_bits(), h)),
+        Value::Bool(b) => Some(hash_bool(*b, h)),
+        Value::Tuple(_) => None,
+        Value::Range(_, _) => None,
+        Value::Symbol(s) => Some(hash_symbol(s, h)),
+        Value::Type(TyRef::TyA(t), _) => Some(hash_type(st, ds, rt, *t, h)),
+        Value::Type(TyRef::TyG(_), _) => None,
+        Value::Nothing => Some(hash_uint64(value_oid(st, ds, rt, v), h)),
+        Value::Function(_, _) => Some(hash_uint64(value_oid(st, ds, rt, v), h)),
+        Value::Instance(_, _, _) => Some(hash_uint64(value_oid(st, ds, rt, v), h)),
+        Value::Ref(_, _, _) => Some(hash_uint64(value_oid(st, ds, rt, v), h)),
+        Value::Str(bs) => Some(hash_string(bs, h)),
+        Value::Char(c) => Some(hash_char(*c, h)),
+        Value::UInt8(w) => Some(hash_uint64(*w as u64, h)),
+        Value::Int8(w) => Some(hash_uint64(sext(*w as u64, 128), h)),
+        Value::UInt16(w) => Some(hash_uint64(*w as u64, h)),
+        Value::Int16(w) => Some(hash_uint64(sext(*w as u64, 32768), h)),
+        Value::UInt32(w) => Some(hash_uint64(*w as u64, h)),
+        Value::Int32(w) => Some(hash_uint64(sext(*w as u64, 2147483648), h)),
+        Value::UInt64(w) => Some(hash_uint64(*w, h)),
+        Value::Int128(hi, lo) => Some(wide_hash(true, *hi, *lo, h)),
+        Value::UInt128(hi, lo) => Some(wide_hash(false, *hi, *lo, h)),
+    }
+}
+
+/// `hash(v, h)` (`vh.value_hash`).
+pub fn value_hash(st: &[Node], ds: &[Decl], rt: u64, v: &Value, h: u64) -> Option<u64>
+    ensures { result ≡ vh.value_hash st.now ds.now rt v.now h }
+{
+    vhash(vfuel(), st, ds, rt, v, h)
+}
+
+/// `hash(v)` (`vh.value_hash1`): `hash(v, HASH_SEED)`, but a symbol's `objectid`.
+pub fn value_hash1(st: &[Node], ds: &[Decl], rt: u64, v: &Value) -> Option<u64>
+    ensures { result ≡ vh.value_hash1 st.now ds.now rt v.now }
+{
+    if let Value::Symbol(s) = v {
+        return Some(symbol_id(s));
+    }
+    value_hash(st, ds, rt, v, HASH_SEED)
+}
+
+#[cfg(test)]
+mod tests;
