@@ -241,6 +241,13 @@ class Layout:
         self.text = {name: path.read_text() for name, path in self.files.items()}
         self.marked = []
 
+    def typescript(self):
+        """The crates whose generators are TypeScript's now, with no Python module (#1971): {crate: its
+        module's path, from the repository's root}."""
+        ts = self.root.parent / "typescript" / "lib" / PACKAGE
+        return {p.stem: f"tools/typescript/lib/{PACKAGE}/{p.name}" for p in sorted(ts.glob("*.ts"))
+                if p.stem not in self.files and p.stem not in ("common", "index")}
+
     def items(self, module):
         return items_of(self.text[module])
 
@@ -373,6 +380,16 @@ def port(layout, base_text, head_text):
     base, head = Old(base_text), Old(head_text)
     log, conflicts = [], []
     previous = None
+    ts = layout.typescript()
+    told = set()
+
+    def to_typescript(crate, what):
+        """A change for a crate whose generators are TypeScript's now (#1971): left for a hand port,
+        never put in common.py (B42: #2131's `exp` generator went there, for bigfloat)."""
+        conflicts.append(f"{what}, for `{crate}`, whose generators are TypeScript's now: port it by hand to "
+                         f"{ts[crate]} (and regenerate its seed-1 cases)")
+        told.add(crate)
+
     for item in head.items:
         if item.is_import or item.name in TABLES or item.name is None:
             if item.is_import and item.text.strip() not in base_text:
@@ -382,6 +399,10 @@ def port(layout, base_text, head_text):
         module, mine = layout.where(item.name)
         if before is None and mine is None:
             home = head.home(item)
+            if home in ts:
+                to_typescript(home, f"`{item.name}` is new")
+                previous = item.name
+                continue
             if home not in layout.files:
                 home = COMMON
             layout.insert(home, item.text, previous if layout.where(previous)[0] == home else None)
@@ -414,6 +435,9 @@ def port(layout, base_text, head_text):
         if was == now:
             continue
         home = head.key_home(key) if now is not None else None
+        if home in ts:
+            to_typescript(home, f"GENERATORS[{key!r}] is changed")
+            continue
         if home in layout.files and entries(layout.text[home], table(layout.items(home)[0], "GENERATORS")).get(key) == now:
             continue
         for module in layout.files:
@@ -423,6 +447,11 @@ def port(layout, base_text, head_text):
             layout.row(home if home in layout.files else COMMON, "GENERATORS", key, now)
         log.append(f"GENERATORS[{key!r}]: {'removed' if now is None else 'set in ' + home}")
     for crate in head.crates:
+        if crate in ts:
+            if crate in base.crates and base.crate_text(crate) == head.crate_text(crate):
+                continue
+            to_typescript(crate, "its CRATE is changed")
+            continue
         if crate not in layout.files:
             conflicts.append(f"`{crate}` is a new crate: make {PACKAGE}/{crate}.py with its CRATE (see another), and add it to MODULES")
             continue
