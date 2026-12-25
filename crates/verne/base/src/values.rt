@@ -24,9 +24,10 @@ pub enum Value {
     /// A function (#653): the declaration of its type, `typeof(f)` (`types::type_of::declare_function`),
     /// and its name (`specs.function`).
     Function(u32, Vec<u8>),
-    /// A type (#655): its handle in the process's type store (`types::type_of::seeded` first), and how
-    /// Julia prints it (`specs.typ`).
-    Type(u32, Vec<u8>),
+    /// A type (#655): its handle (#1236: in the process's Stage A store, `types::type_of::seeded`
+    /// first, or in its open store), and how Julia prints it, boxed so that a `Value` stays as small as
+    /// it was (`specs.typ`).
+    Type(TyRef, Box<Vec<u8>>),
     /// An immutable struct's instance (#740): its type's declaration, its type's name, and its fields'
     /// values as a tuple (`specs.instance`). The name and fields are boxed, so that a `Value` stays as
     /// small as it was (docs/PITFALLS.md).
@@ -145,6 +146,39 @@ pub fn typed(v: &Value) -> Option<(u32, bool, u128)>
     }
 }
 
+/// A type value's handle (#1236, docs/design/parametric.md §3): in the process's Stage A store
+/// (`TyA`), which holds the types without variables or binders, or in its open store (`TyG`), which
+/// holds the rest: a `UnionAll` such as `Vector`, `Array{T, 1} where T` (`specs.TyRef`).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum TyRef {
+    TyA(u32),
+    TyG(u32),
+}
+
+impl Model for TyRef {
+    ghost Value = { specs.TyRef };
+    ghost TyA = { specs.ty_a };
+    ghost TyG = { specs.ty_g };
+}
+
+/// Whether two type handles are the same handle in the same store (`specs.same_ref`).
+pub fn same_ref(a: &TyRef, b: &TyRef) -> bool
+    ensures { result ≡ specs.same_ref a.now b.now }
+{
+    match (a, b) {
+        (TyRef::TyA(x), TyRef::TyA(y)) => *x == *y,
+        (TyRef::TyG(x), TyRef::TyG(y)) => *x == *y,
+        _ => false,
+    }
+}
+
+/// A Stage A type value (`specs.typ (specs.ty_a h) n`): handle `h`, printed `n`.
+pub fn stage_type(h: u32, n: Vec<u8>) -> Value
+    ensures { result ≡ specs.typ (specs.ty_a h) n }
+{
+    Value::Type(TyRef::TyA(h), Box::new(n))
+}
+
 /// A copy (proved equal to the original). Written, since Rattle derives no `Clone` for a type that
 /// recurs under a model.
 impl Clone for Value {
@@ -160,7 +194,7 @@ impl Clone for Value {
             Value::Tuple(xs) => Value::Tuple(xs.clone()),
             Value::Range(a, z) => Value::Range(*a, *z),
             Value::Function(d, n) => Value::Function(*d, n.clone()),
-            Value::Type(h, n) => Value::Type(*h, n.clone()),
+            Value::Type(h, n) => Value::Type(*h, Box::new(n.as_ref().clone())),
             Value::Instance(d, n, t) => Value::Instance(*d, Box::new(n.as_ref().clone()), Box::new(t.as_ref().clone())),
             Value::Symbol(x) => Value::Symbol(Box::new(x.as_ref().clone())),
             Value::Ref(d, c, n) => Value::Ref(*d, *c, Box::new(n.as_ref().clone())),
@@ -447,8 +481,8 @@ fn opens(p: &[u8], n: &[u8]) -> bool
 }
 
 /// The kind of the type at `h`, written `n`, as Julia writes it, appended (`specs.kind_text`, #1004).
-fn kind_text(h: u32, n: &[u8], out: &mut Vec<u8>)
-    ensures { out.new ≡ out.old ++ specs.kind_text h n.now }
+fn kind_text_a(h: u32, n: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.kind_text_a h n.now }
 {
     if h == ANYTYPE {
         out.extend_from_slice(b"UnionAll");
@@ -460,6 +494,16 @@ fn kind_text(h: u32, n: &[u8], out: &mut Vec<u8>)
         out.extend_from_slice(b"TypeEq");
     } else {
         out.extend_from_slice(b"DataType");
+    }
+}
+
+/// A type value's own type's name, appended (`specs.kind_text`): an open one is a `UnionAll` (#1236).
+fn kind_text(r: &TyRef, n: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.kind_text r.now n.now }
+{
+    match r {
+        TyRef::TyA(h) => kind_text_a(*h, n, out),
+        TyRef::TyG(_) => out.extend_from_slice(b"UnionAll"),
     }
 }
 
@@ -497,7 +541,7 @@ pub fn type_of(v: &Value, out: &mut Vec<u8>)
             out.extend_from_slice(n);
             out.push(b')');
         }
-        Value::Type(h, n) => kind_text(*h, n, out),
+        Value::Type(h, n) => kind_text(h, n, out),
         Value::Instance(_, n, _) => out.extend_from_slice(n),
         Value::Symbol(_) => out.extend_from_slice(b"Symbol"),
         Value::Ref(_, _, n) => out.extend_from_slice(n),
@@ -574,7 +618,7 @@ pub fn same(a: &Value, b: &Value) -> bool
         (Value::Nothing, Value::Nothing) => true,
         (Value::Range(a, z), Value::Range(c, d)) => (*a == *c) & (*z == *d),
         (Value::Function(d, _), Value::Function(e, _)) => *d == *e,
-        (Value::Type(a, _), Value::Type(b, _)) => *a == *b,
+        (Value::Type(a, _), Value::Type(b, _)) => same_ref(a, b),
         (Value::Instance(d, _, t), Value::Instance(e, _, u)) => (*d == *e) & same(t, u),
         (Value::Symbol(x), Value::Symbol(y)) => same_bytes(x, y),
         (Value::Ref(_, c, _), Value::Ref(_, k, _)) => *c == *k,

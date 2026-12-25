@@ -90,6 +90,19 @@ kind_name u64k = bytes "UInt64"
 kind_name i128k = bytes "Int128"
 kind_name u128k = bytes "UInt128"
 
+--
+-- A type value's handle (#1236, docs/design/parametric.md §3): in the process's Stage A store (`ty_a`),
+-- or in its open store (`ty_g`), which holds the types with binders (`Vector`).
+pub data TyRef : Type 0 where
+  ty_a : ℕ → TyRef
+  ty_g : ℕ → TyRef
+
+-- The same handle in the same store.
+abbrev pub same_ref : TyRef → TyRef → Bool
+same_ref (ty_a x) (ty_a y) = eqb x y
+same_ref (ty_g x) (ty_g y) = eqb x y
+same_ref a b = false
+
 mutual
   pub data Value : Type 0 where
     int : ℕ → Value
@@ -101,8 +114,9 @@ mutual
     range : ℕ → ℕ → Value
     -- A function (#653): the declaration of its type, `typeof(f)`, and its name.
     function : ℕ → List ℕ → Value
-    -- A type (#655): its handle in the process's type store, and how Julia prints it (`Int64`).
-    typ : ℕ → List ℕ → Value
+    -- A type (#655): its handle (#1236: in the Stage A store or the open one), and how Julia prints it
+    -- (`Int64`).
+    typ : TyRef → List ℕ → Value
     -- An immutable struct's instance (#740): its type's declaration, its type's name as Julia prints it
     -- (`Point`), and its fields' values in order, held as a tuple.
     instance : ℕ → List ℕ → Value → Value
@@ -162,7 +176,7 @@ abbrev mutual
   identical (tuple xs) (tuple ys) = identical_all xs ys
   identical (range a b) (range c d) = eqb a c && eqb b d
   identical (function a n) (function b m) = eqb a b
-  identical (typ a n) (typ b m) = eqb a b
+  identical (typ a n) (typ b m) = same_ref a b
   identical (instance a n t) (instance b m u) = eqb a b && identical t u
   identical (symbol a) (symbol b) = same_bytes a b
   identical (ref d c n) (ref e k m) = eqb c k
@@ -266,11 +280,17 @@ opens p n = same_bytes (take (length p) n) p
 -- The kind of the type at `h`, written `n`, as Julia writes it (#1004): `typeof(T)`, which is what a type
 -- inside a tuple shows. `types`' `type_kind`, read off the name; `Type` itself, a `UnionAll`, by its handle, since a
 -- program may name a struct so.
-abbrev pub kind_text : ℕ → List ℕ → List ℕ
-kind_text h n = cond (eqb h values-ANYTYPE) (bytes "UnionAll") (
+abbrev pub kind_text_a : ℕ → List ℕ → List ℕ
+kind_text_a h n = cond (eqb h values-ANYTYPE) (bytes "UnionAll") (
   cond (same_bytes n (bytes "Union{}")) (bytes "Core.TypeofBottom") (
   cond (opens (bytes "Union{") n) (bytes "Union") (
   cond (opens (bytes "Type{") n) (bytes "TypeEq") (bytes "DataType"))))
+
+-- A type value's own type's name: an open one is a `UnionAll` (#1236: the only open type values are
+-- `UnionAll`s until `TypeVar`s are values).
+abbrev pub kind_text : TyRef → List ℕ → List ℕ
+kind_text (ty_a h) n = kind_text_a h n
+kind_text (ty_g g) n = bytes "UnionAll"
 
 -- A value's Julia type, as Julia writes it: `Int64`, `Tuple{Int64, Float64}`, `UnitRange{Int64}`
 -- (#367).
@@ -356,7 +376,7 @@ typed other = none
 -- ---- The fields of each, for derived `PartialEq` (tests compare values with `expect`'s `eq`)
 
 abbrev pub values-Value-fields : Value →
-    (ℕ × Unit {0}) ⊎ ((Float × Unit {0}) ⊎ ((Bool × Unit {0}) ⊎ (Unit {0} ⊎ ((List Value × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((ℕ × List ℕ × Unit {0}) ⊎ ((ℕ × List ℕ × Unit {0}) ⊎ ((ℕ × List ℕ × Value × Unit {0}) ⊎ ((List ℕ × Unit {0}) ⊎ ((ℕ × ℕ × List ℕ × Unit {0}) ⊎ ((List ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ⊥)))))))))))))))))))))
+    (ℕ × Unit {0}) ⊎ ((Float × Unit {0}) ⊎ ((Bool × Unit {0}) ⊎ (Unit {0} ⊎ ((List Value × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((ℕ × List ℕ × Unit {0}) ⊎ ((TyRef × List ℕ × Unit {0}) ⊎ ((ℕ × List ℕ × Value × Unit {0}) ⊎ ((List ℕ × Unit {0}) ⊎ ((ℕ × ℕ × List ℕ × Unit {0}) ⊎ ((List ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ⊥)))))))))))))))))))))
 values-Value-fields (int n) = inl (n, tt)
 values-Value-fields (float x) = inr (inl (x, tt))
 values-Value-fields (bool b) = inr (inr (inl (b, tt)))
@@ -379,6 +399,10 @@ values-Value-fields (fixed i32k w) = inr (inr (inr (inr (inr (inr (inr (inr (inr
 values-Value-fields (fixed u64k w) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (w, tt))))))))))))))))))))
 values-Value-fields (fixed i128k w) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (w / 2 ^ 64, w % 2 ^ 64, tt)))))))))))))))))))))
 values-Value-fields (fixed u128k w) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (w / 2 ^ 64, w % 2 ^ 64, tt))))))))))))))))))))))
+
+abbrev pub values-TyRef-fields : TyRef → (ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ⊥)
+values-TyRef-fields (ty_a h) = inl (h, tt)
+values-TyRef-fields (ty_g g) = inr (inl (g, tt))
 
 abbrev pub values-VarScope-fields : VarScope → Unit {0} ⊎ (Unit {0} ⊎ ⊥)
 values-VarScope-fields main_scope = inl tt
