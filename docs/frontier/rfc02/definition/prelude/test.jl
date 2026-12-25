@@ -1,5 +1,6 @@
 # Compares the prelude with rc1's own C code: `julia -O1 --startup-file=no prelude/test.jl`
 include("Prelude.jl")
+@eval Prelude note(t, i, x) = nothing      # only the definition has this one
 const it = Base.iterate
 lists = Any[(1:3,), ([1, "a", nothing],), ((1, 2), 3:4, Core.svec(5, 6)), ("héllo",), (Dict(1 => 2),), ((a = 1, b = "x"),), (Memory{Any}(undef, 0), 1:0), (Iterators.filter(isodd, 1:9), (), [2.5])]
 n = 0
