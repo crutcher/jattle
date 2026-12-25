@@ -4,12 +4,12 @@
 #   ./look.sh 'x y' '[ mod_fn, int 0 x, int 0 y ]' '4 2 (int 0 z)' '10 7 (bool true)'   go on: after 4 steps %2 is replaced by int 0 z, and so on. Steps are counted from the last answer
 #   ./look.sh 'x y r' '[ mod_fn, int 0 x, int 0 y ]' '3 = (int 0 r)'        the statement that waits after 3 steps gives int 0 r
 #   OPEN='same_word mul' opens these words on the way.  FROM='head x y' starts at a state that `src/$USE.antt` exports instead.
-#   STATE=1 prints the whole state there.  MAX=2000 steps at most.
+#   STATE=1 prints the whole state there; KEEP='5 6' and KEEPV='43' print only these slots and values of the top frame.  MAX=2000 steps at most.
 here=$(cd "$(dirname "$0")" && pwd); vars=$1; call=$2; shift 2
 s="${FROM:-calling $call []}"; for a in "$@"; do set -- $a; k=$1; n=$2; shift 2; if [ "$n" = = ]; then s="gives_ ($*) (fast $k ($s))"; else s="set $n ($*) (fast $k ($s))"; fi; done
-ty=$(for v in $vars z; do printf 'ℕ → '; done); w=$(for o in $OPEN; do printf '%s, ' "$o"; done)
+ty=$(for v in $vars z_; do printf 'ℕ → '; done); w=$(for o in $OPEN; do printf '%s, ' "$o"; done)
 # a project of its own, in which the words that aren't opened are names without a meaning, so that they stay as they are
-d=$here/.cache/look; mkdir -p "$d/src" "$d/.cache"; cd "$d"; cp "$here/run.sh" .; for f in Kernel Image Run Fast Look ${USE:-}; do cmp -s "$here/src/$f.antt" "src/$f.antt" || cp "$here/src/$f.antt" src/; done
+[ -f "$here/antt-project.json" ] || "$here/run.sh" --version > /dev/null 2>&1; d=$here/.cache/look; mkdir -p "$d/src" "$d/.cache"; cd "$d"; cp "$here/run.sh" .; for f in Kernel Image Run Fast Look ${USE:-}; do cmp -s "$here/src/$f.antt" "src/$f.antt" || cp "$here/src/$f.antt" src/; done
 printf 'pub mod Words\npub mod Kernel\npub mod Image\npub mod Run\npub mod Fast\npub mod Look\npub mod Looking\n%s' "${USE:+pub mod $USE
 }" > src/Lib.antt
 python3 - "$here/src/Words.antt" "$OPEN" "$here/antt-project.json" <<'P'
@@ -23,28 +23,62 @@ s = re.sub(r"^unfolding (.*)$", lambda m: ("unfolding " + " ".join(x for x in m[
 open("src/Words.antt.new", "w").write(s); j = json.load(open(sys.argv[3])); j["axioms"] = ["base.Words." + n for n in names]; json.dump(j, open("antt-project.json", "w"))
 P
 cmp -s src/Words.antt.new src/Words.antt || mv src/Words.antt.new src/Words.antt
-short() { sed -E 's/(std|base|Prim|native)(\.[A-Za-z_]+)*\.//g; s/^λ[^.]*\. //'; }
+short() { python3 -c '
+import re, sys
+s = sys.stdin.read(); s = re.sub(r"(std|base|Prim|native)(\.[A-Za-z_]+)*\.", "", s); s = re.sub(r"^λ[^.]*\. ", "", s)
+s = re.sub(r"x\x27+|y\x27+", lambda m: m[0][0], s)
+# a choice, and a comparison of numbers, as they are written
+def close(s, i):
+    d = 0
+    for j in range(i, len(s)):
+        if s[j] == "(": d += 1
+        if s[j] == ")": d -= 1
+        if d < 0: return j
+    return len(s)
+cs = [(r" as \(λ x\. [^()]*\) \[ false ↦ λ x y\. y \| true ↦ λ x y\. x \]", "cond")]
+for name, t in (("eqb", "false true false"), ("ltb", "true false false"), ("leb", "true true false")):
+    a, b, c = t.split(); cs.append((r" as \(λ x\. Bool\) \[ lt ↦ %s \| eq ↦ %s \| gt ↦ %s \]" % (a, b, c), name))
+cs.append((r" as \(λ x\. Bool\) \[ false ↦ true \| true ↦ false \]", "not"))
+for _ in range(400):
+    hit = None
+    for r, name in cs:
+        m = re.search(r, s)
+        if m: hit = (m, name); break
+    if not hit: break
+    m, name = hit; d = 0; k = m.start() - 1
+    while k >= 0:                       # back to the `elim` that this belongs to
+        if s[k] == ")": d += 1
+        if s[k] == "(":
+            if d == 0: break
+            d -= 1
+        k -= 1
+    head = s[k + 1:m.start()]; head = head[5:] if head.startswith("elim ") else head
+    if name in ("eqb", "ltb", "leb"): head = re.sub(r"^\(compare (.*)\)$", r"\1", head, flags=re.S)
+    s = s[:k + 1] + name + " " + head + s[m.end():]
+s = s.replace("18446744073709551616", "2^64").replace("9223372036854775808", "2^63")
+s = re.sub(r"\(cond ((?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*)\) ", r"cond \1 ", s)
+print(s, end="")'; }
 write() { cat > src/Looking.antt <<X
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
-from std.Option use Option
+from std.Option use Option, none, some
 from base.Image use binomial_fn, fld_fn, gcd_fn, invmod_fn, ispow2_fn, isqrt_fn, lcm_fn, mod_fn, ndigits_fn, power_by_squaring_fn
-from base.Kernel use State, Val, bool, fn, int, tup, obj, more, empty, ty, nothing, flt
+from base.Kernel use State, Val, blank, bool, fn, run, int, tup, obj, more, empty, ty, nothing, flt
 from base.Look use Place, gives_, place, set, tags
-from base.Fast use fast
+from base.Fast use fast, trim
 from base.Run use calling
 ${w:+from base.Words use ${w%, }}
 ${USE:+use base.$USE as U}
 the_tags : $ty List ℕ
 ${OPEN:+unfolding $OPEN}
-the_tags $vars z = tags ${MAX:-1500} ($s)
+the_tags $vars z_ = tags ${MAX:-1500} ($s)
 the_state : $ty State
 ${OPEN:+unfolding $OPEN}
-the_state $vars z = fast $1 ($s)
+the_state $vars z_ = ${KEEP+trim [ $(echo $KEEP | sed 's/ /, /g') ] [ $(echo ${KEEPV:-0} | sed 's/ /, /g') ] }(fast $1 ($s))
 the_place : $ty Option Place
 ${OPEN:+unfolding $OPEN}
-the_place $vars z = place (fast $1 ($s))
+the_place $vars z_ = place (fast $1 ($s))
 X
 }
 write 0
