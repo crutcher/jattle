@@ -33,7 +33,7 @@ statement does.
 (State, `MonadCore`); `mapM`: `each` (State, what specs compute with) = `mapM st-core` (StateControl,
 `each-is-mapM`) and its generalization to an applicative is Zoo's `traverse` (`list_traverse` with instance arguments);
 `mapM_`: `each_` = `mapM_ st-core` (`each_-is-mapM_`); `>=>`: `kcomp` (Control); `foldM`, `zipWithM`, `when`, `join`, …: Control; `ExceptT e (State s)`: `St S E` (`s → (Either e a, s)`: a stop keeps the state);
-`Reader`, `Writer` (as a log in a state: `MonadWriter`), `State s`: their modules (`State s` is `PlainState`); lens's `Lens`, `Optional`, `Ixed`: `Lens`, `Affine`, `Indexed`.
+`Reader`, `Writer` (as a log in a state: `MonadWriter`), `State s`: their modules (`State s` is `PlainState`); lens's `Lens`, `Optional`, `Ixed`: `Lens`, `Affine`, `Indexed`; `Ord` from `compare` alone (its minimal complete definition): `Order`'s `ord_laws`.
 
 
 | Module | What it holds |
@@ -58,6 +58,7 @@ statement does.
 | `PlainStateControl` | `PSt S` as a `Control` monad's invariant rules (#838): `keeps-pst-pure`, `keeps-pst-gets`, `keeps-pst-modify`, `keeps-pst-bind` (transitivity alone: nothing stops) and the loops `keeps-pst-mapM`, `keeps-pst-mapM_`, `keeps-pst-foldM` over `pst-core`, with State's `Keeps`. For "every step of a builder only appends": lowering's `newvars-extends` is one `keeps-pst-mapM_`. |
 | `Interning` | A store of distinct nodes as a `PSt` over it: `find_by eq`, `intern_by eq` (the first equal node's handle, or a new one at the end), `found_or_added`; `Prefix old new` (`prefix-refl`, `prefix-trans`, `prefix-append`; read back by `prefix-at`, the same element at each old index, and `prefix-len`), which every interning step keeps (`keeps-intern_by`), so old handles name the same nodes afterwards; `find_by-at` (what it finds is there, and equal); `find_by-step`, `-end` (a loop's walk), `-none`, `at-snoc`; `Distinct eq`, `distinct-snoc` and `keeps-distinct` (interning keeps a store distinct, for an `eq` that is reflexive and means equality). The shape of a hash-consed store of terms. |
 | `Writer` | The Writer monad as a log kept in a state (mtl's `MonadWriter`), through a `Lens`: `tell_at` (any `Semigroup`; `tell_at-get`, `tell_at-tell_at`, `tell_at-list`), and for list logs `listen_at`, `censor_at` over any action `S → X × S`, with `told`, `listen_at-tell`, `censor_at-tell`; the shape of output that only grows (eval's trace) (#864). |
+| `Order` | Comparison traits from one total order (#180): `OrdLaws cmp eq partial_cmp`, all six members a hand-written `Ord` owes across `PartialEq`, `Eq`, `PartialOrd` and `Ord`; `ord_laws` builds it from an `IsTotalOrder` alone, for the `eq_by` and `partial_cmp_by` read off `cmp`, and `ord_laws-matching` for an `eq` and a `partial_cmp` stated another way; `nat_ord`, `int_ord`, `nat_eqb_ord`. |
 
 ### `Lists`
 - `replicate-snoc k x`: `replicate (k + 1) x ≡ replicate k x ++ [ x ]`. One more copy goes at the end.
@@ -247,6 +248,42 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   plain reference functions, `filterM-pure` (`filter_b`) and `zipWithM-pure` (`zip_with`).
 - **On `St` (module `StateControl`, so `Control` depends on Zoo alone):** `st-core` makes `St S E` a `MonadCore` (an `abbrev`, so the combinators compute as `St`'s
   binds), with `keeps-mapM`, `keeps-foldM`, `keeps-zipWithM` and `keeps-when`.
+
+### `Order`
+
+- **What it is:** Haskell's `Ord` from `compare` alone. A hand-written `Ord` in Rattle owes six ghost
+  members across four traits: `Ord`'s `total`, `matches_partial_cmp` and `matches_eq`, and the `laws` of
+  `PartialEq`, `Eq` and `PartialOrd`. `OrdLaws cmp eq partial_cmp` is a record of all six, one field each
+  (`total`, `matches_partial_cmp`, `matches_eq`, `partial_eq_laws`, `eq_laws`, `partial_ord_laws`).
+- **From one total order:** `ord_laws order : OrdLaws cmp (eq_by cmp) (partial_cmp_by cmp)`. `eq_by cmp x y`
+  is `is_eq (cmp x y)` and `partial_cmp_by cmp x y` is `some (cmp x y)`, both `abbrev`, so the two
+  `matches` facts hold by `refl` and the rest are core's `ties`, `of_ties` and `of_total`.
+- **An `eq` stated another way:** `ord_laws-matching order mp me` takes the two `matches` facts as
+  premises (`me : (x y : A) → eq x y ≡ is_eq (cmp x y)`, `mp` likewise), for an `eq` written field by
+  field or with `eqb`. Core's lemmas want `eq` written as `cmp`'s; this moves the laws across.
+- **Instances:** `nat_ord` (ℕ, `nat_cmp`), `int_ord` (ℤ, `int_cmp`), and `nat_eqb_ord` (ℕ with `eqb` as
+  its `==`, through `ord_laws-matching`, which checks that path). An order by a key is core's
+  `total_on part order`, passed to `ord_laws`.
+- **The pattern, for a type `T` whose model is `M`:** `specs/Impls.antt` defines `impl-Ord-for-T-cmp`,
+  then `impl-PartialEq-for-T-eq x y = order.eq_by impl-Ord-for-T-cmp x y` and
+  `impl-PartialOrd-for-T-partial_cmp x y = order.partial_cmp_by impl-Ord-for-T-cmp x y`.
+  `proofs/Impls.antt` states `T-ord : order.OrdLaws …` once, from `order.ord_laws` (or an instance
+  above), and answers each owed member by projecting it:
+
+  ```antt
+  use Rattle.facts.specs.Lemmas.Order as order
+
+  nat-ord : order.OrdLaws impl-Ord-for-Nat-cmp impl-PartialEq-for-Nat-eq impl-PartialOrd-for-Nat-partial_cmp
+  nat-ord = order.nat_ord
+
+  pub impl-Eq-for-Nat-laws : cmp.IsEquivalence impl-PartialEq-for-Nat-eq
+  impl-Eq-for-Nat-laws = nat-ord.eq_laws
+  ```
+
+  `nat` and `bigint` are written so.
+- **Why the six lines stay:** Rattle owes each member under its own name (`impl-Ord-for-T-total`), as a
+  typed, opaque definition in `proofs/Impls.antt`, so that no proof picks what a contract means. A
+  library can't declare another crate's owed names; what it removes is the choice of lemma for each.
 
 ### `Bytes` and `BytesLaws`
 - `same_bytes a b`: whether two byte strings are the same, as a `Bool` (#811). It is lexer's `same`

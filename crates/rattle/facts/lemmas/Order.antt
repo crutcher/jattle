@@ -1,0 +1,100 @@
+-- Comparison traits from one total order (#180): Haskell's `Ord` from `compare` alone, its minimal
+-- complete definition. A hand-written `Ord` owes six members across four traits (`Ord`'s `total`,
+-- `matches_partial_cmp` and `matches_eq`; the `laws` of `PartialEq`, `Eq` and `PartialOrd`). Given its
+-- `cmp` and a proof that it is a total order, `ord_laws` builds all six as one `OrdLaws`, and the impl's
+-- `proofs/Impls.antt` answers each owed member by projecting it. `eq_by` and `partial_cmp_by` are the
+-- `eq` and `partial_cmp` that `specs/Impls.antt` reads off `cmp`. When `eq` or `partial_cmp` is stated
+-- some other way, `ord_laws-matching` takes the two `matches` facts as premises instead.
+--
+-- Core holds the derivations (`ties`, `PartialCmp`'s `of_ties` and `of_total`); this module is the one
+-- entry point, so an impl needn't know which of core's two modules gives which law. An order by a key
+-- (`x.cost`) is core's `total_on part order`, passed to `ord_laws` as it is.
+from Rattle.core.specs.Traits.Cmp use
+    IsEquivalence, IsPartialEquivalence, IsPartialOrder, IsTotalOrder, Ordering, is_eq, is_tie,
+    int_cmp, nat_cmp, partial_reversed
+use Rattle.core.specs.Lemmas.Traits.Cmp as total
+use Rattle.core.specs.Lemmas.Traits.PartialCmp as partial
+from native.Bool use eqb
+from Prim.Native.Nat use ℕ
+from RattleIntegers.Integer use ℤ
+from std.Bool use Bool
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  -- `==` read off `cmp`: two values are equal when they compare `Equal`. Equal values may differ.
+  abbrev pub eq_by : (A → A → Ordering) → A → A → Bool
+  eq_by cmp x y = is_eq (cmp x y)
+
+  -- `partial_cmp` read off `cmp`: every pair is comparable, as `cmp` compares it.
+  abbrev pub partial_cmp_by : (A → A → Ordering) → A → A → Option Ordering
+  partial_cmp_by cmp x y = some (cmp x y)
+
+  -- Everything that `PartialEq`, `Eq`, `PartialOrd` and `Ord` owe, for a `cmp`, `eq` and `partial_cmp`.
+  -- Each field is one owed member: `total` is `impl-Ord-for-T-total`, `partial_eq_laws` is
+  -- `impl-PartialEq-for-T-laws`, and so on.
+  pub record OrdLaws (cmp : A → A → Ordering) (eq : A → A → Bool) (partial_cmp : A → A → Option Ordering)
+      : Type 0 where
+    pub total : IsTotalOrder cmp
+    pub matches_partial_cmp : (x y : A) → partial_cmp x y ≡ some (cmp x y)
+    pub matches_eq : (x y : A) → eq x y ≡ is_eq (cmp x y)
+    pub partial_eq_laws : IsPartialEquivalence eq
+    pub eq_laws : IsEquivalence eq
+    pub partial_ord_laws : IsPartialOrder eq partial_cmp
+
+  -- The five other laws from a total order, for the `eq` and `partial_cmp` read off it. The two
+  -- `matches` facts hold by computation.
+  pub ord_laws : {cmp : A → A → Ordering} → IsTotalOrder cmp → OrdLaws cmp (eq_by cmp) (partial_cmp_by cmp)
+  ord_laws order = record {
+    total = order;
+    matches_partial_cmp = λ _ _. refl;
+    matches_eq = λ _ _. refl;
+    partial_eq_laws = partial.of_ties order;
+    eq_laws = total.ties order;
+    partial_ord_laws = partial.of_total order;
+  }
+
+  -- The same for an `eq` and a `partial_cmp` stated some other way (field by field, through a key),
+  -- given that they agree with `cmp` at every pair: the `matches` facts are what an `Ord` impl owes
+  -- anyway. Core's lemmas want `eq` and `partial_cmp` written as `cmp`'s; these move them across.
+  pub ord_laws-matching :
+      {cmp : A → A → Ordering} {eq : A → A → Bool} {partial_cmp : A → A → Option Ordering}
+      → IsTotalOrder cmp
+      → ((x y : A) → partial_cmp x y ≡ some (cmp x y))
+      → ((x y : A) → eq x y ≡ is_eq (cmp x y))
+      → OrdLaws cmp eq partial_cmp
+  ord_laws-matching {cmp} {eq} {partial_cmp} order mp me =
+      let ts : IsEquivalence (eq_by cmp) = total.ties order in
+      let ps : IsPartialOrder (eq_by cmp) (partial_cmp_by cmp) = partial.of_total order in
+      let eqs : IsEquivalence eq = record {
+        refl = λ x. me x x ∙ ts.refl x;
+        symm = λ x y. me x y ∙ ts.symm x y ∙ sym (me y x);
+        congr = λ x y z e. me x z ∙ ts.congr x y z (sym (me x y) ∙ e) ∙ sym (me y z);
+      } in
+      record {
+        total = order;
+        matches_partial_cmp = mp;
+        matches_eq = me;
+        partial_eq_laws = partial.of_equivalence eqs;
+        eq_laws = eqs;
+        partial_ord_laws = record {
+          antisymm = λ x y. mp x y ∙ ps.antisymm x y ∙ ap partial_reversed (sym (mp y x));
+          trans = λ x y z a b. mp x z ∙ ps.trans x y z (sym (mp x y) ∙ a) (sym (mp y z) ∙ b);
+          matches_eq = λ x y. me x y ∙ ps.matches_eq x y ∙ ap is_tie (sym (mp x y));
+          congr = λ x y z e. mp x z ∙ ps.congr x y z (sym (me x y) ∙ e) ∙ sym (mp y z);
+        };
+      }
+
+-- ---- Instances
+
+-- ℕ's order, as `Nat` and any type whose model is a number compare.
+pub nat_ord : OrdLaws nat_cmp (eq_by nat_cmp) (partial_cmp_by nat_cmp)
+nat_ord = ord_laws total.nat_total
+
+-- ℤ's order, as `BigInt` compares.
+pub int_ord : OrdLaws int_cmp (eq_by int_cmp) (partial_cmp_by int_cmp)
+int_ord = ord_laws total.int_total
+
+-- ℕ's order with `eqb` as its `==`: the laws of an `eq` that isn't written as `cmp`'s.
+pub nat_eqb_ord : OrdLaws nat_cmp eqb (partial_cmp_by nat_cmp)
+nat_eqb_ord = ord_laws-matching total.nat_total (λ _ _. refl) (λ x y. grind)
