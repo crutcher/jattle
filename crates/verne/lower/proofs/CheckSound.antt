@@ -55,7 +55,7 @@ from Rattle.lower.specs.Run use flat
 use Rattle.ast.specs as ast
 from Rattle.eval.specs.Builtins use is_bool
 use Rattle.lexer.specs.Lex as lx
-from Rattle.lower.crate.proofs.Check use Ty, tint, tbool, tfloat, tnothing, tnone, has_ty, ty_eq, ty_eq-eq, all_ty, all_ty-snoc, not_so, okty, ty-canon, bv, fn_of, call_of, RowOk, table, table-ok, optype_in, optype-ok, NamedOk, ctable, ctable-ok, named-ok
+from Rattle.lower.crate.proofs.Check use Ty, tint, tbool, tfloat, tnothing, tnone, has_ty, ty_eq, ty_eq-eq, all_ty, all_ty-snoc, not_so, okty, ty-canon, canon_of, bv, fn_of, call_of, RowOk, table, table-ok, optype_in, optype-ok, NamedOk, ctable, ctable-ok, named-ok
 
 -- ---- Small facts
 
@@ -579,10 +579,11 @@ assign-sound g ck ev sd (app (app (head h sp) (sym n sp2)) x) t s hc hs =
 assign-sound g ck ev sd other t s hc hs = absurd (none-some t hc)
 
 -- `a && b` and `a || b`: the left `Bool`, the right `Bool` or `tnone` (then it throws when it runs), giving
--- `Bool`; or the left `tnone`, which throws.
+-- `Bool`; or the left any other type, `tnone` included: then it throws, a `TypeError` for a value that isn't a
+-- `Bool` (Julia's "non-boolean used in boolean context"), and the right never runs.
 abbrev pub chk_short : (Expr → Option Ty) → Expr → Option Ty
 chk_short ck (app (app (head h sp) x) y) =
-  elim (ck x) [ | some u ↦ cond (is_none u) (some tnone) (elim (ck y) [ | some w ↦ cond (ty_eq u tbool && (ty_eq w tbool || is_none w)) (some tbool) none | none ↦ none ]) | none ↦ none ]
+  elim (ck x) [ | some u ↦ cond (ty_eq u tbool) (elim (ck y) [ | some w ↦ cond (ty_eq w tbool || is_none w) (some tbool) none | none ↦ none ]) (some tnone) | none ↦ none ]
 chk_short ck other = none
 
 pub res-or : (g : TyEnv) (w : Ty) (r : Outcome × e.State) → (ty_eq w tbool || is_none w) ≡ true → Res g w r → Res g tbool r
@@ -606,84 +607,123 @@ short-v g is_and r v s1 hv hr hs =
         | bool c ↦ cond c (cond is_and r (ok (bool true), s1)) (cond is_and (ok (bool false), s1) r)
         | other ↦ (thrown (type_error other), s1) ])) (psym (ty-canon tbool v hv)) (short-k g (bv v) is_and r s1 hr hs)
 
+-- A left operand of a type other than `Bool`: the `TypeError`.
+pub bad-canon : (g : TyEnv) (u : Ty) (v : Value) (A : Bool → Outcome × e.State) (s1 : e.State) → ty_eq u tbool ≡ false
+    → Res g tnone (elim (canon_of u v) [ | bool c ↦ A c | other ↦ (thrown (type_error other), s1) ])
+bad-canon g tbool v A s1 h = absurd (false≢true (psym h))
+bad-canon g u v A s1 h = refl
+
+pub short-bad : (g : TyEnv) (u : Ty) (v : Value) (A : Bool → Outcome × e.State) (s1 : e.State) → has_ty u v ≡ true → ty_eq u tbool ≡ false
+    → Res g tnone (elim v [ | bool c ↦ A c | other ↦ (thrown (type_error other), s1) ])
+short-bad g u v A s1 hv hu =
+  subst (λ z. Res g tnone (elim z [ | bool c ↦ A c | other ↦ (thrown (type_error other), s1) ])) (psym (ty-canon u v hv)) (bad-canon g u v A s1 hu)
+
 pub short-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
     → (is_and : Bool) (x : Expr) (t : Ty) (s : e.State) → chk_short ck x ≡ some t → Typed g s → Res g t (e.short is_and ev x s)
 short-sound g ck ev sd is_and (app (app (head h sp) x) y) t s hc hs =
-  let c1 = opt-some (ck x) (λ u. cond (is_none u) (some tnone) (elim (ck y) [ | some w ↦ cond (ty_eq u tbool && (ty_eq w tbool || is_none w)) (some tbool) none | none ↦ none ])) t hc in
-  elim (dec (is_none c1.0)) [
-    | inl hn ↦
-        res-none g (ev x s) (ValTy g t)
-          (λ v s1. elim v [
-            | bool c ↦ cond c (cond is_and (ev y s1) (ok (bool true), s1)) (cond is_and (ok (bool false), s1) (ev y s1))
-            | other ↦ (thrown (type_error other), s1) ])
-          (subst (λ u. Res g u (ev x s)) (is-none c1.0 hn) (sd x c1.0 s c1.1 hs))
-    | inr hn ↦
-        let h2 = subst (λ b. cond b (some tnone) (elim (ck y) [ | some w ↦ cond (ty_eq c1.0 tbool && (ty_eq w tbool || is_none w)) (some tbool) none | none ↦ none ]) ≡ some t) hn c1.2 in
-        let c2 = opt-some (ck y) (λ w. cond (ty_eq c1.0 tbool && (ty_eq w tbool || is_none w)) (some tbool) none) t h2 in
-        elim (dec (ty_eq c1.0 tbool && (ty_eq c2.0 tbool || is_none c2.0))) [
-          | inl he ↦
-              let et : tbool ≡ t = some-inj tbool t (subst (λ c. cond c (some tbool) none ≡ some t) he c2.2) in
-              let eu : c1.0 ≡ tbool = ty_eq-eq c1.0 tbool (and-l (ty_eq c1.0 tbool) (ty_eq c2.0 tbool || is_none c2.0) he) in
-              let hw = and-r (ty_eq c1.0 tbool) (ty_eq c2.0 tbool || is_none c2.0) he in
+  let c1 = opt-some (ck x) (λ u. cond (ty_eq u tbool) (elim (ck y) [ | some w ↦ cond (ty_eq w tbool || is_none w) (some tbool) none | none ↦ none ]) (some tnone)) t hc in
+  elim (dec (ty_eq c1.0 tbool)) [
+    | inl hb ↦
+        let eu : c1.0 ≡ tbool = ty_eq-eq c1.0 tbool hb in
+        let h2 = subst (λ b. cond b (elim (ck y) [ | some w ↦ cond (ty_eq w tbool || is_none w) (some tbool) none | none ↦ none ]) (some tnone) ≡ some t) hb c1.2 in
+        let c2 = opt-some (ck y) (λ w. cond (ty_eq w tbool || is_none w) (some tbool) none) t h2 in
+        elim (dec (ty_eq c2.0 tbool || is_none c2.0)) [
+          | inl hw ↦
+              let et : tbool ≡ t = some-inj tbool t (subst (λ c. cond c (some tbool) none ≡ some t) hw c2.2) in
               subst (λ u. Res g u (e.short is_and ev (app (app (head h sp) x) y) s)) et
                 (res-bind (ValTy g c1.0) (ValTy g tbool) (ev x s)
                   (λ v s1. elim v [
-                    | bool c ↦ cond c (cond is_and (ev y s1) (ok (bool true), s1)) (cond is_and (ok (bool false), s1) (ev y s1))
-                    | other ↦ (thrown (type_error other), s1) ])
+            | bool c ↦ cond c (cond is_and (ev y s1) (ok (bool true), s1)) (cond is_and (ok (bool false), s1) (ev y s1))
+            | other ↦ (thrown (type_error other), s1) ])
                   (sd x c1.0 s c1.1 hs)
                   (λ v s1 q. short-v g is_and (ev y s1) v s1 (subst (λ u. has_ty u v ≡ true) eu q.0)
                     (res-or g c2.0 (ev y s1) hw (sd y c2.0 s1 c2.1 q.1)) q.1))
-          | inr he ↦ absurd (none-some t (subst (λ c. cond c (some tbool) none ≡ some t) he c2.2))
+          | inr hw ↦ absurd (none-some t (subst (λ c. cond c (some tbool) none ≡ some t) hw c2.2))
         ]
+    | inr hb ↦
+        let et : tnone ≡ t = some-inj tnone t (subst (λ b. cond b (elim (ck y) [ | some w ↦ cond (ty_eq w tbool || is_none w) (some tbool) none | none ↦ none ]) (some tnone) ≡ some t) hb c1.2) in
+        subst (λ u. Res g u (e.short is_and ev (app (app (head h sp) x) y) s)) et
+          (res-bind (ValTy g c1.0) (ValTy g tnone) (ev x s)
+            (λ v s1. elim v [
+            | bool c ↦ cond c (cond is_and (ev y s1) (ok (bool true), s1)) (cond is_and (ok (bool false), s1) (ev y s1))
+            | other ↦ (thrown (type_error other), s1) ])
+            (sd x c1.0 s c1.1 hs)
+            (λ v s1 q. short-bad g c1.0 v (λ c. cond c (cond is_and (ev y s1) (ok (bool true), s1)) (cond is_and (ok (bool false), s1) (ev y s1))) s1 q.0 hb))
   ]
 short-sound g ck ev sd is_and other t s hc hs = absurd (none-some t hc)
 
 -- Comparison chains, `a < b <= c` (layer 3): every comparison the table's `Bool` row (`ctable`, called by
--- name as `e.test` calls it), so the chain is a `Bool`, as Julia's `a < b && b <= c` is. A chain's state
--- as the checker sees it: a comparison done, its right operand of type `u` (`cleft u`), or an operator
--- waiting for its right side (`cpend u op`).
+-- name as `e.test` calls it), so the chain is a `Bool`, as Julia's `a < b && b <= c` is. A step that always
+-- throws (an operand of type `tnone`, or a comparison the table has no method for) stops the chain: in its
+-- first comparison, which always runs, the whole chain throws (`tnone`); later, which runs only if every
+-- comparison before it held, the chain is a `Bool` or throws. A chain's state as the checker sees it: a
+-- comparison done, its right operand of type `u` (`cleft u`), an operator waiting for its right side
+-- (`cpend u op`), or stopped, with a `Bool` or an exception (`cstop`) or with an exception (`cthrow`).
 pub data CTy : Type 0 where
   cleft : Ty → CTy
   cpend : Ty → List ℕ → CTy
+  cstop : CTy
+  cthrow : CTy
 
--- A comparison `op` of a `u` and a `w` that the table makes a `Bool`.
-abbrev pub cmp_ty : List ℕ → Ty → Ty → CTy → Option CTy
-cmp_ty op u w c = elim (optype_in ctable op (u ∷ w ∷ [])) [ | some r ↦ cond (ty_eq r tbool) (some c) none | none ↦ none ]
+-- The type a stopped chain's outcome has.
+abbrev pub stop_ty : CTy → Ty
+stop_ty (cleft u) = tbool
+stop_ty (cpend u op) = tbool
+stop_ty cstop = tbool
+stop_ty cthrow = tnone
+
+-- A comparison `op` of a `u` and a `w`: `c` when the table makes it a `Bool`, `d` when it has no method.
+abbrev pub cmp_ty : List ℕ → Ty → Ty → CTy → CTy → Option CTy
+cmp_ty op u w c d = elim (optype_in ctable op (u ∷ w ∷ [])) [ | some r ↦ cond (ty_eq r tbool) (some c) (cond (is_none r) (some d) none) | none ↦ none ]
 
 abbrev pub chk_first : (Expr → Option Ty) → Expr → Expr → Option CTy
 chk_first ck (app (app (head h sp) a) (sym op sp2)) y =
-  elim (ck a) [ | some u ↦ elim (ck y) [ | some w ↦ cmp_ty op u w (cleft w) | none ↦ none ] | none ↦ none ]
+  elim (ck a) [ | some u ↦ cond (is_none u) (some cthrow) (elim (ck y) [ | some w ↦ cond (is_none w) (some cthrow) (cmp_ty op u w (cleft w) cthrow) | none ↦ none ]) | none ↦ none ]
 chk_first ck other y = none
 
 abbrev pub chk_link : (Expr → Option Ty) → CTy → Expr → Option CTy
 chk_link ck (cleft u) (sym op sp) = some (cpend u op)
 chk_link ck (cleft u) other = none
-chk_link ck (cpend u op) a = elim (ck a) [ | some w ↦ cmp_ty op u w (cleft w) | none ↦ none ]
+chk_link ck (cpend u op) a = elim (ck a) [ | some w ↦ cond (is_none w) (some cstop) (cmp_ty op u w (cleft w) cstop) | none ↦ none ]
+chk_link ck cstop y = some cstop
+chk_link ck cthrow y = some cthrow
 
 abbrev pub chk_chain : (Expr → Option Ty) → Expr → Option CTy
 chk_chain ck (app f y) = cond (e.opens f) (chk_first ck f y) (elim (chk_chain ck f) [ | some c ↦ chk_link ck c y | none ↦ none ])
 chk_chain ck other = none
 
--- A finished chain's type: `Bool`, once its last comparison is done.
+-- A finished chain's type: `Bool`, once its last comparison is done or it stopped; `tnone` if it threw.
 abbrev pub fin_ty : CTy → Option Ty
 fin_ty (cleft u) = some tbool
 fin_ty (cpend u op) = none
+fin_ty cstop = some tbool
+fin_ty cthrow = some tnone
 
 -- What a chain's step claims, for the checker's view of it.
 abbrev pub CRes : TyEnv → CTy → e.Chain × e.State → Type 0
-CRes g c (stopped o, s1) = Res g tbool (o, s1)
+CRes g c (stopped o, s1) = Res g (stop_ty c) (o, s1)
 CRes g (cleft u) (left v t, s1) = (has_ty u v ≡ true) × (has_ty tbool t ≡ true) × Typed g s1
 CRes g (cpend u op) (pending v op2, s1) = (has_ty u v ≡ true) × (op2 ≡ op) × Typed g s1
 CRes g c other = ⊥
 
-pub cmp-row : (op : List ℕ) (u w : Ty) (c d : CTy) → cmp_ty op u w c ≡ some d → (c ≡ d) × NamedOk op (u ∷ w ∷ []) tbool
-cmp-row op u w c d h =
-  let c1 = opt-some (optype_in ctable op (u ∷ w ∷ [])) (λ r. cond (ty_eq r tbool) (some c) none) d h in
+-- A comparison's row: `Bool`, or no method.
+pub cmp-row : (op : List ℕ) (u w : Ty) (c d e2 : CTy) → cmp_ty op u w c d ≡ some e2
+    → ((c ≡ e2) × NamedOk op (u ∷ w ∷ []) tbool) ⊎ ((d ≡ e2) × NamedOk op (u ∷ w ∷ []) tnone)
+cmp-row op u w c d e2 h =
+  let c1 = opt-some (optype_in ctable op (u ∷ w ∷ [])) (λ r. cond (ty_eq r tbool) (some c) (cond (is_none r) (some d) none)) e2 h in
+  let hr = named-ok ctable ctable-ok op (u ∷ w ∷ []) c1.0 c1.1 in
   elim (dec (ty_eq c1.0 tbool)) [
     | inl he ↦
-        (some-inj c d (subst (λ b. cond b (some c) none ≡ some d) he c1.2),
-         subst (λ r. NamedOk op (u ∷ w ∷ []) r) (ty_eq-eq c1.0 tbool he) (named-ok ctable ctable-ok op (u ∷ w ∷ []) c1.0 c1.1))
-    | inr he ↦ absurd (none-some d (subst (λ b. cond b (some c) none ≡ some d) he c1.2))
+        inl (some-inj c e2 (subst (λ b. cond b (some c) (cond (is_none c1.0) (some d) none) ≡ some e2) he c1.2),
+             subst (λ r. NamedOk op (u ∷ w ∷ []) r) (ty_eq-eq c1.0 tbool he) hr)
+    | inr he ↦
+        let h2 = subst (λ b. cond b (some c) (cond (is_none c1.0) (some d) none) ≡ some e2) he c1.2 in
+        elim (dec (is_none c1.0)) [
+          | inl hn ↦
+              inr (some-inj d e2 (subst (λ b. cond b (some d) none ≡ some e2) hn h2),
+                   subst (λ r. NamedOk op (u ∷ w ∷ []) r) (is-none c1.0 hn) hr)
+          | inr hn ↦ absurd (none-some e2 (subst (λ b. cond b (some d) none ≡ some e2) hn h2))
+        ]
   ]
 
 -- One comparison, from a row: its value a `Bool`, its right operand kept.
@@ -698,6 +738,17 @@ test-sound g op u w v wv s2 row hu hw hs =
   let rr = row (v ∷ wv ∷ []) s2 (grind (hu, hw)) in
   test-res g w wv s2 (e.named_call op (v ∷ wv ∷ []) s2) rr.0 rr.1 hs hw
 
+-- A comparison with no method: it throws, and the chain stops, whatever the checker's state for it.
+pub test-res-none : (g : TyEnv) (c : CTy) (wv : Value) (r : Outcome × e.State) → okty tnone r.0 ≡ true → CRes g c (e.compared wv r.0, r.1)
+test-res-none g c wv (done t, s3) ho = absurd (none-no t ho)
+test-res-none g c wv (stop y, s3) ho = ho
+
+pub test-none : (g : TyEnv) (c : CTy) (op : List ℕ) (u w : Ty) (v wv : Value) (s2 : e.State) → NamedOk op (u ∷ w ∷ []) tnone
+    → has_ty u v ≡ true → has_ty w wv ≡ true → CRes g c (e.test v op wv s2)
+test-none g c op u w v wv s2 row hu hw =
+  let rr = row (v ∷ wv ∷ []) s2 (grind (hu, hw)) in
+  test-res-none g c wv (e.named_call op (v ∷ wv ∷ []) s2) rr.0
+
 -- An operand's step, then the chain's: an exception stops the chain.
 pub split-sound : (g : TyEnv) (u : Ty) (c : CTy) (r : Outcome × e.State) (k : Value → e.State → e.Chain × e.State)
     → Res g u r → ((v : Value) (s1 : e.State) → has_ty u v ≡ true → Typed g s1 → CRes g c (k v s1))
@@ -705,18 +756,45 @@ pub split-sound : (g : TyEnv) (u : Ty) (c : CTy) (r : Outcome × e.State) (k : V
 split-sound g u c (done v, s1) k hr hk = hk v s1 hr.0 hr.1
 split-sound g u c (stop y, s1) k hr hk = hr
 
+-- An operand of type `tnone`: it throws, so the chain stops there.
+pub split-none : (g : TyEnv) (u : Ty) (c : CTy) (r : Outcome × e.State) (k : Value → e.State → e.Chain × e.State)
+    → is_none u ≡ true → Res g u r → CRes g c (bind_split e.outcome_chain r k)
+split-none g u c r k hn hr =
+  split-sound g u c r k hr (λ v s1 hv hs1. absurd (none-no v (subst (λ z. has_ty z v ≡ true) (is-none u hn) hv)))
+
 pub first-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
     → (f y : Expr) (c : CTy) (s : e.State) → chk_first ck f y ≡ some c → Typed g s → CRes g c (e.first ev f y s)
 first-sound g ck ev sd (app (app (head h sp) a) (sym op sp2)) y c s hc hs =
-  let c1 = opt-some (ck a) (λ u. elim (ck y) [ | some w ↦ cmp_ty op u w (cleft w) | none ↦ none ]) c hc in
-  let c2 = opt-some (ck y) (λ w. cmp_ty op c1.0 w (cleft w)) c c1.2 in
-  let cr = cmp-row op c1.0 c2.0 (cleft c2.0) c c2.2 in
-  subst (λ d. CRes g d (e.first ev (app (app (head h sp) a) (sym op sp2)) y s)) cr.0
-    (split-sound g c1.0 (cleft c2.0) (ev a s)
-      (λ v s1. bind_split e.outcome_chain (ev y s1) (λ w s2. e.test v op w s2))
-      (sd a c1.0 s c1.1 hs)
-      (λ v s1 hv hs1. split-sound g c2.0 (cleft c2.0) (ev y s1) (λ w s2. e.test v op w s2) (sd y c2.0 s1 c2.1 hs1)
-        (λ w s2 hw hs2. test-sound g op c1.0 c2.0 v w s2 cr.1 hv hw hs2)))
+  let c1 = opt-some (ck a) (λ u. cond (is_none u) (some cthrow) (elim (ck y) [ | some w ↦ cond (is_none w) (some cthrow) (cmp_ty op u w (cleft w) cthrow) | none ↦ none ])) c hc in
+  let motive : CTy → Type 0 = λ d. CRes g d (e.first ev (app (app (head h sp) a) (sym op sp2)) y s) in
+  elim (dec (is_none c1.0)) [
+    | inl hn ↦
+        subst motive (some-inj cthrow c (subst (λ b. cond b (some cthrow) (elim (ck y) [ | some w ↦ cond (is_none w) (some cthrow) (cmp_ty op c1.0 w (cleft w) cthrow) | none ↦ none ]) ≡ some c) hn c1.2))
+          (split-none g c1.0 cthrow (ev a s) (λ v s1. bind_split e.outcome_chain (ev y s1) (λ w s2. e.test v op w s2)) hn (sd a c1.0 s c1.1 hs))
+    | inr hn ↦
+        let h2 = subst (λ b. cond b (some cthrow) (elim (ck y) [ | some w ↦ cond (is_none w) (some cthrow) (cmp_ty op c1.0 w (cleft w) cthrow) | none ↦ none ]) ≡ some c) hn c1.2 in
+        let c2 = opt-some (ck y) (λ w. cond (is_none w) (some cthrow) (cmp_ty op c1.0 w (cleft w) cthrow)) c h2 in
+        elim (dec (is_none c2.0)) [
+          | inl hw ↦
+              subst motive (some-inj cthrow c (subst (λ b. cond b (some cthrow) (cmp_ty op c1.0 c2.0 (cleft c2.0) cthrow) ≡ some c) hw c2.2))
+                (split-sound g c1.0 cthrow (ev a s) (λ v s1. bind_split e.outcome_chain (ev y s1) (λ w s2. e.test v op w s2)) (sd a c1.0 s c1.1 hs)
+                  (λ v s1 hv hs1. split-none g c2.0 cthrow (ev y s1) (λ w s2. e.test v op w s2) hw (sd y c2.0 s1 c2.1 hs1)))
+          | inr hw ↦
+              let h3 = subst (λ b. cond b (some cthrow) (cmp_ty op c1.0 c2.0 (cleft c2.0) cthrow) ≡ some c) hw c2.2 in
+              elim (cmp-row op c1.0 c2.0 (cleft c2.0) cthrow c h3) [
+                | inl cr ↦
+                    subst motive cr.0
+                      (split-sound g c1.0 (cleft c2.0) (ev a s) (λ v s1. bind_split e.outcome_chain (ev y s1) (λ w s2. e.test v op w s2)) (sd a c1.0 s c1.1 hs)
+                        (λ v s1 hv hs1. split-sound g c2.0 (cleft c2.0) (ev y s1) (λ w s2. e.test v op w s2) (sd y c2.0 s1 c2.1 hs1)
+                          (λ w s2 hw2 hs2. test-sound g op c1.0 c2.0 v w s2 cr.1 hv hw2 hs2)))
+                | inr cr ↦
+                    subst motive cr.0
+                      (split-sound g c1.0 cthrow (ev a s) (λ v s1. bind_split e.outcome_chain (ev y s1) (λ w s2. e.test v op w s2)) (sd a c1.0 s c1.1 hs)
+                        (λ v s1 hv hs1. split-sound g c2.0 cthrow (ev y s1) (λ w s2. e.test v op w s2) (sd y c2.0 s1 c2.1 hs1)
+                          (λ w s2 hw2 hs2. test-none g cthrow op c1.0 c2.0 v w s2 cr.1 hv hw2)))
+              ]
+        ]
+  ]
 first-sound g ck ev sd other y c s hc hs = absurd (none-some c hc)
 
 pub link-left : (g : TyEnv) (u : Ty) (op : List ℕ) (v t : Value) (s1 : e.State) → has_ty u v ≡ true → has_ty tbool t ≡ true → Typed g s1
@@ -732,18 +810,48 @@ link-left g u op v t s1 hv ht hs =
       | inr hb ↦ subst (λ b. CRes g (cpend u op) (cond b (pending v op) (stopped (ok (bool false))), s1)) (psym hb) (refl, hs)
     ])
 
+-- A link keeps what a stopped chain's outcome is: a `Bool` or an exception, or only an exception.
+pub link-stop : (ck : Expr → Option Ty) (c0 c : CTy) (y : Expr) → chk_link ck c0 y ≡ some c → stop_ty c0 ≡ stop_ty c
+link-stop ck (cleft u) c (sym op sp) h = subst (λ d. tbool ≡ stop_ty d) (some-inj (cpend u op) c h) refl
+link-stop ck (cleft u) c y h = absurd (none-some c h)
+link-stop ck (cpend u op) c a h =
+  let c1 = opt-some (ck a) (λ w. cond (is_none w) (some cstop) (cmp_ty op u w (cleft w) cstop)) c h in
+  elim (dec (is_none c1.0)) [
+    | inl hn ↦ subst (λ d. tbool ≡ stop_ty d) (some-inj cstop c (subst (λ b. cond b (some cstop) (cmp_ty op u c1.0 (cleft c1.0) cstop) ≡ some c) hn c1.2)) refl
+    | inr hn ↦
+        elim (cmp-row op u c1.0 (cleft c1.0) cstop c (subst (λ b. cond b (some cstop) (cmp_ty op u c1.0 (cleft c1.0) cstop) ≡ some c) hn c1.2)) [
+          | inl cr ↦ subst (λ d. tbool ≡ stop_ty d) cr.0 refl
+          | inr cr ↦ subst (λ d. tbool ≡ stop_ty d) cr.0 refl
+        ]
+  ]
+link-stop ck cstop c y h = subst (λ d. tbool ≡ stop_ty d) (some-inj cstop c h) refl
+link-stop ck cthrow c y h = subst (λ d. tnone ≡ stop_ty d) (some-inj cthrow c h) refl
+
 pub link-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
     → (c0 c : CTy) (r : e.Chain × e.State) (y : Expr) → CRes g c0 r → chk_link ck c0 y ≡ some c → CRes g c (e.link ev r.0 y r.1)
 link-sound g ck ev sd (cleft u) c (left v t, s1) (sym op sp) hr hc =
   subst (λ d. CRes g d (e.link ev (left v t) (sym op sp) s1)) (some-inj (cpend u op) c hc) (link-left g u op v t s1 hr.0 hr.1 hr.2)
 link-sound g ck ev sd (cleft u) c (left v t, s1) y hr hc = absurd (none-some c hc)
 link-sound g ck ev sd (cpend u op) c (pending v op2, s1) a hr hc =
-  let c1 = opt-some (ck a) (λ w. cmp_ty op u w (cleft w)) c hc in
-  let cr = cmp-row op u c1.0 (cleft c1.0) c c1.2 in
-  subst (λ d. CRes g d (e.link ev (pending v op2) a s1)) cr.0
-    (split-sound g c1.0 (cleft c1.0) (ev a s1) (λ w s2. e.test v op2 w s2) (sd a c1.0 s1 c1.1 hr.2)
-      (λ w s2 hw hs2. subst (λ o2. CRes g (cleft c1.0) (e.test v o2 w s2)) (psym hr.1) (test-sound g op u c1.0 v w s2 cr.1 hr.0 hw hs2)))
-link-sound g ck ev sd c0 c (stopped o, s1) y hr hc = hr
+  let c1 = opt-some (ck a) (λ w. cond (is_none w) (some cstop) (cmp_ty op u w (cleft w) cstop)) c hc in
+  let motive : CTy → Type 0 = λ d. CRes g d (e.link ev (pending v op2) a s1) in
+  elim (dec (is_none c1.0)) [
+    | inl hn ↦
+        subst motive (some-inj cstop c (subst (λ b. cond b (some cstop) (cmp_ty op u c1.0 (cleft c1.0) cstop) ≡ some c) hn c1.2))
+          (split-none g c1.0 cstop (ev a s1) (λ w s2. e.test v op2 w s2) hn (sd a c1.0 s1 c1.1 hr.2))
+    | inr hn ↦
+        elim (cmp-row op u c1.0 (cleft c1.0) cstop c (subst (λ b. cond b (some cstop) (cmp_ty op u c1.0 (cleft c1.0) cstop) ≡ some c) hn c1.2)) [
+          | inl cr ↦
+              subst motive cr.0
+                (split-sound g c1.0 (cleft c1.0) (ev a s1) (λ w s2. e.test v op2 w s2) (sd a c1.0 s1 c1.1 hr.2)
+                  (λ w s2 hw hs2. subst (λ o2. CRes g (cleft c1.0) (e.test v o2 w s2)) (psym hr.1) (test-sound g op u c1.0 v w s2 cr.1 hr.0 hw hs2)))
+          | inr cr ↦
+              subst motive cr.0
+                (split-sound g c1.0 cstop (ev a s1) (λ w s2. e.test v op2 w s2) (sd a c1.0 s1 c1.1 hr.2)
+                  (λ w s2 hw hs2. subst (λ o2. CRes g cstop (e.test v o2 w s2)) (psym hr.1) (test-none g cstop op u c1.0 v w s2 cr.1 hr.0 hw)))
+        ]
+  ]
+link-sound g ck ev sd c0 c (stopped o, s1) y hr hc = subst (λ z. Res g z (o, s1)) (link-stop ck c0 c y hc) hr
 link-sound g ck ev sd c0 c r y hr hc = absurd hr
 
 pub cres-cond : (g : TyEnv) (c : CTy) (b : Bool) (X Y : Option CTy) (A B : e.Chain × e.State)
@@ -759,11 +867,18 @@ chain-sound g ck ev sd (app f y) c s hc hs =
       link-sound g ck ev sd c1.0 c (e.chain ev f s) y (chain-sound g ck ev sd f c1.0 s c1.1 hs) c1.2) hc
 chain-sound g ck ev sd other c s hc hs = absurd (none-some c hc)
 
--- A chain's outcome: the last comparison's `Bool`.
+-- A finished chain's type is its stopped outcome's.
+pub fin-stop : (c : CTy) (t : Ty) → fin_ty c ≡ some t → stop_ty c ≡ t
+fin-stop (cleft u) t h = some-inj tbool t h
+fin-stop (cpend u op) t h = absurd (none-some t h)
+fin-stop cstop t h = some-inj tbool t h
+fin-stop cthrow t h = some-inj tnone t h
+
+-- A chain's outcome: the last comparison's `Bool`, or where it stopped.
 pub finish-sound : (g : TyEnv) (c : CTy) (t : Ty) (r : e.Chain × e.State) → CRes g c r → fin_ty c ≡ some t → Res g t (e.finish r.0, r.1)
 finish-sound g (cleft u) t (left v tv, s1) hr hf = (subst (λ z. has_ty z tv ≡ true) (some-inj tbool t hf) hr.1, hr.2)
 finish-sound g (cpend u op) t r hr hf = absurd (none-some t hf)
-finish-sound g c t (stopped o, s1) hr hf = subst (λ z. Res g z (o, s1)) (some-inj tbool t (grind (hf))) hr
+finish-sound g c t (stopped o, s1) hr hf = subst (λ z. Res g z (o, s1)) (fin-stop c t hf) hr
 finish-sound g c t r hr hf = absurd hr
 
 abbrev pub chk_cmp : (Expr → Option Ty) → Expr → Option Ty
@@ -977,3 +1092,28 @@ nomethod_stmt = elim (flat (ast.spine (program_of (bytes "n & 1.5\n"))).1) [ | [
 pub nomethod-throws : chk 4 g_n nomethod_stmt ≡ some tnone
 unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand Rattle.eval.specs.BaseNames.is_base_export
 nomethod-throws = refl
+
+-- A chain stops at a step that always throws: in its first comparison, which always runs, the chain throws
+-- (`n < nothing < 1`: `<` has no method for an `Int64` and `nothing`) ...
+abbrev pub cthrow_stmt : Expr
+cthrow_stmt = elim (flat (ast.spine (program_of (bytes "n < nothing < 1\n"))).1) [ | [] ↦ kw | x ∷ rest ↦ x ]
+
+pub chain-throws : chk 4 g_n cthrow_stmt ≡ some tnone
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand Rattle.eval.specs.BaseNames.is_base_export
+chain-throws = refl
+
+-- ... and later, which runs only if `n < 0` held, the chain is a `Bool` or throws.
+abbrev pub cstop_stmt : Expr
+cstop_stmt = elim (flat (ast.spine (program_of (bytes "n < 0 < nothing\n"))).1) [ | [] ↦ kw | x ∷ rest ↦ x ]
+
+pub chain-stops : chk 4 g_n cstop_stmt ≡ some tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand Rattle.eval.specs.BaseNames.is_base_export
+chain-stops = refl
+
+-- `n && true`: the left side isn't a `Bool`, so a `TypeError`, and the right never runs.
+abbrev pub andint_stmt : Expr
+andint_stmt = elim (flat (ast.spine (program_of (bytes "n && true\n"))).1) [ | [] ↦ kw | x ∷ rest ↦ x ]
+
+pub and-throws : chk 4 g_n andint_stmt ≡ some tnone
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand Rattle.eval.specs.BaseNames.is_base_export
+and-throws = refl

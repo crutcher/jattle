@@ -119,19 +119,25 @@ function chk(x, g)
         return t
     elseif h in (:&&, :||)
         a = chk(x.args[1], g); a === nothing && return nothing
-        a === :None && return :None
+        a === :Bool || return :None    # a `TypeError` (or the left throws); the right never runs
         b = chk(x.args[2], g); b === nothing && return nothing
-        (a == :Bool && b in (:Bool, :None)) || return refuse("`&&`/`||` on a non-Bool")
+        b in (:Bool, :None) || return refuse("`&&`/`||` on a non-Bool")
         return :Bool
     elseif h === :comparison
-        ts = Symbol[]
-        for i in 1:2:length(x.args)
-            t = chk(x.args[i], g); t === nothing && return nothing
-            push!(ts, t)
-        end
+        # The kernel's `chk_chain`: a step that always throws stops the chain; in the first comparison, which
+        # always runs, the chain throws (`None`); later, it is a `Bool` or throws. Nothing after a stop runs, so
+        # nothing after it is checked.
+        stop(k) = k == 1 ? :None : :Bool
+        u = chk(x.args[1], g); u === nothing && return nothing
+        u === :None && return :None
         for (k, i) in enumerate(2:2:length(x.args))
             op = x.args[i]
-            get(CROWS, (op, ts[k:k+1]), nothing) == :Bool || return refuse("chain: no Bool row $(op)($(ts[k]), $(ts[k+1]))")
+            w = chk(x.args[i+1], g); w === nothing && return nothing
+            w === :None && return stop(k)
+            r = get(CROWS, (op, [u, w]), nothing)
+            r === :None && return stop(k)
+            r === :Bool || return refuse("chain: no Bool row $(op)($(u), $(w))")
+            u = w
         end
         return :Bool
     end

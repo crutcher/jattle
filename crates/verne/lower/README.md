@@ -392,20 +392,27 @@ Where Julia's inference would conclude otherwise: a global's type is its declara
 `e` of `x`'s type (Julia converts); `a && b` with a right side of type `T ≠ Bool` is refused (Julia gives
 `Union{Bool, T}`); a name is typed if declared, or if Base gives it a constant of a checked type (`nothing`, `Inf`, `NaN`,
 through `base_name`, as Julia infers a `const` global; `nothing-checks`); a chain is checked only when every
-comparison is a `Bool`.
+comparison that runs is a `Bool` or throws.
 
 Comparison chains (`a < b <= c`) follow `eval`'s `chain`, `first`, `link` and `finish`. The checker's view of
 a chain's state (`CTy`) is a comparison done with its right operand's type, or an operator waiting for
-its right side; `CRes` says what a step of `eval`'s `Chain` claims for it. A chain calls each comparison by
-name (`named_call`), not through the name's value as a call does, so `Check`'s comparisons are proved a
-second time that way (`NamedOk`, `ctable-ok`). `chain-sound` makes every accepted chain a `Bool`.
+its right side, or stopped; `CRes` says what a step of `eval`'s `Chain` claims for it. A chain calls each
+comparison by name (`named_call`), not through the name's value as a call does, so `Check`'s comparisons are
+proved a second time that way (`NamedOk`, `ctable-ok`: each a `Bool`, or no method). A step that always
+throws, an operand of type `tnone` or a comparison with no method, stops the chain: in the first comparison,
+which always runs, the whole chain throws (`cthrow`, type `tnone`: `n < nothing < 1`, `chain-throws`); later,
+since it runs only if every comparison before it held, the chain is a `Bool` or throws (`cstop`: `n < 0 <
+nothing`, `chain-stops`). Nothing after a stop runs, so nothing after it is checked. `chain-sound` makes every
+accepted chain's outcome its type (`fin-stop`, `link-stop`).
 
 `tnone` is Julia's `Union{}`: no value has it, so a statement of type `tnone` always throws (`chk-throws`: no run
 of it goes on). It is the type of a name Base has no value for (`z`, never set: `z-throws`), of a call
 `Base.return_types` finds no method for (the table's `tnone` rows, each proved to throw:
 `nomethod-throws`), of a builtin called with a keyword argument (`kwcall-sound`: the passes run, then
-`MethodError`; `kw-throws`), and of any block, call, assignment or `&&`/`||` that runs a `tnone` step
-first (`res-none`). A `tnone` right side of `&&`/`||` leaves the whole a `Bool`. Julia infers `Any`, not
+`MethodError`; `kw-throws`), of any block, call, assignment or `&&`/`||` that runs a `tnone` step
+first (`res-none`), and of `a && b` or `a || b` whose left side is any type but `Bool`: a `TypeError`, as
+Julia's "non-boolean used in boolean context", and the right side never runs (`n && true`, `and-throws`). A
+`tnone` right side of `&&`/`||` leaves the whole a `Bool`. Julia infers `Any`, not
 `Union{}`, for an undeclared global, since it may be set later; the checker's claim holds under `Typed`,
 which binds exactly the declared globals.
 
