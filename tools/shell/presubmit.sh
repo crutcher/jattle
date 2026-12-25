@@ -12,6 +12,8 @@
 #                                      that hasn't passed
 #
 # Every run ends with a table of where its time went, a line a step (#2253).
+# PRESUBMIT_FRESH=1 runs every check: without it, the steps that say so report a pass recorded for the
+# same inputs (tools/typescript/lib/reuse.ts, #2253) and don't run it again.
 #
 # A pass writes the commit's hash to build/presubmit.ok, which the hook and ship.sh read. The hook lets
 # every branch but `main` through, and for `main` a commit that the passed commit stands on too.
@@ -313,6 +315,11 @@ if [ $build = yes ]; then
   bazel test //...
 fi
 
+# Reuse of passes on unchanged inputs (#2253): on, unless PRESUBMIT_FRESH=1 asks for a run that takes
+# nothing on trust. Each step that reuses says so in what it prints.
+reuse=(--reuse)
+if [ "${PRESUBMIT_FRESH:-0}" = 1 ]; then reuse=(); fi
+
 step "verne runs a long file (#310)"
 # A file's top level is one node, and the interpreter recurses along its arguments: 300,000 statements
 # need verne's own deep stack.
@@ -333,6 +340,9 @@ if [ $build = yes ] && have_julia; then
   # 1G; the largest, lower's, peaked at about 400 MB on 2026-12-24), where systemd-run is there. The
   # drivers are built already, by `bazel build //...`, so each runs with --no-build and none waits for a
   # Bazel slot.
+  # A crate whose cases, driver, oracle and engine are those of a recorded pass reports that pass and
+  # runs nothing (--reuse, #2253; lib/reuse.ts): the cases are still generated, being part of the key.
+  # PRESUBMIT_FRESH=1 runs every crate.
   crates=$(bun tools/typescript/src/difftest.ts --crates)
   want=${PRESUBMIT_DIFFTESTS:-2}
   limit() {
@@ -349,7 +359,7 @@ if [ $build = yes ] && have_julia; then
   for crate in $crates; do
     while [ "$(jobs -rp | wc -l)" -ge "$(limit)" ]; do wait -n || true; done
     # The subshell has the script's `set -e`, so the status is kept by `||`, not read after.
-    ( "${capped[@]}" bun tools/typescript/src/difftest.ts "$crate" --no-build --fuzz 5000 --seed 1 > "$logs/$crate.log" 2>&1 \
+    ( "${capped[@]}" bun tools/typescript/src/difftest.ts "$crate" --no-build --fuzz 5000 --seed 1 "${reuse[@]}" > "$logs/$crate.log" 2>&1 \
         && echo 0 > "$logs/$crate.code" || echo $? > "$logs/$crate.code" ) &
   done
   wait

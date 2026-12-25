@@ -14,6 +14,7 @@ import {
   parseArgs,
   pyInt,
   readRegressions,
+  reuseKey,
   runDriver,
   showRefusals,
   showSubopen,
@@ -221,5 +222,49 @@ describe("arguments", () => {
     expect(() => parseArgs(["rust"], crates)).toThrow("argument crate: invalid choice: 'rust' (choose from 'nat', 'types')");
     expect(() => parseArgs(["nat", "--fuzz", "x"], crates)).toThrow("argument --fuzz: invalid int value: 'x'");
     expect(() => parseArgs([], crates)).toThrow("the following arguments are required: crate");
+  });
+});
+
+describe("reuse (#2253)", () => {
+  test("--reuse is off unless asked for", () => {
+    expect(parseArgs(["nat"], ["nat"])).toMatchObject({ reuse: false });
+    expect(parseArgs(["nat", "--reuse"], ["nat"])).toMatchObject({ reuse: true });
+  });
+
+  test("a run's key follows its cases, its driver and its limits, and nothing else of the command", () => {
+    const dir = mkdtempSync(join(tmpdir(), "difftest-reuse-"));
+    try {
+      const binary = join(dir, "driver");
+      writeFileSync(binary, "one");
+      const spec = { driver: "//x:driver", binary, ops: ["add"] };
+      const key = (regressions: string[], generated: string[], caseTimeout = 10) => reuseKey("nat", spec, regressions, generated, caseTimeout).digest();
+      const base = key(["add 1 2"], ["add 3 4", "mul 5 6"]);
+      expect(key(["add 1 2"], ["add 3 4", "mul 5 6"])).toBe(base);
+      // A case changed, dropped, or moved between the regressions and the generated ones.
+      expect(key(["add 1 2"], ["add 3 4", "mul 5 7"])).not.toBe(base);
+      expect(key(["add 1 2"], ["add 3 4"])).not.toBe(base);
+      expect(key(["add 1 2", "add 3 4"], ["mul 5 6"])).not.toBe(base);
+      // The order they are sent in.
+      expect(key(["add 1 2"], ["mul 5 6", "add 3 4"])).not.toBe(base);
+      // What makes a case too slow.
+      expect(key(["add 1 2"], ["add 3 4", "mul 5 6"], 5)).not.toBe(base);
+      // The driver's bytes: rebuilt to something else, or not built.
+      writeFileSync(binary, "two");
+      expect(key(["add 1 2"], ["add 3 4", "mul 5 6"])).not.toBe(base);
+      rmSync(binary);
+      expect(key(["add 1 2"], ["add 3 4", "mul 5 6"])).not.toBe(base);
+      writeFileSync(binary, "one");
+      expect(key(["add 1 2"], ["add 3 4", "mul 5 6"])).toBe(base);
+      // Another crate has another oracle and directory.
+      expect(reuseKey("bigint", spec, ["add 1 2"], ["add 3 4", "mul 5 6"], 10).digest()).not.toBe(base);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
+
+  test("a key names each input, so that a miss can say which changed", () => {
+    const spec = { driver: "//x:driver", binary: "bazel-bin/no/such/driver", ops: [] };
+    const parts = [...reuseKey("nat", spec, [], [], 10).parts.keys()].sort();
+    expect(parts).toEqual(["bun", "case timeout", "crate", "crate directory", "driver", "engine", "generated cases", "julia", "julia environment", "oracle", "regressions"]);
   });
 });
