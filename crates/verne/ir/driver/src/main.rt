@@ -1,0 +1,369 @@
+//! Reads Julia's lowered code, in the wire form tools/julia/difftest/ir.jl writes, on lines of standard
+//! input, and answers each code as `ir` checks and shows it, for tools/python/difftest.py `ir` (#1905).
+//! See README.md.
+
+use base::values::{string, Value};
+use driver::{hex_bytes, hex_word, lines, put_hex_bytes, read_all, words, write_all};
+use ir::{well_formed, CodeInfo, Module, Operand, Rhs, Stmt, Target};
+use show::{Show, Text};
+
+/// A case's wire: its text, its words, and the next word to read.
+#[derive(Drop)]
+struct Wire {
+    text: Vec<u8>,
+    at: Vec<(usize, usize)>,
+    next: usize,
+}
+
+/// Whether two words are the same bytes.
+fn is(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+impl Wire {
+    fn new(text: Vec<u8>) -> Wire {
+        let at = words(&text);
+        Wire { text, at, next: 0 }
+    }
+
+    fn done(&self) -> bool {
+        self.next >= self.at.len()
+    }
+
+    /// The next word.
+    fn word(&mut self) -> Option<Vec<u8>> {
+        if self.next >= self.at.len() {
+            return None;
+        }
+        let (a, z) = self.at[self.next];
+        self.next += 1;
+        Some(self.text[a..z].to_vec())
+    }
+
+    /// The next word, a number in hex.
+    fn number(&mut self) -> Option<usize> {
+        let Some(w) = self.word() else { return None };
+        Some(hex_word(&w) as usize)
+    }
+
+    /// The next word, a word in hex.
+    fn word64(&mut self) -> Option<u64> {
+        let Some(w) = self.word() else { return None };
+        Some(hex_word(&w))
+    }
+
+    /// The next word, a name: `.` and its bytes in hex.
+    fn name(&mut self) -> Option<Vec<u8>> {
+        let Some(w) = self.word() else { return None };
+        if (w.len() == 0) || (w[0] != b'.') {
+            return None;
+        }
+        hex_bytes(&w[1..])
+    }
+
+    /// A module: `M`, `B` or `C`.
+    fn module(&mut self) -> Option<Module> {
+        let Some(w) = self.word() else { return None };
+        if is(&w, b"M") {
+            Some(Module::Main)
+        } else if is(&w, b"B") {
+            Some(Module::Base)
+        } else if is(&w, b"C") {
+            Some(Module::Core)
+        } else {
+            None
+        }
+    }
+
+    /// An operand.
+    fn operand(&mut self) -> Option<Operand> {
+        let Some(tag) = self.word() else { return None };
+        if is(&tag, b"s") {
+            let Some(k) = self.number() else { return None };
+            return Some(Operand::Slot(k));
+        }
+        if is(&tag, b"v") {
+            let Some(k) = self.number() else { return None };
+            return Some(Operand::Ssa(k));
+        }
+        if is(&tag, b"g") {
+            let Some(m) = self.module() else { return None };
+            let Some(x) = self.name() else { return None };
+            return Some(Operand::Global(m, x));
+        }
+        if is(&tag, b"i") {
+            let Some(w) = self.word64() else { return None };
+            return Some(Operand::Literal(Value::Int(w)));
+        }
+        if is(&tag, b"f") {
+            let Some(w) = self.word64() else { return None };
+            return Some(Operand::Literal(Value::Float(f64::from_bits(w))));
+        }
+        if is(&tag, b"b0") {
+            return Some(Operand::Literal(Value::Bool(false)));
+        }
+        if is(&tag, b"b1") {
+            return Some(Operand::Literal(Value::Bool(true)));
+        }
+        if is(&tag, b"n") {
+            return Some(Operand::Literal(Value::Nothing));
+        }
+        if is(&tag, b"q") {
+            let Some(x) = self.name() else { return None };
+            return Some(Operand::Literal(Value::Symbol(Box::new(x))));
+        }
+        if is(&tag, b"t") {
+            let Some(x) = self.name() else { return None };
+            return Some(Operand::Literal(string(x)));
+        }
+        if is(&tag, b"c") {
+            let Some(w) = self.word64() else { return None };
+            if w >= 4294967296 {
+                return None;
+            }
+            return Some(Operand::Literal(Value::Char(w as u32)));
+        }
+        None
+    }
+
+    /// A count, then that many operands.
+    fn operands(&mut self) -> Option<Vec<Operand>> {
+        let Some(n) = self.number() else { return None };
+        let mut xs: Vec<Operand> = Vec::new();
+        let mut k = 0;
+        while k < n {
+            let Some(x) = self.operand() else { return None };
+            xs.push(x);
+            k += 1;
+        }
+        Some(xs)
+    }
+
+    /// An assignment's value: a call's, or an operand's.
+    fn rhs(&mut self) -> Option<Rhs> {
+        let Some(tag) = self.word() else { return None };
+        if is(&tag, b"call") {
+            let Some(xs) = self.operands() else { return None };
+            return Some(Rhs::Call(xs));
+        }
+        if is(&tag, b"atom") {
+            let Some(x) = self.operand() else { return None };
+            return Some(Rhs::Atom(x));
+        }
+        None
+    }
+
+    /// An assignment's left side: a slot or a global.
+    fn target(&mut self) -> Option<Target> {
+        let Some(tag) = self.word() else { return None };
+        if is(&tag, b"s") {
+            let Some(k) = self.number() else { return None };
+            return Some(Target::ToSlot(k));
+        }
+        if is(&tag, b"g") {
+            let Some(m) = self.module() else { return None };
+            let Some(x) = self.name() else { return None };
+            return Some(Target::ToGlobal(m, x));
+        }
+        None
+    }
+
+    /// A statement.
+    fn stmt(&mut self) -> Option<Stmt> {
+        let Some(tag) = self.word() else { return None };
+        if is(&tag, b"call") {
+            let Some(xs) = self.operands() else { return None };
+            return Some(Stmt::Call(xs));
+        }
+        if is(&tag, b"new") {
+            let Some(xs) = self.operands() else { return None };
+            return Some(Stmt::NewStruct(xs));
+        }
+        if is(&tag, b"atom") {
+            let Some(x) = self.operand() else { return None };
+            return Some(Stmt::Atom(x));
+        }
+        if is(&tag, b"set") {
+            let Some(t) = self.target() else { return None };
+            let Some(r) = self.rhs() else { return None };
+            return Some(Stmt::Assign(t, r));
+        }
+        if is(&tag, b"goto") {
+            let Some(k) = self.number() else { return None };
+            return Some(Stmt::Goto(k));
+        }
+        if is(&tag, b"gin") {
+            let Some(c) = self.operand() else { return None };
+            let Some(k) = self.number() else { return None };
+            return Some(Stmt::GotoIfNot(c, k));
+        }
+        if is(&tag, b"ret") {
+            let Some(x) = self.operand() else { return None };
+            return Some(Stmt::Ret(x));
+        }
+        if is(&tag, b"unr") {
+            return Some(Stmt::Unreachable);
+        }
+        if is(&tag, b"newvar") {
+            let Some(k) = self.number() else { return None };
+            return Some(Stmt::Newvar(k));
+        }
+        if is(&tag, b"isdef") {
+            let Some(k) = self.number() else { return None };
+            return Some(Stmt::Isdefined(k));
+        }
+        if is(&tag, b"lw") {
+            return Some(Stmt::LatestWorld);
+        }
+        None
+    }
+
+    /// A code, after its `C`: its argument count, whether the last is a vararg, its slots' names, its
+    /// statements.
+    fn code(&mut self) -> Option<CodeInfo> {
+        let Some(nargs) = self.number() else { return None };
+        let Some(va) = self.word() else { return None };
+        let Some(ns) = self.number() else { return None };
+        let mut slotnames: Vec<Vec<u8>> = Vec::new();
+        let mut k = 0;
+        while k < ns {
+            let Some(x) = self.name() else { return None };
+            slotnames.push(x);
+            k += 1;
+        }
+        let Some(n) = self.number() else { return None };
+        let mut code: Vec<Stmt> = Vec::new();
+        let mut j = 0;
+        while j < n {
+            let Some(s) = self.stmt() else { return None };
+            code.push(s);
+            j += 1;
+        }
+        Some(CodeInfo { code, slotnames, nargs, isva: is(&va, b"1"), site: None })
+    }
+}
+
+/// A code as `ir` checks and shows it: `code ok` (or `code ill`, where `well_formed` refuses it), then
+/// each statement as `ir`'s `Show` writes it, one a line.
+fn put_code(ci: &CodeInfo, t: &mut Text) {
+    t.push(if well_formed(ci) { b"code ok\n" as &[u8] } else { b"code ill\n" as &[u8] });
+    for s in &ci.code {
+        s.show(t);
+        t.push_byte(b'\n');
+    }
+}
+
+/// Whether two codes are the same, as far as the difftest sees: their arguments, slots and shown
+/// statements, and their verdicts.
+fn same_code(a: &CodeInfo, b: &CodeInfo) -> bool {
+    let mut ta = Text::new();
+    let mut tb = Text::new();
+    put_code(a, &mut ta);
+    put_code(b, &mut tb);
+    if !is(ta.bytes(), tb.bytes()) | (a.nargs != b.nargs) | (a.isva != b.isva) | (a.slotnames.len() != b.slotnames.len()) {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.slotnames.len() {
+        if !is(&a.slotnames[i], &b.slotnames[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A case's answer text: each code in turn (`code refused` for one `ir` doesn't model, `R`), and `error`
+/// where lowering stopped (`E`); with `through_xir`, each code taken into xir and back first, and `code
+/// roundtrip` where that changes it. `None` for a wire that doesn't read.
+fn answer(wire: Vec<u8>, through_xir: bool) -> Option<Text> {
+    let mut w = Wire::new(wire);
+    let mut t = Text::new();
+    while !w.done() {
+        let Some(tag) = w.word() else { return None };
+        if is(&tag, b"R") {
+            t.push(b"code refused\n");
+        } else if is(&tag, b"E") {
+            t.push(b"error\n");
+        } else if is(&tag, b"C") {
+            let Some(ci) = w.code() else { return None };
+            if through_xir {
+                let back = xir::erase(xir::embed(ci.clone()));
+                if same_code(&ci, &back) {
+                    put_code(&back, &mut t);
+                } else {
+                    t.push(b"code roundtrip\n");
+                }
+            } else {
+                put_code(&ci, &mut t);
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(t)
+}
+
+/// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own).
+fn respond(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for (start, end) in lines(src) {
+        let line = &src[start..end];
+        let w = words(line);
+        if w.len() < 2 {
+            continue;
+        }
+        let op = &line[w[0].0..w[0].1];
+        let arg = &line[w[1].0..w[1].1];
+        if (op == b"code") | (op == b"xcode") {
+            // `code W`: the codes of the wire `W` (in hex), each checked and shown; `xcode W`, each taken
+            // through xir first. `error` (a program that doesn't parse) and `empty` (one with no
+            // statements) are answered as they are.
+            if is(arg, b"error") | is(arg, b"empty") {
+                out.extend_from_slice(arg);
+            } else {
+                let read = match hex_bytes(arg) {
+                    Some(wire) => answer(wire, op == b"xcode"),
+                    None => None,
+                };
+                match read {
+                    Some(t) => {
+                        if t.bytes().len() == 0 {
+                            out.extend_from_slice(b"empty");
+                        } else {
+                            put_hex_bytes(&mut out, t.bytes());
+                        }
+                    }
+                    None => out.extend_from_slice(b"malformed"),
+                }
+            }
+        } else {
+            out.extend_from_slice(b"unknown");
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+fn main() -> u8 {
+    let Some(src) = read_all() else {
+        return 1
+    };
+    if write_all(&respond(&src)) {
+        return 0;
+    }
+    1
+}
+
+#[cfg(test)]
+mod tests;

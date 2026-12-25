@@ -121,7 +121,13 @@ M10.
   types have `PartialEq` and a `Show` in `CodeInfo`'s style, `_1`, `%3`, `Base.+(_1, 1)`): a labelled
   branch with its temporaries out of order is numbered as written by hand, and is well formed. The
   other tests' move to `expect` is #375.
-- **Not checked:** against Julia. The lowering difftest (#335) will be the first to compare shapes.
+- **Against Julia** (#1905): `tools/python/difftest.py ir` reads Julia 1.14's own lowered code for
+  each of tools/python/ir_parity.py's corpus programs and generated programs into `CodeInfo`
+  ([`driver`](driver)), and checks that `well_formed` accepts it and that `Show` writes it as
+  `tools/julia/difftest/irshow.jl` writes Julia's, the printer ir_parity compares lowering with. Code
+  with a form `ir` models differently (definitions, which take a module, a line or a `CodeInfo` as an
+  operand) is refused, about half of the generated programs' codes.
+- **Not checked:** that lowering's shapes are Julia's; ir_parity measures that, and doesn't fail.
 
 ## Pitfalls
 

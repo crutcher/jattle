@@ -54,6 +54,9 @@ condition beside it.
   with `well_formed`'s verdict kept; and checks that `embed` puts each statement in place as `Julia`.
 - **Laws:** [`laws`](laws) checks the round trip on lowering's output: every top-level statement of
   the run corpus with its method bodies, and 2000 generated programs.
+- **Against Julia** (#1905): `tools/python/difftest.py ir`'s `xcode` takes Julia 1.14's own lowered
+  code, as `ir` reads it ([`ir/driver`](../ir/driver)), through `embed` and `erase`, and checks that its
+  arguments, slots, statements and `well_formed`'s verdict come back unchanged.
 - **Not checked:** nothing runs `XCode` yet; eval's agreement on it is #1692.
 
 ## Pitfalls
