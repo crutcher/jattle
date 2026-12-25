@@ -29,7 +29,7 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 
 ## Where it stands
 
-11:58 UTC. **Seven of ten are proved** and rechecked here from nothing. `binomial` and `power_by_squaring` (Opus) and `isqrt` (Sonnet) are at work with the second kit. The lead is building a heap for `reverse!` in a scratch copy (`w/mem`).
+11:55 UTC. **Seven of ten are proved** and rechecked here from nothing. `binomial` and `power_by_squaring` (Opus) and `isqrt` (Sonnet) are at work with the second kit. The lead is building a heap for `reverse!` in a scratch copy (`w/mem`).
 
 | Function | By | Lines | of them machine | Minutes | Checker runs | Kit |
 |---|---|---|---|---|---|---|

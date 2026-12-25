@@ -5,7 +5,7 @@ from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
-from base.Words use add, ashr, band, bor, bxor, below_zero, cut, differ, digits, flip, flipsign, from_whole, fsqrt, ftrunc, low_zeros, mag, mul, mul_leaves, nearest, neg, ones, quot, quot_leaves, rem, same_word, shl, sle, slt, sub, ult, unit, widen, word
+from base.Words use add, ashr, band, bor, bxor, below_zero, cut, differ, digits, flip, flipsign, from_whole, fsqrt, ftrunc, low_zeros, lshr, mag, mul, mul_leaves, nearest, neg, ones, quot, quot_leaves, rem, same_word, shl, sle, slt, sub, ult, unit, widen, word
 
 pub data Primitive : Type 0 where
   add_int : Primitive
@@ -31,9 +31,11 @@ pub data Primitive : Type 0 where
   ifelse_ : Primitive
   isa : Primitive
   le_float : Primitive
+  lshr_int : Primitive
   lt_float : Primitive
   memoryrefget : Primitive
   memoryrefnew : Primitive
+  memoryrefset : Primitive
   mul_int : Primitive
   neg_int : Primitive
   not_int : Primitive
@@ -74,6 +76,8 @@ mutual
     tup : Vals → Val
     obj : ℕ → Vals → Val         -- a struct: its type and its fields
     ref : ℕ → Vals → ℕ → Val     -- a place in a memory that nobody writes: element type, contents, place
+    own : ℕ → ℕ → Val            -- a mutable object: its type and its name in the heap (`Heap.antt`)
+    item : ℕ → ℕ → ℕ → Val       -- a place in a memory of the heap: the reference's type, the memory's name, the place
     strange : Val                -- something that the kernel has no value for
   pub data Vals : Type 0 where
     empty : Vals
@@ -84,6 +88,7 @@ pub data Op : Type 0 where
   ssa : ℕ → Op
   lit : Val → Op
   sparam : ℕ → Op
+  defined : ℕ → Op      -- has this slot a value? Only `true` is known: an empty slot may be one that a proof has wiped out
 
 -- a statement, and the slot that its value also goes to
 pub data Stmt : Type 0 where
@@ -215,6 +220,8 @@ alike (obj t a) nothing = some false
 alike (int t a) nothing = some false
 alike (str a) nothing = some false
 alike (bool a) nothing = some false
+alike (own s a) (own t b) = some (cond (eqb s t) (eqb a b) false)
+alike (own t a) nothing = some false
 alike _ _ = none
 
 -- what a primitive gives: a value, an exception, or nothing that we know
@@ -243,6 +250,8 @@ mod _ (I : Image) where
     type_of (tup vs) = join (types_of vs) (λ k. a_type (answer I.tuples k))
     type_of (obj t vs) = some t
     type_of (ref t vs i) = none
+    type_of (own t n) = some t
+    type_of (item t n i) = some t
     type_of strange = none
     pub types_of : Vals → Option (List ℕ)
     types_of empty = some []
@@ -295,6 +304,7 @@ mod _ (I : Image) where
   do_prim not_int (bool a ∷ []) = gives (bool (not a))
   do_prim shl_int (int t a ∷ int s k ∷ []) = gives (int t (shl (width t) a k))
   do_prim ashr_int (int t a ∷ int s k ∷ []) = gives (int t (ashr (width t) a k))
+  do_prim lshr_int (int t a ∷ int s k ∷ []) = gives (int t (lshr (width t) a k))
   do_prim cttz_int (int t a ∷ []) = gives (int t (low_zeros (width t) a))
   do_prim ctlz_int (int t a ∷ []) = gives (int t (width t - digits a))
   do_prim ctpop_int (int t a ∷ []) = gives (int t (ones (width t) a))
@@ -344,6 +354,7 @@ mod _ (I : Image) where
   do_prim getfield (obj t vs ∷ sym s ∷ []) = give (join (place I.fields t s) (part vs))
   do_prim getfield (ty t ∷ s ∷ []) = ask getfield (ty t ∷ s ∷ [])
   do_prim memoryrefnew (ref t vs i ∷ int s j ∷ bool _ ∷ []) = gives (ref t vs (i + j - 1))
+  do_prim memoryrefnew (item t n i ∷ int s j ∷ bool false ∷ []) = gives (item t n (i + j - 1))      -- unchecked, as `Base` asks for it after its own check
   do_prim memoryrefget (ref t vs i ∷ sym _ ∷ bool _ ∷ []) = give (part vs i)
   do_prim getglobal vs = ask getglobal vs
   do_prim applicable vs = ask applicable vs
@@ -357,6 +368,7 @@ mod _ (I : Image) where
   value f (ssa n) = join (nth f.vals n) (λ v. v)
   value f (lit v) = some v
   value f (sparam n) = nth f.sps n
+  value f (defined n) = join (join (nth f.slots n) (λ v. v)) (λ _. some (bool true))
   abbrev pub values : Frame → List Op → Option (List Val)
   values f [] = some []
   values f (o ∷ os) = join (value f o) (λ v. join (values f os) (λ vs. some (v ∷ vs)))

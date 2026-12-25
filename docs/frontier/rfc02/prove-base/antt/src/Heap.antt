@@ -1,0 +1,57 @@
+-- The kernel with a heap: objects that a program can change. The shape is that of the session `definition`: an object is a
+-- type and a list of cells, and a reference says its type and the object's name. Here a name is the object's place in the heap.
+-- Reading is a table of primitives that looks into the heap. Only a write changes it, and one primitive writes.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from base.Kernel use Frame, Image, Op, Out, Primitive, State, Stmt, Val, Vals, bool, call, code_at, do_prim, done, empty, getfield, give, int, item, join, memoryrefget, memoryrefset, more, nth, own, part, place, prim, raised, run, step_by, stuck, sym as symbol, values, wrote
+
+pub record Obj : Type 0 where
+  pub type : ℕ
+  pub cells : Vals
+abbrev pub Heap : Type 0
+Heap = List Obj
+
+abbrev pub cell : Heap → ℕ → ℕ → Option Val
+cell h n i = join (nth h n) (λ o. part o.cells i)
+-- a new value in a cell that is there
+abbrev pub with_cell : Vals → ℕ → Val → Option Vals
+with_cell empty i v = none
+with_cell (more x xs) zero v = none
+with_cell (more x xs) (suc zero) v = some (more v xs)
+with_cell (more x xs) (suc (suc i)) v = join (with_cell xs (suc i) v) (λ ys. some (more x ys))
+abbrev pub write : Heap → ℕ → ℕ → Val → Option Heap
+write [] n i v = none
+write (o ∷ os) zero i v = none
+write (o ∷ os) (suc zero) i v = join (with_cell o.cells i v) (λ c. some (record { type = o.type; cells = c } ∷ os))
+write (o ∷ os) (suc (suc n)) i v = join (write os (suc n) i v) (λ hs. some (o ∷ hs))
+
+mod _ (I : Image) where
+  -- the primitives, with those that read an object
+  abbrev pub reading : Heap → Primitive → List Val → Out
+  reading h memoryrefget (item t n i ∷ symbol _ ∷ bool _ ∷ []) = give (cell h n i)
+  reading h getfield (own t n ∷ symbol s ∷ []) = give (join (place I.fields t s) (cell h n))
+  reading h p vs = do_prim I p vs
+
+  -- does this statement write? Then the heap after it, and its value
+  abbrev pub written : Heap → List Val → Option (Heap × Val)
+  written h (prim memoryrefset ∷ item t n i ∷ v ∷ symbol _ ∷ bool _ ∷ []) = join (write h n i v) (λ h'. some (h', v))
+  written h _ = none
+  abbrev pub writes : Heap → Frame → Option Stmt → Option (Heap × Val)
+  writes h f (some (call t os)) = join (values I f os) (written h)
+  writes h f _ = none
+
+  -- after a write, the heap is the new one and the value goes to its place. Without one, s is what the machine does by itself
+  abbrev pub after : Option (Heap × Val) → Heap → State → Frame → List Frame → Heap × State
+  after none h s f fs = (h, s)
+  after (some (h', v)) h s f fs = (h', run (wrote I f v ∷ fs))
+  abbrev pub hstep : Heap × State → Heap × State
+  hstep (h, run (f ∷ fs)) = after (writes h f (code_at I f.body f.pc)) h (step_by I (reading h) (run (f ∷ fs))) f fs
+  hstep (h, run []) = (h, stuck)
+  hstep (h, done v) = (h, done v)
+  hstep (h, raised v) = (h, raised v)
+  hstep (h, stuck) = (h, stuck)
+  abbrev pub hsteps : ℕ → Heap × State → Heap × State
+  hsteps zero s = s
+  hsteps (suc k) s = hsteps k (hstep s)

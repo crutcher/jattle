@@ -9,12 +9,15 @@ const SAMPLES=Any[
  (mod,pairs2),(ispow2,[(a,) for a in E]),(invmod,[(a,) for a in E]),(ndigits,[(a,) for a in E]),(gcd,pairs2),(fld,pairs2),(lcm,pairs2),(isqrt,[(a,) for a in E]),
  (Base.power_by_squaring,[(a,p) for a in E for p in (0,1,2,3,4,5,8,10,12,63,64,typemax(Int),-1,-2,-3,typemin(Int))]),
  (binomial,vcat([(a,b) for a in (0,1,2,5,10,61,67,-1,-2,-5,typemin(Int),typemax(Int)) for b in (0,1,2,3,5,33,34,-1)],[(a,typemax(Int)) for a in (-3,-2,-1,0,5,typemax(Int),typemin(Int))]))]
+# WHAT=mem writes the image of two functions with memory instead, for Heap.antt
+const MEM = get(ENV,"WHAT","")=="mem"
+MEM && (empty!(SAMPLES); push!(SAMPLES,(reverse!,[(collect(1:k),) for k in 0:9]),(searchsortedfirst,[(sort!([(7i)%11 for i in 1:k]),x) for k in 0:8 for x in -1:11])))
 # ---- numbering
 const types=Any[Int64,Bool,Nothing,DataType,Symbol,String,Module,Float64,UInt64,Int128,UInt128,Int32,UInt32,Int8,UInt8,Int16,UInt16,DivideError,DomainError,OverflowError]
 const syms=Any[]; const strs=Any[]; const mods=Any[]
 num(l,@nospecialize x)=(i=findfirst(y->y===x,l); i===nothing ? (push!(l,x); length(l)-1) : i-1)
 tnum(@nospecialize T)=(i=findfirst(y->y===T || (y isa Type && T isa Type && y==T && typeof(y)===typeof(T)),types); i===nothing ? (push!(types,T); length(types)-1) : i-1)
-const PN=IdDict{Any,String}(Core.:(===)=>"egal",Core.:(<:)=>"subtype",Core._apply_iterate=>"apply_iterate",Core.throw=>"throw_",Core.tuple=>"tuple_",Core.ifelse=>"ifelse_")
+const PN=IdDict{Any,String}(Core.:(===)=>"egal",Core.:(<:)=>"subtype",Core._apply_iterate=>"apply_iterate",Core.throw=>"throw_",Core.tuple=>"tuple_",Core.ifelse=>"ifelse_",Core.memoryrefset! =>"memoryrefset")
 const primset=Set{String}()
 pname(@nospecialize f)=(n=get(PN,f,string(nameof(f))); push!(primset,n); n)
 const INTS=Union{Base.BitInteger}
@@ -55,19 +58,19 @@ tuptype(t)=(foreach(x->x isa Tuple && tuptype(x),t); tuples[[tnum(typeof(x)) for
 KBoot.HOOK[]=seen
 bad=0
 for (f,as) in SAMPLES, a in as
-    st=KBoot.run!(KBoot.start(f,a...),200000)
+    a0=deepcopy(a); st=KBoot.run!(KBoot.start(f,a0...),200000)
     r=try (false,f(a...)) catch e; (true,e) end
-    ok = st.done && st.failed==r[1] && (r[1] ? typeof(st.val)===typeof(r[2]) : st.val===r[2]); ok || (global bad+=1; println("KBoot differs: ",f,a," ",st.failed ? first(sprint(showerror,st.val),200) : st.val))
+    ok = st.done && st.failed==r[1] && (r[1] ? typeof(st.val)===typeof(r[2]) : (MEM ? isequal(st.val,r[2]) && isequal(a,a0) : st.val===r[2])); ok || (global bad+=1; println("KBoot differs: ",f,a," ",st.failed ? first(sprint(showerror,st.val),200) : st.val))
 end
 bad==0 || error("the Julia-side kernel is wrong")
 # ---- the code
 op(@nospecialize o)= o isa Core.SlotNumber ? "slot $(o.id)" : o isa Core.SSAValue ? "ssa $(o.id)" : o isa GlobalRef ? "lit ($(val(getglobal(o.mod,o.name))))" : o isa QuoteNode ? "lit ($(val(o.value)))" :
-    o isa Expr && o.head===:static_parameter ? "sparam $(o.args[1])" : o isa Expr && o.head===:boundscheck ? "lit (bool true)" : o isa Expr && o.head in (:meta,:loopinfo,:inbounds) ? "lit nothing" : o isa Expr ? "lit strange" : "lit ($(val(o)))"
+    o isa Expr && o.head===:static_parameter ? "sparam $(o.args[1])" : o isa Expr && o.head===:boundscheck ? "lit (bool true)" : o isa Expr && o.head in (:meta,:loopinfo,:inbounds) ? "lit nothing" : o isa Expr && o.head===:isdefined && o.args[1] isa Core.SlotNumber ? "defined $(o.args[1].id)" : o isa Expr ? error("the kernel has no form ",o) : "lit ($(val(o)))"
 list(xs)= isempty(xs) ? "[]" : "[ "*join(xs,", ")*" ]"
 function stmt(@nospecialize s)
     t="none"; s isa Expr && s.head===:(=) && (t="(some $(s.args[1].id))"; s=s.args[2])
     s isa Core.GotoNode && return "goto $(s.label)"; s isa Core.GotoIfNot && return "ifnot ($(op(s.cond))) $(s.dest)"; s isa Core.ReturnNode && return "ret ($(op(s.val)))"
-    s isa Core.NewvarNode && return "newvar $(s.slot.id)"
+    s isa Core.EnterNode && error("the kernel has no handlers"); s isa Core.NewvarNode && return "newvar $(s.slot.id)"
     s isa Expr && s.head in (:call,:new,:splatnew) && return "$(s.head===:splatnew ? "new_of" : s.head) $t $(list(op.(s.args)))"
     "atom $t ($(op(s)))"
 end
@@ -98,7 +101,7 @@ open(ARGS[1],"w") do io
     sort!(collect(primset))
     println(io,"-- Written by export/export.jl from Julia 1.14.0-rc1: the lowered code of the ten functions and of all that they reach.")
     println(io,"from Prim.Native.Nat use ℕ\nfrom std.Bool use false, true\nfrom std.List use List, [], ◌∷◌\nfrom std.Option use none, some")
-    println(io,"from base.Kernel use Body, Entry, Fact, Image, Primitive, Stmt, Tree, Val, atom, bool, call, empty, flt, fn, fork, goto, ifnot, int, leaf, lit, md, more, new, new_of, newvar, nothing, obj, prim, ref, ret, slot, sparam, ssa, str, strange, sym, tip, tup, ty")
+    println(io,"from base.Kernel use Body, Entry, Fact, Image, Primitive, Stmt, Tree, Val, atom, bool, call, defined, empty, flt, fn, fork, goto, ifnot, int, leaf, lit, md, more, new, new_of, newvar, nothing, obj, prim, ref, ret, slot, sparam, ssa, str, strange, sym, tip, tup, ty")
     println(io,"from base.Kernel use ",join(sort!(collect(primset)),", "),"\n")
     for (i,b) in enumerate(bs); m,ci,c=bodies[i]; println(io,"-- ",where_(m),"   ",join([string(j," ",s) for (j,s) in enumerate(ci.slotnames)],", "),"\nabbrev pub body_$i : Body\nbody_$i = $b\n"); end
     println(io,"abbrev pub bodies : Tree Body\nbodies = $(tree(1:length(bs),["body_$i" for i in 1:length(bs)]))\n")
@@ -108,7 +111,7 @@ open(ARGS[1],"w") do io
     println(io,"-- a type's field by name: type, symbol, place\nabbrev pub fields : List (List ℕ)\nfields = $(list([list(string.([k...,v])) for (k,v) in sort!(collect(fieldrows))]))\n")
     println(io,"-- a tuple's type from its elements' types\nabbrev pub tuples : List Fact\ntuples = $(list(["record { asks = $(list(string.(k))); gives = ty $v }" for (k,v) in sort!(collect(tuples);by=p->p[1])]))\n")
     println(io,"abbrev pub image : Image\nimage = record { bodies = bodies; methods = methods; facts = facts; fields = fields; tuples = tuples; divide_error = $(val(DivideError())) }\n")
-    for (f,_) in SAMPLES; println(io,"abbrev pub ",nameof(f),"_fn : Val\n",nameof(f),"_fn = fn ",tnum(typeof(f))); end
+    for (f,_) in SAMPLES; println(io,"abbrev pub ",replace(string(nameof(f)),"!"=>""),"_fn : Val\n",replace(string(nameof(f)),"!"=>""),"_fn = fn ",tnum(typeof(f))); end
     println(io,"\n-- types"); for (i,t) in enumerate(types); println(io,"--   ",i-1," ",first(string(t),160)); end
     println(io,"-- symbols ",join(["$(i-1) $s" for (i,s) in enumerate(syms)],", ")); println(io,"-- modules ",join(["$(i-1) $s" for (i,s) in enumerate(mods)],", ")); println(io,"-- strings"); for (i,s) in enumerate(strs); println(io,"--   ",i-1," ",repr(s)); end
 end

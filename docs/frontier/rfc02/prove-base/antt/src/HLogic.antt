@@ -1,0 +1,123 @@
+-- Runs over a heap: forgetting, and loops
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from native.Nat use zero-add
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from base.Fast use trim
+from base.Forget use Fewer, Less, Upto, Wiped, and_, frame, none_
+use base.Forget.Of
+from base.Heap use Heap, after, hstep, hsteps, reading, writes, written
+from base.Kernel use Frame, Image, Op, State, Stmt, Val, Vals, atom, call, code_at, done, goto, ifnot, join, new, new_of, newvar, raised, ret, run, exec_by, apply_all_by, Out, Primitive, step_by, stuck, target, values, wrote
+from base.Logic use End, trim-wiped
+
+-- s has all that t has, except for what is wiped out, and the same heap. A stuck run says nothing
+abbrev pub HWiped : Heap × State → Heap × State → Type 0
+HWiped (h, stuck) t = Unit
+HWiped (h, s) (h', t) = (h' ≡ h) × Wiped s t
+
+mod _ (I : Image) where
+  same_heap : (h : Heap) (s t : State) → Wiped s t → HWiped (h, s) (h, t)
+  same_heap h (run fs) t w = (refl, w)
+  same_heap h (done v) t w = (refl, w)
+  same_heap h (raised v) t w = (refl, w)
+  same_heap h stuck t w = tt
+
+  -- one statement, seen from two frames, the first with less in it. One whose operands aren't all there gets stuck, and writes nothing
+  mod Pair (h : Heap) (b pc : ℕ) (sps : List Val) (ss ss' vs vs' : List (Option Val)) (fs gs : List Frame) (hs : Fewer ss ss') (hv : Fewer vs vs') (r : Upto fs gs) where
+    abbrev f : Frame
+    f = frame b pc sps ss vs
+    abbrev g : Frame
+    g = frame b pc sps ss' vs'
+    abbrev P : Primitive → List Val → Out
+    P = reading I h
+    abbrev next : Option (Heap × Val) → State → Frame → List Frame → Heap × State
+    next w s e es = after I w h s e es
+    choose : (w : Option (Heap × Val)) (s t : State) → Wiped s t → HWiped (next w s f fs) (next w t g gs)
+    choose none s t p = same_heap h s t p
+    choose (some (h', v)) s t p = (refl, Of.into-upto I P (target I (code_at I b pc)) b pc sps ss ss' vs vs' fs gs hs hv r v)
+    called : (o o' : Option (List Val)) → Less o o'
+      → HWiped (next (join o (written I h)) (elim o [ none ↦ stuck | some us ↦ apply_all_by I P us f fs ]) f fs)
+               (next (join o' (written I h)) (elim o' [ none ↦ stuck | some us ↦ apply_all_by I P us g gs ]) g gs)
+    called none o' l = tt
+    called (some us) o' l = subst (λ z. HWiped (next (written I h us) (apply_all_by I P us f fs) f fs)
+        (next (join z (written I h)) (elim z [ none ↦ stuck | some us ↦ apply_all_by I P us g gs ]) g gs)) (sym l)
+      (choose (written I h us) (apply_all_by I P us f fs) (apply_all_by I P us g gs) (Of.Pair.apply_all-wiped I P b pc sps ss ss' vs vs' fs gs hs hv r us))
+    pub stated : (c : Option Stmt) → HWiped (next (writes I h f c) (elim c [ none ↦ stuck | some s ↦ exec_by I P s f fs ]) f fs)
+                                        (next (writes I h g c) (elim c [ none ↦ stuck | some s ↦ exec_by I P s g gs ]) g gs)
+    stated none = tt
+    stated (some (call t os)) = called (values I f os) (values I g os) (Of.values-less I P b pc sps ss ss' vs vs' hs hv os)
+    stated (some (atom t o)) = same_heap h (exec_by I P (atom t o) f fs) (exec_by I P (atom t o) g gs) (Of.Pair.exec-wiped I P b pc sps ss ss' vs vs' fs gs hs hv r (atom t o))
+    stated (some (new t os)) = same_heap h (exec_by I P (new t os) f fs) (exec_by I P (new t os) g gs) (Of.Pair.exec-wiped I P b pc sps ss ss' vs vs' fs gs hs hv r (new t os))
+    stated (some (new_of t os)) = same_heap h (exec_by I P (new_of t os) f fs) (exec_by I P (new_of t os) g gs) (Of.Pair.exec-wiped I P b pc sps ss ss' vs vs' fs gs hs hv r (new_of t os))
+    stated (some (goto n)) = same_heap h (exec_by I P (goto n) f fs) (exec_by I P (goto n) g gs) (Of.Pair.exec-wiped I P b pc sps ss ss' vs vs' fs gs hs hv r (goto n))
+    stated (some (ifnot o n)) = same_heap h (exec_by I P (ifnot o n) f fs) (exec_by I P (ifnot o n) g gs) (Of.Pair.exec-wiped I P b pc sps ss ss' vs vs' fs gs hs hv r (ifnot o n))
+    stated (some (ret o)) = same_heap h (exec_by I P (ret o) f fs) (exec_by I P (ret o) g gs) (Of.Pair.exec-wiped I P b pc sps ss ss' vs vs' fs gs hs hv r (ret o))
+    stated (some (newvar n)) = same_heap h (exec_by I P (newvar n) f fs) (exec_by I P (newvar n) g gs) (Of.Pair.exec-wiped I P b pc sps ss ss' vs vs' fs gs hs hv r (newvar n))
+
+  hstep-wiped : (h : Heap) (s t : State) → Wiped s t → HWiped (hstep I (h, s)) (hstep I (h, t))
+  hstep-wiped h (run []) t w = tt
+  hstep-wiped h (run (_ ∷ fs)) (run []) w = elim w [ ]
+  hstep-wiped h (run (_ ∷ fs)) (run (_ ∷ gs)) (and_ {b = b} {pc = pc} {sps = sps} {ss = ss} {ss' = ss'} {vs = vs} {vs' = vs'} hs hv r) =
+    Pair.stated h b pc sps ss ss' vs vs' fs gs hs hv r (code_at I b pc)
+  hstep-wiped h (run (f ∷ fs)) (done v) w = absurd w
+  hstep-wiped h (run (f ∷ fs)) (raised v) w = absurd w
+  hstep-wiped h (run (f ∷ fs)) stuck w = absurd w
+  hstep-wiped h (done v) t w = subst (λ z. HWiped (h, done v) (hstep I (h, z))) (sym w) (refl, refl)
+  hstep-wiped h (raised v) t w = subst (λ z. HWiped (h, raised v) (hstep I (h, z))) (sym w) (refl, refl)
+  hstep-wiped h stuck t w = tt
+
+  stays_stuck : (k : ℕ) (h : Heap) → hsteps I k (h, stuck) ≡ (h, stuck)
+  stays_stuck zero h = refl
+  stays_stuck (suc k) h = stays_stuck k h
+  hsteps-wiped : (k : ℕ) (a b : Heap × State) → HWiped a b → HWiped (hsteps I k a) (hsteps I k b)
+  hsteps-wiped zero a b w = w
+  hsteps-wiped (suc k) (h, stuck) b w = subst (λ z. HWiped z (hsteps I (suc k) b)) (sym (stays_stuck k h)) tt
+  hsteps-wiped (suc k) (h, run fs) (h', t) w = subst (λ z. HWiped (hsteps I (suc k) (h, run fs)) (hsteps I (suc k) (z, t))) (sym w.0)
+    (hsteps-wiped k (hstep I (h, run fs)) (hstep I (h, t)) (hstep-wiped h (run fs) t w.1))
+  hsteps-wiped (suc k) (h, done v) (h', t) w = subst (λ z. HWiped (hsteps I (suc k) (h, done v)) (hsteps I (suc k) (z, t))) (sym w.0)
+    (hsteps-wiped k (hstep I (h, done v)) (hstep I (h, t)) (hstep-wiped h (done v) t w.1))
+  hsteps-wiped (suc k) (h, raised v) (h', t) w = subst (λ z. HWiped (hsteps I (suc k) (h, raised v)) (hsteps I (suc k) (z, t))) (sym w.0)
+    (hsteps-wiped k (hstep I (h, raised v)) (hstep I (h, t)) (hstep-wiped h (raised v) t w.1))
+
+  -- ---- the rules, as in `Logic.antt`
+  abbrev pub HGoes : Heap × State → Heap × State → Type 0
+  HGoes s t = (k : ℕ) × (hsteps I k s ≡ t)
+  hadd : (j k : ℕ) (s : Heap × State) → hsteps I k (hsteps I j s) ≡ hsteps I (j + k) s
+  hadd zero k s = ap (λ m. hsteps I m s) (sym (zero-add k))
+  hadd (suc j) k s = hadd j k (hstep I s) ∙ ap (λ m. hsteps I m s) (let e : suc (j + k) ≡ suc j + k = omega in e)
+  pub hgo : {s t : Heap × State} (k : ℕ) → HGoes (hsteps I k s) t → HGoes s t
+  hgo {s} {t} k r = (k + r.0, sym (hadd k r.0 s) ∙ r.1)
+  pub hvia : {s t : Heap × State} (k : ℕ) (m : Heap × State) → hsteps I k s ≡ m → HGoes m t → HGoes s t
+  hvia {s} {t} k m e r = (k + r.0, sym (hadd k r.0 s) ∙ ap (hsteps I r.0) e ∙ r.1)
+  pub hhere : {s : Heap × State} → HGoes s s
+  hhere = (0, refl)
+
+  abbrev pub htrim : List ℕ → List ℕ → Heap × State → Heap × State
+  htrim ls lv s = (s.0, trim ls lv s.1)
+  trimmed_same : (ls lv : List ℕ) (s : Heap × State) → HWiped (htrim ls lv s) s
+  trimmed_same ls lv (h, s) = same_heap h (trim ls lv s) s (trim-wiped ls lv s)
+  ends_too : (e : State) (h : Heap) (b : Heap × State) → End e → HWiped (h, e) b → b ≡ (h, e)
+  ends_too (run fs) h b n w = absurd n
+  ends_too (done v) h b n w = λ i. (w.0 i, w.1 i)
+  ends_too (raised v) h b n w = λ i. (w.0 i, w.1 i)
+  ends_too stuck h b n w = absurd n
+  -- go on from the trimmed state m, to the end of the run
+  pub htrimmed : {s e : Heap × State} (k : ℕ) (ls lv : List ℕ) (m : Heap × State) → End e.1 → htrim ls lv (hsteps I k s) ≡ m → HGoes m e → HGoes s e
+  htrimmed {s} {e} k ls lv m n p r = hgo k (r.0, ends_too e.1 e.0 (hsteps I r.0 (hsteps I k s)) n
+    (subst (λ z. HWiped z (hsteps I r.0 (hsteps I k s))) (ap (hsteps I r.0) p ∙ r.1) (hsteps-wiped r.0 (htrim ls lv (hsteps I k s)) (hsteps I k s) (trimmed_same ls lv (hsteps I k s)))))
+
+  abbrev pub HTurn : {A : Type 0} (head : A → Heap × State) (size : A → ℕ) (ls lv : List ℕ) (e : A → Heap × State) (i : A) → Type 0
+  HTurn {A} head size ls lv e i = HGoes (head i) (e i) ⊎ ((k : ℕ) × (j : A) × (size j < size i) × (e j ≡ e i) × (htrim ls lv (hsteps I k (head i)) ≡ head j))
+  pub hloop : {A : Type 0} (head : A → Heap × State) (size : A → ℕ) (ls lv : List ℕ) (e : A → Heap × State) → ((i : A) → End (e i).1)
+    → ((i : A) → HTurn head size ls lv e i) → (i : A) → HGoes (head i) (e i)
+  hloop {A} head size ls lv e n turn i = rounds (suc (size i)) i omega
+    where
+      rounds : (n : ℕ) (i : A) → size i < n → HGoes (head i) (e i)
+      rounds zero i l = absurd omega
+      rounds (suc m) i l = once (rounds m) (turn i)
+        where
+          once : ((j : A) → size j < m → HGoes (head j) (e j)) → HTurn head size ls lv e i → HGoes (head i) (e i)
+          once again (inl r) = r
+          once again (inr (k, j, less, same, p)) = htrimmed k ls lv (head j) (n i) p (subst (HGoes (head j)) same (again j (omega (l, less))))
