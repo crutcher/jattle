@@ -30,20 +30,10 @@ import { cratePath } from "../lib/crate_dirs.ts";
 import { juliaTokenName } from "../lib/julia_names.ts";
 import { pyBytesRepr, pyValue, tuple } from "../lib/pyrepr.ts";
 import { PyRandom } from "../lib/pyrandom.ts";
-import { juliaCommand, pyStrip, rattleVariants, referenceJuliaProblem, ROOT, SPACE } from "../lib/toolkit.ts";
+import { Exit, juliaCommand, pyStrip, rattleVariants, requireReferenceJulia, ROOT, SPACE } from "../lib/toolkit.ts";
 
 /** A token as Julia 1.14 names it, and its length in bytes. */
 export type Named = [string, number];
-
-/** A tool's way out: the message (as Python's `sys.exit(text)` prints it) and the status. */
-export class Exit extends Error {
-  constructor(
-    message: string,
-    readonly status = 1,
-  ) {
-    super(message);
-  }
-}
 
 /** Tokens (kind, code point, length) over a text, as Julia 1.14 names them (`juliaTokenName`). */
 export function named(text: number[], tokens: [string, number, number][]): Named[] {
@@ -119,12 +109,6 @@ export const DUMP = [
   "end",
   "",
 ].join("\n");
-
-/** Stop unless the Julia that would run is the reference one: this compares with its answers. */
-export function requireReferenceJulia(): void {
-  const problem = referenceJuliaProblem();
-  if (problem !== null) throw new Exit(problem);
-}
 
 /** Each text written to a file of its own, in a directory removed after `f`. */
 function withFiles<T>(texts: number[][], suffix: string, script: [string, string], f: (dir: string, paths: string[]) => T): T {
