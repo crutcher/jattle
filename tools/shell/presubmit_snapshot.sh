@@ -45,6 +45,8 @@ status=0
 # fd 9 (the lock) is closed for presubmit: Bazel's server, a daemon, would inherit it and hold the
 # lock after the run.
 tools/shell/presubmit.sh "$@" 9>&- || status=$?
+# Where the run's time went, pass or fail (presubmit.sh's table).
+[ -f build/presubmit.times ] && cp build/presubmit.times "$root/build/presubmit.times"
 if [ "$status" -eq 0 ] && [ -f build/presubmit.ok ]; then
   cp build/presubmit.ok "$root/build/presubmit.ok"
 fi
