@@ -1,7 +1,7 @@
 //! `dispatch` on the cases the survey picked out (docs/design/dispatch.md), each as Julia 1.14.0-rc1
 //! answers it.
 
-use super::{dispatch, Dispatched, Entry};
+use super::{dispatch, dispatch_cached, new_cache, probe, Cache, Dispatched, Entry};
 use types::builtins::{FLOAT64, INT64, INTEGER, NOTHING};
 use types::normal::tuple_of;
 use types::{intern, well_formed, Decl, Node};
@@ -18,6 +18,26 @@ fn run(s: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32) -> Result<Disp
     verify_true_pure!(s.len() <= 4294967296)?;
     verify_true_pure!(well_formed(s))?;
     Ok(dispatch(s, ds, table, w, ct))
+}
+
+/// A call through the cache, which must give what `dispatch` gives.
+fn cached(s: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32, cache: &mut Cache) -> Result<Dispatched, Failure> {
+    verify_true_pure!(s.len() <= 4294967296)?;
+    let Some(d) = dispatch_cached(s, ds, table, w, ct, cache) else {
+        return Err(Failure::message(b"the store isn't well formed"))
+    };
+    let e = run(s, ds, table, w, ct)?;
+    verify_true_pure!(same(&d, &e))?;
+    Ok(d)
+}
+
+fn same(a: &Dispatched, b: &Dispatched) -> bool {
+    match (a, b) {
+        (Dispatched::Runs(i), Dispatched::Runs(j)) => *i == *j,
+        (Dispatched::NoMethod, Dispatched::NoMethod) => true,
+        (Dispatched::Ambiguous(x), Dispatched::Ambiguous(y)) => x.as_slice() == y.as_slice(),
+        _ => false,
+    }
 }
 
 fn runs(d: &Dispatched) -> Option<usize> {
@@ -102,6 +122,52 @@ fn redefinition_wins_by_world() -> u8
         let table = vec![entry(sig, 0, 1), entry(sig, 1, 2)];
         verify_true_pure!(runs(&run(s, ds, &table, 2, sig)?) == Some(1))?;
         verify_true_pure!(runs(&run(s, ds, &table, 1, sig)?) == Some(0))?;
+        Ok(())
+    }).finish()
+}
+
+/// The leaf cache (#352) on `p`'s table: each call through it gives what the search gives, a call that
+/// ran a method is held after, in its own world only, and an error isn't held.
+#[test]
+#[partial]
+fn cache_answers_as_search() -> u8
+    always io { ⊤ }
+{
+    check_types(Env::new(), |_log: &mut Log, _rng: &mut Rng, s: &mut Vec<Node>, ds: &[Decl]| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let any = put(s, Node::Any)?;
+        let int = put(s, Node::Nominal(INT64))?;
+        let float = put(s, Node::Nominal(FLOAT64))?;
+        let integer = put(s, Node::Nominal(INTEGER))?;
+        let sig_a = tup(s, &[], Some(integer))?;
+        let sig_b = tup(s, &[any], None)?;
+        let sig_c = tup(s, &[any], Some(int))?;
+        let call_int = tup(s, &[int], None)?;
+        let call_float = tup(s, &[float], None)?;
+        let call_none = tup(s, &[], None)?;
+        let call_float_int = tup(s, &[float, int], None)?;
+        let table = vec![entry(sig_a, 0, 1), entry(sig_b, 1, 1), entry(sig_c, 2, 1), entry(sig_b, 3, 3)];
+        let mut cache = new_cache();
+        verify_true_pure!(probe(&cache, 1, call_float) == None)?;
+        // `p(1.0)` runs `b`; then the cache holds it, in world 1 only.
+        verify_true_pure!(runs(&cached(s, ds, &table, 1, call_float, &mut cache)?) == Some(1))?;
+        verify_true_pure!(probe(&cache, 1, call_float) == Some(1))?;
+        verify_true_pure!(probe(&cache, 2, call_float) == None)?;
+        verify_true_pure!(runs(&cached(s, ds, &table, 1, call_float, &mut cache)?) == Some(1))?;
+        // In world 3, `b`'s redefinition runs, from a slot of its own world.
+        verify_true_pure!(runs(&cached(s, ds, &table, 3, call_float, &mut cache)?) == Some(3))?;
+        verify_true_pure!(probe(&cache, 3, call_float) == Some(3))?;
+        // `p()` runs `a`, `p(1.0, 2)` runs `c`; each held beside the others.
+        verify_true_pure!(runs(&cached(s, ds, &table, 1, call_none, &mut cache)?) == Some(0))?;
+        verify_true_pure!(runs(&cached(s, ds, &table, 1, call_float_int, &mut cache)?) == Some(2))?;
+        verify_true_pure!(probe(&cache, 1, call_none) == Some(0))?;
+        verify_true_pure!(probe(&cache, 1, call_float_int) == Some(2))?;
+        // `p(1)` is ambiguous, and isn't held; nor is a call before the methods' world.
+        let _ = cached(s, ds, &table, 1, call_int, &mut cache)?;
+        verify_true_pure!(probe(&cache, 1, call_int) == None)?;
+        verify_true_pure!(no_method(&cached(s, ds, &table, 0, call_float, &mut cache)?))?;
+        verify_true_pure!(probe(&cache, 0, call_float) == None)?;
         Ok(())
     }).finish()
 }
