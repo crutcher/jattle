@@ -1,0 +1,150 @@
+//! Refuting `a <: b` for an open `a` and a closed `b`, by one instance of `a` (#1233 layer 1,
+//! `specs/GRefute.antt`). Each binder of `a`'s run takes its upper bound, closed under the values before
+//! it (`upper_env`); the values are checked as `gsets::check_find` checks them, and the body, closed under
+//! them, is not below `b`. The instance's values are `a`'s, so `a` isn't below `b` either (`lgr.refute-ok`).
+//! `sub_open` is the `<:` specificity asks: `gsearch::search_open`, then this where that gives up.
+
+use crate::gsets::{close_at, diag_ok, found_at, intern_pass, lb_ok, reads_ok, ub_ok, Put, Verdict};
+use crate::gsearch::search_open;
+use crate::gstore::GNode;
+use crate::gnodes::closed_id;
+use crate::subtype::is_subtype;
+use crate::{Decl, Node};
+
+ghost { use Rattle.types.specs.GRefute as sr };
+ghost { use Rattle.types.specs.GStore as sgst };
+ghost { use Rattle.types.specs.GSets as sg };
+ghost { use Rattle.types.specs.Atoms as sa };
+
+/// The values of `h`'s run of binders under `sigma`, outermost first (`sr.upper_env`): each binder's
+/// upper bound closed under the values before it, interned. `None` where a bound doesn't close.
+pub fn upper_env(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], h: u32) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, store.new) ≡ sr.upper_env f ds.now g.now sigma.now h store.old }
+{
+    if f == 0 {
+        return Some(Vec::new());
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return Some(Vec::new());
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::All(_, _, u, b) => {
+            let t = close_at(&Put::Intern, k, store, ds, g, sigma, *u)?;
+            let mut inner: Vec<u32> = Vec::new();
+            inner.push(t);
+            inner.extend_from_slice(sigma);
+            let rest = upper_env(k, store, ds, g, &inner, *b)?;
+            let mut env: Vec<u32> = Vec::new();
+            env.push(t);
+            env.extend_from_slice(&rest);
+            Some(env)
+        }
+        _ => Some(Vec::new()),
+    }
+}
+
+/// The body at `h`, closed under `sigma` by `Find`, not below `cb` (`sr.refute_node`'s last step).
+fn body_refuted(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], cb: u32, h: u32) -> bool
+    ensures {
+        result ≡ elim (sg.found_at f ds.now g.now sigma.now h store.old) [
+          | Some c ↦ not (sa.is_sub store.old ds.now c cb)
+          | None ↦ false
+        ]
+    }
+    ensures { store.new ≡ store.old }
+{
+    match found_at(f, store, ds, g, sigma, h) {
+        Some(c) => !is_subtype(store, ds, c, cb),
+        None => false,
+    }
+}
+
+/// `h`'s run of binders under `sigma`, with `env` (outermost first) as their values, refuted against
+/// the closed `cb` (`sr.refute_find`): each value checked as `check_find` checks it, then the body,
+/// closed under all of them by `Find`, not below `cb`.
+pub fn refute_find(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], env: &[u32], cb: u32, h: u32) -> bool
+    ensures { result ≡ sr.refute_find f store.old ds.now g.now sigma.now env.now cb h }
+    ensures { store.new ≡ store.old }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let k = f - 1;
+    let node = &g[i];
+    match env.split_first() {
+        None => body_refuted(f, store, ds, g, sigma, cb, h),
+        Some((t, rest)) => match node {
+            GNode::All(_, l, u, b) => {
+                if (*t as usize) >= store.len() {
+                    return false;
+                }
+                if !lb_ok(k, store, ds, g, sigma, *l, *t) {
+                    return false;
+                }
+                if !ub_ok(k, store, ds, g, sigma, *u, *t) {
+                    return false;
+                }
+                if !diag_ok(store, ds, g, *b, *l, *t) {
+                    return false;
+                }
+                let mut inner: Vec<u32> = Vec::new();
+                inner.push(*t);
+                inner.extend_from_slice(sigma);
+                refute_find(k, store, ds, g, &inner, rest, cb, *b)
+            }
+            _ => false,
+        },
+    }
+}
+
+/// `a <: b` refuted for a closed `cb` (`sr.refute_with`): the instance's values, what the refutation
+/// looks up interned, then the refutation. `No` where it holds, else `GaveUp`.
+fn refute_with(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, cb: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.refute_with store.old ds.now g.now a cb }
+{
+    let f = g.len();
+    let none: Vec<u32> = Vec::new();
+    match upper_env(f, store, ds, g, &none, a) {
+        Some(env) => {
+            intern_pass(f, store, ds, g, &none, &env, a);
+            let ok = reads_ok(f, g, &env, a);
+            if ok & refute_find(f, store, ds, g, &none, &env, cb, a) {
+                Verdict::No
+            } else {
+                Verdict::GaveUp
+            }
+        }
+        None => Verdict::GaveUp,
+    }
+}
+
+/// `a <: b` refuted by one instance of `a`, for a closed `b` (`sr.refute`): `No` where the instance isn't
+/// below `b`, else `GaveUp`. A `No` keeps its promise in the store it leaves (`lgr.refute-ok`).
+pub fn refute(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.refute store.old ds.now g.now a b }
+{
+    match closed_id(g, b) {
+        Some(cb) => refute_with(store, ds, g, a, cb),
+        None => Verdict::GaveUp,
+    }
+}
+
+/// `a <: b` with both sides open, as specificity asks it (`sr.sub_open`): `search_open`'s verdict, and
+/// where it gives up, `refute`'s. Its verdict keeps its promise (`lgr.sub_open-ok`).
+pub fn sub_open(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.sub_open store.old ds.now g.now a b }
+{
+    match search_open(store, ds, g, a, b) {
+        Verdict::GaveUp => refute(store, ds, g, a, b),
+        v => v,
+    }
+}
+
+#[cfg(test)]
+mod tests;

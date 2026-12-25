@@ -1,0 +1,155 @@
+-- Refuting `a <: b` by one instance of `a` is sound (#1233 layer 1, `specs/GRefute.antt`).
+--
+-- `refute_find` walks `a`'s run of binders as `check_find` does, with `env` as their values, and ends
+-- where the body, closed under them, isn't below the closed `cb`. If every value of `a` were in `cb`,
+-- the closed body would be below `cb`: each of its values is a value of the body under `env`
+-- (`close-back`), and so of `a`, each binder's value lying between its bounds (`lb-sound`, `ub-sound`)
+-- and passing the diagonal rule. `is_sub`'s completeness (`is_sub-complete`) then contradicts the
+-- refutation (`refute_find-sound`). `refute-ok` and `sub_open-ok` give the verdicts' promises in the
+-- form `search_open-ok` gives them (`Keeps_open`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌<◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, true, false, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt, elim-some1
+from Rattle.facts.specs.Lemmas.State use Step, done, stop
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.types.types use Node, Decl, gstore-GNode, All, Closed, gsets-Verdict, Yes, No, GaveUp
+from Rattle.types.specs.Sets use Value, valid, WellFormed, subtype
+from Rattle.types.specs.Atoms use teq, is_sub, Declared as DeclaredIn
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+from Rattle.types.specs.Lemmas.Equal use is_sub-complete
+from Rattle.types.specs.GSets use memA, memG, memG_node, in_all, memOpen, found_at, lb_ok, ub_ok, diag_ok, tfree, tcov,
+    reads_node, reads_ok, UniqueInstances, intern_pass
+from Rattle.types.specs.Lemmas.GSets use lb-sound, ub-sound, close-back, found-done
+from Rattle.types.specs.Lemmas.GNodes use closed-at
+from Rattle.types.specs.Lemmas.GRename use mem-closed
+from Rattle.types.specs.Lemmas.GUpper use Keeps_open, gave_up-open
+from Rattle.types.specs.Lemmas.GArms use search_open-ok
+from Rattle.types.specs.GNodes use closed_id
+from Rattle.types.specs.GRefute use upper_env, refute_node, refute_find, refute_step, refute_with, refute_at, refute, after_search, sub_open
+use Rattle.types.specs.GSearch as sse
+
+-- ---- `refute_find`'s steps, for the code's answers
+
+pub refute-nil : (f k : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (cb h : ℕ) (n : gstore-GNode)
+    → f ≡ suc k → get_elem? g h ≡ some n
+    → refute_find f st ds g σ [] cb h ≡ elim (found_at f ds g σ h st) [ | some c ↦ not (is_sub st ds c cb) | none ↦ false ]
+refute-nil f k st ds g σ cb h n fk at = grind (fk, at)
+
+pub refute-all : (f k : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (t : ℕ) (env : List ℕ) (cb h : ℕ)
+    (x : List ℕ) (l u b : ℕ) → f ≡ suc k → get_elem? g h ≡ some (All x l u b)
+    → refute_find f st ds g σ (t ∷ env) cb h
+      ≡ (ltb t (length st) && lb_ok k st ds g σ l t && ub_ok k st ds g σ u t && diag_ok st ds g b l t && refute_find k st ds g (t ∷ σ) env cb b)
+refute-all f k st ds g σ t env cb h x l u b fk at = grind (fk, at)
+
+pub refute-other : (f k : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (σ : List ℕ) (t : ℕ) (env : List ℕ) (cb h : ℕ)
+    (n : gstore-GNode) → f ≡ suc k → get_elem? g h ≡ some n → ((x : List ℕ) (l u b : ℕ) → n ≡ All x l u b → ⊥)
+    → refute_find f st ds g σ (t ∷ env) cb h ≡ false
+refute-other f k st ds g σ t env cb h (All x l u b) fk at na = absurd (na x l u b refl)
+refute-other f k st ds g σ t env cb h n fk at na = grind (fk, at)
+
+-- ---- Soundness
+
+-- Where `refute_find` holds, not every value of `h` under `σ` is a value of `cb`.
+abbrev pub RefuteSound : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → ℕ → Type 0
+RefuteSound st ds g ρ f cb = (σ env : List ℕ) (h : ℕ) → reads_ok f g env h ≡ true → refute_find f st ds g σ env cb h ≡ true
+  → ((v : Value) → valid ds v ≡ true → memG f st ds g ρ σ v h → memA st ds v cb ≡ true) → ⊥
+
+pub refute-node-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds → (f cb : ℕ) → RefuteSound st ds g ρ f cb
+    → (σ env : List ℕ) (h : ℕ) (n : gstore-GNode) → get_elem? g h ≡ some n
+    → reads_node (λ env2 h2. reads_ok f g env2 h2) f g env h n ≡ true
+    → refute_node (λ σ2 env2 h2. refute_find f st ds g σ2 env2 cb h2) f st ds g σ env cb h n ≡ true
+    → ((v : Value) → valid ds v ≡ true → memG (suc f) st ds g ρ σ v h → memA st ds v cb ≡ true) → ⊥
+refute-node-sound st ds g ρ wf ok dc ui f cb ih σ (t ∷ env) h (All x l u b) at rn e H =
+  let rlu : (tfree f g l && tcov f g u) ≡ true = and-l (tfree f g l && tcov f g u) (reads_ok f g env b) rn in
+  let tl0 : tfree f g l ≡ true = and-l (tfree f g l) (tcov f g u) rlu in
+  let tu0 : tcov f g u ≡ true = and-r (tfree f g l) (tcov f g u) rlu in
+  let rb0 : reads_ok f g env b ≡ true = and-r (tfree f g l && tcov f g u) (reads_ok f g env b) rn in
+  let tl : ltb t (length st) ≡ true = grind (e) in
+  let lo : lb_ok f st ds g σ l t ≡ true = grind (e) in
+  let up : ub_ok f st ds g σ u t ≡ true = grind (e) in
+  let dg : diag_ok st ds g b l t ≡ true = grind (e) in
+  let rb : refute_find f st ds g (t ∷ σ) env cb b ≡ true = grind (e) in
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w2 j. memG f st ds g ρ s w2 j in
+  let H2 : (v : Value) → valid ds v ≡ true → memG f st ds g ρ (t ∷ σ) v b → memA st ds v cb ≡ true = λ v vv mb.
+    let ia : in_all M st ds g σ v l u b =
+      ( t, tl
+      , λ w vw ml. lb-sound st ds g ρ σ wf ok dc ui f l t tl0 lo w vw ml
+      , λ w vw mt. ub-sound st ds g ρ σ wf ok dc ui f u t tu0 up w vw mt
+      , dg, mb) in
+    H v vv (subst (λ T. T) (sym (elim-some1 at)) ia) in
+  ih (t ∷ σ) env b rb0 rb H2
+refute-node-sound st ds g ρ wf ok dc ui f cb ih σ [] h n at rn e H = elim (dec_opt (found_at (suc f) ds g σ h st)) [
+  | inl y ↦
+    let nsub : is_sub st ds y.0 cb ≡ false = grind (e, y.1) in
+    let sub : subtype (teq st ds) st ds y.0 cb = λ v vv mc.
+      H v vv (close-back st ds g ρ σ wf ok dc ui (suc f) h y.0 rn (found-done (suc f) ds g σ h st y.0 y.1) v vv mc) in
+    absurd (grind (nsub, is_sub-complete st ds y.0 cb wf dc sub))
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+refute-node-sound st ds g ρ wf ok dc ui f cb ih σ env h n at rn e H = absurd (grind (e))
+
+pub refute_find-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds → (f cb : ℕ) → RefuteSound st ds g ρ f cb
+refute_find-sound st ds g ρ wf ok dc ui zero cb σ env h r e H = absurd (grind (e))
+refute_find-sound st ds g ρ wf ok dc ui (suc f) cb σ env h r e H = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let rn : reads_node (λ env2 h2. reads_ok f g env2 h2) f g env h y.0 ≡ true =
+      sym (ap (λ o. elim o [ | some n ↦ reads_node (λ env2 h2. reads_ok f g env2 h2) f g env h n | none ↦ true ]) y.1) ∙ r in
+    refute-node-sound st ds g ρ wf ok dc ui f cb (refute_find-sound st ds g ρ wf ok dc ui f cb) σ env h y.0 y.1 rn (grind (e, y.1)) H
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+
+-- ---- The verdicts
+
+-- A closed `b`'s values, as `memOpen` reads them.
+pub open-closed : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (v : Value) (b cb : ℕ)
+    → closed_id g b ≡ some cb → memOpen st ds g ρ [] v b → memA st ds v cb ≡ true
+open-closed st ds g ρ v b cb cy m =
+  let k = length g - 1 in
+  let inside : b < length g = at_bound g b (closed-at g b cb cy) in
+  let lg : length g ≡ suc k = omega (inside) in
+  subst (λ T. T) (mem-closed k st ds g ρ [] v b cb cy) (subst (λ n. memG n st ds g ρ [] v b) lg m)
+
+pub refute_step-ok : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b cb : ℕ) → closed_id g b ≡ some cb
+    → (r : Step ⊤ (List ℕ) × List Node) → Keeps_open ds g ρ a b (refute_step ds g a cb r)
+refute_step-ok ds g ρ a b cb cy (done env, s) wf ok dc ui =
+  let st2 = (intern_pass (length g) ds g [] env a s).1 in
+  elim (dec (reads_ok (length g) g env a && refute_find (length g) st2 ds g [] env cb a)) [
+    | inl y ↦
+      let rd : reads_ok (length g) g env a ≡ true = and-l (reads_ok (length g) g env a) (refute_find (length g) st2 ds g [] env cb a) y in
+      let rf : refute_find (length g) st2 ds g [] env cb a ≡ true = and-r (reads_ok (length g) g env a) (refute_find (length g) st2 ds g [] env cb a) y in
+      let no : sse.subGo st2 ds g ρ a b → ⊥ = λ sg.
+        refute_find-sound st2 ds g ρ wf ok dc ui (length g) cb [] env a rd rf (λ v vv ma. open-closed st2 ds g ρ v b cb cy (sg v vv ma)) in
+      grind (y, no)
+    | inr n0 ↦ grind (n0)
+  ]
+refute_step-ok ds g ρ a b cb cy (stop e, s) wf ok dc ui = gave_up-open ds g ρ a b s wf ok dc ui
+
+pub refute_at-ok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ) (o : Option ℕ)
+    → o ≡ closed_id g b → Keeps_open ds g ρ a b (refute_at st ds g a o)
+refute_at-ok st ds g ρ a b (some cb) e = refute_step-ok ds g ρ a b cb (sym e) (upper_env (length g) ds g [] a st)
+refute_at-ok st ds g ρ a b none e = gave_up-open ds g ρ a b st
+
+-- `refute`'s verdict keeps its promise in the store it leaves.
+pub refute-ok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ)
+    → Keeps_open ds g ρ a b (refute st ds g a b)
+refute-ok st ds g ρ a b = refute_at-ok st ds g ρ a b (closed_id g b) refl
+
+pub after_search-ok : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ) (r : gsets-Verdict × List Node)
+    → Keeps_open ds g ρ a b r → Keeps_open ds g ρ a b (after_search ds g a b r)
+after_search-ok ds g ρ a b (Yes env, s) k = k
+after_search-ok ds g ρ a b (No, s) k = k
+after_search-ok ds g ρ a b (GaveUp, s) k = refute-ok s ds g ρ a b
+
+-- `sub_open`'s verdict keeps its promise for the open `a`, in the store it leaves.
+pub sub_open-ok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ)
+    → Keeps_open ds g ρ a b (sub_open st ds g a b)
+sub_open-ok st ds g ρ a b = after_search-ok ds g ρ a b (sse.search_open 256 st ds g a b) (search_open-ok 256 st ds g ρ a b)
