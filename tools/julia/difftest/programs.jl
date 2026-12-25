@@ -11,6 +11,9 @@ show_value(x::UnitRange{Int64}) = "r" * bytes2hex(codeunits(sprint(print, x)))
 # A symbol (#740): `Y` and its name.
 show_value(x::Symbol) = "Y" * bytes2hex(codeunits(string(x)))
 show_value(x::Type) = "T" * bytes2hex(codeunits(sprint(show, x)))
+# A string (#744): `s` and its bytes; a character, `c` and its bytes.
+show_value(x::String) = "s" * bytes2hex(codeunits(x))
+show_value(x::Char) = "c" * bytes2hex(codeunits(string(x)))
 show_value(x) = "Unsupported"
 
 

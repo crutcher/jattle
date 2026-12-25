@@ -6,6 +6,7 @@ use base::int64;
 use base::int_power;
 use base::print;
 use base::values::{same as identical, Exception, Outcome, Value};
+use syntax::messages::{repr_char, repr_invalid};
 use lexer::scan::same;
 use types::builtins::{BOOL, COUNT, FLOAT64, FUNCTION, INT64};
 use types::type_of::declare_function;
@@ -910,7 +911,45 @@ fn numbers(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
 fn no_isless(a: &Value, c: &Value) -> Outcome
     ensures { result ≡ b.no_isless a.now c.now }
 {
+    if is_text(a) | is_text(c) {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
     Outcome::Thrown(Exception::MethodError(lit(b"isless"), pair_of(a, c)))
+}
+
+/// Whether a value is a string or a character (`b.is_text`, #744).
+fn is_text(a: &Value) -> bool
+    ensures { result ≡ b.is_text a.now }
+{
+    match a {
+        Value::Str(_) => true,
+        Value::Char(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether any of the values is a string or a character (`b.texts_in`, #744).
+fn texts_in(vs: &[Value]) -> bool
+    ensures { result ≡ b.texts_in vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if is_text(&vs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A call of an operation that would answer a string or a character wrongly (`b.text_refusing`, #744):
+/// any but `==`, `!=`, `===`, `!==`, `print`, `println` and `tuple`.
+fn text_refusing(name: &[u8], vs: &[Value]) -> bool
+    ensures { result ≡ b.text_refusing name.now vs.now }
+{
+    let o = op_of(name);
+    let reads = (o == 15) | (o == 16) | (o == 21) | (o == 22) | (o == 25) | (o == 26) | (o == 31);
+    !reads & texts_in(vs)
 }
 
 /// Whether a value is a number (`b.is_number`).
@@ -1254,17 +1293,30 @@ pub fn print_value(out: &mut Vec<u8>, v: &Value)
         Value::Symbol(x) => out.extend_from_slice(x),
         // A mutable instance: its name (`call` refuses to print one, #740).
         Value::Ref(_, _, n) => out.extend_from_slice(n),
+        // A string prints as its bytes, a character as its own (#744).
+        Value::Str(x) => out.extend_from_slice(x),
+        Value::Char(c) => print::print_char(out, *c),
     }
 }
 
-/// What `show` writes of an element (`b.show_elem`): a symbol as `:x` (#740), any other value as `print` does.
+/// What `show` writes of an element (`b.show_elem`): a symbol as `:x` (#740), a string and a character as
+/// Julia's `repr` (#744), any other value as `print` does.
 fn show_value(out: &mut Vec<u8>, v: &Value)
     ensures { out.new ≡ out.old ++ b.show_elem v.now }
 {
-    if let Value::Symbol(_) = v {
-        out.push(58);
+    match v {
+        Value::Symbol(_) => {
+            out.push(58);
+            print_value(out, v);
+        }
+        Value::Str(x) => out.extend_from_slice(&repr_invalid(x)),
+        Value::Char(c) => {
+            let mut text: Vec<u8> = Vec::new();
+            print::print_char(&mut text, *c);
+            out.extend_from_slice(&repr_char(&text));
+        }
+        _ => print_value(out, v),
     }
-    print_value(out, v);
 }
 
 /// Julia 1.14's `div(x, y, r)` of floats, from `r`'s remainder: `round(x / y - rem / y)` (#366;
@@ -1843,7 +1895,7 @@ pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     ensures { result ≡ b.call_full name.now vs.now }
     ensures printed { out.new ≡ out.old ++ b.printed name.now vs.now }
 {
-    if print_refusing(name, vs) {
+    if print_refusing(name, vs) | text_refusing(name, vs) {
         return Outcome::Thrown(Exception::Unsupported);
     }
     let r = call_inner(name, vs, out);
