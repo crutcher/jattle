@@ -53,7 +53,7 @@ is not an error.
 |---|---|
 | `stats` | `estimate` (a median and its interval), `summarize` (one benchmark's 41 times), `judge` (`Same`, `Faster`, `Slower` or `Unsteady`), and the constants they use. Pure and proved. |
 | `session` | `Session`: what to time next, as a machine with no clock. `ask` names a benchmark and a number of iterations, and `tell` takes how long they took. Pure and proved. |
-| `report` | `write` and `read` a report, `table` for people, `spread`, and `lines`, a finished session's results by name. Total, and tested. |
+| `report` | `write` and `read` a report, `table` for people, `spread`, and `lines`, a finished session's results by name. Every name reads back as `write` writes it: a space or control character, a leading `#` and an empty name each become `_` (#1097). Total, and tested. |
 | `program` | What a benchmark program does besides timing, as values: `wanted_file`, `start`, and `finish`, whose `Ending` is all that it writes and its exit status. Total, and tested. |
 | `host` | `Suite`, `repeat`, and `main_of`, the only code that reads the clock, the arguments and a file, and that writes. It performs what `session` and `program` say. |
 
