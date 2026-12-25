@@ -2,7 +2,7 @@
 # Core export, which a program can read without defining them (#513). Verne refuses those it doesn't
 # model ("not supported by verne yet") rather than call them undefined.
 #
-#   julia --startup-file=no tools/julia/base_names.jl
+#   tools/shell/julia_probe.sh tools/julia/base_names.jl
 #
 # Run it under the reference Julia (tools/reference_julia) only, and check the result in.
 

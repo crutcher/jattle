@@ -16,7 +16,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
-import { haveReferenceJulia, referenceJulia, ROOT } from "../lib/toolkit.ts";
+import { haveReferenceJulia, juliaCommand, referenceJulia, ROOT } from "../lib/toolkit.ts";
 
 /**
  * A generator, how to run it, and its outputs; `needs` is null, "julia" (the reference Julia), or a
@@ -27,7 +27,7 @@ export type Generator = { gen: string; command: string[] | null; outputs: string
 export function generators(): Generator[] {
   const lexer = cratePath("lexer");
   const syntax = cratePath("syntax");
-  const julia = (script: string) => ["julia", "--startup-file=no", script];
+  const julia = (script: string) => juliaCommand(script);
   return [
     {
       gen: "tools/python/kinds.py",

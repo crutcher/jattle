@@ -1,6 +1,6 @@
 # Conformance cases for `<:` with type variables (#1240, task 20 of docs/design/parametric.md §5).
 #
-#     julia --startup-file=no tests/conformance/subtype/cases.jl > tests/conformance/subtype/record.txt
+#     tools/shell/julia_probe.sh tests/conformance/subtype/cases.jl > tests/conformance/subtype/record.txt
 #
 # `regenerate.sh` runs this. Each case is a query `x <: y` with:
 # - `rc1`: what the reference Julia (1.14.0-rc1) answers, `true`, `false` or `:overflow`. Running this

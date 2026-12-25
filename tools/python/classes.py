@@ -10,7 +10,7 @@ class is a list of Verne's kinds and a list of ranges of code points.
 """
 import pathlib, re, subprocess, sys
 
-from toolkit import ROOT, rattle_enum, rattle_variants, reference_julia
+from toolkit import ROOT, julia_command, rattle_enum, rattle_variants, reference_julia
 REFERENCE = reference_julia()
 sys.path.insert(0, str(ROOT / "tests" / "conformance" / "lexer"))
 from julia_names import julia_name, julia_text
@@ -107,7 +107,7 @@ def main():
             text = ""
         feed.append(f"{k}\t{text}\t{julia_name(k)}")
     stdin = "\n".join(feed) + "\n"
-    out = subprocess.run(["julia", "--startup-file=no", "-e", DUMP, ",".join(GROUPS), ",".join(CLASSES), REFERENCE],
+    out = subprocess.run(julia_command("-e", DUMP, ",".join(GROUPS), ",".join(CLASSES), REFERENCE),
                          input=stdin, capture_output=True, text=True)
     if out.returncode:
         sys.exit(out.stderr)

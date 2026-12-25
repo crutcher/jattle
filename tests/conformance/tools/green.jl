@@ -9,7 +9,7 @@
 # an infix call, `(-t` a `(` that is trivia. SPAN is its length in bytes, and CHILDREN the number of
 # children. The tree records no values, so it checks the parser apart from how literals are read.
 #
-#   julia --startup-file=no tools/green.jl FILE
+#   ../../tools/shell/julia_probe.sh tools/green.jl FILE      (from tests/conformance, as regenerate.sh runs it)
 
 const JuliaSyntax = Base.JuliaSyntax
 

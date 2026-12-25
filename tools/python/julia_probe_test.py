@@ -13,6 +13,7 @@ from toolkit import ROOT
 
 PROBE = ROOT / "tools/shell/julia_probe.sh"
 WANT = (ROOT / "tools/reference_julia").read_text().strip()
+FLAGS = (ROOT / "tools/reference_julia_flags").read_text().strip()
 
 # Each answers `-e 'print(VERSION)'` with its version, and any other run with its arguments.
 ANSWER = """
@@ -37,11 +38,20 @@ def probe(julia, *args):
 class JuliaProbeTest(unittest.TestCase):
     def test_the_references_own_binary(self):
         run = probe(BINARY.replace("VERSION", WANT, 1), "-e", "1 + 1")
-        self.assertEqual((run.returncode, run.stdout), (0, f"{WANT}: --startup-file=no -e 1 + 1\n"), run.stderr)
+        self.assertEqual((run.returncode, run.stdout), (0, f"{WANT}: {FLAGS} -e 1 + 1\n"), run.stderr)
 
     def test_juliaups_launcher_with_another_default(self):
         run = probe(LAUNCHER, "a.jl", "b")
-        self.assertEqual((run.returncode, run.stdout), (0, f"{WANT}: --startup-file=no a.jl b\n"), run.stderr)
+        self.assertEqual((run.returncode, run.stdout), (0, f"{WANT}: {FLAGS} a.jl b\n"), run.stderr)
+
+    def test_the_profiles_flags_come_first(self):
+        self.assertEqual(FLAGS.split()[:1], ["-O1"])
+        run = probe(BINARY.replace("VERSION", WANT, 1), "-O2", "a.jl")
+        self.assertEqual(run.stdout, f"{WANT}: {FLAGS} -O2 a.jl\n", run.stderr)
+
+    def test_the_command_it_would_run(self):
+        run = probe(LAUNCHER, "--command")
+        self.assertEqual((run.returncode, run.stdout.split("\n")), (0, ["julia", f"+{WANT}", *FLAGS.split(), ""]), run.stderr)
 
     def test_another_julia_is_refused(self):
         run = probe(BINARY.replace("VERSION", "1.12.6", 1), "-e", "1 + 1")

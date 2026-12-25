@@ -13,7 +13,7 @@
 # LEVEL is `error` or `warning`. FIRST and LAST are the first and last byte of the range,
 # counted from 1. LAST is FIRST - 1 when the range is empty, a point just before FIRST.
 #
-#   julia --startup-file=no tools/tree.jl FILE
+#   ../../tools/shell/julia_probe.sh tools/tree.jl FILE      (from tests/conformance, as regenerate.sh runs it)
 
 const JuliaSyntax = Base.JuliaSyntax
 

@@ -29,6 +29,19 @@ export function referenceJulia(): string {
 }
 
 /**
+ * The reference profile's command line after `julia` (`tools/reference_julia_flags`: `-O1
+ * --startup-file=no`, ADR 0008). Every run of the reference Julia takes it; a version check may not.
+ */
+export function referenceFlags(): string[] {
+  return readFileSync(join(ROOT, "tools", "reference_julia_flags"), "utf8").trim().split(/\s+/);
+}
+
+/** The command that runs the reference Julia on `args`, with the profile's flags first. */
+export function juliaCommand(...args: string[]): string[] {
+  return [JULIA, ...referenceFlags(), ...args];
+}
+
+/**
  * The version of the Julia that would run in the repository's root, or null if there is none. Asked in
  * the root, where the tools run Julia: juliaup's directory overrides make `julia` another version
  * elsewhere (Python's `julia_version` asks in the working directory).

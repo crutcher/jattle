@@ -13,6 +13,10 @@ class ToolkitTest(unittest.TestCase):
     def test_reference_julia_is_a_version(self):
         self.assertRegex(toolkit.reference_julia(), r"^\d+\.\d+\.\d+")
 
+    def test_the_reference_profiles_command_line(self):
+        self.assertEqual(toolkit.reference_flags(), ["-O1", "--startup-file=no"])
+        self.assertEqual(toolkit.julia_command("a.jl", julia="j"), ["j", "-O1", "--startup-file=no", "a.jl"])
+
     def test_rattle_enum(self):
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d) / "x.rt"

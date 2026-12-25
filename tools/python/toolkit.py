@@ -19,6 +19,17 @@ def reference_julia():
     return (ROOT / "tools" / "reference_julia").read_text().strip()
 
 
+def reference_flags():
+    """The reference profile's command line after `julia` (`tools/reference_julia_flags`: `-O1
+    --startup-file=no`, ADR 0008). Every run of the reference Julia takes it; a version check may not."""
+    return (ROOT / "tools" / "reference_julia_flags").read_text().split()
+
+
+def julia_command(*args, julia=None):
+    """The command that runs the reference Julia on `args`, with the profile's flags first."""
+    return [julia or JULIA, *reference_flags(), *args]
+
+
 def julia_version(julia=None):
     """The version of the Julia that would run, or None if there is none."""
     try:
