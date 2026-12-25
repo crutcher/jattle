@@ -13,7 +13,7 @@
   schedule.py move N [N...] --after M
                                  moves issue N to just after issue M (--first: to the top); several
                                  issues go there in the order given, with one renumbering at the end
-  schedule.py sync [--claims] [--apply]
+  schedule.py sync [--claims] [--fix-order] [--apply]
                                  renumbers Rank to follow the order dragged in the project, and
                                  derives each open issue's Iteration from that order (not with
                                  --claims); then mirrors the claim comments into Status and Agent,
@@ -21,7 +21,10 @@
                                  `handoff` that have none (handoff.sh's label-only fallback), and
                                  keeps the claim:* labels and the Claimable field in step (the label
                                  wins). Without --apply all of it is a dry run: nothing is written,
-                                 and it prints what --apply would change (#1943)
+                                 and it prints what --apply would change (#1943). The field gains
+                                 the iterations the issues need, after its last, keeping the others'
+                                 ids. --fix-order first moves each issue ranked ahead of a blocker
+                                 to just after its latest one, chains keeping their order
   schedule.py sync --reset-iterations [--apply]
                                  rewrites the Iteration field to one-day iterations from today and
                                  places every open issue in them; without --apply it prints the
@@ -878,6 +881,50 @@ def conflicts(rows, place):
             and (place[r["number"]] < place[b] or (place[r["number"]] == place[b] and not r["epic"]))]
 
 
+def blocker_order(rows):
+    """`rows` (open issues in schedule order) reordered so that each comes after its blockers among
+    them, moving as little as it can: each issue ranked ahead of a blocker goes to just after its
+    latest one, those held behind the same blocker keeping their order (a topological sort that
+    always takes the earliest-ranked issue whose blockers are placed; a cycle's members keep their
+    order among themselves).
+    Returns (the new order, [(issue, the issue it now follows)] for those moved, in the new order)."""
+    pos = {r["number"]: k for k, r in enumerate(rows)}
+    waits = {r["number"]: {b for b in r["blockers"] if b in pos and b != r["number"]} for r in rows}
+
+    def reach(n):
+        seen, todo = set(), [n]
+        while todo:
+            for b in waits[todo.pop()] - seen:
+                seen.add(b)
+                todo.append(b)
+        return seen
+    # A blocker that waits, through others, on the issue itself is a cycle: its members keep their order.
+    reaches = {n: reach(n) for n in waits}
+    waits = {n: {b for b in bs if n not in reaches[b]} for n, bs in waits.items()}
+    pending, done, out, moved, furthest = list(rows), set(), [], [], -1
+    while pending:
+        r = next((r for r in pending if waits[r["number"]] <= done), pending[0])
+        pending.remove(r)
+        if pos[r["number"]] < furthest:
+            moved.append((r["number"], out[-1]["number"]))
+        furthest = max(furthest, pos[r["number"]])
+        done.add(r["number"])
+        out.append(r)
+    return out, moved
+
+
+def fix_order(proj, rows, apply=True):
+    """Moves each issue ranked ahead of a blocker to just after its latest one (`blocker_order`):
+    with `apply`, in the project, an item at a time. Returns (the rows in the new order, the moves);
+    pass both to `sync` (the moved issues as `unset`) to renumber once."""
+    order, moved = blocker_order(rows)
+    if apply:
+        item = {r["number"]: r["item"] for r in rows}
+        for n, after in moved:
+            place_after(proj, item[n], item[after])
+    return order, moved
+
+
 def next_iterations(its, count):
     """`count` iterations after those in `its` (the field's iterations, all of them, by start),
     continuing their titles' numbering and dates."""
@@ -924,25 +971,31 @@ def sync_iterations(proj, rows, per=None, apply=True):
     """Sets each open issue's Iteration to the one `derive` gives, adding iterations to the field if
     it needs more, or putting the overflow in the last one if GitHub won't add them. Writes only the
     issues whose iteration changes. Returns ({number: title} changed, the conflicts, the overflow).
-    Without `apply` it writes nothing, and adds no iteration: the issues past the field's last
-    iteration are then reported as in it, and as the overflow."""
+    Without `apply` it writes nothing, and adds no iteration: the ones it would add are planned
+    (`next_iterations`, kept in `proj["planned_iterations"]`) and the issues placed in them, so the
+    dry run shows what a run with it would give; the overflow is only what GitHub refuses."""
     if not proj["iteration"]:
         sys.exit(f"schedule.py: the project has no {ITERATION!r} field")
     place = derive(rows, capacity(proj, per))
     needed = max(place.values(), default=-1) + 1
-    overflow = []
-    if needed > len(proj["iterations"]["active"]):
+    overflow, planned = [], []
+    if needed > len(proj["iterations"]["active"]) and proj["iterations"]["active"] and not apply:
+        its = proj["iterations"]
+        planned = [{**i, "id": None} for i in next_iterations(
+            sorted(its["completed"] + its["active"], key=lambda i: i["start"]), needed - len(its["active"]))]
+    elif needed > len(proj["iterations"]["active"]):
         if not proj["iterations"]["active"] or not (apply and add_iterations(proj, needed - len(proj["iterations"]["active"]))):
             last = len(proj["iterations"]["active"]) - 1
             if last < 0:
                 sys.exit(f"schedule.py: the {ITERATION!r} field has no current or future iteration")
             overflow = sorted(n for n, at in place.items() if at > last)
             place = {n: min(at, last) for n, at in place.items()}
-    active = proj["iterations"]["active"]
+    proj["planned_iterations"] = planned
+    active = proj["iterations"]["active"] + planned
     changed, values = {}, []
     for r in rows:
         it = active[place[r["number"]]]
-        if r["iteration_id"] != it["id"]:
+        if it["id"] is None or r["iteration_id"] != it["id"]:  # None: a planned iteration
             values.append((r["item"], proj["iteration"], "{iterationId: %s}" % json.dumps(it["id"])))
             r.update(iteration=it["title"], iteration_id=it["id"], iteration_start=it["start"])
             changed[r["number"]] = it["title"]
@@ -2572,13 +2625,17 @@ def report(proj, result, verbose, rows=None):
         print(f"#{number} is placed before its blocker #{blocker}, which is later in the order")
     if overflow:
         print(f"no room in the field for {' '.join(f'#{n}' for n in overflow)}: put in the last iteration")
+    planned = proj.get("planned_iterations") or []
+    if planned:
+        print(f"would add {', '.join(i['title'] for i in planned)} to the field, keeping the others' ids")
     if not verbose:
         return
     counts = {}
     for r in scheduled(proj) if rows is None else rows:
         counts[r["iteration"]] = counts.get(r["iteration"], 0) + 1
-    for it in proj["iterations"]["active"]:
-        print(f"{it['title']} ({it['start']}): {counts.get(it['title'], 0)} open issues")
+    for it in proj["iterations"]["active"] + planned:
+        print(f"{it['title']} ({it['start']}): {counts.get(it['title'], 0)} open issues"
+              + (" (new)" if it.get("id") is None else ""))
 
 
 def parked_work(issues, prs, every_open_pr):
@@ -2850,6 +2907,8 @@ def main(argv=None):
     ca = sub.add_parser("calibration", help="a Markdown table of the actuals of the issues closed in the last "
                                             "--closed-days days, by Kind and by milestone")
     ca.add_argument("--closed-days", type=float, default=ACTUAL_DAYS, metavar="D")
+    s.add_argument("--fix-order", action="store_true",
+                   help="first move each issue ranked ahead of a blocker to just after its latest one")
     s.add_argument("--reset-iterations", action="store_true",
                    help=f"rewrite the Iteration field to {RESET_DAYS}-day iterations from today, then place every "
                         "open issue in them; without --apply, print the before and after")
@@ -2957,9 +3016,18 @@ def main(argv=None):
         report(proj, sync(proj, per=per, apply=True, rows=rows), False)
     elif args.command == "sync":
         if not args.claims:
-            rows = scheduled(proj)
+            rows, unset = scheduled(proj), set()
             print(describe_capacity(proj, capacity(proj, args.per_iteration)))
-            report(proj, sync(proj, per=args.per_iteration, apply=args.apply, rows=rows), True, rows)
+            if args.fix_order:
+                rows, moved = fix_order(proj, rows, args.apply)
+                unset = {n for n, _ in moved}
+                for n, after in moved:
+                    print(f"#{n}: moved to just after its blocker #{after}" if after in
+                          next(r for r in rows if r["number"] == n)["blockers"] else
+                          f"#{n}: moved to just after #{after}, behind its blockers")
+                print(f"{len(moved)} issues moved behind their blockers"
+                      + ("" if args.apply else " (a dry run: --apply moves them)"))
+            report(proj, sync(proj, unset, per=args.per_iteration, apply=args.apply, rows=rows), True, rows)
             if not args.apply:
                 print("the ranks and iterations above are a dry run: --apply makes them")
         sync_claims(proj, args.apply)

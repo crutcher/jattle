@@ -533,13 +533,39 @@ class ScheduleTest(unittest.TestCase):
         # In step: neither says anything to change.
         self.assertNotRegex(self.run_main("sync"), r"(?m)^#\d+: ")
 
-    def test_a_dry_sync_adds_no_iteration_and_reports_the_overflow(self):
+    def test_a_dry_sync_adds_no_iteration_but_shows_those_it_would(self):
         fake, proj = self.use([(n, 10 * n, "OPEN") for n in range(1, 31)], iterations=2)
         said = self.run_main("sync", "--per-iteration", "8")
         self.assertEqual((fake.writes, fake.requests, len(fake.iterations)), (0, 0, 2))
-        self.assertIn("no room in the field for #17", said)
-        self.run_main("sync", "--apply", "--per-iteration", "8")
+        self.assertNotIn("no room in the field", said)
+        self.assertIn("would add Iteration 3, Iteration 4 to the field, keeping the others' ids", said)
+        self.assertIn("#17: Iteration 3", said)
+        self.assertIn("#30: Iteration 4", said)
+        self.assertRegex(said, r"Iteration 4 \(\S+\): 6 open issues \(new\)")
+        plan = [l for l in said.splitlines() if re.match(r"#\d+: ", l)]
+        applied = self.run_main("sync", "--apply", "--per-iteration", "8")
         self.assertEqual(len(fake.iterations), 4)
+        self.assertEqual({i["id"] for i in fake.iterations[:2]}, {"it1", "it2"})
+        self.assertEqual(plan, [l for l in applied.splitlines() if re.match(r"#\d+: ", l)])
+
+    def test_fix_order_moves_each_issue_behind_its_latest_blocker_keeping_chains(self):
+        # #1 waits on #4; #2 waits on #1 and #5; #3 is free; a cycle #6 <-> #7 keeps its order.
+        rows = [{"number": n, "blockers": b, "item": f"I{n}"} for n, b in
+                ((1, [4]), (2, [1, 5]), (3, []), (4, []), (5, []), (6, [7]), (7, [6]), (8, [99]))]
+        order, moved = schedule.blocker_order(rows)
+        self.assertEqual([r["number"] for r in order], [3, 4, 1, 5, 2, 6, 7, 8])
+        self.assertEqual(moved, [(1, 4), (2, 5)])
+        self.assertEqual(schedule.blocker_order(order)[1], [])  # in order: nothing moves
+        # Through sync: a dry run moves nothing; --apply moves #1 behind #3 and renumbers once.
+        fake, proj = self.use([(1, 10, "OPEN", {"blockers": [3]}), (2, 20, "OPEN"), (3, 30, "OPEN")])
+        said = self.run_main("sync", "--fix-order", "--per-iteration", "8")
+        self.assertIn("#1: moved to just after its blocker #3", said)
+        self.assertEqual([n for n, _ in fake.order()], [1, 2, 3])
+        self.run_main("sync", "--fix-order", "--apply", "--per-iteration", "8")
+        self.assertEqual([n for n, _ in fake.order()], [2, 3, 1])
+        ranks = [r for _, r in fake.order()]
+        self.assertEqual(ranks, sorted(ranks))
+        self.assertNotIn("placed before its blocker", self.run_main("sync", "--per-iteration", "8"))
 
     # ---- Iterations, derived from the order
 
