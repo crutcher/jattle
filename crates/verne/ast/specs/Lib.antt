@@ -13,7 +13,7 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from native.Bool use eqb, leb
 from native.List use drop, length, take, get_elem?
 from Rattle.syntax.types use tree-Head as Head, tree-Node as Node, Call, Dotcall, Macrocall, Ref, Curly, Tuple, Vect, Braces, Parens, Tombstone, Token as HeadToken, Parameters, Block, Iteration, OpEq, DotsIdentifier
-from Rattle.syntax.types use Juxtapose, Comparison, DotOpEq
+from Rattle.syntax.types use Juxtapose, Comparison, DotOpEq, MacroName, StrMacroName, CmdMacroName, Importpath
 from Rattle.syntax.types use Error as ErrorHead
 from Rattle.normalize.specs use symbol_of
 from Rattle.lexer.specs.Lex use same as same_text
@@ -22,7 +22,7 @@ from Rattle.lexer.types use String as StringKind, CmdString, Char as CharKind
 from Rattle.syntax.types use StringLit, CharLit
 from Rattle.syntax.specs.Validate use string_value, char_value
 from Rattle.lexer.types use Integer, HexInt, OctInt, BinInt, Float, Float32, BoolLiteral, Eq, Question, KwIf, KwElseif, KwFor, KwLet, KwIn, ColonColon, KwFunction, KwStruct
-from Rattle.lexer.types use Dot, Prime, KwDo, Arrow
+from Rattle.lexer.types use Dot, Prime, KwDo, Arrow, KwVar, KwModule, KwLocal, KwGlobal, KwConst, KwWhere, KwQuote
 from Rattle.syntax.specs.Literal use IntLiteral, int_literal
 from Rattle.syntax.specs.Validate use Scaled, scaled, kind_of, sign_width, minus
 from Rattle.syntax.specs.Stream use same, is_trivia
@@ -74,6 +74,18 @@ pub data Rule : Type 0 where
   r_dot_op_eq : Rule
   -- A chain of comparisons, its dotted operators named (`.<`).
   r_comparison : Rule
+  -- A macro's name, `@m` (#296 layer 4).
+  r_macro_name : Rule
+  -- `var"x"` is its name.
+  r_var : Rule
+  -- `module`, `true` first (`false` for `baremodule`).
+  r_module : Rule
+  -- `local` and `global`: `local const` is `const local`, and a lone tuple is spliced.
+  r_scope : Rule
+  -- An `import`'s path is `.` over its names.
+  r_importpath : Rule
+  -- `where {T, S}`: the braces spliced.
+  r_where : Rule
   -- `..` or `...` as a name.
   r_dots : Rule
   -- `f(x) = body`.
@@ -152,6 +164,13 @@ abbrev pub char_or : Option ℕ → List ℕ → Span → Expr
 char_or (some c) text sp = lit (char c) sp
 char_or none text sp = sym (symbol_of text) sp
 
+-- A string or command macro's name, `r` in `r"…"` and `c` in ``c`…` ``, is `@r_str` and `@c_cmd`
+-- (JuliaSyntax's `lower_identifier_name`, #296 layer 4); another name is itself.
+abbrev pub macro_leaf : Head → List ℕ → List ℕ
+macro_leaf h t =
+    cond (same_head h StrMacroName) ((64 ∷ t) ++ (95 ∷ 115 ∷ 116 ∷ 114 ∷ []))
+      (cond (same_head h CmdMacroName) ((64 ∷ t) ++ (95 ∷ 99 ∷ 109 ∷ 100 ∷ [])) t)
+
 -- A leaf, from its text: a literal, or a symbol (an identifier, or an operator in call position,
 -- which the parser gives the identifier's kind). A number's leaf may start with its sign (`-1`).
 -- A string chunk is its bytes, decoded as `raw` says (the leaf's raw-string flag), and a character
@@ -167,7 +186,7 @@ leaf_expr text h raw sp =
             (cond (same k BoolLiteral) (lit (bool (eqb (length text) 4)) sp)
               (cond (same k StringKind || same k CmdString) (str_or (string_value text (same k CmdString) raw) text sp)
                 (cond (same k CharKind) (char_or (char_value text) text sp)
-                  (sym (symbol_of text) sp))))))
+                  (sym (macro_leaf h (symbol_of text)) sp))))))
 
 -- Whether a leaf is a raw string's or command's chunk: its RAW_STRING flag (bit 9).
 abbrev pub is_raw : Node → Bool
@@ -379,6 +398,62 @@ abbrev pub dot_ops : Bool → List Expr → List Expr
 dot_ops op [] = []
 dot_ops op (a ∷ rest) = cond op (dot_name a) a ∷ dot_ops (not op) rest
 
+-- ---- Names and definitions (#296 layer 4), `_node_to_expr`'s branches for them
+
+-- A macro's name: `@` and its name, and `@.` is `@__dot__` (`lower_identifier_name`).
+abbrev pub macro_text : List ℕ → List ℕ
+macro_text t = cond (same_text t (46 ∷ [])) (64 ∷ 95 ∷ 95 ∷ 100 ∷ 111 ∷ 116 ∷ 95 ∷ 95 ∷ []) (64 ∷ t)
+
+-- `macro_name`'s argument (`adjust_macro_name!`): a name is the macro's name, with the node's span;
+-- `@A.m`'s `(. A m)` names the last part.
+abbrev pub macro_sym : Span → Expr → Expr
+macro_sym sp (sym t ts) = sym (macro_text t) sp
+macro_sym sp (app (app (head h hs) a) (sym t ts)) =
+    cond (same_head h (HeadToken Dot)) (app (app (head h hs) a) (sym (macro_text t) ts)) (app (app (head h hs) a) (sym t ts))
+macro_sym sp e = e
+
+abbrev pub macro_name : Span → List Expr → Expr
+macro_name sp (a ∷ rest) = macro_sym sp a
+macro_name sp [] = node MacroName sp []
+
+-- One argument alone, or the node: `var"x"` is `x`.
+abbrev pub lone_arg : Node → Span → List Expr → Expr
+lone_arg n sp args = elim (only args) [ | some a ↦ a | none ↦ node n.head sp args ]
+
+-- A node's head and span replaced, its arguments kept.
+abbrev pub rehead : Head → Span → Expr → Expr
+rehead g sp (app f a) = app (rehead g sp f) a
+rehead g sp (head h hs) = head g sp
+rehead g sp e = e
+
+-- `local` or `global` over one argument: `local const x = 1` is `(const (local (= x 1)))`, and
+-- `global (x, y)` is `(global x y)`.
+abbrev pub scope_decl : Node → Span → List Expr → Expr
+scope_decl n sp (a ∷ []) =
+    cond (has_head (HeadToken KwConst) a) (app (head (HeadToken KwConst) sp) (rehead n.head sp a))
+      (cond (has_head Tuple a) (rehead n.head sp a) (node n.head sp (a ∷ [])))
+scope_decl n sp args = node n.head sp args
+
+-- A `module`: Julia's `Expr(:module, !bare, name, body)`, JuliaSyntax's bare flag (bit 8) negated a
+-- literal first.
+abbrev pub module_expr : Node → Span → List Expr → Expr
+module_expr n sp args = node n.head sp (lit (bool (not (eqb (n.flags / 256 % 2) 1))) sp ∷ args)
+
+-- A quoted name in an `import`'s path is the name: `import A.:b` (Julia warns of it).
+abbrev pub unquote : Expr → Expr
+unquote (app (head h hs) (sym t ts)) = cond (same_head h (HeadToken KwQuote)) (sym t ts) (app (head h hs) (sym t ts))
+unquote e = e
+
+abbrev pub unquote_all : List Expr → List Expr
+unquote_all [] = []
+unquote_all (a ∷ rest) = unquote a ∷ unquote_all rest
+
+-- `where` over braces, `f(x) where {T, S}`, is `(where (call f x) T S)`: the braces' arguments spliced,
+-- their `parameters` second.
+abbrev pub where_expr : Node → Span → List Expr → Expr
+where_expr n sp (a ∷ b ∷ []) = cond (has_head Braces b) (node n.head sp (a ∷ reorder 2 (spine b).1)) (node n.head sp (a ∷ b ∷ []))
+where_expr n sp args = node n.head sp args
+
 -- ---- M5's heads (#332), as JuliaSyntax's `_node_to_expr` rewrites them
 
 -- The first argument rewritten.
@@ -510,8 +585,14 @@ rule_of n =
                             || same_head n.head Vect || same_head n.head Braces) r_args
                           (cond (same_head n.head Juxtapose) r_juxtapose
                             (cond (same_head n.head DotOpEq) r_dot_op_eq
-                              (cond (same_head n.head Comparison) r_comparison r_plain))))))))))))))
-
+                              (cond (same_head n.head Comparison) r_comparison
+                                (cond (same_head n.head MacroName) r_macro_name
+                                  (cond (same_head n.head (HeadToken KwVar)) r_var
+                                    (cond (same_head n.head (HeadToken KwModule)) r_module
+                                      (cond (same_head n.head (HeadToken KwLocal) || same_head n.head (HeadToken KwGlobal)) r_scope
+                                        (cond (same_head n.head Importpath) r_importpath
+                                          (cond (same_head n.head (HeadToken KwWhere)) r_where r_plain)))))))))))))))))))
+)
 -- A node by its rule, from its arguments in source order.
 abbrev pub rewrite : Rule → Node → Span → List Expr → Expr
 rewrite r_plain n sp args = node n.head sp args
@@ -521,6 +602,12 @@ rewrite r_call n sp args = call_rule n sp args
 rewrite r_juxtapose n sp args = juxtapose sp args
 rewrite r_dot_op_eq n sp args = op_eq true n.head sp args
 rewrite r_comparison n sp args = node n.head sp (dot_ops false args)
+rewrite r_macro_name n sp args = macro_name sp args
+rewrite r_var n sp args = lone_arg n sp args
+rewrite r_module n sp args = module_expr n sp args
+rewrite r_scope n sp args = scope_decl n sp args
+rewrite r_importpath n sp args = node (HeadToken Dot) sp (unquote_all args)
+rewrite r_where n sp args = where_expr n sp args
 rewrite r_dots n sp args = sym (dots_name n.flags) sp
 rewrite r_short_fn n sp args = short_fn sp args
 rewrite r_struct n sp args = struct_expr n sp args

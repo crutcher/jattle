@@ -841,11 +841,78 @@ def gen_call_program(c):
     return int.from_bytes(sep.join(expr() for _ in range(1 + c.draw(2))), "big")
 
 
+def gen_name_program(c):
+    """Names and definitions (#296 layer 4), for ast's conversion: macro calls (`@m`, `@.`, `@A.m`, with
+    and without parentheses, with a `do` block), `var"…"`, `module` and `baremodule`, `local` and
+    `global` with `const` or a tuple, `import` and `using` paths, and `where` with braces."""
+    name = lambda: [b"a", b"b", b"x", b"y1"][c.draw(3)]
+
+    def atom():
+        return [name(), b"1", b"g(" + name() + b")", b"(" + name() + b" + 1)"][c.draw(3)]
+
+    def macro():
+        # `@A.m` waits on QuoteNode (layer 6): Julia quotes the `@m`.
+        m = [b"@m", b"@.", b"@show"][c.draw(2)]
+        k = c.draw(3)
+        if k == 0:
+            return m
+        if k == 1:
+            return m + b" " + b" ".join(atom() for _ in range(1 + c.draw(1)))
+        args = b", ".join(atom() for _ in range(c.draw(2)))
+        if c.draw(2) == 0:
+            args += b"; " + name() + b"=" + atom()
+        do = b" do " + name() + b"\n " + atom() + b"\nend" if k == 3 else b""
+        return m + b"(" + args + b")" + do
+
+    def path():
+        dots = [b"", b".", b".."][c.draw(2)]
+        return dots + b".".join(name().upper() for _ in range(1 + c.draw(2)))
+
+    def stmt():
+        k = c.draw(7)
+        if k == 0:
+            return macro()
+        if k == 1:
+            return [b'var"' + name() + b'"', b'var"x y" + 1', b'f(var"a")'][c.draw(2)]
+        if k == 2:
+            body = b"; ".join(atom() for _ in range(c.draw(2)))
+            return [b"module", b"baremodule"][c.draw(1)] + b" M\n" + body + b"\nend"
+        if k == 3:
+            scope = [b"local", b"global"][c.draw(1)]
+            j = c.draw(3)
+            if j == 0:
+                return scope + b" const " + name() + b" = " + atom()
+            if j == 1:
+                return scope + b" (" + b", ".join(name() for _ in range(c.draw(2))) + b")"
+            if j == 2:
+                return scope + b" " + b", ".join(name() for _ in range(1 + c.draw(1)))
+            return scope + b" " + name() + b" = " + atom()
+        if k == 4:
+            j = c.draw(3)
+            if j == 0:
+                return b"import " + path()
+            if j == 1:
+                return b"using " + path() + b": " + b", ".join(name() for _ in range(1 + c.draw(1)))
+            if j == 2:
+                return b"import " + path() + b" as " + name()
+            return b"import " + path() + b", " + path()
+        params = [b"T", b"{T}", b"{T, S}", b"{T <: Int}", b"{T, S; U}", b"{}"][c.draw(5)]
+        if k == 5:
+            return b"f(" + name() + b") where " + params + b" = " + atom()
+        if k == 6:
+            return b"function f(" + name() + b"::T) where " + params + b"\n " + atom() + b"\nend"
+        return name() + b" where " + params
+
+    sep = [b"; ", b"\n"][c.draw(1)]
+    return int.from_bytes(sep.join(stmt() for _ in range(1 + c.draw(2))), "big")
+
+
 def gen_ast_program(c):
-    """For ast's conversion: a fifth each function definitions (`gen_def_program`), heads with rows
-    (`gen_args_program`), the rewrites of calls (`gen_call_program`) and string and character literals
-    (`gen_string_program`), the rest M5's programs."""
-    k = c.draw(4)
+    """For ast's conversion: a sixth each function definitions (`gen_def_program`), heads with rows
+    (`gen_args_program`), the rewrites of calls (`gen_call_program`), names and definitions
+    (`gen_name_program`) and string and character literals (`gen_string_program`), the rest M5's
+    programs."""
+    k = c.draw(5)
     if k == 0:
         return gen_def_program(c)
     if k == 1:
@@ -854,6 +921,8 @@ def gen_ast_program(c):
         return gen_string_program(c)
     if k == 3:
         return gen_call_program(c)
+    if k == 4:
+        return gen_name_program(c)
     return gen_m5_program(c)
 
 
@@ -2123,7 +2192,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
