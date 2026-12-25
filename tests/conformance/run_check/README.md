@@ -27,8 +27,12 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
     (`scopes_let`); `end` and `begin` in an index (`index_end`, #417); tuples and ranges ordered (`tuple_order`, #419); soft-scope warnings at their first assignment (`soft_scope`, #367); and the errors `BoundsError` (`bounds_error`, `destructure_error`) a lowering
     error after what runs before it (`lowering_error`); and an unassigned local's `UndefVarError`, which names local scope (`undef_local`, #570). None uses a string literal: strings are M10's.
 
-  A program that warns also has a `.merged` file, which `tools/python/binary_check.py` uses: Julia's
-  output with both streams in one pipe, in order (#957).
+  The folder's default comparison modes are `paths merged` ([`compare_defaults.txt`](../compare_defaults.txt),
+  #1535): the file's path written `FILE`, and, for a program that writes to stderr before it ends (one
+  that warns), a `.merged` file, which `tools/python/binary_check.py` uses: Julia's output with both
+  streams in one pipe, in order, up to its first `ERROR: ` (#957). A program's `# compare:`
+  header names other modes (`tools/typescript/src/compare.ts`); this in-process check reads none yet,
+  so a program here keeps the default.
   Each `.out` file is the status line, then the warnings (none for most), then what the program printed. `tests/conformance/regenerate.sh` writes it by running
   `julia FILE`, and presubmit checks that regenerating changes nothing.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the

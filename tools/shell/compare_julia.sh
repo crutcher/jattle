@@ -4,37 +4,50 @@
 #
 #   tools/shell/compare_julia.sh FILE...        same, or a diff, for each file; exits 1 if any differ
 #
-# Stdout is compared as it is. Stderr is compared as the conformance reports compare it
-# (tests/conformance/regenerate.sh): the file's path written FILE (Julia also writes `~` for the home
-# directory), and Julia's stack trace cut, from `Stacktrace:` to the line before `in expression starting
-# at`, since verne writes none. verne is the built binary: build `//crates/verne/cli/verne` first
-# (`bazel build`), or the script says so. Julia is the reference, through `tools/shell/julia_probe.sh`.
+# Both sides are normalised as the conformance tests normalise them (#1535): by the file's `# compare:`
+# header, or its folder's default if it is a conformance program (tests/conformance/compare_defaults.txt),
+# applied by tools/typescript/src/compare.ts, which says what each mode does. A file with neither is
+# compared as the conformance reports are, `paths frames`: the file's path written FILE (Julia also
+# writes `~` for the home directory), and Julia's stack trace cut, since verne writes none. A `merged`
+# file also has its two streams compared through one pipe, in order (#957). verne is the built binary:
+# build `//crates/verne/cli/verne` first (`bazel build`), or the script says so. Julia is the
+# reference, with the reference profile's command line, through `tools/shell/julia_probe.sh`.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 verne="$root/bazel-bin/$(bun "$root/tools/typescript/src/crate_dirs.ts" cli)/verne/verne"
 [ -x "$verne" ] || { echo "error: no $verne: bazel build //$(bun "$root/tools/typescript/src/crate_dirs.ts" cli)/verne" >&2; exit 2; }
 [ $# -gt 0 ] || { echo "usage: tools/shell/compare_julia.sh FILE..." >&2; exit 2; }
+compare=(bun "$root/tools/typescript/src/compare.ts")
+fallback="paths frames"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 differ=0
 for file in "$@"; do
   path=$(cd "$(dirname "$file")" && pwd)/$(basename "$file")
-  home_path=${path/#$HOME/\~}
-  normal() {
-    sed -e "s#$path#FILE#g" -e "s#$home_path#FILE#g" \
-      | sed -e '/^Stacktrace:$/,/^in expression starting at /{/^in expression starting at /!d}'
-  }
+  modes=$("${compare[@]}" modes --fallback "$fallback" "$path" | cut -f2)
+  normal() { "${compare[@]}" normalize --fallback "$fallback" --as "$path" "$@" "$path"; }
   "$root/tools/shell/julia_probe.sh" "$path" > "$tmp/julia.out" 2> "$tmp/julia.err" || true
   "$verne" "$path" > "$tmp/verne.out" 2> "$tmp/verne.err" || true
-  normal < "$tmp/julia.err" > "$tmp/julia.errn"
-  normal < "$tmp/verne.err" > "$tmp/verne.errn"
-  if cmp -s "$tmp/julia.out" "$tmp/verne.out" && cmp -s "$tmp/julia.errn" "$tmp/verne.errn"; then
-    echo "same: $file"
+  for side in julia verne; do
+    for stream in out err; do normal < "$tmp/$side.$stream" > "$tmp/$side.${stream}n"; done
+  done
+  streams=(out err)
+  if [[ " $modes " == *" merged "* ]]; then
+    { "$root/tools/shell/julia_probe.sh" "$path" 2>&1 || true; } | normal --merged > "$tmp/julia.bothn"
+    { "$verne" "$path" 2>&1 || true; } | normal --merged > "$tmp/verne.bothn"
+    streams+=(both)
+  fi
+  same=yes
+  for stream in "${streams[@]}"; do cmp -s "$tmp/julia.${stream}n" "$tmp/verne.${stream}n" || same=no; done
+  if [ $same = yes ]; then
+    echo "same: $file ($modes)"
   else
     differ=1
-    echo "differ: $file"
-    diff -u --label "julia stdout" --label "verne stdout" "$tmp/julia.out" "$tmp/verne.out" || true
-    diff -u --label "julia stderr" --label "verne stderr" "$tmp/julia.errn" "$tmp/verne.errn" || true
+    echo "differ: $file ($modes)"
+    for stream in "${streams[@]}"; do
+      name=$(case $stream in out) echo stdout ;; err) echo stderr ;; both) echo "both streams" ;; esac)
+      diff -u --label "julia $name" --label "verne $name" "$tmp/julia.${stream}n" "$tmp/verne.${stream}n" || true
+    done
   fi
 done
 exit "$differ"

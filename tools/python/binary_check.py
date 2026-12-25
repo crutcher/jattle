@@ -11,8 +11,13 @@ checks that the binary, through the OS, writes what Julia does:
   trace;
 - `tests/conformance/run`: its stdout is the `.out` file's output, its stderr starts with the `.out`
   file's warnings, then `ERROR: LoadError: ` and the status line when that isn't `ok`, and it exits
-  0 only for `ok`. With a `.merged` file, what one pipe for both streams gets, up to an `ERROR: ` line,
-  is that file: the streams' writes are in Julia's order (#957).
+  0 only for `ok`.
+Each program is compared by its `# compare:` modes, or its folder's (`tools/typescript/src/compare.ts`,
+#1535), as `tests/conformance/regenerate.sh` wrote the expectation: the binary's output is normalised by
+the same library, except for `paths`, which this checks more strictly by putting the path into the
+expectation (`named`). A `merged` program with a `.merged` file is also run with both streams in one
+pipe, which must give that file up to its first `ERROR: `: the streams' writes are in Julia's
+order (#957).
 Programs in `run/known_differences.txt` and `reports/known_differences.txt` are skipped, as the
 conformance test expects them to differ.
 """
@@ -40,11 +45,39 @@ def run(source, work, given="FILE", home=""):
 
 
 def run_merged(source, work):
-    """What `verne FILE` writes with stdout and stderr in one pipe, up to a line of its `ERROR: `."""
+    """What `verne FILE` writes with stdout and stderr in one pipe, cut by the `merged` mode."""
     (work / "FILE").write_bytes(source.read_bytes())
     done = subprocess.run([str(BINARY), "FILE"], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           env=dict(os.environ, HOME=""))
-    return (b"\n" + done.stdout).split(b"\nERROR: ", 1)[0][1:] + (b"\n" if b"\nERROR: " in b"\n" + done.stdout else b"")
+    return normal(source, done.stdout, work, merged=True)
+
+
+COMPARE = ["bun", str(ROOT / "tools/typescript/src/compare.ts")]
+# The modes that change output here: `paths` is checked through `named`, and `exact` changes nothing.
+NORMALISING = {"frames", "worlds", "gensyms", "addresses"}
+MODES = {}
+
+
+def read_modes(sources):
+    """Each program's modes, from the library in one call."""
+    done = subprocess.run([*COMPARE, "modes", *map(str, sources)], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(done.stderr.strip())
+    for line in done.stdout.splitlines():
+        path, modes = line.split("\t")
+        MODES[path] = set(modes.split())
+
+
+def normal(source, output, work, merged=False):
+    """The binary's output normalised by the program's modes, as regenerate.sh normalised Julia's (all
+    but `paths`); `merged`: the output is both streams in one pipe."""
+    if not merged and not MODES[str(source)] & NORMALISING:
+        return output
+    done = subprocess.run([*COMPARE, "normalize", "--without", "paths", "--as", str(work.resolve() / "FILE")]
+                          + (["--merged"] if merged else []) + [str(source)], input=output, capture_output=True)
+    if done.returncode:
+        sys.exit(done.stderr.decode().strip())
+    return done.stdout
 
 
 # The lines that name the file with the home directory as `~` (Julia's `contractuser`, #487).
@@ -70,6 +103,17 @@ def expected_run(out_file):
     return status, warnings, b"\n".join(rest)
 
 
+def check_merged(source, work):
+    """A `merged` program's `.merged` file, if it has one, against the binary's two streams in one pipe:
+    the number of runs, and what differs."""
+    merged = source.with_suffix(".merged")
+    if "merged" not in MODES[str(source)] or not merged.exists():
+        return 0, []
+    if run_merged(source, work) != named(merged.read_bytes(), work):
+        return 1, [f"{source.relative_to(ROOT)}: stdout and stderr in one pipe differ in order"]
+    return 1, []
+
+
 def known_differences(folder=RUN):
     text = (folder / "known_differences.txt").read_text()
     return {l.split("#", 1)[0].strip() for l in text.splitlines() if l.split("#", 1)[0].strip()}
@@ -79,6 +123,7 @@ def main():
     if not BINARY.exists():
         sys.exit(f"error: no {BINARY.relative_to(ROOT)}: build //{crate_path('cli')}/verne first")
     known = known_differences()
+    read_modes([*sorted(SYNTAX.glob("*.jl")), *sorted(REPORTS.glob("*.jl")), *sorted(RUN.glob("*.jl"))])
     bad, checked = [], 0
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(tmp)
@@ -89,6 +134,7 @@ def main():
             ways = [("FILE", False)] + ([("./sub/..//FILE", False), ("FILE", True)] if n == 0 else [])
             for given, at_home in ways:
                 out, err, code = run(source, work, given, str(work) if at_home else "")
+                err = normal(source, err, work)
                 checked += 1
                 if err != named(source.with_suffix(".err").read_bytes(), work, at_home) or code != 1:
                     how = f"as {given}" + (", at home" if at_home else "")
@@ -99,9 +145,12 @@ def main():
             if rel in known_reports:
                 continue
             out, err, code = run(source, work)
+            err = normal(source, err, work)
             checked += 1
             if err != named(source.with_suffix(".err").read_bytes(), work) or code != 1:
                 bad.append(f"{rel}: stderr or status differs (status {code})")
+            runs, wrong = check_merged(source, work)
+            checked, bad = checked + runs, bad + wrong
         for source in sorted(RUN.glob("*.jl")):
             rel = str(source.relative_to(ROOT))
             if rel in known or source.name in known:
@@ -110,12 +159,13 @@ def main():
             # A program with warnings also with the work directory as `HOME` (#487).
             for at_home in [False] + ([True] if warnings else []):
                 out, err, code = run(source, work, "FILE", str(work) if at_home else "")
+                out, err = normal(source, out, work), normal(source, err, work)
                 checked += 1
                 want_err_start = b"".join(named(w, work, at_home) + b"\n" for w in warnings)
                 if status != b"ok":
                     want_err_start += b"ERROR: LoadError: " + status + b"\n"
                 problems = []
-                if out != output:
+                if out != named(output, work, at_home):
                     problems.append("stdout")
                 if not err.startswith(want_err_start) or (status == b"ok" and err != want_err_start):
                     problems.append("stderr")
@@ -123,13 +173,12 @@ def main():
                     problems.append(f"status {code}")
                 if problems:
                     bad.append(f"{rel}{' (at home)' if at_home else ''}: {', '.join(problems)} differ")
-            merged = source.with_suffix(".merged")
-            if merged.exists():
-                checked += 1
-                if run_merged(source, work) != named(merged.read_bytes(), work):
-                    bad.append(f"{rel}: stdout and stderr in one pipe differ in order")
-            elif warnings:
+            if warnings and "merged" not in MODES[str(source)]:
+                bad.append(f"{rel}: warns, but isn't compared `merged`, so the streams' order is untested")
+            elif warnings and not source.with_suffix(".merged").exists():
                 bad.append(f"{rel}: warns, but has no .merged file (tests/conformance/regenerate.sh writes it)")
+            runs, wrong = check_merged(source, work)
+            checked, bad = checked + runs, bad + wrong
     for b in bad:
         print(f"error: {b}", file=sys.stderr)
     print(f"{checked} programs through the binary, {len(bad)} differ")

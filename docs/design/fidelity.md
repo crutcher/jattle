@@ -113,11 +113,21 @@ comment, in place of the ad hoc `sed` in `tests/conformance/regenerate.sh` and
 `tools/shell/compare_julia.sh`:
 
 ```julia
-# compare: exact | worlds | gensyms | addresses | paths | frames | structure
+# compare: exact | worlds | gensyms | addresses | paths | frames | merged | structure
 ```
 
 `exact` is the default. Each other mode is one named normalisation of the Relation class, applied to
 both sides. The harness runs Julia with the profile's command line.
+
+As built (#1535): the header is a comment before the program's first line of code, and lists its modes
+(`# compare: paths frames`). It names all of them, so it replaces the folder's default, which
+`tests/conformance/compare_defaults.txt` gives where one rule covers a whole folder (`run/`: `paths
+merged`; `syntax_errors/`: `paths`; `reports/`: `paths frames`). One library,
+`tools/typescript/src/compare.ts`, reads the headers and applies the modes for `regenerate.sh`,
+`tools/shell/compare_julia.sh` and `tools/python/binary_check.py`, and says exactly what each does.
+`merged` is the merged-stream mode: stdout and stderr through one pipe, in the order they happen (#957),
+up to Julia's first `ERROR: `, recorded as `.merged` where that holds more than stdout alone.
+`structure` is #1537's, and refused until it is built.
 
 **Stack traces** are compared on the error line, `in expression starting at`, and the *user* frames:
 name, signature, `file:line:column`. Base frames, `[inlined]` markers and `repeated N times` counts are
