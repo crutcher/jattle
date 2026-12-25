@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { lookupRows, main, opRows, parse, rattleBytes, runs, TABLE } from "./builtins_table.ts";
+import { code, lookupRows, main, opRows, parse, rattleBytes, runs, spec, TABLE } from "./builtins_table.ts";
 
 const HEAD = "key\tname\tkind\tprints\tnothrow\tmin\tmax\tflags";
 const table = (...rows: string[]) => [HEAD, ...rows].join("\n") + "\n";
@@ -62,4 +62,16 @@ test("the real table: today's numbers, and its outputs are current", () => {
   expect([op("plus"), op("println"), op("tuple"), op("colon"), op("char"), op("add_float")]).toEqual([1, 25, 31, 36, 57, 100]);
   expect(opRows(rows).length).toBeGreaterThanOrEqual(57);
   expect(main(["--check"])).toBe(0);
+});
+
+test("each operation has a key-named test and constant, in code and spec", () => {
+  const rows = parse(table("plus\t+\top\tfalse\tfalse\t1\t-\t-", "div_sign\t÷\t=div\tfalse\tfalse\t2\t2\t-", "div\tdiv\top\tfalse\tfalse\t2\t2\t-", "add_float\tadd_float\tintrinsic\tfalse\tfalse\t2\t2\t-"));
+  const c = code(rows);
+  const s = spec(rows);
+  expect(c).toContain("pub(crate) fn is_div(k: u64) -> bool\n    ensures { result ≡ spec.is_div k }\n{\n    k == 2\n}");
+  expect(c).toContain("pub const OP_ADD_FLOAT: u64 = 100;");
+  expect(c).not.toContain("is_div_sign");
+  expect(s).toContain("abbrev pub OP_DIV : ℕ\nOP_DIV = 2\n\nabbrev pub is_div : ℕ → Bool\nis_div k = eqb k OP_DIV");
+  expect(s).toContain('is_intrinsic_name x =\n  same x (bytes "add_float")\n');
+  expect(c).toContain('    same(x, b"add_float")\n}');
 });
