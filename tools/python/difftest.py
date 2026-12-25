@@ -2346,6 +2346,65 @@ def gen_subinner_program(c):
     return int.from_bytes(bytes(out), "big")
 
 
+# Bound codes for a binder whose upper bound is a union of arms (#1518), and the arms.
+ARM_CODES = {4: [INT64, FLOAT64], 5: [DATATYPE, UNIONALL], 6: [INT64, BOOL, FLOAT64]}
+
+
+def gen_subarm_program(c):
+    """A `subarm` case (#1518, the `subopen` op on other programs), aimed at Julia's ∀ arm split: a left
+    binder `T1` whose upper bound is a union of arms (mostly `Union{Int64,Float64}`, now and then the
+    kinds, which mustn't split, or three arms), sometimes a second binder; a body of 1 to 3 elements,
+    mostly `T1` twice or more (diagonal), else a leaf or `AbstractVector{T1}` (invariant); and a right
+    side: the union of the body with each arm for `T1`, mostly in full, sometimes with an arm dropped or
+    mixed (`Tuple{Int64,Float64}`), or a tuple of the arms' union, `Tuple{S,S} where S`, or `Real`s."""
+    code = [4, 4, 4, 6, 5][c.draw(4)]
+    arms = ARM_CODES[code]
+    na = 1 + (c.draw(3) == 0)
+    m = 1 + c.draw(2)
+    kinds = [["t", "t", "t", "t", "l", "v"][c.draw(5)] for _ in range(m)]
+    if c.draw(4) > 0 and kinds.count("t") < 2:
+        kinds[:2] = ["t", "t"] if m > 1 else ["t"]
+    leaf = [INT64, INTEGER, NOTHING][c.draw(2)]
+    wrap = m > 1 or c.draw(1) == 1
+
+    def body(x, alt=None):
+        out, seen = [], 0
+        for k in kinds:
+            if k == "t":
+                seen += 1
+                out += [alt if (alt is not None and seen == 2) else x]
+            elif k == "l":
+                out += [leaf]
+            else:
+                out += [x, ABSTRACTVECTOR]
+        return out + ([TUPLE_OF + m] if wrap else [])
+
+    left = body(BINDER)
+    out = bytearray([na, code] + ([[0, 4][c.draw(1)]] if na == 2 else [])) + bytes(left)
+    nb, codes = 0, []
+    r = c.draw(9)
+    if r < 6:
+        picks = list(arms)
+        if c.draw(1):
+            picks.reverse()
+        if r == 4 and len(picks) > 1:
+            picks.pop(c.draw(len(picks) - 1))
+        rest = b"".join(bytes(body(a, arms[0] if r == 5 and a != arms[0] else None)) for a in picks)
+        if len(picks) > 1:
+            rest += bytes([UNION_OF + len(picks)])
+    elif r == 6:
+        u = bytes(arms) + bytes([UNION_OF + len(arms)])
+        rest = b"".join(u if k == "t" else bytes([leaf]) if k == "l" else u + bytes([ABSTRACTVECTOR]) for k in kinds)
+        rest += bytes([TUPLE_OF + m] if wrap else [])
+    elif r == 7:
+        nb, codes = 1, [0]
+        rest = bytes(body(BINDER))
+    else:
+        rest = bytes(body([REAL, ANY][c.draw(1)]))
+    out += bytes([SEP, nb] + codes) + rest
+    return int.from_bytes(bytes(out), "big")
+
+
 # Leaves for specificity, most telling first: the numeric tower, `Any`, then the kinds and the rest.
 MS_LEAVES = [INT64, INTEGER, REAL, ANY, SIGNED, FLOAT64, INT8, DATATYPE, UNION_T, TYPEOFBOTTOM, TYPEEQ, UNIONALL,
              BOOL, NOTHING, NUMBER, BOTTOM]
@@ -2569,7 +2628,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "subinnerprog": gen_subinner_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program, "hseed": gen_hash_seed, "hlen": gen_hash_len, "hpow": gen_hash_pow, "hden": gen_hash_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "subinnerprog": gen_subinner_program, "subarmprog": gen_subarm_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program, "hseed": gen_hash_seed, "hlen": gen_hash_len, "hpow": gen_hash_pow, "hden": gen_hash_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -2659,6 +2718,7 @@ CRATES = {
             "subopen": ["subopenprog"],
             "gnorm": ["gnormprog"],
             "subinner": ["subinnerprog"],
+            "subarm": ["subarmprog"],
         },
     },
     "lower": {

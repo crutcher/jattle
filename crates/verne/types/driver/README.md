@@ -44,6 +44,9 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   and `Float64` (made by `instantiate`), so their closings find an instance.
 - **`subinner p`** (#1518): `subopen` by another name, so that `difftest.py types --only subinner` runs
   the generator aimed at inner ∀s (`gen_subinner_program`).
+- **`subarm p`** (#1518): `subopen` by another name, for the generator aimed at Julia's ∀ arm split
+  (`gen_subarm_program`). Bound codes 4, 5 and 6 are `<:Union{Int64,Float64}`, `<:Union{DataType,UnionAll}`
+  and `<:Union{Int64,Bool,Float64}`, for outer and inner binders alike.
 - **`gnorm p`** (#1370, #1369): `p` is `n` (1 to 3) free variables `T1`…, each one's bound code (0
   none, 1 `<:Integer`, 2 `>:Integer`, 3 `Int64<:T<:Int64`, 4 `<:Int64`, 5 `<:Union{}`, 6 `<:` the
   variable before it), and a program built with Julia's constructors over the open store: leaves (and

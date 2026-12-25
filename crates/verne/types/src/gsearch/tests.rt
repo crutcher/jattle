@@ -4,7 +4,7 @@ use crate::templates::{builtin_supers, instantiate, Instance};
 use crate::Param;
 use crate::gsets::Verdict;
 use crate::builtins;
-use crate::builtins::{ABSTRACTARRAY_INT64_1, BOOL, INT64, INTEGER, NOTHING, FLOAT64, TYPENAME_ABSTRACTARRAY};
+use crate::builtins::{ABSTRACTARRAY_INT64_1, BOOL, DATATYPE, FLOAT64, INT64, INTEGER, NOTHING, TYPENAME_ABSTRACTARRAY, UNIONALL};
 use crate::gstore::{intern_g, GArg, GNode};
 use crate::testing::{handle, put};
 use crate::Node;
@@ -335,6 +335,53 @@ fn search_open_closes_inner_binders_whose_bounds_are_one_type() -> u8
         // A right side it doesn't hold under: AbstractVector{AbstractVector{U} where Int<:U<:Int} isn't
         // below AbstractVector{Int64}.
         expect_that_pure!(log, gave_up(search_open(&mut s, &ds, &g, a19, vec_int)), eq(true));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn search_open_splits_a_diagonal_binder_by_its_arms() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let float_s = put(&mut s, Node::Nominal(FLOAT64))?;
+        let dt_s = put(&mut s, Node::Nominal(DATATYPE))?;
+        let ua_s = put(&mut s, Node::Nominal(UNIONALL))?;
+        let arms_s = put(&mut s, Node::Union(vec![float_s, int_s]))?;
+        let kinds_s = put(&mut s, Node::Union(vec![dt_s, ua_s]))?;
+        let ii_s = put(&mut s, Node::Tuple(vec![int_s, int_s]))?;
+        let ff_s = put(&mut s, Node::Tuple(vec![float_s, float_s]))?;
+        let dd_s = put(&mut s, Node::Tuple(vec![dt_s, dt_s]))?;
+        let uu_s = put(&mut s, Node::Tuple(vec![ua_s, ua_s]))?;
+        let iiff_s = put(&mut s, Node::Union(vec![ff_s, ii_s]))?;
+        let dduu_s = put(&mut s, Node::Union(vec![dd_s, uu_s]))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let arms = handle(intern_g(&mut g, GNode::Closed(arms_s)))?;
+        let kinds = handle(intern_g(&mut g, GNode::Closed(kinds_s)))?;
+        let ii = handle(intern_g(&mut g, GNode::Closed(ii_s)))?;
+        let iiff = handle(intern_g(&mut g, GNode::Closed(iiff_s)))?;
+        let dduu = handle(intern_g(&mut g, GNode::Closed(dduu_s)))?;
+        let t = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        let tt = handle(intern_g(&mut g, GNode::GTuple(vec![t, t])))?;
+        // Case 20 (#1518): (Tuple{T,T} where T<:Union{Int64,Float64}) <:
+        // Union{Tuple{Int64,Int64},Tuple{Float64,Float64}}. T takes only leaves, each in one arm, so the
+        // body splits into Tuple{Float64,Float64} and Tuple{Int64,Int64}, as Julia's ∀ arm split does.
+        let a = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, arms, tt)))?;
+        expect_that_pure!(log, yes_env(search_open(&mut s, &ds, &g, a, iiff)), eq(Some(Vec::new())));
+        // Against one arm only, Julia says no; this gives up.
+        expect_that_pure!(log, gave_up(search_open(&mut s, &ds, &g, a, ii)), eq(true));
+        // Kind arms don't split: Type{Int64} has values of both kinds in Verne's model, though Julia says
+        // yes to (Tuple{T,T} where T<:Union{DataType,UnionAll}) <: Union{Tuple{DataType,DataType},Tuple{UnionAll,UnionAll}}.
+        let k = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, kinds, tt)))?;
+        expect_that_pure!(log, gave_up(search_open(&mut s, &ds, &g, k, dduu)), eq(true));
         Ok(())
     }).finish()
 }

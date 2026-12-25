@@ -37,7 +37,11 @@ from Rattle.types.specs.GSets use try_env, put_a, close_at, close_node, fail_a, 
 from Rattle.types.specs.Atoms use is_sub
 from Rattle.types.specs.Order use all_by
 from Rattle.types.specs.Kinds use any_by
-from Rattle.types.specs.Sets use Value, valid
+from Rattle.types.specs.Sets use Value, valid, has
+from Rattle.types.specs.Kinds use every_kind
+from Rattle.types.specs.Flags use isconcretetype, decl_abstract
+from Rattle.types.specs.Premises use sup_abstract_from
+from Rattle.types.types use Nominal, builtins-TYPEOFBOTTOM
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, each
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
 use Rattle.types.specs.GMatch as sm
@@ -456,11 +460,92 @@ rename budget st ds g a b = elim (lrun (length g) st ds g [] a) [
   | none ↦ false
 ]
 
+-- ---- The ∀ arm split (layer 4b, #1518)
+
+-- Julia's ∀ arm split (subtype.c S:1985–2000): a left binder with a trivial lower bound, a union upper
+-- bound and only covariant occurrences ranges over each arm of its upper bound in turn, so
+-- `(Tuple{T,T} where T<:Union{Int,String}) <: Union{Tuple{Int,Int},Tuple{String,String}}` (case 20).
+-- Here only where each value the binder takes lies wholly in one arm: it takes only leaves (diagonal,
+-- with a leaf lower bound), and each arm is concrete and not a kind, so a leaf with a value in an arm
+-- has all its values there (`lemmas/GArms.antt`). The body is closed by its upper bounds once per arm,
+-- the arm for the binder (`upper_at`), and the union of the closings is searched: each value of `a` is
+-- a value of one closing. A `Yes` is confirmed by closing again by `Find` in the store the search left.
+
+-- Whether closed node `n` may be an arm: a tuple, or a declaration that isn't a kind.
+abbrev pub arm_node : Node → Bool
+arm_node (Tuple xs) = true
+arm_node (Nominal d) = not (has d every_kind)
+arm_node n = false
+
+-- Whether `x` may be an arm: concrete, and `arm_node`.
+abbrev pub arm_ok : List Node → List Decl → ℕ → Bool
+arm_ok st ds x = isconcretetype st ds x && elim (get_elem? st x) [ | some n ↦ arm_node n | none ↦ false ]
+
+-- A closed upper bound's arms: a union's members, at least one, each an arm.
+abbrev pub arms_node : List Node → List Decl → Node → Option (List ℕ)
+arms_node st ds (Union xs) = cond (all_by (arm_ok st ds) xs && ltb 0 (length xs)) (some xs) none
+arms_node st ds n = none
+
+-- The arms of a binder with bounds `l`, `u` and body `b`, read at fuel `f`: where it takes only leaves,
+-- doesn't occur invariantly, its upper bound is closed, and the declarations' supertypes are abstract
+-- (`SupAbstract`, decided) with `TypeofBottom` concrete.
+abbrev pub arms_of : List Node → List Decl → List gstore-GNode → ℕ → ℕ → ℕ → ℕ → Option (List ℕ)
+arms_of st ds g f l u b =
+  cond (diagonal g b && leaf_lb st ds g l && eqb (occurs f g b 0 false).1 0 && sup_abstract_from ds ds
+      && not (decl_abstract ds builtins-TYPEOFBOTTOM))
+    (elim (closed_of g u) [ | some cu ↦ elim (get_elem? st cu) [ | some n ↦ arms_node st ds n | none ↦ none ] | none ↦ none ])
+    none
+
+-- The body closed by its upper bounds once per arm, the arm for the binder, and the union of the
+-- closings, nodes put by mode `m`.
+abbrev pub split_close : gsets-Put → ℕ → List Decl → List gstore-GNode → ℕ → List ℕ → St (List Node) ⊤ ℕ
+split_close m f ds g b xs = bind (each (λ x. upper_at m f ds g (x ∷ []) b) xs) (λ cs. put_a m (Union cs))
+
+-- The union of the closings by `Find`, which leaves the store as it is (`lgar.keeps-split`).
+abbrev pub split_found : List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → List Node → Option ℕ
+split_found ds g f b xs st = step_opt (split_close Find f ds g b xs st).0
+
+-- The search's verdict on the union `k` of the closings, for a binder with bounds `l`, `u` and body `b`:
+-- a `Yes` stands where, in the store the search left, the binder still has arms and their closings by
+-- `Find` give `k` again; anything else gives up. So every fact the promise needs is of that store.
+abbrev pub split_confirm : List Decl → List gstore-GNode → ℕ → ℕ → ℕ → ℕ → ℕ → gsets-Verdict × List Node → gsets-Verdict × List Node
+split_confirm ds g f l u b k (Yes env, st) = elim (arms_of st ds g f l u b) [
+  | some xs ↦ elim (split_found ds g f b xs st) [ | some k2 ↦ cond (eqb k2 k) (Yes env, st) (GaveUp, st) | none ↦ (GaveUp, st) ]
+  | none ↦ (GaveUp, st)
+]
+split_confirm ds g f l u b k (No, st) = (GaveUp, st)
+split_confirm ds g f l u b k (GaveUp, st) = (GaveUp, st)
+
+-- `a`'s node `n`, read at fuel `suc f`: a `UnionAll` split by its arms, the union of the closings
+-- searched against `b`; anything else gives up.
+abbrev pub split_node : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → gstore-GNode → gsets-Verdict × List Node
+split_node budget st ds g f b (All x l u body) = elim (arms_of st ds g f l u body) [
+  | some xs ↦
+    let c = split_close Intern f ds g body xs st in
+    elim c.0 [ | done k ↦ split_confirm ds g f l u body k (search budget c.1 ds g k b) | stop e ↦ (GaveUp, c.1) ]
+  | none ↦ (GaveUp, st)
+]
+split_node budget st ds g f b n = (GaveUp, st)
+
+abbrev pub split_at : ℕ → ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
+split_at budget zero st ds g a b = (GaveUp, st)
+split_at budget (suc f) st ds g a b = elim (get_elem? g a) [ | some n ↦ split_node budget st ds g f b n | none ↦ (GaveUp, st) ]
+
+-- `a <: b` by the arm split; against a diagonal right binder it gives up, as `close_search` does.
+abbrev pub split_search : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
+split_search budget st ds g a b = cond (diag_run (length g) g b) (GaveUp, st) (split_at budget (length g) st ds g a b)
+
 -- ---- Open left sides, both ways
 
--- `a <: b` for an open `a`: by its upper bounds (layer 3), and where that gives up, by renaming
--- (layer 4a).
+-- After the closing gives up: the arm split (layer 4b), and where that gives up, renaming (layer 4a).
+abbrev pub split_then : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
+split_then budget st ds g a b =
+  let p = split_search budget st ds g a b in
+  go_on p.0 p.1 (λ s. (cond (rename budget s ds g a b) (Yes []) GaveUp, s))
+
+-- `a <: b` for an open `a`: by its upper bounds (layer 3), and where that gives up, by the arm split
+-- (layer 4b) and then renaming (layer 4a).
 abbrev pub search_open : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
 search_open budget st ds g a b =
   let r = close_search budget st ds g a b in
-  go_on r.0 r.1 (λ s. (cond (rename budget s ds g a b) (Yes []) GaveUp, s))
+  go_on r.0 r.1 (λ s. split_then budget s ds g a b)
