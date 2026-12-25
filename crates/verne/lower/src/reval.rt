@@ -10,7 +10,7 @@ use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 
-use crate::linearize::{any_kw, classify, has_assign, is_simple, pos_of, rspine_go, target_of, CallArg};
+use crate::linearize::{any_kw, classify, core_callable, has_assign, is_simple, pos_of, rspine_go, target_of, CallArg};
 use ir::linear::LTarget;
 use crate::scopes::Res;
 
@@ -20,6 +20,7 @@ ghost { use Rattle.facts.specs.Lemmas.State as st };
 ghost { from Rattle.base.specs use int };
 ghost { from text.TextBytes use bytes };
 ghost { use Rattle.lower.specs.Lower as lw };
+ghost { from Rattle.eval.specs.EvalIr use core_name };
 
 /// How a node ends (`rv.Flow`).
 #[derive(Drop)]
@@ -101,6 +102,7 @@ fn dup_res(r: &Res) -> Res
     match r {
         Res::Lit(l) => Res::Lit(ast::copy_lit(l)),
         Res::Quoted(x) => Res::Quoted(copy(x)),
+        Res::CoreRef(x) => Res::CoreRef(copy(x)),
         Res::Head(h) => Res::Head(*h),
         Res::Named(x) => Res::Named(copy(x)),
         Res::Kw => Res::Kw,
@@ -299,7 +301,30 @@ fn call_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     match rest.pop() {
         Some(Res::Global(g)) => read_call_r(f, c, &Res::Global(g), rest, s),
         Some(Res::Slot(k)) => read_call_r(f, c, &Res::Slot(k), rest, s),
+        Some(Res::CoreRef(g)) => core_call_r(f, c, g, rest, s),
         _ => Flow::Stop(Stop::Threw(Exception::Unsupported)),
+    }
+}
+
+/// `Core.g(args…)` (`rv.core_call_r`, #1235): the builtin's call on the arguments' values.
+fn core_call_r(f: u64, c: &RCtx, g: Vec<u8>, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.core_call_r (rv.reval f) c.now g (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.core_call_r (rv.reval f) c.now g (reverse rev) s.old).1 }
+{
+    if !core_callable(&g) {
+        return Flow::Stop(Stop::Threw(Exception::Unsupported));
+    }
+    let vals = values_r(f, c, rev, s);
+    call_vals(&g, vals, s)
+}
+
+/// A global of Core's value (`core_name`, #1235): a type it names; its other names aren't supported.
+fn core_r(x: &[u8]) -> Flow<Value>
+    ensures { result ≡ rv.flow_of (core_name x.now) }
+{
+    match types::type_of::type_value(x) {
+        Some((h, shown)) => Flow::Val(Value::Type(h, shown)),
+        None => Flow::Stop(Stop::Threw(Exception::Unsupported)),
     }
 }
 
@@ -1144,6 +1169,7 @@ pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow<Value>
             Outcome::Thrown(_) => Flow::Stop(Stop::Threw(Exception::Unsupported)),
         },
         Res::Quoted(x) => Flow::Val(Value::Symbol(Box::new(x))),
+        Res::CoreRef(x) => core_r(&x),
         Res::Slot(k) => flow_of(local_r(c, k, s)),
         Res::Global(x) => global_r(&x, c, s),
         Res::SetSlot(k, v) => match reval(g, c, *v, s) {

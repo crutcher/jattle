@@ -44,6 +44,8 @@ from Rattle.ir.specs.Linear use
 from Rattle.lower.specs.Scopes use
     Res, r_lit, r_quoted, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void, r_destructure, loop,
     take_slot, take_global, r_elem, r_fn_decl, r_method, r_type_decl, r_struct_decl, r_new
+from Rattle.lower.specs.Scopes use r_core
+from Rattle.types.specs.Typeof use type_value
 use Rattle.eval.specs.Eval as e
 
 -- ---- The builder
@@ -285,11 +287,23 @@ call_read go c f args b = cond (has_kw (classify args)) (kw_node go c f (classif
   (let g = emit (l_atom f) b in
    let r = values go c (pos_of (classify args)) g.1 in emit (l_call (g.0 ∷ r.0)) r.1)
 
+-- Whether a call of a global of Core runs as a builtin's (#1235): any but `Core.kwcall` and
+-- `Core.apply_type`, whose calls `eval_ir` reads otherwise.
+abbrev pub core_callable : List ℕ → Bool
+core_callable f = not (same f (bytes "kwcall") || same f (bytes "apply_type"))
+
+-- `Core.f(args…)` (#1235), a call that `desugar` makes (`where`'s `Core.TypeVar` and `Core.UnionAll`): the
+-- arguments' values, then the builtin's call, its callee in the call itself, as 1.14 lowers one.
+abbrev pub core_call : (Ctx → Res → Build → LOperand × Build) → Ctx → List ℕ → List Res → Build → LOperand × Build
+core_call go c f args b = cond (core_callable f)
+  (let r = values go c args b in emit (l_call (l_global core f ∷ r.0)) r.1) (unsupported b)
+
 -- A call's callee: a global of Main, or a local that holds a function (#745), such as a method's own
--- `#self#`. Any other callee isn't supported yet.
+-- `#self#`, or a global of Core (#1235). Any other callee isn't supported yet.
 abbrev pub call_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
 call_node go c (global f ∷ args) b = call_read go c (l_global main f) args b
 call_node go c (slot k ∷ args) b = call_read go c (l_slot (sat_add k 1)) args b
+call_node go c (r_core f ∷ args) b = core_call go c f args b
 call_node go c other b = unsupported b
 
 -- Whether an assignment is among a tuple's elements: Julia's named tuple, or a syntax error.
@@ -719,11 +733,17 @@ method_built f at ns ts body b = emit (l_atom (l_global main f)) (method_def f a
 abbrev pub method_node : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → LOperand × Build
 method_node f at ns ts body b = cond (va_ok ts) (method_built f at ns ts body b) (unsupported b)
 
+-- A global of Core as a value (#1235): a type it names, as an operand of its own (1.14's `Core.Any`); its
+-- other names aren't values here (a call names one, `core_call`).
+abbrev pub core_op : List ℕ → Build → LOperand × Build
+core_op x b = elim (type_value x) [ | some t ↦ (l_global core x, b) | none ↦ unsupported b ]
+
 abbrev pub cmp : ℕ → Ctx → Res → Build → LOperand × Build
 cmp zero c x b = unsupported b
 cmp (suc n) c (r_lit l) b = literal l b
 -- `:x` (#740): the symbol, a literal.
 cmp (suc n) c (r_quoted x) b = (l_literal (symbol x), b)
+cmp (suc n) c (r_core x) b = core_op x b
 cmp (suc n) c (slot k) b = emit (l_atom (l_slot (sat_add k 1))) b
 cmp (suc n) c (global x) b = read_global x c b
 cmp (suc n) c (set_slot k v) b = assigned (l_to_slot (sat_add k 1)) (cmp n c v b)

@@ -33,6 +33,7 @@ that scopes don't care about. It adds forms for what they do care about:
 |---|---|
 | `ref x` | a name read (`Expr`'s `sym`) |
 | `quoted k` | a keyword argument's name, which isn't a variable |
+| `core_ref x` | a global of Core that desugaring names (#1235): `where`'s `Core.TypeVar`, `Core.UnionAll` and `Core.Any`, which no program can rebind (scope resolution's `r_core`) |
 | `assign x v` | `x = v`, and `x op= v` as `x = op(x, v)` |
 | `decl_local x`, `decl_global x` | `local x` and `global x`; `local x = v` is a declaration then an assignment (`seq`) |
 | `scope kind body` | a scope block: `while`'s body (neutral), an empty `let` (hard) |
@@ -110,7 +111,16 @@ supported yet (#940): JuliaLowering expands every literal power to `Base.literal
 `bad` applied to its translation (`refuse_if`), so it throws `Unsupported` when it runs, and scope analysis still sees
 what it assigns; `local x ^= -1` declares `x` and assigns it `bad`. This refuses a program with a `^` of its own in
 Main too, which Julia calls: desugaring can't tell whose `^` it is. `x^-(1)`, whose exponent is no literal, calls
-`^` by value and runs. `a <: b`, a head of its own in the syntax, desugars to a call of `<:` (#740). Implicit multiplication (`2c`, `2(x + 1)`, #395) desugars to a call of `*`, as
+`^` by value and runs. `a <: b`, a head of its own in the syntax, desugars to a call of `<:` (#740). `body where T<:U`
+in an expression (#1235, M9) desugars as Julia 1.14 lowers it (`where_of`): each bound a hard `let_in` whose
+own local `T` starts as `Core.TypeVar(:T, …)`, evaluated outside it, around `Core.UnionAll(T, body)`; the
+first of `where {T, S<:T}` outermost. A bound is `T`, `T<:U`, `T>:L` (`Core.TypeVar(:T, L, Core.Any)`),
+`L<:T<:U` or `U>:T>:L` (`tv_shape`); any other is Julia's syntax error, and `bad` here. A call of a
+`core_ref` lowers to the builtin's call on the arguments' values, its callee in the call itself
+(`core_call`; reval's `core_call_r`; `Refine`'s `core-call-any`, by `vcall-sim`), and a `core_ref` read as a
+value to its operand when it names a type (`core_op`, `core-any-node`). `Core.TypeVar` and `Core.UnionAll`
+are not builtins yet (#1236), so such code throws `Unsupported` when it runs. A method's `where`, `{<:X}`
+and static parameters are not lowered yet: they need `ir` forms of #1236. Implicit multiplication (`2c`, `2(x + 1)`, #395) desugars to a call of `*`, as
 Julia's `Expr` has it. What M5 doesn't lower (wide literals, #293; other heads) is `unreachable`, which `eval_ir` reports as unsupported. `a.x`, a name after a dot, desugars to a `.` node over `a` and `:x` (`dot_of`, #740), which lowering makes `Base.getproperty(a, :x)` (`dot_node`; reval's `dot_r`; `Refine`'s `dot-any`, by `vcall-sim`), qualified as Julia's is, so a program's own `getproperty` doesn't capture it (#826); `a.x op= v`, for a name `a`, to `a.x = a.x op v` (`name_getter`, `field_update`; another object, which Julia reads once, isn't supported); `a.x = v` to a `.` node over `a`, `:x` and `v` (`eq_of` recognises the `.` node on the left: `is_getter`, `setter`), which lowering makes `Base.setproperty!(a, :x, v)` with `v`'s value, not the call's, as Julia's (a typed field's converted value is the call's; `Refine`'s `vcall-res-by` and `set-step`); other dots (`Base.f`) stay unsupported, as reading a module isn't supported. `:x`, a quote of one name, desugars to `quoted x` and lowers to the literal symbol (`quote_of`; in Refine, `quoted-any-node`, #740); a quote of anything else isn't supported. A curly `H{T…}` in an expression is a call of `Core.apply_type` on the values (`curly_node`, #740), which `reval` runs by `Reflect.apply_type_d` on its process (`curly_r`, `apply_vals`; in Refine, `curly-any`, `vapply-sim`, `apply-step` and `proc-sim`). A tuple `(a, b)` is a call of `Core.tuple`,
 and `t[i]` one of `Base.getindex` (#378), `t` evaluated first and once. In an index, `end` and `begin`
 are `Base.lastindex` and `Base.firstindex` of `t`'s value, with the index's position for several

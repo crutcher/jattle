@@ -84,6 +84,13 @@ CORPUS = {
         "f(x, y = 1) = x + y",
         "function f(x)\n f\nend",
     ],
+    "where": [
+        "Vector{T} where T",
+        "Vector{T} where T<:Integer",
+        "A where T>:Int",
+        "A where Int<:T<:Number",
+        "Pair{T, S} where {T, S<:T}",
+    ],
 }
 
 

@@ -97,6 +97,9 @@ pub enum Core {
     Lit(Lit),
     Ref(Vec<u8>),
     Quoted(Vec<u8>),
+    /// A global of Core, which no program can rebind (#1235): `where`'s `Core.TypeVar`, `Core.UnionAll`
+    /// and `Core.Any`.
+    CoreRef(Vec<u8>),
     Head(Head),
     Named(Vec<u8>),
     Kw,
@@ -138,6 +141,7 @@ impl Model for Core {
     ghost Lit = { ds.lit };
     ghost Ref = { ds.ref };
     ghost Quoted = { ds.quoted };
+    ghost CoreRef = { ds.core_ref };
     ghost Head = { ds.head };
     ghost Named = { ds.named };
     ghost Kw = { ds.kw };
@@ -1321,6 +1325,181 @@ fn dot_of(n: u64, rev: Vec<Expr>) -> Core
     }
 }
 
+/// Whether a node is braces (`ds.is_braces`, #1235).
+fn is_braces(e: &Expr) -> bool
+    ensures { result ≡ ds.is_braces e.now }
+{
+    match e {
+        Expr::Head(h, _) => same_head(*h, Head::Braces),
+        _ => false,
+    }
+}
+
+/// `T<:U` and `T>:L`, by the head (`ds.tv_pair`, #1235): the variable, and its `Core.TypeVar`'s arguments
+/// after its name.
+fn tv_pair(n: u64, g: Head, t: Vec<u8>, u: Expr) -> Option<(Vec<u8>, Vec<Core>)>
+    ensures { result ≡ ds.tv_pair (ds.dsg n) g t u }
+{
+    if same_head(g, Head::Token(TokenKind::Subtype)) {
+        let mut out: Vec<Core> = Vec::new();
+        out.push(dsg(n, u));
+        return Some((t, out));
+    }
+    if same_head(g, Head::Token(TokenKind::Supertype)) {
+        let mut out: Vec<Core> = Vec::new();
+        out.push(dsg(n, u));
+        out.push(Core::CoreRef(b"Any".to_vec()));
+        return Some((t, out));
+    }
+    None
+}
+
+/// `L<:T<:U` and `U>:T>:L`, by the comparison's operators (`ds.tv_chain`, #1235): the variable, and the
+/// lower bound then the upper.
+fn tv_chain(n: u64, o: &[u8], o2: &[u8], t: Vec<u8>, l: Expr, u: Expr) -> Option<(Vec<u8>, Vec<Core>)>
+    ensures { result ≡ ds.tv_chain (ds.dsg n) o.now o2.now t l u }
+{
+    if same(o, b"<:") & same(o2, b"<:") {
+        let mut out: Vec<Core> = Vec::new();
+        out.push(dsg(n, l));
+        out.push(dsg(n, u));
+        return Some((t, out));
+    }
+    if same(o, b">:") & same(o2, b">:") {
+        let mut out: Vec<Core> = Vec::new();
+        out.push(dsg(n, u));
+        out.push(dsg(n, l));
+        return Some((t, out));
+    }
+    None
+}
+
+/// A `where` bound by its spine, the arguments the latest first (`ds.tv_shape`, #1235): `T`, `T<:U`,
+/// `T>:L`, `L<:T<:U` or `U>:T>:L`.
+fn tv_shape(n: u64, h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Vec<Core>)>
+    ensures { result ≡ ds.tv_shape (ds.dsg n) h (reverse rev) }
+{
+    match h {
+        Expr::Sym(t, _) => {
+            if rev.len() == 0 { Some((t, Vec::new())) } else { None }
+        }
+        Expr::Head(g, _) => {
+            let mut rest = rev;
+            if rest.len() == 2 {
+                let Some(Expr::Sym(t, _)) = rest.pop() else { return None };
+                let Some(u) = rest.pop() else { return None };
+                return tv_pair(n, g, t, u);
+            }
+            if rest.len() == 5 {
+                if !same_head(g, Head::Comparison) {
+                    return None;
+                }
+                let Some(l) = rest.pop() else { return None };
+                let Some(Expr::Sym(o, _)) = rest.pop() else { return None };
+                let Some(Expr::Sym(t, _)) = rest.pop() else { return None };
+                let Some(Expr::Sym(o2, _)) = rest.pop() else { return None };
+                let Some(u) = rest.pop() else { return None };
+                return tv_chain(n, &o, &o2, t, l, u);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// A `where` bound (`ds.tv_of`, #1235).
+fn tv_of(n: u64, e: Expr) -> Option<(Vec<u8>, Vec<Core>)>
+    ensures { result ≡ ds.tv_of (ds.dsg n) e }
+{
+    let (h, rev) = spine(e);
+    tv_shape(n, h, rev)
+}
+
+/// The bounds in braces, given the latest first (`ds.tv_bounds`, #1235).
+fn tv_bounds(n: u64, rev: Vec<Expr>) -> Option<Vec<(Vec<u8>, Vec<Core>)>>
+    ensures { result ≡ ds.tv_bounds (ds.dsg n) [] (reverse rev) }
+{
+    let mut acc: Vec<(Vec<u8>, Vec<Core>)> = Vec::new();
+    let mut rest = rev;
+    while rest.len() > 0 {
+        let Some(b) = rest.pop() else { return None };
+        let Some(x) = tv_of(n, b) else { return None };
+        acc.push(x);
+    }
+    Some(acc)
+}
+
+/// A `where`'s bounds, by the spine of what follows it (`ds.where_shape`, #1235): braces of bounds, or
+/// one.
+fn where_shape(n: u64, h: Expr, rev: Vec<Expr>) -> Option<Vec<(Vec<u8>, Vec<Core>)>>
+    ensures { result ≡ ds.where_shape (ds.dsg n) h (reverse rev) }
+{
+    if is_braces(&h) {
+        return tv_bounds(n, rev);
+    }
+    let Some(x) = tv_shape(n, h, rev) else { return None };
+    let mut one: Vec<(Vec<u8>, Vec<Core>)> = Vec::new();
+    one.push(x);
+    Some(one)
+}
+
+/// A `where`'s bounds (`ds.where_bounds`, #1235).
+fn where_bounds(n: u64, b: Expr) -> Option<Vec<(Vec<u8>, Vec<Core>)>>
+    ensures { result ≡ ds.where_bounds (ds.dsg n) b }
+{
+    let (h, rev) = spine(b);
+    where_shape(n, h, rev)
+}
+
+/// `f` applied to the arguments, in order (`ds.capply`).
+fn capply_all(f: Core, args: Vec<Core>) -> Core
+    ensures { result ≡ ds.capply f args }
+{
+    let mut g = f;
+    for a in args {
+        g = app(g, a);
+    }
+    g
+}
+
+/// One bound around `body` (`ds.wrap1`, #1235): a hard block whose own local `T` starts as
+/// `Core.TypeVar(:T, …)`, and whose value is `Core.UnionAll(T, body)`.
+fn wrap1(x: (Vec<u8>, Vec<Core>), body: Core) -> Core
+    ensures { result ≡ ds.wrap1 x body }
+{
+    let (t, args) = x;
+    let tv = capply_all(app(app(Core::Head(Head::Call), Core::CoreRef(b"TypeVar".to_vec())), Core::Quoted(t.clone())), args);
+    let ua = app(app(app(Core::Head(Head::Call), Core::CoreRef(b"UnionAll".to_vec())), Core::Ref(t.clone())), body);
+    Core::LetIn(Kind::Hard, t, Box::new((tv, ua)))
+}
+
+/// The bounds around `body`, the first outermost (`ds.wrap_where`, #1235).
+fn wrap_where(bs: Vec<(Vec<u8>, Vec<Core>)>, body: Core) -> Core
+    ensures { result ≡ ds.wrap_where bs body }
+{
+    let mut acc = body;
+    let mut rest = bs;
+    while rest.len() > 0 {
+        let Some(x) = rest.pop() else { return acc };
+        acc = wrap1(x, acc);
+    }
+    acc
+}
+
+/// `body where bounds` in an expression (`ds.where_of`, #1235), the arguments the latest first.
+fn where_of(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.where_of (ds.dsg n) (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 2 {
+        return Core::Bad;
+    }
+    let Some(body) = rest.pop() else { return Core::Bad };
+    let Some(b) = rest.pop() else { return Core::Bad };
+    let Some(bs) = where_bounds(n, b) else { return Core::Bad };
+    wrap_where(bs, dsg(n, body))
+}
+
 /// `:x`, a quote of one name (`ds.quote_of`, #740): the symbol; a quote of anything else isn't supported.
 fn quote_of(rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.quote_of (reverse rev) }
@@ -1537,6 +1716,10 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     // `a.x`, `getproperty(a, :x)` (#740).
     if same_head(hd, Head::Token(TokenKind::Dot)) {
         return dot_of(n, rev);
+    }
+    // `body where T` (#1235).
+    if same_head(hd, Head::Token(TokenKind::KwWhere)) {
+        return where_of(n, rev);
     }
     // `function f end` and `function f(x) … end` (#656).
     if same_head(hd, Head::Token(TokenKind::KwFunction)) {
