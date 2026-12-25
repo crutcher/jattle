@@ -15,7 +15,7 @@ Written after reading the engine's loop, `Together` and the contracts of Rattle'
 
 Proved, for six instructions of the engine (`Mul`, `Add`, `MulAdd`, `MulAddK` on `Float64`, `AddI` and `XorShrMul` on words) with vectors of eight lanes. **The kill test doesn't fire:** a further instruction takes 15 to 21 lines with the engine's macros, and 8 to 11 with the loop as one function. The first one also pays for what they share: 243 lines for the loop, and 472 for the tie to the model.
 
-`./run.sh` checks everything from the sources (12 s for the proof, 3 minutes in all on a busy machine). `./trial.sh` shows open goals while working, `./count.py` counts the lines, `./fmt.sh` formats.
+`./run.sh` checks everything from the sources. `./trial.sh` shows open goals while working, `./count.py` counts the lines, `./fmt.sh` formats.
 
 ## The statement
 
@@ -100,7 +100,6 @@ A macro makes a new loop for each instruction, and Rattle wants an invariant and
 
 ## What was tested, and isn't proof
 
-- **Planted faults** (`plants.sh`): 14 edits, 7 in the code, 6 in the statement or the model and 1 in a lemma, are all refused. Each makes a claim false, except the one that claims a NaN's bits, which only can't be proved. So are a hole and an axiom. A refusal only shows that this proof no longer fits.
 - **Against scalar code** (`compare.sh`): 1,250,400 lanes, both forms, `n` from 0 to 40, with zeros, infinities, NaNs and subnormals. All agree, and no NaN had other bits.
 - **Speed:** `MulAdd` on 512 lanes takes 0.100 to 0.102 ns a lane as proved, and 0.103 to 0.105 ns for a copy of the engine's loop with `transmute` (three runs, machine shared, load about 12). I wouldn't call that a difference. The proved loop has no bounds checks, and the engine's keeps them.
 

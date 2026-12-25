@@ -112,6 +112,11 @@ isval(u, i, x) = isconst(u, i) && cval(u, i) === x
 const COMM = Set([:add_int, :mul_int, :and_int, :or_int, :xor_int, :eq_int, :ne_int, :add_float, :mul_float, :eq_float, :ne_float])
 const INTR = Dict{Symbol,Any}(n => getfield(I, n) for n in names(I; all=true) if getfield(I, n) isa Core.IntrinsicFunction)
 
+"x + c and x + d: how far apart, if that is known."
+function apart(u, a, b)
+    base(i) = (n = u.nodes[i]; n.op === :add_int && isconst(u, n.args[2]) ? (n.args[1], cval(u, n.args[2])) : (i, 0))
+    (x, c), (y, d) = base(a), base(b); x == y ? c - d : nothing
+end
 "Makes a node, after the simplifications that keep every bit."
 function mk(u, op::Symbol, ty::DataType, args::Vector{Int}, imm=nothing)
     n = u.nodes
@@ -167,6 +172,8 @@ function mk(u, op::Symbol, ty::DataType, args::Vector{Int}, imm=nothing)
         return konst(u, true)
     elseif (op === :ne_int || op === :slt_int || op === :ult_int) && args[1] == args[2]
         return konst(u, false)
+    elseif (op === :eq_int || op === :ne_int) && ty === Bool && n[args[1]].ty === Int64 && (d = apart(u, args[1], args[2])) !== nothing
+        return konst(u, (d == 0) === (op === :eq_int))
     elseif (op === :eq_int || op === :ne_int) && isconst(u, args[2]) && n[args[1]].op === :add_int && isconst(u, n[args[1]].args[2]) && n[args[1]].ty === Int64
         # x + a == b  is  x == b - a, also when it wraps
         return mk(u, op, Bool, [n[args[1]].args[1], konst(u, I.sub_int(cval(u, args[2]), cval(u, n[args[1]].args[2])))])
@@ -792,14 +799,43 @@ function inline(u, mi, code, a, g)
 end
 
 # ---------------------------------------------------------------- loops
+"""
+An inner loop whose turns are all known now (`for dj in -1:1`, or a power with a constant exponent) is written out, turn by turn.
+Gives `nothing` if a turn's end depends on data, or after 16 turns.
+"""
+function unroll!(u, fr, h, phis, inits, g)
+    c = fr.code; body = c.heads[h]; vals = copy(inits); saved = (length(u.items[end]), u.seq, copy(u.memv), length(u.nodes))
+    undo() = (resize!(u.items[end], saved[1]); u.seq = saved[2]; u.memv = copy(saved[3]); nothing)
+    all(v -> !(v isa Poison), vals) || return nothing
+    for turn in 1:16
+        for (k, i) in enumerate(phis); fr.env[i] = vals[k]; end
+        out, back = region!(u, fr, body, h, g, true)
+        isempty(back) && return Tuple{Int,Int,Cube,Int}[(a, t, eg, 0) for (a, t, eg, _) in out]
+        isempty(out) || return undo()
+        length(u.nodes) - saved[4] > 4000 && return undo()
+        gb = join(u, Cube[b[2] for b in back]); new = Val[]
+        for (k, i) in enumerate(phis)
+            v = Undef()
+            for (a, eg) in Iterators.reverse(back)
+                p = c.ci.code[i]; e = findfirst(x -> blockof(c, Int(x)) == a, p.edges); (e === nothing || !isassigned(p.values, e)) && continue
+                w = arg(u, fr, p.values[e]); v = v isa Undef ? w : choose(u, cubenode(u, Cube(setdiff(eg, gb))), w, v)
+            end
+            push!(new, v)
+        end
+        vals = new; g = gb
+    end
+    undo()
+end
+
 "Reads the loop with header `h`. Gives its ways out: from, to, guard, and the condition that tells which."
 function loop!(u, fr, h, es, g; inits=nothing)
     c = fr.code; body = c.heads[h]
-    # What this turn has stored so far is laid down before an inner loop starts.
-    for a in unique([it.what[1] for it in u.items[end] if it.kind === :store]); u.memv[(curloop(u), a)] = get(u.memv, (curloop(u), a), 0) + 1; end
     phis = Int[]
     for i in c.blocks[h].stmts; p = c.ci.code[i]; p === nothing && continue; p isa Core.PhiNode || break; push!(phis, i); end
     inits === nothing && (inits = Val[merge(u, fr, c.ci.code[i], es, g) for i in phis])
+    if curloop(u) != 0; r = unroll!(u, fr, h, phis, inits, g); r === nothing || return r; end
+    # What this turn has stored so far is laid down before an inner loop starts.
+    for a in unique([it.what[1] for it in u.items[end] if it.kind === :store]); u.memv[(curloop(u), a)] = get(u.memv, (curloop(u), a), 0) + 1; end
     # Read the body until nothing more is learned: which values never change, which are the same, what is written.
     known = Dict{Int,Any}()          # phi => value outside the loop, or the number of an equal phi
     writes = Set{Int}()
