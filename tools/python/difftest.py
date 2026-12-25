@@ -776,10 +776,75 @@ def gen_args_program(c):
     return int.from_bytes(sep.join(stmt() for _ in range(1 + c.draw(2))), "big")
 
 
+def gen_call_program(c):
+    """The rewrites of calls (#296 layer 3), for ast's conversion: a prefix `dotcall` (`f.(x; k=1)`) and
+    an operator's (`x .+ y`, `.!x`), postfix `'` and `'ᵀ`, juxtaposition (`2x`), `.op=`, comparisons
+    with dotted operators, a one-argument `.` first in a call or `curly` (in parentheses or not) and
+    elsewhere, and `do` blocks after calls, with `parameters` and nested in another call."""
+    name = lambda: [b"a", b"b", b"x", b"y1"][c.draw(3)]
+    dot_op = lambda: [b"+", b"*", b"-", b"==", b"<", b"|>", b"\\", b"^"][c.draw(7)]
+
+    def atom():
+        k = c.draw(5)
+        if k == 4:
+            return b"g(" + name() + b")"
+        if k == 5:
+            return b"(" + name() + b" + 1)"
+        return [name(), b"1", b"2.5", name() + b"'"][k]
+
+    def args():
+        pos = [atom() for _ in range(c.draw(2))]
+        if c.draw(2) == 0:
+            pos.append(name() + b"=" + atom())
+        text = b", ".join(pos)
+        if c.draw(2) == 0:
+            text += b"; " + name() + b"=" + atom()
+        return text
+
+    def do_block():
+        params = [b"", b" " + name(), b" " + name() + b", " + name(), b" (" + name() + b", " + name() + b")"][c.draw(3)]
+        return b" do" + params + b"\n " + atom() + b"\nend"
+
+    def expr():
+        k = c.draw(12)
+        if k == 0:
+            return b"f.(" + args() + b")"
+        if k == 1:
+            return atom() + b" ." + dot_op() + b" " + atom()
+        if k == 2:
+            return [b".!", b".-", b".+", b".\xe2\x88\x9a"][c.draw(3)] + atom()
+        if k == 3:
+            # `'ᵀ` is a postfix operator other than the adjoint.
+            return atom() + [b"'", b"''", b"'\xe1\xb5\x80"][c.draw(2)]
+        if k == 4:
+            return [b"2", b"3"][c.draw(1)] + [name(), b"(" + name() + b" + 1)", name() + b"'", name() + b"^2"][c.draw(3)]
+        if k == 5:
+            return [name(), name() + b"[1]"][c.draw(1)] + b" ." + [b"+", b"*", b"-", b"^"][c.draw(3)] + b"= " + atom()
+        if k == 6:
+            ops = [b"<", b".<", b"==", b".==", b"<=", b".!="]
+            return atom() + b"".join(b" " + ops[c.draw(5)] + b" " + atom() for _ in range(1 + c.draw(2)))
+        if k == 7:
+            return b"." + dot_op() + b"(" + atom() + b", " + atom() + b")"
+        if k == 8:
+            return b"(." + dot_op() + b")(" + atom() + b", " + atom() + b")"
+        if k == 9:
+            return [b"f(.+)", b"T{.+}", b"(.+)", b".*", b"x = .-", b"f.(.+)", b"T{(.+)}"][c.draw(6)]
+        if k == 10:
+            return b"f(" + args() + b")" + do_block()
+        if k == 11:
+            return b"h(f(" + args() + b")" + do_block() + b")"
+        # A call of no arguments but its `do` block. (`f(x, y -> y)`, whose `->` is no `do` block,
+        # waits on layer 4's `->`: ast's test has it.)
+        return b"f()" + do_block()
+
+    sep = [b"; ", b"\n"][c.draw(1)]
+    return int.from_bytes(sep.join(expr() for _ in range(1 + c.draw(2))), "big")
+
+
 def gen_ast_program(c):
     """For ast's conversion: a fifth each function definitions (`gen_def_program`), heads with rows
-    (`gen_args_program`) and string and character literals (`gen_string_program`), the rest M5's
-    programs."""
+    (`gen_args_program`), the rewrites of calls (`gen_call_program`) and string and character literals
+    (`gen_string_program`), the rest M5's programs."""
     k = c.draw(4)
     if k == 0:
         return gen_def_program(c)
@@ -787,6 +852,8 @@ def gen_ast_program(c):
         return gen_args_program(c)
     if k == 2:
         return gen_string_program(c)
+    if k == 3:
+        return gen_call_program(c)
     return gen_m5_program(c)
 
 
@@ -2056,7 +2123,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 

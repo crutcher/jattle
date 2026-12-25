@@ -249,9 +249,18 @@ pub enum Rule {
     Plain,
     /// Parentheses give what they hold, and so does a character literal's `char` node.
     Parens,
-    /// A call, `dotcall`, `macrocall`, `ref`, `curly`, `tuple`, `vect` or `braces`: its arguments fixed
-    /// by its row, an infix call's operator first, and its `parameters` placed.
+    /// `ref`, `curly`, `tuple`, `vect` or `braces`: its arguments fixed by its row, and its `parameters`
+    /// placed.
     Args,
+    /// A call, `dotcall` or `macrocall` (#296 layer 3): as `Args`, and an operator's operand first, a
+    /// postfix `'` its own head, a `do` block lifted out, and a `dotcall` rewritten.
+    Call,
+    /// `2x` is `(call * 2 x)`.
+    Juxtapose,
+    /// `x .+= y`.
+    DotOpEq,
+    /// A chain of comparisons, its dotted operators named (`.<`).
+    Comparison,
     /// `..` or `...` as a name.
     Dots,
     /// `f(x) = body`.
@@ -275,6 +284,10 @@ impl Model for Rule {
     ghost Plain = { specs.r_plain };
     ghost Parens = { specs.r_parens };
     ghost Args = { specs.r_args };
+    ghost Call = { specs.r_call };
+    ghost Juxtapose = { specs.r_juxtapose };
+    ghost DotOpEq = { specs.r_dot_op_eq };
+    ghost Comparison = { specs.r_comparison };
     ghost Dots = { specs.r_dots };
     ghost ShortFn = { specs.r_short_fn };
     ghost Struct = { specs.r_struct };
@@ -321,11 +334,22 @@ pub fn rule_of(n: &Node) -> Rule
     if same_head(h, Head::StringLit) {
         return Rule::Str;
     }
-    if same_head(h, Head::Call) | same_head(h, Head::Dotcall) | same_head(h, Head::Macrocall)
-        | same_head(h, Head::Ref) | same_head(h, Head::Curly) | same_head(h, Head::Tuple)
+    if same_head(h, Head::Call) | same_head(h, Head::Dotcall) | same_head(h, Head::Macrocall) {
+        return Rule::Call;
+    }
+    if same_head(h, Head::Ref) | same_head(h, Head::Curly) | same_head(h, Head::Tuple)
         | same_head(h, Head::Vect) | same_head(h, Head::Braces)
     {
         return Rule::Args;
+    }
+    if same_head(h, Head::Juxtapose) {
+        return Rule::Juxtapose;
+    }
+    if same_head(h, Head::DotOpEq) {
+        return Rule::DotOpEq;
+    }
+    if same_head(h, Head::Comparison) {
+        return Rule::Comparison;
     }
     Rule::Plain
 }
@@ -339,11 +363,15 @@ fn inner_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
         Rule::Plain => fold(Expr::Head(n.head, sp), rev),
         Rule::Parens => parens(n.head, sp, rev),
         Rule::Args => args_node(n, sp, rev),
+        Rule::Call => call_node(n, sp, rev),
+        Rule::Juxtapose => juxtapose(sp, rev),
+        Rule::DotOpEq => op_eq(true, n.head, sp, rev),
+        Rule::Comparison => apply_all(Expr::Head(n.head, sp), dot_ops(rev)),
         Rule::Dots => Expr::Sym(dots_name(n.flags), sp),
         Rule::ShortFn => short_fn(sp, rev),
         Rule::Struct => struct_expr(n, sp, rev),
         Rule::If => fold(Expr::Head(Head::Token(Kind::KwIf), sp), rev),
-        Rule::OpEq => op_eq(sp, rev),
+        Rule::OpEq => op_eq(false, n.head, sp, rev),
         Rule::Elseif => first_node(Rule::Elseif, n.head, sp, rev),
         Rule::For => first_node(Rule::For, n.head, sp, rev),
         Rule::Let => first_node(Rule::Let, n.head, sp, rev),
@@ -445,18 +473,41 @@ fn string_node(h: Head, sp: Span, rev: Vec<Expr>) -> Expr
 }
 
 /// Parentheses, from their arguments given the latest first: what they hold, if one thing
-/// (`specs.rewrite specs.r_parens`).
+/// (`specs.rewrite specs.r_parens`), a one-argument `.` with their span (`in_parens`).
 fn parens(h: Head, sp: Span, rev: Vec<Expr>) -> Expr
-    ensures { result ≡ elim (specs.only (reverse rev)) [ | some a ↦ a | none ↦ specs.node h sp (reverse rev) ] }
+    ensures { result ≡ elim (specs.only (reverse rev)) [ | some a ↦ specs.in_parens sp a | none ↦ specs.node h sp (reverse rev) ] }
 {
     let mut rest = rev;
     if rest.len() == 1 {
         match rest.pop() {
-            Some(a) => return a,
+            Some(a) => return in_parens(sp, a),
             None => return Expr::Kw,
         }
     }
     fold(Expr::Head(h, sp), rest)
+}
+
+/// What parentheses hold (`specs.in_parens`): a one-argument `.` over a name with their span `sp`, so
+/// that a call doesn't coalesce it.
+fn in_parens(sp: Span, e: Expr) -> Expr
+    ensures { result ≡ specs.in_parens sp e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            match f {
+                Expr::Head(h, dsp) => match a {
+                    Expr::Sym(t, ts) => {
+                        let at = if same_head(h, Head::Token(Kind::Dot)) { sp } else { dsp };
+                        Expr::App(Box::new((Expr::Head(h, at), Expr::Sym(t, ts))))
+                    }
+                    other => Expr::App(Box::new((Expr::Head(h, dsp), other))),
+                },
+                g => Expr::App(Box::new((g, a))),
+            }
+        }
+        other => other,
+    }
 }
 
 /// A `struct` (#740, `specs.struct_expr`), from its arguments given the latest first: the mutable flag
@@ -467,6 +518,15 @@ fn struct_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
     let mut all = rev;
     all.push(Expr::Lit(Lit::Bool((n.flags / 256) % 2 == 1), sp));
     fold(Expr::Head(n.head, sp), all)
+}
+
+/// `2x`, from its arguments given the latest first: `(call * 2 x)` (`specs.juxtapose`).
+fn juxtapose(sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.juxtapose sp (reverse rev) }
+{
+    let mut all = rev;
+    all.push(Expr::Sym(vec_of(b'*'), sp));
+    fold(Expr::Head(Head::Call, sp), all)
 }
 
 /// A short-form definition, `f(x) = body` (#656, `specs.is_short_fn`): a `function` node with the
@@ -679,41 +739,59 @@ fn let_binds(e: Expr) -> Expr
     }
 }
 
+/// A one-byte text.
+fn vec_of(b: u8) -> Vec<u8>
+    ensures { result ≡ b ∷ [] }
+{
+    let mut v = Vec::new();
+    v.push(b);
+    v
+}
+
+/// An updating operator's name (`specs.op_name`): `+` as `+=`, or dotted, `.+=`.
+fn op_name(dot: bool, t: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ specs.op_name dot t }
+{
+    let mut name = t;
+    if dot {
+        name.insert(0, b'.');
+    }
+    name.push(b'=');
+    name
+}
+
 /// `x += y` from the green tree's `op=` over `x`, `+` and `y`, given the latest first (`specs.op_eq`);
-/// `+=` from an `op=` over `+` alone.
-fn op_eq(sp: Span, rev: Vec<Expr>) -> Expr
-    ensures { result ≡ specs.op_eq sp (reverse rev) }
+/// `+=` from an `op=` over `+` alone. With `dot`, the same for `.op=`: `x .+= y` and `.+=`. `h` is the
+/// node's head.
+fn op_eq(dot: bool, h: Head, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.op_eq dot h sp (reverse rev) }
 {
     let mut rest = rev;
     if rest.len() == 1 {
         match rest.pop() {
             Some(Expr::Sym(t, _)) => {
-                let mut name = t;
-                name.push(b'=');
-                return Expr::Sym(name, sp);
+                return Expr::Sym(op_name(dot, t), sp);
             }
             Some(other) => {
                 let mut one = Vec::new();
                 one.push(other);
-                return fold(Expr::Head(Head::OpEq, sp), one);
+                return fold(Expr::Head(h, sp), one);
             }
             None => return Expr::Kw,
         }
     }
     if rest.len() != 3 {
-        return fold(Expr::Head(Head::OpEq, sp), rest);
+        return fold(Expr::Head(h, sp), rest);
     }
     match rest.pop() {
         Some(l) => match rest.pop() {
             Some(o) => match rest.pop() {
                 Some(r) => match o {
                     Expr::Sym(t, _) => {
-                        let mut name = t;
-                        name.push(b'=');
-                        Expr::App(Box::new((Expr::App(Box::new((Expr::Named(name, sp), l))), r)))
+                        Expr::App(Box::new((Expr::App(Box::new((Expr::Named(op_name(dot, t), sp), l))), r)))
                     }
                     other => {
-                        let f = Expr::App(Box::new((Expr::Head(Head::OpEq, sp), l)));
+                        let f = Expr::App(Box::new((Expr::Head(h, sp), l)));
                         Expr::App(Box::new((Expr::App(Box::new((f, other))), r)))
                     }
                 },
@@ -757,36 +835,66 @@ pub struct Row {
     pub kw_args: bool,
     /// A `parameters` argument's `=` children are `kw`.
     pub kw_params: bool,
+    /// A one-argument `.` first, written without parentheses, is the dotted name (`.+`).
+    pub dot_first: bool,
     /// Where the trailing `parameters` go, nested into one: 1 first, 2 second.
     pub params_at: usize,
 }
 
 impl Model for Row {
     ghost Value = { specs.Row };
-    ghost Row = { λ kw_args kw_params params_at. record { kw_args = kw_args; kw_params = kw_params; params_at = params_at } };
+    ghost Row = { λ kw_args kw_params dot_first params_at. record { kw_args = kw_args; kw_params = kw_params; dot_first = dot_first; params_at = params_at } };
 }
 
-/// The row of a head whose rule is `Args` (`specs.row_of`).
+/// The row of a head whose rule is `Args` or `Call` (`specs.row_of`).
 pub fn row_of(n: &Node) -> Row
     ensures { result ≡ specs.row_of n.now }
 {
     let h = n.head;
     if same_head(h, Head::Call) | same_head(h, Head::Dotcall) {
-        return Row { kw_args: (n.flags / 8) % 4 == 0, kw_params: true, params_at: 2 };
+        return Row { kw_args: (n.flags / 8) % 4 == 0, kw_params: true, dot_first: true, params_at: 2 };
     }
     if same_head(h, Head::Macrocall) {
-        return Row { kw_args: false, kw_params: true, params_at: 2 };
+        return Row { kw_args: false, kw_params: true, dot_first: false, params_at: 2 };
     }
     if same_head(h, Head::Ref) {
-        return Row { kw_args: true, kw_params: false, params_at: 2 };
+        return Row { kw_args: true, kw_params: false, dot_first: false, params_at: 2 };
     }
     if same_head(h, Head::Curly) {
-        return Row { kw_args: false, kw_params: false, params_at: 2 };
+        return Row { kw_args: false, kw_params: false, dot_first: true, params_at: 2 };
     }
     if same_head(h, Head::Tuple) {
-        return Row { kw_args: false, kw_params: true, params_at: 1 };
+        return Row { kw_args: false, kw_params: true, dot_first: false, params_at: 1 };
     }
-    Row { kw_args: false, kw_params: false, params_at: 1 }
+    Row { kw_args: false, kw_params: false, dot_first: false, params_at: 1 }
+}
+
+/// A one-argument `.` over a name as the dotted name, unless it was in parentheses (`specs.coalesce`):
+/// `.+(1, 2)` calls `.+`, and `(.+)(1, 2)` calls `(. +)`.
+fn coalesce(e: Expr) -> Expr
+    ensures { result ≡ specs.coalesce e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            match f {
+                Expr::Head(h, dsp) => match a {
+                    Expr::Sym(t, ts) => {
+                        if same_head(h, Head::Token(Kind::Dot)) & (dsp.stop == ts.stop) {
+                            let mut name = t;
+                            name.insert(0, b'.');
+                            Expr::Sym(name, dsp)
+                        } else {
+                            Expr::App(Box::new((Expr::Head(h, dsp), Expr::Sym(t, ts))))
+                        }
+                    }
+                    other => Expr::App(Box::new((Expr::Head(h, dsp), other))),
+                },
+                g => Expr::App(Box::new((g, a))),
+            }
+        }
+        other => other,
+    }
 }
 
 /// An argument fixed by its parent's row (`specs.fix_arg`).
@@ -797,6 +905,8 @@ fn fix_arg(r: Row, first: bool, a: Expr) -> Expr
         if r.kw_params { params_kw(a) } else { a }
     } else if r.kw_args & !first {
         to_kw(a)
+    } else if r.dot_first & first {
+        coalesce(a)
     } else {
         a
     }
@@ -895,14 +1005,210 @@ fn apply_all(f: Expr, args: Vec<Expr>) -> Expr
 }
 
 /// A node whose rule is `Args`, from its arguments given the latest first (`specs.rewrite
-/// specs.r_args`): fixed by its row, an infix call's operator first, its `parameters` placed.
+/// specs.r_args`): fixed by its row, its `parameters` placed.
 fn args_node(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
     ensures { result ≡ specs.rewrite specs.r_args n.now sp (reverse rev) }
 {
     let r = row_of(n);
+    apply_all(Expr::Head(n.head, sp), reorder(r.params_at, fix_args(r, rev)))
+}
+
+// ---- The rewrites of calls (#296 layer 3)
+
+/// Whether a call is postfix (`specs.is_postfix`).
+fn is_postfix(n: &Node) -> bool
+    ensures { result ≡ specs.is_postfix n.now }
+{
+    (n.flags / 8) % 4 == 3
+}
+
+/// Whether an operator goes after its first operand (`specs.operand_first`): an infix or postfix
+/// `call` or `dotcall`'s.
+fn operand_first(n: &Node) -> bool
+    ensures { result ≡ specs.operand_first n.now }
+{
+    (same_head(n.head, Head::Call) | same_head(n.head, Head::Dotcall)) & (is_infix(n) | is_postfix(n))
+}
+
+/// Whether a call is the adjoint, `x'` (`specs.prime_of`), its arguments in source order, swapped.
+fn prime_of(n: &Node, args: &Vec<Expr>) -> bool
+    ensures { result ≡ specs.prime_of n.now args.now }
+{
+    if args.len() == 0 {
+        return false;
+    }
+    match &args[0] {
+        Expr::Sym(t, _) => operand_first(n) & is_postfix(n) & same_text(t, b"'"),
+        _ => false,
+    }
+}
+
+/// Whether an argument is a `do` block (`specs.is_lambda`): the green `do` over a `tuple` and a body.
+fn is_lambda(e: &Expr) -> bool
+    ensures { result ≡ specs.is_lambda e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Head(h, _) = &q.0 {
+                return same_head(*h, Head::Token(Kind::KwDo)) & has_head(Head::Tuple, &q.1);
+            }
+        }
+    }
+    false
+}
+
+/// A `do` block as its lambda, `->` over its `tuple` and body (`specs.to_arrow`).
+fn to_arrow(e: Expr) -> Expr
+    ensures { result ≡ specs.to_arrow e }
+{
+    match e {
+        Expr::App(p) => {
+            let (g, b) = *p;
+            match g {
+                Expr::App(q) => {
+                    let (h, a) = *q;
+                    match h {
+                        Expr::Head(_, sp) => Expr::App(Box::new((Expr::App(Box::new((Expr::Head(Head::Token(Kind::Arrow), sp), a))), b))),
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, a))), b))),
+                    }
+                }
+                other => Expr::App(Box::new((other, b))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// The last of two or more arguments, if it is a `do` block, taken off as its lambda (`specs.split_do`,
+/// JuliaSyntax's `_extract_do_lambda!`).
+fn split_do(args: Vec<Expr>) -> (Vec<Expr>, Option<Expr>)
+    ensures { result ≡ specs.split_do args }
+{
+    let mut v = args;
+    let n = v.len();
+    if n < 2 {
+        return (v, None);
+    }
+    if !is_lambda(&v[n - 1]) {
+        return (v, None);
+    }
+    match v.pop() {
+        Some(l) => (v, Some(to_arrow(l))),
+        None => (v, None),
+    }
+}
+
+/// A call with the lambda of its `do` block, if it had one (`specs.with_do`).
+fn with_do(sp: Span, e: Expr, lambda: Option<Expr>) -> Expr
+    ensures { result ≡ specs.with_do sp e lambda }
+{
+    match lambda {
+        None => e,
+        Some(f) => Expr::App(Box::new((Expr::App(Box::new((Expr::Head(Head::Token(Kind::KwDo), sp), e))), f))),
+    }
+}
+
+/// A name dotted (`specs.dot_sym`): `+` as `.+`.
+fn dot_sym(e: Expr) -> Expr
+    ensures { result ≡ specs.dot_sym e }
+{
+    match e {
+        Expr::Sym(t, ts) => {
+            let mut name = t;
+            name.insert(0, b'.');
+            Expr::Sym(name, ts)
+        }
+        other => other,
+    }
+}
+
+/// A call's node under head `h`, from its arguments placed, in source order (`specs.call_head`): a
+/// `dotcall` `f.(x)` is `(. f (tuple x))`, and an operator's is a `call` of the dotted name.
+fn call_head(n: &Node, h: Head, sp: Span, args: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.call_head n.now h sp args }
+{
+    let mut v = args;
+    if v.len() == 0 || !same_head(h, Head::Dotcall) {
+        return apply_all(Expr::Head(h, sp), v);
+    }
+    let f = v.remove(0);
+    if (n.flags / 8) % 4 == 0 {
+        let tuple = apply_all(Expr::Head(Head::Tuple, sp), v);
+        Expr::App(Box::new((Expr::App(Box::new((Expr::Head(Head::Token(Kind::Dot), sp), f))), tuple)))
+    } else {
+        v.insert(0, dot_sym(f));
+        apply_all(Expr::Head(Head::Call, sp), v)
+    }
+}
+
+/// A call, `dotcall` or `macrocall`, from its arguments given the latest first (`specs.rewrite
+/// specs.r_call`, `specs.call_rule`).
+fn call_node(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.rewrite specs.r_call n.now sp (reverse rev) }
+{
+    let r = row_of(n);
     let fixed = fix_args(r, rev);
-    let ordered = if same_head(n.head, Head::Call) & is_infix(n) { swap_two(fixed) } else { fixed };
-    apply_all(Expr::Head(n.head, sp), reorder(r.params_at, ordered))
+    let xs = if operand_first(n) { swap_two(fixed) } else { fixed };
+    let p = prime_of(n, &xs);
+    let (h, ys) = if p { (Head::Token(Kind::Prime), drop_first(xs)) } else { (n.head, xs) };
+    let (front, lambda) = split_do(ys);
+    with_do(sp, call_head(n, h, sp, reorder(r.params_at, front)), lambda)
+}
+
+/// The arguments but the first (`drop 1`).
+fn drop_first(args: Vec<Expr>) -> Vec<Expr>
+    ensures { result ≡ drop 1 args }
+{
+    let mut v = args;
+    if v.len() > 0 {
+        let _ = v.remove(0);
+    }
+    v
+}
+
+/// A chain of comparisons' arguments, given the latest first, in source order with the dotted
+/// operators named (`specs.dot_ops`).
+fn dot_ops(rev: Vec<Expr>) -> Vec<Expr>
+    ensures { result ≡ specs.dot_ops false (reverse rev) }
+{
+    let mut rest = rev;
+    let mut out: Vec<Expr> = Vec::new();
+    let mut op = false;
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(a) => out.push(if op { dot_name(a) } else { a }),
+            None => {}
+        }
+        op = !op;
+    }
+    out
+}
+
+/// A dotted operator, `(. <)`, as its name `.<` (`specs.dot_name`).
+fn dot_name(e: Expr) -> Expr
+    ensures { result ≡ specs.dot_name e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            match f {
+                Expr::Head(h, dsp) => match a {
+                    Expr::Sym(t, ts) => {
+                        if same_head(h, Head::Token(Kind::Dot)) {
+                            let mut name = t;
+                            name.insert(0, b'.');
+                            Expr::Sym(name, dsp)
+                        } else {
+                            Expr::App(Box::new((Expr::Head(h, dsp), Expr::Sym(t, ts))))
+                        }
+                    }
+                    other => Expr::App(Box::new((Expr::Head(h, dsp), other))),
+                },
+                g => Expr::App(Box::new((g, a))),
+            }
+        }
+        other => other,
+    }
 }
 
 /// Whether an expression is a `parameters` node (`specs.is_params`).
