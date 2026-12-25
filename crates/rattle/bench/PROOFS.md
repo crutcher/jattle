@@ -21,6 +21,6 @@ What `bench` claims, and how each claim stands (#369; the format is `tools/pytho
 | `bench.result` | a finished session's result for a benchmark is the summary of its times | proved: `summary` | `bench.times`, `bench.summary` |
 | `bench.noise` | noise alone isn't called a change, and a 10% change is seen through 3% of noise | checked: `noise_is_not_a_change` | `bench.judge`, `bench.summary` |
 | `bench.program` | a program reads the one file it should, and writes and exits as documented, for each way to call it or fail | checked: `a_program_ends_as_it_should` | `bench.report` |
-| `bench.report` | `read` reads back what `write` writes, and refuses other text | checked: `reports_read_back`, and `bad_reports_are_refused` | |
+| `bench.report` | `read` reads back what `write` writes, every name as written (a space or control character, a `#` that starts it, and an empty name each become `_`, #1097), and refuses other text | checked: `reports_read_back`, `every_name_reads_back`, and `bad_reports_are_refused` | |
 | `bench.repeat` | `repeat` does its work as often as it is asked to | checked: `repeat_repeats` | |
 | `bench.host` | a real program reads its arguments and the wanted file, times what the session asks for by the real clock, and writes and exits as `program` says | checked: `crates/rattle/bench/tests/host/host_test.sh` | `bench.program`, `bench.session` |

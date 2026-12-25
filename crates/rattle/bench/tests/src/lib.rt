@@ -394,13 +394,13 @@ mod tests {
         fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
             let mut some: Vec<Line> = Vec::new();
             for _ in 0..word(c, 0, 4) {
+                // Any name, empty or starting with `#` (a comment's mark) too (#1097).
                 let mut name: Vec<u8> = Vec::new();
-                for _ in 0..word(c, 1, 6) {
-                    name.push(word(c, 33, 255) as u8);
+                if word(c, 0, 3) == 0 {
+                    name.push(b'#');
                 }
-                // `#` starts a comment.
-                if name.len() > 0 && name[0] == b'#' {
-                    name = b"n".to_vec();
+                for _ in 0..word(c, 0, 6) {
+                    name.push(word(c, 0, 255) as u8);
                 }
                 let time = Estimate { low: check::edgy_u64(c), median: check::edgy_u64(c), high: check::edgy_u64(c) };
                 let summary = Summary { doublings: word(c, 0, 40) as u32, time, steady: word(c, 0, 1) == 1 };
@@ -424,6 +424,53 @@ mod tests {
         let mut recorder = Recorder::new();
         check(b"ReadsBack", &ReadsBack, Config::new(), &mut recorder);
         recorder.finish()
+    }
+
+    /// How many times `part` is in `text`.
+    fn mentions(text: &[u8], part: &[u8]) -> u64 {
+        let mut n: u64 = 0;
+        let mut i = 0;
+        while i < text.len() && part.len() <= text.len() - i {
+            if &text[i..i + part.len()] == part {
+                n = n.saturating_add(1);
+            }
+            i += 1;
+        }
+        n
+    }
+
+    /// A name that starts with `#`, or is empty, is written so that it reads back (#1097): `#x` as `_x` and
+    /// the empty name as `_`; a `#` later in a name stays. An older report found by such a name is no
+    /// longer called new.
+    #[test]
+    #[partial]
+    fn every_name_reads_back() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let time = Estimate { low: 1000, median: 2000, high: 3000 };
+            let mut some: Vec<Line> = Vec::new();
+            for name in [b"#x".to_vec(), Vec::new(), b"a#b".to_vec()] {
+                some.push(Line { name, summary: Summary { doublings: 3, time, steady: true } });
+            }
+            let text = write(&some);
+            expect_that_pure!(
+                log,
+                text.clone(),
+                eq(b"bench 1\n_x\t3\t1000\t2000\t3000\tsteady\n_\t3\t1000\t2000\t3000\tsteady\na#b\t3\t1000\t2000\t3000\tsteady\n".to_vec()),
+            );
+            match read(&text) {
+                None => log.expect(false, b"the report should read back"),
+                Some(again) => {
+                    expect_that_pure!(log, again.len() as u64, eq(3));
+                    let compared = table(&some, Some(&again));
+                    expect_that_pure!(log, mentions(&compared, b", new"), eq(0));
+                    expect_that_pure!(log, mentions(&compared, b", no change"), eq(3));
+                }
+            }
+            Ok(())
+        }).finish()
     }
 
     /// Text that isn't a report is refused, and comments and blank lines are skipped.
