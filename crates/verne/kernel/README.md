@@ -6,6 +6,14 @@ A research crate of RFC 02, unproved. It runs a Julia program with nothing of Ju
 
 **Not for** anything that rests on a proof: there is none here. It answers as rc1 does, or stops and says why (status 70); where it was wrong before, and what is still borrowed, is in [the log](../../../docs/frontier/rfc02/kernel/LOG.md) and [the ledger](../../../docs/frontier/rfc02/kernel/LEDGER.md).
 
+## See it
+
+Builds the kernel and the image, runs programs on both sides, and compares; under a minute the first time.
+
+```bash
+crates/verne/kernel/see.sh JULIA [FILE.jl]...
+```
+
 ## Run a program
 
 `JULIA` is Julia 1.14.0-rc1.
@@ -33,6 +41,8 @@ For a quick loop without Bazel: `build.sh crates/verne/kernel/src OUT -O3`, a fe
 | The 204 conformance programs against rc1 | `check.py KERNEL IMAGE JULIA --native FOLDER tests/conformance/run tests/conformance/unsupported` |
 | Every primitive against rc1's compiled code and its C functions | `tests/intrinsics/run.sh SEED SCALE compiled` (or `c`) |
 | Base's elementary functions, bit for bit | `tests/math/sweep.sh KERNEL IMAGE JULIA OUT COUNT` |
+| The examples in Base's documentation, a thousand programs | `tests/docs/docs.py KERNEL IMAGE JULIA OUT` |
+| Single questions that were once wrong | run a file of `tests/programs` on both |
 | Julia's own test files, a statement at a time | `tests/suite/suite.py KERNEL IMAGE JULIA FOLDER FILE...` |
 
 ## Limits

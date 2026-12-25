@@ -63,6 +63,8 @@ Nothing of the kernel is proved. What ran:
 - **The order of `methods(f)`:** 7,289 names of Base with `Vararg{Any}`, 38,818 narrower questions, and 52,095 lists of random programs that add, replace and delete methods: none differs.
 - **Regular expressions:** 20,720 random pairs of pattern and subject, none differs; 7,280 more were refused by name.
 - **`BigInt`:** 27,019 lines of output in 11 programs, the same.
+- **The examples in the documentation of Base,** as programs, each input at top level and shown as the REPL would: @DOCS@ `tests/docs/docs.py KERNEL IMAGE JULIA OUT`.
+- **The signature that a method is compiled for** (inference asks for it): 13,500 random calls over 40 functions, both forms, none differs. `tests/programs/compilable.jl`.
 - **Julia's own test files:** @SUITE@
 
 ## Decisions, with reasons
@@ -100,6 +102,10 @@ Nothing of the kernel is proved. What ran:
 - *A stub that lied:* `atexit` hooks, finalizers and `exit(n)` were accepted and forgotten, `readline()` gave an end of file, `Symbol("a\\0b")` was cut at the zero. All three broke my own rule about stubs, and I hadn't noticed: the 204 programs never ask.
 - *`fma` by openlibm's algorithm.* It isn't correctly rounded near powers of two and near zero, and rc1's compiled code uses the processor's. The fuzzer found it within the hour, because I ran it again after the change.
 - *The checker's cache of rc1's results went by file name*, and hid that my own script for rc1's side used up two closure numbers in `Main`. It goes by content now.
+- *Two more stubs that lied,* found by Julia's own tests and then by looking at every C function that answers with a constant. `jl_normalize_to_compilable_sig` always said `nothing`, so inference threw a `TypeError` in `round.(Union{Int,Missing}, x)`.
+  `jl_is_in_pure_context` always said no, so that a generator could `eval`, switch tasks and ask for reflection, which rc1 refuses. Both are ported now.
+- *A generated function whose generator throws* passed that error on. rc1 runs the plain body, if there is one, and so `ntuple(f, Val(1:2))` is a `TypeError`.
+- *`@nospecialize` was dropped* for methods that a program defines itself. A field of the method shows it, and inference uses it.
 - *Hexadecimal floats* (`0x1p-53`) weren't read. Julia's parser caught its own error and logged it, so the program ran on with a message on standard error.
 
 ## Red team
@@ -123,11 +129,11 @@ Two fresh Opus agents, each with the claim and the files and without my reasons,
 
 @RED2@
 
-**What it says of the method.** The 204 programs test the common path of nearly everything and the edges of nearly nothing. Both agents found in half an hour what 204 green programs hid, and most of it was in the checks that C code makes before it does its work. So: a port of a C function starts with its checks, and a count of programs is no measure of wrong answers.
+**What it says of the method.** The 204 programs test the common path of nearly everything and the edges of nearly nothing. The examples in Base's documentation are the better yardstick: nobody chose them for this, there are a thousand, and they take five minutes. I should have used them from noon on. Both agents found in half an hour what 204 green programs hid, and most of it was in the checks that C code makes before it does its work. So: a port of a C function starts with its checks, and a count of programs is no measure of wrong answers.
 
 **What is left and known** (rc1 itself leaves it to chance or to its optimizer):
 
-- `@inbounds` with an index that is out of bounds: rc1 reads past the end, the kernel throws a `BoundsError`.
+- `Core.println` writes past Base's own buffer in rc1, so its line can come first. It stops here.
 - Two literals in one compiled statement that are `===`, but have type variables of their own: rc1's compiler merges them, which shows in how Base prints an alias.
 - `Core._svec_len(1)` and the like, where compiled code checks nothing.
 - Which of two threads prints first.
