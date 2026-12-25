@@ -162,8 +162,9 @@ coordinator.**
    `python3 tools/python/schedule.py review N`. A contributor's agent skips that: `review` writes the
    project, and the next sync reads the hand-off comment instead.
 
-   **By hand:** add the `handoff` label to each of your PRs (`gh pr edit PR --add-label handoff`, or
-   on the web), and post this on the issue:
+   **By hand:** add the `handoff` label to each of your PRs, through REST
+   (`gh api -X POST 'repos/{owner}/{repo}/issues/PR/labels' -f 'labels[]=handoff'`; `gh pr edit`
+   fails under gh 2.46, docs/PITFALLS.md) or on the web, and post this on the issue:
 
    ```
    **Handed off** #A, #B by `<login>/<ref>`
