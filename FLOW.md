@@ -164,6 +164,18 @@ triaged like any handed-off work. To take it back, remove the label.
   needs the author's judgment is left unresolved, with a comment saying where it is, rather than
   guessed.
 
+**Re-examining Float work** (the maintainer, 2026-12-25). Porting a Float PR forward is also the
+time to re-read it with the duty of care given to any external PR: does it still fit the design,
+has later work subsumed part of it, and what would it change in the plan? Record the verdict in the
+rebase comment.
+
+**When a Float PR needs significant rework**, such as a redesign against later decisions, a split, or
+code that main has replaced, don't rewrite it on its own branch. Make a **new branch** from `main`
+(and a new PR), and **cross-cite** the two: the new PR's body names the Float PR it reworks, and
+the Float PR gets a comment that names the new branch and PR. The original stays in Float,
+unchanged, as the record of the author's design, until its author or the maintainer closes it or
+takes it back.
+
 A Float PR never gets `mergeable` and is never merged or closed by an agent. When a Float stack
 and a claimed item touch the same files, the claimed item wins, and the Float stack is rebased onto
 it after it merges.
