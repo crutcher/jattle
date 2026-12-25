@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks utf8's, lexer's and syntax's specs and lemmas with AnTT alone, without the Rattle compiler.
+# Checks unicode's, utf8's, lexer's and syntax's specs and lemmas with AnTT alone, without the Rattle compiler.
 #
 #   tools/shell/spec_check.sh [--no-cache] [--allow-holes]      (SPEC_PROJECT=DIR sets up DIR in place of build/specdev)
 #
@@ -14,11 +14,11 @@ antt=$rattle/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt
 project=${SPEC_PROJECT:-$root/build/specdev}
 
 rm -rf "$project/src"
-mkdir -p "$project/src/utf8" "$project/src/lexer" "$project/src/syntax"
+mkdir -p "$project/src/unicode" "$project/src/utf8" "$project/src/lexer" "$project/src/syntax"
 cat > "$project/antt-project.json" <<JSON
 {"name": "Rattle", "mounts": {"std": "$rattle/antt/lib", "native": "$rattle/antt/lib/native", "text": "$rattle/antt/lib/native-text"}, "native-extensions": ["nat", "char", "string"]}
 JSON
-printf 'pub mod facts\npub mod utf8\npub mod lexer\npub mod syntax\npub mod Try\n' > "$project/src/Lib.antt"
+printf 'pub mod facts\npub mod unicode\npub mod utf8\npub mod lexer\npub mod syntax\npub mod Try\n' > "$project/src/Lib.antt"
 [ -f "$project/Try.antt" ] && cp "$project/Try.antt" "$project/src/Try.antt" || echo '-- Texts to evaluate go here.' > "$project/src/Try.antt"
 # Each crate's types, the lexer's first: the parser's may name them.
 python3 - "$root" "$project/src" <<'PY'
@@ -28,7 +28,7 @@ sys.path.insert(0, str(root / "tools" / "python"))
 from crate_dirs import crate_dirs
 dirs = crate_dirs()
 outside = {}
-for crate in ("utf8", "lexer", "syntax"):
+for crate in ("unicode", "utf8", "lexer", "syntax"):
   with open(out / crate / "types.antt", "w") as f, contextlib.redirect_stdout(f):
     src = root / dirs[crate] / "src"
     print("-- Made by tools/shell/spec_check.sh from the crate's source, as Rattle would make it.")
@@ -90,14 +90,14 @@ for crate in ("utf8", "lexer", "syntax"):
         else:
             raise SystemExit(f"can't order the types: {[i[1] for i in items]}")
     for file in sorted(src.glob("*.rt")):
-        for name, items in re.findall(r"^pub const (\w+): \[u32; \d+\] = \[(.*?)\];", file.read_text(), re.S | re.M):
+        for name, items in re.findall(r"^pub const (\w+): \[u(?:8|32); \d+\] = \[(.*?)\];", file.read_text(), re.S | re.M):
             numbers = ", ".join(re.findall(r"(?<![/\w])\d+", re.sub(r"//.*", "", items)))
             print(f"abbrev pub {file.stem}-{name} : List ℕ")
             print(f"{file.stem}-{name} = [ {numbers} ]")
 PY
 # Lemmas left out so far, across the crates: a later crate's lemma that imports one goes too (#778).
 gone=""
-for crate in utf8 lexer syntax; do
+for crate in unicode utf8 lexer syntax; do
   printf 'pub mod types\npub mod specs\n' > "$project/src/$crate.antt"
   cp -r "$root/$(python3 "$root/tools/python/crate_dirs.py" "$crate")/specs" "$project/src/$crate/specs"
   mv "$project/src/$crate/specs/Lib.antt" "$project/src/$crate/specs.antt"
@@ -107,7 +107,9 @@ for crate in utf8 lexer syntax; do
   # only the Rattle compiler has: the spec tools leave it out.
   rm -f "$project/src/$crate/specs/Allows.antt"
   sed -i '/^pub mod Allows$/d' "$project/src/$crate/specs.antt"
-  cp -r "$root/$(python3 "$root/tools/python/crate_dirs.py" "$crate")/lemmas" "$project/src/$crate/specs/Lemmas"
+  # A crate without lemmas (`unicode`) has no `lemmas/` to copy.
+  lemmas="$root/$(python3 "$root/tools/python/crate_dirs.py" "$crate")/lemmas"
+  [ -d "$lemmas" ] && cp -r "$lemmas" "$project/src/$crate/specs/Lemmas"
   # A lemma that leans on Rattle's own library (`Rattle.core`) can't be checked by AnTT alone: leave it
   # out, and say so. The specs, which the spec tools evaluate, don't need the lemmas; Bazel checks them.
   # So is a lemma that uses one left out, until none is left to leave out.
@@ -149,6 +151,6 @@ done
 
 cd "$project"
 status=0
-ANTT_CACHE_DIR=$project/cache "$antt" check "$@" src 2>&1 | sed -E "s#src/(lexer|syntax)/#\1/#g" || status=${PIPESTATUS[0]}
+ANTT_CACHE_DIR=$project/cache "$antt" check "$@" src 2>&1 | sed -E "s#src/(unicode|lexer|syntax)/#\1/#g" || status=${PIPESTATUS[0]}
 echo "exit $status"
 exit "$status"
