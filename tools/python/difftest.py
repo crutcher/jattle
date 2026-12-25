@@ -8,6 +8,8 @@ and through Julia, and the results must agree.
     tools/python/difftest.py nat --replay '3 1 0 2'    one case, from its stream of choices
     tools/python/difftest.py nat --save                keep each shrunk failure as a regression
     tools/python/difftest.py types --case-timeout 5    report a case the driver takes over 5 s on as too slow
+    tools/python/difftest.py types --only subinner --tally    count the answers by operation, and what
+                                                       Julia said where the driver refused
 
 Each crate has a driver (a Rattle binary that reads `op a b ...` lines with operands in hex), and an
 operation table for Julia, `tools/julia/difftest/CRATE.jl`. The regressions in tests/difftest/CRATE/regressions.txt
@@ -3201,7 +3203,44 @@ def compare(crate, cases):
             sys.exit(f"error: {side} doesn't know the operation in `{text}`: the operation tables are out of step")
     no = [g == "refused" or (op in MAY_REFUSE and stopped(g, w)) for (op, _), g, w in zip(cases, got, want)]
     REFUSED[0] += sum(no)
-    return [None if g == w or n or w == "open" else (g, w) for g, w, n in zip(got, want, no)]
+    verdicts = [None if g == w or n or w == "open" else (g, w) for g, w, n in zip(got, want, no)]
+    if TALLY[0] is not None:
+        for (op, _), w, n, v in zip(cases, want, no, verdicts):
+            tally_case(TALLY[0], op, w, n, v)
+    return verdicts
+
+
+# Counts by operation for `--tally` (#1679), while it is on: None when off.
+TALLY = [None]
+
+
+def tally_case(tally, op, want, refused, verdict):
+    """Count one case in `tally` under its operation: agreeing, too slow, differing, or refused, and a
+    refusal also by Julia's answer (its first word, cut to 16 characters)."""
+    counts = tally.setdefault(op, {"agree": 0, "differ": 0, "slow": 0, "refused": {}})
+    if refused:
+        word = (want.split() or [""])[0][:16]
+        counts["refused"][word] = counts["refused"].get(word, 0) + 1
+    elif verdict is None:
+        counts["agree"] += 1
+    elif slow(verdict):
+        counts["slow"] += 1
+    else:
+        counts["differ"] += 1
+
+
+def show_tally(tally):
+    """`--tally`'s lines: each operation's counts, and what Julia said where the driver refused."""
+    out = []
+    for op in sorted(tally):
+        c = tally[op]
+        refused = sum(c["refused"].values())
+        total = c["agree"] + c["differ"] + c["slow"] + refused
+        julia = ", ".join(f"{w} {k}" for w, k in sorted(c["refused"].items(), key=lambda wk: (-wk[1], wk[0])))
+        out.append(f"  {op} {total}: {c['agree']} agree, {c['differ']} differ"
+                   + (f", {c['slow']} too slow" if c["slow"] else "")
+                   + f", {refused} refused" + (f" (Julia: {julia})" if julia else ""))
+    return out
 
 
 # The operations whose programs may use what verne doesn't support: `types`, which calls types (#1052).
@@ -3277,6 +3316,8 @@ def main():
                     help=f"seconds for the driver on {CHUNK} cases, before they are rerun one by one")
     ap.add_argument("--case-timeout", type=float, default=CASE_PATIENCE[0],
                     help="seconds for the driver on one case, past which it is reported too slow")
+    ap.add_argument("--tally", action="store_true",
+                    help="count the generated cases' answers by operation, refusals by Julia's answer")
     args = ap.parse_args()
     CHUNK_PATIENCE[0], CASE_PATIENCE[0] = args.timeout, args.case_timeout
     spec = CRATES[args.crate]
@@ -3320,7 +3361,11 @@ def main():
         c = Choices(rng=rng)
         new.append((make_case(spec, ops, c), c.made))
 
-    verdicts = compare(args.crate, old + [case for case, _ in new])
+    verdicts = compare(args.crate, old)
+    if args.tally:
+        TALLY[0] = {}
+    verdicts += compare(args.crate, [case for case, _ in new])
+    tally, TALLY[0] = TALLY[0], None
     slow_cases = [(case, None) for case, v in zip(old, verdicts[:len(old)]) if slow(v)]
     slow_cases += [(case, stream) for (case, stream), v in zip(new, verdicts[len(old):]) if slow(v)]
     bad_old = [(case, v) for case, v in zip(old, verdicts[:len(old)]) if v and not slow(v)]
@@ -3330,6 +3375,9 @@ def main():
           f"{total - len(bad_old) - len(bad_new) - len(slow_cases)} agree, {len(bad_old) + len(bad_new)} differ"
           + (f", {len(slow_cases)} too slow (over {args.case_timeout:g} s)" if slow_cases else "")
           + (f" ({REFUSED[0]} of those agreeing refused)" if REFUSED[0] else ""))
+    if tally is not None:
+        print("tally of the generated cases, by operation:")
+        print("\n".join(show_tally(tally)))
     # A slow case is reported as it is: shrinking it would run many more slow candidates (#622).
     for case, stream in slow_cases[:5]:
         print(f"  too slow: {line(*case)}" + (f"\n    stream: {show_stream(stream)}" if stream else ""))

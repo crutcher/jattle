@@ -386,5 +386,29 @@ class RefusalTest(unittest.TestCase):
         self.assertIsNone(self.verdicts("run", "refused", "Int64 4142"))
 
 
+class TallyTest(unittest.TestCase):
+    def test_counts_by_operation_and_refusals_by_julia(self):
+        """`--tally`'s counts (#1679): the faked driver's and Julia's answers go to their operation's line."""
+        cases = [("sub", (1,)), ("sub", (2,)), ("sub", (3,)), ("sub", (4,)), ("meet", (5,))]
+        got = ["yes", "refused", "refused", "no", "refused"]
+        want = ["yes", "yes", "no", "yes", "Int64 1"]
+        saved = difftest.run_driver, difftest.run_julia
+        difftest.run_driver, difftest.run_julia = (lambda crate, lines: got), (lambda crate, lines: want)
+        difftest.TALLY[0] = {}
+        try:
+            difftest.compare("types", cases)
+            lines = difftest.show_tally(difftest.TALLY[0])
+        finally:
+            difftest.run_driver, difftest.run_julia = saved
+            difftest.TALLY[0] = None
+        self.assertEqual(lines, [
+            "  meet 1: 0 agree, 0 differ, 1 refused (Julia: Int64 1)",
+            "  sub 4: 1 agree, 1 differ, 2 refused (Julia: no 1, yes 1)",
+        ])
+
+    def test_off_by_default(self):
+        self.assertIsNone(difftest.TALLY[0])
+
+
 if __name__ == "__main__":
     unittest.main()
