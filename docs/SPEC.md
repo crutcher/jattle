@@ -161,13 +161,33 @@ Julia on the parse corpus and on random texts.
 ### Lowering
 
 Julia defines much of its semantics by lowering, and Verne does the same: the meaning of a program
-is the meaning of its IR. So lowering is part of the definition and has no semantic theorem. Its
-claims are structural.
+is the meaning of its IR. So lowering is part of the definition. Two theorems check parts of it
+against semantics of their own; the rest of its claims are structural, or checked against Julia.
+[`lower`'s README](../crates/verne/lower/README.md) has the detail.
 
-- `lower(tree)` returns exactly `specs.lower tree`.
-- The IR it returns is well formed (`ir::well_formed`): every jump lands on a statement, every slot
-  is in range, and every use of an SSA value is dominated by the statement that defines it (#102).
-- Total.
+- `lower(tree)` returns exactly `specs.lower tree`, and scope resolution exactly `specs.resolve`, a
+  statement of Julia's scope rules. Total.
+- **`lower-refines`** (`lower/proofs/Refine.antt`): a top-level statement, after desugaring and scope
+  resolution, lowered, renumbered and run by `eval_ir` from a fresh frame, does what `reval`, an
+  evaluator of the resolved tree, does from the state with every local undefined (`Refines`). Its
+  premises: the resolved tree is in `Supp`, and the code's statements, labels and slots are fewer
+  than `lw.top`. So it proves the linearizing step, not desugaring or scope resolution. `Supp` leaves
+  out the six definition forms (`function f end`, a type, a struct, `new`, a method, a closure), since
+  `reval` has no methods, and a call reaches only Base's and Core's builtins (`Callable`). In a
+  program, that is the statements before its first definition.
+- **`program-lowers`** (`lower/proofs/Front.antt`): an M4 program, each top-level statement in M4
+  within `lower-refines`' bounds (`StmtOk`), lowered and run statement by statement (`run_program`),
+  ends as the tree evaluator `eval` runs the source, with the same trace of events, unless `eval`
+  runs out of nesting.
+- **What neither covers:** a program from its first definition on (methods, closures, types and
+  structs, and calls of a program's own functions), and desugaring and scope resolution as
+  semantics. These are checked against Julia 1.14, not proved: the difftests (`difftest.py lower`)
+  and the conformance programs. #975 tracks the theorems that would cover definitions.
+- **Well-formed IR** (`ir::well_formed`, #102): #1984 proves that a definition's types, a supertype,
+  and `new`'s fields are arguments in `ir`'s sense (`lower/proofs/Args.antt`). The rest, every
+  SSA value defined before it is used and every label in range, is checked by tests
+  (`lowering_m5_gives_well_formed_code`, over generated programs and definitions), not proved. Until
+  #1984 the ledger claimed all of it under `lower`'s proof, which proves only equality with the spec.
 
 ### Types and subtyping
 
