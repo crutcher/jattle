@@ -5,6 +5,10 @@ What `base` claims, and how each claim stands (#369; the format is `tools/python
 | Id | Claim | Status | Rests on |
 |---|---|---|---|
 | `base.int64` | the `Int64` builtins are two's complement arithmetic, as Julia's | proved: `add` | |
+| `base.power` | `power` is `x ^ p` mod 2^64 (#940) | proved: `power` | |
+| `base.pow` | `Int64 ^ Int64` is that power, 1 or -1 for one of those to a negative power, and otherwise a `DomainError` with its text (#940) | proved: `pow` | `base.power` |
+| `base.bool-pow` | `Bool ^ Int64` is a `Bool`, and a negative power of `false` a `DomainError` (#940) | proved: `bool_pow` | |
+| `base.power-julia` | those are Julia's `^` called with values, the message included | checked: `difftest base ipow`, `difftest base bpow` and `difftest base powmsg` | `base.pow`, `base.bool-pow` |
 | `base.float64` | the `Float64` builtins are IEEE binary64, as Julia's | proved: `fadd` | |
 | `base.mixed` | mixed comparisons are IEEE's with the integer's exact value | proved: `int_lt_float` | |
 | `base.print` | `print` of an `Int64`, a `Bool`, `nothing` and a `Float64` (shortest digits) | proved: `print_float` | |

@@ -95,14 +95,14 @@ LOGIC = ["&&", "||"]
 # statements when they run (`===` for tuples), and definitions.
 OPERATORS = {
     "m4expr": ARITH + ["/", "%", "^"] + COMPARE + LOGIC + ["÷"],
-    "m4prog": ARITH + DIVIDE + COMPARE + BITS + ["⊻"] + SHIFTS + ["===", "!=="] + LOGIC + ["≤", "≠"],
-    "m5run": ARITH + DIVIDE + COMPARE + BITS + LOGIC + ["==="],
+    "m4prog": ARITH + DIVIDE + COMPARE + BITS + ["⊻"] + SHIFTS + ["===", "!=="] + LOGIC + ["≤", "≠"] + ["^"],
+    "m5run": ARITH + DIVIDE + COMPARE + BITS + LOGIC + ["==="] + ["^"],
     "defrun": ARITH + ["==", "<"] + BITS,
 }
 # The operators of compound assignment (`x += 1`).
 ASSIGN_OPS = {
     "m5prog": ARITH + ["/", "%", "^"] + BITS + ["÷"],
-    "m5run": ARITH + DIVIDE + BITS,
+    "m5run": ARITH + DIVIDE + BITS + ["^"],
 }
 
 
@@ -857,9 +857,10 @@ def gen_scope_tle(c):
     `local` and `global` (with and without values), destructuring (`a, b = v`, nested, and after
     `local` or `global`, #378), `let` (no, one or two bindings), `for` (one or two specs, over `1:2`, some
     `outer`, #338),
-    `while false`, `if` and `begin`, nested. Loops end, so that Julia's include does."""
+    `while false`, `if` and `begin`, nested, and powers by a negative literal, which verne refuses to run
+    but resolves (#940). Loops end, so that Julia's include does."""
     name = lambda: [b"x", b"y", b"z", b"i"][c.draw(3)]
-    expr = lambda: [name(), b"1", name() + b" + 1"][c.draw(2)]
+    expr = lambda: [name(), b"1", name() + b" + 1", b"(" + name() + b" = 1)^-1"][c.draw(3)]
 
     def block(depth):
         return b"\n".join(stmt(depth) for _ in range(c.draw(2)))
@@ -876,13 +877,13 @@ def gen_scope_tle(c):
                 return pattern() + b" = " + rhs
             return name() + b" = " + expr()
         if k == 1:
-            return name() + b" += 1"
+            return name() + [b" += 1", b" ^= -1"][c.draw(1)]
         if k == 2:
             return name()
         if k == 3:
-            return b"local " + [name(), name() + b" = " + expr(), name() + b", " + name(), pattern() + b" = " + expr()][c.draw(3)]
+            return b"local " + [name(), name() + b" = " + expr(), name() + b", " + name(), pattern() + b" = " + expr(), name() + b" ^= -1"][c.draw(4)]
         if k == 4:
-            return b"global " + [name(), name() + b" = " + expr(), pattern() + b" = " + expr()][c.draw(2)]
+            return b"global " + [name(), name() + b" = " + expr(), pattern() + b" = " + expr(), name() + b" ^= -1"][c.draw(3)]
         if k == 5:
             binds = [b"", b" " + name(), b" " + name() + b" = " + expr(), b" " + name() + b" = " + expr() + b", " + name()][c.draw(3)]
             return b"let" + binds + b"\n" + block(depth - 1) + b"\nend"
@@ -913,10 +914,15 @@ def gen_m5_run_program(c):
     range (of small literals, empty too), a tuple literal, `tt`, or a scalar (a number iterates once,
     `nothing` not at all), with one or two specs, `break` and `continue`, some `outer`, and some a
     pattern of names (#390). `print` and `println` take keyword arguments now and then (#379), inline
-    or after a `;`. Implicit multiplication (`2x`, `3(…)`, #395). Not yet: `^`, strings, and literals no
+    or after a `;`. Implicit multiplication (`2x`, `3(…)`, #395). `^` (#940), but by no negative literal
+    (`2^-1`, which Julia gives a method of its own; not supported yet). Not yet: strings, and literals no
     `Int64` holds."""
     name = lambda: [b"x", b"y", b"i", b"zz"][c.draw(3)]
     ops = [op.encode() for op in OPERATORS["m5run"]]
+
+    def power(depth):
+        # A power's right side (#940): a literal that isn't negative, a name, or a sum, which is no literal.
+        return [str(c.draw(70)).encode(), name(), b"(0 + " + expr(depth) + b")"][c.draw(2)]
 
     def expr(depth):
         k = c.draw(7) if depth > 0 else c.draw(2)
@@ -925,7 +931,8 @@ def gen_m5_run_program(c):
         if k == 1 or k == 2:
             return name()
         if k == 3:
-            return expr(depth - 1) + b" " + ops[c.draw(len(ops) - 1)] + b" " + expr(depth - 1)
+            op = ops[c.draw(len(ops) - 1)]
+            return expr(depth - 1) + b" " + op + b" " + (power(depth - 1) if op == b"^" else expr(depth - 1))
         if k == 4:
             if c.draw(3) == 0:
                 # Implicit multiplication (#395): a number before a name or a parenthesized expression.
@@ -1046,7 +1053,7 @@ def gen_m5_run_program(c):
             return name() + b" = " + expr(c.draw(2))
         if k == 1:
             op = pick(c, ASSIGN_OPS["m5run"]).encode()
-            return name() + b" " + op + b"= " + expr(c.draw(1))
+            return name() + b" " + op + b"= " + (power(0) if op == b"^" else expr(c.draw(1)))
         if k == 2:
             return [b"print(", b"println("][c.draw(1)] + call_args() + b")"
         if k == 3:
@@ -1134,7 +1141,14 @@ def gen_m4_program(c):
             return ["true", "false", "nothing"][c.draw(2)]
         if k in (3, 4, 5):
             # Spaced: unspaced, `<` then `|(...)` would lex as `<|`.
-            return expr(depth - 1) + " " + ops[c.draw(len(ops) - 1)] + " " + expr(depth - 1)
+            op = ops[c.draw(len(ops) - 1)]
+            # A power's right side (#940) is no negative literal: Julia gives `x^-1` a method of its own.
+            right = [str(c.draw(70)), "x", "(0 + " + expr(depth - 1) + ")"][c.draw(2)] if op == "^" else expr(depth - 1)
+            left = expr(depth - 1)
+            if op == "^" and left.endswith("-9223372036854775808"):
+                # `^` binds tighter than the literal's sign, and 9223372036854775808 alone is an `Int128` (#293).
+                left = left.removesuffix("-9223372036854775808") + "(-9223372036854775808)"
+            return left + " " + op + " " + right
         if k == 6:
             return ["-", "!", "~", "+"][c.draw(3)] + "(" + expr(depth - 1) + ")"
         if k == 7:
@@ -1261,7 +1275,7 @@ def gen_int(c):
     return -n if negative else n
 
 
-EVAL_NAMES = 38
+EVAL_NAMES = 39
 
 
 def gen_builtin(c):
@@ -1799,6 +1813,9 @@ CRATES = {
             "imod": ["word", "word"],
             "ifld": ["word", "word"],
             "icld": ["word", "word"],
+            "ipow": ["word", "shiftcount"],
+            "bpow": ["word", "shiftcount"],
+            "powmsg": ["word", "shiftcount"],
             "ilt": ["word", "word"],
             "ishl": ["word", "shiftcount"],
             "isshr": ["word", "shiftcount"],

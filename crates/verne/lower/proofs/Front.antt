@@ -38,6 +38,9 @@ use Rattle.eval.specs.Eval as e
 from Rattle.eval.specs.Eval use Binding, State, lookup, bind, read_var, set_global
 from Rattle.eval.specs.Process use Process, Global, Event, write, stdout, find, held, assigned, assignable, assign, set_globals,
     printed, emit, wrote
+from Rattle.eval.specs.Process use process_dh
+from Rattle.eval.specs.Reflect use call_process, heap_args, run_builtin
+from Rattle.facts.specs.Lemmas.Lens use zoom
 from Rattle.eval.specs.EvalIr use read_global
 from Rattle.eval.specs.Eval use kw_read_error
 use Rattle.lower.crate.proofs.RevalMonad as RM
@@ -61,7 +64,7 @@ from Rattle.lower.specs.Scopes use Res, r_lit, r_quoted, r_head, r_named, r_kw, 
     Bound, local, declared as b_declared, implicit, in_frame, Opening, open_assigned, open_block, direct, Direct, has_invalid, jl_first, first_err,
     resolve, start, block as r_block
 from Rattle.lower.specs.Desugar use Core, lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
-    app as c_app
+    app as c_app, bad as c_bad, refuse_if
 from Rattle.lower.specs.Desugar use assign as c_assign
 from std.Bool use ◌&&◌, false≢true, and-eq-true_iff
 
@@ -141,6 +144,7 @@ Flat (c_named t) = true
 Flat c_kw = true
 Flat (c_app f a) = Flat f && Flat a
 Flat (c_assign x sp v) = Flat v
+Flat c_bad = true
 Flat other = false
 
 -- A flat tree resolved with every name a global.
@@ -171,6 +175,7 @@ res-flat known env h (c_quoted k) st fl nl = refl
 res-flat known env h (c_head g) st fl nl = refl
 res-flat known env h (c_named t) st fl nl = refl
 res-flat known env h c_kw st fl nl = refl
+res-flat known env h c_bad st fl nl = refl
 res-flat known env h (c_app f a) st fl nl =
   let p = and-parts (Flat f) (Flat a) fl in
   let rf = res-flat known env h f st p.0 nl in
@@ -247,6 +252,7 @@ direct-flat-decls (c_quoted k) fl = refl
 direct-flat-decls (c_head g) fl = refl
 direct-flat-decls (c_named t) fl = refl
 direct-flat-decls c_kw fl = refl
+direct-flat-decls c_bad fl = refl
 direct-flat-decls (c_app f a) fl =
   let p = and-parts (Flat f) (Flat a) fl in grind (direct-flat-decls f p.0, direct-flat-decls a p.1)
 direct-flat-decls (c_assign x sp v) fl = grind (direct-flat-decls v fl)
@@ -260,6 +266,7 @@ first_err-flat (c_quoted k) fl = (refl, refl)
 first_err-flat (c_head g) fl = (refl, refl)
 first_err-flat (c_named t) fl = (refl, refl)
 first_err-flat c_kw fl = (refl, refl)
+first_err-flat c_bad fl = (refl, refl)
 first_err-flat (c_app f a) fl =
   let p = and-parts (Flat f) (Flat a) fl in
   let ff = first_err-flat f p.0 in
@@ -412,12 +419,19 @@ flat-shape n m (a.sym x sp) [] ih le e = refl
 flat-shape n m (a.head h sp) args ih le e = flat-node n m h sp args ih le e
 flat-shape n m other args ih le e = absurd e
 
+-- A power by a negative literal desugars to `bad` (#940), and any other expression by its spine: a property
+-- of each is one of `dsg`'s.
+pub either : (P : Core → Type 0) (b : Bool) (p : Core) → P (c_app c_bad p) → P p → P (refuse_if b p)
+either P true p pb pp = pb
+either P false p pb pp = pp
+
 -- So an M4 statement desugars flat, with twice its nesting in fuel.
 pub dsg-flat : (n m : ℕ) (x : Expr) → 2 * n ≤ m → M4 n x → Flat (dsg m x) ≡ true
 dsg-flat zero m x le e = absurd e
 dsg-flat (suc n) zero x le e = absurd (grind (le))
 dsg-flat (suc n) (suc m) x le e =
-  flat-shape n m (a.spine x).0 (a.spine x).1 (λ y k lk ey. dsg-flat n k y lk ey) (grind (le)) e
+  let fs = flat-shape n m (a.spine x).0 (a.spine x).1 (λ y k lk ey. dsg-flat n k y lk ey) (grind (le)) e in
+  either (λ c. Flat c ≡ true) (a.literal_power x) _ fs fs
 
 -- ---- The translation's shape (layer 4)
 
@@ -675,6 +689,33 @@ pub flow-out : (o : Outcome) → OutRel o (rv.flow_of o)
 flow-out (ok v) = refl
 flow-out (thrown x) = refl
 
+-- What a builtin prints changes only the trace.
+pub printed-keeps : (bs : List ℕ) (p : Process) → (Process.globals (printed bs p) ≡ Process.globals p)
+    × (Process.defs (printed bs p) ≡ Process.defs p) × (Process.heap (printed bs p) ≡ Process.heap p)
+printed-keeps [] p = (refl, refl, refl)
+printed-keeps (b ∷ bs) p = (refl, refl, refl)
+
+-- `run_builtin_at` where the operation is no process operation, on the arguments read from the heap, for
+-- `eval`'s state and for a process. The operation isn't in them, so a proof on them splits on none of the
+-- table's names: `grind` on the whole call did, and met its limit at `^` (#940).
+abbrev pub plain-l : List ℕ → Option (List Value) → State → Outcome × State
+plain-l n w s = elim w [ | some ws ↦ (b.call_full n ws, e.emit s (b.printed n ws)) | none ↦ (thrown unsupported, s) ]
+
+abbrev pub plain-r : List ℕ → Option (List Value) → Process → Outcome × Process
+plain-r n w p = elim w [ | some ws ↦ (b.call_full n ws, printed (b.printed n ws) p) | none ↦ (thrown unsupported, p) ]
+
+abbrev pub Alike : Outcome × State → Outcome × Process → rv.RState → Type 0
+Alike l r rs = (rv.flow_of r.0 ≡ rv.flow_of l.0) × Matches l.1 (rv.with_process r.1 rs)
+
+pub plain-flow : (n : List ℕ) (w : Option (List Value)) (s1 : State) (rs1 : rv.RState) → Matches s1 rs1
+    → Alike (plain-l n w s1) (plain-r n w (rv.RState.process rs1)) rs1
+plain-flow n none s1 rs1 m = (refl, m)
+plain-flow n (some ws) s1 rs1 m =
+  let p = rv.RState.process rs1 in
+  let bs = b.printed n ws in
+  let k = printed-keeps bs p in
+  (refl, (k.0 ∙ m.0, printed-agrees bs p ∙ ap (λ t. t ++ wrote bs) m.1, k.1 ∙ m.2, k.2 ∙ m.3))
+
 -- A builtin called by its name: what it returns and prints, alike; a process operation (#740) on the
 -- definitions, which match.
 pub named-flow : (n : List ℕ) (vs ws : List Value) (s1 : State) (rs1 : rv.RState) → vs ≡ ws → Matches s1 rs1
@@ -684,8 +725,17 @@ named-flow n vs ws s1 rs1 eq m =
       → ((rv.invoke_r n ws rs1).0 ≡ rv.flow_of (e.named_call n vs s1).0) × Matches (e.named_call n vs s1).1 (rv.invoke_r n ws rs1).1) [
     | true ↦ λ pq. (grind (pq, eq, m.2), (grind (pq, m.0), grind (pq, m.1), grind (pq, eq, m.2), grind (pq, m.3)))
     | false ↦ λ pq.
-        let pa = printed-agrees (b.printed n ws) (rv.RState.process rs1) in
-        (grind (pq, eq), (grind (pq, m.0), grind (pq, m.1, pa, eq, m.0), grind (pq, m.2), grind (pq, m.3)))
+        let p = rv.RState.process rs1 in
+        let wa = heap_args (State.heap s1) n vs in
+        let ha : heap_args (Process.heap p) n ws ≡ wa =
+          ap (λ h. heap_args h n ws) m.3 ∙ ap (λ z. heap_args (State.heap s1) n z) (sym eq) in
+        let l : e.named_call n vs s1 ≡ plain-l n wa s1 =
+          ap (λ t. cond t (zoom e.state_dh (λ x. call_process n vs x.0 x.1) s1) (plain-l n wa s1)) pq in
+        let r : run_builtin n ws p ≡ plain-r n wa p =
+          ap (λ t. cond t (zoom process_dh (λ x. call_process n ws x.0 x.1) p) (plain-r n (heap_args (Process.heap p) n ws) p)) pq
+            ∙ ap (λ w. plain-r n w p) ha in
+        subst (λ z. Alike z (run_builtin n ws p) rs1) (sym l)
+          (subst (λ z. Alike (plain-l n wa s1) z rs1) (sym r) (plain-flow n wa s1 rs1 m))
   ] refl
 
 pub named-out : (n : List ℕ) (vs ws : List Value) (s1 : State) (rs1 : rv.RState) → vs ≡ ws → Matches s1 rs1
@@ -1334,10 +1384,19 @@ atom-shape n m (a.sym x sp) [] e0 = refl
 atom-shape n m (a.head h sp) args e0 = atom-node n m h sp args e0 ∙ sym (atom-head-apply h sp args)
 atom-shape n m other args e0 = absurd e0
 
+-- A power by a negative literal is no atom.
+pub power-not-atom : (x : Expr) → a.literal_power x ≡ true → e.is_atom x ≡ false
+power-not-atom (a.lit l sp) q = absurd (false≢true q)
+power-not-atom (a.sym x sp) q = absurd (false≢true q)
+power-not-atom x q = refl
+
 -- So an M4 expression's translation is simple exactly when the expression is an atom.
 pub simple-atom : (n m : ℕ) (x : Expr) → M4 (suc n) x → lw.is_simple (glob (dsg (suc m) x)) ≡ e.is_atom x
-simple-atom n m x e0 =
-  simple-glob (dsg (suc m) x) ∙ atom-shape n m (a.spine x).0 (a.spine x).1 e0 ∙ ap e.is_atom (spine-apply x)
+simple-atom n m x e0 = simple-glob (dsg (suc m) x) ∙ go (a.literal_power x) refl
+  where
+    go : (b : Bool) → a.literal_power x ≡ b → atomic (refuse_if b (shape (dsg m) (a.spine x).0 (a.spine x).1)) ≡ e.is_atom x
+    go true q = sym (power-not-atom x q)
+    go false q = atom-shape n m (a.spine x).0 (a.spine x).1 e0 ∙ ap e.is_atom (spine-apply x)
 
 -- ---- How a translated argument classifies
 
@@ -1370,7 +1429,8 @@ sort-shape n m (a.head h sp) args e0 = sort-node n m h sp args e0
 sort-shape n m other args e0 = absurd e0
 
 pub sort-pos : (n m : ℕ) (y : Expr) → M4 (suc n) y → lw.sort_arg (glob (dsg (suc m) y)) ≡ lw.i_pos (glob (dsg (suc m) y))
-sort-pos n m y e0 = sort-shape n m (a.spine y).0 (a.spine y).1 e0
+sort-pos n m y e0 =
+  either (λ c. lw.sort_arg (glob c) ≡ lw.i_pos (glob c)) (a.literal_power y) _ refl (sort-shape n m (a.spine y).0 (a.spine y).1 e0)
 
 -- A keyword argument's translation sorts to its value's.
 pub sort-kw : (m : ℕ) (k : List ℕ) (ksp : a.Span) (v : Expr)
@@ -1566,67 +1626,83 @@ chain-core k c sp osp x y op rest n m1 ih le e0 =
     (λ rs. refl)
     cc
 
+-- `eval` refuses a power by a negative literal (#940), as `dsg` does.
+pub call-head : (h : Head) → same_head h Call ≡ true → (same_head h Toplevel ≡ false) × (same_head h Block ≡ false)
+call-head h q = (grind (q), grind (q))
+
+pub refused-node : (k : ℕ) (h : Head) (y : Expr) (s : State) → same_head h Call ≡ true → a.literal_power y ≡ true
+    → e.node (e.eval k) h y s ≡ (thrown unsupported, s)
+refused-node k h y s hc q = let nh = call-head h hc in rw (nh.0, nh.1, hc, q) refl
+
+pub refused : (k : ℕ) (y : Expr) (s : State) → a.literal_power y ≡ true → e.eval (suc k) y s ≡ (thrown unsupported, s)
+refused k (a.app (a.app (a.app (a.head h hsp) (a.sym f fsp)) x) r) s q =
+  refused-node k h (a.app (a.app (a.app (a.head h hsp) (a.sym f fsp)) x) r) s 
+    (and-parts (same_head h Call) (same f (bytes "^")) (and-parts (same_head h Call && same f (bytes "^")) (a.negative r) q).0).0 q
+refused k (a.app (a.app (a.named t tsp) l) r) s q = refl
+refused k y s q = absurd (false≢true q)
+
 -- An M4 node, by its head: the step of the induction.
 pub corr-node : (k : ℕ) (c : RCtx) (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → IH k c → 2 * n + 1 ≤ m
-    → M4Node (M4 n) h args
+    → a.literal_power (a.apply (a.head h sp) args) ≡ false → M4Node (M4 n) h args
     → StepRel (e.eval (suc k) (a.apply (a.head h sp) args)) (rv.reval (suc k) c (glob (by_head (dsg m) h sp args)))
-corr-node k c n m Toplevel sp args ih le e0 =
+corr-node k c n m Toplevel sp args ih le np e0 =
   generic-node k c Toplevel sp m args (λ s. e.seq (e.eval k) (a.apply (a.head Toplevel sp) args) s)
     (λ rs. rv.seq_r (rv.reval k) c (map glob (map (dsg m) args)) rs) (λ s. refl) (λ rs. refl) refl
     (seq-core k c Toplevel sp n m args ih le e0)
-corr-node k c n m Block sp args ih le e0 =
+corr-node k c n m Block sp args ih le np e0 =
   generic-node k c Block sp m args (λ s. e.seq (e.eval k) (a.apply (a.head Block sp) args) s)
     (λ rs. rv.seq_r (rv.reval k) c (map glob (map (dsg m) args)) rs) (λ s. refl) (λ rs. refl) refl
     (seq-core k c Block sp n m args ih le e0)
-corr-node k c n zero Call sp args ih le e0 = absurd (grind (le))
-corr-node k c n (suc m1) Call sp (a.sym fn fsp ∷ rest) ih le e0 =
+corr-node k c n zero Call sp args ih le np e0 = absurd (grind (le))
+corr-node k c n (suc m1) Call sp (a.sym fn fsp ∷ rest) ih le np e0 =
   generic-node k c Call sp (suc m1) (a.sym fn fsp ∷ rest)
     (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
-    (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs) (λ s. refl) (λ rs. refl)
+    (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs)
+    (λ s. ap (λ b. cond b (thrown unsupported, s) (e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)) np) (λ rs. refl)
     (grind (e0.1))
     (call-any k c sp fsp fn rest n m1 ih le e0)
-corr-node k c n (suc m1) Call sp other ih le e0 = absurd e0
-corr-node k c n zero Comparison sp args ih le e0 = absurd (grind (le))
-corr-node k c n (suc m1) Comparison sp (x ∷ a.sym op osp ∷ y ∷ rest) ih le e0 =
+corr-node k c n (suc m1) Call sp other ih le np e0 = absurd e0
+corr-node k c n zero Comparison sp args ih le np e0 = absurd (grind (le))
+corr-node k c n (suc m1) Comparison sp (x ∷ a.sym op osp ∷ y ∷ rest) ih le np e0 =
   generic-node k c Comparison sp (suc m1) (x ∷ a.sym op osp ∷ y ∷ rest)
     (λ s. finL (e.chain (e.eval k) (a.apply (a.head Comparison sp) (x ∷ a.sym op osp ∷ y ∷ rest)) s))
     (λ rs. rv.chain_r (rv.reval k) c (map glob (map (dsg (suc m1)) (x ∷ a.sym op osp ∷ y ∷ rest))) rs) (λ s. refl) (λ rs. refl) refl
     (chain-core k c sp osp x y op rest n m1 ih le e0)
-corr-node k c n (suc m1) Comparison sp other ih le e0 = absurd e0
-corr-node k c n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) ih le e0 =
+corr-node k c n (suc m1) Comparison sp other ih le np e0 = absurd e0
+corr-node k c n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) ih le np e0 =
   steprel-eq (e.eval (suc k) (a.apply (a.head (HeadToken Eq) sp) (a.sym x xsp ∷ v ∷ [])))
     (λ s. e.assign (e.eval k) (a.app (a.app (a.head (HeadToken Eq) sp) (a.sym x xsp)) v) s)
     (rv.reval (suc k) c (glob (by_head (dsg m) (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []))))
     (λ rs. rv.then_r (rv.reval k c (glob (dsg m v)) rs) (λ w s1. rv.store_global x w s1))
     (λ s. eval-node k (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) s) (λ rs. refl)
     (assign-corr (e.eval k) (rv.reval k c (glob (dsg m v))) (HeadToken Eq) sp xsp x v (ih n m v e0 (grind (le))))
-corr-node k c n m (HeadToken Eq) sp other ih le e0 = absurd e0
-corr-node k c n m (HeadToken AmpAmp) sp (x ∷ y ∷ []) ih le e0 =
+corr-node k c n m (HeadToken Eq) sp other ih le np e0 = absurd e0
+corr-node k c n m (HeadToken AmpAmp) sp (x ∷ y ∷ []) ih le np e0 =
   generic-node k c (HeadToken AmpAmp) sp m (x ∷ y ∷ [])
     (λ s. e.short true (e.eval k) (a.app (a.app (a.head (HeadToken AmpAmp) sp) x) y) s)
     (λ rs. rv.then_r (rv.reval k c (glob (dsg m x)) rs) (λ v. rv.decide_r v (rv.reval k c (glob (dsg m y))) (λ s2. (rv.value (bool false), s2))))
     (λ s. refl) (λ rs. refl) refl
     (and-corr (e.eval k) (rv.reval k c (glob (dsg m x))) (rv.reval k c (glob (dsg m y))) (HeadToken AmpAmp) sp x y
       (ih n m x e0.0 (grind (le))) (ih n m y e0.1 (grind (le))))
-corr-node k c n m (HeadToken AmpAmp) sp other ih le e0 = absurd e0
-corr-node k c n m (HeadToken BarBar) sp (x ∷ y ∷ []) ih le e0 =
+corr-node k c n m (HeadToken AmpAmp) sp other ih le np e0 = absurd e0
+corr-node k c n m (HeadToken BarBar) sp (x ∷ y ∷ []) ih le np e0 =
   generic-node k c (HeadToken BarBar) sp m (x ∷ y ∷ [])
     (λ s. e.short false (e.eval k) (a.app (a.app (a.head (HeadToken BarBar) sp) x) y) s)
     (λ rs. rv.then_r (rv.reval k c (glob (dsg m x)) rs) (λ v. rv.decide_r v (λ s2. (rv.value (bool true), s2)) (rv.reval k c (glob (dsg m y)))))
     (λ s. refl) (λ rs. refl) refl
     (or-corr (e.eval k) (rv.reval k c (glob (dsg m x))) (rv.reval k c (glob (dsg m y))) (HeadToken BarBar) sp x y
       (ih n m x e0.0 (grind (le))) (ih n m y e0.1 (grind (le))))
-corr-node k c n m (HeadToken BarBar) sp other ih le e0 = absurd e0
-corr-node k c n m other sp args ih le e0 = absurd e0
+corr-node k c n m (HeadToken BarBar) sp other ih le np e0 = absurd e0
+corr-node k c n m other sp args ih le np e0 = absurd e0
 
 -- A spine of M4's: a literal, a name, or a node.
 pub corr-shape : (k : ℕ) (c : RCtx) → RCtx.target c ≡ none → (n m : ℕ) (h0 : Expr) (args : List Expr) → IH k c → 2 * n + 1 ≤ m
-    → M4Spine (M4 n) h0 args
+    → a.literal_power (a.apply h0 args) ≡ false → M4Spine (M4 n) h0 args
     → StepRel (e.eval (suc k) (a.apply h0 args)) (rv.reval (suc k) c (glob (shape (dsg m) h0 args)))
-corr-shape k c tc n m (a.lit l sp) [] ih le e0 = lit-corr k c l sp
-corr-shape k c tc n m (a.sym x sp) [] ih le e0 = sym-corr k c x sp tc
-corr-shape k c tc n m (a.head h sp) args ih le e0 = corr-node k c n m h sp args ih le e0
-corr-shape k c tc n m other args ih le e0 = absurd e0
+corr-shape k c tc n m (a.lit l sp) [] ih le np e0 = lit-corr k c l sp
+corr-shape k c tc n m (a.sym x sp) [] ih le np e0 = sym-corr k c x sp tc
+corr-shape k c tc n m (a.head h sp) args ih le np e0 = corr-node k c n m h sp args ih le np e0
+corr-shape k c tc n m other args ih le np e0 = absurd e0
 
 -- Pass (ii)'s induction: outside an index, `eval` of an M4 expression corresponds to `reval` of its
 -- translation, desugared with twice its nesting in fuel, at the same fuel.
@@ -1634,11 +1710,17 @@ pub corr : (k : ℕ) (c : RCtx) → RCtx.target c ≡ none → IH k c
 corr zero c tc n m y e0 le = zero-corr c y (glob (dsg m y))
 corr (suc k) c tc zero m y e0 le = absurd e0
 corr (suc k) c tc (suc n) zero y e0 le = absurd (grind (le))
-corr (suc k) c tc (suc n) (suc m) y e0 le =
-  steprel-eq (e.eval (suc k) y) (e.eval (suc k) (a.apply (a.spine y).0 (a.spine y).1))
-    (rv.reval (suc k) c (glob (dsg (suc m) y))) (rv.reval (suc k) c (glob (dsg (suc m) y)))
-    (λ s. ap (λ z. e.eval (suc k) z s) (sym (spine-apply y))) (λ rs. refl)
-    (corr-shape k c tc n m (a.spine y).0 (a.spine y).1 (corr k c tc) (grind (le)) e0)
+corr (suc k) c tc (suc n) (suc m) y e0 le = go (corr k c tc) (a.literal_power y) refl
+  where
+    S : Core
+    S = shape (dsg m) (a.spine y).0 (a.spine y).1
+    go : IH k c → (b : Bool) → a.literal_power y ≡ b → StepRel (e.eval (suc k) y) (rv.reval (suc k) c (glob (refuse_if b S)))
+    go ih true q = steprel-eq (e.eval (suc k) y) (λ s. (thrown unsupported, s)) (rv.reval (suc k) c (r_app r_bad (glob S))) (λ rs. (rv.threw unsupported, rs))
+      (λ s. refused k y s q) (λ rs. refl) (λ s rs m. (refl, m))
+    go ih false q = steprel-eq (e.eval (suc k) y) (e.eval (suc k) (a.apply (a.spine y).0 (a.spine y).1))
+      (rv.reval (suc k) c (glob S)) (rv.reval (suc k) c (glob S))
+      (λ s. ap (λ z. e.eval (suc k) z s) (sym (spine-apply y))) (λ rs. refl)
+      (corr-shape k c tc n m (a.spine y).0 (a.spine y).1 ih (grind (le)) (ap a.literal_power (spine-apply y) ∙ q) e0)
 
 -- ---- What pass (i) needs of a translation (layer 6a)
 
@@ -1763,7 +1845,8 @@ supp-m4 N c zero m y e0 l1 l2 = absurd e0
 supp-m4 zero c (suc n) m y e0 l1 l2 = absurd (grind (l1))
 supp-m4 (suc N) c (suc n) zero y e0 l1 l2 = absurd (grind (l2))
 supp-m4 (suc N) c (suc n) (suc m) y e0 l1 l2 =
-  supp-shape N c n m (a.spine y).0 (a.spine y).1 (supp-m4 N c) (grind (l1)) (grind (l2)) e0
+  either (λ q. Supp (suc N) c (glob q)) (a.literal_power y) _ tt
+    (supp-shape N c n m (a.spine y).0 (a.spine y).1 (supp-m4 N c) (grind (l1)) (grind (l2)) e0)
 
 -- ---- The composition (layer 6b): an M4 statement lowered runs as `eval` runs it
 
@@ -1775,6 +1858,7 @@ flat-no-def (c_quoted k) fl = refl
 flat-no-def (c_head g) fl = refl
 flat-no-def (c_named t) fl = refl
 flat-no-def c_kw fl = refl
+flat-no-def c_bad fl = refl
 flat-no-def (c_app f a) fl = grind (fl, flat-no-def f (grind (fl)), flat-no-def a (grind (fl)))
 flat-no-def (c_assign x sp v) fl = flat-no-def v fl
 flat-no-def other fl = absurd (grind (fl))

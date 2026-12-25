@@ -1,7 +1,7 @@
 # Operations of eval's driver, for oracle.jl: Julia's builtins called by name on Int64, Bool and
 # nothing, with what they print.
 
-const NAMES = ["+", "-", "*", "÷", "div", "%", "rem", "mod", "fld", "cld", "&", "|", "⊻", "xor", "<<", ">>", ">>>", "==", "!=", "≠", "<", "<=", "≤", ">", ">=", "≥", "===", "≡", "!==", "≢", "!", "~", "println", "print", "/", "Float64", "Int64", "Bool"]
+const NAMES = ["+", "-", "*", "÷", "div", "%", "rem", "mod", "fld", "cld", "&", "|", "⊻", "xor", "<<", ">>", ">>>", "==", "!=", "≠", "<", "<=", "≤", ">", ">=", "≥", "===", "≡", "!==", "≢", "!", "~", "println", "print", "/", "Float64", "Int64", "Bool", "^"]
 
 value(tag, w) = tag == 0 ? reinterpret(Int64, UInt64(w)) : tag == 1 ? isodd(w) : tag == 3 ? reinterpret(Float64, UInt64(w)) : nothing
 
@@ -11,13 +11,14 @@ function call(k, n, t1, v1, t2, v2, t3, v3)
     f = getfield(Base, Symbol(NAMES[k + 1]))
     # A tuple: an array would promote a Bool among Int64s.
     args = (value(t1, v1), value(t2, v2), value(t3, v3))[1:min(n, 3)]
+    unsupported_power(f, args) && return "Unsupported -"
     io = IOBuffer()
     result = try
         f === println ? println(io, args...) : f === print ? print(io, args...) : f(args...)
     catch e
         # `===` of any but two arguments is an ArgumentError, which M4 reports as unsupported.
         e isa DivideError ? :DivideError : e isa MethodError ? :MethodError : e isa InexactError ? :InexactError :
-            e isa ArgumentError ? :Unsupported : rethrow()
+            e isa DomainError ? :DomainError : e isa ArgumentError ? :Unsupported : rethrow()
     end
     printed = take!(io)
     # Which NaN a fold of three or more gives when NaNs meet isn't stable (LLVM may commute the

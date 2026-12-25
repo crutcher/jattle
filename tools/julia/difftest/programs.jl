@@ -14,6 +14,9 @@ show_value(x::Type) = "T" * bytes2hex(codeunits(sprint(show, x)))
 show_value(x) = "Unsupported"
 
 
+# Whether a call is `^` of two numbers, one a float: a value in Julia that Verne doesn't support yet (#793).
+unsupported_power(f, args) = f === (^) && length(args) == 2 && all(a -> a isa Number, args) && any(a -> a isa AbstractFloat, args)
+
 # A program run in a fresh module, its `print` and `println` writing to a buffer: its outcome, then
 # what it printed. The buffer's `:module` is the program's, so that its names print as in Main, as
 # `julia FILE` prints them (`S`, not `Main.anonymous.S`, #740). An exception's name stands for it; Julia's own errors that M4 reports as
@@ -24,6 +27,10 @@ function run(t)
     out = IOContext(io, :module => m)
     Core.eval(m, :(println(xs...) = Base.println($out, xs...)))
     Core.eval(m, :(print(xs...) = Base.print($out, xs...)))
+    # `^` as Verne has it: one with a float isn't supported yet (#793), which an ArgumentError stands for.
+    # A literal exponent calls this too (`Base.literal_pow` of a function that isn't Base's `^`), with
+    # Base's value when it isn't negative; the generators write no negative one (#940).
+    Core.eval(m, :(^(xs...) = $unsupported_power(Base.:^, xs) ? throw(ArgumentError("a float power")) : Base.:^(xs...)))
     # Whether the run threw: its result is then the exception's name, a `Symbol`, and a program's own
     # symbol value (#740) is not one.
     threw = false
@@ -36,7 +43,7 @@ function run(t)
         e isa DivideError ? :DivideError : e isa MethodError ? :MethodError :
         e isa UndefVarError ? :UndefVarError : e isa TypeError ? :TypeError :
         e isa StackOverflowError ? :StackOverflowError : e isa InexactError ? :InexactError :
-        e isa BoundsError ? :BoundsError : e isa FieldError ? :FieldError :
+        e isa BoundsError ? :BoundsError : e isa FieldError ? :FieldError : e isa DomainError ? :DomainError :
         e isa ArgumentError ? :Unsupported : e isa ErrorException ? :ErrorException : rethrow()
     end
     printed = take!(io)

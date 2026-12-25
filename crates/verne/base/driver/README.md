@@ -23,10 +23,12 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
   - `feq`, `flt`, `fle`; `itof` (`Float64(a)` of a word) and `ftoi` (`Int64(a)` of float bits); both ignore `b`
   - `iadd`, `isub`, `imul`, `ineg`, `inot`, `iand`, `ior`, `ixor` (`ineg` and `inot` ignore `b`)
   - `idiv`, `irem`, `imod`, `ifld`, `icld`
+  - `ipow`, and `bpow` (`a`'s low bit, a `Bool`, to the power `b`): `^` called with values
+  - `powmsg`: the message of `ipow`'s `DomainError`, its bytes in hex, or `-` when there is a value
   - `ilt`
   - `ishl`, `isshr`, `iushr` (`b` is the count)
-- **Output:** the result as a word in hex (a float's bits), `1` or `0` for `ilt` and the float
-  comparisons, or `DivideError` or `InexactError`.
+- **Output:** the result as a word in hex (a float's bits), `1` or `0` for `ilt`, `bpow` and the float
+  comparisons, or `DivideError`, `DomainError` or `InexactError`.
 - **A line of fewer than three words gives no output line,** so the answers no longer line up with
   the input; `difftest.py` stops when the counts differ.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.
