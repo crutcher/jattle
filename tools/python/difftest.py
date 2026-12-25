@@ -2390,7 +2390,7 @@ def gen_gnorm_program(c):
     top = [bytes([TUPLE_OF + 1]), bytes([TUPLE_OF + 1]), bytes([TUPLE_OF + 1]), leaf + bytes([TUPLE_OF + 2]),
            bytes([VARARG_OF]), bytes([ABSTRACTVECTOR]), leaf + bytes([UNION_OF + 2]), bytes([TYPE_OF]), b""][t]
     codes = [[0, 0, 1, 2, 3, 4, 4, 5, 6, 6][c.draw(9)] for _ in fresh]
-    return int.from_bytes(bytes([len(fresh)] + codes) + body + top, "big")
+    return Program(bytes([len(fresh)] + codes) + body + top)
 
 
 # Inner binders in an open program (#1518): open one with a bound code, the innermost open one, close it.
@@ -2466,7 +2466,7 @@ def gen_subinner_program(c):
         out += b"".join(bytes(subinner_bytes(el)) for el in left) + bytes([TUPLE_OF + m])
         rest = b"".join(bytes(subinner_bytes(el)) for el in right) + bytes([TUPLE_OF + m])
     out += bytes([SEP, nb] + [[0, 0, 0, 1, 3][c.draw(4)] for _ in range(nb)]) + rest
-    return int.from_bytes(bytes(out), "big")
+    return Program(out)
 
 
 # Bound codes for a binder whose upper bound is a union of arms (#1518), and the arms.
@@ -2525,7 +2525,7 @@ def gen_subarm_program(c):
     else:
         rest = bytes(body([REAL, ANY][c.draw(1)]))
     out += bytes([SEP, nb] + codes) + rest
-    return int.from_bytes(bytes(out), "big")
+    return Program(out)
 
 
 # Leaves for specificity, most telling first: the numeric tower, `Any`, then the kinds and the rest.

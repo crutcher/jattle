@@ -309,10 +309,10 @@ function gnorm_vars(codes)
     vars
 end
 
-# A `gnorm` program's top, printed in hex; `error` where Julia throws or it doesn't read; `empty`.
-function gnorm_here(t)
-    bs = bytes_of(t)
-    isempty(bs) && return "error"
+# A `gnorm` program's top, printed in hex; `error` where Julia throws or it doesn't read; `empty`. It
+# takes the program's bytes, as `prog_bytes` reads them (#1657).
+function gnorm_here(bs)
+    (bs === nothing || isempty(bs)) && return "error"
     n = Int(bs[1])
     (1 <= n <= 3 && length(bs) >= 1 + n) || return "error"
     vars = gnorm_vars(bs[2:1+n])
@@ -360,11 +360,11 @@ const GNORM_NEXT = Ref{Any}(nothing)
 
 gnorm_start() = open(`$(Base.julia_cmd()) --startup-file=no $(joinpath(@__DIR__, "gnorm_case.jl"))`, "r+")
 
-function gnorm_of(t)
+function gnorm_of(bs)
     p = GNORM_NEXT[] === nothing ? gnorm_start() : GNORM_NEXT[]
     GNORM_NEXT[] = gnorm_start()
     try
-        println(p, string(t, base = 16))
+        println(p, bytes2hex(bs))
         flush(p)
         answer = readline(p)
         close(p)

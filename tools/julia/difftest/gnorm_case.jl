@@ -5,11 +5,8 @@
 #
 # It reads its case after it has loaded, so that types.jl can start the next case's process early.
 
-bytes_of(t) = iszero(t) ? UInt8[] : UInt8.(reverse(digits(t, base = 256)))
-text_of(t) = String(bytes_of(t))
-
 include(joinpath(@__DIR__, "types.jl"))
 
 # The process started for a case that never came reads nothing, and ends.
 line = readline(stdin)
-isempty(line) || println(gnorm_here(parse(BigInt, line, base = 16)))
+isempty(line) || println(gnorm_here(prog_bytes(line)))
