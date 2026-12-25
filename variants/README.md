@@ -23,6 +23,8 @@ Add a case there first, then its write-up here.
 | [0004](0004-unsound-tuples-of-unions.md) | `<:` is unsound on tuples of unions | #540 |
 | [0005](0005-no-vararg-length-split.md) | `<:` doesn't split a `Vararg` on the left by length | #579 |
 | [0006](0006-kind-cover-over-tuples.md) | `<:` isn't transitive through `Type{T}`'s kind cover over tuples | #598 |
+| [0007](0007-closer-at-first-byte.md) | A file whose first byte is `)` or `]` fails with an `AssertionError`, not a `ParseError` (new in 1.14) | #537 |
+| [0008](0008-bigint-second-sign.md) | `parse(BigInt, …)` accepts a second sign and inner spaces that every other integer type rejects | #189 |
 
 ## Fixes in the fork's Julia
 
