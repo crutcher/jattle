@@ -9,7 +9,8 @@
 --     says so, as invariant positions need.
 --   - `Maps`: each right binder given its choice's value, as `rrun` gives it.
 --   - Mixed parts (#1679): under `InfOk` (each left binder's value between its closed bounds) and `MapsC`
---     (each right binder that took a closed type has it), `sub-mixed-sound` and `eq-mixed-iff`.
+--     (each right binder that took a closed type has it), `sub-mixed-sound` and `eq-mixed-iff`; a right
+--     binder that took a left binder has its value (`rleft-tok`, #1788).
 -- The right run, the spine's inner binders (#1625) and `rename-ok` are in `lemmas/GInner.antt`.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
 from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr, ltb
@@ -622,17 +623,58 @@ lsub-sound st ds g ρ σa ia wf ok dc iok M (BVar i) d e v vv m = elim (dec (sse
 ]
 lsub-sound st ds g ρ σa ia wf ok dc iok M nx d e v vv m = top-mem st ds d v e
 
--- A left node below a right one that reads as a closed type (#1679).
+-- The left binder that a right binder's map entry names (#1788).
+pub left-of-at : (ia : List sse.LInfo) (p : ℕ) (q : sse.LInfo) → sse.left_of ia p ≡ some q
+    → (i : ℕ) × (p ≡ suc i) × (get_elem? ia i ≡ some q)
+left-of-at ia zero q e = absurd (grind (e))
+left-of-at ia (suc i) q e = (i, refl, e)
+
+-- The right binder `k` that took a left binder has that binder's value, which holds its facts (#1788).
+pub rleft-tok : (st : List Node) (ds : List Decl) (σa σb mp : List ℕ) (ia : List sse.LInfo) → InfOk st ds σa ia → MapsE σa σb mp
+    → (k : ℕ) (q : sse.LInfo) → sse.rleft ia mp k ≡ some q → (t : ℕ) × (get_elem? σb k ≡ some t) × TOk st ds t q
+rleft-tok st ds σa σb mp ia iok mm k q e =
+  let F : Option ℕ → Option sse.LInfo = λ o. elim o [ | some p ↦ sse.left_of ia p | none ↦ none ] in
+  elim (dec_opt (get_elem? mp k)) [
+    | inl y ↦
+      let lq : sse.left_of ia y.0 ≡ some q = sym (ap F y.1) ∙ e in
+      let r = left-of-at ia y.0 q lq in
+      let ek : get_elem? mp k ≡ some (suc r.0) = y.1 ∙ ap some r.1 in
+      let tv = inf-at st ds σa ia r.0 q iok r.2 in
+      (tv.0, mm k r.0 ek ∙ tv.1, tv.2)
+    | inr n0 ↦ absurd (grind (sym (ap F n0) ∙ e))
+  ]
+
+-- A left node below a right one where one side is closed or they are different binders (#1679, #1788).
 pub sub-mixed-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σa σb : List ℕ) (ia : List sse.LInfo)
-    (cm : List (Option ℕ)) → WellFormed st → DeclsOk ds → DeclaredIn st ds → InfOk st ds σa ia → MapsC σb cm
-    → (M1 M2 : List ℕ → Value → ℕ → Type 0) (nx ny : gstore-GNode) → sse.sub_mixed st ds ia cm nx ny ≡ true
+    (cm : List (Option ℕ)) (mp : List ℕ) → WellFormed st → DeclsOk ds → DeclaredIn st ds → InfOk st ds σa ia → MapsC σb cm
+    → MapsE σa σb mp → (M1 M2 : List ℕ → Value → ℕ → Type 0) (nx ny : gstore-GNode) → sse.sub_mixed st ds ia cm mp nx ny ≡ true
     → (v : Value) → valid ds v ≡ true → memG_node M1 st ds g ρ σa v nx → memG_node M2 st ds g ρ σb v ny
-sub-mixed-sound st ds g ρ σa σb ia cm wf ok dc iok mc M1 M2 nx (Closed d) e v vv m = lsub-sound st ds g ρ σa ia wf ok dc iok M1 nx d e v vv m
-sub-mixed-sound st ds g ρ σa σb ia cm wf ok dc iok mc M1 M2 (Closed c) (BVar k) e v vv m = elim (dec_opt (sse.rclosed cm (BVar k))) [
+sub-mixed-sound st ds g ρ σa σb ia cm mp wf ok dc iok mc mm M1 M2 nx (Closed d) e v vv m = lsub-sound st ds g ρ σa ia wf ok dc iok M1 nx d e v vv m
+sub-mixed-sound st ds g ρ σa σb ia cm mp wf ok dc iok mc mm M1 M2 (Closed c) (BVar k) e v vv m = elim (dec_opt (sse.rclosed cm (BVar k))) [
   | inl y ↦ (bvar-closed st ds σb cm mc k y.0 y.1 v).0 (is_sub-sound st ds c y.0 wf ok dc (grind (e, y.1)) v vv m)
+  | inr n0 ↦ elim (dec_opt (sse.rleft ia mp k)) [
+      | inl q ↦
+        let es : is_sub st ds c q.0.0 ≡ true = grind (e, n0, q.1) in
+        let tv = rleft-tok st ds σa σb mp ia iok mm k q.0 q.1 in
+        subst (λ o. elim o [ | some t ↦ memA st ds v t ≡ true | none ↦ ⊥ ]) (sym tv.1)
+          (tv.2.1 v vv (is_sub-sound st ds c q.0.0 wf ok dc es v vv m))
+      | inr n1 ↦ absurd (grind (e, n0, n1))
+    ]
+]
+sub-mixed-sound st ds g ρ σa σb ia cm mp wf ok dc iok mc mm M1 M2 (BVar j) (BVar k) e v vv m = elim (dec_opt (sse.rleft ia mp k)) [
+  | inl q ↦ elim (dec_opt (get_elem? ia j)) [
+      | inl p ↦
+        let es : is_sub st ds p.0.1 q.0.0 ≡ true = grind (e, q.1, p.1) in
+        let tj = inf-at st ds σa ia j p.0 iok p.1 in
+        let mj : memA st ds v tj.0 ≡ true = subst (λ o. elim o [ | some t ↦ memA st ds v t ≡ true | none ↦ ⊥ ]) tj.1 m in
+        let tv = rleft-tok st ds σa σb mp ia iok mm k q.0 q.1 in
+        subst (λ o. elim o [ | some t ↦ memA st ds v t ≡ true | none ↦ ⊥ ]) (sym tv.1)
+          (tv.2.1 v vv (is_sub-sound st ds p.0.1 q.0.0 wf ok dc es v vv (tj.2.2 v vv mj)))
+      | inr n1 ↦ absurd (grind (e, q.1, n1))
+    ]
   | inr n0 ↦ absurd (grind (e, n0))
 ]
-sub-mixed-sound st ds g ρ σa σb ia cm wf ok dc iok mc M1 M2 nx ny e v vv m = absurd (grind (e))
+sub-mixed-sound st ds g ρ σa σb ia cm mp wf ok dc iok mc mm M1 M2 nx ny e v vv m = absurd (grind (e))
 
 -- A non-union left node: a union on the right by some member, else `pair-sound`.
 pub right-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σa σb mp : List ℕ) (ia : List sse.LInfo) (cands : List ℕ)
@@ -649,7 +691,7 @@ right-sound st ds g ρ σa σb mp ia cands cm wf ok dc iok mc mm n fa fb x y ih 
   elim (dec P) [
     | inl p ↦ pair-sound st ds g ρ σa σb mp ia cands cm wf ok dc iok mc mm n fa fb ih nx ny p v vv mn
     | inr np ↦
-      sub-mixed-sound st ds g ρ σa σb ia cm wf ok dc iok mc (λ s w k. memG fa st ds g ρ s w k) (λ s w k. memG fb st ds g ρ s w k) nx ny
+      sub-mixed-sound st ds g ρ σa σb ia cm mp wf ok dc iok mc mm (λ s w k. memG fa st ds g ρ s w k) (λ s w k. memG fb st ds g ρ s w k) nx ny
         (grind (e, np)) v vv mn
   ]
 
