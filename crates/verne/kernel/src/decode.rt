@@ -198,14 +198,62 @@ impl K {
         }
     }
 
-    /// Whether an operand is a constant in the code itself: a literal, or a global that is constant.
-    pub fn is_constant_operand(&self, o: Opd) -> bool {
+    /// Whether an operand is a constant in the code itself: a literal, a constant global, or such a one's property.
+    pub fn is_constant_operand(&self, o: Opd, start: u32, nslots: u32) -> bool {
         let i = (o >> 2) as usize;
         match o & 3 {
             CONST => true,
             OTHER => matches!(self.run.code.others[i], Other::Global { part, .. } if part != 0),
+            REG => match self.run.code.ins[start as usize + i - nslots as usize].op {
+                Op::Move(o) => self.is_constant_operand(o, start, nslots),
+                Op::Call { first, n: 3 } => {
+                    let f = self.run.code.opds[first as usize];
+                    let of = self.run.code.opds[first as usize + 1];
+                    let name = self.run.code.opds[first as usize + 2];
+                    let module = match self.constant_value(of) {
+                        Some(v) => v.t == self.known.module,
+                        None => false,
+                    };
+                    let gets = match self.constant_value(f) {
+                        Some(v) => matches!(self.show(v.t).as_str(), "#getproperty" | "#getglobal"),
+                        None => false,
+                    };
+                    module && gets && self.is_constant_operand(of, start, nslots) && self.is_constant_operand(name, start, nslots)
+                }
+                _ => false,
+            },
             _ => false,
         }
+    }
+
+    /// A constant operand's value; for a statement's, what the frame that is running got.
+    fn constant_value(&self, o: Opd) -> Option<Val> {
+        let i = (o >> 2) as usize;
+        match o & 3 {
+            CONST => Some(self.run.code.consts[i]),
+            REG => Some(self.run.regs[self.run.cur.base as usize + i]),
+            OTHER => match self.run.code.others[i] {
+                Other::Global { part, value, .. } if part != 0 => Some(value),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether an operand is one of the method's arguments, which nothing in it assigns.
+    pub fn is_argument(&self, o: Opd, code: &Code) -> bool {
+        let i = o >> 2;
+        if o & 3 != SLOT || i >= code.nargs {
+            return false;
+        }
+        let mut j = code.start as usize;
+        while j < (code.start + code.len) as usize {
+            if self.run.code.ins[j].dst == i {
+                return false;
+            }
+            j += 1;
+        }
+        true
     }
 
     fn lacks(&mut self, what: String) -> Ins {
