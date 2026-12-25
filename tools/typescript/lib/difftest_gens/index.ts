@@ -13,6 +13,7 @@ import type { PyRandom } from "../pyrandom.ts";
 import * as common from "./common.ts";
 import { at, Choices, type Generator } from "./common.ts";
 import * as nat from "./nat.ts";
+import * as unicode from "./unicode.ts";
 
 /** A crate's driver, and its operations: each one's operand generators, and those whose second operand is sometimes the first. */
 export interface Crate {
@@ -23,7 +24,7 @@ export interface Crate {
 }
 
 /** The ported crates, by name. */
-export const MODULES: Record<string, { GENERATORS: Record<string, Generator>; CRATE: Crate }> = { nat };
+export const MODULES: Record<string, { GENERATORS: Record<string, Generator>; CRATE: Crate }> = { nat, unicode };
 
 export const CRATES: Record<string, Crate> = Object.fromEntries(Object.entries(MODULES).map(([name, m]) => [name, m.CRATE]));
 

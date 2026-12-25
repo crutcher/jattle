@@ -15,7 +15,7 @@ const stream = (text: string) => (text ? text.split(" ").map((w) => BigInt(`0x${
 const hex = (s: bigint[]) => s.map((v) => v.toString(16)).join(" ");
 
 // Driver operations that difftest doesn't run (difftest_test.py's NOT_DIFFTESTED, for the ported crates).
-const NOT_DIFFTESTED: Record<string, string[]> = {};
+const NOT_DIFFTESTED: Record<string, string[]> = { unicode: ["runs"] };
 
 describe("tables", () => {
   test("each ported crate's operations are its oracle's and its driver's", () => {
@@ -50,17 +50,18 @@ describe("tables", () => {
 });
 
 describe("draws", () => {
-  test("nat's cases are the ones Python made at seed 1", () => {
-    // The first 100 cases of `difftest_cases.py nat`'s `fuzz 100 1`, before nat.py went.
-    const want = read("tools/typescript/src/difftest_gens_testdata/nat_seed1.txt").trimEnd().split("\n");
-    const spec = CRATES.nat;
-    if (spec === undefined) throw new Error("no nat");
-    const got = fuzz(spec, Object.keys(spec.ops).sort(), 100n, new PyRandom(1n)).map((c) => `${c.line}\t${hex(c.stream)}`);
-    expect(got).toEqual(want);
-    // A stream replays to its case.
-    for (const row of want.slice(0, 20)) {
-      const [line, s] = row.split("\t");
-      expect(made(spec, Object.keys(spec.ops).sort(), new Choices(stream(s ?? ""))).line).toBe(line as string);
+  test("each ported crate's cases are the ones Python made at seed 1", () => {
+    // The first 100 cases of `difftest_cases.py CRATE`'s `fuzz 100 1`, before CRATE.py went.
+    for (const [crate, spec] of Object.entries(CRATES)) {
+      const want = read(`tools/typescript/src/difftest_gens_testdata/${crate}_seed1.txt`).trimEnd().split("\n");
+      const ops = Object.keys(spec.ops).sort();
+      const got = fuzz(spec, ops, 100n, new PyRandom(1n)).map((c) => `${c.line}\t${hex(c.stream)}`);
+      expect(got, crate).toEqual(want);
+      // A stream replays to its case.
+      for (const row of want.slice(0, 20)) {
+        const [line, s] = row.split("\t");
+        expect(made(spec, ops, new Choices(stream(s ?? ""))).line, crate).toBe(line as string);
+      }
     }
   });
 
