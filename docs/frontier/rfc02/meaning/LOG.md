@@ -45,6 +45,8 @@ The verdict on trees or data is written: [TREES-OR-DATA.md](TREES-OR-DATA.md). T
 | `eval/lemmas/Endless.antt`, `lower/lemmas/Endless.antt` | two endless programs that print differently mean different things, for code and for whole files |
 | `eval/lemmas/Counting.antt`, `lower/lemmas/Counting.antt`, `cli/proofs/Counting.antt` | `i = 1; while true; println(i); global i += 1; end` never ends (`up-never-ends`), its tree shows every number in order (`up-shows`), and the binary prints 1 to 512,409,557,603,043,101 and then says that it ran out of fuel (`session-counts`), if the parser gives the expected tree (the driver of `ast` shows that it does) |
 
+**Limits that are still inside the tree** (read): the parser's depth, told as a syntax error; the depth of a type in a signature, which is at least the parser's, so it is never met; tables of types, declarations and handles with 2^32 entries, and printing something nested 2^60 deep, both told as "not supported". So "any limits" in the headline means the fuel and the limit on calls.
+
 ## The root path, in ten lines (read)
 
 1. `verne FILE` is `main.rt`'s loop `perform` over `session::step`. The loop has no contract (`#[unconfined]`); `step`'s is: what a stage has left to do is what it gives now, then what the next has left (`ss.left_of`).
