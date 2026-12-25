@@ -2420,6 +2420,8 @@ CRATES = {
         "ops": {
             "scopes": ["scopeknown", "scopetle"],
             "run": ["lowerrun"],
+            # The same programs run by the machine (#921): the other evaluator, which agrees.
+            "mrun": ["lowerrun"],
             "types": ["typerun"],
         },
     },

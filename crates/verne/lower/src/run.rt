@@ -1,11 +1,12 @@
 //! A program run through lowering (#335, layer 3; `specs/Run.antt`): each top-level statement in turn
 //! desugared, resolved with the globals that exist, lowered, numbered, and run by `eval_ir` in the
 //! process the statements before it left, with the method bodies the statements so far defined (#656).
+//! Either evaluator runs it (`Root`, #921): the recursion, or the machine; the `_by` functions choose.
 
 use ast::{fold, spine, Expr, Span};
 use base::values::{Outcome, Value};
 use core::marker::Model;
-use eval::eval_ir::{eval_ir, eval_ir_in, Run};
+use eval::eval_ir::{eval_ir_by, eval_ir_in_by, Root, Run};
 use eval::process::{start, BindingKind, Event, Global, Log, Process};
 use ir::CodeInfo;
 use syntax::parser::same_head;
@@ -94,20 +95,21 @@ fn bodies_code(defs: Vec<crate::linearize::Def>) -> Vec<CodeInfo>
 }
 
 /// A statement's code run with the program's bodies (`rn.run_code`, #656): with none, by `eval_ir`;
-/// else by `eval_ir_in`. The process after holds them.
-fn run_code(fuel: u64, ci: &CodeInfo, bs: Option<Vec<CodeInfo>>, p: Process) -> (Run, Process)
+/// else by `eval_ir_in`. The process after holds them. `root` says which evaluator runs it (#921); they
+/// agree, so the contract is the same.
+fn run_code(root: Root, fuel: u64, ci: &CodeInfo, bs: Option<Vec<CodeInfo>>, p: Process) -> (Run, Process)
     ensures { result ≡ rn.run_code fuel ci.now bs p }
 {
     match bs {
         None => {
-            let (r, mut q) = eval_ir(fuel, ci, p);
+            let (r, mut q) = eval_ir_by(root, fuel, ci, p);
             q.bodies = None;
             (r, q)
         }
         Some(b) => {
             let mut p1 = p;
             p1.bodies = Some(b);
-            eval_ir_in(fuel, ci, p1)
+            eval_ir_in_by(root, fuel, ci, p1)
         }
     }
 }
@@ -158,8 +160,8 @@ impl Model for Step {
     ghost Stop = { rn.stop };
 }
 
-/// One statement run in process `p` with `fuel` steps (`rn.run_one`).
-pub fn run_one(fuel: u64, e: Expr, p: Process) -> Step
+/// One statement run in process `p` with `fuel` steps (`rn.run_one`), by evaluator `root`.
+pub fn run_one(root: Root, fuel: u64, e: Expr, p: Process) -> Step
     ensures { result ≡ rn.run_one fuel e p }
 {
     let known = names(&p.globals);
@@ -177,7 +179,7 @@ pub fn run_one(fuel: u64, e: Expr, p: Process) -> Step
     let mut old: Option<Vec<CodeInfo>> = None;
     core::mem::swap(&mut old, &mut p1.bodies);
     let bs = next_bodies(old, defines, fresh);
-    let (r, after) = run_code(fuel, &ci, bs, p1);
+    let (r, after) = run_code(root, fuel, &ci, bs, p1);
     match r {
         Run::OutOfFuel => Step::Stop(Ended::RanOut, after),
         Run::Finished(Outcome::Thrown(y)) => {
@@ -201,7 +203,7 @@ fn top_head(h: &Expr) -> bool
 
 /// The statements, given the latest first, run in turn from process `p` with `fuel` steps each, a
 /// `toplevel`'s arguments each as a statement (`rn.run_stmts` of `rn.flat`, from `nothing`).
-pub fn run_stmts(fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, Process)
+pub fn run_stmts(root: Root, fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, Process)
     ensures { result ≡ rn.run_stmts fuel nothing (rn.flat (reverse rev)) p }
 {
     let mut rest = rev;
@@ -218,7 +220,7 @@ pub fn run_stmts(fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, Process)
                 let Some(c) = k.pop() else {
                     return (Ended::Ran(Outcome::Ok(last)), now)
                 };
-                match run_one(fuel, c, now) {
+                match run_one(root, fuel, c, now) {
                     Step::GoOn(w, q) => {
                         last = w;
                         now = q;
@@ -227,7 +229,7 @@ pub fn run_stmts(fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, Process)
                 }
             }
         } else {
-            match run_one(fuel, fold(h, kids), now) {
+            match run_one(root, fuel, fold(h, kids), now) {
                 Step::GoOn(w, q) => {
                     last = w;
                     now = q;
@@ -241,7 +243,7 @@ pub fn run_stmts(fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, Process)
 
 /// The top-level children, the latest first, run in turn from process `p` (`rn.run_at` from child
 /// 1): the ending, the process, and the number of the child whose statement stopped the run, or 0.
-pub fn run_top(fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, Process, u64)
+pub fn run_top(root: Root, fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, Process, u64)
     ensures { result ≡ rn.run_at fuel nothing 1 (reverse rev) p }
 {
     let mut rest = rev;
@@ -258,7 +260,7 @@ pub fn run_top(fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, Process, u64)
             let Some(c) = kk.pop() else {
                 return (Ended::Ran(Outcome::Ok(last)), now, 0)
             };
-            match run_one(fuel, c, now) {
+            match run_one(root, fuel, c, now) {
                 Step::GoOn(w, q) => {
                     last = w;
                     now = q;
@@ -285,14 +287,28 @@ fn one_expr(e: Expr) -> Vec<Expr>
 pub fn run_program_at(fuel: u64, top: Expr) -> (Ended, Process, u64)
     ensures { result ≡ rn.run_program_at fuel top }
 {
+    run_program_at_by(Root::Recursion, fuel, top)
+}
+
+/// `run_program_at`, by evaluator `root` (#921): the same contract, as the two agree.
+pub fn run_program_at_by(root: Root, fuel: u64, top: Expr) -> (Ended, Process, u64)
+    ensures { result ≡ rn.run_program_at fuel top }
+{
     let (_, rev) = spine(top);
-    run_top(fuel, rev, start())
+    run_top(root, fuel, rev, start())
 }
 
 /// A program's top-level expression run from a new process (`rn.run_program`).
 pub fn run_program(fuel: u64, top: Expr) -> (Ended, Process)
     ensures { result ≡ rn.run_program fuel top }
 {
+    run_program_by(Root::Recursion, fuel, top)
+}
+
+/// `run_program`, by evaluator `root` (#921): the same contract, as the two agree.
+pub fn run_program_by(root: Root, fuel: u64, top: Expr) -> (Ended, Process)
+    ensures { result ≡ rn.run_program fuel top }
+{
     let (_, rev) = spine(top);
-    run_stmts(fuel, rev, start())
+    run_stmts(root, fuel, rev, start())
 }

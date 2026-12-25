@@ -995,6 +995,63 @@ fn run_defs(src: &[u8]) -> Option<(Run, Vec<u8>)> {
     }
 }
 
+/// A program run through lowering by evaluator `root` (#921): how it ended (none for a lowering error),
+/// its whole trace, and the child that stopped it (none if it doesn't parse).
+fn run_by(root: eval::eval_ir::Root, src: &[u8]) -> Option<(Option<Run>, Vec<Event>, u64)> {
+    if src.len() >= 0x1000000000000000 {
+        return None;
+    }
+    match parse_top(src) {
+        Some(top) => {
+            let (ended, p, k) = crate::run::run_program_at_by(root, 1000000, top);
+            let how = match ended {
+                crate::run::Ended::Ran(o) => Some(Run::Finished(o)),
+                crate::run::Ended::RanOut => Some(Run::OutOfFuel),
+                crate::run::Ended::LoweringError(_) => None,
+            };
+            Some((how, p.trace, k))
+        }
+        None => None,
+    }
+}
+
+/// Both evaluators (#921), on programs with calls: the same ending, the same trace (every write and
+/// warning, the uncaught exception last) and the same statement stopping the run. Recursion, mutual
+/// recursion, a throw deep in calls, printing from bodies, a method that doesn't end (out of fuel inside
+/// calls), a call that recurses until `StackOverflowError`, no method, a redefinition, and an assignment
+/// of a call's value to a global.
+#[test]
+#[partial]
+fn both_roots_agree() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut progs: Vec<&[u8]> = Vec::new();
+        progs.push(b"fact(n::Int) = n <= 1 ? 1 : n * fact(n - 1)\nfact(10)\n");
+        progs.push(b"fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2)\nfib(15)\n");
+        progs.push(b"ev(n) = n == 0 ? true : od(n - 1)\nod(n) = n == 0 ? false : ev(n - 1)\nev(30)\n");
+        progs.push(b"function p(x)\n  println(x)\n  x < 3 ? p(x + 1) : x\nend\np(0)\n");
+        progs.push(b"t(x) = x == 0 ? div(1, 0) : t(x - 1)\nt(5)\nprintln(1)\n");
+        progs.push(b"function spin(x)\n  while true\n  end\nend\nspin(1)\n");
+        progs.push(b"deep(x) = x == 0 ? down(1) : deep(x - 1)\ndown(x) = down(x + 1)\nprintln(0)\ndeep(3)\n");
+        progs.push(b"q(x::Int) = x\nq(1.5)\n");
+        progs.push(b"m(x) = 1\nm(0)\nm(x) = 2\nm(0)\n");
+        progs.push(b"g(x) = 2x\ny = g(21)\ny + 1\n");
+        progs.push(b"function h(x)\n  if x > 0\n    return h(x - 1) + 1\n  end\n  0\nend\nh(50)\n");
+        for src in progs {
+            // The recursion needs a deep stack for a call that recurses to the call depth (200,000), as the
+            // binary gives it (1 GiB, reserved, not used until needed); the machine runs on the test's own.
+            let owned = src.to_vec();
+            let (r, _) = std::thread::join_with_stack(1 << 30, move || run_by(eval::eval_ir::Root::Recursion, &owned), || ());
+            let m = run_by(eval::eval_ir::Root::Machine, src);
+            // The program with each, so that a failure names it.
+            expect_that_pure!(log, (src.to_vec(), m), eq((src.to_vec(), r)));
+        }
+        Ok(())
+    }).finish()
+}
+
 /// Definitions run (#656): a method called, a short form, recursion, `return`, a function's own
 /// locals, a definition after a call in an older world, a redefinition, and no method.
 #[test]
