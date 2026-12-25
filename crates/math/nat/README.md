@@ -118,7 +118,7 @@ one: `bun tools/typescript/src/lemmas.ts`.
   are listed, with why, in `tests/mutants/nat.txt`.
 - **Against a reference:** the differential test's driver, [`tests/drivers/nat`](../../../tests/drivers/nat),
   compares each operation with a reference implementation on naturals biased to limb edges.
-- **Laws:** `crates/math/nat/laws` states them as `check` properties: subtraction undoes addition,
+- **Laws:** `nat_testing::laws` states them as `check` properties, and `crates/math/nat/laws` tests them: subtraction undoes addition,
   multiplication distributes, division and remainder rebuild the number, roots, gcds, digits,
   rounding and the rest.
 

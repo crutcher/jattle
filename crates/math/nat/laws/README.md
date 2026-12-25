@@ -1,10 +1,12 @@
 # laws: the laws of nat's `Nat`, as property tests
 
-This package states the laws of [`nat`](../README.md)'s operations as [`check`](../../../rattle/check/README.md)
-properties, written with [`expect`](../../../rattle/expect/README.md)'s `note!` and `verify_that_why!`. Each
-law is a public struct, so its test here and [`nat_fuzz`](../fuzz/README.md), which runs the same laws
-for longer, share it. The crate is apart from `nat`, so that `nat` needs no test library. Its numbers come from [`nat_testing`](../testing/src/lib.rt), which is built on `nat`, so
-as a test dependency of `nat` it would be a build cycle ([PITFALLS](../../../../docs/PITFALLS.md)).
+This package checks the laws of [`nat`](../README.md)'s operations, which [`nat_testing`](../testing/README.md)'s
+`laws` module states as [`check`](../../../rattle/check/README.md) properties, written with
+[`expect`](../../../rattle/expect/README.md)'s `note!` and `verify_that_why!`, one public struct a law. They live
+in `nat_testing`, the testing subcrate ([docs/CRATES.md](../../../../docs/CRATES.md#a-testing-subcrate)), so that this
+test and [`nat_fuzz`](../fuzz/README.md), which runs the same laws for longer, share them. The package is apart
+from `nat`, since `nat_testing` is built on `nat`, so as a test dependency of `nat` it would be a build cycle
+([PITFALLS](../../../../docs/PITFALLS.md)).
 `nat` has no tests of its own beside these.
 
 ## What it checks
@@ -41,8 +43,8 @@ failed with both sides.
 
 ## How it is checked
 
-- **Tests only.** The crate has no specs of its own. The properties are proved to end and never to panic, and
-  what they say about `nat` is tested.
+- **Tests only.** The crate has no specs of its own. The properties, in `nat_testing`, are proved there to end
+  and never to panic, and what they say about `nat` is tested here.
 - **Mutation testing:** `tools/python/mutants.py nat` runs every test under `crates/math/nat`, these laws
   included, against each mutant of `nat`.
 - **Against a reference:** the differential test's driver ([`tests/drivers/nat`](../../../../tests/drivers/nat))

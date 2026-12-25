@@ -1,6 +1,6 @@
 # nat_fuzz: Nat's laws, fuzzed
 
-`nat_fuzz` runs the laws of [`nat`](../README.md)'s operations, the properties of [`laws`](../laws/README.md),
+`nat_fuzz` runs the laws of [`nat`](../README.md)'s operations, the properties of [`nat_testing`](../testing/README.md)'s `laws`,
 for as long as it is given, with [`fuzz`](../../../rattle/fuzz/README.md). `bazel test` runs the same
 properties on 500 cases each.
 
@@ -24,4 +24,4 @@ bazel-bin/crates/math/nat/fuzz/nat_fuzz Divides Gcds --seconds 60 --seed 7
 - **Proved never to panic,** and memory safe.
 - **What a run does** is `fuzz`'s, with its own proofs and tests. `main` is one macro call.
 - **That a bug in a law is found,** shrunk, saved and replayed is tested in [`tests`](tests/README.md).
-- **The laws** are tested by `laws`, which also checks that a false law is found.
+- **The laws** are tested by [`laws`](../laws/README.md), which also checks that a false law is found.
