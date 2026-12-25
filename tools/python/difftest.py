@@ -2159,6 +2159,12 @@ def gen_report_text(c):
 UNION_OF, TUPLE_OF, VARARG_OF, TYPE_OF, EGAL_OF = 16, 32, 48, 64, 65
 
 
+class Program(bytes):
+    """A program's bytes as an operand, written two hex digits to a byte (`line`), so that a leading zero
+    byte stays (#1657): the `types` driver and oracle read it with `hex_bytes`, where a number's hex would
+    drop it."""
+
+
 def gen_type_program(c, ranges=False):
     """A program of type constructions for the `types` driver (#561): leaves (builtins, `Any`,
     `Union{}`, the kinds; with `ranges`, also `UnitRange{Int64}`, `Base`'s, which a union orders first,
@@ -2182,7 +2188,7 @@ def gen_type_program(c, ranges=False):
     # End on a construction or two, so that the result is mostly a union or a tuple.
     for _ in range(1 + c.draw(1)):
         out.append([UNION_OF + 2, UNION_OF + 3, TUPLE_OF + 2, VARARG_OF + 1][c.draw(3)])
-    return int.from_bytes(bytes(out), "big")
+    return Program(out)
 
 
 UNITRANGE, BINDER, ABSTRACTVECTOR, SEP = 66, 80, 96, 255
@@ -2210,7 +2216,7 @@ def gen_subenv_program(c):
         x = left[c.draw(len(left) - 1)]
         out += bytes([x, SEP])
         out += bytes([binder()] if c.draw(1) else [binder(), ABSTRACTVECTOR])
-        return int.from_bytes(bytes(out), "big")
+        return Program(out)
     m = 1 + c.draw(2)
     xs = [left[c.draw(5) if c.draw(3) else c.draw(len(left) - 1)] for _ in range(m)]
     # Now and then a left element is `Type{x}`, for a body's `Type{binder}` (#1240).
@@ -2255,7 +2261,7 @@ def gen_subenv_program(c):
     else:
         body.append(TUPLE_OF + om)
     out += body
-    return int.from_bytes(bytes(out), "big")
+    return Program(out)
 
 
 # Leaves for `subopen`, and the supertypes a right side may widen each to.
@@ -2323,7 +2329,7 @@ def gen_subopen_program(c):
         out += b"".join(bytes(subopen_bytes(el)) for el in left) + bytes([TUPLE_OF + m])
     out += bytes([SEP, nb] + [[0, 0, 0, 0, 1, 3][c.draw(5)] for _ in range(nb)])
     out += b"".join(bytes(subopen_bytes(el)) for el in right) + bytes([TUPLE_OF + len(right)])
-    return int.from_bytes(bytes(out), "big")
+    return Program(out)
 
 
 # `gnorm`'s `where Tk` step (111 + k), and its leaves: concrete, abstract, `Any`, now and then `Union{}`.
@@ -2384,7 +2390,7 @@ def gen_gnorm_program(c):
     top = [bytes([TUPLE_OF + 1]), bytes([TUPLE_OF + 1]), bytes([TUPLE_OF + 1]), leaf + bytes([TUPLE_OF + 2]),
            bytes([VARARG_OF]), bytes([ABSTRACTVECTOR]), leaf + bytes([UNION_OF + 2]), bytes([TYPE_OF]), b""][t]
     codes = [[0, 0, 1, 2, 3, 4, 4, 5, 6, 6][c.draw(9)] for _ in fresh]
-    return int.from_bytes(bytes([len(fresh)] + codes) + body + top, "big")
+    return Program(bytes([len(fresh)] + codes) + body + top)
 
 
 # Inner binders in an open program (#1518): open one with a bound code, the innermost open one, close it.
@@ -2460,7 +2466,7 @@ def gen_subinner_program(c):
         out += b"".join(bytes(subinner_bytes(el)) for el in left) + bytes([TUPLE_OF + m])
         rest = b"".join(bytes(subinner_bytes(el)) for el in right) + bytes([TUPLE_OF + m])
     out += bytes([SEP, nb] + [[0, 0, 0, 1, 3][c.draw(4)] for _ in range(nb)]) + rest
-    return int.from_bytes(bytes(out), "big")
+    return Program(out)
 
 
 # Bound codes for a binder whose upper bound is a union of arms (#1518), and the arms.
@@ -2519,7 +2525,7 @@ def gen_subarm_program(c):
     else:
         rest = bytes(body([REAL, ANY][c.draw(1)]))
     out += bytes([SEP, nb] + codes) + rest
-    return int.from_bytes(bytes(out), "big")
+    return Program(out)
 
 
 # Leaves for specificity, most telling first: the numeric tower, `Any`, then the kinds and the rest.
@@ -2596,13 +2602,13 @@ def ms_emit(t, out):
 
 def gen_ms_program(c):
     """Two types for `ms` (#638), the second most often a mutation of the first, so that both are
-    often ordered: `Any` first (a program can't start with byte 0, `Int64`), then the two."""
+    often ordered: `Any` first, then the two."""
     a = ms_tree(c, 3, egal=True)
     b = ms_mutate(c, a) if c.draw(2) > 0 else ms_tree(c, 3, egal=True)
     out = bytearray([ANY])
     ms_emit(a, out)
     ms_emit(b, out)
-    return int.from_bytes(bytes(out), "big")
+    return Program(out)
 
 
 # Concrete argument types for a call: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`. What each leaf
@@ -2700,16 +2706,16 @@ def gen_dispatch_program(c):
     for e in elems:
         out += bytes(e)
     out.append(32 + len(elems))
-    return int.from_bytes(bytes(out), "big")
+    return Program(out)
 
 
 def gen_value_program(c):
     """A value for `typeof` (#652): leaves (`1`, `1.0`, `true`, `nothing`, `1:3`, five types) and tuples of up
-    to 4, nested; a non-zero first byte (`1.0`), as a program can't start with byte 0."""
-    out = bytearray([1])
+    to 4, nested, starting with a leaf (byte 0, `1`, among them: a `Program` keeps it, #1657)."""
+    out = bytearray([c.draw(9)])
     for _ in range(c.draw(10)):
         out.append(c.draw(9) if c.draw(2) > 0 else 32 + c.draw(4))
-    return int.from_bytes(bytes(out), "big")
+    return Program(out)
 
 
 def gen_path_text(c):
@@ -3026,7 +3032,7 @@ def make_case(spec, ops, c):
 
 
 def line(op, args):
-    return " ".join([op] + [format(a, "x") for a in args])
+    return " ".join([op] + [a.hex() if isinstance(a, bytes) else format(a, "x") for a in args])
 
 
 def show_stream(stream):

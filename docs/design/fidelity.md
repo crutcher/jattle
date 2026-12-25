@@ -83,8 +83,8 @@ Every observable is in one class, and the class says how it is compared.
 
 | Class | Meaning | Examples |
 |---|---|---|
-| **Exact** | Byte for byte, for the pinned version | Integer arithmetic; `show` of values; `hash` of numbers, strings, symbols and tuples of them (so `Dict` order with such keys); seeded `Xoshiro`; closure names; element types (RFC 06) |
-| **Profile** | Exact, given the profile's binary, machine and command line | Math functions; `x^n`; `muladd`; `sum`, `prod`, `mapreduce` over floats; type hashes (the rule below) |
+| **Exact** | Byte for byte, for the pinned version | Integer arithmetic; `show` of values; `hash` of numbers, strings, symbols and tuples of them (so `Dict` order with such keys); type hashes of the names `jl_init_types` makes (the rule below); seeded `Xoshiro`; closure names; element types (RFC 06) |
+| **Profile** | Exact, given the profile's binary, machine and command line | Math functions; `x^n`; `muladd`; `sum`, `prod`, `mapreduce` over floats; type hashes of the system image's modules' types (the rule below) |
 | **Relation** | Equal up to a named normalisation | World numbers (#956); `gensym` numbers; addresses; file paths; user stack frames |
 | **Any** | Julia may print many things. Verne prints one of them, and nothing is compared | Unseeded `rand`; `objectid` of mutables; `Dict` order with mutable keys, or with types declared in a module made at run time; the NaN payload of an `fma` of several NaNs |
 | **Refused** | SPEC's "not supported" | `versioninfo`, `@time`, pointers, `Sys.CPU_THREADS` |
@@ -249,7 +249,7 @@ module's build id.
 
 | Where the type is declared | Class |
 |---|---|
-| A type name `jl_init_types` makes (`Int64`, `Bool`, `String`, `Symbol`, …): build id 0 | **Profile**, the same in every 1.14 build |
+| A type name `jl_init_types` makes (`Int64`, `Bool`, `String`, `Symbol`, …): build id 0 | **Exact** within 1.14: the same in every 1.14 build (#1652) |
 | A module of the reference's system image (80 of them declare a type) | **Profile**: the ids are a table of the profile |
 | A module made at run time | **Any**: its id is a parameter |
 

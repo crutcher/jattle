@@ -12,7 +12,7 @@ bazel build //crates/verne/types/driver:types_driver_unproved
 printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_unproved
 ```
 
-- **Input:** `normal p`, `idem p`, `sub p`, `ms p`, `dispatch p`, `typeof p`, `flags p`, `thash p`, `layout p`, `subenv p`, `subopen p` or `gnorm p`, a program as its bytes in hex. Each byte is:
+- **Input:** `normal p`, `idem p`, `sub p`, `ms p`, `dispatch p`, `typeof p`, `flags p`, `thash p`, `layout p`, `subenv p`, `subopen p` or `gnorm p`, a program as its bytes in hex, two digits to a byte (`driver::hex_bytes`, #1657): a leading `00` is a byte of the program (`Int64`), an odd number of digits reads as if led by `0`, and a program that isn't hex is answered `error`. Each byte is:
   - a leaf, 0 to 15: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`, `Real`, `Integer`, `Signed`,
     `Any`, `Union{}`, `Number`, `DataType`, `Union`, `UnionAll`, `Core.TypeEq`, `Core.TypeofBottom`;
   - 66: `UnitRange{Int64}`;

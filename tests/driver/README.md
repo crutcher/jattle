@@ -28,6 +28,7 @@ aren't, and it is thin: each part calls something proved elsewhere.
 | `hex_nat(text)` | the number in hex, digits in either case; panics if `text` isn't one |
 | `hex_word(text)`, `low_word(n)` | the lowest 64 bits of the number in hex, or of a `Nat` |
 | `hex_text(hex)` | the bytes of a number in hex, the most significant first: how difftest writes a text, `0` for the empty one |
+| `hex_bytes(hex)` | the bytes hex spells, two digits to a byte, every one kept (`00ff` is two); an odd count reads as if led by `0`; `None` if it isn't hex, so a driver can report it (#1657). The `types` driver reads its programs so |
 | `put_nat(out, n)`, `put_word(out, w)` | appends lowercase hex with no leading zeros, and `0` for zero |
 | `put_hex_bytes(out, bytes)` | appends each byte as two lowercase hex digits |
 | `put_number(out, n)` | appends `n` in decimal |
@@ -42,12 +43,13 @@ drivers that evaluate depend on `eval` (#1098).
   reads back as it. Nothing panics but `hex_nat`, `hex_word` and `hex_text`, and those only on a text
   that isn't a number in hex (`panics_only_if`). `read_all` and `write_all` are `#[partial]`, since they do
   IO; the rest is total.
-- **Not proved:** what `read_all` gives, and what `put_hex_bytes` writes. The drivers themselves are unproved.
+- **Not proved:** what `read_all` gives, what `put_hex_bytes` writes, and what `hex_bytes` reads (it never panics). The drivers themselves are unproved.
 - **Tests** (`src/tests.rt`, #1189, #130): `lines`, `words` and the hex functions on examples, and the round
   trips as properties, 500 cases each: a number through `put_nat` and `hex_nat`, from capitals too; a word
   through `put_word` and `hex_word`, and in decimal through `put_number`; a number's bytes through `hex_text`
   and `put_hex_bytes`; and a text in Python's form (no leading `0` digit, so maybe an odd number) through
-  `hex_text`.
+  `hex_text`; any bytes, leading zeros too, through `put_hex_bytes` and `hex_bytes`, and `hex_bytes`
+  agreeing with `hex_text` on a text in Python's form.
 - **Through the drivers:** every differential test (`tools/python/difftest.py CRATE`) sends its operands
   through `hex_nat`, `hex_word` or `hex_text`, and compares the answers with Julia's. A bug here shows as
   a difference in every crate at once.
@@ -57,4 +59,4 @@ drivers that evaluate depend on `eval` (#1098).
 - **A malformed operand panics,** which `difftest.py` reports as the driver's exit status.
 - **`hex_word` drops all but the lowest 64 bits,** with no error.
 - **`hex_text` can't give a text that starts with a zero byte,** since the text is a number: `00ff` and
-  `ff` are the same one.
+  `ff` are the same one. Read such a program with `hex_bytes`, and have difftest write it as a `Program` (#1657).

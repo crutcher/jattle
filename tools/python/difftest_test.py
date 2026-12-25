@@ -46,6 +46,17 @@ class ChoicesTest(unittest.TestCase):
         self.assertEqual(nat_from([])[0], 0)
 
 
+class LineTest(unittest.TestCase):
+    def test_a_program_keeps_its_leading_zeros(self):
+        # #1657: a program is written byte by byte, so a leading `Int64` (byte 0) reaches the driver.
+        self.assertEqual(difftest.line("thash", [difftest.Program(b"\x00\x03")]), "thash 0003")
+        self.assertEqual(difftest.line("add", [0x1f, 2]), "add 1f 2")
+
+    def test_value_programs_may_start_with_byte_zero(self):
+        rng = random.Random(1)
+        firsts = {difftest.gen_value_program(Choices(rng=rng))[0] for _ in range(200)}
+        self.assertIn(0, firsts)
+
 class ShrinkTest(unittest.TestCase):
     def shrink_nat(self, bad, seed=1):
         """The shrunk number, from the first generated one for which `bad` holds."""

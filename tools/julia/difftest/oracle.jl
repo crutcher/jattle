@@ -13,6 +13,8 @@ text_of(t) = String(bytes_of(t))
 
 include(ARGS[1])
 
+const RAW = isdefined(Main, :RAW_OPERANDS) && RAW_OPERANDS
+
 show_result(x::Bool) = x ? "1" : "0"
 show_result(x::Integer) = string(x, base = 16)
 show_result(x::Symbol) = string(x)
@@ -33,7 +35,8 @@ for line in eachline(stdin)
         println("unknown")
         continue
     end
-    args = [parse(BigInt, w, base = 16) for w in words[2:end]]
+    # A table that sets `RAW_OPERANDS` reads its operands' hex itself (types.jl, #1657).
+    args = RAW ? String.(words[2:end]) : [parse(BigInt, w, base = 16) for w in words[2:end]]
     println(show_result(f(args...)))
     flush(stdout)
 end
