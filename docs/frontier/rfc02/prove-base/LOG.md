@@ -29,7 +29,7 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 
 ## Where it stands
 
-11:38 UTC. The kernel and the image are done and agree with rc1. The ten claims are written (`antt/src/Statements.antt`). A fresh reader is reviewing them, and the first provers are at work.
+11:47 UTC. Kernel, image and claims are done; the claims are reviewed (`review/REVIEW.md`): none is false. `ispow2` (Sonnet, 2 min, 128 lines) and `invmod` (Sonnet, 3 min, 156 lines) are proved and rechecked. `gcd`, `ndigits` and `mod` (all Opus) are at work with the first kit. The second kit is ready: `Local`, `Forget`, `Logic`, `look.sh`, `export/trace.jl`.
 
 ## Decisions, with reasons
 
@@ -44,7 +44,13 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 - **Statements were frozen before any proof** (commit `d5b7b97f`); a change after the review is logged here.
 - **Provers work in copies** (`antt/new.sh`), one fresh agent for each function, all with one brief (`BRIEF.md`).
 
+- **After the first five, two repairs to the kernel** that the review asks for: `trunc_int` and `fptosi` to a type without a width must fail (no run reaches this). Not before, so that the first five all have the same kernel.
+- **`lcm`'s claim is a formula,** a·b/gcd. Beside the proof there will be a theorem that this is the least common multiple.
+
 ## What is proved or measured, and where
+
+- *Proved:* `Ispow2.antt`, `Invmod.antt`. *Proved, by the lead:* `Local.antt` (a run never looks below its own frames), `Forget.antt` (wiping values out can't change how a run ends), `Logic.antt` (rules for calls and loops).
+- *Ran, by the reviewer:* each claim, transcribed over `BigInt`, against rc1 on edge values and 100,000 or more random inputs: no difference.
 
 - *Ran:* 12,989 answers of primitives (`Int64`, `UInt64`, `Int128`, `Int8`, `Float64`, on edge values) and 378 whole runs of the ten functions, computed by the checker and equal to rc1's: `export/run.sh`, then `antt/edges.sh`, 10 s. For runs that throw, only the exception's type is compared. The 17 primitives on types, structs and memory have no edge test of their own; only the runs use them.
 
