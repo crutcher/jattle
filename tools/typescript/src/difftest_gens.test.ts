@@ -23,7 +23,7 @@ describe("tables", () => {
       const skip = new Set(NOT_DIFFTESTED[crate] ?? []);
       const julia = new Set([...read(`tools/julia/difftest/${crate}.jl`).matchAll(/^\s*"(\w+)" =>/gm)].map((m) => m[1] as string).filter((o) => !skip.has(o)));
       const driverSrc = read(`${(spec.driver.split(":")[0] ?? "").replace(/^\/+/, "")}/src/main.rt`);
-      const driver = new Set([...driverSrc.matchAll(/op == b"(\w+)"/g)].map((m) => m[1] as string).filter((o) => !skip.has(o)));
+      const driver = new Set([...driverSrc.matchAll(/op(?: == |, )b"(\w+)"/g)].map((m) => m[1] as string).filter((o) => !skip.has(o)));
       const ops = Object.keys(spec.ops).sort();
       expect(ops, `${crate}: its module and ${crate}.jl`).toEqual([...julia].sort());
       expect(ops, `${crate}: its module and the driver`).toEqual([...driver].sort());
