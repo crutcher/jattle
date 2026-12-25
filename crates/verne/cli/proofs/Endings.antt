@@ -1,0 +1,130 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Endings ⦃this_target : ThisTarget⦄ where
+
+-- **How `verne FILE` ends, told honestly** (RFC 01), as a type: Julia's own ends, the edge of our definition of Julia, and what Verne had too little
+-- of are three different things, so no ending can stand for another. What the binary writes today confuses them (`told-apart`, and `calls-as-thrown` in `Means.antt`).
+--
+-- - `how`: a source's end, under any limits.
+-- - `how-honest`: it names a limit exactly where one stopped the run, and then what was written is a beginning of the file's tree.
+-- - `how-grows`: larger limits change no answer (RFC 12's "monotone").
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, Exception, ok, thrown
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes
+from Rattle.facts.specs.Lemmas.State use Step as SStep, done, stop as halt
+from Rattle.syntax.types use stream-Diagnostic as Diagnostic
+from Rattle.eval.specs.Process use Process, start
+from Rattle.eval.specs.EvalIr use catchable
+from Rattle.eval.specs.Meaning use hushed_process
+from Rattle.eval.specs.Lemmas.Fair use Limit, steps, calls
+from Rattle.eval.specs.Lemmas.Looks use Ends, So_far
+from Rattle.eval.specs.Lemmas.Phase use Halt, self, limited, Means, as_run, Phase
+from Rattle.eval.specs.Lemmas.Code use threw, not_supported, gave_up
+from Rattle.lower.specs.Lemmas.File use Own, in_code, rejected, file
+use Rattle.ast.specs as a
+use Rattle.lower.specs.Scopes as sc
+from Rattle.cli.specs use Prepared, prepared, validated
+from Rattle.cli.crate.proofs.Means use own_overflow
+
+-- ---- The type
+
+-- How Julia itself ends a file: normally, or by an error that it raises before the program runs, or by an exception that no handler took.
+pub data Julias : Type 0 where
+  finished : Julias
+  parse_error : Julias
+  lowering_error : sc.Error → Julias
+  uncaught : (y : Exception) → catchable y ≡ true → Julias
+
+-- What Verne had too little of: moves or waiting callers, levels of nesting in the source, or bytes for it. No program sees one (eval's
+-- `Limits.antt`), and more of it turns this end into another.
+pub data Resource : Type 0 where
+  running : Limit → Resource
+  nesting : Resource
+  source : Resource
+
+pub data End : Type 0 where
+  julia : Julias → End
+  -- Our definition of Julia doesn't say, or a type question that it asks has no answer yet. (Nothing asks one today that can give up.)
+  no_meaning : End
+  undecided : End
+  too_little : Resource → End
+  -- The host's: an effect couldn't be performed. `session` performs none, so only the binary's own loop can say this.
+  not_written : End
+
+-- ---- A source's end
+
+-- Whether the first error of a parse is the parser's own limit, which today is told as a syntax error.
+abbrev pub too_deep : List Diagnostic → Bool
+too_deep [] = false
+too_deep (d ∷ ds) = cond (Diagnostic.warning d) (too_deep ds) (same_bytes (Diagnostic.message d) (bytes "expression is nested too deeply for the parser"))
+
+abbrev pub broken_end : List ℕ → End
+broken_end src = cond (too_deep (validated src).1) (too_little nesting) (julia parse_error)
+
+-- By how the file's phase ended; a source with a syntax error ends with it, after the statements before it.
+abbrev pub end_by : List ℕ → SStep (Halt (Own × ℕ) (Limit × ℕ)) Value → End
+end_by src (done v) = cond (Prepared.broken (prepared src)) (broken_end src) (julia finished)
+end_by src (halt (self (in_code (threw y c), k))) = julia (uncaught y c)
+end_by src (halt (self (in_code not_supported, k))) = no_meaning
+end_by src (halt (self (in_code gave_up, k))) = undecided
+end_by src (halt (self (rejected x, k))) = julia (lowering_error x)
+end_by src (halt (limited (l, k))) = too_little (running l)
+
+-- **How `verne FILE` ends,** with room for `lim` callers and `f` moves for each activation.
+abbrev pub how : ℕ → ℕ → List ℕ → End
+how lim f src = cond (leb 1152921504606846976 (length src)) (too_little source) (elim (Prepared.program (prepared src)) [
+  | none ↦ broken_end src
+  | some x ↦ end_by src ((file x).run lim f start).0
+])
+
+-- ---- It is honest
+
+no-limit-done : (b t : Bool) (l : Limit) → cond b (cond t (too_little nesting) (julia parse_error)) (julia finished) ≡ too_little (running l) → ⊥
+no-limit-done false t l e = absurd (cc (e))
+no-limit-done true false l e = absurd (cc (e))
+no-limit-done true true l e = absurd (cc (e))
+
+no-limit : (src : List ℕ) (r : SStep (Own × ℕ) Value) (l : Limit) → end_by src (as_run r) ≡ too_little (running l) → ⊥
+no-limit src (done v) l e = no-limit-done (Prepared.broken (prepared src)) (too_deep (validated src).1) l e
+no-limit src (halt (in_code (threw y c), k)) l e = absurd (cc (e))
+no-limit src (halt (in_code not_supported, k)) l e = absurd (cc (e))
+no-limit src (halt (in_code gave_up, k)) l e = absurd (cc (e))
+no-limit src (halt (rejected x, k)) l e = absurd (cc (e))
+
+mod _ (src : List ℕ) (x : a.Expr) (small : length src < 1152921504606846976) (e : Prepared.program (prepared src) ≡ some x) where
+  how-is : (lim f : ℕ) → how lim f src ≡ end_by src ((file x).run lim f start).0
+  how-is lim f =
+    let fits : leb 1152921504606846976 (length src) ≡ false = grind (small) in
+    ap (λ b. cond b (too_little source) (elim (Prepared.program (prepared src)) [ | none ↦ broken_end src | some x ↦ end_by src ((file x).run lim f start).0 ])) fits
+    ∙ ap (λ o. elim o [ | none ↦ broken_end src | some x ↦ end_by src ((file x).run lim f start).0 ]) e
+
+  -- **It names a limit exactly where one stopped the run.** Then what was written is a beginning of what the tree shows; if it names none, it is
+  -- the tree's own end, and what was written is all that comes before it.
+  pub how-honest : (lim f : ℕ) → let r = (file x).run lim f start in
+      ((l : Limit) × (how lim f src ≡ too_little (running l)) × So_far ((file x).tree start) (Process.trace r.1))
+      ⊎ ((y : SStep (Own × ℕ) Value) × (how lim f src ≡ end_by src (as_run y)) × ((l : Limit) → how lim f src ≡ too_little (running l) → ⊥)
+         × Ends ((file x).tree start) (Process.trace r.1) (y, hushed_process r.1))
+  how-honest lim f = elim ((file x).sound lim f start) [
+    | inl h ↦
+        let same = how-is lim f ∙ ap (end_by src) h.1 in
+        inr (h.0, same, (λ l q. no-limit src h.0 l (sym same ∙ q)), h.2)
+    | inr h ↦ inl (h.0.0, how-is lim f ∙ ap (end_by src) h.1, h.2)
+  ]
+
+  -- **Larger limits change no answer:** they only turn a limit's end into another.
+  pub how-grows : (lim lim2 f f2 : ℕ) → lim ≤ lim2 → f ≤ f2 → (how lim f src ≡ how lim2 f2 src) ⊎ ((l : Limit) × (how lim f src ≡ too_little (running l)))
+  how-grows lim lim2 f f2 le le2 = elim ((file x).grows lim lim2 f f2 le le2 start) [
+    | inl same ↦ inl (how-is lim f ∙ ap (λ r. end_by src r.0) same ∙ sym (how-is lim2 f2))
+    | inr h ↦ inr (h.0.0, how-is lim f ∙ ap (end_by src) h.1)
+  ]
+
+-- **Two ends that this type tells apart, and one report** (`calls-as-thrown`): no room for a call, and a program that throws `StackOverflowError()` itself.
+pub told-apart : (src : List ℕ) (k : ℕ) → end_by src (halt (limited (calls, k))) ≡ end_by src (halt (self (in_code (threw own_overflow refl), k))) → ⊥
+told-apart src k e = absurd (cc (e))
