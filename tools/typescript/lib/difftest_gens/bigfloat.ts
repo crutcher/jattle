@@ -139,9 +139,24 @@ export function genStrExp(c: Choices): bigint {
   return genBfexp(c);
 }
 
+/**
+ * `exp`'s scale (#1449): mostly one that puts a·2^k between 2^-200 and the overflow near 2^62 (the
+ * integer has up to a few hundred bits), sometimes near the crate's limits: an exponent of 89, or a
+ * scale of -2^12.
+ */
+export function genExpscale(c: Choices): bigint {
+  const negative = c.draw(1) === 1n;
+  const k = c.draw(3);
+  if (k === 0n) return c.draw(16) - 8n;
+  if (k === 1n) return -c.draw(400);
+  if (k === 2n) return 60n - c.draw(40);
+  return negative ? -(1n << 12n) + c.draw(40) - 20n : 85n + c.draw(10);
+}
+
 export const GENERATORS: Record<string, Generator> = {
   bfmode: genBfmode,
   bfexp: genBfexp,
+  expscale: genExpscale,
   f64: genF64,
   decexp: genDecexp,
   bigdecexp: genBigdecexp,
@@ -162,6 +177,7 @@ export const CRATE: Crate = {
     sub: ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
     div: ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
     sqrt: ["int", "precision", "bfexp", "precision", "bfmode"],
+    exp: ["int", "precision", "expscale", "precision", "bfmode"],
     fromf64: ["f64", "precision", "bfmode"],
     dec: ["int", "decexp", "precision", "bfmode"],
     decz: ["int", "bigdecexp", "precision", "bfmode"],
