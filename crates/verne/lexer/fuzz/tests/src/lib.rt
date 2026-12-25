@@ -1,0 +1,94 @@
+//! `fuzz` on the lexer's laws (#1716): under the memory host, the laws hold and their features count the
+//! token kinds reached; a bug planted in a copy of `Lossless` is found, shrunk to its least case, saved,
+//! and replayed.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+#[cfg(test)]
+mod tests {
+    use check::{check_kept_pure, Choices, Property};
+    use expect::{contains_substring, eq, note, verify_that_pure, verify_that_why};
+    use fuzz::memory::run;
+    use fuzz::options::{Budget, Options};
+    use fuzz::stream;
+    use lexer::lexer::tokenize;
+    use lexer_testing::laws::{Lossless, NoEnd, Prefixes};
+    use lexer_testing::text;
+    use show::Text;
+    use testkit::{Env, Failure, Log, Rng};
+
+    /// A copy of `Lossless`'s sum, with a planted bug: the last token is dropped, unless `mended`.
+    #[derive(Drop)]
+    struct Covers {
+        mended: bool,
+    }
+
+    impl Property for Covers {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let src = text(c);
+            let tokens = tokenize(&src);
+            note!(why, src);
+            let n = if self.mended || tokens.len() == 0 { tokens.len() } else { tokens.len() - 1 };
+            let mut end: usize = 0;
+            for i in 0..n {
+                if i < tokens.len() {
+                    end = end.saturating_add(tokens[i].length);
+                }
+            }
+            verify_that_why!(why, end, eq(src.len()))
+        }
+    }
+
+    fn options(cases: u64) -> Options {
+        Options { targets: Vec::new(), budget: Budget { cases: Some(cases), seconds: None }, seed: 1, from: 0, corpus: None, list: false }
+    }
+
+    #[test]
+    #[partial]
+    fn laws_hold_and_count_kinds() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let lossless = run(b"Lossless", &Lossless, &options(3000), Vec::new());
+            verify_that_pure!(lossless.is_clean, eq(true))?;
+            verify_that_pure!(lossless.said, contains_substring(b"Lossless: held for 3000 cases"))?;
+            verify_that_pure!(lossless.said, contains_substring(b"features seen"))?;
+            verify_that_pure!(run(b"NoEnd", &NoEnd, &options(1000), Vec::new()).is_clean, eq(true))?;
+            verify_that_pure!(run(b"Prefixes", &Prefixes, &options(1000), Vec::new()).is_clean, eq(true))?;
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn finds_shrinks_saves_and_replays_a_planted_bug() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let found = run(b"Covers", &Covers { mended: false }, &options(1000), Vec::new());
+            verify_that_pure!(found.is_clean, eq(false))?;
+            verify_that_pure!(found.saved.len(), eq(1))?;
+            // Shrunk to the least case: one byte, so one token, dropped.
+            let Some(small) = stream::read(&found.saved[0].1) else {
+                return Err(Failure::message(b"there is no stream"))
+            };
+            let mut c = Choices::replaying(small.clone());
+            let src = text(&mut c);
+            verify_that_pure!(src.len(), eq(1usize))?;
+            // The next run replays it, and generates nothing; once mended, it passes.
+            let again = run(b"Covers", &Covers { mended: false }, &options(1000), found.saved.clone());
+            verify_that_pure!(again.said, contains_substring(b"FAILED, after 0 cases and 1 of the corpus"))?;
+            let mended = run(b"Covers", &Covers { mended: true }, &options(100), found.saved.clone());
+            verify_that_pure!(mended.is_clean, eq(true))?;
+            // As a regression in a test, by `check_kept_pure`.
+            let mut planted = Log::new();
+            check_kept_pure(b"Covers", &Covers { mended: false }, &[&small], &mut planted);
+            check_kept_pure(b"Covers", &Covers { mended: true }, &[&small], log);
+            verify_that_pure!(planted.failures(), eq(1))?;
+            Ok(())
+        }).finish()
+    }
+}
