@@ -3,13 +3,14 @@
 //! process the statements before it left, with the method bodies the statements so far defined (#656).
 //! Either evaluator runs it (`Root`, #921): the recursion, or the machine; the `_by` functions choose.
 //! A program can also run part-way (`begin_program`, `advance`, `take_trace`, #921): for a host that
-//! writes what it does as it runs.
+//! writes what it does as it runs. `advance_to` does so through a binding (an `Observer`): its events go
+//! there as they happen, on the machine at each pause and on the recursion as each step ends.
 
 use ast::{fold, spine, Expr, Span};
 use base::values::{Exception, Outcome, Value};
 use core::marker::Model;
-use eval::eval_ir::{entry, eval_ir_by, eval_ir_in_by, room, s_listen, start_state, take_events, Root, Run, State};
-use eval::process::{start, BindingKind, Event, Gen, Global, Log, Process};
+use eval::eval_ir::{entry, eval_ir_by, eval_ir_in_by, eval_ir_in_to, eval_ir_to, room, s_listen, start_state, take_events, Root, Run, State};
+use eval::process::{start, BindingKind, Event, Gen, Global, Log, Observer, Process};
 use ir::CodeInfo;
 use syntax::parser::same_head;
 use syntax::tree::Head;
@@ -22,6 +23,7 @@ ghost { use Rattle.lower.specs.Run as rn };
 ghost { use Rattle.lower.specs.Desugar as ds };
 ghost { use Rattle.eval.specs.Process as pr };
 ghost { from Rattle.base.specs use nothing };
+ghost { from Rattle.lower.specs.Lemmas.Pause use Taken };
 
 /// How a lowered run ends (`rn.Ended`).
 #[derive(Drop, PartialEq)]
@@ -558,4 +560,135 @@ pub fn take_trace(r: &mut Running) -> Vec<Event>
         }
         Now::Inside(i) => take_events(&mut i.state),
     }
+}
+
+// ---- Through a binding (#921): the recursion's events go to an `Observer` as they happen
+
+/// A process's events handed to the binding `obs`, leaving it quiet (`pr.quiet_p`).
+fn hush<O: Observer>(p: &mut Process, obs: &mut O)
+    ensures { p.new ≡ pr.quiet_p p.old }
+    ensures heard { O-Observer.heard obs.new ≡ pr.hear_all O-Observer.hear_one (O-Observer.heard obs.old) (pr.Process.trace p.old) }
+{
+    let mut out: Vec<Event> = Vec::new();
+    core::mem::swap(&mut out, &mut p.trace);
+    obs.hear(out);
+}
+
+/// A statement's end with its events handed to `obs`.
+fn hush_step<O: Observer>(st: Step, obs: &mut O) -> Step
+    ensures { result ≡ (st.0, pr.quiet_p st.1) }
+    ensures heard { O-Observer.heard obs.new ≡ pr.hear_all O-Observer.hear_one (O-Observer.heard obs.old) (pr.Process.trace st.1) }
+{
+    match st {
+        Step::GoOn(w, q) => {
+            let mut q = q;
+            hush(&mut q, obs);
+            Step::GoOn(w, q)
+        }
+        Step::Stop(x, q) => {
+            let mut q = q;
+            hush(&mut q, obs);
+            Step::Stop(x, q)
+        }
+    }
+}
+
+/// `run_code` by the recursion through the binding `obs`: the code's events go to `obs` as each step ends,
+/// and the process comes back quiet.
+fn run_code_to<O: Observer>(fuel: u64, ci: &CodeInfo, bs: Option<Vec<CodeInfo>>, p: Process, obs: &mut O) -> (Run, Process)
+    ensures { result.0 ≡ (rn.run_code fuel ci.now bs p).0 }
+    ensures { result.1 ≡ pr.quiet_p (rn.run_code fuel ci.now bs p).1 }
+    ensures heard {
+        O-Observer.heard obs.new ≡ pr.hear_all O-Observer.hear_one (O-Observer.heard obs.old) (pr.Process.trace (rn.run_code fuel ci.now bs p).1)
+    }
+{
+    match bs {
+        None => {
+            let (r, mut q) = eval_ir_to(fuel, ci, p, obs);
+            q.bodies = None;
+            (r, q)
+        }
+        Some(b) => {
+            let mut p1 = p;
+            p1.bodies = Some(b);
+            eval_ir_in_to(fuel, ci, p1, obs)
+        }
+    }
+}
+
+/// One statement run by the recursion through the binding `obs` (`rn.run_one`): its warnings, its code's
+/// events as each step ends and its uncaught exception go to `obs`, and the process comes back quiet.
+fn run_one_to<O: Observer>(fuel: u64, e: Expr, p: Process, obs: &mut O) -> Step
+    ensures { result ≡ ((rn.run_one fuel e p).0, pr.quiet_p (rn.run_one fuel e p).1) }
+    ensures heard {
+        O-Observer.heard obs.new ≡ pr.hear_all O-Observer.hear_one (O-Observer.heard obs.old) (pr.Process.trace (rn.run_one fuel e p).1)
+    }
+{
+    match begin_one(e, p) {
+        Begun::Stops(x, q) => {
+            let mut q = q;
+            hush(&mut q, obs);
+            Step::Stop(x, q)
+        }
+        Begun::Runs(ci, bs, p1) => {
+            let (r, after) = run_code_to(fuel, &ci, bs, p1, obs);
+            hush_step(end_run(r, after), obs)
+        }
+    }
+}
+
+/// The next thing between two statements, by the recursion through the binding `obs`: the child's next
+/// statement run (its events heard as they happen), or what `next_statement` does.
+fn next_heard<O: Observer>(fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, p: Process, obs: &mut O) -> Going
+    requires { k + length rest < 2 ^ 64 }
+    ensures {
+        Taken O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new)
+            (rn.whole_of (rn.running fuel last k kids rest (rn.between p))) (rn.left result)
+    }
+{
+    let mut kids = kids;
+    if let Some(e) = kids.pop() {
+        return match run_one_to(fuel, e, p, obs) {
+            Step::GoOn(w, q) => Going::More(Running { root: Root::Recursion, fuel, last: w, k, kids, rest, now: Now::Between(q) }),
+            Step::Stop(x, q) => Going::Over(x, q, k),
+        };
+    }
+    next_statement(Root::Recursion, fuel, last, k, kids, rest, p)
+}
+
+/// What a program did since it last paused, handed to the binding `obs`.
+fn hear_going<O: Observer>(g: Going, obs: &mut O) -> Going
+    ensures { Taken O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new) (rn.left g) (rn.left result) }
+{
+    match g {
+        Going::More(r) => {
+            let mut r = r;
+            let done = take_trace(&mut r);
+            obs.hear(done);
+            Going::More(r)
+        }
+        Going::Over(x, p, k) => {
+            let mut p = p;
+            hush(&mut p, obs);
+            Going::Over(x, p, k)
+        }
+    }
+}
+
+/// `advance` through a binding (#921): the program taken a little further, its events handed to `obs` as
+/// they happen: on the machine at the pause after each event, on the recursion as each step of the
+/// statement ends. What the binding heard, then what the program has left, is what it had (`Taken`): both
+/// evaluators hand it the same events, in order, as both have the same `whole_of`.
+pub fn advance_to<O: Observer>(n: u64, r: Running, obs: &mut O) -> Going
+    ensures { Taken O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new) (rn.whole_of r) (rn.left result) }
+{
+    let Running { root, fuel, last, k, kids, rest, now } = r;
+    let g = match now {
+        Now::Between(p) => match root {
+            Root::Recursion => next_heard(fuel, last, k, kids, rest, p, obs),
+            Root::Machine => next_statement(root, fuel, last, k, kids, rest, p),
+        },
+        Now::Inside(i) => move_on(n, root, fuel, last, k, kids, rest, i),
+    };
+    hear_going(g, obs)
 }

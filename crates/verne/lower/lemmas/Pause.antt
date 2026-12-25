@@ -1,7 +1,9 @@
 -- A paused program (#921, re-ported from #1166 onto the two evaluators): the statements' runs don't depend
 -- on the trace before them, so neither does what a paused program has left to do. `between-taken` and
 -- `inside-taken` are why its trace may be taken out and written; `run_code-closed`, why a statement's code
--- may be run by the machine, a little at a time, whichever evaluator `run_code` stands for.
+-- may be run by the machine, a little at a time, whichever evaluator `run_code` stands for. `Taken` is what a
+-- binding has heard of a program so far (the recursion's eager run through it, #921), and `taken-then`
+-- joins two stretches.
 from Prim.Native.Nat use ℕ, ◌+◌
 from native.List use length
 from std.Bool use Bool, true, false
@@ -11,7 +13,7 @@ from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
 from Rattle.base.specs use Value, ok, thrown
 from Rattle.facts.specs.Lemmas.State use done, stop as halt, bind_step
 from Rattle.ir.specs use CodeInfo
-from Rattle.eval.specs.Process use Process, Event, emit, emit_all, uncaught, with_bodies, set_naming
+from Rattle.eval.specs.Process use Process, Event, emit, emit_all, uncaught, with_bodies, set_naming, quiet_p, hear_all, hear_all-++
 from Rattle.eval.specs.EvalIr use eval_ir, eval_ir_in, s_eval_ir, s_eval_ir_in, s_run, depth, entry, start_at, Result, finished, out_of_fuel,
     Machine, State as MState, prog_bodies
 from Rattle.eval.specs.Lemmas.Machine use s_eval_ir-flat
@@ -140,3 +142,39 @@ inside-taken t fuel v k kids rest ci bs s =
   ap (λ x. cont fuel k (reverse rest) (bind_step x (λ w q. steps fuel w (reverse kids) q))) (inside_end-after t ci bs s)
   ∙ ap (cont fuel k (reverse rest)) (blind-step (after t) (inside_end i) (λ w q. steps fuel w (reverse kids) q) (λ w. steps-after t fuel w (reverse kids)))
   ∙ cont-after t fuel k (reverse rest) (bind_step (inside_end i) (λ w q. steps fuel w (reverse kids) q))
+
+-- ---- Through a binding (#921)
+
+-- A process is its events before its quiet self.
+pub quiet_p-after : (p : Process) → after (Process.trace p) (quiet_p p) ≡ p
+quiet_p-after p =
+  ap (λ tr. record { globals = Process.globals p; trace = tr; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p })
+    (append-nil (Process.trace p))
+
+pub whole_after-whole_after : (t u : List Event) (x : Ended × Process × ℕ) → whole_after t (whole_after u x) ≡ whole_after (t ++ u) x
+whole_after-whole_after t u x =
+  let p = x.1 in
+  ap (λ tr. (x.0, record { globals = Process.globals p; trace = tr; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p }, x.2))
+    (sym (append_assoc t u (Process.trace p)))
+
+-- What a binding has heard of a program so far (`f` its hearing): the events `t` went to it, taking what it
+-- had from `h0` to `h`, and what the program had left to do, `w`, is those events before what it has left,
+-- `x`.
+abbrev pub Taken : {H : Type 0} → (H → Event → H) → H → H → Ended × Process × ℕ → Ended × Process × ℕ → Type 0
+Taken f h0 h w x = (t : List Event) × (h ≡ hear_all f h0 t) × (w ≡ whole_after t x)
+
+-- Nothing heard.
+pub taken-none : {H : Type 0} (f : H → Event → H) (h : H) (w x : Ended × Process × ℕ) → w ≡ x → Taken f h h w x
+taken-none f h w x e = ([], refl, e)
+
+-- Two stretches heard, one after the other.
+pub taken-then : {H : Type 0} (f : H → Event → H) (h0 h1 h2 : H) (w x y : Ended × Process × ℕ)
+    → Taken f h0 h1 w x → Taken f h1 h2 x y → Taken f h0 h2 w y
+taken-then f h0 h1 h2 w x y a b =
+  (a.0 ++ b.0, b.1 ∙ ap (λ g. hear_all f g b.0) a.1 ∙ sym (hear_all-++ f h0 a.0 b.0),
+    a.2 ∙ ap (whole_after a.0) b.2 ∙ whole_after-whole_after a.0 b.0 y)
+
+-- The same, said of equal things.
+pub taken-eq : {H : Type 0} (f : H → Event → H) (h0 h h2 : H) (w w2 x x2 : Ended × Process × ℕ)
+    → h ≡ h2 → w ≡ w2 → x ≡ x2 → Taken f h0 h w x → Taken f h0 h2 w2 x2
+taken-eq f h0 h h2 w w2 x x2 eh ew ex a = (a.0, sym eh ∙ a.1, sym ew ∙ a.2 ∙ ap (whole_after a.0) ex)
