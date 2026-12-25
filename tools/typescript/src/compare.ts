@@ -13,8 +13,16 @@
  *     bun tools/typescript/src/compare.ts agree [--fallback MODES] FILE EXPECTED ACTUAL
  *         whether ACTUAL, a run of FILE, agrees with EXPECTED, Julia's (both already normalised): FILE's
  *         profile differences (`tests/conformance/profile_differences.txt`) applied to EXPECTED, then
- *         byte for byte, or by the `float` relation if FILE is `float`. Exits 0 if they agree, and 1 with
- *         the first difference on stderr if not.
+ *         byte for byte, or by the `float` relation if FILE is `float`, or the `structure` relation if
+ *         it is `structure`. Exits 0 if they agree, and 1 with the first difference on stderr if not.
+ *     bun tools/typescript/src/compare.ts structure-check [FILE...]
+ *         holds the `structure` relation's reader sound against Julia's own parser: every line of each
+ *         FILE that `readValue` reads as a value, `Meta.parse` in the reference Julia reads as the same
+ *         tree (`tools/julia/structure_trees.jl`). With no FILE: `tests/conformance/structure_cases.txt`
+ *         (whose first part the reader must read, and whose second it must refuse), the two recorded
+ *         runs in `compare_testdata/`, and the expectations of every `structure` program. Exits 1 with each line that fails. A line the
+ *         reader leaves as text and Julia reads as a value is counted, not failed: text is compared
+ *         byte for byte, the stricter way. Needs Julia.
  *
  * MODES is a list such as "paths frames". The home directory for `paths` is `$HOME`.
  *
@@ -54,7 +62,13 @@
  *   text, the signs and integers included, stays byte for byte. It is a relation between the two
  *   sides, not a normalisation of each, so `normalize` leaves it out and `agree` applies it. A program
  *   without `float` is in the *exact* class.
- * - `structure` is reserved for structural result tests (#1537).
+ * - `structure` (#1537): the program is compared by the structure relation, `structureAgree`
+ *   (`lib/structure.ts`), in place of byte for byte: a line that is a value in `show`'s syntax on both
+ *   sides is read into a tree, the elements of each `Dict`, `IdDict` and `Set` are put in one order,
+ *   and the trees are compared, floats by their bits; every other line stays byte for byte. It is for
+ *   a result whose printed order is in ADR 0008's Any class. Like `float` it is a relation between the
+ *   two sides, applied by `agree`. It has no tolerance, so it doesn't go with `float`: a program is one
+ *   or the other.
  *
  * A header names all of a program's modes: it replaces its folder's default.
  *
@@ -62,16 +76,15 @@
  * in `tests/conformance/profile_differences.txt`, each entry with its reason; `agree` applies the
  * entries that name the program.
  */
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { dump, readValue, structureAgreeBytes } from "../lib/structure.ts";
 import { ROOT } from "../lib/toolkit.ts";
 import { writeOut } from "../lib/output.ts";
 
-export const MODES = ["exact", "paths", "frames", "worlds", "gensyms", "addresses", "merged", "float"] as const;
+export const MODES = ["exact", "paths", "frames", "worlds", "gensyms", "addresses", "merged", "float", "structure"] as const;
 export type Mode = (typeof MODES)[number];
-
-/** The modes not yet built, each with the issue that builds it. */
-const RESERVED: Record<string, string> = { structure: "#1537" };
 
 /** A header that can't be read, or a mode list that isn't one. */
 export class BadModes extends Error {}
@@ -82,12 +95,12 @@ export function parseModes(text: string): Mode[] {
   if (words.length === 0) throw new BadModes("no mode named");
   const modes: Mode[] = [];
   for (const w of words) {
-    if (w in RESERVED) throw new BadModes(`\`${w}\` isn't built yet (${RESERVED[w]})`);
     if (!(MODES as readonly string[]).includes(w)) throw new BadModes(`no mode \`${w}\`: the modes are ${MODES.join(", ")}`);
     if (modes.includes(w as Mode)) throw new BadModes(`\`${w}\` named twice`);
     modes.push(w as Mode);
   }
   if (modes.includes("exact") && modes.length > 1) throw new BadModes("`exact` goes alone");
+  if (modes.includes("float") && modes.includes("structure")) throw new BadModes("`float` and `structure` don't go together: `structure` compares floats by their bits");
   return modes;
 }
 
@@ -353,11 +366,13 @@ export function applyProfileDifferences(expected: string, program: string, entri
 /**
  * Whether `actual`, a run of `program` (its path from the root), agrees with `expected`, Julia's, both
  * already normalised: the program's profile differences applied to `expected`, then byte for byte, or
- * by the float relation if `modes` has `float`. Null if they agree, else the first difference.
+ * by the float relation if `modes` has `float`, or the structure relation if it has `structure`. Null
+ * if they agree, else the first difference.
  */
 export function agree(expected: string, actual: string, modes: Mode[], program: string, entries = profileDifferences()): string | null {
   const want = applyProfileDifferences(expected, program, entries);
   if (modes.includes("float")) return floatsAgree(want, actual);
+  if (modes.includes("structure")) return structureAgreeBytes(want, actual);
   if (want === actual) return null;
   let at = 0;
   while (at < want.length && want[at] === actual[at]) at++;
@@ -366,7 +381,100 @@ export function agree(expected: string, actual: string, modes: Mode[], program: 
 
 const USAGE = `usage: bun tools/typescript/src/compare.ts modes [--fallback MODES] FILE...
        bun tools/typescript/src/compare.ts normalize [--fallback MODES] [--as PATH] [--without MODES] [--merged] FILE
-       bun tools/typescript/src/compare.ts agree [--fallback MODES] FILE EXPECTED ACTUAL`;
+       bun tools/typescript/src/compare.ts agree [--fallback MODES] FILE EXPECTED ACTUAL
+       bun tools/typescript/src/compare.ts structure-check [FILE...]`;
+
+/** The value lines the reader is held to Julia on, beside the corpus's own (`structure-check`). */
+export const STRUCTURE_CASES = join(ROOT, "tests/conformance/structure_cases.txt");
+
+/** Two recorded runs of one program whose containers Julia orders by address (`compare_testdata/README.md`). */
+export const STRUCTURE_RECORDED = ["stdout", "again"].map((ext) => join(import.meta.dir, "compare_testdata", `structure_dict.${ext}`));
+
+/** The expectations of every `structure` program under `tests/conformance`: its `.out`, `.merged` and `.err`. */
+export function structureExpectations(root: string = join(ROOT, "tests/conformance")): string[] {
+  const out: string[] = [];
+  for (const folder of readdirSync(root, { withFileTypes: true })) {
+    if (!folder.isDirectory()) continue;
+    for (const name of readdirSync(join(root, folder.name)).sort()) {
+      if (!name.endsWith(".jl")) continue;
+      const program = join(root, folder.name, name);
+      let modes: Mode[];
+      try {
+        modes = modesOf(program);
+      } catch (e) {
+        if (e instanceof BadModes) continue;
+        throw e;
+      }
+      if (!modes.includes("structure")) continue;
+      for (const ext of [".out", ".merged", ".err"]) {
+        const file = program.slice(0, -3) + ext;
+        if (existsSync(file)) out.push(file);
+      }
+    }
+  }
+  return out;
+}
+
+/** The reader's tree of each line of a file, as `tools/julia/structure_trees.jl` writes Julia's: `FILE:LINE`, a tab, the tree or `-`. */
+export function structureTrees(file: string, text: string): string[] {
+  const lines = text.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  return lines.map((line, i) => {
+    const n = readValue(line);
+    return `${file}:${i + 1}\t${n === null ? "-" : dump(n)}`;
+  });
+}
+
+/** Julia's trees of the files' lines, by `Meta.parse`: `structure_trees.jl` under the reference Julia. */
+export type JuliaTrees = (files: string[]) => string[];
+const JULIA_TREES: JuliaTrees = (files) => {
+  const done = spawnSync(join(ROOT, "tools/shell/julia_probe.sh"), [join(ROOT, "tools/julia/structure_trees.jl"), ...files], { encoding: "utf8", maxBuffer: 1 << 28 });
+  if (done.status !== 0) throw new BadModes(`tools/julia/structure_trees.jl failed: ${done.stderr.trim()}`);
+  const lines = done.stdout.split("\n");
+  lines.pop();
+  return lines;
+};
+
+/** The line of the cases file after which the reader must refuse each line; before it, read each. */
+export const NOT_VALUES = "# Not values:";
+
+/**
+ * The reader held to Julia on `files`:
+ * - `bad`: each line the reader reads as a value and Julia reads otherwise (unsound), with both trees;
+ *   and, in the cases file, each line of the first part the reader refuses, and each of the second
+ *   (after `NOT_VALUES`) it reads. A `#` line of the cases file is a comment, which the reader refuses.
+ * - `values`: how many lines the reader read as values;
+ * - `stricter`: how many it left as text that Julia reads as values.
+ */
+export function structureDifferences(files: string[], julia: JuliaTrees = JULIA_TREES, cases: string = STRUCTURE_CASES): { bad: string[]; values: number; stricter: number } {
+  const ours = files.flatMap((f) => structureTrees(f, readFileSync(f, "utf8")));
+  const theirs = julia(files);
+  const bad: string[] = [];
+  let [values, stricter] = [0, 0];
+  if (ours.length !== theirs.length) bad.push(`the reader saw ${ours.length} lines, and Julia ${theirs.length}`);
+  const rest = new Map<string, number>();
+  for (const f of files) {
+    if (resolve(f) !== resolve(cases)) continue;
+    const lines = readFileSync(f, "utf8").split("\n");
+    const at = lines.indexOf(NOT_VALUES);
+    if (at < 0) bad.push(`${f}: no \`${NOT_VALUES}\` line`);
+    rest.set(f, at < 0 ? lines.length : at + 1);
+    lines.forEach((line, i) => {
+      const read = readValue(line) !== null;
+      const want = i + 1 < (rest.get(f) as number) && !line.startsWith("#");
+      if (read !== want && i < lines.length - 1) bad.push(`${f}:${i + 1}: the reader ${read ? "reads" : "refuses"} a line it must ${want ? "read" : "refuse"}: ${JSON.stringify(line)}`);
+    });
+  }
+  for (let i = 0; i < Math.min(ours.length, theirs.length); i++) {
+    const [at = "?", mine = "-"] = (ours[i] as string).split("\t");
+    const [theirAt = "?", julias = "-"] = (theirs[i] as string).split("\t");
+    if (at !== theirAt) bad.push(`${at}: Julia's line here is ${theirAt}`);
+    else if (mine !== "-" && mine !== julias) bad.push(`${at}: the reader gives ${mine}, and Julia ${julias}`);
+    if (mine !== "-") values++;
+    else if (julias !== "-") stricter++;
+  }
+  return { bad, values, stricter };
+}
 
 type Options = { fallback: Mode[]; as: string | null; without: Mode[]; merged: boolean; files: string[] };
 
@@ -404,6 +512,14 @@ export function main(argv: string[], stdin: () => Buffer = () => readFileSync(0)
       modes = modes.filter((m) => !o.without.includes(m));
       const place = { path: o.as ?? resolve(file), home: process.env.HOME ?? "" };
       writeOut(Buffer.from(normalize(stdin().toString("latin1"), modes, place), "latin1"));
+      return 0;
+    }
+    if (command === "structure-check") {
+      const files = o.files.length > 0 ? o.files : [STRUCTURE_CASES, ...STRUCTURE_RECORDED, ...structureExpectations()];
+      const { bad, values, stricter } = structureDifferences(files);
+      for (const b of bad) console.error(b);
+      if (bad.length > 0) return 1;
+      console.log(`structure-check: ${files.length} files; Julia's parser reads each of the reader's ${values} value lines as the same tree; ${stricter} lines are text to the reader and values to Julia`);
       return 0;
     }
     if (command === "agree" && o.files.length === 3) {

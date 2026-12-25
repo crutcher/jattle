@@ -11,3 +11,6 @@ so that no machine's paths are kept): `NAME.stdout` and `NAME.stderr` are its st
 - `addresses.jl`: a pointer, printed with its address.
 - `frames.jl`: a `MethodError` with a stack trace of user frames, and the paths in it.
 - `merged.jl`: a print, a warning, a print, and an error, in that order.
+- `structure_dict.jl` (#1537): a `Dict`, a `Set` and an `IdDict` keyed by mutable objects, which Julia
+  prints in an order that changes from run to run. `structure_dict.stdout` and `structure_dict.again`
+  are two runs of it: the same values, different bytes.

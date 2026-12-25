@@ -337,6 +337,13 @@ else
   echo "warning: skipped, since julia $reference_julia isn't on the path or Bazel was skipped" >&2
 fi
 
+step "The structure relation's reader: each value line it reads, Julia's parser reads as the same tree (#1537)"
+if have_julia; then
+  bun tools/typescript/src/compare.ts structure-check || fail "the structure relation reads a line as a value that Julia's parser reads otherwise"
+else
+  echo "warning: skipped, since tools/shell/julia_probe.sh finds no Julia $reference_julia" >&2
+fi
+
 step "jtree's printer: what it prints, JuliaSyntax reads back as the tree printed (#748)"
 if have_julia; then
   bun tools/typescript/src/jtree_check.ts --count 5000 --seed 1 || fail "jtree's printer writes source Julia reads as another tree"
