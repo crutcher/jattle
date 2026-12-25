@@ -8,6 +8,8 @@ What we claim, found, ask and decided, one row each, so that it outlives the ses
 | [findings.md](findings.md) | **F**: bugs, gaps and traps, each with its issue |
 | [questions.md](questions.md) | **B**: what blocks us. **Q**: open questions, and what would answer them. **A**: what we assume |
 | [decisions.md](decisions.md) | **D**: decisions, with the options that lost |
+| [julia.md](julia.md) | **L**: what Julia's bugs say about our design, and which to fix first |
+| [ideas.md](ideas.md) | every idea that we have considered, and what became of it |
 | [main.md](main.md) | **M**: where our design differs from `main` |
 
 **The rules**
