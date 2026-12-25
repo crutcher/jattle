@@ -426,6 +426,11 @@ export const GENERATORS: Record<string, Generator> = {
   f64any: genF64Any,
   floatlit: genFloatLiteral,
   source: genSourceText,
+  // ast's generators use these too (in Python); registered here since syntax.py went (#1983), so the case
+  // server's `gen` check keeps them equal to common.py's.
+  esctext: genEscapeText,
+  charlit: genCharLiteral,
+  chartext: genCharText,
   // Also eval.py's (through gen_f64_print and gen_int_near), so registered here, where the `gen` check reaches them.
   f64bits: genF64Bits,
   intnear: genIntNear,

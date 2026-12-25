@@ -4,7 +4,7 @@
  * use too is in `common.ts`.
  */
 import { cratePath } from "../crate_dirs.ts";
-import { a, at, bytesInt, type Choices, type Generator, genCharLiteral, genCharText, genEscapeText } from "./common.ts";
+import { a, at, bytesInt, type Choices, type Generator } from "./common.ts";
 import type { Crate } from "./index.ts";
 
 const ASCII_PIECES = ['"', "$", "\\", "\x00", "0", "7", "a", "F", "g", " ", "\t", "\n", "\x1b", "\x7f", "\x01"].map(a);
@@ -97,9 +97,6 @@ export function genAnyText(c: Choices): bigint {
 }
 
 export const GENERATORS: Record<string, Generator> = {
-  esctext: genEscapeText,
-  charlit: genCharLiteral,
-  chartext: genCharText,
   invalidtext: genInvalidText,
   intlit: genIntLiteral,
   anytext: genAnyText,
