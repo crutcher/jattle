@@ -162,7 +162,8 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   (`pop-rev`, `snoc-rev`). Eight planted bugs were refused when it was written; eight more for M5's
   heads (`proofs/Heads.antt`), and five for spines (#348); four for `->`, `catch` and `try` (#296
   layer 4). `proofs/Generators.antt` proves `gen_nest`'s loop and `gen_node`'s body (#296 layer 5), and
-  `proofs/Leaves.antt` `splice_docs`'s loop and `body_docs` (layer 6).
+  `proofs/Leaves.antt` `splice_docs`'s loop and `body_docs` (layer 6). `proofs/Strings.antt` proves
+  strings' (#70): `glue`'s two ways and `join_strs`'s loop, a `Vec` whose end is the spec's list's head.
 - **Spans (#360):** a node's head carries the node's byte range, from the green tree: an inner node's
   is `inner_span`, from the byte after its subtree back by its width. A `struct` (#740, `struct_expr`) is Julia's
   `Expr(:struct, mutable, name, body)`: JuliaSyntax's mutable flag a literal first, with the node's span. A head a rewrite makes (`to_eq`,
