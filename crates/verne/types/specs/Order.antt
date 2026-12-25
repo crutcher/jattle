@@ -154,69 +154,104 @@ value_cmp p q = num_cmp (value_rank p) (value_rank q)
 abbrev pub is_value : Param → Bool
 is_value p = ltb (value_rank p) 3
 
--- Two type parameters by their nodes, given `c`; equal when either is a value or a handle past the store.
-abbrev pub nodes_cmp : (Node → Node → ℕ) → List Node → Param → Param → ℕ
-nodes_cmp c store p q = elim (param_node store p) [ | some a ↦ elim (param_node store q) [ | some b ↦ c a b | none ↦ 1 ] | none ↦ 1 ]
+-- ---- One order over a view of parameters (#1759)
+--
+-- `datatype_name_cmp` and `union_sort_cmp` are defined once, over a view: what a parameter is, as each
+-- store sees it. Stage A's parameters (`param_view`, below) are one view; the open store's (`Up`,
+-- `GUnion.up_view`) are another, whose Stage A parameters are seen through this one.
 
--- Two parameters, given the comparison of two datatypes' nodes (`c`): equal handles go on, two values
--- compare by `value_cmp`, two types by `c`, and anything else gives up (equal).
-abbrev pub param_cmp : (Node → Node → ℕ) → List Node → Option Param → Option Param → ℕ
-param_cmp c store (some (Ty x)) (some (Ty y)) =
-    cond (eqb x y) 1 (elim (get_elem? store x) [ | some a ↦ elim (get_elem? store y) [ | some b ↦ c a b | none ↦ 1 ] | none ↦ 1 ])
-param_cmp c store (some p) (some q) = cond (is_value p && is_value q) (value_cmp p q) (nodes_cmp c store p q)
-param_cmp c store (some p) none = 1
-param_cmp c store none q = 1
+-- A view of parameters of type `P`: whether one is a datatype; its module (`home`), name and number of
+-- parameters, and its parameter `i`; its value, if it is one; whether it is a `UnionAll`, and its body.
+pub record View (P : Type 0) : Type 0 where
+  pub dt : P → Bool
+  pub home : P → List ℕ
+  pub name : P → List ℕ
+  pub nparams : P → ℕ
+  pub param : P → ℕ → Option P
+  pub value : P → Option Param
+  pub ua : P → Bool
+  pub unwrap : P → P
 
--- Parameters `i` on, at most `k` of them, while `a` has them.
-abbrev pub params_cmp : (Node → Node → ℕ) → List Node → List Decl → ℕ → ℕ → Node → Node → ℕ
-params_cmp c store ds zero i a b = 1
-params_cmp c store ds (suc k) i a b =
-    cond (ltb i (dt_nparams ds a)) (lex (param_cmp c store (dt_param ds a i) (dt_param ds b i)) (params_cmp c store ds k (suc i) a b)) 1
+-- Two parameters that may be missing, given the comparison `c`: equal unless both are there.
+abbrev pub opt_cmp : {P : Type 0} → (P → P → ℕ) → Option P → Option P → ℕ
+opt_cmp c (some p) (some q) = c p q
+opt_cmp c (some p) none = 1
+opt_cmp c none q = 1
 
--- `datatype_name_cmp` on two nodes: a non-datatype after a datatype; then module, name, the number of
--- parameters, and the first three parameters.
-abbrev pub name_cmp_node : (Node → Node → ℕ) → List Node → List Decl → Node → Node → ℕ
-name_cmp_node c store ds a b =
-    cond (not (is_dt a)) (cond (is_dt b) 2 1)
-      (cond (not (is_dt b)) 0
-        (lex (str_cmp (dt_module ds a) (dt_module ds b)) (lex (str_cmp (dt_name ds a) (dt_name ds b))
-          (lex (num_cmp (dt_nparams ds a) (dt_nparams ds b)) (params_cmp c store ds 3 0 a b)))))
+-- Parameters `i` on, at most `k` of them, while `a` has them, by `c`.
+abbrev pub params_by : {P : Type 0} → View P → (P → P → ℕ) → ℕ → ℕ → P → P → ℕ
+params_by v c zero i a b = 1
+params_by v c (suc k) i a b =
+    cond (ltb i (View.nparams v a)) (lex (opt_cmp c (View.param v a i) (View.param v b i)) (params_by v c k (suc i) a b)) 1
 
--- Two parameters' nodes: `datatype_name_cmp` when both are datatypes, else equal (Julia gives up).
-abbrev pub node_cmp : ℕ → List Node → List Decl → Node → Node → ℕ
-node_cmp zero store ds a b = 1
-node_cmp (suc f) store ds a b = cond (is_dt a && is_dt b) (name_cmp_node (λ p q. node_cmp f store ds p q) store ds a b) 1
+-- `datatype_name_cmp`: a non-datatype after a datatype, two non-datatypes equal; then module, name,
+-- the number of parameters, and the first three parameters (by `c`).
+abbrev pub name_by : {P : Type 0} → View P → (P → P → ℕ) → P → P → ℕ
+name_by v c a b =
+    cond (not (View.dt v a)) (cond (View.dt v b) 2 1)
+      (cond (not (View.dt v b)) 0
+        (lex (str_cmp (View.home v a) (View.home v b)) (lex (str_cmp (View.name v a) (View.name v b))
+          (lex (num_cmp (View.nparams v a) (View.nparams v b)) (params_by v c 3 0 a b)))))
 
--- ---- `union_sort_cmp`
+-- Two parameters, with fuel `f`: two datatypes by `name_by`, two `UnionAll`s by their bodies, two
+-- values by `value_cmp`, anything else equal (Julia gives up). Julia's shortcut for `===` parameters
+-- is left out: the comparison finds them equal anyway.
+abbrev pub cmp_by : {P : Type 0} → View P → ℕ → P → P → ℕ
+cmp_by v zero a b = 1
+cmp_by v (suc f) a b =
+    cond (View.dt v a && View.dt v b) (name_by v (λ p q. cmp_by v f p q) a b)
+      (cond (View.ua v a && View.ua v b) (name_by v (λ p q. cmp_by v f p q) (View.unwrap v a) (View.unwrap v b))
+        (elim (View.value v a) [ | some p ↦ elim (View.value v b) [ | some q ↦ value_cmp p q | none ↦ 1 ] | none ↦ 1 ]))
 
--- On two nodes, given whether each is a singleton (`sa`, `sb`) and isbits (`ba`, `bb`), and the
--- names' comparison `name`.
-abbrev pub sort_cmp_node : Node → Node → Bool → Bool → Bool → Bool → ℕ → ℕ
-sort_cmp_node a b sa sb ba bb name =
-    cond (is_dt a)
-      (cond (not (is_dt b)) 0
-        (cond sa (cond sb name 0) (cond sb 2 (cond ba (cond bb name 0) (cond bb 2 name)))))
-      (cond (is_dt b) 2 (cond (is_typeof a) (cond (is_typeof b) name 0) (cond (is_typeof b) 2 1)))
+-- `union_sort_cmp` on two members, given each one's rank and key: by rank, then `datatype_name_cmp`
+-- of the keys, their parameters compared with fuel `f`.
+abbrev pub order_by : {P : Type 0} → View P → ℕ → (ℕ → ℕ) → (ℕ → P) → ℕ → ℕ → ℕ
+order_by v f rank key x y = lex (num_cmp (rank x) (rank y)) (name_by v (λ p q. cmp_by v f p q) (key x) (key y))
 
--- What `Type{T}` compares by: `T`.
-abbrev pub sort_key : List Node → Node → Option Node
-sort_key store (TypeOf t) = get_elem? store t
-sort_key store (TypeEgal k t) = get_elem? store t
-sort_key store other = some other
+-- ---- Stage A's view, and `union_cmp`
 
--- `datatype_name_cmp` of the two nodes' keys.
-abbrev pub key_cmp : ℕ → List Node → List Decl → Node → Node → ℕ
-key_cmp f store ds a b = elim (sort_key store a) [
-  | some ka ↦ elim (sort_key store b) [ | some kb ↦ name_cmp_node (λ p q. node_cmp f store ds p q) store ds ka kb | none ↦ 1 ]
-  | none ↦ 1
-]
+abbrev pub param_dt : List Node → Param → Bool
+param_dt st p = elim (param_node st p) [ | some n ↦ is_dt n | none ↦ false ]
 
--- Julia's order of two of a union's components, by handle.
+abbrev pub param_module : List Node → List Decl → Param → List ℕ
+param_module st ds p = elim (param_node st p) [ | some n ↦ dt_module ds n | none ↦ [] ]
+
+abbrev pub param_name : List Node → List Decl → Param → List ℕ
+param_name st ds p = elim (param_node st p) [ | some n ↦ dt_name ds n | none ↦ [] ]
+
+abbrev pub param_nparams : List Node → List Decl → Param → ℕ
+param_nparams st ds p = elim (param_node st p) [ | some n ↦ dt_nparams ds n | none ↦ 0 ]
+
+abbrev pub param_nth : List Node → List Decl → Param → ℕ → Option Param
+param_nth st ds p i = elim (param_node st p) [ | some n ↦ dt_param ds n i | none ↦ none ]
+
+abbrev pub param_value : Param → Option Param
+param_value p = cond (is_value p) (some p) none
+
+-- Stage A's parameters as a view: no `UnionAll` among them.
+abbrev pub param_view : List Node → List Decl → View Param
+param_view st ds = record {
+  dt = param_dt st; home = param_module st ds; name = param_name st ds; nparams = param_nparams st ds;
+  param = param_nth st ds; value = param_value; ua = λ p. false; unwrap = λ p. p
+}
+
+-- A component's rank: singletons 0, isbits datatypes 1, other datatypes 2, `Type{…}` 3, the rest 4.
+abbrev pub closed_rank : List Node → List Decl → ℕ → ℕ
+closed_rank st ds a = elim (get_elem? st a) [
+  | some n ↦ cond (is_dt n) (cond (singleton (length st) st ds a) 0 (cond (isbits (length st) st ds a) 1 2))
+      (cond (is_typeof n) 3 4)
+  | none ↦ 4 ]
+
+-- What a component compares by within its rank: `Type{T}`'s `T`, else itself.
+abbrev pub closed_key : ℕ → Node → Param
+closed_key a (TypeOf t) = Ty t
+closed_key a (TypeEgal k t) = Ty t
+closed_key a n = Ty a
+
+abbrev pub key_at : List Node → ℕ → Param
+key_at st a = elim (get_elem? st a) [ | some n ↦ closed_key a n | none ↦ Ty a ]
+
+-- Julia's order of two of a union's components, by handle: `order_by` over Stage A's view, with the
+-- store's length for fuel.
 abbrev pub union_cmp : List Node → List Decl → ℕ → ℕ → ℕ
-union_cmp store ds x y = elim (get_elem? store x) [
-  | some a ↦ elim (get_elem? store y) [
-      | some b ↦ sort_cmp_node a b (singleton (length store) store ds x) (singleton (length store) store ds y)
-          (isbits (length store) store ds x) (isbits (length store) store ds y) (key_cmp (length store) store ds a b)
-      | none ↦ 1 ]
-  | none ↦ 1
-]
+union_cmp st ds x y = order_by (param_view st ds) (length st) (closed_rank st ds) (key_at st) x y
