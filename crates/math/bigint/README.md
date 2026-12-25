@@ -52,6 +52,8 @@ operation's contract is the mathematical function.
 | `factorial` | `specs.factorial_int self`: `Some (pos (factorial_of (magnitude self)))`, and `None` for a negative integer |
 | `binomial` | `specs.binomial_of self k`: `choose` (Pascal's rule) on the magnitudes; 0 for a negative `k`; for a negative `self`, `(-1)^k·C(k - self - 1, k)`. By the product `C(b + i + 1, i + 1) = C(b + i, i)·(b + i + 1) / (i + 1)`, exact at each step |
 | `ndigits0z`, `ndigits` | `specs.ndigits_of self base`: the steps of `specs.digit_step` from the magnitude to 0, `⌊a/c⌋` in a positive base, and in a negative base `x ↦ cld(x, base)` on the magnitude and sign; 0 for 0; `None` for a base in `[-1, 1]`. `ndigits` is at least `pad` (`specs.pad_digits`). The count is a `Nat` |
+| `cmp_i64`, `cmp_u64`, `eq_i64`, `eq_u64` | `specs.sign_of (self - y)` and `eqb_ℤ self y`, exactly |
+| `cmp_f64`, `eq_f64` | `specs.cmp_float self y`: the sign of `self·down e - (±m·up e)` for a finite float, so exact, with no rounding of `self`; `-1` for a NaN and `+∞`, `1` for `-∞`. `eq_f64` is `cmp_float = 0`, so never for a NaN. By `⌈y⌉` and `⌊y⌋` |
 
 ## Representation
 

@@ -40,6 +40,8 @@ few limbs, now and then many, each limb an edge value about half the time.
 - **Digits** (#2001): `ndigits0z(0, b) == 0`, and for `x != 0` one more than for `x ÷ b` in a positive base
   or `cld(x, b)` in a negative one; in a positive base `b^(d-1) <= |x| < b^d`; none for a base in `[-1, 1]`;
   `ndigits` is `max(pad, ndigits0z)`.
+- **Compare** (#2001): `cmp`/`==` with `i64` and `u64` agree with the order; with a float, a whole one
+  compares as its integer, a fractional one is never equal, NaN and `+∞` give `-1`, `-∞` gives `1`.
 - **Floats:** `to_f64` is exact below 2^53, flips only the sign bit on negation and keeps order;
   `floor_f64 <= trunc_f64 <= ceil_f64`, a step apart at most, `round_f64` is one of them, and
   `from_f64` has a value just when the float is whole.
