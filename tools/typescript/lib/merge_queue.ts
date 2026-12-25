@@ -131,7 +131,7 @@ export interface PickResult { picked: string[]; stoppedAt: string | null; notes:
 /**
  * Cherry-pick each commit onto the checkout in `cwd`. On a conflict, each conflicted file's diff3 blocks
  * are resolved (`resolveText`); the pick continues only if every block resolved, no marker is left and a
- * Python file still parses. Otherwise it stops there, the conflict in place, for a hand repair.
+ * Python file still parses. A delete/modify or add/add conflict always stops it. Otherwise it stops there, the conflict in place, for a hand repair.
  */
 export function pickAll(run: Runner, cwd: string, shas: string[]): PickResult {
   const picked: string[] = [], notes: string[] = [];
@@ -139,6 +139,10 @@ export function pickAll(run: Runner, cwd: string, shas: string[]): PickResult {
     if (run(["git", "cherry-pick", c], cwd).status === 0) { picked.push(git(run, cwd, "rev-parse", "HEAD")); continue; }
     const files = git(run, cwd, "diff", "--name-only", "--diff-filter=U").split("\n").filter(Boolean);
     if (files.length === 0) return { picked, stoppedAt: c, notes: [...notes, `${c}: failed without conflicts`] };
+    // Only both-modified files are resolved here. A file deleted on one side and changed on the other has
+    // no markers, so it would pass whole: batch B26 re-added a file main had deleted that way.
+    const odd = git(run, cwd, "status", "--porcelain").split("\n").filter(l => /^(DU|UD|AU|UA|DD|AA) /.test(l));
+    if (odd.length > 0) return { picked, stoppedAt: c, notes: [...notes, ...odd.map(l => `${l.slice(3)}: ${l.slice(0, 2)} conflict (deleted or added on one side), for a hand repair`)] };
     let left = false;
     for (const f of files) {
       const path = join(cwd, f);

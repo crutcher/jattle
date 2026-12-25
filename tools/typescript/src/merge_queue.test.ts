@@ -66,6 +66,20 @@ test("picking resolves a row both layers edited apart, and stops on an overlap",
   expect(readFileSync(join(work, "README.md"), "utf8")).toContain("<<<<<<<");
 });
 
+test("a file main deleted and a layer changed stops the pick, never comes back", () => {
+  const { work, commit } = fixture();
+  commit("old.py", "x = 1\n", "add old");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "checkout", "-q", "-b", "layer");
+  const edit = commit("old.py", "x = 2\n", "edit old");
+  git(run, work, "checkout", "-q", "-b", "batch", "main");
+  git(run, work, "rm", "-q", "old.py");
+  git(run, work, "commit", "-q", "-m", "port and delete old");
+  const r = pickAll(run, work, [edit]);
+  expect(r.stoppedAt).toBe(edit);
+  expect(r.notes.join("\n")).toContain("old.py: DU conflict");
+});
+
 test("a PR's own commits skip what main has, by patch or by subject", () => {
   const { work, commit } = fixture();
   git(run, work, "checkout", "-q", "-b", "pr");
