@@ -4,13 +4,13 @@
  * `specs/Allows.antt` (Rattle's module limit), listed in `specs/Lib.antt`, whose crate-wide row (`""`)
  * is `no_more`, `heap_aborts`, `fallible_allocations` or `allocations`. A row may be `unrestricted`
  * only for a test module (one its source declares `#[cfg(test)] mod NAME`), or for a host in `HOSTS`,
- * with its reason. Test packages and unproved crates (drivers) are left out.
+ * with its reason. Test packages and unproved crates (drivers) are left out. The crates, their files
+ * and their test modules are `lib/repo.ts`'s: tracked files only.
  *
  *     bun tools/typescript/src/limits.ts
  */
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
-import { crates, isTestPackage } from "./crate_tests.ts";
+import { crates, isTracked, read, testModules } from "../lib/repo.ts";
+import { isTestPackage } from "./crate_tests.ts";
 
 /** Functions that may do anything, by crate: the hosts at the system's edge (ADR 0002). */
 export const HOSTS: Record<string, Record<string, string>> = {
@@ -29,22 +29,6 @@ export type Row = { path: string; allowance: string };
 /** The rows of an `allowances` table. */
 export function rows(text: string): Row[] {
   return [...text.matchAll(/\(\s*"([^"]*)"\s*,\s*([a-z_]+)\s*\)/g)].map((m) => ({ path: m[1] ?? "", allowance: m[2] ?? "" }));
-}
-
-/** The paths of a crate's test modules: each `#[cfg(test)] mod NAME`, under its file's module path. */
-export function testModules(pkg: string): Set<string> {
-  const out = new Set<string>();
-  const walk = (dir: string) => {
-    for (const e of readdirSync(dir)) {
-      const f = join(dir, e);
-      if (statSync(f).isDirectory()) { walk(f); continue; }
-      if (!f.endsWith(".rt")) continue;
-      const parts = relative(join(pkg, "src"), f).replace(/\.rt$/, "").split("/").filter((x) => !["lib", "mod", "main"].includes(x));
-      for (const m of readFileSync(f, "utf8").matchAll(/#\[cfg\(test\)\]\s*(?:pub )?mod (\w+)/g)) out.add([...parts, m[1]].join("::"));
-    }
-  };
-  if (existsSync(join(pkg, "src"))) walk(join(pkg, "src"));
-  return out;
 }
 
 /** What is wrong with a crate's table, or none. `tests` are its test modules' paths. */
@@ -69,8 +53,9 @@ export function main(): number {
   for (const p of crates()) {
     if (isTestPackage(p.pkg) || /proved = False/.test(p.build)) continue;
     checked++;
-    const t = join(p.pkg, "specs", "Allows.antt"), l = join(p.pkg, "specs", "Lib.antt");
-    bad.push(...problems(p.pkg, existsSync(t) ? readFileSync(t, "utf8") : null, existsSync(l) ? readFileSync(l, "utf8") : null, testModules(p.pkg)));
+    // An untracked spec doesn't count: it is reported missing.
+    const spec = (name: string) => (isTracked(`${p.pkg}/specs/${name}`) ? read(`${p.pkg}/specs/${name}`) : null);
+    bad.push(...problems(p.pkg, spec("Allows.antt"), spec("Lib.antt"), testModules(p)));
   }
   for (const b of bad) console.log(b);
   if (bad.length === 0) console.log(`${checked} proved crates limit what their functions may do`);
