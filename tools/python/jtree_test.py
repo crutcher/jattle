@@ -138,6 +138,14 @@ class SourceTest(unittest.TestCase):
         # `begin` in an index is the first index, and `(;)` a tuple.
         self.refuses("(ref x (block a))", "(ref x (call f (block a)))", "(block-p)")
 
+    def test_docstrings(self):
+        """A docstring is on the line before what it documents, at the top level and in a block (#2076):
+        JuliaSyntax's tree for `"Doc."` then `f(x) = 1` is the first."""
+        self.prints(('(toplevel (doc (string "Doc.") (function-= (call f x) 1)) (call println (call f 1)))',
+                     '"Doc."\nf(x) = 1\nprintln(f(1))\n'),
+                    ('(block (doc (string "D") (= x 1)))', 'begin\n    "D"\n    x = 1\nend'))
+        self.refuses('(doc (string "D"))')
+
     def test_operators_called_by_name(self):
         self.prints(("(call + a b)", "+(a, b)"), ("(call | a)", "|(a)"), ("(call - (... a))", "-(a...)"),
                     ("(call f (& x))", "f(&x)"),
