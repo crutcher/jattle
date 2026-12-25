@@ -346,9 +346,17 @@ is_sure J e b = b.sure || had_to b.maybe
 abbrev pub given_as : Ask → Defs → List Binder → Binder → Option Val
 given_as J D e b = elim b.pin [ some v ↦ cond (is_sure J e b) (some v) none | none ↦ cond (is_sure J e b) (elim (as_told (join (or_else (contained D b) []) b.above)) [
     [] ↦ below_all b.within
-  | t ∷ ts ↦ one_of (typ (union_of (no_repeats (t ∷ ts))))
+  | t ∷ ts ↦ one_of (typ (union_of (kept [] (no_repeats (t ∷ ts)))))
   ]) (below_all b.within) ]
   where
+    -- without those that lie below another
+    kept : List Ty → List Ty → List Ty
+    kept done [] = done
+    kept done (t ∷ ts) = cond (not (open_ty [] t) && below_one (join done ts)) (kept done ts) (kept (join done (t ∷ [])) ts)
+      where
+        below_one : List Ty → Bool
+        below_one [] = false
+        below_one (u ∷ us) = elim (J.below [] t u) [ way _ _ ↦ true | _ ↦ false ] || below_one us
     -- nothing but `Union{}` lies below two concrete types
     below_all : List Ty → Option Val
     below_all (t ∷ u ∷ us) = cond (leaf D t && leaf D u && not (same_ty t u)) (some (typ bottom)) (below_all (u ∷ us))
@@ -523,24 +531,17 @@ below_var J e a v = elim (found (var_ref v) e) [
       elim b.pin [ none ↦ yes e' | some x ↦ elim x [ typ p ↦ apart e' (J.below [] a p) | _ ↦ no ] ]
   ]
 
--- the types that mention one, and the others
-abbrev pub split : List Binder → List Ty → List Ty × List Ty
-split e [] = ([], [])
-split e (t ∷ ts) = let (free, shut) = split e ts in cond (mentions e t) ((t ∷ free, shut)) ((free, t ∷ shut))
-
-abbrev pub into : Ask → List Binder → Ty → List Ty → Answer
-into J e a [] = no
-into J e a (b ∷ bs) = or_try (J.below e a b) (into J e a bs)
-
 -- What's new after a later member did, and only that member said it
 abbrev pub noted_as_maybe : Ty → List Ty → List Binder → List Binder → List Binder
 noted_as_maybe a earlier (b ∷ e) (c ∷ e') = cond (c.sure && not b.sure) (record c { sure = false; maybe = (a, earlier) ∷ c.maybe }) c ∷ noted_as_maybe a earlier e e'
 noted_as_maybe a earlier e e' = e'
 
--- one of these, which mention variables, and some that were tried before
+-- One of these members, in their order, and those with variables that were tried before. One without variables of ours asks nothing of them: if it will
+-- do, no later one is tried.
 abbrev pub one_of_them : Ask → List Binder → Ty → List Ty → List Ty → Answer
 one_of_them J e a earlier [] = no
-one_of_them J e a earlier (b ∷ bs) = or_try (each_way (said earlier) (J.below e a b)) (one_of_them J e a (b ∷ earlier) bs)
+one_of_them J e a earlier (b ∷ bs) = cond (mentions e b) (or_try (each_way (said earlier) (J.below e a b)) (one_of_them J e a (b ∷ earlier) bs))
+  (elim (J.below e a b) [ way e' others ↦ yes e | no ↦ one_of_them J e a earlier bs | unclear why ↦ or_unclear why (one_of_them J e a earlier bs) ])
   where
     said : List Ty → List Binder → List Binder
     said [] e' = e'
@@ -696,16 +697,11 @@ below_by J D e (union a a') b = and_then (J.below e a b) (λ e'. J.below e' a' b
 below_by J D e (every v a) b = below_arms J D e (arms v a) a b
 below_by J D e (var u) (every v b) = or_try (below_open J D e (var u) v b) (J.below e (upper u) (every v b))
 below_by J D e a (every v b) = either (below_open J D e a v b) (elim (alternatives a) [ x ∷ (y ∷ others) ↦ below_each J D e (x ∷ (y ∷ others)) v b | _ ↦ no ])
-below_by J D e a (union b b') = let (free, shut) = split e (members (union b b') []) in
-  -- a member without variables of ours asks nothing of them, so if it will do, no other is tried
-  elim (into J e a shut) [ way e' others ↦ yes e | no ↦ in_free free | unclear why ↦ or_unclear why (in_free free) ]
-  where
-    in_free : List Ty → Answer
-    in_free free = or_try (one_of_them J e a [] free) (elim a [
-        var v ↦ J.below e (upper v) (union b b')
-      | type x ↦ elim x [ typ t ↦ within_kinds e t (is_one_of (members (union b b') [])) | _ ↦ no ]
-      | _ ↦ no
-      ])
+below_by J D e a (union b b') = or_try (one_of_them J e a [] (members (union b b') [])) (elim a [
+    var v ↦ J.below e (upper v) (union b b')
+  | type x ↦ elim x [ typ t ↦ within_kinds e t (is_one_of (members (union b b') [])) | _ ↦ no ]
+  | _ ↦ no
+  ])
 below_by J D e (var v) b = J.below e (upper v) b
 below_by J D e (type x) (type y) = J.equal e x y
 below_by J D e (type (typ t)) b = within_kinds e t (is_one_of (b ∷ []))
@@ -766,12 +762,12 @@ popped [] = []
 popped (b ∷ e) = e
 
 -- a `where` inside a parameter: the same, up to its variable's name. A method finds no value for a variable of which only an upper bound in there says something,
--- or a lower one of a variable that stands in no invariant place
+-- or a lower one of a variable that stands only in tuples
 abbrev pub equal_every : Ask → List Binder → Var → Ty → Var → Ty → Answer
 equal_every J e v p w q =
   and_then (J.equal (record { name = w; pin = some (typ (var v)); contains = []; above = []; within = []; fixed = true; sure = true; maybe = [] } ∷ e) (typ p) (typ q))
     (λ e1. and_then (each_way (sure_if false (popped e1)) (J.equal (popped e1) (typ (upper v)) (typ (upper w))))
-      (λ e2. each_way (sure_if (tight (var_ref w) q) e2) (J.equal e2 (typ (lower v)) (typ (lower w)))))
+      (λ e2. each_way (sure_if (tight (var_ref w) q || elim q [ named n qs ↦ false | _ ↦ true ]) e2) (J.equal e2 (typ (lower v)) (typ (lower w)))))
 
 abbrev pub equal_open : Ask → Defs → List Binder → Ty → Ty → Answer
 equal_open J D e (named n ps) (named m qs) = cond (eqb n m) (all_equal J e (given ps) (given qs)) no
@@ -788,7 +784,7 @@ equal_open J D e p q = no
 abbrev pub equal_var : Ask → List Binder → Val → Var → Answer
 equal_var J e p v = elim (found (var_ref v) e) [
     none ↦ apart e (same_param J p (typ (var v)))
-  | some b ↦ elim b.pin [ none ↦ yes (changed (var_ref v) (λ c. record c { pin = some p; sure = true }) e) | some x ↦ apart e (same_param J x p) ]
+  | some b ↦ elim b.pin [ none ↦ yes (changed (var_ref v) (λ c. record c { pin = some p; sure = true }) e) | some x ↦ apart (changed (var_ref v) (λ c. record c { sure = true }) e) (same_param J x p) ]
   ]
 
 abbrev pub equal_by : Ask → Defs → List Binder → Val → Val → Answer

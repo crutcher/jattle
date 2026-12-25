@@ -36,7 +36,7 @@
 
 ## How to read it
 
-Somebody who had never seen it read all of it and estimated the hours. **Two days are enough for the core:** this page, SHAPES, then `State`, `Lists`, `Maps` (its first page), `Verbs`, `Rows`, `Types`, `Step`, `Run`, `Calls`, in this order: about 14 hours. The rows of the table are another two or three days, to be looked up rather than read. `Choice` and `Specific`, which method wins, take eleven hours by themselves: read them only if you doubt an answer. Everything written by hand is six to seven days.
+Somebody who had never seen it read all of it and estimated the hours. **Two days are enough for the core:** this page, SHAPES, then `State`, `Lists`, `Maps` (its first page), `Verbs`, `Rows`, `Types`, `Step`, `Run`, `Calls`, in this order: about 14 hours. The rows of the table are another two or three days, to be looked up rather than read. `Choice` and `Specific`, which method wins, took eleven hours by themselves when they were a third shorter: read them only if you doubt an answer. Everything written by hand is about seven days.
 
 Two things belong to the definition and stand elsewhere: Rattle's library for floats, and [tools/export.jl](tools/export.jl), which turns rc1's `Base` into the declarations and events of an image.
 
