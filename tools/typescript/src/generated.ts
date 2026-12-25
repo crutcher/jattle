@@ -60,6 +60,7 @@ export function generators(): Generator[] {
         `${cratePath("unicode")}/src/grapheme_table.rt`,
         `${cratePath("unicode")}/specs/GraphemeTable.antt`,
         `${cratePath("unicode")}/src/grapheme_samples.rt`,
+        `${cratePath("unicode")}/src/bidi_samples.rt`,
       ],
       needs: "julia",
     },
