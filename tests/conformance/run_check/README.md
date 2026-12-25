@@ -53,9 +53,9 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret` 
   for byte; a `float` one by the float relation (docs/design/fidelity.md, "Float and exact tests"):
   each Float64 that `show` writes within 4 ULPs, any NaN equal to any NaN, `Inf` only to `Inf`, all
   other text byte for byte. Here a Float32 agrees only with its own text, which is stricter; Verne
-  prints none yet. **Deferred (#1571):** the renaming modes, `worlds`, `gensyms` and `addresses`,
-  aren't applied in-process yet: a program that names one fails here, saying so. `paths`, `frames` and
-  `merged` already hold (Verne names the file `FILE` and writes no stack trace; `merged` is
+  prints none yet. The renaming modes, `worlds`, `gensyms` and `addresses` (#1571), rename Verne's
+  text as compare.ts renamed Julia's when it was recorded; both sides run the cases of
+  [`rename_cases.txt`](../rename_cases.txt). `paths`, `frames` and `merged` already hold (Verne names the file `FILE` and writes no stack trace; `merged` is
   `binary_check.py`'s).
   Each `.out` file is the status line, then the warnings (none for most), then what the program printed. `tests/conformance/regenerate.sh` writes it by running
   `julia FILE`, and presubmit checks that regenerating changes nothing.

@@ -11,6 +11,7 @@ import {
   floatsAgree,
   floatTokens,
   main,
+  type Mode,
   profileDifferences,
   STRUCTURE_CASES,
   STRUCTURE_RECORDED,
@@ -177,6 +178,33 @@ function compareCases(): { line: number; verdict: string; expected: string; ours
   }
   return cases;
 }
+
+/** The rows of tests/conformance/rename_cases.txt, which run_check's `the_renaming_modes` runs too (#1571). */
+function renameCases(): { line: number; modes: string; text: string; renamed: string }[] {
+  const text = readFileSync(join(ROOT, "tests", "conformance", "rename_cases.txt"), "utf8");
+  const cases = [];
+  for (const [i, line] of text.split("\n").entries()) {
+    if (line === "" || line.startsWith("#")) continue;
+    const fields = line.split(" | ");
+    if (fields.length !== 3) throw new Error(`rename_cases.txt:${i + 1}: not MODES | TEXT | RENAMED`);
+    const [modes, before, renamed] = fields.map((f) => f.replace(/^ +| +$/g, "").replaceAll("\\n", "\n")) as [string, string, string];
+    cases.push({ line: i + 1, modes, text: before, renamed });
+  }
+  return cases;
+}
+
+describe("the renaming modes' shared cases (#1571)", () => {
+  const cases = renameCases();
+  const latin1 = (s: string) => Buffer.from(s, "utf8").toString("latin1");
+  test("the shared case file reads, and names every renaming mode", () => {
+    expect(cases.length).toBeGreaterThan(15);
+    for (const m of ["worlds", "gensyms", "addresses"]) expect(cases.some((c) => parseModes(c.modes).includes(m as Mode))).toBe(true);
+  });
+  test.each(cases)("rename_cases.txt:$line: $modes", ({ modes, text, renamed }) => {
+    // As `normalize` takes output: bytes, a character each.
+    expect(normalize(latin1(text), parseModes(modes), { path: "/nowhere/x.jl", home: "" })).toBe(latin1(renamed));
+  });
+});
 
 describe("the float relation (`float`, #1634)", () => {
   // The verdicts both implementations are held to. The tests after it hold compare.ts's reasons.
