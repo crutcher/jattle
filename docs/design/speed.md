@@ -7,24 +7,25 @@ for later is frontier RFC 10 (#920); this page is its first stage (#1173).
 ## How fast it is
 
 CPU seconds on the programs in [`tests/bench`](../../tests/bench/README.md), each the median of 11 runs
-that took turns, on 25 December 2026, for `main` at `cbaa0884`. Julia is `julia --compile=min`, its own
-interpreter, and 0.02 s of each of its times is its start.
+that took turns, on 25 December 2026: `main` at `cbaa0884`, then with each change here added in turn. Julia
+is `julia --compile=min`, its own interpreter, and 0.02 s of each of its times is its start.
 
-| Program | What it does | `verne` | Julia |
-|---|---|---|---|
-| `nested` | 400,000 turns of integer arithmetic | 3.53 | 0.17 |
-| `collatz` | 388,000 turns with a branch | 3.70 | 0.29 |
-| `fib` | 243,000 calls of one method | 1.31 | 0.08 |
-| `dispatch` | 90,000 calls among four methods | 0.39 | 0.05 |
-| `fields` | 50,000 turns that set a mutable struct's fields | 0.55 | 0.14 |
-| `many_functions` | 2,000 calls, with 500 other functions defined | 0.79 | 0.06 |
+| Program | What it does | At first | O3 | Julia |
+|---|---|---|---|---|
+| `nested` | 400,000 turns of integer arithmetic | 3.53 | 1.72 | 0.17 |
+| `collatz` | 388,000 turns with a branch | 3.70 | 1.78 | 0.29 |
+| `fib` | 243,000 calls of one method | 1.31 | 0.64 | 0.08 |
+| `dispatch` | 90,000 calls among four methods | 0.39 | 0.20 | 0.05 |
+| `fields` | 50,000 turns that set a mutable struct's fields | 0.55 | 0.26 | 0.14 |
+| `many_functions` | 2,000 calls, with 500 other functions defined | 0.79 | 0.51 | 0.06 |
 
-`cbaa0884` doesn't have #1092. On `main` at `bbcc5259`, which does, `many_functions` takes 0.07 s, and the
-other programs take about the same as above.
+`cbaa0884` doesn't have #1092. On `main` at `bbcc5259`, which does, `many_functions` takes 0.07 s before
+these changes, and the other programs take about the same as above.
 
 ## Where the time goes
 
-What the processor was running when sampled about a thousand times a second, by the function it was in.
+What the processor was running when sampled about a thousand times a second, by the function it was in,
+before any of the changes here.
 
 | | `nested` | `fib` | `dispatch` |
 |---|---|---|---|
@@ -43,7 +44,9 @@ Three things stand out, and none of them is the evaluator's own work.
 - **Arguments are copied in case of an error.** A `MethodError` lists the call's arguments, so
   `builtins::call` copies them before it knows whether there is an error. A sum or a comparison does it
   twice, once for the call and once for its step of the fold.
-- **`verne` is a dev build.** Rattle's O3 is proved by the same theorem.
+- **`verne` was a dev build.** It is built at O3 now, which the same theorem proves. The step that compiles
+  it takes 3.8 s, not 3.5, of the 12 s that an edit in `cli` takes to rebuild. Optimizing all the crates as
+  one (`whole_program`) gained nothing that could be measured once the rest was done, so it is off.
 
 `many_functions` is another matter. Each call there looks at every method of the program, which #1175 is
 about. Until #1092 it also read the whole type store for each method, which was most of its time.
