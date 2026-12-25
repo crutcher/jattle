@@ -8,7 +8,7 @@
 -- - `code`: the four together. `rec-same`: the recursion's run is the machine's, at every limit.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.Bool use ltb
-from native.List use length, get_elem?, take, length-map
+from native.List use length, get_elem?, take, length-map, length-append
 from std.Bool use true, false
 from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
 from std.Logic use ◌⊎◌, inl, inr
@@ -154,38 +154,42 @@ fair-move lim ci bs s f ef r =
 
 -- ---- One move under two limits
 
--- No room under the first, where the second goes on: the run ends, having written what the second's state has.
-abbrev Over : Moved → Moved → Type 0
-Over x y = (m : Machine) × (s : State) × (x ≡ stopped (finished (thrown stack_overflow)) m) × (y ≡ going s) × (trace_of (State.m s) ≡ trace_of m)
+-- No room under the first (`lim`), where the second goes on: the run ends, with the process that the second's state has, and one caller too many.
+abbrev pub Over : ℕ → Moved → Moved → Type 0
+Over lim x y = (m : Machine) × (s : State) × (x ≡ stopped (finished (thrown stack_overflow)) m) × (y ≡ going s)
+  × (Machine.process (State.m s) ≡ Machine.process m) × (lim < length (State.callers s))
+
+full : {lim : ℕ} (n : ℕ) → ltb n lim ≡ false → lim ≤ n
+full n h = grind
 
 over-moved : (lim lim2 : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k i f : ℕ) (cs : List Suspended) (c : SControl) (m : Machine)
     → (ltb (length cs) lim ≡ true → ltb (length cs) lim2 ≡ true)
-    → (moved lim ci bs k i f cs c m ≡ moved lim2 ci bs k i f cs c m) ⊎ Over (moved lim ci bs k i f cs c m) (moved lim2 ci bs k i f cs c m)
+    → (moved lim ci bs k i f cs c m ≡ moved lim2 ci bs k i f cs c m) ⊎ Over lim (moved lim ci bs k i f cs c m) (moved lim2 ci bs k i f cs c m)
 over-moved lim lim2 ci bs k i f cs (plain next) m r = inl refl
 over-moved lim lim2 ci bs k i f cs (plain (jump l)) m r = inl refl
 over-moved lim lim2 ci bs k i f cs (plain (returned v)) m r = inl refl
 over-moved lim lim2 ci bs k i f cs (s_call b fr dst) m r =
   let x = moved lim ci bs k i f cs (s_call b fr dst) m in
   let y = moved lim2 ci bs k i f cs (s_call b fr dst) m in
-  elim (body_at bs b) as (λ o. body_at bs b ≡ o → (x ≡ y) ⊎ Over x y) [
+  elim (body_at bs b) as (λ o. body_at bs b ≡ o → (x ≡ y) ⊎ Over lim x y) [
     | none ↦ λ e. inl (rw (e) refl)
-    | some c2 ↦ λ e. elim (ltb (length cs) lim) as (λ o. ltb (length cs) lim ≡ o → (x ≡ y) ⊎ Over x y) [
+    | some c2 ↦ λ e. elim (ltb (length cs) lim) as (λ o. ltb (length cs) lim ≡ o → (x ≡ y) ⊎ Over lim x y) [
         | true ↦ λ h. inl (rw (e, h, r h) refl)
-        | false ↦ λ h. elim (ltb (length cs) lim2) as (λ o. ltb (length cs) lim2 ≡ o → (x ≡ y) ⊎ Over x y) [
+        | false ↦ λ h. elim (ltb (length cs) lim2) as (λ o. ltb (length cs) lim2 ≡ o → (x ≡ y) ⊎ Over lim x y) [
             | false ↦ λ h2. inl (rw (e, h, h2) refl)
             | true ↦ λ h2.
                 let o = overflow-ends lim ci bs k i f cs b fr dst m c2 e h in
                 inr (o.0, record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []) }, o.1, rw (e, h2) refl,
-                  ap Process.trace (sym o.2))
+                  sym o.2, omega (length-append cs (suspend k i f m dst ∷ []), full (length cs) h))
           ] refl
       ] refl
   ] refl
 
-over-move : (lim lim2 : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State)
+pub over-move : (lim lim2 : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State)
     → (ltb (length (State.callers s)) lim ≡ true → ltb (length (State.callers s)) lim2 ≡ true)
-    → (move lim ci bs s ≡ move lim2 ci bs s) ⊎ Over (move lim ci bs s) (move lim2 ci bs s)
+    → (move lim ci bs s ≡ move lim2 ci bs s) ⊎ Over lim (move lim ci bs s) (move lim2 ci bs s)
 over-move lim lim2 ci bs s r =
-  let G : Type 0 = (move lim ci bs s ≡ move lim2 ci bs s) ⊎ Over (move lim ci bs s) (move lim2 ci bs s) in
+  let G : Type 0 = (move lim ci bs s ≡ move lim2 ci bs s) ⊎ Over lim (move lim ci bs s) (move lim2 ci bs s) in
   elim (State.fuel s) as (λ x. State.fuel s ≡ x → G) [
     | zero ↦ λ ef. inl (rw (ef) refl)
     | suc f ↦ λ ef. elim (code_at ci bs (State.code s)) as (λ x. code_at ci bs (State.code s) ≡ x → G) [
@@ -204,7 +208,7 @@ over-move lim lim2 ci bs s r =
 -- ---- Moves, and the nodes that they show
 
 -- One caller's room more than there are callers.
-abbrev room : State → ℕ
+abbrev pub room : State → ℕ
 room s = suc (length (State.callers s))
 
 mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
@@ -231,7 +235,7 @@ mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
       ∙ watch-events ci bs (trace_of m) (stopped r (hushed m)) 1 ∙ ap (then_see (trace_of m)) end
       ∙ ap (λ es. (es, some (r, hushed m))) (append-nil (trace_of m))
 
-  room-true : (s : State) → ltb (length (State.callers s)) (room s) ≡ true
+  pub room-true : (s : State) → ltb (length (State.callers s)) (room s) ≡ true
   room-true s = grind
 
   -- **Any number of moves, under any limits, is a look at the tree.**
@@ -248,7 +252,7 @@ mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
           | inr o ↦
               let es = trace_of (State.m o.1) in
               subst (Seen_as s) (sym (ap next o.2))
-                (inr (calls, refl, (suc (past es 0), seen-going s o.1 f 0 ef o.3 ∙ ap (λ l. (l, none)) (append-nil es ∙ o.4))))
+                (inr (calls, refl, (suc (past es 0), seen-going s o.1 f 0 ef o.3 ∙ ap (λ l. (l, none)) (append-nil es ∙ ap Process.trace o.4))))
           | inl same ↦ elim (move lim ci bs s) as (λ x. move lim ci bs s ≡ x → G) [
               | stopped r m ↦ λ q.
                   let fair : Fair_end r = subst Fair_moved (sym same ∙ q) (fair-move (room s) ci bs s f ef (room-true s)) in
@@ -356,7 +360,7 @@ mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
       | inr o ↦
           let r = goes-on n2 lim2 (richer d o.1) in
           subst (λ x. Grown x y) (sym (ap next o.2))
-            (inr (calls, refl, r.0, ap (λ x. trace_of x.1) (onward o.1 o.3) ∙ r.1 ∙ ap (λ l. l ++ r.0) o.4))
+            (inr (calls, refl, r.0, ap (λ x. trace_of x.1) (onward o.1 o.3) ∙ r.1 ∙ ap (λ l. l ++ r.0) (ap Process.trace o.4)))
       | inl same ↦ elim (move lim ci bs s) as (λ x. move lim ci bs s ≡ x → G) [
           | going u ↦ λ q.
               subst (λ x. Grown x y) (sym (ap next q)) (subst (Grown (s_go n lim ci bs u)) (sym (onward u (sym same ∙ q))) (grown n n2 lim lim2 d omega le2 u))
@@ -388,7 +392,7 @@ code_end bs x = pure (means_end x.0, left_by bs x.1)
 abbrev pub code_tree : CodeInfo → Option (List CodeInfo) → Process → Tree Writes (Means Stop Value)
 code_tree ci bs p = meaning ci bs (begin ci 0 p) >>= code_end bs
 
-not-limited : {l : Limit} (r : SStep Stop Value) → as_run r ≡ stop (limited l) → ⊥
+pub not-limited : {l : Limit} (r : SStep Stop Value) → as_run r ≡ stop (limited l) → ⊥
 not-limited (done v) e = absurd (cc (e))
 not-limited (stop x) e = absurd (cc (e))
 
