@@ -11,6 +11,6 @@ In [`rfc02/definition`](https://github.com/crutcher/verne/tree/rfc02/definition/
 | on types | what a primitive may give for arguments of these types | not tried |
 | as code | the primitive printed as Rattle, for a compiled loop or a GPU | not tried; the verbs' continuations are functions, so the program would have to be data first |
 
-`metered` answers a question that two designs had left open: how can a limit bound a move that does any amount of work? If the host lets a primitive through, it does what the definition says (`answers_right`). If not, nothing has happened, since a move is done whole. And a host with more room lets it through too, with the same answer and the same state (`larger_room`). What a primitive computes between two verbs, such as a big product or a question about types, isn't counted.
+`metered` answers a question that two designs had left open: how can a limit bound a move that does any amount of work? If the host lets a primitive through, it does what the definition says (`answers_right`). If not, nothing has happened, since a move is done whole. And a host with more room lets it through too, with the same answer and the same state (`larger_room`). What a primitive computes between two verbs, such as a big product or a question about types, isn't counted. Nor are the frame of a call, a tuple or an immutable struct, since no verb makes them: so this alone doesn't bound a program's memory.
 
 To check it, put `Metered.antt` into `src/` of the definition's folder, name it in `src/Lib.antt`, and run `./check.sh`.

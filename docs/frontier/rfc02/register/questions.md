@@ -27,6 +27,9 @@
 | Q12 | open | Do interaction trees make the *second* proof about a program that talks cheaper than the first: a second effect, a second host? | one method that asks and answers, two hosts, then one more kind of question; over trees and over data | our measurement that favoured data used programs that ask nothing |
 | Q13 | open | Can the binary itself promise that every byte it writes is what the program means, for programs that never end too? | the contract of our toy, on `verne`'s own loop | today its contract says nothing (`ghost told = ⊤` in `main.rt`) |
 | Q14 | open | Could a primitive's program be *data*, so that one proved evaluator of verbs runs them all, and they can be printed as code? | write ten of them in a small first-order language, and prove that it means the same | `Do` holds functions today |
+| Q15 | open | When are two states the same to everybody who can look? The engine contract asks for equal states, with the count of objects and those that nobody can reach, so a fast `push!` can't sign it | a relation up to names, addresses and garbage, that every verb respects | `rfc02/definition`, `LANES.md`: thought true, not proved; false for programs that ask for an address or an `objectid` |
+| Q16 | open | How many programs does the definition itself run right, in the proof checker? | all that can be wrapped of `main`'s 189, and the 1,008 documentation examples | of 20 picked by script 15 end as in rc1, none differs, 5 weren't done after 7 minutes |
+| Q17 | open | How many programs run with Verne's own parser and lowerer in front of Julia's `Base`? | its lowered code on `kernel` | never tried: C7 used Julia's own front end as data |
 
 ## Assumptions
 
