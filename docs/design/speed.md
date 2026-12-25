@@ -10,14 +10,14 @@ CPU seconds on the programs in [`tests/bench`](../../tests/bench/README.md), eac
 that took turns, on 25 December 2026: `main` at `cbaa0884`, then with each change here added in turn. Julia
 is `julia --compile=min`, its own interpreter, and 0.02 s of each of its times is its start.
 
-| Program | What it does | At first | O3 | Julia |
-|---|---|---|---|---|
-| `nested` | 400,000 turns of integer arithmetic | 3.53 | 1.72 | 0.17 |
-| `collatz` | 388,000 turns with a branch | 3.70 | 1.78 | 0.29 |
-| `fib` | 243,000 calls of one method | 1.31 | 0.64 | 0.08 |
-| `dispatch` | 90,000 calls among four methods | 0.39 | 0.20 | 0.05 |
-| `fields` | 50,000 turns that set a mutable struct's fields | 0.55 | 0.26 | 0.14 |
-| `many_functions` | 2,000 calls, with 500 other functions defined | 0.79 | 0.51 | 0.06 |
+| Program | What it does | At first | O3 | Names | Julia |
+|---|---|---|---|---|---|
+| `nested` | 400,000 turns of integer arithmetic | 3.53 | 1.72 | 0.34 | 0.17 |
+| `collatz` | 388,000 turns with a branch | 3.70 | 1.78 | 0.36 | 0.29 |
+| `fib` | 243,000 calls of one method | 1.31 | 0.64 | 0.23 | 0.08 |
+| `dispatch` | 90,000 calls among four methods | 0.39 | 0.20 | 0.10 | 0.05 |
+| `fields` | 50,000 turns that set a mutable struct's fields | 0.55 | 0.26 | 0.09 | 0.14 |
+| `many_functions` | 2,000 calls, with 500 other functions defined | 0.79 | 0.51 | 0.51 | 0.06 |
 
 `cbaa0884` doesn't have #1092. On `main` at `bbcc5259`, which does, `many_functions` takes 0.07 s before
 these changes, and the other programs take about the same as above.
@@ -38,9 +38,10 @@ before any of the changes here.
 
 Three things stand out, and none of them is the evaluator's own work.
 
-- **`+` is looked up as a type.** Lowering writes `a + b` as a call of the global `Main.+`. Main has none,
-  so `base_name` asks what Base gives, and it asks `type_value` first. That builds the declaration of each
-  of the 36 builtin types, name and all, to compare it with `+`. Every operator pays this on every turn.
+- **`+` was looked up as a type.** Lowering writes `a + b` as a call of the global `Main.+`. Main has none,
+  so `base_name` asks what Base gives, and it asks `type_value` first. That built the declaration of each
+  of the 36 builtin types, name and all, to compare it with `+`. Every operator paid this on every turn.
+  Now a name that doesn't start with a capital is no type's, and isn't searched for.
 - **Arguments are copied in case of an error.** A `MethodError` lists the call's arguments, so
   `builtins::call` copies them before it knows whether there is an error. A sum or a comparison does it
   twice, once for the call and once for its step of the fold.
