@@ -8,7 +8,7 @@ lines into words, and reads and writes numbers and bytes in hex. It is proved, t
 aren't, and it is thin: each part calls something proved elsewhere.
 
 **Use it when** a driver reads operations from standard input and writes answers for
-`tools/python/difftest.py` or a spec tool.
+`tools/typescript/src/difftest.ts` or a spec tool.
 
 **Not for** code that ships: `hex_nat` panics on a bad operand, on purpose. `verne`'s `main` and
 `show::report` call `io::write_all` themselves.
@@ -59,13 +59,13 @@ drivers that evaluate depend on `eval` (#1098).
   and `put_hex_bytes`; and a text in Python's form (no leading `0` digit, so maybe an odd number) through
   `hex_text`; any bytes, leading zeros too, through `put_hex_bytes` and `hex_bytes`, and `hex_bytes`
   agreeing with `hex_text` on a text in Python's form.
-- **Through the drivers:** every differential test (`tools/python/difftest.py CRATE`) sends its operands
+- **Through the drivers:** every differential test (`tools/typescript/src/difftest.ts CRATE`) sends its operands
   through `hex_nat`, `hex_word` or `hex_text`, and compares the answers with Julia's. A bug here shows as
   a difference in every crate at once.
 
 ## Pitfalls
 
-- **A malformed operand panics,** which `difftest.py` reports as the driver's exit status.
+- **A malformed operand panics,** which `difftest.ts` reports as the driver's exit status.
 - **`hex_word` drops all but the lowest 64 bits,** with no error.
 - **`hex_text` can't give a text that starts with a zero byte,** since the text is a number: `00ff` and
   `ff` are the same one. Read such a program with `hex_bytes`, and have difftest write it as a `Program` (#1657).

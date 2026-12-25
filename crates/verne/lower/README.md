@@ -520,7 +520,7 @@ programs of them for `difftest lower run`.
   warning without its lookup, the top scope's assignments as declared globals, a neutral block's
   hardness forgotten, the top scope's globals counted, the environment not restored, `local-def`s
   found before `local`s, and globals checked from the first.
-- **The differential test:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `lower` runs
+- **The differential test:** [`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `lower` runs
   [`driver`](driver) on one top-level expression with some of `x`, `y`, `z`, `i` already globals
   (`scopetle`: assignments, `+=`, reads, `local` and `global` with and without values, `let`, `for`
   with one or two specs, `while false`, `if`, `begin`, nested), and compares its locals, warnings and

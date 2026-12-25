@@ -1,7 +1,7 @@
 # syntax_driver_unproved: syntax's checks, a line at a time
 
 Runs [`syntax`](..)'s checks on lines of standard input, for the differential test against
-JuliaSyntax ([`tools/python/difftest.py`](../../../../tools/python/difftest.py) `syntax`). The checks are proved; this
+JuliaSyntax ([`tools/typescript/src/difftest.ts`](../../../../tools/typescript/src/difftest.ts) `syntax`). The checks are proved; this
 driver is unproved because it only reads and writes, through
 [`driver`](../../../../tests/driver)'s IO helpers.
 
@@ -48,7 +48,7 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
   - `validate`: each diagnostic, in order, as `first,last,warning|error,message;`, counting bytes
     from 1, or `-` for none.
 - **A line of fewer than two words gives no output line,** so the answers no longer line up with the
-  input; `difftest.py` stops when the counts differ.
+  input; `difftest.ts` stops when the counts differ.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.
 
 ## How it is checked
@@ -57,7 +57,7 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
   whole input, and the tests check `respond` on cases from the regression file, against what the driver
   wrote for them when the difftest agreed with Julia.
 - **Unproved,** and not tested on its own: only through the differential test.
-- **The differential test:** `tools/python/difftest.py syntax` builds the driver, runs its regressions
+- **The differential test:** `tools/typescript/src/difftest.ts syntax` builds the driver, runs its regressions
   ([`tests/difftest/syntax/regressions.txt`](../../../../tests/difftest/syntax/regressions.txt)) and
   generated literals through it and through Julia's oracle
   ([`tools/julia/difftest/oracle.jl`](../../../../tools/julia/difftest/oracle.jl), with
@@ -65,7 +65,7 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
   shrunk. The oracle reads a literal's kind from JuliaSyntax's raw lexer (`JuliaSyntax.Tokenize`):
   `JuliaSyntax.tokenize` validates too, and an overflowing literal then has an error kind.
 - **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
-  `crates/verne/syntax/`, `tools/python/difftest.py` or its oracle (`tools/julia/difftest/`) changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`)
+  `crates/verne/syntax/`, `tools/typescript/src/difftest.ts` or its oracle (`tools/julia/difftest/`) changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`)
   isn't on the PATH ([PITFALLS.md](../../../../docs/PITFALLS.md)).
 - **The operation tables:** `tools/python/difftest_test.py` checks that the operations this driver names
   are those of `difftest.py` and of `syntax.jl`.

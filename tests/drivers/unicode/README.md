@@ -2,7 +2,7 @@
 
 Runs [`unicode`](../../../crates/util/unicode)'s functions on code points read from standard input, for
 the comparisons with Julia: [`tools/shell/unicode_check.sh`](../../../tools/shell/unicode_check.sh), on
-every code point (#1452), and [`tools/python/difftest.py`](../../../tools/python/difftest.py) `unicode`,
+every code point (#1452), and [`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `unicode`,
 on generated ones. It is proved, by the pattern of [`nat_driver`](../nat) (#1049, #1883): its answer
 to its input is total and never panics, and each one-code-point answer is `unicode`'s spec. Its IO is
 [`driver`](../../driver)'s, which is std's.
@@ -58,7 +58,7 @@ printf 'isspace 3000\ncategory 41\nruns isspace\n' | bazel-bin/tests/drivers/uni
   function through it and through `unicode.jl` under the reference Julia (`tools/reference_julia`, by
   `julia_probe.sh`), and requires the two to be the same; a difference names the function and the first
   run that differs. It takes a few seconds once the driver is built, so the full presubmit runs it.
-- **The differential test:** `tools/python/difftest.py unicode` runs generated code points (ASCII,
+- **The differential test:** `tools/typescript/src/difftest.ts unicode` runs generated code points (ASCII,
   Latin-1, the BMP, the planes above, the surrogates' edges, U+10FFFF and past it, and past 0x1fffff)
   through the driver and Julia's oracle, one at a time, for regressions and a quick look; the presubmit
   runs it with the other crates'.

@@ -124,7 +124,7 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43). Or w
   and `textwidth` on every code point from 0 to 0x1fffff (Julia's `Char`s that aren't malformed),
   through `tests/drivers/unicode`, and compares their runs with the reference Julia's, byte for byte;
   none differ (10,228 runs and ends, on 2026-12-25). The full presubmit runs it, a few seconds, and
-  `tools/python/difftest.py unicode` runs generated code points one at a time.
+  `tools/typescript/src/difftest.ts unicode` runs generated code points one at a time.
   The category table is Julia's `category_code` on every code point from 0 to 0x1fffff, read the same
   way; the generator first checks that `category_code` of each `Char` is that of its code point. The
   width table is Julia's `textwidth` of each `Char` from 0 to 0x1fffff.

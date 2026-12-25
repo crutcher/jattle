@@ -249,13 +249,14 @@ PY
   fi
 
   if have_julia; then
-    # The generators (difftest.py, over jtree.py), and what the drivers or the oracles share, test
-    # every crate; an oracle's own table, its crate.
-    shared='tools/python/(difftest|jtree)\.py|tools/python/difftest_gens/(common|__init__)\.py|tools/julia/difftest/(oracle|programs|specificity)\.jl'
+    # The engine (difftest.ts, over lib/pipes.ts), the generators (difftest_gens, over jtree.py, served
+    # by difftest_cases.py), and what the drivers or the oracles share, test every crate; an oracle's own
+    # table, its crate.
+    shared='tools/typescript/src/difftest\.ts|tools/typescript/lib/pipes\.ts|tools/python/(difftest|difftest_cases|jtree)\.py|tools/python/difftest_gens/(common|__init__)\.py|tools/julia/difftest/(oracle|programs|specificity)\.jl'
     for crate in $(python3 -c 'import sys; sys.path.insert(0, "tools/python"); import difftest; print(" ".join(sorted(difftest.CRATES)))'); do
       if echo "$changed" | grep -qE "^($(bun tools/typescript/src/crate_dirs.ts "$crate")/|tests/drivers/$crate/|tests/driver/|tools/julia/difftest/$crate\.jl\$|tools/python/difftest_gens/$crate\.py\$|($shared)\$)"; then
         step "A short comparison of $crate with Julia $reference_julia"
-        tools/python/difftest.py "$crate" --fuzz 500 --seed 1 || fail "$crate differs from Julia"
+        bun tools/typescript/src/difftest.ts "$crate" --fuzz 500 --seed 1 || fail "$crate differs from Julia"
       fi
     done
   fi
@@ -309,7 +310,7 @@ if [ $build = yes ] && have_julia; then
   for crate in $crates; do
     while [ "$(jobs -rp | wc -l)" -ge "$(limit)" ]; do wait -n || true; done
     # The subshell has the script's `set -e`, so the status is kept by `||`, not read after.
-    ( "${capped[@]}" tools/python/difftest.py "$crate" --no-build --fuzz 5000 --seed 1 > "$logs/$crate.log" 2>&1 \
+    ( "${capped[@]}" bun tools/typescript/src/difftest.ts "$crate" --no-build --fuzz 5000 --seed 1 > "$logs/$crate.log" 2>&1 \
         && echo 0 > "$logs/$crate.code" || echo $? > "$logs/$crate.code" ) &
   done
   wait

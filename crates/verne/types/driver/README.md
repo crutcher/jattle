@@ -1,7 +1,7 @@
 # types_driver_unproved: types built and printed, a line at a time
 
 Builds types from small programs with [`types`](..)' normal forms, and prints them, for the
-differential test against Julia ([`tools/python/difftest.py`](../../../../tools/python/difftest.py) `types`, #561).
+differential test against Julia ([`tools/typescript/src/difftest.ts`](../../../../tools/typescript/src/difftest.ts) `types`, #561).
 The normal forms (`normal::union_of`, `normal::tuple_of`) and the printing (`show::show_type`) are
 proved; this driver is unproved because it only reads and writes.
 
@@ -42,7 +42,7 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   (`top where U`); one left open makes the program unreadable. The declarations hold
   `AbstractVector{L}` and `AbstractVector{AbstractVector{L}}` for `L` among `Int64`, `Integer`, `Bool`
   and `Float64` (made by `instantiate`), so their closings find an instance.
-- **`subinner p`** (#1518): `subopen` by another name, so that `difftest.py types --only subinner` runs
+- **`subinner p`** (#1518): `subopen` by another name, so that `difftest.ts types --only subinner` runs
   the generator aimed at inner ∀s (`gen_subinner_program`).
 - **`subarm p`** (#1518): `subopen` by another name, for the generator aimed at Julia's ∀ arm split
   (`gen_subarm_program`). Bound codes 4, 5 and 6 are `<:Union{Int64,Float64}`, `<:Union{DataType,UnionAll}`
@@ -70,5 +70,5 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   wrote for them when the difftest agreed with Julia.
 - **Unproved:** it only parses the programs and writes the answers. What it prints comes from
   `sub_env` (for `subenv`), `search_open` (for `subopen`), `apply_g`, `apply_tuple_g`, `union_g` and `show_open` (for `gnorm`), `union_of`, `tuple_of`, `show_type`, `is_subtype_fast` (for `sub`), `more_specific` (for `ms`), `dispatch::dispatch` (for `dispatch`), the flags and `isbits`, and the type-hash rule (for `thash`), each proved to its spec.
-- **Against Julia:** `tools/python/difftest.py types` compares every answer with Julia's. A driver that
+- **Against Julia:** `tools/typescript/src/difftest.ts types` compares every answer with Julia's. A driver that
   mapped `Real` to `Integer` made 181 of 1,000 cases differ.

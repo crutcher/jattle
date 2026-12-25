@@ -60,7 +60,7 @@ within half a unit) and the cases of the bits (`bits-normal`, `bits-edge` at the
   dropping an element, and a false lemma on lengths). Recursion over a tuple's elements (`same`,
   `clone`, `drop`, `show_value`) ends by `size` (`proofs/Values.antt`). `==`'s laws (symmetric and
   transitive) are proved by mutual induction in `proofs/Impls.antt`.
-- **The differential test:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `base` runs each `Int64`
+- **The differential test:** [`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `base` runs each `Int64`
   builtin through [`driver`](driver) on edge words and shift counts (small, around 64, negative),
   against Julia's `Int64` ([`tools/julia/difftest/base.jl`](../../../tools/julia/difftest/base.jl)), with
   regressions at `typemin ÷ -1`, zero divisors, the signs of `fld`, `cld` and `mod`, and large shifts.

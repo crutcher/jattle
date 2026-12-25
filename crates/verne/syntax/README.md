@@ -85,7 +85,7 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   (`--corpus`), on texts, and on random texts (`--fuzz`).
   [`tools/typescript/src/spec_tree.ts`](../../../tools/typescript/src/spec_tree.ts) checks that Julia's own trees in the corpus are
   `well_formed` (312 of 312 at the split, #143). Both are run by hand, not by presubmit.
-- **Float literals and escapes against Julia:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `syntax`
+- **Float literals and escapes against Julia:** [`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `syntax`
   runs `validate::float_check` through [`driver`](driver) on literals biased to the edges of
   Float64's and Float32's ranges, `escapes::unescape` on texts dense with escapes, `escapes::string_value` (plain, raw and a raw
   command's) on the same and `char_value` on character literals' texts (#70), and

@@ -1,7 +1,7 @@
 # eval_driver_unproved: M4 programs and builtins, a line at a time
 
 Runs M4 programs, and calls [`eval`](..)'s builtins, on lines of standard input, for the differential test against Julia
-([`tools/python/difftest.py`](../../../../tools/python/difftest.py) `eval`). The interpreter is proved; this driver is
+([`tools/typescript/src/difftest.ts`](../../../../tools/typescript/src/difftest.ts) `eval`). The interpreter is proved; this driver is
 unproved because it only reads and writes.
 
 ## Running it
@@ -37,7 +37,7 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
     `Unsupported`).
   - The bytes printed, in hex, or `-` for none.
 - **A line of fewer than two words gives no output line,** so the answers no longer line up with
-  the input; `difftest.py` stops when the counts differ.
+  the input; `difftest.ts` stops when the counts differ.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.
 
 ## How it is checked

@@ -1,7 +1,7 @@
 # bigfloat_driver: BigFloat's operations, a line at a time
 
 Runs [`BigFloat`](../../../crates/math/bigfloat)'s operations on lines of standard input, for the differential test against
-Julia's MPFR-backed `BigFloat` ([`tools/python/difftest.py`](../../../tools/python/difftest.py) `bigfloat`).
+Julia's MPFR-backed `BigFloat` ([`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `bigfloat`).
 It is proved total and never to panic, by the pattern of [`nat_driver`](../nat) (#1049, #1883). Its IO
 is [`driver`](../../driver)'s, which is std's.
 
@@ -30,7 +30,7 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
   operand that isn't a signed number in hex; and `unknown` otherwise. Precisions, modes, counts and
   float bits are read as the lowest 64 bits of their operand's magnitude.
 - **A line of fewer than four words gives no output line,** so the answers no longer line up with the
-  input; `difftest.py` stops when the counts differ.
+  input; `difftest.ts` stops when the counts differ.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.
 
 ## How it is checked
@@ -50,20 +50,20 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
 - **Tests** (`src/tests.rt`, #1189): the tests check `respond` on cases from the regression file,
   against what the driver wrote for them when the difftest agreed with Julia, and on the edges the proof
   made total.
-- **The differential test:** `tools/python/difftest.py bigfloat` builds the driver, runs generated cases
+- **The differential test:** `tools/typescript/src/difftest.ts bigfloat` builds the driver, runs generated cases
   through it and through Julia's oracle ([`tools/julia/difftest/oracle.jl`](../../../tools/julia/difftest/oracle.jl),
   with [`tools/julia/difftest/bigfloat.jl`](../../../tools/julia/difftest/bigfloat.jl)), and reports each
   difference, shrunk. Exponents are drawn small, near a precision's width, and near MPFR's exponent
   range. There is no regressions file yet; `--save` starts one in `tests/difftest/bigfloat/`.
 - **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
-  `crates/math/bigfloat/`, `tools/python/difftest.py` or its oracle (`tools/julia/difftest/`) changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`)
+  `crates/math/bigfloat/`, `tools/typescript/src/difftest.ts` or its oracle (`tools/julia/difftest/`) changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`)
   isn't on the PATH ([PITFALLS.md](../../../docs/PITFALLS.md)).
 - **The operation tables:** `tools/python/difftest_test.py` checks that the operations this driver names
   are those of `difftest.py` and of `bigfloat.jl`.
 
 ## What the differential test covers
 
-`tools/python/difftest.py bigfloat` compares with MPFR, through Julia's `BigFloat`: `from_bigint` through Julia's
+`tools/typescript/src/difftest.ts bigfloat` compares with MPFR, through Julia's `BigFloat`: `from_bigint` through Julia's
 `BigFloat(a, mode; precision = p)` (20,000 cases, and every tie of small integers at precisions 1
 and 2 in each mode), and `mul` through `*` under `setprecision` and `setrounding` (20,000 cases); `ldexp`, `+` and `-` on operands
 `a × 2^k`, with `k` small, about a precision's width, near the range's edge or anywhere (43,000

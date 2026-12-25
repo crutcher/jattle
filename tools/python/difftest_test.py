@@ -1,4 +1,5 @@
-"""Tests of tools/python/difftest.py's engine: choices, generators and shrinking, with no driver or Julia.
+"""Tests of tools/python/difftest.py: choices, generators, the operation tables, and running a driver, with
+no Julia. The engine's (shrinking, refusals, the tally) are tools/typescript/src/difftest.test.ts's (#1948).
 
     python3 -m unittest discover -s tools/python -p '*_test.py'
 """
@@ -18,7 +19,7 @@ from crate_dirs import crate_dir
 import difftest
 import difftest_gens
 import difftest_split
-from difftest import W, Choices, gen_nat, shrink
+from difftest import Choices, gen_nat
 from jtree import Leaf, Node, one_line
 
 
@@ -60,58 +61,6 @@ class LineTest(unittest.TestCase):
         rng = random.Random(1)
         firsts = {difftest.gen_value_program(Choices(rng=rng))[0] for _ in range(200)}
         self.assertIn(0, firsts)
-
-class ShrinkTest(unittest.TestCase):
-    def shrink_nat(self, bad, seed=1):
-        """The shrunk number, from the first generated one for which `bad` holds."""
-        rng = random.Random(seed)
-        while True:
-            c = Choices(rng=rng)
-            if bad(gen_nat(c)):
-                break
-        small = shrink(nat_from, lambda ns: [bad(n) for n in ns], c.made)
-        return nat_from(small)[0]
-
-    def test_shrinks_to_the_least_of_two_limbs(self):
-        # The least natural of two limbs is 2^64: limbs 0 and 1, both edge values.
-        self.assertEqual(self.shrink_nat(lambda n: n >= W), W)
-
-    def test_shrinks_a_bound_to_an_edge(self):
-        # The first edge value above 1000 is 2^64 - 1, which takes fewer choices than 1001.
-        self.assertEqual(self.shrink_nat(lambda n: n > 1000), W - 1)
-
-    def test_finds_a_planted_carry_bug(self):
-        # Multiplication that drops the carry out of the low limb: the least case has a product of
-        # two limbs.
-        def wrong(a, b):
-            low = (a % W) * (b % W)
-            return a * b - (low >> 64 << 64) if a < W and b < W else a * b
-
-        def make(stream):
-            c = Choices(given=stream)
-            a, b = gen_nat(c), gen_nat(c)
-            return (a, b), c.made
-
-        def fails(cases):
-            return [wrong(a, b) != a * b for a, b in cases]
-
-        rng = random.Random(3)
-        while True:
-            c = Choices(rng=rng)
-            a, b = gen_nat(c), gen_nat(c)
-            if fails([(a, b)])[0]:
-                break
-        (a, b), _ = make(shrink(make, fails, c.made))
-        self.assertTrue(fails([(a, b)])[0])
-        self.assertLess(a, W)
-        self.assertLess(b, W)
-        # The simplest edge values whose product carries: 2, then 2^64 - 1.
-        self.assertEqual((a, b), (2, W - 1))
-
-    def test_a_passing_stream_is_left_alone(self):
-        stream = [0, 1, 3, 0]
-        self.assertEqual(shrink(nat_from, lambda ns: [False] * len(ns), stream), stream)
-
 
 # Driver operations that difftest.py doesn't run. `lower`'s `premises` checks Verne's own state, with no
 # Julia oracle: the load checks of the store premises on what a program leaves (#1313). Its `ir`, with
@@ -381,91 +330,9 @@ class TimeLimitTest(unittest.TestCase):
                 got = difftest.run_driver("fake", lines)
                 self.assertEqual(got, ["a 1", "b 2", difftest.TOO_SLOW, "c 4", "d 5"])
                 self.assertLess(time.monotonic() - start, 20)
-                self.assertTrue(difftest.slow((difftest.TOO_SLOW, "x")))
-                self.assertFalse(difftest.slow(("1", "2")))
-                self.assertFalse(difftest.slow(None))
             finally:
                 difftest.CHUNK_PATIENCE[0], difftest.CASE_PATIENCE[0], difftest.CHUNK = saved
                 del difftest.CRATES["fake"]
-
-
-class RefusalTest(unittest.TestCase):
-    def verdicts(self, op, got, want):
-        """`compare`'s verdict on one case, the driver and Julia faked."""
-        saved = difftest.run_driver, difftest.run_julia
-        difftest.run_driver, difftest.run_julia = (lambda crate, lines: [got]), (lambda crate, lines: [want])
-        try:
-            return difftest.compare("lower", [(op, (1,))])[0]
-        finally:
-            difftest.run_driver, difftest.run_julia = saved
-
-    def test_a_type_program_may_be_refused_after_the_same_output(self):
-        self.assertIsNone(self.verdicts("types", "Unsupported 41", "Int64 4142"))
-        self.assertIsNotNone(self.verdicts("types", "Unsupported 43", "Int64 4142"))
-        self.assertIsNotNone(self.verdicts("types", "MethodError 41", "Int64 4142"))
-
-    def test_other_operations_may_not(self):
-        self.assertIsNotNone(self.verdicts("run", "Unsupported 41", "Int64 4142"))
-        self.assertIsNone(self.verdicts("run", "refused", "Int64 4142"))
-
-
-class TallyTest(unittest.TestCase):
-    def test_counts_by_operation_and_refusals_by_julia(self):
-        """`--tally`'s counts (#1679): the faked driver's and Julia's answers go to their operation's line."""
-        cases = [("sub", (1,)), ("sub", (2,)), ("sub", (3,)), ("sub", (4,)), ("meet", (5,))]
-        got = ["yes", "refused", "refused", "no", "refused"]
-        want = ["yes", "yes", "no", "yes", "Int64 1"]
-        saved = difftest.run_driver, difftest.run_julia
-        difftest.run_driver, difftest.run_julia = (lambda crate, lines: got), (lambda crate, lines: want)
-        difftest.TALLY[0] = {}
-        try:
-            difftest.compare("types", cases)
-            lines = difftest.show_tally(difftest.TALLY[0])
-        finally:
-            difftest.run_driver, difftest.run_julia = saved
-            difftest.TALLY[0] = None
-        self.assertEqual(lines, [
-            "  meet 1: 0 agree, 0 differ, 1 refused (Julia: Int64 1)",
-            "  sub 4: 1 agree, 1 differ, 2 refused (Julia: no 1, yes 1)",
-        ])
-
-    def test_off_by_default(self):
-        self.assertIsNone(difftest.TALLY[0])
-
-
-class RefusalsTest(unittest.TestCase):
-    def test_lists_refusals_by_julia_answer(self):
-        """`--refusals` (#1788): the refused cases whose Julia answer is the word, decoded where it can be."""
-        sub = bytes([1, 0, 80, 0xff, 0, 8])  # (T1 where T1) <: Any
-        cases = [("subopen", (sub,)), ("sub", (2,)), ("sub", (3,))]
-        got = ["refused", "refused", "refused"]
-        want = ["yes", "yes", "no"]
-        saved = difftest.run_driver, difftest.run_julia
-        difftest.run_driver, difftest.run_julia = (lambda crate, lines: got), (lambda crate, lines: want)
-        difftest.TALLY[0] = {}
-        try:
-            difftest.compare("types", cases)
-            yes = difftest.show_refusals(difftest.TALLY[0], "yes")
-            every = difftest.show_refusals(difftest.TALLY[0], "all")
-        finally:
-            difftest.run_driver, difftest.run_julia = saved
-            difftest.TALLY[0] = None
-        self.assertEqual(yes, ["  sub (Julia: yes): sub 2", "  subopen (Julia: yes): T1 where T1  <:  Any"])
-        self.assertEqual(len(every), 3)
-
-    def test_decodes_open_sides_as_the_oracle_reads_them(self):
-        """`show_subopen` follows `types.jl`'s `open_side`: bounds, inner ∀s, tuples, `Vararg`, an odd hex."""
-        # (Tuple{T1, AbstractVector{U1} where U1==Int64} where T1<:Integer) <: (Tuple{Vararg{Any}})
-        a = [1, 1, 80, 115, 79, 96, 127, 0x22]
-        b = [0, 8, 0x30]
-        self.assertEqual(difftest.show_subopen([bytes(a + [0xff] + b)]),
-                         "Tuple{T1, (AbstractVector{U1} where U1==Int64)} where T1<:Integer  <:  Tuple{Vararg{Any}}")
-        # A leading zero nibble dropped from the hex reads back: 0x0102... as an int.
-        self.assertEqual(difftest.show_subopen([int.from_bytes(bytes([1, 0, 80, 0xff, 0, 8]), "big")]),
-                         "T1 where T1  <:  Any")
-        self.assertEqual(difftest.show_subopen([bytes([1, 0, 80])]), "error: no 255 between the sides")
-        # A side the oracle can't read.
-        self.assertEqual(difftest.show_subopen([bytes([3, 0xff, 0, 8])]), "error  <:  Any")
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ a module, an item. Before proving a general lemma, search for it:
 across AnTT's libraries, Rattle's and these crates',
 the shared ones first. Mistakes users of these libraries have made are on
 [the pitfalls page](../docs/PITFALLS.md); the tools are indexed in [tools/README.md](../tools/README.md).
-Outside `crates/`, `tests/driver` (`driver`) is what the drivers that `tools/python/difftest.py` runs share: reading standard input, splitting lines and words, writing output, and hex numbers. Proved, for development only, over std's `io::write_all` and `Nat`'s proved text. Beside it, `tests/driver/outcome` (`driver_outcome`) writes how a run ended and what it printed (`put_outcome`, `put_printed`), for the `eval` and `lower` drivers.
+Outside `crates/`, `tests/driver` (`driver`) is what the drivers that `tools/typescript/src/difftest.ts` runs share: reading standard input, splitting lines and words, writing output, and hex numbers. Proved, for development only, over std's `io::write_all` and `Nat`'s proved text. Beside it, `tests/driver/outcome` (`driver_outcome`) writes how a run ended and what it printed (`put_outcome`, `put_printed`), for the `eval` and `lower` drivers.
 
 How a library's docs are written is [docs/CRATES.md](../docs/CRATES.md)'s.
 

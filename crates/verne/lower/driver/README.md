@@ -1,7 +1,7 @@
 # lower_driver_unproved: lower's scope resolution, for the differential test
 
 Reads lines of standard input and resolves each case's scopes with [`lower`](..), for
-[`tools/python/difftest.py`](../../../../tools/python/difftest.py) `lower` (#334).
+[`tools/typescript/src/difftest.ts`](../../../../tools/typescript/src/difftest.ts) `lower` (#334).
 
 ## Running it
 

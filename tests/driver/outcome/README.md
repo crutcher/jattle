@@ -19,7 +19,7 @@ on `eval` (#1098). It is proved to end and never panic, though the drivers aren'
 
 It is a library, not run on its own: a driver names `//tests/driver/outcome:driver_outcome`
 in its `deps` and does `use driver_outcome::{put_outcome, put_printed}`. To see it work,
-run `tools/python/difftest.py eval` or `lower`.
+run `tools/typescript/src/difftest.ts eval` or `lower`.
 
 ## How it is checked
 

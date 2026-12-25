@@ -72,7 +72,7 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
 5. **A file left out of the build passes silently:** a new `proofs/NAME.antt` needs its `pub mod NAME`
    in `proofs/Lib.antt`. **Never** `git checkout FILE` to undo an experiment: it throws away
    uncommitted work (a hook, `tools/shell/guard_restore.sh`, refuses it over uncommitted changes).
-6. Compare with Julia where there is a driver: `tools/python/difftest.py CRATE --fuzz 20000 --seed N
+6. Compare with Julia where there is a driver: `bun tools/typescript/src/difftest.ts CRATE --fuzz 20000 --seed N
    --no-build`, and hand-picked edges through the driver and `julia -e`.
 7. A law in the crate's `laws` package: `check` and `expect`, with `note!` and `verify_that_why!`. Break
    it once to see it fail readably.

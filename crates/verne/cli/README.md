@@ -62,7 +62,7 @@ gives.
 - **A syntax error's report** (#533): `report` and `parse_error_text` are proved equal to
   `specs/Report.antt` (`proofs/Report.antt`). Planted bugs refused: the marker's indent keeping its
   first character, `╙` drawn as `└`, `stretch` stopping short, the ⋮ threshold off by one, and a false
-  bound on `line_start`. The spec is checked against Julia by `tools/python/difftest.py cli` (the driver
+  bound on `line_start`. The spec is checked against Julia by `tools/typescript/src/difftest.ts cli` (the driver
   [`driver`](driver)): 20,000 cases of text dense in what the report draws (tabs, wide and combining
   characters, ranges over several lines, errors at the end) and 5,000 of Julia-shaped text all agree.
   Dropping the context line in both spec and code fails 99 of 300.
@@ -71,7 +71,7 @@ gives.
   `tests/conformance/syntax_errors` holds ten programs with all that `julia FILE` writes to stderr
   (`.err`), which `verne`'s `render_logs` and `stderr_report` match byte for byte; changing the
   frame's text in spec, code and proof together, which the proofs allow, failed all nine there then
-  (the tenth, `parameters_first`, came with #569). `tools/python/difftest.py
+  (the tenth, `parameters_first`, came with #569). `tools/typescript/src/difftest.ts
   cli --only stderr`: 15,000 programs (seeds 1 to 5) agree, those verne refuses before the error aside.
   `src/tests.rt`'s `a_syntax_error_reports_as_julias` checks one report.
 - **The lifted error, in Julia's tree** (#569): `first_err` walks a node's kept children (`kids`) in
