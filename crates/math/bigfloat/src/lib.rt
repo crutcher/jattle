@@ -14,7 +14,7 @@ use core::marker::Model;
 use bigint::BigInt;
 use nat::{Nat, Rounding};
 
-ghost { from RattleIntegers.Integer use pos, neg_ℤ, magnitude, ltb_ℤ, ◌+ℤ◌ };
+ghost { from RattleIntegers.Integer use pos, neg_ℤ, magnitude, ltb_ℤ, ◌+ℤ◌, ◌-ℤ◌ };
 ghost { from RattleGenerated.Prelude use eqb };
 ghost { from Rattle.nat.specs use width };
 ghost { from Rattle.bigfloat.specs use mp, Big, big_nan, big_inf, big_zero, big_fin };
@@ -445,13 +445,41 @@ impl BigFloat {
 
     /// The binary `± digits × 2^exponent`, rounded once to `precision` bits by `mode`
     /// (`specs.round_exact`): a hex or binary float literal's value (#95), which a `from_bigint` and an
-    /// `ldexp` would round twice near the bottom of the range.
+    /// `ldexp` would round twice near the bottom of the range. At any exponent (#1572): past `2^64` it
+    /// overflows, and below `-2^64` it underflows when the digits have at most `2^63` bits
+    /// (`specs.Lemmas.Range`), as MPFR gives a literal past its range.
     pub fn from_binary(negative: bool, digits: &Nat, exponent: i128, precision: u64, mode: Mode) -> BigFloat
         requires { (1 ≤ precision) × (precision < 2 ^ 62) }
-        requires bounded { (ltb_ℤ exponent (neg_ℤ (pos (2 ^ 64))) ≡ false) × (ltb_ℤ (pos (2 ^ 64)) exponent ≡ false) }
+        requires bounded { (ltb_ℤ exponent (neg_ℤ (pos (2 ^ 64))) ≡ false) ⊎ (width digits.now ≤ 2 ^ 63) }
         ensures { result ≡ mp precision (specs.round_exact mode precision negative digits.now exponent) }
     {
+        if digits.is_zero() {
+            return BigFloat::zero(precision, negative);
+        }
+        if exponent > (1i128 << 64) {
+            return BigFloat::beyond(precision, mode, negative, true);
+        }
+        if exponent < -(1i128 << 64) {
+            return BigFloat::beyond(precision, mode, negative, false);
+        }
         BigFloat::from_exact(precision, mode, negative, digits, exponent)
+    }
+
+    /// A value past MPFR's range (#1572): when `above`, `specs.overflow` (an infinity, or toward zero
+    /// the largest value); otherwise `specs.underflow` of a value below `2^(emin - 2)`, which is the
+    /// same for every such value (`specs.Lemmas.Range`'s `underflow-far`).
+    fn beyond(precision: u64, mode: Mode, negative: bool, above: bool) -> BigFloat
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures {
+            result ≡ mp precision (cond above (specs.overflow (specs.magnitude_mode mode negative) precision negative)
+              (specs.underflow (specs.magnitude_mode mode negative) precision negative (specs.emin -ℤ pos 2) false))
+        }
+    {
+        let rm = magnitude_mode(mode, negative);
+        if above {
+            return BigFloat::overflowed(precision, rm, negative);
+        }
+        BigFloat::underflowed(precision, rm, negative, EMIN - 2, false)
     }
 
     /// The decimal `± digits × 10^exponent`, rounded to `precision` bits by `mode`
@@ -478,13 +506,18 @@ impl BigFloat {
     /// (`specs.decimal_value`), at any exponent up to 2^62 (#253): exactly up to `DECIMAL_LIMIT`, as
     /// `from_decimal`, and past it by Ziv's strategy, MPFR's way: bounds on the power of ten at a
     /// working precision, which is doubled until they decide the rounding (`ziv_decimal`). `None` when
-    /// `fuel` rounds don't decide it, or past an exponent of 2^62 (where every value has left MPFR's
-    /// range), never a wrong digit.
+    /// `fuel` rounds don't decide it, never a wrong digit. Past an exponent of 2^62 every value has left
+    /// MPFR's range (#1572): an overflow, or below, an underflow when the digits have at most 2^63 bits
+    /// (`specs.Lemmas.Range`'s `decimal-over` and `decimal-under`); `None` for wider digits.
     pub fn from_decimal_ziv(negative: bool, digits: &Nat, exponent: i128, precision: u64, mode: Mode, fuel: u64) -> Option<BigFloat>
         requires { (1 ≤ precision) × (precision < 2 ^ 62) }
         ensures sound { (v : specs.Mp) → result ≡ Some v → v ≡ mp precision (specs.decimal_value mode precision negative digits.now exponent) }
         ensures exact {
             (ltb_ℤ exponent (neg_ℤ types.DECIMAL_LIMIT) ≡ false) × (ltb_ℤ types.DECIMAL_LIMIT exponent ≡ false)
+              → result ≡ Some (mp precision (specs.decimal_value mode precision negative digits.now exponent))
+        }
+        ensures far {
+            (ltb_ℤ exponent (neg_ℤ (pos (2 ^ 62))) || ltb_ℤ (pos (2 ^ 62)) exponent) ≡ true → width digits.now ≤ 2 ^ 63
               → result ≡ Some (mp precision (specs.decimal_value mode precision negative digits.now exponent))
         }
     {
@@ -494,8 +527,14 @@ impl BigFloat {
         if (-(DECIMAL_LIMIT as i128) <= exponent) & (exponent <= DECIMAL_LIMIT as i128) {
             return Some(BigFloat::from_decimal(negative, digits, exponent as i64, precision, mode));
         }
-        if (exponent < -(1i128 << 62)) | (exponent > (1i128 << 62)) {
-            return None;
+        if exponent > (1i128 << 62) {
+            return Some(BigFloat::beyond(precision, mode, negative, true));
+        }
+        if exponent < -(1i128 << 62) {
+            if digits.bit_length() > (1u128 << 63) {
+                return None;
+            }
+            return Some(BigFloat::beyond(precision, mode, negative, false));
         }
         // The bounds on 10^|e| lose about one bit a squaring, and below 1 the quotient has the digits'
         // width and `precision` bits more: start past both.
