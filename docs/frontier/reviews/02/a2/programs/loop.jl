@@ -1,4 +1,4 @@
-# No objects: a plain loop, 2 million times round in 20 calls (Verne gives each call a million steps).
+# No objects: a plain loop, 2 million times round in 40 calls (Verne gives each call a million steps).
 function some(n)
     i = 0
     s = 0
@@ -12,9 +12,9 @@ function main(n)
     k = 0
     t = 0
     while k < n
-        t = t + some(100000)
+        t = t + some(50000)
         k = k + 1
     end
     t
 end
-println(main(20))
+println(main(40))

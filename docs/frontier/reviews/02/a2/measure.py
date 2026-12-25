@@ -58,19 +58,15 @@ def memory(binary, pool):
 def conformance(binary, pool):
     programs = [p for f in FOLDERS for p in sorted(pathlib.Path("tests/conformance", f).rglob("*.jl"))]
     jobs = {(p, t): pool.submit(run, binary, p, t, 1, seconds=15) for p in programs for t in ["never", "always"]}
-    differ, slow, collections, freed, cells = [], [], 0, 0, 0
+    differ, collections, freed, cells = [], 0, 0, 0
     for p in programs:
         a, b = jobs[p, "never"].result(), jobs[p, "always"].result()
-        if not b[4]:
-            # Every move walks each waiting caller, so a deep recursion never ends: collect as the store doubles.
-            slow.append(p.name)
-            b = run(binary, p, "store", 1)
         if a[:3] != b[:3]:
             differ.append(str(p))
         collections += b[4].get("collections", 0)
         freed += b[4].get("freed", 0)
         cells += a[4].get("live", 0) > 0
-    print(f"conformance: {len(programs)} programs, {cells} make objects, {collections:,} collections, {freed} cells freed, {len(differ)} differ {differ}, on doubling only: {slow}")
+    print(f"conformance: {len(programs)} programs, {cells} make objects, {collections:,} collections, {freed} cells freed, {len(differ)} differ {differ}")
     return len(differ)
 
 

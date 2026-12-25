@@ -5,12 +5,15 @@
 
 use base::print::print_int;
 use base::values::{Exception, Outcome, Value};
-use eval::eval_ir::{entry, room, run_program, s_listen, s_run_program, start_state, take_events, Run};
+use eval::eval_ir::{entry, room, run_program, s_listen, s_run_program_in, start_state, take_events, Run};
 use eval::process::{start, BindingKind, Event, Process, Stream};
+use eval::store::Trigger;
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
+use std::env;
 use std::io;
 use std::thread;
 
+mod roots;
 mod values;
 
 #[derive(Drop)]
@@ -335,7 +338,7 @@ fn shown(r: &Run, p: &Process) -> Vec<u8> {
         o.push(32);
     }
     put(&mut o, b"| events, globals, heap, world, methods, types ");
-    let counts = [p.trace.len() as u64, p.globals.len() as u64, p.heap.len() as u64, p.defs.world, p.defs.table.len() as u64, p.defs.store.len() as u64];
+    let counts = [p.trace.len() as u64, p.globals.len() as u64, p.heap.made(), p.defs.world, p.defs.table.len() as u64, p.defs.store.len() as u64];
     for &n in &counts {
         print_int(&mut o, n);
         o.push(32);
@@ -409,9 +412,16 @@ fn alike(a: &(Run, Process), b: &(Run, Process)) -> bool {
     true
 }
 
+/// SPIKE rfc02-a2: a new process whose store the machine collects before every move.
+fn collecting() -> Process {
+    let mut p = start();
+    p.heap.collects(Trigger::Always, 0);
+    p
+}
+
 /// The machine, paused after each move and its events taken out, as the binary runs it.
 fn paused(c: &Case, fuel: u64) -> (Run, Process) {
-    let mut s = start_state(fuel, entry(&c.top, start()));
+    let mut s = start_state(fuel, entry(&c.top, collecting()));
     let bodies = Some(c.bodies.clone());
     let mut events: Vec<Event> = Vec::new();
     loop {
@@ -454,7 +464,7 @@ fn right(c: &Case, r: &Run, p: &Process) -> bool {
 
 fn run_case(c: &Case, o: &mut Vec<u8>) -> bool {
     let a = run_program(c.fuel, &c.top, c.bodies.clone());
-    let b = s_run_program(c.fuel, &c.top, c.bodies.clone());
+    let b = s_run_program_in(c.fuel, &c.top, c.bodies.clone(), collecting());
     let d = paused(c, c.fuel);
     let good = right(c, &a.0, &a.1);
     let agree = alike(&a, &b) & alike(&b, &d);
@@ -463,7 +473,7 @@ fn run_case(c: &Case, o: &mut Vec<u8>) -> bool {
     let mut f: u64 = 0;
     while f < 80 {
         let x = run_program(f, &c.top, c.bodies.clone());
-        let y = s_run_program(f, &c.top, c.bodies.clone());
+        let y = s_run_program_in(f, &c.top, c.bodies.clone(), collecting());
         if !(alike(&x, &y) & alike(&y, &paused(c, f))) {
             off += 1;
         }
@@ -485,27 +495,52 @@ fn run_case(c: &Case, o: &mut Vec<u8>) -> bool {
     good & agree & (off == 0)
 }
 
-fn all() -> (bool, Vec<u8>) {
+/// Every case; or with a number, that one, and with one more argument, only its name. Status 3 if there is none.
+fn all(only: Option<usize>, named: bool) -> (u8, Vec<u8>) {
     let mut cs = Vec::new();
     from_julia(&mut cs);
     of_ours(&mut cs);
     values::of_b4(&mut cs);
+    roots::of_a2(&mut cs);
     let mut o = Vec::new();
-    let mut good = true;
+    if let Some(k) = only {
+        if k >= cs.len() {
+            return (3, o);
+        }
+        if named {
+            put(&mut o, cs[k].name);
+            return (0, o);
+        }
+        return (if run_case(&cs[k], &mut o) { 0 } else { 1 }, o);
+    }
+    let mut status: u8 = 0;
     for c in &cs {
         if !run_case(c, &mut o) {
-            good = false;
+            status = 1;
         }
     }
-    (good, o)
+    (status, o)
 }
 
 #[never_panics]
 #[unconfined]
 fn main() -> u8 {
-    let ((good, text), _) = thread::join_with_stack(1 << 30, || all(), || ());
+    let mut arguments = env::args();
+    let _program = arguments.next_bytes();
+    let only = match arguments.next_bytes() {
+        None => None,
+        Some(digits) => {
+            let mut k: usize = 0;
+            for &b in digits {
+                k = k * 10 + (b - 48) as usize;
+            }
+            Some(k)
+        }
+    };
+    let named = arguments.next_bytes().is_some();
+    let ((status, text), _) = thread::join_with_stack(1 << 30, || all(only, named), || ());
     if io::write_all(1, &text).is_err() {
         return 2;
     }
-    if good { 0 } else { 1 }
+    status
 }
