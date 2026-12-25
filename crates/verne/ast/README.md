@@ -142,6 +142,11 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
 
 ## How it is checked
 
+- **Mutants:** `tools/python/mutants.py ast --all` (#1484): 396 of 401 killed, by the proofs (each
+  function is proved equal to its spec) and the tests. The 5 that survive still prove `result ≡ spec`, so
+  each computes the same function; `tests/mutants/ast.txt` gives the reasons (a `% 257` of a value
+  below 256, bounds whose arms agree at equality, and `/ 513` for `/ 512` where the two differ only on
+  flags whose `parens` bit is clear).
 - **Tests** (`src/tests.rt`, #1189): `to_expr`, through `from_source`, on a statement of each rule
   above: infix and prefix calls, parentheses, `parameters` moved second, a glued sign, hex and float
   literals, `Bool`s, `+=` and `?:`; strings and characters (#70: escapes, a triple-quoted string's
