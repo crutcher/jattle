@@ -17,10 +17,10 @@ use session::Session;
 const USAGE: &str = "\
 usage: walk FILE                 walk through a run of FILE
        walk --paste LINE         go on from a saved run (`-` reads the line from the input)
-       walk --page OUT FILE      write the whole walk as a web page
+       walk --page OUT FILE [INTRO]  write the whole walk as a web page
        walk --run FILE           run FILE by the walker, with no questions
        walk --fuel N ...         give each top-level statement N steps
-       walk --laws SEED FILE...  check the walker's laws at random points
+       walk --laws SEED N FILE...  check the walker's laws at N random points a program
        walk --time FILE          how long going back takes";
 
 fn base_name(path: &str) -> Vec<u8> {
@@ -115,12 +115,12 @@ fn drive(args: Vec<String>) -> u8 {
         }
         ["--paste", line] => Walk::paste(line).map(|w| talk(w, "a saved run")),
         ["--run", f] => open(f, fuel).map(run_file),
-        ["--page", out, f] => open(f, fuel).and_then(|w| page::page(&mut Session::new(w, false))).and_then(|p| match std::fs::write(out, p) {
+        ["--page", out, f] | ["--page", out, f, _] => open(f, fuel).and_then(|w| page::page(&mut Session::new(w, false), words.get(3).unwrap_or(&""))).and_then(|p| match std::fs::write(out, p) {
             Ok(()) => Ok(0),
             Err(e) => Err(format!("can't write {out}: {e}")),
         }),
         ["--time", f] => open(f, fuel).map(laws::time),
-        ["--laws", seed, ref files @ ..] if !files.is_empty() => Ok(laws::laws(seed.parse().unwrap_or(1), files, fuel)),
+        ["--laws", seed, points, ref files @ ..] if !files.is_empty() => Ok(laws::laws(seed.parse().unwrap_or(1), points.parse().unwrap_or(6), files, fuel)),
         [f] if !f.starts_with("--") => open(f, fuel).map(|w| talk(w, f)),
         _ => Err(USAGE.to_string()),
     };

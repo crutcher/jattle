@@ -96,6 +96,8 @@ struct Tally {
     tried: [u64; LAWS.len()],
     broken: [u64; LAWS.len()],
     lengths: Vec<(usize, usize, usize)>,
+    /// Points left out, since the state there is too big to write down thousands of times.
+    skipped: u64,
 }
 
 impl Tally {
@@ -148,6 +150,7 @@ fn one(path: &str, dice: &mut Dice, t: &mut Tally, quality: &mut [u64; 3], fuel:
         let c = dice.below(last + 1);
         w.go(c);
         if heavy(&w) {
+            t.skipped += 1;
             continue;
         }
         let here = moment(&w);
@@ -199,6 +202,12 @@ fn one(path: &str, dice: &mut Dice, t: &mut Tally, quality: &mut [u64; 3], fuel:
                         let found = w.last_change(&watch).map(|f| f.0);
                         t.hold(10, name, at, moment(&w) == line && found == plainly(&mut new()?, &watch, at));
                     }
+                }
+                let globals: Vec<Vec<u8>> = w.data().iter().map(|g| g.0.to_vec()).collect();
+                if !globals.is_empty() {
+                    let watch = Watch::Global(globals[dice.below(globals.len() as u64) as usize].clone());
+                    let found = w.last_change(&watch).map(|f| f.0);
+                    t.hold(10, name, at, moment(&w) == line && found == plainly(&mut new()?, &watch, at));
                 }
                 let cells = w.heap().len() as u64;
                 if cells > 0 {
@@ -272,18 +281,18 @@ fn plainly(w: &mut Walk, watch: &Watch, at: u64) -> Option<u64> {
     found
 }
 
-pub fn laws(seed: u64, files: &[&str], fuel: u64) -> u8 {
+pub fn laws(seed: u64, points: u64, files: &[&str], fuel: u64) -> u8 {
     let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let mut t = Tally { tried: [0; LAWS.len()], broken: [0; LAWS.len()], lengths: Vec::new() };
+    let mut t = Tally { tried: [0; LAWS.len()], broken: [0; LAWS.len()], lengths: Vec::new(), skipped: 0 };
     let mut quality = [0; 3];
     let mut programs = 0;
     for f in files {
-        match one(f, &mut dice, &mut t, &mut quality, fuel, 6) {
+        match one(f, &mut dice, &mut t, &mut quality, fuel, points) {
             Ok(()) => programs += 1,
             Err(e) => println!("{e}"),
         }
     }
-    println!("programs {programs}");
+    println!("programs {programs}, points left out {}", t.skipped);
     for i in 0..LAWS.len() {
         println!("tried {} broken {} | {}", t.tried[i], t.broken[i], LAWS[i]);
     }
@@ -300,25 +309,44 @@ pub fn time(mut w: Walk) -> u8 {
     let t = Instant::now();
     w.end();
     println!("the run: {:.1} ms, {} moves, {} steps, {} states kept", ms(t), w.now.moves, w.now.stops, w.kept_clocks().len());
-    w.back();
+    let last = w.now.clock;
+    let t = Instant::now();
+    w.back_into();
+    println!("the first step back from the end: {:.3} ms", ms(t));
     let place = w.now.clock;
-    let mut times: Vec<f64> = Vec::new();
-    for _ in 0..50 {
-        let t = Instant::now();
-        if !w.back() {
-            break;
+    let mut dice = Dice(88172645463325252);
+    let mut jumps: Vec<f64> = (0..20)
+        .map(|_| {
+            let c = dice.below(last);
+            w.end_from_kept();
+            let t = Instant::now();
+            w.go(c);
+            ms(t)
+        })
+        .collect();
+    jumps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!("a jump back to any place, 20 times: median {:.1} ms, worst {:.1} ms", jumps[10], jumps[19]);
+    w.go(place);
+    for (name, over) in [("back", true), ("back into", false)] {
+        w.go(place);
+        let mut times: Vec<f64> = Vec::new();
+        for _ in 0..200 {
+            let t = Instant::now();
+            if !(if over { w.back() } else { w.back_into() }) {
+                break;
+            }
+            times.push(ms(t));
         }
-        times.push(ms(t));
-    }
-    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    if !times.is_empty() {
-        println!("back, 50 times: median {:.2} ms, worst {:.2} ms", times[times.len() / 2], times[times.len() - 1]);
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        if !times.is_empty() {
+            println!("{name}, {} times: median {:.3} ms, worst {:.3} ms", times.len(), times[times.len() / 2], times[times.len() - 1]);
+        }
     }
     w.go(place);
     w.forget();
     w.gap = 1 << 60;
     let t = Instant::now();
-    w.back();
+    w.back_into();
     println!("back with no kept state: {:.1} ms", ms(t));
     let t = Instant::now();
     let line = w.save();

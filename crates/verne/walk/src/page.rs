@@ -71,7 +71,8 @@ fn reach(s: &Session, v: &Value, found: &mut Vec<usize>) {
     }
 }
 
-pub fn page(s: &mut Session) -> Result<String, String> {
+/// The page, with `intro` above it, one paragraph a line.
+pub fn page(s: &mut Session, intro: &str) -> Result<String, String> {
     let here = s.walk.now.clock;
     let stop_here = s.walk.now.stops;
     s.walk.end();
@@ -153,6 +154,8 @@ pub fn page(s: &mut Session) -> Result<String, String> {
         quoted(&text(&report)),
         quoted(ending),
     );
-    let name = text(&s.walk.program.shown).replace('&', "&amp;").replace('<', "&lt;");
-    Ok(PAGE.replace("@TITLE@", &name).replace("@DATA@", &data))
+    let plain = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;");
+    let name = plain(&text(&s.walk.program.shown));
+    let intro: String = intro.lines().map(|l| format!("<p>{}</p>\n  ", plain(l))).collect();
+    Ok(PAGE.replace("@TITLE@", &name).replace("@INTRO@", &intro).replace("@DATA@", &data))
 }

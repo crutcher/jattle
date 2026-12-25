@@ -164,10 +164,15 @@ pub struct Walk {
     /// A state is kept each time the clock passes a multiple of `gap`.
     pub gap: u64,
     pub keep_at_most: usize,
+    /// States kept on the way to the last place gone back to, closer and closer to it: the next step back is near.
+    near: Vec<Kept>,
 }
 
 /// How many waiting calls and objects all kept states may hold together: about a gigabyte.
 const ROOM: usize = 1_000_000;
+
+/// How near to a place the last of the states kept on the way to it is.
+const NEAR: u64 = 2048;
 
 // ---- Copies. The machine's own types derive none.
 
@@ -358,7 +363,7 @@ impl Walk {
             ended: None,
             stopped_by: 0,
         };
-        Walk { program, now, lowered: Vec::new(), all_bodies: Vec::new(), tables: Vec::new(), log: Vec::new(), kept: Vec::new(), gap: 1024, keep_at_most: 64 }
+        Walk { program, now, lowered: Vec::new(), all_bodies: Vec::new(), tables: Vec::new(), log: Vec::new(), kept: Vec::new(), gap: 1024, keep_at_most: 64, near: Vec::new() }
     }
 
     // ---- The program's statements, one after another
@@ -624,9 +629,17 @@ impl Walk {
         }
     }
 
+    /// To the end by the last kept state, whatever is near.
+    pub fn end_from_kept(&mut self) {
+        self.take_up(self.kept.len() - 1);
+        self.near.clear();
+        self.end();
+    }
+
     /// Forgets all kept states but the run's start.
     pub fn forget(&mut self) {
         self.kept.truncate(1);
+        self.near.clear();
     }
 
     pub fn kept_clocks(&self) -> Vec<u64> {
@@ -635,7 +648,11 @@ impl Walk {
 
     /// Takes up kept state `i`.
     pub fn take_up(&mut self, i: usize) {
-        let k = &self.kept[i];
+        self.take(i, false);
+    }
+
+    fn take(&mut self, i: usize, near: bool) {
+        let k = if near { &self.near[i] } else { &self.kept[i] };
         let bodies = k.bodies.map(|n| self.all_bodies[..n].to_vec());
         self.now = k.moment.copy(bodies);
     }
@@ -643,11 +660,29 @@ impl Walk {
     /// Goes to `clock`, or to the end if the run is shorter.
     pub fn go(&mut self, clock: u64) {
         if clock < self.now.clock {
-            let mut i = self.kept.len() - 1;
-            while i > 0 && self.kept[i].moment.clock > clock {
-                i -= 1;
+            let i = self.kept.iter().rposition(|k| k.moment.clock <= clock).unwrap_or(0);
+            let j = self.near.iter().rposition(|k| k.moment.clock <= clock);
+            match j {
+                Some(j) if self.near[j].moment.clock > self.kept[i].moment.clock => {
+                    self.near.truncate(j + 1);
+                    self.take(j, true);
+                }
+                _ => {
+                    self.near.clear();
+                    self.take(i, false);
+                }
             }
-            self.take_up(i);
+            // On a long way, states are kept at half of what is left, and half again, if they are small.
+            let small = self.now.state.callers.len() + self.now.state.m.process.heap.len() < 20_000;
+            let mut mark = (clock - self.now.clock) / 2;
+            while small && mark >= NEAR && self.now.ended.is_none() {
+                while clock - self.now.clock > mark && self.now.ended.is_none() {
+                    self.step();
+                }
+                let bodies = self.now.bodies.as_ref().map(|b| b.len());
+                self.near.push(Kept { moment: self.now.copy(None), bodies });
+                mark /= 2;
+            }
         }
         while self.now.clock < clock && self.now.ended.is_none() {
             self.step();

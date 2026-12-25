@@ -11,7 +11,7 @@ use crate::run::{Seen, Walk, NEVER};
 pub const HELP: &str = "\
 Going on                          Going back
   next, n    the next line          back, b      the line before; undoes next and into
-  into, i    into a call            back into    the line that ran before, in any call 
+  into, i    into a call            back into    the line that ran before, in any call
   out, o     to the caller          back out     the line that made this call
   end        to the run's end       start        the run's first line
   goto N     to step N              undo         where you were before the last command
@@ -361,7 +361,7 @@ impl Session {
             ("save", "") => format!("{}\n", self.walk.save()),
             ("save", "short") => format!("{}\n", self.walk.save_short()),
             ("page", f) if !f.is_empty() => {
-                let page = crate::page::page(self);
+                let page = crate::page::page(self, "");
                 match page {
                     Ok(p) => {
                         self.to_write = Some((f.to_string(), p));
