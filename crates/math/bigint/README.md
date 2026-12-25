@@ -49,6 +49,8 @@ operation's contract is the mathematical function.
 | `gcdx` | `specs.Gcdx self other g s t`: `g` the gcd, `s·self + t·other = g`, and the least pair: `self`'s sign and 0 when `other` is 0, otherwise the `s` whose `2·s`, its sign taken off, lies in `(-B', B']` for `B'` the magnitude of `other` over `g` (by Euclid's extended algorithm, then moved by multiples of `B'`) |
 | `invmod` | `specs.InvMod self m result`: `Some z`, a remainder with `m`'s sign (`specs.Residue`), where `m` divides `self·z - 1`; `None` when `m` is 0 or the two aren't coprime. Modulo ±1 it is 0 |
 | `powermod` | `specs.PowMod self p m result`: `Some r`, a remainder with `m`'s sign, congruent modulo `m` to `self^p` (or, for `p < 0`, with `r·self^(-p)` congruent to 1: the power of the inverse); `None` when `m` is 0, or `p < 0` and `self` has no inverse. By squaring on remainders |
+| `factorial` | `specs.factorial_int self`: `Some (pos (factorial_of (magnitude self)))`, and `None` for a negative integer |
+| `binomial` | `specs.binomial_of self k`: `choose` (Pascal's rule) on the magnitudes; 0 for a negative `k`; for a negative `self`, `(-1)^k·C(k - self - 1, k)`. By the product `C(b + i + 1, i + 1) = C(b + i, i)·(b + i + 1) / (i + 1)`, exact at each step |
 
 ## Representation
 

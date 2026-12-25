@@ -35,6 +35,8 @@ few limbs, now and then many, each limb an edge value about half the time.
   `m`'s sign, just when `m` isn't 0 and `gcd(n, m) == 1`; otherwise none.
 - **PowerMod** (#2001): `powermod(x, p, m)` lies in `[0, m)` or `(m, 0]` by `m`'s sign, and `m` divides
   `r - x^p`, or `r·x^(-p) - 1` for `p < 0`; none just when `m` is 0 or `p < 0` and `gcd(x, m) != 1`.
+- **Binomials** (#2001): `(n + 1)! = n!·(n + 1)`, `0! = 1`, none for a negative `n`; Pascal's rule for
+  every integer `n`, `C(n, 0) = 1`, 0 for a negative `k`, and `(-1)^k·C(k - n - 1, k)` for a negative `n`.
 - **Floats:** `to_f64` is exact below 2^53, flips only the sign bit on negation and keeps order;
   `floor_f64 <= trunc_f64 <= ceil_f64`, a step apart at most, `round_f64` is one of them, and
   `from_f64` has a value just when the float is whole.
