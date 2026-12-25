@@ -57,6 +57,8 @@ read.
    record: `tools/python/schedule.py claim` posts it, settles a race by comment order, and sets
    Status and the Agent field where the account can. A claim whose lease ends with no activity for
    48 hours goes back to Ready ([PLANNING.md](docs/PLANNING.md#claiming)).
+   An item may start beside other claims by the overlap rule: only claims In Progress hold their
+   paths, a crate takes two at once, and an issue labelled `claim:exclusive` holds its crates alone.
 4. **In Review.** The work is up as a PR, or a stack of PRs, one per layer.
 5. **Done.** The PR merges and closes its issue. Done goes only on closed issues: the project's
    *Auto-close* workflow closes any issue that is set to Done.
@@ -79,6 +81,7 @@ A PR carries only **flow labels**. These say what may be done with the PR. What 
 | `float` | Keep it up to date, but don't merge it yet | The maintainer, or the PR's author. **Never an agent** | The author or the maintainer, to take it back, or when moving it to `handoff` | Agents may rebase it and push to its branch, and nothing more: never merge or close it |
 | `mergeable` | Rebased on current `main`, and the full presubmit passed on its exact head | Whoever ran the presubmit, after reading the verdict | Anyone who pushes to it, since a new head needs a new pass; also when `main` moves under it with a conflict | A merge, in its stack's order, by whoever may merge it |
 | `decision` | Waiting on the maintainer | Anyone who reaches a question only the maintainer can answer | The session that acts on the answer, citing it | Nothing: a PR with `decision` is not merged |
+| `claim:exclusive` | The issue's work changes a shared table (the builtins' op numbers, a driver's wire format), so its claim holds its crates alone ([PLANNING.md](docs/PLANNING.md#claiming), the overlap rule) | Whoever files or plans the issue | Whoever finds it no longer true, with a comment | Nothing else to start in its crates while it is In Progress, nor it while anything else is |
 
 Retired labels: `status:in-progress`, `status:ready-for-review` and `status:blocked`. The project's
 Status field and GitHub's blocked-by links replace them, so don't add them. The tools remove them

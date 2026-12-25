@@ -56,13 +56,13 @@ one; *Item reopened* moves a reopened issue back out of Done.
   out, and names the crates and files.
 - **Acceptance:** stated as checks, such as a test, a probe table against the reference Julia, a
   lemma's statement, or a SPEC claim. Presubmit passes.
-- **Unblocked:** every blocker is closed; no open `decision` is on it; and no live claim's paths
-  overlap its files (`next` and `audit` check it: [below](#claiming)).
+- **Unblocked:** every blocker is closed; no open `decision` is on it; and the overlap rule lets it
+  start (`next` and `audit` check it: [below](#claiming)).
 - **Fields:** Kind, a milestone and a Rank place are set.
 
 **Picking.** Take the first Ready item by Rank, of a kind under its share of the 10:50:40 budget
 (META_CYCLE's Pick), that the picker may claim: `tools/python/schedule.py next [--kind K]
-[--claimable any|maintainer|local]`. It skips items whose files overlap a live claim's, and items
+[--claimable any|maintainer|local]`. It skips items that the overlap rule holds back, and items
 already claimed by a comment that the fields don't show yet. How to claim it is [below](#claiming).
 
 **The labels before Status (history).** Until the maintainer added the Ready and In Review options
@@ -145,9 +145,29 @@ alone. `audit` lists the expired leases (`lease_expired`).
 **Paths and overlap.** A claim declares the files and directories it expects to change, its
 `paths`. An item with no claim is taken to change the paths its body names, or, if it names none,
 its `area:*` label's crates and directories. Overlap is judged by crate directory inside `crates/`,
-and by path outside it. `next` skips Ready items that overlap a live claim, and `audit` lists the
-overlaps (`overlaps`). So the Ready bar's "no live claim changes its files" no longer rests on the
-coordinator's memory.
+and by path outside it.
+
+**The overlap rule** says which Ready items may start beside the claims that are live (#1991,
+adopted provisionally on 2026-12-25):
+
+1. **Only a claim In Progress holds its paths.** A handed-off claim holds nothing. Its work waits to
+   merge; whoever builds beside it rebases when it lands, as at every merge.
+2. **A crate takes two claims In Progress at once**; a third item in that crate waits. A file or
+   directory outside `crates/` takes one.
+3. **A claim on a shared table holds its crate alone.** Label the issue `claim:exclusive` when its
+   work changes a table that every layer in the crate reads or adds to by hand: the builtins' op
+   numbers (`eval/src/builtins.rt`, `specs/Builtins.antt`, until #1766 makes them one definition),
+   or a driver's wire format. While it is In Progress nothing else starts in its crates, and it
+   doesn't start while anything else is In Progress there.
+
+`next` skips the Ready items the rule holds back, and `audit` lists them, with any claims In
+Progress that are together beyond it (`overlaps`). The rule replaces "no live claim on the crate",
+under which 51 waiting stacks left 1 of 20 Ready items startable on 2026-12-25, and which was not
+being followed. What it risks is what two days without a rule cost: about 7% of agent-hours
+repairing conflicts, nearly half of them in add-a-row files that the row-merge driver now merges
+(#1742). If conflicts in a crate rise, lower `CRATE_CAP` in `schedule.py`, or mark the item
+`claim:exclusive`. The label is not one of the Claimable labels below, though it shares their
+prefix: it says nothing about who may claim.
 
 **Claimable: who may claim an item.** Each Ready item has one Claimable value:
 

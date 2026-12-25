@@ -89,8 +89,11 @@ siblings are `**Heartbeat**` (extends the lease), `**Released**`, `**Handed off*
 coordinator's `**Redirect**` and `**Revoked**`; the grammar is written out at "Claim comments" below,
 with one parser and one emitter. A race is settled by comment order: the earliest unreleased claim
 within its lease wins, ties broken by comment id (`settle`). A claim's `paths` (or, with none, the
-paths its issue's body names, else its `area:*` label's) are checked against the Ready items: `next`
-skips those that overlap a live claim, and `audit` lists the overlaps.
+paths its issue's body names, else its `area:*` label's) are checked against the Ready items, by the
+overlap rule (#1991; `overlapping`): only a claim In Progress holds its paths, a handed-off one holds
+nothing; a crate takes `CRATE_CAP` (two) claims In Progress at once, and a path outside a crate one;
+and where a claim's issue is labelled `claim:exclusive` (it changes a shared table), its crates take
+that claim alone. `next` skips the Ready items the rule holds back, and `audit` lists them.
 
 Who may claim a Ready item is its Claimable value (#1459): `any` (any agent, a contributor's included),
 `maintainer` (the maintainer's agents, on any machine) or `local` (the coordinator's pool on this
@@ -1410,10 +1413,18 @@ def overlap(a, b):
     return any(x == y or x.startswith(y + "/") or y.startswith(x + "/") for x in a for y in b)
 
 
+# The overlap rule (#1991, adopted provisionally on 2026-12-25). Judging by whole crate and every live
+# claim left 1 of 20 Ready items startable while 51 of 64 claims were stacks waiting to merge, and
+# wasn't being followed; two days without it cost about 7% of agent-hours in conflict repair.
+CRATE_CAP = 2
+EXCLUSIVE = "claim:exclusive"
+
+
 def live_claims(threads_by_number, now):
     """Each thread's settled claims (`settle`), by number, for the threads with a claim comment, with
     `scope`: the footprint of its live (or expired) claim, from the claim's `paths`, or if it gives
-    none, the issue's own (`item_footprint`)."""
+    none, the issue's own (`item_footprint`); and `exclusive`: whether its issue is labelled
+    `claim:exclusive`."""
     out = {}
     for n, thread in threads_by_number.items():
         records = claim_records(thread)
@@ -1423,28 +1434,48 @@ def live_claims(threads_by_number, now):
         held = s["holder"] or s["expired"]
         s["scope"] = ((footprint(held["paths"]) if held else set())
                       or item_footprint(thread.get("body"), thread.get("labels")))
+        s["exclusive"] = EXCLUSIVE in (thread.get("labels") or ())
         out[n] = s
     return out
 
 
-def overlapping(scopes, claims):
-    """For each issue of `scopes` ({number: footprint}), the other issues whose live claim (`claims`,
-    from `live_claims`) overlaps it: {number: [claimed numbers]}, for the issues with any."""
-    held = {n: s["scope"] for n, s in claims.items() if s["holder"]}
+def holding(claims):
+    """The claims of `live_claims` that hold their paths: those In Progress. A handed-off claim holds
+    nothing: its work waits to merge, keeping others out makes it conflict no less, and whoever
+    builds beside it rebases when it lands, as at every merge."""
+    return {n: s for n, s in claims.items() if s["holder"] and not s["holder"].get("handed")}
+
+
+def overlapping(scopes, claims, exclusive=()):
+    """The issues of `scopes` ({number: footprint}) that the overlap rule holds back, each with the
+    other issues whose claims In Progress (`holding`, of `claims` from `live_claims`) do so:
+    {number: [claimed numbers]}. A scope that is a crate is full with `CRATE_CAP` such claims; any
+    other path (a file or directory outside the crates) with one; and a crate with one where that
+    claim is exclusive, or where the issue itself is (its number is in `exclusive`)."""
+    held, crates = holding(claims), set(crate_scopes())
     out = {}
     for n, scope in scopes.items():
-        hits = sorted(m for m, other in held.items() if m != n and overlap(scope, other))
+        hits = set()
+        for x in scope:
+            on = [m for m, s in held.items() if m != n and overlap({x}, s["scope"])]
+            alone = n in exclusive or any(held[m].get("exclusive") for m in on)
+            if len(on) >= (CRATE_CAP if x in crates and not alone else 1):
+                hits.update(on)
         if hits:
-            out[n] = hits
+            out[n] = sorted(hits)
     return out
 
 
-def overlap_pairs(scopes, claims):
-    """The pairs (a, b) for `audit`: a Ready issue of `scopes` and a live claim on another issue that
-    overlaps it, or two live claims that overlap each other (a < b)."""
-    pairs = {(n, m) for n, ms in overlapping(scopes, claims).items() for m in ms}
-    held = sorted((n, s["scope"]) for n, s in claims.items() if s["holder"])
-    pairs |= {(a, b) for i, (a, sa) in enumerate(held) for b, sb in held[i + 1:] if overlap(sa, sb)}
+def overlap_pairs(scopes, claims, exclusive=()):
+    """The pairs (a, b) for `audit`: a Ready issue of `scopes` that the overlap rule holds back and a
+    claim In Progress that does so (`overlapping`), or a claim In Progress with another where they
+    are more than the rule allows together (a third in a crate, a second on a path outside one or
+    beside an exclusive claim; a < b)."""
+    pairs = {(n, m) for n, ms in overlapping(scopes, claims, exclusive).items() for m in ms}
+    held = holding(claims)
+    among = overlapping({n: s["scope"] for n, s in held.items()}, claims,
+                        {n for n, s in held.items() if s.get("exclusive")})
+    pairs |= {(min(a, b), max(a, b)) for a, bs in among.items() for b in bs}
     return sorted(pairs)
 
 
@@ -2063,7 +2094,7 @@ def parked_work(issues, prs, every_open_pr):
 
 
 def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None, claims=None, scopes=None,
-          handoffs=None, refs=None, open_numbers=None):
+          handoffs=None, refs=None, open_numbers=None, exclusive=()):
     """What keeps the schedule and the queue from showing the work: a read-only check, for a plan step.
 
     `rows` are the project's issues in schedule order (`items`; `scheduled` gives only the open ones,
@@ -2094,9 +2125,10 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None, c
       float_mergeable  Float PRs labelled `mergeable`: a Float PR is never merged;
       float_stale      Float PRs whose head commit is older than `FLOAT_STALE_DAYS` while main has
                        moved since (`main_at`, when main's head commit was made): due a rebase;
-      overlaps         (a, b) pairs: a Ready issue whose files overlap a live claim on b, or two live
-                       claims that overlap (`overlap_pairs`; `claims` from `live_claims`, `scopes` the
-                       Ready issues' footprints by number);
+      overlaps         (a, b) pairs: a Ready issue the overlap rule holds back and a claim In Progress
+                       on b that does so, or two claims In Progress beyond what the rule allows
+                       together (`overlap_pairs`; `claims` from `live_claims`, `scopes` the Ready
+                       issues' footprints by number, `exclusive` those labelled `claim:exclusive`);
       lease_expired    issues In progress (or with an Agent) whose claim comment's lease is over
                        (`claims`): `sync --apply` releases those idle for `LEASE_HOURS`;
       claimable_drift  Ready issues whose `claim:*` label and Claimable field disagree, or with only
@@ -2160,7 +2192,7 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None, c
         "float_stale": sorted(p["number"] for p in open_prs if floating(p) and p.get("head_at") and main_at
                               and at(p["head_at"]) < now - datetime.timedelta(days=FLOAT_STALE_DAYS)
                               and at(main_at) > at(p["head_at"])),
-        "overlaps": overlap_pairs(scopes, claims),
+        "overlaps": overlap_pairs(scopes, claims, exclusive),
         "lease_expired": sorted(n for n, s in claims.items() if s["expired"] and n in by_row
                                 and (by_row[n].get("queue") == "progress" or by_row[n].get("agent"))),
         "claimable_drift": [r["number"] for r in open_rows if r.get("queue") == "ready"
@@ -2210,7 +2242,7 @@ AUDIT_NAMES = {"missing": "open issues not in the project", "no_kind": "project 
                "pr_no_handoff": "another author's PR claimed outside Handoff or Float",
                "float_mergeable": "Float PRs labelled mergeable (a Float PR is never merged)",
                "float_stale": f"Float PRs not rebased for {FLOAT_STALE_DAYS} days while main moved",
-               "overlaps": "Ready or claimed items whose files overlap a live claim's paths",
+               "overlaps": "Ready or claimed items held back by claims in progress (two a crate, one a file, one if exclusive)",
                "lease_expired": "claim comments past their lease (sync --apply releases the idle ones)",
                "claimable_drift": "Ready, its claim:* label and Claimable field out of step (sync --apply "
                                   "mirrors the label)",
@@ -2336,7 +2368,8 @@ def main(argv=None):
                       claims=live_claims(claimed, now),
                       scopes={n: item_footprint(claimed[n]["body"], claimed[n]["labels"]) for n in ready},
                       handoffs=last_handoffs(claimed), refs=pr_refs(bodies),
-                      open_numbers={p["number"] for p in bodies})
+                      open_numbers={p["number"] for p in bodies},
+                      exclusive={n for n in ready if EXCLUSIVE in (claimed[n]["labels"] or ())})
         for key, name in AUDIT_NAMES.items():
             got = found[key]
             shown = (", ".join(f"#{a} before #{b}" for a, b in got) if key == "conflicts"
@@ -2362,12 +2395,14 @@ def main(argv=None):
         candidates = [r["number"] for r in rows if ready and r.get("queue") == "ready"]
         claimed = claim_threads(rows, candidates)
         claims = live_claims(claimed, utcnow())
-        busy = overlapping({n: item_footprint(claimed[n]["body"], claimed[n]["labels"]) for n in candidates}, claims)
+        busy = overlapping({n: item_footprint(claimed[n]["body"], claimed[n]["labels"]) for n in candidates}, claims,
+                           {n for n in candidates if EXCLUSIVE in (claimed[n]["labels"] or ())})
         held = {n for n, s in claims.items() if s["holder"]}  # claimed by comment, not yet mirrored
         row = next_item(rows, args.kind, ready=ready, skip=set(busy) | held, claimable=args.claimable)
         for n, held in busy.items():
             if row is None or rows.index(next(r for r in rows if r["number"] == n)) < rows.index(row):
-                print(f"skipped #{n}: its files overlap the live claim on {' '.join(f'#{m}' for m in held)}",
+                print(f"skipped #{n}: its files are held by the claims in progress on "
+                      f"{' '.join(f'#{m}' for m in held)} (two a crate, one a file, one if exclusive)",
                       file=sys.stderr)
         if row is None:
             print("nothing can start" + (f" of kind {args.kind}" if args.kind else ""))
