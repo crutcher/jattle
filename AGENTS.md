@@ -11,6 +11,10 @@ every so often (rechecks, tracker refreshes, parsimony scans, back-ports), with 
 How a change lands is [CONTRIBUTING.md](CONTRIBUTING.md); how code, tests, tools and prose are
 written is [STYLE.md](STYLE.md).
 
+**An agent arriving cold**, on another machine or as a contributor's agent, starts at
+[docs/AGENT_START.md](docs/AGENT_START.md): the doctor, picking a `claim:any` item, the claim
+comment, the checks, and the hand-off.
+
 ## Before writing code
 
 Rattle looks like Rust and AnTT looks like Agda or Lean, but neither is, and habits from those give
