@@ -911,6 +911,11 @@ function meanings(names)
             push!(known, (app("means", home(m), text(n), meaning(m, n)), said))
         end
     end
+    # all that the program's own modules export, since a program may begin to use one
+    for m in (Main, OWN_MODULES...), n in sort!(Base.names(m))
+        Base.isexported(m, n) && n !== nameof(m) && !any(p -> p.second === m && p.first[2] === n, given) &&
+            push!(known, (app("exports", home(m), text(n)), string(plainly(m), " exports ", n)))
+    end
     # `Base` has more names than are here. Who asks for one of them isn't told that it means nothing, but that the image doesn't have it
     for m in sort!(unique(m for (m, _) in names); by = home)
         of_programs(m) || push!(known, (app("uses", home(m), ELSEWHERE), string("not all names of ", plainly(m), " are here")))

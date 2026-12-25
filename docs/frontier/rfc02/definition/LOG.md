@@ -92,6 +92,14 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 44. **`Type{X} <: K` for a kind K** holds if K has every kind that a type equal to X can have, which is rc1's rule: `Type{Int} <: DataType` is false, `Type{Int} <: Union{DataType,UnionAll}` is true. For the forms of X where rc1's rule goes on for another page, the answer is "can't tell".
 45. **An engine shows its host something by itself** (`shows`), and proves that this is what the host would see of the state that it stands for. Before, the theorems read an engine's words off `decode`, so they said nothing about what it printed.
 46. **`finalize(x)` isn't the collector.** The mark "a finalizer runs, so no task switch" is set only around those that a collector would run.
+47. **An answer about types is all its ways, in order.** With `Union{A,B}` on the right, the first member that fits may be the wrong one for what comes later, so what comes later has to be able to ask for the next. Before, the first choice stood, which was wrong for some types. *Lost:* an answer that is just yes, no or "can't tell".
+48. **A variable on the left gets a name of its own** each time it comes up, since the same variable may stand on both sides, or twice in one tuple.
+49. **A tuple of open length can give a variable N its length once,** and not from inside the bound of another variable in an invariant place. That's what rc1 does; I have no reason for it but that.
+50. **Tables that search by identity** (`IdDict`, and a `Dict` with types as keys) depend on hashes that rc1 makes from addresses. An image holds an `IdDict` of up to 16 pairs without a gap, so that any hash finds its way through it. A larger one has no place, and the program is left out.
+51. **While a generator runs, its task has a mark,** in a fourth hidden cell. It refuses what rc1 refuses there: to switch tasks, to `eval`, and to ask for the newest world.
+52. **The types in a C call are worked out when its code is taken in,** in the world of that moment, and refused if C has no such type. The result's type gets the static parameters of the call. Until the last morning neither happened: `Ptr{T}` kept its `T`, and code that a program had just made got `Any`.
+53. **A name that nobody seems to have.** If a module that `Main` uses isn't here whole, the name may be there, so the run ends as unsupported, unless the image says that the name means nothing (`NOWHERE`). Before, only names asked of `Base`'s own modules were treated so.
+54. **Programs that leave** with `exit(n)` are compared too: rc1 runs each in a process of its own, and the status, the output, exit hooks and finalizers have to be the same.
 
 ## What became of red team 1's findings
 
@@ -122,6 +130,8 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 - **The comparison of programs passed programs that never ended.** It looked for `none` where the checker prints `std.Option.none`, and counted what it couldn't find as right. All counts of programs before 15:10 UTC were withdrawn and done again. The mistake was mine to see: a check that can only say "no difference" says nothing when it's broken. A fresh attacker found it in 40 minutes, after hours of rounds that had all said "none otherwise".
 - Two repairs of the same day were wrong, and only programs with tasks showed it: `finalize` counted as the collector, and a task's thread number was set nowhere.
 - A slow first run looked like the fault of the checker's threads. Repeated in turn, all settings took the same time.
+- **The toy hid two mistakes.** It hands a new method to rc1's own C code, which writes the worked-out types into the program's code before anybody looks. So nobody saw that our definition had none, until a program about something else stopped with a wrong reason. A stop isn't harmless until one knows why.
+- 24,000 questions about types missed two mistakes that 45,000 found. They were rare forms, such as a tuple of open length beside a variable that counts it.
 - Names that clash with library names (`native`, `text`), helper functions that aren't `abbrev` in the library (`xor`), and a `cat` without input that waited for two minutes.
 
 ## Red team 2, the cold reader

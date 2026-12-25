@@ -130,3 +130,11 @@ c78(x::T) where T = ccall(:jl_value_ptr, Ptr{T}, (Any,), x)
 t078() = (r = Ref(1); GC.@preserve r (p = c78(r); (typeof(p), p == Ptr{Base.RefValue{Int}}(pointer_from_objref(r)))))
 c79(::Type{T}, s) where T = ccall(:strlen, Ptr{T}, (Cstring,), s)
 t079() = c79(Union{}, "a") === Ptr{Union{}}(1), c79(Int, "ab") === Ptr{Int}(2), typeof(c79(Vector{Any}, "abc"))
+
+# ---- a module that the program begins to use, and another task's exceptions
+module Inner81; const k = 2; export k, k2; const k2 = 3; const hidden = 4; end
+module Inner82; export z82; z82::Int = 5; end
+now(f, xs...) = Base.invokelatest(f, xs...)
+t081() = (Core._using(Main, Inner81); (now(isdefinedglobal, Main, :k), now(getglobal, Main, :k2), now(isdefinedglobal, Main, :hidden)))
+t082() = (Core._using(Main, Inner82); now(getglobal, Main, :z82))
+t083() = try; ccall(:jl_get_excstack, Any, (Any, Cint, Cint), Task(() -> 1), 0, 1); catch e; Symbol(e.msg); end

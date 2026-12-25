@@ -48,4 +48,5 @@ The state is in [src/State.antt](src/State.antt), 300 lines; the moves are in [s
 - `Frame.method`, `Frame.called`, `Frame.afterwards`; `Caught.trace` is a list of `Spot`s, a place with its method and types; `Thread.number`.
 - `Stop.impossible`, apart from `undefined`: the program isn't blamed for a mistake of ours.
 - `ELSEWHERE`: an image that is only a part of `Base` says so. A name that it lacks, or a method that stands there without its code, ends the run as unsupported; before, it counted as something that doesn't exist.
+- `NOWHERE`: an image says of a name that code mentions and that means nothing in `Main` that it's imported from there. Any other name that isn't found in a module that uses `Base` ends the run as unsupported.
 - `Engine` has a view of its own, `shows`, and a proof `seen` that this is what the host would see of the state that it stands for. A task's object has a fourth cell that no program sees: whether it runs a generator.

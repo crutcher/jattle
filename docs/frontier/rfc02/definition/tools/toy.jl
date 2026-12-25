@@ -385,6 +385,7 @@ function foreign_call!(st, fr, s::Expr)
     c === :jl_lower && return isdefined(P, :lower) ? call!(st, fr, P.lower, args, max(fr.world, SINCE)) : throw(Stop("the prelude has no lowerer"))
     c === :jl_gc_new_weakref_th && return call!(st, fr, P.add_weak, Any[WeakRef(args[2])], fr.world)
     if c === :jl_get_excstack        # the newest first; the toy keeps no traces
+        args[1] !== current_task() && !istaskdone(args[1]) && error("Inspecting the exception stack of a task which might be running concurrently isn't allowed.")
         found = Any[]
         for e in Iterators.take(Iterators.reverse(st.exceptions), args[3])
             push!(found, e); args[2] != 0 && push!(found, Ptr{Cvoid}[], Any[])
