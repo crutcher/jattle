@@ -1,0 +1,153 @@
+-- A declared type name's instance, as `structs::instantiate_struct` makes it (#1237, layer 1): Julia's
+-- `apply_type` on a concrete type name a program declares (`struct P{T<:B} <: S … end`), with closed
+-- parameters (`inst_datatype_inner`, jltypes.c). The instance that exists (`Instances.instance_of`, so
+-- the first spelling wins); else the first parameter outside its bounds (`Misfit`, Julia's
+-- `TypeError`); else a new declaration, whose supertype and field types are the type name's templates
+-- with the parameters put in, one `GSettle.subst_g` for each, the last parameter first (Julia's
+-- `inst_type_w_`). `Unmade` for what can't be made yet.
+--
+-- Each function is the code's, step by step.
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from Rattle.types.types use Node, Any, Nominal, Decl, NO_WRAPPER, Param, Declared, gstore-GNode, Closed, templates-Instance, Found, Misfit,
+    Unmade, structs-TypeName, builtins-TYPENAME_COUNT, builtins-NO_SUPER
+from Rattle.types.specs use intern
+from Rattle.types.specs.Instances use instance_of, first_misfit
+from Rattle.types.specs.Show use braced
+from Rattle.types.specs.Premises use params_all
+from Rattle.types.specs.GStore use put_g
+from Rattle.types.specs.GSettle use TSt, subst_g
+from Rattle.types.specs.Templates use canon_from, sup_ok, is_none
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, step_value
+
+-- Declared type name `k`'s wrapper: `TYPENAME_COUNT + k`, after the builtin type names; none from
+-- `NO_WRAPPER` on.
+abbrev pub wrapper_of : ℕ → Option ℕ
+wrapper_of k = cond (ltb k (NO_WRAPPER - builtins-TYPENAME_COUNT)) (some (builtins-TYPENAME_COUNT + k)) none
+
+-- ---- The parameters as `subst_g` puts them in
+
+-- A `Closed` node at Stage A handle `a`, past 2^32 nodes none.
+abbrev pub hole_at : List Node × ℕ → List gstore-GNode → Step ⊤ ℕ × (List Node × List gstore-GNode)
+hole_at (st, a) g = cond (ltb a (2 ^ 32)) ((put_g (Closed a) g).0, (st, (put_g (Closed a) g).1)) (stop tt, (st, g))
+
+-- A canonical parameter as a type of the open store: a declared type at a `Closed` node of its
+-- `Nominal`. A value isn't put in yet.
+abbrev pub hole : Param → List Node × List gstore-GNode → Step ⊤ ℕ × (List Node × List gstore-GNode)
+hole (Declared d) sg = hole_at (intern sg.0 (Nominal d)) sg.1
+hole p sg = (stop tt, sg)
+
+-- Each parameter's hole, after `acc`.
+abbrev pub holes_from : List ℕ → List Param → List Node × List gstore-GNode → Step ⊤ (List ℕ) × (List Node × List gstore-GNode)
+holes_from acc [] sg = (done acc, sg)
+holes_from acc (p ∷ ps) sg = elim (step_value (hole p sg).0) [
+  | some u ↦ holes_from (acc ++ (u ∷ [])) ps (hole p sg).1
+  | none ↦ (stop tt, (hole p sg).1) ]
+
+-- ---- Templates closed
+
+abbrev pub closed_node : gstore-GNode → Step ⊤ ℕ
+closed_node (Closed a) = done a
+closed_node n = stop tt
+
+-- The Stage A handle at a `Closed` node.
+abbrev pub closed_at : List gstore-GNode → ℕ → Step ⊤ ℕ
+closed_at g h = elim (get_elem? g h) [ | some n ↦ closed_node n | none ↦ stop tt ]
+
+-- Template `h` with holes `j - 1` down to 0 put in, one substitution each, then the Stage A type it
+-- closed to. A substitution that doesn't settle stops.
+abbrev pub close_from : ℕ → List (Option ℕ) → List ℕ → ℕ → ℕ → TSt → Step ⊤ ℕ × TSt
+close_from fi supers us zero h s = (closed_at s.2 h, s)
+close_from fi supers us (suc j) h s = elim (step_value (subst_g fi supers [] (get_or us j 0) h s).0) [
+  | some h2 ↦ close_from fi supers us j h2 (subst_g fi supers [] (get_or us j 0) h s).1
+  | none ↦ (stop tt, (subst_g fi supers [] (get_or us j 0) h s).1) ]
+
+-- Each template closed at all the holes, after `acc`.
+abbrev pub close_each : ℕ → List (Option ℕ) → List ℕ → List ℕ → List ℕ → TSt → Step ⊤ (List ℕ) × TSt
+close_each fi supers us acc [] s = (done acc, s)
+close_each fi supers us acc (t ∷ ts) s = elim (step_value (close_from fi supers us (length us) t s).0) [
+  | some a ↦ close_each fi supers us (acc ++ (a ∷ [])) ts (close_from fi supers us (length us) t s).1
+  | none ↦ (stop tt, (close_from fi supers us (length us) t s).1) ]
+
+-- ---- The new declaration
+
+abbrev pub sup_node : Node → Option ℕ
+sup_node Any = some builtins-NO_SUPER
+sup_node (Nominal d) = some d
+sup_node n = none
+
+-- The supertype a closed handle names: `NO_SUPER` for `Any`, a `Nominal`'s declaration.
+abbrev pub sup_decl : List Node → ℕ → Option ℕ
+sup_decl st a = elim (get_elem? st a) [ | some n ↦ sup_node n | none ↦ none ]
+
+-- The instance's declaration: named as Julia prints it (`P{Int64}`), mutable (flag 4) as its type name is.
+abbrev pub struct_decl : List Node → List Decl → structs-TypeName → ℕ → List Param → ℕ → List ℕ → Decl
+struct_decl st ds tn w cs sup fts = record {
+  name = structs-TypeName.name tn ++ braced st ds cs (length cs);
+  sup = sup;
+  flags = cond (structs-TypeName.mutable tn) 4 0;
+  size = 0;
+  fields = structs-TypeName.fields tn;
+  ftypes = fts;
+  wrapper = w;
+  params = cs;
+}
+
+-- The new declaration appended, when the store premises allow it (as `Templates.push_inst`).
+abbrev pub push_struct : List Node → List Decl → structs-TypeName → ℕ → List Param → ℕ → List ℕ → templates-Instance × List Decl
+push_struct st ds tn w cs sup fts =
+  cond (ltb (length ds) (2 ^ 32) && (is_none (instance_of st ds w cs) && (params_all st ds cs && (not (eqb w NO_WRAPPER) && sup_ok ds w sup))))
+    (Found (length ds), ds ++ (struct_decl st ds tn w cs sup fts ∷ []))
+    (Unmade, ds)
+
+-- The field types closed, then the declaration.
+abbrev pub with_fields : structs-TypeName → ℕ → List Param → ℕ → Step ⊤ (List ℕ) × TSt → templates-Instance × TSt
+with_fields tn w cs sup (r, s) = elim (step_value r) [
+  | some fts ↦ ((push_struct s.0 s.1 tn w cs sup fts).0, (s.0, (push_struct s.0 s.1 tn w cs sup fts).1, s.2))
+  | none ↦ (Unmade, s) ]
+
+-- The supertype closed, then the field types.
+abbrev pub with_sup : ℕ → List (Option ℕ) → structs-TypeName → ℕ → List Param → List ℕ → Step ⊤ ℕ × TSt → templates-Instance × TSt
+with_sup fi supers tn w cs us (r, s) = elim (step_value r) [
+  | some a ↦ elim (sup_decl s.0 a) [
+      | some sup ↦ with_fields tn w cs sup (close_each fi supers us [] (structs-TypeName.ftypes tn) s)
+      | none ↦ (Unmade, s) ]
+  | none ↦ (Unmade, s) ]
+
+-- The holes made, then the supertype.
+abbrev pub with_holes : ℕ → List (Option ℕ) → structs-TypeName → ℕ → List Param → List Decl
+    → Step ⊤ (List ℕ) × (List Node × List gstore-GNode) → templates-Instance × TSt
+with_holes fi supers tn w cs ds (r, sg) = elim (step_value r) [
+  | some us ↦ with_sup fi supers tn w cs us (close_from fi supers us (length us) (structs-TypeName.sup tn) (sg.0, ds, sg.1))
+  | none ↦ (Unmade, (sg.0, ds, sg.1)) ]
+
+-- No instance yet, and the parameters fit: the holes, the supertype, the field types, the declaration.
+abbrev pub make_struct : ℕ → List (Option ℕ) → structs-TypeName → ℕ → List Param → TSt → templates-Instance × TSt
+make_struct fi supers tn w cs s = with_holes fi supers tn w cs s.1 (holes_from [] cs (s.0, s.2))
+
+-- After the bounds: the first misfit, or the new instance.
+abbrev pub after_misfit : ℕ → List (Option ℕ) → structs-TypeName → ℕ → List Param → List Node × Option ℕ → List Decl
+    → List gstore-GNode → templates-Instance × TSt
+after_misfit fi supers tn w cs (st, m) ds g = elim m [
+  | some i ↦ (Misfit i, (st, ds, g))
+  | none ↦ make_struct fi supers tn w cs (st, ds, g) ]
+
+-- Declared type name `k`'s instance with parameters `ps`, the stores before (`s`): the outcome and the
+-- stores after.
+abbrev pub instantiate_struct : ℕ → List (Option ℕ) → List structs-TypeName → ℕ → List Param → TSt → templates-Instance × TSt
+instantiate_struct fi supers names k ps s = elim (get_elem? names k) [
+  | some tn ↦ elim (wrapper_of k) [
+      | some w ↦ cond (not (eqb (length ps) (length (structs-TypeName.vars tn))) || not (eqb (length ps) (length (structs-TypeName.bounds tn))))
+          (Unmade, s)
+          (elim (canon_from s.0 [] ps) [
+            | some cs ↦ elim (instance_of s.0 s.1 w cs) [
+                | some d ↦ cond (ltb d (2 ^ 32)) (Found d, s) (Unmade, s)
+                | none ↦ after_misfit fi supers tn w cs (first_misfit s.0 s.1 (structs-TypeName.bounds tn) cs 0) s.1 s.2 ]
+            | none ↦ (Unmade, s) ])
+      | none ↦ (Unmade, s) ]
+  | none ↦ (Unmade, s) ]
