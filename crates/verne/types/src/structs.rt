@@ -13,7 +13,8 @@ use crate::builtins::{NO_SUPER, TYPENAME_COUNT, TYPEOFBOTTOM};
 use crate::build_ids::MODULE_MAIN;
 use crate::flags::decl_abstract;
 use crate::gsettle::subst_g;
-use crate::gstore::{put_g, GNode};
+use crate::gstore::{abstract_body, no_free, put_g, union_all, GArg, GNode};
+use base::values::{TyRef, Value};
 use crate::instances::{first_misfit, instance_of};
 use crate::premises::{params_all, wrap_free};
 use crate::show::braced;
@@ -285,6 +286,251 @@ pub fn instantiate_struct(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, 
         return Instance::Misfit(i);
     }
     make_struct(fi, store, ds, g, supers, tn, w, cs)
+}
+
+// ---- Declaring a type name (#1236, layer 2)
+
+/// A parameter of a type name being declared (#1236): its `TypeVar`'s identity and open store handle,
+/// its name, and its bounds, as open store handles and as the Stage A handles they close to.
+#[derive(Drop)]
+pub struct Var {
+    pub id: u32,
+    pub free: u32,
+    pub name: Vec<u8>,
+    pub lb: u32,
+    pub ub: u32,
+    pub la: u32,
+    pub ua: u32,
+}
+
+/// The parameter `TypeVar` `id`, at open store handle `h`, makes (`ssr.var_at`): its name and bounds from
+/// `tv`; none when `tv` hasn't it, or a bound isn't closed (one that names a variable isn't supported
+/// yet).
+fn var_at(g: &[GNode], tv: &[(Vec<u8>, u32, u32)], h: u32, id: u32) -> Option<Var>
+    ensures { result ≡ ssr.var_at g.now tv.now h id }
+{
+    let j = id as usize;
+    if j >= tv.len() {
+        return None;
+    }
+    let (name, lb, ub) = &tv[j];
+    let Some(la) = closed_at(g, *lb) else {
+        return None;
+    };
+    let Some(ua) = closed_at(g, *ub) else {
+        return None;
+    };
+    Some(Var { id, free: h, name: name.clone(), lb: *lb, ub: *ub, la, ua })
+}
+
+/// The parameter a value gives (`ssr.var_of`): a `TypeVar`, a `Free` node of the open store; none for
+/// anything else.
+fn var_of(g: &[GNode], tv: &[(Vec<u8>, u32, u32)], v: &Value) -> Option<Var>
+    ensures { result ≡ ssr.var_of g.now tv.now v.now }
+{
+    let h = match v {
+        Value::Type(TyRef::TyG(h), _) => *h,
+        _ => return None,
+    };
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::Free(id) => var_at(g, tv, h, *id),
+        _ => None,
+    }
+}
+
+/// Each value's parameter, in order (`ssr.vars_from`); none if one isn't one.
+fn vars_of(g: &[GNode], tv: &[(Vec<u8>, u32, u32)], ps: &[Value]) -> Option<Vec<Var>>
+    ensures { result ≡ ssr.vars_from g.now tv.now [] ps.now }
+{
+    let mut out: Vec<Var> = Vec::new();
+    let mut i: usize = 0;
+    while i < ps.len() {
+        match var_of(g, tv, &ps[i]) {
+            Some(x) => out.push(x),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// A type value's open store handle (`ssr.g_handle`): a `Closed` node for a Stage A one; none for a value
+/// that isn't a type, or a handle outside the store.
+pub fn g_handle(g: &mut Vec<GNode>, v: &Value) -> Option<u32>
+    ensures { (sgst.as_step result, g.new) ≡ ssr.g_handle v.now g.old }
+{
+    match v {
+        Value::Type(TyRef::TyA(a), _) => put_g(g, GNode::Closed(*a)),
+        Value::Type(TyRef::TyG(h), _) => {
+            if (*h as usize) < g.len() {
+                Some(*h)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Type `h` with each parameter's `TypeVar` made a bound variable, the first parameter first
+/// (`ssr.abstract_from`), so that parameter `i` of `n` is `BVar(n - 1 - i)`, as `instantiate_struct`
+/// reads a template; then refused if a `TypeVar` that is no parameter is left (`ssr.template`).
+fn template(g: &mut Vec<GNode>, vs: &[Var], h: u32) -> Option<u32>
+    ensures { (sgst.as_step result, g.new) ≡ ssr.template vs.now h g.old }
+{
+    let mut b = h;
+    let mut i: usize = 0;
+    while i < vs.len() {
+        if g.len() >= 4294967296 {
+            return None;
+        }
+        match abstract_body(g, b, vs[i].id) {
+            Some(b2) => b = b2,
+            None => return None,
+        }
+        i += 1;
+    }
+    if g.len() >= 4294967296 {
+        return None;
+    }
+    if no_free(g, b) { Some(b) } else { None }
+}
+
+/// Each field type's template, after `acc` (`ssr.templates_from`).
+fn templates(g: &mut Vec<GNode>, vs: &[Var], ts: &[Value]) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, g.new) ≡ ssr.templates_from vs.now [] ts.now g.old }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < ts.len() {
+        let Some(h) = g_handle(g, &ts[i]) else {
+            return None;
+        };
+        match template(g, vs, h) {
+            Some(t) => out.push(t),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// The arguments the wrapper applies its type name to: each parameter's `TypeVar` (`ssr.var_args`).
+fn var_args(vs: &[Var]) -> Vec<GArg>
+    ensures { result ≡ ssr.var_args vs.now }
+{
+    let mut out: Vec<GArg> = Vec::new();
+    let mut i: usize = 0;
+    while i < vs.len() {
+        out.push(GArg::GTy(vs[i].free));
+        i += 1;
+    }
+    out
+}
+
+/// The parameters' names (`ssr.var_names`).
+fn var_names(vs: &[Var]) -> Vec<Vec<u8>>
+    ensures { result ≡ ssr.var_names vs.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 0;
+    while i < vs.len() {
+        out.push(vs[i].name.clone());
+        i += 1;
+    }
+    out
+}
+
+/// The parameters' closed bounds (`ssr.var_bounds`).
+fn var_bounds(vs: &[Var]) -> Vec<(u32, u32)>
+    ensures { result ≡ ssr.var_bounds vs.now }
+{
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut i: usize = 0;
+    while i < vs.len() {
+        out.push((vs[i].la, vs[i].ua));
+        i += 1;
+    }
+    out
+}
+
+/// `UnionAll` of each parameter around `b`, the first outermost (`ssr.bind_all`): the rest bound first,
+/// then the first, as Julia's `UnionAll(T1, UnionAll(T2, body))`.
+fn bind_all(g: &mut Vec<GNode>, vs: &[Var], b: u32) -> Option<u32>
+    ensures { (sgst.as_step result, g.new) ≡ ssr.bind_all vs.now b g.old }
+{
+    if vs.len() == 0 {
+        return Some(b);
+    }
+    let (first, rest) = vs.split_at(1);
+    let Some(b2) = bind_all(g, rest, b) else {
+        return None;
+    };
+    if g.len() >= 4294967296 {
+        return None;
+    }
+    let v = &first[0];
+    union_all(g, &v.name, v.lb, v.ub, v.id, b2)
+}
+
+/// A type name declared, as `struct P{T…} <: S … end` declares one (#1236, layer 2; Julia's
+/// `_structtype` and `_typebody!`): named `name`, its parameters the `TypeVar`s `ps` (their names and
+/// bounds in `tv`), its supertype the Stage A `sup`, mutable if `mutable`, its fields named `fields`,
+/// their types the values `ts`, which may hold the parameters. It is added to `names`, and its wrapper,
+/// `P{T…} where T…`, a `UnionAll` of the open store, given back (`ssr.declare_name`). None for what isn't
+/// supported yet: a parameter that isn't a `TypeVar` with closed bounds, a field type that isn't a type
+/// or holds another `TypeVar`, a full store or table.
+pub fn declare_name(g: &mut Vec<GNode>, names: &mut Vec<TypeName>, tv: &[(Vec<u8>, u32, u32)], name: &[u8], mutable: bool,
+    sup: u32, fields: &[Vec<u8>], ts: &[Value], ps: &[Value]) -> Option<u32>
+    ensures { (sgst.as_step result, (g.new, names.new)) ≡ ssr.declare_name tv.now name.now mutable sup fields.now ts.now ps.now (g.old, names.old) }
+{
+    let Some(w) = wrapper_of(names.len()) else {
+        return None;
+    };
+    let Some(vs) = vars_of(g, tv, ps) else {
+        return None;
+    };
+    let Some(st) = put_g(g, GNode::Closed(sup)) else {
+        return None;
+    };
+    let Some(fts) = templates(g, &vs, ts) else {
+        return None;
+    };
+    let Some(body) = put_g(g, GNode::App(w, var_args(&vs))) else {
+        return None;
+    };
+    let Some(wh) = bind_all(g, &vs, body) else {
+        return None;
+    };
+    names.push(TypeName {
+        name: name.to_vec(),
+        vars: var_names(&vs),
+        bounds: var_bounds(&vs),
+        sup: st,
+        mutable,
+        fields: copy_names(fields),
+        ftypes: fts,
+    });
+    Some(wh)
+}
+
+/// The type name whose wrapper is open store handle `h`, by its place among the wrappers `ws`
+/// (`ssr.name_of`).
+pub fn name_of(ws: &[u32], h: u32) -> Option<usize>
+    ensures { result ≡ ssr.name_of ws.now h 0 }
+{
+    let mut i: usize = 0;
+    while i < ws.len() {
+        if ws[i] == h {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 #[cfg(test)]

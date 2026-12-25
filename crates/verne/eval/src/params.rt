@@ -1,0 +1,199 @@
+//! Parametric types in a process (#1236, layer 2; docs/design/parametric.md §3): `Core.TypeVar`, a
+//! struct declared with parameters, which binds its name to its wrapper (`P{T} where T`, a `UnionAll` of
+//! the open store), and `Core.apply_type` of such a wrapper, `P{Int64}`, a declaration made as
+//! `types::structs::instantiate_struct` makes it (`specs/Params.antt`).
+
+use base::values::{Exception, Outcome, TyRef, Value};
+use dispatch::new_cache;
+use types::builtins::COUNT;
+use types::gstore::{put_g, GNode};
+use types::show::show_type;
+use types::structs::{declare_name, g_handle, instantiate_struct, name_of};
+use types::templates::Instance;
+use types::{intern, Node, Param};
+use crate::define;
+use crate::process::{BindingKind, Defs};
+
+ghost { use Rattle.eval.specs.Params as pm };
+
+/// `instantiate_struct`'s fuel for its substitutions (`pm.FUEL`).
+pub const FUEL: usize = 64;
+
+/// `Core.TypeVar(:T)` and `Core.TypeVar(:T, ub)` (`pm.type_var`): a new variable, its lower bound
+/// `Union{}`, its upper one `ub` or `Any`, as a `Free` node of the open store, printed as its name. A
+/// lower bound (`TypeVar(:T, lb, ub)`), or anything else, isn't supported yet.
+pub fn type_var(vs: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.type_var vs.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.type_var vs.now ds.old).1 }
+{
+    let (name, rest) = match vs.split_first() {
+        Some((Value::Symbol(x), rest)) => (x.as_ref().clone(), rest),
+        _ => return Outcome::Thrown(Exception::Unsupported),
+    };
+    if rest.len() > 1 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let bot = intern(&mut ds.store, Node::Bottom);
+    ds.cache = new_cache();
+    if bot >= 4294967296 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let Some(lb) = put_g(&mut ds.g, GNode::Closed(bot as u32)) else {
+        return Outcome::Thrown(Exception::Unsupported);
+    };
+    let r = match rest.split_first() {
+        Some((u, _)) => g_handle(&mut ds.g, u),
+        None => put_g(&mut ds.g, GNode::Closed(COUNT as u32)),
+    };
+    let Some(ub) = r else {
+        return Outcome::Thrown(Exception::Unsupported);
+    };
+    let id = ds.tvars.len();
+    if id >= 4294967296 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    ds.tvars.push((name.clone(), lb, ub));
+    match put_g(&mut ds.g, GNode::Free(id as u32)) {
+        Some(h) => Outcome::Ok(Value::Type(TyRef::TyG(h), Box::new(name))),
+        None => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// A Stage A type value's handle (`pm.a_handle`).
+fn a_handle(v: &Value) -> Option<u32>
+    ensures { result ≡ pm.a_handle v.now }
+{
+    match v {
+        Value::Type(TyRef::TyA(a), _) => Some(*a),
+        _ => None,
+    }
+}
+
+/// Whether a struct with parameters can take the name (`pm.name_free`): unbound, or declared. Julia
+/// keeps a redefinition that is the same; that isn't supported yet.
+pub fn name_free(k: &Option<BindingKind>) -> bool
+    ensures { result ≡ pm.name_free k.now }
+{
+    match k {
+        None => true,
+        Some(BindingKind::Declared) => true,
+        _ => false,
+    }
+}
+
+/// `struct t{ps…} <: sup` with fields `fs` of the types `ts` (`pm.declare_params`, #1236): its type name
+/// declared (`declare_name`), and its wrapper given back as a value printed `t`. `bad_super` for a
+/// supertype that isn't abstract, Julia's `TypeError` for a field type that isn't a type; anything
+/// `declare_name` refuses isn't supported yet.
+pub fn declare_params(t: &[u8], mu: bool, fs: &[Vec<u8>], sup: &Value, ts: &[Value], ps: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.declare_params t.now mu fs.now sup.now ts.now ps.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.declare_params t.now mu fs.now sup.now ts.now ps.now ds.old).1 }
+{
+    match define::super_of(&ds.store, &ds.decls, sup) {
+        Some(_) => {}
+        None => return Outcome::Thrown(define::bad_super(t)),
+    }
+    if let Some(x) = define::non_type(ts) {
+        return Outcome::Thrown(Exception::TypeErrorIn(
+            Box::new(t.to_vec()), Box::new(b"type definition".to_vec()), Box::new(b"Type".to_vec()), Box::new(x)));
+    }
+    let Some(a) = a_handle(sup) else {
+        return Outcome::Thrown(Exception::Unsupported);
+    };
+    match declare_name(&mut ds.g, &mut ds.names, &ds.tvars, t, mu, a, fs, ts, ps) {
+        Some(wh) => {
+            ds.wrappers.push(wh);
+            Outcome::Ok(Value::Type(TyRef::TyG(wh), Box::new(t.to_vec())))
+        }
+        None => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// The parameters of `P{X…}`, each a Stage A type (`pm.stage_params`); none if one isn't.
+fn stage_params(vs: &[Value]) -> Option<Vec<Param>>
+    ensures { result ≡ pm.stage_params vs.now [] }
+{
+    let mut out: Vec<Param> = Vec::new();
+    for v in vs {
+        match a_handle(v) {
+            Some(a) => out.push(Param::Ty(a)),
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Julia's `TypeError` for parameter `i` of type name `k` outside its bounds (`pm.misfit_error`): `in P,
+/// in T, expected T<:B, got X`.
+fn misfit_error(ds: &Defs, k: usize, i: usize, args: &[Value]) -> Exception
+    ensures { result ≡ pm.misfit_error ds.now k i args.now }
+{
+    if (k >= ds.names.len()) | (i >= args.len()) {
+        return Exception::Unsupported;
+    }
+    let tn = &ds.names[k];
+    if (i >= tn.vars.len()) | (i >= tn.bounds.len()) {
+        return Exception::Unsupported;
+    }
+    let mut expected: Vec<u8> = tn.vars[i].clone();
+    expected.extend_from_slice(b"<:");
+    show_type(&ds.store, &ds.decls, tn.bounds[i].1, &mut expected);
+    Exception::TypeErrorIn(Box::new(tn.name.clone()), Box::new(tn.vars[i].clone()), Box::new(expected), Box::new(args[i].clone()))
+}
+
+/// The instance declared at `d`, as a type value printed as Julia shows it (`pm.found`).
+fn found(d: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.found d ds.old).0 }
+    ensures defs { ds.new ≡ (pm.found d ds.old).1 }
+{
+    let n = intern(&mut ds.store, Node::Nominal(d));
+    ds.cache = new_cache();
+    if n >= 4294967296 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let mut shown: Vec<u8> = Vec::new();
+    show_type(&ds.store, &ds.decls, n as u32, &mut shown);
+    Outcome::Ok(Value::Type(TyRef::TyA(n as u32), Box::new(shown)))
+}
+
+/// `Core.apply_type(P, X…)` of the wrapper at open store handle `h` (`pm.apply_param`, #1236): the
+/// instance `instantiate_struct` finds or makes, as a type value printed as Julia shows it (`P{Int64}`);
+/// Julia's `TypeError` for a parameter outside its bounds. A head that is no declared type name's wrapper,
+/// a parameter that isn't a Stage A type, and anything `instantiate_struct` doesn't make (another number of
+/// parameters, Julia's partial application) aren't supported yet.
+pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.apply_param h args.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.apply_param h args.now ds.old).1 }
+{
+    let Some(k) = name_of(&ds.wrappers, h) else {
+        return Outcome::Thrown(Exception::Unsupported);
+    };
+    let Some(ps) = stage_params(args) else {
+        return Outcome::Thrown(Exception::Unsupported);
+    };
+    let supers: Vec<Option<u32>> = Vec::new();
+    let r = instantiate_struct(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.names, k, &ps);
+    ds.cache = new_cache();
+    if let Instance::Found(d) = &r {
+        return found(*d, ds);
+    }
+    if let Instance::Misfit(i) = &r {
+        return Outcome::Thrown(misfit_error(ds, k, *i, args));
+    }
+    Outcome::Thrown(Exception::Unsupported)
+}
+
+/// The type of the open type value at `h` (`pm.typeof_open`): `UnionAll` for a binder (a wrapper);
+/// anything else (a `TypeVar`, whose type Verne doesn't declare yet) isn't supported.
+pub fn typeof_open(h: u32, ds: &Defs) -> Outcome
+    ensures { result ≡ pm.typeof_open h ds.now }
+{
+    let i = h as usize;
+    if i >= ds.g.len() {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    match &ds.g[i] {
+        GNode::All(_, _, _, _) => Outcome::Ok(base::values::stage_type(types::builtins::UNIONALL, b"UnionAll".to_vec())),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
