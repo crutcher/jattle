@@ -1,12 +1,12 @@
--- An engine that takes other steps than the machine (RFC 02), over plain data, with no tree. It has states of its own, each of which stands for one of the
--- machine's, and at each turn it does what the machine does in one move or more.
+-- An engine that takes other steps than the machine (RFC 02), over plain data, with no tree. It has states and ends of its own, each of which stands for one
+-- of the machine's, by a relation that the engine chooses. At each turn it does what the machine does in one move or more.
 --
--- - `on-its-way`: wherever the engine stands, the machine gets there, in at least as many moves. So it ends only where the machine ends, and it goes on for
---   ever only where the machine does.
--- - `writes-no-more`: what it has written is a beginning of what the machine writes, since a run only adds to that (`walk-writes`).
--- - `finishes`: where the machine ends, the engine ends in the same way, in no more turns than the machine's moves.
--- - `Jumps`: the machine with shortcuts, as with compiled code for some states: such an engine, whatever the shortcuts do, if each leads where some of
---   the machine's moves lead.
+-- - `on-its-way`: wherever the engine stands, the machine gets to such a state, in at least as many moves. So the engine ends only where the machine ends,
+--   and goes on for ever only where the machine does.
+-- - `finishes`: where the machine ends, the engine ends, in no more turns than the machine's moves, and the two ends match.
+-- - `writes-no-more`: what the engine has written is a beginning of what the machine writes, since a run only adds to that (`walk-writes`).
+-- - `jump-right`: the machine with shortcuts, as with compiled code for some of its states, is such an engine, if each shortcut leads where some of the
+--   machine's moves lead.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌
 from native.List use length
 from std.List use List, [], ◌++◌, append-nil, append_assoc
@@ -19,11 +19,6 @@ from Rattle.eval.specs.EvalIr use Machine, Result, State, Moved, going, stopped,
 from Rattle.eval.specs.Meaning use free_move, trace_of, with_fuel
 from Rattle.eval.specs.Lemmas.Trace use after_moved, move-after, quiet-after
 from Rattle.eval.specs.Lemmas.Hosts use free_walk
-
--- What an engine's turn comes to, read as the machine's: its next state, or an end.
-abbrev pub read_at : {E : Type 0} → (E → State) → E ⊎ (Result × Machine) → Moved
-read_at at (inl y) = going (at y)
-read_at at (inr e) = stopped e.0 e.1
 
 -- Where a walk stands, some more moves on.
 abbrev pub from_there : CodeInfo → Option (List CodeInfo) → ℕ → Moved → Moved
@@ -88,88 +83,111 @@ walk-writes ci bs (suc n) (going s) =
 
 -- ---- Engines
 
-mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) {E : Type 0} (at : E → State) (turn : E → E ⊎ (Result × Machine))
-    (right : (x : E) → (n : ℕ) × (free_walk ci bs (suc n) (at x) ≡ read_at at (turn x))) where
+-- `like x s`: the engine's state `x` stands for the machine's `s`. `ends_like d r m`: its end `d` stands for the machine's.
+mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) {E D : Type 0} (turn : E → E ⊎ D) (like : E → State → Type 0) (ends_like : D → Result → Machine → Type 0) where
+  abbrev pub Stands : E ⊎ D → Moved → Type 0
+  Stands (inl x) (going s) = like x s
+  Stands (inl x) (stopped r m) = ⊥
+  Stands (inr d) (going s) = ⊥
+  Stands (inr d) (stopped r m) = ends_like d r m
+
+  -- **What an engine must keep:** a turn is one of the machine's moves or more.
+  abbrev pub Engine : Type 0
+  Engine = (x : E) (s : State) → like x s → (n : ℕ) × Stands (turn x) (free_walk ci bs (suc n) s)
+
+  goes : (x : E) (w : Moved) → Stands (inl x) w → (s : State) × (w ≡ going s) × like x s
+  goes x (going s) h = (s, refl, h)
+  goes x (stopped r m) h = absurd h
+
+  ends : (d : D) (w : Moved) → Stands (inr d) w → (r : Result) × (m : Machine) × (w ≡ stopped r m) × ends_like d r m
+  ends d (going s) h = absurd h
+  ends d (stopped r m) h = (r, m, refl, h)
+
   -- `k` turns.
-  abbrev pub turns : ℕ → E → E ⊎ (Result × Machine)
+  abbrev pub turns : ℕ → E → E ⊎ D
   turns zero x = inl x
-  turns (suc k) x = elim (turn x) [ | inl y ↦ turns k y | inr e ↦ inr e ]
+  turns (suc k) x = elim (turn x) [ | inl y ↦ turns k y | inr d ↦ inr d ]
 
   -- At least `k` moves, unless it has ended.
-  abbrev pub Moves_on : ℕ → ℕ → E ⊎ (Result × Machine) → Type 0
+  abbrev pub Moves_on : ℕ → ℕ → E ⊎ D → Type 0
   Moves_on k n (inl y) = k ≤ n
-  Moves_on k n (inr e) = Unit
+  Moves_on k n (inr d) = Unit
 
-  pub on-its-way : (k : ℕ) (x : E) → (n : ℕ) × (free_walk ci bs n (at x) ≡ read_at at (turns k x)) × Moves_on k n (turns k x)
-  on-its-way zero x = (0, refl, omega)
-  on-its-way (suc k) x = elim (turn x) as (λ o. turn x ≡ o → (n : ℕ) × (free_walk ci bs n (at x) ≡ read_at at (turns (suc k) x)) × Moves_on (suc k) n (turns (suc k) x)) [
-    | inl y ↦ λ e.
-        let a = right x in
-        let b = on-its-way k y in
-        (suc a.0 + b.0, walk-more ci bs (suc a.0) b.0 (at x) ∙ ap (from_there ci bs b.0) (a.1 ∙ ap (read_at at) e) ∙ b.1 ∙ ap (read_at at) (sym (goes e)),
-         further e b.2)
-    | inr w ↦ λ e. let a = right x in (suc a.0, a.1 ∙ ap (read_at at) (e ∙ sym (ends e)), subst (Moves_on (suc k) (suc a.0)) (sym (ends e)) tt)
-  ] refl
+  -- What `k` turns come to, for the machine.
+  abbrev pub Reached : ℕ → E ⊎ D → State → Type 0
+  Reached k o s = (n : ℕ) × Stands o (free_walk ci bs n s) × Moves_on k n o
+
+  later : (k i : ℕ) (o : E ⊎ D) (s u : State) → free_walk ci bs (suc i) s ≡ going u → Reached k o u → Reached (suc k) o s
+  later k i o s u got r =
+    (suc i + r.0, subst (Stands o) (sym (walk-more ci bs (suc i) r.0 s ∙ ap (from_there ci bs r.0) got)) r.1, more o r.2)
     where
-      goes : {y : E} → turn x ≡ inl y → turns (suc k) x ≡ turns k y
-      goes e = rw (e) refl
-      ends : {w : Result × Machine} → turn x ≡ inr w → turns (suc k) x ≡ inr w
-      ends e = rw (e) refl
-      further : {y : E} {i j : ℕ} → turn x ≡ inl y → Moves_on k j (turns k y) → Moves_on (suc k) (suc i + j) (turns (suc k) x)
-      further {y} {i} {j} e m = subst (Moves_on (suc k) (suc i + j)) (sym (goes e)) (more (turns k y) m)
-        where
-          more : (o : E ⊎ (Result × Machine)) → Moves_on k j o → Moves_on (suc k) (suc i + j) o
-          more (inl z) l = omega l
-          more (inr w) l = tt
+      more : (o : E ⊎ D) → Moves_on k r.0 o → Moves_on (suc k) (suc i + r.0) o
+      more (inl y) l = omega l
+      more (inr d) l = tt
 
   -- More turns after the end change nothing.
-  turns-more : (k j : ℕ) (x : E) (w : Result × Machine) → turns k x ≡ inr w → turns (k + j) x ≡ inr w
-  turns-more zero j x w h = absurd (cc h)
-  turns-more (suc k) j x w h = let same : suc (k + j) ≡ suc k + j = omega in subst (λ i. turns i x ≡ inr w) same (elim (turn x) as (λ o. turn x ≡ o → turns (suc (k + j)) x ≡ inr w) [
-    | inl y ↦ λ e. rw (e) (turns-more k j y w (rw e at h))
+  turns-more : (k j : ℕ) (x : E) (d : D) → turns k x ≡ inr d → turns (k + j) x ≡ inr d
+  turns-more zero j x d h = absurd (cc h)
+  turns-more (suc k) j x d h = let same : suc (k + j) ≡ suc k + j = omega in subst (λ i. turns i x ≡ inr d) same (elim (turn x) as (λ o. turn x ≡ o → turns (suc (k + j)) x ≡ inr d) [
+    | inl y ↦ λ e. rw (e) (turns-more k j y d (rw e at h))
     | inr v ↦ λ e. rw (e) (rw e at h)
   ] refl)
 
-  within : (b n : ℕ) → n ≤ b → (x : E) (r : Result) (m : Machine) → free_walk ci bs n (at x) ≡ stopped r m → turns n x ≡ inr (r, m)
-  within b zero le x r m h = absurd (cc h)
-  within zero (suc n) le x r m h = absurd omega
-  within (suc b) (suc n) le x r m h = elim (turn x) as (λ o. turn x ≡ o → turns (suc n) x ≡ inr (r, m)) [
-    | inl y ↦ λ e.
-        let a = right x in
-        let got : free_walk ci bs (suc a.0) (at x) ≡ going (at y) = a.1 ∙ ap (read_at at) e in
-        elim (no-more a.0 n) [
-          | inl short ↦
-              let past : free_walk ci bs (suc n + (a.0 - n)) (at x) ≡ stopped r m = walk-more ci bs (suc n) (a.0 - n) (at x) ∙ ap (from_there ci bs (a.0 - n)) h in
-              let same : suc n + (a.0 - n) ≡ suc a.0 = omega in
-              absurd (cc (subst (λ j. free_walk ci bs j (at x) ≡ stopped r m) same past, got))
-          | inr rest ↦
-              let same : suc n ≡ suc a.0 + suc rest.0 = omega (rest.1) in
-              let left : free_walk ci bs (suc rest.0) (at y) ≡ stopped r m =
-                sym (walk-more ci bs (suc a.0) (suc rest.0) (at x) ∙ ap (from_there ci bs (suc rest.0)) got) ∙ ap (λ j. free_walk ci bs j (at x)) (sym same) ∙ h in
-              let there : turns (suc rest.0) y ≡ inr (r, m) = within b (suc rest.0) (omega (rest.1)) y r m left in
-              let all : suc rest.0 + a.0 ≡ n = omega (rest.1) in
-              rw (e) (subst (λ j. turns j y ≡ inr (r, m)) all (turns-more (suc rest.0) a.0 y (r, m) there))
-        ]
-    | inr w ↦ λ e.
-        let a = right x in
-        let ends : stopped w.0 w.1 ≡ stopped r m = one-end ci bs (at x) (suc a.0) (suc n) w.0 r w.1 m (a.1 ∙ ap (read_at at) e) h in
-        rw (e) (ap inr (told w.0 w.1 ends))
-  ] refl
-    where
-      told : (r2 : Result) (m2 : Machine) → stopped r2 m2 ≡ stopped r m → ◌≡◌ {A = Result × Machine} (r2, m2) (r, m)
-      told r2 m2 e = cc (e)
+  mod _ (right : Engine) where
+    pub on-its-way : (k : ℕ) (x : E) (s : State) → like x s → Reached k (turns k x) s
+    on-its-way zero x s h = (0, h, omega)
+    on-its-way (suc k) x s h = elim (turn x) as (λ o. turn x ≡ o → Reached (suc k) (turns (suc k) x) s) [
+      | inl y ↦ λ e.
+          let a = right x s h in
+          let g = goes y (free_walk ci bs (suc a.0) s) (rw e at a.1) in
+          rw (e) (later k a.0 (turns k y) s g.0 g.1 (on-its-way k y g.0 g.2))
+      | inr d ↦ λ e. let a = right x s h in rw (e) (suc a.0, rw e at a.1, tt)
+    ] refl
 
-  pub finishes : (n : ℕ) (x : E) (r : Result) (m : Machine) → free_walk ci bs n (at x) ≡ stopped r m → turns n x ≡ inr (r, m)
-  finishes n x r m h = within n n omega x r m h
+    within : (b n : ℕ) → n ≤ b → (x : E) (s : State) → like x s → (r : Result) (m : Machine) → free_walk ci bs n s ≡ stopped r m
+        → (d : D) × (turns n x ≡ inr d) × ends_like d r m
+    within b zero le x s h r m w = absurd (cc w)
+    within zero (suc n) le x s h r m w = absurd omega
+    within (suc b) (suc n) le x s h r m w = elim (turn x) as (λ o. turn x ≡ o → (d : D) × (turns (suc n) x ≡ inr d) × ends_like d r m) [
+      | inl y ↦ λ e.
+          let a = right x s h in
+          let g = goes y (free_walk ci bs (suc a.0) s) (rw e at a.1) in
+          elim (no-more a.0 n) [
+            | inl short ↦
+                let past : free_walk ci bs (suc n + (a.0 - n)) s ≡ stopped r m = walk-more ci bs (suc n) (a.0 - n) s ∙ ap (from_there ci bs (a.0 - n)) w in
+                let same : suc n + (a.0 - n) ≡ suc a.0 = omega in
+                absurd (cc (subst (λ j. free_walk ci bs j s ≡ stopped r m) same past, g.1))
+            | inr rest ↦
+                let same : suc n ≡ suc a.0 + suc rest.0 = omega (rest.1) in
+                let left : free_walk ci bs (suc rest.0) g.0 ≡ stopped r m =
+                  sym (walk-more ci bs (suc a.0) (suc rest.0) s ∙ ap (from_there ci bs (suc rest.0)) g.1) ∙ ap (λ j. free_walk ci bs j s) (sym same) ∙ w in
+                let there = within b (suc rest.0) (omega (rest.1)) y g.0 g.2 r m left in
+                let all : suc rest.0 + a.0 ≡ n = omega (rest.1) in
+                (there.0, rw (e) (subst (λ j. turns j y ≡ inr there.0) all (turns-more (suc rest.0) a.0 y there.0 there.1)), there.2)
+          ]
+      | inr d ↦ λ e.
+          let a = right x s h in
+          let z = ends d (free_walk ci bs (suc a.0) s) (rw e at a.1) in
+          let one = one-end ci bs s (suc a.0) (suc n) z.0 r z.1 m z.2 w in
+          let one_r : z.0 ≡ r = cc (one) in
+          let one_m : z.1 ≡ m = cc (one) in
+          (d, rw (e) refl, subst (λ q. ends_like d q m) one_r (subst (ends_like d z.0) one_m z.3))
+    ] refl
 
-  -- **So it writes nothing that the machine doesn't write,** and in the same order: whatever it has written when it stands somewhere is a beginning of all
-  -- that the machine writes to its end.
-  pub writes-no-more : (k n : ℕ) (x : E) (r : Result) (m : Machine) → free_walk ci bs n (at x) ≡ stopped r m → Begins (written (read_at at (turns k x))) (trace_of m)
-  writes-no-more k n x r m h =
-    let a = on-its-way k x in
-    let b = walk-writes ci bs n (read_at at (turns k x)) in
-    (b.0, sym (ap written (ap (from_there ci bs n) (sym a.1) ∙ sym (walk-more ci bs a.0 n (at x)) ∙ ap (λ j. free_walk ci bs j (at x)) (omega) ∙ walk-more ci bs n a.0 (at x)
-      ∙ ap (from_there ci bs a.0) h)) ∙ b.1)
+    pub finishes : (n : ℕ) (x : E) (s : State) → like x s → (r : Result) (m : Machine) → free_walk ci bs n s ≡ stopped r m
+        → (d : D) × (turns n x ≡ inr d) × ends_like d r m
+    finishes n x s h r m w = within n n omega x s h r m w
+
+    -- **It writes nothing that the machine doesn't write,** and in the same order: what it has written, wherever it stands, is a beginning of all that the
+    -- machine writes to its end. `out` is what the engine has written, and matches what the machine has in a state that it stands for.
+    pub writes-no-more : (out : E ⊎ D → List Event) → ((o : E ⊎ D) (w : Moved) → Stands o w → out o ≡ written w)
+        → (k n : ℕ) (x : E) (s : State) → like x s → (r : Result) (m : Machine) → free_walk ci bs n s ≡ stopped r m → Begins (out (turns k x)) (trace_of m)
+    writes-no-more out same k n x s h r m w =
+      let a = on-its-way k x s h in
+      let b = walk-writes ci bs n (free_walk ci bs a.0 s) in
+      let whole : written (from_there ci bs n (free_walk ci bs a.0 s)) ≡ trace_of m =
+        ap written (sym (walk-more ci bs a.0 n s) ∙ ap (λ j. free_walk ci bs j s) omega ∙ walk-more ci bs n a.0 s ∙ ap (from_there ci bs a.0) w) in
+      (b.0, sym whole ∙ b.1 ∙ ap (λ t. t ++ b.0) (sym (same (turns k x) (free_walk ci bs a.0 s) a.1)))
 
 -- ---- The machine with shortcuts
 
@@ -178,13 +196,15 @@ mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) (short : State → Option St
   abbrev pub jump : State → State ⊎ (Result × Machine)
   jump s = elim (short s) [ | some u ↦ inl u | none ↦ elim (free_move ci bs s) [ | going u ↦ inl u | stopped r m ↦ inr (r, m) ] ]
 
-  -- **The machine with shortcuts is an engine.**
-  pub jump-right : (s : State) → (n : ℕ) × (free_walk ci bs (suc n) s ≡ read_at (λ s. s) (jump s))
-  jump-right s = elim (short s) as (λ o. short s ≡ o → (n : ℕ) × (free_walk ci bs (suc n) s ≡ read_at (λ s. s) (jump s))) [
-    | some u ↦ λ e. let a = leads s u e in (a.0, rw (e) a.1)
-    | none ↦ λ e. (0, rw (e) (once (free_move ci bs s)))
-  ] refl
+  -- **The machine with shortcuts is an engine,** whose states and ends are the machine's own.
+  pub jump-right : Engine ci bs jump (λ x s. x ≡ s) (λ d r m. d ≡ (r, m))
+  jump-right x s h = subst (λ s. (n : ℕ) × Stands ci bs jump (λ x s. x ≡ s) (λ d r m. d ≡ (r, m)) (jump x) (free_walk ci bs (suc n) s)) h (here x)
     where
-      once : (x : Moved) → elim x [ | going u ↦ going u | stopped r m ↦ stopped r m ] ≡ read_at (λ s. s) (elim x [ | going u ↦ inl u | stopped r m ↦ inr (r, m) ])
+      once : (w : Moved) → Stands ci bs jump (λ x s. x ≡ s) (λ d r m. d ≡ (r, m)) (elim w [ | going u ↦ inl u | stopped r m ↦ inr (r, m) ]) (elim w [ | going u ↦ going u | stopped r m ↦ stopped r m ])
       once (going u) = refl
       once (stopped r m) = refl
+      here : (s : State) → (n : ℕ) × Stands ci bs jump (λ x s. x ≡ s) (λ d r m. d ≡ (r, m)) (jump s) (free_walk ci bs (suc n) s)
+      here s = elim (short s) as (λ o. short s ≡ o → (n : ℕ) × Stands ci bs jump (λ x s. x ≡ s) (λ d r m. d ≡ (r, m)) (jump s) (free_walk ci bs (suc n) s)) [
+        | some u ↦ λ e. let a = leads s u e in (a.0, rw (e, a.1) refl)
+        | none ↦ λ e. (0, rw (e) (once (free_move ci bs s)))
+      ] refl
