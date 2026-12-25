@@ -14,36 +14,7 @@
 const REFERENCE = VersionNumber(strip(read(joinpath(dirname(@__DIR__), "reference_julia"), String)))
 VERSION == REFERENCE || error("the reference is Julia $REFERENCE, and this is $VERSION")
 
-# The modules reachable from the roots that own a type binding of their own.
-function type_modules()
-    seen = Set{Module}()
-    owners = Set{Module}()
-    function walk(m::Module)
-        m in seen && return
-        push!(seen, m)
-        for n in names(m; all = true, imported = false)
-            isdefined(m, n) || continue
-            v = try
-                getglobal(m, n)
-            catch
-                continue
-            end
-            if v isa Module && parentmodule(v) === m && v !== m
-                walk(v)
-            elseif v isa Type
-                u = Base.unwrap_unionall(v)
-                u isa DataType && parentmodule(u) === m && push!(owners, m)
-            end
-        end
-    end
-    foreach(walk, (Core, Base, Main))
-    for m in values(Base.loaded_modules)
-        walk(m)
-    end
-    sort!(collect(owners); by = m -> join(fullname(m), "."))
-end
-
-modname(m) = join(fullname(m), ".")
+include(joinpath(@__DIR__, "type_modules.jl"))
 lo(m) = UInt64(Base.module_build_id(m) % UInt64)
 
 const MODS = type_modules()

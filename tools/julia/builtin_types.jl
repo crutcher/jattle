@@ -67,6 +67,27 @@ tnames = [string(t.name) for t in TYPENAMES]
 tstarts = cumsum([0; length.(codeunits.(tnames))])[1:end-1]
 tbytes = isempty(tnames) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in tnames])
 
+# M9 (#1610): each declaration's type name's module, by its index in the build-id table
+# (tools/julia/build_ids.jl writes it from the same `type_modules()`), and whether `jl_init_types` made the
+# type name, so that its hash reads build id 0 (src/datatype.c:85). Julia's own `jl_new_typename_in`
+# decides it: a fresh type name of the same symbol with no module has the same hash exactly when
+# `jl_init_types` made it, and one in its module exactly when not.
+include(joinpath(@__DIR__, "type_modules.jl"))
+const TYPE_MODULES = type_modules()
+fresh_hash(name) = ccall(:jl_new_typename_in, Any, (Any, Ptr{Cvoid}, Cint, Cint), name, C_NULL, 0, 0).hash
+fresh_hash(name, m) = ccall(:jl_new_typename_in, Any, (Any, Any, Cint, Cint), name, m, 0, 0).hash
+function tn_init(tn)
+    i = tn.hash == fresh_hash(tn.name)
+    m = tn.hash == fresh_hash(tn.name, tn.module)
+    i ⊻ m || error("$(tn.name)'s hash is neither from build id 0 nor from its module's")
+    Int(i)
+end
+function tn_module(tn)
+    k = findfirst(==(tn.module), TYPE_MODULES)
+    k === nothing && error("$(tn.module) isn't in the build-id table")
+    k - 1
+end
+
 # M9 (#1377): each type name's module, for the order of a union's members (`datatype_name_cmp` compares
 # modules first: `Union{Int64, UnitRange{Int64}}`'s members are `UnitRange{Int64}`, `Base`'s, then `Int64`,
 # `Core`'s). A declaration that is no instance is `Core`'s, as every builtin one is.
@@ -186,6 +207,9 @@ println(io, "/// How many builtin type names there are.\npub const TYPENAME_COUN
 table("TYPENAME_NAMES", tbytes); table("TYPENAME_STARTS", tstarts); table("TYPENAME_LENS", length.(codeunits.(tnames)))
 println(io, "/// Type name `w`'s module (#1377): `TYPENAME_MODULES[w]` indexes the module names, each `MODULE_LENS[m]` bytes\n/// of `MODULE_NAMES` from `MODULE_STARTS[m]`. Every declaration that is no instance is `Core`'s.")
 table("TYPENAME_MODULES", tmodules); table("MODULE_NAMES", mbytes); table("MODULE_STARTS", mstarts); table("MODULE_LENS", length.(codeunits.(mnames)))
+println(io, "/// Declaration `i`'s type name's module (#1610), `NAME_MODULES[i]`, an index into `build_ids`' table, and\n/// `NAME_INITS[i]`, 1 when `jl_init_types` made the type name (its hash reads build id 0); `TYPENAME_NAME_MODULES[w]`\n/// and `TYPENAME_INITS[w]` are type name `w`'s.")
+table("NAME_MODULES", [tn_module(Base.typename(T)) for T in TYPES]); table("NAME_INITS", [tn_init(Base.typename(T)) for T in TYPES])
+table("TYPENAME_NAME_MODULES", tn_module.(TYPENAMES)); table("TYPENAME_INITS", tn_init.(TYPENAMES))
 println(io, "/// Type name `w`'s own parameters (#1227), as its wrapper binds them: `TYPENAME_PARAM_COUNTS[w]` of them\n/// from `TYPENAME_PARAM_STARTS[w]` in `TYPENAME_PARAM_LBS` and `TYPENAME_PARAM_UBS`, each bound coded 0 for\n/// `Union{}`, 1 for `Any`, and 2 + `d` for declaration `d`.")
 table("TYPENAME_PARAM_STARTS", tpstarts); table("TYPENAME_PARAM_COUNTS", tpcounts)
 table("TYPENAME_PARAM_LBS", tplbs); table("TYPENAME_PARAM_UBS", tpubs)

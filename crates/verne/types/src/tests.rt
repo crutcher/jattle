@@ -2,6 +2,8 @@
 
 use super::{builtin, builtins, intern, typename_name, Node, Param, NO_WRAPPER};
 use super::instances::{first_misfit, instance_of, same_param};
+use super::build_ids::{MODULE_BASE, MODULE_CORE};
+use super::builtins::FLOAT64;
 use super::builtins::{ABSTRACTARRAY_INT64_1, BOOL, INT64, NOTHING, REAL, ORDINALRANGE_INT64_INT64, TYPENAME_ABSTRACTARRAY, TYPENAME_ORDINALRANGE, TYPENAME_UNITRANGE, UNITRANGE_INT64};
 use expect::{eq, expect_that_pure, prove_true, verify_true_pure};
 use testkit::{Env, Failure, Log, Rng};
@@ -70,17 +72,17 @@ fn builtin_declarations() -> u8
         verify_true_pure!(super::premises::sup_abstract(&ds))?;
         // A supertype after its declaration, and a concrete one, are refused.
         let mut late = builtins();
-        late.push(super::Decl { name: b"Late".to_vec(), sup: (ds.len() + 1) as u32, flags: 1, size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: super::NO_WRAPPER, params: Vec::new() });
+        late.push(super::Decl { name: b"Late".to_vec(), sup: (ds.len() + 1) as u32, flags: 1, size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: super::NO_WRAPPER, params: Vec::new() , name_module: super::NO_MODULE, name_init: false });
         verify_true_pure!(!super::premises::decls_ok(&late))?;
         let mut under = builtins();
-        under.push(super::Decl { name: b"Under".to_vec(), sup: INT64, flags: 0, size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: super::NO_WRAPPER, params: Vec::new() });
+        under.push(super::Decl { name: b"Under".to_vec(), sup: INT64, flags: 0, size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: super::NO_WRAPPER, params: Vec::new() , name_module: super::NO_MODULE, name_init: false });
         verify_true_pure!(super::premises::decls_ok(&under))?;
         verify_true_pure!(!super::premises::sup_abstract(&under))?;
         // One instance per chain: no type name's declaration is under another of the same name.
         verify_true_pure!(super::premises::one_inst(&ds))?;
         let mut twice = builtins();
         let aa = super::builtins::ABSTRACTARRAY_INT64_1;
-        twice.push(super::Decl { name: b"Twice".to_vec(), sup: aa, flags: 1, size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: builtin(aa as usize).wrapper, params: Vec::new() });
+        twice.push(super::Decl { name: b"Twice".to_vec(), sup: aa, flags: 1, size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: builtin(aa as usize).wrapper, params: Vec::new() , name_module: super::NO_MODULE, name_init: false });
         verify_true_pure!(builtin(aa as usize).wrapper != super::NO_WRAPPER)?;
         verify_true_pure!(!super::premises::one_inst(&twice))?;
         // One declaration per type name and parameters (#1302): a second `AbstractVector{Int64}` beside
@@ -96,7 +98,7 @@ fn builtin_declarations() -> u8
         // Nothing but `TypeofBottom` is under `TypeofBottom`.
         verify_true_pure!(super::premises::bottom_alone(&ds))?;
         let mut low = builtins();
-        low.push(super::Decl { name: b"Low".to_vec(), sup: super::builtins::TYPEOFBOTTOM, flags: 0, size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: super::NO_WRAPPER, params: Vec::new() });
+        low.push(super::Decl { name: b"Low".to_vec(), sup: super::builtins::TYPEOFBOTTOM, flags: 0, size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: super::NO_WRAPPER, params: Vec::new() , name_module: super::NO_MODULE, name_init: false });
         verify_true_pure!(!super::premises::bottom_alone(&low))?;
         // M7's (#652): `UnitRange{Int64}` up to `AbstractVector{Int64}`, a 16-byte bits struct; `Core.Builtin`
         // under `Function`.
@@ -113,6 +115,30 @@ fn builtin_declarations() -> u8
         verify_true_pure!(builtin(TYPEEGAL as usize).flags == 16)?;
         verify_true_pure!(nominal_le(&ds, TYPEEGAL, ANYTYPE))?;
         verify_true_pure!(!nominal_le(&ds, TYPEEGAL, DATATYPE))?;
+        Ok(())
+    }).finish()
+}
+
+/// Each builtin declaration's type name's module and `jl_init_types` flag (#1610), as Julia's own
+/// `jl_new_typename_in` decided them in the generator: `Int64` and `Bool` are made by `jl_init_types` (build
+/// id 0), `Float64` and `Real` are Core's from boot.jl, and `UnitRange{Int64}`'s type name is Base's.
+#[test]
+#[partial]
+fn type_names_know_their_module() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|_log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        verify_true_pure!(builtin(INT64 as usize).name_init)?;
+        verify_true_pure!(builtin(BOOL as usize).name_init)?;
+        verify_true_pure!(!builtin(FLOAT64 as usize).name_init)?;
+        verify_true_pure!(builtin(FLOAT64 as usize).name_module == MODULE_CORE)?;
+        verify_true_pure!(!builtin(REAL as usize).name_init)?;
+        verify_true_pure!(!builtin(UNITRANGE_INT64 as usize).name_init)?;
+        verify_true_pure!(builtin(UNITRANGE_INT64 as usize).name_module == MODULE_BASE)?;
+        // AbstractVector{Int64}'s type name, AbstractArray, is made by jl_init_types.
+        verify_true_pure!(builtin(ABSTRACTARRAY_INT64_1 as usize).name_init)?;
         Ok(())
     }).finish()
 }
@@ -256,7 +282,7 @@ fn canonical_parameters_and_unions() -> u8
         expect_that_pure!(log, super::premises::declared(&past, &ds), eq(false));
         expect_that_pure!(log, super::premises::premises_ok(&past, &ds), eq(false));
         // A declaration whose type parameter is a handle: refused, as no declaration has one yet.
-        ds.push(super::Decl { name: b"P".to_vec(), sup: SIGNED, flags: 1, size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: NO_WRAPPER, params: vec![Param::Ty(int)] });
+        ds.push(super::Decl { name: b"P".to_vec(), sup: SIGNED, flags: 1, size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: NO_WRAPPER, params: vec![Param::Ty(int)] , name_module: super::NO_MODULE, name_init: false });
         expect_that_pure!(log, params_ok(&store, &ds), eq(false));
         Ok(())
     }).finish()
