@@ -67,7 +67,8 @@ export function ghHub(run: Runner, cwd: string, repo: string): Hub {
       const r = api("-X", "PATCH", `repos/${repo}/pulls/${n}`, "-f", `base=${base}`);
       return { ok: r.status === 0, message: (r.stderr + r.stdout).trim() };
     },
-    ready(n) { run(["gh", "pr", "ready", String(n)], cwd); },
+    // GraphQL only (REST has no draft-to-ready): a failure, such as the shared rate limit, stops the run
+    ready(n) { const r = run(["gh", "pr", "ready", String(n)], cwd); if (r.status !== 0) throw new Error(`gh pr ready ${n}: ${r.stderr.trim()}`); },
     squash(n, title) {
       const r = api("-X", "PUT", `repos/${repo}/pulls/${n}/merge`, "-f", "merge_method=squash", "-f", `commit_title=${title}`, "--jq", ".message");
       return { ok: r.status === 0, message: (r.stdout + r.stderr).trim() };
