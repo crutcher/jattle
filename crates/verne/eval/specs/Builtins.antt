@@ -112,6 +112,8 @@ table =
   entry (bytes "ncodeunits") 52 false false 1 (some 1) ∷
   entry (bytes "thisind") 53 false false 2 (some 2) ∷
   entry (bytes "nextind") 54 false false 2 (some 3) ∷
+  entry (bytes "isequal") 55 false false 2 (some 2) ∷
+  entry (bytes "isless") 56 false false 2 (some 2) ∷
   entry (bytes "add_float") 100 false false 2 (some 2) ∷
   entry (bytes "sub_float") 101 false false 2 (some 2) ∷
   entry (bytes "mul_float") 102 false false 2 (some 2) ∷
@@ -161,7 +163,7 @@ op_of n = lookup n table
 
 -- How many operations have a function value: the intrinsics after them (100 to 121) have none here.
 abbrev pub OPS : ℕ
-OPS = 54
+OPS = 56
 
 -- Each operation's name as Julia prints its function, from operation 1.
 abbrev pub fn_names : List (List ℕ)
@@ -220,6 +222,8 @@ fn_names =
   bytes "ncodeunits" ∷
   bytes "thisind" ∷
   bytes "nextind" ∷
+  bytes "isequal" ∷
+  bytes "isless" ∷
   []
 
 abbrev pub canon : ℕ → List ℕ
@@ -283,8 +287,8 @@ builtin_of v = cond (eqb (value_op v) 0) none (some (canon (value_op v)))
 -- (`== != < <= > >= === !==`), 23 is `!`, 24 `~`, 25 `println`, 26 `print`, 27 `/`, and 28 to 30 convert
 -- (`Float64`, `Int64`, `Bool`); 31 is `tuple` (as `Core.tuple`), 32 `length`, 33 `getindex`, 34 `getfield`
 -- (as `Core.getfield`) and 35 `indexed_iterate`, which destructuring calls (#378); 36 is `:`, 37 `first`,
--- 38 `last` and 39 `iterate` (#338). 49 is `^` (#940), 50 `string`, 51 `repr`, 52 `ncodeunits`, 53 `thisind` and
--- 54 `nextind` (#744).
+-- 38 `last` and 39 `iterate` (#338). 49 is `^` (#940), 50 `string`, 51 `repr`, 52 `ncodeunits`, 53 `thisind`,
+-- 54 `nextind`, 55 `isequal` and 56 `isless` (#744).
 
 -- A number as an Int64 word: a `Bool` is 0 or 1, as Julia promotes it.
 abbrev pub as_int : Value → Option ℕ
@@ -1012,15 +1016,40 @@ repr_of name other = thrown (method_error name [])
 -- characters, as `iterate` splits them: lexer's `char_count`), `ncodeunits` (52), `getindex` (33),
 -- `iterate` (39, which a `for` loop calls), `lastindex` (40), `firstindex` (41), `thisind` (53) and
 -- `nextind` (54) of a `String` and an `Int64` index; `length` and `ncodeunits` of a `Char`.
+-- Two strings or two characters are ordered (#744): `<`, `<=`, `>`, `>=` (17 to 20) and `isless` (56).
+abbrev pub ordering : ℕ → Bool
+ordering o = (leb 17 o && leb o 20) || eqb o 56
+
+-- Two arguments: a string and an index; two strings or two characters, compared; or `isequal` (55) of any
+-- two, one a string or a character.
+abbrev pub text_pair : ℕ → Value → Value → Bool
+text_pair o (str b) (int k) = eqb o 33 || eqb o 39 || eqb o 53 || eqb o 54 || eqb o 55
+text_pair o (str a) (str b) = ordering o || eqb o 55
+text_pair o (chr a) (chr b) = ordering o || eqb o 55
+text_pair o x y = eqb o 55 && (is_text x || is_text y)
+
 -- The operation is tested first, so that another's call computes without its arguments.
 abbrev pub text_args : ℕ → List Value → Bool
 text_args o (str b ∷ []) = eqb o 32 || eqb o 39 || eqb o 40 || eqb o 41 || eqb o 52
 text_args o (chr c ∷ []) = eqb o 32 || eqb o 52
-text_args o (str b ∷ int k ∷ []) = eqb o 33 || eqb o 39 || eqb o 53 || eqb o 54
+text_args o (x ∷ y ∷ []) = text_pair o x y
 text_args o other = false
 
 abbrev pub text_shape : ℕ → List Value → Bool
-text_shape o vs = (eqb o 32 || eqb o 33 || eqb o 39 || eqb o 40 || eqb o 41 || (leb 52 o && leb o 54)) && text_args o vs
+text_shape o vs = (eqb o 32 || eqb o 33 || eqb o 39 || eqb o 40 || eqb o 41 || ordering o || (leb 52 o && leb o 56))
+  && text_args o vs
+
+-- Byte strings in order (#744), as Julia's `cmp(a::String, b::String)`: by the first byte that differs,
+-- unsigned, or else the shorter first.
+abbrev pub bytes_less : List ℕ → List ℕ → Bool
+bytes_less [] [] = false
+bytes_less [] (y ∷ ys) = true
+bytes_less (x ∷ xs) [] = false
+bytes_less (x ∷ xs) (y ∷ ys) = cond (ltb x y) true (cond (ltb y x) false (bytes_less xs ys))
+
+-- Operation `o`'s answer, given whether `a < b` (`l`) and whether `b < a` (`g`).
+abbrev pub ordered_by : ℕ → Bool → Bool → Bool
+ordered_by o l g = cond (eqb o 17 || eqb o 56) l (cond (eqb o 18) (not g) (cond (eqb o 19) g (not l)))
 
 -- Index `k` out of bounds: `BoundsError(s, k)`.
 abbrev pub str_bounds : List ℕ → ℕ → Outcome
@@ -1046,12 +1075,22 @@ str_thisind b k = cond (eqb k 0) (ok (int 0)) (cond (eqb k (length b + 1)) (ok (
 abbrev pub str_nextind : List ℕ → ℕ → Outcome
 str_nextind b k = cond (eqb k 0) (ok (int 1)) (cond (tx.inbounds b k) (ok (int (tx.nextind_in b k))) (str_bounds b k))
 
+-- Two arguments: `isequal` (55) of a string or a character is `===` (`isequal(x, y) = x == y`, and `==` of
+-- one is `===`).
+abbrev pub text_call2 : ℕ → Value → Value → Outcome
+text_call2 o (str b) (int k) = cond (eqb o 55) (ok (bool (identical (str b) (int k)))) (cond (eqb o 33) (str_index b k) (cond (eqb o 39) (str_iterate b k)
+  (cond (eqb o 53) (str_thisind b k) (str_nextind b k))))
+text_call2 o (str a) (str b) = cond (eqb o 55) (ok (bool (identical (str a) (str b))))
+  (ok (bool (ordered_by o (bytes_less a b) (bytes_less b a))))
+text_call2 o (chr a) (chr b) = cond (eqb o 55) (ok (bool (identical (chr a) (chr b))))
+  (ok (bool (ordered_by o (ltb a b) (ltb b a))))
+text_call2 o x y = ok (bool (identical x y))
+
 abbrev pub text_call : ℕ → List Value → Outcome
 text_call o (str b ∷ []) = cond (eqb o 32) (ok (int (char_count b))) (cond (eqb o 39) (str_iterate b 1)
   (cond (eqb o 40) (ok (int (tx.last_index b))) (cond (eqb o 41) (ok (int 1)) (ok (int (length b))))))
 text_call o (chr c ∷ []) = cond (eqb o 32) (ok (int 1)) (ok (int (length (p.char_bytes c))))
-text_call o (str b ∷ int k ∷ []) = cond (eqb o 33) (str_index b k) (cond (eqb o 39) (str_iterate b k)
-  (cond (eqb o 53) (str_thisind b k) (str_nextind b k)))
+text_call o (x ∷ y ∷ []) = text_call2 o x y
 text_call o other = thrown unsupported
 
 -- A call of a builtin: its outcome.
@@ -1062,7 +1101,7 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 51) (repr_of name vs)
   (cond (concat_call (op_of name) vs) (ok (str (print_all vs)))
   (cond (text_shape (op_of name) vs) (text_call (op_of name) vs)
-  (cond (leb 52 (op_of name) && leb (op_of name) 54) (thrown unsupported)
+  (cond (leb 52 (op_of name) && leb (op_of name) 56) (thrown unsupported)
   (cond (eqb (op_of name) 31) (ok (tuple (of_list vs)))
   (cond (eqb (op_of name) 32) (length_of name vs)
   (cond (eqb (op_of name) 33) (index_of name vs)
