@@ -138,6 +138,14 @@ belongs to.
   - **A long chain of calls with an `if` in it** may need a `prove!` partway, to split it. Inside a
     body, `s.old` is what a `&mut s` points to now.
 
+- **A guard in front of a spec that other crates compute must test the operation before the arguments**
+  (#2057, two build cycles of `lower`). `lower`'s proofs compute eval's `call_full` for a builtin's
+  literal name with symbolic arguments. A guard written `g (v ∷ vs) = …`, by cases on the argument list,
+  is stuck there, and every such proof fails far from the edit; `scalar_op o && head_unscalar vs` reduces
+  to `false` from the operation alone. A guard for an operation that a proof runs on a symbolic value
+  (`!` in `reval-iter_r`) goes inside that operation's own cases instead, as `unary` has `!f`. Build
+  `//crates/verne/lower` after any change to `call_full` or `refusing`.
+
 ## Rattle code and contracts
 
 - **A `ghost { from … use }` takes a constructor only under its declared name.** AnTT files accept

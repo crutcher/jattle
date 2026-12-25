@@ -134,6 +134,53 @@ def gen_vword(c):
     return edgy_word(c)
 
 
+# A division focus (#2166): one call in three is of a dividing or ordering builtin, most often of two
+# integers of other widths and opposite signedness, with small words, half of them negative. `/` of such a
+# pair was wrong for months: each field drawn on its own met one about once in 12,000 cases. The focus is
+# kept on the choices `c`, so a case is still a function of its stream.
+DIVIDING = [34, 34, 34, 34, 34, 3, 5, 7, 8, 9, 20]
+SIGNED_TAGS = [5, 7, 9, 11]
+UNSIGNED_TAGS = [4, 6, 8, 10, 12]
+
+
+def gen_call_builtin(c):
+    """A builtin for a call: `gen_builtin`'s, or one call in three a dividing one (`/` most often, then `÷`,
+    `%`, `mod`, `fld`, `cld` and `<`), which sets the focus."""
+    c.focus = c.draw(2) == 0
+    c.tags = []
+    return DIVIDING[c.draw(len(DIVIDING) - 1)] if c.focus else gen_builtin(c)
+
+
+def gen_call_arity(c):
+    """A call's arity: `gen_arity`'s, or under the focus two, three times in four."""
+    if getattr(c, "focus", False) and c.draw(3) != 0:
+        return 2
+    return gen_arity(c)
+
+
+def gen_call_vtag(c):
+    """A value's type in a call: `gen_vtag`'s, or under the focus, three times in four, an integer of another
+    width: the first of either signedness, each later one of the signedness the one before lacks."""
+    tags = getattr(c, "tags", [])
+    if getattr(c, "focus", False) and c.draw(3) != 0:
+        signed = tags[-1] in UNSIGNED_TAGS if tags and tags[-1] >= 4 else c.draw(1) == 0
+        pool = SIGNED_TAGS if signed else UNSIGNED_TAGS
+        t = pool[c.draw(len(pool) - 1)]
+    else:
+        t = gen_vtag(c)
+    tags.append(t)
+    c.tags = tags
+    return t
+
+
+def gen_call_vword(c):
+    """A value's word in a call: `gen_vword`'s, or under the focus, three times in four, a small one, from
+    -70 to 70."""
+    if getattr(c, "focus", False) and c.draw(3) != 0:
+        return (c.draw(140) - 70) % W
+    return gen_vword(c)
+
+
 # The string builtins (#2120): their count in tools/julia/difftest/eval.jl's STR_NAMES, and the driver's
 # `str_name`. To be ported to TypeScript with the other eval generators (#1989).
 STR_NAMES = 20
@@ -187,6 +234,10 @@ def gen_seq_name(c):
 
 GENERATORS = {
     "intrinsic": gen_intrinsic,
+    "callbuiltin": gen_call_builtin,
+    "callarity": gen_call_arity,
+    "calltag": gen_call_vtag,
+    "callword": gen_call_vword,
     "m4prog": gen_m4_program,
     "builtin": gen_builtin,
     "arity": gen_arity,
@@ -202,7 +253,7 @@ CRATE = {
     "driver": f"//{crate_path('eval')}/driver:eval_driver_unproved",
     "binary": f"bazel-bin/{crate_path('eval')}/driver/eval_driver_unproved",
     "ops": {
-        "call": ["builtin", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
+        "call": ["callbuiltin", "callarity", "calltag", "callword", "calltag", "callword", "calltag", "callword"],
         "seq": ["seqname", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
         "run": ["m4prog"],
         "floatlit": ["floatlit"],

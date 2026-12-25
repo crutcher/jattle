@@ -23,7 +23,7 @@ value(tag, w) = tag == 13 ? :s : tag == 14 ? Int64 : tag == 15 ? (reinterpret(In
 include(joinpath(@__DIR__, "programs.jl"))
 
 # An integer of another width than `Int64`'s (#1645), and one that no `Int64` holds. Verne refuses: one with
-# a float, unless each such integer fits an `Int64`; `/` of two integers, unless both do at their promoted type; `Float64` of one that doesn't;
+# a float, unless each such integer fits an `Int64`; `/` of two integers, unless both do; `Float64` of one that doesn't;
 # and `^` of one, with any number. A fold of three (`+`, `*`, `&`, `|`, `xor`, `⊻`) refuses where a step does.
 const OTHER_WIDTH = Union{UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int128, UInt128}
 nofit(x) = x isa OTHER_WIDTH && !(typemin(Int64) <= x <= typemax(Int64))
@@ -32,11 +32,8 @@ const NOT_ARITH = (===, !==, println, print, Char, Float64, Int64, Bool, ^, SCAL
 function refused_pair(f, x, y)
     any(g -> f === g, NOT_ARITH) && return f === (^) && x isa Number && y isa Number && (x isa OTHER_WIDTH || y isa OTHER_WIDTH)
     (x isa Float64 || y isa Float64) && (nofit(x) || nofit(y)) && return true
-    f === (/) && x isa Integer && y isa Integer && (x isa OTHER_WIDTH || y isa OTHER_WIDTH) || return false
-    # `/` divides at the promoted type: Verne has it where an `Int64` holds both words' values there.
-    T = promote_type(typeof(x), typeof(y))
-    out64(v) = !(typemin(Int64) <= v <= typemax(Int64))
-    out64(x % T) || out64(y % T)
+    # `/` converts each integer to a float at its own type (#2166): Verne has it where an `Int64` holds each.
+    f === (/) && x isa Integer && y isa Integer && (nofit(x) || nofit(y))
 end
 const NARY = (+, *, &, |, xor)
 function unsupported_width(f, args)
