@@ -1,10 +1,13 @@
 //! `tuple_g`, `app_g` and `subst_g` against Julia 1.14.0-rc1, each case probed by `tools/shell/julia_probe.sh` (#1368).
 
-use super::{app_g, subst_g, tuple_g, Settle};
+use super::{app_g, apply_g, apply_tuple_g, normalize_g, subst_g, tuple_g, Settle};
 use crate::builtins::{
-    ABSTRACTARRAY_INT64_1, INT64, INT8, NOTHING, TYPENAME_ABSTRACTARRAY, TYPENAME_ORDINALRANGE, TYPENAME_UNITRANGE, UNITRANGE_INT64,
+    ABSTRACTARRAY_INT64_1, INT64, INT8, INTEGER, NOTHING, TYPENAME_ABSTRACTARRAY, TYPENAME_ORDINALRANGE, TYPENAME_UNITRANGE, UNITRANGE_INT64,
 };
-use crate::gstore::{intern_g, GArg, GNode};
+use crate::gshow::show_open;
+use crate::gstore::{intern_g, union_all, GArg, GNode};
+use crate::gunion::union_g;
+use crate::Decl;
 use crate::templates::builtin_supers;
 use crate::testing::{handle, put, union};
 use crate::{builtins, Node};
@@ -230,3 +233,247 @@ fn substitutes_as_julia() -> u8
         Ok(())
     }).finish()
 }
+
+// ---- Normalization (#1369): each case built as Julia builds it (constructors, `TypeVar`s as free
+// variables, `where` by `union_all`), then applied, printed as Julia 1.14.0-rc1 prints it in a fresh
+// process (`tools/shell/julia_probe.sh`). The cases are #1228's plan's, as parameters of `Tuple{…}`
+// (normalized as `Ref`'s are); `AbstractVector{…}` where the result is open or an existing instance, as
+// Stage A holds no instance with a non-declared parameter yet (`AbstractVector{Any}` is declined).
+
+/// A handle, or a failure that names why there is none.
+fn got(r: Result<u32, Settle>) -> Result<u32, Failure> {
+    match r {
+        Ok(h) => Ok(h),
+        Err(Settle::Throws) => Err(Failure::message(b"throws")),
+        Err(Settle::Declined) => Err(Failure::message(b"declined")),
+    }
+}
+
+/// `body where name<:…` over the free variable `id` (`union_all`).
+fn wh(g: &mut Vec<GNode>, name: &[u8], lb: u32, ub: u32, id: u32, body: u32) -> Result<u32, Failure> {
+    if g.len() >= 4294967296 {
+        return Err(Failure::message(b"store full"));
+    }
+    match union_all(g, name, lb, ub, id, body) {
+        Some(h) => Ok(h),
+        None => Err(Failure::message(b"union_all")),
+    }
+}
+
+/// `Union{xs…}` (`union_g`).
+fn un(s: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, tv: &[(Vec<u8>, u32, u32)], xs: &[u32]) -> Result<u32, Failure> {
+    match union_g(s, ds, g, tv, xs) {
+        Some(h) => Ok(h),
+        None => Err(Failure::message(b"union_g")),
+    }
+}
+
+/// An outcome as Julia prints it, or `throws`, `declined`.
+fn printed(s: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], r: Result<u32, Settle>) -> Vec<u8> {
+    match r {
+        Ok(h) => {
+            let mut out: Vec<u8> = Vec::new();
+            if g.len() < 4294967296 {
+                show_open(s, ds, g, tv, h, &mut out);
+            }
+            out
+        }
+        Err(Settle::Throws) => b"throws".to_vec(),
+        Err(Settle::Declined) => b"declined".to_vec(),
+    }
+}
+
+/// `AbstractVector{p}`, printed.
+fn av(s: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], tv: &[(Vec<u8>, u32, u32)], p: u32) -> Vec<u8> {
+    let r = apply_g(8, s, ds, g, supers, tv, TYPENAME_ABSTRACTARRAY, &[GArg::GTy(p), GArg::GInt(1)]);
+    printed(s, ds, g, tv, r)
+}
+
+/// `Tuple{p}`, printed.
+fn tp(s: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], tv: &[(Vec<u8>, u32, u32)], p: u32) -> Vec<u8> {
+    let r = apply_tuple_g(8, s, ds, g, supers, tv, &[p], None);
+    printed(s, ds, g, tv, r)
+}
+
+/// `Tuple{xs…}` (and a `Vararg{r}` rest), built as Julia builds it.
+fn tup(s: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], tv: &[(Vec<u8>, u32, u32)], xs: &[u32], va: Option<u32>)
+    -> Result<u32, Failure>
+{
+    got(apply_tuple_g(8, s, ds, g, supers, tv, xs, va))
+}
+
+/// `AbstractVector{x}`, built as Julia builds it.
+fn avec(s: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], tv: &[(Vec<u8>, u32, u32)], x: u32) -> Result<u32, Failure> {
+    got(apply_g(8, s, ds, g, supers, tv, TYPENAME_ABSTRACTARRAY, &[GArg::GTy(x), GArg::GInt(1)]))
+}
+
+/// A `UnionAll` parameter normalized as `inst_datatype_inner` does it: substituted at its upper bound
+/// when its variable occurs covariantly at most once (or under a concrete bound, or with `lb === ub`),
+/// inner binders first, the result settled again.
+#[test]
+#[partial]
+fn parameters_normalize_as_julia() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let int8_s = put(&mut s, Node::Nominal(INT8))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let supers = builtin_supers(&mut g);
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let int = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        let int8 = handle(intern_g(&mut g, GNode::Closed(int8_s)))?;
+        let integer = handle(intern_g(&mut g, GNode::Closed(integer_s)))?;
+        let t = handle(intern_g(&mut g, GNode::Free(0)))?;
+        let sv = handle(intern_g(&mut g, GNode::Free(1)))?;
+        // `T` unbounded; `S<:T`.
+        let tv: Vec<(Vec<u8>, u32, u32)> = vec![(b"T".to_vec(), bottom, any), (b"S".to_vec(), bottom, t)];
+        let tup_t = tup(&mut s, &mut ds, &mut g, &supers, &tv, &[t], None)?;
+        let tup_tt = tup(&mut s, &mut ds, &mut g, &supers, &tv, &[t, t], None)?;
+        // Tuple{T} where T; where T<:Integer.
+        let p = wh(&mut g, b"T", bottom, any, 0, tup_t)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Tuple{Any}}".to_vec()));
+        let p = wh(&mut g, b"T", bottom, integer, 0, tup_t)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Tuple{Integer}}".to_vec()));
+        // Tuple{T, T} where T stays; where T<:Int64 (concrete) is Tuple{Int64, Int64}.
+        let p = wh(&mut g, b"T", bottom, any, 0, tup_tt)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Tuple{T, T} where T}".to_vec()));
+        expect_that_pure!(log, av(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"AbstractVector{Tuple{T, T} where T}".to_vec()));
+        let p = wh(&mut g, b"T", bottom, int, 0, tup_tt)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Tuple{Int64, Int64}}".to_vec()));
+        // Invariant: Tuple{AbstractVector{T}} where T<:Integer stays; AbstractVector{T} where Int64<:T<:Int64
+        // is AbstractVector{Int64} (lb === ub).
+        let av_t = avec(&mut s, &mut ds, &mut g, &supers, &tv, t)?;
+        let tup_av_t = tup(&mut s, &mut ds, &mut g, &supers, &tv, &[av_t], None)?;
+        let p = wh(&mut g, b"T", bottom, integer, 0, tup_av_t)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Tuple{AbstractVector{T}} where T<:Integer}".to_vec()));
+        let p = wh(&mut g, b"T", int, int, 0, av_t)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{AbstractVector{Int64}}".to_vec()));
+        expect_that_pure!(log, av(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"AbstractVector{AbstractVector{Int64}}".to_vec()));
+        // Tuple{Vararg{T}} where T<:Int64 is Tuple{Vararg{Int64}}; Tuple{T} where T<:Union{} stays (the
+        // substitution throws).
+        let va_t = tup(&mut s, &mut ds, &mut g, &supers, &tv, &[], Some(t))?;
+        let p = wh(&mut g, b"T", bottom, int, 0, va_t)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Tuple{Vararg{Int64}}}".to_vec()));
+        let p = wh(&mut g, b"T", bottom, bottom, 0, tup_t)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Tuple{T} where T<:Union{}}".to_vec()));
+        // Inner binders first: Tuple{T, S} where S<:T where T is Tuple{T, T} where T; an inner bound is
+        // covariant: Tuple{AbstractVector{S}} where S<:T where T is Tuple{AbstractVector{S}} where S.
+        let tup_ts = tup(&mut s, &mut ds, &mut g, &supers, &tv, &[t, sv], None)?;
+        let inner = wh(&mut g, b"S", bottom, t, 1, tup_ts)?;
+        let p = wh(&mut g, b"T", bottom, any, 0, inner)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Tuple{T, T} where T}".to_vec()));
+        let av_s = avec(&mut s, &mut ds, &mut g, &supers, &tv, sv)?;
+        let tup_av_s = tup(&mut s, &mut ds, &mut g, &supers, &tv, &[av_s], None)?;
+        let inner = wh(&mut g, b"S", bottom, t, 1, tup_av_s)?;
+        let p = wh(&mut g, b"T", bottom, any, 0, inner)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Tuple{AbstractVector{S}} where S}".to_vec()));
+        // Settled again after the substitution: Tuple{Tuple{S, S} where S<:T} where T<:Int64.
+        let tup_ss = tup(&mut s, &mut ds, &mut g, &supers, &tv, &[sv, sv], None)?;
+        let inner = wh(&mut g, b"S", bottom, t, 1, tup_ss)?;
+        let tup_inner = tup(&mut s, &mut ds, &mut g, &supers, &tv, &[inner], None)?;
+        let p = wh(&mut g, b"T", bottom, int, 0, tup_inner)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Tuple{Tuple{Int64, Int64}}}".to_vec()));
+        // Unions: Union{T, Int64} where T is Any; Union{T, Int8} where T<:Integer is Integer; Union{S, T}
+        // where S<:T where T is Any (the inner union compared with the variables opened).
+        let u_t_int = un(&mut s, &ds, &mut g, &tv, &[t, int])?;
+        let p = wh(&mut g, b"T", bottom, any, 0, u_t_int)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Any}".to_vec()));
+        let u_t_int8 = un(&mut s, &ds, &mut g, &tv, &[t, int8])?;
+        let p = wh(&mut g, b"T", bottom, integer, 0, u_t_int8)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Integer}".to_vec()));
+        let u_st = un(&mut s, &ds, &mut g, &tv, &[sv, t])?;
+        let inner = wh(&mut g, b"S", bottom, t, 1, u_st)?;
+        let p = wh(&mut g, b"T", bottom, any, 0, inner)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Any}".to_vec()));
+        // Union{Tuple{T}, Tuple{T, T}} where T<:Int64.
+        let u_tups = un(&mut s, &ds, &mut g, &tv, &[tup_t, tup_tt])?;
+        let p = wh(&mut g, b"T", bottom, int, 0, u_tups)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Union{Tuple{Int64}, Tuple{Int64, Int64}}}".to_vec()));
+        Ok(())
+    }).finish()
+}
+
+/// Through `Type{…}` only when the kind stays; through a union's members, rebuilt as they are; tuple
+/// elements and a `Vararg` element; and the wrapper rule, declined where it may apply.
+#[test]
+#[partial]
+fn normalization_reaches_as_julia() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let int8_s = put(&mut s, Node::Nominal(INT8))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let supers = builtin_supers(&mut g);
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let int = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        let int8 = handle(intern_g(&mut g, GNode::Closed(int8_s)))?;
+        let integer = handle(intern_g(&mut g, GNode::Closed(integer_s)))?;
+        let t = handle(intern_g(&mut g, GNode::Free(0)))?;
+        let sv = handle(intern_g(&mut g, GNode::Free(1)))?;
+        let tv: Vec<(Vec<u8>, u32, u32)> = vec![(b"T".to_vec(), bottom, any), (b"S".to_vec(), bottom, any)];
+        let tup_t = tup(&mut s, &mut ds, &mut g, &supers, &tv, &[t], None)?;
+        // Type{T} where T<:Int64 stays (invariant); Type{Tuple{T} where T<:Int64}: the parameter would
+        // become a DataType, so it stays.
+        let ty_t = handle(intern_g(&mut g, GNode::GTypeOf(t)))?;
+        let p = wh(&mut g, b"T", bottom, int, 0, ty_t)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, p), eq(b"Tuple{Type{T} where T<:Int64}".to_vec()));
+        let q = wh(&mut g, b"T", bottom, int, 0, tup_t)?;
+        let ty_q = handle(intern_g(&mut g, GNode::GTypeOf(q)))?;
+        let r = normalize_g(8, &mut s, &mut ds, &mut g, &supers, &tv, ty_q);
+        expect_that_pure!(log, code(r), eq((0u32, ty_q)));
+        // Type{Tuple{T, AbstractVector{S}} where S where T}: still a UnionAll, so it goes through.
+        let av_s = avec(&mut s, &mut ds, &mut g, &supers, &tv, sv)?;
+        let tup_t_av = tup(&mut s, &mut ds, &mut g, &supers, &tv, &[t, av_s], None)?;
+        let inner = wh(&mut g, b"S", bottom, any, 1, tup_t_av)?;
+        let q = wh(&mut g, b"T", bottom, any, 0, inner)?;
+        let ty_q = handle(intern_g(&mut g, GNode::GTypeOf(q)))?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, ty_q),
+            eq(b"Tuple{Type{Tuple{Any, AbstractVector{S}} where S}}".to_vec()));
+        // And without Type{…}: Tuple{T, AbstractVector{S}} where S where T.
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, q), eq(b"Tuple{Tuple{Any, AbstractVector{S}} where S}".to_vec()));
+        // Union{Int8, Tuple{T} where T<:Integer}: the member normalized, the union rebuilt in its order.
+        // (Written as Julia's `jl_type_union` orders it: `union_g` declines a `UnionAll` member for now.)
+        let q = wh(&mut g, b"T", bottom, integer, 0, tup_t)?;
+        let u = handle(intern_g(&mut g, GNode::GUnion(vec![int8, q])))?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, u), eq(b"Tuple{Union{Int8, Tuple{Integer}}}".to_vec()));
+        // A tuple's element and a Vararg's: Tuple{Tuple{Integer}}, Tuple{Vararg{Tuple{Integer}}}.
+        let r = apply_tuple_g(8, &mut s, &mut ds, &mut g, &supers, &tv, &[q], None);
+        expect_that_pure!(log, printed(&s, &ds, &g, &tv, r), eq(b"Tuple{Tuple{Integer}}".to_vec()));
+        let r = apply_tuple_g(8, &mut s, &mut ds, &mut g, &supers, &tv, &[], Some(q));
+        expect_that_pure!(log, printed(&s, &ds, &g, &tv, r), eq(b"Tuple{Vararg{Tuple{Integer}}}".to_vec()));
+        // AbstractArray{T, N} where T where N is `==` the wrapper, so Julia prints AbstractVector{AbstractArray}:
+        // declined.
+        let aa = got(apply_g(8, &mut s, &mut ds, &mut g, &supers, &tv, TYPENAME_ABSTRACTARRAY, &[GArg::GTy(t), GArg::GTy(sv)]))?;
+        let inner = wh(&mut g, b"T", bottom, any, 0, aa)?;
+        let q = wh(&mut g, b"N", bottom, any, 1, inner)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv, q), eq(b"declined".to_vec()));
+        // Tuple{T, Union{S, Int8} where S<:T} where T<:Integer: the inner union is Union{Int8, T}, and
+        // `T` occurs twice, so it stays.
+        let tv2: Vec<(Vec<u8>, u32, u32)> = vec![(b"T".to_vec(), bottom, integer), (b"S".to_vec(), bottom, t)];
+        let u_s = un(&mut s, &ds, &mut g, &tv2, &[sv, int8])?;
+        let inner = wh(&mut g, b"S", bottom, t, 1, u_s)?;
+        let tup_in = tup(&mut s, &mut ds, &mut g, &supers, &tv2, &[t, inner], None)?;
+        let q = wh(&mut g, b"T", bottom, integer, 0, tup_in)?;
+        expect_that_pure!(log, tp(&mut s, &mut ds, &mut g, &supers, &tv2, q), eq(b"Tuple{Tuple{T, Union{Int8, T}} where T<:Integer}".to_vec()));
+        Ok(())
+    }).finish()
+}
+
