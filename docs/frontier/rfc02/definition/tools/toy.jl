@@ -475,12 +475,14 @@ end
 function run(watch, @nospecialize(f), args::Vector{Any}, w::UInt)
     yield()     # the host's own tasks go as far as they can, so that its queue is the program's
     run = Run(watch, w, current_task(), 0, nothing)
+    storage, run.main.storage = run.main.storage, nothing       # the program's task has none yet
     try
         st = State([frame(code_for(f, args, w), f, args, w)], [], false, false, nothing, Core.current_scope(), run)
         finish!(st)
         return run.steps, st.threw, st.value
     finally
         run.ended = Stop("the program is over")
+        run.main.storage = storage
         forget_tasks()
         P.ENTRIES.first = P.GENERATED.first = nothing       # each run starts with the prelude as new
         P.ENTRIES.count = 0

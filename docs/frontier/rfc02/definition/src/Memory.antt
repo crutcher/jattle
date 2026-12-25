@@ -8,6 +8,7 @@ from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 use julia.Names as N
+from julia.Names use name_of
 from julia.State use
     Cell, Defs, Map, Place, Ref, Text, Ty, Val, Vals, bits, empty, entry, gap, inside, item, layout, letters, more, nowhere, ptr, ref,
     struct, sym, typ
@@ -221,6 +222,12 @@ cell_at D r o = do
 abbrev pub peek_bytes : List ℕ → ℕ → ℕ → Do ℕ
 peek_bytes bs o n = cond (leb (o + n) (len bs)) (give (cut o n (of_byte_list bs))) (nonsense "bytes past the end")
 
+-- C's own variables that a program may read. A run starts with one thread, in the default pool and not in the interactive one.
+abbrev pub POOLS : Text
+POOLS = bytes "threads in each pool"
+abbrev pub c_variable : Text → Option ℕ
+c_variable x = cond (same x (bytes "jl_n_threads")) (some 1) (cond (same x POOLS) (some (2 ^ 32)) none)
+
 abbrev pub peek : Place → ℕ → ℕ → Do ℕ
 peek (inside r) o n = peek_object r o n
 peek (letters x) o n = peek_bytes (join x (0 ∷ [])) o n
@@ -232,7 +239,7 @@ peek (layout t) o n = do
     ]
 peek nowhere o n = nonsense "a read through a pointer to nothing"
 peek (entry N.jl_gc_have_pending_finalizers) o n = give 0
-peek (entry f) o n = not_yet "the bytes of something in C"
+peek (entry f) o n = elim (c_variable (name_of f)) [ some x ↦ give (cut o n x) | none ↦ not_yet "the bytes of something in C" ]
 
 abbrev pub poke : Place → ℕ → ℕ → ℕ → Do Val
 poke (inside r) o n x = poke_object r o n x
@@ -245,6 +252,8 @@ target t = elim (params t) [ typ u ∷ _ ↦ u | _ ↦ K.Any ]
 
 -- The `i`th value of type `T` from a pointer. If `T` is a reference, the cell itself.
 abbrev pub pointerref_row : Val → Val → Do Val
+pointerref_row (ptr t (entry (N.other x)) zero) i = cond (same x (bytes "jl_n_threads_per_pool")) (give (ptr (target t) (entry (N.other POOLS)) 0))
+  (do n ← peek (entry (N.other x)) 0 4; give (bits (target t) n))
 pointerref_row (ptr t p o) (bits _ i) = do
   D ← definitions
   elim (layout_of D (target t)) [
