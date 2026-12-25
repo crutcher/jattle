@@ -1925,6 +1925,11 @@ def gen_builtin(c):
     return c.draw(EVAL_NAMES - 1)
 
 
+def gen_intrinsic(c):
+    """A float intrinsic of eval's driver, by its index in tools/julia/difftest/eval.jl's INTRINSICS."""
+    return c.draw(22)
+
+
 def gen_arity(c):
     """How many arguments a call has: two most often."""
     return [0, 1, 1, 2, 2, 2, 3, 3][c.draw(7)]
@@ -2380,7 +2385,7 @@ def gen_program_text(c):
     return int.from_bytes(bytes(out), "big")
 
 
-GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base, "f64any": gen_f64_any, "f64round": gen_f64_round, "f64narrow": gen_f64_narrow, "f64fma": gen_f64_fma,
+GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base, "f64any": gen_f64_any, "f64round": gen_f64_round, "f64narrow": gen_f64_narrow, "f64fma": gen_f64_fma, "intrinsic": gen_intrinsic,
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
@@ -2492,6 +2497,7 @@ CRATES = {
             "call": ["builtin", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
             "run": ["m4prog"],
             "floatlit": ["floatlit"],
+            "intr": ["intrinsic", "f64any", "f64any", "f64any"],
         },
     },
     "base": {
