@@ -254,6 +254,13 @@ def main():
             write()                      # so that a look at a head can use its name
     write(); report()
 HEAD_FILE = None
+def head_moves():
+    """for each head: equal values, equal heads. So a path can end at the head as the arithmetic writes it"""
+    out = []
+    for n, (vs, _) in heads.items():
+        k = range(len(vs))
+        if vs: out.append(f"pub {n}_is : " + "".join(f"{{a{i} b{i} : {vs[i][1]}}} → " for i in k) + "".join(f"a{i} ≡ b{i} → " for i in k) + f"{n} {' '.join(f'a{i}' for i in k)} ≡ {n} {' '.join(f'b{i}' for i in k)}\n{n}_is {' '.join(f'p{i}' for i in k)} = λ i. {n} {' '.join(f'(p{i} i)' for i in k)}")
+    return "\n".join(out)
 def head_defs(): return "\n".join(f"abbrev pub {n} : {typed(vs)}State\n{n} {' '.join(v[0] for v in vs)} = {t}" for n, (vs, t) in heads.items())
 def listed(l): return "[ " + ", ".join(map(str, l)) + " ]" if l else "[]"
 def lemma(i, l):
@@ -270,7 +277,7 @@ def trimmed_uses(uses, text):
         if ns: out.append(f"{a} use {', '.join(ns)}")
     return "\n".join(out) + "\n"
 def write():
-    ls = [lemma(i + 1, l) for i, l in enumerate(lemmas)]; body_ = head_defs() + "\n\n" + "\n\n".join(ls)
+    ls = [lemma(i + 1, l) for i, l in enumerate(lemmas)]; body_ = head_defs() + "\n\n" + head_moves() + "\n\n" + "\n\n".join(ls)
     cl = "\n".join(f"{n} : {t} ≡ {b}\n" + (f"unfolding {' '.join(ws)}\n" if ws else "") + f"{n} = refl" for t, (n, b, ws) in closed.items() if b)
     used = sorted((words_in(body_ + cl) & set(WORDS)) | set(OPEN))
     (HERE / f"src/{A.name}Paths.antt").write_text(f"-- Written by paths.py {A.name} '{A.vars}' '{A.call}': {extent()}\n"

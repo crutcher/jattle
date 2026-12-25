@@ -60,7 +60,14 @@ Minutes are the provers' own, by the clock of this machine.
 
 **What repeated** in the first five reports: where to stop the machine and after how many steps (all five); a tracer (four wrote or wanted one); lemmas about signs and words; `ifelse` on two words, which stops a run. The second kit answers each: `look.sh`, `trace.jl`, exported lemmas, `Fast.antt`. In the second five reports the look-ups were the largest cost (13 to 36 for a function), and two asked for a tool that walks all branches by itself. That is `paths.py`, the third kit: it finds every path from the start or a loop's head to the next head or the end, keeps at a head only what is read later, and writes each path as a lemma that `refl` proves. For `gcd` it needs 20 s and gives 9 paths; the hand-made proof has 154 lines for them.
 
-**Did the kits halve the effort?** The second didn't: the median went from 3 minutes to 5, on harder functions. The third ended the look-ups (0 for eight functions), and machine lines fell from a median of 42 to 12. These eight have no loop. `gcdx` has one, and took 5 minutes. And the provers had twelve finished proofs to take lemmas from.
+**Did the kits halve the effort?** The second didn't: the median went from 3 minutes to 5, on harder functions. The third did, and this was measured on the same functions. Two fresh provers did `gcd` and `power_by_squaring` again, with the machine's part only from the generated paths (`GcdAgain.antt`, `PowerAgain.antt`):
+
+| | Lines on the machine and to join it, by hand | From `paths.py` | Minutes | Checker runs |
+|---|---|---|---|---|
+| `gcd` | 337 | 126 | 2 | 4 |
+| `power_by_squaring` | 227 | 106 | 2 | 6 |
+
+The lines are a fair comparison. The minutes are none: both had the old proof's lemmas about numbers, and the first had read it. For the eight new functions without a loop the look-ups fell from 13 to 36 a function to none, and machine lines to a median of 12; `gcdx`, with a loop, took 5 minutes. What the two ask for next: one case lemma for each start and head, that splits on the tests, hands over facts such as `x ≡ 0`, and carries the step count and the cut by itself.
 
 ## Decisions, with reasons
 
