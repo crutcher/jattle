@@ -43,14 +43,27 @@ export function haveReferenceJulia(julia: string = JULIA): boolean {
   return juliaVersion(julia) === referenceJulia();
 }
 
-/**
- * The number of lines Python's `str.splitlines()` gives: besides `\n`, `\r\n` and `\r`, it ends a line
- * at `\v`, `\f`, U+001C to U+001E, U+0085, U+2028 and U+2029.
- */
-export function lineCount(text: string): number {
-  if (text === "") return 0;
+/** The number of lines Python's `str.splitlines()` gives. */
+export const lineCount = (text: string) => splitLines(text).length;
+
+/** Python's `\w`, which knows Unicode letters and digits; JavaScript's knows only ASCII. Use with `u`. */
+export const WORD = String.raw`[\p{L}\p{N}_]`;
+
+/** Python's whitespace, as `str.isspace` and `\s` know it: JavaScript's `\s` also counts U+FEFF, and
+ * leaves out U+001C to U+001F and U+0085. */
+export const SPACE = String.raw`[\t\n\v\f\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]`;
+const LEADING = new RegExp(`^${SPACE}+`, "u");
+const TRAILING = new RegExp(`${SPACE}+$`, "u");
+
+/** Python's `str.strip()`. */
+export const pyStrip = (s: string) => s.replace(LEADING, "").replace(TRAILING, "");
+
+/** Python's `str.splitlines()`. */
+export function splitLines(text: string): string[] {
+  if (text === "") return [];
   const parts = text.split(/\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/u);
-  return parts.at(-1) === "" ? parts.length - 1 : parts.length;
+  if (parts.at(-1) === "") parts.pop();
+  return parts;
 }
 
 /** Python's ordering of two `PurePosixPath`s: part by part, so `a/x` comes before `a-b/x`. */

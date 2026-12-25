@@ -8,7 +8,7 @@ its functions whose `returns` goals the default tactic leaves, answers each such
 under an `unfolding` line for the spec definition of the function's own name, from the spec module
 `Lex`. The result goes to crates/GROUP/CRATE/proofs/PROOF_FILE.antt, which proofs/Lib.antt has to list. Run
 it again after the module's code changes. A goal that this doesn't answer is left for a written proof.
-The `.dev` output is read by `tools/python/devout.py`, as `tools/python/goals.py` reads it (#138).
+The `.dev` output is read by `tools/python/devout.py`, as `tools/typescript/lib/devout.ts` reads it for `goals.ts` (#138).
 """
 import argparse
 import re

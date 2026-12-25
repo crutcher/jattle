@@ -1,5 +1,7 @@
 """The `.dev` output of a Rattle crate, parsed (#138): its open goals, with the facts each may use,
-and its other errors. `tools/python/goals.py` summarizes them; `tools/python/answer_unfolded.py` answers some.
+and its other errors. `tools/python/answer_unfolded.py` answers some. This copy stays, as #829 decided,
+until `answer_unfolded.py` is ported: `tools/typescript/lib/devout.ts` is the same in TypeScript, and
+`tools/typescript/src/goals.ts` summarizes the goals.
 
     from devout import run, parse
     for item in parse(run("//crates/math/nat:nat", "add_")):
