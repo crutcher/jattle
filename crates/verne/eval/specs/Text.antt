@@ -1,0 +1,81 @@
+-- A string's bytes by index, as Julia 1.14's `base/strings/string.jl` reads a `String` (#744): `thisind`,
+-- `nextind`, `iterate` and `getindex`, transcribed test for test. An index is 1-based; one in bounds is
+-- `1 ≤ i ≤ length bs`. A character is Julia's word, its bytes left-aligned (`Value`'s `chr`).
+from Prim.Native.Nat use ℕ, ◌^◌, ◌-◌, ◌+◌, ◌*◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, some, none
+from native.List use get_or, length
+
+-- Byte `i` (1-based), or 0 outside the bytes.
+abbrev pub at : List ℕ → ℕ → ℕ
+at bs i = cond (eqb i 0) 0 (get_or bs (i - 1) 0)
+
+-- `b & 0xc0 == 0x80`: a continuation byte.
+abbrev pub cont : ℕ → Bool
+cont b = leb 128 b && ltb b 192
+
+-- Julia's `between(x, lo, hi)`.
+abbrev pub between : ℕ → ℕ → ℕ → Bool
+between x lo hi = leb lo x && leb x hi
+
+-- `_thisind_continued(s, i)`: the lead byte up to three back, if one owns `i`'s continuation byte.
+abbrev pub thisind_back : List ℕ → ℕ → ℕ
+thisind_back bs i =
+  cond (between (at bs (i - 1)) 192 247) (i - 1) (
+  cond (not (cont (at bs (i - 1)) && ltb 2 i)) i (
+  cond (between (at bs (i - 2)) 224 247) (i - 2) (
+  cond (not (cont (at bs (i - 2)) && ltb 3 i)) i (
+  cond (between (at bs (i - 3)) 240 247) (i - 3) i))))
+
+-- `_thisind_str(s, i)` for `i` in bounds: the index of the character that holds byte `i`.
+abbrev pub thisind_in : List ℕ → ℕ → ℕ
+thisind_in bs i = cond (cont (at bs i) && ltb 1 i) (thisind_back bs i) i
+
+-- `_nextind_continued`'s end, from a lead byte `l` at `i`: past as many continuation bytes as `l` asks
+-- for, stopping at the first that isn't one.
+abbrev pub next_from : List ℕ → ℕ → ℕ → ℕ
+next_from bs i l =
+  cond (ltb (length bs) (i + 1)) (i + 1) (
+  cond (not (cont (at bs (i + 1)))) (i + 1) (
+  cond (ltb (length bs) (i + 2) || ltb l 224) (i + 2) (
+  cond (not (cont (at bs (i + 2)))) (i + 2) (
+  cond (ltb (length bs) (i + 3) || ltb l 240) (i + 3) (
+  cond (not (cont (at bs (i + 3)))) (i + 3) (i + 4))))))
+
+-- `_nextind_str(s, i)` for `i` in bounds: the next character's index. From a continuation byte, it scans
+-- back to its character's start first (`thisind`).
+abbrev pub nextind_in : List ℕ → ℕ → ℕ
+nextind_in bs i =
+  cond (not (between (at bs i) 128 247)) (i + 1) (
+  cond (ltb (at bs i) 192)
+    (cond (leb i (thisind_in bs i)) (i + 1) (
+      cond (ltb (at bs (thisind_in bs i)) 128 || leb 248 (at bs (thisind_in bs i))) (thisind_in bs i + 1)
+        (next_from bs (thisind_in bs i) (at bs (thisind_in bs i)))))
+    (next_from bs i (at bs i)))
+
+-- `iterate(s, i)` for `i` in bounds, with `iterate_continued`: the character at `i`, as a word, and the
+-- next index.
+abbrev pub iterate_in : List ℕ → ℕ → ℕ × ℕ
+iterate_in bs i =
+  cond (not (between (at bs i) 128 247) || ltb (at bs i) 192) (at bs i * 2 ^ 24, i + 1) (
+  cond (ltb (length bs) (i + 1) || not (cont (at bs (i + 1)))) (at bs i * 2 ^ 24, i + 1) (
+  cond (ltb (length bs) (i + 2) || ltb (at bs i) 224 || not (cont (at bs (i + 2))))
+    (at bs i * 2 ^ 24 + at bs (i + 1) * 2 ^ 16, i + 2) (
+  cond (ltb (length bs) (i + 3) || ltb (at bs i) 240 || not (cont (at bs (i + 3))))
+    (at bs i * 2 ^ 24 + at bs (i + 1) * 2 ^ 16 + at bs (i + 2) * 2 ^ 8, i + 3)
+    (at bs i * 2 ^ 24 + at bs (i + 1) * 2 ^ 16 + at bs (i + 2) * 2 ^ 8 + at bs (i + 3), i + 4))))
+
+-- `getindex(s, i)` for `i` in bounds: the character there, as `iterate` reads it; none at a continuation
+-- byte that a lead owns, Julia's `StringIndexError`.
+abbrev pub getindex_in : List ℕ → ℕ → Option ℕ
+getindex_in bs i = cond (cont (at bs i) && not (eqb (thisind_in bs i) i)) none (some (iterate_in bs i).0)
+
+-- Whether `i` is in bounds.
+abbrev pub inbounds : List ℕ → ℕ → Bool
+inbounds bs i = leb 1 i && leb i (length bs)
+
+-- `lastindex(s)`: `thisind(s, ncodeunits(s))`, 0 for no bytes.
+abbrev pub last_index : List ℕ → ℕ
+last_index bs = cond (eqb (length bs) 0) 0 (thisind_in bs (length bs))
