@@ -1,7 +1,7 @@
 //! ast's tests (#1189): `to_expr` on a statement of each rule the README lists, as Julia's
 //! `Meta.parse` gives it. Each statement is described by tags: a symbol's name, `int` or `-int`,
 //! `true`/`false`, `float`, `s:` and a string's bytes, `c:` and a character's four, `call`,
-//! `parameters`, `kw`, `string`, a `Named` head's text, `app` for an application, the names of the
+//! `parameters`, `kw`, `string`, a `Named` head's text, `app` for an application, `QuoteNode`, the names of the
 //! heads the tests look for (`ref`, `.`, `'`, `do`, `->`, ...), and `head` for another head.
 
 use super::{copy_expr, from_source, spine, Expr, Lit};
@@ -58,6 +58,7 @@ fn tag(e: &Expr) -> Vec<u8> {
         }
         Expr::Kw => b"kw".to_vec(),
         Expr::App(_) => b"app".to_vec(),
+        Expr::Quoted(_) => b"QuoteNode".to_vec(),
         Expr::Head(h, _) => {
             if same_head(*h, Head::Call) {
                 b"call".to_vec()
@@ -135,6 +136,12 @@ fn deep(e: &Expr) -> Vec<u8> {
                     out.extend_from_slice(&deep(a));
                 }
             }
+            out.push(b')');
+            out
+        }
+        Expr::Quoted(x) => {
+            let mut out = b"(QuoteNode ".to_vec();
+            out.extend_from_slice(&deep(x));
             out.push(b')');
             out
         }
@@ -326,12 +333,12 @@ fn names_and_definitions() -> u8
         // A macro's name is `@` and its name, `@.` is `@__dot__` (#296 layer 4).
         expect_that_pure!(log, sexp(b"@m x"), eq(b"(macrocall @m x)".to_vec()));
         expect_that_pure!(log, sexp(b"@. x"), eq(b"(macrocall @__dot__ x)".to_vec()));
-        expect_that_pure!(log, sexp(b"@A.m x"), eq(b"(macrocall (. A @m) x)".to_vec()));
+        expect_that_pure!(log, sexp(b"@A.m x"), eq(b"(macrocall (. A (QuoteNode @m)) x)".to_vec()));
         // A string or command macro's name.
         expect_that_pure!(log, sexp(b"r\"a\""), eq(b"(macrocall @r_str s:a)".to_vec()));
         expect_that_pure!(log, sexp(b"c`a`"), eq(b"(macrocall @c_cmd s:a)".to_vec()));
         // Not through a dotted name: Julia's fixup reads the first child, here the `.`.
-        expect_that_pure!(log, sexp(b"A.c`a`"), eq(b"(macrocall (. A @c_cmd) (head s:a))".to_vec()));
+        expect_that_pure!(log, sexp(b"A.c`a`"), eq(b"(macrocall (. A (QuoteNode @c_cmd)) (head s:a))".to_vec()));
         // `var"x"` is its name.
         expect_that_pure!(log, sexp(b"var\"x y\" + 1"), eq(b"(call + x y int)".to_vec()));
         // A `module` holds whether it isn't bare first.
@@ -341,7 +348,7 @@ fn names_and_definitions() -> u8
         expect_that_pure!(log, sexp(b"local const x = 1"), eq(b"(head (head (head x int)))".to_vec()));
         expect_that_pure!(log, sexp(b"global (x, y)"), eq(b"(head x y)".to_vec()));
         expect_that_pure!(log, sexp(b"local ()"), eq(b"head".to_vec()));
-        // An `import`'s path is `.`, a quoted name unquoted.
+        // An `import`'s path is `.`, a `QuoteNode` unquoted.
         expect_that_pure!(log, sexp(b"import A.b"), eq(b"(head (. A b))".to_vec()));
         expect_that_pure!(log, sexp(b"import A.:b"), eq(b"(head (. A b))".to_vec()));
         // `where` splices braces, their `parameters` second.
@@ -392,6 +399,42 @@ fn generators_and_arrays() -> u8
         expect_that_pure!(log, sexp(b"T[1;;2]"), eq(b"(typed_ncat T int int int)".to_vec()));
         expect_that_pure!(log, int_arg(b"T[1;;2]", 1), eq(b"2".to_vec()));
         expect_that_pure!(log, int_arg(b"[1;;;;2]", 0), eq(b"4".to_vec()));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn quote_nodes() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // `a.b`'s second argument is a `QuoteNode`, unless it is one or a `quote` (#296 layer 6).
+        expect_that_pure!(log, sexp(b"a.b"), eq(b"(. a (QuoteNode b))".to_vec()));
+        expect_that_pure!(log, sexp(b"a.b.c"), eq(b"(. (. a (QuoteNode b)) (QuoteNode c))".to_vec()));
+        expect_that_pure!(log, sexp(b"f.a(x)"), eq(b"(call (. f (QuoteNode a)) x)".to_vec()));
+        expect_that_pure!(log, sexp(b"x.:y"), eq(b"(. x (QuoteNode y))".to_vec()));
+        expect_that_pure!(log, sexp(b"x.:(.+)"), eq(b"(. x (head (. +)))".to_vec()));
+        expect_that_pure!(log, sexp(b"a.\"b\""), eq(b"(. a (QuoteNode s:b))".to_vec()));
+        expect_that_pure!(log, sexp(b"a.$b"), eq(b"(. a (QuoteNode (head b)))".to_vec()));
+        // A macro through a dotted name: the `QuoteNode`'s name is the macro's.
+        expect_that_pure!(log, sexp(b"A.@m x"), eq(b"(macrocall (. A (QuoteNode @m)) x)".to_vec()));
+        expect_that_pure!(log, sexp(b"@A.B.m"), eq(b"(macrocall (. (. A (QuoteNode B)) (QuoteNode @m)))".to_vec()));
+        expect_that_pure!(log, sexp(b"@A.:m x"), eq(b"(macrocall (. A (QuoteNode @m)) x)".to_vec()));
+        // A quote of one name or literal but a `Bool` is a `QuoteNode`.
+        expect_that_pure!(log, sexp(b":x"), eq(b"(QuoteNode x)".to_vec()));
+        expect_that_pure!(log, sexp(b":(x)"), eq(b"(QuoteNode x)".to_vec()));
+        expect_that_pure!(log, sexp(b":1"), eq(b"(QuoteNode int)".to_vec()));
+        expect_that_pure!(log, sexp(b":true"), eq(b"(head true)".to_vec()));
+        expect_that_pure!(log, sexp(b":(:x)"), eq(b"(head (QuoteNode x))".to_vec()));
+        expect_that_pure!(log, sexp(b":(a.b)"), eq(b"(head (. a (QuoteNode b)))".to_vec()));
+        // A syntactic operator's `.` is coalesced, in parentheses too; another's only without them.
+        expect_that_pure!(log, sexp(b":(.=)"), eq(b"(QuoteNode .=)".to_vec()));
+        expect_that_pure!(log, sexp(b":(.&&)"), eq(b"(QuoteNode .&&)".to_vec()));
+        expect_that_pure!(log, sexp(b":.+"), eq(b"(QuoteNode .+)".to_vec()));
+        expect_that_pure!(log, sexp(b":(.+)"), eq(b"(head (. +))".to_vec()));
+        expect_that_pure!(log, sexp(b":(.~)"), eq(b"(head (. ~))".to_vec()));
+        expect_that_pure!(log, sexp(b":(.=)(1)"), eq(b"(call (QuoteNode .=) int)".to_vec()));
         Ok(())
     }).finish()
 }

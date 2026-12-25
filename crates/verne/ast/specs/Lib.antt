@@ -55,6 +55,9 @@ pub data Expr : Type 0 where
   app : Expr → Expr → Expr
   -- A head named by its text, which no green node has either: an updating operator's (`+=`, #332).
   named : List ℕ → Span → Expr
+  -- Julia's `QuoteNode` (#296 layer 6): `a.b`'s second argument, and a quote of one name or literal
+  -- (`:x`). It has no span of its own: what it holds has one.
+  quoted : Expr → Expr
 
 -- A head's rule (#296): one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows.
 -- `rule_of` gives each head its own.
@@ -118,6 +121,10 @@ pub data Rule : Type 0 where
   r_filter : Rule
   -- `ncat`, `nrow` and `typed_ncat`: the dimension, first (second after `typed_ncat`'s type).
   r_ncat : Rule
+  -- `a.b`: the second argument a `QuoteNode` (#296 layer 6).
+  r_dot : Rule
+  -- A quote of one name or literal is a `QuoteNode`; `:(.=)` is `:.=`.
+  r_quote : Rule
 
 -- `f` applied to the arguments, the first first.
 -- How many nodes an expression has: a measure for recursion over it.
@@ -127,6 +134,7 @@ size (sym _ _) = 1
 size (head _ _) = 1
 size kw = 1
 size (named _ _) = 1
+size (quoted e) = size e + 1
 size (app f a) = size f + size a + 1
 
 abbrev pub apply : Expr → List Expr → Expr
@@ -436,11 +444,11 @@ abbrev pub macro_text : List ℕ → List ℕ
 macro_text t = cond (same_text t (46 ∷ [])) (64 ∷ 95 ∷ 95 ∷ 100 ∷ 111 ∷ 116 ∷ 95 ∷ 95 ∷ []) (64 ∷ t)
 
 -- `macro_name`'s argument (`adjust_macro_name!`): a name is the macro's name, with the node's span;
--- `@A.m`'s `(. A m)` names the last part.
+-- `@A.m`'s `(. A (QuoteNode m))` names the last part.
 abbrev pub macro_sym : Span → Expr → Expr
 macro_sym sp (sym t ts) = sym (macro_text t) sp
-macro_sym sp (app (app (head h hs) a) (sym t ts)) =
-    cond (same_head h (HeadToken Dot)) (app (app (head h hs) a) (sym (macro_text t) ts)) (app (app (head h hs) a) (sym t ts))
+macro_sym sp (app (app (head h hs) a) (quoted (sym t ts))) =
+    cond (same_head h (HeadToken Dot)) (app (app (head h hs) a) (quoted (sym (macro_text t) ts))) (app (app (head h hs) a) (quoted (sym t ts)))
 macro_sym sp e = e
 
 abbrev pub macro_name : Span → List Expr → Expr
@@ -470,9 +478,9 @@ scope_decl n sp args = node n.head sp args
 abbrev pub module_expr : Node → Span → List Expr → Expr
 module_expr n sp args = node n.head sp (lit (bool (not (eqb (n.flags / 256 % 2) 1))) sp ∷ args)
 
--- A quoted name in an `import`'s path is the name: `import A.:b` (Julia warns of it).
+-- A `QuoteNode` in an `import`'s path is what it holds: `import A.:b` (Julia warns of it).
 abbrev pub unquote : Expr → Expr
-unquote (app (head h hs) (sym t ts)) = cond (same_head h (HeadToken KwQuote)) (sym t ts) (app (head h hs) (sym t ts))
+unquote (quoted e) = e
 unquote e = e
 
 abbrev pub unquote_all : List Expr → List Expr
@@ -730,6 +738,54 @@ dim_at n = cond (same_head n.head TypedNcat) 1 0
 abbrev pub ncat_rule : Node → Span → List Expr → Expr
 ncat_rule n sp args = node n.head sp (insert_at (dim_at n) (dim_expr n sp) args)
 
+-- ---- Leaf values (#296 layer 6): `QuoteNode`
+
+-- Whether an expression is a `QuoteNode` or a `quote` node, which `.` leaves as its second argument.
+abbrev pub is_quote : Expr → Bool
+is_quote (quoted e) = true
+is_quote e = has_head (HeadToken KwQuote) e
+
+-- `a.b`: its second argument a `QuoteNode`, unless it is one or a `quote` already (`a.:b`, `x.:(.+)`).
+abbrev pub dot_expr : Head → Span → List Expr → Expr
+dot_expr h sp (a ∷ b ∷ []) = node h sp (a ∷ cond (is_quote b) b (quoted b) ∷ [])
+dot_expr h sp args = node h sp args
+
+-- Whether a name is a syntactic operator's (`is_syntactic_operator`): `&&`, `||`, `.`, `...`, `->`, `=`
+-- and `:=`. JuliaSyntax makes a one-argument `.` over one the dotted name, in parentheses too.
+abbrev pub syntactic : List ℕ → Bool
+syntactic t = same_text t (38 ∷ 38 ∷ []) || same_text t (124 ∷ 124 ∷ []) || same_text t (46 ∷ [])
+  || same_text t (46 ∷ 46 ∷ 46 ∷ []) || same_text t (45 ∷ 62 ∷ []) || same_text t (61 ∷ []) || same_text t (58 ∷ 61 ∷ [])
+
+-- Whether a quote is written with `:` (`:x`, `:(a + b)`), not `quote … end`: its COLON_QUOTE flag (bit 8).
+abbrev pub colon_quote : Node → Bool
+colon_quote n = eqb (n.flags / 256 % 2) 1
+
+-- A quote's argument (`fixup_Expr_child`): a one-argument `.` over a syntactic operator is the dotted
+-- name, `:(.=)` is `:.=`; over another name, only in a `:` quote and without parentheses (`:.+`,
+-- `coalesce`). The parser allows a syntactic operator alone only in a quote.
+abbrev pub quote_fix : Node → Expr → Expr
+quote_fix n (app (head h dsp) (sym t ts)) =
+    cond (syntactic t) (dot_name (app (head h dsp) (sym t ts)))
+      (cond (colon_quote n) (coalesce (app (head h dsp) (sym t ts))) (app (head h dsp) (sym t ts)))
+quote_fix n e = e
+
+-- Whether a literal isn't a `Bool`.
+abbrev pub not_bool : Lit → Bool
+not_bool (bool b) = false
+not_bool other = true
+
+-- Whether a quote of an expression is a `QuoteNode`: it is a name, or a literal but a `Bool`
+-- (`_node_to_expr`'s `quote`: anything but an `Expr`, a `QuoteNode` or a `Bool`).
+abbrev pub atom : Expr → Bool
+atom (sym t ts) = true
+atom (lit l ls) = not_bool l
+atom e = false
+
+-- A quote: of one name or literal, a `QuoteNode` (`:x`); else the `quote` node (`:(a + b)`, `:true`).
+abbrev pub quote_expr : Node → Span → List Expr → Expr
+quote_expr n sp (a ∷ []) = cond (atom (quote_fix n a)) (quoted (quote_fix n a)) (node n.head sp (quote_fix n a ∷ []))
+quote_expr n sp args = node n.head sp args
+
 -- ---- The table (#296): every head's rule, in one place
 
 -- Which head is which rule: JuliaSyntax's `_node_to_expr`, a branch each, and `r_plain` for a head
@@ -765,7 +821,9 @@ rule_of n =
                                                     (cond (same_head n.head Generator) r_generator
                                                       (cond (same_head n.head Filter) r_filter
                                                         (cond (same_head n.head Ncat || same_head n.head Nrow || same_head n.head TypedNcat) r_ncat
-                                                          r_plain)))))))))))))))))))))))))))
+                                                          (cond (same_head n.head (HeadToken Dot)) r_dot
+                                                            (cond (same_head n.head (HeadToken KwQuote)) r_quote
+                                                              r_plain)))))))))))))))))))))))))))))
 
 -- A node by its rule, from its arguments in source order; `c` is its first child (`firstchildhead`,
 -- whose kind and flags some rules read), or the node itself if it has none.
@@ -799,6 +857,8 @@ rewrite r_string n c sp args = string_of n.head sp (join_strs args)
 rewrite r_generator n c sp args = gen_rule sp args
 rewrite r_filter n c sp args = filter_expr (node n.head sp args)
 rewrite r_ncat n c sp args = ncat_rule n sp args
+rewrite r_dot n c sp args = dot_expr n.head sp args
+rewrite r_quote n c sp args = quote_expr n sp args
 
 -- An inner node, from its arguments in source order and its first child, `c`.
 abbrev pub inner_expr : Node → Node → Span → List Expr → Expr

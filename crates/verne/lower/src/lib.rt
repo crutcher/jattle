@@ -233,6 +233,12 @@ fn shape(n: u64, h: Expr, rev: Vec<Expr>) -> Core
         Expr::Head(hd, sp) => by_head(n, hd, sp, rev),
         Expr::Kw => kw_of(n, rev),
         Expr::Named(t, sp) => named_of(n, t, sp, rev),
+        Expr::Quoted(x) => match *x {
+            Expr::Sym(t, _) => {
+                if rev.len() == 0 { Core::Quoted(t) } else { Core::Bad }
+            }
+            _ => Core::Bad,
+        },
         Expr::App(_) => Core::Bad,
     }
 }
@@ -1377,7 +1383,7 @@ fn type_sig(e: Expr) -> Option<(Vec<u8>, Option<Vec<u8>>)>
     sig_shape(h, rev)
 }
 
-/// `a.x` (`ds.dot_of`, #740): `getproperty(a, :x)`; any other dot isn't supported.
+/// `a.x`, its name quoted (`ds.dot_of`, #740): `getproperty(a, :x)`; any other dot isn't supported.
 fn dot_of(n: u64, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.dot_of (ds.dsg n) (reverse rev) }
 {
@@ -1389,9 +1395,10 @@ fn dot_of(n: u64, rev: Vec<Expr>) -> Core
     let Some(a) = rest.pop() else { return Core::Bad };
     let Some(x) = rest.pop() else { return Core::Bad };
     match x {
-        Expr::Sym(k, _) => {
-            app(app(Core::Head(Head::Token(TokenKind::Dot)), dsg(n, a)), Core::Quoted(k))
-        }
+        Expr::Quoted(q) => match *q {
+            Expr::Sym(k, _) => app(app(Core::Head(Head::Token(TokenKind::Dot)), dsg(n, a)), Core::Quoted(k)),
+            _ => Core::Bad,
+        },
         _ => Core::Bad,
     }
 }
@@ -1638,18 +1645,12 @@ fn curly_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     ssa_wrap(ls, capply_all(app(Core::Head(hd), hc), qs))
 }
 
-/// `:x`, a quote of one name (`ds.quote_of`, #740): the symbol; a quote of anything else isn't supported.
+/// A `quote` node (`ds.quote_of`): a quote of an expression isn't supported; `:x` is a `QuoteNode`,
+/// which `shape` reads (#296 layer 6).
 fn quote_of(rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.quote_of (reverse rev) }
 {
-    let mut rest = rev;
-    if rest.len() != 1 {
-        return Core::Bad;
-    }
-    match rest.pop() {
-        Some(Expr::Sym(x, _)) => Core::Quoted(x),
-        _ => Core::Bad,
-    }
+    Core::Bad
 }
 
 /// `abstract type t end`, or `abstract type t <: s end` (`ds.abstract_of`, #740).
@@ -1773,15 +1774,24 @@ fn struct_of(at: usize, rev: Vec<Expr>) -> Core
     if rest.len() != 3 {
         return Core::Bad;
     }
+    let Some(f) = rest.pop() else { return Core::Bad };
+    let Some(m) = mutable_of(&f) else { return Core::Bad };
     match rest.pop() {
-        Some(Expr::Lit(Lit::Bool(m), _)) => match rest.pop() {
-            Some(sig) => match rest.pop() {
-                Some(body) => struct_parts(at, m, type_sig(sig), struct_fields(body)),
-                None => Core::Bad,
-            },
+        Some(sig) => match rest.pop() {
+            Some(body) => struct_parts(at, m, type_sig(sig), struct_fields(body)),
             None => Core::Bad,
         },
-        _ => Core::Bad,
+        None => Core::Bad,
+    }
+}
+
+/// A `struct`'s mutable flag (`ds.mutable_of`).
+fn mutable_of(e: &Expr) -> Option<bool>
+    ensures { result ≡ ds.mutable_of e.now }
+{
+    match e {
+        Expr::Lit(Lit::Bool(m), _) => Some(*m),
+        _ => None,
     }
 }
 
