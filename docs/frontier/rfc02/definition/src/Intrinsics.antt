@@ -1,0 +1,247 @@
+-- Operations on bits: integers, floats, conversions, pointers. Julia calls them intrinsics. First comes what rc1's C code refuses, with its words:
+-- compiled code asks the same C code whenever the types aren't right.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.String use String
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+use julia.Names as N
+from julia.Names use Intrinsic, intrinsic_name
+from julia.State use Defs, Ty, Val, bits, empty, named, primitive, ptr, struct, sym, typ
+from julia.Lists use join, nth, same
+from julia.Verbs use Do, definitions, give, throw, ◌>>=◌, ◌>>◌
+from julia.Types use alike, decl, same_ty, typeof, wrapper
+from julia.Layout use concrete
+from julia.Floats use convert_floats, one_float, size_of, test_floats, three_floats, two_floats
+from julia.Bits use checked_quotient, convert, fits_checked, fits_quotient, lossy, one, quotient, shift, test, two
+from julia.Rows use Judge, bool, complain, no_row, tuple_of, type_error, unit
+from julia.TypeRows use bad_param
+from julia.Orders use both, order_of, reading, two_orders, writing
+from julia.Memory use FIRST, bitcast_row, pointer_fits, pointerref_row, pointerset_row
+from julia.Swaps use pointerreplace_row, pointerswap_row
+
+-- "add_int: types of a and b must match"
+abbrev pub refuse : {A : Type 0} → Intrinsic → String → Do A
+refuse i why = complain K.ErrorException (join (intrinsic_name i) (join (bytes ": ") (bytes why)))
+
+abbrev pub FLOATS : String
+FLOATS = "runtime floating point intrinsics require both arguments to be Float16, BFloat16, Float32, or Float64"
+
+-- how many bits a primitive type has
+abbrev pub bits_of : Defs → Ty → Option ℕ
+bits_of D t = elim (decl D t) [ some d ↦ elim d.kind [ primitive n ↦ some n | _ ↦ none ] | none ↦ none ]
+
+abbrev pub width : Defs → Ty → ℕ
+width D t = elim (bits_of D t) [ some n ↦ n | none ↦ 0 ]
+
+abbrev pub is_primitive : Defs → Ty → Bool
+is_primitive D t = elim (bits_of D t) [ some n ↦ true | none ↦ false ]
+
+-- An answer as a value. A `Bool` is a byte to every operation, and of an answer it keeps the lowest bit.
+abbrev pub as_bits : Ty → ℕ → Val
+as_bits t n = bits t (cond (alike K.Bool t) (n % 2) n)
+
+abbrev pub DIVIDE : {A : Type 0} → Do A
+DIVIDE = throw (struct K.DivideError empty)
+
+-- ---- One value
+
+abbrev pub on_one : Defs → Intrinsic → Ty → ℕ → Do Val
+on_one D N.bswap_int t a = cond (eqb (width D t % 16) 0) (elim (one N.bswap_int) [ some f ↦ give (as_bits t (f (width D t) a)) | none ↦ no_row (intrinsic_name N.bswap_int) ])
+  (refuse N.bswap_int "argument bitsize must be a multiple of 16")
+on_one D i t a = elim (one i) [
+    some f ↦ give (as_bits t (f (width D t) a))
+  | none ↦ elim (one_float i) [
+      some f ↦ elim (size_of t) [ some z ↦ give (bits t (f z a)) | none ↦ complain K.ErrorException (join (intrinsic_name i) (join (bytes "_withtype: ") (bytes FLOATS))) ]
+    | none ↦ no_row (intrinsic_name i)
+    ]
+  ]
+
+abbrev pub one_value : Intrinsic → Val → Do Val
+one_value i (bits t a) = do D ← definitions; on_one D i t a
+one_value i (ptr t p o) = no_row (intrinsic_name i)
+one_value i v = elim (one_float i) [
+    some f ↦ complain K.ErrorException (join (intrinsic_name i) (bytes "_withtype: value is not a primitive type"))
+  | none ↦ refuse i "value is not a primitive type"
+  ]
+
+-- ---- Two values of one type, or a value and how far to shift it
+
+abbrev pub on_two_floats : Intrinsic → Ty → ℕ → ℕ → Do Val
+on_two_floats i t a b = elim (size_of t) [
+    none ↦ refuse i FLOATS
+  | some z ↦ elim (two_floats i) [
+      some f ↦ give (bits t (f z a b))
+    | none ↦ elim (test_floats i) [ some f ↦ give (bool (f z a b)) | none ↦ no_row (intrinsic_name i) ]
+    ]
+  ]
+
+abbrev pub on_two : Defs → Intrinsic → Ty → ℕ → ℕ → Do Val
+on_two D i t a b = let w = width D t in elim (two i) [
+    some f ↦ give (as_bits t (f w a b))
+  | none ↦ elim (test i) [
+    some f ↦ give (bool (f w a b))
+  | none ↦ elim (lossy i) [
+    some f ↦ let (r, lost) = f w a b in give (tuple_of (t ∷ K.Bool ∷ []) (as_bits t r ∷ bool lost ∷ []))
+  | none ↦ elim (quotient i) [
+    some f ↦ cond (fits_quotient i w a b) (give (as_bits t (f w a b))) DIVIDE
+  | none ↦ elim (checked_quotient i) [
+    some j ↦ cond (fits_checked j w a b) (elim (quotient j) [ some f ↦ give (as_bits t (f w a b)) | none ↦ DIVIDE ]) DIVIDE
+  | none ↦ elim (shift i) [
+    some f ↦ give (as_bits t (f w a b))
+  | none ↦ on_two_floats i t a b
+  ] ] ] ] ] ]
+
+abbrev pub is_shift : Intrinsic → Bool
+is_shift i = elim (shift i) [ some f ↦ true | none ↦ false ]
+abbrev pub of_floats : Intrinsic → Bool
+of_floats i = elim (two_floats i) [ some f ↦ true | none ↦ elim (test_floats i) [ some f ↦ true | none ↦ false ] ]
+
+abbrev pub two_values : Intrinsic → Val → Val → Do Val
+two_values i v w = do
+  D ← definitions
+  cond (same_ty (typeof v) (typeof w) || is_shift i)
+    (cond (not (is_primitive D (typeof v))) (cond (of_floats i) (refuse i "values are not primitive types") (refuse i "a is not a primitive type"))
+    (cond (not (is_primitive D (typeof w))) (refuse i "b is not a primitive type") (numbers D v w)))
+    (refuse i "types of a and b must match")
+  where
+    numbers : Defs → Val → Val → Do Val
+    numbers D (bits t a) (bits u b) = on_two D i t a b
+    numbers D v w = no_row (intrinsic_name i)  -- a pointer's number
+
+-- ---- Three
+
+abbrev pub three_values : Intrinsic → Val → Val → Val → Do Val
+three_values i u v w = do
+  D ← definitions
+  cond (not (same_ty (typeof u) (typeof v) && same_ty (typeof v) (typeof w))) (refuse i "types of a, b, and c must match")
+    (cond (not (is_primitive D (typeof u))) (refuse i "values are not primitive types") (numbers u v w))
+  where
+    numbers : Val → Val → Val → Do Val
+    numbers (bits t a) (bits _ b) (bits _ c) = elim (three_floats i) [
+        some f ↦ elim (size_of t) [ some z ↦ give (bits t (f z a b c)) | none ↦ refuse i FLOATS ]
+      | none ↦ no_row (intrinsic_name i)
+      ]
+    numbers u v w = no_row (intrinsic_name i)
+
+-- ---- A number, from one type to another
+
+pub data Change : Type 0 where
+  wider narrower : String → Change  -- the C function's own name for it
+  from_float to_float : Change
+
+abbrev pub change : Intrinsic → Option Change
+change N.sext_int = some (wider "SExt")
+change N.zext_int = some (wider "ZExt")
+change N.fpext = some (wider "fpext")
+change N.trunc_int = some (narrower "Trunc")
+change N.fptrunc = some (narrower "fptrunc")
+change N.sitofp = some to_float
+change N.uitofp = some to_float
+change N.fptosi = some from_float
+change N.fptoui = some from_float
+change i = none
+
+abbrev pub said : {A : Type 0} → String → String → Do A
+said who why = complain K.ErrorException (join (bytes who) (bytes why))
+
+abbrev pub changed : Intrinsic → Change → Val → Val → Do Val
+changed i c (typ t) v = do
+  D ← definitions
+  cond (not (elim (decl D t) [ some d ↦ true | none ↦ false ])) (bad_param (intrinsic_name i) [] K.DataType (typ t))
+    (cond (not (concrete D t && is_primitive D t)) (refuse i "target type not a leaf primitive type")
+    (cond (not (is_primitive D (typeof v))) (refuse i "value is not a primitive type")
+    (cond (goes D c) (number D v) (FAILS c))))
+  where
+    goes : Defs → Change → Bool
+    goes D (wider who) = ltb (width D (typeof v)) (width D t)
+    goes D (narrower who) = ltb (width D t) (width D (typeof v))
+    goes D c = true
+    FAILS : Change → Do Val
+    FAILS (wider who) = said who ": output bitsize must be > input bitsize"
+    FAILS (narrower who) = said who ": output bitsize must be < input bitsize"
+    FAILS from_float = said "FPtoSI" ": runtime floating point intrinsics are not implemented for bit sizes other than 16, 32 and 64"
+    FAILS to_float = said "IntToFP" ": runtime floating point intrinsics are not implemented for bit sizes other than 16, 32 and 64"
+    number : Defs → Val → Do Val
+    number D (bits u a) = elim (convert i) [
+        some f ↦ give (as_bits t (f (width D t) (width D u) a))
+      | none ↦ elim (convert_floats i (size_of t) (size_of u) (width D t) (width D u) a) [
+          some n ↦ give (as_bits t n)
+        | none ↦ elim c [ from_float ↦ FAILS from_float | to_float ↦ FAILS to_float | _ ↦ refuse i FLOATS ]
+        ]
+      ]
+    number D v = no_row (intrinsic_name i)
+changed i c t v = bad_param (intrinsic_name i) [] K.DataType t
+
+-- ---- The rows
+
+abbrev pub UNSIGNED : Ty
+UNSIGNED = K.UInt64
+
+abbrev pub intrinsic : Intrinsic → Judge → List Val → Do Val
+intrinsic N.bitcast J (t ∷ v ∷ []) = bitcast_row t v
+intrinsic N.add_ptr J (p ∷ n ∷ []) = moved "add_ptr" p n (λ o k. o + k)
+  where
+    moved : String → Val → Val → (ℕ → ℕ → ℕ) → Do Val
+    moved who (ptr t p o) (bits u n) f = cond (alike UNSIGNED u) (give (ptr t p (f o n % 2 ^ 64))) (type_error who "" UNSIGNED (bits u n))
+    moved who (ptr t p o) v f = type_error who "" UNSIGNED v
+    moved who v w f = do D ← definitions; type_error who "" (elim (wrapper D K.Ptr′) [ some t ↦ t | none ↦ K.Any ]) v
+intrinsic N.sub_ptr J (p ∷ n ∷ []) = moved "sub_ptr" p n (λ o k. o + (2 ^ 64 - k))
+  where
+    moved : String → Val → Val → (ℕ → ℕ → ℕ) → Do Val
+    moved who (ptr t p o) (bits u n) f = cond (alike UNSIGNED u) (give (ptr t p (f o n % 2 ^ 64))) (type_error who "" UNSIGNED (bits u n))
+    moved who (ptr t p o) v f = type_error who "" UNSIGNED v
+    moved who v w f = do D ← definitions; type_error who "" (elim (wrapper D K.Ptr′) [ some t ↦ t | none ↦ K.Any ]) v
+intrinsic N.pointerref J (p ∷ i ∷ (align ∷ [])) = whole_number "pointerref" i (whole_number "pointerref" align (do pointer_fits "pointerref" p false; pointerref_row p i))
+  where
+    whole_number : String → Val → Do Val → Do Val
+    whole_number who v go = cond (alike K.Int64 (typeof v)) go (type_error who "" K.Int64 v)
+intrinsic N.pointerset J (p ∷ v ∷ (i ∷ (align ∷ []))) = whole_number "pointerset" i (whole_number "pointerset" align (do pointer_fits "pointerset" p false; pointerset_row "pointerset" J p v i))
+  where
+    whole_number : String → Val → Do Val → Do Val
+    whole_number who v go = cond (alike K.Int64 (typeof v)) go (type_error who "" K.Int64 v)
+intrinsic N.atomic_pointerref J (p ∷ order ∷ []) = do
+  o ← order_of "atomic_pointerref" reading order
+  pointer_fits "atomic_pointerref" p true
+  pointerref_row p FIRST
+intrinsic N.atomic_pointerset J (p ∷ v ∷ (order ∷ [])) = do
+  o ← order_of "atomic_pointerset" writing order
+  pointer_fits "atomic_pointerset" p true
+  pointerset_row "atomic_pointerset" J p v FIRST
+intrinsic N.atomic_pointerswap J (p ∷ v ∷ (order ∷ [])) = do
+  o ← order_of "atomic_pointerswap" both order
+  pointer_fits "atomic_pointerswap" p true
+  pointerswap_row J p v
+intrinsic N.atomic_pointerreplace J (p ∷ old ∷ (v ∷ (a ∷ (b ∷ [])))) = do
+  o ← two_orders "atomic_pointerreplace" 0 (a ∷ (b ∷ []))
+  pointer_fits "atomic_pointerreplace" p true
+  pointerreplace_row J p old v
+intrinsic N.atomic_fence J (order ∷ scope ∷ []) = do
+  o ← order_of "fence" both order
+  elim scope [
+      sym x ↦ cond (same x (bytes "singlethread") || same x (bytes "system")) (give unit) (said "atomic_fence" ": invalid syncscope")
+    | _ ↦ type_error "fence" "" K.Symbol order
+    ]
+intrinsic N.have_fma J (typ (named n ps) ∷ []) = give (bool (alike K.Float32 (named n ps) || alike K.Float64 (named n ps)))
+intrinsic N.have_fma J (v ∷ []) = type_error "have_fma" "" K.DataType v
+-- the processor that we run on has nothing special
+intrinsic N.cpu_supports J (sym x ∷ []) = give (bool false)
+intrinsic N.cpu_supports J (v ∷ []) = type_error "cpu_supports" "" K.Symbol v
+intrinsic i J vs = elim (change i) [
+    some c ↦ elim vs [ t ∷ ws ↦ elim ws [ v ∷ _ ↦ changed i c t v | [] ↦ no_row (intrinsic_name i) ] | [] ↦ no_row (intrinsic_name i) ]
+  | none ↦ by_count vs
+  ]
+  where
+    by_count : List Val → Do Val
+    by_count (v ∷ []) = one_value i v
+    by_count (v ∷ (w ∷ [])) = two_values i v w
+    by_count (u ∷ (v ∷ (w ∷ []))) = three_values i u v w
+    by_count vs = no_row (intrinsic_name i)
+
+-- an operation on bits is a value too: its number, in the order of Names.antt
+abbrev pub intrinsic_of : Val → Option Intrinsic
+intrinsic_of (bits t n) = cond (alike K.IntrinsicFunction t) (nth N.intrinsics n) none
+intrinsic_of v = none

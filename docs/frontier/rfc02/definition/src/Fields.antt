@@ -1,0 +1,398 @@
+-- Fields: `getfield`, `setfield!`, `isdefined`, `nfields`, `new`. A field is a cell of an object, a part of a value, or, for a type and other
+-- things that definitions made, an answer computed on the spot.
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌
+from Prim.Native.String use String
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.State use
+    Cell, Decl, Defs, Event, Method, Place, Ref, Text, Ty, Val, Vals, adds, bits, bottom, boxed, def, empty, every, inside, item, layout,
+    more, mutable, named, nowhere, only, plain, ptr, ref, struct, sym, tvar, typ, type, union, var, vararg, varargs
+from julia.Lists use each, if_some, join, len, nth, or_else, same
+from julia.Verbs use Do, cell, definitions, give, head, new, throw, write, ◌>>=◌, ◌>>◌
+from julia.Types use
+    alike, decl, field_names, field_types, given, is_mutable, is_named, isa_type, kind_of, looked_up, pack, pack_cells, place_of, super_of,
+    typeof, unpack, wrapper
+from julia.Layout use concrete, element, fields_placed, layout_of, stride
+from julia.Flags use name_flags, type_flags
+from julia.Bytes use fresh
+from julia.Rows use
+    Judge, bool, can't_happen, complain, int, not_yet, out_of_bounds, pointer_to, settle, svec, tuple_of, type_error, undefined_behavior,
+    undefined_reference
+from julia.Maps use same_ref
+from julia.Orders use fitting, one_order, order_of, reading, refused, writing
+
+-- The type of a reference to a Memory's elements, and back: the same parameters.
+abbrev pub ref_type : Ty → Ty
+ref_type (named n ps) = named K.GenericMemoryRef′ ps
+ref_type t = t
+abbrev pub memory_type : Ty → Ty
+memory_type (named n ps) = named K.GenericMemory′ ps
+memory_type t = t
+
+-- `Memory{t}`. Module 0 is Core
+abbrev pub memory_of : Ty → Ty
+memory_of t = named K.GenericMemory′ (more (sym (bytes "not_atomic")) (more (typ t) (more (bits (named K.AddrSpace′ (more (def K.Module 0) empty)) 0) empty)))
+
+-- a new `Vector{Any}`: a Memory, and an object that says where in it the vector begins and how long it is
+abbrev pub vector_of_any : List Val → Do Val
+vector_of_any vs = do
+  m ← new (memory_of K.Any) (8 * len vs) (each some vs)
+  a ← new (named K.Array′ (more (typ K.Any) (more (int 1) empty))) 24 (some (item (ref_type (memory_of K.Any)) m 0) ∷ (some (tuple_of (K.Int64 ∷ []) (int (len vs) ∷ [])) ∷ []))
+  give (ref (named K.Array′ (more (typ K.Any) (more (int 1) empty))) a)
+
+abbrev pub is_memory : Ty → Bool
+is_memory t = is_named K.GenericMemory′ t
+
+-- Where a field is: by its name, or by its number from 1.
+abbrev pub index : Defs → Ty → Val → Option ℕ
+index D t (sym x) = place_of x (field_names D t) 0
+index D t (bits _ (suc n)) = cond (ltb n (len (field_types D t))) (some n) none
+index D t _ = none
+
+abbrev pub no_field : {A : Type 0} → Ty → Val → Val → Do A
+no_field t v (sym x) = throw (struct K.FieldError (pack (typ t ∷ sym x ∷ [])))
+no_field t v i = out_of_bounds v i
+
+-- What a Memory's name stands for: cells of its own, or a window onto bytes that are another's, as `unsafe_wrap` makes them. A window is an
+-- object of the prelude's type `Window`, which holds a pointer and a count; a program sees it as a `Memory`, never as that.
+pub data Store : Type 0 where
+  cells : ℕ → Store  -- how many
+  window : Place → ℕ → ℕ → Store  -- where its first element is, and how many there are
+
+abbrev pub window_from : Option Cell → Option Cell → Do Store
+window_from (some (some (ptr t p o))) (some (some (bits u n))) = give (window p o n)
+window_from a b = can't_happen "a window without its pointer"
+
+abbrev pub store_of : Ref → Do Store
+store_of r = do
+  h ← head r
+  elim h [
+      none ↦ can't_happen "a reference to no object"
+    | some o ↦ cond (alike K.Window o.type) (do a ← cell r 0; n ← cell r 1; window_from a n)
+        (give (cells (cond (alike K.String o.type) (o.size - 1) o.size)))  -- without the zero at a String's end
+  ]
+
+-- How many elements a Memory has, or letters a String.
+abbrev pub elements : Ref → Do ℕ
+elements r = do s ← store_of r; give (elim s [ cells n ↦ n | window p o n ↦ n ])
+
+abbrev pub VOID : Ty
+VOID = pointer_to K.Nothing
+
+-- ---- What the runtime's own types answer
+
+-- names of the fields of a type, as symbols
+abbrev pub symbols : List Text → Val
+symbols xs = svec (each sym xs)
+
+abbrev pub super_field : Defs → Ty → Do Val
+super_field D t = elim (super_of D t) [ some u ↦ give (typ u) | none ↦ undefined_reference ]
+
+abbrev pub is_empty : {A : Type 0} → List A → Bool
+is_empty [] = true
+is_empty (x ∷ xs) = false
+
+-- `T.instance`: the one value of a type that has just one. Such a type is concrete and immutable, and so is the type of each of its fields.
+abbrev pub values_of : (Ty → Option Val) → List Ty → Option Vals
+values_of f [] = some empty
+values_of f (t ∷ ts) = elim (f t) [ some v ↦ if_some (values_of f ts) (λ vs. more v vs) | none ↦ none ]
+
+abbrev pub only_value : ℕ → Defs → Ty → Option Val
+only_value zero D t = none
+only_value (suc k) D t = cond (alike K.TypeofBottom t) (some (typ bottom)) (cond (not (concrete D t)) none (elim (decl D t) [
+    some d ↦ elim d.kind [ plain _ ↦ if_some (values_of (only_value k D) (field_types D t)) (λ vs. struct t vs) | _ ↦ none ]
+  | none ↦ none
+  ]))
+
+abbrev pub instance_of : Defs → Ty → Option Val
+instance_of D t = only_value 100 D t
+
+abbrev pub is : Text → String → Bool
+is x s = same x (bytes s)
+
+abbrev pub datatype_field : Defs → ℕ → Vals → Text → Do Val
+datatype_field D n ps x =
+  cond (is x "name") (give (def K.TypeName n))
+  (cond (is x "super") (super_field D (named n ps))
+  (cond (is x "parameters") (give (struct K.SimpleVector ps))
+  (cond (is x "types") (give (svec (each typ (field_types D (named n ps)))))
+  (cond (is x "instance") (elim (instance_of D (named n ps)) [ some v ↦ give v | none ↦ undefined_reference ])
+  (cond (is x "layout") (give (ptr VOID (layout (named n ps)) 0))
+  (cond (is x "flags") (elim (layout_of D (named n ps)) [ some l ↦ give (bits K.UInt16 (type_flags D (named n ps))) | none ↦ not_yet "a type nested so deep" ])
+  (not_yet "this field of a DataType")))))))
+
+abbrev pub type_field : Defs → Ty → Text → Do Val
+type_field D (named n ps) x = datatype_field D n ps x
+type_field D (union a b) x = give (cond (is x "a") (typ a) (typ b))
+type_field D (every v t) x = give (cond (is x "var") (typ (var v)) (typ t))
+type_field D (var (tvar r y lo hi)) x = give (cond (is x "name") (sym y) (cond (is x "lb") (typ lo) (typ hi)))
+type_field D (type y) x = give y
+type_field D (only y) x = give y
+type_field D (vararg t) x = cond (is x "T") (give (typ t)) undefined_reference
+type_field D (varargs t n) x = give (cond (is x "T") (typ t) n)
+type_field D bottom x = can't_happen "a field of Union{}"
+
+-- The name by which a function's type is shown: `sin` for `#sin`, `#1` for the closure `#1#2`, and `#f##0` for `#f##0#f##1`, a nameless function in `f`.
+-- So a second `#` ends the name, but where two stand together the next one does.
+abbrev pub at_hash : Text → Text × Option Text
+at_hash [] = ([], none)
+at_hash (c ∷ x) = cond (eqb c 35) (([], some x)) (let (a, b) = at_hash x in (c ∷ a, b))
+
+abbrev pub is_digit : Text → Bool
+is_digit (c ∷ x) = leb 48 c && leb c 57
+is_digit [] = false
+
+abbrev pub shown_name : Text → Text
+shown_name [] = []
+shown_name (c ∷ x) = cond (not (eqb c 35)) (c ∷ x) (cut_name (at_hash x))
+  where
+    numbered : Bool → Text → Text
+    numbered b y = cond (b || is_digit x) (35 ∷ y) y
+    doubled : Text → Text → Text
+    doubled a t = let (b, rest) = at_hash t in numbered (is_digit t) (elim rest [ some u ↦ join a (35 ∷ (35 ∷ b)) | none ↦ x ])
+    single : Text → Text
+    single [] = numbered false x
+    single a = numbered false a
+    cut_name : Text × Option Text → Text
+    cut_name (a, none) = numbered false x
+    cut_name (a, some []) = single a
+    cut_name (a, some (d ∷ t)) = cond (eqb d 35) (doubled a t) (single a)
+
+-- how many of the last fields `new` may leave out
+abbrev pub left_out : Decl → ℕ
+left_out d = elim d.kind [ plain k ↦ len d.fields - k | boxed k ↦ len d.fields - k | mutable k ↦ len d.fields - k | _ ↦ 0 ]
+
+abbrev pub typename_field : Defs → ℕ → Text → Do Val
+typename_field D n x = elim (nth D.types n) [
+    none ↦ can't_happen "a type that nobody declared"
+  | some d ↦
+      cond (is x "name") (give (sym d.name))
+      (cond (is x "singletonname") (give (sym (shown_name d.name)))
+      (cond (is x "module") (give (def K.Module d.home))
+      (cond (is x "names") (give (symbols d.fields))
+      (cond (is x "wrapper") (elim (wrapper D n) [ some t ↦ give (typ t) | none ↦ undefined_reference ])
+      (cond (is x "flags") (give (bits K.UInt8 (name_flags d (named n empty))))
+      (cond (is x "n_uninitialized") (give (bits K.Int32 (left_out d)))
+      (cond (is x "max_methods") (give (bits K.UInt8 0))
+      (cond (is x "atomicfields") (which_fields d.atomics)
+      (cond (is x "constfields") (which_fields d.consts)
+      (not_yet "this field of a TypeName"))))))))))
+  ]
+  where
+    -- a pointer to one bit for each field, or to nothing if there are none
+    which_fields : List ℕ → Do Val
+    which_fields [] = give (ptr VOID nowhere 0)
+    which_fields ns = not_yet "which fields are atomic or constant, as bits behind a pointer"
+
+-- ---- getfield
+
+abbrev pub loaded : Option Cell → Do Val
+loaded (some (some v)) = give v
+loaded (some none) = undefined_reference
+loaded none = undefined_behavior "a cell that its object doesn't have"
+
+abbrev pub part : Ty → Val → Val → Option Cell → Do Val
+part t v f (some (some x)) = give x
+part t v f (some none) = undefined_reference
+part t v f none = no_field t v f
+
+-- a Memory's two fields are its length, and a pointer to its first element
+abbrev pub memory_field : Ref → ℕ → Do Val
+memory_field r zero = do n ← elements r; give (int n)
+memory_field r i = do s ← store_of r; give (elim s [ cells n ↦ ptr VOID (inside r) 0 | window p o n ↦ ptr VOID p o ])
+
+-- A MemoryRef's: a pointer to the element, and the Memory. For elements without a size the pointer is just the element's number.
+abbrev pub item_field : Defs → Ty → Ref → ℕ → ℕ → Do Val
+item_field D t r i zero = elim (element D (memory_type t)) [
+    none ↦ not_yet "a Memory of such elements"
+  | some e ↦ cond (eqb e.1.size 0 || e.1.tagged) (give (ptr VOID nowhere i))
+      (do s ← store_of r; give (elim s [ cells n ↦ ptr VOID (inside r) (i * stride e.1) | window p o n ↦ ptr VOID p (o + i * stride e.1) ]))
+  ]
+item_field D t r i n = give (ref (memory_type t) r)
+
+abbrev pub name_at : Defs → Ty → ℕ → Text
+name_at D t i = or_else (nth (field_names D t) i) []
+
+-- A `Method` is only a name in the heap: what it answers is read off the event that defined it.
+abbrev pub method_at : List Event → Ref → ℕ → Option (ℕ × Method)
+method_at [] r i = none
+method_at (adds m ∷ es) r i = cond (same_ref m.object r) (some (i, m)) (method_at es r (suc i))
+method_at (_ ∷ es) r i = method_at es r (suc i)
+
+abbrev pub method_field : Defs → Ref → Text → Do Val
+method_field D r x = elim (method_at D.events r 0) [
+    none ↦ can't_happen "a `Method` that nobody defined"
+  | some (i, m) ↦
+      cond (is x "name") (give (sym m.name))
+      (cond (is x "module") (give (def K.Module m.home))
+      (cond (is x "sig") (give (typ m.sig))
+      (cond (is x "primary_world") (give (bits K.UInt64 (suc i)))
+      (elim m.body [
+          some b ↦ cond (is x "file") (give (sym b.file)) (cond (is x "nargs") (give (bits K.Int32 b.nargs)) (cond (is x "isva") (give (bool b.isva)) (not_yet "this field of a Method")))
+        | none ↦ not_yet "this field of a Method"
+        ]))))
+  ]
+
+abbrev pub getfield_at : Defs → Val → Val → ℕ → Do Val
+getfield_at D (struct t vs) f i = part t (struct t vs) f (nth (unpack vs) i)
+getfield_at D (ref t r) f i = cond (is_memory t) (memory_field r i) (cond (alike K.Method t) (method_field D r (name_at D t i)) (do c ← cell r i; loaded c))
+getfield_at D (item t r e) f i = item_field D t r e i
+getfield_at D (typ t) f i = type_field D t (name_at D (typeof (typ t)) i)
+getfield_at D (def t n) f i =
+  cond (alike K.TypeName t) (typename_field D n (name_at D t i)) (not_yet "a field of something that a definition made")
+getfield_at D v f i = no_field (looked_up v) v f
+
+abbrev pub has_number : ℕ → List ℕ → Bool
+has_number n [] = false
+has_number n (m ∷ ms) = cond (eqb n m) true (has_number n ms)
+
+abbrev pub is_atomic_field : Defs → Ty → ℕ → Bool
+is_atomic_field D t i = elim (decl D t) [ some d ↦ has_number i d.atomics | none ↦ false ]
+
+-- the field of a value that a number or a name means, or what Julia throws
+abbrev pub INDEX : Ty
+INDEX = union K.Int64 K.Symbol
+abbrev pub is_index : Val → Bool
+is_index (sym x) = true
+is_index (bits t n) = alike K.Int64 t
+is_index v = false
+
+abbrev pub field_of : String → Defs → Val → Val → Do ℕ
+field_of who D v f = cond (is_index f) (elim (index D (typeof v) f) [ some i ↦ give i | none ↦ no_field (typeof v) v f ]) (type_error who "" INDEX f)
+
+-- After the field may stand an order, and after that whether to check bounds.
+abbrev pub order_after : List Val → Do (Option ℕ)
+order_after [] = give none
+order_after (w ∷ ws) = cond (is_empty ws && a_bool w) (give none) (do n ← order_of "getfield" reading w; bools ws; give (some n))
+  where
+    a_bool : Val → Bool
+    a_bool w = alike K.Bool (typeof w)
+    bools : List Val → Do (Unit {0})
+    bools [] = give tt
+    bools (w ∷ _) = cond (a_bool w) (give tt) (type_error "getfield" "" K.Bool w)
+
+-- a module's name is read with any order
+abbrev pub getfield_how : List Val → Do Val → Do Val
+getfield_how how go = do o ← order_after how; go
+
+-- An atomic field may be read without naming an order.
+abbrev pub getfield_row : Val → Val → List Val → Do Val
+getfield_row v f how = do
+  o ← order_after how
+  D ← definitions
+  i ← field_of "getfield" D v f
+  elim o [ some n ↦ fitting "getfield" "field" "accessed" (is_atomic_field D (typeof v) i) n | none ↦ give tt ]
+  getfield_at D v f i
+
+-- ---- setfield! and isdefined
+
+-- "setfield!: immutable struct of type T cannot be changed", and its like
+abbrev pub changed_message : String → String → Text → Text
+changed_message who before name = join (bytes who) (join (bytes before) (join name (bytes " cannot be changed")))
+
+abbrev pub changes : Decl → Bool
+changes d = elim d.kind [ mutable n ↦ true | _ ↦ false ]
+
+-- the field of a value that is to be changed
+abbrev pub changing : String → Defs → Val → Val → Do ℕ
+changing who D x f = cond (alike K.Module (typeof x)) (complain K.ErrorException (bytes "cannot assign variables in other modules"))
+  (elim (decl D (typeof x)) [
+      none ↦ can't_happen "a type that nobody declared"
+    | some d ↦ cond (not (changes d)) (complain K.ErrorException (changed_message who ": immutable struct of type " d.name)) (do
+        i ← field_of who D x f
+        cond (has_number i d.consts)
+          (complain K.ErrorException (changed_message who ": const field ." (join (or_else (nth d.fields i) []) (join (bytes " of type ") d.name))))
+          (give i))
+  ])
+
+-- The one cell of `x.f` and the field's type, once it's sure that `v` may be put there. `fits`: do the orders fit an atomic field, or another?
+abbrev pub settable : String → Judge → Val → Val → Val → (Bool → Do (Unit {0})) → Do (Ref × ℕ × Ty)
+settable who J x f v fits = do
+  D ← definitions
+  i ← changing who D x f
+  fits (is_atomic_field D (typeof x) i)
+  elim x [
+      ref t r ↦ cond (alike K.Method t) (not_yet "a change of a Method") (elim (nth (field_types D t) i) [
+        none ↦ can't_happen "a field without a type"
+      | some u ↦ do
+          ok ← settle (J.sub D (isa_type v) u)
+          cond ok (give (r, i, u)) (type_error who "" u v)
+      ])
+    | _ ↦ not_yet "a change of a type's own fields"
+    ]
+
+abbrev pub setfield_row : Judge → Val → Val → Val → List Val → Do Val
+setfield_row J x f v how = do
+  n ← one_order "setfield!" writing 0 how
+  c ← settable "setfield!" J x f v (λ a. fitting "setfield!" "field" "written" a n)
+  write c.0 c.1 (some v)
+  give v
+
+abbrev pub filled : Option Cell → Val
+filled (some (some v)) = bool true
+filled _ = bool false
+
+-- which fields of a type, or of its name, are ever without a value
+abbrev pub type_has : Defs → Ty → Text → Do Val
+type_has D (named n ps) x = cond (is x "instance") (cond (eqb n K.GenericMemory′) (not_yet "the instance of a Memory type") (give (bool (elim (instance_of D (named n ps)) [ some v ↦ true | none ↦ false ])))) (give (bool true))
+type_has D (vararg t) x = give (bool (is x "T"))
+type_has D t x = give (bool true)
+
+abbrev pub isdefined_row : Val → Val → List Val → Do Val
+isdefined_row v f how = do
+  o ← elim how [ [] ↦ give none | w ∷ _ ↦ do n ← order_of "isdefined" reading w; give (some n) ]
+  D ← definitions
+  cond (not (is_index f)) (type_error "isdefined" "" K.Symbol f) (elim (index D (typeof v) f) [
+      none ↦ elim o [ some n ↦ refused (bytes "isdefined: atomic ordering cannot be specified for nonexistent field") | none ↦ give (bool false) ]
+    | some i ↦ do
+        elim o [ some n ↦ fitting "isdefined" "field" "accessed" (is_atomic_field D (typeof v) i) n | none ↦ give tt ]
+        elim v [
+            struct t vs ↦ give (filled (nth (unpack vs) i))
+          | ref t r ↦ cond (is_memory t) (give (bool true)) (cond (alike K.Method t) (not_yet "which fields of a Method are set") (do c ← cell r i; give (filled c)))
+          | typ t ↦ type_has D t (name_at D (kind_of t) i)
+          | def t n ↦ give (bool (not (is (name_at D t i) "partial" || is (name_at D t i) "Typeofwrapper")))
+          | _ ↦ give (bool true)
+          ]
+    ])
+
+abbrev pub nfields_row : Val → Do Val
+nfields_row v = do
+  D ← definitions
+  give (int (len (field_types D (typeof v))))
+
+-- ---- new: a value, or an object if its type is mutable
+
+-- every value of its field's type, or a TypeError
+abbrev pub all_fit : Judge → Defs → List Ty → List Val → Do Bool
+all_fit J D ts [] = give true
+all_fit J D [] (v ∷ vs) = give false
+all_fit J D (t ∷ ts) (v ∷ vs) = do
+  ok ← settle (J.sub D (isa_type v) t)
+  cond ok (all_fit J D ts vs) (type_error "new" "" t v)
+
+-- The fields left out: nothing where that can be seen, and zero bytes where the field is plain.
+abbrev pub completed : Defs → List Ty → List Val → List Cell
+completed D [] vs = []
+completed D (t ∷ ts) (v ∷ vs) = some v ∷ completed D ts vs
+completed D (t ∷ ts) [] = fresh D t ∷ completed D ts []
+
+abbrev pub new_row : Judge → Val → List Val → Do Val
+new_row J (typ t) vs = do
+  D ← definitions
+  ok ← all_fit J D (field_types D t) vs
+  cond ok
+    (cond (is_mutable D t)
+      (do
+        r ← new t (elim (fields_placed D t) [ some p ↦ p.1 | none ↦ 0 ]) (completed D (field_types D t) vs)
+        give (ref t r))
+      (give (struct t (pack_cells (completed D (field_types D t) vs)))))
+    (complain K.ArgumentError (bytes "new: too many arguments (expected fewer)"))
+new_row J v vs = type_error "new" "" K.DataType v
+
+abbrev pub splatnew_row : Judge → Val → Val → Do Val
+splatnew_row J t (struct u vs) = new_row J t (given vs)
+splatnew_row J t v = type_error "new" "" (named K.Tuple′ empty) v

@@ -1,0 +1,447 @@
+-- Which of two signatures is the more specific, when they overlap and neither is inside the other? rc1 has a rule with no meaning of its own:
+-- a list of cases, which this follows one by one (`type_morespecific_` in its subtype.c). Three answers, as in Choice.antt.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.State use Defs, Ref, Ty, Val, Vals, Var, bits, bottom, every, named, only, typ, type, union, var, vararg, varargs
+from julia.Lists use len, upto
+from julia.Maps use same_ref
+from julia.Types use alike, any_free, given, lower, open_ty, pack, put_ty, same_ty, same_val, super_of, under_one, upper, var_ref
+from julia.Rows use Verdict, fails, holds, unsure
+from julia.TypeRows use TYPE
+from julia.Layout use concrete
+
+-- ---- Answers
+
+abbrev pub decide : Verdict → Verdict → Verdict → Verdict  -- if, then, else
+decide holds a b = a
+decide fails a b = b
+decide (unsure why) a b = unsure why
+
+abbrev pub says : Bool → Verdict
+says b = cond b holds fails
+
+abbrev pub either : Verdict → Verdict → Verdict
+either a b = decide a holds b
+abbrev pub both : Verdict → Verdict → Verdict
+both a b = decide a b fails
+abbrev pub opposite : Verdict → Verdict
+opposite a = decide a fails holds
+
+-- ---- Variables. Those around a type, the innermost first, each with how often it occurs
+
+abbrev pub Around : Type 0
+Around = List (Var × ℕ)
+
+abbrev pub is_var : Val → Bool
+is_var (typ (var v)) = true
+is_var x = false
+abbrev pub is_type : Val → Bool
+is_type (typ (var v)) = false
+is_type (typ t) = true
+is_type x = false
+abbrev pub is_free : Val → Bool
+is_free (typ t) = open_ty [] t
+is_free x = false
+
+abbrev pub most : ℕ → ℕ → ℕ
+most a b = cond (leb a b) b a
+
+abbrev mutual
+  pub occurs : Ref → Ty → ℕ
+  occurs r (named n ps) = occurs_in r ps
+  occurs r (union a b) = most (occurs r a) (occurs r b)
+  occurs r (every v t) = cond (same_ref r (var_ref v)) 0 (occurs r t)
+  occurs r (var v) = cond (same_ref r (var_ref v)) 1 0
+  occurs r (vararg t) = occurs r t
+  occurs r (varargs t n) = occurs r t + occurs_val r n
+  occurs r (type x) = occurs_val r x
+  occurs r (only x) = occurs_val r x
+  occurs r bottom = 0
+
+  pub occurs_val : Ref → Val → ℕ
+  occurs_val r (typ t) = occurs r t
+  occurs_val r x = 0
+
+  pub occurs_in : Ref → Vals → ℕ
+  occurs_in r (Vals.more x xs) = occurs_val r x + occurs_in r xs
+  occurs_in r (Vals.gap xs) = occurs_in r xs
+  occurs_in r Vals.empty = 0
+
+abbrev pub times : Around → Var → ℕ
+times [] v = 0
+times ((w, n) ∷ e) v = cond (same_ref (var_ref v) (var_ref w)) n (times e v)
+
+abbrev pub closed : Around → Ty → Ty
+closed [] t = t
+closed ((v, n) ∷ e) t = closed e (under_one v t)
+
+-- ---- Tuples
+
+pub data Length : Type 0 where
+  fixed : Length
+  bound : Var → Length  -- `Vararg{T, N}`
+  any : Length  -- `Vararg{T}`
+
+abbrev pub length_of : List Val → Length
+length_of [] = fixed
+length_of (typ (vararg t) ∷ []) = any
+length_of (typ (varargs t (typ (var v))) ∷ []) = bound v
+length_of (x ∷ xs) = length_of xs
+
+abbrev pub open_ended : Length → Bool
+open_ended fixed = false
+open_ended (bound v) = true
+open_ended any = true
+
+-- the `i`th member, if there can be one
+abbrev pub member : List Val → ℕ → Option Val
+member [] i = none
+member (typ (vararg t) ∷ []) i = some (typ t)
+member (typ (varargs t (bits u n)) ∷ []) i = cond (ltb i n) (some (typ t)) none  -- `Vararg{T, 2}`
+member (typ (varargs t n) ∷ []) i = some (typ t)
+member (x ∷ xs) zero = some x
+member (x ∷ xs) (suc i) = member xs i
+
+-- `Type{Union{}}`, or what can only be that
+abbrev pub is_bottoms : ℕ → Val → Bool
+is_bottoms zero x = false
+is_bottoms (suc n) (typ (every v t)) = is_bottoms n (typ t)
+is_bottoms (suc n) (typ (var v)) = is_bottoms n (typ (upper v))
+is_bottoms (suc n) (typ (union a b)) = is_bottoms n (typ a) && is_bottoms n (typ b)
+is_bottoms (suc n) (typ (type (typ bottom))) = true
+is_bottoms (suc n) (typ (only (typ bottom))) = true
+is_bottoms (suc n) (typ t) = alike K.TypeofBottom t
+is_bottoms (suc n) x = false
+
+-- which of two tuples has one of those first
+abbrev pub first_bottoms : List Val → List Val → Option Bool
+first_bottoms [] [] = none
+first_bottoms (x ∷ xs) [] = cond (is_bottoms 1000 x) (some true) (first_bottoms xs [])
+first_bottoms [] (y ∷ ys) = cond (is_bottoms 1000 y) (some false) (first_bottoms [] ys)
+first_bottoms (x ∷ xs) (y ∷ ys) =
+  cond (is_bottoms 1000 x) (cond (is_bottoms 1000 y) (first_bottoms xs ys) (some true)) (cond (is_bottoms 1000 y) (some false) (first_bottoms xs ys))
+
+-- What the walk along two tuples has seen so far: a member of the first that was more specific; a variable in one that stands in several places
+pub record Seen : Type 0 where
+  pub better : Bool
+  pub a_diagonal : Bool
+  pub b_diagonal : Bool
+
+abbrev pub is_kind : Ty → Bool
+is_kind t = alike K.DataType t || alike K.UnionAll t || alike K.Union t || alike K.TypeofBottom t || alike K.TypeEq t || alike K.TypeEgal t
+
+abbrev pub is_any : Ty → Bool
+is_any t = alike K.Any t
+
+-- ---- The rule, given who answers questions about subtypes, and the rule itself for smaller types
+
+mod _ (D : Defs) (below : Ty → Ty → Verdict) where
+  abbrev pub inside : Around → Val → Val → Verdict
+  inside e (typ s) (typ t) = cond (is_any t || same_ty s t) holds (below (closed e s) (closed e t))
+  inside e x y = says (same_val x y)
+
+  abbrev pub equal : Around → Val → Val → Verdict
+  equal e (typ s) (typ t) = cond (same_ty s t) holds (both (below (closed e s) (closed e t)) (below (closed e t) (closed e s)))
+  equal e x y = says (same_val x y)
+
+  -- Have two types nothing in common? A quick look at their heads and parameters, which says no in doubt.
+  abbrev pub same_head : Ty → Ty → Bool
+  same_head (named n ps) (named m qs) = eqb n m
+  same_head (type x) (type y) = true
+  same_head (only x) (only y) = true
+  same_head s t = false
+
+  abbrev pub reaches : ℕ → Ty → Ty → Bool
+  reaches zero s t = true  -- in doubt
+  reaches (suc k) s t = same_head s t || (not (is_any s) && elim (super_of D s) [ some u ↦ reaches k u t | none ↦ false ])  -- `Any` is above itself
+
+  abbrev pub unwrapped : Ty → Ty
+  unwrapped (every v t) = unwrapped t
+  unwrapped t = t
+
+  abbrev pub params_apart : (Ty → Ty → Bool) → List Val → List Val → Bool
+  params_apart f (typ (vararg s) ∷ xs) ys = false
+  params_apart f (typ (varargs s n) ∷ xs) ys = false
+  params_apart f xs (typ (vararg t) ∷ ys) = false
+  params_apart f xs (typ (varargs t n) ∷ ys) = false
+  params_apart f (typ (var v) ∷ xs) (y ∷ ys) = params_apart f xs ys
+  params_apart f (x ∷ xs) (typ (var w) ∷ ys) = params_apart f xs ys
+  params_apart f (typ s ∷ xs) (typ t ∷ ys) = f s t || params_apart f xs ys
+  params_apart f (typ s ∷ xs) (y ∷ ys) = not (is_any s) || params_apart f xs ys
+  params_apart f (x ∷ xs) (typ t ∷ ys) = not (is_any t) || params_apart f xs ys
+  params_apart f (x ∷ xs) (y ∷ ys) = not (same_val x y) || params_apart f xs ys
+  params_apart f xs ys = false
+
+  abbrev pub apart_by : (Ty → Ty → Bool) → Ty → Ty → Bool
+  apart_by f (union a a') b = f a b && f a' b
+  apart_by f a (union b b') = f a b && f a b'
+  apart_by f (var v) b = false
+  apart_by f a (var w) = false
+  apart_by f bottom b = true
+  apart_by f a bottom = true
+  apart_by f (type x) (type y) = params_apart f (x ∷ []) (y ∷ [])
+  apart_by f (only x) (only y) = params_apart f (x ∷ []) (y ∷ [])
+  apart_by f (named n ps) (named m qs) = cond (eqb n m) (params_apart f (given ps) (given qs))
+    (not (reaches 40 (named n ps) (named m qs)) && not (reaches 40 (named m qs) (named n ps)))
+  apart_by f a b = not (reaches 40 a b) && not (reaches 40 b a)
+
+  abbrev pub apart : ℕ → Ty → Ty → Bool
+  apart zero a b = false
+  apart (suc k) a b = not (same_ty a b || is_any a || is_any b || alike K.TypeofBottom a)
+    && ((concrete D a && concrete D b) || apart_by (apart k) (unwrapped a) (unwrapped b))
+
+  -- the first in an invariant place? the variables around, and the two
+  abbrev Rule : Type 0
+  Rule = Bool → Around → Val → Val → Verdict
+
+  mod _ (more : Rule) where
+    abbrev pub more_or_diagonal : Seen → Bool
+    more_or_diagonal s = s.better || (s.a_diagonal && not s.b_diagonal)
+
+    abbrev pub stands_twice : Around → Val → Bool
+    stands_twice e (typ (var v)) = ltb 1 (times e v)
+    stands_twice e x = false
+
+    abbrev pub count_twice : Around → Length → Bool
+    count_twice e (bound v) = ltb 1 (times e v)
+    count_twice e l = false
+
+    -- member by member, from the `i`th on. `n` bounds how many
+    abbrev pub along : ℕ → Bool → Around → List Val → List Val → ℕ → Seen → Verdict
+    along zero inv e xs ys i s = fails
+    along (suc n) inv e xs ys i s =
+      let va = open_ended (length_of xs) in
+      let vb = open_ended (length_of ys) in
+      cond (va && vb && leb (len xs) i && leb (len ys) i) (ending va vb s) (elim (member xs i) [
+        none ↦ elim (member ys i) [ none ↦ ending va vb s | some y ↦ holds ]
+      | some x ↦ elim (member ys i) [
+          none ↦ cond (not va && not s.better) fails (ending va vb s)
+        | some y ↦ decide (more inv e y x) fails
+            (let s' : Seen = record { better = s.better; a_diagonal = s.a_diagonal || stands_twice e x; b_diagonal = s.b_diagonal || stands_twice e y } in
+             cond (va && vb && leb (len xs) (suc i) && leb (len ys) (suc i) && more_or_diagonal s') holds
+               (decide (more inv e x y)
+                 (along n inv e xs ys (suc i) (record s' { better = true }))
+                 (decide (inside e x y)
+                   (cond (eqb (suc i) (len xs) && eqb (len xs) (len ys) && not va && vb && is_var x && is_var y && not s'.a_diagonal && s'.b_diagonal)
+                     (decide (equal e x y) fails (along n inv e xs ys (suc i) s'))
+                     (along n inv e xs ys (suc i) s'))
+                   (says (s'.better && count_twice e (length_of xs))))))
+        ]
+      ])
+      where
+        ending : Bool → Bool → Seen → Verdict
+        ending va vb s =
+          cond (va && vb && ltb (len ys) (len xs) && (not s.b_diagonal || s.a_diagonal)) holds
+            (cond (va && not vb && not s.better) fails (says (s.better || (s.a_diagonal && not s.b_diagonal))))
+
+    -- `Vararg{T, N}` against a tuple of fixed length: with that length for N, if that changes an earlier member. None if it says nothing
+    abbrev pub with_length : List Val → Var → List Val → Option Ty
+    with_length xs v ys = cond (leb (size ys + 1) (len xs)) none
+      (let t : Ty = put_ty ((var_ref v, bits K.Int64 (size ys + 1 - len xs)) ∷ []) (named K.Tuple′ (pack xs)) in
+       cond (same_ty (named K.Tuple′ (pack (upto (len xs - 1) xs))) (named K.Tuple′ (pack (upto (len xs - 1) (elim t [ named n ps ↦ given ps | _ ↦ [] ])))))
+         none (some t))
+      where
+        -- how many members a value has, `Vararg{T, 2}` as two
+        size : List Val → ℕ
+        size [] = 0
+        size (typ (varargs t (bits u n)) ∷ []) = n
+        size (x ∷ xs) = suc (size xs)
+
+    abbrev pub tuples : Bool → Around → List Val → List Val → Verdict
+    tuples inv e xs ys = elim (first_bottoms xs ys) [
+        some b ↦ says b
+      | none ↦ elim (length_of xs) [
+          bound v ↦ cond (open_ended (length_of ys)) plain (elim (with_length xs v ys) [
+            some t ↦ decide (equal e (typ (named K.Tuple′ (pack ys))) (typ t)) plain (decide (more false e (typ t) (typ (named K.Tuple′ (pack ys)))) holds plain)
+          | none ↦ plain ])
+        | _ ↦ elim (length_of ys) [
+          bound w ↦ cond (open_ended (length_of xs)) plain (elim (with_length ys w xs) [
+            some t ↦ decide (equal e (typ (named K.Tuple′ (pack xs))) (typ t)) plain (decide (more false e (typ (named K.Tuple′ (pack xs))) (typ t)) plain fails)
+          | none ↦ plain ])
+        | _ ↦ plain
+        ] ] ]
+      where
+        plain : Verdict
+        plain = cond (eqb (len ys) 0) fails (cond (eqb (len xs) 0) holds
+          (along (len xs + len ys + 2) inv e xs ys 0 (record { better = false; a_diagonal = false; b_diagonal = false })))
+
+    -- ---- `Type{x}`, and kinds such as `DataType`
+
+    abbrev pub inner : Val → Val
+    inner (typ (type x)) = x
+    inner (typ (only x)) = x
+    inner x = x
+
+    -- a variable that can be anything
+    abbrev pub unbounded : Around → Val → Verdict
+    unbounded e (typ (var v)) = inside e (typ K.Any) (typ (upper v))
+    unbounded e x = fails
+
+    -- Of two equal-looking places, one is more specific than the other only if that isn't due to a variable against something fixed.
+    abbrev pub more_param : Around → Val → Val → Verdict
+    more_param e x y = cond (is_var x || not (is_free x) || is_free y) (more true e x y) fails
+
+    abbrev pub same_kind : Around → Val → Val → Verdict
+    same_kind e x y =
+      decide (says (is_free x || is_free y)) (next) (decide (equal [] x y) (next) fails)
+      where
+        next : Verdict
+        next = decide (more_param e x y) holds (decide (more_param e y x) fails (decide (equal e x y) (says (not (is_free x) && is_free y)) fails))
+
+    -- ---- Two instances of one declaration: a count of which side is more specific in more places
+
+    pub record Score : Type 0 where
+      pub a : ℕ
+      pub b : ℕ
+      pub a_fixed : Bool  -- it has a number or the like where the other has a variable
+      pub b_fixed : Bool
+      pub a_repeats : Bool  -- it has a variable in two places
+      pub b_repeats : Bool
+
+    abbrev pub is_other : Val → Bool  -- neither a type nor a variable
+    is_other x = not (is_type x) && not (is_var x)
+
+    abbrev pub again : Val → List Val → Bool
+    again (typ (var v)) [] = false
+    again (typ (var v)) (typ t ∷ xs) = any_free (same_ref (var_ref v)) [] t || again (typ (var v)) xs
+    again (typ (var v)) (x ∷ xs) = again (typ (var v)) xs
+    again x xs = false
+
+    abbrev pub judged : Score → Verdict
+    judged s =
+      cond (s.a_fixed && not s.b_fixed) holds
+        (cond ((s.b_fixed && not s.a_fixed) || ltb s.a s.b || (s.b_repeats && not s.a_repeats)) fails
+          (says (ltb s.b s.a || (s.a_repeats && not s.b_repeats))))
+
+    -- which side has the better parameter here, and what is so for the rest then
+    abbrev pub scoring : Around → Val → Val → (Bool → Bool → Verdict) → Verdict
+    scoring e x y rest = decide (more_param e x y) (rest true false)
+      (decide (more_param e y x) (rest false true)
+        (decide (equal e x y)
+          (cond (not (is_free x) && is_free y) (rest true false) (cond (is_free x && not (is_free y)) (rest false true) (rest false false)))
+          (rest false false)))
+
+    abbrev pub one_if : Bool → ℕ → ℕ
+    one_if b n = cond b (suc n) n
+
+    abbrev pub scored : Around → List Val → List Val → Score → Verdict
+    scored e (x ∷ xs) (y ∷ ys) s =
+      let a_fixed : Bool = s.a_fixed || (is_var y && is_other x) in
+      let b_fixed : Bool = s.b_fixed || (is_var x && is_other y) in
+      let rest : Bool → Bool → Verdict = λ a b. scored e xs ys (record {
+        a = one_if a s.a; b = one_if b s.b; a_fixed = a_fixed; b_fixed = b_fixed;
+        a_repeats = s.a_repeats || again x xs; b_repeats = s.b_repeats || again y ys;
+      }) in
+      cond (is_free x || is_free y) (scoring e x y rest) (decide (equal [] x y) (scoring e x y rest) fails)
+    scored e xs ys s = judged s
+
+    abbrev pub START : Score
+    START = record { a = 0; b = 0; a_fixed = false; b_fixed = false; a_repeats = false; b_repeats = false }
+
+    -- ---- The cases. The number bounds how many supertypes are tried
+
+    abbrev pub upwards : ℕ → Around → ℕ → Vals → ℕ → Vals → Bool → Verdict
+    upwards zero e n ps m qs higher = unsure (bytes "a type with so many supertypes")
+    upwards (suc k) e n ps m qs higher = cond (eqb n m) (cond higher holds (scored e (given ps) (given qs) START))
+      (elim (super_of D (named n ps)) [ some t ↦ elim t [ named n' ps' ↦ cond (is_any (named n' ps')) fails (upwards k e n' ps' m qs true) | _ ↦ fails ] | none ↦ fails ])
+
+    -- Is `a` more specific than `b`, for `a` and `b` that aren't the same?
+    abbrev pub by_case : Bool → Around → Val → Val → Verdict
+    -- anything against `Any`
+    by_case inv e (typ s) (typ t) =
+      cond (is_tuple s && is_tuple t) (tuples inv e (members_of s) (members_of t))
+      (cond (not inv && is_any s) fails
+      (cond (not inv && is_any t && not (is_var (typ s))) holds
+      (forms inv e s t)))
+      where
+        is_tuple : Ty → Bool
+        is_tuple (named n ps) = eqb n K.Tuple′
+        is_tuple t = false
+        members_of : Ty → List Val
+        members_of (named n ps) = given ps
+        members_of t = []
+        -- under one more variable
+        inside_a : Var → Ty → Ty → Verdict
+        inside_a v s t = more inv ((v, occurs (var_ref v) s) ∷ e) (typ s) (typ t)
+        inside_b : Var → Ty → Ty → Verdict
+        inside_b v s t = more inv ((v, occurs (var_ref v) t) ∷ e) (typ s) (typ t)
+        -- a union on the left: some member of it is more specific, and no member of the right side is more specific than it
+        left_union : Ty → Ty → Ty → Verdict
+        left_union s s' (every v t) = inside_b v (union s s') t
+        left_union s s' t = decide (inside e (typ t) (typ (union s s'))) fails
+          (decide (either (more inv e (typ s) (typ t)) (more inv e (typ s') (typ t)))
+            (elim t [ union t1 t2 ↦ opposite (either (more inv e (typ t1) (typ (union s s'))) (more inv e (typ t2) (typ (union s s')))) | _ ↦ holds ]) fails)
+        right_union : Ty → Ty → Ty → Verdict
+        right_union (every v s) t t' = inside_a v s (union t t')
+        right_union s t t' = decide (either (more inv e (typ s) (typ t)) (more inv e (typ s) (typ t'))) (opposite (more inv e (typ (union t t')) (typ s))) fails
+        -- `Type{x}` on the left, in no invariant place
+        type_left : Ty → Ty → Verdict → Verdict
+        type_left s t next = cond inv next (cond (alike K.TypeofBottom t) fails (elim (inner (typ s)) [
+            typ x ↦ elim x [
+              var v ↦ cond (is_kind t) (decide (inside e (typ K.Any) (typ (upper v))) next holds) next
+            | bottom ↦ decide (inside e (typ t) (typ TYPE)) holds next
+            | _ ↦ cond (is_kind t) holds next
+            ]
+          | _ ↦ cond (is_kind t) holds next
+          ]))
+        -- a variable
+        two_vars : Var → Var → Verdict
+        two_vars v w = either
+          (both (more false e (typ (upper v)) (typ (upper w))) (opposite (more false e (typ (lower v)) (typ (lower w)))))
+          (both (more false e (typ (lower w)) (typ (lower v))) (opposite (more false e (typ (upper w)) (typ (upper v)))))
+        var_left : Var → Ty → Verdict
+        var_left v t =
+          let bounded : Verdict = more false e (typ (upper v)) (typ t) in
+          cond inv
+            (cond (same_ty (upper v) bottom) holds (cond (open_ty [] t) (decide (equal e (typ (upper v)) (typ t)) (says (leb 2 (times e v))) bounded) fails))
+            (cond (is_any t && is_any (upper v) && leb 2 (times e v)) holds bounded)
+        var_right : Ty → Var → Verdict
+        var_right s w = cond inv
+          (cond (same_ty (upper w) bottom) fails
+            (cond (open_ty [] s)
+              (decide (more false e (typ s) (typ (upper w))) holds (decide (equal e (typ s) (typ (upper w))) (says (ltb (times e w) 2)) fails))
+              (cond (apart 60 s (upper w)) fails (decide (more false e (typ (upper w)) (typ s)) fails holds))))
+          (more false e (typ s) (typ (upper w)))
+        two_named : ℕ → Vals → ℕ → Vals → Verdict
+        two_named n ps m qs = cond (alike K.TypeofBottom (named n ps) && is_kind (named m qs)) holds (upwards 40 e n ps m qs false)
+        rest : Ty → Ty → Verdict
+        rest (named n ps) (named m qs) = two_named n ps m qs
+        rest (named n ps) (type y) = cond (not inv && is_kind (named n ps)) (unbounded e y) fails
+        rest (var v) (var w) = two_vars v w
+        rest (var v) t = var_left v t
+        rest s (var w) = var_right s w
+        rest (every v s) t = inside_a v s t
+        rest s (every w t) = inside_b w s t
+        rest s t = fails
+        forms : Bool → Around → Ty → Ty → Verdict
+        forms i e' (union s s') t = left_union s s' t
+        forms i e' (type x) t = type_left (type x) t (after_type (type x) t)
+          where
+            after_type : Ty → Ty → Verdict
+            after_type s (union t t') = right_union s t t'
+            after_type s (type y) = same_kind e (inner (typ s)) y
+            after_type s (only y) = same_kind e (inner (typ s)) y
+            after_type s t = rest s t
+        forms i e' (only x) t = type_left (only x) t (after_type (only x) t)
+          where
+            after_type : Ty → Ty → Verdict
+            after_type s (union t t') = right_union s t t'
+            after_type s (type y) = same_kind e (inner (typ s)) y
+            after_type s (only y) = same_kind e (inner (typ s)) y
+            after_type s t = rest s t
+        forms i e' s (union t t') = right_union s t t'
+        forms i e' s t = rest s t
+    -- a number or the like against a variable is more specific, and against anything else it isn't
+    by_case inv e x (typ (var w)) = cond (is_var x) fails holds
+    by_case inv e x y = fails
+
+  -- ---- And tied together, with a bound on how deep it goes
+
+  abbrev pub more_specific : ℕ → Rule
+  more_specific zero inv e x y = unsure (bytes "which of two deeply nested types is the more specific")
+  more_specific (suc n) inv e x y = cond (same_val x y) fails (by_case (more_specific n) inv e x y)

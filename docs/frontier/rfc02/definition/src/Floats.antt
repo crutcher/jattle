@@ -1,0 +1,200 @@
+-- Floating point. What IEEE 754 says is Rattle's own library, `RattleIeee`: exact numbers, rounded once. Here: which operation is which, and
+-- the 16-bit format, which that library lacks. A value is its bits, read as a number.
+from Prim.Native.Nat use ℕ, compare, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, beq, cond, false, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+use julia.Known as K
+from julia.Names use
+    Intrinsic, abs_float, add_float, add_float_fast, ceil_llvm, copysign_float, div_float, div_float_fast, eq_float, eq_float_fast, floor_llvm,
+    fma_float, fpext, fpiseq, fptosi, fptoui, fptrunc, le_float, le_float_fast, lt_float, lt_float_fast, max_float, max_float_fast, min_float, min_float_fast, mul_float,
+    mul_float_fast, muladd_float, ne_float, ne_float_fast, neg_float, neg_float_fast, rint_llvm, sitofp, sqrt_llvm, sqrt_llvm_fast, sub_float,
+    sub_float_fast, trunc_llvm, uitofp
+from julia.State use Ty
+from julia.Types use alike
+from julia.Bits use negative
+from RattleIeee.Float use Float, binary32, binary64, down, fin, inf, is_nan, is_sign_negative, nan, up
+from RattleIeee.Round use nearest, odd, round, size
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Compare use eq, le, lt
+use RattleIeee.Arithmetic as A
+use RattleIeee.Convert as C
+
+pub data Size : Type 0 where
+  half single double : Size
+
+abbrev pub width : Size → ℕ
+width half = 16
+width single = 32
+width double = 64
+
+abbrev pub size_of : Ty → Option Size
+size_of t = cond (alike K.Float64 t) (some double) (cond (alike K.Float32 t) (some single) (cond (alike K.Float16 t) (some half) none))
+
+-- ---- 16 bits: 11 digits, and 2^-24 is the smallest value
+
+abbrev pub half_of : Bool → ℕ → ℕ → Float
+half_of s zero t = odd 11 s t 0 24
+half_of s (suc x) t = cond (eqb x 30) (cond (eqb t 0) (inf s) (nan s (leb 512 t) (t % 512))) (odd 11 s (1024 + t) x 24)
+
+-- `n` smallest values, to 11 digits
+abbrev pub half_units : ℕ → ℕ
+half_units n = cond (leb (2 ^ 40) n) 31744 (let k = size n - 11 in k * 1024 + n / 2 ^ k)
+
+-- num / den, to the nearest
+abbrev pub half_near : ℕ → ℕ → ℕ
+half_near num den =
+  let n = num * 2 ^ 24 in
+  let u = den * 2 ^ (size (n / den) - 11) in
+  half_units (nearest (n / u) (compare (n % u * 2) u) * 2 ^ (size (n / den) - 11))
+
+abbrev pub half_bits : Float → ℕ
+half_bits (nan s q p) = cond s 32768 0 + (31744 + (cond q 512 0 + p))
+half_bits (inf s) = cond s 32768 0 + 31744
+half_bits (fin s m e) = cond s 32768 0 + half_near (m * up e) (down e)
+
+-- ---- Values from bits and back
+
+abbrev pub float : Size → ℕ → Float
+float half b = half_of (leb 32768 b) (b % 32768 / 1024) (b % 1024)
+float single b = of_bits binary32 b
+float double b = of_bits binary64 b
+
+abbrev pub back : Size → Float → ℕ
+back half x = half_bits x
+back single x = to_bits binary32 x
+back double x = to_bits binary64 x
+
+-- An operation at each size. In 16 bits it's done in 32 and rounded again, which for these four and the square root is the same as rounding once.
+abbrev pub binary : (RattleIeee.Float.Format → Float → Float → Float) → Size → ℕ → ℕ → ℕ
+binary f half a b = half_bits (f binary32 (float half a) (float half b))
+binary f single a b = to_bits binary32 (f binary32 (float single a) (float single b))
+binary f double a b = to_bits binary64 (f binary64 (float double a) (float double b))
+
+abbrev pub unary : (RattleIeee.Float.Format → Float → Float) → Size → ℕ → ℕ
+unary f half a = half_bits (f binary32 (float half a))
+unary f single a = to_bits binary32 (f binary32 (float single a))
+unary f double a = to_bits binary64 (f binary64 (float double a))
+
+-- ---- The rows
+
+-- `(x::T) -> T`
+abbrev pub one_float : Intrinsic → Option (Size → ℕ → ℕ)
+one_float neg_float = some (λ z a. (a + 2 ^ (width z - 1)) % 2 ^ width z)
+one_float neg_float_fast = some (λ z a. (a + 2 ^ (width z - 1)) % 2 ^ width z)
+one_float abs_float = some (λ z a. a % 2 ^ (width z - 1))
+one_float ceil_llvm = some (unary (A.to_whole A.toward_positive))
+one_float floor_llvm = some (unary (A.to_whole A.toward_negative))
+one_float trunc_llvm = some (unary (A.to_whole A.toward_zero))
+one_float rint_llvm = some (unary (A.to_whole A.ties_even))
+one_float sqrt_llvm = some (unary A.sqrt)
+one_float sqrt_llvm_fast = some (unary A.sqrt)
+one_float _ = none
+
+-- the smaller of two: a NaN if one is, and -0.0 is below 0.0
+abbrev pub before : Float → Float → Bool
+before x y = lt x y || eq x y && is_sign_negative x
+
+abbrev pub pick : (Float → Float → Bool) → Size → ℕ → ℕ → ℕ
+pick first z a b =
+  let x = float z a in
+  let y = float z b in
+  cond (is_nan x || is_nan y) (back z RattleIeee.Float.canonical_nan) (cond (first x y) a b)
+
+-- `(x::T, y::T) -> T`. The `_fast` ones may be anything close, in Julia. Here they are the same.
+abbrev pub two_floats : Intrinsic → Option (Size → ℕ → ℕ → ℕ)
+two_floats add_float = some (binary A.add)
+two_floats sub_float = some (binary A.sub)
+two_floats mul_float = some (binary A.mul)
+two_floats div_float = some (binary A.div)
+two_floats add_float_fast = some (binary A.add)
+two_floats sub_float_fast = some (binary A.sub)
+two_floats mul_float_fast = some (binary A.mul)
+two_floats div_float_fast = some (binary A.div)
+two_floats min_float = some (pick before)
+two_floats min_float_fast = some (pick before)
+two_floats max_float = some (pick (λ x y. before y x))
+two_floats max_float_fast = some (pick (λ x y. before y x))
+two_floats copysign_float = some (λ z a b. a % 2 ^ (width z - 1) + b / 2 ^ (width z - 1) * 2 ^ (width z - 1))
+two_floats _ = none
+
+-- `(x::T, y::T) -> Bool`. `fpiseq` is `===`, but all NaNs are one.
+abbrev pub same_float : Size → ℕ → ℕ → Bool
+same_float z a b = eqb a b || is_nan (float z a) && is_nan (float z b)
+
+abbrev pub test_floats : Intrinsic → Option (Size → ℕ → ℕ → Bool)
+test_floats eq_float = some (λ z a b. eq (float z a) (float z b))
+test_floats eq_float_fast = some (λ z a b. eq (float z a) (float z b))
+test_floats ne_float = some (λ z a b. not (eq (float z a) (float z b)))
+test_floats ne_float_fast = some (λ z a b. not (eq (float z a) (float z b)))
+test_floats lt_float = some (λ z a b. lt (float z a) (float z b))
+test_floats lt_float_fast = some (λ z a b. lt (float z a) (float z b))
+test_floats le_float = some (λ z a b. le (float z a) (float z b))
+test_floats le_float_fast = some (λ z a b. le (float z a) (float z b))
+test_floats fpiseq = some same_float
+test_floats _ = none
+
+-- ±a / d ± b / d, to the nearest of 16 bits
+abbrev pub half_sum : Bool → ℕ → Bool → ℕ → ℕ → ℕ
+half_sum s a t b d =
+  cond (beq s t) (half_signed s (a + b) d)
+    (cond (eqb a b) 0 (cond (leb b a) (half_signed s (a - b) d) (half_signed t (b - a) d)))
+  where
+    half_signed : Bool → ℕ → ℕ → ℕ
+    half_signed s n d = cond s 32768 0 + half_near n d
+
+abbrev pub half_fused : Float → Float → Float → ℕ
+half_fused (fin s m e) (fin t n d) (fin u k g) =
+  half_sum (A.unlike s t) (m * up e * (n * up d) * down g) u (k * up g * (down e * down d)) (down e * down d * down g)
+half_fused x y z = half_bits (A.mul_add binary64 x y z)
+
+-- x * y + z, rounded once. Julia lets `muladd` round once or twice, as is faster: rc1's compiler rounds once where the processor can, and its
+-- interpreter twice. Here it's once.
+abbrev pub fused : Size → ℕ → ℕ → ℕ → ℕ
+fused half a b c = half_fused (float half a) (float half b) (float half c)
+fused single a b c = to_bits binary32 (A.mul_add binary32 (float single a) (float single b) (float single c))
+fused double a b c = to_bits binary64 (A.mul_add binary64 (float double a) (float double b) (float double c))
+
+abbrev pub three_floats : Intrinsic → Option (Size → ℕ → ℕ → ℕ → ℕ)
+three_floats fma_float = some fused
+three_floats muladd_float = some fused
+three_floats _ = none
+
+-- ---- Conversions
+
+abbrev pub resized : Size → Size → ℕ → ℕ
+resized from_ half a = half_bits (C.rounded binary64 (float from_ a))
+resized from_ single a = to_bits binary32 (C.rounded binary32 (float from_ a))
+resized from_ double a = to_bits binary64 (C.rounded binary64 (float from_ a))
+
+-- num / 1, with a sign
+abbrev pub of_number : Size → Bool → ℕ → ℕ
+of_number half s n = cond s 32768 0 + half_near n 1
+of_number single s n = to_bits binary32 (round binary32 s n 1)
+of_number double s n = to_bits binary64 (round binary64 s n 1)
+
+abbrev pub of_signed : ℕ → Size → ℕ → ℕ
+of_signed w z a = cond (negative w a) (of_number z (cond (eqb a 0) false (negative w a)) (2 ^ w - a)) (of_number z false a)
+
+-- how far a float is from zero, without its fraction; 0 if it isn't finite
+abbrev pub whole : Float → ℕ
+whole (fin s m e) = m * up e / down e
+whole x = 0
+
+-- To an integer of `w` bits, towards zero. If the number doesn't fit, Julia allows any value. Here it's what Julia's own C function gives, the
+-- lowest bits of the number, and 0 for a NaN or an infinity; compiled code gives what the processor does.
+abbrev pub unsigned_of : Size → ℕ → ℕ → ℕ
+unsigned_of z w a = whole (float z a) % 2 ^ w
+
+abbrev pub signed_of : Size → ℕ → ℕ → ℕ
+signed_of z w a = cond (is_sign_negative (float z a)) ((2 ^ w - unsigned_of z w a) % 2 ^ w) (unsigned_of z w a)
+
+-- `(T, x::S) -> T`, between floats and integers. An integer's width stands for its type.
+abbrev pub convert_floats : Intrinsic → Option Size → Option Size → ℕ → ℕ → ℕ → Option ℕ
+convert_floats fptrunc (some y) (some z) v w a = some (resized z y a)
+convert_floats fpext (some y) (some z) v w a = some (resized z y a)
+convert_floats sitofp (some y) _ v w a = some (of_signed w y a)
+convert_floats uitofp (some y) _ v w a = some (of_number y false a)
+convert_floats fptosi _ (some z) v w a = some (signed_of z v a)
+convert_floats fptoui _ (some z) v w a = some (unsigned_of z v a)
+convert_floats _ y z v w a = none

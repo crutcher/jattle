@@ -1,0 +1,317 @@
+-- What names mean. A module says it itself, in the last of its events about that name, or it takes what the modules that it `using`s
+-- export. World `w` is the first `w` events, so what a name means in a world never changes, but for one kindness of rc1's (`later`).
+from Prim.Native.Nat use ℕ, suc, zero
+from Prim.Native.String use String
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.State use
+    Defs, ELSEWHERE, Event, Meaning, NOWHERE, Ref, Text, Ty, Val, bits, constant, declared, def, empty, exports, gap, gave_up, imported, means, more,
+    struct, sym, typ, unsupported, uses, variable
+from julia.Lists use from, join, nth, or_else, same, upto
+from julia.Maps use same_ref
+from julia.Verbs use Do, cell, defines, definitions, give, new, stop, throw, write, ◌>>=◌, ◌>>◌
+from julia.Types use alike, isa_type, pack, same_ty, same_val
+from julia.Rows use Judge, bool, complain, int, settle, type_error, unit
+from julia.Memory use egal
+from julia.Orders use one_order, reading, refused, writing
+
+pub data Found : Type 0 where
+  it_is : Meaning → Found
+  nothing_known : Found
+  clashing : Found  -- two modules export two things by this name
+  not_here : Found  -- nothing in this image, which hasn't all names of that module
+  too_deep : Found
+
+-- ---- In one world
+
+abbrev pub a_meaning : Meaning → Option Meaning
+a_meaning (imported k y b) = cond (eqb k NOWHERE) none (some (imported k y b))
+a_meaning a = some a
+
+abbrev pub own : ℕ → Text → List Event → Option Meaning
+own m x [] = none
+own m x (means n y a ∷ es) = elim (own m x es) [ some b ↦ some b | none ↦ cond (eqb m n && same x y) (a_meaning a) none ]
+own m x (_ ∷ es) = own m x es
+
+-- Does the image say that this name means nothing?
+abbrev pub is_nowhere : ℕ → Text → List Event → Bool
+is_nowhere m x [] = false
+is_nowhere m x (means n y (imported k z b) ∷ es) = cond (eqb k NOWHERE && eqb m n && same x y) true (is_nowhere m x es)
+is_nowhere m x (_ ∷ es) = is_nowhere m x es
+
+abbrev pub exported : ℕ → Text → List Event → Bool
+exported m x [] = false
+exported m x (exports n y ∷ es) = cond (eqb m n && same x y) true (exported m x es)
+exported m x (_ ∷ es) = exported m x es
+
+abbrev pub used_by : ℕ → List Event → List ℕ
+used_by m [] = []
+used_by m (uses n k ∷ es) = cond (eqb m n) (k ∷ used_by m es) (used_by m es)
+used_by m (_ ∷ es) = used_by m es
+
+abbrev pub same_meaning : Meaning → Meaning → Bool
+same_meaning (constant (some v)) (constant (some w)) = same_val v w
+same_meaning (variable r t) (variable s u) = same_ref r s
+same_meaning (declared r) (declared s) = same_ref r s
+same_meaning a b = false
+
+abbrev pub agreed : Found → Found → Found
+agreed nothing_known b = b
+agreed a nothing_known = a
+agreed not_here b = b
+agreed a not_here = a
+agreed (it_is a) (it_is b) = cond (same_meaning a b) (it_is a) clashing
+agreed too_deep b = too_deep
+agreed a too_deep = too_deep
+agreed a b = clashing
+
+-- what the modules `ks` export by this name
+abbrev pub from_used : (ℕ → Found) → List Event → Text → List ℕ → Found
+from_used f es x [] = nothing_known
+from_used f es x (k ∷ ks) = agreed (cond (eqb k ELSEWHERE) not_here (cond (exported k x es) (f k) nothing_known)) (from_used f es x ks)
+
+-- Nobody seems to have the name. If a module that `m` uses isn't here whole, it may have it, unless the image says otherwise.
+abbrev pub is_partial : List Event → ℕ → Bool
+is_partial es k = any_is ELSEWHERE (used_by k es)
+  where
+    any_is : ℕ → List ℕ → Bool
+    any_is n [] = false
+    any_is n (k ∷ ks) = eqb n k || any_is n ks
+
+abbrev pub any_partial : List Event → List ℕ → Bool
+any_partial es [] = false
+any_partial es (k ∷ ks) = is_partial es k || any_partial es ks
+
+abbrev pub if_unknown : List Event → ℕ → Text → Found → Found
+if_unknown es m x nothing_known = cond (any_partial es (used_by m es) && not (is_nowhere m x es)) not_here nothing_known
+if_unknown es m x not_here = cond (is_nowhere m x es) nothing_known not_here
+if_unknown es m x f = f
+
+-- The number bounds how many modules a name is passed on through.
+abbrev pub resolve : ℕ → List Event → ℕ → Text → Found
+resolve zero es m x = too_deep
+resolve (suc n) es m x = elim (own m x es) [
+    some a ↦ elim a [ imported k y b ↦ resolve n es k y | constant c ↦ it_is (constant c) | variable r t ↦ it_is (variable r t) | declared r ↦ it_is (declared r) ]
+  | none ↦ if_unknown es m x (from_used (λ k. resolve n es k x) es x (used_by m es))
+  ]
+
+abbrev pub PASSED_ON : ℕ
+PASSED_ON = 20
+
+-- ---- Reading
+
+abbrev pub undefined_name : {A : Type 0} → ℕ → Text → Val → Do A
+undefined_name w x scope = throw (struct K.UndefVarError (pack (sym x ∷ int w ∷ scope ∷ [])))
+
+-- rc1's kindness, "deprecated and may be removed": a constant that nobody had declared yet can be read by code of an older world.
+abbrev pub later : ℕ → Text → List Event → Option Val
+later m x [] = none
+later m x (means n y a ∷ es) = cond (eqb m n && same x y)
+  (elim a [ constant c ↦ c | declared r ↦ later m x es | _ ↦ none ])
+  (later m x es)
+later m x (_ ∷ es) = later m x es
+
+abbrev pub read_late : Defs → ℕ → ℕ → Text → Do Val
+read_late D w m x = elim (later m x (from w D.events)) [ some v ↦ give v | none ↦ undefined_name w x (def K.Module m) ]
+
+abbrev pub meaning : ℕ → ℕ → Text → Do Found
+meaning w m x = do
+  D ← definitions
+  elim (resolve PASSED_ON (upto w D.events) m x) [
+      too_deep ↦ stop (gave_up (bytes "a name passed on through too many modules"))
+    | not_here ↦ stop (unsupported (join (bytes "a name that this image doesn't have: ") x))
+    | f ↦ give f
+    ]
+
+abbrev pub read_global : ℕ → ℕ → Text → Do Val
+read_global w m x = do
+  D ← definitions
+  f ← meaning w m x
+  elim f [
+      it_is a ↦ elim a [
+        constant (some v) ↦ give v
+      | variable r t ↦ do c ← cell r 0; elim c [ some (some v) ↦ give v | _ ↦ undefined_name w x (def K.Module m) ]
+      | declared r ↦ do c ← cell r 0; elim c [ some (some v) ↦ give v | _ ↦ read_late D w m x ]
+      | _ ↦ undefined_name w x (def K.Module m)
+      ]
+    | _ ↦ read_late D w m x
+    ]
+
+abbrev pub is_defined : ℕ → ℕ → Text → Do Bool
+is_defined w m x = do
+  f ← meaning w m x
+  elim f [
+      it_is a ↦ elim a [
+        constant (some v) ↦ give true
+      | variable r t ↦ do c ← cell r 0; elim c [ some (some v) ↦ give true | _ ↦ give false ]
+      | declared r ↦ do c ← cell r 0; elim c [ some (some v) ↦ give true | _ ↦ give false ]
+      | _ ↦ give false
+      ]
+    | _ ↦ do D ← definitions; give (elim (later m x (from w D.events)) [ some v ↦ true | none ↦ false ])
+    ]
+
+-- ---- Rows
+
+-- a module and a symbol, or a complaint
+abbrev pub named_in : String → Val → Val → {A : Type 0} → (ℕ → Text → Do A) → Do A
+named_in who (def t m) (sym x) go = cond (alike K.Module t) (go m x) (type_error who "" K.Module (def t m))
+named_in who (def t m) v go = type_error who "" K.Symbol v
+named_in who v x go = type_error who "" K.Module v
+
+-- A global is atomic: an order for it can't be `:not_atomic`.
+abbrev pub of_binding : String → String → ℕ → Do (Unit {0})
+of_binding who done n = cond (eqb n 0) (refused (join (bytes who) (join (bytes ": module binding cannot be ") (join (bytes done) (bytes " non-atomically"))))) (give tt)
+
+abbrev pub getglobal_row : ℕ → Val → Val → List Val → Do Val
+getglobal_row w m x how = do
+  o ← one_order "getglobal" reading 2 how
+  named_in "getglobal" m x (λ n y. of_binding "getglobal" "read" o >> read_global w n y)
+
+abbrev pub is_import : Option Meaning → Bool
+is_import (some (imported k y b)) = true
+is_import (some m) = false
+is_import none = true
+
+-- `imports`: does a name that another module gives count?
+abbrev pub isdefinedglobal_row : ℕ → Val → Val → List Val → Do Val
+isdefinedglobal_row w m x how = named_in "isdefined" m x (λ n y. do
+  imports ← elim how [ [] ↦ give true | i ∷ _ ↦ elim i [ bits t b ↦ cond (alike K.Bool t) (give (eqb b 1)) (type_error "isdefined" "" K.Bool (bits t b)) | _ ↦ type_error "isdefined" "" K.Bool x ] ]
+  o ← elim how [ [] ↦ give 1 | i ∷ os ↦ one_order "isdefined" reading 1 os ]
+  of_binding "isdefined" "accessed" o
+  D ← definitions
+  there ← is_defined w n y
+  give (bool (there && (imports || not (is_import (own n y (upto w D.events)))))))
+
+abbrev pub binding_type_row : ℕ → Val → Val → Do Val
+binding_type_row w m x = named_in "get_binding_type" m x (λ n y. do
+  f ← meaning w n y
+  give (typ (elim f [ it_is a ↦ elim a [ variable r t ↦ t | _ ↦ K.Any ] | _ ↦ K.Any ])))
+
+abbrev pub module_name : Defs → ℕ → Text
+module_name D m = elim (nth D.modules m) [ some p ↦ p.0 | none ↦ [] ]
+
+-- "Main.x"
+abbrev pub full_name : Defs → ℕ → Text → Text
+full_name D m x = join (module_name D m) (join (bytes ".") x)
+
+-- The module and the name that a name of `m` stands for in the end, if it means anything.
+abbrev pub source_in : (ℕ → Text → Option (ℕ × Text)) → List Event → Text → List ℕ → Option (ℕ × Text)
+source_in f es x [] = none
+source_in f es x (k ∷ ks) = elim (cond (exported k x es) (f k x) none) [ some r ↦ some r | none ↦ source_in f es x ks ]
+
+abbrev pub source : ℕ → List Event → ℕ → Text → Option (ℕ × Text)
+source zero es m x = none
+source (suc n) es m x = elim (own m x es) [
+    some a ↦ elim a [ imported k y b ↦ source n es k y | _ ↦ some (m, x) ]
+  | none ↦ source_in (source n es) es x (used_by m es)
+  ]
+
+-- The module that `m` has a name from, as rc1 says it: for a constant that `using` brings in, the module that is used, though it may have it from another.
+abbrev pub had_from : List Event → ℕ → Text → ℕ
+had_from es m x = elim (own m x es) [ some a ↦ elim a [ imported k y b ↦ k | _ ↦ m ] | none ↦ first (used_by m es) ]
+  where
+    first : List ℕ → ℕ
+    first [] = m
+    first (k ∷ ks) = cond (exported k x es) (elim (resolve PASSED_ON es k x) [
+        it_is a ↦ elim a [ constant c ↦ k | _ ↦ elim (source PASSED_ON es k x) [ some s ↦ s.0 | none ↦ k ] ]
+      | _ ↦ first ks
+      ]) (first ks)
+
+abbrev pub is_imported : {A : Type 0} → ℕ → Defs → ℕ → Text → Do A
+is_imported w D m x = let k = had_from (upto w D.events) m x in complain K.ErrorException (join (bytes "cannot assign a value to imported variable ")
+  (join (full_name D k x) (cond (eqb k m) [] (join (bytes " from module ") (module_name D m)))))
+
+abbrev pub not_writable : {A : Type 0} → ℕ → Defs → ℕ → Text → Found → Do A
+not_writable w D m x (it_is a) = is_imported w D m x
+not_writable w D m x f = complain K.ErrorException (join (bytes "Global ") (join (full_name D m x) (join (bytes
+  " does not exist and cannot be assigned.\nNote: Julia 1.9 and 1.10 inadvertently omitted this error check (#56933).\nHint: Declare it using `global ")
+  (join x (join (bytes "` inside `") (join (module_name D m) (bytes "` before attempting assignment.")))))))
+
+-- A `GlobalRef`. Its third field, the binding, isn't there yet.
+abbrev pub global_ref : ℕ → Text → Val
+global_ref m x = struct K.GlobalRef (more (def K.Module m) (more (sym x) (gap empty)))
+
+-- The object with a global's one cell, and its type, once it's sure that `v` may be put there.
+abbrev pub place_of_global : String → ℕ → Val → Val → Do (Unit {0}) → Do (Ref × Ty)
+place_of_global who w m x fits = named_in who m x (λ n y. do
+  fits
+  D ← definitions
+  elim (own n y (upto w D.events)) [
+      none ↦ do f ← meaning w n y; not_writable w D n y f
+    | some a ↦ elim a [
+        variable r t ↦ give (r, t)
+      | declared r ↦ give (r, K.Any)
+      | constant c ↦ complain K.ErrorException (join (bytes "invalid assignment to constant ") (join (full_name D n y)
+          (bytes ". This redefinition may be permitted using the `const` keyword.")))
+      | imported k z b ↦ is_imported w D n y
+      ]
+    ])
+
+abbrev pub writable : String → Judge → ℕ → Val → Val → Val → Do (Unit {0}) → Do (Ref × Ty)
+writable who J w m x v fits = do
+  c ← place_of_global who w m x fits
+  D ← definitions
+  ok ← settle (J.sub D (isa_type v) c.1)
+  cond ok (give c) (named_in who m x (λ n y. throw (struct K.TypeError (pack (sym (bytes who) ∷ global_ref n y ∷ typ c.1 ∷ v ∷ [])))))
+
+abbrev pub setglobal_row : Judge → ℕ → Val → Val → Val → List Val → Do Val
+setglobal_row J w m x v how = do
+  o ← one_order "setglobal!" writing 5 how
+  c ← writable "setglobal!" J w m x v (of_binding "setglobal!" "written" o)
+  write c.0 0 (some v)
+  give v
+
+abbrev pub says : ℕ → Text → Meaning → Do Val
+says m x a = do defines [] [] (means m x a ∷ []); give unit
+
+-- Declaring happens in the newest world, whichever the caller runs in. A variable's cell outlives a stronger declaration of it.
+abbrev pub declare_global_row : Val → Val → Val → Option Ty → Do Val
+declare_global_row m x (bits b strong) want = named_in "declare_global" m x (λ n y. do
+  D ← definitions
+  cond (eqb strong 0 && elim want [ some t ↦ true | none ↦ false ]) (complain K.ErrorException (bytes "Weak global definitions cannot have types")) (elim (own n y D.events) [
+      none ↦ do
+        r ← new K.Binding 0 (none ∷ [])
+        says n y (cond (eqb strong 1) (variable r (or_else want K.Any)) (declared r))
+    | some a ↦ elim a [
+        declared r ↦ cond (eqb strong 1) (says n y (variable r (or_else want K.Any))) (give unit)
+      | variable r u ↦ elim want [
+          none ↦ give unit
+        | some v ↦ cond (same_ty u v) (give unit) (complain K.ErrorException (join (bytes "cannot set type for global ")
+            (join (full_name D n y) (bytes ". It already has a value or is already set to a different type."))))
+        ]
+      | constant c ↦ elim want [
+          none ↦ give unit
+        | some v ↦ complain K.ErrorException (join (bytes "cannot set type for constant ") (join (full_name D n y) (bytes ".")))
+        ]
+      | imported k z b ↦ elim want [
+          none ↦ give unit
+        | some v ↦ complain K.ErrorException (join (bytes "cannot set type for imported binding ") (join (full_name D n y) (bytes ".")))
+        ]
+      ]
+    ]))
+declare_global_row m x v want = type_error "declare_global" "" K.Bool v
+
+abbrev pub result_of : Option Val → Val
+result_of (some v) = v
+result_of none = unit
+
+abbrev pub declare_const_row : Val → Val → Option Val → Do Val
+declare_const_row m x v = named_in "declare_const" m x (λ n y. do
+  D ← definitions
+  elim (own n y D.events) [
+      none ↦ do says n y (constant v); give (result_of v)
+    | some a ↦ elim a [
+        constant (some old) ↦ elim v [
+          none ↦ give unit
+        | some w ↦ do same_one ← egal old w; cond same_one (give w) (do says n y (constant (some w)); give w)
+        ]
+      | constant none ↦ elim v [ none ↦ give unit | some w ↦ do says n y (constant (some w)); give w ]
+      | declared r ↦ do says n y (constant v); give (result_of v)
+      | variable r t ↦ complain K.ErrorException (join (bytes "cannot declare ") (join (full_name D n y) (bytes " constant; it was already declared global")))
+      | imported k z b ↦ complain K.ErrorException (join (bytes "cannot declare ") (join (full_name D n y) (bytes " constant; it was already declared as an import")))
+      ]
+    ])

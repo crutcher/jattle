@@ -1,0 +1,176 @@
+-- What a run means: what the host sees of it, for every way in which the host may answer. And what an engine owes: its states are the
+-- definition's, seen another way. All of this is proved for any judge of types, and once for all engines.
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+use std.M as M
+from julia.State use Datum, Doing, Ending, Input, Request, State, Thread, answers, quiet, waiting
+from julia.Lists use each, join, nth
+from julia.Maps use get
+from julia.Rows use Judge
+from julia.Step use move
+
+-- For each move, which thread makes it and what it gets from outside. With one thread, all that matters is what comes from outside:
+-- answers, and now and then an interrupt or an event.
+abbrev pub Log : Type 0
+Log = List (ℕ × Input)
+
+abbrev pub run : Judge → Log → State → State
+run J [] s = s
+run J ((i, u) ∷ l) s = run J l (move J i u s)
+
+-- ---- Pausing: a state is all that a run needs to go on
+
+-- **Stopped after any move, a run goes on as if it hadn't been.** The proof looks at nothing in `move`, and would do for any function from a state and an
+-- input to a state. So what this says lies in the type of `move`: the state is plain data, and nothing else is carried from one move to the next.
+pub paused : (J : Judge) (l l' : Log) (s : State) → run J (join l l') s ≡ run J l' (run J l s)
+paused J [] l' s = refl
+paused J ((i, u) ∷ l) l' s = paused J l l' (move J i u s)
+
+-- Once it's over, nothing moves. So more room changes nothing for a run that has ended.
+pub over_stays : (J : Judge) (l : Log) (s : State) (e : Ending) → s.over ≡ some e → run J l s ≡ s
+over_stays J [] s e o = refl
+over_stays J ((i, u) ∷ l) s e o = ap (run J l) (still i u) ∙ over_stays J l s e o
+  where
+    still : (i : ℕ) (u : Input) → move J i u s ≡ s
+    still i u = rw o refl
+
+-- ---- What the host sees
+
+pub data Sight : Type 0 where
+  ended : Ending → Sight
+  waits : List (Option Request) → Sight  -- one for each thread, and none if it goes on by itself
+
+abbrev pub request_of : Doing → Option Request
+request_of (waiting q) = some q
+request_of d = none
+
+abbrev pub wants : State → Thread → Option Request
+wants s th = elim (get th.runs s.tasks) [ some T ↦ request_of T.doing | none ↦ none ]
+
+abbrev pub view : State → Sight
+view s = elim s.over [ some e ↦ ended e | none ↦ waits (each (wants s) s.threads) ]
+
+-- The tree of a program: at each point what the host sees, and below it one tree for each thread that may move and each input.
+abbrev pub Way : Sight → Type 0
+Way (ended e) = ⊥
+Way (waits qs) = ℕ × Input
+
+abbrev pub Tree : Type 0
+Tree = M.M Sight Way
+
+abbrev pub below : Judge → State → (v : Sight) → Way v → State
+below J s (ended e) w = elim w [ ]
+below J s (waits qs) (i, u) = move J i u s
+
+abbrev pub tree : Judge → State → Tree
+tree J = M.corec Sight Way (λ s. (view s, below J s (view s)))
+
+pub tree_is : (J : Judge) (s : State) → M.out Sight Way (tree J s) ≡ (view s, λ w. tree J (below J s (view s) w))
+tree_is J s = M.out-corec Sight Way (λ s. (view s, below J s (view s))) s
+
+-- What a tree shows after such a log.
+abbrev pub down : (Tree → Sight) → ℕ × Input → (v : Sight) → (Way v → Tree) → Sight
+down f p (ended e) k = ended e
+down f p (waits qs) k = f (k p)
+
+abbrev pub look : Log → Tree → Sight
+look [] t = (M.out Sight Way t).0
+look (p ∷ l) t = down (look l) p (M.out Sight Way t).0 (M.out Sight Way t).1
+
+abbrev pub view_of : List Thread → (Thread → Option Request) → Option Ending → Sight
+view_of ths f o = elim o [ some e ↦ ended e | none ↦ waits (each f ths) ]
+
+view_over : (s : State) (e : Ending) → s.over ≡ some e → view s ≡ ended e
+view_over s e p = rw p refl
+
+-- **The tree holds what every run shows.**
+pub look_is : (J : Judge) (l : Log) (s : State) → look l (tree J s) ≡ view (run J l s)
+look_is J [] s = rw (tree_is J s) refl
+look_is J ((i, u) ∷ l) s = rw (tree_is J s) (go s.over refl (look_is J l (move J i u s)))
+  where
+    go : (o : Option Ending) → s.over ≡ o → look l (tree J (move J i u s)) ≡ view (run J l (move J i u s))
+        → down (look l) (i, u) (view s) (λ w. tree J (below J s (view s) w)) ≡ view (run J l (move J i u s))
+    go (some e) p ih =
+      let stays : view (run J l (move J i u s)) ≡ ended e = ap view (over_stays J ((i, u) ∷ l) s e p) ∙ view_over s e p in
+      rw p (rw p at (sym stays))
+    go none p ih = rw p (rw p at ih)
+
+-- ---- What an engine owes
+
+-- An engine has states of its own. Each stands for a state of the definition, `decode`, and shows the host by itself what a host sees of that. A move of its
+-- own is one of the definition's, with the same input, and then as many quiet moves as it likes: `extra` names the threads that made them. That is all it
+-- has to prove. Nothing here says that an engine is quick, or that it works for itself: one that only notes its inputs, and has `decode` do all the work,
+-- is an engine too.
+pub record Engine (J : Judge) : Type 1 where
+  pub Own : Type 0
+  pub decode : Own → State
+  pub shows : Own → Sight
+  pub seen : (e : Own) → shows e ≡ view (decode e)
+  pub go : Own → ℕ × Input → Own
+  pub extra : Own → ℕ × Input → List ℕ
+  pub right : (e : Own) (p : ℕ × Input) → decode (go e p) ≡ run J (p ∷ each (λ i. (i, quiet)) (extra e p)) (decode e)
+
+mod _ (J : Judge) (E : Engine J) where
+  abbrev pub runs : Log → E.Own → E.Own
+  runs [] e = e
+  runs (p ∷ l) e = runs l (E.go e p)
+
+  -- the same log, with the quiet moves that the engine made on its way
+  abbrev pub filled : Log → E.Own → Log
+  filled [] e = []
+  filled (p ∷ l) e = p ∷ join (each (λ i. (i, quiet)) (E.extra e p)) (filled l (E.go e p))
+
+  -- **Wherever an engine is, the definition gets there,** with the same answers from the host.
+  pub reaches : (l : Log) (e : E.Own) → E.decode (runs l e) ≡ run J (filled l e) (E.decode e)
+  reaches [] e = refl
+  reaches ((i, u) ∷ l) e =
+    reaches l (E.go e (i, u)) ∙ ap (run J (filled l (E.go e (i, u)))) (E.right e (i, u))
+    ∙ sym (paused J (each (λ j. (j, quiet)) (E.extra e (i, u))) (filled l (E.go e (i, u))) (move J i u (E.decode e)))
+
+  -- So what it shows, at any time, is in the program's tree.
+  pub in_the_tree : (l : Log) (e : E.Own) → E.shows (runs l e) ≡ look (filled l e) (tree J (E.decode e))
+  in_the_tree l e = E.seen (runs l e) ∙ ap view (reaches l e) ∙ sym (look_is J (filled l e) (E.decode e))
+
+-- ---- What was said: each request that the host answered, with its answer, in order
+
+abbrev pub heard_at : Input → ℕ → Sight → List (Request × Datum)
+heard_at (answers d) i v = elim v [ ended e ↦ [] | waits qs ↦ elim (nth qs i) [ some o ↦ elim o [ some q ↦ (q, d) ∷ [] | none ↦ [] ] | none ↦ [] ] ]
+heard_at u i v = []
+
+abbrev pub heard : State → ℕ → Input → List (Request × Datum)
+heard s i u = heard_at u i (view s)
+
+abbrev pub talk : Judge → Log → State → List (Request × Datum)
+talk J [] s = []
+talk J ((i, u) ∷ l) s = join (heard s i u) (talk J l (move J i u s))
+
+join_assoc : {A : Type 0} (a b c : List A) → join (join a b) c ≡ join a (join b c)
+join_assoc [] b c = refl
+join_assoc (x ∷ a) b c = ap (λ r. x ∷ r) (join_assoc a b c)
+
+-- Stopped early, a run has said a beginning of what it would have said.
+pub beginning : (J : Judge) (l l' : Log) (s : State) → talk J (join l l') s ≡ join (talk J l s) (talk J l' (run J l s))
+beginning J [] l' s = refl
+beginning J ((i, u) ∷ l) l' s = rw (beginning J l l' (move J i u s)) (sym (join_assoc (heard s i u) _ _))
+
+pub quiet_says_nothing : (J : Judge) (is : List ℕ) (s : State) → talk J (each (λ i. (i, quiet)) is) s ≡ []
+quiet_says_nothing J [] s = refl
+quiet_says_nothing J (i ∷ is) s = quiet_says_nothing J is (move J i quiet s)
+
+mod _ (J : Judge) (E : Engine J) where
+  -- what the host hears from an engine, by what the engine itself shows
+  abbrev pub talks : Log → E.Own → List (Request × Datum)
+  talks [] e = []
+  talks ((i, u) ∷ l) e = join (heard_at u i (E.shows e)) (talks l (E.go e (i, u)))
+
+  -- **Every engine says what the definition says,** word for word.
+  pub same_talk : (l : Log) (e : E.Own) → talks l e ≡ talk J (filled J E l e) (E.decode e)
+  same_talk [] e = refl
+  same_talk ((i, u) ∷ l) e =
+    let rest = filled J E l (E.go e (i, u)) in
+    let extra = each (λ j. (j, quiet)) (E.extra e (i, u)) in
+    let s = move J i u (E.decode e) in
+    ap (λ v. join (heard_at u i v) (talks l (E.go e (i, u)))) (E.seen e) ∙ ap (join (heard (E.decode e) i u)) (same_talk l (E.go e (i, u)) ∙ ap (talk J rest) (E.right e (i, u))
+      ∙ sym (beginning J extra rest s ∙ rw (quiet_says_nothing J (E.extra e (i, u)) s) refl))

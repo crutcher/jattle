@@ -1,0 +1,575 @@
+-- Definitions while the program runs: functions, methods, and struct types. Each only adds: declarations, which belong to no world, and
+-- events, which begin a new one. So code that is running already goes on in the world that it knows.
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.String use String
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.State use
+    Decl, Defs, Event, Kind, Map, Ref, Text, Ty, Val, Vals, Var, abstract, adds, bits, bottom, boxed, constant, declared, def, empty, every,
+    gap, imported, means, more, mutable, named, only, plain, primitive, ref, removes, sets_super, sets_types, struct, sym, typ, type, union,
+    uses, var, vararg, varargs, variable
+from julia.Lists use all_of, each, join, len, nth, or_else, same
+from julia.Verbs use Do, defines, definitions, give, new, ◌>>=◌, ◌>>◌
+from julia.Types use
+    alike, as_params, decl, field_names, given, late_super, open_ty, pack, params, put_ty, same_ty, same_val, typeof, types_given, tys_of,
+    under, upper, var_name, var_ref
+from julia.Rows use
+    Judge, bool, can't_happen, complain, decimal, equal_types, in_table, not_yet, settle, tuple_of, type_error, undefined_behavior, unit
+from julia.TypeRows use TYPE, applied, bad_param, tidy, type_name, united
+from julia.Fields use is_empty, new_row, vector_of_any
+from julia.Globals use it_is, meaning, module_name, own, read_global
+from julia.Code use body_of, c_call, expression, field_of, items, values
+from julia.Maps use get
+
+-- ---- A generic function: a type of its own, with one value
+
+abbrev pub hash_sign : ℕ
+hash_sign = 35
+
+abbrev pub new_function : ℕ → Text → Do Val
+new_function m x = do
+  D ← definitions
+  let f = struct (named (len D.types) empty) empty
+  defines (record {
+      name = hash_sign ∷ x; home = m; params = []; super = some K.Function; fields = []; types = []; consts = []; atomics = [];
+      kind = plain 0; builtin = none;
+    } ∷ []) [] (means m x (constant (some f)) ∷ [])
+  give f
+
+-- `function f end`: the function of that name, made now if there's none yet
+abbrev pub generic_row : ℕ → Text → Do Val
+generic_row m x = do
+  D ← definitions
+  elim (own m x D.events) [
+      some a ↦ elim a [
+        constant (some f) ↦ callable f
+      | imported k y true ↦ do f ← read_global (len D.events) k y; callable f
+      | imported k y false ↦ do
+          f ← read_global (len D.events) k y
+          complain K.ErrorException (join (bytes "invalid method definition in ") (join (module_name D m) (join (bytes ": function ")
+            (join (module_name D k) (join (46 ∷ y) (bytes " must be explicitly imported to be extended"))))))
+      | variable r t ↦ VALUE
+      | _ ↦ new_function m x
+      ]
+    | none ↦ new_function m x
+    ]
+  where
+    VALUE : Do Val
+    VALUE = complain K.ErrorException (join (bytes "cannot define function ") (join x (bytes "; it already has a value")))
+    callable : Val → Do Val
+    callable (struct t vs) = cond (is_empty (given vs)) (give (struct t vs)) VALUE
+    callable (typ t) = give (typ t)
+    callable f = VALUE
+
+-- ---- Methods
+
+abbrev pub vars_of : List Val → List Var
+vars_of [] = []
+vars_of (typ (var v) ∷ vs) = v ∷ vars_of vs
+vars_of (_ ∷ vs) = vars_of vs
+
+abbrev pub is_argument : Val → Bool
+is_argument (typ bottom) = false
+is_argument (typ t) = true
+is_argument v = false
+
+abbrev pub all_arguments : List Val → Bool
+all_arguments [] = true
+all_arguments (v ∷ vs) = is_argument v && all_arguments vs
+
+abbrev pub ends_open : List Val → Bool
+ends_open [] = false
+ends_open (typ (vararg t) ∷ []) = true
+ends_open (typ (varargs t n) ∷ []) = true
+ends_open (v ∷ vs) = ends_open vs
+
+-- The name for stack traces: the function's, without the `#` that its type's name begins with.
+abbrev pub without_hash : Text → Text
+without_hash [] = []
+without_hash (c ∷ x) = cond (eqb c hash_sign) x (c ∷ x)
+
+abbrev pub called_name : Defs → Ty → Text
+called_name D (named n ps) = elim (nth D.types n) [ some d ↦ without_hash d.name | none ↦ [] ]
+called_name D (type (typ t)) = called_name D t
+called_name D (only (typ t)) = called_name D t
+called_name D (every v t) = called_name D t
+called_name D t = bytes "Any"
+
+-- The method that this signature replaces, if there's one: an equal signature, not a more specific one.
+abbrev pub replaced : Judge → Defs → Option Ref → Ty → List Event → ℕ → Do (List ℕ)
+replaced J D table sig [] i = give []
+replaced J D table sig (adds m ∷ es) i = do
+  rest ← replaced J D table sig es (suc i)
+  there ← cond (not (in_table table m.table)) (give false) (cond (same_ty sig m.sig) (give true) (equal_types J D sig m.sig))
+  give (cond there (i ∷ rest) rest)
+replaced J D table sig (removes j ∷ es) i = do rest ← replaced J D table sig es (suc i); give (dropped j rest)
+  where
+    dropped : ℕ → List ℕ → List ℕ
+    dropped j [] = []
+    dropped j (k ∷ ks) = cond (eqb j k) ks (k ∷ dropped j ks)
+replaced J D table sig (_ ∷ es) i = replaced J D table sig es (suc i)
+
+-- The table that a definition names, if it names one: `@overlay`
+abbrev pub own_table : Val → Option Ref
+own_table (ref t r) = cond (alike K.MethodTable t) (some r) none
+own_table v = none
+
+abbrev pub file_of : Val → Text
+file_of (struct t (more n (more (sym x) vs))) = x
+file_of v = bytes "none"
+
+-- `svec(svec(types...), svec(variables...), line)` and a `CodeInfo`
+-- Could a function of this type be one of Julia's builtins? Then a program can't give it a method.
+abbrev pub meets_builtin : Judge → Defs → Ty → Do Bool
+meets_builtin J D (union a b) = do x ← meets_builtin J D a; y ← meets_builtin J D b; give (x || y)
+meets_builtin J D (every v t) = meets_builtin J D t
+meets_builtin J D (var v) = above_or_below J D (upper v)
+  where
+    above_or_below : Judge → Defs → Ty → Do Bool
+    above_or_below J D t = do x ← settle (J.sub D t K.Builtin); y ← settle (J.sub D K.Builtin t); give (x || y)
+meets_builtin J D (type t) = give false
+meets_builtin J D (only t) = give false
+meets_builtin J D bottom = give false
+meets_builtin J D t = do x ← settle (J.sub D t K.Builtin); y ← settle (J.sub D K.Builtin t); give (x || y)
+
+-- `@generated`: among the statements stands `Expr(:meta, :generated, g)`, and what g means in the module, now that the method is defined, is its
+-- generator. Then a body that stands beside it is never run.
+abbrev pub meant : Judge → ℕ → Val → Do Val
+meant J m (sym x) = do D ← definitions; read_global (len D.events) m x
+meant J m (struct t vs) = cond (alike K.GlobalRef t)
+  (elim vs [ more (def u k) (more (sym x) rest) ↦ do D ← definitions; read_global (len D.events) k x | _ ↦ undefined_behavior "a global without a name" ])
+  (give (cond (alike K.QuoteNode t) (first_or (struct t vs) vs) (struct t vs)))
+  where
+    first_or : Val → Vals → Val
+    first_or u (more v rest) = v
+    first_or u vs = u
+meant J m v = give v
+
+abbrev pub all_meant : Judge → ℕ → List Val → Do (List Val)
+all_meant J m [] = give []
+all_meant J m (v ∷ vs) = do u ← meant J m v; us ← all_meant J m vs; give (u ∷ us)
+
+abbrev pub generator_of : Judge → ℕ → Val → Do Val
+generator_of J m (ref t r) = cond (not (alike K.Expr t)) (give (ref t r)) (do
+  e ← expression r
+  cond (same e.head (bytes "new")) (do vs ← all_meant J m e.args; made vs) (not_yet "a generator that isn't a name or a `new`"))
+  where
+    made : List Val → Do Val
+    made (T ∷ vs) = new_row J T vs
+    made [] = undefined_behavior "`new` of nothing"
+generator_of J m v = meant J m v
+
+abbrev pub generator_in : Judge → ℕ → List Val → Do (Option Val)
+generator_in J m [] = give none
+generator_in J m (ref t r ∷ vs) = cond (not (alike K.Expr t)) (generator_in J m vs) (do
+  e ← expression r
+  elim (generates e.args) [
+      some g ↦ cond (same e.head (bytes "meta")) (do x ← generator_of J m g; give (some x)) (generator_in J m vs)
+    | none ↦ generator_in J m vs
+    ])
+  where
+    generates : List Val → Option Val
+    generates (sym x ∷ (g ∷ [])) = cond (same x (bytes "generated")) (some g) none
+    generates vs = none
+generator_in J m (v ∷ vs) = generator_in J m vs
+
+abbrev pub method_row : Judge → ℕ → ℕ → Option Ref → Val → Val → Do Val
+method_row J w m table (struct a (more (struct b types) (more (struct c vars) (more line rest)))) (ref t code) = do
+  D ← definitions
+  let ts = given types
+  let statics = vars_of (given vars)
+  let sig = under statics (named K.Tuple′ types)
+  let name = called_name D (elim (tys_of ts) [ f ∷ _ ↦ f | [] ↦ K.Any ])
+  cond (not (alike K.CodeInfo t)) (not_yet "a method whose code isn't lowered yet")
+    (cond (not (all_arguments ts)) (complain K.ArgumentError (join (bytes "invalid type for argument in method definition for ") name))
+    (cond (open_ty [] sig) (complain K.ArgumentError (join (bytes "method definition for ") (join name (bytes " has free type variables"))))
+    (do
+      closed ← cond (in_table none table) (meets_builtin J D (elim (tys_of ts) [ f ∷ _ ↦ f | [] ↦ K.Any ])) (give false)
+      cond closed (complain K.ErrorException (join (bytes "cannot add methods to builtin function `") (join name (bytes "`")))) (add D ts statics sig name))))
+  where
+    add : Defs → List Val → List Var → Ty → Text → Do Val
+    add D ts statics sig name = do
+      b ← body_of (c_call J w (each (λ v. typ (var v)) statics)) code name m statics (file_of line)
+      c ← field_of code (bytes "code")
+      cs ← items c
+      vs ← values cs
+      g ← generator_in J m vs
+      old ← replaced J D table sig D.events 0
+      r ← new K.Method 208 (all_of (len (field_names D K.Method)) none)
+      defines [] [] (join (each removes old) (adds (record {
+          sig = sig; name = name; home = m; body = elim g [ some x ↦ none | none ↦ some (record b { nargs = len ts; isva = ends_open ts }) ];
+          generator = g; object = r; table = table;
+        }) ∷ []))
+      give (ref K.Method r)
+method_row J w m table (struct a (more (struct b (more f types)) (more (struct c vars) (more line empty)))) code =
+  complain K.ErrorException (bytes "define_method: method body must be a CodeInfo or Expr")
+method_row J w m table v code = complain K.ErrorException (bytes "define_method: invalid argument data")
+
+-- ---- Types made in steps: declared, then a supertype, then the types of its fields
+
+abbrev pub declared_now : ℕ → Val → Val → List Text → List ℕ → List ℕ → Kind → Do Val
+declared_now m (sym x) (struct a ps) fields consts atomics kind = do
+  D ← definitions
+  let vs = vars_of (given ps)
+  defines (record {
+      name = x; home = m; params = vs; super = none; fields = fields; types = []; consts = consts; atomics = atomics; kind = kind; builtin = none;
+    } ∷ []) [] []
+  give (typ (under vs (named (len D.types) (pack (as_params vs)))))
+declared_now m x ps fields consts atomics kind = type_error "_structtype" "" K.Symbol x
+
+abbrev pub abstracttype_row : ℕ → Val → Val → Do Val
+abstracttype_row m x ps = declared_now m x ps [] [] [] abstract
+
+abbrev pub primitivetype_row : ℕ → Val → Val → Val → Do Val
+primitivetype_row m (sym x) ps (bits u n) = cond (not (alike K.Int64 u)) (complain K.ErrorException (join (bytes "invalid declaration of primitive type ") x))
+  (cond (leb 1 n && not (leb (2 ^ 23) n)) (declared_now m (sym x) ps [] [] [] (primitive n))
+    (complain K.ErrorException (join (bytes "invalid number of bits in primitive type ") x)))
+primitivetype_row m (sym x) ps v = complain K.ErrorException (join (bytes "invalid declaration of primitive type ") x)
+primitivetype_row m x ps n = type_error "_primitivetype" "" K.Symbol x
+
+abbrev pub texts : List Val → List Text
+texts [] = []
+texts (sym x ∷ vs) = x ∷ texts vs
+texts (_ ∷ vs) = [] ∷ texts vs
+
+-- `svec(1, :const, 3, :atomic)`: fields are counted from 1 there, and from 0 here
+abbrev pub marked : Text → List Val → List ℕ
+marked x (bits t n ∷ (sym y ∷ vs)) = cond (same x y) ((n - 1) ∷ marked x vs) (marked x vs)
+marked x _ = []
+
+-- marks come in pairs, a field's number and `:const` or `:atomic`
+abbrev pub marks_fit : ℕ → Bool → List Val → Do (Unit {0})
+marks_fit n is_mut (bits t i ∷ (sym y ∷ vs)) = cond (not (leb 1 i && leb i n)) (complain K.ErrorException (join (bytes "invalid field attribute ") (decimal i)))
+  (cond (not (same y (bytes "const") || same y (bytes "atomic"))) (complain K.ErrorException (join (bytes "invalid field attribute ") y))
+  (cond is_mut (marks_fit n is_mut vs) (complain K.ErrorException (join (bytes "invalid field attribute ") (join y (bytes " for immutable struct"))))))
+marks_fit n is_mut (bits t i ∷ (v ∷ vs)) = type_error "typeassert" "" K.Symbol v
+marks_fit n is_mut (v ∷ (w ∷ vs)) = type_error "typeassert" "" K.Int64 v
+marks_fit n is_mut vs = give tt
+
+abbrev pub structtype_row : ℕ → Val → Val → List Val → List Val → Bool → ℕ → Do Val
+structtype_row m x ps fields marks is_mut n = do
+  marks_fit (len fields) is_mut marks
+  declared_now m x ps (texts fields) (marked (bytes "const") marks) (marked (bytes "atomic") marks) (cond is_mut (mutable n) (plain n))
+
+abbrev pub not_a_supertype : {A : Type 0} → Text → String → Do A
+not_a_supertype x why = complain K.ErrorException (join (bytes "invalid subtyping in definition of ") (join x (join (bytes ": ") (bytes why))))
+
+-- the declaration that a type is an instance of, or a `UnionAll` of
+abbrev pub head_number : Ty → Option ℕ
+head_number (named n ps) = some n
+head_number (every v t) = head_number t
+head_number t = none
+
+abbrev pub is_abstract : Defs → Ty → Bool
+is_abstract D t = elim (decl D t) [ some d ↦ elim d.kind [ abstract ↦ true | _ ↦ false ] | none ↦ false ]
+
+abbrev pub may_be_super : Judge → Defs → ℕ → Text → Ty → Do (Unit {0})
+may_be_super J D n x (every v t) = do may_be_super J D n x t; not_yet "the text of an error: a supertype with unbound type parameters"
+may_be_super J D n x (union a b) = not_a_supertype x "cannot subtype a Union type."
+may_be_super J D n x (var v) = not_a_supertype x "cannot subtype a type variable."
+may_be_super J D n x (type t) = not_a_supertype x "cannot add subtypes to Type."
+may_be_super J D n x (only t) = not_a_supertype x "cannot add subtypes to Type."
+may_be_super J D n x (named k ps) = cond (eqb k n) (not_a_supertype x "a type cannot subtype itself.")
+  (cond (eqb k K.Tuple′) (not_a_supertype x "cannot subtype a tuple type.")
+  (cond (eqb k K.NamedTuple′) (not_a_supertype x "cannot subtype a named tuple type.") (do
+    kinds ← settle (J.sub D (named k ps) K.AnyType)
+    builtin ← settle (J.sub D (named k ps) K.Builtin)
+    cond kinds (not_a_supertype x "cannot add subtypes to Type.")
+      (cond builtin (not_a_supertype x "cannot add subtypes to Core.Builtin.")
+      (cond (is_abstract D (named k ps)) (give tt) (not_a_supertype x "can only subtype abstract types."))))))
+may_be_super J D n x t = not_yet "the text of an error: a supertype that is no type"
+
+abbrev pub has_super : Defs → ℕ → Bool
+has_super D n = elim (nth D.types n) [ some d ↦ elim d.super [ some t ↦ true | none ↦ late D.events ] | none ↦ true ]
+  where
+    late : List Event → Bool
+    late [] = false
+    late (sets_super k u ∷ es) = eqb k n || late es
+    late (e ∷ es) = late es
+
+abbrev pub setsuper_row : Judge → Val → Val → Do Val
+setsuper_row J (typ t) (typ u) = do
+  D ← definitions
+  elim (head_number t) [
+      none ↦ type_error "_setsuper!" "" K.DataType (typ t)
+    | some n ↦ do
+        let x : Text = elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ]
+        cond (has_super D n) (not_a_supertype x "type already has a supertype.") (do may_be_super J D n x u; defines [] [] (sets_super n u ∷ []); give unit)
+    ]
+setsuper_row J (typ t) v = do
+  D ← definitions
+  cond (is_empty (params (typeof v)))
+    (not_a_supertype' (elim (head_number t) [ some n ↦ elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ] | none ↦ [] ]) (type_name D (typeof v)))
+    (not_yet "the text of an error: a supertype that is no type")
+  where
+    not_a_supertype' : Text → Text → Do Val
+    not_a_supertype' x u = complain K.ErrorException (join (bytes "invalid subtyping in definition of ") (join x
+      (join (bytes ": supertype must be a type, got a value of type `") (join u (bytes "`.")))))
+setsuper_row J t v = type_error "_setsuper!" "" K.DataType t
+
+-- `_typebody!(T, svec(field types...))`, once
+abbrev pub typebody_row : Val → Option (List Val) → Do Val
+typebody_row (typ t) none = give (typ t)
+typebody_row (typ t) (some vs) = do
+  D ← definitions
+  elim (head_number t) [
+      none ↦ type_error "_typebody!" "" K.DataType (typ t)
+    | some n ↦ do
+        are_types (elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ]) vs
+        cond (has_body D n) (complain K.ErrorException (bytes "Internal Error: Expected type fields to be unset"))
+          (do defines [] [] (sets_types n (tys_of vs) ∷ []); give (typ t))
+    ]
+  where
+    are_types : Text → List Val → Do (Unit {0})
+    are_types x [] = give tt
+    are_types x (typ u ∷ us) = are_types x us
+    are_types x (v ∷ us) = bad_param x (bytes "type definition") TYPE v
+    late : ℕ → List Event → Bool
+    late n [] = false
+    late n (sets_types k us ∷ es) = eqb k n || late n es
+    late n (e ∷ es) = late n es
+    has_body : Defs → ℕ → Bool
+    -- only a type that is made in steps was declared without a supertype, and it has its fields' types from an event
+    has_body D n = late n D.events || elim (nth D.types n) [
+        some d ↦ elim d.super [ some t ↦ true | none ↦ elim d.kind [ abstract ↦ true | primitive b ↦ true | _ ↦ false ] ]
+      | none ↦ true
+      ]
+typebody_row t vs = type_error "_typebody!" "" K.DataType t
+
+-- ---- Struct types: a group of them at once, since they may contain each other. rc1's `jl_resolve_typegroup`
+
+-- What a definition says of one: parameters, names of fields, (field number, `:const` or `:atomic`)s, mutable, how many `new` always gives,
+-- supertype, types of fields. In the last two, a variable stands for each type of the group.
+pub record Info : Type 0 where
+  pub var : Var
+  pub params : List Var
+  pub fields : List Text
+  pub consts : List ℕ
+  pub atomics : List ℕ
+  pub is_mutable : Bool
+  pub given : ℕ
+  pub super : Val
+  pub types : List Val
+
+abbrev pub info_of : Val → Val → Option Info
+info_of (typ (var v)) (struct a (more (struct b ps) (more (struct c fs) (more (struct d marks) (more (bits e mut) (more (bits f n) (more super (more (struct g ts) empty)))))))) =
+  some (record {
+    var = v; params = vars_of (given ps); fields = texts (given fs); consts = marked (bytes "const") (given marks);
+    atomics = marked (bytes "atomic") (given marks); is_mutable = eqb mut 1; given = n; super = super; types = given ts;
+  })
+info_of v w = none
+
+abbrev pub infos_of : List Val → List Val → Option (List Info)
+infos_of [] [] = some []
+infos_of (v ∷ vs) (w ∷ ws) = elim (info_of v w) [ some i ↦ elim (infos_of vs ws) [ some is ↦ some (i ∷ is) | none ↦ none ] | none ↦ none ]
+infos_of _ _ = none
+
+abbrev pub first_decl : ℕ → Info → Decl
+first_decl m i = record {
+  name = var_name i.var; home = m; params = i.params; super = none; fields = i.fields; types = []; consts = i.consts; atomics = i.atomics;
+  kind = cond i.is_mutable (mutable i.given) (plain i.given); builtin = none;
+}
+
+-- each group member's variable, and the type that it stands for
+abbrev pub members_from : ℕ → List Info → Map Val
+members_from n [] = []
+members_from n (i ∷ is) = (var_ref i.var, typ (under i.params (named n (pack (as_params i.params))))) ∷ members_from (suc n) is
+
+-- `F{A, B}` where F or one of A and B wasn't there yet: `TypeApp(TypeApp(F, A), B)`
+abbrev pub resolved : ℕ → Judge → Defs → Map Val → Val → List Val → Do Ty
+resolved zero J D e v ps = not_yet "a type application so deep"
+resolved (suc n) J D e (struct t (more f (more p vs))) ps = do
+  q ← resolved n J D e p []
+  resolved n J D e f (typ q ∷ ps)
+resolved (suc n) J D e (typ t) ps =
+  cond (same_ty t K.Union) (united J D (tys_of ps)) (do u ← applied J D (put_ty e t) ps; tidy J D u)
+resolved (suc n) J D e v ps = type_error "typeassert" "" TYPE v
+
+abbrev pub all_resolved : Judge → Defs → Map Val → List Val → Do (List Ty)
+all_resolved J D e [] = give []
+all_resolved J D e (v ∷ vs) = do t ← resolved 100 J D e v []; ts ← all_resolved J D e vs; give (t ∷ ts)
+
+-- does a type mention one of the group's, from number `lo` on?
+abbrev mutual
+  pub mentions_group : ℕ → Ty → Bool
+  mentions_group lo (named n ps) = leb lo n || group_in lo ps
+  mentions_group lo (union a b) = mentions_group lo a || mentions_group lo b
+  mentions_group lo (every v t) = mentions_group lo t
+  mentions_group lo (vararg t) = mentions_group lo t
+  mentions_group lo (varargs t n) = mentions_group lo t
+  mentions_group lo t = false
+
+  pub group_in : ℕ → Vals → Bool
+  group_in lo (more (typ t) vs) = mentions_group lo t || group_in lo vs
+  group_in lo (more v vs) = group_in lo vs
+  group_in lo vs = false
+
+abbrev pub some_mention : ℕ → List Ty → Bool
+some_mention lo [] = false
+some_mention lo (t ∷ ts) = mentions_group lo t || some_mention lo ts
+
+abbrev pub finished : Judge → Defs → ℕ → Map Val → ℕ → List Info → Do (List Decl)
+finished J D lo e m [] = give []
+finished J D lo e m (i ∷ is) = do
+  super ← resolved 100 J D e i.super []
+  types ← all_resolved J D e i.types
+  may_be_super J D (elim (get (var_ref i.var) e) [ some (typ t) ↦ or_else (head_number t) 0 | _ ↦ 0 ]) (var_name i.var) super
+  rest ← finished J D lo e m is
+  let d = first_decl m i
+  give (record d { super = some super; types = types; kind = cond i.is_mutable d.kind (cond (some_mention lo types) (boxed i.given) d.kind) } ∷ rest)
+
+-- ---- The same definition again. A type of that name with the very same parts is kept, so running a file twice changes nothing.
+-- Two or more types that mention each other are made anew each time.
+
+-- declaration number `n` where `m` stood
+abbrev mutual
+  pub renumbered : ℕ → ℕ → Ty → Ty
+  renumbered m n (named k ps) = named (cond (eqb k m) n k) (renumbered_in m n ps)
+  renumbered m n (union a b) = union (renumbered m n a) (renumbered m n b)
+  renumbered m n (every v t) = every v (renumbered m n t)
+  renumbered m n (vararg t) = vararg (renumbered m n t)
+  renumbered m n (varargs t k) = varargs (renumbered m n t) k
+  renumbered m n t = t
+
+  pub renumbered_in : ℕ → ℕ → Vals → Vals
+  renumbered_in m n empty = empty
+  renumbered_in m n (more (typ t) vs) = more (typ (renumbered m n t)) (renumbered_in m n vs)
+  renumbered_in m n (more v vs) = more v (renumbered_in m n vs)
+  renumbered_in m n (gap vs) = gap (renumbered_in m n vs)
+
+abbrev pub given_count : Kind → ℕ
+given_count abstract = 1000
+given_count (primitive n) = 2000 + n
+given_count (plain n) = 2 * n
+given_count (boxed n) = 2 * n
+given_count (mutable n) = 2 * n + 1
+
+abbrev pub all_texts : List Text → List Text → Bool
+all_texts [] [] = true
+all_texts (x ∷ xs) (y ∷ ys) = same x y && all_texts xs ys
+all_texts _ _ = false
+
+-- a declaration's supertype and field types as one closed type
+abbrev pub parts : Decl → Ty
+parts d = under d.params (named K.Tuple′ (pack (typ (or_else d.super K.Any) ∷ each typ d.types)))
+
+abbrev pub same_parts : ℕ → Decl → ℕ → Decl → Bool
+same_parts n old m new_one = all_texts old.fields new_one.fields && same old.consts new_one.consts && same old.atomics new_one.atomics
+  && eqb (given_count old.kind) (given_count new_one.kind) && eqb (len old.params) (len new_one.params)
+  && same_ty (parts old) (renumbered m n (parts new_one))
+
+-- with what later events gave it
+abbrev pub whole : Defs → ℕ → Decl → Decl
+whole D n d = record d { super = elim d.super [ some t ↦ some t | none ↦ late_super D.events n ]; types = types_given D n d }
+
+-- the declaration that an older value of that name stands for
+abbrev pub declared_by : Val → Option ℕ
+declared_by (typ (named n ps)) = some n
+declared_by (typ (every v t)) = declared_by (typ t)
+declared_by v = none
+
+-- is there one old type for one new one, with the same parts?
+abbrev pub kept : Defs → List Val → ℕ → List Decl → Option Val
+kept D (v ∷ []) lo (d ∷ []) = elim (declared_by v) [
+    some n ↦ elim (nth D.types n) [ some old ↦ cond (same_parts n old lo d) (some v) none | none ↦ none ]
+  | none ↦ none
+  ]
+kept D _ lo _ = none
+
+abbrev pub tuple_of_types : List Val → Val
+tuple_of_types vs = tuple_of (each typeof vs) vs
+
+abbrev pub typegroup_row : Judge → ℕ → Val → Val → Val → Do Val
+typegroup_row J m (struct a vars) (struct b infos) (struct c olds) = do
+  D ← definitions
+  elim (infos_of (given vars) (given infos)) [
+      none ↦ undefined_behavior "a struct definition that isn't one"
+    | some is ↦ do
+        let lo = len D.types
+        let e = members_from lo is
+        let D' = record D { types = join D.types (each (first_decl m) is) }
+        ds ← finished J D' lo e m is
+        elim (kept D (given olds) lo ds) [
+            some v ↦ give (tuple_of_types (v ∷ []))
+          | none ↦ do defines ds [] []; give (tuple_of_types (each (λ p. p.1) e))
+          ]
+    ]
+typegroup_row J m v w olds = undefined_behavior "a struct definition that isn't one"
+
+-- the same definition of an abstract or a primitive type again: `_equiv_typedef(old, new)`
+abbrev pub equiv_row : Val → Val → Do Val
+equiv_row old (typ t) = do
+  D ← definitions
+  give (bool (elim (declared_by old) [
+      none ↦ false
+    | some n ↦ elim (head_number t) [
+      none ↦ false
+    | some k ↦ elim (nth D.types n) [
+      none ↦ false
+    | some d ↦ elim (nth D.types k) [
+      none ↦ false
+    | some e ↦ same_parts n (whole D n d) k (whole D k e)
+    ] ] ] ]))
+equiv_row old new_one = give (bool false)
+
+-- ---- Names from other modules
+
+abbrev pub using_row : Val → Val → Do Val
+using_row (def t m) (def u k) = do defines [] [] (uses m k ∷ []); give unit
+using_row a b = type_error "_using" "" K.Module a
+
+-- `import K.there as here_`, or `using K: there as here_`, which can't be given methods. If the name means something else already, rc1 prints
+-- a warning and goes on.
+abbrev pub import_row : Val → Val → Val → Val → Bool → Do Val
+import_row (def t m) (def u k) (sym here_) (sym there) b = do
+  D ← definitions
+  elim (own m here_ D.events) [
+      none ↦ next
+    | some a ↦ elim a [
+        imported k' y b' ↦ cond (eqb k k' && same there y) (cond (b && not b') next (give unit)) WARNS
+      | constant (some v) ↦ do
+          theirs ← meaning (len D.events) k there
+          cond (elim theirs [ it_is (constant (some w)) ↦ same_val v w | _ ↦ false ]) (give unit) WARNS
+      | _ ↦ cond (eqb m k && same here_ there) (give unit) WARNS
+      ]
+    ]
+  where
+    next : Do Val
+    next = do defines [] [] (means m here_ (imported k there b) ∷ []); give unit
+    WARNS : Do Val
+    WARNS = not_yet "the warning that an import is ignored, since the name means something else"
+import_row a b c d e = type_error "_import" "" K.Module a
+
+-- `import K`, or `using K`: the name of the module itself
+abbrev pub import_module_row : Val → Val → Val → Do Val
+import_module_row (def t m) k (sym x) = do
+  D ← definitions
+  elim (own m x D.events) [
+      none ↦ next
+    | some a ↦ elim a [
+        declared r ↦ next
+      | constant (some v) ↦ cond (same_val v k) (give unit) (taken D)
+      | imported n y b ↦ do v ← read_global (len D.events) n y; cond (same_val v k) (give unit) (taken D)
+      | _ ↦ taken D
+      ]
+    ]
+  where
+    next : Do Val
+    next = do defines [] [] (means m x (constant (some k)) ∷ []); give unit
+    taken : Defs → Do Val
+    taken D = complain K.ErrorException (join (bytes "importing ") (join x (join (bytes " into ") (join (module_name D m) (bytes " conflicts with an existing global")))))
+import_module_row m k x = type_error "_import" "" K.Module m
+
+-- ---- `Expr(head, args...)`: three objects, since its arguments are a `Vector{Any}`
+
+abbrev pub expr_row : List Val → Do Val
+expr_row (sym x ∷ vs) = do
+  a ← vector_of_any vs
+  e ← new K.Expr 16 (some (sym x) ∷ (some a ∷ []))
+  give (ref K.Expr e)
+expr_row (v ∷ vs) = type_error "Expr" "" K.Symbol v
+expr_row [] = can't_happen "an Expr without a head"

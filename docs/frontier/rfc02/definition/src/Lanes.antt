@@ -1,0 +1,300 @@
+-- When may the iterations of a loop be done side by side, as on a GPU? A lane is a program with what it keeps for itself, and lanes take turns
+-- in whatever order, verb by verb. What a lane touches is read off a run of it alone, from the state before all of them.
+-- 1. `same_maker`: two programs of one task change places, if they don't clash.
+-- 2. `any_schedule` and `any_order`: if no two lanes clash, they end the same however they take turns: the same answers, the same state. This
+--    speaks of turns, and not of permutations of whole lanes, since an engine doesn't do them whole. (To do them whole, in any order, is one
+--    way to take turns.) It holds for lanes that each have a maker in the state, and for lanes of one task that count for themselves.
+-- 3. `loop_in_lanes`: let each lane begin with the count and the record of the task that the lane before it ends with. Then all of them
+--    together do what the definition does when it makes the loop's moves in order: the same state, with the same names and addresses.
+-- LANES.md says what isn't proved, and why no object has to be renamed.
+from Prim.Native.Nat use ℕ, suc, zero
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use Maker, Ref, State, Task, Thread
+from julia.Lists use all_of, each, join, nth
+from julia.Maps use get, put
+from julia.Rows use Judge
+from julia.Verbs use
+    Do, Got, Touch, any_clash, begin, define, give, got, known, load, locate, look, make, perform, stop, stopped, store, threw, throw, touches
+from julia.Commute use
+    Always, Doer, Fair, IsTask, Reply, Safe, Verb, and_then, beginning, by_whole, change_places, clash_all, counted, counting, defining, free,
+    from_count, independent, itself, knowing, loading, locating, looking, making, past, rest_stays, storing, tasks_stay, whole
+from julia.Step use with_record
+from julia.Moves use InOrder, in_one, quiet_row, several, two_rows
+
+-- ---- Two programs of one task
+
+-- **They change places, if they don't clash.** The task has a maker, or at least it's a task. That neither program makes an object or begins a
+-- task needn't be said. One of them may; if both did, they would clash.
+pub same_maker : {A B : Type 0} (me : Ref) (p : Do A) (q : Do B) (s : State)
+    → Safe me s
+    → any_clash (touches me p s) (touches me q s) ≡ false
+    → ((perform me q (perform me p s).1).0 ≡ (perform me q s).0)
+      × ((perform me p (perform me q s).1).0 ≡ (perform me p s).0)
+      × ((perform me q (perform me p s).1).1 ≡ (perform me p (perform me q s).1).1)
+same_maker me p q s h c = independent me me p q s h h c
+
+-- ---- Lanes that take turns
+
+-- What a lane keeps for itself, and what is left of its program
+abbrev pub Lane : Type 0 → Type 0 → Type 0
+Lane M A = M × Do A
+
+-- A program is at its end, or a verb is next, and then what follows the verb's answer.
+abbrev pub next_verb : {A : Type 0} → Do A → Got A ⊎ ((v : Verb) × (Reply v → Do A))
+next_verb (give a) = inl (got a)
+next_verb (throw e) = inl (threw e)
+next_verb (stop w) = inl (stopped w)
+next_verb (load r i k) = inr (loading r i, k)
+next_verb (store r i c k) = inr (storing r i c, λ _. k)
+next_verb (look r k) = inr (looking r, k)
+next_verb (locate n k) = inr (locating n, k)
+next_verb (make T n h k) = inr (making T n h, k)
+next_verb (begin r T k) = inr (beginning r T, λ _. k)
+next_verb (known k) = inr (knowing, k)
+next_verb (define ts ms es k) = inr (defining ts ms es, λ _. k)
+
+-- a lane that has come to its end like this
+abbrev pub at_end : {M A : Type 0} → M × Got A → Lane M A
+at_end (m, got a) = (m, give a)
+at_end (m, threw e) = (m, throw e)
+at_end (m, stopped w) = (m, stop w)
+
+mod _ {M : Type 0} (act : Doer M) where
+  -- A lane does its next verb. At its end it does nothing.
+  abbrev pub step : {A : Type 0} → Lane M A → State → Lane M A × State
+  step (m, p) s = elim (next_verb p) [ inl g ↦ ((m, p), s) | inr (v, k) ↦ let (a, n, t, _) = act v m s in ((n, k a), t) ]
+
+  -- Lane number `j` does so, and the others wait.
+  abbrev pub turn : {A : Type 0} → ℕ → List (Lane M A) × State → List (Lane M A) × State
+  turn j ([], s) = ([], s)
+  turn zero (a ∷ l, s) = let (b, t) = step a s in (b ∷ l, t)
+  turn (suc j) (a ∷ l, s) = let (k, t) = turn j (l, s) in (a ∷ k, t)
+
+  -- A schedule says whose turn it is, verb by verb.
+  abbrev pub play : {A : Type 0} → List ℕ → List (Lane M A) × State → List (Lane M A) × State
+  play [] x = x
+  play (j ∷ js) x = play js (turn j x)
+
+  -- Each lane whole, one after the other: what each kept and how it ended, and the state
+  abbrev pub one_by_one : {A : Type 0} → List (Lane M A) → State → List (M × Got A) × State
+  one_by_one [] s = ([], s)
+  one_by_one ((m, p) ∷ l) s = let (g, n, t, _) = whole act p m s in let (r, u) = one_by_one l t in ((n, g) ∷ r, u)
+
+  -- None of these touches clashes with what a lane of `l` touches when it's done alone.
+  abbrev pub Clear : {A : Type 0} → List Touch → State → List (Lane M A) → Type 0
+  Clear x s [] = Unit
+  Clear x s ((n, q) ∷ l) = (any_clash x (whole act q n s).3 ≡ false) × Clear x s l
+
+  -- **No two lanes clash,** and each has what it needs of the state.
+  abbrev pub Apart : {A : Type 0} → (M → State → Type 0) → State → List (Lane M A) → Type 0
+  Apart ok s [] = Unit
+  Apart ok s ((m, p) ∷ l) = ok m s × Clear (whole act p m s).3 s l × Apart ok s l
+
+-- ---- Why the order doesn't matter
+
+mod _ {M : Type 0} {act : Doer M} {ok : M → State → Type 0} (F : Fair act ok) where
+  -- from `t`, too, each lane of `l` touches what it touches from `s`
+  abbrev Same : {A : Type 0} → State → State → List (Lane M A) → Type 0
+  Same s t [] = Unit
+  Same s t ((n, q) ∷ l) = ok n t × ((whole act q n t).3 ≡ (whole act q n s).3) × Same s t l
+
+  same_clear : {A : Type 0} (x : List Touch) (s t : State) (l : List (Lane M A)) → Same s t l → Clear act x s l → Clear act x t l
+  same_clear x s t [] h c = tt
+  same_clear x s t ((n, q) ∷ l) (_, e, h) (c, d) = (rw e c, same_clear x s t l h d)
+
+  same_apart : {A : Type 0} (s t : State) (l : List (Lane M A)) → Same s t l → Apart act ok s l → Apart act ok t l
+  same_apart s t [] h c = tt
+  same_apart s t ((n, q) ∷ l) (o, e, h) (_, c, d) = (o, rw e (same_clear _ s t l h c), same_apart s t l h d)
+
+  -- so after a verb that is clear of them, and after a whole program
+  after_verb : {A : Type 0} (w : Verb) (m : M) (s : State) (l : List (Lane M A))
+      → ok m s → Clear act ((act w m s).3 ∷ []) s l → Apart act ok s l → Same s (act w m s).2 l
+  after_verb w m s [] o c a = tt
+  after_verb w m s ((n, q) ∷ l) o (c, d) (o', _, a) =
+    let x = (whole act q n s).3 in
+    let (e, _) = past F w m q n s o' o (free x [] (act w m s).3 (clash_all x ((act w m s).3 ∷ []) ∙ c)).0 in
+    (F.yours w m n s o', ap (λ x. x.3) e, after_verb w m s l o d a)
+
+  after_whole : {A B : Type 0} (p : Do B) (m : M) (s : State) (l : List (Lane M A))
+      → ok m s → Clear act (whole act p m s).3 s l → Apart act ok s l → Same s (whole act p m s).2 l
+  after_whole p m s [] o c a = tt
+  after_whole p m s ((n, q) ∷ l) o (c, d) (o', _, a) =
+    (by_whole act (λ f m s. ok n s → ok n (f m s).2) (λ g m s o. o) (λ v k m s ih o. ih (F.yours v m n s o)) p m s o',
+      ap (λ x. x.3) (change_places F p m q n s o o' c).1, after_whole p m s l o d a)
+
+  -- a whole program by its next verb
+  Shape : {A : Type 0} → Do A → Got A ⊎ ((v : Verb) × (Reply v → Do A)) → Type 0
+  Shape q (inl g) = (n : M) (s : State) → whole act q n s ≡ (g, n, s, [])
+  Shape q (inr (v, k)) = (n : M) (s : State) → whole act q n s ≡ and_then (act v n s) (λ a. whole act (k a))
+
+  shape : {A : Type 0} (q : Do A) → Shape q (next_verb q)
+  unfolding Shape
+  shape (give a) = λ n s. refl
+  shape q = λ n s. refl
+
+  -- A whole program and another lane's turn change places.
+  turn_past : {A B : Type 0} (p : Do B) (m : M) (j : ℕ) (l : List (Lane M A)) (s : State)
+      → ok m s → Clear act (whole act p m s).3 s l → Apart act ok s l
+      → let (g, n, t, x) = whole act p m s in
+        (whole act p m (turn act j (l, s)).1 ≡ (g, n, (turn act j (l, t)).1, x)) × ((turn act j (l, t)).0 ≡ (turn act j (l, s)).0)
+  unfolding Shape
+  turn_past p m j [] s o c a = (refl, refl)
+  turn_past {A} p m zero ((n, q) ∷ l) s o (c, _) (o', _, _) = go (next_verb q) refl (shape q)
+    where
+      go : (x : Got A ⊎ ((v : Verb) × (Reply v → Do A))) → next_verb q ≡ x → Shape q x
+          → let (g, k, t, y) = whole act p m s in
+            (whole act p m (step act (n, q) s).1 ≡ (g, k, (step act (n, q) t).1, y)) × ((step act (n, q) t).0 ∷ l ≡ (step act (n, q) s).0 ∷ l)
+      go (inl g) e h = rw e (refl, refl)
+      go (inr (v, k)) e h =
+        let rest = (whole act (k (act v n s).0) (act v n s).1 (act v n s).2).3 in
+        let (mine, yours) = past F v n p m s o o' (free (whole act p m s).3 rest (act v n s).3 (rw (h n s) at c)).0 in
+        rw e (mine, ap (λ x. (x.1, k x.0) ∷ l) yours)
+  turn_past p m (suc j) (b ∷ l) s o (_, c) (_, _, a) = let (e, h) = turn_past p m j l s o c a in (e, ap (λ r. b ∷ r) h)
+
+  parts : {A : Type 0} (y : Touch) (x : List Touch) (s : State) (l : List (Lane M A))
+      → Clear act (y ∷ x) s l → Clear act (y ∷ []) s l × Clear act x s l
+  parts y x s [] c = (tt, tt)
+  parts y x s ((n, q) ∷ l) (c, d) =
+    let (a, b) = parts y x s l d in
+    let (e, f) : (any_clash (y ∷ []) (whole act q n s).3 ≡ false) × (any_clash x (whole act q n s).3 ≡ false) = grind (c) in ((e, a), (f, b))
+
+  -- After a turn no two lanes clash either, and what was clear of them still is.
+  turn_keeps : {A : Type 0} (j : ℕ) (l : List (Lane M A)) (s : State) → Apart act ok s l
+      → let (k, t) = turn act j (l, s) in Apart act ok t k × ((x : List Touch) → Clear act x s l → Clear act x t k) × ((n : M) → ok n s → ok n t)
+  unfolding Shape
+  turn_keeps j [] s a = (tt, λ x c. tt, λ n o. o)
+  turn_keeps {A} zero ((n, q) ∷ l) s (o, b, a) = go (next_verb q) refl (shape q)
+    where
+      go : (x : Got A ⊎ ((v : Verb) × (Reply v → Do A))) → next_verb q ≡ x → Shape q x
+          → let (r, t) = step act (n, q) s in
+            Apart act ok t (r ∷ l) × ((x : List Touch) → Clear act x s ((n, q) ∷ l) → Clear act x t (r ∷ l)) × ((n : M) → ok n s → ok n t)
+      go (inl g) e h = rw e ((o, b, a), λ x c. c, λ n o. o)
+      go (inr (v, k)) e h =
+        let t = (act v n s).2 in
+        let rest = (whole act (k (act v n s).0) (act v n s).1 t).3 in
+        let (one, others) = parts (act v n s).3 rest s l (rw (h n s) at b) in
+        let same = after_verb v n s l o one a in
+        rw e ((F.mine v n s o, same_clear rest s t l same others, same_apart s t l same a),
+          λ x (c, d). ((free x rest (act v n s).3 (rw (h n s) at c)).1, same_clear x s t l same d), λ m o. F.yours v n m s o)
+  turn_keeps (suc j) ((n, q) ∷ l) s (o, b, a) =
+    let (far, clear, ok) = turn_keeps j l s a in
+    let e = ap (λ x. x.3) (turn_past q n j l s o b a).0 in
+    ((ok n o, rw e (clear _ b), far), λ x (c, d). (rw e c, clear x d), ok)
+
+  -- Whoever has the next turn, all of them end the same.
+  turn_same : {A : Type 0} (j : ℕ) (l : List (Lane M A)) (s : State) → Apart act ok s l
+      → let (k, t) = turn act j (l, s) in one_by_one act k t ≡ one_by_one act l s
+  unfolding Shape
+  turn_same j [] s a = refl
+  turn_same {A} zero ((n, q) ∷ l) s a = go (next_verb q) refl (shape q)
+    where
+      go : (x : Got A ⊎ ((v : Verb) × (Reply v → Do A))) → next_verb q ≡ x → Shape q x
+          → let (r, t) = step act (n, q) s in one_by_one act (r ∷ l) t ≡ one_by_one act ((n, q) ∷ l) s
+      go (inl g) e h = rw e refl
+      go (inr (v, k)) e h = rw (e, h n s) refl
+  turn_same (suc j) ((n, q) ∷ l) s (o, b, a) =
+    let (g, m, t, _) = whole act q n s in
+    let (e, same) = turn_past q n j l s o b a in
+    ap (λ w. let (r, u) = one_by_one act (turn act j (l, s)).0 w.2 in ((w.1, w.0) ∷ r, u)) e
+    ∙ ap (λ k. let (r, u) = one_by_one act k (turn act j (l, t)).1 in ((m, g) ∷ r, u)) (sym same)
+    ∙ ap (λ w. ((m, g) ∷ w.0, w.1)) (turn_same j l t (same_apart s t l (after_whole q n s l o b a) a))
+
+  -- **Wherever a schedule has led, what is left of the lanes, one after the other, ends as if none had taken a turn.**
+  pub any_schedule : {A : Type 0} (js : List ℕ) (l : List (Lane M A)) (s : State)
+      → Apart act ok s l
+      → let (k, t) = play act js (l, s) in one_by_one act k t ≡ one_by_one act l s
+  any_schedule [] l s a = refl
+  any_schedule (j ∷ js) l s a = any_schedule js _ _ (turn_keeps j l s a).0 ∙ turn_same j l s a
+
+  all_ended : {A : Type 0} (x : List (M × Got A)) (t : State) → one_by_one act (each at_end x) t ≡ (x, t)
+  all_ended [] t = refl
+  all_ended ((m, got a) ∷ x) t = rw (all_ended x t) refl
+  all_ended ((m, g) ∷ x) t = rw (all_ended x t) refl
+
+  -- **Any order will do.** If a schedule has brought all lanes to their ends, `x`, and the state is `t` then, that's what they come to one after
+  -- the other. So any two such schedules agree.
+  pub any_order : {A : Type 0} (js : List ℕ) (l : List (Lane M A)) (s : State) (x : List (M × Got A)) (t : State)
+      → Apart act ok s l
+      → play act js (l, s) ≡ (each at_end x, t)
+      → one_by_one act l s ≡ (x, t)
+  any_order js l s x t a e = sym (any_schedule js l s a) ∙ ap (λ r. one_by_one act r.0 r.1) e ∙ all_ended x t
+
+-- ---- A loop in lanes
+
+-- What an engine expects of one iteration: how many moves it is, and with which count and record of the task it begins. How the engine knows is
+-- its own affair. It may have found out when all of them were done.
+pub record Iteration : Type 0 where
+  pub moves : ℕ
+  pub begins : Maker × Task
+
+-- the lane that does its moves
+abbrev pub lane : Judge → Thread → Iteration → Lane Maker Task
+lane J a x = (x.begins.0, several J a x.moves x.begins.1)
+
+-- Thread `i` makes all these moves, one iteration after the other.
+abbrev pub in_turn : ℕ → List Iteration → List ℕ
+in_turn i [] = []
+in_turn i (x ∷ l) = join (all_of x.moves i) (in_turn i l)
+
+-- the state in which a task has this count and this record
+abbrev pub having : Ref → Maker × Task → State → State
+having me (m, T) s = with_record me T (from_count me m s)
+
+heads : {A : Type 0} {a b : A} {l k : List A} → a ∷ l ≡ b ∷ k → (a ≡ b) × (l ≡ k)
+heads e = (cc, cc)
+
+in_a_row : (J : Judge) (i : ℕ) (a : Thread) (l : List Iteration) (first last : Maker × Task) (ends : List (Maker × Task)) (s t : State)
+    → s.over ≡ none → nth s.threads i ≡ some a → IsTask a.runs s
+    → one_by_one (counting a.runs) (each (lane J a) l) s ≡ (each (λ (m, T). (m, got T)) ends, t)
+    → join (each (λ x. x.begins) l) (last ∷ []) ≡ first ∷ ends
+    → quiet_row J (in_turn i l) (having a.runs first s) ≡ having a.runs last t
+in_a_row J i a [] first last ends s t o h k e c = ap (λ w. having a.runs w s) (sym (heads c).0) ∙ ap (λ r. having a.runs last r.1) e
+in_a_row J i a (x ∷ l) first last [] s t o h k e c = grind (ap (λ r. r.0) e)
+in_a_row J i a (x ∷ l) first last ((n, U) ∷ ends) s t o h k e c =
+  let me : Ref = a.runs in
+  let (m, T) = x.begins in
+  let p : Do Task = several J a x.moves T in
+  let b : State = from_count me m s in
+  let u : State = (whole (counting me) p m s).2 in
+  let r = one_by_one (counting me) (each (lane J a) l) u in
+  let (ended, others) = heads (ap (λ r. r.0) e) in
+  let (begun, rest) = heads c in
+  let run = (itself me p m s).0 in let (threads, over) = rest_stays me p b in
+  two_rows J (all_of x.moves i) (in_turn i l) (having me first s)
+  ∙ ap (λ w. quiet_row J (in_turn i l) (quiet_row J (all_of x.moves i) (having me w s))) (sym begun)
+  ∙ ap (quiet_row J (in_turn i l))
+      (in_one J i a x.moves T U b (from_count me n u) o h k (run ∙ ap (λ w. (w.1, from_count me w.0 u)) ended))
+  ∙ in_a_row J i a l (n, U) last ends u t (sym (ap (λ r. r.1.over) run) ∙ over ∙ o)
+      (ap (λ l. nth l i) (sym (ap (λ r. r.1.threads) run) ∙ threads) ∙ h)
+      (k.0, ap (get me) (sym (ap (λ r. r.1.tasks) run)) ∙ tasks_stay me me p b k ∙ k.1)
+      (ap (λ z. (z, r.1)) others ∙ ap (λ w. (each (λ (m, T). (m, got T)) ends, w)) (ap (λ r. r.1) e)) rest
+
+gave : (ends : List (Maker × Task)) → each (λ (m, T). (m, give T)) ends ≡ each at_end (each (λ (m, T). (m, got T)) ends)
+gave [] = refl
+gave (x ∷ ends) = ap (λ r. (x.0, give x.1) ∷ r) (gave ends)
+
+-- **A loop may be done in lanes.** Thread `i` stands in the state `s` before a loop: its task has this count and this record, `first`. An engine
+-- gives each iteration a lane, and they take turns as they like (`js`). If
+-- - no two lanes clash, and they have all come to their ends, with the state `t`,
+-- - and each begins as the one before it ended: the first one with `first`, and the last one ends with `last`,
+-- then the definition, one move after the other, gets to `t` too, and the task has the count and the record that the last lane ended with.
+pub loop_in_lanes : (J : Judge) (i : ℕ) (a : Thread) (l : List Iteration) (js : List ℕ) (first last : Maker × Task) (ends : List (Maker × Task))
+    (s t : State)
+    → s.over ≡ none
+    → nth s.threads i ≡ some a
+    → get a.runs s.makers ≡ some first.0
+    → get a.runs s.tasks ≡ some first.1
+    → InOrder s
+    → Apart (counting a.runs) Always s (each (lane J a) l)
+    → play (counting a.runs) js (each (lane J a) l, s) ≡ (each (λ (m, T). (m, give T)) ends, t)
+    → join (each (λ x. x.begins) l) (last ∷ []) ≡ first ∷ ends
+    → quiet_row J (in_turn i l) s ≡ having a.runs last t
+loop_in_lanes J i a l js first last ends s t o h m k (tasks, makers) far e c =
+  ap (quiet_row J (in_turn i l)) (sym (ap (λ x. record s { makers = x; tasks = put a.runs first.1 s.tasks }) (makers a.runs first.0 m)
+    ∙ ap (λ x. record s { tasks = x }) (tasks a.runs first.1 k)))
+  ∙ in_a_row J i a l first last ends s t o h (first.1, k)
+      (any_order (counted a.runs) js (each (lane J a) l) s (each (λ (m, T). (m, got T)) ends) t far (e ∙ ap (λ x. (x, t)) (gave ends))) c

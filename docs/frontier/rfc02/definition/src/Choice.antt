@@ -1,0 +1,933 @@
+-- Subtyping, and which method a call runs. Three answers: yes, no, or "can't tell", and whoever can't tell ends the run.
+-- An earlier form of these rules, as a small program in Julia, gave rc1's own answer to all 5.0 million questions that runs of `Base` had asked;
+-- tools/ask.py asks this one. Where a value shows that rc1's yes is wrong, the answer here is no.
+-- What's left out ends in "can't tell": see each `can't_tell`.
+from Prim.Native.Nat use ℕ, max, suc, zero, ◌*◌, ◌+◌, ◌-◌
+from Prim.Native.String use String
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.State use
+    Defs, Event, Ref, Text, Ty, Val, Vals, Var, abstract, adds, bits, bottom, empty, every, gap, made, more, named, only, removes, struct, tvar, typ, type, union,
+    var, vararg, varargs
+from julia.Lists use each, join, len, nth, or_else, upto
+from julia.Maps use same_ref
+from julia.Types use
+    alike, any_free, any_free_val, given, has_ty, kind_of, lower, members, no_repeats, open_ty, pack, put_ty, same_ty, same_val, super_of, union_of,
+    upper, var_ref
+from julia.Rows use Choice, Judge, Verdict, fails, holds, in_table, nobody, runs, several, unsettled, unsure
+from julia.Specific use apart as have_nothing_common, decide, more_specific
+
+-- A variable that the type on the right binds, and what the comparison found out about it so far.
+pub record Binder : Type 0 where
+  pub name : Var
+  pub pin : Option Val  -- the one thing that it can be: it stood where only an equal type will do, as in `Vector{T}`
+  pub contains : List Ty  -- what it has to contain: it stood where a subtype will do, as in `Tuple{T}`
+  pub above : List Ty  -- and what a variable that it bounds has turned out to be
+  pub within : List Ty  -- what it has to lie below, as T in `Vector{Union{T, Int}}`, which has to equal another type
+  pub fixed : Bool  -- somewhere under its `where` it stands in an invariant place, used or not. Then the diagonal rule says nothing about it
+  pub sure : Bool  -- something that had to be so said one of these. Else a method finds no value for it
+  pub maybe : List (Ty × List Ty)  -- or a later member of a `Union` said it, for this type: then it had to be so if none of these earlier ones will do
+
+-- An answer is all the ways in which it holds, the first one first, each with what the variables are then. A `Union` on the right has a way for each member
+-- that fits, and which of them is right may only show later. Unclear at the end: if none of the ways before it will do, nobody can tell.
+pub data Answer : Type 0 where
+  way : List Binder → Answer → Answer
+  no : Answer
+  unclear : Text → Answer
+
+abbrev pub yes : List Binder → Answer
+yes e = way e no
+
+abbrev pub can't_tell : String → Answer
+can't_tell s = unclear (bytes s)
+
+abbrev pub or_unclear : Text → Answer → Answer
+or_unclear why (way e others) = way e (or_unclear why others)
+or_unclear why no = unclear why
+or_unclear why (unclear w) = unclear w
+
+-- the ways of both
+abbrev pub or_try : Answer → Answer → Answer
+or_try (way e others) b = way e (or_try others b)
+or_try no b = b
+or_try (unclear why) b = or_unclear why b
+
+-- each way of the first, and then those of the second from there on
+abbrev pub and_then : Answer → (List Binder → Answer) → Answer
+and_then (way e others) f = or_try (f e) (and_then others f)
+and_then no f = no
+and_then (unclear why) f = unclear why
+
+-- the second, if the first holds in any way
+abbrev pub if_so : Answer → Answer → Answer
+if_so (way e others) b = b
+if_so no b = no
+if_so (unclear why) b = unclear why
+
+-- The two questions, each asked of smaller types or with less patience: is `a` a subtype of `b`; and are two parameters equal?
+pub record Ask : Type 0 where
+  pub below : List Binder → Ty → Ty → Answer
+  pub equal : List Binder → Val → Val → Answer
+
+-- ---- Binders, the innermost first
+
+-- does it stand where only an equal type will do?
+abbrev mutual
+  pub tight : Ref → Ty → Bool
+  tight r (var v) = false
+  tight r (named n ps) = cond (eqb n K.Tuple′) (tights r ps) (any_free (same_ref r) [] (named n ps))
+  tight r (union a b) = tight r a || tight r b
+  tight r (every (tvar q x lo hi) t) = tight r lo || tight r hi || tight r t
+  tight r (vararg t) = tight r t
+  tight r (varargs t n) = tight r t || any_free_val (same_ref r) [] n
+  tight r t = any_free (same_ref r) [] t
+
+  pub tights : Ref → Vals → Bool
+  tights r (more (typ t) vs) = tight r t || tights r vs
+  tights r (more v vs) = any_free_val (same_ref r) [] v || tights r vs
+  tights r (gap vs) = tights r vs
+  tights r empty = false
+
+-- the variable of `t where v`, before anything is known
+abbrev pub unknown : Var → Ty → Binder
+unknown v t = record { name = v; pin = none; contains = []; above = []; within = []; fixed = tight (var_ref v) t; sure = false; maybe = [] }
+
+abbrev pub found : Ref → List Binder → Option Binder
+found r [] = none
+found r (b ∷ e) = cond (same_ref r (var_ref b.name)) (some b) (found r e)
+
+abbrev pub changed : Ref → (Binder → Binder) → List Binder → List Binder
+changed r f [] = []
+changed r f (b ∷ e) = cond (same_ref r (var_ref b.name)) (f b ∷ e) (b ∷ changed r f e)
+
+abbrev pub is_bound : List Binder → Ref → Bool
+is_bound e r = elim (found r e) [ some b ↦ true | none ↦ false ]
+
+abbrev pub mentions : List Binder → Ty → Bool
+mentions e t = any_free (is_bound e) [] t
+
+abbrev pub mentions_val : List Binder → Val → Bool
+mentions_val e v = any_free_val (is_bound e) [] v
+
+-- the same answer, but nothing new about `e`
+abbrev pub apart : List Binder → Answer → Answer
+apart e a = if_so a (yes e)
+
+abbrev pub is_any : Ty → Bool
+is_any t = alike K.Any t
+
+abbrev pub is_bottom : Ty → Bool
+is_bottom bottom = true
+is_bottom _ = false
+
+-- Two parameters without variables of ours: equal types are subtypes of each other.
+abbrev pub same_param : Ask → Val → Val → Answer
+same_param J p q = cond (same_val p q) (yes []) (elim p [
+    typ t ↦ elim q [ typ u ↦ if_so (J.below [] t u) (J.below [] u t) | _ ↦ no ]
+  | _ ↦ no
+  ])
+
+-- ---- Tuples: covariant, and the last member may stand for many
+
+-- Lengths that no number says: `m` and `k` more, for a length `m` that a variable on the left stands for; and one that's never the same.
+-- They equal only themselves, and no program can make such a value.
+abbrev pub longer : ℕ → Val → Val
+longer zero m = m
+longer (suc k) m = struct bottom (more (bits K.Int64 (suc k)) (more m empty))
+abbrev pub ANY_LENGTH : Val
+ANY_LENGTH = struct bottom empty
+
+-- A tuple of open length on the left is `Tuple{Vararg{T, N}} where N`, so an N that nothing is known about can stand for its length. But only once:
+-- the next open length is another one.
+abbrev pub any_length : List Binder → Val → Answer
+any_length e (typ (var v)) = elim (found (var_ref v) e) [
+    some b ↦ elim b.pin [
+      none ↦ cond (is_any (upper v) && is_bottom (lower v)) (yes (changed (var_ref v) (λ c. record c { pin = some ANY_LENGTH; sure = true }) e)) no
+    | some x ↦ no
+    ]
+  | none ↦ no
+  ]
+any_length e n = no
+
+abbrev pub open_lengths : List Binder → ℕ
+open_lengths [] = 0
+open_lengths (b ∷ e) = elim b.pin [ some x ↦ cond (same_val x ANY_LENGTH) (suc (open_lengths e)) (open_lengths e) | none ↦ open_lengths e ]
+
+-- one type that stands for many members: asked twice, so that the diagonal rule sees that they are many
+abbrev pub many_below : Ask → List Binder → Ty → Ty → Answer
+many_below J e s t = and_then (J.below e s t) (λ e'. J.below e' s t)
+
+abbrev pub all_below : Ask → List Binder → List Val → Ty → Answer
+all_below J e [] t = yes e
+all_below J e (typ (vararg s) ∷ xs) t = many_below J e s t
+all_below J e (typ (varargs s n) ∷ xs) t = many_below J e s t
+all_below J e (typ s ∷ xs) t = and_then (J.below e s t) (λ e'. all_below J e' xs t)
+all_below J e (v ∷ xs) t = no
+
+abbrev pub counted : Ask → List Binder → List Val → Ty → Val → ℕ → Answer
+counted J e [] t n k = J.equal e (bits K.Int64 k) n
+counted J e (typ (vararg s) ∷ xs) t n k = and_then (many_below J e s t) (λ e'. any_length e' n)
+counted J e (typ (varargs s m) ∷ xs) t n k = and_then (many_below J e s t) (λ e'. J.equal e' (longer k m) n)
+counted J e (typ s ∷ xs) t n k = and_then (J.below e s t) (λ e'. counted J e' xs t n (suc k))
+counted J e (v ∷ xs) t n k = no
+
+-- What is on the left has to fit whatever its variables stand for. So `Vararg{T, N}` there may be of any length, and none is too short.
+abbrev pub tuples : Ask → List Binder → List Val → List Val → Answer
+tuples J e [] [] = yes e
+tuples J e (x ∷ xs) [] = no
+tuples J e xs (typ (vararg t) ∷ []) = all_below J e xs t
+tuples J e xs (typ (varargs t n) ∷ []) = counted J e xs t n 0
+tuples J e [] (y ∷ ys) = no
+tuples J e (typ (vararg s) ∷ xs) (y ∷ ys) = no
+tuples J e (typ (varargs s n) ∷ xs) (y ∷ ys) = no
+tuples J e (typ s ∷ xs) (typ t ∷ ys) = and_then (J.below e s t) (λ e'. tuples J e' xs ys)
+tuples J e (x ∷ xs) (y ∷ ys) = no
+
+-- all other parameters, and a tuple's own members where the tuple is a parameter: invariant
+abbrev pub all_equal_to : Ask → List Binder → List Val → Ty → Val → ℕ → Answer
+all_equal_to J e [] t n k = J.equal e (bits K.Int64 k) n
+all_equal_to J e (typ (vararg s) ∷ xs) t n k = no
+all_equal_to J e (typ (varargs s m) ∷ xs) t n k = and_then (J.equal e (typ s) (typ t)) (λ e'. J.equal e' (longer k m) n)
+all_equal_to J e (typ s ∷ xs) t n k = and_then (J.equal e (typ s) (typ t)) (λ e'. all_equal_to J e' xs t n (suc k))
+all_equal_to J e (v ∷ xs) t n k = no
+
+abbrev pub all_equal : Ask → List Binder → List Val → List Val → Answer
+all_equal J e [] [] = yes e
+all_equal J e (typ (vararg s) ∷ xs) (typ (vararg t) ∷ ys) = J.equal e (typ s) (typ t)
+all_equal J e xs (typ (varargs t n) ∷ ys) = all_equal_to J e xs t n 0
+all_equal J e (typ (vararg s) ∷ xs) ys = no
+all_equal J e (typ (varargs s m) ∷ xs) ys = no
+all_equal J e xs (typ (vararg t) ∷ ys) = no
+all_equal J e (x ∷ xs) (y ∷ ys) = and_then (J.equal e x y) (λ e'. all_equal J e' xs ys)
+all_equal J e _ _ = no
+
+-- ---- When a `where` closes: is there something that its variable can be?
+
+-- A type that no other type is below, but `Union{}`: some value has exactly this type.
+abbrev mutual
+  pub leaf : Defs → Ty → Bool
+  leaf D (named n ps) = cond (eqb n K.Tuple′) (leaves D ps)
+    (not (open_ty [] (named n ps)) && elim (nth D.types n) [ some d ↦ elim d.kind [ abstract ↦ false | _ ↦ true ] | none ↦ false ])
+  leaf D (type x) = true
+  leaf D (only x) = true
+  leaf D _ = false
+
+  pub leaves : Defs → Vals → Bool
+  leaves D empty = true
+  leaves D (more (typ t) vs) = leaf D t && leaves D vs
+  leaves D _ = false
+
+abbrev pub all_same : Ty → List Ty → Bool
+all_same t [] = true
+all_same t (u ∷ us) = same_ty t u && all_same t us
+
+-- Of a variable on the left we know whether it can only be one concrete type: then its bound is one, or it stands twice in its tuple and in no
+-- invariant place. Its new name says so, by a number. No task makes so many objects.
+abbrev pub ANY_TYPE : ℕ
+ANY_TYPE = 1000000000000
+
+abbrev pub ONE_TYPE : ℕ
+ONE_TYPE = 1000000000001
+
+-- how often it stands where a subtype will do. A member that stands for many counts twice, and of a union's members only one is there
+abbrev mutual
+  pub loose : Ref → Ty → ℕ
+  loose r (var v) = cond (same_ref r (var_ref v)) 1 0
+  loose r (named n ps) = cond (eqb n K.Tuple′) (looses r ps) 0
+  loose r (union a b) = max (loose r a) (loose r b)
+  loose r (every (tvar q x lo hi) t) = max (loose r hi) (loose r t)  -- a bound is a place of its own
+  loose r (vararg t) = 2 * loose r t
+  loose r (varargs t n) = 2 * loose r t
+  loose r _ = 0
+
+  pub looses : Ref → Vals → ℕ
+  looses r (more (typ t) vs) = loose r t + looses r vs
+  looses r (more v vs) = looses r vs
+  looses r (gap vs) = looses r vs
+  looses r empty = 0
+
+abbrev pub is_one : Defs → Var → Ty → Bool
+is_one D v a = (leaf D (upper v) || leb 2 (loose (var_ref v) a) && not (tight (var_ref v) a)) && low (lower v)
+  where
+    low : Ty → Bool
+    low bottom = true
+    low (var w) = true
+    low t = leaf D t
+
+abbrev pub leaf_or_var : Defs → Ty → Bool
+leaf_or_var D (var v) = elim (var_ref v) [ made r k ↦ not (eqb k ANY_TYPE) | _ ↦ true ]
+leaf_or_var D t = leaf D t
+
+-- `t` is a variable, and `u` its bound, or that one's
+abbrev pub is_under : Ty → Ty → Bool
+is_under (var (tvar r x lo hi)) u = same_ty hi u || is_under hi u
+is_under t u = false
+
+-- or `u` is a variable, and `t` its lower bound
+abbrev pub is_low : Ty → Ty → Bool
+is_low t (var v) = same_ty t (lower v)
+is_low t u = false
+
+-- those that no other one of them bounds
+abbrev pub topmost : List Ty → List Ty → List Ty
+topmost all [] = []
+topmost all (t ∷ ts) = cond (bounded all) (topmost all ts) (t ∷ topmost all ts)
+  where
+    bounded : List Ty → Bool
+    bounded [] = false
+    bounded (u ∷ us) = is_under t u || is_low t u || bounded us
+
+-- An argument that is a type is looked up as `TypeEgal{x}`; as an argument of one concrete type with others it counts as its kind.
+abbrev pub as_kind : Ty → Ty
+as_kind (only (typ x)) = kind_of x
+as_kind t = t
+
+-- **The diagonal rule:** `T` in `Tuple{T, T}`, if it stands in no invariant place, is one concrete type.
+abbrev pub straight : Defs → List Ty → Bool
+straight D (t ∷ (u ∷ us)) = elim (topmost (t ∷ (u ∷ us)) (t ∷ (u ∷ us))) [ a ∷ others ↦ all_same a others && leaf_or_var D a | [] ↦ false ]
+straight D ts = true
+
+-- What it contains by standing in a tuple; none: that breaks the diagonal rule. All that it has to contain counts, its lower bound too; and if that is
+-- no concrete type itself, then the variable needn't be one.
+abbrev pub contained : Defs → Binder → Option (List Ty)
+contained D b = let ts = b.contains in let lo = lower b.name in
+  cond (b.fixed || leb (len ts) 1 || not (is_bottom lo || leaf D lo)) (some ts)
+    (let all = with_low lo (join ts b.above) in
+      cond (straight D all) (some ts) (cond (straight D (each as_kind all)) (some (each as_kind ts)) none))
+  where
+    with_low : Ty → List Ty → List Ty
+    with_low bottom ts = ts
+    with_low lo ts = lo ∷ ts
+
+abbrev pub crooked : Defs → Binder → Bool
+crooked D b = elim b.pin [ some v ↦ false | none ↦ elim (contained D b) [ some ts ↦ false | none ↦ true ] ]
+
+-- What it turned out to be. None: nothing was asked of it.
+abbrev pub meant : Binder → Option Val
+meant b = elim b.pin [ some v ↦ some v | none ↦ elim (join b.contains b.above) [ [] ↦ none | t ∷ ts ↦ some (typ (union_of (no_repeats (t ∷ ts)))) ] ]
+
+-- Does what is new about a variable go with its bound? If other variables of ours stand in there, it may.
+abbrev pub news_fit : Ask → List Binder → List Binder → Bool
+news_fit J (b ∷ e) (c ∷ e') = (open_ty [] (upper c.name) || (all_go (upto (len c.contains - len b.contains) c.contains) && new_pin b.pin c.pin)) && news_fit J e e'
+  where
+    goes : Ty → Bool
+    goes t = elim (J.below [] t (upper c.name)) [ no ↦ false | _ ↦ true ]
+    all_go : List Ty → Bool
+    all_go [] = true
+    all_go (t ∷ ts) = goes t && all_go ts
+    new_pin : Option Val → Option Val → Bool
+    new_pin none (some (typ t)) = goes t
+    new_pin a b = true
+news_fit J e e' = true
+
+abbrev pub may_hold : Ask → List Binder → Answer → Bool
+may_hold J e (way e' others) = news_fit J e e' || may_hold J e others
+may_hold J e no = false
+may_hold J e (unclear why) = true
+
+abbrev pub any_holds : Ask → List Binder → List Answer → Bool
+any_holds J e [] = false
+any_holds J e (a ∷ others) = may_hold J e a || any_holds J e others
+
+-- `e` begins with the variable itself, and all of the tuple has been looked at.
+abbrev pub is_sure : Ask → List Binder → Binder → Bool
+is_sure J e b = b.sure || had_to b.maybe
+  where
+    had_to : List (Ty × List Ty) → Bool
+    had_to [] = false
+    had_to ((a, earlier) ∷ others) = not (any_holds J e (each (J.below e a) earlier)) || had_to others
+
+-- The same, for a method's static parameter. A type that was an argument gives its kind, but not where the variable bounds another one. With a lower
+-- bound that is another type there are several that would do, and the method finds none.
+abbrev pub given_as : Ask → Defs → List Binder → Binder → Option Val
+given_as J D e b = elim b.pin [ some v ↦ cond (is_sure J e b) (some v) none | none ↦ cond (is_sure J e b) (elim (as_told (join (or_else (contained D b) []) b.above)) [
+    [] ↦ below_all b.within
+  | t ∷ ts ↦ one_of (typ (union_of (kept [] (no_repeats (t ∷ ts)))))
+  ]) (below_all b.within) ]
+  where
+    -- without those that lie below another
+    kept : List Ty → List Ty → List Ty
+    kept done [] = done
+    kept done (t ∷ ts) = cond (not (open_ty [] t) && below_one (join done ts)) (kept done ts) (kept (join done (t ∷ [])) ts)
+      where
+        below_one : List Ty → Bool
+        below_one [] = false
+        below_one (u ∷ us) = elim (J.below [] t u) [ way _ _ ↦ true | _ ↦ false ] || below_one us
+    -- nothing but `Union{}` lies below two concrete types
+    below_all : List Ty → Option Val
+    below_all (t ∷ u ∷ us) = cond (leaf D t && leaf D u && not (same_ty t u)) (some (typ bottom)) (below_all (u ∷ us))
+    below_all us = none
+    as_told : List Ty → List Ty
+    as_told ts = cond (eqb (len b.within) 0 && (leb 2 (len b.contains) && not b.fixed || eqb (len b.contains) 1 && eqb (len b.above) 0)) (each as_kind ts) ts
+    one_of : Val → Option Val
+    one_of v = cond (is_bottom (lower b.name) || same_val v (typ (lower b.name))) (some v) none
+
+abbrev pub fits_pin : Ask → Option Val → List Ty → Answer
+fits_pin J (some (typ p)) (t ∷ ts) = if_so (J.below [] t p) (fits_pin J (some (typ p)) ts)
+fits_pin J (some v) (t ∷ ts) = no
+fits_pin J _ _ = yes []
+
+-- What a check of a bound found out about the variables outside isn't a second place for them in the tuple.
+abbrev pub aside : List Binder → List Binder → List Binder
+aside (b ∷ e) (c ∷ e') = cond (eqb (len c.contains) (suc (len b.contains)))
+  (record c { contains = b.contains; above = join (upto 1 c.contains) c.above } ∷ aside e e') (c ∷ aside e e')
+aside e e' = e'
+
+abbrev pub each_way : (List Binder → List Binder) → Answer → Answer
+each_way f (way e others) = way (f e) (each_way f others)
+each_way f a = a
+
+-- the second list, but no more sure of anything than the first, unless `b`
+abbrev pub sure_if : Bool → List Binder → List Binder → List Binder
+sure_if b (c ∷ e) (d ∷ e') = record d { sure = cond b d.sure c.sure } ∷ sure_if b e e'
+sure_if b e e' = e'
+
+-- A bound that is itself a variable of ours grows to hold what stands below it.
+abbrev pub below_bound : Ask → List Binder → Ty → Ty → Answer
+below_bound J e t (var w) = elim (found (var_ref w) e) [
+    some b ↦ elim b.pin [
+      none ↦ yes (changed (var_ref w) (λ c. record c { above = t ∷ c.above; sure = true }) e)
+    | some x ↦ elim x [ typ p ↦ apart e (J.below [] t p) | _ ↦ no ]
+    ]
+  | none ↦ J.below e t (var w)
+  ]
+below_bound J e t u = cond (is_any u) (yes e) (each_one e (members t []))
+  where
+    each_one : List Binder → List Ty → Answer
+    each_one e [] = yes e
+    each_one e (t ∷ ts) = and_then (each_way (aside e) (J.below e t u)) (λ e'. each_one e' ts)
+
+-- What stands in an invariant place, as T in `Vector{T}`, is one type. If its bound mentions an N from outside, as in `T<:NTuple{N, Int}`, then an open
+-- length doesn't fit it.
+abbrev pub either : Answer → Answer → Answer
+either (way e others) b = way e others
+either a b = or_try a b
+
+-- does something that we know about our variables mention this one?
+abbrev pub is_noted : List Binder → Ref → Bool
+is_noted [] r = false
+is_noted (b ∷ e) r = noted_in b.contains || noted_in b.above || noted_in b.within || in_pin b.pin || is_noted e r
+  where
+    noted_in : List Ty → Bool
+    noted_in [] = false
+    noted_in (t ∷ ts) = any_free (same_ref r) [] t || noted_in ts
+    in_pin : Option Val → Bool
+    in_pin none = false
+    in_pin (some v) = any_free_val (same_ref r) [] v
+
+-- What stands in an invariant place is one type, as `Vector` in `Type{Vector}`. If it's a `where` itself, that variable has all its values at once, and
+-- none of ours from outside can depend on it: `Type{Vector}` isn't below `Type{<:Vector{S}} where S`. Ours can only contain all that it can be.
+abbrev pub whole : (Ref → Bool) → Ty → Option Ty
+whole inner (var (tvar r x lo hi)) = cond (inner r) (whole inner hi) (some (var (tvar r x lo hi)))
+whole inner t = cond (any_free inner [] t) none (some t)
+
+abbrev pub wholes : (Ref → Bool) → List Ty → Option (List Ty)
+wholes inner [] = some []
+wholes inner (t ∷ ts) = elim (whole inner t) [ none ↦ none | some u ↦ elim (wholes inner ts) [ none ↦ none | some us ↦ some (u ∷ us) ] ]
+
+abbrev pub none_depends : (Ref → Bool) → List Binder → Option (List Binder)
+none_depends inner [] = some []
+none_depends inner (b ∷ e) = cond (elim b.pin [ some v ↦ any_free_val inner [] v | none ↦ any_free inner [] (union_of b.within) ]) none
+  (elim (wholes inner b.contains) [
+      none ↦ none
+    | some ts ↦ elim (wholes inner b.above) [
+        none ↦ none
+      | some us ↦ elim (none_depends inner e) [ none ↦ none | some e' ↦ some (record b { contains = ts; above = us } ∷ e') ]
+      ]
+    ])
+
+-- is it in there, or in the bounds of a variable in there?
+abbrev mutual
+  pub reaches : Ref → Ty → Bool
+  reaches r (var (tvar q x lo hi)) = same_ref r q || reaches r lo || reaches r hi
+  reaches r (named n ps) = reaches_one r ps
+  reaches r (union a b) = reaches r a || reaches r b
+  reaches r (every (tvar q x lo hi) t) = reaches r lo || reaches r hi || reaches r t
+  reaches r (vararg t) = reaches r t
+  reaches r (varargs t n) = reaches r t || reaches_val r n
+  reaches r (type v) = reaches_val r v
+  reaches r (only v) = reaches_val r v
+  reaches r bottom = false
+
+  pub reaches_one : Ref → Vals → Bool
+  reaches_one r (more v vs) = reaches_val r v || reaches_one r vs
+  reaches_one r (gap vs) = reaches_one r vs
+  reaches_one r empty = false
+
+  pub reaches_val : Ref → Val → Bool
+  reaches_val r (typ t) = reaches r t
+  reaches_val r v = false
+
+-- the ways in which none depends on a variable that came up inside `t`
+abbrev pub from_outside : List Binder → Ty → Answer → Answer
+from_outside e t (way e' others) = elim (none_depends (λ r. not (is_bound e r || is_noted e r || reaches r t)) e') [
+    none ↦ from_outside e t others
+  | some e2 ↦ way e2 (from_outside e t others)
+  ]
+from_outside e t a = a
+
+-- Between the bounds, as rc1 asks it: what is the lower one needs no look at the upper one, and the other way round.
+abbrev pub up_to_bounds : Ask → List Binder → Ty → Var → Answer
+up_to_bounds J e t v = cond (same_ty t (lower v)) (yes e) (below_bound J e t (upper v))
+
+abbrev pub in_bounds : Ask → List Binder → Binder → Val → Answer
+in_bounds J e b (typ t) = let v = b.name in each_way (sure_if (is_sure J (b ∷ e) b) e) (elim b.pin [
+    some x ↦ and_then (from_outside e t (up_to_bounds J e t v)) (λ e'. cond (not (eqb (open_lengths e) (open_lengths e'))) no
+      (cond (is_bottom (lower v) || same_ty t (upper v)) (yes e')
+        (cond (mentions e' (lower v)) (elim (lower v) [
+            var w ↦ yes (changed (var_ref w) (λ c. record c { within = t ∷ c.within }) e')
+          | _ ↦ can't_tell "a lower bound with a variable in it"
+          ]) (apart e' (J.below [] (lower v) t)))))
+  | none ↦ all_up_to e (members t [])
+  ])
+  where
+    all_up_to : List Binder → List Ty → Answer
+    all_up_to e [] = yes e
+    all_up_to e (u ∷ us) = and_then (up_to_bounds J e u b.name) (λ e'. all_up_to e' us)
+in_bounds J e b x = cond (is_any (upper b.name)) (yes e) no
+
+-- Is what it turned out to be, or could least be, below all that it has to lie below?
+abbrev pub stays_within : Ask → Binder → List Ty → Answer
+stays_within J b [] = yes []
+stays_within J b (u ∷ us) = if_so (elim (or_else (meant b) (typ (lower b.name))) [ typ t ↦ J.below [] t u | _ ↦ no ]) (stays_within J b us)
+
+-- If only the kinds of its types are one type, that has to fit its bound too
+abbrev pub kinds_fit : Ask → Defs → Binder → Answer
+kinds_fit J D b = elim (contained D b) [
+    some ts ↦ elim ts [ t ∷ others ↦ cond (elim b.pin [ some v ↦ true | none ↦ false ] || open_ty [] (upper b.name) || all_same t b.contains) (yes []) (J.below [] t (upper b.name)) | [] ↦ yes [] ]
+  | none ↦ yes []
+  ]
+
+abbrev pub closing : Ask → Defs → List Binder → Answer
+closing J D [] = no
+closing J D (b ∷ e) = if_so (fits_pin J b.pin (join b.contains b.above)) (if_so (stays_within J b b.within) (cond (crooked D b) no
+  (if_so (kinds_fit J D b) (elim (meant b) [ none ↦ yes e | some v ↦ in_bounds J e b v ]))))
+
+-- ---- Below
+
+-- the types of types
+abbrev pub is_kind : Ty → Bool
+is_kind t = has_ty t (K.DataType ∷ K.UnionAll ∷ K.Union ∷ K.TypeofBottom ∷ K.TypeEq ∷ K.TypeEgal ∷ [])
+
+-- `Type`, which is `Type{T} where T`
+abbrev pub is_type_type : Ty → Bool
+is_type_type (every v (type (typ (var w)))) = same_ref (var_ref v) (var_ref w) && is_any (upper v) && is_bottom (lower v)
+is_type_type _ = false
+
+-- a variable that isn't ours stands for something fixed that we know only the bounds of
+abbrev pub below_fixed : Ask → List Binder → Ty → Var → Answer
+below_fixed J e (var u) v = J.below e (upper u) (var v)
+below_fixed J e a v = J.below e a (lower v)
+
+abbrev pub below_var : Ask → List Binder → Ty → Var → Answer
+below_var J e a v = elim (found (var_ref v) e) [
+    none ↦ below_fixed J e a v
+  | some b ↦
+      let e' = changed (var_ref v) (λ c. record c { contains = a ∷ c.contains; sure = true }) e in
+      elim b.pin [ none ↦ yes e' | some x ↦ elim x [ typ p ↦ apart e' (J.below [] a p) | _ ↦ no ] ]
+  ]
+
+-- What's new after a later member did, and only that member said it
+abbrev pub noted_as_maybe : Ty → List Ty → List Binder → List Binder → List Binder
+noted_as_maybe a earlier (b ∷ e) (c ∷ e') = cond (c.sure && not b.sure) (record c { sure = false; maybe = (a, earlier) ∷ c.maybe }) c ∷ noted_as_maybe a earlier e e'
+noted_as_maybe a earlier e e' = e'
+
+-- One of these members, in their order, and those with variables that were tried before. One without variables of ours asks nothing of them: if it will
+-- do, no later one is tried.
+abbrev pub one_of_them : Ask → List Binder → Ty → List Ty → List Ty → Answer
+one_of_them J e a earlier [] = no
+one_of_them J e a earlier (b ∷ bs) = cond (mentions e b) (or_try (each_way (said earlier) (J.below e a b)) (one_of_them J e a (b ∷ earlier) bs))
+  (elim (J.below e a b) [ way e' others ↦ yes e | no ↦ one_of_them J e a earlier bs | unclear why ↦ or_unclear why (one_of_them J e a earlier bs) ])
+  where
+    said : List Ty → List Binder → List Binder
+    said [] e' = e'
+    said ts e' = noted_as_maybe a ts e e'
+
+abbrev pub below_named : Ask → Defs → List Binder → ℕ → Vals → ℕ → Vals → Answer
+below_named J D e n ps m qs = cond (eqb m K.Tuple′)
+  (cond (eqb n K.Tuple′) (tuples J e (given ps) (given qs)) no)
+  (cond (eqb n m)
+    (all_equal J e (given ps) (given qs))
+    (elim (super_of D (named n ps)) [ some s ↦ cond (is_any s) no (J.below e s (named m qs)) | none ↦ no ]))
+
+-- Each `where` on the left stands for a type of its own, also if the same one stands there twice, as in `Tuple{Vector, Vector}`, or on the right too,
+-- when one side was made from the other. So its variable gets a new name, one that no variable of ours has been compared with. No object is called
+-- so: a variable makes none.
+abbrev pub new_name : ℕ → (Ref → Bool) → Ref → Option Ref
+new_name zero taken r = none
+new_name (suc n) taken r = cond (taken r) (new_name n taken (made r (elim r [ made q k ↦ k | _ ↦ 0 ]))) (some r)
+
+abbrev pub called : Ref → Var → Var
+called r (tvar s x lo hi) = tvar r x lo hi
+
+abbrev pub product : List Ty → List Vals → List Vals
+product [] vss = []
+product (t ∷ ts) vss = join (each (more (typ t)) vss) (product ts vss)
+
+-- `a where v` with a variable called `first`, or if that is taken with one of another name: the new variable, and `a` with it
+abbrev pub renamed : (Ref → Bool) → Ref → Var → Ty → Option (Var × Ty)
+renamed taken first v a = elim (new_name 1000 taken first) [
+    none ↦ none
+  | some r ↦ some (cond (same_ref r (var_ref v)) ((v, a)) ((called r v, put_ty ((var_ref v, typ (var (called r v))) ∷ []) a)))
+  ]
+
+abbrev pub below_every : Ask → Defs → List Binder → Var → Ty → Ty → Answer
+below_every J D e v a b = elim (renamed (λ r. is_noted e r || is_bound e r) (made (var_ref v) (cond (is_one D v a) ONE_TYPE ANY_TYPE)) v a) [
+    none ↦ can't_tell "a tuple with so many members of one kind"
+  | some (w, a') ↦ J.below e a' b
+  ]
+
+-- does it bound another variable in there?
+abbrev mutual
+  pub bounds_one : Ref → Ty → Bool
+  bounds_one r (every (tvar q x lo hi) t) = any_free (same_ref r) [] lo || any_free (same_ref r) [] hi || bounds_one r t
+  bounds_one r (named n ps) = eqb n K.Tuple′ && bound_ones r ps
+  bounds_one r (union a b) = bounds_one r a || bounds_one r b
+  bounds_one r (vararg t) = bounds_one r t
+  bounds_one r (varargs t n) = bounds_one r t
+  bounds_one r t = false
+
+  pub bound_ones : Ref → Vals → Bool
+  bound_ones r (more (typ t) vs) = bounds_one r t || bound_ones r vs
+  bound_ones r (more v vs) = bound_ones r vs
+  bound_ones r vs = false
+
+-- `Tuple{T} where T<:Union{A,B}` is the union of two such types, one for A and one for B, unless T stands in an invariant place. Nor if it stands there
+-- once and bounds another variable: `(nothing, 1)` is a `Tuple{T,S} where {T<:Union{Nothing,Int}, S<:T}`. rc1 splits that too, and then finds subtypes
+-- that are none.
+abbrev pub arms : Var → Ty → List Var
+arms (tvar r x lo hi) a = cond (is_bottom lo && not (tight r a) && (leb 2 (loose r a) || not (bounds_one r a))) (each (tvar r x lo) (members hi [])) (tvar r x lo hi ∷ [])
+
+abbrev pub below_arms : Ask → Defs → List Binder → List Var → Ty → Ty → Answer
+below_arms J D e [] a b = yes e
+below_arms J D e (v ∷ vs) a b = and_then (below_every J D e v a b) (λ e'. below_arms J D e' vs a b)
+
+-- a type against a `where` on the right: what can its variable be?
+abbrev pub below_open : Ask → Defs → List Binder → Ty → Var → Ty → Answer
+below_open J D e a v b = cond (is_type_type (every v b) && is_kind a) (yes e)
+  (elim (renamed (λ r. is_noted e r || is_bound e r || any_free (same_ref r) [] a) (var_ref v) v b) [
+      none ↦ can't_tell "so many variables of one name"
+    | some (w, b') ↦ and_then (J.below (unknown w b' ∷ e) a b') (closing J D)
+    ])
+
+-- A tuple that holds unions is a union of tuples without. If no one choice of the variables on the right will do for all, each of these may have its own.
+abbrev mutual
+  pub alternatives : Ty → List Ty
+  alternatives (union a b) = join (alternatives a) (alternatives b)
+  alternatives (named n ps) = cond (eqb n K.Tuple′) (each (named n) (alternative_vals ps)) (named n ps ∷ [])
+  alternatives t = t ∷ []
+
+  pub alternative_vals : Vals → List Vals
+  alternative_vals (more (typ t) vs) = product (alternatives t) (alternative_vals vs)
+  alternative_vals (more v vs) = each (more v) (alternative_vals vs)
+  alternative_vals vs = vs ∷ []
+
+abbrev pub below_each : Ask → Defs → List Binder → List Ty → Var → Ty → Answer
+below_each J D e [] v b = yes e
+below_each J D e (a ∷ others) v b = and_then (below_open J D e a v b) (λ e'. below_each J D e' others v b)
+
+-- A rule of rc1's own: while nothing at all is known about T, `Type{Type{T}}` holds every `Type{X}`, so the kind of those is below it.
+abbrev pub open_still : List Binder → Val → Bool
+open_still e (typ (type (typ (var v)))) = elim (found (var_ref v) e) [ some b ↦ is_any (upper b.name) && is_bottom (lower b.name) && untold b | none ↦ false ]
+  where
+    untold : Binder → Bool
+    untold b = elim b.pin [ some x ↦ false | none ↦ elim (join b.contains b.above) [ [] ↦ true | t ∷ ts ↦ false ] ]
+open_still e y = false
+
+-- ---- `Type{X}` against the kinds, which are `DataType` and its like
+
+-- The members of `Type{X}` are all types that equal X, however they are written: `Int` is a DataType, but `(S where Int<:S<:Int)` equals it and is a
+-- UnionAll. So `Type{Int} <: DataType` is false and `Type{Int} <: Union{DataType, UnionAll}` is true. For the common forms of X these are the kinds
+-- that such a type can have; where rc1's rule goes further, nobody can tell here.
+
+-- Is `r` a parameter by itself, once, and in no other one?
+abbrev pub stands_once : Ref → Bool → List Val → Bool
+stands_once r seen [] = seen
+stands_once r seen (typ (var v) ∷ ps) = cond (same_ref r (var_ref v)) (not seen && stands_once r true ps) (stands_once r seen ps)
+stands_once r seen (p ∷ ps) = not (any_free_val (same_ref r) [] p) && stands_once r seen ps
+
+-- like `Vector`, or `Dict{Int}`: only other `where`s equal it
+abbrev pub is_wrapper : List Var → Ty → Bool
+is_wrapper vs (every v t) = is_wrapper (v ∷ vs) t
+is_wrapper vs (named n ps) = not (eqb n K.Tuple′) && all_once vs
+  where
+    all_once : List Var → Bool
+    all_once [] = true
+    all_once (v ∷ us) = is_bottom (lower v) && not (open_ty [] (upper v)) && stands_once (var_ref v) false (given ps) && all_once us
+is_wrapper vs t = false
+
+abbrev pub is_nominal : Ty → Bool
+is_nominal (named n ps) = not (eqb n K.Tuple′ || alike K.TypeofBottom (named n ps)) && not (open_ty [] (named n ps))
+is_nominal t = false
+
+abbrev pub all_nominal : List Ty → Bool
+all_nominal [] = true
+all_nominal (t ∷ ts) = is_nominal t && all_nominal ts
+
+abbrev pub within_kinds : List Binder → Ty → (Ty → Bool) → Answer
+within_kinds e x has = cond (has K.AnyType) (yes e) (cond (is_bottom x) (told (has K.TypeofBottom)) (cond (not (has K.UnionAll)) no (of_form x)))
+  where
+    told : Bool → Answer
+    told b = cond b (yes e) no
+    needs : Ty → Bool → Answer
+    needs k sure = cond (not (has k)) no (cond sure (yes e) (can't_tell "which kinds the types have that equal a parameter of `Type`"))
+    of_form : Ty → Answer
+    of_form (named n ps) = needs K.DataType (is_nominal (named n ps))
+    of_form (union a b) = needs K.Union (all_nominal (members (union a b) []))
+    of_form (every v t) = needs K.UnionAll (is_wrapper [] (every v t))
+    of_form (type (typ t)) = needs K.TypeEq (is_nominal t)
+    of_form (only t) = needs K.TypeEgal true
+    -- any type at all, unless its bounds leave only one
+    of_form (var v) = cond (is_bottom (lower v) && not (is_bottom (upper v))) no (needs K.UnionAll false)
+    of_form t = needs K.UnionAll false
+
+abbrev pub is_one_of : List Ty → Ty → Bool
+is_one_of [] k = false
+is_one_of (t ∷ ts) k = alike k t || is_one_of ts k
+
+abbrev pub is_member : Ty → List Ty → Bool
+is_member a [] = false
+is_member a (t ∷ ts) = same_ty a t || is_member a ts
+
+-- The left side is taken apart first, since the answer has to be yes whatever it stands for.
+abbrev pub below_by : Ask → Defs → List Binder → Ty → Ty → Answer
+below_by J D e a (var v) = below_var J e a v
+below_by J D e bottom b = yes e
+below_by J D e (union a a') b = and_then (J.below e a b) (λ e'. J.below e' a' b)
+below_by J D e (every v a) b = below_arms J D e (arms v a) a b
+below_by J D e (var u) (every v b) = or_try (below_open J D e (var u) v b) (J.below e (upper u) (every v b))
+below_by J D e a (every v b) = either (below_open J D e a v b) (elim (alternatives a) [ x ∷ (y ∷ others) ↦ below_each J D e (x ∷ (y ∷ others)) v b | _ ↦ no ])
+below_by J D e a (union b b') = cond (is_member a (members (union b b') [])) (yes e) (or_try (one_of_them J e a [] (members (union b b') [])) (elim a [
+    var v ↦ J.below e (upper v) (union b b')
+  | type x ↦ elim x [ typ t ↦ within_kinds e t (is_one_of (members (union b b') [])) | _ ↦ no ]
+  | _ ↦ no
+  ]))
+below_by J D e (var v) b = J.below e (upper v) b
+below_by J D e (type x) (type y) = J.equal e x y
+below_by J D e (type (typ t)) b = within_kinds e t (is_one_of (b ∷ []))
+below_by J D e (type x) b = no
+below_by J D e (only x) (type y) = J.equal e x y
+below_by J D e (only x) (only y) = cond (same_val x y) (yes e) no
+below_by J D e (only (typ x)) b = J.below e (kind_of x) b
+below_by J D e a (type y) = cond (alike K.TypeofBottom a) (J.equal e (typ bottom) y) (cond (open_still e y) (J.below e a K.TypeEq) (elim y [
+    typ t ↦ elim t [ var v ↦ cond (is_kind a) (some_type v) no | _ ↦ no ]
+  | _ ↦ no
+  ]))
+  where
+    -- a kind, such as `DataType`: `Type{X}` for an X of its own
+    some_type : Var → Answer
+    some_type v = let w = tvar (made (var_ref v) 0) [] bottom K.Any in below_every J D e w (type (typ (var w))) (type y)
+below_by J D e (named n ps) (named m qs) = below_named J D e n ps m qs
+below_by J D e a b = no
+
+-- ---- Equal, for a parameter on the right with variables of ours in it
+
+abbrev pub verdict : Answer → Verdict
+verdict (way e others) = holds
+verdict no = fails
+verdict (unclear why) = unsure why
+
+-- What each variable is so far, for a type that isn't a variable itself: what it was pinned to, or the one thing that it contains
+abbrev pub is_now : Binder → Option Val
+is_now b = elim b.pin [
+    some v ↦ cond (same_val v ANY_LENGTH) none (some v)
+  | none ↦ elim (meant b) [ some v ↦ elim v [ typ t ↦ elim t [ union s s' ↦ none | u ↦ some (typ u) ] | _ ↦ none ] | none ↦ none ]
+  ]
+
+abbrev pub as_now : List Binder → List (Ref × Val)
+as_now [] = []
+as_now (b ∷ e) = elim (is_now b) [ some v ↦ (var_ref b.name, v) ∷ as_now e | none ↦ as_now e ]
+
+-- and it has to stay that way
+abbrev pub held : Ty → List Binder → List Binder
+held t [] = []
+held t (b ∷ e) = cond (any_free (same_ref (var_ref b.name)) [] t)
+  (elim (is_now b) [ some v ↦ elim v [ typ u ↦ record b { within = u ∷ b.within } | _ ↦ b ] | none ↦ b ] ∷ held t e)
+  (b ∷ held t e)
+
+-- `Union{T, X}` equals `p` if `p` is below it, and each of its members below `p`: so T has to lie within `p`
+abbrev pub both_ways : Ask → Defs → List Binder → Ty → Ty → Answer
+both_ways J D e p q = and_then (from_outside e p (J.below e p q)) (under (members q []))
+  where
+    under : List Ty → List Binder → Answer
+    under [] e' = yes e'
+    under (t ∷ ts) e' = cond (not (mentions e' t)) (if_so (J.below [] t p) (under ts e')) (elim t [
+        var v ↦ under ts (changed (var_ref v) (λ c. record c { within = p ∷ c.within }) e')
+      | other ↦ let u = put_ty (as_now e') other in cond (not (mentions e' u)) (if_so (J.below [] u p) (under ts (held other e')))
+          (cond (have_nothing_common D (λ a b. verdict (J.below [] a b)) 60 u p) no (can't_tell "whether an open member of a union lies below a type"))
+      ])
+
+abbrev pub popped : List Binder → List Binder
+popped [] = []
+popped (b ∷ e) = e
+
+-- a `where` inside a parameter: the same, up to its variable's name. A method finds no value for a variable of which only an upper bound in there says something,
+-- or a lower one of a variable that stands only in tuples
+abbrev pub equal_every : Ask → List Binder → Var → Ty → Var → Ty → Answer
+equal_every J e v p w q =
+  and_then (J.equal (record { name = w; pin = some (typ (var v)); contains = []; above = []; within = []; fixed = true; sure = true; maybe = [] } ∷ e) (typ p) (typ q))
+    (λ e1. and_then (each_way (sure_if false (popped e1)) (J.equal (popped e1) (typ (upper v)) (typ (upper w))))
+      (λ e2. each_way (sure_if (tight (var_ref w) q || elim q [ named n qs ↦ false | _ ↦ true ]) e2) (J.equal e2 (typ (lower v)) (typ (lower w)))))
+
+abbrev pub equal_open : Ask → Defs → List Binder → Ty → Ty → Answer
+equal_open J D e (named n ps) (named m qs) = cond (eqb n m) (all_equal J e (given ps) (given qs)) no
+equal_open J D e (type x) (type y) = J.equal e x y
+equal_open J D e (only x) (only y) = J.equal e x y
+-- two unions are first compared member by member
+equal_open J D e (union a a') (union b b') = or_try (and_then (J.equal e (typ a) (typ b)) (λ e'. J.equal e' (typ a') (typ b'))) (both_ways J D e (union a a') (union b b'))
+equal_open J D e p (union b b') = both_ways J D e p (union b b')
+equal_open J D e (every v p) (every w q) = equal_every J e v p w q
+equal_open J D e (every v p) (named m qs) = both_ways J D e (every v p) (named m qs)
+equal_open J D e (named n ps) (every w q) = both_ways J D e (named n ps) (every w q)
+equal_open J D e p q = no
+
+abbrev pub equal_var : Ask → List Binder → Val → Var → Answer
+equal_var J e p v = elim (found (var_ref v) e) [
+    none ↦ apart e (same_param J p (typ (var v)))
+  | some b ↦ elim b.pin [ none ↦ yes (changed (var_ref v) (λ c. record c { pin = some p; sure = true }) e) | some x ↦ apart (changed (var_ref v) (λ c. record c { sure = true }) e) (same_param J x p) ]
+  ]
+
+abbrev pub equal_by : Ask → Defs → List Binder → Val → Val → Answer
+equal_by J D e p (typ (var v)) = equal_var J e p v
+equal_by J D e p q = cond (same_val p q) (yes e) (cond (mentions_val e q)
+  (elim p [ typ s ↦ elim q [ typ t ↦ equal_open J D e s t | _ ↦ no ] | _ ↦ no ])
+  (apart e (same_param J p q)))
+
+-- ---- Both, with a bound on how deep one question leads into others
+
+abbrev pub ask : ℕ → Defs → Ask
+ask zero D = record { below = λ e a b. can't_tell "types nested too deeply"; equal = λ e p q. can't_tell "types nested too deeply" }
+ask (suc n) D = record {
+  below = λ e a b. cond (is_any b) (yes e) (cond (same_ty a b && not (mentions e b)) (yes e) (below_by (ask n D) D e a b));
+  equal = λ e p q. equal_by (ask n D) D e p q;
+}
+
+abbrev pub PATIENCE : ℕ
+PATIENCE = 60
+
+abbrev pub is_below : Defs → Ty → Ty → Verdict
+is_below D a b = verdict ((ask PATIENCE D).below [] a b)
+
+-- ---- Which method
+
+-- Does a call with this tuple of types fit this signature, and what are the variables of the signature then? All the ways, as in an answer.
+pub data Fit : Type 0 where
+  fits : List Val → List Binder → Fit → Fit
+  misses : Fit
+  doubtful : Text → Fit
+
+abbrev pub or_doubtful : Text → Fit → Fit
+or_doubtful why (fits vs e others) = fits vs e (or_doubtful why others)
+or_doubtful why misses = doubtful why
+or_doubtful why (doubtful w) = doubtful w
+
+abbrev pub or_fit : Fit → Fit → Fit
+or_fit (fits vs e others) b = fits vs e (or_fit others b)
+or_fit misses b = b
+or_fit (doubtful why) b = or_doubtful why b
+
+abbrev pub fitting : List Val → Answer → Fit
+fitting vs (way e others) = fits vs e (fitting vs others)
+fitting vs no = misses
+fitting vs (unclear why) = doubtful why
+
+abbrev pub fit_closed : Ask → Defs → Var → Fit → Fit
+fit_closed J D v (fits vs (b ∷ e) others) = or_fit (fitting (or_else (given_as J D (b ∷ e) b) (typ (var v)) ∷ vs) (closing J D (b ∷ e))) (fit_closed J D v others)
+fit_closed J D v (fits vs [] others) = misses
+fit_closed J D v misses = misses
+fit_closed J D v (doubtful why) = doubtful why
+
+abbrev pub fit : Ask → Defs → List Binder → Ty → Ty → Fit
+fit J D e a (every v s) = fit_closed J D v (fit J D (unknown v s ∷ e) a s)
+fit J D e a s = fitting [] (J.below e a s)
+
+abbrev pub removed : List Event → List ℕ
+removed [] = []
+removed (removes i ∷ es) = i ∷ removed es
+removed (_ ∷ es) = removed es
+
+abbrev pub among : ℕ → List ℕ → Bool
+among n [] = false
+among n (m ∷ ms) = cond (eqb n m) true (among n ms)
+
+pub record Candidate : Type 0 where
+  pub place : ℕ  -- of its event
+  pub sig : Ty
+  pub statics : List Val
+
+-- the type of the function, first in a signature
+abbrev pub first_in : Ty → Ty
+first_in (every v t) = first_in t
+first_in (named n (more (typ t) ps)) = t
+first_in t = bottom
+
+abbrev pub not_abstract : Defs → ℕ → Bool
+not_abstract D n = elim (nth D.types n) [ some d ↦ elim d.kind [ abstract ↦ false | _ ↦ true ] | none ↦ false ]
+
+-- A quick no, which changes no answer: a method of another function, whose type has no subtypes. Without it a run takes four times as long.
+abbrev pub other_function : Defs → Ty → Ty → Bool
+other_function D (named f ps) (named g empty) = not (eqb f g) && not_abstract D g
+other_function D (only x) (named g empty) = not (is_kind (named g empty)) && not_abstract D g
+other_function D f g = false
+
+abbrev pub another : Defs → Ty → Ty → Bool
+another D a sig = other_function D (first_in a) (first_in sig)
+
+-- the methods that a call fits, among events counted from `i`; and why there may be one more. Only those that every call sees
+abbrev pub candidates : Ask → Defs → Ty → List ℕ → List Event → ℕ → List Candidate × Option Text
+candidates J D a gone [] i = ([], none)
+candidates J D a gone (adds m ∷ es) i = let (rest, doubt) = candidates J D a gone es (suc i) in
+  cond (another D a m.sig || among i gone || not (in_table none m.table)) ((rest, doubt)) (elim (fit J D [] a m.sig) [
+      fits vs _ _ ↦ (record { place = i; sig = m.sig; statics = vs } ∷ rest, doubt)
+    | misses ↦ (rest, doubt)
+    | doubtful why ↦ (rest, some why)
+    ])
+candidates J D a gone (_ ∷ es) i = candidates J D a gone es (suc i)
+
+-- One signature is more specific than another if it's a subtype and the other isn't. If they overlap, a rule of rc1's decides.
+abbrev pub beats : Ask → Defs → Ty → Ty → Verdict
+beats J D a b = decide (verdict (J.below [] b a)) fails (decide (verdict (J.below [] a b)) holds
+  (more_specific D (λ s t. verdict (J.below [] s t)) PATIENCE false [] (typ a) (typ b)))
+
+abbrev pub beats_others : Ask → Defs → Candidate → List Candidate → Verdict
+beats_others J D c [] = holds
+beats_others J D c (d ∷ ds) = cond (eqb c.place d.place) (beats_others J D c ds) (decide (beats J D c.sig d.sig) (beats_others J D c ds) fails)
+
+-- The one that beats all others. If none does, the call is ambiguous.
+abbrev pub winner : Ask → Defs → List Candidate → List Candidate → Choice
+winner J D every_one [] = several
+winner J D every_one (c ∷ cs) = elim (beats_others J D c every_one) [
+    holds ↦ runs c.place c.statics
+  | fails ↦ winner J D every_one cs
+  | unsure why ↦ unsettled why
+  ]
+
+abbrev pub picked : Ask → Defs → List Candidate → Option Text → Choice
+picked J D cs (some why) = unsettled why
+picked J D [] none = nobody
+picked J D (c ∷ []) none = runs c.place c.statics
+picked J D cs none = winner J D cs cs
+
+abbrev pub choose : Defs → ℕ → List Ty → Choice
+choose D w ts =
+  let es = upto w D.events in
+  let (cs, doubt) = candidates (ask PATIENCE D) D (named K.Tuple′ (pack (each typ ts))) (removed es) es 0 in
+  picked (ask PATIENCE D) D cs doubt
+
+-- one method, by the place of its event
+abbrev pub fit_one : Defs → ℕ → List Ty → Choice
+fit_one D i ts = elim (nth D.events i) [
+    some (adds m) ↦ elim (fit (ask PATIENCE D) D [] (named K.Tuple′ (pack (each typ ts))) m.sig) [
+      fits vs _ _ ↦ runs i vs
+    | misses ↦ nobody
+    | doubtful why ↦ unsettled why
+    ]
+  | _ ↦ nobody
+  ]
+
+abbrev pub ours : Judge
+ours = record { sub = is_below; choose = choose; fit = fit_one }

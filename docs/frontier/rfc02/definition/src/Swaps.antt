@@ -1,0 +1,132 @@
+-- Reading and writing one cell in one move: swap, replace, set once. The cell belongs to an object's field, a Memory, a global, or what a
+-- pointer points at, and they all do the same with it. The `modify` ones call a function in between, so they are in the prelude.
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.State use Cell, Ref, Ty, Val, def, empty, more, named, struct, sym, typ
+from julia.Verbs use Do, cell, definitions, give, write, ◌>>=◌, ◌>>◌
+from julia.Types use isa_type, typeof
+from julia.Rows use Judge, bool, int, settle, tuple_of, type_error, undefined_behavior, undefined_reference
+from julia.Memory use egal, memory_place, named_well, one_fits, pointerref_row, pointerset_row, target, two_fit
+from julia.Fields use changing, is_atomic_field, settable
+from julia.Globals use getglobal_row, named_in, of_binding, undefined_name, writable
+from julia.Orders use both, fitting, one_order, two_orders
+from Prim.Native.String use String
+
+-- `(old = x, success = b)`, as `@NamedTuple{old::T, success::Bool}`
+abbrev pub told : Ty → Val → Bool → Val
+told t x b = struct
+  (named K.NamedTuple′ (more (tuple_of (K.Symbol ∷ K.Symbol ∷ []) (sym (bytes "old") ∷ sym (bytes "success") ∷ []))
+    (more (typ (named K.Tuple′ (more (typ t) (more (typ K.Bool) empty)))) empty)))
+  (more x (more (bool b) empty))
+
+-- what a cell held, once it's sure that it held something
+abbrev pub held_there : Cell → Do Val
+held_there (some v) = give v
+held_there none = undefined_reference
+
+abbrev pub now : Ref → ℕ → Do Cell
+now r i = do c ← cell r i; elim c [ some x ↦ give x | none ↦ undefined_behavior "a cell that its object doesn't have" ]
+
+abbrev pub swap : Ref → ℕ → Val → Do Val
+swap r i v = do
+  c ← now r i
+  write r i (some v)
+  held_there c
+
+abbrev pub replace : Ref → ℕ → Ty → Val → Val → Do Val
+replace r i t expected v = do
+  c ← now r i
+  old ← held_there c
+  same_one ← egal old expected
+  cond same_one (do write r i (some v); give (told t old true)) (give (told t old false))
+
+abbrev pub once : Ref → ℕ → Val → Do Val
+once r i v = do
+  c ← now r i
+  elim c [ some x ↦ give (bool false) | none ↦ do write r i (some v); give (bool true) ]
+
+-- ---- The rows
+
+-- a field, and orders for a success and a failure
+abbrev pub field_place : String → Judge → Val → Val → Val → List Val → Do (Ref × ℕ × Ty)
+field_place who J x f v how = do
+  o ← two_orders who 0 how
+  settable who J x f v (λ a. fitting who "field" "written" a o.0 >> fitting who "field" "accessed" a o.1)
+
+abbrev pub swapfield_row : Judge → Val → Val → Val → List Val → Do Val
+swapfield_row J x f v how = do
+  n ← one_order "swapfield!" both 0 how
+  c ← settable "swapfield!" J x f v (λ a. fitting "swapfield!" "field" "written" a n)
+  swap c.0 c.1 v
+abbrev pub replacefield_row : Judge → Val → Val → Val → Val → List Val → Do Val
+replacefield_row J x f expected v how = do c ← field_place "replacefield!" J x f v how; replace c.0 c.1 c.2 expected v
+abbrev pub setfieldonce_row : Judge → Val → Val → Val → List Val → Do Val
+setfieldonce_row J x f v how = do c ← field_place "setfieldonce!" J x f v how; once c.0 c.1 v
+-- Before the prelude's `modify_field` calls anything: may this field be changed, with this order?
+abbrev pub modifiable : Val → Val → List Val → Do (Unit {0})
+modifiable x f how = do
+  n ← one_order "modifyfield!" both 0 how
+  D ← definitions
+  i ← changing "modifyfield!" D x f
+  fitting "modifyfield!" "field" "written" (is_atomic_field D (typeof x) i) n
+
+abbrev pub swapglobal_row : Judge → ℕ → Val → Val → Val → List Val → Do Val
+swapglobal_row J w m x v how = do
+  n ← one_order "swapglobal!" both 5 how
+  c ← writable "swapglobal!" J w m x v (of_binding "swapglobal!" "written" n)
+  old ← now c.0 0
+  write c.0 0 (some v)
+  elim old [ some u ↦ give u | none ↦ named_in "swapglobal!" m x (λ n y. undefined_name w y (def K.Module n)) ]
+
+abbrev pub global_place : String → Judge → ℕ → Val → Val → Val → List Val → Do (Ref × Ty)
+global_place who J w m x v how = do
+  o ← two_orders who 5 how
+  writable who J w m x v (of_binding who "written" o.0 >> of_binding who "accessed" o.1)
+
+abbrev pub replaceglobal_row : Judge → ℕ → Val → Val → Val → Val → List Val → Do Val
+replaceglobal_row J w m x expected v how = do c ← global_place "replaceglobal!" J w m x v how; old ← getglobal_row w m x []; replace c.0 0 c.1 expected v
+abbrev pub setglobalonce_row : Judge → ℕ → Val → Val → Val → List Val → Do Val
+setglobalonce_row J w m x v how = do c ← global_place "setglobalonce!" J w m x v how; once c.0 0 v
+
+abbrev pub memoryrefswap_row : Judge → Val → Val → Val → Val → Do Val
+memoryrefswap_row J m v order check = do
+  named_well "memoryrefswap!" m check
+  one_fits "memoryrefswap!" both "written" m order
+  c ← memory_place "memoryrefswap!" J m v
+  swap c.0 c.1 v
+abbrev pub memoryrefreplace_row : Judge → Val → Val → Val → Val → Val → Val → Do Val
+memoryrefreplace_row J m expected v success failure check = do
+  named_well "memoryrefreplace!" m check
+  two_fit "memoryrefreplace!" m success failure
+  c ← memory_place "memoryrefreplace!" J m v
+  replace c.0 c.1 c.2 expected v
+abbrev pub memoryrefsetonce_row : Judge → Val → Val → Val → Val → Val → Do Val
+memoryrefsetonce_row J m v success failure check = do
+  named_well "memoryrefsetonce!" m check
+  two_fit "memoryrefsetonce!" m success failure
+  c ← memory_place "memoryrefsetonce!" J m v
+  once c.0 c.1 v
+
+-- through a pointer, the first value there
+abbrev pub ONE : Val
+ONE = int 1
+
+abbrev pub pointerswap_row : Judge → Val → Val → Do Val
+pointerswap_row J p v = do
+  old ← pointerref_row p ONE
+  x ← pointerset_row "atomic_pointerswap" J p v ONE
+  give old
+
+abbrev pub pointerreplace_row : Judge → Val → Val → Val → Do Val
+pointerreplace_row J p expected v = do
+  D ← definitions
+  let t = target (typeof p)
+  ok ← settle (J.sub D (isa_type v) t)
+  cond (not ok) (type_error "atomic_pointerreplace" "" t v) (do
+    old ← pointerref_row p ONE
+    same_one ← egal old expected
+    cond same_one (do x ← pointerset_row "atomic_pointerreplace" J p v ONE; give (told t old true)) (give (told t old false)))

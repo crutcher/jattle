@@ -1,0 +1,551 @@
+-- Memory: arrays' elements, strings' bytes, and what raw pointers see of both. Also `===`, which looks into strings.
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.String use String
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+use julia.Names as N
+from julia.Names use name_of
+from julia.State use
+    Cell, Defs, Map, Place, Ref, Text, Ty, Val, Vals, bits, empty, entry, gap, inside, item, layout, letters, more, nowhere, primitive, ptr,
+    ref, struct, sym, typ, union
+from julia.Lists use all_of, if_some, join, len, same
+from julia.Verbs use Do, cell, definitions, give, head, new, whose, write, ◌>>=◌, ◌>>◌
+from julia.Types use alike, decl, field_types, is_named, isa_type, params, same_ty, typeof, wrapper
+from julia.Layout use Layout, concrete, element, fields_placed, layout_of, stride
+from julia.Bytes use byte_list, cut, fresh, is_pointer, of_byte_list, of_number, shifted, spliced, to_number
+from julia.Record use is_atomic, layout_record
+from julia.Written use written_place, written_val
+from julia.Rows use
+    Judge, bool, can't_happen, complain, int, not_yet, out_of_bounds, pointer_to, settle, type_error, undefined_behavior, unit
+from julia.Fields use cells, elements, filled, is_memory, loaded, memory_type, ref_type, store_of, window
+from julia.Orders use Access, fitting, order_of, reading, refused, two_orders, writing
+
+-- ---- Making a Memory
+
+abbrev pub TOO_LARGE : Text
+TOO_LARGE = bytes "invalid GenericMemory size: the number of elements is either negative or too large for system address width"
+
+-- A Memory of plain elements starts as zero bytes, where rc1's holds whatever was there. An empty one is an object like any other,
+-- where rc1 has a single empty Memory for each type: `===` can see that.
+abbrev pub memorynew_row : Val → Val → Do Val
+memorynew_row (typ t) (bits u n) = cond (not (alike K.Int64 u)) (type_error "memorynew" "" K.Int64 (bits u n)) (do
+  D ← definitions
+  cond (is_named K.GenericMemory′ t && not (has_kind (params t))) (complain K.ErrorException (bytes "GenericMemory kind must be :not_atomic or :atomic")) (elim (element D t) [
+      none ↦ type_error "memorynew" "" K.DataType (typ t)
+    | some e ↦ cond (ltb (n * (1 + stride e.1)) (2 ^ 63))
+        (do r ← new t (n * stride e.1) (all_of n (fresh D e.0)); give (ref t r))
+        (complain K.ArgumentError TOO_LARGE)
+  ]))
+  where
+    has_kind : List Val → Bool
+    has_kind (sym x ∷ _) = same x (bytes "not_atomic") || same x (bytes "atomic")
+    has_kind vs = false
+memorynew_row t n = type_error "memorynew" "" K.DataType t
+
+-- ---- References to elements. rc1's runtime checks the bounds whatever the flag says, and so does this
+
+-- `memoryref(m)`, `memoryref(m, i)`, `memoryref(ref, i)`; a last argument says whether to check bounds, and they are always checked
+abbrev pub memoryrefnew_row : List Val → Do Val
+memoryrefnew_row [] = can't_happen "memoryrefnew of nothing"
+memoryrefnew_row (m ∷ []) = cond (is_memory (typeof m)) (whole m) (no_memory K.GenericMemory′ m)
+  where
+    no_memory : ℕ → Val → Do Val
+    no_memory n v = do D ← definitions; type_error "memoryrefnew" "" (elim (wrapper D n) [ some t ↦ t | none ↦ K.Any ]) v
+    whole : Val → Do Val
+    whole (ref t r) = give (item (ref_type t) r 0)
+    whole v = can't_happen "a Memory that is no object"
+memoryrefnew_row (m ∷ (i ∷ how)) = cond (not (alike K.Int64 (typeof i))) (type_error "memoryrefnew" "" K.Int64 i)
+  (elim how [ check ∷ _ ↦ cond (alike K.Bool (typeof check)) (at m i) (type_error "memoryrefnew" "" K.Bool check) | [] ↦ at m i ])
+  where
+    at : Val → Val → Do Val
+    at (item t r e) (bits u i) = do
+      n ← elements r
+      let to = (e + i + (2 ^ 64 - 1)) % 2 ^ 64
+      cond (ltb to n) (give (item t r to)) (out_of_bounds (item t r e) (int i))
+    at (ref t r) (bits u i) = cond (not (is_memory t)) (no_ref (ref t r)) (do
+      n ← elements r
+      cond (leb 1 i && leb i n) (give (item (ref_type t) r (i - 1))) (out_of_bounds (ref t r) (int i)))
+      where
+        no_ref : Val → Do Val
+        no_ref v = do D ← definitions; type_error "memoryrefnew" "" (elim (wrapper D K.GenericMemoryRef′) [ some t ↦ t | none ↦ K.Any ]) v
+    at v i = do D ← definitions; type_error "memoryrefnew" "" (elim (wrapper D K.GenericMemoryRef′) [ some t ↦ t | none ↦ K.Any ]) v
+
+abbrev pub memoryrefoffset_row : Val → Do Val
+memoryrefoffset_row (item t r e) = give (int (e + 1))
+memoryrefoffset_row v = do D ← definitions; type_error "memoryrefoffest" "" (elim (wrapper D K.GenericMemoryRef′) [ some t ↦ t | none ↦ K.Any ]) v  -- rc1 spells it so
+
+-- `n` cells from one object to another, or within one: all are read before any is written.
+abbrev pub read_cells : Ref → ℕ → ℕ → Do (List Cell)
+read_cells r i zero = give []
+read_cells r i (suc n) = do
+  c ← cell r i
+  rest ← read_cells r (suc i) n
+  elim c [ none ↦ undefined_behavior "a copy past the end of a Memory" | some x ↦ give (x ∷ rest) ]
+
+-- What a program writes where no cell is, Julia leaves undefined.
+abbrev pub put_cell : Ref → ℕ → Cell → Do Val
+put_cell r i c = do
+  old ← cell r i
+  elim old [ some x ↦ do write r i c; give unit | none ↦ undefined_behavior "a write past the end of an object" ]
+
+abbrev pub write_cells : Ref → ℕ → List Cell → Do Val
+write_cells r i [] = give unit
+write_cells r i (c ∷ cs) = do put_cell r i c; write_cells r (suc i) cs
+
+-- ---- Addresses as numbers
+
+abbrev pub hashed : List ℕ → ℕ → ℕ
+hashed [] h = h
+hashed (x ∷ xs) h = hashed xs ((h * 1099511628211 + x + 1) % 2 ^ 58)
+
+-- An object has the address that its maker gave it. What isn't an object, such as a symbol's letters, has a number made from what it is,
+-- in the upper half: the same everywhere, and never that of an object.
+abbrev pub address_of : Place → ℕ → Do ℕ
+address_of nowhere o = give o
+address_of (inside r) o = do
+  h ← head r
+  elim h [
+      none ↦ can't_happen "a pointer into no object"
+    | some x ↦ elim x.at [ some a ↦ give ((a + o) % 2 ^ 64) | none ↦ not_yet "an address: this task has used up its own" ]
+  ]
+address_of p o = give ((2 ^ 63 + 16 * hashed (written_place [] [] p) 0 + o) % 2 ^ 64)
+
+-- A value with its pointers as plain numbers, and back: which object a number belongs to can be asked.
+abbrev mutual
+  pub flat : Val → Do Val
+  flat (ptr t p o) = do a ← address_of p o; give (ptr t nowhere a)
+  flat (struct t vs) = do us ← flat_all vs; give (struct t us)
+  flat v = give v
+
+  pub flat_all : Vals → Do Vals
+  flat_all (more v vs) = do u ← flat v; us ← flat_all vs; give (more u us)
+  flat_all (gap vs) = do us ← flat_all vs; give (gap us)
+  flat_all empty = give empty
+
+abbrev pub pointed : Ty → ℕ → Do Val
+pointed t zero = give (ptr t nowhere 0)
+pointed t (suc x) = do w ← whose (suc x); give (elim w [ some p ↦ ptr t (inside p.0) p.1 | none ↦ ptr t nowhere (suc x) ])
+
+abbrev mutual
+  pub deep : Val → Do Val
+  deep (ptr t nowhere x) = pointed t x
+  deep (struct t vs) = do us ← deep_all vs; give (struct t us)
+  deep v = give v
+
+  pub deep_all : Vals → Do Vals
+  deep_all (more v vs) = do u ← deep v; us ← deep_all vs; give (more u us)
+  deep_all (gap vs) = do us ← deep_all vs; give (gap us)
+  deep_all empty = give empty
+
+-- ---- Raw pointers. An object is seen as the bytes of its cells, one after the other
+
+abbrev pub byte_cell : Defs → Option Cell → Do ℕ
+byte_cell D (some (some v)) = do u ← flat v; elim (to_number D u) [ some x ↦ give x | none ↦ not_yet "the bytes of a value that holds references" ]
+byte_cell D (some none) = give 0  -- a reference to nothing, as rc1 has it in memory
+byte_cell D none = undefined_behavior "bytes outside the object that a pointer points into"
+
+-- `n` cells of `k` bytes each, from cell `i`, as one number
+abbrev pub gather : Defs → Ref → ℕ → ℕ → ℕ → Do ℕ
+gather D r k i zero = give 0
+gather D r k i (suc n) = do
+  c ← cell r i
+  x ← byte_cell D c
+  rest ← gather D r k (suc i) n
+  give (x + shifted k rest)
+
+abbrev pub scatter : Defs → Ty → Ref → ℕ → ℕ → ℕ → ℕ → Do Val
+scatter D t r k i zero x = give unit
+scatter D t r k i (suc n) x = elim (of_number D t (cut 0 k x)) [
+    none ↦ not_yet "bytes written over a value that holds references"
+  | some v ↦ do u ← deep v; put_cell r i (some u); scatter D t r k (suc i) n (cut k (k * n) x)
+  ]
+
+-- What an object's bytes are made of: cells of one type, so many bytes from one to the next; or a struct's fields, each with its first byte,
+-- its size and its type.
+pub data Made : Type 0 where
+  evenly : Ty → ℕ → Made
+  fields : List (ℕ × ℕ × Ty) → Made
+
+abbrev pub with_types : List (ℕ × Layout) → List Ty → List (ℕ × ℕ × Ty)
+with_types (p ∷ ps) (t ∷ ts) = (p.0, p.1.size, t) ∷ with_types ps ts
+with_types _ _ = []
+
+abbrev pub made_of : Defs → Ty → Option Made
+made_of D t = cond (alike K.String t) (some (evenly K.UInt8 1)) (elim (element D t) [
+    some e ↦ some (evenly e.0 (stride e.1))
+  | none ↦ if_some (fields_placed D t) (λ p. fields (with_types p.0 (field_types D t)))
+  ])
+
+-- with the definitions, and how many cells there are
+abbrev pub grain : Ref → Do (Defs × Made × ℕ)
+grain r = do
+  D ← definitions
+  h ← head r
+  elim h [
+      none ↦ can't_happen "a pointer into no object"
+    | some o ↦ elim (made_of D o.type) [ some g ↦ give (D, g, o.size) | none ↦ not_yet "a pointer into an object whose type has no layout" ]
+  ]
+
+-- the fields that `n` bytes from byte `o` touch, as one number, each at its place
+abbrev pub touched : ℕ → ℕ → ℕ × ℕ × Ty → Bool
+touched o n f = ltb f.0 (o + n) && ltb o (f.0 + f.1)
+
+abbrev pub gather_fields : Defs → Ref → List (ℕ × ℕ × Ty) → ℕ → ℕ → ℕ → Do ℕ
+gather_fields D r [] i o n = give 0
+gather_fields D r (f ∷ fs) i o n = do
+  rest ← gather_fields D r fs (suc i) o n
+  cond (touched o n f) (do c ← cell r i; x ← byte_cell D c; give (shifted f.0 x + rest)) (give rest)
+
+abbrev pub scatter_fields : Defs → Ref → List (ℕ × ℕ × Ty) → ℕ → ℕ → ℕ → ℕ → Do Val
+scatter_fields D r [] i o n x = give unit
+scatter_fields D r (f ∷ fs) i o n x = do
+  rest ← scatter_fields D r fs (suc i) o n x
+  cond (touched o n f) (scatter D f.2 r f.1 i 1 (cut f.0 f.1 x)) (give unit)
+
+-- after the elements of a Memory of unions stand their selectors, one byte each
+abbrev pub is_union : Ty → Bool
+is_union (union a b) = true
+is_union t = false
+abbrev pub MEMBERS : {A : Type 0} → Do A
+MEMBERS = not_yet "the bytes that say which member of a union an element holds"
+
+-- `n` bytes of an object, from byte `o`
+abbrev pub peek_object : Ref → ℕ → ℕ → Do ℕ
+peek_object r o n = do
+  g ← grain r
+  elim g.1 [
+      evenly u k ↦ cond (is_union u && ltb (g.2 * k) (o + n)) MEMBERS (do x ← gather g.0 r k (o / k) ((o % k + n + k - 1) / k); give (cut (o % k) n x))
+    | fields fs ↦ do x ← gather_fields g.0 r fs 0 o n; give (cut o n x)
+  ]
+
+abbrev pub poke_object : Ref → ℕ → ℕ → ℕ → Do Val
+poke_object r o n x = do
+  g ← grain r
+  elim g.1 [
+      evenly u k ↦ cond (is_union u && ltb (g.2 * k) (o + n)) MEMBERS (do
+        let many = (o % k + n + k - 1) / k
+        old ← gather g.0 r k (o / k) many
+        scatter g.0 u r k (o / k) many (spliced (o % k) n old x))
+    | fields fs ↦ do old ← gather_fields g.0 r fs 0 o n; scatter_fields g.0 r fs 0 o n (spliced o n old x)
+  ]
+
+-- the cell of an object that begins at byte `o`, and its type
+abbrev pub field_at : ℕ → List (ℕ × ℕ × Ty) → ℕ → Option (ℕ × Ty)
+field_at o [] i = none
+field_at o (f ∷ fs) i = cond (eqb f.0 o) (some (i, f.2)) (field_at o fs (suc i))
+
+abbrev pub cell_in : Made → ℕ → Option (ℕ × Ty)
+cell_in (evenly u k) o = cond (not (eqb k 0) && eqb (o % k) 0) (some (o / k, u)) none
+cell_in (fields fs) o = field_at o fs 0
+
+abbrev pub cell_at : Defs → Ref → ℕ → Do (Option (ℕ × Ty))
+cell_at D r o = do
+  h ← head r
+  give (elim h [ none ↦ none | some x ↦ elim (made_of D x.type) [ some g ↦ cell_in g o | none ↦ none ] ])
+
+abbrev pub peek_bytes : List ℕ → ℕ → ℕ → Do ℕ
+peek_bytes bs o n = cond (leb (o + n) (len bs)) (give (cut o n (of_byte_list bs))) (undefined_behavior "bytes past the end")
+
+-- C's own variables that a program may read. A run starts with one thread, in the default pool and not in the interactive one.
+abbrev pub POOLS : Text
+POOLS = bytes "threads in each pool"
+abbrev pub c_variable : Text → Option ℕ
+c_variable x = cond (same x (bytes "jl_n_threads")) (some 1) (cond (same x POOLS) (some (2 ^ 32)) none)
+
+abbrev pub peek : Place → ℕ → ℕ → Do ℕ
+peek (inside r) o n = peek_object r o n
+peek (letters x) o n = peek_bytes (join x (0 ∷ [])) o n
+peek (layout t) o n = do
+  D ← definitions
+  elim (layout_record D t) [
+      some x ↦ cond (leb (o + n) x.1) (give (cut o n x.0)) (undefined_behavior "a read past the end of a layout record")
+    | none ↦ can't_happen "the layout record of a type that has none"
+    ]
+peek nowhere o n = undefined_behavior "a read through a pointer to nothing"
+peek (entry N.jl_gc_have_pending_finalizers) o n = give 0
+peek (entry f) o n = elim (c_variable (name_of f)) [ some x ↦ give (cut o n x) | none ↦ not_yet "the bytes of something in C" ]
+
+abbrev pub poke : Place → ℕ → ℕ → ℕ → Do Val
+poke (inside r) o n x = poke_object r o n x
+poke nowhere o n x = undefined_behavior "a write through a pointer to nothing"
+poke _ o n x = undefined_behavior "a write to what never changes"
+
+-- `Ptr{T}`'s T
+abbrev pub target : Ty → Ty
+target t = elim (params t) [ typ u ∷ _ ↦ u | _ ↦ K.Any ]
+
+-- types whose values have more in them than their fields: no pointer reads or writes one
+abbrev pub hides_more : Ty → Bool
+hides_more t = is_memory t || is_named K.Array′ t || alike K.String t || alike K.Symbol t || alike K.SimpleVector t || alike K.Module t
+
+-- What a program may use a `Ptr{T}` for: T is Any, or it has a layout. In one move, only for 1, 2, 4, 8 or 16 bytes.
+abbrev pub pointer_fits : String → Val → Bool → Do (Unit {0})
+pointer_fits who (ptr t p o) at_once = do
+  D ← definitions
+  cond (alike K.Any (target t)) (give tt)
+    (cond (not (concrete D (target t)) || hides_more (target t)) (complain K.ErrorException (join (bytes who) (bytes ": invalid pointer")))
+    (elim (layout_of D (target t)) [
+        none ↦ not_yet "a type nested so deep"
+      | some l ↦ cond (not l.inline) (not_yet "an object's own bytes, through a pointer")
+          (cond (at_once && not (eqb l.size 0 || eqb l.size 1 || eqb l.size 2 || eqb l.size 4 || eqb l.size 8 || eqb l.size 16))
+            (complain K.ErrorException (join (bytes who) (bytes ": invalid pointer for atomic operation"))) (give tt))
+      ]))
+pointer_fits who v at_once = do D ← definitions; type_error who "" (elim (wrapper D K.Ptr′) [ some t ↦ t | none ↦ K.Any ]) v
+
+-- The `i`th value of type `T` from a pointer. If `T` is a reference, the cell itself.
+abbrev pub pointerref_row : Val → Val → Do Val
+pointerref_row (ptr t (entry (N.other x)) o) (bits _ i) = cond (same x (bytes "jl_n_threads_per_pool")) (give (ptr (target t) (entry (N.other POOLS)) 0))
+  (do n ← peek (entry (N.other x)) (o + (i - 1) * 4) 4; give (bits (target t) n))
+pointerref_row (ptr t p o) (bits _ i) = do
+  D ← definitions
+  elim (layout_of D (target t)) [
+      none ↦ not_yet "a type nested so deep"
+    | some l ↦ cond (l.inline && not l.pointers)
+        (do
+          x ← peek p ((o + (i + (2 ^ 64 - 1)) * stride l) % 2 ^ 64) l.size
+          elim (of_number D (target t) x) [ some v ↦ deep v | none ↦ not_yet "a value of this type from bytes" ])
+        (elim p [
+            inside r ↦ do
+              c ← cell_at D r ((o + (i + (2 ^ 64 - 1)) * stride l) % 2 ^ 64)
+              elim c [ some x ↦ do y ← cell r x.0; loaded y | none ↦ not_yet "a reference read where no cell begins" ]
+          | _ ↦ undefined_behavior "a reference read from no object"
+          ])
+  ]
+pointerref_row p i = type_error "pointerref" "" K.Any p
+
+-- `who` is the primitive that an exception names
+abbrev pub pointerset_row : String → Judge → Val → Val → Val → Do Val
+pointerset_row who J (ptr t p o) v (bits _ i) = do
+  D ← definitions
+  ok ← settle (J.sub D (isa_type v) (target t))
+  cond ok
+    (elim (layout_of D (target t)) [
+        none ↦ not_yet "a type nested so deep"
+      | some l ↦ cond (not l.inline || l.pointers) (to_cell D l) (do
+          u ← flat v
+          elim (to_number D u) [
+              some x ↦ do poke p ((o + (i + (2 ^ 64 - 1)) * stride l) % 2 ^ 64) l.size x; give (ptr t p o)
+            | none ↦ to_cell D l
+            ])
+    ])
+    (type_error who "" (target t) v)
+  where
+    -- a value with references goes into a cell of its type
+    to_cell : Defs → Layout → Do Val
+    to_cell D l = elim p [
+        inside r ↦ do
+          c ← cell_at D r ((o + (i + (2 ^ 64 - 1)) * stride l) % 2 ^ 64)
+          elim c [ some x ↦ do put_cell r x.0 (some v); give (ptr t (inside r) o) | none ↦ not_yet "a reference written where no cell begins" ]
+      | _ ↦ undefined_behavior "a reference written into no object"
+      ]
+pointerset_row who J p v i = type_error who "" K.Any p
+
+-- ---- Elements of a Memory
+
+-- Where an element stands: in a cell, or in bytes behind a pointer, if it's seen through a window that shows another type.
+pub data Stands : Type 0 where
+  in_cell : Ref → ℕ → Stands
+  behind : Val → Stands
+
+abbrev pub seen_through : Defs → Ty → Place → ℕ → Do Stands
+seen_through D u (inside q) o = do
+  c ← cell_at D q o
+  give (elim c [ some x ↦ cond (same_ty x.1 u) (in_cell q x.0) (behind (ptr (pointer_to u) (inside q) o)) | none ↦ behind (ptr (pointer_to u) (inside q) o) ])
+seen_through D u p o = give (behind (ptr (pointer_to u) p o))
+
+-- of a `MemoryRef`: its second parameter
+abbrev pub element_type : Ty → Ty
+element_type t = elim (params t) [ _ ∷ ps ↦ elim ps [ typ u ∷ _ ↦ u | _ ↦ K.Any ] | _ ↦ K.Any ]
+
+-- Element `e` of a Memory, seen at type `t`, that has any at all; and the type of its elements. Only through a window does it matter how many
+-- bytes one takes.
+abbrev pub element_of : Ty → Ref → ℕ → Do (Stands × Ty)
+element_of t r e = do
+  D ← definitions
+  s ← store_of r
+  elim s [
+      cells n ↦ cond (eqb n 0) (out_of_bounds (ref (memory_type t) r) (int 1)) (give (in_cell r e, element_type t))
+    | window p o n ↦ cond (eqb n 0) (out_of_bounds (ref (memory_type t) r) (int 1)) (elim (element D (memory_type t)) [
+        none ↦ not_yet "a Memory of such elements"
+      | some u ↦ do c ← seen_through D u.0 p (o + e * stride u.1); give (c, u.0)
+      ])
+  ]
+
+abbrev pub FIRST : Val
+FIRST = int 1
+
+-- What an access to an element names after the values that it needs: a `MemoryRef`, one order or two, and whether to check bounds. The last
+-- one changes nothing here: only making a `MemoryRef` checks.
+abbrev pub is_item : Val → Bool
+is_item (item t r e) = true
+is_item v = false
+
+abbrev pub item_type : Val → Ty
+item_type (item t r e) = t
+item_type v = K.Any
+
+abbrev pub named_well : String → Val → Val → Do (Unit {0})
+named_well who m check = do
+  D ← definitions
+  cond (is_item m) (cond (alike K.Bool (typeof check)) (give tt) (type_error who "" K.Bool check))
+    (type_error who "" (elim (wrapper D K.GenericMemoryRef′) [ some t ↦ t | none ↦ K.Any ]) m)
+
+abbrev pub one_fits : String → Access → String → Val → Val → Do (Unit {0})
+one_fits who a done m order = do n ← order_of who a order; fitting who "memory" done (is_atomic (item_type m)) n
+
+abbrev pub two_fit : String → Val → Val → Val → Do (Unit {0})
+two_fit who m success failure = do
+  o ← two_orders who 0 (success ∷ (failure ∷ []))
+  cond (not (is_atomic (item_type m)) && not (eqb o.1 0)) (refused (bytes "invalid atomic ordering")) (do
+    fitting who "memory" "written" (is_atomic (item_type m)) o.0
+    fitting who "memory" "accessed" (is_atomic (item_type m)) o.1)
+
+abbrev pub memoryrefget_row : Val → Val → Val → Do Val
+memoryrefget_row m order check = do
+  named_well "memoryrefget" m check
+  one_fits "memoryrefget" reading "accessed" m order
+  elim m [
+      item t r e ↦ do
+        c ← element_of t r e
+        elim c.0 [ in_cell q i ↦ do x ← cell q i; loaded x | behind p ↦ pointerref_row p FIRST ]
+    | _ ↦ can't_happen "no `MemoryRef`"
+    ]
+
+-- An element and its type, once it's sure that `v` may be put there.
+abbrev pub element_for : String → Judge → Val → Val → Do (Stands × Ty)
+element_for who J (item t r e) v = do
+  D ← definitions
+  c ← element_of t r e
+  ok ← settle (J.sub D (isa_type v) c.1)
+  cond ok (give c) (type_error who "" c.1 v)
+element_for who J m v = can't_happen "no `MemoryRef`"
+
+abbrev pub memoryrefset_row : Judge → Val → Val → Val → Val → Do Val
+memoryrefset_row J m v order check = do
+  named_well "memoryrefset!" m check
+  one_fits "memoryrefset!" writing "written" m order
+  c ← element_for "memoryrefset!" J m v
+  elim c.0 [ in_cell q i ↦ do put_cell q i (some v); give v | behind p ↦ do x ← pointerset_row "memoryrefset!" J p v FIRST; give v ]
+
+-- its cell, for what reads and writes in one move
+abbrev pub memory_place : String → Judge → Val → Val → Do (Ref × ℕ × Ty)
+memory_place who J m v = do
+  c ← element_for who J m v
+  elim c.0 [ in_cell q i ↦ give (q, i, c.1) | behind p ↦ not_yet "a swap in a Memory that shows another type's bytes" ]
+
+abbrev pub memoryrefunset_row : Val → Val → Val → Do Val
+memoryrefunset_row m order check = do
+  named_well "memoryrefunset!" m check
+  one_fits "memoryrefunset!" writing "written" m order
+  elim m [
+      item t r e ↦ do
+        D ← definitions
+        c ← element_of t r e
+        -- a plain element stays what it is: only a reference can be taken away
+        elim c.0 [ in_cell q i ↦ elim (fresh D c.1) [ some v ↦ give unit | none ↦ do put_cell q i none; give unit ] | behind p ↦ give unit ]
+    | _ ↦ can't_happen "no `MemoryRef`"
+    ]
+
+abbrev pub isassigned_row : Val → Val → Val → Do Val
+isassigned_row m order check = do
+  named_well "memoryref_isassigned" m check
+  one_fits "memoryref_isassigned" reading "accessed" m order
+  elim m [
+      item t r e ↦ do
+        s ← store_of r
+        elim s [ cells n ↦ do c ← cell r e; give (filled c) | window p o n ↦ give (bool (ltb e n)) ]
+    | _ ↦ can't_happen "no `MemoryRef`"
+    ]
+
+-- `n` elements of type `u`, `k` bytes each, from one place to another. If both places are cells of this type, the cells themselves: so what
+-- has no bytes, such as a reference, goes along.
+abbrev pub cells_at : Defs → Ty → Place → ℕ → Do (Option (Ref × ℕ))
+cells_at D u (inside r) o = do c ← cell_at D r o; give (elim c [ some x ↦ cond (same_ty x.1 u) (some (r, x.0)) none | none ↦ none ])
+cells_at D u p o = give none
+
+abbrev pub move_elements : Defs → Ty → ℕ → ℕ → Place → ℕ → Place → ℕ → Do Val
+move_elements D u k n p o q i = do
+  a ← cells_at D u p o
+  b ← cells_at D u q i
+  elim a [
+      none ↦ in_bytes
+    | some x ↦ elim b [ none ↦ in_bytes | some y ↦ do cs ← read_cells y.0 y.1 n; write_cells x.0 x.1 cs ]
+    ]
+  where
+    in_bytes : Do Val
+    in_bytes = do x ← peek q i (n * k); poke p o (n * k) x
+
+-- `memmove`: `n` bytes. The source's own cells say what they are made of
+abbrev pub move_bytes : Place → ℕ → Place → ℕ → ℕ → Do Val
+move_bytes p o (inside r) i n = do
+  g ← grain r
+  elim g.1 [
+      evenly u k ↦ cond (eqb (n % k) 0) (move_elements g.0 u k (n / k) p o (inside r) i) (do x ← peek (inside r) i n; poke p o n x)
+    | fields fs ↦ do x ← peek (inside r) i n; poke p o n x
+  ]
+move_bytes p o q i n = do x ← peek q i n; poke p o n x
+
+-- The same bits, seen as another type of the same width. Of a byte, a `Bool` keeps the lowest bit.
+abbrev pub primitive_bits : Defs → Ty → Option ℕ
+primitive_bits D t = elim (decl D t) [ some d ↦ elim d.kind [ primitive n ↦ some n | _ ↦ none ] | none ↦ none ]
+
+abbrev pub bitcast_row : Val → Val → Do Val
+bitcast_row (typ t) v = do
+  D ← definitions
+  elim (primitive_bits D t) [
+      none ↦ cond (elim (decl D t) [ some d ↦ true | none ↦ false ]) (complain K.ErrorException (bytes "bitcast: target type not a leaf primitive type"))
+        (type_error "bitcast" "" K.DataType (typ t))
+    | some n ↦ elim (primitive_bits D (typeof v)) [
+        none ↦ complain K.ErrorException (bytes "bitcast: value not a primitive type")
+      | some m ↦ cond (not (eqb n m)) (complain K.ErrorException (bytes "bitcast: argument bitsize does not match bitsize of target type")) (seen_as v)
+      ]
+    ]
+  where
+    seen_as : Val → Do Val
+    seen_as (ptr u p o) = cond (is_pointer t) (give (ptr t p o)) (do a ← address_of p o; give (bits t a))
+    seen_as (bits u x) = cond (is_pointer t) (pointed t x) (give (bits t (cond (alike K.Bool t) (x % 2) x)))
+    seen_as u = can't_happen "a number that isn't one"
+bitcast_row t v = type_error "bitcast" "" K.DataType t
+
+-- ---- `===`. Two values are the same if they're written the same, a String by its bytes
+
+abbrev mutual
+  pub strings_in : Val → List Ref → List Ref
+  strings_in (struct t vs) rest = strings_of vs rest
+  strings_in (ref t r) rest = cond (alike K.String t) (r ∷ rest) rest
+  strings_in v rest = rest
+
+  pub strings_of : Vals → List Ref → List Ref
+  strings_of empty rest = rest
+  strings_of (more v vs) rest = strings_in v (strings_of vs rest)
+  strings_of (gap vs) rest = strings_of vs rest
+
+abbrev pub bytes_of : List Cell → List ℕ
+bytes_of [] = []
+bytes_of (some (bits t b) ∷ cs) = b ∷ bytes_of cs
+bytes_of (_ ∷ cs) = 0 ∷ bytes_of cs
+
+-- the bytes of a String, or of a Memory of bytes
+abbrev pub read_text : Ref → Do Text
+read_text r = do
+  s ← store_of r
+  elim s [
+      cells n ↦ do cs ← read_cells r 0 n; give (bytes_of cs)
+    | window p o n ↦ cond (eqb n 0) (give []) (do x ← peek p o n; give (byte_list n x))
+    ]
+
+abbrev pub texts : List Ref → Do (Map Text)
+texts [] = give []
+texts (r ∷ rs) = do
+  x ← read_text r
+  rest ← texts rs
+  give ((r, x) ∷ rest)
+
+abbrev pub egal : Val → Val → Do Bool
+egal v w = do
+  m ← texts (strings_in v (strings_in w []))
+  give (same (written_val m [] v) (written_val m [] w))

@@ -1,0 +1,66 @@
+-- Atomic orders. Every access here is as strong as the strongest. So all that a program can see of an order that it names is when Julia
+-- refuses it: a word that it doesn't know for such an access, or an order that doesn't fit the place.
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.State use Text, Val, sym
+from julia.Lists use join, same
+from julia.Verbs use Do, give, ◌>>=◌
+from julia.Rows use complain, type_error
+
+pub data Access : Type 0 where
+  reading : Access
+  writing : Access
+  both : Access  -- in one move
+
+abbrev pub may_read : Access → Bool
+may_read writing = false
+may_read _ = true
+abbrev pub may_write : Access → Bool
+may_write reading = false
+may_write _ = true
+
+-- rc1's numbers, the weaker the smaller, and 0 for `:not_atomic`; none: no order for such an access
+abbrev pub strength : Access → Text → Option ℕ
+strength a x =
+  cond (same x (bytes "not_atomic")) (some 0)
+  (cond (same x (bytes "unordered")) (elim a [ both ↦ none | _ ↦ some 1 ])
+  (cond (same x (bytes "monotonic")) (some 2)
+  (cond (same x (bytes "acquire")) (cond (may_read a) (some 4) none)
+  (cond (same x (bytes "release")) (cond (may_write a) (some 5) none)
+  (cond (same x (bytes "acquire_release")) (cond (may_read a && may_write a) (some 6) none)
+  (cond (same x (bytes "sequentially_consistent")) (some 7) none))))))
+
+abbrev pub refused : {A : Type 0} → Text → Do A
+refused x = complain K.ConcurrencyViolationError x
+
+abbrev pub order_of : String → Access → Val → Do ℕ
+order_of who a (sym x) = elim (strength a x) [ some n ↦ give n | none ↦ refused (bytes "invalid atomic ordering") ]
+order_of who a v = type_error who "" K.Symbol v
+
+-- the order after an access's own arguments, or `default` if none is given
+abbrev pub one_order : String → Access → ℕ → List Val → Do ℕ
+one_order who a default [] = give default
+one_order who a default (o ∷ _) = order_of who a o
+
+-- Two, where the writing may fail: for a success, and for a failure, which only reads and can't be the stronger one.
+abbrev pub two_orders : String → ℕ → List Val → Do (ℕ × ℕ)
+two_orders who default [] = give (default, default)
+two_orders who default (o ∷ os) = do
+  s ← order_of who both o
+  f ← elim os [ [] ↦ give s | p ∷ _ ↦ order_of who reading p ]
+  cond (ltb s f) (refused (bytes "invalid atomic ordering")) (give (s, f))
+
+-- Does it fit a place that is atomic, or one that isn't? "setfield!: atomic field cannot be written non-atomically"
+abbrev pub fitting : String → String → String → Bool → ℕ → Do (Unit {0})
+fitting who place done atomic n = cond (eqb n 0)
+  (cond atomic (refused (said ": atomic " " non-atomically")) (give tt))
+  (cond atomic (give tt) (refused (said ": non-atomic " " atomically")))
+  where
+    said : String → String → Text
+    said a b = join (bytes who) (join (bytes a) (join (bytes place) (join (bytes " cannot be ") (join (bytes done) (bytes b)))))

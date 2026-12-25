@@ -1,0 +1,149 @@
+-- An engine may throw objects away, as long as it stops when it needs one that is gone. Then whatever it answers is right.
+-- The definitions come first: `careful`, `Dropped` and `sweep`. The theorems are `nobody_sees`, `swept` and `it_answers`.
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
+from julia.State use Map, Ref, State
+from julia.Maps use get, get-put, get-put_other, same_ref, side_is, side_self
+from julia.Verbs use
+    Do, Got, Touch, begin, define, find_cell, find_head, give, got, known, load, locate, look, looks, make, makes, next_name, perform, reads,
+    searches, stop, stopped, store, stored, threw, throw, touches, with_defs, with_new, with_task, writes
+from julia.Commute use Verb, acts, beginning, by_verbs, loading, looking, making, storing
+
+-- Is there an object of that name?
+abbrev pub there : State → Ref → Bool
+there t r = elim (get r t.heap) [ none ↦ false | some _ ↦ true ]
+
+-- `perform`, by an engine that has thrown objects away: where it needs one that isn't there, it gives up, with `none`.
+-- It gives up at every search for an address too. For it can't be sure: one of those that are gone may have held that address, even if one that
+-- is there holds it as well. That never happens, since no two objects overlap; but nothing here says so, and it would have to be proved of
+-- every state that a program gets to. Until then a program that turns numbers into pointers needs an engine that keeps all objects.
+abbrev pub careful : {A : Type 0} → Ref → Do A → State → Option (Got A × State)
+careful me (give a) t = some (got a, t)
+careful me (throw e) t = some (threw e, t)
+careful me (stop w) t = some (stopped w, t)
+careful me (load r i k) t = cond (there t r) (careful me (k (find_cell r i t)) t) none
+careful me (store r i c k) t = cond (there t r) (careful me k (stored r i c t)) none
+careful me (look r k) t = cond (there t r) (careful me (k (find_head r t)) t) none
+careful me (locate n k) t = none
+careful me (make T n h k) t = careful me (k (next_name me t)) (with_new me T n h t)
+careful me (begin r T k) t = careful me k (with_task me r T t)
+careful me (known k) t = careful me (k t.defs) t
+careful me (define ts ms es k) t = careful me k (with_defs ts ms es t)
+
+-- `t` is `s` without some of its objects: each is gone or as it was, and nothing else differs.
+pub record Dropped (s t : State) : Type 0 where
+  pub heap : (r : Ref) → (get r t.heap ≡ none) ⊎ (get r t.heap ≡ get r s.heap)
+  pub rest : t ≡ record s { heap = t.heap }
+
+-- the entries whose names pass
+abbrev pub passing : {A : Type 0} → (Ref → Bool) → Map A → Map A
+passing keep [] = []
+passing keep ((r, a) ∷ m) = cond (keep r) ((r, a) ∷ passing keep m) (passing keep m)
+
+-- Throws objects away: only those whose names pass stay.
+abbrev pub sweep : (Ref → Bool) → State → State
+sweep keep s = record s { heap = passing keep s.heap }
+
+-- ---- Sweeping
+
+get-passing : {A : Type 0} (keep : Ref → Bool) (r : Ref) (m : Map A) → get r (passing keep m) ≡ cond (keep r) (get r m) none
+get-passing keep r [] = grind
+get-passing keep r ((h, a) ∷ m) = grind (side_is r h, side_self, get-passing keep r m)
+
+-- A sweep, whatever it chooses and whenever it is done, only drops objects.
+pub swept : (keep : Ref → Bool) (s t : State) → Dropped s t → Dropped s (sweep keep t)
+swept keep s t d = record { heap = λ r. grind (get-passing keep r t.heap, d.heap r); rest = grind (d.rest) }
+
+-- ---- When it answers
+
+-- Each object that is read, written or looked at is there: from the start, or because it was made before. And no address is searched for.
+abbrev pub all_there : (Ref → Bool) → List Touch → Bool
+all_there is [] = true
+all_there is (reads r i ∷ l) = is r && all_there is l
+all_there is (writes r i ∷ l) = is r && all_there is l
+all_there is (looks r ∷ l) = is r && all_there is l
+all_there is (searches ∷ l) = false
+all_there is (makes r g ∷ l) = all_there (λ x. same_ref x r || is x) l
+all_there is (_ ∷ l) = all_there is l
+
+-- the same for one touch
+abbrev found : Touch → State → Bool
+found (reads r i) t = there t r
+found (writes r i) t = there t r
+found (looks r) t = there t r
+found searches t = false
+found _ t = true
+
+first_found : (me : Ref) (v : Verb) (t : State) (l : List Touch)
+    → all_there (there t) ((acts me v t).2 ∷ l) ≡ (found (acts me v t).2 t && all_there (there (acts me v t).1) l)
+first_found me (storing r i c) t l =
+  ap (λ is. there t r && all_there is l) (fun_ext (λ x. grind (side_is x r, side_self, get-put, get-put_other)))
+first_found me (making T n h) t l =
+  ap (λ is. all_there is l) (fun_ext (λ x. grind (side_is x (next_name me t), side_self, get-put, get-put_other)))
+first_found me (beginning r T) t l = ap (λ is. all_there is l) (fun_ext (λ x. grind))
+first_found me v t l = refl
+
+-- It answers exactly if each object that the program needs is there, and then with what `perform` answers.
+pub when_it_answers : {A : Type 0} (me : Ref) (p : Do A) (t : State)
+    → careful me p t ≡ cond (all_there (there t) (touches me p t)) (some (perform me p t)) none
+when_it_answers me (load r i k) t = grind (when_it_answers me (k (find_cell r i t)) t)
+when_it_answers me (store r i c k) t =
+  rw (first_found me (storing r i c) t (touches me k (stored r i c t))) (grind (when_it_answers me k (stored r i c t)))
+when_it_answers me (look r k) t = grind (when_it_answers me (k (find_head r t)) t)
+when_it_answers me (make T n h k) t = rw (first_found me (making T n h) t _) (when_it_answers me (k _) _)
+when_it_answers me (begin r T k) t = rw (first_found me (beginning r T) t _) (when_it_answers me k _)
+when_it_answers me (known k) t = when_it_answers me (k _) t
+when_it_answers me (define ts ms es k) t = when_it_answers me k _
+when_it_answers me p t = refl
+
+-- So it doesn't give up when nothing is missing.
+pub it_answers : {A : Type 0} (me : Ref) (p : Do A) (s : State)
+    → all_there (there s) (touches me p s) ≡ true
+    → careful me p s ≡ some (perform me p s)
+it_answers me p s e = when_it_answers me p s ∙ rw e
+
+-- ---- What it answers
+
+-- one verb, in `s` and in `t`
+alike : (me : Ref) (v : Verb) (s t : State)
+    → Dropped s t
+    → found (acts me v t).2 t ≡ true
+    → ((acts me v s).0 ≡ (acts me v t).0) × Dropped (acts me v s).1 (acts me v t).1
+alike me (loading r i) s t d e = (grind (d.heap r, e), d)
+alike me (looking r) s t d e = (grind (d.heap r, e), d)
+alike me (storing r i c) s t d e =
+  (refl, record { heap = λ x. grind (d.heap x, e, side_is x r, side_self, get-put, get-put_other); rest = grind (d.rest) })
+alike me (making T n h) s t d e =
+  (grind (d.rest), record {
+    heap = λ x. grind (d.heap x, d.rest, side_is x (next_name me t), side_self, get-put, get-put_other);
+    rest = grind (d.rest);
+  })
+alike me v s t d e = (grind (d.rest), record { heap = λ x. grind (d.heap x, d.rest); rest = grind (d.rest) })
+
+all_alike : {A : Type 0} (me : Ref) (p : Do A) (s t : State)
+    → Dropped s t
+    → all_there (there t) (touches me p t) ≡ true
+    → ((perform me p s).0 ≡ (perform me p t).0) × Dropped (perform me p s).1 (perform me p t).1
+all_alike me = by_verbs me
+  (λ f l s. (t : State) → Dropped s t → all_there (there t) (l t) ≡ true → ((f s).0 ≡ (f t).0) × Dropped (f s).1 (f t).1)
+  (λ g s t d e. (refl, d))
+  (λ v k s ih t d e.
+    let t' = (acts me v t).1 in
+    let l = touches me (k (acts me v t).0) t' in
+    let (one, others) : (found (acts me v t).2 t ≡ true) × (all_there (there t') l ≡ true) = grind (e, first_found me v t l) in
+    let (same, d') = alike me v s t d one in
+    rw same ((rw same at ih) t' d' others))
+
+-- **Whatever it answers is what `perform` answers where nothing was thrown away.** The state that it is left with is right too, but for
+-- objects that are missing.
+pub nobody_sees : {A : Type 0} (me : Ref) (p : Do A) (s t : State)
+    → Dropped s t
+    → (a : Got A) (t' : State)
+    → careful me p t ≡ some (a, t')
+    → ((perform me p s).0 ≡ a) × Dropped (perform me p s).1 t'
+nobody_sees me p s t d a t' e =
+  let (all, same) : (all_there (there t) (touches me p t) ≡ true) × (perform me p t ≡ (a, t')) = grind (when_it_answers me p t, e) in
+  rw same at (all_alike me p s t d all)
