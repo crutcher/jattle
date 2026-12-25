@@ -1,0 +1,290 @@
+//! Tasks: `task.c`, for one thread. A task that waits is its frames, its registers and its handlers, moved aside as data.
+//!
+//! The machine runs inside itself where a C function calls Julia (`nested`), and a task can only be moved as far down as the run it is
+//! in. So every frame above a run's floor belongs to the task that runs in it, and a task keeps in `root` the run that it has to return
+//! to: 0 if it was started by a switch, when its end is the end of the task. A return to a run that isn't the innermost has no answer.
+
+use crate::cfuncs::C;
+use crate::kernel::{K, R, Stop};
+use crate::mem::{UNSET, Val};
+use crate::step::{Frame, Handler};
+use crate::{gave_up, not_supported};
+
+/// Offsets in a `Task`.
+const RESULT: u64 = 32;
+const SCOPE: u64 = 40;
+const CODE: u64 = 48;
+const STATE: u64 = 56;
+const FAILED: u64 = 60;
+const RANDOM: u64 = 64;
+const INVOKED: u64 = 144;
+
+/// The run that a task is in: where the task's own frames, handlers and exceptions begin.
+#[derive(Clone, Copy)]
+pub struct Loop {
+    pub id: u64,
+    pub floor: usize,
+    pub handlers: usize,
+    pub exceptions: usize,
+}
+
+/// A task that waits.
+pub struct Waiting {
+    task: u64,
+    root: u64,
+    place: Loop,
+    /// The register from which on its registers were kept.
+    from: u32,
+    regs: Vec<Val>,
+    cur: Frame,
+    frames: Vec<Frame>,
+    handlers: Vec<Handler>,
+    exceptions: Vec<Val>,
+    scope: Val,
+}
+
+pub struct Tasks {
+    pub waiting: Vec<Waiting>,
+    /// The world in which each task was made.
+    born: Vec<(u64, u64)>,
+    /// The thread of each task that has one.
+    threads: Vec<u64>,
+    /// The task that `jl_switch` is to go to.
+    next: u64,
+    pub switching: bool,
+    pub current: u64,
+    pub root: u64,
+    pub place: Loop,
+    pub loops: u64,
+}
+
+impl Tasks {
+    pub fn new() -> Tasks {
+        Tasks {
+            waiting: Vec::new(),
+            born: Vec::new(),
+            threads: Vec::new(),
+            next: 0,
+            switching: false,
+            current: 0,
+            root: 0,
+            place: Loop { id: 0, floor: 0, handlers: 0, exceptions: 0 },
+            loops: 0,
+        }
+    }
+}
+
+impl K {
+    pub fn current_task(&self) -> u64 {
+        if self.run.tasks.current == 0 { self.roots.task } else { self.run.tasks.current }
+    }
+
+    /// `jl_new_task`
+    pub fn new_task(&mut self, start: Val, invoked: Option<Val>) -> R<Val> {
+        let parent = self.current_task();
+        let nothing = self.roots.nothing;
+        let t = self.mem.alloc(self.known.task, 232);
+        let start = self.boxed(start);
+        for field in [0, 8, 16, 24, RESULT] {
+            self.mem.st(t + field, nothing);
+        }
+        let scope = self.boxed(self.run.scope);
+        self.mem.st(t + SCOPE, scope);
+        self.mem.st(t + CODE, start);
+        self.mem.set_byte(t + STATE + 1, 1);
+        if let Some(i) = invoked {
+            let i = self.boxed(i);
+            self.mem.st(t + INVOKED, i);
+        }
+        // `jl_rng_split`: the child's random numbers from the parent's
+        let x = self.mem.ld(parent + RANDOM + 32);
+        let next = x.wrapping_mul(0xd1342543de82ef95).wrapping_add(1);
+        self.mem.st(parent + RANDOM + 32, next);
+        self.mem.st(t + RANDOM + 32, next);
+        let a = [0x214c146c88e47cb7u64, 0xa66d8cc21285aafa, 0x68c7ef2d7b1a54d4, 0xb053a7d7aa238c61];
+        let m = [0xaef17502108ef2d9u64, 0xf34026eeb86766af, 0x38fd70ad58dd9fbb, 0x6677f9b93ab0c04d];
+        let mut i = 0;
+        while i < 4 {
+            let mut c = self.mem.ld(parent + RANDOM + 8 * i as u64);
+            let w = x ^ a[i];
+            c = c.wrapping_add(w.wrapping_mul(c.wrapping_mul(2).wrapping_add(1)));
+            c ^= c >> ((c >> 59) + 5);
+            c = c.wrapping_mul(m[i]);
+            c ^= c >> 43;
+            self.mem.st(t + RANDOM + 8 * i as u64, c);
+            i += 1;
+        }
+        let world = self.run.cur.world;
+        self.run.tasks.born.push((t, world));
+        Ok(self.obj(t))
+    }
+
+    pub fn task_function(&mut self, f: C, a: &[Val], ret: u64) -> R<Val> {
+        let word = |w: u64| Ok(Val { t: ret, w });
+        match f {
+            C::SetNextTask => {
+                self.run.tasks.next = a[0].w;
+                Ok(self.nothing())
+            }
+            C::GetNextTask => {
+                let t = if self.run.tasks.next == 0 { self.current_task() } else { self.run.tasks.next };
+                Ok(self.obj(t))
+            }
+            C::SwitchTask => {
+                self.run.tasks.switching = true;
+                Ok(self.nothing())
+            }
+            C::GetTaskTid => {
+                let on = a[0].w == self.current_task() || a[0].w == self.roots.task || self.run.tasks.threads.contains(&a[0].w);
+                word(if on { 0 } else { 0xffff })
+            }
+            C::SetTaskTid => {
+                if a[1].w as u32 != 0 {
+                    not_supported!("a second thread");
+                }
+                if !self.run.tasks.threads.contains(&a[0].w) {
+                    self.run.tasks.threads.push(a[0].w);
+                }
+                word(1)
+            }
+            C::InFinalizer => word(0),
+            // the ones that weren't started yet are still among the newborn
+            C::IsTaskStarted => word(!self.run.tasks.born.iter().any(|b| b.0 == a[0].w) as u64),
+            C::GetTaskPool | C::ThreadPoolId => word(1),
+            C::SetTaskPool => word((a[1].w as u8 == 1) as u64),
+            C::WakeupThread | C::ProcessEvents => word(0),
+            C::WakeupPool | C::SigatomicBegin | C::SigatomicEnd => Ok(self.nothing()),
+            C::TaskGetNext => {
+                let world = self.run.cur.world;
+                let t = self.call_julia(a[0], &[a[1]], world)?;
+                if t.t != self.known.task {
+                    gave_up!("every task waits, and nothing outside is waited for");
+                }
+                Ok(t)
+            }
+            _ => not_supported!("a C function about tasks"),
+        }
+    }
+
+    /// Calls `f` as the first call of the current run.
+    fn start_call(&mut self, f: Val, args: &[Val], world: u64) -> R<Option<Val>> {
+        let l = self.run.tasks.place;
+        let below = self.run.frames[l.floor];
+        self.run.frames.truncate(l.floor);
+        self.run.handlers.truncate(l.handlers);
+        self.run.exceptions.truncate(l.exceptions);
+        self.run.cur = below;
+        let r = self.start_above(f, args, world, below.top as usize + 64);
+        if self.run.frames.len() == l.floor {
+            // no frame was made: the one below stays where the run looks for it
+            self.run.frames.push(below);
+        }
+        r
+    }
+
+    /// The end of a task that a switch had started: `jl_finish_task`. Its hook in Base finds the next one and never comes back.
+    pub fn finish_task(&mut self, result: Val, failed: bool) -> R<()> {
+        let t = self.current_task();
+        if self.mem.byte(t + STATE) != 0 {
+            not_supported!("the end of a task's own ending");
+        }
+        let r = self.boxed(result);
+        self.mem.st(t + RESULT, r);
+        self.mem.st(t + INVOKED, 0);
+        if failed {
+            self.mem.set_byte(t + FAILED, 1);
+        }
+        self.mem.set_byte(t + STATE, if failed { 2 } else { 1 });
+        let hook = self.sym("task_done_hook");
+        let base = self.obj(self.roots.base);
+        let world = self.world;
+        let hook = self.get_global(base, hook, world)?;
+        let me = self.obj(t);
+        self.start_call(hook, &[me], world)?;
+        Ok(())
+    }
+
+    /// `jl_switch`: moves the running task aside and goes on with the next one.
+    pub fn switch_task(&mut self) -> R<()> {
+        self.run.tasks.switching = false;
+        let (old, new) = (self.current_task(), self.run.tasks.next);
+        if new == old || new == 0 {
+            return Ok(());
+        }
+        let l = self.run.tasks.place;
+        let below = self.run.frames[l.floor].top;
+        if self.mem.byte(old + STATE) == 0 {
+            let to = self.run.cur.top as usize + 64;
+            let w = Waiting {
+                task: old,
+                root: self.run.tasks.root,
+                place: l,
+                from: below,
+                regs: self.run.regs[below as usize..to].to_vec(),
+                cur: self.run.cur,
+                frames: self.run.frames[l.floor + 1..].to_vec(),
+                handlers: self.run.handlers[l.handlers..].to_vec(),
+                exceptions: self.run.exceptions[l.exceptions..].to_vec(),
+                scope: self.run.scope,
+            };
+            self.run.tasks.waiting.push(w);
+        }
+        self.run.tasks.current = new;
+        self.run.tasks.next = 0;
+        if let Some(i) = self.run.tasks.waiting.iter().position(|w| w.task == new) {
+            let w = self.run.tasks.waiting.swap_remove(i);
+            self.room(below as usize + w.regs.len() + 64);
+            let mut i = 0;
+            while i < w.regs.len() {
+                self.run.regs[below as usize + i] = w.regs[i];
+                i += 1;
+            }
+            let moved = |f: Frame| Frame {
+                base: f.base.wrapping_sub(w.from).wrapping_add(below),
+                ssa: f.ssa.wrapping_sub(w.from).wrapping_add(below),
+                top: f.top.wrapping_sub(w.from).wrapping_add(below),
+                ..f
+            };
+            self.run.frames.truncate(l.floor + 1);
+            for f in &w.frames {
+                self.run.frames.push(moved(*f));
+            }
+            self.run.cur = moved(w.cur);
+            self.run.handlers.truncate(l.handlers);
+            for h in &w.handlers {
+                self.run.handlers.push(Handler { frame: (h.frame as usize - w.place.floor + l.floor) as u32, ..*h });
+            }
+            self.run.exceptions.truncate(l.exceptions);
+            for e in &w.exceptions {
+                self.run.exceptions.push(*e);
+            }
+            self.run.scope = w.scope;
+            self.run.tasks.root = w.root;
+            return Ok(());
+        }
+        if self.mem.byte(new + STATE) != 0 {
+            return Err(self.error("attempt to switch to exited task"));
+        }
+        // its first time
+        self.run.tasks.root = 0;
+        self.run.scope = self.unbox(self.mem.ld(new + SCOPE));
+        if self.mem.byte(new + FAILED) != 0 {
+            let e = self.unbox(self.mem.ld(new + RESULT));
+            return self.finish_task(e, true);
+        }
+        if self.mem.ld(new + INVOKED) != 0 {
+            not_supported!("a task that starts by `invoke`");
+        }
+        let world = match self.run.tasks.born.iter().position(|b| b.0 == new) {
+            Some(i) => self.run.tasks.born.swap_remove(i).1,
+            None => not_supported!("a task that the image had"),
+        };
+        let start = self.unbox(self.mem.ld(new + CODE));
+        match self.start_call(start, &[], world) {
+            Ok(None) => Ok(()),
+            Ok(Some(v)) => self.finish_task(v, false),
+            Err(Stop::Throw(e)) => self.finish_task(e, true),
+            Err(e) => Err(e),
+        }
+    }
+}

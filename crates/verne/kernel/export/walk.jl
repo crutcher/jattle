@@ -403,6 +403,8 @@ end
 # `extra`: objects to carry along, such as questions with rc1's answers for a test.
 function write_image(path::String, extra::Vector{Any} = Any[])
     GC.enable(false)
+    # tasks that Julia's start left in the queue get to where they wait for the outside
+    while !isempty(Base.workqueue_for(1)); yield(); end
     # the packages that are loaded: `using` finds them in the image, by a table that Base has for the purpose
     packages = Base.PkgId[id for id in keys(Base.loaded_modules) if !(id.name in ("Main", "Base", "Core"))]
     Base.PRERESOLVED[] = Base.PreresolvedTable([Base.PreresolvedPkg(Base.PkgId(Main), packages, nothing, nothing, UInt128(0), nothing)])

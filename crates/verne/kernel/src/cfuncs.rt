@@ -72,6 +72,11 @@ functions! {
     PcreOvectorCount "pcre2_get_ovector_count_8", PcreOvectorPointer "pcre2_get_ovector_pointer_8",
     PcreNumberFromName "pcre2_substring_number_from_name_8", PcreLengthByNumber "pcre2_substring_length_bynumber_8",
     PcreCopyByNumber "pcre2_substring_copy_bynumber_8", PcreMatch "pcre2_match_8",
+    SetNextTask "jl_set_next_task", GetNextTask "jl_get_next_task", SwitchTask "jl_switch", GetTaskTid "jl_get_task_tid", SetTaskTid "jl_set_task_tid",
+    GetTaskPool "jl_get_task_threadpoolid", SetTaskPool "jl_set_task_threadpoolid", ThreadPoolId "jl_threadpoolid", WakeupThread "jl_wakeup_thread",
+    WakeupPool "jl_wakeup_threadpool", ProcessEvents "jl_process_events", SigatomicBegin "jl_sigatomic_begin", SigatomicEnd "jl_sigatomic_end",
+    InFinalizer "jl_gc_is_in_finalizer", IsTaskStarted "jl_is_task_started",
+    TaskGetNext "jl_task_get_next",
     TimingBegin "jl_typeinf_timing_begin", TimingEnd "jl_typeinf_timing_end", GeneratingOutput "jl_generating_output",
     ImageDropsSource "jl_image_drops_source", PreserveIr "jl_get_type_infer_preserve_ir", AssertsBuild "jl_is_assertsbuild",
     EngineReserve "jl_engine_reserve", EngineFulfill "jl_engine_fulfill", NewCodeinst "jl_new_codeinst_uninit",
@@ -641,6 +646,22 @@ impl K {
                 let t = self.pointer_type(self.tag(o))?;
                 Ok(self.pointer(t, o))
             }
+            // as `julia --threads=1,0` has it: one thread, in the default pool, and none that is interactive
+            "jl_n_threads" | "jl_n_threadpools" | "jl_n_threads_per_pool" => {
+                let o = self.mem.alloc(self.known.int64, 16);
+                let int32 = self.pointer_type(self.known.int32)?;
+                match name {
+                    "jl_n_threads" => self.mem.stn(o, 4, 1),
+                    "jl_n_threadpools" => self.mem.stn(o, 4, 2),
+                    _ => {
+                        self.mem.st(o, o + 8);
+                        self.mem.stn(o + 12, 4, 1);
+                        let t = self.pointer_type(int32)?;
+                        return Ok(self.pointer(t, o));
+                    }
+                }
+                Ok(self.pointer(int32, o))
+            }
             _ => not_supported!("the C global `{}`", name),
         }
     }
@@ -689,7 +710,7 @@ impl K {
             }
             C::UvPutb => not_supported!("writing through Core.stdout"),
             C::DisableFinalizers | C::EnableFinalizers | C::RunFinalizers | C::SafePoint | C::CpuWake | C::CpuPause | C::PrecompileReplace | C::IoLock | C::TestFailure | C::IoUnlock | C::ExitOnSigint => Ok(self.nothing()),
-            C::CurrentTask => Ok(self.obj(self.roots.task)),
+            C::CurrentTask => Ok(self.obj(self.current_task())),
             C::AllocString => Ok(self.alloc_string(a[0].w)),
             C::SymbolName => word(a[0].w + 24),
             C::SymbolN => {
@@ -1014,6 +1035,7 @@ impl K {
                 word(0)
             }
             f if f as u32 >= C::SizeofStat as u32 && f as u32 <= C::PcreMatch as u32 => self.outside_function(f, a, ret),
+            f if f as u32 >= C::SetNextTask as u32 && f as u32 <= C::TaskGetNext as u32 => self.task_function(f, a, ret),
             f if f as u32 >= C::TimingBegin as u32 && f as u32 <= C::CompressIr as u32 => self.inference_function(f, a, ret),
             C::Hrtime => word(self.host.started.elapsed().as_nanos() as u64 + 1),
             C::ObjectId => {

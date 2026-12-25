@@ -101,6 +101,7 @@ pub struct Run {
     /// The module of the code that is being decoded.
     pub decoding: u64,
     pub nest: u32,
+    pub tasks: crate::tasks::Tasks,
     /// Set when the exception on its way is the one already on top of the list: `rethrow`.
     pub rethrown: bool,
     pub steps: u64,
@@ -145,6 +146,7 @@ impl Run {
             answers: Vec::new(),
             decoding: 0,
             nest: 0,
+            tasks: crate::tasks::Tasks::new(),
             rethrown: false,
             steps: 0,
             limit: u64::MAX,
@@ -434,7 +436,7 @@ impl K {
 
     /// Room for registers up to `n`.
     #[inline(always)]
-    fn room(&mut self, n: usize) {
+    pub fn room(&mut self, n: usize) {
         if n > self.run.regs.len() {
             self.grow(n)
         }
@@ -852,7 +854,8 @@ impl K {
         let b = crate::builtins::ALL[number as usize];
         match b {
             Builtin::ApplyIterate | Builtin::CallLatest | Builtin::InvokeLatest | Builtin::InvokeInWorld | Builtin::CallInWorld
-            | Builtin::CallInWorldTotal | Builtin::Invoke | Builtin::ModifyField | Builtin::ModifyGlobal | Builtin::MemoryRefModify => {
+            | Builtin::CallInWorldTotal | Builtin::Invoke | Builtin::ModifyField | Builtin::ModifyGlobal | Builtin::MemoryRefModify
+                | Builtin::TaskNew | Builtin::TaskResultType => {
                 self.call_calling(b, sp, n, world, ver)
             }
             _ => Ok(Some(self.builtin(b, sp, n - 1, world)?)),
@@ -928,6 +931,15 @@ impl K {
                 }
                 self.invoke(sp, n, world, ver)
             }
+            Builtin::TaskNew => {
+                let (f, size) = (self.run.regs[sp + 1], self.run.regs[sp + 2]);
+                if n < 3 || size.t != self.known.int64 {
+                    not_supported!("a task without a stack size");
+                }
+                let invoked = if n > 3 { Some(self.run.regs[sp + 3]) } else { None };
+                Ok(Some(self.new_task(f, invoked)?))
+            }
+            Builtin::TaskResultType => Ok(Some(self.obj(self.known.any))),
             Builtin::ModifyField => {
                 let (x, f, op, v) = (self.run.regs[sp + 1], self.run.regs[sp + 2], self.run.regs[sp + 3], self.run.regs[sp + 4]);
                 self.modify_field(x, f, op, v, sp + n, world)
@@ -947,7 +959,8 @@ impl K {
             let b = crate::builtins::ALL[(info >> 8) as usize];
             return match b {
                 Builtin::ApplyIterate | Builtin::CallLatest | Builtin::InvokeLatest | Builtin::InvokeInWorld | Builtin::CallInWorld
-                | Builtin::CallInWorldTotal | Builtin::Invoke | Builtin::ModifyField | Builtin::ModifyGlobal | Builtin::MemoryRefModify => {
+                | Builtin::CallInWorldTotal | Builtin::Invoke | Builtin::ModifyField | Builtin::ModifyGlobal | Builtin::MemoryRefModify
+                | Builtin::TaskNew | Builtin::TaskResultType => {
                     self.call_calling(b, sp, n, world, ver)
                 }
                 _ => Ok(Some(self.builtin(b, sp, n - 1, world)?)),
@@ -1123,6 +1136,19 @@ impl K {
         self.call_julia_at(f, args, world, sp)
     }
 
+    /// Starts a call whose function goes into register `sp`, in the run that there is.
+    pub fn start_above(&mut self, f: Val, args: &[Val], world: u64, sp: usize) -> R<Option<Val>> {
+        self.room(sp + args.len() + 64);
+        self.run.regs[sp] = f;
+        let mut i = 0;
+        while i < args.len() {
+            self.run.regs[sp + 1 + i] = args[i];
+            i += 1;
+        }
+        let ver = self.version(world);
+        self.call_any(sp, args.len() + 1, world, ver)
+    }
+
     fn call_julia_at(&mut self, f: Val, args: &[Val], world: u64, sp: usize) -> R<Val> {
         // whatever is being worked out for a call may lie in the 64 registers after the frame, or in as many as the call has arguments
         let sp = if sp < self.run.cur.top as usize + 64 { self.run.cur.top as usize + 64 } else { sp };
@@ -1186,11 +1212,16 @@ impl K {
         })
     }
 
-    /// Runs until the frame above `floor` returns.
+    /// Runs until the frame above `floor` returns, in the task that began here.
     fn go(&mut self, floor: usize, handlers: usize) -> R<Val> {
+        let (before, root) = (self.run.tasks.place, self.run.tasks.root);
+        self.run.tasks.loops += 1;
+        let id = self.run.tasks.loops;
+        self.run.tasks.place = crate::tasks::Loop { id, floor, handlers, exceptions: self.run.exceptions.len() };
+        self.run.tasks.root = id;
         loop {
-            match self.steps(floor) {
-                Ok(v) => return Ok(v),
+            let (v, failed) = match self.steps(floor) {
+                Ok(v) => (v, false),
                 Err(Stop::Throw(e)) => {
                     if self.run.trace {
                         self.trace_throw(e);
@@ -1199,12 +1230,22 @@ impl K {
                         self.run.exceptions.push(e);
                     }
                     self.run.rethrown = false;
-                    if !self.unwind(handlers) {
-                        return Err(Stop::Throw(e));
+                    if self.unwind(handlers) {
+                        continue;
                     }
+                    (e, true)
                 }
                 Err(e) => return Err(e),
+            };
+            if self.run.tasks.root == id {
+                self.run.tasks.place = before;
+                self.run.tasks.root = root;
+                return if failed { Err(Stop::Throw(v)) } else { Ok(v) };
             }
+            if self.run.tasks.root != 0 {
+                not_supported!("a task that goes back to a call which another task is inside of");
+            }
+            self.finish_task(v, failed)?;
         }
     }
 
@@ -1352,7 +1393,8 @@ impl K {
                 self.store(v, dst);
             }
             Op::Enter { to, scope } => {
-                let depth = self.run.exceptions.len() as u64;
+                // counted from where the task's own begin: a task may go on in another run
+                let depth = (self.run.exceptions.len() - self.run.tasks.place.exceptions) as u64;
                 let old = self.run.scope;
                 if scope != NONE {
                     let s = self.get(scope)?;
@@ -1375,7 +1417,7 @@ impl K {
             }
             Op::PopException(o) => {
                 let v = self.get(o)?;
-                self.run.exceptions.truncate(v.w as usize);
+                self.run.exceptions.truncate(self.run.tasks.place.exceptions + v.w as usize);
                 let v = self.nothing();
                 self.store(v, dst);
             }
@@ -1393,6 +1435,9 @@ impl K {
                 }
                 let v = self.foreign_call(f, &args)?;
                 self.store(v, dst);
+                if self.run.tasks.switching {
+                    self.switch_task()?;
+                }
             }
             Op::Cfunction { ret, f, types } => {
                 // a pointer that only the kernel's own C functions can call: to the function and its argument types
