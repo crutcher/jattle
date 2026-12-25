@@ -203,6 +203,12 @@ tools/shell/spec_check.sh > /tmp/spec_check.$$ 2>&1 || { tail -20 /tmp/spec_chec
 tail -1 /tmp/spec_check.$$
 rm -f /tmp/spec_check.$$
 
+step "The law fixtures: AnTT accepts each use and refuses each false claim, as its header says (#843)"
+# Each crate's fixtures/accept and fixtures/reject, with the antt spec_check.sh runs (tools/typescript/src/law_fixtures.ts).
+bun tools/typescript/src/law_fixtures.ts > /tmp/law_fixtures.$$ 2>&1 || { grep -v '^ok ' /tmp/law_fixtures.$$ | tail -30; rm -f /tmp/law_fixtures.$$; fail "a law fixture isn't judged as its header says: see tools/typescript/src/law_fixtures.ts"; }
+grep -v '^ok ' /tmp/law_fixtures.$$
+rm -f /tmp/law_fixtures.$$
+
 step "Every path an ADR names exists (adr/README.md)"
 bun tools/typescript/src/adr_refs.ts || fail "an ADR names machinery that moved: keep its reference current"
 echo "all of them"

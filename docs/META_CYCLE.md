@@ -152,6 +152,8 @@ an issue or one step of it. Its exits:
 ### Check: the tests that apply
 
 - `bazel test //...`.
+- For a law or lemma in pure AnTT, where a false claim is worth keeping: a reject case, a file in the crate's
+  `fixtures/reject/` that presubmit runs (#843, `tools/typescript/src/law_fixtures.ts`).
 - Against Julia, where there is a driver: `bun tools/typescript/src/difftest.ts`, hand-picked edges, and conformance
   outputs regenerated with `tests/conformance/regenerate.sh`.
 - For a foundation library: its laws (`check`, `expect`) and a mutation run (`tools/python/mutants.py`),

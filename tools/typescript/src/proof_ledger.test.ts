@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkExists, ledgerDirs, load, missing, parseArgs, pyRepr, Repo, summary, testLibraries, transitive } from "./proof_ledger.ts";
+import { checkExists, ledgerDirs, load, missing, parseArgs, pyRepr, Repo, summary, testLibraries, theoremExists, transitive } from "./proof_ledger.ts";
 
 const LEDGER_HEAD = "| Id | Claim | Status | Rests on |\n|---|---|---|---|\n";
 let root = "";
@@ -243,4 +243,13 @@ test("the command line reads as argparse's", () => {
   expect(parseArgs(["-h"])).toBe("help");
   expect(parseArgs(["--claim"])).toBe("argument --claim: expected one argument");
   expect(parseArgs(["extra"])).toBe("unrecognized arguments: extra");
+});
+
+test("a reject law fixture proves nothing (#843)", () => {
+  for (const side of ["accept", "reject"]) {
+    mkdirSync(join(root, "crates/a/fixtures", side), { recursive: true });
+    write(`crates/a/fixtures/${side}/A.antt`, `pub ${side}-thm : ⊤\n`);
+  }
+  expect(theoremExists(repo(), "a", "accept-thm")).toBe(true);
+  expect(theoremExists(repo(), "a", "reject-thm")).toBe(false);
 });
