@@ -78,14 +78,15 @@ from julia.Types use alike, given, same_ty, same_val
 from julia.Lists use all_of, join, len, nth, same
 from julia.Maps use get, same_ref
 from julia.Choice use ours
-from julia.Rows use Judge, nobody, unsettled
+from julia.Rows use Choice, Judge, nobody, unsettled
 from julia.Run use booted
 from julia.Step use move
 from julia.Meaning use view
 from julia.Driven use asked
 from many.%(name)sImage use calls, image, throws, without_method
 
--- ---- The judge: ours. But where it finds no method, the image may only lack it. rc1 has said for which calls there is none.
+-- ---- The judge: ours. But where it finds no method, the image may only lack it. There is none if rc1 has said so, or if the image has one that is
+-- younger than the world that was asked about, for it has all that match.
 
 abbrev same_all : List Ty → List Val → Bool
 same_all [] [] = true
@@ -103,9 +104,14 @@ made_here (named n ps ∷ ts) = leb (len image.defs.types) n
 made_here (type (typ (named n ps)) ∷ ts) = leb (len image.defs.types) n
 made_here _ = false
 
+abbrev found : Choice → Bool
+found nobody = false
+found (unsettled why) = false
+found c = true
+
 abbrev careful : Judge
 careful = record ours { choose = λ D w ts. elim (ours.choose D w ts) [
-    nobody ↦ cond (among ts without_method || made_here ts) nobody (unsettled MISSING)
+    nobody ↦ cond (among ts without_method || made_here ts || leb (suc w) (len D.events) && found (ours.choose D (len D.events) ts)) nobody (unsettled MISSING)
   | c ↦ c
   ] }
   where
@@ -217,7 +223,7 @@ def one_part(p):
     kept, log = work / f"{name}.key", work / f"{name}.log"
     if kept.exists() and kept.read_text() == key:
         code, out, err = 0, log.read_text(), ""
-    else: code, out, err = run([JULIA, "-O1", "--startup-file=no", "--threads=1,0", str(HERE / "export.jl"), "--batch", str(work / f"{name}.jl"), str(project / "src")], work, 100)
+    else: code, out, err = run([JULIA, "-O1", "--startup-file=no", "--threads=1,0", str(HERE / "export.jl"), "--batch", str(work / f"{name}.jl"), str(project / "src")], work, 400)
     (work / f"{name}.log").write_text(out + err)
     image = project / "src" / f"{name}Image.antt"
     if code == 0 and image.exists(): kept.write_text(key)
@@ -249,7 +255,7 @@ total, moves = 0, []
 with ThreadPoolExecutor(NPROC) as pool:
     results = list(pool.map(one_part, parts))
     (project / "src" / "Lib.antt").write_text("".join(f"pub mod {r[0]}Image\npub mod Run{r[0]}\n" for r in results if r[2]))
-    for r, (code, out, err) in zip(results, pool.map(lambda r: run([ANTT, "check", f"src/Run{r[0]}.antt"], project, 100) if r[2] else (0, "", ""), results)):
+    for r, (code, out, err) in zip(results, pool.map(lambda r: run([ANTT, "check", f"src/Run{r[0]}.antt"], project, 400) if r[2] else (0, "", ""), results)):
         if code != 0: sys.exit(f"{r[0]} doesn't check, so nothing was run:\n" + "\n".join((out + err).splitlines()[:8])[:1500])
     for r in results: total += r[1]
     print(f"{total} programs to run", flush=True)

@@ -547,7 +547,8 @@ struct Trace
     calls::Base.IdSet{Any}      # the types, as a tuple type, of each call, and of each question which method would run
 end
 Trace() = Trace([], Base.IdSet{Method}(), NAMES(), NAMES(), Base.IdSet{Any}(), Set{Tuple{Symbol,Any}}(), Base.IdSet{Any}())
-extent(t::Trace) = map(length, (t.methods, t.asked, t.read, t.calls))
+# without `calls`: a program that makes a type makes another one each time, and calls with it are always new
+extent(t::Trace) = map(length, (t.methods, t.asked, t.read))
 note_method(t::Trace, m::Method) = m in t.ran || !is_old(m) || (push!(t.ran, m); push!(t.methods, m); nothing)
 
 "Notes what the last step gave, and what the next one will do."

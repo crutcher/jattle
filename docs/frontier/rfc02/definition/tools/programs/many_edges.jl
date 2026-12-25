@@ -10,7 +10,8 @@ S(x) = Tuple(codeunits(x))
 E(f) = try; f(); catch e; typeof(e); end
 t001() = Vector{Union{Int, Nothing}}(undef, 2)[1]
 t002() = isassigned(Vector{Union{Int, Nothing}}(undef, 2), 1), isassigned(Vector{Any}(undef, 2), 1)
-t003() = isdefinedglobal(Main, :sin, false), isdefinedglobal(Main, :sin), isdefinedglobal(Main, :g71, false)
+# the first asked at run time: compiled, rc1 answers true (DECISIONS.md, last table)
+t003() = L(isdefinedglobal, Main, :sin, false), isdefinedglobal(Main, :sin), isdefinedglobal(Main, :g71, false)
 t004() = E(() -> Core.getglobal(Main, :g71, :not_atomic)), E(() -> Core.setglobal!(Main, :g71, 6, :not_atomic))
 t005() = E(() -> getfield((1, 2), 0x01)), E(() -> getfield((1, 2), Int32(1))), E(() -> getfield((1, 2), true))
 t006() = E(() -> Core.Intrinsics.add_int(1, 0x01)), E(() -> Core.Intrinsics.slt_int(1, 0x01)), E(() -> Core.Intrinsics.and_int(true, 1))

@@ -87,7 +87,11 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 39. **The prelude lowers only the constructors that `Base._defaultctors` writes,** 69 lines, the same statements as rc1's for 1,291 constructors. All other lowering is Julia's own code in an image, or stops.
 40. **A program's own `@generated`:** what stands in its code is evaluated when the method is defined, and that is the generator, as in rc1.
 41. **Lanes share one maker.** A lane has to know the count and the record that the lane before it ends with; an engine can work out both when a program asks. *Lost:* a maker for each lane, which gives objects other names than the plain loop does.
-42. **An image holds the methods and names that a trial run on the toy reached,** not all of `Base`. So a program chooses among those, and the choice among all of `Base`'s methods is tested apart (`tools/ask.py`). If our run goes another way than the toy's, a method or a name is missing and the program ends otherwise than in rc1, which the comparison shows. It showed a real mistake once: the main task didn't count as begun, so spawned tasks took a branch of `Base` that rc1 never takes.
+42. **An image says what it lacks.** It holds the code that a trial run on the toy reached, not all of `Base`. Until the fresh attack, a method that wasn't in it counted as one that doesn't exist, and a program could get a wrong answer from that. Now it names all methods that match a call, also those whose code it leaves out, and lists the calls for which rc1 finds none. A name that a module of `Base` has and the image hasn't, a method without its code, or a call that nobody asked about ends the run as unsupported.
+43. **Only a printed "right" counts.** The comparison took "no difference found" for "right", and passed programs that never ended. Now the checker compares the ending, the exception's fields and the bytes written to the streams 1 and 2, and prints a 1; whatever else comes back is listed by its kind.
+44. **`Type{X} <: K` for a kind K** holds if K has every kind that a type equal to X can have, which is rc1's rule: `Type{Int} <: DataType` is false, `Type{Int} <: Union{DataType,UnionAll}` is true. For the forms of X where rc1's rule goes on for another page, the answer is "can't tell".
+45. **An engine shows its host something by itself** (`shows`), and proves that this is what the host would see of the state that it stands for. Before, the theorems read an engine's words off `decode`, so they said nothing about what it printed.
+46. **`finalize(x)` isn't the collector.** The mark "a finalizer runs, so no task switch" is set only around those that a collector would run.
 
 ## What became of red team 1's findings
 
@@ -115,11 +119,33 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 - *A task's stretch of addresses halves with every child:* 37 levels, and it's gone.
 - A commit went out unchecked (8d0c6218, a reserved word). Since then everything is checked before a commit.
 - A comparison with rc1 ran on files that were being edited, and said nothing. It runs on a copy of a commit now.
+- **The comparison of programs passed programs that never ended.** It looked for `none` where the checker prints `std.Option.none`, and counted what it couldn't find as right. All counts of programs before 15:10 UTC were withdrawn and done again. The mistake was mine to see: a check that can only say "no difference" says nothing when it's broken. A fresh attacker found it in an hour, after a day of rounds.
+- Two repairs of the same day were wrong, and only programs with tasks showed it: `finalize` counted as the collector, and a task's thread number was set nowhere.
+- A slow first run looked like the fault of the checker's threads. Repeated in turn, all settings took the same time.
 - Names that clash with library names (`native`, `text`), helper functions that aren't `abbrev` in the library (`xor`), and a `cat` without input that waited for two minutes.
 
 ## Red team 2, the cold reader
 
 Two days hold for the core: 14 hours, 18 with the statements of the theorems. Everything written by hand takes six to seven days, 11 hours of it `Choice` and `Specific`. Of its ten hardest places seven are changed (a worked example of a call, a table of the verbs, a drawing of a stretch, `contains`, `afterwards`, "host" for the outside, windows explained); three stay: which signature wins, four kinds of nothing, and layouts inside `Memory`. Not repaired: two threads that run one task (no program gets there with one thread).
+
+## The fresh attack (15:00 to 15:25 UTC)
+
+A new agent got the claim and the files, and not my reasons. Fourteen findings, on the commit before the repairs:
+
+| | What it found | Now |
+|---|---|---|
+| 1 | The comparison passed programs that never ended | repaired: 43; all programs run again |
+| 2 | What an image lacks counted as "doesn't exist": `invmod(UInt8(3), UInt8(200))` gave 19, rc1 67 | repaired: 42 |
+| 3 | `nameof(x -> x)` was `:t001`, rc1 has `Symbol("#t001##0")` | repaired: rc1's rule, and 14 names proved equal to its answers |
+| 4, 5, 6 | A global asked for by a computed name; `gensym("")`; an inferred type that outlives its method | repaired |
+| 7 | The theorem about two threads speaks of states that no program reaches, since a run has one thread | said in ARCHITECTURE; one state with two threads, put together by hand, runs in both orders (`src/TwoThreads.antt`) |
+| 8 | An engine that runs nothing passes: `decode` may do all the work. And no theorem said what an engine prints | the second repaired: 45. The first is said in ARCHITECTURE and in `Engine` |
+| 9 | `paused` holds of any function in the place of `move` | true, and said there: what it says lies in the type of `move` |
+| 10, 12, 13 | Exceptions compared by type only; what the definition shares with the toy was "left out", not "otherwise"; a file whose programs all throw counted twice | repaired |
+| 11 | Programs can't show a wrong choice of method, since the image held only the chosen one | repaired: all that match are named |
+| 14 | World numbers, the alignment of large arrays, a field's type | in DECISIONS as differences |
+
+Also: `push!` onto a `Vector{Union{Int,Missing}}` stopped, and blamed the program. It works now.
 
 ## Next step
 

@@ -20,7 +20,12 @@ const METHODS = Set{Method}()       # the methods that it asked for
 
 # What a run asked: which method runs for these types, and what these names mean; and the methods whose code came from a generator. An image has to know.
 const QUESTIONS, ASKED, GENERATED = Base.IdSet{Any}(), Set{Tuple{Module,Symbol}}(), Base.IdSet{Method}()
-question(@nospecialize(tt)) = (tt isa Type && push!(QUESTIONS, tt); nothing)
+# A type that still has a variable in it, as while `Vector{T} where T` is put together, is new each time. The question is then noted with its kind.
+closed(@nospecialize(p)) = p isa Type && Base.has_free_typevars(p) ? (Base.isType(p) ? typeof(p.parameters[1]) : Any) : p
+function question(@nospecialize(tt))
+    tt isa Type && push!(QUESTIONS, tt isa DataType && Base.has_free_typevars(tt) ? Tuple{map(closed, collect(Any, tt.parameters))...} : tt)
+    nothing
+end
 loan(kind::Symbol, @nospecialize(what)) = (LOANS[(kind, what)] = get(LOANS, (kind, what), 0) + 1; nothing)
 
 struct Unset end
