@@ -34,6 +34,16 @@ catch e
     e isa DivideError ? :DivideError : e isa InexactError ? :InexactError : rethrow()
 end
 fixed_op(op) = (k, a, b, c) -> op(fixed(k, a), fixed(k, b), Int64(c))
+# Two integers of any types (#1645, layer 3), by their codes, 10 for `Bool`; a result written as its type's
+# code, `.`, and its word; `skip` for two `Bool`s, whose methods are `Bool`'s own.
+typed(k, a) = k == 10 ? isodd(a) : fixed(k, a)
+typed_result(x) = string(findfirst(==(typeof(x)), FIXED) - 1) * "." * string(fword(x), base = 16)
+typed_op(op) = (ka, a, kb, b) -> ka == 10 && kb == 10 ? "skip" : try
+    r = op(typed(ka, a), typed(kb, b))
+    r isa Bool ? r : typed_result(r)
+catch e
+    e isa DivideError ? :DivideError : rethrow()
+end
 
 const OPS = Dict(
     # Ryu's shortest digits and decimal exponent of a positive finite float; `skip` for the rest.
@@ -171,6 +181,22 @@ const OPS = Dict(
     "xprint" => fixed_op((x, y, c) -> bytes2hex(codeunits(string(x)))),
     "xshow" => fixed_op((x, y, c) -> bytes2hex(codeunits(repr(x)))),
     # `convert(T, x)` and `rem(x, T)` of a word of the type `from` to the type `to`.
+    "yadd" => typed_op(+),
+    "ysub" => typed_op(-),
+    "ymul" => typed_op(*),
+    "yand" => typed_op(&),
+    "yor" => typed_op(|),
+    "yxor" => typed_op(⊻),
+    "ydiv" => typed_op(div),
+    "yrem" => typed_op(rem),
+    "yfld" => typed_op(fld),
+    "ycld" => typed_op(cld),
+    "ymod" => typed_op(mod),
+    "ylt" => typed_op(<),
+    "yeq" => typed_op(==),
+    "yshl" => typed_op(<<),
+    "yshr" => typed_op(>>),
+    "yushr" => typed_op(>>>),
     "xconv" => (to, from, a) -> fixed_outcome(() -> convert(FIXED[Int(to) + 1], fixed(from, a))),
     "xwrap" => (to, from, a) -> fword(rem(fixed(from, a), FIXED[Int(to) + 1])),
 )

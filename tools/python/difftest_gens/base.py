@@ -37,6 +37,11 @@ def gen_fix_word(c):
     return c.draw((1 << [8, 16, 32, 64, 128][c.draw(4)]) - 1)
 
 
+def gen_int_kind(c):
+    """A type's code in base's `y…` operations (#1645, layer 3): the ten fixed-width types, then 10 for `Bool`."""
+    return c.draw(10)
+
+
 def gen_fix_count(c):
     k = c.draw(3)
     if k == 0:
@@ -199,6 +204,7 @@ GENERATORS = {
     "hpow": gen_hash_pow,
     "hden": gen_hash_den,
     "symname": gen_sym_name,
+    "intkind": gen_int_kind,
 }
 
 CRATE = {
@@ -294,5 +300,21 @@ CRATE = {
         "xshow": ["fixkind", "fixword", "fixword", "fixcount"],
         "xconv": ["fixkind", "fixkind", "fixword"],
         "xwrap": ["fixkind", "fixkind", "fixword"],
+        "yadd": ["intkind", "fixword", "intkind", "fixword"],
+        "ysub": ["intkind", "fixword", "intkind", "fixword"],
+        "ymul": ["intkind", "fixword", "intkind", "fixword"],
+        "yand": ["intkind", "fixword", "intkind", "fixword"],
+        "yor": ["intkind", "fixword", "intkind", "fixword"],
+        "yxor": ["intkind", "fixword", "intkind", "fixword"],
+        "ydiv": ["intkind", "fixword", "intkind", "fixword"],
+        "yrem": ["intkind", "fixword", "intkind", "fixword"],
+        "yfld": ["intkind", "fixword", "intkind", "fixword"],
+        "ycld": ["intkind", "fixword", "intkind", "fixword"],
+        "ymod": ["intkind", "fixword", "intkind", "fixword"],
+        "ylt": ["intkind", "fixword", "intkind", "fixword"],
+        "yeq": ["intkind", "fixword", "intkind", "fixword"],
+        "yshl": ["intkind", "fixword", "intkind", "fixword"],
+        "yshr": ["intkind", "fixword", "intkind", "fixword"],
+        "yushr": ["intkind", "fixword", "intkind", "fixword"],
     },
 }
