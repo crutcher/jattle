@@ -31,7 +31,7 @@ printf 'add -ff 1\ndiv 7 0\n' | bazel-bin/tests/drivers/bigint/bigint_driver
 
 ## How it is checked
 
-- **Proofs** (#1883): two claims, listed in [`PROOFS.md`](PROOFS.md).
+- **Proofs** (#1883, #1944): three claims, listed in [`PROOFS.md`](PROOFS.md).
   - `respond`, the driver's answer to its whole input, is total and never panics. That covers every
     slice of a line (`testfiles`' `Spans`, as the loop invariants in `proofs/Invariants.antt`) and every
     `requires` of `BigInt` and `Nat` that it calls, each met by the check that writes `error`. Before the
@@ -43,8 +43,13 @@ printf 'add -ff 1\ndiv 7 0\n' | bazel-bin/tests/drivers/bigint/bigint_driver
     failed `requires` is `error`. `auto` proves every branch.
   - `main` is the thin host at the system's edge (ADR 0002): it reads standard input with `read_all`,
     and writes `respond`'s answer with `write_all`. It is accepted by inspection.
-- **Not proved:** which line and which words an answer is for. `testfiles`' `lines` and `words` promise
-  only that their spans lie in the text (`Spans`). The tests and the differential test check that.
+  - `respond`'s whole output is [`specs/Respond.antt`](specs/Respond.antt)'s `Respond` (#1944): for each
+    line of the input, in order, the reply to that line and a `\n`, and nothing for a line with no word.
+    A line's reply is read from its words: the first is the operation, and the others are operands in
+    signed hex; `malformed` if one doesn't read, and otherwise `Answer` of the first two, 0 for one
+    that is missing. The lines and words are `testfiles`' `line_spans` and `word_spans`, so this says
+    which line each answer is for. The proofs are in `proofs/Respond.antt`: each loop keeps what is
+    written (or read) so far in front of what the rest will give.
 - **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
   crates under `crates/` today (#1096).
 - **Tests** (`src/tests.rt`, #1189): the tests check `respond` on each kind of operation, against what
