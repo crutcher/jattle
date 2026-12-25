@@ -32,15 +32,23 @@ pub fn object(cell: u32) -> usize {
     cell as usize + 1
 }
 
-fn inside(v: &Value, heap: &[Cell], depth: usize, out: &mut Vec<u8>) {
+/// Writes `v`, and stops soon after `most` bytes: values share their parts, so a small state can hold a value whose
+/// text has no end that one could wait for.
+fn inside(v: &Value, heap: &[Cell], depth: usize, most: usize, out: &mut Vec<u8>) {
+    if out.len() > most {
+        return;
+    }
     match v {
         Value::Tuple(xs) => {
             out.push(b'(');
             for (i, x) in xs.iter().enumerate() {
+                if out.len() > most {
+                    break;
+                }
                 if i > 0 {
                     out.extend_from_slice(b", ");
                 }
-                inside(x, heap, depth, out);
+                inside(x, heap, depth, most, out);
             }
             if xs.len() == 1 {
                 out.push(b',');
@@ -50,14 +58,14 @@ fn inside(v: &Value, heap: &[Cell], depth: usize, out: &mut Vec<u8>) {
         Value::Instance(d, n, t) => match &**t {
             Value::Tuple(xs) if *d as u64 != eval::builtins::INTRINSIC_DECL => {
                 out.extend_from_slice(n);
-                fields(xs, heap, depth, out);
+                fields(xs, heap, depth, most, out);
             }
             _ => eval::builtins::show_value(out, v),
         },
         Value::Ref(_, c, n) => {
             out.extend_from_slice(n);
             match heap.get(*c as usize) {
-                Some(cell) if depth > 0 => fields(&cell.fields, heap, depth - 1, out),
+                Some(cell) if depth > 0 => fields(&cell.fields, heap, depth - 1, most, out),
                 _ => out.extend_from_slice(b"(...)"),
             }
         }
@@ -65,26 +73,42 @@ fn inside(v: &Value, heap: &[Cell], depth: usize, out: &mut Vec<u8>) {
     }
 }
 
-fn fields(xs: &[Value], heap: &[Cell], depth: usize, out: &mut Vec<u8>) {
+fn fields(xs: &[Value], heap: &[Cell], depth: usize, most: usize, out: &mut Vec<u8>) {
     out.push(b'(');
     for (i, x) in xs.iter().enumerate() {
+        if out.len() > most {
+            break;
+        }
         if i > 0 {
             out.extend_from_slice(b", ");
         }
         if let Value::Ref(_, c, _) = x {
-            inside(x, heap, depth, out);
+            inside(x, heap, depth, most, out);
             out.extend_from_slice(format!(" #{}", object(*c)).as_bytes());
         } else {
-            inside(x, heap, depth, out);
+            inside(x, heap, depth, most, out);
         }
     }
     out.push(b')');
 }
 
-/// A value as text. A mutable instance is shown with its fields as they are now.
+/// A value as text, for a list. A mutable instance is shown with its fields as they are now.
 pub fn show(v: &Value, heap: &[Cell]) -> String {
+    shown(v, heap, 1000)
+}
+
+/// The same for the one value that was asked for.
+pub fn show_all(v: &Value, heap: &[Cell]) -> String {
+    shown(v, heap, 20_000)
+}
+
+fn shown(v: &Value, heap: &[Cell], most: usize) -> String {
     let mut out = Vec::new();
-    inside(v, heap, 3, &mut out);
+    inside(v, heap, 3, most, &mut out);
+    if out.len() > most {
+        out.truncate(most);
+        return format!("{} ... (cut here: too long to show)", String::from_utf8_lossy(&out).trim_end_matches('\u{fffd}'));
+    }
     text(&out)
 }
 
@@ -196,6 +220,18 @@ impl Walk {
         out
     }
 
+    /// Why `n` can't be read at line `mark` of activation `i`, if it can't: there it would be a local of the function
+    /// around this one, whose value this one doesn't hold.
+    fn out_of_reach(&self, i: usize, mark: u32, n: &[u8]) -> Option<String> {
+        let (code, _) = self.frame(i)?;
+        let m = self.table(code).marks.get((mark as usize).checked_sub(1)?)?;
+        if m.hidden.iter().any(|h| h == n) {
+            Some(format!("`{}` belongs to the function around this one. This one doesn't use it, so its value isn't known here: try `back out`", text(n)))
+        } else {
+            None
+        }
+    }
+
     pub fn globals(&self) -> &[Global] {
         &self.now.state.m.process.globals
     }
@@ -241,6 +277,9 @@ impl Walk {
         let i = self.now.acts.len() - 1;
         let mut w = match self.locals(i).into_iter().find(|l| l.name == first.as_bytes()) {
             Some(l) => Watch::Slot(self.now.acts[i].born, l.slot),
+            None if self.out_of_reach(i, self.now.acts[i].mark, first.as_bytes()).is_some() => {
+                return Err(self.out_of_reach(i, self.now.acts[i].mark, first.as_bytes()).unwrap());
+            }
             None => match self.globals().iter().find(|g| g.name == first.as_bytes()) {
                 Some(_) => Watch::Global(first.as_bytes().to_vec()),
                 None => return Err(format!("there is no `{first}` here")),
@@ -322,6 +361,11 @@ impl Walk {
         let (_, mut kids) = spine(top);
         if kids.len() != 1 {
             return Err(NOT_ONE.to_string());
+        }
+        for n in words(src) {
+            if let Some(why) = self.out_of_reach(self.now.acts.len() - 1, mark, &n) {
+                return Err(why);
+            }
         }
         let mut p = copy_process(&self.now.state.m.process);
         p.bodies = self.now.bodies.clone().or(p.bodies);

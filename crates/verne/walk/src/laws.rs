@@ -67,7 +67,7 @@ fn real(name: &str, src: &[u8]) -> Done {
     (join(&all), code)
 }
 
-const LAWS: [&str; 19] = [
+const LAWS: [&str; 20] = [
     "the walker's run does what `verne --machine` does",
     "a run that was walked about in ends as one that wasn't",
     "back after next is where you were",
@@ -86,6 +86,7 @@ const LAWS: [&str; 19] = [
     "`run back` finds the breaks that `run` found, the last first",
     "any session of commands leaves the run as it was",
     "a saved line with one letter changed is refused, or is the same moment",
+    "a call comes back to the line that made it, with that line's names",
     "`check` says yes to a saved moment, and no to one with a move less left, or with other output",
 ];
 
@@ -131,13 +132,14 @@ fn talk(path: &str, name: &str, dice: &mut Dice, t: &mut Tally, end: &Done, fuel
     let mut s = Session::new(crate::open(path, fuel)?, false);
     // Every line that prints a name after an `@`, up to some hundreds.
     let mut tried = 0;
+    let mut returns = 0;
     while s.walk.now.ended.is_none() && tried < 300 {
         if s.walk.now.seen == Seen::Line {
             let l = s.source_line(s.walk.line(s.walk.now.acts.len() - 1).unwrap_or(1));
             if let Some(x) = l.trim().strip_prefix("println(\"@\", ").and_then(|r| r.strip_suffix(')')) {
                 tried += 1;
                 let at = s.walk.now.clock;
-                let said = s.walk.ask(x).map(|(v, p, _)| crate::look::show(&v, &p.heap));
+                let said = s.walk.ask(x).map(|(v, p, _)| crate::look::show_all(&v, &p.heap));
                 let before = s.walk.now.out_len;
                 s.walk.next();
                 let mut printed = Vec::new();
@@ -165,6 +167,17 @@ fn talk(path: &str, name: &str, dice: &mut Dice, t: &mut Tally, end: &Done, fuel
             }
         }
         s.walk.enter();
+        // A return, and the move before it, when the callers still wait on their lines.
+        if s.walk.now.seen == Seen::Back && returns < 100 {
+            returns += 1;
+            let at = s.walk.now.clock;
+            let i = s.walk.now.acts.len() - 1;
+            let here = (s.walk.line(i), s.walk.locals(i).iter().map(|l| l.slot).collect::<Vec<usize>>());
+            s.walk.go(at - 1);
+            let waits = (s.walk.line(i), s.walk.locals(i).iter().map(|l| l.slot).collect::<Vec<usize>>());
+            t.hold(18, name, at, here == waits && s.walk.now.acts.len() > i + 1);
+            s.walk.go(at);
+        }
     }
     // Two breaks, there and back.
     s.breaks.push(Break::Line(1 + dice.below(s.walk.program.lines() as u64) as usize));
@@ -327,17 +340,17 @@ fn one(path: &str, dice: &mut Dice, t: &mut Tally, quality: &mut [u64; 3], fuel:
                 }
                 Ok(mut p) => {
                     if dice.below(3) == 0 {
-                        t.hold(18, name, c, p.reached());
+                        t.hold(19, name, c, p.reached());
                         if p.now.state.fuel > 0 && p.now.ended.is_none() {
                             p.now.state.fuel -= 1;
-                            t.hold(18, name, c, !p.reached());
+                            t.hold(19, name, c, !p.reached());
                             p.now.state.fuel += 1;
                         }
                         if let Some(o) = p.log[..p.now.out_len].last_mut().filter(|o| !o.1.is_empty()) {
                             o.1[0] ^= 1;
                             let caught = !p.reached();
                             p.log[p.now.out_len - 1].1[0] ^= 1;
-                            t.hold(18, name, c, caught);
+                            t.hold(19, name, c, caught);
                         }
                     }
                     t.hold(7, name, c, moment(&p) == here && p.log[..] == w.log[..w.now.out_len] && same_codes(&codes(&p), &codes(&w)));

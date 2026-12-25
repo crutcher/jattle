@@ -623,10 +623,8 @@ impl Walk {
             if from != NEVER && self.now.acts[n - 1].last != NEVER {
                 self.now.came_from = from;
                 // If a line starts right here, that is the next step, and this is still the call's line.
+                // It is also the call's line if nothing of that line is left, as after the last call of a block.
                 self.now.pending = self.starts() != 0;
-                if !self.now.pending {
-                    self.settle();
-                }
                 self.stop(Seen::Back);
             } else {
                 if from != NEVER {

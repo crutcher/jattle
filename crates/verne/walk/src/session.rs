@@ -6,7 +6,7 @@ use eval::eval_ir::read;
 use ir::Stmt;
 
 use crate::lines::Quality;
-use crate::look::{object, show, text, Watch};
+use crate::look::{object, show, show_all, text, Watch};
 use crate::run::{Seen, Walk, NEVER};
 
 pub const HELP: &str = "\
@@ -426,7 +426,7 @@ impl Session {
         match self.walk.ask(e) {
             Ok((v, p, out)) => {
                 let mut s = indented(&text(&out));
-                s.push_str(&format!("    {}", show(&v, &p.heap)));
+                s.push_str(&format!("    {}", show_all(&v, &p.heap)));
                 if let Value::Ref(_, c, _) = &v {
                     s.push_str(&format!("   object {}", object(*c)));
                 }

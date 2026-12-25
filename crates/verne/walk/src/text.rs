@@ -635,7 +635,8 @@ fn unwrap(line: &str) -> Result<Vec<u8>, String> {
     let line: String = line.chars().filter(|c| !c.is_whitespace()).collect();
     let Some(rest) = line.strip_prefix(HEAD) else { return Err(format!("a saved run starts with `{HEAD}`")) };
     let bad = || "that line is damaged: its check doesn't fit".to_string();
-    let all = from_letters(rest).ok_or_else(bad)?;
+    // The last letter may have bits to spare, which have to be 0.
+    let all = from_letters(rest).filter(|all| letters(all) == rest).ok_or_else(bad)?;
     if all.len() < CHECK + 1 || sha256(&all[CHECK..])[..CHECK] != all[..CHECK] {
         return Err(bad());
     }

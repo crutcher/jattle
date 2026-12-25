@@ -25,6 +25,8 @@ pub struct Mark {
     pub line: usize,
     /// The slots in scope, from 1, each name once; none if it isn't known.
     pub scope: Option<Vec<usize>>,
+    /// In an inner function: the names that would be locals of the functions around it. This code doesn't hold them.
+    pub hidden: Vec<Vec<u8>>,
 }
 
 /// The lines of one `CodeInfo`.
@@ -63,6 +65,8 @@ struct Place {
     /// Whether it ends in a jump (`return`, `break`, `continue`).
     jumps: bool,
     closure: bool,
+    /// Its block's number. A name is in scope in all of a block or in none of it.
+    block: usize,
 }
 
 struct Marks<'a> {
@@ -74,6 +78,7 @@ struct Marks<'a> {
     /// The place whose statement `nothing` stands for.
     cut: Option<(usize, bool)>,
     around: usize,
+    blocks: usize,
     local: bool,
     closure: bool,
 }
@@ -108,12 +113,12 @@ const NOWHERE: Span = Span { start: 0, stop: 0 };
 
 impl<'a> Marks<'a> {
     fn new(prefix: &'a [u8], top: usize, reads: &'a dyn Fn(usize, bool) -> Vec<Vec<u8>>, cut: Option<(usize, bool)>) -> Marks<'a> {
-        let whole = Place { at: top, parent: 0, next: None, last: false, jumps: false, closure: false };
-        Marks { prefix, places: vec![whole], reads, counts: vec![0], cut, around: 0, local: false, closure: false }
+        let whole = Place { at: top, parent: 0, next: None, last: false, jumps: false, closure: false, block: 0 };
+        Marks { prefix, places: vec![whole], reads, counts: vec![0], cut, around: 0, blocks: 0, local: false, closure: false }
     }
 
     /// A mark and its reads, then the statement `e`.
-    fn put(&mut self, e: Expr, at: usize, last: bool, out: &mut Vec<Expr>) -> usize {
+    fn put(&mut self, e: Expr, at: usize, last: bool, block: usize, out: &mut Vec<Expr>) -> usize {
         let k = self.places.len();
         if self.cut == Some((k, true)) {
             out.push(copy_expr(&e));
@@ -127,7 +132,7 @@ impl<'a> Marks<'a> {
             out.push(Expr::Sym(n, NOWHERE));
         }
         let jumps = matches!(head_of(&e), Some(Head::Token(Kind::KwReturn | Kind::KwBreak | Kind::KwContinue)));
-        self.places.push(Place { at, parent: self.around, next: None, last, jumps, closure: self.closure });
+        self.places.push(Place { at, parent: self.around, next: None, last, jumps, closure: self.closure, block });
         if self.cut.map_or(false, |(c, _)| c == k) {
             out.push(Expr::Lit(Lit::Nothing, NOWHERE));
         } else {
@@ -140,11 +145,17 @@ impl<'a> Marks<'a> {
         k
     }
 
+    fn new_block(&mut self) -> usize {
+        self.blocks += 1;
+        self.blocks
+    }
+
     /// A block's statements, each after its mark.
     fn block(&mut self, kids: Vec<Expr>, body: bool) -> Vec<Expr> {
         let mut out = Vec::new();
         let n = kids.len();
         let mut before: Option<usize> = None;
+        let block = self.new_block();
         for (i, k) in kids.into_iter().enumerate() {
             if is_block(&k) {
                 let k = self.walk(k);
@@ -152,7 +163,7 @@ impl<'a> Marks<'a> {
                 continue;
             }
             let at = start_of(&k);
-            let k = self.put(k, at, i + 1 == n && !body, &mut out);
+            let k = self.put(k, at, i + 1 == n && !body, block, &mut out);
             if let Some(b) = before {
                 self.places[b].next = Some(k);
             }
@@ -184,6 +195,13 @@ impl<'a> Marks<'a> {
                 let mut new = self.block(ks, true);
                 new.reverse();
                 out.push(fold(h, new));
+            } else if function && i == 1 {
+                // `f(x) = E` and `x -> E`: a block of one.
+                let (at, block) = (start_of(&k), self.new_block());
+                let mut inside = Vec::new();
+                self.put(k, at, false, block, &mut inside);
+                inside.reverse();
+                out.push(fold(Expr::Head(Head::Block, NOWHERE), inside));
             } else {
                 out.push(self.walk(k));
             }
@@ -205,7 +223,8 @@ impl<'a> Marks<'a> {
                 for (i, k) in kids.into_iter().enumerate() {
                     if i == 0 {
                         let mut inside = Vec::new();
-                        self.put(k, sp.start, true, &mut inside);
+                        let block = self.new_block();
+                        self.put(k, sp.start, true, block, &mut inside);
                         inside.reverse();
                         out.push(fold(Expr::Head(Head::Block, *sp), inside));
                     } else {
@@ -409,7 +428,10 @@ pub fn tables(how: &How, e: &Expr, ci: &CodeInfo, fresh: &[CodeInfo]) -> (Table,
         }
     }
 
-    // ---- Scopes
+    // ---- Scopes, read at the first statement of each block that can run
+    let first: Vec<usize> = (0..places.len())
+        .map(|k| (0..=k).find(|i| places[*i].block == places[k].block && spot[*i].is_some()).unwrap_or(k))
+        .collect();
     let mut scope: Vec<Option<Vec<usize>>> = (0..places.len()).map(|_| Some(Vec::new())).collect();
     let mut add = |scope: &mut Vec<Option<Vec<usize>>>, units: &[(Vec<Stmt>, Vec<Found>)]| {
         for (_, found) in units {
@@ -437,10 +459,10 @@ pub fn tables(how: &How, e: &Expr, ci: &CodeInfo, fresh: &[CodeInfo]) -> (Table,
             }
         }
     }
-    let open = places.iter().filter(|p| !p.closure).count();
+    let open = (0..places.len()).filter(|k| first[*k] == *k && !places[*k].closure).count();
     let chunk = (READS / open.max(1)).max(1);
     for some in names.chunks(chunk) {
-        let reads = |_: usize, closure: bool| if closure { Vec::new() } else { some.to_vec() };
+        let reads = |k: usize, closure: bool| if closure || first.get(k) != Some(&k) { Vec::new() } else { some.to_vec() };
         match if ask.tries < TRIES { ask.lower(&reads, None) } else { None } {
             Some((u, _)) if ask.fits(&u) => add(&mut scope, &u),
             _ => {
@@ -456,7 +478,7 @@ pub fn tables(how: &How, e: &Expr, ci: &CodeInfo, fresh: &[CodeInfo]) -> (Table,
     }
     // Inside inner functions: all of their own names at once, and if that captures one, each alone.
     let inner: Vec<(usize, Vec<Vec<u8>>)> =
-        (1..places.len()).filter(|k| places[*k].closure).filter_map(|k| spot[k].map(|(j, _)| (k, own(ask.real[j])))).collect();
+        (1..places.len()).filter(|k| places[*k].closure && first[*k] == *k).filter_map(|k| spot[k].map(|(j, _)| (k, own(ask.real[j])))).collect();
     if inner.iter().any(|(_, ns)| !ns.is_empty()) {
         let reads = |k: usize, _: bool| inner.iter().find(|(i, _)| *i == k).map_or(Vec::new(), |(_, ns)| ns.clone());
         match ask.lower(&reads, None) {
@@ -479,6 +501,35 @@ pub fn tables(how: &How, e: &Expr, ci: &CodeInfo, fresh: &[CodeInfo]) -> (Table,
                 }
             }
         }
+    }
+
+    for k in 0..places.len() {
+        scope[k] = scope[first[k]].clone();
+    }
+
+    // ---- What an inner function can't see
+    let mut hidden: Vec<Vec<Vec<u8>>> = vec![Vec::new(); places.len()];
+    for k in 1..places.len() {
+        let p = places[k].parent;
+        let (Some((j, _)), Some((i, _))) = (spot[k], spot[p]) else { continue };
+        if first[k] != k {
+            hidden[k] = hidden[first[k]].clone();
+            continue;
+        }
+        let mut names = hidden[p].clone();
+        if i != j {
+            names.extend(scope[p].iter().flatten().map(|s| ask.real[i].slotnames[*s - 1].clone()));
+        }
+        let mine = &ask.real[j].slotnames;
+        names.retain(|n| from_source(n, how.src) && !scope[k].iter().flatten().any(|s| mine[*s - 1] == *n));
+        if has(how.src, b"global") {
+            // `global x` in the inner function: then reading it there takes nothing from around.
+            names.retain(|n| {
+                let reads = |at: usize, _: bool| if at == k { vec![n.clone()] } else { Vec::new() };
+                ask.tries >= TRIES || !ask.lower(&reads, None).map_or(false, |(u, _)| ask.fits(&u))
+            });
+        }
+        hidden[k] = names;
     }
 
     // ---- Where each statement's code ends, as the place after it
@@ -533,7 +584,14 @@ pub fn tables(how: &How, e: &Expr, ci: &CodeInfo, fresh: &[CodeInfo]) -> (Table,
             // none that a person wrote.
             let at = ask.real[j].site.filter(|_| !is_struct);
             let all: Vec<usize> = (1..=ask.real[j].slotnames.len()).filter(|s| from_source(&ask.real[j].slotnames[*s - 1], how.src)).collect();
-            out.push(one_line(n, at.map(|at| (at, line(at))), Some(all)));
+            let mut table = one_line(n, at.map(|at| (at, line(at))), Some(all));
+            // Which function it is inside of isn't known, if any.
+            if places.iter().any(|p| p.closure) {
+                for m in &mut table.marks {
+                    m.hidden = names.iter().filter(|x| !ask.real[j].slotnames.contains(x)).cloned().collect();
+                }
+            }
+            out.push(table);
             continue;
         }
         let mut starts = vec![0u32; n + 2];
@@ -541,7 +599,7 @@ pub fn tables(how: &How, e: &Expr, ci: &CodeInfo, fresh: &[CodeInfo]) -> (Table,
         let mut marks = Vec::new();
         for k in mine {
             let (_, pc) = spot[k].unwrap();
-            marks.push(Mark { at: places[k].at, line: line(places[k].at), scope: scope[k].take() });
+            marks.push(Mark { at: places[k].at, line: line(places[k].at), scope: scope[k].take(), hidden: std::mem::take(&mut hidden[k]) });
             let m = marks.len() as u32;
             starts[pc] = m;
             for i in pc..end[k].min(n + 1) {
@@ -566,7 +624,7 @@ fn one_line(n: usize, at: Option<(usize, usize)>, scope: Option<Vec<usize>>) -> 
         Some((at, line)) => {
             let mut starts = vec![0u32; n + 2];
             starts[1] = 1;
-            Table { marks: vec![Mark { at, line, scope }], starts, owner: vec![1; n + 2] }
+            Table { marks: vec![Mark { at, line, scope, hidden: Vec::new() }], starts, owner: vec![1; n + 2] }
         }
         None => Table { marks: Vec::new(), starts: vec![0; n + 2], owner: vec![0; n + 2] },
     }
