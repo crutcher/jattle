@@ -1,5 +1,6 @@
-"""Tests for trajectory.py's pure parts: the close rate, what counts toward it, the ETA estimate and the
-milestones' ETAs, the planning log's steps, the queue state, the bands and the domain view."""
+"""Tests for trajectory.py's pure parts: the close rate, what counts toward it, the forecast from
+schedule.py's room and packing and the milestones' ETAs, the planning log's steps, the queue state, the
+bands by day and the domain view."""
 
 import datetime
 import unittest
@@ -74,71 +75,47 @@ class Types(unittest.TestCase):
         self.assertTrue(trajectory.is_log({"number": 246, "type": None}))
 
 
+def task(n, milestone=None, h=None, l=None, epic=False, blockers=()):
+    """An open row as schedule.py's `scheduled` gives it, with what `derive` reads."""
+    return {"number": n, "milestone": milestone, "epic": epic, "blockers": list(blockers), "estimate": h,
+            "est_layers": l}
+
+
 class Forecast(unittest.TestCase):
-    def test_open_layers_count_each_and_steady_throughput_is_exact(self):
+    def test_queue_places_count_open_layers(self):
         items = [item(1), item(2, layers=(True, False, False)), item(3)]
-        hist = trajectory.forecast(items, [2] * 7, D(2026, 12, 24))
+        trajectory.place_queue(items)
         self.assertEqual([i["queue"] for i in items], [1, 3, 4])
-        self.assertTrue(hist["enough"])
-        self.assertEqual((hist["mean"], hist["sd"]), (2, 0))
-        # Two units every day: no margin at all.
-        self.assertEqual(items[2]["eta"], {"from": "2026-12-26", "mid": "2026-12-26", "to": "2026-12-26",
-                                           "days_from": 2, "days_mid": 2, "days_to": 2})
-        self.assertEqual(items[0]["eta"]["days_mid"], 1)
 
-    def test_not_enough_history_no_etas(self):
-        items = [item(1), item(2)]
-        for counts in ([], [9, 9], [1, 1, 1, 1]):  # no days, too few days, too few units
-            hist = trajectory.forecast(items, counts, D(2026, 12, 24))
-            self.assertFalse(hist["enough"], counts)
-            self.assertEqual([i["eta"] for i in items], [None, None])
-        self.assertEqual([i["queue"] for i in items], [1, 2])
+    def test_the_cone_is_derive_at_the_fast_measured_and_slow_room(self):
+        cap = {"budget": (4, 100), "default": (1, 1)}
+        rows = [task(n, "M1" if n < 5 else "M2", h=1) for n in range(1, 9)] + [task(20, "M2", epic=True)]
+        # Days of 2, 4 and 6 hours: the fastest is 1.5 times the mean, the slowest half of it.
+        factors = trajectory.spread_of([2.0, 4.0, 6.0])
+        self.assertEqual(factors, (1.5, 0.5))
+        etas, ends, clears = trajectory.budget_forecast(rows, cap, factors, D(2026, 12, 25))
+        # Measured: 4 an iteration, so #1-#4 today and #5-#8 tomorrow; fast, 6 an iteration; slow, 2.
+        self.assertEqual(etas[5], {"from": "2026-12-25", "mid": "2026-12-26", "to": "2026-12-27",
+                                   "days_from": 0, "days_mid": 1, "days_to": 2})
+        self.assertEqual((ends["M1"]["days_from"], ends["M1"]["days_mid"], ends["M1"]["days_to"]), (0, 0, 1))
+        self.assertEqual((ends["M2"]["days_from"], ends["M2"]["days_mid"], ends["M2"]["days_to"]), (1, 1, 3))
+        self.assertEqual((clears["days_mid"], clears["days_to"]), (1, 3))
+        # A task count for room scales too, never below one.
+        self.assertEqual(trajectory.scaled(8, 0.01), 1)
+        self.assertEqual(trajectory.spread_of([0, 0, 0]), (1.0, 1.0))
 
-    def test_deterministic_under_a_seed(self):
-        counts = [2, 8, 11, 2, 0, 5, 3]
-        a = trajectory.simulate(counts, [5, 40, 120], trials=300, seed=7)
-        b = trajectory.simulate(counts, [5, 40, 120], trials=300, seed=7)
-        self.assertEqual(a, b)
-        self.assertNotEqual(a, trajectory.simulate(counts, [5, 40, 120], trials=300, seed=8))
-        # A later threshold's median is never sooner.
-        mids = [trajectory.percentile(ds, 50) for ds in a]
-        self.assertEqual(mids, sorted(mids))
-
-    def test_margin_follows_the_spread_and_the_length_of_the_history(self):
-        def width(counts):
-            ds = trajectory.simulate(counts, [60], trials=1000, seed=1)[0]
-            return trajectory.percentile(ds, 90) - trajectory.percentile(ds, 10)
-        steady, varied = [5, 5, 4, 6, 5, 5, 5], [0, 12, 1, 9, 0, 11, 2]
-        self.assertLess(width(steady), width(varied))
-        # The same mix of days, observed over a longer window, narrows the margin.
-        self.assertLess(width(varied * 2), width(varied))
-
-    def test_a_window_of_zeros_never_finishes(self):
-        ds = trajectory.simulate([0, 0, 0], [1], trials=10, seed=1)[0]
-        self.assertEqual(ds, [None] * 10)
-        self.assertIsNone(trajectory.eta_of(ds, D(2026, 12, 24)))
-
-    def test_beyond_the_horizon(self):
-        # Some zero days and a short horizon: most trials finish within it, some don't.
-        ds = trajectory.simulate([0, 0, 5, 5, 5], [10], trials=400, seed=3, horizon=4)[0]
-        self.assertIn(None, ds)
-        self.assertIsNone(ds[-1])  # unfinished trials sort last
-        eta = trajectory.eta_of(ds, D(2026, 12, 24))
-        self.assertIsNotNone(eta)
-        self.assertIsNone(eta["to"])
-        self.assertIsNone(eta["days_to"])
-
-    def test_percentile_nearest_rank(self):
-        ds = list(range(1, 11))
-        self.assertEqual([trajectory.percentile(ds, p) for p in (10, 50, 90)], [1, 5, 9])
-        self.assertEqual(trajectory.percentile([4], 90), 4)
+    def test_coverage_counts_tasks_not_epics(self):
+        rows = [task(1, h=2, l=1), task(2, h=0.5), task(3), task(4, epic=True)]
+        self.assertEqual(trajectory.coverage(rows), {"tasks": 3, "hours": 2, "layers": 1})
 
 
 class MilestoneEtas(unittest.TestCase):
     def test_statuses(self):
         queue = [dict(item(1), milestone="M1"), dict(item(2, layers=(False, False)), milestone="M2"),
                  dict(item(3), milestone="M1"), dict(item(4), milestone="M4")]
-        trajectory.forecast(queue, [1] * 5, D(2026, 12, 24))
+        trajectory.place_queue(queue)
+        for i, d in zip(queue, (1, 3, 4, None)):
+            i["eta"] = d and {"days_mid": d}
         ms = [{"title": t, "open": o, "closed": 1, "due": None}
               for t, o in (("M1", 2), ("M2", 1), ("M3", 0), ("M5", 3), ("M4", 1))]
         queue[3]["eta"] = None  # as if its median trial ran past the horizon
@@ -153,6 +130,11 @@ class MilestoneEtas(unittest.TestCase):
         self.assertEqual(out["M1"]["short"], "M1")  # no name in the title: the code
         short = {m["title"]: m["status"] for m in trajectory.milestone_etas(ms, queue, {"enough": False})}
         self.assertEqual(short, {"M1": "history", "M2": "history", "M3": "done", "M5": "unqueued", "M4": "history"})
+        # With the forecast's milestone ETAs and the project's planned days, those are read instead.
+        out = {m["title"]: m for m in trajectory.milestone_etas(
+            ms, queue, hist, ends={"M1": {"days_mid": 9}}, planned={"M1": ("2026-12-27", "Day 3")})}
+        self.assertEqual((out["M1"]["eta"], out["M1"]["planned"]), ({"days_mid": 9}, {"date": "2026-12-27", "day": "Day 3"}))
+        self.assertEqual(out["M2"]["status"], "beyond")
 
 
 class ShortName(unittest.TestCase):
@@ -209,17 +191,16 @@ def pr(number, title, body="", merged="2026-12-20"):
 
 
 class Bands(unittest.TestCase):
-    def test_now_next_soon_later(self):
-        states = [(1, "progress"), (2, "blocked"), (3, "decision")] + [(n, "ready") for n in range(10, 23)]
-        band = trajectory.bands(states)
-        self.assertEqual((band[1], band[2], band[3]), ("now", "later", "now"))
-        self.assertEqual([n for n in range(10, 23) if band[n] == "next"], list(range(10, 20)))
-        self.assertEqual([n for n in range(10, 23) if band[n] == "soon"], [20, 21])
-        self.assertEqual(band[22], "later")
+    def test_by_day(self):
+        today = D(2026, 12, 25)
+        band = trajectory.bands_by_day([(1, "ready", "2026-12-24"), (2, "ready", "2026-12-25"),
+                                        (3, "ready", "2026-12-26"), (4, "backlog", "2026-12-27"),
+                                        (5, "blocked", "2026-12-28"), (6, "ready", None)], today)
+        self.assertEqual(band, {1: "now", 2: "now", 3: "next", 4: "soon", 5: "later", 6: "later"})
 
-    def test_a_claim_after_next_is_still_now(self):
-        band = trajectory.bands([(n, "backlog") for n in range(12)] + [(99, "review")])
-        self.assertEqual(band[99], "now")
+    def test_a_claim_on_a_later_day_is_still_now(self):
+        band = trajectory.bands_by_day([(99, "review", "2027-01-03"), (98, "decision", None)], D(2026, 12, 25))
+        self.assertEqual(band, {99: "now", 98: "now"})
 
 
 class QueueOf(unittest.TestCase):
