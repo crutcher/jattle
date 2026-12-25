@@ -18,6 +18,7 @@ The testing libraries re-export it, so tests keep writing `testkit::Text` and `e
 
 | Module | What it holds |
 |---|---|
+| `bytes` | Byte strings and ASCII bytes, once for every crate (#1769), proved: `same(a, b)` (facts' `same_bytes`, the one equality of byte strings, #811), and the ASCII classes `is_digit`, `is_letter` and `is_word` (a letter, a digit or `_`), each `specs.Bytes`'. For the rest of what crates wrote for themselves, use what exists: std's `Vec::extend_from_bytes` appends (`old ++ bytes`), `to_vec()` copies, and `digit_char(d, 16)` and `digit_value(c, 16)` are the hexadecimal digits. |
 | `digits` | GMP's digit alphabet for bases 2 to 62 (`mpz_get_str`, `mpz_set_str`), proved: `digit_char(d, base)` writes a digit (`specs.digit_char`), and `digit_value(c, base)` reads one, or gives `None` (`specs.digit_value`). Up to base 36 a letter reads in either case. `specs/Lib.antt` proves that reading a written digit gives it back (`digit_value-char`). |
 | `text` | `Text`: `new`, `bytes`, `push`, `push_text`, `push_byte`, `push_decimal` and `push_hex` (for `u64`), and `report`. The free function `report(bytes)` writes bytes to standard error. |
 | `values` | `Show`, with `show` and `show_list`, and its implementations: integers (in decimal), `bool`, `char`, `&str` and `String` (quoted, with escapes), `Vec` and slices, `Option`, `Result`, and pairs and triples. `push_quoted` writes bytes between quotes, with escapes. |
