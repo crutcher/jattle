@@ -6,7 +6,8 @@ use base::values::{Exception, Outcome, Value, VarScope};
 use expect::{elements_are, eq, is_empty, some, expect_that_pure, prove_that, Env, Failure, Log, Rng};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 
-use crate::eval_ir::{run_ir, run_program, s_run_program, Run};
+use crate::eval_ir::{entry, eval_ir, room, run_ir, run_program, s_listen, s_run_program, start_state, take_events, Run};
+use crate::process::start;
 use crate::process::{find, BindingKind, Event, Stream};
 
 fn base(name: &[u8]) -> Operand {
@@ -511,6 +512,63 @@ fn the_machine_runs_as_the_recursion() -> u8
         expect_that_pure!(log, srun, eq(Run::threw(Exception::StackOverflowError)));
         expect_that_pure!(log, srun, eq(run));
         expect_that_pure!(log, sp.trace, eq(p.trace));
+        Ok(())
+    }).finish()
+}
+
+/// A run paused at each event and its events taken out (#921): each pause after a `println` comes right
+/// after it, with that one event, and the events in order, then how it ends, are `eval_ir`'s. Up to 1, 2,
+/// 3 and 1000 moves at a time, and with too little fuel.
+#[test]
+#[partial]
+fn pauses_at_each_event() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // i = 1; while i <= 3; println(i); i = i + 1; end; return i
+        let mut s = Vec::new();
+        s.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(int(1))));
+        s.push(call(base(b"<="), vec![Operand::Slot(1), int(3)]));
+        s.push(Stmt::GotoIfNot(Operand::Ssa(2), 8));
+        s.push(call(base(b"println"), vec![Operand::Slot(1)]));
+        s.push(call(base(b"+"), vec![Operand::Slot(1), int(1)]));
+        s.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(Operand::Ssa(5))));
+        s.push(Stmt::Goto(2));
+        s.push(Stmt::Ret(Operand::Slot(1)));
+        let ci = code(s, &[b"i"]);
+        for fuel in &[1000u64, 9] {
+            for n in &[1u64, 2, 3, 1000] {
+                let (whole, p) = eval_ir(*fuel, &ci, start());
+                let mut st = start_state(*fuel, entry(&ci, start()));
+                let mut events: Vec<Event> = Vec::new();
+                let mut pauses: Vec<usize> = Vec::new();
+                let mut left: u64 = 100;
+                let end = loop {
+                    if left == 0 {
+                        break None;
+                    }
+                    left -= 1;
+                    match s_listen(*n, room(), &ci, &None, &mut st) {
+                        Some(r) => break Some(r),
+                        None => {
+                            let mut got = take_events(&mut st);
+                            if got.len() > 0 {
+                                pauses.push(got.len());
+                            }
+                            events.append(&mut got);
+                        }
+                    }
+                };
+                let mut last = take_events(&mut st);
+                events.append(&mut last);
+                expect_that_pure!(log, end, some(eq(whole)));
+                expect_that_pure!(log, events, eq(p.trace));
+                for k in &pauses {
+                    expect_that_pure!(log, *k, eq(1usize));
+                }
+            }
+        }
         Ok(())
     }).finish()
 }
