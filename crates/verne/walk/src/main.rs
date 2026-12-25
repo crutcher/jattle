@@ -77,6 +77,11 @@ fn talk(walk: Walk, name: &str) -> u8 {
     }
 }
 
+fn pasted(w: Walk) -> u8 {
+    let name = format!("{} (a saved run)", String::from_utf8_lossy(&w.program.shown));
+    talk(w, &name)
+}
+
 fn run_file(mut w: Walk) -> u8 {
     w.end();
     for (f, b) in &w.log {
@@ -111,9 +116,9 @@ fn drive(args: Vec<String>) -> u8 {
         ["--paste", "-"] => {
             let mut line = String::new();
             let _ = std::io::stdin().read_line(&mut line);
-            Walk::paste(&line).map(|w| talk(w, "a saved run"))
+            Walk::paste(&line).map(pasted)
         }
-        ["--paste", line] => Walk::paste(line).map(|w| talk(w, "a saved run")),
+        ["--paste", line] => Walk::paste(line).map(pasted),
         ["--run", f] => open(f, fuel).map(run_file),
         ["--page", out, f] | ["--page", out, f, _] => open(f, fuel).and_then(|w| page::page(&mut Session::new(w, false), words.get(3).unwrap_or(&""))).and_then(|p| match std::fs::write(out, p) {
             Ok(()) => Ok(0),

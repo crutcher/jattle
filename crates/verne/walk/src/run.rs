@@ -629,6 +629,31 @@ impl Walk {
         }
     }
 
+    /// Gives each top-level statement `n` more steps. An activation starts with the fuel its caller has left, and a
+    /// caller goes on with its own, so with `n` more from the start each would have `n` more now: that is what all
+    /// kept states get. A run that the limit had ended goes on from the step before.
+    pub fn more(&mut self, n: u64) -> bool {
+        let cut = matches!(self.now.ended, Some(Ending::RanOut)) && self.now.clock > 0;
+        self.program.fuel += n;
+        let give = |s: &mut State| {
+            s.fuel += n;
+            for c in s.callers.iter_mut() {
+                c.fuel += n;
+            }
+        };
+        for k in self.kept.iter_mut().chain(self.near.iter_mut()) {
+            give(&mut k.moment.state);
+        }
+        if cut {
+            // The step that found no fuel left didn't move the machine.
+            let c = self.now.clock - 1;
+            self.go(c);
+        } else if self.now.ended.is_none() {
+            give(&mut self.now.state);
+        }
+        cut
+    }
+
     /// To the end by the last kept state, whatever is near.
     pub fn end_from_kept(&mut self) {
         self.take_up(self.kept.len() - 1);

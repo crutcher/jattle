@@ -78,7 +78,7 @@ fn moment(w: &Walk) -> (Vec<u8>, Vec<u64>) {
     (w.state_bytes(), n)
 }
 
-const LAWS: [&str; 11] = [
+const LAWS: [&str; 13] = [
     "the walker's run does what `verne --machine` does",
     "a run that was walked about in ends as one that wasn't",
     "back after next is where you were",
@@ -90,6 +90,8 @@ const LAWS: [&str; 11] = [
     "and it goes on to the same end",
     "and it walks back as the first one does",
     "`when x changed` finds the last change",
+    "what a run printed when a limit cut it is a beginning of what it prints without the limit",
+    "a run that a limit cut, given more, goes on as one that had more from the start",
 ];
 
 struct Tally {
@@ -248,6 +250,35 @@ fn one(path: &str, dice: &mut Dice, t: &mut Tally, quality: &mut [u64; 3], fuel:
                 }
             }
         }
+    }
+    // 11 and 12: a limit somewhere in the run, met or not. The cut run is walked about in before it gets more.
+    for _ in 0..points {
+        let cut = 1 + dice.below(last + 1);
+        if cut >= fuel {
+            continue;
+        }
+        let mut w = crate::open(path, cut)?;
+        w.end();
+        let what = |w: &Walk| join(&w.log[..w.now.out_len]).into_iter().fold(Vec::new(), |mut a, (_, b)| {
+            a.extend(b);
+            a
+        });
+        if !matches!(w.now.ended, Some(Ending::RanOut)) || heavy(&w) {
+            continue;
+        }
+        let mut free = new()?;
+        free.end();
+        t.hold(11, name, cut, what(&free).starts_with(&what(&w)));
+        for _ in 0..dice.below(4) {
+            w.back_into();
+        }
+        w.end();
+        let more = 1 + dice.below(2 * last);
+        w.more(more);
+        w.end();
+        let mut had = crate::open(path, cut + more)?;
+        had.end();
+        t.hold(12, name, cut, done(&w) == done(&had) && moment(&w) == moment(&had));
     }
     // 1: a drunk walk, then on to the end.
     let mut w = new()?;

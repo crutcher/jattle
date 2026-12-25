@@ -43,7 +43,12 @@ const NAME: &[u8] = b"#walk ";
 struct Marks {
     /// The names read after each mark.
     names: Vec<Vec<u8>>,
-    places: Vec<usize>,
+    /// Each mark's place, and how many names are read after it.
+    places: Vec<(usize, usize)>,
+    /// Whether this is inside a scope with locals; and inside a closure there, where reading an outer local would
+    /// capture it and change the code, so that no names are read.
+    local: bool,
+    closure: bool,
 }
 
 pub fn start_of(e: &Expr) -> usize {
@@ -63,6 +68,15 @@ fn is_block(e: &Expr) -> bool {
     }
 }
 
+/// `f(x)`, with or without a `where` or a type after it.
+fn is_call(e: &Expr) -> bool {
+    match e {
+        Expr::App(p) => is_call(&p.0),
+        Expr::Head(Head::Call, _) => true,
+        _ => false,
+    }
+}
+
 const NOWHERE: Span = Span { start: 0, stop: 0 };
 
 impl Marks {
@@ -70,11 +84,22 @@ impl Marks {
     fn put(&mut self, at: usize, out: &mut Vec<Expr>) {
         let mut name = NAME.to_vec();
         name.extend_from_slice(format!("{}", self.places.len()).as_bytes());
-        self.places.push(at);
         out.push(Expr::Sym(name, NOWHERE));
-        for n in &self.names {
+        let names: &[Vec<u8>] = if self.closure { &[] } else { &self.names };
+        self.places.push((at, names.len()));
+        for n in names {
             out.push(Expr::Sym(n.clone(), NOWHERE));
         }
+    }
+
+    /// The parts of a function or of a scope, whose first part is its head.
+    fn within(&mut self, kids: Vec<Expr>, function: bool) -> Vec<Expr> {
+        let was = (self.local, self.closure);
+        self.closure = self.closure || (function && self.local);
+        self.local = true;
+        let out = self.all(kids, 1);
+        (self.local, self.closure) = was;
+        out
     }
 
     fn all(&mut self, kids: Vec<Expr>, skip: usize) -> Vec<Expr> {
@@ -101,6 +126,8 @@ impl Marks {
             }
             // Its condition runs once a turn, so its mark goes inside.
             Expr::Head(Head::Token(Kind::KwWhile), sp) => {
+                let was = self.local;
+                self.local = true;
                 let mut out = Vec::new();
                 for (i, k) in kids.into_iter().enumerate() {
                     if i == 0 {
@@ -113,9 +140,12 @@ impl Marks {
                         out.push(self.walk(k));
                     }
                 }
+                self.local = was;
                 out
             }
-            Expr::Head(Head::Token(Kind::KwFor | Kind::KwLet | Kind::KwFunction | Kind::Arrow), _) => self.all(kids, 1),
+            Expr::Head(Head::Token(Kind::KwFor | Kind::KwLet), _) => self.within(kids, false),
+            Expr::Head(Head::Token(Kind::KwFunction | Kind::Arrow), _) => self.within(kids, true),
+            Expr::Head(Head::Token(Kind::Eq), _) if !kids.is_empty() && is_call(&kids[0]) => self.within(kids, true),
             Expr::Head(Head::Token(Kind::KwStruct | Kind::KwAbstract | Kind::KwMacro | Kind::KwQuote), _) => kids,
             _ => self.all(kids, 0),
         };
@@ -178,7 +208,8 @@ fn strip(ci: &CodeInfo, m: &Marks, src: &[u8]) -> (Vec<Stmt>, Table) {
     while i <= n {
         if let Some(k) = mark_name(&ci.code[i - 1]) {
             let mut scope = Vec::new();
-            for j in 0..=m.names.len() {
+            let reads = m.places[k].1;
+            for j in 0..=reads {
                 if i + j <= n {
                     new[i + j] = kept + 1;
                     if let Stmt::Atom(Operand::Slot(s)) = &ci.code[i + j - 1] {
@@ -187,7 +218,7 @@ fn strip(ci: &CodeInfo, m: &Marks, src: &[u8]) -> (Vec<Stmt>, Table) {
                 }
             }
             found.push((kept + 1, k, scope));
-            i += 1 + m.names.len();
+            i += 1 + reads;
         } else {
             kept += 1;
             new[i] = kept;
@@ -198,8 +229,8 @@ fn strip(ci: &CodeInfo, m: &Marks, src: &[u8]) -> (Vec<Stmt>, Table) {
     let mut code = Vec::new();
     let mut i = 1;
     while i <= n {
-        if mark_name(&ci.code[i - 1]).is_some() {
-            i += 1 + m.names.len();
+        if let Some(k) = mark_name(&ci.code[i - 1]) {
+            i += 1 + m.places[k].1;
         } else {
             code.push(moved(&ci.code[i - 1], &new));
             i += 1;
@@ -208,8 +239,8 @@ fn strip(ci: &CodeInfo, m: &Marks, src: &[u8]) -> (Vec<Stmt>, Table) {
     let mut starts = vec![0u32; kept + 2];
     let mut marks = Vec::new();
     for (pc, k, scope) in found {
-        let at = m.places[k];
-        marks.push(Mark { at, line: cli::lines::line_at(src, at), scope: if m.names.is_empty() { None } else { Some(scope) } });
+        let (at, reads) = m.places[k];
+        marks.push(Mark { at, line: cli::lines::line_at(src, at), scope: if reads == 0 { None } else { Some(scope) } });
         starts[pc] = marks.len() as u32;
     }
     (code, Table { marks, starts })
@@ -242,7 +273,7 @@ pub fn tables(src: &[u8], e: &Expr, known: &[Vec<u8>], others: &[Vec<u8>], g: &G
         if quality == Quality::Full && names.len() > 300 {
             continue;
         }
-        let mut m = Marks { names: if quality == Quality::Full { names.clone() } else { Vec::new() }, places: Vec::new() };
+        let mut m = Marks { names: if quality == Quality::Full { names.clone() } else { Vec::new() }, places: Vec::new(), local: false, closure: false };
         let marked = m.walk(copy_expr(e));
         let (r, bodies, _, _, _) = lower_stmt_warns(known, others, g, k, marked);
         let Ok(mci) = r else { continue };
@@ -287,14 +318,8 @@ pub fn defines(e: &Expr) -> bool {
     let (h, kids) = spine(copy_expr(e));
     match h {
         Expr::Head(Head::Token(Kind::KwFunction | Kind::KwStruct | Kind::KwAbstract), _) => true,
-        // `f(x) = …`, whose left side is a call.
-        Expr::Head(Head::Token(Kind::Eq), _) => match kids.last() {
-            Some(Expr::App(p)) => {
-                let (h, _) = spine(copy_expr(&p.0));
-                matches!(h, Expr::Head(Head::Call, _))
-            }
-            _ => false,
-        },
+        // `f(x) = …`, whose left side is a call. The kids are the latest first.
+        Expr::Head(Head::Token(Kind::Eq), _) => kids.last().map_or(false, is_call),
         _ => false,
     }
 }

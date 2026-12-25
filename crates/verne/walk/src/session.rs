@@ -30,6 +30,9 @@ Stopping
   run                on to the next break     run back      to the break before
   breaks             lists them               clear         forgets them
 
+When a limit cut the run (`--fuel N`)
+  more N             N more moves for each statement; the run goes on
+
 Taking it with you
   save               this run as one line of text; `verne walk --paste LINE` goes on from it
   save short         a shorter line, which runs the program up to here again
@@ -200,7 +203,7 @@ impl Session {
                     out.push_str(&format!(", called from {}", self.place(chain[1])));
                 }
                 if chain.len() > 2 {
-                    out.push_str(&format!(" (and {} more)", chain.len() - 2));
+                    out.push_str(&format!(" ({} calls deep)", chain.len() - 1));
                 }
                 out.push('\n');
                 if self.walk.now.seen == Seen::Back {
@@ -221,7 +224,7 @@ impl Session {
     pub fn ending(&self) -> String {
         let how = match &self.walk.now.ended {
             Some(Ending::Ran(Outcome::Ok(_))) => "The run ended. `back` goes to its last line at the top, `back into` to its last line in any call.".to_string(),
-            Some(Ending::RanOut) => "The run used up its steps. `back` goes to its last line.".to_string(),
+            Some(Ending::RanOut) => format!("The run was cut: a statement used up its {} moves. `back` goes to its last line, and `more N` gives it N more.", self.walk.program.fuel),
             Some(_) => {
                 let (r, _) = self.walk.report();
                 format!("The run ended with an error. `back` goes to its last line.\n{}", indented(&text(&r)))
@@ -358,6 +361,19 @@ impl Session {
                 let b = text(&self.walk.output(1));
                 if b.is_empty() { "Nothing yet.\n".to_string() } else { indented(&b) }
             }
+            ("more", n) => match n.parse::<u64>() {
+                Ok(n) if n <= u64::MAX - self.walk.program.fuel => {
+                    let went = self.walk.more(n);
+                    let all = self.walk.program.fuel;
+                    let mut out = format!("Each top-level statement now has {all} moves.\n");
+                    if went {
+                        out.push_str("The run stands where the limit cut it, and can go on.\n");
+                        out.push_str(&self.show());
+                    }
+                    out
+                }
+                _ => "more needs a number of moves\n".to_string(),
+            },
             ("save", "") => format!("{}\n", self.walk.save()),
             ("save", "short") => format!("{}\n", self.walk.save_short()),
             ("page", f) if !f.is_empty() => {

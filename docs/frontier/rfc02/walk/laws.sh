@@ -1,6 +1,6 @@
 #!/bin/bash
 # The walker's laws at random points of every conformance program, by six processes at once.
-#   docs/frontier/rfc02/walk/laws.sh [SEED [POINTS [FUEL]]]
+#   docs/frontier/rfc02/walk/laws.sh [SEED [POINTS [FUEL [DIR]]]]     (DIR: other programs than the conformance ones)
 # Build //crates/verne/walk:walk_unproved first. Fails if a law is broken.
 set -uo pipefail
 cd "$(dirname "$0")/../../../.."
@@ -8,7 +8,7 @@ seed=${1:-1} points=${2:-6} fuel=${3:-}
 walk=$PWD/bazel-bin/crates/verne/walk/walk_unproved
 dir=$(mktemp -d)
 trap 'rm -r "$dir"' EXIT
-ls tests/conformance/run/*.jl docs/frontier/rfc02/walk/*.jl > "$dir/all"
+if [ -n "${4:-}" ]; then ls "$4"/*.jl; else ls tests/conformance/run/*.jl docs/frontier/rfc02/walk/*.jl; fi > "$dir/all"
 split -n r/6 "$dir/all" "$dir/part."
 for p in "$dir"/part.??; do
   # shellcheck disable=SC2046
