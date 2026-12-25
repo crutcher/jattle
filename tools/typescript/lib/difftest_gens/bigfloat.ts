@@ -153,10 +153,27 @@ export function genExpscale(c: Choices): bigint {
   return negative ? -(1n << 12n) + c.draw(40) - 20n : 85n + c.draw(10);
 }
 
+/**
+ * `log`'s scale (#1449): mostly a small one, which with an integer near a power of two puts x near 1,
+ * sometimes one far from 0, up to 2^24 either way.
+ */
+export function genLogscale(c: Choices): bigint {
+  const k = c.draw(3);
+  if (k === 0n) return c.draw(16) - 8n;
+  if (k === 1n) return c.draw(800) - 400n;
+  if (k === 2n) return -64n * c.draw(1) - c.draw(64);
+  return (c.draw(1) * 2n - 1n) * c.draw(1 << 24);
+}
+
+/** Rounds of fuel for `log2` (#1449): 8 to 15, always enough at the generated precisions. */
+export const genLogfuel = (c: Choices): bigint => 8n + c.draw(7);
+
 export const GENERATORS: Record<string, Generator> = {
   bfmode: genBfmode,
   bfexp: genBfexp,
   expscale: genExpscale,
+  logscale: genLogscale,
+  logfuel: genLogfuel,
   f64: genF64,
   decexp: genDecexp,
   bigdecexp: genBigdecexp,
@@ -178,6 +195,8 @@ export const CRATE: Crate = {
     div: ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
     sqrt: ["int", "precision", "bfexp", "precision", "bfmode"],
     exp: ["int", "precision", "expscale", "precision", "bfmode"],
+    log: ["int", "precision", "logscale", "precision", "bfmode"],
+    log2: ["precision", "bfmode", "logfuel"],
     fromf64: ["f64", "precision", "bfmode"],
     dec: ["int", "decexp", "precision", "bfmode"],
     decz: ["int", "bigdecexp", "precision", "bfmode"],

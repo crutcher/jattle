@@ -99,6 +99,17 @@ OPS = Dict(
         end
         show_float(under(() -> exp(x), p, m))
     end,
+    # log (#1449): Julia's log throws a DomainError below zero, where MPFR (and the crate) give NaN.
+    "log" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
+        x = scaled(a, pa, k)
+        try
+            show_float(under(() -> log(x), p, m))
+        catch e
+            e isa DomainError ? :domain : rethrow()
+        end
+    end,
+    # log2 p mode fuel: the crate's fuel is always enough here.
+    "log2" => (p, m, fuel) -> p < 1 ? :error : show_float(under(() -> log(BigFloat(2)), p, m)),
     # Julia's sqrt throws a DomainError below zero, where MPFR (and the crate) give NaN.
     "sqrt" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
         x = scaled(a, pa, k)
