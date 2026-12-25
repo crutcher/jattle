@@ -7,7 +7,7 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret` 
 
 - **Which crate:** [`cli`](../../../crates/verne/cli), and through it the lexer, parser, `ast`, `lower` (each
   statement lowered, #335) and `eval`.
-- **Which claims:** a program's printed output, byte for byte, lowering's warnings as Julia's console
+- **Which claims:** a program's printed output (byte for byte, or by the float relation for a `float` program), lowering's warnings as Julia's console
   logger renders them (`cli::render_logs`, the file named `FILE`; the binary names it by its absolute path, as Julia
   does, #487, and `tools/python/binary_check.py` checks that), and how it ends: `ok`, or Julia's whole
   first `ERROR:` line after `ERROR: LoadError: ` (#367), such as `MethodError: no method matching
@@ -37,8 +37,19 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret` 
   #1535): the file's path written `FILE`, and, for a program that writes to stderr before it ends (one
   that warns), a `.merged` file, which `tools/python/binary_check.py` uses: Julia's output with both
   streams in one pipe, in order, up to its first `ERROR: ` (#957). A program's `# compare:`
-  header names other modes (`tools/typescript/src/compare.ts`); this in-process check reads none yet,
-  so a program here keeps the default.
+  header names other modes (`tools/typescript/src/compare.ts`).
+- **How Verne's text is held to Julia's** ([`src/compare.rt`](src/compare.rt), #1634, #1571): by the
+  program's modes, read in-process as compare.ts reads them (its header, else its folder's default
+  from the embedded [`compare_defaults.txt`](../compare_defaults.txt)), after its entries in
+  [`profile_differences.txt`](../profile_differences.txt) (what no tolerance absorbs, Julia's
+  interpreter against compiled code) make Julia's line Verne's. An `exact` program is compared byte
+  for byte; a `float` one by the float relation (docs/design/fidelity.md, "Float and exact tests"):
+  each Float64 that `show` writes within 4 ULPs, any NaN equal to any NaN, `Inf` only to `Inf`, all
+  other text byte for byte. Here a Float32 agrees only with its own text, which is stricter; Verne
+  prints none yet. **Deferred (#1571):** the renaming modes, `worlds`, `gensyms` and `addresses`,
+  aren't applied in-process yet: a program that names one fails here, saying so. `paths`, `frames` and
+  `merged` already hold (Verne names the file `FILE` and writes no stack trace; `merged` is
+  `binary_check.py`'s).
   Each `.out` file is the status line, then the warnings (none for most), then what the program printed. `tests/conformance/regenerate.sh` writes it by running
   `julia FILE`, and presubmit checks that regenerating changes nothing.
 - **Both evaluators** (#921, #1566): every program runs by the recursion and by the machine
@@ -68,7 +79,12 @@ bazel test //tests/conformance/run_check:run_test --test_output=errors
   whenever two more locks may be taken (`total_if { 2 < this-call.lock_limit }`), because `cli`'s
   `interpret_deep` runs the program on a thread of its own. The tests print, so they are `#[partial]`.
 - **Tested:** a changed expectation (`globals.out`'s `202` as `203`) made it fail, naming the program
-  and both outputs. A byte appended to the machine's text on some programs made both checks fail,
+  and both outputs. With `floats.out`'s `0.30000000000000004` written `0.3` it passed (one float
+  apart), and written `0.31` it failed, saying `180143985094819 floats apart (at most 4): 0.31 against
+  0.30000000000000004`. `the_float_relation` and `modes_and_profile_differences` hold the relation's
+  cases (a near miss, a real difference, NaN against NaN and against a number, signs, Float32), the
+  header and folder reading and the profile entries; with the tolerance set to 0 the near misses
+  failed. A byte appended to the machine's text on some programs made both checks fail,
   each printing `the evaluators differ` with both texts (#1566).
 - **The expectations:** presubmit regenerates them from the reference Julia, so they can't drift from
-  Julia's.
+  Julia's (a `float` program's is kept where the new run agrees with it by the float relation).
