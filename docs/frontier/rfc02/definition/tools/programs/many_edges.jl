@@ -138,3 +138,21 @@ now(f, xs...) = Base.invokelatest(f, xs...)
 t081() = (Core._using(Main, Inner81); (now(isdefinedglobal, Main, :k), now(getglobal, Main, :k2), now(isdefinedglobal, Main, :hidden)))
 t082() = (Core._using(Main, Inner82); now(getglobal, Main, :z82))
 t083() = try; ccall(:jl_get_excstack, Any, (Any, Cint, Cint), Task(() -> 1), 0, 1); catch e; Symbol(e.msg); end
+
+# ---- which static parameters a call finds
+p91(x::Union{Vector{T},T}, y::T) where T = T
+t091() = (p91(1, "a") === Union{Int,String}, p91([1], 2), p91(:, Main) === Union{Colon,Module})
+p92(x::Union{T,S}, y::T) where {T,S} = (@isdefined(T), @isdefined(S))
+t092() = p92(0x1, missing), p92(1, 1)
+p93(x::S) where {T,S<:T} = (T, S)
+t093() = (a = p93(Integer); (a[1] === Core.TypeEgal{Integer}, a[2], p93(1)))
+p94(x::T) where T>:Int64 = @isdefined(T)
+t094() = p94(1), p94("a"), p94(Int)
+p95(x::T, y::T) where T>:Int64 = 1
+p95(x, y) = 2
+t095() = p95(1, 2), p95(1, "a"), p95("a", "b")
+p96(x::T, y::T) where T>:Integer = 1
+t096() = p96(1, "a"), p96(1, 2)
+p97(x::Union{Int,T}) where T = @isdefined(T)
+t097() = p97(Main), p97(1)
+t098() = Tuple{T, Union{Task, S}} where {T, S<:T} <: Tuple{T, Union{Task, T}} where T, Tuple{T, T, Vector{T}} where T <: Tuple{S, S, Any} where S

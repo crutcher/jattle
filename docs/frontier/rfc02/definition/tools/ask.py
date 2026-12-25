@@ -3,7 +3,8 @@
 
     tools/ask.py WORKDIR N SEED...      N questions to a list, and a file of questions for each seed
 
-Three lists: is a type below another (`is_below`), is a signature more specific than another (`beats`), and which method runs (`choose`)?
+Four lists: is a type below another (`is_below`), is a signature more specific than another (`beats`), which method runs (`choose`), and does a call fit
+one signature, with which static parameters (`fit`)?
 Needs Julia 1.14.0-rc1 (JULIA) and AnTT (as check.sh finds it). Runs 4 processes side by side (NPROC).
 """
 import collections, json, os, pathlib, re, subprocess, sys
@@ -32,14 +33,16 @@ def run(cmd, limit=110):
 
 ASKER = '''from Prim.Native.Nat use ℕ
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
-from julia.State use Text, Ty, Val
-from julia.Types use same_val
+from std.Option use Option, none, some
+from julia.State use Text, Ty, Val, named, typ, var
+from julia.Known use Tuple′
+from julia.Types use has_ty, members, pack, same_ty, same_val
 from julia.Rows use Choice, Verdict, fails, holds, nobody, runs, several, unsettled, unsure
 from julia.Lists use each, from, len, upto
-from julia.Choice use PATIENCE, ask, beats, choose, is_below
-from asked.Questions%(seed)s use choices, defs, specific, subtypes
+from julia.Choice use PATIENCE, ask, beats, choose, doubtful, fit, fits, is_below, misses
+from asked.Questions%(seed)s use choices, defs, fitted, specific, subtypes
 
 -- 0 no, 1 yes, 2 unsure and why
 abbrev said : Verdict → ℕ × ℕ × Text
@@ -70,8 +73,32 @@ against (unsettled why) _ = (2, 0, why)
 
 abbrev called : List Ty × Choice → ℕ × ℕ × Text
 called (ts, c) = against (choose defs (len defs.events) ts) c
+
+-- A union's members are put in rc1's order by the call, which needs declarations with their fields. Here any order will do.
+abbrev same_given : Val → Val → Bool
+same_given (typ t) (typ u) = same_ty t u || eqb (len (members t [])) (len (members u [])) && all_in (members t [])
+  where
+    all_in : List Ty → Bool
+    all_in [] = true
+    all_in (x ∷ xs) = has_ty x (members u []) && all_in xs
+same_given a b = same_val a b
+
+abbrev all_given : List Val → List (Option Val) → Bool
+all_given [] [] = true
+all_given (typ (var v) ∷ l) (none ∷ m) = all_given l m
+all_given (a ∷ l) (some b ∷ m) = same_given a b && all_given l m
+all_given _ _ = false
+
+-- 1 as rc1, 3 it fits with other static parameters, 4 it fits and shouldn't, 5 it doesn't and should, 2 unsure and why
+abbrev one_fits : List Ty × Ty × Option (List (Option Val)) → ℕ × ℕ × Text
+one_fits (ts, sig, want) = elim (fit (ask PATIENCE defs) defs [] (named Tuple′ (pack (each typ ts))) sig) [
+    fits vs _ _ ↦ elim want [ some ws ↦ cond (all_given vs ws) ((1, 0, [])) ((3, 0, [])) | none ↦ (4, 0, []) ]
+  | misses ↦ elim want [ some ws ↦ (5, 0, []) | none ↦ (1, 0, []) ]
+  | doubtful why ↦ (2, 0, why)
+  ]
 '''
-LISTS = {"subtypes": "below", "specific": "before", "choices": "called"}
+LISTS = {"subtypes": "below", "specific": "before", "choices": "called", "fitted": "one_fits"}
+FITS = {2: "unsure", 3: "fits with other static parameters", 4: "fits, and not in rc1", 5: "doesn't fit, but in rc1"}
 MEANS = {0: "no", 1: "yes", 2: "unsure", 3: "the same method, other static parameters", 4: "another method", 5: "none fits", 6: "ambiguous"}
 
 def text(s): return bytes(int(x) for x in re.findall(r"\d+", s)).decode("utf8", "replace")
@@ -104,12 +131,12 @@ with ThreadPoolExecutor(NPROC) as pool:
             table[l, "no answer"] += len(here); print(f"seed {seed}, {l} {i}: no answer, {err.strip()[-200:]}"); continue
         for k, ((code, place, why), (yes, note)) in enumerate(zip(got, here), i):
             code = int(code)
-            if l == "choices": key = "as rc1" if code == 1 else MEANS[code]
+            if l in ("choices", "fitted"): key = "as rc1" if code == 1 else (MEANS if l == "choices" else FITS)[code]
             else: key = ("yes" if yes else "no") + " in rc1, here " + MEANS[code]
             table[l, key] += 1
-            if code == 2 or (code != 1 if l == "choices" else code != yes):
-                also = ": " + text(why) if code == 2 else ": " + methods[int(place)] if code == 4 else ""
-                differing[l, key + (also if code == 2 else "")].append((len(note), f"  {seed}/{k} {note}" + (f"\n        {also[2:]}" if code == 4 else "")))
+            if code == 2 or (code != 1 if l in ("choices", "fitted") else code != yes):
+                also = ": " + text(why) if code == 2 else ": " + methods[int(place)] if code == 4 and l == "choices" else ""
+                differing[l, key + (also if code == 2 else "")].append((len(note), f"  {seed}/{k} {note}" + (f"\n        {also[2:]}" if code == 4 and l == "choices" else "")))
 for (l, key), notes in sorted(differing.items()):
     print(f"\n{l}, {key}: {len(notes)}")
     for _, note in sorted(notes)[:int(os.environ.get("SHOW", 8))]: print(note)

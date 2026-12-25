@@ -6,6 +6,8 @@
 #   subtypes : List (Ty × Ty × Bool)      is the first a subtype of the second?
 #   specific : List (Ty × Ty × Bool)      is the first signature more specific than the second? Both are of one function, and they overlap
 #   choices : List (List Ty × Choice)     which method runs for a function and arguments of these types, and with which static parameters?
+#   fitted : List (List Ty × Ty × Option (List (Option Val)))      does a call with these types fit a signature made from two variables, and what
+#                                                                 are they then? `none` in the list: rc1 leaves that one undefined
 #
 # `defs` declares all types that occur, without their fields. Its events are the methods of the functions in `choices`, without their code.
 #
@@ -136,6 +138,17 @@ small() = chance(0.7) ? draw(LEAVES) : draw(Any[Any, Integer, Real, Number, Sign
 
 above(@nospecialize(T)) = Base.unwrap_unionall(T) isa DataType ? supertype(T) : nothing
 
+"A tuple whose members are made from two variables, of which one may bound the other. This is where a variable may have to be one concrete type."
+function braided()
+    T = TypeVar(:T, chance(0.9) ? Union{} : draw(Any[Int64, Integer]), draw(Any[Any, Any, Any, Integer, Int64, Union{Int64,Nothing}, Vector, Vector{Int64}]))
+    S = TypeVar(:S, Union{}, chance(0.6) ? T : draw(Any[Any, Integer, Vector{T}, Union{T,Task}]))
+    parts = Any[T, T, T, S, S, Int64, Integer, Any, Union{Int64,T}, Union{Task,T}, Union{Task,S}, Union{T,S}, Vector{T}, Vector{S}, Vector{Int64}, Union{Vector{T},T},
+        Tuple{T}, Tuple{T,S}, Type{T}, Ref{S}]
+    members = Any[draw(parts) for _ in 1:draw(1:3)]
+    chance(0.2) && push!(members, chance(0.7) ? Vararg{draw(parts)} : Vararg{draw(parts),2})
+    UnionAll(T, UnionAll(S, Tuple{members...}))
+end
+
 const KINDS = Any[DataType, UnionAll, Union, Core.TypeofBottom, Core.TypeEq, Core.TypeEgal]
 const PAIRS = [
     "two signatures of one function" => () -> two_of(some_sigs()),
@@ -149,6 +162,7 @@ const PAIRS = [
     "two forms" => () -> (A = small(); B = small(); (formed(A, B), formed(chance(0.7) ? A : small(), chance(0.7) ? B : small()))),
     "a type and a form" => () -> (A = small(); B = small(); T = formed(A, B); (something(concrete(T), A), formed(A, B))),
     "a form with its variables filled in, and the form" => () -> (T = formed(small(), small()); (filled(T), T)),
+    "two tuples with variables" => () -> (A = braided(); (A, chance(0.2) ? filled(A) : braided())),
     "the type of one type, and kinds of types" => () -> (A = draw(PIECES); (Type{chance(0.5) ? A : formed(A, small())}, Union{draw(KINDS),draw(KINDS)})),
 ]
 
@@ -177,7 +191,8 @@ function questions(n, draw_one, answer)
     found
 end
 
-subtypes(n) = questions(n, () -> ((about, pair) = draw(PAIRS); (something(pair(), (nothing, nothing))..., about)), (a, b) -> a <: b)
+const ONLY = get(ENV, "ONLY", "")      # one kind of pair, to look at it closely
+subtypes(n) = questions(n, () -> ((about, pair) = draw(filter(p -> ONLY in ("", p.first), PAIRS)); (something(pair(), (nothing, nothing))..., about)), (a, b) -> a <: b)
 
 # ---- 2. More specific
 
@@ -205,6 +220,9 @@ end
 
 # ---- 3. Which method
 
+"A static parameter that nothing determines is its variable, or that and a note that it has no value."
+unset(@nospecialize(p)) = p isa Core.SimpleVector ? p[1] : p
+
 function choices(n, functions)
     world = Base.get_world_counter()
     picked, places, methods_ = Any[], IdDict{Method,Int}(), Method[]
@@ -231,10 +249,32 @@ function choices(n, functions)
         best = Export.K.choose(Tuple{types...}, world)
         push!(asked, string(types))
         push!(found, (types, best === nothing ? app(isempty(fitting) ? "nobody" : "several") :
-            app("runs", places[best.method], Any[val(p) for p in best.sparams]), length(fitting), best))
+            app("runs", places[best.method], Any[val(unset(p)) for p in best.sparams]), length(fitting), best))
         length(found) == n && break
     end
     found, methods_
+end
+
+# ---- 4. One signature, and its static parameters
+
+function fitted(n)
+    found, asked, left = Tuple[], Set{String}(), Dict(true => cld(3n, 4), false => fld(n, 4))
+    for _ in 1:300n
+        sig = braided()
+        types = call(sig)
+        types === nothing && continue
+        !isempty(types) && chance(0.4) && (types[draw(1:length(types))] = draw(LEAVES))
+        isempty(types) || types[end] isa Core.TypeofVararg && continue
+        tt = Tuple{types...}
+        name, fits = string(tt, " | ", sig), tt <: sig
+        (name in asked || left[fits] == 0 || !written(types..., sig)) && continue
+        push!(asked, name)
+        env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), tt, sig)[2]
+        push!(found, (types, sig, fits ? Any[unset(p) isa TypeVar ? app("none") : app("some", val(p)) for p in env] : nothing, env))
+        left[fits] -= 1
+        length(found) == n && break
+    end
+    found
 end
 
 # ---- The module
@@ -242,15 +282,16 @@ end
 function main(n, seed, path)
     n, seed = parse(Int, n), parse(Int, seed)
     Random.seed!(RNG, seed)
-    for (name, from) in ("runs" => "julia.Rows", "nobody" => "julia.Rows", "several" => "julia.Rows", "Choice" => "julia.Rows", "Bool" => "std.Bool")
+    for (name, from) in ("runs" => "julia.Rows", "nobody" => "julia.Rows", "several" => "julia.Rows", "Choice" => "julia.Rows", "Bool" => "std.Bool", "Option" => "std.Option")
         Export.MODULE_OF[name] = from
         push!(Export.TAKEN, name)
     end
-    foreach(name -> push!(Export.TAKEN, name), ("defs", "subtypes", "specific", "a_method"))
+    foreach(name -> push!(Export.TAKEN, name), ("defs", "subtypes", "specific", "fitted", "a_method"))
     Export.begin_with_the_known()
     below = subtypes(n)
-    more = specific(n)
-    calls, methods_ = choices(n, 40)
+    more = specific(ONLY == "" ? n : 2)
+    calls, methods_ = choices(ONLY == "" ? n : 1, 40)
+    fitting = fitted(ONLY == "" ? cld(n, 2) : n)
     declarations = Export.declarations([]; with_fields = false)
 
     said(x) = Export.plainly(x)
@@ -275,6 +316,9 @@ function main(n, seed, path)
             Export.a_list(io, "pub specific", "(Ty × Ty × Bool)", asked(more, "before"))
             Export.a_list(io, "pub choices", "(List Ty × Choice)", [(string("(", whole(Any[ty(T) for T in types]), ", ", whole(answer), ")"),
                 string(i - 1, " ", said(Tuple{types...}), "    ", fits(k), best === nothing ? "" : string(", ", said(best.method)))) for (i, (types, answer, k, best)) in enumerate(calls)])
+            Export.a_list(io, "pub fitted", "(List Ty × Ty × Option (List (Option Val)))", [(string("(", whole(Any[ty(T) for T in types]), ", ", whole(ty(sig)), ", ",
+                want === nothing ? "none" : string("some ", Export.part(want)), ")"), string(i - 1, " ", said(Tuple{types...}), "  fits  ", said(sig), want === nothing ? "?  no" : string("?  ", env)))
+                for (i, (types, sig, want, env)) in enumerate(fitting)])
         end)
     println(path, ": ", length(below), " subtypes, ", length(more), " specific, ", length(calls), " choices among ", length(methods_), " methods, ",
         length(declarations), " declarations")
