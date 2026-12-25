@@ -50,6 +50,26 @@ function modify_memory(ref, op, v, order, boundscheck)
     end
 end
 
+function modify_global(m, name, op, v)
+    old = Core.getglobal(m, name)
+    while true
+        new = op(old, v)
+        r = Core.replaceglobal!(m, name, old, new)
+        Core.getfield(r, 2) && return Pair{Any, Any}(old, new)
+        old = Core.getfield(r, 1)
+    end
+end
+
+function modify_pointer(p, op, v, order)
+    old = Core.Intrinsics.atomic_pointerref(p, :sequentially_consistent)
+    while true
+        new = op(old, v)
+        r = Core.Intrinsics.atomic_pointerreplace(p, old, new, :sequentially_consistent, :sequentially_consistent)
+        Core.getfield(r, 2) && return Pair{Any, Any}(old, new)
+        old = Core.getfield(r, 1)
+    end
+end
+
 # A task from its first move to its last: call its function, keep the result, and let `Base` wake whoever waits for it. `Base`'s hook then
 # runs something else for ever, so this never comes back.
 function start_task(t::Task)
@@ -138,9 +158,38 @@ end
 
 finalize_object(x) = run_finalizers(e -> e.x === x)
 
-# A generated function: its generator is Julia code that gives a CodeInfo, and then that code runs with the same arguments
-generated(generator, world, source, statics, args) =
-    run_code(Core._apply_iterate(Base.iterate, generator, Core.svec(world, source), statics, args), statics, args)
+# A generated function: its generator is Julia code that gets the types of the arguments and gives a CodeInfo. Then that code runs with the
+# arguments themselves
+function generated(generator, world, source, statics, args)
+    types = Core.svec()
+    i = 1
+    while i <= Core._svec_len(args)
+        types = Core._apply_iterate(Base.iterate, Core.svec, types, (Core.Typeof(Core._svec_ref(args, i)),))
+        i += 1
+    end
+    return run_code(Core._apply_iterate(Base.iterate, generator, Core.svec(world, source), statics, types), statics, args)
+end
+
+# `quote ... end` without a `\$`: each time it runs, a copy that nobody else has
+function copy_ast(x)
+    x isa Expr || return x
+    e = Core._expr(x.head)
+    for a in x.args
+        push!(e.args, copy_ast(a))
+    end
+    return e
+end
+
+# gensym(): "##", what the program asked for, and a count
+mutable struct Counter
+    n::Int
+end
+const GENSYMS = Counter(0)
+function gensym(tag::String)
+    GENSYMS.n += 1
+    n = Base.string(GENSYMS.n)
+    return tag == "" ? Symbol("##" * n) : Symbol("##" * tag * "#" * n)
+end
 
 # Three things that Julia has no name for. The definition has a row for each, as for any other C function.
 wait_for_event() = ccall(:verne_event, Int, ())

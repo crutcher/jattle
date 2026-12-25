@@ -144,44 +144,63 @@ getfield_at D (def t n) f i =
   cond (alike K.TypeName t) (typename_field D n (name_at D t i)) (not_yet "a field of something that a definition made")
 getfield_at D v f i = no_field (looked_up v) v f
 
-abbrev pub getfield_row : Val → Val → Do Val
-getfield_row v f = do
-  D ← definitions
-  elim (index D (typeof v) f) [ none ↦ no_field (typeof v) v f | some i ↦ getfield_at D v f i ]
-
--- ---- setfield! and isdefined
-
 abbrev pub has_number : ℕ → List ℕ → Bool
 has_number n [] = false
 has_number n (m ∷ ms) = cond (eqb n m) true (has_number n ms)
 
--- "setfield!: immutable struct of type T cannot be changed", and its like
-abbrev pub changed_message : String → Text → Text
-changed_message before name = join (bytes before) (join name (bytes " cannot be changed"))
+-- Every order that an access asks for has to fit what it touches: `:not_atomic`, or none given, for a plain field, and any other for an
+-- atomic one. What a program can see of the others is the same: with one thread moving at a time all are the strongest.
+abbrev pub fit_order : String → Bool → List Val → {A : Type 0} → Do A → Do A
+fit_order who atomic [] go = cond atomic (complain K.ConcurrencyViolationError (join (bytes who) (bytes ": atomic field cannot be accessed non-atomically"))) go
+fit_order who atomic (sym x ∷ orders) go = cond (same x (bytes "not_atomic"))
+  (cond atomic (complain K.ConcurrencyViolationError (join (bytes who) (bytes ": atomic field cannot be accessed non-atomically"))) go)
+  (cond atomic go (complain K.ConcurrencyViolationError (join (bytes who) (bytes ": non-atomic field cannot be accessed atomically"))))
+fit_order who atomic (_ ∷ orders) go = fit_order who atomic orders go
 
--- The one cell of `x.f`, once it's sure that `v` may be put there.
-abbrev pub settable : Judge → Val → Val → Val → Do (Ref × ℕ)
-settable J x f v = do
+abbrev pub is_atomic_field : Defs → Ty → ℕ → Bool
+is_atomic_field D t i = elim (decl D t) [ some d ↦ has_number i d.atomics | none ↦ false ]
+
+-- reading an atomic field without naming an order is allowed
+abbrev pub fit_read : Bool → List Val → {A : Type 0} → Do A → Do A
+fit_read atomic (sym x ∷ _) go = fit_order "getfield" atomic (sym x ∷ []) go
+fit_read atomic _ go = go
+
+abbrev pub getfield_row : Val → Val → List Val → Do Val
+getfield_row v f how = do
+  D ← definitions
+  elim (index D (typeof v) f) [ none ↦ no_field (typeof v) v f | some i ↦ fit_read (is_atomic_field D (typeof v) i) how (getfield_at D v f i) ]
+
+-- ---- setfield! and isdefined
+
+-- "setfield!: immutable struct of type T cannot be changed", and its like
+abbrev pub changed_message : String → String → Text → Text
+changed_message who before name = join (bytes who) (join (bytes before) (join name (bytes " cannot be changed")))
+
+-- The one cell of `x.f` and the field's type, once it's sure that `v` may be put there.
+abbrev pub settable : String → Judge → Val → Val → Val → List Val → Do (Ref × ℕ × Ty)
+settable who J x f v how = do
   D ← definitions
   elim (decl D (typeof x)) [
       none ↦ nonsense "a type that nobody declared"
     | some d ↦ elim (index D (typeof x) f) [
         none ↦ no_field (typeof x) x f
       | some i ↦ cond (has_number i d.consts)
-          (complain K.ErrorException (changed_message "setfield!: const field ." (join (or_else (nth d.fields i) []) (join (bytes " of type ") d.name))))
+          (complain K.ErrorException (changed_message who ": const field ." (join (or_else (nth d.fields i) []) (join (bytes " of type ") d.name))))
           (elim x [
               ref t r ↦ elim (nth (field_types D t) i) [
                 none ↦ not_yet "a field without a type"
-              | some u ↦ do ok ← settle (J.sub D (looked_up v) u); cond ok (give (r, i)) (type_error "setfield!" "" u v)
+              | some u ↦ fit_order who (is_atomic_field D t i) how (do
+                  ok ← settle (J.sub D (looked_up v) u)
+                  cond ok (give (r, i, u)) (type_error who "" u v))
               ]
-            | _ ↦ complain K.ErrorException (changed_message "setfield!: immutable struct of type " d.name)
+            | _ ↦ complain K.ErrorException (changed_message who ": immutable struct of type " d.name)
           ])
       ]
   ]
 
-abbrev pub setfield_row : Judge → Val → Val → Val → Do Val
-setfield_row J x f v = do
-  c ← settable J x f v
+abbrev pub setfield_row : Judge → Val → Val → Val → List Val → Do Val
+setfield_row J x f v how = do
+  c ← settable "setfield!" J x f v how
   write c.0 c.1 (some v)
   give v
 

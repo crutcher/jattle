@@ -1,0 +1,453 @@
+# A kernel that runs lowered Julia as data: one statement at a time, on an explicit stack of frames.
+#
+# It has no function of `Base` in it: `println`, `sort`, `Dict` and `show` are methods whose lowered code it runs, like the program's own. It is a
+# toy: values, memory, the choice of a method, builtins, intrinsics and C functions are the host Julia's, and `LOANS` counts each of them.
+#
+# This is a copy of the toy kernel of docs/frontier/boot-julia. It can't run whole files, and it has learned two things, to run what src/Step.antt runs:
+#
+#   * Where rc1's C code calls back into Julia, a function of prelude/Prelude.jl is called instead, as an ordinary call.
+#   * Tasks. A task of the program is a task of the host, on whose stack the toy runs that task's calls. So `jl_switch` is the host's own.
+module Toy
+
+# Its methods say where they are from, so it's loaded under a name without folders
+isdefined(Main, :Prelude) || Base.include_string(Main, read(joinpath(@__DIR__, "..", "prelude", "Prelude.jl"), String), "Prelude.jl")
+const P = Main.Prelude
+
+const LOANS = Dict{Tuple{Symbol,Any},Int}()
+const SOURCES = IdDict{Method,Core.CodeInfo}()      # what each method runs. The toy asks rc1 for what isn't here
+const METHODS = Set{Method}()       # the methods that it asked for
+
+loan(kind::Symbol, @nospecialize(what)) = (LOANS[(kind, what)] = get(LOANS, (kind, what), 0) + 1; nothing)
+
+struct Unset end
+const UNSET = Unset()
+
+struct Code
+    info::Core.CodeInfo
+    nargs::Int
+    isva::Bool
+    sparams::Core.SimpleVector
+    method::Method
+end
+
+struct Handler
+    target::Int                     # where `catch` starts
+    exceptions::Int                 # how many exceptions were being handled at `try`
+    scope::Any
+end
+
+mutable struct Frame
+    code::Code
+    pc::Int
+    slots::Vector{Any}
+    ssa::Vector{Any}
+    handlers::Vector{Handler}
+    exceptions::Vector{Any}
+    world::UInt
+end
+
+"Ends a run, without the program noticing. It's no exception of the program's, and no `catch` of it gets one."
+struct Stop <: Exception
+    why::String
+end
+Base.showerror(io::IO, e::Stop) = print(io, e.why)
+
+"What all tasks of a run share."
+mutable struct Run
+    watch::Any                      # called before each step, with the state
+    world::UInt                     # the newest that the program knows of. The toy itself defines things now and then
+    main::Task                      # the host's task for the program's first call
+    steps::Int
+    ended::Any                      # `nothing`; or how it ended: a Stop, or whatever else a task couldn't deal with
+end
+
+"One task of a run."
+mutable struct State
+    frames::Vector{Frame}
+    done::Bool
+    threw::Bool
+    value::Any
+    scope::Any
+    run::Run
+end
+
+# ---- Calls: which method, and its frame
+
+const CODES = Dict{UInt,IdDict{Any,Code}}()
+
+in_world(w::UInt, @nospecialize(f), @nospecialize(args...)) = Core._call_in_world(w, f, args...)
+
+function choose(@nospecialize(tt), w::UInt)
+    lo, hi = Ref{UInt}(0), Ref{UInt}(typemax(UInt))
+    m = ccall(:jl_gf_invoke_lookup_worlds, Any, (Any, Any, Csize_t, Ptr{Csize_t}, Ptr{Csize_t}),
+        tt, nothing, w, lo, hi)
+    m === nothing ? nothing : m::Core.MethodMatch
+end
+
+function code_of(m::Method, sparams)
+    # Many methods with a generator have a body too, for the same: the branch that `if @generated` doesn't take.
+    isdefined(m, :source) || throw(Stop(string("only a generator makes code for ", m)))
+    info = get!(() -> (push!(METHODS, m); Base.uncompressed_ir(m)), SOURCES, m)
+    Code(info, Int(m.nargs), m.isva, sparams, m)
+end
+
+function code_for(@nospecialize(f), args::Vector{Any}, w::UInt)
+    tt = Tuple{Core.Typeof(f),Any[Core.Typeof(a) for a in args]...}
+    codes = get!(IdDict{Any,Code}, CODES, w)
+    known = get(codes, tt, nothing)
+    known === nothing || return known::Code
+    m = choose(tt, w)
+    m === nothing && throw(MethodError(f, (args...,), w))
+    codes[tt] = code_of(m.method, m.sparams)
+end
+
+function frame(code::Code, @nospecialize(f), args::Vector{Any}, w::UInt)
+    slots = Any[UNSET for _ in code.info.slotnames]
+    slots[1] = f
+    fixed = code.isva ? code.nargs - 1 : code.nargs
+    for i in 2:fixed
+        slots[i] = args[i-1]
+    end
+    code.isva && (slots[code.nargs] = (args[code.nargs-1:end]...,))
+    Frame(code, 1, slots, Any[UNSET for _ in code.info.code], Handler[], Any[], w)
+end
+
+is_in_world(@nospecialize(f)) =
+    f isa Function && nameof(f) in (:_invoke_in_world, :invoke_in_world, :_call_in_world, :_call_in_world_total)
+
+function call!(st, fr, @nospecialize(f), args::Vector{Any}, w::UInt)
+    while true
+        if f === Core._apply_iterate
+            loan(:builtin, f)
+            if all(xs -> xs isa Union{Tuple,NamedTuple,Core.SimpleVector}, args[3:end])
+                f, args = args[2], Any[x for xs in args[3:end] for x in xs]
+            else
+                f = P.splat
+            end
+        elseif f === Core.modifyfield!
+            loan(:builtin, f)
+            f, args = P.modify_field, length(args) == 4 ? push!(args, :not_atomic) : args
+        elseif f === Core.memoryrefmodify!
+            loan(:builtin, f)
+            f = P.modify_memory
+        elseif f === Core.finalizer
+            loan(:builtin, f)
+            f, args = P.add_finalizer, args[1:2]
+        elseif f === Core._task
+            loan(:builtin, f)
+            return store!(fr, new_task(st, w, args...))
+        elseif f === Core._call_latest || f === Core.invokelatest
+            loan(:builtin, f)
+            f, args, w = args[1], args[2:end], st.run.world
+        elseif is_in_world(f) && args[1] isa Integer
+            loan(:builtin, :call_in_world)
+            w, f, args = UInt(args[1]), args[2], args[3:end]
+        elseif f === Core.current_scope
+            loan(:builtin, f)
+            return store!(fr, st.scope)
+        elseif f === Core.invoke
+            loan(:builtin, f)
+            return invoke!(st, fr, args[1], args[2], args[3:end], w)
+        elseif f isa Core.IntrinsicFunction
+            loan(:intrinsic, f)
+            return store!(fr, intrinsic(f, args))
+        elseif f isa Core.Builtin
+            loan(:builtin, f)
+            return store!(fr, in_world(w, f, args...))
+        elseif f === Base.rethrow
+            throw(isempty(args) ? fr.exceptions[end] : args[1])
+        elseif f === Base.current_exceptions
+            none = Union{Ptr{Nothing},Base.InterpreterIP}[]     # the kernel keeps no backtraces
+            handled = Any[(exception = e, backtrace = none) for frame in st.frames for e in frame.exceptions]
+            return store!(fr, Base.ExceptionStack(handled))
+        elseif f isa Core.OpaqueClosure || f === Core.Compiler.return_type || f === Core.Compiler.typeinf_ext_toplevel
+            loan(:handed_over, f isa Core.OpaqueClosure ? :opaque_closure : nameof(f))
+            return store!(fr, in_world(w, f, args...))
+        else
+            push!(st.frames, frame(code_for(f, args, w), f, args, w))
+            return nothing
+        end
+    end
+end
+
+function invoke!(st, fr, @nospecialize(f), @nospecialize(which), args::Vector{Any}, w::UInt)
+    m = which isa Method ? which :
+        which isa Type ? choose(Tuple{Core.Typeof(f),which.parameters...}, w).method :
+        return store!(fr, Core.invoke(f, which, args...))
+    tt = Tuple{Core.Typeof(f),Any[Core.Typeof(a) for a in args]...}
+    _, sparams = ccall(:jl_type_intersection_with_env, Any, (Any, Any), tt, m.sig)::Core.SimpleVector
+    push!(st.frames, frame(code_of(m, sparams), f, args, w))
+    nothing
+end
+
+quoted(@nospecialize(x)) = x isa Symbol ? QuoteNode(x) : x
+quoted_name(@nospecialize(x)) = x isa Tuple ? Expr(:tuple, map(quoted, x)...) : quoted(x)
+
+# two intrinsics take a literal, so the host has to compile a call for each
+function intrinsic(f::Core.IntrinsicFunction, args::Vector{Any})
+    if f === Core.Intrinsics.llvmcall
+        names = [Symbol(:a, i) for i in 1:length(args)-3]
+        call = Expr(:call, GlobalRef(Core.Intrinsics, :llvmcall), args[1:3]..., names...)
+        return Base.invokelatest(Core.eval(@__MODULE__, Expr(:function, Expr(:tuple, names...), call)), args[4:end]...)
+    elseif f === Core.Intrinsics.cglobal
+        return Core.eval(@__MODULE__,
+            Expr(:call, GlobalRef(Core.Intrinsics, :cglobal), quoted_name(args[1]), args[2:end]...))
+    end
+    f(args...)
+end
+
+# ---- Tasks
+
+"A task of the host that runs `f()` on the toy, as the prelude's `start_task` calls it. Until it starts, its field `code` holds the toy's own function."
+function new_task(st::State, w::UInt, @nospecialize(f), size, @nospecialize(invoked...))
+    isempty(invoked) || throw(Stop("the toy has no task that starts with `invoke`"))
+    Threads.maxthreadid() == 1 || throw(Stop("tasks need a Julia with one thread: --threads=1,0"))
+    run, scope = st.run, st.scope
+    function on_its_own_stack()
+        me = current_task()
+        me.code = f
+        try
+            st = State([frame(code_for(P.start_task, Any[me], w), P.start_task, Any[me], w)], false, false, nothing, scope, run)
+            finish!(st)
+            throw(Stop(string("start_task, which never ends, ", st.threw ? "threw " : "answered ", repr(st.value))))
+        catch e
+            if run.ended === nothing
+                run.ended = e
+                ccall(:jl_set_next_task, Cvoid, (Any,), run.main)
+                ccall(:jl_switch, Cvoid, ())
+            end
+        end
+        # Something outside woke a task whose run is over.
+        while true
+            wait()
+        end
+    end
+    Core._task(on_its_own_stack, size)
+end
+
+# ---- C functions, one by one
+
+const WRAPPERS = Dict{Any,Any}()
+
+function c_name(fr, @nospecialize(x))
+    x isa QuoteNode && return x.value
+    x isa Expr && x.head === :tuple && return Tuple(Any[a isa QuoteNode ? a.value : value(fr, a) for a in x.args])
+    value(fr, x)
+end
+c_symbol(@nospecialize(name)) = name isa Ptr ? :pointer : name isa Tuple ? Symbol(name[1]) : Symbol(name)
+
+function c_type(fr, @nospecialize(t))
+    t = value(fr, t)
+    (t isa Type || t isa TypeVar) && !isempty(fr.code.sparams) || return t
+    ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), t, fr.code.method.sig, fr.code.sparams)
+end
+
+function foreign_call!(st, fr, s::Expr)
+    name = c_name(fr, s.args[1])
+    ret = c_type(fr, s.args[2])
+    types = Core.svec(Any[c_type(fr, t) for t in value(fr, s.args[3])]...)
+    n = length(types)
+    args = Any[value(fr, a) for a in s.args[6:5+n]]
+    roots = Any[value(fr, a) for a in s.args[6+n:end]]
+    c = c_symbol(name)
+    loan(:c_function, c)
+    c === :jl_finalize_th && return call!(st, fr, P.finalize_object, args[2:2], fr.world)
+    c === :jl_task_get_next && return call!(st, fr, P.next_task, args, fr.world)
+    # these count for the host, but each `try` of the host's sets the count back, and `step!` has one
+    c in (:jl_sigatomic_begin, :jl_sigatomic_end) && return store!(fr, nothing)
+    c === :verne_event && throw(Stop("no task can go on before something happens outside"))
+    c in (:jl_exit, :verne_exit) && throw(Stop("the program exits"))
+    key = (name isa Ptr ? Ptr : name, ret, types, s.args[4], s.args[5])
+    wrapper = get!(WRAPPERS, key) do
+        names = [Symbol(:a, i) for i in 1:n]
+        target = name isa Ptr ? :pointer : quoted_name(name)
+        call = Expr(:foreigncall, target, ret, types, s.args[4], s.args[5], names...)
+        Core.eval(@__MODULE__, Expr(:function, Expr(:tuple, :pointer, names...), Expr(:block, call)))
+    end
+    GC.@preserve roots args store!(fr, Base.invokelatest(wrapper, name isa Ptr ? name : nothing, args...))
+end
+
+function foreign_global!(fr, s::Expr)
+    name = c_name(fr, s.args[1])
+    loan(:c_global, c_symbol(name))
+    wrapper = get!(WRAPPERS, (:global, name)) do
+        read = Expr(:foreignglobal, quoted_name(name), s.args[2:end]...)
+        Core.eval(@__MODULE__, Expr(:function, Expr(:tuple), Expr(:block, read)))
+    end
+    store!(fr, Base.invokelatest(wrapper))
+end
+
+# ---- Values of operands
+
+function value(fr::Frame, @nospecialize(x))
+    x isa Core.SSAValue && return fr.ssa[x.id]
+    x isa Core.Argument && return fr.slots[x.n]
+    x isa QuoteNode && return x.value
+    x isa GlobalRef && return in_world(fr.world, getglobal, x.mod, x.name)
+    x isa Expr && return value_of_expr(fr, x)
+    if x isa Core.SlotNumber
+        v = fr.slots[x.id]
+        v === UNSET && throw(UndefVarError(fr.code.info.slotnames[x.id], :local))
+        return v
+    end
+    x
+end
+
+function value_of_expr(fr, x::Expr)
+    h = x.head
+    h === :boundscheck && return true
+    h === :the_exception && return fr.exceptions[end]
+    h === :copyast && return copy(value(fr, x.args[1]))
+    if h === :static_parameter
+        v = fr.code.sparams[x.args[1]]
+        v isa TypeVar && throw(UndefVarError(v.name, :static_parameter))
+        return v
+    elseif h === :isdefined
+        y = x.args[1]
+        y isa Core.SlotNumber && return fr.slots[y.id] !== UNSET
+        y isa GlobalRef && return in_world(fr.world, isdefinedglobal, y.mod, y.name)
+        y isa Expr && return !(fr.code.sparams[y.args[1]] isa TypeVar)
+        return isdefined(Main, y)
+    end
+    if h === :call      # a type, or the list of types, written in place in a C call
+        f = value(fr, x.args[1])
+        f isa Core.Builtin && (loan(:builtin, f); return f(Any[value(fr, a) for a in x.args[2:end]]...))
+    end
+    throw(Stop(string("the toy has no operand of the form ", h)))
+end
+
+# ---- One step
+
+function store!(fr, @nospecialize(v))
+    s = fr.code.info.code[fr.pc]
+    s isa Expr && s.head === :(=) && (fr.slots[s.args[1].id] = v)
+    fr.ssa[fr.pc] = v
+    fr.pc += 1
+    nothing
+end
+
+function return!(st, @nospecialize(v))
+    pop!(st.frames)
+    isempty(st.frames) || return store!(st.frames[end], v)
+    st.done, st.value = true, v
+    nothing
+end
+
+function raise!(st, @nospecialize(e))
+    while !isempty(st.frames)
+        fr = st.frames[end]
+        if !isempty(fr.handlers)
+            h = pop!(fr.handlers)
+            resize!(fr.exceptions, h.exceptions)
+            push!(fr.exceptions, e)
+            fr.pc, st.scope = h.target, h.scope
+            return nothing
+        end
+        pop!(st.frames)
+    end
+    st.done, st.threw, st.value = true, true, e
+    nothing
+end
+
+const NO_EFFECT = (:meta, :loopinfo, :inbounds, :gc_preserve_begin, :gc_preserve_end, :aliasscope, :popaliasscope)
+
+function run_statement!(st, fr, @nospecialize(s))
+    s isa Expr && s.head === :(=) && (s = s.args[2])
+    if s isa Core.ReturnNode
+        return!(st, value(fr, s.val))
+    elseif s isa Core.GotoNode
+        fr.pc = s.label
+    elseif s isa Core.GotoIfNot
+        fr.pc = value(fr, s.cond)::Bool ? fr.pc + 1 : s.dest
+    elseif s isa Core.EnterNode
+        push!(fr.handlers, Handler(s.catch_dest, length(fr.exceptions), st.scope))
+        isdefined(s, :scope) && (st.scope = value(fr, s.scope))
+        fr.pc += 1
+    elseif s isa Core.NewvarNode
+        fr.slots[s.slot.id] = UNSET
+        fr.pc += 1
+    elseif !(s isa Expr)
+        store!(fr, value(fr, s))
+    elseif s.head === :call
+        call!(st, fr, value(fr, s.args[1]), Any[value(fr, a) for a in s.args[2:end]], fr.world)
+    elseif s.head === :new
+        fields = Any[value(fr, a) for a in s.args[2:end]]
+        store!(fr, ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), value(fr, s.args[1]), fields, length(fields)))
+    elseif s.head === :splatnew
+        store!(fr, ccall(:jl_new_structt, Any, (Any, Any), value(fr, s.args[1]), value(fr, s.args[2])))
+    elseif s.head === :leave
+        for t in s.args
+            t === nothing || (st.scope = pop!(fr.handlers).scope)
+        end
+        fr.pc += 1
+    elseif s.head === :pop_exception
+        pop!(fr.exceptions)
+        fr.pc += 1
+    elseif s.head === :latestworld
+        store!(fr, nothing)
+    elseif s.head === :foreigncall
+        foreign_call!(st, fr, s)
+    elseif s.head === :foreignglobal
+        foreign_global!(fr, s)
+    elseif s.head in NO_EFFECT
+        store!(fr, nothing)
+    elseif s.head in (:cfunction, :new_opaque_closure)
+        loan(:handed_over, s.head)
+        store!(fr, Core.eval(fr.code.method.module, s))
+    else
+        store!(fr, value(fr, s))
+    end
+    nothing
+end
+
+function step!(st::State)
+    fr = st.frames[end]
+    try
+        run_statement!(st, fr, fr.code.info.code[fr.pc])
+    catch e
+        e isa Union{InterruptException,Stop} && rethrow()
+        raise!(st, e)
+    end
+    nothing
+end
+
+# ---- Whole runs
+
+function finish!(st::State)
+    while !st.done
+        st.run.watch(st)
+        st.run.steps += 1
+        step!(st)
+        st.run.ended === nothing || throw(st.run.ended)     # by another task, which then switched back to this one
+    end
+end
+
+"Runs a call to its end, which ends the program: other tasks go no further. Gives the number of steps, whether it threw, and what it answered or threw."
+function run(watch, @nospecialize(f), args::Vector{Any}, w::UInt)
+    yield()     # the host's own tasks go as far as they can, so that its queue is the program's
+    run = Run(watch, w, current_task(), 0, nothing)
+    try
+        st = State([frame(code_for(f, args, w), f, args, w)], false, false, nothing, Core.current_scope(), run)
+        finish!(st)
+        return run.steps, st.threw, st.value
+    finally
+        run.ended = Stop("the program is over")
+        forget_tasks()
+        P.FINALIZERS.first = nothing
+    end
+end
+
+"Takes the tasks that a program has left out of the host's queue, and makes this one as if it had never waited."
+function forget_tasks()
+    waiting = Base.workqueue_for(Threads.threadid())
+    @atomic waiting.lock.owned = 0      # a run may have stopped while it held this
+    while !isempty(waiting)
+        popfirst!(waiting)
+    end
+    me = current_task()
+    me.queue = me.next = nothing
+    setfield!(me, :result, nothing)
+    me._isexception = false
+end
+
+end

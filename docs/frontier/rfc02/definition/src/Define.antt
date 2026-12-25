@@ -1,6 +1,7 @@
 -- Definitions while the program runs: functions, methods, and struct types. Each only adds: declarations, which belong to no world, and
 -- events, which begin a new one. So code that is running already goes on in the world that it knows.
-from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.String use String
 from native.Bool use eqb, leb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
@@ -8,15 +9,18 @@ from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use
-    Decl, Defs, Event, Kind, Map, Text, Ty, Val, Vals, Var, abstract, adds, bits, bottom, boxed, constant, empty, every, gap, imported,
-    means, more, mutable, named, only, plain, primitive, ref, removes, struct, sym, typ, type, union, var, vararg, varargs, variable
+    Decl, Defs, Event, Kind, Map, Text, Ty, Val, Vals, Var, abstract, adds, bits, bottom, boxed, constant, declared, def, empty, every, gap,
+    imported, item, means, more, mutable, named, only, plain, primitive, ref, removes, sets_super, sets_types, struct, sym, typ, type,
+    union, uses, var, vararg, varargs, variable
 from julia.Lists use all_of, each, join, len, nth, or_else, same
 from julia.Verbs use Do, defines, definitions, give, new, ◌>>=◌, ◌>>◌
 from julia.Types use
-    alike, as_params, field_names, given, open_ty, pack, put_ty, same_ty, typeof, tys_of, under, var_name, var_ref
-from julia.Rows use Judge, complain, holds, nonsense, not_yet, settle, tuple_of, type_error
+    alike, as_params, decl, field_names, given, late_super, open_ty, pack, put_ty, same_ty, typeof, types_given, tys_of, under, var_name,
+    var_ref
+from julia.Rows use Judge, bool, complain, holds, int, nonsense, not_yet, settle, tuple_of, type_error, unit
 from julia.TypeRows use TYPE, applied, tidy, united
-from julia.Globals use own, read_global
+from julia.Fields use ref_type
+from julia.Globals use module_name, own, read_global
 from julia.Code use body_of
 
 -- ---- A generic function: a type of its own, with one value
@@ -124,6 +128,75 @@ method_row J m (struct a (more (struct b types) (more (struct c vars) (more line
       give (ref K.Method r))))
 method_row J m v code = complain K.ErrorException (bytes "define_method: invalid argument data")
 
+-- ---- Types made in steps: declared, then a supertype, then the types of its fields
+
+abbrev pub declared_now : ℕ → Val → Val → List Text → List ℕ → List ℕ → Kind → Do Val
+declared_now m (sym x) (struct a ps) fields consts atomics kind = do
+  D ← definitions
+  let vs = vars_of (given ps)
+  defines (record {
+      name = x; home = m; params = vs; super = none; fields = fields; types = []; consts = consts; atomics = atomics; kind = kind; builtin = none;
+    } ∷ []) [] []
+  give (typ (under vs (named (len D.types) (pack (as_params vs)))))
+declared_now m x ps fields consts atomics kind = type_error "_structtype" "" K.Symbol x
+
+abbrev pub abstracttype_row : ℕ → Val → Val → Do Val
+abstracttype_row m x ps = declared_now m x ps [] [] [] abstract
+
+abbrev pub primitivetype_row : ℕ → Val → Val → ℕ → Do Val
+primitivetype_row m (sym x) ps n =
+  cond (leb 1 n && not (leb (2 ^ 23) n)) (declared_now m (sym x) ps [] [] [] (primitive n))
+    (complain K.ErrorException (join (bytes "invalid number of bits in primitive type ") x))
+primitivetype_row m x ps n = type_error "_primitivetype" "" K.Symbol x
+
+abbrev pub texts : List Val → List Text
+texts [] = []
+texts (sym x ∷ vs) = x ∷ texts vs
+texts (_ ∷ vs) = [] ∷ texts vs
+
+-- `svec(1, :const, 3, :atomic)`: fields are counted from 1 there, and from 0 here
+abbrev pub marked : Text → List Val → List ℕ
+marked x (bits t n ∷ (sym y ∷ vs)) = cond (same x y) ((n - 1) ∷ marked x vs) (marked x vs)
+marked x _ = []
+
+abbrev pub structtype_row : ℕ → Val → Val → List Val → List Val → Bool → ℕ → Do Val
+structtype_row m x ps fields marks is_mut n =
+  declared_now m x ps (texts fields) (marked (bytes "const") marks) (marked (bytes "atomic") marks) (cond is_mut (mutable n) (plain n))
+
+abbrev pub not_a_supertype : {A : Type 0} → Text → String → Do A
+not_a_supertype x why = complain K.ErrorException (join (bytes "invalid subtyping in definition of ") (join x (join (bytes ": ") (bytes why))))
+
+-- the declaration that a type is an instance of, or a `UnionAll` of
+abbrev pub head_number : Ty → Option ℕ
+head_number (named n ps) = some n
+head_number (every v t) = head_number t
+head_number t = none
+
+abbrev pub is_abstract : Defs → Ty → Bool
+is_abstract D t = elim (decl D t) [ some d ↦ elim d.kind [ abstract ↦ true | _ ↦ false ] | none ↦ false ]
+
+abbrev pub set_super : Defs → ℕ → Text → Ty → Do Val
+set_super D n x (named k ps) = cond (eqb k n) (not_a_supertype x "a type cannot subtype itself.")
+  (cond (is_abstract D (named k ps)) (do defines [] [] (sets_super n (named k ps) ∷ []); give unit) (not_a_supertype x "can only subtype abstract types."))
+set_super D n x u = not_a_supertype x "can only subtype data types."
+
+abbrev pub setsuper_row : Val → Val → Do Val
+setsuper_row (typ t) (typ u) = do
+  D ← definitions
+  elim (head_number t) [
+      none ↦ type_error "_setsuper!" "" K.DataType (typ t)
+    | some n ↦ set_super D n (elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ]) u
+    ]
+setsuper_row t v = type_error "_setsuper!" "" K.DataType t
+
+abbrev pub typebody_row : Val → Option (List Val) → Do Val
+typebody_row (typ t) none = give (typ t)
+typebody_row (typ t) (some vs) = elim (head_number t) [
+    none ↦ type_error "_typebody!" "" K.DataType (typ t)
+  | some n ↦ do defines [] [] (sets_types n (tys_of vs) ∷ []); give (typ t)
+  ]
+typebody_row t vs = type_error "_typebody!" "" K.DataType t
+
 -- ---- Struct types: a group of them at once, since they may contain each other. rc1's `jl_resolve_typegroup`
 
 -- What a definition says of one: parameters, names of fields, (field number, `:const` or `:atomic`)s, mutable, how many `new` always gives,
@@ -138,16 +211,6 @@ pub record Info : Type 0 where
   pub given : ℕ
   pub super : Val
   pub types : List Val
-
-abbrev pub texts : List Val → List Text
-texts [] = []
-texts (sym x ∷ vs) = x ∷ texts vs
-texts (_ ∷ vs) = [] ∷ texts vs
-
--- fields are counted from 1 there, and from 0 here
-abbrev pub marked : Text → List Val → List ℕ
-marked x (bits t n ∷ (sym y ∷ vs)) = cond (same x y) ((n - 1) ∷ marked x vs) (marked x vs)
-marked x _ = []
 
 abbrev pub info_of : Val → Val → Option Info
 info_of (typ (var v)) (struct a (more (struct b ps) (more (struct c fs) (more (struct d marks) (more (bits e mut) (more (bits f n) (more super (more (struct g ts) empty)))))))) =
@@ -254,6 +317,10 @@ same_parts n old m new_one = all_texts old.fields new_one.fields && same old.con
   && eqb (given_count old.kind) (given_count new_one.kind) && eqb (len old.params) (len new_one.params)
   && same_ty (parts old) (renumbered m n (parts new_one))
 
+-- with what later events gave it
+abbrev pub whole : Defs → ℕ → Decl → Decl
+whole D n d = record d { super = elim d.super [ some t ↦ some t | none ↦ late_super D.events n ]; types = types_given D n d }
+
 -- the declaration that an older value of that name stands for
 abbrev pub declared_by : Val → Option ℕ
 declared_by (typ (named n ps)) = some n
@@ -287,3 +354,51 @@ typegroup_row J m (struct a vars) (struct b infos) (struct c olds) = do
           ]
     ]
 typegroup_row J m v w olds = nonsense "a struct definition that isn't one"
+
+-- the same definition of an abstract or a primitive type again: `_equiv_typedef(old, new)`
+abbrev pub equiv_row : Val → Val → Do Val
+equiv_row old (typ t) = do
+  D ← definitions
+  give (bool (elim (declared_by old) [
+      none ↦ false
+    | some n ↦ elim (head_number t) [
+      none ↦ false
+    | some k ↦ elim (nth D.types n) [
+      none ↦ false
+    | some d ↦ elim (nth D.types k) [
+      none ↦ false
+    | some e ↦ same_parts n (whole D n d) k (whole D k e)
+    ] ] ] ]))
+equiv_row old new_one = give (bool false)
+
+-- ---- Names from other modules
+
+abbrev pub using_row : Val → Val → Do Val
+using_row (def t m) (def u k) = do defines [] [] (uses m k ∷ []); give unit
+using_row a b = type_error "_using" "" K.Module a
+
+abbrev pub import_row : Val → Val → Val → Val → Bool → Do Val
+import_row (def t m) (def u k) (sym here_) (sym there) b = do
+  D ← definitions
+  elim (own m here_ D.events) [
+      none ↦ do defines [] [] (means m here_ (imported k there b) ∷ []); give unit
+    | some a ↦ elim a [
+        imported k' y b' ↦ do defines [] [] (means m here_ (imported k there b) ∷ []); give unit
+      | declared r ↦ do defines [] [] (means m here_ (imported k there b) ∷ []); give unit
+      | _ ↦ complain K.ErrorException (join (bytes "importing ") (join there (join (bytes " into ") (join (module_name D m) (bytes " conflicts with an existing global")))))
+      ]
+    ]
+import_row a b c d e = type_error "_import" "" K.Module a
+
+-- ---- `Expr(head, args...)`: three objects, since its arguments are a `Vector{Any}`
+
+abbrev pub ANYS : Ty
+ANYS = named K.GenericMemory′ (more (sym (bytes "not_atomic")) (more (typ K.Any) (more (bits (named K.AddrSpace′ (more (def K.Module 0) empty)) 0) empty)))
+
+abbrev pub expr_row : List Val → Do Val
+expr_row (sym x ∷ vs) = do
+  m ← new ANYS (8 * len vs) (each some vs)
+  a ← new (named K.Array′ (more (typ K.Any) (more (int 1) empty))) 24 (some (item (ref_type ANYS) m 0) ∷ (some (tuple_of (K.Int64 ∷ []) (int (len vs) ∷ [])) ∷ []))
+  e ← new K.Expr 16 (some (sym x) ∷ (some (ref (named K.Array′ (more (typ K.Any) (more (int 1) empty))) a) ∷ []))
+  give (ref K.Expr e)
+expr_row vs = type_error "Expr" "" K.Symbol unit

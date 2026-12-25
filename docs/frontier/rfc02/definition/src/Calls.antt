@@ -17,7 +17,7 @@ from julia.Types use alike, decl, given, is_named, looked_up, open_ty, pack, par
 from julia.Layout use layout_of
 from julia.Floats use Size, convert_floats, one_float, size_of, test_floats, three_floats, two_floats
 from julia.Bits use checked_quotient, convert, fits_checked, fits_quotient, lossy, one, quotient, shift, test, two
-from julia.Rows use Choice, Judge, bool, complain, nonsense, not_yet, runs, settle, svec, tuple_of, type_error, unit, unsettled
+from julia.Rows use Choice, Judge, bool, complain, int, new_text, nonsense, not_yet, runs, settle, svec, tuple_of, type_error, unit, unsettled
 from julia.Fields use getfield_row, isdefined_row, nfields_row, setfield_row
 from julia.Memory use
     bitcast_row, egal, isassigned_row, memorynew_row, memoryrefget_row, memoryrefnew_row, memoryrefoffset_row, memoryrefset_row,
@@ -27,8 +27,14 @@ from julia.TypeRows use
     typeassert_row, typeof_row
 from julia.Globals use binding_type_row, declare_const_row, declare_global_row, getglobal_row, isdefinedglobal_row, setglobal_row
 from julia.Code use body_of
-from julia.Define use generic_row, method_row, typegroup_row
+from julia.Define use
+    abstracttype_row, equiv_row, expr_row, generic_row, import_row, method_row, primitivetype_row, setsuper_row, structtype_row, typebody_row,
+    typegroup_row, using_row
+from julia.Swaps use
+    memoryrefreplace_row, memoryrefsetonce_row, memoryrefswap_row, pointerreplace_row, pointerswap_row, replacefield_row, replaceglobal_row,
+    setfieldonce_row, setglobalonce_row, swapfield_row, swapglobal_row
 from julia.Tasks use task_number, task_row
+from julia.Runtime use bytes_at, text_at
 from julia.Outside use outside, says, wonders
 
 -- What the running task knows of itself.
@@ -115,6 +121,10 @@ intrinsic N.add_ptr J (ptr t p o ∷ bits u n ∷ []) = give (ptr t p ((o + n) %
 intrinsic N.sub_ptr J (ptr t p o ∷ bits u n ∷ []) = give (ptr t p ((o + (2 ^ 64 - n)) % 2 ^ 64))
 intrinsic N.pointerref J (p ∷ i ∷ (align ∷ [])) = pointerref_row p i
 intrinsic N.pointerset J (p ∷ v ∷ (i ∷ (align ∷ []))) = pointerset_row J p v i
+intrinsic N.atomic_pointerref J (p ∷ order ∷ []) = pointerref_row p (int 1)
+intrinsic N.atomic_pointerset J (p ∷ v ∷ (order ∷ [])) = pointerset_row J p v (int 1)
+intrinsic N.atomic_pointerswap J (p ∷ v ∷ (order ∷ [])) = pointerswap_row J p v
+intrinsic N.atomic_pointerreplace J (p ∷ old ∷ (v ∷ (a ∷ (b ∷ [])))) = pointerreplace_row J p old v
 intrinsic N.atomic_fence J vs = give unit
 intrinsic i J (bits t a ∷ []) = do D ← definitions; on_one D i t a
 intrinsic i J (typ t ∷ bits u a ∷ []) = do D ← definitions; converted D i t u a
@@ -157,6 +167,11 @@ foreign N.jl_switch h t [] = elim h.chosen [
       cond (eqb state 0) (give switches) (complain K.ErrorException (bytes "attempt to switch to exited task"))
   ]
 foreign N.jl_task_get_next h t (try_pop ∷ queue ∷ (is_empty ∷ [])) = give (calls K.next_task (try_pop ∷ queue ∷ (is_empty ∷ [])) h.world)
+foreign N.jl_gensym h t [] = do s ← new_text []; give (calls K.gensym (s ∷ []) h.world)
+foreign N.jl_tagged_gensym h t (ptr u p o ∷ bits v n ∷ []) = do
+  x ← cond (eqb n (2 ^ 64 - 1)) (text_at p o) (bytes_at p o n)
+  s ← new_text x
+  give (calls K.gensym (s ∷ []) h.world)
 foreign N.jl_process_events h t [] = give (gives (bits t 0))  -- nothing that we support happens by itself
 foreign N.jl_threadid h t [] = give (gives (bits t 0))
 foreign N.jl_get_task_tid h t (_ ∷ []) = give (gives (bits t 0))
@@ -228,9 +243,12 @@ builtin N.apply_type h vs = value (apply_type_row h.judge vs)
 builtin N.fieldtype h (t ∷ f ∷ _) = value (fieldtype_row t f)
 builtin N.sizeof h (v ∷ []) = value (sizeof_row v)
 builtin N.nfields h (v ∷ []) = value (nfields_row v)
-builtin N.getfield h (def t m ∷ f ∷ _) = value (cond (alike K.Module t) (getglobal_row h.world (def t m) f) (getfield_row (def t m) f))
-builtin N.getfield h (v ∷ f ∷ _) = value (getfield_row v f)
-builtin N.setfield h (v ∷ f ∷ (x ∷ _)) = value (setfield_row h.judge v f x)
+builtin N.getfield h (def t m ∷ f ∷ how) = value (cond (alike K.Module t) (getglobal_row h.world (def t m) f) (getfield_row (def t m) f how))
+builtin N.getfield h (v ∷ f ∷ how) = value (getfield_row v f how)
+builtin N.setfield h (v ∷ f ∷ (x ∷ how)) = value (setfield_row h.judge v f x how)
+builtin N.swapfield h (v ∷ f ∷ (x ∷ how)) = value (swapfield_row h.judge v f x how)
+builtin N.replacefield h (v ∷ f ∷ (old ∷ (x ∷ how))) = value (replacefield_row h.judge v f old x how)
+builtin N.setfieldonce h (v ∷ f ∷ (x ∷ how)) = value (setfieldonce_row h.judge v f x how)
 builtin N.isdefined h (def t m ∷ f ∷ _) = value (cond (alike K.Module t) (isdefinedglobal_row h.world (def t m) f) (isdefined_row (def t m) f))
 builtin N.isdefined h (v ∷ f ∷ _) = value (isdefined_row v f)
 builtin N.memorynew h (t ∷ n ∷ []) = value (memorynew_row t n)
@@ -238,16 +256,35 @@ builtin N.memoryrefnew h vs = value (memoryrefnew_row vs)
 builtin N.memoryrefoffset h (m ∷ []) = value (memoryrefoffset_row m)
 builtin N.memoryrefget h (m ∷ order ∷ _) = value (memoryrefget_row m order)
 builtin N.memoryrefset h (m ∷ v ∷ (order ∷ _)) = value (memoryrefset_row h.judge m v order)
+builtin N.memoryrefswap h (m ∷ v ∷ (order ∷ _)) = value (memoryrefswap_row h.judge m v order)
+builtin N.memoryrefreplace h (m ∷ old ∷ (v ∷ (order ∷ _))) = value (memoryrefreplace_row h.judge m old v order)
+builtin N.memoryrefsetonce h (m ∷ v ∷ (order ∷ _)) = value (memoryrefsetonce_row h.judge m v order)
 builtin N.memoryrefunset h (m ∷ order ∷ _) = value (memoryrefunset_row m order)
 builtin N.memoryref_isassigned h (m ∷ order ∷ _) = value (isassigned_row m order)
 builtin N.getglobal h (m ∷ x ∷ _) = value (getglobal_row h.world m x)
 builtin N.setglobal h (m ∷ x ∷ (v ∷ _)) = value (setglobal_row h.judge h.world m x v)
+builtin N.swapglobal h (m ∷ x ∷ (v ∷ _)) = value (swapglobal_row h.judge h.world m x v)
+builtin N.replaceglobal h (m ∷ x ∷ (old ∷ (v ∷ _))) = value (replaceglobal_row h.judge h.world m x old v)
+builtin N.setglobalonce h (m ∷ x ∷ (v ∷ _)) = value (setglobalonce_row h.judge h.world m x v)
+builtin N.modifyglobal h (m ∷ x ∷ (op ∷ (v ∷ _))) = give (calls K.modify_global (m ∷ (x ∷ (op ∷ (v ∷ [])))) h.world)
 builtin N.isdefinedglobal h (m ∷ x ∷ _) = value (isdefinedglobal_row h.world m x)
 builtin N.get_binding_type h (m ∷ x ∷ []) = value (binding_type_row h.world m x)
 builtin N.declare_global h (m ∷ x ∷ (s ∷ [])) = value (declare_global_row m x s none)
 builtin N.declare_global h (m ∷ x ∷ (s ∷ (t ∷ []))) = need_type "declare_global" t (λ u. value (declare_global_row m x s (some u)))
 builtin N.declare_const h (m ∷ x ∷ []) = value (declare_const_row m x none)
 builtin N.declare_const h (m ∷ x ∷ (v ∷ [])) = value (declare_const_row m x (some v))
+builtin N._abstracttype h (def t m ∷ x ∷ (ps ∷ [])) = value (abstracttype_row m x ps)
+builtin N._primitivetype h (def t m ∷ x ∷ (ps ∷ (bits u n ∷ []))) = value (primitivetype_row m x ps n)
+builtin N._structtype h (def t m ∷ x ∷ (ps ∷ (struct a fields ∷ (struct b marks ∷ (bits u is_mut ∷ (bits v n ∷ [])))))) =
+  value (structtype_row m x ps (given fields) (given marks) (eqb is_mut 1) n)
+builtin N._setsuper h (t ∷ u ∷ []) = value (setsuper_row t u)
+builtin N._typebody h (t ∷ []) = value (typebody_row t none)
+builtin N._typebody h (t ∷ struct a vs ∷ []) = value (typebody_row t (some (given vs)))
+builtin N._equiv_typedef h (old ∷ t ∷ []) = value (equiv_row old t)
+builtin N._using h (m ∷ k ∷ _) = value (using_row m k)
+builtin N._import h (m ∷ k ∷ (x ∷ [])) = value (declare_const_row m x (some k))
+builtin N._import h (m ∷ k ∷ (x ∷ (y ∷ (bits t b ∷ [])))) = value (import_row m k x y (eqb b 1))
+builtin N._expr h vs = value (expr_row vs)
 builtin N.define_method h (def t m ∷ sym x ∷ []) = value (generic_row m x)
 builtin N.define_method h (def t m ∷ f ∷ (about ∷ (code ∷ []))) = value (method_row h.judge m about code)
 builtin N.throw h (e ∷ []) = throw e
@@ -297,10 +334,14 @@ abbrev pub intrinsic_of : Val → Option Intrinsic
 intrinsic_of (bits t n) = cond (alike K.IntrinsicFunction t) (nth N.intrinsics n) none
 intrinsic_of v = none
 
+abbrev pub run_intrinsic : Intrinsic → Here → List Val → Do Next
+run_intrinsic N.atomic_pointermodify h (p ∷ op ∷ (v ∷ (order ∷ []))) = give (calls K.modify_pointer (p ∷ (op ∷ (v ∷ (order ∷ [])))) h.world)
+run_intrinsic i h vs = value (intrinsic i h.judge vs)
+
 abbrev pub run_call : Here → Val → List Val → Do Next
 run_call h f vs = do
   D ← definitions
   elim (intrinsic_of f) [
-      some i ↦ value (intrinsic i h.judge vs)
+      some i ↦ run_intrinsic i h vs
     | none ↦ elim (builtin_of D f) [ some b ↦ builtin b h vs | none ↦ dispatch h f vs ]
     ]
