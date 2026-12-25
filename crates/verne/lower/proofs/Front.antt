@@ -24,7 +24,9 @@ from Rattle.ir.specs use CodeInfo
 from Rattle.eval.specs.EvalIr use eval_ir, finished, out_of_fuel
 from Rattle.lower.specs.Desugar use desugar, has_def
 from Rattle.lower.specs.Run use lower_stmt, stmt_warns, run_one, run_stmts, logs_of, names, Ended, ran, ran_out, Step, go_on, stop,
-    stmt_bodies, base_of, bodies_code, run_code, ended_of, after_lower, next_bodies
+    stmt_bodies, base_of, bodies_code, run_code, ended_of, after_lower, next_bodies, stmt_tree, stmt_gen, all_names
+from Rattle.eval.specs.Process use Gen, set_naming
+from Rattle.lower.specs.Closures use named
 from Rattle.eval.specs.Process use emit_all, uncaught, with_bodies
 from Rattle.eval.specs.EvalIr use prog_bodies
 from Rattle.lower.crate.proofs.EvalFuel use isov, eval-mono, Mono
@@ -1872,20 +1874,27 @@ abbrev pub lowered : Res × sc.State → Result CodeInfo sc.Error
 lowered q = elim (sc.State.err q.1) [ | none ↦ Ok (renumber (lw.lower_at (sc.State.names q.1) 0 q.0)) | some x ↦ Err x ]
 
 -- An M4 statement lowers, with no error, no warning and no method body, to its translation in a block.
-pub lower_stmt-m4 : (known : List (List ℕ)) (k : ℕ) (e0 : Expr) → Flat (desugar e0) ≡ true
-    → (lower_stmt known k e0 ≡ Ok (renumber (lw.lower [] (r_block [] (glob (desugar e0)))))) × (stmt_warns known e0 ≡ [])
-      × (stmt_bodies known k e0 ≡ [])
-lower_stmt-m4 known k e0 fl =
+pub lower_stmt-m4 : (known others : List (List ℕ)) (g : Gen) (k : ℕ) (e0 : Expr) → Flat (desugar e0) ≡ true
+    → (lower_stmt known others g k e0 ≡ Ok (renumber (lw.lower [] (r_block [] (glob (desugar e0)))))) × (stmt_warns known e0 ≡ [])
+      × (stmt_bodies known others g k e0 ≡ []) × (stmt_gen known others g e0 ≡ g)
+lower_stmt-m4 known others g k e0 fl =
   let rf = resolve-flat known (desugar e0) fl in
   let nd : has_def (desugar e0) ≡ false = flat-no-def (desugar e0) fl in
   let b0 : base_of k e0 ≡ 0 = ap (λ q. cond q k 0) nd in
-  let lo : lower_stmt known k e0 ≡ lowered (resolve known (desugar e0)) =
-    ap (λ b. elim (sc.State.err (resolve known (desugar e0)).1) [
-      | none ↦ Ok (renumber (lw.lower_at (sc.State.names (resolve known (desugar e0)).1) b (resolve known (desugar e0)).0))
-      | some x ↦ Err x ]) b0 in
-  let bo : stmt_bodies known k e0 ≡ [] =
-    ap (λ q. cond q (bodies_code (lw.defs_at (sc.State.names (resolve known (desugar e0)).1) (base_of k e0) (resolve known (desugar e0)).0)) []) nd in
-  (lo ∙ ap lowered rf, ap (λ q. sc.State.warns q.1) rf, bo)
+  let R = resolve known (desugar e0) in
+  -- A statement that defines nothing lowers its tree as resolved, its closures unnamed (#1578).
+  let t0 : stmt_tree known others g e0 ≡ R.0 = ap (λ q. cond q (named others g R.0).0 R.0) nd in
+  let lo : lower_stmt known others g k e0 ≡ lowered R =
+    ap (λ b. elim (sc.State.err R.1) [
+      | none ↦ Ok (renumber (lw.lower_at (sc.State.names R.1) b (stmt_tree known others g e0)))
+      | some x ↦ Err x ]) b0
+    ∙ ap (λ t. elim (sc.State.err R.1) [
+      | none ↦ Ok (renumber (lw.lower_at (sc.State.names R.1) 0 t))
+      | some x ↦ Err x ]) t0 in
+  let bo : stmt_bodies known others g k e0 ≡ [] =
+    ap (λ q. cond q (bodies_code (lw.defs_at (sc.State.names R.1) (base_of k e0) (stmt_tree known others g e0))) []) nd in
+  let go : stmt_gen known others g e0 ≡ g = ap (λ q. cond q (named others g R.0).1 g) nd in
+  (lo ∙ ap lowered rf, ap (λ q. sc.State.warns q.1) rf, bo, go)
 
 -- A `State` against a process: its globals and trace.
 abbrev pub MatchesGT : State → Process → Type 0
@@ -1984,18 +1993,24 @@ pub stmt-runs : (x : Expr) (p : Process) (s : State) → StmtOk x → MatchesP s
 stmt-runs x p s ok0 m =
   let fl = dsg-flat ok0.0 lw.fuel x ok0.2 ok0.1 in
   let K = length (prog_bodies (Process.bodies p)) in
-  let ls = lower_stmt-m4 (names (Process.globals p)) K x fl in
+  let N = names (Process.globals p) in
+  let O = all_names (Process.globals p) in
+  let G = Process.naming p in
+  let ls = lower_stmt-m4 N O G K x fl in
   let nd : has_def (desugar x) ≡ false = flat-no-def (desugar x) fl in
   let ci = renumber (lw.lower [] (r_block [] (glob (desugar x)))) in
   let m2 : Matches s (state0 [] (emit_all [] p)) = (m.0.0, grind (m.0.1, append-nil), grind (m.0.2), grind (m.0.3)) in
   let ra = m4-lowers ok0.0 x s (emit_all [] p) ok0.1 ok0.2 m2 ok0.3 ok0.4 ok0.5 in
-  let bs : next_bodies (Process.bodies p) (has_def (desugar x)) (stmt_bodies (names (Process.globals p)) K x) ≡ none =
-    ap (λ b. next_bodies b (has_def (desugar x)) (stmt_bodies (names (Process.globals p)) K x)) m.1
-      ∙ ap (λ d. next_bodies none d (stmt_bodies (names (Process.globals p)) K x)) nd in
+  let bs : next_bodies (Process.bodies p) (has_def (desugar x)) (stmt_bodies N O G K x) ≡ none =
+    ap (λ b. next_bodies b (has_def (desugar x)) (stmt_bodies N O G K x)) m.1
+      ∙ ap (λ d. next_bodies none d (stmt_bodies N O G K x)) nd in
+  -- Main's naming state is as it was (#1578): `set_naming` of the process's own is the process.
+  let P0 = set_naming (stmt_gen N O G x) p in
+  let pn : P0 ≡ p = ap (λ h. set_naming h p) ls.3 in
   let ro : (F : ℕ) → run_one F x p ≡ ended_of (run_code F ci none (emit_all [] p)) = λ F.
     let l1 : run_one F x p ≡ after_lower F x p (Ok ci) = ap (after_lower F x p) ls.0 in
-    let w0 : emit_all (logs_of (stmt_warns (names (Process.globals p)) x)) p ≡ emit_all [] p = ap (λ w. emit_all (logs_of w) p) ls.1 in
-    l1 ∙ ap (λ b. ended_of (run_code F ci b (emit_all (logs_of (stmt_warns (names (Process.globals p)) x)) p))) bs
+    let w0 : emit_all (logs_of (stmt_warns N x)) P0 ≡ emit_all [] p = ap (λ w. emit_all (logs_of w) P0) ls.1 ∙ ap (λ q. emit_all [] q) pn in
+    l1 ∙ ap (λ b. ended_of (run_code F ci b (emit_all (logs_of (stmt_warns N x)) P0))) bs
       ∙ ap (λ q. ended_of (run_code F ci none q)) w0 in
   one-of x p ci (e.eval inner_fuel x s).0 (e.eval inner_fuel x s).1 ro ra
 

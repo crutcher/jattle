@@ -1,0 +1,157 @@
+//! Closures named (`specs/Closures.antt`, #1578): each closure of a statement takes its type's name from
+//! Main's naming state, in the order JuliaLowering's closure conversion names them.
+
+use crate::mangle::{name_all, Gen, Naming};
+use crate::scopes::Res;
+
+ghost { use Rattle.lower.specs.Closures as cl };
+ghost { from std.Option use some, none };
+
+fn copy(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ bytes.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    base::print::append(&mut out, bytes);
+    out
+}
+
+/// A closure's outer name (`cl.outer_of`).
+fn outer_of(o: &Option<Vec<u8>>, f: &[u8]) -> Vec<u8>
+    ensures { result ≡ cl.outer_of o.now f.now }
+{
+    match o {
+        Some(x) => copy(x),
+        None => copy(f),
+    }
+}
+
+/// Two lists, one after the other.
+fn both<T: Drop>(a: Vec<T>, b: Vec<T>) -> Vec<T>
+    ensures { result ≡ a ++ b }
+{
+    let mut out = a;
+    let mut rest = b;
+    out.append(&mut rest);
+    out
+}
+
+/// Where each closure starts, in naming order (`cl.site_ats`).
+fn site_ats(o: &Option<Vec<u8>>, r: &Res) -> Vec<usize>
+    ensures { result ≡ cl.site_ats o.now r.now }
+{
+    match r {
+        Res::Closure(f, at, _, _, _, body) => {
+            let mut out: Vec<usize> = Vec::new();
+            out.push(*at);
+            let inner = Some(outer_of(o, f));
+            let mut more = site_ats(&inner, body);
+            out.append(&mut more);
+            out
+        }
+        Res::Method(f, _, _, _, body) => site_ats(&Some(copy(f)), body),
+        Res::App(p) => both(site_ats(o, &p.0), site_ats(o, &p.1)),
+        Res::SetSlot(_, v) => site_ats(o, v),
+        Res::SetGlobal(_, v) => site_ats(o, v),
+        Res::Block(_, body) => site_ats(o, body),
+        Res::Init(_, p) => both(site_ats(o, &p.0), site_ats(o, &p.1)),
+        Res::Loop(_, p) => both(site_ats(o, &p.0), site_ats(o, &p.1)),
+        Res::Seq(p) => both(site_ats(o, &p.0), site_ats(o, &p.1)),
+        Res::SsaLet(_, p) => both(site_ats(o, &p.0), site_ats(o, &p.1)),
+        Res::Destructure(p) => both(site_ats(o, &p.0), site_ats(o, &p.1)),
+        _ => Vec::new(),
+    }
+}
+
+/// What each closure's name derives from, in naming order (`cl.site_names`).
+fn site_names(o: &Option<Vec<u8>>, r: &Res) -> Vec<Naming>
+    ensures { result ≡ cl.site_names o.now r.now }
+{
+    match r {
+        Res::Closure(f, _, _, _, _, body) => {
+            let mut out: Vec<Naming> = Vec::new();
+            out.push(Naming::Closure(outer_of(o, f), copy(f)));
+            let inner = Some(outer_of(o, f));
+            let mut more = site_names(&inner, body);
+            out.append(&mut more);
+            out
+        }
+        Res::Method(f, _, _, _, body) => site_names(&Some(copy(f)), body),
+        Res::App(p) => both(site_names(o, &p.0), site_names(o, &p.1)),
+        Res::SetSlot(_, v) => site_names(o, v),
+        Res::SetGlobal(_, v) => site_names(o, v),
+        Res::Block(_, body) => site_names(o, body),
+        Res::Init(_, p) => both(site_names(o, &p.0), site_names(o, &p.1)),
+        Res::Loop(_, p) => both(site_names(o, &p.0), site_names(o, &p.1)),
+        Res::Seq(p) => both(site_names(o, &p.0), site_names(o, &p.1)),
+        Res::SsaLet(_, p) => both(site_names(o, &p.0), site_names(o, &p.1)),
+        Res::Destructure(p) => both(site_names(o, &p.0), site_names(o, &p.1)),
+        _ => Vec::new(),
+    }
+}
+
+/// The name of the closure that starts at `at` (`cl.name_at`).
+fn name_at(ats: &[usize], xs: &[Vec<u8>], at: usize, f: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ cl.name_at ats.now xs.now at f }
+{
+    match ats.split_first() {
+        None => f,
+        Some((a, ra)) => match xs.split_first() {
+            None => f,
+            Some((x, rx)) => {
+                if *a == at { copy(x) } else { name_at(ra, rx, at, f) }
+            }
+        },
+    }
+}
+
+/// A tree with each closure's type name (`cl.renamed`).
+fn renamed(ats: &[usize], xs: &[Vec<u8>], r: Res) -> Res
+    ensures { result ≡ cl.renamed ats.now xs.now r }
+{
+    match r {
+        Res::Closure(f, at, ns, ts, cs, body) => {
+            let t = name_at(ats, xs, at, f);
+            Res::Closure(t, at, ns, ts, cs, Box::new(renamed(ats, xs, *body)))
+        }
+        Res::Method(f, at, ns, ts, body) => Res::Method(f, at, ns, ts, Box::new(renamed(ats, xs, *body))),
+        Res::App(p) => {
+            let (a, b) = *p;
+            Res::App(Box::new((renamed(ats, xs, a), renamed(ats, xs, b))))
+        }
+        Res::SetSlot(k, v) => Res::SetSlot(k, Box::new(renamed(ats, xs, *v))),
+        Res::SetGlobal(x, v) => Res::SetGlobal(x, Box::new(renamed(ats, xs, *v))),
+        Res::Block(ids, body) => Res::Block(ids, Box::new(renamed(ats, xs, *body))),
+        Res::Init(k, p) => {
+            let (a, b) = *p;
+            Res::Init(k, Box::new((renamed(ats, xs, a), renamed(ats, xs, b))))
+        }
+        Res::Loop(l, p) => {
+            let (a, b) = *p;
+            Res::Loop(l, Box::new((renamed(ats, xs, a), renamed(ats, xs, b))))
+        }
+        Res::Seq(p) => {
+            let (a, b) = *p;
+            Res::Seq(Box::new((renamed(ats, xs, a), renamed(ats, xs, b))))
+        }
+        Res::SsaLet(x, p) => {
+            let (a, b) = *p;
+            Res::SsaLet(x, Box::new((renamed(ats, xs, a), renamed(ats, xs, b))))
+        }
+        Res::Destructure(p) => {
+            let (a, b) = *p;
+            Res::Destructure(Box::new((renamed(ats, xs, a), renamed(ats, xs, b))))
+        }
+        other => other,
+    }
+}
+
+/// A statement's closures named from Main's state `g`, `others` its bindings (`cl.named`).
+pub fn named(others: &[Vec<u8>], g: &mut Gen, r: Res) -> Res
+    ensures { result ≡ (cl.named others.now g.old r).0 }
+    ensures { g.new ≡ (cl.named others.now g.old r).1 }
+{
+    let ns = site_names(&None, &r);
+    let ats = site_ats(&None, &r);
+    let xs = name_all(others, &ns, g);
+    renamed(&ats, &xs, r)
+}

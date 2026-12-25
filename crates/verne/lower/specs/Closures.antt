@@ -1,0 +1,83 @@
+-- Closures named (#1578): each closure of a top-level statement takes its type's name from the module's
+-- naming state (`Mangle.antt`'s `Gen`, Main's, which the process keeps across a program's statements),
+-- in the order JuliaLowering's closure conversion names them: a closure before the closures in its body,
+-- left to right (`convert_local_function_decl` names a closure where its declaration stands, then
+-- converts its method's body).
+--
+-- What a closure's name derives from (`closure_type_name`'s `name_stack`): the outermost named function
+-- it is nested in (`outer`), or, outside any, the outermost closure's own name; and its own name (`#->#`
+-- for `x -> …`, `#anon#` for `function (x) … end`, `g` for a local `function g`). A closure is found by
+-- where it starts, which no two closures of a statement share.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from Rattle.lower.specs.Scopes use
+    Res, r_app, set_slot, set_global, block, init, loop, r_seq, r_ssa_let, r_destructure, r_method, r_closure
+from Rattle.lower.specs.Mangle use Naming, closure, name_all
+from Rattle.eval.specs.Process use Gen
+
+-- A closure's outer name: the enclosing function's, or its own outside any.
+abbrev pub outer_of : Option (List ℕ) → List ℕ → List ℕ
+outer_of (some x) self = x
+outer_of none self = self
+
+-- Where each closure of a tree starts, in naming order, `o` the enclosing function's name if any.
+abbrev pub site_ats : Option (List ℕ) → Res → List ℕ
+site_ats o (r_closure self at ns ts cs body) = at ∷ site_ats (some (outer_of o self)) body
+site_ats o (r_method f at ns ts body) = site_ats (some f) body
+site_ats o (r_app f a) = site_ats o f ++ site_ats o a
+site_ats o (set_slot k v) = site_ats o v
+site_ats o (set_global x v) = site_ats o v
+site_ats o (block ids body) = site_ats o body
+site_ats o (init k v body) = site_ats o v ++ site_ats o body
+site_ats o (loop l it body) = site_ats o it ++ site_ats o body
+site_ats o (r_seq x y) = site_ats o x ++ site_ats o y
+site_ats o (r_ssa_let x v body) = site_ats o v ++ site_ats o body
+site_ats o (r_destructure pt v) = site_ats o pt ++ site_ats o v
+site_ats o other = []
+
+-- What each closure's name derives from, in the same order.
+abbrev pub site_names : Option (List ℕ) → Res → List Naming
+site_names o (r_closure self at ns ts cs body) = closure (outer_of o self) self ∷ site_names (some (outer_of o self)) body
+site_names o (r_method f at ns ts body) = site_names (some f) body
+site_names o (r_app f a) = site_names o f ++ site_names o a
+site_names o (set_slot k v) = site_names o v
+site_names o (set_global x v) = site_names o v
+site_names o (block ids body) = site_names o body
+site_names o (init k v body) = site_names o v ++ site_names o body
+site_names o (loop l it body) = site_names o it ++ site_names o body
+site_names o (r_seq x y) = site_names o x ++ site_names o y
+site_names o (r_ssa_let x v body) = site_names o v ++ site_names o body
+site_names o (r_destructure pt v) = site_names o pt ++ site_names o v
+site_names o other = []
+
+-- The name of the closure that starts at `at`, given each closure's start and name; its own (`self`) if
+-- none is given.
+abbrev pub name_at : List ℕ → List (List ℕ) → ℕ → List ℕ → List ℕ
+name_at [] xs at self = self
+name_at (a ∷ ps) [] at self = self
+name_at (a ∷ ps) (x ∷ xs) at self = cond (eqb a at) x (name_at ps xs at self)
+
+-- A tree with each closure's type name.
+abbrev pub renamed : List ℕ → List (List ℕ) → Res → Res
+renamed ps xs (r_closure self at ns ts cs body) = r_closure (name_at ps xs at self) at ns ts cs (renamed ps xs body)
+renamed ps xs (r_method f at ns ts body) = r_method f at ns ts (renamed ps xs body)
+renamed ps xs (r_app f a) = r_app (renamed ps xs f) (renamed ps xs a)
+renamed ps xs (set_slot k v) = set_slot k (renamed ps xs v)
+renamed ps xs (set_global x v) = set_global x (renamed ps xs v)
+renamed ps xs (block ids body) = block ids (renamed ps xs body)
+renamed ps xs (init k v body) = init k (renamed ps xs v) (renamed ps xs body)
+renamed ps xs (loop l it body) = loop l (renamed ps xs it) (renamed ps xs body)
+renamed ps xs (r_seq x y) = r_seq (renamed ps xs x) (renamed ps xs y)
+renamed ps xs (r_ssa_let x v body) = r_ssa_let x (renamed ps xs v) (renamed ps xs body)
+renamed ps xs (r_destructure pt v) = r_destructure (renamed ps xs pt) (renamed ps xs v)
+renamed ps xs other = other
+
+-- A statement's closures named from the module's state `g`, `others` its bindings: the tree with their
+-- names, and the state after.
+abbrev pub named : List (List ℕ) → Gen → Res → Res × Gen
+named others g r =
+  let nm = name_all others (site_names none r) g in
+  (renamed (site_ats none r) nm.0 r, nm.1)

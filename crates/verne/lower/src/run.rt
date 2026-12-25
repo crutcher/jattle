@@ -7,7 +7,7 @@ use ast::{fold, spine, Expr, Span};
 use base::values::{Outcome, Value};
 use core::marker::Model;
 use eval::eval_ir::{eval_ir_by, eval_ir_in_by, Root, Run};
-use eval::process::{start, BindingKind, Event, Global, Log, Process};
+use eval::process::{start, BindingKind, Event, Gen, Global, Log, Process};
 use ir::CodeInfo;
 use syntax::parser::same_head;
 use syntax::tree::Head;
@@ -52,34 +52,57 @@ pub fn names(globals: &[Global]) -> Vec<Vec<u8>>
     out
 }
 
-/// A statement lowered and numbered after `k` method bodies, with `known` the globals that exist; or the
-/// lowering error (`rn.lower_stmt`).
-pub fn lower_stmt(known: &[Vec<u8>], k: usize, e: Expr) -> Result<CodeInfo, crate::scopes::Error>
-    ensures { result ≡ rn.lower_stmt known.now k e }
+/// Every global's name (`rn.all_names`, #1578).
+pub fn all_names(globals: &[Global]) -> Vec<Vec<u8>>
+    ensures { result ≡ rn.all_names globals.now }
 {
-    let (r, _, _, _) = lower_stmt_warns(known, k, e);
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for g in globals {
+        let mut n: Vec<u8> = Vec::new();
+        base::print::append(&mut n, &g.name);
+        out.push(n);
+    }
+    out
+}
+
+/// A naming state, copied.
+fn copy_gen(g: &Gen) -> Gen
+    ensures { result ≡ g.now }
+{
+    Gen { counter: g.counter, reserved: crate::reval::copy_names(&g.reserved) }
+}
+
+/// A statement lowered and numbered after `k` method bodies, with `known` the globals that exist and
+/// Main's bindings and naming state; or the lowering error (`rn.lower_stmt`).
+pub fn lower_stmt(known: &[Vec<u8>], others: &[Vec<u8>], g: &Gen, k: usize, e: Expr) -> Result<CodeInfo, crate::scopes::Error>
+    ensures { result ≡ rn.lower_stmt known.now others.now g.now k e }
+{
+    let (r, _, _, _, _) = lower_stmt_warns(known, others, g, k, e);
     r
 }
 
-/// A statement lowered, with its method bodies (#656) and its warnings (`rn.lower_stmt`,
-/// `rn.stmt_bodies`, `rn.stmt_warns`): one resolution for all three.
-pub fn lower_stmt_warns(known: &[Vec<u8>], k: usize, e: Expr)
-    -> (Result<CodeInfo, crate::scopes::Error>, Vec<CodeInfo>, Vec<(Vec<u8>, Option<Span>)>, bool)
-    ensures { result.0 ≡ rn.lower_stmt known.now k e }
-    ensures bodies { result.1 ≡ rn.stmt_bodies known.now k e }
+/// A statement lowered, with its method bodies (#656), its warnings and Main's naming state after
+/// (`rn.lower_stmt`, `rn.stmt_bodies`, `rn.stmt_warns`, `rn.stmt_gen`): one resolution for all.
+pub fn lower_stmt_warns(known: &[Vec<u8>], others: &[Vec<u8>], g: &Gen, k: usize, e: Expr)
+    -> (Result<CodeInfo, crate::scopes::Error>, Vec<CodeInfo>, Vec<(Vec<u8>, Option<Span>)>, bool, Gen)
+    ensures { result.0 ≡ rn.lower_stmt known.now others.now g.now k e }
+    ensures bodies { result.1 ≡ rn.stmt_bodies known.now others.now g.now k e }
     ensures warns { result.2 ≡ rn.stmt_warns known.now e }
     ensures defines { result.3 ≡ ds.has_def (ds.desugar e) }
+    ensures naming { result.4 ≡ rn.stmt_gen known.now others.now g.now e }
 {
     let c = crate::desugar(e);
     let defines = crate::has_def(&c);
     let (r, st) = crate::scopes::resolve(known, c);
     let crate::scopes::State { names, warns, err } = st;
     let base = if defines { k } else { 0 };
-    let (lin, defs) = crate::linearize::lower_at(&names, base, r);
+    let mut g1 = copy_gen(g);
+    let r1 = if defines { crate::closures::named(others, &mut g1, r) } else { r };
+    let (lin, defs) = crate::linearize::lower_at(&names, base, r1);
     let bodies = if defines { bodies_code(defs) } else { Vec::new() };
     match err {
-        Some(x) => (Err(x), bodies, warns, defines),
-        None => (Ok(ir::linear::renumber(&lin)), bodies, warns, defines),
+        Some(x) => (Err(x), bodies, warns, defines, g1),
+        None => (Ok(ir::linear::renumber(&lin)), bodies, warns, defines, g1),
     }
 }
 
@@ -165,16 +188,18 @@ pub fn run_one(root: Root, fuel: u64, e: Expr, p: Process) -> Step
     ensures { result ≡ rn.run_one fuel e p }
 {
     let known = names(&p.globals);
+    let others = all_names(&p.globals);
     let k = match &p.bodies {
         Some(b) => b.len(),
         None => 0,
     };
-    let (res, fresh, warns, defines) = lower_stmt_warns(&known, k, e);
+    let (res, fresh, warns, defines, g1) = lower_stmt_warns(&known, &others, &p.naming, k, e);
     let ci = match res {
         Ok(ci) => ci,
         Err(x) => return Step::Stop(Ended::LoweringError(x), p),
     };
     let mut p1 = p;
+    p1.naming = g1;
     emit_logs(warns, &mut p1);
     let mut old: Option<Vec<CodeInfo>> = None;
     core::mem::swap(&mut old, &mut p1.bodies);
