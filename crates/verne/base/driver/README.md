@@ -43,8 +43,11 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
     Julia uses `Rational{Int64}`'s method when the parts fit, `Rational{BigInt}`'s when not
   - `hashreal n p d h`: the generic `hash(::Real)` of any `decompose` `(n, p, d)`, through a `Real` that
     is only its parts; `hashbf n p h`: `hash` of the `BigFloat` `n * 2^p` at `n`'s precision
+  - `hashsym v h` (#1609): the `Symbol` whose name is the base-255 digits of `v`, lowest first, each plus
+    one (so never NUL, and a name can't end in byte 1): its `objectid` (also its one-argument `hash`), then
+    `hash(s, h)`, as two words
 - **Output:** the result as a word in hex (a float's bits), `1` or `0` for `ilt`, `bpow`, `havefma` and the float
-  comparisons, `skip` for `ftwomul` of a NaN product, or `DivideError`, `DomainError` or `InexactError`.
+  comparisons, `skip` for `ftwomul` of a NaN product, two words for `hashsym`, or `DivideError`, `DomainError` or `InexactError`.
 - **A line of fewer than three words gives no output line,** so the answers no longer line up with
   the input; `difftest.py` stops when the counts differ.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.

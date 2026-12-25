@@ -122,6 +122,18 @@ const OPS = Dict(
     "hashbf" => (n, p, h) -> setprecision(BigFloat, max(2, Base.top_set_bit(abs(n)))) do
         hash(ldexp(BigFloat(n), Int(p)), UInt64(h))
     end,
+    # A symbol (#1609), its name the base-255 digits of `v`, lowest first, each plus one: `objectid`, which is
+    # also the one-argument `hash` (hashing.jl:296), then `hash(s, h)`.
+    "hashsym" => (v, h) -> begin
+        bs = UInt8[]
+        while v > 0
+            push!(bs, UInt8(v % 255 + 1))
+            v = div(v, 255)
+        end
+        s = Symbol(String(bs))
+        @assert hash(s) == objectid(s)
+        string(objectid(s), base = 16) * " " * string(hash(s, UInt64(h)), base = 16)
+    end,
     "ilt" => (a, b) -> i64(a) < i64(b),
     "ishl" => (a, b) -> word(i64(a) << i64(b)),
     "isshr" => (a, b) -> word(i64(a) >> i64(b)),

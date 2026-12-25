@@ -1969,6 +1969,27 @@ def gen_hash_len(c):
     return c.draw(300)
 
 
+def gen_sym_name(c):
+    """A symbol's name for `hashsym` (#1609), as the natural whose base-255 digits, lowest first, are its
+    bytes less one (so no byte is NUL, which a `Symbol` can't hold): empty, ASCII, UTF-8 or any bytes, at
+    MurmurHash3's block edges (8, 16 and 32 bytes) or up to a hundred."""
+    if c.draw(1):
+        n = [0, 1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 48, 64, 65][c.draw(17)]
+    else:
+        n = c.draw(100)
+    kind = c.draw(2)
+    bs = []
+    while len(bs) < n:
+        if kind == 0:
+            bs.append(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_!"[c.draw(63)])
+        elif kind == 1:
+            cp = [c.draw(0x7e) + 1, 0x80 + c.draw(0x77f), 0x800 + c.draw(0xd000), 0x10000 + c.draw(0xfffff)][c.draw(3)]
+            bs.extend(chr(cp).encode("utf-8", "surrogatepass"))
+        else:
+            bs.append(c.draw(254) + 1)
+    return sum((b - 1) * 255 ** i for i, b in enumerate(bs))
+
+
 def gen_hash_pow(c):
     """A power of two for `decompose`: where `hash(::Real)` changes path (0, 63, 64, -1074, 1024 - 53, ...),
     small, or up to a few thousand either way."""
@@ -2724,7 +2745,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "strint": gen_str_int, "strprecision": gen_str_precision, "strexp": gen_str_exp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "subinnerprog": gen_subinner_program, "subarmprog": gen_subarm_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program, "hseed": gen_hash_seed, "hlen": gen_hash_len, "hpow": gen_hash_pow, "hden": gen_hash_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "subinnerprog": gen_subinner_program, "subarmprog": gen_subarm_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program, "hseed": gen_hash_seed, "hlen": gen_hash_len, "hpow": gen_hash_pow, "hden": gen_hash_den, "symname": gen_sym_name,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -2905,6 +2926,7 @@ CRATES = {
             "hashrat": ["int", "nat", "hseed"],
             "hashreal": ["int", "hpow", "hden", "hseed"],
             "hashbf": ["int", "hpow", "hseed"],
+            "hashsym": ["symname", "hseed"],
             "ishl": ["word", "shiftcount"],
             "isshr": ["word", "shiftcount"],
             "iushr": ["word", "shiftcount"],
