@@ -14,7 +14,7 @@
 //! `search_open` tries layer 3, then 4a.
 
 use crate::gmatch::{copy_param, fresh, match_at, peel, values};
-use crate::gsets::{close_at, diagonal, leaf_lb, occurs, put_a, tcov, tfree, try_env, Put, Verdict};
+use crate::gsets::{close_at, diagonal, instance_at, leaf_lb, occurs, param_at, put_a, tcov, tfree, try_env, Put, Verdict};
 use crate::gstore::GArg;
 use crate::subtype::is_subtype;
 use crate::gstore::{copy_store, put_g, GNode};
@@ -23,6 +23,7 @@ use crate::{Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GSearch as sse };
 ghost { use Rattle.types.specs.GStore as sgst };
+ghost { use Rattle.types.specs.GSets as sg };
 ghost { from Rattle.facts.specs.Lemmas.State use each };
 ghost { from Rattle.types.specs.Order use all_by };
 ghost { from Rattle.types.specs.Kinds use any_by };
@@ -342,6 +343,111 @@ pub fn search(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -
     search_at(SEARCH_BUDGET, SEARCH_BUDGET, store, ds, g, a, b, &none)
 }
 
+// ---- Inner ∀s whose bounds close to one type (layer 4b, #1518)
+
+/// The handles `xs`, each closed by `eclose_at` (`each` of `sse.eclose_at`).
+fn eclose_list(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], xs: &[u32]) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, store.new) ≡ each (λ k. sse.eclose_at m.now f ds.now g.now sigma.now k) xs.now store.old }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match eclose_at(m, f, store, ds, g, sigma, xs[i]) {
+            Some(c) => out.push(c),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Arguments, each closed by `eclose_at` to an instance's parameter (`each` of `sg.close_arg`).
+fn eclose_args(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], xs: &[GArg]) -> Option<Vec<Param>>
+    ensures { (sgst.as_step result, store.new) ≡ each (sg.close_arg (λ k. sse.eclose_at m.now f ds.now g.now sigma.now k)) xs.now store.old }
+{
+    let mut out: Vec<Param> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match &xs[i] {
+            GArg::GTy(k) => match eclose_at(m, f, store, ds, g, sigma, *k) {
+                Some(c) => out.push(param_at(store, c)),
+                None => return None,
+            },
+            GArg::GInt(v) => out.push(Param::IntValue(*v)),
+            GArg::GBool(b) => out.push(Param::BoolValue(*b)),
+            GArg::GSym(x) => out.push(Param::SymValue(x.to_vec())),
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Handle `h` closed under `sigma` (innermost first) as `close_at` closes it, and through an inner ∀
+/// whose bounds close to one type of the store, as its body with that type for its binder
+/// (`sse.eclose_at`); none at a `Type{…}`, and where no Stage A type stands for it. The closing has the
+/// open term's values both ways (`lgec.eclose-means`).
+pub fn eclose_at(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], h: u32) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sse.eclose_at m.now f ds.now g.now sigma.now h store.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::All(_, l, u, b) => {
+            match eclose_at(m, k, store, ds, g, sigma, *l) {
+                Some(cl) => match eclose_at(m, k, store, ds, g, sigma, *u) {
+                    Some(cu) => {
+                        if (cl == cu) & ((cu as usize) < store.len()) {
+                            let mut inner: Vec<u32> = Vec::new();
+                            inner.push(cu);
+                            inner.extend_from_slice(sigma);
+                            eclose_at(m, k, store, ds, g, &inner, *b)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                },
+                None => None,
+            }
+        }
+        GNode::Closed(a) => Some(*a),
+        GNode::BVar(j) => {
+            let jj = *j as usize;
+            if jj < sigma.len() {
+                Some(sigma[jj])
+            } else {
+                None
+            }
+        }
+        GNode::App(w, xs) => match eclose_args(m, k, store, ds, g, sigma, xs) {
+            Some(ps) => instance_at(m, store, ds, *w, &ps),
+            None => None,
+        },
+        GNode::GUnion(xs) => match eclose_list(m, k, store, ds, g, sigma, xs) {
+            Some(cs) => put_a(m, store, Node::Union(cs)),
+            None => None,
+        },
+        GNode::GTuple(xs) => match eclose_list(m, k, store, ds, g, sigma, xs) {
+            Some(cs) => put_a(m, store, Node::Tuple(cs)),
+            None => None,
+        },
+        GNode::GVararg(xs, t) => match eclose_list(m, k, store, ds, g, sigma, xs) {
+            Some(cs) => match eclose_at(m, k, store, ds, g, sigma, *t) {
+                Some(c) => put_a(m, store, Node::Vararg(cs, c)),
+                None => None,
+            },
+            None => None,
+        },
+        _ => None,
+    }
+}
+
 /// Handle `h` with its run of binders closed by their upper bounds under `sigma` (innermost first), in at
 /// most `f` steps, nodes put by mode `m` (`sse.upper_at`): a binder takes its closed upper bound where it
 /// occurs only covariantly in what follows it, or where its bounds close to one type; else none.
@@ -384,12 +490,7 @@ pub fn upper_at(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNod
                 None => None,
             }
         }
-        _ => {
-            if !tfree(f, g, h) {
-                return None;
-            }
-            close_at(m, f, store, ds, g, sigma, h)
-        }
+        _ => eclose_at(m, f, store, ds, g, sigma, h),
     }
 }
 

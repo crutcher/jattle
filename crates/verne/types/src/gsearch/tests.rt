@@ -1,4 +1,7 @@
-use super::{next_at, search, search_open};
+use super::{eclose_at, next_at, search, search_open};
+use crate::gsets::Put;
+use crate::templates::{builtin_supers, instantiate, Instance};
+use crate::Param;
 use crate::gsets::Verdict;
 use crate::builtins;
 use crate::builtins::{ABSTRACTARRAY_INT64_1, BOOL, INT64, INTEGER, NOTHING, FLOAT64, TYPENAME_ABSTRACTARRAY};
@@ -269,6 +272,69 @@ fn search_open_gives_right_binders_left_binders() -> u8
         let b_in2 = handle(intern_g(&mut g, GNode::All(b"V".to_vec(), bottom, int, pair)))?;
         let b3 = handle(intern_g(&mut g, GNode::All(b"U".to_vec(), bottom, int, b_in2)))?;
         expect_that_pure!(log, gave_up(search_open(&mut s, &ds, &g, a2, b3)), eq(true));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn search_open_closes_inner_binders_whose_bounds_are_one_type() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let vec_int_s = put(&mut s, Node::Nominal(ABSTRACTARRAY_INT64_1))?;
+        // AbstractVector{AbstractVector{Int64}}, made as Julia's `apply_type` makes it.
+        let mut tg: Vec<GNode> = Vec::new();
+        let supers = builtin_supers(&mut tg);
+        let ps = vec![Param::Declared(ABSTRACTARRAY_INT64_1), Param::IntValue(1)];
+        let made = match instantiate(8, &mut s, &mut ds, &tg, &supers, TYPENAME_ABSTRACTARRAY, &ps) {
+            Instance::Found(d) => Some(d),
+            _ => None,
+        };
+        expect_that_pure!(log, made.is_some(), eq(true));
+        let mut g: Vec<GNode> = Vec::new();
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let int = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        let integer = handle(intern_g(&mut g, GNode::Closed(integer_s)))?;
+        let vec_int = handle(intern_g(&mut g, GNode::Closed(vec_int_s)))?;
+        let t = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        let vec_t = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t), GArg::GInt(1)])))?;
+        let vec_vec_t = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(vec_t), GArg::GInt(1)])))?;
+        // Case 19 (#1518): AbstractVector{AbstractVector{U} where Int<:U<:Int} <:
+        // (AbstractVector{AbstractVector{S}} where S). U ranges over Int64 alone, so the left side closes
+        // to AbstractVector{AbstractVector{Int64}}, and S = Int64, as Julia's `depth0` rule gives.
+        let inner = handle(intern_g(&mut g, GNode::All(b"U".to_vec(), int, int, vec_t)))?;
+        let vec_inner = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(inner), GArg::GInt(1)])))?;
+        let a19 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, vec_inner)))?;
+        let b19 = handle(intern_g(&mut g, GNode::All(b"S".to_vec(), bottom, any, vec_vec_t)))?;
+        expect_that_pure!(log, yes_env(search_open(&mut s, &ds, &g, a19, b19)), eq(Some(vec![int_s])));
+        // In a covariant position: Tuple{AbstractVector{U} where Int<:U<:Int} <: Tuple{AbstractVector{S}} where S.
+        let tup_inner = handle(intern_g(&mut g, GNode::GTuple(vec![inner])))?;
+        let a2 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, tup_inner)))?;
+        let tup_vec_t = handle(intern_g(&mut g, GNode::GTuple(vec![vec_t])))?;
+        let b2 = handle(intern_g(&mut g, GNode::All(b"S".to_vec(), bottom, any, tup_vec_t)))?;
+        expect_that_pure!(log, yes_env(search_open(&mut s, &ds, &g, a2, b2)), eq(Some(vec![int_s])));
+        // The closing itself: the inner ∀ is AbstractVector{Int64}.
+        let none: Vec<u32> = Vec::new();
+        expect_that_pure!(log, eclose_at(&Put::Find, g.len(), &mut s, &ds, &g, &none, inner), eq(Some(vec_int_s)));
+        // Bounds that differ give up: (AbstractVector{U} where U<:Integer) ranges over more than one type.
+        let wide = handle(intern_g(&mut g, GNode::All(b"U".to_vec(), bottom, integer, vec_t)))?;
+        expect_that_pure!(log, eclose_at(&Put::Find, g.len(), &mut s, &ds, &g, &none, wide), eq(None));
+        let tup_wide = handle(intern_g(&mut g, GNode::GTuple(vec![wide])))?;
+        let a3 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, tup_wide)))?;
+        expect_that_pure!(log, gave_up(search_open(&mut s, &ds, &g, a3, b2)), eq(true));
+        // A right side it doesn't hold under: AbstractVector{AbstractVector{U} where Int<:U<:Int} isn't
+        // below AbstractVector{Int64}.
+        expect_that_pure!(log, gave_up(search_open(&mut s, &ds, &g, a19, vec_int)), eq(true));
         Ok(())
     }).finish()
 }

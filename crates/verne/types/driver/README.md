@@ -37,7 +37,13 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   the left, 0 to 2 on the right), each binder's bounds outermost first (as `subenv`'s, and 3 for
   `Int64<:T<:Int64`), and an open program for its body (as `subenv`'s body). It prints `yes` where
   `gsearch::search_open` shows `a <: b`, `refused` where it gives up, `error` for a program it can't
-  read. Julia's side gives `yes` or `no` for `a <: b`.
+  read. Julia's side gives `yes` or `no` for `a <: b`. An open program may hold inner binders (#1518):
+  `112 + c` opens one with bound code `c`, 79 is the innermost open one, and 127 closes it over the top
+  (`top where U`); one left open makes the program unreadable. The declarations hold
+  `AbstractVector{L}` and `AbstractVector{AbstractVector{L}}` for `L` among `Int64`, `Integer`, `Bool`
+  and `Float64` (made by `instantiate`), so their closings find an instance.
+- **`subinner p`** (#1518): `subopen` by another name, so that `difftest.py types --only subinner` runs
+  the generator aimed at inner ∀s (`gen_subinner_program`).
 - **`gnorm p`** (#1370, #1369): `p` is `n` (1 to 3) free variables `T1`…, each one's bound code (0
   none, 1 `<:Integer`, 2 `>:Integer`, 3 `Int64<:T<:Int64`, 4 `<:Int64`, 5 `<:Union{}`, 6 `<:` the
   variable before it), and a program built with Julia's constructors over the open store: leaves (and
