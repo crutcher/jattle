@@ -5,7 +5,7 @@
 from Prim.Native.Nat use ℕ, zero, suc
 from native.Bool use eqb, leb, ltb
 from Rattle.types.types use build_ids-MODULE_BASE, build_ids-MODULE_CORE
-from Rattle.types.types use Decl, NO_WRAPPER, builtins-COUNT, builtins-FUNCTION, builtins-FLOAT64, builtins-INT64, builtins-BOOL, builtins-CHAR
+from Rattle.types.types use Decl, NO_WRAPPER, builtins-COUNT, builtins-FUNCTION, builtins-FLOAT64, builtins-INT64, builtins-BOOL, builtins-CHAR, builtins-BUILTIN
 from Rattle.types.specs.Typeof use function_decl
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
@@ -19,11 +19,11 @@ from Rattle.lexer.specs.Lex use same
 use Rattle.base.specs.Int64 as i
 use Rattle.base.specs.Float64 as f
 use Rattle.base.specs.IntPower as ip
-from RattleIeee.Float use Float
+from RattleIeee.Float use Float, is_nan
 from Rattle.core.specs.Numbers.F64 use to_bits
 from RattleIeee.Bits use of_bits
 from RattleIeee.Float use binary64
-from Prim.Native.Nat use ◌^◌
+from Prim.Native.Nat use ◌^◌, ◌/◌, ◌%◌
 use Rattle.base.specs.Print as p
 -- Julia's `repr` of a string and of a character (#744), as `syntax`'s error messages already write them.
 from Rattle.syntax.specs.Validate use repr_invalid, repr_char
@@ -140,6 +140,30 @@ table =
   entry (bytes "ne_float") 119 false false 2 (some 2) ∷
   entry (bytes "lt_float") 120 false false 2 (some 2) ∷
   entry (bytes "le_float") 121 false false 2 (some 2) ∷
+  -- Each intrinsic again, by the name its value shows (#1607): a call through the value, which Julia's
+  -- interpreter runs (`intrinsic_named`).
+  entry (bytes "Core.Intrinsics.add_float") 100 false false 2 (some 2) ∷
+  entry (bytes "Core.Intrinsics.sub_float") 101 false false 2 (some 2) ∷
+  entry (bytes "Core.Intrinsics.mul_float") 102 false false 2 (some 2) ∷
+  entry (bytes "Core.Intrinsics.div_float") 103 false false 2 (some 2) ∷
+  entry (bytes "Core.Intrinsics.neg_float") 104 false false 1 (some 1) ∷
+  entry (bytes "Core.Intrinsics.abs_float") 105 false false 1 (some 1) ∷
+  entry (bytes "Core.Intrinsics.copysign_float") 106 false false 2 (some 2) ∷
+  entry (bytes "Core.Intrinsics.sqrt_llvm") 107 false false 1 (some 1) ∷
+  entry (bytes "Core.Intrinsics.ceil_llvm") 108 false false 1 (some 1) ∷
+  entry (bytes "Core.Intrinsics.floor_llvm") 109 false false 1 (some 1) ∷
+  entry (bytes "Core.Intrinsics.trunc_llvm") 110 false false 1 (some 1) ∷
+  entry (bytes "Core.Intrinsics.rint_llvm") 111 false false 1 (some 1) ∷
+  entry (bytes "Core.Intrinsics.fma_float") 112 false false 3 (some 3) ∷
+  entry (bytes "Core.Intrinsics.muladd_float") 113 false false 3 (some 3) ∷
+  entry (bytes "Core.Intrinsics.fptosi") 114 false false 2 (some 2) ∷
+  entry (bytes "Core.Intrinsics.sitofp") 115 false false 2 (some 2) ∷
+  entry (bytes "Core.Intrinsics.bitcast") 116 false false 2 (some 2) ∷
+  entry (bytes "Core.Intrinsics.have_fma") 117 false false 1 (some 1) ∷
+  entry (bytes "Core.Intrinsics.eq_float") 118 false false 2 (some 2) ∷
+  entry (bytes "Core.Intrinsics.ne_float") 119 false false 2 (some 2) ∷
+  entry (bytes "Core.Intrinsics.lt_float") 120 false false 2 (some 2) ∷
+  entry (bytes "Core.Intrinsics.le_float") 121 false false 2 (some 2) ∷
   []
 
 -- A name's entry's operation: 0 for a name that isn't a builtin's.
@@ -162,8 +186,18 @@ op_of n = lookup n table
 -- has a declaration so that operation `k`'s is at `k - 1`.
 --
 -- Operations with a function value are numbered from 1 with no gap, so that `fn_decls` covers them. The
--- float intrinsics (#1539) have none, and are numbered from 100 (`call`'s `leb 100`): a new builtin with
--- a function value takes the next number below 100, and neither block shifts the other.
+-- float intrinsics (#1539) have no declaration of their own, and are numbered from 100 (`call`'s
+-- `leb 100`): a new builtin with a function value takes the next number below 100, and neither block
+-- shifts the other.
+--
+-- An intrinsic's value (#1607) is Julia's: one type, `Core.IntrinsicFunction`, a primitive type under
+-- `Core.Builtin`, for all of them, whose declaration comes right after the operations'
+-- (`INTRINSIC_DECL`). The value is an instance of it holding the intrinsic's name as a symbol
+-- (`intrinsic_value`), so two are `===` only if they are the same intrinsic, `typeof` is the one type, and
+-- `isa Function` holds. It prints its name (`add_float`) and shows `Core.Intrinsics.add_float`, as Julia
+-- does, and a call of it is a call by that shown name (`canon`), which the table has under the
+-- intrinsic's operation: Julia's interpreter runs a call through the value, so `intrinsic_named` refuses
+-- the arguments on which it and compiled code differ.
 
 -- How many operations have a function value: the intrinsics after them (100 to 121) have none here.
 abbrev pub OPS : ℕ
@@ -231,9 +265,44 @@ fn_names =
   bytes "Char" ∷
   []
 
+-- Each intrinsic's name as Julia shows its value, from operation 100 (#1607).
+abbrev pub intrinsic_names : List (List ℕ)
+intrinsic_names =
+  bytes "Core.Intrinsics.add_float" ∷
+  bytes "Core.Intrinsics.sub_float" ∷
+  bytes "Core.Intrinsics.mul_float" ∷
+  bytes "Core.Intrinsics.div_float" ∷
+  bytes "Core.Intrinsics.neg_float" ∷
+  bytes "Core.Intrinsics.abs_float" ∷
+  bytes "Core.Intrinsics.copysign_float" ∷
+  bytes "Core.Intrinsics.sqrt_llvm" ∷
+  bytes "Core.Intrinsics.ceil_llvm" ∷
+  bytes "Core.Intrinsics.floor_llvm" ∷
+  bytes "Core.Intrinsics.trunc_llvm" ∷
+  bytes "Core.Intrinsics.rint_llvm" ∷
+  bytes "Core.Intrinsics.fma_float" ∷
+  bytes "Core.Intrinsics.muladd_float" ∷
+  bytes "Core.Intrinsics.fptosi" ∷
+  bytes "Core.Intrinsics.sitofp" ∷
+  bytes "Core.Intrinsics.bitcast" ∷
+  bytes "Core.Intrinsics.have_fma" ∷
+  bytes "Core.Intrinsics.eq_float" ∷
+  bytes "Core.Intrinsics.ne_float" ∷
+  bytes "Core.Intrinsics.lt_float" ∷
+  bytes "Core.Intrinsics.le_float" ∷
+  []
+
+-- Whether operation `k` is a float intrinsic (#1539).
+abbrev pub is_intrinsic_op : ℕ → Bool
+is_intrinsic_op k = leb 100 k && leb k 121
+
+-- Operation `k`'s function as Julia shows it: its name, and an intrinsic's `Core.Intrinsics.` path.
 abbrev pub canon : ℕ → List ℕ
 canon zero = []
-canon (suc k) = elim (get_elem? fn_names k) [ | some n ↦ n | none ↦ [] ]
+canon (suc k) = elim (get_elem? fn_names k) [
+  | some n ↦ n
+  | none ↦ cond (is_intrinsic_op (suc k)) (elim (get_elem? intrinsic_names (suc k - 100)) [ | some n ↦ n | none ↦ [] ]) []
+]
 
 -- Whether operation `k` reads the process's definitions (#740): `typeof` (42), `isa` (43), `<:`
 -- (44), `getproperty` (45, a struct's field by its name), `setproperty!` (46, a mutable struct's field
@@ -270,8 +339,18 @@ abbrev pub fn_decls_from : ℕ → ℕ → List Decl
 fn_decls_from zero k = []
 fn_decls_from (suc n) k = fn_decl_of k ∷ fn_decls_from n (suc k)
 
+-- `Core.IntrinsicFunction` (#1607): primitive (2) and isbits (8), 32 bits, under `Core.Builtin`, shown with
+-- `Core.` (16), as 1.14 declares it.
+abbrev pub intrinsic_decl : Decl
+intrinsic_decl = record { name = bytes "IntrinsicFunction"; sup = builtins-BUILTIN; flags = 26; size = 4; fields = []; ftypes = []; wrapper = NO_WRAPPER; params = [] }
+
+-- Its declaration's index: right after the operations'.
+abbrev pub INTRINSIC_DECL : ℕ
+INTRINSIC_DECL = builtins-COUNT + OPS
+
+-- The operations' declarations, then `Core.IntrinsicFunction`'s.
 abbrev pub fn_decls : List Decl
-fn_decls = fn_decls_from OPS 1
+fn_decls = fn_decls_from OPS 1 ++ (intrinsic_decl ∷ [])
 
 -- Operation `k`'s function, if a program can read it.
 abbrev pub fn_of_op : ℕ → Option Value
@@ -281,12 +360,37 @@ fn_of_op k = cond (fn_op k) (some (function (builtins-COUNT + k - 1) (shown k)))
 abbrev pub op_decl : ℕ → Bool
 op_decl d = leb builtins-COUNT d && ltb d (builtins-COUNT + OPS)
 
+-- The intrinsic a symbol names, or 0.
+abbrev pub symbol_op : Value → ℕ
+symbol_op (symbol x) = cond (is_intrinsic_op (op_of x)) (op_of x) 0
+symbol_op other = 0
+
+-- The intrinsic that fields name: one, a symbol, its name.
+abbrev pub sole_op : Values → ℕ
+sole_op (vcons x vnil) = symbol_op x
+sole_op other = 0
+
+-- An intrinsic's value's operation, from the fields its instance holds (#1607).
+abbrev pub intrinsic_op : Value → ℕ
+intrinsic_op (tuple xs) = sole_op xs
+intrinsic_op other = 0
+
+-- An intrinsic's value (#1607): a `Core.IntrinsicFunction` holding its name.
+abbrev pub intrinsic_value : List ℕ → Value
+intrinsic_value x = instance INTRINSIC_DECL (bytes "Core.IntrinsicFunction") (tuple (vcons (symbol x) vnil))
+
+-- The value of Core's global `x` if it is an intrinsic, by the name a program writes (`add_float`, which
+-- lowering reads `Core.Intrinsics.add_float` and `Base.add_float` as, #1595), not the one its value shows.
+unfoldable pub intrinsic_of : List ℕ → Option Value
+intrinsic_of x = cond (is_intrinsic_op (op_of x) && not (same x (canon (op_of x)))) (some (intrinsic_value x)) none
+
 -- The operation behind a value a call can run (#667): a builtin's function (667b), or a type that
--- converts, `Float64`, `Int64` (also `Int`) and `Bool` (667c-1); 0 for any other value. A call of the
--- value is a call of the operation by its name (`canon`).
+-- converts, `Float64`, `Int64` (also `Int`) and `Bool` (667c-1), or an intrinsic's value (#1607); 0 for
+-- any other value. A call of the value is a call of the operation by its name (`canon`).
 abbrev pub value_op : Value → ℕ
 value_op (function d n) = cond (op_decl d) (suc d - builtins-COUNT) 0
 value_op (typ h n) = cond (eqb h builtins-FLOAT64) 28 (cond (eqb h builtins-INT64) 29 (cond (eqb h builtins-BOOL) 30 (cond (eqb h builtins-CHAR) 57 0)))
+value_op (instance d n t) = cond (eqb d INTRINSIC_DECL) (intrinsic_op t) 0
 value_op other = 0
 
 -- The builtin a value runs, by its name, if any (#706): the one test the three evaluators share.
@@ -634,12 +738,14 @@ close (vcons _ vnil) = 44 ∷ 41 ∷ []
 close other = 41 ∷ []
 
 -- What `show` writes of a value, given what `print` writes of it, `p`: `:x` for a symbol (#740), a string
--- quoted with its escapes and a character as Julia's `repr` writes them (#744: `"a\n"`, `'\''`), and `p`
--- for the rest. Given `p`, so that `print_value`'s block recurs only on parts.
+-- quoted with its escapes and a character as Julia's `repr` writes them (#744: `"a\n"`, `'\''`), an
+-- intrinsic's value its path (#1607: `Core.Intrinsics.add_float`, where `print` writes `add_float`), and
+-- `p` for the rest. Given `p`, so that `print_value`'s block recurs only on parts.
 abbrev pub show_pick : Value → List ℕ → List ℕ
 show_pick (symbol x) q = 58 ∷ q
 show_pick (str b) q = repr_invalid b
 show_pick (chr c) q = repr_char (p.char_bytes c)
+show_pick (instance d n t) q = cond (eqb d INTRINSIC_DECL) (bytes "Core.Intrinsics." ++ q) q
 show_pick other q = q
 
 -- What `print` writes of a value. A tuple is its elements as `show` writes them (`show_elem`): as `print`
@@ -656,8 +762,9 @@ abbrev mutual
   print_value (function d n) = n
   print_value (typ h n) = n
   -- A struct's instance (#740): its type's name, then its fields as a tuple prints them, `Point(1, 2)`,
-  -- but one field without the tuple's comma, `P(1)`.
-  print_value (instance d n (tuple (vcons x vnil))) = n ++ (40 ∷ show_pick x (print_value x) ++ (41 ∷ []))
+  -- but one field without the tuple's comma, `P(1)`. An intrinsic's value prints its name (#1607).
+  print_value (instance d n (tuple (vcons x vnil))) =
+    cond (eqb d INTRINSIC_DECL) (print_value x) (n ++ (40 ∷ show_pick x (print_value x) ++ (41 ∷ [])))
   print_value (instance d n t) = n ++ print_value t
   -- A symbol (#740): its name.
   print_value (symbol x) = x
@@ -966,12 +1073,13 @@ iterate_of name other = thrown (method_error name [])
 -- `fptosi` (114, of `Int64` and a float), `sitofp` (of `Float64` and an `Int64`), `bitcast` (116, either
 -- way), `have_fma` (of `Float64`), and the comparisons `eq_float`, `ne_float`, `lt_float`, `le_float` (121).
 -- A program calls them by their paths, `Core.Intrinsics.add_float(a, b)` or `Base.add_float(a, b)`, which
--- lowering reads as the name (#1595); Main can't see them unqualified (`Base.add_float` isn't exported), and
--- they have no function value (`fn_op`) or declaration: they come after a
--- gap past `OPS`, so the operations below 100 that have one can grow without moving them. Copied Base
--- code will call them by name (RFC 08's numerics). Another number of arguments, or operands of other
--- types, is unsupported (Julia's is an `ErrorException`, or for an intrinsic given another bits type, its
--- own answer).
+-- lowering reads as the name (#1595); Main can't see them unqualified (`Base.add_float` isn't exported).
+-- They have no declaration of their own: they come after a gap past `OPS`, so the operations below 100
+-- that have one can grow without moving them. Their values are `Core.IntrinsicFunction`s (#1607,
+-- `intrinsic_value`), called by the names they show, `Core.Intrinsics.add_float`. Copied Base code will
+-- call them by name (RFC 08's numerics). Another number of arguments, or operands of other types, is
+-- unsupported (Julia's is an `ErrorException`, or for an intrinsic given another bits type, its own
+-- answer).
 
 -- How many arguments intrinsic `o` takes.
 abbrev pub intrinsic_arity : ℕ → ℕ
@@ -1019,6 +1127,50 @@ intrinsic_args o other = thrown unsupported
 -- Intrinsic `o` on `vs`: its arguments, if it takes as many.
 abbrev pub intrinsic : ℕ → List Value → Outcome
 intrinsic o vs = cond (eqb (length vs) (intrinsic_arity o)) (intrinsic_args o vs) (thrown unsupported)
+
+-- ---- Calls through an intrinsic's value: the interpreter's profile (#1607; ADR 0008's note on #923)
+--
+-- Julia's interpreter, and compiled code that can't see which intrinsic a value is, call an intrinsic
+-- through `jl_f_intrinsic_call`, C's code, which differs from compiled code's: `ceil_llvm`, `floor_llvm`,
+-- `trunc_llvm` and `rint_llvm` keep a signalling NaN; `fma_float` and `muladd_float` of NaN operands give
+-- another NaN, and `muladd_float` isn't fused; `fptosi` out of range is 0, or the low 64 bits. Julia
+-- 1.14.0-rc1 gives C's answers for a call through a value at top level, through a global that isn't
+-- constant, and through an argument (even a constant one, past a call), and compiled answers through a
+-- constant global. Which of the two a call gets depends on Julia's inference, so a call through a value
+-- refuses the arguments on which they differ, and answers the rest, where they agree (checked on 20,000
+-- random arguments for each intrinsic in rc1). A call by name (`Core.Intrinsics.add_float(a, b)`) gives
+-- compiled answers.
+
+-- A signalling NaN: a NaN with its quiet bit clear.
+abbrev pub is_snan : Float → Bool
+is_snan x = is_nan x && eqb (to_bits x / 2 ^ 51 % 2) 0
+
+abbrev pub interp_one : ℕ → Value → Bool
+interp_one o (float a) = leb 108 o && leb o 111 && is_snan a
+interp_one o other = false
+
+-- `fptosi`'s compiled answer is `typemin(Int64)` only out of range, where C's differs, or at -2^63.
+abbrev pub interp_two : ℕ → Value → Value → Bool
+interp_two o (typ h n) (float a) = eqb o 114 && eqb (f.fptosi a) (2 ^ 63)
+interp_two o a b = false
+
+-- `muladd_float`'s fused answer, where it isn't the unfused one.
+abbrev pub interp_three : ℕ → Value → Value → Value → Bool
+interp_three o (float a) (float b) (float c) = is_nan a || is_nan b || is_nan c
+  || (eqb o 113 && not (eqb (to_bits (f.ffma a b c)) (to_bits (f.fadd (f.fmul a b) c))))
+interp_three o a b c = false
+
+-- Whether intrinsic `o`'s answer on `vs` may be C's other answer.
+abbrev pub interp_differs : ℕ → List Value → Bool
+interp_differs o (a ∷ []) = interp_one o a
+interp_differs o (a ∷ b ∷ []) = interp_two o a b
+interp_differs o (a ∷ b ∷ c ∷ []) = interp_three o a b c
+interp_differs o other = false
+
+-- Intrinsic `o` called by `name`: through its value (by the name the value shows), refused on arguments
+-- where the two profiles differ.
+abbrev pub intrinsic_named : List ℕ → ℕ → List Value → Outcome
+intrinsic_named name o vs = cond (same name (canon o) && interp_differs o vs) (thrown unsupported) (intrinsic o vs)
 
 -- Whether a value holds a mutable instance (#740), whose fields are in the heap.
 abbrev mutual
@@ -1216,7 +1368,7 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 39) (iterate_call name vs)
   (cond (eqb (op_of name) 40) (index_end false name vs)
   (cond (eqb (op_of name) 41) (index_end true name vs)
-  (cond (leb 100 (op_of name)) (intrinsic (op_of name) vs)
+  (cond (leb 100 (op_of name)) (intrinsic_named name (op_of name) vs)
   (apply (op_of name) name vs)))))))))))))))))))))
 
 -- A call's outcome, a `MethodError` naming the arguments (#367): what eval_ir and the tree evaluator call.

@@ -210,14 +210,17 @@ pub fn read_global(n: &[u8], p: &Process) -> Outcome
     }
 }
 
-/// A global of Core (`spec.core_name`): a type it names (lowering's `Core.Any`, #655); its other names
-/// aren't supported.
-fn core_name(n: &[u8]) -> Outcome
+/// A global of Core (`spec.core_name`): a type it names (lowering's `Core.Any`, #655), or an intrinsic's
+/// value (#1607); its other names aren't supported.
+pub fn core_name(n: &[u8]) -> Outcome
     ensures { result ≡ spec.core_name n.now }
 {
     match type_value(n) {
         Some((h, shown)) => Outcome::Ok(Value::Type(h, shown)),
-        None => Outcome::Thrown(Exception::Unsupported),
+        None => match builtins::intrinsic_of(n) {
+            Some(v) => Outcome::Ok(v),
+            None => Outcome::Thrown(Exception::Unsupported),
+        },
     }
 }
 
@@ -260,18 +263,12 @@ fn reads(ci: &CodeInfo, xs: &[Operand], m: &Machine) -> Values
 fn callee(ci: &CodeInfo, f: &Operand, m: &Machine) -> Named
     ensures { result ≡ (spec.callee_m ci.now f.now m.now).0 }
 {
-    if let Operand::Global(Module::Main, n) = f {
-        return Named::Done(copy_bytes(n));
-    }
-    if let Operand::Global(Module::Base, n) = f {
-        return Named::Done(copy_bytes(n));
-    }
-    if let Operand::Global(Module::Core, n) = f {
-        return Named::Done(copy_bytes(n));
-    }
-    match read(ci, f, m) {
-        Outcome::Ok(_) => Named::Fail(Exception::Unsupported),
-        Outcome::Thrown(e) => Named::Fail(e),
+    match f {
+        Operand::Global(_, n) => Named::Done(copy_bytes(n)),
+        _ => match read(ci, f, m) {
+            Outcome::Ok(_) => Named::Fail(Exception::Unsupported),
+            Outcome::Thrown(e) => Named::Fail(e),
+        },
     }
 }
 
@@ -286,10 +283,13 @@ fn is_kwcall(f: &Operand) -> bool
 }
 
 /// What `Core.kwcall` throws on its callee's value (`e.kw_error`, #700): a builtin's `MethodError`,
-/// named as Julia names it; nothing else is supported yet.
+/// named as Julia names it; nothing else is supported yet, nor an intrinsic's value (#1607).
 pub fn kw_error(v: &Value) -> Exception
     ensures { result ≡ e.kw_error v.now }
 {
+    if builtins::is_intrinsic_op(builtins::value_op(v)) {
+        return Exception::Unsupported;
+    }
     match builtins::builtin_of(v) {
         Some(n) => Exception::MethodError(n, Vec::new()),
         None => Exception::Unsupported,
