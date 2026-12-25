@@ -42,6 +42,7 @@ For a quick loop without Bazel: `build.sh crates/verne/kernel/src OUT -O3`, a fe
 | Every primitive against rc1's compiled code and its C functions | `tests/intrinsics/run.sh SEED SCALE compiled` (or `c`) |
 | Base's elementary functions, bit for bit | `tests/math/sweep.sh KERNEL IMAGE JULIA OUT COUNT` |
 | The examples in Base's documentation, a thousand programs | `tests/docs/docs.py KERNEL IMAGE JULIA OUT` |
+| How often programs ask for an object's number or its address ([asks.md](../../../docs/frontier/rfc02/kernel/asks.md)) | `asks.py FOLDER` after `check.py` or `docs.py` with `--asks FOLDER`; `asks.py --check KERNEL IMAGE` for the counters |
 | Single questions that were once wrong | run a file of `tests/programs` on both |
 | Julia's own test files, a statement at a time | `tests/suite/suite.py KERNEL IMAGE JULIA FOLDER FILE...` |
 

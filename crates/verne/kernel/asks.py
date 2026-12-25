@@ -86,7 +86,7 @@ def main():
         v = sorted(values)
         at = lambda q: v[min(len(v) - 1, int(q * len(v)))]
         most = max(programs, key=lambda n: found[n]) if v[-1] else "-"
-        print(f"| {name} | {at(.5):,} | {at(.9):,} | {v[-1]:,} | {100 * sum(x == 0 for x in v) / len(v):.0f}% | {sum(v):,} | {most} |")
+        print(f"| {name} | {at(.5):,} | {at(.9):,} | {v[-1]:,} | {100 * sum(x == 0 for x in v) / len(v):.1f}% | {sum(v):,} | {most} |")
 
     print(f"{len(programs)} programs, phase {o.phase}\n\n| | median | 90% | most | with none | all together | which has most |\n|---|--:|--:|--:|--:|--:|---|")
     for i, name in ((0, "objects made"), (1, "... their bytes"), (2, "strings made")):
