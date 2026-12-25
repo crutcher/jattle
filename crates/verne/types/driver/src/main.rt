@@ -21,6 +21,7 @@ use dispatch::{dispatch, Dispatched, Entry};
 use types::layout::layout_of;
 use types::typehash::{hash_type, type_key, type_oid};
 use types::valuehash::{value_hash, value_hash1, value_oid};
+use types::ghash::{g_hash, g_oid, g_type_key};
 use types::build_ids::{MODULE_BASE, MODULE_MAIN};
 use types::type_of::declare_function;
 use types::builtins::NO_SUPER;
@@ -491,6 +492,110 @@ fn vhash_op(prog: &[u8], out: &mut Vec<u8>) {
     push_hash(out, value_hash(&store, &ds, 0, v, 7));
 }
 
+/// Open type `h`'s Stage A handle, when it is closed.
+fn closed_of(g: &[GNode], h: u32) -> Option<u32> {
+    match g.get(h as usize) {
+        Some(GNode::Closed(c)) => Some(*c),
+        _ => None,
+    }
+}
+
+/// The Stage A handles of `hs`, when every one is closed.
+fn all_closed(g: &[GNode], hs: &[u32]) -> Option<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    for &h in hs {
+        out.push(closed_of(g, h)?);
+    }
+    Some(out)
+}
+
+/// An open node, or the closed one it stands for when its parts are closed (a tuple, a `Vararg` tuple,
+/// `Type{…}`), as the open store's normal form keeps closed types in Stage A.
+fn put_g(store: &mut Vec<Node>, g: &mut Vec<GNode>, node: GNode) -> Option<u32> {
+    let closed = match &node {
+        GNode::GTuple(xs) => all_closed(g, xs).map(Node::Tuple),
+        GNode::GVararg(xs, t) => match (all_closed(g, xs), closed_of(g, *t)) {
+            (Some(cs), Some(c)) => Some(Node::Vararg(cs, c)),
+            _ => None,
+        },
+        GNode::GTypeOf(t) => closed_of(g, *t).map(Node::TypeOf),
+        _ => None,
+    };
+    let node = match closed {
+        Some(n) => GNode::Closed(u32::try_from(intern(store, n)).ok()?),
+        None => node,
+    };
+    u32::try_from(intern_g(g, node)).ok()
+}
+
+/// `gthash p` (#1652): `p` is `n` (1 or 2), each binder's bound code (outermost first, see `bounds`), and
+/// a program for the body: leaves as in `build` but `Union{}` (9), binder `k`'s variable (80 + k), a
+/// tuple of the top `m` (32 + m, m up to 4), a tuple of the top `m` and a `Vararg` of the one above them
+/// (48 + m, m up to 3), `Type{top}` (64) and `AbstractVector{top}` (96); a part whose parts are closed is
+/// closed. Prints the `UnionAll`'s `objectid`, `jl_type_hash` and `hash` in decimal (`ghash`); `error` for
+/// a program it can't read, any other byte, or `Type` or `AbstractVector` of nothing.
+fn gthash_op(prog: &[u8], out: &mut Vec<u8>) {
+    let ds = builtins();
+    let Some(&n0) = prog.first() else {
+        out.extend_from_slice(b"error");
+        return
+    };
+    let n = n0 as usize;
+    if n < 1 || n > 2 || prog.len() < 1 + n {
+        out.extend_from_slice(b"error");
+        return
+    }
+    let mut store: Vec<Node> = Vec::new();
+    let mut g: Vec<GNode> = Vec::new();
+    let mut stack: Vec<u32> = Vec::new();
+    for &b in &prog[1 + n..] {
+        let (kind, m) = (b / 16, (b % 16) as usize);
+        let node = if (b < 16) & (b != 9) {
+            GNode::Closed(intern(&mut store, leaf(b)) as u32)
+        } else if (b >= 80) && ((b - 80) as usize) < n {
+            GNode::BVar((n - 1 - (b - 80) as usize) as u32)
+        } else if (b == 96) | (b == 64) {
+            let Some(t) = stack.pop() else {
+                out.extend_from_slice(b"error");
+                return
+            };
+            if b == 64 { GNode::GTypeOf(t) } else { GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t), GArg::GInt(1)]) }
+        } else if (kind == 2) & (m <= 4) {
+            if stack.len() < m {
+                continue;
+            }
+            GNode::GTuple(stack.split_off(stack.len() - m))
+        } else if (kind == 3) & (m <= 3) {
+            if stack.len() < m + 1 {
+                continue;
+            }
+            let mut xs = stack.split_off(stack.len() - m - 1);
+            let Some(r) = xs.pop() else {
+                continue
+            };
+            GNode::GVararg(xs, r)
+        } else {
+            out.extend_from_slice(b"error");
+            return
+        };
+        let Some(h) = put_g(&mut store, &mut g, node) else {
+            out.extend_from_slice(b"error");
+            return
+        };
+        stack.push(h);
+    }
+    let Some(&body) = stack.last() else {
+        out.extend_from_slice(b"error");
+        return
+    };
+    let a = wrap_binders(&mut store, &mut g, &prog[1..1 + n], body);
+    push_decimal(out, g_oid(&store, &ds, &g, 0, a));
+    out.push(b' ');
+    push_decimal(out, g_type_key(&store, &ds, &g, 0, a) as u64);
+    out.push(b' ');
+    push_decimal(out, g_hash(&store, &ds, &g, 0, a, HASH_SEED));
+}
+
 /// `idem p`: whether normalizing the top union's components again gives it back (`same`), or not
 /// (`differs`); `same` for a type that isn't a union. Like Julia's, it need not (#588).
 fn idem(prog: &[u8], out: &mut Vec<u8>) {
@@ -915,6 +1020,8 @@ fn respond(src: &[u8]) -> Vec<u8> {
             gnorm_op(&prog, &mut out);
         } else if op == b"vhash" {
             vhash_op(&prog, &mut out);
+        } else if op == b"gthash" {
+            gthash_op(&prog, &mut out);
         } else if op == b"idem" {
             idem(&prog, &mut out);
         } else {

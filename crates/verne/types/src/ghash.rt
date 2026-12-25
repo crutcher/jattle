@@ -1,0 +1,477 @@
+//! The type-hash rule on open types (#1652, `specs/GHash.antt`): `objectid` of a `UnionAll`
+//! (`type_object_id_`, src/builtins.c:431-490 at v1.14.0-rc1) and `jl_type_hash` of a type with variables
+//! (`type_hash`, src/jltypes.c:1975-2020), the wrapper case among them, over the open store (`gstore`),
+//! whose `Closed` parts are Stage A's types (`typehash`).
+
+use base::hashing::{hash_uint64, int64hash, symbol_id};
+use base::objectid::{bitmix, immut_empty, immut_fields, int32hash, typekey_hash, typename_hash, union_key, value_key, VARARG_KEY};
+use crate::build_ids::BUILD_ID_LO;
+use crate::builtins::{
+    ANYTYPE, BOOL, INT64, NOTHING, TYPEEGAL, TYPEEQ, TYPENAME_INITS, TYPENAME_NAME_MODULES, TYPENAME_PARAM_COUNTS,
+    TYPENAME_PARAM_LBS, TYPENAME_PARAM_STARTS, TYPENAME_PARAM_UBS, TYPEOFBOTTOM, UNION,
+};
+use crate::flags::is_concrete;
+use crate::gstore::{GArg, GNode};
+use crate::typehash::{any_tn, decl_tn, fold_union_keys, fold_union_oids, fuel, has_zero, key, name_lo, tn_bytes, tuple_tn};
+use crate::{typename_name, Decl, Node, Param, NO_MODULE};
+
+ghost { use Rattle.types.specs.GHash as sgh };
+ghost { use Rattle.types.specs.Flags as fl };
+ghost { from native.List use length, drop, get_elem?, get_or };
+ghost { from std.List use map };
+
+/// A datatype that isn't concrete (`sgh.open_dt`): its type name's `~hash`, its parameters' ids mixed in.
+fn open_dt(tn: u64, us: &[u64]) -> u64
+    ensures { result ≡ sgh.open_dt tn us.now }
+{
+    immut_fields(immut_empty(tn), us)
+}
+
+/// Whether declaration `d` is abstract (`fl.decl_abstract`); one past the declarations counts as abstract.
+fn decl_abstract(ds: &[Decl], d: u32) -> bool
+    ensures { result ≡ fl.decl_abstract ds.now d }
+{
+    let i = d as usize;
+    if i >= ds.len() {
+        return true;
+    }
+    ds[i].flags % 2 == 1
+}
+
+/// `type_object_id_` of Stage A's types with fuel `f` (`sgh.tobj`): `k` 2, declaration `i`'s type; else
+/// type `i`. A concrete type's is its cached `hash`; a datatype that isn't, its type name's `~hash` and its
+/// parameters' ids.
+pub fn tobj(f: usize, st: &[Node], ds: &[Decl], rt: u64, k: u32, i: u32) -> u64
+    ensures { result ≡ sgh.tobj f st.now ds.now rt k i }
+{
+    if f == 0 {
+        return 0;
+    }
+    let g = fuel(st, ds);
+    if k == 2 {
+        let d = i as usize;
+        if d >= ds.len() {
+            return 0;
+        }
+        if !decl_abstract(ds, i) {
+            return key(g, st, ds, rt, 2, i) as u64;
+        }
+        let x = &ds[d];
+        let mut us: Vec<u64> = Vec::new();
+        for p in &x.params {
+            us.push(match p {
+                Param::Declared(e) => tobj(f - 1, st, ds, rt, 2, *e),
+                Param::Ty(t) => tobj(f - 1, st, ds, rt, 1, *t),
+                Param::IntValue(w) => int64hash(*w) ^ (key(g, st, ds, rt, 2, INT64) as u64),
+                Param::BoolValue(b) => (int32hash(if *b { 1 } else { 0 }) as u64) ^ (key(g, st, ds, rt, 2, BOOL) as u64),
+                Param::SymValue(s) => symbol_id(s),
+            });
+        }
+        return open_dt(typename_hash(name_lo(x, rt), &tn_bytes(x)), &us);
+    }
+    let n = i as usize;
+    if n >= st.len() {
+        return 0;
+    }
+    match &st[n] {
+        Node::Any => open_dt(any_tn(), &[]),
+        Node::Bottom => immut_empty(key(g, st, ds, rt, 2, TYPEOFBOTTOM) as u64),
+        Node::Nominal(d) => tobj(f - 1, st, ds, rt, 2, *d),
+        Node::Union(xs) => {
+            let mut uos: Vec<u64> = Vec::new();
+            for &y in xs {
+                uos.push(tobj(f - 1, st, ds, rt, 1, y));
+            }
+            fold_union_oids(key(g, st, ds, rt, 2, UNION) as u64, &uos)
+        }
+        Node::Tuple(xs) => {
+            if is_concrete(st, ds, i) {
+                return key(g, st, ds, rt, 0, i) as u64;
+            }
+            let mut tos: Vec<u64> = Vec::new();
+            for &y in xs {
+                tos.push(tobj(f - 1, st, ds, rt, 1, y));
+            }
+            open_dt(tuple_tn(), &tos)
+        }
+        Node::Vararg(xs, t) => {
+            let mut vos: Vec<u64> = Vec::new();
+            for &y in xs {
+                vos.push(tobj(f - 1, st, ds, rt, 1, y));
+            }
+            vos.push(bitmix(tobj(f - 1, st, ds, rt, 1, *t), immut_empty(key(g, st, ds, rt, 2, NOTHING) as u64)));
+            open_dt(tuple_tn(), &vos)
+        }
+        Node::TypeOf(t) => immut_fields(key(g, st, ds, rt, 2, TYPEEQ) as u64, &[tobj(f - 1, st, ds, rt, 1, *t)]),
+        Node::TypeEgal(_, t) => immut_fields(key(g, st, ds, rt, 2, TYPEEGAL) as u64, &[tobj(f - 1, st, ds, rt, 1, *t)]),
+    }
+}
+
+/// Builtin type name `w`'s hash (`sgh.wtn`): its module's build id, 0 where `jl_init_types` made it.
+fn wtn(rt: u64, w: u32) -> u64
+    ensures { result ≡ sgh.wtn rt w }
+{
+    let i = w as usize;
+    let init = if i < TYPENAME_INITS.len() { TYPENAME_INITS[i] } else { 0 };
+    let m = (if i < TYPENAME_NAME_MODULES.len() { TYPENAME_NAME_MODULES[i] } else { NO_MODULE }) as usize;
+    let lo = if init == 1 { 0 } else if m < BUILD_ID_LO.len() { BUILD_ID_LO[m] } else { rt };
+    typename_hash(lo, &typename_name(i))
+}
+
+/// `type_object_id_` of open type `h` with fuel `f` (`sgh.gtobj`).
+pub fn gtobj(f: usize, st: &[Node], ds: &[Decl], g: &[GNode], rt: u64, h: u32) -> u64
+    ensures { result ≡ sgh.gtobj f st.now ds.now g.now rt h }
+{
+    if f == 0 {
+        return 0;
+    }
+    let n = h as usize;
+    if n >= g.len() {
+        return 0;
+    }
+    let sf = fuel(st, ds);
+    match &g[n] {
+        GNode::Closed(c) => tobj(sf, st, ds, rt, 1, *c),
+        GNode::App(w, xs) => {
+            let mut us: Vec<u64> = Vec::new();
+            for x in xs {
+                us.push(match x {
+                    GArg::GTy(t) => gtobj(f - 1, st, ds, g, rt, *t),
+                    GArg::GInt(w) => int64hash(*w) ^ (key(sf, st, ds, rt, 2, INT64) as u64),
+                    GArg::GBool(b) => (int32hash(if *b { 1 } else { 0 }) as u64) ^ (key(sf, st, ds, rt, 2, BOOL) as u64),
+                    GArg::GSym(s) => symbol_id(s),
+                });
+            }
+            open_dt(wtn(rt, *w), &us)
+        }
+        GNode::BVar(i) => (*i as u64) * 256 + 42,
+        GNode::Free(u) => int64hash(*u as u64),
+        GNode::All(s, lb, ub, b) => {
+            let a = bitmix(symbol_id(s), gtobj(f - 1, st, ds, g, rt, *lb));
+            bitmix(bitmix(a, gtobj(f - 1, st, ds, g, rt, *ub)), gtobj(f - 1, st, ds, g, rt, *b))
+        }
+        GNode::GUnion(xs) => {
+            let mut uos: Vec<u64> = Vec::new();
+            for &y in xs {
+                uos.push(gtobj(f - 1, st, ds, g, rt, y));
+            }
+            fold_union_oids(key(sf, st, ds, rt, 2, UNION) as u64, &uos)
+        }
+        GNode::GTuple(xs) => {
+            let mut tos: Vec<u64> = Vec::new();
+            for &y in xs {
+                tos.push(gtobj(f - 1, st, ds, g, rt, y));
+            }
+            open_dt(tuple_tn(), &tos)
+        }
+        GNode::GVararg(xs, t) => {
+            let mut vos: Vec<u64> = Vec::new();
+            for &y in xs {
+                vos.push(gtobj(f - 1, st, ds, g, rt, y));
+            }
+            vos.push(bitmix(gtobj(f - 1, st, ds, g, rt, *t), immut_empty(key(sf, st, ds, rt, 2, NOTHING) as u64)));
+            open_dt(tuple_tn(), &vos)
+        }
+        GNode::GTypeOf(t) => immut_fields(key(sf, st, ds, rt, 2, TYPEEQ) as u64, &[gtobj(f - 1, st, ds, g, rt, *t)]),
+    }
+}
+
+/// Fuel for an open type: as much as a word holds (`sgh.gfuel`).
+fn gfuel() -> usize
+    ensures { result ≡ sgh.gfuel }
+{
+    usize::MAX
+}
+
+/// `objectid` of open type `h` (`sgh.g_oid`): a `UnionAll`'s is `type_object_id_`.
+pub fn g_oid(st: &[Node], ds: &[Decl], g: &[GNode], rt: u64, h: u32) -> u64
+    ensures { result ≡ sgh.g_oid st.now ds.now g.now rt h }
+{
+    gtobj(gfuel(), st, ds, g, rt, h)
+}
+
+/// Whether open type `h` is Stage A's bound coded `k` (`sgh.g_coded`): 0 `Union{}`, 1 `Any`, `2 + d`
+/// declaration `d`.
+fn g_coded(st: &[Node], g: &[GNode], h: u32, k: u32) -> bool
+    ensures { result ≡ sgh.g_coded st.now g.now h k }
+{
+    let n = h as usize;
+    if n >= g.len() {
+        return false;
+    }
+    let GNode::Closed(c) = &g[n] else {
+        return false
+    };
+    let ci = *c as usize;
+    if ci >= st.len() {
+        return false;
+    }
+    match &st[ci] {
+        Node::Bottom => k == 0,
+        Node::Any => k == 1,
+        Node::Nominal(d) => (k as u64) == (*d as u64) + 2,
+        _ => false,
+    }
+}
+
+/// Whether the arguments `xs` are the variables of binders `n - 1` down to 0, in order (`sgh.args_vars`).
+fn args_vars(g: &[GNode], n: u32, xs: &[GArg]) -> bool
+    ensures { result ≡ sgh.args_vars g.now n xs.now }
+{
+    let mut k = n;
+    for x in xs {
+        if k == 0 {
+            return false;
+        }
+        k -= 1;
+        let GArg::GTy(t) = x else {
+            return false
+        };
+        let ti = *t as usize;
+        if ti >= g.len() {
+            return false;
+        }
+        let GNode::BVar(j) = &g[ti] else {
+            return false
+        };
+        if *j != k {
+            return false;
+        }
+    }
+    k == 0
+}
+
+/// Type name `w`'s table entry `at`, or `default` past its end.
+fn entry(table: &[u32], at: usize, default: u32) -> u32
+    ensures { result ≡ get_or table.now at default }
+{
+    if at < table.len() { table[at] } else { default }
+}
+
+/// Whether `h`, under binders `k` and on of type name `w`'s parameters, is the rest of `w`'s wrapper, with
+/// fuel `f` (`sgh.wraps`).
+fn wraps(f: usize, st: &[Node], g: &[GNode], w: u32, k: u32, h: u32) -> bool
+    ensures { result ≡ sgh.wraps f st.now g.now w k h }
+{
+    if f == 0 {
+        return false;
+    }
+    let n = h as usize;
+    if n >= g.len() {
+        return false;
+    }
+    let wi = w as usize;
+    let count = entry(&TYPENAME_PARAM_COUNTS, wi, 0);
+    if k < count {
+        let GNode::All(_, lb, ub, b) = &g[n] else {
+            return false
+        };
+        let at = (entry(&TYPENAME_PARAM_STARTS, wi, 0) as usize) + (k as usize);
+        return g_coded(st, g, *lb, entry(&TYPENAME_PARAM_LBS, at, 0))
+            && (g_coded(st, g, *ub, entry(&TYPENAME_PARAM_UBS, at, 0)) && wraps(f - 1, st, g, w, k + 1, *b));
+    }
+    let GNode::App(v, xs) = &g[n] else {
+        return false
+    };
+    (*v == w) && args_vars(g, count, xs)
+}
+
+/// Whether `kj` is type name `w`'s wrapper (`sgh.is_wrapper`).
+fn is_wrapper(st: &[Node], g: &[GNode], kj: u32, w: u32) -> bool
+    ensures { result ≡ sgh.is_wrapper st.now g.now kj w }
+{
+    wraps((entry(&TYPENAME_PARAM_COUNTS, w as usize, 0) as usize) + 1, st, g, w, 0, kj)
+}
+
+/// Whether variable `t` admits every type under the binders `env`, innermost first, with fuel `f`
+/// (`sgh.admits`).
+fn admits(f: usize, st: &[Node], g: &[GNode], env: &[u32], t: u32) -> bool
+    ensures { result ≡ sgh.admits f st.now g.now env.now t }
+{
+    if f == 0 {
+        return false;
+    }
+    let n = t as usize;
+    if n >= g.len() {
+        return false;
+    }
+    let GNode::BVar(i) = &g[n] else {
+        return false
+    };
+    let ii = *i as usize;
+    if ii >= env.len() {
+        return false;
+    }
+    let a = env[ii] as usize;
+    if a >= g.len() {
+        return false;
+    }
+    let GNode::All(_, lb, ub, _) = &g[a] else {
+        return false
+    };
+    g_coded(st, g, *lb, 0) && (g_coded(st, g, *ub, 1) || admits(f - 1, st, g, &env[ii + 1..], *ub))
+}
+
+/// Whether `Type{T}`'s `T`, open type `t`, is `Type{U}` where `U` admits all (`sgh.typetype_at`).
+fn typetype_at(st: &[Node], g: &[GNode], env: &[u32], t: u32) -> bool
+    ensures { result ≡ sgh.typetype_at st.now g.now env.now t }
+{
+    let ti = t as usize;
+    if ti >= g.len() {
+        return false;
+    }
+    match &g[ti] {
+        GNode::GTypeOf(u) => admits(env.len() + 1, st, g, env, *u),
+        _ => false,
+    }
+}
+
+/// `[h] ++ env`.
+fn under(h: u32, env: &[u32]) -> Vec<u32>
+    ensures { result ≡ h ∷ env.now }
+{
+    let mut e: Vec<u32> = Vec::new();
+    e.push(h);
+    e.extend_from_slice(env);
+    e
+}
+
+/// `type_hash` of open type `h` with fuel `f` (`sgh.gkey`), `nf` its `nofail`, under the binders `env`
+/// (innermost first), for the call on `kj`.
+pub fn gkey(f: usize, st: &[Node], ds: &[Decl], g: &[GNode], rt: u64, nf: bool, env: &[u32], kj: u32, h: u32) -> u32
+    ensures { result ≡ sgh.gkey f st.now ds.now g.now rt nf env.now kj h }
+{
+    if f == 0 {
+        return 0;
+    }
+    let n = h as usize;
+    if n >= g.len() {
+        return 0;
+    }
+    let sf = fuel(st, ds);
+    match &g[n] {
+        GNode::Closed(c) => key(sf, st, ds, rt, if nf { 1 } else { 0 }, *c),
+        GNode::All(_, _, _, b) => gkey(f - 1, st, ds, g, rt, nf, &under(h, env), kj, *b),
+        GNode::BVar(i) => {
+            let ii = *i as usize;
+            if ii >= env.len() {
+                return 0;
+            }
+            let a = env[ii] as usize;
+            if a >= g.len() {
+                return 0;
+            }
+            let GNode::All(_, _, ub, _) = &g[a] else {
+                return 0
+            };
+            gkey(f - 1, st, ds, g, rt, nf, &env[ii + 1..], *ub, *ub)
+        }
+        GNode::Free(_) => 0,
+        GNode::App(w, xs) => {
+            let mut ks: Vec<u32> = Vec::new();
+            for x in xs {
+                ks.push(match x {
+                    GArg::GTy(t) => gkey(f - 1, st, ds, g, rt, false, env, *t, *t),
+                    GArg::GInt(w) => value_key(int64hash(*w) ^ (key(sf, st, ds, rt, 2, INT64) as u64)),
+                    GArg::GBool(b) => value_key((int32hash(if *b { 1 } else { 0 }) as u64) ^ (key(sf, st, ds, rt, 2, BOOL) as u64)),
+                    GArg::GSym(s) => value_key(symbol_id(s)),
+                });
+            }
+            if !has_zero(&ks) {
+                return typekey_hash(wtn(rt, *w), &ks);
+            }
+            if !(nf || is_wrapper(st, g, kj, *w)) {
+                return 0;
+            }
+            let mut rks: Vec<u32> = Vec::new();
+            for x in xs {
+                rks.push(match x {
+                    GArg::GTy(t) => gkey(f - 1, st, ds, g, rt, true, env, *t, *t),
+                    GArg::GInt(w) => value_key(int64hash(*w) ^ (key(sf, st, ds, rt, 2, INT64) as u64)),
+                    GArg::GBool(b) => value_key((int32hash(if *b { 1 } else { 0 }) as u64) ^ (key(sf, st, ds, rt, 2, BOOL) as u64)),
+                    GArg::GSym(s) => value_key(symbol_id(s)),
+                });
+            }
+            typekey_hash(wtn(rt, *w), &rks)
+        }
+        GNode::GUnion(xs) => {
+            if !nf {
+                return 0;
+            }
+            let mut uks: Vec<u32> = Vec::new();
+            for &y in xs {
+                uks.push(gkey(f - 1, st, ds, g, rt, true, env, y, y));
+            }
+            fold_union_keys(&uks)
+        }
+        GNode::GTuple(xs) => {
+            let mut tks: Vec<u32> = Vec::new();
+            for &y in xs {
+                tks.push(gkey(f - 1, st, ds, g, rt, false, env, y, y));
+            }
+            if !has_zero(&tks) {
+                return typekey_hash(tuple_tn(), &tks);
+            }
+            if !nf {
+                return 0;
+            }
+            let mut rks: Vec<u32> = Vec::new();
+            for &z in xs {
+                rks.push(gkey(f - 1, st, ds, g, rt, true, env, z, z));
+            }
+            typekey_hash(tuple_tn(), &rks)
+        }
+        GNode::GVararg(xs, t) => {
+            let mut vks: Vec<u32> = Vec::new();
+            for &y in xs {
+                vks.push(gkey(f - 1, st, ds, g, rt, false, env, y, y));
+            }
+            let pt = gkey(f - 1, st, ds, g, rt, false, env, *t, *t);
+            if !(has_zero(&vks) | (pt == 0)) {
+                vks.push(VARARG_KEY);
+                vks.push(pt);
+                return typekey_hash(tuple_tn(), &vks);
+            }
+            if !nf {
+                return 0;
+            }
+            let mut wks: Vec<u32> = Vec::new();
+            for &z in xs {
+                wks.push(gkey(f - 1, st, ds, g, rt, true, env, z, z));
+            }
+            wks.push(VARARG_KEY);
+            wks.push(gkey(f - 1, st, ds, g, rt, true, env, *t, *t));
+            typekey_hash(tuple_tn(), &wks)
+        }
+        GNode::GTypeOf(t) => {
+            if admits(env.len() + 1, st, g, env, *t) {
+                return key(sf, st, ds, rt, 2, ANYTYPE);
+            }
+            if typetype_at(st, g, env, *t) {
+                return key(sf, st, ds, rt, 2, TYPEEQ);
+            }
+            let pt = gkey(f - 1, st, ds, g, rt, nf, env, *t, *t);
+            if pt == 0 {
+                return 0;
+            }
+            typekey_hash(decl_tn(ds, TYPEEQ, rt), &[pt])
+        }
+    }
+}
+
+/// `jl_type_hash(T)` of open type `h` (`sgh.g_type_key`): `type_hash` with `nofail` false.
+pub fn g_type_key(st: &[Node], ds: &[Decl], g: &[GNode], rt: u64, h: u32) -> u32
+    ensures { result ≡ sgh.g_type_key st.now ds.now g.now rt h }
+{
+    gkey(gfuel(), st, ds, g, rt, false, &[], h, h)
+}
+
+/// `hash(T, seed)` of open type `h` (`sgh.g_hash`).
+pub fn g_hash(st: &[Node], ds: &[Decl], g: &[GNode], rt: u64, h: u32, seed: u64) -> u64
+    ensures { result ≡ sgh.g_hash st.now ds.now g.now rt h seed }
+{
+    hash_uint64(g_type_key(st, ds, g, rt, h) as u64, seed)
+}
+
+#[cfg(test)]
+mod tests;
