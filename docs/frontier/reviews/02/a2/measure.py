@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A2's checks and counts; no timings (`timings.py` has those), so a busy machine doesn't matter.
-From the repository's root, after building //crates/verne/cli/verne:verne_unproved:
+From the repository's root; it builds the unproved binary first:
 
     python3 docs/frontier/reviews/02/a2/measure.py roots        # the root programs, against rc1's output
     python3 docs/frontier/reviews/02/a2/measure.py memory       # peak memory and counts
@@ -100,6 +100,5 @@ def before(binary, pool):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(8) as pool:
-        binary = shutil.copy(BUILT, folder)
-        os.chmod(binary, 0o755)
+        binary = build("a2", pathlib.Path(folder))
         sys.exit(min(1, sum({"roots": roots, "memory": memory, "conformance": conformance, "before": before}[w](binary, pool) for w in sys.argv[1:])))

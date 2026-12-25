@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """A2's timings, all in one run, for a quiet machine (load under 4). From the repository's root, on a clean tree:
 
-    python3 docs/frontier/reviews/02/a2/timings.py [ROUNDS]      # 7 rounds by default, one program at a time
+    python3 docs/frontier/reviews/02/a2/timings.py [ROUNDS [PROGRAM...]]    # 7 rounds of every program by default
 
 Builds two unproved binaries, B4's (`origin/spike/rfc02-b4`, a `Vec` of cells and no collector) and this branch's. Each round
-runs every program once in every way, in a new order, so that a drift of the machine hits all alike. A time is
+runs every program once in every way, one at a time, in a new order, so that a drift of the machine hits all alike. A time is
 user CPU seconds. A ratio is the median over the rounds of the round's own ratio to `never`; the spread beside it
 is the smallest and largest."""
 import os
@@ -26,6 +26,7 @@ PROGRAMS = {
     "million": "0.95-1.05", "fib": "at most 1.02", "loop": "at most 1.02", "waiting": "bad with `store`", "list": "at most 1.3",
     "prints": "-", "grows": "-", "wide": "-", "one_object": "-", "large_cells": "-",
 }
+PROGRAMS = {p: f for p, f in PROGRAMS.items() if len(sys.argv) < 3 or p in sys.argv[2:]}
 WAYS = ["b4", "never", "store", "frames", "work"]
 # 1,000 collections that each look at 90,000 callers' values: once is enough to see it.
 ONCE = {("waiting", "store"), ("wide", "store"), ("wide", "frames")}
