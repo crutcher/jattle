@@ -220,12 +220,34 @@ def forecast(items, counts, today, trials=TRIALS, seed=SEED):
     return hist
 
 
+MILESTONE_CODE = re.compile(r"^\s*([A-Za-z]+\d+)\b\s*[:.\-\u2013\u2014]?\s*(.*)$", re.S)
+NAME_BREAK = re.compile(r"\s+[\u2013\u2014-]\s+|:\s|;\s|,\s|\s\(")
+SHORT_WORDS = 5
+
+
+def short_name(title, description=""):
+    """A milestone's short human name, for the console's labels: its title after the code ("M9
+    Parametric types", "M9: Parametric types" -> "Parametric types"), cut at a dash, colon, comma or
+    parenthesis when that leaves more than `SHORT_WORDS` words. With no name in the title, the first
+    clause of the description, if short enough; else the code (or the whole title, with no code)."""
+    m = MILESTONE_CODE.match(title or "")
+    code, name = (m.group(1), m.group(2).strip()) if m else ((title or "").strip(), "")
+    if not m and code:
+        return code
+    if not name:
+        lead = NAME_BREAK.split((description or "").strip().split("\n")[0], maxsplit=1)[0].strip().rstrip(".")
+        name = lead if lead and len(lead.split()) <= SHORT_WORDS else ""
+    if len(name.split()) > SHORT_WORDS:
+        name = NAME_BREAK.split(name, maxsplit=1)[0].strip()
+    return name or code
+
+
 def milestone_etas(milestones, queue, hist):
     """Each milestone with its ETA: the ETA of its last item in the ranked queue, since the queue is
     worked in rank order. `status` says which: "done" (no open issues), "unqueued" (open issues, none of
     them ranked in the queue), "history" (too little history to estimate: `history_check`), "beyond"
     (the median trial doesn't finish within the horizon) or "eta". `left` is the units of its queued
-    items, `queue` its last item's place."""
+    items, `queue` its last item's place, `short` its short name (`short_name`)."""
     last, left = {}, {}
     for i in queue:
         if i.get("milestone"):
@@ -234,7 +256,7 @@ def milestone_etas(milestones, queue, hist):
     out = []
     for m in milestones:
         it = last.get(m["title"])
-        row = {**m, "left": left.get(m["title"], 0), "queue": it and it["queue"],
+        row = {**m, "short": short_name(m["title"], m.get("description")), "left": left.get(m["title"], 0), "queue": it and it["queue"],
                "last": it and it["number"], "eta": it and it.get("eta")}
         row["status"] = ("done" if not m["open"] else "unqueued" if not it else "history" if not hist["enough"]
                          else "eta" if row["eta"] else "beyond")
@@ -544,7 +566,8 @@ def build(today=None):
     found = schedule.audit(schedule.items(proj), repo_open, datetime.datetime.now(datetime.timezone.utc),
                            prs=project_prs, main_at=schedule.main_moved_at())
     waiting = schedule.parked_work([], project_prs, schedule.open_prs())
-    milestones = [{"title": m["title"], "open": m["open_issues"], "closed": m["closed_issues"], "due": m.get("due_on")}
+    milestones = [{"title": m["title"], "open": m["open_issues"], "closed": m["closed_issues"], "due": m.get("due_on"),
+                   "description": (m.get("description") or "")[:300]}
                   for m in gh_json("api", f"repos/{OWNER}/{REPO}/milestones?state=all&per_page=100")]
     return {
         "generated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="minutes"),

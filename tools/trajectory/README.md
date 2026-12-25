@@ -14,7 +14,11 @@ counts, each stack's summary): Handoff is mergeable by the agent once triaged, F
 
 The top graph has one row per open milestone with an estimate, in order of its median: a band from
 its 10th to its 90th percentile completion day, a dot at the median, cyan for feature milestones
-(M) and pink for tooling ones (T). `trajectory.py` recomputes it on every build:
+(M) and pink for tooling ones (T). Each row is labelled at its band with the milestone's short name
+(`short_name`: the title after its code, as "Parametric types" for "M9 Parametric types"; cut at a
+dash, colon or comma past five words; else the description's first clause; else the code), as is
+every list of milestones on the page; the code, the days and the dates are in the hover, read
+against the time axis. `trajectory.py` recomputes it on every build:
 
 - **Work** is the issues completed each day that had waited at least a day, upstream reports and
   logs aside (`queued_work`), counted over the last 14 full days, or from the first such close if

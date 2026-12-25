@@ -246,15 +246,18 @@ const ddays = e => { const r = daysOf(e), m = mid(e); if (!r) return '—';
 const MSTATUS = {done: 'done', unqueued: 'not ranked', history: 'not enough history', beyond: 'past the horizon'};
 const MSTATUS_TIP = {done: 'No open issues', unqueued: 'Open issues, none of them ranked in the queue',
   history: 'Too little throughput history to estimate from', beyond: 'The median trial does not finish within the horizon'};
-const short = t => t.split(' ')[0];
+// A milestone's short name (trajectory.py's short_name), its code in the hover; older data has none: the code.
+let shortOf = {};
+const code = t => t.split(/[\s:]/)[0];
+const short = t => shortOf[t] || code(t);
 const etaSpan = e => `<span class="eta" title="${esc(e ? range(e) : 'No forecast')}">${esc(ddays(e))}</span>`;
 
 function row(i) {
   const done = i.layers.filter(l => l.done).length;
   const layers = i.layers.length ? `<span class="layers" title="${done} of ${i.layers.length} layers done">${i.layers.map(l => `<i class="${l.done ? 'd' : ''}"></i>`).join('')}</span>` : '';
-  const ms = i.milestone ? esc(i.milestone.split(' ')[0]) : '';
+  const ms = i.milestone ? `<span title="${esc(i.milestone)}">${esc(short(i.milestone))}</span>` : '';
   return `<li class="item k-${esc(i.kind)}"><div class="t"><span class="n">#${esc(i.number)}</span><a href="${esc(i.url)}">${esc(i.title)}</a></div>
-    <div class="meta"><span class="chip s-${esc(i.state)}">${esc(STATE[i.state] || i.state)}</span>${i.band === 'soon' ? '<span class="chip s-soon">Soon</span>' : ''}${ms ? `<span>${ms}</span>` : ''}<span>${esc(i.kind || '')}</span>${layers}
+    <div class="meta"><span class="chip s-${esc(i.state)}">${esc(STATE[i.state] || i.state)}</span>${i.band === 'soon' ? '<span class="chip s-soon">Soon</span>' : ''}${ms}<span>${esc(i.kind || '')}</span>${layers}
     ${i.blockers.length ? `<span>after ${i.blockers.map(b => '#' + esc(b)).join(', ')}</span>` : ''}${etaSpan(i.eta)}</div></li>`;
 }
 
@@ -281,6 +284,10 @@ function queue() {
 
 // The milestones' ETAs (#1687): one row per milestone with an estimate, the band its 10th to 90th
 // percentile day, the dot its median; rows in order of the median. The rest are named under it.
+// The width of a label in the chart's font (11px Chakra Petch), for placing and cutting it.
+const measure = document.createElement('canvas').getContext('2d');
+const textWidth = t => { measure.font = '11px "Chakra Petch", system-ui, sans-serif'; return measure.measureText(t).width; };
+
 function cone() {
   const svg = $('cone'), W = svg.clientWidth;
   if (!W || !data) return;
@@ -288,8 +295,8 @@ function cone() {
   const rows = all.filter(m => m.status === 'eta' && m.eta).sort((a, b) => mid(a.eta) - mid(b.eta) || a.title.localeCompare(b.title));
   const rest = Object.keys(MSTATUS).map(k => [k, all.filter(m => m.status === k || (k === 'beyond' && m.status === 'eta' && !m.eta))])
     .filter(([, ms]) => ms.length);
-  $('eta-rest').innerHTML = rest.map(([k, ms]) => `<span title="${esc(MSTATUS_TIP[k])}: ${esc(ms.map(m => m.title).join(', '))}">${esc(MSTATUS[k][0].toUpperCase() + MSTATUS[k].slice(1))}: ${esc(ms.map(m => short(m.title)).join(' '))}</span>`).join('');
-  const RH = 15, L = 34, R = 74, T = 4, B = 16, H = rows.length ? T + RH * rows.length + B : 40;
+  $('eta-rest').innerHTML = rest.map(([k, ms]) => `<span title="${esc(MSTATUS_TIP[k])}: ${esc(ms.map(m => m.title).join(', '))}">${esc(MSTATUS[k][0].toUpperCase() + MSTATUS[k].slice(1))}: ${esc(ms.map(m => short(m.title)).join(' · '))}</span>`).join('');
+  const RH = 15, L = 8, R = 8, T = 4, B = 16, H = rows.length ? T + RH * rows.length + B : 40;
   if (svg.style.height !== H + 'px') svg.style.height = H + 'px';
   if (!rows.length) {
     const why = est && !est.enough ? `Not enough history: ${est.days} days with ${est.units} closed (needs ${est.min_days} days and ${est.min_units} closed)` : 'No milestone has an estimate.';
@@ -301,16 +308,20 @@ function cone() {
   const step = [1, 2, 5, 7, 10, 14, 30, 60, 90, 180, 365].find(s => far / s <= most) || 365, top = Math.ceil(far / step) * step;
   const x = d => L + (W - L - R) * d / top, y = k => T + RH * k + RH / 2;
   const ticks = [];
-  for (let k = 0; k <= top; k += step) ticks.push(`<line x1="${x(k)}" x2="${x(k)}" y1="${T}" y2="${H - B}" stroke="rgba(0,240,255,${k ? .12 : .35})"/><text x="${x(k)}" y="${H - 4}" text-anchor="middle">${k ? k + ' d' : 'today'}</text>`);
+  for (let k = 0; k <= top; k += step) ticks.push(`<line x1="${x(k)}" x2="${x(k)}" y1="${T}" y2="${H - B}" stroke="rgba(0,240,255,${k ? .12 : .35})"/><text x="${!k ? 2 : k + step > top ? W - 2 : x(k)}" y="${H - 4}" text-anchor="${!k ? 'start' : k + step > top ? 'end' : 'middle'}">${k ? k + ' d' : 'today'}</text>`);
   const marks = rows.map((m, k) => {
     const e = m.eta, c = m.title[0] === 'T' ? '#ff2bd6' : '#00f0ff', x0 = x(e.days_from), x1 = e.days_to == null ? x(top) : x(e.days_to), xm = x(mid(e)), cy = y(k);
     const open = e.days_to == null ? `<path d="M${x1 - 5},${cy - 4}L${x1},${cy}L${x1 - 5},${cy + 4}" fill="none" stroke="${c}" stroke-width="1.5"/>` : '';
+    // The name sits just past the band's end, or before its start when that has more room; cut to fit.
+    const name = short(m.title), gap = 6, right = W - 2 - (x1 + gap), left = x0 - gap - 2, room = Math.max(right, left), w = textWidth(name);
+    let fit = name;
+    if (w > room) { while (fit.length > 1 && textWidth(fit + '…') > room) fit = fit.slice(0, -1); fit = fit.trimEnd() + '…'; }
+    const onRight = w <= right || (w > left && right >= left);
+    const label = `<text x="${(onRight ? x1 + gap : x0 - gap).toFixed(1)}" y="${cy + 4}" text-anchor="${onRight ? 'start' : 'end'}" style="fill:#ece6ff">${esc(fit)}</text>`;
     const tip = `${m.title}: median ${mid(e)} d (${fmt(e.mid)}); 10–90%: ${e.days_from}–${e.days_to ?? 'past ' + est.horizon} d. ${m.open} open of ${m.open + m.closed}; ${m.left} ranked units left; done when #${m.last} is, at place ${m.queue} in the queue.`;
     return `<g><title>${esc(tip)}</title><rect x="0" y="${cy - RH / 2}" width="${W}" height="${RH}" fill="transparent"/>
-      <text x="2" y="${cy + 4}" style="fill:#ece6ff">${esc(short(m.title))}</text>
       <rect x="${x0.toFixed(1)}" y="${cy - 3.5}" width="${Math.max(2, x1 - x0).toFixed(1)}" height="7" rx="3.5" fill="${c}" fill-opacity=".32" stroke="${c}" stroke-width="1"/>${open}
-      <circle cx="${xm.toFixed(1)}" cy="${cy}" r="4" fill="#f5ff3b" stroke="#07030f" stroke-width="2" style="filter:drop-shadow(0 0 3px #f5ff3b)"/>
-      <text x="${W - 2}" y="${cy + 4}" text-anchor="end">${esc(ddays(e))}</text></g>`;
+      <circle cx="${xm.toFixed(1)}" cy="${cy}" r="4" fill="#f5ff3b" stroke="#07030f" stroke-width="2" style="filter:drop-shadow(0 0 3px #f5ff3b)"/>${label}</g>`;
   }).join('');
   svg.innerHTML = `${ticks.join('')}${marks}`;
 }
@@ -420,6 +431,7 @@ $('domains').addEventListener('click', e => {
 });
 
 function render() {
+  shortOf = Object.fromEntries((data.milestones || []).filter(m => m.short).map(m => [m.title, m.short]));
   const d = data, q = d.queue, last = q[q.length - 1];
   const now = q.filter(i => ['progress', 'review'].includes(i.state)).length;
   const dec = q.filter(i => i.state === 'decision');
@@ -445,7 +457,7 @@ function render() {
     : m.status ? `<span class="eta mute" title="${esc(MSTATUS_TIP[m.status] || '')}">${esc(MSTATUS[m.status] || m.status)}</span>`
     : lastOf[m.title] ? etaSpan(lastOf[m.title].eta) : `<span class="eta">${m.closed}/${m.open + m.closed}</span>`;
   $('ms').innerHTML = d.milestones.filter(m => m.open || lastOf[m.title]).map(m => { const t = m.open + m.closed, p = t ? 100 * m.closed / t : 0;
-    return `<div class="mrow"><span>${esc(m.title)}</span><div class="bar" title="${m.closed} of ${t} closed"><span style="width:${p.toFixed(1)}%"></span></div>${msEta(m)}</div>`; }).join('');
+    return `<div class="mrow"><span title="${esc(m.title)}">${esc(short(m.title))}</span><div class="bar" title="${m.closed} of ${t} closed"><span style="width:${p.toFixed(1)}%"></span></div>${msEta(m)}</div>`; }).join('');
   $('eta-method').textContent = method();
   const max = Math.max(1, ...d.rate.days.map(x => x.closed));
   $('days').innerHTML = d.rate.days.map(x => `<div><span style="height:${(80 * x.closed / max).toFixed(0)}px" title="${x.closed} closed"></span>${esc(x.closed)}<br>${esc(fmt(x.date))}</div>`).join('');
@@ -475,7 +487,7 @@ for (const b of document.querySelectorAll('[data-k]')) b.addEventListener('click
 });
 const coneObserver = new ResizeObserver(cone);
 coneObserver.observe($('cone'));
-fetch('trajectory.json').then(r => r.json()).then(d => { data = d; render(); })
+fetch('trajectory.json').then(r => r.json()).then(d => { data = d; render(); document.fonts?.ready.then(cone); })
   .catch(() => { $('status').textContent = 'The plan data could not be loaded.'; });
 }
 </script>

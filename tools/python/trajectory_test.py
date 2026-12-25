@@ -150,8 +150,28 @@ class MilestoneEtas(unittest.TestCase):
         self.assertEqual((out["M1"]["last"], out["M1"]["queue"], out["M1"]["left"]), (3, 4, 2))
         self.assertEqual(out["M1"]["eta"]["days_mid"], 4)
         self.assertEqual(out["M2"]["left"], 2)
+        self.assertEqual(out["M1"]["short"], "M1")  # no name in the title: the code
         short = {m["title"]: m["status"] for m in trajectory.milestone_etas(ms, queue, {"enough": False})}
         self.assertEqual(short, {"M1": "history", "M2": "history", "M3": "done", "M5": "unqueued", "M4": "history"})
+
+
+class ShortName(unittest.TestCase):
+    def test_the_name_after_the_code(self):
+        self.assertEqual(trajectory.short_name("M9 Parametric types"), "Parametric types")
+        self.assertEqual(trajectory.short_name("M10: Exceptions and text"), "Exceptions and text")
+        self.assertEqual(trajectory.short_name("T6 \u2014 TypeScript tooling"), "TypeScript tooling")
+        self.assertEqual(trajectory.short_name("T1 Generative and differential testing"), "Generative and differential testing")
+
+    def test_a_long_name_is_cut_at_a_break(self):
+        self.assertEqual(trajectory.short_name("M8 Heap and arrays: vectors, dicts, sets and the GC barrier"), "Heap and arrays")
+        # Long, with no break to cut at: kept whole.
+        self.assertEqual(trajectory.short_name("M4 one two three four five six"), "one two three four five six")
+
+    def test_falls_back_to_the_description_then_the_code(self):
+        self.assertEqual(trajectory.short_name("M3", "Collections: arrays and dicts.\nMore."), "Collections")
+        self.assertEqual(trajectory.short_name("M3", "A very long first sentence with no break at all in it"), "M3")
+        self.assertEqual(trajectory.short_name("M3"), "M3")
+        self.assertEqual(trajectory.short_name("Backlog"), "Backlog")
 
 
 class PlanSteps(unittest.TestCase):
