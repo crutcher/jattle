@@ -222,6 +222,8 @@ foreign_call o vs = listed o (length vs) && all_foreign o vs
 
 -- The three candidates of operation `o` called with `k` foreign arguments, each as `show_method_candidates`
 -- writes it.
+-- julia>=$(VERSION.major).$(VERSION.minor): Base's source lines and its method table's order, which every version moves
+-- (docs/julia-versions.md); regenerated at each bump.
 abbrev pub closest : ℕ → ℕ → List ℕ""")
 print(spec, "closest o k =")
 for (o, k) in listed_keys
