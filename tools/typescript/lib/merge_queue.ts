@@ -63,10 +63,13 @@ export function ghHub(run: Runner, cwd: string, repo: string): Hub {
       const p = json(`repos/${repo}/pulls/${n}`);
       return { number: n, base: p.base.ref, head: p.head.ref, draft: p.draft, state: p.state, merged: p.merged_at !== null, title: p.title, mergeable: p.mergeable };
     },
+    // Every page: the first holds only 30 of the repository's 116 stacks, and B41's #1723, in stack
+    // #1724, wasn't among them, so its REST merge was refused as stacked six times with nothing to unstack.
     stacks() {
-      return (json(`repos/${repo}/stacks`) as any[]).filter(s => s.open).map(s => ({
-        number: s.number, base: s.base.ref, prs: s.pull_requests.map((p: any) => ({ number: p.number, state: p.state })),
-      }));
+      const r = api("--paginate", `repos/${repo}/stacks?per_page=100`, "--jq",
+        ".[] | select(.open) | {number, base: .base.ref, prs: [.pull_requests[] | {number, state}]}");
+      if (r.status !== 0) throw new Error(`gh api stacks: ${r.stderr.trim()}`);
+      return r.stdout.split("\n").filter(Boolean).map(l => JSON.parse(l) as Stack);
     },
     retarget(n, base) {
       const r = api("-X", "PATCH", `repos/${repo}/pulls/${n}`, "-f", `base=${base}`);
@@ -528,11 +531,15 @@ export function land(env: LandEnv, tested: string, plan: [number, string[]][]): 
       env.sleep(6000);
       const r = hub.squash(n, `${info.title} (#${n})`);
       if (r.ok) { log(`  #${n}: ${r.message}`); git(run, w, "fetch", "-q", "origin"); return true; }
-      if (/stacked/i.test(r.message)) { unstackHolding(n); continue; }
+      if (/stacked/i.test(r.message)) {
+        if (!hub.stacks().some(st => st.prs.some(p => p.number === n))) { log(`  #${n}: refused as stacked, and no open stack holds it: ${r.message.slice(0, 160)}`); return false; }
+        unstackHolding(n); continue;
+      }
       if (/Base branch was modified|not mergeable|405/i.test(r.message)) { log(`  #${n}: ${r.message.slice(0, 120)}; retrying`); continue; }
       log(`  #${n}: MERGE FAILED: ${r.message.slice(0, 300)}`);
       return false;
     }
+    log(`  #${n}: MERGE FAILED: six tries refused`);
     return false;
   };
   let ok = true;
