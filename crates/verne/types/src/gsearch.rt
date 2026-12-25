@@ -21,10 +21,11 @@ use crate::gsets::{close_at, diag_ok, diagonal, instance_at, leaf_lb, occurs, pa
 use crate::gstore::GArg;
 use crate::subtype::is_subtype;
 use crate::gstore::{copy_store, put_g, GNode};
+use crate::gnodes::{closed_id, is_all};
 use crate::meet::copy_node;
-use crate::flags::{decl_abstract, is_concrete};
+use crate::flags::{decl_abstract, is_concrete, is_kind};
 use crate::premises::sup_abstract;
-use crate::builtins::{DATATYPE, TYPEEGAL, TYPEEQ, TYPEOFBOTTOM, UNION, UNIONALL};
+use crate::builtins::TYPEOFBOTTOM;
 use crate::{Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GSearch as sse };
@@ -36,8 +37,6 @@ ghost { from Rattle.facts.specs.Lemmas.State use each };
 ghost { from Rattle.types.specs.Order use all_by };
 ghost { from Rattle.types.specs.Kinds use any_by };
 ghost { from native.List use replicate };
-ghost { from Rattle.types.specs.Sets use has };
-ghost { from Rattle.types.specs.Kinds use every_kind };
 
 /// The most tries a search makes before it gives up (`sse.search`'s budget).
 pub const SEARCH_BUDGET: usize = 256;
@@ -535,20 +534,6 @@ fn confirm(ds: &[Decl], g: &[GNode], a: u32, c: u32, v: Verdict, store: &mut Vec
     }
 }
 
-/// Whether the node at `h` is a `UnionAll` (`sse.is_all`).
-fn is_all(g: &[GNode], h: u32) -> bool
-    ensures { result ≡ sse.is_all g.now h }
-{
-    let i = h as usize;
-    if i >= g.len() {
-        return false;
-    }
-    match &g[i] {
-        GNode::All(_, _, _, _) => true,
-        _ => false,
-    }
-}
-
 /// Whether the run of binders at `h`, read at fuel `f`, has a diagonal binder (`sse.diag_run`).
 fn diag_run(f: usize, g: &[GNode], h: u32) -> bool
     ensures { result ≡ sse.diag_run f g.now h }
@@ -589,27 +574,13 @@ fn close_search(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32)
 
 // ---- Both sides open: a right binder takes a left binder (layer 4a, #1386)
 
-/// The handle of a closed node (`sse.closed_of`).
-fn closed_of(g: &[GNode], h: u32) -> Option<u32>
-    ensures { result ≡ sse.closed_of g.now h }
-{
-    let i = h as usize;
-    if i >= g.len() {
-        return None;
-    }
-    match &g[i] {
-        GNode::Closed(c) => Some(*c),
-        _ => None,
-    }
-}
-
 /// A binder's facts from its bounds and body (`sse.linfo`): its closed bounds and whether it takes only
 /// leaves; None where a bound isn't closed.
 fn linfo(store: &[Node], ds: &[Decl], g: &[GNode], l: u32, u: u32, b: u32) -> Option<(u32, u32, bool)>
     ensures { result ≡ sse.linfo store.now ds.now g.now l u b }
 {
-    match closed_of(g, l) {
-        Some(cl) => match closed_of(g, u) {
+    match closed_id(g, l) {
+        Some(cl) => match closed_id(g, u) {
             Some(cu) => Some((cl, cu, diagonal(g, b) & leaf_lb(store, ds, g, l))),
             None => None,
         },
@@ -1199,8 +1170,8 @@ fn ropen_cand(n: usize, fa: usize, fb: usize, store: &[Node], ds: &[Decl], g: &[
 fn takes_c(store: &[Node], ds: &[Decl], g: &[GNode], t: u32, l: u32, u: u32, b: u32) -> bool
     ensures { result ≡ sse.takes_c store.now ds.now g.now t l u b }
 {
-    match closed_of(g, l) {
-        Some(cl) => match closed_of(g, u) {
+    match closed_id(g, l) {
+        Some(cl) => match closed_id(g, u) {
             Some(cu) => ((t as usize) < store.len()) & is_subtype(store, ds, cl, t) & is_subtype(store, ds, t, cu) & diag_ok(store, ds, g, b, l, t),
             None => false,
         },
@@ -1221,8 +1192,8 @@ fn takes(store: &[Node], ds: &[Decl], g: &[GNode], inf: &[(u32, u32, bool)], can
         return takes_c(store, ds, g, cands[j], l, u, b);
     }
     let q = inf[c];
-    match closed_of(g, l) {
-        Some(cl) => match closed_of(g, u) {
+    match closed_id(g, l) {
+        Some(cl) => match closed_id(g, u) {
             Some(cu) => is_subtype(store, ds, cl, q.0) & is_subtype(store, ds, q.1, cu) & (!(diagonal(g, b) & leaf_lb(store, ds, g, l)) | q.2),
             None => false,
         },
@@ -1529,7 +1500,7 @@ fn rubs(f: usize, g: &[GNode], h: u32) -> Vec<u32>
     match &g[i] {
         GNode::All(_, _, u, b) => {
             let mut rest = rubs(k, g, *b);
-            match closed_of(g, *u) {
+            match closed_id(g, *u) {
                 Some(cu) => {
                     let mut out: Vec<u32> = Vec::new();
                     out.push(cu);
@@ -1640,13 +1611,6 @@ fn rename(store: &[Node], ds: &[Decl], g: &[GNode], a: u32, b: u32) -> bool
 
 // ---- The ∀ arm split (layer 4b, #1518)
 
-/// Whether declaration `d` is a kind (`has d every_kind`).
-fn is_kind(d: u32) -> bool
-    ensures { result ≡ has d every_kind }
-{
-    (d == TYPEOFBOTTOM) | (d == DATATYPE) | (d == UNION) | (d == UNIONALL) | (d == TYPEEQ) | (d == TYPEEGAL)
-}
-
 /// Whether closed `x` may be an arm (`sse.arm_ok`): concrete, and a tuple or a declaration that isn't a
 /// kind.
 fn arm_ok(store: &[Node], ds: &[Decl], x: u32) -> bool
@@ -1690,7 +1654,7 @@ fn arms_of(store: &[Node], ds: &[Decl], g: &[GNode], f: usize, l: u32, u: u32, b
     if !(diagonal(g, b) & leaf_lb(store, ds, g, l) & (o.1 == 0) & sup_abstract(ds) & !decl_abstract(ds, TYPEOFBOTTOM)) {
         return None;
     }
-    let cu = match closed_of(g, u) {
+    let cu = match closed_id(g, u) {
         Some(c) => c as usize,
         None => return None,
     };
