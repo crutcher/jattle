@@ -68,8 +68,8 @@ Found by the attack, and each run again by me on rc1, on the kernel with Julia's
 
 | Cause | Smallest program | rc1 | Ours | `verne` | Known as |
 |---|---|---|---|---|---|
-| **A chain of comparisons calls `Base`'s operator, not the program's** | `<(a, b) = false; println(1 < 2 < 3)` | `false` | **`true`** | **`true`** | not filed |
-| **Reading `_`** isn't an error | `f(_) = _; println(f(3))` | a syntax error | **`3`** | **`3`** | not filed |
+| **A chain of comparisons calls `Base`'s operator, not the program's** | `<(a, b) = false; println(1 < 2 < 3)` | `false` | **`true`** | **`true`** | crutcher/verne#2265 |
+| **Reading `_`** isn't an error | `f(_) = _; println(f(3))` | a syntax error | **`3`** | **`3`** | crutcher/verne#2266 |
 | **A local function with two methods** gets a type for each | `f() = (g(x) = 1; a = g(0); g(x) = 2; (a, g(0))); println(f())` | `(2, 2)` | **`(1, 2)`** | **`(1, 2)`** | crutcher/verne#1732 |
 | **A local with an argument's name** is accepted | `f(x) = (local x = 1; x); println(f(3))` | a syntax error | **`1`** | **`1`** | crutcher/verne#1054 |
 | The constructor of a redefined struct builds the new type | `struct P; x; end; Old = P; struct P; x; y; end; println(Old(1))` | `@world(P, …)(1)` | **`P(1, #undef)`** | refused | crutcher/verne#1051 |
