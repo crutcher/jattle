@@ -25,7 +25,7 @@ all builtins (none throws `exhausted` or `stack_overflow`): 150 to 250 lines. Se
 
 ## Where it stands
 
-12:58 UTC. **The headline is proved, with no open lemma,** and Bazel accepted it at 12:40: `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`, 234 actions, 168 s.
+12:54 UTC. **The headline is proved, with no open lemma,** and Bazel accepted it at 12:40: `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`, 234 actions, 168 s.
 Since then: `Throws`, `StandIn`, `Engines` in `eval`, and `Thrown` in `lower`, checked without Bazel; Bazel's verdict on them is running. One of three measurements is in. The red team is at work.
 
 | File | What it says |
