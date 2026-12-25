@@ -154,7 +154,7 @@ function make(ci, p, only, force)
     catch e; e isa GiveUp || rethrow(); whole; end
     L = Loop{length(nums),length(arrs),D,Tuple{types...}}(whole.m, whole.first, zeros(UInt64, max(1, length(perm))), av, zeros(UInt64, max(1, length(outs))), whole.regs, whole.sites, Bool[k in u.loops[p.loop].writes for k in arrs], p, prog, B,
         dec, typemax(UInt64), Dict{UInt64,Any}(typemax(UInt64) => whole), special)
-    push!(TABLES, L)          # compiled code names it, and nothing else holds it
+    push!(TABLES, L); OUTS[L] = outs          # compiled code names it, and nothing else holds it
     Made(L, args, values, whichs, p.exits, types, B, prog, all_, whys)
 end
 "A small program that answers the loop's fixed conditions, as far as they follow from the loop's own inputs."
@@ -168,6 +168,7 @@ function decision(u, loop, inputs, machine)
     machine(Encode.encode(g, rs, names()), 0), conds
 end
 const TABLES = Any[]
+const OUTS = IdDict{Any,Vector{Int}}()      # for `gpu/`: what the code after a loop needs
 "Inputs sit in the numbers after the constants; which register is which argument is ours to choose."
 function renumber!(code, prog, place)
     lo = prog.first; hi = lo + length(prog.inputs) - 1; kinds = shape()
