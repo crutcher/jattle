@@ -59,6 +59,13 @@ fn tag(e: &Expr) -> Vec<u8> {
         Expr::Kw => b"kw".to_vec(),
         Expr::App(_) => b"app".to_vec(),
         Expr::Quoted(_) => b"QuoteNode".to_vec(),
+        Expr::GlobalRef(m, t, _) => {
+            let mut out = m.clone();
+            out.push(b'.');
+            out.extend_from_slice(t);
+            out
+        }
+        Expr::Lit(Lit::Nothing, _) => b"nothing".to_vec(),
         Expr::Head(h, _) => {
             if same_head(*h, Head::Call) {
                 b"call".to_vec()
@@ -338,7 +345,7 @@ fn names_and_definitions() -> u8
         expect_that_pure!(log, sexp(b"r\"a\""), eq(b"(macrocall @r_str s:a)".to_vec()));
         expect_that_pure!(log, sexp(b"c`a`"), eq(b"(macrocall @c_cmd s:a)".to_vec()));
         // Not through a dotted name: Julia's fixup reads the first child, here the `.`.
-        expect_that_pure!(log, sexp(b"A.c`a`"), eq(b"(macrocall (. A (QuoteNode @c_cmd)) (head s:a))".to_vec()));
+        expect_that_pure!(log, sexp(b"A.c`a`"), eq(b"(macrocall (. A (QuoteNode @c_cmd)) (macrocall Core.@cmd s:a))".to_vec()));
         // `var"x"` is its name.
         expect_that_pure!(log, sexp(b"var\"x y\" + 1"), eq(b"(call + x y int)".to_vec()));
         // A `module` holds whether it isn't bare first.
@@ -435,6 +442,32 @@ fn quote_nodes() -> u8
         expect_that_pure!(log, sexp(b":(.+)"), eq(b"(head (. +))".to_vec()));
         expect_that_pure!(log, sexp(b":(.~)"), eq(b"(head (. ~))".to_vec()));
         expect_that_pure!(log, sexp(b":(.=)(1)"), eq(b"(call (QuoteNode .=) int)".to_vec()));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn global_refs_and_nothing() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // A command is `Core.@cmd`'s call on its string, `$` and all (#296 layer 6).
+        expect_that_pure!(log, sexp(b"`ls`"), eq(b"(macrocall Core.@cmd s:ls)".to_vec()));
+        expect_that_pure!(log, sexp(b"`ls $x`"), eq(b"(macrocall Core.@cmd s:ls $x)".to_vec()));
+        expect_that_pure!(log, sexp(b"``"), eq(b"(macrocall Core.@cmd s:)".to_vec()));
+        // A custom command macro's string is the string, through its `Core.@cmd` call.
+        expect_that_pure!(log, sexp(b"c`a`"), eq(b"(macrocall @c_cmd s:a)".to_vec()));
+        // A docstring before an expression is `Core.@doc`'s call on both.
+        expect_that_pure!(log, sexp(b"\"doc\"\nf"), eq(b"(macrocall Core.@doc s:doc f)".to_vec()));
+        expect_that_pure!(log, sexp(b"\"doc\" f(x) = 1"), eq(b"(macrocall Core.@doc s:doc (head (call f x) (head int)))".to_vec()));
+        // In a `struct`, a field's docstring is spliced before it.
+        expect_that_pure!(log, sexp(b"struct S\n\"d\"\na\nb::Int\nend"), eq(b"(head false S (head s:d a (head b Int)))".to_vec()));
+        expect_that_pure!(log, sexp(b"\"d\"\nstruct S\n\"e\"\na\nend"),
+            eq(b"(macrocall Core.@doc s:d (head false S (head s:e a)))".to_vec()));
+        // `return` alone returns `nothing`.
+        expect_that_pure!(log, sexp(b"return"), eq(b"(head nothing)".to_vec()));
+        expect_that_pure!(log, sexp(b"return 1"), eq(b"(head int)".to_vec()));
         Ok(())
     }).finish()
 }

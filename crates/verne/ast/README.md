@@ -1,8 +1,8 @@
 # ast: Julia's Expr from the green tree
 
 `to_expr(src, nodes)` reads a parse's green tree (`syntax`'s nodes in postorder, over its source) as
-the abstract tree Julia's `Expr` is: JuliaSyntax's `node_to_expr`, for M4's subset (#284) and
-M5's control flow (#332). The
+the abstract tree Julia's `Expr` is: JuliaSyntax's `node_to_expr`, for M4's subset (#284),
+M5's control flow (#332), and every other head in one table (#296). The
 interpreter of M4 (#286) evaluates it, and M5's lowering will take it as input.
 
 `from_source(src)` is the same for a source, through the parse lowering reads (`parse_validated`).
@@ -10,21 +10,21 @@ interpreter of M4 (#286) evaluates it, and M5's lowering will take it as input.
 **Use it when** you need the meaning of a parse rather than its bytes: heads with their arguments in
 Julia's order, symbols, and literal values.
 
-**Not for** the bytes of a parse (use `syntax`'s nodes), or for heads outside M4's and M5's subsets
-yet: they come out as their green head over their arguments, which may not be Julia's form (#296
-lists them).
+**Not for** the bytes of a parse (use `syntax`'s nodes), or where Verne's `Expr` differs from Julia's
+on purpose: an integer wider than 64 bits keeps its value (#293), an interpolated string literal is
+joined into the text around it (#1508), and a node keeps its span instead of a `LineNumberNode`.
 
 ## Modules
 
 | Module | What it holds |
 |---|---|
-| `lib` | `Rule` and `rule_of`, the head table, and `Row` and `row_of`, the argument fixups of the heads that have them (#296); `Expr` (a literal, a symbol, a head with its node's source `Span` (#360; leaves and `named` carry theirs too), `kw`, a head `Named` by its text such as `+=`, an application `App(f, a)`, or `Quoted`, Julia's `QuoteNode`), `Lit` (an integer's or a float's sign and exact magnitude, a `Bool`, a string's bytes (`Str`), or a character's 32 bits (`Char`, Julia's layout: its bytes left-aligned)), `Entry`, and `to_expr`, proved equal to `specs.to_expr`; `spine(e)` (its head and its arguments, the latest first) and `fold(f, rev)` (`f` applied to them), for the passes that read an `Expr` (#348); `copy_expr` and `copy_lit`, proved equal to what they copy (`Expr` derives no `Clone`: its literals hold `Nat`s). |
+| `lib` | `Rule` and `rule_of`, the head table, and `Row` and `row_of`, the argument fixups of the heads that have them (#296); `Expr` (a literal, a symbol, a head with its node's source `Span` (#360; leaves and `named` carry theirs too), `kw`, a head `Named` by its text such as `+=`, an application `App(f, a)`, `Quoted`, Julia's `QuoteNode`, or `GlobalRef`, a module's name and a name in it), `Lit` (an integer's or a float's sign and exact magnitude, a `Bool`, a string's bytes (`Str`), a character's 32 bits (`Char`, Julia's layout: its bytes left-aligned), or the value `nothing`, which `(return nothing)` holds), `Entry`, and `to_expr`, proved equal to `specs.to_expr`; `spine(e)` (its head and its arguments, the latest first) and `fold(f, rev)` (`f` applied to them), for the passes that read an `Expr` (#348); `copy_expr` and `copy_lit`, proved equal to what they copy (`Expr` derives no `Clone`: its literals hold `Nat`s). |
 
 ## Specs
 
 | File | What it defines |
 |---|---|
-| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `negative` and `literal_power`, whether an expression is a power by a negative literal (`x^-1`, `x ^= -1`), which Julia lowers as `Base.literal_pow`'s (#940); `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, the head table (#296: `Rule`, one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows; `rule_of`, every head's rule; `rewrite`, and `inner_expr` by it; the rows: `Row`, `row_of`, `fix_args` with `coalesce` and `in_parens`, `reorder` with `gather`; the rewrites of calls, #296 layer 3: `call_rule` with `prime_of`, `split_do`, `with_do` and `call_head`, `juxtapose`, `op_eq`'s dotted names, `dot_ops`; names and definitions, layer 4: `macro_leaf`, `macro_name`, `lone_arg`, `module_expr`, `scope_decl` with `rehead`, `unquote_all`, `where_expr`; by the first child, `first_of` and `or_self`: `arrow_expr` with `arrow_left`, `function_expr` with `anon_sig`, `catch_expr`, `try_expr` with `try_parts` and `try_tail`, and `cmd_fix` with `uncmd`; generators and n-d arrays, layer 5: `gen_rule` with `gen_nest`, `gen_step` and `iter_specs`, `filter_expr`, `ncat_rule` with `dim_expr` and `dim_at`; `QuoteNode`, layer 6: `dot_expr` with `is_quote`, `quote_expr` with `quote_fix`, `syntactic`, `colon_quote`, `atom` and `not_bool`), the M5 rules (`op_eq`, `first_arg` with `first_rule`: `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), strings and characters (#70: `str_or`, `char_or`, `is_raw`, and `_string_to_Expr`'s `is_str`, `join2`, `glue`, `join_go`, `join_strs`, `string_of`), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
+| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `negative` and `literal_power`, whether an expression is a power by a negative literal (`x^-1`, `x ^= -1`), which Julia lowers as `Base.literal_pow`'s (#940); `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, the head table (#296: `Rule`, one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows; `rule_of`, every head's rule; `rewrite`, and `inner_expr` by it; the rows: `Row`, `row_of`, `fix_args` with `coalesce` and `in_parens`, `reorder` with `gather`; the rewrites of calls, #296 layer 3: `call_rule` with `prime_of`, `split_do`, `with_do` and `call_head`, `juxtapose`, `op_eq`'s dotted names, `dot_ops`; names and definitions, layer 4: `macro_leaf`, `macro_name`, `lone_arg`, `module_expr`, `scope_decl` with `rehead`, `unquote_all`, `where_expr`; by the first child, `first_of` and `or_self`: `arrow_expr` with `arrow_left`, `function_expr` with `anon_sig`, `catch_expr`, `try_expr` with `try_parts` and `try_tail`, and `cmd_fix` with `uncmd`; generators and n-d arrays, layer 5: `gen_rule` with `gen_nest`, `gen_step` and `iter_specs`, `filter_expr`, `ncat_rule` with `dim_expr` and `dim_at`; `QuoteNode`, layer 6: `dot_expr` with `is_quote`, `quote_expr` with `quote_fix`, `syntactic`, `colon_quote`, `atom` and `not_bool`; `GlobalRef` and `nothing`: `core_ref`, `cmd_expr`, `doc_expr`, `return_expr`, and a `struct`'s docstrings, `body_docs` with `undoc`, `splice_docs` and `doc_parts`), the M5 rules (`op_eq`, `first_arg` with `first_rule`: `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), strings and characters (#70: `str_or`, `char_or`, `is_raw`, and `_string_to_Expr`'s `is_str`, `join2`, `glue`, `join_go`, `join_strs`, `string_of`), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
 
 The conversion is a stack machine over the postorder, and an inner node is built by its head's rule
 in one table (#296): `rule_of` gives each head a `Rule`, and `rewrite` applies it. The survey on #296
@@ -49,8 +49,8 @@ its adjacent `Str` literals into one, over both their spans (`glue`, `join_strs`
 split where a triple-quoted string's indentation or a backslash before a newline is trivia, and
 the parser has marked those already. One literal left alone is the string's value, over the node's
 span (`string_of`); anything else, as with an interpolation, is `string` over its parts. A `char`
-node gives what it holds, as parentheses do. A command (`cmdstring`) stays its green head over its
-`Str`, where Julia makes it an `@cmd` macro call.
+node gives what it holds, as parentheses do. A command (`cmdstring`) is `Core.@cmd`'s call on its
+string (layer 6, below).
 
 The rows (#296 layer 2), JuliaSyntax's `fixup_Expr_child` and `_reorder_parameters!`: a call,
 `dotcall`, `macrocall`, `ref`, `curly`, `tuple`, `vect` and `braces` fix their arguments by their
@@ -90,8 +90,8 @@ block, `(block a (= b 1))`, unless an argument is a splat; its body goes in a bl
 (`anon_sig`); and a `catch` whose first child is a `Placeholder` has `false` for its variable
 (`catch_expr`). A `try` is Julia's `(try body var catch [finally] [else])`, `false` for a missing
 `catch` or `finally` (`try_expr`, `try_parts`, `try_tail`). A custom command macro's `cmdstring`, ``c`a` ``,
-is the string it holds when the macro's first child is its `CmdMacroName` (`cmd_fix`, `uncmd`);
-through a dotted name, ``A.c`a` ``, Julia keeps its `@cmd` call, a `GlobalRef` (layer 6). `x' = 1` keeps its body out of a block,
+is the string its `Core.@cmd` call holds when the macro's first child is its `CmdMacroName` (`cmd_fix`,
+`uncmd`); through a dotted name, ``A.c`a` ``, Julia keeps the `Core.@cmd` call. `x' = 1` keeps its body out of a block,
 as `_node_to_expr` does for an adjoint signature (`short_fn`).
 
 Generators and n-d arrays (#296 layer 5): a `generator`, which the green tree keeps flat (its body,
@@ -114,6 +114,13 @@ literal but a `Bool` is one too, `:x` is `(QuoteNode x)` and `:true` stays `(quo
 `:=`; `syntactic`), in parentheses too, `:(.=)` is `(QuoteNode .=)`; over another name, only in a `:`
 quote (its COLON_QUOTE flag, `colon_quote`) and without parentheses, `:.+` is `(QuoteNode .+)` and
 `:(.+)` stays `(quote (. +))`. The parser allows a syntactic operator alone only in a quote.
+Julia's `GlobalRef` is an `Expr` of its own too, a module's name and a name in it, with the node's span,
+and `nothing` a `Lit`. A command, ``` `ls` ```, is `(macrocall (GlobalRef Core @cmd) "ls")`, its
+chunks joined as a string's (`cmd_expr`, `core_ref`; a command's `$` is no interpolation); a
+docstring before an expression is `(macrocall (GlobalRef Core @doc) "doc" f)` (`doc_expr`), but in
+a `struct`'s body, where Julia's `Expr` has no `@doc`, it is spliced into the docstring and the field
+(`body_docs`, `undoc`, `splice_docs`, `doc_parts`); and `return` alone is `(return nothing)`
+(`return_expr`). (Julia's `LineNumberNode` in a `macrocall` isn't kept, as Verne keeps spans.)
 
 The rules for M5's heads (#332), from `_node_to_expr`: `a ? b : c` is `(if a b c)`; `x += y`, whose
 green node is `op=` over `x`, `+` and `y`, is `(+= x y)`, a `Named` head, and an `op=` over its
@@ -147,12 +154,15 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   clauses; and generators and n-d arrays (`generators_and_arrays`): one `for` and several, specs
   spliced, `filter`s, comprehensions, and the dimension of `ncat`, `nrow` and `typed_ncat`; and
   `QuoteNode`s (`quote_nodes`): `a.b`, chained, called and already quoted, macros through dotted
-  names, quotes of names, literals, `Bool`s and expressions, and dotted operators quoted.
+  names, quotes of names, literals, `Bool`s and expressions, and dotted operators quoted; and
+  `GlobalRef`s and `nothing` (`global_refs_and_nothing`): commands, a custom command macro's,
+  docstrings before an expression and in a `struct`, and `return` alone.
 - **Proofs:** `to_expr` returns exactly `specs.to_expr`, given that the leaves fit in the source
   (every parse's do, #282). Total. `proofs/Rows.antt` proves the rows' loops (`fix_args`, `reorder`'s walk back from the end, `apply_all`). `proofs/Stack.antt` relates the `Vec` stacks to the spec's lists
   (`pop-rev`, `snoc-rev`). Eight planted bugs were refused when it was written; eight more for M5's
   heads (`proofs/Heads.antt`), and five for spines (#348); four for `->`, `catch` and `try` (#296
-  layer 4). `proofs/Generators.antt` proves `gen_nest`'s loop and `gen_node`'s body (#296 layer 5).
+  layer 4). `proofs/Generators.antt` proves `gen_nest`'s loop and `gen_node`'s body (#296 layer 5), and
+  `proofs/Leaves.antt` `splice_docs`'s loop and `body_docs` (layer 6).
 - **Spans (#360):** a node's head carries the node's byte range, from the green tree: an inner node's
   is `inner_span`, from the byte after its subtree back by its width. A `struct` (#740, `struct_expr`) is Julia's
   `Expr(:struct, mutable, name, body)`: JuliaSyntax's mutable flag a literal first, with the node's span. A head a rewrite makes (`to_eq`,
@@ -168,14 +178,15 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   calls, with `parameters` and inside another call; and `QuoteNode`s, layer 6: `a.b`, `f.a(x)`, `x.:y`,
   quotes of names, literals and expressions, and dotted operators quoted, coalesced or not), names and
   definitions (`nameprog`, layer 4: macro calls with and without parentheses and `do`, through dotted
-  names (`@A.m`, `A.@m`), `var"…"`, `module`, `local` and `global` with `const`
+  names (`@A.m`, `A.@m`), string and command macros, also dotted (``A.c`a` ``), and bare commands, `var"…"`, `module`, `local` and `global` with `const`
   or a tuple, `import` and `using` paths, `where` with braces, `->` with each shape of arguments,
   `function (xs...)` with and without a trailing comma, and `try` with each set of clauses), generators
   and n-d arrays (`genprog`, layer 5: generators and comprehensions, bare, in brackets, typed and as a
   call's argument, with one to three `for`s of one or two specs, `if`s, and `ncat`, `nrow` and
   `typed_ncat` from runs of `;` of each depth), function definitions (`defprog`, #656: long and
-  short forms, `function f end`, annotated arguments, a return type, `return`, `(+)(x)`; and type
-  definitions, #740: `abstract type`, `struct` and `mutable struct`); string and character literals (`gen_string_program`, #70: strings
+  short forms, `function f end`, annotated arguments, a return type, `return` with a value or alone,
+  `(+)(x)`; and type definitions, #740: `abstract type`, `struct` and `mutable struct`, fields with
+  docstrings; and docstrings before definitions); string and character literals (`gen_string_program`, #70: strings
   dense with escapes, good and bad, triple-quoted ones indented, a backslash before a newline,
   interpolations of names and calls, and characters); and the rest
   `m5prog`: half M4's (`m4expr`: numbers with and without signs,
