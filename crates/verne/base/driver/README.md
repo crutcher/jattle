@@ -16,6 +16,9 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
 - **Input:** one operation a line, `op a b`, with each operand an `Int64` as its word, or a
   `Float64` as its bits, in hex.
   - `fadd`, `fsub`, `fmul`, `fdiv`, `fneg` (`fneg` ignores `b`), `frem`, `fround` (ignores `b`)
+  - the intrinsics (#1539), each against `Core.Intrinsics`' function called compiled, and ignoring `b`
+    but for `fcopysign`: `frint`, `fsqrt`, `fabs`, `fceil`, `ffloor`, `ftrunc`, `fcopysign`; `fptosi`
+    (a word); `fptrunc` (a Float32's pattern, as a word); `toword` and `ofword` (`bitcast`)
   - `fshort` (`b` ignored): the shortest digits of the float with `a`'s bits and no sign, and its
     decimal exponent, in decimal: `d e`; `skip` for zero, an infinity or a NaN
   - `printi` (a word), `printb` (`a != 0`), `printn`, `printf` (float bits): the printed bytes, in hex
@@ -40,6 +43,8 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
   wrote for them when the difftest agreed with Julia.
 - **Unproved,** and tested only through the differential test.
 - **The oracle,** [`tools/julia/difftest/base.jl`](../../../../tools/julia/difftest/base.jl), reinterprets the words
-  as `Int64` and applies Julia's own operators.
+  as `Int64` and applies Julia's own operators. It calls an intrinsic from a closure, so that the call is
+  compiled: Julia's interpreter, which runs some top-level code, calls C for an intrinsic instead, and
+  there `ceil_llvm` keeps a signalling NaN and `fptosi` of 1e300 is 0.
 - **The operation tables:** `tools/python/difftest_test.py` checks that this driver's operations are those
   of `difftest.py` and of `base.jl`.
