@@ -320,6 +320,15 @@ Calls with keywords compare `eval`'s three passes (`passL`) with `kw_r`'s `prep_
 
 **Found by these proofs:** `eval` required a chain's last comparison to give a `Bool`. Julia returns it as it is (#499).
 
+### A claim about a program (`proofs/Claims.antt`, #356)
+
+A first worked use of the theorems above, from a program's bytes to what the binary does
+(`docs/design/proofs-about-programs.md`). `greater`: for every `Int64` in Main's `n`, `run_one` of
+`n + 1 > n` goes on with `true`, or `false` at `typemax(Int64)`, and leaves a process matching
+`eval`'s state, so nothing is printed. The front end and `eval` compute in the kernel (`eval-is`),
+one `grind` gives the Int64 fact (`succ-less`), and `stmt-runs` carries it to `run_one`. Lexing in
+the kernel opens `util/unicode`'s grapheme table, so `lower` names that crate directly.
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
