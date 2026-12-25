@@ -129,6 +129,31 @@ class SplitTest(unittest.TestCase):
         # Made twice, it changes nothing more.
         self.assertEqual(self.port(head), ([], []))
 
+    def test_a_change_for_a_crate_in_typescript_is_left_for_a_hand_port(self):
+        # nat's generators moved to TypeScript (#1971): its Python module is gone. B42's #2131 added a
+        # generator and an operation for such a crate, and the port put the generator in common.py.
+        top = self.root / "repo"
+        py = top / "tools" / "python"
+        py.mkdir(parents=True)
+        write(py, split(OLD))
+        (py / "difftest_gens" / "nat.py").unlink()
+        ts = top / "tools" / "typescript" / "lib" / "difftest_gens"
+        ts.mkdir(parents=True)
+        (ts / "nat.ts").write_text("export const CRATE = {};\n")
+        common = (py / "difftest_gens" / "common.py").read_text()
+        head = OLD.replace("def gen_text(c):", 'def gen_shift(c):\n    return c.draw(63)\n\n\ndef gen_text(c):')
+        head = head.replace('"nat": gen_nat,', '"nat": gen_nat, "shift": gen_shift,').replace('            "shl": ["nat", "word"],\n', '            "shl": ["nat", "shift"],\n')
+        layout = Layout(py)
+        log, conflicts = port(layout, OLD, head)
+        layout.write()
+        where = "tools/typescript/lib/difftest_gens/nat.ts"
+        self.assertEqual(conflicts, [
+            f"`gen_shift` is new, for `nat`, whose generators are TypeScript's now: port it by hand to {where} (and regenerate its seed-1 cases)",
+            f"GENERATORS['shift'] is changed, for `nat`, whose generators are TypeScript's now: port it by hand to {where} (and regenerate its seed-1 cases)",
+            f"its CRATE is changed, for `nat`, whose generators are TypeScript's now: port it by hand to {where} (and regenerate its seed-1 cases)",
+        ])
+        self.assertEqual((py / "difftest_gens" / "common.py").read_text(), common)
+
     def test_a_change_merges_where_the_function_lives_now(self):
         # Since the split, the module's own copy gained a line; the old file's change is to another line.
         path = self.root / "difftest_gens/nat.py"
