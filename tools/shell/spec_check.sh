@@ -37,7 +37,7 @@ for crate in ("unicode", "utf8", "lexer", "syntax"):
     print("from std.List use List, [], ◌∷◌")
     # Enums are data types and structs are records, each named after its module, in an order in which
     # each comes after the types that it names.
-    types = {"bool": "Bool", "u8": "ℕ", "u16": "ℕ", "u32": "ℕ", "usize": "ℕ", "Vec<u8>": "List ℕ"}
+    types = {"bool": "Bool", "u8": "ℕ", "u16": "ℕ", "u32": "ℕ", "u64": "ℕ", "usize": "ℕ", "Vec<u8>": "List ℕ"}
     if outside:
         print("from Rattle.lexer.types use " + ", ".join(sorted(set(outside.values()))))
         types.update(outside)

@@ -1,7 +1,10 @@
 //! unicode's tests (#1189): the lookup on known values of Julia 1.14.0-rc1's `isprint` (utf8proc 2.12.0),
 //! at the ends of runs and at both ends of the code points; and grapheme breaks (#42) on known values,
-//! and on samples with Julia's own answers (`grapheme_samples`).
+//! and on samples with Julia's own answers (`grapheme_samples`); and the bidi nesting (#43) on known
+//! values and on samples of Julia's `update_bidi_state` (`bidi_samples`).
 
+use super::bidi::{balanced, start, step};
+use super::bidi_samples;
 use super::grapheme::is_break;
 use super::grapheme_samples::{
     STEP_AFTER, STEP_BREAK, STEP_FROM, STEP_NEXT, STEP_PREV, TEXT_BREAKS, TEXT_FINAL, TEXT_LENS, TEXT_POINTS,
@@ -177,6 +180,96 @@ fn grapheme_texts() -> u8
         }
         verify_true_pure!(ok)?;
         verify_true_pure!(done == TEXT_LENS.len() && at == TEXT_POINTS.len())?;
+        Ok(())
+    }).finish()
+}
+
+/// The bidi state after each code point of `text`, from the start, as Julia's two counts.
+fn nesting_of(text: &[u32]) -> (u64, u64) {
+    let mut n = start();
+    for i in 0..text.len() {
+        n = step(n, text[i]);
+    }
+    (n.embeddings, n.isolates)
+}
+
+/// Whether the text's bidi formatting balances, from the start.
+fn balances(text: &[u32]) -> bool {
+    let mut n = start();
+    for i in 0..text.len() {
+        n = step(n, text[i]);
+    }
+    balanced(n)
+}
+
+/// The bidi nesting on known values of JuliaSyntax's `update_bidi_state` (Julia 1.14.0-rc1).
+#[test]
+#[partial]
+fn bidi_known_values() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // Each of LRE, RLE, LRO and RLO opens an embedding, and PDF closes one; LRI, RLI and FSI open an
+        // isolate, and PDI closes one.
+        expect_that_pure!(log, nesting_of(&[0x202a, 0x202b, 0x202d, 0x202e]), eq((4, 0)));
+        expect_that_pure!(log, nesting_of(&[0x2066, 0x2067, 0x2068]), eq((0, 3)));
+        expect_that_pure!(log, (balances(&[0x202a, 0x202c]), balances(&[0x2066, 0x2069])), eq((true, true)));
+        // The order isn't checked: a PDF before an LRE balances it. One alone is -1, as Julia's `Int`.
+        expect_that_pure!(log, balances(&[0x202c, 0x202a]), eq(true));
+        expect_that_pure!(log, nesting_of(&[0x202c, 0x2069]), eq((u64::MAX, u64::MAX)));
+        // The two counts are apart: an isolate doesn't close an embedding.
+        expect_that_pure!(log, (balances(&[0x202a, 0x2069]), balances(&[0x2066, 0x202c])), eq((false, false)));
+        // A line feed starts over; a CR doesn't, nor do the code points beside the nine.
+        expect_that_pure!(log, (balances(&[0x202a, 10]), balances(&[0x202a, 13])), eq((true, false)));
+        expect_that_pure!(log, nesting_of(&[0x2029, 0x202f, 0x2065, 0x206a, 0x61]), eq((0, 0)));
+        Ok(())
+    }).finish()
+}
+
+/// Texts of 1 to 16 code points against Julia's `update_bidi_state` along them from `(0, 0)`: the two
+/// counts at the end, and whether they balance.
+#[test]
+#[partial]
+fn bidi_texts() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|_log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let lens = &bidi_samples::TEXT_LENS;
+        let points = &bidi_samples::TEXT_POINTS;
+        let embeddings = &bidi_samples::TEXT_EMBEDDINGS;
+        let isolates = &bidi_samples::TEXT_ISOLATES;
+        let mut ok = true;
+        let mut at: usize = 0;
+        let mut done: usize = 0;
+        for k in 0..lens.len() {
+            if k >= embeddings.len() || k >= isolates.len() {
+                ok = false;
+                break;
+            }
+            let Some(end) = at.checked_add(lens[k] as usize) else { ok = false; break; };
+            if end > points.len() {
+                ok = false;
+                break;
+            }
+            let mut n = start();
+            for i in at..end {
+                if i < points.len() {
+                    n = step(n, points[i]);
+                }
+            }
+            let want = (embeddings[k] == 0) & (isolates[k] == 0);
+            if n.embeddings != embeddings[k] || n.isolates != isolates[k] || balanced(n) != want {
+                ok = false;
+            }
+            at = end;
+            done = done.saturating_add(1);
+        }
+        verify_true_pure!(ok)?;
+        verify_true_pure!(done == lens.len() && at == points.len())?;
         Ok(())
     }).finish()
 }

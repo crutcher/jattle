@@ -8,12 +8,15 @@ proves that it is sorted by computation, at the call. It came out of RFC 09 (#92
 napes): the first table is `isprint`'s, moved out of `lexer` so that `syntax`'s `repr` and, later, `base`'s don't
 depend on the lexer for it. A util crate may not depend on `verne/`, so it owns its linear spec. The
 second is the grapheme cluster break properties (#42), with Julia's `isgraphemebreak!` on top: utf8proc's
-stateful machine, step for step, proved to break where UAX #29's rules do.
+stateful machine, step for step, proved to break where UAX #29's rules do. The third piece is no table:
+JuliaSyntax's `update_bidi_state` (#43), the count of bidirectional embeddings and isolates that the lexer
+checks in string chunks and block comments.
 
 **Use it when** you need one of Julia's Unicode properties of a code point (`is_print`, the grapheme
 properties), or Julia's grapheme cluster breaks (`grapheme::is_break`), as `graphemes`, `length` of
 them, `titlecase` and JuliaSyntax's `lex_identifier` use them. The lexer's identifiers go through
-clusters by it (`lexer::scan::identifier_rest`, #42).
+clusters by it (`lexer::scan::identifier_rest`, #42). Or when you need to know whether a text's
+bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
 **Not for** the lexer's own classes (identifier and operator characters, widths), which are still
 `lexer`'s `unicode` module, nor for decoding UTF-8, which is [`utf8`](../utf8).
 
@@ -30,6 +33,9 @@ clusters by it (`lexer::scan::identifier_rest`, #42).
 | `grapheme::step(state, l, t)` | The same on two properties bytes: utf8proc's `grapheme_break_stateful` body. |
 | `grapheme::simple(l, t)`, `next_bc(sb, tb)` | utf8proc's `grapheme_break_simple`, and the boundclass the state keeps (`specs.Grapheme.simple`, `next_bc`). |
 | `specs.Grapheme` | The machine (`step_break`, `step_state`, `run` along a text), and UAX #29's rules (`rules`, `rule`, `along`), each looking back over the text before. |
+| `bidi::Nesting`, `bidi::start()` | Julia's bidi state: the counts of embeddings and isolates open, each a 64-bit word that wraps as Julia's `Int` (`specs.Bidi.start` is `(0, 0)`). |
+| `bidi::step(n, p)` | JuliaSyntax's `update_bidi_state(n, p)` (`specs.Bidi.step`): a line feed starts over; LRE, RLE, LRO, RLO (U+202A, B, D, E) count an embedding up and PDF (U+202C) down; LRI, RLI, FSI (U+2066 to U+2068) count an isolate up and PDI (U+2069) down. |
+| `bidi::balanced(n)` | Whether both counts are 0, Julia's `state == init_bidi_state` (`specs.Bidi.balanced`). `specs.Bidi.along` is the state after a list of code points. |
 | `specs.Lemmas.Grapheme` | `breaks-are-rules`: on every text of code points, `run` from state 0 over the table's properties is `along`: the machine breaks exactly where the rules do. `run-is-along` is the same for any text whose properties `fit`. |
 
 ## How it is checked
@@ -45,11 +51,20 @@ clusters by it (`lexer::scan::identifier_rest`, #42).
   reach (24 and 0), on one code point of each of the table's 19 values: the break and the state left;
   `grapheme_texts` runs it along 1,000 texts of 2 to 12 code points against Julia's breaks and final
   state. The samples are Julia's answers, written by the generator (`src/grapheme_samples.rt`).
+- **Tests, bidi** (#43): `bidi_known_values` checks each of the nine characters, a PDF before an LRE
+  (balanced: the order isn't checked), a lone PDF and PDI (-1, as the word 2^64 - 1), the two counts
+  apart, a line feed (starts over) and a CR (doesn't), and the code points beside the nine; `bidi_texts`
+  runs `step` along 500 texts of 1 to 16 code points against Julia's `update_bidi_state`: both counts
+  and `balanced` at the end. The samples are Julia's answers, written by the generator
+  (`src/bidi_samples.rt`).
 - **Proofs:** `bazel build //crates/util/unicode` proves `lookup` against `run_value` for any sorted table
   (`proofs/Search.antt`'s `run_value-at`, with the loop's invariant in `proofs/Invariants.antt`), and
   each table's sortedness by computation where its lookup calls `lookup`. Each table's answer is
   generated with it (`proofs/Tables.antt`). The root is `#![total]` and `#![never_panics]`, and its
   limit (`specs/Allows.antt`, #950) is `no_more`: no allocation, system call, IO or thread.
+- **Proofs, bidi:** `start`, `step` and `balanced` are proved against `specs.Bidi`, a transcription of
+  `update_bidi_state` with Julia's `Int` as a 64-bit word (`wrapping_add` and `wrapping_sub` are
+  `up` and `down`).
 - **Proofs, graphemes:** `step`, `simple`, `next_bc` and `is_break` are proved against the machine in
   `specs.Grapheme`, a transcription of utf8proc 2.12.0's `utf8proc_grapheme_break_stateful`. The lemma
   `breaks-are-rules` (`lemmas/Grapheme.antt`) proves that machine, run along any text of code points,
@@ -69,7 +84,7 @@ clusters by it (`lexer::scan::identifier_rest`, #42).
   every code point.
 - **Up to date:** presubmit's generated-files check (`tools/typescript/src/generated.ts`) reruns the generator
   under the reference Julia and compares `src/print.rt`, `specs/Print.antt`, `src/grapheme_table.rt`,
-  `specs/GraphemeTable.antt`, `src/grapheme_samples.rt` and `proofs/Tables.antt`,
+  `specs/GraphemeTable.antt`, `src/grapheme_samples.rt`, `src/bidi_samples.rt` and `proofs/Tables.antt`,
   headers included, so a table from another utf8proc or Unicode version fails it. Without the reference
   Julia the check is skipped.
 
