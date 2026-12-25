@@ -21,7 +21,7 @@ ghost { from Rattle.facts.specs.Lemmas.State use done, stop };
 ghost { use Rattle.base.specs.Float64 as f64s };
 
 /// How many operations have a function value (`b.OPS`): the intrinsics after them (from 100) have none.
-pub const OPS: u64 = 54;
+pub const OPS: u64 = 56;
 
 /// Operation `k`'s name as Julia prints its function (`b.canon`, #667).
 pub fn canon(k: u64) -> &'static [u8]
@@ -188,6 +188,12 @@ pub fn canon(k: u64) -> &'static [u8]
     }
     if k == 54 {
         return b"nextind";
+    }
+    if k == 55 {
+        return b"isequal";
+    }
+    if k == 56 {
+        return b"isless";
     }
     b""
 }
@@ -490,6 +496,12 @@ pub fn op_of(n: &[u8]) -> u64
     }
     if same(n, b"nextind") {
         return 54;
+    }
+    if same(n, b"isequal") {
+        return 55;
+    }
+    if same(n, b"isless") {
+        return 56;
     }
     if same(n, b"add_float") {
         return 100;
@@ -1006,12 +1018,41 @@ fn text_refusing(name: &[u8], vs: &[Value]) -> bool
     !(reads | concat_call(o, vs) | text_shape(o, vs)) & texts_in(vs)
 }
 
-/// Whether a call reads a string by its bytes (`b.text_shape`, #744): `length`, `ncodeunits`, `iterate`,
-/// `lastindex` and `firstindex` of a `String`, `getindex`, `iterate`, `thisind` and `nextind` of one and an
-/// `Int64`, `length` and `ncodeunits` of a `Char`.
+/// Two strings or two characters are ordered (`b.ordering`, #744): `<`, `<=`, `>`, `>=` and `isless`.
+fn ordering(o: u64) -> bool
+    ensures { result ≡ b.ordering o }
+{
+    ((17 <= o) & (o <= 20)) | (o == 56)
+}
+
+/// A call of two arguments that reads strings or characters (`b.text_pair`).
+fn text_pair(o: u64, x: &Value, y: &Value) -> bool
+    ensures { result ≡ b.text_pair o x.now y.now }
+{
+    match x {
+        Value::Str(_) => match y {
+            Value::Int(_) => (o == 33) | (o == 39) | (o == 53) | (o == 54) | (o == 55),
+            Value::Str(_) => ordering(o) | (o == 55),
+            _ => (o == 55) & (is_text(x) | is_text(y)),
+        },
+        Value::Char(_) => match y {
+            Value::Char(_) => ordering(o) | (o == 55),
+            _ => (o == 55) & (is_text(x) | is_text(y)),
+        },
+        _ => (o == 55) & (is_text(x) | is_text(y)),
+    }
+}
+
+/// Whether a call reads strings or characters as `text_call` does (`b.text_shape`, #744): `length`,
+/// `ncodeunits`, `iterate`, `lastindex` and `firstindex` of a `String`; `getindex`, `iterate`, `thisind` and
+/// `nextind` of one and an `Int64`; `length` and `ncodeunits` of a `Char`; the order of two strings or two
+/// characters; `isequal` of one and anything.
 fn text_shape(o: u64, vs: &[Value]) -> bool
     ensures { result ≡ b.text_shape o vs.now }
 {
+    if !((o == 32) | (o == 33) | (o == 39) | (o == 40) | (o == 41) | ordering(o) | ((52 <= o) & (o <= 56))) {
+        return false;
+    }
     if vs.len() == 1 {
         return match &vs[0] {
             Value::Str(_) => (o == 32) | (o == 39) | (o == 40) | (o == 41) | (o == 52),
@@ -1020,15 +1061,85 @@ fn text_shape(o: u64, vs: &[Value]) -> bool
         };
     }
     if vs.len() == 2 {
-        return match &vs[0] {
-            Value::Str(_) => match &vs[1] {
-                Value::Int(_) => (o == 33) | (o == 39) | (o == 53) | (o == 54),
-                _ => false,
-            },
-            _ => false,
-        };
+        return text_pair(o, &vs[0], &vs[1]);
     }
     false
+}
+
+/// Byte strings in order, as Julia's `cmp` (`b.bytes_less`): by the first byte that differs, else the
+/// shorter first.
+fn bytes_less(a: &[u8], c: &[u8]) -> bool
+    ensures { result ≡ b.bytes_less a.now c.now }
+{
+    let mut i = 0;
+    while (i < a.len()) & (i < c.len()) {
+        if a[i] < c[i] {
+            return true;
+        }
+        if c[i] < a[i] {
+            return false;
+        }
+        i += 1;
+    }
+    (i == a.len()) & (i < c.len())
+}
+
+/// Operation `o`'s answer from `a < b` and `b < a` (`b.ordered_by`).
+fn ordered_by(o: u64, l: bool, g: bool) -> bool
+    ensures { result ≡ b.ordered_by o l g }
+{
+    if (o == 17) | (o == 56) {
+        return l;
+    }
+    if o == 18 {
+        return !g;
+    }
+    if o == 19 {
+        return g;
+    }
+    !l
+}
+
+/// A call of two arguments that reads strings or characters (`b.text_call2`): `isequal` of one is `===`.
+fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
+    ensures { result ≡ b.text_call2 o x.now y.now }
+{
+    match x {
+        Value::Str(bs) => match y {
+            Value::Int(k) => {
+                if o == 55 {
+                    return Outcome::Ok(Value::Bool(identical(x, y)));
+                }
+                if o == 33 {
+                    return str_index(bs, *k);
+                }
+                if o == 39 {
+                    return str_iterate(bs, *k);
+                }
+                if o == 53 {
+                    return str_thisind(bs, *k);
+                }
+                str_nextind(bs, *k)
+            }
+            Value::Str(cs) => {
+                if o == 55 {
+                    return Outcome::Ok(Value::Bool(identical(x, y)));
+                }
+                Outcome::Ok(Value::Bool(ordered_by(o, bytes_less(bs, cs), bytes_less(cs, bs))))
+            }
+            _ => Outcome::Ok(Value::Bool(identical(x, y))),
+        },
+        Value::Char(c) => match y {
+            Value::Char(d) => {
+                if o == 55 {
+                    return Outcome::Ok(Value::Bool(identical(x, y)));
+                }
+                Outcome::Ok(Value::Bool(ordered_by(o, *c < *d, *d < *c)))
+            }
+            _ => Outcome::Ok(Value::Bool(identical(x, y))),
+        },
+        _ => Outcome::Ok(Value::Bool(identical(x, y))),
+    }
 }
 
 /// Index `k` of a string, out of bounds (`b.str_bounds`).
@@ -1127,24 +1238,7 @@ fn text_call(o: u64, vs: &[Value]) -> Outcome
         };
     }
     if vs.len() == 2 {
-        return match &vs[0] {
-            Value::Str(bs) => match &vs[1] {
-                Value::Int(k) => {
-                    if o == 33 {
-                        return str_index(bs, *k);
-                    }
-                    if o == 39 {
-                        return str_iterate(bs, *k);
-                    }
-                    if o == 53 {
-                        return str_thisind(bs, *k);
-                    }
-                    str_nextind(bs, *k)
-                }
-                _ => Outcome::Thrown(Exception::Unsupported),
-            },
-            _ => Outcome::Thrown(Exception::Unsupported),
-        };
+        return text_call2(o, &vs[0], &vs[1]);
     }
     Outcome::Thrown(Exception::Unsupported)
 }
@@ -2194,7 +2288,7 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if text_shape(o, vs) {
         return text_call(o, vs);
     }
-    if (52 <= o) & (o <= 54) {
+    if (52 <= o) & (o <= 56) {
         return Outcome::Thrown(Exception::Unsupported);
     }
     if o == 31 {
