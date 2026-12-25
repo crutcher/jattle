@@ -1,7 +1,7 @@
 -- C functions that touch the outside. Each asks one question of the world, in plain data, and its statement runs again with the answer.
-from Prim.Native.Nat use ℕ, suc, zero
+from Prim.Native.Nat use ℕ
 from Prim.Native.String use String
-from native.Bool use eqb
+from native.Bool use eqb, leb
 from std.Bool use Bool, cond
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -9,13 +9,14 @@ from text.TextBytes use bytes
 use julia.Names as N
 from julia.Names use Foreign
 from julia.State use
-    Datum, Place, Request, Text, Ty, Val, bits, clock, entropy, entry, event, inside, letters, nowhere, number, ptr, read, system, write
+    Datum, Place, Request, Text, Ty, Val, bits, clock, entropy, entry, event, letters, nowhere, number, ptr, read, system, write
 use julia.State as S
-from julia.Lists use from, len, same
+from julia.Lists use len, same
 from julia.Verbs use Do, give, ◌>>=◌
 from julia.Bytes use byte_list, of_byte_list
-from julia.Memory use peek, poke, read_text
-from julia.Rows use nonsense, not_yet
+from julia.Memory use peek, poke
+from julia.Rows use Judge, nonsense, not_yet, unit
+from julia.Runtime use runtime, text_at
 
 -- What such a row has at the end: a value, or a question.
 pub data Asked : Type 0 where
@@ -31,17 +32,6 @@ abbrev pub answer_number : Ty → Datum → Do Asked
 answer_number t (number n) = give (says (bits t n))
 answer_number t (S.bytes bs) = nonsense "the world answered with a text where a number was asked for"
 
--- up to its zero byte
-abbrev pub c_string : Text → Text
-c_string [] = []
-c_string (zero ∷ bs) = []
-c_string (suc b ∷ bs) = suc b ∷ c_string bs
-
-abbrev pub text_at : Place → ℕ → Do Text
-text_at (letters x) o = give (c_string (from o x))
-text_at (inside r) o = do bs ← read_text r; give (c_string (from o bs))
-text_at p o = not_yet "a C string that is no object's"
-
 -- The streams that C itself opens: input, output, errors. Any other `ios_t` is memory whose first 8 bytes hold the world's number for it.
 abbrev pub is : Text → String → Bool
 is x s = same x (bytes s)
@@ -50,29 +40,39 @@ abbrev pub stream : Place → ℕ → Do ℕ
 stream (entry (N.other x)) o = cond (is x "ios_stdin") (give 0) (cond (is x "ios_stdout") (give 1) (cond (is x "ios_stderr") (give 2) (not_yet "this stream")))
 stream p o = peek p o 8
 
-abbrev pub outside : Foreign → Option Datum → Ty → List Val → Do Asked
-outside N.jl_hrtime d t [] = asking d clock (answer_number t)
-outside N.jl_clock_now d t [] = asking d (system (bytes "time") []) (answer_number t)
-outside N.jl_rand d t [] = asking d (entropy 8) (λ a. elim a [ number n ↦ give (says (bits t n)) | S.bytes bs ↦ give (says (bits t (of_byte_list bs))) ])
-outside N.ios_write d t (ptr a p o ∷ ptr b q i ∷ (bits u n ∷ [])) = do
+abbrev pub outside : Foreign → Judge → ℕ → Option Datum → Ty → List Val → Do Asked
+outside N.jl_hrtime J w d t [] = asking d clock (answer_number t)
+outside N.jl_clock_now J w d t [] = asking d (system (bytes "time") []) (answer_number t)
+outside N.jl_rand J w d t [] = asking d (entropy 8) (λ a. elim a [ number n ↦ give (says (bits t n)) | S.bytes bs ↦ give (says (bits t (of_byte_list bs))) ])
+outside N.ios_write J w d t (ptr a p o ∷ ptr b q i ∷ (bits u n ∷ [])) = do
   fd ← stream p o
   x ← cond (eqb n 0) (give 0) (peek q i n)
   asking d (write fd (byte_list n x)) (answer_number t)
-outside N.ios_putc d t (bits u c ∷ ptr a p o ∷ []) = do
+outside N.ios_putc J w d t (bits u c ∷ ptr a p o ∷ []) = do
   fd ← stream p o
   asking d (write fd (c ∷ [])) (λ _. give (says (bits t c)))
-outside N.getenv d t (ptr a p o ∷ []) = do
+outside N.getenv J w d t (ptr a p o ∷ []) = do
   x ← text_at p o
   asking d (system (bytes "getenv") (S.bytes x ∷ [])) (λ a. give (says (elim a [ number n ↦ ptr t nowhere 0 | S.bytes bs ↦ ptr t (letters bs) 0 ])))
-outside N.getuid d t [] = asking d (system (bytes "getuid") []) (answer_number t)
-outside N.jl_fs_close d t (bits u n ∷ []) = asking d (system (bytes "close") (number n ∷ [])) (answer_number t)
-outside N.jl_fs_unlink d t (ptr a p o ∷ []) = do
+outside N.getuid J w d t [] = asking d (system (bytes "getuid") []) (answer_number t)
+outside N.jl_gc_live_bytes J w d t [] = asking d (system (bytes "gc_live_bytes") []) (answer_number t)
+outside N.jl_gc_get_total_bytes J w d t vs = asking d (system (bytes "gc_total_bytes") []) (answer_number t)
+outside N.jl_errno J w d t [] = asking d (system (bytes "errno") []) (answer_number t)
+outside N.jl_set_errno J w d t (bits u n ∷ []) = asking d (system (bytes "set_errno") (number n ∷ [])) (λ _. give (says unit))
+outside N.ios_isopen J w d t (ptr a p o ∷ []) = do
+  fd ← stream p o
+  cond (leb fd 2) (give (says (bits t 1))) (asking d (system (bytes "isopen") (number fd ∷ [])) (answer_number t))
+outside N.ios_get_writable J w d t (ptr a p o ∷ []) = do
+  fd ← stream p o
+  cond (leb fd 2) (give (says (bits t (cond (eqb fd 0) 0 1)))) (asking d (system (bytes "writable") (number fd ∷ [])) (answer_number t))
+outside N.jl_fs_close J w d t (bits u n ∷ []) = asking d (system (bytes "close") (number n ∷ [])) (answer_number t)
+outside N.jl_fs_unlink J w d t (ptr a p o ∷ []) = do
   x ← text_at p o
   asking d (system (bytes "unlink") (S.bytes x ∷ [])) (answer_number t)
-outside N.jl_fs_read d t (bits u fd ∷ ptr a p o ∷ (bits v n ∷ [])) = asking d (read fd n) (λ a. elim a [
+outside N.jl_fs_read J w d t (bits u fd ∷ ptr a p o ∷ (bits v n ∷ [])) = asking d (read fd n) (λ a. elim a [
     number e ↦ give (says (bits t e))
   | S.bytes [] ↦ give (says (bits t 0))
   | S.bytes (b ∷ bs) ↦ do y ← poke p o (len (b ∷ bs)) (of_byte_list (b ∷ bs)); give (says (bits t (len (b ∷ bs))))
   ])
-outside (N.other x) d t [] = cond (is x "verne_event") (asking d event (answer_number t)) (not_yet "this C function")
-outside f d t vs = not_yet "this C function"
+outside (N.other x) J w d t [] = cond (is x "verne_event") (asking d event (answer_number t)) (not_yet "this C function")
+outside f J w d t vs = do v ← runtime f J w t vs; give (says v)

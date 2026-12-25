@@ -1,0 +1,153 @@
+-- C functions that ask nothing of the outside: on strings and memory, on types, and on modules.
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+use julia.Names as N
+from julia.Names use Foreign
+from julia.State use
+    Cell, Defs, Place, Ref, Text, Ty, Val, bits, constant, def, empty, every, gap, inside, letters, more, named, nowhere, ptr, ref, struct,
+    sym, typ, var
+from julia.Lists use all_of, each, from, len, nth, upto
+from julia.Maps use same_ref
+from julia.Verbs use Do, definitions, give, head, new, ◌>>=◌
+from julia.Types use alike, any_free, field_types, same_ty, upper, var_ref
+from julia.Layout use element, fields_placed, stride
+from julia.Bytes use byte_list
+from julia.Fields use new_row
+from julia.Memory use peek, poke, read_cells, read_text, write_cells
+from julia.Globals use it_is, meaning, module_name
+from julia.Hash use object_id
+from julia.Rows use Judge, complain, letter_cells, new_text, nonsense, not_yet, settle, svec, unit
+
+-- ---- Texts behind a pointer
+
+-- up to its zero byte
+abbrev pub c_string : Text → Text
+c_string [] = []
+c_string (zero ∷ bs) = []
+c_string (suc b ∷ bs) = suc b ∷ c_string bs
+
+abbrev pub text_at : Place → ℕ → Do Text
+text_at (letters x) o = give (c_string (from o x))
+text_at (inside r) o = do bs ← read_text r; give (c_string (from o bs))
+text_at p o = not_yet "a C string that is no object's"
+
+-- `n` bytes
+abbrev pub bytes_at : Place → ℕ → ℕ → Do Text
+bytes_at p o zero = give []
+bytes_at p o n = do x ← peek p o n; give (byte_list n x)
+
+-- the place of the first byte `c`, from 0
+abbrev pub first_byte : ℕ → List ℕ → ℕ → Option ℕ
+first_byte c [] i = none
+first_byte c (b ∷ bs) i = cond (eqb b c) (some i) (first_byte c bs (suc i))
+
+-- -1, 0 or 1, as a C int
+abbrev pub compared : List ℕ → List ℕ → ℕ
+compared [] [] = 0
+compared [] (b ∷ bs) = 2 ^ 32 - 1
+compared (a ∷ as_) [] = 1
+compared (a ∷ as_) (b ∷ bs) = cond (eqb a b) (compared as_ bs) (cond (ltb a b) (2 ^ 32 - 1) 1)
+
+-- ---- Strings and Memory. A `Memory{UInt8}` that was made over a String is that String's object, seen at another type
+
+-- `Memory{UInt8}`. Module 0 is Core
+abbrev pub BYTES : Ty
+BYTES = named K.GenericMemory′ (more (sym (bytes "not_atomic")) (more (typ K.UInt8) (more (bits (named K.AddrSpace′ (more (def K.Module 0) empty)) 0) empty)))
+
+-- rc1 cuts the String itself short if fewer bytes are wanted. Nothing else can reach it then, so here it's a new one.
+abbrev pub string_of_memory : Ref → ℕ → Do Val
+string_of_memory r n = do
+  bs ← read_text r
+  D ← definitions
+  h ← head r
+  cond (elim h [ some o ↦ alike K.String o.type && eqb (len bs) n | none ↦ false ]) (give (ref K.String r)) (new_text (upto n bs))
+
+-- where a pointer into a Memory stands, in elements
+abbrev pub element_at : Defs → Ty → ℕ → ℕ
+element_at D t o = elim (element D t) [ some e ↦ elim (stride e.1) [ zero ↦ o | suc k ↦ o / suc k ] | none ↦ 0 ]
+
+abbrev pub copied : Ty → Ref → ℕ → Ref → ℕ → ℕ → Do Val
+copied t r o s i n = do
+  D ← definitions
+  cs ← read_cells s (element_at D t i) n
+  write_cells r (element_at D t o) cs
+
+-- `n` references from a `Ptr{Any}`
+abbrev pub all_there : List Cell → Do (List Val)
+all_there [] = give []
+all_there (some v ∷ cs) = do vs ← all_there cs; give (v ∷ vs)
+all_there (none ∷ cs) = nonsense "a value that isn't there"
+
+-- ---- Types
+
+abbrev pub both_ways : Judge → Ty → Ty → Do Bool
+both_ways J a b = do
+  D ← definitions
+  one ← settle (J.sub D a b)
+  cond one (settle (J.sub D b a)) (give false)
+
+-- `t where v`, as short as it can be said
+abbrev pub quantified : Ty → Ty → Do Val
+quantified (var v) t = cond (same_ty (var v) t) (give (typ (upper v))) (give (typ (cond (any_free (same_ref (var_ref v)) [] t) (every v t) t)))
+quantified v t = nonsense "`where` without a variable"
+
+abbrev pub offset_of : Defs → Ty → ℕ → Do ℕ
+offset_of D t i = elim (fields_placed D t) [
+    some p ↦ elim (nth p.0 (i - 1)) [ some f ↦ give f.0 | none ↦ nonsense "a field that isn't there" ]
+  | none ↦ nonsense "the offset of a field, in a type without a layout"
+  ]
+
+-- ---- The rows. The type is the one that the program expects back
+
+abbrev pub runtime : Foreign → Judge → ℕ → Ty → List Val → Do Val
+runtime N.jl_alloc_string J w t (bits u n ∷ []) = do
+  r ← new K.String (n + 9) (letter_cells (all_of (suc n) 0))
+  give (ref K.String r)
+runtime N.jl_string_to_genericmemory J w t (ref u r ∷ []) = give (ref BYTES r)
+runtime N.jl_genericmemory_to_string J w t (ref u r ∷ bits v n ∷ []) = string_of_memory r n
+runtime N.jl_pchar_to_string J w t (ptr u p o ∷ bits v n ∷ []) = do x ← bytes_at p o n; new_text x
+runtime N.jl_cstr_to_string J w t (ptr u p o ∷ []) = do x ← text_at p o; new_text x
+runtime N.jl_symbol_n J w t (ptr u p o ∷ bits v n ∷ []) = do x ← bytes_at p o n; give (sym x)
+runtime N.strlen J w t (ptr u p o ∷ []) = do x ← text_at p o; give (bits t (len x))
+runtime N.strcmp J w t (ptr u p o ∷ ptr v q i ∷ []) = do x ← text_at p o; y ← text_at q i; give (bits t (compared x y))
+runtime N.memset J w t (ptr u p o ∷ bits v c ∷ (bits z n ∷ [])) =
+  cond (eqb n 0) (give (ptr t p o)) (do x ← poke p o n (c % 256 * ((256 ^ n - 1) / 255)); give (ptr t p o))
+runtime N.memcmp J w t (ptr u p o ∷ ptr v q i ∷ (bits z n ∷ [])) = do x ← bytes_at p o n; y ← bytes_at q i n; give (bits t (compared x y))
+runtime N.memchr J w t (ptr u p o ∷ bits v c ∷ (bits z n ∷ [])) = do
+  x ← bytes_at p o n
+  give (elim (first_byte (c % 256) x 0) [ some i ↦ ptr t p (o + i) | none ↦ ptr t nowhere 0 ])
+runtime N.jl_genericmemory_copyto J w t (ref a r ∷ ptr b p o ∷ (ref c s ∷ (ptr d q i ∷ (bits v n ∷ [])))) =
+  cond (same_ty a c) (copied a r o s i n) (complain K.ArgumentError (bytes "jl_genericmemory_copyto requires source and dest to have same type"))
+runtime N.jl_new_structv J w t (T ∷ ptr u (inside r) o ∷ (bits v n ∷ [])) = do
+  cs ← read_cells r (o / 8) n
+  vs ← all_there cs
+  new_row J T vs
+runtime N.jl_types_equal J w t (typ a ∷ typ b ∷ []) = do yes_ ← both_ways J a b; give (bits t (cond yes_ 1 0))
+runtime N.jl_type_unionall J w t (typ v ∷ typ a ∷ []) = quantified v a
+runtime N.jl_has_typevar J w t (typ a ∷ typ (var v) ∷ []) = give (bits t (cond (any_free (same_ref (var_ref v)) [] a) 1 0))
+runtime N.jl_get_fieldtypes J w t (typ a ∷ []) = do D ← definitions; give (svec (each typ (field_types D a)))
+runtime N.jl_get_field_offset J w t (typ a ∷ bits u i ∷ []) = do D ← definitions; o ← offset_of D a i; give (bits t o)
+runtime N.jl_object_id J w t (v ∷ []) = do h ← object_id v; give (bits t h)
+runtime N.jl_module_name J w t (def u m ∷ []) = do D ← definitions; give (sym (module_name D m))
+runtime N.jl_module_parent J w t (def u m ∷ []) = do D ← definitions; elim (nth D.modules m) [ some p ↦ give (def K.Module p.1) | none ↦ nonsense "no such module" ]
+runtime N.jl_module_globalref J w t (def u m ∷ sym x ∷ []) = give (struct K.GlobalRef (more (def u m) (more (sym x) (gap empty))))
+runtime N.jl_is_const J w t (def u m ∷ sym x ∷ []) = do
+  f ← meaning w m x
+  give (bits t (elim f [ it_is a ↦ elim a [ constant c ↦ 1 | _ ↦ 0 ] | _ ↦ 0 ]))
+-- finalizers and collections: a program can ask for them, but in the definition nothing has to happen
+runtime N.jl_gc_enable_finalizers_internal J w t [] = give unit
+runtime N.jl_gc_disable_finalizers_internal J w t [] = give unit
+runtime N.jl_gc_run_pending_finalizers J w t vs = give unit
+runtime N.jl_gc_collect J w t vs = give unit
+runtime N.jl_gc_enable J w t (bits u n ∷ []) = give (bits t 1)
+runtime N.jl_gc_enable J w t (ptr u p o ∷ bits v n ∷ []) = give (bits t 1)
+runtime N.jl_get_ptls_states J w t [] = give (ptr t nowhere 0)
+runtime N.jl_wakeup_thread J w t vs = give unit
+runtime N.jl_set_task_threadpoolid J w t vs = give (bits t 1)
+runtime N.jl_get_task_threadpoolid J w t vs = give (bits t 0)
+runtime f J w t vs = not_yet "this C function"

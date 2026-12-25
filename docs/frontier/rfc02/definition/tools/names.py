@@ -54,3 +54,7 @@ print("abbrev pub foreigns : List (List ℕ × Foreign)")
 print("foreigns = [")
 print(",\n".join(f'  (bytes "{n}", {n})' for n in foreign))
 print("]")
+print("\nabbrev pub name_of : Foreign → List ℕ")
+for n in foreign:
+    print(f'name_of {n} = bytes "{n}"')
+print("name_of (other x) = x")

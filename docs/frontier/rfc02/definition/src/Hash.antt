@@ -1,0 +1,77 @@
+-- `objectid`. A symbol and a String have rc1's own numbers, so a `Dict{Symbol}` lists its keys in rc1's order. Everything else has a number
+-- made from how it's written (Written.antt): what is `===` is written the same. rc1's numbers depend there on when Julia itself was built.
+from Prim.Native.Nat use ℕ, bit_xor, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from std.List use List, [], ◌∷◌
+use julia.Known as K
+from julia.State use Text, Val, ref, sym
+from julia.Lists use from, len, upto
+from julia.Bytes use of_byte_list
+from julia.Memory use read_text, strings_in, texts
+from julia.Types use alike
+from julia.Verbs use Do, give, ◌>>=◌
+from julia.Written use written_val
+from std.Bool use cond
+
+-- numbers of 64 bits, which wrap around
+abbrev pub cut64 : ℕ → ℕ
+cut64 n = n % 2 ^ 64
+
+abbrev pub up : ℕ → ℕ → ℕ
+up n k = cut64 (n * 2 ^ k)
+abbrev pub down : ℕ → ℕ → ℕ
+down n k = n / 2 ^ k
+abbrev pub turned : ℕ → ℕ → ℕ
+turned n k = up n k + down n (64 - k)
+
+-- rc1's `int64hash`
+abbrev pub scrambled : ℕ → ℕ
+scrambled n =
+  let a = cut64 (2 ^ 64 - 1 - n + up n 21) in
+  let b = bit_xor a (down a 24) in
+  let c = cut64 (b * 265) in
+  let d = bit_xor c (down c 14) in
+  let e = cut64 (d * 21) in
+  let f = bit_xor e (down e 28) in cut64 (f + up f 31)
+
+-- ---- MurmurHash3, of 128 bits, of which rc1 takes the second half
+
+abbrev pub first_half : ℕ → ℕ
+first_half k = cut64 (turned (cut64 (k * 9782798678568883157)) 31 * 5545529020109919103)
+abbrev pub second_half : ℕ → ℕ
+second_half k = cut64 (turned (cut64 (k * 5545529020109919103)) 33 * 9782798678568883157)
+
+abbrev pub settled_down : ℕ → ℕ
+settled_down k =
+  let a = cut64 (bit_xor k (down k 33) * 18397679294719823053) in
+  let b = cut64 (bit_xor a (down a 33) * 14181476777654086739) in bit_xor b (down b 33)
+
+-- `n` blocks of 16 bytes, then what is left of them
+abbrev pub blocks : ℕ → Text → ℕ → ℕ → Text × ℕ × ℕ
+blocks zero x h k = (x, h, k)
+blocks (suc n) x h k =
+  let h' = cut64 (cut64 (turned (bit_xor h (first_half (of_byte_list (upto 8 x)))) 27 + k) * 5 + 1390208809) in
+  let k' = cut64 (cut64 (turned (bit_xor k (second_half (of_byte_list (upto 8 (from 8 x))))) 31 + h') * 5 + 944331445) in
+  blocks n (from 16 x) h' k'
+
+abbrev pub murmur : ℕ → Text → ℕ
+murmur seed x =
+  let (rest, h, k) = blocks (len x / 16) x seed seed in
+  let h1 = bit_xor (bit_xor h (first_half (of_byte_list (upto 8 rest)))) (len x) in
+  let k1 = bit_xor (bit_xor k (second_half (of_byte_list (from 8 rest)))) (len x) in
+  let h2 = cut64 (h1 + k1) in
+  let k2 = cut64 (k1 + h2) in
+  let h3 = cut64 (settled_down h2 + settled_down k2) in cut64 (settled_down k2 + h3)
+
+-- ---- Identities
+
+abbrev pub symbol_id : Text → ℕ
+symbol_id x = scrambled (cut64 (2 ^ 64 - bit_xor (murmur 3405678721 x) 12297829382473034410))
+
+abbrev pub folded : List ℕ → ℕ → ℕ
+folded [] h = h
+folded (n ∷ ns) h = folded ns (scrambled (bit_xor h (cut64 (n + n / 2 ^ 64))))
+
+abbrev pub object_id : Val → Do ℕ
+object_id (sym x) = give (symbol_id x)
+object_id (ref t r) = cond (alike K.String t) (do x ← read_text r; give (murmur 3989026423 x)) (give (folded (written_val [] [] (ref t r)) 0))
+object_id v = do m ← texts (strings_in v []); give (folded (written_val m [] v) 0)
