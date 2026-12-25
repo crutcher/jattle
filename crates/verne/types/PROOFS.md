@@ -81,7 +81,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.order-value_rank` | `order::value_rank` is `Order.value_rank` | proved: `value_rank` | |
 | `types.order-value_cmp` | `order::value_cmp` is `Order.value_cmp` | proved: `value_cmp` | |
 | `types.typename_module` | `typename_module` is `specs.typename_module`, a builtin type name's module from the generated tables | proved: `typename_module` | |
-| `types.union_of` | `normal::union_of` is `specs/Normal.antt`'s `union_of` | proved: `union_of` | `types.is_subtype`, `types.union_cmp` |
+| `types.union_of` | `normal::union_of` is `specs/Normal.antt`'s `union_of` | proved: `union_of` | `types.is_subtype`, `types.union_cmp`, `types.normal-isort` |
 | `types.union_of-julia` | `union_of` gives Julia 1.14's normal forms (subsumption, order, `Vararg` merging) | checked: `normalizes_as_julia` | `types.union_of` |
 | `types.tuple_of` | `normal::tuple_of` is `specs/Normal.antt`'s `tuple_of` | proved: `tuple_of` | |
 | `types.tuple_of-julia` | `tuple_of` refuses a `Union{}` element and drops a `Vararg{Union{}}`, as Julia 1.14 | checked: `tuples_as_julia` | `types.tuple_of` |
@@ -151,7 +151,8 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.gunion-drop_g` | `gunion::drop_g` is `GUnion.drop_g`, the drop pass of Julia's `jl_type_union` by `simple_subtype`, giving up where a `<:` with a binder on the left is needed | proved: `drop_g` | `types.gstore-no_free`, `types.gshow-closed_any`, `types.gshow-closed_bottom` |
 | `types.gunion-julia` | `flatten_g` and `drop_g` give Julia 1.14's members and drops (`Base.uniontypes`), or give up | checked: `flattens_as_julia`, `drops_as_julia` | `types.gunion-flatten_g`, `types.gunion-drop_g` |
 | `types.gunion-member_cmp` | `gunion::member_cmp` is `GUnion.member_cmp`: Julia's `union_sort_cmp` over open members, `Order.union_cmp` when both are closed | proved: `member_cmp` | `types.union_cmp`, `types.order-dt_param`, `types.order-value_cmp` |
-| `types.gunion-sort_g` | `gunion::sort_g` is `GUnion.sort_g`, `Normal.isort` by `member_cmp` | proved: `sort_g` | `types.gunion-member_cmp` |
+| `types.normal-isort` | `normal::isort` is `Normal.isort` by any `UnionOrder`'s `order`: one stable insertion sort for both stores' unions (#1759) | proved: `isort` | |
+| `types.gunion-sort_g` | `gunion::sort_g` is `GUnion.sort_g`, `Normal.isort` by `member_cmp` | proved: `sort_g` | `types.normal-isort`, `types.gunion-member_cmp` |
 | `types.gunion-order-julia` | `member_cmp` and `sort_g` order open members as Julia 1.14's `Base.uniontypes` does | checked: `orders_as_julia` | `types.gunion-sort_g` |
 | `types.normal-all_eq` | `normal::all_eq` is `Normal.all_eq`: every handle is the one given | proved: `all_eq` | |
 | `types.normal-rep` | `normal::rep` is `replicate` | proved: `rep` | |
