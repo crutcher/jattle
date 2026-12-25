@@ -1,4 +1,4 @@
-// Tests of tools/typescript/src/crate_size.ts and lib/crate_size.ts: tools/python/crate_size_test.py's cases,
+// Tests of tools/typescript/src/crate_size.ts and lib/crate_size.ts: the Python tool's test cases,
 // ported (#829), and the order and rows the Python tool printed.
 import { expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";

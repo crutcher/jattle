@@ -9,7 +9,7 @@ import re
 import unittest
 
 import crate_dirs
-from crate_size import ROOT
+from toolkit import ROOT
 
 
 class TopLevelTest(unittest.TestCase):
@@ -23,6 +23,14 @@ class TopLevelTest(unittest.TestCase):
     def test_two_crates_of_one_name_are_refused(self):
         with self.assertRaises(ValueError):
             crate_dirs.top_level([pathlib.Path("crates/math/nat"), pathlib.Path("crates/util/nat")])
+
+    def test_finds_libraries_and_binaries_by_package(self):
+        found = {str(package): target for package, target in crate_dirs.crates()}
+        self.assertEqual(found.get(crate_dirs.crate_path("nat")), "nat")
+        self.assertEqual(found.get("tests/drivers/bigfloat"), "bigfloat_driver_unproved")
+        # Two crates are named laws; each is found under its own package.
+        self.assertEqual(found.get(crate_dirs.crate_path("nat") + "/laws"), "laws")
+        self.assertEqual(found.get(crate_dirs.crate_path("bigint") + "/laws"), "laws")
 
     def test_every_crate_of_the_repository_is_found(self):
         dirs = crate_dirs.crate_dirs()
