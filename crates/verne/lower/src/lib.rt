@@ -149,8 +149,9 @@ pub enum Core {
     /// `abstract type t <: s end` (#740): the type's name, and its supertype's (none: `Any`).
     TypeDecl(Vec<u8>, Option<Vec<u8>>),
     /// `struct t <: s … end` (#740): where it starts, the type's name, its supertype's, whether it is
-    /// mutable, its fields' names and types.
-    StructDecl(usize, Vec<u8>, Option<Vec<u8>>, bool, Vec<Vec<u8>>, Vec<Option<PType>>),
+    /// mutable, its fields' names and types, and its parameters (#1702): each a name and its upper
+    /// bound's name.
+    StructDecl(usize, Vec<u8>, Option<Vec<u8>>, bool, Vec<Vec<u8>>, Vec<Option<PType>>, Vec<(Vec<u8>, Option<Vec<u8>>)>),
     Bad,
 }
 
@@ -1348,7 +1349,7 @@ pub fn has_def(c: &Core) -> bool
         Core::Lambda(_, _, _) => true,
         Core::FnDecl(_) => true,
         Core::TypeDecl(_, _) => true,
-        Core::StructDecl(_, _, _, _, _, _) => true,
+        Core::StructDecl(_, _, _, _, _, _, _) => true,
         Core::App(p) => has_def(&p.0) | has_def(&p.1),
         Core::Assign(_, _, v) => has_def(v),
         Core::Seq(p) => has_def(&p.0) | has_def(&p.1),
@@ -1933,14 +1934,216 @@ fn struct_fields(body: Expr) -> Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>
     struct_body(h, items)
 }
 
+/// A struct's parameter by its spine (`ds.var_shape`, #1702): `T`, or `T <: B` with `B` a name.
+fn var_shape(h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Option<Vec<u8>>)>
+    ensures { result ≡ ds.var_shape h (reverse rev) }
+{
+    match h {
+        Expr::Sym(x, _) => {
+            if rev.len() == 0 { Some((x, None)) } else { None }
+        }
+        Expr::Head(g, _) => {
+            if !same_head(g, Head::Token(TokenKind::Subtype)) {
+                return None;
+            }
+            let mut rest = rev;
+            if rest.len() != 2 {
+                return None;
+            }
+            match rest.pop() {
+                Some(Expr::Sym(x, _)) => match rest.pop() {
+                    Some(Expr::Sym(u, _)) => Some((x, Some(u))),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A struct's parameter (`ds.var_of`, #1702).
+fn var_of(e: Expr) -> Option<(Vec<u8>, Option<Vec<u8>>)>
+    ensures { result ≡ ds.var_of e }
+{
+    let (h, rev) = spine(e);
+    var_shape(h, rev)
+}
+
+/// A struct's parameters, given the latest first (`ds.vars_of`, #1702).
+fn vars_of(rev: Vec<Expr>) -> Option<Vec<(Vec<u8>, Option<Vec<u8>>)>>
+    ensures { result ≡ ds.vars_of (reverse rev) [] }
+{
+    let mut acc: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    let mut rest = rev;
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(e) => match var_of(e) {
+                Some(v) => acc.push(v),
+                None => return None,
+            },
+            None => {}
+        }
+    }
+    Some(acc)
+}
+
+/// `P{T…}` by its spine, its arguments given the latest first (`ds.curly_sig`, #1702).
+fn curly_sig(h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>
+    ensures { result ≡ ds.curly_sig h (reverse rev) }
+{
+    let mut rest = rev;
+    let Expr::Head(hd, _) = h else { return None };
+    let Some(Expr::Sym(t, _)) = rest.pop() else { return None };
+    if rest.len() == 0 {
+        return None;
+    }
+    if !same_head(hd, Head::Curly) {
+        return None;
+    }
+    match vars_of(rest) {
+        Some(vs) => Some((t, vs)),
+        None => None,
+    }
+}
+
+/// `P{T…}` (`ds.sig_curly`, #1702).
+fn sig_curly(e: Expr) -> Option<(Vec<u8>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>
+    ensures { result ≡ ds.sig_curly e }
+{
+    let (h, rev) = spine(e);
+    curly_sig(h, rev)
+}
+
+/// `P{T…} <: S`'s sides, given the latest first (`ds.sub_sig`, #1702).
+fn sub_sig(rev: Vec<Expr>) -> Option<(Vec<u8>, Option<Vec<u8>>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>
+    ensures { result ≡ ds.sub_sig (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 2 {
+        return None;
+    }
+    let Some(c) = rest.pop() else { return None };
+    match rest.pop() {
+        Some(Expr::Sym(s, _)) => match sig_curly(c) {
+            Some((t, vs)) => Some((t, Some(s), vs)),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// A parametric struct's declared part by its spine (`ds.param_sig`, #1702).
+fn param_sig(h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Option<Vec<u8>>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>
+    ensures { result ≡ ds.param_sig h (reverse rev) }
+{
+    match h {
+        Expr::Head(g, sp) => {
+            if same_head(g, Head::Token(TokenKind::Subtype)) {
+                sub_sig(rev)
+            } else {
+                match curly_sig(Expr::Head(g, sp), rev) {
+                    Some((t, vs)) => Some((t, None, vs)),
+                    None => None,
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A struct's declared part (`ds.struct_sig`, #1702): `type_sig`'s with no parameters, or a parametric
+/// one.
+fn struct_sig(e: Expr) -> Option<(Vec<u8>, Option<Vec<u8>>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>
+    ensures { result ≡ ds.struct_sig e }
+{
+    match type_sig(ast::copy_expr(&e)) {
+        Some((t, s)) => Some((t, s, Vec::new())),
+        None => {
+            let (h, rev) = spine(e);
+            param_sig(h, rev)
+        }
+    }
+}
+
+/// The parameters' names (`ds.var_names`, #1702).
+pub(crate) fn var_names(vs: &[(Vec<u8>, Option<Vec<u8>>)]) -> Vec<Vec<u8>>
+    ensures { result ≡ ds.var_names vs.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for v in vs {
+        out.push(v.0.clone());
+    }
+    out
+}
+
+/// Whether a curly's nodes name none of `xs` (`ds.names_none`, #1702).
+fn names_none(xs: &[Vec<u8>], ns: &[(Vec<u8>, Option<usize>)]) -> bool
+    ensures { result ≡ ds.names_none xs.now ns.now }
+{
+    for n in ns {
+        if mem(&n.0, xs) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether each field's type is one lowering gives with parameters `xs` (`ds.fields_ok`, #1702).
+fn fields_ok(xs: &[Vec<u8>], ts: &[Option<PType>]) -> bool
+    ensures { result ≡ ds.fields_ok xs.now ts.now }
+{
+    for t in ts {
+        if let Some(PType::Curly(ns)) = t {
+            if !names_none(xs, ns) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether each bound names no parameter (`ds.bounds_ok`, #1702).
+fn bounds_ok(xs: &[Vec<u8>], vs: &[(Vec<u8>, Option<Vec<u8>>)]) -> bool
+    ensures { result ≡ ds.bounds_ok xs.now vs.now }
+{
+    for v in vs {
+        if let Some(u) = &v.1 {
+            if mem(u, xs) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The parameters, copied (#1702).
+pub(crate) fn copy_vars(vs: &[(Vec<u8>, Option<Vec<u8>>)]) -> Vec<(Vec<u8>, Option<Vec<u8>>)>
+    ensures { result ≡ vs.now }
+{
+    let mut out: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    for v in vs {
+        out.push((v.0.clone(), match &v.1 {
+            Some(u) => Some(u.clone()),
+            None => None,
+        }));
+    }
+    out
+}
+
 /// A struct from its parts (`ds.struct_parts`, #740).
-fn struct_parts(at: usize, m: bool, p: Option<(Vec<u8>, Option<Vec<u8>>)>, f: Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>) -> Core
+fn struct_parts(at: usize, m: bool, p: Option<(Vec<u8>, Option<Vec<u8>>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>, f: Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>) -> Core
     ensures { result ≡ ds.struct_parts at m p f }
 {
     match p {
-        Some((t, s)) => match f {
+        Some((t, s, vs)) => match f {
             Some((ns, ts)) => {
-                if has_dup(&ns) { Core::Bad } else { Core::StructDecl(at, t, s, m, ns, ts) }
+                let xs = var_names(&vs);
+                if has_dup(&ns) | has_dup(&xs) | !fields_ok(&xs, &ts) | !bounds_ok(&xs, &vs) {
+                    Core::Bad
+                } else {
+                    Core::StructDecl(at, t, s, m, ns, ts, vs)
+                }
             }
             None => Core::Bad,
         },
@@ -1960,7 +2163,7 @@ fn struct_of(at: usize, rev: Vec<Expr>) -> Core
     let Some(m) = mutable_of(&f) else { return Core::Bad };
     match rest.pop() {
         Some(sig) => match rest.pop() {
-            Some(body) => struct_parts(at, m, type_sig(sig), struct_fields(body)),
+            Some(body) => struct_parts(at, m, struct_sig(sig), struct_fields(body)),
             None => Core::Bad,
         },
         None => Core::Bad,
