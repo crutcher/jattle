@@ -45,7 +45,7 @@ My answer: the two work together, and each does what it is good at. Facts about 
 
 ## What would change my mind
 
-- **If most of what we state next is about one body, whatever its callees do:** inlining, compiled code, a `Base` function replaced by our own proved Rattle. Then statements should speak of trees, and the step is only how we grow them. Still open there: a method's body replaced at *all* its calls at once. Tonight's theorems replace it at one call, and the calls below that one run the old body.
+- **If most of what we state next is about one body, whatever its callees do:** inlining, compiled code, a `Base` function replaced by our own proved Rattle. Then statements should speak of trees, and the step is only how we grow them. The law for it holds on the machine's own trees: bodies that mean the same make programs that mean the same (`Respects.antt`, 97 lines). Its use for a method replaced in a real table is still open.
 - **If programs with input or tasks** make "for every host" the longest part of each statement.
 
 The proofs that were measured are in [measured/](measured/): `Data`, `WholeRun` and `Bodies`, all three on `Common`. They aren't part of any build; to check one, put it and `Common.antt` into `crates/verne/eval/lemmas` as `Way.antt`, and name both in `specs/Lemmas.antt`.

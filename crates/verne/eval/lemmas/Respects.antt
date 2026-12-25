@@ -1,0 +1,145 @@
+-- **Bodies that mean the same make programs that mean the same** (RFC 02): the law that a tree with calls as nodes is for, on the machine's own trees.
+--
+-- - `Like k t u`: the first `k` nodes of the open tree `t` are matched by `u`'s, but for silent steps on either side: the same events, ends that no caller can tell
+--   apart, and calls of matching states, with continuations that match after any matching ends. Calls are compared, and not what they do.
+-- - `like-bind`: it goes through one thing after another.
+-- - **`respects`:** two sets of bodies, each callee's body like its partner's. Then all that the one closed program shows, the other shows: calls below calls
+--   too, and also where a program calls itself for ever, since a call costs a node. `programs`: the same for the machine's trees. (For "no difference", ask it
+--   both ways.)
+--
+-- To use it for a method replaced in a real table of bodies, one more lemma is needed: a move from the same code makes matching callees under both tables.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from RattleTrees.Node use Node, Choice, choose, fault, fin, graft, op, ret, ω, map_children, ◌⊕◌
+from RattleTrees.Tree use Tree, node, pure, root, step, ◌>>=◌
+from RattleTrees.Proofs.Tree use bind-pure, node-bind, pure-bind, root-bind, root-node, step-bind
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.Process use Event
+from Rattle.eval.specs.EvalIr use State
+from Rattle.eval.specs.Meaning use Writes, bare, look, meaning, watch
+from Rattle.eval.specs.Lemmas.Looks use then_see
+from Rattle.eval.specs.Lemmas.Bodies use Ended, Open, Calls, alone, begun, body, close, close_node, open-move, root-close, tied
+from Rattle.eval.specs.Lemmas.StandIn use Matches, Shows_like, Alike, matches-then
+
+-- `n` silent steps, and then `u`.
+abbrev pub silent : {A : Type 0} → ℕ → Open A → Open A
+silent zero u = u
+silent (suc n) u = step (silent n u)
+
+silent-bind : {A B : Type 0} (n : ℕ) (u : Open A) (g : A → Open B) → (silent n u >>= g) ≡ silent n (u >>= g)
+silent-bind zero u g = refl
+silent-bind (suc n) u g = step-bind (silent n u) g ∙ ap step (silent-bind n u g)
+
+silent-more : {A : Type 0} (n m : ℕ) (u : Open A) → silent n (silent m u) ≡ silent (n + m) u
+silent-more zero m u = ap (λ i. silent i u) omega
+silent-more (suc n) m u = let same : suc (n + m) ≡ suc n + m = omega in ap step (silent-more n m u) ∙ ap (λ i. silent i u) same
+
+-- ---- Like
+
+-- `callee s s2`: the callee's first state `s` in the one program stands for `s2` in the other.
+mod _ (callee : State → State → Type 0) where
+  -- A first node, and a tree that starts with its match. `L` compares what follows.
+  abbrev pub Node_like : (Open Ended → Open Ended → Type 0) → Node (Calls ⊕ Writes) Ended (Open Ended) → Open Ended → Type 0
+  Node_like L (ret a) u = (b : Ended) × (u ≡ pure b) × Alike a b
+  Node_like L (choose (fin zero) t) u = (i : Choice (fin zero)) → L (t i) u
+  Node_like L (op (inr e) t) u = (v : Open Ended) × (u ≡ node (op (inr e) λ _. v)) × L (t tt) v
+  Node_like L (op (inl s) t) u = (s2 : State) × (g : Ended → Open Ended) × (u ≡ node (op (inl s2) g)) × callee s s2 × ((x y : Ended) → Alike x y → L (t x) (g y))
+  Node_like L other u = Unit
+
+  abbrev pub Like : ℕ → Open Ended → Open Ended → Type 0
+  Like zero t u = Unit
+  Like (suc k) t u = (n : ℕ) × (v : Open Ended) × (u ≡ silent n v) × Node_like (Like k) (root t) v
+
+  -- Fewer nodes match too.
+  less-node : (k : ℕ) → ((t u : Open Ended) → Like (suc k) t u → Like k t u) → (n : Node (Calls ⊕ Writes) Ended (Open Ended)) (v : Open Ended)
+      → Node_like (Like (suc k)) n v → Node_like (Like k) n v
+  less-node k ih (ret a) v h = h
+  less-node k ih fault v h = tt
+  less-node k ih (choose (fin zero) t) v h = λ i. ih (t i) v (h i)
+  less-node k ih (choose (fin (suc c)) t) v h = tt
+  less-node k ih (choose ω t) v h = tt
+  less-node k ih (op (inr e) t) v h = (h.0, h.1, ih (t tt) h.0 h.2)
+  less-node k ih (op (inl s) t) v h = (h.0, h.1, h.2, h.3, λ x y a. ih (t x) (h.1 y) (h.4 x y a))
+
+  pub less : (k : ℕ) (t u : Open Ended) → Like (suc k) t u → Like k t u
+  less zero t u h = tt
+  less (suc k) t u h = (h.0, h.1, h.2, less-node k (less k) (root t) h.1 h.3)
+
+  -- **One thing after another.**
+  bind-node : (k : ℕ) (f g : Ended → Open Ended) → ((t u : Open Ended) → Like k t u → Like k (t >>= f) (u >>= g)) → ((x y : Ended) → Alike x y → Like (suc k) (f x) (g y))
+      → (n : Node (Calls ⊕ Writes) Ended (Open Ended)) (v : Open Ended) → Node_like (Like k) n v
+      → (m : ℕ) × (w : Open Ended) × ((v >>= g) ≡ silent m w) × Node_like (Like k) (graft (λ a. root (f a)) (λ t. t >>= f) n) w
+  bind-node k f g ih next (ret a) v h = let z = next a h.0 h.2 in (z.0, z.1, ap (λ v. v >>= g) h.1 ∙ pure-bind h.0 g ∙ z.2, z.3)
+  bind-node k f g ih next fault v h = (0, v >>= g, refl, tt)
+  bind-node k f g ih next (choose (fin zero) t) v h = (0, v >>= g, refl, λ i. ih (t i) v (h i))
+  bind-node k f g ih next (choose (fin (suc c)) t) v h = (0, v >>= g, refl, tt)
+  bind-node k f g ih next (choose ω t) v h = (0, v >>= g, refl, tt)
+  bind-node k f g ih next (op (inr e) t) v h =
+    (0, node (op (inr e) λ _. h.0 >>= g), ap (λ v. v >>= g) h.1 ∙ node-bind (op (inr e) λ _. h.0) g, (h.0 >>= g, refl, ih (t tt) h.0 h.2))
+  bind-node k f g ih next (op (inl s) t) v h =
+    (0, node (op (inl h.0) λ y. h.1 y >>= g), ap (λ v. v >>= g) h.2 ∙ node-bind (op (inl h.0) h.1) g, (h.0, (λ y. h.1 y >>= g), refl, h.3, λ x y a. ih (t x) (h.1 y) (h.4 x y a)))
+
+  pub like-bind : (k : ℕ) (t u : Open Ended) (f g : Ended → Open Ended) → Like k t u → ((x y : Ended) → Alike x y → Like k (f x) (g y)) → Like k (t >>= f) (u >>= g)
+  like-bind zero t u f g h next = tt
+  like-bind (suc k) t u f g h next =
+    let z = bind-node k f g (λ t u h. like-bind k t u f g h (λ x y a. less k (f x) (g y) (next x y a))) next (root t) h.1 h.3 in
+    (h.0 + z.0, z.1, ap (λ u. u >>= g) h.2 ∙ silent-bind h.0 h.1 g ∙ ap (silent h.0) z.2 ∙ silent-more h.0 z.0 z.1, subst (λ r. Node_like (Like k) r z.1) (sym (root-bind t f)) z.3)
+
+  -- ---- Two programs
+
+  -- Two sets of bodies, and each callee's body like its partner's.
+  mod _ (ci ci2 : CodeInfo) (bs bs2 : Option (List CodeInfo)) (bodies : (s s2 : State) → callee s s2 → (k : ℕ) → Like k (begun ci bs s) (begun ci2 bs2 s2)) where
+    -- A silent step of the closed tree.
+    past-silent : (n j : ℕ) (v : Open Ended) → watch (n + j) (close ci2 bs2 (silent n v)) ≡ watch j (close ci2 bs2 v)
+    past-silent zero j v = ap (λ i. watch i (close ci2 bs2 v)) omega
+    past-silent (suc n) j v =
+      let same : suc n + j ≡ suc (n + j) = omega in
+      ap (λ i. watch i (close ci2 bs2 (silent (suc n) v))) same
+        ∙ ap (look (watch (n + j))) (root-close ci2 bs2 (step (silent n v)) ∙ ap (λ r. map_children (close ci2 bs2) (close_node ci2 bs2 r)) (root-node (choose (fin 0) λ _. silent n v)))
+        ∙ past-silent n j v
+
+    -- What the closed tree of `v` shows, by its first node.
+    shows-node : (j : ℕ) (n : Node (Calls ⊕ Writes) Ended (Open Ended)) → watch (suc j) (close ci2 bs2 (node n)) ≡ look (watch j) (map_children (close ci2 bs2) (close_node ci2 bs2 n))
+    shows-node j n = ap (look (watch j)) (root-close ci2 bs2 (node n) ∙ ap (λ r. map_children (close ci2 bs2) (close_node ci2 bs2 r)) (root-node n))
+
+    first-node : (k : ℕ) → ((t u : Open Ended) → Like k t u → (j : ℕ) × Matches Alike (watch k (close ci bs t)) (watch j (close ci2 bs2 u)))
+        → (n : Node (Calls ⊕ Writes) Ended (Open Ended)) (v : Open Ended) → Node_like (Like k) n v
+        → (j : ℕ) × Matches Alike (look (watch k) (map_children (close ci bs) (close_node ci bs n))) (watch j (close ci2 bs2 v))
+    first-node k ih (ret a) v h = (1, subst (λ w. Matches Alike ([], some a) w) (sym (ap (λ v. watch 1 (close ci2 bs2 v)) h.1 ∙ shows-node 0 (ret h.0))) (refl, h.2))
+    first-node k ih fault v h = (0, refl)
+    first-node k ih (choose (fin zero) t) v h = ih (t _) v (h _)
+    first-node k ih (choose (fin (suc c)) t) v h = (0, refl)
+    first-node k ih (choose ω t) v h = (0, refl)
+    first-node k ih (op (inr e) t) v h =
+      let z = ih (t tt) h.0 h.2 in
+      (suc z.0, subst (λ w. Matches Alike (then_see (e ∷ []) (watch k (close ci bs (t tt)))) w) (sym (ap (λ v. watch (suc z.0) (close ci2 bs2 v)) h.1 ∙ shows-node z.0 (op (inr e) λ _. h.0)))
+        (matches-then Alike (e ∷ []) (watch k (close ci bs (t tt))) (watch z.0 (close ci2 bs2 h.0)) z.1))
+    first-node k ih (op (inl s) t) v h =
+      let z = ih (begun ci bs s >>= t) (begun ci2 bs2 h.0 >>= h.1) (like-bind k (begun ci bs s) (begun ci2 bs2 h.0) t h.1 (bodies s h.0 h.3 k) h.4) in
+      (suc z.0, subst (λ w. Matches Alike (watch k (close ci bs (begun ci bs s >>= t))) w) (sym (ap (λ v. watch (suc z.0) (close ci2 bs2 v)) h.2 ∙ shows-node z.0 (op (inl h.0) h.1))) z.1)
+
+    -- **Every look at the one program has a look at the other that shows the same.**
+    pub respects : (k : ℕ) (t u : Open Ended) → Like k t u → (j : ℕ) × Matches Alike (watch k (close ci bs t)) (watch j (close ci2 bs2 u))
+    respects zero t u h = (0, refl)
+    respects (suc k) t u h =
+      let z = first-node k (respects k) (root t) h.1 h.3 in
+      (h.0 + z.0, subst (λ w. Matches Alike w (watch (h.0 + z.0) (close ci2 bs2 u))) (sym (ap (look (watch k)) (root-close ci bs t)))
+        (subst (λ w. Matches Alike (look (watch k) (map_children (close ci bs) (close_node ci bs (root t)))) w) (sym (ap (λ u. watch (h.0 + z.0) (close ci2 bs2 u)) h.2 ∙ past-silent h.0 z.0 h.1)) z.1))
+
+    -- The machine, from a callee's first state and from its partner's.
+    pub programs : (s s2 : State) → callee (bare (alone s)) (bare (alone s2)) → Shows_like Alike (meaning ci bs (alone s)) (meaning ci2 bs2 (alone s2))
+    programs s s2 c k =
+      let b = begun ci bs (bare (alone s)) in
+      let b2 = begun ci2 bs2 (bare (alone s2)) in
+      let z = respects k (step b) (step b2) (both k) in
+      (z.0, subst (λ t. Matches Alike (watch k t) (watch z.0 (meaning ci2 bs2 (alone s2)))) (sym (closed ci bs s)) (subst (λ t. Matches Alike (watch k (close ci bs (step b))) (watch z.0 t)) (sym (closed ci2 bs2 s2)) z.1))
+      where
+        closed : (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) → meaning ci bs (alone s) ≡ close ci bs (step (begun ci bs (bare (alone s))))
+        closed ci bs s = tied ci bs (alone s) ∙ ap (close ci bs) (bind-pure (body ci bs (bare (alone s))) ∙ open-move ci bs (bare (alone s)) refl)
+        both : (k : ℕ) → Like k (step (begun ci bs (bare (alone s)))) (step (begun ci2 bs2 (bare (alone s2))))
+        both zero = tt
+        both (suc k) = (1, begun ci2 bs2 (bare (alone s2)), refl, subst (λ r. Node_like (Like k) r (begun ci2 bs2 (bare (alone s2)))) (sym (root-node (choose (fin 0) λ _. begun ci bs (bare (alone s))))) (λ i. bodies _ _ c k))
+
