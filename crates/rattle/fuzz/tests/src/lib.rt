@@ -12,7 +12,7 @@ mod tests {
     use fuzz::host;
     use fuzz::memory::{run, run_losing_clock};
     use fuzz::mutate::mutate;
-    use fuzz::session::{Case, Session};
+    use fuzz::session::{uses, Case, Session};
     use fuzz::stream;
     use std::env;
     use std::ffi::RefOsStr;
@@ -303,6 +303,31 @@ mod tests {
         }).finish()
     }
 
+    /// The corpus files a host reads (#1095): streams and `running`, and nothing else.
+    #[test]
+    #[partial]
+    fn reads_only_the_files_it_uses() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            for (name, used) in [
+                (b"find-12".as_slice(), true),
+                (b"new-3".as_slice(), true),
+                (b"running".as_slice(), true),
+                (b"stopped-4".as_slice(), false),
+                (b"find".as_slice(), false),
+                (b"find-".as_slice(), true),
+                (b"notes".as_slice(), false),
+                (b"running.bak".as_slice(), false),
+                (b"".as_slice(), false),
+            ] {
+                verify_that_pure!((name.to_vec(), uses(name)), eq((name.to_vec(), used)))?;
+            }
+            Ok(())
+        }).finish()
+    }
+
     /// The names of the files in `folder`, in order.
     #[unconfined]
     fn names_in(folder: &[u8]) -> Result<Vec<Vec<u8>>, Failure> {
@@ -352,6 +377,35 @@ mod tests {
         Ok(())
     }
 
+    /// The host on a corpus with entries beside its streams that it doesn't use (#1095): a subdirectory, a
+    /// note, and `stopped-` cases. It reads none of them, so the run holds, and they stay as they were.
+    #[unconfined]
+    fn leaves_other_entries(corpus: &[u8]) -> Result<(), Failure> {
+        let mut asked = options(Some(3), None, 7);
+        asked.corpus = Some(corpus.to_vec());
+        let mut folder = corpus.to_vec();
+        folder.extend_from_slice(b"/Notes");
+        if let Err(_) = fs::create_dir_all(RefPath::new(RefOsStr::from_bytes(&folder))) {
+            return Err(Failure::message(b"the corpus can't be made"));
+        }
+        // A subdirectory, which `fs::read` can't read, as a stopped case's name and as another.
+        for name in [b"drafts".as_slice(), b"stopped-dir".as_slice()] {
+            let mut path = folder.clone();
+            path.push(b'/');
+            path.extend_from_slice(name);
+            if let Err(_) = fs::create_dir(RefPath::new(RefOsStr::from_bytes(&path))) {
+                return Err(Failure::message(b"a subdirectory can't be made"));
+            }
+        }
+        put(&folder, b"README", b"notes on this target\n")?;
+        verify_that_pure!(host::run(b"Notes", &Holds, &asked), eq(0))?;
+        verify_that_pure!(
+            names_in(&folder)?,
+            elements_are![eq(b"README".to_vec()), eq(b"drafts".to_vec()), eq(b"stopped-dir".to_vec())],
+        )?;
+        Ok(())
+    }
+
     /// The host itself, on a real directory: a find is written, and read again by the next run, and no
     /// `running` file stays behind.
     #[unconfined]
@@ -364,6 +418,7 @@ mod tests {
         let mut asked = options(Some(100000), None, 7);
         asked.corpus = Some(corpus.clone());
         recovers_on_disk(&corpus)?;
+        leaves_other_entries(&corpus)?;
         verify_that_pure!(host::run(b"RarelyFails", &RarelyFails, &asked), eq(1))?;
         // With no case to generate, only the kept one can fail. A property that holds passes on it.
         asked.budget = Budget { cases: Some(0), seconds: None };

@@ -64,7 +64,8 @@ all of them before any new case, whatever the budget:
 | `stopped-HASH` | How to run a case that a run stopped in. It isn't replayed, since it would stop the next run too. |
 
 If a kept stream fails, the target ends after the corpus, and no new case runs. A find that passes again
-stays, as a regression. Any other file is left alone, so notes can lie beside the streams. A stream file
+stays, as a regression. Any other entry is left alone, and not even read, so notes, files that can't be
+read and subdirectories can lie beside the streams (#1095). A stream file
 is `//` comments and then `&[0x0, 0x1f]`, which is also what `check_kept` takes. `HASH` is that of
 what the file holds, so the same stream, or the same stopped case, is kept once.
 

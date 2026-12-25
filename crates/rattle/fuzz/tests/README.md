@@ -19,7 +19,9 @@ use `check`, which `fuzz` is built on ([PITFALLS](../../../../docs/PITFALLS.md))
 - **Guidance:** a combination of one in 10^9 is found in 200,000 cases with features, and not without, and
   a kept stream isn't kept again.
 - **The real host:** `keeps_a_corpus_on_disk` runs it on the test's temporary directory: finds, `running`
-  files that killed runs would have left, a damaged find, and a corpus that can't be made.
+  files that killed runs would have left, a damaged find, a corpus that can't be made, and one with a note and
+  subdirectories beside its streams, which it doesn't read (#1095; `reads_only_the_files_it_uses` lists which
+  names it reads).
 - **Stream files:** what `write` gives, `read` reads back (`stream_laws`), and edge cases by hand.
 - **The command line:** `parse` and `decimal`, with what they refuse.
 
