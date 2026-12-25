@@ -880,11 +880,103 @@ fn for_of(n: u64, rev: Vec<Expr>) -> Core
     }
 }
 
+/// A macro's name: `@m`, or `Base.@m` (`ds.macro_name_of`, #2077).
+fn macro_name_of(e: &Expr) -> Option<Vec<u8>>
+    ensures { result ≡ ds.macro_name_of e.now }
+{
+    match e {
+        Expr::Sym(t, _) => Some(t.to_vec()),
+        Expr::App(p) => match (&p.0, &p.1) {
+            (Expr::App(q), Expr::Quoted(x)) => match (&q.0, &q.1, &**x) {
+                (Expr::Head(h, _), Expr::Sym(b, _), Expr::Sym(t, _)) => {
+                    if same_head(*h, Head::Token(TokenKind::Dot)) & same(b, b"Base") { Some(t.to_vec()) } else { None }
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `@nospecialize` or `@specialize` (`ds.specialize_name`, #2077).
+fn specialize_name(t: &[u8]) -> bool
+    ensures { result ≡ ds.specialize_name t.now }
+{
+    same(t, b"@nospecialize") | same(t, b"@specialize")
+}
+
+/// `x = v` as a default's shape, `kw` (`ds.as_kw`, #2077).
+fn as_kw(e: Expr) -> Expr
+    ensures { result ≡ ds.as_kw e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, r) = *p;
+            match f {
+                Expr::App(q) => {
+                    let (g, l) = *q;
+                    match g {
+                        Expr::Head(h, sp) => {
+                            if same_head(h, Head::Token(TokenKind::Eq)) {
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Kw, l))), r)))
+                            } else {
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(h, sp), l))), r)))
+                            }
+                        }
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, l))), r))),
+                    }
+                }
+                other => Expr::App(Box::new((other, r))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Whether a macro is `@nospecialize` or `@specialize` (`ds.specialize_macro`, #2077).
+fn specialize_macro(m: &Expr) -> bool
+    ensures { result ≡ ds.specialize_macro m.now }
+{
+    match macro_name_of(m) {
+        Some(t) => specialize_name(&t),
+        None => false,
+    }
+}
+
+/// A parameter under `@nospecialize` or `@specialize`, the parameter (`ds.unspec`, #2077).
+fn unspec(e: Expr) -> Expr
+    ensures { result ≡ ds.unspec e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            match f {
+                Expr::App(q) => {
+                    let (g, m) = *q;
+                    match g {
+                        Expr::Head(h, sp) => {
+                            if same_head(h, Head::Macrocall) & specialize_macro(&m) {
+                                as_kw(a)
+                            } else {
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(h, sp), m))), a)))
+                            }
+                        }
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, m))), a))),
+                    }
+                }
+                other => Expr::App(Box::new((other, a))),
+            }
+        }
+        other => other,
+    }
+}
+
 /// A parameter (`ds.param_of`): `x`, or `x::T` with `T` a name or a curly of names; else unsupported.
 fn param_of(e: Expr) -> Core
     ensures { result ≡ ds.param_of e }
 {
-    let (h, rev) = spine(e);
+    let (h, rev) = spine(unspec(e));
     param_shape(h, rev)
 }
 
@@ -1196,7 +1288,7 @@ fn has_default(rev: &[Expr]) -> bool
 {
     match rev.split_last() {
         None => false,
-        Some((p, init)) => kw_shaped(p) | has_default(init),
+        Some((p, init)) => kw_shaped(&unspec(ast::copy_expr(p))) | has_default(init),
     }
 }
 
@@ -1327,7 +1419,7 @@ fn defaults_def(n: u64, f: Vec<u8>, at: usize, rev: Vec<Expr>, body: Core) -> Co
     while rest.len() > 0 {
         match rest.pop() {
             Some(p) => {
-                let (h, args) = spine(p);
+                let (h, args) = spine(unspec(p));
                 step(&mut req, &mut opt, &mut ok, h, args);
             }
             None => {}
@@ -2170,11 +2262,309 @@ fn doc_eq(e: &Expr) -> bool
     }
 }
 
-/// A definition that a docstring documents (`ds.doc_defines`, #2076).
+/// A definition that a docstring documents, also under annotation macros (`ds.doc_defines`, #2076,
+/// #2077).
 fn doc_defines(e: &Expr) -> bool
     ensures { result ≡ ds.doc_defines e.now }
 {
-    doc_kw(e) | doc_eq(e)
+    doc_kw(e) | doc_eq(e) | (doc_root(Head::Macrocall, e) & fn_def(e))
+}
+
+/// `function f(x) … end` (`ds.fn_long`, #2077).
+fn fn_long(e: &Expr) -> bool
+    ensures { result ≡ ds.fn_long e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Head(g, _) => same_head(*g, Head::Token(TokenKind::KwFunction)),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A short definition's left side (`ds.lhs_sig`, #2077).
+fn lhs_sig(e: &Expr) -> bool
+    ensures { result ≡ ds.lhs_sig e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::Head(g, _) => {
+                let k = *g;
+                same_head(k, Head::Call)
+                    | ((same_head(k, Head::Token(TokenKind::KwWhere)) | same_head(k, Head::Token(TokenKind::ColonColon))) & lhs_sig(&p.1))
+            }
+            _ => lhs_sig(&p.0),
+        },
+        _ => false,
+    }
+}
+
+/// `f(x) = …` (`ds.fn_short`, #2077).
+fn fn_short(e: &Expr) -> bool
+    ensures { result ≡ ds.fn_short e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Head(g, _) => same_head(*g, Head::Token(TokenKind::Eq)) & lhs_sig(&q.1),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A function's definition, under macro calls (`ds.fn_def`, #2077).
+fn fn_def(e: &Expr) -> bool
+    ensures { result ≡ ds.fn_def e.now }
+{
+    match e {
+        Expr::App(p) => {
+            if doc_root(Head::Macrocall, &p.0) {
+                fn_def(&p.1)
+            } else {
+                fn_long(e) | fn_short(e) | doc_root(Head::Token(TokenKind::Arrow), &p.0)
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The effects' hints, `false` in `Main` (`ds.purity_name`, #2077).
+fn purity_name(t: &[u8]) -> bool
+    ensures { result ≡ ds.purity_name t.now }
+{
+    same(t, b"@_total_meta")
+        | same(t, b"@_foldable_meta")
+        | same(t, b"@_terminates_locally_meta")
+        | same(t, b"@_terminates_globally_meta")
+        | same(t, b"@_terminates_globally_notaskstate_meta")
+        | same(t, b"@_terminates_globally_noub_meta")
+        | same(t, b"@_effect_free_terminates_locally_meta")
+        | same(t, b"@_nothrow_noub_meta")
+        | same(t, b"@_nothrow_meta")
+        | same(t, b"@_noub_meta")
+        | same(t, b"@_notaskstate_meta")
+        | same(t, b"@_noub_if_noinbounds_meta")
+}
+
+/// The other hints with no argument (`ds.meta_name`, #2077).
+fn meta_name(t: &[u8]) -> bool
+    ensures { result ≡ ds.meta_name t.now }
+{
+    same(t, b"@_propagate_inbounds_meta") | same(t, b"@_nospecializeinfer_meta")
+}
+
+/// `@constprop`'s setting (`ds.constprop_setting`, #2077).
+fn constprop_setting(e: &Expr) -> bool
+    ensures { result ≡ ds.constprop_setting e.now }
+{
+    match e {
+        Expr::Sym(t, _) => same(t, b"aggressive") | same(t, b"none"),
+        Expr::Quoted(x) => match &**x {
+            Expr::Sym(t, _) => same(t, b"aggressive") | same(t, b"none"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// An effect's name (`ds.effect_name`, #2077).
+fn effect_name(t: &[u8]) -> bool
+    ensures { result ≡ ds.effect_name t.now }
+{
+    same(t, b"consistent")
+        | same(t, b"effect_free")
+        | same(t, b"nothrow")
+        | same(t, b"terminates_globally")
+        | same(t, b"terminates_locally")
+        | same(t, b"notaskstate")
+        | same(t, b"inaccessiblememonly")
+        | same(t, b"noub")
+        | same(t, b"noub_if_noinbounds")
+        | same(t, b"foldable")
+        | same(t, b"removable")
+        | same(t, b"total")
+}
+
+/// An effect `@assume_effects` takes (`ds.effect_setting`, #2077).
+fn effect_setting(e: &Expr) -> bool
+    ensures { result ≡ ds.effect_setting e.now }
+{
+    match e {
+        Expr::Sym(t, _) => effect_name(t),
+        Expr::Quoted(x) => match &**x {
+            Expr::Sym(t, _) => effect_name(t),
+            _ => false,
+        },
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match (&q.0, &q.1) {
+                (Expr::Head(h, _), Expr::Sym(b, _)) => same_head(*h, Head::Call) & same(b, b"!") & effect_setting(&p.1),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `@assume_effects`'s arguments, given the latest first (`ds.effects_ok`, #2077).
+fn effects_ok(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.effects_ok (reverse rev.now) }
+{
+    match rev.split_last() {
+        None => false,
+        Some((s, init)) => {
+            if init.len() == 0 { true } else { effect_setting(s) & effects_ok(init) }
+        }
+    }
+}
+
+/// `@inline`'s and `@noinline`'s kind, the arguments given the latest first (`ds.inline_kind`, #2077).
+fn inline_kind(rev: &[Expr]) -> u64
+    ensures { result ≡ ds.inline_kind (reverse rev.now) }
+{
+    if rev.len() == 0 {
+        return 1;
+    }
+    if rev.len() == 1 {
+        return 2;
+    }
+    0
+}
+
+/// A name or a literal (`ds.atom_arg`, #2077).
+fn atom_arg(e: &Expr) -> bool
+    ensures { result ≡ ds.atom_arg e.now }
+{
+    match e {
+        Expr::Sym(_, _) => true,
+        Expr::Lit(_, _) => true,
+        _ => false,
+    }
+}
+
+/// A definition alone, or a name or a literal (`ds.one_def`, #2077).
+fn one_def(rev: &[Expr]) -> u64
+    ensures { result ≡ ds.one_def (reverse rev.now) }
+{
+    if rev.len() == 1 {
+        return if fn_def(&rev[0]) | atom_arg(&rev[0]) { 2 } else { 0 };
+    }
+    0
+}
+
+/// `@constprop`'s kind (`ds.constprop_kind`, #2077).
+fn constprop_kind(rev: &[Expr]) -> u64
+    ensures { result ≡ ds.constprop_kind (reverse rev.now) }
+{
+    if rev.len() == 1 {
+        return if constprop_setting(&rev[0]) { 1 } else { 0 };
+    }
+    if rev.len() == 2 {
+        return if constprop_setting(&rev[1]) & fn_def(&rev[0]) { 2 } else { 0 };
+    }
+    0
+}
+
+/// `@assume_effects`'s kind (`ds.effects_kind`, #2077).
+fn effects_kind(rev: &[Expr]) -> u64
+    ensures { result ≡ ds.effects_kind (reverse rev.now) }
+{
+    if !effects_ok(rev) {
+        return 0;
+    }
+    if rev.len() == 0 {
+        return 0;
+    }
+    let x = &rev[0];
+    if fn_def(x) { 2 } else if effect_setting(x) { 1 } else { 2 }
+}
+
+/// An annotation macro's kind, by its name and its arguments given the latest first (`ds.annot_kind`,
+/// #2077).
+fn annot_kind(t: &[u8], rev: &[Expr]) -> u64
+    ensures { result ≡ ds.annot_kind t.now (reverse rev.now) }
+{
+    if purity_name(t) {
+        return if rev.len() == 0 { 3 } else { 0 };
+    }
+    if meta_name(t) {
+        return if rev.len() == 0 { 1 } else { 0 };
+    }
+    if specialize_name(t) {
+        return 1;
+    }
+    if same(t, b"@inline") | same(t, b"@noinline") {
+        return inline_kind(rev);
+    }
+    if same(t, b"@inbounds") {
+        return if rev.len() == 1 { 2 } else { 0 };
+    }
+    if same(t, b"@propagate_inbounds") | same(t, b"@nospecializeinfer") {
+        return one_def(rev);
+    }
+    if same(t, b"@constprop") {
+        return constprop_kind(rev);
+    }
+    if same(t, b"@assume_effects") {
+        return effects_kind(rev);
+    }
+    0
+}
+
+/// The annotation macros `Base` exports (`ds.exported_name`, #2077).
+fn exported_name(t: &[u8]) -> bool
+    ensures { result ≡ ds.exported_name t.now }
+{
+    same(t, b"@inline") | same(t, b"@noinline") | same(t, b"@nospecialize") | same(t, b"@specialize") | same(t, b"@inbounds")
+}
+
+/// Whether `Main` sees the macro `t` as written (`ds.macro_seen`, #2077).
+fn macro_seen(m: &Expr, t: &[u8]) -> bool
+    ensures { result ≡ ds.macro_seen m.now t.now }
+{
+    match m {
+        Expr::Sym(_, _) => exported_name(t),
+        _ => true,
+    }
+}
+
+/// An annotation macro's call, its arguments given the latest first (`ds.annot_of`, #2077): kept,
+/// `nothing`, its last argument, or `false`.
+fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.annot_of (ds.dsg n) hd (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(m) => {
+            let kind = match macro_name_of(&m) {
+                Some(t) => if macro_seen(&m, &t) { annot_kind(&t, &rest) } else { 0 },
+                None => 0,
+            };
+            if kind == 1 {
+                return Core::Lit(Lit::Nothing);
+            }
+            if kind == 2 {
+                if rest.len() == 0 {
+                    return Core::Bad;
+                }
+                let x = rest.remove(0);
+                return dsg(n, x);
+            }
+            if kind == 3 {
+                return Core::Lit(Lit::Bool(false));
+            }
+            rest.push(m);
+            generic_from(n, Core::Head(hd), rest)
+        }
+        None => generic_from(n, Core::Head(hd), rest),
+    }
 }
 
 /// A macro call (`ds.macrocall_of`, #2076): a docstring that lowering supports is its expression, kept
@@ -2184,11 +2574,11 @@ fn macrocall_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.macrocall_of (ds.dsg n) hd (reverse rev) }
 {
     if rev.len() != 3 {
-        return generic_from(n, Core::Head(hd), rev);
+        return annot_of(n, hd, rev);
     }
     let alone = doc_only(&rev[0]);
     if !(doc_macro(&rev[2]) & doc_text(&rev[1]) & (alone | doc_defines(&rev[0]))) {
-        return generic_from(n, Core::Head(hd), rev);
+        return annot_of(n, hd, rev);
     }
     if alone {
         return Core::Lit(Lit::Nothing);

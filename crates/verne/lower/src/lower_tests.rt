@@ -1469,3 +1469,65 @@ fn runs_docstrings() -> u8
         Ok(())
     }).finish()
 }
+
+/// Annotation macros (#2077): a definition or an expression they annotate is kept, a hint alone is
+/// `nothing`, and a parameter under `@nospecialize` or `@specialize` is the parameter. `@boundscheck`,
+/// what Julia refuses to expand, and a macro `Main` doesn't see by a bare name stay refused.
+#[test]
+#[partial]
+fn runs_annotations() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ran = |v: u64| -> Option<(Run, Vec<u8>)> total_if { ⊤ } { Some((Run::returned(Value::Int(v)), Vec::new())) };
+        let nothing = || -> Option<(Run, Vec<u8>)> total_if { ⊤ } { Some((Run::returned(Value::Nothing), Vec::new())) };
+        let printed = |s: &[u8]| -> Option<(Run, Vec<u8>)> total_if { ⊤ } { Some((Run::returned(Value::Nothing), s.to_vec())) };
+        let refused = || -> Option<(Run, Vec<u8>)> total_if { ⊤ } { Some((Run::threw(Exception::Unsupported), Vec::new())) };
+        // On definitions.
+        expect_that_pure!(log, run_defs(b"@inline f(x) = x + 1\nf(2)\n"), eq(ran(3)));
+        expect_that_pure!(log, run_defs(b"@noinline function g(x)\n  2x\nend\ng(21)\n"), eq(ran(42)));
+        expect_that_pure!(log, run_defs(b"Base.@propagate_inbounds h(x) = x * 3\nh(2)\n"), eq(ran(6)));
+        expect_that_pure!(log, run_defs(b"@inline Base.@propagate_inbounds k(x) = 5\nk(0)\n"), eq(ran(5)));
+        expect_that_pure!(log, run_defs(b"@inline function k end\nk(x) = 6\nk(0)\n"), eq(ran(6)));
+        expect_that_pure!(log, run_defs(b"Base.@constprop :aggressive c(x) = x + 2\nc(1)\n"), eq(ran(3)));
+        expect_that_pure!(log, run_defs(b"Base.@assume_effects :total !:nothrow e(x) = x\ne(4)\n"), eq(ran(4)));
+        expect_that_pure!(log, run_defs(b"Base.@nospecializeinfer n(x) = x\nn(8)\n"), eq(ran(8)));
+        expect_that_pure!(log, run_defs(b"v = @inline w(x) = 9\nv(0)\n"), eq(ran(9)));
+        // On expressions: the expression's value.
+        expect_that_pure!(log, run_defs(b"@inline 3\n"), eq(ran(3)));
+        expect_that_pure!(log, run_defs(b"@inbounds (1, 2)[2]\n"), eq(ran(2)));
+        expect_that_pure!(log, run_defs(b"@inbounds y = 5\ny + 1\n"), eq(ran(6)));
+        expect_that_pure!(log, run_defs(b"Base.@propagate_inbounds 3\n"), eq(ran(3)));
+        expect_that_pure!(log, run_defs(b"Base.@assume_effects :foldable 1 + 2\n"), eq(ran(3)));
+        // Hints alone, in a body and at the top level: `nothing`, their arguments not evaluated.
+        expect_that_pure!(log, run_defs(b"function m(x)\n  @inline\n  Base.@_total_meta\n  @nospecialize x\n  x + 1\nend\nm(1)\n"), eq(ran(2)));
+        expect_that_pure!(log, run_defs(b"function q()\n  Base.@_propagate_inbounds_meta\nend\nq()\n"), eq(nothing()));
+        // The effects' hints are `false` outside `Base` (`_is_internal(__module__) && meta`).
+        expect_that_pure!(log, run_defs(b"function q()\n  Base.@_foldable_meta\nend\nq()\n"), eq(Some((Run::returned(Value::Bool(false)), Vec::new()))));
+        expect_that_pure!(log, run_defs(b"@nospecialize\n"), eq(nothing()));
+        expect_that_pure!(log, run_defs(b"@nospecialize not_defined\n"), eq(nothing()));
+        expect_that_pure!(log, run_defs(b"Base.@constprop :none\n"), eq(nothing()));
+        expect_that_pure!(log, run_defs(b"Base.@assume_effects :total\n"), eq(nothing()));
+        // Parameters.
+        expect_that_pure!(log, run_defs(b"p(@nospecialize(x), @nospecialize(y::Int), @specialize(z = 1)) = (x, y, z)\nprintln(p(1, 2))\n"),
+            eq(printed(b"(1, 2, 1)\n")));
+        expect_that_pure!(log, run_defs(b"u(@nospecialize x) = x\nu(4)\n"), eq(ran(4)));
+        expect_that_pure!(log, run_defs(b"l = @nospecialize(x) -> x + 1\nl(2)\n"), eq(ran(3)));
+        expect_that_pure!(log, run_defs(b"l = (@nospecialize(x), y) -> x + y\nl(2, 1)\n"), eq(ran(3)));
+        // A docstring on an annotated definition.
+        expect_that_pure!(log, run_defs(b"\"doc\"\n@inline f(x) = 7\nf(0)\n"), eq(ran(7)));
+        // Refused: `@boundscheck`, whose block runs or not by inlining, and what Julia can't expand.
+        expect_that_pure!(log, run_defs(b"@boundscheck 1\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"Base.@_boundscheck\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"@propagate_inbounds h(x) = 1\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"Base.@constprop :wrong f(x) = 1\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"Base.@propagate_inbounds (1, 2)\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"Base.@assume_effects :bogus f(x) = 1\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"Base.@_total_meta 1\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"@inbounds\n"), eq(refused()));
+        Ok(())
+    }).finish()
+}

@@ -302,10 +302,14 @@ def _iteration(t, draw):
 
 
 def _stmt(t, draw, indent):
-    """A statement (a block's child): an expression, a form that ends with `end`, or a docstring and
-    what it documents, on the next line (#2076)."""
+    """A statement (a block's child): an expression, a form that ends with `end`, a docstring and what
+    it documents, on the next line (#2076), or a macro call, whose last argument may end with `end`
+    (#2077)."""
     if isinstance(t, Node) and t.head in ("if", "while", "for", "function", "let", "block"):
         return _compound(t, draw, indent)
+    if isinstance(t, Node) and t.head == "macrocall":
+        # A macro call with its arguments after spaces (#2077): a definition's long form ends with `end`.
+        return "".join([_src(t.children[0], draw)] + [" " + _stmt(x, draw, indent) for x in t.children[1:]])
     if isinstance(t, Node) and t.head == "doc":
         if len(t.children) != 2:
             raise PrintError(f"a docstring is its string and what it documents: {t!r}")
@@ -354,8 +358,16 @@ def _src(t, draw, indent=0):
     if h in ("toplevel", "toplevel-;"):
         sep = "; " if h == "toplevel-;" else "\n"
         return sep.join(_stmt(x, draw, 0) for x in c) + ("" if h == "toplevel-;" else "\n")
-    if h in ("if", "while", "for", "function", "let", "block", "doc"):
+    if h in ("if", "while", "for", "function", "let", "block", "doc", "macrocall"):
         return _stmt(t, draw, indent)
+    if h == "macro_name":
+        return "@" + _src(c[0], draw)
+    if h == "macrocall-p":
+        # `@m(a, b)`: the arguments in brackets, right after the name.
+        return _src(c[0], draw) + "(" + _join([_src(x, draw) for x in c[1:]]) + ")"
+    if h == "." and len(c) == 2 and isinstance(c[0], Leaf) and isinstance(c[1], Node) and c[1].head == "macro_name":
+        # A macro's qualified name, `Base.@m`.
+        return c[0].text + "." + _src(c[1], draw)
     if h == "call-i":
         a, op = c[0], c[1]
         p = _bin_prec(op.text)

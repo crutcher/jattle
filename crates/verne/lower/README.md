@@ -64,6 +64,26 @@ has no value for; only a program that uses the docstring's value sees the differ
 docs yet. Not yet: an interpolated docstring, whose parts Julia evaluates, and what Julia can't
 document (`"…" 1`, its error); both stay the macro call, which no evaluator runs.
 
+Base's annotation macros (#2077, `annot_of`) add no form either. They only hint to the compiler, so
+desugaring drops them:
+- `@inline` and `@noinline` keep the expression they annotate (a definition, any other expression, or
+  `function f end`), as 1.14's JuliaLowering `annotate_meta` does.
+- `@inbounds x` is `x`: Verne always checks bounds, so it differs only where Julia's answer is
+  undefined.
+- `Base.@propagate_inbounds`, `Base.@nospecializeinfer`, `Base.@constprop s` and
+  `Base.@assume_effects e…` keep the definition. `@assume_effects` also keeps a call site's expression.
+- A hint alone gives `nothing`, as a `meta` statement's value: `@inline`, `@nospecialize x` in a body,
+  `Base.@_propagate_inbounds_meta`. The effects' `Base.@_…_meta`s are `false`, since they are
+  `_is_internal(__module__) && meta` and a program runs in `Main`.
+- A parameter under `@nospecialize` or `@specialize` is the parameter (`unspec`), and
+  `@nospecialize(x = v)` has a default.
+
+Some cases stay the macro call and are refused:
+- `@boundscheck`, because whether its block runs depends on inlining;
+- what Julia refuses to expand (`Base.@constprop :wrong`, `@inbounds` with no argument);
+- a macro that `Base` doesn't export, written without `Base.` (`@propagate_inbounds`), which `Main`
+  doesn't see.
+
 `desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level
 down, so that only `dsg` recurses, and the fuel (2^60) is more than any expression's size.
 
