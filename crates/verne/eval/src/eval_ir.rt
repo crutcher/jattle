@@ -365,7 +365,17 @@ fn empty_process() -> Process {
     Process {
         globals: Vec::new(),
         trace: Vec::new(),
-        defs: Defs { store: Vec::new(), decls: Vec::new(), table: Vec::new(), world: 0, cache: new_cache() },
+        defs: Defs {
+            store: Vec::new(),
+            decls: Vec::new(),
+            table: Vec::new(),
+            world: 0,
+            cache: new_cache(),
+            g: Vec::new(),
+            tvars: Vec::new(),
+            names: Vec::new(),
+            wrappers: Vec::new(),
+        },
         bodies: None,
         heap: Vec::new(),
         naming: crate::process::Gen { counter: 0, reserved: Vec::new() },
@@ -380,6 +390,27 @@ fn is_apply_type(f: &Operand) -> bool
     match f {
         Operand::Global(Module::Core, n) => same(n, b"apply_type"),
         _ => false,
+    }
+}
+
+/// Whether a callee is `Core.TypeVar` (`spec.is_type_var`, #1236).
+fn is_type_var(f: &Operand) -> bool
+    ensures { result ≡ spec.is_type_var f.now }
+{
+    match f {
+        Operand::Global(Module::Core, n) => same(n, b"TypeVar"),
+        _ => false,
+    }
+}
+
+/// `Core.TypeVar(:T, ub)` (`spec.type_var_m`, #1236): `params::type_var` on the definitions.
+fn type_var(vs: &[Value], m: &mut Machine) -> Valued
+    ensures { result ≡ (spec.type_var_m vs.now m.old).0 }
+    ensures { m.new ≡ (spec.type_var_m vs.now m.old).1 }
+{
+    match crate::params::type_var(vs, &mut m.process.defs) {
+        Outcome::Ok(v) => Valued::Done(v),
+        Outcome::Thrown(e) => Valued::Fail(e),
     }
 }
 
@@ -408,6 +439,9 @@ fn builtin_call(ci: &CodeInfo, f: &Operand, args: &[Operand], m: &mut Machine) -
     };
     if is_apply_type(f) {
         return apply_type(&vs, m);
+    }
+    if is_type_var(f) {
+        return type_var(&vs, m);
     }
     invoke(&n, &vs, m)
 }
@@ -784,6 +818,26 @@ fn declare_struct_v(t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, vs: &[Value],
             },
         },
         None => Stepped::Fail(define::bad_super(t)),
+    }
+}
+
+/// `declare_struct` of a struct with parameters, on the values of its operands (`spec.declare_param_v`,
+/// #1236): its name bound to its wrapper, `params::declare_params`'s. A name that holds a value isn't
+/// supported yet.
+fn declare_param_v(t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, vs: &[Value], ps: &[Value], m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.declare_param_v t.now mu fs.now v.now vs.now ps.now m.old).0 }
+    ensures { m.new ≡ (spec.declare_param_v t.now mu fs.now v.now vs.now ps.now m.old).1 }
+{
+    let k = find(&m.process.globals, t);
+    if !crate::params::name_free(&k) {
+        return Stepped::Fail(Exception::Unsupported);
+    }
+    match crate::params::declare_params(t, mu, fs, v, vs, ps, &mut m.process.defs) {
+        Outcome::Ok(w) => {
+            define_const(&mut m.process.globals, t, w);
+            Stepped::Done(Control::Next)
+        }
+        Outcome::Thrown(e) => Stepped::Fail(e),
     }
 }
 
@@ -1260,9 +1314,18 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
             Outcome::Ok(v) => plain(declare_type_v(t, &v, m)),
             Outcome::Thrown(e) => SStepped::Fail(e),
         },
-        Stmt::DeclareStruct(t, x, mu, fs, ts) => match read(ci, x, m) {
+        Stmt::DeclareStruct(t, x, mu, fs, ts, ps) => match read(ci, x, m) {
             Outcome::Ok(v) => match reads(ci, ts, m) {
-                Values::Done(vs) => plain(declare_struct_v(t, *mu, fs, &v, &vs, m)),
+                Values::Done(vs) => match reads(ci, ps, m) {
+                    Values::Done(pvs) => {
+                        if pvs.len() == 0 {
+                            plain(declare_struct_v(t, *mu, fs, &v, &vs, m))
+                        } else {
+                            plain(declare_param_v(t, *mu, fs, &v, &vs, &pvs, m))
+                        }
+                    }
+                    Values::Fail(e) => SStepped::Fail(e),
+                },
                 Values::Fail(e) => SStepped::Fail(e),
             },
             Outcome::Thrown(e) => SStepped::Fail(e),

@@ -34,6 +34,7 @@ use Rattle.eval.specs.Eval as e
 use Rattle.eval.specs.Builtins as b
 use Rattle.eval.specs.Reflect as rf
 use Rattle.eval.specs.Define as d
+use Rattle.eval.specs.Params as pm
 use Rattle.types.specs.Typeof as t
 use Rattle.types.specs.Normal as n
 use Rattle.types.specs.Sets as ss
@@ -332,6 +333,16 @@ abbrev pub is_apply_type : Operand → Bool
 is_apply_type (global core n) = same n (bytes "apply_type")
 is_apply_type other = false
 
+-- Whether a callee is `Core.TypeVar` (#1236).
+abbrev pub is_type_var : Operand → Bool
+is_type_var (global core n) = same n (bytes "TypeVar")
+is_type_var other = false
+
+-- `Core.TypeVar(:T, ub)` (#1236): `Params.type_var` on the process's definitions.
+abbrev pub type_var_m : List Value → MS Machine Value
+type_var_m vs m = zoom machine_process
+  (λ p. ((pm.type_var vs (Process.defs p)).0, pr.set_defs (pm.type_var vs (Process.defs p)).1 p)) m
+
 -- `Core.apply_type(H, T…)` (#655, #739): `Reflect.apply_type_d` on the process's definitions.
 abbrev pub apply_type_m : List Value → MS Machine Value
 apply_type_m vs m = zoom machine_process
@@ -339,7 +350,7 @@ apply_type_m vs m = zoom machine_process
 
 -- A builtin's call: its name, then its arguments in order; `Core.apply_type` makes a type.
 abbrev pub builtin_call : CodeInfo → Operand → List Operand → MS Machine Value
-builtin_call ci f args = bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. cond (is_apply_type f) (apply_type_m vs) (invoke n vs)))
+builtin_call ci f args = bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. cond (is_apply_type f) (apply_type_m vs) (cond (is_type_var f) (type_var_m vs) (invoke n vs))))
 
 -- Whether a run has the program's definitions (#656, `some`, even with no bodies): else (`eval_ir`, as
 -- lowering's theorem has it) no call of a function is supported.
@@ -466,7 +477,8 @@ new_type t dc m = cond (valid_name t || eqb (get_or t 0 0) 35) (zoom machine_pro
   cond (ltb dn (2 ^ 32))
     (let st = intern (pr.Defs.store defs) (Nominal dn) in
      let defs2 : pr.Defs = record { store = st.0; decls = pr.Defs.decls defs ++ (dc ∷ []);
-       table = pr.Defs.table defs; world = pr.Defs.world defs } in
+       table = pr.Defs.table defs; world = pr.Defs.world defs; g = pr.Defs.g defs; tvars = pr.Defs.tvars defs;
+       names = pr.Defs.names defs; wrappers = pr.Defs.wrappers defs } in
      cond (ltb st.1 (2 ^ 32))
        (done next, set_globals (pr.define_const t (typ (ty_a st.1) (decl_name_shown t)) (Process.globals p)) (pr.set_defs defs2 p))
        (stop unsupported, pr.set_defs defs2 p))
@@ -490,6 +502,18 @@ declare_type_v t v m =
     | some sup ↦ declared_type t (d.abstract_decl t sup) m
     | none ↦ (stop (d.bad_super t), m)
   ]
+
+-- `declare_struct` of a struct with parameters (#1236), given the values of its operands: its name bound
+-- to its wrapper (`Params.declare_params`). A name that holds a value isn't supported yet.
+abbrev pub declare_param_v : List ℕ → Bool → List (List ℕ) → Value → List Value → List Value → MS Machine Control
+declare_param_v t mu fs v vs ps m =
+  let p = Machine.process m in
+  cond (pm.name_free (find t (Process.globals p)))
+    (elim (pm.declare_params t mu fs v vs ps (Process.defs p)).0 [
+      | ok w ↦ (done next, with_process (set_globals (pr.define_const t w (Process.globals p))
+          (pr.set_defs (pm.declare_params t mu fs v vs ps (Process.defs p)).1 p)) m)
+      | thrown e ↦ (stop e, with_process (pr.set_defs (pm.declare_params t mu fs v vs ps (Process.defs p)).1 p) m) ])
+    (stop unsupported, m)
 
 -- `declare_struct t s mu fs ts`, given the values of `s` and `ts` (#740): the struct `t` under `s`,
 -- its fields' types the values of `ts`. A field type that isn't a type is Julia's `TypeError` (#768).
@@ -545,8 +569,9 @@ step_with r bs ci i (declare_function f) = declare_m f
 step_with r bs ci i (define_method f ts b) = define_m ci f ts b (isva_at bs b)
 step_with r bs ci i (declare_type t s) = bind (read_m ci s) (λ v. declare_type_v t v)
 step_with r bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (λ vs. new_m i vs)
-step_with r bs ci i (declare_struct t s mu fs ts) =
-  bind (read_m ci s) (λ v. bind (traverse (read_m ci) ts) (λ vs. declare_struct_v t mu fs v vs))
+step_with r bs ci i (declare_struct t s mu fs ts ps) =
+  bind (read_m ci s) (λ v. bind (traverse (read_m ci) ts) (λ vs. bind (traverse (read_m ci) ps) (λ pvs.
+    cond (eqb (length pvs) 0) (declare_struct_v t mu fs v vs) (declare_param_v t mu fs v vs pvs))))
 step_with r bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (Process.defs (Machine.process m))) m)
 
 -- ---- Running
