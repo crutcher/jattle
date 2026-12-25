@@ -1,10 +1,10 @@
 # syntax_treeform: Verne's parse tree in the `.tree` form
 
-`project(src, nodes)` gives the tree that JuliaSyntax's `SyntaxNode` shows of the parser's green tree, in [`treeform`](../../util/treeform/README.md)'s `Tree`, as `tests/conformance/tools/tree.jl` writes JuliaSyntax's: trivia goes, heads keep their flags (`call-i`, `tuple-p`, `toplevel-;`), and each leaf is its text. It is layer 2 of [#755](https://github.com/crutcher/verne/issues/755), proved equal to its spec. [`tests/conformance/projection`](../../../tests/conformance/projection/README.md) checks it against Julia on the parse corpus, and layer 3 is to make parse tests pairs of a source and its `.tree`.
+`project(src, nodes)` gives the tree that JuliaSyntax's `SyntaxNode` shows of the parser's green tree, in [`treeform`](../../util/treeform/README.md)'s `Tree`, as `tests/conformance/tools/tree.jl` writes JuliaSyntax's: trivia goes, heads keep their flags (`call-i`, `tuple-p`, `toplevel-;`), and each leaf is its text, or a number's value as Julia's `repr` writes it. It is layer 2 of [#755](https://github.com/crutcher/verne/issues/755), proved equal to its spec. [`tests/conformance/projection`](../../../tests/conformance/projection/README.md) checks it against Julia on the parse corpus, and layer 3 is to make parse tests pairs of a source and its `.tree`.
 
 **Use it when** a test or a tool needs the parser's tree as Julia shows it, or as text that reads back (`treeform::write`).
 
-**Not for** the lossless tree, with trivia and spans: that is `syntax`'s nodes, and their green text is [`syntax_matchers`](../syntax/matchers/README.md)'. Nor for the values of literals, which it doesn't read yet (#69, #70).
+**Not for** the lossless tree, with trivia and spans: that is `syntax`'s nodes, and their green text is [`syntax_matchers`](../syntax/matchers/README.md)'. Nor for the values of strings and characters, which it doesn't read yet (#70).
 
 ```rust
 use syntax_treeform::project;
@@ -34,20 +34,22 @@ match project(src, &nodes) {
 - **An error leaf** is a node with no children, its head in parentheses: `(error)`, `(error-t)`, `(ErrorInvalidOperator)`.
 - **Another leaf** is its text (`leaf_text`):
   - a name or an operator: the name Julia makes of it, [`normalize`](../../util/normalize/README.md)'s `symbol_of` (NFC and Julia's fold, so `·` is `⋅`);
-  - a keyword or a number: its text as it is;
+  - a keyword: its text as it is;
+  - a number: its value as `repr` writes it (`number_text`, [`specs/Number.antt`](specs/Number.antt), from `syntax::literal`'s readers). A decimal integer is signed decimal (`1_000` is `1000`, `+1` is `1`). A `0x`, `0b` or `0o` literal is its unsigned type's hex, padded to the type's width, the type picked from the digits written as `parse_uint_literal` picks it (`0b101` is `0x05`, `0o400` is `0x0100`); past a `UInt128` it is a `BigInt` in decimal. A `Float64` is rounded once to binary64 (`nat`'s `ratio_to_f64_bits`) and printed as Julia prints it (`base`'s `print_float`, shortest digits): `1e3` is `1000.0`, `1e-400` is `0.0`. A `Float32` keeps its text (#1523), as does a float whose net exponent is past 5000;
   - a string or a command: its text in `"`, and a character in `'`, with a raw line break as `\n`;
   - a string macro's name: `@r_str`, a command macro's `@x_cmd`, and the empty placeholder of a `catch` with no name `□`;
   - any other token, kept in an error: `✘`, Julia's value that doesn't read.
 - The walk reads the nodes in postorder with two stacks, the subtrees read so far (`items`: how many nodes are under each root, and where its trees start) and their trees. An inner node takes as many items as it has descendants, and its children are their trees. `project` is `None` when a node claims more descendants than the items before it hold, or when what is left at the end isn't one tree.
 
-**Leaves are their text, not their values.** JuliaSyntax shows a literal's value (`repr`), so where reading it changes it, the trees differ (#69, #70):
+**Some leaves are their text, not their values.** JuliaSyntax shows a literal's value (`repr`), so where reading it changes it, the trees differ (#70, #1523):
 
-- a number: `1_000` for `1000`, `1e3` for `1000.0`, `0b101` for `0x05`, `+1` for `1`;
+- a `Float32`: `1f-2` for `0.01f0`, `1f-50` for `0.0f0` (#1523; `2.5f0` agrees, being its own `repr`);
+- a float literal past 5000 in its net exponent: Julia has `ErrorNumericOverflow`, or `0.0`, where the projection keeps the text;
 - a string or a character with escapes other than `\n` (`'\x41'` for `'A'`), or with a `"` or `$` that `repr` escapes (inside triple quotes);
 - a raw string, whose backslashes `repr` escapes;
 - an operator with no text (a synthetic token) is `Symbol(untokenize(kind))` in Julia, and empty here. None of the corpus has one.
 
-Where the values are read (#69's `syntax::literal`, and #70's escapes), `leaf_text` is to show them as `repr` does; [`tests/conformance/projection/known_differences.txt`](../../../tests/conformance/projection/known_differences.txt) lists the files that differ now, by cause.
+Where #70's escapes are read, `leaf_text` is to show strings and characters as `repr` does; [`tests/conformance/projection/known_differences.txt`](../../../tests/conformance/projection/known_differences.txt) lists the files that differ now, by cause.
 
 **Leaves the form can't hold.** `var"(a"` and `var" a"` give leaves that start with `(` and with a space, and a raw `var"…"` can hold a line break: `treeform`'s `well_formed` refuses them, and JuliaSyntax's own `.tree` of them doesn't read back either. The projection gives them as they are, so `treeform::write` writes a text that `read` doesn't give back. A check checks `well_formed`'s conditions first.
 
@@ -61,10 +63,10 @@ By `treeform`'s `write-injective`, that is `t ≡ u` when both are well formed (
 
 ## How it is checked
 
-- **Proofs:** every function is total, never panics, and is proved equal to its spec when the crate is built (`bazel build //crates/verne/syntax_treeform`): `project` to `specs.project`, `head_text` to `specs.head_text`, `error_head` to `specs.error_head`. The loops' invariants are in [`proofs/Invariants.antt`](proofs/Invariants.antt), and the steps the tactic doesn't take (a pop from a list read from its end, an item taken off the stack, a tree moved) are lemmas in [`proofs/Steps.antt`](proofs/Steps.antt). The claims are listed in [`PROOFS.md`](PROOFS.md).
+- **Proofs:** every function is total, never panics, and is proved equal to its spec when the crate is built (`bazel build //crates/verne/syntax_treeform`): `project` to `specs.project`, `head_text` to `specs.head_text`, `error_head` to `specs.error_head`, and a number's leaf to `Number.number_text`. The loops' invariants are in [`proofs/Invariants.antt`](proofs/Invariants.antt), and the steps the tactic doesn't take (a pop from a list read from its end, an item taken off the stack, a tree moved) are lemmas in [`proofs/Steps.antt`](proofs/Steps.antt), and the digit loops' (`decimal_go`'s fuel doesn't matter past the number itself) and the number's cases in [`proofs/Number.antt`](proofs/Number.antt). The claims are listed in [`PROOFS.md`](PROOFS.md).
 - **Planted bugs:** a misspelled head name, `\n` escaped as `\t`, an item as big as the count taken, `parens` around two children spliced, and a flag bit read as its complement each failed the build.
-- **Tests** ([`src/tests.rt`](src/tests.rt)): small programs, each projected and written, against what `tree.jl` gives for them under Julia 1.14.0-rc1; every head suffix, including those the corpus doesn't reach (`nrow-255`, `module-bare`, `<:-,`); and nodes that aren't one tree, or that a tombstone splices.
-- **Against Julia:** [`tests/conformance/projection`](../../../tests/conformance/projection/README.md) projects each of the parse corpus's 320 programs and compares it with the `.tree` file that `tree.jl` wrote: 302 agree, and the 18 others are known differences, by cause.
+- **Tests** ([`src/tests.rt`](src/tests.rt)): small programs, each projected and written, against what `tree.jl` gives for them under Julia 1.14.0-rc1; every head suffix, including those the corpus doesn't reach (`nrow-255`, `module-bare`, `<:-,`); nodes that aren't one tree, or that a tombstone splices; and numbers of each kind, against JuliaSyntax's leaves for them (`Int128` and `BigInt`, each unsigned width, octal's value test, floats plain and in `e` form, underflow, `-0.0`).
+- **Against Julia:** [`tests/conformance/projection`](../../../tests/conformance/projection/README.md) projects each of the parse corpus's 320 programs and compares it with the `.tree` file that `tree.jl` wrote: 307 agree, and the 13 others are known differences, by cause.
 - **Not proved:** that the spec is JuliaSyntax's: the corpus checks that. Mutation runs (`tools/python/mutants.py`) haven't been run.
 
 ## Pitfalls

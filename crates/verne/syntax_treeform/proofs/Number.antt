@@ -1,0 +1,130 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Number ⦃this_target : ThisTarget⦄ where
+
+-- A number's leaf (#1513): the digit loops, which push the least significant digit first and then
+-- read the digits back reversed, and the value's cases.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.syntax_treeform.crate.needs use number-push_reversed-loop-k-preserved-goal, number-push_whole-loop-x-preserved-goal,
+    number-number_text-returns-then-single-in_reach-goal, number-number_text-returns-goal, number-float64_value-ratio_to_f64_bits-bits-requires-goal
+from Rattle.syntax_treeform.specs.Number use number_text, value_repr, float_repr, in_reach, float64_value
+from Rattle.syntax.specs.Literal use IntLiteral, leaf_value
+from Rattle.syntax.specs.Validate use Scaled
+from Rattle.syntax.types use literal-Value as Value, Int, Float as FloatValue
+from Rattle.lexer.types use token-Kind as Kind
+from Rattle.base.specs.Print use print_float
+from Rattle.core.specs.Numbers.F64 use to_bits
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, not, true, false, ◌||◌
+from Rattle.base.specs.Print use decimal_go
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.facts.specs.Lemmas.Lists use snoc-rev
+from native.List use drop
+from native.Nat use one-le-pow
+from std.List use List, [], ◌∷◌, ◌++◌, reverse, reverse-cons, append_assoc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+
+-- `decimal_go` at 0 gives what was read, with any fuel.
+pub decimal-zero : (f : ℕ) (acc : List ℕ) → decimal_go f 0 acc ≡ acc
+decimal-zero zero acc = refl
+decimal-zero (suc f) acc = refl
+
+-- Fuel past `n` doesn't change `n`'s digits: each digit takes one, and `n` has fewer digits than itself.
+pub decimal-fuel : (f g n : ℕ) (acc : List ℕ) → n ≤ f → n ≤ g → decimal_go f n acc ≡ decimal_go g n acc
+decimal-fuel zero g n acc nf ng =
+    let z : n ≡ 0 = omega only (nf) in
+    grind (z, decimal-zero g acc)
+decimal-fuel (suc f) zero n acc nf ng =
+    let z : n ≡ 0 = omega only (ng) in
+    grind (z, decimal-zero (suc f) acc)
+decimal-fuel (suc f) (suc g) n acc nf ng =
+    let c : (n ≡ 0) ⊎ (0 < n) = omega in
+    elim c [
+    | inl z ↦ grind (z, decimal-zero (suc f) acc, decimal-zero (suc g) acc)
+    | inr nz ↦
+        let rest = decimal-fuel f g (n / 10) ((48 + n % 10) ∷ acc) (omega only (nf, nz)) (omega only (ng, nz)) in
+        grind (nz, rest)
+    ]
+
+-- One digit of `x`, with `x` itself as the fuel.
+pub decimal-self-step : (x : ℕ) (acc : List ℕ) → 0 < x → decimal_go x x acc ≡ decimal_go (x / 10) (x / 10) ((48 + x % 10) ∷ acc)
+decimal-self-step zero acc nz = absurd (omega only (nz))
+decimal-self-step (suc y) acc nz =
+    let step : decimal_go (suc y) (suc y) acc ≡ decimal_go y (suc y / 10) ((48 + suc y % 10) ∷ acc) = grind (nz) in
+    step ∙ decimal-fuel y (suc y / 10) (suc y / 10) ((48 + suc y % 10) ∷ acc) (omega only) (omega only)
+
+pub number-push_reversed-loop-k-preserved {𝓁} : number-push_reversed-loop-k-preserved-goal {𝓁}
+number-push_reversed-loop-k-preserved known =
+    let inv = known.loop-k.invariant in
+    let ds = known.args.ds.now in
+    let k = known.loop-k.k in
+    let next : drop (k - 1) ds ≡ known.element-ds.value ∷ drop k ds =
+      drop_next ds (k - 1) (grind (known.element-ds.is, known.k.is)) ∙ ap (λ i. known.element-ds.value ∷ drop i ds) (omega only (known.loop-k-test.is)) in
+    grind (inv, next, reverse-cons known.element-ds.value (drop k ds), append_assoc, known.push.ensures.value, known.k.is,
+      known.loop-k-test.is)
+
+pub number-push_whole-loop-x-preserved {𝓁} : number-push_whole-loop-x-preserved-goal {𝓁}
+number-push_whole-loop-x-preserved known =
+    let inv = known.loop-x.invariant in
+    let x = known.loop-x.x in
+    let nz : 0 < x = grind (known.loop-x-test.is, known.is_zero-2.ensures.value) in
+    let step = decimal-self-step x (reverse known.loop-x.ds) nz in
+    grind (inv, step, snoc-rev known.loop-x.ds (48 + x % 10), known.push-2.ensures.value, known.divrem_small-q.ensures.quotient,
+      known.divrem_small-q.ensures.remainder)
+
+
+-- ---- The value's cases
+
+-- A number literal's leaf, from its value.
+pub text-value : (k : Kind) (text : List ℕ) (v : Value IntLiteral Scaled) → ltb (length text) (2 ^ 60) ≡ true
+    → leaf_value k text ≡ v → number_text k text ≡ value_repr v text
+text-value k text v short is =
+    ap (λ c. cond c (value_repr (leaf_value k text) text) text) short ∙ ap (λ x. value_repr x text) is
+
+-- A float that keeps its text: a `Float32`, or a value out of reach.
+pub float-kept : (single r neg : Bool) (sc : Scaled) (text : List ℕ) → (single || not r) ≡ true → r ≡ in_reach sc
+    → float_repr single neg sc text ≡ text
+float-kept true r neg sc text h e = refl
+float-kept false true neg sc text h e = absurd (grind (h))
+float-kept false false neg sc text h e = ap (λ b. cond b (print_float (to_bits (float64_value neg sc))) text) (sym e)
+
+-- A float that is shown as Julia prints it.
+pub float-shown : (single r neg : Bool) (sc : Scaled) (text : List ℕ) → (single || not r) ≡ false → r ≡ in_reach sc
+    → float_repr single neg sc text ≡ print_float (to_bits (float64_value neg sc))
+float-shown true r neg sc text h e = absurd (grind (h))
+float-shown false false neg sc text h e = absurd (grind (h))
+float-shown false true neg sc text h e = ap (λ b. cond b (print_float (to_bits (float64_value neg sc))) text) (sym e)
+
+pub number-number_text-returns-then-single-in_reach {𝓁} : number-number_text-returns-then-single-in_reach-goal {𝓁}
+number-number_text-returns-then-single-in_reach known =
+    let text = known.args.text.now in
+    let short : ltb (length text) (2 ^ 60) ≡ true = grind (known.if-len-ge1152921504606846976.is, known.len.ensures.value) in
+    let f = known.in-Float in
+    let main : number_text known.args.k text ≡ text =
+      text-value known.args.k text (FloatValue f.field-0 f.field-1 f.field-2) short (sym known.value_of.ensures.value ∙ f.is)
+        ∙ float-kept f.field-0 known.in_reach.result f.field-1 f.field-2 text known.if-single-in_reach.is known.in_reach.ensures.value in
+    grind (main, known.copy-then-single-in_reach.ensures.value)
+
+pub number-number_text-returns {𝓁} : number-number_text-returns-goal {𝓁}
+number-number_text-returns known =
+    let text = known.args.text.now in
+    let short : ltb (length text) (2 ^ 60) ≡ true = grind (known.if-len-ge1152921504606846976.is, known.len.ensures.value) in
+    elim known.match-value_of.branch [
+    | inl way ↦
+        let i = way.in-Int in
+        let main = text-value known.args.k text (Int i.field-0 i.field-1) short (sym known.value_of.ensures.value ∙ i.is) in
+        grind (main, way.push_int.ensures.value, way.out-is, known.new-out.ensures.value)
+    | inr way ↦
+        let f = way.in-Float in
+        let main : number_text known.args.k text ≡ print_float (to_bits (float64_value f.field-1 f.field-2)) =
+          text-value known.args.k text (FloatValue f.field-0 f.field-1 f.field-2) short (sym known.value_of.ensures.value ∙ f.is)
+            ∙ float-shown f.field-0 way.in_reach.result f.field-1 f.field-2 text way.if-single-in_reach.is way.in_reach.ensures.value in
+        grind (main, way.float64_value.ensures.value, way.print_float.ensures.value, way.out-is, known.new-out.ensures.value)
+    ]
+
+pub number-float64_value-ratio_to_f64_bits-bits-requires {𝓁} : number-float64_value-ratio_to_f64_bits-bits-requires-goal {𝓁}
+number-float64_value-ratio_to_f64_bits-bits-requires known =
+    let b = known.fields_of-sc.base in
+    let pos : 0 < b = grind (known.requires, known.fields_of-sc.is, known.if-is_zero.is, known.is_zero.ensures.value) in
+    grind (known.pow-power.ensures.value, known.from_u64-2.ensures.value, one-le-pow known.match-to_u64.e b pos)

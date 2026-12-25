@@ -1,0 +1,193 @@
+//! A number literal's leaf as JuliaSyntax shows it (#1513): `repr` of its value (`specs/Number.antt`).
+//! Integers in decimal, or as the unsigned type's padded hex; a `Float64` as Julia prints it, through
+//! base's shortest digits.
+
+use base::print::print_float;
+use lexer::token::Kind;
+use nat::Nat;
+use syntax::literal::{int_literal, minus, scaled, sign_width, IntLiteral, Scaled, Value};
+use syntax::stream::same;
+
+ghost { use Rattle.syntax_treeform.specs.Number as n };
+ghost { use Rattle.syntax.specs.Literal as l };
+ghost { from std.List use reverse };
+
+/// A text as it is.
+fn copy(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    s.to_vec()
+}
+
+/// The digits of `ds`, last first, after what `out` holds.
+fn push_reversed(out: &mut Vec<u8>, ds: &[u8])
+    ensures { out.new ≡ out.old ++ reverse ds.now }
+{
+    let mut k = ds.len();
+    while k > 0 {
+        k -= 1;
+        out.push(ds[k]);
+    }
+}
+
+/// `v` in decimal (`n.whole`).
+fn push_whole(out: &mut Vec<u8>, v: &Nat)
+    ensures { out.new ≡ out.old ++ n.whole v.now }
+{
+    if v.is_zero() {
+        out.push(48);
+        return;
+    }
+    // The digits, the least significant first: `decimal_go` builds them the other way round.
+    let mut ds: Vec<u8> = Vec::new();
+    let mut x = v.clone();
+    while !x.is_zero() {
+        let (q, r) = x.divrem_small(10);
+        ds.push(48 + r as u8);
+        x = q;
+    }
+    push_reversed(out, &ds);
+}
+
+/// A hex digit (`n.hex_char`).
+fn hex_char(d: u64) -> u8
+    requires { d < 16 }
+    ensures { result ≡ n.hex_char d }
+{
+    if d < 10 { (48 + d) as u8 } else { (87 + d) as u8 }
+}
+
+/// The lowest `count` hex digits of `v` (`n.hex_go`).
+fn push_hex(out: &mut Vec<u8>, v: &Nat, count: u64)
+    ensures { out.new ≡ out.old ++ n.hex_go count v.now [] }
+{
+    let mut ds: Vec<u8> = Vec::new();
+    let mut x = v.clone();
+    let mut c = count;
+    while c > 0 {
+        let (q, r) = x.divrem_small(16);
+        ds.push(hex_char(r));
+        x = q;
+        c -= 1;
+    }
+    push_reversed(out, &ds);
+}
+
+/// Whether an unsigned literal is a `UInt` of `w` bytes (`n.fits`).
+fn fits(b: u64, nd: u64, v: &Nat, w: u64) -> bool
+    requires { w ≤ 16 }
+    ensures { result ≡ n.fits b nd v.now w }
+{
+    let room = if b == 16 { 2 * w } else if b == 2 { 8 * w } else { (8 * w + 2) / 3 };
+    (nd <= room) & v.less(&Nat::from_u64(1).shl(8 * w))
+}
+
+/// The bytes of an unsigned literal's type, or 0 for a `BigInt` (`n.width`).
+fn width(b: u64, nd: u64, v: &Nat) -> u64
+    ensures { result ≡ n.width b nd v.now }
+{
+    if fits(b, nd, v, 1) {
+        1
+    } else if fits(b, nd, v, 2) {
+        2
+    } else if fits(b, nd, v, 4) {
+        4
+    } else if fits(b, nd, v, 8) {
+        8
+    } else if fits(b, nd, v, 16) {
+        16
+    } else {
+        0
+    }
+}
+
+/// `repr` of an integer literal's value (`n.int_repr`).
+fn push_int(out: &mut Vec<u8>, neg: bool, lit: &IntLiteral)
+    ensures { out.new ≡ out.old ++ n.int_repr neg lit.now }
+{
+    if lit.base == 10 {
+        if neg & !lit.value.is_zero() {
+            out.push(45);
+        }
+        push_whole(out, &lit.value);
+        return;
+    }
+    let w = width(lit.base, lit.digits, &lit.value);
+    if w == 0 {
+        push_whole(out, &lit.value);
+        return;
+    }
+    out.push(48);
+    out.push(120);
+    push_hex(out, &lit.value, 2 * w);
+}
+
+/// Whether a float literal's value is in reach: zero, or a net exponent of at most 5000 (`n.in_reach`).
+fn in_reach(sc: &Scaled) -> bool
+    ensures { result ≡ n.in_reach sc.now }
+{
+    sc.m.is_zero() | (!Nat::from_u64(5000).less(&sc.e) & (sc.base != 0))
+}
+
+/// A float literal's value rounded once to binary64 (`n.float64_value`).
+fn float64_value(neg: bool, sc: &Scaled) -> f64
+    requires { n.in_reach sc.now ≡ true }
+    ensures { result ≡ n.float64_value neg sc.now }
+{
+    if sc.m.is_zero() {
+        return f64::from_bits(Nat::zero().ratio_to_f64_bits(&Nat::from_u64(1), neg));
+    }
+    // In reach, the exponent is at most 5000.
+    let e = match sc.e.to_u64() {
+        Some(e) => e,
+        None => 0,
+    };
+    let power = Nat::from_u64(sc.base).pow(e);
+    let bits = if sc.negative {
+        sc.m.ratio_to_f64_bits(&power, neg)
+    } else {
+        sc.m.mul(&power).ratio_to_f64_bits(&Nat::from_u64(1), neg)
+    };
+    f64::from_bits(bits)
+}
+
+/// A number's leaf: `repr` of its value (`n.number_text`).
+pub fn number_text(k: Kind, text: &[u8]) -> Vec<u8>
+    ensures { result ≡ n.number_text k text.now }
+{
+    if text.len() >= 1152921504606846976 {
+        return copy(text);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    match value_of(k, text) {
+        Value::Int(neg, lit) => push_int(&mut out, neg, &lit),
+        Value::Float(single, neg, sc) => {
+            if single | !in_reach(&sc) {
+                return copy(text);
+            }
+            print_float(&mut out, float64_value(neg, &sc));
+        }
+        Value::None => return text.to_vec(),
+    }
+    out
+}
+
+/// A leaf's value from its kind and its text (`l.leaf_value`).
+fn value_of(k: Kind, text: &[u8]) -> Value
+    requires { length text.now < 2 ^ 60 }
+    ensures { result ≡ l.leaf_value k text.now }
+{
+    let w = sign_width(text);
+    let negative = minus(text);
+    let body = &text[w..];
+    if same(k, Kind::Integer) | same(k, Kind::HexInt) | same(k, Kind::BinInt) | same(k, Kind::OctInt) {
+        return Value::Int(negative, int_literal(body));
+    }
+    if same(k, Kind::Float) {
+        return Value::Float(false, negative, scaled(body));
+    }
+    if same(k, Kind::Float32) {
+        return Value::Float(true, negative, scaled(body));
+    }
+    Value::None
+}

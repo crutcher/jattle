@@ -1,0 +1,92 @@
+-- A number literal's leaf, as JuliaSyntax shows it (#1513): `repr` of the value that `parse_julia_literal`
+-- gives it (JuliaSyntax/src/julia/literal_parsing.jl), from the value Verne's parser reads
+-- (`Literal.leaf_value`: an integer's digits and base, a float's exact `m × base^±e`).
+--
+-- - A decimal integer is an `Int64`, an `Int128` or a `BigInt` (`parse_int_literal`), and `repr` writes
+--   each in decimal, with a `-` if it is negative: `1_000` is `1000`, `+1` is `1`, `-0` is `0`.
+-- - A `0x`, `0b` or `0o` literal is an unsigned integer whose type comes from how many digits were
+--   written, leading zeros too (`parse_uint_literal`; for octal, from the value as well). `repr` writes
+--   it in hex, padded to the type's width (`0b101` is `0x05`, `0o400` is `0x0100`), but a `BigInt`
+--   (more digits than a `UInt128` has) in decimal.
+-- - A `Float64` is the exact value rounded once to binary64, ties to even, and written as Julia's
+--   `string` writes it (`Print.print_float`, from base): `1e3` is `1000.0`, `.5` is `0.5`, `1e-400` is
+--   `0.0`. A net exponent past 5000, which Julia rejects in a nonzero literal as an overflow (or takes
+--   to zero, with a warning), keeps its text, as does a `Float32` (#1523), whose shortest digits base
+--   doesn't have yet.
+-- - Anything else (`true`, `false`) is its text, which is `repr` of its value.
+--
+-- Bytes: 45 is `-`, 48 `0`, 120 `x`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌
+from Rattle.base.specs.Print use decimal_go, print_float
+from Rattle.core.specs.Numbers.F64 use to_bits
+from Rattle.syntax.specs.Literal use IntLiteral, leaf_value
+from Rattle.syntax.specs.Validate use Scaled
+from Rattle.syntax.types use literal-Value as Value, None as NoValue, Int, Float as FloatValue
+from Rattle.lexer.types use token-Kind as Kind
+from RattleIeee.Round use round
+from RattleIeee.Float use Float, binary64
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- `n` in decimal, with no leading zero, and `0` for 0. `n` digits are more than enough for `n`.
+abbrev pub whole : ℕ → List ℕ
+whole n = cond (eqb n 0) (48 ∷ []) (decimal_go n n [])
+
+-- A hex digit, as Julia writes one: `0` to `9`, `a` to `f`.
+abbrev pub hex_char : ℕ → ℕ
+hex_char d = cond (ltb d 10) (48 + d) (87 + d)
+
+-- The lowest `c` hex digits of `n` before `acc`, the most significant first.
+abbrev pub hex_go : ℕ → ℕ → List ℕ → List ℕ
+hex_go zero n acc = acc
+hex_go (suc c) n acc = hex_go c (n / 16) (hex_char (n % 16) ∷ acc)
+
+-- Whether an unsigned literal of `nd` digits in base `b`, with value `v`, is a `UInt` of `w` bytes: a
+-- `UInt8` has room for 2 hex, 8 binary or 3 octal digits, and so on (`parse_uint_literal`). Octal
+-- has more room than bits, so the value must fit as well (`0o400` is a `UInt16`); in hex and binary
+-- the digits' room is exactly the type's, so that test always holds.
+abbrev pub fits : ℕ → ℕ → ℕ → ℕ → Bool
+fits b nd v w =
+    leb nd (cond (eqb b 16) (2 * w) (cond (eqb b 2) (8 * w) ((8 * w + 2) / 3))) && ltb v (2 ^ (8 * w))
+
+-- The bytes of an unsigned literal's type, `UInt8` to `UInt128`, or 0 for a `BigInt`.
+abbrev pub width : ℕ → ℕ → ℕ → ℕ
+width b nd v =
+    cond (fits b nd v 1) 1 (cond (fits b nd v 2) 2 (cond (fits b nd v 4) 4 (cond (fits b nd v 8) 8
+      (cond (fits b nd v 16) 16 0))))
+
+-- `repr` of an integer literal's value: signed decimal for a decimal literal, and otherwise the
+-- unsigned type's hex, `0x` and two digits a byte, or a `BigInt`'s decimal.
+abbrev pub int_repr : Bool → IntLiteral → List ℕ
+int_repr neg l =
+    let v = IntLiteral.value l in
+    let w = width (IntLiteral.base l) (IntLiteral.digits l) v in
+    cond (eqb (IntLiteral.base l) 10) (cond (neg && not (eqb v 0)) (45 ∷ whole v) (whole v))
+      (cond (eqb w 0) (whole v) (48 ∷ 120 ∷ hex_go (2 * w) v []))
+
+-- A float literal's exact value rounded once to binary64: a zero first, whatever its exponent.
+abbrev pub float64_value : Bool → Scaled → Float
+float64_value neg sc =
+    cond (eqb (Scaled.m sc) 0) (round binary64 neg 0 1)
+      (cond (Scaled.negative sc) (round binary64 neg (Scaled.m sc) (Scaled.base sc ^ Scaled.e sc))
+        (round binary64 neg (Scaled.m sc * Scaled.base sc ^ Scaled.e sc) 1))
+
+-- Whether a float literal's value is in reach: zero, or a net exponent of at most 5000 (and a base,
+-- which every literal has).
+abbrev pub in_reach : Scaled → Bool
+in_reach sc = eqb (Scaled.m sc) 0 || (leb (Scaled.e sc) 5000 && not (eqb (Scaled.base sc) 0))
+
+abbrev pub float_repr : Bool → Bool → Scaled → List ℕ → List ℕ
+float_repr single neg sc text =
+    cond (not single && in_reach sc) (print_float (to_bits (float64_value neg sc))) text
+
+abbrev pub value_repr : Value IntLiteral Scaled → List ℕ → List ℕ
+value_repr (Int neg l) text = int_repr neg l
+value_repr (FloatValue single neg sc) text = float_repr single neg sc text
+value_repr NoValue text = text
+
+-- A number's leaf: `repr` of its value. The readers take text shorter than 2^60 bytes, as any is.
+abbrev pub number_text : Kind → List ℕ → List ℕ
+number_text k text = cond (ltb (length text) (2 ^ 60)) (value_repr (leaf_value k text) text) text
