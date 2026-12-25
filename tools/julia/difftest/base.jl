@@ -40,6 +40,12 @@ const OPS = Dict(
     "fptrunc" => (a, b) -> UInt64(reinterpret(UInt32, Core.Intrinsics.fptrunc(Float32, f64(a)))),
     "toword" => (a, b) -> word(Core.Intrinsics.bitcast(Int64, f64(a))),
     "ofword" => (a, b) -> bits(Core.Intrinsics.bitcast(Float64, i64(a))),
+    "ffma" => (a, b, c) -> bits(Core.Intrinsics.fma_float(f64(a), f64(b), f64(c))),
+    "fmuladd" => (a, b, c) -> bits(Core.Intrinsics.muladd_float(f64(a), f64(b), f64(c))),
+    # `fma(x, y, -(x * y))`: the product's rounding error, exact (two_mul's FMA branch), subnormal too;
+    # `skip` when the product is a NaN, whose sign LLVM drops by folding the `-` into a `vfmsub`.
+    "ftwomul" => (a, b) -> isnan(f64(a) * f64(b)) ? "skip" : bits(Core.Intrinsics.fma_float(f64(a), f64(b), -(f64(a) * f64(b)))),
+    "havefma" => (a, b) -> Core.Intrinsics.have_fma(Float64),
     "iltf" => (a, b) -> i64(a) < f64(b),
     "flti" => (a, b) -> f64(a) < i64(b),
     "ieqf" => (a, b) -> i64(a) == f64(b),

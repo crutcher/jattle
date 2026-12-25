@@ -13,12 +13,15 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
 # fffffffffffffffc
 ```
 
-- **Input:** one operation a line, `op a b`, with each operand an `Int64` as its word, or a
+- **Input:** one operation a line, `op a b` (`op a b c` for `ffma` and `fmuladd`), with each operand an `Int64` as its word, or a
   `Float64` as its bits, in hex.
   - `fadd`, `fsub`, `fmul`, `fdiv`, `fneg` (`fneg` ignores `b`), `frem`, `fround` (ignores `b`)
   - the intrinsics (#1539), each against `Core.Intrinsics`' function called compiled, and ignoring `b`
     but for `fcopysign`: `frint`, `fsqrt`, `fabs`, `fceil`, `ffloor`, `ftrunc`, `fcopysign`; `fptosi`
     (a word); `fptrunc` (a Float32's pattern, as a word); `toword` and `ofword` (`bitcast`)
+  - `ffma`, `fmuladd`: `op a b c`, three operands; `ftwomul` (`fma(a, b, -(a * b))`, the product's
+    rounding error, or `skip` when the product is a NaN, whose sign LLVM drops by folding the `-` into
+    a `vfmsub`); `havefma` (`1`)
   - `fshort` (`b` ignored): the shortest digits of the float with `a`'s bits and no sign, and its
     decimal exponent, in decimal: `d e`; `skip` for zero, an infinity or a NaN
   - `printi` (a word), `printb` (`a != 0`), `printn`, `printf` (float bits): the printed bytes, in hex
@@ -30,8 +33,8 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
   - `powmsg`: the message of `ipow`'s `DomainError`, its bytes in hex, or `-` when there is a value
   - `ilt`
   - `ishl`, `isshr`, `iushr` (`b` is the count)
-- **Output:** the result as a word in hex (a float's bits), `1` or `0` for `ilt`, `bpow` and the float
-  comparisons, or `DivideError`, `DomainError` or `InexactError`.
+- **Output:** the result as a word in hex (a float's bits), `1` or `0` for `ilt`, `bpow`, `havefma` and the float
+  comparisons, `skip` for `ftwomul` of a NaN product, or `DivideError`, `DomainError` or `InexactError`.
 - **A line of fewer than three words gives no output line,** so the answers no longer line up with
   the input; `difftest.py` stops when the counts differ.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.

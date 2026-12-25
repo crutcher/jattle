@@ -16,7 +16,7 @@ from std.Bool use not
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, true, false, ◌&&◌
 from Prim.Native.Nat use ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌+◌
-from RattleIeee.Arithmetic use add, sub, mul, div, sqrt, to_whole, toward_positive, toward_negative, toward_zero, ties_even
+from RattleIeee.Arithmetic use add, sub, mul, div, mul_add, sqrt, to_whole, toward_positive, toward_negative, toward_zero, ties_even
 from RattleIeee.Convert use rounded
 from RattleIeee.Float use binary32
 use RattleIeee.Bits as ib
@@ -186,7 +186,11 @@ fmod x y =
 -- - `fptosi` of a NaN, an infinity, or a float out of the Int64 range is `typemin(Int64)` (x86's
 --   `cvttsd2si`; Profile: LLVM calls it poison).
 -- - `fptrunc` of a NaN keeps its sign and the top 22 bits of its payload, quieted (Profile).
--- - `fma`'s rule is its own (`ffma`, below).
+-- - `fma_float` and `muladd_float` give their first NaN operand, quieted (`julia3`, below), but the class
+--   is their own: a lone NaN operand is Profile, and several are Any. Which of two NaN factors x86's
+--   `vfmadd` gives depends on how LLVM assigns the operands to registers: the first's in the difftest's
+--   oracle, at `-O0` and under `-C x86-64`, the second's in a `@noinline` function at the default
+--   `-O1` and `-O2` (#1539).
 -- Julia's interpreter, which runs some top-level code, calls C for an intrinsic instead: there `ceil`
 -- keeps a signalling NaN, `fptosi` of 1e300 is 0 and `muladd_float` is not fused. Verne gives the
 -- compiled answers.
@@ -228,3 +232,22 @@ abbrev pub fptrunc : Float → ℕ
 fptrunc x =
     cond (is_nan x) (to_bits x / 2 ^ 63 * 2 ^ 31 + 2143289344 + to_bits x % 2 ^ 51 / 2 ^ 29)
       (ib.to_bits binary32 (rounded binary32 x))
+
+-- `fma_float`'s result as Julia gives it, from its operands and IEEE's result `r`: the first NaN operand,
+-- quieted (several NaN operands are Any, above); else the default NaN for an invalid one (`Inf * 0 + 1`).
+abbrev pub julia3 : Float → Float → Float → Float → Float
+julia3 a b c r =
+    cond (is_nan a) (quiet a) (cond (is_nan b) (quiet b) (cond (is_nan c) (quiet c) (cond (is_nan r) default_nan r)))
+
+-- `fma_float(a, b, c)`: `a * b + c` exact, rounded once (RattleIeee's `mul_add`).
+abbrev pub ffma : Float → Float → Float → Float
+ffma a b c = julia3 a b c (mul_add binary64 a b c)
+
+-- `muladd_float`: fused, as the reference (with FMA) compiles a lone call, so `ffma` (#1539). A
+-- `muladd` in copied Base code follows the fusion map instead (#1541).
+abbrev pub fmuladd : Float → Float → Float → Float
+fmuladd a b c = ffma a b c
+
+-- `have_fma(Float64)`: the reference's CPU has FMA.
+abbrev pub have_fma : Bool
+have_fma = true
