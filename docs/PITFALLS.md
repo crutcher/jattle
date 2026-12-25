@@ -433,6 +433,10 @@ belongs to.
   constructor adds an alternative, and each `elim` over it must split its last one (#653, #656).
   `bun tools/typescript/src/split_default.ts --name in_default-X --times N FILE` does it; run `.dev` first to see which
   lists fail.
+  A goal the tactic proved alone can fail too, with no `elim` to split: ast's seventh `Expr`
+  constructor (`Quoted`, #1407) pushed lower's `struct_of`, a nested `match` whose `_` arm covered
+  `Expr`'s and `Lit`'s other constructors, past the tactic's search. Move the nested pattern into a
+  helper with its own spec (`mutable_of`), so each goal splits one type.
 - **An alias in a spec the Rattle tactic unfolds can push a contract past its search.** Writing
   syntax's `modify` as `ix_modify` (facts' copy, #864) made `stream-glue_two`'s goal fail, though it
   never calls `modify`: one more unfolding step was enough. Keep such a spec function written out

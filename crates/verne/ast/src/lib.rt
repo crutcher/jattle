@@ -76,6 +76,9 @@ pub enum Expr {
     App(Box<(Expr, Expr)>),
     /// A head named by its text, as an updating operator's (`+=`).
     Named(Vec<u8>, Span),
+    /// Julia's `QuoteNode` (#296 layer 6): `a.b`'s second argument, and a quote of one name or
+    /// literal (`:x`).
+    Quoted(Box<Expr>),
 }
 
 impl Model for Expr {
@@ -86,6 +89,7 @@ impl Model for Expr {
     ghost Kw = { specs.kw };
     ghost App = { λ pair. specs.app pair.0 pair.1 };
     ghost Named = { specs.named };
+    ghost Quoted = { specs.quoted };
 }
 
 /// A literal, copied.
@@ -112,6 +116,7 @@ pub fn copy_expr(e: &Expr) -> Expr
         Expr::Kw => Expr::Kw,
         Expr::App(p) => Expr::App(Box::new((copy_expr(&p.0), copy_expr(&p.1)))),
         Expr::Named(t, sp) => Expr::Named(t.clone(), *sp),
+        Expr::Quoted(x) => Expr::Quoted(Box::new(copy_expr(x))),
     }
 }
 
@@ -335,6 +340,10 @@ pub enum Rule {
     Filter,
     /// `ncat`, `nrow` and `typed_ncat`: the dimension, first (second after `typed_ncat`'s type).
     Ncat,
+    /// `a.b`: the second argument a `QuoteNode` (#296 layer 6).
+    Dot,
+    /// A quote of one name or literal is a `QuoteNode`; `:(.=)` is `:.=`.
+    Quote,
 }
 
 impl Model for Rule {
@@ -368,6 +377,8 @@ impl Model for Rule {
     ghost Generator = { specs.r_generator };
     ghost Filter = { specs.r_filter };
     ghost Ncat = { specs.r_ncat };
+    ghost Dot = { specs.r_dot };
+    ghost Quote = { specs.r_quote };
 }
 
 /// A node's rule: the table (`specs.rule_of`).
@@ -461,6 +472,12 @@ pub fn rule_of(n: &Node) -> Rule
     if same_head(h, Head::Ncat) | same_head(h, Head::Nrow) | same_head(h, Head::TypedNcat) {
         return Rule::Ncat;
     }
+    if same_head(h, Head::Token(Kind::Dot)) {
+        return Rule::Dot;
+    }
+    if same_head(h, Head::Token(Kind::KwQuote)) {
+        return Rule::Quote;
+    }
     Rule::Plain
 }
 
@@ -499,6 +516,8 @@ fn inner_expr(n: &Node, c: &Node, sp: Span, rev: Vec<Expr>) -> Expr
         Rule::Generator => gen_node(sp, rev),
         Rule::Filter => filter_expr(fold(Expr::Head(n.head, sp), rev)),
         Rule::Ncat => ncat_node(n, sp, rev),
+        Rule::Dot => dot_expr(n.head, sp, rev),
+        Rule::Quote => quote_expr(n, sp, rev),
     }
 }
 
@@ -1477,10 +1496,14 @@ fn macro_sym(sp: Span, e: Expr) -> Expr
                     let (h, a) = *q;
                     match h {
                         Expr::Head(hd, hs) => match b {
-                            Expr::Sym(t, ts) => {
-                                let name = if same_head(hd, Head::Token(Kind::Dot)) { macro_text(t) } else { t };
-                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, hs), a))), Expr::Sym(name, ts))))
-                            }
+                            Expr::Quoted(x) => match *x {
+                                Expr::Sym(t, ts) => {
+                                    let name = if same_head(hd, Head::Token(Kind::Dot)) { macro_text(t) } else { t };
+                                    let q = Expr::Quoted(Box::new(Expr::Sym(name, ts)));
+                                    Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, hs), a))), q)))
+                                }
+                                other => Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, hs), a))), Expr::Quoted(Box::new(other))))),
+                            },
                             other => Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, hs), a))), other))),
                         },
                         other => Expr::App(Box::new((Expr::App(Box::new((other, a))), b))),
@@ -1566,27 +1589,12 @@ fn module_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
     fold(Expr::Head(n.head, sp), all)
 }
 
-/// A quoted name as the name (`specs.unquote`).
+/// A `QuoteNode` as what it holds (`specs.unquote`).
 fn unquote(e: Expr) -> Expr
     ensures { result ≡ specs.unquote e }
 {
     match e {
-        Expr::App(p) => {
-            let (f, a) = *p;
-            match f {
-                Expr::Head(h, hs) => match a {
-                    Expr::Sym(t, ts) => {
-                        if same_head(h, Head::Token(Kind::KwQuote)) {
-                            Expr::Sym(t, ts)
-                        } else {
-                            Expr::App(Box::new((Expr::Head(h, hs), Expr::Sym(t, ts))))
-                        }
-                    }
-                    other => Expr::App(Box::new((Expr::Head(h, hs), other))),
-                },
-                g => Expr::App(Box::new((g, a))),
-            }
-        }
+        Expr::Quoted(x) => *x,
         other => other,
     }
 }
@@ -2009,6 +2017,103 @@ fn ncat_node(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
     let k = if j <= args.len() { j } else { args.len() };
     args.insert(k, dim_expr(n, sp));
     apply_all(Expr::Head(n.head, sp), args)
+}
+
+// ---- Leaf values (#296 layer 6): `QuoteNode`
+
+/// Whether an expression is a `QuoteNode` or a `quote` node (`specs.is_quote`).
+fn is_quote(e: &Expr) -> bool
+    ensures { result ≡ specs.is_quote e.now }
+{
+    match e {
+        Expr::Quoted(_) => true,
+        other => has_head(Head::Token(Kind::KwQuote), other),
+    }
+}
+
+/// `a.b`, from its arguments given the latest first (`specs.dot_expr`): the second a `QuoteNode`,
+/// unless it is one or a `quote` already.
+fn dot_expr(h: Head, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.dot_expr h sp (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 2 {
+        return fold(Expr::Head(h, sp), rest);
+    }
+    let Some(a) = rest.pop() else { return Expr::Kw };
+    let Some(b) = rest.pop() else { return Expr::Kw };
+    let q = if is_quote(&b) { b } else { Expr::Quoted(Box::new(b)) };
+    Expr::App(Box::new((Expr::App(Box::new((Expr::Head(h, sp), a))), q)))
+}
+
+/// Whether a name is a syntactic operator's (`specs.syntactic`): `&&`, `||`, `.`, `...`, `->`, `=`
+/// and `:=`.
+fn syntactic(t: &Vec<u8>) -> bool
+    ensures { result ≡ specs.syntactic t.now }
+{
+    same_text(t, b"&&") | same_text(t, b"||") | same_text(t, b".") | same_text(t, b"...") | same_text(t, b"->")
+        | same_text(t, b"=") | same_text(t, b":=")
+}
+
+/// A quote's argument (`specs.quote_fix`): a one-argument `.` over a syntactic operator is the dotted
+/// name; over another name, only in a `:` quote and without parentheses.
+fn quote_fix(n: &Node, e: Expr) -> Expr
+    ensures { result ≡ specs.quote_fix n.now e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            match f {
+                Expr::Head(h, dsp) => match a {
+                    Expr::Sym(t, ts) => {
+                        let colon = (n.flags / 256) % 2 == 1;
+                        if syntactic(&t) {
+                            dot_name(Expr::App(Box::new((Expr::Head(h, dsp), Expr::Sym(t, ts)))))
+                        } else if colon {
+                            coalesce(Expr::App(Box::new((Expr::Head(h, dsp), Expr::Sym(t, ts)))))
+                        } else {
+                            Expr::App(Box::new((Expr::Head(h, dsp), Expr::Sym(t, ts))))
+                        }
+                    }
+                    other => Expr::App(Box::new((Expr::Head(h, dsp), other))),
+                },
+                g => Expr::App(Box::new((g, a))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Whether a quote of an expression is a `QuoteNode` (`specs.atom`): a name, or a literal but a `Bool`.
+fn atom(e: &Expr) -> bool
+    ensures { result ≡ specs.atom e.now }
+{
+    match e {
+        Expr::Sym(_, _) => true,
+        Expr::Lit(l, _) => match l {
+            Lit::Bool(_) => false,
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+/// A quote, from its arguments given the latest first (`specs.quote_expr`): of one name or literal, a
+/// `QuoteNode`; else the `quote` node.
+fn quote_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.quote_expr n.now sp (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 1 {
+        return fold(Expr::Head(n.head, sp), rest);
+    }
+    let Some(a) = rest.pop() else { return Expr::Kw };
+    let b = quote_fix(n, a);
+    if atom(&b) {
+        Expr::Quoted(Box::new(b))
+    } else {
+        Expr::App(Box::new((Expr::Head(n.head, sp), b)))
+    }
 }
 
 /// The `Expr` of a tree (`specs.to_expr`): none unless the nodes are one tree with an `Expr`. The

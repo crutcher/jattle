@@ -17,7 +17,8 @@ printf 'expr %s\n' $(printf '1 + x * 2' | xxd -p) | bazel-bin/crates/verne/ast/d
     `ast::to_expr` of the nodes.
   - `symbol t`: `normalize::symbol_of(t)`, the name Julia makes of `t` (#527).
 - **Output:** the `Expr` as an S-expression: `(head arg ...)`, a symbol as `:name`, an integer in
-  decimal, `true` or `false`, and `float` for a float (until floats are rounded, #289). `error` when
+  decimal, `true` or `false`, `float` for a float (until floats are rounded, #289), and a `QuoteNode`
+  as `(QuoteNode x)` (#296 layer 6). `error` when
   the parse has an error, `none` when there is no `Expr`. For `symbol`, the name's bytes in hex.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.
 

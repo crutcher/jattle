@@ -10,6 +10,8 @@ sx(x::AbstractFloat) = "float"
 # A string as `s` and its bytes in hex; a character as `c` and its 32 bits in eight hex digits (#70).
 sx(x::String) = "s" * bytes2hex(codeunits(x))
 sx(x::Char) = "c" * string(reinterpret(UInt32, x), base = 16, pad = 8)
+# A `QuoteNode` as `(QuoteNode x)` (#296 layer 6).
+sx(x::QuoteNode) = "(QuoteNode " * sx(x.value) * ")"
 sx(e::Expr) = "(" * join([string(e.head); [sx(a) for a in e.args if !(a isa LineNumberNode)]], " ") * ")"
 sx(x) = "?" * string(typeof(x))
 

@@ -780,7 +780,9 @@ def gen_call_program(c):
     """The rewrites of calls (#296 layer 3), for ast's conversion: a prefix `dotcall` (`f.(x; k=1)`) and
     an operator's (`x .+ y`, `.!x`), postfix `'` and `'ᵀ`, juxtaposition (`2x`), `.op=`, comparisons
     with dotted operators, a one-argument `.` first in a call or `curly` (in parentheses or not) and
-    elsewhere, and `do` blocks after calls, with `parameters` and nested in another call."""
+    elsewhere, and `do` blocks after calls, with `parameters` and nested in another call; and
+    `QuoteNode`s (layer 6): `a.b`'s name, also called (`f.a(x)`) or quoted already (`x.:y`), and quotes
+    of names, literals, expressions and dotted operators, coalesced (`:(.=)`, `:.+`) or not (`:(.+)`)."""
     name = lambda: [b"a", b"b", b"x", b"y1"][c.draw(3)]
     dot_op = lambda: [b"+", b"*", b"-", b"==", b"<", b"|>", b"\\", b"^"][c.draw(7)]
 
@@ -805,8 +807,23 @@ def gen_call_program(c):
         params = [b"", b" " + name(), b" " + name() + b", " + name(), b" (" + name() + b", " + name() + b")"][c.draw(3)]
         return b" do" + params + b"\n " + atom() + b"\nend"
 
+    def quoted():
+        k = c.draw(3)
+        if k == 0:
+            return [b"a.b", b"a.b.c", b"x.:y", b"x.:(.+)", b"x.:(.=)", b"a.$b", b'a."b"', b"A.B.y1"][c.draw(7)]
+        if k == 1:
+            return name() + b"." + name() + b"(" + args() + b")"
+        if k == 2:
+            return b":" + [name(), b"1", b"2.5", b"true", b"(" + name() + b")", b"(" + name() + b".b)", b"(:" + name() + b")",
+                           b'"s"', b"'c'", b"(" + atom() + b" + 1)"][c.draw(9)]
+        # A dotted operator: a syntactic one's (`.=`, `.&&`) is coalesced, in parentheses too.
+        op = [b"=", b"&&", b"||", b":=", b"+", b"-", b"~", b"==", b"::"][c.draw(8)]
+        return [b":(." + op + b")", b":." + op, b"f(:(." + op + b"))", b":(." + op + b")(1)"][c.draw(3)]
+
     def expr():
-        k = c.draw(12)
+        k = c.draw(13)
+        if k == 12:
+            return quoted()
         if k == 0:
             return b"f.(" + args() + b")"
         if k == 1:
@@ -852,8 +869,8 @@ def gen_name_program(c):
         return [name(), b"1", b"g(" + name() + b")", b"(" + name() + b" + 1)"][c.draw(3)]
 
     def macro():
-        # `@A.m` waits on QuoteNode (layer 6): Julia quotes the `@m`.
-        m = [b"@m", b"@.", b"@show"][c.draw(2)]
+        # Through a dotted name, Julia quotes the macro's name: `(. A (QuoteNode @m))` (layer 6).
+        m = [b"@m", b"@.", b"@show", b"@A.m", b"A.@m", b"@A.B.m", b"A.@.", b"@A.:m"][c.draw(7)]
         k = c.draw(4)
         if k == 4:
             # String and command macros; `A.c`…`` keeps Julia's `@cmd` call, which waits on GlobalRef.
