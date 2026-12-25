@@ -24,7 +24,7 @@ lists them).
 
 | File | What it defines |
 |---|---|
-| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `negative` and `literal_power`, whether an expression is a power by a negative literal (`x^-1`, `x ^= -1`), which Julia lowers as `Base.literal_pow`'s (#940); `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, the head table (#296: `Rule`, one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows; `rule_of`, every head's rule; `rewrite`, and `inner_expr` by it; the rows: `Row`, `row_of`, `fix_args`, `reorder` with `gather`), the M5 rules (`op_eq`, `first_arg` with `first_rule`: `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), strings and characters (#70: `str_or`, `char_or`, `is_raw`, and `_string_to_Expr`'s `is_str`, `join2`, `glue`, `join_go`, `join_strs`, `string_of`), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
+| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `negative` and `literal_power`, whether an expression is a power by a negative literal (`x^-1`, `x ^= -1`), which Julia lowers as `Base.literal_pow`'s (#940); `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, the head table (#296: `Rule`, one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows; `rule_of`, every head's rule; `rewrite`, and `inner_expr` by it; the rows: `Row`, `row_of`, `fix_args` with `coalesce` and `in_parens`, `reorder` with `gather`; the rewrites of calls, #296 layer 3: `call_rule` with `prime_of`, `split_do`, `with_do` and `call_head`, `juxtapose`, `op_eq`'s dotted names, `dot_ops`), the M5 rules (`op_eq`, `first_arg` with `first_rule`: `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), strings and characters (#70: `str_or`, `char_or`, `is_raw`, and `_string_to_Expr`'s `is_str`, `join2`, `glue`, `join_go`, `join_strs`, `string_of`), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
 
 The conversion is a stack machine over the postorder, and an inner node is built by its head's rule
 in one table (#296): `rule_of` gives each head a `Rule`, and `rewrite` applies it. The survey on #296
@@ -54,13 +54,27 @@ node gives what it holds, as parentheses do. A command (`cmdstring`) stays its g
 
 The rows (#296 layer 2), JuliaSyntax's `fixup_Expr_child` and `_reorder_parameters!`: a call,
 `dotcall`, `macrocall`, `ref`, `curly`, `tuple`, `vect` and `braces` fix their arguments by their
-head's `Row` (`row_of`). In a prefix call or `dotcall` (the PREFIX_CALL flag) and in `ref`, an `=`
+head's `Row` (`row_of`), under the rules `r_call` (the first three) and `r_args`. In a prefix call or `dotcall` (the PREFIX_CALL flag) and in `ref`, an `=`
 argument after the first is a keyword argument, `(kw x v)`, in parentheses too (#307; `kw` is an
 `Expr` of its own, as no green node is one). A `parameters` argument's `=` children are `kw` under
 every head but `ref`, `curly`, `vect` and `braces` (#327). The trailing `parameters` arguments nest
 from the end, each into the one before it (`f(a; b; c)` is `(call f (parameters (parameters c) b)
 a)`), and the one they make goes second, after the callee, or first in a `tuple`, `vect` or `braces`
-(`reorder`).
+(`reorder`). A one-argument `.` over a name first in a call, `dotcall` or `curly` is the dotted name
+(`.+(1, 2)` is `(call .+ 1 2)`, `coalesce`), unless it is in parentheses (`(.+)(1, 2)` keeps `(. +)`):
+`parens` gives such a `.` its own span (`in_parens`), which ends after the name.
+
+The rewrites of calls (#296 layer 3, `call_rule`), `_node_to_expr`'s branches for `call`, `dotcall`
+and `macrocall`: an infix or postfix operator call puts its operator first, `dotcall`s too; the adjoint
+`x'` is `(' x)`, and another postfix operator a call (`(call 'ᵀ x)`); a `do` block, the last of two or
+more arguments, is taken off as its lambda (`(-> (tuple y) body)`, `split_do`) before the `parameters`
+are placed, and the call goes inside a `do` with it, `(do (call f x) (-> …))`: the green `do` holds a
+`tuple` first and the lifted one a call, which tells them apart (`is_lambda`); a prefix `dotcall`
+`f.(x)` is `(. f (tuple x))`, and an operator's, `x .+ y` or `.!x`, a call of the dotted name
+`.+` (`call_head`). Also: `2x` is `(call * 2 x)` (`juxtapose`), `x .+= y` is `(.+= x y)` (`op_eq`, the
+name dotted), and a comparison's dotted operators, `(. <)`, are their names, `.<` (`dot_ops`). A
+`:` quote's coalescing of `.` waits on `QuoteNode` (layer 6), as only a quote can hold `.=` or `.&&`
+alone.
 
 The rules for M5's heads (#332), from `_node_to_expr`: `a ? b : c` is `(if a b c)`; `x += y`, whose
 green node is `op=` over `x`, `+` and `y`, is `(+= x y)`, a `Named` head, and an `op=` over its
@@ -85,8 +99,10 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
 - **Tests** (`src/tests.rt`, #1189): `to_expr`, through `from_source`, on a statement of each rule
   above: infix and prefix calls, parentheses, `parameters` moved second, a glued sign, hex and float
   literals, `Bool`s, `+=` and `?:`; strings and characters (#70: escapes, a triple-quoted string's
-  indentation, a backslash before a newline, interpolations, an overlong character); and the rows (#296): nested `parameters`, `kw` in `ref` and
-  `dotcall`, and `parameters` in `curly`, `vect`, `tuple` and `macrocall`.
+  indentation, a backslash before a newline, interpolations, an overlong character); the rows (#296): nested `parameters`, `kw` in `ref` and
+  `dotcall`, and `parameters` in `curly`, `vect`, `tuple` and `macrocall`; and the rewrites of calls
+  (`calls_are_rewritten`): `dotcall`s, `'`, `2x`, `.+=`, comparisons, `.` coalesced or not, `do`
+  blocks lifted (also as another call's last argument) and an `->` argument left alone.
 - **Proofs:** `to_expr` returns exactly `specs.to_expr`, given that the leaves fit in the source
   (every parse's do, #282). Total. `proofs/Rows.antt` proves the rows' loops (`fix_args`, `reorder`'s walk back from the end, `apply_all`). `proofs/Stack.antt` relates the `Vec` stacks to the spec's lists
   (`pop-rev`, `snoc-rev`). Eight planted bugs were refused when it was written; eight more for M5's
@@ -99,8 +115,11 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   flag) is `=`, its body in a block unless it is one, as `node_to_expr` makes it. `lower`'s test
   `heads_carry_source_spans` checks statements', a call's and leaves'. A leaf (`lit`, `sym`) carries its own bytes' span (`leaf_span_of`); a name a rewrite makes (`op_eq`'s `+=`, `dots_name`'s) its node's.
 - **The differential test:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `ast` runs
-  [`driver`](driver) on programs (`astprog`): heads with rows (`argsprog`, #296: calls,
-  `ref`, `curly`, `tuple`, `vect` and `braces` with `=` arguments and nested `parameters`), function definitions (`defprog`, #656: long and
+  [`driver`](driver) on programs (`astprog`): a quarter heads with rows (`argsprog`, #296: calls,
+  `ref`, `curly`, `tuple`, `vect` and `braces` with `=` arguments and nested `parameters`), a quarter
+  the rewrites of calls (`callprog`, #296 layer 3: `dotcall`s, postfix `'` and `'ᵀ`, `2x`, `.op=`,
+  dotted comparisons, `.` first in a call or `curly` with and without parentheses, `do` blocks after
+  calls, with `parameters` and inside another call), a quarter function definitions (`defprog`, #656: long and
   short forms, `function f end`, annotated arguments, a return type, `return`, `(+)(x)`; and type
   definitions, #740: `abstract type`, `struct` and `mutable struct`), a fifth each; string and character literals another fifth (`gen_string_program`, #70: strings
   dense with escapes, good and bad, triple-quoted ones indented, a backslash before a newline,

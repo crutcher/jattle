@@ -1,12 +1,13 @@
 //! ast's tests (#1189): `to_expr` on a statement of each rule the README lists, as Julia's
 //! `Meta.parse` gives it. Each statement is described by tags: a symbol's name, `int` or `-int`,
 //! `true`/`false`, `float`, `s:` and a string's bytes, `c:` and a character's four, `call`,
-//! `parameters`, `kw`, `string`, a `Named` head's text, `app` for an application, and `head` for
-//! another head.
+//! `parameters`, `kw`, `string`, a `Named` head's text, `app` for an application, the names of the
+//! heads the tests look for (`ref`, `.`, `'`, `do`, `->`, ...), and `head` for another head.
 
 use super::{copy_expr, from_source, spine, Expr, Lit};
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use syntax::parser::same_head;
+use lexer::token::Kind;
 use syntax::tree::Head;
 
 /// The `Expr` of a program.
@@ -76,6 +77,16 @@ fn tag(e: &Expr) -> Vec<u8> {
                 b"dotcall".to_vec()
             } else if same_head(*h, Head::StringLit) {
                 b"string".to_vec()
+            } else if same_head(*h, Head::Comparison) {
+                b"comparison".to_vec()
+            } else if same_head(*h, Head::Token(Kind::Dot)) {
+                b".".to_vec()
+            } else if same_head(*h, Head::Token(Kind::Prime)) {
+                b"'".to_vec()
+            } else if same_head(*h, Head::Token(Kind::KwDo)) {
+                b"do".to_vec()
+            } else if same_head(*h, Head::Token(Kind::Arrow)) {
+                b"->".to_vec()
             } else {
                 b"head".to_vec()
             }
@@ -209,7 +220,7 @@ fn rows_place_parameters_and_keywords() -> u8
         expect_that_pure!(log, sexp(b"@m(x; y=1)"), eq(b"(macrocall (head m) (parameters (kw y int)) x)".to_vec()));
         // `kw` in `ref` and in a prefix `dotcall`.
         expect_that_pure!(log, sexp(b"a[i, j=1]"), eq(b"(ref a i (kw j int))".to_vec()));
-        expect_that_pure!(log, sexp(b"f.(x, y=1)"), eq(b"(dotcall f x (kw y int))".to_vec()));
+        expect_that_pure!(log, sexp(b"f.(x, y=1)"), eq(b"(. f (tuple x (kw y int)))".to_vec()));
         // `curly` and `vect` keep `=` in their `parameters`; a `tuple`'s are `kw`, and go first.
         expect_that_pure!(log, sexp(b"T{A; B=1}"), eq(b"(curly T (parameters (head B int)) A)".to_vec()));
         expect_that_pure!(log, sexp(b"[a, b; c=1]"), eq(b"(vect (parameters (head c int)) a b)".to_vec()));
@@ -241,6 +252,43 @@ fn strings_and_characters() -> u8
         expect_that_pure!(log, sexp(b"'\\n'"), eq(b"c:\n\x00\x00\x00".to_vec()));
         expect_that_pure!(log, sexp(b"'\\xc0\\x80'"), eq(b"c:\xc0\x80\x00\x00".to_vec()));
         expect_that_pure!(log, sexp(b"f(\"a\", 'b')"), eq(b"(call f s:a c:b\x00\x00\x00)".to_vec()));
+        Ok(())
+    })
+    .finish()
+}
+
+#[test]
+#[partial]
+fn calls_are_rewritten() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // A prefix `dotcall` is `.` over the callee and a `tuple` of the arguments (#296 layer 3).
+        expect_that_pure!(log, sexp(b"f.(x, y=1)"), eq(b"(. f (tuple x (kw y int)))".to_vec()));
+        expect_that_pure!(log, sexp(b"f.(x; y=1)"), eq(b"(. f (tuple (parameters (kw y int)) x))".to_vec()));
+        // An operator's `dotcall` is a call of the dotted name, infix or prefix.
+        expect_that_pure!(log, sexp(b"x .+ y"), eq(b"(call .+ x y)".to_vec()));
+        expect_that_pure!(log, sexp(b".!x"), eq(b"(call .! x)".to_vec()));
+        // Postfix: the adjoint `'` is a head of its own; another postfix operator goes first.
+        expect_that_pure!(log, sexp(b"x'"), eq(b"(' x)".to_vec()));
+        expect_that_pure!(log, sexp(b"f(x)''"), eq(b"(' (' (call f x)))".to_vec()));
+        // `2x` is `*`.
+        expect_that_pure!(log, sexp(b"2x"), eq(b"(call * int x)".to_vec()));
+        // `x .+= 1` is `.+=`.
+        expect_that_pure!(log, sexp(b"x .+= 1"), eq(b"(.+= x int)".to_vec()));
+        // A comparison's dotted operators are named.
+        expect_that_pure!(log, sexp(b"a .< b < c"), eq(b"(comparison a .< b < c)".to_vec()));
+        // A one-argument `.` is coalesced first in a call, unless in parentheses.
+        expect_that_pure!(log, sexp(b".+(1, 2)"), eq(b"(call .+ int int)".to_vec()));
+        expect_that_pure!(log, sexp(b"(.+)(1, 2)"), eq(b"(call (. +) int int)".to_vec()));
+        expect_that_pure!(log, sexp(b"f(.+)"), eq(b"(call f (. +))".to_vec()));
+        // A `do` block is lifted out of its call, with the `parameters` placed as if it weren't there.
+        expect_that_pure!(log, sexp(b"f(x; k=1) do y\n y\nend"),
+            eq(b"(do (call f (parameters (kw k int)) x) (-> (tuple y) (head y)))".to_vec()));
+        // A lifted call that is the last argument of another call stays there.
+        expect_that_pure!(log, sexp(b"g(f() do\nend)"), eq(b"(call g (do (call f) (-> tuple head)))".to_vec()));
+        // An `->` that is a call's last argument is no `do` block, though its green node also holds a `tuple`.
+        expect_that_pure!(log, sexp(b"f(x, y -> y)"), eq(b"(call f x (-> (tuple y) y))".to_vec()));
         Ok(())
     }).finish()
 }

@@ -11,8 +11,9 @@ from std.List use List, [], ◌∷◌, ◌++◌, reverse
 from std.Option use Option, some, none
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from native.Bool use eqb, leb
-from native.List use drop, length, take
+from native.List use drop, length, take, get_elem?
 from Rattle.syntax.types use tree-Head as Head, tree-Node as Node, Call, Dotcall, Macrocall, Ref, Curly, Tuple, Vect, Braces, Parens, Tombstone, Token as HeadToken, Parameters, Block, Iteration, OpEq, DotsIdentifier
+from Rattle.syntax.types use Juxtapose, Comparison, DotOpEq
 from Rattle.syntax.types use Error as ErrorHead
 from Rattle.normalize.specs use symbol_of
 from Rattle.lexer.specs.Lex use same as same_text
@@ -21,6 +22,7 @@ from Rattle.lexer.types use String as StringKind, CmdString, Char as CharKind
 from Rattle.syntax.types use StringLit, CharLit
 from Rattle.syntax.specs.Validate use string_value, char_value
 from Rattle.lexer.types use Integer, HexInt, OctInt, BinInt, Float, Float32, BoolLiteral, Eq, Question, KwIf, KwElseif, KwFor, KwLet, KwIn, ColonColon, KwFunction, KwStruct
+from Rattle.lexer.types use Dot, Prime, KwDo, Arrow
 from Rattle.syntax.specs.Literal use IntLiteral, int_literal
 from Rattle.syntax.specs.Validate use Scaled, scaled, kind_of, sign_width, minus
 from Rattle.syntax.specs.Stream use same, is_trivia
@@ -60,9 +62,18 @@ pub data Rule : Type 0 where
   r_plain : Rule
   -- Parentheses give what they hold, and so does a character literal's `char` node (#70).
   r_parens : Rule
-  -- A call, `dotcall`, `macrocall`, `ref`, `curly`, `tuple`, `vect` or `braces`: its arguments fixed
-  -- by its row (`row_of`), an infix call's operator first, and its `parameters` placed.
+  -- `ref`, `curly`, `tuple`, `vect` or `braces`: its arguments fixed by its row (`row_of`), and its
+  -- `parameters` placed.
   r_args : Rule
+  -- A call, `dotcall` or `macrocall` (#296 layer 3): as `r_args`, and an operator's operand first, a
+  -- postfix `'` its own head, a `do` block lifted out, and a `dotcall` rewritten (`call_rule`).
+  r_call : Rule
+  -- `2x` is `(call * 2 x)`.
+  r_juxtapose : Rule
+  -- `x .+= y`.
+  r_dot_op_eq : Rule
+  -- A chain of comparisons, its dotted operators named (`.<`).
+  r_comparison : Rule
   -- `..` or `...` as a name.
   r_dots : Rule
   -- `f(x) = body`.
@@ -204,32 +215,51 @@ pub record Row : Type 0 where
   pub kw_args : Bool
   -- A `parameters` argument's `=` children are `kw`.
   pub kw_params : Bool
+  -- A one-argument `.` first, written without parentheses, is the dotted name (`.+`, `coalesce`).
+  pub dot_first : Bool
   -- Where the trailing `parameters` arguments go, nested into one: 1 first, 2 second.
   pub params_at : ℕ
 
-abbrev pub row : Bool → Bool → ℕ → Row
-row a p k = record { kw_args = a; kw_params = p; params_at = k }
+abbrev pub row : Bool → Bool → Bool → ℕ → Row
+row a p d k = record { kw_args = a; kw_params = p; dot_first = d; params_at = k }
 
 -- A call written `f(...)`: JuliaSyntax's PREFIX_CALL flag, bits 3 and 4 of the flags both 0 (1 is
 -- an infix call, 2 a prefix operator as in `-x`, 3 a postfix one).
 abbrev pub prefix_flags : Node → Bool
 prefix_flags n = eqb (n.flags / 8 % 4) 0
 
--- The rows of the heads whose rule is `r_args`: `kw` in a prefix `call` or `dotcall` and in `ref`;
--- `kw` inside `parameters` under all but `ref`, `curly`, `vect` and `braces`; and the `parameters`
--- second, after the callee, but first in a `tuple`, `vect` or `braces`. No other head holds a
--- `parameters` or an `=` that could be `kw`.
+-- The rows of the heads whose rule is `r_args` or `r_call`: `kw` in a prefix `call` or `dotcall` and
+-- in `ref`; `kw` inside `parameters` under all but `ref`, `curly`, `vect` and `braces`; a dotted name
+-- first in a `call`, `dotcall` or `curly`; and the `parameters` second, after the callee, but first in
+-- a `tuple`, `vect` or `braces`. No other head holds a `parameters`, an `=` that could be `kw`, or a
+-- `.` that JuliaSyntax would coalesce, but for a `:` quote's (#296 layer 6, with `QuoteNode`).
 abbrev pub row_of : Node → Row
 row_of n =
-    cond (same_head n.head Call || same_head n.head Dotcall) (row (prefix_flags n) true 2)
-      (cond (same_head n.head Macrocall) (row false true 2)
-        (cond (same_head n.head Ref) (row true false 2)
-          (cond (same_head n.head Curly) (row false false 2)
-            (cond (same_head n.head Tuple) (row false true 1) (row false false 1)))))
+    cond (same_head n.head Call || same_head n.head Dotcall) (row (prefix_flags n) true true 2)
+      (cond (same_head n.head Macrocall) (row false true false 2)
+        (cond (same_head n.head Ref) (row true false false 2)
+          (cond (same_head n.head Curly) (row false false true 2)
+            (cond (same_head n.head Tuple) (row false true false 1) (row false false false 1)))))
+
+-- A one-argument `.` over a name, `(. +)`, as the dotted name `.+` (`fixup_Expr_child`'s undoing of
+-- its "Hack"), unless it was in parentheses: then its head carries the parentheses' span (`in_parens`),
+-- which ends after its name. Julia keeps a `(. +)` that isn't coalesced, as Verne does.
+abbrev pub coalesce : Expr → Expr
+coalesce (app (head h dsp) (sym t ts)) =
+    cond (same_head h (HeadToken Dot) && eqb dsp.stop ts.stop) (sym (46 ∷ t) dsp) (app (head h dsp) (sym t ts))
+coalesce e = e
+
+-- What parentheses hold, a one-argument `.` over a name with their span (`sp`), so that it isn't
+-- coalesced (JuliaSyntax's `was_parens`).
+abbrev pub in_parens : Span → Expr → Expr
+in_parens sp (app (head h dsp) (sym t ts)) = cond (same_head h (HeadToken Dot)) (app (head h sp) (sym t ts)) (app (head h dsp) (sym t ts))
+in_parens sp e = e
 
 -- An argument fixed by its parent's row; `first` says whether it is the first.
 abbrev pub fix_arg : Row → Bool → Expr → Expr
-fix_arg r first a = cond (is_params a) (cond r.kw_params (params_kw a) a) (cond (r.kw_args && not first) (to_kw a) a)
+fix_arg r first a =
+    cond (is_params a) (cond r.kw_params (params_kw a) a)
+      (cond (r.kw_args && not first) (to_kw a) (cond (r.dot_first && first) (coalesce a) a))
 
 abbrev pub fix_args : Row → Bool → List Expr → List Expr
 fix_args r first [] = []
@@ -260,9 +290,94 @@ abbrev pub reorder : ℕ → List Expr → List Expr
 reorder at args = let g = gather (reverse args) none in
   elim g.1 [ | none ↦ reverse g.0 | some p ↦ insert_at (at - 1) p (reverse g.0) ]
 
--- Whether an operator goes before its first operand: an infix call's.
+-- Whether a call is postfix (`x'`): the call-type bits of its flags.
+abbrev pub is_postfix : Node → Bool
+is_postfix n = eqb (n.flags / 8 % 4) 3
+
+-- Whether an operator goes after its first operand: an infix or postfix `call` or `dotcall`'s, whose
+-- first two arguments swap.
 abbrev pub operand_first : Node → Bool
-operand_first n = same_head n.head Call && is_infix n
+operand_first n = (same_head n.head Call || same_head n.head Dotcall) && (is_infix n || is_postfix n)
+
+-- ---- The rewrites of calls (#296 layer 3), `_node_to_expr`'s branches for `call`, `dotcall` and
+-- `macrocall`
+
+-- Whether a call is the adjoint, `x'`: postfix, with the operator `'` first once swapped. Its head is
+-- then `'`, over the operand alone.
+abbrev pub prime_of : Node → List Expr → Bool
+prime_of n (sym t ts ∷ rest) = operand_first n && is_postfix n && same_text t (39 ∷ [])
+prime_of n other = false
+
+-- Whether an expression is a node with head `h`.
+abbrev pub has_head : Head → Expr → Bool
+has_head h (app f a) = has_head h f
+has_head h (head g sp) = same_head g h
+has_head h other = false
+
+-- Whether an argument is a `do` block, the green `do` over its arguments' `tuple` and its body (what
+-- JuliaSyntax heads `do_lambda`). A call lifted out with its `do` block is a `do` over the call and an
+-- `->`, whose first argument is the call, never a `tuple`.
+abbrev pub is_lambda : Expr → Bool
+is_lambda (app (app (head h sp) a) b) = same_head h (HeadToken KwDo) && has_head Tuple a
+is_lambda other = false
+
+-- A `do` block as its lambda, `(-> (tuple vars…) body)`.
+abbrev pub to_arrow : Expr → Expr
+to_arrow (app (app (head h sp) a) b) = app (app (head (HeadToken Arrow) sp) a) b
+to_arrow e = e
+
+-- JuliaSyntax's `_extract_do_lambda!`: the last argument, if there are two or more and it is a `do`
+-- block, taken off as its lambda.
+abbrev pub split_do : List Expr → List Expr × Option Expr
+split_do xs = elim (get_elem? xs (length xs - 1)) [
+  | none ↦ (xs, none)
+  | some l ↦ cond (leb 2 (length xs) && is_lambda l) (take (length xs - 1) xs, some (to_arrow l)) (xs, none)
+]
+
+-- A call with the lambda of its `do` block, if it had one: `(do (call f x) (-> (tuple y) body))`.
+abbrev pub with_do : Span → Expr → Option Expr → Expr
+with_do sp e none = e
+with_do sp e (some f) = app (app (head (HeadToken KwDo) sp) e) f
+
+-- A name dotted: `+` as `.+`.
+abbrev pub dot_sym : Expr → Expr
+dot_sym (sym t ts) = sym (46 ∷ t) ts
+dot_sym e = e
+
+-- A call's node under head `h`, from its arguments placed. A `dotcall` written `f.(x)` is
+-- `(. f (tuple x))`, and an operator's, `x .+ y` or `.!x`, is a `call` of the dotted name.
+abbrev pub call_head : Node → Head → Span → List Expr → Expr
+call_head n h sp [] = node h sp []
+call_head n h sp (f ∷ rest) =
+    cond (same_head h Dotcall)
+      (cond (prefix_flags n) (app (app (head (HeadToken Dot) sp) f) (node Tuple sp rest)) (node Call sp (dot_sym f ∷ rest)))
+      (node h sp (f ∷ rest))
+
+-- A call, `dotcall` or `macrocall`, from its arguments in source order: fixed by its row, an operator's
+-- operand first, a postfix `'` the head `'`, a `do` block taken off, the `parameters` placed, the
+-- head's rewrite, and the `do` put around it.
+abbrev pub call_rule : Node → Span → List Expr → Expr
+call_rule n sp args =
+    let r = row_of n in
+    let fixed = fix_args r true args in
+    let xs = cond (operand_first n) (swap fixed) fixed in
+    let p = prime_of n xs in
+    let d = split_do (cond p (drop 1 xs) xs) in
+    with_do sp (call_head n (cond p (HeadToken Prime) n.head) sp (reorder r.params_at d.0)) d.1
+
+-- `2x`, numeric juxtaposition, is `(call * 2 x)`.
+abbrev pub juxtapose : Span → List Expr → Expr
+juxtapose sp args = node Call sp (sym (42 ∷ []) sp ∷ args)
+
+-- A chain of comparisons' operators, the 2nd, 4th and so on: a dotted one, `(. <)`, is its name `.<`.
+abbrev pub dot_name : Expr → Expr
+dot_name (app (head h dsp) (sym t ts)) = cond (same_head h (HeadToken Dot)) (sym (46 ∷ t) dsp) (app (head h dsp) (sym t ts))
+dot_name e = e
+
+-- `op` says whether the first is an operator.
+abbrev pub dot_ops : Bool → List Expr → List Expr
+dot_ops op [] = []
+dot_ops op (a ∷ rest) = cond op (dot_name a) a ∷ dot_ops (not op) rest
 
 -- ---- M5's heads (#332), as JuliaSyntax's `_node_to_expr` rewrites them
 
@@ -274,12 +389,6 @@ first_arg g (a ∷ rest) = g a ∷ rest
 -- An `elseif`'s condition, in a block (where Julia keeps its line number).
 abbrev pub in_block : Span → Expr → Expr
 in_block sp c = app (head Block sp) c
-
--- Whether an expression is a node with head `h`.
-abbrev pub has_head : Head → Expr → Bool
-has_head h (app f a) = has_head h f
-has_head h (head g sp) = same_head g h
-has_head h other = false
 
 -- An iteration spec, `x in xs` (also written `=` and `∈`), as `x = xs`.
 abbrev pub to_eq : Expr → Expr
@@ -306,12 +415,17 @@ abbrev pub let_binds : Expr → Expr
 let_binds (app (head h sp) a) = cond (same_head h Block && lone a) a (app (head h sp) a)
 let_binds e = e
 
+-- An updating operator's name: `+` as `+=`, or dotted, `.+=`.
+abbrev pub op_name : Bool → List ℕ → List ℕ
+op_name dot t = cond dot (46 ∷ t) t ++ (61 ∷ [])
+
 -- `x += y`: the green tree's `op=` over `x`, `+` and `y` is `+=` over `x` and `y`; an `op=` over its
--- operator alone (`:+=`, 1.14) is the symbol `+=`.
-abbrev pub op_eq : Span → List Expr → Expr
-op_eq sp (l ∷ sym t ts ∷ r ∷ []) = app (app (named (t ++ (61 ∷ [])) sp) l) r
-op_eq sp (sym t ts ∷ []) = sym (t ++ (61 ∷ [])) sp
-op_eq sp args = node OpEq sp args
+-- operator alone (`:+=`, 1.14) is the symbol `+=`. `.op=`, `x .+= y`, is the same with the name
+-- dotted (`dot`, #296 layer 3); `h` is the node's head.
+abbrev pub op_eq : Bool → Head → Span → List Expr → Expr
+op_eq dot h sp (l ∷ sym t ts ∷ r ∷ []) = app (app (named (op_name dot t) sp) l) r
+op_eq dot h sp (sym t ts ∷ []) = sym (op_name dot t) sp
+op_eq dot h sp args = node h sp args
 
 -- The first argument's rewrite, for the rules that have one: `elseif`'s condition in a block, `for`'s
 -- iteration, and `let`'s bindings.
@@ -391,21 +505,27 @@ rule_of n =
                   (cond (same_head n.head (HeadToken KwLet)) r_let
                     (cond (same_head n.head Parens || same_head n.head CharLit) r_parens
                     (cond (same_head n.head StringLit) r_string
-                      (cond (same_head n.head Call || same_head n.head Dotcall || same_head n.head Macrocall
-                          || same_head n.head Ref || same_head n.head Curly || same_head n.head Tuple
-                          || same_head n.head Vect || same_head n.head Braces) r_args r_plain))))))))))
+                      (cond (same_head n.head Call || same_head n.head Dotcall || same_head n.head Macrocall) r_call
+                        (cond (same_head n.head Ref || same_head n.head Curly || same_head n.head Tuple
+                            || same_head n.head Vect || same_head n.head Braces) r_args
+                          (cond (same_head n.head Juxtapose) r_juxtapose
+                            (cond (same_head n.head DotOpEq) r_dot_op_eq
+                              (cond (same_head n.head Comparison) r_comparison r_plain))))))))))))))
 
 -- A node by its rule, from its arguments in source order.
 abbrev pub rewrite : Rule → Node → Span → List Expr → Expr
 rewrite r_plain n sp args = node n.head sp args
-rewrite r_parens n sp args = elim (only args) [ | some a ↦ a | none ↦ node n.head sp args ]
-rewrite r_args n sp args = let r = row_of n in
-  node n.head sp (reorder r.params_at (cond (operand_first n) (swap (fix_args r true args)) (fix_args r true args)))
+rewrite r_parens n sp args = elim (only args) [ | some a ↦ in_parens sp a | none ↦ node n.head sp args ]
+rewrite r_args n sp args = let r = row_of n in node n.head sp (reorder r.params_at (fix_args r true args))
+rewrite r_call n sp args = call_rule n sp args
+rewrite r_juxtapose n sp args = juxtapose sp args
+rewrite r_dot_op_eq n sp args = op_eq true n.head sp args
+rewrite r_comparison n sp args = node n.head sp (dot_ops false args)
 rewrite r_dots n sp args = sym (dots_name n.flags) sp
 rewrite r_short_fn n sp args = short_fn sp args
 rewrite r_struct n sp args = struct_expr n sp args
 rewrite r_if n sp args = node (HeadToken KwIf) sp args
-rewrite r_op_eq n sp args = op_eq sp args
+rewrite r_op_eq n sp args = op_eq false n.head sp args
 rewrite r_elseif n sp args = node n.head sp (first_arg (first_rule r_elseif sp) args)
 rewrite r_for n sp args = node n.head sp (first_arg (first_rule r_for sp) args)
 rewrite r_let n sp args = node n.head sp (first_arg (first_rule r_let sp) args)
