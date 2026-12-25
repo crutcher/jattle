@@ -388,8 +388,8 @@ accepted statement `Stable` for its type; `greater-stable-chk` re-derives `Stabl
 and `and-refused` shows the checker refuses `n > 0 && n`.
 
 Where Julia's inference would conclude otherwise: a global's type is its declaration in `g`, as
-`global n::Int64` declares it (Julia infers `Any` for an undeclared global); `x = e` is accepted only for
-`e` of `x`'s type (Julia converts); `a && b` with a right side of type `T ≠ Bool` is refused (Julia gives
+`global n::Int64` declares it (Julia infers `Any` for an undeclared global); inside a statement, `x = e` is
+accepted only for `e` of `x`'s type (Julia converts), while a top-level `x = e` re-declares `x` (below); `a && b` with a right side of type `T ≠ Bool` is refused (Julia gives
 `Union{Bool, T}`); a name is typed if declared, or if Base gives it a constant of a checked type (`nothing`, `Inf`, `NaN`,
 through `base_name`, as Julia infers a `const` global; `nothing-checks`); a chain is checked only when every
 comparison that runs is a `Bool` or throws.
@@ -416,10 +416,21 @@ Julia's "non-boolean used in boolean context", and the right side never runs (`n
 `Union{}`, for an undeclared global, since it may be set later; the checker's claim holds under `Typed`,
 which binds exactly the declared globals.
 
+A top-level `x = e` re-declares `x` with `e`'s type from then on (layer 10, #2127's option 1a), as an untyped
+Julia global takes any value. `chk_top` is `chk` but for such a statement, whose type is `e`'s whatever `x`
+was declared, and `env_top` is the declarations after it: `(x, t) ∷ g`, which shadows `x`'s old declaration,
+or `g` when `e` throws first. `top-sound` is `chk-sound` for a statement and its declarations: run from a
+state `g` types, it gives a value of its type and a state `env_top` types, or throws. So a program's
+statements check under `g₀, g₁, …`, each the `env_top` of the one before. A re-declared global's old binding
+is replaced, not shadowed, so `Typed` now also asks that the globals' names be distinct (`uniq`, kept by
+`bind`: `bind-uniq`), and `redecl-typed` is the lemma. `n = true` with `n::Int64` is a `Bool` at the top
+level and re-declares `n` (`redecl-checks`, `redecl-env`); inside a statement it is refused (`redecl-inner`).
+An assignment inside an expression still keeps `x`'s type: what a branch leaves would need a join (option 1b).
+
 How far the checker reaches is measured by `tools/python/check_coverage.py`, on programs from eval's M4
 generator; `#2127` records each measurement. `proofs/CheckAgree.antt`, which that tool writes, holds 15
-programs' 78 statements, each the tool's answer as a `refl` proof of the kernel's `chk`, so the measurement's
-mirror of `chk` stays checked against the real one. Lexing those programs in the kernel normalizes `⊻` and
+programs' 78 statements, each the tool's answer, under the declarations before it, as a `refl` proof of the
+kernel's `chk_top`, so the measurement's mirror stays checked against the real one. Lexing those programs in the kernel normalizes `⊻` and
 `≤`, so `lower` names `util/normalize` directly.
 
 ## Running programs

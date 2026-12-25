@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """The M4 type checker's coverage of M4 programs (#2127): what share of the generator's statements
-`crates/verne/lower/proofs/CheckSound.antt`'s `chk` accepts, and so proves `Stable`.
+`crates/verne/lower/proofs/CheckSound.antt`'s `chk_top` accepts, and so proves `Stable`.
 
     tools/python/check_coverage.py                         3000 programs from `gen_m4_program`, seed 1000
     tools/python/check_coverage.py --programs 500 --seed 7
     tools/python/check_coverage.py --agree 15              also write proofs/CheckAgree.antt: the first 15
-                                                           programs' answers, each a `refl` proof of the kernel's `chk`
+                                                           programs' answers, each a `refl` proof of the kernel's `chk_top`
     tools/python/check_coverage.py --rows                  the checker's table, from `Base.return_types`
 
-The checking is `tools/julia/check_coverage.jl`, a mirror of `chk` over Julia's `Meta.parseall`, run through
-`tools/shell/julia_probe.sh`. Each program's declarations come from its own code: a global is declared at
-its first top-level assignment whose right side checks, with that side's type. `--agree` keeps the mirror
-honest: a build of `lower` checks each of its answers against the kernel's `chk`.
+The checking is `tools/julia/check_coverage.jl`, a mirror of `chk_top` over Julia's `Meta.parseall`, run through
+`tools/shell/julia_probe.sh`. Each program's declarations come from its own code: a top-level assignment
+whose right side checks (re-)declares its global with that side's type, from then on (`env_top`). `--agree` keeps the mirror
+honest: a build of `lower` checks each of its answers against the kernel's `chk_top`.
 """
 
 import argparse
@@ -79,19 +79,19 @@ def agree_file(progs, dump, count):
     """CheckAgree.antt: each statement of the first `count` programs, with the mirror's answer as a `refl`."""
     lines = ["from RattleGenerated.Prelude use ThisTarget", "mod CheckAgree ⦃this_target : ThisTarget⦄ where", "",
              "-- Written by tools/python/check_coverage.py --agree (#2127): the coverage mirror's answers, each checked",
-             "-- against the kernel's `chk` by `refl`. Programs from `gen_m4_program`; rewrite, don't edit.",
+             "-- against the kernel's `chk_top` by `refl`. Programs from `gen_m4_program`; rewrite, don't edit.",
              "from Prim.Native.Nat use ℕ, suc, zero", "from std.List use List, [], ◌∷◌", "from std.Option use Option, some, none",
              "from std.Path use refl, ◌≡◌", "from text.TextBytes use bytes", "use Rattle.lexer.specs.Lex as lx",
              "use Rattle.ast.specs as ast", "from Rattle.ast.specs use Expr, kw", "from Rattle.lower.specs.Run use flat",
              "from Rattle.lower.crate.proofs.Claims use program_of",
              "from Rattle.lower.crate.proofs.Check use Ty, tint, tbool, tfloat, tnothing, tnone",
-             "from Rattle.lower.crate.proofs.CheckSound use chk", "",
+             "from Rattle.lower.crate.proofs.CheckSound use chk_top", "",
              "abbrev pub nth : List Expr → ℕ → Expr", "nth [] k = kw", "nth (x ∷ xs) zero = x", "nth (x ∷ xs) (suc k) = nth xs k", ""]
     for pi in range(1, count + 1):
         lines += [f"abbrev pub p{pi} : List Expr", f'p{pi} = (flat (ast.spine (program_of (bytes "{antt_bytes(progs[pi - 1])}"))).1)', ""]
         for p, si, decls, ans in dump:
             if p == pi:
-                lines += [f"pub a{pi}-{si} : chk 16 ({antt_env(decls)}) (nth p{pi} {si - 1}) ≡ {ANSWER[ans]}",
+                lines += [f"pub a{pi}-{si} : chk_top 16 ({antt_env(decls)}) (nth p{pi} {si - 1}) ≡ {ANSWER[ans]}",
                           f"unfolding {UNFOLD}", f"a{pi}-{si} = refl", ""]
     return "\n".join(lines)
 

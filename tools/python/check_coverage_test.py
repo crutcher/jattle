@@ -18,8 +18,8 @@ class AnttTest(unittest.TestCase):
 
     def test_agree_file_has_one_proof_a_statement(self):
         text = check_coverage.agree_file(["x = 1\n", "y\n"], [(1, 1, "", "Int"), (2, 1, "x=Int", "None")], 2)
-        self.assertIn("pub a1-1 : chk 16 ([]) (nth p1 0) ≡ some tint", text)
-        self.assertIn('pub a2-1 : chk 16 ((bytes "x", tint) ∷ []) (nth p2 0) ≡ some tnone', text)
+        self.assertIn("pub a1-1 : chk_top 16 ([]) (nth p1 0) ≡ some tint", text)
+        self.assertIn('pub a2-1 : chk_top 16 ((bytes "x", tint) ∷ []) (nth p2 0) ≡ some tnone', text)
         self.assertEqual(text.count("= refl"), 2)
 
 
