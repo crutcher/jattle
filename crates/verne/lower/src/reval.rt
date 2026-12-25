@@ -75,13 +75,50 @@ pub struct RCtx {
     pub pos: u64,
     pub count: u64,
     pub elem: Value,
+    /// The values bound to names (#1235), the innermost first.
+    pub ssa: Vec<(Vec<u8>, Value)>,
 }
 
 impl Model for RCtx {
     ghost Value = { rv.RCtx };
     ghost RCtx = {
-        λ names in_loop target pos count elem. record { names = names; in_loop = in_loop; target = target; pos = pos; count = count; elem = elem }
+        λ names in_loop target pos count elem ssa. record { names = names; in_loop = in_loop; target = target; pos = pos; count = count; elem = elem; ssa = ssa }
     };
+}
+
+/// The values bound to names, copied (#1235).
+fn copy_ssa_r(ssa: &[(Vec<u8>, Value)]) -> Vec<(Vec<u8>, Value)>
+    ensures { result ≡ ssa.now }
+{
+    let mut out: Vec<(Vec<u8>, Value)> = Vec::new();
+    for x in ssa {
+        out.push((copy(&x.0), x.1.clone()));
+    }
+    out
+}
+
+/// The value bound to a name, the innermost binding's (`rv.ssa_val`, #1235).
+fn ssa_val(x: &[u8], ssa: &[(Vec<u8>, Value)]) -> Option<Value>
+    ensures { result ≡ rv.ssa_val x.now ssa.now }
+{
+    for p in ssa {
+        if lexer::scan::same(&p.0, x) {
+            return Some(p.1.clone());
+        }
+    }
+    None
+}
+
+/// The context with `x` bound to `w` too (`rv.with_ssa_r`, #1235).
+fn with_ssa_r(c: &RCtx, x: Vec<u8>, w: Value) -> RCtx
+    ensures { result ≡ rv.with_ssa_r c.now x w }
+{
+    let mut ssa: Vec<(Vec<u8>, Value)> = Vec::new();
+    ssa.push((x, w));
+    for p in &c.ssa {
+        ssa.push((copy(&p.0), p.1.clone()));
+    }
+    RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa }
 }
 
 
@@ -117,6 +154,8 @@ fn dup_res(r: &Res) -> Res
         Res::TakeSlot(k) => Res::TakeSlot(*k),
         Res::TakeGlobal(x) => Res::TakeGlobal(copy(x)),
         Res::Seq(p) => Res::Seq(Box::new((dup_res(&p.0), dup_res(&p.1)))),
+        Res::SsaLet(x, p) => Res::SsaLet(copy(x), Box::new((dup_res(&p.0), dup_res(&p.1)))),
+        Res::SsaRef(x) => Res::SsaRef(copy(x)),
         Res::Destructure(p) => Res::Destructure(Box::new((dup_res(&p.0), dup_res(&p.1)))),
         Res::Elem => Res::Elem,
         Res::Void => Res::Void,
@@ -597,7 +636,7 @@ fn indices_r(f: u64, c: &RCtx, t: &Value, k: u64, m: u64, rev: Vec<Res>, s: &mut
     match rest.pop() {
         None => Flow::Val(Vec::new()),
         Some(i) => {
-            let at = RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: Some(t.clone()), pos: k, count: m, elem: c.elem.clone() };
+            let at = RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: Some(t.clone()), pos: k, count: m, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa) };
             match reval(f, &at, i, s) {
                 Flow::Val(v) => {
                     let more = indices_r(f, c, t, k.saturating_add(1), m, rest, s);
@@ -864,7 +903,7 @@ fn while_r(fuel: u64, f: u64, c: &RCtx, k: &Res, body: &Res, s: &mut RState) -> 
     }
     match reval(f, c, dup_res(k), s) {
         Flow::Val(Value::Bool(true)) => {
-            let inner = RCtx { names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone() };
+            let inner = RCtx { names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa) };
             match reval(f, &inner, dup_res(body), s) {
                 Flow::Val(_) => while_r(fuel - 1, f, c, k, body, s),
                 Flow::Stop(Stop::Continued) => while_r(fuel - 1, f, c, k, body, s),
@@ -1062,7 +1101,7 @@ fn iter_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, n: V
                             match invoke_r(b"getfield", e2, s) {
                                 Flow::Val(sv) => {
                                     let inner = RCtx {
-                                        names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: ev,
+                                        names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: ev, ssa: copy_ssa_r(&c.ssa),
                                     };
                                     match reval(f, &inner, dup_res(body), s) {
                                         Flow::Val(_) => next_r(fuel - 1, f, c, later, iv, body, sv, s),
@@ -1211,6 +1250,20 @@ pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow<Value>
                 other => other,
             }
         }
+        Res::SsaLet(x, p) => {
+            let (v, body) = *p;
+            match reval(g, c, v, s) {
+                Flow::Val(w) => {
+                    let inner = with_ssa_r(c, x, w);
+                    reval(g, &inner, body, s)
+                }
+                other => other,
+            }
+        }
+        Res::SsaRef(x) => match ssa_val(&x, &c.ssa) {
+            Some(w) => Flow::Val(w),
+            None => Flow::Stop(Stop::Threw(Exception::Unsupported)),
+        },
         Res::Void => Flow::Val(Value::Nothing),
         Res::Head(h) => node_r(g, c, h, Vec::new(), s),
         Res::App(p) => {

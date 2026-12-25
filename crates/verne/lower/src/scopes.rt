@@ -100,6 +100,9 @@ pub enum Res {
     Quoted(Vec<u8>),
     /// A global of Core (#1235).
     CoreRef(Vec<u8>),
+    /// A value bound to a name for the body alone, with no local, and the name read (#1235).
+    SsaLet(Vec<u8>, Box<(Res, Res)>),
+    SsaRef(Vec<u8>),
     Head(Head),
     Named(Vec<u8>),
     Kw,
@@ -139,6 +142,8 @@ impl Model for Res {
     ghost Lit = { sc.r_lit };
     ghost Quoted = { sc.r_quoted };
     ghost CoreRef = { sc.r_core };
+    ghost SsaLet = { λ x pair. sc.r_ssa_let x pair.0 pair.1 };
+    ghost SsaRef = { sc.r_ssa_ref };
     ghost Head = { sc.r_head };
     ghost Named = { sc.r_named };
     ghost Kw = { sc.r_kw };
@@ -273,6 +278,7 @@ fn direct(c: &Core) -> Direct
         Core::DeclGlobal(x) => Direct { assigned: Vec::new(), decls: decl(x, true) },
         Core::NextElem(x) => Direct { assigned: one(copy(x)), decls: Vec::new() },
         Core::Seq(p) => join(direct(&p.0), direct(&p.1)),
+        Core::SsaLet(_, p) => join(direct(&p.0), direct(&p.1)),
         Core::LetIn(_, _, p) => direct(&p.0),
         Core::LoopFor(_, p) => join(direct(&p.0), direct(&p.1)),
         Core::Destructure(p, _) => {
@@ -373,6 +379,7 @@ fn first_assign(x: &[u8], c: &Core) -> Option<Span>
             }
         }
         Core::Seq(p) => first_of(first_assign(x, &p.0), first_assign(x, &p.1)),
+        Core::SsaLet(_, p) => first_of(first_assign(x, &p.0), first_assign(x, &p.1)),
         Core::LetIn(_, _, p) => first_assign(x, &p.0),
         Core::LoopFor(_, p) => first_of(first_assign(x, &p.0), first_assign(x, &p.1)),
         _ => None,
@@ -598,6 +605,12 @@ fn outers(c: &Core) -> Vec<Vec<u8>>
             out.append(&mut more);
             out
         }
+        Core::SsaLet(_, p) => {
+            let mut out = outers(&p.0);
+            let mut more = outers(&p.1);
+            out.append(&mut more);
+            out
+        }
         Core::LetIn(_, _, p) => outers(&p.0),
         Core::LoopFor(_, p) => {
             let mut out = outers(&p.0);
@@ -636,6 +649,7 @@ fn jl_first(c: &Core) -> Option<Error>
         Core::LetIn(_, _, p) => jl_or_else(jl_first(&p.0), &p.1),
         Core::LoopFor(_, p) => jl_or_else(jl_first(&p.0), &p.1),
         Core::Seq(p) => jl_or_else(jl_first(&p.0), &p.1),
+        Core::SsaLet(_, p) => jl_or_else(jl_first(&p.0), &p.1),
         Core::Destructure(p, _) => {
             if short(&p.0, &p.1) {
                 Some(Error::ShortTuple)
@@ -670,6 +684,7 @@ fn has_invalid(c: &Core) -> bool
         Core::LetIn(_, _, p) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::LoopFor(_, p) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::Seq(p) => has_invalid(&p.0) | has_invalid(&p.1),
+        Core::SsaLet(_, p) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::Destructure(p, _) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::Method(_, _, p) => has_invalid(&p.1),
         Core::Invalid => true,
@@ -699,6 +714,13 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         Core::Ref(x) => (read(env, x), st),
         Core::Quoted(k) => (Res::Quoted(k), st),
         Core::CoreRef(k) => (Res::CoreRef(k), st),
+        Core::SsaRef(x) => (Res::SsaRef(x), st),
+        Core::SsaLet(x, p) => {
+            let (a, b) = *p;
+            let (ra, st1) = res(known, env, h, a, st);
+            let (rb, st2) = res(known, env, h, b, st1);
+            (Res::SsaLet(x, Box::new((ra, rb))), st2)
+        }
         Core::Head(g) => (Res::Head(g), st),
         Core::Named(t) => (Res::Named(t), st),
         Core::Kw => (Res::Kw, st),

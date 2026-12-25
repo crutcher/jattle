@@ -11,6 +11,7 @@ pub mod run;
 pub mod scopes;
 
 use ast::{literal_power, negative, spine, Expr, Lit, Span};
+use base::print::push_decimal;
 use core::marker::Model;
 use lexer::scan::same;
 use lexer::token::Kind as TokenKind;
@@ -100,6 +101,10 @@ pub enum Core {
     /// A global of Core, which no program can rebind (#1235): `where`'s `Core.TypeVar`, `Core.UnionAll`
     /// and `Core.Any`.
     CoreRef(Vec<u8>),
+    /// A value bound to a name for the body alone, with no scope and no local (#1235): a curly's bound.
+    SsaLet(Vec<u8>, Box<(Core, Core)>),
+    /// Such a name, read.
+    SsaRef(Vec<u8>),
     Head(Head),
     Named(Vec<u8>),
     Kw,
@@ -142,6 +147,8 @@ impl Model for Core {
     ghost Ref = { ds.ref };
     ghost Quoted = { ds.quoted };
     ghost CoreRef = { ds.core_ref };
+    ghost SsaLet = { λ x pair. ds.ssa_let x pair.0 pair.1 };
+    ghost SsaRef = { ds.ssa_ref };
     ghost Head = { ds.head };
     ghost Named = { ds.named };
     ghost Kw = { ds.kw };
@@ -1226,6 +1233,7 @@ pub fn has_def(c: &Core) -> bool
         Core::Seq(p) => has_def(&p.0) | has_def(&p.1),
         Core::Scope(_, b) => has_def(b),
         Core::LetIn(_, _, p) => has_def(&p.0) | has_def(&p.1),
+        Core::SsaLet(_, p) => has_def(&p.0) | has_def(&p.1),
         Core::LoopFor(_, p) => has_def(&p.0) | has_def(&p.1),
         Core::Destructure(p, _) => has_def(&p.0) | has_def(&p.1),
         _ => false,
@@ -1500,6 +1508,109 @@ fn where_of(n: u64, rev: Vec<Expr>) -> Core
     wrap_where(bs, dsg(n, body))
 }
 
+/// Whether a curly's parameter is a bound, `<:X` or `>:X` (`ds.is_cbound`, #1235).
+fn is_cbound(e: &Expr) -> bool
+    ensures { result ≡ ds.is_cbound e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::Head(g, _) => same_head(*g, Head::Token(TokenKind::Subtype)) | same_head(*g, Head::Token(TokenKind::Supertype)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A bound's `Core.TypeVar` arguments after its name (`ds.cb_args`, #1235).
+fn cb_args(n: u64, e: Expr) -> Vec<Core>
+    ensures { result ≡ ds.cb_args (ds.dsg n) e }
+{
+    let mut out: Vec<Core> = Vec::new();
+    match e {
+        Expr::App(p) => {
+            let (f, x) = *p;
+            match f {
+                Expr::Head(g, _) => {
+                    out.push(dsg(n, x));
+                    if !same_head(g, Head::Token(TokenKind::Subtype)) {
+                        out.push(Core::CoreRef(b"Any".to_vec()));
+                    }
+                    out
+                }
+                _ => out,
+            }
+        }
+        _ => out,
+    }
+}
+
+/// The `k`th bound's variable, as Julia names it (`ds.tv_name`, #1235): `#T1`, `#T2`, ….
+fn tv_name(k: u64) -> Vec<u8>
+    ensures { result ≡ ds.tv_name k }
+{
+    let mut out = b"#T".to_vec();
+    push_decimal(&mut out, k);
+    out
+}
+
+/// A curly's parameters, given the latest first (`ds.cparams`, #1235): each bound's variable and
+/// `Core.TypeVar` arguments, and each parameter as `Core.apply_type` takes it.
+fn cparams(n: u64, rev: Vec<Expr>) -> (Vec<(Vec<u8>, Vec<Core>)>, Vec<Core>)
+    ensures { result ≡ ds.cparams (ds.dsg n) 1 (reverse rev) [] [] }
+{
+    let mut ls: Vec<(Vec<u8>, Vec<Core>)> = Vec::new();
+    let mut qs: Vec<Core> = Vec::new();
+    let mut k: u64 = 1;
+    let mut rest = rev;
+    while rest.len() > 0 {
+        let Some(p) = rest.pop() else { return (ls, qs) };
+        if is_cbound(&p) {
+            ls.push((tv_name(k), cb_args(n, p)));
+            qs.push(Core::SsaRef(tv_name(k)));
+            k = k.saturating_add(1);
+        } else {
+            qs.push(dsg(n, p));
+        }
+    }
+    (ls, qs)
+}
+
+/// One bound's variable around `body` (`ds.ssa1`, #1235): bound to its `Core.TypeVar`, and the value
+/// `Core.UnionAll` of it and `body`.
+fn ssa1(x: (Vec<u8>, Vec<Core>), body: Core) -> Core
+    ensures { result ≡ ds.ssa1 x body }
+{
+    let (t, args) = x;
+    let tv = capply_all(app(app(Core::Head(Head::Call), Core::CoreRef(b"TypeVar".to_vec())), Core::Quoted(t.clone())), args);
+    let ua = app(app(app(Core::Head(Head::Call), Core::CoreRef(b"UnionAll".to_vec())), Core::SsaRef(t.clone())), body);
+    Core::SsaLet(t, Box::new((tv, ua)))
+}
+
+/// The bounds' variables around `body`, the first outermost (`ds.ssa_wrap`, #1235).
+fn ssa_wrap(bs: Vec<(Vec<u8>, Vec<Core>)>, body: Core) -> Core
+    ensures { result ≡ ds.ssa_wrap bs body }
+{
+    let mut acc = body;
+    let mut rest = bs;
+    while rest.len() > 0 {
+        let Some(x) = rest.pop() else { return acc };
+        acc = ssa1(x, acc);
+    }
+    acc
+}
+
+/// `H{P…}`, the arguments the latest first (`ds.curly_of`, #1235): each bound's `Core.TypeVar` first, then
+/// `H` and the parameters, a bound's variable for a bound, and `Core.UnionAll` around them.
+fn curly_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.curly_of (ds.dsg n) hd (reverse rev) }
+{
+    let mut rest = rev;
+    let Some(c) = rest.pop() else { return Core::Head(hd) };
+    let hc = dsg(n, c);
+    let (ls, qs) = cparams(n, rest);
+    ssa_wrap(ls, capply_all(app(Core::Head(hd), hc), qs))
+}
+
 /// `:x`, a quote of one name (`ds.quote_of`, #740): the symbol; a quote of anything else isn't supported.
 fn quote_of(rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.quote_of (reverse rev) }
@@ -1720,6 +1831,10 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     // `body where T` (#1235).
     if same_head(hd, Head::Token(TokenKind::KwWhere)) {
         return where_of(n, rev);
+    }
+    // `H{P…}`, whose `<:X` is a bound (#1235).
+    if same_head(hd, Head::Curly) {
+        return curly_of(n, hd, rev);
     }
     // `function f end` and `function f(x) … end` (#656).
     if same_head(hd, Head::Token(TokenKind::KwFunction)) {
