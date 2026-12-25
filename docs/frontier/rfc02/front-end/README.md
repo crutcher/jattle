@@ -19,14 +19,15 @@ that `Base` asked for, whoever lowered the program.
 | Test programs, our front end | 233 | 32 | 201 | 0 | 0 |
 | The same, Julia's lowerer | 233 | | 231 | 1 | 1 |
 | Documentation examples, our front end | 1,008 | 541 | 380 | 44 | 43 |
-| The same, Julia's lowerer | 1,008 | | 926 | 2 | 80 |
+| The same, Julia's lowerer | 1,008 | | 926 | 2 | 80 (4 of them out of time) |
 
 - **The documentation is the measurement.** The test programs were chosen from what Verne's own evaluator runs, so our front end takes them almost by construction.
 - The first refusal ends an example, so what comes after it is never tried. A second count ("mixed") gives each refused statement to Julia's lowerer and keeps ours for the
   rest: of the 1,008, 836 agree, 14 differ, and 158 don't finish (72 stop in the kernel, 81 made a keyword call and were still printing its error after 60 seconds, 5 are slow for
   another reason). In the 850 that finished, ours lowered 1,761 statements and refused 903.
 - The kernel, the image and the programs, by the first 16 digits of their SHA-256: `47f5ff069775cfff`, `a0c86e0d56d6e845`; test programs `0748b5c89923c2f6`,
-  examples `bf729c01f2468123`. With one expected answer altered, each comparison reported that program and no other.
+  examples `bf729c01f2468123`. With the expected answer of one program altered, each script, run on that
+  program, reported it as different.
 
 ## What it refuses
 
