@@ -48,6 +48,8 @@ pub enum PType {
     VaAny,
     /// `ys::T...`, `Vararg{T}`, with `T` a name.
     Va(Vec<u8>),
+    /// A type only Core's path names, `x::Core.Builtin` (#1650).
+    CoreType(Vec<u8>),
 }
 
 impl Model for PType {
@@ -56,6 +58,7 @@ impl Model for PType {
     ghost Curly = { ds.tcurly };
     ghost VaAny = { ds.tva_any };
     ghost Va = { ds.tva };
+    ghost CoreType = { ds.tcore };
 }
 
 /// A curly's nodes, copied.
@@ -87,6 +90,11 @@ pub fn copy_ptype(t: &Option<PType>) -> Option<PType>
             let mut out: Vec<u8> = Vec::new();
             base::print::append(&mut out, x);
             Some(PType::Va(out))
+        }
+        Some(PType::CoreType(x)) => {
+            let mut out: Vec<u8> = Vec::new();
+            base::print::append(&mut out, x);
+            Some(PType::CoreType(out))
         }
         None => None,
     }
@@ -1004,14 +1012,52 @@ fn type_depth() -> usize
 }
 
 /// A parameter's type (`ds.ptype_of`): a name, or a curly, nested up to `type_depth()`.
+/// The types a program names by a `Core.` path alone (`ds.core_type_name`, #1650): `IntrinsicFunction` and
+/// `Builtin`.
+pub(crate) fn core_type_name(x: &[u8]) -> bool
+    ensures { result ≡ ds.core_type_name x.now }
+{
+    same(x, b"IntrinsicFunction") | same(x, b"Builtin")
+}
+
+/// `Core.X`, as ast gives it, for such a type (`ds.core_type_expr`, #1650): its name.
+fn core_type_expr(e: &Expr) -> Option<Vec<u8>>
+    ensures { result ≡ ds.core_type_expr e.now }
+{
+    match e {
+        Expr::App(p) => match (&p.0, &p.1) {
+            (Expr::App(q), Expr::Quoted(k)) => match (&q.0, &q.1) {
+                (Expr::Head(h, _), Expr::Sym(m, _)) => match &**k {
+                    Expr::Sym(x, _) => {
+                        if same_head(*h, Head::Token(TokenKind::Dot)) & same(m, b"Core") & core_type_name(x) {
+                            let mut out: Vec<u8> = Vec::new();
+                            base::print::append(&mut out, x);
+                            Some(out)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn ptype_of(e: Expr) -> Option<PType>
     ensures { result ≡ ds.ptype_of e }
 {
     match e {
         Expr::Sym(t, _) => Some(PType::Name(t)),
-        other => match curly_nodes(type_depth(), other) {
-            Some(ns) => Some(PType::Curly(ns)),
-            None => None,
+        other => match core_type_expr(&other) {
+            Some(x) => Some(PType::CoreType(x)),
+            None => match curly_nodes(type_depth(), other) {
+                Some(ns) => Some(PType::Curly(ns)),
+                None => None,
+            },
         },
     }
 }
@@ -1494,14 +1540,6 @@ fn intrinsic_path(m: &Core, x: &[u8]) -> bool
         Core::Ref(c) => same(c, b"Base") & is_intrinsic(x),
         _ => false,
     }
-}
-
-/// The types a program names by a `Core.` path alone (`ds.core_type_name`, #1650): `IntrinsicFunction` and
-/// `Builtin`.
-pub(crate) fn core_type_name(x: &[u8]) -> bool
-    ensures { result ≡ ds.core_type_name x.now }
-{
-    same(x, b"IntrinsicFunction") | same(x, b"Builtin")
 }
 
 /// Whether `m.x`, with `m` desugared, is `Core.X` for such a type (`ds.core_type_path`, #1650).
