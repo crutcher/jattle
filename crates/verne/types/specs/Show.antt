@@ -11,10 +11,13 @@ from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.base.specs.Print use decimal, print_int, escape_raw
-from Rattle.lexer.specs.Lex use is_identifier
+from Rattle.lexer.specs.Lex use is_identifier, begins_char
+use Rattle.lexer.specs.Unicode as uni
+from Rattle.syntax.specs.Validate use repr_invalid
 from Rattle.facts.specs.Lemmas.Bytes use same_bytes
 from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, Param, Declared, Ty, IntValue, BoolValue, SymValue,
-    builtins-NO_SUPER, builtins-ALIAS_NAMES, builtins-ALIAS_STARTS, builtins-ALIAS_LENS, builtins-ALIAS_WRAPPERS, builtins-ALIAS_POSITIONS, builtins-ALIAS_VALUES
+    builtins-NO_SUPER, builtins-ALIAS_NAMES, builtins-ALIAS_STARTS, builtins-ALIAS_LENS, builtins-ALIAS_WRAPPERS, builtins-ALIAS_POSITIONS, builtins-ALIAS_VALUES,
+    builtins-OPERATOR_COUNT, builtins-OPERATOR_NAMES, builtins-OPERATOR_STARTS, builtins-OPERATOR_LENS, builtins-OPERATOR_SUFFIXED
 from Rattle.types.specs use typename_name
 from std.List use map
 from Rattle.types.specs.Nodes use is_any
@@ -215,12 +218,57 @@ show_type store ds h = show (length store) store ds h
 -- `Bool`, and a
 -- symbol after `:` (a symbol that isn't an identifier, which Julia prints `Symbol("…")`, isn't
 -- distinguished yet).
+-- ---- A symbol, as Julia's `show_quoted_sym` writes it (#1225)
+
+-- Entry `k` of a generated table of names: `lens[k]` bytes of `names` from `starts[k]`.
+abbrev pub table_entry : List ℕ → List ℕ → List ℕ → ℕ → List ℕ
+table_entry names starts lens k = map (λ b. b % 256) (take (get_or lens k 0) (drop (get_or starts k 0) names))
+
+-- Operator `k` of Julia's (`builtins-OPERATOR_NAMES`, generated from `Base.Meta._isoperator`), and
+-- whether it takes a suffix. Opaque to the tactics: the tables are large.
+unfoldable pub op_name : ℕ → List ℕ
+op_name k = table_entry builtins-OPERATOR_NAMES builtins-OPERATOR_STARTS builtins-OPERATOR_LENS k
+
+unfoldable pub op_suffixed : ℕ → Bool
+op_suffixed k = eqb (get_or builtins-OPERATOR_SUFFIXED k 0) 1
+
+-- Whether a name is operator `k`, or, if `k` takes a suffix, operator `k` and then a suffix character
+-- (a prime, a sub- or superscript; `jl_op_suffix_char`) and anything. No operator holds a suffix
+-- character, so this is the parser's `operator?`, which cuts the name at its first one.
+abbrev pub op_at : List ℕ → ℕ → Bool
+op_at n k = same_bytes n (op_name k)
+  || (op_suffixed k && same_bytes (take (length (op_name k)) n) (op_name k)
+      && begins_char uni.is_operator_suffix (drop (length (op_name k)) n))
+
+-- Whether a name is one of the first `k` operators, by `op_at`.
+abbrev pub op_any : List ℕ → ℕ → Bool
+op_any n zero = false
+op_any n (suc k) = op_at n k || op_any n k
+
+-- Julia's `Base.Meta._isoperator`.
+unfoldable pub is_operator_name : List ℕ → Bool
+is_operator_name n = op_any n builtins-OPERATOR_COUNT
+
+-- The symbols `show_quoted_sym` writes in `:(…)`: Julia's `quoted_syms`.
+abbrev pub quoted_sym : List ℕ → Bool
+quoted_sym n = among n [ bytes ":", bytes "::", bytes ":=", bytes "=", bytes "==", bytes "===", bytes "=>" ]
+
+-- The symbols `show_quoted_sym` writes bare, after a `:`: an identifier, or an operator but `'`.
+abbrev pub plain_sym : List ℕ → Bool
+plain_sym n = is_identifier n || (is_operator_name n && not (same_bytes n (bytes "'")))
+
+-- A symbol as `show` writes it (base/show.jl's `show_quoted_sym`): `:(==)` for one of `quoted_syms`;
+-- `:x` for a `plain_sym`; else `Symbol("…")`, with the name as `repr` of a string writes it.
+abbrev pub sym_shown : List ℕ → List ℕ
+sym_shown n = cond (quoted_sym n) (bytes ":(" ++ n ++ bytes ")")
+  (cond (plain_sym n) (bytes ":" ++ n) (bytes "Symbol(" ++ repr_invalid n ++ bytes ")"))
+
 abbrev pub param_shown : List Node → List Decl → Param → List ℕ
 param_shown st ds (Declared d) = decl_shown ds d
 param_shown st ds (Ty h) = show_type st ds h
 param_shown st ds (IntValue v) = print_int v
 param_shown st ds (BoolValue b) = cond b (bytes "true") (bytes "false")
-param_shown st ds (SymValue x) = bytes ":" ++ x
+param_shown st ds (SymValue x) = sym_shown x
 
 -- The parameters from index `j` on, but the one at index `skip`, each shown, with `, ` before each after
 -- the first shown (`c` of them shown so far).
