@@ -121,6 +121,11 @@ function main(argv: string[]): number {
   if (cmd === "presubmit") {
     const [sub, a, b] = args;
     if (sub === "start" && a && b) {
+      // One snapshot presubmit at a time (its flock): say so now, not in a log that ends at once with a
+      // status a later `wait` reads as this batch's failure.
+      if (spawnSync("flock", ["-n", join(ROOT, "build", "presubmit_snapshot.lock"), "true"]).status !== 0) {
+        out("another snapshot presubmit is running: start this one after it ends"); return 1;
+      }
       const sha = git(run, ROOT, "rev-parse", a);
       writeFileSync(join(STATE, `${b}.sha`), sha + "\n");
       const log = join(STATE, `${b}.log`);
