@@ -42,6 +42,20 @@ pub enum Value {
     /// A `Char` (#744): its bytes left-aligned in 32 bits, cut at the width `utf8::decode` gives, invalid
     /// and overlong ones kept: Julia's own layout (`specs.chr`), never a code point.
     Char(u32),
+    /// The fixed-width integers other than `Int64` (#1645), each as its word, as `Int` holds an `Int64`'s
+    /// (`specs.fixed`): a signed one's word is its two's complement, as Julia lays it out. Julia's methods
+    /// on them are `word`'s, generic over the width. A 128-bit word is held as its high and low halves
+    /// (`wide`, `halves`): a `u128` would make a `Value` 16-aligned and every `Exception` and `Outcome` 16
+    /// bytes larger (`values_stay_small`).
+    UInt8(u8),
+    Int8(u8),
+    UInt16(u16),
+    Int16(u16),
+    UInt32(u32),
+    Int32(u32),
+    UInt64(u64),
+    Int128(u64, u64),
+    UInt128(u64, u64),
 }
 
 impl Model for Value {
@@ -59,6 +73,31 @@ impl Model for Value {
     ghost Ref = { specs.ref };
     ghost Str = { specs.str };
     ghost Char = { specs.chr };
+    ghost UInt8 = { specs.fixed specs.u8k };
+    ghost Int8 = { specs.fixed specs.i8k };
+    ghost UInt16 = { specs.fixed specs.u16k };
+    ghost Int16 = { specs.fixed specs.i16k };
+    ghost UInt32 = { specs.fixed specs.u32k };
+    ghost Int32 = { specs.fixed specs.i32k };
+    ghost UInt64 = { specs.fixed specs.u64k };
+    ghost Int128 = { λ hi lo. specs.fixed specs.i128k (hi * 2 ^ 64 + lo) };
+    ghost UInt128 = { λ hi lo. specs.fixed specs.u128k (hi * 2 ^ 64 + lo) };
+}
+
+/// A 128-bit word from its high and low halves, as `Int128` and `UInt128` hold it.
+pub fn wide(hi: u64, lo: u64) -> u128
+    ensures { result ≡ hi * 2 ^ 64 + lo }
+{
+    (hi as u128) * (1 << 64) + (lo as u128)
+}
+
+/// A 128-bit word's high and low halves.
+pub fn halves(w: u128) -> (u64, u64)
+    ensures { result.0 * 2 ^ 64 + result.1 ≡ w }
+    ensures high { result.0 ≡ w / 2 ^ 64 }
+    ensures low { result.1 ≡ w % 2 ^ 64 }
+{
+    ((w >> 64) as u64, (w % (1 << 64)) as u64)
 }
 
 /// A copy (proved equal to the original). Written, since Rattle derives no `Clone` for a type that
@@ -82,6 +121,15 @@ impl Clone for Value {
             Value::Ref(d, c, n) => Value::Ref(*d, *c, Box::new(n.as_ref().clone())),
             Value::Str(x) => Value::Str(Box::new(x.as_ref().clone())),
             Value::Char(c) => Value::Char(*c),
+            Value::UInt8(w) => Value::UInt8(*w),
+            Value::Int8(w) => Value::Int8(*w),
+            Value::UInt16(w) => Value::UInt16(*w),
+            Value::Int16(w) => Value::Int16(*w),
+            Value::UInt32(w) => Value::UInt32(*w),
+            Value::Int32(w) => Value::Int32(*w),
+            Value::UInt64(w) => Value::UInt64(*w),
+            Value::Int128(hi, lo) => Value::Int128(*hi, *lo),
+            Value::UInt128(hi, lo) => Value::UInt128(*hi, *lo),
         }
     }
 }
@@ -410,6 +458,15 @@ pub fn type_of(v: &Value, out: &mut Vec<u8>)
         Value::Ref(_, _, n) => out.extend_from_slice(n),
         Value::Str(_) => out.extend_from_slice(b"String"),
         Value::Char(_) => out.extend_from_slice(b"Char"),
+        Value::UInt8(_) => out.extend_from_slice(b"UInt8"),
+        Value::Int8(_) => out.extend_from_slice(b"Int8"),
+        Value::UInt16(_) => out.extend_from_slice(b"UInt16"),
+        Value::Int16(_) => out.extend_from_slice(b"Int16"),
+        Value::UInt32(_) => out.extend_from_slice(b"UInt32"),
+        Value::Int32(_) => out.extend_from_slice(b"Int32"),
+        Value::UInt64(_) => out.extend_from_slice(b"UInt64"),
+        Value::Int128(_, _) => out.extend_from_slice(b"Int128"),
+        Value::UInt128(_, _) => out.extend_from_slice(b"UInt128"),
         Value::Tuple(xs) => {
             out.extend_from_slice(b"Tuple{");
             let mut i = 0;
@@ -479,6 +536,15 @@ pub fn same(a: &Value, b: &Value) -> bool
         // A string by its bytes, as Julia's `===` compares two `String`s (#744).
         (Value::Str(x), Value::Str(y)) => same_bytes(x, y),
         (Value::Char(x), Value::Char(y)) => *x == *y,
+        (Value::UInt8(x), Value::UInt8(y)) => *x == *y,
+        (Value::Int8(x), Value::Int8(y)) => *x == *y,
+        (Value::UInt16(x), Value::UInt16(y)) => *x == *y,
+        (Value::Int16(x), Value::Int16(y)) => *x == *y,
+        (Value::UInt32(x), Value::UInt32(y)) => *x == *y,
+        (Value::Int32(x), Value::Int32(y)) => *x == *y,
+        (Value::UInt64(x), Value::UInt64(y)) => *x == *y,
+        (Value::Int128(a, b), Value::Int128(c, d)) => (*a == *c) & (*b == *d),
+        (Value::UInt128(a, b), Value::UInt128(c, d)) => (*a == *c) & (*b == *d),
         (Value::Tuple(xs), Value::Tuple(ys)) => {
             if xs.len() != ys.len() {
                 return false;
@@ -556,6 +622,55 @@ fn show_value(v: &Value, out: &mut Text) {
         Value::Char(c) => {
             out.push(b"Char(0x");
             out.push_hex(*c as u64);
+            out.push_byte(b')');
+        }
+        Value::UInt8(w) => {
+            out.push(b"UInt8(0x");
+            out.push_hex(*w as u64);
+            out.push_byte(b')');
+        }
+        Value::Int8(w) => {
+            out.push(b"Int8(0x");
+            out.push_hex(*w as u64);
+            out.push_byte(b')');
+        }
+        Value::UInt16(w) => {
+            out.push(b"UInt16(0x");
+            out.push_hex(*w as u64);
+            out.push_byte(b')');
+        }
+        Value::Int16(w) => {
+            out.push(b"Int16(0x");
+            out.push_hex(*w as u64);
+            out.push_byte(b')');
+        }
+        Value::UInt32(w) => {
+            out.push(b"UInt32(0x");
+            out.push_hex(*w as u64);
+            out.push_byte(b')');
+        }
+        Value::Int32(w) => {
+            out.push(b"Int32(0x");
+            out.push_hex(*w as u64);
+            out.push_byte(b')');
+        }
+        Value::UInt64(w) => {
+            out.push(b"UInt64(0x");
+            out.push_hex(*w as u64);
+            out.push_byte(b')');
+        }
+        Value::Int128(hi, lo) => {
+            out.push(b"Int128(0x");
+            out.push_hex(*hi);
+            out.push(b"_");
+            out.push_hex(*lo);
+            out.push_byte(b')');
+        }
+        Value::UInt128(hi, lo) => {
+            out.push(b"UInt128(0x");
+            out.push_hex(*hi);
+            out.push(b"_");
+            out.push_hex(*lo);
             out.push_byte(b')');
         }
         Value::Tuple(xs) => {

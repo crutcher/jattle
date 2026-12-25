@@ -8,6 +8,9 @@ What `base` claims, and how each claim stands (#369; the format is `tools/typesc
 | `base.int64-of-signed` | `of_signed` is the `Int64` word of a sign and a magnitude, two's complement (`specs/Int64.antt`) | proved: `of_signed` | |
 | `base.word` | `word`'s functions are Julia's integer intrinsics and its methods on a `BitInteger` at every width, `u8` to `u128`, signed or not (`specs/Intrinsics.antt`, #1645): `zero`, `shl_int`, `lshr_int`, `ashr_int`, `sdiv_int`, `srem_int`, `div`, `rem`, `fld`, `cld`, `modulo`, `less`, `shl`, `shr`, `ushr`, `value`, `wrap`, `fits`, `convert`, each over any `Word`, and each instance's methods at its width; and `Int64`'s specs are these at 64 bits, signed | proved: `word::div` | |
 | `base.word-julia` | those are Julia's at each of the ten types: wrapping arithmetic, the divisions with `DivideError`, `<`, shifts by any `Int64` count, `convert` with `InexactError` and `rem(x, T)` | checked: `difftest base xadd`, and the other `x` operations of `difftest base` | `base.word` |
+| `base.print-word` | `print_word` writes a word of any width as `print` does, signed or not (`p.print_word`), through `push_decimal_wide`; `show_hex` writes `0x` and the low hex digits, as `show` writes an unsigned word (#1645) | proved: `print_word` | `base.word` |
+| `base.print-word-julia` | those are Julia's `string(x)` and `repr(x)` at each of the ten types | checked: `difftest base xprint`, `difftest base xshow` | `base.print-word` |
+| `base.wide` | `wide` and `halves` go between a 128-bit word and the two halves `Int128` and `UInt128` hold | proved: `wide` | |
 | `base.power` | `power` is `x ^ p` mod 2^64 (#940) | proved: `power` | |
 | `base.pow` | `Int64 ^ Int64` is that power, 1 or -1 for one of those to a negative power, and otherwise a `DomainError` with its text (#940) | proved: `pow` | `base.power` |
 | `base.bool-pow` | `Bool ^ Int64` is a `Bool`, and a negative power of `false` a `DomainError` (#940) | proved: `bool_pow` | |

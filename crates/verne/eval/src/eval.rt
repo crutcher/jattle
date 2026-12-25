@@ -5,7 +5,8 @@
 use ast::{Expr, Lit};
 use base::int64;
 use base::print;
-use base::values::{string, Exception, Outcome, Value, VarScope};
+use base::values::{halves, string, Exception, Outcome, Value, VarScope};
+use base::word;
 use core::marker::Model;
 use lexer::scan::same;
 use crate::base_names;
@@ -188,27 +189,86 @@ fn float_lit(single: bool, neg: bool, sc: &Scaled) -> Outcome
     Outcome::Ok(Value::Float(f64::from_bits(bits)))
 }
 
+/// An unsigned literal's width (`e.uint_bits`, #1645): hex and binary by the digits written, octal by
+/// the digits and the value, 0 past 128 bits.
+fn uint_bits(base: u64, d: u64, v: u128) -> u32
+    ensures { result ≡ e.uint_bits base d v }
+{
+    if base == 16 {
+        if d <= 2 { 8 } else if d <= 4 { 16 } else if d <= 8 { 32 } else if d <= 16 { 64 } else if d <= 32 { 128 } else { 0 }
+    } else if base == 2 {
+        if d <= 8 { 8 } else if d <= 16 { 16 } else if d <= 32 { 32 } else if d <= 64 { 64 } else if d <= 128 { 128 } else { 0 }
+    } else if v < 1 << 64 {
+        if (d <= 3) & (v <= 255) {
+            8
+        } else if (d <= 6) & (v <= 65535) {
+            16
+        } else if (d <= 11) & (v < 1 << 32) {
+            32
+        } else if d <= 22 {
+            64
+        } else if d <= 43 {
+            128
+        } else {
+            0
+        }
+    } else if d <= 43 {
+        128
+    } else {
+        0
+    }
+}
+
+/// An unsigned literal of a width: its value's word, negated as Julia's `-` wraps it (`e.uint_value`).
+fn uint_value(b: u32, neg: bool, v: u128) -> Outcome
+    ensures { result ≡ e.uint_value b neg v }
+{
+    if b == 8 {
+        Outcome::Ok(Value::UInt8(word::wrap(neg, v)))
+    } else if b == 16 {
+        Outcome::Ok(Value::UInt16(word::wrap(neg, v)))
+    } else if b == 32 {
+        Outcome::Ok(Value::UInt32(word::wrap(neg, v)))
+    } else if b == 64 {
+        Outcome::Ok(Value::UInt64(word::wrap(neg, v)))
+    } else if b == 128 {
+        let (hi, lo) = halves(word::wrap(neg, v));
+        Outcome::Ok(Value::UInt128(hi, lo))
+    } else {
+        Outcome::Thrown(Exception::Unsupported)
+    }
+}
+
+/// An integer literal's value (`e.int_lit`, #1645): decimal, an `Int64` or else an `Int128`; hex, binary
+/// and octal, unsigned.
+fn int_lit(neg: bool, base: u64, d: u64, v: u128) -> Outcome
+    ensures { result ≡ e.int_lit neg base d v }
+{
+    if base == 10 {
+        let top: u128 = 1 << 63;
+        if (neg & (v <= top)) | (!neg & (v < top)) {
+            let w = v as u64;
+            return Outcome::Ok(Value::Int(if neg { int64::neg(w) } else { w }));
+        }
+        let top128: u128 = 1 << 127;
+        if (neg & (v <= top128)) | (!neg & (v < top128)) {
+            let (hi, lo) = halves(word::wrap(neg, v));
+            return Outcome::Ok(Value::Int128(hi, lo));
+        }
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    uint_value(uint_bits(base, d, v), neg, v)
+}
+
 /// A literal's value (`e.lit_value`).
 pub fn lit_value(l: &Lit) -> Outcome
     ensures { result ≡ e.lit_value l.now }
 {
     match l {
-        Lit::Int(neg, il) => {
-            if il.base != 10 {
-                return Outcome::Thrown(Exception::Unsupported);
-            }
-            match il.value.to_u64() {
-                Some(w) => {
-                    let top: u64 = 0x8000000000000000;
-                    if (*neg & (w <= top)) | (!*neg & (w < top)) {
-                        Outcome::Ok(Value::Int(if *neg { int64::neg(w) } else { w }))
-                    } else {
-                        Outcome::Thrown(Exception::Unsupported)
-                    }
-                }
-                None => Outcome::Thrown(Exception::Unsupported),
-            }
-        }
+        Lit::Int(neg, il) => match il.value.to_u128() {
+            Some(v) => int_lit(*neg, il.base, il.digits, v),
+            None => Outcome::Thrown(Exception::Unsupported),
+        },
         Lit::Float(single, neg, sc) => float_lit(*single, *neg, sc),
         Lit::Bool(x) => Outcome::Ok(Value::Bool(*x)),
         // A string's bytes and a character in Julia's layout, as the parser decoded them (#744).
