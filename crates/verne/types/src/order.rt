@@ -263,96 +263,77 @@ pub fn value_cmp(p: &Param, q: &Param) -> u8
     }
 }
 
-/// Two type parameters by their nodes (`so.nodes_cmp`): `node_cmp`, or equal
-/// when either is a value or a handle past the store.
-fn nodes_cmp(g: usize, store: &[Node], ds: &[Decl], p: &Param, q: &Param) -> u8
-    ensures { result ≡ so.nodes_cmp (λ a b. so.node_cmp g store.now ds.now a b) store.now p.now q.now }
+// ---- One order over a view of parameters (`so.View`, #1759)
+
+/// A view of parameters of type `P` for the order (`so.View`): what each is, as one store sees it.
+/// Stage A's is `ParamView`; the open store's is `gunion::UpView`.
+pub trait View<P> {
+    ghost view: { Self → so.View P };
+
+    fn dt(&self, p: &P) -> bool
+        ensures { result ≡ so.View.dt (view self.now) p.now };
+
+    fn home(&self, p: &P) -> Vec<u8>
+        ensures { result ≡ so.View.home (view self.now) p.now };
+
+    fn name(&self, p: &P) -> Vec<u8>
+        ensures { result ≡ so.View.name (view self.now) p.now };
+
+    fn nparams(&self, p: &P) -> usize
+        ensures { result ≡ so.View.nparams (view self.now) p.now };
+
+    fn param(&self, p: &P, i: usize) -> Option<P>
+        ensures { result ≡ so.View.param (view self.now) p.now i };
+
+    fn value(&self, p: &P) -> Option<Param>
+        ensures { result ≡ so.View.value (view self.now) p.now };
+
+    fn ua(&self, p: &P) -> bool
+        ensures { result ≡ so.View.ua (view self.now) p.now };
+
+    fn unwrap(&self, p: &P) -> P
+        ensures { result ≡ so.View.unwrap (view self.now) p.now };
+}
+
+/// `so.opt_cmp` of `so.cmp_by` with fuel `f`.
+fn opt_by<P: Drop, V: View<P>>(v: &V, f: usize, p: &Option<P>, q: &Option<P>) -> u8
+    ensures { result ≡ so.opt_cmp (λ x y. so.cmp_by (V-View.view v.now) f x y) p.now q.now }
 {
-    match (p, q) {
-        (Param::Declared(d), Param::Declared(e)) => node_cmp(g, store, ds, &Node::Nominal(*d), &Node::Nominal(*e)),
-        (Param::Declared(d), Param::Ty(y)) => {
-            let j = *y as usize;
-            if j < store.len() { node_cmp(g, store, ds, &Node::Nominal(*d), &store[j]) } else { 1 }
-        }
-        (Param::Ty(x), Param::Declared(e)) => {
-            let i = *x as usize;
-            if i < store.len() { node_cmp(g, store, ds, &store[i], &Node::Nominal(*e)) } else { 1 }
-        }
-        (Param::Ty(x), Param::Ty(y)) => {
-            let i = *x as usize;
-            let j = *y as usize;
-            if (i < store.len()) & (j < store.len()) { node_cmp(g, store, ds, &store[i], &store[j]) } else { 1 }
-        }
-        _ => 1,
+    match p {
+        Some(x) => match q {
+            Some(y) => cmp_by(v, f, x, y),
+            None => 1,
+        },
+        None => 1,
     }
 }
 
-/// Two parameters (`so.param_cmp`): equal handles go on, two values by `value_cmp`, two types by
-/// `node_cmp`, anything else equal.
-fn param_cmp(g: usize, store: &[Node], ds: &[Decl], p: &Option<Param>, q: &Option<Param>) -> u8
-    ensures { result ≡ so.param_cmp (λ a b. so.node_cmp g store.now ds.now a b) store.now p.now q.now }
+/// `datatype_name_cmp` (`so.name_by`), parameters by `cmp_by` with fuel `f`.
+pub fn name_by<P: Drop, V: View<P>>(v: &V, f: usize, a: &P, b: &P) -> u8
+    ensures { result ≡ so.name_by (V-View.view v.now) (λ x y. so.cmp_by (V-View.view v.now) f x y) a.now b.now }
 {
-    match (p, q) {
-        (Some(Param::Ty(x)), Some(Param::Ty(y))) => {
-            if *x == *y {
-                1
-            } else {
-                let i = *x as usize;
-                let j = *y as usize;
-                if (i < store.len()) & (j < store.len()) { node_cmp(g, store, ds, &store[i], &store[j]) } else { 1 }
-            }
-        }
-        (Some(a), Some(b)) => {
-            if (value_rank(a) < 3) & (value_rank(b) < 3) {
-                value_cmp(a, b)
-            } else {
-                nodes_cmp(g, store, ds, a, b)
-            }
-        }
-        _ => 1,
+    if !v.dt(a) {
+        return if v.dt(b) { 2 } else { 1 };
     }
-}
-
-/// Two nodes: `datatype_name_cmp` when both are datatypes, else equal (`so.node_cmp`).
-fn node_cmp(f: usize, store: &[Node], ds: &[Decl], a: &Node, b: &Node) -> u8
-    ensures { result ≡ so.node_cmp f store.now ds.now a.now b.now }
-{
-    if f == 0 {
-        return 1;
-    }
-    if is_dt(a) & is_dt(b) {
-        name_cmp(f - 1, store, ds, a, b)
-    } else {
-        1
-    }
-}
-
-/// `datatype_name_cmp` on two nodes (`so.name_cmp_node`), comparing parameters in `g` steps.
-fn name_cmp(g: usize, store: &[Node], ds: &[Decl], a: &Node, b: &Node) -> u8
-    ensures { result ≡ so.name_cmp_node (λ p q. so.node_cmp g store.now ds.now p q) store.now ds.now a.now b.now }
-{
-    if !is_dt(a) {
-        return if is_dt(b) { 2 } else { 1 };
-    }
-    if !is_dt(b) {
+    if !v.dt(b) {
         return 0;
     }
-    let c = str_cmp(&dt_module(ds, a), &dt_module(ds, b));
+    let c = str_cmp(&v.home(a), &v.home(b));
     if c != 1 {
         return c;
     }
-    let c = str_cmp(&dt_name(ds, a), &dt_name(ds, b));
+    let c = str_cmp(&v.name(a), &v.name(b));
     if c != 1 {
         return c;
     }
-    let na = dt_nparams(ds, a);
-    let c = num_cmp(na, dt_nparams(ds, b));
+    let na = v.nparams(a);
+    let c = num_cmp(na, v.nparams(b));
     if c != 1 {
         return c;
     }
     let mut i: usize = 0;
     while (i < 3) & (i < na) {
-        let c = param_cmp(g, store, ds, &dt_param(ds, a, i), &dt_param(ds, b, i));
+        let c = opt_by(v, f, &v.param(a, i), &v.param(b, i));
         if c != 1 {
             return c;
         }
@@ -361,91 +342,160 @@ fn name_cmp(g: usize, store: &[Node], ds: &[Decl], a: &Node, b: &Node) -> u8
     1
 }
 
-/// `so.sort_cmp_node`.
-fn sort_cmp_node(a: &Node, b: &Node, sa: bool, sb: bool, ba: bool, bb: bool, name: u8) -> u8
-    ensures { result ≡ so.sort_cmp_node a.now b.now sa sb ba bb name }
+/// Two parameters, with fuel `f` (`so.cmp_by`).
+pub fn cmp_by<P: Drop, V: View<P>>(v: &V, f: usize, a: &P, b: &P) -> u8
+    ensures { result ≡ so.cmp_by (V-View.view v.now) f a.now b.now }
 {
-    if is_dt(a) {
-        if !is_dt(b) {
-            0
-        } else if sa {
-            if sb { name } else { 0 }
-        } else if sb {
-            2
-        } else if ba {
-            if bb { name } else { 0 }
-        } else if bb {
-            2
-        } else {
-            name
-        }
-    } else if is_dt(b) {
-        2
-    } else if is_typeof(a) {
-        if is_typeof(b) { name } else { 0 }
-    } else if is_typeof(b) {
-        2
-    } else {
-        1
+    if f == 0 {
+        return 1;
+    }
+    let k = f - 1;
+    if v.dt(a) & v.dt(b) {
+        return name_by(v, k, a, b);
+    }
+    if v.ua(a) & v.ua(b) {
+        let ua = v.unwrap(a);
+        let ub = v.unwrap(b);
+        return name_by(v, k, &ua, &ub);
+    }
+    match v.value(a) {
+        Some(p) => match v.value(b) {
+            Some(q) => value_cmp(&p, &q),
+            None => 1,
+        },
+        None => 1,
     }
 }
 
-/// `datatype_name_cmp` of the two nodes' sort keys: `T` for `Type{T}`, else the node (`so.key_cmp`).
-fn key_cmp(f: usize, store: &[Node], ds: &[Decl], a: &Node, b: &Node) -> u8
-    ensures { result ≡ so.key_cmp f store.now ds.now a.now b.now }
-{
-    let ka = match a {
-        Node::TypeOf(t) => {
-            let k = *t as usize;
-            if k >= store.len() {
-                return 1;
-            }
-            &store[k]
-        }
-        Node::TypeEgal(_, t) => {
-            let k = *t as usize;
-            if k >= store.len() {
-                return 1;
-            }
-            &store[k]
-        }
-        _ => a,
-    };
-    let kb = match b {
-        Node::TypeOf(t) => {
-            let k = *t as usize;
-            if k >= store.len() {
-                return 1;
-            }
-            &store[k]
-        }
-        Node::TypeEgal(_, t) => {
-            let k = *t as usize;
-            if k >= store.len() {
-                return 1;
-            }
-            &store[k]
-        }
-        _ => b,
-    };
-    name_cmp(f, store, ds, ka, kb)
+// ---- Stage A's view, and `union_cmp`
+
+/// Stage A's parameters as a view (`so.param_view`), over one store and its declarations.
+#[derive(Drop)]
+pub struct ParamView<'a> {
+    pub store: &'a [Node],
+    pub ds: &'a [Decl],
 }
 
-/// Julia's order of two of a union's components, by handle (`so.union_cmp`).
+impl<'a> View<Param> for ParamView<'a> {
+    ghost view = { λ v. so.param_view v.store.now v.ds.now };
+
+    fn dt(&self, p: &Param) -> bool {
+        match p {
+            Param::Declared(d) => is_dt(&Node::Nominal(*d)),
+            Param::Ty(h) => {
+                let i = *h as usize;
+                if i < self.store.len() { is_dt(&self.store[i]) } else { false }
+            }
+            _ => false,
+        }
+    }
+
+    fn home(&self, p: &Param) -> Vec<u8> {
+        match p {
+            Param::Declared(d) => dt_module(self.ds, &Node::Nominal(*d)),
+            Param::Ty(h) => {
+                let i = *h as usize;
+                if i < self.store.len() { dt_module(self.ds, &self.store[i]) } else { Vec::new() }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn name(&self, p: &Param) -> Vec<u8> {
+        match p {
+            Param::Declared(d) => dt_name(self.ds, &Node::Nominal(*d)),
+            Param::Ty(h) => {
+                let i = *h as usize;
+                if i < self.store.len() { dt_name(self.ds, &self.store[i]) } else { Vec::new() }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn nparams(&self, p: &Param) -> usize {
+        match p {
+            Param::Declared(d) => dt_nparams(self.ds, &Node::Nominal(*d)),
+            Param::Ty(h) => {
+                let i = *h as usize;
+                if i < self.store.len() { dt_nparams(self.ds, &self.store[i]) } else { 0 }
+            }
+            _ => 0,
+        }
+    }
+
+    fn param(&self, p: &Param, k: usize) -> Option<Param> {
+        match p {
+            Param::Declared(d) => dt_param(self.ds, &Node::Nominal(*d), k),
+            Param::Ty(h) => {
+                let i = *h as usize;
+                if i < self.store.len() { dt_param(self.ds, &self.store[i], k) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    fn value(&self, p: &Param) -> Option<Param> {
+        if value_rank(p) < 3 { Some(copy_param(p)) } else { None }
+    }
+
+    fn ua(&self, _p: &Param) -> bool {
+        false
+    }
+
+    fn unwrap(&self, p: &Param) -> Param {
+        copy_param(p)
+    }
+}
+
+/// A component's rank (`so.closed_rank`): singletons 0, isbits 1, other datatypes 2, `Type{…}` 3,
+/// the rest 4.
+pub fn closed_rank(store: &[Node], ds: &[Decl], a: u32) -> usize
+    ensures { result ≡ so.closed_rank store.now ds.now a }
+{
+    let i = a as usize;
+    if i >= store.len() {
+        return 4;
+    }
+    if is_dt(&store[i]) {
+        if singleton(store.len(), store, ds, a) {
+            0
+        } else if isbits(store.len(), store, ds, a) {
+            1
+        } else {
+            2
+        }
+    } else if is_typeof(&store[i]) {
+        3
+    } else {
+        4
+    }
+}
+
+/// What a component compares by (`so.key_at`): `Type{T}`'s `T`, else itself.
+pub fn key_at(store: &[Node], a: u32) -> Param
+    ensures { result ≡ so.key_at store.now a }
+{
+    let i = a as usize;
+    if i >= store.len() {
+        return Param::Ty(a);
+    }
+    match &store[i] {
+        Node::TypeOf(t) => Param::Ty(*t),
+        Node::TypeEgal(_, t) => Param::Ty(*t),
+        _ => Param::Ty(a),
+    }
+}
+
+/// Julia's order of two of a union's components, by handle (`so.union_cmp`): `so.order_by` over
+/// Stage A's view.
 pub fn union_cmp(store: &[Node], ds: &[Decl], x: u32, y: u32) -> u8
     ensures { result ≡ so.union_cmp store.now ds.now x y }
 {
-    let i = x as usize;
-    let j = y as usize;
-    if i >= store.len() {
-        return 1;
+    let c = num_cmp(closed_rank(store, ds, x), closed_rank(store, ds, y));
+    if c != 1 {
+        return c;
     }
-    if j >= store.len() {
-        return 1;
-    }
-    let f = store.len();
-    let name = key_cmp(f, store, ds, &store[i], &store[j]);
-    sort_cmp_node(&store[i], &store[j], singleton(f, store, ds, x), singleton(f, store, ds, y), isbits(f, store, ds, x), isbits(f, store, ds, y), name)
+    name_by(&ParamView { store, ds }, store.len(), &key_at(store, x), &key_at(store, y))
 }
 
 #[cfg(test)]
