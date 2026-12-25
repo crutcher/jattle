@@ -1,0 +1,198 @@
+//! Julia's `hash` (`specs/Hashing.antt`, #1543), ported from base/hashing.jl at v1.14.0-rc1: the mixers,
+//! `hash` of a `UInt64`, an `Int64` and a `Bool`, rapidhash's `hash_bytes`, and `hash_integer` of an
+//! integer of any size. `hash` of numbers is Exact (ADR 0008), so `Dict` order with such keys follows.
+
+use nat::Nat;
+
+ghost { use Rattle.base.specs.Hashing as hs };
+
+/// `HASH_SEED` (hashing.jl:3): `hash(x)` is `hash(x, HASH_SEED)`.
+pub const HASH_SEED: u64 = 13679853920966426665;
+
+/// `hash_mix` (hashing.jl:53): the high and low words of the 128-bit product, xored.
+pub fn mix(a: u64, b: u64) -> u64
+    ensures { result ≡ hs.mix a b }
+{
+    let p = (a as u128) * (b as u128);
+    ((p / 18446744073709551616) as u64) ^ ((p % 18446744073709551616) as u64)
+}
+
+/// `hash_mix_linear` (hashing.jl:56): `3 *% h -% x`.
+fn mix_linear(x: u64, h: u64) -> u64
+    ensures { result ≡ hs.mix_linear x h }
+{
+    h.wrapping_mul(3).wrapping_sub(x)
+}
+
+/// `hash_finalizer` (hashing.jl:57-62).
+fn finalizer(x: u64) -> u64
+    ensures { result ≡ hs.finalizer x }
+{
+    let a = x ^ (x >> 32);
+    let b = a.wrapping_mul(7162177291856163431);
+    b ^ (b >> 33)
+}
+
+/// `hash(x::UInt64, h)` (hashing.jl:75), which is also `hash` of an `Int64`'s word (:76).
+pub fn hash_uint64(x: u64, h: u64) -> u64
+    ensures { result ≡ hs.hash_uint64 x h }
+{
+    finalizer(mix_linear(x, h))
+}
+
+/// `hash(x::Bool, h)` (hashing.jl:77): through `Int64`.
+pub fn hash_bool(b: bool, h: u64) -> u64
+    ensures { result ≡ hs.hash_bool b h }
+{
+    hash_uint64(if b { 1 } else { 0 }, h)
+}
+
+/// `load_le_array` (hashing.jl:390-408): `k` bytes from place `i`, the first the lowest.
+fn le(bs: &[u8], i: usize, k: usize) -> u64
+    requires { k ≤ 8 }
+    requires { i + k ≤ length bs.now }
+    ensures { result ≡ hs.le bs.now i k }
+{
+    let mut r: u64 = 0;
+    let mut j = k;
+    while j > 0 {
+        j -= 1;
+        r = r * 256 + bs[i + j] as u64;
+    }
+    r
+}
+
+/// Eight bytes from place `i`.
+fn le64(bs: &[u8], i: usize) -> u64
+    requires { i + 8 ≤ length bs.now }
+    ensures { result ≡ hs.le64 bs.now i }
+{
+    le(bs, i, 8)
+}
+
+/// `mul_parts` then the last `hash_mix` of `hash_bytes` (hashing.jl:476-479).
+fn finish(a: u64, b: u64, s: u64, i: u64) -> u64
+    ensures { result ≡ hs.finish a b s i }
+{
+    let p = ((a ^ 10067880064238660809) as u128) * ((b ^ s) as u128);
+    let hi = (p / 18446744073709551616) as u64;
+    let lo = (p % 18446744073709551616) as u64;
+    mix(lo ^ 12297829382473034410, hi ^ 10067880064238660809 ^ i)
+}
+
+/// A buffer of at most 16 bytes (hashing.jl:421-434), from the started seed.
+fn hash_short(bs: &[u8], s: u64) -> u64
+    requires { length bs.now ≤ 16 }
+    ensures { result ≡ hs.hash_short bs.now s }
+{
+    let n = bs.len();
+    if n >= 4 {
+        if n >= 8 {
+            finish(le64(bs, 0), le64(bs, n - 8), s ^ (n as u64), n as u64)
+        } else {
+            finish(le(bs, 0, 4), le(bs, n - 4, 4), s ^ (n as u64), n as u64)
+        }
+    } else if n > 0 {
+        finish(((bs[0] as u64) * 35184372088832) | bs[n - 1] as u64, bs[n / 2] as u64, s, n as u64)
+    } else {
+        finish(0, 0, s, 0)
+    }
+}
+
+/// The 48-byte rounds of a buffer of more than 16 bytes (hashing.jl:439-460), from the started seed:
+/// the seed after them, and `i`, what is left of the buffer.
+fn rounds(bs: &[u8], s: u64) -> (u64, usize)
+    requires { 16 < length bs.now }
+    ensures seed { result.0 ≡ hs.after_rounds bs.now s }
+    ensures left { result.1 ≡ hs.left (length bs.now) }
+    ensures bounds { (0 < result.1) × (result.1 ≤ 48) }
+{
+    let n = bs.len();
+    let mut seed = s;
+    let mut pos: usize = 0;
+    let mut i = n;
+    if i > 48 {
+        let mut see1 = seed;
+        let mut see2 = seed;
+        while i > 48 {
+            seed = mix(le64(bs, pos) ^ 3257665815644502181, le64(bs, pos + 8) ^ seed);
+            see1 = mix(le64(bs, pos + 16) ^ 10067880064238660809, le64(bs, pos + 24) ^ see1);
+            see2 = mix(le64(bs, pos + 32) ^ 5418857496715711651, le64(bs, pos + 40) ^ see2);
+            pos += 48;
+            i -= 48;
+        }
+        seed = seed ^ see1;
+        seed = seed ^ see2;
+    }
+    (seed, i)
+}
+
+/// The rest of a long buffer, the `i` bytes at `pos` (hashing.jl:461-471): one or two more mixes.
+fn tail_seed(bs: &[u8], pos: usize, i: usize, s: u64) -> u64
+    requires { pos + i ≡ length bs.now }
+    ensures { result ≡ hs.tail_seed bs.now pos i s }
+{
+    let mut seed = s;
+    if i > 16 {
+        seed = mix(le64(bs, pos) ^ 5418857496715711651, le64(bs, pos + 8) ^ seed);
+        if i > 32 {
+            seed = mix(le64(bs, pos + 16) ^ 5418857496715711651, le64(bs, pos + 24) ^ seed);
+        }
+    }
+    seed
+}
+
+/// A buffer of more than 16 bytes (hashing.jl:435-472), from the started seed.
+fn hash_long(bs: &[u8], s0: u64) -> u64
+    requires { 16 < length bs.now }
+    ensures { result ≡ hs.hash_long bs.now s0 }
+{
+    let n = bs.len();
+    let (seed, i) = rounds(bs, s0);
+    let seed = tail_seed(bs, n - i, i, seed);
+    finish(le64(bs, n - 16) ^ (i as u64), le64(bs, n - 8), seed, i as u64)
+}
+
+/// `hash_bytes(arr::AbstractArray{UInt8}, seed, HASH_SECRET)` (hashing.jl:410-480): rapidhash.
+pub fn hash_bytes(bs: &[u8], seed: u64) -> u64
+    ensures { result ≡ hs.hash_bytes bs.now seed }
+{
+    let s = seed ^ mix(seed ^ 5418857496715711651, 10067880064238660809);
+    if bs.len() <= 16 { hash_short(bs, s) } else { hash_long(bs, s) }
+}
+
+/// `IntegerCodeUnits(u)` (hashing.jl:80-97): the magnitude's `k` bytes, the lowest first.
+fn le_bytes(u: &Nat, k: u128) -> Vec<u8>
+    ensures { result ≡ hs.le_bytes u.now k }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut cur = u.clone();
+    let mut j: u128 = 0;
+    while j < k {
+        let (q, r) = cur.divrem_small(256);
+        out.push(r as u8);
+        cur = q;
+        j += 1;
+    }
+    out
+}
+
+/// `max(cld(top_set_bit(u), 8), 1)` (hashing.jl:88): the magnitude's bytes, at least one.
+fn byte_count(u: &Nat) -> u128
+    ensures { result ≡ hs.byte_count u.now }
+{
+    let w = u.bit_length();
+    if w == 0 { 1 } else { w / 8 + if w % 8 == 0 { 0 } else { 1 } }
+}
+
+/// `hash_integer` (hashing.jl:146-159) of the integer with sign `neg` and magnitude `u`: the sign xored
+/// into the seed, then the bytes of the magnitude, at least one.
+pub fn hash_integer(neg: bool, u: &Nat, seed: u64) -> u64
+    ensures { result ≡ hs.hash_integer neg u.now seed }
+{
+    let bytes = le_bytes(u, byte_count(u));
+    hash_bytes(&bytes, seed ^ if neg { 1 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests;

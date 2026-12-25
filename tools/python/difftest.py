@@ -1883,6 +1883,23 @@ def gen_f64_fma(c):
     return (c.draw(1) << 63) | (field << 52) | digits
 
 
+HASH_SEED = 0xbdd89aa982704029
+
+
+def gen_hash_seed(c):
+    """A seed for `hash(x, h)`: Julia's `HASH_SEED` (so `hash(x)`), 0, or any word."""
+    k = c.draw(2)
+    return [HASH_SEED, 0][k] if k < 2 else edgy_word(c)
+
+
+def gen_hash_len(c):
+    """A buffer's length for rapidhash: at each of its branches' edges (0-3, 4-7, 8-16, 17-48, past 48 in
+    rounds of 48), or up to a few hundred."""
+    if c.draw(1):
+        return [0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 32, 33, 48, 49, 96, 97, 144, 145][c.draw(17)]
+    return c.draw(300)
+
+
 def gen_int_near(c):
     """An Int64 word where floats stop being exact or Int64 ends: small, 2^53 and its neighbours, ±2^62,
     ±2^63 and their neighbours; otherwise any edgy word."""
@@ -2457,7 +2474,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program, "hseed": gen_hash_seed, "hlen": gen_hash_len,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -2625,6 +2642,11 @@ CRATES = {
             "bpow": ["word", "shiftcount"],
             "powmsg": ["word", "shiftcount"],
             "ilt": ["word", "word"],
+            "hashu": ["word", "hseed"],
+            "hashi": ["intnear", "hseed"],
+            "hashb": ["word", "hseed"],
+            "hashint": ["int", "hseed"],
+            "hashbytes": ["hlen", "nat", "hseed"],
             "ishl": ["word", "shiftcount"],
             "isshr": ["word", "shiftcount"],
             "iushr": ["word", "shiftcount"],

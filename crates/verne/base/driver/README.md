@@ -33,6 +33,10 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
   - `powmsg`: the message of `ipow`'s `DomainError`, its bytes in hex, or `-` when there is a value
   - `ilt`
   - `ishl`, `isshr`, `iushr` (`b` is the count)
+  - `hashu`, `hashi` (`hash` of a word, as a `UInt64` and as an `Int64`) and `hashb` (`a`'s low bit, a
+    `Bool`), each from the seed `b` (#1543)
+  - `hashint x h`: `Base.hash_integer(x, h)` of a signed integer of any size, `-` before a negative one
+  - `hashbytes n v s`: `Base.hash_bytes` of `n` bytes of `v`, the lowest first, from the seed `s` (four words)
 - **Output:** the result as a word in hex (a float's bits), `1` or `0` for `ilt`, `bpow`, `havefma` and the float
   comparisons, `skip` for `ftwomul` of a NaN product, or `DivideError`, `DomainError` or `InexactError`.
 - **A line of fewer than three words gives no output line,** so the answers no longer line up with
