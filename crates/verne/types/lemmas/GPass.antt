@@ -3,10 +3,11 @@
 -- Under a run's closed bounds, closing a body of closed types, binders, tuples and `Vararg`s only
 -- puts nodes, so it stops only when the store overflows (`close-plain`), and `intern_pass` over the
 -- run ends done or leaves a bad store (`pass-plain`).
-from Rattle.facts.specs.Lemmas.Interning use Prefix, prefix-refl, prefix-trans
+from Rattle.facts.specs.Lemmas.Interning use Prefix, prefix-refl, prefix-trans, prefix-pre
 from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt, elim-some, elim-none
-from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, bind_step, each, Keeps, keeps-ret, keeps-bind, keeps-each
-from Rattle.facts.specs.Lemmas.Triple use TripleE, EscapeKept, triplee-ret, triplee-bind, triplee-conseq, triplee-carry
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, bind_step, each, Keeps, keeps-ret, keeps-bind, keeps-each, Pre, keeps-ret-pre, keeps-bind-pre, keeps-each-pre
+from Rattle.facts.specs.Lemmas.Triple use TripleE, EscapeKept, triplee-ret, triplee-bind, triplee-conseq, triplee-carry, triplee-each,
+    AllAt, Every
 from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌-◌, ◌+◌, ◌^◌
 from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
 from native.Bool use eqb, ltb
@@ -24,7 +25,7 @@ from Rattle.types.specs.GSets use tfree, tfree_node, reads_ok, reads_node, tcov
 from Rattle.types.specs.Lemmas.GSets use all_by-imp, tfree-tcov
 from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
 from Rattle.types.specs.Lemmas.Merge use intern-lt
-from Rattle.types.specs.Lemmas.GIntern use Up, up-mono, Good, Bad, big-bad, escape-of-ext, fit-done, fit-stop, te-done, 
+from Rattle.types.specs.Lemmas.GIntern use Up, bad-up, up-mono, Good, Bad, big-bad, escape-of-ext, fit-done, fit-stop, te-done, 
     keeps-put-intern, keeps-close-intern
 from Rattle.types.specs.Lemmas.GrowMem use GBelow, SBelow, ParamsBelow
 from Rattle.types.specs.Lemmas.Sets use DeclsOk
@@ -56,31 +57,26 @@ put-ok ds P n s p =
     inr (subst (λ t. Bad ds t) (sym e1) (big-bad ds i.0 (grind (ge, intern-lt s n))))
   ]
 
+-- `EachB` is facts' `AllAt` at the store.
+pub allat-eachb : {A : Type 0} (B : A → List Node → Type 0) (ys : List A) (s : List Node) → AllAt B ys s → EachB B ys s
+allat-eachb B [] s a = tt
+allat-eachb B (y ∷ ys) s a = (a.0, allat-eachb B ys s a.1)
+
+-- Each element of a list that `all_by Q` accepts is in `Q`.
+pub all_by-every : (Q : ℕ → Bool) (xs : List ℕ) → all_by Q xs ≡ true → Every (λ x. Q x ≡ true) xs
+all_by-every Q [] qa = tt
+all_by-every Q (x ∷ xs) qa = (and-l (Q x) (all_by Q xs) qa, all_by-every Q xs (and-r (Q x) (all_by Q xs) qa))
+
 -- Each element's action ends done in `B`, or the store goes bad; the elements are those `Q` allows.
 pub te-each : (ds : List Decl) (Q : ℕ → Bool) (P : List Node → Type 0) (B : ℕ → List Node → Type 0) (f : ℕ → St (List Node) ⊤ ℕ)
     → ((s t : List Node) → P s → Prefix s t → P t) → ((y : ℕ) (s t : List Node) → B y s → Prefix s t → B y t)
     → ((x : ℕ) → Keeps Prefix (f x)) → ((x : ℕ) → Q x ≡ true → TripleE (Bad ds) P (f x) (λ c t. B c t))
     → (xs : List ℕ) → all_by Q xs ≡ true → TripleE (Bad ds) P (each f xs) (λ cs t. P t × EachB B cs t)
-te-each ds Q P B f up bup kf tf [] qa = triplee-ret (Bad ds) P (λ cs t. P t × EachB B cs t) [] (λ s p. (p, tt))
-te-each ds Q P B f up bup kf tf (x ∷ xs) qa =
-  let ke : Keeps Prefix (each f xs) = keeps-each Prefix prefix-refl prefix-trans f kf xs in
-  let K : ℕ → St (List Node) ⊤ (List ℕ) = λ b. bind (each f xs) (λ bs. ret (b ∷ bs)) in
-  let kK : (b : ℕ) → Keeps Prefix (K b) =
-    λ b. keeps-bind Prefix prefix-refl prefix-trans (each f xs) (λ bs. ret (b ∷ bs)) ke (λ bs. keeps-ret {E = ⊤} Prefix prefix-refl (b ∷ bs)) in
-  let tm = triplee-carry (Bad ds) Prefix P (λ s t p e. up s t p e) P (λ c t. B c t) (f x) (kf x) (tf x (and-l (Q x) (all_by Q xs) qa)) in
-  let tk : (b : ℕ) → TripleE (Bad ds) (λ t. B b t × P t) (K b) (λ cs t. P t × EachB B cs t) = λ b.
-    let c = triplee-carry (Bad ds) Prefix (λ t. B b t) (λ s t q e. bup b s t q e) P (λ bs t. P t × EachB B bs t) (each f xs) ke
-        (te-each ds Q P B f up bup kf tf xs (and-r (Q x) (all_by Q xs) qa)) in
-    triplee-bind (Bad ds) (λ t. B b t × P t) (λ bs t. (P t × EachB B bs t) × B b t) (λ cs t. P t × EachB B cs t)
-      (each f xs) (λ bs. ret (b ∷ bs)) (λ bs. escape-of-ext ds (ret (b ∷ bs)) (keeps-ret {E = ⊤} Prefix prefix-refl (b ∷ bs)))
-      (triplee-conseq (Bad ds) (λ s. P s × B b s) (λ t. B b t × P t) (λ bs t. (P t × EachB B bs t) × B b t)
-        (λ bs t. (P t × EachB B bs t) × B b t) (each f xs) (λ s q. (q.1, q.0)) (λ a t r. r) c)
-      (λ bs. triplee-ret (Bad ds) (λ t. (P t × EachB B bs t) × B b t) (λ cs t. P t × EachB B cs t) (b ∷ bs)
-        (λ s q. (q.0.0, (q.1, q.0.1)))) in
-  triplee-conseq (Bad ds) (λ s. P s × P s) P (λ cs t. P t × EachB B cs t) (λ cs t. P t × EachB B cs t) (bind (f x) K)
-    (λ s p. (p, p)) (λ a t r. r)
-    (triplee-bind (Bad ds) (λ s. P s × P s) (λ c t. B c t × P t) (λ cs t. P t × EachB B cs t) (f x) K
-      (λ b. escape-of-ext ds (K b) (kK b)) tm tk)
+te-each ds Q P B f up bup kf tf xs qa =
+  triplee-conseq (Bad ds) P P (λ cs t. P t × AllAt B cs t) (λ cs t. P t × EachB B cs t) (each f xs) (λ s p. p)
+    (λ cs t r. (r.0, allat-eachb B cs t r.1))
+    (triplee-each (Bad ds) P B Prefix prefix-pre up bup (λ s t b e. bad-up ds s t e b) (λ x. Q x ≡ true) f kf tf xs
+      (all_by-every Q xs qa))
 
 -- ---- Closing a body without type names
 
@@ -106,7 +102,7 @@ close-plain-node ds n σ L0 P R kr tr nl (GVararg xs u) cl pn =
   triplee-bind (Bad ds) (CP L0 σ) (λ cs t. CP L0 σ t × EachB HB cs t) (λ c t. HB c t) (each R xs)
     (λ cs. bind (R u) (λ c. put_a Intern (Vararg cs c)))
     (λ cs. escape-of-ext ds (bind (R u) (λ c. put_a Intern (Vararg cs c)))
-      (keeps-bind Prefix prefix-refl prefix-trans (R u) (λ c. put_a Intern (Vararg cs c)) (kr u) (λ c. keeps-put-intern (Vararg cs c))))
+      (keeps-bind-pre Prefix prefix-pre (R u) (λ c. put_a Intern (Vararg cs c)) (kr u) (λ c. keeps-put-intern (Vararg cs c))))
     (te-each ds P (CP L0 σ) HB R (cp-up L0 σ) hb-up kr tr xs (and-l (all_by P xs) (P u) pn))
     (λ cs. triplee-bind (Bad ds) (λ t. CP L0 σ t × EachB HB cs t) (λ c t. HB c t) (λ c t. HB c t) (R u) (λ c. put_a Intern (Vararg cs c))
       (λ c. escape-of-ext ds (put_a Intern (Vararg cs c)) (keeps-put-intern (Vararg cs c)))
@@ -191,13 +187,13 @@ pub keeps-inode : (ds : List Decl) (g : List gstore-GNode) (f : ℕ) (R : List �
     → ((σ2 env2 : List ℕ) (h2 : ℕ) → Keeps Prefix (R σ2 env2 h2)) → (σ env : List ℕ) (h : ℕ) (x : gstore-GNode)
     → Keeps Prefix (intern_node R f ds g σ env h x)
 keeps-inode ds g f R kr σ (t ∷ env) h (All x l u b) =
-  keeps-bind Prefix prefix-refl prefix-trans (close_at Intern f ds g σ l) (λ c. bind (close_at Intern f ds g σ u) (λ c2. R (t ∷ σ) env b))
+  keeps-bind-pre Prefix prefix-pre (close_at Intern f ds g σ l) (λ c. bind (close_at Intern f ds g σ u) (λ c2. R (t ∷ σ) env b))
     (keeps-close-intern ds g σ f l)
-    (λ c. keeps-bind Prefix prefix-refl prefix-trans (close_at Intern f ds g σ u) (λ c2. R (t ∷ σ) env b) (keeps-close-intern ds g σ f u)
+    (λ c. keeps-bind-pre Prefix prefix-pre (close_at Intern f ds g σ u) (λ c2. R (t ∷ σ) env b) (keeps-close-intern ds g σ f u)
       (λ c2. kr (t ∷ σ) env b))
 keeps-inode ds g f R kr σ [] h x =
-  keeps-bind Prefix prefix-refl prefix-trans (close_at Intern (suc f) ds g σ h) (λ c. ret tt) (keeps-close-intern ds g σ (suc f) h)
-    (λ c. keeps-ret {E = ⊤} Prefix prefix-refl tt)
+  keeps-bind-pre Prefix prefix-pre (close_at Intern (suc f) ds g σ h) (λ c. ret tt) (keeps-close-intern ds g σ (suc f) h)
+    (λ c. keeps-ret-pre {E = ⊤} Prefix prefix-pre tt)
 keeps-inode ds g f R kr σ env h x = λ s. prefix-refl s
 
 pub keeps-pass : (ds : List Decl) (g : List gstore-GNode) (f : ℕ) (σ env : List ℕ) (h : ℕ) → Keeps Prefix (intern_pass f ds g σ env h)
@@ -259,14 +255,14 @@ pass-node-ok ds g L0 ok pbd gb f R RP RF kr ih n σ (t ∷ env) h (All x l u b) 
           tR) in
   triplee-bind (Bad ds) (CP L0 σ) (λ c s. (HB c s × Ul c s) × CP L0 σ s) Post CL (λ c. bind CU (λ c2. R (t ∷ σ) env b))
     (λ c. escape-of-ext ds (bind CU (λ c2. R (t ∷ σ) env b))
-      (keeps-bind Prefix prefix-refl prefix-trans CU (λ c2. R (t ∷ σ) env b) (keeps-close-intern ds g σ f u) (λ c2. kr (t ∷ σ) env b)))
+      (keeps-bind-pre Prefix prefix-pre CU (λ c2. R (t ∷ σ) env b) (keeps-close-intern ds g σ f u) (λ c2. kr (t ∷ σ) env b)))
     (triplee-conseq (Bad ds) (λ s. CP L0 σ s × CP L0 σ s) (CP L0 σ) (λ c s. (HB c s × Ul c s) × CP L0 σ s)
       (λ c s. (HB c s × Ul c s) × CP L0 σ s) CL (λ s p. (p, p)) (λ c s r. r) tl)
     tb
 pass-node-ok ds g L0 ok pbd gb f R RP RF kr ih n σ [] h x nl eb pp =
   let Q : ℕ → List Node → Type 0 = λ c s. HB c s × Up ds (λ G. close_at Find (suc f) ds g σ h G ≡ (done c, G)) s in
   triplee-bind (Bad ds) (CP L0 σ) Q (λ w s. Up ds (λ G. FindsNode (λ σ2 env2 h2. RF G σ2 env2 h2) f G ds g σ [] h x) s)
-    (close_at Intern (suc f) ds g σ h) (λ c. ret tt) (λ c. escape-of-ext ds (ret tt) (keeps-ret {E = ⊤} Prefix prefix-refl tt))
+    (close_at Intern (suc f) ds g σ h) (λ c. ret tt) (λ c. escape-of-ext ds (ret tt) (keeps-ret-pre {E = ⊤} Prefix prefix-pre tt))
     (close-found ds g n σ L0 ok pbd gb nl (suc f) h pp)
     (λ c. triplee-ret (Bad ds) (Q c) (λ w s. Up ds (λ G. FindsNode (λ σ2 env2 h2. RF G σ2 env2 h2) f G ds g σ [] h x) s) tt
       (λ s q G e gG. (c, q.1 G e gG)))
