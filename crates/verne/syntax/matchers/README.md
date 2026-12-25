@@ -86,7 +86,7 @@ and a failure shows the subtree of the first line that differs, on each side:
 | Module | What it has |
 |---|---|
 | `lib.rt` | `Piece`, `lex`, the matchers, and `Show` for pieces. |
-| `names` | Kind and head names, written by `names.py` from `token.rt` and `tree.rt` (and `HEAD_NAMES` in tools/python/spec_parse.py). Run it when `Kind` or `Head` changes; the `match`es are exhaustive, so the build fails until it runs. |
+| `names` | Kind and head names, written by `names.py` from `token.rt` and `tree.rt` (and `HEAD_NAMES` in tests/conformance/lexer/julia_names.py). Run it when `Kind` or `Head` changes; the `match`es are exhaustive, so the build fails until it runs. |
 | `tree` | Green trees: parsing, writing and reading green text, and `tree_is`. |
 | `tests.rt` | The lexer's and the parser's unit tests, and the matchers' own. |
 

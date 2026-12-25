@@ -21,22 +21,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 LEXER = ROOT + "/bazel-bin/tests/conformance/lexer/lex_unproved"
 DEPTH = 2000   # the nesting limit that the spec is evaluated with
 sys.path.insert(0, ROOT + "/tests/conformance/lexer")
-from julia_names import julia_name, julia_token_name
+from julia_names import julia_head_name, julia_name, julia_token_name
 from crate_dirs import crate_dir, crate_dirs, crate_path, label
 
 def variants(path, enum):
     return rattle_variants(ROOT + path, enum)
 
 KINDS = variants("/" + crate_path("lexer") + "/src/token.rt", "Kind")
-HEAD_NAMES = {
-    "StringLit": "string", "Cmdstring": "cmdstring", "CharLit": "char", "MacroName": "macro_name",
-    "TypedHcat": "typed_hcat", "TypedVcat": "typed_vcat", "TypedNcat": "typed_ncat",
-    "TypedComprehension": "typed_comprehension", "DotEq": ".=", "DotOpEq": ".op=", "DotAndAnd": ".&&",
-    "DotOrOr": ".||", "DotPrime": ".'", "StrMacroName": "StrMacroName", "CmdMacroName": "CmdMacroName",
-    "Placeholder": "Placeholder", "Error": "error", "ErrorInvalidEscapeSequence": "ErrorInvalidEscapeSequence",
-    "ErrorNumericOverflow": "ErrorNumericOverflow", "ErrorOverLongCharacter": "ErrorOverLongCharacter",
-    "Tombstone": "TOMBSTONE", "OpEq": "op=", "DotsIdentifier": "DotsIdentifier", "Splat": "...",
-}
 
 def kind_name(kind, point):
     return chr(point) if kind == "UnicodeOperator" else julia_name(kind)
@@ -47,7 +38,7 @@ def head_name(head):
     m = re.fullmatch(r"Token \(?(\w+)(?: (\d+))?\)?", head)
     if m:
         return kind_name(m.group(1), int(m.group(2) or 0))
-    return HEAD_NAMES.get(head, head.lower())
+    return julia_head_name(head)
 
 def untokenize(name, flags):
     """JuliaSyntax's untokenize(head), from julia/julia_parse_stream.jl."""

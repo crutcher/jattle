@@ -5,8 +5,8 @@
 
 Run it when `Kind` (crates/verne/lexer/src/token.rt) or `Head` (crates/verne/syntax/src/tree.rt) changes. The
 `match`es are exhaustive, so a kind or head that is added or renamed fails the build until this runs
-again. Julia's names come from tests/conformance/lexer/julia_names.py and tools/python/spec_parse.py
-(`HEAD_NAMES`), as the conformance tests and the spec checks read them.
+again. Julia's names come from tests/conformance/lexer/julia_names.py (`HEAD_NAMES` for the heads), as the
+conformance tests and the spec checks read them.
 """
 import pathlib
 import re
@@ -15,9 +15,7 @@ import sys
 # The repository's root, wherever its group puts this crate (#778): the directory with MODULE.bazel.
 root = next(d for d in pathlib.Path(__file__).resolve().parents if (d / "MODULE.bazel").exists())
 sys.path.insert(0, str(root / "tests/conformance/lexer"))
-sys.path.insert(0, str(root / "tools" / "python"))
-from julia_names import julia_name, julia_precedence  # noqa: E402
-from spec_parse import HEAD_NAMES  # noqa: E402
+from julia_names import julia_head_name, julia_name, julia_precedence  # noqa: E402
 
 body = re.search(r"pub enum Kind \{(.*?)^\}", (root / "crates/verne/lexer/src/token.rt").read_text(), re.S | re.M).group(1)
 kinds = re.findall(r"^\s*(\w+)(\(\w+\))?,", body, re.M)
@@ -41,7 +39,7 @@ head_arms = []
 for name, payload in heads:
     if payload:
         continue
-    head_arms.append(f"        Head::{name} => {quoted(HEAD_NAMES.get(name, name.lower()))},")
+    head_arms.append(f"        Head::{name} => {quoted(julia_head_name(name))},")
 
 kinds_out = f"""//! Each token kind's name, in Verne (its variant) and in Julia (as JuliaSyntax prints it, and as
 //! the conformance corpus writes it). Written by crates/verne/syntax/matchers/names.py from token.rt; don't
