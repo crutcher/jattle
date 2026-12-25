@@ -1,0 +1,95 @@
+-- How much waits (RFC 12's "fit"): under a limit of `lim` callers, never more than `lim` of them wait, at any move.
+--
+-- What a call costs the machine is a caller that waits: its frame, whose size is its code's. No native stack is in it. So a target fits a profile
+-- if it has memory for `lim` frames; and since a program chooses how large its frames are, a limit on calls doesn't bound the memory.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use ltb
+from native.List use length, get_elem?, take, length-append, length-take_of_le
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from Rattle.base.specs use Value, Exception, ok, thrown, unsupported, stack_overflow
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.EvalIr use
+    Machine, finished, out_of_fuel, plain, s_call, next, jump, returned, SControl, deliver, s_step, code_at, stmt_at, body_at, catch_in,
+    Suspended, State, Moved, going, stopped, resumed, under, unwind, raise, returned_to, moved, move, suspend
+
+abbrev pub Within : ℕ → Moved → Type 0
+Within n (going s) = length (State.callers s) ≤ n
+Within n (stopped r m) = Unit {0}
+
+within-more : (n k : ℕ) (x : Moved) → n ≤ k → Within n x → Within k x
+within-more n k (going s) le h = omega
+within-more n k (stopped r m) le h = tt
+
+within-under : (n : ℕ) (c : Suspended) (x : Moved) → Within n x → Within (suc n) (under c x)
+within-under n c (going s) h = omega
+within-under n c (stopped (finished (thrown y)) m) h =
+  elim (catch_in y (resumed c m)).0 as (λ x. (catch_in y (resumed c m)).0 ≡ x → Within (suc n) (under c (stopped (finished (thrown y)) m))) [
+    | done l ↦ λ e. rw (e) omega
+    | stop z ↦ λ e. rw (e) tt
+  ] refl
+within-under n c (stopped (finished (ok v)) m) h = tt
+within-under n c (stopped out_of_fuel m) h = tt
+
+within-unwind : (y : Exception) (cs : List Suspended) (m : Machine) → Within (length cs) (unwind y cs m)
+within-unwind y [] m = tt
+within-unwind y (c ∷ cs) m = within-under (length cs) c (unwind y cs m) (within-unwind y cs m)
+
+within-raise : (k f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine) → Within (length cs) (raise k f cs y m)
+within-raise k f cs y m =
+  elim (catch_in y m).0 as (λ x. (catch_in y m).0 ≡ x → Within (length cs) (raise k f cs y m)) [
+    | done l ↦ λ e. rw (e) omega
+    | stop z ↦ λ e. rw (e) (within-unwind z cs (catch_in y m).1)
+  ] refl
+
+within-returned : (c : Suspended) (cs : List Suspended) (v : Value) (m : Machine) → Within (length cs) (returned_to c cs v m)
+within-returned c cs v m =
+  elim (deliver (Suspended.dest c) v (resumed c m)).0 as (λ x. (deliver (Suspended.dest c) v (resumed c m)).0 ≡ x → Within (length cs) (returned_to c cs v m)) [
+    | done k ↦ λ e. rw (e) omega
+    | stop y ↦ λ e. rw (e) (within-raise (Suspended.code c) (Suspended.fuel c) cs y (deliver (Suspended.dest c) v (resumed c m)).1)
+  ] refl
+
+roomy : {lim : ℕ} (n : ℕ) → ltb n lim ≡ true → n < lim
+roomy n h = grind
+
+within-moved : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k i f : ℕ) (cs : List Suspended) (c : SControl) (m : Machine)
+    → length cs ≤ lim → Within lim (moved lim ci bs k i f cs c m)
+within-moved lim ci bs k i f cs (plain next) m le = le
+within-moved lim ci bs k i f cs (plain (jump l)) m le = le
+within-moved lim ci bs k i f cs (plain (returned v)) m le =
+  elim (get_elem? cs (length cs - 1)) as (λ o. get_elem? cs (length cs - 1) ≡ o → Within lim (moved lim ci bs k i f cs (plain (returned v)) m)) [
+    | none ↦ λ e. rw (e) tt
+    | some c ↦ λ e. rw (e) (within-more (length (take (length cs - 1) cs)) lim (returned_to c (take (length cs - 1) cs) v m) (omega (length-take_of_le (length cs - 1) cs omega))
+        (within-returned c (take (length cs - 1) cs) v m))
+  ] refl
+within-moved lim ci bs k i f cs (s_call b fr dst) m le =
+  elim (body_at bs b) as (λ o. body_at bs b ≡ o → Within lim (moved lim ci bs k i f cs (s_call b fr dst) m)) [
+    | none ↦ λ e. rw (e) (within-more (length cs) lim (raise k f cs unsupported m) le (within-raise k f cs unsupported m))
+    | some c2 ↦ λ e. elim (ltb (length cs) lim) as (λ o. ltb (length cs) lim ≡ o → Within lim (moved lim ci bs k i f cs (s_call b fr dst) m)) [
+        | true ↦ λ h. rw (e, h) (omega (length-append cs (suspend k i f m dst ∷ []), roomy (length cs) h))
+        | false ↦ λ h. rw (e, h) (within-more (length cs) lim (raise k f cs stack_overflow m) le (within-raise k f cs stack_overflow m))
+      ] refl
+  ] refl
+
+-- **Never more than `lim` callers wait.**
+pub fit : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) → length (State.callers s) ≤ lim → Within lim (move lim ci bs s)
+fit lim ci bs s le =
+  let G : Type 0 = Within lim (move lim ci bs s) in
+  let raised : (f : ℕ) (y : Exception) (m : Machine) → Within lim (raise (State.code s) f (State.callers s) y m) = λ f y m.
+    within-more (length (State.callers s)) lim (raise (State.code s) f (State.callers s) y m) le (within-raise (State.code s) f (State.callers s) y m) in
+  elim (State.fuel s) as (λ x. State.fuel s ≡ x → G) [
+    | zero ↦ λ ef. rw (ef) tt
+    | suc f ↦ λ ef. elim (code_at ci bs (State.code s)) as (λ x. code_at ci bs (State.code s) ≡ x → G) [
+        | none ↦ λ ec. rw (ef, ec) (raised f unsupported (State.m s))
+        | some c ↦ λ ec. elim (stmt_at c (State.pc s)) as (λ x. stmt_at c (State.pc s) ≡ x → G) [
+            | none ↦ λ e. rw (ef, ec, e) (raised f unsupported (State.m s))
+            | some st ↦ λ e. elim (s_step bs c (State.pc s) st (State.m s)).0 as (λ x. (s_step bs c (State.pc s) st (State.m s)).0 ≡ x → G) [
+                | done sc ↦ λ d. rw (ef, ec, e, d) (within-moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (s_step bs c (State.pc s) st (State.m s)).1 le)
+                | stop y ↦ λ d. rw (ef, ec, e, d) (raised f y (s_step bs c (State.pc s) st (State.m s)).1)
+              ] refl
+          ] refl
+      ] refl
+  ] refl
