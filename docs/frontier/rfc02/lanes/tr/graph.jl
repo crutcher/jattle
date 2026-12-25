@@ -231,6 +231,9 @@ function table(u, x)
     k = get!(u.arrof, x) do; push!(u.arrs, ArrInfo(typeof(x[1]), 1, x, "table")); length(u.arrs); end
     Arr(k)
 end
+known(v::Obj) = v.x
+known(v::Poison) = giveup(v.why)
+known(v) = giveup("a type or function found only while running")
 tyof(u, v::Sc) = u.nodes[v.id].ty
 tyof(u, v::Agg) = v.T
 tyof(u, v::Obj) = typeof(v.x)
@@ -544,7 +547,9 @@ function block!(u, fr, b, g, edge!, gone)
         elseif st isa Core.GotoNode
             to = blockof(c, st.label); edge!(b, to, g); return
         elseif st isa Core.GotoIfNot
-            cond = num(u, arg(u, fr, st.cond)); no = blockof(c, st.dest); yes = b + 1
+            cv = arg(u, fr, st.cond)
+            if !(cv isa Sc); item!(u, :giveup, g, cv isa Poison ? cv.why : "a condition that isn't known"); return; end
+            cond = cv.id; no = blockof(c, st.dest); yes = b + 1
             for (to, want) in ((no, false), (yes, true))
                 eg = with(u, g, cond, want); eg === nothing && continue
                 if c.dead[to]; deadend!(u, fr, to, eg)
@@ -564,7 +569,7 @@ function block!(u, fr, b, g, edge!, gone)
             catch e
                 e isa GiveUp || rethrow()
                 # Only a lane that gets here gives up. `surely` looks later whether all do.
-                item!(u, :giveup, g, e.why); Poison(e.why)
+                item!(u, :giveup, g, e.why); Undef()
             end
             # A call that never comes back
             if ty === Union{}; return; end
@@ -632,7 +637,7 @@ function builtin(u, f, a::Vector{Val}, ty, g)
         for v in a; v isa Poison && giveup(v.why); end
         haskey(FAST, name) && giveup("fast-math: the bits aren't fixed")
         if name === :bitcast
-            T = a[1].x; T <: Ptr && giveup("a pointer"); return Sc(mk(u, :bitcast, T, [num(u, a[2])]))
+            T = known(a[1]); T <: Ptr && giveup("a pointer"); return Sc(mk(u, :bitcast, T, [num(u, a[2])]))
         elseif name === :not_int
             x = num(u, a[1]); T = u.nodes[x].ty
             return T === Bool ? Sc(mk(u, :not, Bool, [x])) : Sc(mk(u, :xor_int, T, [x, konst(u, reinterpret(T, ~zero(uty(T))))]))
@@ -649,7 +654,7 @@ function builtin(u, f, a::Vector{Val}, ty, g)
             ids = Int[num(u, x) for x in a]; isnum(u.nodes[ids[1]].ty) || giveup("$name on $(u.nodes[ids[1]].ty)")
             return Sc(mk(u, name, Bool, ids))
         elseif name in CONVERT
-            T = a[1].x; x = num(u, a[2]); (isnum(T) && isnum(u.nodes[x].ty)) || giveup("$name to $T")
+            T = known(a[1]); x = num(u, a[2]); (isnum(T) && isnum(u.nodes[x].ty)) || giveup("$name to $T")
             return Sc(mk(u, name, T, [x]))
         elseif haskey(DIVS, name)
             x, y = num(u, a[1]), num(u, a[2]); T = u.nodes[x].ty
@@ -697,7 +702,7 @@ function builtin(u, f, a::Vector{Val}, ty, g)
         r = a[1]; r isa ARef || giveup("a load that isn't from an array"); return load(u, r.arr, r.off, u.arrs[r.arr].T)
     elseif f === Core.memoryrefset!
         r = a[1]; r isa ARef || giveup("a store that isn't into an array"); store!(u, r.arr, r.off, a[2], g); return a[2]
-    elseif f === Core.sizeof; return sc(u, sizeof(a[1].x))
+    elseif f === Core.sizeof; return sc(u, sizeof(known(a[1])))
     elseif f === Core.typeassert || f === Core.isa || f === Core.typeof || f === Core.isdefined || f === Core.apply_type
         f === Core.typeassert && return a[1]
         giveup("asks for a type while running")

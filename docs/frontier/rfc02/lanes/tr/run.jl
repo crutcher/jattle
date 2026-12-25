@@ -25,16 +25,19 @@ end
 @inline cooked(::Type{Bool}, x) = x != 0
 @inline cooked(::Type{T}, x) where T = reinterpret(T, x % uty(T))
 "Arguments: first the numbers, then the arrays. `D` lists the sizes that count as numbers: (array, dimension)."
-@generated function (l::Loop{NI,NA,D,O})(xs::Vararg{Any,N}) where {NI,NA,D,O,N}
+@generated function go(l::Loop{NI,NA,D,O}, xs::Tuple) where {NI,NA,D,O}
     b = Expr(:block)
     push!(b.args, :(ins = l.ins; arrs = l.arrs; outs = l.outs))
     for k in 1:NI; push!(b.args, :(@inbounds ins[$k] = raw(xs[$k]))); end
-    for (k, (a, d)) in enumerate(D); push!(b.args, :(@inbounds ins[$(NI + k)] = $(xs[NI+a] <: Array ? :(size(xs[$(NI + a)], $d)) : :(length(xs[$(NI + a)]))) % UInt64)); end
+    for (k, (a, d)) in enumerate(D); push!(b.args, :(@inbounds ins[$(NI + k)] = $(fieldtype(xs, NI + a) <: Array ? :(size(xs[$(NI + a)], $d)) : :(length(xs[$(NI + a)]))) % UInt64)); end
     for k in 1:NA; push!(b.args, :(@inbounds arrs[$(2k + 1)] = UInt(pointer(xs[$(NI + k)])); @inbounds arrs[$(2k + 2)] = length(xs[$(NI + k)]) % UInt)); end
     call = :(@ccall LIB.lanes_run(l.m::Ptr{Cvoid}, ins::Ptr{UInt64}, l.first::Csize_t, $(NI + length(D))::Csize_t, arrs::Ptr{UInt}, outs::Ptr{UInt64}, l.regs::Ptr{UInt32}, $(fieldcount(O))::Csize_t)::Int64)
     push!(b.args, :(st = GC.@preserve xs $call), :(st == 0 || failed(l, st)))
     push!(b.args, Expr(:tuple, [:(@inbounds cooked($(T), outs[$k])) for (k, T) in enumerate(fieldtypes(O))]...))
     b
+end
+for n in 0:48      # one method for each number of arguments, so that each is compiled for its own types
+    xs = [Symbol(:x, k) for k in 1:n]; @eval (l::Loop)($(xs...)) = go(l, ($(xs...),))
 end
 @noinline function failed(l, st); (k, w) = l.sites[st]; k === :fail ? throw(Failed(w)) : throw(GaveUp(w)); end
 
@@ -116,6 +119,7 @@ function make(ci, p, only, force)
     for k in tables; t = u.arrs[k].val; t isa Tuple && (t = collect(t)); push!(hold, t); av[2amap[k]+1] = UInt(pointer(t)); av[2amap[k]+2] = length(t); end
     push!(TABLES, hold)
     L = Loop{length(nums),length(arrs),D,Tuple{types...}}(m, prog.first, zeros(UInt64, max(1, length(perm))), av, zeros(UInt64, max(1, length(outs))), [prog.outs; UInt32(0)], prog.sites, Bool[], p, prog, B)
+    push!(TABLES, L)          # compiled code names it, and nothing else holds it
     Made(L, args, values, whichs, p.exits, types, B, prog, all_, whys)
 end
 const TABLES = Any[]
@@ -165,7 +169,7 @@ function rebuild(ci, rt, types, ps, done)
                 x, T
             end
             xs = Any[reach(a...) for a in d.args]; ats = Tuple(x[2] for x in xs)
-            mi = Base.method_instance(d.loop, ats); precompile(d.loop, ats)
+            mi = Base.method_instance(d.loop, ats); precompile(d.loop, ats); isdefined(mi, :cache) && (mi = mi.cache)   # its compiled code: a direct call
             r = emit(Expr(:invoke, mi, QuoteNode(d.loop), first.(xs)...), Tuple{d.types...})
             gets = Dict{Int,Any}(); get_(k) = get!(() -> emit(Expr(:call, GlobalRef(Core, :getfield), r, k), d.types[k]), gets, k)
             val(v) = v[1] === :num ? get_(v[2]) : v[1] === :obj ? QuoteNode(v[2]) : v[1] === :arr ? reach([k for (k, n) in p.unit.arrof if n == v[2]][1]...)[1] : emit(Expr(:new, v[2], Any[val(x) for x in v[3]]...), v[2])
@@ -203,6 +207,9 @@ function rebuild(ci, rt, types, ps, done)
     argt = Any[CC.widenconst(t) for t in ci.slottypes]; argt[1] = Tuple{}
     ir = CC.inflate_ir(c2, argt)
     CC.verify_ir(ir)
-    Core.OpaqueClosure(ir)
+    Call(Core.OpaqueClosure(ir))
 end
+"Calls the closure without its type being known: rc1 crashes in some direct calls of a closure made from code."
+struct Call; f::Any; end
+(c::Call)(args...) = c.f(args...)
 end

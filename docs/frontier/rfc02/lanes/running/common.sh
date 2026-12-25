@@ -24,3 +24,17 @@ BELOW=(core os access global alloc heap std)
 CRATE=(); for l in core std; do CRATE+=(--interface "$RATTLE_OUT/library/$l/$l.rti"); done
 for l in "${BELOW[@]}"; do CRATE+=(--contracts "$RATTLE_OUT/library/$l/$l.contracts"); done
 files() { local f; for f in "$2"/*.antt; do [ -f "$f" ] && CRATE+=("$1" "$(basename "$f")=$f"); done; }
+: "${BLOCKS:=/home/dev/src/crutcher/jattle/.claude/worktrees/rfc-meta-write/docs/frontier/meta/rfc02/blocks/antt/src}"  # the model of blocks: `Together`
+STATE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.state
+
+# Adds the model to the logic, so that a proof about the code can name it. Only its own modules are checked here, once.
+model() {
+  local own=$STATE/logic && mkdir -p "$own"
+  { cat "$RATTLE_OUT/bazel/logic.hashes"; (cd "$BLOCKS" && bash "$RATTLE_SOURCE/bazel/hash_library.sh" blocks . $(ls *.antt | sort)); } > "$own/new"
+  LOGIC[1]=$own/hashes; LOGIC+=(--logic "blocks=$BLOCKS")
+  if ! cmp -s "$own/new" "$own/hashes"; then
+    rm -rf "$own/checked"; cp "$own/new" "$own/hashes"; cp -RL "${LOGIC[3]}" "$own/checked"; chmod -R u+w "$own/checked"
+    nice -n 19 "$RATTLE" logic --crate-name logic --threads "$THREADS" --output "$own/checked" "${LOGIC[@]:0:2}" "${LOGIC[@]:4}" || { rm "$own/hashes"; return 1; }
+  fi
+  LOGIC[3]=$own/checked
+}

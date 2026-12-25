@@ -608,6 +608,20 @@ function phis!(g, l)
     end
     ks
 end
+"Does a counter alone decide when the loop ends?"
+function counted(g, l)
+    L = loop(g, l); ls = [it for it in L.items if it.kind === :leave]
+    all(ls) do it
+        length(it.guard) == 1 || return false
+        x = node(g, it.guard[1][1]); haskey(CMPI, x.op) || return false
+        any(((x.args[1], x.args[2]), (x.args[2], x.args[1]))) do (a, b)
+            inside(g.p, node(g, b).scope, l) && return false
+            d, _ = lin(g, a); ks = collect(keys(d)); f = [k for k in ks if node(g, k).op === :phi && node(g, k).imm[1] == l]
+            length(f) == 1 && all(k -> k == f[1] || !inside(g.p, node(g, k).scope, l), ks) || return false
+            n = node(g, L.next[node(g, f[1]).imm[2]]); n.op in (:add, :sub) && any(z -> z != f[1] && !inside(g.p, node(g, z).scope, l), n.args)
+        end
+    end
+end
 trip(g, l) = begin
     L = loop(g, l)
     for it in L.items
@@ -619,7 +633,7 @@ trip(g, l) = begin
             d < 2^20 && return float(d)
         end
     end
-    l in g.masked ? 12.0 : 64.0
+    counted(g, l) ? 64.0 : 12.0
 end
 
 outer!(g, l) = for i in needs(g, l)      # what the loop needs from outside is made before it

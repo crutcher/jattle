@@ -2,9 +2,9 @@
 include("run.jl")
 file = ARGS[1]; include(joinpath(pwd(), file))
 const S = LoopSet
-bytes(x::Array{T}) where T = isbitstype(T) ? collect(reinterpret(UInt8, vec(x))) : [bytes(y) for y in x]
-bytes(x::T) where T = isbitstype(T) ? (r = Ref(x); GC.@preserve r copy(unsafe_wrap(Array, Ptr{UInt8}(pointer_from_objref(r)), sizeof(T)))) : x isa Tuple ? map(bytes, x) : x isa String ? collect(codeunits(x)) : [bytes(getfield(x, i)) for i in 1:nfields(x)]
-clean(x::Tuple) = map(clean, x); clean(x) = x isa Float64 || x isa Float32 ? bytes(x) : bytes(x)
+bytes(x::T) where T = isprimitivetype(T) ? reinterpret(Graph.uty(T), x) : x isa String ? codeunits(x) : x isa BitArray ? (copy(x.chunks), length(x)) :
+    x isa Array ? (isprimitivetype(eltype(x)) ? copy(reinterpret(Graph.uty(eltype(x)), x)) : map(bytes, x)) : [bytes(getfield(x, i)) for i in 1:nfields(x)]
+clean(x::Tuple) = map(clean, x); clean(x) = bytes(x)
 kindof(e) = e isa Run.Failed ? e.kind : string(nameof(typeof(e)))
 function outcome(f, args)
     r = try; clean(f(args...)); catch e; e isa Run.GaveUp && return ("gave up", e.why); kindof(e); end

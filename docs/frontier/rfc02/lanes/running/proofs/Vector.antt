@@ -8,19 +8,23 @@ from Rattle.running.crate.invariants use Going
 from Rattle.core.specs.Numbers.F64 use forget_nan_bits, from_bits
 from Rattle.core.specs.Numbers.Simd use floats
 from Rattle.running.specs use Fits, Lane, Made, cell, float, lanes, up
-from RattleIeee.Float use Float
+from RattleIeee.Float use Float, fin, inf, nan
 from RattleOwnership.References use MutValue
 from native.List use
     drop, elements, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-map_of_lt, get_or-take, length, length-append,
     length-drop, length-take, lengths, replicate, take
-from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub lane_at : {A : Type 0} (count : ℕ) (g : ℕ → A) (k i : ℕ) (d : A) → i < count → get_or (lanes count g k) i d ≡ g (k + i)
 lane_at zero g k i d below = absurd (omega only below)
 lane_at (suc count) g k zero d below = ap g omega
 lane_at (suc count) g k (suc i) d below = lane_at count g (suc k) i d (omega only below) ∙ ap g omega
+
+pub length-lanes : {A : Type 0} (count : ℕ) (g : ℕ → A) (k : ℕ) → length (lanes count g k) ≡ count
+length-lanes zero g k = refl
+length-lanes (suc count) g k = ap suc (length-lanes count g (suc k))
 
 -- What a vector's equation says of one lane.
 pub each_lane : {A : Type 0} (see : ℕ → A) (g : ℕ → A) (z : List ℕ) (q : ℕ)
@@ -84,6 +88,10 @@ turn see g {n} {q} {a} {b} {c} {old} {mid} {z} fits going more (lent, back) copi
         (sym (back ∙ ap (λ p. (take q (take (q + 8) mid) ++ p) ++ drop (q + 8) mid) (copied ∙ ap (λ o. z ++ drop 8 o) lent)))
         (turned z mid q size room going more (each_lane see (λ l. g (cell a l) (cell b l) (cell c l)) z q size equation)))
 
+-- Every lane of the vector is this float, but for a NaN's bits. It stays folded, so that AnTT can read off the lane function.
+pub Reads : List Float → (ℕ → Float) → ℕ → Type 0
+Reads v g k = floats v ≡ lanes 8 (λ l. forget_nan_bits (g l)) k
+
 -- The same for floats, whose equation speaks of the vector before its bits are stored.
 pub turn_float : (g : ℕ → ℕ → ℕ → Float) {n q next : ℕ} {a b c old mid new z : List ℕ} {part : MutValue (List ℕ)} {w : List Float}
     → Fits n a b c old
@@ -94,10 +102,11 @@ pub turn_float : (g : ℕ → ℕ → ℕ → Float) {n q next : ℕ} {a b c old
     → next ≡ q + 8
     → length z ≡ 8
     → w ≡ map from_bits z
-    → floats w ≡ lanes 8 (λ l. g (cell a l) (cell b l) (cell c l)) q
+    → Reads w (λ l. g (cell a l) (cell b l) (cell c l)) q
     → Going (float g) n next a b c old new
+unfolding Reads
 turn_float g {z} fits going more lends copied on size bits equation =
-    turn _ g fits going more lends copied on size (both z ∙ ap floats (sym bits) ∙ equation)
+    turn _ (λ x y z. forget_nan_bits (g x y z)) fits going more lends copied on size (both z ∙ ap floats (sym bits) ∙ equation)
   where
     both : (z : List ℕ) → map (λ r. forget_nan_bits (from_bits r)) z ≡ floats (map from_bits z)
     both [] = refl
@@ -107,3 +116,52 @@ pub splat_lanes : {A : Type 0} (count : ℕ) (x : A) (k : ℕ) → replicate cou
 unfolding replicate
 splat_lanes zero x k = refl
 splat_lanes (suc count) x k = ap (λ rest. x ∷ rest) (splat_lanes count x (suc k))
+
+zip_lanes : {A B C : Type 0} (h : A → B → C) (count : ℕ) (g : ℕ → A) (g' : ℕ → B) (k : ℕ)
+    → zip_with h (lanes count g k) (lanes count g' k) ≡ lanes count (λ l. h (g l) (g' l)) k
+unfolding zip_with
+zip_lanes h zero g g' k = refl
+zip_lanes h (suc count) g g' k = ap (λ rest. h (g k) (g' k) ∷ rest) (zip_lanes h count g g' (suc k))
+
+-- An operation on whole vectors is the operation on each lane: words, then floats.
+pub two_words : (h : ℕ → ℕ → ℕ) (g g' : ℕ → ℕ) {k : ℕ} {r v w : List ℕ}
+    → r ≡ zip_with h v w
+    → v ≡ lanes 8 g k
+    → w ≡ lanes 8 g' k
+    → map (λ x. x) r ≡ lanes 8 (λ l. h (g l) (g' l)) k
+two_words h g g' {k} {r} is left right = same r ∙ is ∙ (λ i. zip_with h (left i) (right i)) ∙ zip_lanes h 8 g g' k
+  where
+    same : (r : List ℕ) → map (λ x. x) r ≡ r
+    same [] = refl
+    same (x ∷ r) = ap (λ rest. x ∷ rest) (same r)
+
+pub operand : (s : List ℕ) {k : ℕ} {v : List Float} → v ≡ lanes 8 (λ l. from_bits (cell s l)) k → Reads v (λ l. from_bits (cell s l)) k
+unfolding Reads
+operand s is = ap floats is
+
+-- The operation doesn't look at a NaN's bits.
+abbrev pub Blind : (Float → Float → Float) → Type 0
+Blind h = (x y : Float) → h x y ≡ h (forget_nan_bits x) (forget_nan_bits y)
+
+pub two_floats : (h : Float → Float → Float) (blind : Blind h) {g g' : ℕ → Float} {k : ℕ} {r v w : List Float}
+    → floats r ≡ zip_with h v w
+    → Reads v g k
+    → Reads w g' k
+    → Reads r (λ l. h (g l) (g' l)) k
+unfolding Reads zip_with
+two_floats h blind {g} {g'} {k} {r} {v} {w} is left right =
+    once r
+    ∙ ap floats (is ∙ blindly v w ∙ (λ i. zip_with h (left i) (right i)) ∙ zip_lanes h 8 (λ l. forget_nan_bits (g l)) (λ l. forget_nan_bits (g' l)) k ∙ λ i. lanes 8 (λ l. sym (blind (g l) (g' l)) i) k)
+  where
+    again : (x : Float) → forget_nan_bits x ≡ forget_nan_bits (forget_nan_bits x)
+    again (nan _ _ _) = refl
+    again (inf _) = refl
+    again (fin _ _ _) = refl
+    once : (r : List Float) → floats r ≡ floats (floats r)
+    once [] = refl
+    once (x ∷ r) = ap₂ (λ x r. x ∷ r) (again x) (once r)
+    blindly : (v w : List Float) → zip_with h v w ≡ zip_with h (floats v) (floats w)
+    blindly [] [] = refl
+    blindly [] (_ ∷ _) = refl
+    blindly (_ ∷ _) [] = refl
+    blindly (x ∷ v) (y ∷ w) = ap₂ (λ x r. x ∷ r) (blind x y) (blindly v w)

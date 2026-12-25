@@ -29,7 +29,7 @@ struct Piece; unit::Unit; head::Int; loop::Int; exits::Any; frame::Frame; phis::
 function headinit(u, fr, ci, body, i)
     p = ci.code[i]
     vs = Any[p.values[k] for k in eachindex(p.edges) if isassigned(p.values, k) && !(Graph.blockof(fr.code, Int(p.edges[k])) in body)]
-    if length(unique(vs)) == 1; return Graph.arg(u, fr, vs[1]); end
+    if length(unique(vs)) == 1 && !(vs[1] isa Core.SSAValue && length(vs) < count(e -> !(Graph.blockof(fr.code, Int(e)) in body), p.edges)); return Graph.arg(u, fr, vs[1]); end
     input(u, Core.SSAValue(i), (), CC.widenconst(ci.ssavaluetypes[i]))
 end
 
@@ -53,7 +53,8 @@ function pieces(ci, sp=())
                     end
                 elseif st isa Core.PhiNode     # one way in, or the same on all
                     vs = unique(Any[st.values[k] for k in eachindex(st.values) if isassigned(st.values, k)])
-                    length(vs) == 1 && return Graph.arg(u, fr[], vs[1])
+                    whole = length(st.values) == length(code.blocks[Graph.blockof(code, a.id)].preds) && all(k -> isassigned(st.values, k), eachindex(st.values))
+                    length(vs) == 1 && (whole || !(vs[1] isa Core.SSAValue)) && return Graph.arg(u, fr[], vs[1])
                 elseif st isa Core.PiNode || st isa Expr && st.head === :new && T isa DataType && !ismutabletype(T)
                     v = try; statement(u, fr[], st, T, Cube()); catch e; e isa GiveUp || rethrow(); nothing; end
                     v === nothing || return v
