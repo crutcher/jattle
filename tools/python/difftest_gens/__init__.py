@@ -13,7 +13,6 @@ MODULES = [
     "types",
     "lower",
     "eval",
-    "base",
 ]
 
 GENERATORS = {}

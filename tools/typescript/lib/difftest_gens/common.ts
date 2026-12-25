@@ -147,6 +147,76 @@ export function genF64(c: Choices): bigint {
 /** Python's `a % b`: the sign of `b` (a replayed stream can make `a` negative). */
 export const pyMod = (a: bigint, b: bigint) => ((a % b) + b) % b;
 
+/** A Float64's bit pattern: Python's `struct.unpack("<Q", struct.pack("<d", x))[0]`. */
+export function f64Bits(x: number): bigint {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, x);
+  return view.getBigUint64(0);
+}
+
+/**
+ * Python's `10.0 ** e`, for the exponents the generators reach (up to 5, and any below). JavaScript's
+ * `**` isn't promised correctly rounded; a decimal literal is, and it equals Python's for every `e`
+ * from -340 to 22 (Python's differs at 23).
+ */
+export const tenTo = (e: bigint) => Number(`1e${e}`);
+
+/**
+ * A float's bits for printing: any pattern, or a value where Julia's layout changes (10^-6 to 10^8, so
+ * plain and exponent forms both), short decimals among them, and whole numbers.
+ */
+export function genF64Print(c: Choices): bigint {
+  const k = c.draw(3);
+  if (k === 0n) return genF64Bits(c);
+  let x: number;
+  if (k === 1n) {
+    const m = Number(c.draw(10n ** 6n));
+    x = m * tenTo(c.draw(14) - 9n);
+  } else if (k === 2n) {
+    const m = Number(c.draw(1n << 53n));
+    x = m / Number(1n << c.draw(60));
+  } else x = Number(c.draw(10n ** 7n));
+  if (c.draw(1) !== 0n) x = -x;
+  return f64Bits(x);
+}
+
+/** A Float64's edge bit patterns: zeros, infinities, NaNs with payloads, subnormals, the extremes, ±1, 2 and 0.5. */
+export const F64_EDGES = [
+  0n, 1n << 63n, 0x7ff0000000000000n, 0xfff0000000000000n, 0x7ff8000000000000n, 0xfff8000000000000n,
+  0x7ff8000000000001n, 0xfff8000000000002n, 0x7ff0000000000001n, 0xfff0000000000003n, 0x7ff7ffffffffffffn,
+  0x0000000000000001n, 0x8000000000000001n, 0x000fffffffffffffn, 0x0010000000000000n, 0x7fefffffffffffffn,
+  0xffefffffffffffffn, 0x3ff0000000000000n, 0xbff0000000000000n, 0x4000000000000000n, 0x3fe0000000000000n,
+];
+
+/**
+ * A Float64's bits: zeros, infinities, quiet and signalling NaNs with payloads and either sign,
+ * subnormals, the extremes, ±1, or any bits.
+ */
+export function genF64Bits(c: Choices): bigint {
+  if (c.draw(1) !== 0n) return at(F64_EDGES, c.draw(F64_EDGES.length - 1));
+  return c.draw(W - 1n);
+}
+
+/** A Float64's bits: genF64's fields (the exponent's edges, subnormals, NaN payloads) or genF64Bits' edges and any bits. */
+export const genF64Any = (c: Choices): bigint => (c.draw(1) !== 0n ? genF64(c) : genF64Bits(c));
+
+/**
+ * An Int64 word where floats stop being exact or Int64 ends: small, 2^53 and its neighbours, ±2^62,
+ * ±2^63 and their neighbours; otherwise any edgy word.
+ */
+export function genIntNear(c: Choices): bigint {
+  const k = c.draw(2);
+  let v: bigint;
+  if (k === 0n) v = c.draw(2000) - 1000n;
+  else if (k === 1n) {
+    const p53 = 1n << 53n;
+    const p62 = 1n << 62n;
+    const p63 = 1n << 63n;
+    v = at([p53, p53 + 1n, p53 - 1n, -p53 - 1n, p62, -p62, p63 - 1n, -p63, -p63 + 1n], c.draw(8));
+  } else return edgyWord(c);
+  return pyMod(v, W);
+}
+
 /** The generators by the names operations use, of those ported (Python's `common.GENERATORS` has the rest). */
 export const GENERATORS: Record<string, Generator> = {
   int: genInt,
@@ -154,6 +224,11 @@ export const GENERATORS: Record<string, Generator> = {
   word: genWord,
   shift: genShift,
   exponent: genExponent,
+  f64any: genF64Any,
+  // Also eval.py's (through gen_f64_print and gen_int_near), so registered here, where the `gen` check reaches them.
+  f64bits: genF64Bits,
+  intnear: genIntNear,
+  f64print: genF64Print,
   base: genBase,
   precision: genPrecision,
 };
