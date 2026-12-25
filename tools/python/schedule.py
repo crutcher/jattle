@@ -13,8 +13,10 @@
   schedule.py sync [--claims] [--apply]
                                  renumbers Rank to follow the order dragged in the project, and
                                  derives each open issue's Iteration from that order (not with
-                                 --claims); then mirrors the claim comments into Status and Agent and
-                                 releases expired leases: a dry run without --apply
+                                 --claims); then mirrors the claim comments into Status and Agent,
+                                 releases expired leases, and gives Status Handoff to the PRs labelled
+                                 `handoff` that have none (handoff.sh's label-only fallback): a dry
+                                 run without --apply
   --per-iteration N              (add, move, sync) open tasks per iteration; 8 by default
   schedule.py audit [--strict]   what keeps the schedule and the queue from showing the work
   schedule.py check              resolves the names this tool looks up (exit 1 if one is missing)
@@ -1102,14 +1104,15 @@ def claimed_comment(agent, lease, session=None, branch=None, layers=None, paths=
 def claim_line(kind, agent, lease=None, reason=None, prs=(), text=None):
     """A one-line claim comment: "heartbeat" (with its `lease` end), "released" or "revoked" (with a
     `reason`, if any; a release of no agent ends whatever claim holds the issue), "handed off" (its
-    `prs`) or "redirect" (its `text`, which may run on to more lines)."""
+    `prs`; with no agent, it hands off whatever claim holds the issue: `tools/shell/handoff.sh` without
+    an agent) or "redirect" (its `text`, which may run on to more lines)."""
     if kind == "heartbeat":
         return f"**Heartbeat** by `{agent}` · lease until {format_time(lease)}"
     if kind in ("released", "revoked"):
         return (f"**{kind.capitalize()}**" + (f" `{agent}`" if agent else "")
                 + (f" ({flat(reason)})" if reason else ""))
     if kind == "handed off":
-        return f"**Handed off** {', '.join(f'#{n}' for n in prs)} by `{agent}`"
+        return f"**Handed off** {', '.join(f'#{n}' for n in prs)}" + (f" by `{agent}`" if agent else "")
     if kind == "redirect":
         return f"**Redirect** to `{agent}`: {text.strip()}"
     raise ValueError(kind)
@@ -1430,6 +1433,44 @@ def sync_claims(proj, apply=False, now=None):
                 set_status(proj, c["item"], state)
             if c["agent"] is not None:
                 set_agent(proj, c["item"], c["agent"] or None)
+    return plan
+
+
+def plan_handoff_sync(project_prs, repo_prs):
+    """The open PRs labelled `handoff` whose Status `sync` sets to Handoff, without changing it: those
+    the project lacks, and those it holds with no Status. `tools/shell/handoff.sh`, run by an account
+    that can't write the project (RFC #1459), sets the label alone; a Status that triage set (Backlog,
+    say) is left alone, as `parked` reads it. `project_prs` are `project_prs`' rows, `repo_prs`
+    `open_prs`'. Returns [{number, issue, item}] (`item` None for a PR to add)."""
+    held = {p["number"]: p for p in project_prs}
+    out = []
+    for p in repo_prs:
+        if p.get("state", "OPEN") != "OPEN" or HANDOFF not in (p.get("labels") or ()):
+            continue
+        q = held.get(p["number"])
+        if q is None or not q.get("status"):
+            out.append({"number": p["number"], "issue": p.get("issue"), "item": q and q.get("item")})
+    return out
+
+
+def sync_handoff(proj, apply=False, project_rows=None, repo_prs=None):
+    """Gives the PRs that `plan_handoff_sync` finds Status Handoff, adding them to the project first:
+    prints them, and with `apply` makes the changes. Returns the plan."""
+    plan = plan_handoff_sync(project_prs(proj) if project_rows is None else project_rows,
+                             open_prs() if repo_prs is None else repo_prs)
+    if plan and "handoff" not in proj["statuses"]:
+        print(f"{len(plan):4}  labelled handoff, but the {STATUS!r} field has no Handoff option: left alone")
+        return plan
+    for c in plan:
+        print(f"#{c['number']}: " + ("add to the project; " if not c["item"] else "") + "Status -> Handoff  "
+              "(labelled handoff)")
+    print(f"{len(plan):4}  handoff labels to mirror" + ("" if apply else " (a dry run: --apply makes them)"))
+    if apply:
+        for c in plan:
+            item = c["item"] or graphql("""mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input:
+              {projectId: $p, contentId: $c}) { item { id } } }""", p=proj["id"], c=c["issue"])[
+                "addProjectV2ItemById"]["item"]["id"]
+            set_status(proj, item, "handoff")
     return plan
 
 
@@ -1847,7 +1888,8 @@ def main(argv=None):
     sub.add_parser("check", help="resolve the repository, project and fields this tool names: exit 1 if one "
                                  "is missing, 2 if GitHub can't be asked")
     s = sub.add_parser("sync", help="renumber Rank and derive Iteration; mirror the claim comments into Status and "
-                                     "Agent, and release expired leases (a dry run without --apply)")
+                                     "Agent, release expired leases, and give `handoff`-labelled PRs Status "
+                                     "Handoff (a dry run without --apply)")
     s.add_argument("--apply", action="store_true", help="make the claim changes (one write a second)")
     s.add_argument("--claims", action="store_true", help="only the claim mirror: leave Rank and Iteration alone")
     a = sub.add_parser("add")
@@ -1956,6 +1998,7 @@ def main(argv=None):
         if not args.claims:
             report(proj, sync(proj, per=args.per_iteration), True)
         sync_claims(proj, args.apply)
+        sync_handoff(proj, args.apply)
     elif args.command == "kind":
         set_kind(proj, find(items(proj), args.number)["item"], args.kind)
         show([r for r in scheduled(proj) if r["number"] == args.number])

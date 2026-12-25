@@ -97,8 +97,10 @@ completion, so the work stays visible on GitHub if the session dies:
 2. Open one PR per layer. The bottom layer is based on `main`, and each layer above on the branch
    below it. Title each PR with its commit's subject. The body says what changed, how it was
    checked, which issue it serves (`Closes #N` for a layer's sub-issue), and the session URL.
-3. Put each PR into Handoff with `tools/shell/handoff.sh PR...`: the `handoff` label and Status
-   **Handoff**. Run `schedule.py review N` on the issue, which moves it to In Review.
+3. Put each PR into Handoff with `tools/shell/handoff.sh --agent REF PR...`: the `handoff` label,
+   Status **Handoff**, and a `**Handed off** #A, #B` comment on each issue the PRs close or name.
+   An account that can't write the project gets the label alone, and the next `schedule.py sync`
+   sets the Status. Run `schedule.py review N` on the issue, which moves it to In Review.
 4. Then report to the coordinator, with the PR numbers.
 
 The coordinator then integrates them like any handed-off work: the full presubmit on the top of the
