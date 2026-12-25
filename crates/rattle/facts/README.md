@@ -44,7 +44,7 @@ statement does.
 | `Floats` | binary64 as RattleIeee defines it: what `odd` builds, a pattern's fields, `units`. |
 | `Fuel` | Fuel stability: a fuelled recursion whose step reads only handles below its own gives one answer at any fuel above the handle. |
 | `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation; `elim-some` and `elim-none`, an `elim` of an `Option` whose case is known. |
-| `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, and its law by length (AnTT alone checks it). |
+| `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, its law by length, and that it is equality (AnTT alone checks it). |
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
 | `State` | State with a short circuit (`St S E A` is `S → Step E A × S`, Haskell's `ExceptT E (State S) A`: a stop keeps the state, as an imperative language keeps what ran before a throw; the file's header says why, and why the parameters come in this order): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). Loops over an `each`: `each_rest` with `-start`, `-step` (a stop ends the whole) and `-end`. |
 | `Zoo` | Haskell's classes as records indexed by the class below: `Functor` ⊂ `Applicative` ⊂ `Monad`, each `MonadCore` all three (`core-functor`, `core-applicative`, `core-monad`); `Semigroup` ⊂ `Monoid` with the list instances; `Foldable` and `Traversable` with `Id` (#838, #864). |
@@ -293,6 +293,8 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   `i` is comparing the `i`th bytes, then the rest; `same_bytes-end`: past both ends, they agree. For a
   loop that compares by index.
 - `same_bytes-symm`, `same_bytes-trans`: what `===` needs of it, for symbols (base's `identical`).
+- `same_bytes-same a b`: strings that it finds the same are equal, `a ≡ b` (from `syntax_treeform`, whose
+  parse tests compare trees by their texts).
 - `Bytes` uses no core lemma, so `tools/shell/spec_check.sh` can check lexer's spec, which imports it;
   the laws that use core lemmas are in `BytesLaws`.
 
