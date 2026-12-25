@@ -391,6 +391,15 @@ a sibling layer, so the rule is what to do before handing off.
 - **A question that blocks the coordinator idles the pool.** One blocking question held ten
   worktrees for 129 minutes. Put it on its issue with the `decision` label, go on with what it
   doesn't block, and fill free worktrees from the Ready queue before asking anything in the session.
+- **"API rate limit already exceeded" with quota left is the burst limit, and only GraphQL is
+  refused.** Every agent shares one account's limits, and a run of writes trips GitHub's secondary
+  limit while `gh api rate_limit` still shows thousands of points. `gh pr create`, `gh pr edit`,
+  `gh stack submit` and `gh project` all go through GraphQL and fail; the REST API usually still
+  answers. Wait a few minutes before the next write, and pace writes seconds apart. If a PR must
+  be opened meanwhile, REST does it: `gh api -X POST repos/crutcher/verne/pulls -f title=… -f
+  head=BRANCH -f base=main -F body=@FILE`, and `gh api -X POST repos/crutcher/verne/issues/N/labels
+  -f 'labels[]=handoff'` labels it. `handoff.sh` does the REST part itself, says what is left and
+  exits 75; run it again later. REST can't set the project's Status.
 - **Write a spill when one of these costs you a cycle.** `scratch/` is git-ignored and not shared
   between worktrees, so end your report with a "Spills" section
   ([AGENT_START.md](AGENT_START.md#5-hand-it-off), step 4; #1743); 101 agent runs wrote none.

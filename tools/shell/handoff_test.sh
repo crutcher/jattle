@@ -15,6 +15,9 @@ mkdir -p "$WORK/bin" "$WORK/comments"
 # PRs: 1470 closes #1460 and names it; 1471 closes #1461 and names #1459 (an open issue) and #1470 (a
 # PR), and GitHub doesn't know yet whether it merges; 1472 closes #1461, names #1300 (closed) and
 # conflicts with its base. FAKE_GH_EDIT_FAILS=1: `gh project item-edit` fails.
+# FAKE_GH_RATE=1: the GraphQL API answers with the burst rate limit as the real one does (`gh api graphql`
+# writes the error as JSON on stdout as well; `gh project` says only "unknown owner type"), and REST
+# still works. FAKE_GH_RATE=all: REST answers with it too.
 # FAKE_GH_OLD=1: gh 2.46.0, whose `gh pr view --json` refuses `closingIssuesReferences` as it does.
 cat > "$WORK/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -27,7 +30,12 @@ info() {  # a PR's number, URL, mergeable state and base, closing issues, and ti
     *) echo "no PR $1" >&2; exit 1 ;;
   esac
 }
+limit() { echo "GraphQL: API rate limit already exceeded for user ID 1." >&2; exit 1; }
 case "$1 $2" in
+  "project "*) [ -z "${FAKE_GH_RATE:-}" ] || { echo "unknown owner type" >&2; exit 1; } ;;&
+  "api graphql")
+    if [ -n "${FAKE_GH_RATE:-}" ]; then echo '{"errors":[{"type":"RATE_LIMIT","message":"API rate limit already exceeded for user ID 1."}]}'; limit; fi
+    if [[ "$*" == *"viewer { login }"* ]]; then echo '{"data":{"viewer":{"login":"napes"}}}'; exit 0; fi ;;&
   "project view") echo PVT_1 ;;
   "project field-list") echo "F_status OPT_handoff" ;;
   "project item-add") echo PVTI_1 ;;
@@ -46,6 +54,7 @@ case "$1 $2" in
     info "$n" ;;
   *)
     [ "$1" = api ] || { echo "fake gh: unexpected: $*" >&2; exit 3; }
+    [ "${FAKE_GH_RATE:-}" != all ] || limit
     shift
     if [ "$1" = -X ]; then  # a write: a label, or a comment (its body after "body=")
       case "$3" in
@@ -57,6 +66,7 @@ case "$1 $2" in
     elif [ "$1" = --paginate ]; then cat "$FAKE_GH/comments/$(cut -d/ -f5 <<< "$2")" 2> /dev/null || true
     else
       case "$1" in
+        */pulls/1471) printf '1471 https://github.com/crutcher/verne/pull/1471 UNKNOWN crutcher/a/base\n\nhandoff.sh (#1459 layer 2, on #1470)\n' ;;
         */1459|*/1460|*/1461) echo open ;;
         */1470) echo pr ;;
         */1300) echo closed ;;
@@ -137,7 +147,32 @@ expect_eq "2.46 #1461" "$(comments 1461)" '**Handed off** #1471 by `napes/7f3a21
 expect_eq "2.46 #1459" "$(comments 1459)" '**Handed off** #1471 by `napes/7f3a21`'
 expect_eq "2.46 output" "$(cat "$WORK/out" | head -1)" "handoff: https://github.com/crutcher/verne/pull/1471: mergeable state not known yet; check \`gh pr view 1471 --json mergeable\`"
 
-# 6. No PR: the usage, exit 2.
+# 6. A rate limit on GraphQL is not a refusal: the label goes on through REST, the PR is read through
+#    REST, the issue its title names gets its comment, and the run says what is left, to retry, and
+#    exits 75. The comment on the issue it closes waits for the retry, which repeats nothing.
+rm -f "$WORK/comments/"*
+code=0; FAKE_GH_RATE=1 run --agent napes/7f3a21 1471 || code=$?
+expect_eq "rate limit exit" "$code" 75
+expect_eq "rate limit label" "$(grep -c 'api -X POST repos/crutcher/verne/issues/1471/labels' "$WORK/log")" 1
+grep -q "can't write the schedule project" "$WORK/err" && fail "a rate limit is reported as a refusal: $(cat "$WORK/err")"
+grep -q 'rate limit, not a refusal: unknown owner type GraphQL: API rate limit already exceeded' "$WORK/err" || fail "no rate limit note: $(cat "$WORK/err")"
+grep -q '  - Status Handoff in the schedule project' "$WORK/err" || fail "Status isn't listed as undone: $(cat "$WORK/err")"
+grep -q '  - the \*\*Handed off\*\* comment on the issues 1471 closes' "$WORK/err" || fail "the closing issues aren't listed: $(cat "$WORK/err")"
+grep -q 'Retry in a few minutes: a second run repeats nothing and does the rest' "$WORK/err" || fail "no retry advice: $(cat "$WORK/err")"
+expect_eq "rate limit output" "$(head -1 "$WORK/out")" "handoff: https://github.com/crutcher/verne/pull/1471: mergeable state not known yet; check \`gh pr view 1471 --json mergeable\` (label only)"
+expect_eq "rate limit #1459" "$(comments 1459)" '**Handed off** #1471 by `napes/7f3a21`'
+expect_eq "rate limit #1461" "$(comments 1461)" ""
+run --agent napes/7f3a21 1471 || fail "the retry exits $?"
+expect_eq "retry #1459" "$(comments 1459)" '**Handed off** #1471 by `napes/7f3a21`'
+expect_eq "retry #1461" "$(comments 1461)" '**Handed off** #1471 by `napes/7f3a21`'
+expect_eq "retry item-edit" "$(grep -c '^gh project item-edit' "$WORK/log")" 1
+# REST limited too: nothing can be done, and it says so and exits 75.
+code=0; FAKE_GH_RATE=all run 1470 || code=$?
+expect_eq "all limited exit" "$code" 75
+grep -q 'Retry in a few minutes' "$WORK/err" || fail "no retry advice when REST is limited: $(cat "$WORK/err")"
+grep -q "can't write the schedule project" "$WORK/err" && fail "a REST rate limit is reported as a refusal"
+
+# 7. No PR: the usage, exit 2.
 code=0; run || code=$?
 expect_eq "usage exit" "$code" 2
 grep -q 'handoff.sh \[--agent REF\] PR' "$WORK/err" || fail "no usage: $(cat "$WORK/err")"
