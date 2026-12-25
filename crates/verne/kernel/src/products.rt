@@ -1,0 +1,361 @@
+//! Whether rc1's compiled code also computes the product of a `muladd` on its own.
+//!
+//! rc1 turns `muladd(x, y, z)` into a product and a sum that LLVM may fuse. Where the same compiled function has an ordinary `x * y`
+//! too, LLVM keeps one product for both, and that one may not be fused any more: then the product is rounded before the sum. (So it is
+//! in the last step of `Base.Math.pow_body(::Float64, ::Integer)`, where `x * y` stands beside `muladd(x, y, err)`.) What LLVM merges
+//! is what it can tell to be the same product, with one of the two always before the other. This looks for that in the code of the
+//! frames that the `muladd` may be inlined into, and in what they call with both operands.
+
+use crate::decode::{CONST, Op, Opd, Other, REG, SLOT};
+use crate::intrinsics::Prim;
+use crate::kernel::K;
+use crate::mem::Val;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Sure {
+    No,
+    Maybe,
+    Yes,
+}
+
+/// Where an operand of a statement comes from.
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    Value(Val),
+    Argument(u32),
+    /// The result of a statement.
+    Result(u32),
+    /// What a slot holds where control comes together at a statement.
+    Joined(u32, u32),
+    Other(u32),
+}
+
+/// `@inline` and `@noinline`, as a `CodeInfo` has them, and where.
+const INLINING: u64 = 117;
+const INLINE: u64 = 1;
+pub const NOINLINE: u64 = 2;
+
+impl K {
+    /// Whether the product of the `muladd` that runs at `site` is also computed on its own.
+    pub fn has_plain_product(&self, site: usize) -> Sure {
+        let mut at = self.run.frames.len();
+        let mut code = self.run.cur.code;
+        let mut here = site as u32;
+        let (first, n) = match self.run.code.ins[site].op {
+            Op::Call { first, n } if n > 2 => (first as usize, n),
+            _ => return Sure::Maybe,
+        };
+        let mut x = self.origin(code, here, self.run.code.opds[first + 1], 8);
+        let mut y = self.origin(code, here, self.run.code.opds[first + 2], 8);
+        let mut found = Sure::No;
+        let mut inlined = true;
+        let mut steps = 0;
+        while steps < 8 && found != Sure::Yes {
+            let r = self.product_in(code, Some(at), Some(here), x, y, 2);
+            found = found.max(if inlined { r } else { r.min(Sure::Maybe) });
+            let c = self.run.code.codes[code as usize];
+            // `muladd` itself is always inlined
+            match if steps == 0 { INLINE } else { self.inlining(code) } {
+                INLINE => {}
+                NOINLINE => break,
+                _ => inlined = false,
+            }
+            if at == 0 || c.method == 0 {
+                break;
+            }
+            let caller = self.run.frames[at - 1];
+            let (first, n) = match self.call_of(at) {
+                Some(f) => f,
+                None => break,
+            };
+            let outside = |o: Origin| match o {
+                Origin::Argument(i) if i < n && !(c.isva && i + 1 >= c.nargs) => Some(self.origin(caller.code, caller.pc, self.run.code.opds[(first + i) as usize], 8)),
+                Origin::Value(_) => Some(o),
+                _ => None,
+            };
+            match (outside(x), outside(y)) {
+                (Some(p), Some(q)) => (x, y) = (p, q),
+                _ => break,
+            }
+            at -= 1;
+            self.run.furthest.set(self.run.furthest.get().min(at as u32));
+            code = caller.code;
+            here = caller.pc;
+            steps += 1;
+        }
+        found
+    }
+
+    pub fn inlining(&self, code: u32) -> u64 {
+        let info = self.run.code.codes[code as usize].info;
+        if info == 0 { 0 } else { self.mem.byte(info + INLINING) as u64 }
+    }
+
+    /// The product of two operands, as a statement's or an argument's, in one body; `here` is the statement that isn't meant.
+    fn product_in(&self, code: u32, at: Option<usize>, here: Option<u32>, x: Origin, y: Origin, depth: u32) -> Sure {
+        let c = self.run.code.codes[code as usize];
+        let mut found = Sure::No;
+        let mut j = c.start;
+        while j < c.start + c.len && found != Sure::Yes {
+            let r = if Some(j) == here { Sure::No } else { self.product_at(code, at, j, x, y, depth) };
+            if r > found {
+                let before = match here {
+                    Some(h) => self.always_before(code, j, h) || self.always_before(code, h, j),
+                    None => self.is_straight(code, j),
+                };
+                found = if before { r } else { Sure::Maybe };
+            }
+            j += 1;
+        }
+        found
+    }
+
+    fn product_at(&self, code: u32, at: Option<usize>, j: u32, x: Origin, y: Origin, depth: u32) -> Sure {
+        let (first, n) = match self.run.code.ins[j as usize].op {
+            Op::Call { first, n } if n > 1 => (first as usize, n as usize),
+            _ => return Sure::No,
+        };
+        let of = |i: usize| self.origin(code, j, self.run.code.opds[first + i], 8);
+        let pair = |p: Origin, q: Origin| {
+            let straight = self.same(code, at, p, x, 6).min(self.same(code, at, q, y, 6));
+            straight.max(self.same(code, at, p, y, 6).min(self.same(code, at, q, x, 6)))
+        };
+        let f = match of(0) {
+            Origin::Value(f) => f,
+            _ => return Sure::No,
+        };
+        if f.t == self.known.intrinsicfunction {
+            return if n == 3 && matches!(self.run.prims[f.w as usize], Prim::mul_float) { pair(of(1), of(2)) } else { Sure::No };
+        }
+        match self.show(f.t).as_str() {
+            "#*" | "#two_mul" if n > 2 => pair(of(1), of(2)),
+            "#abs2" => pair(of(1), of(1)),
+            "#literal_pow" if n == 4 => match at.and_then(|at| self.now(code, at, of(3))) {
+                Some(v) if ["Val{2}", "Val{3}"].contains(&self.show(v.t).as_str()) => pair(of(2), of(2)),
+                _ => Sure::No,
+            },
+            "#muladd" | "#fma" => Sure::No,
+            _ if depth == 0 => Sure::No,
+            _ => {
+                // a call that has both operands
+                let place = |o: Origin| match o {
+                    Origin::Value(_) => Some(o),
+                    _ => (1..n).find(|i| self.same(code, at, of(*i), o, 6) != Sure::No).map(|i| Origin::Argument(i as u32)),
+                };
+                let (p, q) = match (place(x), place(y)) {
+                    (Some(p), Some(q)) => (p, q),
+                    _ => return Sure::No,
+                };
+                match self.run.sites[j as usize] {
+                    // it hasn't run yet, so what it is isn't known here; one that only shares a constant is let go
+                    0 if f.t != self.known.datatype && !matches!(x, Origin::Value(_)) && !matches!(y, Origin::Value(_)) && !self.is_builtin(f) => Sure::Maybe,
+                    0 => Sure::No,
+                    e => {
+                        let callee = self.run.found[e as usize - 1].code;
+                        let r = self.product_in(callee, None, None, p, q, depth - 1);
+                        match self.inlining(callee) {
+                            NOINLINE => Sure::No,
+                            INLINE => r,
+                            _ => r.min(Sure::Maybe),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_builtin(&self, f: Val) -> bool {
+        self.type_super(f.t) == self.known.builtin
+    }
+
+    /// The constant that an operand is, whatever runs.
+    fn fixed(&self, o: Opd) -> Option<Val> {
+        match o & 3 {
+            CONST => Some(self.run.code.consts[(o >> 2) as usize]),
+            REG | SLOT => None,
+            _ => match self.run.code.others[(o >> 2) as usize] {
+                Other::Global { part, value, .. } if part != 0 => Some(value),
+                Other::Global { binding, .. } => self.constant_of(binding, self.run.cur.world),
+                _ => None,
+            },
+        }
+    }
+
+    fn origin(&self, code: u32, j: u32, o: Opd, depth: u32) -> Origin {
+        let c = self.run.code.codes[code as usize];
+        let i = o >> 2;
+        if let Some(v) = self.fixed(o) {
+            return Origin::Value(v);
+        }
+        match o & 3 {
+            REG => self.result_of(code, c.start + i - c.nslots, depth),
+            SLOT => {
+                let mut sets = 0;
+                let mut last = 0;
+                let mut k = c.start;
+                while k < c.start + c.len {
+                    if self.run.code.ins[k as usize].dst == i {
+                        sets += 1;
+                        last = k;
+                    }
+                    k += 1;
+                }
+                if sets == 0 {
+                    return Origin::Argument(i);
+                }
+                if sets == 1 && i >= c.nargs {
+                    return self.result_of(code, last, depth);
+                }
+                // the last statement before this one that sets it, as long as there is only one way here
+                let mut k = j;
+                let mut left = c.len;
+                while left > 0 {
+                    left -= 1;
+                    match self.only_way_to(code, k) {
+                        Some(b) if self.run.code.ins[b as usize].dst == i => return self.result_of(code, b, depth),
+                        Some(b) => k = b,
+                        None => return if k == c.start && i < c.nargs { Origin::Argument(i) } else { Origin::Joined(i, k) },
+                    }
+                }
+                Origin::Joined(i, k)
+            }
+            _ => Origin::Other(o),
+        }
+    }
+
+    fn result_of(&self, code: u32, j: u32, depth: u32) -> Origin {
+        match self.run.code.ins[j as usize].op {
+            Op::Move(p) if depth > 0 => self.origin(code, j, p, depth - 1),
+            _ => Origin::Result(j),
+        }
+    }
+
+    /// The only statement that control can come from, if there is only one.
+    fn only_way_to(&self, code: u32, j: u32) -> Option<u32> {
+        let c = self.run.code.codes[code as usize];
+        let mut from = None;
+        let mut k = c.start;
+        while k < c.start + c.len {
+            let (next, jump) = match self.run.code.ins[k as usize].op {
+                Op::Goto(to) => (false, Some(to)),
+                Op::IfNot { to, .. } | Op::Enter { to, .. } => (true, Some(to)),
+                Op::Return(_) | Op::Lacks(_) => (false, None),
+                _ => (true, None),
+            };
+            if next && k + 1 == j || jump == Some(j) {
+                if from != None {
+                    return None;
+                }
+                from = Some(k);
+            }
+            k += 1;
+        }
+        from
+    }
+
+    /// Whether no way leads to `b` but through `a`.
+    fn always_before(&self, code: u32, a: u32, b: u32) -> bool {
+        let c = self.run.code.codes[code as usize];
+        let mut seen = vec![false; c.len as usize];
+        let mut left = vec![c.start];
+        while let Some(j) = left.pop() {
+            if j < c.start || j >= c.start + c.len || seen[(j - c.start) as usize] || j == a {
+                continue;
+            }
+            if j == b {
+                return false;
+            }
+            seen[(j - c.start) as usize] = true;
+            match self.run.code.ins[j as usize].op {
+                Op::Goto(to) => left.push(to),
+                Op::IfNot { to, .. } | Op::Enter { to, .. } => {
+                    left.push(to);
+                    left.push(j + 1);
+                }
+                Op::Return(_) | Op::Lacks(_) => {}
+                _ => left.push(j + 1),
+            }
+        }
+        true
+    }
+
+    /// Whether a statement comes before any branch.
+    fn is_straight(&self, code: u32, j: u32) -> bool {
+        let start = self.run.code.codes[code as usize].start;
+        (start..j).all(|k| !matches!(self.run.code.ins[k as usize].op, Op::Goto(_) | Op::IfNot { .. } | Op::Enter { .. } | Op::Return(_)))
+    }
+
+    /// Whether two operands are the same to LLVM. "Maybe" where only their present values say so.
+    fn same(&self, code: u32, at: Option<usize>, a: Origin, b: Origin, depth: u32) -> Sure {
+        if a == b {
+            return Sure::Yes;
+        }
+        match (a, b) {
+            (Origin::Value(_), Origin::Value(_)) => return Sure::No,
+            (Origin::Joined(s, _), Origin::Joined(t, _)) if s == t => return Sure::Maybe,
+            (Origin::Result(i), Origin::Result(j)) if depth > 0 => {
+                if let (Op::Call { first: p, n }, Op::Call { first: q, n: m }) = (self.run.code.ins[i as usize].op, self.run.code.ins[j as usize].op) {
+                    if n == m {
+                        let mut all = Sure::Yes;
+                        let mut k = 0;
+                        while k < n && all != Sure::No {
+                            let u = self.origin(code, i, self.run.code.opds[(p + k) as usize], 8);
+                            let v = self.origin(code, j, self.run.code.opds[(q + k) as usize], 8);
+                            all = all.min(self.same(code, at, u, v, depth - 1));
+                            k += 1;
+                        }
+                        if all != Sure::No {
+                            // the same function of the same things, if it is one that only computes
+                            return match self.origin(code, i, self.run.code.opds[p as usize], 8) {
+                                Origin::Value(f) if self.is_arithmetic(f) => all,
+                                _ => Sure::Maybe,
+                            };
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let at = match at {
+            Some(at) => at,
+            None => return Sure::No,
+        };
+        if let (Origin::Argument(i), Origin::Argument(j)) = (a, b) {
+            // two arguments are one thing only if the caller gave the same twice, and only where the call is inlined
+            if self.inlining(code) == NOINLINE || at == 0 || self.run.code.codes[code as usize].method == 0 {
+                return Sure::No;
+            }
+            let caller = self.run.frames[at - 1];
+            if self.run.code.codes[caller.code as usize].interpreted {
+                return Sure::No;
+            }
+            if let (Some((first, n)), true) = (self.call_of(at), depth > 0) {
+                if i < n && j < n && !self.run.code.codes[code as usize].isva {
+                    let given = |i: u32| self.origin(caller.code, caller.pc, self.run.code.opds[(first + i) as usize], 8);
+                    return self.same(caller.code, Some(at - 1), given(i), given(j), depth - 1);
+                }
+            }
+        }
+        match (self.now(code, at, a), self.now(code, at, b)) {
+            (Some(v), Some(w)) if v.t == w.t && v.w == w.w => Sure::Maybe,
+            _ => Sure::No,
+        }
+    }
+
+    /// What a frame has now for an origin in its code.
+    fn now(&self, code: u32, at: usize, o: Origin) -> Option<Val> {
+        let frame = if at == self.run.frames.len() { self.run.cur } else { self.run.frames[at] };
+        let c = self.run.code.codes[code as usize];
+        let i = match o {
+            Origin::Value(v) => return Some(v),
+            Origin::Other(_) => return None,
+            Origin::Argument(i) | Origin::Joined(i, _) => i,
+            Origin::Result(j) => {
+                let dst = self.run.code.ins[j as usize].dst;
+                if dst < c.nslots { dst } else { j - c.start + c.nslots }
+            }
+        };
+        let v = self.run.regs[(frame.base + i) as usize];
+        if v == crate::mem::UNSET { None } else { Some(v) }
+    }
+}

@@ -4,6 +4,7 @@ use std::io::Write;
 use base::hashing::int64hash;
 use base::objectid::bitmix;
 use crate::decode::Foreign;
+use crate::intrinsics::Fmt;
 use crate::kernel::{Layout, Stop, K, R};
 use crate::mem::{Val, UNSET};
 use crate::not_supported;
@@ -1313,39 +1314,18 @@ impl K {
                 self.host.errno = a[0].w;
                 Ok(self.nothing())
             }
-            C::StrtodC => {
+            C::StrtodC | C::StrtofC => {
                 let bytes = self.c_string(a[0].w);
-                let (n, text) = decimal_prefix(&bytes);
+                let double = matches!(ALL[f.f as usize], C::StrtodC);
+                let (n, bits, out_of_range) = match read_float(&bytes, double) {
+                    Some(r) => r,
+                    None => not_supported!("the number {}", String::from_utf8_lossy(&bytes)),
+                };
                 if a[1].w != 0 {
                     self.mem.st(a[1].w, a[0].w + n as u64);
                 }
-                self.host.errno = 0;
-                match text.parse::<f64>() {
-                    Ok(x) => {
-                        if x.is_infinite() || (x == 0.0 && text.bytes().take_while(|b| *b != b'e').any(|b| b >= b'1' && b <= b'9')) {
-                            self.host.errno = 34;
-                        }
-                        word(x.to_bits())
-                    }
-                    Err(_) => not_supported!("the number {}", text),
-                }
-            }
-            C::StrtofC => {
-                let bytes = self.c_string(a[0].w);
-                let (n, text) = decimal_prefix(&bytes);
-                if a[1].w != 0 {
-                    self.mem.st(a[1].w, a[0].w + n as u64);
-                }
-                self.host.errno = 0;
-                match text.parse::<f32>() {
-                    Ok(x) => {
-                        if x.is_infinite() || (x == 0.0 && text.bytes().take_while(|b| *b != b'e').any(|b| b >= b'1' && b <= b'9')) {
-                            self.host.errno = 34;
-                        }
-                        word(x.to_bits() as u64)
-                    }
-                    Err(_) => not_supported!("the number {}", text),
-                }
+                self.host.errno = if out_of_range { 34 } else { 0 };
+                word(bits)
             }
             C::IsDebugbuild => word(0),
             C::WidenDiagonal => {
@@ -1565,33 +1545,85 @@ impl K {
     }
 }
 
-/// The longest prefix that C's `strtod` reads as a decimal number, and that prefix.
-fn decimal_prefix(bytes: &[u8]) -> (usize, String) {
+/// `strtod` and `strtof`, as glibc has them in the C locale: how many bytes belong to the number, its bits, and whether it is out of
+/// range (too large, or so small that digits were lost). `None` for a form that isn't read here.
+fn read_float(bytes: &[u8], double: bool) -> Option<(usize, u64, bool)> {
+    let format = if double { Fmt::F64 } else { Fmt::F32 };
+    let at = |i: usize| if i < bytes.len() { bytes[i].to_ascii_lowercase() } else { 0 };
     let mut i = 0;
-    let digit = |i: usize| i < bytes.len() && bytes[i].is_ascii_digit();
-    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+    while at(i) == b' ' || at(i) >= 9 && at(i) <= 13 {
         i += 1;
     }
-    while digit(i) {
+    let negative = at(i) == b'-';
+    let begin = i;
+    if at(i) == b'-' || at(i) == b'+' {
         i += 1;
     }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while digit(i) {
-            i += 1;
+    let word = |i: usize, w: &[u8]| (0..w.len()).all(|k| at(i + k) == w[k]);
+    if word(i, b"nan") {
+        return None;
+    }
+    if word(i, b"inf") {
+        let n = if word(i, b"infinity") { 8 } else { 3 };
+        return Some((i + n, crate::intrinsics::pack(format, negative, 1, 2000, false), false));
+    }
+    // digits, a point, digits
+    let hex = at(i) == b'0' && at(i + 1) == b'x' && (at(i + 2).is_ascii_hexdigit() || at(i + 2) == b'.' && at(i + 3).is_ascii_hexdigit());
+    if hex {
+        i += 2;
+    }
+    let is_digit = |b: u8| if hex { b.is_ascii_hexdigit() } else { b.is_ascii_digit() };
+    let (mut m, mut e, mut lost, mut digits, mut any) = (0u64, 0i64, false, 0, false);
+    let mut point = false;
+    loop {
+        let b = at(i);
+        if b == b'.' && !point {
+            point = true;
+        } else if is_digit(b) {
+            digits += 1;
+            let d = if b.is_ascii_digit() { b - b'0' } else { b - b'a' + 10 };
+            any = any || d != 0;
+            if hex {
+                if m >> 60 == 0 {
+                    m = m << 4 | d as u64;
+                    e -= if point { 4 } else { 0 };
+                } else {
+                    lost = lost || d != 0;
+                    e += if point { 0 } else { 4 };
+                }
+            }
+        } else {
+            break;
         }
+        i += 1;
     }
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        let mut j = i + 1;
-        if j < bytes.len() && (bytes[j] == b'-' || bytes[j] == b'+') {
-            j += 1;
-        }
-        if digit(j) {
-            while digit(j) {
+    if digits == 0 {
+        // no number at all
+        return Some((0, 0, false));
+    }
+    let mut end = i;
+    let mut power = 0i64;
+    if at(i) == if hex { b'p' } else { b'e' } {
+        let down = at(i + 1) == b'-';
+        let mut j = if down || at(i + 1) == b'+' { i + 2 } else { i + 1 };
+        if at(j).is_ascii_digit() {
+            while at(j).is_ascii_digit() {
+                power = (power * 10 + (at(j) - b'0') as i64).min(100_000_000);
                 j += 1;
             }
-            i = j;
+            end = j;
+            power = if down { -power } else { power };
         }
     }
-    (i, String::from_utf8_lossy(&bytes[..i]).to_string())
+    let bits = if hex {
+        crate::intrinsics::pack(format, negative, m, e + power, lost)
+    } else {
+        let text = String::from_utf8_lossy(&bytes[begin..end]).to_string();
+        if double { text.parse::<f64>().ok()?.to_bits() } else { text.parse::<f32>().ok()?.to_bits() as u64 }
+    };
+    let (exponent, fraction) = if double { (bits >> 52 & 0x7ff, bits & 0xf_ffff_ffff_ffff) } else { (bits >> 23 & 0xff, bits & 0x7f_ffff) };
+    let infinite = exponent == if double { 0x7ff } else { 0xff };
+    // a subnormal number that was written exactly is in range; a decimal one hardly ever is
+    let small = exponent == 0 && any && !(hex && fraction != 0 && !lost && crate::intrinsics::is_exact(format, m, e + power, bits));
+    Some((end, bits, infinite || small))
 }

@@ -1,0 +1,771 @@
+//! Whether rc1's type inference can have known a value. That decides between rc1's two answers for some primitives: where inference
+//! knows every operand of one, it asks a C function when it compiles, and else the machine answers when the program runs.
+//!
+//! The question comes up seldom (a `muladd` whose product had to be rounded, say), so nothing is tracked on the way. When it does, the
+//! operand is followed back through the code of the frames that are running, until something is found that inference never knows:
+//! what a program read from an array or another mutable object, what C gave, or an argument that a top-level statement handed over at
+//! run time. "No" here means "not shown", and then the run gives up.
+
+use crate::decode::{CONST, Op, Opd, OTHER, Other, REG, SLOT};
+use crate::intrinsics::{Prim, prim_name};
+use crate::kernel::{K, R};
+use crate::mem::{UNSET, Val};
+use crate::step::Frame;
+use crate::gave_up;
+
+/// Base's functions on numbers whose result is not a constant as long as one of the arguments isn't. (`zero`, `one`, `typemax` or
+/// `x ^ 0` are not among them.)
+const ON_NUMBERS: [&str; 68] = [
+    "#+", "#-", "#*", "#/", "#muladd", "#fma", "#abs", "#copysign", "#flipsign", "#sqrt", "#reinterpret", "#Float64", "#Float32", "#convert",
+    "#trunc", "#round", "#floor", "#ceil", "#unsafe_trunc", "#min", "#max", "#ldexp", "#exp", "#log", "#sin", "#cos", "#rem", "#div", "#%", "#<<",
+    "#>>", "#>>>", "#evalpoly", "#exthorner", "#Int64", "#Int32", "#inv", "#two_mul", "#fma_llvm", "#fma_float", "#exp_impl", "#log1p", "#tan",
+    "#expm1", "#float", "#table_unpack", "#sign", "#&", "#|", "#xor", "#+%", "#-%", "#*%", "#!", "#<", "#<=", "#>", "#>=", "#==", "#!=", "#isnan", "#isfinite", "#isinf", "#isodd", "#signbit", "#_log_ext", "#abs2", "#twomul",
+];
+
+/// How far back an operand is followed, and how many statements are looked at for one question.
+const DEPTH: u32 = 80;
+const WORK: u32 = 20_000;
+
+impl K {
+    fn frame(&self, at: usize) -> Frame {
+        if at == self.run.frames.len() { self.run.cur } else { self.run.frames[at] }
+    }
+
+    /// What tells the frames from one on apart for the compiler: their code, where they are in it, and the types of their arguments.
+    /// Whatever is shown for them once holds whenever they are the same.
+    fn chain(&self, from: usize) -> u64 {
+        let mut h = 0u64;
+        let mut mix = |w: u64| h = (h ^ w).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(29);
+        let mut at = from;
+        while at <= self.run.frames.len() {
+            let f = self.frame(at);
+            mix((f.code as u64) << 32 | f.pc as u64);
+            let mut i = 0;
+            while i < self.run.code.codes[f.code as usize].nargs {
+                mix(self.run.regs[(f.base + i) as usize].t);
+                i += 1;
+            }
+            at += 1;
+        }
+        h
+    }
+
+    /// Whether this statement was settled before, and how.
+    pub fn decided(&self, site: usize) -> Option<bool> {
+        let depth = self.run.frames.len() as u32;
+        for (n, key, compiled) in self.run.decided.get(&(site as u32))? {
+            if *n <= depth && self.chain((depth - *n) as usize) == *key {
+                return Some(*compiled);
+            }
+        }
+        None
+    }
+
+    /// Keeps an answer for the frames that the last question went through.
+    pub fn decide(&mut self, site: usize, compiled: bool) {
+        let from = self.run.furthest.get().min(self.run.frames.len() as u32);
+        let key = self.chain(from as usize);
+        self.run.decided.entry(site as u32).or_default().push((self.run.frames.len() as u32 - from, key, compiled));
+    }
+
+    /// Whether inference surely doesn't know this operand of the statement that is running.
+    pub fn is_unknown(&self, o: Opd) -> bool {
+        self.run.followed.set(0);
+        self.run.furthest.set(u32::MAX);
+        self.run.settled.borrow_mut().clear();
+        self.unknown(self.run.frames.len(), o, DEPTH)
+    }
+
+    /// What a frame's operand is, if it is a constant or a statement's value. A register has the value only where its statement surely
+    /// ran in this call; for one that may not have run (`doubtful`), only what the code itself says counts.
+    fn value_in(&self, at: usize, o: Opd) -> Option<Val> {
+        let i = (o >> 2) as usize;
+        match o & 3 {
+            CONST => Some(self.run.code.consts[i]),
+            REG if self.run.doubtful.get() == 0 => Some(self.run.regs[self.frame(at).base as usize + i]),
+            REG => {
+                let code = self.run.code.codes[self.frame(at).code as usize];
+                match self.run.code.ins[(code.start + i as u32 - code.nslots) as usize].op {
+                    Op::Move(p) if p & 3 != SLOT => self.value_in(at, p),
+                    _ => None,
+                }
+            }
+            OTHER => match self.run.code.others[i] {
+                Other::Global { part, value, .. } if part != 0 => Some(value),
+                Other::Global { binding, .. } => self.constant_of(binding, self.frame(at).world),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The constant that a binding is in a world, if a partition says so already: a statement that didn't run yet hasn't looked.
+    pub fn constant_of(&self, b: u64, world: u64) -> Option<Val> {
+        let mut b = b;
+        let mut p = self.mem.ld(b + 16);
+        let mut left = 100;
+        while p != 0 && left > 0 {
+            left -= 1;
+            let kind = self.partition_kind(p);
+            // a partition: what it is restricted to, its first and last world, the next older one, and its kind
+            if self.mem.ld(p + 8) > world || self.mem.ld(p + 16) < world {
+                p = self.mem.ld(p + 24);
+            } else if crate::modules::is_binding_import(kind) {
+                b = self.mem.ld(p);
+                p = self.mem.ld(b + 16);
+            } else {
+                return if crate::modules::is_defined_constant(kind) { Some(self.unbox(self.mem.ld(p))) } else { None };
+            }
+        }
+        None
+    }
+
+    /// The value of an operand, a slot too.
+    fn value_or_slot(&self, at: usize, o: Opd) -> Option<Val> {
+        if o & 3 != SLOT {
+            return self.value_in(at, o);
+        }
+        let v = self.run.regs[self.frame(at).base as usize + (o >> 2) as usize];
+        // an argument is there from the start; whether something was put into another slot is as sure as its statement
+        if v == UNSET || self.run.doubtful.get() != 0 && (o >> 2) >= self.run.code.codes[self.frame(at).code as usize].nargs { None } else { Some(v) }
+    }
+
+    /// The function that a statement calls.
+    fn called(&self, at: usize, first: u32) -> Option<Val> {
+        self.value_or_slot(at, self.run.code.opds[first as usize])
+    }
+
+    /// Asks about something that an earlier statement of this call may not have done, or, with 0, about one that surely ran.
+    fn doubting(&self, n: u32, ask: impl FnOnce() -> bool) -> bool {
+        let before = self.run.doubtful.replace(n);
+        let r = ask();
+        self.run.doubtful.set(before);
+        r
+    }
+
+    /// Whether a function only computes with numbers.
+    pub fn is_arithmetic(&self, f: Val) -> bool {
+        if f.t == self.known.intrinsicfunction {
+            return !matches!(self.run.prims[f.w as usize], Prim::pointerref | Prim::atomic_pointerref | Prim::llvmcall);
+        }
+        f.t < self.image_end && ON_NUMBERS.contains(&self.show(f.t).as_str())
+    }
+
+    /// How many statements set a slot.
+    fn assignments(&self, at: usize, slot: u32) -> usize {
+        let code = self.run.code.codes[self.frame(at).code as usize];
+        (code.start..code.start + code.len).filter(|j| self.run.code.ins[*j as usize].dst == slot).count()
+    }
+
+    fn unknown(&self, at: usize, o: Opd, depth: u32) -> bool {
+        if depth == 0 || self.run.followed.get() > WORK {
+            return false;
+        }
+        self.run.followed.set(self.run.followed.get() + 1);
+        let me = (at as u32 | self.run.doubtful.get() << 31, o);
+        if let Some(r) = self.run.settled.borrow().get(&me) {
+            return *r;
+        }
+        self.run.furthest.set(self.run.furthest.get().min(at as u32));
+        let assumed = self.run.assumed.get();
+        let r = self.follow(at, o, depth);
+        if self.run.trace && !r {
+            eprintln!("not shown to be unknown to inference: operand {} of kind {} in {}", o >> 2, o & 3, self.show(self.run.regs[self.frame(at).base as usize].t));
+        }
+        // what rests on a slot that is still being asked about isn't settled; "not shown" may stay so
+        if !r || self.run.assumed.get() == assumed {
+            self.run.settled.borrow_mut().insert(me, r);
+        }
+        r
+    }
+
+    fn follow(&self, at: usize, o: Opd, depth: u32) -> bool {
+        let code = self.run.code.codes[self.frame(at).code as usize];
+        let i = o >> 2;
+        match o & 3 {
+            CONST => false,
+            OTHER => match self.run.code.others[i as usize] {
+                Other::Global { binding, part, .. } => {
+                    part == 0 && self.mem.ld(binding + 16) != 0 && self.constant_of(binding, self.frame(at).world).is_none()
+                }
+                Other::Exception => true,
+                _ => false,
+            },
+            REG => self.statement_unknown(at, code.start + i - code.nslots, depth - 1),
+            _ => {
+                // a slot: every assignment counts, since inference joins them
+                if self.is_counter(at, i, depth - 1) {
+                    return true;
+                }
+                // `x = x + 1` says nothing new about x: the other assignments decide
+                let me = (at as u32, i);
+                if self.run.following.borrow().contains(&me) {
+                    self.run.assumed.set(self.run.assumed.get() + 1);
+                    return true;
+                }
+                self.run.following.borrow_mut().push(me);
+                let r = self.slot_unknown(at, o, depth);
+                self.run.following.borrow_mut().pop();
+                r
+            }
+        }
+    }
+
+    fn slot_unknown(&self, at: usize, o: Opd, depth: u32) -> bool {
+        let code = self.run.code.codes[self.frame(at).code as usize];
+        let i = o >> 2;
+        let doubt = if self.run.doubtful.get() == 0 && i >= code.nargs && self.assignments(at, i) == 1 { 0 } else { 1 };
+        let mut assigned = false;
+        let mut j = code.start;
+        while j < code.start + code.len {
+            if self.run.code.ins[j as usize].dst == i {
+                assigned = true;
+                if !self.doubting(doubt, || self.statement_unknown(at, j, depth - 1)) {
+                    return false;
+                }
+            }
+            if self.compares(at, j, o) {
+                return false;
+            }
+            j += 1;
+        }
+        if i < code.nargs { self.argument_unknown(at, i, depth - 1) } else { assigned }
+    }
+
+    /// Whether a statement compares this slot by `===`, or an integer by `==`: where the two are equal, inference knows the slot.
+    fn compares(&self, at: usize, j: u32, slot: Opd) -> bool {
+        let (first, n) = match self.run.code.ins[j as usize].op {
+            Op::Call { first, n: 3 } => (first as usize, 3),
+            _ => return false,
+        };
+        let code = self.run.code.codes[self.frame(at).code as usize];
+        let is_slot = |o: Opd| {
+            // the slot, or what was just read from it
+            o == slot || o & 3 == REG && match self.run.code.ins[(code.start + (o >> 2) - code.nslots) as usize].op {
+                Op::Move(p) => p == slot,
+                _ => false,
+            }
+        };
+        let mut i = 1;
+        while i < n {
+            if is_slot(self.run.code.opds[first + i]) {
+                if self.is_left_behind(at, j) {
+                    return false;
+                }
+                let f = match self.value_in(at, self.run.code.opds[first]) {
+                    Some(f) => self.show(f.t),
+                    None => return false,
+                };
+                let v = match self.value_or_slot(at, slot) {
+                    Some(v) => v,
+                    None => return f == "#===" || f == "#==",
+                };
+                // `x === nothing` tells a kind of value, and no number
+                if let Some(other) = self.value_in(at, self.run.code.opds[first + 3 - i]) {
+                    if other.t == self.known.nothing_t {
+                        return false;
+                    }
+                }
+                return f == "#===" || f == "#==" && self.float_format(v.t).is_none();
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Whether a comparison decides a branch right after it, and the way on which it holds doesn't lead to where the frame is now
+    /// without comparing again.
+    fn is_left_behind(&self, at: usize, j: u32) -> bool {
+        let frame = self.frame(at);
+        let code = self.run.code.codes[frame.code as usize];
+        let holds = match self.run.code.ins.get(j as usize + 1) {
+            Some(i) if j + 1 < code.start + code.len => match i.op {
+                Op::IfNot { cond, .. } if cond == (j - code.start + code.nslots) << 2 | REG => j + 2,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let mut seen = vec![false; code.len as usize];
+        let mut left = vec![holds];
+        while let Some(k) = left.pop() {
+            if k == frame.pc {
+                return false;
+            }
+            if k < code.start || k >= code.start + code.len || k == j || seen[(k - code.start) as usize] {
+                continue;
+            }
+            seen[(k - code.start) as usize] = true;
+            match self.run.code.ins[k as usize].op {
+                Op::Goto(to) => left.push(to),
+                Op::IfNot { to, .. } | Op::Enter { to, .. } => {
+                    left.push(to);
+                    left.push(k + 1);
+                }
+                Op::Return(_) | Op::Lacks(_) => {}
+                _ => left.push(k + 1),
+            }
+        }
+        true
+    }
+
+    /// The operands of the call that made a frame, if it was a plain call of the frame's function.
+    pub fn call_of(&self, at: usize) -> Option<(u32, u32)> {
+        if at == 0 {
+            return None;
+        }
+        let (callee, caller) = (self.frame(at), self.frame(at - 1));
+        match self.run.code.ins[caller.pc as usize].op {
+            Op::Call { first, n } => {
+                let f = self.called(at - 1, first)?;
+                let own = self.run.regs[callee.base as usize];
+                if callee.base == caller.top && f.t == own.t && f.w == own.w { Some((first, n)) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    /// With `--trace`: where a question ended without an answer.
+    fn not_shown(&self, at: usize, why: &str) -> bool {
+        if self.run.trace {
+            eprintln!("not shown to be unknown to inference: {} in {}", why, self.show(self.run.regs[self.frame(at).base as usize].t));
+        }
+        false
+    }
+
+    fn argument_unknown(&self, at: usize, slot: u32, depth: u32) -> bool {
+        let code = self.run.code.codes[self.frame(at).code as usize];
+        if depth == 0 || slot == 0 || code.method == 0 {
+            return self.not_shown(at, "the function itself, or a statement without arguments");
+        }
+        // the call that made the frame is running
+        self.doubting(0, || {
+            // rc1 compiles a `@noinline` function once for these types. It uses what it knows of the arguments only to work out the
+            // whole call, and it can't where it doesn't know one of them.
+            if self.inlining(self.frame(at).code) == crate::products::NOINLINE && (1..code.nargs).any(|k| k != slot && self.given_unknown(at, k, depth - 1)) {
+                return true;
+            }
+            if !code.isva || slot + 1 != code.nargs {
+                return self.given_unknown(at, slot, depth);
+            }
+            // the rest of the arguments, as one tuple
+            let rest = self.run.regs[self.frame(at).base as usize + slot as usize];
+            let n = if self.is_tuple_type(rest.t) { self.svec_len(self.type_params(rest.t)) as u32 } else { 0 };
+            (0..n).any(|k| self.given_unknown(at, slot + k, depth - 1))
+        })
+    }
+
+    /// Whether inference surely doesn't know the argument number `i` of the call that made a frame.
+    fn given_unknown(&self, at: usize, i: u32, depth: u32) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        if let Some(r) = self.splatted_unknown(at, i, depth) {
+            return r;
+        }
+        match self.call_of(at) {
+            // a statement that rc1 interprets hands over values, never what it knows about them
+            Some((first, _)) => {
+                self.run.code.codes[self.frame(at - 1).code as usize].interpreted || self.unknown(at - 1, self.run.code.opds[(first + i) as usize], depth)
+            }
+            None => self.not_shown(at, "an argument of a call that isn't plain"),
+        }
+    }
+
+    /// The same for a call `f(a..., b...)` of tuples: which element of which.
+    fn splatted_unknown(&self, at: usize, i: u32, depth: u32) -> Option<bool> {
+        let caller = self.frame(at - 1);
+        if let Op::Call { first, n } = self.run.code.ins[caller.pc as usize].op {
+            // `invoke(f, types, arguments...)`
+            if self.calls(at - 1, first, "#invoke") && i + 2 < n {
+                return Some(self.run.code.codes[caller.code as usize].interpreted || self.unknown(at - 1, self.run.code.opds[(first + 2 + i) as usize], depth));
+            }
+        }
+        let (first, n) = match self.run.code.ins[caller.pc as usize].op {
+            Op::Call { first, n } if n > 3 && self.calls(at - 1, first, "#_apply_iterate") => (first, n),
+            _ => return None,
+        };
+        if self.run.code.codes[caller.code as usize].interpreted {
+            return Some(true);
+        }
+        let mut before = 1;
+        let mut j = 3;
+        while j < n {
+            let o = self.run.code.opds[(first + j) as usize];
+            let v = match self.value_or_slot(at - 1, o) {
+                Some(v) => v,
+                None => return Some(false),
+            };
+            if !self.is_tuple_type(v.t) {
+                return Some(false);
+            }
+            let m = self.svec_len(self.type_params(v.t)) as u32;
+            if i < before + m {
+                return Some(self.element_unknown(at - 1, o, i - before, depth - 1));
+            }
+            before += m;
+            j += 1;
+        }
+        Some(false)
+    }
+
+    fn any_unknown(&self, at: usize, first: u32, n: u32, depth: u32) -> bool {
+        let mut i = 1;
+        while i < n {
+            if self.unknown(at, self.run.code.opds[(first + i) as usize], depth) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn statement_unknown(&self, at: usize, j: u32, depth: u32) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let (first, n) = match self.run.code.ins[j as usize].op {
+            Op::Move(o) => return self.unknown(at, o, depth),
+            Op::Foreign(_) => return true,
+            Op::New { first, n } => return self.any_unknown(at, first, n, depth),
+            Op::Call { first, n } => (first, n),
+            _ => return false,
+        };
+        let f = match self.called(at, first) {
+            Some(f) => f,
+            None => return false,
+        };
+        if f.t == self.known.intrinsicfunction {
+            return match self.run.prims[f.w as usize] {
+                Prim::pointerref | Prim::atomic_pointerref | Prim::llvmcall => true,
+                Prim::have_fma | Prim::and_int | Prim::or_int => false,
+                _ => self.any_unknown(at, first, n, depth),
+            };
+        }
+        // `Float64(x)`, or any other object made of something unknown
+        if f.t == self.known.datatype || f.t == self.known.unionall {
+            return self.any_unknown(at, first, n, depth);
+        }
+        let arg = |i: u32| self.run.code.opds[(first + i) as usize];
+        match self.show(f.t).as_str() {
+            "#memoryrefget" => true,
+            "#typeassert" | "#compilerbarrier" if n > 1 => self.unknown(at, arg(if self.show(f.t) == "#typeassert" { 1 } else { 2 }), depth),
+            "#ifelse" if n == 4 => self.unknown(at, arg(2), depth) && self.unknown(at, arg(3), depth),
+            "#getfield" | "#getproperty" | "#indexed_iterate" if n >= 3 => self.field_unknown(at, arg(1), arg(2), depth),
+            "#iterate" => self.any_unknown(at, first, n, depth),
+            // `iterate(v, state...)`
+            "#_apply_iterate" if n > 3 && self.calls(at, first + 2, "#iterate") => self.unknown(at, arg(3), depth) || self.unknown(at, arg(4), depth),
+            "#tuple" | "#promote" => self.any_unknown(at, first, n, depth),
+            "#getindex" if n == 3 => {
+                let of = match self.value_or_slot(at, arg(1)) {
+                    Some(v) => v,
+                    None => return self.not_shown(at, "a part of something that may not be there yet"),
+                };
+                match self.symbol_text(self.mem.ld(self.type_name(of.t))).as_str() {
+                    "Array" => true,
+                    // its first element and the place, added up
+                    "UnitRange" => self.any_unknown(at, first, n, depth),
+                    "Tuple" => self.field_unknown(at, arg(1), arg(2), depth),
+                    _ => false,
+                }
+            }
+            name if ON_NUMBERS.contains(&name) && f.t < self.image_end => self.any_unknown(at, first, n, depth),
+            // `Base.Math`: everything there that is given a number works on it
+            _ if f.t < self.image_end && self.symbol_text(self.mem.ld(self.mem.ld(self.type_name(f.t) + 8))) == "Math" && !self.show(f.t).contains("_over_") => self.any_unknown(at, first, n, depth),
+            name => self.not_shown(at, name),
+        }
+    }
+
+    /// Whether inference surely doesn't know a field of an operand.
+    fn field_unknown(&self, at: usize, o: Opd, field: Opd, depth: u32) -> bool {
+        let v = match self.value_or_slot(at, o) {
+            Some(v) => v,
+            // a number says which field, whatever has it
+            None => return match self.value_in(at, field) {
+                Some(n) if n.t == self.known.int64 => self.element_unknown(at, o, n.w as u32 - 1, depth - 1),
+                _ => self.not_shown(at, "a field of something that may not be there yet"),
+            },
+        };
+        if self.is_datatype(v.t) && self.is_mutable_type(v.t) {
+            return self.unknown(at, o, depth - 1);
+        }
+        match self.field_number(at, v.t, field) {
+            Some(i) => self.element_unknown(at, o, i, depth - 1) || self.unknown(at, field, depth - 1),
+            None => self.unknown(at, field, depth - 1),
+        }
+    }
+
+    /// The same for a field by its number, from 0, of something that can't change.
+    fn element_unknown(&self, at: usize, o: Opd, i: u32, depth: u32) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let code = self.run.code.codes[self.frame(at).code as usize];
+        if o & 3 == REG {
+            return self.statement_element_unknown(at, code.start + (o >> 2) - code.nslots, i, depth - 1);
+        }
+        if o & 3 != SLOT {
+            return false;
+        }
+        if (o >> 2) < code.nargs {
+            if code.isva && (o >> 2) + 1 == code.nargs && self.assignments(at, o >> 2) == 0 {
+                return self.doubting(0, || self.given_unknown(at, (o >> 2) + i, depth - 1));
+            }
+            // an argument that came whole from outside
+            return self.unknown(at, o, depth - 1);
+        }
+        // what a `for` loop iterates to
+        if self.is_iteration(at, o >> 2) {
+            return true;
+        }
+        // as in `follow`: an element of the slot itself says nothing new
+        let me = (at as u32, o >> 2 | (i + 1) << 16);
+        if self.run.following.borrow().contains(&me) {
+            self.run.assumed.set(self.run.assumed.get() + 1);
+            return true;
+        }
+        self.run.following.borrow_mut().push(me);
+        let doubt = if self.run.doubtful.get() == 0 && self.assignments(at, o >> 2) == 1 { 0 } else { 1 };
+        let mut assigned = false;
+        let mut all = true;
+        let mut j = code.start;
+        while all && j < code.start + code.len {
+            if self.run.code.ins[j as usize].dst == o >> 2 {
+                assigned = true;
+                all = self.doubting(doubt, || self.statement_element_unknown(at, j, i, depth - 1));
+            }
+            j += 1;
+        }
+        self.run.following.borrow_mut().pop();
+        assigned && all
+    }
+
+    fn statement_element_unknown(&self, at: usize, j: u32, i: u32, depth: u32) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match self.run.code.ins[j as usize].op {
+            Op::New { first, .. } => self.unknown(at, self.run.code.opds[(first + 1 + i) as usize], depth - 1),
+            Op::Move(p) => self.element_unknown(at, p, i, depth - 1),
+            Op::Call { first, .. } if self.calls(at, first, "#typeassert") => self.element_unknown(at, self.run.code.opds[first as usize + 1], i, depth - 1),
+            // `T(a, b)` for a type with as many fields: what its default constructor does
+            Op::Call { first, n } if self.calls(at, first, "DataType") || self.calls(at, first, "UnionAll") => match self.called(at, first) {
+                Some(t) => {
+                    let t = self.unwrap_unionall(t.w);
+                    self.svec_len(self.mem.ld(self.type_name(t) + 24)) as u32 + 1 == n && self.unknown(at, self.run.code.opds[(first + 1 + i) as usize], depth - 1)
+                }
+                None => false,
+            },
+            // the element, and then the place of the next one
+            Op::Call { first, .. } if self.calls(at, first, "#indexed_iterate") => i == 0 && self.statement_unknown(at, j, depth - 1),
+            Op::Call { first, n } if self.calls(at, first, "#tuple") || self.calls(at, first, "#promote") => i + 1 < n && self.unknown(at, self.run.code.opds[(first + 1 + i) as usize], depth - 1),
+            // the quadrant, and then what is left of the angle
+            Op::Call { first, n } if ["#rem_pio2_kernel", "#cody_waite_2c_pio2", "#cody_waite_ext_pio2"].iter().any(|f| self.calls(at, first, f)) => {
+                i == 1 && self.any_unknown(at, first, n, depth - 1)
+            }
+            _ => self.statement_unknown(at, j, depth - 1),
+        }
+    }
+
+    fn calls(&self, at: usize, first: u32, name: &str) -> bool {
+        match self.called(at, first) {
+            Some(f) => self.show(f.t) == name,
+            None => false,
+        }
+    }
+
+    /// Whether a slot counts in the loop that is running: it is set to itself plus or minus something, and from here the program can
+    /// get there and back again, whatever inference may know about the conditions on the way. Then inference joins its values.
+    fn is_counter(&self, at: usize, slot: u32, depth: u32) -> bool {
+        let frame = self.frame(at);
+        let code = self.run.code.codes[frame.code as usize];
+        if depth < 4 || slot < code.nargs {
+            return false;
+        }
+        let mut j = code.start;
+        while j < code.start + code.len {
+            let ins = self.run.code.ins[j as usize];
+            if ins.dst == slot && self.adds_to(at, j, slot, 4) && self.reaches(at, frame.pc, j, depth / 2) && self.reaches(at, j, frame.pc, depth / 2) {
+                return true;
+            }
+            j += 1;
+        }
+        false
+    }
+
+    /// Whether a statement's value is this slot's, plus or minus something that isn't a literal zero.
+    fn adds_to(&self, at: usize, j: u32, slot: u32, depth: u32) -> bool {
+        let code = self.run.code.codes[self.frame(at).code as usize];
+        match self.run.code.ins[j as usize].op {
+            Op::Move(o) if o & 3 == REG && depth > 0 => self.adds_to(at, code.start + (o >> 2) - code.nslots, slot, depth - 1),
+            Op::Call { first, n: 3 } => {
+                let (x, y) = (self.run.code.opds[first as usize + 1], self.run.code.opds[first as usize + 2]);
+                (self.calls(at, first, "#+") || self.calls(at, first, "#-") || self.calls(at, first, "#+%"))
+                    && x == slot << 2 | SLOT
+                    && match self.value_in(at, y) {
+                        Some(v) => v.w != 0,
+                        None => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether control can go from one statement to another, taking only branches whose condition inference surely doesn't know.
+    fn reaches(&self, at: usize, from: u32, to: u32, depth: u32) -> bool {
+        let code = self.run.code.codes[self.frame(at).code as usize];
+        let mut seen = vec![false; code.len as usize];
+        let mut left = vec![from];
+        let mut first = true;
+        while let Some(j) = left.pop() {
+            if j == to && !first {
+                return true;
+            }
+            if j < code.start || j >= code.start + code.len || seen[(j - code.start) as usize] {
+                continue;
+            }
+            // the statement to start from may be the one to come back to
+            if !first {
+                seen[(j - code.start) as usize] = true;
+            }
+            first = false;
+            match self.run.code.ins[j as usize].op {
+                Op::Goto(k) => left.push(k),
+                Op::IfNot { cond, to: k } => {
+                    if self.unknown(at, cond, depth) {
+                        left.push(k);
+                        left.push(j + 1);
+                    }
+                }
+                Op::Return(_) | Op::Lacks(_) => {}
+                _ => left.push(j + 1),
+            }
+        }
+        false
+    }
+
+    /// Whether a slot holds the steps of an iteration over at least two different values: `iterate(v)` before the loop and
+    /// `iterate(v, state)` at its end. Inference joins them, and then knows none.
+    fn is_iteration(&self, at: usize, slot: u32) -> bool {
+        // once it is set, the loop has begun, and what it goes over is there
+        self.run.regs[self.frame(at).base as usize + slot as usize] != UNSET && self.doubting(0, || self.iterates(at, slot))
+    }
+
+    fn iterates(&self, at: usize, slot: u32) -> bool {
+        let code = self.run.code.codes[self.frame(at).code as usize];
+        let (mut starts, mut goes_on) = (false, false);
+        let mut j = code.start;
+        while j < code.start + code.len {
+            let ins = self.run.code.ins[j as usize];
+            j += 1;
+            if ins.dst != slot {
+                continue;
+            }
+            // `slot = iterate(...)` may be two statements
+            let op = match ins.op {
+                Op::Move(o) if o & 3 == REG => self.run.code.ins[(code.start + (o >> 2) - code.nslots) as usize].op,
+                op => op,
+            };
+            let (first, n) = match op {
+                Op::Call { first, n } if n == 2 || n == 3 => (first as usize, n),
+                _ => return false,
+            };
+            match self.value_in(at, self.run.code.opds[first]) {
+                Some(f) if self.show(f.t) == "#iterate" => {}
+                _ => return false,
+            }
+            let of = self.run.code.opds[first + 1];
+            let v = match self.value_or_slot(at, of) {
+                Some(v) => v,
+                None => return false,
+            };
+            if !self.has_two(v) {
+                return false;
+            }
+            if n == 2 { starts = true } else { goes_on = true }
+        }
+        starts && goes_on
+    }
+
+    /// Whether a collection has two different elements, for the kinds that are easy to tell. An `Array`'s are never known.
+    fn has_two(&self, v: Val) -> bool {
+        match self.symbol_text(self.mem.ld(self.type_name(v.t))).as_str() {
+            "Array" => true,
+            "UnitRange" if self.param(v.t, 0) == self.known.int64 => (self.mem.ld(v.w) as i64) < self.mem.ld(v.w + 8) as i64,
+            "Tuple" => {
+                let ps = self.svec_items(self.type_params(v.t));
+                // of different types, or plain values of eight bytes each, side by side
+                ps.len() > 1 && (ps.iter().any(|p| *p != ps[0]) || ps.iter().all(|p| *p == self.known.float64 || *p == self.known.int64)
+                    && (1..ps.len()).any(|i| self.mem.ld(v.w + 8 * i as u64) != self.mem.ld(v.w)))
+            }
+            _ => false,
+        }
+    }
+
+    fn field_number(&self, at: usize, t: u64, field: Opd) -> Option<u32> {
+        let name = self.value_in(at, field)?;
+        if name.t == self.known.int64 {
+            return Some((name.w - 1) as u32);
+        }
+        if name.t != self.known.symbol {
+            return None;
+        }
+        let names = self.mem.ld(self.type_name(t) + 24);
+        let mut i = 0;
+        while i < self.svec_len(names) {
+            if self.svec_ref(names, i) == name.w {
+                return Some(i as u32);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// `@fastmath`'s arithmetic. Its flags let rc1's optimizer rearrange a chain of such operations as if numbers were exact, fuse a
+    /// product with a sum, turn a division by a constant into a product, and take for granted that there is no NaN, no infinity and no
+    /// sign of zero. So the plain result is rc1's only where none of that can show; else there is no answer here.
+    pub fn fast_answer(&mut self, p: Prim, a: &[Val], plain: Val, site: usize) -> R<Val> {
+        let f = match self.float_format(plain.t) {
+            Some(f) => f,
+            None => return Ok(plain),
+        };
+        let number = |w: u64| crate::intrinsics::as_double(f, w);
+        let r = number(plain.w);
+        let mut whole = r == r.trunc() && r.abs() < 67108864.0;
+        let mut finite = r.is_finite();
+        let mut zero = false;
+        let mut chained = false;
+        for x in a {
+            let v = number(x.w);
+            whole = whole && v == v.trunc() && v.abs() < 67108864.0;
+            finite = finite && v.is_finite();
+            zero = zero || v == 0.0 && v.is_sign_negative();
+            chained = chained || self.run.fast.contains(&x.w);
+        }
+        if !finite {
+            gave_up!("`{}` of a NaN or an infinity, or with one as its result, which rc1 leaves undefined", prim_name(p));
+        }
+        if zero || r == 0.0 && r.is_sign_negative() {
+            gave_up!("the sign of a zero in `{}`, which rc1 leaves undefined", prim_name(p));
+        }
+        if chained && !whole {
+            gave_up!("a chain of `{}` and others that rc1's optimizer may rearrange", prim_name(p));
+        }
+        if let (Prim::div_float_fast, false) = (p, whole) {
+            let constant = match self.run.code.ins.get(site) {
+                Some(i) => match i.op {
+                    Op::Call { first, n: 3 } => !self.is_unknown(self.run.code.opds[first as usize + 2]),
+                    _ => true,
+                },
+                None => true,
+            };
+            let (x, y) = (number(a[0].w), number(a[1].w));
+            if constant && crate::intrinsics::of_double(f, x * crate::intrinsics::narrow(f, 1.0 / y)) != plain.w {
+                gave_up!("a fast division by a constant, which rc1's optimizer may turn into a product");
+            }
+        }
+        let i = self.run.fast_at;
+        self.run.fast[i] = plain.w;
+        self.run.fast_at = (i + 1) % self.run.fast.len();
+        Ok(plain)
+    }
+}

@@ -502,12 +502,40 @@ fn bias(f: Fmt) -> i64 {
     (1i64 << (ebits(f) - 1)) - 1
 }
 
-fn is_nan(f: Fmt, x: u64) -> bool {
+pub fn is_nan(f: Fmt, x: u64) -> bool {
     x & (sign_bit(f) - 1) > inf_bits(f)
 }
 
 fn quiet(f: Fmt, x: u64) -> u64 {
     x | 1u64 << (mbits(f) - 1)
+}
+
+/// The NaN that stands for one of two: rc1 leaves the bits of whichever operand the machine's instruction, or LLVM's folding of a
+/// constant, happened to have first. It goes through arithmetic like any NaN, and whoever asks for its bits or its sign gets no answer.
+pub fn unsure(f: Fmt) -> u64 {
+    match f {
+        Fmt::F64 => 0x7ffc_5e1f_ca11_ab1e,
+        Fmt::F32 => 0x7fc5_e1f1,
+        Fmt::F16 => 0x7e5b,
+        Fmt::BF16 => 0x7fc0,
+    }
+}
+
+fn is_unsure(f: Fmt, x: u64) -> bool {
+    f != Fmt::BF16 && x == unsure(f)
+}
+
+pub fn as_double(f: Fmt, x: u64) -> f64 {
+    as_f64(f, x)
+}
+
+pub fn of_double(f: Fmt, x: f64) -> u64 {
+    narrowed(f, x)
+}
+
+/// A number rounded to a format.
+pub fn narrow(f: Fmt, x: f64) -> f64 {
+    as_f64(f, narrowed(f, x))
 }
 
 /// x86's NaN for an invalid operation: negative, quiet, no payload.
@@ -516,7 +544,7 @@ fn default_nan(f: Fmt) -> u64 {
 }
 
 /// `(-1)^sign * (m + something below one if `sticky`) * 2^e`, rounded to nearest, ties to even.
-fn pack(f: Fmt, sign: bool, m: u64, e: i64, sticky: bool) -> u64 {
+pub fn pack(f: Fmt, sign: bool, m: u64, e: i64, sticky: bool) -> u64 {
     let s = if sign { sign_bit(f) } else { 0 };
     if m == 0 {
         return s;
@@ -546,6 +574,12 @@ fn pack(f: Fmt, sign: bool, m: u64, e: i64, sticky: bool) -> u64 {
     s | if bits >= inf_bits(f) { inf_bits(f) } else { bits }
 }
 
+/// Whether a subnormal float is exactly `m * 2^e`.
+pub fn is_exact(f: Fmt, m: u64, e: i64, bits: u64) -> bool {
+    let (_, n, k) = parts(f, bits);
+    n != 0 && m != 0 && m >> m.trailing_zeros() == n >> n.trailing_zeros() && e + m.trailing_zeros() as i64 == k + n.trailing_zeros() as i64
+}
+
 /// A finite float's sign, significand and power of two.
 fn parts(f: Fmt, x: u64) -> (bool, u64, i64) {
     let sign = x & sign_bit(f) != 0;
@@ -563,6 +597,9 @@ fn parts(f: Fmt, x: u64) -> (bool, u64, i64) {
 fn convert(from: Fmt, to: Fmt, x: u64) -> u64 {
     if from == to {
         return x;
+    }
+    if is_unsure(from, x) {
+        return unsure(to);
     }
     let sign = x & sign_bit(from) != 0;
     let s = if sign { sign_bit(to) } else { 0 };
@@ -671,6 +708,11 @@ fn odd_fma(a: f64, b: f64, c: f64) -> f64 {
 
 fn fma(f: Fmt, x: u64, y: u64, z: u64) -> u64 {
     if f == Fmt::F64 {
+        // C's algorithm gives the same for finite numbers, and is a thousand times as fast as the exact one
+        let finite = |w: u64| w & inf_bits(f) != inf_bits(f);
+        if finite(x) && finite(y) && finite(z) {
+            return openlibm_fma(x, y, z);
+        }
         return to_word(ffma(of_word(x), of_word(y), of_word(z)));
     }
     if is_nan(f, x) {
@@ -1000,7 +1042,7 @@ impl K {
     }
 
     /// The format of a float type; `None` for any other.
-    fn float_format(&self, t: u64) -> Option<Fmt> {
+    pub fn float_format(&self, t: u64) -> Option<Fmt> {
         if t == self.known.float64 {
             Some(Fmt::F64)
         } else if t == self.known.float32 {
@@ -1120,6 +1162,15 @@ impl K {
     }
 
     fn any_intrinsic(&mut self, id: Prim, args: &[Val], c: bool) -> R<Val> {
+        for x in args {
+            if x.w == unsure(Fmt::F64) || x.w == unsure(Fmt::F32) || x.w == unsure(Fmt::F16) {
+                let bits = prim_name(id) == "bitcast" || prim_name(id).ends_with("_int");
+                match self.float_format(x.t) {
+                    Some(f) if bits && is_unsure(f, x.w) => gave_up!("the bits of a NaN that rc1 leaves undefined"),
+                    _ => {}
+                }
+            }
+        }
         match id {
             Prim::pointerref | Prim::pointerset | Prim::atomic_fence | Prim::atomic_pointerref | Prim::atomic_pointerset
             | Prim::atomic_pointerswap | Prim::atomic_pointermodify | Prim::atomic_pointerreplace | Prim::cglobal
@@ -1419,6 +1470,12 @@ impl K {
         };
         let (x, y) = (a.w, b.w);
         let ordered = !is_nan(f, x) && !is_nan(f, y);
+        if !c && f != Fmt::BF16 && is_nan(f, x) && is_nan(f, y) && x != y && matches!(id, Prim::add_float | Prim::sub_float | Prim::mul_float | Prim::div_float) {
+            return Ok(Val { t: a.t, w: unsure(f) });
+        }
+        if id == Prim::copysign_float && is_unsure(f, y) {
+            gave_up!("the sign of a NaN that rc1 leaves undefined");
+        }
         let w = match id {
             Prim::add_float | Prim::sub_float | Prim::mul_float | Prim::div_float => arith(id, f, x, y),
             // C has one function for a `_fast` name and the plain one
@@ -1471,6 +1528,10 @@ impl K {
             Some(f) => f,
             None => return Err(self.error_exception(format!("{}: {}", name, NOT_FLOATS))),
         };
+        let nans: Vec<u64> = [a.w, b.w, d.w].iter().filter(|x| is_nan(f, **x)).map(|x| *x).collect();
+        if !c && f != Fmt::BF16 && nans.iter().any(|x| *x != nans[0]) {
+            return Ok(Val { t: a.t, w: unsure(f) });
+        }
         // compiled `muladd` is fused for Float32 and Float64; a 16-bit format rounds the product and then the sum
         let w = if id == Prim::muladd_float && (c || f == Fmt::F16 || f == Fmt::BF16) {
             mul_then_add(f, a.w, b.w, d.w)
@@ -1494,6 +1555,7 @@ impl K {
             gave_up!("{} of a BFloat16 NaN: rc1's bits depend on the code around the call", prim_name(id))
         }
         let w = match id {
+            _ if is_unsure(f, a.w) => a.w,
             Prim::neg_float => a.w ^ sign_bit(f),
             Prim::abs_float => a.w & !sign_bit(f),
             _ => canon(f, round_to(id, f, a.w, c)),

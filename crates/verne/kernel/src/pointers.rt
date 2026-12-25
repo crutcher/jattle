@@ -1,6 +1,7 @@
 //! The intrinsics that touch memory, after `runtime_intrinsics.c`; the rest are pure on bits (`intrinsics.rt`).
 
 use crate::intrinsics::{Prim, prim_name};
+use crate::products::Sure;
 use crate::kernel::{K, R, Stop};
 use crate::mem::Val;
 use crate::decode::Op;
@@ -67,6 +68,13 @@ impl K {
     fn either_answer(&mut self, p: Prim, a: &[Val], site: usize) -> R<Val> {
         let compiled = self.pure_intrinsic(p, a);
         let c = self.intrinsic_runtime(p, a);
+        let code = self.run.code.codes[self.run.cur.code as usize];
+        if code.interpreted {
+            return c;
+        }
+        if let (Prim::neg_float_fast | Prim::add_float_fast | Prim::sub_float_fast | Prim::mul_float_fast | Prim::div_float_fast | Prim::sqrt_llvm_fast, Ok(v)) = (p, &compiled) {
+            return self.fast_answer(p, a, *v, site);
+        }
         let same = match (&compiled, &c) {
             (Ok(x), Ok(y)) => (x.t == y.t && x.w == y.w) || self.egal(*x, *y)?,
             (Err(Stop::Throw(x)), Err(Stop::Throw(y))) => x.t == y.t,
@@ -75,25 +83,26 @@ impl K {
         if same {
             return compiled;
         }
-        let code = self.run.code.codes[self.run.cur.code as usize];
-        if code.interpreted {
-            return c;
-        }
         if site != NO_SITE {
+            match self.decided(site) {
+                Some(true) => return compiled,
+                Some(false) => return c,
+                None => {}
+            }
             if let Op::Call { first, n } = self.run.code.ins[site].op {
-                // whose operands a statement that rc1 interprets handed to this method: nothing knows them ahead of time
-                let from_outside = match self.run.frames.last() {
-                    Some(f) => code.method != 0 && self.run.code.codes[f.code as usize].interpreted,
-                    None => false,
-                };
                 let mut settled = 0;
                 let mut i = 0;
                 while i < n as usize {
                     let o = self.run.code.opds[first as usize + i];
                     if self.is_constant_operand(o, code.start, code.nslots) {
                         settled += 1;
-                    } else if from_outside && self.is_argument(o, &code) {
-                        return compiled;
+                    } else if self.is_unknown(o) {
+                        let apart = if let Prim::muladd_float = p { self.has_plain_product(site) } else { Sure::No };
+                        if let Sure::Maybe = apart {
+                            return self.undecided(compiled, "an answer of `muladd_float` that depends on whether LLVM finds the same product nearby");
+                        }
+                        self.decide(site, apart == Sure::No);
+                        return if let Sure::No = apart { compiled } else { c };
                     }
                     i += 1;
                 }
@@ -107,8 +116,25 @@ impl K {
                 return compiled;
             }
         }
+        if let (Ok(x), Ok(y)) = (&compiled, &c) {
+            if let Some(f) = self.float_format(x.t) {
+                if crate::intrinsics::is_nan(f, x.w) && crate::intrinsics::is_nan(f, y.w) {
+                    // which NaN it is stays open, and only its bits could tell
+                    return Ok(Val { t: x.t, w: crate::intrinsics::unsure(f) });
+                }
+            }
+        }
         let place = if code.method == 0 { "top level".to_string() } else { self.symbol_text(self.mem.ld(code.method)) };
-        gave_up!("an answer of `{}` in {} that depends on whether rc1's inference knew the operands", prim_name(p), place)
+        self.undecided(compiled, &format!("an answer of `{}` in {} that depends on whether rc1's inference knew the operands", prim_name(p), place))
+    }
+
+    fn undecided(&mut self, compiled: R<Val>, why: &str) -> R<Val> {
+        if self.run.as_compiled {
+            let place = format!("{}{}", if why.contains("nearby") { "(product) " } else { "" }, self.backtrace(6).replace('\n', " <-"));
+            *self.run.undecided.entry(place).or_insert(0) += 1;
+            return compiled;
+        }
+        gave_up!("{}", why)
     }
 
     /// The element type of a `Ptr{T}`, and how far apart elements are.
