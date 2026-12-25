@@ -1,8 +1,8 @@
 """The Rattle crates, and the lines a reproof of each reads (#143): the library half of
 `tools/typescript/src/crate_size.ts`, which is the tool (#829).
 
-This copy stays, as #829 decided, until its last Python importer (`crate_dirs`, `crate_docs`,
-`group_check`, `move_crates`) is ported; `tools/typescript/lib/crate_size.ts` is the same in TypeScript.
+This copy stays, as #829 decided, until its last Python importers (`crate_dirs`, `move_crates`) are
+ported; `tools/typescript/lib/crate_size.ts` is the same in TypeScript.
 Lines are those of a crate's `src/` (`.rt`), `specs/`, `proofs/` and `lemmas/` (`.antt`).
 """
 

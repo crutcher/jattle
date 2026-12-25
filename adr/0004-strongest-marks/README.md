@@ -34,7 +34,7 @@ wrapper around it.
 
 ## Consequences
 
-- `tools/python/crate_docs.py` checks both root marks on every library; a library that lacks one yet
+- `tools/typescript/src/crate_docs.ts` checks both root marks on every library; a library that lacks one yet
   is listed in its `PENDING_MARKS`, with the issue that adds it.
 - The recurring tightening review ([docs/META_CYCLE.md](../../docs/META_CYCLE.md)) drives the work
   bottom-up, and records a marks survey per crate.
