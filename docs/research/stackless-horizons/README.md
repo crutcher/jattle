@@ -1,13 +1,17 @@
 # Research directions for a stackless Verne
 
+**Provisional:** these directions may need new RFCs or mapping to existing ones. See
+[status and proposed RFC placement](PROVISIONAL.md). Publishing this branch does not adopt the design.
+
 Research snapshot, 2026-12-25. The dossiers are proposals and experiment designs, not adopted
 architecture or a replacement for the GitHub work queue. The user requested a local research
 worktree; the permanent home of these documents is deliberately undecided.
 
 **Latest: [bounded follow-up and checked artifacts](labs/README.md).** X1 now has a symbolic bridge
 between the actual signed-comparison primitives. X3 has a checked reconstruction model and
-executable negative controls. X2 has twelve pinned primitive rows that expose aliasing, partial
-failure and host-request obligations. Neither executable lab establishes whole-machine refinement.
+executable negative controls. X2 has twelve pinned primitive rows and checked comparison/copy
+fragments that expose aliasing and partial-failure obligations. These labs do not establish
+whole-machine refinement. The [design notes](labs/design.md) give completion gates and effort ranges.
 
 **The strongest direction is to make one small execution semantics support several independently
 useful products: an interpreter, proofs of upstream Base, checked specialization, replay, and

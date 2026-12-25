@@ -6,6 +6,14 @@ actual signed-comparison primitive and connects its answer to the primitive used
 by the existing `clamp` proof. This is a partial bridge. No theorem here says that
 the rich definition executes the complete `clamp` body correctly.
 
+The [build design](design.md) specifies the next image/body/dispatch certificates,
+proof dependencies, finish gates, and effort bands. A subsequent bounded check
+added four declarations in [Assignment.antt](src/Assignment.antt): the small
+kernel writes an assigned result into both slot and SSA storage, while a rich
+`assign` writes only the slot. This rules out a naive all-SSA-cells frame relation;
+the [additional log](results/assignment.log) is separate from the original
+17-declaration result below. It is not full method transport.
+
 The bounded experiment stopped after the primitive proof and source witnesses.
 It did not implement another clamp, introduce an interpreter-agreement premise,
 change upstream source, or run Julia, a build, a benchmark, or the Base proof corpus.

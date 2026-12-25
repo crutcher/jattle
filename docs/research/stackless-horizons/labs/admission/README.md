@@ -11,22 +11,31 @@ the active value, clears the pending request, and increments the delivery count;
 both exception-only roots survive. There is no guest instruction set, dispatch, heap traversal,
 handler unwinding or program execution here.
 
+[Integration design](design.md) separates this completed model from the actual `clock` request
+boundary, the interfaces needed to connect them, and the remaining gates and effort bands.
+
 ## What is proved and what is checked
 
-[Reconstruction.antt](src/Reconstruction.antt) admits 23 declarations, including:
+[Reconstruction.antt](src/Reconstruction.antt) admits 30 declarations, including:
 
 - `ready`: encoding and canonical structural reconstruction agree for every logical state.
 - `resume_refines`: the packed update reconstructs to the specified logical update for every
   stored value and answer.
 - `roots_preserved` and `worlds_preserved`: those fields survive this update.
 - `cannot_consume_twice`: the resulting pending field cannot equal a positive fresh request id.
+- `guarded_resume_refines`: structural reconstruction commutes with acceptance **and rejection**
+  of a reply token, for every stored value, token and answer.
+- `fresh_reply_is_consumed`, `wrong_reply_is_ignored` and
+  `replay_after_consumption_is_ignored`: the model's freshness guard consumes a matching positive
+  token, ignores a rejected token and cannot deliver again after consumption.
 - `reconstruction_cost`: projecting or supplying constants for `n` fields costs `2*n` in the
   declared structural model.
 
 `positive_reference_progress` packages the equality for **one specified transition** with a
 one-step witness. It is not a general reachability, termination or fairness theorem. `resume`
-has a separate freshness guard, enforced by the executable experiment; its formal equation does
-not itself verify that guard. Roots are two direct handles, not a proof of transitive GC roots.
+is the unguarded internal update; the later `guarded_resume` definitions and theorems formalize
+the freshness condition also used by the executable experiment. The TypeScript implementation
+is still not proved to refine AnTT. Roots are two direct handles, not a proof of transitive GC roots.
 
 [model.ts](model.ts) is an inspected TypeScript witness checker, not code extracted from AnTT.
 Its closed transition language updates bounded scalar cells. Input arrives as bounded JSON,
@@ -105,6 +114,7 @@ taskset -c 2 timeout 25s tools/typescript/node_modules/.bin/tsc --noEmit --stric
 |---|---|
 | `crutcher/verne@a4f55d521435ec4a9c645ab980f81168913c354d:docs/frontier/rfc02/definition/src/Meaning.antt`, `Engine` | `decode`, `shows`, `seen` and `right` admit history-based decoding. Our algebra is a proposed additional admission restriction, not a replacement proof. |
 | Same revision, `definition/src/Driven.antt`, `Ready`, `on_the_run`, `finishes` | Initialization, host transcript and finite-progress claims must connect. Our `ready` is only its small representation analogue; no `Driven` theorem is instantiated. |
+| Same revision, `docs/frontier/rfc02/definition/src/{State,Outside,Calls,Step,TenRows}.antt` | The follow-up design traces `clock` from `jl_hrtime` through `waiting`/`answers` and reuses the existing `jl_hrtime_asks`/`jl_hrtime_gives` targets. These sources were inspected, not rechecked by this lab. |
 | `crutcher/verne@d6d1c245637159cd26127b87cb037efb784cf159:crates/verne/eval/lemmas/Engines.antt`, `Engine` | Its relation realizes `suc n` reference moves per turn. The lab separates weak state safety from one-boundary progress; always-refusing or stuttering candidates do not satisfy the proposed full admission. |
 | This lab's `src/`, `model.ts`, `fixtures/cases.json`, and accept/reject projects | Complete local model and executable evidence. The tests cover false expectations as well as false numerical evidence. |
 

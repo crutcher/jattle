@@ -1,0 +1,127 @@
+-- A first-order selector for two source fragments, not a general row language.
+-- Execution reuses the pinned definition's interpreter. The second reading
+-- predicts possible touches; witnesses below connect it to real source behavior.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+from text.TextBytes use bytes
+use julia.State as S
+use julia.Known as K
+use julia.Names as N
+use julia.Intrinsics as I
+use julia.Memory as M
+use julia.LengthImage as Image
+use julia.Verbs as V
+from julia.Maps use same_ref
+from julia.Verbs use ◌>>=◌
+
+pub data Fragment : Type 0 where
+  signed_compare : ℕ → ℕ → Fragment
+  copy_cells : S.Ref → ℕ → S.Ref → ℕ → ℕ → Fragment
+
+-- The copy constructor means only the already-selected cell path of P11.
+-- It excludes the row's type/layout tests and byte-copy fallback.
+abbrev pub meaning : Fragment → V.Do S.Val
+meaning (signed_compare a b) = I.two_values N.slt_int (S.bits K.Int64 a) (S.bits K.Int64 b)
+meaning (copy_cells source offset target at count) =
+  M.read_cells source offset count >>= (λ cs. M.write_cells target at cs)
+
+abbrev pub execute : S.Ref → Fragment → S.State → V.Got S.Val × S.State
+execute me f state = V.perform me (meaning f) state
+
+-- A candidate may-footprint, with the scope proved below: successful writes and failed destination checks read
+-- their destination. This does not claim that the program actually writes all.
+abbrev pub source_reads : S.Ref → ℕ → ℕ → List V.Touch
+source_reads r i zero = []
+source_reads r i (suc n) = V.reads r i ∷ source_reads r (suc i) n
+
+abbrev pub destination_touches : S.Ref → ℕ → ℕ → List V.Touch
+destination_touches r i zero = []
+destination_touches r i (suc n) = V.reads r i ∷ V.writes r i ∷ destination_touches r (suc i) n
+
+abbrev pub predicted : Fragment → List V.Touch
+predicted (signed_compare a b) = [ V.knows ]
+predicted (copy_cells source offset target at count) =
+  source_reads source offset count ++ destination_touches target at count
+
+abbrev pub same_touch : V.Touch → V.Touch → Bool
+same_touch V.knows V.knows = true
+same_touch (V.reads r i) (V.reads q j) = same_ref r q && eqb i j
+same_touch (V.writes r i) (V.writes q j) = same_ref r q && eqb i j
+same_touch _ _ = false
+
+abbrev pub included : V.Touch → List V.Touch → Bool
+included t [] = false
+included t (x ∷ xs) = same_touch t x || included t xs
+
+abbrev pub covers : List V.Touch → List V.Touch → Bool
+covers [] allowed = true
+covers (x ∷ xs) allowed = included x allowed && covers xs allowed
+
+-- The declaration premise is inhabited by the actual imported rich image.
+pub actual_width : I.bits_of Image.image.defs K.Int64 ≡ some 64
+actual_width = refl
+
+pub comparison_touches : (me : S.Ref) (state : S.State) (a b : ℕ) →
+  I.bits_of state.defs K.Int64 ≡ some 64 →
+  V.touches me (meaning (signed_compare a b)) state ≡ predicted (signed_compare a b)
+comparison_touches me state a b width = rw width refl
+
+abbrev pub word : ℕ → S.Val
+word n = S.bits K.Int64 n
+
+abbrev pub object : List S.Cell → S.Obj
+object cs = record { type = K.Int64; at = none; bytes = 0; cells = cs }
+
+abbrev pub state_with : S.Map S.Obj → S.State
+state_with heap = record {
+  heap = heap; makers = []; room = 0; tasks = []; defs = Image.image.defs;
+  threads = []; over = none;
+}
+
+abbrev pub overlap_before : S.State
+overlap_before = state_with [ (S.start 1, object [ some (word 7), some (word 9), some (word 11) ]) ]
+
+abbrev pub overlap_after : S.State
+overlap_after = state_with [ (S.start 1, object [ some (word 7), some (word 7), some (word 9) ]) ]
+
+abbrev pub overlap : Fragment
+overlap = copy_cells (S.start 1) 0 (S.start 1) 1 2
+
+pub overlapping_copy_reads_before_writing :
+  execute (S.start 0) overlap overlap_before ≡ (V.got (S.struct K.Nothing S.empty), overlap_after)
+overlapping_copy_reads_before_writing = refl
+
+pub overlapping_copy_touches_are_covered :
+  covers (V.touches (S.start 0) (meaning overlap) overlap_before) (predicted overlap) ≡ true
+overlapping_copy_touches_are_covered = refl
+
+abbrev pub short_before : S.State
+short_before = state_with [
+  (S.start 1, object [ some (word 7), some (word 9) ]),
+  (S.start 2, object [ some (word 0) ])
+]
+
+abbrev pub short_after : S.State
+short_after = state_with [
+  (S.start 1, object [ some (word 7), some (word 9) ]),
+  (S.start 2, object [ some (word 7) ])
+]
+
+abbrev pub short_copy : Fragment
+short_copy = copy_cells (S.start 1) 0 (S.start 2) 0 2
+
+pub failed_destination_keeps_first_write :
+  execute (S.start 0) short_copy short_before ≡
+    (V.stopped (S.undefined (bytes "a write past the end of an object")), short_after)
+failed_destination_keeps_first_write = refl
+
+pub failed_destination_touches_are_covered :
+  covers (V.touches (S.start 0) (meaning short_copy) short_before) (predicted short_copy) ≡ true
+failed_destination_touches_are_covered = refl
+
+-- Footprints alone cannot certify the copy's order or result. These two
+-- witnessed traces are covered; universal copy coverage is still unproved.

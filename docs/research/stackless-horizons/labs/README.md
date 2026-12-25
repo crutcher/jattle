@@ -1,15 +1,19 @@
 # Bounded follow-up: what the first artifacts establish
 
-Second pass, 2026-12-25. This is the executable follow-up to the original research dossier. It uses
+Bounded follow-ups, 2026-12-25. This is the executable follow-up to the original research dossier. It uses
 small standalone checks and source inspection, with trusted warm caches and at most four vCPUs.
 These are local research artifacts, outside the product's Bazel targets. The first two experiments
 remain X1 and X3, but their next obligations are now more specific.
 
+**Provisional design pass:** [interfaces, completion gates and scheduling](design.md) separates
+small lab results from complete experiments and maintained implementations. The branch's
+[provisional status and RFC placement](../PROVISIONAL.md) apply to all artifacts here.
+
 | Experiment | Artifact | What it establishes | What remains |
 |---|---|---|---|
-| X1, partial real bridge | [Bridge](bridge/README.md) | The actual small proof kernel and richer definition agree on signed comparison under an explicit, inhabited Int64 declaration premise. The rich primitive preserves the whole state. | No whole `clamp` execution theorem has crossed machines. Image identities, dispatch, frames and code stepping still need a relation. |
-| X3, one boundary model | [Admission](admission/README.md) | A packed representation can reconstruct two logical frames and preserve a specified reply transition. Negative controls distinguish weak semantic checks from structural reconstruction, progress and charged model work. | The model is not the actual Julia engine. Its costs are declared operation counts, not machine time or physical allocation bounds. |
-| X2, source feasibility | [Primitive sample](primitives/README.md) | Twelve real rows expose concrete requirements for a first-order language and its second interpretation. Each source anchor is pinned. | No row translator, effect-analysis theorem or new primitive implementation was built. |
+| X1, partial real bridge | [Bridge](bridge/README.md) | The actual kernels agree on signed comparison under an inhabited Int64 premise. A new assignment witness exposes different SSA updates. | No whole `clamp` execution theorem has crossed machines. Image identities, dispatch and a read-sensitive frame relation remain. |
+| X3, one boundary model | [Admission](admission/README.md) | A packed representation reconstructs two logical frames. Guarded reply acceptance, rejection and post-consumption replay are now checked symbolically. | The model is not the actual Julia engine. Its costs are model operations, not machine time or physical allocation bounds. |
+| X2, two source fragments | [Primitive sample and fragments](primitives/README.md) | Twelve pinned rows plus a finite selector for comparison and cell copying. A symbolic comparison footprint and concrete overlap/partial-failure witnesses check against the existing definition. | No compositional row translator or universal copy-footprint theorem; the full memory row includes further resolution and layout checks. |
 
 ## X1: arithmetic agreement is a smaller risk; linking is the next risk
 
@@ -38,8 +42,9 @@ remain later gates.
 `admission/src/Reconstruction.antt` restricts reconstruction expressions to concrete slot reads
 and constants. The physical record is deliberately permuted relative to the logical frames.
 The checked equations cover reconstruction, one reply transition, preservation of roots and
-worlds, and consumption of the pending reply marker. The input protocol still has a guard; the
-transition equation alone does not validate an arbitrary reply.
+worlds, and consumption of the pending reply marker. The design pass adds a symbolic guard and
+proves reconstruction across acceptance and rejection, plus identity after consumption. The
+ownership token belongs to this model; connecting it to a real host adapter remains open.
 
 The TypeScript experiment executes a closed operation language and counts those operations itself.
 It does not accept an engine's unsupported numeric assertion that it used zero work or advanced
@@ -72,8 +77,10 @@ The source sample changes the design of the proposed second interpretation:
   data. Treating them as a new effect verb that performs IO immediately would change the layering.
 
 Error construction can itself allocate. The primitive note records this and six proposed semantic
-negative controls. Those six controls were designed, not run. Q14's earlier eleven-construct model
-remains reported evidence: its artifact was not located in the inspected pinned tree.
+negative controls at the row level. The later fragment lab checks three narrower false claims:
+rollback after failure, interleaved overlapping copy, and omitted destination reads. It does not
+execute all six full-row controls. Q14's earlier eleven-construct model remains reported evidence:
+its artifact was not located in the inspected pinned tree.
 
 **Next unit:** translate one comparison row and one aliasing mutation/error row, with an exact
 execution reading and a conservative effect reading. Include partial failure from the start.
@@ -87,7 +94,7 @@ checks are capped and single-threaded; a timeout is an unresolved check, never a
 The intentionally false fixtures must fail for their expected semantic reason, not an import,
 parse, missing-file or resource error.
 
-The integrated worktree recheck admitted the bridge's 17 declarations, the reconstruction model's
+The first follow-up's integrated recheck admitted the bridge's 17 declarations, the reconstruction model's
 23 declarations and its two positive-fixture declarations through the warm cache. It reproduced
 exactly three bridge `TypeMismatch` failures and one dropped-root `TypeMismatch`; these were the
 expected negative controls. All ten executable cases matched expectations, the three Bun tests
@@ -96,7 +103,7 @@ passed (eight assertions), and the TypeScript model and tests passed a strict ty
 pinned identities. Cached declarations were admitted on trust, not independently re-elaborated
 or kernel-checked in this final run.
 
-`taskset -c 0-3 tools/shell/presubmit.sh --static` passed in 61.1 seconds after integration.
+`taskset -c 0-3 tools/shell/presubmit.sh --static` passed in 61.1 seconds for that first follow-up.
 Local Markdown links and `git diff --check` also passed. The static gate is not a full presubmit
 or merge-readiness claim; no Bazel or Julia execution was requested for this follow-up.
 
@@ -104,3 +111,12 @@ The original [source ledger](../sources.md) describes the initial documentation 
 adds narrow proofs and a bounded executable model; it does not retroactively validate the other
 research proposals or the product binary. No broad benchmark, compiler rebuild, whole research
 corpus or Bazel build is needed for these artifacts.
+
+The provisional design pass rechecked 21 bridge declarations, 24 primitive-fragment declarations
+and 30 admission-model declarations, plus the two positive root-fixture declarations. All seven
+named false claims failed specifically with `TypeMismatch`. The three Bun tests (ten model cases,
+eight assertions) and strict TypeScript check passed. Each AnTT invocation retained the trusted
+warm cache and stayed below a 25-second timeout on one CPU; at most four CPUs were used together.
+The new declarations' original check logs and precise scope are recorded with their labs.
+The design pass's static check passed in 64.4 seconds; 71 local Markdown links/anchors and the
+staged whitespace check also passed. This remains a static result, not the full merge gate.

@@ -1,9 +1,12 @@
 # X2: twelve actual primitive rows
 
-**Outcome: a frozen, source-linked feasibility sample and four concrete requirements for a second
-interpretation. No executable primitive language or new theorem was produced.** The work stopped
-at source inspection when the requested scope was narrowed. This result neither passes nor fails
-X2's execution/proof-saving gate.
+**Updated result:** a later bounded pass added a checked first-order fragment selector and source-linked
+comparison/copy footprint witnesses. See [the design and completion gates](design.md) for the exact
+claims, limitations, three semantic rejection controls, and reproduction commands. This is still
+short of a general primitive language or X2's execution/proof-saving gate.
+
+The source-inspection pass documented below froze the sample and four requirements for a second
+interpretation. It produced no executable translation or new theorem at that stage.
 
 [sample.json](sample.json) fixes twelve actual selectors from `crutcher/verne`, `rfc02/trunk` at
 `a4f55d521435ec4a9c645ab980f81168913c354d`. Each source reference records its exact line, anchor,
@@ -122,12 +125,14 @@ is represented as a newly executed check.
 The required repository guidance was consulted: `docs/SPEC.md`, `AGENTS.md`, `STYLE.md`,
 `docs/PITFALLS.md`, the crate/tool indexes, the Verne skill, and the Rattle/AnTT language skills.
 The local TypeScript/Bun conventions were checked before choosing a bounded lab rather than a
-new production tool. No `.rt`, `.antt`, or TypeScript implementation was written.
+new production tool. No `.rt`, `.antt`, or TypeScript implementation was written during that initial source-inspection
+pass; the later checked fragment is recorded separately in [design.md](design.md).
 
 The source manifest was generated read-only from `git show` at the pinned commit and checked
 for twelve unique sample IDs, unique matching anchors, line positions, and SHA-256 source
 identities. The computation was pinned to CPU 3. No Bazel, bootstrap, proof checker, benchmark,
-corpus, or presubmit ran for this lab. There is no warm-cache proof verdict to report. The initial
+corpus, or presubmit ran for the source-inspection pass. Its record contains no warm-cache proof
+verdict; the later bounded pass does, in design.md. The initial
 anchor check correctly rejected the ambiguous prefix `on_two` (which also matches
 `on_two_floats`); the manifest uses the complete declaration prefix with its colon.
 
