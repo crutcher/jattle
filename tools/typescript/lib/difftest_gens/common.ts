@@ -217,6 +217,135 @@ export function genIntNear(c: Choices): bigint {
   return pyMod(v, W);
 }
 
+/** A string's UTF-8 bytes (`"…".encode()`; ASCII text as `b"…"`). */
+export const a = (s: string): number[] => [...Buffer.from(s, "utf8")];
+
+/** A natural's text: Python's `n.to_bytes((n.bit_length() + 7) // 8, "big")`. */
+const text = intBytes;
+
+/** `range(n)` for a drawn `n`: none when it is 0 or less (a replayed choice can be negative). */
+function times(n: bigint, f: (i: bigint) => void): void {
+  for (let i = 0n; i < n; i++) f(i);
+}
+
+/**
+ * A float literal as Julia writes one, biased to the edges of Float64's and Float32's ranges: decimal
+ * (exponent letter e or E, or f for a Float32) or hexadecimal (p), with `_` between some digits, a point,
+ * and an exponent near where values overflow or round to zero. Some mantissas are the edges themselves
+ * (the largest Float64, half the least subnormal, ...), at their full length.
+ */
+export function genFloatLiteral(c: Choices): bigint {
+  const digits = (alphabet: number[], n: bigint): number[] => {
+    const out: number[] = [];
+    times(n, (i) => {
+      if (i !== 0n && c.draw(9) === 0n) out.push(0x5f);
+      out.push(at(alphabet, c.draw(alphabet.length - 1)));
+    });
+    return out;
+  };
+  const startsZeroPoint = (b: number[]) => b[0] === 0x30 && b[1] === 0x2e;
+  const mantissa = (alphabet: number[], edges: number[][]): number[] => {
+    if (c.draw(2) === 0n) return at(edges, c.draw(edges.length - 1));
+    let out: number[] = [];
+    if (c.draw(4) === 0n) {
+      out = a("0.");
+      times(c.draw(30), () => out.push(0x30));
+    }
+    out.push(...digits(alphabet, 1n + c.draw(19)));
+    if (!startsZeroPoint(out) && c.draw(1) !== 0n) out.push(0x2e, ...digits(alphabet, c.draw(12)));
+    return out;
+  };
+  const exponent = (edges: bigint[], top: number): number[] => {
+    const sign = at([a(""), a("-"), a("+")], c.draw(2));
+    const n = c.draw(3) !== 0n ? at(edges, c.draw(edges.length - 1)) + c.draw(4) - 2n : c.draw(top);
+    return [...sign, ...a(String(n > 0n ? n : 0n))];
+  };
+  if (c.draw(2) === 0n) {
+    const edges = ["1", "1.8", "1.fffffffffffff8", "1.fffffffffffff", "1.fffffffffffff7", "1.0000000000001", "1.fffffe", "1.ffffff", "1.fffffefffffff", "0.8", "2"].map(a);
+    const m = mantissa(a("0123456789abcdef"), edges);
+    const e = exponent([0n, 126n, 128n, 149n, 150n, 151n, 1022n, 1024n, 1074n, 1075n, 1076n, 1077n], 3000);
+    return bytesInt([...a("0x"), ...m, ...a("p"), ...e]);
+  }
+  const edges = [
+    "1.7976931348623157",
+    "1.7976931348623158",
+    "1.797693134862315807937",
+    "1.7976931348623159",
+    "2.4703282292062327",
+    "2.4703282292062328",
+    "2.470328229206232720882",
+    "4.9406564584124654",
+    "3.4028235",
+    "3.40282357",
+    "1.4012984643",
+    "7.006492321624085",
+    "7.0064923216240862",
+    "1",
+  ].map(a);
+  const out = mantissa(a("0123456789"), edges);
+  if (c.draw(4) !== 0n) {
+    const letter = at([a("e"), a("E"), a("f")], c.draw(2));
+    out.push(...letter, ...exponent([38n, 39n, 45n, 46n, 50n, 307n, 308n, 309n, 310n, 323n, 324n, 325n, 330n, 400n], 1000));
+  }
+  return bytesInt(out);
+}
+
+const ESCAPE_PIECES = [
+  a("a"), a("Z"), a(" "), a("\r\n"), a("\r"), a("\n"), a("\u00e9"), a("\u2200"), a("\\"), a("\\n"), a("\\t"),
+  a("\\e"), a("\\q"), a("\\$"), a('\\"'), a("\\x"), a("\\u"), a("\\U"), a("\\0"), a("\\3"), a("\\7"), a("\\8"), a("{"),
+];
+const HEXES = a("0123456789abcdefABCDEFg");
+
+/**
+ * The inside of a string literal, biased to escapes: plain bytes, `\r\n` and `\r`, one-letter escapes
+ * good and bad, `\x`, `\u` and `\U` with too few, enough or too many hex digits (some out of Unicode's
+ * range), octal escapes up to and past 255, multi-byte UTF-8, and a `\` at the end.
+ */
+export function genEscapeText(c: Choices): bigint {
+  const out: number[] = [];
+  times(c.draw(8), () => {
+    out.push(...at(ESCAPE_PIECES, c.draw(ESCAPE_PIECES.length - 1)));
+    times(c.draw(1) !== 0n ? c.draw(9) : 0n, () => out.push(at(HEXES, c.draw(HEXES.length - 1))));
+  });
+  return bytesInt(out);
+}
+
+const CHAR_BODIES = [a("a"), a("\\n"), a("\\x41"), a("\\u2200"), a("\\q"), a("ab"), a("\\777"), a("\u00e9"), a("\\U110000"), a("")];
+const SIGNS = [a(""), a(""), a("-"), a("+"), a("\u2212")];
+const ERROR_TOKENS = [a("\u200b"), a("\u00a0"), [0xff], [0xed, 0xa0, 0x80], [0xf5, 0x80, 0x80, 0x80], a("\u2603"), [0x80]];
+const ODD_FORMS = [a("x**y"), a("1.+2"), a("0x1.8"), a("2.x"), a("#= open"), a("x = 1"), a("f(x, 2)"), a("[1, 2]"), a('"a\u202a"'), a('"\u202c\u202a"'), a("#= \u2067 =#")];
+const PLAIN = [a("x"), a("y"), a("f("), a(")"), a("+"), a("="), a("1"), a("begin"), a("end")];
+const SEPARATORS = [a(" "), a("\n"), a("; "), a(", ")];
+
+/**
+ * A few lines of Julia dense with what validate_tokens checks: strings and characters with escapes (good
+ * and bad, and characters of several), float literals at the range edges, and error tokens (invisible and
+ * unknown characters, invalid UTF-8, `**`, `1.+2`, a hex float without `p`, an unterminated comment,
+ * unbalanced bidirectional formatting), among names, calls and assignments.
+ */
+export function genSourceText(c: Choices): bigint {
+  const item = (): number[] => {
+    const k = c.draw(9);
+    if (k === 0n) return [0x22, ...text(genEscapeText(c)), 0x22];
+    if (k === 1n) return [0x27, ...at(CHAR_BODIES, c.draw(9)), 0x27];
+    if (k === 2n) {
+      // A sign before a number is glued onto it, and its value reads past the sign.
+      const sign = at(SIGNS, c.draw(4));
+      return [...sign, ...(c.draw(1) !== 0n ? text(genFloatLiteral(c)) : a(String(c.draw(99))))];
+    }
+    if (k === 3n) return at(ERROR_TOKENS, c.draw(6));
+    // Last, bidirectional controls (#43): an unbalanced chunk, a balanced one, an unbalanced block comment.
+    if (k === 4n) return at(ODD_FORMS, c.draw(10));
+    return at(PLAIN, c.draw(8));
+  };
+  const out: number[] = [];
+  times(1n + c.draw(5), (i) => {
+    if (i !== 0n) out.push(...at(SEPARATORS, c.draw(3)));
+    out.push(...item());
+  });
+  return bytesInt(out);
+}
+
 /** The generators by the names operations use, of those ported (Python's `common.GENERATORS` has the rest). */
 export const GENERATORS: Record<string, Generator> = {
   int: genInt,
@@ -225,6 +354,8 @@ export const GENERATORS: Record<string, Generator> = {
   shift: genShift,
   exponent: genExponent,
   f64any: genF64Any,
+  floatlit: genFloatLiteral,
+  source: genSourceText,
   // Also eval.py's (through gen_f64_print and gen_int_near), so registered here, where the `gen` check reaches them.
   f64bits: genF64Bits,
   intnear: genIntNear,
