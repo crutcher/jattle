@@ -593,10 +593,11 @@ def stacks_of(prs, wanted):
     return out
 
 
-def scheduled(proj):
+def scheduled(proj, every=None):
     """The open issues in schedule order, each with its 1-based place in it. The same read measures
-    the closing rate (`closed_rate`), kept in `proj["closed"]` for `capacity`."""
-    every = items(proj)
+    the closing rate (`closed_rate`) and the actuals (`actual_rates`), kept in `proj` for `capacity`.
+    `every` is the project's issues (`items`), if the caller has read them."""
+    every = items(proj) if every is None else every
     proj["closed"] = closed_rate(every)
     proj["actuals"] = actual_rates(every)
     rows = [r for r in every if r["state"] == "OPEN"]
@@ -630,14 +631,24 @@ def actual_rates(rows, now=None, days=RATE_DAYS):
     none), and the agent-hours of those closed in the `days` days up to `now` (`hours`), an issue with
     no `Actual (h)` (never claimed or handed off by comment) counted as the median, as an unestimated
     open task is, so that the budget and the costs are in one unit."""
-    now = now or utcnow()
-    since = now - datetime.timedelta(days=days)
     work = [r for r in rows if not r["epic"] and r["state"] != "OPEN"]
     med = lambda key: statistics.median(v) if (v := [r[key] for r in work if r.get(key)]) else None
     median = (med("actual_h"), med("actual_layers"))
-    recent = [r for r in work if r.get("closed") and since <= parse_time(r["closed"]) <= now]
-    hours = sum(r["actual_h"] if r.get("actual_h") is not None else median[0] or 0 for r in recent)
-    return {"hours": hours, "median": median}
+    return {"hours": sum(actual_days(work, median[0], now, days)), "median": median}
+
+
+def actual_days(rows, median, now=None, days=RATE_DAYS):
+    """The agent-hours of the non-epic issues of `rows` closed on each of the `days` days (24-hour
+    spans) up to `now`, oldest first: an issue's `Actual (h)`, or `median` where it has none."""
+    now = now or utcnow()
+    out = [0.0] * days
+    for r in rows:
+        if r["epic"] or r["state"] == "OPEN" or not r.get("closed"):
+            continue
+        back = (now - parse_time(r["closed"])).total_seconds() / 86400
+        if 0 <= back < days:
+            out[days - 1 - int(back)] += r["actual_h"] if r.get("actual_h") is not None else median or 0
+    return out
 
 
 def capacity(proj, per=None, duration=None):
