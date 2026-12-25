@@ -36,3 +36,6 @@ Bugs, gaps and traps that we confirmed. Each goes to an issue as soon as it's co
 | F32 | filed | Julia: `<:` forgets a tuple's length once its count is fixed elsewhere; compiled `isa` answers wrongly | crutcher/verne#2234 | 1.10 to the nightly |
 | F33 | filed | Julia: `<:` says yes with a variable below one that a `Union` bounds; compiled `isa` answers wrongly | crutcher/verne#2235 | 1.10 to the nightly |
 | F34 | filed | Julia: a method refuses a value of its own declared type, `f(::Pair2)`, because normalizing makes a variable diagonal | crutcher/verne#2236 | also refutes the theorem planned in crutcher/verne#1371 for whole types: a comment there |
+| F35 | filed | `lower`: a chain of comparisons calls `Base`'s operator and not the program's, `<(a, b) = false; 1 < 2 < 3` is `true`; the specification makes the same choice | crutcher/verne#2265 | silent, in `verne` too |
+| F36 | filed | `lower`: reading a name made only of underscores is accepted, `f(_) = _` | crutcher/verne#2266 | silent, in `verne` too |
+| F37 | filed | `lower`: a dotted operator is a call of a global that nothing defines, `1 .+ 2` ends in an `UndefVarError` for `.+` | a comment on crutcher/verne#2093 | in `verne` too; it should be refused until broadcasting is lowered |
