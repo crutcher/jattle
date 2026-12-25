@@ -14,7 +14,8 @@ use crate::genv::{eq_env, num_occurs, open_all, sub_env, Opened};
 use crate::instances::same_syms;
 use crate::gmatch::{ancestor_of, copy_param};
 use crate::nodes::{is_any_node, is_bottom};
-use crate::specific::{botparam, more_specific, ms, obviously_disjoint, term};
+use crate::specific::{botparam, more_specific, ms, obviously_disjoint, term, under_type};
+use crate::flags::is_kind;
 use crate::{find, intern, nominal_le, well_formed, Decl, Node, Param, NO_WRAPPER};
 
 ghost { use Rattle.types.specs.GSpecific as sgs };
@@ -530,7 +531,6 @@ fn dt_shape(s: &Shape) -> bool
     match s {
         Shape::STuple(_) => true,
         Shape::SNamed(_, _, _) => true,
-        Shape::SType => true,
         _ => false,
     }
 }
@@ -1166,6 +1166,10 @@ fn botp_s1(store: &[Node], g: &[GNode], env: &[Opened], x: &Side) -> Option<bool
                     GNode::App(_, _) => Some(false),
                     GNode::GTuple(_) => Some(false),
                     GNode::GVararg(_, _) => Some(false),
+                    GNode::GTypeOf(a) => {
+                        let p = norm(g, &Side::OnG(*a));
+                        Some(bot_s(store, &p))
+                    }
                     _ => None,
                 }
             } else {
@@ -1217,6 +1221,10 @@ fn botp_s(store: &[Node], g: &[GNode], env: &[Opened], x: &Side) -> Option<bool>
                     GNode::App(_, _) => Some(false),
                     GNode::GTuple(_) => Some(false),
                     GNode::GVararg(_, _) => Some(false),
+                    GNode::GTypeOf(a) => {
+                        let p = norm(g, &Side::OnG(*a));
+                        Some(bot_s(store, &p))
+                    }
                     _ => None,
                 }
             } else {
@@ -1654,6 +1662,226 @@ fn ub_end(store: &mut Vec<Node>, g: &mut Vec<GNode>, m: Option<bool>, r: Option<
     and3(m, not3(r))
 }
 
+// ---- `Type{…}` and the kinds (layer 3d)
+
+/// `Type{T}`'s parameter, in either store (`sgs.tparam_s`); `None` for `TypeEgal`, whose parameter is a
+/// value.
+fn tparam_s(store: &[Node], g: &[GNode], x: &Side) -> Option<Side>
+    ensures { result ≡ sgs.tparam_s store.now g.now x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::TypeOf(t) => Some(Side::OnA(*t)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::GTypeOf(a) => Some(norm(g, &Side::OnG(*a))),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// A kind, closed (`sgs.kind_s`): `DataType`, `Union`, `UnionAll`, `TypeofBottom`, `TypeEq` or `TypeEgal`.
+fn kind_s(store: &[Node], x: &Side) -> bool
+    ensures { result ≡ sgs.kind_s store.now x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::Nominal(d) => is_kind(*d),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        Side::OnG(_) => false,
+    }
+}
+
+/// `b <: Type`, where this can tell (`sgs.under_type_s`).
+fn under_type_s(store: &[Node], ds: &[Decl], g: &[GNode], y: &Side) -> Option<bool>
+    ensures { result ≡ sgs.under_type_s store.now ds.now g.now y.now }
+{
+    match y {
+        Side::OnA(c) => Some(under_type(store.len(), store, ds, *c)),
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::GTypeOf(_) => Some(true),
+                    GNode::GTuple(_) => Some(false),
+                    GNode::GVararg(_, _) => Some(false),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// `Any <: u`, `u` a variable's upper bound (`sgs.any_le`); `None` where the store has no `Any`.
+fn any_le(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, u: &Option<Side>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.any_le store.old ds.now g.old env.old u.now }
+    ensures kept { env.new ≡ env.old }
+{
+    match u {
+        Some(v) => match find(store, &Node::Any) {
+            Some(a) => {
+                if a < 4294967296 {
+                    let w = Side::OnA(a as u32);
+                    sub_s(store, ds, g, env, &w, v)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// `!sub(Any, p.ub)` gives `true`; where `Any <: p.ub` the rules go on (`sgs.not_any`).
+fn not_any(store: &mut Vec<Node>, g: &mut Vec<GNode>, r: Option<bool>) -> Option<Option<bool>>
+    ensures { (result, store.new, g.new) ≡ sgs.not_any (r, store.old, g.old) }
+{
+    match r {
+        Some(true) => None,
+        Some(false) => Some(Some(true)),
+        None => Some(None),
+    }
+}
+
+/// `sub(Any, q.ub)` gives `true`; where it is no the rules go on (`sgs.yes_any`).
+fn yes_any(store: &mut Vec<Node>, g: &mut Vec<GNode>, r: Option<bool>) -> Option<Option<bool>>
+    ensures { (result, store.new, g.new) ≡ sgs.yes_any (r, store.old, g.old) }
+{
+    match r {
+        Some(true) => Some(Some(true)),
+        Some(false) => None,
+        None => Some(None),
+    }
+}
+
+/// `sub(b, Type)` gives `true`; where it is no the rules go on (`sgs.under_rule`).
+fn under_rule(r: Option<bool>) -> Option<Option<bool>>
+    ensures { result ≡ sgs.under_rule r }
+{
+    match r {
+        Some(true) => Some(Some(true)),
+        Some(false) => None,
+        None => Some(None),
+    }
+}
+
+/// `Type{p}` on the left, covariantly (`sgs.type_a_p`): it loses to `TypeofBottom`; `Type{T}` beats a kind
+/// unless `T` takes `Any`; `Type{Union{}}` beats what is under `Type`; any other `Type{p}` beats a kind.
+fn type_a_p(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, p: &Side, y: &Side) -> Option<Option<bool>>
+    ensures { (result, store.new, g.new) ≡ sgs.type_a_p store.old ds.now g.old env.old p.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if tob_s(store, y) {
+        return Some(Some(false));
+    }
+    match var_id(g, p) {
+        Some(i) => {
+            if kind_s(store, y) {
+                let u = ub_side(g, env, i);
+                let r = any_le(store, ds, g, env, &u);
+                not_any(store, g, r)
+            } else {
+                None
+            }
+        }
+        None => {
+            if bot_s(store, p) {
+                under_rule(under_type_s(store, ds, g, y))
+            } else if kind_s(store, y) {
+                Some(Some(true))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// `Type{…}` on the left, covariantly (`sgs.type_a_rule`): its rule's answer, or `None` where the rules go on.
+fn type_a_rule(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, x: &Side, y: &Side) -> Option<Option<bool>>
+    ensures { (result, store.new, g.new) ≡ sgs.type_a_rule store.old ds.now g.old env.old x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    match tparam_s(store, g, x) {
+        Some(p) => type_a_p(store, ds, g, env, &p, y),
+        None => None,
+    }
+}
+
+/// A kind against `Type{q}` (`sgs.kind_eq_q`): the kind is more specific where `q` is a variable that
+/// takes `Any`.
+fn kind_eq_q(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, q: &Side) -> Option<Option<bool>>
+    ensures { (result, store.new, g.new) ≡ sgs.kind_eq_q store.old ds.now g.old env.old q.now }
+    ensures kept { env.new ≡ env.old }
+{
+    match var_id(g, q) {
+        Some(k) => {
+            let u = ub_side(g, env, k);
+            let r = any_le(store, ds, g, env, &u);
+            yes_any(store, g, r)
+        }
+        None => None,
+    }
+}
+
+/// A kind against `Type{T}`, covariantly (`sgs.kind_eq_rule`).
+fn kind_eq_rule(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, y: &Side) -> Option<Option<bool>>
+    ensures { (result, store.new, g.new) ≡ sgs.kind_eq_rule store.old ds.now g.old env.old y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    match tparam_s(store, g, y) {
+        Some(q) => kind_eq_q(store, ds, g, env, &q),
+        None => None,
+    }
+}
+
+/// Whether two `Type{…}`s' parameters may be equal (`sgs.tt_eq`): no where neither has a free variable and
+/// they aren't.
+fn tt_eq(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, p: &Side, q: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tt_eq store.old ds.now g.old env.old p.now q.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if free_s(g, p) | free_s(g, q) {
+        return Some(true);
+    }
+    eq_s(store, ds, g, env, p, q)
+}
+
+/// `params_score(p, q) == 1` (`sgs.tt_end`).
+fn tt_end(store: &mut Vec<Node>, g: &mut Vec<GNode>, n: Option<usize>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tt_end (n, store.old, g.old) }
+{
+    match n {
+        Some(k) => Some(k == 1),
+        None => None,
+    }
+}
+
 // ---- `ms`
 
 /// `ms(a, b)` in at most `f` steps (`sgs.ms_g`): `a` more specific than `b` under the environment, `inv`
@@ -1727,15 +1955,109 @@ fn ms_t(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &
     if union_s(store, g, x) {
         return ms_ua(h, store, ds, g, env, inv, x, y);
     }
-    if typeish(store, g, x) | typeish(store, g, y) {
+    if !inv & typeish(store, g, x) {
+        let r = type_a_rule(store, ds, g, env, x, y);
+        return ty_a(h, store, ds, g, env, inv, x, y, r);
+    }
+    ms_r(h, store, ds, g, env, inv, x, y)
+}
+
+/// After `Type{…}` on the left (`sgs.ty_a`): its rule's answer, or the rules after it.
+fn ty_a(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, r: Option<Option<bool>>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ty_a f ds.now env.old inv x.now y.now (r, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
         return None;
     }
+    match r {
+        Some(a) => a,
+        None => ms_r(f - 1, store, ds, g, env, inv, x, y),
+    }
+}
+
+/// The rules after a union and `Type{…}` on the left (`sgs.ms_r`): a union on the right, two `Type{…}`s, a
+/// kind against `Type{T}`, then datatypes, variables and binders.
+fn ms_r(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_r f store.old ds.now g.old env.old inv x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let h = f - 1;
     if union_s(store, g, y) {
         return ms_ub(h, store, ds, g, env, inv, x, y);
+    }
+    if typeish(store, g, x) & typeish(store, g, y) {
+        return ms_tt(h, store, ds, g, env, x, y);
+    }
+    if !inv & kind_s(store, x) {
+        let r = kind_eq_rule(store, ds, g, env, y);
+        return ke(h, store, ds, g, env, inv, x, y, r);
     }
     let sx = shape(store, ds, g, x);
     let sy = shape(store, ds, g, y);
     ms_dt(h, store, ds, g, env, inv, x, y, &sx, &sy)
+}
+
+/// A kind on the left (`sgs.ke`): its rule's answer, or datatypes, variables and binders.
+fn ke(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, r: Option<Option<bool>>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ke f ds.now env.old inv x.now y.now (r, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match r {
+        Some(a) => a,
+        None => {
+            let sx = shape(store, ds, g, x);
+            let sy = shape(store, ds, g, y);
+            ms_dt(f - 1, store, ds, g, env, inv, x, y, &sx, &sy)
+        }
+    }
+}
+
+/// Two `Type{…}`s (`sgs.ms_tt`): `false` where their parameters are known different, else
+/// `params_score(p, q) == 1`; `None` for `TypeEgal`.
+fn ms_tt(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_tt f store.old ds.now g.old env.old x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match tparam_s(store, g, x) {
+        Some(p) => match tparam_s(store, g, y) {
+            Some(q) => {
+                let e = tt_eq(store, ds, g, env, &p, &q);
+                tt1(f - 1, store, ds, g, env, &p, &q, e)
+            }
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// After the parameters' equality (`sgs.tt1`).
+fn tt1(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, p: &Side, q: &Side, e: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.tt1 f ds.now env.old p.now q.now (e, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match e {
+        Some(true) => {
+            let pp = PSide::PT(copy_side(p));
+            let qq = PSide::PT(copy_side(q));
+            let n = score(f - 1, store, ds, g, env, &pp, &qq);
+            tt_end(store, g, n)
+        }
+        Some(false) => Some(false),
+        None => None,
+    }
 }
 
 /// A union on the left (`sgs.ms_ua`): `b`'s binders opened; else not where `b <: a`; else an arm beats `b`,
