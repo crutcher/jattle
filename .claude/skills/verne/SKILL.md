@@ -65,8 +65,8 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
 1. Spec in `specs/`, then code and contract. `bazel run //crates/GROUP/NAME:NAME.dev` (add `-- --only
    PREFIX`) after each edit, filtered: `| sed 's/\x1b\[[0-9;]*m//g' | grep -E '^error|^    goal'`.
 2. When the output asks for imports ("add `from M use x`") or says a name is declared "further down",
-   run `tools/python/fix_dev.py //crates/GROUP/NAME:NAME` (`--only PREFIX` too): it adds the imports, moves
-   each definition above its first use, and reruns until neither is left.
+   run `bun tools/typescript/src/fix_dev.ts //crates/GROUP/NAME:NAME` (`--only PREFIX` too): it adds the
+   imports, moves each definition above its first use, and reruns until neither is left.
 3. To learn a record's fields or a loop's name, give `record { zzz = ⊤; }`: the error lists them.
 4. `bazel build //crates/GROUP/NAME` is the verdict. Grep its output for `did NOT complete`.
 5. **A file left out of the build passes silently:** a new `proofs/NAME.antt` needs its `pub mod NAME`
