@@ -133,3 +133,26 @@ export function walk(dir: string, suffix: string | string[]): string[] {
   visit(dir);
   return out.sort(comparePaths);
 }
+
+/** Python's `re.escape`, as far as a JavaScript pattern in `u` mode (which refuses needless escapes) needs. */
+export const reEscape = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+
+/** Python's `^` and `$` under `re.M`: at a `\n` only (JavaScript's `m` also takes `\r`, U+2028 and U+2029). */
+export const BOL = "(?:^|(?<=\\n))";
+export const EOL = "(?=\\n|$)";
+
+/**
+ * The variants of `pub enum NAME { … }` in a Rattle source file, in order, each with its payload's
+ * parenthesized type (`"(u32)"`) or `""` (`toolkit.py`'s `rattle_enum`, which stays for its Python
+ * importers).
+ */
+export function rattleEnum(path: string, name: string): [string, string][] {
+  const text = readFileSync(path, "utf8").replace(/\r\n?/g, "\n");
+  const m = new RegExp(`pub enum ${reEscape(name)} \\{(.*?)${BOL}\\}`, "su").exec(text);
+  if (!m) throw new Error(`no \`pub enum ${name}\` in ${path}`);
+  const variant = new RegExp(`${BOL}${SPACE}*(${WORD}+)(\\(${WORD}+\\))?,`, "gu");
+  return [...(m[1] ?? "").matchAll(variant)].map((v) => [v[1] ?? "", v[2] ?? ""]);
+}
+
+/** The names of `pub enum NAME`'s variants, in order. */
+export const rattleVariants = (path: string, name: string) => rattleEnum(path, name).map(([v]) => v);
