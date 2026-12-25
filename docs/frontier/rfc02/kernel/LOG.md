@@ -30,7 +30,7 @@ What I had read: the brief, the shared rules, the toy (`BootKernel.jl`), its loa
 
 ## Where it stands
 
-**@COUNT@** The counts on the way: 1 (11:58 UTC), 27, 34, 138, 165, 177, 193, 194 (12:40), 204 (12:47).
+15:57 UTC, commit `3d531416`: **204 of the 204 programs print what rc1 prints, none prints anything else, and none stops.** The median takes 8,116,640 steps, `many_methods` 6.4 billion. The counts on the way: 1 (11:58 UTC), 27, 34, 138, 165, 177, 193, 194 (12:40), 204 (12:47).
 
 A program's text goes in, and nothing of Julia runs beside the kernel: `Base.include` reads it with Julia's own parser and lowerer (JuliaSyntax and JuliaLowering, from the image), and the kernel steps through their lowered code as through everything else. What is still borrowed is in [LEDGER.md](LEDGER.md).
 
@@ -63,10 +63,10 @@ Nothing of the kernel is proved. What ran:
 - **The order of `methods(f)`:** 7,289 names of Base with `Vararg{Any}`, 38,818 narrower questions, and 52,095 lists of random programs that add, replace and delete methods: none differs.
 - **Regular expressions:** 20,720 random pairs of pattern and subject, none differs; 7,280 more were refused by name.
 - **`BigInt`:** 27,019 lines of output in 11 programs, the same.
-- **The examples in the documentation of Base,** as programs, each input at top level and shown as the REPL would: @DOCS@ `tests/docs/docs.py KERNEL IMAGE JULIA OUT`.
-- **Type inference as data:** @INFER@ `tests/programs/inferred.jl`.
+- **The examples in the documentation of Base,** as programs, each input at top level and shown as the REPL would: 1,008 programs with 3,263 inputs: **929 the same, 77 stopped by name, 2 differ** (a number that was never set, and a child process whose line comes first). `tests/docs/docs.py KERNEL IMAGE JULIA OUT`.
+- **Type inference as data:** 346 questions on 36 small functions that a program defines, each for the type, the exception type and the effects: none differs. Two of six runs stop at `Dict(x => 1)`, by an `fptoui` that rc1 has two answers for. `tests/programs/inferred.jl`.
 - **The signature that a method is compiled for** (inference asks for it): 13,500 random calls over 40 functions, both forms, none differs. `tests/programs/compilable.jl`.
-- **Julia's own test files:** @SUITE@
+- **Julia's own test files:** the 20 files of the list that the toy passes whole. The kernel passes 10 of them whole, 10,484 tests, and no statement that it finishes differs. The others stop at `llvmcall` (5 statements), `BigFloat` (4), memory counts (3), files (2), a regular expression on a string that isn't UTF-8, and time. `tests/suite/suite.py`.
 
 ## Decisions, with reasons
 
@@ -105,6 +105,9 @@ Nothing of the kernel is proved. What ran:
 - *The checker's cache of rc1's results went by file name*, and hid that my own script for rc1's side used up two closure numbers in `Main`. It goes by content now.
 - *Two more stubs that lied,* found by Julia's own tests and then by looking at every C function that answers with a constant. `jl_normalize_to_compilable_sig` always said `nothing`, so inference threw a `TypeError` in `round.(Union{Int,Missing}, x)`.
   `jl_is_in_pure_context` always said no, so that a generator could `eval`, switch tasks and ask for reflection, which rc1 refuses. Both are ported now.
+- *A quick count that counted another kernel.* From 15:02 to 15:37 my script for quick counts copied the kernel from a folder that didn't exist, and went on with an older one. So four "still 203 of 204" said nothing about the changes before them, and one full count was thrown away. The median, equal to the last step each time, was there to be seen.
+  The script takes the kernel's path now, stops at the first error, and writes down the checksum; the full counts of 15:22, 15:30 and later were made with the right kernels.
+- *`fieldoffset(Memory{Int}, 1)`* read the layout of the elements, the trap of the first line here once more. The program that shows it had always run out of time, and "out of time" was read as "fine".
 - *Lowered code didn't know of its own `Vararg`:* C copies two marks from the method into the code, and I had left that out. So inference took `f(x...) = x` for a function of one argument. With another number of arguments it stopped, and with just one it gave a wrong type, without a word.
   Neither the 204 programs nor two red teams met it. Julia's own test of `Base.Fix` did.
 - *A generated function whose generator throws* passed that error on. rc1 runs the plain body, if there is one, and so `ntuple(f, Val(1:2))` is a `TypeError`.
@@ -115,7 +118,7 @@ Nothing of the kernel is proved. What ran:
 
 Two fresh Opus agents, each with the claim and the files and without my reasons, were asked to break "it never prints a wrong answer". Both did.
 
-**The first** (kernel of 12:51 UTC, 173 programs): 38 printed something else without a stop. The causes, by weight: stubs that lied (`atexit`, finalizers, `exit(n)`, `readline`), `muladd` rounded once where rc1 rounds twice, the order of `methods(f)`, compiled code's NaN bits, weak checks of atomic orderings, `Sys.MACHINE`. All fixed or turned into a stop. @RED1@
+**The first** (kernel of 12:51 UTC, 173 programs): 38 printed something else without a stop. The causes, by weight: stubs that lied (`atexit`, finalizers, `exit(n)`, `readline`), `muladd` rounded once where rc1 rounds twice, the order of `methods(f)`, compiled code's NaN bits, weak checks of atomic orderings, `Sys.MACHINE`. All fixed or turned into a stop. With the kernel of 15:20 UTC all 173 ran again: **149 the same, 24 stopped by name, none wrong.**
 
 **The second** (kernel of 14:10, 159 programs, other corners): 35 differed. Eleven causes:
 
@@ -130,7 +133,7 @@ Two fresh Opus agents, each with the claim and the files and without my reasons,
 | W9, W10 | atomic orderings of fields and globals not checked | fixed, from C |
 | W11 | too few or too many arguments of a builtin; one read a register of an earlier call | fixed: one table of counts |
 
-@RED2@
+Its folder has 161 programs now. With the last kernels all ran again, the slow ones with up to 15 minutes: **121 the same, 33 stopped by name, 7 differ:** three print a number that was never set, two call `Core._svec_len(1)`, one races two threads, and one prints an alias that rc1's compiler merged (below).
 
 **What it says of the method.** The 204 programs test the common path of nearly everything and the edges of nearly nothing. The examples in Base's documentation are the better yardstick: nobody chose them for this, there are a thousand, and they take five minutes. I should have used them from noon on. Both agents found in half an hour what 204 green programs hid, and most of it was in the checks that C code makes before it does its work. So: a port of a C function starts with its checks, and a count of programs is no measure of wrong answers.
 
