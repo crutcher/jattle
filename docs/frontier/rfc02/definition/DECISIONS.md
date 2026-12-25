@@ -18,7 +18,7 @@ Each has my pick, the best case that I can make against it, and what going back 
 
 ## Where it answers otherwise than rc1, on purpose
 
-Everywhere else a different answer is a mistake of ours. What we can't say yet ends the run with a reason.
+Everywhere else a different answer is a mistake of ours, and one that I know of is left: which static parameter a method finds, if only a bound inside a bound says it (6 of 4,000 random calls). What we can't say yet ends the run with a reason.
 
 | | rc1 | Here |
 |---|---|---|
