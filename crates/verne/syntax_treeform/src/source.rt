@@ -1,0 +1,1322 @@
+//! Julia source from a tree in the `.tree` form (#755, layer 4): `source(tree)` is source that
+//! JuliaSyntax parses back to the tree, as tools/python/jtree.py's `source` writes it with no layout
+//! drawn. Each function follows the one of its name in specs/Source.antt, which says how and where it
+//! differs from jtree.py.
+
+use base::values::same_bytes;
+use treeform::{Tree, MAX_DEPTH};
+
+ghost { use Rattle.syntax_treeform.specs.Source as s };
+ghost { from native.List use drop, take };
+ghost { from std.List use reverse };
+ghost { from Rattle.treeform.specs use fits };
+
+/// What a piece is: a leaf's kind, or a node's head.
+#[derive(Clone, Copy, Drop)]
+pub enum Form {
+    LeafNumber,
+    LeafName,
+    LeafString,
+    LeafOther,
+    Toplevel,
+    ToplevelSemi,
+    Assign,
+    OpAssign,
+    ShortFunction,
+    Ternary,
+    OrElse,
+    AndAlso,
+    Comparison,
+    CallI,
+    CallPre,
+    Call,
+    Parameters,
+    TupleP,
+    TupleComma,
+    BareTuple,
+    Juxtapose,
+    Decl,
+    Curly,
+    Ref,
+    Return,
+    Local,
+    Global,
+    Break,
+    Continue,
+    Splat,
+    Amp,
+    BlockP,
+    StringNode,
+    CharNode,
+    Vect,
+    If,
+    Elseif,
+    While,
+    For,
+    Iteration,
+    In,
+    Outer,
+    Function,
+    Let,
+    Block,
+    Unknown,
+}
+
+/// How a parent takes a child's piece (`specs.Source.render`).
+#[derive(Clone, Copy, Drop)]
+pub enum How {
+    AsText,
+    AsArg,
+    AsWrap(usize, bool),
+    AsIndex,
+    AsIn,
+    AsLine,
+    AsChunk,
+}
+
+/// What a parent needs of a subtree: its form, its text if it is a leaf, its operator if it is a binary
+/// call, its precedence, the text it prints as, the part it prints as inside another form, and, for a
+/// block, its statements as a `let`'s bindings.
+#[derive(Drop)]
+pub struct Piece {
+    pub form: Form,
+    pub leaf: Option<Vec<u8>>,
+    pub op: Option<Vec<u8>>,
+    pub prec: usize,
+    pub text: Option<Vec<u8>>,
+    pub part: Option<Vec<u8>>,
+    pub items: Option<Vec<u8>>,
+}
+
+// ---- Texts that may be missing
+
+/// A text, as a vector.
+fn some(t: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ Some t.now }
+{
+    Some(t.to_vec())
+}
+
+/// A copy of a text that may be missing.
+fn copied(o: &Option<Vec<u8>>) -> Option<Vec<u8>>
+    ensures { result ≡ o.now }
+{
+    match o {
+        Some(t) => Some(t.to_vec()),
+        None => None,
+    }
+}
+
+/// Two texts one after the other, if both are there (`specs.Source.cat`).
+fn cat(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> Option<Vec<u8>>
+    ensures { result ≡ s.cat a b }
+{
+    match a {
+        None => None,
+        Some(x) => match b {
+            None => None,
+            Some(y) => {
+                let mut out = x;
+                out.extend_from_slice(&y);
+                Some(out)
+            }
+        },
+    }
+}
+
+/// A text in brackets (`specs.Source.paren`).
+fn paren(o: Option<Vec<u8>>) -> Option<Vec<u8>>
+    ensures { result ≡ s.paren o }
+{
+    cat(some(b"("), cat(o, some(b")")))
+}
+
+// ---- Bytes and texts looked at
+
+fn is_letter(c: u8) -> bool
+    ensures { result ≡ s.is_letter c }
+{
+    ((c >= b'A') & (c <= b'Z')) | ((c >= b'a') & (c <= b'z'))
+}
+
+fn is_digit(c: u8) -> bool
+    ensures { result ≡ s.is_digit c }
+{
+    (c >= b'0') & (c <= b'9')
+}
+
+fn is_word(c: u8) -> bool
+    ensures { result ≡ s.is_word c }
+{
+    is_letter(c) | is_digit(c) | (c == b'_')
+}
+
+fn starts_letter(t: &[u8]) -> bool
+    ensures { result ≡ s.starts_letter t.now }
+{
+    match t.split_first() {
+        None => false,
+        Some((c, _)) => is_letter(*c),
+    }
+}
+
+fn starts_with(b: u8, t: &[u8]) -> bool
+    ensures { result ≡ s.starts_with b t.now }
+{
+    match t.split_first() {
+        None => false,
+        Some((c, _)) => *c == b,
+    }
+}
+
+fn opens_operand(t: &[u8]) -> bool
+    ensures { result ≡ s.opens_operand t.now }
+{
+    match t.split_first() {
+        None => false,
+        Some((c, _)) => {
+            let c = *c;
+            is_letter(c) | (c == b'_') | (c == b'(') | (c == b'"') | (c == b'\'') | (c == b'[') | (c == b':')
+        }
+    }
+}
+
+fn radix_start(t: &[u8]) -> bool
+    ensures { result ≡ s.radix_start t.now }
+{
+    match t.split_first() {
+        None => true,
+        Some((c, _)) => {
+            let c = *c;
+            (c == b'x') | (c == b'X') | (c == b'o') | (c == b'b') | (c == b'O') | (c == b'B')
+        }
+    }
+}
+
+fn sign_or_digit(t: &[u8]) -> bool
+    ensures { result ≡ s.sign_or_digit t.now }
+{
+    match t.split_first() {
+        None => true,
+        Some((d, _)) => (*d == b'-') | (*d == b'+') | is_digit(*d),
+    }
+}
+
+fn exponent_start(t: &[u8]) -> bool
+    ensures { result ≡ s.exponent_start t.now }
+{
+    match t.split_first() {
+        None => false,
+        Some((c, rest)) => {
+            let c = *c;
+            ((c == b'e') | (c == b'E') | (c == b'f') | (c == b'F')) & sign_or_digit(rest)
+        }
+    }
+}
+
+/// Whether a text that starts with `(` is one bracketed whole (`specs.Source.one_bracket`). `quote` is
+/// the quote that the scan is in, or 0.
+fn one_bracket(t: &[u8]) -> bool
+    ensures { result ≡ s.one_bracket t.now }
+{
+    let mut depth: usize = 0;
+    let mut quote: u8 = 0;
+    let mut esc = false;
+    let mut i = 0;
+    while i < t.len() {
+        let c = t[i];
+        if quote == 0 {
+            if (c == b'"') | (c == b'\'') {
+                quote = c;
+                esc = false;
+            } else if c == b'(' {
+                depth += 1;
+            } else if c == b')' {
+                if depth == 1 {
+                    return i + 1 == t.len();
+                }
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+        } else if esc {
+            esc = false;
+        } else if c == b'\\' {
+            esc = true;
+        } else if c == quote {
+            quote = 0;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn opener(c: u8) -> bool
+    ensures { result ≡ s.opener c }
+{
+    (c == b'(') | (c == b'[') | (c == b'{')
+}
+
+fn closer(c: u8) -> bool
+    ensures { result ≡ s.closer c }
+{
+    (c == b')') | (c == b']') | (c == b'}')
+}
+
+/// Whether a text has ` : ` outside brackets and quotes (`specs.Source.open_colon`).
+fn open_colon(t: &[u8]) -> bool
+    ensures { result ≡ s.open_colon t.now }
+{
+    let mut prev: u8 = 0;
+    let mut depth: usize = 0;
+    let mut quote: u8 = 0;
+    let mut esc = false;
+    let mut i = 0;
+    while i < t.len() {
+        let c = t[i];
+        if quote == 0 {
+            if (c == b'"') | (c == b'\'') {
+                quote = c;
+                esc = false;
+            } else if opener(c) {
+                depth += 1;
+            } else if closer(c) {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            } else if (c == b':') & (depth == 0) & (prev == b' ') & starts_with(b' ', &t[i + 1..]) {
+                return true;
+            }
+        } else if esc {
+            esc = false;
+        } else if c == b'\\' {
+            esc = true;
+        } else if c == quote {
+            quote = 0;
+        }
+        prev = c;
+        i += 1;
+    }
+    false
+}
+
+fn starts_word(t: &[u8]) -> bool
+    ensures { result ≡ s.starts_word t.now }
+{
+    match t.split_first() {
+        None => false,
+        Some((c, _)) => is_word(*c),
+    }
+}
+
+/// Whether a text starts with the word `begin` (`specs.Source.begins_begin`).
+fn begins_begin(t: &[u8]) -> bool
+    ensures { result ≡ s.begins_begin t.now }
+{
+    let n = if t.len() < 5 { t.len() } else { 5 };
+    same_bytes(&t[..n], b"begin") & !starts_word(&t[n..])
+}
+
+/// Whether a text has the word `begin` (`specs.Source.has_begin`).
+fn has_begin(t: &[u8]) -> bool
+    ensures { result ≡ s.has_begin t.now }
+{
+    let mut prev: u8 = b' ';
+    let mut i = 0;
+    while i < t.len() {
+        if !is_word(prev) & begins_begin(&t[i..]) {
+            return true;
+        }
+        prev = t[i];
+        i += 1;
+    }
+    false
+}
+
+/// Four spaces after each line break (`specs.Source.shift`).
+fn shift(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.shift t.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < t.len() {
+        let c = t[i];
+        if c == b'\n' {
+            out.push(b'\n');
+            out.extend_from_slice(b"    ");
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A text less its first byte and its last (`specs.Source.unquote`).
+fn unquote(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.unquote t.now }
+{
+    if t.len() < 2 {
+        return Vec::new();
+    }
+    t[1..t.len() - 1].to_vec()
+}
+
+// ---- Operators
+
+fn is_comparison(op: &[u8]) -> bool
+    ensures { result ≡ s.is_comparison op.now }
+{
+    same_bytes(op, b"==") | same_bytes(op, b"!=") | same_bytes(op, "≠".as_bytes())
+        | same_bytes(op, b"===") | same_bytes(op, b"!==") | same_bytes(op, b"<")
+        | same_bytes(op, b"<=") | same_bytes(op, "≤".as_bytes()) | same_bytes(op, b">")
+        | same_bytes(op, b">=") | same_bytes(op, "≥".as_bytes()) | same_bytes(op, b"<:")
+        | same_bytes(op, b">:") | same_bytes(op, b"in") | same_bytes(op, b"isa")
+}
+
+/// A binary operator's precedence (`specs.Source.binary_prec`).
+fn binary_prec(op: &[u8]) -> Option<usize>
+    ensures { result ≡ s.binary_prec op.now }
+{
+    if same_bytes(op, b"=>") {
+        Some(20)
+    } else if same_bytes(op, b"<|") {
+        Some(22)
+    } else if same_bytes(op, b"|>") {
+        Some(24)
+    } else if same_bytes(op, b":") {
+        Some(26)
+    } else if same_bytes(op, b"+") | same_bytes(op, b"-") | same_bytes(op, b"|") | same_bytes(op, "⊻".as_bytes())
+        | same_bytes(op, b"++")
+    {
+        Some(28)
+    } else if same_bytes(op, b"*") | same_bytes(op, b"/") | same_bytes(op, "÷".as_bytes()) | same_bytes(op, b"%")
+        | same_bytes(op, b"&") | same_bytes(op, b"\\")
+    {
+        Some(30)
+    } else if same_bytes(op, b"//") {
+        Some(32)
+    } else if same_bytes(op, b"<<") | same_bytes(op, b">>") | same_bytes(op, b">>>") {
+        Some(34)
+    } else if same_bytes(op, b"^") {
+        Some(36)
+    } else if is_comparison(op) {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+fn right_assoc(op: &[u8]) -> bool
+    ensures { result ≡ s.right_assoc op.now }
+{
+    same_bytes(op, b"=>") | same_bytes(op, b"<|") | same_bytes(op, b"^")
+}
+
+fn chains_into_one(op: &[u8]) -> bool
+    ensures { result ≡ s.chains_into_one op.now }
+{
+    same_bytes(op, b"+") | same_bytes(op, b"*") | same_bytes(op, b"++") | same_bytes(op, b":")
+}
+
+fn prefix_op(op: &[u8]) -> bool
+    ensures { result ≡ s.prefix_op op.now }
+{
+    same_bytes(op, b"+") | same_bytes(op, b"-") | same_bytes(op, b"!") | same_bytes(op, b"~")
+        | same_bytes(op, "√".as_bytes()) | same_bytes(op, b"&") | same_bytes(op, b"::")
+        | same_bytes(op, b"<:") | same_bytes(op, b">:")
+}
+
+// ---- Forms
+
+/// A head's form (`specs.Source.form_of`).
+fn form_of(h: &[u8]) -> Form
+    ensures { result ≡ s.form_of h.now }
+{
+    if same_bytes(h, b"toplevel") {
+        Form::Toplevel
+    } else if same_bytes(h, b"toplevel-;") {
+        Form::ToplevelSemi
+    } else if same_bytes(h, b"=") {
+        Form::Assign
+    } else if same_bytes(h, b"op=") {
+        Form::OpAssign
+    } else if same_bytes(h, b"function-=") {
+        Form::ShortFunction
+    } else if same_bytes(h, b"?") {
+        Form::Ternary
+    } else if same_bytes(h, b"||") {
+        Form::OrElse
+    } else if same_bytes(h, b"&&") {
+        Form::AndAlso
+    } else if same_bytes(h, b"comparison") {
+        Form::Comparison
+    } else if same_bytes(h, b"call-i") {
+        Form::CallI
+    } else if same_bytes(h, b"call-pre") {
+        Form::CallPre
+    } else if same_bytes(h, b"call") {
+        Form::Call
+    } else if same_bytes(h, b"parameters") {
+        Form::Parameters
+    } else if same_bytes(h, b"tuple-p") {
+        Form::TupleP
+    } else if same_bytes(h, b"tuple-p-,") {
+        Form::TupleComma
+    } else if same_bytes(h, b"tuple") {
+        Form::BareTuple
+    } else if same_bytes(h, b"juxtapose") {
+        Form::Juxtapose
+    } else if same_bytes(h, b"::-i") {
+        Form::Decl
+    } else if same_bytes(h, b"curly") {
+        Form::Curly
+    } else if same_bytes(h, b"ref") {
+        Form::Ref
+    } else if same_bytes(h, b"return") {
+        Form::Return
+    } else if same_bytes(h, b"local") {
+        Form::Local
+    } else if same_bytes(h, b"global") {
+        Form::Global
+    } else if same_bytes(h, b"break") {
+        Form::Break
+    } else if same_bytes(h, b"continue") {
+        Form::Continue
+    } else if same_bytes(h, b"...") {
+        Form::Splat
+    } else if same_bytes(h, b"&") {
+        Form::Amp
+    } else if same_bytes(h, b"block-p") {
+        Form::BlockP
+    } else if same_bytes(h, b"string") {
+        Form::StringNode
+    } else if same_bytes(h, b"char") {
+        Form::CharNode
+    } else if same_bytes(h, b"vect") {
+        Form::Vect
+    } else if same_bytes(h, b"if") {
+        Form::If
+    } else if same_bytes(h, b"elseif") {
+        Form::Elseif
+    } else if same_bytes(h, b"while") {
+        Form::While
+    } else if same_bytes(h, b"for") {
+        Form::For
+    } else if same_bytes(h, b"iteration") {
+        Form::Iteration
+    } else if same_bytes(h, b"in") {
+        Form::In
+    } else if same_bytes(h, b"outer") {
+        Form::Outer
+    } else if same_bytes(h, b"function") {
+        Form::Function
+    } else if same_bytes(h, b"let") {
+        Form::Let
+    } else if same_bytes(h, b"block") {
+        Form::Block
+    } else {
+        Form::Unknown
+    }
+}
+
+/// A leaf's form, from its kind (`specs.Source.leaf_form`).
+fn leaf_form(kind: &Option<Vec<u8>>) -> Form
+    ensures { result ≡ s.leaf_form kind.now }
+{
+    match kind {
+        None => Form::LeafOther,
+        Some(k) => {
+            if same_bytes(k, b"Integer") | same_bytes(k, b"Float") {
+                Form::LeafNumber
+            } else if same_bytes(k, b"Identifier") {
+                Form::LeafName
+            } else if same_bytes(k, b"String") {
+                Form::LeafString
+            } else {
+                Form::LeafOther
+            }
+        }
+    }
+}
+
+fn is_leaf(f: Form) -> bool
+    ensures { result ≡ s.is_leaf f }
+{
+    match f {
+        Form::LeafNumber => true,
+        Form::LeafName => true,
+        Form::LeafString => true,
+        Form::LeafOther => true,
+        _ => false,
+    }
+}
+
+/// Each form's number (`specs.Source.form_code`).
+fn form_code(f: Form) -> usize
+    ensures { result ≡ s.form_code f }
+{
+    match f {
+        Form::LeafNumber => 0,
+        Form::LeafName => 1,
+        Form::LeafString => 2,
+        Form::LeafOther => 3,
+        Form::Toplevel => 4,
+        Form::ToplevelSemi => 5,
+        Form::Assign => 6,
+        Form::OpAssign => 7,
+        Form::ShortFunction => 8,
+        Form::Ternary => 9,
+        Form::OrElse => 10,
+        Form::AndAlso => 11,
+        Form::Comparison => 12,
+        Form::CallI => 13,
+        Form::CallPre => 14,
+        Form::Call => 15,
+        Form::Parameters => 16,
+        Form::TupleP => 17,
+        Form::TupleComma => 18,
+        Form::BareTuple => 19,
+        Form::Juxtapose => 20,
+        Form::Decl => 21,
+        Form::Curly => 22,
+        Form::Ref => 23,
+        Form::Return => 24,
+        Form::Local => 25,
+        Form::Global => 26,
+        Form::Break => 27,
+        Form::Continue => 28,
+        Form::Splat => 29,
+        Form::Amp => 30,
+        Form::BlockP => 31,
+        Form::StringNode => 32,
+        Form::CharNode => 33,
+        Form::Vect => 34,
+        Form::If => 35,
+        Form::Elseif => 36,
+        Form::While => 37,
+        Form::For => 38,
+        Form::Iteration => 39,
+        Form::In => 40,
+        Form::Outer => 41,
+        Form::Function => 42,
+        Form::Let => 43,
+        Form::Block => 44,
+        Form::Unknown => 45,
+    }
+}
+
+fn is_form(a: Form, b: Form) -> bool
+    ensures { result ≡ s.is_form a b }
+{
+    form_code(a) == form_code(b)
+}
+
+// ---- Pieces
+
+/// An operand where the context needs precedence `need` (`specs.Source.wrap`).
+fn wrap(p: &Piece, need: usize, strict: bool) -> Option<Vec<u8>>
+    ensures { result ≡ s.wrap p.now need strict }
+{
+    if (p.prec < need) | (strict & (p.prec == need)) {
+        if p.prec == 0 {
+            return None;
+        }
+        return paren(copied(&p.text));
+    }
+    copied(&p.text)
+}
+
+/// An argument of a call or a tuple (`specs.Source.arg`).
+fn arg(p: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.arg p.now }
+{
+    if is_form(p.form, Form::Assign) { copied(&p.part) } else { wrap(p, 2, false) }
+}
+
+/// An index (`specs.Source.index`).
+fn index(p: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.index p.now }
+{
+    match &p.text {
+        None => None,
+        Some(t) => if has_begin(t) { None } else { some(t) },
+    }
+}
+
+/// A statement on a line of its own, one level in (`specs.Source.line`).
+fn line(p: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.line p.now }
+{
+    match &p.text {
+        None => None,
+        Some(t) => {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"    ");
+            out.extend_from_slice(&shift(t));
+            out.push(b'\n');
+            Some(out)
+        }
+    }
+}
+
+/// A chunk of a string (`specs.Source.chunk`).
+fn chunk(p: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.chunk p.now }
+{
+    match &p.leaf {
+        None => None,
+        Some(t) => {
+            if is_form(p.form, Form::LeafString) {
+                return Some(unquote(t));
+            }
+            let mut out = Vec::new();
+            out.push(b'$');
+            out.extend_from_slice(t);
+            Some(out)
+        }
+    }
+}
+
+/// A piece as its parent takes it (`specs.Source.render`).
+fn render(how: How, p: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.render how p.now }
+{
+    match how {
+        How::AsText => copied(&p.text),
+        How::AsArg => arg(p),
+        How::AsWrap(need, strict) => wrap(p, need, strict),
+        How::AsIndex => index(p),
+        How::AsIn => if is_form(p.form, Form::In) { copied(&p.part) } else { None },
+        How::AsLine => line(p),
+        How::AsChunk => chunk(p),
+    }
+}
+
+/// Pieces with `sep` before each (`specs.Source.after_each`).
+fn after_each(how: How, sep: &[u8], ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.after_each how sep.now ps.now }
+{
+    let mut out = Vec::new();
+    for p in ps {
+        out.extend_from_slice(sep);
+        match render(how, p) {
+            Some(t) => out.extend_from_slice(&t),
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Pieces with `sep` between each two (`specs.Source.join`).
+fn join(how: How, sep: &[u8], ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.join how sep.now ps.now }
+{
+    match ps.split_first() {
+        None => Some(Vec::new()),
+        Some((p, rest)) => cat(render(how, p), after_each(how, sep, rest)),
+    }
+}
+
+// ---- Each form's text
+
+/// What an `if`, `elseif` or `while` tests (`specs.Source.condition`).
+fn condition(p: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.condition p.now }
+{
+    wrap(p, 2, false)
+}
+
+/// A block as a body (`specs.Source.body`).
+fn body(p: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.body p.now }
+{
+    if is_form(p.form, Form::Block) { copied(&p.part) } else { None }
+}
+
+/// A `?`'s part (`specs.Source.cond_part`).
+fn cond_part(p: &Piece, strict: bool) -> Option<Vec<u8>>
+    ensures { result ≡ s.cond_part p.now strict }
+{
+    match wrap(p, 3, strict) {
+        None => None,
+        Some(t) => if open_colon(&t) { paren(Some(t)) } else { Some(t) },
+    }
+}
+
+/// What follows an `if`'s or an `elseif`'s body (`specs.Source.tail`).
+fn tail(r: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.tail r.now }
+{
+    if is_form(r.form, Form::Elseif) {
+        copied(&r.part)
+    } else if is_form(r.form, Form::Block) {
+        cat(some(b"else\n"), body(r))
+    } else {
+        None
+    }
+}
+
+fn branch(word: &[u8], c: &Piece, b: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.branch word.now c.now b.now }
+{
+    cat(some(word), cat(condition(c), cat(some(b"\n"), body(b))))
+}
+
+fn if_text(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.if_text ps.now }
+{
+    if ps.len() == 2 {
+        return cat(branch(b"if ", &ps[0], &ps[1]), some(b"end"));
+    }
+    if ps.len() == 3 {
+        return cat(branch(b"if ", &ps[0], &ps[1]), cat(tail(&ps[2]), some(b"end")));
+    }
+    None
+}
+
+fn elseif_part(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.elseif_part ps.now }
+{
+    if ps.len() == 2 {
+        return branch(b"elseif ", &ps[0], &ps[1]);
+    }
+    if ps.len() == 3 {
+        return cat(branch(b"elseif ", &ps[0], &ps[1]), tail(&ps[2]));
+    }
+    None
+}
+
+fn compound(first: Option<Vec<u8>>, b: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.compound first b.now }
+{
+    cat(first, cat(some(b"\n"), cat(body(b), some(b"end"))))
+}
+
+fn while_text(c: &Piece, b: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.while_text c.now b.now }
+{
+    compound(cat(some(b"while "), condition(c)), b)
+}
+
+fn for_text(it: &Piece, b: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.for_text it.now b.now }
+{
+    if is_form(it.form, Form::Iteration) { compound(cat(some(b"for "), copied(&it.part)), b) } else { None }
+}
+
+fn function_text(sig: &Piece, b: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.function_text sig.now b.now }
+{
+    compound(cat(some(b"function "), copied(&sig.text)), b)
+}
+
+fn let_text(bs: &Piece, b: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.let_text bs.now b.now }
+{
+    if is_form(bs.form, Form::Block) { compound(cat(some(b"let "), copied(&bs.items)), b) } else { None }
+}
+
+fn in_part(v: &Piece, o: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.in_part v.now o.now }
+{
+    let name = if is_form(v.form, Form::Outer) { copied(&v.part) } else { copied(&v.text) };
+    cat(name, cat(some(b" in "), wrap(o, 24, false)))
+}
+
+fn outer_part(x: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.outer_part x.now }
+{
+    cat(some(b"outer "), copied(&x.text))
+}
+
+fn iteration_part(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.iteration_part ps.now }
+{
+    if ps.len() == 0 {
+        return None;
+    }
+    join(How::AsIn, b", ", ps)
+}
+
+fn assign_text(l: &Piece, r: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.assign_text l.now r.now }
+{
+    let right = if r.prec == 0 { copied(&r.text) } else { wrap(r, 1, false) };
+    cat(copied(&l.text), cat(some(b" = "), right))
+}
+
+fn assign_part(l: &Piece, r: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.assign_part l.now r.now }
+{
+    if is_leaf(l.form) | is_form(l.form, Form::Decl) {
+        cat(copied(&l.text), cat(some(b" = "), wrap(r, 2, false)))
+    } else {
+        paren(assign_text(l, r))
+    }
+}
+
+fn op_assign_text(l: &Piece, op: &Piece, r: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.op_assign_text l.now op.now r.now }
+{
+    cat(copied(&l.text), cat(some(b" "), cat(copied(&op.leaf), cat(some(b"= "), wrap(r, 1, false)))))
+}
+
+fn short_function_text(sig: &Piece, r: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.short_function_text sig.now r.now }
+{
+    cat(copied(&sig.text), cat(some(b" = "), wrap(r, 1, false)))
+}
+
+fn logic_text(word: &[u8], p: usize, a: &Piece, b: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.logic_text word.now p a.now b.now }
+{
+    cat(wrap(a, p, true), cat(some(word), wrap(b, p, false)))
+}
+
+fn ternary_text(c: &Piece, a: &Piece, b: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.ternary_text c.now a.now b.now }
+{
+    cat(cond_part(c, true), cat(some(b" ? "), cat(cond_part(a, true), cat(some(b" : "), cond_part(b, false)))))
+}
+
+/// ` op ` (`specs.Source.spaced`).
+fn spaced(op: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.spaced op.now }
+{
+    let mut out = Vec::new();
+    out.push(b' ');
+    out.extend_from_slice(op);
+    out.push(b' ');
+    out
+}
+
+fn same_chain(a: &Piece, op: &[u8]) -> bool
+    ensures { result ≡ s.same_chain a.now op.now }
+{
+    let same = match &a.op {
+        None => false,
+        Some(o) => same_bytes(o, op),
+    };
+    is_form(a.form, Form::CallI) & same
+}
+
+/// A binary call (`specs.Source.call_i_text`).
+fn call_i_text(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.call_i_text ps.now }
+{
+    let Some((a, r1)) = ps.split_first() else { return None; };
+    let Some((o, r2)) = r1.split_first() else { return None; };
+    let Some((b, rest)) = r2.split_first() else { return None; };
+    let op = match &o.leaf {
+        None => return None,
+        Some(op) => op,
+    };
+    let p = match binary_prec(op) {
+        None => return None,
+        Some(p) => p,
+    };
+    if chains_into_one(op) {
+        let first = if same_chain(a, op) { paren(copied(&a.text)) } else { wrap(a, p, false) };
+        return cat(first, after_each(How::AsWrap(p, true), &spaced(op), r2));
+    }
+    if rest.len() != 0 {
+        return None;
+    }
+    let right = right_assoc(op);
+    cat(wrap(a, p, right | (p == 7)), cat(Some(spaced(op)), wrap(b, p, !right | (p == 7))))
+}
+
+/// The operators and operands after a comparison's first operand (`specs.Source.compared`).
+fn compared(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.compared ps.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < ps.len() {
+        if i + 1 == ps.len() {
+            return None;
+        }
+        let op = match &ps[i].leaf {
+            None => return None,
+            Some(op) => op,
+        };
+        out.extend_from_slice(&spaced(op));
+        match wrap(&ps[i + 1], 7, true) {
+            None => return None,
+            Some(t) => out.extend_from_slice(&t),
+        }
+        i += 2;
+    }
+    Some(out)
+}
+
+fn comparison_text(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.comparison_text ps.now }
+{
+    let Some((a, rest)) = ps.split_first() else { return None; };
+    if rest.len() < 4 {
+        return None;
+    }
+    cat(wrap(a, 7, true), compared(rest))
+}
+
+/// A prefix call (`specs.Source.call_pre_text`).
+fn call_pre_text(op: &Piece, x: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.call_pre_text op.now x.now }
+{
+    if is_form(x.form, Form::TupleP) | is_form(x.form, Form::TupleComma) {
+        return None;
+    }
+    let inner = match wrap(x, 35, false) {
+        None => return None,
+        Some(t) => t,
+    };
+    let operand = if is_form(x.form, Form::LeafNumber) | !opens_operand(&inner) {
+        paren(copied(&x.text))
+    } else if starts_with(b'(', &inner) & !one_bracket(&inner) {
+        paren(Some(inner))
+    } else {
+        Some(inner)
+    };
+    cat(copied(&op.leaf), operand)
+}
+
+fn prefix_call(f: &Piece, args: &[Piece]) -> bool
+    ensures { result ≡ s.prefix_call f.now args.now }
+{
+    match &f.leaf {
+        None => false,
+        Some(name) => {
+            let one = match args.split_first() {
+                None => false,
+                Some((a, _)) => !is_form(a.form, Form::Splat),
+            };
+            same_bytes(name, b"&") | (prefix_op(name) & (args.len() == 1) & one)
+        }
+    }
+}
+
+fn call_args(f: &Piece, args: &[Piece], params: Option<Vec<u8>>) -> Option<Vec<u8>>
+    ensures { result ≡ s.call_args f.now args.now params }
+{
+    if prefix_call(f, args) {
+        return None;
+    }
+    let callee = if is_leaf(f.form) { copied(&f.text) } else { paren(copied(&f.text)) };
+    cat(callee, cat(some(b"("), cat(join(How::AsArg, b", ", args), cat(params, some(b")")))))
+}
+
+/// A call: the function and its arguments, the keyword ones last (`specs.Source.call_text`).
+fn call_text(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.call_text ps.now }
+{
+    let Some((f, rest)) = ps.split_first() else { return None; };
+    match rest.split_last() {
+        None => call_args(f, rest, some(b"")),
+        Some((p, args)) => {
+            if is_form(p.form, Form::Parameters) {
+                call_args(f, args, copied(&p.part))
+            } else {
+                call_args(f, rest, some(b""))
+            }
+        }
+    }
+}
+
+fn parameters_part(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.parameters_part ps.now }
+{
+    cat(some(b"; "), join(How::AsArg, b", ", ps))
+}
+
+fn tuple_text(comma: bool, ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.tuple_text comma ps.now }
+{
+    let end = if comma | (ps.len() == 1) { some(b",") } else { some(b"") };
+    cat(some(b"("), cat(join(How::AsArg, b", ", ps), cat(end, some(b")"))))
+}
+
+fn bare_tuple_text(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.bare_tuple_text ps.now }
+{
+    if ps.len() == 0 {
+        return None;
+    }
+    join(How::AsWrap(2, false), b", ", ps)
+}
+
+/// Juxtaposition, its two texts known (`specs.Source.juxtapose_with`).
+fn juxtapose_with(left: &[u8], b: &Piece, right: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.juxtapose_with left.now b.now right.now }
+{
+    let not_name = (is_leaf(b.form) & !is_form(b.form, Form::LeafName)) | is_form(b.form, Form::Block);
+    let joins = (same_bytes(left, b"0") & radix_start(right)) | exponent_start(right);
+    let bare = starts_with(b'(', right) | (starts_letter(right) & !not_name & !joins);
+    let mut out = left.to_vec();
+    if bare {
+        out.extend_from_slice(right);
+    } else {
+        out.push(b'(');
+        out.extend_from_slice(right);
+        out.push(b')');
+    }
+    out
+}
+
+fn juxtapose_text(a: &Piece, b: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.juxtapose_text a.now b.now }
+{
+    let Some(left) = &a.text else { return None; };
+    let Some(right) = wrap(b, 50, false) else { return None; };
+    Some(juxtapose_with(left, b, &right))
+}
+
+fn decl_text(a: &Piece, b: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.decl_text a.now b.now }
+{
+    cat(wrap(a, 45, true), cat(some(b"::"), wrap(b, 45, true)))
+}
+
+fn curly_text(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.curly_text ps.now }
+{
+    let Some((f, rest)) = ps.split_first() else { return None; };
+    cat(copied(&f.text), cat(some(b"{"), cat(join(How::AsText, b", ", rest), some(b"}"))))
+}
+
+fn ref_text(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.ref_text ps.now }
+{
+    let Some((a, rest)) = ps.split_first() else { return None; };
+    cat(wrap(a, 50, false), cat(some(b"["), cat(join(How::AsIndex, b", ", rest), some(b"]"))))
+}
+
+fn keyword_text(word: &[u8], ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.keyword_text word.now ps.now }
+{
+    if ps.len() == 0 {
+        return some(word);
+    }
+    let mut first = word.to_vec();
+    first.push(b' ');
+    cat(Some(first), join(How::AsText, b", ", ps))
+}
+
+fn bare_word(word: &[u8], ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.bare_word word.now ps.now }
+{
+    if ps.len() == 0 { some(word) } else { None }
+}
+
+fn splat_text(x: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.splat_text x.now }
+{
+    cat(wrap(x, 26, false), some(b"..."))
+}
+
+fn amp_text(x: &Piece) -> Option<Vec<u8>>
+    ensures { result ≡ s.amp_text x.now }
+{
+    let operand = if is_leaf(x.form) { copied(&x.text) } else { paren(copied(&x.text)) };
+    cat(some(b"&"), operand)
+}
+
+fn block_p_text(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.block_p_text ps.now }
+{
+    if ps.len() == 0 {
+        return None;
+    }
+    let end = if ps.len() == 1 { some(b";") } else { some(b"") };
+    cat(some(b"("), cat(join(How::AsText, b"; ", ps), cat(end, some(b")"))))
+}
+
+fn string_text(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.string_text ps.now }
+{
+    cat(some(b"\""), cat(join(How::AsChunk, b"", ps), some(b"\"")))
+}
+
+fn vect_text(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.vect_text ps.now }
+{
+    cat(some(b"["), cat(join(How::AsText, b", ", ps), some(b"]")))
+}
+
+fn block_text(ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.block_text ps.now }
+{
+    cat(some(b"begin\n"), cat(join(How::AsLine, b"", ps), some(b"end")))
+}
+
+// ---- A node's piece
+
+/// A node's text (`specs.Source.node_text`).
+fn node_text(f: Form, ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.node_text f ps.now }
+{
+    match f {
+        Form::Toplevel => cat(join(How::AsText, b"\n", ps), some(b"\n")),
+        Form::ToplevelSemi => join(How::AsText, b"; ", ps),
+        Form::Assign => if ps.len() == 2 { assign_text(&ps[0], &ps[1]) } else { None },
+        Form::OpAssign => if ps.len() == 3 { op_assign_text(&ps[0], &ps[1], &ps[2]) } else { None },
+        Form::ShortFunction => if ps.len() == 2 { short_function_text(&ps[0], &ps[1]) } else { None },
+        Form::Ternary => if ps.len() == 3 { ternary_text(&ps[0], &ps[1], &ps[2]) } else { None },
+        Form::OrElse => if ps.len() == 2 { logic_text(b" || ", 5, &ps[0], &ps[1]) } else { None },
+        Form::AndAlso => if ps.len() == 2 { logic_text(b" && ", 6, &ps[0], &ps[1]) } else { None },
+        Form::Comparison => comparison_text(ps),
+        Form::CallI => call_i_text(ps),
+        Form::CallPre => if ps.len() == 2 { call_pre_text(&ps[0], &ps[1]) } else { None },
+        Form::Call => call_text(ps),
+        Form::TupleP => tuple_text(false, ps),
+        Form::TupleComma => tuple_text(true, ps),
+        Form::BareTuple => bare_tuple_text(ps),
+        Form::Juxtapose => if ps.len() == 2 { juxtapose_text(&ps[0], &ps[1]) } else { None },
+        Form::Decl => if ps.len() == 2 { decl_text(&ps[0], &ps[1]) } else { None },
+        Form::Curly => curly_text(ps),
+        Form::Ref => ref_text(ps),
+        Form::Return => keyword_text(b"return", ps),
+        Form::Local => keyword_text(b"local", ps),
+        Form::Global => keyword_text(b"global", ps),
+        Form::Break => bare_word(b"break", ps),
+        Form::Continue => bare_word(b"continue", ps),
+        Form::Splat => if ps.len() == 1 { splat_text(&ps[0]) } else { None },
+        Form::Amp => if ps.len() == 1 { amp_text(&ps[0]) } else { None },
+        Form::BlockP => block_p_text(ps),
+        Form::StringNode => string_text(ps),
+        Form::CharNode => if ps.len() == 1 { copied(&ps[0].leaf) } else { None },
+        Form::Vect => vect_text(ps),
+        Form::If => if_text(ps),
+        Form::While => if ps.len() == 2 { while_text(&ps[0], &ps[1]) } else { None },
+        Form::For => if ps.len() == 2 { for_text(&ps[0], &ps[1]) } else { None },
+        Form::Function => if ps.len() == 2 { function_text(&ps[0], &ps[1]) } else { None },
+        Form::Let => if ps.len() == 2 { let_text(&ps[0], &ps[1]) } else { None },
+        Form::Block => block_text(ps),
+        _ => None,
+    }
+}
+
+/// A node's part (`specs.Source.node_part`).
+fn node_part(f: Form, ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.node_part f ps.now }
+{
+    match f {
+        Form::Assign => if ps.len() == 2 { assign_part(&ps[0], &ps[1]) } else { None },
+        Form::Parameters => parameters_part(ps),
+        Form::Elseif => elseif_part(ps),
+        Form::Iteration => iteration_part(ps),
+        Form::In => if ps.len() == 2 { in_part(&ps[0], &ps[1]) } else { None },
+        Form::Outer => if ps.len() == 1 { outer_part(&ps[0]) } else { None },
+        Form::Block => join(How::AsLine, b"", ps),
+        _ => None,
+    }
+}
+
+/// A block's statements as a `let`'s bindings (`specs.Source.node_items`).
+fn node_items(f: Form, ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.node_items f ps.now }
+{
+    match f {
+        Form::Block => join(How::AsText, b", ", ps),
+        _ => None,
+    }
+}
+
+/// A binary call's operator (`specs.Source.node_op`).
+fn node_op(f: Form, ps: &[Piece]) -> Option<Vec<u8>>
+    ensures { result ≡ s.node_op f ps.now }
+{
+    if !is_form(f, Form::CallI) {
+        return None;
+    }
+    let Some((_, r1)) = ps.split_first() else { return None; };
+    let Some((o, _)) = r1.split_first() else { return None; };
+    copied(&o.leaf)
+}
+
+/// How tightly a node binds (`specs.Source.node_prec`).
+fn node_prec(f: Form, ps: &[Piece]) -> usize
+    ensures { result ≡ s.node_prec f ps.now }
+{
+    match f {
+        Form::Assign => 1,
+        Form::OpAssign => 1,
+        Form::Ternary => 3,
+        Form::OrElse => 5,
+        Form::AndAlso => 6,
+        Form::Comparison => 7,
+        Form::CallI => match node_op(f, ps) {
+            None => 50,
+            Some(op) => match binary_prec(&op) {
+                None => 50,
+                Some(p) => p,
+            },
+        },
+        Form::Splat => 25,
+        Form::CallPre => 35,
+        Form::Juxtapose => 35,
+        Form::Amp => 35,
+        Form::Decl => 45,
+        Form::BareTuple => 0,
+        _ => 50,
+    }
+}
+
+/// A node's piece, from its head and its children's pieces (`specs.Source.node`).
+fn node(head: &[u8], ps: &[Piece]) -> Piece
+    ensures { result ≡ s.node head.now ps.now }
+{
+    let f = form_of(head);
+    Piece {
+        form: f,
+        leaf: None,
+        op: node_op(f, ps),
+        prec: node_prec(f, ps),
+        text: node_text(f, ps),
+        part: node_part(f, ps),
+        items: node_items(f, ps),
+    }
+}
+
+/// A leaf's piece (`specs.Source.leaf_piece`).
+fn leaf_piece(text: &[u8], kind: &Option<Vec<u8>>) -> Piece
+    ensures { result ≡ s.leaf_piece text.now kind.now }
+{
+    let f = leaf_form(kind);
+    let prec = if is_form(f, Form::LeafNumber) & starts_with(b'-', text) { 35 } else { 50 };
+    Piece { form: f, leaf: some(text), op: None, prec, text: some(text), part: None, items: None }
+}
+
+/// A tree's piece, if it nests at most `left` deep.
+fn piece(tree: &Tree, left: usize) -> Option<Piece>
+    ensures { result ≡ cond (fits left tree.now) (Some (s.piece tree.now)) None }
+{
+    match tree {
+        Tree::Leaf { text, kind } => Some(leaf_piece(text, kind)),
+        Tree::Node { head, children } => {
+            if left == 0 {
+                return None;
+            }
+            let mut ps: Vec<Piece> = Vec::new();
+            for child in children {
+                match piece(child, left - 1) {
+                    Some(p) => ps.push(p),
+                    None => return None,
+                }
+            }
+            Some(node(head, &ps))
+        }
+    }
+}
+
+/// The tree's source (`specs.Source.source`): text that JuliaSyntax parses back to the tree, or none if
+/// this printer has none for it or it nests deeper than `MAX_DEPTH`. Leaves need their kinds.
+pub fn source(tree: &Tree) -> Option<Vec<u8>>
+    ensures { result ≡ s.source tree.now }
+{
+    match piece(tree, MAX_DEPTH) {
+        Some(p) => p.text,
+        None => None,
+    }
+}

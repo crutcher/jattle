@@ -1,7 +1,9 @@
 //! syntax_treeform's tests: the projection of small programs, each written in the `.tree` form and
 //! compared with what tests/conformance/tools/tree.jl gives for them under Julia 1.14.0-rc1; head
 //! suffixes that the corpus doesn't reach; nodes that aren't one tree; and parse tests that pass and
-//! fail (`passes`). The whole parse corpus is tests/conformance/parser's.
+//! fail (`passes`); and the printer (`source`), against tools/python/jtree.py's source for the same
+//! trees and through Verne's parser back to each tree. The whole parse corpus is
+//! tests/conformance/parser's, and the printer's generated trees tools/python/jtree_check.py --rattle's.
 
 use super::{head_text, passes, project};
 use crate::number::number_text;
@@ -9,7 +11,8 @@ use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use syntax::tree::{Head, Node, HEAD_FLAG, INFIX, SECOND_FLAG, TRIVIA};
 use lexer::token::Kind;
 use syntax_matchers::tree::parse;
-use treeform::write;
+use treeform::{read, write, Tree, MAX_DEPTH};
+use crate::source::source;
 
 /// Strings, commands and characters with escapes, and Julia's tree of them (`tree.jl`, Julia 1.14.0-rc1).
 const SRC_LITERALS: &[u8] = b"'a'; '\\x41'; '\\u200b'; '\\0'\n\"a\\\"b\\$c\\\\\\\\\"; \"\\x007\"; \"\\e\\t\\u200b1\"\nr\"a\\d+\"; raw\"a\\\\\\\\\"; var\"a\\\"b\"; `a\\`b $c`\n\"\\xff\\xe2\\x88\"; \"\\U0001F600\xc3\xa9\"\n";
@@ -236,6 +239,167 @@ fn passes_parse_tests() -> u8
         // well formed, so the test fails, though the two trees are written alike. `a)` is well formed.
         expect_that_pure!(log, passes(depth, b"var\"(a)\"", b"(toplevel\n  (var\n    (a)))\n"), eq(false));
         expect_that_pure!(log, passes(depth, b"var\"a)\"", b"(toplevel\n  (var\n    a)))\n"), eq(true));
+        Ok(())
+    }).finish()
+}
+
+// ---- The printer
+
+/// The source of a tree given in the `.tree` form with kinds, `(none)` if the printer has none.
+#[partial]
+fn source_of(tree: &[u8]) -> Vec<u8> {
+    match read(tree, true) {
+        Ok((t, _)) => match source(&t) {
+            Some(s) => s,
+            None => text(b"(none)"),
+        },
+        Err(_) => text(b"(not a tree)"),
+    }
+}
+
+/// A tree less its leaves' kinds, as the projection gives trees.
+#[partial]
+fn unkinded(t: &Tree) -> Tree {
+    match t {
+        Tree::Leaf { text, kind: _ } => Tree::Leaf { text: text.to_vec(), kind: None },
+        Tree::Node { head, children } => {
+            let mut kids = Vec::new();
+            for c in children {
+                kids.push(unkinded(c));
+            }
+            Tree::Node { head: head.to_vec(), children: kids }
+        }
+    }
+}
+
+/// Whether a tree's source, parsed by Verne, projects back to the tree: as a parse test, it passes.
+#[partial]
+fn round_trips(tree: &[u8]) -> bool {
+    let Ok((t, _)) = read(tree, true) else { return false; };
+    let Some(src) = source(&t) else { return false; };
+    let Some(expected) = write(&unkinded(&t)) else { return false; };
+    src.len() < 0x1000000000000000 && passes(100, &src, &expected)
+}
+
+/// Each tree's source is jtree.py's (`source(tree)`, no layout drawn), and parses back to the tree.
+#[test]
+#[partial]
+fn prints_source_as_jtree_does() -> u8
+    always io { ⊤ }
+{
+    // Each tree in the `.tree` form, and the source jtree.py writes for it.
+    let cases: [(&[u8], &[u8]); 14] = [
+        // Precedence and associativity: brackets only where they are needed.
+        (b"(toplevel\n  (call-i\n    1::Integer\n    +::Identifier\n    (call-i\n      2::Integer\n      *::Identifier\n      3::Integer)))\n",
+         b"1 + 2 * 3\n"),
+        (b"(toplevel\n  (call-i\n    (call-i\n      a::Identifier\n      -::Identifier\n      b::Identifier)\n    -::Identifier\n    c::Identifier)\n  (call-i\n    a::Identifier\n    -::Identifier\n    (call-i\n      b::Identifier\n      -::Identifier\n      c::Identifier)))\n",
+         b"a - b - c\na - (b - c)\n"),
+        (b"(toplevel\n  (call-i\n    a::Identifier\n    ^::Identifier\n    (call-i\n      b::Identifier\n      ^::Identifier\n      c::Identifier))\n  (call-i\n    (call-i\n      a::Identifier\n      ^::Identifier\n      b::Identifier)\n    ^::Identifier\n    c::Identifier))\n",
+         b"a ^ b ^ c\n(a ^ b) ^ c\n"),
+        // A number after a prefix operator, a prefix call in one, and a negative literal as an operand.
+        (b"(toplevel\n  (call-pre\n    -::Identifier\n    1::Integer)\n  (call-pre\n    -::Identifier\n    (call-pre\n      -::Identifier\n      x::Identifier))\n  (call-i\n    -1::Integer\n    ^::Identifier\n    2::Integer))\n",
+         b"-(1)\n-(-x)\n(-1) ^ 2\n"),
+        // A chained comparison, and a range in a `?`.
+        (b"(toplevel\n  (comparison\n    a::Identifier\n    <::Identifier\n    b::Identifier\n    <=::Identifier\n    c::Identifier)\n  (?\n    c::Identifier\n    (call-i\n      1::Integer\n      :::Identifier\n      2::Integer)\n    x::Identifier))\n",
+         b"a < b <= c\nc ? (1 : 2) : x\n"),
+        // A call with a keyword, a splat and keyword parameters.
+        (b"(toplevel\n  (call\n    f::Identifier\n    x::Identifier\n    (=\n      k::Identifier\n      1::Integer)\n    (...\n      y::Identifier)\n    (parameters\n      (=\n        z::Identifier\n        2::Integer))))\n",
+         b"f(x, k = 1, y...; z = 2)\n"),
+        // Tuples in brackets, with a comma, and bare ones in an assignment.
+        (b"(toplevel\n  (tuple-p\n    a::Identifier\n    b::Identifier)\n  (tuple-p-,\n    a::Identifier)\n  (=\n    (tuple\n      a::Identifier\n      b::Identifier)\n    (tuple\n      1::Integer\n      2::Integer)))\n",
+         b"(a, b)\n(a,)\na, b = 1, 2\n"),
+        // Juxtaposition, bracketed where the name would join the number.
+        (b"(toplevel\n  (juxtapose\n    2::Integer\n    x::Identifier)\n  (juxtapose\n    0::Integer\n    x::Identifier)\n  (juxtapose\n    3::Integer\n    e::Identifier))\n",
+         b"2x\n0(x)\n3(e)\n"),
+        // `if`, `elseif` and `else`, an empty body among them.
+        (b"(toplevel\n  (if\n    c::Identifier\n    (block\n      (=\n        x::Identifier\n        1::Integer))\n    (elseif\n      d::Identifier\n      (block)\n      (block\n        y::Identifier))))\n",
+         b"if c\n    x = 1\nelseif d\nelse\n    y\nend\n"),
+        // `for` over two iterations, one `outer`, around a `while`.
+        (b"(toplevel\n  (for\n    (iteration\n      (in\n        i::Identifier\n        (call-i\n          1::Integer\n          :::Identifier\n          3::Integer))\n      (in\n        (outer\n          j::Identifier)\n        xs::Identifier))\n    (block\n      (while\n        c::Identifier\n        (block\n          (break))))))\n",
+         b"for i in 1 : 3, outer j in xs\n    while c\n        break\n    end\nend\n"),
+        // Function definitions, long and short, a parameter typed and one with a default.
+        (b"(toplevel\n  (function\n    (call\n      f::Identifier\n      (::-i\n        x::Identifier\n        Int::Identifier)\n      (=\n        y::Identifier\n        1::Integer))\n    (block\n      (return\n        x::Identifier)))\n  (function-=\n    (call\n      g::Identifier\n      x::Identifier)\n    x::Identifier))\n",
+         b"function f(x::Int, y = 1)\n    return x\nend\ng(x) = x\n"),
+        // `let` with its bindings, `local`, and `op=`.
+        (b"(toplevel\n  (let\n    (block\n      a::Identifier\n      (=\n        b::Identifier\n        1::Integer))\n    (block\n      b::Identifier))\n  (local\n    a::Identifier\n    b::Identifier)\n  (op=\n    x::Identifier\n    +::Identifier\n    1::Integer))\n",
+         b"let a, b = 1\n    b\nend\nlocal a, b\nx += 1\n"),
+        // Statements after `;`: `&&` and `||`, a block in brackets, indexing.
+        (b"(toplevel\n  (toplevel-;\n    (&&\n      a::Identifier\n      (||\n        b::Identifier\n        c::Identifier))\n    (block-p\n      a::Identifier)\n    (ref\n      x::Identifier\n      1::Integer\n      (call-i\n        a::Identifier\n        -::Identifier\n        b::Identifier))))\n",
+         b"a && (b || c); (a;); x[1, a - b]\n"),
+        // A block as a value, a compound statement in it.
+        (b"(toplevel\n  (=\n    x::Identifier\n    (block\n      a::Identifier\n      (if\n        c::Identifier\n        (block\n          b::Identifier)))))\n",
+         b"x = begin\n    a\n    if c\n        b\n    end\nend\n"),
+    ];
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+    {
+        for (tree, expected) in cases {
+            expect_that_pure!(log, source_of(tree), eq(text(expected)));
+            expect_that_pure!(log, (text(expected), round_trips(tree)), eq((text(expected), true)));
+        }
+        Ok(())
+    }).finish()
+}
+
+/// Trees the printer has no source for.
+#[test]
+#[partial]
+fn refuses_what_has_no_source() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+    {
+        let none = text(b"(none)");
+        // A head it doesn't know, and a node with the wrong number of children.
+        expect_that_pure!(log, source_of(b"(toplevel\n  (macrocall\n    @m::Identifier\n    x::Identifier))\n"), eq(none.clone()));
+        expect_that_pure!(log, source_of(b"(toplevel\n  (if\n    c::Identifier))\n"), eq(none.clone()));
+        expect_that_pure!(log, source_of(b"(toplevel\n  (break\n    x::Identifier))\n"), eq(none.clone()));
+        // An operator it doesn't know, a binary call with one operand, a comparison with one operator.
+        expect_that_pure!(log, source_of(b"(call-i\n  a::Identifier\n  ->::Identifier\n  b::Identifier)\n"), eq(none.clone()));
+        expect_that_pure!(log, source_of(b"(call-i\n  a::Identifier\n  +::Identifier)\n"), eq(none.clone()));
+        expect_that_pure!(log, source_of(b"(comparison\n  a::Identifier\n  <::Identifier\n  b::Identifier)\n"), eq(none.clone()));
+        // A part out of its place: an `in` or an `elseif` as a statement, `parameters` before an argument.
+        expect_that_pure!(log, source_of(b"(toplevel\n  (in\n    a::Identifier\n    b::Identifier))\n"), eq(none.clone()));
+        expect_that_pure!(log, source_of(b"(toplevel\n  (elseif\n    a::Identifier\n    (block)))\n"), eq(none.clone()));
+        expect_that_pure!(log, source_of(b"(call\n  f::Identifier\n  (parameters)\n  x::Identifier)\n"), eq(none.clone()));
+        // A bare tuple where it would need brackets, and a prefix call on a tuple.
+        expect_that_pure!(log, source_of(b"(call-i\n  (tuple\n    a::Identifier\n    b::Identifier)\n  +::Identifier\n  c::Identifier)\n"), eq(none.clone()));
+        expect_that_pure!(log, source_of(b"(call-pre\n  -::Identifier\n  (tuple-p\n    a::Identifier\n    b::Identifier))\n"), eq(none.clone()));
+        // A prefix operator called on one argument is a prefix call, and `begin` in an index the first one.
+        expect_that_pure!(log, source_of(b"(call\n  -::Identifier\n  x::Identifier)\n"), eq(none.clone()));
+        expect_that_pure!(log, source_of(b"(ref\n  x::Identifier\n  (block\n    a::Identifier))\n"), eq(none.clone()));
+        // With two arguments, or a splat, a prefix operator is called by name.
+        expect_that_pure!(log, source_of(b"(call\n  -::Identifier\n  (...\n    x::Identifier))\n"), eq(text(b"-(x...)")));
+        Ok(())
+    }).finish()
+}
+
+/// `depth` nodes `(tuple-p-, ...)`, one in another, around `x`.
+#[partial]
+fn nested(depth: usize) -> Tree {
+    let mut t = Tree::Leaf { text: text(b"x"), kind: Some(text(b"Identifier")) };
+    for _ in 0..depth {
+        let mut kids = Vec::new();
+        kids.push(t);
+        t = Tree::Node { head: text(b"tuple-p-,"), children: kids };
+    }
+    t
+}
+
+/// The deepest tree prints on a test thread's stack, and one more level has no source.
+#[test]
+#[partial]
+fn bounds_the_printer_depth() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+    {
+        let printed = match source(&nested(MAX_DEPTH)) {
+            Some(s) => s.len(),
+            None => 0,
+        };
+        // `(` and `,)` for each level, around `x`.
+        expect_that_pure!(log, printed, eq(3 * MAX_DEPTH + 1));
+        expect_that_pure!(log, source(&nested(MAX_DEPTH + 1)).is_none(), eq(true));
         Ok(())
     }).finish()
 }
