@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """The examples in the documentation of Julia's `Base`, as programs, on the kernel and on rc1.
 
-    docs.py KERNEL IMAGE JULIA OUT [--jobs N] [--seconds N] [--only TEXT] [--ours | --mixed] [--native FOLDER] [--names FILE]
+    docs.py KERNEL IMAGE JULIA OUT [--jobs N] [--seconds N] [--only TEXT] [--ours | --mixed] [--native FOLDER] [--names FILE] [--asks FOLDER]
 
 Every `jldoctest` block with `julia>` prompts under JULIA's share/julia/base is one program (blocks of a file with the same label are one).
 It evaluates each input at top level and prints what the REPL would show, or the error's text. Both sides run the same program, so what the
 documentation says the output is doesn't count. OUT keeps the programs and both outputs, and `table.tsv`: a line for each program.
---names: only the programs named in FILE, one a line. --native: what rc1 printed is kept there, and used again for the same program.
+--names: only the programs named in FILE, one a line. --asks: a file of counts for each program, for asks.py. --native: what rc1 printed is kept there, and used again for the same program.
 --ours: on the kernel, each input goes through Verne's own front end (`crates/verne/lower`); the loop around the inputs, which it can't
 lower, still goes through Julia's, so there the kernel's program differs from rc1's in one call. --mixed: so too, but a statement that it refuses goes to Julia's, by itself.
 """
@@ -75,10 +75,13 @@ def main():
     a.add_argument("kernel"); a.add_argument("image"); a.add_argument("julia"); a.add_argument("out")
     a.add_argument("--jobs", type=int, default=8); a.add_argument("--seconds", type=int, default=60); a.add_argument("--only", default="")
     a.add_argument("--ours", action="store_true"); a.add_argument("--mixed", action="store_true"); a.add_argument("--native", default="")
-    a.add_argument("--names", default="")
+    a.add_argument("--names", default=""); a.add_argument("--asks", default="")
     a = a.parse_args()
     base = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(a.julia))), "share/julia/base")
     os.makedirs(a.out, exist_ok=True)
+    if a.asks:
+        a.asks = os.path.realpath(a.asks)
+        os.makedirs(a.asks, exist_ok=True)
     os.makedirs(a.native or a.out, exist_ok=True)
     names = set(open(a.names).read().split()) if a.names else None
     programs = [(n, xs) for n, xs in blocks(base) if a.only in n and (names is None or n in names)]
@@ -115,7 +118,7 @@ def main():
             path = path[:-3] + ".ours.jl"
             with open(path, "w", encoding="utf-8") as f:
                 f.write(f"const INPUTS = String[\n    {quoted}]\n{OURS}")
-        got, gs, err = run([a.kernel, a.image, "run", path, "--stats"] + ["--mixed"] * a.mixed, path[:-3] + ".kernel")
+        got, gs, err = run([a.kernel, a.image, "run", path, "--stats"] + ["--mixed"] * a.mixed + (["--asks", os.path.join(a.asks, name + ".tsv")] if a.asks else []), path[:-3] + ".kernel")
         if a.mixed:
             with open(path[:-3] + ".refused", "w") as f:
                 f.writelines(l + "\n" for l in err.split("\n") if l.startswith("our front end refuses: "))
