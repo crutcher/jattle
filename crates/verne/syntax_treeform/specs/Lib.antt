@@ -1,0 +1,341 @@
+-- Verne's parse tree in the `.tree` form (#755, layer 2): `project src nodes` is the tree that
+-- JuliaSyntax's `SyntaxNode` shows of the green tree `nodes` (in postorder, as `syntax::parser::parse_all`
+-- gives them) over the source `src`, as tests/conformance/tools/tree.jl writes it. It follows
+-- JuliaSyntax's `_to_SyntaxNode` and `_show_syntax_node_sexpr` (JuliaSyntax/src/porcelain/syntax_node.jl):
+--
+-- - trivia goes, with all under it, unless it is an error (`should_include_node`);
+-- - a tombstone is no node: what is under it stands in its place, as `syntax_matchers::tree::green` reads
+--   it, and a tombstone that is a leaf goes;
+-- - `parens` around one child is that child (`keep_parens = false`);
+-- - an inner node is its head with the suffixes of its flags, as `untokenize(head)` writes them (`call-i`);
+-- - an error leaf is a node with no children, `(error)` (`untokenize(head)` in parentheses);
+-- - another leaf is its text (`leaf_text`), a name's normalized as Julia's (`normalize::symbol_of`). The
+--   values of literals aren't read yet (#69, #70): a number
+--   is its source text, and a string or character its source text in its quotes, with a line break as
+--   `\n`. JuliaSyntax shows each literal's value (`repr`), so `1_000`, `1e3`, `'\x41'` and strings with
+--   escapes other than `\n` differ, and so do raw strings. The known cases are in tests/conformance/projection/known_differences.txt.
+--
+-- `project` is none when the nodes aren't one tree: a node that claims more descendants than the
+-- trees before it hold, or what is left at the end isn't one tree.
+--
+-- Bytes: 10 is a line break, 34 `"`, 39 `'`, 45 `-`, 48 `0`, 64 `@`, 92 `\`, 110 `n`.
+pub mod Allows
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.lexer.specs.Kinds use code
+from Rattle.normalize.specs use symbol_of
+from Rattle.lexer.types use token-Kind as Kind, Char, CmdString, Identifier, KwFunction, KwModule, KwQuote, KwStruct, String, Subtype, Supertype
+from Rattle.syntax.specs.Classes use head_code, is_error, is_keyword, is_number, is_operator, kind_text
+from Rattle.syntax.types use tree-Head as Head, tree-Node as SNode, Token as HeadToken
+from Rattle.syntax.types use
+    Block, Call, Dotcall, Comparison, Curly, Juxtapose, StringLit, Cmdstring, CharLit, Macrocall, Parameters, Toplevel, Tuple, Ref, Vect, Parens, Importpath, Braces, Bracescat, Hcat, Vcat, Ncat, TypedHcat, TypedVcat, TypedNcat, Row, Nrow, Generator, Filter, Iteration, Comprehension, TypedComprehension, MacroName, Wrapper, DotEq, DotOpEq, DotAndAnd, DotOrOr, DotPrime, StrMacroName, CmdMacroName, Placeholder, Error, Tombstone, ErrorInvalidEscapeSequence, ErrorNumericOverflow, ErrorOverLongCharacter, OpEq, DotsIdentifier, Splat
+from Rattle.lexer.types use
+    ErrorInvalidOperator, ErrorStarStar, ErrorUnknownCharacter, ErrorEofMultiComment, ErrorInvalidNumericConstant, ErrorAmbiguousNumericConstant, ErrorAmbiguousNumericDotMultiply, ErrorHexFloatMustContainP, ErrorInvalidInterpolationTerminator, ErrorInvalidUTF8, ErrorIdentifierStart, ErrorInvisibleChar
+from Rattle.treeform.types use Leaf, Node, Tree, Tree-list-back, Tree-list-nil
+from text.TextBytes use bytes
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub Text : Type 0
+Text = List ℕ
+
+-- ---- Heads
+
+-- Whether two heads have one code: for a token's kind, its kind's (`head_code`).
+abbrev pub is : Head → Head → Bool
+is h g = eqb (head_code h) (head_code g)
+
+-- JuliaSyntax's `is_error` of a head's kind.
+abbrev pub error_head : Head → Bool
+error_head (HeadToken k) = is_error k
+error_head Error = true
+error_head ErrorInvalidEscapeSequence = true
+error_head ErrorNumericOverflow = true
+error_head ErrorOverLongCharacter = true
+error_head other = false
+
+-- An error kind's name, as `untokenize(kind; unique = false)` writes it.
+abbrev pub error_name : Kind → Text
+error_name ErrorInvalidOperator = bytes "ErrorInvalidOperator"
+error_name ErrorStarStar = bytes "Error**"
+error_name ErrorUnknownCharacter = bytes "ErrorUnknownCharacter"
+error_name ErrorEofMultiComment = bytes "ErrorEofMultiComment"
+error_name ErrorInvalidNumericConstant = bytes "ErrorInvalidNumericConstant"
+error_name ErrorAmbiguousNumericConstant = bytes "ErrorAmbiguousNumericConstant"
+error_name ErrorAmbiguousNumericDotMultiply = bytes "ErrorAmbiguousNumericDotMultiply"
+error_name ErrorHexFloatMustContainP = bytes "ErrorHexFloatMustContainP"
+error_name ErrorInvalidInterpolationTerminator = bytes "ErrorInvalidInterpolationTerminator"
+error_name ErrorInvalidUTF8 = bytes "ErrorInvalidUTF8"
+error_name ErrorIdentifierStart = bytes "ErrorIdentifierStart"
+error_name ErrorInvisibleChar = bytes "ErrorInvisibleChar"
+error_name other = []
+
+-- A head's name before its flags, as `untokenize(head)` writes it: a token's kind as `untokenize(kind)`
+-- (`kind_text`; an error's with `unique = false`), and the syntax kinds by name, as
+-- crates/verne/syntax/matchers/src/names.rt has them.
+abbrev pub head_name : Head → Text
+head_name (HeadToken k) = cond (is_error k) (error_name k) (kind_text k)
+head_name Block = bytes "block"
+head_name Call = bytes "call"
+head_name Dotcall = bytes "dotcall"
+head_name Comparison = bytes "comparison"
+head_name Curly = bytes "curly"
+head_name Juxtapose = bytes "juxtapose"
+head_name StringLit = bytes "string"
+head_name Cmdstring = bytes "cmdstring"
+head_name CharLit = bytes "char"
+head_name Macrocall = bytes "macrocall"
+head_name Parameters = bytes "parameters"
+head_name Toplevel = bytes "toplevel"
+head_name Tuple = bytes "tuple"
+head_name Ref = bytes "ref"
+head_name Vect = bytes "vect"
+head_name Parens = bytes "parens"
+head_name Importpath = bytes "importpath"
+head_name Braces = bytes "braces"
+head_name Bracescat = bytes "bracescat"
+head_name Hcat = bytes "hcat"
+head_name Vcat = bytes "vcat"
+head_name Ncat = bytes "ncat"
+head_name TypedHcat = bytes "typed_hcat"
+head_name TypedVcat = bytes "typed_vcat"
+head_name TypedNcat = bytes "typed_ncat"
+head_name Row = bytes "row"
+head_name Nrow = bytes "nrow"
+head_name Generator = bytes "generator"
+head_name Filter = bytes "filter"
+head_name Iteration = bytes "iteration"
+head_name Comprehension = bytes "comprehension"
+head_name TypedComprehension = bytes "typed_comprehension"
+head_name MacroName = bytes "macro_name"
+head_name Wrapper = bytes "wrapper"
+head_name DotEq = bytes ".="
+head_name DotOpEq = bytes ".op="
+head_name DotAndAnd = bytes ".&&"
+head_name DotOrOr = bytes ".||"
+head_name DotPrime = bytes ".'"
+head_name StrMacroName = bytes "StrMacroName"
+head_name CmdMacroName = bytes "CmdMacroName"
+head_name Placeholder = bytes "Placeholder"
+head_name Error = bytes "error"
+head_name Tombstone = bytes "TOMBSTONE"
+head_name ErrorInvalidEscapeSequence = bytes "ErrorInvalidEscapeSequence"
+head_name ErrorNumericOverflow = bytes "ErrorNumericOverflow"
+head_name ErrorOverLongCharacter = bytes "ErrorOverLongCharacter"
+head_name OpEq = bytes "op="
+head_name DotsIdentifier = bytes "DotsIdentifier"
+head_name Splat = bytes "..."
+
+-- ---- Flags, as `untokenize(head)` writes their suffixes
+
+-- Whether the bit of weight `w` (a power of two) is set.
+abbrev pub bit : ℕ → ℕ → Bool
+bit flags w = eqb (flags / w % 2) 1
+
+abbrev pub given : Bool → Text → Text
+given b s = cond b s []
+
+-- The call's form, from bits 3 and 4: infix, prefix or postfix.
+abbrev pub call_suffix : ℕ → Text
+call_suffix c = cond (eqb c 1) (bytes "-i") (cond (eqb c 2) (bytes "-pre") (cond (eqb c 3) (bytes "-post") []))
+
+-- A number from 1 to 999 in decimal.
+abbrev pub digits : ℕ → Text
+digits n =
+    cond (ltb n 10) ((48 + n) ∷ [])
+      (cond (ltb n 100) ((48 + n / 10) ∷ (48 + n % 10) ∷ [])
+        ((48 + n / 100) ∷ (48 + n / 10 % 10) ∷ (48 + n % 10) ∷ []))
+
+-- `nrow`, `ncat`, `typed_ncat` and `DotsIdentifier` carry a number in bits 8 to 15.
+abbrev pub numbered : Head → Bool
+numbered h = is h Nrow || is h Ncat || is h TypedNcat || is h DotsIdentifier
+
+abbrev pub number_suffix : ℕ → Text
+number_suffix n = cond (eqb n 0) [] (45 ∷ digits n)
+
+-- The heads whose bit 8 is triple quotes and bit 9 raw text.
+abbrev pub stringy : Head → Bool
+stringy h = is h StringLit || is h Cmdstring || is h (HeadToken Identifier)
+
+-- The heads whose bit 8 is parentheses.
+abbrev pub parened : Head → Bool
+parened h = is h Tuple || is h Block || is h Macrocall
+
+-- The suffix of bit 8 for the other heads that have one.
+abbrev pub head_flag : Head → Text
+head_flag h =
+    cond (is h (HeadToken KwQuote)) (bytes "-:")
+      (cond (is h Toplevel) (bytes "-;")
+        (cond (is h (HeadToken KwFunction)) (bytes "-=")
+          (cond (is h (HeadToken KwStruct)) (bytes "-mut")
+            (cond (is h (HeadToken KwModule)) (bytes "-bare") []))))
+
+-- The heads whose bit 9 is a trailing comma.
+abbrev pub comma : Head → Bool
+comma h = is h Tuple || is h Call || is h Dotcall || is h Macrocall || is h Vect || is h Curly || is h Braces
+    || is h (HeadToken Subtype) || is h (HeadToken Supertype)
+
+abbrev pub kind_suffix : Head → ℕ → Text
+kind_suffix h flags =
+    cond (stringy h) (given (bit flags 256) (bytes "-s") ++ given (bit flags 512) (bytes "-r"))
+      (cond (parened h) (given (bit flags 256) (bytes "-p")) (given (bit flags 256) (head_flag h)))
+    ++ given (comma h && bit flags 512) (bytes "-,")
+
+abbrev pub suffixes : Head → ℕ → Text
+suffixes h flags =
+    given (bit flags 1) (bytes "-t") ++ (call_suffix (flags / 8 % 4)
+      ++ cond (numbered h) (number_suffix (flags / 256 % 256)) (kind_suffix h flags))
+
+-- A head with the suffixes of its flags (`call-i`, `error-t`, `nrow-2`).
+abbrev pub head_text : Head → ℕ → Text
+head_text h flags = head_name h ++ suffixes h flags
+
+-- ---- Leaves
+
+-- A line break as `\n`.
+abbrev pub escape : Text → Text
+escape [] = []
+escape (c ∷ s) = cond (eqb c 10) (92 ∷ 110 ∷ escape s) (c ∷ escape s)
+
+-- The quote that a literal's value is shown in: a string's (and a command's) or a character's.
+abbrev pub delimiter : Kind → Option ℕ
+delimiter String = some 34
+delimiter CmdString = some 34
+delimiter Char = some 39
+delimiter other = none
+
+-- The kinds whose leaf is the name JuliaSyntax makes of its text, `Symbol(normalize_identifier(text))`
+-- (`symbol_of`: NFC, and Julia's fold, so `·` is `⋅`): a name or an operator.
+abbrev pub named : Kind → Bool
+named k = eqb (code k) (code Identifier) || is_operator k
+
+-- The kinds whose leaf is its text as it is: a keyword (`Symbol(text)`), and a number, whose value
+-- isn't read yet (#69). Another token outside an error is a value that doesn't read, `✘`.
+abbrev pub plain : Kind → Bool
+plain k = is_number k || is_keyword k
+
+-- `✘` and `□` in UTF-8.
+abbrev pub cross : Text
+cross = 226 ∷ 156 ∷ 152 ∷ []
+
+abbrev pub square : Text
+square = 226 ∷ 150 ∷ 161 ∷ []
+
+-- A literal in its quotes, or `✘` for a token that isn't one.
+abbrev pub delimited : Option ℕ → Text → Text
+delimited (some q) text = q ∷ (escape text ++ (q ∷ []))
+delimited none text = cross
+
+abbrev pub token_text : Kind → Text → Text
+token_text k text = cond (named k) (symbol_of text) (cond (plain k) text (delimited (delimiter k) text))
+
+-- A leaf's text, as `leaf_string` gives it (before its value is read: see the header). A macro name
+-- is `lower_identifier_name`'s, and a syntax kind's value is `nothing`. Each name is normalized.
+abbrev pub leaf_text : Head → Text → Text
+leaf_text (HeadToken k) text = token_text k text
+leaf_text Placeholder text = square ++ symbol_of text
+leaf_text StrMacroName text = 64 ∷ (symbol_of text ++ bytes "_str")
+leaf_text CmdMacroName text = 64 ∷ (symbol_of text ++ bytes "_cmd")
+leaf_text other text = bytes "nothing"
+
+-- Whether a node goes, with all under it: trivia that isn't an error.
+abbrev pub dropped : Head → ℕ → Bool
+dropped h flags = bit flags 1 && not (error_head h)
+
+-- A leaf as a tree: an error is a node with no children.
+abbrev pub shown : Head → ℕ → Text → Tree
+shown h flags text = cond (error_head h) (Node (head_text h flags) Tree-list-nil) (Leaf (leaf_text h text) none)
+
+-- A leaf as a tree, if it stays. A tombstone that is a leaf is no node, and has nothing under it.
+abbrev pub leaf_tree : Head → ℕ → Text → Option Tree
+leaf_tree h flags text = cond (dropped h flags || is h Tombstone) none (some (shown h flags text))
+
+-- ---- The walk over the nodes in postorder
+
+-- What has been read: where the next leaf starts, and two stacks, the latest first. An item is a
+-- subtree that has been read: how many nodes it has under its root (`descendants`), and how many trees
+-- there were before its own (its mark).
+pub record State : Type 0 where
+  pub at : ℕ
+  pub items : List (ℕ × ℕ)
+  pub trees : List Tree
+
+abbrev pub state : ℕ → List (ℕ × ℕ) → List Tree → State
+state at items trees = record { at = at; items = items; trees = trees }
+
+-- Where a leaf of `span` bytes that starts at `at` ends, within `len` bytes.
+abbrev pub advance : ℕ → ℕ → ℕ → ℕ
+advance at span len = cond (leb span (len - at)) (at + span) len
+
+abbrev pub push : Option Tree → List Tree → List Tree
+push none ts = ts
+push (some t) ts = t ∷ ts
+
+abbrev pub leaf : Text → SNode → State → State
+leaf src n s =
+    state (advance (State.at s) (SNode.span n) (length src)) ((0, length (State.trees s)) ∷ State.items s)
+      (push (leaf_tree (SNode.head n) (SNode.flags n)
+          (drop (State.at s) (take (advance (State.at s) (SNode.span n) (length src)) src)))
+        (State.trees s))
+
+-- Takes items off the stack whose nodes add up to `count`, and gives the mark of the last one taken
+-- (else `mark`), where their trees start, and what is left. An item has its root and its descendants.
+abbrev pub take_items : ℕ → ℕ → List (ℕ × ℕ) → Option (ℕ × List (ℕ × ℕ))
+take_items zero mark st = some (mark, st)
+take_items (suc c) mark [] = none
+take_items (suc c) mark (it ∷ st) = cond (leb (suc c) it.0) none (take_items (c - it.0) it.1 st)
+
+-- `take_items`' answer, as the code gives it: the mark, and the stack that is left.
+abbrev pub taken : Option ℕ → List (ℕ × ℕ) → Option (ℕ × List (ℕ × ℕ))
+taken none st = none
+taken (some m) st = some (m, st)
+
+-- Moves `k` trees off a stack onto `acc`: the latest goes first, so they end in the order of the source.
+abbrev pub move : ℕ → List Tree → List Tree → List Tree × List Tree
+move zero from acc = (acc, from)
+move (suc k) [] acc = (acc, [])
+move (suc k) (t ∷ from) acc = move k from (t ∷ acc)
+
+-- An inner node whose children's trees are the `k` latest. A tombstone's children stand in its place,
+-- even when it is marked trivia (as the parser marks one over a dotted operator's `.`), since JuliaSyntax
+-- never makes it a node. Then trivia goes with its children, and `parens` around one child is that child.
+abbrev pub close : SNode → ℕ → List Tree → List Tree
+close n k ts =
+    cond (is (SNode.head n) Tombstone) ts
+      (cond (dropped (SNode.head n) (SNode.flags n)) (move k ts []).1
+        (cond (is (SNode.head n) Parens && eqb k 1) ts
+          (Node (head_text (SNode.head n) (SNode.flags n)) (Tree-list-back (move k ts []).0) ∷ (move k ts []).1)))
+
+abbrev pub inner : SNode → ℕ → List (ℕ × ℕ) → State → State
+inner n mark rest s =
+    state (State.at s) ((SNode.descendants n, mark) ∷ rest)
+      (close n (length (State.trees s) - mark) (State.trees s))
+
+abbrev pub after : SNode → State → Option (ℕ × List (ℕ × ℕ)) → Option State
+after n s none = none
+after n s (some r) = some (inner n r.0 r.1 s)
+
+abbrev pub step : Text → SNode → State → Option State
+step src n s =
+    cond (SNode.leaf n) (some (leaf src n s))
+      (after n s (take_items (SNode.descendants n) (length (State.trees s)) (State.items s)))
+
+abbrev pub run : Text → List SNode → Option State → Option State
+run src ns none = none
+run src [] (some s) = some s
+run src (n ∷ ns) (some s) = run src ns (step src n s)
+
+abbrev pub only : List Tree → Option Tree
+only (t ∷ []) = some t
+only other = none
+
+-- The tree, if exactly one is left.
+abbrev pub result : Option State → Option Tree
+result none = none
+result (some s) = cond (eqb (length (State.items s)) 1) (only (State.trees s)) none
+
+abbrev pub project : Text → List SNode → Option Tree
+project src nodes = result (run src nodes (some (state 0 [] [])))

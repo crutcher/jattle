@@ -1,0 +1,12 @@
+# syntax_treeform: proof ledger
+
+What `syntax_treeform` claims, and how each claim stands (#369; the format is `tools/python/proof_ledger.py`'s).
+
+| Id | Claim | Status | Rests on |
+|---|---|---|---|
+| `syntax_treeform.project` | `project` is `specs.project`: the tree that JuliaSyntax's `SyntaxNode` shows of nodes in postorder over a source, or none if they aren't one tree | proved: `project` | |
+| `syntax_treeform.head_text` | `head_text` is `specs.head_text`: a head with the suffixes of its flags, as `untokenize(head)` writes them | proved: `head_text` | |
+| `syntax_treeform.error_head` | `error_head` is `specs.error_head`: whether a head's kind is an error | proved: `error_head` | |
+| `syntax_treeform.julia` | the spec is JuliaSyntax's: on the parse corpus, the projection of each parse is the `.tree` that `tree.jl` wrote, but the known differences, which are listed by cause | checked: `projects_as_julia` | `syntax_treeform.project` |
+| `syntax_treeform.programs` | small programs project as `tree.jl` gives them under Julia 1.14.0-rc1, each head suffix is written as `untokenize` writes it, and nodes that aren't one tree give none | checked: `projects_programs_as_julia_does`, `writes_each_flag` and `refuses_what_is_no_tree` | `syntax_treeform.project`, `syntax_treeform.head_text` |
+| `syntax_treeform.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a test); a caller's proof uses both | proved: `marks` | |
