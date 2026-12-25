@@ -10,9 +10,11 @@
 //!   compare.ts reads its value lines as trees, and this has no reader yet (#1929).
 //!
 //! compare.ts reads and checks the header grammar; this reads only which modes are named. The renaming
-//! modes (`worlds`, `gensyms`, `addresses`) aren't applied here yet (#1571): a program that names one
-//! fails, saying so. `paths`, `frames` and `merged` already hold in-process (Verne names the file
-//! `FILE`, writes no stack trace, and `merged` is the binary's).
+//! modes (`worlds`, `gensyms`, `addresses`, #1571) are applied to Verne's text, as compare.ts's
+//! `renameWorlds`, `renameGensyms` and `renameAddresses` apply them (Julia's expectation was renamed
+//! when it was recorded); their cases are `tests/conformance/rename_cases.txt`, which both sides' tests
+//! run. `paths`, `frames` and `merged` already hold in-process (Verne names the file `FILE`, writes no
+//! stack trace, and `merged` is the binary's).
 //!
 //! The float relation is compare.ts's `floatsAgree`: each float that `show` writes is compared by
 //! value, two Float64s agreeing when their bit patterns differ by at most `FLOAT_ULPS`, any NaN
@@ -147,9 +149,20 @@ pub fn folder_of(path: &[u8]) -> Vec<u8> {
     path[from..slash].to_vec()
 }
 
+/// A program's modes, by its path and source: its header's, else its folder's default, else `exact`.
+pub fn mode_list(path: &[u8], source: &[u8]) -> Vec<u8> {
+    match header(source) {
+        Some(h) => h,
+        None => match folder_modes(COMPARE_DEFAULTS_TXT, &folder_of(path)) {
+            Some(d) => d,
+            None => b"exact".to_vec(),
+        },
+    }
+}
+
 /// How `run_check` compares a program, by its path and source (its header's modes, else its folder's
 /// default, else `exact`): whether by the float relation (`float`), and whether it names a mode that
-/// renames (`worlds`, `gensyms`, `addresses`), which isn't applied here yet (#1571).
+/// renames (`worlds`, `gensyms`, `addresses`, #1571).
 pub fn modes_of(path: &[u8], source: &[u8]) -> (bool, bool) {
     let list = match header(source) {
         Some(h) => h,
@@ -545,15 +558,249 @@ pub fn with_profile(list: &[u8], path: &[u8], expected: &[u8]) -> Vec<u8> {
 /// Whether `ours`, the text of the program at `path` whose source is `source`, agrees with
 /// `expected`, Julia's: by its modes and its profile differences. If not, `why` says how.
 pub fn agrees_with_julia(path: &[u8], source: &[u8], expected: &[u8], ours: &[u8], why: &mut Text) -> bool {
-    let (float, renames) = modes_of(path, source);
-    if renames {
-        why.push(b"its `# compare:` modes rename (`worlds`, `gensyms` or `addresses`), which run_check doesn't apply yet (#1571)\n");
-        return false;
-    }
+    let list = mode_list(path, source);
+    let float = names_mode(&list, b"float");
+    let renamed = renamed_by(&list, ours);
     let want = with_profile(PROFILE_DIFFERENCES_TXT, path, expected);
     if float {
-        floats_agree(&want, ours, why)
+        floats_agree(&want, &renamed, why)
     } else {
-        want.as_slice() == ours
+        want.as_slice() == renamed.as_slice()
     }
+}
+
+// ---- The renaming modes (#1571), as compare.ts's `renameWorlds`, `renameGensyms`, `renameAddresses`
+
+/// `text` renamed by the renaming modes `list` names, in compare.ts's order: `worlds`, `gensyms`, then
+/// `addresses`.
+pub fn renamed_by(list: &[u8], text: &[u8]) -> Vec<u8> {
+    let mut out = text.to_vec();
+    if names_mode(list, b"worlds") {
+        out = rename_worlds(&out);
+    }
+    if names_mode(list, b"gensyms") {
+        out = rename_gensyms(&out);
+    }
+    if names_mode(list, b"addresses") {
+        out = rename_addresses(&out);
+    }
+    out
+}
+
+/// Where `n` is among `seen`, or `seen`'s length if it isn't.
+fn index_in(seen: &[Vec<u8>], n: &[u8]) -> usize {
+    let mut k = 0;
+    while k < seen.len() {
+        if seen[k].as_slice() == n {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// `n`'s order of first appearance among `seen`, from 1; `n` added to `seen` if it is new.
+fn order_of(seen: &mut Vec<Vec<u8>>, n: &[u8]) -> usize {
+    let k = index_in(seen, n);
+    if k == seen.len() {
+        seen.push(n.to_vec());
+    }
+    k.saturating_add(1)
+}
+
+/// `n`'s order among `seen`, in decimal.
+fn order_text(seen: &mut Vec<Vec<u8>>, n: &[u8]) -> Vec<u8> {
+    let k = order_of(seen, n);
+    Nat::from_u64(k as u64).to_text(10)
+}
+
+/// Where the numbers of the `, A:B)` of a `@world(NAME, A:B)` end if it starts at `j` in `text` (`A`
+/// and `B` runs of digits): `A`'s end (it starts at `j + 2`) and `B`'s (it starts after `A`'s `:`, and a
+/// `)` follows it); `None` if none starts at `j`.
+fn world_tail(text: &[u8], j: usize) -> Option<(usize, usize)>
+    requires { j ≤ length text.now }
+    ensures { (r : ℕ × ℕ) → result ≡ Some r → (j + 2 < r.0) × (r.0 + 1 < r.1) × (r.1 < length text.now) }
+{
+    if !has_at(text, j, b", ") {
+        return None;
+    }
+    let a = j + 2;
+    let a_end = digits_end(text, a);
+    if a_end == a || !has_at(text, a_end, b":") {
+        return None;
+    }
+    let b = a_end + 1;
+    let b_end = digits_end(text, b);
+    if b_end == b || !has_at(text, b_end, b")") {
+        return None;
+    }
+    Some((a_end, b_end))
+}
+
+/// Where the `, A:B)` of the `@world(NAME, A:B)` at `i` in `text` starts: NAME is the shortest that a
+/// `, A:B)` follows on its line, as the regex `@world\((.*?), (\d+):(\d+)\)` reads it. `None` if no
+/// such world starts at `i`.
+fn world_at(text: &[u8], i: usize) -> Option<usize>
+    requires { i ≤ length text.now }
+    ensures { (j : ℕ) → result ≡ Some j → (i + 7 ≤ j) × (j ≤ length text.now) }
+{
+    if !has_at(text, i, b"@world(") {
+        return None;
+    }
+    let mut j = i + 7;
+    while j < text.len() && text[j] != 10 {
+        if world_tail(text, j).is_some() {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// `worlds` (#956): in each `@world(NAME, A:B)`, its numbers renamed by their order of first
+/// appearance.
+pub fn rename_worlds(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        if let Some(j) = world_at(text, i) {
+            if let Some((a_end, b_end)) = world_tail(text, j) {
+                let a = j + 2;
+                let b = a_end + 1;
+                let end = b_end + 1;
+                out.extend_from_slice(&text[i..a]);
+                let na = order_text(&mut seen, &text[a..a_end]);
+                out.extend_from_slice(&na);
+                out.extend_from_slice(&text[a_end..b]);
+                let nb = order_text(&mut seen, &text[b..b_end]);
+                out.extend_from_slice(&nb);
+                out.extend_from_slice(&text[b_end..end]);
+                i = end;
+                continue;
+            }
+        }
+        out.push(text[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Whether `b` may be in a gensym's name, as compare.ts reads one: a letter, a digit, `_`, `!`, or a
+/// byte of a character past ASCII.
+fn is_gensym_char(b: u8) -> bool {
+    is_word(b) | (b == 33) | (b >= 128)
+}
+
+/// Where the gensym at `i` in `text` ends, and where its number starts: `##N` or `##NAME#N`, with no
+/// name's character before it (a closure's `#h##0` isn't one); `None` if none starts at `i`.
+fn gensym_at(text: &[u8], i: usize) -> Option<(usize, usize)>
+    requires { i ≤ length text.now }
+    ensures { (r : ℕ × ℕ) → result ≡ Some r → (i < r.1) × (r.1 < r.0) × (r.0 ≤ length text.now) }
+{
+    if i > 0 && is_gensym_char(text[i - 1]) {
+        return None;
+    }
+    if !has_at(text, i, b"##") {
+        return None;
+    }
+    let j = i + 2;
+    let mut k = j;
+    while k < text.len() && is_gensym_char(text[k]) {
+        k += 1;
+    }
+    if k < text.len() && text[k] == 35 {
+        let d = digits_end(text, k + 1);
+        if d > k + 1 {
+            return Some((d, k + 1));
+        }
+    }
+    let d = digits_end(text, j);
+    if d > j {
+        return Some((d, j));
+    }
+    None
+}
+
+/// `gensyms`: in each gensym, `##123` or `##x#123`, its number renamed by its order of first
+/// appearance.
+pub fn rename_gensyms(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        if let Some((end, n)) = gensym_at(text, i) {
+            out.extend_from_slice(&text[i..n]);
+            let k = order_text(&mut seen, &text[n..end]);
+            out.extend_from_slice(&k);
+            i = end;
+            continue;
+        }
+        out.push(text[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Whether `b` is a lower-case hex digit.
+fn is_hex(b: u8) -> bool {
+    is_digit(b) | ((b >= 97) & (b <= 102))
+}
+
+/// Whether a 16-digit hex number, `0x` and 16 lower-case hex digits, starts at `i` in `text`, with no
+/// letter, digit or `_` before or after it.
+fn address_at(text: &[u8], i: usize) -> bool
+    requires { i ≤ length text.now }
+    ensures { result ≡ true → i + 18 ≤ length text.now }
+{
+    if i > 0 && is_word(text[i - 1]) {
+        return false;
+    }
+    if !has_at(text, i, b"0x") {
+        return false;
+    }
+    if text.len() - i < 18 {
+        return false;
+    }
+    let mut k = i + 2;
+    while k < i + 18 {
+        if !is_hex(text[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    !(i + 18 < text.len() && is_word(text[i + 18]))
+}
+
+/// `addresses`: each 16-digit hex number renamed by its order of first appearance, written `0x` and the
+/// order in 16 hex digits.
+pub fn rename_addresses(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        if address_at(text, i) {
+            let k = order_of(&mut seen, &text[i..i + 18]);
+            let hex = Nat::from_u64(k as u64).to_text(16);
+            out.extend_from_slice(b"0x");
+            let mut pad = hex.len();
+            while pad < 16 {
+                out.push(48);
+                pad += 1;
+            }
+            out.extend_from_slice(&hex);
+            i += 18;
+            continue;
+        }
+        out.push(text[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The cases of `list`, in `tests/conformance/rename_cases.txt`'s format (`MODE | TEXT | RENAMED`, `\n`
+/// for a newline, `#` comments): each one's mode, text, and the text renamed. A line without its two
+/// separators is a case with the mode `?`, so that a test of the cases fails on it.
+pub fn rename_cases(list: &[u8]) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    compare_cases(list)
 }

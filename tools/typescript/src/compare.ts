@@ -31,9 +31,10 @@
  * sides alike. This is the one copy for the tools: `tests/conformance/regenerate.sh`,
  * `tools/shell/compare_julia.sh` and `tools/python/binary_check.py` all use it through the command line
  * above. The in-process check, `tests/conformance/run_check` (Rattle, `src/compare.rt`), reads the same
- * two files (embedded) and implements the same header reading, float relation and profile differences;
- * a change to either is made to both. The float relation's cases are one file,
- * `tests/conformance/compare_cases.txt`, which each one's tests run row by row (#1771).
+ * two files (embedded) and implements the same header reading, float relation, renaming modes and
+ * profile differences; a change to either is made to both. The float relation's cases are one file,
+ * `tests/conformance/compare_cases.txt`, and the renaming modes' another, `rename_cases.txt` (#1571):
+ * each one's tests run them row by row (#1771).
  *
  * The header is a comment among the program's first lines, before its first line of code:
  *
