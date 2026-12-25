@@ -3,8 +3,8 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { definedName, duplicateImports, duplicateTsImports, git, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Stack } from "../lib/merge_queue.ts";
+import { dirname, join } from "node:path";
+import { definedName, deletedButImported, duplicateImports, duplicateTsImports, git, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Stack } from "../lib/merge_queue.ts";
 
 const run = spawnRunner;
 
@@ -72,6 +72,7 @@ function fixture(): { origin: string; work: string; commit: (file: string, text:
   git(run, dir, "clone", "-q", origin, work);
   for (const [k, v] of [["user.name", "t"], ["user.email", "t@t"], ["merge.conflictstyle", "diff3"], ["commit.gpgsign", "false"]]) git(run, work, "config", k!, v!);
   const commit = (file: string, text: string, msg: string) => {
+    mkdirSync(dirname(join(work, file)), { recursive: true });
     writeFileSync(join(work, file), text);
     git(run, work, "add", file);
     git(run, work, "commit", "-q", "-m", msg);
@@ -268,4 +269,23 @@ test("landing goes on past a rebase whose commits replay to the tested tree, and
   const going = env([rebased]);
   expect(land(going, tested, [[1, [tested]]])).toBe(true);
   expect(lines.join("\n")).toContain("replayed give the tested tree");
+});
+
+test("a module one layer deletes and another still imports (B36's crate_size)", () => {
+  const { work, commit } = fixture();
+  commit("tools/python/crate_size.py", "def crates():\n    return []\n", "define");
+  commit("tools/typescript/lib/sizes.ts", "export const n = 1;\n", "define ts");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  commit("tools/python/mutants.py", "from crate_size import crates\n", "a layer imports it");
+  commit("tools/typescript/src/use.ts", 'import { n } from "../lib/sizes.ts";\n', "and in ts");
+  git(run, work, "rm", "-q", "tools/python/crate_size.py", "tools/typescript/lib/sizes.ts");
+  git(run, work, "commit", "-qm", "a layer retires them");
+  expect(deletedButImported(run, work, "origin/main").map(f => f.detail)).toEqual([
+    "tools/python/crate_size.py: tools/python/mutants.py:1:from crate_size import crates",
+    'tools/typescript/lib/sizes.ts: tools/typescript/src/use.ts:1:import { n } from "../lib/sizes.ts";',
+  ]);
+  commit("tools/python/mutants.py", "from crate_dirs import crates\n", "fixed");
+  commit("tools/typescript/src/use.ts", "export const m = 2;\n", "fixed ts");
+  expect(deletedButImported(run, work, "origin/main")).toEqual([]);
 });

@@ -152,8 +152,9 @@ with `tools/shell/ship.sh` instead; a batch is for others' handed-off layers, or
    each PR's own commits; `merge_queue.ts pick SHA...` picks them in order. A conflict it can't
    resolve line by line stops it, for a faithful hand repair that keeps both sides' intent.
 2. **Precheck**, minutes: `merge_queue.ts precheck` catches the clashes no single layer has, such as
-   two layers importing one name, a generated file one layer's change made stale, or an unsupported
-   program that another layer's change made run.
+   two layers importing one name, a name or module one layer removed that another still uses, a
+   generated file one layer's change made stale, or an unsupported program that another layer's
+   change made run.
 3. **Presubmit**, the full one, on the batch head: `merge_queue.ts presubmit start HEAD NAME`, then
    `presubmit wait NAME`. On a failure, the fix goes into the PR that caused it, as a commit of its
    own, or that PR leaves the batch with a comment saying why.
