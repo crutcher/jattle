@@ -141,7 +141,7 @@ function main(argv: string[]): number {
       }
       writeFileSync(join(STATE, `${b}.sha`), sha + "\n");
       const log = join(STATE, `${b}.log`);
-      const child = spawn("bash", ["-c", `tools/shell/presubmit_snapshot.sh ${sha} > '${log}' 2>&1; echo "PRESUBMIT-EXIT $?" >> '${log}'`],
+      const child = spawn("bash", ["-c", `tools/shell/presubmit_snapshot.sh ${sha} > '${log}' 2>&1; s=$?; printf '\\nPRESUBMIT-EXIT %s\\n' $s >> '${log}'`],
         { cwd: ROOT, env: withJulia(), detached: true, stdio: "ignore" });
       child.unref();
       out(`started ${b} on ${sha} (log ${log})`);
@@ -151,7 +151,9 @@ function main(argv: string[]): number {
       const log = join(STATE, `${a}.log`), sha = readFileSync(join(STATE, `${a}.sha`), "utf8").trim();
       for (;;) {
         const text = existsSync(log) ? readFileSync(log, "utf8") : "";
-        const last = text.trimEnd().split("\n").pop() ?? "";
+        // Bazel's last colour code has no newline after it, so a failed run's line reads
+        // `\x1b[0mPRESUBMIT-EXIT 1`: strip colour codes, or a failure is never seen and wait never ends (B50).
+        const last = (text.trimEnd().split("\n").pop() ?? "").replace(/\x1b\[[0-9;]*m/g, "");
         if (last.startsWith("PRESUBMIT-EXIT ")) {
           if (last === "PRESUBMIT-EXIT 0" && text.includes(`Presubmit passed for ${sha}`)) { out(`PASS ${sha}`); return 0; }
           out(`FAIL ${a} (${sha})`);
