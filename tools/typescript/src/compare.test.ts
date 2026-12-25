@@ -3,8 +3,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  agree,
+  applyProfileDifferences,
   BadModes,
+  FLOAT_ULPS,
+  floatsAgree,
+  floatTokens,
   main,
+  profileDifferences,
   cutAtError,
   cutFrames,
   folderDefaults,
@@ -151,6 +157,79 @@ describe("each mode on Julia's recorded output", () => {
   });
 });
 
+describe("the float relation (`float`, #1634)", () => {
+  test("a near miss agrees: 0.1 + 0.2 printed, against 0.3, one float apart", () => {
+    expect(floatsAgree("x = 0.30000000000000004\n", "x = 0.3\n")).toBeNull();
+    // Four floats apart, the tolerance, and five, past it: 1.0's neighbours above are 1 + k·2^-52.
+    expect(floatsAgree("1.0", "1.0000000000000009")).toBeNull();
+    expect(floatsAgree("1.0", "1.000000000000001")).toMatch(/5 floats apart \(at most 4\)/);
+    expect(FLOAT_ULPS).toBe(4n);
+  });
+  test("a real difference fails, and says where", () => {
+    expect(floatsAgree("(1, 2.5)\n", "(1, 2.6)\n")).toMatch(/^2\.5 against 2\.6: \d+ floats apart/);
+    expect(floatsAgree("1.0e-5", "1.0e-6")).toMatch(/floats apart/);
+  });
+  test("any NaN agrees with any NaN of its type, and NaN against a number fails", () => {
+    expect(floatsAgree("NaN NaN32", "NaN NaN32")).toBeNull();
+    expect(floatsAgree("NaN", "0.0")).toMatch(/NaN against a number/);
+    expect(floatsAgree("1.5", "NaN")).toMatch(/NaN against a number/);
+    expect(floatsAgree("NaN", "NaN32")).toMatch(/Float64 against a Float32/);
+  });
+  test("Inf agrees only with Inf, though floatmax is one float below it", () => {
+    expect(floatsAgree("Inf", "Inf")).toBeNull();
+    expect(floatsAgree("Inf", "1.7976931348623157e308")).toMatch(/Inf against a finite/);
+  });
+  test("everything but the floats stays byte for byte: signs, integers, text, the count of floats", () => {
+    expect(floatsAgree("-0.0", "0.0")).toMatch(/text differs at byte 0/);
+    expect(floatsAgree("5.0e-324", "-5.0e-324")).toMatch(/text differs/);
+    expect(floatsAgree("3", "4")).toMatch(/text differs/);
+    expect(floatsAgree("M(2, 2.5)", "N(2, 2.5)")).toMatch(/text differs/);
+    expect(floatsAgree("2.5\n", "2.5\n2.5\n")).toMatch(/text differs/);
+    // Zero and the smallest subnormal are one float apart, and of one sign.
+    expect(floatsAgree("0.0", "5.0e-324")).toBeNull();
+  });
+  test("Float32 is compared as Float32, in its own floats", () => {
+    // 1.0f0's next Float32 above is 1.0000001f0.
+    expect(floatsAgree("1.0f0", "1.0000001f0")).toBeNull();
+    expect(floatsAgree("1.0f0", "1.0000006f0")).toMatch(/5 floats apart/);
+    expect(floatsAgree("1.0f0", "1.0")).toMatch(/Float32 against a Float64/);
+  });
+  test("reads only what `show` writes as a float: not names, integers or versions", () => {
+    const spans = (t: string) => floatTokens(t).map((k) => t.slice(k.start, k.end));
+    expect(spans("x1.5 a_2.5 Info NaNs 1.14.0 7 2.5. Float16(1.5) -3.0e-7 Inf16")).toEqual(["2.5", "1.5", "3.0e-7", "Inf16"]);
+  });
+  test("`agree`: byte for byte for an exact program, and the relation for a float one", () => {
+    expect(agree("2.5\n", "2.5000000000000004\n", ["paths", "merged"], "p.jl", [])).toMatch(/differs at byte 3/);
+    expect(agree("2.5\n", "2.5000000000000004\n", ["paths", "merged", "float"], "p.jl", [])).toBeNull();
+    expect(agree("2.5\n", "2.5\n", ["exact"], "p.jl", [])).toBeNull();
+  });
+});
+
+describe("the known profile differences", () => {
+  const entries = profileDifferences();
+  test("each entry reads, with a reason, and names a program that exists or `-`", () => {
+    expect(entries.length).toBeGreaterThan(0);
+    for (const e of entries) {
+      expect(e.why.length).toBeGreaterThan(10);
+      if (e.program !== "-") expect(Bun.file(join(ROOT, e.program)).size).toBeGreaterThan(0);
+    }
+    expect(entries.some((e) => e.julia === "0" && e.verne === "-9223372036854775808" && /fptosi/.test(e.why))).toBe(true);
+  });
+  test("an entry turns Julia's whole line into Verne's, for its program alone", () => {
+    const fptosi = [{ program: "run/p.jl", julia: "0", verne: "-9223372036854775808", why: "fptosi" }];
+    expect(applyProfileDifferences("ok\n0\n10\n", "run/p.jl", fptosi)).toBe("ok\n-9223372036854775808\n10\n");
+    expect(applyProfileDifferences("ok\n0\n", "run/q.jl", fptosi)).toBe("ok\n0\n");
+    expect(agree("0\n", "-9223372036854775808\n", ["exact"], "run/p.jl", fptosi)).toBeNull();
+    expect(agree("0\n", "-9223372036854775808\n", ["exact"], "run/q.jl", fptosi)).not.toBeNull();
+    // Not absorbed by the float relation either: the cancellation entry is far past the tolerance.
+    expect(floatsAgree("0.0", "5.551115123125783e-17")).toMatch(/floats apart/);
+  });
+  test("a malformed entry is refused", () => {
+    expect(() => profileDifferences("- | 0 | 1\n")).toThrow(/PROGRAM \| JULIA/);
+    expect(() => profileDifferences("- | 0 | 0 | same\n")).toThrow(/Julia's line is Verne's/);
+  });
+});
+
 describe("the command line", () => {
   const run = (args: string[], input = "") => {
     const out: string[] = [];
@@ -179,6 +258,22 @@ describe("the command line", () => {
     expect(run(["normalize", "--merged", report], "").code).toBe(2);
     const merged = join(ROOT, "tests/conformance/run/streams_order.jl");
     expect(run(["normalize", "--merged", "--as", "/p.jl", merged], "1\nERROR: x\n").out).toBe("1\n");
+  });
+  test("`agree` exits 0 on a near miss of a float program, 1 on a difference", () => {
+    const dir = mkdtempSync(join(tmpdir(), "compare-"));
+    try {
+      writeFileSync(join(dir, "p.jl"), "# compare: float\nprintln(0.1 + 0.2)\n");
+      writeFileSync(join(dir, "julia"), "0.30000000000000004\n");
+      writeFileSync(join(dir, "near"), "0.3\n");
+      writeFileSync(join(dir, "far"), "0.31\n");
+      const files = (side: string) => ["agree", join(dir, "p.jl"), join(dir, "julia"), join(dir, side)];
+      expect(run(files("near")).code).toBe(0);
+      const far = run(files("far"));
+      expect(far.code).toBe(1);
+      expect(far.err).toMatch(/0\.30000000000000004 against 0\.31: \d+ floats apart/);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
   });
   test("a bad mode or call is refused with 2", () => {
     expect(run(["normalize", "--fallback", "nope", report]).code).toBe(2);

@@ -15,7 +15,9 @@ checks that the binary, through the OS, writes what Julia does:
 Each program is compared by its `# compare:` modes, or its folder's (`tools/typescript/src/compare.ts`,
 #1535), as `tests/conformance/regenerate.sh` wrote the expectation: the binary's output is normalised by
 the same library, except for `paths`, which this checks more strictly by putting the path into the
-expectation (`named`). A `merged` program with a `.merged` file is also run with both streams in one
+expectation (`named`). Output that differs from the expectation byte for byte is then held to it by the
+library's `agree` (#1634): by the float relation for a `float` program, and with the program's entries
+in `tests/conformance/profile_differences.txt` applied. A `merged` program with a `.merged` file is also run with both streams in one
 pipe, which must give that file up to its first `ERROR: `: the streams' writes are in Julia's
 order (#957).
 Programs in `run/known_differences.txt` and `reports/known_differences.txt` are skipped, as the
@@ -87,6 +89,29 @@ def normal(source, output, work, merged=False):
     return done.stdout
 
 
+def same(source, got, want, work):
+    """Whether output `got` agrees with the expectation `want`: byte for byte, or else by the library's
+    `agree`, which applies the program's profile differences and, for a `float` program, the float
+    relation (#1634)."""
+    if got == want:
+        return True
+    (work / "want").write_bytes(want)
+    (work / "got").write_bytes(got)
+    done = subprocess.run([*COMPARE, "agree", str(source), str(work / "want"), str(work / "got")], capture_output=True)
+    if done.returncode not in (0, 1):
+        sys.exit(done.stderr.decode().strip())
+    return done.returncode == 0
+
+
+def starts_like(source, got, want, work):
+    """Whether output `got` starts with the lines `want` (each ending in a newline), as `same` says."""
+    if got.startswith(want):
+        return True
+    n = want.count(b"\n")
+    head = b"".join(line + b"\n" for line in got.split(b"\n")[:n]) if got.count(b"\n") >= n else got
+    return same(source, head, want, work)
+
+
 # The lines that name the file with the home directory as `~` (Julia's `contractuser`, #487).
 SHOWN = (b"   @ ", "└ @ ".encode())
 
@@ -116,7 +141,7 @@ def check_merged(source, work, flags=(), tag=""):
     merged = source.with_suffix(".merged")
     if "merged" not in MODES[str(source)] or not merged.exists():
         return 0, []
-    if run_merged(source, work, flags) != named(merged.read_bytes(), work):
+    if not same(source, run_merged(source, work, flags), named(merged.read_bytes(), work), work):
         return 1, [f"{source.relative_to(ROOT)}{tag}: stdout and stderr in one pipe differ in order"]
     return 1, []
 
@@ -139,7 +164,7 @@ def check_pass(work, flags, tag, bad):
             out, err, code = run(source, work, given, str(work) if at_home else "", flags)
             err = normal(source, err, work)
             checked += 1
-            if err != named(source.with_suffix(".err").read_bytes(), work, at_home) or code != 1:
+            if not same(source, err, named(source.with_suffix(".err").read_bytes(), work, at_home), work) or code != 1:
                 how = f"as {given}" + (", at home" if at_home else "")
                 bad.append(f"{source.relative_to(ROOT)} ({how}){tag}: stderr or status differs (status {code})")
     known_reports = known_differences(REPORTS)
@@ -150,7 +175,7 @@ def check_pass(work, flags, tag, bad):
         out, err, code = run(source, work, flags=flags)
         err = normal(source, err, work)
         checked += 1
-        if err != named(source.with_suffix(".err").read_bytes(), work) or code != 1:
+        if not same(source, err, named(source.with_suffix(".err").read_bytes(), work), work) or code != 1:
             bad.append(f"{rel}{tag}: stderr or status differs (status {code})")
         runs, wrong = check_merged(source, work, flags, tag)
         checked += runs
@@ -169,9 +194,9 @@ def check_pass(work, flags, tag, bad):
             if status != b"ok":
                 want_err_start += b"ERROR: LoadError: " + status + b"\n"
             problems = []
-            if out != named(output, work, at_home):
+            if not same(source, out, named(output, work, at_home), work):
                 problems.append("stdout")
-            if not err.startswith(want_err_start) or (status == b"ok" and err != want_err_start):
+            if not starts_like(source, err, want_err_start, work) or (status == b"ok" and not same(source, err, want_err_start, work)):
                 problems.append("stderr")
             if (code == 0) != (status == b"ok"):
                 problems.append(f"status {code}")

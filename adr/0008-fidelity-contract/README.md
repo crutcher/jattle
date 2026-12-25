@@ -28,6 +28,13 @@ build's choice at each `muladd` site, matched rc1's bits on 10^6 inputs each.
 2. **Every observable has a class:** Exact, Profile (exact given the profile), Relation (equal up to a
    named normalisation), Any (Julia may print many things; nothing is compared), or Refused (SPEC's
    "not supported"). Each conformance program says how it is compared, in a `# compare:` header.
+   **Float and exact tests** (the maintainer, on #923, 2026-12-24, #1634): each conformance program is
+   in one of two classes. An *exact* program (integers, logic, text), the default, is compared byte
+   for byte. A *float* program, one that prints a float arithmetic produced (`# compare: … float`),
+   has each float it prints compared by value within a tolerance of 4 floats of its type (ULPs), any
+   NaN equal to any NaN, and all other text byte for byte. What no tolerance absorbs, such as `fptosi(1e300)` giving 0 under Julia's
+   interpreter against typemin compiled, is listed as a known profile difference, with its reason.
+   The crates' difftests against compiled Julia stay bit-exact.
 3. **Several profiles can be named.** An expectation belongs to the reference unless it is written for
    another profile, such as a patched 1.14 build or ARM later. Some tests compare a result's structure
    rather than its printed bytes.
@@ -50,4 +57,11 @@ The contract, with its tables and rules, is
   class their output is in where it isn't Exact.
 - A difference Verne makes on purpose is still ADR 0001's: this decision fixes what "the same" means,
   not when Verne may differ.
+- The float tolerance gate is a relation of the harness: `tests/conformance/profile_differences.txt`
+  lists what it doesn't absorb, and a float's bits stay Exact or Profile wherever a spec or a difftest
+  states them. It is not a profile axis for Julia's interpreter.
+- A program is `float` only if it prints a float that arithmetic produced (the maintainer, 2026-12-24,
+  #1634). One that prints only float literals or exact conversions (`2.5`, `Float64(3)`,
+  `9.007199254740992e15`) stays `exact`, byte for byte, so a printing bug there isn't hidden by the
+  tolerance.
 - The follow-up work is filed as issues and listed on #923.

@@ -9,7 +9,10 @@
 # applied by tools/typescript/src/compare.ts, which says what each mode does. A file with neither is
 # compared as the conformance reports are, `paths frames`: the file's path written FILE (Julia also
 # writes `~` for the home directory), and Julia's stack trace cut, since verne writes none. A `merged`
-# file also has its two streams compared through one pipe, in order (#957). verne is the built binary:
+# file also has its two streams compared through one pipe, in order (#957). Each stream that differs
+# byte for byte is then held to Julia's by the library's `agree` (#1634): the float relation for a
+# `float` program, and the program's entries in tests/conformance/profile_differences.txt; a `diff` is
+# shown only where that fails too. verne is the built binary:
 # build `//crates/verne/cli/verne` first (`bazel build`), or the script says so. Julia is the
 # reference, with the reference profile's command line, through `tools/shell/julia_probe.sh`.
 set -euo pipefail
@@ -38,7 +41,11 @@ for file in "$@"; do
     streams+=(both)
   fi
   same=yes
-  for stream in "${streams[@]}"; do cmp -s "$tmp/julia.${stream}n" "$tmp/verne.${stream}n" || same=no; done
+  for stream in "${streams[@]}"; do
+    cmp -s "$tmp/julia.${stream}n" "$tmp/verne.${stream}n" ||
+      "${compare[@]}" agree --fallback "$fallback" "$path" "$tmp/julia.${stream}n" "$tmp/verne.${stream}n" 2> /dev/null ||
+      same=no
+  done
   if [ $same = yes ]; then
     echo "same: $file ($modes)"
   else
