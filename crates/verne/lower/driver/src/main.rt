@@ -5,7 +5,8 @@ use driver_outcome::{put_outcome, put_printed};
 use driver::{hex_text, hex_word, lines, put_hex_bytes, read_all, words, write_all};
 use base::values::Outcome;
 use eval::process::{Event, Stream};
-use lower::run::{run_program, Ended};
+use lower::run::{run_program, run_program_by, Ended};
+use eval::eval_ir::Root;
 use syntax::validate::parse_validated;
 use lower::scopes::{resolve, Error};
 use lower::{desugar_first, Core};
@@ -79,11 +80,13 @@ fn respond(src: &[u8]) -> Vec<u8> {
             continue;
         }
         let op = &line[w[0].0..w[0].1];
-        if (op == b"run") | (op == b"types") {
+        if (op == b"run") | (op == b"types") | (op == b"mrun") {
             // `run t` (and `types t`, programs that ask about types, #740): the program `t` (in hex), each top-level statement lowered and run by `eval_ir`
             // in turn; its outcome (`error` for a lowering error), then what it printed. With a syntax
             // error, the statements before it run first, as Julia's `include` runs them: an exception
-            // there is the outcome, and otherwise `error`.
+            // there is the outcome, and otherwise `error`. `mrun t` is the same, run by the machine
+            // (#921): the other root, which must answer as Julia does too.
+            let root = if op == b"mrun" { Root::Machine } else { Root::Recursion };
             let text = hex_text(&line[w[1].0..w[1].1]);
             let (all, found) = parse_validated(limits::difftest().parse_depth, &text);
             let mut errors = false;
@@ -95,7 +98,7 @@ fn respond(src: &[u8]) -> Vec<u8> {
                 None => out.extend_from_slice(b"error -"),
                 Some(nodes) => match ast::to_expr(&text, &nodes) {
                     Some(x) => {
-                        let (ended, p) = run_program(limits::difftest().fuel, x);
+                        let (ended, p) = run_program_by(root, limits::difftest().fuel, x);
                         match ended {
                             Ended::Ran(Outcome::Ok(v)) => {
                                 if errors {
@@ -295,7 +298,7 @@ fn put_ir(top: Expr, t: &mut Text) {
                 return;
             }
         }
-        match run_one(limits::difftest().fuel, e, p) {
+        match run_one(Root::Recursion, limits::difftest().fuel, e, p) {
             Step::GoOn(_, q) => p = q,
             Step::Stop(_, _) => return,
         }

@@ -204,6 +204,8 @@ const OPS = Dict(
     "run" => run,
     # Programs that ask about types (#740): run as any program.
     "types" => run,
+    # The machine's run (#921): Verne runs it by its other evaluator; Julia, as any program.
+    "mrun" => run,
     # Not one of difftest.py's operations: tools/python/ir_parity.py's (#368).
     "ir" => ir,
 )
