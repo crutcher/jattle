@@ -100,6 +100,18 @@ About the machine that keeps callers as data ([the design](../../../docs/design/
 | `move-weight`, `s_run-going`, `s_run-stopped` | Every move that goes on makes the state's `weight` smaller, so `s_run` is the run to its end one move at a time: what the code's loop rests on. `s_go-stable`, `s_go-weight`: past the weight, more moves change nothing. |
 | `move-above`, `s_walk-above` | A move, or a walk still running, with callers `k` below its own (`above`) is the same with `length k` more room; a return from the bottom returns into `k` (`lifted`). What a proof about calls needs. |
 
+## Exported lemmas (`lemmas/Agree.antt`, #921)
+
+The two evaluators agree: `Rattle.eval.specs.Lemmas.Agree`.
+
+| Name | Says |
+|---|---|
+| `s_run_program-agrees`, `s_eval_ir_in-agrees` | The machine's roots are the recursion's, exactly: `s_run_program ≡ run_program`, `s_eval_ir_in ≡ eval_ir_in` (result and process). With `s_eval_ir-flat`, every root; so either evaluator can stand for the other in a proof. |
+| `s_run-agrees` | A run of the machine with room for `depth` agrees with the recursion's at `depth` levels: the result up to `out_of_calls` (a callee out of fuel is `exhausted` in each recursive caller, and out of fuel on the machine), and the process. |
+| `sim` | How: code run by the recursion with `k` levels of calls left ends as the machine's run of it with no caller below and room for `k` (`Ends`: some moves that go on, then one that stops), by induction on `k` (`ends-above` lifts a callee's walk over its caller) and on the fuel. |
+| `Ends`, `ends-now`, `ends-step`, `walk-ends`, `ends-run`, `ends-above` | Runs to an end, and that one is `s_run`. |
+| `occ-ok`, `occ-thrown`, `not-ok`, `deliver-next` | What the recursion's results say: `out_of_calls` keeps an `ok` and makes no other; a delivered value goes on to the next statement or throws. |
+
 ## How it is checked
 
 - **Proofs:** every function is proved equal to its spec.

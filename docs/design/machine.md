@@ -7,7 +7,7 @@ them is RFC 02 (#921).
 **Where it stands:** both evaluators are kept (the maintainer's decision, 2026-12-25, reworking #1161 to
 #1167): the recursion and the machine are each a root that a host can run, and lowering's theorem is
 stated over the machine. **Recursion depth stays part of the semantics:** the machine's limits are the
-recursion's, so a program gets the same result from either (see "Two roots" below).
+recursion's, so a program gets the same result and process from either, which is proved (see "Two roots" below).
 
 ## Why
 
@@ -89,6 +89,13 @@ recursive call, and `s_run` with its callers' list.
 The recursion (`eval_ir`, `eval_ir_in`, `run_program`) and the machine (`s_eval_ir`, `s_eval_ir_in`,
 `s_run_program`) take the same arguments and give the same `Result × Process`. They differ only in where
 a waiting caller lives: on the host's stack, or in `State`.
+
+**They agree, exactly** (`crates/verne/eval/lemmas/Agree.antt`): `s_run_program ≡ run_program` and
+`s_eval_ir_in ≡ eval_ir_in`, with `s_eval_ir-flat` for `eval_ir`. The proof is a simulation, `sim`, by
+induction on the levels of calls left and, within one level, on the fuel: each step is `step-factor`, and
+a callee's run is the machine's walk of it lifted over its caller (`ends-above`, from `move-above`). The
+one place they differ inside is that a callee out of fuel is `out_of_fuel` on the machine and
+`exhausted` thrown in each recursive caller; `out_of_calls`, which both roots apply, makes them one.
 
 Recursion depth is part of the semantics on both. The recursion counts its levels down from
 `Limits.call_depth` (`runner`); the machine counts its waiting callers up to the same number. Both raise
