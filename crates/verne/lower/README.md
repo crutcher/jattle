@@ -370,6 +370,21 @@ and on `typemin ÷ -1` first. `optype-ok` gives the row `optype_in` finds. The r
 from the Julia probe by a script, quoted in the PR that added them; Verne's binary printed what
 Julia printed for each row on 1045 sample calls.
 
+`proofs/CheckSound.antt` is the checker. `chk n g x ≡ some t` reads "with Main's globals declared by
+`g`, statement `x` has type `t`"; `n` bounds the nesting. `chk` follows `eval`'s own recursion, one rule
+per `eval` clause (`chk_seq`, `chk_call`, `chk_args`, `chk_assign`, `chk_short`, `chk_node`), and each
+rule has its soundness lemma over any evaluator a checker is `Sound` for. `chk-sound` ties them together
+by induction on the nesting: from a state whose globals `g` types (`Typed`), `eval` with fuel `≥ n` gives
+a value of type `t` and a state `g` still types, or throws, but never `StackOverflowError`. That last part
+is what `chk-stable` needs: `stmt-runs` claims nothing of a run that overflows. `chk-stable` makes every
+accepted statement `Stable` for its type; `greater-stable-chk` re-derives `Stable.greater-stable` from it,
+and `and-refused` shows the checker refuses `n > 0 && n`.
+
+Where Julia's inference would conclude otherwise: a global's type is its declaration in `g`, as
+`global n::Int64` declares it (Julia infers `Any` for an undeclared global); `x = e` is accepted only for
+`e` of `x`'s type (Julia converts); `a && b` with a right side of type `T ≠ Bool` is refused (Julia gives
+`Union{Bool, T}`); only declared names are typed; comparison chains aren't checked yet.
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
