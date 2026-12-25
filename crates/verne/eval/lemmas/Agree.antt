@@ -11,6 +11,10 @@
 --
 -- Each case is `step-factor`: both evaluators take the step `s_step`; only a push differs, run to its end
 -- by the recursion and walked by the machine.
+--
+-- Handlers (RFC 02) don't change the statement. `raise-reach`: a throw does the same on both, caught here, where both
+-- go on at the catch block with the same fuel, or not, where both end. What leaves a callee is such a throw in its
+-- caller (`throw-deep`).
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
 from std.Logic use ◌⊎◌, inl, inr
 from native.Bool use ltb
@@ -25,11 +29,13 @@ from Rattle.eval.specs.EvalIr use
     Machine, Frame, Result, finished, out_of_fuel, Control, next, jump, returned, step_with, runner, depth,
     run_from_with, stmt_at, entry, with_process, Dest, to_ssa, to_place, SControl, plain, s_call, deliver, store,
     stored, s_step, code_at, body_at, Suspended, State, Moved, going, stopped, returned_to, resumed, moved, move,
-    s_run, start_at, suspend, with_frame, run_called, run_control, returned_from, out_of_calls, ending,
+    s_run, start_at, suspend, with_frame, run_called, run_control, returned_from, out_of_calls, ended,
+    catch_in, raise, unwind,
     run_program, s_run_program, eval_ir_in, s_eval_ir_in
-from Rattle.eval.specs.Monad use MS, pure, bind, throw
+from Rattle.eval.specs.Monad use Step, MS, pure, bind, throw
 from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, bind_split
-from Rattle.eval.specs.Lemmas.Machine use step-factor, above, lifted, s_walk, s_walk-above, move-above, s_run-going, s_run-stopped
+from Rattle.eval.specs.Lemmas.Machine use step-factor, above, lifted, s_walk, s_walk-above, move-above, s_run-going, s_run-stopped,
+    go_on, run_from-step, caught-done, caught-stop, raise-done, raise-stop, move-no-code, move-no-stmt, move-stop, call-none, call-full, returned_to-stop, move-done
 from Rattle.eval.specs.Process use Process
 use Rattle.eval.specs.Process as pr
 
@@ -106,15 +112,25 @@ occ-ok (finished (thrown y)) v e = elim (occ-thrown y) [
 ]
 occ-ok out_of_fuel v e = absurd (cc (e))
 
--- A run that the recursion maps to a throw doesn't return: above any stack, it ends as it ends.
-pub not-ok : (k : List Suspended) (r : Result) (m : Machine) (y : Exception)
-    → out_of_calls r ≡ out_of_calls (finished (thrown y)) → lifted k (stopped r m) ≡ stopped r m
-not-ok k (finished (ok w)) m y e = elim (occ-thrown y) [
+occ-exhausted : (y : Exception) → out_of_calls (finished (thrown y)) ≡ out_of_fuel → y ≡ exhausted
+occ-exhausted exhausted e = refl
+occ-exhausted y e = absurd (cc (e))
+
+-- What the recursion has as a throw is that throw on the machine, or its end out of fuel, if that is what was thrown.
+pub occ-same : (r : Result) (y : Exception) → out_of_calls r ≡ out_of_calls (finished (thrown y))
+    → (r ≡ finished (thrown y)) ⊎ ((r ≡ out_of_fuel) × (y ≡ exhausted))
+occ-same (finished (ok w)) y e = elim (occ-thrown y) [
   | inl a ↦ absurd (cc (a, e))
   | inr a ↦ absurd (cc (a, e))
 ]
-not-ok k (finished (thrown z)) m y e = refl
-not-ok k out_of_fuel m y e = refl
+occ-same (finished (thrown z)) y e = elim (occ-thrown z) [
+  | inl a ↦ inl (ap (λ x. finished (thrown x)) (occ-exhausted z a ∙ sym (occ-exhausted y (sym e ∙ a))))
+  | inr a ↦ elim (occ-thrown y) [
+      | inl a2 ↦ absurd (cc (a, a2, e))
+      | inr a2 ↦ inl (sym a ∙ e ∙ a2)
+    ]
+]
+occ-same out_of_fuel y e = inr (refl, occ-exhausted y (sym e))
 
 -- A delivered value goes on to the next statement, or throws.
 pub deliver-next : (dst : Dest) (v : Value) (m : Machine) (c : Control) → (deliver dst v m).0 ≡ done c → c ≡ next
@@ -159,6 +175,73 @@ out-next k f f2 ci bs kc c i j m m1 mv rr h =
   (h.0, h.1, ends-step k ci bs (at_code kc i f m) (at_code kc j f2 m1) h.0 h.1 mv h.2,
     (h.3.0 ∙ ap (λ x. out_of_calls x.0) (sym rr), h.3.1 ∙ ap (λ x. Machine.process x.1) (sym rr)))
 
+-- `x`, run on by the machine, ends as `R` does.
+abbrev pub Reach : ℕ → CodeInfo → Option (List CodeInfo) → Moved → Result × Machine → Type 0
+Reach k ci bs (going s) R = (r : Result) × (m2 : Machine) × Ends k ci bs s r m2 × Agrees R r m2
+Reach k ci bs (stopped r m) R = Agrees R r m
+
+-- After a move, `Reach` is the simulation's claim.
+reach-out : (k : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) (x : Moved) (R : Result × Machine)
+    → move k ci bs s ≡ x → Reach k ci bs x R → Reach k ci bs (going s) R
+reach-out k ci bs s (going s2) R mv h = (h.0, h.1, ends-step k ci bs s s2 h.0 h.1 mv h.2, h.3)
+reach-out k ci bs s (stopped r m) R mv h = (r, m, ends-now k ci bs s r m mv, h)
+
+-- The recursion's run is its step, then what that comes to.
+rec-is : (k f : ℕ) (bs : Option (List CodeInfo)) (c : CodeInfo) (i : ℕ) (m : Machine) (st : Stmt) (x : Step Control × Machine)
+    → stmt_at c i ≡ some st → step_with (runner bs k f) bs c i st m ≡ x
+    → run_from_with (runner bs k) bs c (suc f) i m ≡ go_on (runner bs k) bs c f i x
+rec-is k f bs c i m st x e sx = run_from-step (runner bs k) bs c f i m st e ∙ ap (go_on (runner bs k) bs c f i) sx
+
+-- **A throw does the same on both:** caught here, both go on at the catch block with the fuel that is left; else both
+-- end with what leaves.
+raise-reach : (k f : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (rest : SimAt k f ci bs) (kc : ℕ) (c : CodeInfo) (i : ℕ) (y : Exception) (m : Machine)
+    → code_at ci bs kc ≡ some c → Reach k ci bs (raise kc f [] y m) (go_on (runner bs k) bs c f i (stop y, m))
+raise-reach k f ci bs rest kc c i y m hc =
+  elim (catch_in y m).0 as (λ x. (catch_in y m).0 ≡ x → Reach k ci bs (raise kc f [] y m) (go_on (runner bs k) bs c f i (stop y, m))) [
+    | done l ↦ λ d. rw (raise-done kc f [] y m l d, caught-done (runner bs k) bs c f i y m l d) (rest kc c l (catch_in y m).1 hc)
+    | stop z ↦ λ d. rw (raise-stop kc f [] y m z d, caught-stop (runner bs k) bs c f i y m z d) (refl, refl)
+  ] refl
+
+-- What leaves a callee, above its caller alone, is a throw in the caller.
+unwind-one : (kc i f : ℕ) (m1 m2 mret : Machine) (dst : Dest) (y : Exception) → resumed (suspend kc i f m1 dst) m2 ≡ mret
+    → unwind y (suspend kc i f m1 dst ∷ []) m2 ≡ raise kc f [] y mret
+unwind-one kc i f m1 m2 mret dst y e = subst (λ x. unwind y (suspend kc i f m1 dst ∷ []) m2 ≡ raise kc f [] y x) e refl
+
+-- A callee that threw (or ran out of fuel, `exhausted` in its caller), `y` in the recursion: its caller, on both.
+throw-deep : (k f : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (rest : SimAt k f ci bs) (kc : ℕ) (c : CodeInfo) (i : ℕ) (m1 m2 mret : Machine) (dst : Dest)
+    (r : Result) (y : Exception) → code_at ci bs kc ≡ some c → out_of_calls r ≡ out_of_calls (finished (thrown y)) → resumed (suspend kc i f m1 dst) m2 ≡ mret
+    → Reach k ci bs (lifted (suspend kc i f m1 dst ∷ []) (stopped r m2)) (go_on (runner bs k) bs c f i (stop y, mret))
+throw-deep k f ci bs rest kc c i m1 m2 mret dst r y hc a back = elim (occ-same r y a) [
+  | inl q ↦
+      rw (q, unwind-one kc i f m1 m2 mret dst y back) (raise-reach k f ci bs rest kc c i y mret hc)
+  | inr q ↦
+      rw (q.0, q.1) (refl, ap (λ x. Machine.process x) back)
+]
+
+-- A callee's value, delivered in its caller: it goes on, or the store throws there.
+value-deep : (k f : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (rest : SimAt k f ci bs) (kc : ℕ) (c : CodeInfo) (i : ℕ) (m1 m2 mret : Machine) (dst : Dest)
+    (v : Value) → code_at ci bs kc ≡ some c → resumed (suspend kc i f m1 dst) m2 ≡ mret
+    → Reach k ci bs (returned_to (suspend kc i f m1 dst) [] v m2) (go_on (runner bs k) bs c f i (deliver dst v mret))
+value-deep k f ci bs rest kc c i m1 m2 mret dst v hc back =
+  let sus = suspend kc i f m1 dst in
+  let G : Machine → Type 0 = λ x. Reach k ci bs (returned_to sus [] v m2) (go_on (runner bs k) bs c f i (deliver dst v x)) in
+  let mr = resumed sus m2 in
+  subst G back
+    (elim (deliver dst v mr).0 as (λ z. (deliver dst v mr).0 ≡ z → G mr) [
+      | done c0 ↦ λ ed.
+          let nx : (deliver dst v mr).0 ≡ done next = ed ∙ ap (λ x. done x) (deliver-next dst v mr c0 ed) in
+          rw (nx) (rest kc c (suc i) (deliver dst v mr).1 hc)
+      | stop y ↦ λ ed.
+          let g : go_on (runner bs k) bs c f i (deliver dst v mr) ≡ go_on (runner bs k) bs c f i (stop y, (deliver dst v mr).1) =
+            ap (λ x. go_on (runner bs k) bs c f i (x, (deliver dst v mr).1)) ed in
+          rw (returned_to-stop sus [] v m2 y ed, g) (raise-reach k f ci bs rest kc c i y (deliver dst v mr).1 hc)
+    ] refl)
+
+-- A walk, then `Reach`.
+reach-walk : (n k : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s s2 : State) (R : Result × Machine)
+    → s_walk n k ci bs s ≡ going s2 → Reach k ci bs (going s2) R → Reach k ci bs (going s) R
+reach-walk n k ci bs s s2 R w h = (h.0, h.1, walk-ends n k ci bs s s2 h.0 h.1 w h.2, h.3)
+
 -- A call, `k2 + 1` levels left: the callee walked above its caller, then the caller again.
 call-deep : (ci : CodeInfo) (bs : Option (List CodeInfo)) (k2 f : ℕ) (ih : SimAt k2 f ci bs) (rest : SimAt (suc k2) f ci bs)
     (kc : ℕ) (c : CodeInfo) (i : ℕ) (m : Machine) (st : Stmt) (b : ℕ) (fr : Frame) (dst : Dest) (body : CodeInfo)
@@ -167,72 +250,53 @@ call-deep : (ci : CodeInfo) (bs : Option (List CodeInfo)) (k2 f : ℕ) (ih : Sim
     → SimOut (suc k2) (suc f) ci bs kc c i m
 unfolding runner
 call-deep ci bs k2 f ih rest kc c i m st b fr dst body hc e dd eb =
+  let K = suc k2 in
   let m1 = (s_step bs c i st m).1 in
   let cm = with_frame fr m1 in
   let sus = suspend kc i f m1 dst in
   let rc = run_from_with (runner bs k2) bs body f 1 cm in
   let mret = with_process (Machine.process rc.1) m1 in
-  let sf = step-factor (runner bs (suc k2) f) bs c i st m in
-  let mv1 : move (suc k2) ci bs (at_code kc i (suc f) m) ≡ going (above (sus ∷ []) (at_code b 1 f cm)) = grind (hc, e, dd, eb) in
-  let callee = ih b body 1 cm (code_at-body ci bs b body eb) in
-  let up = ends-above k2 ci bs (sus ∷ []) (at_code b 1 f cm) callee.0 callee.1 callee.2 in
-  let lk : k2 + length (sus ∷ []) ≡ suc k2 = grind (lengths) in
-  let walk : s_walk up.0 (suc k2) ci bs (above (sus ∷ []) (at_code b 1 f cm)) ≡ going up.1 =
-    subst (λ l. s_walk up.0 l ci bs (above (sus ∷ []) (at_code b 1 f cm)) ≡ going up.1) lk up.2 in
-  let last : move (suc k2) ci bs up.1 ≡ lifted (sus ∷ []) (stopped callee.0 callee.1) =
-    subst (λ l. move l ci bs up.1 ≡ lifted (sus ∷ []) (stopped callee.0 callee.1)) lk up.3 in
-  let back : resumed sus callee.1 ≡ mret = ap (λ p. with_process p m1) callee.3.1 in
+  let sf = step-factor (runner bs K f) bs c i st m in
   let s0 = at_code kc i (suc f) m in
   let s1 = above (sus ∷ []) (at_code b 1 f cm) in
-  elim rc.0 as (λ x. rc.0 ≡ x → SimOut (suc k2) (suc f) ci bs kc c i m) [
-    | finished o ↦ λ er. elim o as (λ y. o ≡ y → SimOut (suc k2) (suc f) ci bs kc c i m) [
+  let mv1 : move K ci bs s0 ≡ going s1 = move-done K ci bs s0 f c st (s_call b fr dst) refl hc e dd ∙ grind (eb) in
+  let callee = ih b body 1 cm (code_at-body ci bs b body eb) in
+  let up = ends-above k2 ci bs (sus ∷ []) (at_code b 1 f cm) callee.0 callee.1 callee.2 in
+  let lk : k2 + length (sus ∷ []) ≡ K = grind (lengths) in
+  let walk : s_walk up.0 K ci bs s1 ≡ going up.1 = subst (λ l. s_walk up.0 l ci bs s1 ≡ going up.1) lk up.2 in
+  let last : move K ci bs up.1 ≡ lifted (sus ∷ []) (stopped callee.0 callee.1) =
+    subst (λ l. move l ci bs up.1 ≡ lifted (sus ∷ []) (stopped callee.0 callee.1)) lk up.3 in
+  let back : resumed sus callee.1 ≡ mret = ap (λ p. with_process p m1) callee.3.1 in
+  let whole : (x : Step Control × Machine) → step_with (runner bs K f) bs c i st m ≡ x
+      → Reach K ci bs (lifted (sus ∷ []) (stopped callee.0 callee.1)) (go_on (runner bs K) bs c f i x) → SimOut K (suc f) ci bs kc c i m =
+    λ x sx h.
+      subst (Reach K ci bs (going s0)) (sym (rec-is K f bs c i m st x e sx))
+        (reach-out K ci bs s0 (going s1) (go_on (runner bs K) bs c f i x) mv1
+          (reach-walk up.0 K ci bs s1 up.1 (go_on (runner bs K) bs c f i x) walk
+            (reach-out K ci bs up.1 (lifted (sus ∷ []) (stopped callee.0 callee.1)) (go_on (runner bs K) bs c f i x) last h))) in
+  elim rc.0 as (λ x. rc.0 ≡ x → SimOut K (suc f) ci bs kc c i m) [
+    | finished o ↦ λ er. elim o as (λ y. o ≡ y → SimOut K (suc f) ci bs kc c i m) [
         | ok v ↦ λ eo.
             let rok : callee.0 ≡ finished (ok v) = occ-ok callee.0 v (callee.3.0 ∙ grind (er, eo)) in
             let lv : lifted (sus ∷ []) (stopped callee.0 callee.1) ≡ returned_to sus [] v callee.1 = grind (rok) in
-            elim (deliver dst v mret).0 as (λ z. (deliver dst v mret).0 ≡ z → SimOut (suc k2) (suc f) ci bs kc c i m) [
-              | done c0 ↦ λ ed.
-                  let nx : c0 ≡ next = deliver-next dst v mret c0 ed in
-                  let md = (deliver dst v mret).1 in
-                  let mv2 : move (suc k2) ci bs up.1 ≡ going (at_code kc (suc i) f md) = last ∙ lv ∙ grind (back, ed) in
-                  let rr : run_from_with (runner bs (suc k2)) bs c (suc f) i m ≡ run_from_with (runner bs (suc k2)) bs c f (suc i) md =
-                    grind (e, sf, dd, eb, er, eo, ed, nx) in
-                  let h = rest kc c (suc i) md hc in
-                  (h.0, h.1,
-                    ends-step (suc k2) ci bs s0 s1 h.0 h.1 mv1
-                      (walk-ends up.0 (suc k2) ci bs s1 up.1 h.0 h.1 walk
-                        (ends-step (suc k2) ci bs up.1 (at_code kc (suc i) f md) h.0 h.1 mv2 h.2)),
-                    (h.3.0 ∙ ap (λ x. out_of_calls x.0) (sym rr), h.3.1 ∙ ap (λ x. Machine.process x.1) (sym rr)))
-              | stop y ↦ λ ed.
-                  let md = (deliver dst v mret).1 in
-                  let mv2 : move (suc k2) ci bs up.1 ≡ stopped (finished (thrown y)) md = last ∙ lv ∙ grind (back, ed) in
-                  let rr : run_from_with (runner bs (suc k2)) bs c (suc f) i m ≡ (finished (thrown y), md) =
-                    grind (e, sf, dd, eb, er, eo, ed) in
-                  (finished (thrown y), md,
-                    ends-step (suc k2) ci bs s0 s1 (finished (thrown y)) md mv1
-                      (walk-ends up.0 (suc k2) ci bs s1 up.1 (finished (thrown y)) md walk
-                        (ends-now (suc k2) ci bs up.1 (finished (thrown y)) md mv2)),
-                    (ap (λ x. out_of_calls x.0) (sym rr), ap (λ x. Machine.process x.1) (sym rr)))
-            ] refl
-        | thrown y2 ↦ λ eo.
-            let rr : run_from_with (runner bs (suc k2)) bs c (suc f) i m ≡ (finished (thrown y2), mret) =
-              grind (e, sf, dd, eb, er, eo) in
-            let a1 : out_of_calls callee.0 ≡ out_of_calls (finished (thrown y2)) = callee.3.0 ∙ grind (er, eo) in
-            let mv2 : move (suc k2) ci bs up.1 ≡ stopped callee.0 callee.1 = last ∙ not-ok (sus ∷ []) callee.0 callee.1 y2 a1 in
-            (callee.0, callee.1,
-              ends-step (suc k2) ci bs s0 s1 callee.0 callee.1 mv1
-                (walk-ends up.0 (suc k2) ci bs s1 up.1 callee.0 callee.1 walk (ends-now (suc k2) ci bs up.1 callee.0 callee.1 mv2)),
-              (a1 ∙ ap (λ x. out_of_calls x.0) (sym rr), callee.3.1 ∙ ap (λ x. Machine.process x.1) (sym rr)))
+            whole (deliver dst v mret) (sf ∙ grind (dd, eb, er, eo))
+              (rw (lv) (value-deep K f ci bs rest kc c i m1 callee.1 mret dst v hc back))
+        | thrown y ↦ λ eo.
+            whole (stop y, mret) (sf ∙ grind (dd, eb, er, eo))
+              (throw-deep K f ci bs rest kc c i m1 callee.1 mret dst callee.0 y hc (callee.3.0 ∙ grind (er, eo)) back)
       ] refl
     | out_of_fuel ↦ λ er.
-        let rr : run_from_with (runner bs (suc k2)) bs c (suc f) i m ≡ (finished (thrown exhausted), mret) =
-          grind (e, sf, dd, eb, er) in
-        let a1 : out_of_calls callee.0 ≡ out_of_calls (finished (thrown exhausted)) = callee.3.0 ∙ grind (er) in
-        let mv2 : move (suc k2) ci bs up.1 ≡ stopped callee.0 callee.1 = last ∙ not-ok (sus ∷ []) callee.0 callee.1 exhausted a1 in
-        (callee.0, callee.1,
-          ends-step (suc k2) ci bs s0 s1 callee.0 callee.1 mv1
-            (walk-ends up.0 (suc k2) ci bs s1 up.1 callee.0 callee.1 walk (ends-now (suc k2) ci bs up.1 callee.0 callee.1 mv2)),
-          (a1 ∙ ap (λ x. out_of_calls x.0) (sym rr), callee.3.1 ∙ ap (λ x. Machine.process x.1) (sym rr)))
+        whole (stop exhausted, mret) (sf ∙ grind (dd, eb, er))
+          (throw-deep K f ci bs rest kc c i m1 callee.1 mret dst callee.0 exhausted hc (callee.3.0 ∙ grind (er)) back)
   ] refl
+
+-- A step that throws, on both.
+throw-step : (ci : CodeInfo) (bs : Option (List CodeInfo)) (K f : ℕ) (rest : SimAt K f ci bs) (kc : ℕ) (c : CodeInfo) (i : ℕ) (m : Machine) (st : Stmt) (y : Exception) (m1 : Machine)
+    → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st → move K ci bs (at_code kc i (suc f) m) ≡ raise kc f [] y m1
+    → step_with (runner bs K f) bs c i st m ≡ (stop y, m1) → SimOut K (suc f) ci bs kc c i m
+throw-step ci bs K f rest kc c i m st y m1 hc e mv sx =
+  subst (Reach K ci bs (going (at_code kc i (suc f) m))) (sym (rec-is K f bs c i m st (stop y, m1) e sx))
+    (reach-out K ci bs (at_code kc i (suc f) m) (raise kc f [] y m1) (go_on (runner bs K) bs c f i (stop y, m1)) mv (raise-reach K f ci bs rest kc c i y m1 hc))
 
 -- A call with a body: at no level left, both overflow; else `call-deep`.
 call-case : (ci : CodeInfo) (bs : Option (List CodeInfo)) (K f : ℕ) (ih : (k2 : ℕ) → K ≡ suc k2 → SimAt k2 f ci bs) (rest : SimAt K f ci bs)
@@ -244,11 +308,9 @@ unfolding runner
 call-case ci bs zero f ih rest kc c i m st b fr dst body hc e dd eb =
   let m1 = (s_step bs c i st m).1 in
   let sf = step-factor (runner bs zero f) bs c i st m in
-  let mv : move zero ci bs (at_code kc i (suc f) m) ≡ stopped (finished (thrown stack_overflow)) m1 = grind (hc, e, dd, eb) in
-  let rr : run_from_with (runner bs zero) bs c (suc f) i m ≡ (finished (thrown stack_overflow), with_process (Machine.process m1) m1) =
-    grind (e, sf, dd, eb) in
-  (finished (thrown stack_overflow), m1, ends-now zero ci bs (at_code kc i (suc f) m) (finished (thrown stack_overflow)) m1 mv,
-    (ap (λ x. out_of_calls x.0) (sym rr), ap (λ x. Machine.process x.1) (sym rr)))
+  throw-step ci bs zero f rest kc c i m st stack_overflow m1 hc e
+    (move-done zero ci bs (at_code kc i (suc f) m) f c st (s_call b fr dst) refl hc e dd ∙ call-full zero ci bs kc i f [] b fr dst m1 body eb refl)
+    (sf ∙ grind (dd, eb))
 call-case ci bs (suc k2) f ih rest kc c i m st b fr dst body hc e dd eb =
   call-deep ci bs k2 f (ih k2 refl) rest kc c i m st b fr dst body hc e dd eb
 
@@ -267,14 +329,15 @@ sim-step ci bs K f ih rest kc c i m st hc e =
             | returned v ↦ λ q2. out-now K (suc f) ci bs kc c i m (finished (ok v)) m1 (grind (hc, e, dd, q, q2)) (grind (e, sf, dd, q, q2))
           ] refl
         | s_call b fr dst ↦ λ q.
+            let dd2 : (s_step bs c i st m).0 ≡ done (s_call b fr dst) = dd ∙ ap (λ w. done w) q in
             elim (body_at bs b) as (λ o. body_at bs b ≡ o → SimOut K (suc f) ci bs kc c i m) [
-              | none ↦ λ eb. out-now K (suc f) ci bs kc c i m (finished (thrown unsupported)) m1 (grind (hc, e, dd, q, eb)) (grind (e, sf, dd, q, eb))
-              | some body ↦ λ eb.
-                  let dd2 : (s_step bs c i st m).0 ≡ done (s_call b fr dst) = dd ∙ ap (λ w. done w) q in
-                  call-case ci bs K f ih rest kc c i m st b fr dst body hc e dd2 eb
+              | none ↦ λ eb. throw-step ci bs K f rest kc c i m st unsupported m1 hc e
+                  (move-done K ci bs (at_code kc i (suc f) m) f c st (s_call b fr dst) refl hc e dd2 ∙ call-none K ci bs kc i f [] b fr dst m1 eb)
+                  (sf ∙ grind (dd2, eb))
+              | some body ↦ λ eb. call-case ci bs K f ih rest kc c i m st b fr dst body hc e dd2 eb
             ] refl
       ] refl
-    | stop y ↦ λ dd. out-now K (suc f) ci bs kc c i m (finished (thrown y)) m1 (grind (hc, e, dd)) (grind (e, sf, dd))
+    | stop y ↦ λ dd. throw-step ci bs K f rest kc c i m st y m1 hc e (move-stop K ci bs (at_code kc i (suc f) m) f c st y refl hc e dd) (sf ∙ grind (dd))
   ] refl
 
 -- `K` levels left, by induction on the fuel (`ih`: the callees, one level down).

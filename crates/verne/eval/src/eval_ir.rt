@@ -44,7 +44,7 @@ ghost { from Rattle.types.specs.Sets use WellFormed };
 pub struct Frame {
     pub slots: Vec<Option<Value>>,
     pub values: Vec<Option<Value>>,
-    /// SPIKE rfc02-b1: the handlers open in this activation, the innermost last.
+    /// The handlers open in this activation, the innermost last.
     pub handlers: Vec<Handler>,
 }
 
@@ -55,9 +55,14 @@ pub struct Handler {
     pub world: u64,
 }
 
+impl Model for Handler {
+    ghost Value = { spec.Handler };
+    ghost Handler = { λ target world. record { target = target; world = world } };
+}
+
 impl Model for Frame {
     ghost Value = { spec.Frame };
-    ghost Frame = { λ slots values handlers. record { slots = slots; values = values } };
+    ghost Frame = { λ slots values handlers. record { slots = slots; values = values; handlers = handlers } };
 }
 
 /// The frame and the process (`spec.Machine`).
@@ -778,64 +783,34 @@ fn run_body(k: usize, fr: Frame, m: &mut Machine, depth: u32, bodies: &Option<Ve
     }
 }
 
-// ---- SPIKE rfc02-b1: handlers, shared by the two evaluators
+// ---- Exceptions as values, and catching (RFC 02): shared by the two evaluators
 
-/// Whether a program may catch an exception: never a limit's.
-fn catchable(e: &Exception) -> bool {
-    match e {
-        Exception::Exhausted => false,
-        Exception::Unsupported => false,
-        Exception::StackOverflowError => false,
-        _ => true,
-    }
+/// An instance of a built-in exception type (`spec.exc_instance`).
+fn exc_instance(d: u32, n: &[u8], fields: Vec<Value>) -> Value
+    ensures { result ≡ spec.exc_instance d n.now fields }
+{
+    Value::Instance(d, Box::new(copy_bytes(n)), Box::new(Value::Tuple(fields)))
 }
 
-/// What the running activation does with a throw. If it may be caught and a handler is open, the innermost
-/// closes, the exception is the one being handled, the handler's world is back, and its catch block's
-/// statement is given. Else the exception is given back, to leave the activation.
-fn catch_in(e: Exception, m: &mut Machine) -> Result<usize, Exception> {
-    if !catchable(&e) {
-        return Err(e);
-    }
-    if m.frame.handlers.len() == 0 {
-        return Err(e);
-    }
-    // The value is made here, once, in the world of the throw: before the handler's is back.
-    let v = match reify(e, m.world, &m.process) {
-        Some(v) => v,
-        None => return Err(Exception::Unsupported),
-    };
-    match m.frame.handlers.pop() {
-        None => Err(Exception::Unsupported),
-        Some(h) => {
-            m.process.excs.push(v);
-            m.world = h.world;
-            Ok(h.target)
-        }
-    }
+fn symbol(n: &[u8]) -> Value
+    ensures { result ≡ bs.symbol n.now }
+{
+    Value::Symbol(Box::new(copy_bytes(n)))
 }
 
-// ---- SPIKE rfc02-b4: an exception's value, and the way back
-
-/// An instance of a built-in exception type.
-fn instance(d: u32, n: &[u8], fields: Vec<Value>) -> Value {
-    Value::Instance(d, Box::new(n.to_vec()), Box::new(Value::Tuple(fields)))
-}
-
-fn symbol(n: &[u8]) -> Value {
-    Value::Symbol(Box::new(n.to_vec()))
-}
-
-fn type_named(n: &[u8]) -> Option<Value> {
+fn type_named(n: &[u8]) -> Option<Value>
+    ensures { result ≡ spec.type_named n.now }
+{
     match type_value(n) {
         Some((h, n)) => Some(Value::Type(h, n)),
         None => None,
     }
 }
 
-/// The value that an exception names as its callee: a builtin's function or type, else Main's binding. None for
-/// a function of Base that Verne names in errors but doesn't have (`isless`, `axes`).
-fn callee_value(n: &[u8], p: &Process) -> Option<Value> {
+/// The value that an exception names as its callee (`spec.callee_value`).
+fn callee_value(n: &[u8], p: &Process) -> Option<Value>
+    ensures { result ≡ spec.callee_value n.now p.now }
+{
     let k = crate::builtins::op_of(n);
     if (k == 0) | (k > crate::builtins::OPS) {
         return match find(&p.globals, n) {
@@ -846,23 +821,46 @@ fn callee_value(n: &[u8], p: &Process) -> Option<Value> {
     if (28 <= k) & (k <= 30) {
         return type_named(n);
     }
-    Some(Value::Function((COUNT as u64 + k - 1) as u32, crate::builtins::shown(k).to_vec()))
+    Some(Value::Function((COUNT as u64 + k - 1) as u32, copy_bytes(crate::builtins::shown(k))))
 }
 
-/// What `e` is in `catch e`: a value of Julia's type for the exception, thrown in world `w`. None for a type
-/// that the store doesn't have yet. Stand-ins: a symbol for a message (a `String`) and for `Main` (a
-/// `Module`), an `Int` for a world (a `UInt64`).
-fn reify(e: Exception, w: u64, p: &Process) -> Option<Value> {
+fn method_value(n: &[u8], vs: Vec<Value>, w: u64, p: &Process) -> Option<Value>
+    ensures { result ≡ spec.method_value n.now vs w p.now }
+{
+    match callee_value(n, p) {
+        Some(f) => {
+            let mut fs: Vec<Value> = Vec::new();
+            fs.push(f);
+            fs.push(Value::Tuple(vs));
+            fs.push(Value::Int(w));
+            Some(exc_instance(METHODERROR, b"MethodError", fs))
+        }
+        None => None,
+    }
+}
+
+/// What `e` is in `catch e` (`spec.reify`): a value of Julia's type for the exception, thrown in world `w`.
+fn reify(e: Exception, w: u64, p: &Process) -> Option<Value>
+    ensures { result ≡ spec.reify e w p.now }
+{
     match e {
         Exception::Raised(v) => Some(v),
-        Exception::DivideError => Some(instance(DIVIDEERROR, b"DivideError", Vec::new())),
-        Exception::ErrorException(m) => Some(instance(ERROREXCEPTION, b"ErrorException", vec![symbol(&m)])),
+        Exception::DivideError => Some(exc_instance(DIVIDEERROR, b"DivideError", Vec::new())),
+        Exception::ErrorException(m) => {
+            let mut fs: Vec<Value> = Vec::new();
+            fs.push(symbol(&m));
+            Some(exc_instance(ERROREXCEPTION, b"ErrorException", fs))
+        }
         Exception::UndefVarError(n, s) => {
             let scope: &[u8] = match s {
                 VarScope::Main => b"Main",
                 VarScope::Local => b"local",
             };
-            Some(instance(UNDEFVARERROR, b"UndefVarError", vec![symbol(&n), Value::Int(w), symbol(scope)]))
+            let mut fs: Vec<Value> = Vec::new();
+            fs.push(symbol(&n));
+            fs.push(Value::Int(w));
+            fs.push(symbol(scope));
+            Some(exc_instance(UNDEFVARERROR, b"UndefVarError", fs))
         }
         Exception::MethodError(n, vs) => method_value(&n, vs, w, p),
         Exception::MethodCandidates(n, vs, _) => method_value(&n, vs, w, p),
@@ -871,90 +869,95 @@ fn reify(e: Exception, w: u64, p: &Process) -> Option<Value> {
     }
 }
 
-fn method_value(n: &[u8], vs: Vec<Value>, w: u64, p: &Process) -> Option<Value> {
-    match callee_value(n, p) {
-        Some(f) => Some(instance(METHODERROR, b"MethodError", vec![f, Value::Tuple(vs), Value::Int(w)])),
-        None => None,
+/// Whether a program may catch an exception (`spec.catchable`): never a limit's.
+fn catchable(e: &Exception) -> bool
+    ensures { result ≡ spec.catchable e.now }
+{
+    match e {
+        Exception::Exhausted => false,
+        Exception::Unsupported => false,
+        Exception::StackOverflowError => false,
+        _ => true,
     }
 }
 
-/// An exception that leaves the program, after either evaluator, where it becomes an event: what a program threw becomes the exception that Verne prints. One
-/// that is Julia's own gets back what its value doesn't hold (a `MethodError`'s candidates, worked out now, as
-/// rc1 does); in any other, the mutable instances are read from the heap.
-pub fn uncaught(e: Exception, p: &mut Process, bodies: &Option<Vec<CodeInfo>>) -> Exception {
-    let v = match e {
-        Exception::Raised(v) => v,
-        other => return other,
-    };
-    if let Value::Instance(d, _, t) = &v {
-        if let Value::Tuple(fs) = t.as_ref() {
-            if *d == DIVIDEERROR {
-                return Exception::DivideError;
-            }
-            if *d == STACKOVERFLOWERROR {
-                return Exception::StackOverflowError;
-            }
-            if (*d == ERROREXCEPTION) & (fs.len() == 1) {
-                if let Value::Symbol(m) = &fs[0] {
-                    return Exception::ErrorException(m.as_ref().clone());
-                }
-            }
-            if (*d == UNDEFVARERROR) & (fs.len() == 3) {
-                if let (Value::Symbol(n), Value::Symbol(s)) = (&fs[0], &fs[2]) {
-                    let scope = if same(s, b"local") { VarScope::Local } else { VarScope::Main };
-                    return Exception::UndefVarError(n.as_ref().clone(), scope);
-                }
-            }
-            if (*d == METHODERROR) & (fs.len() == 3) {
-                if let (Value::Tuple(vs), Value::Int(w)) = (&fs[1], &fs[2]) {
-                    return no_method(&fs[0], vs, *w, p, bodies);
-                }
-            }
+/// What the running activation does with a throw: its catch block's statement, or what leaves it.
+#[derive(Drop)]
+pub enum Caught {
+    At(usize),
+    Not(Exception),
+}
+
+impl Model for Caught {
+    ghost Value = { mo.Step ℕ };
+    ghost At = { st.done };
+    ghost Not = { st.stop };
+}
+
+/// The one place that asks whether an exception may be caught (`spec.catch_in`). If it may and a handler is open, the
+/// innermost closes, the exception's value is the one being handled, the handler's world is back, and its catch
+/// block's statement is given. Else the exception that leaves the activation is.
+fn catch_in(e: Exception, m: &mut Machine) -> Caught
+    ensures { result ≡ (spec.catch_in e m.old).0 }
+    ensures { m.new ≡ (spec.catch_in e m.old).1 }
+{
+    if !catchable(&e) {
+        return Caught::Not(e);
+    }
+    let n = m.frame.handlers.len();
+    if n == 0 {
+        return Caught::Not(e);
+    }
+    let target = m.frame.handlers[n - 1].target;
+    let world = m.frame.handlers[n - 1].world;
+    // The value is made here, once, in the world of the throw: before the handler's is back.
+    match reify(e, m.world, &m.process) {
+        Some(v) => {
+            m.frame.handlers.truncate(n - 1);
+            m.process.excs.push(v);
+            m.world = world;
+            Caught::At(target)
         }
-    }
-    let one = vec![v.clone()];
-    match crate::reflect::materialize_all(crate::reflect::PRINT_FUEL, &p.heap, &[], &one) {
-        Some(ws) => {
-            if ws.len() == 1 { Exception::Raised(ws[0].clone()) } else { Exception::Raised(v) }
-        }
-        None => Exception::Raised(v),
+        None => Caught::Not(Exception::Unsupported),
     }
 }
 
-/// What Verne prints for a `MethodError` of callee `f` on `vs` in world `w`.
-fn no_method(f: &Value, vs: &[Value], w: u64, p: &mut Process, bodies: &Option<Vec<CodeInfo>>) -> Exception {
-    if let Some(n) = crate::builtins::builtin_of(f) {
-        return Exception::MethodError(n, vs.to_vec());
+/// `rethrow()` (`spec.rethrow_m`): the exception being handled, off the list, thrown again.
+fn rethrow(m: &mut Machine) -> Exception
+    ensures { st.stop result ≡ (spec.rethrow_m m.old).0 }
+    ensures { m.new ≡ (spec.rethrow_m m.old).1 }
+{
+    match m.process.excs.pop() {
+        Some(v) => Exception::Raised(v),
+        None => Exception::ErrorException(copy_bytes(b"rethrow() not allowed outside a catch block")),
     }
-    let name = fn_name(f);
-    let none: Vec<CodeInfo> = Vec::new();
-    let bs: &[CodeInfo] = match bodies {
-        Some(b) => b,
-        None => &none,
-    };
-    let ct = match call_type_d(&mut p.defs, f, vs) {
-        Some(ct) => ct as u32,
-        None => return Exception::Unsupported,
-    };
-    if let Some(Dispatched::Ambiguous(app)) = dispatch_through(&mut p.defs, w, ct) {
-        let (cs, tail) = ambiguity_d(&mut p.defs, bs, &name, &app);
-        return Exception::MethodAmbiguity(name, vs.to_vec(), Box::new((cs, tail)));
-    }
-    let cs = closest(&p.defs.store, &p.defs.decls, &p.defs.table, bs, &name, w, ct);
-    Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(f))))
 }
 
-/// `throw(v)` and `rethrow(v)`: what is thrown. `rethrow` takes the place of the exception being handled.
-fn throw_value(again: bool, v: Value, m: &mut Machine) -> Exception {
+/// `throw(v)`, and `rethrow(v)` (`again`): what is thrown (`spec.throw_m`).
+fn throw_value(again: bool, v: Value, m: &mut Machine) -> Exception
+    ensures { st.stop result ≡ (spec.throw_m again v m.old).0 }
+    ensures { m.new ≡ (spec.throw_m again v m.old).1 }
+{
     if again {
         if m.process.excs.pop().is_none() {
-            return Exception::ErrorException(b"rethrow(exc) not allowed outside a catch block".to_vec());
+            return Exception::ErrorException(copy_bytes(b"rethrow(exc) not allowed outside a catch block"));
         }
     }
     Exception::Raised(v)
 }
 
-fn is_throw(f: &Operand) -> bool {
+fn is_rethrow(f: &Operand) -> bool
+    ensures { result ≡ spec.is_rethrow f.now }
+{
+    match f {
+        Operand::Global(Module::Base, n) => same(n, b"rethrow"),
+        _ => false,
+    }
+}
+
+fn is_throw(f: &Operand) -> bool
+    ensures { result ≡ spec.is_throw f.now }
+{
     match f {
         Operand::Global(Module::Base, n) => same(n, b"throw"),
         Operand::Global(Module::Core, n) => same(n, b"throw"),
@@ -962,28 +965,54 @@ fn is_throw(f: &Operand) -> bool {
     }
 }
 
-/// `enter l` at statement `i`.
-fn enter_stmt(i: usize, l: usize, m: &mut Machine) {
-    let d = m.process.excs.len() as u64;
-    put_value(i, Value::Int(d), m);
-    m.frame.handlers.push(Handler { target: l, world: m.world });
+/// Whether a call throws what it is given (`spec.throws`).
+fn throws(f: &Operand, args: &[Operand]) -> bool
+    ensures { result ≡ spec.throws f.now args.now }
+{
+    (is_rethrow(f) & (args.len() <= 1)) | (is_throw(f) & (args.len() == 1))
 }
 
-/// `leave` of `n` handlers.
-fn leave_stmt(n: usize, m: &mut Machine) {
-    let mut k = n;
-    while k > 0 {
-        k -= 1;
-        let _closed = m.frame.handlers.pop();
+/// Such a call (`spec.throw_call`).
+fn throw_call(ci: &CodeInfo, f: &Operand, args: &[Operand], m: &mut Machine) -> Valued
+    ensures { result ≡ (spec.throw_call ci.now f.now args.now m.old).0 }
+    ensures { m.new ≡ (spec.throw_call ci.now f.now args.now m.old).1 }
+{
+    if args.len() == 0 {
+        return Valued::Fail(rethrow(m));
+    }
+    match read(ci, &args[0], m) {
+        Outcome::Ok(v) => Valued::Fail(throw_value(is_rethrow(f), v, m)),
+        Outcome::Thrown(e) => Valued::Fail(e),
     }
 }
 
-/// `pop_exception %j`: the exception stack as deep as at the `enter`.
-fn pop_exception(j: usize, m: &mut Machine) -> Stepped {
+/// `enter l` at statement `i` (`spec.enter_m`).
+fn enter_stmt(i: usize, l: usize, m: &mut Machine)
+    ensures { m.new ≡ (spec.enter_m i l m.old).1 }
+{
+    let d = m.process.excs.len() as u64;
+    put_value(i, Value::Int(d), m);
+    let w = m.world;
+    m.frame.handlers.push(Handler { target: l, world: w });
+}
+
+/// `leave` of `n` handlers (`spec.leave_m`).
+fn leave_stmt(n: usize, m: &mut Machine)
+    ensures { m.new ≡ (spec.leave_m n m.old).1 }
+{
+    let left = m.frame.handlers.len().saturating_sub(n);
+    m.frame.handlers.truncate(left);
+}
+
+/// `pop_exception %j`: as many exceptions being handled as at the `enter` (`spec.pop_to`).
+fn pop_exception(j: usize, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.pop_to (get_or (spec.Frame.values (spec.Machine.frame m.old)) (j - 1) none) m.old).0 }
+    ensures { m.new ≡ (spec.pop_to (get_or (spec.Frame.values (spec.Machine.frame m.old)) (j - 1) none) m.old).1 }
+{
     match at(&m.frame.values, j.saturating_sub(1)) {
         Some(Value::Int(d)) => {
-            while m.process.excs.len() as u64 > d {
-                let _handled = m.process.excs.pop();
+            if d < m.process.excs.len() as u64 {
+                m.process.excs.truncate(d as usize);
             }
             Stepped::Done(Control::Next)
         }
@@ -991,8 +1020,11 @@ fn pop_exception(j: usize, m: &mut Machine) -> Stepped {
     }
 }
 
-/// `the_exception` at statement `i`: the value of the exception being handled.
-fn the_exception(i: usize, m: &mut Machine) -> Stepped {
+/// `the_exception` at statement `i`: the value of the exception being handled (`spec.the_exception_m`).
+fn the_exception(i: usize, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.the_exception_m i m.old).0 }
+    ensures { m.new ≡ (spec.the_exception_m i m.old).1 }
+{
     let n = m.process.excs.len();
     if n == 0 {
         return Stepped::Fail(Exception::Unsupported);
@@ -1002,18 +1034,165 @@ fn the_exception(i: usize, m: &mut Machine) -> Stepped {
     Stepped::Done(Control::Next)
 }
 
-/// `Base.rethrow()`: the exception being handled, off the stack, to throw again.
-fn rethrow(m: &mut Machine) -> Exception {
-    match m.process.excs.pop() {
-        Some(v) => Exception::Raised(v),
-        None => Exception::ErrorException(b"rethrow() not allowed outside a catch block".to_vec()),
+// ---- The way back (RFC 02): once, after either evaluator, where an exception leaves the program
+
+/// A program's own exception, its mutable instances read from the heap (`spec.own`).
+fn own(v: Value, p: &Process) -> Exception
+    ensures { result ≡ spec.own v p.now }
+{
+    let mut one: Vec<Value> = Vec::new();
+    one.push(v.clone());
+    match crate::reflect::materialize_all(crate::reflect::PRINT_FUEL, &p.heap, &[], &one) {
+        Some(ws) => {
+            if ws.len() == 0 { Exception::Raised(v) } else { Exception::Raised(ws[0].clone()) }
+        }
+        None => Exception::Raised(v),
     }
 }
 
-fn is_rethrow(f: &Operand) -> bool {
-    match f {
-        Operand::Global(Module::Base, n) => same(n, b"rethrow"),
-        _ => false,
+/// What Verne prints for a `MethodError` of callee `f` on `vs` in world `w` (`spec.no_method`).
+fn no_method(f: &Value, vs: &[Value], w: u64, p: &mut Process, bodies: &Option<Vec<CodeInfo>>) -> Exception
+    ensures { result ≡ (spec.no_method bodies.now f.now vs.now w p.old).0 }
+    ensures { p.new ≡ (spec.no_method bodies.now f.now vs.now w p.old).1 }
+{
+    if let Some(n) = crate::builtins::builtin_of(f) {
+        return Exception::MethodError(n, vs.to_vec());
+    }
+    let Some(ct) = call_type_d(&mut p.defs, f, vs) else {
+        return Exception::Unsupported
+    };
+    if (ct >= 4294967296) | (p.defs.store.len() > 4294967296) {
+        return Exception::Unsupported;
+    }
+    let found = dispatch_through(&mut p.defs, w, ct as u32);
+    let Some(d) = found else {
+        return Exception::Unsupported
+    };
+    let name = fn_name(f);
+    let none: Vec<CodeInfo> = Vec::new();
+    let bs: &[CodeInfo] = match bodies {
+        Some(b) => b,
+        None => &none,
+    };
+    match d {
+        Dispatched::Ambiguous(app) => {
+            let (cs, tail) = ambiguity_d(&mut p.defs, bs, &name, &app);
+            Exception::MethodAmbiguity(name, vs.to_vec(), Box::new((cs, tail)))
+        }
+        _ => {
+            let cs = closest(&p.defs.store, &p.defs.decls, &p.defs.table, bs, &name, w, ct as u32);
+            Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(f))))
+        }
+    }
+}
+
+/// An `ErrorException`'s message, from its fields (`spec.message_in`).
+fn message_in(fs: &[Value]) -> Option<Vec<u8>>
+    ensures { result ≡ spec.message_in fs.now }
+{
+    if fs.len() == 1 {
+        if let Value::Symbol(m) = &fs[0] {
+            return Some(copy_bytes(m));
+        }
+    }
+    None
+}
+
+/// An `UndefVarError`'s name and scope (`spec.undef_in`).
+fn undef_in(fs: &[Value]) -> Option<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ spec.undef_in fs.now }
+{
+    if fs.len() == 3 {
+        if let Value::Symbol(n) = &fs[0] {
+            if let Value::Symbol(s) = &fs[2] {
+                return Some((copy_bytes(n), copy_bytes(s)));
+            }
+        }
+    }
+    None
+}
+
+/// A `MethodError`'s callee, arguments and world (`spec.method_in`).
+fn method_in(fs: &[Value]) -> Option<(Value, Vec<Value>, u64)>
+    ensures { result ≡ spec.method_in fs.now }
+{
+    if fs.len() == 3 {
+        if let Value::Tuple(vs) = &fs[1] {
+            if let Value::Int(w) = &fs[2] {
+                return Some((fs[0].clone(), vs.to_vec(), *w));
+            }
+        }
+    }
+    None
+}
+
+/// A value of declaration `d` with fields `fs`, thrown and not caught (`spec.reported_as`).
+fn reported_as(v: Value, d: u32, fs: &[Value], p: &mut Process, bodies: &Option<Vec<CodeInfo>>) -> Exception
+    ensures { result ≡ (spec.reported_as bodies.now v d fs.now p.old).0 }
+    ensures { p.new ≡ (spec.reported_as bodies.now v d fs.now p.old).1 }
+{
+    if d == DIVIDEERROR {
+        return Exception::DivideError;
+    }
+    if d == STACKOVERFLOWERROR {
+        return Exception::StackOverflowError;
+    }
+    if d == ERROREXCEPTION {
+        return match message_in(fs) {
+            Some(m) => Exception::ErrorException(m),
+            None => own(v, p),
+        };
+    }
+    if d == UNDEFVARERROR {
+        return match undef_in(fs) {
+            Some((n, s)) => {
+                let scope = if same(&s, b"local") { VarScope::Local } else { VarScope::Main };
+                Exception::UndefVarError(n, scope)
+            }
+            None => own(v, p),
+        };
+    }
+    if d == METHODERROR {
+        return match method_in(fs) {
+            Some((f, vs, w)) => no_method(&f, &vs, w, p, bodies),
+            None => own(v, p),
+        };
+    }
+    own(v, p)
+}
+
+/// An exception that leaves the program, after either evaluator, where it becomes an event (`spec.reported`): what a
+/// program threw becomes the exception that Verne prints. One that is Julia's own gets back what its value doesn't hold
+/// (a `MethodError`'s candidates, worked out now, as rc1 does).
+pub fn uncaught(e: Exception, p: &mut Process, bodies: &Option<Vec<CodeInfo>>) -> Exception
+    ensures { result ≡ (spec.reported bodies.now e p.old).0 }
+    ensures { p.new ≡ (spec.reported bodies.now e p.old).1 }
+{
+    let v = match e {
+        Exception::Raised(v) => v,
+        other => return other,
+    };
+    if let Value::Instance(d, _, t) = &v {
+        if let Value::Tuple(fs) = t.as_ref() {
+            let copy = v.clone();
+            return reported_as(copy, *d, fs, p, bodies);
+        }
+    }
+    own(v, p)
+}
+
+/// A program's end: an uncaught exception is its trace's last event (`spec.ended`).
+fn ended(r: Run, p: Process, bodies: &Option<Vec<CodeInfo>>) -> (Run, Process)
+    ensures { result ≡ spec.ended bodies.now r p }
+{
+    let mut p = p;
+    match r {
+        Run::Finished(Outcome::Thrown(e)) => {
+            let e = uncaught(e, &mut p, bodies);
+            p.trace.push(Event::Uncaught(e.clone()));
+            (Run::Finished(Outcome::Thrown(e)), p)
+        }
+        other => (other, p),
     }
 }
 
@@ -1049,8 +1228,8 @@ pub fn run_from(ci: &CodeInfo, fuel: u64, start_at: usize, m: &mut Machine, dept
             Stepped::Done(Control::Jump(l)) => i = l,
             Stepped::Done(Control::Returned(v)) => return Run::Finished(Outcome::Ok(v)),
             Stepped::Fail(e) => match catch_in(e, m) {
-                Ok(l) => i = l,
-                Err(e) => return Run::Finished(Outcome::Thrown(e)),
+                Caught::At(l) => i = l,
+                Caught::Not(e) => return Run::Finished(Outcome::Thrown(e)),
             },
         }
         f -= 1;
@@ -1298,14 +1477,8 @@ fn s_call(ci: &CodeInfo, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Co
     if is_kwcall(&f[0]) {
         return ready(kwcall(ci, args, m));
     }
-    if is_rethrow(&f[0]) & (args.len() == 0) {
-        return SValued::Fail(rethrow(m));
-    }
-    if (is_rethrow(&f[0]) | is_throw(&f[0])) & (args.len() == 1) {
-        return match read(ci, &args[0], m) {
-            Outcome::Ok(v) => SValued::Fail(throw_value(is_rethrow(&f[0]), v, m)),
-            Outcome::Thrown(e) => SValued::Fail(e),
-        };
+    if throws(&f[0], args) {
+        return ready(throw_call(ci, &f[0], args, m));
     }
     if by_name(&f[0]) {
         return ready(builtin_call(ci, &f[0], args, m));
@@ -1430,17 +1603,19 @@ fn deliver(dest: Dest, v: Value, m: &mut Machine) -> Stepped
     }
 }
 
-/// SPIKE rfc02-b1: a throw in the running activation: it catches it, or the callers are popped until one does,
-/// or the run ends. Every exception goes this way, a limit's too.
-fn raised(e: Exception, s: &mut State) -> Option<Run> {
+/// A throw in the running activation (`spec.raise`): it catches it, or the callers are popped until one does, or the
+/// run ends. Every exception goes this way, a limit's too.
+fn raised(e: Exception, s: &mut State) -> Option<Run>
+    ensures { spec.as_moved result s.new ≡ spec.raise (spec.State.code s.old) (spec.State.fuel s.old) (spec.State.callers s.old) e (spec.State.m s.old) }
+{
     let mut thrown = e;
-    loop {
+    'unwind: loop {
         match catch_in(thrown, &mut s.m) {
-            Ok(l) => {
+            Caught::At(l) => {
                 s.pc = l;
                 return None;
             }
-            Err(e) => thrown = e,
+            Caught::Not(e) => thrown = e,
         }
         match s.callers.pop() {
             None => return Some(Run::Finished(Outcome::Thrown(thrown))),
@@ -1638,15 +1813,7 @@ pub fn s_run_program(fuel: u64, ci: &CodeInfo, bodies: Vec<CodeInfo>) -> (Run, P
         Run::Finished(Outcome::Thrown(Exception::Exhausted)) => Run::OutOfFuel,
         other => other,
     };
-    let mut p = s.m.process;
-    match r {
-        Run::Finished(Outcome::Thrown(e)) => {
-            let e = uncaught(e, &mut p, &prog);
-            p.trace.push(Event::Uncaught(e.clone()));
-            (Run::Finished(Outcome::Thrown(e)), p)
-        }
-        other => (other, p),
-    }
+    ended(r, s.m.process, &prog)
 }
 
 /// `CodeInfo` run in a process (`spec.eval_ir`).
@@ -1690,15 +1857,7 @@ pub fn run_program(fuel: u64, ci: &CodeInfo, bodies: Vec<CodeInfo>) -> (Run, Pro
         Run::Finished(Outcome::Thrown(Exception::Exhausted)) => Run::OutOfFuel,
         other => other,
     };
-    let mut p = m.process;
-    match r {
-        Run::Finished(Outcome::Thrown(e)) => {
-            let e = uncaught(e, &mut p, &prog);
-            p.trace.push(Event::Uncaught(e.clone()));
-            (Run::Finished(Outcome::Thrown(e)), p)
-        }
-        other => (other, p),
-    }
+    ended(r, m.process, &prog)
 }
 
 /// Which evaluator runs code (#921): the recursion (`eval_ir`, `eval_ir_in`, `run_program`) or the machine
@@ -1749,15 +1908,8 @@ pub fn run_program_by(root: Root, fuel: u64, ci: &CodeInfo, bodies: Vec<CodeInfo
 pub fn run_ir(fuel: u64, ci: &CodeInfo) -> (Run, Process)
     ensures { result ≡ spec.run_ir fuel ci.now }
 {
-    let (r, mut p) = eval_ir(fuel, ci, start());
-    match r {
-        Run::Finished(Outcome::Thrown(e)) => {
-            let e = uncaught(e, &mut p, &None);
-            p.trace.push(Event::Uncaught(e.clone()));
-            (Run::Finished(Outcome::Thrown(e)), p)
-        }
-        other => (other, p),
-    }
+    let (r, p) = eval_ir(fuel, ci, start());
+    ended(r, p, &None)
 }
 
 fn copy_bytes(bytes: &[u8]) -> Vec<u8>

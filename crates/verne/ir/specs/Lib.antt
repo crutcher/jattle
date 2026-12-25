@@ -77,6 +77,13 @@ pub data Stmt : Type 0 where
   -- Julia's `Expr(:new, T, args…)` (#740): an instance of the struct the first operand's value is, its
   -- fields the rest's values. It has a value.
   new_struct : List Operand → Stmt
+  -- Handlers (M10, RFC 02): `enter l` opens one, whose catch block starts at statement `l`; its value is how many
+  -- exceptions were being handled then. `leave js` closes those that the `enter`s `js` opened; `pop_exception j`
+  -- ends the handling of what was caught since `enter` `j`; `the_exception` is the one being handled.
+  enter : ℕ → Stmt
+  leave : List ℕ → Stmt
+  pop_exception : ℕ → Stmt
+  the_exception : Stmt
 
 pub record CodeInfo : Type 0 where
   pub code : List Stmt
@@ -97,6 +104,8 @@ has_value (call xs) = true
 has_value (new_struct xs) = true
 has_value (atom x) = true
 has_value (isdefined s) = true
+has_value (enter l) = true
+has_value the_exception = true
 has_value other = false
 
 -- Whether a statement ends a path: control can't run past it.
@@ -130,6 +139,7 @@ mark j s ms = cond (eqb s j || eqb s 0) ms (set ms (s - 1) true)
 abbrev pub spread : ℕ → ℕ → Stmt → List Bool → List Bool
 spread j p (goto l) ms = mark j l ms
 spread j p (gotoifnot c l) ms = mark j l (mark j (p + 1) ms)
+spread j p (enter l) ms = mark j l (mark j (p + 1) ms)
 spread j p (ret x) ms = ms
 spread j p unreachable ms = ms
 spread j p other ms = mark j (p + 1) ms
@@ -157,6 +167,7 @@ dominates code j i = not (get_or (avoiding code j) (i - 1) false)
 abbrev pub follows : ℕ → Stmt → ℕ → Bool
 follows p (goto l) q = eqb q l
 follows p (gotoifnot c l) q = eqb q (p + 1) || eqb q l
+follows p (enter l) q = eqb q (p + 1) || eqb q l
 follows p (ret x) q = false
 follows p unreachable q = false
 follows p other q = eqb q (p + 1)
@@ -224,6 +235,10 @@ stmt_ok code n i (declare_struct t s m fs ts) = operand_ok code n i s && operand
 stmt_ok code n i (new_struct xs) = operands_ok code n i xs
 stmt_ok code n i (define_method f ts b) = operands_ok code n i ts
 stmt_ok code n i latestworld = true
+stmt_ok code n i (enter l) = label_ok code l
+stmt_ok code n i (leave js) = true
+stmt_ok code n i (pop_exception j) = leb 1 j && ltb j i
+stmt_ok code n i the_exception = true
 
 -- The statements from `i` on.
 abbrev pub stmts_ok : List Stmt → ℕ → ℕ → List Stmt → Bool
@@ -263,7 +278,7 @@ Rhs-fields (rhs_atom x) = inr (inl (x, tt))
 abbrev pub Stmt-fields : Stmt →
     (List Operand × Unit {0}) ⊎ ((Operand × Unit {0}) ⊎ ((Target × (Rhs × Unit {0})) ⊎ ((ℕ × Unit {0}) ⊎
     ((Operand × (ℕ × Unit {0})) ⊎ ((Operand × Unit {0}) ⊎ (Unit {0} ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎
-    ((List ℕ × Unit {0}) ⊎ ((List ℕ × (List Operand × (ℕ × Unit {0}))) ⊎ (Unit {0} ⊎ ((List ℕ × (Operand × Unit {0})) ⊎ ((List ℕ × (Operand × (Bool × (List (List ℕ) × (List Operand × Unit {0}))))) ⊎ ((List Operand × Unit {0}) ⊎ ⊥))))))))))))))
+    ((List ℕ × Unit {0}) ⊎ ((List ℕ × (List Operand × (ℕ × Unit {0}))) ⊎ (Unit {0} ⊎ ((List ℕ × (Operand × Unit {0})) ⊎ ((List ℕ × (Operand × (Bool × (List (List ℕ) × (List Operand × Unit {0}))))) ⊎ ((List Operand × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((List ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ (Unit {0} ⊎ ⊥))))))))))))))))))
 Stmt-fields (call xs) = inl (xs, tt)
 Stmt-fields (atom x) = inr (inl (x, tt))
 Stmt-fields (assign t r) = inr (inr (inl (t, (r, tt))))
@@ -279,3 +294,7 @@ Stmt-fields latestworld = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr 
 Stmt-fields (declare_type t s) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (t, (s, tt))))))))))))))
 Stmt-fields (declare_struct t s m fs ts) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (t, (s, (m, (fs, (ts, tt))))))))))))))))))
 Stmt-fields (new_struct xs) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (xs, tt)))))))))))))))
+Stmt-fields (enter l) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (l, tt))))))))))))))))
+Stmt-fields (leave js) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (js, tt)))))))))))))))))
+Stmt-fields (pop_exception j) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (j, tt))))))))))))))))))
+Stmt-fields the_exception = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl tt))))))))))))))))))
