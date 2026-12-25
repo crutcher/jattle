@@ -25,7 +25,13 @@ for n in UN
     push!(specs, (n, ALL, 1)); push!(specs, (n, ALL, 0))
 end
 for n in ("+", "*", "&", "|", "xor", "⊻", "÷", "div", "%", "rem", "mod", "fld", "cld")
-    push!(specs, (n, NUM, 3))
+    push!(specs, (n, ALL, 3))
+end
+for n in ("Float64", "Int64", "Bool")
+    push!(specs, (n, ALL, 2)); push!(specs, (n, ALL, 3))
+end
+for n in ("+", "*")
+    push!(specs, (n, NUM, 4))
 end
 for n in ("println", "print")
     push!(specs, (n, ALL, 0)); push!(specs, (n, ALL, 1)); push!(specs, (n, ALL, 2)); push!(specs, (n, ALL, 3))
