@@ -14,7 +14,7 @@ use crate::closest::closest;
 use crate::eval::base_name;
 use lexer::scan::same;
 use crate::define;
-use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Cell, Defs, Event, Process};
+use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Cell, Defs, Event, Observer, Process};
 use dispatch::{dispatch_cached, new_cache, Dispatched};
 use types::show::{push_decl_name, valid_name};
 use types::type_of::{lookup_tuple, type_value};
@@ -804,31 +804,64 @@ fn new_cell(i: usize, d: u32, n: Vec<u8>, vs: &[Value], m: &mut Machine) -> Step
     Stepped::Done(Control::Next)
 }
 
-/// A body entered, run by recursion (`spec.run_called (spec.runner bodies depth fuel)`): the program's
-/// body `k - 1`, in the callee's first frame `fr`, in the caller's world, with the process; one level
-/// down, or `StackOverflowError` at none left. Its value or exception is given back, and running out of
-/// fuel inside it is `Exhausted`.
-fn run_body(k: usize, fr: Frame, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64) -> Valued
+/// From statement `start`, with `fuel` steps (`spec.run_from`): the recursion through the collecting
+/// binding (`run_from_to`), whose events, kept in order (`prs.hear_all-append`), go back into the
+/// process.
+pub fn run_from(ci: &CodeInfo, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>) -> Run
+    ensures { result ≡ (spec.run_from_with (spec.runner bodies.now depth) bodies.now ci.now fuel start_at m.old).0 }
+    ensures { m.new ≡ (spec.run_from_with (spec.runner bodies.now depth) bodies.now ci.now fuel start_at m.old).1 }
+{
+    let mut heard: Vec<Event> = Vec::new();
+    let r = run_from_to(ci, fuel, start_at, m, depth, bodies, &mut heard);
+    m.process.trace = heard;
+    r
+}
+
+// ---- The recursion through a binding (#921): each step's events go to an `Observer` as the step ends
+
+/// A machine's events handed to the binding `obs`, leaving it quiet (`spec.quiet_m`).
+fn hear_trace<O: Observer>(m: &mut Machine, obs: &mut O)
+    ensures { m.new ≡ spec.quiet_m m.old }
+    ensures heard { O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old) (spec.trace_m m.old) }
+{
+    let mut out: Vec<Event> = Vec::new();
+    core::mem::swap(&mut out, &mut m.process.trace);
+    obs.hear(out);
+}
+
+/// `run_body` through a binding: the body entered and run by `run_from_to`, whose steps hand their events
+/// to `obs`; every event of the machine's, its own before the call's included, goes there.
+fn run_body_to<O: Observer>(k: usize, fr: Frame, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64, obs: &mut O) -> Valued
     ensures { result ≡ (spec.run_called (spec.runner bodies.now depth fuel) bodies.now (spec.enter k fr) m.old).0 }
-    ensures { m.new ≡ (spec.run_called (spec.runner bodies.now depth fuel) bodies.now (spec.enter k fr) m.old).1 }
+    ensures { m.new ≡ spec.quiet_m (spec.run_called (spec.runner bodies.now depth fuel) bodies.now (spec.enter k fr) m.old).1 }
+    ensures heard {
+        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
+            (spec.trace_m (spec.run_called (spec.runner bodies.now depth fuel) bodies.now (spec.enter k fr) m.old).1)
+    }
 {
     let bs = match bodies {
         Some(bs) => bs,
-        None => return Valued::Fail(Exception::Unsupported),
+        None => {
+            hear_trace(m, obs);
+            return Valued::Fail(Exception::Unsupported);
+        }
     };
     if k == 0 {
+        hear_trace(m, obs);
         return Valued::Fail(Exception::Unsupported);
     }
     if k - 1 >= bs.len() {
+        hear_trace(m, obs);
         return Valued::Fail(Exception::Unsupported);
     }
     let body = &bs[k - 1];
     let mut callee = Machine { frame: fr, process: empty_process(), world: m.world };
     core::mem::swap(&mut callee.process, &mut m.process);
     let r = if depth == 0 {
+        hear_trace(&mut callee, obs);
         Run::Finished(Outcome::Thrown(Exception::StackOverflowError))
     } else {
-        run_from(body, fuel, 1, &mut callee, depth - 1, bodies)
+        run_from_to(body, fuel, 1, &mut callee, depth - 1, bodies, obs)
     };
     core::mem::swap(&mut callee.process, &mut m.process);
     match r {
@@ -838,34 +871,55 @@ fn run_body(k: usize, fr: Frame, m: &mut Machine, depth: u32, bodies: &Option<Ve
     }
 }
 
-/// Statement `i`, run (`spec.step`): the machine's step (`s_step`, shared), then a body it enters run by
-/// recursion (`run_body`), and the value delivered where it goes (`lemmas/Machine.antt`'s `step-factor`).
-pub fn step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64) -> Stepped
+/// Statement `i` run by the recursion through a binding (`spec.step_with`): the machine's step, a body it
+/// enters run by `run_body_to`, and the value delivered; the step's events go to `obs` as it ends.
+fn step_to<O: Observer>(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64, obs: &mut O) -> Stepped
     ensures { result ≡ (spec.step_with (spec.runner bodies.now depth fuel) bodies.now ci.now i st.now m.old).0 }
-    ensures { m.new ≡ (spec.step_with (spec.runner bodies.now depth fuel) bodies.now ci.now i st.now m.old).1 }
+    ensures { m.new ≡ spec.quiet_m (spec.step_with (spec.runner bodies.now depth fuel) bodies.now ci.now i st.now m.old).1 }
+    ensures heard {
+        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
+            (spec.trace_m (spec.step_with (spec.runner bodies.now depth fuel) bodies.now ci.now i st.now m.old).1)
+    }
 {
     match s_step(ci, i, st, m, bodies) {
-        SStepped::Done(SControl::Plain(c)) => Stepped::Done(c),
-        SStepped::Done(SControl::Call(k, fr, dest)) => match run_body(k, fr, m, depth, bodies, fuel) {
-            Valued::Done(v) => deliver(dest, v, m),
+        SStepped::Done(SControl::Plain(c)) => {
+            hear_trace(m, obs);
+            Stepped::Done(c)
+        }
+        SStepped::Done(SControl::Call(k, fr, dest)) => match run_body_to(k, fr, m, depth, bodies, fuel, obs) {
+            Valued::Done(v) => {
+                let r = deliver(dest, v, m);
+                hear_trace(m, obs);
+                r
+            }
             Valued::Fail(e) => Stepped::Fail(e),
         },
-        SStepped::Fail(e) => Stepped::Fail(e),
+        SStepped::Fail(e) => {
+            hear_trace(m, obs);
+            Stepped::Fail(e)
+        }
     }
 }
 
-/// From statement `start`, with `fuel` steps (`spec.run_from`).
-pub fn run_from(ci: &CodeInfo, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>) -> Run
+/// From statement `start` with `fuel` steps, by the recursion through a binding (`spec.run_from_with`): the
+/// machine's events so far go to `obs` first, then each step's as it ends, so none waits for the run's
+/// end, and the machine is left quiet. Through the collecting binding it is `run_from`.
+pub fn run_from_to<O: Observer>(ci: &CodeInfo, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, obs: &mut O) -> Run
     ensures { result ≡ (spec.run_from_with (spec.runner bodies.now depth) bodies.now ci.now fuel start_at m.old).0 }
-    ensures { m.new ≡ (spec.run_from_with (spec.runner bodies.now depth) bodies.now ci.now fuel start_at m.old).1 }
+    ensures { m.new ≡ spec.quiet_m (spec.run_from_with (spec.runner bodies.now depth) bodies.now ci.now fuel start_at m.old).1 }
+    ensures heard {
+        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
+            (spec.trace_m (spec.run_from_with (spec.runner bodies.now depth) bodies.now ci.now fuel start_at m.old).1)
+    }
 {
+    hear_trace(m, obs);
     let mut f = fuel;
     let mut i = start_at;
     while f > 0 {
         if (i == 0) | (i > ci.code.len()) {
             return Run::Finished(Outcome::Thrown(Exception::Unsupported));
         }
-        match step(ci, i, &ci.code[i - 1], m, depth, bodies, f - 1) {
+        match step_to(ci, i, &ci.code[i - 1], m, depth, bodies, f - 1, obs) {
             Stepped::Done(Control::Next) => i += 1,
             Stepped::Done(Control::Jump(l)) => i = l,
             Stepped::Done(Control::Returned(v)) => return Run::Finished(Outcome::Ok(v)),
@@ -1438,22 +1492,52 @@ pub fn eval_ir(fuel: u64, ci: &CodeInfo, p: Process) -> (Run, Process)
     (r, m.process)
 }
 
-/// A statement's code run in a process with the program's bodies (#656, `spec.eval_ir_in`): the run
-/// sees none in its process, and they come back after.
-pub fn eval_ir_in(fuel: u64, ci: &CodeInfo, p: Process) -> (Run, Process)
-    ensures { result ≡ spec.eval_ir_in fuel ci.now p }
+/// `CodeInfo` run in a process (`spec.eval_ir`), by the recursion through the binding `obs` (#921): its
+/// events go to `obs` as each step ends, and the process comes back quiet.
+pub fn eval_ir_to<O: Observer>(fuel: u64, ci: &CodeInfo, p: Process, obs: &mut O) -> (Run, Process)
+    ensures { result.0 ≡ (spec.eval_ir fuel ci.now p).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir fuel ci.now p).1 }
+    ensures heard {
+        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old) (prs.Process.trace (spec.eval_ir fuel ci.now p).1)
+    }
+{
+    let mut m = entry(ci, p);
+    let r = run_from_to(ci, fuel, 1, &mut m, depth(), &None, obs);
+    (r, m.process)
+}
+
+/// A statement's code run in a process with the program's bodies (#656, `spec.eval_ir_in`), by the
+/// recursion through the binding `obs` (#921): the run sees no bodies in its process, and they come back
+/// after; its events go to `obs` as each step ends, and the process comes back quiet.
+pub fn eval_ir_in_to<O: Observer>(fuel: u64, ci: &CodeInfo, p: Process, obs: &mut O) -> (Run, Process)
+    ensures { result.0 ≡ (spec.eval_ir_in fuel ci.now p).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_in fuel ci.now p).1 }
+    ensures heard {
+        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old) (prs.Process.trace (spec.eval_ir_in fuel ci.now p).1)
+    }
 {
     let mut p = p;
     let mut bodies: Option<Vec<CodeInfo>> = None;
     core::mem::swap(&mut bodies, &mut p.bodies);
     let mut m = entry(ci, p);
-    let r = run_from(ci, fuel, 1, &mut m, depth(), &bodies);
+    let r = run_from_to(ci, fuel, 1, &mut m, depth(), &bodies, obs);
     let r = match r {
         Run::Finished(Outcome::Thrown(Exception::Exhausted)) => Run::OutOfFuel,
         other => other,
     };
     let mut q = m.process;
     q.bodies = bodies;
+    (r, q)
+}
+
+/// A statement's code run in a process with the program's bodies (#656, `spec.eval_ir_in`): the recursion
+/// through the collecting binding, whose events go back into the process.
+pub fn eval_ir_in(fuel: u64, ci: &CodeInfo, p: Process) -> (Run, Process)
+    ensures { result ≡ spec.eval_ir_in fuel ci.now p }
+{
+    let mut heard: Vec<Event> = Vec::new();
+    let (r, mut q) = eval_ir_in_to(fuel, ci, p, &mut heard);
+    q.trace = heard;
     (r, q)
 }
 

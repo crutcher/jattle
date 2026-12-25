@@ -76,12 +76,12 @@ roots. Dispatch is shared too: `s_apply` finds the method and builds its frame (
 or `enter k fr`). What differs is only what is done with an `enter`:
 
 - the recursion runs the body there, by `run_called` (the spec's `apply` is `s_apply` then
-  `run_called`), and the code's `step` calls `run_body`;
+  `run_called`), and the code's `step_to` calls `run_body_to`;
 - the machine pushes it (`moved`'s `s_call` case).
 
 `step-factor` (`lemmas/Machine.antt`) states it: the recursion's `step_with` is `s_step`, then
-`run_control` (a push run by recursion, its value put at its `Dest` by `deliver`). The code's `step` is
-proved against `step_with` through it. What is not shared is each root's driver: `run_from` with its
+`run_control` (a push run by recursion, its value put at its `Dest` by `deliver`). The code's `step_to` is
+proved against `step_with` through it. What is not shared is each root's driver: `run_from_to` with its
 recursive call, and `s_run` with its callers' list.
 
 ## Two roots
@@ -131,6 +131,15 @@ A `State` is a value, so a run can stop after any number of moves and go on late
   recursion can't pause inside a statement, since a waiting caller lives on the host's stack; there
   `advance` runs a whole top-level statement, and its events come out at the statement's end, still in
   order. So the recursion is eager at statement boundaries only.
+- **The recursion through a binding** (the maintainer's decision on #921: keep the recursion, and give it
+  the environment binding). The recursion still can't pause, but it needn't: it runs with an `Observer`,
+  the binding's operation for effects (`crates/verne/eval/src/process.rt`), and `run_from_to` hands each
+  step's events to it as the step ends, at every depth of calls. So through a binding that writes them out,
+  each event reaches the outside before the next step, in order, as on the machine. What a binding keeps
+  is its own (`hear_all` of its `hear_one`: Writer's `tell` into any state); the collecting binding,
+  `Vec<Event>`, keeps the list, and through it the recursion is today's (`run_from`, `eval_ir_in`). The
+  proof rests on the recursion being blind to its trace too (`blind-runner`, `run_from_with-quiet`), and
+  through any binding both roots hear the same events (`s_eval_ir_in-heard`).
 - `whole_of` doesn't say which root runs it: the two agree exactly (`run_code-closed`, from
   `s_eval_ir-flat` and `s_eval_ir_in-agrees`). Fuel is counted the same on both, so nothing here needs
   agreement "up to fuel".

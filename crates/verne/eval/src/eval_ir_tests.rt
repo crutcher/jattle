@@ -6,9 +6,9 @@ use base::values::{Exception, Outcome, Value, VarScope};
 use expect::{elements_are, eq, is_empty, some, expect_that_pure, prove_that, Env, Failure, Log, Rng};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 
-use crate::eval_ir::{entry, eval_ir, room, run_ir, run_program, s_listen, s_run_program, start_state, take_events, Run};
+use crate::eval_ir::{entry, eval_ir, eval_ir_in, eval_ir_in_to, room, run_ir, run_program, s_listen, s_run_program, start_state, take_events, Run};
 use crate::process::start;
-use crate::process::{find, BindingKind, Event, Stream};
+use crate::process::{find, BindingKind, Event, Observer, Stream};
 
 fn base(name: &[u8]) -> Operand {
     Operand::Global(Module::Base, name.to_vec())
@@ -639,6 +639,65 @@ fn pauses_at_each_event() -> u8
                 for k in &pauses {
                     expect_that_pure!(log, *k, eq(1usize));
                 }
+            }
+        }
+        Ok(())
+    }).finish()
+}
+
+/// A binding that keeps each batch it is handed, to show when the events come.
+#[derive(Drop)]
+struct Batches {
+    events: Vec<Event>,
+    sizes: Vec<usize>,
+}
+
+impl Observer for Batches {
+    ghost Heard = { ⊤ };
+
+    ghost heard = { λ _. tt };
+
+    ghost hear_one = { λ _ _. tt };
+
+    fn hear(&mut self, events: Vec<Event>) {
+        let mut events = events;
+        if events.len() > 0 {
+            self.sizes.push(events.len());
+        }
+        self.events.append(&mut events);
+    }
+}
+
+/// The recursion through a binding (#921): each `println` of a loop is handed on by itself, as its step
+/// ends, and not at the run's end; the binding hears the trace, in order, and the process comes back
+/// quiet. Through the collecting binding it is `eval_ir_in`.
+#[test]
+#[partial]
+fn the_recursion_hands_each_event_on() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // i = 1; while i <= 3; println(i); i = i + 1; end; return i
+        let mut s = Vec::new();
+        s.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(int(1))));
+        s.push(call(base(b"<="), vec![Operand::Slot(1), int(3)]));
+        s.push(Stmt::GotoIfNot(Operand::Ssa(2), 8));
+        s.push(call(base(b"println"), vec![Operand::Slot(1)]));
+        s.push(call(base(b"+"), vec![Operand::Slot(1), int(1)]));
+        s.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(Operand::Ssa(5))));
+        s.push(Stmt::Goto(2));
+        s.push(Stmt::Ret(Operand::Slot(1)));
+        let ci = code(s, &[b"i"]);
+        for fuel in &[1000u64, 9] {
+            let (whole, p) = eval_ir_in(*fuel, &ci, start());
+            let mut seen = Batches { events: Vec::new(), sizes: Vec::new() };
+            let (r, q) = eval_ir_in_to(*fuel, &ci, start(), &mut seen);
+            expect_that_pure!(log, r, eq(whole));
+            expect_that_pure!(log, q.trace, is_empty());
+            expect_that_pure!(log, seen.events, eq(p.trace));
+            for k in &seen.sizes {
+                expect_that_pure!(log, *k, eq(1usize));
             }
         }
         Ok(())
