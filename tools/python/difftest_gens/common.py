@@ -851,6 +851,22 @@ DEF_FORMS = {
 }
 
 
+def mentions(tree, name):
+    """How many times `name` is written in `tree`."""
+    if isinstance(tree, Node):
+        return sum(mentions(x, name) for x in tree.children)
+    return 1 if tree.text == name else 0
+
+
+def swap(tree, old, new):
+    """`tree` with the subtree `old` (that very one) replaced by `new`."""
+    if tree is old:
+        return new
+    if isinstance(tree, Node):
+        return Node(tree.head, tuple(swap(x, old, new) for x in tree.children))
+    return tree
+
+
 # Annotation macros on a definition, and hints alone in a body (#2077): lowering drops them.
 DEF_ANNOTATION_MACROS = ["(macrocall (macro_name inline) ?d)", "(macrocall (macro_name noinline) ?d)",
                          "(macrocall (. Base (macro_name propagate_inbounds)) ?d)"]
@@ -1028,6 +1044,13 @@ def gen_def_run_program(c):
         else:
             tree = T("(function ?sig (block (if ?c (block (return ?early))) ?body))").fill(
                 sig=sig, body=body, c=expr("Bool", 1, scope), early=expr(gives, 1, scope))
+        # Now and then a typed parameter that nothing reads is unnamed, `::T` (#2078).
+        for x in typed:
+            inner = x.children[0] if isinstance(x, Node) and x.head == "..." else x
+            if isinstance(inner, Node) and inner.head == "::-i" and mentions(tree, inner.children[0].text) == 1 \
+                    and c.draw(4) == 4:
+                unnamed = T("(::-pre ?t)").fill(t=inner.children[1])
+                tree = swap(tree, inner, unnamed)
         calls.setdefault(me, set()).update(called)
         # A definition with the same annotations replaces the one before.
         signatures[me, tuple(annotated)] = [(me, a, gives) for a in accepts]

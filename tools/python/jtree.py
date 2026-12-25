@@ -226,7 +226,7 @@ def _prec(t):
     if h in ("call-pre", "juxtapose", "&"):
         # `4y ^ 2` is `4 * (y ^ 2)`: juxtaposition binds like a prefix operator, looser than `^`.
         return P_UNARY
-    if h == "::-i":
+    if h in ("::-i", "::-pre"):
         return P_DECL
     if h == "tuple":
         return 0
@@ -443,6 +443,9 @@ def _src(t, draw, indent=0):
         return left + (right if right[:1] == "(" or named and not joins else "(" + right + ")")
     if h == "::-i":
         return _wrap(c[0], P_DECL, draw, strict=True) + "::" + _wrap(c[1], P_DECL, draw, strict=True)
+    if h == "::-pre":
+        # An unnamed parameter, `::T` (#2078).
+        return "::" + _wrap(c[0], P_DECL, draw, strict=True)
     if h == "curly":
         return _src(c[0], draw) + "{" + _join([_src(x, draw) for x in c[1:]]) + "}"
     if h == "ref":
