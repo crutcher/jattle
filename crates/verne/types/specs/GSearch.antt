@@ -309,6 +309,8 @@ verdict_open st ds g ρ a b GaveUp = ⊤
 -- one (#1679, `sub_mixed`): a left binder is below a closed type its upper bound is below, anything is
 -- below `Any`, and a right binder may take a closed candidate, a closed part of the left body or a right
 -- binder's closed upper bound, which a closed part on the left is then compared with by `is_sub`. A right
+-- binder that took a left binder is above a closed type or another left binder below that one's lower
+-- bound, where Julia's diagonal rule allows (#1788). A right
 -- inner `UnionAll` in a covariant position is Julia's ∃ variable there: its binder takes a left binder or
 -- a candidate as a right run's binder does (`ropen_node`).
 
@@ -401,14 +403,36 @@ abbrev pub lsub_node : List Node → List Decl → List LInfo → gstore-GNode �
 lsub_node st ds ia (BVar i) d = is_top st d || elim (get_elem? ia i) [ | some q ↦ is_sub st ds q.1 d | none ↦ false ]
 lsub_node st ds ia n d = is_top st d
 
--- A left node below a right one that reads as a closed type, in a covariant position: against a closed
--- node, `lsub_node`; against a right binder that took a closed type, only a closed node, by `is_sub`.
--- A left binder there would make the right binder's value a binder, which Julia treats apart (a
--- diagonal right binder above a left binder isn't a leaf; `close_search`).
-abbrev pub sub_mixed : List Node → List Decl → List LInfo → List (Option ℕ) → gstore-GNode → gstore-GNode → Bool
-sub_mixed st ds ia cm nx (Closed d) = lsub_node st ds ia nx d
-sub_mixed st ds ia cm (Closed c) (BVar k) = elim (rclosed cm (BVar k)) [ | some d ↦ is_sub st ds c d | none ↦ false ]
-sub_mixed st ds ia cm nx ny = false
+-- The facts of the left binder a right binder's map entry names (`suc i` for left binder `i`).
+abbrev pub left_of : List LInfo → ℕ → Option LInfo
+left_of ia zero = none
+left_of ia (suc i) = get_elem? ia i
+
+-- The facts of the left binder that right binder `k` took, under the map `mp` (#1788).
+abbrev pub rleft : List LInfo → List ℕ → ℕ → Option LInfo
+rleft ia mp k = elim (get_elem? mp k) [ | some p ↦ left_of ia p | none ↦ none ]
+
+-- A left node below a right one, in a covariant position, where one side is closed or the two are
+-- different binders: against a closed node, `lsub_node`; against a right binder that took a closed type,
+-- only a closed node, by `is_sub`. A left binder there would make the right binder's value a binder,
+-- which Julia treats apart (a diagonal right binder above a left binder isn't a leaf; `close_search`).
+-- Against a right binder that took left binder `T` (#1788): a closed type below `T`'s lower bound, and
+-- another left binder whose upper bound is below it. Julia joins what such a right binder is above
+-- (`simple_join`, S:969): `T` alone where the closed type is `T`'s lower bound, else a union, which a
+-- diagonal right binder with a leaf lower bound refuses (S:2015–2029). Such a binder takes only a left
+-- binder that takes only leaves (`takes`), so where `T` does, a closed type must be its lower bound and
+-- another left binder is refused.
+abbrev pub sub_mixed : List Node → List Decl → List LInfo → List (Option ℕ) → List ℕ → gstore-GNode → gstore-GNode → Bool
+sub_mixed st ds ia cm mp nx (Closed d) = lsub_node st ds ia nx d
+sub_mixed st ds ia cm mp (Closed c) (BVar k) = elim (rclosed cm (BVar k)) [
+  | some d ↦ is_sub st ds c d
+  | none ↦ elim (rleft ia mp k) [ | some q ↦ is_sub st ds c q.0 && (not q.2 || eqb c q.0) | none ↦ false ]
+]
+sub_mixed st ds ia cm mp (BVar j) (BVar k) = elim (rleft ia mp k) [
+  | some q ↦ not q.2 && elim (get_elem? ia j) [ | some p ↦ is_sub st ds p.1 q.0 | none ↦ false ]
+  | none ↦ false
+]
+sub_mixed st ds ia cm mp nx ny = false
 
 -- Equal, where the left node is closed and the right one a right binder that took a closed type.
 abbrev pub eq_mixed : List (Option ℕ) → gstore-GNode → gstore-GNode → Bool
@@ -443,7 +467,7 @@ sub_pair R E st ds mp nx ny = false
 abbrev pub sub_right : (ℕ → ℕ → ℕ → ℕ → Bool) → (ℕ → ℕ → Bool) → List Node → List Decl → List LInfo → List (Option ℕ) → List ℕ → ℕ → ℕ → ℕ → ℕ
     → gstore-GNode → gstore-GNode → Bool
 sub_right B E st ds ia cm mp fa fb x y nx (GUnion ys) = any_by (λ k. B (suc fa) fb x k) ys
-sub_right B E st ds ia cm mp fa fb x y nx ny = sub_pair (B fa fb) E st ds mp nx ny || sub_mixed st ds ia cm nx ny
+sub_right B E st ds ia cm mp fa fb x y nx ny = sub_pair (B fa fb) E st ds mp nx ny || sub_mixed st ds ia cm mp nx ny
 
 -- `nx` at `x` below `ny` at `y`: a union on the left by each member, else `sub_right`.
 abbrev pub sub_node : (ℕ → ℕ → ℕ → ℕ → Bool) → (ℕ → ℕ → Bool) → List Node → List Decl → List LInfo → List (Option ℕ) → List ℕ → ℕ → ℕ → ℕ → ℕ
