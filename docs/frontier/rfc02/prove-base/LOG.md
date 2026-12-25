@@ -29,7 +29,17 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 
 ## Where it stands
 
-11:47 UTC. Kernel, image and claims are done; the claims are reviewed (`review/REVIEW.md`): none is false. `ispow2` (Sonnet, 2 min, 128 lines) and `invmod` (Sonnet, 3 min, 156 lines) are proved and rechecked. `gcd`, `ndigits` and `mod` (all Opus) are at work with the first kit. The second kit is ready: `Local`, `Forget`, `Logic`, `look.sh`, `export/trace.jl`.
+11:50 UTC. **The first five are proved** and rechecked here from nothing. `fld` (Sonnet), `binomial` and `lcm` (Opus) are at work with the second kit; `isqrt` (Sonnet) and `power_by_squaring` (Opus) come next.
+
+| Function | By | Lines | of them machine | Minutes | Checker runs | Kit |
+|---|---|---|---|---|---|---|
+| `ispow2` | Sonnet | 128 | 22 | 2 | 18 | first |
+| `invmod` | Sonnet | 156 | 36 | 3 | 30 | first |
+| `mod` | Opus | 224 | 42 | 3 | 15 | first |
+| `ndigits` | Opus | 242 | 70 | 6 | 22 | first |
+| `gcd` | Opus | 593 | 154, and 183 to join | 8 | 15 to 27 | first |
+
+What repeated in the five reports, most named first: where to stop the machine and how many steps (all five); a tracer (four wrote or wanted one); lemmas about signs and words; `ifelse` on two words, which stops a run (`gcd`, `mod`). The second kit answers each: `look.sh`, `trace.jl`, exported lemmas, `Fast.antt`. `_gcd`'s loop, done again with it, takes 75 lines (`ExampleLoop.antt`).
 
 ## Decisions, with reasons
 
@@ -49,7 +59,7 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 
 ## What is proved or measured, and where
 
-- *Proved:* `Ispow2.antt`, `Invmod.antt`. *Proved, by the lead:* `Local.antt` (a run never looks below its own frames), `Forget.antt` (wiping values out can't change how a run ends), `Logic.antt` (rules for calls and loops).
+- *Proved:* `Ispow2`, `Invmod`, `Gcd`, `Mod`, `Ndigits`. *Proved, by the lead:* `Local.antt` (a run never looks below its own frames), `Forget.antt` (wiping values out can't change how a run ends), `Logic.antt` (rules for calls and loops).
 - *Ran, by the reviewer:* each claim, transcribed over `BigInt`, against rc1 on edge values and 100,000 or more random inputs: no difference.
 
 - *Ran:* 12,989 answers of primitives (`Int64`, `UInt64`, `Int128`, `Int8`, `Float64`, on edge values) and 378 whole runs of the ten functions, computed by the checker and equal to rc1's: `export/run.sh`, then `antt/edges.sh`, 10 s. For runs that throw, only the exception's type is compared. The 17 primitives on types, structs and memory have no edge test of their own; only the runs use them.
@@ -61,4 +71,4 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 
 ## Next step
 
-Read the review; then `mod`, `invmod` and `ndigits`.
+Take the second five in as they come. Then: a function with memory, a licensed fast path, the red team, the report.
