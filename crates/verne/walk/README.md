@@ -29,13 +29,30 @@ bazel-bin/crates/verne/walk/walk_unproved docs/frontier/rfc02/walk/week.jl
 
 A whole session is in [session.txt](../../../docs/frontier/rfc02/walk/session.txt).
 
+## What the words mean
+
+- **A step** is a stop: a line that is about to run, or a call's return into the middle of a line. `goto N` counts them.
+- **`back`** goes to the last line of this call, or of its caller. It depends on the place alone; `undo` goes back over what you typed.
+- **A line's end** is a place too. `break if` is asked when a line starts and when one ends, so a condition that the last line of a call makes true is found, "in the middle of a step".
+- **A default argument** is computed by code of its own, which has the line of the function's definition.
+- **`print`** runs an expression on a copy, with the names in sight. It can't change the run.
+
 ## How it is checked
 
-`docs/frontier/rfc02/walk/laws.sh` tries them on every conformance program: going back after `next` or `into` is where you were; a run that was
-walked about in ends as one that wasn't, and as `verne --machine` does; a saved run, pasted, is the same moment and goes on to the same end.
+All in [docs/frontier/rfc02/walk](../../../docs/frontier/rfc02/walk):
+
+- `laws.sh` tries 18 laws at random points of every conformance program: going back after `next` or `into` is where you were; a run that was
+  walked about in ends as one that wasn't, and as `verne --machine` does; a saved run, pasted, is the same moment and goes on to the same end;
+  what `print x` says is what the next line prints; `run back` finds the breaks that `run` found. `make_programs.py` writes more programs.
+- `against_verne.py` compares output, errors and exit status with the real binary.
+- `lines_against_julia.jl` compares the lines with those of Julia's own lowering.
+- `cases.sh` compares ten kept sessions, each of which was wrong once.
+
 `back` after `next` is only promised from a line's start, and not across the end of a run that threw.
 
 ## Limits
 
+- A saved line is checked against damage, not against a forger: who writes one by hand can put the machine in a state that no program reaches.
 - A pasted line names a version by its format alone. One from another version of Verne is refused if its code or its state differs.
-- A page has the last 5,000 steps at most.
+- A page has the last 4,000 steps at most, and is at most some 24 MB.
+- Going back copies the live state, so it takes longer with many live objects.
