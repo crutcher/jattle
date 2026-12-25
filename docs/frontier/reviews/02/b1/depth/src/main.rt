@@ -1,0 +1,55 @@
+//! SPIKE rfc02-b1: `d(n) = n == 0 ? 0 : 1 + d(n - 1)` by the recursion, on a thread with 8 MiB of stack:
+//! `depth_unproved N` exits 0 if it returns, and is stopped by the system if the stack is too small.
+
+use base::values::{Outcome, Value};
+use eval::eval_ir::{run_program, Run};
+use ir::{CodeInfo, Module, Operand, Stmt};
+use std::env;
+use std::thread;
+
+fn base(name: &[u8]) -> Operand {
+    Operand::Global(Module::Base, name.to_vec())
+}
+
+fn code(stmts: Vec<Stmt>, slots: usize) -> CodeInfo {
+    let mut slotnames: Vec<Vec<u8>> = Vec::new();
+    while slotnames.len() < slots {
+        slotnames.push(b"s".to_vec());
+    }
+    CodeInfo { code: stmts, slotnames, nargs: slots, isva: false, site: None }
+}
+
+fn deep(n: u64) -> bool {
+    let d = Operand::Global(Module::Main, b"d".to_vec());
+    let int = |k: u64| Operand::Literal(Value::Int(k));
+    let body = code(vec![
+        Stmt::Call(vec![base(b"<="), Operand::Slot(2), int(0)]), Stmt::GotoIfNot(Operand::Ssa(1), 4), Stmt::Ret(int(0)),
+        Stmt::Call(vec![base(b"-"), Operand::Slot(2), int(1)]), Stmt::Call(vec![d.clone(), Operand::Ssa(4)]),
+        Stmt::Call(vec![base(b"+"), int(1), Operand::Ssa(5)]), Stmt::Ret(Operand::Ssa(6)),
+    ], 2);
+    let top = code(vec![
+        Stmt::DeclareFunction(b"d".to_vec()), Stmt::LatestWorld,
+        Stmt::DefineMethod(b"d".to_vec(), vec![Operand::Global(Module::Main, b"Int".to_vec())], 0), Stmt::LatestWorld,
+        Stmt::Call(vec![d, int(n)]), Stmt::Ret(Operand::Ssa(5)),
+    ], 0);
+    let (r, _) = run_program(10000000, &top, vec![body]);
+    match r {
+        Run::Finished(Outcome::Ok(Value::Int(k))) => k == n,
+        _ => false,
+    }
+}
+
+#[never_panics]
+#[unconfined]
+fn main() -> u8 {
+    let mut arguments = env::args();
+    let _name = arguments.next_bytes();
+    let mut n: u64 = 0;
+    if let Some(a) = arguments.next_bytes() {
+        for &c in a {
+            n = n * 10 + (c - 48) as u64;
+        }
+    }
+    let (good, _) = thread::join_with_stack(1 << 23, || deep(n), || ());
+    if good { 0 } else { 1 }
+}

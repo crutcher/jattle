@@ -97,6 +97,15 @@ pub enum Stmt {
     DeclareStruct(Vec<u8>, Operand, bool, Vec<Vec<u8>>, Vec<Operand>),
     /// Julia's `new(T, args…)` (#740): the struct's operand, then its fields'. It has a value.
     NewStruct(Vec<Operand>),
+    /// SPIKE rfc02-b1: `enter l`: a handler opens, whose catch block starts at statement `l`. Its value is the
+    /// exception stack's depth, for `PopException`.
+    Enter(usize),
+    /// `leave %i…`: closes the handlers that the `enter`s named opened.
+    Leave(Vec<usize>),
+    /// `pop_exception %i`: the exception stack back to its depth at `enter` `i`.
+    PopException(usize),
+    /// `the_exception`: the exception being handled.
+    TheException,
 }
 
 impl Model for Stmt {
@@ -116,6 +125,11 @@ impl Model for Stmt {
     ghost DeclareType = { specs.declare_type };
     ghost DeclareStruct = { specs.declare_struct };
     ghost NewStruct = { specs.new_struct };
+    // SPIKE rfc02-b1: stand-ins; the spec has no such statements yet.
+    ghost Enter = { specs.goto };
+    ghost Leave = { λ is. specs.unreachable };
+    ghost PopException = { specs.goto };
+    ghost TheException = { specs.unreachable };
 }
 
 /// Names, copied (a struct's fields, #740).
@@ -159,6 +173,8 @@ fn has_value(s: &Stmt) -> bool
         Stmt::NewStruct(_) => true,
         Stmt::Atom(_) => true,
         Stmt::Isdefined(_) => true,
+        Stmt::Enter(_) => true,
+        Stmt::TheException => true,
         _ => false,
     }
 }
@@ -213,6 +229,11 @@ fn spread(j: usize, p: usize, s: &Stmt, ms: &mut Vec<bool>) -> bool
 {
     match s {
         Stmt::Goto(l) => mark(j, *l, ms),
+        Stmt::Enter(l) => {
+            let a = mark(j, p + 1, ms);
+            let b = mark(j, *l, ms);
+            a | b
+        }
         Stmt::GotoIfNot(_, l) => {
             let a = mark(j, p + 1, ms);
             let b = mark(j, *l, ms);
@@ -365,6 +386,11 @@ fn stmt_ok(code: &[Stmt], n: usize, i: usize, s: &Stmt) -> bool
         Stmt::DeclareType(_, s) => operand_ok(code, n, i, s),
         Stmt::DeclareStruct(_, s, _, _, ts) => operand_ok(code, n, i, s) & operands_ok(code, n, i, ts),
         Stmt::NewStruct(xs) => operands_ok(code, n, i, xs),
+        Stmt::Enter(l) => (1 <= *l) & (*l <= code.len()),
+        // SPIKE: M10 has to say that each names an `enter` that dominates it.
+        Stmt::Leave(_) => true,
+        Stmt::PopException(j) => (1 <= *j) & (*j < i),
+        Stmt::TheException => true,
     }
 }
 
@@ -524,6 +550,22 @@ impl Show for Stmt {
                 out.push_decimal(*b as u64);
             }
             Stmt::LatestWorld => out.push(b"latestworld"),
+            Stmt::Enter(l) => {
+                out.push(b"enter #");
+                out.push_decimal(*l as u64);
+            }
+            Stmt::Leave(is) => {
+                out.push(b"leave");
+                for &j in is {
+                    out.push(b" %");
+                    out.push_decimal(j as u64);
+                }
+            }
+            Stmt::PopException(j) => {
+                out.push(b"pop_exception %");
+                out.push_decimal(*j as u64);
+            }
+            Stmt::TheException => out.push(b"the_exception"),
             Stmt::NewStruct(xs) => {
                 out.push(b"new(");
                 let mut first = true;
