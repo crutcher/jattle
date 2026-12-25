@@ -25,10 +25,10 @@ use Rattle.eval.specs.Process as pr
 from Rattle.eval.specs.EvalIr use Machine, Result, finished, out_of_fuel, State, Suspended, Moved, going, stopped, move, s_go, s_run, quiet, weight,
     entry, start_at, depth, out_of_calls, no_method, own, message_in, undef_in, method_in, reported_as, reported, ended, run_program, s_run_program
 from Rattle.eval.specs.Meaning use Writes, refuel, refuel_caller, with_fuel, bare, free_move, trace_of, hushed, Seed, told, grow, shown, meaning, Sight, look, watch, writes, way_back, program,
-    hushed_process, Shows, Unlimited
+    hushed_process, Shows, Unlimited, Ends_as, Overflow
 from Rattle.eval.specs.Lemmas.Fuel use refuel_moved, move-refuel, move-room, s_run-more
 from Rattle.eval.specs.Lemmas.Agree use s_run_program-agrees
-from Rattle.eval.specs.Lemmas.Trace use after_m, after_s, left_after, s_go-after, quiet-after, after, Blind, blind-cond
+from Rattle.eval.specs.Lemmas.Trace use after_m, after_s, after_moved, move-after, left_after, s_go-after, quiet-after, after, Blind, blind-cond
 
 -- ---- Looking at the tree
 
@@ -57,9 +57,6 @@ watch-events ci bs (e ∷ es) x k =
 abbrev pub Seen : CodeInfo → Option (List CodeInfo) → State → Result × Machine → Type 0
 Seen ci bs s x = (k : ℕ) × ((watch k (meaning ci bs s) ≡ (trace_of x.1, some (x.0, hushed x.1)))
   ⊎ ((x.0 ≡ out_of_fuel) × (watch k (meaning ci bs s) ≡ (trace_of x.1, none))))
-
-abbrev pub Overflow : Result → Type 0
-Overflow r = r ≡ finished (thrown stack_overflow)
 
 seen-start : (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) → trace_of (State.m s) ≡ [] → Seen ci bs s (out_of_fuel, State.m s)
 seen-start ci bs s t = (0, inr (refl, ap (λ es. (es, none)) (sym t)))
@@ -258,3 +255,52 @@ pub run_program-more : (d fuel : ℕ) (ci : CodeInfo) (bs : List CodeInfo) → (
 run_program-more d fuel ci bs ends =
   let e = s_run_program-agrees fuel ci bs in
   sym (s_run_program-agrees (fuel + d) ci bs) ∙ s_run_program-more d fuel ci bs (λ o. ends (ap (λ x. x.0) (sym e) ∙ o)) ∙ e
+
+-- ---- A loop with no fuel: it gives each move a fuel of one
+
+one-move : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State)
+    → move lim ci bs (with_fuel 1 s) ≡ after_moved (trace_of (State.m s)) (move lim ci bs (with_fuel 1 (quiet s)))
+one-move lim ci bs s = ap (λ u. move lim ci bs (with_fuel 1 u)) (sym (quiet-after s)) ∙ move-after (trace_of (State.m s)) lim ci bs (with_fuel 1 (quiet s))
+
+-- A move that goes on: the end from the next state is the end from here.
+pub free-going : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s s2 : State) (r : Result) (m : Machine)
+    → move lim ci bs (with_fuel 1 s) ≡ going s2 → Ends_as ci bs s2 r m → Ends_as ci bs s r m
+free-going lim ci bs s s2 r m h ends =
+  let q = with_fuel 1 (quiet s) in
+  let t = trace_of (State.m s) in
+  let h2 : after_moved t (move lim ci bs q) ≡ going s2 = sym (one-move lim ci bs s) ∙ h in
+  elim (move-room lim (suc (length (State.callers s))) ci bs q omega) [
+    | inr o ↦ absurd (cc (ap (after_moved t) (sym o.1) ∙ h2))
+    | inl e ↦ elim (move lim ci bs q) as (λ x. move lim ci bs q ≡ x → Ends_as ci bs s r m) [
+        | going u ↦ λ w.
+            let same : s2 ≡ after_s t u = cc (sym h2 ∙ ap (after_moved t) w) in
+            let g : Ends_as ci bs (after_s t u) r m = subst (λ v. Ends_as ci bs v r m) same ends in
+            let es = trace_of (State.m u) in
+            (suc (past es g.0), es ++ g.1, g.2 ∙ append_assoc t es g.1,
+              seen-move ci bs q 0 lim (past es g.0) refl e ∙ ap (λ x. watch (past es g.0) (shown ci bs (told (refuel_moved (λ x. 0) x)))) w
+              ∙ watch-events ci bs es (going (bare (quiet u))) g.0 ∙ ap (first es) g.3)
+        | stopped r2 m2 ↦ λ w. absurd (cc (ap (after_moved t) (sym w) ∙ h2))
+      ] refl
+  ]
+
+-- A move that stops is the end.
+pub free-stopped : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) (r : Result) (m : Machine)
+    → move lim ci bs (with_fuel 1 s) ≡ stopped r m → (Overflow r → ⊥) → Ends_as ci bs s r m
+free-stopped lim ci bs s r m h clear =
+  let q = with_fuel 1 (quiet s) in
+  let t = trace_of (State.m s) in
+  let h2 : after_moved t (move lim ci bs q) ≡ stopped r m = sym (one-move lim ci bs s) ∙ h in
+  elim (move-room lim (suc (length (State.callers s))) ci bs q omega) [
+    | inr o ↦ absurd (clear (cc (ap (after_moved t) (sym o.1) ∙ h2)))
+    | inl e ↦ elim (move lim ci bs q) as (λ x. move lim ci bs q ≡ x → Ends_as ci bs s r m) [
+        | going u ↦ λ w. absurd (cc (ap (after_moved t) (sym w) ∙ h2))
+        | stopped r2 m2 ↦ λ w.
+            let same : stopped r2 (after_m t m2) ≡ stopped r m = ap (after_moved t) (sym w) ∙ h2 in
+            let es = trace_of m2 in
+            let end : watch 1 (shown ci bs ([], stopped r2 (hushed m2))) ≡ ([], some (r2, hushed m2)) = ap (look (watch 0)) (shown-root ci bs ([], stopped r2 (hushed m2))) in
+            let here : Ends_as ci bs s r2 (after_m t m2) = (suc (past es 1), es, refl,
+              seen-move ci bs q 0 lim (past es 1) refl e ∙ ap (λ x. watch (past es 1) (shown ci bs (told (refuel_moved (λ x. 0) x)))) w
+              ∙ watch-events ci bs es (stopped r2 (hushed m2)) 1 ∙ ap (first es) end ∙ ap (λ l. (l, some (r2, hushed m2))) (append-nil es)) in
+            subst (λ x. elim x [ | going u ↦ Unit {0} | stopped r3 m3 ↦ Ends_as ci bs s r3 m3 ]) same here
+      ] refl
+  ]
