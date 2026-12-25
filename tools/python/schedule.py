@@ -41,6 +41,13 @@ are written twenty values to a request (`set_values`).
                                  records Actual (h) and Actual layers from the claim and hand-off
                                  comments: of issues N (handoff.sh's call), or of the issues closed
                                  in the last D days (7); a dry run without --apply
+  schedule.py calibrate [--closed-days D] [--apply]
+                                 the half-daily calibration (docs/META_CYCLE.md): records the actuals
+                                 of the issues closed in the last D days (7), posts their table on
+                                 the planning log (#1340) with the drift since the last calibrate
+                                 comment and the issues whose actual ran 4x over or under their
+                                 estimate, then re-packs the iterations at the new room (sync); a
+                                 dry run without --apply
   schedule.py estimate --from FILE [--from FILE...] [--apply]
                                  sets Estimate (h) and Layers from TSV files of number, hours, layers
                                  and why (a planning pass's): each value on the scale, else nothing
@@ -1268,6 +1275,100 @@ def calibration(rows):
         return out
     return "\n".join(group("Kind", lambda r: r.get("kind") or "(none)") + [""]
                      + group("Milestone", lambda r: r.get("milestone") or "(none)"))
+
+
+# ---- Calibration: the half-daily cycle (docs/META_CYCLE.md)
+
+# The planning log, where `calibrate` posts its table.
+PLAN_LOG = 1340
+# An issue whose actual ran more than this many times over its estimate, or under it, is flagged.
+CALIBRATION_FLAG = 4
+CALIBRATION_MARK = re.compile(r"<!-- calibration (\{.*?\}) -->")
+
+
+def calibration_summary(rows):
+    """The medians `calibrate` compares between runs: {"issues", "hours", "layers", "kinds": {kind:
+    [hours, layers]}} over `rows` (closed issues with actuals)."""
+    med = lambda rs, key: (round(statistics.median(v), 2) if (v := [r[key] for r in rs if r.get(key) is not None])
+                           else None)
+    kinds = sorted({r.get("kind") or "(none)" for r in rows})
+    return {"issues": len(rows), "hours": med(rows, "actual_h"), "layers": med(rows, "actual_layers"),
+            "kinds": {k: [med(mine, "actual_h"), med(mine, "actual_layers")]
+                      for k in kinds for mine in [[r for r in rows if (r.get("kind") or "(none)") == k]]}}
+
+
+def last_calibration(comments):
+    """The newest `calibrate` comment's summary and when it was posted, from a thread's comments
+    (oldest first): ({...}, at), or (None, None) if none carries the mark."""
+    for c in reversed(comments):
+        m = CALIBRATION_MARK.search(c["body"] or "")
+        if m:
+            return json.loads(m.group(1)), c["at"]
+    return None, None
+
+
+def drift(old, new):
+    """Lines saying how each median moved since `old` (a `calibration_summary`), or that there is no
+    earlier one."""
+    if not old:
+        return ["No earlier calibration to compare with."]
+    def move(name, a, b):
+        if a is None or b is None:
+            return f"{name}: {a if a is not None else '-'} -> {b if b is not None else '-'}"
+        return f"{name}: {a:g} -> {b:g}" + (f" ({(b - a) / a:+.0%})" if a else "")
+    out = [move("median hours", old.get("hours"), new["hours"]), move("median layers", old.get("layers"), new["layers"])]
+    for k in sorted(set(new["kinds"]) | set(old.get("kinds") or {})):
+        a, b = (old.get("kinds") or {}).get(k, [None, None]), new["kinds"].get(k, [None, None])
+        if a != b:
+            out.append(move(f"{k} median hours", a[0], b[0]) + "; " + move("layers", a[1], b[1]))
+    return out
+
+
+def misestimated(rows, factor=CALIBRATION_FLAG):
+    """The issues of `rows` whose actual ran more than `factor` times over or under their estimate,
+    in hours or in layers: [(number, "hours"|"layers", estimate, actual)]."""
+    out = []
+    for r in rows:
+        for what, est, act in (("hours", "estimate", "actual_h"), ("layers", "est_layers", "actual_layers")):
+            e, a = r.get(est), r.get(act)
+            if e and a is not None and (a > factor * e or a * factor < e):
+                out.append((r["number"], what, e, a))
+    return out
+
+
+def calibration_comment(rows, summary, old, old_at, flags, days):
+    """The `calibrate` comment for the planning log: the drift since `old` (posted at `old_at`), the
+    flagged issues, the table (`calibration`), and the summary as a hidden mark for the next run."""
+    since = f" since the last one ({old_at})" if old_at else ""
+    lines = [f"**Calibration** (`schedule.py calibrate`): the actuals of the {len(rows)} issues closed in the "
+             f"last {days:g} days.", "", f"Drift{since}:", ""] + [f"- {l}" for l in drift(old, summary)] + [""]
+    if flags:
+        lines += [f"Actual more than {CALIBRATION_FLAG}x over or under the estimate:", ""]
+        lines += [f"- #{n}: {what} estimated {e:g}, actual {a:g}" for n, what, e, a in flags] + [""]
+    else:
+        lines += [f"No issue's actual ran more than {CALIBRATION_FLAG}x over or under its estimate.", ""]
+    lines += [calibration(rows), "", f"<!-- calibration {json.dumps(summary, sort_keys=True)} -->"]
+    return "\n".join(lines)
+
+
+def calibrate(proj, days=ACTUAL_DAYS, apply=False):
+    """The half-daily calibration (docs/META_CYCLE.md): records the actuals of the issues closed in the
+    last `days` days (`record_actuals`), posts their table on the planning log with the drift since
+    the last calibration and the issues whose actual ran `CALIBRATION_FLAG` times over or under their
+    estimate, then re-packs the iterations at the new room (`sync`). Without `apply` it writes
+    nothing and returns the comment it would post. Returns (the comment, the sync's result)."""
+    recent = closed_within(items(proj), days)
+    record_actuals(proj, recent, apply)
+    measured = [r for r in recent if r.get("actual_h") is not None or r.get("actual_layers") is not None]
+    log = threads([PLAN_LOG]).get(PLAN_LOG)
+    if not log or not log["issue"]:
+        sys.exit(f"schedule.py: can't read the planning log #{PLAN_LOG}")
+    old, old_at = last_calibration(log["comments"])
+    body = calibration_comment(measured, calibration_summary(measured), old, old_at, misestimated(measured), days)
+    if apply:
+        comment(log, body)
+    rows = scheduled(proj)
+    return body, sync(proj, apply=apply, rows=rows)
 
 
 # ---- Estimates, from a planning pass's table
@@ -2904,6 +3005,10 @@ def main(argv=None):
                                          "why (a planning pass's); a dry run without --apply")
     es.add_argument("--from", dest="files", action="append", required=True, metavar="FILE")
     es.add_argument("--apply", action="store_true", help="write them, 20 to a request, paced")
+    cb = sub.add_parser("calibrate", help="the half-daily calibration: record the recent actuals, post their "
+                                          "table on the planning log with the drift and the misestimates, re-pack")
+    cb.add_argument("--closed-days", type=float, default=ACTUAL_DAYS, metavar="D")
+    cb.add_argument("--apply", action="store_true", help="write, post and re-pack (a dry run without)")
     ca = sub.add_parser("calibration", help="a Markdown table of the actuals of the issues closed in the last "
                                             "--closed-days days, by Kind and by milestone")
     ca.add_argument("--closed-days", type=float, default=ACTUAL_DAYS, metavar="D")
@@ -3000,6 +3105,14 @@ def main(argv=None):
         given = {r["number"] for r, name, _ in plan if name == ESTIMATE}
         print(f"coverage after: {sum(1 for r in open_tasks if r.get('estimate') or r['number'] in given)} of "
               f"{len(open_tasks)} open tasks have an {ESTIMATE!r}")
+    elif args.command == "calibrate":
+        body, result = calibrate(proj, args.closed_days, args.apply)
+        print(body)
+        print()
+        print(describe_capacity(proj, capacity(proj)))
+        report(proj, result, False)
+        if not args.apply:
+            print("a dry run: --apply records the actuals, posts this on #%d and re-packs" % PLAN_LOG)
     elif args.command == "calibration":
         rows = [r for r in closed_within(items(proj), args.closed_days)
                 if r.get("actual_h") is not None or r.get("actual_layers") is not None]
