@@ -4,9 +4,9 @@
 -- Lemmas that other crates import are in ../lemmas, listed in Lemmas.antt.
 pub mod Lemmas
 pub mod Allows
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
 from RattleGenerated.Prelude use Bool, false, true, cond, not, eqb, ltb, leb, ◌&&◌, ◌||◌, Option, Some, None
-from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ltb_ℤ, eqb_ℤ, magnitude, floor_div, modulo
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ltb_ℤ, eqb_ℤ, magnitude, floor_div, modulo, positive_part, negative_part
 from std.Bool use beq
 from RattleIeee.Float use Float, nan, inf, fin
 from Rattle.nat.specs use width, round_value, root, rounded
@@ -430,3 +430,103 @@ to_int_value mode p (big_fin s m e) =
     cond (ltb_ℤ (pos (2 ^ 32)) k) None
       (cond (ltb_ℤ k (pos 0)) (Some (signed_nat s (rounded (magnitude_mode mode s) m (magnitude k))))
         (Some (signed_nat s (m * 2 ^ magnitude k))))
+
+-- ---- The exponential and the logarithm (#1449)
+--
+-- Neither has a rational value to round, so the spec states one textbook fact, the Taylor brackets of
+-- e^z for a rational z ≥ 0, and the real value enters only as the cut they make:
+--
+--   L_n(z) = Σ_{k≤n} z^k/k!  ≤  e^z  ≤  L_n(z) + z^n/n!  when 2z ≤ n + 1,
+--
+-- the upper one as each term past n is at most half the one before it. e^y is (e^z)^(2^j) at
+-- z = y/2^j, so the brackets raised to 2^j bound it too: what lets a computation square its way up from
+-- a small z, MPFR's way. The spec fixes j by the size of y (`exp_level`), which puts z below 1/2. `e^y >
+-- u/v` means some lower bracket shows it, and `e^y < u/v` some upper one: nothing else about the reals is
+-- assumed. lemmas/Exp.antt proves the cut consistent: nothing is shown both below e^y and above it.
+
+-- `exp_num a d n / exp_den a d n` is L_n(a/d): exp_den is d^n·n!, and each step adds the term
+-- `a^n / exp_den`.
+abbrev pub exp_den : ℕ → ℕ → ℕ → ℕ
+exp_den a d zero = 1
+exp_den a d (suc n) = exp_den a d n * (d * suc n)
+
+abbrev pub exp_num : ℕ → ℕ → ℕ → ℕ
+exp_num a d zero = 1
+exp_num a d (suc n) = exp_num a d n * (d * suc n) + a ^ suc n
+
+-- The squarings j for e^(a/d): z = a/(d·2^j) is below 1/2, as a < 2^(width a) and d ≥ 2^(width d - 1).
+abbrev pub exp_level : ℕ → ℕ → ℕ
+exp_level a d = width a + 2 - width d
+
+-- z's denominator, d·2^j.
+abbrev pub exp_scale : ℕ → ℕ → ℕ
+exp_scale a d = d * 2 ^ exp_level a d
+
+-- `n × 2^E` as a ratio of naturals.
+abbrev pub dy_num : ℕ → ℤ → ℕ
+dy_num n E = n * 2 ^ positive_part E
+
+abbrev pub dy_den : ℤ → ℕ
+dy_den E = 2 ^ negative_part E
+
+-- e^(a/d) (for `true`, e^-(a/d)) is above u/v: a lower bracket shows it at some n. For e^-(a/d) the
+-- lower bracket is the reciprocal of an upper one of e^(a/d).
+pub data ExpAbove (a d u v : ℕ) : Bool → Type 0 where
+  above_pos : (n : ℕ)
+    → u * exp_den a (exp_scale a d) n ^ (2 ^ exp_level a d) < v * exp_num a (exp_scale a d) n ^ (2 ^ exp_level a d)
+    → ExpAbove a d u v false
+  above_neg : (n : ℕ) → 2 * a ≤ (n + 1) * exp_scale a d
+    → u * (exp_num a (exp_scale a d) n + a ^ n) ^ (2 ^ exp_level a d) < v * exp_den a (exp_scale a d) n ^ (2 ^ exp_level a d)
+    → ExpAbove a d u v true
+
+-- e^(a/d) (for `true`, e^-(a/d)) is below u/v: an upper bracket shows it.
+pub data ExpBelow (a d u v : ℕ) : Bool → Type 0 where
+  below_pos : (n : ℕ) → 2 * a ≤ (n + 1) * exp_scale a d
+    → v * (exp_num a (exp_scale a d) n + a ^ n) ^ (2 ^ exp_level a d) < u * exp_den a (exp_scale a d) n ^ (2 ^ exp_level a d)
+    → ExpBelow a d u v false
+  below_neg : (n : ℕ)
+    → v * exp_den a (exp_scale a d) n ^ (2 ^ exp_level a d) < u * exp_num a (exp_scale a d) n ^ (2 ^ exp_level a d)
+    → ExpBelow a d u v true
+
+-- e^x rounded to `p` bits by `mode`, for an `x` of precision `q`, as MPFR's mpfr_exp: NaN for NaN, +∞
+-- for +∞, +0 for -∞, and exactly 1 for ±0. A finite x is `± m × 2^(e - q)`. Its value is
+-- `round_exact` of the midpoint of any interval (n, n+1)·2^E that the cut puts e^x strictly inside,
+-- with n of at least p + 1 bits: no point where the rounding changes lies inside, so the midpoint
+-- rounds as e^x does. Past MPFR's range, the cut need only show e^x above 2^emax (an overflow) or below
+-- 2^(emin-2) (an underflow at every mode), and the value is the rounding of such a point.
+pub data ExpValue (mode : Mode) (p q : ℕ) : Big → Big → Type 0 where
+  exp_nan : ExpValue mode p q big_nan big_nan
+  exp_inf : ExpValue mode p q (big_inf false) (big_inf false)
+  exp_inf_neg : ExpValue mode p q (big_inf true) (big_zero false)
+  exp_zero : (s : Bool) → ExpValue mode p q (big_zero s) (round_exact mode p false 1 (pos 0))
+  exp_in : (s : Bool) (m : ℕ) (e : ℤ) (n : ℕ) (E : ℤ) → p + 1 ≤ width n
+    → ExpAbove (dy_num m (e -ℤ pos q)) (dy_den (e -ℤ pos q)) (dy_num n E) (dy_den E) s
+    → ExpBelow (dy_num m (e -ℤ pos q)) (dy_den (e -ℤ pos q)) (dy_num (n + 1) E) (dy_den E) s
+    → ExpValue mode p q (big_fin s m e) (round_exact mode p false (2 * n + 1) (E -ℤ pos 1))
+  exp_over : (s : Bool) (m : ℕ) (e : ℤ)
+    → ExpAbove (dy_num m (e -ℤ pos q)) (dy_den (e -ℤ pos q)) (dy_num 1 emax) (dy_den emax) s
+    → ExpValue mode p q (big_fin s m e) (round_exact mode p false 1 emax)
+  exp_under : (s : Bool) (m : ℕ) (e : ℤ)
+    → ExpBelow (dy_num m (e -ℤ pos q)) (dy_den (e -ℤ pos q)) (dy_num 1 (emin -ℤ pos 2)) (dy_den (emin -ℤ pos 2)) s
+    → ExpValue mode p q (big_fin s m e) (round_exact mode p false 1 (emin -ℤ pos 3))
+
+-- log x rounded to `p` bits by `mode`, for an `x` of precision `q`, as MPFR's mpfr_log: NaN for NaN and
+-- below zero, -∞ for ±0, +∞ for +∞, and exactly +0 for 1. Otherwise log x lies strictly inside
+-- (n, n+1)·2^E, or for x < 1 inside -(n+1, n)·2^E, when the cut puts x between the exponentials of
+-- the ends; the value is the rounding of the midpoint, as for `ExpValue`.
+pub data LogValue (mode : Mode) (p q : ℕ) : Big → Big → Type 0 where
+  log_nan : LogValue mode p q big_nan big_nan
+  log_inf : LogValue mode p q (big_inf false) (big_inf false)
+  log_inf_neg : LogValue mode p q (big_inf true) big_nan
+  log_zero : (s : Bool) → LogValue mode p q (big_zero s) (big_inf true)
+  log_neg : (m : ℕ) (e : ℤ) → LogValue mode p q (big_fin true m e) big_nan
+  log_one : (m : ℕ) (e : ℤ) → dy_num m (e -ℤ pos q) ≡ dy_den (e -ℤ pos q) → LogValue mode p q (big_fin false m e) (big_zero false)
+  log_above : (m : ℕ) (e : ℤ) (n : ℕ) (E : ℤ) → p + 1 ≤ width n
+    → ExpBelow (dy_num n E) (dy_den E) (dy_num m (e -ℤ pos q)) (dy_den (e -ℤ pos q)) false
+    → ExpAbove (dy_num (n + 1) E) (dy_den E) (dy_num m (e -ℤ pos q)) (dy_den (e -ℤ pos q)) false
+    → LogValue mode p q (big_fin false m e) (round_exact mode p false (2 * n + 1) (E -ℤ pos 1))
+  log_below : (m : ℕ) (e : ℤ) (n : ℕ) (E : ℤ) → p + 1 ≤ width n
+    → ExpBelow (dy_num (n + 1) E) (dy_den E) (dy_num m (e -ℤ pos q)) (dy_den (e -ℤ pos q)) true
+    → ExpAbove (dy_num n E) (dy_den E) (dy_num m (e -ℤ pos q)) (dy_den (e -ℤ pos q)) true
+    → LogValue mode p q (big_fin false m e) (round_exact mode p true (2 * n + 1) (E -ℤ pos 1))
+
