@@ -10,3 +10,5 @@ What `check` claims, and how each claim stands (#369; the format is `tools/pytho
 | `check.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |
 | `check.continues` | a stream continued from given choices gives them, then what its seed draws | checked: `continues_past_the_given_choices` | |
 | `check.features` | a feature is told from others by its label and value, and changes no draw | checked: `tells_features_apart` | |
+| `check.config` | `Config::new` is 200 cases from seed 1 | proved: `Config::new` | |
+| `check.pinned` | each generator's value and choices from a given stream, and `shrink`'s results on fixed cases, are as recorded | checked: `each_draw_maps_choices_to_values`, and `shrinks_to_what_it_found_before` | |
