@@ -31,8 +31,11 @@ class FakeProject:
     TODAY = ("Todo", "In Progress", "Done")
     QUEUE = ("Backlog", "Ready", "In progress", "In review", "Done")
 
+    # The number fields' ids, and the row keys `issue_node` reads them from.
+    NUMBERS = {"F7": "estimate", "F8": "est_layers", "F9": "actual_h", "F10": "actual_layers"}
+
     def __init__(self, rows, iterations=3, refuse_new_iterations=False, statuses=TODAY, agent_field=True, prs=(),
-                 claimable_field=False):
+                 claimable_field=False, number_fields=True, merged=()):
         # rows: (number, rank, state), or (number, rank, state, {milestone, epic, blockers, iteration,
         # kind, status, agent, claimable, labels, updated, prs, type}). `epic` is the label; `type` the
         # issue type; `claimable` the Claimable field's option name.
@@ -45,11 +48,14 @@ class FakeProject:
                                "kind": more.get("kind"), "status": more.get("status"), "agent": more.get("agent"),
                                "claimable": more.get("claimable"),
                                "labels": list(more.get("labels", [])), "updated": more.get("updated"),
-                               "prs": more.get("prs", []), "type": more.get("type"), "closed": more.get("closed")})
+                               "prs": more.get("prs", []), "type": more.get("type"), "closed": more.get("closed"),
+                               **{k: more.get(k) for k in self.NUMBERS.values()}})
         # prs: (number, author, status, labels, base, head) pull request items, kept apart from the issues.
         self.prs = [{"id": f"I{n}", "number": n, "author": a, "status": st, "agent": None, "labels": list(ls),
                      "base": b, "head": h, "state": "OPEN"} for n, a, st, ls, b, h in prs]
         self.statuses = {f"s{k}": name for k, name in enumerate(statuses)}
+        # Whether the four number fields exist (`setup` makes them); when PRs were merged (mergedAt).
+        self.number_fields, self.merged = number_fields, list(merged)
         self.agent_field = agent_field
         # The Claimable field's option names, or None without the field; the repository's labels by name
         # (the status:* ones are taken as there), as {"name", "color", "description"}.
@@ -92,6 +98,8 @@ class FakeProject:
                 "agent": {"text": i["agent"]} if i["agent"] and self.agent_field else None,
                 "claimable": ({"name": i.get("claimable")} if i.get("claimable") and self.claimable_options is not None
                               else None),
+                **{alias: ({"number": float(i[key])} if i.get(key) is not None and self.number_fields else None)
+                   for alias, key in zip(("est_h", "est_l", "act_h", "act_l"), self.NUMBERS.values())},
                 "content": {"id": f"C{i['number']}", "number": i["number"], "title": f"Issue {i['number']}",
                             "state": i["state"], "url": f"u/{i['number']}", "updatedAt": i["updated"],
                             "closedAt": i.get("closed"),
@@ -136,6 +144,8 @@ class FakeProject:
                     {"id": "F4", "name": schedule.STATUS,
                      "options": [{"id": i, "name": name} for i, name in self.statuses.items()]},
                     *([{"id": "F5", "name": schedule.AGENT}] if self.agent_field else []),
+                    *([{"id": f, "name": name} for f, name in zip(self.NUMBERS, schedule.NUMBER_FIELDS)]
+                      if self.number_fields else []),
                     *([{"id": "F6", "name": schedule.CLAIMABLE_FIELD,
                         "options": [{"id": f"c:{o}", "name": o} for o in self.claimable_options]}]
                       if self.claimable_options is not None else []),
@@ -189,8 +199,8 @@ class FakeProject:
                 self.writes += 1
                 item = next(i for i in self.items if i["id"] == item_id)
                 if kind == "number":
-                    assert field == "F1"
-                    item["rank"] = float(value) if "." in value else int(value)
+                    assert field == "F1" or (field in self.NUMBERS and self.number_fields), field
+                    item["rank" if field == "F1" else self.NUMBERS[field]] = float(value) if "." in value else int(value)
                 else:
                     assert field == "F2" and any(it["id"] == value.strip('"') for it in self.iterations), value
                     item["iteration"] = value.strip('"')
@@ -199,6 +209,11 @@ class FakeProject:
         if "createProjectV2Field" in query and "SINGLE_SELECT" in query:
             assert v["n"] == schedule.CLAIMABLE_FIELD and self.claimable_options is None
             self.claimable_options = re.findall(r'name: "([^"]*)", color: [A-Z]+, description: "[^"]*"', query)
+            return {}
+        if "createProjectV2Field" in query and "dataType: NUMBER" in query:
+            assert v["n"] in schedule.NUMBER_FIELDS and not self.number_fields
+            self.created_numbers = getattr(self, "created_numbers", []) + [v["n"]]
+            self.number_fields = len(self.created_numbers) == len(schedule.NUMBER_FIELDS)
             return {}
         if "createProjectV2Field" in query:
             assert "dataType: TEXT" in query and v["n"] == schedule.AGENT
@@ -271,6 +286,8 @@ class FakeProject:
         """Answers schedule.py's `gh` lists from the same items: the open pull requests, the open issues,
         the issues with a label, and when main moved."""
         labels = lambda names: [{"name": l} for l in names]
+        if args[:2] == ("pr", "list") and "merged" in args:
+            return json.dumps([{"mergedAt": t} for t in self.merged])
         if args[:2] == ("pr", "list"):
             return json.dumps([{"id": f"C{p['number']}", "number": p["number"], "title": f"PR {p['number']}",
                                 "state": p["state"], "url": f"p/{p['number']}", "createdAt": "2027-01-01T00:00:00Z",
@@ -682,6 +699,105 @@ class ScheduleTest(unittest.TestCase):
         # A later sync measures the same rate a day and changes nothing.
         self.assertNotRegex(self.run_main("sync"), r"(?m)^#\d+: Day")
 
+    # ---- Estimates and actuals
+
+    def test_setup_makes_the_number_fields_once(self):
+        fake, _ = self.use([(7, 10, "OPEN")], number_fields=False)
+        lines = schedule.setup()
+        for name in schedule.NUMBER_FIELDS:
+            self.assertIn(f"field {name!r}: created", lines)
+        self.assertTrue(fake.number_fields)
+        writes = fake.writes
+        self.assertIn("field 'Actual layers': present", schedule.setup())
+        self.assertEqual(fake.writes, writes)
+
+    def record(self, id, hours, body):
+        """A claim record posted `hours` after a fixed start."""
+        at = schedule.datetime.datetime(2026, 12, 20, tzinfo=schedule.datetime.timezone.utc) \
+            + schedule.datetime.timedelta(hours=hours)
+        return schedule.parse_comment(body, "crutcher", id, at)
+
+    def claimed(self, ref):
+        return schedule.claimed_comment(f"crutcher/{ref}", schedule.datetime.datetime(
+            2026, 12, 30, tzinfo=schedule.datetime.timezone.utc))
+
+    def test_actuals_sum_each_claim_to_its_last_hand_off(self):
+        a, b = self.claimed("aaaaaa"), self.claimed("bbbbbb")
+        hand = lambda *prs, ref="aaaaaa": schedule.claim_line("handed off", f"crutcher/{ref}", prs=prs)
+        # One claim, handed off twice: 5 hours to the last hand-off, three layers.
+        recs = [self.record(1, 0, a), self.record(2, 3, hand(10, 11)), self.record(3, 5, hand(11, 12))]
+        self.assertEqual(schedule.actuals(recs), {"hours": 5.0, "layers": 3})
+        # A loser's claim counts nothing; a released claim with no hand-off counts nothing; a new claim
+        # after a release is a new span.
+        recs = [self.record(1, 0, a), self.record(2, 1, b), self.record(3, 2, hand(10)),
+                self.record(4, 4, schedule.claim_line("released", "crutcher/aaaaaa")),
+                self.record(5, 10, b), self.record(6, 11.5, hand(20, ref="bbbbbb"))]
+        self.assertEqual(schedule.actuals(recs), {"hours": 3.5, "layers": 2})
+        # Never handed off: nothing known.
+        self.assertEqual(schedule.actuals([self.record(1, 0, a)]), {"hours": None, "layers": None})
+
+    def test_actuals_backfill_the_closed_issues_and_write_only_what_changes(self):
+        recent = self.closed_ago(24)
+        rows = [(1, None, "CLOSED", {"closed": recent}), (2, None, "CLOSED", {"closed": self.closed_ago(24 * 9)}),
+                (3, None, "CLOSED", {"closed": recent, "epic": True}), (4, 10, "OPEN")]
+        fake, proj = self.use(rows)
+        start = schedule.utcnow() - schedule.datetime.timedelta(hours=30)
+        for n in (1, 2, 3, 4):
+            fake.post(n, self.claimed("aaaaaa"), at=start)
+            fake.post(n, schedule.claim_line("handed off", "crutcher/aaaaaa", prs=[100 + n]),
+                      at=start + schedule.datetime.timedelta(hours=2))
+        said = self.run_main("actuals")
+        self.assertEqual((fake.writes, fake.requests), (0, 0))
+        # Only #1: #2 closed too long ago, #3 is an epic, #4 is open.
+        self.assertIn("#1: Actual (h) 2", said)
+        self.assertIn("#1: Actual layers 1", said)
+        self.assertIn("2 values over 1 issues (a dry run", said)
+        self.run_main("actuals", "--apply")
+        self.assertEqual((fake.item(1)["actual_h"], fake.item(1)["actual_layers"]), (2, 1))
+        self.assertEqual(fake.requests, 1)
+        self.assertIn("0 values over 1 issues", self.run_main("actuals"))
+        # Given issues, those alone, open or closed (handoff.sh's call).
+        self.assertIn("#4: Actual (h) 2", self.run_main("actuals", "4", "--apply"))
+        self.assertEqual(fake.item(4)["actual_layers"], 1)
+
+    def test_the_room_is_two_budgets_from_the_actuals_and_derive_packs_by_estimate(self):
+        recent = self.closed_ago(5)
+        closed = [(n, None, "CLOSED", {"closed": recent, "actual_h": 10, "actual_layers": 2}) for n in range(100, 106)]
+        merged = [self.closed_ago(h) for h in range(1, 31)]  # 30 layers in 3 days
+        # Two more closed with no actuals count as the median, 10 h each.
+        closed += [(106, None, "CLOSED", {"closed": recent}), (107, None, "CLOSED", {"closed": recent})]
+        closed[0][3]["actual_h"] = 0  # a recorded zero stays zero
+        closed[1][3]["actual_h"] = 20
+        fake, proj = self.use(closed + [(1, 10, "OPEN")], merged=merged)
+        schedule.scheduled(proj)
+        cap = schedule.capacity(proj, duration=1)
+        # 0 + 20 + 4 * 10 + 2 * 10 = 80 hours, rounded to 27 a day; 30 layers in 3 days, 10 a day; an
+        # unestimated task costs the medians, 10 h and 2 layers.
+        self.assertEqual(cap, {"budget": (27, 10), "default": (10, 2)})
+        self.assertIn("80 agent-hours closed and 30 layers merged", schedule.describe_capacity(proj, cap))
+        cap = {"budget": (20, 10), "default": (10, 2)}
+        self.assertEqual(schedule.capacity(proj, per=5), 5)
+        task = lambda n, h=None, l=None, **more: {"number": n, "milestone": None, "epic": False, "blockers": [],
+                                                  "estimate": h, "est_layers": l, **more}
+        # Hours fill day 0 (8 + 8 + 4 = 20). Day 1 takes five one-layer tasks; #9's six layers would pass
+        # its layer budget, so it goes to day 2, and the unestimated #10 (10 h, 2 layers) still fits day 1.
+        rows = [task(1, 8, 1), task(2, 8, 1), task(3, 4, 1), task(4, 2, 1), task(5, 1, 1), task(6, 1, 1),
+                task(7, 1, 1), task(8, 1, 1), task(9, 1, 6), task(10)]
+        place = schedule.derive(rows, cap)
+        self.assertEqual(place, {1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1, 9: 2, 10: 1})
+        # A task over both budgets still lands, alone, in the first empty iteration.
+        self.assertEqual(schedule.derive([task(1, 32, 1), task(2, 32, 20)], cap), {1: 0, 2: 1})
+
+    def test_calibration_tables_by_kind_and_milestone(self):
+        rows = [{"kind": "Meta", "milestone": "T5", "actual_h": h, "actual_layers": l}
+                for h, l in ((1, 1), (2, 1), (3, 2), (10, 4))] + [{"kind": None, "milestone": None,
+                                                                  "actual_h": 5, "actual_layers": None}]
+        table = schedule.calibration(rows).splitlines()
+        self.assertIn("| Meta | 4 | 1.8 | 2.5 | 4.8 | 1 | 1.5 | 2.5 |", table)
+        self.assertIn("| (none) | 1 | 5 | 5 | 5 | - | - | - |", table)
+        self.assertIn("| T5 | 4 | 1.8 | 2.5 | 4.8 | 1 | 1.5 | 2.5 |", table)
+        self.assertEqual(sum(1 for l in table if l.startswith("| **all** | 5 |")), 2)
+
     # ---- Kinds (the introspection:meta:feature budget)
 
     def test_add_sets_the_kind_and_list_reads_it(self):
@@ -922,9 +1038,15 @@ class CheckTest(unittest.TestCase):
                                                               {"id": "y", "name": "maintainer"},
                                                               {"id": "z", "name": "local"}]}
 
-    def fields(self, *nodes):
+    NUMBERS = [{"id": f"n{k}", "name": name} for k, name in enumerate(schedule.NUMBER_FIELDS)]
+
+    def fields(self, *nodes, numbers=NUMBERS):
         return [{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [
-            {"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"}, *nodes]}}]
+            {"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"}, *nodes, *numbers]}}]
+
+    def test_a_missing_estimate_field(self):
+        self.projects(self.fields(self.KIND, self.STATUS, self.AGENT, self.CLAIMABLE, numbers=self.NUMBERS[1:]))
+        self.assertEqual(schedule.check(), [f"field 'Estimate (h)' of project {schedule.TITLE!r}"])
 
     def test_all_resolve(self):
         self.projects(self.fields(self.KIND, self.STATUS, self.AGENT, self.CLAIMABLE))
@@ -959,7 +1081,8 @@ class CheckTest(unittest.TestCase):
     def test_a_missing_field(self):
         self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}]}}])
         self.assertEqual(schedule.check(), [f"field {name!r} of project {schedule.TITLE!r}"
-                                            for name in ("Iteration", "Kind", "Status", "Agent", "Claimable")])
+                                            for name in ("Iteration", "Kind", "Status", "Agent", "Claimable",
+                                                         *schedule.NUMBER_FIELDS)])
 
     def test_a_missing_repository(self):
         schedule.subprocess.run = lambda *a, **k: subprocess_result(1, "", "GraphQL: Could not resolve to a Repository")

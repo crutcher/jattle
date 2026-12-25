@@ -31,9 +31,16 @@
 The verbs on one item (add, kind, claim, review, release, move) read that item alone, in one query
 (`item_rows`); only `move` and `add` then read the whole project, once, to renumber. Rank and Iteration
 are written twenty values to a request (`set_values`).
-  --per-iteration N              (add, move, sync) open tasks per iteration; by default measured
-                                 (`capacity`): the non-epic issues closed a day over the last 3 days,
-                                 clamped to 8..400, times the iteration's days
+  --per-iteration N              (add, move, sync) open tasks per iteration, in place of the measured
+                                 room (`capacity`): two budgets, agent-hours and layers, or before
+                                 any actuals are recorded, the issues closed a day
+  schedule.py actuals [N...] [--closed-days D] [--apply]
+                                 records Actual (h) and Actual layers from the claim and hand-off
+                                 comments: of issues N (handoff.sh's call), or of the issues closed
+                                 in the last D days (7); a dry run without --apply
+  schedule.py calibration [--closed-days D]
+                                 a Markdown table of the actuals of the issues closed in the last D
+                                 days, by Kind and by milestone (quartiles), to estimate from
   schedule.py audit [--strict]   what keeps the schedule and the queue from showing the work
   schedule.py check              resolves the names this tool looks up (exit 1 if one is missing)
   schedule.py setup              creates what is missing of the Agent and Claimable fields and the
@@ -66,10 +73,19 @@ right even before a sync.
 The Iteration field (one-day iterations, GitHub's shortest, since `sync --reset-iterations`; two-week
 ones before) is derived from the order too, by `derive`: rescheduling is dragging, and the iterations
 follow on the next sync. Tasks are walked in order, and each takes the earliest iteration that has
-room and is later than those of its open blockers. The room is measured, not fixed (`capacity`): the
-project's non-epic issues closed over the last three days, a day, clamped, times the iteration's
-days, so the roadmap stretches as far as the work does at today's pace; `--per-iteration` overrides
-it. The Roadmap view draws by the date field its settings name, which has to be Iteration (set in the
+room and is later than those of its open blockers. The room is measured, not fixed (`capacity`), so the
+roadmap stretches as far as the work does at today's pace: two budgets a day, the agent-hours closed
+(the `Actual (h)` of the non-epic issues closed over the last three days) and the layers merged (pull
+requests, the same days), each clamped, times the iteration's days. A task costs its estimates, and
+an iteration takes tasks while neither budget would be passed. Before any actuals are recorded, the
+room is the count of issues closed a day. `--per-iteration` overrides it.
+
+Estimates and actuals are four number fields: `Estimate (h)` and `Layers`, on the fixed scale 1, 2, 4,
+8, 16, 32, set by the issue's filer and reviewed at the planning pass, and `Actual (h)` and `Actual
+layers`, recorded at hand-off (`actuals`, which `tools/shell/handoff.sh` runs): the agent-hours from
+each claim comment to its last `**Handed off**`, summed over claims, and the PRs handed off, all of
+them. An epic carries none: it sums its sub-issues. A task with no estimate counts as the median
+actuals until it has one. `calibration` tables the actuals, to estimate from. The Roadmap view draws by the date field its settings name, which has to be Iteration (set in the
 web UI). An
 epic (type Epic, or with no type, labelled `epic`) takes no room: it goes in the iteration of its
 milestone's last open task, or, if its milestone has none, the first one after its blockers. A
@@ -116,13 +132,19 @@ field and the labels; `next --claimable` picks by it; `audit` lists the Ready it
 
 The project, its fields and its items are looked up at run time by the project's title and owner.
 """
-import argparse, datetime, functools, json, os, re, subprocess, sys, time
+import argparse, datetime, functools, json, os, re, statistics, subprocess, sys, time
 
 OWNER = "crutcher"
 REPO = "verne"
 TITLE = "Verne schedule"
 RANK, ITERATION, KIND, STATUS, AGENT, CLAIMABLE_FIELD = "Rank", "Iteration", "Kind", "Status", "Agent", "Claimable"
 KINDS = ("Feature", "Meta", "Introspection")
+# Work estimates and what the work took (number fields; `setup` makes them): agent-hours and layers
+# (PRs), each estimated on `SCALE` by the filer and reviewed at the planning pass, and each recorded at
+# hand-off (`actuals`). An epic carries none: it sums its sub-issues.
+ESTIMATE, EST_LAYERS, ACTUAL, ACTUAL_LAYERS = "Estimate (h)", "Layers", "Actual (h)", "Actual layers"
+NUMBER_FIELDS = (ESTIMATE, EST_LAYERS, ACTUAL, ACTUAL_LAYERS)
+SCALE = (1, 2, 4, 8, 16, 32)
 # The work queue's states (docs/PLANNING.md), each with the Status option names that mean it, lower
 # case, the preferred first: Todo is Backlog until the maintainer renames it.
 QUEUE = {"backlog": ("backlog", "todo"), "ready": ("ready",), "progress": ("in progress",),
@@ -142,6 +164,12 @@ PER_ITERATION = 8
 # Capacity is measured (#2160's roadmap follow-up): the project's non-epic issues closed per day over
 # the trailing `RATE_DAYS` days, clamped to [`RATE_MIN`, `RATE_MAX`] a day, times the iteration's days.
 RATE_DAYS, RATE_MIN, RATE_MAX = 3, PER_ITERATION, 400
+# With actuals recorded, the room is two budgets a day, measured over the same days: the agent-hours of
+# the non-epic issues closed (their `Actual (h)`) and the layers merged (pull requests), each clamped to
+# its range a day. A task costs its estimates, or the measured median actuals while it has none.
+HOURS_RANGE, LAYERS_RANGE = (8, 5000), (8, 1000)
+# How far back `actuals` and `calibration` look by default.
+ACTUAL_DAYS = 7
 # `sync --reset-iterations` rewrites the Iteration field to iterations of `RESET_DAYS` days from today,
 # at least `RESET_MIN` of them, titled `RESET_TITLE` and a number.
 RESET_DAYS, RESET_MIN, RESET_TITLE = 1, 14, "Day "
@@ -244,6 +272,7 @@ def project():
             "kind": kind and kind["id"], "kinds": {o["name"]: o["id"] for o in (kind or {}).get("options") or []},
             "status": status and status["id"], "statuses": queue_options(status), "agent": agent and agent["id"],
             "claimable": claimable and claimable["id"],
+            "numbers": {name: fields[name]["id"] for name in NUMBER_FIELDS if name in fields},
             "claimables": {o["name"].strip().lower(): o["id"] for o in (claimable or {}).get("options") or []
                            if o["name"].strip().lower() in CLAIMABLE}}
 
@@ -271,7 +300,8 @@ def check():
         return missing + [f"project {TITLE!r} of {OWNER}"]
     fields = found["fields"]
     missing += [f"field {name!r} of project {TITLE!r}" for name in (RANK, ITERATION, KIND, STATUS, AGENT,
-                                                                    CLAIMABLE_FIELD) if name not in fields]
+                                                                    CLAIMABLE_FIELD, *NUMBER_FIELDS)
+                if name not in fields]
     if CLAIMABLE_FIELD in fields:
         options = {o["name"].strip().lower() for o in fields[CLAIMABLE_FIELD].get("options") or []}
         missing += [f"option {v!r} of field {CLAIMABLE_FIELD!r}" for v in CLAIMABLE if v not in options]
@@ -324,7 +354,11 @@ ITEM_FIELDS = """
   status: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
   agent: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldTextValue { text } }
   claimable: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-""" % (RANK, ITERATION, KIND, STATUS, AGENT, CLAIMABLE_FIELD)
+  est_h: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldNumberValue { number } }
+  est_l: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldNumberValue { number } }
+  act_h: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldNumberValue { number } }
+  act_l: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldNumberValue { number } }
+""" % (RANK, ITERATION, KIND, STATUS, AGENT, CLAIMABLE_FIELD, *NUMBER_FIELDS)
 ISSUE_FIELDS = """id number title state url updatedAt closedAt issueType { name } milestone { title }
   labels(first: 50) { nodes { name } }
   closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number state updatedAt } }
@@ -332,6 +366,16 @@ ISSUE_FIELDS = """id number title state url updatedAt closedAt issueType { name 
   blockedBy(first: 100) { nodes { number state repository { nameWithOwner } } }"""
 PR_FIELDS = """id number title state url createdAt updatedAt mergeable baseRefName headRefName author { login }
   labels(first: 30) { nodes { name } } commits(last: 1) { nodes { commit { committedDate } } }"""
+
+
+def number_of(value):
+    """A number field's value (`{"number": x}`) as an int where it is whole, else a float; None unset."""
+    x = (value or {}).get("number")
+    return None if x is None else int(x) if x == int(x) else x
+
+
+# The row keys of the number fields.
+NUMBER_KEYS = {ESTIMATE: "estimate", EST_LAYERS: "est_layers", ACTUAL: "actual_h", ACTUAL_LAYERS: "actual_layers"}
 
 
 def issue_row(node, issue):
@@ -354,6 +398,8 @@ def issue_row(node, issue):
             "agent": (node.get("agent") or {}).get("text") or None,
             "claimable": ((node.get("claimable") or {}).get("name") or "").strip().lower() or None,
             "updated": issue.get("updatedAt"), "closed": issue.get("closedAt"),
+            "estimate": number_of(node.get("est_h")), "est_layers": number_of(node.get("est_l")),
+            "actual_h": number_of(node.get("act_h")), "actual_layers": number_of(node.get("act_l")),
             "prs": [{"number": p["number"], "state": p["state"], "updated": p.get("updatedAt")}
                     for p in (issue.get("closedByPullRequestsReferences") or {}).get("nodes", [])],
             "subs": sorted(s["number"] for s in (issue.get("subIssues") or {}).get("nodes", [])
@@ -550,6 +596,7 @@ def scheduled(proj):
     the closing rate (`closed_rate`), kept in `proj["closed"]` for `capacity`."""
     every = items(proj)
     proj["closed"] = closed_rate(every)
+    proj["actuals"] = actual_rates(every)
     rows = [r for r in every if r["state"] == "OPEN"]
     for place, row in enumerate(rows, 1):
         row["place"] = place
@@ -565,16 +612,67 @@ def closed_rate(rows, now=None, days=RATE_DAYS):
     return count, count / days
 
 
+def merged_since(now=None, days=RATE_DAYS):
+    """How many pull requests of the repository were merged in the `days` days up to `now` (one `gh`
+    list)."""
+    now = now or utcnow()
+    since = now - datetime.timedelta(days=days)
+    out = json.loads(gh_read("pr", "list", "-R", f"{OWNER}/{REPO}", "--state", "merged", "--search",
+                             f"merged:>={since.strftime('%Y-%m-%d')}", "--limit", "3000", "--json", "mergedAt") or "[]")
+    return sum(1 for p in out if p.get("mergedAt") and since <= parse_time(p["mergedAt"]) <= now)
+
+
+def actual_rates(rows, now=None, days=RATE_DAYS):
+    """What the recorded actuals say of `rows` (the project's issues; epics left out): the median actual
+    hours and layers over every closed issue that has them (`median`, a pair; None where there are
+    none), and the agent-hours of those closed in the `days` days up to `now` (`hours`), an issue with
+    no `Actual (h)` (never claimed or handed off by comment) counted as the median, as an unestimated
+    open task is, so that the budget and the costs are in one unit."""
+    now = now or utcnow()
+    since = now - datetime.timedelta(days=days)
+    work = [r for r in rows if not r["epic"] and r["state"] != "OPEN"]
+    med = lambda key: statistics.median(v) if (v := [r[key] for r in work if r.get(key)]) else None
+    median = (med("actual_h"), med("actual_layers"))
+    recent = [r for r in work if r.get("closed") and since <= parse_time(r["closed"]) <= now]
+    hours = sum(r["actual_h"] if r.get("actual_h") is not None else median[0] or 0 for r in recent)
+    return {"hours": hours, "median": median}
+
+
 def capacity(proj, per=None, duration=None):
-    """Open tasks per iteration: `per` if given; else the measured rate a day (`proj["closed"]`, from
-    `scheduled`), rounded and clamped to [`RATE_MIN`, `RATE_MAX`], times the iteration's days
-    (`duration`, by default the Iteration field's); `PER_ITERATION` if nothing was measured."""
+    """An iteration's room. `per` if given (open tasks). Else, with actuals recorded (`proj["actuals"]`,
+    from `scheduled`), two budgets: {"budget": (agent-hours, layers), "default": (hours, layers)}, the
+    hours closed and the layers merged a day over the last `RATE_DAYS` days, clamped to `HOURS_RANGE`
+    and `LAYERS_RANGE`, times the iteration's days (`duration`, by default the Iteration field's), with
+    the median actuals as an unestimated task's cost. Else the closing rate a day (`proj["closed"]`),
+    rounded and clamped to [`RATE_MIN`, `RATE_MAX`], times the days; `PER_ITERATION` if nothing was
+    measured."""
     if per:
         return per
+    days = duration or proj["iterations"]["duration"]
+    clamp = lambda x, r: min(r[1], max(r[0], round(x)))
+    measured = proj.get("actuals")
+    if measured and measured["hours"] and all(measured["median"]):
+        if "merged" not in proj:
+            proj["merged"] = merged_since()
+        return {"budget": (clamp(measured["hours"] / RATE_DAYS, HOURS_RANGE) * days,
+                           clamp(proj["merged"] / RATE_DAYS, LAYERS_RANGE) * days),
+                "default": measured["median"]}
     if not proj.get("closed"):
         return PER_ITERATION
-    day = min(RATE_MAX, max(RATE_MIN, round(proj["closed"][1])))
-    return day * (duration or proj["iterations"]["duration"])
+    return clamp(proj["closed"][1], (RATE_MIN, RATE_MAX)) * days
+
+
+def describe_capacity(proj, cap):
+    """One line on what was measured and the room it gives an iteration."""
+    count, day = proj.get("closed") or (0, 0.0)
+    said = f"measured: {count} non-epic issues closed in the last {RATE_DAYS} days, {day:.1f} a day"
+    if isinstance(cap, dict):
+        hours, merged = proj["actuals"]["hours"], proj.get("merged", 0)
+        return (f"{said}; {hours:g} agent-hours closed and {merged} layers merged, "
+                f"{hours / RATE_DAYS:.1f} and {merged / RATE_DAYS:.1f} a day; room per iteration "
+                f"{cap['budget'][0]:g} agent-hours and {cap['budget'][1]:g} layers; an unestimated task "
+                f"counts as {cap['default'][0]:g} h and {cap['default'][1]:g} layers (the median actuals)")
+    return f"{said}; capacity {cap} open tasks per iteration"
 
 
 def resequence(ranks):
@@ -682,8 +780,11 @@ def derive(rows, per=PER_ITERATION):
     iteration. An index can pass the field's last iteration; `sync` adds iterations for it.
 
     `rows` are the open issues in schedule order, each with its `number`, `milestone`, `epic` and
-    `blockers`. Tasks are walked in order: each takes the earliest iteration with fewer than `per`
-    tasks that is later than those of its blockers placed so far. A blocker outside `rows` is ignored,
+    `blockers`. Tasks are walked in order: each takes the earliest iteration with room that is later
+    than those of its blockers placed so far. `per` is the room: a number of tasks, or (`capacity`)
+    {"budget": (hours, layers), "default": (hours, layers)}, where a task costs its `estimate` and
+    `est_layers` (the default where unset) and an iteration has room while neither budget would be
+    passed; an empty iteration takes any one task, so a task larger than a budget still lands. A blocker outside `rows` is ignored,
     and so is one not placed yet (later in the order), so an issue can land before its blocker
     (`conflicts` lists those). An epic takes no room: it goes in the iteration of its milestone's last
     task, or a blocker's outside the milestone if that is later, or, with no task there, the first one
@@ -726,14 +827,19 @@ def derive(rows, per=PER_ITERATION):
                 low = max(low, at + 1)
         return low
 
+    if isinstance(per, dict):
+        budget = per["budget"]
+        cost = lambda r: (r.get("estimate") or per["default"][0], r.get("est_layers") or per["default"][1])
+    else:
+        budget, cost = (per,), lambda r: (1,)
     for r in rows:
         if r["epic"]:
             continue
-        at = after(r, {r["number"]})
-        while load.get(at, 0) >= per:
+        at, c = after(r, {r["number"]}), cost(r)
+        while at in load and any(l + x > b for l, x, b in zip(load[at], c, budget)):
             at += 1
         place[r["number"]] = at
-        load[at] = load.get(at, 0) + 1
+        load[at] = tuple(l + x for l, x in zip(load.get(at, (0,) * len(c)), c))
     for r in rows:
         if r["epic"]:
             place[r["number"]] = epic_place(r, {r["number"]}) or 0
@@ -877,9 +983,12 @@ def report_reset(proj, rows, its, place, per):
     """Prints `sync --reset-iterations`'s plan: the measured rate, the open issues per iteration
     before and after, each milestone's last iteration before and after, and how many item values
     change."""
-    count, day = proj.get("closed") or (0, 0.0)
-    print(f"measured: {count} non-epic issues closed in the last {RATE_DAYS} days, {day:.1f} a day; "
-          f"capacity {per} open tasks per {RESET_DAYS}-day iteration")
+    print(describe_capacity(proj, per) + f" ({RESET_DAYS}-day iterations)")
+    if isinstance(per, dict):
+        unset = [r for r in rows if not r["epic"]]
+        print(f"estimates: {sum(1 for r in unset if r.get('estimate'))} of {len(unset)} open tasks have "
+              f"{ESTIMATE!r}, {sum(1 for r in unset if r.get('est_layers'))} have {EST_LAYERS!r}; "
+              "the rest count as the medians")
     before = {}
     for r in rows:
         key = (r["iteration_start"] or "", r["iteration"] or "(none)")
@@ -900,6 +1009,113 @@ def report_reset(proj, rows, its, place, per):
         was = f"{old[m][1]} ({old[m][0]})" if m in old else "-"
         print(f"  {m}: {was} -> {new[m][1]} ({new[m][0]})")
     print(f"{len(rows)} item values would change (every open issue: the old iterations' ids go)")
+
+
+# ---- Actuals: what the work took, from the claim comments
+
+def actuals(records):
+    """What an issue's work took, from its claim records (`parse_comment`, any order): {"hours": the
+    agent-hours from each claim to its last hand-off, summed over the claims that were handed off
+    (None if none was), "layers": how many pull requests its hand-offs named, all of them, once each
+    (None if none)}. Claims are followed by `settle`'s rule: a claim that loses a race counts nothing;
+    a release or revocation ends a claim, and a new claim begins a new span."""
+    hours, prs = 0.0, set()
+    holder, spans = None, 0
+
+    def close():
+        nonlocal hours, spans
+        if holder and holder["last"]:
+            hours += (holder["last"] - holder["at"]).total_seconds() / 3600
+            spans += 1
+
+    for r in sorted((r for r in records if r), key=lambda r: r["id"]):
+        t, kind = r["at"], r["kind"]
+        live = holder is not None and (holder["handed"] or holder["lease"] >= t)
+        if kind == "claimed":
+            if live and holder["agent"] != r["agent"]:
+                continue
+            if live and holder["agent"] == r["agent"] and not holder["handed"]:
+                holder["lease"] = max(holder["lease"], r["lease"])  # a renewal, the same span
+                continue
+            close()
+            holder = {"agent": r["agent"], "at": t, "lease": r["lease"], "handed": False, "last": None}
+        elif kind == "heartbeat":
+            if live and not holder["handed"] and holder["agent"] == r["agent"]:
+                holder["lease"] = max(holder["lease"], r["lease"])
+        elif kind in ("released", "revoked"):
+            if holder is not None and r["agent"] in (None, holder["agent"]):
+                close()
+                holder = None
+        elif kind == "handed off":
+            prs.update(r["prs"])
+            if live and r["agent"] in (None, holder["agent"]):
+                holder["handed"], holder["last"] = True, t
+    close()
+    return {"hours": round(hours, 1) if spans else None, "layers": len(prs) or None}
+
+
+def plan_actuals(rows, thread_of):
+    """The actuals to write: [(row, field name, value)] where `actuals` of a row's thread
+    (`thread_of[number]`) differs from its recorded value."""
+    out = []
+    for r in rows:
+        got = actuals(claim_records(thread_of.get(r["number"]) or {}))
+        for name, key, value in ((ACTUAL, "actual_h", got["hours"]), (ACTUAL_LAYERS, "actual_layers", got["layers"])):
+            if value is not None and r.get(key) != value:
+                out.append((r, name, value))
+    return out
+
+
+def closed_within(rows, days, now=None):
+    """The non-epic issues of `rows` closed in the `days` days up to `now`."""
+    now = now or utcnow()
+    since = now - datetime.timedelta(days=days)
+    return [r for r in rows if not r["epic"] and r["state"] != "OPEN" and r.get("closed")
+            and since <= parse_time(r["closed"]) <= now]
+
+
+def record_actuals(proj, rows, apply=False):
+    """Computes `Actual (h)` and `Actual layers` for `rows` from their threads (read `threads`' batch
+    at a time) and, with `apply`, writes those that change (`set_values`, paced). Returns the plan."""
+    missing = [n for n in (ACTUAL, ACTUAL_LAYERS) if n not in proj["numbers"]]
+    if missing:
+        sys.exit(f"schedule.py: the project has no {' or '.join(map(repr, missing))} field (schedule.py setup)")
+    plan = plan_actuals(rows, threads([r["number"] for r in rows]) if rows else {})
+    if apply:
+        set_values(proj, [(r["item"], proj["numbers"][name], "{number: %s}" % json.dumps(value))
+                          for r, name, value in plan])
+        for r, name, value in plan:
+            r[NUMBER_KEYS[name]] = value
+    return plan
+
+
+def spread(values):
+    """(count, first quartile, median, third quartile) of a list of numbers; Nones for an empty list."""
+    if not values:
+        return 0, None, None, None
+    if len(values) == 1:
+        return 1, values[0], values[0], values[0]
+    q1, q2, q3 = statistics.quantiles(values, n=4, method="inclusive")
+    return len(values), q1, q2, q3
+
+
+def calibration(rows):
+    """A Markdown table of the actuals of `rows` (closed issues with them) by Kind and by milestone:
+    for each group, how many, and the quartiles of hours and of layers."""
+    fmt = lambda x: "-" if x is None else f"{x:.1f}".rstrip("0").rstrip(".")
+    def group(title, key):
+        out = [f"| {title} | issues | hours q1 | hours median | hours q3 | layers q1 | layers median | layers q3 |",
+               "|---|---:|---:|---:|---:|---:|---:|---:|"]
+        names = sorted({key(r) for r in rows}, key=lambda k: (k == "(none)", k))
+        for name in names + ["all"]:
+            mine = rows if name == "all" else [r for r in rows if key(r) == name]
+            n, *h = spread([r["actual_h"] for r in mine if r.get("actual_h") is not None])
+            _, *l = spread([r["actual_layers"] for r in mine if r.get("actual_layers") is not None])
+            out.append(f"| {'**all**' if name == 'all' else name} | {len(mine)} | "
+                       + " | ".join(fmt(x) for x in h + l) + " |")
+        return out
+    return "\n".join(group("Kind", lambda r: r.get("kind") or "(none)") + [""]
+                     + group("Milestone", lambda r: r.get("milestone") or "(none)"))
 
 
 def find(rows, number):
@@ -1897,7 +2113,7 @@ def sync_handoff(proj, apply=False, project_rows=None, repo_prs=None):
 
 def setup(found=None):
     """Makes what the queue needs, where it is missing, and changes nothing that is there: the Agent
-    field; the Claimable field (a single select of `CLAIMABLE`, #1459); and the `claim:*` labels, with
+    field; the number fields of the estimates and actuals (`NUMBER_FIELDS`); the Claimable field (a single select of `CLAIMABLE`, #1459); and the `claim:*` labels, with
     their descriptions (`CLAIMABLE_SPEC`; a label whose description or color differs is updated).
     Returns lines saying what it did, and which queue states the Status field has an option for (Ready
     and In review are added in the web UI), and which Claimable options an existing field lacks
@@ -1912,6 +2128,13 @@ def setup(found=None):
         graphql("""mutation($p: ID!, $n: String!) { createProjectV2Field(input: {projectId: $p, dataType: TEXT,
           name: $n}) { projectV2Field { ... on ProjectV2Field { id name } } } }""", p=found["id"], n=AGENT)
         lines.append(f"field {AGENT!r}: created")
+    for name in NUMBER_FIELDS:
+        if name in found["fields"]:
+            lines.append(f"field {name!r}: present")
+        else:
+            graphql("""mutation($p: ID!, $n: String!) { createProjectV2Field(input: {projectId: $p, dataType: NUMBER,
+              name: $n}) { projectV2Field { ... on ProjectV2Field { id name } } } }""", p=found["id"], n=name)
+            lines.append(f"field {name!r}: created")
     have = queue_options(found["fields"].get(STATUS))
     names = {o["id"]: o["name"] for o in (found["fields"].get(STATUS) or {}).get("options") or []}
     for state, wanted in QUEUE.items():
@@ -2451,6 +2674,14 @@ def main(argv=None):
         p.add_argument("--per-iteration", type=int, default=None, metavar="N",
                        help=f"open tasks per iteration (default: measured, the non-epic issues closed a day over "
                             f"the last {RATE_DAYS} days, clamped to {RATE_MIN}..{RATE_MAX}, times the iteration's days)")
+    ac = sub.add_parser("actuals", help="record Actual (h) and Actual layers from the claim and hand-off comments: of "
+                                        "the issues given, or of those closed in the last --closed-days days")
+    ac.add_argument("number", type=int, nargs="*")
+    ac.add_argument("--closed-days", type=float, default=ACTUAL_DAYS, metavar="D")
+    ac.add_argument("--apply", action="store_true", help="write them (a dry run without)")
+    ca = sub.add_parser("calibration", help="a Markdown table of the actuals of the issues closed in the last "
+                                            "--closed-days days, by Kind and by milestone")
+    ca.add_argument("--closed-days", type=float, default=ACTUAL_DAYS, metavar="D")
     s.add_argument("--reset-iterations", action="store_true",
                    help=f"rewrite the Iteration field to {RESET_DAYS}-day iterations from today, then place every "
                         "open issue in them; without --apply, print the before and after")
@@ -2507,6 +2738,21 @@ def main(argv=None):
             print(f"{len(got):4}  {name}" + (f": {shown}" if got else ""))
         if args.strict and any(found.values()):
             return 1
+    elif args.command == "actuals":
+        if args.number:
+            found = item_rows(proj, args.number)
+            rows = [found[n] for n in args.number if found.get(n)]
+        else:
+            rows = closed_within(items(proj), args.closed_days)
+        plan = record_actuals(proj, rows, args.apply)
+        for r, name, value in plan:
+            print(f"#{r['number']}: {name} {value:g}" + ("" if r.get(NUMBER_KEYS[name]) is None or args.apply
+                                                          else f" (was {r[NUMBER_KEYS[name]]:g})"))
+        print(f"{len(plan)} values over {len(rows)} issues" + ("" if args.apply else " (a dry run: --apply writes them)"))
+    elif args.command == "calibration":
+        rows = [r for r in closed_within(items(proj), args.closed_days)
+                if r.get("actual_h") is not None or r.get("actual_layers") is not None]
+        print(calibration(rows))
     elif args.command == "sync" and args.reset_iterations:
         rows = scheduled(proj)
         its, place, per = reset_plan(proj, rows, args.per_iteration)
@@ -2520,9 +2766,7 @@ def main(argv=None):
     elif args.command == "sync":
         if not args.claims:
             rows = scheduled(proj)
-            count, day = proj["closed"]
-            print(f"measured: {count} non-epic issues closed in the last {RATE_DAYS} days, {day:.1f} a day; "
-                  f"capacity {capacity(proj, args.per_iteration)} open tasks per iteration")
+            print(describe_capacity(proj, capacity(proj, args.per_iteration)))
             report(proj, sync(proj, per=args.per_iteration, apply=args.apply, rows=rows), True, rows)
             if not args.apply:
                 print("the ranks and iterations above are a dry run: --apply makes them")

@@ -76,13 +76,18 @@ case "$1 $2" in
 esac
 EOF
 chmod +x "$WORK/bin/gh"
+# The fake `schedule.py actuals`: logs its arguments, and says what it wrote.
+printf '%s\n' '#!/usr/bin/env bash' 'echo "$*" >> "$FAKE_GH/actuals"' 'echo "2 values over 1 issues"' > "$WORK/bin/actuals"
+chmod +x "$WORK/bin/actuals"
 
 FAILED=0
 fail() { echo "FAIL: $*" >&2; FAILED=1; }
 expect_eq() { [ "$2" = "$3" ] || fail "$1: expected [$3], got [$2]"; }
 run() {  # run handoff.sh with the fake gh; stdout and stderr go to $WORK/out and $WORK/err
   : > "$WORK/log"
-  PATH="$WORK/bin:$PATH" FAKE_GH="$WORK" HANDOFF_PAUSE=0 "$ROOT/tools/shell/handoff.sh" "$@" > "$WORK/out" 2> "$WORK/err"
+  : > "$WORK/actuals"
+  PATH="$WORK/bin:$PATH" FAKE_GH="$WORK" HANDOFF_PAUSE=0 HANDOFF_ACTUALS_CMD="$WORK/bin/actuals" \
+    "$ROOT/tools/shell/handoff.sh" "$@" > "$WORK/out" 2> "$WORK/err"
 }
 comments() { cat "$WORK/comments/$1" 2> /dev/null || true; }
 
@@ -105,6 +110,8 @@ expect_eq "#1461" "$(comments 1461)" '**Handed off** #1471, #1472 by `napes/7f3a
 expect_eq "#1459" "$(comments 1459)" '**Handed off** #1471 by `napes/7f3a21`'
 expect_eq "#1470 (a PR)" "$(comments 1470)" ""
 expect_eq "#1300 (closed)" "$(comments 1300)" ""
+# The actuals need the project: an account without it records none.
+expect_eq "no actuals" "$(cat "$WORK/actuals")" ""
 # The comment is schedule.py's form: its parser reads the hand-off of the right PRs, by the right agent.
 python3 - "$ROOT/tools/python" "$(comments 1461)" <<'PY' || fail "schedule.py doesn't parse the comment as a hand-off"
 import sys
@@ -127,6 +134,9 @@ grep -q '^gh project item-edit --id PVTI_1 --project-id PVT_1 --field-id F_statu
   "$WORK/log" || fail "Status isn't set to Handoff: $(grep item-edit "$WORK/log")"
 expect_eq "no note" "$(cat "$WORK/err")" ""
 expect_eq "#1460, no agent" "$(comments 1460)" '**Handed off** #1470'
+# The actuals are recorded once, for the issues handed off, after the comments.
+expect_eq "actuals" "$(cat "$WORK/actuals")" "1460 --apply"
+grep -qx 'handoff: actuals: 2 values over 1 issues' "$WORK/out" || fail "the actuals aren't reported: $(cat "$WORK/out")"
 
 # 4. The project reads, but the write is refused: the same fallback, from the first refusal on.
 rm -f "$WORK/comments/"*
