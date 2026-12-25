@@ -1,0 +1,175 @@
+-- A builtin type name's instance, as `templates::instantiate` makes it (#1224, layer 4b; #1368 gives it
+-- this spec, so that `GSettle.app_g` can say what it builds). Julia's `apply_type` on closed
+-- parameters: the instance that exists (`Instances.instance_of`, so the first spelling wins); else the
+-- first parameter outside its bounds (`Misfit`, Julia's `TypeError`); else a new declaration appended
+-- after its supertype's instance, which is made first by the type name's supertype template. `Unmade`
+-- for what can't be made yet (a concrete type name, a parameter that isn't canonical, a full store).
+--
+-- Each function is the code's, step by step; `instantiate`'s fuel bounds the supertype chain.
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use ⊤, bit_and
+from native.Bool use eqb, ltb, leb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from Rattle.types.types use Node, Any, Bottom, Nominal, Decl, NO_WRAPPER, Param, Declared, Ty, IntValue, BoolValue, SymValue,
+    gstore-GNode, gstore-GArg, App, BVar, GTy, GInt, GBool, GSym, templates-Instance, Found, Misfit, Unmade,
+    builtins-TYPENAME_COUNT, builtins-TYPENAME_PARAM_STARTS, builtins-TYPENAME_PARAM_COUNTS, builtins-TYPENAME_PARAM_LBS,
+    builtins-TYPENAME_PARAM_UBS, builtins-TYPENAME_FLAGS, builtins-TYPENAME_SUPER_DECLS, builtins-NO_SUPER, builtins-TYPEOFBOTTOM
+from Rattle.types.specs use intern, nominal_le
+from Rattle.types.specs.Instances use instance_of, first_misfit
+from Rattle.types.specs.Show use instance_name
+from Rattle.types.specs.Flags use decl_abstract
+from Rattle.types.specs.Premises use params_all, wrap_free
+from Rattle.types.specs.GSets use fit_a
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, bind, bind_step, step_value
+
+-- ---- Bounds
+
+-- A bound as `TYPENAME_PARAM_LBS` and `_UBS` code it: 0 is `Union{}`, 1 is `Any`, `2 + d` declaration `d`.
+abbrev pub bound_node : ℕ → Node
+bound_node code = cond (eqb code 0) Bottom (cond (eqb code 1) Any (Nominal (code - 2)))
+
+-- The bound, interned; past 2^32 nodes, stop.
+abbrev pub bound_handle : ℕ → St (List Node) ⊤ ℕ
+bound_handle code st = fit_a (intern st (bound_node code))
+
+-- Parameters `i` on, `k` of them, from table position `start`, after `acc`: each one's bounds, interned.
+-- A position past either table stops.
+abbrev pub bounds_from : ℕ → List (ℕ × ℕ) → ℕ → ℕ → St (List Node) ⊤ (List (ℕ × ℕ))
+bounds_from start acc i zero st = (done acc, st)
+bounds_from start acc i (suc k) st =
+  cond (not (ltb (start + i) (length builtins-TYPENAME_PARAM_LBS) && ltb (start + i) (length builtins-TYPENAME_PARAM_UBS))) (stop tt, st)
+    (bind_step (bound_handle (get_or builtins-TYPENAME_PARAM_LBS (start + i) 0) st) (λ lb.
+      bind (bound_handle (get_or builtins-TYPENAME_PARAM_UBS (start + i) 0)) (λ ub. bounds_from start (acc ++ ((lb, ub) ∷ [])) (suc i) k)))
+
+-- Builtin type name `w`'s parameters' bounds, interned.
+abbrev pub typename_bounds : ℕ → St (List Node) ⊤ (List (ℕ × ℕ))
+typename_bounds w st =
+  cond (not (ltb w builtins-TYPENAME_COUNT)) (stop tt, st)
+    (bounds_from (get_or builtins-TYPENAME_PARAM_STARTS w 0) [] 0 (get_or builtins-TYPENAME_PARAM_COUNTS w 0) st)
+
+-- ---- Parameters
+
+abbrev pub canon_node : Node → Option Param
+canon_node (Nominal d) = some (Declared d)
+canon_node n = none
+
+-- A parameter as a declaration holds it: a type whose node is `Nominal d` is `Declared d`; any other
+-- type is none (#1350); a value is itself.
+abbrev pub canonical : List Node → Param → Option Param
+canonical st (Declared d) = some (Declared d)
+canonical st (Ty h) = elim (get_elem? st h) [ | some n ↦ canon_node n | none ↦ none ]
+canonical st (IntValue v) = some (IntValue v)
+canonical st (BoolValue b) = some (BoolValue b)
+canonical st (SymValue x) = some (SymValue x)
+
+-- Each parameter made canonical, after `acc`; none if one can't be.
+abbrev pub canon_from : List Node → List Param → List Param → Option (List Param)
+canon_from st acc [] = some acc
+canon_from st acc (p ∷ ps) = elim (canonical st p) [ | some q ↦ canon_from st (acc ++ (q ∷ [])) ps | none ↦ none ]
+
+-- A template's variable, parameter `n - 1 - j` of the instance's `ps` (of `n`).
+abbrev pub put_var : ℕ → List Param → gstore-GNode → Option Param
+put_var n ps (BVar j) = cond (leb n j) none (cond (ltb (length ps) n) none (get_elem? ps (n - 1 - j)))
+put_var n ps m = none
+
+-- A template's argument with the instance's parameters put in: a variable is its parameter, a value
+-- itself; anything else none.
+abbrev pub put_arg : List gstore-GNode → ℕ → List Param → gstore-GArg → Option Param
+put_arg g n ps (GTy k) = elim (get_elem? g k) [ | some m ↦ put_var n ps m | none ↦ none ]
+put_arg g n ps (GInt v) = some (IntValue v)
+put_arg g n ps (GBool b) = some (BoolValue b)
+put_arg g n ps (GSym x) = some (SymValue x)
+
+abbrev pub put_from : List gstore-GNode → ℕ → List Param → List Param → List gstore-GArg → Option (List Param)
+put_from g n ps acc [] = some acc
+put_from g n ps acc (x ∷ xs) = elim (put_arg g n ps x) [ | some p ↦ put_from g n ps (acc ++ (p ∷ [])) xs | none ↦ none ]
+
+-- ---- The instance
+
+abbrev pub found_of : templates-Instance → Option ℕ
+found_of (Found d) = some d
+found_of i = none
+
+abbrev pub is_none : Option ℕ → Bool
+is_none (some d) = false
+is_none none = true
+
+-- What the store premises ask of a supertype `sup` for type name `w`: none, or a declared abstract type
+-- off `TypeofBottom` with no instance of `w` above it.
+abbrev pub sup_ok : List Decl → ℕ → ℕ → Bool
+sup_ok ds w sup =
+  eqb sup builtins-NO_SUPER
+    || (ltb sup (length ds) && (decl_abstract ds sup && (not (nominal_le ds sup builtins-TYPEOFBOTTOM) && wrap_free (length ds) ds w sup)))
+
+abbrev pub new_decl : List Node → List Decl → ℕ → List Param → ℕ → Decl
+new_decl st ds w cs sup = record {
+  name = instance_name st ds w cs;
+  sup = sup;
+  flags = get_or builtins-TYPENAME_FLAGS w 0;
+  size = 0;
+  fields = [];
+  ftypes = [];
+  wrapper = w;
+  params = cs;
+}
+
+-- The new declaration of `w` with parameters `cs` under `sup`, appended, when the premises allow it.
+abbrev pub push_inst : List Node → List Decl → ℕ → List Param → ℕ → templates-Instance × List Decl
+push_inst st ds w cs sup =
+  cond (ltb (length ds) (2 ^ 32) && (is_none (instance_of st ds w cs) && (params_all st ds cs && (not (eqb w NO_WRAPPER) && sup_ok ds w sup))))
+    (Found (length ds), ds ++ (new_decl st ds w cs sup ∷ []))
+    (Unmade, ds)
+
+-- The supertype template's node `n`: for `App(sw, xs)`, the supertype's instance, by `r` at `sw` with
+-- the parameters put in.
+abbrev pub sup_node : (ℕ → List Param → List Node → List Decl → templates-Instance × List Node × List Decl) → List Node → List Decl
+    → List gstore-GNode → ℕ → List Param → gstore-GNode → Option ℕ × List Node × List Decl
+sup_node r st ds g w cs (App sw xs) = elim (put_from g (get_or builtins-TYPENAME_PARAM_COUNTS w 0) cs [] xs) [
+  | some sps ↦ (found_of (r sw sps st ds).0, (r sw sps st ds).1, (r sw sps st ds).2)
+  | none ↦ (none, st, ds) ]
+sup_node r st ds g w cs n = (none, st, ds)
+
+-- The supertype of `w`'s new instance (by `supers`, `builtin_supers`' result): its template's instance,
+-- or the declaration `TYPENAME_SUPER_DECLS` names; none when it can't be made.
+abbrev pub sup_of : (ℕ → List Param → List Node → List Decl → templates-Instance × List Node × List Decl) → List Node → List Decl
+    → List gstore-GNode → List (Option ℕ) → ℕ → List Param → Option ℕ × List Node × List Decl
+sup_of r st ds g supers w cs = elim (get_elem? supers w) [
+  | some x ↦ elim x [
+      | some t ↦ elim (get_elem? g t) [ | some n ↦ sup_node r st ds g w cs n | none ↦ (none, st, ds) ]
+      | none ↦ (some (get_or builtins-TYPENAME_SUPER_DECLS w 0), st, ds) ]
+  | none ↦ (none, st, ds) ]
+
+-- The supertype, then the new declaration under it.
+abbrev pub inst_sup : (ℕ → List Param → List Node → List Decl → templates-Instance × List Node × List Decl) → List Node → List Decl
+    → List gstore-GNode → List (Option ℕ) → ℕ → List Param → templates-Instance × List Node × List Decl
+inst_sup r st ds g supers w cs = elim (sup_of r st ds g supers w cs).0 [
+  | some d ↦ ((push_inst (sup_of r st ds g supers w cs).1 (sup_of r st ds g supers w cs).2 w cs d).0, (sup_of r st ds g supers w cs).1,
+      (push_inst (sup_of r st ds g supers w cs).1 (sup_of r st ds g supers w cs).2 w cs d).1)
+  | none ↦ (Unmade, (sup_of r st ds g supers w cs).1, (sup_of r st ds g supers w cs).2) ]
+
+-- No instance yet: the bounds, the first misfit, then (for an abstract type name) the supertype and
+-- the new declaration.
+abbrev pub after_bounds : (ℕ → List Param → List Node → List Decl → templates-Instance × List Node × List Decl) → List Node → List Decl
+    → List gstore-GNode → List (Option ℕ) → ℕ → List Param → templates-Instance × List Node × List Decl
+after_bounds r st ds g supers w cs = elim (step_value (typename_bounds w st).0) [
+  | some bs ↦ elim (first_misfit (typename_bounds w st).1 ds bs cs 0).1 [
+      | some k ↦ (Misfit k, (first_misfit (typename_bounds w st).1 ds bs cs 0).0, ds)
+      | none ↦ cond (eqb (bit_and (get_or builtins-TYPENAME_FLAGS w 0) 1) 0) (Unmade, (first_misfit (typename_bounds w st).1 ds bs cs 0).0, ds)
+          (inst_sup r (first_misfit (typename_bounds w st).1 ds bs cs 0).0 ds g supers w cs) ]
+  | none ↦ (Unmade, (typename_bounds w st).1, ds) ]
+
+-- Builtin type name `w`'s instance with parameters `ps`, with fuel `f` for the supertype chain: the
+-- outcome, the Stage A store and the declarations after.
+abbrev pub instantiate : ℕ → List Node → List Decl → List gstore-GNode → List (Option ℕ) → ℕ → List Param
+    → templates-Instance × List Node × List Decl
+instantiate zero st ds g supers w ps = (Unmade, st, ds)
+instantiate (suc f) st ds g supers w ps =
+  cond (not (ltb w builtins-TYPENAME_COUNT && ltb w (length supers))) (Unmade, st, ds)
+    (elim (canon_from st [] ps) [
+      | some cs ↦ elim (instance_of st ds w cs) [
+          | some d ↦ cond (ltb d (2 ^ 32)) (Found d, st, ds) (Unmade, st, ds)
+          | none ↦ after_bounds (λ sw sps s2 d2. instantiate f s2 d2 g supers sw sps) st ds g supers w cs ]
+      | none ↦ (Unmade, st, ds) ])
