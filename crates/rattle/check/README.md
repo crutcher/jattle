@@ -66,7 +66,7 @@ source, so they are reviewed with it, and need no file to read.
 | Module | What it holds |
 |---|---|
 | `gens` | `Gen<T>`, generators as values, and the combinators. |
-| the crate root | `Choices` (the stream), the generator functions `word`, `boolean`, `more`, `edgy_u64` and `bytes`, `Property`, `Config`, and the runners: `check` and `check_kept`, which print through a `Recorder`; `check_pure` and `check_kept_pure`, which write a failing case into a runner's `Log` and print nothing (#1016); the pure messages `falsified` and `kept_failure` they share; `falsify` and `shrink`; and the macros `check_all_pure!(log, config; …)`, for a runner's body, and `check_all_io!(config; …)`, through a `Recorder`. |
+| the crate root | `Choices` (the stream), the generator functions `word`, `boolean`, `more`, `edgy_u64` and `bytes`, `Property`, `Config`, and the runners: `check` and `check_kept`, which print through a `Recorder`; `check_pure` and `check_kept_pure`, which write a failing case into a runner's `Log` and print nothing (#1016); the pure messages `falsified` and `kept_failure` they share, and `shrunk_report`, the report of a shrunk failing case, which `falsified` and `fuzz` both use; `falsify` and `shrink`; and the macros `check_all_pure!(log, config; …)`, for a runner's body, and `check_all_io!(config; …)`, through a `Recorder`. |
 
 `check_all_io!` has no users yet: every property now runs in a runner's body (`check_all_pure!`). It
 stays as the `_io` rung, which ADR 0005 keeps for checks that need to print as they go (#1120).
