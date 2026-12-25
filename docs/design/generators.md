@@ -85,8 +85,20 @@ Julia 1.14 has no interchange format for its AST or IR:
    - **What follows a number:** `0x`, `3e` and `3f0` aren't juxtapositions: `0(x)`.
    - **An assignment as a condition** is bracketed: `if (x = a)`.
    - **What a `for` iterates over** binds tighter than a comparison: `for i in (a < b)`.
-4. **The generators move,** largest first: #750 (`gen_m5_run_program`), #751 (`gen_m4_program`) and
-   #752 (`gen_def_run_program`). Each changes its seed's cases, which is expected (spill 025).
+4. **The generators move:** #751 (`gen_m4_program`), #750 (`gen_m5_run_program`) and #752
+   (`gen_def_run_program`), so `difftest.py` depends on `jtree.py`. Each changed its seed's cases, which
+   is expected (spill 025), and was compared with the old one over 5000 programs parsed by JuliaSyntax:
+   no head and no operator was lost. What moving them showed:
+   - **Compare shapes, not only heads and operators.** The first version bracketed every comparison
+     inside another, so chains of four or more operands were gone (from about 700 of 5000 M4 programs) while
+     every head was still there. In the old text such an operand joined the chain (`a < b == c`). Now
+     it mostly does in the tree: 578 of 5000 M4 programs have such a chain, and 619 of M5's.
+   - **Syntax errors go:** 44 in 5000 of M5's old programs didn't parse (`0x`, `if x = 1`). Every
+     program now reads back as the tree it was printed from.
+   - **A promise about a program is one about its tree,** so `difftest_test.py` checks it there: no
+     definition recurses, every `while` has its bound at the root of its condition, and chains grow long.
+   - **Typed holes raise the yield:** `gen_def_run_program` tracks sorts, and the programs that end in
+     a value went from 11% to 62%. One expression in 16 is of any sort, which keeps `MethodError`s.
 
 Later:
 - a `.tree` reader in verne's syntax matchers (#69, #70 need one);

@@ -15,6 +15,7 @@ from crate_dirs import crate_dir
 
 import difftest
 from difftest import W, Choices, gen_nat, shrink
+from jtree import Leaf, Node, one_line
 
 
 def nat_from(stream):
@@ -134,6 +135,197 @@ class TablesTest(unittest.TestCase):
         self.assertIn(f"average = {const('LONG_AVERAGE_LIMBS')} if c.draw({const('LONG_ONE_IN') - 1}) == {const('LONG_ONE_IN') - 1} else {const('AVERAGE_LIMBS')}", body)
         self.assertIn(f"while k < {const('MAX_LIMBS')} and more(c, average)", body)
 
+
+
+class ProgramsTest(unittest.TestCase):
+    """What the generators that build trees (#746) promise of their programs, read off the trees."""
+
+    def trees(self, name, count=1500):
+        made, printer = [], difftest.source
+        difftest.source = lambda tree, *draw: (made.append(tree) if draw else None, printer(tree, *draw))[1]
+        try:
+            rng = random.Random(1)
+            for _ in range(count):
+                difftest.GENERATORS[name](Choices(rng=rng))
+        finally:
+            difftest.source = printer
+        self.assertEqual(len(made), count)
+        return made
+
+    def nodes(self, tree):
+        if isinstance(tree, Node):
+            yield tree
+            for c in tree.children:
+                yield from self.nodes(c)
+
+    def names(self, tree):
+        """The text of each name in a tree."""
+        if isinstance(tree, Leaf):
+            return {tree.text} if tree.kind == "Identifier" else set()
+        return set().union(*(self.names(c) for c in tree.children))
+
+    def parameter(self, tree):
+        """A parameter's name, under its default, `...` and annotation."""
+        while isinstance(tree, Node):
+            tree = tree.children[0]
+        return tree.text
+
+    def definitions(self, tree):
+        """Each definition's name, and its parts: each default with the parameters before it, which it
+        can read, and the body's parts with all of them."""
+        for d in self.nodes(tree):
+            if d.head in ("function", "function-="):
+                name, *params = d.children[0].children
+                named = [self.parameter(p) for p in params]
+                parts = [(p.children[1], named[:i]) for i, p in enumerate(params) if isinstance(p, Node) and p.head == "="]
+                yield name.text, parts + [(b, named) for b in d.children[1:]]
+
+    def test_no_definition_recurses(self):
+        """No call can come back to its caller, through any of the definitions of each name. Every
+        mention of a function counts, since a local can hold it (#745), but where a parameter hides it."""
+        for tree in self.trees("defrun"):
+            edges = {}
+            for name, parts in self.definitions(tree):
+                found = edges.setdefault(name, set())
+                for part, params in parts:
+                    found.update((self.names(part) - set(params)) & {"f", "g", "h"})
+            for start in edges:
+                seen, todo = set(), list(edges[start])
+                while todo:
+                    x = todo.pop()
+                    self.assertNotEqual(x, start, one_line(tree))
+                    if x not in seen:
+                        seen.add(x)
+                        todo.extend(edges.get(x, ()))
+
+    def test_no_call_of_a_hidden_function(self):
+        """No body or default calls a function whose name one of its parameters has: it would call the
+        parameter's value."""
+        for tree in self.trees("defrun"):
+            for _, parts in self.definitions(tree):
+                for part, params in parts:
+                    called = {n.children[0].text for n in self.nodes(part) if n.head == "call"}
+                    self.assertFalse(called & set(params), one_line(tree))
+
+    def test_defaults(self):
+        """Each kind of default that #745 fixed is made."""
+        kinds = dict.fromkeys(("both parameters", "reads its own global", "assigns a parameter", "calls its own name"), 0)
+        for tree in self.trees("defrun"):
+            for d in self.nodes(tree):
+                if d.head in ("function", "function-="):
+                    defaults = [p for p in d.children[0].children[1:] if isinstance(p, Node) and p.head == "="]
+                    kinds["both parameters"] += len(defaults) == 2
+                    for p in defaults:
+                        name, made = self.parameter(p), p.children[1]
+                        kinds["reads its own global"] += isinstance(made, Leaf) and made.text == name
+                        kinds["assigns a parameter"] += isinstance(made, Node) and made.head == "block-p"
+                        kinds["calls its own name"] += isinstance(made, Node) and made.head == "call" and made.children[0].text == name
+        for kind, count in kinds.items():
+            self.assertGreater(count, 10, kind)
+
+    def test_calls_through_a_local(self):
+        """Each kind of call through a local that #745 needs is made, and each annotation of #764's."""
+        kinds = dict.fromkeys(("in a body", "in a let", "undefined", "an argument assigns it", "own name"), 0)
+        for tree in self.trees("defrun"):
+            for n in self.nodes(tree):
+                if n.head in ("function", "let"):
+                    made = n.children[1].children[-1]
+                    if isinstance(made, Node) and made.head == "call" and made.children[0].text == "t":
+                        kinds["in a let" if n.head == "let" else "in a body"] += 1
+                        kinds["undefined"] += isinstance(n.children[1].children[0].children[0], Leaf)
+                        kinds["an argument assigns it"] += any(
+                            isinstance(a, Node) and a.head == "block-p" and a.children[0].children[0].text == "t"
+                            for a in made.children[1:])
+                if n.head in ("function", "function-="):
+                    sig = n.children[0].children
+                    kinds["own name"] += sig[0].text in {self.parameter(p) for p in sig[1:]}
+        for kind, count in kinds.items():
+            self.assertGreater(count, 20, kind)
+
+    def test_every_while_is_bounded(self):
+        """A loop's counter is the root of its condition, or under its `&&`, and is reset just before."""
+        loops = 0
+        for tree in self.trees("m5run"):
+            above = {id(c): (t, i) for t in self.nodes(tree) for i, c in enumerate(t.children)}
+            flat = [s for line in tree.children
+                    for s in (line.children if isinstance(line, Node) and line.head == "toplevel-;" else (line,))]
+            for loop in self.nodes(tree):
+                if loop.head != "while":
+                    continue
+                loops += 1
+                bound = loop.children[0].children[0] if loop.children[0].head == "&&" else loop.children[0]
+                k = bound.children[0].children[0].text
+                self.assertRegex(k, "^k[1-3]$")
+                count = f"(call-i (= {k} (call-i {k} + 1)) <= 3)"
+                self.assertEqual(bound, difftest.template(count).fill())
+                parent, i = above[id(loop)]
+                row = flat if parent.head.startswith("toplevel") else parent.children
+                i = next(j for j, s in enumerate(row) if s is loop)
+                self.assertEqual(row[i - 1], difftest.template(f"(= {k} 0)").fill())
+                # Nothing in the body sets the counter.
+                self.assertNotIn(k, [n.children[0].text for n in self.nodes(loop.children[1])
+                                     if n.head in ("=", "op=") and isinstance(n.children[0], Leaf)])
+        self.assertGreater(loops, 300)
+
+    def test_comparisons_chain(self):
+        """Chains grow past three operands, every comparison a generator has is found inside one, and no
+        tuple is in one: M5 compares tuples only for equality."""
+        for name in ("m4prog", "m5run"):
+            chains = [n for tree in self.trees(name) for n in self.nodes(tree) if n.head == "comparison"]
+            lengths = [len(n.children) // 2 + 1 for n in chains]
+            self.assertGreater(sum(k >= 4 for k in lengths), 100, name)
+            self.assertGreater(max(lengths), 5, name)
+            inside = {op.text for n in chains for op in n.children[1::2]}
+            self.assertEqual(inside, set(difftest.OPERATORS[name]) & difftest.COMPARISON, name)
+            for n in chains:
+                self.assertFalse(any(isinstance(x, Node) and x.head.startswith("tuple") for x in n.children), one_line(n))
+
+    def test_powers(self):
+        """`^` and `^=` are made, by no negative literal, which Verne refuses (#940); and the least
+        `Int64` is bracketed under one, since `^` binds tighter than its sign."""
+        least = 0
+        for name in ("m4prog", "m5run"):
+            powers = 0
+            for tree in self.trees(name):
+                for n in self.nodes(tree):
+                    if n.head in ("call-i", "op=") and n.children[1].text == "^":
+                        powers += 1
+                        right = n.children[2]
+                        self.assertFalse(isinstance(right, Leaf) and right.text.startswith("-"), one_line(n))
+                        self.assertFalse(isinstance(right, Node) and right.head in ("call-pre", "block-p"), one_line(n))
+                        if isinstance(n.children[0], Leaf) and n.children[0].text == "-9223372036854775808":
+                            least += 1
+                            self.assertTrue(difftest.source(n).startswith("(-9223372036854775808) ^ "))
+            self.assertGreater(powers, 100, name)
+        self.assertGreater(least, 0)
+
+    def test_a_calls_keyword_names_are_distinct(self):
+        """M4's calls name each keyword once: a repeated one is an error in Julia's lowering."""
+        for tree in self.trees("m4prog"):
+            for n in self.nodes(tree):
+                if n.head in ("call", "call-pre"):
+                    names = [a.children[0].text for a in n.children[1:] if difftest.assigns(a)]
+                    self.assertEqual(len(names), len(set(names)), one_line(n))
+
+    def test_def_forms_are_typed(self):
+        """Every form and annotation of `gen_def_run_program` names sorts that have values."""
+        sorts = set(difftest.DEF_VALUES)
+        for sort, forms in difftest.DEF_FORMS.items():
+            self.assertIn(sort, sorts)
+            for f in forms:
+                self.assertLessEqual({h.sort for h in difftest.template(f).holes}, sorts, f)
+        for text, takes in difftest.DEF_ANNOTATIONS:
+            self.assertEqual([h.name for h in difftest.template(text).holes], ["p"])
+            self.assertLessEqual(set(takes), sorts)
+        for _, takes, gives in difftest.DEF_HELD:
+            self.assertLessEqual({*takes, gives}, sorts)
+
+    def test_the_empty_stream_is_a_program(self):
+        """Shrinking ends at zeros, so every generator must take them."""
+        for name in ("m4prog", "m5run", "defrun"):
+            c = Choices(given=[])
+            self.assertGreater(difftest.GENERATORS[name](c), 0)
+            self.assertLess(len(c.made), 40, name)
 
 
 class TimeLimitTest(unittest.TestCase):
