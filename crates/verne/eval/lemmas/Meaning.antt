@@ -8,21 +8,26 @@
 -- - `run_program-more`: #346, for programs with method bodies.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌
 from native.List use length, length-map
-from std.List use List, [], ◌∷◌, ◌++◌, append-nil, map
-from std.Logic use ◌⊎◌, inl, inr
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc, map
+from std.Logic use ◌⊎◌, inl, inr, ◌≢◌
 from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
 from RattleTrees.Node use Node, choose, fault, fin, op, ret, ω, map_children
-from RattleTrees.Tree use Tree, root, generate
-from RattleTrees.Proofs.Tree use root-generate
-from Rattle.base.specs use thrown, stack_overflow
+from RattleTrees.Tree use Tree, graft, root, generate, node, pure, ◌>>=◌
+from RattleTrees.Proofs.Tree use root-generate, root-bind, root-node
+from native.Bool use eqb
+from Rattle.types.types use builtins-DIVIDEERROR, builtins-STACKOVERFLOWERROR, builtins-ERROREXCEPTION, builtins-UNDEFVARERROR, builtins-METHODERROR
+from Rattle.base.specs use Value, Exception, ok, thrown, stack_overflow, instance, tuple, raised, of_list
 from Rattle.ir.specs use CodeInfo
 from Rattle.eval.specs.Process use Process, Event
 use Rattle.eval.specs.Process as pr
-from Rattle.eval.specs.EvalIr use Machine, Result, finished, out_of_fuel, State, Suspended, Moved, going, stopped, move, s_go, s_run, quiet, weight
-from Rattle.eval.specs.Meaning use Writes, refuel, refuel_caller, with_fuel, bare, free_move, trace_of, hushed, Seed, told, grow, shown, meaning, Sight, look, watch
-from Rattle.eval.specs.Lemmas.Fuel use refuel_moved, move-refuel, move-room
-from Rattle.eval.specs.Lemmas.Trace use after_m, after_s, left_after, s_go-after, quiet-after
+from Rattle.eval.specs.EvalIr use Machine, Result, finished, out_of_fuel, State, Suspended, Moved, going, stopped, move, s_go, s_run, quiet, weight,
+    entry, start_at, depth, out_of_calls, no_method, own, message_in, undef_in, method_in, reported_as, reported, ended, run_program, s_run_program
+from Rattle.eval.specs.Meaning use Writes, refuel, refuel_caller, with_fuel, bare, free_move, trace_of, hushed, Seed, told, grow, shown, meaning, Sight, look, watch, writes, way_back, program,
+    hushed_process, Shows, Unlimited
+from Rattle.eval.specs.Lemmas.Fuel use refuel_moved, move-refuel, move-room, s_run-more
+from Rattle.eval.specs.Lemmas.Agree use s_run_program-agrees
+from Rattle.eval.specs.Lemmas.Trace use after_m, after_s, left_after, s_go-after, quiet-after, after, Blind, blind-cond
 
 -- ---- Looking at the tree
 
@@ -104,3 +109,151 @@ s_go-seen (suc n) lim ci bs s t clear =
           ] refl
       ]
   ] refl
+
+-- ---- Two looks at one tree
+
+-- Once the end is seen, looking further shows nothing new.
+look-more : {A : Type 0} (go go2 : Tree Writes A → Sight A) (a : A) → ((u : Tree Writes A) → (go u).1 ≡ some a → go2 u ≡ go u)
+    → (n : Node Writes A (Tree Writes A)) → (look go n).1 ≡ some a → look go2 n ≡ look go n
+look-more go go2 a h (ret b) e = refl
+look-more go go2 a h fault e = refl
+look-more go go2 a h (choose (fin zero) next) e = h _ e
+look-more go go2 a h (choose (fin (suc j)) next) e = refl
+look-more go go2 a h (choose ω next) e = refl
+look-more go go2 a h (op v next) e = ap (first (v ∷ [])) (h (next tt) e)
+
+watch-more : {A : Type 0} (k : ℕ) (a : A) (t : Tree Writes A) → (watch k t).1 ≡ some a → watch (suc k) t ≡ watch k t
+watch-more zero a t e = absurd (cc (e))
+watch-more (suc k) a t e = look-more (watch k) (watch (suc k)) a (watch-more k a) (root t) e
+
+watch-past : {A : Type 0} (k d : ℕ) (a : A) (t : Tree Writes A) → (watch k t).1 ≡ some a → watch (k + d) t ≡ watch k t
+watch-past k zero a t e = let n : k + zero ≡ k = omega in ap (λ n. watch n t) n
+watch-past k (suc d) a t e =
+  let ih = watch-past k d a t e in
+  let n : k + suc d ≡ suc (k + d) = omega in
+  ap (λ n. watch n t) n ∙ watch-more (k + d) a t (ap (λ w. w.1) ih ∙ e) ∙ ih
+
+-- **Two looks that reach the end saw the same.**
+pub watch-same : {A : Type 0} (k j : ℕ) (a b : A) (t : Tree Writes A) → (watch k t).1 ≡ some a → (watch j t).1 ≡ some b → watch k t ≡ watch j t
+watch-same k j a b t e h =
+  let n : k + j ≡ j + k = omega in
+  sym (watch-past k j a t e) ∙ ap (λ n. watch n t) n ∙ watch-past j k b t h
+
+-- **A tree shows one end only.**
+pub shows-same : (t : Tree Writes (Result × Process)) (x y : Result × Process) → Shows t x → Shows t y → x ≡ y
+shows-same t x y h i =
+  let w = sym h.1 ∙ watch-same h.0 i.0 _ _ t (ap (λ w. w.1) h.1) (ap (λ w. w.1) i.1) ∙ i.1 in
+  let trace : Process.trace x.1 ≡ Process.trace y.1 = ap (λ w. w.0) w in
+  let rest : ◌≡◌ {A = Option (Result × Process)} (some (x.0, hushed_process x.1)) (some (y.0, hushed_process y.1)) = ap (λ w. w.1) w in
+  let pair : ◌≡◌ {A = Result × Process} (x.0, hushed_process x.1) (y.0, hushed_process y.1) = cc (rest) in
+  λ i. ((pair i).0, record { globals = Process.globals (pair i).1; trace = trace i; defs = Process.defs (pair i).1; bodies = Process.bodies (pair i).1;
+    heap = Process.heap (pair i).1; excs = Process.excs (pair i).1 })
+
+-- ---- A program
+
+-- One tree, then another: a look at the first that reached its end, then a look at the second.
+abbrev Joins : {A B : Type 0} → (A → Tree Writes B) → ℕ → ℕ → Tree Writes A → Type 0
+Joins {A} next k i t = (es : List Event) (a : A) → watch k t ≡ (es, some a) → (j : ℕ) × (watch j (t >>= next) ≡ first es (watch (suc i) (next a)))
+
+look-bind : {A B : Type 0} (next : A → Tree Writes B) (k i : ℕ) → ((t : Tree Writes A) → Joins next k i t)
+    → (n : Node Writes A (Tree Writes A)) (es : List Event) (a : A) → look (watch k) n ≡ (es, some a)
+    → (j : ℕ) × (look (watch j) (graft (λ b. root (next b)) (λ u. u >>= next) n) ≡ first es (watch (suc i) (next a)))
+look-bind next k i ih (ret b) es a h =
+  let same : b ≡ a = cc (ap (λ w. w.1) h) in
+  (i, ap (λ x. watch (suc i) (next x)) same ∙ ap (λ l. first l (watch (suc i) (next a))) (ap (λ w. w.0) h))
+look-bind next k i ih fault es a h = absurd (cc (ap (λ w. w.1) h))
+look-bind next k i ih (choose (fin zero) t) es a h = ih _ es a h
+look-bind next k i ih (choose (fin (suc c)) t) es a h = absurd (cc (ap (λ w. w.1) h))
+look-bind next k i ih (choose ω t) es a h = absurd (cc (ap (λ w. w.1) h))
+look-bind next k i ih (op e t) es a h =
+  let g = ih (t tt) (watch k (t tt)).0 a (ap (λ o. ((watch k (t tt)).0, o)) (ap (λ w. w.1) h)) in
+  (g.0, ap (first (e ∷ [])) g.1 ∙ ap (λ l. first l (watch (suc i) (next a))) (ap (λ w. w.0) h))
+
+watch-bind : {A B : Type 0} (next : A → Tree Writes B) (k i : ℕ) (t : Tree Writes A) → Joins next k i t
+watch-bind next zero i t es a h = absurd (cc (ap (λ w. w.1) h))
+watch-bind next (suc k) i t es a h =
+  let g = look-bind next k i (watch-bind next k i) (root t) es a h in (suc g.0, ap (look (watch g.0)) (root-bind t next) ∙ g.1)
+
+abbrev len : List Event → ℕ
+len [] = 0
+len (e ∷ es) = suc (len es)
+
+watch-writes : {A : Type 0} (es : List Event) (a : A) → watch (suc (len es)) (writes es a) ≡ (es, some a)
+watch-writes [] a = ap (look (watch 0)) (root-node (ret a))
+watch-writes (e ∷ es) a = ap (look (watch (suc (len es)))) (root-node (op e λ _. writes es a)) ∙ ap (first (e ∷ [])) (watch-writes es a)
+
+-- The way back doesn't look at the trace.
+blind-no_method : (t : List Event) (bs : Option (List CodeInfo)) (f : Value) (vs : List Value) (w : ℕ) → Blind (after t) (no_method bs f vs w)
+blind-no_method t bs f vs w p = grind
+
+blind-reported_as : (t : List Event) (bs : Option (List CodeInfo)) (v : Value) (d : ℕ) (fs : List Value) → Blind (after t) (reported_as bs v d fs)
+blind-reported_as t bs v d fs p = grind (λ (f : Value) (vs : List Value) (w : ℕ). blind-no_method t bs f vs w p)
+
+blind-reported : (t : List Event) (bs : Option (List CodeInfo)) (y : Exception) → Blind (after t) (reported bs y)
+blind-reported t bs y p = grind (λ (v : Value) (d : ℕ) (fs : List Value). blind-reported_as t bs v d fs p)
+
+blind-ended : (t : List Event) (bs : Option (List CodeInfo)) (r : Result) → Blind (after t) (ended bs r)
+blind-ended t bs (finished (thrown y)) p =
+  let r = reported bs y p in
+  ap (λ x. (finished (thrown x.0), pr.emit (pr.uncaught x.0) x.1)) (blind-reported t bs y p)
+  ∙ ap (λ tr. (finished (thrown r.0), record { globals = Process.globals r.1; trace = tr; defs = Process.defs r.1; bodies = Process.bodies r.1;
+      heap = Process.heap r.1; excs = Process.excs r.1 })) (append_assoc t (Process.trace r.1) (pr.uncaught r.0 ∷ []))
+blind-ended t bs (finished (ok v)) p = refl
+blind-ended t bs out_of_fuel p = refl
+
+before : (p : Process) → after (Process.trace p) (hushed_process p) ≡ p
+before p = ap (λ tr. record { globals = Process.globals p; trace = tr; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; excs = Process.excs p })
+  (append-nil (Process.trace p))
+
+-- `s_run_program`, with room for `lim` callers.
+abbrev pub run_at : ℕ → ℕ → CodeInfo → List CodeInfo → Result × Process
+run_at lim fuel ci bs =
+  let r = s_run lim ci (some bs) (start_at 1 fuel (entry ci pr.start)) in
+  ended (some bs) (out_of_calls r.0) (Machine.process r.1)
+
+-- **Any run of the machine that met no limit is a finite look at what the program means.**
+pub run_at-shows : (lim fuel : ℕ) (ci : CodeInfo) (bs : List CodeInfo) → Unlimited (run_at lim fuel ci bs).0 → Shows (program ci bs) (run_at lim fuel ci bs)
+run_at-shows lim fuel ci bs free =
+  let s = start_at 1 fuel (entry ci pr.start) in
+  let x = s_run lim ci (some bs) s in
+  let p = Machine.process x.1 in
+  let z = ended (some bs) (out_of_calls x.0) (hushed_process p) in
+  let how : (r : Result) → x.0 ≡ r → (run_at lim fuel ci bs).0 ≡ (ended (some bs) (out_of_calls r) p).0 = λ r e. ap (λ r. (ended (some bs) (out_of_calls r) p).0) e in
+  let seen = s_go-seen (weight lim s) lim ci (some bs) s refl (λ o. free.1 (how (finished (thrown stack_overflow)) o)) in
+  let same : (z.0, after (Process.trace p) z.1) ≡ run_at lim fuel ci bs =
+    sym (blind-ended (Process.trace p) (some bs) (out_of_calls x.0) (hushed_process p)) ∙ ap (ended (some bs) (out_of_calls x.0)) (before p) in
+  elim seen.1 [
+    | inl w ↦
+        let j = watch-bind (way_back bs) seen.0 (len (Process.trace z.1)) (meaning ci (some bs) s) (Process.trace p) (x.0, hushed x.1) w in
+        subst (Shows (program ci bs)) same (j.0, j.1 ∙ ap (first (Process.trace p)) (watch-writes (Process.trace z.1) (z.0, hushed_process z.1)))
+    | inr w ↦ absurd (free.0 (how out_of_fuel w.0))
+  ]
+
+-- **One meaning, two evaluators:** the machine, and the recursion.
+pub s_run_program-shows : (fuel : ℕ) (ci : CodeInfo) (bs : List CodeInfo) → Unlimited (s_run_program fuel ci bs).0 → Shows (program ci bs) (s_run_program fuel ci bs)
+s_run_program-shows fuel ci bs free = run_at-shows depth fuel ci bs free
+
+pub run_program-shows : (fuel : ℕ) (ci : CodeInfo) (bs : List CodeInfo) → Unlimited (run_program fuel ci bs).0 → Shows (program ci bs) (run_program fuel ci bs)
+run_program-shows fuel ci bs = subst (λ x. Unlimited x.0 → Shows (program ci bs) x) (s_run_program-agrees fuel ci bs) (s_run_program-shows fuel ci bs)
+
+-- So two runs that met no limit are the same, whatever their limits were.
+pub limits-same : (lim lim2 fuel fuel2 : ℕ) (ci : CodeInfo) (bs : List CodeInfo) → Unlimited (run_at lim fuel ci bs).0 → Unlimited (run_at lim2 fuel2 ci bs).0
+    → run_at lim fuel ci bs ≡ run_at lim2 fuel2 ci bs
+limits-same lim lim2 fuel fuel2 ci bs a b = shows-same (program ci bs) _ _ (run_at-shows lim fuel ci bs a) (run_at-shows lim2 fuel2 ci bs b)
+
+-- ---- More fuel (#346)
+
+-- **A program that ended ends the same with more fuel:** the same result, output and process, method bodies included.
+pub s_run_program-more : (d fuel : ℕ) (ci : CodeInfo) (bs : List CodeInfo) → (s_run_program fuel ci bs).0 ≢ out_of_fuel
+    → s_run_program (fuel + d) ci bs ≡ s_run_program fuel ci bs
+s_run_program-more d fuel ci bs ends =
+  let x = s_run depth ci (some bs) (start_at 1 fuel (entry ci pr.start)) in
+  let way : Result × Machine → Result × Process = λ r. ended (some bs) (out_of_calls r.0) (Machine.process r.1) in
+  ap way (s_run-more d depth ci (some bs) (start_at 1 fuel (entry ci pr.start)) x.0 x.1 refl
+    (λ o. ends (ap (λ r. (ended (some bs) (out_of_calls r) (Machine.process x.1)).0) o)))
+
+pub run_program-more : (d fuel : ℕ) (ci : CodeInfo) (bs : List CodeInfo) → (run_program fuel ci bs).0 ≢ out_of_fuel
+    → run_program (fuel + d) ci bs ≡ run_program fuel ci bs
+run_program-more d fuel ci bs ends =
+  let e = s_run_program-agrees fuel ci bs in
+  sym (s_run_program-agrees (fuel + d) ci bs) ∙ s_run_program-more d fuel ci bs (λ o. ends (ap (λ x. x.0) (sym e) ∙ o)) ∙ e
