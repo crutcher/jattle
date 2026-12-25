@@ -120,6 +120,11 @@ What `types` claims, and how each claim stands (#369; the format is `tools/pytho
 | `types.gunion-member_cmp` | `gunion::member_cmp` is `GUnion.member_cmp`: Julia's `union_sort_cmp` over open members, `Order.union_cmp` when both are closed | proved: `member_cmp` | `types.union_cmp`, `types.order-dt_param`, `types.order-value_cmp` |
 | `types.gunion-sort_g` | `gunion::sort_g` is `GUnion.sort_g`, `Normal.isort` by `member_cmp` | proved: `sort_g` | `types.gunion-member_cmp` |
 | `types.gunion-order-julia` | `member_cmp` and `sort_g` order open members as Julia 1.14's `Base.uniontypes` does | checked: `orders_as_julia` | `types.gunion-sort_g` |
+| `types.normal-all_eq` | `normal::all_eq` is `Normal.all_eq`: every handle is the one given | proved: `all_eq` | |
+| `types.normal-rep` | `normal::rep` is `replicate` | proved: `rep` | |
+| `types.gunion-merge_g` | `gunion::merge_g` is `GUnion.merge_g`, Julia's `merge_vararg_unions` over open members: elements compared by key (a Stage A handle, or an open one that isn't `Closed`), the merged tuple Stage A's when its element is closed | proved: `merge_g` | `types.normal-all_eq`, `types.normal-rep` |
+| `types.gunion-union_g` | `gunion::union_g` is `GUnion.union_g`, Julia's `jl_type_union` over open members: members all closed are `Normal.union_of`'s; else flattened, dropped, sorted, merged and assembled; it gives up where `drop_g` does | proved: `union_g` | `types.union_of`, `types.gunion-flatten_g`, `types.gunion-drop_g`, `types.gunion-sort_g`, `types.gunion-merge_g` |
+| `types.gunion-union-julia` | `union_g` gives Julia 1.14's members of `Union{…}` over `TypeVar`s (`Base.uniontypes`), or gives up | checked: `unions_as_julia` | `types.gunion-union_g` |
 | `types.gstore-no_free` | `gstore::no_free` is `GStore.no_free`: no free variable in a term | proved: `no_free` | |
 | `types.gstore-copy_node` | `gstore::copy_node` gives its node back | proved: `copy_node` | |
 | `types.gshow-closed_any` | `gshow::closed_any` is `GShow.g_any` | proved: `closed_any` | |

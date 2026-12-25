@@ -1,14 +1,16 @@
 //! Unions with variables (#1367, layer 2 of #1228; `specs/GUnion.antt`): Julia 1.14.0-rc1's
-//! `jl_type_union` (jltypes.c:780) over the open store. This part has the flattening, with the
-//! widening (`flatten_type_union`, J:655, and `jl_rewrap_unionall`, J:1797), and the drop pass
-//! (`simple_subtype`, J:696).
+//! `jl_type_union` (jltypes.c:780) over the open store: the flattening, with the widening
+//! (`flatten_type_union`, J:655, and `jl_rewrap_unionall`, J:1797), the drop pass (`simple_subtype`,
+//! J:696), the order (`union_sort_cmp`, J:583), the `Vararg` merge (`merge_vararg_unions`, J:736), and
+//! `union_g`, which runs them all and sends members that are all closed to `normal::union_of`.
 //!
 //! Refuse rather than guess: where a step needs a `<:` this stage can't decide yet (two members without
 //! free variables, the left holding a binder, #1231), the answer is "gave up" (`None`), never a guess.
 
 use crate::fast::is_subtype_fast;
 use crate::gmatch::{peel, sub_env};
-use crate::gsets::{leaf_lb, Verdict};
+use crate::gsets::{leaf_lb, put_a, Put, Verdict};
+use crate::normal::{all_eq, rep, union_of};
 use crate::gshow::{closed_any, closed_bottom};
 use crate::gmatch::copy_param;
 use crate::gstore::{avoids, copy_arg, copy_node, no_free, open_body, put_g, GArg, GNode};
@@ -23,7 +25,9 @@ ghost { from Rattle.types.types use Closed };
 ghost { use Rattle.types.specs.Normal as sn };
 ghost { use Rattle.types.specs.Order as so };
 ghost { use Rattle.types.specs.GMatch as sm };
-ghost { from native.List use length };
+ghost { from native.List use length, set, replicate };
+ghost { from Rattle.types.types use KeyA };
+ghost { from std.List use map };
 
 #[cfg(test)]
 mod tests;
@@ -932,4 +936,395 @@ pub fn sort_g(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32]) -> Vec<u32>
         ins(store, ds, g, x, &mut acc);
     }
     acc
+}
+
+// ---- The `Vararg` merge (`su.merge_g`, `merge_vararg_unions` over open members)
+
+/// An element's key (`su.key_of`): a Stage A handle, or an open one that isn't `Closed`.
+#[derive(Drop)]
+pub enum Key {
+    KeyA(u32),
+    KeyG(u32),
+}
+
+/// `su.key_of`.
+fn key_of(g: &[GNode], h: u32) -> Key
+    ensures { result ≡ su.key_of g.now h }
+{
+    match closed_id(g, h) {
+        Some(a) => Key::KeyA(a),
+        None => Key::KeyG(h),
+    }
+}
+
+/// Whether two keys are one element (`su.same_key`).
+fn same_key(a: &Key, b: &Key) -> bool
+    ensures { result ≡ su.same_key a.now b.now }
+{
+    match a {
+        Key::KeyA(x) => match b {
+            Key::KeyA(y) => *x == *y,
+            Key::KeyG(_) => false,
+        },
+        Key::KeyG(x) => match b {
+            Key::KeyG(y) => *x == *y,
+            Key::KeyA(_) => false,
+        },
+    }
+}
+
+/// A Stage A tuple's number of parameters (`su.tup_a`).
+fn tup_a(n: &Node) -> Option<usize>
+    ensures { result ≡ su.tup_a n.now }
+{
+    match n {
+        Node::Tuple(xs) => Some(xs.len()),
+        Node::Vararg(xs, _) => Some(xs.len() + 1),
+        _ => None,
+    }
+}
+
+/// A member's number of parameters, if it is a tuple (`su.tup_n`).
+fn tup_n(store: &[Node], g: &[GNode], h: u32) -> Option<usize>
+    ensures { result ≡ su.tup_n store.now g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::Closed(a) => {
+            let k = *a as usize;
+            if k < store.len() {
+                tup_a(&store[k])
+            } else {
+                None
+            }
+        }
+        GNode::GTuple(xs) => Some(xs.len()),
+        GNode::GVararg(xs, _) => Some(xs.len() + 1),
+        _ => None,
+    }
+}
+
+/// Whether each Stage A handle is the element `r` (`all_by` of `su.same_key`).
+fn all_ka(xs: &[u32], r: &Key) -> bool
+    ensures { result ≡ so.all_by (λ x. su.same_key (KeyA x) r.now) xs.now }
+{
+    let mut j: usize = 0;
+    while j < xs.len() {
+        if !same_key(&Key::KeyA(xs[j]), r) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Whether each open handle is the element `r` (`all_by` of `su.same_key`).
+fn all_kg(g: &[GNode], xs: &[u32], r: &Key) -> bool
+    ensures { result ≡ so.all_by (λ x. su.same_key (su.key_of g.now x) r.now) xs.now }
+{
+    let mut j: usize = 0;
+    while j < xs.len() {
+        if !same_key(&key_of(g, xs[j]), r) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// `su.all_a`.
+fn all_a(n: &Node, r: &Key) -> bool
+    ensures { result ≡ su.all_a n.now r.now }
+{
+    match n {
+        Node::Tuple(xs) => all_ka(xs, r),
+        _ => false,
+    }
+}
+
+/// Whether every parameter of the tuple at `h` is the element `r` (`su.tup_all`).
+fn tup_all(store: &[Node], g: &[GNode], h: u32, r: &Key) -> bool
+    ensures { result ≡ su.tup_all store.now g.now h r.now }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::Closed(a) => {
+            let k = *a as usize;
+            if k < store.len() {
+                all_a(&store[k], r)
+            } else {
+                false
+            }
+        }
+        GNode::GTuple(xs) => all_kg(g, xs, r),
+        _ => false,
+    }
+}
+
+/// `su.anchor_a`.
+fn anchor_a(n: &Node) -> Option<(Key, usize)>
+    ensures { result ≡ su.anchor_a n.now }
+{
+    match n {
+        Node::Vararg(xs, r) => {
+            if (xs.len() > 0) & all_eq(xs, *r) {
+                Some((Key::KeyA(*r), xs.len()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A member `Tuple{t,…,t,Vararg{t}}` with at least one `t`: `t`'s key and how many (`su.anchor`).
+fn anchor(store: &[Node], g: &[GNode], h: u32) -> Option<(Key, usize)>
+    ensures { result ≡ su.anchor store.now g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::Closed(a) => {
+            let k = *a as usize;
+            if k < store.len() {
+                anchor_a(&store[k])
+            } else {
+                None
+            }
+        }
+        GNode::GVararg(xs, r) => {
+            let kr = key_of(g, *r);
+            if (xs.len() > 0) & all_kg(g, xs, &kr) {
+                Some((kr, xs.len()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Left of index `i`, takes the tuples of one fewer `r` than `n`, each lowering it (`su.merge_scan_g`).
+fn merge_scan(store: &[Node], g: &[GNode], r: &Key, temp: Vec<Option<u32>>, i: usize, n: usize) -> (Vec<Option<u32>>, usize)
+    ensures { result ≡ su.merge_scan_g store.now g.now r.now temp i n }
+{
+    let mut t = temp;
+    let mut j = i;
+    let mut m = n;
+    while j > 0 {
+        let k = j - 1;
+        if !present(&t, k) {
+            return (t, m);
+        }
+        match tup_n(store, g, member(&t, k)) {
+            None => return (t, m),
+            Some(c) => {
+                if m > c {
+                    if c != m - 1 {
+                        return (t, m);
+                    }
+                    if tup_all(store, g, member(&t, k), r) {
+                        t[k] = None;
+                        m -= 1;
+                    }
+                }
+            }
+        }
+        j = k;
+    }
+    (t, m)
+}
+
+/// `Tuple{t,…,t,Vararg{t}}` with `m` fixed `t` (`su.build_va`): Stage A's when `t` is closed.
+fn build_va(store: &mut Vec<Node>, g: &mut Vec<GNode>, r: &Key, m: usize) -> Option<u32>
+    ensures { (sg.as_step result, (store.new, g.new)) ≡ su.build_va r.now m (store.old, g.old) }
+{
+    match r {
+        Key::KeyA(a) => match put_a(&Put::Intern, store, Node::Vararg(rep(*a, m), *a)) {
+            Some(v) => put_g(g, GNode::Closed(v)),
+            None => None,
+        },
+        Key::KeyG(h) => put_g(g, GNode::GVararg(rep(*h, m), *h)),
+    }
+}
+
+/// Entry `i` set to `x` (`set`), when it is there.
+fn put_at(t: Vec<Option<u32>>, i: usize, x: u32) -> Vec<Option<u32>>
+    ensures { result ≡ set t i (Some x) }
+{
+    let mut u = t;
+    if i < u.len() {
+        u[i] = Some(x);
+    }
+    u
+}
+
+/// Index `i`: a `Tuple{r,…,r,Vararg{r}}` takes what `merge_scan` finds (`su.merge_at_g`).
+fn merge_at(store: &mut Vec<Node>, g: &mut Vec<GNode>, i: usize, temp: Vec<Option<u32>>) -> Option<Vec<Option<u32>>>
+    ensures { (sg.as_step result, (store.new, g.new)) ≡ su.merge_at_g i temp (store.old, g.old) }
+{
+    if !present(&temp, i) {
+        return Some(temp);
+    }
+    match anchor(store, g, member(&temp, i)) {
+        None => Some(temp),
+        Some((r, n)) => {
+            let (t, m) = merge_scan(store, g, &r, temp, i, n);
+            if m == n {
+                return Some(t);
+            }
+            match build_va(store, g, &r, m) {
+                Some(x) => Some(put_at(t, i, x)),
+                None => None,
+            }
+        }
+    }
+}
+
+/// Each handle as an entry (`map Some`).
+fn entries(ts: &[u32]) -> Vec<Option<u32>>
+    ensures { result ≡ map Some ts.now }
+{
+    let mut out: Vec<Option<u32>> = Vec::new();
+    for &t in ts {
+        out.push(Some(t));
+    }
+    out
+}
+
+/// The entries that hold a member (`sn.somes`).
+fn kept(t: &[Option<u32>]) -> Vec<u32>
+    ensures { result ≡ sn.somes t.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for x in t {
+        if let Some(h) = x {
+            out.push(*h);
+        }
+    }
+    out
+}
+
+/// `merge_vararg_unions` over sorted members (`su.merge_g`): each index from the last down to 1.
+pub fn merge_g(store: &mut Vec<Node>, g: &mut Vec<GNode>, ts: &[u32]) -> Option<Vec<Option<u32>>>
+    ensures { (sg.as_step result, (store.new, g.new)) ≡ su.merge_g ts.now (store.old, g.old) }
+{
+    let mut temp = entries(ts);
+    let mut k = if ts.len() > 0 { ts.len() - 1 } else { 0 };
+    while k > 0 {
+        match merge_at(store, g, k, temp) {
+            Some(t) => temp = t,
+            None => return None,
+        }
+        k -= 1;
+    }
+    Some(temp)
+}
+
+// ---- The union (`su.union_g`, `jl_type_union`)
+
+/// The Stage A handles of members that are all closed (`su.closed_from` from none).
+fn closed_from(g: &[GNode], hs: &[u32]) -> Option<Vec<u32>>
+    ensures { result ≡ su.closed_from g.now [] hs.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for &h in hs {
+        match closed_id(g, h) {
+            Some(a) => out.push(a),
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
+/// `normal::union_of` of Stage A handles, at a `Closed` node (`su.close_union`).
+fn close_union(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, xs: &[u32]) -> Option<u32>
+    ensures { (sg.as_step result, (store.new, g.new)) ≡ su.close_union ds.now xs.now (store.old, g.old) }
+{
+    match union_of(store, ds, xs) {
+        Some(a) => {
+            if a < 4294967296 {
+                put_g(g, GNode::Closed(a as u32))
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// What is left (`su.assemble_g`): `Union{}`, the one member, or a union node.
+fn assemble_g(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, xs: &[u32]) -> Option<u32>
+    ensures { (sg.as_step result, (store.new, g.new)) ≡ su.assemble_g ds.now xs.now (store.old, g.old) }
+{
+    if xs.len() == 0 {
+        let none: Vec<u32> = Vec::new();
+        return close_union(store, ds, g, &none);
+    }
+    if xs.len() == 1 {
+        return Some(xs[0]);
+    }
+    let mut ps: Vec<u32> = Vec::new();
+    ps.extend_from_slice(xs);
+    put_g(g, GNode::GUnion(ps))
+}
+
+/// Members not all closed (`su.open_union`): dropped, sorted, merged and assembled.
+fn open_union(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, tv: &[(Vec<u8>, u32, u32)], ms: &[u32]) -> Option<u32>
+    ensures { (sg.as_step result, (store.new, g.new)) ≡ su.open_union ds.now tv.now ms.now (store.old, g.old) }
+{
+    if !((g.len() < 4294967296) & ((tv.len() < 2305843009213693952) & (ds.len() < 2305843009213693952))) {
+        return None;
+    }
+    match drop_g(store, ds, g, tv, entries(ms)) {
+        None => None,
+        Some(t) => {
+            if !(store.len() < 2305843009213693952) {
+                return None;
+            }
+            let sorted = sort_g(store, ds, g, &kept(&t));
+            match merge_g(store, g, &sorted) {
+                Some(u) => assemble_g(store, ds, g, &kept(&u)),
+                None => None,
+            }
+        }
+    }
+}
+
+/// The flattened members (`su.members_g`): `union_of` when all are closed, else `open_union`.
+fn members_g(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, tv: &[(Vec<u8>, u32, u32)], ms: &[u32]) -> Option<u32>
+    ensures { (sg.as_step result, (store.new, g.new)) ≡ su.members_g ds.now tv.now ms.now (store.old, g.old) }
+{
+    match closed_from(g, ms) {
+        Some(xs) => close_union(store, ds, g, &xs),
+        None => open_union(store, ds, g, tv, ms),
+    }
+}
+
+/// `Union{hs…}` as Julia 1.14's `jl_type_union` builds it, over open members (`su.union_g`): one
+/// member is itself; members all closed are `normal::union_of`'s, so Stage A's answers don't change;
+/// else flattened and widened, the subsumed dropped (free variables' bounds from `tv`), sorted,
+/// `Vararg` tuples merged, and assembled. `None` gives up: a `<:` this stage can't decide (a binder on
+/// the left, #1231), a variable `tv` lacks, or a store too full.
+pub fn union_g(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, tv: &[(Vec<u8>, u32, u32)], hs: &[u32]) -> Option<u32>
+    ensures { (sg.as_step result, (store.new, g.new)) ≡ su.union_g ds.now tv.now hs.now (store.old, g.old) }
+{
+    if hs.len() == 1 {
+        return Some(hs[0]);
+    }
+    match closed_from(g, hs) {
+        Some(xs) => close_union(store, ds, g, &xs),
+        None => match flatten_g(store, g, hs) {
+            Some(ms) => members_g(store, ds, g, tv, &ms),
+            None => None,
+        },
+    }
 }
