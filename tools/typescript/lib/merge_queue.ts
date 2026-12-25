@@ -359,6 +359,22 @@ export function deletedButImported(run: Runner, cwd: string, base: string): Find
   return out;
 }
 
+/**
+ * Files a batch adds that no layer should: a symbolic link (B41: a merge worktree's `node_modules`, a
+ * link to the main checkout's, went in with a hand repair's `git add -A`; checked out in the main
+ * checkout, it replaced the real directory with a link to itself), or anything under `node_modules`.
+ */
+export function strayFiles(run: Runner, cwd: string, base: string): Finding[] {
+  const out: Finding[] = [];
+  const added = run(["git", "diff", "--diff-filter=A", "--name-only", "-z", base, "HEAD"], cwd).stdout.split("\0").filter(Boolean);
+  for (const f of added) {
+    const mode = run(["git", "ls-tree", "HEAD", "--", f], cwd).stdout.split(" ")[0];
+    if (mode === "120000") out.push({ check: "symbolic link added", detail: f });
+    else if (/(^|\/)node_modules(\/|$)/.test(f)) out.push({ check: "node_modules added", detail: f });
+  }
+  return out;
+}
+
 export interface Finding { check: string; detail: string }
 
 /**

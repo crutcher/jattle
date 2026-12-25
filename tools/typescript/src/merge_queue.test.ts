@@ -1,10 +1,10 @@
 // Tests of tools/typescript/lib/merge_queue.ts (#1741): import clashes, the landing plan, and picking,
 // a PR's own commits and landing on fixture repositories, with a fake GitHub.
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { definedName, deletedButImported, duplicateImports, duplicateTsImports, git, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Stack } from "../lib/merge_queue.ts";
+import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Stack } from "../lib/merge_queue.ts";
 
 const run = spawnRunner;
 
@@ -288,4 +288,20 @@ test("a module one layer deletes and another still imports (B36's crate_size)", 
   commit("tools/python/mutants.py", "from crate_dirs import crates\n", "fixed");
   commit("tools/typescript/src/use.ts", "export const m = 2;\n", "fixed ts");
   expect(deletedButImported(run, work, "origin/main")).toEqual([]);
+});
+
+test("a symbolic link or node_modules a batch adds (B41's node_modules link)", () => {
+  const { work, commit } = fixture();
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  commit("tools/a.ts", "export const a = 1;\n", "a file is fine");
+  expect(strayFiles(run, work, "origin/main")).toEqual([]);
+  symlinkSync("/nowhere/node_modules", join(work, "tools", "node_modules"));
+  git(run, work, "add", "tools/node_modules");
+  git(run, work, "commit", "-qm", "a stray link");
+  commit("x/node_modules/p.js", "1\n", "a stray package file");
+  expect(strayFiles(run, work, "origin/main")).toEqual([
+    { check: "symbolic link added", detail: "tools/node_modules" },
+    { check: "node_modules added", detail: "x/node_modules/p.js" },
+  ]);
 });
