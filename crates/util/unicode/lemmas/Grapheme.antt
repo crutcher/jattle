@@ -1,0 +1,172 @@
+-- Grapheme: utf8proc's grapheme break machine (`specs.Grapheme.run`), run along a text from state 0,
+-- breaks exactly where UAX #29's rules do (`specs.Grapheme.along`), for every text of code points
+-- (`breaks-are-rules`). The state is an abstraction of the text before: its boundclass byte says whether
+-- the text ends in Extended_Pictographic Extend* (19), in that and a ZWJ (20), or in an odd number of
+-- Regional_Indicators (11), and its InCB byte whether it ends in Linker Extend* (1).
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from native.List use get_elem?, length
+from std.Option use some, some-injective
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.unicode.specs.Grapheme use
+    all_fit, along, bc, ends_linker, ends_pict, ends_pict_zwj, fits, fits_pair, icb, next_bc, next_icb, odd_ri, rule,
+    rules, run, simple, state_bc, state_icb, step_break, step_state
+from Rattle.unicode.specs.GraphemeTable use property
+from Rattle.unicode.specs.Runs use run_value
+from Rattle.unicode.types use grapheme_table-STARTS, grapheme_table-VALUES
+
+-- The state's boundclass and InCB after a text (latest first), built as the machine builds them, from 0.
+abbrev pub abs_bc : List ℕ → ℕ
+abs_bc [] = 0
+abs_bc (v ∷ rest) = next_bc (abs_bc rest) (bc v)
+
+abbrev pub abs_icb : List ℕ → ℕ
+abs_icb [] = 0
+abs_icb (v ∷ rest) = next_icb (abs_icb rest) (icb v)
+
+-- Both sides of a true `&&`.
+pub both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true b h = (refl, h)
+both false b h = absurd cc
+
+-- The InCB is Linker exactly when the text ends in Linker Extend*.
+pub icb-linker : (p : List ℕ) → eqb (abs_icb p) 1 ≡ ends_linker p
+icb-linker [] = refl
+icb-linker (v ∷ rest) = grind (icb-linker rest)
+
+-- The boundclass is 19 exactly when the text ends in Extended_Pictographic Extend*.
+pub bc-pict : (p : List ℕ) → eqb (abs_bc p) 19 ≡ ends_pict p
+bc-pict [] = refl
+bc-pict (v ∷ rest) = grind (bc-pict rest)
+
+-- It is 11 exactly when the text ends in an odd number of Regional_Indicators.
+pub bc-ri : (p : List ℕ) → eqb (abs_bc p) 11 ≡ odd_ri p
+bc-ri [] = refl
+bc-ri (v ∷ rest) = grind (bc-ri rest)
+
+-- It is 20 exactly when the text ends in Extended_Pictographic Extend* ZWJ, if no character's own
+-- boundclass is 20.
+pub bc-zwj : (v : ℕ) (rest : List ℕ) → fits v ≡ true → eqb (abs_bc (v ∷ rest)) 20 ≡ ends_pict_zwj (v ∷ rest)
+bc-zwj v rest f = grind (bc-pict rest)
+
+-- After a character that fits, the boundclass is from 1 to 63.
+pub bc-range : (v : ℕ) (rest : List ℕ) → fits v ≡ true → (1 ≤ abs_bc (v ∷ rest)) × (abs_bc (v ∷ rest) < 64)
+bc-range v rest f = (grind, grind)
+
+-- One step, by what the state's boundclass `a` is after `l`. The goal of each, over plain numbers: `l` has
+-- boundclass `lb` and InCB `li`, `t` has `tb` and `ti`, and `k` is whether the text ends in Linker
+-- Extend* (so `li` is 1 or 3).
+abbrev step_goal : ℕ → ℕ → ℕ → ℕ → Bool → Type 0
+step_goal a lb tb ti k = (simple a tb && not (k && eqb ti 2)) ≡ rules lb tb ti k (eqb a 20) (eqb a 11)
+
+-- A second Regional_Indicator in a row: the state says Other.
+core-ri : (lb li tb ti : ℕ) (k : Bool) → lb ≡ 11 → fits_pair tb ti ≡ true → step_goal 1 lb tb ti k
+core-ri lb li tb ti k e ft = grind
+
+-- Extend after Extended_Pictographic: the state says Extended_Pictographic.
+core-pict : (lb li tb ti : ℕ) (k : Bool) → lb ≡ 5 → fits_pair tb ti ≡ true → step_goal 19 lb tb ti k
+core-pict lb li tb ti k e ft = grind
+
+-- ZWJ after Extended_Pictographic Extend*: the state says 20.
+core-zwj : (lb li tb ti : ℕ) (k : Bool) → lb ≡ 14 → fits_pair tb ti ≡ true → step_goal 20 lb tb ti k
+core-zwj lb li tb ti k e ft = grind
+
+-- Otherwise the state says `l`'s own boundclass.
+core-own : (lb li tb ti : ℕ) (k : Bool) → (k ≡ true → (li ≡ 1) ⊎ (li ≡ 3)) → fits_pair lb li ≡ true
+    → fits_pair tb ti ≡ true → step_goal lb lb tb ti k
+core-own lb li tb ti k kl fl ft = grind
+
+-- One step: where the state holds the abstraction of the text before, the machine's break is the rules'.
+pub step-rule : (v : ℕ) (rest : List ℕ) (t : ℕ) → fits v ≡ true → fits t ≡ true
+    → (simple (abs_bc (v ∷ rest)) (bc t) && not (eqb (abs_icb (v ∷ rest)) 1 && eqb (icb t) 2))
+      ≡ rule (v ∷ rest) t
+step-rule v rest t fv ft =
+    let sb = abs_bc rest in
+    let a = abs_bc (v ∷ rest) in
+    let lk : eqb (abs_icb (v ∷ rest)) 1 ≡ ends_linker (v ∷ rest) = icb-linker (v ∷ rest) in
+    let zw : eqb a 20 ≡ ends_pict_zwj (v ∷ rest) = bc-zwj v rest fv in
+    let ri : eqb a 11 ≡ odd_ri (v ∷ rest) = bc-ri (v ∷ rest) in
+    let k = ends_linker (v ∷ rest) in
+    let kl : k ≡ true → (icb v ≡ 1) ⊎ (icb v ≡ 3) = λ h. grind in
+    let cases : ((sb ≡ bc v) × (bc v ≡ 11)) ⊎ ((sb ≡ 19) × (bc v ≡ 5)) ⊎ ((sb ≡ 19) × (bc v ≡ 14))
+            ⊎ (a ≡ bc v) = grind in
+    let goal : step_goal a (bc v) (bc t) (icb t) k =
+        elim cases
+          [ inl c ↦ let e : a ≡ 1 = grind (c.0, c.1) in
+                    rw e (core-ri (bc v) (icb v) (bc t) (icb t) k c.1 ft)
+          | inr d ↦ elim d
+              [ inl c ↦ let e : a ≡ 19 = grind (c.0, c.1) in
+                        rw e (core-pict (bc v) (icb v) (bc t) (icb t) k c.1 ft)
+              | inr d2 ↦ elim d2
+                  [ inl c ↦ let e : a ≡ 20 = grind (c.0, c.1) in
+                            rw e (core-zwj (bc v) (icb v) (bc t) (icb t) k c.1 ft)
+                  | inr e ↦ rw e (core-own (bc v) (icb v) (bc t) (icb t) k kl fv ft) ] ] ] in
+    cc (goal, lk, zw, ri)
+
+-- The machine along a text breaks where the rules do, from any state that holds the abstraction of the
+-- text before (the character `v`, then `rest`).
+pub run-along : (s v : ℕ) (rest ts : List ℕ) → fits v ≡ true → all_fit ts ≡ true
+    → state_bc s v ≡ abs_bc (v ∷ rest) → state_icb s v ≡ abs_icb (v ∷ rest)
+    → run s v ts ≡ along (v ∷ rest) ts
+run-along s v rest [] fv fts hb hi = refl
+run-along s v rest (t ∷ ts) fv fts hb hi =
+    let parts = both (fits t) (all_fit ts) fts in
+    let brk : step_break s v t ≡ rule (v ∷ rest) t = grind only (step-rule v rest t fv parts.0, hb, hi) in
+    let range = bc-range t (v ∷ rest) parts.0 in
+    let s2 = step_state s v t in
+    let nv = abs_bc (t ∷ (v ∷ rest)) in
+    let iv = abs_icb (t ∷ (v ∷ rest)) in
+    let e2 : s2 ≡ nv + iv * 256 = grind only (hb, hi) in
+    let nb : state_bc s2 t ≡ nv = grind only (e2, range) in
+    let ni : state_icb s2 t ≡ iv = grind only (e2, range) in
+    let next = run-along s2 t (v ∷ rest) ts parts.0 parts.1 nb ni in
+    cc (brk, next)
+
+-- From state 0, the machine along a text breaks where the rules do, if every character fits.
+pub run-is-along : (c : ℕ) (ts : List ℕ) → all_fit (c ∷ ts) ≡ true → run 0 c ts ≡ along (c ∷ []) ts
+run-is-along c ts h =
+    let parts = both (fits c) (all_fit ts) h in
+    run-along 0 c [] ts parts.0 parts.1 (grind only (parts.0)) (grind only)
+
+-- Every value in the table fits, by computation.
+pub table-fits : all_fit grapheme_table-VALUES ≡ true
+table-fits = refl
+
+-- A lookup gives a value of the table, or the default.
+run_value-fits : (p d : ℕ) (ss vs : List ℕ) → fits d ≡ true → all_fit vs ≡ true → fits (run_value p d ss vs) ≡ true
+run_value-fits p d [] vs fd fvs = fd
+run_value-fits p d (s ∷ ss) [] fd fvs = fd
+run_value-fits p d (s ∷ ss) (v ∷ vs) fd fvs =
+    let parts = both (fits v) (all_fit vs) fvs in
+    let inner = run_value-fits p v ss vs parts.0 parts.1 in
+    grind only (inner, fd)
+
+-- Every code point's properties fit.
+-- A table that starts at 0 gives one of its values.
+fits-from : (p : ℕ) (ss vs : List ℕ) → all_fit vs ≡ true → get_elem? ss 0 ≡ some 0
+    → length vs ≡ length ss → fits (run_value p 0 ss vs) ≡ true
+fits-from p [] vs fvs h len = absurd (cc h)
+fits-from p (s ∷ ss) [] fvs h len = let l : 0 ≡ suc (length ss) = len in absurd (omega l)
+fits-from p (s ∷ ss) (v ∷ vs) fvs h len =
+    let parts = both (fits v) (all_fit vs) fvs in
+    let s0 : s ≡ 0 = some-injective s 0 h in
+    let inner = run_value-fits p v ss vs parts.0 parts.1 in
+    grind only (inner, s0)
+
+-- Every code point's properties fit.
+pub property-fits : (p : ℕ) → fits (property p) ≡ true
+unfolding property
+property-fits p = fits-from p grapheme_table-STARTS grapheme_table-VALUES table-fits refl refl
+
+all_fit-map : (cs : List ℕ) → all_fit (map property cs) ≡ true
+all_fit-map [] = refl
+all_fit-map (c ∷ cs) = grind only (property-fits c, all_fit-map cs)
+
+-- The lemma: on every text of code points, Julia's `isgraphemebreak!` machine, run from state 0 over the
+-- table's properties, breaks exactly where UAX #29's rules do.
+pub breaks-are-rules : (c : ℕ) (cs : List ℕ)
+    → run 0 (property c) (map property cs) ≡ along (property c ∷ []) (map property cs)
+breaks-are-rules c cs = run-is-along (property c) (map property cs) (grind only (property-fits c, all_fit-map cs))

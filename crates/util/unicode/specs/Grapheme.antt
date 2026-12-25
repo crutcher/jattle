@@ -1,0 +1,134 @@
+-- Grapheme cluster breaks (#42), two ways: the machine that Julia's `isgraphemebreak!` runs (utf8proc
+-- 2.12.0's `utf8proc_grapheme_break_stateful`, which src/grapheme.rt follows step for step), and the
+-- rules of UAX #29 (Unicode 18.0.0) as the standard writes them, each looking back over the text. The
+-- lemma `run-is-along` (lemmas/Grapheme.antt) proves that the machine, run along a text, breaks where
+-- the rules do.
+--
+-- A character's properties are a byte, as src/grapheme_table.rt packs them: utf8proc's boundclass below
+-- 64 (Other 1, CR 2, LF 3, Control 4, Extend 5, L 6, V 7, T 8, LV 9, LVT 10, Regional_Indicator 11,
+-- SpacingMark 12, Prepend 13, ZWJ 14, Extended_Pictographic 19), and Indic_Conjunct_Break times 64
+-- (None 0, Linker 1, Consonant 2, Extend 3). utf8proc also has Start 0, for the start of a text, and
+-- 20, for Extended_Pictographic Extend* ZWJ, which only its state holds.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- A property byte's boundclass, and its Indic_Conjunct_Break.
+abbrev pub bc : ℕ → ℕ
+bc v = v % 64
+
+abbrev pub icb : ℕ → ℕ
+icb v = v / 64
+
+-- ---- The machine, as utf8proc has it
+
+-- `grapheme_break_simple`: whether the rules allow a break between boundclasses `l` and `t`, leaving out
+-- what needs more than the character before (GB9c, and GB11 and GB12 but for the state's help).
+abbrev pub simple : ℕ → ℕ → Bool
+simple l t =
+    cond (eqb l 0) true
+    (cond (eqb l 2 && eqb t 3) false
+    (cond (leb 2 l && leb l 4) true
+    (cond (leb 2 t && leb t 4) true
+    (cond (eqb l 6 && (eqb t 6 || eqb t 7 || eqb t 9 || eqb t 10)) false
+    (cond ((eqb l 9 || eqb l 7) && (eqb t 7 || eqb t 8)) false
+    (cond ((eqb l 10 || eqb l 8) && eqb t 8) false
+    (cond (eqb t 5 || eqb t 14 || eqb t 12 || eqb l 13) false
+    (cond (eqb l 20 && eqb t 19) false
+    (cond (eqb l 11 && eqb t 11) false
+    true)))))))))
+
+-- The state's boundclass and InCB: a state of 0 starts afresh from the character before, `l`; any other
+-- holds the boundclass in its low byte and the InCB above it.
+abbrev pub state_bc : ℕ → ℕ → ℕ
+state_bc s l = cond (eqb s 0) (bc l) (s % 256)
+
+abbrev pub state_icb : ℕ → ℕ → ℕ
+state_icb s l = cond (eqb s 0) (icb l) (s / 256)
+
+-- The boundclass the state keeps after `t`: a second Regional_Indicator in a row becomes Other, so that
+-- a third breaks; Extend after Extended_Pictographic stays Extended_Pictographic, and ZWJ after it is 20.
+abbrev pub next_bc : ℕ → ℕ → ℕ
+next_bc sb tb = cond (eqb sb tb && eqb tb 11) 1 (cond (eqb sb 19) (cond (eqb tb 5) 19 (cond (eqb tb 14) 20 tb)) tb)
+
+-- The InCB the state keeps after `t`: Linker stays through InCB Extend.
+abbrev pub next_icb : ℕ → ℕ → ℕ
+next_icb si ti = cond (eqb si 1 && eqb ti 3) si ti
+
+-- One step, from state `s`, between the characters with properties `l` and `t`: whether there is a break
+-- (GB9c: never after Linker Extend* and before Consonant), and the next state.
+abbrev pub step_break : ℕ → ℕ → ℕ → Bool
+step_break s l t = simple (state_bc s l) (bc t) && not (eqb (state_icb s l) 1 && eqb (icb t) 2)
+
+abbrev pub step_state : ℕ → ℕ → ℕ → ℕ
+step_state s l t = next_bc (state_bc s l) (bc t) + next_icb (state_icb s l) (icb t) * 256
+
+-- The machine along a text: from state `s`, after the character `l`, whether it breaks before each of `ts`.
+abbrev pub run : ℕ → ℕ → List ℕ → List Bool
+run s l [] = []
+run s l (t ∷ ts) = step_break s l t ∷ run (step_state s l t) t ts
+
+-- ---- UAX #29's rules, each looking back over the text before the break, latest first
+
+-- Whether the text before ends in Linker Extend* (InCB), for GB9c.
+abbrev pub ends_linker : List ℕ → Bool
+ends_linker [] = false
+ends_linker (v ∷ rest) = eqb (icb v) 1 || (eqb (icb v) 3 && ends_linker rest)
+
+-- Whether it ends in Extended_Pictographic Extend*.
+abbrev pub ends_pict : List ℕ → Bool
+ends_pict [] = false
+ends_pict (v ∷ rest) = eqb (bc v) 19 || (eqb (bc v) 5 && ends_pict rest)
+
+-- Whether it ends in Extended_Pictographic Extend* ZWJ, for GB11.
+abbrev pub ends_pict_zwj : List ℕ → Bool
+ends_pict_zwj [] = false
+ends_pict_zwj (v ∷ rest) = eqb (bc v) 14 && ends_pict rest
+
+-- Whether it ends in an odd number of Regional_Indicators, for GB12 and GB13.
+abbrev pub odd_ri : List ℕ → Bool
+odd_ri [] = false
+odd_ri (v ∷ rest) = eqb (bc v) 11 && not (odd_ri rest)
+
+-- The rules from GB3 on, first match wins: the character before has boundclass `lb`, the one after `tb`
+-- and InCB `ti`; `linker`, `pict_zwj` and `odd` are what the text before ends in.
+abbrev pub rules : ℕ → ℕ → ℕ → Bool → Bool → Bool → Bool
+rules lb tb ti linker pict_zwj odd =
+    cond (eqb lb 2 && eqb tb 3) false                                    -- GB3: CR × LF
+    (cond (eqb lb 2 || eqb lb 3 || eqb lb 4) true                        -- GB4: (Control | CR | LF) ÷
+    (cond (eqb tb 2 || eqb tb 3 || eqb tb 4) true                        -- GB5: ÷ (Control | CR | LF)
+    (cond (eqb lb 6 && (eqb tb 6 || eqb tb 7 || eqb tb 9 || eqb tb 10)) false  -- GB6: L × (L | V | LV | LVT)
+    (cond ((eqb lb 9 || eqb lb 7) && (eqb tb 7 || eqb tb 8)) false       -- GB7: (LV | V) × (V | T)
+    (cond ((eqb lb 10 || eqb lb 8) && eqb tb 8) false                    -- GB8: (LVT | T) × T
+    (cond (eqb tb 5 || eqb tb 14) false                                  -- GB9: × (Extend | ZWJ)
+    (cond (eqb tb 12) false                                              -- GB9a: × SpacingMark
+    (cond (eqb lb 13) false                                              -- GB9b: Prepend ×
+    (cond (eqb ti 2 && linker) false                                     -- GB9c: Linker Extend* × Consonant
+    (cond (eqb tb 19 && pict_zwj) false                                  -- GB11: ExtPict Extend* ZWJ × ExtPict
+    (cond (eqb tb 11 && odd) false                                       -- GB12, GB13: RI pairs
+    true)))))))))))                                                      -- GB999: ÷
+
+-- Whether there is a break between the text `before` (latest first) and a character `t`: GB1 at the start
+-- of a text, then the rules.
+abbrev pub rule : List ℕ → ℕ → Bool
+rule [] t = true
+rule (l ∷ rest) t = rules (bc l) (bc t) (icb t) (ends_linker (l ∷ rest)) (ends_pict_zwj (l ∷ rest)) (odd_ri (l ∷ rest))
+
+-- The rules along a text: after `before`, whether there is a break before each of `ts`.
+abbrev pub along : List ℕ → List ℕ → List Bool
+along before [] = []
+along before (t ∷ ts) = rule before t ∷ along (t ∷ before) ts
+
+-- The properties the proof needs of every character, which the table's are (`table-fits`): a
+-- boundclass that is neither Start (0) nor the state's own 20, and none of CR, LF and Control where
+-- there is an InCB. (So GB9c never meets GB4 or GB5, which utf8proc checks in the other order.)
+abbrev pub fits_pair : ℕ → ℕ → Bool
+fits_pair b i = not (eqb b 0) && not (eqb b 20) && (eqb i 0 || not (leb 2 b && leb b 4))
+
+abbrev pub fits : ℕ → Bool
+fits v = fits_pair (bc v) (icb v)
+
+abbrev pub all_fit : List ℕ → Bool
+all_fit [] = true
+all_fit (v ∷ rest) = fits v && all_fit rest
