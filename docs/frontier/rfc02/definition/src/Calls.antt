@@ -1,21 +1,22 @@
 -- What a call does: a builtin, an operation on bits, a C function, or a method. Each is done whole, in one move, or it says what is next.
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
 from native.Bool use eqb
-from std.Bool use Bool, cond, false
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
+from text.TextBytes use bytes
 use julia.Known as K
 use julia.Names as N
 from julia.Names use Builtin, Foreign, Intrinsic
 from julia.State use
-    Body, Datum, Defs, Ref, Request, Task, Ty, Val, adds, bits, cells, def, empty, gave_up, inside, letters, primitive, ptr, ref, struct, sym,
-    tvar, typ, var
-from julia.Lists use each, join, len, nth
-from julia.Verbs use Do, definitions, give, new, stop, throw, ◌>>=◌
-from julia.Types use alike, decl, given, is_named, looked_up, open_ty, pack
+    Body, Datum, Defs, Ref, Request, Task, Ty, Val, adds, bits, cells, def, empty, gave_up, inside, letters, named, primitive, ptr, ref, struct,
+    sym, tvar, typ, var
+from julia.Lists use each, join, len, nth, or_else, same
+from julia.Verbs use Do, definitions, give, head, new, stop, throw, ◌>>=◌
+from julia.Types use alike, decl, given, is_named, looked_up, open_ty, pack, params, tys_of
 from julia.Layout use layout_of
 from julia.Bits use checked_quotient, convert, fits_checked, fits_quotient, lossy, one, quotient, shift, test, two
-from julia.Rows use Judge, bool, nobody, nonsense, not_yet, runs, several, svec, tuple_of, unit, unsettled
+from julia.Rows use Choice, Judge, bool, complain, nonsense, not_yet, runs, settle, svec, tuple_of, type_error, unit, unsettled
 from julia.Fields use getfield_row, isdefined_row, nfields_row, setfield_row
 from julia.Memory use
     bitcast_row, egal, isassigned_row, memorynew_row, memoryrefget_row, memoryrefnew_row, memoryrefoffset_row, memoryrefset_row,
@@ -24,6 +25,8 @@ from julia.TypeRows use
     apply_type_row, fieldtype_row, ifelse_row, isa_row, need_type, sizeof_row, subtype_row, svec_len_row, svec_ref_row, tuple_row,
     typeassert_row, typeof_row
 from julia.Globals use binding_type_row, declare_const_row, declare_global_row, getglobal_row, isdefinedglobal_row, setglobal_row
+from julia.Tasks use task_number, task_row
+from julia.Outside use outside, says, wonders
 
 -- What the running task knows of itself.
 pub record Here : Type 0 where
@@ -32,6 +35,7 @@ pub record Here : Type 0 where
   pub task : Task
   pub world : ℕ
   pub answer : Option Datum  -- the world's, if this statement asked for one
+  pub chosen : Option Ref  -- the task that this thread was told to go on with
 
 -- What is next, when a statement's own move is done.
 pub data Next : Type 0 where
@@ -113,14 +117,56 @@ foreign N.jl_get_current_task h t [] = give (gives (ref K.Task h.me))
 foreign N.jl_get_tls_world_age h t [] = give (gives (bits t h.world))
 foreign N.jl_get_world_counter h t [] = do D ← definitions; give (gives (bits t (len D.events)))
 foreign N.jl_set_next_task h t (ref u r ∷ []) = give (chooses r)
-foreign N.jl_switch h t [] = give switches
-foreign N.jl_exit h t (bits u n ∷ []) = give (ends n)
-foreign f h t vs = not_yet "this C function"
+foreign N.jl_get_next_task h t [] = give (gives (ref K.Task (or_else h.chosen h.me)))
+foreign N.jl_switch h t [] = elim h.chosen [
+    none ↦ give (gives unit)
+  | some r ↦ do
+      D ← definitions
+      state ← task_number D r (bytes "_state")
+      cond (eqb state 0) (give switches) (complain K.ErrorException (bytes "attempt to switch to exited task"))
+  ]
+foreign N.jl_task_get_next h t (try_pop ∷ queue ∷ (is_empty ∷ [])) = give (calls K.next_task (try_pop ∷ queue ∷ (is_empty ∷ [])) h.world)
+foreign N.jl_process_events h t [] = give (gives (bits t 0))  -- nothing that we support happens by itself
+foreign N.jl_threadid h t [] = give (gives (bits t 0))
+foreign N.jl_get_task_tid h t (_ ∷ []) = give (gives (bits t 0))
+foreign N.jl_set_task_tid h t (_ ∷ n ∷ []) = give (gives (bits t 1))
+foreign N.jl_finalize_th h t (_ ∷ x ∷ []) = give (calls K.finalize_object (x ∷ []) h.world)
+foreign N.jl_exit h t (bits u n ∷ []) = give (calls K.exit_program (bits K.Int32 n ∷ []) h.world)
+foreign (N.other x) h t (bits u n ∷ []) = cond (same x (bytes "verne_exit")) (give (ends n)) (not_yet "this C function")
+foreign (N.other x) h t (ref u r ∷ struct a statics ∷ (struct b vs ∷ [])) =
+  cond (same x (bytes "verne_run_code"))
+    (do o ← head r; elim o [ some i ↦ elim i.body [ some c ↦ give (enters c (given vs) (given statics) h.world) | none ↦ nonsense "a generator that gave no code" ] | none ↦ nonsense "no such code" ])
+    (not_yet "this C function")
+foreign f h t vs = do a ← outside f h.answer t vs; give (elim a [ says v ↦ gives v | wonders q ↦ asks q ])
 
 -- ---- Builtins
 
 abbrev pub method_error : {A : Type 0} → Val → List Val → ℕ → Do A
 method_error f vs w = throw (struct K.MethodError (pack (f ∷ tuple_row vs ∷ (bits K.UInt64 w ∷ []))))
+
+-- a method that was picked by other types than the arguments' own: its static parameters are still the arguments'
+abbrev pub entered : Here → Defs → Val → List Val → Choice → Do Next
+entered h D f vs (runs i statics) = elim (nth D.events i) [
+    some (adds m) ↦ elim m.body [
+      some b ↦ give (enters b (f ∷ vs) statics h.world)
+    | none ↦ elim m.generator [
+        some g ↦ give (calls K.generated (g ∷ (bits K.UInt64 h.world ∷ (ref K.Method m.object ∷ (svec statics ∷ (svec (f ∷ vs) ∷ []))))) h.world)
+      | none ↦ nonsense "a method without code"
+      ]
+    ]
+  | _ ↦ nonsense "a method that nobody defined"
+  ]
+entered h D f vs (unsettled why) = stop (gave_up why)
+entered h D f vs c = method_error f vs h.world
+
+abbrev pub invoked : Here → Defs → Val → List Val → Choice → Do Next
+invoked h D f vs (runs i _) = entered h D f vs (h.judge.fit D i (each looked_up (f ∷ vs)))
+invoked h D f vs c = entered h D f vs c
+
+abbrev pub would_run : Choice → Do Next
+would_run (runs i statics) = give (gives (bool true))
+would_run (unsettled why) = stop (gave_up why)
+would_run c = give (gives (bool false))
 
 -- the parts that a splatted value stands for; none: only `iterate` can tell
 abbrev pub parts : Val → Option (List Val)
@@ -179,8 +225,20 @@ builtin N.has_free_typevars h (v ∷ []) = give (gives (bool false))
 builtin N.invokelatest h (f ∷ vs) = do D ← definitions; give (calls f vs (len D.events))
 builtin N._apply_iterate h (iterate ∷ f ∷ vs) = elim (all_parts vs) [
     some xs ↦ give (calls f xs h.world)
-  | none ↦ not_yet "splatting something else than a tuple"
+  | none ↦ give (calls K.splat (iterate ∷ (f ∷ vs)) h.world)
   ]
+builtin N.modifyfield h (x ∷ f ∷ (op ∷ (v ∷ []))) = give (calls K.modify_field (x ∷ (f ∷ (op ∷ (v ∷ (sym (bytes "not_atomic") ∷ []))))) h.world)
+builtin N.modifyfield h (x ∷ f ∷ (op ∷ (v ∷ (order ∷ [])))) = give (calls K.modify_field (x ∷ (f ∷ (op ∷ (v ∷ (order ∷ []))))) h.world)
+builtin N.memoryrefmodify h (m ∷ op ∷ (v ∷ (order ∷ (check ∷ [])))) =
+  give (calls K.modify_memory (m ∷ (op ∷ (v ∷ (order ∷ (check ∷ []))))) h.world)
+builtin N.finalizer h (f ∷ x ∷ _) = give (calls K.add_finalizer (f ∷ (x ∷ [])) h.world)
+builtin N._task h (f ∷ _ ∷ []) = value (task_row h.me h.task.scope h.world f none)
+builtin N._task h (f ∷ _ ∷ (how ∷ [])) = value (task_row h.me h.task.scope h.world f (some how))
+builtin N.applicable h (f ∷ vs) = do D ← definitions; would_run (h.judge.choose D h.world (each looked_up (f ∷ vs)))
+builtin N.invoke h (f ∷ typ t ∷ vs) = do
+  D ← definitions
+  ok ← settle (h.judge.sub D (named K.Tuple′ (pack (each (λ v. typ (looked_up v)) vs))) t)
+  cond ok (invoked h D f vs (h.judge.choose D h.world (looked_up f ∷ tys_of (params t)))) (type_error "invoke: argument type error" "" t (tuple_row vs))
 builtin N._call_in_world_total h (bits t w ∷ f ∷ vs) = give (calls f vs w)
 builtin N.invoke_in_world h (bits t w ∷ f ∷ vs) = give (calls f vs w)
 builtin b h vs = not_yet "this builtin with these arguments"
@@ -190,15 +248,7 @@ builtin b h vs = not_yet "this builtin with these arguments"
 abbrev pub dispatch : Here → Val → List Val → Do Next
 dispatch h f vs = do
   D ← definitions
-  elim (h.judge.choose D h.world (each looked_up (f ∷ vs))) [
-      runs i statics ↦ elim (nth D.events i) [
-        some (adds m) ↦ elim m.body [ some b ↦ give (enters b (f ∷ vs) statics h.world) | none ↦ not_yet "a generated function" ]
-      | _ ↦ nonsense "a method that nobody defined"
-      ]
-    | nobody ↦ method_error f vs h.world
-    | several ↦ method_error f vs h.world
-    | unsettled why ↦ stop (gave_up why)
-    ]
+  entered h D f vs (h.judge.choose D h.world (each looked_up (f ∷ vs)))
 
 abbrev pub builtin_of : Defs → Val → Option Builtin
 builtin_of D (struct t vs) = elim (decl D t) [ some d ↦ d.builtin | none ↦ none ]

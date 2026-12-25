@@ -1,0 +1,82 @@
+-- Making a task. Nearly all else about tasks is Julia code: `Base` keeps its queues, locks and waits in ordinary objects, and needs only to
+-- make a task, to choose the next one, and to switch to it.
+from Prim.Native.Nat use ℕ, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.State use Cell, Defs, Ref, Text, Ty, Val, bits, calling, cells, ref
+from julia.Lists use or_else, same
+from julia.Verbs use Do, cell, definitions, give, new, starts, write, ◌>>=◌, ◌>>◌
+from julia.Types use field_names, field_types, place_of
+from julia.Bytes use fresh
+from julia.Rows use bool, unit
+
+-- ---- Random numbers: a task has five numbers of its own, and a child's come from its parent's
+
+abbrev pub Dice : Type 0
+Dice = ℕ × ℕ × ℕ × ℕ × ℕ
+
+abbrev pub scrambled : ℕ → ℕ → ℕ → ℕ → ℕ
+scrambled x a m c =
+  let c1 = (c + bit_xor x a * (2 * c + 1)) % 2 ^ 64 in
+  let c2 = bit_xor c1 (c1 / 2 ^ (c1 / 2 ^ 59 + 5)) * m % 2 ^ 64 in
+  bit_xor c2 (c2 / 2 ^ 43)
+
+-- rc1's `jl_rng_split`: the parent moves on by one step of its last number.
+abbrev pub stepped : ℕ → ℕ
+stepped x = (x * 15074714826142052245 + 1) % 2 ^ 64
+
+abbrev pub child_dice : Dice → Dice
+child_dice (a, b, c, d, x) = (
+  scrambled x 2399315157867330743 12605985483714917081 a,
+  scrambled x 11992396147919792890 17528052556463826607 b,
+  scrambled x 7550266278927815892 4106562325054332859 c,
+  scrambled x 12705683518456564833 7383644688046145613 d,
+  stepped x
+)
+
+-- ---- The object
+
+-- What some fields of a new `Task` hold. The others hold `nothing`, or zero if they are numbers.
+abbrev pub first_values : Val → Val → Option Val → Dice → List (Text × Cell)
+first_values f scope invoked (a, b, c, d, x) =
+  (bytes "code", some f) ∷ ((bytes "scope", some scope) ∷ ((bytes "invoked", invoked) ∷ ((bytes "sticky", some (bool true)) ∷ (
+  (bytes "rngState0", some (bits K.UInt64 a)) ∷ ((bytes "rngState1", some (bits K.UInt64 b)) ∷ ((bytes "rngState2", some (bits K.UInt64 c)) ∷ (
+  (bytes "rngState3", some (bits K.UInt64 d)) ∷ ((bytes "rngState4", some (bits K.UInt64 x)) ∷ []))))))))
+
+abbrev pub found_value : Text → List (Text × Cell) → Option Cell
+found_value x [] = none
+found_value x ((y, c) ∷ l) = cond (same x y) (some c) (found_value x l)
+
+abbrev pub or_nothing : Cell → Cell
+or_nothing none = some unit
+or_nothing c = c
+
+abbrev pub task_cells : Defs → List (Text × Cell) → List Text → List Ty → List Cell
+task_cells D l (x ∷ xs) (t ∷ ts) = or_else (found_value x l) (or_nothing (fresh D t)) ∷ task_cells D l xs ts
+task_cells D l _ _ = []
+
+abbrev pub new_cells : Defs → Val → Val → Option Val → Dice → List Cell
+new_cells D f scope invoked dice = task_cells D (first_values f scope invoked dice) (field_names D K.Task) (field_types D K.Task)
+
+-- a number in a field of a task's object, such as `_state`: 0 while it may still run
+abbrev pub task_number : Defs → Ref → Text → Do ℕ
+task_number D r x = do
+  c ← cell r (or_else (place_of x (field_names D K.Task) 0) 0)
+  give (elim c [ some v ↦ elim v [ some w ↦ elim w [ bits t n ↦ n | _ ↦ 0 ] | none ↦ 0 ] | none ↦ 0 ])
+
+-- Its object, and its record: it hasn't started, and its first move calls the prelude's `start_task`, which calls `f`. It's in nobody's queue.
+abbrev pub task_row : Ref → Val → ℕ → Val → Option Val → Do Val
+task_row me scope world f invoked = do
+  D ← definitions
+  a ← task_number D me (bytes "rngState0")
+  b ← task_number D me (bytes "rngState1")
+  c ← task_number D me (bytes "rngState2")
+  d ← task_number D me (bytes "rngState3")
+  x ← task_number D me (bytes "rngState4")
+  write me (or_else (place_of (bytes "rngState4") (field_names D K.Task) 0) 0) (some (bits K.UInt64 (stepped x)))
+  r ← new K.Task 232 (cells (new_cells D f scope invoked (child_dice (a, b, c, d, x))))
+  starts r (record { stack = []; doing = calling K.start_task (ref K.Task r ∷ []) world; caught = []; scope = scope })
+  give (ref K.Task r)

@@ -5,10 +5,13 @@ names = [l.strip() for l in open("tools/known.txt") if l.strip()]
 WITH_PARAMS = {"Tuple", "Ptr", "GenericMemory", "GenericMemoryRef", "Core.AddrSpace", "Array", "NamedTuple", "Pair", "Core.OpaqueClosure"}
 print("-- The declarations that the step itself names, by their numbers. Written by tools/known.py: an image begins with these, in this order.")
 print("from Prim.Native.Nat use ℕ")
-print("from julia.State use Ty, empty, named\n")
+print("from julia.State use Ty, Val, empty, named, struct\n")
 for i, n in enumerate(names):
     short = n.replace("Core.", "")
-    if n in WITH_PARAMS:
+    if n.startswith("typeof(Prelude."):        # a function of prelude/Prelude.jl, as a value
+        f = n[len("typeof(Prelude."):-1]
+        print(f"abbrev pub {f} : Val\n{f} = struct (named {i} empty) empty\n")
+    elif n in WITH_PARAMS:
         print(f"abbrev pub {short}′ : ℕ\n{short}′ = {i}\n")
     else:
         print(f"abbrev pub {short} : Ty\n{short} = named {i} empty\n")
