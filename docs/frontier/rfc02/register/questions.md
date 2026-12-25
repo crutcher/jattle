@@ -15,7 +15,7 @@
 |---|---|---|---|---|
 | Q1 | open | Are values as trees fast enough for an engine, or does an engine need flat words and a `decode`? | the interpreter's first hours | `kernel` has flat words in Julia's layout, and most of its mistakes were where values become objects |
 | Q2 | open | Which method wins, said in one sentence? rc1's rule takes 1,390 lines, and nobody who read them could say what they mean | the three implementations on the same questions | rc1 contradicts itself in places |
-| Q3 | open | How much of `Base`'s method choice does `main`'s proved code settle now that it has three-valued specificity? | the 5,588 recorded choices again | it was 31%, none wrong |
+| Q3 | answered | How much of `Base`'s method choice does `main`'s proved code settle now that it has three-valued specificity? | the 5,588 recorded choices again | **Still 31%, none wrong** (`main` at f0584229, 2026-12-25). What's undecided is whether a method with a `where` applies to a call; the new `refute` needs a closed right side, which is the other direction |
 | Q4 | open | May a limit refuse a move before it's made, by counting the verbs and cells of a primitive? | a theorem over `Verbs.antt` | pure work inside a primitive stays uncounted |
 | Q5 | open | What may type inference answer, where a program sees the answer (`typeof([f(x) for x in Int[]])`)? | a rule: any type that holds all results | `kernel` runs Julia's own inference to know what rc1 says |
 | Q6 | open | Do loops beat compiled Julia if their graphs are printed as code, and not interpreted? | 42 loops, one session | 6 of 30 win interpreted |
