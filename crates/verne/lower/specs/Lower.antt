@@ -640,16 +640,22 @@ for_node go c later it body b =
 
 -- ---- Definitions (#656)
 
--- The operands of a curly's nodes (#764), after `st`: a name pushes Main's binding of it; a head of
--- `some k` pops the last `k` operands and pushes the value of `Core.apply_type` of it and them, so an inner
--- curly's call comes before the outer one, as 1.14 lowers it.
+-- A global of `Main` read into a statement of its own, as an argument must be (`ir`'s `is_arg`: it may be
+-- undefined, and the read is where that throws), as 1.14 reads one (#1925).
+abbrev pub main_read : List ℕ → Build → LOperand × Build
+main_read x b = emit (l_atom (l_global main x)) b
+
+-- The operands of a curly's nodes (#764), after `st`: a name pushes Main's binding of it, read
+-- (`main_read`); a close of `some k` pops the last `k + 1` operands, the head's and its parameters', and
+-- pushes the value of `Core.apply_type` of them. So each head is read before its parameters, and an inner
+-- curly's call comes before the outer one, as 1.14 lowers it (#1925).
 abbrev pub curly_ops : List (List ℕ × Option ℕ) → List LOperand → Build → List LOperand × Build
 curly_ops [] st b = (st, b)
 curly_ops ((x, k) ∷ rest) st b = elim k [
-  | none ↦ curly_ops rest (st ++ (l_global main x ∷ [])) b
+  | none ↦ let h = main_read x b in curly_ops rest (st ++ (h.0 ∷ [])) h.1
   | some n ↦
-      let keep = length st - n in
-      let r = emit (l_call (l_global core (bytes "apply_type") ∷ l_global main x ∷ drop keep st)) b in
+      let keep = length st - (n + 1) in
+      let r = emit (l_call (l_global core (bytes "apply_type") ∷ drop keep st)) b in
       curly_ops rest (take keep st ++ (r.0 ∷ [])) r.1
 ]
 
@@ -657,14 +663,14 @@ curly_ops ((x, k) ∷ rest) st b = elim k [
 abbrev pub top_op : List LOperand → LOperand
 top_op st = elim (get_elem? st (length st - 1)) [ | some o ↦ o | none ↦ l_global core (bytes "Any") ]
 
--- A method's type, as `define_method` takes it: a name, Main's; a type only Core's path names, Core's
--- (#1650); a curly, the value of its outermost `Core.apply_type`, as 1.14 computes it (#655, #764);
--- untyped, `Core.Any`.
+-- A method's type, as `define_method` takes it: a name, Main's, read (`main_read`, #1925); a type only
+-- Core's path names, Core's (#1650); a curly, the value of its outermost `Core.apply_type`, as 1.14
+-- computes it (#655, #764); untyped, `Core.Any`.
 abbrev pub type_op : Option PType → Build → LOperand × Build
-type_op (some (tname t)) b = (l_global main t, b)
+type_op (some (tname t)) b = main_read t b
 type_op (some (tcurly ns)) b = let r = curly_ops ns [] b in (top_op r.0, r.1)
 type_op (some tva_any) b = (l_global core (bytes "Any"), b)
-type_op (some (tva t)) b = (l_global main t, b)
+type_op (some (tva t)) b = main_read t b
 type_op (some (tcore t)) b = (l_global core t, b)
 type_op none b = (l_global core (bytes "Any"), b)
 
@@ -706,13 +712,14 @@ fn_decl_node f b = emit (l_atom (l_global main f)) (declared f b)
 
 -- `abstract type t <: s end` (#740): the type declared under `s` (`Core.Any` without one), as
 -- `Core._abstracttype` and `_setsuper!` do; the value `nothing`.
--- A type definition's supertype (#740): `Main.s`, or `Core.Any` without one.
-abbrev pub sup_operand : Option (List ℕ) → LOperand
-sup_operand (some x) = l_global main x
-sup_operand none = l_global core (bytes "Any")
+-- A type definition's supertype (#740): `Main.s`, read first as 1.14 reads it (#1925), or `Core.Any`
+-- without one.
+abbrev pub sup_operand : Option (List ℕ) → Build → LOperand × Build
+sup_operand (some x) b = main_read x b
+sup_operand none b = (l_global core (bytes "Any"), b)
 
 abbrev pub type_decl_node : List ℕ → Option (List ℕ) → Build → LOperand × Build
-type_decl_node t s b = (nothing_op, emit_ (l_declare_type t (sup_operand s)) b)
+type_decl_node t s b = let so = sup_operand s b in (nothing_op, emit_ (l_declare_type t so.0) so.1)
 
 -- A method's `define_method` (its types; its body the next of the program's), and the world advanced.
 abbrev pub method_def : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → Build
@@ -723,13 +730,15 @@ method_def f at ns ts body b0 =
   emit_ l_latestworld (add_def (record { names = ns; nargs = sat_add (length ts) 1; isva = last_va ts; body = body; site = at }) b2)
 
 -- `new`'s field operands in a constructor's body (#740), field `i` (from 1) in slot `k`: a flagged field
--- is `Base.convert(Core.fieldtype(Main.t, i), x)`, each call a statement of its own, in field order, as
+-- is `Base.convert(Core.fieldtype(Main.t, i), x)`, `Main.t` read first (#1925), each call a statement of
+-- its own, in field order, as
 -- the converting constructor converts them; any other field, or any once the flags run out, its slot.
 abbrev pub new_fields : List ℕ → ℕ → ℕ → List (List ℕ) → List Bool → Build → List LOperand × Build
 new_fields t i k [] cs b = ([], b)
 new_fields t i k (x ∷ xs) [] b = let r = new_fields t (sat_add i 1) (sat_add k 1) xs [] b in (l_slot k ∷ r.0, r.1)
 new_fields t i k (x ∷ xs) (c ∷ cs) b = cond c
-  (let f = emit (l_call (l_global core (bytes "fieldtype") ∷ l_global main t ∷ l_literal (int i) ∷ [])) b in
+  (let tr = main_read t b in
+   let f = emit (l_call (l_global core (bytes "fieldtype") ∷ tr.0 ∷ l_literal (int i) ∷ [])) tr.1 in
    let v = emit (l_call (l_global base (bytes "convert") ∷ f.0 ∷ l_slot k ∷ [])) f.1 in
    let r = new_fields t (sat_add i 1) (sat_add k 1) xs cs v.1 in (v.0 ∷ r.0, r.1))
   (let r = new_fields t (sat_add i 1) (sat_add k 1) xs cs b in (l_slot k ∷ r.0, r.1))
@@ -755,8 +764,9 @@ any_flag (c ∷ cs) = c || any_flag cs
 -- first, but `convert` gives a value of its type unchanged); the value `nothing`.
 abbrev pub struct_decl_node : ℕ → List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → Build → LOperand × Build
 struct_decl_node at t s m ns ts b =
-  let to = type_ops ts b in
-  let b1 = emit_ l_latestworld (emit_ (l_declare_struct t (sup_operand s) m ns to.0 []) to.1) in
+  let so = sup_operand s b in
+  let to = type_ops ts so.1 in
+  let b1 = emit_ l_latestworld (emit_ (l_declare_struct t so.0 m ns to.0 []) to.1) in
   let b2 = method_def t at (bytes "#self#" ∷ ns) ts (r_new t ns []) b1 in
   (nothing_op, cond (any_flag (conv_flags ts))
     (method_def t at (bytes "#self#" ∷ ns) (replicate (length ts) none) (r_new t ns (conv_flags ts)) b2) b2)
@@ -795,9 +805,10 @@ strip other = other
 -- next of the program's), the world advanced.
 abbrev pub closure_method : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → Build
 closure_method t at ns ts body b0 =
-  let to = type_ops ts b0 in
+  let tr = main_read t b0 in
+  let to = type_ops ts tr.1 in
   let b1 = to.1 in
-  let b2 = emit_ (l_define_method [] (l_global main t ∷ to.0) (sat_add (Build.base b1) (length (Build.defs b1)))) b1 in
+  let b2 = emit_ (l_define_method [] (tr.0 ∷ to.0) (sat_add (Build.base b1) (length (Build.defs b1)))) b1 in
   emit_ l_latestworld (add_def (record { names = ns; nargs = sat_add (length ts) 1; isva = last_va ts; body = strip body; site = at }) b2)
 
 -- A closure's type: a struct under `Core.Function`, immutable, with no fields yet; the world advanced.
@@ -822,7 +833,7 @@ hoist other b = b
 -- A closure where it stands at top level: its type and method defined, then a new instance, the value.
 abbrev pub closure_node : List ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Build → LOperand × Build
 closure_node t at ns ts cs body b = cond (closure_ok ts cs)
-  (emit (l_new_struct (l_global main t ∷ [])) (hoist (r_closure t at ns ts cs body) b))
+  (let tr = main_read t (hoist (r_closure t at ns ts cs body) b) in emit (l_new_struct (tr.0 ∷ [])) tr.1)
   (unsupported b)
 
 -- A method, its parameters' kinds allowed (`va_ok`): the closures in its body defined first (#1578).
@@ -869,7 +880,7 @@ cmp (suc n) c (take_global x) b = (nothing_op, emit_ (l_assign (l_to_global main
 cmp (suc n) c (r_fn_decl f) b = fn_decl_node f b
 cmp (suc n) c (r_type_decl t s) b = type_decl_node t s b
 cmp (suc n) c (r_struct_decl at t s m ns ts) b = struct_decl_node at t s m ns ts b
-cmp (suc n) c (r_new t ns cs) b = let fs = new_fields t 1 2 ns cs b in emit (l_new_struct (l_global main t ∷ fs.0)) fs.1
+cmp (suc n) c (r_new t ns cs) b = let tr = main_read t b in let fs = new_fields t 1 2 ns cs tr.1 in emit (l_new_struct (tr.0 ∷ fs.0)) fs.1
 cmp (suc n) c (r_method f at ns ts body) b = method_node f at ns ts body b
 cmp (suc n) c (r_closure t at ns ts cs body) b = closure_node t at ns ts cs body b
 cmp (suc n) c other b = unsupported b

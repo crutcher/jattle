@@ -5,14 +5,14 @@
 
 use base::values::{Exception, Outcome, Value, VarScope};
 use check::{check_kept_pure, Choices, Config, Property};
-use lower_testing::{program, statement};
+use lower_testing::{definition, program, statement};
 use eval::eval_ir::{eval_ir, run_ir, Run};
 use eval::process::{start, BindingKind, Event, Global, Observer, Process, Stream};
 use expect::{eq, note, quoted, Text, verify_that_why, expect_that_pure, Env, Failure, Log, Rng};
 use ir::well_formed;
 
 use crate::reval::{reval, Flow, RCtx, RState, Stop};
-use crate::{lower_first, lower_first_linear, parse_top, resolve_first, tree_run};
+use crate::{lower_first, lower_first_all, lower_first_linear, parse_top, resolve_first, tree_run};
 
 /// A program's first statement lowered and run: its ending, its process, and whether its code was
 /// well formed (none if it didn't lower).
@@ -628,6 +628,31 @@ impl Property for LowersWellFormed {
     }
 }
 
+/// Lowering a definition gives well-formed code, the methods' bodies too (#1925): a typed parameter's or
+/// field's type, a supertype, and the struct `new` builds are globals of `Main` read into statements of
+/// their own, never arguments as they are.
+struct DefinitionsLowerWellFormed;
+
+impl Property for DefinitionsLowerWellFormed {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let mut src: Vec<u8> = Vec::new();
+        definition(c, &mut src);
+        let shown = quoted(&src);
+        note!(why, shown);
+        if src.len() >= 0x1000000000000000 {
+            return true;
+        }
+        let Some(codes) = lower_first_all(&src) else {
+            return verify_that_why!(why, false, eq(true));
+        };
+        let mut ok = true;
+        for ci in &codes {
+            ok = ok & well_formed(ci);
+        }
+        verify_that_why!(why, ok, eq(true))
+    }
+}
+
 #[test]
 #[partial]
 fn lowering_m5_gives_well_formed_code() -> u8
@@ -638,6 +663,82 @@ fn lowering_m5_gives_well_formed_code() -> u8
         total_if { ⊤ }
     {
         check::check_pure(b"lowers_well_formed", &LowersWellFormed, Config { cases: 2000, seed: 2 }, log);
+        check::check_pure(b"definitions_lower_well_formed", &DefinitionsLowerWellFormed, Config { cases: 1000, seed: 2 }, log);
+        Ok(())
+    }).finish()
+}
+
+/// The reads and `Core.apply_type` calls of a program's first code, in order, each as the type it makes:
+/// a global of `Main` its name, a call its head's type and its parameters' (`Tuple{Bool, Nothing}`).
+fn type_reads(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if src.len() >= 0x1000000000000000 {
+        return out;
+    }
+    let Some(codes) = lower_first_all(src) else { return out };
+    let Some(ci) = codes.get(0) else { return out };
+    let mut made: Vec<Vec<u8>> = Vec::new();
+    let named = |made: &Vec<Vec<u8>>, o: &ir::Operand| -> Vec<u8> {
+        match o {
+            ir::Operand::Ssa(j) => match made.get(j.saturating_sub(1)) {
+                Some(t) => t.clone(),
+                None => b"?".to_vec(),
+            },
+            _ => b"?".to_vec(),
+        }
+    };
+    for st in &ci.code {
+        let t: Vec<u8> = match st {
+            ir::Stmt::Atom(ir::Operand::Global(ir::Module::Main, x)) => x.clone(),
+            ir::Stmt::Call(xs) => match xs.get(0) {
+                Some(ir::Operand::Global(ir::Module::Core, f)) if f.as_slice() == b"apply_type" => {
+                    let mut t = match xs.get(1) {
+                        Some(h) => named(&made, h),
+                        None => b"?".to_vec(),
+                    };
+                    t.push(b'{');
+                    for k in 2..xs.len() {
+                        if k > 2 {
+                            t.extend_from_slice(b", ");
+                        }
+                        if let Some(a) = xs.get(k) {
+                            t.extend_from_slice(&named(&made, a));
+                        }
+                    }
+                    t.push(b'}');
+                    t
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        if !t.is_empty() {
+            if !out.is_empty() {
+                out.extend_from_slice(b"; ");
+            }
+            out.extend_from_slice(&t);
+        }
+        made.push(t);
+    }
+    out
+}
+
+/// A curly's head is read before its parameters, and each `Core.apply_type` comes after its own
+/// parameters' (#1925), as 1.14 lowers a signature: `Union`, `Int`, `Tuple`, `Bool`, `Nothing`, then
+/// `Tuple{Bool, Nothing}` and `Union{…}`. (The last read is the definition's value, `Main.k`.)
+#[test]
+#[partial]
+fn curly_heads_are_read_first() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, type_reads(b"k(x::Tuple{Int, Bool}) = x"), eq(b"Tuple; Int; Bool; Tuple{Int, Bool}; k".to_vec()));
+        expect_that_pure!(log, type_reads(b"k(x::Union{Int, Tuple{Bool, Nothing}}, y::Tuple{}) = x"),
+            eq(b"Union; Int; Tuple; Bool; Nothing; Tuple{Bool, Nothing}; Union{Int, Tuple{Bool, Nothing}}; Tuple; Tuple{}; k".to_vec()));
+        expect_that_pure!(log, type_reads(b"k(x::Type{Tuple{Int}}) = x"), eq(b"Type; Tuple; Int; Tuple{Int}; Type{Tuple{Int}}; k".to_vec()));
         Ok(())
     }).finish()
 }

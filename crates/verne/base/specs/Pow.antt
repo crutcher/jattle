@@ -1,0 +1,96 @@
+-- Julia 1.14.0-rc1's `x^n` for a `Float64` `x` and an `Int64` `n` (#793), as `base/special/pow.jl:58-70`
+-- and `:126-152` compute it at tag `v1.14.0-rc1`: compensated power by squaring, in which each product
+-- keeps its rounding error in a second float. `n` is its word. Covered: `-2^12 <= n <= 3 * 2^13`, where
+-- Julia takes this path; outside it Julia calls `pow_large_int`, and `fpow` is `None`: not covered.
+--
+-- `muladd` lets the compiler fuse or not, so each site is pinned to what rc1 does (README.md, Powers):
+-- the two that compute `err` (`:140` in the loop, `:149` after it) are fused, `ffma`, and the final one
+-- (`:151`) is not, `last_muladd`. `two_mul` takes its `have_fma` branch (`base/floatfuncs.jl:376-380`).
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌
+from RattleIeee.Float use Float
+from Rattle.core.specs.Numbers.F64 use from_bits
+from Rattle.base.specs.Float64 use fadd, fmul, fdiv, fneg, feq, ffma, is_finite
+from Rattle.base.specs.Int64 use is_neg, mag
+from RattleGenerated.Prelude use Option, Some, None
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+
+-- ---- Constants, by their bits
+
+abbrev pub fzero : Float
+fzero = from_bits 0
+
+abbrev pub fone : Float
+fone = from_bits 4607182418800017408
+
+abbrev pub ftwo : Float
+ftwo = from_bits 4611686018427387904
+
+abbrev pub fminus_one : Float
+fminus_one = from_bits 13830554455654793216
+
+-- `use_power_by_squaring(n)`: `-2^12 <= n <= 3 * 2^13` (`pow.jl:1-3`), the range that is covered.
+abbrev pub covered : ℕ → Bool
+covered w = cond (is_neg w) (leb (mag w) 4096) (leb w 24576)
+
+-- ---- The loop, `pow.jl:138-148`, as recursion on a bound
+
+-- One pass: `x` squared, with its low part (`:144-146`).
+abbrev pub sq_hi : Float → Float
+sq_hi x = fmul x x
+
+abbrev pub sq_lo : Float → Float → Float
+sq_lo x xnlo = fadd (ffma x x (fneg (fmul x x))) (fmul (fmul x ftwo) xnlo)
+
+-- And, when `n` is odd, `y` times `x` (`:139-143`), with `err`'s `muladd` fused (`:140`).
+abbrev pub odd_hi : ℕ → Float → Float → Float
+odd_hi n x y = cond (eqb (n % 2) 1) (fmul x y) y
+
+abbrev pub odd_lo : ℕ → Float → Float → Float → Float → Float
+odd_lo n x xnlo y ynlo =
+  cond (eqb (n % 2) 1) (fadd (ffma x y (fneg (fmul x y))) (ffma y xnlo (fmul x ynlo))) ynlo
+
+-- `while n > 1 … n >>>= 1 end`, with `fuel` passes at most; the state is `(x, xnlo, y, ynlo)`. The
+-- loop halves `n`, so fuel `n` is always enough: `loop-fuel` in `proofs/Pow.antt` shows that any fuel
+-- of at least `n` gives the same result.
+abbrev pub loop : ℕ → Float → Float → Float → Float → ℕ → Float × Float × Float × Float
+loop zero x xnlo y ynlo n = (x, xnlo, y, ynlo)
+loop (suc fuel) x xnlo y ynlo n =
+  cond (ltb 1 n)
+    (loop fuel (sq_hi x) (sq_lo x xnlo) (odd_hi n x y) (odd_lo n x xnlo y ynlo) (n / 2))
+    (x, xnlo, y, ynlo)
+
+-- The final `muladd(x, y, err)` (`:151`), unfused as in rc1, which loses the last bit now and then
+-- (#917); Verne copies it (ADR 0008, decision 4). `ffma x y err` here and in `src/pow.rt` would fuse it.
+abbrev pub last_muladd : Float → Float → Float → Float
+last_muladd x y err = fadd (fmul x y) err
+
+-- After the loop (`:149-151`): `err`, its `muladd` fused, and the final `muladd`, kept only when `x`
+-- and `err` are finite and `err` isn't zero.
+abbrev pub finish : Float × Float × Float × Float → Float
+finish s =
+  let err = ffma s.2 s.1 (fmul s.0 s.3) in
+  cond (is_finite s.0 && is_finite err && not (feq err fzero)) (last_muladd s.0 s.2 err) (fmul s.0 s.2)
+
+-- `inv(x)`, and the low part of `1/x` when `x` is finite (`:132`, `:134`).
+abbrev pub inv : Float → Float
+inv x = fdiv fone x
+
+abbrev pub inv_lo : Float → Float
+inv_lo x = cond (is_finite x) (fmul (fneg (ffma x (inv x) fminus_one)) (inv x)) fzero
+
+-- `pow_body(x, n)` (`:126-152`).
+abbrev pub pow_body : Float → ℕ → Float
+pow_body x w =
+  cond (eqb w 3) (fmul (fmul x x) x)
+    (cond (is_neg w)
+      (cond (eqb (mag w) 2) (fmul (inv x) (inv x))
+        (finish (loop (mag w) (inv x) (inv_lo x) fone fzero (mag w))))
+      (finish (loop w x fzero fone fzero w)))
+
+-- `x^n` (`:58-70`): `None` where it isn't covered.
+abbrev pub fpow : Float → ℕ → Option Float
+fpow x w =
+  cond (covered w)
+    (Some (cond (eqb w 0) fone (cond (eqb w 1) x (cond (eqb w 2) (fmul x x) (pow_body x w)))))
+    None

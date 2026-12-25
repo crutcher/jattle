@@ -22,6 +22,9 @@ What `base` claims, and how each claim stands (#369; the format is `tools/typesc
 | `base.fma` | `ffma` is RattleIeee's `mul_add` (one rounding of the exact `a * b + c`) with the first NaN operand quieted, `fmuladd` is `ffma`, and `have_fma` is true (#1539) | proved: `ffma` | |
 | `base.fma-julia` | those are the reference's `fma_float` and `muladd_float`, compiled; several NaN operands are Any | checked: `difftest base ffma`, and `fmuladd`, `ftwomul`, `havefma` | `base.fma` |
 | `base.intrinsics-julia` | those are the reference's intrinsics, compiled | checked: `difftest base fsqrt`, and `frint`, `fabs`, `fceil`, `ffloor`, `ftrunc`, `fcopysign`, `fptosi`, `fptrunc`, `toword`, `ofword` | `base.intrinsics` |
+| `base.is-finite` | `is_finite` is `isfinite`: neither infinite nor NaN | proved: `is_finite` | |
+| `base.fpow` | `fpow` is Julia 1.14.0-rc1's `x^n` for a `Float64` and an `Int64`, transcribed from `pow.jl` with each `muladd` as rc1 fuses it, for `-2^12 <= n <= 3 * 2^13`; it covers no other `n` (#793) | proved: `fpow` | `base.float64`, `base.fma`, `base.is-finite` |
+| `base.fpow-julia` | that transcription gives rc1's bits | checked: `difftest base fpow` | |
 | `base.mixed` | mixed comparisons are IEEE's with the integer's exact value | proved: `int_lt_float` | |
 | `base.print` | `print` of an `Int64`, a `Bool`, `nothing` and a `Float64` (shortest digits) | proved: `print_float` | |
 | `base.shortest` | the shortest digits read back as the same float (#322) | proved: `shortest` | |

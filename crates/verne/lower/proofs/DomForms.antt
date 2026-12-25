@@ -1,0 +1,403 @@
+-- The dominance invariant `Dm` (#2035, part 5) for each form of lowering. Every form except `for` is
+-- built with `DomSeg`'s steps.
+from RattleGenerated.Prelude use ThisTarget
+mod DomForms ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb, leb
+from std.Bool use Bool, true, false, ◌&&◌, ◌||◌, cond, not
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.facts.specs.Lemmas.Cases use dec
+from Rattle.base.specs use bool
+from Rattle.ir.specs use base
+from Rattle.ir.specs.Linear use
+    l_global, l_call, Item, item, label, LOperand, l_slot, l_temp, l_literal, LStmt, l_atom, l_assign, l_goto, l_gotoifnot, l_unreachable, l_rhs_atom, l_to_slot
+from Rattle.lower.crate.proofs.Refine use lmem
+from Rattle.lower.crate.proofs.Args use and-left, and-right, and-both
+from Rattle.lower.crate.proofs.Labels use lb-up, loops_below, LB
+from Rattle.lower.crate.proofs.Dominate use LU, lu-map, avoid, places_in, jumps-all, Mono, ctemp, cuses, cuses-mono, CT, Own, Dm, DGo
+from Rattle.lower.crate.proofs.DomSeg use Seg, Val, seg-start, seg-done, seg-emit, val-emit, val-past, seg-new, val-new, seg-place, seg-child, val-app, kfree
+from Rattle.lower.specs.Scopes use Res, global
+from Rattle.ir.specs.Lemmas.Region use jumps
+use Rattle.lower.specs.Lower as lw
+
+-- ---- The context, further on
+
+pub lb-mono : (c : lw.Ctx) (b b' : lw.Build) → LB c b → lw.Build.labels b ≤ lw.Build.labels b' → LB c b'
+lb-mono c b b' h le = λ lt. lb-up (lw.Build.labels b) (lw.Build.labels b') (lw.Ctx.loops c) le (h (grind (lt, le)))
+
+pub ct-mono : (c : lw.Ctx) (b b' : lw.Build) → CT c b → lw.Build.temps b ≤ lw.Build.temps b' → CT c b'
+ct-mono c b b' h le = λ lt. cuses-mono (λ k. ltb k (lw.Build.temps b)) (λ k. ltb k (lw.Build.temps b')) (λ k q. grind (q, le)) c (h (grind (lt, le)))
+
+-- ---- What isn't lowered
+
+pub unsupported-dm : (c : lw.Ctx) (b : lw.Build) → lw.Build.labels b ≤ lw.top → lw.Build.temps b ≤ lw.top → LB c b
+    → Dm c b (lw.unsupported b)
+unsupported-dm c b el et hl =
+  ((grind, el, grind (et), grind),
+   λ lf tf.
+     let g = seg-emit c b b [] [] [] l_unreachable (seg-start c b) hl (grind (lf)) (grind (tf)) refl tt tt in
+     let ys = [] ++ (item (lw.Build.temps b) l_unreachable ∷ []) in
+     (ys, seg-done c b (lw.unsupported b).1 ys [] lw.nothing_op g tt))
+
+-- ---- `&&`
+
+pub and_node-dom : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → DGo go → (c : lw.Ctx) (args : List Res) (b : lw.Build)
+    → lw.Build.labels b ≤ lw.top → lw.Build.temps b ≤ lw.top → LB c b → CT c b → Dm c b (lw.and_node go c args b)
+and_node-dom go ih c (x ∷ y ∷ []) b el et hl ht =
+  let rx = go c x b in
+  let dx = ih c x b el et hl ht in
+  let mx = dx.0 in
+  let lf = lw.new_label rx.1 in
+  let le = lw.new_label lf.1 in
+  let s = lw.merge_slot c le.1 in
+  let b4 = lw.emit_ (l_gotoifnot rx.0 lf.0) s.1 in
+  let ry = go c y b4 in
+  let dy = ih c y b4 (grind) (grind) (lb-mono c b b4 hl (grind (mx.0, mx.1))) (ct-mono c b b4 ht (grind (mx.2, mx.3))) in
+  let my = dy.0 in
+  let a1 = lw.set_to s.0 ry.0 ry.1 in
+  let b1 = lw.emit_ (l_goto le.0) a1 in
+  let p1 = lw.place lf.0 b1 in
+  let b2 = lw.set_to s.0 (l_literal (bool false)) p1 in
+  let p2 = lw.place le.0 b2 in
+  ((grind (mx.0, mx.1, my.0), grind (my.1), grind (mx.2, mx.3, my.2), grind (my.3)),
+   λ lF tF.
+     let P2 : List ℕ = le.0 ∷ lf.0 ∷ [] in
+     let ne : eqb le.0 lf.0 ≡ false = grind (lF, my.0) in
+     let c1 = seg-child c c b b [] [] [] rx (seg-start c b) hl ht dx (grind (lF, my.0)) (grind (tF, my.2)) (λ l k. grind (k)) (λ t k. inl k) in
+     let ys1 = [] ++ c1.0 in
+     let g2 = seg-new c b rx.1 ys1 [] [] c1.1.0 (grind (lF, my.0)) in
+     let g3 = seg-new c b lf.1 ys1 (lf.0 ∷ []) [] g2 (grind (lF, my.0)) in
+     let v1 = val-new c b lf.1 ys1 [] rx.0 (val-new c b rx.1 ys1 [] rx.0 c1.1.1 (grind (lF, my.0))) (grind (lF, my.0)) in
+     let gif = l_gotoifnot rx.0 lf.0 in
+     let g4 = seg-emit c b s.1 ys1 P2 [] gif g3 hl (grind (lF, my.0)) (grind (tF, my.2))
+                (grind) (lu-map _ _ (λ t q. q.0) rx.0 v1) (lu-map _ _ (λ t q. q.1) rx.0 v1) in
+     let ys4 = ys1 ++ (item (lw.Build.temps s.1) gif ∷ []) in
+     let c2 = seg-child c c b b4 ys4 P2 [] ry g4 hl ht dy lF (grind (tF)) (λ l k. grind (k)) (λ t k. inl k) in
+     let ys5 = ys4 ++ c2.0 in
+     let v2 = c2.1.1 in
+     let st1 = l_assign (l_to_slot s.0) (l_rhs_atom ry.0) in
+     let g6 = seg-emit c b ry.1 ys5 P2 [] st1 c2.1.0 hl lF (grind (tF)) refl (lu-map _ _ (λ t q. q.0) ry.0 v2) (lu-map _ _ (λ t q. q.1) ry.0 v2) in
+     let ys6 = ys5 ++ (item (lw.Build.temps ry.1) st1 ∷ []) in
+     let g7 = seg-emit c b a1 ys6 P2 [] (l_goto le.0) g6 hl lF (grind (tF)) (grind) tt tt in
+     let ys7 = ys6 ++ (item (lw.Build.temps a1) (l_goto le.0) ∷ []) in
+     let g8 = seg-place c b b1 ys7 P2 [] (le.0 ∷ []) [] lf.0 g7 (grind)
+                (λ k m. (grind (m), grind (m, ne))) (λ k m. absurd (grind (m))) in
+     let ys8 = ys7 ++ (label lf.0 ∷ []) in
+     let st2 = l_assign (l_to_slot s.0) (l_rhs_atom (l_literal (bool false))) in
+     let g9 = seg-emit c b p1 ys8 (le.0 ∷ []) [] st2 g8 hl lF (grind (tF)) refl tt tt in
+     let ys9 = ys8 ++ (item (lw.Build.temps p1) st2 ∷ []) in
+     let g10 = seg-place c b b2 ys9 (le.0 ∷ []) [] [] [] le.0 g9 (grind) (λ k m. absurd (grind (m))) (λ k m. absurd (grind (m))) in
+     let ys10 = ys9 ++ (label le.0 ∷ []) in
+     let st3 = l_atom (l_slot s.0) in
+     let g11 = seg-emit c b p2 ys10 [] [] st3 g10 hl lF (grind (tF)) refl tt tt in
+     let ys11 = ys10 ++ (item (lw.Build.temps p2) st3 ∷ []) in
+     (ys11, seg-done c b (lw.emit_ st3 p2) ys11 [] (l_temp (lw.Build.temps p2)) g11
+              (val-emit c b p2 ys10 [] st3 (grind (mx.2, mx.3, my.2)) (grind (tF)))))
+and_node-dom go ih c other b el et hl ht = unsupported-dm c b el et hl
+
+-- ---- `||`
+
+pub or_node-dom : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → DGo go → (c : lw.Ctx) (args : List Res) (b : lw.Build)
+    → lw.Build.labels b ≤ lw.top → lw.Build.temps b ≤ lw.top → LB c b → CT c b → Dm c b (lw.or_node go c args b)
+or_node-dom go ih c (x ∷ y ∷ []) b el et hl ht =
+  let rx = go c x b in
+  let dx = ih c x b el et hl ht in
+  let mx = dx.0 in
+  let lr = lw.new_label rx.1 in
+  let le = lw.new_label lr.1 in
+  let s = lw.merge_slot c le.1 in
+  let gif = l_gotoifnot rx.0 lr.0 in
+  let a0 = lw.emit_ gif s.1 in
+  let st1 = l_assign (l_to_slot s.0) (l_rhs_atom (l_literal (bool true))) in
+  let a1 = lw.set_to s.0 (l_literal (bool true)) a0 in
+  let b1 = lw.emit_ (l_goto le.0) a1 in
+  let p1 = lw.place lr.0 b1 in
+  let ry = go c y p1 in
+  let dy = ih c y p1 (grind) (grind) (lb-mono c b p1 hl (grind (mx.0, mx.1))) (ct-mono c b p1 ht (grind (mx.2, mx.3))) in
+  let my = dy.0 in
+  let a2 = lw.set_to s.0 ry.0 ry.1 in
+  let p2 = lw.place le.0 a2 in
+  ((grind (mx.0, mx.1, my.0), grind (my.1), grind (mx.2, mx.3, my.2), grind (my.3)),
+   λ lF tF.
+     let P2 : List ℕ = le.0 ∷ lr.0 ∷ [] in
+     let ne : eqb le.0 lr.0 ≡ false = grind (lF, my.0) in
+     let c1 = seg-child c c b b [] [] [] rx (seg-start c b) hl ht dx (grind (lF, my.0)) (grind (tF, my.2)) (λ l k. grind (k)) (λ t k. inl k) in
+     let ys1 = [] ++ c1.0 in
+     let g2 = seg-new c b rx.1 ys1 [] [] c1.1.0 (grind (lF, my.0)) in
+     let g3 = seg-new c b lr.1 ys1 (lr.0 ∷ []) [] g2 (grind (lF, my.0)) in
+     let v1 = val-new c b lr.1 ys1 [] rx.0 (val-new c b rx.1 ys1 [] rx.0 c1.1.1 (grind (lF, my.0))) (grind (lF, my.0)) in
+     let g4 = seg-emit c b s.1 ys1 P2 [] gif g3 hl (grind (lF, my.0)) (grind (tF, my.2))
+                (grind) (lu-map _ _ (λ t q. q.0) rx.0 v1) (lu-map _ _ (λ t q. q.1) rx.0 v1) in
+     let ys4 = ys1 ++ (item (lw.Build.temps s.1) gif ∷ []) in
+     let g5 = seg-emit c b a0 ys4 P2 [] st1 g4 hl (grind (lF, my.0)) (grind (tF, my.2)) refl tt tt in
+     let ys5 = ys4 ++ (item (lw.Build.temps a0) st1 ∷ []) in
+     let g6 = seg-emit c b a1 ys5 P2 [] (l_goto le.0) g5 hl (grind (lF, my.0)) (grind (tF, my.2)) (grind) tt tt in
+     let ys6 = ys5 ++ (item (lw.Build.temps a1) (l_goto le.0) ∷ []) in
+     let g7 = seg-place c b b1 ys6 P2 [] (le.0 ∷ []) [] lr.0 g6 (grind)
+                (λ k m. (grind (m), grind (m, ne))) (λ k m. absurd (grind (m))) in
+     let ys7 = ys6 ++ (label lr.0 ∷ []) in
+     let c2 = seg-child c c b p1 ys7 (le.0 ∷ []) [] ry g7 hl ht dy lF (grind (tF)) (λ l k. grind (k)) (λ t k. inl k) in
+     let ys8 = ys7 ++ c2.0 in
+     let v2 = c2.1.1 in
+     let st2 = l_assign (l_to_slot s.0) (l_rhs_atom ry.0) in
+     let g9 = seg-emit c b ry.1 ys8 (le.0 ∷ []) [] st2 c2.1.0 hl lF (grind (tF)) refl (lu-map _ _ (λ t q. q.0) ry.0 v2) (lu-map _ _ (λ t q. q.1) ry.0 v2) in
+     let ys9 = ys8 ++ (item (lw.Build.temps ry.1) st2 ∷ []) in
+     let g10 = seg-place c b a2 ys9 (le.0 ∷ []) [] [] [] le.0 g9 (grind) (λ k m. absurd (grind (m))) (λ k m. absurd (grind (m))) in
+     let ys10 = ys9 ++ (label le.0 ∷ []) in
+     let st3 = l_atom (l_slot s.0) in
+     let g11 = seg-emit c b p2 ys10 [] [] st3 g10 hl lF (grind (tF)) refl tt tt in
+     let ys11 = ys10 ++ (item (lw.Build.temps p2) st3 ∷ []) in
+     (ys11, seg-done c b (lw.emit_ st3 p2) ys11 [] (l_temp (lw.Build.temps p2)) g11
+              (val-emit c b p2 ys10 [] st3 (grind (mx.2, mx.3, my.2)) (grind (tF)))))
+or_node-dom go ih c other b el et hl ht = unsupported-dm c b el et hl
+
+-- ---- `if`
+
+pub else_part-dom : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → DGo go → (c : lw.Ctx) (rest : List Res) (b : lw.Build)
+    → lw.Build.labels b ≤ lw.top → lw.Build.temps b ≤ lw.top → LB c b → CT c b → Dm c b (lw.else_part go c rest b)
+else_part-dom go ih c [] b el et hl ht =
+  ((grind, el, grind, et), λ lF tF. ([], seg-done c b b [] [] lw.nothing_op (seg-start c b) tt))
+else_part-dom go ih c (x ∷ xs) b el et hl ht = ih c x b el et hl ht
+
+pub if_node-dom : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → DGo go → (c : lw.Ctx) (args : List Res) (b : lw.Build)
+    → lw.Build.labels b ≤ lw.top → lw.Build.temps b ≤ lw.top → LB c b → CT c b → Dm c b (lw.if_node go c args b)
+if_node-dom go ih c (k ∷ t ∷ rest) b el et hl ht =
+  let rk = go c k b in
+  let dk = ih c k b el et hl ht in
+  let mk = dk.0 in
+  let lx = lw.new_label rk.1 in
+  let le = lw.new_label lx.1 in
+  let s = lw.merge_slot c le.1 in
+  let gif = l_gotoifnot rk.0 lx.0 in
+  let a0 = lw.emit_ gif s.1 in
+  let rt = go c t a0 in
+  let dt = ih c t a0 (grind) (grind) (lb-mono c b a0 hl (grind (mk.0, mk.1))) (ct-mono c b a0 ht (grind (mk.2, mk.3))) in
+  let mt = dt.0 in
+  let a1 = lw.set_to s.0 rt.0 rt.1 in
+  let b1 = lw.emit_ (l_goto le.0) a1 in
+  let p1 = lw.place lx.0 b1 in
+  let rx = lw.else_part go c rest p1 in
+  let dx = else_part-dom go ih c rest p1 (grind (mt.1)) (grind (mt.3))
+             (lb-mono c b p1 hl (grind (mk.0, mk.1, mt.0))) (ct-mono c b p1 ht (grind (mk.2, mk.3, mt.2))) in
+  let mx = dx.0 in
+  let a2 = lw.set_to s.0 rx.0 rx.1 in
+  let p2 = lw.place le.0 a2 in
+  ((grind (mk.0, mk.1, mt.0, mx.0), grind (mx.1), grind (mk.2, mk.3, mt.2, mt.3, mx.2), grind (mx.3)),
+   λ lF tF.
+     let P2 : List ℕ = le.0 ∷ lx.0 ∷ [] in
+     let ne : eqb le.0 lx.0 ≡ false = grind (lF, mt.0, mx.0) in
+     let c1 = seg-child c c b b [] [] [] rk (seg-start c b) hl ht dk (grind (lF, mt.0, mx.0)) (grind (tF, mt.2, mx.2)) (λ l z. grind (z)) (λ u z. inl z) in
+     let ys1 = [] ++ c1.0 in
+     let g2 = seg-new c b rk.1 ys1 [] [] c1.1.0 (grind (lF, mt.0, mx.0)) in
+     let g3 = seg-new c b lx.1 ys1 (lx.0 ∷ []) [] g2 (grind (lF, mt.0, mx.0)) in
+     let v1 = val-new c b lx.1 ys1 [] rk.0 (val-new c b rk.1 ys1 [] rk.0 c1.1.1 (grind (lF, mt.0, mx.0))) (grind (lF, mt.0, mx.0)) in
+     let g4 = seg-emit c b s.1 ys1 P2 [] gif g3 hl (grind (lF, mt.0, mx.0)) (grind (tF, mt.2, mx.2))
+                (grind) (lu-map _ _ (λ u q. q.0) rk.0 v1) (lu-map _ _ (λ u q. q.1) rk.0 v1) in
+     let ys4 = ys1 ++ (item (lw.Build.temps s.1) gif ∷ []) in
+     let c2 = seg-child c c b a0 ys4 P2 [] rt g4 hl ht dt (grind (lF, mx.0)) (grind (tF, mx.2)) (λ l z. grind (z)) (λ u z. inl z) in
+     let ys5 = ys4 ++ c2.0 in
+     let v2 = c2.1.1 in
+     let st1 = l_assign (l_to_slot s.0) (l_rhs_atom rt.0) in
+     let g6 = seg-emit c b rt.1 ys5 P2 [] st1 c2.1.0 hl (grind (lF, mx.0)) (grind (tF, mx.2)) refl
+                (lu-map _ _ (λ u q. q.0) rt.0 v2) (lu-map _ _ (λ u q. q.1) rt.0 v2) in
+     let ys6 = ys5 ++ (item (lw.Build.temps rt.1) st1 ∷ []) in
+     let g7 = seg-emit c b a1 ys6 P2 [] (l_goto le.0) g6 hl (grind (lF, mx.0)) (grind (tF, mx.2)) (grind) tt tt in
+     let ys7 = ys6 ++ (item (lw.Build.temps a1) (l_goto le.0) ∷ []) in
+     let g8 = seg-place c b b1 ys7 P2 [] (le.0 ∷ []) [] lx.0 g7 (grind)
+                (λ z m. (grind (m), grind (m, ne))) (λ z m. absurd (grind (m))) in
+     let ys8 = ys7 ++ (label lx.0 ∷ []) in
+     let c3 = seg-child c c b p1 ys8 (le.0 ∷ []) [] rx g8 hl ht dx lF (grind (tF)) (λ l z. grind (z)) (λ u z. inl z) in
+     let ys9 = ys8 ++ c3.0 in
+     let v3 = c3.1.1 in
+     let st2 = l_assign (l_to_slot s.0) (l_rhs_atom rx.0) in
+     let g10 = seg-emit c b rx.1 ys9 (le.0 ∷ []) [] st2 c3.1.0 hl lF (grind (tF)) refl
+                 (lu-map _ _ (λ u q. q.0) rx.0 v3) (lu-map _ _ (λ u q. q.1) rx.0 v3) in
+     let ys10 = ys9 ++ (item (lw.Build.temps rx.1) st2 ∷ []) in
+     let g11 = seg-place c b a2 ys10 (le.0 ∷ []) [] [] [] le.0 g10 (grind) (λ z m. absurd (grind (m))) (λ z m. absurd (grind (m))) in
+     let ys11 = ys10 ++ (label le.0 ∷ []) in
+     let st3 = l_atom (l_slot s.0) in
+     let g12 = seg-emit c b p2 ys11 [] [] st3 g11 hl lF (grind (tF)) refl tt tt in
+     let ys12 = ys11 ++ (item (lw.Build.temps p2) st3 ∷ []) in
+     (ys12, seg-done c b (lw.emit_ st3 p2) ys12 [] (l_temp (lw.Build.temps p2)) g12
+              (val-emit c b p2 ys11 [] st3 (grind (mk.2, mk.3, mt.2, mt.3, mx.2)) (grind (tF)))))
+if_node-dom go ih c other b el et hl ht = unsupported-dm c b el et hl
+
+-- ---- `while`: the top is a back target, which `continue` and the loop's end jump to.
+
+pub while_node-dom : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → DGo go → (c : lw.Ctx) (args : List Res) (b : lw.Build)
+    → lw.Build.labels b ≤ lw.top → lw.Build.temps b ≤ lw.top → LB c b → CT c b → Dm c b (lw.while_node go c args b)
+while_node-dom go ih c (k ∷ body ∷ []) b el et hl ht =
+  let tp = lw.new_label b in
+  let ex = lw.new_label tp.1 in
+  let p0 = lw.place tp.0 ex.1 in
+  let rk = go c k p0 in
+  let dk = ih c k p0 (grind) et (lb-mono c b p0 hl (grind)) ht in
+  let mk = dk.0 in
+  let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (tp.0, ex.0) ∷ lw.Ctx.loops c; elem = lw.Ctx.elem c;
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c } in
+  let gif = l_gotoifnot rk.0 ex.0 in
+  let a0 = lw.emit_ gif rk.1 in
+  let hin : LB inner a0 = λ lt1.
+      let lb : loops_below (lw.Build.labels a0) (lw.Ctx.loops c) ≡ true = lb-mono c b a0 hl (grind (mk.0)) lt1 in
+      and-both (ltb tp.0 (lw.Build.labels a0)) (ltb ex.0 (lw.Build.labels a0) && loops_below (lw.Build.labels a0) (lw.Ctx.loops c))
+        (grind (lt1, mk.0))
+        (and-both (ltb ex.0 (lw.Build.labels a0)) (loops_below (lw.Build.labels a0) (lw.Ctx.loops c)) (grind (lt1, mk.0)) lb) in
+  let rb = go inner body a0 in
+  let db = ih inner body a0 mk.1 (grind (mk.3)) hin (ct-mono c b a0 ht (grind (mk.2, mk.3))) in
+  let mb = db.0 in
+  let a1 = lw.emit_ (l_goto tp.0) rb.1 in
+  let p1 = lw.place ex.0 a1 in
+  ((grind (mk.0, mb.0), mb.1, grind (mk.2, mk.3, mb.2), grind (mb.3)),
+   λ lF tF.
+     let ne : eqb ex.0 tp.0 ≡ false = grind (lF, mk.0, mb.0) in
+     let g1 = seg-new c b b [] [] [] (seg-start c b) (grind (lF, mk.0, mb.0)) in
+     let g2 = seg-new c b tp.1 [] (tp.0 ∷ []) [] g1 (grind (lF, mk.0, mb.0)) in
+     let g3 = seg-place c b ex.1 [] (ex.0 ∷ tp.0 ∷ []) [] (ex.0 ∷ []) (tp.0 ∷ []) tp.0 g2 (grind)
+                (λ z m. (grind (m), grind (m, ne))) (λ z m. grind (m)) in
+     let ys3 = [] ++ (label tp.0 ∷ []) in
+     let c1 = seg-child c c b p0 ys3 (ex.0 ∷ []) (tp.0 ∷ []) rk g3 hl ht dk (grind (lF, mb.0)) (grind (tF, mb.2)) (λ l z. grind (z)) (λ u z. inl z) in
+     let ys4 = ys3 ++ c1.0 in
+     let v1 = c1.1.1 in
+     let g5 = seg-emit c b rk.1 ys4 (ex.0 ∷ []) (tp.0 ∷ []) gif c1.1.0 hl (grind (lF, mb.0)) (grind (tF, mb.2)) (grind)
+                (lu-map _ _ (λ u q. q.0) rk.0 v1) (lu-map _ _ (λ u q. q.1) rk.0 v1) in
+     let ys5 = ys4 ++ (item (lw.Build.temps rk.1) gif ∷ []) in
+     let c2 = seg-child c inner b a0 ys5 (ex.0 ∷ []) (tp.0 ∷ []) rb g5 hl ht db lF (grind (tF)) (λ l z. grind (z)) (λ u z. inl z) in
+     let ys6 = ys5 ++ c2.0 in
+     let g7 = seg-emit c b rb.1 ys6 (ex.0 ∷ []) (tp.0 ∷ []) (l_goto tp.0) c2.1.0 hl lF (grind (tF)) (grind) tt tt in
+     let ys7 = ys6 ++ (item (lw.Build.temps rb.1) (l_goto tp.0) ∷ []) in
+     let g8 = seg-place c b a1 ys7 (ex.0 ∷ []) (tp.0 ∷ []) [] (tp.0 ∷ []) ex.0 g7 (grind) (λ z m. absurd (grind (m))) (λ z m. grind (m)) in
+     let ys8 = ys7 ++ (label ex.0 ∷ []) in
+     (ys8, seg-done c b p1 ys8 (tp.0 ∷ []) lw.nothing_op g8 tt))
+while_node-dom go ih c other b el et hl ht = unsupported-dm c b el et hl
+
+-- ---- Comparison chains
+
+pub call_op-mono : (op : Res) (x y : LOperand) (b : lw.Build)
+    → (lw.Build.labels (lw.call_op op x y b).1 ≡ lw.Build.labels b) × (lw.Build.temps (lw.call_op op x y b).1 ≡ lw.sat_add (lw.Build.temps b) 1)
+call_op-mono (global f) x y b = (refl, refl)
+call_op-mono other x y b = (refl, refl)
+
+-- A builtin's call on two values: one statement, which later values' tails pass.
+pub call_op-dom : (c : lw.Ctx) (b0 b : lw.Build) (ys : List Item) (P K : List ℕ) (op : Res) (x y : LOperand)
+    → Seg c b0 b ys P K → LB c b0 → lw.Build.labels b < lw.top → lw.Build.temps b < lw.top
+    → Val c b0 b ys K x → Val c b0 b ys K y
+    → (Z : List Item) × (Seg c b0 (lw.call_op op x y b).1 (ys ++ Z) P K × Val c b0 (lw.call_op op x y b).1 (ys ++ Z) K (lw.call_op op x y b).0
+        × (jumps (avoid Z) ys ≡ true) × (places_in (lw.Build.labels b0) (lw.Build.labels (lw.call_op op x y b).1) Z ≡ true) × (kfree K Z ≡ true))
+call_op-dom c b0 b ys P K (global f) x y g hl lt tt' vx vy =
+  let s = l_call (l_global base f ∷ x ∷ y ∷ []) in
+  let Z = item (lw.Build.temps b) s ∷ [] in
+  (Z, (seg-emit c b0 b ys P K s g hl lt tt' refl
+         (tt, (lu-map _ _ (λ u q. q.0) x vx, (lu-map _ _ (λ u q. q.0) y vy, tt)))
+         (tt, (lu-map _ _ (λ u q. q.1) x vx, (lu-map _ _ (λ u q. q.1) y vy, tt))),
+       val-emit c b0 b ys K s g.8 tt',
+       jumps-all (avoid Z) (λ l. refl) ys, refl, refl))
+call_op-dom c b0 b ys P K other x y g hl lt tt' vx vy =
+  let Z = item (lw.Build.temps b) l_unreachable ∷ [] in
+  (Z, (seg-emit c b0 b ys P K l_unreachable g hl lt tt' refl tt tt, tt, jumps-all (avoid Z) (λ l. refl) ys, refl, refl))
+
+-- A chain's later links, each a branch to the chain's false label `lf`, pending.
+pub links-dom : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → DGo go → (c : lw.Ctx) (b0 : lw.Build) (rest : List Res)
+    (prev t : LOperand) (lf : ℕ) (b : lw.Build) → lw.Build.labels b ≤ lw.top → lw.Build.temps b ≤ lw.top → LB c b → CT c b
+    → Mono b (lw.links go c prev t rest lf b).1
+      × ((ys : List Item) (P K : List ℕ) → Seg c b0 b ys P K → LB c b0 → CT c b0 → lmem lf P ≡ true
+         → Val c b0 b ys K prev → Val c b0 b ys K t
+         → lw.Build.labels (lw.links go c prev t rest lf b).1 < lw.top → lw.Build.temps (lw.links go c prev t rest lf b).1 < lw.top
+         → (zs : List Item) × (Seg c b0 (lw.links go c prev t rest lf b).1 zs P K × Val c b0 (lw.links go c prev t rest lf b).1 zs K (lw.links go c prev t rest lf b).0))
+links-dom go ih c b0 [] prev t lf b el et hl ht =
+  ((grind, el, grind, et), λ ys P K g hl0 ht0 m vp vt lF tF. (ys, (g, vt)))
+links-dom go ih c b0 (op ∷ z ∷ rest) prev t lf b el et hl ht =
+  let gif = l_gotoifnot t lf in
+  let a0 = lw.emit_ gif b in
+  let rz = go c z a0 in
+  let dz = ih c z a0 (grind (el)) (grind (et)) (lb-mono c b a0 hl (grind)) (ct-mono c b a0 ht (grind (et))) in
+  let mz = dz.0 in
+  let t2 = lw.call_op op prev rz.0 rz.1 in
+  let mo = call_op-mono op prev rz.0 rz.1 in
+  let rec = links-dom go ih c b0 rest rz.0 t2.0 lf t2.1 (grind (mo.0, mz.1)) (grind (mo.1, mz.3))
+              (lb-mono c b t2.1 hl (grind (mo.0, mz.0))) (ct-mono c b t2.1 ht (grind (mo.1, mz.2, mz.3, et))) in
+  let mr = rec.0 in
+  ((grind (mz.0, mo.0, mr.0), mr.1, grind (et, mz.2, mz.3, mo.1, mr.2), mr.3),
+   λ ys P K g hl0 ht0 m vp vt lF tF.
+     let g1 = seg-emit c b0 b ys P K gif g hl0 (grind (lF, mr.0, mo.0, mz.0)) (grind (tF, mr.2, mo.1, mz.2, mz.3))
+                (grind (m)) (lu-map _ _ (λ u q. q.0) t vt) (lu-map _ _ (λ u q. q.1) t vt) in
+     let ys1 = ys ++ (item (lw.Build.temps b) gif ∷ []) in
+     let vp1 = val-past c b0 b ys K gif prev vp (grind (tF, mr.2, mo.1, mz.2, mz.3)) in
+     let c1 = seg-child c c b0 a0 ys1 P K rz g1 hl0 ht0 dz (grind (lF, mr.0, mo.0)) (grind (tF, mr.2, mo.1)) (λ l w. grind (w)) (λ u w. inl w) in
+     let ys2 = ys1 ++ c1.0 in
+     let vp2 = val-app c b0 a0 rz.1 ys1 c1.0 K prev vp1 mz.2 mz.0 c1.1.2 c1.1.3 c1.1.4 in
+     let co = call_op-dom c b0 rz.1 ys2 P K op prev rz.0 c1.1.0 hl0 (grind (lF, mr.0, mo.0)) (grind (tF, mr.2, mo.1)) vp2 c1.1.1 in
+     let ys3 = ys2 ++ co.0 in
+     let vz = val-app c b0 rz.1 t2.1 ys2 co.0 K rz.0 c1.1.1 (grind (mo.1, tF, mr.2)) (grind (mo.0)) co.1.2 co.1.3 co.1.4 in
+     rec.1 ys3 P K co.1.0 hl0 ht0 m vz co.1.1 lF tF)
+links-dom go ih c b0 (op ∷ []) prev t lf b el et hl ht =
+  ((grind, el, grind (et), grind (et)),
+   λ ys P K g hl0 ht0 m vp vt lF tF.
+     let ys1 = ys ++ (item (lw.Build.temps b) l_unreachable ∷ []) in
+     (ys1, (seg-emit c b0 b ys P K l_unreachable g hl0 (grind (lF)) (grind (tF)) refl tt tt, tt)))
+
+pub chain_node-dom : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → DGo go → (c : lw.Ctx) (args : List Res) (b : lw.Build)
+    → lw.Build.labels b ≤ lw.top → lw.Build.temps b ≤ lw.top → LB c b → CT c b → Dm c b (lw.chain_node go c args b)
+chain_node-dom go ih c (a ∷ op ∷ y ∷ rest) b el et hl ht =
+  let ra = go c a b in
+  let da = ih c a b el et hl ht in
+  let ma = da.0 in
+  let ry = go c y ra.1 in
+  let dy = ih c y ra.1 ma.1 ma.3 (lb-mono c b ra.1 hl ma.0) (ct-mono c b ra.1 ht ma.2) in
+  let my = dy.0 in
+  let t1 = lw.call_op op ra.0 ry.0 ry.1 in
+  let mo = call_op-mono op ra.0 ry.0 ry.1 in
+  let lf = lw.new_label t1.1 in
+  let le = lw.new_label lf.1 in
+  let s = lw.merge_slot c le.1 in
+  let dl = links-dom go ih c b rest ry.0 t1.0 lf.0 s.1 (grind) (grind (mo.1, my.3))
+             (lb-mono c b s.1 hl (grind (ma.0, my.0, mo.0, my.1))) (ct-mono c b s.1 ht (grind (ma.2, my.2, mo.1, my.3))) in
+  let ml = dl.0 in
+  let r = lw.links go c ry.0 t1.0 rest lf.0 s.1 in
+  let st1 = l_assign (l_to_slot s.0) (l_rhs_atom r.0) in
+  let a1 = lw.set_to s.0 r.0 r.1 in
+  let b1 = lw.emit_ (l_goto le.0) a1 in
+  let p1 = lw.place lf.0 b1 in
+  let st2 = l_assign (l_to_slot s.0) (l_rhs_atom (l_literal (bool false))) in
+  let b2 = lw.set_to s.0 (l_literal (bool false)) p1 in
+  let p2 = lw.place le.0 b2 in
+  ((grind (ma.0, my.0, mo.0, my.1, ml.0), grind (ml.1), grind (ma.2, my.2, mo.1, my.3, ml.2), grind (ml.3)),
+   λ lF tF.
+     let P2 : List ℕ = le.0 ∷ lf.0 ∷ [] in
+     let lS : lw.Build.labels s.1 < lw.top = grind (lF, ml.0) in
+     let tS : lw.Build.temps s.1 < lw.top = grind (tF, ml.2) in
+     let ne : eqb le.0 lf.0 ≡ false = grind (lS, mo.0) in
+     let c1 = seg-child c c b b [] [] [] ra (seg-start c b) hl ht da (grind (lS, mo.0, my.0)) (grind (tS, mo.1, my.2)) (λ l w. grind (w)) (λ u w. inl w) in
+     let ys1 = [] ++ c1.0 in
+     let c2 = seg-child c c b ra.1 ys1 [] [] ry c1.1.0 hl ht dy (grind (lS, mo.0)) (grind (tS, mo.1)) (λ l w. grind (w)) (λ u w. inl w) in
+     let ys2 = ys1 ++ c2.0 in
+     let va = val-app c b ra.1 ry.1 ys1 c2.0 [] ra.0 c1.1.1 my.2 my.0 c2.1.2 c2.1.3 c2.1.4 in
+     let co = call_op-dom c b ry.1 ys2 [] [] op ra.0 ry.0 c2.1.0 hl (grind (lS, mo.0)) (grind (tS, mo.1)) va c2.1.1 in
+     let ys3 = ys2 ++ co.0 in
+     let vy = val-app c b ry.1 t1.1 ys2 co.0 [] ry.0 c2.1.1 (grind (mo.1, tS)) (grind (mo.0)) co.1.2 co.1.3 co.1.4 in
+     let g4 = seg-new c b t1.1 ys3 [] [] co.1.0 (grind (lS)) in
+     let g5 = seg-new c b lf.1 ys3 (lf.0 ∷ []) [] g4 (grind (lS)) in
+     let vy5 = val-new c b lf.1 ys3 [] ry.0 (val-new c b t1.1 ys3 [] ry.0 vy (grind (lS))) (grind (lS)) in
+     let vt5 = val-new c b lf.1 ys3 [] t1.0 (val-new c b t1.1 ys3 [] t1.0 co.1.1 (grind (lS))) (grind (lS)) in
+     let rl = dl.1 ys3 P2 [] g5 hl ht (grind) vy5 vt5 (grind (lF)) (grind (tF)) in
+     let ys6 = rl.0 in
+     let v6 = rl.1.1 in
+     let g7 = seg-emit c b r.1 ys6 P2 [] st1 rl.1.0 hl (grind (lF)) (grind (tF)) refl (lu-map _ _ (λ u q. q.0) r.0 v6) (lu-map _ _ (λ u q. q.1) r.0 v6) in
+     let ys7 = ys6 ++ (item (lw.Build.temps r.1) st1 ∷ []) in
+     let g8 = seg-emit c b a1 ys7 P2 [] (l_goto le.0) g7 hl (grind (lF)) (grind (tF)) (grind) tt tt in
+     let ys8 = ys7 ++ (item (lw.Build.temps a1) (l_goto le.0) ∷ []) in
+     let g9 = seg-place c b b1 ys8 P2 [] (le.0 ∷ []) [] lf.0 g8 (grind)
+                (λ z w. (grind (w), grind (w, ne))) (λ z w. absurd (grind (w))) in
+     let ys9 = ys8 ++ (label lf.0 ∷ []) in
+     let g10 = seg-emit c b p1 ys9 (le.0 ∷ []) [] st2 g9 hl (grind (lF)) (grind (tF)) refl tt tt in
+     let ys10 = ys9 ++ (item (lw.Build.temps p1) st2 ∷ []) in
+     let g11 = seg-place c b b2 ys10 (le.0 ∷ []) [] [] [] le.0 g10 (grind) (λ z w. absurd (grind (w))) (λ z w. absurd (grind (w))) in
+     let ys11 = ys10 ++ (label le.0 ∷ []) in
+     let st3 = l_atom (l_slot s.0) in
+     let g12 = seg-emit c b p2 ys11 [] [] st3 g11 hl (grind (lF)) (grind (tF)) refl tt tt in
+     let ys12 = ys11 ++ (item (lw.Build.temps p2) st3 ∷ []) in
+     (ys12, seg-done c b (lw.emit_ st3 p2) ys12 [] (l_temp (lw.Build.temps p2)) g12
+              (val-emit c b p2 ys11 [] st3 (grind (ma.2, my.2, mo.1, my.3, ml.2)) (grind (tF)))))
+chain_node-dom go ih c other b el et hl ht = unsupported-dm c b el et hl

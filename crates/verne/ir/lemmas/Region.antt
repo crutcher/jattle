@@ -1,0 +1,219 @@
+-- Dominance from a closed region (#2035, part 5 of `well_formed`): how a proof shows that statement `j`
+-- dominates a use without computing `avoiding`.
+-- - `region-dominates`: take a set `D` of statements that leaves out the entry, where every edge into `D`
+--   comes from inside `D` or from `j`. Then nr path from the entry reaches `D` without passing `j`, so `j`
+--   dominates every statement in `D`.
+-- - `slice-dominates` reads that off labelled code: take the items `ys` right after `j`'s item. If nr jump
+--   outside them is to a label they place, then `j` dominates each of their statements. Lowering proves
+--   that "closed" condition one node at a time.
+from Rattle.facts.specs.Lemmas.Cases use dec
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, get_or, set, replicate, lengths, elements, get_or-replicate, get_or-eq_default
+from std.Bool use Bool, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.ir.specs use dominates, follows, Reach, entry, step, Stmt, goto, gotoifnot, CodeInfo
+from Rattle.ir.specs.Lemmas.Dominance use no-path-dominates, reach-pos
+from Rattle.ir.specs.Lemmas.Renumber use count, stmts-append, stmts-length, scan-append, scan-unplaced, scan-placed, scan-labels-length
+from Rattle.ir.specs.Linear use Item, item, label, LStmt, l_goto, l_gotoifnot, Linear, scan, tables, stmts, stmt, has_label, renumber
+
+-- ---- Regions
+
+-- A reached statement isn't `j`.
+pub reach-ne : (code : List Stmt) (j q : ℕ) → Reach code j q → q ≡ j → ⊥
+reach-ne code j q (entry e le ne) = ne
+reach-ne code j q (step p s r at f pos le ne) = ne
+
+-- Edges into `D` come from `D` or from `j`.
+abbrev pub Closed : List Stmt → ℕ → (ℕ → Bool) → Type 0
+Closed code j D = (p q : ℕ) (s : Stmt) → 1 ≤ p → get_elem? code (p - 1) ≡ some s → follows p s q ≡ true → D q ≡ true
+    → (p ≡ j → ⊥) → D p ≡ true
+
+-- A path that avoids `j` stays out of a closed `D` that leaves out the entry.
+pub reach-outside : (code : List Stmt) (j : ℕ) (D : ℕ → Bool) → D 1 ≡ false → Closed code j D
+    → (q : ℕ) → Reach code j q → D q ≡ false
+reach-outside code j D start closed q (entry e le ne) = subst (λ k. D k ≡ false) (sym e) start
+reach-outside code j D start closed q (step p s r at f pos le ne) =
+    elim (dec (D q)) [
+      inl dq ↦ absurd (grind (closed p q s (reach-pos code j p r) at f dq (reach-ne code j p r), reach-outside code j D start closed p r))
+    | inr dq ↦ dq
+    ]
+
+-- So `j` dominates every statement of `D`.
+pub region-dominates : (code : List Stmt) (j : ℕ) (D : ℕ → Bool) → D 1 ≡ false → Closed code j D
+    → (i : ℕ) → 1 ≤ i → D i ≡ true → dominates code j i ≡ true
+region-dominates code j D start closed i pos di =
+    no-path-dominates code j i pos (λ r. absurd (grind (di, reach-outside code j D start closed i r)))
+
+-- ---- Edges
+
+-- Whether a statement jumps to `q`.
+abbrev pub jumps_to : Stmt → ℕ → Bool
+jumps_to (goto l) q = eqb q l
+jumps_to (gotoifnot c l) q = eqb q l
+jumps_to other q = false
+
+-- An edge falls through to the next statement, or is a jump.
+pub follows-cases : (p : ℕ) (s : Stmt) (q : ℕ) → follows p s q ≡ true → (q ≡ p + 1) ⊎ (jumps_to s q ≡ true)
+follows-cases p (goto l) q h = inr h
+follows-cases p (gotoifnot c l) q h =
+    elim (dec (eqb q (p + 1))) [
+      inl e ↦ inl (grind (e))
+    | inr e ↦ inr (grind (h, e))
+    ]
+follows-cases p other q h = inl (grind (h))
+
+-- ---- Jumps of labelled code
+
+-- A jump's label has `p`.
+abbrev pub ljump : (ℕ → Bool) → LStmt → Bool
+ljump p (l_goto l) = p l
+ljump p (l_gotoifnot x l) = p l
+ljump p other = true
+
+-- Every jump's.
+abbrev pub jumps : (ℕ → Bool) → List Item → Bool
+jumps p [] = true
+jumps p (item t s ∷ rest) = ljump p s && jumps p rest
+jumps p (label l ∷ rest) = jumps p rest
+
+-- A statement whose jump's label has `P` jumps only where such a label is placed.
+pub ljump-to : (P : ℕ → Bool) (ts ls : List ℕ) (s : LStmt) (q : ℕ) → ljump P s ≡ true
+    → ((l : ℕ) → P l ≡ true → eqb q (get_or ls l 0) ≡ true → ⊥) → jumps_to (stmt ts ls s) q ≡ false
+ljump-to P ts ls (l_goto l) q h nr = elim (dec (eqb q (get_or ls l 0))) [ inl e ↦ absurd (nr l h e) | inr e ↦ e ]
+ljump-to P ts ls (l_gotoifnot x l) q h nr = elim (dec (eqb q (get_or ls l 0))) [ inl e ↦ absurd (nr l h e) | inr e ↦ e ]
+ljump-to P ts ls other q h nr = refl
+
+-- So does every statement of items whose jumps' labels have `P`.
+pub jumps-to : (P : ℕ → Bool) (ts ls : List ℕ) (xs : List Item) (k q : ℕ) (s : Stmt) → jumps P xs ≡ true
+    → ((l : ℕ) → P l ≡ true → eqb q (get_or ls l 0) ≡ true → ⊥) → get_elem? (stmts ts ls xs) k ≡ some s
+    → jumps_to s q ≡ false
+jumps-to P ts ls [] k q s h nr at = absurd (grind (at))
+jumps-to P ts ls (item t x ∷ xs) zero q s h nr at =
+    subst (λ r. jumps_to r q ≡ false) (grind (at)) (ljump-to P ts ls x q (grind (h)) nr)
+jumps-to P ts ls (item t x ∷ xs) (suc k) q s h nr at = jumps-to P ts ls xs k q s (grind (h)) nr at
+jumps-to P ts ls (label l ∷ xs) k q s h nr at = jumps-to P ts ls xs k q s h nr at
+
+-- ---- Finding a statement in a segment
+
+pub get-left : {A : Type 0} (xs ys : List A) (k : ℕ) → k < length xs → get_elem? (xs ++ ys) k ≡ get_elem? xs k
+get-left [] ys k h = absurd (grind (h))
+get-left (x ∷ xs) ys zero h = refl
+get-left (x ∷ xs) ys (suc k) h = get-left xs ys k (grind (h))
+
+pub get-right : {A : Type 0} (xs ys : List A) (k : ℕ) → get_elem? (xs ++ ys) (length xs + k) ≡ get_elem? ys k
+get-right [] ys k = grind
+get-right (x ∷ xs) ys k = grind (get-right xs ys k)
+
+-- ---- Slices
+
+-- The statement after `pre`'s is `a = count pre + 1`; the slice `ys` after it holds the statements
+-- `a + 1 … a + count ys`. A label `ys` doesn't place is outside them: it's placed in `pre` (at most `a`),
+-- in `post` (after them), or nowhere (0).
+pub resolve-out : (pre ys post : List Item) (t : ℕ) (s : LStmt) (ts : List ℕ) (m l : ℕ) → has_label l ys ≡ false
+    → (get_or (scan (pre ++ (item t s ∷ (ys ++ post))) 1 ts (replicate m 0)).1 l 0 ≤ suc (count pre))
+      ⊎ (suc (count pre) + count ys < get_or (scan (pre ++ (item t s ∷ (ys ++ post))) 1 ts (replicate m 0)).1 l 0)
+resolve-out pre ys post t s ts m l outy =
+  let ls0 = replicate m 0 in
+  let r = scan pre 1 ts ls0 in
+  let a = suc (count pre) in
+  let r2 = scan ys (suc a) (set r.0 t a) r.1 in
+  let whole : scan (pre ++ (item t s ∷ (ys ++ post))) 1 ts ls0
+        ≡ scan post (suc a + count ys) r2.0 r2.1 =
+      scan-append pre (item t s ∷ (ys ++ post)) 1 ts ls0 ∙ grind (scan-append ys post (suc a) (set r.0 t a) r.1) in
+  let lenr : length r.1 ≡ m = grind (scan-labels-length pre 1 ts ls0, lengths) in
+  let len2 : length r2.1 ≡ m = grind (scan-labels-length ys (suc a) (set r.0 t a) r.1, lenr) in
+  elim (dec (ltb l m)) [
+    inr big ↦
+      let len3 = scan-labels-length post (suc a + count ys) r2.0 r2.1 in
+      inl (grind (whole, len3, len2, big, get_or-eq_default))
+  | inl small ↦
+      elim (dec (has_label l post)) [
+        inl inp ↦
+          let pl = scan-placed l post (suc a + count ys) r2.0 r2.1 inp (grind (small, len2)) in
+          inr (grind (whole, pl.0))
+      | inr outp ↦
+          let k2 = scan-unplaced l post (suc a + count ys) r2.0 r2.1 outp in
+          let ky = scan-unplaced l ys (suc a) (set r.0 t a) r.1 outy in
+          elim (dec (has_label l pre)) [
+            inl inpre ↦
+              let pl = scan-placed l pre 1 ts ls0 inpre (grind (small, lengths)) in
+              inl (grind (whole, k2, ky, pl.1))
+          | inr outpre ↦
+              let kp = scan-unplaced l pre 1 ts ls0 outpre in
+              inl (grind (whole, k2, ky, kp, get_or-replicate))
+          ]
+      ]
+  ]
+
+-- In the code of `pre`, `j`'s item, the slice `ys` and `post`, where nr jump of `pre` or `post` is to a
+-- label `ys` places, `j`'s statement dominates each of `ys`'s.
+pub slice-dominates : (pre ys post : List Item) (t : ℕ) (s : LStmt) (ts : List ℕ) (m : ℕ)
+    → jumps (λ l. not (has_label l ys)) pre ≡ true → jumps (λ l. not (has_label l ys)) post ≡ true
+    → (q : ℕ) → suc (count pre) < q → q ≤ suc (count pre) + count ys
+    → dominates (stmts (scan (pre ++ (item t s ∷ (ys ++ post))) 1 ts (replicate m 0)).0
+          (scan (pre ++ (item t s ∷ (ys ++ post))) 1 ts (replicate m 0)).1 (pre ++ (item t s ∷ (ys ++ post))))
+        (suc (count pre)) q ≡ true
+slice-dominates pre ys post t s ts m hpre hpost q lo hi =
+  let xs = pre ++ (item t s ∷ (ys ++ post)) in
+  let tb = scan xs 1 ts (replicate m 0) in
+  let code = stmts tb.0 tb.1 xs in
+  let a = suc (count pre) in
+  let c = count ys in
+  let SP = stmts tb.0 tb.1 pre in
+  let SY = stmts tb.0 tb.1 ys in
+  let SO = stmts tb.0 tb.1 post in
+  let split : code ≡ SP ++ (stmt tb.0 tb.1 s ∷ (SY ++ SO)) =
+      stmts-append tb.0 tb.1 pre (item t s ∷ (ys ++ post)) ∙ ap (λ r. SP ++ (stmt tb.0 tb.1 s ∷ r)) (stmts-append tb.0 tb.1 ys post) in
+  let lp : length SP ≡ count pre = stmts-length tb.0 tb.1 pre in
+  let ly : length SY ≡ count ys = stmts-length tb.0 tb.1 ys in
+  let P : ℕ → Bool = λ l. not (has_label l ys) in
+  let D : ℕ → Bool = λ k. ltb a k && leb k (a + c) in
+  let start : D 1 ≡ false = grind in
+  let closed : Closed code a D = λ p r s0 pos at f dr ne.
+    elim (follows-cases p s0 r f) [
+      inl e ↦ grind (e, dr, ne)
+    | inr jt ↦
+        elim (dec (D p)) [
+          inl y ↦ y
+        | inr n ↦
+            let nr : (l : ℕ) → P l ≡ true → eqb r (get_or tb.1 l 0) ≡ true → ⊥ = λ l h e.
+              elim (resolve-out pre ys post t s ts m l (grind (h))) [
+                inl le ↦ absurd (grind (le, e, dr))
+              | inr gt ↦ absurd (grind (gt, e, dr))
+              ] in
+            let at1 : get_elem? (SP ++ (stmt tb.0 tb.1 s ∷ (SY ++ SO))) (p - 1) ≡ some s0 =
+                subst (λ cs. get_elem? cs (p - 1) ≡ some s0) split at in
+            elim (dec (ltb (p - 1) (count pre))) [
+              inl left ↦
+                let at2 : get_elem? SP (p - 1) ≡ some s0 =
+                    sym (get-left SP (stmt tb.0 tb.1 s ∷ (SY ++ SO)) (p - 1) (grind (left, lp))) ∙ at1 in
+                absurd (grind (jt, jumps-to P tb.0 tb.1 pre (p - 1) r s0 hpre nr at2))
+            | inr right ↦
+                let k3 = p - 1 - (count pre + suc (count ys)) in
+                let e : p - 1 ≡ length SP + suc (length SY + k3) = grind (lp, ly, right, n, ne, pos) in
+                let at2 : get_elem? (SP ++ (stmt tb.0 tb.1 s ∷ (SY ++ SO))) (length SP + suc (length SY + k3)) ≡ some s0 =
+                    subst (λ k. get_elem? (SP ++ (stmt tb.0 tb.1 s ∷ (SY ++ SO))) k ≡ some s0) e at1 in
+                let at3 : get_elem? (SY ++ SO) (length SY + k3) ≡ some s0 =
+                    sym (get-right SP (stmt tb.0 tb.1 s ∷ (SY ++ SO)) (suc (length SY + k3))) ∙ at2 in
+                let at4 : get_elem? SO k3 ≡ some s0 = sym (get-right SY SO k3) ∙ at3 in
+                absurd (grind (jt, jumps-to P tb.0 tb.1 post k3 r s0 hpost nr at4))
+            ]
+        ]
+    ] in
+  region-dominates code a D start closed q (grind (lo)) (grind (lo, hi))
+
+-- The same, for a `Linear` whose items are so split: its `CodeInfo`.
+pub slice-dominates-lin : (lin : Linear) (pre ys post : List Item) (t : ℕ) (s : LStmt)
+    → Linear.items lin ≡ pre ++ (item t s ∷ (ys ++ post))
+    → jumps (λ l. not (has_label l ys)) pre ≡ true → jumps (λ l. not (has_label l ys)) post ≡ true
+    → (q : ℕ) → suc (count pre) < q → q ≤ suc (count pre) + count ys
+    → dominates (CodeInfo.code (renumber lin)) (suc (count pre)) q ≡ true
+slice-dominates-lin lin pre ys post t s is hpre hpost q lo hi =
+  let T0 = replicate (Linear.temps lin) 0 in
+  let m = Linear.labels lin in
+  subst (λ xs. dominates (stmts (scan xs 1 T0 (replicate m 0)).0 (scan xs 1 T0 (replicate m 0)).1 xs) (suc (count pre)) q ≡ true)
+    (sym is) (slice-dominates pre ys post t s T0 m hpre hpost q lo hi)

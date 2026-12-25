@@ -1,0 +1,102 @@
+-- `well_formed`'s checks, a part at a time (#2035): what a producer of code (lowering) proves of every
+-- statement, each part on its own. Exported for lower; see ../README.md.
+-- - The operands that stand as arguments are ones (`stmt_args`): a call's (it has a callee), an
+--   assignment's value, a branch's condition, a return's value, a struct's field types, `new`'s and a
+--   method's types; `is_arg`, so none is a global of `Main`. `stmt_ok` asks `arg_ok` of each, which is
+--   `is_arg` and `operand_ok`.
+-- - The slots are among the code's `n` (`stmts_slots`): every slot operand's, an assignment's target's, and
+--   `newvar`'s and `isdefined`'s (`slot_ok`).
+-- - Every jump's label is a statement's index (`stmts_labels`): `goto`'s and `gotoifnot`'s (`label_ok`).
+-- - The code has a statement and ends with a terminator (`ends_ok`), so control can't run off its end.
+from Prim.Native.Nat use ℕ, ◌-◌
+from native.Bool use leb
+from native.List use get_elem?, length, lengths
+from std.Option use some, none
+from std.Bool use Bool, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, ◌≡◌, ◌∙◌
+from Rattle.ir.specs use Stmt, Operand, is_arg, call, assign, rhs_atom, rhs_call, gotoifnot, ret, declare_struct, new_struct, define_method
+from Rattle.ir.specs use slot, slot_ok, Rhs, to_slot, to_global, atom, newvar, isdefined, declare_type
+from Rattle.ir.specs use is_terminator, goto
+
+-- `is_arg` of each operand.
+abbrev pub all_is_arg : List Operand → Bool
+all_is_arg [] = true
+all_is_arg (x ∷ xs) = is_arg x && all_is_arg xs
+
+-- A statement's operands that `stmt_ok` asks `arg_ok` of are arguments (`is_arg`), and a call has a callee.
+abbrev pub stmt_args : Stmt → Bool
+stmt_args (call []) = false
+stmt_args (call (x ∷ xs)) = all_is_arg (x ∷ xs)
+stmt_args (assign t (rhs_atom x)) = is_arg x
+stmt_args (assign t (rhs_call [])) = false
+stmt_args (assign t (rhs_call (x ∷ xs))) = all_is_arg (x ∷ xs)
+stmt_args (gotoifnot x l) = is_arg x
+stmt_args (ret x) = is_arg x
+stmt_args (declare_struct t s m fs xs ps) = all_is_arg xs
+stmt_args (new_struct xs) = all_is_arg xs
+stmt_args (define_method f xs k) = all_is_arg xs
+stmt_args other = true
+
+-- Every statement's.
+abbrev pub stmts_args : List Stmt → Bool
+stmts_args [] = true
+stmts_args (s ∷ rest) = stmt_args s && stmts_args rest
+
+-- A slot operand is among `n`.
+abbrev pub op_slots : ℕ → Operand → Bool
+op_slots n (slot s) = slot_ok n s
+op_slots n other = true
+
+abbrev pub ops_slots : ℕ → List Operand → Bool
+ops_slots n [] = true
+ops_slots n (x ∷ xs) = op_slots n x && ops_slots n xs
+
+abbrev pub rhs_slots : ℕ → Rhs → Bool
+rhs_slots n (rhs_call xs) = ops_slots n xs
+rhs_slots n (rhs_atom x) = op_slots n x
+
+-- A statement's slots, operands and others, are among `n`, as `stmt_ok` asks.
+abbrev pub stmt_slots : ℕ → Stmt → Bool
+stmt_slots n (call xs) = ops_slots n xs
+stmt_slots n (atom x) = op_slots n x
+stmt_slots n (assign (to_slot s) r) = slot_ok n s && rhs_slots n r
+stmt_slots n (assign (to_global m x) r) = rhs_slots n r
+stmt_slots n (gotoifnot x l) = op_slots n x
+stmt_slots n (ret x) = op_slots n x
+stmt_slots n (newvar s) = slot_ok n s
+stmt_slots n (isdefined s) = slot_ok n s
+stmt_slots n (declare_type t s) = op_slots n s
+stmt_slots n (declare_struct t s m fs xs ps) = op_slots n s && ops_slots n xs && ops_slots n ps
+stmt_slots n (new_struct xs) = ops_slots n xs
+stmt_slots n (define_method f xs k) = ops_slots n xs
+stmt_slots n other = true
+
+abbrev pub stmts_slots : ℕ → List Stmt → Bool
+stmts_slots n [] = true
+stmts_slots n (s ∷ rest) = stmt_slots n s && stmts_slots n rest
+
+-- A jump's label is among `m` statements, as `label_ok` asks of code `m` long.
+abbrev pub stmt_labels : ℕ → Stmt → Bool
+stmt_labels m (goto l) = leb 1 l && leb l m
+stmt_labels m (gotoifnot x l) = leb 1 l && leb l m
+stmt_labels m other = true
+
+abbrev pub stmts_labels : ℕ → List Stmt → Bool
+stmts_labels m [] = true
+stmts_labels m (s ∷ rest) = stmt_labels m s && stmts_labels m rest
+
+-- At least one statement, and the last a terminator: `well_formed`'s last two checks.
+abbrev pub ends_ok : List Stmt → Bool
+ends_ok code = leb 1 (length code) && elim (get_elem? code (length code - 1)) [ | some s ↦ is_terminator s | none ↦ false ]
+
+-- The element after a list is at its length.
+pub get-snoc : {A : Type 0} (xs : List A) (x : A) → get_elem? (xs ++ (x ∷ [])) (length xs) ≡ some x
+get-snoc [] x = refl
+get-snoc (y ∷ ys) x = get-snoc ys x
+
+-- Code that ends with a terminator has `ends_ok`.
+pub ends-snoc : (xs : List Stmt) (x : Stmt) → is_terminator x ≡ true → ends_ok (xs ++ (x ∷ [])) ≡ true
+ends-snoc xs x h =
+  let len : length (xs ++ (x ∷ [])) - 1 ≡ length xs = grind (lengths) in
+  grind (len, get-snoc xs x, h, lengths)

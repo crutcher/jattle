@@ -8,6 +8,7 @@
  *     bun tools/typescript/src/difftest.ts nat --only mul            only some operations
  *     bun tools/typescript/src/difftest.ts nat --replay '3 1 0 2'    one case, from its stream of choices
  *     bun tools/typescript/src/difftest.ts nat --save                keep each shrunk failure as a regression
+ *     bun tools/typescript/src/difftest.ts base --only fpow --fuzz 1000000 --chunk 20000    a long run of quick cases
  *     bun tools/typescript/src/difftest.ts types --case-timeout 5    report a case the driver takes over 5 s on as too slow
  *     bun tools/typescript/src/difftest.ts types --only subinner --tally    count the answers by operation, and what
  *                                                       Julia said where the driver refused
@@ -238,7 +239,7 @@ export class Generators {
 /** The answer for a case the driver didn't finish in time. */
 export const TOO_SLOW = "(too slow)";
 
-/** Cases to a driver process, and the limits in seconds (`--timeout`, `--case-timeout`). */
+/** Cases to a driver process (`--chunk`), and the limits in seconds (`--timeout`, `--case-timeout`). */
 export const limits = { chunk: 200, chunkPatience: 60, casePatience: 10 };
 
 /** How long one case may take in Julia, in seconds, before the run stops as hung (the first includes Julia's start). */
@@ -617,8 +618,8 @@ function fail(message: string): never {
 
 const USAGE =
   "usage: difftest.ts [-h] [--fuzz FUZZ] [--seed SEED] [--only [ONLY ...]] [--replay REPLAY] [--save]\n" +
-  "                   [--no-build] [--timeout TIMEOUT] [--case-timeout CASE_TIMEOUT] [--tally]\n" +
-  "                   [--reuse]\n" +
+  "                   [--no-build] [--chunk CHUNK] [--timeout TIMEOUT] [--case-timeout CASE_TIMEOUT]\n" +
+  "                   [--tally] [--reuse]\n" +
   "                   [--refusals WORD]\n" +
   "                   crate\n";
 
@@ -631,7 +632,8 @@ const OPTIONS = `options:
   --save                keep shrunk failures as regressions
   --no-build            use the driver as it was last built
   --reuse               print the pass recorded for the same cases, driver, oracle and engine, and run nothing
-  --timeout TIMEOUT     seconds for the driver on 200 cases, before they are rerun one by one
+  --chunk CHUNK         how many cases one driver process runs (200); a long run of quick cases wants thousands
+  --timeout TIMEOUT     seconds for the driver on one chunk of cases, before they are rerun one by one
   --case-timeout CASE_TIMEOUT
                         seconds for the driver on one case, past which it is reported too slow
   --tally               count the generated cases' answers by operation, refusals by Julia's answer
@@ -648,6 +650,7 @@ export interface Args {
   save: boolean;
   noBuild: boolean;
   reuse: boolean;
+  chunk: bigint;
   timeout: number;
   caseTimeout: number;
   tally: boolean;
@@ -668,10 +671,10 @@ function pyFloat(text: string): number {
 export function parseArgs(argv: string[], crateNames: string[]): Args | "help" {
   const args: Args = {
     crate: "", fuzz: 1000n, seed: 1n, only: [], replay: null, save: false, noBuild: false, reuse: false,
-    timeout: limits.chunkPatience, caseTimeout: limits.casePatience, tally: false, refusals: null,
+    chunk: BigInt(limits.chunk), timeout: limits.chunkPatience, caseTimeout: limits.casePatience, tally: false, refusals: null,
   };
-  const flags = ["--help", "--fuzz", "--seed", "--only", "--replay", "--save", "--no-build", "--reuse", "--timeout", "--case-timeout", "--tally", "--refusals"];
-  const takesValue = new Set(["--fuzz", "--seed", "--replay", "--timeout", "--case-timeout", "--refusals"]);
+  const flags = ["--help", "--fuzz", "--seed", "--only", "--replay", "--save", "--no-build", "--reuse", "--chunk", "--timeout", "--case-timeout", "--tally", "--refusals"];
+  const takesValue = new Set(["--fuzz", "--seed", "--replay", "--chunk", "--timeout", "--case-timeout", "--refusals"]);
   const positional: string[] = [];
   const isFlag = (w: string) => w.startsWith("-") && w.length > 1 && !/^-\d/.test(w);
   for (let i = 0; i < argv.length; i++) {
@@ -718,10 +721,11 @@ export function parseArgs(argv: string[], crateNames: string[]): Args | "help" {
     try {
       if (flag === "--fuzz") args.fuzz = pyInt(value);
       else if (flag === "--seed") args.seed = pyInt(value);
+      else if (flag === "--chunk") args.chunk = pyInt(value);
       else if (flag === "--timeout") args.timeout = pyFloat(value);
       else if (flag === "--case-timeout") args.caseTimeout = pyFloat(value);
     } catch {
-      throw bad(flag === "--fuzz" || flag === "--seed" ? "int" : "float");
+      throw bad(flag === "--fuzz" || flag === "--seed" || flag === "--chunk" ? "int" : "float");
     }
     if (flag === "--replay") args.replay = value;
     if (flag === "--refusals") args.refusals = value;
@@ -771,6 +775,7 @@ export async function main(argv: string[]): Promise<number> {
     return 0;
   }
   const args = parsed;
+  limits.chunk = Math.max(1, Number(args.chunk));
   limits.chunkPatience = args.timeout;
   limits.casePatience = args.caseTimeout;
   const spec = table[args.crate] as Crate;
