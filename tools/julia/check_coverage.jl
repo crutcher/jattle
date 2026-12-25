@@ -15,14 +15,16 @@ const NUM = (Int64, Bool, Float64)
 const ALL = (Int64, Bool, Float64, Nothing)
 tuples(ts, n) = n == 0 ? [()] : [(t, rest...) for t in ts for rest in tuples(ts, n - 1)]
 specs = Any[]
-for n in ("+", "-", "*", "/", "÷", "div", "%", "rem", "&", "|", "xor", "⊻", "==", "!=", "≠", "<", "<=", "≤", ">", ">=", "≥", "===", "!==",
-          "mod", "fld", "cld", "<<", ">>", ">>>", "^")
-    push!(specs, (n, NUM, 2))
+const BIN = ("+", "-", "*", "/", "÷", "div", "%", "rem", "&", "|", "xor", "⊻", "==", "!=", "≠", "<", "<=", "≤", ">", ">=", "≥",
+             "===", "!==", "mod", "fld", "cld", "<<", ">>", ">>>", "^")
+const UN = (BIN..., "!", "~", "Float64", "Int64", "Bool")
+for n in BIN
+    push!(specs, (n, ALL, 2))
 end
-for n in ("+", "-", "*", "&", "|", "xor", "⊻", "!", "~")
-    push!(specs, (n, NUM, 1))
+for n in UN
+    push!(specs, (n, ALL, 1)); push!(specs, (n, ALL, 0))
 end
-for n in ("+", "*", "&", "|", "xor", "⊻")
+for n in ("+", "*", "&", "|", "xor", "⊻", "÷", "div", "%", "rem", "mod", "fld", "cld")
     push!(specs, (n, NUM, 3))
 end
 for n in ("println", "print")
@@ -33,9 +35,14 @@ fn(n) = n == "%" ? rem : n == "÷" ? div : n == "⊻" ? xor : n == "≠" ? (!=) 
 const TYPES = Dict("tint" => :Int, "tbool" => :Bool, "tfloat" => :Float, "tnothing" => :Nothing, "none" => :None, "bottom" => :None)
 const CMP = (:(==), :!=, :≠, :<, :<=, :≤, :>, :>=, :≥, :(===), :!==)
 
+# Left out of the table: `Int64(::Float64)`, whose builtin (`Float64.to_int`) the kernel can't yet split into its
+# cases on a symbolic float, so its row isn't proved.
+const LEFT_OUT = (("Int64", (Float64,)),)
+
 function row_lines()
     out = String[]
     for (n, ts, k) in specs, tt in tuples(ts, k)
+        (n, tt) in LEFT_OUT && continue
         rt = Base.return_types(fn(n), Tuple{tt...})
         ret = isempty(rt) ? "none" : (length(rt) == 1 && haskey(TS, rt[1])) ? TS[rt[1]] :
               (length(rt) == 1 && rt[1] === Union{}) ? "bottom" : "other:" * string(rt)
