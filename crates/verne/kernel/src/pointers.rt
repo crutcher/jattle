@@ -1,13 +1,17 @@
 //! The intrinsics that touch memory, after `runtime_intrinsics.c`; the rest are pure on bits (`intrinsics.rt`).
 
-use crate::intrinsics::Prim;
-use crate::kernel::{K, R};
+use crate::intrinsics::{Prim, prim_name};
+use crate::kernel::{K, R, Stop};
 use crate::mem::Val;
+use crate::decode::Op;
 use crate::not_supported;
+
+/// A call that isn't an instruction of its own.
+pub const NO_SITE: usize = usize::MAX;
 
 impl K {
     #[inline(always)]
-    pub fn intrinsic(&mut self, id: u64, sp: usize, n: usize) -> R<Val> {
+    pub fn intrinsic(&mut self, id: u64, sp: usize, n: usize, site: usize) -> R<Val> {
         if id as usize >= self.run.prims.len() {
             not_supported!("intrinsic number {}", id);
         }
@@ -24,9 +28,54 @@ impl K {
                 if n > 4 {
                     not_supported!("an intrinsic with {} arguments", n);
                 }
-                self.pure_intrinsic(p, &a[..n])
+                match self.run.two[id as usize] {
+                    0 => self.pure_intrinsic(p, &a[..n]),
+                    2 if a[0].t != self.known.bool_ && a[1].t != self.known.bool_ => self.pure_intrinsic(p, &a[..n]),
+                    _ => self.either_answer(p, &a[..n], site),
+                }
             }
         }
+    }
+
+    /// An intrinsic for which rc1 has two answers: the one of compiled code, and the one of its C functions. A statement at top
+    /// level that rc1 interprets asks C; so does inference, which works out a call whose operands it knows; and so does a call
+    /// through an intrinsic's value. When the two differ and the code doesn't settle which it is, there is no answer here.
+    #[inline(never)]
+    fn either_answer(&mut self, p: Prim, a: &[Val], site: usize) -> R<Val> {
+        let compiled = self.pure_intrinsic(p, a);
+        let c = self.intrinsic_runtime(p, a);
+        let same = match (&compiled, &c) {
+            (Ok(x), Ok(y)) => (x.t == y.t && x.w == y.w) || self.egal(*x, *y)?,
+            (Err(Stop::Throw(x)), Err(Stop::Throw(y))) => x.t == y.t,
+            _ => false,
+        };
+        if same {
+            return compiled;
+        }
+        let code = self.run.code.codes[self.run.cur.code as usize];
+        if code.interpreted {
+            return c;
+        }
+        if site != NO_SITE {
+            if let Op::Call { first, n } = self.run.code.ins[site].op {
+                let mut settled = 0;
+                let mut i = 0;
+                while i < n as usize {
+                    if self.is_constant_operand(self.run.code.opds[first as usize + i]) {
+                        settled += 1;
+                    }
+                    i += 1;
+                }
+                if settled == n {
+                    return c;
+                }
+            }
+        }
+        if self.run.undecided.len() < 1000 {
+            let place = if code.method == 0 { "top level".to_string() } else { self.symbol_text(self.mem.ld(code.method)) };
+            self.run.undecided.push(format!("{} in {}", prim_name(p), place));
+        }
+        compiled
     }
 
     /// The element type of a `Ptr{T}`, and how far apart elements are.

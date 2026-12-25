@@ -76,6 +76,8 @@ pub struct Code {
     pub nslots: u32,
     pub nargs: u32,
     pub isva: bool,
+    /// A top-level statement that rc1 would run in its interpreter and not compile.
+    pub interpreted: bool,
     /// The method, or 0 for a top-level statement.
     pub method: u64,
     pub info: u64,
@@ -117,9 +119,93 @@ impl K {
             let ins = self.statement(*s, start, nslots, true)?;
             self.run.code.ins.push(ins);
         }
-        let code = Code { start, len: body.len() as u32, nslots, nargs, isva, method, info };
+        let interpreted = method == 0 && !self.compiles_thunk(&body);
+        let code = Code { interpreted, start, len: body.len() as u32, nslots, nargs, isva, method, info };
         self.run.code.codes.push(code);
         Ok(self.run.code.codes.len() as u32 - 1)
+    }
+
+    /// `jl_eval_thunk`'s choice: code with a C call is compiled, and so is a loop that defines nothing.
+    fn compiles_thunk(&mut self, body: &[u64]) -> bool {
+        let (mut ccall, mut defs, mut loops, mut forced) = (false, false, false, false);
+        let mut i = 0;
+        while i < body.len() {
+            let s = body[i];
+            let t = self.tag(s);
+            i += 1;
+            if t == self.known.gotonode {
+                loops |= self.mem.ld(s) as usize <= i;
+            } else if t == self.known.gotoifnot {
+                loops |= self.mem.ld(s + 8) as usize <= i;
+            } else {
+                self.attributes(s, body, &mut ccall, &mut defs, &mut forced);
+            }
+        }
+        ccall || forced || (loops && !defs)
+    }
+
+    fn attributes(&mut self, s: u64, body: &[u64], ccall: &mut bool, defs: &mut bool, forced: &mut bool) {
+        if self.tag(s) != self.known.expr {
+            return;
+        }
+        let head = self.symbol_text(self.mem.ld(s));
+        let args = self.vector_items(self.mem.ld(s + 8));
+        match head.as_str() {
+            "toplevel" | "thunk" | "global" | "new_opaque_closure" | "foreignglobal" => return,
+            "copyast" => {
+                *defs = true;
+                return;
+            }
+            "module" | "export" | "public" | "error" | "incomplete" => *defs = true,
+            "cfunction" | "foreigncall" => {
+                *ccall = true;
+                return;
+            }
+            "meta" => {
+                let force = self.sym("force_compile");
+                *forced |= args.iter().any(|a| *a == force);
+            }
+            "call" if args.len() > 0 => {
+                let mut f = args[0];
+                if self.tag(f) == self.known.ssavalue {
+                    f = body[self.mem.ld(f) as usize - 1];
+                }
+                let called = if self.tag(f) == self.known.globalref {
+                    let b = self.globalref_binding(f);
+                    // only a constant counts, and it may be one through an import
+                    match self.leaf(b, self.world) {
+                        Ok((_, p)) if crate::modules::is_constant(self.partition_kind(p)) => self.mem.ld(p),
+                        _ => 0,
+                    }
+                } else if self.tag(f) == self.known.quotenode {
+                    self.mem.ld(f)
+                } else {
+                    0
+                };
+                if called != 0 {
+                    let v = self.obj(called);
+                    let name = self.show(v.t);
+                    if name.contains("_typebody!") || name.contains("declare_const") || name.contains("define_method") {
+                        *defs = true;
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        for a in &args {
+            self.attributes(*a, body, ccall, defs, forced);
+        }
+    }
+
+    /// Whether an operand is a constant in the code itself: a literal, or a global that is constant.
+    pub fn is_constant_operand(&self, o: Opd) -> bool {
+        let i = (o >> 2) as usize;
+        match o & 3 {
+            CONST => true,
+            OTHER => matches!(self.run.code.others[i], Other::Global { part, .. } if part != 0),
+            _ => false,
+        }
     }
 
     fn lacks(&mut self, what: String) -> Ins {

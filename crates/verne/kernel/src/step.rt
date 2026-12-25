@@ -86,6 +86,10 @@ pub struct Run {
     /// Decoded code by method; generated code by method and the call's keys is in `found`.
     pub bodies: Table,
     pub prims: Vec<Prim>,
+    /// For which of them rc1 has two answers: 0 none, 1 it may, 2 only about a `Bool`.
+    pub two: Vec<u8>,
+    /// The calls whose answer depends on what rc1's inference worked out ahead of time.
+    pub undecided: Vec<String>,
     pub pending: Vec<Pending>,
     /// Set while a pending question is worked out, when `return_type` is an ordinary function.
     pub asking: bool,
@@ -94,6 +98,8 @@ pub struct Run {
     pub same_by_hash: std::collections::HashMap<u64, Vec<u64>>,
     /// Questions to type inference that the image has no answer to.
     pub asked: Vec<String>,
+    /// Questions that were worked out: function, argument types, world, answer.
+    pub answers: Vec<(Val, u64, u64, Val)>,
     /// The module of the code that is being decoded.
     pub decoding: u64,
     pub nest: u32,
@@ -132,11 +138,14 @@ impl Run {
             added: Vec::new(),
             bodies: Table::new(1 << 12),
             prims: Vec::new(),
+            two: Vec::new(),
+            undecided: Vec::new(),
             pending: Vec::new(),
             asking: false,
             same: std::collections::HashMap::new(),
             same_by_hash: std::collections::HashMap::new(),
             asked: Vec::new(),
+            answers: Vec::new(),
             decoding: 0,
             nest: 0,
             rethrown: false,
@@ -175,7 +184,9 @@ impl K {
         let mut i = 0;
         while i < n {
             let name = self.symbol_text(self.svec_ref(list, i));
-            self.run.prims.push(prim_of_name(&name).unwrap_or(Prim::llvmcall));
+            let p = prim_of_name(&name).unwrap_or(Prim::llvmcall);
+            self.run.prims.push(p);
+            self.run.two.push(crate::intrinsics::two_answers(p));
             i += 1;
         }
         // builtin functions are constants of Core
@@ -290,6 +301,15 @@ impl K {
             self.run.pending[i as usize].answer = v;
             return Ok(v);
         }
+        // the same question in the same world has the same answer
+        let types = self.canonical_type(args[1])?;
+        for (g, t, w, v) in &self.run.answers {
+            if *w == world && *t == types && g.t == args[0].t && g.w == args[0].w {
+                let v = *v;
+                self.run.pending[i as usize].answer = v;
+                return Ok(v);
+            }
+        }
         let question = format!("{} for {}", self.show(args[0].t), self.show(args[1].w));
         self.run.asked.push(question);
         let before = self.run.asking;
@@ -298,6 +318,7 @@ impl K {
         self.run.asking = before;
         let v = r?;
         self.run.pending[i as usize].answer = v;
+        self.run.answers.push((args[0], types, world, v));
         Ok(v)
     }
 
@@ -806,7 +827,7 @@ impl K {
     fn call(&mut self, sp: usize, n: usize, world: u64, ver: u32, site: usize) -> R<Option<Val>> {
         let f = self.run.regs[sp];
         if f.t == self.known.intrinsicfunction {
-            return Ok(Some(self.intrinsic(f.w, sp, n - 1)?));
+            return Ok(Some(self.intrinsic(f.w, sp, n - 1, site)?));
         }
         let info = self.info(f.t);
         if info & INFO_BUILTIN != 0 {
@@ -922,7 +943,7 @@ impl K {
     fn call_any(&mut self, sp: usize, n: usize, world: u64, ver: u32) -> R<Option<Val>> {
         let f = self.run.regs[sp];
         if f.t == self.known.intrinsicfunction {
-            return Ok(Some(self.intrinsic(f.w, sp, n - 1)?));
+            return Ok(Some(self.intrinsic(f.w, sp, n - 1, crate::pointers::NO_SITE)?));
         }
         let info = self.info(f.t);
         if info & INFO_BUILTIN != 0 {

@@ -1,8 +1,13 @@
 # julia -O1 --startup-file=no gen.jl WALK_JL IMAGE CASES [SEED [SCALE]]
-# Writes rc1's image with the types the cases use, and then every case with rc1's answer, from compiled code.
+# Writes rc1's image with the types the cases use, and then every case with rc1's answer: from compiled code, or with `RUNTIME=1`
+# from its C functions, each called through a value in a global that isn't constant.
 using Random
 const WALK, IMAGE, CASES = ARGS[1], ARGS[2], ARGS[3]
 const RNG = Xoshiro(length(ARGS) > 3 ? parse(Int, ARGS[4]) : 1)
+"Ask rc1's C versions, not its compiled code."
+const RUNTIME = get(ENV, "RUNTIME", "") == "1"
+# `PART=i/n` writes every n-th group only, so that n processes can share the work
+const PART, PARTS = parse.(Int, split(get(ENV, "PART", "0/1"), "/"))
 const SCALE = length(ARGS) > 4 ? parse(Float64, ARGS[5]) : 1.0
 
 const FZ = Module(:IntrinsicsFuzz)
@@ -207,11 +212,18 @@ const GROUPS = Ref(0)
 function group(name::Symbol, lit, cols::Vector...)
     n = length(cols[1])
     fname = Symbol("k", COUNTER[] += 1)
+    COUNTER[] % PARTS == PART || return
     rs = [Symbol("r", i) for i in 1:length(cols)]
     params = [:($(rs[i])::Base.RefValue{$(eltype(cols[i]))}) for i in 1:length(cols)]
     args = Any[:($(rs[i])[]) for i in 1:length(cols)]
     lit === nothing || pushfirst!(args, QuoteNode(lit))
-    call = Expr(:call, GlobalRef(Core.Intrinsics, name), args...)
+    if RUNTIME
+        # through a value in a global that isn't constant: nothing is known of it, and rc1 calls its C version
+        Core.eval(FZ, :(global VALUE = Core.Intrinsics.$name))
+        call = Expr(:call, :VALUE, args...)
+    else
+        call = Expr(:call, GlobalRef(Core.Intrinsics, name), args...)
+    end
     f = Core.eval(FZ, :(@noinline $fname($(params...)) = $call))
     GROUPS[] += 1
     str(OUT, String(name))
@@ -290,7 +302,7 @@ function floats()
         group(name, nothing, xs, ys)
     end
     # `FAST_ALL=1`: the `_fast` ones on NaNs and infinities too, to see what rc1 does there
-    if haskey(ENV, "FAST_ALL")
+    if haskey(ENV, "FAST_ALL") || RUNTIME
         for base in (:add_float, :sub_float, :mul_float, :div_float, :min_float, :max_float, :eq_float, :ne_float, :lt_float, :le_float), T in FLOATS
             group(Symbol(base, :_fast), nothing, binary_cols(T, count_for(4))...)
         end
@@ -320,6 +332,32 @@ function floats()
             else
                 push!(zs, float_pattern(T))
             end
+        end
+        group(name, nothing, column(T, xs), column(T, ys), column(T, zs))
+    end
+end
+
+# `a * b + c` where the product is near `c` or far below it, and near the subnormals: where one rounding shows
+function fma_corners()
+    for name in (:fma_float, :muladd_float), T in FLOATS
+        e, m = fmt(T)
+        bias = (1 << (e - 1)) - 1
+        mant() = rand(RNG, (big(0), big(1), big(2), (big(1) << m) - 1, (big(1) << m) - 2, big(1) << (m - 1), rnd(m), rnd(m)))
+        normal(k) = (big(rand(RNG, 0:1)) << (e + m)) + (big(clamp(k + bias, 0, 2bias)) << m) + mant()
+        xs, ys, zs = BigInt[], BigInt[], BigInt[]
+        for _ in 1:count_for(4; per_row = 80000)
+            kx = rand(RNG, -bias:bias)
+            r = rand(RNG, 1:4)
+            ky = r == 1 ? rand(RNG, -bias-m-2:-bias+3) - kx : r == 2 ? rand(RNG, -bias+1:-bias+2m) - kx : rand(RNG, -2m:2m) - (r == 3 ? kx : 0)
+            ky = clamp(ky, -bias, bias)
+            x, y = normal(kx), normal(ky)
+            p = f64(value(T, x)) * f64(value(T, y))
+            s = rand(RNG, 1:4)
+            z = s == 1 || !isfinite(p) ? normal(clamp(kx + ky + rand(RNG, -2:2), -bias, bias)) :
+                s == 2 ? near_value(-p, e, m) :
+                s == 3 ? wrap((big(rand(RNG, 0:1)) << (e + m)) + (big(clamp(kx + ky + rand(RNG, m-1:m+5) + bias, 0, 2bias)) << m) + rand(RNG, 0:1), e + m + 1) :
+                         near_value(rand(RNG, (-p, p)) * ldexp(1.0, rand(RNG, (-m - 2, -m - 1, -m, -1, 1))), e, m)
+            push!(xs, x); push!(ys, y); push!(zs, z)
         end
         group(name, nothing, column(T, xs), column(T, ys), column(T, zs))
     end
@@ -413,6 +451,7 @@ end
 
 Base.invokelatest(integers)
 Base.invokelatest(floats)
+Base.invokelatest(fma_corners)
 Base.invokelatest(conversions)
 Base.invokelatest(others)
 const TOTAL = position(OUT)

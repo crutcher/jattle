@@ -1,8 +1,11 @@
-//! Julia's intrinsics that are pure on bits (runtime_intrinsics.c, APInt.c), answering as rc1's compiled code does on x86.
+//! Julia's intrinsics that are pure on bits, with the two sets of answers that rc1 has on x86-64.
 //!
-//! Where compiled code and the interpreter differ, compiled code decides. Two things follow from it:
-//! `Bool` is an integer of one bit, and division traps (`DivideError`) as x86 does.
-//! Where compiled code's answer is LLVM's poison, the kernel gives up by name.
+//! `pure_intrinsic` answers as compiled code does. There `Bool` is an integer of one bit, division traps
+//! (`DivideError`) as `idiv` does, and where the answer is LLVM's poison the kernel gives up by name.
+//!
+//! `intrinsic_runtime` answers as the C functions do (runtime_intrinsics.c, APInt.c, built by gcc), which rc1 calls from
+//! top-level code that it interprets and through an intrinsic's value. There `Bool` has its 8 declared bits, and a result
+//! of that type keeps the lowest. The two share every line that doesn't differ: a flag `c` says that C is asked.
 
 use base::float64::{fadd, fsub, fmul, fdiv, feq, flt, fle, fsqrt, fceil, ffloor, ftrunc, fround, ffma, of_word, to_word};
 use crate::kernel::{Stop, K, R, IS_CONCRETE, IS_PRIMITIVE};
@@ -46,6 +49,24 @@ prims! {
     sqrt_llvm_fast 1, add_ptr 2, sub_ptr 2, pointerref 3, pointerset 4,
     atomic_fence 2, atomic_pointerref 2, atomic_pointerset 3, atomic_pointerswap 3, atomic_pointermodify 4,
     atomic_pointerreplace 5, cglobal 2, llvmcall 0, have_fma 1, cpu_supports 1, cglobal_auto 1,
+}
+
+/// Whether rc1's compiled code and its C functions can differ: 0 never, 1 they may, 2 only when an operand is a `Bool`.
+pub fn two_answers(p: Prim) -> u8 {
+    match p {
+        Prim::sdiv_int | Prim::srem_int | Prim::checked_sdiv_int | Prim::checked_srem_int | Prim::fptosi | Prim::fptoui
+        | Prim::muladd_float | Prim::fma_float | Prim::ceil_llvm | Prim::floor_llvm | Prim::trunc_llvm | Prim::rint_llvm
+        | Prim::min_float | Prim::max_float | Prim::neg_float | Prim::abs_float | Prim::copysign_float
+        | Prim::neg_float_fast | Prim::add_float_fast | Prim::sub_float_fast | Prim::mul_float_fast | Prim::div_float_fast
+        | Prim::min_float_fast | Prim::max_float_fast | Prim::eq_float_fast | Prim::ne_float_fast | Prim::lt_float_fast
+        | Prim::le_float_fast | Prim::sqrt_llvm_fast => 1,
+        Prim::ctlz_int | Prim::cttz_int | Prim::ashr_int | Prim::slt_int | Prim::sle_int | Prim::checked_sadd_int | Prim::checked_uadd_int
+        | Prim::checked_ssub_int | Prim::checked_usub_int | Prim::checked_smul_int | Prim::checked_umul_int | Prim::checked_udiv_int
+        | Prim::checked_urem_int | Prim::sitofp | Prim::uitofp | Prim::sext_int | Prim::zext_int | Prim::trunc_int | Prim::shl_int
+        | Prim::lshr_int | Prim::neg_int | Prim::add_int | Prim::sub_int | Prim::mul_int | Prim::udiv_int | Prim::urem_int
+        | Prim::bswap_int | Prim::ctpop_int | Prim::flipsign_int => 2,
+        _ => 0,
+    }
 }
 
 /// What an integer operation on bits gives.
@@ -102,14 +123,20 @@ macro_rules! int_ops {
                 }
             }
 
-            pub fn binary(id: Prim, x: $u, y: $u, n: u32) -> Out<$u> {
+            pub fn binary(id: Prim, x: $u, y: $u, n: u32, c: bool) -> Out<$u> {
                 let m = mask(n);
                 let (sx, sy) = (sext(x, n), sext(y, n));
                 let min: $u = (1 as $u) << (n - 1);
                 // typemin ÷ -1
                 let over = x == min && y == m;
-                // the widths at which x86's `idiv` itself sees the overflow
-                let traps = n == 8 || n == 16 || n == 32 || n == 64;
+                // Where typemin ÷ -1 traps. Compiled code divides at these widths, and x86's `idiv` sees the overflow. C divides
+                // 8 and 16 bits as `int`s, which holds the quotient; it takes `APInt` for every other width, whose quotient
+                // throws and whose remainder is 0.
+                let traps = if c {
+                    n == 32 || n == 64 || id == Prim::sdiv_int && n != 8 && n != 16
+                } else {
+                    n == 8 || n == 16 || n == 32 || n == 64
+                };
                 let top = sext(min.wrapping_sub(1), n);
                 let low = sext(min, n);
                 match id {
@@ -355,7 +382,7 @@ fn unary_limbs(id: Prim, x: &[u64], n: u32) -> Vec<u64> {
     clip(out, n)
 }
 
-fn binary_limbs(id: Prim, x: &[u64], y: &[u64], n: u32) -> Out<Vec<u64>> {
+fn binary_limbs(id: Prim, x: &[u64], y: &[u64], n: u32, c: bool) -> Out<Vec<u64>> {
     let (nx, ny) = (bit(x, n - 1), bit(y, n - 1));
     let eq = !ult_limbs(x, y) && !ult_limbs(y, x);
     let slt = if nx != ny { nx } else { ult_limbs(x, y) };
@@ -390,13 +417,15 @@ fn binary_limbs(id: Prim, x: &[u64], y: &[u64], n: u32) -> Out<Vec<u64>> {
         // the expansion that LLVM makes for these widths gives no trap and no defined value for a zero divisor
         Prim::sdiv_int | Prim::srem_int => {
             if is_zero(y) {
-                Out::Poison
+                if c { Out::Div } else { Out::Poison }
+            } else if c && over && id == Prim::sdiv_int {
+                Out::Div
             } else {
                 Out::V(signed_quotient(id == Prim::srem_int))
             }
         }
-        Prim::udiv_int => if is_zero(y) { Out::Poison } else { Out::V(divrem_limbs(x, y, n).0) },
-        Prim::urem_int => if is_zero(y) { Out::Poison } else { Out::V(divrem_limbs(x, y, n).1) },
+        Prim::udiv_int => if is_zero(y) { if c { Out::Div } else { Out::Poison } } else { Out::V(divrem_limbs(x, y, n).0) },
+        Prim::urem_int => if is_zero(y) { if c { Out::Div } else { Out::Poison } } else { Out::V(divrem_limbs(x, y, n).1) },
         Prim::checked_udiv_int => if is_zero(y) { Out::Div } else { Out::V(divrem_limbs(x, y, n).0) },
         Prim::checked_urem_int => if is_zero(y) { Out::Div } else { Out::V(divrem_limbs(x, y, n).1) },
         Prim::checked_sdiv_int => if is_zero(y) || over { Out::Div } else { Out::V(signed_quotient(false)) },
@@ -595,6 +624,17 @@ fn canon(f: Fmt, w: u64) -> u64 {
     if f == Fmt::BF16 && is_nan(f, w) { quiet(f, inf_bits(f)) } else { w }
 }
 
+/// The C `min_float` and `max_float`: `x - y` is the answer for a NaN, and its sign orders the operands.
+fn min_max_c(max: bool, f: Fmt, x: u64, y: u64) -> u64 {
+    if is_nan(f, x) {
+        return canon(f, quiet(f, x));
+    }
+    if is_nan(f, y) {
+        return canon(f, quiet(f, y));
+    }
+    min_max(max, f, x, y)
+}
+
 /// `llvm.minimum` and `llvm.maximum`: -0.0 is below 0.0, and a NaN operand is the result, the first one first.
 /// x86's lowering leaves a first NaN as it is; a second one gets the first operand's sign ored in by the minimum and
 /// anded in by the maximum. A `Float16` is quieted on its way.
@@ -650,9 +690,129 @@ fn fma(f: Fmt, x: u64, y: u64, z: u64) -> u64 {
     convert(Fmt::F64, f, to_word(r))
 }
 
-fn round_to(id: Prim, f: Fmt, x: u64) -> u64 {
+/// C's `muladd_float` rounds the product and then the sum at every width, as compiled code does at 16 bits.
+fn mul_then_add(f: Fmt, x: u64, y: u64, z: u64) -> u64 {
+    arith(Prim::add_float, f, canon(f, arith(Prim::mul_float, f, x, y)), z)
+}
+
+/// C's `fma_float`. For `Float64` it calls openlibm's `fma`. For the narrower formats it is `fma_narrow` in `double`,
+/// which gcc inlines with its operands in another order at each width. That shows in a NaN alone, the first of the sum
+/// `c + b * a` for `Float32` and of `b * a + c` for `Float16`.
+fn fma_c(f: Fmt, x: u64, y: u64, z: u64) -> u64 {
+    if f == Fmt::F64 {
+        return openlibm_fma(x, y, z);
+    }
+    let d = Fmt::F64;
+    let (a, b, c) = (convert(f, d, x), convert(f, d, y), convert(f, d, z));
+    let ab = arith(Prim::mul_float, d, b, a);
+    let sum = if f == Fmt::F32 { arith(Prim::add_float, d, c, ab) } else { arith(Prim::add_float, d, ab, c) };
+    if is_nan(d, sum) {
+        return convert(d, f, sum);
+    }
+    convert(d, f, to_word(odd_fma(of_word(a), of_word(b), of_word(c))))
+}
+
+/// The `Float64` as a significand in `[0.5, 1)` and a power of two (C's `frexp`), for a finite number that isn't 0.
+fn frexp(w: u64) -> (f64, i64) {
+    let (sign, m, e) = parts(Fmt::F64, w);
+    let up = m.leading_zeros() - 11;
+    (of_word(pack(Fmt::F64, sign, m << up, -53, false)), e - up as i64 + 53)
+}
+
+/// C's `ldexp` of a finite number.
+fn ldexp(x: f64, k: i64) -> f64 {
+    let (sign, m, e) = parts(Fmt::F64, to_word(x));
+    of_word(pack(Fmt::F64, sign, m, e + k, false))
+}
+
+/// A sum and its error (openlibm's `dd_add`).
+fn dd_add(a: f64, b: f64) -> (f64, f64) {
+    let hi = fadd(a, b);
+    let s = fsub(hi, a);
+    (hi, fadd(fsub(a, fsub(hi, s)), fsub(b, s)))
+}
+
+/// A product and its error, by Dekker's splitting (openlibm's `dd_mul`).
+fn dd_mul(a: f64, b: f64) -> (f64, f64) {
+    let split = of_word(0x41a0_0000_0200_0000);
+    let halves = |v: f64| {
+        let p = fmul(v, split);
+        let high = fadd(fsub(v, p), p);
+        (high, fsub(v, high))
+    };
+    let (ha, la) = halves(a);
+    let (hb, lb) = halves(b);
+    let p = fmul(ha, hb);
+    let q = fadd(fmul(ha, lb), fmul(la, hb));
+    let hi = fadd(p, q);
+    (hi, fadd(fadd(fsub(p, hi), q), fmul(la, lb)))
+}
+
+/// One step toward the error, in the pattern of a `Float64`.
+fn step(hi: u64, lo: u64) -> u64 {
+    if (hi ^ lo) >> 63 == 0 { hi + 1 } else { hi - 1 }
+}
+
+/// openlibm's `fma` (s_fma.c) rounding to nearest, with its special cases in its order. It isn't always exact: a
+/// product far below `z` gives `z` even below a power of two, and a sum that cancels gives `+0.0` for a tiny negative.
+fn openlibm_fma(x: u64, y: u64, z: u64) -> u64 {
+    let f = Fmt::F64;
+    let zero = |w: u64| w & (sign_bit(f) - 1) == 0;
+    let finite = |w: u64| w & inf_bits(f) != inf_bits(f);
+    if zero(x) || zero(y) {
+        return arith(Prim::add_float, f, arith(Prim::mul_float, f, x, y), z);
+    }
+    if zero(z) {
+        return arith(Prim::mul_float, f, x, y);
+    }
+    if !finite(x) || !finite(y) {
+        return arith(Prim::add_float, f, arith(Prim::mul_float, f, x, y), z);
+    }
+    if !finite(z) {
+        return z;
+    }
+    let (xs, ex) = frexp(x);
+    let (ys, ey) = frexp(y);
+    let (zs, ez) = frexp(z);
+    let mut spread = ex + ey - ez;
+    if spread < -53 {
+        return z;
+    }
+    let zs = if spread <= 106 { ldexp(zs, 0 - spread) } else { of_word(0x0010_0000_0000_0000 | z & sign_bit(f)) };
+    let (hi, lo) = dd_mul(xs, ys);
+    let (r, r_lo) = dd_add(hi, zs);
+    spread = ex + ey;
+    if feq(r, 0.0) {
+        return to_word(fadd(fadd(hi, zs), ldexp(lo, spread)));
+    }
+    // the two errors, rounded to odd
+    let (adj, adj_lo) = dd_add(r_lo, lo);
+    let mut adj = to_word(adj);
+    if !feq(adj_lo, 0.0) && adj & 1 == 0 {
+        adj = step(adj, to_word(adj_lo));
+    }
+    let adj = of_word(adj);
+    let ilogb = ((to_word(r) & inf_bits(f)) >> 52) as i64 - 1023;
+    if spread + ilogb > -1023 {
+        return to_word(ldexp(fadd(r, adj), spread));
+    }
+    // a subnormal result: round once, at the bit where `ldexp` will cut
+    let (sum, sum_lo) = dd_add(r, adj);
+    let mut sum = to_word(sum);
+    if !feq(sum_lo, 0.0) {
+        let lost = 1 - ((sum >> 52 & 0x7ff) as i64) - spread;
+        if (lost != 1) != (sum & 1 == 1) {
+            sum = step(sum, to_word(sum_lo));
+        }
+    }
+    to_word(ldexp(of_word(sum), spread))
+}
+
+fn round_to(id: Prim, f: Fmt, x: u64, c: bool) -> u64 {
     if is_nan(f, x) {
-        return quiet(f, x);
+        // gcc's inline `ceil`, `floor`, `trunc` and `rint` give a NaN back as it is; a 16-bit one is quieted on its way
+        let kept = c && id != Prim::sqrt_llvm && id != Prim::sqrt_llvm_fast && (f == Fmt::F32 || f == Fmt::F64);
+        return if kept { x } else { quiet(f, x) };
     }
     let a = as_f64(f, x);
     let r = match id {
@@ -774,6 +934,25 @@ fn float_to_int(signed: bool, f: Fmt, bits: u64, n: u32) -> R<Vec<u64>> {
     Ok(if signed && x & sign_bit(g) != 0 { neg_limbs(&mag, n) } else { mag })
 }
 
+/// `APInt_fptosi` and `APInt_fptoui`: the integer part's low `n` bits, and 0 for a NaN or an infinity. An unsigned
+/// result keeps the magnitude of a negative number.
+fn float_to_int_c(signed: bool, f: Fmt, bits: u64, n: u32) -> Vec<u64> {
+    let x = convert(f, Fmt::F64, bits);
+    if x & inf_bits(Fmt::F64) == inf_bits(Fmt::F64) {
+        return zeros(words_of(n));
+    }
+    let (sign, m, e) = parts(Fmt::F64, x);
+    let mut one = zeros(1);
+    one[0] = m;
+    let mag = if e >= 0 {
+        shl_limbs(&one, e as u32, n)
+    } else {
+        one[0] = if e <= -64 { 0 } else { m >> ((0 - e) as u32) };
+        clip(one, n)
+    };
+    if signed && sign { neg_limbs(&mag, n) } else { mag }
+}
+
 /// `sitofp` and `uitofp` of a magnitude: its top 64 bits and whether anything is below them.
 fn int_to_float(f: Fmt, sign: bool, mag: &[u64]) -> u64 {
     let len = bit_len(mag);
@@ -806,7 +985,7 @@ const NOT_FLOATS: &str = "runtime floating point intrinsics require both argumen
 
 impl K {
     #[inline]
-    fn primitive(&self, t: u64) -> Option<Prime> {
+    fn primitive(&self, t: u64, c: bool) -> Option<Prime> {
         if self.type_flags(t) & IS_PRIMITIVE == 0 {
             return None;
         }
@@ -816,7 +995,7 @@ impl K {
         };
         // `jl_datatype_nbits`: the layout's flags count the bits of its size that aren't the value's
         let bits = 8 * l.size as u32 - (l.flags >> 8 & 0x7f) as u32;
-        let n = if t == self.known.bool_ { 1 } else { bits };
+        let n = if !c && t == self.known.bool_ { 1 } else { bits };
         Some(Prime { size: l.size, bits, n })
     }
 
@@ -849,6 +1028,12 @@ impl K {
         }
     }
 
+    /// A value of a type that is held as its bits: a `Bool` keeps the lowest.
+    #[inline]
+    fn held_value(&self, t: u64, w: u64) -> Val {
+        Val { t, w: if t == self.known.bool_ { w & 1 } else { w } }
+    }
+
     /// A value's bits as limbs.
     fn limbs(&self, v: Val, p: Prime) -> Vec<u64> {
         let mut out = zeros(((p.size + 7) / 8) as usize);
@@ -873,7 +1058,7 @@ impl K {
     /// A value of the primitive type `t` from limbs, which hold no bit at or above its width.
     fn of_limbs(&mut self, t: u64, p: Prime, l: &[u64]) -> Val {
         if p.size <= 8 {
-            return Val { t, w: l[0] };
+            return self.held_value(t, l[0]);
         }
         let a = self.mem.alloc(t, p.size);
         let mut i = 0;
@@ -926,10 +1111,15 @@ impl K {
                 }
             }
         }
-        self.any_intrinsic(id, args)
+        self.any_intrinsic(id, args, false)
     }
 
-    fn any_intrinsic(&mut self, id: Prim, args: &[Val]) -> R<Val> {
+    /// As the C functions answer: a call that rc1 interprets, or one through an intrinsic's value.
+    pub fn intrinsic_runtime(&mut self, p: Prim, a: &[Val]) -> R<Val> {
+        self.any_intrinsic(p, a, true)
+    }
+
+    fn any_intrinsic(&mut self, id: Prim, args: &[Val], c: bool) -> R<Val> {
         match id {
             Prim::pointerref | Prim::pointerset | Prim::atomic_fence | Prim::atomic_pointerref | Prim::atomic_pointerset
             | Prim::atomic_pointerswap | Prim::atomic_pointermodify | Prim::atomic_pointerreplace | Prim::cglobal
@@ -938,47 +1128,47 @@ impl K {
         }
         self.check_count("intrinsic_call", args.len(), prim_nargs(id), prim_nargs(id))?;
         match id {
-            Prim::neg_int | Prim::not_int | Prim::ctpop_int | Prim::ctlz_int | Prim::cttz_int => self.int_unary(id, args[0]),
-            Prim::bswap_int => self.byte_swap(args[0]),
-            Prim::shl_int | Prim::lshr_int | Prim::ashr_int => self.int_shift(id, args[0], args[1]),
+            Prim::neg_int | Prim::not_int | Prim::ctpop_int | Prim::ctlz_int | Prim::cttz_int => self.int_unary(id, args[0], c),
+            Prim::bswap_int => self.byte_swap(args[0], c),
+            Prim::shl_int | Prim::lshr_int | Prim::ashr_int => self.int_shift(id, args[0], args[1], c),
             Prim::add_int | Prim::sub_int | Prim::mul_int | Prim::sdiv_int | Prim::udiv_int | Prim::srem_int | Prim::urem_int
             | Prim::and_int | Prim::or_int | Prim::xor_int | Prim::flipsign_int | Prim::eq_int | Prim::ne_int | Prim::slt_int
             | Prim::ult_int | Prim::sle_int | Prim::ule_int | Prim::checked_sadd_int | Prim::checked_uadd_int
             | Prim::checked_ssub_int | Prim::checked_usub_int | Prim::checked_smul_int | Prim::checked_umul_int
             | Prim::checked_sdiv_int | Prim::checked_udiv_int | Prim::checked_srem_int | Prim::checked_urem_int => {
-                self.int_binary(id, args[0], args[1])
+                self.int_binary(id, args[0], args[1], c)
             }
-            Prim::bitcast => self.bit_cast(args[0], args[1]),
+            Prim::bitcast => self.bit_cast(args[0], args[1], c),
             Prim::sext_int | Prim::zext_int | Prim::trunc_int | Prim::fptoui | Prim::fptosi | Prim::uitofp | Prim::sitofp
-            | Prim::fptrunc | Prim::fpext => self.cast(id, args[0], args[1]),
-            Prim::add_float | Prim::add_float_fast => self.float_two(Prim::add_float, "add_float", args[0], args[1]),
-            Prim::sub_float | Prim::sub_float_fast => self.float_two(Prim::sub_float, "sub_float", args[0], args[1]),
-            Prim::mul_float | Prim::mul_float_fast => self.float_two(Prim::mul_float, "mul_float", args[0], args[1]),
-            Prim::div_float | Prim::div_float_fast => self.float_two(Prim::div_float, "div_float", args[0], args[1]),
-            Prim::min_float => self.float_two(id, "min_float", args[0], args[1]),
-            Prim::max_float => self.float_two(id, "max_float", args[0], args[1]),
-            Prim::min_float_fast => self.float_fast(id, "min_float", args[0], args[1]),
-            Prim::max_float_fast => self.float_fast(id, "max_float", args[0], args[1]),
-            Prim::copysign_float => self.float_two(Prim::copysign_float, "copysign_float", args[0], args[1]),
-            Prim::eq_float => self.float_two(id, "eq_float", args[0], args[1]),
-            Prim::ne_float => self.float_two(id, "ne_float", args[0], args[1]),
-            Prim::lt_float => self.float_two(id, "lt_float", args[0], args[1]),
-            Prim::le_float => self.float_two(id, "le_float", args[0], args[1]),
-            Prim::eq_float_fast => self.float_fast(Prim::eq_float, "eq_float", args[0], args[1]),
-            Prim::ne_float_fast => self.float_fast(Prim::ne_float, "ne_float", args[0], args[1]),
-            Prim::lt_float_fast => self.float_fast(Prim::lt_float, "lt_float", args[0], args[1]),
-            Prim::le_float_fast => self.float_fast(Prim::le_float, "le_float", args[0], args[1]),
-            Prim::fpiseq => self.float_two(Prim::fpiseq, "fpiseq", args[0], args[1]),
-            Prim::fma_float => self.float_three(id, "fma_float", args),
-            Prim::muladd_float => self.float_three(id, "muladd_float", args),
-            Prim::neg_float | Prim::neg_float_fast => self.float_one(Prim::neg_float, "neg_float_withtype", args[0]),
-            Prim::abs_float => self.float_one(id, "abs_float_withtype", args[0]),
-            Prim::ceil_llvm => self.float_one(id, "ceil_llvm_withtype", args[0]),
-            Prim::floor_llvm => self.float_one(id, "floor_llvm_withtype", args[0]),
-            Prim::trunc_llvm => self.float_one(id, "trunc_llvm_withtype", args[0]),
-            Prim::rint_llvm => self.float_one(id, "rint_llvm_withtype", args[0]),
-            Prim::sqrt_llvm => self.float_one(id, "sqrt_llvm_withtype", args[0]),
-            Prim::sqrt_llvm_fast => self.float_one(id, "sqrt_llvm_fast_withtype", args[0]),
+            | Prim::fptrunc | Prim::fpext => self.cast(id, args[0], args[1], c),
+            Prim::add_float | Prim::add_float_fast => self.float_two(Prim::add_float, "add_float", args[0], args[1], c),
+            Prim::sub_float | Prim::sub_float_fast => self.float_two(Prim::sub_float, "sub_float", args[0], args[1], c),
+            Prim::mul_float | Prim::mul_float_fast => self.float_two(Prim::mul_float, "mul_float", args[0], args[1], c),
+            Prim::div_float | Prim::div_float_fast => self.float_two(Prim::div_float, "div_float", args[0], args[1], c),
+            Prim::min_float => self.float_two(id, "min_float", args[0], args[1], c),
+            Prim::max_float => self.float_two(id, "max_float", args[0], args[1], c),
+            Prim::min_float_fast => self.float_fast(id, "min_float", args[0], args[1], c),
+            Prim::max_float_fast => self.float_fast(id, "max_float", args[0], args[1], c),
+            Prim::copysign_float => self.float_two(Prim::copysign_float, "copysign_float", args[0], args[1], c),
+            Prim::eq_float => self.float_two(id, "eq_float", args[0], args[1], c),
+            Prim::ne_float => self.float_two(id, "ne_float", args[0], args[1], c),
+            Prim::lt_float => self.float_two(id, "lt_float", args[0], args[1], c),
+            Prim::le_float => self.float_two(id, "le_float", args[0], args[1], c),
+            Prim::eq_float_fast => self.float_fast(Prim::eq_float, "eq_float", args[0], args[1], c),
+            Prim::ne_float_fast => self.float_fast(Prim::ne_float, "ne_float", args[0], args[1], c),
+            Prim::lt_float_fast => self.float_fast(Prim::lt_float, "lt_float", args[0], args[1], c),
+            Prim::le_float_fast => self.float_fast(Prim::le_float, "le_float", args[0], args[1], c),
+            Prim::fpiseq => self.float_two(Prim::fpiseq, "fpiseq", args[0], args[1], c),
+            Prim::fma_float => self.float_three(id, "fma_float", args, c),
+            Prim::muladd_float => self.float_three(id, "muladd_float", args, c),
+            Prim::neg_float | Prim::neg_float_fast => self.float_one(Prim::neg_float, "neg_float_withtype", args[0], c),
+            Prim::abs_float => self.float_one(id, "abs_float_withtype", args[0], c),
+            Prim::ceil_llvm => self.float_one(id, "ceil_llvm_withtype", args[0], c),
+            Prim::floor_llvm => self.float_one(id, "floor_llvm_withtype", args[0], c),
+            Prim::trunc_llvm => self.float_one(id, "trunc_llvm_withtype", args[0], c),
+            Prim::rint_llvm => self.float_one(id, "rint_llvm_withtype", args[0], c),
+            Prim::sqrt_llvm => self.float_one(id, "sqrt_llvm_withtype", args[0], c),
+            Prim::sqrt_llvm_fast => self.float_one(id, "sqrt_llvm_fast_withtype", args[0], c),
             Prim::add_ptr | Prim::sub_ptr => self.pointer_arith(id, args[0], args[1]),
             Prim::have_fma => {
                 if args[0].t != self.known.datatype {
@@ -991,13 +1181,13 @@ impl K {
         }
     }
 
-    fn int_unary(&mut self, id: Prim, v: Val) -> R<Val> {
-        let p = match self.primitive(v.t) {
+    fn int_unary(&mut self, id: Prim, v: Val, c: bool) -> R<Val> {
+        let p = match self.primitive(v.t, c) {
             Some(p) => p,
             None => return Err(self.error_exception(format!("{}: value is not a primitive type", prim_name(id)))),
         };
         if p.n <= 64 {
-            return Ok(Val { t: v.t, w: small::unary(id, v.w, p.n) });
+            return Ok(self.held_value(v.t, small::unary(id, v.w, p.n)));
         }
         if p.n <= 128 {
             let r = mid::unary(id, self.wide(v, p), p.n);
@@ -1007,8 +1197,8 @@ impl K {
         Ok(self.of_limbs(v.t, p, &r))
     }
 
-    fn byte_swap(&mut self, v: Val) -> R<Val> {
-        let p = match self.primitive(v.t) {
+    fn byte_swap(&mut self, v: Val, c: bool) -> R<Val> {
+        let p = match self.primitive(v.t, c) {
             Some(p) => p,
             None => return Err(self.error_exception(format!("bswap_int: value is not a primitive type"))),
         };
@@ -1029,12 +1219,12 @@ impl K {
         Ok(self.of_limbs(v.t, p, &out))
     }
 
-    fn int_shift(&mut self, id: Prim, a: Val, b: Val) -> R<Val> {
-        let p = match self.primitive(a.t) {
+    fn int_shift(&mut self, id: Prim, a: Val, b: Val, c: bool) -> R<Val> {
+        let p = match self.primitive(a.t, c) {
             Some(p) => p,
             None => return Err(self.error_exception(format!("{}: a is not a primitive type", prim_name(id)))),
         };
-        let q = match self.primitive(b.t) {
+        let q = match self.primitive(b.t, c) {
             Some(q) => q,
             None => return Err(self.error_exception(format!("{}: b is not a primitive type", prim_name(id)))),
         };
@@ -1046,7 +1236,7 @@ impl K {
             if bit_len(&l) <= 32 && l[0] < p.n as u64 { Some(l[0] as u32) } else { None }
         };
         if p.n <= 64 {
-            return Ok(Val { t: a.t, w: small::shift(id, a.w, k, p.n) });
+            return Ok(self.held_value(a.t, small::shift(id, a.w, k, p.n)));
         }
         if p.n <= 128 {
             let r = mid::shift(id, self.wide(a, p), k, p.n);
@@ -1065,25 +1255,32 @@ impl K {
         Ok(self.of_limbs(a.t, p, &r))
     }
 
-    fn int_binary(&mut self, id: Prim, a: Val, b: Val) -> R<Val> {
+    fn int_binary(&mut self, id: Prim, a: Val, b: Val, c: bool) -> R<Val> {
         if a.t != b.t {
             return Err(self.error_exception(format!("{}: types of a and b must match", prim_name(id))));
         }
-        let p = match self.primitive(a.t) {
+        let p = match self.primitive(a.t, c) {
             Some(p) => p,
             None => return Err(self.error_exception(format!("{}: a is not a primitive type", prim_name(id)))),
         };
         if p.n <= 64 {
-            return match small::binary(id, a.w, b.w, p.n) {
-                Out::V(r) => Ok(Val { t: a.t, w: r }),
+            return match small::binary(id, a.w, b.w, p.n, c) {
+                Out::V(r) => Ok(self.held_value(a.t, r)),
                 Out::B(r) => Ok(self.bool_(r)),
-                Out::C(r, over) => self.checked_pair(Val { t: a.t, w: r }, over),
+                Out::C(r, over) => {
+                    // C stores the whole byte in the pair, `0x02` or `0xff` too: not `===` to any pair of `Bool`s
+                    if c && a.t == self.known.bool_ && r > 1 {
+                        gave_up!("{} on Bool: rc1's C makes a Bool whose byte is neither 0 nor 1", prim_name(id))
+                    }
+                    let v = self.held_value(a.t, r);
+                    self.checked_pair(v, over)
+                }
                 Out::Div => Err(self.divide_error()),
                 Out::Poison => gave_up!("{}: a zero divisor, which rc1 leaves undefined", prim_name(id)),
             };
         }
         if p.n <= 128 {
-            return match mid::binary(id, self.wide(a, p), self.wide(b, p), p.n) {
+            return match mid::binary(id, self.wide(a, p), self.wide(b, p), p.n, c) {
                 Out::V(r) => Ok(self.of_wide(a.t, p, r)),
                 Out::B(r) => Ok(self.bool_(r)),
                 Out::C(r, over) => {
@@ -1095,7 +1292,7 @@ impl K {
             };
         }
         let (x, y) = (self.limbs(a, p), self.limbs(b, p));
-        match binary_limbs(id, &x, &y, p.n) {
+        match binary_limbs(id, &x, &y, p.n, c) {
             Out::V(r) => Ok(self.of_limbs(a.t, p, &r)),
             Out::B(r) => Ok(self.bool_(r)),
             Out::C(r, over) => {
@@ -1108,16 +1305,16 @@ impl K {
     }
 
     /// `jl_bitcast`.
-    fn bit_cast(&mut self, ty: Val, v: Val) -> R<Val> {
+    fn bit_cast(&mut self, ty: Val, v: Val, c: bool) -> R<Val> {
         if ty.t != self.known.datatype {
             return Err(self.type_error("bitcast", self.known.datatype, ty));
         }
         let t = ty.w;
-        let to = match self.primitive(t) {
+        let to = match self.primitive(t, c) {
             Some(p) if self.type_flags(t) & IS_CONCRETE != 0 => p,
             _ => return Err(self.error_exception(format!("bitcast: target type not a leaf primitive type"))),
         };
-        let from = match self.primitive(v.t) {
+        let from = match self.primitive(v.t, c) {
             Some(p) => p,
             None => return Err(self.error_exception(format!("bitcast: value not a primitive type"))),
         };
@@ -1128,24 +1325,24 @@ impl K {
             return Ok(v);
         }
         if to.size <= 8 {
-            return Ok(Val { t, w: if to.n == 1 { v.w & 1 } else { v.w } });
+            return Ok(self.held_value(t, v.w));
         }
         let l = self.limbs(v, from);
         Ok(self.of_limbs(t, to, &l))
     }
 
     /// `jl_intrinsic_cvt` and what each conversion checks.
-    fn cast(&mut self, id: Prim, ty: Val, v: Val) -> R<Val> {
+    fn cast(&mut self, id: Prim, ty: Val, v: Val, c: bool) -> R<Val> {
         let name = prim_name(id);
         if ty.t != self.known.datatype {
             return Err(self.type_error(name, self.known.datatype, ty));
         }
         let t = ty.w;
-        let to = match self.primitive(t) {
+        let to = match self.primitive(t, c) {
             Some(p) if self.type_flags(t) & IS_CONCRETE != 0 => p,
             _ => return Err(self.error_exception(format!("{}: target type not a leaf primitive type", name))),
         };
-        let from = match self.primitive(v.t) {
+        let from = match self.primitive(v.t, c) {
             Some(p) => p,
             None => return Err(self.error_exception(format!("{}: value is not a primitive type", name))),
         };
@@ -1155,7 +1352,7 @@ impl K {
                     return Err(self.error_exception(format!("Trunc: output bitsize must be < input bitsize")));
                 }
                 if from.size <= 8 {
-                    return Ok(Val { t, w: v.w & small::mask(to.n) });
+                    return Ok(self.held_value(t, v.w & small::mask(to.n)));
                 }
                 let r = clip(self.limbs(v, from), to.n);
                 Ok(self.of_limbs(t, to, &r))
@@ -1189,7 +1386,8 @@ impl K {
                     Some(f) => f,
                     None => return Err(self.error_exception(format!("FPtoSI: runtime floating point intrinsics are not implemented for bit sizes other than 16, 32 and 64"))),
                 };
-                let r = float_to_int(id == Prim::fptosi, f, v.w, to.n)?;
+                let signed = id == Prim::fptosi;
+                let r = if c { float_to_int_c(signed, f, v.w, to.n) } else { float_to_int(signed, f, v.w, to.n)? };
                 Ok(self.of_limbs(t, to, &r))
             }
             _ => {
@@ -1208,7 +1406,7 @@ impl K {
         }
     }
 
-    fn float_two(&mut self, id: Prim, name: &str, a: Val, b: Val) -> R<Val> {
+    fn float_two(&mut self, id: Prim, name: &str, a: Val, b: Val, c: bool) -> R<Val> {
         if a.t != b.t {
             return Err(self.error_exception(format!("{}: types of a and b must match", name)));
         }
@@ -1223,15 +1421,20 @@ impl K {
         let ordered = !is_nan(f, x) && !is_nan(f, y);
         let w = match id {
             Prim::add_float | Prim::sub_float | Prim::mul_float | Prim::div_float => arith(id, f, x, y),
+            // C has one function for a `_fast` name and the plain one
+            Prim::min_float | Prim::min_float_fast if c => min_max_c(false, f, x, y),
+            Prim::max_float | Prim::max_float_fast if c => min_max_c(true, f, x, y),
             Prim::min_float => min_max(false, f, x, y),
             Prim::max_float => min_max(true, f, x, y),
             Prim::min_float_fast => min_max_fast(false, f, x, y),
             Prim::max_float_fast => min_max_fast(true, f, x, y),
             Prim::copysign_float => {
-                if f == Fmt::BF16 && is_nan(f, x) {
+                if !c && f == Fmt::BF16 && is_nan(f, x) {
                     gave_up!("copysign_float of a BFloat16 NaN: rc1's bits depend on the code around the call")
                 }
-                x & !sign_bit(f) | y & sign_bit(f)
+                let w = x & !sign_bit(f) | y & sign_bit(f);
+                // C goes through `float` at 16 bits, which quiets a NaN
+                if c && (f == Fmt::F16 || f == Fmt::BF16) && is_nan(f, w) { canon(f, quiet(f, w)) } else { w }
             }
             Prim::eq_float => return Ok(self.bool_(ordered && feq(as_f64(f, x), as_f64(f, y)))),
             Prim::ne_float => return Ok(self.bool_(!(ordered && feq(as_f64(f, x), as_f64(f, y))))),
@@ -1245,20 +1448,20 @@ impl K {
 
     /// A `_fast` comparison, minimum or maximum: its flags promise that no operand is a NaN, and what rc1 gives for one
     /// depends on the code around the call. The `_fast` arithmetic gives the plain result, NaN or not.
-    fn float_fast(&mut self, id: Prim, name: &str, a: Val, b: Val) -> R<Val> {
-        if a.t == b.t && self.type_flags(a.t) & IS_PRIMITIVE != 0 {
+    fn float_fast(&mut self, id: Prim, name: &str, a: Val, b: Val, c: bool) -> R<Val> {
+        if !c && a.t == b.t && self.type_flags(a.t) & IS_PRIMITIVE != 0 {
             if let Some(f) = self.float_format(a.t) {
                 if is_nan(f, a.w) || is_nan(f, b.w) {
                     gave_up!("{}_fast of a NaN, which rc1 leaves undefined", name)
                 }
             }
         }
-        self.float_two(id, name, a, b)
+        self.float_two(id, name, a, b, c)
     }
 
-    fn float_three(&mut self, id: Prim, name: &str, args: &[Val]) -> R<Val> {
-        let (a, b, c) = (args[0], args[1], args[2]);
-        if a.t != b.t || a.t != c.t {
+    fn float_three(&mut self, id: Prim, name: &str, args: &[Val], c: bool) -> R<Val> {
+        let (a, b, d) = (args[0], args[1], args[2]);
+        if a.t != b.t || a.t != d.t {
             return Err(self.error_exception(format!("{}: types of a, b, and c must match", name)));
         }
         if self.type_flags(a.t) & IS_PRIMITIVE == 0 {
@@ -1268,16 +1471,18 @@ impl K {
             Some(f) => f,
             None => return Err(self.error_exception(format!("{}: {}", name, NOT_FLOATS))),
         };
-        // `muladd` is fused for Float32 and Float64; a 16-bit format rounds the product and then the sum
-        let w = if id == Prim::muladd_float && (f == Fmt::F16 || f == Fmt::BF16) {
-            arith(Prim::add_float, f, canon(f, arith(Prim::mul_float, f, a.w, b.w)), c.w)
+        // compiled `muladd` is fused for Float32 and Float64; a 16-bit format rounds the product and then the sum
+        let w = if id == Prim::muladd_float && (c || f == Fmt::F16 || f == Fmt::BF16) {
+            mul_then_add(f, a.w, b.w, d.w)
+        } else if c {
+            fma_c(f, a.w, b.w, d.w)
         } else {
-            fma(f, a.w, b.w, c.w)
+            fma(f, a.w, b.w, d.w)
         };
         Ok(Val { t: a.t, w: canon(f, w) })
     }
 
-    fn float_one(&mut self, id: Prim, name: &str, a: Val) -> R<Val> {
+    fn float_one(&mut self, id: Prim, name: &str, a: Val, c: bool) -> R<Val> {
         if self.type_flags(a.t) & IS_PRIMITIVE == 0 {
             return Err(self.error_exception(format!("{}: value is not a primitive type", name)));
         }
@@ -1285,14 +1490,16 @@ impl K {
             Some(f) => f,
             None => return Err(self.error_exception(format!("{}: {}", name, NOT_FLOATS))),
         };
-        if f == Fmt::BF16 && is_nan(f, a.w) && (id == Prim::neg_float || id == Prim::abs_float) {
+        if !c && f == Fmt::BF16 && is_nan(f, a.w) && (id == Prim::neg_float || id == Prim::abs_float) {
             gave_up!("{} of a BFloat16 NaN: rc1's bits depend on the code around the call", prim_name(id))
         }
         let w = match id {
             Prim::neg_float => a.w ^ sign_bit(f),
             Prim::abs_float => a.w & !sign_bit(f),
-            _ => canon(f, round_to(id, f, a.w)),
+            _ => canon(f, round_to(id, f, a.w, c)),
         };
+        // C goes through `float` at 16 bits, which quiets a NaN and leaves `BFloat16` its one NaN
+        let w = if c && (f == Fmt::F16 || f == Fmt::BF16) && is_nan(f, w) { canon(f, quiet(f, w)) } else { w };
         Ok(Val { t: a.t, w })
     }
 

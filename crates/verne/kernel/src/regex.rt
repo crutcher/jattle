@@ -1,0 +1,922 @@
+//! Regular expressions, by PCRE2's rules for the syntax that is here; any other pattern is refused by name. A pattern becomes a
+//! small program for a machine that goes back to its last choice when it is stuck, as PCRE's own matcher does.
+
+use crate::kernel::K;
+use crate::unicode::code_point;
+
+pub const CASELESS: u32 = 0x8;
+pub const DOLLAR_ENDONLY: u32 = 0x10;
+pub const DOTALL: u32 = 0x20;
+pub const EXTENDED: u32 = 0x80;
+pub const MULTILINE: u32 = 0x400;
+pub const UCP: u32 = 0x20000;
+pub const UTF: u32 = 0x80000;
+pub const ANCHORED: u32 = 0x8000_0000;
+pub const ENDANCHORED: u32 = 0x2000_0000;
+pub const NOTBOL: u32 = 0x1;
+pub const NOTEOL: u32 = 0x2;
+pub const NOTEMPTY: u32 = 0x4;
+pub const NOTEMPTY_ATSTART: u32 = 0x8;
+
+const NONE: usize = usize::MAX;
+
+#[derive(Clone, Copy, PartialEq, Drop)]
+enum Set {
+    Range(u32, u32),
+    Digit(bool),
+    Word(bool),
+    Space(bool),
+    /// A general category by its utf8proc number, or one of its groups by a letter, and whether it is the rest that is meant.
+    Category(u8, bool),
+    Group(u8, bool),
+    Posix(u8, bool),
+}
+
+#[derive(Clone, Copy, PartialEq, Drop)]
+enum At {
+    LineStart,
+    TextStart,
+    LineEnd,
+    LastLineEnd,
+    TextEnd,
+    Edge,
+    NoEdge,
+}
+
+#[derive(Clone, Copy, Drop)]
+enum Op {
+    /// A character, and whether its case is ignored, as for the next ones.
+    Char(u32, bool),
+    Any,
+    AnyAtAll,
+    /// A class: its sets, from and to, and whether it is their complement.
+    Class(usize, usize, bool, bool),
+    /// Two ways, the first one first.
+    Split(usize, usize),
+    Jump(usize),
+    Save(usize),
+    At(At),
+    Back(usize, bool),
+    /// A loop's position, and the way out if the last round matched nothing.
+    Mark(usize),
+    Moved(usize, usize),
+    /// A pattern ahead: where it ends, whether it must not match, and whether it takes what it matches (an atomic group).
+    Look(usize, bool, bool),
+    Done,
+}
+
+#[derive(Drop)]
+pub struct Regex {
+    ops: Vec<Op>,
+    sets: Vec<Set>,
+    pub options: u32,
+    pub groups: usize,
+    slots: usize,
+    pub names: Vec<(usize, Vec<u8>)>,
+}
+
+struct Parser<'a> {
+    s: &'a [u8],
+    i: usize,
+    r: Regex,
+    lacks: String,
+}
+
+fn hex(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a') as u32 + 10),
+        b'A'..=b'F' => Some((b - b'A') as u32 + 10),
+        _ => None,
+    }
+}
+
+impl Parser<'_> {
+    fn fail(&mut self, what: &str) -> bool {
+        if self.lacks.len() == 0 {
+            self.lacks = format!("the regular expression {} ({} at byte {})", String::from_utf8_lossy(self.s), what, self.i);
+        }
+        false
+    }
+
+    fn peek(&self) -> u8 {
+        if self.i < self.s.len() { self.s[self.i] } else { 0 }
+    }
+
+    fn more(&self) -> bool {
+        self.i < self.s.len()
+    }
+
+    fn eat(&mut self, text: &str) -> bool {
+        let t = text.as_bytes();
+        if self.i + t.len() <= self.s.len() && self.s[self.i..self.i + t.len()] == *t {
+            self.i += t.len();
+            return true;
+        }
+        false
+    }
+
+    fn point(&mut self) -> u32 {
+        if self.r.options & UTF == 0 {
+            self.i += 1;
+            return self.s[self.i - 1] as u32;
+        }
+        match code_point(self.s, self.i) {
+            Some((c, n)) => {
+                self.i += n;
+                c
+            }
+            None => {
+                self.fail("bytes that aren't UTF-8");
+                self.i += 1;
+                0
+            }
+        }
+    }
+
+    fn put(&mut self, op: Op) -> usize {
+        self.r.ops.push(op);
+        self.r.ops.len() - 1
+    }
+
+    /// Alternatives up to `)` or the end.
+    fn alternatives(&mut self) -> bool {
+        let options = self.r.options;
+        let mut ends = Vec::new();
+        loop {
+            let at = self.r.ops.len();
+            if !self.sequence() {
+                return false;
+            }
+            if self.more() && self.peek() == b'|' {
+                self.i += 1;
+                self.r.ops.insert(at, Op::Split(at + 1, 0));
+                self.shift(at + 1, at, 1);
+                let end = self.put(Op::Jump(0));
+                ends.push(end);
+                let next = self.r.ops.len();
+                self.r.ops[at] = Op::Split(at + 1, next);
+                continue;
+            }
+            break;
+        }
+        let end = self.r.ops.len();
+        for e in ends {
+            self.r.ops[e] = Op::Jump(end);
+        }
+        self.r.options = options;
+        true
+    }
+
+    /// After an insertion: moves the targets at or past `from` in the ops from there on.
+    fn shift(&mut self, start: usize, from: usize, by: usize) {
+        let mv = |t: usize| if t >= from { t + by } else { t };
+        let mut i = start;
+        while i < self.r.ops.len() {
+            self.r.ops[i] = match self.r.ops[i] {
+                Op::Split(a, b) => Op::Split(mv(a), mv(b)),
+                Op::Jump(a) => Op::Jump(mv(a)),
+                Op::Moved(n, a) => Op::Moved(n, mv(a)),
+                Op::Look(a, neg, takes) => Op::Look(mv(a), neg, takes),
+                o => o,
+            };
+            i += 1;
+        }
+    }
+
+    fn sequence(&mut self) -> bool {
+        while self.more() {
+            let c = self.peek();
+            if c == b'|' || c == b')' {
+                return true;
+            }
+            if self.r.options & EXTENDED != 0 {
+                if matches!(c, b' ' | 9..=13) {
+                    self.i += 1;
+                    continue;
+                }
+                if c == b'#' {
+                    while self.more() && self.peek() != b'\n' {
+                        self.i += 1;
+                    }
+                    continue;
+                }
+            }
+            let at = self.r.ops.len();
+            if !self.atom() || !self.repeats(at) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn repeats(&mut self, at: usize) -> bool {
+        while self.more() {
+            let c = self.peek();
+            let (min, max) = match c {
+                b'*' => (0, NONE),
+                b'+' => (1, NONE),
+                b'?' => (0, 1),
+                b'{' => match self.counts() {
+                    Some(x) => x,
+                    None => return true,
+                },
+                _ => return true,
+            };
+            if c != b'{' {
+                self.i += 1;
+            }
+            let lazy = self.eat("?");
+            let takes = !lazy && self.eat("+");
+            if self.r.ops.len() == at {
+                return true;
+            }
+            if takes {
+                self.r.ops.insert(at, Op::Look(0, false, true));
+                self.shift(at + 1, at, 1);
+                self.repeat(at + 1, min, max, false);
+                let end = self.put(Op::Done);
+                self.r.ops[at] = Op::Look(end + 1, false, true);
+            } else {
+                self.repeat(at, min, max, lazy);
+            }
+            if self.r.ops.len() > 100_000 {
+                return self.fail("too many copies of a repeated part");
+            }
+        }
+        true
+    }
+
+    /// `{n}`, `{n,}` or `{n,m}`; nothing if it isn't one of these, when the brace is itself.
+    fn counts(&mut self) -> Option<(usize, usize)> {
+        let start = self.i;
+        self.i += 1;
+        let min = self.number();
+        let mut max = min;
+        if self.eat(",") {
+            max = if self.peek() == b'}' { Some(NONE) } else { self.number() };
+        }
+        if let (Some(a), Some(b)) = (min, max) {
+            if self.eat("}") {
+                return Some((a, b));
+            }
+        }
+        self.i = start;
+        None
+    }
+
+    fn number(&mut self) -> Option<usize> {
+        let start = self.i;
+        let mut n = 0;
+        while self.more() && self.peek() >= b'0' && self.peek() <= b'9' && n < 100_000 {
+            n = n * 10 + (self.peek() - b'0') as usize;
+            self.i += 1;
+        }
+        if self.i > start { Some(n) } else { None }
+    }
+
+    /// Makes the ops from `at` on into a loop.
+    fn repeat(&mut self, at: usize, min: usize, max: usize, lazy: bool) {
+        let body: Vec<Op> = self.r.ops[at..].to_vec();
+        self.r.ops.truncate(at);
+        let n = body.len();
+        let copy = |p: &mut Parser, body: &[Op]| {
+            let to = p.r.ops.len();
+            let mut i = 0;
+            while i < n {
+                let mv = |t: usize| t - at + to;
+                let op = match body[i] {
+                    Op::Split(a, b) => Op::Split(mv(a), mv(b)),
+                    Op::Jump(a) => Op::Jump(mv(a)),
+                    Op::Moved(m, a) => Op::Moved(m, mv(a)),
+                    Op::Look(a, neg, takes) => Op::Look(mv(a), neg, takes),
+                    o => o,
+                };
+                p.r.ops.push(op);
+                i += 1;
+            }
+        };
+        let mut i = 0;
+        while i < min && self.r.ops.len() < 200_000 {
+            copy(self, &body);
+            i += 1;
+        }
+        let way = |a: usize, b: usize| if lazy { Op::Split(b, a) } else { Op::Split(a, b) };
+        if max == NONE {
+            let slot = self.r.slots;
+            self.r.slots += 1;
+            let split = self.put(Op::Jump(0));
+            self.put(Op::Mark(slot));
+            copy(self, &body);
+            let end = self.r.ops.len() + 2;
+            self.put(Op::Moved(slot, end));
+            self.put(Op::Jump(split));
+            self.r.ops[split] = way(split + 1, end);
+            return;
+        }
+        let mut splits = Vec::new();
+        while i < max && self.r.ops.len() < 200_000 {
+            let s = self.put(Op::Jump(0));
+            splits.push(s);
+            copy(self, &body);
+            i += 1;
+        }
+        let end = self.r.ops.len();
+        for s in splits {
+            self.r.ops[s] = way(s + 1, end);
+        }
+    }
+
+    fn atom(&mut self) -> bool {
+        let c = self.point();
+        match c {
+            0x2e => {
+                let op = if self.r.options & DOTALL != 0 { Op::AnyAtAll } else { Op::Any };
+                self.put(op);
+                true
+            }
+            0x5e => {
+                let op = if self.r.options & MULTILINE != 0 { At::LineStart } else { At::TextStart };
+                self.put(Op::At(op));
+                true
+            }
+            0x24 => {
+                let o = self.r.options;
+                let op = if o & MULTILINE != 0 { At::LineEnd } else if o & DOLLAR_ENDONLY != 0 { At::TextEnd } else { At::LastLineEnd };
+                self.put(Op::At(op));
+                true
+            }
+            0x28 => self.group(),
+            0x5b => self.class(),
+            0x5c => self.escape(),
+            0x2a | 0x2b | 0x3f => self.fail("a quantifier with nothing before it"),
+            _ => {
+                let any = self.r.options & CASELESS != 0;
+                self.put(Op::Char(c, any));
+                true
+            }
+        }
+    }
+
+    fn group(&mut self) -> bool {
+        let before = self.r.options;
+        let mut capture = NONE;
+        if self.eat("?") {
+            if self.eat(":") {
+            } else if self.eat("=") || self.eat("!") || self.eat(">") {
+                let kind = self.s[self.i - 1];
+                let at = self.put(Op::Look(0, kind == b'!', kind == b'>'));
+                if !self.alternatives() {
+                    return false;
+                }
+                self.put(Op::Done);
+                let end = self.r.ops.len();
+                self.r.ops[at] = Op::Look(end, kind == b'!', kind == b'>');
+                self.r.options = before;
+                return self.eat(")") || self.fail("a group without an end");
+            } else if self.eat("P<") || (self.peek() == b'<' && self.i + 1 < self.s.len() && !matches!(self.s[self.i + 1], b'=' | b'!') && self.eat("<")) {
+                let start = self.i;
+                while self.more() && self.peek() != b'>' {
+                    self.i += 1;
+                }
+                let name = self.s[start..self.i].to_vec();
+                if !self.eat(">") {
+                    return self.fail("a name without an end");
+                }
+                self.r.groups += 1;
+                capture = self.r.groups;
+                self.r.names.push((capture, name));
+            } else {
+                // options, for the rest of the group around, or for a group of their own
+                let mut on = true;
+                loop {
+                    let c = self.peek();
+                    self.i += 1;
+                    let bit = match c {
+                        b'i' => CASELESS,
+                        b'm' => MULTILINE,
+                        b's' => DOTALL,
+                        b'x' => EXTENDED,
+                        b'-' => {
+                            on = false;
+                            continue;
+                        }
+                        b')' => return true,
+                        b':' => break,
+                        _ => return self.fail("this kind of group"),
+                    };
+                    if on { self.r.options |= bit } else { self.r.options &= !bit }
+                }
+            }
+        } else if self.peek() == b'*' {
+            return self.fail("a verb");
+        } else {
+            self.r.groups += 1;
+            capture = self.r.groups;
+        }
+        if capture != NONE {
+            self.put(Op::Save(2 * capture));
+        }
+        if !self.alternatives() {
+            return false;
+        }
+        if capture != NONE {
+            self.put(Op::Save(2 * capture + 1));
+        }
+        self.r.options = before;
+        self.eat(")") || self.fail("a group without an end")
+    }
+
+    /// What follows a backslash, in a class or out of it: a set, or a character.
+    fn escaped(&mut self, c: u32, inside: bool) -> Option<Set> {
+        let one = |c: u32| Some(Set::Range(c, c));
+        match c as u8 {
+            _ if c > 0x7f => one(c),
+            b'd' => Some(Set::Digit(true)),
+            b'D' => Some(Set::Digit(false)),
+            b'w' => Some(Set::Word(true)),
+            b'W' => Some(Set::Word(false)),
+            b's' => Some(Set::Space(true)),
+            b'S' => Some(Set::Space(false)),
+            b'n' => one(10),
+            b't' => one(9),
+            b'r' => one(13),
+            b'f' => one(12),
+            b'e' => one(27),
+            b'a' => one(7),
+            b'b' if inside => one(8),
+            b'0' if !(self.peek() >= b'0' && self.peek() <= b'7') => one(0),
+            // with PCRE2_ALT_BSUX, `\x` takes two digits and `\u` four, or is the letter
+            b'x' | b'u' => {
+                let n = if c == b'x' as u32 { 2 } else { 4 };
+                let mut v = 0;
+                let mut i = 0;
+                while i < n && self.i + i < self.s.len() {
+                    match hex(self.s[self.i + i]) {
+                        Some(d) => v = v * 16 + d,
+                        None => break,
+                    }
+                    i += 1;
+                }
+                if i == n {
+                    self.i += n;
+                    one(v)
+                } else {
+                    one(c)
+                }
+            }
+            b'p' | b'P' => {
+                let mut yes = c == b'p' as u32;
+                let mut name = Vec::new();
+                if self.eat("{") {
+                    if self.eat("^") {
+                        yes = !yes;
+                    }
+                    while self.more() && self.peek() != b'}' {
+                        name.push(self.peek());
+                        self.i += 1;
+                    }
+                    self.i += 1;
+                } else {
+                    name.push(self.peek());
+                    self.i += 1;
+                }
+                let all: [&[u8]; 30] = [b"Cn", b"Lu", b"Ll", b"Lt", b"Lm", b"Lo", b"Mn", b"Mc", b"Me", b"Nd", b"Nl", b"No", b"Pc", b"Pd", b"Ps", b"Pe",
+                    b"Pi", b"Pf", b"Po", b"Sm", b"Sc", b"Sk", b"So", b"Zs", b"Zl", b"Zp", b"Cc", b"Cf", b"Cs", b"Co"];
+                let mut i = 0;
+                while i < 30 {
+                    if name.as_slice() == all[i] {
+                        return Some(Set::Category(i as u8, yes));
+                    }
+                    i += 1;
+                }
+                if name.len() == 1 && matches!(name[0], b'L' | b'M' | b'N' | b'P' | b'S' | b'Z' | b'C') {
+                    return Some(Set::Group(name[0], yes));
+                }
+                self.fail("this property");
+                None
+            }
+            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
+                self.fail("this escape");
+                None
+            }
+            _ => one(c),
+        }
+    }
+
+    fn escape(&mut self) -> bool {
+        if !self.more() {
+            return self.fail("a backslash at the end");
+        }
+        let c = self.point();
+        let at = match c as u8 {
+            _ if c > 0x7f => None,
+            b'b' => Some(At::Edge),
+            b'B' => Some(At::NoEdge),
+            b'A' => Some(At::TextStart),
+            b'z' => Some(At::TextEnd),
+            b'Z' => Some(At::LastLineEnd),
+            b'1'..=b'9' if !(self.peek() >= b'0' && self.peek() <= b'9') => {
+                let any = self.r.options & CASELESS != 0;
+                self.put(Op::Back((c - 0x30) as usize, any));
+                return true;
+            }
+            _ => None,
+        };
+        if let Some(a) = at {
+            self.put(Op::At(a));
+            return true;
+        }
+        match self.escaped(c, false) {
+            Some(Set::Range(a, b)) if a == b => {
+                let any = self.r.options & CASELESS != 0;
+                self.put(Op::Char(a, any));
+                true
+            }
+            Some(s) => {
+                self.r.sets.push(s);
+                let n = self.r.sets.len();
+                self.put(Op::Class(n - 1, n, false, false));
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn class(&mut self) -> bool {
+        let negated = self.eat("^");
+        let from = self.r.sets.len();
+        let mut first = true;
+        loop {
+            if !self.more() {
+                return self.fail("a class without an end");
+            }
+            if self.peek() == b']' && !first {
+                self.i += 1;
+                break;
+            }
+            first = false;
+            if self.eat("[:") {
+                let yes = !self.eat("^");
+                let names = ["alpha", "digit", "alnum", "upper", "lower", "space", "blank", "punct", "xdigit", "word", "cntrl", "graph", "print", "ascii"];
+                let mut i = 0;
+                while i < names.len() && !self.eat(names[i]) {
+                    i += 1;
+                }
+                if i == names.len() || !self.eat(":]") {
+                    return self.fail("this class name");
+                }
+                self.r.sets.push(Set::Posix(i as u8, yes));
+                continue;
+            }
+            let c = self.point();
+            let low = if c == 0x5c {
+                if !self.more() {
+                    return self.fail("a class without an end");
+                }
+                let c = self.point();
+                match self.escaped(c, true) {
+                    Some(Set::Range(a, _)) => a,
+                    Some(s) => {
+                        self.r.sets.push(s);
+                        continue;
+                    }
+                    None => return false,
+                }
+            } else {
+                c
+            };
+            let mut high = low;
+            if self.peek() == b'-' && self.i + 1 < self.s.len() && self.s[self.i + 1] != b']' {
+                self.i += 1;
+                let c = self.point();
+                high = if c == 0x5c {
+                    let c = self.point();
+                    match self.escaped(c, true) {
+                        Some(Set::Range(a, _)) => a,
+                        _ => return self.fail("a range that ends in a set"),
+                    }
+                } else {
+                    c
+                };
+                if high < low {
+                    return self.fail("a range out of order");
+                }
+            }
+            self.r.sets.push(Set::Range(low, high));
+        }
+        let to = self.r.sets.len();
+        let any = self.r.options & CASELESS != 0;
+        self.put(Op::Class(from, to, negated, any));
+        true
+    }
+}
+
+/// The program for a pattern, or what it has that isn't here.
+pub fn compile(pattern: &[u8], options: u32) -> Result<Regex, String> {
+    let r = Regex { ops: Vec::new(), sets: Vec::new(), options, groups: 0, slots: 0, names: Vec::new() };
+    let mut p = Parser { s: pattern, i: 0, r, lacks: String::new() };
+    let mut ok = p.alternatives();
+    if ok && p.more() {
+        ok = p.fail("a parenthesis that closes nothing");
+    }
+    if !ok || p.lacks.len() > 0 {
+        return Err(p.lacks);
+    }
+    p.put(Op::Done);
+    p.r.options = options;
+    Ok(p.r)
+}
+
+enum Undo {
+    Way(usize, usize),
+    Slot(usize, usize),
+    Mark(usize, usize),
+}
+
+struct Machine<'a> {
+    k: &'a K,
+    r: &'a Regex,
+    s: &'a [u8],
+    how: u32,
+    caps: Vec<usize>,
+    marks: Vec<usize>,
+}
+
+impl Machine<'_> {
+    fn next(&self, i: usize) -> Option<(u32, usize)> {
+        if i >= self.s.len() {
+            None
+        } else if self.r.options & UTF == 0 {
+            Some((self.s[i] as u32, 1))
+        } else {
+            code_point(self.s, i)
+        }
+    }
+
+    fn before(&self, i: usize) -> Option<u32> {
+        let mut j = i;
+        while j > 0 && i - j < 4 {
+            j -= 1;
+            if self.r.options & UTF == 0 || self.s[j] & 0xc0 != 0x80 {
+                return self.next(j).map(|c| c.0);
+            }
+        }
+        None
+    }
+
+    fn word(&self, c: u32) -> bool {
+        if self.r.options & UCP == 0 || c < 0x80 {
+            return matches!(c, 0x30..=0x39 | 0x41..=0x5a | 0x5f | 0x61..=0x7a);
+        }
+        // letters, numbers, Mn and Pc
+        matches!(self.k.category(c), 1..=6 | 9..=12)
+    }
+
+    fn space(&self, c: u32) -> bool {
+        matches!(c, 9..=13 | 32) || (self.r.options & UCP != 0 && c > 0x7f && (matches!(self.k.category(c), 23..=25) || matches!(c, 0x85 | 0x180e)))
+    }
+
+    fn digit(&self, c: u32) -> bool {
+        matches!(c, 0x30..=0x39) || (self.r.options & UCP != 0 && c > 0x7f && self.k.category(c) == 9)
+    }
+
+    fn posix(&self, which: u8, c: u32) -> bool {
+        let wide = self.r.options & UCP != 0 && c > 0x7f;
+        let cat = if wide { self.k.category(c) } else { 0 };
+        let lower = matches!(c, 0x61..=0x7a) || cat == 2;
+        let upper = matches!(c, 0x41..=0x5a) || cat == 1;
+        let alpha = lower || upper || matches!(cat, 3..=5);
+        let digit = self.digit(c);
+        match which {
+            0 => alpha,
+            1 => digit,
+            2 => alpha || digit || matches!(cat, 10 | 11),
+            3 => upper,
+            4 => lower,
+            5 => self.space(c),
+            6 => matches!(c, 9 | 32) || cat == 23,
+            7 => matches!(c, 0x21..=0x2f | 0x3a..=0x40 | 0x5b..=0x60 | 0x7b..=0x7e) || matches!(cat, 12..=18),
+            8 => matches!(c, 0x30..=0x39 | 0x41..=0x46 | 0x61..=0x66),
+            9 => self.word(c),
+            10 => c < 32 || c == 127 || cat == 26,
+            11 => matches!(c, 0x21..=0x7e) || (wide && !matches!(cat, 0 | 23..=26 | 28)),
+            12 => matches!(c, 0x20..=0x7e) || (wide && !matches!(cat, 0 | 24..=26 | 28)),
+            _ => c < 0x80,
+        }
+    }
+
+    fn in_set(&self, s: Set, c: u32) -> bool {
+        match s {
+            Set::Range(a, b) => c >= a && c <= b,
+            Set::Digit(yes) => self.digit(c) == yes,
+            Set::Word(yes) => self.word(c) == yes,
+            Set::Space(yes) => self.space(c) == yes,
+            Set::Category(n, yes) => (self.k.category(c) == n) == yes,
+            Set::Group(g, yes) => {
+                let n = self.k.category(c);
+                let is = match g {
+                    b'L' => n >= 1 && n <= 5,
+                    b'M' => n >= 6 && n <= 8,
+                    b'N' => n >= 9 && n <= 11,
+                    b'P' => n >= 12 && n <= 18,
+                    b'S' => n >= 19 && n <= 22,
+                    b'Z' => n >= 23 && n <= 25,
+                    _ => n == 0 || n >= 26,
+                };
+                is == yes
+            }
+            Set::Posix(n, yes) => self.posix(n, c) == yes,
+        }
+    }
+
+    fn in_class(&self, from: usize, to: usize, c: u32) -> bool {
+        self.r.sets[from..to].iter().any(|s| self.in_set(*s, c))
+    }
+
+    fn same(&self, a: u32, b: u32, any: bool) -> bool {
+        a == b || (any
+            && (self.k.case_of(a, 2) == self.k.case_of(b, 2) || self.k.case_of(a, 1) == self.k.case_of(b, 1)))
+    }
+
+    fn at(&self, a: At, i: usize) -> bool {
+        let n = self.s.len();
+        let bol = self.how & NOTBOL == 0;
+        let eol = self.how & NOTEOL == 0;
+        match a {
+            At::TextStart => i == 0 && bol,
+            At::LineStart => (i == 0 && bol) || (i > 0 && i < n && self.s[i - 1] == b'\n'),
+            At::TextEnd => i == n && eol,
+            At::LastLineEnd => (i == n || (i + 1 == n && self.s[i] == b'\n')) && eol,
+            At::LineEnd => (i == n && eol) || (i < n && self.s[i] == b'\n'),
+            At::Edge | At::NoEdge => {
+                let left = self.before(i).map_or(false, |c| self.word(c));
+                let right = self.next(i).map_or(false, |c| self.word(c.0));
+                (left != right) == (a == At::Edge)
+            }
+        }
+    }
+
+    /// Runs from an op and a place: where it ended.
+    fn run(&mut self, pc: usize, i: usize, start: usize, whole: bool) -> Option<usize> {
+        let mut back: Vec<Undo> = Vec::new();
+        let (mut pc, mut i) = (pc, i);
+        loop {
+            let ok = match self.r.ops[pc] {
+                Op::Char(c, any) => match self.next(i) {
+                    Some((d, n)) if self.same(c, d, any) => {
+                        i += n;
+                        pc += 1;
+                        true
+                    }
+                    _ => false,
+                },
+                Op::Any | Op::AnyAtAll => match self.next(i) {
+                    Some((d, n)) if d != 10 || matches!(self.r.ops[pc], Op::AnyAtAll) => {
+                        i += n;
+                        pc += 1;
+                        true
+                    }
+                    _ => false,
+                },
+                Op::Class(a, b, negated, any) => match self.next(i) {
+                    Some((d, n)) => {
+                        let mut yes = self.in_class(a, b, d);
+                        if any && !yes {
+                            yes = self.in_class(a, b, self.k.case_of(d, 1)) || self.in_class(a, b, self.k.case_of(d, 2));
+                        }
+                        i += n;
+                        pc += 1;
+                        yes != negated
+                    }
+                    None => false,
+                },
+                Op::Split(a, b) => {
+                    back.push(Undo::Way(b, i));
+                    pc = a;
+                    true
+                }
+                Op::Jump(a) => {
+                    pc = a;
+                    true
+                }
+                Op::Save(n) => {
+                    back.push(Undo::Slot(n, self.caps[n]));
+                    self.caps[n] = i;
+                    // the end of a group says where it began, too: until then an older round's place stands
+                    pc += 1;
+                    true
+                }
+                Op::At(a) => {
+                    pc += 1;
+                    self.at(a, i)
+                }
+                Op::Back(n, any) => {
+                    pc += 1;
+                    if 2 * n + 1 >= self.caps.len() || self.caps[2 * n + 1] == NONE {
+                        false
+                    } else {
+                        let (a, b) = (self.caps[2 * n], self.caps[2 * n + 1]);
+                        let (mut j, mut ok) = (a, true);
+                        while j < b && ok {
+                            match (self.next(j), self.next(i)) {
+                                (Some((c, n)), Some((d, m))) if self.same(c, d, any) => {
+                                    j += n;
+                                    i += m;
+                                }
+                                _ => ok = false,
+                            }
+                        }
+                        ok
+                    }
+                }
+                Op::Mark(n) => {
+                    back.push(Undo::Mark(n, self.marks[n]));
+                    self.marks[n] = i;
+                    pc += 1;
+                    true
+                }
+                Op::Moved(n, out) => {
+                    pc = if self.marks[n] == i { out } else { pc + 1 };
+                    true
+                }
+                Op::Look(end, negated, takes) => {
+                    let saved = self.caps.clone();
+                    let r = self.run(pc + 1, i, start, false);
+                    if r.is_none() || negated {
+                        self.caps = saved;
+                    } else {
+                        let mut n = 0;
+                        while n < saved.len() {
+                            if saved[n] != self.caps[n] {
+                                back.push(Undo::Slot(n, saved[n]));
+                            }
+                            n += 1;
+                        }
+                    }
+                    pc = end;
+                    if let (Some(j), true) = (r, takes) {
+                        i = j;
+                    }
+                    r.is_some() != negated
+                }
+                Op::Done => {
+                    if !whole {
+                        return Some(i);
+                    }
+                    let empty = i == start && (self.how & NOTEMPTY != 0 || (self.how & NOTEMPTY_ATSTART != 0 && i == self.caps[0]));
+                    if (self.how & ENDANCHORED == 0 || i == self.s.len()) && !empty {
+                        return Some(i);
+                    }
+                    false
+                }
+            };
+            if ok {
+                continue;
+            }
+            loop {
+                match back.pop() {
+                    None => return None,
+                    Some(Undo::Slot(n, v)) => self.caps[n] = v,
+                    Some(Undo::Mark(n, v)) => self.marks[n] = v,
+                    Some(Undo::Way(p, j)) => {
+                        pc = p;
+                        i = j;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `pcre2_match`: the places of the match and its groups, or nothing.
+pub fn search(k: &K, r: &Regex, s: &[u8], from: usize, how: u32) -> Option<Vec<usize>> {
+    let n = 2 * (r.groups + 1);
+    let mut m = Machine { k, r, s, how: how | (r.options & (ANCHORED | ENDANCHORED)), caps: vec![NONE; n], marks: vec![NONE; r.slots] };
+    let mut i = from;
+    while i <= s.len() {
+        m.caps = vec![NONE; n];
+        m.caps[0] = i;
+        if let Some(end) = m.run(0, i, i, true) {
+            m.caps[1] = end;
+            // a group that was entered and never left matched nothing
+            let mut g = 1;
+            while g <= r.groups {
+                if m.caps[2 * g + 1] == NONE {
+                    m.caps[2 * g] = NONE;
+                }
+                g += 1;
+            }
+            return Some(m.caps);
+        }
+        if m.how & ANCHORED != 0 {
+            return None;
+        }
+        i += 1;
+        while r.options & UTF != 0 && i < s.len() && s[i] & 0xc0 == 0x80 {
+            i += 1;
+        }
+    }
+    None
+}
