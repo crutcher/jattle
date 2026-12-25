@@ -1,0 +1,146 @@
+-- Julia's `iterate(::String)` cuts a string where `utf8::decode` does, and its `Char` is the cut's
+-- bytes left-aligned in 32 bits: the lemma RFC 09 names against `utf8`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take, drop-eq-get_or-cons, get_or-drop, length-drop
+from native.Nat use mod-eq_of_lt
+from native.Bits use bit_and-eq-zero, bit_or-add-bit_and
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from RattleGenerated.Prelude use bit_and, bit_or
+from Rattle.utf8.specs use decode, is_continuation
+from Rattle.char.specs use between, bytes, codeunit, is_valid_continuation, iterate, iterate_continued, left_aligned
+
+-- Both sides of a true `&&`.
+pub both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true b h = (refl, h)
+both false b h = absurd cc
+
+-- Whether `f` holds of every number below `n`, computed.
+abbrev pub all_below : ℕ → (ℕ → Bool) → Bool
+all_below zero f = true
+all_below (suc n) f = f n && all_below n f
+
+pub below-all : (n : ℕ) (f : ℕ → Bool) → all_below n f ≡ true → (b : ℕ) → b < n → f b ≡ true
+below-all zero f h b lt = absurd (omega lt)
+below-all (suc n) f h b lt =
+    let parts = both (f n) (all_below n f) h in
+    let cases : (b ≡ n) ⊎ (b < n) = omega in
+    elim cases [ inl e ↦ rw e parts.0 | inr l ↦ below-all n f parts.1 b l ]
+
+-- Two Booleans are equal if the first decides the second.
+pub decides : (x y : Bool) → cond x y (not y) ≡ true → x ≡ y
+decides true true h = refl
+decides true false h = absurd cc
+decides false true h = absurd cc
+decides false false h = refl
+
+-- `b & 0xc0 == 0x80` is `utf8`'s `is_continuation`, on all 256 bytes, computed.
+pub continuation-check :
+    all_below 256 (λ b. cond (is_valid_continuation b) (is_continuation b) (not (is_continuation b))) ≡ true
+continuation-check = refl
+
+pub continuation : (b : ℕ) → b < 256 → is_valid_continuation b ≡ is_continuation b
+continuation b lt =
+    decides (is_valid_continuation b) (is_continuation b)
+        (below-all 256 (λ x. cond (is_valid_continuation x) (is_continuation x) (not (is_continuation x)))
+            continuation-check b lt)
+
+-- `|` of parts that share no bit is `+`: `a`'s low `k` bits are 0 and `b` fits in them (`m` is `2 ^ k`).
+pub or-add : (k m a b : ℕ) → m ≡ 2 ^ k → a % m ≡ 0 → b < m → bit_or a b ≡ a + b
+or-add k m a b e am bm =
+    let am2 : a % 2 ^ k ≡ 0 = subst (λ x. a % x ≡ 0) e am in
+    let bm2 : b < 2 ^ k = subst (λ x. b < x) e bm in
+    let z : bit_and a b ≡ 0 = bit_and-eq-zero k a b am2 bm2 in
+    let s : bit_or a b + bit_and a b ≡ a + b = bit_or-add-bit_and a b in
+    omega
+
+-- The `u`s that `iterate` builds from bytes, as sums.
+pub shifts : (c b1 b2 b3 : ℕ) → c < 256 → b1 < 256 → b2 < 256 → b3 < 256
+    → (c * 16777216 % 4294967296 ≡ c * 16777216)
+    × (b1 * 65536 % 4294967296 ≡ b1 * 65536)
+    × (b2 * 256 % 4294967296 ≡ b2 * 256)
+    × (bit_or (c * 16777216) (b1 * 65536) ≡ c * 16777216 + b1 * 65536)
+    × (bit_or (c * 16777216 + b1 * 65536) (b2 * 256) ≡ c * 16777216 + b1 * 65536 + b2 * 256)
+    × (bit_or (c * 16777216 + b1 * 65536 + b2 * 256) b3 ≡ c * 16777216 + b1 * 65536 + b2 * 256 + b3)
+shifts c b1 b2 b3 hc h1 h2 h3 =
+    ( mod-eq_of_lt (omega hc)
+    , mod-eq_of_lt (omega h1)
+    , mod-eq_of_lt (omega h2)
+    , or-add 24 16777216 (c * 16777216) (b1 * 65536) refl grind (omega h1)
+    , or-add 16 65536 (c * 16777216 + b1 * 65536) (b2 * 256) refl grind (omega h2)
+    , or-add 8 256 (c * 16777216 + b1 * 65536 + b2 * 256) b3 refl grind (omega h3) )
+
+-- `iterate` at `i`, where the character at `i` is `c` and `rest` follows it: `decode`'s width, and the
+-- first `width` bytes left-aligned. The facts say where `c` and `rest` are in `s`. One clause for each
+-- length the character can see.
+pub at : (s : List ℕ) (i c : ℕ) (rest : List ℕ) → 1 ≤ i → bytes (c ∷ rest) ≡ true
+    → codeunit s i ≡ c → codeunit s (i + 1) ≡ get_or rest 0 0 → codeunit s (i + 2) ≡ get_or rest 1 0
+    → codeunit s (i + 3) ≡ get_or rest 2 0 → length s ≡ i + length rest
+    → iterate s i ≡ some (left_aligned (take (decode c rest).width (c ∷ rest)), i + (decode c rest).width)
+at s i c [] one ok f0 f1 f2 f3 n =
+    let hc : c < 256 = grind (both (ltb c 256) true ok) in
+    let sh = shifts c 0 0 0 hc omega omega omega in
+    grind (sh.0)
+at s i c (b1 ∷ []) one ok f0 f1 f2 f3 n =
+    let p0 = both (ltb c 256) (bytes (b1 ∷ [])) ok in
+    let p1 = both (ltb b1 256) true p0.1 in
+    let hc : c < 256 = grind (p0.0) in
+    let h1 : b1 < 256 = grind (p1.0) in
+    let sh = shifts c b1 0 0 hc h1 omega omega in
+    grind (sh.0, sh.1, sh.3, continuation b1 h1)
+at s i c (b1 ∷ (b2 ∷ [])) one ok f0 f1 f2 f3 n =
+    let p0 = both (ltb c 256) (bytes (b1 ∷ b2 ∷ [])) ok in
+    let p1 = both (ltb b1 256) (bytes (b2 ∷ [])) p0.1 in
+    let p2 = both (ltb b2 256) true p1.1 in
+    let hc : c < 256 = grind (p0.0) in
+    let h1 : b1 < 256 = grind (p1.0) in
+    let h2 : b2 < 256 = grind (p2.0) in
+    let sh = shifts c b1 b2 0 hc h1 h2 omega in
+    grind (sh.0, sh.1, sh.2, sh.3, sh.4, continuation b1 h1, continuation b2 h2)
+at s i c (b1 ∷ (b2 ∷ (b3 ∷ more))) one ok f0 f1 f2 f3 n =
+    let p0 = both (ltb c 256) (bytes (b1 ∷ b2 ∷ b3 ∷ more)) ok in
+    let p1 = both (ltb b1 256) (bytes (b2 ∷ b3 ∷ more)) p0.1 in
+    let p2 = both (ltb b2 256) (bytes (b3 ∷ more)) p1.1 in
+    let p3 = both (ltb b3 256) (bytes more) p2.1 in
+    let hc : c < 256 = grind (p0.0) in
+    let h1 : b1 < 256 = grind (p1.0) in
+    let h2 : b2 < 256 = grind (p2.0) in
+    let h3 : b3 < 256 = grind (p3.0) in
+    let sh = shifts c b1 b2 b3 hc h1 h2 h3 in
+    grind (sh.0, sh.1, sh.2, sh.3, sh.4, sh.5, continuation b1 h1, continuation b2 h2, continuation b3 h3)
+
+-- Bytes stay bytes after a drop.
+pub bytes-drop : (k : ℕ) (s : List ℕ) → bytes s ≡ true → bytes (drop k s) ≡ true
+bytes-drop zero s ok = ok
+bytes-drop (suc k) [] ok = refl
+bytes-drop (suc k) (b ∷ s) ok = bytes-drop k s (both (ltb b 256) (bytes s) ok).1
+
+-- The lemma. At any index `i` of a string of bytes, `iterate` steps by the width that `decode` gives the
+-- character there, and its `Char` is that many bytes from `i`, left-aligned in 32 bits.
+pub iterate-decode : (s : List ℕ) (i : ℕ) → bytes s ≡ true → 1 ≤ i → i ≤ length s
+    → iterate s i ≡ some (left_aligned (take (decode (codeunit s i) (drop i s)).width (drop (i - 1) s)),
+                         i + (decode (codeunit s i) (drop i s)).width)
+iterate-decode s i ok one le =
+    let back : suc (i - 1) ≡ i = omega in
+    let t : drop (i - 1) s ≡ codeunit s i ∷ drop i s =
+        drop-eq-get_or-cons s (i - 1) 0 (omega le) ∙ ap (λ k. get_or s (i - 1) 0 ∷ drop k s) back in
+    let at_k : (k : ℕ) → get_or s (i - 1 + k) 0 ≡ get_or (codeunit s i ∷ drop i s) k 0 =
+        λ k. sym (get_or-drop (i - 1) s k 0) ∙ ap (λ l. get_or l k 0) t in
+    let e1 : i + 1 - 1 ≡ i - 1 + 1 = omega in
+    let f1 : codeunit s (i + 1) ≡ get_or (drop i s) 0 0 = ap (λ k. get_or s k 0) e1 ∙ at_k 1 in
+    let e2 : i + 2 - 1 ≡ i - 1 + 2 = omega in
+    let f2 : codeunit s (i + 2) ≡ get_or (drop i s) 1 0 = ap (λ k. get_or s k 0) e2 ∙ at_k 2 in
+    let e3 : i + 3 - 1 ≡ i - 1 + 3 = omega in
+    let f3 : codeunit s (i + 3) ≡ get_or (drop i s) 2 0 = ap (λ k. get_or s k 0) e3 ∙ at_k 3 in
+    let len : length (drop (i - 1) s) ≡ length s - (i - 1) = length-drop (i - 1) s in
+    let l2 : suc (length (drop i s)) ≡ length s - (i - 1) = ap length (sym t) ∙ len in
+    let n : length s ≡ i + length (drop i s) = omega in
+    let ok2 : bytes (codeunit s i ∷ drop i s) ≡ true = subst (λ l. bytes l ≡ true) t (bytes-drop (i - 1) s ok) in
+    let w : ℕ = (decode (codeunit s i) (drop i s)).width in
+    let r : iterate s i ≡ some (left_aligned (take w (codeunit s i ∷ drop i s)), i + w) =
+        at s i (codeunit s i) (drop i s) one ok2 refl f1 f2 f3 n in
+    subst (λ l. iterate s i ≡ some (left_aligned (take w l), i + w)) (sym t) r

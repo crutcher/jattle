@@ -70,6 +70,8 @@ and timing (`bench`). [crates/README.md](crates/README.md) lists them all, by gr
 - **What "the same as Julia" means** is written down ([ADR 0008](adr/0008-fidelity-contract/README.md)):
   one reference build of Julia 1.14, and for each kind of output whether it must match exactly,
   match under that build, or satisfy a relation.
+- **What Verne takes from outside Rattle** is decided too ([ADR 0009](adr/0009-foreign-surface/README.md)):
+  a ledger of Julia's foreign surface, Julia's own `Char` layout, and one crate for every Unicode table.
 - **Lowering against Julia's lowerer:** a measurement pairs each statement Verne's lowering
   writes with what Julia's own lowerer (JuliaLowering) writes for the same program. On generated
   programs, 34% of statements match exactly so far. It informs the work, and fails nothing.
