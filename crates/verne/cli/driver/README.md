@@ -30,5 +30,6 @@ printf 'showerror %s\n' $(printf 'x = (1 +' | xxd -p) | bazel-bin/crates/verne/c
 - **The oracle,** [`tools/julia/difftest/cli.jl`](../../../../tools/julia/difftest/cli.jl), gives `sprint(showerror,
   err)` of JuliaSyntax's `ParseError` from `parseall`, warnings alone ignored, as `include` does; and
   for `stderr`, `include_string`'s `LoadError`, its frame and its line.
-- **The operation tables:** `tools/python/difftest_test.py` checks that this driver's operations are those
-  of `difftest.py` and of `cli.jl`.
+- **The operation tables:** `tools/typescript/src/difftest_gens.test.ts` checks that this driver's operations
+  are those of [`tools/typescript/lib/difftest_gens/cli.ts`](../../../../tools/typescript/lib/difftest_gens/cli.ts)'s `CRATE`
+  and of `cli.jl`.

@@ -9,7 +9,6 @@ MODULES = [
     "common",
     "syntax",
     "ast",
-    "cli",
     "types",
     "lower",
     "eval",
