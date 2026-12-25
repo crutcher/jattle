@@ -39,7 +39,7 @@ Two lines of this table were false until the evening, with a good reason beside 
 
 **Not supported, by name:**
 
-- `BigFloat` (MPFR). `BigInt` works, on Verne's own proved numbers.
+- `BigFloat` (MPFR). `BigInt` works, on integer functions of our own (`gmp.rt`, schoolbook algorithms), which are not proved. Verne's proved `nat` and `bigint` aren't used yet.
 - Backtraces, and so `Test`'s report of an exception that a test didn't expect, and an error inside an `atexit` hook.
 - Memory counts (`@allocated`, `@time`'s bytes, `Base.gc_num`): compiled code allocates less than the kernel, so any number would be a lie.
 - `llvmcall`: seven short texts of LLVM code on vectors, which `Random` needs to fill an array of 64 bytes or more.
