@@ -119,7 +119,7 @@ def export():
             log.write_text("CANT " + ("; ".join(cant) or f"lowering ended with {code}: {err.decode(errors='replace')[:300]}")); return
         text = (HERE / "wrapped.jl").read_text().replace("@DOCS@", str(docs).lower()).replace("@PATH@", json.dumps(str(W / "lowered" / f"{i}.jls")))
         (W / "lowered" / f"{i}.jl").write_text(text)
-        code, out, err, took = run(QUICKLY + [str(D / "tools/export.jl"), "--batch", str(W / "lowered" / f"{i}.jl"), str(src)], W / "lowered", 900)
+        code, out, err, took = run(QUICKLY + [str(D / "tools/export.jl"), "--batch", str(W / "lowered" / f"{i}.jl"), str(src)], W / "lowered", 1000)
         out, err, image = out.decode(errors="replace"), err.decode(errors="replace"), src / f"{i}Image.antt"
         left = re.findall(r"^\s+t001: (.*)", out, re.M)
         if code != 0 or left or not image.exists():
@@ -158,16 +158,18 @@ def judge():
     lib_text = "".join(f"pub mod {i}\n" for i in images)
     if not (project / "src/Lib.antt").exists() or (project / "src/Lib.antt").read_text() != lib_text: (project / "src/Lib.antt").write_text(lib_text)
     # ROUNDS: gigabytes, seconds, at once
-    rounds = [tuple(map(int, r.split(":"))) for r in os.environ.get("ROUNDS", "3:60:9,8:200:4,20:900:1").split(",")]
+    rounds = [tuple(map(int, r.split(":"))) for r in os.environ.get("ROUNDS", "5:1000:6,10:1000:3,20:1000:1").split(",")]
     todo = [i[3:] for i in images if i.startswith("Run") and wanted(i[3:])]
     for room, limit, at_once in rounds:
         def one(i):
             f = said / f"{i}.json"
             tried = json.loads((said / f"{i}.not").read_text()) if (said / f"{i}.not").exists() else dict(room=0, limit=0)
             if f.exists() or tried["room"] >= room and tried["limit"] >= limit: return
-            while "KEEP_FREE" in os.environ and free() < float(os.environ["KEEP_FREE"]): time.sleep(5)
-            if f.exists(): return
-            code, out, err, took = run([antt, "nf", "--whole", "--memory-limit", f"{room}GiB", "--step-limit", "200000000000", f"src/Run{i}.antt", "answer"], project, limit, env)
+            code = -1
+            while isinstance(code, int) and code < 0:       # ended from outside, to give memory back: once more, later
+                while "KEEP_FREE" in os.environ and free() < float(os.environ["KEEP_FREE"]): time.sleep(5)
+                if f.exists(): return
+                code, out, err, took = run([antt, "nf", "--whole", "--memory-limit", f"{room}GiB", "--step-limit", "200000000000", f"src/Run{i}.antt", "answer"], project, limit, env)
             if code == 0 and out.strip():
                 f.write_text(json.dumps(dict(out=out.decode(), took=round(took, 1), room=room)))
             else:
@@ -304,7 +306,7 @@ notes = followed ({text[text.rindex("(nth ") + 1:].strip().rstrip(")")})
 def reach():
     from collections import Counter
     antt, out = os.environ["ANTT"], W / "reach"; out.mkdir(exist_ok=True)
-    room, limit, at_once = map(int, os.environ.get("ROUNDS", "4:150:6").split(":"))
+    room, limit, at_once = map(int, os.environ.get("ROUNDS", "4:1000:6").split(":"))
     lib = W / "project/src/Lib.antt"; images = [i for i in ids_all("project/src", ".antt") if i != "Lib" and not i.startswith("Reach")]
     todo = [i for i in ids_all("said", ".json") if wanted(i) and not (out / f"{i}.json").exists()]
     for i in todo: (W / "project/src" / f"Reach{i}.antt").write_text(noting(i))
