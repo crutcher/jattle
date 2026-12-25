@@ -25,7 +25,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
   | `clone`, `is_zero` | `self`, `eqb self 0` |
 
 - **Comparison:** `less` and `equal` (`ltb`, `eqb`), and `PartialEq`, `Eq`, `PartialOrd` and `Ord`
-  (`cmp.nat_cmp`, with the traits' laws proved from core's `nat_total`). `Show` writes decimal.
+  (`cmp.nat_cmp`, with the traits' laws from facts' `Order`, `nat_ord`). `Show` writes decimal.
 
 - **Arithmetic**
 
