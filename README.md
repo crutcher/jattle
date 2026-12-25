@@ -409,6 +409,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/world-age.md](docs/design/world-age.md) | Which methods and globals a call can see, as definitions change |
 | [docs/design/machine.md](docs/design/machine.md) | How a call runs: the waiting callers as data, and the two interpreters proved to agree |
 | [docs/design/numbers.md](docs/design/numbers.md) | Numbers of any size: every user surveyed, and the libraries' design |
+| [docs/design/speed.md](docs/design/speed.md) | How fast `verne` is, where its time goes, and how to measure both again |
 | [docs/design/testing.md](docs/design/testing.md) | The testing libraries: their users and the parts they share |
 | [docs/design/generators.md](docs/design/generators.md) | The program generators as syntax trees and templates, not strings |
 | [docs/design/fidelity.md](docs/design/fidelity.md) | What "the same as Julia" means: the reference profile, the classes of output, numerics and version as data |
