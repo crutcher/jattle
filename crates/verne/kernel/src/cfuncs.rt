@@ -57,7 +57,7 @@ functions! {
     ToplevelEvalIn "jl_toplevel_eval_in", EvalThunk "jl_eval_thunk", CompressCodelocs "jl_compress_codelocs", Getenv "getenv",
     Hrtime "jl_hrtime", Rand "jl_rand", Crc32c "jl_crc32c", GenericFunction "jl_new_generic_function", ModuleMakePublic "jl_module_public",
     ExitOnSigint "jl_exit_on_sigint", CoverageEnabled "jl_coverage_enabled_for", ModuleNextCounter "jl_module_next_counter",
-    GetEdition "jl_get_module_edition", SetEdition "jl_set_module_edition", BeginModule "jl_begin_new_module", EndModule "jl_end_new_module",
+    GetEdition "jl_get_module_edition", SetEdition "jl_set_module_edition", BeginModule "jl_begin_new_module", NewModule "jl_f_new_module", EndModule "jl_end_new_module",
     FieldIndex "jl_field_index", CpuWake "jl_cpu_wake", CpuPause "jl_cpu_pause", PrecompileReplace "jl_set_precompile_field_replace", IoLock "jl_iolock_begin", TestFailure "jl_test_failure_breakpoint", IoUnlock "jl_iolock_end", CallInTypeinfWorld "jl_call_in_typeinf_world", MatchingMethods "jl_matching_methods",
     MethodDisable "jl_method_table_disable", MethodTable "jl_method_get_table", Macroexpand "jl_macroexpand", Strerror "strerror",
     TmpDir "uv_os_tmpdir", GcCollect "jl_gc_collect", NewWeakRef "jl_gc_new_weakref_th", EnterThreads "jl_enter_threaded_region",
@@ -1406,7 +1406,7 @@ impl K {
                 Ok(self.obj(if o == 0 { m } else { o }))
             }
             C::TlsWorldAge => word(world),
-            C::WorldCounter => word(self.world),
+            C::WorldCounter => word(if self.run.pure { !0 } else { self.world }),
             C::ValuePtr => {
                 if ret == self.known.any && !self.is_ptr(a[0].t) {
                     return Ok(a[0]);
@@ -1462,8 +1462,13 @@ impl K {
                 Some(e) => Ok(*e),
                 None => Ok(self.nothing()),
             },
-            C::InPureContext | C::CoverageEnabled => word(0),
-            C::TopLevelEffect => Ok(self.nothing()),
+            C::InPureContext => word(self.run.pure as u64),
+            C::CoverageEnabled => word(0),
+            C::TopLevelEffect => {
+                let what = String::from_utf8_lossy(&self.c_string(a[1].w)).into_owned();
+                self.not_when_pure(&format!("{} cannot be used in a generated function", what))?;
+                Ok(self.nothing())
+            }
             // what an image holds is a question of how the objects came to be, and only decides what is stored with code
             C::ObjectInImage => word(0),
             C::Errno => word(self.host.errno),
@@ -1535,6 +1540,7 @@ impl K {
             }
             C::ToplevelEval => self.toplevel_eval(a[0].w, a[1]),
             C::ToplevelEvalIn => {
+                self.not_when_pure("eval cannot be used in a generated function")?;
                 // toplevel.c: Julia's own evaluator, `Core._toplevel_eval`, in the newest world
                 let s = self.sym("_toplevel_eval");
                 let core = self.obj(self.roots.core);
@@ -1571,6 +1577,21 @@ impl K {
                 word(w as u32 as u64)
             }
             C::GetEdition => word(self.mem.ld(a[0].w + 88) >> 32),
+            C::NewModule => {
+                if a[2].w as u8 == 0 {
+                    not_supported!("a module without its own name");
+                }
+                let m = self.new_module(a[0].w, self.roots.main, true, a[1].w as u8 != 0)?;
+                let file = self.sym("");
+                self.mem.st(m + 32, file);
+                // OLDEST_EDITION: 1.13
+                let counter = self.mem.ld(m + 88) & 0xffff_ffff;
+                self.mem.st(m + 88, (1 << 16 | 13) << 32 | counter);
+                if a[1].w as u8 != 0 {
+                    self.own_eval(m)?;
+                }
+                Ok(self.obj(m))
+            }
             C::SetEdition => {
                 let counter = self.mem.ld(a[0].w + 88) & 0xffff_ffff;
                 self.mem.st(a[0].w + 88, a[1].w << 32 | counter);

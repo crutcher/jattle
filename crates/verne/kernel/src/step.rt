@@ -91,6 +91,8 @@ pub struct Run {
     pub pending: Vec<Pending>,
     /// Set while a pending question is worked out, when `return_type` is an ordinary function.
     pub asking: bool,
+    /// C's `in_pure_callback`: a generator runs, or `_call_in_world_total`. No `eval`, no task switch, and no newer world.
+    pub pure: bool,
     /// See `canonical_type`.
     pub same: std::collections::HashMap<u64, u64>,
     pub same_by_hash: std::collections::HashMap<u64, Vec<u64>>,
@@ -163,6 +165,7 @@ impl Run {
             two: Vec::new(),
             pending: Vec::new(),
             asking: false,
+            pure: false,
             same: std::collections::HashMap::new(),
             same_by_hash: std::collections::HashMap::new(),
             asked: Vec::new(),
@@ -346,10 +349,12 @@ impl K {
         }
         let question = format!("{} for {}", self.show(args[0].t), self.show(args[1].w));
         self.run.asked.push(question);
-        let before = self.run.asking;
+        let (before, pure) = (self.run.asking, self.run.pure);
         self.run.asking = true;
+        self.run.pure = false;
         let r = self.call_julia(f, &args, world);
         self.run.asking = before;
+        self.run.pure = pure;
         let v = r?;
         self.run.pending[i as usize].answer = v;
         self.run.answers.push((args[0], types, world, v));
@@ -762,7 +767,7 @@ impl K {
         }
         let g = self.unbox(generator);
         let at = self.mem.ld(method + 40);
-        let info = self.call_julia(g, &args, at)?;
+        let info = self.call_pure(true, g, &args, at)?;
         if info.t != self.known.codeinfo {
             return Err(self.error("As of Julia 1.12, generated functions must return `CodeInfo`. See `Base.generated_body_to_codeinfo`."));
         }
@@ -949,15 +954,20 @@ impl K {
             }
             Builtin::CallLatest | Builtin::InvokeLatest => {
                 self.shift(sp, 1, n);
-                let world = self.world;
+                let world = if self.run.pure { world } else { self.world };
                 let ver = self.version(world);
                 self.call_any(sp, n - 1, world, ver)
             }
             Builtin::InvokeInWorld | Builtin::CallInWorld | Builtin::CallInWorldTotal => {
                 let w = self.run.regs[sp + 1];
                 self.check_type("invoke_in_world", w, self.known.uint64)?;
+                if b == Builtin::CallInWorldTotal && !self.run.pure {
+                    let (f, args) = (self.run.regs[sp + 2], self.run.regs[sp + 3..sp + n].to_vec());
+                    let world = if w.w < self.world { w.w } else { self.world };
+                    return Ok(Some(self.call_pure(true, f, &args, world)?));
+                }
                 self.shift(sp, 2, n);
-                let world = if w.w < self.world { w.w } else { self.world };
+                let world = if self.run.pure && b != Builtin::CallInWorldTotal { world } else if w.w < self.world { w.w } else { self.world };
                 let ver = self.version(world);
                 self.call_any(sp, n - 2, world, ver)
             }
@@ -1197,6 +1207,20 @@ impl K {
     }
 
     // ---- Runs
+
+    /// A call from C with `in_pure_callback` set or cleared for as long as it takes.
+    pub fn call_pure(&mut self, pure: bool, f: Val, args: &[Val], world: u64) -> R<Val> {
+        let before = self.run.pure;
+        self.run.pure = pure;
+        let got = self.call_julia(f, args, world);
+        self.run.pure = before;
+        got
+    }
+
+    /// `jl_check_top_level_effect`, `check_safe_newbinding`: what a generator may not do.
+    pub fn not_when_pure(&mut self, what: &str) -> R<()> {
+        if self.run.pure { Err(self.error(what)) } else { Ok(()) }
+    }
 
     /// Calls a Julia function from the kernel itself, and waits for what it returns or throws.
     pub fn call_julia(&mut self, f: Val, args: &[Val], world: u64) -> R<Val> {
