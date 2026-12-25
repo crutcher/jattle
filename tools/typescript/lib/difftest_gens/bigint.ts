@@ -18,8 +18,8 @@ export const GENERATORS: Record<string, Generator> = {
 };
 
 export const CRATE: Crate = {
-  driver: "//tests/drivers/bigint:bigint_driver_unproved",
-  binary: "bazel-bin/tests/drivers/bigint/bigint_driver_unproved",
+  driver: "//tests/drivers/bigint:bigint_driver",
+  binary: "bazel-bin/tests/drivers/bigint/bigint_driver",
   ops: {
     add: ["int", "int"],
     sub: ["int", "int"],

@@ -15,7 +15,6 @@ MODULES = [
     "lower",
     "eval",
     "base",
-    "bigint",
 ]
 
 GENERATORS = {}
