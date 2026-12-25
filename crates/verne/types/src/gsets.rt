@@ -12,12 +12,16 @@ use crate::gstore::{GArg, GNode};
 use crate::instances::instance_of;
 use crate::subtype::is_subtype;
 use crate::{find, intern, Decl, Node, Param};
+use crate::builtins::TYPEEGAL;
+use crate::kinds::kinds_of;
+use crate::premises::kinds_ok;
 
 ghost { use Rattle.types.specs.GSets as sg };
 ghost { use Rattle.types.specs.GStore as sgst };
 ghost { from Rattle.facts.specs.Lemmas.State use each };
 ghost { use Rattle.types.specs.Lemmas.GSets as lgs };
 ghost { use Rattle.types.specs.Atoms as sa };
+ghost { use Rattle.types.specs.Order as so };
 
 /// Whether a closed type is a leaf (`sg.is_leaf`): `Union{}`, a `Type{…}`, or concrete.
 pub fn is_leaf(store: &[Node], ds: &[Decl], t: u32) -> bool
@@ -196,6 +200,16 @@ pub fn put_a(m: &Put, store: &mut Vec<Node>, n: Node) -> Option<u32>
     }
 }
 
+/// Whether the declarations hold `Type{…}`'s kinds, off `TypeofBottom` (`sg.typeof_declared`), as a
+/// stored `TypeOf` must.
+fn typeof_declared(ds: &[Decl]) -> bool
+    ensures { result ≡ sg.typeof_declared ds.now }
+{
+    let mut ek = kinds_of(true, true, true, true, true);
+    ek.push(TYPEEGAL);
+    kinds_ok(ds, &ek)
+}
+
 /// A closed handle as an instance's parameter (`sg.param_at`).
 fn param_at(store: &[Node], c: u32) -> Param
     ensures { result ≡ sg.param_at store.now c }
@@ -304,6 +318,16 @@ pub fn close_at(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNod
                 Some(c) => put_a(m, store, Node::Vararg(cs, c)),
                 None => None,
             },
+            None => None,
+        },
+        GNode::GTypeOf(a) => match close_at(m, k, store, ds, g, sigma, *a) {
+            Some(c) => {
+                if typeof_declared(ds) {
+                    put_a(m, store, Node::TypeOf(c))
+                } else {
+                    None
+                }
+            }
             None => None,
         },
         _ => None,
@@ -486,8 +510,85 @@ fn intern_pass(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma:
     }
 }
 
+/// Whether each handle of `xs` has no `Type{…}` in `f` steps down (`all_by` of `sg.tfree`).
+fn tfree_list(f: usize, g: &[GNode], xs: &[u32]) -> bool
+    ensures { result ≡ so.all_by (λ k. sg.tfree f g.now k) xs.now }
+{
+    let mut acc = true;
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        acc = tfree(f, g, xs[i]) & acc;
+    }
+    acc
+}
+
+/// Whether each type among a type name's arguments has no `Type{…}` in `f` steps down
+/// (`sg.args_by` of `sg.tfree`).
+fn tfree_args(f: usize, g: &[GNode], xs: &[GArg]) -> bool
+    ensures { result ≡ sg.args_by (λ k. sg.tfree f g.now k) xs.now }
+{
+    let mut acc = true;
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        let here = match &xs[i] {
+            GArg::GTy(k) => tfree(f, g, *k),
+            _ => true,
+        };
+        acc = here & acc;
+    }
+    acc
+}
+
+/// Whether the open term at `h` has no `Type{…}` in `f` steps down (`sg.tfree`): its closing then has
+/// its values both ways (`lgs.close-means`).
+pub fn tfree(f: usize, g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sg.tfree f g.now h }
+{
+    if f == 0 {
+        return true;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return true;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::App(_, xs) => tfree_args(k, g, xs),
+        GNode::GUnion(xs) => tfree_list(k, g, xs),
+        GNode::GTuple(xs) => tfree_list(k, g, xs),
+        GNode::GVararg(xs, t) => tfree_list(k, g, xs) & tfree(k, g, *t),
+        GNode::GTypeOf(_) => false,
+        _ => true,
+    }
+}
+
+/// Whether every closing that `check_find` reads down the run of `h` with `env` has its values
+/// (`sg.reads_ok`): each binder's bounds, then the body.
+pub fn reads_ok(f: usize, g: &[GNode], env: &[u32], h: u32) -> bool
+    ensures { result ≡ sg.reads_ok f g.now env.now h }
+{
+    if f == 0 {
+        return true;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return true;
+    }
+    let k = f - 1;
+    match env.split_first() {
+        None => tfree(f, g, h),
+        Some((_, rest)) => match &g[i] {
+            GNode::All(_, l, u, b) => tfree(k, g, *l) & tfree(k, g, *u) & reads_ok(k, g, rest, *b),
+            _ => true,
+        },
+    }
+}
+
 /// Whether closed `a` is below `b`'s run of binders with `env` (outermost first) as their values
-/// (`sg.check`): what the check looks up is interned, then the check finds it. Where it says yes,
+/// (`sg.check`): what the check looks up is interned, then the check finds it, where each closing it
+/// reads has its values (`reads_ok`). Where it says yes,
 /// `a <: b` holds in the store it leaves (`lgs.check-sound`).
 pub fn check(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], env: &[u32], a: u32, b: u32) -> bool
     ensures { (result, store.new) ≡ sg.check (length g.now) store.old ds.now g.now env.now a b }
@@ -495,7 +596,8 @@ pub fn check(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], env: &[u32], a: u3
     let f = g.len();
     let none: Vec<u32> = Vec::new();
     intern_pass(f, store, ds, g, &none, env, b);
-    check_find(f, store, ds, g, &none, env, a, b)
+    let ok = reads_ok(f, g, env, b);
+    ok & check_find(f, store, ds, g, &none, env, a, b)
 }
 
 // ---- Verdicts (`sg.verdict_ok`)
