@@ -6,14 +6,14 @@ This test package checks that [`syntax_treeform`](../../../crates/verne/syntax_t
 
 Each `x.jl` under `tests/conformance/parse` against the `x.tree` beside it: 320 programs, mostly error cases. Only the tree is compared, not the diagnostics after it. Presubmit regenerates the `.tree` files with the reference Julia when it is on the path, so the expectations are JuliaSyntax's own.
 
-The files listed in [`known_differences.txt`](known_differences.txt), with their cause after a `#`, must still differ: today 18. All come from literals, whose values the projection doesn't read yet:
+The files listed in [`known_differences.txt`](known_differences.txt), with their cause after a `#`, must still differ: today 13. All come from literals whose values the projection doesn't show yet:
 
-- **numbers** (7 files), shown as written where Julia shows the value: `1_000_000` for `1000000`, `1e3` for `1000.0` (#69);
+- **`Float32` literals** (2 files), shown as written where Julia shows the value's shortest digits: `1f-2` for `0.01f0` (#1523). Other numbers show their values (#1513);
 - **strings and characters** (2), with escapes that Julia decodes or a `"` that its `repr` escapes (#70);
 - **raw strings** (2), whose backslashes and `$` Julia's `repr` escapes (#70);
 - **the parser's own differences** (7), the files of `tests/conformance/parser/known_differences.txt`: escapes and long characters that Julia marks as error leaves and the parser doesn't check yet (#70).
 
-Every other file must agree, 302 today.
+Every other file must agree, 307 today.
 
 ## Running it
 
@@ -21,7 +21,7 @@ Every other file must agree, 302 today.
 bazel test //tests/conformance/projection:projection_test
 ```
 
-Each run prints a summary, `projection: N agree, and K differ as known` (302 and 18 when it was written; in the test log on a pass). A failure is one of:
+Each run prints a summary, `projection: N agree, and K differ as known` (307 and 13 at #1513's numbers; in the test log on a pass). A failure is one of:
 
 - `PATH: differs`, then a `tree_is` failure: the smallest subtree that differs, ours first, then Julia's.
 - `PATH: agrees now, so it leaves the known differences`: take its line out of the list.
@@ -31,5 +31,5 @@ Each run prints a summary, `projection: N agree, and K differ as known` (302 and
 ## How it is checked
 
 - **Proofs:** `Projects` and `rows` are proved total and free of panics like any library; no unproved code runs in this test.
-- **Planted:** with `unary.jl` taken off the known differences, the test failed with that file and the subtree that differs (`+1` against Julia's `1`).
+- **Planted:** with `unary.jl` taken off the known differences, the test failed with that file and the subtree that differs (`+1` against Julia's `1`). When numbers came to show their values (#1513), the five files that started to agree each failed it until they left the list.
 - **The expectations:** the `.tree` files are `tree.jl`'s, rewritten by presubmit's `regenerate.sh` with the reference Julia.
