@@ -1,0 +1,263 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Prepared ⦃this_target : ThisTarget⦄ where
+
+-- A source, ready to run: what `interpret`, `run_line` and `run_trace` say of it is what `Prepared` gives, so
+-- the code that runs a program at once (`interpret_trace`) and the one that runs it a little at a time
+-- (`session`) rest on the same three equations (`ending-is`, `line-is`, `trace-is`).
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from std.Logic use inl, inr
+from Rattle.cli.specs use Ending, syntax_error, ending_of, settle, interpret, run_line, run_trace, line_after, line_in, trace_after, trace_in, stop_at, after,
+    finish, partial, salvage, before_error, has_error, validated, err_line, or_line, fuel, lowered, line_from, ending_at,
+    Prepared, prepared, prepared_at, prepared_before
+from Rattle.cli.crate.needs use prepare-to_expr-program-requires-goal, prepare-invariant_of-result-goal, prepare-returns-then-not-has_error-goal,
+    prepare-err_line-error-requires-goal, prepare-to_expr-program-in-Some-requires-goal, prepare-invariant_of-result-in-Some-goal, prepare-returns-goal,
+    interpret_trace_by-returns-else-program-goal, interpret_trace_by-returns-goal, interpret_trace_by-returns-clause-trace-goal,
+    interpret_trace_by-returns-clause-line-goal, interpret_trace_by-returns-else-program-clause-line-goal, interpret_trace_by-returns-else-program-clause-trace-goal
+from Rattle.cli.crate.proofs.Before use before-span
+from Rattle.cli.specs use depth
+use Rattle.syntax.specs.Parse as p
+use Rattle.lexer.specs.Lex as lx
+from Rattle.cli.crate.proofs.Run use small-leb, two-60, validated-is, interpret-small, after-error, after-clean, finish-none, finish-some, partial-none, partial-some,
+    salvage-none, salvage-some
+from Rattle.lower.specs.Lemmas.RunAt use run_program_at-run
+from Rattle.eval.specs.Process use Process, Event
+from Rattle.syntax.types use stream-Diagnostic as Diagnostic, tree-Node as Node
+use Rattle.syntax.specs.Validate as v
+use Rattle.lower.specs.Run as rn
+use Rattle.ast.specs as a
+use Rattle.cli.specs.Lines as ln
+
+-- How it ends, the line of what stopped it, and what it did, by what is prepared.
+abbrev pub ending_by : Prepared → Ending
+ending_by q = elim (Prepared.program q) [ | none ↦ syntax_error | some x ↦ ending_at (Prepared.broken q) (rn.run_program_at fuel x).0 ]
+
+abbrev pub line_by : List ℕ → Prepared → Option ℕ
+line_by src q = elim (Prepared.program q) [
+  | none ↦ Prepared.error q
+  | some x ↦ line_from src (Prepared.nodes q) (Prepared.error q) (rn.run_program_at fuel x).2
+]
+
+abbrev pub trace_by : Prepared → List Event
+trace_by q = trace_in (Prepared.program q)
+
+-- ---- The ending
+
+pub ran-ending : (x : a.Expr) → (lowered fuel x).0 ≡ ending_of (rn.run_program_at fuel x).0
+ran-ending x = ap (λ r. ending_of r.0) (sym (run_program_at-run fuel x))
+
+pub finish-ending : (o : Option a.Expr) → (finish o).0 ≡ elim o [ | none ↦ syntax_error | some x ↦ ending_of (rn.run_program_at fuel x).0 ]
+finish-ending none = ap (λ r. r.0) finish-none
+finish-ending (some x) = ap (λ r. r.0) (finish-some x) ∙ ran-ending x
+
+pub partial-ending : (o : Option a.Expr) → (partial o).0 ≡ elim o [ | none ↦ syntax_error | some x ↦ settle (ending_of (rn.run_program_at fuel x).0) ]
+partial-ending none = ap (λ r. r.0) partial-none
+partial-ending (some x) = ap (λ r. r.0) (partial-some x) ∙ ap settle (ran-ending x)
+
+pub salvage-ending : (src : List ℕ) (err : Option ℕ) (o : Option (List Node)) → (salvage src o).0 ≡ ending_by (prepared_before src err o)
+salvage-ending src err none = ap (λ r. r.0) (salvage-none src)
+salvage-ending src err (some ns) = ap (λ r. r.0) (salvage-some src ns) ∙ partial-ending (a.to_expr src ns)
+
+-- A source with no syntax error.
+abbrev pub clean : List ℕ → List Node → Prepared
+clean src ns = record { program = a.to_expr src ns; nodes = ns; broken = false; error = none }
+
+-- `F` of what is prepared, by whether there is an error.
+pub by-error : {A : Type 0} (F : Prepared → A) (src : List ℕ) (r : List Node × List Diagnostic) → has_error r.1 ≡ true
+    → F (prepared_at src r) ≡ F (prepared_before src (err_line src r.0) (before_error r.0))
+by-error F src r h = ap (λ b. F (cond b (prepared_before src (err_line src r.0) (before_error r.0)) (clean src r.0))) h
+
+pub by-clean : {A : Type 0} (F : Prepared → A) (src : List ℕ) (r : List Node × List Diagnostic) → has_error r.1 ≡ false
+    → F (prepared_at src r) ≡ F (clean src r.0)
+by-clean F src r h = ap (λ b. F (cond b (prepared_before src (err_line src r.0) (before_error r.0)) (clean src r.0))) h
+
+pub after-ending : (src : List ℕ) (r : List Node × List Diagnostic) → (after src r).0 ≡ ending_by (prepared_at src r)
+after-ending src r = elim (has_error r.1) as (λ b. has_error r.1 ≡ b → (after src r).0 ≡ ending_by (prepared_at src r)) [
+  | true ↦ λ h. ap (λ x. x.0) (after-error src r h) ∙ salvage-ending src (err_line src r.0) (before_error r.0) ∙ sym (by-error ending_by src r h)
+  | false ↦ λ h. ap (λ x. x.0) (after-clean src r h) ∙ finish-ending (a.to_expr src r.0) ∙ sym (by-clean ending_by src r h)
+] refl
+
+-- ---- The line
+
+pub or-none : (o : Option ℕ) → or_line o none ≡ o
+or-none none = refl
+or-none (some l) = refl
+
+pub program-line : (src : List ℕ) (ns : List Node) (err : Option ℕ) (o : Option a.Expr) (b : Bool)
+    → or_line (ln.stmt_line src ns (stop_at o)) err ≡ line_by src (record { program = o; nodes = ns; broken = b; error = err })
+program-line src ns err none b = refl
+program-line src ns err (some x) b = refl
+
+pub salvage-line : (src : List ℕ) (err : Option ℕ) (o : Option (List Node))
+    → or_line (elim o [ | none ↦ none | some ns ↦ line_in src ns ]) err ≡ line_by src (prepared_before src err o)
+salvage-line src err none = refl
+salvage-line src err (some ns) = program-line src ns err (a.to_expr src ns) true
+
+pub after-line : (src : List ℕ) (r : List Node × List Diagnostic) → line_after src r ≡ line_by src (prepared_at src r)
+after-line src r = elim (has_error r.1) as (λ b. has_error r.1 ≡ b → line_after src r ≡ line_by src (prepared_at src r)) [
+  | true ↦ λ h. ap (λ b. cond b (or_line (elim (before_error r.0) [ | none ↦ none | some ns ↦ line_in src ns ]) (err_line src r.0)) (line_in src r.0)) h
+      ∙ salvage-line src (err_line src r.0) (before_error r.0) ∙ sym (by-error (line_by src) src r h)
+  | false ↦ λ h. ap (λ b. cond b (or_line (elim (before_error r.0) [ | none ↦ none | some ns ↦ line_in src ns ]) (err_line src r.0)) (line_in src r.0)) h
+      ∙ sym (or-none (line_in src r.0)) ∙ program-line src r.0 none (a.to_expr src r.0) false ∙ sym (by-clean (line_by src) src r h)
+] refl
+
+-- ---- What it did
+
+pub salvage-trace : (src : List ℕ) (err : Option ℕ) (o : Option (List Node))
+    → elim o [ | none ↦ [] | some ns ↦ trace_in (a.to_expr src ns) ] ≡ trace_by (prepared_before src err o)
+salvage-trace src err none = refl
+salvage-trace src err (some ns) = refl
+
+pub after-trace : (src : List ℕ) (r : List Node × List Diagnostic) → trace_after src r ≡ trace_by (prepared_at src r)
+after-trace src r = elim (has_error r.1) as (λ b. has_error r.1 ≡ b → trace_after src r ≡ trace_by (prepared_at src r)) [
+  | true ↦ λ h. ap (λ b. cond b (elim (before_error r.0) [ | none ↦ [] | some ns ↦ trace_in (a.to_expr src ns) ]) (trace_in (a.to_expr src r.0))) h
+      ∙ salvage-trace src (err_line src r.0) (before_error r.0) ∙ sym (by-error trace_by src r h)
+  | false ↦ λ h. ap (λ b. cond b (elim (before_error r.0) [ | none ↦ [] | some ns ↦ trace_in (a.to_expr src ns) ]) (trace_in (a.to_expr src r.0))) h
+      ∙ sym (by-clean trace_by src r h)
+] refl
+
+-- ---- **The three, for a source below the size bound**
+
+pub ending-is : (src : List ℕ) → length src < 1152921504606846976 → (interpret src).0 ≡ ending_by (prepared src)
+ending-is src small = ap (λ x. x.0) (interpret-small src (small-leb (length src) small)) ∙ after-ending src (validated src)
+
+pub line-is : (src : List ℕ) → length src < 1152921504606846976 → run_line src ≡ line_by src (prepared src)
+line-is src small = ap (λ b. cond b none (line_after src (validated src))) (small-leb (length src) small) ∙ after-line src (validated src)
+
+pub trace-is : (src : List ℕ) → length src < 1152921504606846976 → run_trace src ≡ trace_by (prepared src)
+trace-is src small = ap (λ b. cond b [] (trace_after src (validated src))) (small-leb (length src) small) ∙ after-trace src (validated src)
+
+-- ---- `prepare`
+
+pub prepare-to_expr-program-requires {𝓁} : prepare-to_expr-program-requires-goal {𝓁}
+prepare-to_expr-program-requires known =
+  grind only (known.requires, known.parse_validated-nodes.ensures.leaves, known.deref-then-not-has_error.ensures.value)
+
+pub prepare-invariant_of-result {𝓁} : prepare-invariant_of-result-goal {𝓁}
+prepare-invariant_of-result known = record { fits = omega (known.requires, known.parse_validated-nodes.ensures.leaves) }
+
+pub prepare-err_line-error-requires {𝓁} : prepare-err_line-error-requires-goal {𝓁}
+prepare-err_line-error-requires known =
+  let le : v.leaf_span known.deref-2.result.now ≤ length known.args.src.now =
+    grind only (known.parse_validated-nodes.ensures.leaves, known.deref-2.ensures.value) in
+  omega (known.requires, le)
+
+-- The nodes kept before an error are some of the source's.
+pub kept-fit : (ns kept : List Node) (n : ℕ) → before_error ns ≡ some kept → v.leaf_span ns ≤ n → v.leaf_span kept ≤ n
+kept-fit ns kept n is le = let k = before-span ns kept is in omega (k, le)
+
+pub prepare-to_expr-program-in-Some-requires {𝓁} : prepare-to_expr-program-in-Some-requires-goal {𝓁}
+prepare-to_expr-program-in-Some-requires known =
+  let ns = known.parse_validated-nodes.result.0 in
+  let kept = known.in-Some.field-0 in
+  let is : before_error ns ≡ some kept = grind only (known.before_error.ensures.value, known.in-Some.is, known.deref-3.ensures.value) in
+  let fit = kept-fit ns kept (length known.args.src.now) is known.parse_validated-nodes.ensures.leaves in
+  grind only (known.requires, fit, known.deref-in-Some.ensures.value)
+
+pub prepare-invariant_of-result-in-Some {𝓁} : prepare-invariant_of-result-in-Some-goal {𝓁}
+prepare-invariant_of-result-in-Some known =
+  let ns = known.parse_validated-nodes.result.0 in
+  let kept = known.in-Some.field-0 in
+  let is : before_error ns ≡ some kept = grind only (known.before_error.ensures.value, known.in-Some.is, known.deref-3.ensures.value) in
+  let fit = kept-fit ns kept (length known.args.src.now) is known.parse_validated-nodes.ensures.leaves in
+  record { fits = omega (known.requires, fit) }
+
+-- What the parse gives, prepared, is the source prepared.
+-- `d` is the parse depth the code read from the `cli` profile (RFC 12), which is `depth`.
+pub parsed-prepared : (src : List ℕ) (r : List Node × List Diagnostic) (d : ℕ) → d ≡ depth → r ≡ v.validate (p.parse_all d src (lx.lex src))
+    → prepared src ≡ prepared_at src r
+parsed-prepared src r d dd is = ap (prepared_at src) (validated-is src ∙ sym (is ∙ ap (λ e. v.validate (p.parse_all e src (lx.lex src))) dd))
+
+pub prepare-returns-then-not-has_error {𝓁} : prepare-returns-then-not-has_error-goal {𝓁}
+prepare-returns-then-not-has_error known =
+  let src = known.args.src.now in
+  let r = known.parse_validated-nodes.result in
+  let h : has_error r.1 ≡ false = grind only (known.has_error.ensures.value, known.deref.ensures.value, known.if-not-has_error.is) in
+  let te : known.to_expr-program.result ≡ a.to_expr src r.0 = grind only (known.to_expr-program.ensures.value, known.deref-then-not-has_error.ensures.value) in
+  ap (λ o. record { program = o; nodes = r.0; broken = false; error = none }) te
+    ∙ sym (by-clean (λ q. q) src r h) ∙ sym (parsed-prepared src r known.cli.result.parse_depth (ap (λ l. l.parse_depth) known.cli.ensures.value) known.parse_validated-nodes.ensures.value)
+
+pub prepare-returns {𝓁} : prepare-returns-goal {𝓁}
+prepare-returns known =
+  let src = known.args.src.now in
+  let r = known.parse_validated-nodes.result in
+  let h : has_error r.1 ≡ true = grind only (known.has_error.ensures.value, known.deref.ensures.value, known.if-not-has_error.is) in
+  let er : known.err_line-error.result ≡ err_line src r.0 = grind only (known.err_line-error.ensures.value, known.deref-2.ensures.value) in
+  let be : known.before_error.result ≡ before_error r.0 = grind only (known.before_error.ensures.value, known.deref-3.ensures.value) in
+  let whole = sym (by-error (λ q. q) src r h) ∙ sym (parsed-prepared src r known.cli.result.parse_depth (ap (λ l. l.parse_depth) known.cli.ensures.value) known.parse_validated-nodes.ensures.value) in
+  let via : known.match-before_error.value ≡ prepared_before src known.err_line-error.result known.before_error.result = elim known.match-before_error.branch [
+    | inl w ↦ w.value-is ∙ ap (λ ns. record { program = none; nodes = ns; broken = true; error = known.err_line-error.result }) w.new.ensures.value
+        ∙ sym (ap (prepared_before src known.err_line-error.result) w.in-None.is)
+    | inr w ↦
+        let te : w.to_expr-program-in-Some.result ≡ a.to_expr src w.in-Some.field-0 =
+          grind only (w.to_expr-program-in-Some.ensures.value, w.deref-in-Some.ensures.value) in
+        w.value-is ∙ ap (λ o. record { program = o; nodes = w.in-Some.field-0; broken = true; error = known.err_line-error.result }) te
+          ∙ sym (ap (prepared_before src known.err_line-error.result) w.in-Some.is)
+  ] in
+  via ∙ ap (λ e. prepared_before src e known.before_error.result) er ∙ ap (prepared_before src (err_line src r.0)) be ∙ whole
+
+-- ---- `interpret_trace`, below the size bound
+
+pub interpret_trace_by-returns-else-program {𝓁} : interpret_trace_by-returns-else-program-goal {𝓁}
+interpret_trace_by-returns-else-program known =
+  let src = known.args.src.now in
+  let small : length src < 1152921504606846976 = grind only (known.if-len-ge1152921504606846976.is, known.len.ensures.value) in
+  let f = known.fields_of-value in
+  let q : prepared src ≡ record { program = none; nodes = f.nodes; broken = f.broken; error = f.error } =
+    sym known.prepare-program.ensures.value ∙ f.is ∙ ap (λ o. record { program = o; nodes = f.nodes; broken = f.broken; error = f.error }) known.in-None.is in
+  sym (ending-is src small ∙ ap ending_by q)
+
+pub interpret_trace_by-returns-else-program-clause-trace {𝓁} : interpret_trace_by-returns-else-program-clause-trace-goal {𝓁}
+interpret_trace_by-returns-else-program-clause-trace known =
+  let src = known.args.src.now in
+  let small : length src < 1152921504606846976 = grind only (known.if-len-ge1152921504606846976.is, known.len.ensures.value) in
+  let f = known.fields_of-value in
+  let q : prepared src ≡ record { program = none; nodes = f.nodes; broken = f.broken; error = f.error } =
+    sym known.prepare-program.ensures.value ∙ f.is ∙ ap (λ o. record { program = o; nodes = f.nodes; broken = f.broken; error = f.error }) known.in-None.is in
+  known.end-trace ∙ known.new-trace.ensures.value ∙ sym (trace-is src small ∙ ap trace_by q)
+
+pub interpret_trace_by-returns-else-program-clause-line {𝓁} : interpret_trace_by-returns-else-program-clause-line-goal {𝓁}
+interpret_trace_by-returns-else-program-clause-line known =
+  let src = known.args.src.now in
+  let small : length src < 1152921504606846976 = grind only (known.if-len-ge1152921504606846976.is, known.len.ensures.value) in
+  let f = known.fields_of-value in
+  let q : prepared src ≡ record { program = none; nodes = f.nodes; broken = f.broken; error = f.error } =
+    sym known.prepare-program.ensures.value ∙ f.is ∙ ap (λ o. record { program = o; nodes = f.nodes; broken = f.broken; error = f.error }) known.in-None.is in
+  known.end-line ∙ sym (line-is src small ∙ ap (line_by src) q)
+
+pub interpret_trace_by-returns {𝓁} : interpret_trace_by-returns-goal {𝓁}
+interpret_trace_by-returns known =
+  let src = known.args.src.now in
+  let small : length src < 1152921504606846976 = grind only (known.if-len-ge1152921504606846976.is, known.len.ensures.value) in
+  let f = known.fields_of-value in
+  let x = known.in-Some.field-0 in
+  let q : prepared src ≡ record { program = some x; nodes = f.nodes; broken = f.broken; error = f.error } =
+    sym known.prepare-program.ensures.value ∙ f.is ∙ ap (λ o. record { program = o; nodes = f.nodes; broken = f.broken; error = f.error }) known.in-Some.is in
+  known.ending_at.ensures.value ∙ ap (λ w. ending_at f.broken w.0) (known.run_program_at_by-ended.ensures.value ∙ ap (λ g. rn.run_program_at g x) known.fuel.ensures.value) ∙ sym (ending-is src small ∙ ap ending_by q)
+
+pub interpret_trace_by-returns-clause-trace {𝓁} : interpret_trace_by-returns-clause-trace-goal {𝓁}
+interpret_trace_by-returns-clause-trace known =
+  let src = known.args.src.now in
+  let small : length src < 1152921504606846976 = grind only (known.if-len-ge1152921504606846976.is, known.len.ensures.value) in
+  let f = known.fields_of-value in
+  let x = known.in-Some.field-0 in
+  let q : prepared src ≡ record { program = some x; nodes = f.nodes; broken = f.broken; error = f.error } =
+    sym known.prepare-program.ensures.value ∙ f.is ∙ ap (λ o. record { program = o; nodes = f.nodes; broken = f.broken; error = f.error }) known.in-Some.is in
+  known.end-trace ∙ sym (ap Process.trace known.fields_of-p.is) ∙ ap (λ w. Process.trace w.1) (known.run_program_at_by-ended.ensures.value ∙ ap (λ g. rn.run_program_at g x) known.fuel.ensures.value)
+    ∙ sym (trace-is src small ∙ ap trace_by q)
+
+pub interpret_trace_by-returns-clause-line {𝓁} : interpret_trace_by-returns-clause-line-goal {𝓁}
+interpret_trace_by-returns-clause-line known =
+  let src = known.args.src.now in
+  let small : length src < 1152921504606846976 = grind only (known.if-len-ge1152921504606846976.is, known.len.ensures.value) in
+  let f = known.fields_of-value in
+  let x = known.in-Some.field-0 in
+  let q : prepared src ≡ record { program = some x; nodes = f.nodes; broken = f.broken; error = f.error } =
+    sym known.prepare-program.ensures.value ∙ f.is ∙ ap (λ o. record { program = o; nodes = f.nodes; broken = f.broken; error = f.error }) known.in-Some.is in
+  known.end-line ∙ known.line_from-line.ensures.value ∙ ap (λ ns. line_from src ns f.error known.run_program_at_by-ended.result.2) known.deref.ensures.value
+    ∙ ap (λ w. line_from src f.nodes f.error w.2) (known.run_program_at_by-ended.ensures.value ∙ ap (λ g. rn.run_program_at g x) known.fuel.ensures.value) ∙ sym (line-is src small ∙ ap (line_by src) q)

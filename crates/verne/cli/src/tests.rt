@@ -1,7 +1,7 @@
 //! The line of the statement that stopped a run (#360), as `julia FILE` reports it.
 
 use super::{exit_code, interpret_line, render_logs, render_uncaught, report, stderr_report, Ending, ScopeError};
-use super::session::{session, wanted_file, Effect};
+use super::session::{open, step, wanted_file, Effect};
 use base::values::{Exception, VarScope};
 use expect::{eq, expect_that_pure, prove_that, Env, Failure, Log, Rng};
 
@@ -288,8 +288,24 @@ fn effects_text(effects: Vec<Effect>) -> Vec<u8> {
     out
 }
 
-/// `verne` with these arguments (the program's name first) on `src`, read from `/w/a.jl`.
-fn session_text(args: &[&[u8]], src: &[u8]) -> Vec<u8> {
+/// Every effect of a session, as the binary performs them: opened, then stepped `n` moves at a time
+/// (#921) to its end.
+#[partial]
+fn session_in(n: u64, args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>) -> Vec<Effect> {
+    let mut all: Vec<Effect> = Vec::new();
+    let mut next = Some(open(args, cwd, tags, read));
+    while let Some(stage) = next {
+        let (mut effects, rest) = step(n, stage);
+        all.append(&mut effects);
+        next = rest;
+    }
+    all
+}
+
+/// `verne` with these arguments (the program's name first) on `src`, read from `/w/a.jl`, stepped `n`
+/// moves at a time.
+#[partial]
+fn session_text_in(n: u64, args: &[&[u8]], src: &[u8]) -> Vec<u8> {
     let mut all: Vec<Vec<u8>> = Vec::new();
     for a in args {
         all.push(a.to_vec());
@@ -297,21 +313,26 @@ fn session_text(args: &[&[u8]], src: &[u8]) -> Vec<u8> {
     let read: Option<Vec<u8>> = Some(src.to_vec());
     let cwd: Option<Vec<u8>> = Some(b"/w".to_vec());
     let tags: Vec<Vec<u8>> = Vec::new();
-    effects_text(session(&all, &cwd, &tags, &read))
+    effects_text(session_in(n, &all, &cwd, &tags, &read))
+}
+
+/// `verne` with these arguments on `src`, stepped as the binary steps it.
+#[partial]
+fn session_text(args: &[&[u8]], src: &[u8]) -> Vec<u8> {
+    session_text_in(65536, args, src)
 }
 
 /// The evaluator option (#1566): `--machine` and `--recursion` before the file run it by the machine
-/// or the recursion, with the same effects as no option: calls, a throw inside them, and a warning;
-/// `--help` writes the usage to stdout and exits 0; an option with no file is the usage error.
+/// or the recursion, with the same effects as no option, however few moves each step makes (#921):
+/// calls, a throw inside them, and a warning; `--help` writes the usage to stdout and exits 0; an option
+/// with no file is the usage error.
 #[test]
 #[partial]
 fn the_evaluator_option() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
-        total_if { ⊤ }
-    {
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
         let programs: [&[u8]; 3] = [
             b"f(n) = n < 2 ? n : f(n - 1) + f(n - 2)\nprintln(f(15))\n",
             b"g(n) = n == 0 ? 1 \xc3\xb7 0 : g(n - 1)\nprint(1)\ng(40)\nprint(2)\n",
@@ -320,7 +341,11 @@ fn the_evaluator_option() -> u8
         for src in programs {
             let plain = session_text(&[b"verne", b"a.jl"], src);
             expect_that_pure!(log, session_text(&[b"verne", b"--machine", b"a.jl"], src), eq(plain.clone()));
-            expect_that_pure!(log, session_text(&[b"verne", b"--recursion", b"a.jl"], src), eq(plain));
+            expect_that_pure!(log, session_text(&[b"verne", b"--recursion", b"a.jl"], src), eq(plain.clone()));
+            for n in [1u64, 3] {
+                expect_that_pure!(log, session_text_in(n, &[b"verne", b"--machine", b"a.jl"], src), eq(plain.clone()));
+                expect_that_pure!(log, session_text_in(n, &[b"verne", b"a.jl"], src), eq(plain.clone()));
+            }
         }
         let help = session_text(&[b"verne", b"--help"], b"");
         expect_that_pure!(log, help.starts_with(b"write 1 usage: verne [--machine | --recursion] FILE\n"), eq(true));
