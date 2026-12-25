@@ -15,11 +15,24 @@ What I had read: the brief, the shared rules, the toy (`BootKernel.jl`), its loa
 | F7 | The likeliest cause of failures | definitions of types and methods at run time (`_typebody!`, partitions of bindings, world ages), not printing |
 | F8 | The likeliest thing to be stuck on | type intersection, and the layout of a new type |
 
+**Against the result** (added at the end):
+
+| | Guess | Result |
+|---|---|---|
+| F1 | 80 to 150 MB, under 0.2 s, about 25,000 methods | 145 MB (27 MB of it answers of inference), 0.08 to 0.25 s, 27,539 methods |
+| F2 | 99.5%, none wrong, under 40 given up | all 7,589, none given up |
+| F3 | 3 rows of 60 wrong at the first fuzz run | **can't be scored:** I didn't write down the first run. The first one that I kept has 82 rows and none wrong; a later change broke `fma`, and the fuzzer found it |
+| F4 | by 17:00 UTC | 11:58 |
+| F5 | 165 of 204 | 204 |
+| F6 | 60 ns a step | 17 to 40 ns, a hint on a busy machine |
+| F7 | definitions of types and methods at run time | wrong: single missing C functions and forms, then type intersection |
+| F8 | type intersection, and the layout of a new type | half right: 8 of the last 10 programs waited for intersection; layouts went well |
+
 ## Where it stands
 
 **@COUNT@** The counts on the way: 1 (11:58 UTC), 27, 34, 138, 165, 177, 193, 194 (12:40), 204 (12:47).
 
-A program's text goes in, and nothing of Julia runs beside the kernel: `Base.include_string` reads it with Julia's own parser and lowerer (JuliaSyntax and JuliaLowering, from the image), and the kernel steps through their lowered code as through everything else. What is still borrowed is in [LEDGER.md](LEDGER.md).
+A program's text goes in, and nothing of Julia runs beside the kernel: `Base.include` reads it with Julia's own parser and lowerer (JuliaSyntax and JuliaLowering, from the image), and the kernel steps through their lowered code as through everything else. What is still borrowed is in [LEDGER.md](LEDGER.md).
 
 **Beyond the 204 the kernel isn't free of wrong answers.** An agent that was told to break it found 38 programs of its 173 for which the kernel of 12:51 printed something else without stopping. What became of them, and what a second agent found, is under [Red team](#red-team).
 
@@ -44,7 +57,7 @@ Nothing of the kernel is proved. What ran:
 
 - **The count:** `python3 crates/verne/kernel/check.py KERNEL IMAGE JULIA --native FOLDER tests/conformance/run tests/conformance/unsupported`. It compares standard output, and the first line of the exception that ended the program, as the toy's `check.py` does, with rc1 at `-O1`. A stop after output that rc1 doesn't print counts as wrong.
 - **Primitives:** 1,012,905 and 810,336 cases against rc1's compiled code and 858,455 against its C functions, no mismatch; about 2% have a NaN whose bits rc1 leaves to chance, and there any NaN counts as right. `tests/intrinsics/run.sh SEED SCALE MODE`.
-- **Base's elementary functions:** 57 functions of one and 16 of two arguments, on `Float64`, `Float32` and `Float16`, bit for bit: `tests/math/sweep.sh KERNEL IMAGE JULIA OUT COUNT`.
+- **Base's elementary functions:** 54 functions of one and 16 of two arguments, on `Float64`, `Float32` and `Float16`, bit for bit: `tests/math/sweep.sh KERNEL IMAGE JULIA OUT COUNT`.
 - **Types:** 432,705 questions right (`apply_type`, supertypes, layouts, flags), none wrong, 8 unanswered; all 47,875 parametric types of the image, made again from their parameters; 860,071 random pairs each for subtype, equality and specificity, and 83,017 intersections, none wrong.
 - **The choice of methods:** 7,589 of the 7,589 recorded choices.
 - **The order of `methods(f)`:** 7,289 names of Base with `Vararg{Any}`, 38,818 narrower questions, and 52,095 lists of random programs that add, replace and delete methods: none differs.
@@ -83,6 +96,7 @@ Nothing of the kernel is proved. What ran:
 - *A generator in the exporter leaked its own closures into the image*, so that `#1` was `#2`.
 - *`objectid` of small values*: sign-extended where C has none. The proved `base::objectid` had it right, and is used now.
 
+- *Equal types with one address.* "No program can tell them apart" stood in the code as a reason, and it was wrong. It cost wrong printing, wrong inference and some doubt about type intersection, which was right.
 - *A stub that lied:* `atexit` hooks, finalizers and `exit(n)` were accepted and forgotten, `readline()` gave an end of file, `Symbol("a\\0b")` was cut at the zero. All three broke my own rule about stubs, and I hadn't noticed: the 204 programs never ask.
 - *`fma` by openlibm's algorithm.* It isn't correctly rounded near powers of two and near zero, and rc1's compiled code uses the processor's. The fuzzer found it within the hour, because I ran it again after the change.
 - *The checker's cache of rc1's results went by file name*, and hid that my own script for rc1's side used up two closure numbers in `Main`. It goes by content now.
@@ -90,8 +104,37 @@ Nothing of the kernel is proved. What ran:
 
 ## Red team
 
-@RED@
+Two fresh Opus agents, each with the claim and the files and without my reasons, were asked to break "it never prints a wrong answer". Both did.
+
+**The first** (kernel of 12:51 UTC, 173 programs): 38 printed something else without a stop. The causes, by weight: stubs that lied (`atexit`, finalizers, `exit(n)`, `readline`), `muladd` rounded once where rc1 rounds twice, the order of `methods(f)`, compiled code's NaN bits, weak checks of atomic orderings, `Sys.MACHINE`. All fixed or turned into a stop. @RED1@
+
+**The second** (kernel of 14:10, 159 programs, other corners): 35 differed. Eleven causes:
+
+| | What | Now |
+|---|---|---|
+| W1 | `:(x in y)` printed as `in(x, y)`: the two words had no precedence in the table | fixed |
+| W2, W3 | `@__FILE__` relative, `Base.source_path()` empty, and with them **`include("sub.jl")` looked in the wrong folder** | fixed: a program starts through `Base.include` |
+| W4 | `current_exceptions(task)` gave the current task's | fixed |
+| W5 | `exit` in an exit hook after another task had called `exit`: rc1 goes on with the program | stops |
+| W6, W7 | `invoke`: errors of other types and texts, a crash for `invoke(f, 1)` | fixed, now line by line from C |
+| W8 | **types that are `===` were taken for one another in calls**, and `T.var` told them apart; the same mistake made inference throw inside `methods` of a factorization | fixed: only the call cache's keys are shared |
+| W9, W10 | atomic orderings of fields and globals not checked | fixed, from C |
+| W11 | too few or too many arguments of a builtin; one read a register of an earlier call | fixed: one table of counts |
+
+@RED2@
+
+**What it says of the method.** The 204 programs test the common path of nearly everything and the edges of nearly nothing. Both agents found in half an hour what 204 green programs hid, and most of it was in the checks that C code makes before it does its work. So: a port of a C function starts with its checks, and a count of programs is no measure of wrong answers.
+
+**What is left and known** (rc1 itself leaves it to chance or to its optimizer):
+
+- `@inbounds` with an index that is out of bounds: rc1 reads past the end, the kernel throws a `BoundsError`.
+- Two literals in one compiled statement that are `===`, but have type variables of their own: rc1's compiler merges them, which shows in how Base prints an alias.
+- `Core._svec_len(1)` and the like, where compiled code checks nothing.
+- Which of two threads prints first.
+- Fields that were never set (`undef` numbers): 0 here, anything in rc1.
 
 ## Next step
 
-@NEXT@
+- **The remaining stops, by how often they were met:** `BigFloat` (MPFR), backtraces, `llvmcall` (seven short texts of LLVM code for `rand` of a long array), memory counts, `macroexpand` for macros with names of their own.
+- **Fewer loans:** build the image from `Core` alone by running `Base`'s source on the kernel. The lowerer runs, definitions of types and methods run; what is missing is `Core`'s own start (`boot.jl`) and a day of machine time at 25 ns a step, or native code for the call path.
+- **A judge for `definition`:** the kernel and the definition answer the same questions. A comparison of the two on random calls of the primitives and of method choice costs little, and would find in each what rc1's own noise hides.
