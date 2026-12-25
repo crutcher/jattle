@@ -79,6 +79,8 @@ add one. `tools/typescript/src/profiles.ts` reads them: `expectation --profile P
 a profile reads, `command P` the Julia it runs (refused for a profile with no binary, such as `arm64`,
 or for a binary that isn't the profile's by version and commit), and `check`, in presubmit, holds the
 reference to `tools/reference_julia` and every `X@P` file to a known profile and a real difference.
+`tests/conformance/regenerate.sh --profile P` records a profile's expectations, only where they differ.
+The checkers read the reference's expectations until #1930 gives them the option.
 
 The reference stays the official binary. A patched build is never the reference by default: its
 expectations sit beside the reference's, and the maintainer decides if that ever changes.
@@ -133,7 +135,7 @@ merged`; `syntax_errors/`: `paths`; `reports/`: `paths frames`). One library,
 `tools/shell/compare_julia.sh` and `tools/python/binary_check.py`, and says exactly what each does.
 `merged` is the merged-stream mode: stdout and stderr through one pipe, in the order they happen (#957),
 up to Julia's first `ERROR: `, recorded as `.merged` where that holds more than stdout alone.
-`structure` is #1537's, and refused until it is built.
+`structure` is the relation of "Structural result tests", below.
 
 **Float and exact tests** (the maintainer, on #923, 2026-12-24; #1634). Julia doesn't give one answer
 for some float intrinsics even on the reference profile: run at top level, or called as a value, an
@@ -203,6 +205,27 @@ The printed result is read back into a tree (Julia's `show` output is Julia synt
 corpus uses), unordered containers are put in a canonical order, floats are compared by their bits, and
 the trees are compared. A test opts in with `# compare: structure`. Tolerances are never implied: a
 float compared within a tolerance is a named relation, written out.
+
+As built (#1537): `structure` is a relation of the Relation class, between the two sides, applied by
+`compare.ts`'s `agree` as `float` is (`tools/typescript/lib/structure.ts`, which says what a value line
+may hold).
+- **By line.** A line that is one value in `show`'s syntax on both sides is compared by its tree. Every
+  other line is compared byte for byte, and a value never agrees with text.
+- **What is reordered:** the arguments of a `Dict` or an `IdDict`, and the elements of the vector a
+  `Set` is written with, at any depth. A vector, a tuple and a struct's fields keep their order.
+- **What is exact:** a float is its bits at its type, an integer its value at its kind (`0x01` isn't
+  `1`). So `structure` and `float` don't go together: a program is one or the other.
+- **What isn't compared:** spaces between a value's parts (`Dict{K,V}` against `Dict{K, V}`).
+- **The reader is held to Julia's parser.** `compare.ts structure-check`, in the full presubmit, reads
+  every line of `tests/conformance/structure_cases.txt`, of two recorded runs of one program whose
+  `Dict` Julia orders by address, and of each `structure` program's expectations, and checks that
+  every line the reader takes for a value, `Meta.parse` reads as the same tree
+  (`tools/julia/structure_trees.jl`). The reader reads fewer spellings than Julia does; a line it
+  leaves as text is compared byte for byte, the stricter way.
+- **Regenerating** keeps a `structure` program's expectation where the new output agrees with it by
+  the relation, so a run-to-run order doesn't rewrite the file.
+- **In-process,** `run_check` (Rattle) compares a `structure` program byte for byte, which is
+  stricter: it has no reader yet (#1929). The binary's check applies the relation.
 
 ## Names that depend on history
 
