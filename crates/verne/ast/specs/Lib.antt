@@ -24,6 +24,7 @@ from Rattle.syntax.types use StringLit, CharLit, Cmdstring
 from Rattle.syntax.specs.Validate use string_value, char_value
 from Rattle.lexer.types use Integer, HexInt, OctInt, BinInt, Float, Float32, BoolLiteral, Eq, Question, KwIf, KwElseif, KwFor, KwLet, KwIn, ColonColon, KwFunction, KwStruct
 from Rattle.lexer.types use Dot, Prime, KwDo, Arrow, KwVar, KwModule, KwLocal, KwGlobal, KwConst, KwWhere, KwQuote, KwTry, KwCatch, KwElse, KwFinally
+from Rattle.lexer.types use KwDoc, KwReturn
 from Rattle.syntax.specs.Literal use IntLiteral, int_literal
 from Rattle.syntax.specs.Validate use Scaled, scaled, kind_of, sign_width, minus
 from Rattle.syntax.specs.Stream use same, is_trivia
@@ -31,13 +32,15 @@ from Rattle.syntax.specs.Classes use same_head
 
 -- A literal's value: an integer literal's (whether it is negative, and its magnitude), a float
 -- literal's (whether it is a Float32, whether it is negative, and its magnitude), a Bool's, a
--- string's bytes, or a character's 32 bits (Julia's `Char`: its bytes left-aligned, #70).
+-- string's bytes, or a character's 32 bits (Julia's `Char`: its bytes left-aligned, #70); or the
+-- value `nothing`, which no literal writes but `(return nothing)` holds (#296 layer 6).
 pub data Lit : Type 0 where
   int : Bool → IntLiteral → Lit
   float : Bool → Bool → Scaled → Lit
   bool : Bool → Lit
   str : List ℕ → Lit
   char : ℕ → Lit
+  nothing : Lit
 
 -- Where a node is in the source (#360): its first byte, and the byte after its last.
 pub record Span : Type 0 where
@@ -58,6 +61,9 @@ pub data Expr : Type 0 where
   -- Julia's `QuoteNode` (#296 layer 6): `a.b`'s second argument, and a quote of one name or literal
   -- (`:x`). It has no span of its own: what it holds has one.
   quoted : Expr → Expr
+  -- Julia's `GlobalRef`: a module's name and a name in it, with the node's span. JuliaSyntax makes
+  -- `Core.@cmd` and `Core.@doc` (#296 layer 6).
+  global_ref : List ℕ → List ℕ → Span → Expr
 
 -- A head's rule (#296): one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows.
 -- `rule_of` gives each head its own.
@@ -125,6 +131,12 @@ pub data Rule : Type 0 where
   r_dot : Rule
   -- A quote of one name or literal is a `QuoteNode`; `:(.=)` is `:.=`.
   r_quote : Rule
+  -- A command, ``` `ls` ```, is `Core.@cmd`'s call on its string.
+  r_cmd : Rule
+  -- A docstring before an expression is `Core.@doc`'s call on both.
+  r_doc : Rule
+  -- `return` alone returns `nothing`.
+  r_return : Rule
 
 -- `f` applied to the arguments, the first first.
 -- How many nodes an expression has: a measure for recursion over it.
@@ -135,6 +147,7 @@ size (head _ _) = 1
 size kw = 1
 size (named _ _) = 1
 size (quoted e) = size e + 1
+size (global_ref _ _ _) = 1
 size (app f a) = size f + size a + 1
 
 abbrev pub apply : Expr → List Expr → Expr
@@ -407,7 +420,7 @@ args_rule n sp args = let r = row_of n in node n.head sp (reorder r.params_at (f
 -- A custom command macro's string, `c` in ``c`a` ``: its `cmdstring`, which is Julia's `@cmd` call,
 -- is the string it holds (`_node_to_expr`'s fixup, when the first child is a `CmdMacroName`).
 abbrev pub uncmd : Expr → Expr
-uncmd (app (head h hs) x) = cond (same_head h Cmdstring) x (app (head h hs) x)
+uncmd (app (app (head h hs) r) x) = cond (same_head h Macrocall) x (app (app (head h hs) r) x)
 uncmd e = e
 
 abbrev pub cmd_fix : Node → List Expr → List Expr
@@ -786,6 +799,47 @@ abbrev pub quote_expr : Node → Span → List Expr → Expr
 quote_expr n sp (a ∷ []) = cond (atom (quote_fix n a)) (quoted (quote_fix n a)) (node n.head sp (quote_fix n a ∷ []))
 quote_expr n sp args = node n.head sp args
 
+-- ---- Leaf values (#296 layer 6): `GlobalRef` and `nothing`
+
+-- A name in `Core`, as a `GlobalRef`.
+abbrev pub core_ref : List ℕ → Span → Expr
+core_ref t sp = global_ref (bytes "Core") t sp
+
+-- A command, ``` `ls` ```: `Core.@cmd`'s call on its string, its chunks joined as a string's are
+-- (`_string_to_Expr`). A command's `$` isn't an interpolation, so the string is one chunk.
+abbrev pub cmd_expr : Span → List Expr → Expr
+cmd_expr sp args = node Macrocall sp (core_ref (bytes "@cmd") sp ∷ string_of StringLit sp (join_strs args) ∷ [])
+
+-- A docstring before an expression: `Core.@doc`'s call on both.
+abbrev pub doc_expr : Span → List Expr → Expr
+doc_expr sp args = node Macrocall sp (core_ref (bytes "@doc") sp ∷ args)
+
+-- `return` alone returns the value `nothing`.
+abbrev pub return_expr : Head → Span → List Expr → Expr
+return_expr h sp [] = node h sp (lit nothing sp ∷ [])
+return_expr h sp args = node h sp args
+
+-- A field of a `struct`'s body: a docstring's `Core.@doc` call is spliced into the docstring and the
+-- field, as `Expr` has no `@doc` in a `struct`.
+abbrev pub doc_parts : Expr → List Expr
+doc_parts (app (app (app (head h hs) (global_ref m t ts)) a) b) =
+    cond (same_head h Macrocall && same_text m (bytes "Core") && same_text t (bytes "@doc")) (a ∷ b ∷ [])
+      (app (app (app (head h hs) (global_ref m t ts)) a) b ∷ [])
+doc_parts e = e ∷ []
+
+abbrev pub splice_docs : List Expr → List Expr
+splice_docs [] = []
+splice_docs (f ∷ rest) = doc_parts f ++ splice_docs rest
+
+-- A `struct`'s body, its fields' docstrings spliced.
+abbrev pub undoc : Expr → Expr
+undoc b = cond (has_head Block b) (apply (spine b).0 (splice_docs (spine b).1)) b
+
+-- A `struct`'s arguments, its name and its body.
+abbrev pub body_docs : List Expr → List Expr
+body_docs (a ∷ b ∷ rest) = a ∷ undoc b ∷ rest
+body_docs args = args
+
 -- ---- The table (#296): every head's rule, in one place
 
 -- Which head is which rule: JuliaSyntax's `_node_to_expr`, a branch each, and `r_plain` for a head
@@ -823,7 +877,10 @@ rule_of n =
                                                         (cond (same_head n.head Ncat || same_head n.head Nrow || same_head n.head TypedNcat) r_ncat
                                                           (cond (same_head n.head (HeadToken Dot)) r_dot
                                                             (cond (same_head n.head (HeadToken KwQuote)) r_quote
-                                                              r_plain)))))))))))))))))))))))))))))
+                                                              (cond (same_head n.head Cmdstring) r_cmd
+                                                                (cond (same_head n.head (HeadToken KwDoc)) r_doc
+                                                                  (cond (same_head n.head (HeadToken KwReturn)) r_return
+                                                                    r_plain))))))))))))))))))))))))))))))))
 
 -- A node by its rule, from its arguments in source order; `c` is its first child (`firstchildhead`,
 -- whose kind and flags some rules read), or the node itself if it has none.
@@ -847,7 +904,7 @@ rewrite r_catch n c sp args = catch_expr n c sp args
 rewrite r_try n c sp args = try_expr n sp args
 rewrite r_dots n c sp args = sym (dots_name n.flags) sp
 rewrite r_short_fn n c sp args = short_fn sp args
-rewrite r_struct n c sp args = struct_expr n sp args
+rewrite r_struct n c sp args = struct_expr n sp (body_docs args)
 rewrite r_if n c sp args = node (HeadToken KwIf) sp args
 rewrite r_op_eq n c sp args = op_eq false n.head sp args
 rewrite r_elseif n c sp args = node n.head sp (first_arg (first_rule r_elseif sp) args)
@@ -859,6 +916,9 @@ rewrite r_filter n c sp args = filter_expr (node n.head sp args)
 rewrite r_ncat n c sp args = ncat_rule n sp args
 rewrite r_dot n c sp args = dot_expr n.head sp args
 rewrite r_quote n c sp args = quote_expr n sp args
+rewrite r_cmd n c sp args = cmd_expr sp args
+rewrite r_doc n c sp args = doc_expr sp args
+rewrite r_return n c sp args = return_expr n.head sp args
 
 -- An inner node, from its arguments in source order and its first child, `c`.
 abbrev pub inner_expr : Node → Node → Span → List Expr → Expr

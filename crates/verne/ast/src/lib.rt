@@ -38,6 +38,8 @@ pub enum Lit {
     Str(Vec<u8>),
     /// A character's 32 bits: Julia's `Char`, its bytes left-aligned, invalid ones too (#70).
     Char(u32),
+    /// The value `nothing`, which `(return nothing)` holds (#296 layer 6).
+    Nothing,
 }
 
 impl Model for Lit {
@@ -47,6 +49,7 @@ impl Model for Lit {
     ghost Bool = { specs.bool };
     ghost Str = { specs.str };
     ghost Char = { specs.char };
+    ghost Nothing = { specs.nothing };
 }
 
 /// Where a node is in the source (`specs.Span`, #360): its first byte, and the byte after its last.
@@ -79,6 +82,9 @@ pub enum Expr {
     /// Julia's `QuoteNode` (#296 layer 6): `a.b`'s second argument, and a quote of one name or
     /// literal (`:x`).
     Quoted(Box<Expr>),
+    /// Julia's `GlobalRef`: a module's name and a name in it, with the node's span (`Core.@cmd`,
+    /// `Core.@doc`).
+    GlobalRef(Vec<u8>, Vec<u8>, Span),
 }
 
 impl Model for Expr {
@@ -90,6 +96,7 @@ impl Model for Expr {
     ghost App = { λ pair. specs.app pair.0 pair.1 };
     ghost Named = { specs.named };
     ghost Quoted = { specs.quoted };
+    ghost GlobalRef = { specs.global_ref };
 }
 
 /// A literal, copied.
@@ -102,6 +109,7 @@ pub fn copy_lit(l: &Lit) -> Lit
         Lit::Bool(b) => Lit::Bool(*b),
         Lit::Str(s) => Lit::Str(s.clone()),
         Lit::Char(c) => Lit::Char(*c),
+        Lit::Nothing => Lit::Nothing,
     }
 }
 
@@ -117,6 +125,7 @@ pub fn copy_expr(e: &Expr) -> Expr
         Expr::App(p) => Expr::App(Box::new((copy_expr(&p.0), copy_expr(&p.1)))),
         Expr::Named(t, sp) => Expr::Named(t.clone(), *sp),
         Expr::Quoted(x) => Expr::Quoted(Box::new(copy_expr(x))),
+        Expr::GlobalRef(m, t, sp) => Expr::GlobalRef(m.clone(), t.clone(), *sp),
     }
 }
 
@@ -344,6 +353,12 @@ pub enum Rule {
     Dot,
     /// A quote of one name or literal is a `QuoteNode`; `:(.=)` is `:.=`.
     Quote,
+    /// A command is `Core.@cmd`'s call on its string.
+    Cmd,
+    /// A docstring before an expression is `Core.@doc`'s call on both.
+    Doc,
+    /// `return` alone returns `nothing`.
+    Return,
 }
 
 impl Model for Rule {
@@ -379,6 +394,9 @@ impl Model for Rule {
     ghost Ncat = { specs.r_ncat };
     ghost Dot = { specs.r_dot };
     ghost Quote = { specs.r_quote };
+    ghost Cmd = { specs.r_cmd };
+    ghost Doc = { specs.r_doc };
+    ghost Return = { specs.r_return };
 }
 
 /// A node's rule: the table (`specs.rule_of`).
@@ -478,6 +496,15 @@ pub fn rule_of(n: &Node) -> Rule
     if same_head(h, Head::Token(Kind::KwQuote)) {
         return Rule::Quote;
     }
+    if same_head(h, Head::Cmdstring) {
+        return Rule::Cmd;
+    }
+    if same_head(h, Head::Token(Kind::KwDoc)) {
+        return Rule::Doc;
+    }
+    if same_head(h, Head::Token(Kind::KwReturn)) {
+        return Rule::Return;
+    }
     Rule::Plain
 }
 
@@ -506,7 +533,7 @@ fn inner_expr(n: &Node, c: &Node, sp: Span, rev: Vec<Expr>) -> Expr
         Rule::Try => try_expr(n, sp, rev),
         Rule::Dots => Expr::Sym(dots_name(n.flags), sp),
         Rule::ShortFn => short_fn(sp, rev),
-        Rule::Struct => struct_expr(n, sp, rev),
+        Rule::Struct => struct_expr(n, sp, body_docs(rev)),
         Rule::If => fold(Expr::Head(Head::Token(Kind::KwIf), sp), rev),
         Rule::OpEq => op_eq(false, n.head, sp, rev),
         Rule::Elseif => first_node(First::Elseif, n.head, sp, rev),
@@ -518,6 +545,9 @@ fn inner_expr(n: &Node, c: &Node, sp: Span, rev: Vec<Expr>) -> Expr
         Rule::Ncat => ncat_node(n, sp, rev),
         Rule::Dot => dot_expr(n.head, sp, rev),
         Rule::Quote => quote_expr(n, sp, rev),
+        Rule::Cmd => cmd_expr(sp, rev),
+        Rule::Doc => doc_expr(sp, rev),
+        Rule::Return => return_expr(n.head, sp, rev),
     }
 }
 
@@ -1314,8 +1344,18 @@ fn uncmd(e: Expr) -> Expr
         Expr::App(p) => {
             let (f, x) = *p;
             match f {
-                Expr::Head(h, hs) => {
-                    if same_head(h, Head::Cmdstring) { x } else { Expr::App(Box::new((Expr::Head(h, hs), x))) }
+                Expr::App(q) => {
+                    let (g, r) = *q;
+                    match g {
+                        Expr::Head(h, hs) => {
+                            if same_head(h, Head::Macrocall) {
+                                x
+                            } else {
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(h, hs), r))), x)))
+                            }
+                        }
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, r))), x))),
+                    }
                 }
                 other => Expr::App(Box::new((other, x))),
             }
@@ -2113,6 +2153,139 @@ fn quote_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
         Expr::Quoted(Box::new(b))
     } else {
         Expr::App(Box::new((Expr::Head(n.head, sp), b)))
+    }
+}
+
+// ---- Leaf values (#296 layer 6): `GlobalRef` and `nothing`
+
+/// A name in `Core`, as a `GlobalRef` (`specs.core_ref`).
+fn core_ref(t: &[u8], sp: Span) -> Expr
+    ensures { result ≡ specs.core_ref t.now sp }
+{
+    Expr::GlobalRef(b"Core".to_vec(), t.to_vec(), sp)
+}
+
+/// A command, from its chunks given the latest first (`specs.cmd_expr`): `Core.@cmd`'s call on its
+/// string.
+fn cmd_expr(sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.cmd_expr sp (reverse rev) }
+{
+    let s = string_node(Head::StringLit, sp, rev);
+    let f = Expr::App(Box::new((Expr::Head(Head::Macrocall, sp), core_ref(b"@cmd", sp))));
+    Expr::App(Box::new((f, s)))
+}
+
+/// A docstring before an expression, given the latest first (`specs.doc_expr`): `Core.@doc`'s call on
+/// both.
+fn doc_expr(sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.doc_expr sp (reverse rev) }
+{
+    fold(Expr::App(Box::new((Expr::Head(Head::Macrocall, sp), core_ref(b"@doc", sp)))), rev)
+}
+
+/// `return`, from its arguments given the latest first (`specs.return_expr`): alone, it returns
+/// `nothing`.
+fn return_expr(h: Head, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.return_expr h sp (reverse rev) }
+{
+    if rev.len() == 0 {
+        return Expr::App(Box::new((Expr::Head(h, sp), Expr::Lit(Lit::Nothing, sp))));
+    }
+    fold(Expr::Head(h, sp), rev)
+}
+
+/// A field of a `struct`'s body onto `out` (`specs.doc_parts`): a docstring's `Core.@doc` call as the
+/// docstring and the field.
+fn doc_parts(e: Expr, out: &mut Vec<Expr>)
+    ensures { out.new ≡ out.old ++ specs.doc_parts e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, b) = *p;
+            match f {
+                Expr::App(q) => {
+                    let (g, a) = *q;
+                    match g {
+                        Expr::App(r) => {
+                            let (h, m) = *r;
+                            match h {
+                                Expr::Head(hd, hs) => match m {
+                                    Expr::GlobalRef(md, t, ts) => {
+                                        if same_head(hd, Head::Macrocall) & same_text(&md, b"Core") & same_text(&t, b"@doc") {
+                                            out.push(a);
+                                            out.push(b);
+                                        } else {
+                                            let r2 = Expr::App(Box::new((Expr::Head(hd, hs), Expr::GlobalRef(md, t, ts))));
+                                            out.push(Expr::App(Box::new((Expr::App(Box::new((r2, a))), b))));
+                                        }
+                                    }
+                                    other => {
+                                        let r2 = Expr::App(Box::new((Expr::Head(hd, hs), other)));
+                                        out.push(Expr::App(Box::new((Expr::App(Box::new((r2, a))), b))));
+                                    }
+                                },
+                                other => {
+                                    let r2 = Expr::App(Box::new((other, m)));
+                                    out.push(Expr::App(Box::new((Expr::App(Box::new((r2, a))), b))));
+                                }
+                            }
+                        }
+                        other => out.push(Expr::App(Box::new((Expr::App(Box::new((other, a))), b)))),
+                    }
+                }
+                other => out.push(Expr::App(Box::new((other, b)))),
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+/// A `struct` body's fields, given the latest first, in source order with their docstrings spliced
+/// (`specs.splice_docs`).
+fn splice_docs(rev: Vec<Expr>) -> Vec<Expr>
+    ensures { result ≡ specs.splice_docs (reverse rev) }
+{
+    let mut rest = rev;
+    let mut out: Vec<Expr> = Vec::new();
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(f) => doc_parts(f, &mut out),
+            None => {}
+        }
+    }
+    out
+}
+
+/// A `struct`'s body, its fields' docstrings spliced (`specs.undoc`).
+fn undoc(b: Expr) -> Expr
+    ensures { result ≡ specs.undoc b }
+{
+    if !has_head(Head::Block, &b) {
+        return b;
+    }
+    let (h, rev) = spine(b);
+    apply_all(h, splice_docs(rev))
+}
+
+/// A `struct`'s arguments, given the latest first, its body's docstrings spliced (`specs.body_docs`).
+fn body_docs(rev: Vec<Expr>) -> Vec<Expr>
+    ensures { reverse result ≡ specs.body_docs (reverse rev) }
+{
+    let n = rev.len();
+    if n < 2 {
+        return rev;
+    }
+    let mut rest = rev;
+    match rest.pop() {
+        Some(a) => match rest.pop() {
+            Some(b) => {
+                rest.push(undoc(b));
+                rest.push(a);
+                rest
+            }
+            None => Vec::new(),
+        },
+        None => Vec::new(),
     }
 }
 

@@ -680,9 +680,11 @@ def gen_m5_program(c):
 def gen_def_program(c):
     """Function definitions (#656), for ast's conversion: `function f(args) body end`, the short form
     `f(args) = body` (whose body JuliaSyntax wraps in a block unless it is one), `function f end`, with
-    arguments plain or annotated (`x::Int`), a return type, `return`, and calls; the bodies M4's
-    expressions or M5's statements. And type definitions (#740): `abstract type`, with and without a
-    supertype, and `struct` and `mutable struct`, with fields plain or typed, on one line or several."""
+    arguments plain or annotated (`x::Int`), a return type, `return` with a value or alone (`(return
+    nothing)`, #296 layer 6), and calls; the bodies M4's expressions or M5's statements. And type
+    definitions (#740): `abstract type`, with and without a supertype, and `struct` and `mutable struct`,
+    with fields plain or typed, on one line or several, some with docstrings (spliced, layer 6). A
+    definition may have a docstring (`Core.@doc`'s call, layer 6)."""
     fname = lambda: [b"f", b"g", b"+", b"h2"][c.draw(3)]
     arg = lambda: [b"x", b"y", b"x::Int", b"y::Any", b"z::T"][c.draw(4)]
     expr = lambda: m4_expr(c, c.draw(2))
@@ -694,7 +696,9 @@ def gen_def_program(c):
         return s + b"::Int" if c.draw(3) == 0 else s
 
     def body():
-        k = c.draw(3)
+        k = c.draw(4)
+        if k == 4:
+            return [b"return", b"x; return"][c.draw(1)]
         if k == 0:
             return b"return " + expr()
         if k == 1:
@@ -709,12 +713,18 @@ def gen_def_program(c):
         if c.draw(1) == 0:
             return b"abstract type " + t + sup + b" end"
         word = [b"struct ", b"mutable struct "][c.draw(1)]
-        field = lambda: [b"a", b"b::Int", b"c::T", b"d::Any"][c.draw(3)]
         fsep = [b"; ", b"\n"][c.draw(1)]
+        # A docstring before a field needs a newline after it.
+        doc = lambda: [b"", b'"doc"\n', b'"""\n  d\n  """\n', b'"d $x"\n'][c.draw(3)] if fsep == b"\n" else b""
+        field = lambda: doc() + [b"a", b"b::Int", b"c::T", b"d::Any"][c.draw(3)]
         return word + t + sup + b"".join(fsep + field() for _ in range(c.draw(2))) + fsep + b"end"
 
     def stmt():
-        k = c.draw(5)
+        k = c.draw(6)
+        if k == 6:
+            # A docstring before a definition: `Core.@doc`'s call on both.
+            return [b'"doc"\n', b'"doc" ', b'"""\ndoc\n"""\n'][c.draw(2)] + [typedef, lambda: sig() + b" = " + body(),
+                                                                             lambda: fname()][c.draw(2)]()
         if k == 4:
             return typedef()
         if k == 0:
@@ -873,9 +883,11 @@ def gen_name_program(c):
         m = [b"@m", b"@.", b"@show", b"@A.m", b"A.@m", b"@A.B.m", b"A.@.", b"@A.:m"][c.draw(7)]
         k = c.draw(4)
         if k == 4:
-            # String and command macros; `A.c`…`` keeps Julia's `@cmd` call, which waits on GlobalRef.
-            quote = [b'"', b"`", b'"""'][c.draw(2)]
-            return name() + quote + [b"a", b"x y", b"a\\b", b""][c.draw(3)] + quote
+            # String and command macros, through a dotted name too (``A.c`a` `` keeps Julia's `Core.@cmd`
+            # call, a `GlobalRef`, layer 6), and bare commands.
+            quote = [b'"', b"`", b'"""', b"```"][c.draw(3)]
+            prefix = [name(), b"A." + name(), b""][c.draw(2)] if quote in (b"`", b"```") else name()
+            return prefix + quote + [b"a", b"x y", b"a\\b", b"", b"ls $x"][c.draw(4)] + quote
         if k == 0:
             return m
         if k == 1:
