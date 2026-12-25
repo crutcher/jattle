@@ -28,7 +28,7 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 | `messages` | `token_error`: the message of each error token kind, with Julia's `repr` of the character (`repr_char`) or invalid bytes (`repr_invalid`) it names. For `validate_tokens` (#92). |
 | `shape` | `well_formed`: whether nodes in postorder are one tree over the source (`specs/Tree.antt`). Proved equal to the spec; the difftest runs it on every parse (#21). |
 | `align` | `aligned`: whether a parse's leaves follow its tokens (`specs/Align.antt`): each token a run of leaves whose spans add up to its length, one of them of its kind (`steal` moves bytes into a leaf of another kind), or two tokens glued into one leaf (a signed number). Proved equal to the spec; the difftest runs it on every parse (#634). |
-| `escapes` | `unescape`: the escapes of character and string literals (`unescape_range`), as the bytes they stand for and a diagnostic for each bad one; `unescape_raw`: a raw string's or command's text (`unescape_raw_range`), where only backslashes before the delimiter or the end are escapes, and `\r\n` is `\n`. For `validate_tokens` (#92) and literal values (#70). |
+| `escapes` | `unescape`: the escapes of character and string literals (`unescape_range`), as the bytes they stand for and a diagnostic for each bad one; `unescape_raw`: a raw string's or command's text (`unescape_raw_range`), where only backslashes before the delimiter or the end are escapes, and `\r\n` is `\n`. For `validate_tokens` (#92). Literal values (#70), as `parse_julia_literal` gives them: `string_value(text, cmd, raw)`, a `String` or `CmdString` chunk's bytes (none for a bad escape), and `char_value(text)`, a character literal's `Char` from the text between its quotes, its bytes left-aligned in a `u32` (none for a bad escape or other than one character); `read_char`, the bytes `read(io, Char)` takes. |
 
 ## Specs
 
@@ -40,7 +40,7 @@ JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
 | [`Stream.antt`](specs/Stream.antt) | `ParseStream` as a value, and its functions (`peek`, `bump`, `emit`, ...). Bytes count from 0, where JuliaSyntax counts from 1. |
 | [`Parse.antt`](specs/Parse.antt) | The parser: a recursive function is named by a `Which`, and `run` dispatches on it with fuel. `parse_all` is the whole source. |
 | [`Model.antt`](specs/Model.antt) | Which spec `Stream` a Rattle `State` is (`model`), `total` (the tokens' bytes), and `runs`, `run` at a depth. |
-| [`Validate.antt`](specs/Validate.antt) | `validate`: JuliaSyntax's `validate_tokens` (error messages, escapes, float ranges, sorted diagnostics). All of it has Rattle code: `validate`, `escapes` and `messages`. |
+| [`Validate.antt`](specs/Validate.antt) | `validate`: JuliaSyntax's `validate_tokens` (error messages, escapes, float ranges, sorted diagnostics), and the values of string and character literals (`string_value`, `char_bits`, `char_value`, #70). All of it has Rattle code: `validate`, `escapes` and `messages`. |
 | [`Literal.antt`](specs/Literal.antt) | Integer literals' values (`int_literal`) and `values`, a value per node. |
 
 [`lemmas/`](lemmas) (`Classes`, generated, `Depth`, `Marks`, `Model`, and `Tree`) is what other crates may import.
@@ -87,7 +87,8 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   `well_formed` (312 of 312 at the split, #143). Both are run by hand, not by presubmit.
 - **Float literals and escapes against Julia:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `syntax`
   runs `validate::float_check` through [`driver`](driver) on literals biased to the edges of
-  Float64's and Float32's ranges, `escapes::unescape` on texts dense with escapes, and
+  Float64's and Float32's ranges, `escapes::unescape` on texts dense with escapes, `escapes::string_value` (plain, raw and a raw
+  command's) on the same and `char_value` on character literals' texts (#70), and
   `messages::repr_char` and `repr_invalid` on good and bad characters, literal values
   (`literal::int_literal` and `scaled`, #273), and the whole pass
   (`validate`: lexed, parsed and validated) on texts dense with what it checks, and compares

@@ -19,6 +19,9 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
   - `float t`: lexes `t` with `lexer::tokenize`. If it is one `Float` or `Float32` token, the
     answer is `validate::float_check`'s, with a Float32 for `Float32`.
   - `unescape t`: `escapes::unescape` of all of `t`.
+  - `strlit t`, `rawstr t`, `rawcmd t`: `escapes::string_value` of `t`, plain, raw, and a raw
+    command's (#70).
+  - `charlit t`: `escapes::char_value` of `t`, the text between a character literal's quotes (#70).
   - `reprchar t`, `reprinvalid t`: `messages::repr_char` and `messages::repr_invalid` of `t`.
   - `wellformed t`: whether `parser::parse_all`'s tree of `t` is one tree over it
     (`shape::well_formed`, #21).
@@ -32,6 +35,8 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
   - `unescape`: the bytes in hex (`-` for none), then `1` if any escape was bad and `0` otherwise,
     then each diagnostic as `first,last,message;`, counting bytes from 1 and `last` inclusive, as
     JuliaSyntax does.
+  - `strlit`, `rawstr`, `rawcmd`: the value's bytes in hex (`-` for none), or `error` for a bad escape.
+  - `charlit`: the `Char`'s 32 bits in eight hex digits, or `error`.
   - `reprchar`, `reprinvalid`: the bytes of the `repr`, in hex.
   - `wellformed`: `1` or `0`. The oracle always answers `1`: JuliaSyntax's trees are one tree by
     construction, so this tests the parser's shape until #21 proves it.
