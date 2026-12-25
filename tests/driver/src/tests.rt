@@ -1,8 +1,8 @@
 //! driver's tests (#1189, #130): lines and words, and the hex round trips as properties.
 
-use super::{hex_nat, hex_text, hex_word, lines, put_hex_bytes, put_nat, put_number, words};
-use check::{bytes, check_pure, Choices, Config, Gen, Property};
-use expect::{eq, expect_that_pure, Env, Failure, Log, Rng, Text};
+use super::{hex_nat, hex_text, hex_word, lines, low_word, put_hex_bytes, put_nat, put_number, put_word, words};
+use check::{bytes, check_pure, edgy_u64, Choices, Config, Gen, Property};
+use expect::{eq, expect_that_pure, note, some, verify_that_why, Env, Failure, Log, Rng, Text};
 use nat::Nat;
 use nat_testing::nats;
 
@@ -30,15 +30,69 @@ fn low(text: &[u8]) -> Option<u64> {
     }
 }
 
-/// `put_nat`, then `hex_nat`, gives the number back.
+/// Lowercase hex digits in capitals.
+fn capitals(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &c in text {
+        out.push(if b'a' <= c && c <= b'f' { c - 32 } else { c });
+    }
+    out
+}
+
+/// A number written in hex reads back, from capitals too, and `hex_word` and `low_word` give its lowest 64
+/// bits.
 struct NumberRoundTrip;
 
 impl Property for NumberRoundTrip {
-    fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
         let n = nats().draw(c);
+        note!(why, n);
         let mut text = Vec::new();
         put_nat(&mut text, &n);
-        number(&text) == Some(n)
+        verify_that_why!(why, number(&text), some(eq(n.clone())))
+            && verify_that_why!(why, number(&capitals(&text)), some(eq(n.clone())))
+            && verify_that_why!(why, Nat::from_u64(low_word(&n)), eq(n.low_bits(64)))
+            && verify_that_why!(why, low(&text), some(eq(low_word(&n))))
+    }
+}
+
+/// A word written in hex reads back, and is written as the number is. In decimal it reads back too.
+struct WordRoundTrip;
+
+impl Property for WordRoundTrip {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let w = edgy_u64(c);
+        note!(why, w);
+        let mut text = Vec::new();
+        put_word(&mut text, w);
+        let mut number = Vec::new();
+        put_nat(&mut number, &Nat::from_u64(w));
+        let mut decimal = Vec::new();
+        put_number(&mut decimal, w as usize);
+        verify_that_why!(why, low(&text), some(eq(w)))
+            && verify_that_why!(why, text, eq(number))
+            && verify_that_why!(why, Nat::from_text(&decimal, 10), some(eq(Nat::from_u64(w))))
+    }
+}
+
+/// Reading a text's hex and writing it back gives the same number, so a zero byte inside it stays.
+struct DigitsRoundTrip;
+
+impl Property for DigitsRoundTrip {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let n = nats().draw(c);
+        note!(why, n);
+        let mut hex = Vec::new();
+        put_nat(&mut hex, &n);
+        let mut again = Vec::new();
+        match text_of(&hex) {
+            Some(text) => put_hex_bytes(&mut again, &text),
+            None => return verify_that_why!(why, false, eq(true)),
+        }
+        if again.len() == 0 {
+            again.push(b'0');
+        }
+        verify_that_why!(why, number(&again), some(eq(n)))
     }
 }
 
@@ -109,6 +163,8 @@ fn hex() -> u8
         put_number(&mut n, 1234);
         expect_that_pure!(log, n, eq(b"1234".to_vec()));
         check_pure(b"number_round_trip", &NumberRoundTrip, Config { cases: 500, seed: 1 }, log);
+        check_pure(b"word_round_trip", &WordRoundTrip, Config { cases: 500, seed: 1 }, log);
+        check_pure(b"digits_round_trip", &DigitsRoundTrip, Config { cases: 500, seed: 1 }, log);
         check_pure(b"python_hex_round_trip", &PythonHexRoundTrip, Config { cases: 500, seed: 1 }, log);
         Ok(())
     }).finish()
