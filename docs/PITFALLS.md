@@ -373,8 +373,11 @@ a sibling layer, so the rule is what to do before handing off.
   in one day repaired `canon`, `op_of` and hand-kept ranges in `eval/src/builtins.rt` (#744's layers,
   #1556, #1574 and #1583). Since #1766 a builtin is a row of `eval/builtins.tsv`, numbered by its
   place, and the rest is generated: after a rebase that merged two layers' rows, rerun
-  `bun tools/typescript/src/builtins_table.ts` and take its outputs, never either side's. Handwritten
-  code still compares op numbers until `is_<key>` predicates replace them (#1766's next layer).
+  `bun tools/typescript/src/builtins_table.ts` and take its outputs, never either side's. Test an
+  operation with its generated `ops::is_<key>(o)` (spec `ops.is_<key>`, `ops.OP_<KEY>`), never
+  `o == N`: a number, even a named constant, ends up in the goal's name (`if-o-eq36`), and the
+  predicate's goal is `if-is_colon` (#1766). `builtins.rt`'s `call` chain still has numbers until
+  #1766's last layer.
 - **A change to a driver's wire format lands alone, first.** The `types` driver moved from hex text to
   bytes while three sibling layers added ops in the old format; the driver, `types.jl` and three
   generators each needed a repair in the batch (#1664).

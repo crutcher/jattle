@@ -420,3 +420,107 @@ impl Property for Binomials {
         factorials && pascal && edges && mirrored
     }
 }
+
+/// Digit counts (#2001): `ndigits0z(0, b) == 0`, and for `x != 0`, one more than for `x ÷ b`
+/// (truncated) in a positive base and for `cld(x, b)` in a negative one; in a positive base, `|x| < b^d`
+/// and `b^(d-1) <= |x|`; none for a base in `[-1, 1]`; `ndigits` is `max(pad, ndigits0z)`.
+pub struct Digits;
+
+impl Property for Digits {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let x = int(c);
+        let size = word(c, 2, 70);
+        let negabase = word(c, 0, 1) == 1;
+        let pad = word(c, 0, 40);
+        let base: i64 = if negabase { 0 - (size as i64) } else { size as i64 };
+        note!(why, x, base, pad);
+        let b = BigInt::from_i64(base);
+        let one = Nat::from_u64(1);
+        let d = match x.ndigits0z(base) {
+            Some(d) => d,
+            None => return verify_that_why!(why, true, eq(false)),
+        };
+        let steps = if x.is_zero() {
+            verify_that_why!(why, d.is_zero(), eq(true))
+        } else {
+            let next = if negabase { x.div_ceil(&b) } else { x.div(&b) };
+            match next.ndigits0z(base) {
+                Some(e) => verify_that_why!(why, d.clone(), eq(e.add(&one))),
+                None => verify_that_why!(why, true, eq(false)),
+            }
+        };
+        let bounds = negabase || match BigInt::from_nat(d.clone()).to_u64() {
+            Some(n) => {
+                let size = x.abs();
+                verify_that_why!(why, size.clone(), lt(b.pow(n)))
+                    && (n == 0 || verify_that_why!(why, b.pow(n - 1), le(size)))
+            }
+            None => verify_that_why!(why, true, eq(false)),
+        };
+        let p = Nat::from_u64(pad);
+        let padded = if d.less(&p) { p } else { d };
+        let pads = verify_that_why!(why, x.ndigits(base, pad), some(eq(padded)));
+        let refused = verify_that_why!(why, x.ndigits0z(1), none())
+            && verify_that_why!(why, x.ndigits0z(0), none())
+            && verify_that_why!(why, x.ndigits0z(-1), none());
+        steps && bounds && pads && refused
+    }
+}
+
+/// Comparisons with machine numbers (#2001): `cmp_i64`, `cmp_u64`, `eq_i64` and `eq_u64` agree with
+/// `BigInt`'s own order; against a float, a whole one compares as its integer value, a fractional one is
+/// never equal and is below just when `x` isn't above its floor, and a NaN gives `-1`, as does `+∞`,
+/// and `-∞` gives `1`; `==` is `cmp == 0`.
+pub struct Compare;
+
+fn order(a: &BigInt, b: &BigInt) -> i8 {
+    if a.less(b) {
+        return -1;
+    }
+    if b.less(a) {
+        return 1;
+    }
+    0
+}
+
+impl Property for Compare {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let x = int(c);
+        let y = int(c);
+        let bits = edgy_u64(c);
+        note!(why, x, y, bits);
+        let want = order(&x, &y);
+        let signed = match y.to_i64() {
+            Some(v) => verify_that_why!(why, x.cmp_i64(v), eq(want)) && verify_that_why!(why, x.eq_i64(v), eq(want == 0)),
+            None => true,
+        };
+        let unsigned = match y.to_u64() {
+            Some(v) => verify_that_why!(why, x.cmp_u64(v), eq(want)) && verify_that_why!(why, x.eq_u64(v), eq(want == 0)),
+            None => true,
+        };
+        let near = x.to_f64();
+        let rounded = match BigInt::from_f64(near) {
+            Some(z) => verify_that_why!(why, x.cmp_f64(near), eq(order(&x, &z))),
+            None => true,
+        };
+        let f = f64::from_bits(bits);
+        let floats = match BigInt::from_f64(f) {
+            Some(z) => {
+                let w = order(&x, &z);
+                verify_that_why!(why, x.cmp_f64(f), eq(w)) && verify_that_why!(why, x.eq_f64(f), eq(w == 0))
+            }
+            None => match BigInt::floor_f64(f) {
+                Some(lo) => {
+                    let w: i8 = if lo.less(&x) { 1 } else { -1 };
+                    verify_that_why!(why, x.cmp_f64(f), eq(w)) && verify_that_why!(why, x.eq_f64(f), eq(false))
+                }
+                None => {
+                    let nan = bits % 4503599627370496 != 0;
+                    let w: i8 = if !nan && bits >= 9223372036854775808 { 1 } else { -1 };
+                    verify_that_why!(why, x.cmp_f64(f), eq(w)) && verify_that_why!(why, x.eq_f64(f), eq(false))
+                }
+            },
+        };
+        signed && unsigned && rounded && floats
+    }
+}

@@ -242,6 +242,10 @@ one table since #1766):
   same functions), `proofs/TableSound.antt` (each row's `Sound` proof and `table-sound`) and the
   driver's `driver/src/names.rt`; `generated.ts --check` holds them. Its operation's number is its
   place among its section's rows, never written by hand, and the file merges by rows.
+- **Testing for it:** the generator gives each operation `is_KEY` (code `ops::is_KEY(o)`, spec
+  `ops.is_KEY o`) and `OP_KEY`. Write those, never its number: a number in a test, even a named
+  constant, becomes part of a proof goal's name (`if-o-eq36`), which moves when the numbers do; the
+  predicate's goal is named by the key (`if-is_colon`).
 - **The semantics:** its case in `specs/Builtins.antt`'s `call` and `src/builtins.rt`'s `call_inner`;
   a process operation's in `specs/Reflect.antt`'s `call_process` and `src/reflect.rt`, never in `call`.
 - **The proofs:** `proofs/Named.antt` and `proofs/Tuples.antt` answer `call`'s new branch;

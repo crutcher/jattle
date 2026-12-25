@@ -81,6 +81,12 @@ class KnownTest(unittest.TestCase):
             path.write_text("# a comment\n\nlt-to-le | return a <= b; | reached only when a != b\n")
             self.assertEqual(read_known(path), {("lt-to-le", "return a <= b;"): "reached only when a != b"})
 
+    def test_a_changed_line_may_hold_the_separator(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "x.txt"
+            path.write_text("literal-plus-one | f(a | (p == 8), b) | p is never 8\n")
+            self.assertEqual(read_known(path), {("literal-plus-one", "f(a | (p == 8), b)"): "p is never 8"})
+
     def test_a_malformed_line_is_an_error(self):
         with tempfile.TemporaryDirectory() as d:
             path = pathlib.Path(d) / "x.txt"

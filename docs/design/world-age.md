@@ -4,7 +4,13 @@ The issue is #351, under M7 (#26). This page records how Julia 1.14.0-rc1 decide
 global bindings a call can see. It follows from the 1.14.0-rc1 source (`src/gf.c`, `src/toplevel.c`,
 `src/interpreter.c`, `src/module.c`, `src/method.c`), from JuliaLowering as 1.14 ships it, and from
 Belyakova et al., *World Age in Julia* (OOPSLA 2020; "Juliette"). Each behaviour quoted below was
-probed under 1.14.0-rc1. Line numbers are approximate.
+probed under 1.14.0-rc1. Line numbers are approximate. The sections on what advances the world, on
+binding partitions and on a top-level `catch` were corrected on 2026-12-25 (#1456) from RFC 07's
+review (#948, section 7 of `docs/frontier/reviews/07/README.md` on branch `rfc/07`): each of their
+claims is followed by its probe and the output 1.14.0-rc1 gives (rerun through
+`tools/shell/julia_probe.sh`; world numbers vary from run to run). The probes this page adds to the
+review's (`partitions.jl`, `struct_new.jl`, `latestworlds.jl`, and `export` in the table) are on
+#1456, whole, with their output.
 
 ## Juliette, the reference semantics
 
@@ -34,35 +40,125 @@ Juliette idealizes 1.14 in three ways:
   becomes `W+1`.
 - **Each method entry** carries `min_world` (its birth, `primary_world`) and `max_world` (`∞`, or set
   by `delete_method`). A lookup in world `w` keeps the entries with `min ≤ w ≤ max`.
-- **What bumps `W`:**
-  - a method definition (a new function bumps twice: the binding, then the method);
-  - a new or changed `const` (not one redeclared with an `egal` value);
-  - a `global` declaration whose binding kind changes, including a new implicit global made by
-    assignment;
-  - `struct`, `abstract type` and imports;
-  - `delete_method`.
-- **Binding partitions.** Each binding is a chain of `[min, max] ↦ kind` (`const` with its value,
-  `global`, declared, guard, imported, backdated const). Redefining a `const` closes the old
-  partition and opens a new one, so code running in an older world keeps the old value.
-  Redefining a struct with a different layout makes a new type, and old instances print as
-  `@world(S, a:b)`.
-- **The current world `cw`** is per task, and every change to it is scoped, so it is in effect per
-  frame:
+- **What advances `W`,** counted by reading `Base.get_world_counter()` before and after each statement
+  (RFC 07's `world_bumps.jl`). A statement repeated unchanged advances nothing, except a `struct`:
+
+  | Statement | Worlds |
+  |---|---|
+  | `const a = 1`: new; again, an `egal` value; another value | 1; 0; 1 |
+  | `Core.declare_const(Main, :a, 3)`; again, `egal` | 1; 0 |
+  | `global g1`; again | 1; 0 |
+  | the first assignment to a global (`g2 = 1`, or `g1 = 1` after `global g1`); a later one | 1; 0 |
+  | `global g3::Int`; again; `g3 = 1` after it | 1; 0; 0 |
+  | `global g4::Int = 1` | 2 |
+  | a new function's first method (`f1() = 1`, or `function f2 end`); a redefined or added method | 2; 1 |
+  | `f3(x = 1) = x` (two methods); `f4(; k = 1) = k` (a keyword sorter); `macro mm() 1 end` | 3; 5; 2 |
+  | a closure at top level (`h1 = x -> x`), new | 3 |
+  | `struct S1; x::Int; end`: new; the same again; another (`x::Any`: one less, new) | 4; 2; 3 |
+  | `abstract type A1 end`: new; again; another (`<: Real`) | 2; 0; 1 |
+  | `primitive type P1 8 end`: new; again | 2; 0 |
+  | `import Base.Meta`; again | 1; 0 |
+  | `export e1`; again (#1456's probe) | 1; 0 |
+  | `module M2 end`; `module M1; export e1; const e1 = 1; end` | 1; 3 |
+  | `using .M1`; again | 1; 0 |
+  | a block of locals; a call | 0; 0 |
+
+  So a `struct` declared again with the same text still advances it, for its constructors, and an
+  `abstract type` or `primitive type` declared again doesn't. `delete_method` also advances it.
+- **Binding partitions.** A binding has one value cell and a chain of partitions, newest first
+  (`src/julia.h`), each `[min_world, max_world] ↦ (kind, restriction)`. The kinds are: a constant
+  (`const`, a function, a type, a module, an import, a name resolved by `using`), whose restriction is
+  its value; a global, assigned or declared with a type, whose restriction is the declared type; one
+  declared by a bare `global x`, a guard, an ambiguous `using` and a constant with no value, which
+  read as undefined; an import of another binding; and a backdated constant. So only the kind, a
+  constant's value and a global's declared type have a world range. **A plain global's value has
+  none:** a read gives the one cell, in any world (`src/module.c`). Redefining a `const` closes the
+  old partition and opens a new one, so code running in an older world keeps the old value. A gap in
+  the chain means "not resolved yet", and the `using` list fills it. The first constant of a name
+  turns every older guard of it into a backdated constant, back to world 0. Each is seen through a
+  `catch` (below), which runs in an older world (RFC 07's `try_world.jl`, and #1456's
+  `partitions.jl`):
+
+  ```julia
+  const c = 1
+  try; global const c = 2; error("stop"); catch; println(c); end    # 1: a constant's value has a range
+  v = 1
+  try; global v = 2; error("stop"); catch; println(v); end          # 2: a global's value hasn't
+  try; global z = 1; error("stop"); catch; println(@isdefined(z)); end   # false: its kind has
+  try; global gt::Int; error("stop"); catch; println(Core.get_binding_type(Main, :gt)); end  # Any
+  println(Core.get_binding_type(Main, :gt))                         # Int64: a declared type has
+  try; global const nc = 7; error("stop"); catch; println(nc); end  # 7, after `WARNING: Detected access
+                                                                    # to binding `Main.nc` in a world prior
+                                                                    # to its definition world.`
+  ```
+
+  The last is a backdated constant read without `eval`. A function first made in the `try` reads the
+  same way, and then its call is a `MethodError` (`The applicable method may be too new`).
+- **A redefined `struct` is another type** when any of these differ: a field's name, a field's type,
+  mutability, the supertype, a type parameter's name, or how many fields every constructor sets (`new`
+  with fewer arguments). A field whose type was itself redefined counts, though the text is the same.
+  Another inner constructor doesn't, nor `Int64` for `Int` (`src/datatype.c`, `src/builtins.c`; #1456's
+  `struct_new.jl` tries each). Old instances then print as `@world(S, a:b)`, and an old binding
+  of the type (`Q = P` before the redefinition) still constructs the old type: `typeof(Q(1)) === Q`
+  (RFC 07's `old_worlds.jl`, 4, and `show_old.jl`: `println(p)` gives `@world(P, 44544:44547)(1)`).
+- **The current world `cw`** is per task. Every change to it is scoped, so it is in effect per frame,
+  with one exception, an exception caught at top level:
   - it is `W` at the start of each top-level statement, and after a `latestworld` in top-level code;
   - `Core.eval` and `invokelatest` run at `W`, and `invoke_in_world(w)` runs at `min(w, W)`; each
     restores `cw` after;
   - a new task inherits its creator's `cw`;
-  - inside a call, `cw` never changes.
+  - inside a call, `cw` never changes;
+  - **entering a `try` saves `cw`, and an exception restores it** (`src/rtutils.c`,
+    `src/interpreter.c`); leaving the `try` normally doesn't. So at top level, the `catch`, a `finally`
+    that an exception runs, and the rest of the statement see the constants, methods, types and new
+    globals from before the `try`, until the next `latestworld`, which lowering puts before a global
+    assignment, a definition and a closure. Julia 1.12.6, 1.13.5 and 1.14.0-rc1 do this under both
+    lowerers, and 1.10 and 1.11 didn't (the review's runs; rc1's default lowerer rerun for #1456). Probes (RFC 07's `try_world.jl` and `old_worlds.jl`, rc1's output
+    after each `#`):
+
+    ```julia
+    const c = 1
+    try; global const c = 2; error("stop"); catch; println(c); end  # 1
+    println(c)                                                      # 2: the next statement
+    f() = 1
+    try; global f() = 2; error("stop"); catch; println(f()); end    # 1
+    begin
+        try; global const c = 3; error("stop"); catch; end
+        println(c)                                                  # 2: after the try, same statement
+    end
+    begin
+        try; global const c = 4; catch; end
+        println(c)                                                  # 4: the try ended normally
+    end
+    try
+        try; global const c = 5; error("stop"); finally; println(c); end   # 4: a finally
+    catch; end
+    struct P; x::Int; end
+    try; struct P; x::Int; y::Int; end; error("stop"); catch; println(fieldcount(P)); end  # 1
+    f() = 1; v = 0
+    try; global f() = 2; error("stop"); catch; print(f()); global v = 5; println(f()); end  # 1, then 2
+    h(x) = 1
+    k() = [h(x) for x in Int[]]
+    try; global h(x) = 1.5; error("stop"); catch; println(typeof(k())); end  # Vector{Int64}
+    println(typeof(k()))                                            # Vector{Float64}
+    ```
+
+    Inference answers in that world too, as the last pair shows.
 - **What reads `cw`:** generic dispatch, `Core.invoke`, global reads (`isdefinedglobal`,
   `setglobal!`), and the `world` field of `MethodError` and `UndefVarError`.
 
 **Where JuliaLowering emits `latestworld`:**
-- after every method definition;
+- after every method definition (a new function's has two: after its binding, after its method);
 - after every `const`, and after a `global` declaration (an assignment's implicit one included);
-- twice in a `struct` (after the type, after the constructors);
-- once in an `abstract type` or `primitive type`;
-- after each import path;
+- three times in a `struct`: after its weak `global`, after its `const`, after its constructors;
+- twice in an `abstract type` or `primitive type`: after the weak `global`, after the `const`;
+- three times in a closure at top level;
+- after each import path, and none for `export`;
 - after a nested `toplevel`.
+
+Counted in `Meta.lower(Main, ex)` under 1.14.0-rc1 (#1456's `latestworlds.jl`): `struct S; x::Int;
+end` 3, `abstract type A end` 2, `primitive type P 8 end` 2, `const c = 1` 1, `global g` 1, `g2 = 1` 1,
+`f() = 1` 2, `h = x -> x` 3, `import Base.Meta` 1, `export e` 0.
 
 `include(…)`, `@eval` and hoisted closure types get `latestworld_if_toplevel`, which is dropped
 outside top-level code. A call to `eval`, `Core.eval` or `include_string` gets none.
@@ -97,12 +193,14 @@ partitions need the ranges, and the messages print world numbers.
 - **State:**
   - the counter `W`;
   - method entries `{signature, method, min, max = ∞}`;
-  - binding partitions per name, `[min, max] ↦ kind and value`;
+  - binding partitions per name, `[min, max] ↦ kind and restriction` (a constant's value, a global's
+    declared type), and each global's one value cell, which has no range;
   - each frame's current world `cw`.
 - **`latestworld`** sets `cw := W`, in top-level code only. That is its whole effect, and M5's
   lowered code, which defines nothing, needn't emit it. M7's lowering emits it where
   JuliaLowering does.
-- **A top-level statement** starts with `cw := W`. A call keeps its caller's `cw`.
+- **A top-level statement** starts with `cw := W`. A call keeps its caller's `cw`. A top-level `try`
+  saves `cw`, and an exception it catches restores it.
 - **`invokelatest`** runs at `W`, and **`invoke_in_world(w)`** at `min(w, W)`. Both restore `cw`
   after.
 - **Dispatch in world `w`:**
