@@ -25,7 +25,30 @@ all builtins (none throws `exhausted` or `stack_overflow`): 150 to 250 lines. Se
 
 ## Where it stands
 
+11:35 UTC. The generic part is proved in a mock project (nothing of Verne in it yet): looks at trees, and a `Phase`, which is a part of a run with its tree and four laws.
+Builds wait for the quiet period to end.
+
+## The root path, in ten lines (read)
+
+1. `verne FILE` is `main.rt`'s loop `perform` over `session::step`. The loop has no contract (`#[unconfined]`); `step`'s is: what a stage has left to do is what it gives now, then what the next has left (`ss.left_of`).
+2. So all effects together are `ss.session`, and for a readable file `ss.ran`: the events' effects, then the report on stderr, then the exit status.
+3. The parse comes first, whole, under the limit `parse_depth`. With a syntax error, the statements before it still run, and then the error is the end.
+4. What is left of a program is `rn.whole_of`; at the start that is `rn.run_program_at fuel x`: the children of the top node in turn, each one's parts (`a; b`) in turn, from process `start`.
+5. **One statement** (`run_one`): lower it with the globals and method bodies that the process has now. A lowering error ends the file, and the process is as it was.
+6. Else: Main's naming state moves on; the warnings are written as log events; the statement's own method bodies join the program's.
+7. Its code runs from a new frame in that process (`run_code`): by `eval_ir` until the program has defined something, and by `eval_ir_in`, which dispatches, from then on. Both roots give the same (`run_code-closed`).
+8. A value: the next statement runs in the process that is left (globals, heap, types, methods, trace). The value itself is dropped, but for the last.
+9. An exception: `reported` makes it what Verne prints, `uncaught` joins the trace, the file ends. **The limit on calls takes this way too.** Out of fuel: the file ends with `ran_out`, and nothing joins the trace.
+10. Each statement has the whole fuel, 2^62, for each activation. The trace only grows; a host may take it out at any pause (`take_trace`).
+
 ## What is proved or measured, and where
+
+| What | How sure | Where |
+|---|---|---|
+| Four programs (ends, throws, endless, cut by a limit): both evaluators write the same bytes, and what the statement says of them | ran, on the binary of `972d148d` | below |
+| The limit on calls is reported as Julia's: `ERROR: LoadError: StackOverflowError:`, exit 1 | ran | `f(n) = f(n + 1) + 1; f(0)` |
+| **The parser's limit is reported as a syntax error, on a file that Julia runs:** 16,000 nested parentheses give `ParseError` and exit 1; Julia prints the value, exit 0 (its own parser overflows, warns, and falls back). With 9,000 both print it | ran | `x = ((…1…))` |
+| **By default an endless loop prints nothing:** `while true; println(1); end` writes nothing on the recursion, which gives a statement's effects at its end. `--machine` prints at once | ran, one second each | the contract of `session::step` allows both |
 
 ## Decisions, with reasons
 
