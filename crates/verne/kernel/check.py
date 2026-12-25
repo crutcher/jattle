@@ -2,14 +2,14 @@
 """Runs the conformance programs on the kernel, and compares each with rc1's own `include` by the toy's rules:
 standard output, and the first line of the exception that ended the program.
 
-    python3 check.py KERNEL IMAGE JULIA [--jobs N] [--limit STEPS] [--only TEXT] [--ours | --mixed] [--table FILE] [--native FOLDER] FILE_OR_FOLDER...
+    python3 check.py KERNEL IMAGE JULIA [--jobs N] [--limit STEPS] [--only TEXT] [--ours | --mixed] [--table FILE] [--native FOLDER] [--asks FOLDER] FILE_OR_FOLDER...
 
 rc1 runs at -O1, once for each content of a program, and what it did is kept in the folder that --native names. A program that the
 kernel stopped counts as wrong if what it had printed by then isn't how rc1's output begins.
 --ours: the programs are lowered by Verne's own front end (`crates/verne/lower`), not by Julia's. --mixed: so too, but a
 statement that it refuses goes to Julia's, by itself. --table keeps one line for each program:
 its name, what came of it, how it ended, and how many statements each lowerer lowered (and how many of Julia's
-were refused by ours), and `nameless` if a keyword call lost its names on the way.
+were refused by ours), and `nameless` if a keyword call lost its names on the way. --asks: a file of counts for each program, for asks.py.
 """
 import argparse, collections, concurrent.futures, hashlib, json, pathlib, re, subprocess, sys, tempfile
 
@@ -25,6 +25,7 @@ parser.add_argument("--ours", action="store_true")
 parser.add_argument("--mixed", action="store_true")
 parser.add_argument("--table", type=pathlib.Path)
 parser.add_argument("--native", type=pathlib.Path, required=True)
+parser.add_argument("--asks", type=pathlib.Path)
 parser.add_argument("programs", nargs="+", type=pathlib.Path)
 o = parser.parse_args()
 programs = []
@@ -32,6 +33,8 @@ for path in o.programs:
     programs += sorted(path.glob("*.jl")) if path.is_dir() else [path]
 programs = [p.resolve() for p in programs if o.only in str(p)]
 o.native.mkdir(parents=True, exist_ok=True)
+if o.asks:
+    o.asks.mkdir(parents=True, exist_ok=True)
 
 
 def first_line(path):
@@ -60,7 +63,8 @@ def ours(p, folder):
         program.write_text(f"ccall(:verne_include, Any, (Any, Any, Any), Main, read({name}, String), {name})\n")
     with open(f"{out}.stdout", "wb") as stdout, open(f"{out}.stderr", "wb") as stderr:
         try:
-            r = subprocess.run(["nice", "-n", "19", o.kernel, o.image, "run", str(program), "--out", str(out), "--limit", str(o.limit), "--stats"] + ["--ours"] * o.ours + ["--mixed"] * o.mixed,
+            r = subprocess.run(["nice", "-n", "19", o.kernel, o.image, "run", str(program), "--out", str(out), "--limit", str(o.limit), "--stats"] + ["--ours"] * o.ours + ["--mixed"] * o.mixed
+                               + (["--asks", str(o.asks / f"{p.parent.name}-{p.stem}.tsv")] if o.asks else []),
                                stdout=stdout, stderr=stderr, timeout=o.timeout)
         except subprocess.TimeoutExpired:
             return "kernel: timeout", b"", ""

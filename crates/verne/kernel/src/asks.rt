@@ -1,0 +1,248 @@
+//! Counts what only an object's number or its address can answer: `objectid`, the tables of identity, and a pointer as an integer.
+//! `--asks FILE` writes the counts, and `asks.py` adds them up. Nothing here changes an answer: with the flag, memory is the same word for word.
+
+use std::collections::{HashMap, HashSet};
+use crate::intrinsics::Prim;
+use crate::kernel::{K, R};
+use crate::mem::{Val, BASE};
+
+/// Who asks: the program itself; Julia's parser or lowerer; the kernel for itself (type inference as data, and the message of the error
+/// that ended the program); and `Base.include` before the program's text is parsed, which is the same for every program.
+const PROGRAM: u8 = 0;
+pub const READER: u8 = 1;
+pub const OWN: u8 = 2;
+const START: u8 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    phase: u8,
+    /// `integer` (from a pointer into an object), `no object` (from another), `pointer` (from an integer), `objectid`, `iddict`, `idset`.
+    kind: &'static str,
+    /// integer: the other pointer in Base's comparison or difference of two (`null`, `outside`, into the `same` object, into an `other`), or `-`.
+    /// pointer: where it points. An id: `itself` for an object with an identity, `inside` for a value that holds some, `pointer`, or `none`.
+    what: &'static str,
+    /// The name of the value's type, or of the primitive.
+    of: u64,
+    /// The outermost method of the question's own layer (`==` of two pointers, `objectid`), and the method that called it; 0 at top level.
+    by: u64,
+    from: u64,
+}
+
+pub struct Asks {
+    pub on: bool,
+    phase: u8,
+    /// The depth of the parser's or lowerer's own frame while it runs, or 0; the names of their entries, and of the types that hold an address.
+    reader: usize,
+    readers: Vec<u64>,
+    pointers: Vec<u64>,
+    /// Where in memory each phase began.
+    marks: Vec<(u64, u8)>,
+    counts: HashMap<Key, (u64, HashSet<u64>)>,
+    /// What C functions made and gave a pointer to: C's memory, whatever the kernel holds it in.
+    foreign: HashSet<u64>,
+    /// The objects whose addresses went into the id that is being worked out.
+    pub seen: Option<Vec<u64>>,
+}
+
+impl Asks {
+    pub fn new() -> Asks {
+        Asks { on: false, phase: START, reader: 0, readers: Vec::new(), pointers: Vec::new(), marks: Vec::new(), counts: HashMap::new(), foreign: HashSet::new(), seen: None }
+    }
+}
+
+impl K {
+    pub fn start_asks(&mut self) {
+        self.asks.readers = ["core_parser_hook", "new_core_parser_hook", "lower_step", "core_lowering_hook", "macroexpand"].iter().map(|s| self.sym(s)).collect();
+        for name in ["Ptr", "Cstring", "Cwstring"] {
+            if let Ok(t) = self.base_global(name) {
+                self.asks.pointers.push(self.type_name(self.unwrap_unionall(t.w)));
+            }
+        }
+        (self.asks.on, self.mem.log) = (true, Some(Vec::new()));
+        self.asks_set(START);
+    }
+
+    fn asks_phase(&self) -> u8 {
+        let a = &self.asks;
+        if a.phase == PROGRAM && a.reader != 0 && self.run.frames.len() >= a.reader { READER } else { a.phase }
+    }
+
+    /// Begins a phase, and says which one it was before.
+    pub fn asks_set(&mut self, phase: u8) -> u8 {
+        let before = std::mem::replace(&mut self.asks.phase, phase);
+        if self.asks.on {
+            let now = self.asks_phase();
+            self.asks.marks.push((self.mem.end(), now));
+        }
+        before
+    }
+
+    /// A frame of this method has just begun. The parser's or lowerer's has ended when another begins at its depth or below.
+    #[inline(never)]
+    pub fn asks_entered(&mut self, method: u64) {
+        let depth = self.run.frames.len();
+        let ended = depth <= self.asks.reader;
+        let begins = (ended || self.asks.reader == 0) && method != 0 && self.asks.readers.contains(&self.mem.ld(method));
+        if ended || begins {
+            self.asks.reader = if begins { depth } else { 0 };
+            self.asks_set(if self.asks.phase == START { PROGRAM } else { self.asks.phase });
+        }
+    }
+
+    /// A C function gave `v`, and memory ended at `end` before.
+    pub fn asks_called(&mut self, end: u64, v: Val) {
+        if self.is_a_ptr(v) && v.w >= end {
+            if let Some(o) = self.object_at(v.w) {
+                self.asks.foreign.insert(o);
+            }
+        }
+    }
+
+    /// The object of the program, or of the image, that has this address in it or just behind it. C's memory, symbols and layouts are none.
+    fn object_at(&self, p: u64) -> Option<u64> {
+        // the kernel's C functions take their memory as an `Int64`, and layouts have no type
+        let k = &self.known;
+        let some = |a: u64| if [0, k.int64, k.nothing_t, k.symbol].contains(&self.tag(a)) || self.asks.foreign.contains(&a) { None } else { Some(a) };
+        if p >= self.image_end {
+            let starts = self.mem.log.as_ref()?;
+            let i = starts.partition_point(|s| *s <= p);
+            return if i > 0 && p <= self.mem.end() { some(starts[i - 1]) } else { None };
+        }
+        // The image doesn't say where its objects begin: the nearest place before with a type in front of it that reaches so far. A layout
+        // begins behind a 0. A type may stand inside of an object too, and then what follows doesn't look like a string or a memory.
+        let mut a = p & !15;
+        let least = (BASE + 16).max(a.saturating_sub(1 << 16));
+        if p > BASE && a == p && self.tag(a) == 0 {
+            return None;
+        }
+        while a > least {
+            let t = self.tag(a);
+            if t > BASE + 8 && t & 7 == 0 && t < self.image_end && self.tag(t) == k.datatype {
+                let n = self.mem.ld(a);
+                let size = match self.layout(t) {
+                    _ if t == k.string => if a + 8 + n < self.image_end && self.mem.byte(a + 8 + n) == 0 { 9 + n } else { 0 },
+                    _ if t == k.symbol => 25 + self.mem.ld(a + 8),
+                    _ if t == k.svec => if n < 1 << 16 { 8 + 8 * n } else { 0 },
+                    Some(l) if self.type_name(t) == self.memory_name && self.mem.ld(a + 8) == a + 16 => 16 + n * if l.flags >> 3 & 1 == 1 { 8 } else { l.size + (l.flags >> 4 & 1) },
+                    Some(l) => l.size,
+                    None => 0,
+                };
+                if p <= a + size {
+                    return some(a);
+                }
+            }
+            a -= 16;
+        }
+        None
+    }
+
+    fn is_a_ptr(&self, v: Val) -> bool {
+        v.t > 8 && self.asks.pointers.contains(&self.type_name(v.t))
+    }
+
+    /// Counts one question about these objects. `files` and `names` say which methods are the question's own layer.
+    fn asks_count(&mut self, kind: &'static str, what: &'static str, of: u64, about: &[u64], files: &[&str], names: &[&str], p: u64) {
+        let (mut by, mut from, mut what) = (0, 0, what);
+        let mut f = self.run.cur;
+        let mut up = self.run.frames.len();
+        while up > 0 {
+            let c = self.run.code.codes[f.code as usize];
+            from = c.method;
+            if from == 0 {
+                break;
+            }
+            let (name, file) = (self.symbol_text(self.mem.ld(from)), self.symbol_text(self.mem.ld(from + 16)));
+            if !names.contains(&name.as_str()) && !files.contains(&file.as_str()) {
+                break;
+            }
+            if kind == "integer" && c.nargs == 3 && file == "pointer.jl" {
+                let (x, y) = (self.run.regs[f.base as usize + 1], self.run.regs[f.base as usize + 2]);
+                if self.is_a_ptr(x) && self.is_a_ptr(y) {
+                    let other = if x.w == p { y.w } else { x.w };
+                    let at = self.object_at(other);
+                    what = if other == 0 { "null" } else if at.is_none() { "outside" } else if at == self.object_at(p) { "same" } else { "other" };
+                }
+            }
+            (by, from) = (from, 0);
+            up -= 1;
+            f = self.run.frames[up];
+        }
+        let e = self.asks.counts.entry(Key { phase: self.asks_phase(), kind, what, of, by, from }).or_insert((0, HashSet::new()));
+        e.0 += 1;
+        e.1.extend(about.iter().copied());
+    }
+
+    /// After primitive `id`: whether a pointer went in and a plain number came out, or the other way round.
+    #[inline(never)]
+    pub fn asks_primitive(&mut self, id: u64, sp: usize, n: usize, got: Val) {
+        let p = self.run.prims[id as usize];
+        let from = self.run.regs[sp + 1..sp + 1 + n].iter().copied().find(|v| self.is_a_ptr(*v));
+        let (at, kind) = match (p, from) {
+            (Prim::pointerref | Prim::pointerset | Prim::atomic_pointerref | Prim::atomic_pointerset, _) => return,
+            (_, Some(v)) if !self.is_a_ptr(got) => (v.w, "integer"),
+            (Prim::bitcast, None) if self.is_a_ptr(got) => (got.w, "pointer"),
+            _ => return,
+        };
+        let (kind, what, about) = match self.object_at(at) {
+            Some(o) => (kind, "-", vec![o]),
+            None => (if kind == "integer" { "no object" } else { kind }, if at == 0 { "null" } else { "outside" }, Vec::new()),
+        };
+        let names = ["convert", "reinterpret", "unsafe_convert", "cconvert", "unsigned", "signed", "rem", "!=", ">", "<=", ">="];
+        self.asks_count(kind, what, self.svec_ref(self.roots.intrinsics, id), &about, &["pointer.jl", "boot.jl"], &names, at);
+    }
+
+    /// `object_id`, for a question that the program asked.
+    pub fn asked_id(&mut self, kind: &'static str, v: Val) -> R<u64> {
+        if !self.asks.on {
+            return self.object_id(v);
+        }
+        self.asks.seen = Some(Vec::new());
+        let h = self.object_id(v);
+        let seen = self.asks.seen.take().unwrap_or(Vec::new());
+        let itself = seen.len() > 0 && seen[0] == v.w && self.is_mutable_type(v.t);
+        let what = if itself { "itself" } else if seen.len() > 0 { "inside" } else if self.is_a_ptr(v) { "pointer" } else { "none" };
+        let files = ["iddict.jl", "idset.jl", "dict.jl", "abstractdict.jl", "set.jl", "abstractset.jl", "hashing.jl"];
+        self.asks_count(kind, what, self.mem.ld(self.type_name(v.t)), &seen, &files, &["objectid"], 0);
+        h
+    }
+
+    /// Lines of words with tabs between: `made PHASE`, then how many objects with an identity and their bytes, and the same of strings; and
+    /// `asked PHASE KIND WHAT OF BY FROM TIMES OBJECT:BYTES...`, where an object of the image has 0 bytes.
+    pub fn asks_report(&self) -> String {
+        let none = Vec::new();
+        let starts = self.mem.log.as_ref().unwrap_or(&none);
+        let size = |i: usize| (if i + 1 < starts.len() { starts[i + 1] } else { self.mem.end() }) - starts[i];
+        let k = &self.known;
+        // code, types and the kernel's own caches aren't objects that a program makes, and a box has no identity
+        let left_out = [0, k.int64, k.nothing_t, k.symbol, k.svec, k.datatype, k.typename, k.typevar, k.module, k.method, k.methodinstance, k.codeinstance,
+            k.binding, k.bindingpartition, k.typemaplevel, k.typemapentry, k.codeinfo, k.debuginfo];
+        let mut made = [[0u64; 4]; 4];
+        let mut mark = 0;
+        for (i, at) in starts.iter().enumerate() {
+            while mark + 1 < self.asks.marks.len() && self.asks.marks[mark + 1].0 <= *at {
+                mark += 1;
+            }
+            let t = self.tag(*at);
+            if !left_out.contains(&t) && self.is_mutable_type(t) {
+                let which = if t == k.string { 2 } else { 0 };
+                let row = &mut made[self.asks.marks[mark].1 as usize];
+                row[which] += 1;
+                row[which + 1] += size(i);
+            }
+        }
+        let mut out = String::new();
+        for (phase, m) in made.iter().enumerate() {
+            out.push_str(&format!("made\t{}\t{}\t{}\t{}\t{}\n", phase, m[0], m[1], m[2], m[3]));
+        }
+        let text = |s: u64| self.symbol_text(self.mem.ld(s));
+        let place = |m: u64| if m == 0 { "top level".to_string() } else { format!("{} {}:{}", text(m), text(m + 16), self.mem.ldn(m + 24, 4)) };
+        for (key, (times, objects)) in &self.asks.counts {
+            out.push_str(&format!("asked\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t", key.phase, key.kind, key.what, self.symbol_text(key.of), place(key.by), place(key.from), times));
+            for o in objects {
+                out.push_str(&format!("{:x}:{} ", o, if *o < self.image_end { 0 } else { size(starts.partition_point(|s| *s < *o)) }));
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
