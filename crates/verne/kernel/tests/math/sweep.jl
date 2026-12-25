@@ -1,4 +1,4 @@
-# Every elementary function of Base on many arguments, as bits: run it on rc1 and on the kernel, and compare line by line.
+# Every elementary function of Base (but `sinc` and `cosc`, which ask for a `BigFloat`) on many arguments, as bits: run it on rc1 and on the kernel, and compare line by line.
 # The arguments come from a small generator of its own, so that both sides have the same. ENV["SWEEP"]: which part of how many, and
 # how many arguments for each function, as "1/8/2000".
 const (PART, PARTS, COUNT) = parse.(Int, split(get(ENV, "SWEEP", "1/1/200"), '/'))
@@ -27,7 +27,7 @@ bits(x::Float16) = isnan(x) ? "nan" : string(reinterpret(UInt16, x); base = 16)
 bits(x::Tuple) = join(map(bits, x), ',')
 bits(x::Integer) = string(x)
 const ONE = Any[sin, cos, tan, asin, acos, atan, sec, csc, cot, sinh, cosh, tanh, asinh, acosh, atanh, sech, csch, coth, exp, exp2, exp10, expm1, log,
-    log2, log10, log1p, sqrt, cbrt, sinpi, cospi, tanpi, sind, cosd, tand, asind, acosd, atand, sinc, cosc, deg2rad, rad2deg, inv, sincos,
+    log2, log10, log1p, sqrt, cbrt, sinpi, cospi, tanpi, sind, cosd, tand, asind, acosd, atand, deg2rad, rad2deg, inv, sincos,
     sincospi, significand, x -> x^3, x -> x^-2, x -> x^7, x -> x^0.5, x -> 2^x, x -> 1.7^x, x -> Base.literal_pow(^, x, Val(5)), x -> rem2pi(x, RoundNearest), x -> mod2pi(x),
     x -> rem2pi(x, RoundUp), x -> Base.Math.rem_pio2_kernel(Float64(x))[1]]
 const TWO = Any[^, atan, hypot, log, rem, mod, (x, y) -> x^(Base.unsafe_trunc(Int, clamp(y, -200, 200))), (x, y) -> rem(x, y, RoundNearest), (x, y) -> ldexp(x, 7), copysign,
