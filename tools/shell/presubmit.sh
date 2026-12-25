@@ -181,7 +181,7 @@ step "ADR 0001's fixed cases are written up, tabled and cited (#142)"
 python3 tools/python/adr_cases.py --check || fail "tools/python/adr_cases.py --check found a case out of step"
 
 step "Each generated file matches its generator (#141)"
-python3 tools/python/generated.py --check || fail "a generated file differs from what its generator writes: rerun it (tools/python/generated.py lists them)"
+bun tools/typescript/src/generated.ts --check || fail "a generated file differs from what its generator writes: rerun it (tools/typescript/src/generated.ts lists them)"
 
 if [ $static = yes ]; then
   echo
