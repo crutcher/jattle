@@ -10,7 +10,7 @@ Julia in [Rattle](https://github.com/anthropics/rattle): a new implementation of
 
 ## Project overview
 
-*Last updated 2026-12-25 01:09 UTC. This section is refreshed at most every 8 hours.*
+*Last updated 2026-12-25 14:38 UTC. This section is refreshed at most every 8 hours.*
 
 ### What Verne is
 
@@ -32,7 +32,14 @@ Julia itself.
    steps.
 4. **Running** (`crates/verne/eval`): the lowered code is interpreted, with Julia's types
    (`crates/verne/types`), its method tables and multiple dispatch (`crates/verne/dispatch`), and its
-   builtins.
+   builtins. There are two interpreters, proved to give exactly the same results: one runs a call
+   by calling itself, and the other (`verne --machine`) keeps the waiting callers as data, so deep
+   recursion doesn't depend on the host's stack. Output is written as it happens, not when the
+   program ends.
+
+Between lowering and running there is now a place for a compiler: `crates/verne/xir` holds lowered
+code in a form that compiler passes will be able to extend, with the step into it and back proved
+to lose nothing. No pass uses it yet.
 
 Supporting libraries do exact arithmetic (`nat`, `bigint`, `bigfloat`), testing (`check`, `expect`)
 and timing (`bench`). [crates/README.md](crates/README.md) lists them all, by group.
@@ -46,29 +53,43 @@ and timing (`bench`). [crates/README.md](crates/README.md) lists them all, by gr
   or allocating memory and nothing else, with no IO, no system call and no thread. The few functions
   at the edge that read files, read the clock or start a thread are named, each with its reason.
 - **Tests:** every crate has tests of its own. Almost every test body is itself proved to end and
-  never to panic, and a test moves to a proof where one can be made.
-- **Conformance programs:** 140 Julia programs whose output must match Julia's byte for byte, and 32
-  more whose error messages must. The parser is checked against Julia's trees for 320 source files.
-  Programs that use what Verne lacks must be refused, not answered. The few remaining differences
-  are listed, each with its reason.
-- **Differential testing:** for each of ten parts (the three number libraries, the parser, the AST,
-  lowering, types, the interpreter, the command line and the core library), thousands of generated
-  cases run through Verne and through Julia, and must agree.
-- **Lowering against Julia's lowerer:** a new measurement pairs each statement Verne's lowering
+  never to panic, and a test moves to a proof where one can be made: many checks are now proved
+  when the crate is built, and never run. Fuzzers run the libraries' laws on arbitrary input,
+  and mutation testing (changing the code slightly and seeing that a test or proof notices) is
+  recorded for the testing libraries.
+- **Conformance programs:** 184 Julia programs whose output must match Julia's, and 62 more whose
+  error messages must. Each program says how it is compared: byte for byte by default, or by a
+  stated relation where Julia itself varies, such as the last digits of some float results. The
+  parser is checked against Julia's trees for 328 source files, with no known differences. Programs
+  that use what Verne lacks must be refused, not answered (32 of them are kept as tests).
+- **Differential testing:** for each of eleven parts (the three number libraries, Unicode, the
+  parser, the AST, lowering, types, the interpreter, the command line and the core library),
+  thousands of generated cases run through Verne and through Julia, and must agree. The small
+  programs that sit between Verne's libraries and this comparison are being proved too; the first,
+  for natural numbers, is proved to answer what the library's specification says.
+- **What "the same as Julia" means** is written down ([ADR 0008](adr/0008-fidelity-contract/README.md)):
+  one reference build of Julia 1.14, and for each kind of output whether it must match exactly,
+  match under that build, or satisfy a relation.
+- **Lowering against Julia's lowerer:** a measurement pairs each statement Verne's lowering
   writes with what Julia's own lowerer (JuliaLowering) writes for the same program. On generated
-  programs, 32% of statements match exactly so far. It informs the work, and fails nothing.
+  programs, 34% of statements match exactly so far. It informs the work, and fails nothing.
 
 ### What runs today
 
-Integers, floats, booleans and symbols with their arithmetic and comparisons, including `^` on
-integers (wrapping as Julia's does); tuples and ranges; variables with Julia's scope rules; `if`,
+Integers of every width (`Int8` to `UInt128`, with hex and binary literals, promotion between
+widths and wrapping as Julia's), floats, booleans and symbols with their arithmetic and
+comparisons; strings and characters as values, with interpolation (`"x is $x"`), `*`, `string`,
+`repr`, `length`, indexing by byte as Julia does, iteration, and arithmetic on characters; tuples
+and ranges; variables with Julia's scope rules; `if`,
 `while` and `for`; functions with typed parameters, default arguments, `Vararg` parameters
 (`f(xs...)`) and multiple dispatch, including `Union{…}`, `Tuple{…}` and `Type{T}` in signatures.
 Functions are values: they can be passed as arguments, kept in a variable and called through it.
+Anonymous functions (`x -> x + 1`) and functions defined inside functions run when they use no
+variable from outside themselves.
 `abstract type`, `struct` and `mutable struct`, with typed fields that `convert` what they are
 given, field access (`p.x`, `m.x = v`, `m.x += 1`), `fieldtype`, and `typeof`, `isa` and `<:` on
 values and types. Errors print as Julia prints them, down to a `MethodError`'s list of the closest
-candidates.
+candidates, for Julia's own operators and types as well as the program's.
 
 This program prints the same under Verne as under Julia 1.14:
 
@@ -96,24 +117,34 @@ square(x) = x^2
 kind(x::Tuple{DataType, Int}) = 1
 kind(x) = 2
 
+greet(name) = "héllo, $name"
+
 println(collatz(27))           # 111
 println(area(2.0))             # 12.56636
 println(area(3, 4))            # 12
 println(tick!(Counter(2.0)))   # Counter(3): the 2.0 is converted to an Int
 println(twice(square, 3))      # 81: a function passed as a value
+println(twice(x -> x + 1, 3))  # 5: an anonymous function
 for op in (+, -, *, ^)
     println(op(2, 10))         # 12, -8, 20, 1024
 end
 println(2^64)                  # 0: Int arithmetic wraps, as in Julia
+println(UInt8(200) + UInt8(100))   # 44: and UInt8 wraps at 8 bits
+println(typeof(0x10), " ", typeof(Int32(1) + 1))   # UInt8 Int64
 println(typeof((Int, 2)))      # Tuple{DataType, Int64}: a type inside a tuple has its kind
 println(kind((Int, 2)))        # 1
+s = greet("wörld")
+println(s)                     # héllo, wörld
+println(length(s), " ", ncodeunits(s))   # 12 14: characters, and bytes of UTF-8
+println('a' + 1, " ", Char(955), " ", "ab" * "cd")   # b λ abcd
 ```
 
 ### What doesn't run yet
 
-Strings, arrays, parametric types (`struct P{T}`, `where`), exceptions (`try`/`catch`), keyword
-arguments in definitions, closures, modules, and `^` on floats or with a literal negative power. A
-program that uses them stops with "not supported by verne yet", by design, rather than guessing at
+Arrays, parametric types (`struct P{T}`, `where`), exceptions (`try`/`catch`), keyword arguments
+in definitions, closures that use a variable from outside, modules, most of the string library
+(`uppercase`, slicing by a range, `==` on strings), and `^` on floats or with a literal negative
+power. A program that uses them stops with "not supported by verne yet", by design, rather than guessing at
 an answer.
 
 ### What's next
@@ -121,14 +152,16 @@ an answer.
 In order:
 
 1. **Parametric types** (`struct P{T}`, methods with `where`). The hard part, deciding `<:` when
-   types have variables, is being built first, as a transcription of Julia's own algorithm with
-   proofs; it now handles unions and tuples whose members hold variables. Then come `where` in
-   method signatures, lowering and running them, and parametric structs.
-2. **Strings.**
-3. **`try`/`catch`**, with exceptions as values.
+   types have variables, is a transcription of Julia's own algorithm with proofs; it answers a
+   growing share of generated cases and refuses the rest rather than guess. The types
+   library can declare `struct P{T}` and build `P{Int64}`; lowering and running them is in review.
+2. **The rest of functions:** closures that capture variables, objects that can be called
+   (`(q::Q)(x) = …`), and keyword arguments.
+3. **More of strings**, then **`try`/`catch`** with exceptions as values, and stack traces.
+4. **The first compiler pass**, marking tail calls, on the new stage between lowering and running.
 
-Beside the features: the project's Python tooling is moving to TypeScript, and the program
-generators that feed the differential tests now build syntax trees instead of strings.
+Beside the features: most of the project's Python tooling has moved to TypeScript, and the
+differential tests' own drivers are being proved.
 
 ### Milestones
 
@@ -137,22 +170,27 @@ Features:
 | Milestone | State |
 |---|---|
 | M0 Foundations, M1 Lexer, M2 Parser, M3 Test matchers, M4 Expressions | done |
-| M5 Lowering and control flow | nearly done (26 of 32 issues closed) |
-| M6 Types | in progress (8 of 13) |
-| M7 Functions and dispatch | in progress (1 of 4) |
-| M9 Parametric types | in progress (14 of 37) |
-| M8 Heap and arrays, M10 Exceptions and text, M11 Modules and the CLI, M12 Metaprogramming | ahead |
+| M5 Lowering and control flow | nearly done (31 of 35 issues closed) |
+| M6 Types | in progress (9 of 25) |
+| M7 Functions and dispatch | in progress (2 of 14) |
+| M8 Heap and arrays | started (8 of 16); arrays are ahead |
+| M9 Parametric types | in progress (28 of 64) |
+| M10 Exceptions and text | started (7 of 26): strings and characters |
+| M11 Modules and the CLI, M12 Metaprogramming | ahead |
 
 Tooling:
 
 | Milestone | State |
 |---|---|
-| T1 Generative and differential testing | in progress (5 of 9) |
-| T2 Proof engineering | in progress (29 of 49) |
-| T3 Conformance and compliance | in progress (4 of 9) |
-| T4 Performance | started (1 of 7): a benchmark library, first used on big-number arithmetic |
-| T5 Project infrastructure | in progress (7 of 10) |
-| T6 TypeScript tooling | started |
+| T1 Generative and differential testing | in progress (10 of 19) |
+| T2 Proof engineering | in progress (43 of 73) |
+| T3 Conformance and compliance | in progress (9 of 27) |
+| T4 Performance | started (4 of 10): a benchmark library, first used on big-number arithmetic |
+| T5 Project infrastructure | in progress (19 of 34) |
+| T6 TypeScript tooling | in progress (10 of 27) |
+
+The totals grow as work is planned in more detail, so a milestone's share can fall while it
+advances.
 
 The plan lives in [GitHub issues](https://github.com/crutcher/verne/issues) and
 [milestones](https://github.com/crutcher/verne/milestones).
@@ -166,7 +204,7 @@ program that shows it; most say which Julia versions have it. Where Verne behave
 purpose, rather than copying the bug, [ADR 0001](adr/0001-fix-proven-julia-bugs/README.md) allows it
 and a case in [variants/](variants/README.md) says why; the same index lists the fixes in the
 maintainer's fork of Julia. Reporting them upstream is
-[#245](https://github.com/crutcher/verne/issues/245). Open now, 54:
+[#245](https://github.com/crutcher/verne/issues/245). Open now, 59:
 
 - **Subtyping (`<:`)**
   - [#540](https://github.com/crutcher/verne/issues/540): unsound on tuples of unions, accepting a
@@ -266,6 +304,8 @@ maintainer's fork of Julia. Reporting them upstream is
     `sqrt(::ComplexF16)` are no longer correctly rounded (1.14).
   - [#1012](https://github.com/crutcher/verne/issues/1012): `cmp(π, NaN)` is 1 though
     `isless(π, NaN)` (1.14).
+  - [#1477](https://github.com/crutcher/verne/issues/1477): `cmp(-0.0, 0//1)` is 0 though
+    `isless(-0.0, 0//1)` is true.
 - **Library and inference**
   - [#918](https://github.com/crutcher/verne/issues/918): broadcasting with a type infers the wrong
     element type: `S.(Int, [1,2])` throws (1.14).
@@ -275,6 +315,14 @@ maintainer's fork of Julia. Reporting them upstream is
     when the inner collections can't be reversed (1.14).
   - [#1014](https://github.com/crutcher/verne/issues/1014): `sizeof`, `lastindex`, `isascii` and
     `Symbol` of an `AbstractString` are inferred as `Any` (1.14).
+  - [#1476](https://github.com/crutcher/verne/issues/1476): `last` of `Iterators.filter` over a
+    `BitSet` throws, and `last` of an empty `product` or `enumerate` returns a tuple.
+  - [#1488](https://github.com/crutcher/verne/issues/1488): type inference throws a `BoundsError`
+    on a `try` nested in a `try` after a `return`; the call still answers, without inferred code.
+  - [#1584](https://github.com/crutcher/verne/issues/1584): a design gap, not a bug: code can't ask
+    whether a collection can be iterated backwards, which is behind #1011 and #1476.
+  - [#1655](https://github.com/crutcher/verne/issues/1655): a compiled `try` doesn't catch a
+    `StackOverflowError` from a call the compiler believes can't throw; the interpreter does.
 - **Error messages**
   - [#773](https://github.com/crutcher/verne/issues/773): after a struct is redefined, a
     `MethodError` prints the old type with raw world ages, `@world(Point, 44544:44548)`.
@@ -358,6 +406,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/parametric.md](docs/design/parametric.md) | Parametric types and `where`: the survey and the plan for M9 |
 | [docs/design/dispatch.md](docs/design/dispatch.md) | How Julia orders methods by specificity, picks one, and reports a call it can't resolve |
 | [docs/design/world-age.md](docs/design/world-age.md) | Which methods and globals a call can see, as definitions change |
+| [docs/design/machine.md](docs/design/machine.md) | How a call runs: the waiting callers as data, and the two interpreters proved to agree |
 | [docs/design/numbers.md](docs/design/numbers.md) | Numbers of any size: every user surveyed, and the libraries' design |
 | [docs/design/testing.md](docs/design/testing.md) | The testing libraries: their users and the parts they share |
 | [docs/design/generators.md](docs/design/generators.md) | The program generators as syntax trees and templates, not strings |
@@ -373,8 +422,13 @@ from [crates/README.md](crates/README.md).
 | [docs/CRATES.md](docs/CRATES.md) | What every crate's README and tests must have, and the stricter standard for foundation libraries |
 | [tests/conformance/unsupported/](tests/conformance/unsupported/README.md) | Programs Verne must refuse, not answer, until it supports them |
 | [tests/conformance/reports/](tests/conformance/reports/README.md) | Programs whose error output must match Julia's |
+| [tests/conformance/syntax_errors/](tests/conformance/syntax_errors/README.md) | Programs that end in a syntax error, and what Julia writes for each |
 | [tests/conformance/subtype/](tests/conformance/subtype/README.md) | `<:` cases with type variables, and Verne's answers today |
+| [tests/conformance/fixed/](tests/conformance/fixed/README.md) | Inputs where Verne's lexer fixes a Julia bug, and what it gives instead |
+| [tests/conformance/run_check/](tests/conformance/run_check/README.md) | How the conformance programs are run and compared with Julia's output |
+| [tests/conformance/treeform/](tests/conformance/treeform/README.md) | The parser's expected trees, read and written back by a proved reader |
 | [tests/drivers/](tests/drivers/README.md) | The number libraries' drivers for the differential tests |
+| [tests/driver/](tests/driver/README.md) | The proved IO and number text that the drivers share |
 
 ### Contributing
 
