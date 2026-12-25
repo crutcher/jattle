@@ -25,6 +25,9 @@ export const HOMES: Record<string, string> = {
 
 /** Crates without tests yet (#1189). */
 export const PENDING: string[] = [
+  // RFC 02's drivers are the test themselves: they run handlers until lowering has `try`.
+  "docs/frontier/reviews/02/b1/depth",
+  "docs/frontier/reviews/02/b1/driver",
 ];
 
 export type Pkg = { pkg: string; build: string; src: string };
