@@ -257,11 +257,12 @@ export function duplicateTsImports(text: string): string[] {
   return [...seen].filter(([, k]) => k > 1).map(([n]) => n).sort();
 }
 
-/** A definition line in Rattle (`fn`, `const`, `struct`, `enum`, `trait`, `type`) or AnTT (a top-level `name :`,
+/** A definition line in Rattle (`fn`, `const`, `struct`, `enum`, `trait`, `type`, `macro_rules!`) or AnTT (a top-level `name :`,
  * `abbrev`, `data`, `record`): the name it defines, or null. */
 export function definedName(line: string, file: string): string | null {
   if (file.endsWith(".rt")) {
-    const m = line.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:fn|const|struct|enum|trait|type)\s+([A-Za-z_]\w*)/);
+    const m = line.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:fn|const|struct|enum|trait|type)\s+([A-Za-z_]\w*)/)
+      ?? line.match(/^\s*macro_rules!\s*([A-Za-z_]\w*)/);
     return m ? m[1]! : null;
   }
   if (file.endsWith(".antt")) {
@@ -276,34 +277,63 @@ export function definedName(line: string, file: string): string | null {
  * removed line and on no added one (a definition that moved or changed its signature is re-added).
  */
 export function removedDefinitions(diff: string): string[] {
-  const removed = new Set<string>(), added = new Set<string>();
+  return [...removedDefinitionsByKind(diff).keys()].sort();
+}
+
+/** `removedDefinitions`, each name with the file kinds (`.rt`, `.antt`) it was defined in. */
+export function removedDefinitionsByKind(diff: string): Map<string, Set<string>> {
+  const removed = new Map<string, Set<string>>(), added = new Set<string>();
   let file = "";
   for (const line of diff.split("\n")) {
     if (line.startsWith("+++ ")) { file = line.slice(6); continue; }
     if (line.startsWith("--- ")) continue;
-    if (line.startsWith("-")) { const n = definedName(line.slice(1), file); if (n) removed.add(n); }
+    const kind = file.endsWith(".rt") ? ".rt" : ".antt";
+    if (line.startsWith("-")) { const n = definedName(line.slice(1), file); if (n) removed.set(n, (removed.get(n) ?? new Set()).add(kind)); }
     else if (line.startsWith("+")) { const n = definedName(line.slice(1), file); if (n) added.add(n); }
   }
-  return [...removed].filter(n => !added.has(n)).sort();
+  for (const n of added) removed.delete(n);
+  return removed;
+}
+
+/** A line's code, without its comment (`//` in Rattle, `--` in AnTT) and, in Rattle, its string literals. */
+export function codeOf(line: string, file: string): string {
+  if (file.endsWith(".rt")) return line.replace(/"(?:[^"\\]|\\.)*"/g, '""').replace(/\/\/.*$/, "");
+  return line.replace(/(^|\s)--(\s.*)?$/, "$1");
 }
 
 /**
  * A layer that removes a definition and another that adds a use of it merge cleanly and don't build
  * (batch B31: #1894 removed `closed_of` and `intern_g`, which #1827 and #1840 had started to use). For
- * each name the batch removed that nothing in the checkout defines any more, the `.rt` and `.antt` lines
- * that still name it. A name defined again anywhere is let pass: this is a cheap net, not name
- * resolution.
+ * each name the batch removed that nothing in the checkout defines any more, the lines of the same
+ * language (a Rattle name in `.rt`, an AnTT one in `.antt`) whose code, past comments and strings, still
+ * names it. A name defined again anywhere is let pass: this is a cheap net, not name resolution.
  */
 export function removedButUsed(run: Runner, cwd: string, base: string): Finding[] {
   const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.rt", "*.antt"], cwd).stdout;
   const out: Finding[] = [];
-  for (const name of removedDefinitions(diff)) {
+  for (const [name, kinds] of [...removedDefinitionsByKind(diff)].sort(([a], [b]) => (a < b ? -1 : 1))) {
     const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const word = `(?<![\\w'\\-])${esc}(?![\\w'\\-])`;
-    const hits = run(["git", "grep", "-n", "-P", word, "--", "*.rt", "*.antt"], cwd).stdout.split("\n").filter(Boolean);
-    const defs = hits.filter(h => { const [f, , ...rest] = h.split(":"); return definedName(rest.join(":"), f!) === name; });
-    if (defs.length > 0) continue;
-    for (const h of hits.slice(0, 5)) out.push({ check: "removed but used", detail: `\`${name}\`: ${h.slice(0, 160)}` });
+    const word = new RegExp(`(?<![\\w'\\-])${esc}(?![\\w'\\-])`);
+    const globs = [...kinds].map(k => `*${k}`);
+    const hits = run(["git", "grep", "-n", "-P", word.source, "--", ...globs], cwd).stdout.split("\n").filter(Boolean);
+    const parsed = hits.map(h => { const [f, n, ...rest] = h.split(":"); return { f: f!, n, text: rest.join(":"), h }; });
+    if (parsed.some(p => definedName(p.text, p.f) === name)) continue;
+    // A file that binds the name itself (a local, a parameter, a closure's or a λ's argument) means its
+    // own; its lines aren't uses of the removed definition.
+    const binds = (f: string) => {
+      const text = existsSync(join(cwd, f)) ? readFileSync(join(cwd, f), "utf8") : "";
+      const b = f.endsWith(".rt")
+        ? new RegExp(`\\blet\\s+(?:mut\\s+)?${esc}\\b|[(,]\\s*(?:mut\\s+)?${esc}\\s*:|\\|[^|\\n]*\\b${esc}\\b[^|\\n]*\\||\\bfor\\s+${esc}\\b`)
+        : new RegExp(`\\blet\\s+${esc}(?![\\w'\\-])|\\(${esc}\\s*:|λ[^.\\n]*(?<![\\w'\\-])${esc}(?![\\w'\\-])`);
+      return b.test(text);
+    };
+    const bound = new Map<string, boolean>();
+    const uses = parsed.filter(p => {
+      if (!word.test(codeOf(p.text, p.f))) return false;
+      if (!bound.has(p.f)) bound.set(p.f, binds(p.f));
+      return !bound.get(p.f);
+    });
+    for (const u of uses.slice(0, 5)) out.push({ check: "removed but used", detail: `\`${name}\`: ${u.h.slice(0, 160)}` });
   }
   return out;
 }
