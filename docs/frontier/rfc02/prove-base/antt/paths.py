@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Finds every path of a call at variables by itself, and writes them down as lemmas that `refl` proves.
+"""Finds the paths of a call at variables by itself, and writes them down as lemmas that `refl` proves. The file says which it left out.
 
   ./paths.py NAME 'x y' '[ gcd_fn, int 0 x, int 0 y ]'      writes src/NAMEPaths.antt and prints the tree
 
@@ -108,7 +108,7 @@ from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from base.Image use {', '.join(FNS)}
-from base.Kernel use Out, State, Val, gives, throws, blank, bool, done, empty, flt, fn, int, more, nothing, obj, prim, raised, ref, run, str, sym, tup, ty, {', '.join(PRIMS)}
+from base.Kernel use Out, State, Val, gives, throws, blank, bool, done, empty, flt, fn, int, more, md, nothing, obj, prim, raised, ref, run, str, sym, tup, ty, {', '.join(PRIMS)}
 from base.Fast use fast, trim
 from base.Run use calling
 """
@@ -158,24 +158,34 @@ def truth(t):
 heads, lemmas, todo, notes = {}, [], [], []
 SAFE = re.compile(r"[a-z][a-z0-9]*$"); TAKEN = {"as", "in", "let", "from", "use", "mod", "data", "record", "where", "elim", "not", "set", "trim", "fast", "bool", "int", "flt", "fn", "ty", "ref", "run", "done", "obj", "prim", "more", "some", "none", "cond"} | set(WORDS) | set("hs")
 def generalise(vs, s):
-    """The state at a head: its name, its variables with their types, and what they are here"""
+    """The state at a head: its name, its variables with their types, and what they are here. A word of the top frame becomes a
+    variable, and so does one inside a struct or in a frame below if it isn't a fixed number"""
     fs = frames(s); f = fs[0]; b = body(f["body"]); live = b.live[f["pc"]]; new, args, keep = [], [], {"slot": [], "ssa": []}; seen = set(); cuts = []
+    def variable(want, type_, t):
+        n = want if SAFE.match(want) and want not in TAKEN and want not in seen else None; k = 1
+        while n is None or n in seen: n = f"{want if re.match(r'[sv][0-9]+$', want) else 'w'}{'x' if re.match(r'[sv][0-9]+$', want) else ''}{k}"; k += 1
+        seen.add(n); new.append((n, type_)); t = code(strip(t)); args.append(t if re.match(r"[\w']+$", t) else f"({t})"); return n
+    def value(v, want, any_):
+        m = re.match(r"(int \d+|bool|flt (?:true|false)) (.*)$", v, re.S)
+        if m: return f"{m[1]} {variable(want, 'Bool' if m[1] == 'bool' else 'ℕ', m[2])}" if any_ or open_(m[2], vs) else code(v)
+        out, p = "", 0
+        for m in re.finditer(r"\((?=(int \d+|bool|flt (?:true|false)) )", v):
+            if m.start() < p: continue
+            e = balanced(v, m.start()); out += v[p:m.start()] + "(" + value(v[m.start() + 1:e], want, False) + ")"; p = e + 1
+        return code(out + v[p:])
+    def name(g, kind, i): n = body(g["body"]).names.get(i, "") if kind == "slot" else ""; return n if SAFE.match(n) and n not in TAKEN else f"{'s' if kind == 'slot' else 'v'}{i}"
     def one(kind, i, v):
         if (kind, i) not in live or v is None: return "none"
-        keep[kind].append(i); m = re.match(r"(int \d+|bool|flt (?:true|false)) (.*)$", v, re.S)
-        if not m: return f"some ({code(v)})"
-        n = b.names.get(i, "") if kind == "slot" else ""; n = n if SAFE.match(n) and n not in TAKEN and n not in seen and n not in VARS else f"{'s' if kind == 'slot' else 'v'}{i}"
-        seen.add(n); new.append((n, "Bool" if m[1] == "bool" else "ℕ")); t = code(strip(m[2])); args.append(t if re.match(r"[\w']+$", t) else f"({t})"); return f"some ({m[1]} {n})"
+        keep[kind].append(i); return f"some ({value(v, name(f, kind, i) if name(f, kind, i) not in seen else ('s' if kind == 'slot' else 'v') + str(i), True)})"
     show = lambda l: "[ " + ", ".join(l) + " ]" if l else "[]"
     top = f"record {{ body = {f['body']}; pc = {f['pc']}; sps = {show(f['sps'])};\n  slots = {show([one('slot', i + 1, v) for i, v in enumerate(f['slot'])])};\n  vals = "
     vals = [one("ssa", i + 1, v) for i, v in enumerate(f["ssa"])]; top += (show(vals) if set(vals) != {"none"} else f"blank {len(vals)}") + " }"
     under = []
     for g in fs[1:]:
         c = body(g["body"]); out = set().union(*(c.live[t] for t in c.succ[g["pc"]])) - c.defs[g["pc"]]; k = {a: [i + 1 for i, v in enumerate(g[a]) if v is not None and (a, i + 1) in out] for a in ("slot", "ssa")}
-        cuts.append(k); put = lambda a: show([f"some ({code(v)})" if i + 1 in k[a] else "none" for i, v in enumerate(g[a])]) if k[a] else f"blank {len(g[a])}"
+        cuts.append(k); put = lambda a: show([f"some ({value(v, name(g, a, i + 1), False)})" if i + 1 in k[a] else "none" for i, v in enumerate(g[a])]) if k[a] else f"blank {len(g[a])}"
         under.append(f"record {{ body = {g['body']}; pc = {g['pc']}; sps = {show(g['sps'])}; slots = {put('slot')}; vals = {put('ssa')} }}")
-    text = f"run [ {', '.join([top] + under)} ]"; old = [v for v in vs if v[0] in words_in(" ".join([top] + under)) - {n for n, _ in new}]
-    return f["body"], f["pc"], old + new, [v[0] for v in old] + args, [keep] + cuts, text
+    return f["body"], f["pc"], new, args, [keep] + cuts, f"run [ {', '.join([top] + under)} ]"
 def open_(t, vs): return bool(words_in(t) & {v[0] for v in vs})
 def arguments(s):
     out, i = [], 0; s = s.strip()
@@ -212,9 +222,9 @@ def walk(job):
             else: return [("go", (vs, start, skip, s, facts + [(t, is_)], uses, total - at, seen - {here})) for is_ in ("true", "false")]
             more.append(n); out = strip(a if is_ == "true" else b)
         if out.startswith("throws "): return [("end", job, total + 1, f"raised ({code(strip(out[7:]))})", facts, uses + more)]
-        if out.startswith("gives "): return [("go", (vs, start, skip, f"gives_ ({code(strip(out[6:]))}) (fast {at} ({s}))", facts, uses + more, total + 1, seen))]
+        if out.startswith("gives "): return [("go", (vs, start, skip, f"gives_ ({code(strip(out[6:]))}) ({code(st)})", facts, uses + more, total + 1, seen))]
     if not m or not v or not v.startswith("bool "): return [("note", job, total, f"body_{f['body']} place {f['pc']} waits for more than a test: {stmt}" + (f", which is {out[:300]}" if stmt.startswith("call ") else ""), facts, uses)]
-    t = code(strip(v[5:])); put = lambda b: f"{'set' if m[1] == 'ssa' else 'set_slot'} {m[2]} (bool {b}) (fast {at} ({s}))"
+    t = code(strip(v[5:])); put = lambda b: f"{'set' if m[1] == 'ssa' else 'set_slot'} {m[2]} (bool {b}) ({code(st)})"
     if not open_(t, vs):
         n, b, _ = truth(t)
         return [("go", (vs, start, skip, put(b), facts, uses + [n], total, seen))] if b else [("note", job, total, f"a closed test that doesn't compute: {t}", facts, uses)]
@@ -263,9 +273,13 @@ def write():
     ls = [lemma(i + 1, l) for i, l in enumerate(lemmas)]; body_ = head_defs() + "\n\n" + "\n\n".join(ls)
     cl = "\n".join(f"{n} : {t} ≡ {b}\n" + (f"unfolding {' '.join(ws)}\n" if ws else "") + f"{n} = refl" for t, (n, b, ws) in closed.items() if b)
     used = sorted((words_in(body_ + cl) & set(WORDS)) | set(OPEN))
-    (HERE / f"src/{A.name}Paths.antt").write_text(f"-- Written by paths.py {A.name} '{A.vars}' '{A.call}': every path of this call, from its start or a loop's head to the next head or the end\n"
+    (HERE / f"src/{A.name}Paths.antt").write_text(f"-- Written by paths.py {A.name} '{A.vars}' '{A.call}': {extent()}\n"
         + trimmed_uses(USES + f"from base.Cuts use prune\nfrom base.Words use {', '.join(used)}\n", cl + body_) + "from std.Path use refl, ◌≡◌\n\n" + (cl + "\n\n" if cl else "") + body_ + "\n")
     for i in range(A.j): (HERE / f".cache/paths/{A.name}/{i}/src/Heads.antt").write_text(USES + "from base.Words use " + ", ".join(used) + "\n" + head_defs() + "\n")
+def extent():
+    full = "every path of this call, from its start or a loop's head to the next head or the end"
+    if not notes and not A.a: return full
+    return "paths of this call, from its start or a loop's head to the next head or the end." + "".join(f"\n-- Only where {a}" for a in A.a) + "".join(f"\n-- NOT FOLLOWED: {code(n)[:300]}" for n in notes)
 def report():
     for i, l in enumerate(lemmas):
         start, vs, facts, uses, total, keep, end, args = l

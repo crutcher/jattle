@@ -61,12 +61,12 @@ function seen(@nospecialize(f),args,@nospecialize r)
     foreach(a->a isa Tuple && tuptype(a),args); r isa Tuple && tuptype(r); nothing
 end
 const tuples=Dict{Any,Int}()
-tuptype(t)=(foreach(x->x isa Tuple && tuptype(x),t); tuples[[tnum(typeof(x)) for x in t]]=tnum(typeof(t)); nothing)
+tuptype(t)=(foreach(x->x isa Tuple && tuptype(x),t); tuples[[tnum(typeof(x)) for x in t]]=tnum(typeof(t)); foreach(x->x isa TYPE && fact("typeof",[keyv(x)],typeof(x)),t); nothing)
 KBoot.HOOK[]=seen
 # ---- the code
 op(@nospecialize o)= o isa Core.SlotNumber ? "slot $(o.id)" : o isa Core.SSAValue ? "ssa $(o.id)" : o isa GlobalRef ? "lit ($(val(getglobal(o.mod,o.name))))" : o isa QuoteNode ? "lit ($(val(o.value)))" :
     o isa Expr && o.head===:static_parameter ? "sparam $(o.args[1])" : o isa Expr && o.head===:boundscheck ? "lit (bool true)" : o isa Expr && o.head in (:meta,:loopinfo,:inbounds) ? "lit nothing" : o isa Expr && o.head===:isdefined && o.args[1] isa Core.SlotNumber ? "defined $(o.args[1].id)" : o isa Expr ? error("the kernel has no form ",o) : "lit ($(val(o)))"
-# a static parameter that the kernel has no value for is `strange`: a run that reads it gets stuck
+# a static parameter that the kernel has no value for is `strange`: the kernel gives it no value, so a run that reads it gets stuck
 sparam(@nospecialize x)= x isa TypeVar ? "strange" : try val(x) catch; "strange" end
 list(xs)= isempty(xs) ? "[]" : "[ "*join(xs,", ")*" ]"
 function stmt(@nospecialize s)
@@ -77,6 +77,23 @@ function stmt(@nospecialize s)
     "atom $t ($(op(s)))"
 end
 # a lookup tree over 1..n or over sorted keys: `fork k l r` goes left below k
+# `@isdefined x` where no way through the code has given x a value yet: then the answer is no, and the kernel, which only knows yes, is
+# told so. JuliaLowering asks this of itself after a `while` loop ("loop-exit").
+function undefined_at(ci,nargs)
+    c=ci.code; n=length(ci.slotnames); may=[Set{Int}() for _ in c]; reached=falses(length(c)); reached[1]=true; todo=[1]
+    while !isempty(todo)
+        i=pop!(todo); s=c[i]; now=copy(may[i])
+        s isa Expr && s.head===:(=) && s.args[1] isa Core.SlotNumber && push!(now,s.args[1].id); s isa Core.NewvarNode && delete!(now,s.slot.id)
+        for j in (s isa Core.GotoNode ? [s.label] : s isa Core.GotoIfNot ? (s.cond===true ? [i+1] : s.cond===false ? [s.dest] : [i+1,s.dest]) : s isa Core.ReturnNode ? Int[] : [i+1])
+            j>length(c) && continue; (reached[j] && issubset(now,may[j])) && continue; reached[j]=true; union!(may[j],now); push!(todo,j)
+        end
+    end
+    function told(i,s)
+        r=s isa Expr && s.head===:(=) ? s.args[2] : s; r isa Expr && r.head===:isdefined && r.args[1] isa Core.SlotNumber || return s
+        x=r.args[1].id; (x<=nargs || x in may[i]) && return s; s===r ? QuoteNode(false) : Expr(:(=),s.args[1],QuoteNode(false))
+    end
+    Any[told(i,s) for (i,s) in enumerate(c)]
+end
 tree(ks,xs)= isempty(xs) ? "tip" : length(xs)==1 ? "leaf $(ks[1]) ($(xs[1]))" : (m=length(xs)÷2; "fork $(ks[m+1]) ($(tree(ks[1:m],xs[1:m]))) ($(tree(ks[m+1:end],xs[m+1:end])))")
 entries=Any[]; bodies=Any[]; codes=String[]; bykey=Dict{Tuple,Any}()
 bad=0
@@ -94,7 +111,7 @@ end
 for k in sort!([k for k in keys(bykey) if !(k in before)]; by=k->(string(bykey[k].m),k))
     c=bykey[k]; b=findfirst(x->x[1]===c.m && x[2]===c.ci || x[1]===c.m && !isdefined(c.m,:generator),bodies)
     if b===nothing; push!(bodies,(c.m,c.ci,c)); b=length(bodies); ci=c.ci
-        push!(codes,"record { args = $(c.nargs); va = $(c.isva); slots = $(length(ci.slotnames)); size = $(length(ci.code)); code = $(tree(1:length(ci.code),stmt.(ci.code))) }"); end
+        push!(codes,"record { args = $(c.nargs); va = $(c.isva); slots = $(length(ci.slotnames)); size = $(length(ci.code)); code = $(tree(1:length(ci.code),stmt.(undefined_at(ci,c.nargs)))) }"); end
     push!(entries,(k,b,c))
 end
 foreach(k->foreach(sparam,bykey[k].sp),sort!([k for k in keys(bykey) if !(k in before)]; by=k->(k[1],string(bykey[k].m),k)))
@@ -172,7 +189,8 @@ open(ARGS[2],"w") do io
     println(io,"-- how a run ended: a value, or the type of what it raised\ndata End : Type 0 where\n  value : State → End\n  threw : ℕ → End\nabbrev ended : State → End\nended (raised (obj t _)) = threw t\nended s = value s\n")
     for (f,as) in vcat(BATCHES...)
         f===factorial && (as=[a for a in as if a[1]<=20])      # above, the kernel gets stuck where the error's text is put together
-        as = length(as)>60 ? as[1:max(1,length(as)÷45):end] : as; n=nameof(f)
+        as = length(as)>90 ? [as[1+(7919i)%length(as)] for i in 0:89] : as;   # every so many would keep to a few of the last arguments
+         n=nameof(f)
         for a in as
             st=KBoot.run!(KBoot.start(f,a...),200000); st.steps>25000 && continue; global nrows+=1
             println(io,"run_$(nrows) : ended (steps image $(st.steps) (start image [ $(n)_fn, $(join(val.(a),", ")) ])) ≡ ",st.failed ? "threw $(tnum(typeof(st.val)))" : "value (done ($(val(f(a...)))))","   -- $n$a\nunfolding $(replace(W,","=>""))\nrun_$(nrows) = refl")
