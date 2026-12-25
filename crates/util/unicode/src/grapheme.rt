@@ -1,0 +1,96 @@
+//! Grapheme cluster breaks, as Julia's `isgraphemebreak!` finds them (#42): utf8proc 2.12.0's
+//! `utf8proc_grapheme_break_stateful`, step for step, with the same state, over the properties in
+//! `grapheme_table`. `specs.Grapheme` states the machine, and the rules of UAX #29 that it follows
+//! (lemmas/Grapheme.antt proves that it does).
+
+ghost { use Rattle.unicode.specs.Grapheme as spec };
+ghost { use Rattle.unicode.specs.GraphemeTable as table };
+
+/// utf8proc's `grapheme_break_simple`: whether a break is allowed between the boundclasses `l` and `t`,
+/// by the rules that need nothing before `l` (`spec.simple`).
+pub fn simple(l: u32, t: u32) -> bool
+    ensures { result ≡ spec.simple l t }
+{
+    if l == 0 {
+        return true;
+    }
+    if (l == 2) & (t == 3) {
+        return false;
+    }
+    if (2 <= l) & (l <= 4) {
+        return true;
+    }
+    if (2 <= t) & (t <= 4) {
+        return true;
+    }
+    if (l == 6) & ((t == 6) | (t == 7) | (t == 9) | (t == 10)) {
+        return false;
+    }
+    if ((l == 9) | (l == 7)) & ((t == 7) | (t == 8)) {
+        return false;
+    }
+    if ((l == 10) | (l == 8)) & (t == 8) {
+        return false;
+    }
+    if (t == 5) | (t == 14) | (t == 12) | (l == 13) {
+        return false;
+    }
+    if (l == 20) & (t == 19) {
+        return false;
+    }
+    if (l == 11) & (t == 11) {
+        return false;
+    }
+    true
+}
+
+/// The boundclass the state keeps after one of boundclass `tb`, from `sb` (`spec.next_bc`).
+pub fn next_bc(sb: u32, tb: u32) -> u32
+    ensures { result ≡ spec.next_bc sb tb }
+{
+    if (sb == tb) & (tb == 11) {
+        1
+    } else if sb == 19 {
+        if tb == 5 {
+            19
+        } else if tb == 14 {
+            20
+        } else {
+            tb
+        }
+    } else {
+        tb
+    }
+}
+
+/// One step of the machine between characters with properties `l` and `t` (as `grapheme_table::VALUES`
+/// packs them): whether there is a break between them (`spec.step_break`), with `state` moved on
+/// (`spec.step_state`). A state of 0 starts afresh from `l`; any other is what a step left, and `l` is
+/// then not read. This is `utf8proc_grapheme_break_stateful`'s body.
+pub fn step(state: &mut u32, l: u8, t: u8) -> bool
+    ensures value { result ≡ spec.step_break state.old l t }
+    ensures moved { state.new ≡ spec.step_state state.old l t }
+{
+    let s = *state;
+    let sb: u32 = if s == 0 { (l % 64) as u32 } else { s % 256 };
+    let si: u32 = if s == 0 { (l / 64) as u32 } else { s / 256 };
+    let tb = (t % 64) as u32;
+    let ti = (t / 64) as u32;
+    let permitted = simple(sb, tb) & !((si == 1) & (ti == 2));
+    let ni: u32 = if (si == 1) & (ti == 3) { si } else { ti };
+    *state = next_bc(sb, tb) + ni * 256;
+    permitted
+}
+
+/// Julia's `isgraphemebreak!(state, c1, c2)` on the code points `c1` and `c2`: whether there is a
+/// grapheme cluster break between them, with `state` moved on. Start a text with a state of 0 and call
+/// it on each pair in order; it is safe to set the state to 0 again after a break. (Julia's own also sets
+/// the state to 0 and breaks at a malformed `Char`; a code point is never one.)
+pub fn is_break(state: &mut u32, c1: u32, c2: u32) -> bool
+    ensures value { result ≡ spec.step_break state.old (table.property c1) (table.property c2) }
+    ensures moved { state.new ≡ spec.step_state state.old (table.property c1) (table.property c2) }
+{
+    let l = crate::grapheme_table::property(c1);
+    let t = crate::grapheme_table::property(c2);
+    step(state, l, t)
+}

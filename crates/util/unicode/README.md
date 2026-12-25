@@ -6,9 +6,13 @@ from 0, and the run's value. `lookup` finds a code point's run by binary search,
 any sorted table, to give what a linear scan of the runs gives (`specs.Runs.run_value`). Each table then
 proves that it is sorted by computation, at the call. It came out of RFC 09 (#924, draft PR #1065, by
 napes): the first table is `isprint`'s, moved out of `lexer` so that `syntax`'s `repr` and, later, `base`'s don't
-depend on the lexer for it. A util crate may not depend on `verne/`, so it owns its linear spec.
+depend on the lexer for it. A util crate may not depend on `verne/`, so it owns its linear spec. The
+second is the grapheme cluster break properties (#42), with Julia's `isgraphemebreak!` on top: utf8proc's
+stateful machine, step for step, proved to break where UAX #29's rules do.
 
-**Use it when** you need one of Julia's Unicode properties of a code point: today `is_print`.
+**Use it when** you need one of Julia's Unicode properties of a code point (`is_print`, the grapheme
+properties), or Julia's grapheme cluster breaks (`grapheme::is_break`), as `graphemes`, `length` of
+them, `titlecase` and JuliaSyntax's `lex_identifier` use them.
 **Not for** the lexer's own classes (identifier and operator characters, widths), which are still
 `lexer`'s `unicode` module, nor for decoding UTF-8, which is [`utf8`](../utf8).
 
@@ -19,6 +23,13 @@ depend on the lexer for it. A util crate may not depend on `verne/`, so it owns 
 | `lookup(p, starts, values)` | Requires `starts` rising (`runs.sorted`), starting at 0, and a value for each; gives the value of the last run whose start is at most `p` (`runs.run_value p 0 starts values`). |
 | `print::STARTS`, `print::VALUES` (generated) | `isprint` as runs: 1,481 of them, value 1 where printable. |
 | `print::is_print(p)` | Julia's `isprint` of code point `p` (`specs.Print.is_print`), on every code point, ASCII and surrogates included. |
+| `grapheme_table::STARTS`, `VALUES` (generated) | The grapheme cluster break properties as runs: 2,168 of them, each value a byte, utf8proc's boundclass below 64 and Indic_Conjunct_Break times 64 (the list is in the file's header). |
+| `grapheme_table::property(p)` | Code point `p`'s properties byte (`specs.GraphemeTable.property`); past U+10FFFF, Other, as utf8proc has it. |
+| `grapheme::is_break(state, c1, c2)` | Julia's `isgraphemebreak!(state, c1, c2)` on code points: whether a cluster breaks between `c1` and `c2`, with `state` moved on (`specs.Grapheme.step_break`, `step_state` of the two properties). Start a text at state 0 and call it on each pair in order; the state is utf8proc's own, so a state Julia gives works here. |
+| `grapheme::step(state, l, t)` | The same on two properties bytes: utf8proc's `grapheme_break_stateful` body. |
+| `grapheme::simple(l, t)`, `next_bc(sb, tb)` | utf8proc's `grapheme_break_simple`, and the boundclass the state keeps (`specs.Grapheme.simple`, `next_bc`). |
+| `specs.Grapheme` | The machine (`step_break`, `step_state`, `run` along a text), and UAX #29's rules (`rules`, `rule`, `along`), each looking back over the text before. |
+| `specs.Lemmas.Grapheme` | `breaks-are-rules`: on every text of code points, `run` from state 0 over the table's properties is `along`: the machine breaks exactly where the rules do. `run-is-along` is the same for any text whose properties `fit`. |
 
 ## How it is checked
 
@@ -26,18 +37,38 @@ depend on the lexer for it. A util crate may not depend on `verne/`, so it owns 
   values of rc1's `isprint` (ASCII, a letter and an arrow that print, an unassigned code point, a
   format character, a surrogate and U+10FFFF), and `lookup_finds_each_run` checks `lookup` at each
   start of a small table, the code point before it, and past the last.
+- **Tests, graphemes** (#42): `grapheme_known_values` checks the properties and breaks on known
+  values (CR LF, a combining accent, an emoji modifier, three Regional_Indicators, a ZWJ family and a
+  ZWJ after a letter, KA virama SSA and a virama with no consonant before it, Hangul L, LV and T);
+  `grapheme_steps` checks `is_break` on every step that Julia's machine takes from every state it can
+  reach (24 and 0), on one code point of each of the table's 19 values: the break and the state left;
+  `grapheme_texts` runs it along 1,000 texts of 2 to 12 code points against Julia's breaks and final
+  state. The samples are Julia's answers, written by the generator (`src/grapheme_samples.rt`).
 - **Proofs:** `bazel build //crates/util/unicode` proves `lookup` against `run_value` for any sorted table
   (`proofs/Search.antt`'s `run_value-at`, with the loop's invariant in `proofs/Invariants.antt`), and
   each table's sortedness by computation where its lookup calls `lookup`. Each table's answer is
   generated with it (`proofs/Tables.antt`). The root is `#![total]` and `#![never_panics]`, and its
   limit (`specs/Allows.antt`, #950) is `no_more`: no allocation, system call, IO or thread.
+- **Proofs, graphemes:** `step`, `simple`, `next_bc` and `is_break` are proved against the machine in
+  `specs.Grapheme`, a transcription of utf8proc 2.12.0's `utf8proc_grapheme_break_stateful`. The lemma
+  `breaks-are-rules` (`lemmas/Grapheme.antt`) proves that machine, run along any text of code points,
+  breaks exactly where UAX #29's rules do, written as the standard writes them (GB3 to GB999, first match,
+  each looking back over the text: Linker Extend* for GB9c, Extended_Pictographic Extend* ZWJ for GB11,
+  an odd run of Regional_Indicators for GB12 and GB13). The state is an abstraction of the text before
+  (`abs_bc`, `abs_icb`). It rests on every value of the table fitting (`fits`: no boundclass 0 or 20,
+  and none of CR, LF, Control with an InCB, so GB9c never meets GB4 or GB5, which utf8proc checks in the
+  other order), proved by computation over the table (`table-fits`).
 - **Against Julia:** the generated table *is* the spec, so only a test ties it to Unicode.
   The generator reads Julia's own `isprint` on all 1,114,112 code points, so the table is Julia's as
   written; `unicode_test` checks known values of the lookup. The built lookup was compared with rc1's
   `isprint` on all 1,114,112 code points by hand, with #1065's `compare.jl` and its driver (none
   differ); that check is not in the repository.
+  The grapheme table is read from Julia's behaviour, not from utf8proc's struct: after `a` (Other, no
+  InCB), from state 0, `isgraphemebreak!`'s state is the next code point's own boundclass and InCB, on
+  every code point.
 - **Up to date:** presubmit's generated-files check (`tools/typescript/src/generated.ts`) reruns the generator
-  under the reference Julia and compares `src/print.rt`, `specs/Print.antt` and `proofs/Tables.antt`,
+  under the reference Julia and compares `src/print.rt`, `specs/Print.antt`, `src/grapheme_table.rt`,
+  `specs/GraphemeTable.antt`, `src/grapheme_samples.rt` and `proofs/Tables.antt`,
   headers included, so a table from another utf8proc or Unicode version fails it. Without the reference
   Julia the check is skipped.
 
@@ -45,3 +76,8 @@ depend on the lexer for it. A util crate may not depend on `verne/`, so it owns 
 
 - **A table's lookup must call `lookup` with the table's own constants,** so that its sortedness is
   computed on them; a copy of the table in a spec would be a second table to keep in step.
+- **Julia's `Char` can be malformed; a code point can't.** Julia's `isgraphemebreak!` breaks and sets the
+  state to 0 at a malformed `Char`; a caller holding Julia's `Char`s does that before calling `is_break`.
+- **utf8proc's grapheme rules move with Unicode.** 2.12.0 (Unicode 18) dropped GB9c's Consonant before
+  the Linker. A new reference changes `specs.Grapheme` and the rules with it, and `breaks-are-rules`
+  says whether the two still agree.

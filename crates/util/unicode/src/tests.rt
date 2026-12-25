@@ -1,9 +1,15 @@
 //! unicode's tests (#1189): the lookup on known values of Julia 1.14.0-rc1's `isprint` (utf8proc 2.12.0),
-//! at the ends of runs and at both ends of the code points.
+//! at the ends of runs and at both ends of the code points; and grapheme breaks (#42) on known values,
+//! and on samples with Julia's own answers (`grapheme_samples`).
 
+use super::grapheme::is_break;
+use super::grapheme_samples::{
+    STEP_AFTER, STEP_BREAK, STEP_FROM, STEP_NEXT, STEP_PREV, TEXT_BREAKS, TEXT_FINAL, TEXT_LENS, TEXT_POINTS,
+};
+use super::grapheme_table::property;
 use super::lookup;
 use super::print::is_print;
-use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+use expect::{eq, expect_that_pure, verify_true_pure, Env, Failure, Log, Rng};
 
 #[test]
 #[partial]
@@ -39,6 +45,138 @@ fn lookup_finds_each_run() -> u8
         expect_that_pure!(log, (lookup(0, &starts, &values), lookup(9, &starts, &values)), eq((5, 5)));
         expect_that_pure!(log, (lookup(10, &starts, &values), lookup(19, &starts, &values)), eq((6, 6)));
         expect_that_pure!(log, (lookup(20, &starts, &values), lookup(0x10ffff, &starts, &values)), eq((7, 7)));
+        Ok(())
+    }).finish()
+}
+
+/// The breaks Julia's `isgraphemebreak!` finds along a text, from state 0, as bits: bit `i` is the break
+/// before `text[i + 1]`.
+fn breaks_of(text: &[u32]) -> u32 {
+    let mut state: u32 = 0;
+    let mut bits: u32 = 0;
+    for i in 1..text.len() {
+        if 1 <= i && i <= 32 && i < text.len() {
+            if is_break(&mut state, text[i - 1], text[i]) {
+                bits = bits | (1u32 << ((i - 1) as u32));
+            }
+        }
+    }
+    bits
+}
+
+/// Grapheme properties and breaks on known values of Julia 1.14.0-rc1 (utf8proc 2.12.0, Unicode 18.0.0).
+#[test]
+#[partial]
+fn grapheme_known_values() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // `a` is Other; CR, LF and NUL are CR, LF and Control.
+        expect_that_pure!(log, (property(0x61), property(13)), eq((1, 2)));
+        expect_that_pure!(log, (property(10), property(0)), eq((3, 4)));
+        // U+0301 is Extend with InCB Extend; ZWJ is ZWJ with InCB Extend; U+094D (virama) is Extend with
+        // InCB Linker; U+0915 (KA) is Other with InCB Consonant.
+        expect_that_pure!(log, (property(0x301), property(0x200d)), eq((5 + 3 * 64, 14 + 3 * 64)));
+        expect_that_pure!(log, (property(0x94d), property(0x915)), eq((5 + 64, 1 + 2 * 64)));
+        // A Regional_Indicator, an Extended_Pictographic, and the Hangul syllables 가 (LV) and 각 (LVT).
+        expect_that_pure!(log, (property(0x1f1e6), property(0x1f600)), eq((11, 19)));
+        expect_that_pure!(log, (property(0xac00), property(0xac01)), eq((9, 10)));
+        // Past the last code point, Other, as utf8proc has it.
+        expect_that_pure!(log, (property(0x10ffff), property(0x110000)), eq((1, 1)));
+        // `e` and U+0301 are one cluster; CR LF is one, LF CR two.
+        expect_that_pure!(log, breaks_of(&[0x65, 0x301]), eq(0));
+        expect_that_pure!(log, (breaks_of(&[13, 10]), breaks_of(&[10, 13])), eq((0, 1)));
+        // Thumbs up and a skin tone: an emoji modifier is Extend. Three Regional_Indicators: a flag, then a break.
+        expect_that_pure!(log, breaks_of(&[0x1f44d, 0x1f3fd]), eq(0));
+        expect_that_pure!(log, breaks_of(&[0x1f1e6, 0x1f1e8, 0x1f1e6]), eq(2));
+        // Man ZWJ woman ZWJ girl is one cluster (GB11), but ZWJ then an emoji after a letter breaks.
+        expect_that_pure!(log, breaks_of(&[0x1f468, 0x200d, 0x1f469, 0x200d, 0x1f467]), eq(0));
+        expect_that_pure!(log, breaks_of(&[0x61, 0x200d, 0x1f469]), eq(2));
+        // KA, virama, SSA is one cluster (GB9c), and since Unicode 18 a Linker needs no Consonant before it.
+        expect_that_pure!(log, breaks_of(&[0x915, 0x94d, 0x937]), eq(0));
+        expect_that_pure!(log, breaks_of(&[0x61, 0x94d, 0x937]), eq(0));
+        // 가 then ᆨ (T) is one cluster (GB7); ᄀ (L) then 가 is one (GB6).
+        expect_that_pure!(log, (breaks_of(&[0xac00, 0x11a8]), breaks_of(&[0x1100, 0xac00])), eq((0, 0)));
+        Ok(())
+    }).finish()
+}
+
+/// Every step of the machine from every state it reaches, on a code point of each of the table's
+/// values, against Julia's `isgraphemebreak!`: the break, and the state it leaves.
+#[test]
+#[partial]
+fn grapheme_steps() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|_log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut ok = true;
+        let mut done: usize = 0;
+        for i in 0..STEP_FROM.len() {
+            if i < STEP_PREV.len() && i < STEP_NEXT.len() && i < STEP_BREAK.len() && i < STEP_AFTER.len() {
+                let mut state = STEP_FROM[i];
+                let got = is_break(&mut state, STEP_PREV[i], STEP_NEXT[i]);
+                if got != (STEP_BREAK[i] == 1) || state != STEP_AFTER[i] {
+                    ok = false;
+                }
+                done = done.saturating_add(1);
+            } else {
+                ok = false;
+            }
+        }
+        verify_true_pure!(ok)?;
+        verify_true_pure!(done == STEP_FROM.len())?;
+        Ok(())
+    }).finish()
+}
+
+/// Texts of 2 to 12 code points against Julia's `isgraphemebreak!` along them from state 0: each break,
+/// and the state at the end.
+#[test]
+#[partial]
+fn grapheme_texts() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|_log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut ok = true;
+        let mut at: usize = 0;
+        let mut done: usize = 0;
+        for k in 0..TEXT_LENS.len() {
+            if k >= TEXT_FINAL.len() {
+                ok = false;
+                break;
+            }
+            let n = TEXT_LENS[k] as usize;
+            let Some(end) = at.checked_add(n) else { ok = false; break; };
+            if n == 0 || end > TEXT_POINTS.len() || end > TEXT_BREAKS.len() {
+                ok = false;
+                break;
+            }
+            if TEXT_BREAKS[at] != 1 {
+                ok = false;
+            }
+            let mut state: u32 = 0;
+            for i in (at + 1)..end {
+                if 1 <= i && i < TEXT_POINTS.len() && i < TEXT_BREAKS.len() {
+                    let got = is_break(&mut state, TEXT_POINTS[i - 1], TEXT_POINTS[i]);
+                    if got != (TEXT_BREAKS[i] == 1) {
+                        ok = false;
+                    }
+                }
+            }
+            if state != TEXT_FINAL[k] {
+                ok = false;
+            }
+            at = end;
+            done = done.saturating_add(1);
+        }
+        verify_true_pure!(ok)?;
+        verify_true_pure!(done == TEXT_LENS.len() && at == TEXT_POINTS.len())?;
         Ok(())
     }).finish()
 }
