@@ -11,7 +11,7 @@
 # override for the reference Julia (`tools/reference_julia`), which juliaup sets per directory: without
 # it, `julia` there would be juliaup's default, not the reference. It checks the commit, not the
 # working tree, so uncommitted edits never reach it. On a pass it copies the stamp,
-# `build/presubmit.ok`, back to the checkout for the pre-push hook. A lock refuses a second run while
+# `build/presubmit.ok`, back to the checkout for `ship.sh` and the pre-push hook on `main`. A lock refuses a second run while
 # one is going: they would share the worktree.
 set -euo pipefail
 # The whole script is one function, which bash reads before running any of it: this file sits in the

@@ -1,5 +1,6 @@
 #!/bin/bash
-# The check that stands in for CI: run it before a pull request is pushed or merged.
+# The check that stands in for CI: run it before a pull request is merged. Pushing a branch doesn't need it
+# (FLOW.md: the gate is at the merge, and a pass on a PR's exact head is its `mergeable` label).
 #
 #   tools/shell/presubmit.sh                 check the commit that is checked out
 #   tools/shell/presubmit.sh --smoke [BASE]  a quick check of what changed since BASE (default origin/main)
@@ -7,11 +8,11 @@
 #   tools/shell/presubmit.sh --static        only the static checks, in about ten seconds and with no Bazel,
 #                                      before committing as well: READMEs, ledgers, tools' tests,
 #                                      the spec tools, ADR cases and generated files. Never a pass.
-#   tools/shell/presubmit.sh --install-hook  make `git push` refuse a commit that hasn't passed
+#   tools/shell/presubmit.sh --install-hook  make `git push` refuse to update main with a commit
+#                                      that hasn't passed
 #
-# A pass writes the commit's hash to build/presubmit.ok, which the hook reads. The hook also lets
-# through a commit that the passed commit stands on, so that a stack of pull requests is pushed once
-# its top layer has passed.
+# A pass writes the commit's hash to build/presubmit.ok, which the hook and ship.sh read. The hook lets
+# every branch but `main` through, and for `main` a commit that the passed commit stands on too.
 #
 # For a stack, run the full check on the top layer only. Between layers, --smoke builds and tests the
 # Bazel targets that depend on the changed files, runs the tools' tests if tools/ changed, and a short
@@ -29,16 +30,17 @@ if [ "${1:-}" = --install-hook ]; then
   hook=$(git rev-parse --git-path hooks/pre-push)
   cat > "$hook" <<'EOF'
 #!/bin/bash
-# Installed by tools/shell/presubmit.sh. Refuses to push a commit that the presubmit hasn't passed.
+# Installed by tools/shell/presubmit.sh. Refuses to update main with a commit that the presubmit hasn't passed.
 root=$(git rev-parse --show-toplevel)
 passed=$(cat "$root/build/presubmit.ok" 2> /dev/null || true)
-while read -r _ local_hash _ _; do
+while read -r _ local_hash remote_ref _; do
+  [ "$remote_ref" = refs/heads/main ] || continue
   [ "$local_hash" = 0000000000000000000000000000000000000000 ] && continue
   # The passed commit, or one it stands on (a lower layer of a stack whose top has passed).
   if [ -n "$passed" ] && git merge-base --is-ancestor "$local_hash" "$passed" 2> /dev/null; then
     continue
   fi
-  echo "error: $local_hash hasn't passed tools/shell/presubmit.sh, and the last pass (${passed:-none}) doesn't stand on it" >&2
+  echo "error: main: $local_hash hasn't passed tools/shell/presubmit.sh, and the last pass (${passed:-none}) doesn't stand on it" >&2
   exit 1
 done
 EOF
@@ -78,7 +80,7 @@ fi
 
 if [ $static = no ]; then
   step "The working tree is clean"
-  [ -z "$(git status --porcelain)" ] || fail "there are changes that aren't committed, so what passes isn't what is pushed"
+  [ -z "$(git status --porcelain)" ] || fail "there are changes that aren't committed, so what passes isn't what is merged"
 fi
 
 step "Rattle is at its pin"
@@ -180,7 +182,7 @@ python3 tools/python/generated.py --check || fail "a generated file differs from
 
 if [ $static = yes ]; then
   echo
-  echo "The static checks passed. They are not a presubmit pass: run the full check before pushing."
+  echo "The static checks passed. They are not a presubmit pass: run the full check before merging."
   exit 0
 fi
 

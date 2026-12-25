@@ -58,9 +58,11 @@ Every claim is checked by the build, and the tests that apply.
 | For the verdict | `bazel build //crates/GROUP/NAME`, then `bazel test` on its tests |
 | Before each commit | `tools/shell/presubmit.sh --static` (about ten seconds) |
 | Between stack layers | `tools/shell/presubmit.sh --smoke BASE` |
-| Before pushing or merging | the full presubmit on the top commit (below) |
+| Before merging | the full presubmit on the top commit (below) |
 
-There is no CI (#6), so the full presubmit is the gate. It needs the reference Julia on the
+There is no CI (#6), so the full presubmit is the gate, and the gate is at the merge: pushing a branch or
+opening a pull request doesn't need it ([FLOW.md](FLOW.md): agents push and hand off, and whoever merges
+runs the full presubmit and adds `mergeable`). It needs the reference Julia on the
 `PATH` and fails without it:
 
 ```sh
@@ -71,8 +73,8 @@ PATH=$HOME/.julia/juliaup/julia-1.14.0-rc1+0.x64.linux.gnu/bin:$PATH \
 It checks `REV` in a sibling worktree, so your tree stays free to edit while it runs (a few
 minutes): run it in the background and keep building the next layers. In a stack it runs on the top
 layer only; each layer below gets its own crates' builds and tests and `--static` (or `--smoke BASE`).
-`tools/shell/presubmit.sh --install-hook` makes `git push` refuse a commit that hasn't passed, and lets
-through any commit that a passed one stands on.
+`tools/shell/presubmit.sh --install-hook` makes `git push` refuse to update `main` with a commit that hasn't
+passed, or that no passed one stands on. Every other branch goes through.
 
 The rules a pass must keep are [AGENTS.md's](AGENTS.md#rules) (from [the spec](docs/SPEC.md)): above
 all, never get a pass by weakening a contract, strengthening a `requires`, or skipping proofs.
