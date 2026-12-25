@@ -1,4 +1,4 @@
-// Tests of tools/typescript/lib/devout.ts and src/goals.ts: tools/python/devout_test.py's cases, ported
+// Tests of tools/typescript/lib/devout.ts and src/goals.ts: the Python devout tests' cases, ported
 // (#829), and the summary goals.py printed. (goals.py had no test of its own.)
 import { expect, test } from "bun:test";
 import { ANSI, fields, parse } from "../lib/devout.ts";

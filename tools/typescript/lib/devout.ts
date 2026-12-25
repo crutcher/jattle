@@ -1,7 +1,8 @@
 /**
- * The `.dev` output of a Rattle crate, parsed (#138; ported from `tools/python/devout.py`, #829): its
- * open goals, with the facts each may use, and its other errors. `src/goals.ts` summarizes them.
- * `tools/python/devout.py` keeps a copy for `answer_unfolded.py` until it is ported.
+ * The `.dev` output of a Rattle crate, parsed (#138; ported from Python, #829): its open goals, with the
+ * facts each may use, and its other errors. `src/goals.ts` summarizes them, `src/fix_dev.ts` applies the
+ * fixes its errors name, and `src/answer_unfolded.ts` answers some goals. The Python copy is retired
+ * (#1713): this is the one.
  *
  *     import { parse, run } from "../lib/devout.ts";
  *     for (const item of parse(run("//crates/math/nat:nat", "add_"))) ...

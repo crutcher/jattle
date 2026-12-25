@@ -92,9 +92,10 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
     `crates/verne/syntax/matchers/names.py`, and `tools/python/classes.py` for the parser.
   - [`tools/julia/unicode_tables.jl`](../../../tools/julia/unicode_tables.jl), under the reference Julia only: writes
     `src/unicode.rt`, `specs/Unicode.antt` and `proofs/UnicodeTables.antt`.
-  - [`tools/python/answer_unfolded.py`](../../../tools/python/answer_unfolded.py) `MODULE FILE`, after a module's
-    code changes: writes `proofs/LexerUnfolded.antt`, `LiteralsUnfolded.antt` and
-    `OpsUnfolded.antt`.
+  - [`tools/typescript/src/answer_unfolded.ts`](../../../tools/typescript/src/answer_unfolded.ts) `MODULE FILE`,
+    after a module's code changes: writes `proofs/LexerUnfolded.antt`, `LiteralsUnfolded.antt` and
+    `OpsUnfolded.antt` (`lexer`, `literals` and `ops`). Write the file with no answers first
+    (`--from /dev/null`), so that `.dev` reports the goals open again.
 - **`Kind` has no `PartialEq`.** Compare kinds by `kinds::code` and `kinds::point`, as
   `syntax::stream::same` and `syntax_matchers::kind_is` do.
 - **A token has a length, not a place.** Its start is the sum of the lengths before it.

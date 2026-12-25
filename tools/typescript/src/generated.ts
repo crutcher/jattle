@@ -95,7 +95,7 @@ export function generators(): Generator[] {
       needs: "julia",
     },
     {
-      gen: "tools/python/answer_unfolded.py",
+      gen: "tools/typescript/src/answer_unfolded.ts",
       command: null,
       outputs: [`${lexer}/proofs/LexerUnfolded.antt`, `${lexer}/proofs/LiteralsUnfolded.antt`, `${lexer}/proofs/OpsUnfolded.antt`],
       needs: "answers the goals `lexer.dev` reports open, so a rerun needs the three files emptied and a Bazel run",
