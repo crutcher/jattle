@@ -16,7 +16,8 @@ The three RFCs ask one question from three sides: **what is a run, and who may s
 `step : State → goes on | asks | ended`, all plain data. A host drives it: it answers, writes, counts, stops, saves. A tree is grown from the step where a statement needs one, in lemma files.
 
 - **Easy:** saving a run, walking back, blocks of lanes, a GPU, limits, tasks. Proofs about programs: twenty functions of `Base` were proved over such a step tonight, in 1 to 11 minutes each. The definition computes in the checker, and a reader can follow it with a finger.
-- **Hard:** "this body may stand for that one, in any program" isn't a statement about one run. It needs a body's own meaning. Two engines that take different steps need a relation between their states.
+- **Not as hard as I thought:** two engines that take different steps. An engine has states of its own, each of which stands for one of the machine's, and its turn is one or more of the machine's moves. Then it writes nothing else and ends in the same way: 133 lines, once, for every such engine (`eval/lemmas/Engines.antt`, *proved*).
+- **Hard:** what a method body means *by itself*, whatever its callees do. A run goes through the callee's moves, so a fact about a caller must say what each callee does.
 - **RFC 01** is the type of the last answer. **RFC 12** is a record that the host reads. **RFC 02** is one theorem: every engine's output is what the step's run writes, or a beginning of it.
 
 ## Shape 2: trees are the definition

@@ -25,19 +25,23 @@ all builtins (none throws `exhausted` or `stack_overflow`): 150 to 250 lines. Se
 
 ## Where it stands
 
-12:41 UTC. **The headline is proved, with no open lemma, and Bazel accepts it:** `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`, 234 actions, 168 s.
-Three subagents measure "trees or data", each in a copy of its own.
+12:58 UTC. **The headline is proved, with no open lemma,** and Bazel accepted it at 12:40: `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`, 234 actions, 168 s.
+Since then: `Throws`, `StandIn`, `Engines` in `eval`, and `Thrown` in `lower`, checked without Bazel; Bazel's verdict on them is running. One of three measurements is in. The red team is at work.
 
 | File | What it says |
 |---|---|
 | `eval/lemmas/Looks.antt`, `Phase.antt` | looks at a tree; a part of a run with its tree and four laws (blind, sound, full, grows), and one part after another |
-| `eval/lemmas/Fair.antt` | no statement and no delivery ends in a limit by itself: a walk over every builtin |
+| `eval/lemmas/Throws.antt` | what no builtin throws: a limit, or a program's own value. So the tree evaluator never throws a program's own value (`never-throws`) |
+| `eval/lemmas/Fair.antt` | no statement and no delivery ends in a limit by itself |
 | `eval/lemmas/Code.antt` | a statement's code is such a part, for every limit; the recursion is the machine at every limit (`rec-same`) |
 | `lower/lemmas/File.antt` | a whole file is one (`file`), and `run_program_at` is its run, told with today's words (`file-today`) |
 | `cli/proofs/Means.antt` | **the headline** (`session-means`): what `session` does is a finite look at the file's tree, then the last words. Both directions (`ours-right`); an engine that always gives up fails (`gives_up-wrong`) |
 | `eval/lemmas/Hosts.antt`, `Limits.antt`, `Fit.antt` | RFC 12 for any code, and for any limit that a host asks about before a move: honest and monotone, once on plain data (`on-the-way`, `goes-on`) and once on the tree (`honest`, `monotone`); today's two limits are such a host (`today`); never more than `lim` callers wait (`fit`) |
 | `cli/proofs/Endings.antt` | RFC 01: the endings of a file as a type; it names a limit exactly where one stopped the run (`how-honest`), and larger limits change no answer (`how-grows`) |
 | `eval/lemmas/Bodies.antt` | **the two trees are one** (`tied`): the machine's tree is the bodies' trees, their calls as nodes, put together. An equation between trees. `call-is`: a call means what the callee means alone, then its caller |
+| `eval/lemmas/StandIn.antt` | at a call, any tree that shows what the callee's body shows may run in its place, however many silent steps it takes (`stand-in`, `other-engine`) |
+| `eval/lemmas/Engines.antt` | the same question without trees: an engine with states of its own, whose turn is one or more of the machine's moves, writes nothing else (`writes-no-more`), ends only where the machine ends (`on-its-way`), and ends where it does (`finishes`). The machine with shortcuts for some states is one (`jump-right`) |
+| `lower/proofs/Thrown.antt` | `program-lowers` with nothing left out (`program-lowers-all`): what this branch had lost against `main` |
 | `eval/lemmas/Endless.antt`, `lower/lemmas/Endless.antt` | two endless programs that print differently mean different things, for code and for whole files |
 | `eval/lemmas/Counting.antt`, `lower/lemmas/Counting.antt`, `cli/proofs/Counting.antt` | `i = 1; while true; println(i); global i += 1; end` never ends (`up-never-ends`), its tree shows every number in order (`up-shows`), and the binary prints 1 to 512,409,557,603,043,101 and then says that it ran out of fuel (`session-counts`), if the parser gives the expected tree (the driver of `ast` shows that it does) |
 
@@ -77,10 +81,11 @@ Three subagents measure "trees or data", each in a copy of its own.
 ## What failed, and why
 
 - **Parsing a source text inside the checker:** the lexer's spec reads a private table of the Unicode crate, which can't be opened from outside. So theorems about a given program start from its `Expr`, not from its bytes.
+- **A commit before its check:** `mk.py lower theorem --only NAME` wants the name of a function, and with a lemma's name it stops at once with an error. I read "completed" as "passed" and committed `Thrown.antt` with two mistakes in it. The next commit fixes them.
 - **A scratch axiom for the open lemmas:** Rattle refuses a library whose logic differs. A copy with the lemmas as parameters works, and it checks the files for real (breaking `cut_by` there gave errors).
 
 ## Next step
 
-1. The verdict on trees or data, when the three measurements are in: `TREES-OR-DATA.md`.
-2. What `program-lowers` lost: the tree evaluator never throws a program's own value. The walk of `Fair.antt` shows how.
-3. The red team, then the report, then the clean-up of the scratch worktrees.
+1. The verdict on trees or data, when the other two measurements are in: `TREES-OR-DATA.md`.
+2. What the red team finds: fix it or report it.
+3. The report, then the clean-up of the scratch worktrees.
