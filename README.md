@@ -412,6 +412,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/testing.md](docs/design/testing.md) | The testing libraries: their users and the parts they share |
 | [docs/design/generators.md](docs/design/generators.md) | The program generators as syntax trees and templates, not strings |
 | [docs/design/fidelity.md](docs/design/fidelity.md) | What "the same as Julia" means: the reference profile, the classes of output, numerics and version as data |
+| [docs/design/text.md](docs/design/text.md) | Strings, `show` and `print` as generic functions, and IO values: the survey and the plan for M10's text |
 | [adr/](adr/README.md) | The decisions that shape how Verne is built, one folder each |
 | [variants/](variants/README.md) | Where Verne fixes a Julia bug instead of copying it, and the fixes in the fork of Julia |
 
