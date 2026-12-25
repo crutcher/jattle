@@ -1,0 +1,1395 @@
+//! `Core`'s builtin functions, each after its `jl_f_*` in `builtins.c`. Those that call Julia code are in `step.rt`.
+
+use crate::kernel::{Field, Layout, Stop, K, R};
+use crate::mem::{Val, UNSET};
+use crate::not_supported;
+
+macro_rules! builtins {
+    ($($id:ident $name:literal,)*) => {
+        #[derive(Clone, Copy, PartialEq)]
+        pub enum Builtin { Unknown, $($id,)* }
+        pub fn builtin_of_name(name: &str) -> Builtin {
+            match name { $($name => Builtin::$id,)* _ => Builtin::Unknown }
+        }
+    };
+}
+
+builtins! {
+    Is "===", TypeOf "typeof", SizeOf "sizeof", BitSizeOf "bitsizeof", Subtype "<:", Isa "isa", TypeAssert "typeassert", Throw "throw",
+    ThrowMethodError "throw_methoderror", IfElse "ifelse", CurrentScope "current_scope", ApplyIterate "_apply_iterate",
+    CallLatest "_call_latest", InvokeLatest "invokelatest", InvokeInWorld "invoke_in_world", CallInWorld "_call_in_world",
+    CallInWorldTotal "_call_in_world_total", Tuple "tuple", Svec "svec", GetField "getfield", SetField "setfield!",
+    SwapField "swapfield!", ModifyField "modifyfield!", ReplaceField "replacefield!", SetFieldOnce "setfieldonce!",
+    FieldType "fieldtype", NFields "nfields", IsDefined "isdefined", GetGlobal "getglobal", IsDefinedGlobal "isdefinedglobal",
+    SetGlobal "setglobal!", SwapGlobal "swapglobal!", ModifyGlobal "modifyglobal!", ReplaceGlobal "replaceglobal!",
+    SetGlobalOnce "setglobalonce!", GetBindingType "get_binding_type", DeclareGlobal "declare_global", DeclareConst "declare_const",
+    DefineMethod "define_method", Import "_import", Using "_using", ApplyType "apply_type", Applicable "applicable", Invoke "invoke",
+    ExprNew "_expr", TypeVarNew "_typevar", MemoryNew "memorynew", MemoryRefNew "memoryrefnew", MemoryRefOffset "memoryrefoffset",
+    MemoryRefGet "memoryrefget", ConstMemoryRefGet "const_memoryrefget", MemoryRefSet "memoryrefset!", MemoryRefUnset "memoryrefunset!",
+    MemoryRefIsAssigned "memoryref_isassigned", MemoryRefSwap "memoryrefswap!", MemoryRefModify "memoryrefmodify!",
+    MemoryRefReplace "memoryrefreplace!", MemoryRefSetOnce "memoryrefsetonce!", StructType "_structtype", AbstractType "_abstracttype",
+    PrimitiveType "_primitivetype", SetSuper "_setsuper!", TypeBody "_typebody!", EquivTypedef "_equiv_typedef",
+    HasFreeTypevars "has_free_typevars", DoNotDelete "donotdelete", CompilerBarrier "compilerbarrier", Finalizer "finalizer",
+    ComputeSparams "_compute_sparams", SvecLen "_svec_len", SvecRef "_svec_ref", TaskNew "_task", TaskResultType "task_result_type",
+    DepwarnBinding "depwarn_binding",
+}
+
+/// What an element of a memory is, by its layout.
+#[derive(Clone, Copy, PartialEq)]
+enum Elements {
+    Boxed,
+    Union,
+    Plain,
+}
+
+const TRUE: u64 = 1;
+
+impl K {
+    #[inline(always)]
+    fn arg(&self, sp: usize, i: usize) -> Val {
+        self.run.regs[sp + 1 + i]
+    }
+
+    fn args(&self, sp: usize, from: usize, n: usize) -> Vec<Val> {
+        let mut out = Vec::with_capacity(n - from);
+        let mut i = from;
+        while i < n {
+            out.push(self.arg(sp, i));
+            i += 1;
+        }
+        out
+    }
+
+    /// A builtin called with `n` arguments, which are in the registers after `sp`.
+    pub fn builtin(&mut self, b: Builtin, sp: usize, n: usize, world: u64) -> R<Val> {
+        use Builtin::*;
+        match b {
+            Is => {
+                self.check_count("===", n, 2, 2)?;
+                let (x, y) = (self.arg(sp, 0), self.arg(sp, 1));
+                let same = if x == y { true } else if x.t != y.t || self.held(x.t) { false } else { self.egal(x, y)? };
+                Ok(self.bool_(same))
+            }
+            TypeOf => {
+                self.check_count("typeof", n, 1, 1)?;
+                Ok(self.obj(self.arg(sp, 0).t))
+            }
+            Isa => {
+                self.check_count("isa", n, 2, 2)?;
+                let (x, t) = (self.arg(sp, 0), self.arg(sp, 1));
+                if x.t == t.w {
+                    return Ok(self.bool_(true));
+                }
+                self.check_is_type("isa", t)?;
+                let r = self.isa(x, t.w)?;
+                Ok(self.bool_(r))
+            }
+            TypeAssert => {
+                self.check_count("typeassert", n, 2, 2)?;
+                let (x, t) = (self.arg(sp, 0), self.arg(sp, 1));
+                if x.t == t.w {
+                    return Ok(x);
+                }
+                self.check_is_type("typeassert", t)?;
+                if self.isa(x, t.w)? { Ok(x) } else { Err(self.type_error("typeassert", t.w, x)) }
+            }
+            GetField => self.f_getfield(sp, n, world),
+            SetField => self.f_setfield(sp, n),
+            Tuple => {
+                let items = self.args(sp, 0, n);
+                self.new_tuple(&items)
+            }
+            IfElse => {
+                self.check_count("ifelse", n, 3, 3)?;
+                let c = self.arg(sp, 0);
+                self.check_type("ifelse", c, self.known.bool_)?;
+                Ok(self.arg(sp, if c.w == 0 { 2 } else { 1 }))
+            }
+            ApplyType => {
+                if n < 1 {
+                    return Err(self.argument_error("apply_type: too few arguments (expected 1)"));
+                }
+                let t = self.arg(sp, 0);
+                let mut ps = Vec::with_capacity(n - 1);
+                let mut i = 1;
+                while i < n {
+                    let v = self.arg(sp, i);
+                    ps.push(self.boxed(v));
+                    i += 1;
+                }
+                self.check_apply(t, &ps)?;
+                let r = self.apply_type(t.w, &ps)?;
+                Ok(self.unbox(r))
+            }
+            MemoryRefNew => self.f_memoryrefnew(sp, n),
+            MemoryRefGet | ConstMemoryRefGet => {
+                self.check_count("memoryrefget", n, 3, 3)?;
+                let (r, order) = (self.arg(sp, 0), self.arg(sp, 1));
+                self.memory_order("memoryrefget", r, order)?;
+                match self.memoryref_get(r)? {
+                    Some(v) => Ok(v),
+                    None => Err(self.undef_ref()),
+                }
+            }
+            MemoryRefSet => {
+                self.check_count("memoryrefset!", n, 4, 4)?;
+                let (r, v, order) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
+                self.memory_order("memoryrefset!", r, order)?;
+                let e = self.param(self.tag(self.mem.ld(r.w + 8)), 1);
+                if e != self.known.any && v.t != e && !self.isa(v, e)? {
+                    return Err(self.type_error("memoryrefset!", e, v));
+                }
+                self.memoryref_set(r, v)?;
+                Ok(v)
+            }
+            MemoryRefIsAssigned => {
+                self.check_count("memoryref_isassigned", n, 3, 3)?;
+                let (r, order) = (self.arg(sp, 0), self.arg(sp, 1));
+                self.check_type_named("memoryref_isassigned", r, self.memoryref_name)?;
+                if self.mem.ld(self.mem.ld(r.w + 8)) == 0 {
+                    return Ok(self.bool_(false));
+                }
+                self.memory_order("memoryref_isassigned", r, order)?;
+                let set = self.memoryref_get(r)?.is_some();
+                Ok(self.bool_(set))
+            }
+            MemoryRefUnset => {
+                self.check_count("memoryrefunset!", n, 3, 3)?;
+                let (r, order) = (self.arg(sp, 0), self.arg(sp, 1));
+                self.memory_order("memoryrefunset!", r, order)?;
+                self.memoryref_unset(r)?;
+                Ok(self.nothing())
+            }
+            MemoryRefOffset => {
+                self.check_count("memoryrefoffset", n, 1, 1)?;
+                let r = self.arg(sp, 0);
+                self.check_type_named("memoryrefoffest", r, self.memoryref_name)?;
+                let i = self.memoryref_index(r);
+                Ok(self.int(i + 1))
+            }
+            MemoryNew => {
+                self.check_count("memorynew", n, 2, 2)?;
+                let (t, len) = (self.arg(sp, 0), self.arg(sp, 1));
+                if t.t != self.known.datatype || self.type_name(t.w) != self.memory_name {
+                    return Err(self.type_error("memorynew", self.known.genericmemory, t));
+                }
+                self.check_type("memorynew", len, self.known.int64)?;
+                self.new_memory(t.w, len.w)
+            }
+            Subtype => {
+                self.check_count("<:", n, 2, 2)?;
+                let (x, y) = (self.arg(sp, 0), self.arg(sp, 1));
+                self.check_is_type("<:", x)?;
+                self.check_is_type("<:", y)?;
+                let r = self.subtype(x.w, y.w)?;
+                Ok(self.bool_(r))
+            }
+            SizeOf => {
+                self.check_count("sizeof", n, 1, 1)?;
+                let v = self.arg(sp, 0);
+                let n = self.size_of(v)?;
+                Ok(self.int(n))
+            }
+            BitSizeOf => {
+                self.check_count("bitsizeof", n, 1, 1)?;
+                let v = self.arg(sp, 0);
+                let t = if self.is_kind(v.t) { v.w } else { v.t };
+                if !self.is_datatype(t) {
+                    return Err(self.error("Only a primitive DataType or an instance of one has a bit size."));
+                }
+                if self.type_flags(t) & crate::kernel::IS_PRIMITIVE == 0 {
+                    let name = self.symbol_text(self.mem.ld(self.type_name(t)));
+                    return Err(self.error(&format!("Type {} is not a primitive type and has no bit size.", name)));
+                }
+                match self.layout(t) {
+                    Some(l) => Ok(self.int(8 * l.size - (l.flags >> 8 & 0x7f))),
+                    None => not_supported!("bitsizeof of a type with no layout"),
+                }
+            }
+            Throw => {
+                self.check_count("throw", n, 1, 1)?;
+                Err(Stop::Throw(self.arg(sp, 0)))
+            }
+            ThrowMethodError => {
+                let f = self.arg(sp, 0);
+                let args = self.args(sp, 1, n);
+                Err(self.method_error(f, &args, world))
+            }
+            CurrentScope => Ok(self.run.scope),
+            Svec => {
+                let mut items = Vec::with_capacity(n);
+                let mut i = 0;
+                while i < n {
+                    let v = self.arg(sp, i);
+                    items.push(self.boxed(v));
+                    i += 1;
+                }
+                let s = self.svec(&items);
+                Ok(Val { t: self.known.svec, w: s })
+            }
+            SwapField | ReplaceField | SetFieldOnce => self.f_exchange_field(b, sp, n),
+            FieldType => {
+                self.check_count("fieldtype", n, 2, 3)?;
+                let (t, f) = (self.arg(sp, 0), self.arg(sp, 1));
+                let r = self.get_fieldtype(t, f, true)?;
+                Ok(self.unbox(r))
+            }
+            NFields => {
+                self.check_count("nfields", n, 1, 1)?;
+                let v = self.arg(sp, 0);
+                let l = self.layout(v.t);
+                Ok(self.int(match l {
+                    Some(l) => l.nfields,
+                    None => 0,
+                }))
+            }
+            IsDefined => {
+                self.check_count("isdefined", n, 2, 3)?;
+                let (v, f) = (self.arg(sp, 0), self.arg(sp, 1));
+                if v.t == self.known.module {
+                    self.check_type("isdefined", f, self.known.symbol)?;
+                    let r = self.is_defined_global(v.w, f.w, true, world)?;
+                    return Ok(self.bool_(r));
+                }
+                let i = if f.t == self.known.int64 {
+                    let nf = match self.layout(v.t) {
+                        Some(l) => l.nfields,
+                        None => 0,
+                    };
+                    if f.w.wrapping_sub(1) < nf { Some(f.w - 1) } else { None }
+                } else {
+                    self.check_type("isdefined", f, self.known.symbol)?;
+                    self.field_index(v.t, f.w)
+                };
+                let r = match i {
+                    Some(i) => {
+                        if n == 3 {
+                            let order = self.arg(sp, 2);
+                            self.field_order("isdefined", v.t, i, order)?;
+                        }
+                        self.get_field(v, i)?.is_some()
+                    }
+                    None => false,
+                };
+                Ok(self.bool_(r))
+            }
+            GetGlobal => {
+                self.check_count("getglobal", n, 2, 3)?;
+                let (m, s) = (self.arg(sp, 0), self.arg(sp, 1));
+                self.check_type("getglobal", m, self.known.module)?;
+                self.check_type("getglobal", s, self.known.symbol)?;
+                self.get_global(m, s.w, world)
+            }
+            IsDefinedGlobal => {
+                self.check_count("isdefined", n, 2, 4)?;
+                let (m, s) = (self.arg(sp, 0), self.arg(sp, 1));
+                self.check_type("isdefined", m, self.known.module)?;
+                self.check_type("isdefined", s, self.known.symbol)?;
+                let imports = n < 3 || self.arg(sp, 2).w & 1 == TRUE;
+                let r = self.is_defined_global(m.w, s.w, imports, world)?;
+                Ok(self.bool_(r))
+            }
+            SetGlobal => {
+                self.check_count("setglobal!", n, 3, 4)?;
+                let (m, s, v) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
+                self.check_type("setglobal!", m, self.known.module)?;
+                self.check_type("setglobal!", s, self.known.symbol)?;
+                let b = self.module_binding(m.w, s.w);
+                self.set_global(b, v, world)?;
+                Ok(v)
+            }
+            SwapGlobal => {
+                let (m, s, v) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
+                let b = self.module_binding(m.w, s.w);
+                let old = self.get_global(m, s.w, world)?;
+                self.set_global(b, v, world)?;
+                Ok(old)
+            }
+            GetBindingType => {
+                self.check_count("get_binding_type", n, 2, 2)?;
+                let (m, s) = (self.arg(sp, 0), self.arg(sp, 1));
+                self.check_type("get_binding_type", m, self.known.module)?;
+                self.check_type("get_binding_type", s, self.known.symbol)?;
+                let t = self.binding_type(m.w, s.w, world)?;
+                Ok(self.obj(if t == 0 { self.known.any } else { t }))
+            }
+            DeclareGlobal => {
+                self.check_count("declare_global", n, 3, 4)?;
+                let (m, s, strong) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
+                self.check_type("declare_global", m, self.known.module)?;
+                self.check_type("declare_global", s, self.known.symbol)?;
+                let t = if n == 4 {
+                    let t = self.arg(sp, 3);
+                    self.check_is_type("declare_global", t)?;
+                    t.w
+                } else {
+                    0
+                };
+                self.declare_global(m.w, s.w, t, strong.w == 1)?;
+                Ok(self.nothing())
+            }
+            DeclareConst => {
+                self.check_count("declare_const", n, 2, 3)?;
+                let (m, s) = (self.arg(sp, 0), self.arg(sp, 1));
+                self.check_type("declare_const", m, self.known.module)?;
+                self.check_type("declare_const", s, self.known.symbol)?;
+                let b = self.module_binding(m.w, s.w);
+                let (v, kind) = if n == 3 { (self.arg(sp, 2), crate::modules::CONST) } else { (UNSET, crate::modules::UNDEF_CONST) };
+                let object = if n == 3 { self.boxed(v) } else { 0 };
+                let new_world = self.world + 1;
+                let p = self.declare_constant(b, object, kind, new_world)?;
+                if self.mem.ld(p + 8) == new_world {
+                    self.world = new_world;
+                }
+                Ok(if n == 3 { v } else { self.nothing() })
+            }
+            DefineMethod => self.f_define_method(sp, n),
+            Import => {
+                self.check_count("_import", n, 3, 5)?;
+                let (to, from, asname) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
+                self.check_type("_import", to, self.known.module)?;
+                self.check_type("_import", from, self.known.module)?;
+                self.check_type("_import", asname, self.known.symbol)?;
+                if n == 5 {
+                    let (name, explicit) = (self.arg(sp, 3), self.arg(sp, 4));
+                    self.module_import(to.w, from.w, asname.w, name.w, explicit.w == 1)?;
+                } else {
+                    let b = self.module_binding(to.w, asname.w);
+                    let new_world = self.world + 1;
+                    let p = self.declare_constant(b, from.w, crate::modules::CONST_IMPORT, new_world)?;
+                    if self.mem.ld(p + 8) == new_world {
+                        self.world = new_world;
+                    }
+                }
+                Ok(self.nothing())
+            }
+            Using => {
+                self.check_count("_using", n, 2, 3)?;
+                let (to, from) = (self.arg(sp, 0), self.arg(sp, 1));
+                self.check_type("_using", to, self.known.module)?;
+                self.check_type("_using", from, self.known.module)?;
+                let marks = if n == 3 { self.arg(sp, 2).w } else { 0 };
+                self.module_using(to.w, from.w, marks)?;
+                Ok(self.nothing())
+            }
+            ExprNew => {
+                let head = self.arg(sp, 0);
+                self.check_type("Expr", head, self.known.symbol)?;
+                let mut items = Vec::with_capacity(n);
+                let mut i = 1;
+                while i < n {
+                    let v = self.arg(sp, i);
+                    items.push(self.boxed(v));
+                    i += 1;
+                }
+                let args = self.vector_any(&items)?;
+                let e = self.mem.alloc(self.known.expr, 16);
+                self.mem.st(e, head.w);
+                self.mem.st(e + 8, args);
+                Ok(Val { t: self.known.expr, w: e })
+            }
+            TypeVarNew => {
+                self.check_count("TypeVar", n, 3, 3)?;
+                let (name, lb, ub) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
+                self.check_type("TypeVar", name, self.known.symbol)?;
+                self.new_typevar(name.w, lb, ub)
+            }
+            HasFreeTypevars => {
+                self.check_count("has_free_typevars", n, 1, 1)?;
+                let v = self.arg(sp, 0);
+                let r = !self.held(v.t) && self.has_free_typevars(v.w);
+                Ok(self.bool_(r))
+            }
+            DoNotDelete => Ok(self.nothing()),
+            CompilerBarrier => {
+                self.check_count("compilerbarrier", n, 2, 2)?;
+                Ok(self.arg(sp, 1))
+            }
+            // nothing is ever collected, so a finalizer that Julia would run at a collection doesn't run here
+            Finalizer => {
+                let (f, v) = (self.arg(sp, 0), self.arg(sp, 1));
+                self.host.finalizers.push((f, v));
+                Ok(self.nothing())
+            }
+            SvecLen => {
+                let s = self.arg(sp, 0);
+                self.check_type("_svec_len", s, self.known.svec)?;
+                Ok(self.int(self.svec_len(s.w)))
+            }
+            SvecRef => {
+                let (s, i) = (self.arg(sp, 0), self.arg(sp, 1));
+                self.check_type("_svec_ref", s, self.known.svec)?;
+                self.check_type("_svec_ref", i, self.known.int64)?;
+                if i.w.wrapping_sub(1) >= self.svec_len(s.w) {
+                    return Err(self.bounds_error(s, i));
+                }
+                let p = self.svec_ref(s.w, i.w - 1);
+                if p == 0 { Err(self.undef_ref()) } else { Ok(self.unbox(p)) }
+            }
+            StructType => {
+                let a = self.args(sp, 0, n);
+                self.structtype(&a)
+            }
+            AbstractType => {
+                let a = self.args(sp, 0, n);
+                self.abstracttype(&a)
+            }
+            PrimitiveType => {
+                let a = self.args(sp, 0, n);
+                self.primitivetype(&a)
+            }
+            SetSuper => {
+                let a = self.args(sp, 0, n);
+                self.setsuper(&a)
+            }
+            TypeBody => {
+                let a = self.args(sp, 0, n);
+                self.typebody(&a)
+            }
+            EquivTypedef => {
+                let a = self.args(sp, 0, n);
+                self.equiv_typedef(&a)
+            }
+            Applicable => {
+                let mut call = Vec::with_capacity(n);
+                let mut i = 0;
+                while i < n {
+                    let v = self.arg(sp, i);
+                    call.push(self.lookup_type(v)?);
+                    i += 1;
+                }
+                let r = match self.choose(&call, world)? {
+                    crate::dispatch::Choice::Found(_, _) => true,
+                    _ => false,
+                };
+                Ok(self.bool_(r))
+            }
+            MemoryRefSwap | MemoryRefReplace | MemoryRefSetOnce => self.f_exchange_element(b, sp, n),
+            ComputeSparams | TaskNew | TaskResultType | DepwarnBinding | ModifyField | ModifyGlobal | ReplaceGlobal | SetGlobalOnce
+            | MemoryRefModify | ApplyIterate | CallLatest | InvokeLatest | InvokeInWorld | CallInWorld | CallInWorldTotal | Invoke
+            | Unknown => {
+                let f = self.run.regs[sp];
+                not_supported!("the builtin {}", self.show(f.t))
+            }
+        }
+    }
+
+    /// The type by which a call looks an argument up: its own, or `Core.TypeEgal{T}` for the type `T`.
+    pub fn lookup_type(&mut self, v: Val) -> R<u64> {
+        if self.is_kind(v.t) { self.lookup_type_of_type(v.w) } else { Ok(v.t) }
+    }
+
+    fn check_type_named(&mut self, what: &str, v: Val, name: u64) -> R<()> {
+        if self.type_name(v.t) == name { Ok(()) } else { Err(self.type_error(what, self.mem.ld(name + 48), v)) }
+    }
+
+    /// The checks of `jl_f_apply_type`, before `jl_apply_type`.
+    fn check_apply(&mut self, t: Val, ps: &[u64]) -> R<()> {
+        if t.t == self.known.typeofbottom {
+            return Err(self.type_error("Type{...} expression", self.known.unionall, t));
+        }
+        if t.w == self.known.vararg {
+            return Ok(());
+        }
+        if t.w == self.known.union_ {
+            for p in ps {
+                if !self.is_type(*p) && !self.is_typevar(*p) {
+                    let v = self.unbox(*p);
+                    return Err(self.type_error("Union", self.known.type_, v));
+                }
+            }
+            return Ok(());
+        }
+        if t.t == self.known.unionall || t.w == self.known.tuple || t.w == self.known.type_ || t.w == self.known.typeeq
+            || t.w == self.known.typeegal || self.is_kind(t.t)
+        {
+            return Ok(());
+        }
+        Err(self.type_error("Type{...} expression", self.known.unionall, t))
+    }
+
+    // ---- ===
+
+    /// `jl_egal`
+    pub fn egal(&mut self, x: Val, y: Val) -> R<bool> {
+        if x == y {
+            return Ok(true);
+        }
+        if x.t != y.t || self.held(x.t) {
+            return Ok(false);
+        }
+        let t = x.t;
+        let k = &self.known;
+        if t == k.symbol || t == k.module || t == k.typevar || t == k.nothing_t || t == k.task || t == k.typeofbottom {
+            return Ok(false);
+        }
+        if t == k.string {
+            let n = self.mem.ld(x.w);
+            if self.mem.ld(y.w) != n {
+                return Ok(false);
+            }
+            return Ok(self.same_bytes(x.w + 8, y.w + 8, n));
+        }
+        if t == k.svec {
+            return self.egal_svec(x.w, y.w);
+        }
+        if t == k.datatype {
+            if self.type_name(x.w) != self.type_name(y.w) {
+                return Ok(false);
+            }
+            if self.type_name(x.w) != self.tuple_name && (self.type_flags(x.w) | self.type_flags(y.w)) & crate::kernel::IS_CONCRETE != 0 {
+                return Ok(false);
+            }
+            return self.egal_svec(self.type_params(x.w), self.type_params(y.w));
+        }
+        if t == k.unionall || t == k.typeeq || t == k.typeegal {
+            return self.egal_types(x.w, y.w);
+        }
+        if self.is_mutable_type(t) {
+            return Ok(false);
+        }
+        self.egal_bytes(t, x.w, y.w)
+    }
+
+    fn egal_svec(&mut self, a: u64, b: u64) -> R<bool> {
+        let n = self.svec_len(a);
+        if self.svec_len(b) != n {
+            return Ok(false);
+        }
+        let mut i = 0;
+        while i < n {
+            let (p, q) = (self.svec_ref(a, i), self.svec_ref(b, i));
+            if p != q {
+                if p == 0 || q == 0 {
+                    return Ok(false);
+                }
+                let (x, y) = (self.unbox(p), self.unbox(q));
+                if !self.egal(x, y)? {
+                    return Ok(false);
+                }
+            }
+            i += 1;
+        }
+        Ok(true)
+    }
+
+    pub fn same_bytes(&self, a: u64, b: u64, n: u64) -> bool {
+        let mut i = 0;
+        while i + 8 <= n {
+            if self.mem.ldn(a + i, 8) != self.mem.ldn(b + i, 8) {
+                return false;
+            }
+            i += 8;
+        }
+        self.mem.ldn(a + i, n - i) == self.mem.ldn(b + i, n - i)
+    }
+
+    /// `jl_egal__bits` and `compare_fields`: two immutable values of type `t`, as their bytes.
+    fn egal_bytes(&mut self, t: u64, a: u64, b: u64) -> R<bool> {
+        let l = match self.layout(t) {
+            Some(l) => l,
+            None => not_supported!("=== on a type with no layout"),
+        };
+        let padded = l.flags & 1 == 1;
+        if l.size == 0 {
+            return Ok(true);
+        }
+        if l.nfields == 0 {
+            if padded && l.flags >> 8 & 0x7f != 0 {
+                not_supported!("=== on a type of an odd number of bits");
+            }
+            return Ok(self.same_bytes(a, b, l.size));
+        }
+        if !padded && l.flags >> 7 & 1 == 1 {
+            return Ok(self.same_bytes(a, b, l.size));
+        }
+        let mut i = 0;
+        while i < l.nfields {
+            let f = self.field(l, i);
+            let (x, y) = (a + f.offset, b + f.offset);
+            if f.is_ptr {
+                let (p, q) = (self.mem.ld(x), self.mem.ld(y));
+                if p != q {
+                    if p == 0 || q == 0 {
+                        return Ok(false);
+                    }
+                    let (p, q) = (self.unbox(p), self.unbox(q));
+                    if !self.egal(p, q)? {
+                        return Ok(false);
+                    }
+                }
+            } else {
+                let mut ft = self.field_type(t, i)?;
+                if self.is_union(ft) {
+                    let (m, n) = (self.mem.byte(x + f.size - 1), self.mem.byte(y + f.size - 1));
+                    if m != n {
+                        return Ok(false);
+                    }
+                    let mut m = m as u64;
+                    ft = match self.union_member(ft, &mut m) {
+                        Some(t) => t,
+                        None => not_supported!("a union's byte out of range"),
+                    };
+                }
+                if f.size > 0 && !self.egal_bytes(ft, x, y)? {
+                    return Ok(false);
+                }
+            }
+            i += 1;
+        }
+        Ok(true)
+    }
+
+    // ---- Fields
+
+    /// The names of a type's fields: a simple vector of symbols, or for a named tuple the names in its type.
+    pub fn field_index(&self, t: u64, name: u64) -> Option<u64> {
+        let tn = self.type_name(t);
+        if tn == self.namedtuple_name {
+            let names = self.param(t, 0);
+            if !self.is_tuple_type(self.tag(names)) {
+                return None;
+            }
+            let n = self.svec_len(self.type_params(self.tag(names)));
+            let mut i = 0;
+            while i < n {
+                if self.mem.ld(names + 8 * i) == name {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            return None;
+        }
+        let names = self.mem.ld(tn + 24);
+        let n = self.svec_len(names);
+        let mut i = 0;
+        while i < n {
+            if self.svec_ref(names, i) == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn field_bit(&self, t: u64, i: u64, offset: u64) -> bool {
+        let bits = self.mem.ld(self.type_name(t) + offset);
+        bits != 0 && self.mem.ldn(bits + 4 * (i >> 5), 4) >> (i & 31) & 1 == 1
+    }
+
+    fn is_atomic_field(&self, t: u64, i: u64) -> bool {
+        self.field_bit(t, i, 32)
+    }
+
+    fn checked_field(&mut self, what: &str, v: Val, f: Val, writes: bool) -> R<u64> {
+        let t = v.t;
+        if writes {
+            if t == self.known.module {
+                return Err(self.error("cannot assign variables in other modules"));
+            }
+            if !self.is_mutable_type(t) {
+                let name = self.symbol_text(self.mem.ld(self.type_name(t)));
+                return Err(self.error(&format!("{}: immutable struct of type {} cannot be changed", what, name)));
+            }
+        }
+        let i = if f.t == self.known.int64 {
+            let nf = match self.layout(t) {
+                Some(l) => l.nfields,
+                None => 0,
+            };
+            if f.w.wrapping_sub(1) >= nf {
+                return Err(self.bounds_error(v, f));
+            }
+            f.w - 1
+        } else if f.t == self.known.symbol {
+            match self.field_index(t, f.w) {
+                Some(i) => i,
+                None => return Err(self.field_error(t, f)),
+            }
+        } else {
+            let both = self.union_of(&[self.known.int64, self.known.symbol])?;
+            return Err(self.type_error(what, both, f));
+        };
+        if writes && self.field_bit(t, i, 40) {
+            let field = self.symbol_text(self.svec_ref(self.mem.ld(self.type_name(t) + 24), i));
+            let name = self.symbol_text(self.mem.ld(self.type_name(t)));
+            return Err(self.error(&format!("{}: const field .{} of type {} cannot be changed", what, field, name)));
+        }
+        Ok(i)
+    }
+
+    /// `jl_has_no_field_error`
+    fn field_error(&mut self, t: u64, name: Val) -> Stop {
+        let t = self.obj(t);
+        match self.new_struct(self.known.fielderror, &[t, name]) {
+            Ok(e) => Stop::Throw(e),
+            Err(e) => e,
+        }
+    }
+
+    /// The checks of an access's memory order against its field: 0 for none given, 1 for `:not_atomic`, 2 for an atomic one.
+    fn order_class(&mut self, order: Val) -> R<u32> {
+        if order.t == self.known.bool_ {
+            return Ok(0);
+        }
+        let name = self.symbol_text(order.w);
+        match name.as_str() {
+            "not_atomic" => Ok(1),
+            "unordered" | "monotonic" | "acquire" | "release" | "acquire_release" | "sequentially_consistent" => Ok(2),
+            _ => Err(self.atomic_error("invalid atomic ordering")),
+        }
+    }
+
+    fn field_order(&mut self, what: &str, t: u64, i: u64, order: Val) -> R<()> {
+        let c = self.order_class(order)?;
+        let atomic = self.is_atomic_field(t, i);
+        if !atomic && c == 2 {
+            return Err(self.atomic_error(&format!("{}: non-atomic field cannot be accessed atomically", what)));
+        }
+        if atomic && c == 1 {
+            return Err(self.atomic_error(&format!("{}: atomic field cannot be accessed non-atomically", what)));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn f_getfield(&mut self, sp: usize, n: usize, world: u64) -> R<Val> {
+        if n < 2 || n > 4 {
+            self.check_count("getfield", n, 2, 4)?;
+        }
+        let (v, f) = (self.arg(sp, 0), self.arg(sp, 1));
+        if v.t == self.known.module {
+            self.check_type("getglobal", f, self.known.symbol)?;
+            return self.get_global(v, f.w, world);
+        }
+        let i = self.checked_field("getfield", v, f, false)?;
+        if n >= 3 {
+            let order = self.arg(sp, 2);
+            if order.t != self.known.bool_ {
+                self.field_order("getfield", v.t, i, order)?;
+            }
+        }
+        match self.get_field(v, i)? {
+            Some(x) => Ok(x),
+            None => Err(self.undef_ref()),
+        }
+    }
+
+    fn f_setfield(&mut self, sp: usize, n: usize) -> R<Val> {
+        self.check_count("setfield!", n, 3, 4)?;
+        let (v, f, x) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
+        let i = self.checked_field("setfield!", v, f, true)?;
+        self.write_order("setfield!", v.t, i, if n == 4 { Some(self.arg(sp, 3)) } else { None })?;
+        let ft = self.field_type(v.t, i)?;
+        if ft != self.known.any && ft != x.t && !self.isa(x, ft)? {
+            return Err(self.type_error("setfield!", ft, x));
+        }
+        self.put_field(v.t, v.w, i, x)?;
+        Ok(x)
+    }
+
+    fn write_order(&mut self, what: &str, t: u64, i: u64, order: Option<Val>) -> R<()> {
+        let c = match order {
+            Some(o) => self.order_class(o)?,
+            None => 1,
+        };
+        let atomic = self.is_atomic_field(t, i);
+        if atomic && c == 1 {
+            return Err(self.atomic_error(&format!("{}: atomic field cannot be written non-atomically", what)));
+        }
+        if !atomic && c == 2 {
+            return Err(self.atomic_error(&format!("{}: non-atomic field cannot be written atomically", what)));
+        }
+        Ok(())
+    }
+
+    /// `(old, success)` as Julia names it: a `NamedTuple` or a tuple, by the declared result of `jl_apply_cmpswap_type`.
+    pub fn cmpswap_result(&mut self, t: u64, old: Val, success: bool) -> R<Val> {
+        let names = [self.symbol_val("old"), self.symbol_val("success")];
+        let names = self.new_tuple(&names)?;
+        let types = self.tuple_type(&[t, self.known.bool_])?;
+        let names = self.boxed(names);
+        let r = self.apply_type(self.known.namedtuple, &[names, types])?;
+        let success = self.bool_(success);
+        self.new_struct(r, &[old, success])
+    }
+
+    fn f_exchange_field(&mut self, b: Builtin, sp: usize, n: usize) -> R<Val> {
+        let (what, least, most) = match b {
+            Builtin::SwapField => ("swapfield!", 3, 4),
+            Builtin::ReplaceField => ("replacefield!", 4, 6),
+            _ => ("setfieldonce!", 3, 5),
+        };
+        self.check_count(what, n, least, most)?;
+        let (v, f) = (self.arg(sp, 0), self.arg(sp, 1));
+        let i = self.checked_field(what, v, f, true)?;
+        self.write_order(what, v.t, i, if n > least { Some(self.arg(sp, least)) } else { None })?;
+        let ft = self.field_type(v.t, i)?;
+        let x = self.arg(sp, least - 1);
+        if b != Builtin::ReplaceField && !self.isa(x, ft)? {
+            return Err(self.type_error(what, ft, x));
+        }
+        let old = self.get_field(v, i)?;
+        match b {
+            Builtin::SwapField => {
+                self.put_field(v.t, v.w, i, x)?;
+                match old {
+                    Some(old) => Ok(old),
+                    None => Err(self.undef_ref()),
+                }
+            }
+            Builtin::ReplaceField => {
+                let expected = self.arg(sp, 2);
+                let old = match old {
+                    Some(old) => old,
+                    None => return Err(self.undef_ref()),
+                };
+                let same = self.egal(old, expected)?;
+                if same {
+                    if !self.isa(x, ft)? {
+                        return Err(self.type_error(what, ft, x));
+                    }
+                    self.put_field(v.t, v.w, i, x)?;
+                }
+                self.cmpswap_result(ft, old, same)
+            }
+            _ => {
+                let fresh = old.is_none();
+                if fresh {
+                    self.put_field(v.t, v.w, i, x)?;
+                }
+                Ok(self.bool_(fresh))
+            }
+        }
+    }
+
+    /// `get_fieldtype`
+    fn get_fieldtype(&mut self, t: Val, f: Val, throws: bool) -> R<u64> {
+        let a = t.w;
+        if t.t == self.known.unionall {
+            let body = self.obj(self.mem.ld(a + 8));
+            let u = self.get_fieldtype(body, f, throws)?;
+            return self.unionall(self.mem.ld(a), u);
+        }
+        if t.t == self.known.union_ {
+            let (x, y) = (self.mem.ld(a), self.mem.ld(a + 8));
+            let (xv, yv) = (self.obj(x), self.obj(y));
+            let p = if xv.t == self.known.typeeq { self.bottom } else { self.get_fieldtype(xv, f, false)? };
+            let q = if yv.t == self.known.typeeq { self.bottom } else { self.get_fieldtype(yv, f, false)? };
+            if p == self.bottom && q == self.bottom && throws {
+                self.get_fieldtype(xv, f, true)?;
+                self.get_fieldtype(yv, f, true)?;
+            }
+            return self.union_of(&[p, q]);
+        }
+        if t.t == self.known.typeegal {
+            let inner = self.obj(self.tag(self.mem.ld(a)));
+            return self.get_fieldtype(inner, f, throws);
+        }
+        if t.t != self.known.datatype {
+            return Err(self.type_error("fieldtype", self.known.datatype, t));
+        }
+        let i = if f.t == self.known.int64 {
+            f.w.wrapping_sub(1)
+        } else {
+            self.check_type("fieldtype", f, self.known.symbol)?;
+            match self.field_index(a, f.w) {
+                Some(i) => i,
+                None => return if throws { Err(self.field_error(a, f)) } else { Ok(self.bottom) },
+            }
+        };
+        if self.type_name(a) == self.namedtuple_name {
+            let names = self.param(a, 0);
+            if self.is_tuple_type(self.tag(names)) && i >= self.svec_len(self.type_params(self.tag(names))) {
+                return if throws { Err(self.bounds_error(t, f)) } else { Ok(self.bottom) };
+            }
+            let mut tt = self.param(a, 1);
+            while self.is_typevar(tt) {
+                tt = self.mem.ld(tt + 16);
+            }
+            if tt == self.known.any || tt == self.bottom {
+                return Ok(tt);
+            }
+            let (tt, i) = (self.obj(tt), self.int(i + 1));
+            return self.get_fieldtype(tt, i, throws);
+        }
+        let types = if self.type_fields(a) != 0 { self.type_fields(a) } else { self.field_types(a)? };
+        let nf = self.svec_len(types);
+        if nf > 0 && i >= nf - 1 && self.type_name(a) == self.tuple_name && (i as i64) >= 0 {
+            let last = self.svec_ref(types, nf - 1);
+            if self.is_vararg(last) {
+                let e = self.mem.ld(last);
+                return Ok(if e == 0 { self.known.any } else { e });
+            }
+        }
+        if i >= nf {
+            return if throws { Err(self.bounds_error(t, f)) } else { Ok(self.bottom) };
+        }
+        Ok(self.svec_ref(types, i))
+    }
+
+    fn size_of(&mut self, v: Val) -> R<u64> {
+        let mut a = v.w;
+        if v.t == self.known.unionall || v.t == self.known.union_ {
+            a = self.unwrap_unionall(a);
+            if self.is_union(a) {
+                if let Some(n) = self.union_size(a) {
+                    return Ok(n);
+                }
+            }
+            if !self.is_datatype(a) {
+                return Err(self.error("Argument is an abstract type and does not have a definite size."));
+            }
+        }
+        if self.is_kind(v.t) && self.is_datatype(a) {
+            let name = self.symbol_text(self.mem.ld(self.type_name(a)));
+            return match self.layout(a) {
+                Some(l) if self.type_name(a) != self.memory_name && !(l.nfields == 0 && l.npointers > 0) => Ok(l.size),
+                Some(_) => Err(self.error(&format!("Type {} does not have a definite size.", name))),
+                None => {
+                    if self.is_abstract_type(a) {
+                        Err(self.error(&format!("Abstract type {} does not have a definite size.", name)))
+                    } else {
+                        Err(self.error(&format!("Argument is an incomplete {} type and does not have a definite size.", name)))
+                    }
+                }
+            };
+        }
+        if v.t == self.known.typeeq {
+            return Err(self.error("Abstract type Type does not have a definite size."));
+        }
+        if v.w == self.bottom && v.t == self.known.typeofbottom {
+            return Err(self.error("The empty type does not have a definite size since it does not have instances."));
+        }
+        if v.t == self.known.string {
+            return Ok(self.mem.ld(v.w));
+        }
+        if v.t == self.known.symbol {
+            return Ok(self.mem.ld(v.w + 8));
+        }
+        if v.t == self.known.svec {
+            return Ok(8 * (1 + self.svec_len(v.w)));
+        }
+        match self.layout(v.t) {
+            Some(l) => {
+                if self.type_name(v.t) == self.memory_name {
+                    Ok((l.size + (l.flags >> 4 & 1)) * self.mem.ld(v.w))
+                } else {
+                    Ok(l.size)
+                }
+            }
+            None => not_supported!("sizeof of a value of a type with no layout"),
+        }
+    }
+
+    /// `jl_uniontype_size`: the most bytes that a member needs, if every member is plain data.
+    fn union_size(&self, u: u64) -> Option<u64> {
+        if self.is_union(u) {
+            let a = self.union_size(self.mem.ld(u))?;
+            let b = self.union_size(self.mem.ld(u + 8))?;
+            return Some(if a > b { a } else { b });
+        }
+        if self.is_datatype(u) && self.type_flags(u) & crate::kernel::IS_BITS != 0 {
+            return self.layout(u).map(|l: Layout| l.size);
+        }
+        None
+    }
+
+    // ---- Globals
+
+    pub fn get_global(&mut self, m: Val, name: u64, world: u64) -> R<Val> {
+        let b = self.module_binding(m.w, name);
+        match self.binding_value(b, world)? {
+            Some(v) => Ok(v),
+            None => Err(self.undef_var(name, world, m)),
+        }
+    }
+
+    /// `jl_boundp`
+    fn is_defined_global(&mut self, m: u64, name: u64, imports: bool, world: u64) -> R<bool> {
+        let b = if imports {
+            self.module_binding(m, name)
+        } else {
+            match self.find_binding(m, name) {
+                Some(b) => b,
+                None => return Ok(false),
+            }
+        };
+        if !imports {
+            let p = self.partition(b, world)?;
+            let kind = self.partition_kind(p);
+            if crate::modules::is_binding_import(kind) || kind == crate::modules::IMPLICIT_CONST {
+                return Ok(false);
+            }
+        }
+        Ok(self.binding_object(b, world)? != 0)
+    }
+
+    // ---- Memory
+
+    fn elements(l: Layout) -> Elements {
+        if l.flags >> 3 & 1 == 1 {
+            Elements::Boxed
+        } else if l.flags >> 4 & 1 == 1 {
+            Elements::Union
+        } else {
+            Elements::Plain
+        }
+    }
+
+    pub fn memory_layout(&self, m: u64) -> Layout {
+        match self.layout(self.tag(m)) {
+            Some(l) => l,
+            None => {
+                eprintln!("kernel: a memory whose type has no layout");
+                std::process::exit(70)
+            }
+        }
+    }
+
+    /// `jl_alloc_genericmemory`
+    pub fn new_memory(&mut self, t: u64, n: u64) -> R<Val> {
+        let l = match self.layout(t) {
+            Some(l) => l,
+            None => return Err(self.error("GenericMemory: invalid memory type (not concrete)")),
+        };
+        if (n as i64) < 0 {
+            return Err(self.argument_error("invalid GenericMemory size: the number of elements is either negative or too large for system address width"));
+        }
+        if l.flags >> 6 & 1 == 1 {
+            not_supported!("a memory of locked elements");
+        }
+        let instance = self.type_instance(t);
+        if n == 0 && instance != 0 {
+            return Ok(Val { t, w: instance });
+        }
+        let each = if K::elements(l) == Elements::Boxed { 8 } else { l.size };
+        let extra = if K::elements(l) == Elements::Union { n } else { 0 };
+        if n > (1 << 40) || n.saturating_mul(each) > (1 << 36) {
+            return Err(self.argument_error("invalid GenericMemory size: the number of elements is either negative or too large for system address width"));
+        }
+        let m = self.mem.alloc(t, 16 + n * each + extra);
+        self.mem.st(m, n);
+        self.mem.st(m + 8, m + 16);
+        Ok(Val { t, w: m })
+    }
+
+    /// The `GenericMemoryRef` type of a memory's type.
+    fn memoryref_type(&mut self, t: u64) -> R<u64> {
+        if self.run.last_memory_type.0 == t {
+            return Ok(self.run.last_memory_type.1);
+        }
+        let ps = self.svec_items(self.type_params(t));
+        let r = self.apply_type(self.known.genericmemoryref, &ps)?;
+        self.run.last_memory_type = (t, r);
+        Ok(r)
+    }
+
+    fn new_memoryref(&mut self, t: u64, p: u64, m: u64) -> Val {
+        let r = self.mem.alloc(t, 16);
+        self.mem.st(r, p);
+        self.mem.st(r + 8, m);
+        Val { t, w: r }
+    }
+
+    fn f_memoryrefnew(&mut self, sp: usize, n: usize) -> R<Val> {
+        self.check_count("memoryrefnew", n, 1, 3)?;
+        let r = self.arg(sp, 0);
+        let is_memory = self.type_name(r.t) == self.memory_name;
+        if n == 1 {
+            if !is_memory {
+                return Err(self.type_error("memoryrefnew", self.known.genericmemory, r));
+            }
+            let l = self.memory_layout(r.w);
+            let t = self.memoryref_type(r.t)?;
+            let counts = K::elements(l) == Elements::Union || (l.size == 0 && K::elements(l) != Elements::Boxed);
+            let p = if counts { 0 } else { self.mem.ld(r.w + 8) };
+            return Ok(self.new_memoryref(t, p, r.w));
+        }
+        let at = self.arg(sp, 1);
+        self.check_type("memoryrefnew", at, self.known.int64)?;
+        let i = at.w.wrapping_sub(1);
+        let (m, start, t) = if is_memory {
+            (r.w, 0, self.memoryref_type(r.t)?)
+        } else {
+            self.check_type_named("memoryrefnew", r, self.memoryref_name)?;
+            (self.mem.ld(r.w + 8), self.memoryref_index(r), r.t)
+        };
+        let l = self.memory_layout(m);
+        let j = start.wrapping_add(i);
+        if j >= self.mem.ld(m) {
+            return Err(self.bounds_error(r, at));
+        }
+        let e = K::elements(l);
+        let p = if e == Elements::Union || (l.size == 0 && e != Elements::Boxed) {
+            j
+        } else {
+            self.mem.ld(m + 8) + j * if e == Elements::Boxed { 8 } else { l.size }
+        };
+        Ok(self.new_memoryref(t, p, m))
+    }
+
+    /// Which element a reference is at, from 0.
+    pub fn memoryref_index(&self, r: Val) -> u64 {
+        let p = self.mem.ld(r.w);
+        let m = self.mem.ld(r.w + 8);
+        let l = self.memory_layout(m);
+        match K::elements(l) {
+            Elements::Boxed => p.wrapping_sub(self.mem.ld(m + 8)) >> 3,
+            Elements::Union => p,
+            Elements::Plain => if l.size == 0 { p } else { p.wrapping_sub(self.mem.ld(m + 8)) / l.size },
+        }
+    }
+
+    fn memory_order(&mut self, what: &str, r: Val, order: Val) -> R<()> {
+        self.check_type_named(what, r, self.memoryref_name)?;
+        self.check_type(what, order, self.known.symbol)?;
+        let m = self.mem.ld(r.w + 8);
+        let kind = self.param(self.tag(m), 0);
+        if kind != order.w || self.symbol_text(kind) != "not_atomic" {
+            let c = self.order_class(order)?;
+            let writes = what != "memoryrefget" && what != "memoryref_isassigned";
+            let verb = if writes { "written" } else { "accessed" };
+            let atomic = self.symbol_text(kind) == "atomic";
+            if atomic && c == 1 {
+                return Err(self.atomic_error(&format!("{}: atomic memory cannot be {} non-atomically", what, verb)));
+            }
+            if !atomic && c == 2 {
+                return Err(self.atomic_error(&format!("{}: non-atomic memory cannot be {} atomically", what, verb)));
+            }
+        }
+        if self.mem.ld(m) == 0 {
+            let (m, one) = (self.obj(m), self.int(1));
+            return Err(self.bounds_error(m, one));
+        }
+        Ok(())
+    }
+
+    /// `jl_memoryrefget`; `None` for an element that isn't set.
+    pub fn memoryref_get(&mut self, r: Val) -> R<Option<Val>> {
+        let p = self.mem.ld(r.w);
+        let m = self.mem.ld(r.w + 8);
+        let l = self.memory_layout(m);
+        let t = self.param(self.tag(m), 1);
+        match K::elements(l) {
+            Elements::Boxed => {
+                let a = self.mem.ld(p);
+                Ok(if a == 0 { None } else { Some(self.unbox(a)) })
+            }
+            Elements::Union => {
+                let n = self.mem.ld(m);
+                let data = self.mem.ld(m + 8);
+                let mut which = self.mem.byte(data + n * l.size + p) as u64;
+                match self.union_member(t, &mut which) {
+                    Some(t) => Ok(Some(self.read_inline(t, data + p * l.size))),
+                    None => not_supported!("a union's byte out of range"),
+                }
+            }
+            Elements::Plain => {
+                if l.size == 0 {
+                    return Ok(Some(Val { t, w: self.type_instance(t) }));
+                }
+                if l.npointers > 0 {
+                    let first = self.mem.ldn(l.at + 12, 4);
+                    if first != 0xffff_ffff && self.mem.ld(p + 8 * first) == 0 {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(self.read_inline(t, p)))
+            }
+        }
+    }
+
+    pub fn memoryref_set(&mut self, r: Val, v: Val) -> R<()> {
+        let p = self.mem.ld(r.w);
+        let m = self.mem.ld(r.w + 8);
+        let l = self.memory_layout(m);
+        match K::elements(l) {
+            Elements::Boxed => {
+                let a = self.boxed(v);
+                self.mem.st(p, a);
+            }
+            Elements::Union => {
+                let t = self.param(self.tag(m), 1);
+                let n = self.mem.ld(m);
+                let data = self.mem.ld(m + 8);
+                let mut which = 0;
+                if !self.union_index(t, v.t, &mut which) {
+                    not_supported!("a union element that its value isn't in");
+                }
+                self.mem.set_byte(data + n * l.size + p, which as u8);
+                self.write_inline(data + p * l.size, v);
+            }
+            Elements::Plain => {
+                if l.size > 0 {
+                    self.write_inline(p, v);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn memoryref_unset(&mut self, r: Val) -> R<()> {
+        let p = self.mem.ld(r.w);
+        let l = self.memory_layout(self.mem.ld(r.w + 8));
+        match K::elements(l) {
+            Elements::Boxed => self.mem.st(p, 0),
+            Elements::Plain if l.npointers > 0 => self.mem.fill(p, 0, l.size),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn f_exchange_element(&mut self, b: Builtin, sp: usize, n: usize) -> R<Val> {
+        let (what, count, order_at) = match b {
+            Builtin::MemoryRefSwap => ("memoryrefswap!", 4, 2),
+            Builtin::MemoryRefReplace => ("memoryrefreplace!", 6, 3),
+            _ => ("memoryrefsetonce!", 5, 2),
+        };
+        self.check_count(what, n, count, count)?;
+        let r = self.arg(sp, 0);
+        let order = self.arg(sp, order_at);
+        self.memory_order(what, r, order)?;
+        let e = self.param(self.tag(self.mem.ld(r.w + 8)), 1);
+        let x = self.arg(sp, order_at - 1);
+        if !self.isa(x, e)? {
+            return Err(self.type_error(what, e, x));
+        }
+        let old = self.memoryref_get(r)?;
+        match b {
+            Builtin::MemoryRefSwap => {
+                self.memoryref_set(r, x)?;
+                match old {
+                    Some(v) => Ok(v),
+                    None => Err(self.undef_ref()),
+                }
+            }
+            Builtin::MemoryRefReplace => {
+                let expected = self.arg(sp, 1);
+                match old {
+                    Some(old) => {
+                        let same = self.egal(old, expected)?;
+                        if same {
+                            self.memoryref_set(r, x)?;
+                        }
+                        self.cmpswap_result(e, old, same)
+                    }
+                    None => Err(self.undef_ref()),
+                }
+            }
+            _ => {
+                if old.is_none() {
+                    self.memoryref_set(r, x)?;
+                }
+                Ok(self.bool_(old.is_none()))
+            }
+        }
+    }
+
+    /// A new `Vector{Any}` of these objects.
+    pub fn vector_any(&mut self, items: &[u64]) -> R<u64> {
+        let one = self.known.any;
+        let kind = self.sym("not_atomic");
+        let cpu = self.run.cpu;
+        let (mt, vt) = if self.run.vector_any == (0, 0) {
+            let mt = self.apply_type(self.known.genericmemory, &[kind, one, cpu])?;
+            let dim = self.int(1);
+            let dim = self.boxed(dim);
+            let vt = self.apply_type(self.known.array, &[one, dim])?;
+            self.run.vector_any = (mt, vt);
+            (mt, vt)
+        } else {
+            self.run.vector_any
+        };
+        let m = self.new_memory(mt, items.len() as u64)?.w;
+        let data = self.mem.ld(m + 8);
+        let mut i = 0;
+        while i < items.len() {
+            self.mem.st(data + 8 * i as u64, items[i]);
+            i += 1;
+        }
+        let v = self.mem.alloc(vt, 24);
+        self.mem.st(v, data);
+        self.mem.st(v + 8, m);
+        self.mem.st(v + 16, items.len() as u64);
+        Ok(v)
+    }
+
+    /// `jl_new_typevar`
+    pub fn new_typevar(&mut self, name: u64, lb: Val, ub: Val) -> R<Val> {
+        let typeapp = self.run.typeapp;
+        if !self.is_kind(lb.t) && lb.t != self.known.typevar && lb.t != typeapp {
+            return Err(self.type_error_in("TypeVar", "lower bound", self.known.type_, lb));
+        }
+        if !self.is_kind(ub.t) && ub.t != self.known.typevar && ub.t != typeapp {
+            return Err(self.type_error_in("TypeVar", "upper bound", self.known.type_, ub));
+        }
+        let v = self.mem.alloc(self.known.typevar, 24);
+        self.mem.st(v, name);
+        self.mem.st(v + 8, lb.w);
+        self.mem.st(v + 16, ub.w);
+        Ok(Val { t: self.known.typevar, w: v })
+    }
+
+    /// `jl_type_error_rt`
+    pub fn type_error_in(&mut self, fname: &str, context: &str, expected: u64, got: Val) -> Stop {
+        let f = self.symbol_val(fname);
+        let context = self.string(context.as_bytes());
+        let expected = self.obj(expected);
+        match self.new_struct(self.known.typeerror, &[f, context, expected, got]) {
+            Ok(e) => Stop::Throw(e),
+            Err(e) => e,
+        }
+    }
+
+    // ---- new
+
+    /// `jl_new_structv`: a new object of a concrete type, with its fields checked.
+    pub fn construct(&mut self, t: Val, fields: &[Val]) -> R<Val> {
+        if t.t != self.known.datatype {
+            return Err(self.type_error("new", self.known.datatype, t));
+        }
+        let l = match self.layout(t.w) {
+            Some(l) if self.type_flags(t.w) & crate::kernel::IS_CONCRETE != 0 => l,
+            _ => return Err(self.type_error("new", self.known.datatype, t)),
+        };
+        if fields.len() as u64 > l.nfields {
+            return Err(self.error("invalid struct allocation"));
+        }
+        let mut i = 0;
+        while i < fields.len() {
+            let ft = self.field_type(t.w, i as u64)?;
+            if ft != self.known.any && ft != fields[i].t && !self.isa(fields[i], ft)? {
+                return Err(self.type_error("new", ft, fields[i]));
+            }
+            i += 1;
+        }
+        self.new_struct(t.w, fields)
+    }
+
+    /// A copy of an expression: `jl_copy_ast`.
+    pub fn copy_ast(&mut self, a: u64) -> R<u64> {
+        let t = self.tag(a);
+        if t == self.known.expr {
+            let items = self.vector_items(self.mem.ld(a + 8));
+            let mut copies = Vec::with_capacity(items.len());
+            for x in items {
+                copies.push(if x == 0 { 0 } else { self.copy_ast(x)? });
+            }
+            let args = self.vector_any(&copies)?;
+            let e = self.mem.alloc(self.known.expr, 16);
+            self.mem.st(e, self.mem.ld(a));
+            self.mem.st(e + 8, args);
+            return Ok(e);
+        }
+        if t == self.known.codeinfo {
+            not_supported!("a copy of lowered code");
+        }
+        Ok(a)
+    }
+
+    /// A field's place, for code outside this file.
+    pub fn field_of(&self, t: u64, i: u64) -> Option<Field> {
+        self.layout(t).map(|l: Layout| self.field(l, i))
+    }
+}

@@ -1,0 +1,361 @@
+//! From a `CodeInfo` object to instructions: one for each lowered statement, with its operands as small numbers.
+
+use crate::kernel::{K, R};
+use crate::mem::Val;
+use crate::not_supported;
+
+/// An operand: its low two bits say what the rest counts.
+pub type Opd = u32;
+/// A register of the frame that is surely set: an SSA value.
+pub const REG: u32 = 0;
+/// A slot, which may be unset.
+pub const SLOT: u32 = 1;
+/// A constant.
+pub const CONST: u32 = 2;
+/// Anything else: see `Other`.
+pub const OTHER: u32 = 3;
+pub const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+pub enum Other {
+    /// A global: its binding, and the partition and value that were found last, if they are constant.
+    Global { binding: u64, part: u64, value: Val },
+    /// A static parameter, from 0.
+    Static(u32),
+    IsDefinedSlot(u32),
+    IsDefinedStatic(u32),
+    /// The exception being handled.
+    Exception,
+}
+
+#[derive(Clone, Copy)]
+pub enum Op {
+    Call { first: u32, n: u32 },
+    Move(Opd),
+    Goto(u32),
+    IfNot { cond: Opd, to: u32 },
+    Return(Opd),
+    New { first: u32, n: u32 },
+    SplatNew { t: Opd, args: Opd },
+    Enter { to: u32, scope: Opd },
+    Leave(u32),
+    PopException(Opd),
+    NewVar(u32),
+    Foreign(u32),
+    ForeignGlobal(Opd),
+    LatestWorld,
+    Nothing,
+    CopyAst(Opd),
+    /// A form that the kernel lacks: which `Code::lacks`.
+    Lacks(u32),
+}
+
+/// An instruction, and the slot that it assigns, or `NONE`.
+#[derive(Clone, Copy)]
+pub struct Ins {
+    pub op: Op,
+    pub dst: u32,
+}
+
+/// A C call: the function by number, its declared result, the declared argument types, and its operands.
+#[derive(Clone, Copy)]
+pub struct Foreign {
+    pub f: u32,
+    pub ret: Opd,
+    pub types: Opd,
+    pub first: u32,
+    pub n: u32,
+}
+
+/// One decoded body. Its instructions are `ins[start .. start + len]`.
+#[derive(Clone, Copy)]
+pub struct Code {
+    pub start: u32,
+    pub len: u32,
+    pub nslots: u32,
+    pub nargs: u32,
+    pub isva: bool,
+    /// The method, or 0 for a top-level statement.
+    pub method: u64,
+    pub info: u64,
+}
+
+/// All decoded code.
+pub struct Decoded {
+    pub ins: Vec<Ins>,
+    pub opds: Vec<Opd>,
+    pub consts: Vec<Val>,
+    pub others: Vec<Other>,
+    pub foreigns: Vec<Foreign>,
+    pub lacks: Vec<String>,
+    pub codes: Vec<Code>,
+}
+
+impl Decoded {
+    pub fn new() -> Decoded {
+        Decoded {
+            ins: Vec::new(),
+            opds: Vec::new(),
+            consts: Vec::new(),
+            others: Vec::new(),
+            foreigns: Vec::new(),
+            lacks: Vec::new(),
+            codes: Vec::new(),
+        }
+    }
+}
+
+impl K {
+    /// Decodes a `CodeInfo`. `nargs` counts the function itself.
+    pub fn decode(&mut self, info: u64, method: u64, nargs: u32, isva: bool) -> R<u32> {
+        let body = self.vector_items(self.mem.ld(info));
+        let nslots = self.mem.ld(self.mem.ld(info + 40) + 16) as u32;
+        let start = self.run.code.ins.len() as u32;
+        for s in &body {
+            let ins = self.statement(*s, start, nslots, true)?;
+            self.run.code.ins.push(ins);
+        }
+        let code = Code { start, len: body.len() as u32, nslots, nargs, isva, method, info };
+        self.run.code.codes.push(code);
+        Ok(self.run.code.codes.len() as u32 - 1)
+    }
+
+    fn lacks(&mut self, what: String) -> Ins {
+        self.run.code.lacks.push(what);
+        Ins { op: Op::Lacks(self.run.code.lacks.len() as u32 - 1), dst: NONE }
+    }
+
+    fn statement(&mut self, s: u64, start: u32, nslots: u32, outer: bool) -> R<Ins> {
+        let t = self.tag(s);
+        let k = &self.known;
+        if t == k.gotonode {
+            return Ok(Ins { op: Op::Goto(start + self.mem.ld(s) as u32 - 1), dst: NONE });
+        }
+        if t == k.gotoifnot {
+            let to = start + self.mem.ld(s + 8) as u32 - 1;
+            let cond = self.operand(self.mem.ld(s), nslots)?;
+            return Ok(Ins { op: Op::IfNot { cond, to }, dst: NONE });
+        }
+        if t == k.returnnode {
+            let v = self.mem.ld(s);
+            if v == 0 {
+                return Ok(self.lacks("a return with no value (unreachable)".to_string()));
+            }
+            let v = self.operand(v, nslots)?;
+            return Ok(Ins { op: Op::Return(v), dst: NONE });
+        }
+        if t == k.enternode {
+            let to = self.mem.ld(s) as u32;
+            let scope = self.mem.ld(s + 8);
+            let scope = if scope == 0 { NONE } else { self.operand(scope, nslots)? };
+            return Ok(Ins { op: Op::Enter { to: if to == 0 { NONE } else { start + to - 1 }, scope }, dst: NONE });
+        }
+        if t == k.newvarnode {
+            return Ok(Ins { op: Op::NewVar(self.mem.ld(s) as u32 - 1), dst: NONE });
+        }
+        if t != k.expr {
+            let v = self.operand(s, nslots)?;
+            return Ok(Ins { op: Op::Move(v), dst: NONE });
+        }
+        let head = self.symbol_text(self.mem.ld(s));
+        let args = self.vector_items(self.mem.ld(s + 8));
+        let ins = |op: Op| Ok(Ins { op, dst: NONE });
+        match head.as_str() {
+            "=" if outer => {
+                if self.tag(args[0]) != self.known.slotnumber {
+                    return Ok(self.lacks("an assignment to something other than a slot".to_string()));
+                }
+                let mut i = self.statement(args[1], start, nslots, false)?;
+                match i.op {
+                    Op::Goto(_) | Op::IfNot { .. } | Op::Return(_) | Op::Enter { .. } | Op::NewVar(_) => {
+                        return Ok(self.lacks("an assignment of a jump".to_string()));
+                    }
+                    _ => {}
+                }
+                i.dst = self.mem.ld(args[0]) as u32 - 1;
+                Ok(i)
+            }
+            "call" => {
+                let first = self.operands(&args, nslots)?;
+                ins(Op::Call { first, n: args.len() as u32 })
+            }
+            "new" => {
+                let first = self.operands(&args, nslots)?;
+                ins(Op::New { first, n: args.len() as u32 })
+            }
+            "splatnew" => {
+                let t = self.operand(args[0], nslots)?;
+                let args = self.operand(args[1], nslots)?;
+                ins(Op::SplatNew { t, args })
+            }
+            "leave" => {
+                let mut n = 0;
+                for a in &args {
+                    if *a != self.roots.nothing {
+                        n += 1;
+                    }
+                }
+                ins(Op::Leave(n))
+            }
+            "pop_exception" => {
+                let v = self.operand(args[0], nslots)?;
+                ins(Op::PopException(v))
+            }
+            "copyast" => {
+                let v = self.operand(args[0], nslots)?;
+                ins(Op::CopyAst(v))
+            }
+            "latestworld" => ins(Op::LatestWorld),
+            "meta" | "coverageeffect" | "inbounds" | "loopinfo" | "aliasscope" | "popaliasscope" | "inline" | "noinline"
+            | "gc_preserve_begin" | "gc_preserve_end" => ins(Op::Nothing),
+            "foreigncall" => self.foreign(&args, nslots),
+            "foreignglobal" => {
+                let name = self.foreign_name(args[0]);
+                match name {
+                    Some(name) => {
+                        let s = self.sym(&name);
+                        let c = self.constant(Val { t: self.known.symbol, w: s });
+                        ins(Op::ForeignGlobal(c))
+                    }
+                    None => Ok(self.lacks("a C global by a computed name".to_string())),
+                }
+            }
+            "static_parameter" | "isdefined" | "the_exception" | "boundscheck" => {
+                let v = self.operand(s, nslots)?;
+                ins(Op::Move(v))
+            }
+            _ => Ok(self.lacks(format!("the form `{}`", head))),
+        }
+    }
+
+    fn operands(&mut self, args: &[u64], nslots: u32) -> R<u32> {
+        let mut list = Vec::with_capacity(args.len());
+        for a in args {
+            list.push(self.operand(*a, nslots)?);
+        }
+        let first = self.run.code.opds.len() as u32;
+        for o in list {
+            self.run.code.opds.push(o);
+        }
+        Ok(first)
+    }
+
+    fn constant(&mut self, v: Val) -> Opd {
+        self.run.code.consts.push(v);
+        (self.run.code.consts.len() as u32 - 1) << 2 | CONST
+    }
+
+    fn other(&mut self, o: Other) -> Opd {
+        self.run.code.others.push(o);
+        (self.run.code.others.len() as u32 - 1) << 2 | OTHER
+    }
+
+    /// The binding of a `GlobalRef`, made if the module has none by that name yet.
+    pub fn globalref_binding(&mut self, g: u64) -> u64 {
+        let b = self.mem.ld(g + 16);
+        if b != 0 {
+            return b;
+        }
+        let b = self.module_binding(self.mem.ld(g), self.mem.ld(g + 8));
+        self.mem.st(g + 16, b);
+        b
+    }
+
+    pub fn operand(&mut self, x: u64, nslots: u32) -> R<Opd> {
+        let t = self.tag(x);
+        let k = &self.known;
+        if t == k.ssavalue {
+            return Ok((nslots + self.mem.ld(x) as u32 - 1) << 2 | REG);
+        }
+        if t == k.slotnumber || t == k.argument {
+            return Ok((self.mem.ld(x) as u32 - 1) << 2 | SLOT);
+        }
+        if t == k.quotenode {
+            let v = self.unbox(self.mem.ld(x));
+            return Ok(self.constant(v));
+        }
+        if t == k.globalref {
+            let binding = self.globalref_binding(x);
+            return Ok(self.other(Other::Global { binding, part: 0, value: crate::mem::UNSET }));
+        }
+        if t == k.symbol {
+            not_supported!("a bare symbol in lowered code, {}", self.symbol_text(x));
+        }
+        if t != k.expr {
+            let v = self.unbox(x);
+            return Ok(self.constant(v));
+        }
+        let head = self.symbol_text(self.mem.ld(x));
+        let args = self.vector_items(self.mem.ld(x + 8));
+        Ok(match head.as_str() {
+            "static_parameter" => {
+                let n = self.mem.ld(args[0]) as u32 - 1;
+                self.other(Other::Static(n))
+            }
+            "boundscheck" => {
+                let v = self.bool_(true);
+                self.constant(v)
+            }
+            "the_exception" => self.other(Other::Exception),
+            "isdefined" => {
+                let y = args[0];
+                if self.tag(y) == self.known.slotnumber {
+                    let n = self.mem.ld(y) as u32 - 1;
+                    self.other(Other::IsDefinedSlot(n))
+                } else if self.tag(y) == self.known.expr {
+                    let n = self.mem.ld(self.vector_items(self.mem.ld(y + 8))[0]) as u32 - 1;
+                    self.other(Other::IsDefinedStatic(n))
+                } else {
+                    not_supported!("isdefined of {}", self.show(y))
+                }
+            }
+            "gc_preserve_begin" | "meta" | "inbounds" | "loopinfo" => {
+                let v = self.nothing();
+                self.constant(v)
+            }
+            _ => not_supported!("the form `{}` as an operand", head),
+        })
+    }
+
+    /// The name of a C function or global, if the code says it outright.
+    fn foreign_name(&mut self, x: u64) -> Option<String> {
+        let mut x = x;
+        if self.tag(x) == self.known.expr {
+            // `(tuple name library...)`
+            x = self.vector_items(self.mem.ld(x + 8))[0];
+        }
+        if self.tag(x) == self.known.quotenode {
+            x = self.mem.ld(x);
+        }
+        if self.tag(x) == self.known.symbol {
+            return Some(self.symbol_text(x));
+        }
+        if self.tag(x) == self.known.string {
+            return Some(self.text(x));
+        }
+        if self.is_tuple_type(self.tag(x)) {
+            let first = self.mem.ld(x);
+            if self.tag(first) == self.known.symbol {
+                return Some(self.symbol_text(first));
+            }
+        }
+        None
+    }
+
+    fn foreign(&mut self, args: &[u64], nslots: u32) -> R<Ins> {
+        let name = match self.foreign_name(args[0]) {
+            Some(name) => name,
+            None => return Ok(self.lacks("a C call through a pointer".to_string())),
+        };
+        let f = match crate::cfuncs::number_of(&name) {
+            Some(f) => f,
+            None => return Ok(self.lacks(format!("the C function `{}`", name))),
+        };
+        let ret = self.operand(args[1], nslots)?;
+        let types = self.operand(args[2], nslots)?;
+        let n = if self.tag(args[2]) == self.known.svec { self.svec_len(args[2]) as usize } else { args.len() - 5 };
+        let first = self.operands(&args[5..5 + n], nslots)?;
+        self.run.code.foreigns.push(Foreign { f, ret, types, first, n: n as u32 });
+        Ok(Ins { op: Op::Foreign(self.run.code.foreigns.len() as u32 - 1), dst: NONE })
+    }
+}

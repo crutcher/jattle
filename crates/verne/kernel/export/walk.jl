@@ -93,7 +93,7 @@ function payload(p::UInt64, @nospecialize(x), @nospecialize(T))
     x isa Core.SimpleVector && return 1 + length(x)
     x isa String && return 1 + (Int(raw(p, 0)) + 8) >> 3
     T.name === GenericMemory.body.body.body.name && return 2 + (memory_bytes(p, T) + 7) >> 3
-    x isa Module && return 8
+    x isa Module && return 12
     x isa Union{} && return 0
     x isa Array && return 2 + ndims(x)
     (Int(layout(T).size) + 7) >> 3
@@ -148,14 +148,26 @@ function fill_ref!(p::UInt64, at::UInt64, i, @nospecialize(R))
     put!(at, i, is_union(l) || l.size == 0 ? first : visit(memory) + 16 + (first - raw(memory, 1)))
 end
 
+# A module, in words of the kernel's own: name, parent, bindings (a simple vector), the list of what it uses, file, line, the
+# build's id (two words), its uuid (two), marks (1: it re-exports; 2: a top module), and counter with edition.
+# The list: how many, and then for each a module, the first and last world, and marks.
+const USINGS = 64; const IDS = USINGS + 8 * 32
 function fill_module!(p::UInt64, at::UInt64, m::Module)
+    IDS == 320 && unsafe_load(Ptr{NTuple{2,UInt64}}(p + IDS)) == reinterpret(NTuple{2,UInt64}, ccall(:jl_module_build_id, UInt128, (Any,), m)) ||
+        error("a module's record isn't where the exporter takes it to be")
     put!(at, 0, visit(address(nameof(m)))); put!(at, 1, visit(address(parentmodule(m))))
     all = Any[b for b in unsafe_load(Ptr{Any}(p + 16)) if b isa Core.Binding]
     push!(keep, Core.svec(all...)); put!(at, 2, visit(address(keep[end])))
+    n = Int(raw(p, 8)) >> 2; items = raw(p, 10)
+    list = room(UInt64(0), 1 + 4n); put!(at, 3, list); put!(list, 0, UInt64(n))
+    for i in 0:n-1
+        put!(list, 1 + 4i, visit(raw(items, 4i)))
+        for j in 1:3; put!(list, 1 + 4i + j, raw(items, 4i + j)); end
+    end
     put!(at, 4, visit(raw(p, 4))); put!(at, 5, raw(p, 5) & 0xffffffff)
-    used = Any[]
-    for u in ccall(:jl_module_usings, Any, (Any,), m); push!(used, u); end
-    push!(keep, Core.svec(used...)); put!(at, 6, visit(address(keep[end])))
+    for i in 0:3; put!(at, 6 + i, raw(p + IDS, i)); end
+    put!(at, 10, UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 50)) != 0) | UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 47)) != 0) << 1)
+    put!(at, 11, raw(p + IDS, 4))
 end
 
 # Whether a plain type holds a `Ptr`, which means nothing in another process.
