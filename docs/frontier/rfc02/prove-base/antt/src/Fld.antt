@@ -1,0 +1,314 @@
+-- `fld(x, y)` for two `Int64`s: Julia rounds down with one truncated division, after a nudge of x toward zero
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_or
+from native.Bits use bit_or-div-two-pow
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+use native.Int as Z
+from Z use computes, linear, neg_of_nat, of_nat, ℤ
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from base.Image use fld_fn
+from base.Kernel use done, empty, int, obj, raised
+from base.Run use Returns, Throws, calling
+from base.Fast use fast
+from base.Logic use here, throw_of, value_of, via
+from base.Gcd use ashr_small, less_than
+from base.Mod use int_high, int_low, mag_high, mag_low, parted, side, sign_high, sign_low
+from base.Statements use Fld_right, W, Within, as_int, i64
+from base.Words use add, ashr, band, bor, bxor, below_zero, flip, lshr, mag, mul, quot, quot_leaves, same_word, sle, sub, differ, up, word
+
+-- ---- the machine
+
+abbrev pub ds : ℕ → ℕ
+ds y = ashr 64 y 63
+abbrev pub ns : ℕ → ℕ → ℕ
+ns x y = ashr 64 (bor x (add 64 x (ds y))) 63
+abbrev pub num : ℕ → ℕ → ℕ
+num x y = add 64 x (sub 64 (ds y) (ns x y))
+abbrev pub result : ℕ → ℕ → ℕ
+result x y = add 64 (quot 64 (num x y) y) (bxor (ns x y) (ds y))
+abbrev pub leaving : ℕ → ℕ → Bool
+leaving x y = cond (eqb x 9223372036854775808) (eqb y 18446744073709551615) false
+
+runs : (x y : ℕ) → eqb y 0 ≡ false → leaving x y ≡ false → quot_leaves 64 (num x y) y ≡ false
+    → fast 578 (calling [ fld_fn, int 0 x, int 0 y ] []) ≡ done (int 0 (result x y))
+unfolding same_word band sub mul sle up
+runs x y a b c = rw (a, b, a, c) refl
+
+zero_throws : (x y : ℕ) → eqb y 0 ≡ true → fast 55 (calling [ fld_fn, int 0 x, int 0 y ] []) ≡ raised (obj 17 empty)
+unfolding same_word band
+zero_throws x y a = rw (a) refl
+
+over_throws : (x y : ℕ) → eqb y 0 ≡ false → leaving x y ≡ true → fast 55 (calling [ fld_fn, int 0 x, int 0 y ] []) ≡ raised (obj 17 empty)
+unfolding same_word band
+over_throws x y a b = rw (a, b) refl
+
+-- ---- the arithmetic
+
+abbrev pub H : ℕ
+H = 9223372036854775808
+abbrev pub M : ℕ
+M = 18446744073709551615
+
+pub sign0 : (y : ℕ) → y < H → ashr 64 y 63 ≡ 0
+sign0 y h = ashr_small y 63 h omega ∙ (grind)
+pub sign1 : (y : ℕ) → H ≤ y → y < W → ashr 64 y 63 ≡ M
+unfolding ashr below_zero lshr flip
+sign1 y h k = grind
+
+pub or0 : (a b : ℕ) → a < H → b < H → ashr 64 (bor a b) 63 ≡ 0
+unfolding bor
+or0 a b h k =
+  let e : a / H ≡ 0 = omega in
+  let f : b / H ≡ 0 = omega in
+  let z : bit_or a b / H ≡ 0 = bit_or-div-two-pow 63 a b ∙ ap (λ m. bit_or m (b / H)) e ∙ ap (bit_or 0) f in
+  sign0 (bit_or a b) (grind (z))
+pub or1 : (a b p q : ℕ) → a < W → b < W → a / H ≡ p → b / H ≡ q → bit_or p q ≡ 1 → ashr 64 (bor a b) 63 ≡ M
+unfolding bor
+or1 a b p q h k e f g =
+  let z : bit_or a b / H ≡ 1 = bit_or-div-two-pow 63 a b ∙ ap (λ m. bit_or m (b / H)) e ∙ ap (bit_or p) f ∙ g in
+  let ea : a / W ≡ 0 = omega in
+  let eb : b / W ≡ 0 = omega in
+  let t : bit_or a b / W ≡ 0 = bit_or-div-two-pow 64 a b ∙ ap (λ m. bit_or m (b / W)) ea ∙ ap (bit_or 0) eb in
+  sign1 (bit_or a b) (grind (z)) (grind (t))
+
+pub leaves : (n y : ℕ) → (y ≡ M → n ≡ H → ⊥) → quot_leaves 64 n y ≡ false
+unfolding quot_leaves
+leaves n y v = grind (v)
+
+pub valued : (x y d s n q c : ℕ) → ds y ≡ d → ashr 64 (bor x (add 64 x d)) 63 ≡ s → add 64 x (sub 64 d s) ≡ n
+    → quot 64 n y ≡ q → add 64 q (bxor s d) ≡ c → (y ≡ M → n ≡ H → ⊥)
+    → (result x y ≡ c) × (quot_leaves 64 (num x y) y ≡ false)
+valued x y d s n q c ed es en eq ec v =
+  let es' : ns x y ≡ s = ap (λ t. ashr 64 (bor x (add 64 x t)) 63) ed ∙ es in
+  let en' : num x y ≡ n = ap (λ t. add 64 x (sub 64 t (ns x y))) ed ∙ ap (λ t. add 64 x (sub 64 d t)) es' ∙ en in
+  (ap (λ t. add 64 (quot 64 t y) (bxor (ns x y) (ds y))) en' ∙ ap (λ t. add 64 t (bxor (ns x y) (ds y))) eq
+    ∙ ap (λ t. add 64 q (bxor t (ds y))) es' ∙ ap (λ t. add 64 q (bxor s t)) ed ∙ ec,
+   ap (λ t. quot_leaves 64 t y) en' ∙ leaves n y v)
+
+pub add0 : (x : ℕ) → x < W → add 64 x 0 ≡ x
+unfolding add
+add0 x h = grind
+pub addm : (x c : ℕ) → (x + M) % W ≡ c → add 64 x M ≡ c
+unfolding add
+addm x c h = h
+pub add1 : (x c : ℕ) → (x + 1) % W ≡ c → add 64 x 1 ≡ c
+unfolding add
+add1 x c h = h
+pub less_one : (k : ℕ) → k < H → add 64 ((W - k) % W) M ≡ W - suc k
+unfolding add
+less_one zero h = refl
+less_one (suc k) h = grind
+
+-- the truncated quotient, by the two signs
+pub quot_by : (n y a b : ℕ) (s t : Bool) → below_zero 64 n ≡ s → below_zero 64 y ≡ t → mag 64 n ≡ a → mag 64 y ≡ b
+    → quot 64 n y ≡ word 64 (differ s t) (a / b)
+unfolding quot
+quot_by n y a b s t e f g h =
+  ap (λ u. word 64 (differ u (below_zero 64 y)) (mag 64 n / mag 64 y)) e
+    ∙ ap (λ u. word 64 (differ s u) (mag 64 n / mag 64 y)) f
+    ∙ ap (λ u. word 64 (differ s t) (u / mag 64 y)) g ∙ ap (λ u. word 64 (differ s t) (a / u)) h
+pub same : (k : ℕ) → k < W → word 64 false k ≡ k
+unfolding word
+same k h = grind
+pub flipped : (k : ℕ) → k < W → word 64 true k ≡ (W - k) % W
+unfolding word
+flipped k h = grind
+pub small : (a b : ℕ) → 0 < b → a / b ≤ a
+small a b p = omega (less_than (a / b) b p, (parted a b a b refl refl p).0)
+
+pub quot_nonpos : (n y j : ℕ) → y < H → 0 < y → j < H → n < W → (n + j) % W ≡ 0 → quot 64 n y ≡ (W - j / y) % W
+unfolding word differ
+quot_nonpos n y zero hy p hj hn e =
+  let z : n ≡ 0 = grind in
+  let k0 : 0 / y ≡ 0 = grind in
+  quot_by n y 0 y false false (sign_low n (omega (z))) (sign_low y hy) (mag_low n (omega (z)) ∙ z) (mag_low y hy)
+    ∙ ap (word 64 false) k0 ∙ ap (λ u. (W - u) % W) (sym k0)
+quot_nonpos n y (suc j) hy p hj hn e =
+  let z : n + suc j ≡ W = grind in
+  let le : suc j / y ≤ suc j = small (suc j) y p in
+  quot_by n y (suc j) y true false (sign_high n (omega (z, hj))) (sign_low y hy) (mag_high n (omega (z, hj)) ∙ (grind)) (mag_low y hy)
+    ∙ flipped (suc j / y) (omega (le, hj))
+
+abbrev pub Good : ℕ → ℕ → ℕ → Type 0
+Good x y c = (c < W) × (r : ℤ) × (as_int x ≡ as_int c Z.* as_int y Z.+ r) × Within r (as_int y)
+
+pub good : (x y c : ℕ) (q xi yi ri : ℤ) → result x y ≡ c → c < W → as_int x ≡ xi → as_int y ≡ yi → as_int c ≡ q
+    → xi ≡ q Z.* yi Z.+ ri → Within ri yi → Good x y (result x y)
+good x y c q xi yi ri e h ex ey ec eq w =
+  subst (Good x y) (sym e) (h, ri, ex ∙ eq ∙ ap (λ t. q Z.* t Z.+ ri) (sym ey) ∙ ap (λ t. t Z.* as_int y Z.+ ri) (sym ec),
+    subst (Within ri) (sym ey) w)
+
+pub Done : ℕ → ℕ → Type 0
+Done x y = Good x y (result x y) × (quot_leaves 64 (num x y) y ≡ false)
+
+pub pos_pos : (x y k m : ℕ) → x < H → y < H → 0 < y → x / y ≡ k → x ≡ k * y + m → m < y → Done x y
+unfolding computes Done sub differ bxor
+pos_pos x y k m hx hy p ek d lt =
+  let le : k ≤ x = omega (small x y p, ek) in
+  let v = valued x y 0 0 x k k (sign0 y hy) (ap (λ t. ashr 64 (bor x t) 63) (add0 x (omega)) ∙ or0 x x hx hx) (add0 x (omega))
+    (quot_by x y x y false false (sign_low x hx) (sign_low y hy) (mag_low x hx) (mag_low y hy) ∙ ap (word 64 false) ek ∙ same k (omega (le, hx)))
+    (add0 k (omega (le, hx))) (λ a b. absurd (omega (a, hy))) in
+  (good x y k (of_nat k) (of_nat x) (of_nat y) (of_nat m) v.0 (omega (le, hx))
+    (int_low x hx) (int_low y hy) (int_low k (omega (le, hx))) (omega linear) (inl (omega linear, omega linear)), v.1)
+
+pub neg_pos : (x y a j k m : ℕ) → a ≡ suc j → a ≤ H → x + a ≡ W → y < H → 0 < y → j / y ≡ k → j ≡ k * y + m → m < y → Done x y
+unfolding computes Done sub differ bxor
+neg_pos x y a j k m ea ha hx hy p ek d lt =
+  let le : k ≤ j = omega (small j y p, ek) in
+  let hk : k < H = omega (le, ea, ha) in
+  let hxh : H ≤ x = omega (hx, ha) in
+  let hxw : x < W = omega (hx, ea) in
+  let top : x / H ≡ 1 = grind in
+  let n = (x + 1) % W in
+  let v = valued x y 0 M n ((W - k) % W) (W - suc k) (sign0 y hy)
+    (ap (λ t. ashr 64 (bor x t) 63) (add0 x hxw) ∙ or1 x x 1 1 hxw hxw top top refl)
+    (add1 x n refl)
+    (quot_nonpos n y j hy p (omega (ea, ha)) (grind) (grind) ∙ ap (λ u. (W - u) % W) ek)
+    (less_one k hk) (λ a' b. absurd (omega (a', hy))) in
+  (good x y (W - suc k) (neg_of_nat (suc k)) (neg_of_nat a) (of_nat y) (of_nat (y - suc m)) v.0 (omega)
+    (int_high x a (omega (ea)) ha hx) (int_low y hy) (int_high (W - suc k) (suc k) (omega) (omega (hk)) (omega (hk)))
+    (omega linear) (inl (omega linear, omega linear)), v.1)
+
+pub pos_neg : (x y b j k m : ℕ) → x ≡ suc j → x < H → 0 < b → b ≤ H → y + b ≡ W → j / b ≡ k → j ≡ k * b + m → m < b → Done x y
+unfolding computes Done sub differ bxor
+pos_neg x y b j k m ex hx p hb hy ek d lt =
+  let le : k ≤ j = omega (small j b p, ek) in
+  let hk : k < H = omega (le, ex, hx) in
+  let hyh : H ≤ y = omega (hy, hb) in
+  let hyw : y < W = omega (hy, p) in
+  let ej : add 64 x M ≡ j = addm x j (grind) in
+  let hj : j < H = omega (ex, hx) in
+  let v = valued x y M 0 j ((W - k) % W) (W - suc k) (sign1 y hyh hyw)
+    (ap (λ t. ashr 64 (bor x t) 63) ej ∙ or0 x j hx hj)
+    ej
+    (quot_by j y j b false true (sign_low j hj) (sign_high y hyh) (mag_low j hj) (mag_high y hyh ∙ (grind)) ∙ ap (word 64 true) ek ∙ flipped k (omega (hk)))
+    (less_one k hk) (λ a' c. absurd (omega (c, hj))) in
+  (good x y (W - suc k) (neg_of_nat (suc k)) (of_nat x) (neg_of_nat b) (neg_of_nat (b - suc m)) v.0 (omega)
+    (int_low x hx) (int_high y b p hb hy) (int_high (W - suc k) (suc k) (omega) (omega (hk)) (omega (hk)))
+    (omega linear) (inr (omega linear, omega linear)), v.1)
+
+pub zero_neg : (y b : ℕ) → 0 < b → b ≤ H → y + b ≡ W → Done 0 y
+unfolding computes Done sub differ bxor
+zero_neg y b p hb hy =
+  let hyh : H ≤ y = omega (hy, hb) in
+  let hyw : y < W = omega (hy, p) in
+  let am : add 64 0 M ≡ M = addm 0 M refl in
+  let k0 : 0 / b ≡ 0 = grind in
+  let v = valued 0 y M M 0 0 0 (sign1 y hyh hyw)
+    (ap (λ t. ashr 64 (bor 0 t) 63) am ∙ or1 0 M 0 1 omega omega refl refl refl)
+    (add0 0 omega)
+    (quot_by 0 y 0 b false true (sign_low 0 omega) (sign_high y hyh) (mag_low 0 omega) (mag_high y hyh ∙ (grind)) ∙ ap (word 64 true) k0 ∙ flipped 0 omega)
+    (add0 0 omega) (λ a' c. absurd (omega (c))) in
+  (good 0 y 0 (of_nat 0) (of_nat 0) (neg_of_nat b) (of_nat 0) v.0 (omega)
+    (int_low 0 omega) (int_high y b p hb hy) (int_low 0 omega)
+    (omega linear) (inr (omega linear, omega linear)), v.1)
+
+pub kfits : (a b k m : ℕ) → a ≤ H → 0 < b → (a ≡ H → b ≡ 1 → ⊥) → a ≡ k * b + m → m < b → k < H
+kfits a b k m ha p nv d lt = go (ℕ_discrete b 1) b refl
+  where
+    go : Dec (b ≡ 1) → (c : ℕ) → b ≡ c → k < H
+    go (yes e) c f =
+      let d' : a ≡ k * 1 + m = d ∙ ap (λ t. k * t + m) e in
+      let z : a ≡ k = omega (d', lt, e) in
+      omega (ha, z, nv_ (side a))
+      where
+        nv_ : (a < H) ⊎ (H ≤ a) → a < H
+        nv_ (inl h) = h
+        nv_ (inr h) = absurd (nv (omega (h, ha)) e)
+    go (no n) zero f = absurd (omega (f, p))
+    go (no n) (suc zero) f = absurd (n f)
+    go (no n) (suc (suc c)) f =
+      let d' : a ≡ k * suc (suc c) + m = d ∙ ap (λ t. k * t + m) f in
+      omega (d', ha)
+pub or_top : (x : ℕ) → H ≤ x → x < W → ashr 64 (bor x (add 64 x M)) 63 ≡ M
+or_top x h k =
+  let e : add 64 x M ≡ x - 1 = addm x (x - 1) (grind) in
+  let top : x / H ≡ 1 = grind in
+  ap (λ t. ashr 64 (bor x t) 63) e ∙ go (side (x - 1))
+  where
+    go : (x - 1 < H) ⊎ (H ≤ x - 1) → ashr 64 (bor x (x - 1)) 63 ≡ M
+    go (inl a) = or1 x (x - 1) 1 0 k (omega (k)) (grind (h, k)) (grind (a)) refl
+    go (inr a) = or1 x (x - 1) 1 1 k (omega (k)) (grind (h, k)) (grind (a, k)) refl
+
+pub neg_neg : (x y a b k m : ℕ) → 0 < a → a ≤ H → x + a ≡ W → 0 < b → b ≤ H → y + b ≡ W → (a ≡ H → b ≡ 1 → ⊥)
+    → a / b ≡ k → a ≡ k * b + m → m < b → Done x y
+unfolding computes Done sub differ bxor
+neg_neg x y a b k m pa ha hx p hb hy nv ek d lt =
+  let le : k ≤ a = omega (small a b p, ek) in
+  let hk : k < H = kfits a b k m ha p nv d lt in
+  let hxh : H ≤ x = omega (hx, ha) in
+  let hxw : x < W = omega (hx, pa) in
+  let hyh : H ≤ y = omega (hy, hb) in
+  let hyw : y < W = omega (hy, p) in
+  let top : x / H ≡ 1 = grind in
+  let v = valued x y M M x k k (sign1 y hyh hyw) (or_top x hxh hxw)
+    (add0 x hxw)
+    (quot_by x y a b true true (sign_high x hxh) (sign_high y hyh) (mag_high x hxh ∙ (grind)) (mag_high y hyh ∙ (grind)) ∙ ap (word 64 false) ek ∙ same k (omega (hk)))
+    (add0 k (omega (hk))) (λ a' c. absurd (nv (omega (c, hx)) (omega (a', hy)))) in
+  (good x y k (of_nat k) (neg_of_nat a) (neg_of_nat b) (neg_of_nat m) v.0 (omega (hk))
+    (int_high x a pa ha hx) (int_high y b p hb hy) (int_low k hk)
+    (omega linear) (inr (omega linear, omega linear)), v.1)
+
+pub divides_all : (x y : ℕ) → x < W → y < W → 0 < y → (x ≡ H → y ≡ M → ⊥) → Done x y
+divides_all x y hx hy p v = go (side x) (side y)
+  where
+    low : x < H → y < H → Done x y
+    low a b =
+      let q = parted x y x y refl refl p in
+      pos_pos x y (x / y) (x % y) a b p refl q.0 q.1
+    go : (x < H) ⊎ (H ≤ x) → (y < H) ⊎ (H ≤ y) → Done x y
+    go (inl a) (inl b) = low a b
+    go (inr a) (inl b) =
+      let j = W - x - 1 in
+      let q = parted j y j y refl refl p in
+      neg_pos x y (W - x) j (j / y) (j % y) (omega (hx)) (omega (a)) (omega (hx)) b p refl q.0 q.1
+    go (inr a) (inr b) =
+      let m = W - x in
+      let n = W - y in
+      let pn : 0 < n = omega (hy) in
+      let q = parted m n m n refl refl pn in
+      neg_neg x y m n (m / n) (m % n) (omega (hx)) (omega (a)) (omega (hx)) pn (omega (b)) (omega (hy)) (λ e f. v (omega (e, hx)) (omega (f, hy))) refl q.0 q.1
+    go (inl a) (inr b) = at_ (x) refl
+      where
+        at_ : (z : ℕ) → x ≡ z → Done x y
+        at_ zero e =
+          let n = W - y in
+          subst (λ t. Done t y) (sym e) (zero_neg y n (omega (hy)) (omega (b)) (omega (hy)))
+        at_ (suc j) e =
+          let n = W - y in
+          let pn : 0 < n = omega (hy) in
+          let q = parted j n j n refl refl pn in
+          pos_neg x y n j (j / n) (j % n) e a pn (omega (b)) (omega (hy)) refl q.0 q.1
+
+-- ---- both parts
+
+pub fld_right : Fld_right
+unfolding Done
+fld_right x y hx hy = (thrown, returned)
+  where
+    thrown : (y ≡ 0) ⊎ ((x ≡ 2 ^ 63) × (y ≡ W - 1)) → Throws [ fld_fn, i64 x, i64 y ] 17
+    thrown (inl e) = throw_of [ fld_fn, i64 x, i64 y ] 17 empty (via 55 (raised (obj 17 empty)) (zero_throws x y (grind (e))) here)
+    thrown (inr e) =
+      let a : eqb y 0 ≡ false = grind (e.1) in
+      let b : leaving x y ≡ true = grind (e.0, e.1) in
+      throw_of [ fld_fn, i64 x, i64 y ] 17 empty (via 55 (raised (obj 17 empty)) (over_throws x y a b) here)
+    returned : 0 < y → ((x ≡ 2 ^ 63) × (y ≡ W - 1) → ⊥) → (q : ℕ) × (q < W) × (Returns [ fld_fn, i64 x, i64 y ] (i64 q))
+        × (r : ℤ) × (as_int x ≡ as_int q Z.* as_int y Z.+ r) × Within r (as_int y)
+    returned p v =
+      let d = divides_all x y hx hy p (λ e f. v (omega (e), omega (f))) in
+      let a : eqb y 0 ≡ false = grind (p) in
+      let b : leaving x y ≡ false = not_leaving (side_eq x) in
+      let g = d.0 in
+      (result x y, g.0, value_of [ fld_fn, i64 x, i64 y ] (i64 (result x y)) (via 578 (done (int 0 (result x y))) (runs x y a b d.1) here), g.1, g.2, g.3)
+      where
+        not_leaving : ((x ≡ 2 ^ 63) ⊎ (x ≡ 2 ^ 63 → ⊥)) → leaving x y ≡ false
+        not_leaving (inr n) = grind (n)
+        not_leaving (inl h) =
+          let n : (y ≡ 18446744073709551615 → ⊥) = λ f. v (h, omega (f)) in
+          grind (n)
+        side_eq : (a : ℕ) → (a ≡ 2 ^ 63) ⊎ (a ≡ 2 ^ 63 → ⊥)
+        side_eq a = elim (ℕ_discrete a (2 ^ 63)) [ yes e ↦ inl e | no n ↦ inr n ]

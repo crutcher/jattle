@@ -3,13 +3,13 @@
 #   ./look.sh 'x y' '[ mod_fn, int 0 x, int 0 y ]'
 #   ./look.sh 'x y' '[ mod_fn, int 0 x, int 0 y ]' '4 2 (int 0 z)' '10 7 (bool true)'   go on: after 4 steps %2 is replaced by int 0 z, and so on. Steps are counted from the last answer
 #   ./look.sh 'x y r' '[ mod_fn, int 0 x, int 0 y ]' '3 = (int 0 r)'        the statement that waits after 3 steps gives int 0 r
-#   OPEN='same_word mul' opens these words on the way.  FROM='head x y' starts at a state that `src/$USE.antt` exports instead.
+#   OPEN='sle mul' opens these words on the way, besides same_word and band: a run that waits at a test between numbers wants that.  FROM='head x y' starts at a state that `src/$USE.antt` exports instead.
 #   STATE=1 prints the whole state there; KEEP='5 6' and KEEPV='43' print only these slots and values of the top frame.  MAX=2000 steps at most.
 here=$(cd "$(dirname "$0")" && pwd); vars=$1; call=$2; shift 2
-s="${FROM:-calling $call []}"; for a in "$@"; do set -- $a; k=$1; n=$2; shift 2; if [ "$n" = = ]; then s="gives_ ($*) (fast $k ($s))"; else s="set $n ($*) (fast $k ($s))"; fi; done
-ty=$(for v in $vars z_; do printf 'ℕ → '; done); w=$(for o in $OPEN; do printf '%s, ' "$o"; done)
+s="${FROM:-calling $call []}"; all=0; for a in "$@"; do set -- $a; k=$1; n=$2; all=$((all+k)); [ "$n" = = ] && all=$((all+1)); shift 2; if [ "$n" = = ]; then s="gives_ ($*) (fast $k ($s))"; else s="set $n ($*) (fast $k ($s))"; fi; done
+ty=$(for v in $vars z_; do printf 'ℕ → '; done); 
 # a project of its own, in which the words that aren't opened are names without a meaning, so that they stay as they are
-[ -f "$here/antt-project.json" ] || "$here/run.sh" --version > /dev/null 2>&1; d=$here/.cache/look; mkdir -p "$d/src" "$d/.cache"; cd "$d"; cp "$here/run.sh" .; for f in Kernel Image Run Fast Look ${USE:-}; do cmp -s "$here/src/$f.antt" "src/$f.antt" || cp "$here/src/$f.antt" src/; done
+[ -f "$here/antt-project.json" ] || "$here/run.sh" --version > /dev/null 2>&1; d=$here/.cache/look; mkdir -p "$d/src" "$d/.cache"; cd "$d"; OPEN="same_word band $OPEN"; cp "$here/run.sh" .; for f in Kernel Image Run Fast Look ${USE:-}; do cmp -s "$here/src/$f.antt" "src/$f.antt" || cp "$here/src/$f.antt" src/; done
 printf 'pub mod Words\npub mod Kernel\npub mod Image\npub mod Run\npub mod Fast\npub mod Look\npub mod Looking\n%s' "${USE:+pub mod $USE
 }" > src/Lib.antt
 python3 - "$here/src/Words.antt" "$OPEN" "$here/antt-project.json" <<'P'
@@ -58,6 +58,7 @@ for _ in range(400):
 s = s.replace("18446744073709551616", "2^64").replace("9223372036854775808", "2^63")
 s = re.sub(r"\(cond ((?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*)\) ", r"cond \1 ", s)
 print(s, end="")'; }
+w=$(for o in $OPEN; do printf '%s, ' "$o"; done)
 write() { cat > src/Looking.antt <<X
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌
 from std.Bool use Bool, cond, false, true
@@ -81,13 +82,20 @@ ${OPEN:+unfolding $OPEN}
 the_place $vars z_ = place (fast $1 ($s))
 X
 }
-write 0
-out=$(timeout 100 ./run.sh nf src/Looking.antt the_tags 2>&1 | grep -v 'note:'); head=$(echo "$out" | tr '\n' ' ' | sed 's/^λ[^.]*\. *//')
-ones=$(echo "$head" | grep -oE '^(1 ∷ |◌∷◌ 1 \(|◌∷◌ \{[^}]*\} 1 \()*' | grep -oE '1( ∷| \()' | wc -l); next=$(echo "$head" | sed -E 's/^(1 ∷ |◌∷◌ 1 \()*(◌∷◌ )?//' | cut -c1-2)
+most=${MAX:-3000}; from=0; ones=0      # 200 steps at a time: a longer list would be cut when it is printed
+while :; do
+  [ $((from+200)) -gt "$most" ] && span=$((most-from)) || span=200
+  write 0; sed -i "s/= tags [0-9]* (/= tags $span (fast $from (/; /= tags /s/\$/)/" src/Looking.antt
+  out=$(timeout 100 ./run.sh nf src/Looking.antt the_tags 2>&1 | grep -v 'note:'); head=$(echo "$out" | tr '\n' ' ' | sed 's/^λ[^.]*\. *//')
+  got=$(echo "$head" | grep -oE '^(1 ∷ |◌∷◌ 1 \(|◌∷◌ \{[^}]*\} 1 \()*' | grep -oE '1( ∷| \()' | wc -l); next=$(echo "$head" | sed -E 's/^(1 ∷ |◌∷◌ 1 \()*(◌∷◌ )?//' | cut -c1-2)
+  ones=$((ones+got)); from=$((from+span)); { [ "$got" = "$span" ] && [ "$from" -lt "$most" ]; } || break
+done
+[ "$ones" = 0 ] && next=none
 case "$next" in
   2*) echo "done after $ones steps"; at=$ones; STATE=1;; 3*) echo "raised after $ones steps"; at=$ones; STATE=1;; 4*) echo "STUCK after $ones steps: the step before was"; at=$((ones-1));;
   "[]") echo "still running after $ones steps (MAX)"; at=$((ones-1));;
   *) [ "$ones" = 0 ] && { echo "nothing runs from there: a step of the path is wrong, or an earlier one already waits. $(echo "$out" | grep '^antt' | head -c 300)"; exit 1; }; echo "waits: the step after $((ones-1)) steps has no outcome yet"; at=$((ones-1));; esac
+[ $all = 0 ] || echo "(counted from the last answer; $((all+at)) from the start of the call)"
 write "$at"
 timeout 100 ./run.sh nf src/Looking.antt the_place 2>&1 | grep -v 'note:' | short | head -c 2500; echo
 [ -n "$STATE" ] && timeout 100 ./run.sh nf src/Looking.antt the_state 2>&1 | grep -v 'note:' | short | head -c 6000; echo

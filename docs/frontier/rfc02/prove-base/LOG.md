@@ -29,7 +29,7 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 
 ## Where it stands
 
-11:50 UTC. **The first five are proved** and rechecked here from nothing. `fld` (Sonnet), `binomial` and `lcm` (Opus) are at work with the second kit; `isqrt` (Sonnet) and `power_by_squaring` (Opus) come next.
+11:58 UTC. **Seven of ten are proved** and rechecked here from nothing. `binomial` and `power_by_squaring` (Opus) and `isqrt` (Sonnet) are at work with the second kit. The lead is building a heap for `reverse!` in a scratch copy (`w/mem`).
 
 | Function | By | Lines | of them machine | Minutes | Checker runs | Kit |
 |---|---|---|---|---|---|---|
@@ -38,6 +38,8 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 | `mod` | Opus | 224 | 42 | 3 | 15 | first |
 | `ndigits` | Opus | 242 | 70 | 6 | 22 | first |
 | `gcd` | Opus | 593 | 154, and 183 to join | 8 | 15 to 27 | first |
+| `fld` | Sonnet | 314 | 26 | 4 | 7, and 13 looks | second |
+| `lcm` | Opus | 301, 21 of them for the name | 44, and 102 to join | 5 | 9, and 17 looks | second |
 
 What repeated in the five reports, most named first: where to stop the machine and how many steps (all five); a tracer (four wrote or wanted one); lemmas about signs and words; `ifelse` on two words, which stops a run (`gcd`, `mod`). The second kit answers each: `look.sh`, `trace.jl`, exported lemmas, `Fast.antt`. `_gcd`'s loop, done again with it, takes 75 lines (`ExampleLoop.antt`).
 
