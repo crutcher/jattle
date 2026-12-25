@@ -7,7 +7,8 @@ What `nat` claims, and how each claim stands (#369; the format is `tools/typescr
 | `nat.add` | `add` is `+` on the naturals | proved: `add` | |
 | `nat.sub` | `sub` is `-`, or none below zero | proved: `sub` | |
 | `nat.mul` | `mul` is `*` | proved: `mul` | |
-| `nat.divrem` | `divrem` gives the quotient and remainder | proved: `divrem` | |
+| `nat.divrem` | `divrem` gives the quotient and remainder, by word-wise long division (#122): each digit is estimated from the top limbs and lowered while too large | proved: `divrem` | `nat.estimate_above` |
+| `nat.estimate_above` | Knuth's Theorem A: the top part of the dividend divided by the divisor's top limb is never below the digit, so lowering the estimate finds it | proved: `estimate-above` | |
 | `nat.to_text` | `to_text` is the digits in a base, and `from_text` reads them back | proved: `to_text` | |
 | `nat.to_f64` | `to_f64` and `ratio_to_f64_bits` round to the nearest binary64, ties to even | proved: `ratio_to_f64_bits` | |
 | `nat.laws` | the laws hold (subtraction undoes addition, division rebuilds the number, …) | checked: `laws` | |
