@@ -157,7 +157,31 @@ describe("each mode on Julia's recorded output", () => {
   });
 });
 
+/** The rows of tests/conformance/compare_cases.txt, which run_check's `the_float_relation` runs too (#1771). */
+function compareCases(): { line: number; verdict: string; expected: string; ours: string }[] {
+  const text = readFileSync(join(ROOT, "tests", "conformance", "compare_cases.txt"), "utf8");
+  const cases = [];
+  for (const [i, line] of text.split("\n").entries()) {
+    if (line === "" || line.startsWith("#")) continue;
+    const fields = line.split(" | ");
+    if (fields.length !== 3) throw new Error(`compare_cases.txt:${i + 1}: not VERDICT | JULIA'S | VERNE'S`);
+    const [verdict, expected, ours] = fields.map((f) => f.replace(/^ +| +$/g, "").replaceAll("\\n", "\n")) as [string, string, string];
+    cases.push({ line: i + 1, verdict, expected, ours });
+  }
+  return cases;
+}
+
 describe("the float relation (`float`, #1634)", () => {
+  // The verdicts both implementations are held to. The tests after it hold compare.ts's reasons.
+  const cases = compareCases();
+  test("the shared case file reads, and has every verdict", () => {
+    expect(cases.length).toBeGreaterThan(20);
+    expect([...new Set(cases.map((c) => c.verdict))].sort()).toEqual(["agree", "agree-f32", "differ"]);
+  });
+  test.each(cases)("compare_cases.txt:$line: $verdict", ({ verdict, expected, ours }) => {
+    // `agree-f32`: agreement here, where Float32s are compared in their own floats; run_check differs.
+    expect(floatsAgree(expected, ours) === null).toBe(verdict !== "differ");
+  });
   test("a near miss agrees: 0.1 + 0.2 printed, against 0.3, one float apart", () => {
     expect(floatsAgree("x = 0.30000000000000004\n", "x = 0.3\n")).toBeNull();
     // Four floats apart, the tolerance, and five, past it: 1.0's neighbours above are 1 + k·2^-52.

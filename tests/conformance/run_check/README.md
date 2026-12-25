@@ -88,9 +88,11 @@ bazel test //tests/conformance/run_check:run_test --test_output=errors
 - **Tested:** a changed expectation (`globals.out`'s `202` as `203`) made it fail, naming the program
   and both outputs. With `floats.out`'s `0.30000000000000004` written `0.3` it passed (one float
   apart), and written `0.31` it failed, saying `180143985094819 floats apart (at most 4): 0.31 against
-  0.30000000000000004`. `the_float_relation` and `modes_and_profile_differences` hold the relation's
-  cases (a near miss, a real difference, NaN against NaN and against a number, signs, Float32), the
-  header and folder reading and the profile entries; with the tolerance set to 0 the near misses
+  0.30000000000000004`. `the_float_relation` runs every row of
+  [`compare_cases.txt`](../compare_cases.txt) (a near miss, a real difference, NaN against NaN and
+  against a number, signs, Float32), the file `compare.test.ts` runs too, so a case added there is
+  tested on both sides (#1771); a wrong verdict in it (`3` against `4` as `agree`) failed the test.
+  `modes_and_profile_differences` holds the header and folder reading and the profile entries; with the tolerance set to 0 the near misses
   failed. A byte appended to the machine's text on some programs made both checks fail,
   each printing `the evaluators differ` with both texts (#1566).
 - **The expectations:** presubmit regenerates them from the reference Julia, so they can't drift from
