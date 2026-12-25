@@ -268,6 +268,11 @@ belongs to.
   The presubmit's guard reports it ("there are changes that aren't committed"), and the presubmit
   then passed on the working tree, not on the commit. Run `git add -A` between the reset and the
   commit, and check `git status --short` is empty before pushing (#437).
+- **Squash onto the branch's own base, never `origin/main` by name.** `git reset --soft origin/main`
+  after any fetch (`schedule.py`, `gh stack` and the hooks fetch) moves the branch onto the newer main
+  with the old tree, so the commit reverts everything that landed since: #1611's first push undid 7,772
+  lines of others' work. Reset to `$(git merge-base HEAD origin/main)`, or to the layer below, and check
+  `git show --stat HEAD` names only your files (#1484).
 - **A stack's layer gets its own fixes.** A bug found while building a higher layer, in something a
   lower layer did, is fixed in that lower layer (amend it, `gh stack rebase`); then smoke-check every
   layer below the top. Fixed above, the lower layer failed its own smoke check (#784, spill 050).
