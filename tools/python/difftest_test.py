@@ -64,9 +64,9 @@ class LineTest(unittest.TestCase):
 
 # Driver operations that difftest.py doesn't run. `lower`'s `premises` checks Verne's own state, with no
 # Julia oracle: the load checks of the store premises on what a program leaves (#1313). Its `ir`, with
-# lower.jl's, is tools/typescript/src/ir_parity.ts's, which measures how far the two differ and never requires them equal (#368). `unicode`'s
-# `runs` is tools/shell/unicode_check.sh's, which compares every code point (#1452).
-NOT_DIFFTESTED = {"lower": {"premises", "ir"}, "unicode": {"runs"}}
+# lower.jl's, is tools/typescript/src/ir_parity.ts's, which measures how far the two differ and never requires them equal (#368).
+# (`unicode`'s `runs` is in tools/typescript/src/difftest_gens.test.ts's, with unicode's generators.)
+NOT_DIFFTESTED = {"lower": {"premises", "ir"}}
 
 
 class TablesTest(unittest.TestCase):

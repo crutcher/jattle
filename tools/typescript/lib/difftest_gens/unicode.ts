@@ -26,8 +26,8 @@ export const GENERATORS: Record<string, Generator> = {
 };
 
 export const CRATE: Crate = {
-  driver: "//tests/drivers/unicode:unicode_driver_unproved",
-  binary: "bazel-bin/tests/drivers/unicode/unicode_driver_unproved",
+  driver: "//tests/drivers/unicode:unicode_driver",
+  binary: "bazel-bin/tests/drivers/unicode/unicode_driver",
   ops: Object.fromEntries(
     ["isprint", "category", "isspace", "isletter", "isnumeric", "ispunct", "isassigned", "textwidth"].map((name) => [name, ["codepoint"]]),
   ),
