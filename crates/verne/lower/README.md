@@ -638,7 +638,8 @@ programs of them for `difftest lower run`.
   keeps it). `proofs/Operands.antt` proves it of every statement, over every tree (#2035: `lower-args`,
   `body-args`, by induction on the fuel in `cmp-args`). `proofs/Slots.antt` proves every slot is in range
   (`lower-slots`, `body-slots`; by induction in `cmp-slots`), given the resolved tree's slots below its
-  bindings' (`slots_in`), which `resolve` gives but no proof states yet. `lowering_m5_gives_well_formed_code` checks whole codes, bodies included, on 1,000
+  bindings' (`slots_in`), which `resolve` gives but no proof states yet. `proofs/Ends.antt` proves the code ends with a
+  terminator (`lower-ends`, `body-ends`): the `return` `lower_build` ends it with. `lowering_m5_gives_well_formed_code` checks whole codes, bodies included, on 1,000
   generated definitions (`lower_testing`'s `definition`), and `tools/typescript/src/ir_parity.ts` counts the
   codes `well_formed` refuses (0; 519 before).
 - **Destructuring** (#378): desugaring (`pat`, `tup`, `pnames`, `decl_all`, and `eq_of`'s and
