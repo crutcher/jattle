@@ -7,13 +7,15 @@ Bugs, gaps and traps that we confirmed. Each goes to an issue as soon as it's co
 | Id | Status | Finding | Issue | Note |
 |---|---|---|---|---|
 | F1 | filed | `0.0 * min(0.0 - x, 1.0)` gives `-0.0` at `x = 0.0`. **New in 1.14** | crutcher/verne#2206 | LLVM adds `nsz` |
-| F2 | filed | Splatting a `const` array that was just filled gives its contents at compile time | crutcher/verne#2207 | in every version from 1.10 |
+| F2 | filed | A function that splats its argument, called with a `const` array, keeps the values from compile time: `largest(v) = max(v...)` returns a stale maximum | crutcher/verne#2207 | `Tuple(XS)` in every version from 1.10; one's own functions since 1.13 |
 | F3 | filed | `Core.compilerbarrier` with an unknown setting crashes compiled code | crutcher/verne#2208 | since 1.11 |
 | F4 | filed | `isdefinedglobal(m, name, false)` says `true` for an imported name when compiled | crutcher/verne#2209 | since 1.12 |
 | F5 | filed | A method that calls `invoke` on a builtin hangs the compiler | crutcher/verne#2210 | since 1.12 |
 | F6 | filed | `nextpow(2, x)` is negative above 2^62 | crutcher/verne#2211 | known upstream since 2022 |
 | F7 | filed | Whether a `muladd` rounds once depends on loops, on a plain product beside it, and on `-O1` or `-O2` | a comment on crutcher/verne#1541 | allowed by Julia's manual |
 | F8 | suspected | rc1 crashes when a closure made from changed code is called with its type known | – | seen once by `rfc02/lanes`; may be a misuse of internals |
+
+| F9 | filed | `Core._svec_len(1)` crashes compiled code, as `compilerbarrier` does | the same cause as crutcher/verne#2208 | internal; found by calling 138 primitives both ways |
 
 ## In Verne
 

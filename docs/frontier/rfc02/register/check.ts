@@ -14,6 +14,7 @@ const KINDS: Record<string, { what: string; statuses: string[] }> = {
   Q: { what: "question", statuses: ["open", "answered", "parked"] },
   D: { what: "decision", statuses: ["open", "decided", "moot"] },
   A: { what: "assumption", statuses: ["holds", "shaken", "fell"] },
+  L: { what: "lesson from Julia", statuses: ["holds"] },
   M: { what: "difference from main", statuses: ["open", "agreed", "landed", "undone"] },
 };
 const OVER = new Set(["fixed", "dropped", "cleared", "answered", "moot", "fell", "refuted", "landed", "undone"]);
