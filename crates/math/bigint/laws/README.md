@@ -23,6 +23,10 @@ few limbs, now and then many, each limb an edge value about half the time.
   identities).
 - **Conversions:** `u64`, `i64`, `u128` and `i128` round trip; text round trips in bases 2 to 62,
   with a leading `+` read the same.
+- **Counts** (#2001): `sign(a) * |a| == a`; exactly one of `iseven` and `isodd`, as `a rem 2` says;
+  `ispow2(2^k)` and not `ispow2(3 * 2^k)`, and an `ispow2` integer has one bit set; `count_ones` and
+  `count_zeros` count the integer or its complement, whichever isn't negative; `trailing_ones` is the
+  complement's `trailing_zeros`.
 - **Floats:** `to_f64` is exact below 2^53, flips only the sign bit on negation and keeps order;
   `floor_f64 <= trunc_f64 <= ceil_f64`, a step apart at most, `round_f64` is one of them, and
   `from_f64` has a value just when the float is whole.
