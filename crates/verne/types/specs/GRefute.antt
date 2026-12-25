@@ -1,0 +1,93 @@
+-- Refuting `a <: b` for an open `a` and a closed `b`, by one instance of `a` (#1233 layer 1).
+--
+-- Specificity with variables asks `<:` questions whose answer is no (`(Tuple{T} where T) <: Tuple{Int64}`
+-- for a method on `Int64` against a `where` method), and `search_open` never says no. One instance of
+-- `a` settles them: each binder of `a`'s run takes a value between its bounds (here its upper bound,
+-- closed under the values before it, by `upper_env`), and the body closes to a Stage A type `c`. The
+-- instance's values are `a`'s, so if `c` isn't below the closed `b` (`is_sub`, which is complete), `a`
+-- isn't either (`lemmas/GRefute.antt`'s `refute-ok`).
+--
+-- The checks on the values are `check_find`'s: each value a handle of the store, above the closed lower
+-- bound and below the closed upper one, a leaf if the binder is diagonal (`diag_ok`), and each closing
+-- read where its meaning is proved (`reads_ok`). A diagonal binder above a leaf lower bound can't take
+-- `Any`, so there the refutation fails and the caller gives up.
+--
+-- `sub_open` is the `<:` that specificity asks: `search_open`, and where that gives up, `refute`.
+from Prim.Native.Nat use ℕ, suc, zero
+from RattleGenerated.Prelude use ⊤
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind
+from Rattle.types.types use Node, Decl, gstore-GNode, All, Intern, gsets-Verdict, Yes, No, GaveUp
+from Rattle.types.specs.GNodes use closed_id
+from Rattle.types.specs.GSets use close_at, found_at, lb_ok, ub_ok, diag_ok, intern_pass, reads_ok
+from Rattle.types.specs.Atoms use is_sub
+use Rattle.types.specs.GSearch as sse
+
+-- ---- One instance of `a`'s run of binders
+
+-- Each binder's value: its upper bound closed under the values before it, interned. The values come
+-- outermost first, as `check_find` reads them; past the run, none.
+abbrev pub upper_env_node : (List ℕ → ℕ → St (List Node) ⊤ (List ℕ)) → ℕ → List Decl → List gstore-GNode → List ℕ
+    → gstore-GNode → St (List Node) ⊤ (List ℕ)
+upper_env_node R f ds g σ (All x l u b) = bind (close_at Intern f ds g σ u) (λ t. bind (R (t ∷ σ) b) (λ env. ret (t ∷ env)))
+upper_env_node R f ds g σ n = ret []
+
+abbrev pub upper_env : ℕ → List Decl → List gstore-GNode → List ℕ → ℕ → St (List Node) ⊤ (List ℕ)
+upper_env zero ds g σ h s = (done [], s)
+upper_env (suc f) ds g σ h s = elim (get_elem? g h) [
+  | some n ↦ upper_env_node (λ σ2 h2. upper_env f ds g σ2 h2) f ds g σ n s
+  | none ↦ (done [], s)
+]
+
+-- ---- The refutation
+
+-- `h`'s run of binders under `σ`, with `env` as their values, outermost first: each value checked as
+-- `check_node` checks it; then the body closed under all of them, by `Find`, not below `cb`.
+abbrev pub refute_node : (List ℕ → List ℕ → ℕ → Bool) → ℕ → List Node → List Decl → List gstore-GNode → List ℕ → List ℕ
+    → ℕ → ℕ → gstore-GNode → Bool
+refute_node R f st ds g σ (t ∷ env) cb h (All x l u b) =
+  ltb t (length st) && lb_ok f st ds g σ l t && ub_ok f st ds g σ u t && diag_ok st ds g b l t && R (t ∷ σ) env b
+refute_node R f st ds g σ [] cb h n =
+  elim (found_at (suc f) ds g σ h st) [ | some c ↦ not (is_sub st ds c cb) | none ↦ false ]
+refute_node R f st ds g σ env cb h n = false
+
+abbrev pub refute_find : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → List ℕ → ℕ → ℕ → Bool
+refute_find zero st ds g σ env cb h = false
+refute_find (suc f) st ds g σ env cb h = elim (get_elem? g h) [
+  | some n ↦ refute_node (λ σ2 env2 h2. refute_find f st ds g σ2 env2 cb h2) f st ds g σ env cb h n
+  | none ↦ false
+]
+
+-- `a <: b` refuted, for a closed `cb`, given the instance's values (`upper_env`'s answer): what the
+-- refutation looks up interned (`intern_pass`, as `check` does), then the refutation in the store that
+-- made. `No` where it holds, else `GaveUp`.
+abbrev pub refute_step : List Decl → List gstore-GNode → ℕ → ℕ → Step ⊤ (List ℕ) × List Node → gsets-Verdict × List Node
+refute_step ds g a cb (done env, s) =
+  let st2 = (intern_pass (length g) ds g [] env a s).1 in
+  (cond (reads_ok (length g) g env a && refute_find (length g) st2 ds g [] env cb a) No GaveUp, st2)
+refute_step ds g a cb (stop e, s) = (GaveUp, s)
+
+abbrev pub refute_with : List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
+refute_with st ds g a cb = refute_step ds g a cb (upper_env (length g) ds g [] a st)
+
+-- `a <: b` refuted where `b` is closed; else `GaveUp`.
+abbrev pub refute_at : List Node → List Decl → List gstore-GNode → ℕ → Option ℕ → gsets-Verdict × List Node
+refute_at st ds g a (some cb) = refute_with st ds g a cb
+refute_at st ds g a none = (GaveUp, st)
+
+abbrev pub refute : List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
+refute st ds g a b = refute_at st ds g a (closed_id g b)
+
+-- ---- `<:` for specificity
+
+-- `search_open`'s verdict, and where it gives up, `refute`'s, in the store the search left.
+abbrev pub after_search : List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node → gsets-Verdict × List Node
+after_search ds g a b (GaveUp, st) = refute st ds g a b
+after_search ds g a b r = r
+
+abbrev pub sub_open : List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
+sub_open st ds g a b = after_search ds g a b (sse.search_open 256 st ds g a b)

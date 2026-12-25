@@ -1,0 +1,77 @@
+//! `refute` and `sub_open` against Julia 1.14.0-rc1's `<:` (#1233 layer 1).
+
+use super::{refute, sub_open};
+use crate::builtins;
+use crate::builtins::{ABSTRACTARRAY_INT64_1, INT64, INTEGER, TYPENAME_ABSTRACTARRAY};
+use crate::gstore::{GArg, GNode};
+use crate::testing::{all_g, closed, gave_up, gput, put, said_no, yes_env};
+use crate::Node;
+use expect::{eq, expect_that_pure};
+use testkit::{Env, Failure, Log, Rng};
+
+#[test]
+#[partial]
+fn an_instance_refutes_an_open_left_side() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let t_int_s = put(&mut s, Node::Tuple(vec![int_s]))?;
+        let t_integer_s = put(&mut s, Node::Tuple(vec![integer_s]))?;
+        let t_int_int_s = put(&mut s, Node::Tuple(vec![int_s, int_s]))?;
+        let vec_int_s = put(&mut s, Node::Nominal(ABSTRACTARRAY_INT64_1))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = closed(&mut g, any_s)?;
+        let bottom = closed(&mut g, bottom_s)?;
+        let int = closed(&mut g, int_s)?;
+        let integer = closed(&mut g, integer_s)?;
+        let t_int = closed(&mut g, t_int_s)?;
+        let t_integer = closed(&mut g, t_integer_s)?;
+        let t_int_int = closed(&mut g, t_int_int_s)?;
+        let vec_int = closed(&mut g, vec_int_s)?;
+        let t = gput(&mut g, GNode::BVar(0))?;
+        let t1 = gput(&mut g, GNode::BVar(1))?;
+        let tup_t = gput(&mut g, GNode::GTuple(vec![t]))?;
+        // (Tuple{T} where T) <: Tuple{Int64} is false: the instance Tuple{Any} isn't below it.
+        let a1 = all_g(&mut g, b"T", bottom, any, tup_t)?;
+        expect_that_pure!(log, said_no(refute(&mut s, &ds, &g, a1, t_int)), eq(true));
+        // (Tuple{T} where T<:Integer) <: Tuple{Int64} is false; the search gives up, the instance says no.
+        let a2 = all_g(&mut g, b"T", bottom, integer, tup_t)?;
+        expect_that_pure!(log, said_no(sub_open(&mut s, &ds, &g, a2, t_int)), eq(true));
+        // (Tuple{T} where T<:Int64) <: Tuple{Int64} is true: the search says yes; the instance can't refute it.
+        let a3 = all_g(&mut g, b"T", bottom, int, tup_t)?;
+        expect_that_pure!(log, yes_env(sub_open(&mut s, &ds, &g, a3, t_int)), eq(Some(vec![])));
+        expect_that_pure!(log, gave_up(refute(&mut s, &ds, &g, a3, t_int)), eq(true));
+        // Tuple{Integer} <: Tuple{Int64} is false: a closed left side is its own instance.
+        expect_that_pure!(log, said_no(refute(&mut s, &ds, &g, t_integer, t_int)), eq(true));
+        // Two binders: (Tuple{T,S} where S<:Integer where T<:Int64) <: Tuple{Int64,Int64} is false.
+        let ts = gput(&mut g, GNode::GTuple(vec![t1, t]))?;
+        let inner = all_g(&mut g, b"S", bottom, integer, ts)?;
+        let a4 = all_g(&mut g, b"T", bottom, int, inner)?;
+        expect_that_pure!(log, said_no(sub_open(&mut s, &ds, &g, a4, t_int_int)), eq(true));
+        // A bound under the values before it: (Tuple{S} where S<:T where T<:Integer) <: Tuple{Int64} is false,
+        // S taking T's value, Integer.
+        let inner5 = all_g(&mut g, b"S", bottom, t, tup_t)?;
+        let a5 = all_g(&mut g, b"T", bottom, integer, inner5)?;
+        expect_that_pure!(log, said_no(sub_open(&mut s, &ds, &g, a5, t_int)), eq(true));
+        // Julia says false to these too, but the upper bounds don't show it, so the answer is GaveUp:
+        // (AbstractVector{T} where T<:Int64) <: AbstractVector{Int64}, whose instance at Int64 is below it,
+        let vec_t = gput(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t), GArg::GInt(1)]))?;
+        let a6 = all_g(&mut g, b"T", bottom, int, vec_t)?;
+        expect_that_pure!(log, gave_up(sub_open(&mut s, &ds, &g, a6, vec_int)), eq(true));
+        // and (Tuple{T,T} where T) <: Tuple{Int64,Int64}, whose diagonal T can't take Any.
+        let tt = gput(&mut g, GNode::GTuple(vec![t, t]))?;
+        let a7 = all_g(&mut g, b"T", bottom, any, tt)?;
+        expect_that_pure!(log, gave_up(sub_open(&mut s, &ds, &g, a7, t_int_int)), eq(true));
+        // An open right side isn't refuted: (Tuple{T} where T) <: (Tuple{S} where S<:Integer) gives up here.
+        expect_that_pure!(log, gave_up(refute(&mut s, &ds, &g, a1, a2)), eq(true));
+        Ok(())
+    }).finish()
+}
