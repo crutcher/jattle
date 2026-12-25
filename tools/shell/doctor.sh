@@ -11,7 +11,7 @@
 # and Python 3.12 or later. Optional, and some gate what may be claimed: the reference Julia
 # (tools/reference_julia), found as julia_probe.sh finds it, starting from `$JULIA` (the Python tools'
 # override) or `julia`; `systemd-run --user` with the memory controller (probe.sh's caps); `gh`
-# (claims and hand-offs); kache (speed only); the Bazel slot directory.
+# (claims and hand-offs); kache (speed only); the Bazel slot directory; the row files' merge driver.
 #
 # It exits 0 when every required tool is present, and 1 otherwise. It only reads: it installs,
 # creates and changes nothing (not even the slot directory, which tools/bazel makes on first use).
@@ -163,6 +163,13 @@ elif [[ -d "$slots" ]]; then
     add "bazel slots" optional ok "$(tilde "$slots"), no count set: 2 at once"
 else
     add "bazel slots" optional absent "$(tilde "$slots") isn't there yet: tools/bazel makes it on the first build and lets 2 run at once"
+fi
+
+# The row files' merge driver (#1742) is in the clone's git config, which a clone doesn't bring.
+if [[ "$(git -C "$root" config --get merge.rows.driver 2> /dev/null)" == *rowmerge.ts* ]]; then
+    add "row merge" optional ok "merge.rows.driver is set: ledgers, README tables and regression lists keep both sides' added rows"
+else
+    add "row merge" optional absent "merge.rows.driver isn't set (speed only: bun tools/typescript/src/rowmerge.ts --install), so two layers' added rows conflict as plain text"
 fi
 
 # --- Report -----------------------------------------------------------------------------------------
