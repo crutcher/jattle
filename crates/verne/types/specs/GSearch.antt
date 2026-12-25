@@ -22,7 +22,7 @@
 -- The classes (strategies/reach-for-the-class-hierarchy.md): the choice vector is a context read
 -- only (a Reader, passed down); a try's state is `CSt`, the trail and the scratch store, a facts `St`
 -- whose lists go by `each`; a new node is put into the store part alone (`zoom` through `store_lens`).
-from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌+◌
 from RattleGenerated.Prelude use ⊤
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length, replicate
@@ -33,7 +33,7 @@ from std.Path use refl, ◌≡◌
 from Rattle.types.types use Node, Decl, gstore-GNode, GUnion, GTuple, GVararg, gsets-Verdict, GaveUp, Ty, Tuple, Vararg, Union, Intern,
     All, gsets-Put, Find, Yes, No, Closed, BVar, App, GTypeOf, gstore-GArg, GTy, GInt
 from Rattle.types.specs.GStore use put_g
-from Rattle.types.specs.GSets use try_env, put_a, close_at, close_node, fail_a, step_opt, occurs, memOpen, diagonal, leaf_lb, tfree, tcov
+from Rattle.types.specs.GSets use try_env, put_a, close_at, close_node, fail_a, step_opt, occurs, memOpen, diagonal, leaf_lb, tfree, tcov, diag_ok
 from Rattle.types.specs.Atoms use is_sub
 from Rattle.types.specs.Order use all_by
 from Rattle.types.specs.Kinds use any_by
@@ -41,7 +41,7 @@ from Rattle.types.specs.Sets use Value, valid, has
 from Rattle.types.specs.Kinds use every_kind
 from Rattle.types.specs.Flags use isconcretetype, decl_abstract
 from Rattle.types.specs.Premises use sup_abstract_from
-from Rattle.types.types use Nominal, builtins-TYPEOFBOTTOM
+from Rattle.types.types use Nominal, Any, builtins-TYPEOFBOTTOM
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, each
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
 use Rattle.types.specs.GMatch as sm
@@ -304,9 +304,11 @@ verdict_open st ds g ρ a b GaveUp = ⊤
 -- (`lrun`, their facts innermost first); each right binder takes one of them, by a choice vector
 -- (`rrun`), whose bounds hold the left one's; and the right body holds the left body with each right
 -- binder read as its left one (`bcheck`, `mp`: right `BVar k` ↦ left `BVar i` where `mp[k]` is `suc i`; 0
--- maps it to none). An `App`'s parameters must be equal (`eqc`), as invariance needs. A closed part
--- against an open one gives up, and so does an inner `UnionAll`, except along the left body's spine
--- (#1625, below).
+-- maps it to none). An `App`'s parameters must be equal (`eqc`), as invariance needs. An inner
+-- `UnionAll` gives up, except along the left body's spine (#1625, below). A closed part against an open
+-- one (#1679, `sub_mixed`): a left binder is below a closed type its upper bound is below, anything is
+-- below `Any`, and a right binder may take a closed candidate, a closed part of the left body or a right
+-- binder's closed upper bound, which a closed part on the left is then compared with by `is_sub`.
 
 -- A closed node's handle.
 abbrev pub closed_node : gstore-GNode → Option ℕ
@@ -368,12 +370,56 @@ eq_node E mp (GVararg xs t) (GVararg ys r) = all2 E xs ys && E t r
 eq_node E mp (GTypeOf a) (GTypeOf b) = E a b
 eq_node E mp x y = false
 
--- Equal under the map, the left read at fuel `fa` and the right at `fb`.
-abbrev pub eqc : ℕ → ℕ → List gstore-GNode → List ℕ → ℕ → ℕ → Bool
-eqc zero fb g mp x y = false
-eqc (suc fa) zero g mp x y = false
-eqc (suc fa) (suc fb) g mp x y = elim (get_elem? g x) [
-  | some nx ↦ elim (get_elem? g y) [ | some ny ↦ eq_node (λ x2 y2. eqc fa fb g mp x2 y2) mp nx ny | none ↦ false ]
+-- Each member's list, in turn.
+abbrev pub cat_map : {X : Type 0} → (ℕ → List X) → List ℕ → List X
+cat_map R [] = []
+cat_map R (x ∷ xs) = R x ++ cat_map R xs
+
+-- ---- Mixed parts (#1679): closed types against left binders, and right binders that take closed types
+
+-- A right node read as a closed type: a closed node, or a right binder that took closed type `d` (`cm`
+-- holds `some d` for it, and none for one that took a left binder).
+abbrev pub rclosed : List (Option ℕ) → gstore-GNode → Option ℕ
+rclosed cm (Closed d) = some d
+rclosed cm (BVar k) = elim (get_elem? cm k) [ | some o ↦ o | none ↦ none ]
+rclosed cm n = none
+
+-- Whether closed `d` is `Any`.
+abbrev pub top_node : Node → Bool
+top_node Any = true
+top_node n = false
+
+abbrev pub is_top : List Node → ℕ → Bool
+is_top st d = elim (get_elem? st d) [ | some n ↦ top_node n | none ↦ false ]
+
+-- A left node, in a covariant position, below the closed node `d` of the right side: anything below
+-- `Any`, and a left binder by its upper bound (`ia`, the left binders' facts), as Julia's
+-- `subtype_left_var` (S:1148) reads a ∀ variable on the left.
+abbrev pub lsub_node : List Node → List Decl → List LInfo → gstore-GNode → ℕ → Bool
+lsub_node st ds ia (BVar i) d = is_top st d || elim (get_elem? ia i) [ | some q ↦ is_sub st ds q.1 d | none ↦ false ]
+lsub_node st ds ia n d = is_top st d
+
+-- A left node below a right one that reads as a closed type, in a covariant position: against a closed
+-- node, `lsub_node`; against a right binder that took a closed type, only a closed node, by `is_sub`.
+-- A left binder there would make the right binder's value a binder, which Julia treats apart (a
+-- diagonal right binder above a left binder isn't a leaf; `close_search`).
+abbrev pub sub_mixed : List Node → List Decl → List LInfo → List (Option ℕ) → gstore-GNode → gstore-GNode → Bool
+sub_mixed st ds ia cm nx (Closed d) = lsub_node st ds ia nx d
+sub_mixed st ds ia cm (Closed c) (BVar k) = elim (rclosed cm (BVar k)) [ | some d ↦ is_sub st ds c d | none ↦ false ]
+sub_mixed st ds ia cm nx ny = false
+
+-- Equal, where the left node is closed and the right one a right binder that took a closed type.
+abbrev pub eq_mixed : List (Option ℕ) → gstore-GNode → gstore-GNode → Bool
+eq_mixed cm (Closed c) (BVar k) = elim (rclosed cm (BVar k)) [ | some d ↦ eqb c d | none ↦ false ]
+eq_mixed cm nx ny = false
+
+-- Equal under the map, the left read at fuel `fa` and the right at `fb`; `cm` the right binders' closed
+-- types.
+abbrev pub eqc : ℕ → ℕ → List gstore-GNode → List (Option ℕ) → List ℕ → ℕ → ℕ → Bool
+eqc zero fb g cm mp x y = false
+eqc (suc fa) zero g cm mp x y = false
+eqc (suc fa) (suc fb) g cm mp x y = elim (get_elem? g x) [
+  | some nx ↦ elim (get_elem? g y) [ | some ny ↦ eq_node (λ x2 y2. eqc fa fb g cm mp x2 y2) mp nx ny || eq_mixed cm nx ny | none ↦ false ]
   | none ↦ false
 ]
 
@@ -390,36 +436,50 @@ sub_pair R E st ds mp (GTypeOf a) (GTypeOf b) = E a b
 sub_pair R E st ds mp nx ny = false
 
 -- A non-union `nx` at `x` below `ny` at `y`, the left read at `suc fa` and the right at `suc fb`: a union
--- on the right by some member, else `sub_pair`. `B` checks parts at the fuels given, `E` equality.
-abbrev pub sub_right : (ℕ → ℕ → ℕ → ℕ → Bool) → (ℕ → ℕ → Bool) → List Node → List Decl → List ℕ → ℕ → ℕ → ℕ → ℕ
+-- on the right by some member, else `sub_pair` or `sub_mixed` (`ia` the left binders' facts, `cm` the
+-- right binders' closed types). `B` checks parts at the fuels given, `E` equality.
+abbrev pub sub_right : (ℕ → ℕ → ℕ → ℕ → Bool) → (ℕ → ℕ → Bool) → List Node → List Decl → List LInfo → List (Option ℕ) → List ℕ → ℕ → ℕ → ℕ → ℕ
     → gstore-GNode → gstore-GNode → Bool
-sub_right B E st ds mp fa fb x y nx (GUnion ys) = any_by (λ k. B (suc fa) fb x k) ys
-sub_right B E st ds mp fa fb x y nx ny = sub_pair (B fa fb) E st ds mp nx ny
+sub_right B E st ds ia cm mp fa fb x y nx (GUnion ys) = any_by (λ k. B (suc fa) fb x k) ys
+sub_right B E st ds ia cm mp fa fb x y nx ny = sub_pair (B fa fb) E st ds mp nx ny || sub_mixed st ds ia cm nx ny
 
 -- `nx` at `x` below `ny` at `y`: a union on the left by each member, else `sub_right`.
-abbrev pub sub_node : (ℕ → ℕ → ℕ → ℕ → Bool) → (ℕ → ℕ → Bool) → List Node → List Decl → List ℕ → ℕ → ℕ → ℕ → ℕ
+abbrev pub sub_node : (ℕ → ℕ → ℕ → ℕ → Bool) → (ℕ → ℕ → Bool) → List Node → List Decl → List LInfo → List (Option ℕ) → List ℕ → ℕ → ℕ → ℕ → ℕ
     → gstore-GNode → gstore-GNode → Bool
-sub_node B E st ds mp fa fb x y (GUnion xs) ny = all_by (λ k. B fa (suc fb) k y) xs
-sub_node B E st ds mp fa fb x y nx ny = sub_right B E st ds mp fa fb x y nx ny
+sub_node B E st ds ia cm mp fa fb x y (GUnion xs) ny = all_by (λ k. B fa (suc fb) k y) xs
+sub_node B E st ds ia cm mp fa fb x y nx ny = sub_right B E st ds ia cm mp fa fb x y nx ny
 
--- `x` below `y` in at most `n` steps, the left read at fuel `fa`, the right at `fb`, under the map. Each
--- step takes one of `n`; a part is read one fuel down on its side.
-abbrev pub bcheck : ℕ → ℕ → ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → Bool
-bcheck zero fa fb st ds g mp x y = false
-bcheck (suc n) zero fb st ds g mp x y = false
-bcheck (suc n) (suc fa) zero st ds g mp x y = false
-bcheck (suc n) (suc fa) (suc fb) st ds g mp x y = elim (get_elem? g x) [
+-- `x` below `y` in at most `n` steps, the left read at fuel `fa`, the right at `fb`, under the map, with
+-- the left binders' facts `ia` and the right binders' closed types `cm`. Each step takes one of `n`; a
+-- part is read one fuel down on its side.
+abbrev pub bcheck : ℕ → ℕ → ℕ → List Node → List Decl → List gstore-GNode → List LInfo → List (Option ℕ) → List ℕ → ℕ → ℕ → Bool
+bcheck zero fa fb st ds g ia cm mp x y = false
+bcheck (suc n) zero fb st ds g ia cm mp x y = false
+bcheck (suc n) (suc fa) zero st ds g ia cm mp x y = false
+bcheck (suc n) (suc fa) (suc fb) st ds g ia cm mp x y = elim (get_elem? g x) [
   | some nx ↦ elim (get_elem? g y) [
-      | some ny ↦ sub_node (λ fa2 fb2 x2 y2. bcheck n fa2 fb2 st ds g mp x2 y2) (λ x2 y2. eqc fa fb g mp x2 y2) st ds mp fa fb x y nx ny
+      | some ny ↦ sub_node (λ fa2 fb2 x2 y2. bcheck n fa2 fb2 st ds g ia cm mp x2 y2) (λ x2 y2. eqc fa fb g cm mp x2 y2) st ds ia cm mp fa fb x y nx ny
+      | none ↦ false
+    ]
+  | none ↦ false
+]
+
+-- Whether a right binder with bounds `l`, `u` and body `b` may take closed type `t` (#1679): `t` in the
+-- store, within its closed bounds, and a leaf if the binder is diagonal with a leaf lower bound.
+abbrev pub takes_c : List Node → List Decl → List gstore-GNode → ℕ → ℕ → ℕ → ℕ → Bool
+takes_c st ds g t l u b = elim (closed_of g l) [
+  | some cl ↦ elim (closed_of g u) [
+      | some cu ↦ ltb t (length st) && is_sub st ds cl t && is_sub st ds t cu && diag_ok st ds g b l t
       | none ↦ false
     ]
   | none ↦ false
 ]
 
 -- Whether a right binder with bounds `l`, `u` and body `b` may take left binder `i`: its bounds closed,
--- the left one's within them, and a leaf if the right one is diagonal with a leaf lower bound.
-abbrev pub takes : List Node → List Decl → List gstore-GNode → List LInfo → ℕ → ℕ → ℕ → ℕ → Bool
-takes st ds g inf i l u b = elim (get_elem? inf i) [
+-- the left one's within them, and a leaf if the right one is diagonal with a leaf lower bound. Past the
+-- left binders (`inf`), choice `i` is the closed candidate at `i - length inf` (`takes_c`).
+abbrev pub takes : List Node → List Decl → List gstore-GNode → List LInfo → List ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+takes st ds g inf cands i l u b = elim (get_elem? inf i) [
   | some q ↦ elim (closed_of g l) [
       | some cl ↦ elim (closed_of g u) [
           | some cu ↦ is_sub st ds cl q.0 && is_sub st ds q.1 cu && (not (diagonal g b && leaf_lb st ds g l) || q.2)
@@ -427,8 +487,44 @@ takes st ds g inf i l u b = elim (get_elem? inf i) [
         ]
       | none ↦ false
     ]
-  | none ↦ false
+  | none ↦ elim (get_elem? cands (i - length inf)) [ | some t ↦ takes_c st ds g t l u b | none ↦ false ]
 ]
+
+-- The right binders' closed types from their choices `mg`: a choice past the left binders' `tot` is the
+-- candidate at `m - tot`; a left binder's is none.
+abbrev pub cmap : ℕ → List ℕ → List ℕ → List (Option ℕ)
+cmap tot cands [] = []
+cmap tot cands (m ∷ mg) = cond (ltb m tot) none (get_elem? cands (m - tot)) ∷ cmap tot cands mg
+
+-- The closed parts of `h`, read at fuel `f`: the closed candidates for the right binders, reached through
+-- tuples, unions, `Vararg`s, type parameters and inner ∀s' bodies.
+abbrev pub arg_parts : (ℕ → List ℕ) → List gstore-GArg → List ℕ
+arg_parts R [] = []
+arg_parts R (GTy x ∷ xs) = R x ++ arg_parts R xs
+arg_parts R (a ∷ xs) = arg_parts R xs
+
+abbrev pub cparts_node : (ℕ → List ℕ) → gstore-GNode → List ℕ
+cparts_node R (Closed c) = c ∷ []
+cparts_node R (GTuple xs) = cat_map R xs
+cparts_node R (GUnion xs) = cat_map R xs
+cparts_node R (GVararg xs t) = cat_map R xs ++ R t
+cparts_node R (App w xs) = arg_parts R xs
+cparts_node R (All x l u b) = R b
+cparts_node R n = []
+
+abbrev pub cparts : ℕ → List gstore-GNode → ℕ → List ℕ
+cparts zero g h = []
+cparts (suc f) g h = elim (get_elem? g h) [ | some n ↦ cparts_node (λ k. cparts f g k) n | none ↦ [] ]
+
+-- The closed upper bounds of the right run from `h`, at fuel `f`: a right binder that occurs only
+-- covariantly may take its upper bound.
+abbrev pub rubs_node : (ℕ → List ℕ) → List gstore-GNode → gstore-GNode → List ℕ
+rubs_node R g (All x l u b) = elim (closed_of g u) [ | some cu ↦ cu ∷ R b | none ↦ R b ]
+rubs_node R g n = []
+
+abbrev pub rubs : ℕ → List gstore-GNode → ℕ → List ℕ
+rubs zero g h = []
+rubs (suc f) g h = elim (get_elem? g h) [ | some n ↦ rubs_node (λ k. rubs f g k) g n | none ↦ [] ]
 
 -- ---- Inner ∀s along the left body's spine (#1625)
 
@@ -442,11 +538,6 @@ takes st ds g inf i l u b = elim (get_elem? inf i) [
 -- then a tuple's elements' in turn), and the bodies are compared by `sbcheck`, which opens each spine
 -- binder as it meets it: the map's left indices move up by one, and each right binder that chose it
 -- maps to it (`shift_map`).
-
--- Each member's list, in turn.
-abbrev pub cat_map : {X : Type 0} → (ℕ → List X) → List ℕ → List X
-cat_map R [] = []
-cat_map R (x ∷ xs) = R x ++ cat_map R xs
 
 -- The spine binders' facts under node `n`, read at fuel `suc f`, those under its parts by `R`. A binder
 -- needs `f` above zero, for its bounds' values to be the closed types'.
@@ -489,67 +580,75 @@ sb_list R C mp r (x ∷ xs) (y ∷ ys) = R mp r x y && sb_list R C mp (r - C x) 
 sb_list R C mp r xs ys = false
 
 -- Node `n` of the left side, with spine binders under it, below `y`: a spine binder opened (its body
--- against `y`, the right side read at `suc fb` still), or a tuple against a tuple element by element; `R`
--- for the parts, given the map, the spine binders left, the right fuel, and the handles.
-abbrev pub sb_node : (List ℕ → ℕ → ℕ → ℕ → ℕ → Bool) → (ℕ → ℕ) → List Node → List Decl → List gstore-GNode → ℕ → List ℕ
-    → List ℕ → ℕ → ℕ → ℕ → gstore-GNode → Bool
-sb_node R C st ds g tot mg mp r fb y (All x l u b) = elim (linfo st ds g l u b) [
-  | some q ↦ R (shift_map tot (tot - r) mg mp) (r - 1) (suc fb) b y
+-- against `y`, the right side read at `suc fb` still, its facts pushed onto the left binders' `ia`), or a
+-- tuple against a tuple element by element; `R` for the parts, given the left binders' facts, the map,
+-- the spine binders left, the right fuel, and the handles.
+abbrev pub sb_node : (List LInfo → List ℕ → ℕ → ℕ → ℕ → ℕ → Bool) → (ℕ → ℕ) → List Node → List Decl → List gstore-GNode → ℕ → List ℕ
+    → List LInfo → List ℕ → ℕ → ℕ → ℕ → gstore-GNode → Bool
+sb_node R C st ds g tot mg ia mp r fb y (All x l u b) = elim (linfo st ds g l u b) [
+  | some q ↦ R (q ∷ ia) (shift_map tot (tot - r) mg mp) (r - 1) (suc fb) b y
   | none ↦ false
 ]
-sb_node R C st ds g tot mg mp r fb y (GTuple xs) = elim (tuple_at g y) [
-  | some ys ↦ sb_list (λ mp2 r2 x2 y2. R mp2 r2 fb x2 y2) C mp r xs ys
+sb_node R C st ds g tot mg ia mp r fb y (GTuple xs) = elim (tuple_at g y) [
+  | some ys ↦ sb_list (λ mp2 r2 x2 y2. R ia mp2 r2 fb x2 y2) C mp r xs ys
   | none ↦ false
 ]
-sb_node R C st ds g tot mg mp r fb y n = false
+sb_node R C st ds g tot mg ia mp r fb y n = false
 
 -- `x` below `y` with the spine binders under `x` opened, the left read at fuel `fa` and the right at
--- `fb`: `tot` is the count of the run's and the spine's binders, `mg` each right binder's choice, `mp`
--- the map here, and `r` how many spine binders are left from `x`'s first, so the next is at `tot - r`.
--- Where `x` has none, `bcheck`.
-abbrev pub sbcheck : ℕ → ℕ → List Node → List Decl → List gstore-GNode → ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → Bool
-sbcheck zero fb st ds g tot mg mp r x y = false
-sbcheck (suc fa) zero st ds g tot mg mp r x y = false
-sbcheck (suc fa) (suc fb) st ds g tot mg mp r x y =
-  cond (eqb (length (spine (suc fa) st ds g x)) 0) (bcheck 4096 (suc fa) (suc fb) st ds g mp x y) (
+-- `fb`: `tot` is the count of the run's and the spine's binders, `mg` each right binder's choice, `cm`
+-- the right binders' closed types, `ia` the facts of the left binders here, `mp` the map here, and `r`
+-- how many spine binders are left from `x`'s first, so the next is at `tot - r`. Where `x` has none,
+-- `bcheck`.
+abbrev pub sbcheck : ℕ → ℕ → List Node → List Decl → List gstore-GNode → ℕ → List ℕ → List (Option ℕ) → List LInfo → List ℕ → ℕ → ℕ → ℕ → Bool
+sbcheck zero fb st ds g tot mg cm ia mp r x y = false
+sbcheck (suc fa) zero st ds g tot mg cm ia mp r x y = false
+sbcheck (suc fa) (suc fb) st ds g tot mg cm ia mp r x y =
+  cond (eqb (length (spine (suc fa) st ds g x)) 0) (bcheck 4096 (suc fa) (suc fb) st ds g ia cm mp x y) (
     elim (get_elem? g x) [
-      | some n ↦ sb_node (λ mp2 r2 fb2 x2 y2. sbcheck fa fb2 st ds g tot mg mp2 r2 x2 y2) (λ k. length (spine fa st ds g k)) st ds g tot mg mp r fb y n
+      | some n ↦ sb_node (λ ia2 mp2 r2 fb2 x2 y2. sbcheck fa fb2 st ds g tot mg cm ia2 mp2 r2 x2 y2) (λ k. length (spine fa st ds g k)) st ds g tot mg ia mp r fb y n
       | none ↦ false
     ])
 
 -- ---- The right run
 
--- The right run from node `n` at `h`, its next binder given the left binder or spine binder `i`
--- (`takes`, `inf` the run's facts then the spine's, `nin` the run's count); `R` for the rest, given the
--- choices so far. At the body, `sbcheck` against the left body `A` at fuel `fa`.
-abbrev pub rrun_node : (List ℕ → ℕ → Bool) → ℕ → ℕ → List Node → List Decl → List gstore-GNode → List LInfo → ℕ → ℕ → ℕ
-    → List ℕ → ℕ → gstore-GNode → Bool
-rrun_node R zero fa st ds g inf nin i A mp h (All x l u b) = false
-rrun_node R (suc f) fa st ds g inf nin i A mp h (All x l u b) = takes st ds g inf i l u b && R (i ∷ mp) b
-rrun_node R f fa st ds g inf nin i A mp h n = sbcheck fa (suc f) st ds g (length inf) mp (local_map nin mp) (length inf - nin) A h
+-- The right run from node `n` at `h`, its next binder given the left binder or spine binder `i`, or past
+-- them a closed candidate (`takes`, `inf` the run's facts then the spine's, `run` the run's facts,
+-- `cands` the candidates); `R` for the rest, given the choices so far. At the body, `sbcheck` against the
+-- left body `A` at fuel `fa`.
+abbrev pub rrun_node : (List ℕ → ℕ → Bool) → ℕ → ℕ → List Node → List Decl → List gstore-GNode → List LInfo → List LInfo → List ℕ
+    → ℕ → ℕ → List ℕ → ℕ → gstore-GNode → Bool
+rrun_node R zero fa st ds g inf run cands i A mp h (All x l u b) = false
+rrun_node R (suc f) fa st ds g inf run cands i A mp h (All x l u b) = takes st ds g inf cands i l u b && R (i ∷ mp) b
+rrun_node R f fa st ds g inf run cands i A mp h n =
+  sbcheck fa (suc f) st ds g (length inf) mp (cmap (length inf) cands mp) run (local_map (length run) mp) (length inf - length run) A h
 
--- The right run from `h`, at fuel `f`, its binders given left binders by the choices `cs`, in order.
-abbrev pub rrun : ℕ → ℕ → List Node → List Decl → List gstore-GNode → List LInfo → ℕ → List ℕ → ℕ → List ℕ → ℕ → Bool
-rrun zero fa st ds g inf nin cs A mp h = false
-rrun (suc f) fa st ds g inf nin cs A mp h = elim (get_elem? g h) [
-  | some n ↦ rrun_node (λ mp2 h2. rrun f fa st ds g inf nin (tail0 cs) A mp2 h2) f fa st ds g inf nin (head0 cs) A mp h n
+-- The right run from `h`, at fuel `f`, its binders given left binders or candidates by the choices `cs`,
+-- in order.
+abbrev pub rrun : ℕ → ℕ → List Node → List Decl → List gstore-GNode → List LInfo → List LInfo → List ℕ → List ℕ → ℕ → List ℕ → ℕ → Bool
+rrun zero fa st ds g inf run cands cs A mp h = false
+rrun (suc f) fa st ds g inf run cands cs A mp h = elim (get_elem? g h) [
+  | some n ↦ rrun_node (λ mp2 h2. rrun f fa st ds g inf run cands (tail0 cs) A mp2 h2) f fa st ds g inf run cands (head0 cs) A mp h n
   | none ↦ false
 ]
 
--- Tries from the choices `cs`, at most `k`: each right binder takes one of the left ones, the choices
--- walked as `next_at` walks them over the arities `ar` (one per right binder, each the length of `inf`).
-abbrev pub rename_at : ℕ → List Node → List Decl → List gstore-GNode → List LInfo → ℕ → ℕ → ℕ → List ℕ → ℕ → List ℕ → Bool
-rename_at zero st ds g inf nin fa A ar b cs = false
-rename_at (suc k) st ds g inf nin fa A ar b cs = rrun (length g) fa st ds g inf nin cs A [] b
-  || elim (next_at cs ar) [ | some cs2 ↦ rename_at k st ds g inf nin fa A ar b cs2 | none ↦ false ]
+-- Tries from the choices `cs`, at most `k`: each right binder takes one of the left ones or a candidate,
+-- the choices walked as `next_at` walks them over the arities `ar` (one per right binder, each the count
+-- of `inf` and `cands`).
+abbrev pub rename_at : ℕ → List Node → List Decl → List gstore-GNode → List LInfo → List LInfo → List ℕ → ℕ → ℕ → List ℕ → ℕ → List ℕ → Bool
+rename_at zero st ds g inf run cands fa A ar b cs = false
+rename_at (suc k) st ds g inf run cands fa A ar b cs = rrun (length g) fa st ds g inf run cands cs A [] b
+  || elim (next_at cs ar) [ | some cs2 ↦ rename_at k st ds g inf run cands fa A ar b cs2 | none ↦ false ]
 
--- `a <: b` by renaming: the left run kept, each right binder given one of its binders or one of the
--- spine's, at most `budget` tries.
+-- `a <: b` by renaming: the left run kept, each right binder given one of its binders, one of the spine's,
+-- or a closed candidate: a closed part of the left body, or a right binder's upper bound (#1679); at most
+-- `budget` tries.
 abbrev pub rename : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → Bool
 rename budget st ds g a b = elim (lrun (length g) st ds g [] a) [
   | some r ↦
     let inf = r.0 ++ spine r.2 st ds g r.1 in
-    rename_at budget st ds g inf (length r.0) r.2 r.1 (replicate (length (sm.peel (length g) g b).0) (length inf)) b []
+    let cands = cparts r.2 g r.1 ++ rubs (length g) g b in
+    rename_at budget st ds g inf r.0 cands r.2 r.1 (replicate (length (sm.peel (length g) g b).0) (length inf + length cands)) b []
   | none ↦ false
 ]
 
