@@ -1,0 +1,137 @@
+//! `tuple_g` and `app_g` against Julia 1.14.0-rc1, each case probed by `tools/shell/julia_probe.sh` (#1368).
+
+use super::{app_g, tuple_g, Settle};
+use crate::builtins::{
+    ABSTRACTARRAY_INT64_1, INT64, INT8, NOTHING, TYPENAME_ABSTRACTARRAY, TYPENAME_ORDINALRANGE, TYPENAME_UNITRANGE, UNITRANGE_INT64,
+};
+use crate::gstore::{intern_g, GArg, GNode};
+use crate::templates::builtin_supers;
+use crate::testing::{handle, put};
+use crate::{builtins, Node};
+use expect::{eq, expect_that_pure};
+use testkit::{Env, Failure, Log, Rng};
+
+/// An outcome as a pair: `(0, h)` for a handle, `(1, 0)` where Julia throws, `(2, 0)` where this stage
+/// declines.
+fn code(r: Result<u32, Settle>) -> (u32, u32) {
+    match r {
+        Ok(h) => (0, h),
+        Err(Settle::Throws) => (1, 0),
+        Err(Settle::Declined) => (2, 0),
+    }
+}
+
+/// `Tuple{…}` as Julia builds it: a `Union{}` element throws ("Tuple field type cannot be Union{}"); a
+/// `Vararg{Union{}}` is dropped; all closed, Stage A's tuple; else an open node.
+#[test]
+#[partial]
+fn tuples_as_julia() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut s: Vec<Node> = Vec::new();
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int8_s = put(&mut s, Node::Nominal(INT8))?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let tup0_s = put(&mut s, Node::Tuple(vec![]))?;
+        let tup_int_s = put(&mut s, Node::Tuple(vec![int_s]))?;
+        let tup_ii8_s = put(&mut s, Node::Tuple(vec![int_s, int8_s]))?;
+        let va_int_s = put(&mut s, Node::Vararg(vec![int_s], int_s))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let int8 = handle(intern_g(&mut g, GNode::Closed(int8_s)))?;
+        let int = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        let tup0 = handle(intern_g(&mut g, GNode::Closed(tup0_s)))?;
+        let tup_int = handle(intern_g(&mut g, GNode::Closed(tup_int_s)))?;
+        let tup_ii8 = handle(intern_g(&mut g, GNode::Closed(tup_ii8_s)))?;
+        let va_int = handle(intern_g(&mut g, GNode::Closed(va_int_s)))?;
+        let x = handle(intern_g(&mut g, GNode::Free(0)))?;
+        let tup_x = handle(intern_g(&mut g, GNode::GTuple(vec![x])))?;
+        let tup_int_x = handle(intern_g(&mut g, GNode::GTuple(vec![int, x])))?;
+        let va_int_x = handle(intern_g(&mut g, GNode::GVararg(vec![int], x)))?;
+        // Tuple{Union{}, T}: throws.
+        expect_that_pure!(log, code(tuple_g(&mut s, &mut g, &[bottom, x], None)), eq((1u32, 0u32)));
+        // Tuple{Int64, Union{}}: throws, closed as well.
+        expect_that_pure!(log, code(tuple_g(&mut s, &mut g, &[int, bottom], None)), eq((1u32, 0u32)));
+        // Tuple{Int64, T}, Tuple{Int64, Vararg{T}}.
+        expect_that_pure!(log, code(tuple_g(&mut s, &mut g, &[int, x], None)), eq((0u32, tup_int_x)));
+        expect_that_pure!(log, code(tuple_g(&mut s, &mut g, &[int], Some(x))), eq((0u32, va_int_x)));
+        // Tuple{T, Vararg{Union{}}} is Tuple{T}.
+        expect_that_pure!(log, code(tuple_g(&mut s, &mut g, &[x], Some(bottom))), eq((0u32, tup_x)));
+        // Closed: Tuple{}, Tuple{Int64, Int8}, Tuple{Int64, Vararg{Int64}}, Tuple{Int64, Vararg{Union{}}}.
+        expect_that_pure!(log, code(tuple_g(&mut s, &mut g, &[], None)), eq((0u32, tup0)));
+        expect_that_pure!(log, code(tuple_g(&mut s, &mut g, &[int, int8], None)), eq((0u32, tup_ii8)));
+        expect_that_pure!(log, code(tuple_g(&mut s, &mut g, &[int], Some(int))), eq((0u32, va_int)));
+        expect_that_pure!(log, code(tuple_g(&mut s, &mut g, &[int], Some(bottom))), eq((0u32, tup_int)));
+        Ok(())
+    }).finish()
+}
+
+/// A builtin type name applied as Julia's `apply_type` does it: closed arguments give the instance
+/// (`AbstractVector{Int64}`, `UnitRange{Int64}`) or throw a `TypeError` (`UnitRange{Nothing}`,
+/// `UnitRange{1}`); an open argument is accepted (`UnitRange{T}`); a closed `UnionAll` argument is
+/// checked only under trivial bounds (`AbstractVector{Vector}`), and declined otherwise
+/// (`UnitRange{Vector}`, where Julia throws); a partial application (`AbstractArray{T}`) is declined.
+#[test]
+#[partial]
+fn applications_as_julia() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let nothing_s = put(&mut s, Node::Nominal(NOTHING))?;
+        let av_int_s = put(&mut s, Node::Nominal(ABSTRACTARRAY_INT64_1))?;
+        let ur_int_s = put(&mut s, Node::Nominal(UNITRANGE_INT64))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let supers = builtin_supers(&mut g);
+        let int = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        let nothing = handle(intern_g(&mut g, GNode::Closed(nothing_s)))?;
+        let av_int = handle(intern_g(&mut g, GNode::Closed(av_int_s)))?;
+        let ur_int = handle(intern_g(&mut g, GNode::Closed(ur_int_s)))?;
+        let x = handle(intern_g(&mut g, GNode::Free(0)))?;
+        let b0 = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let av_b0 = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(b0), GArg::GInt(1)])))?;
+        let vector = handle(intern_g(&mut g, GNode::All(vec![84], bottom, any, av_b0)))?;
+        let av_x = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(x), GArg::GInt(1)])))?;
+        let ur_x = handle(intern_g(&mut g, GNode::App(TYPENAME_UNITRANGE, vec![GArg::GTy(x)])))?;
+        let or_x1 = handle(intern_g(&mut g, GNode::App(TYPENAME_ORDINALRANGE, vec![GArg::GTy(x), GArg::GInt(1)])))?;
+        let av_vector = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(vector), GArg::GInt(1)])))?;
+        // AbstractArray{Int64, 1} is AbstractVector{Int64}; UnitRange{Int64} is found.
+        let r = app_g(8, &mut s, &mut ds, &mut g, &supers, TYPENAME_ABSTRACTARRAY, &[GArg::GTy(int), GArg::GInt(1)]);
+        expect_that_pure!(log, code(r), eq((0u32, av_int)));
+        let r = app_g(8, &mut s, &mut ds, &mut g, &supers, TYPENAME_UNITRANGE, &[GArg::GTy(int)]);
+        expect_that_pure!(log, code(r), eq((0u32, ur_int)));
+        // UnitRange{Nothing}, UnitRange{1}: TypeError.
+        let r = app_g(8, &mut s, &mut ds, &mut g, &supers, TYPENAME_UNITRANGE, &[GArg::GTy(nothing)]);
+        expect_that_pure!(log, code(r), eq((1u32, 0u32)));
+        let r = app_g(8, &mut s, &mut ds, &mut g, &supers, TYPENAME_UNITRANGE, &[GArg::GInt(1)]);
+        expect_that_pure!(log, code(r), eq((1u32, 0u32)));
+        // AbstractVector{T}, UnitRange{T}, OrdinalRange{T, 1}: open nodes.
+        let r = app_g(8, &mut s, &mut ds, &mut g, &supers, TYPENAME_ABSTRACTARRAY, &[GArg::GTy(x), GArg::GInt(1)]);
+        expect_that_pure!(log, code(r), eq((0u32, av_x)));
+        let r = app_g(8, &mut s, &mut ds, &mut g, &supers, TYPENAME_UNITRANGE, &[GArg::GTy(x)]);
+        expect_that_pure!(log, code(r), eq((0u32, ur_x)));
+        let r = app_g(8, &mut s, &mut ds, &mut g, &supers, TYPENAME_ORDINALRANGE, &[GArg::GTy(x), GArg::GInt(1)]);
+        expect_that_pure!(log, code(r), eq((0u32, or_x1)));
+        // AbstractVector{Vector}: a UnionAll under trivial bounds.
+        let r = app_g(8, &mut s, &mut ds, &mut g, &supers, TYPENAME_ABSTRACTARRAY, &[GArg::GTy(vector), GArg::GInt(1)]);
+        expect_that_pure!(log, code(r), eq((0u32, av_vector)));
+        // UnitRange{Vector}: Julia throws; deciding `Vector <: Real` needs a binder (#1231), so declined.
+        let r = app_g(8, &mut s, &mut ds, &mut g, &supers, TYPENAME_UNITRANGE, &[GArg::GTy(vector)]);
+        expect_that_pure!(log, code(r), eq((2u32, 0u32)));
+        // AbstractArray{T}: a partial application, declined.
+        let r = app_g(8, &mut s, &mut ds, &mut g, &supers, TYPENAME_ABSTRACTARRAY, &[GArg::GTy(x)]);
+        expect_that_pure!(log, code(r), eq((2u32, 0u32)));
+        Ok(())
+    }).finish()
+}

@@ -1,0 +1,274 @@
+//! Settling constructors in the open store (#1228 layer 3, #1368 part 2): `tuple_g`, Julia's
+//! `jl_apply_tuple_type` over open elements, and `app_g`, `jl_apply_type` of a builtin type name. What is
+//! closed settles at Stage A and is held at a `Closed` node (`normal::tuple_of`,
+//! `templates::instantiate`); what is open becomes a `GTuple`, `GVararg` or `App` node.
+//!
+//! An outcome is `Ok(handle)`, or `Err(Settle)`: `Throws` where Julia throws, `Declined` where this
+//! stage can't decide. Each function is `specs/GSettle.antt`'s, over facts' `St`.
+
+use crate::builtins::TYPENAME_PARAM_COUNTS;
+use crate::gsets::{put_a, Put};
+use crate::gshow::closed_bottom;
+use crate::gstore::{copy_arg, no_free, put_g, scoped, GArg, GNode};
+use crate::gunion::{closed_from, closed_id};
+use crate::instances::fits;
+use crate::instances::{any_at, bottom_at};
+use crate::normal::tuple_of;
+use crate::templates::{instantiate, typename_bounds, Instance};
+use crate::{Decl, Node, Param};
+
+ghost { use Rattle.types.specs.GSettle as sgs };
+ghost { use Rattle.types.specs.Normal as sn };
+ghost { use Rattle.types.specs.GShow as sh };
+ghost { use Rattle.types.specs.GSets as sgsets };
+ghost { use Rattle.types.specs.GStore as sgst };
+ghost { from Rattle.types.types use Closed, GTuple, GVararg, App, Nominal, Intern };
+ghost { from native.List use drop };
+
+/// Why a constructor didn't settle: Julia throws (`Throws`), or this stage can't decide (`Declined`).
+#[derive(Drop)]
+pub enum Settle {
+    Throws,
+    Declined,
+}
+
+/// A node in the open store (`sgs.put_s`), declined when its handle won't fit a `u32`.
+fn put_s(g: &mut Vec<GNode>, n: GNode) -> Result<u32, Settle>
+    ensures { (sgs.as_settle result, g.new) ≡ sgs.put_s n g.old }
+{
+    match put_g(g, n) {
+        Some(h) => Ok(h),
+        None => Err(Settle::Declined),
+    }
+}
+
+/// Whether an element is `Union{}` (`any_of (g_bottom store g) xs`).
+fn any_bottom(store: &[Node], g: &[GNode], xs: &[u32]) -> bool
+    ensures { result ≡ sn.any_of (sh.g_bottom store.now g.now) xs.now }
+{
+    for &x in xs {
+        if closed_bottom(store, g, x) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stage A's tuple of closed elements, at a `Closed` node (`sgs.close_tuple`).
+fn close_tuple(store: &mut Vec<Node>, g: &mut Vec<GNode>, ys: &[u32], va: Option<u32>) -> Result<u32, Settle>
+    ensures { (sgs.as_settle result, (store.new, g.new)) ≡ sgs.close_tuple ys.now va (store.old, g.old) }
+{
+    match tuple_of(store, ys, va) {
+        Some(a) => {
+            if a < 4294967296 {
+                put_s(g, GNode::Closed(a as u32))
+            } else {
+                Err(Settle::Declined)
+            }
+        }
+        None => Err(Settle::Throws),
+    }
+}
+
+/// An open tuple node (`sgs.open_tuple`): a rest that is `Union{}` is dropped.
+fn open_tuple(store: &[Node], g: &mut Vec<GNode>, xs: &[u32], va: Option<u32>) -> Result<u32, Settle>
+    ensures { (sgs.as_settle result, g.new) ≡ sgs.open_tuple store.now xs.now va g.old }
+{
+    let mut ps: Vec<u32> = Vec::new();
+    ps.extend_from_slice(xs);
+    match va {
+        None => put_s(g, GNode::GTuple(ps)),
+        Some(r) => {
+            if closed_bottom(store, g, r) {
+                put_s(g, GNode::GTuple(ps))
+            } else {
+                put_s(g, GNode::GVararg(ps, r))
+            }
+        }
+    }
+}
+
+/// The rest's Stage A handle, when it is closed or absent (`sgs.closed_rest`).
+fn closed_rest(g: &[GNode], va: Option<u32>) -> Option<Option<u32>>
+    ensures { result ≡ sgs.closed_rest g.now va }
+{
+    match va {
+        None => Some(None),
+        Some(r) => match closed_id(g, r) {
+            Some(c) => Some(Some(c)),
+            None => None,
+        },
+    }
+}
+
+/// `Tuple{xs…}`, or `Tuple{xs…, Vararg{r}}` for `Some(r)` (`sgs.tuple_g`, Julia's `jl_apply_tuple_type`):
+/// `Throws` for a `Union{}` element; all closed, Stage A's tuple at a `Closed` node; else a `GTuple` or
+/// `GVararg` node.
+pub fn tuple_g(store: &mut Vec<Node>, g: &mut Vec<GNode>, xs: &[u32], va: Option<u32>) -> Result<u32, Settle>
+    ensures { (sgs.as_settle result, (store.new, g.new)) ≡ sgs.tuple_g xs.now va (store.old, g.old) }
+{
+    if any_bottom(store, g, xs) {
+        return Err(Settle::Throws);
+    }
+    match closed_from(g, xs) {
+        Some(ys) => match closed_rest(g, va) {
+            Some(vc) => close_tuple(store, g, &ys, vc),
+            None => open_tuple(store, g, xs, va),
+        },
+        None => open_tuple(store, g, xs, va),
+    }
+}
+
+/// An argument as a Stage A parameter (`sgs.arg_param`): a closed type or a value.
+fn arg_param(g: &[GNode], x: &GArg) -> Option<Param>
+    ensures { result ≡ sgs.arg_param g.now x.now }
+{
+    match x {
+        GArg::GTy(h) => match closed_id(g, *h) {
+            Some(a) => Some(Param::Ty(a)),
+            None => None,
+        },
+        GArg::GInt(v) => Some(Param::IntValue(*v)),
+        GArg::GBool(b) => Some(Param::BoolValue(*b)),
+        GArg::GSym(v) => Some(Param::SymValue(v.to_vec())),
+    }
+}
+
+/// The arguments as Stage A parameters, when all are (`sgs.params_from`).
+fn params_from(g: &[GNode], xs: &[GArg]) -> Option<Vec<Param>>
+    ensures { result ≡ sgs.params_from g.now [] xs.now }
+{
+    let mut out: Vec<Param> = Vec::new();
+    for x in xs {
+        match arg_param(g, x) {
+            Some(p) => out.push(p),
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Whether a type argument has no variable (`sgs.var_free`).
+fn var_free(g: &[GNode], x: &GArg) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sgs.var_free g.now x.now }
+{
+    match x {
+        GArg::GTy(h) => {
+            if scoped(g, *h, 0) {
+                no_free(g, *h)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether an argument may stand at a parameter with bounds `lb`, `ub` (`sgs.arg_ok`, Julia's
+/// `within_typevar`).
+fn arg_ok(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], lb: u32, ub: u32, x: &GArg) -> Result<(), Settle>
+    requires { length g.now < 2 ^ 32 }
+    ensures { (sgs.as_unit result, store.new) ≡ sgs.arg_ok ds.now g.now (lb, ub) x.now store.old }
+{
+    match arg_param(g, x) {
+        Some(p) => {
+            if fits(store, ds, lb, ub, &p) {
+                Ok(())
+            } else {
+                Err(Settle::Throws)
+            }
+        }
+        None => {
+            if var_free(g, x) {
+                if bottom_at(store, lb) & any_at(store, ub) {
+                    Ok(())
+                } else {
+                    Err(Settle::Declined)
+                }
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Each argument against its parameter's bounds (`sgs.args_ok`).
+fn args_ok(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], bounds: &[(u32, u32)], xs: &[GArg]) -> Result<(), Settle>
+    requires { length g.now < 2 ^ 32 }
+    ensures { (sgs.as_unit result, store.new) ≡ sgs.args_ok ds.now g.now bounds.now xs.now store.old }
+{
+    if bounds.len() != xs.len() {
+        return Err(Settle::Declined);
+    }
+    let mut i: usize = 0;
+    while i < xs.len() {
+        let (lb, ub) = bounds[i];
+        match arg_ok(store, ds, g, lb, ub, &xs[i]) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// What `instantiate` gave, at a `Closed` node (`sgs.found_closed`).
+fn found_closed(store: &mut Vec<Node>, g: &mut Vec<GNode>, r: Instance) -> Result<u32, Settle>
+    ensures { (sgs.as_settle result, (store.new, g.new)) ≡ sgs.found_closed r (store.old, g.old) }
+{
+    match r {
+        Instance::Found(d) => match put_a(&Put::Intern, store, Node::Nominal(d)) {
+            Some(a) => put_s(g, GNode::Closed(a)),
+            None => Err(Settle::Declined),
+        },
+        Instance::Misfit(_) => Err(Settle::Throws),
+        Instance::Unmade => Err(Settle::Declined),
+    }
+}
+
+/// Some argument open: each checked against its bounds, then an `App` node (`sgs.app_open`).
+fn app_open(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, w: u32, xs: &[GArg]) -> Result<u32, Settle>
+    requires { length g.old < 2 ^ 32 }
+    ensures { (sgs.as_settle result, (store.new, g.new)) ≡ sgs.app_open ds.now w xs.now (store.old, g.old) }
+{
+    let Some(bounds) = typename_bounds(store, w as usize) else {
+        return Err(Settle::Declined);
+    };
+    match args_ok(store, ds, g, &bounds, xs) {
+        Ok(()) => {}
+        Err(e) => return Err(e),
+    }
+    let mut ys: Vec<GArg> = Vec::new();
+    for x in xs {
+        ys.push(copy_arg(x));
+    }
+    put_s(g, GNode::App(w, ys))
+}
+
+/// Builtin type name `w` applied to `xs` (`sgs.app_g`, Julia's `jl_apply_type`): declined for a type name
+/// past the table, a count other than its parameters' or a full open store; all at Stage A, its instance
+/// (`instantiate`, with fuel `fuel` and `builtin_supers`' `supers`) at a `Closed` node, `Throws` for a
+/// misfit; else each closed argument checked against its bounds, then an `App` node.
+pub fn app_g(fuel: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], w: u32, xs: &[GArg])
+    -> Result<u32, Settle>
+    ensures { (sgs.as_settle result, (store.new, ds.new, g.new)) ≡ sgs.app_g fuel supers.now w xs.now (store.old, ds.old, g.old) }
+{
+    let wi = w as usize;
+    if wi >= TYPENAME_PARAM_COUNTS.len() {
+        return Err(Settle::Declined);
+    }
+    if (xs.len() != TYPENAME_PARAM_COUNTS[wi] as usize) | (g.len() >= 4294967296) {
+        return Err(Settle::Declined);
+    }
+    match params_from(g, xs) {
+        Some(ps) => {
+            let r = instantiate(fuel, store, ds, g, supers, w, &ps);
+            found_closed(store, g, r)
+        }
+        None => app_open(store, ds, g, w, xs),
+    }
+}
+
+#[cfg(test)]
+mod tests;
