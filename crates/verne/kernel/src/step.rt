@@ -137,6 +137,8 @@ pub struct Run {
     pub modules: Vec<u64>,
     pub last_memory_type: (u64, u64),
     pub vector_any: (u64, u64),
+    /// The symbol `:not_atomic`.
+    pub not_atomic: u64,
     pub cpu: u64,
     pub typeapp: u64,
 }
@@ -189,7 +191,7 @@ impl Run {
             trace: false,
             modules: Vec::new(),
             last_memory_type: (0, 0),
-            vector_any: (0, 0),
+            vector_any: (0, 0), not_atomic: 0,
             cpu: 0,
             typeapp: 0,
         }
@@ -885,6 +887,10 @@ impl K {
     #[inline(always)]
     fn call_builtin(&mut self, number: u64, sp: usize, n: usize, world: u64, ver: u32) -> R<Option<Val>> {
         let b = crate::builtins::ALL[number as usize];
+        let (least, most) = crate::builtins::counts(b);
+        if n - 1 < least as usize || n - 1 > most as usize && most != 255 {
+            return Err(self.miscounted(b, n - 1));
+        }
         match b {
             Builtin::ApplyIterate | Builtin::CallLatest | Builtin::InvokeLatest | Builtin::InvokeInWorld | Builtin::CallInWorld
             | Builtin::CallInWorldTotal | Builtin::Invoke | Builtin::ModifyField | Builtin::ModifyGlobal | Builtin::MemoryRefModify
@@ -909,9 +915,6 @@ impl K {
     fn call_calling(&mut self, b: Builtin, sp: usize, n: usize, world: u64, ver: u32) -> R<Option<Val>> {
         match b {
             Builtin::ApplyIterate => {
-                if n < 3 {
-                    return Err(self.argument_error("_apply_iterate: too few arguments (expected 2)"));
-                }
                 let iterate = self.run.regs[sp + 1];
                 let f = self.run.regs[sp + 2];
                 let mut items = Vec::new();
@@ -939,18 +942,12 @@ impl K {
                 self.call_any(sp, items.len() + 1, world, ver)
             }
             Builtin::CallLatest | Builtin::InvokeLatest => {
-                if n < 2 {
-                    return Err(self.argument_error("invokelatest: too few arguments (expected 1)"));
-                }
                 self.shift(sp, 1, n);
                 let world = self.world;
                 let ver = self.version(world);
                 self.call_any(sp, n - 1, world, ver)
             }
             Builtin::InvokeInWorld | Builtin::CallInWorld | Builtin::CallInWorldTotal => {
-                if n < 3 {
-                    return Err(self.argument_error("invoke_in_world: too few arguments (expected 2)"));
-                }
                 let w = self.run.regs[sp + 1];
                 self.check_type("invoke_in_world", w, self.known.uint64)?;
                 self.shift(sp, 2, n);
@@ -959,9 +956,6 @@ impl K {
                 self.call_any(sp, n - 2, world, ver)
             }
             Builtin::Invoke => {
-                if n < 3 {
-                    return Err(self.argument_error("invoke: too few arguments (expected 2)"));
-                }
                 self.invoke(sp, n, world, ver)
             }
             Builtin::TaskNew => {
@@ -974,8 +968,36 @@ impl K {
             }
             Builtin::TaskResultType => Ok(Some(self.obj(self.known.any))),
             Builtin::ModifyField => {
-                let (x, f, op, v) = (self.run.regs[sp + 1], self.run.regs[sp + 2], self.run.regs[sp + 3], self.run.regs[sp + 4]);
-                self.modify_field(x, f, op, v, sp + n, world)
+                let (op, v) = (self.run.regs[sp + 3], self.run.regs[sp + 4]);
+                let place = self.field_to_modify(sp, n - 1)?;
+                self.modify_field(place, op, v, sp + n, world)
+            }
+            Builtin::ModifyGlobal => {
+                let what = "modifyglobal!";
+                let (b, op, _) = self.global_to_write(what, sp, n - 1, 4)?;
+                let v = self.run.regs[sp + 4];
+                self.writable_global(b, world)?;
+                let old = self.mem.ld(b + 8);
+                let old = self.global_value(b, old, world)?;
+                let new = self.call_julia_at(op, &[old, v], world, sp + n)?;
+                let t = self.may_set_global(what, b, new, world)?;
+                self.set_global(what, b, new, world)?;
+                Ok(Some(self.modify_result(t, old, new)?))
+            }
+            Builtin::MemoryRefModify => {
+                self.memory_order("memoryrefmodify!", sp, 3)?;
+                let (r, op, v) = (self.run.regs[sp + 1], self.run.regs[sp + 2], self.run.regs[sp + 3]);
+                let old = match self.memoryref_get(r)? {
+                    Some(old) => old,
+                    None => return Err(self.undef_ref()),
+                };
+                let new = self.call_julia_at(op, &[old, v], world, sp + n)?;
+                let t = self.svec_ref(self.type_params(self.tag(self.mem.ld(r.w + 8))), 1);
+                if !self.isa(new, t)? {
+                    return Err(self.type_error("memoryrefmodify!", t, new));
+                }
+                self.memoryref_set(r, new)?;
+                Ok(Some(self.modify_result(t, old, new)?))
             }
             _ => not_supported!("the builtin {}", self.show(self.run.regs[sp].t)),
         }
@@ -989,15 +1011,7 @@ impl K {
         }
         let info = self.info(f.t);
         if info & INFO_BUILTIN != 0 {
-            let b = crate::builtins::ALL[(info >> 8) as usize];
-            return match b {
-                Builtin::ApplyIterate | Builtin::CallLatest | Builtin::InvokeLatest | Builtin::InvokeInWorld | Builtin::CallInWorld
-                | Builtin::CallInWorldTotal | Builtin::Invoke | Builtin::ModifyField | Builtin::ModifyGlobal | Builtin::MemoryRefModify
-                | Builtin::TaskNew | Builtin::TaskResultType => {
-                    self.call_calling(b, sp, n, world, ver)
-                }
-                _ => Ok(Some(self.builtin(b, sp, n - 1, world)?)),
-            };
+            return self.call_builtin(info >> 8, sp, n, world, ver);
         }
         let e = self.lookup_table(sp, n, ver, world, 0)?;
         let e = if e.code == ASKS { self.asked(e)? } else { e };
@@ -1093,6 +1107,9 @@ impl K {
     fn invoke(&mut self, sp: usize, n: usize, world: u64, ver: u32) -> R<Option<Val>> {
         let f = self.run.regs[sp + 1];
         let which = self.run.regs[sp + 2];
+        if which.t == self.known.codeinstance {
+            not_supported!("invoke of a code instance");
+        }
         self.shift(sp + 1, 2, n - 1);
         self.run.regs[sp] = f;
         let n = n - 2;
@@ -1103,50 +1120,62 @@ impl K {
             call.push(self.lookup_type(v)?);
             i += 1;
         }
+        let args = self.args(sp, 0, n - 1);
         let method = if which.t == self.known.method {
             which.w
-        } else if which.t == self.known.methodinstance {
-            self.mem.ld(which.w)
         } else {
-            let t = self.unwrap_unionall(which.w);
-            if !self.is_kind(which.t) || !self.is_tuple_type(t) {
-                return Err(self.type_error("invoke", self.known.type_, which));
+            if !self.is_kind(which.t) || !self.is_tuple_type(self.unwrap_unionall(which.w)) {
+                let expected = self.any_tuple_type()?;
+                return Err(self.type_error("invoke", expected, which));
             }
-            let args = self.new_tuple_type_of(&call[1..])?;
-            if !self.subtype(args, which.w)? {
-                return Err(self.error("invoke: argument type error"));
+            let given = self.new_tuple(&args)?;
+            if !self.isa(given, which.w)? {
+                return Err(self.type_error("invoke: argument type error", which.w, given));
             }
-            if which.w != t {
-                not_supported!("invoke with a signature that has a where");
-            }
+            // `jl_argtype_with_function`
+            let u = self.unwrap_unionall(which.w);
             let mut sig = vec![call[0]];
-            for p in self.svec_items(self.type_params(t)) {
+            for p in self.svec_items(self.type_params(u)) {
                 sig.push(p);
             }
-            match self.choose(&sig, world)? {
-                Choice::Found(m, _) => m,
-                _ => {
-                    let args = self.args(sp, 0, n - 1);
-                    return Err(self.method_error(f, &args, world));
-                }
+            let whole = self.tuple_type(&sig)?;
+            let whole = self.rewrap_unionall(whole, which.w);
+            match self.invoked_method(whole, world)? {
+                Some(m) => m,
+                None => return Err(self.method_error_of(f, which, world)),
             }
         };
         let sig = self.mem.ld(method + 48);
         let sparams = match self.match_signature(&call, sig)? {
             Some(s) => s,
-            None => return Err(self.error("invoke: argument type error")),
+            None => {
+                let mut all = vec![f];
+                all.extend_from_slice(&args);
+                let given = self.new_tuple(&all)?;
+                return Err(self.type_error("invoke: argument type error", which.w, given));
+            }
         };
         let (code, _) = self.code_for(method, sparams, &call, world)?;
         self.enter(Found { ver, keys: 0, n: n as u32, code, sparams, method }, sp, n, world, ver)?;
         Ok(None)
     }
 
+    /// `Type{T} where T<:Tuple`, which is what `invoke` says that it wants.
+    fn any_tuple_type(&mut self) -> R<u64> {
+        let name = self.sym("T");
+        let any = self.known.any;
+        let last = self.wrap_vararg(any, 0, true, 0)?;
+        let tuples = self.tuple_type(&[last])?;
+        let v = self.make_typevar(name, self.bottom, tuples)?;
+        let t = self.apply_type(self.known.type_, &[v])?;
+        self.unionall(v, t)
+    }
+
     fn new_tuple_type_of(&mut self, items: &[u64]) -> R<u64> {
         self.tuple_type(items)
     }
 
-    fn modify_field(&mut self, x: Val, f: Val, op: Val, v: Val, sp: usize, world: u64) -> R<Option<Val>> {
-        let i = self.checked_field("modifyfield!", x, f, true)?;
+    fn modify_field(&mut self, (x, i): (Val, u64), op: Val, v: Val, sp: usize, world: u64) -> R<Option<Val>> {
         let old = match self.get_field(x, i)? {
             Some(old) => old,
             None => return Err(self.undef_ref()),

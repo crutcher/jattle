@@ -10,6 +10,7 @@ macro_rules! builtins {
         pub enum Builtin { Unknown, $($id,)* }
         /// The builtins by number: `ALL[b as usize] == b`.
         pub const ALL: &[Builtin] = &[Builtin::Unknown, $(Builtin::$id,)*];
+        const NAMES: &[&str] = &["", $($name,)*];
         pub fn builtin_of_name(name: &str) -> Builtin {
             match name { $($name => Builtin::$id,)* _ => Builtin::Unknown }
         }
@@ -46,6 +47,39 @@ enum Elements {
 
 const TRUE: u64 = 1;
 
+/// A memory order that wasn't given; the others are numbered as in rc1's `enum jl_memory_order`.
+const UNSPECIFIED: i32 = -2;
+const NOT_ATOMIC: i32 = 0;
+const UNORDERED: i32 = 1;
+
+/// How many arguments a builtin takes, at least and at most (the `JL_NARGS` of rc1's C), and the name that its message has.
+#[inline(always)]
+pub fn counts(b: Builtin) -> (u8, u8) {
+    use Builtin::*;
+    const ANY: u8 = 255;
+    match b {
+        Is | Subtype | Isa | TypeAssert | GetBindingType | MemoryNew | SetSuper | CompilerBarrier | SvecRef | EquivTypedef => (2, 2),
+        TypeOf | SizeOf | BitSizeOf | Throw | NFields | MemoryRefOffset | HasFreeTypevars | SvecLen | TaskResultType | DepwarnBinding => (1, 1),
+        IfElse | TypeVarNew | MemoryRefGet | ConstMemoryRefGet | MemoryRefUnset | MemoryRefIsAssigned | AbstractType => (3, 3),
+        CurrentScope => (0, 0),
+        ThrowMethodError | CallLatest | InvokeLatest | ApplyType | Applicable | ExprNew | ComputeSparams => (1, ANY),
+        ApplyIterate | InvokeInWorld | CallInWorld | CallInWorldTotal | Invoke => (2, ANY),
+        GetField | IsDefinedGlobal | Finalizer => (2, 4),
+        SetField | SwapField | SetGlobal | SwapGlobal | DeclareGlobal => (3, 4),
+        ModifyField | ModifyGlobal => (4, 5),
+        ReplaceField | ReplaceGlobal => (4, 6),
+        SetFieldOnce | SetGlobalOnce | Import => (3, 5),
+        FieldType | IsDefined | GetGlobal | DeclareConst | Using | TaskNew => (2, 3),
+        MemoryRefNew => (1, 3),
+        MemoryRefSet | MemoryRefSwap | PrimitiveType => (4, 4),
+        MemoryRefModify | MemoryRefSetOnce => (5, 5),
+        MemoryRefReplace => (6, 6),
+        StructType => (7, 7),
+        TypeBody => (1, 2),
+        Tuple | Svec | DefineMethod | DoNotDelete | Unknown => (0, ANY),
+    }
+}
+
 impl K {
     #[inline(always)]
     fn arg(&self, sp: usize, i: usize) -> Val {
@@ -62,22 +96,64 @@ impl K {
         out
     }
 
+    /// The error of a builtin called with too few or too many arguments.
+    #[inline(never)]
+    pub fn miscounted(&mut self, b: Builtin, n: usize) -> Stop {
+        let name = match b {
+            Builtin::ExprNew => "Expr",
+            Builtin::TypeVarNew => "TypeVar",
+            Builtin::IsDefinedGlobal => "isdefined",
+            Builtin::CallLatest => "invokelatest",
+            Builtin::CallInWorld => "invoke_in_world",
+            Builtin::ConstMemoryRefGet => "memoryrefget",
+            _ => NAMES[b as usize],
+        };
+        let (least, most) = counts(b);
+        match self.check_count(name, n, least as usize, most as usize) {
+            Err(e) => e,
+            Ok(()) => self.error("a count that is right"),
+        }
+    }
+
+    /// `jl_get_atomic_order_checked`: the place of a memory order among rc1's, for an access that loads, stores or does both.
+    fn order(&mut self, what: &str, v: Val, loads: bool, stores: bool) -> R<i32> {
+        self.check_type(what, v, self.known.symbol)?;
+        let i = match self.symbol_text(v.w).as_str() {
+            "not_atomic" => NOT_ATOMIC,
+            "unordered" if loads != stores => UNORDERED,
+            "monotonic" => 2,
+            "acquire" if loads => 4,
+            "release" if stores => 5,
+            "acquire_release" if loads && stores => 6,
+            "sequentially_consistent" => 7,
+            _ => return Err(self.atomic_error("invalid atomic ordering")),
+        };
+        Ok(i)
+    }
+
+    /// The orders of an access that may fail: for success (`given` if there is none) and for failure.
+    fn two_orders(&mut self, what: &str, sp: usize, n: usize, at: usize, given: i32) -> R<(i32, i32)> {
+        let success = if n > at { self.order(what, self.arg(sp, at), true, true)? } else { given };
+        let failure = if n > at + 1 { self.order(what, self.arg(sp, at + 1), true, false)? } else { success };
+        if failure > success {
+            return Err(self.atomic_error("invalid atomic ordering"));
+        }
+        Ok((success, failure))
+    }
+
     /// A builtin called with `n` arguments, which are in the registers after `sp`.
     pub fn builtin(&mut self, b: Builtin, sp: usize, n: usize, world: u64) -> R<Val> {
         use Builtin::*;
         match b {
             Is => {
-                self.check_count("===", n, 2, 2)?;
                 let (x, y) = (self.arg(sp, 0), self.arg(sp, 1));
                 let same = if x == y { true } else if x.t != y.t || self.held(x.t) { false } else { self.egal(x, y)? };
                 Ok(self.bool_(same))
             }
             TypeOf => {
-                self.check_count("typeof", n, 1, 1)?;
                 Ok(self.obj(self.arg(sp, 0).t))
             }
             Isa => {
-                self.check_count("isa", n, 2, 2)?;
                 let (x, t) = (self.arg(sp, 0), self.arg(sp, 1));
                 if x.t == t.w {
                     return Ok(self.bool_(true));
@@ -87,7 +163,6 @@ impl K {
                 Ok(self.bool_(r))
             }
             TypeAssert => {
-                self.check_count("typeassert", n, 2, 2)?;
                 let (x, t) = (self.arg(sp, 0), self.arg(sp, 1));
                 if x.t == t.w {
                     return Ok(x);
@@ -102,15 +177,11 @@ impl K {
                 self.new_tuple(&items)
             }
             IfElse => {
-                self.check_count("ifelse", n, 3, 3)?;
                 let c = self.arg(sp, 0);
                 self.check_type("ifelse", c, self.known.bool_)?;
                 Ok(self.arg(sp, if c.w == 0 { 2 } else { 1 }))
             }
             ApplyType => {
-                if n < 1 {
-                    return Err(self.argument_error("apply_type: too few arguments (expected 1)"));
-                }
                 let mut a = Vec::with_capacity(n);
                 let mut i = 0;
                 while i < n {
@@ -123,18 +194,16 @@ impl K {
             }
             MemoryRefNew => self.f_memoryrefnew(sp, n),
             MemoryRefGet | ConstMemoryRefGet => {
-                self.check_count("memoryrefget", n, 3, 3)?;
-                let (r, order) = (self.arg(sp, 0), self.arg(sp, 1));
-                self.memory_order("memoryrefget", r, order)?;
+                let r = self.arg(sp, 0);
+                self.memory_order("memoryrefget", sp, 1)?;
                 match self.memoryref_get(r)? {
                     Some(v) => Ok(v),
                     None => Err(self.undef_ref()),
                 }
             }
             MemoryRefSet => {
-                self.check_count("memoryrefset!", n, 4, 4)?;
-                let (r, v, order) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
-                self.memory_order("memoryrefset!", r, order)?;
+                let (r, v) = (self.arg(sp, 0), self.arg(sp, 1));
+                self.memory_order("memoryrefset!", sp, 2)?;
                 let e = self.param(self.tag(self.mem.ld(r.w + 8)), 1);
                 if e != self.known.any && v.t != e && !self.isa(v, e)? {
                     return Err(self.type_error("memoryrefset!", e, v));
@@ -143,32 +212,28 @@ impl K {
                 Ok(v)
             }
             MemoryRefIsAssigned => {
-                self.check_count("memoryref_isassigned", n, 3, 3)?;
-                let (r, order) = (self.arg(sp, 0), self.arg(sp, 1));
+                let r = self.arg(sp, 0);
                 self.check_type_named("memoryref_isassigned", r, self.memoryref_name)?;
                 if self.mem.ld(self.mem.ld(r.w + 8)) == 0 {
                     return Ok(self.bool_(false));
                 }
-                self.memory_order("memoryref_isassigned", r, order)?;
+                self.memory_order("memoryref_isassigned", sp, 1)?;
                 let set = self.memoryref_get(r)?.is_some();
                 Ok(self.bool_(set))
             }
             MemoryRefUnset => {
-                self.check_count("memoryrefunset!", n, 3, 3)?;
-                let (r, order) = (self.arg(sp, 0), self.arg(sp, 1));
-                self.memory_order("memoryrefunset!", r, order)?;
+                let r = self.arg(sp, 0);
+                self.memory_order("memoryrefunset!", sp, 1)?;
                 self.memoryref_unset(r)?;
                 Ok(self.nothing())
             }
             MemoryRefOffset => {
-                self.check_count("memoryrefoffset", n, 1, 1)?;
                 let r = self.arg(sp, 0);
                 self.check_type_named("memoryrefoffest", r, self.memoryref_name)?;
                 let i = self.memoryref_index(r);
                 Ok(self.int(i + 1))
             }
             MemoryNew => {
-                self.check_count("memorynew", n, 2, 2)?;
                 let (t, len) = (self.arg(sp, 0), self.arg(sp, 1));
                 if t.t != self.known.datatype || self.type_name(t.w) != self.memory_name {
                     return Err(self.type_error("memorynew", self.known.genericmemory, t));
@@ -177,7 +242,6 @@ impl K {
                 self.new_memory(t.w, len.w)
             }
             Subtype => {
-                self.check_count("<:", n, 2, 2)?;
                 let (x, y) = (self.arg(sp, 0), self.arg(sp, 1));
                 self.check_is_type("<:", x)?;
                 self.check_is_type("<:", y)?;
@@ -185,13 +249,11 @@ impl K {
                 Ok(self.bool_(r))
             }
             SizeOf => {
-                self.check_count("sizeof", n, 1, 1)?;
                 let v = self.arg(sp, 0);
                 let n = self.size_of(v)?;
                 Ok(self.int(n))
             }
             BitSizeOf => {
-                self.check_count("bitsizeof", n, 1, 1)?;
                 let v = self.arg(sp, 0);
                 let t = if self.is_kind(v.t) { v.w } else { v.t };
                 if !self.is_datatype(t) {
@@ -207,7 +269,6 @@ impl K {
                 }
             }
             Throw => {
-                self.check_count("throw", n, 1, 1)?;
                 Err(Stop::Throw(self.arg(sp, 0)))
             }
             ThrowMethodError => {
@@ -229,22 +290,26 @@ impl K {
             }
             SwapField | ReplaceField | SetFieldOnce => self.f_exchange_field(b, sp, n),
             FieldType => {
-                self.check_count("fieldtype", n, 2, 3)?;
+                if n == 3 {
+                    self.check_type("fieldtype", self.arg(sp, 2), self.known.bool_)?;
+                }
                 let (t, f) = (self.arg(sp, 0), self.arg(sp, 1));
                 let r = self.get_fieldtype(t, f, true)?;
                 Ok(self.unbox(r))
             }
             NFields => {
-                self.check_count("nfields", n, 1, 1)?;
                 let v = self.arg(sp, 0);
                 let n = self.nfields(v.t);
                 Ok(self.int(n))
             }
             IsDefined => {
-                self.check_count("isdefined", n, 2, 3)?;
+                let order = if n == 3 { self.order("isdefined", self.arg(sp, 2), true, false)? } else { UNSPECIFIED };
                 let (v, f) = (self.arg(sp, 0), self.arg(sp, 1));
                 if v.t == self.known.module {
                     self.check_type("isdefined", f, self.known.symbol)?;
+                    if order == NOT_ATOMIC {
+                        return Err(self.atomic_error("isdefined: module binding cannot be accessed non-atomically"));
+                    }
                     let r = self.is_defined_global(v.w, f.w, true, world)?;
                     return Ok(self.bool_(r));
                 }
@@ -257,50 +322,82 @@ impl K {
                 };
                 let r = match i {
                     Some(i) => {
-                        if n == 3 {
-                            let order = self.arg(sp, 2);
-                            self.field_order("isdefined", v.t, i, order)?;
-                        }
+                        self.read_order("isdefined", v.t, i, order)?;
                         self.get_field(v, i)?.is_some()
+                    }
+                    None if order != UNSPECIFIED => {
+                        return Err(self.atomic_error("isdefined: atomic ordering cannot be specified for nonexistent field"));
                     }
                     None => false,
                 };
                 Ok(self.bool_(r))
             }
             GetGlobal => {
-                self.check_count("getglobal", n, 2, 3)?;
+                let order = if n == 3 { self.order("getglobal", self.arg(sp, 2), true, false)? } else { UNSPECIFIED };
                 let (m, s) = (self.arg(sp, 0), self.arg(sp, 1));
                 self.check_type("getglobal", m, self.known.module)?;
                 self.check_type("getglobal", s, self.known.symbol)?;
+                if order == NOT_ATOMIC {
+                    return Err(self.atomic_error("getglobal: module binding cannot be read non-atomically"));
+                }
                 self.get_global(m, s.w, world)
             }
             IsDefinedGlobal => {
-                self.check_count("isdefined", n, 2, 4)?;
                 let (m, s) = (self.arg(sp, 0), self.arg(sp, 1));
                 self.check_type("isdefined", m, self.known.module)?;
                 self.check_type("isdefined", s, self.known.symbol)?;
+                if n >= 3 {
+                    self.check_type("isdefined", self.arg(sp, 2), self.known.bool_)?;
+                }
+                if n == 4 && self.order("isdefined", self.arg(sp, 3), true, false)? == NOT_ATOMIC {
+                    return Err(self.atomic_error("isdefined: module binding cannot be accessed non-atomically"));
+                }
                 let imports = n < 3 || self.arg(sp, 2).w & 1 == TRUE;
                 let r = self.is_defined_global(m.w, s.w, imports, world)?;
                 Ok(self.bool_(r))
             }
             SetGlobal => {
-                self.check_count("setglobal!", n, 3, 4)?;
-                let (m, s, v) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
-                self.check_type("setglobal!", m, self.known.module)?;
-                self.check_type("setglobal!", s, self.known.symbol)?;
-                let b = self.module_binding(m.w, s.w);
-                self.set_global(b, v, world)?;
+                let (b, v, _) = self.global_to_write("setglobal!", sp, n, 3)?;
+                self.set_global("setglobal!", b, v, world)?;
                 Ok(v)
             }
             SwapGlobal => {
-                let (m, s, v) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
-                let b = self.module_binding(m.w, s.w);
-                let old = self.get_global(m, s.w, world)?;
-                self.set_global(b, v, world)?;
-                Ok(old)
+                let (b, v, _) = self.global_to_write("swapglobal!", sp, n, 3)?;
+                self.may_set_global("swapglobal!", b, v, world)?;
+                let old = self.mem.ld(b + 8);
+                self.set_global("swapglobal!", b, v, world)?;
+                self.global_value(b, old, world)
+            }
+            ReplaceGlobal => {
+                let what = "replaceglobal!";
+                let (b, expected, failure) = self.global_to_write(what, sp, n, 4)?;
+                if failure == NOT_ATOMIC {
+                    return Err(self.atomic_error("replaceglobal!: module binding cannot be accessed non-atomically"));
+                }
+                let v = self.arg(sp, 3);
+                let t = self.may_set_global(what, b, v, world)?;
+                let old = self.mem.ld(b + 8);
+                let old = self.global_value(b, old, world)?;
+                let same = self.egal(old, expected)?;
+                if same {
+                    self.set_global(what, b, v, world)?;
+                }
+                self.cmpswap_result(t, old, same)
+            }
+            SetGlobalOnce => {
+                let what = "setglobalonce!";
+                let (b, v, failure) = self.global_to_write(what, sp, n, 3)?;
+                if failure == NOT_ATOMIC {
+                    return Err(self.atomic_error("setglobalonce!: module binding cannot be accessed non-atomically"));
+                }
+                self.may_set_global(what, b, v, world)?;
+                let fresh = self.mem.ld(b + 8) == 0;
+                if fresh {
+                    self.set_global(what, b, v, world)?;
+                }
+                Ok(self.bool_(fresh))
             }
             GetBindingType => {
-                self.check_count("get_binding_type", n, 2, 2)?;
                 let (m, s) = (self.arg(sp, 0), self.arg(sp, 1));
                 self.check_type("get_binding_type", m, self.known.module)?;
                 self.check_type("get_binding_type", s, self.known.symbol)?;
@@ -308,7 +405,6 @@ impl K {
                 Ok(self.obj(if t == 0 { self.known.any } else { t }))
             }
             DeclareGlobal => {
-                self.check_count("declare_global", n, 3, 4)?;
                 let (m, s, strong) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
                 self.check_type("declare_global", m, self.known.module)?;
                 self.check_type("declare_global", s, self.known.symbol)?;
@@ -323,7 +419,6 @@ impl K {
                 Ok(self.nothing())
             }
             DeclareConst => {
-                self.check_count("declare_const", n, 2, 3)?;
                 let (m, s) = (self.arg(sp, 0), self.arg(sp, 1));
                 self.check_type("declare_const", m, self.known.module)?;
                 self.check_type("declare_const", s, self.known.symbol)?;
@@ -339,7 +434,6 @@ impl K {
             }
             DefineMethod => self.f_define_method(sp, n),
             Import => {
-                self.check_count("_import", n, 3, 5)?;
                 let (to, from, asname) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
                 self.check_type("_import", to, self.known.module)?;
                 self.check_type("_import", from, self.known.module)?;
@@ -358,7 +452,6 @@ impl K {
                 Ok(self.nothing())
             }
             Using => {
-                self.check_count("_using", n, 2, 3)?;
                 let (to, from) = (self.arg(sp, 0), self.arg(sp, 1));
                 self.check_type("_using", to, self.known.module)?;
                 self.check_type("_using", from, self.known.module)?;
@@ -383,20 +476,25 @@ impl K {
                 Ok(Val { t: self.known.expr, w: e })
             }
             TypeVarNew => {
-                self.check_count("TypeVar", n, 3, 3)?;
                 let (name, lb, ub) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
                 self.check_type("TypeVar", name, self.known.symbol)?;
                 self.new_typevar(name.w, lb, ub)
             }
             HasFreeTypevars => {
-                self.check_count("has_free_typevars", n, 1, 1)?;
                 let v = self.arg(sp, 0);
                 let r = !self.held(v.t) && self.has_free_typevars(v.w);
                 Ok(self.bool_(r))
             }
             DoNotDelete => Ok(self.nothing()),
             CompilerBarrier => {
-                self.check_count("compilerbarrier", n, 2, 2)?;
+                let setting = self.arg(sp, 0);
+                self.check_type("compilerbarrier", setting, self.known.symbol)?;
+                match self.symbol_text(setting.w).as_str() {
+                    "type" | "const" | "conditional" | "blackbox" => {}
+                    _ => {
+                        return Err(self.error("The first argument of `compilerbarrier` must be either of `:type`, `:const`, `:conditional` or `:blackbox`."));
+                    }
+                }
                 Ok(self.arg(sp, 1))
             }
             // nothing is ever collected, so a finalizer that Julia would run at a collection doesn't run here
@@ -459,7 +557,7 @@ impl K {
                 Ok(self.bool_(r))
             }
             MemoryRefSwap | MemoryRefReplace | MemoryRefSetOnce => self.f_exchange_element(b, sp, n),
-            ComputeSparams | TaskNew | TaskResultType | DepwarnBinding | ModifyField | ModifyGlobal | ReplaceGlobal | SetGlobalOnce
+            ComputeSparams | TaskNew | TaskResultType | DepwarnBinding | ModifyField | ModifyGlobal
             | MemoryRefModify | ApplyIterate | CallLatest | InvokeLatest | InvokeInWorld | CallInWorld | CallInWorldTotal | Invoke
             | Unknown => {
                 let f = self.run.regs[sp];
@@ -694,47 +792,89 @@ impl K {
         }
     }
 
-    /// The checks of an access's memory order against its field: 0 for none given, 1 for `:not_atomic`, 2 for an atomic one.
-    fn order_class(&mut self, order: Val) -> R<u32> {
-        if order.t == self.known.bool_ {
-            return Ok(0);
+    fn read_order(&mut self, what: &str, t: u64, i: u64, order: i32) -> R<()> {
+        if order == UNSPECIFIED {
+            return Ok(());
         }
-        let name = self.symbol_text(order.w);
-        match name.as_str() {
-            "not_atomic" => Ok(1),
-            "unordered" | "monotonic" | "acquire" | "release" | "acquire_release" | "sequentially_consistent" => Ok(2),
-            _ => Err(self.atomic_error("invalid atomic ordering")),
-        }
-    }
-
-    fn field_order(&mut self, what: &str, t: u64, i: u64, order: Val) -> R<()> {
-        let c = self.order_class(order)?;
         let atomic = self.is_atomic_field(t, i);
-        if !atomic && c == 2 {
+        if !atomic && order != NOT_ATOMIC {
             return Err(self.atomic_error(&format!("{}: non-atomic field cannot be accessed atomically", what)));
         }
-        if atomic && c == 1 {
+        if atomic && order == NOT_ATOMIC {
             return Err(self.atomic_error(&format!("{}: atomic field cannot be accessed non-atomically", what)));
         }
         Ok(())
     }
 
+    fn write_order(&mut self, what: &str, t: u64, i: u64, order: i32) -> R<()> {
+        let atomic = self.is_atomic_field(t, i);
+        if atomic && order == NOT_ATOMIC {
+            return Err(self.atomic_error(&format!("{}: atomic field cannot be written non-atomically", what)));
+        }
+        if !atomic && order != NOT_ATOMIC {
+            return Err(self.atomic_error(&format!("{}: non-atomic field cannot be written atomically", what)));
+        }
+        Ok(())
+    }
+
+    /// The arguments of a builtin that writes a global, checked: its binding, the third argument, and the order for a failure.
+    pub fn global_to_write(&mut self, what: &str, sp: usize, n: usize, at: usize) -> R<(u64, Val, i32)> {
+        let (success, failure) = if what == "setglobal!" {
+            let o = if n > at { self.order(what, self.arg(sp, at), false, true)? } else { 5 };
+            (o, o)
+        } else {
+            self.two_orders(what, sp, n, at, 5)?
+        };
+        let (m, s) = (self.arg(sp, 0), self.arg(sp, 1));
+        self.check_type(what, m, self.known.module)?;
+        self.check_type(what, s, self.known.symbol)?;
+        if success == NOT_ATOMIC {
+            return Err(self.atomic_error(&format!("{}: module binding cannot be written non-atomically", what)));
+        }
+        Ok((self.module_binding(m.w, s.w), self.arg(sp, 2), failure))
+    }
+
+    /// The object and the field of `modifyfield!`, checked with its memory order.
+    pub fn field_to_modify(&mut self, sp: usize, n: usize) -> R<(Val, u64)> {
+        let what = "modifyfield!";
+        let order = if n == 5 { self.order(what, self.arg(sp, 4), true, true)? } else { NOT_ATOMIC };
+        let (x, f) = (self.arg(sp, 0), self.arg(sp, 1));
+        let i = self.checked_field(what, x, f, true)?;
+        self.write_order(what, x.t, i, order)?;
+        Ok((x, i))
+    }
+
+    /// What a global holds, or the error that it isn't defined.
+    pub fn global_value(&mut self, b: u64, held: u64, world: u64) -> R<Val> {
+        if held != 0 {
+            return Ok(self.unbox(held));
+        }
+        let r = self.mem.ld(b);
+        let m = self.obj(self.mem.ld(r));
+        Err(self.undef_var(self.mem.ld(r + 8), world, m))
+    }
+
     #[inline(always)]
     fn f_getfield(&mut self, sp: usize, n: usize, world: u64) -> R<Val> {
-        if n < 2 || n > 4 {
-            self.check_count("getfield", n, 2, 4)?;
-        }
         let (v, f) = (self.arg(sp, 0), self.arg(sp, 1));
+        let mut order = UNSPECIFIED;
+        if n >= 3 {
+            let given = self.arg(sp, 2);
+            if n == 4 {
+                self.check_type("getfield", given, self.known.symbol)?;
+                self.check_type("getfield", self.arg(sp, 3), self.known.bool_)?;
+            }
+            if given.t != self.known.bool_ {
+                order = self.order("getfield", given, true, false)?;
+            }
+        }
         if v.t == self.known.module {
             self.check_type("getglobal", f, self.known.symbol)?;
             return self.get_global(v, f.w, world);
         }
         let i = self.checked_field("getfield", v, f, false)?;
-        if n >= 3 {
-            let order = self.arg(sp, 2);
-            if order.t != self.known.bool_ {
-                self.field_order("getfield", v.t, i, order)?;
-            }
+        if order != UNSPECIFIED {
+            self.read_order("getfield", v.t, i, order)?;
         }
         match self.get_field(v, i)? {
             Some(x) => Ok(x),
@@ -743,31 +883,16 @@ impl K {
     }
 
     fn f_setfield(&mut self, sp: usize, n: usize) -> R<Val> {
-        self.check_count("setfield!", n, 3, 4)?;
         let (v, f, x) = (self.arg(sp, 0), self.arg(sp, 1), self.arg(sp, 2));
+        let order = if n == 4 { self.order("setfield!", self.arg(sp, 3), false, true)? } else { NOT_ATOMIC };
         let i = self.checked_field("setfield!", v, f, true)?;
-        self.write_order("setfield!", v.t, i, if n == 4 { Some(self.arg(sp, 3)) } else { None })?;
+        self.write_order("setfield!", v.t, i, order)?;
         let ft = self.field_type(v.t, i)?;
         if ft != self.known.any && ft != x.t && !self.isa(x, ft)? {
             return Err(self.type_error("setfield!", ft, x));
         }
         self.put_field(v.t, v.w, i, x)?;
         Ok(x)
-    }
-
-    fn write_order(&mut self, what: &str, t: u64, i: u64, order: Option<Val>) -> R<()> {
-        let c = match order {
-            Some(o) => self.order_class(o)?,
-            None => 1,
-        };
-        let atomic = self.is_atomic_field(t, i);
-        if atomic && c == 1 {
-            return Err(self.atomic_error(&format!("{}: atomic field cannot be written non-atomically", what)));
-        }
-        if !atomic && c == 2 {
-            return Err(self.atomic_error(&format!("{}: non-atomic field cannot be written atomically", what)));
-        }
-        Ok(())
     }
 
     /// `(old, success)` as Julia names it: a `NamedTuple` or a tuple, by the declared result of `jl_apply_cmpswap_type`.
@@ -782,15 +907,18 @@ impl K {
     }
 
     fn f_exchange_field(&mut self, b: Builtin, sp: usize, n: usize) -> R<Val> {
-        let (what, least, most) = match b {
-            Builtin::SwapField => ("swapfield!", 3, 4),
-            Builtin::ReplaceField => ("replacefield!", 4, 6),
-            _ => ("setfieldonce!", 3, 5),
+        let (what, least) = match b {
+            Builtin::SwapField => ("swapfield!", 3),
+            Builtin::ReplaceField => ("replacefield!", 4),
+            _ => ("setfieldonce!", 3),
         };
-        self.check_count(what, n, least, most)?;
+        let (success, failure) = self.two_orders(what, sp, n, least, NOT_ATOMIC)?;
         let (v, f) = (self.arg(sp, 0), self.arg(sp, 1));
         let i = self.checked_field(what, v, f, true)?;
-        self.write_order(what, v.t, i, if n > least { Some(self.arg(sp, least)) } else { None })?;
+        self.write_order(what, v.t, i, success)?;
+        if b != Builtin::SwapField {
+            self.read_order(what, v.t, i, failure)?;
+        }
         let ft = self.field_type(v.t, i)?;
         let x = self.arg(sp, least - 1);
         if b != Builtin::ReplaceField && !self.isa(x, ft)? {
@@ -1060,7 +1188,6 @@ impl K {
     }
 
     fn f_memoryrefnew(&mut self, sp: usize, n: usize) -> R<Val> {
-        self.check_count("memoryrefnew", n, 1, 3)?;
         let r = self.arg(sp, 0);
         let is_memory = self.type_name(r.t) == self.memory_name;
         if n == 1 {
@@ -1108,21 +1235,46 @@ impl K {
         }
     }
 
-    fn memory_order(&mut self, what: &str, r: Val, order: Val) -> R<()> {
+    /// The checks of a reference into a memory, of the memory orders at `at` (one, or two for `memoryrefreplace!` and
+    /// `memoryrefsetonce!`), and of the mark after them.
+    pub fn memory_order(&mut self, what: &str, sp: usize, at: usize) -> R<()> {
+        let r = self.arg(sp, 0);
         self.check_type_named(what, r, self.memoryref_name)?;
+        let order = self.arg(sp, at);
         self.check_type(what, order, self.known.symbol)?;
+        let two = what == "memoryrefreplace!" || what == "memoryrefsetonce!";
+        let failure = self.arg(sp, at + 1);
+        if two {
+            self.check_type(what, failure, self.known.symbol)?;
+        }
+        self.check_type(what, self.arg(sp, at + 1 + two as usize), self.known.bool_)?;
+        let reads = what == "memoryrefget" || what == "memoryref_isassigned";
+        let loads = what != "memoryrefset!" && what != "memoryrefunset!";
+        let verb = if reads { "accessed" } else { "written" };
         let m = self.mem.ld(r.w + 8);
         let kind = self.param(self.tag(m), 0);
-        if kind != order.w || self.symbol_text(kind) != "not_atomic" {
-            let c = self.order_class(order)?;
-            let writes = what != "memoryrefget" && what != "memoryref_isassigned";
-            let verb = if writes { "written" } else { "accessed" };
-            let atomic = self.symbol_text(kind) == "atomic";
-            if atomic && c == 1 {
+        if self.run.not_atomic == 0 {
+            self.run.not_atomic = self.sym("not_atomic");
+        }
+        if kind == self.run.not_atomic {
+            if two && failure.w != kind {
+                return Err(self.atomic_error("invalid atomic ordering"));
+            }
+            if order.w != kind {
+                self.order(what, order, loads, !reads)?;
+                return Err(self.atomic_error(&format!("{}: non-atomic memory cannot be {} atomically", what, verb)));
+            }
+        } else {
+            let success = self.order(what, order, loads, !reads)?;
+            let failed = if two { self.order(what, failure, true, false)? } else { success };
+            if failed > success {
+                return Err(self.atomic_error("invalid atomic ordering"));
+            }
+            if success == NOT_ATOMIC {
                 return Err(self.atomic_error(&format!("{}: atomic memory cannot be {} non-atomically", what, verb)));
             }
-            if !atomic && c == 2 {
-                return Err(self.atomic_error(&format!("{}: non-atomic memory cannot be {} atomically", what, verb)));
+            if failed == NOT_ATOMIC {
+                return Err(self.atomic_error(&format!("{}: atomic memory cannot be accessed non-atomically", what)));
             }
         }
         if self.mem.ld(m) == 0 {
@@ -1208,15 +1360,13 @@ impl K {
     }
 
     fn f_exchange_element(&mut self, b: Builtin, sp: usize, n: usize) -> R<Val> {
-        let (what, count, order_at) = match b {
-            Builtin::MemoryRefSwap => ("memoryrefswap!", 4, 2),
-            Builtin::MemoryRefReplace => ("memoryrefreplace!", 6, 3),
-            _ => ("memoryrefsetonce!", 5, 2),
+        let (what, order_at) = match b {
+            Builtin::MemoryRefSwap => ("memoryrefswap!", 2),
+            Builtin::MemoryRefReplace => ("memoryrefreplace!", 3),
+            _ => ("memoryrefsetonce!", 2),
         };
-        self.check_count(what, n, count, count)?;
         let r = self.arg(sp, 0);
-        let order = self.arg(sp, order_at);
-        self.memory_order(what, r, order)?;
+        self.memory_order(what, sp, order_at)?;
         let e = self.param(self.tag(self.mem.ld(r.w + 8)), 1);
         let x = self.arg(sp, order_at - 1);
         if !self.isa(x, e)? {
