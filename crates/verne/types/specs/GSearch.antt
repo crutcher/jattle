@@ -24,15 +24,17 @@
 -- whose lists go by `each`; a new node is put into the store part alone (`zoom` through `store_lens`).
 from Prim.Native.Nat use ℕ, suc, zero
 from RattleGenerated.Prelude use ⊤
-from native.Bool use ltb
+from native.Bool use eqb, ltb
 from native.List use get_elem?, length, replicate
-from std.Bool use cond, false
+from std.Bool use cond, false, true
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from std.Path use refl, ◌≡◌
-from Rattle.types.types use Node, Decl, gstore-GNode, GUnion, GTuple, GVararg, gsets-Verdict, GaveUp, Ty, Tuple, Vararg, Union, Intern
+from Rattle.types.types use Node, Decl, gstore-GNode, GUnion, GTuple, GVararg, gsets-Verdict, GaveUp, Ty, Tuple, Vararg, Union, Intern,
+    All, gsets-Put, Find, Yes, No
 from Rattle.types.specs.GStore use put_g
-from Rattle.types.specs.GSets use try_env, put_a
+from Rattle.types.specs.GSets use try_env, put_a, close_at, fail_a, step_opt, occurs, memOpen
+from Rattle.types.specs.Sets use Value, valid
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, each
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
 use Rattle.types.specs.GMatch as sm
@@ -190,3 +192,56 @@ search_at lb (suc k) st ds g a b cs =
 -- in each.
 abbrev pub search : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
 search budget st ds g a b = search_at budget budget st ds g a b []
+
+-- ---- ∀ variables on the left (layer 3, #1385)
+
+-- Julia's `subtype_unionall` with `R = 0` and `subtype_left_var` (subtype.c S:1148): a left binder under
+-- `<:` reads its upper bound. Here an open `a`'s run of binders is closed by their upper bounds, each
+-- closed under the values before it (innermost first in `σ`, as `close_at` reads them), and the closed
+-- result goes to the search. That loses no value of `a` when each binder occurs only covariantly in what
+-- follows it (a value of the body under a smaller type is one under the upper bound), or when its bounds
+-- close to one type (its only value). Any other binder stops the closing, and the search gives up. A
+-- binder in a later binder's bounds counts as invariant there (`occurs`).
+
+-- Node `n` at handle `h`, with its run of binders closed by their upper bounds, `R` for the rest.
+abbrev pub upper_node : (List ℕ → ℕ → St (List Node) ⊤ ℕ) → gsets-Put → ℕ → List Decl → List gstore-GNode → List ℕ → ℕ
+    → gstore-GNode → St (List Node) ⊤ ℕ
+upper_node R m f ds g σ h (All x l u b) =
+  bind (close_at m f ds g σ u) (λ cu. cond (eqb (occurs f g b 0 false).1 0) (R (cu ∷ σ) b)
+    (bind (close_at m f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a)))
+upper_node R m f ds g σ h n = close_at m (suc f) ds g σ h
+
+-- Handle `h` with its run of binders closed by their upper bounds under `σ`, in at most `f` steps, nodes
+-- put by mode `m`.
+abbrev pub upper_at : gsets-Put → ℕ → List Decl → List gstore-GNode → List ℕ → ℕ → St (List Node) ⊤ ℕ
+upper_at m zero ds g σ h s = (stop tt, s)
+upper_at m (suc f) ds g σ h s = elim (get_elem? g h) [
+  | some n ↦ upper_node (λ σ2 h2. upper_at m f ds g σ2 h2) m f ds g σ h n s
+  | none ↦ (stop tt, s)
+]
+
+-- `a` closed by its upper bounds by `Find`, in the store as it is.
+abbrev pub upper_found : List Decl → List gstore-GNode → ℕ → List Node → Option ℕ
+upper_found ds g a st = step_opt (upper_at Find (length g) ds g [] a st).0
+
+-- The search's verdict on the closed `c`, for the open `a`: a `Yes` stands where `a` closes to `c` again
+-- in the store the search left; anything else gives up (a `No` for `c` says nothing of the smaller `a`).
+abbrev pub confirm : List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node → gsets-Verdict × List Node
+confirm ds g a c (Yes env, st) = elim (upper_found ds g a st) [ | some c2 ↦ cond (eqb c2 c) (Yes env, st) (GaveUp, st) | none ↦ (GaveUp, st) ]
+confirm ds g a c (v, st) = (GaveUp, st)
+
+-- `a <: b` for an open `a`: `a` closed by its upper bounds (interned), then searched.
+abbrev pub search_open : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
+search_open budget st ds g a b =
+  let u = upper_at Intern (length g) ds g [] a st in
+  elim u.0 [ | done c ↦ confirm ds g a c (search budget u.1 ds g c b) | stop e ↦ (GaveUp, u.1) ]
+
+-- `a <: b` with both sides open: every value of `a` is a value of `b`.
+abbrev pub subGo : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → ℕ → Type 0
+subGo st ds g ρ a b = (v : Value) → valid ds v ≡ true → memOpen st ds g ρ [] v a → memOpen st ds g ρ [] v b
+
+-- What a verdict on an open `a` promises, as `verdict_ok` does for a closed one.
+abbrev pub verdict_open : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → ℕ → gsets-Verdict → Type 0
+verdict_open st ds g ρ a b (Yes env) = subGo st ds g ρ a b
+verdict_open st ds g ρ a b No = subGo st ds g ρ a b → ⊥
+verdict_open st ds g ρ a b GaveUp = ⊤

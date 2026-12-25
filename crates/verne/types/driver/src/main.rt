@@ -2,7 +2,7 @@
 
 use driver::{hex_text, lines, put_hex_bytes, read_all, words, write_all};
 use types::builtins::{BOOL, DATATYPE, FLOAT64, INT64, INT8, INTEGER, NOTHING, NUMBER, REAL, SIGNED, TYPEEQ, TYPENAME_ABSTRACTARRAY, TYPEOFBOTTOM, UNION, UNIONALL, UNITRANGE_INT64};
-use types::gsearch::search;
+use types::gsearch::{search, search_open};
 use types::gsets::Verdict;
 use types::gstore::{intern_g, GArg, GNode};
 use types::normal::{tuple_of, union_of};
@@ -382,16 +382,33 @@ fn idem(prog: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// A binder's bounds by its code: 0 none, 1 `<:Integer`, 2 `>:Integer`.
+/// A binder's bounds by its code: 0 none, 1 `<:Integer`, 2 `>:Integer`, 3 `Int64<:T<:Int64` (#1385).
 fn bounds(store: &mut Vec<Node>, code: u8) -> (u32, u32) {
     let any = intern(store, Node::Any) as u32;
     let bottom = intern(store, Node::Bottom) as u32;
     let integer = intern(store, Node::Nominal(INTEGER)) as u32;
+    let int = intern(store, Node::Nominal(INT64)) as u32;
     match code {
         1 => (bottom, integer),
         2 => (integer, any),
+        3 => (int, int),
         _ => (bottom, any),
     }
+}
+
+/// `body` wrapped in a run of binders with the bound codes `codes`, outermost first (`T1`, `T2`, …).
+fn wrap_binders(store: &mut Vec<Node>, g: &mut Vec<GNode>, codes: &[u8], body: u32) -> u32 {
+    let mut body = body;
+    let mut k = codes.len();
+    while k > 0 {
+        k -= 1;
+        let (l, u) = bounds(store, codes[k]);
+        let lc = intern_g(g, GNode::Closed(l)) as u32;
+        let uc = intern_g(g, GNode::Closed(u)) as u32;
+        let name = vec![b'T', b'1' + k as u8];
+        body = intern_g(g, GNode::All(name, lc, uc, body)) as u32;
+    }
+    body
 }
 
 /// An open body (#1230): leaves as in `build` (closed, in `store`), binder `k` outermost first
@@ -471,19 +488,11 @@ fn subenv_op(prog: &[u8], out: &mut Vec<u8>) {
         return
     };
     let mut g: Vec<GNode> = Vec::new();
-    let Some(mut body) = build_open(&prog[sep + 1..], n, &mut store, &mut g) else {
+    let Some(body) = build_open(&prog[sep + 1..], n, &mut store, &mut g) else {
         out.extend_from_slice(b"error");
         return
     };
-    let mut k = n;
-    while k > 0 {
-        k -= 1;
-        let (l, u) = bounds(&mut store, prog[1 + k]);
-        let lc = intern_g(&mut g, GNode::Closed(l)) as u32;
-        let uc = intern_g(&mut g, GNode::Closed(u)) as u32;
-        let name = vec![b'T', b'1' + k as u8];
-        body = intern_g(&mut g, GNode::All(name, lc, uc, body)) as u32;
-    }
+    let body = wrap_binders(&mut store, &mut g, &prog[1..1 + n], body);
     match search(&mut store, &ds, &g, a, body) {
         Verdict::Yes(env) => {
             out.extend_from_slice(b"yes");
@@ -494,6 +503,44 @@ fn subenv_op(prog: &[u8], out: &mut Vec<u8>) {
                 put_hex_bytes(out, &shown);
             }
         }
+        Verdict::No => out.extend_from_slice(b"no"),
+        Verdict::GaveUp => out.extend_from_slice(b"refused"),
+    }
+}
+
+/// One side of `subopen`: `n` (from `min` to 2), each binder's bound code, outermost first, and an open
+/// program for the body (`build_open`); the body wrapped in its binders.
+fn open_side(p: &[u8], min: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) -> Option<u32> {
+    let &n0 = p.first()?;
+    let n = n0 as usize;
+    if n < min || n > 2 || p.len() < 1 + n {
+        return None;
+    }
+    let body = build_open(&p[1 + n..], n, store, g)?;
+    Some(wrap_binders(store, g, &p[1..1 + n], body))
+}
+
+/// `subopen p` (#1385): `p` is the left side (1 or 2 binders, see `open_side`), the byte 255, and the
+/// right side (0 to 2 binders). Prints `yes` where `gsearch::search_open` shows `a <: b`, `refused` where
+/// it gives up, `error` for a program it can't read.
+fn subopen_op(prog: &[u8], out: &mut Vec<u8>) {
+    let ds = builtins();
+    let Some(sep) = prog.iter().position(|&b| b == 255) else {
+        out.extend_from_slice(b"error");
+        return
+    };
+    let mut store: Vec<Node> = Vec::new();
+    let mut g: Vec<GNode> = Vec::new();
+    let Some(a) = open_side(&prog[..sep], 1, &mut store, &mut g) else {
+        out.extend_from_slice(b"error");
+        return
+    };
+    let Some(b) = open_side(&prog[sep + 1..], 0, &mut store, &mut g) else {
+        out.extend_from_slice(b"error");
+        return
+    };
+    match search_open(&mut store, &ds, &g, a, b) {
+        Verdict::Yes(_) => out.extend_from_slice(b"yes"),
         Verdict::No => out.extend_from_slice(b"no"),
         Verdict::GaveUp => out.extend_from_slice(b"refused"),
     }
@@ -527,6 +574,8 @@ fn respond(src: &[u8]) -> Vec<u8> {
             dispatch_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else if op == b"subenv" {
             subenv_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
+        } else if op == b"subopen" {
+            subopen_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else if op == b"idem" {
             idem(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else {

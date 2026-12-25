@@ -1765,6 +1765,74 @@ def gen_subenv_program(c):
     return int.from_bytes(bytes(out), "big")
 
 
+# Leaves for `subopen`, and the supertypes a right side may widen each to.
+SUBOPEN_LEAVES = [INT64, INTEGER, BOOL, FLOAT64]
+SUBOPEN_UP = {INT64: [INT64, INTEGER, REAL, ANY], INTEGER: [INTEGER, REAL, ANY], BOOL: [BOOL, INTEGER, ANY],
+              FLOAT64: [FLOAT64, REAL, ANY]}
+
+
+def subopen_element(c, n, i):
+    """A `subopen` side's element as a shape: a binder (`"b"`), a leaf (`"l"`), a union of a binder
+    and a leaf (`"u"`), or `AbstractVector{}` of a binder (`"vb"`) or a leaf (`"vl"`). The first `n`
+    elements mention each of the `n` binders."""
+    b = i if i < n else c.draw(n - 1) if n else None
+    x = SUBOPEN_LEAVES[c.draw(len(SUBOPEN_LEAVES) - 1)]
+    k = c.draw(5) if b is not None else 1 + c.draw(1) * 3
+    return [("b", b, x), ("b", b, x), ("l", b, x), ("u", b, x), ("vb", b, x), ("vl", b, x)][k] if b is not None \
+        else [("l", b, x), ("vl", b, x)][k // 4]
+
+
+def subopen_bytes(el):
+    k, b, x = el
+    return {"b": [BINDER + (b or 0)], "l": [x], "u": [BINDER + (b or 0), x, UNION_OF + 2],
+            "vb": [BINDER + (b or 0), ABSTRACTVECTOR], "vl": [x, ABSTRACTVECTOR]}[k]
+
+
+def subopen_widen(c, el, nb):
+    """A right element over a left one, mostly one that holds it: a leaf widened, a binder as one of
+    the right's binders or `Any`, an invariant part as it is or over a right binder; now and then any."""
+    k, b, x = el
+    rb = c.draw(nb - 1) if nb else None
+    if c.draw(5) == 0:
+        return subopen_element(c, nb, nb)
+    if k == "l":
+        up = SUBOPEN_UP[x]
+        return ("l", None, up[c.draw(len(up) - 1)]) if rb is None or c.draw(2) else ("b", rb, x)
+    if k in ("b", "u"):
+        if rb is not None and c.draw(2):
+            return ("b", rb, x) if k == "b" or c.draw(1) else ("u", rb, x)
+        return ("l", None, ANY)
+    if k == "vl":
+        return ("vl", None, x) if rb is None or c.draw(1) else ("vb", rb, x)
+    return ("vb", rb, x) if rb is not None else ("vl", None, INT64)
+
+
+def gen_subopen_program(c):
+    """A `subopen` case (#1385): a left side with 1 or 2 ∀ binders (bound codes none, `<:Integer`,
+    `>:Integer`, `Int64<:T<:Int64`), 255, and a right side with 0 to 2 binders. Each side is a tuple
+    of 1 to 3 elements, or now and then a bare `AbstractVector{}`; the right side's elements mostly
+    widen the left's (`subopen_widen`), so that `a <: b` holds about as often as not."""
+    na, nb = 1 + c.draw(1), c.draw(2)
+    m = max(na, 1 + c.draw(2))
+    codes = lambda n: [[0, 0, 1, 2, 3][c.draw(4)] for _ in range(n)]
+    left = [subopen_element(c, na, i) for i in range(m)]
+    right = [subopen_widen(c, el, nb) for el in left]
+    # The right side mentions each of its binders.
+    for i in range(nb):
+        if not any(r[1] == i and r[0] in ("b", "u", "vb") for r in right):
+            right.append(("b", i, INT64))
+    if len(right) > 4:
+        right = right[:4]
+    out = bytearray([na] + codes(na))
+    if c.draw(7) == 0:
+        out += bytes([BINDER, ABSTRACTVECTOR])
+    else:
+        out += b"".join(bytes(subopen_bytes(el)) for el in left) + bytes([TUPLE_OF + m])
+    out += bytes([SEP, nb] + [[0, 0, 0, 0, 1, 3][c.draw(5)] for _ in range(nb)])
+    out += b"".join(bytes(subopen_bytes(el)) for el in right) + bytes([TUPLE_OF + len(right)])
+    return int.from_bytes(bytes(out), "big")
+
+
 # Leaves for specificity, most telling first: the numeric tower, `Any`, then the kinds and the rest.
 MS_LEAVES = [INT64, INTEGER, REAL, ANY, SIGNED, FLOAT64, INT8, DATATYPE, UNION_T, TYPEOFBOTTOM, TYPEEQ, UNIONALL,
              BOOL, NOTHING, NUMBER, BOTTOM]
@@ -1988,7 +2056,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -2074,6 +2142,7 @@ CRATES = {
             "flags": ["rangeprog"],
             "layout": ["typeprog"],
             "subenv": ["subenvprog"],
+            "subopen": ["subopenprog"],
         },
     },
     "lower": {
