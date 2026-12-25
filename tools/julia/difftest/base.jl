@@ -90,6 +90,15 @@ const OPS = Dict(
     catch e
         e isa DomainError ? bytes2hex(codeunits(e.msg)) : rethrow()
     end,
+    # `hash` (#1543), from a seed `h`: of a `UInt64`, an `Int64` and a `Bool`; `hash_integer` of a signed
+    # integer, through `Int64`'s method when it fits and `BigInt`'s when not; `hash_bytes` of `n` bytes of `v`.
+    "hashu" => (a, h) -> hash(UInt64(a), UInt64(h)),
+    "hashi" => (a, h) -> hash(i64(a), UInt64(h)),
+    "hashb" => (a, h) -> hash(isodd(a), UInt64(h)),
+    "hashint" => (x, h) -> typemin(Int64) <= x <= typemax(Int64) ?
+        Base.hash_integer(Int64(x), UInt64(h)) : Base.hash_integer(x, UInt64(h)),
+    "hashbytes" => (n, v, s) -> Base.hash_bytes(UInt8[(v >> (8 * (i - 1))) & 0xff for i in 1:Int(n)], UInt64(s),
+        Base.HASH_SECRET),
     "ilt" => (a, b) -> i64(a) < i64(b),
     "ishl" => (a, b) -> word(i64(a) << i64(b)),
     "isshr" => (a, b) -> word(i64(a) >> i64(b)),

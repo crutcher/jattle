@@ -1,0 +1,154 @@
+-- Julia's `hash` (#1543, RFC 08 §2, ADR 0008), transcribed from base/hashing.jl at v1.14.0-rc1 (the
+-- branch verne/base-1.14.0-rc1 of the Julia checkout), on 64-bit words: a word is a ℕ below 2^64, and
+-- `*%`, `-%` and `+%` are their results mod 2^64. Each definition names the lines it transcribes.
+-- `hash` of numbers is Exact (ADR 0008): these are the values Julia prints, bit for bit.
+from Prim.Native.Nat use ℕ, log2, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from RattleGenerated.Prelude use bit_xor, bit_or
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+abbrev pub W : ℕ
+W = 2 ^ 64
+
+-- `HASH_SEED` and `HASH_SECRET` (hashing.jl:3-9), in decimal.
+abbrev pub hash_seed : ℕ
+hash_seed = 13679853920966426665
+
+abbrev pub secret1 : ℕ
+secret1 = 3257665815644502181
+
+abbrev pub secret2 : ℕ
+secret2 = 10067880064238660809
+
+abbrev pub secret3 : ℕ
+secret3 = 5418857496715711651
+
+abbrev pub secret4 : ℕ
+secret4 = 12297829382473034410
+
+-- `mul_parts` and `hash_mix` (hashing.jl:49-53): the high and low words of the 128-bit product, xored.
+abbrev pub mul_hi : ℕ → ℕ → ℕ
+mul_hi a b = a * b / W
+
+abbrev pub mul_lo : ℕ → ℕ → ℕ
+mul_lo a b = a * b % W
+
+abbrev pub mix : ℕ → ℕ → ℕ
+mix a b = bit_xor (mul_hi a b) (mul_lo a b)
+
+-- `hash_mix_linear` (hashing.jl:56): `3 *% h -% x`.
+abbrev pub mix_linear : ℕ → ℕ → ℕ
+mix_linear x h = (3 * h % W + (W - x)) % W
+
+-- `hash_finalizer` (hashing.jl:57-62), in its three steps.
+abbrev pub fin1 : ℕ → ℕ
+fin1 x = bit_xor x (x / 2 ^ 32)
+
+abbrev pub fin2 : ℕ → ℕ
+fin2 x = x * 7162177291856163431 % W
+
+abbrev pub fin3 : ℕ → ℕ
+fin3 x = bit_xor x (x / 2 ^ 33)
+
+abbrev pub finalizer : ℕ → ℕ
+finalizer x = fin3 (fin2 (fin1 x))
+
+-- `hash(x::UInt64, h)` (hashing.jl:75), and so `hash(x::Int64, h)` of its word (:76) and of a `Bool`
+-- (:77, through `Int64`).
+abbrev pub hash_uint64 : ℕ → ℕ → ℕ
+hash_uint64 x h = finalizer (mix_linear x h)
+
+abbrev pub hash_bool : Bool → ℕ → ℕ
+hash_bool b h = hash_uint64 (cond b 1 0) h
+
+-- `load_le_array` (hashing.jl:390-408): `k` bytes from place `i`, the first the lowest.
+abbrev pub le : List ℕ → ℕ → ℕ → ℕ
+le bs i zero = 0
+le bs i (suc k) = get_or bs i 0 + 256 * le bs (suc i) k
+
+abbrev pub le64 : List ℕ → ℕ → ℕ
+le64 bs i = le bs i 8
+
+-- The 48-byte rounds of `hash_bytes` (hashing.jl:441-458): `r` rounds from place `pos`, of the three
+-- running words `seed`, `see1` and `see2`.
+abbrev pub rounds : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × ℕ × ℕ
+rounds bs pos zero s s1 s2 = (s, s1, s2)
+rounds bs pos (suc r) s s1 s2 =
+  rounds bs (pos + 48) r
+    (mix (bit_xor (le64 bs pos) secret1) (bit_xor (le64 bs (pos + 8)) s))
+    (mix (bit_xor (le64 bs (pos + 16)) secret2) (bit_xor (le64 bs (pos + 24)) s1))
+    (mix (bit_xor (le64 bs (pos + 32)) secret3) (bit_xor (le64 bs (pos + 40)) s2))
+
+-- How many rounds a buffer of `n > 48` bytes takes (`while i > 48; i -= 48`), and what is left of `i`.
+abbrev pub round_count : ℕ → ℕ
+round_count n = (n - 1) / 48
+
+-- The seed after the rounds: unchanged unless there were some (hashing.jl:439-460).
+abbrev pub after_rounds : List ℕ → ℕ → ℕ
+after_rounds bs s =
+  cond (ltb 48 (length bs))
+    (bit_xor (bit_xor (rounds bs 0 (round_count (length bs)) s s s).0 (rounds bs 0 (round_count (length bs)) s s s).1)
+      (rounds bs 0 (round_count (length bs)) s s s).2)
+    s
+
+-- The rest of a long buffer, `i` bytes at `pos` (hashing.jl:461-471): one or two more mixes.
+abbrev pub tail_seed : List ℕ → ℕ → ℕ → ℕ → ℕ
+tail_seed bs pos i s =
+  cond (ltb 16 i)
+    (cond (ltb 32 i)
+      (mix (bit_xor (le64 bs (pos + 16)) secret3)
+        (bit_xor (le64 bs (pos + 24)) (mix (bit_xor (le64 bs pos) secret3) (bit_xor (le64 bs (pos + 8)) s))))
+      (mix (bit_xor (le64 bs pos) secret3) (bit_xor (le64 bs (pos + 8)) s)))
+    s
+
+-- The last step (hashing.jl:476-479), from `a`, `b`, the seed and `i`.
+abbrev pub finish : ℕ → ℕ → ℕ → ℕ → ℕ
+finish a b s i =
+  mix (bit_xor (mul_lo (bit_xor a secret2) (bit_xor b s)) secret4)
+    (bit_xor (bit_xor (mul_hi (bit_xor a secret2) (bit_xor b s)) secret2) i)
+
+-- `hash_bytes(arr::AbstractArray{UInt8}, seed, secret)` (hashing.jl:410-480), rapidhash.
+abbrev pub start_seed : ℕ → ℕ
+start_seed seed = bit_xor seed (mix (bit_xor seed secret3) secret2)
+
+abbrev pub hash_short : List ℕ → ℕ → ℕ
+hash_short bs s =
+  cond (leb 4 (length bs))
+    (cond (leb 8 (length bs))
+      (finish (le64 bs 0) (le64 bs (length bs - 8)) (bit_xor s (length bs)) (length bs))
+      (finish (le bs 0 4) (le bs (length bs - 4) 4) (bit_xor s (length bs)) (length bs)))
+    (cond (ltb 0 (length bs))
+      (finish (bit_or (get_or bs 0 0 * 2 ^ 45) (get_or bs (length bs - 1) 0)) (get_or bs (length bs / 2) 0) s (length bs))
+      (finish 0 0 s 0))
+
+-- What is left of `i` after the rounds, and where it starts.
+abbrev pub left : ℕ → ℕ
+left n = cond (ltb 48 n) (n - 48 * round_count n) n
+
+abbrev pub hash_long : List ℕ → ℕ → ℕ
+hash_long bs s =
+  finish (bit_xor (le64 bs (length bs - 16)) (left (length bs))) (le64 bs (length bs - 8))
+    (tail_seed bs (length bs - left (length bs)) (left (length bs)) (after_rounds bs s)) (left (length bs))
+
+abbrev pub hash_bytes : List ℕ → ℕ → ℕ
+hash_bytes bs seed = cond (leb (length bs) 16) (hash_short bs (start_seed seed)) (hash_long bs (start_seed seed))
+
+-- `IntegerCodeUnits` (hashing.jl:80-97): a magnitude's `k` bytes, the lowest first.
+abbrev pub le_bytes : ℕ → ℕ → List ℕ
+le_bytes u zero = []
+le_bytes u (suc k) = u % 256 ∷ le_bytes (u / 256) k
+
+-- `top_set_bit(u)`: the bit length, 0 for 0.
+abbrev pub bit_len : ℕ → ℕ
+bit_len u = cond (eqb u 0) 0 (suc (log2 u))
+
+-- `max(cld(top_set_bit(u), 8), 1)`: the magnitude's bytes, at least one.
+abbrev pub byte_count : ℕ → ℕ
+byte_count u = cond (eqb u 0) 1 ((bit_len u + 7) / 8)
+
+-- `_hash_integer` (hashing.jl:146-159) of an integer with sign `neg` and magnitude `u`: the sign xored
+-- into the seed, then the magnitude's bytes.
+abbrev pub hash_integer : Bool → ℕ → ℕ → ℕ
+hash_integer neg u seed = hash_bytes (le_bytes u (byte_count u)) (bit_xor seed (cond neg 1 0))
