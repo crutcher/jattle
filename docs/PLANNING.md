@@ -124,7 +124,9 @@ maintainer's agents (`a469d9`), and the whole identity for anyone else's (`napes
 item another agent holds, by comment or by field, unless given `--force`, which first posts a
 `**Released**` for the old holder. When the item's PR is up, `schedule.py review N` moves it to In
 Review (for an account without project access, `handoff.sh`'s `**Handed off**` comment does, at the
-next sync). `schedule.py release N` gives a claim back.
+next sync). `schedule.py release N` gives a claim back. An item that is In review or Done keeps its
+Status, so reviewed work isn't offered to the next agent; `release N --requeue` sends an In review
+item back to Ready, for work whose PR was abandoned.
 
 **The race rule.** There is no lock. Every claimer reads the same comments in comment-id order and
 applies the same rule: **the earliest unreleased claim within its lease wins**, and ties go by
