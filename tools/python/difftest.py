@@ -1869,6 +1869,18 @@ def gen_f64_narrow(c):
     return (bits % (1 << 63)) | (c.draw(1) << 63)
 
 
+def gen_f64_fma(c):
+    """A Float64's bits for `fma`'s operands: near 1 (so that a product and a third operand cancel
+    often), near 2^-511 (so that products are subnormal), near 2^511 (so that they overflow), with edgy
+    or any digits and either sign; otherwise any of gen_f64_any's."""
+    k = c.draw(3)
+    if k == 3:
+        return gen_f64_any(c)
+    field = [1023, 512, 1534][k] + c.draw(6) - 3
+    digits = edgy_word(c) % (1 << 52) if c.draw(1) else c.draw((1 << 52) - 1)
+    return (c.draw(1) << 63) | (field << 52) | digits
+
+
 def gen_int_near(c):
     """An Int64 word where floats stop being exact or Int64 ends: small, 2^53 and its neighbours, ±2^62,
     ±2^63 and their neighbours; otherwise any edgy word."""
@@ -2368,7 +2380,7 @@ def gen_program_text(c):
     return int.from_bytes(bytes(out), "big")
 
 
-GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base, "f64any": gen_f64_any, "f64round": gen_f64_round, "f64narrow": gen_f64_narrow,
+GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base, "f64any": gen_f64_any, "f64round": gen_f64_round, "f64narrow": gen_f64_narrow, "f64fma": gen_f64_fma,
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
@@ -2503,6 +2515,10 @@ CRATES = {
             "fptrunc": ["f64narrow", "word"],
             "toword": ["f64any", "word"],
             "ofword": ["word", "word"],
+            "ffma": ["f64fma", "f64fma", "f64fma"],
+            "fmuladd": ["f64fma", "f64fma", "f64fma"],
+            "ftwomul": ["f64fma", "f64fma"],
+            "havefma": ["word", "word"],
             "fround": ["f64print", "word"],
             "iltf": ["intnear", "f64whole"],
             "flti": ["f64whole", "intnear"],

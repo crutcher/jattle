@@ -1,0 +1,227 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Fma ⦃this_target : ThisTarget⦄ where
+
+-- `fma_float` (#1539): with finite operands, the code's exact sum on `Nat`s is RattleIeee's `mul_add`.
+--
+-- The way: a finite float's value is its pattern's magnitude in units of 2^-1074 (`bits-value`); IEEE's
+-- `round`, and so `sum`, depend only on the ratio they are given (`round-scale`, `sum-scale`); so
+-- `mul_add` of three such values is `sum` of the product `X * Y` and `Z * 2^1074` over 2^2148
+-- (`mul_add-value`), which the code computes.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+
+from Rattle.base.crate.needs use float64-ffma-returns-then-sp-sq-goal, float64-ffma-returns-then-less-goal, float64-ffma-returns-goal
+from Rattle.base.crate.proofs.Mixed use ltb-scale
+from Rattle.base.specs.Float64 use units, ffma, julia3
+use Rattle.base.specs.Shortest as sh
+from Rattle.core.specs.Numbers.F64.Plain use is_infinite
+from Rattle.facts.specs.Lemmas.Floats use word-fields, of_bits-fields, of_bits-subnormal
+from RattleIeee.Arithmetic use sum, mul_add, unlike, closest
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Float use Float, Format, fin, inf, nan, up, down, binary64, is_nan, low, prec
+from RattleIeee.Round use round, odd, size
+from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits, to_bits-lt
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Exact use HasValue, odd_sign
+from RattleSep.Proofs.Ieee.Fits use up_pos, down_pos
+from RattleSep.Proofs.Ieee.Kept use round_is, kept, drop
+from RattleSep.Proofs.Ieee.Nan use is_nan-round
+from RattleSep.Proofs.Ieee.Nearest use div_same, closest_same
+from RattleSep.Proofs.Ieee.Numbers use pow_pos
+from RattleTriples.Tests use T
+from native.Bool use eqb, leb, ltb
+from native.Nat use pow-add, mul-pos, mul-sub, mul_comm
+from std.Bool use Bool, true, false, cond, not, beq, ◌&&◌, ◌||◌
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+
+-- ---- IEEE's rounding depends only on the ratio
+
+pub round-scale : (f : Format) (s : Bool) (n d k : ℕ) → 0 < d → 0 < k → round f s (n * k) (d * k) ≡ round f s n d
+round-scale f s n d k dp kp =
+  let l = low f in
+  let dk : 0 < d * k = mul-pos dp kp in
+  let q : n * k * 2 ^ l / (d * k) ≡ n * 2 ^ l / d = div_same (n * k * 2 ^ l) (d * k) (n * 2 ^ l) d dk dp (grind) in
+  let dd = drop (prec f) (n * 2 ^ l) d in
+  let dr : drop (prec f) (n * k * 2 ^ l) (d * k) ≡ dd = ap (λ (w : ℕ). size w - prec f) q in
+  let kq : kept (prec f) (n * k * 2 ^ l) (d * k) ≡ kept (prec f) (n * 2 ^ l) d =
+    let moved : kept (prec f) (n * k * 2 ^ l) (d * k) ≡ closest (n * k * 2 ^ l) (d * k * 2 ^ dd) =
+      ap (λ (j : ℕ). closest (n * k * 2 ^ l) (d * k * 2 ^ j)) dr in
+    moved ∙ closest_same (n * k * 2 ^ l) (d * k * 2 ^ dd) (n * 2 ^ l) (d * 2 ^ dd)
+      (mul-pos dk (pow_pos dd)) (mul-pos dp (pow_pos dd)) (grind) in
+  round_is f s (n * k) (d * k) ∙ grind (kq, dr) ∙ sym (round_is f s n d)
+
+-- `sum`'s three cases, each scaled.
+pub sum-scale : (f : Format) (s t : Bool) (a b c k : ℕ) → 0 < c → 0 < k
+  → sum f s (a * k) t (b * k) (c * k) ≡ sum f s a t b c
+sum-scale f s t a b c k cp kp =
+  let e1 : a * k + b * k ≡ (a + b) * k = grind in
+  let e2 : b * k - a * k ≡ (b - a) * k = grind (mul-sub k b a) in
+  let e3 : a * k - b * k ≡ (a - b) * k = grind (mul-sub k a b) in
+  let r1 = round-scale f s (a + b) c k cp kp in
+  let r2 = round-scale f t (b - a) c k cp kp in
+  let r3 = round-scale f (s && ltb b a) (a - b) c k cp kp in
+  grind (e1, e2, e3, ltb-scale a b k kp, ltb-scale b a k kp, r1, r2, r3)
+
+-- ---- A finite float's value from its pattern
+
+-- The exponent's field all ones is an infinity or a NaN.
+pub top-field : (s : Bool) (t : ℕ) → t < 2 ^ 52
+  → (is_nan (of_bits binary64 (cond s (2 ^ 63) 0 + (2047 * 2 ^ 52 + t)))
+      || is_infinite (of_bits binary64 (cond s (2 ^ 63) 0 + (2047 * 2 ^ 52 + t)))) ≡ true
+top-field false t small =
+  let b = 2047 * 2 ^ 52 + t in
+  let sign : leb (2 ^ 63) (0 + b) ≡ false = grind_qf (small) in
+  let field : (0 + b) % 2 ^ 63 / 2 ^ 52 ≡ suc 2046 = omega in
+  let digits : (0 + b) % 2 ^ 52 ≡ t = omega in
+  let z : (t ≡ 0) ⊎ (0 < t) = omega in
+  elim z [ | inl e ↦ rw (sign, field, digits, e) refl | inr p ↦ rw (sign, field, digits) (grind_qf (p)) ]
+top-field true t small =
+  let b = 2 ^ 63 + (2047 * 2 ^ 52 + t) in
+  let sign : leb (2 ^ 63) b ≡ true = grind_qf in
+  let field : b % 2 ^ 63 / 2 ^ 52 ≡ suc 2046 = omega in
+  let digits : b % 2 ^ 52 ≡ t = omega in
+  let z : (t ≡ 0) ⊎ (0 < t) = omega in
+  elim z [ | inl e ↦ rw (sign, field, digits, e) refl | inr p ↦ rw (sign, field, digits) (grind_qf (p)) ]
+
+-- A finite float's value: its pattern's magnitude in units of 2^-1074, with the pattern's sign.
+pub bits-value : (x : Float) → T (fits binary64 x) → is_nan x ≡ false → is_infinite x ≡ false
+  → HasValue x (leb (2 ^ 63) (to_bits binary64 x)) (units (to_bits binary64 x % 2 ^ 63)) (2 ^ 1074)
+bits-value x held nn ni =
+  let b = to_bits binary64 x in
+  let s = leb (2 ^ 63) b in
+  let fl = b / 2 ^ 52 % 2048 in
+  let t = b % 2 ^ 52 in
+  let m = b % 2 ^ 63 in
+  let small : b < 2 ^ 64 = grind (to_bits-lt binary64 x held) in
+  let spelled : x ≡ of_bits binary64 (cond s (2 ^ 63) 0 + (fl * 2 ^ 52 + t)) =
+    sym (of_bits-to_bits binary64 x held) ∙ ap (of_bits binary64) (word-fields b small) in
+  let mfield : sh.field m ≡ fl = omega in
+  let mlow : m % 2 ^ 52 ≡ t = omega in
+  let cases : (fl ≡ 0) ⊎ ((1 ≤ fl) × (fl ≤ 2046)) ⊎ (fl ≡ 2047) = omega in
+  elim cases [
+    | inl zf ↦
+        let read : x ≡ odd 53 s t 0 1074 =
+          spelled ∙ ap (λ (w : ℕ). of_bits binary64 (cond s (2 ^ 63) 0 + (w * 2 ^ 52 + t))) zf
+            ∙ grind (of_bits-subnormal s t (omega)) in
+        let value : units m ≡ t * 2 ^ 0 = grind (mfield, mlow, zf) in
+        rw value (subst (λ (v : Float). HasValue v s (t * 2 ^ 0) (2 ^ 1074)) (sym read) (odd_sign 53 s t 0 1074))
+    | inr rest ↦ elim rest [
+        | inl normal ↦
+            let read : x ≡ odd 53 s (2 ^ 52 + t) (fl - 1) 1074 =
+              spelled ∙ of_bits-fields s fl t normal.0 normal.1 (omega) in
+            let value : units m ≡ (2 ^ 52 + t) * 2 ^ (fl - 1) = grind (mfield, mlow, normal.0) in
+            rw value (subst (λ (v : Float). HasValue v s ((2 ^ 52 + t) * 2 ^ (fl - 1)) (2 ^ 1074)) (sym read)
+              (odd_sign 53 s (2 ^ 52 + t) (fl - 1) 1074))
+        | inr topf ↦
+            let read : x ≡ of_bits binary64 (cond s (2 ^ 63) 0 + (2047 * 2 ^ 52 + t)) =
+              spelled ∙ ap (λ (w : ℕ). of_bits binary64 (cond s (2 ^ 63) 0 + (w * 2 ^ 52 + t))) topf in
+            absurd (grind (top-field s t (omega), read, nn, ni))
+      ]
+  ]
+
+-- ---- `mul_add` of three values
+
+pub mul_add-value : (x y z : Float) (s t u : Bool) (xv yv zv : ℕ)
+  → HasValue x s xv (2 ^ 1074) → HasValue y t yv (2 ^ 1074) → HasValue z u zv (2 ^ 1074)
+  → mul_add binary64 x y z ≡ sum binary64 (unlike s t) (xv * yv) u (zv * 2 ^ 1074) (2 ^ 2148)
+mul_add-value (nan _ _ _) y z s t u xv yv zv hx hy hz = absurd hx
+mul_add-value (inf _) y z s t u xv yv zv hx hy hz = absurd hx
+mul_add-value (fin _ m e) (nan _ _ _) z s t u xv yv zv hx hy hz = absurd hy
+mul_add-value (fin _ m e) (inf _) z s t u xv yv zv hx hy hz = absurd hy
+mul_add-value (fin _ m e) (fin _ n d) (nan _ _ _) s t u xv yv zv hx hy hz = absurd hz
+mul_add-value (fin _ m e) (fin _ n d) (inf _) s t u xv yv zv hx hy hz = absurd hz
+mul_add-value (fin sx m e) (fin sy n d) (fin sz k g) s t u xv yv zv hx hy hz =
+  let kk = 2 ^ 2148 in
+  let h = 2 ^ 1074 in
+  let cc = down e * down d * down g in
+  let aa = m * up e * (n * up d) * down g in
+  let bb = k * up g * (down e * down d) in
+  let hh : kk ≡ h * h = pow-add 2 1074 1074 in
+  let ea : aa * kk ≡ xv * yv * cc =
+    let ring : aa * kk ≡ (m * up e * h) * (n * up d * h) * down g = grind (hh) in
+    let swap : (m * up e * h) * (n * up d * h) * down g ≡ (xv * down e) * (yv * down d) * down g =
+      grind (hx.1, hy.1) in
+    ring ∙ swap ∙ grind in
+  let eb : bb * kk ≡ zv * h * cc =
+    let ring : bb * kk ≡ (k * up g * h) * h * (down e * down d) = grind (hh) in
+    let swap : (k * up g * h) * h * (down e * down d) ≡ (zv * down g) * h * (down e * down d) = grind (hz.1) in
+    ring ∙ swap ∙ grind in
+  let ec : cc * kk ≡ kk * cc = mul_comm cc kk in
+  let cp : 0 < cc = mul-pos (mul-pos (down_pos e) (down_pos d)) (down_pos g) in
+  let kp : 0 < kk = pow_pos 2148 in
+  let us = unlike sx sy in
+  let up1 : sum binary64 us aa sz bb cc ≡ sum binary64 us (aa * kk) sz (bb * kk) (cc * kk) =
+    sym (sum-scale binary64 us sz aa bb cc kk cp kp) in
+  let up2 : sum binary64 us (aa * kk) sz (bb * kk) (cc * kk) ≡ sum binary64 us (xv * yv * cc) sz (zv * h * cc) (kk * cc) =
+    grind (ea, eb, ec) in
+  let down3 = sum-scale binary64 us sz (xv * yv) (zv * h) kk cc kp cp in
+  grind (up1, up2, down3, hx.0, hy.0, hz.0)
+
+-- ---- The code's three answers
+
+pub nan-cond : (c : Bool) (x y : Float) → is_nan x ≡ false → is_nan y ≡ false → is_nan (cond c x y) ≡ false
+nan-cond true x y nx ny = nx
+nan-cond false x y nx ny = ny
+
+pub sum-not-nan : (f : Format) (s : Bool) (a : ℕ) (t : Bool) (b c : ℕ) → is_nan (sum f s a t b c) ≡ false
+sum-not-nan f s a t b c =
+  nan-cond (beq s t) _ _ (is_nan-round f s (a + b) c)
+    (nan-cond (ltb a b) _ _ (is_nan-round f t (b - a) c) (is_nan-round f (s && ltb b a) (a - b) c))
+
+-- With finite operands, `fma_float` is `sum` of the patterns' values, as the code computes it.
+pub ffma-finite : (a b c : Float) → T (fits binary64 a) → T (fits binary64 b) → T (fits binary64 c)
+  → is_nan a ≡ false → is_nan b ≡ false → is_nan c ≡ false
+  → is_infinite a ≡ false → is_infinite b ≡ false → is_infinite c ≡ false
+  → ffma a b c ≡ sum binary64 (not (beq (leb (2 ^ 63) (to_bits binary64 a)) (leb (2 ^ 63) (to_bits binary64 b))))
+      (units (to_bits binary64 a % 2 ^ 63) * units (to_bits binary64 b % 2 ^ 63)) (leb (2 ^ 63) (to_bits binary64 c))
+      (units (to_bits binary64 c % 2 ^ 63) * 2 ^ 1074) (2 ^ 2148)
+ffma-finite a b c fa fb fc na nb nc ia ib ic =
+  let r = mul_add-value a b c _ _ _ _ _ _ (bits-value a fa na ia) (bits-value b fb nb ib) (bits-value c fc nc ic) in
+  let nr = sum-not-nan binary64 (not (beq (leb (2 ^ 63) (to_bits binary64 a)) (leb (2 ^ 63) (to_bits binary64 b))))
+      (units (to_bits binary64 a % 2 ^ 63) * units (to_bits binary64 b % 2 ^ 63)) (leb (2 ^ 63) (to_bits binary64 c))
+      (units (to_bits binary64 c % 2 ^ 63) * 2 ^ 1074) (2 ^ 2148) in
+  grind (r, nr, na, nb, nc)
+
+pub float64-ffma-returns-then-sp-sq {𝓁} : float64-ffma-returns-then-sp-sq-goal {𝓁}
+float64-ffma-returns-then-sp-sq known =
+  let nb : is_nan known.args.b ≡ false = grind (known.is_nan-2.ensures.value, known.if-is_nan-2.is) in
+  let na : is_nan known.args.a ≡ false = grind (known.is_nan.ensures.value, known.if-is_nan.is) in
+  let nc : is_nan known.args.c ≡ false = grind (known.is_nan-3.ensures.value, known.if-is_nan-3.is) in
+  let ia : is_infinite known.args.a ≡ false = grind (known.is_infinite.ensures.value, known.if-is_infinite-is_infinite.is) in
+  let ib : is_infinite known.args.b ≡ false = grind (known.is_infinite-2.ensures.value, known.if-is_infinite-is_infinite.is) in
+  let ic : is_infinite known.args.c ≡ false = grind (known.is_infinite-3.ensures.value, known.if-is_infinite.is) in
+  let fin = ffma-finite known.args.a known.args.b known.args.c known.ranges.a.0 known.ranges.b.0 known.ranges.c.0 na nb nc ia ib ic in
+  grind (fin, known.if-sp-sq.is, known.sp.is, known.sq.is, known.to_bits-ba.ensures.value, known.to_bits-bb.ensures.value,
+    known.to_bits-bc.ensures.value, known.units.ensures.value, known.units-2.ensures.value, known.units-3.ensures.value,
+    known.mul-p.ensures.value, known.shl-q.ensures.value, known.from_u64.ensures.value, known.shl-den.ensures.value,
+    known.add.ensures.value, known.ratio_to_f64_bits.ensures.value, known.from_bits-then-sp-sq.ensures.value)
+
+pub float64-ffma-returns-then-less {𝓁} : float64-ffma-returns-then-less-goal {𝓁}
+float64-ffma-returns-then-less known =
+  let nb : is_nan known.args.b ≡ false = grind (known.is_nan-2.ensures.value, known.if-is_nan-2.is) in
+  let na : is_nan known.args.a ≡ false = grind (known.is_nan.ensures.value, known.if-is_nan.is) in
+  let nc : is_nan known.args.c ≡ false = grind (known.is_nan-3.ensures.value, known.if-is_nan-3.is) in
+  let ia : is_infinite known.args.a ≡ false = grind (known.is_infinite.ensures.value, known.if-is_infinite-is_infinite.is) in
+  let ib : is_infinite known.args.b ≡ false = grind (known.is_infinite-2.ensures.value, known.if-is_infinite-is_infinite.is) in
+  let ic : is_infinite known.args.c ≡ false = grind (known.is_infinite-3.ensures.value, known.if-is_infinite.is) in
+  let fin = ffma-finite known.args.a known.args.b known.args.c known.ranges.a.0 known.ranges.b.0 known.ranges.c.0 na nb nc ia ib ic in
+  grind (fin, known.if-sp-sq.is, known.sp.is, known.sq.is, known.to_bits-ba.ensures.value, known.to_bits-bb.ensures.value,
+    known.to_bits-bc.ensures.value, known.units.ensures.value, known.units-2.ensures.value, known.units-3.ensures.value,
+    known.mul-p.ensures.value, known.shl-q.ensures.value, known.from_u64.ensures.value, known.shl-den.ensures.value,
+    known.less.ensures.value, known.if-less.is, known.sub.ensures.value, known.ratio_to_f64_bits-then-less.ensures.value,
+    known.from_bits-then-less.ensures.value)
+
+pub float64-ffma-returns {𝓁} : float64-ffma-returns-goal {𝓁}
+float64-ffma-returns known =
+  let nb : is_nan known.args.b ≡ false = grind (known.is_nan-2.ensures.value, known.if-is_nan-2.is) in
+  let na : is_nan known.args.a ≡ false = grind (known.is_nan.ensures.value, known.if-is_nan.is) in
+  let nc : is_nan known.args.c ≡ false = grind (known.is_nan-3.ensures.value, known.if-is_nan-3.is) in
+  let ia : is_infinite known.args.a ≡ false = grind (known.is_infinite.ensures.value, known.if-is_infinite-is_infinite.is) in
+  let ib : is_infinite known.args.b ≡ false = grind (known.is_infinite-2.ensures.value, known.if-is_infinite-is_infinite.is) in
+  let ic : is_infinite known.args.c ≡ false = grind (known.is_infinite-3.ensures.value, known.if-is_infinite.is) in
+  let fin = ffma-finite known.args.a known.args.b known.args.c known.ranges.a.0 known.ranges.b.0 known.ranges.c.0 na nb nc ia ib ic in
+  grind (fin, known.if-sp-sq.is, known.sp.is, known.sq.is, known.to_bits-ba.ensures.value, known.to_bits-bb.ensures.value,
+    known.to_bits-bc.ensures.value, known.units.ensures.value, known.units-2.ensures.value, known.units-3.ensures.value,
+    known.mul-p.ensures.value, known.shl-q.ensures.value, known.from_u64.ensures.value, known.shl-den.ensures.value,
+    known.less.ensures.value, known.if-less.is, known.sub-2.ensures.value, known.less-2.ensures.value,
+    known.ratio_to_f64_bits-2.ensures.value, known.from_bits-2.ensures.value)
