@@ -404,6 +404,7 @@ from [crates/README.md](crates/README.md).
 | [docs/PROOFS.md](docs/PROOFS.md) | SPEC.md's claims layer by layer, each with its status and what it rests on |
 | [docs/design/types.md](docs/design/types.md) | Types without variables: Julia's subtyping, surveyed from its source, and the design |
 | [docs/design/parametric.md](docs/design/parametric.md) | Parametric types and `where`: the survey and the plan for M9 |
+| [docs/design/collections.md](docs/design/collections.md) | `Pair`, `NamedTuple`, `Dict`, `Set`, `IdDict` and hashing: which output depends on hash values, and the layers for M9 |
 | [docs/design/dispatch.md](docs/design/dispatch.md) | How Julia orders methods by specificity, picks one, and reports a call it can't resolve |
 | [docs/design/world-age.md](docs/design/world-age.md) | Which methods and globals a call can see, as definitions change |
 | [docs/design/machine.md](docs/design/machine.md) | How a call runs: the waiting callers as data, and the two interpreters proved to agree |
