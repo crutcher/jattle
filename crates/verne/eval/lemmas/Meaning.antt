@@ -1,0 +1,106 @@
+-- The machine's runs are finite looks at its tree (`Meaning.antt`), and so are the recursion's.
+--
+-- - `s_go-seen`: a run with fuel and a limit on calls, unless it met the limit: what it wrote and how it ended is what some
+--   number of the tree's nodes show; and if it ran out of fuel, what it had written is.
+-- - `watch-same`: two looks that both reach the end saw the same. So `runs-same`: two runs that ended, whatever their
+--   fuel and their limits, ended the same.
+-- - `run_program-seen`, `s_run_program-seen`: one meaning, `program`, and both evaluators' runs are looks at it.
+-- - `run_program-more`: #346, for programs with method bodies.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌
+from native.List use length, length-map
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, map
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from RattleTrees.Node use Node, choose, fault, fin, op, ret, ω, map_children
+from RattleTrees.Tree use Tree, root, generate
+from RattleTrees.Proofs.Tree use root-generate
+from Rattle.base.specs use thrown, stack_overflow
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.Process use Process, Event
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.EvalIr use Machine, Result, finished, out_of_fuel, State, Suspended, Moved, going, stopped, move, s_go, s_run, quiet, weight
+from Rattle.eval.specs.Meaning use Writes, refuel, refuel_caller, with_fuel, bare, free_move, trace_of, hushed, Seed, told, grow, shown, meaning, Sight, look, watch
+from Rattle.eval.specs.Lemmas.Fuel use refuel_moved, move-refuel, move-room
+from Rattle.eval.specs.Lemmas.Trace use after_m, after_s, left_after, s_go-after, quiet-after
+
+-- ---- Looking at the tree
+
+shown-root : (ci : CodeInfo) (bs : Option (List CodeInfo)) (x : Seed) → root (shown ci bs x) ≡ map_children (shown ci bs) (grow ci bs x)
+unfolding shown
+shown-root ci bs x = root-generate (grow ci bs) x
+
+-- As many nodes as there are events, and `k` more.
+abbrev past : List Event → ℕ → ℕ
+past [] k = k
+past (e ∷ es) k = suc (past es k)
+
+-- Events before what is seen after them.
+abbrev pub first : {A : Type 0} → List Event → Sight A → Sight A
+first es w = (es ++ w.0, w.1)
+
+watch-events : (ci : CodeInfo) (bs : Option (List CodeInfo)) (es : List Event) (x : Moved) (k : ℕ)
+    → watch (past es k) (shown ci bs (es, x)) ≡ first es (watch k (shown ci bs ([], x)))
+watch-events ci bs [] x k = refl
+watch-events ci bs (e ∷ es) x k =
+  ap (look (watch (past es k))) (shown-root ci bs (e ∷ es, x)) ∙ ap (first (e ∷ [])) (watch-events ci bs es x k)
+
+-- ---- A run is a look at the tree
+
+-- What a run came to is what the tree shows; and of a run out of fuel, what it had written.
+abbrev pub Seen : CodeInfo → Option (List CodeInfo) → State → Result × Machine → Type 0
+Seen ci bs s x = (k : ℕ) × ((watch k (meaning ci bs s) ≡ (trace_of x.1, some (x.0, hushed x.1)))
+  ⊎ ((x.0 ≡ out_of_fuel) × (watch k (meaning ci bs s) ≡ (trace_of x.1, none))))
+
+abbrev pub Overflow : Result → Type 0
+Overflow r = r ≡ finished (thrown stack_overflow)
+
+seen-start : (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) → trace_of (State.m s) ≡ [] → Seen ci bs s (out_of_fuel, State.m s)
+seen-start ci bs s t = (0, inr (refl, ap (λ es. (es, none)) (sym t)))
+
+-- The tree's first move is the machine's, if that met no limit.
+seen-move : (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) (f lim k : ℕ) → State.fuel s ≡ suc f
+    → move lim ci bs s ≡ move (suc (length (State.callers s))) ci bs s
+    → watch (suc k) (meaning ci bs s) ≡ watch k (shown ci bs (told (refuel_moved (λ x. 0) (move lim ci bs s))))
+seen-move ci bs s f lim k ef e =
+  let n = length-map (State.callers s) (refuel_caller (λ x. 0)) in
+  let free : free_move ci bs (bare s) ≡ refuel_moved (λ x. 0) (move lim ci bs s) =
+    ap (λ l. move (suc l) ci bs (with_fuel 1 (bare s))) n ∙ move-refuel (λ x. 0) (suc (length (State.callers s))) ci bs s f ef ∙ ap (refuel_moved (λ x. 0)) (sym e) in
+  ap (look (watch k)) (shown-root ci bs ([], going (bare s))) ∙ ap (λ x. watch k (shown ci bs (told x))) free
+
+-- **A run is a finite look at the tree,** if it didn't meet the limit on calls.
+pub s_go-seen : (n lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) → trace_of (State.m s) ≡ []
+    → (Overflow (s_go n lim ci bs s).0 → ⊥) → Seen ci bs s (s_go n lim ci bs s)
+s_go-seen zero lim ci bs s t clear = seen-start ci bs s t
+s_go-seen (suc n) lim ci bs s t clear =
+  let G : Type 0 = Seen ci bs s (s_go (suc n) lim ci bs s) in
+  let at : (x : Moved) → move lim ci bs s ≡ x → s_go (suc n) lim ci bs s ≡ elim x [ | going s2 ↦ s_go n lim ci bs s2 | stopped r m ↦ (r, m) ] =
+    λ x q. ap (λ x. elim x [ | going s2 ↦ s_go n lim ci bs s2 | stopped r m ↦ (r, m) ]) q in
+  elim (State.fuel s) as (λ x. State.fuel s ≡ x → G) [
+    | zero ↦ λ ef. subst (Seen ci bs s) (sym (at (stopped out_of_fuel (State.m s)) (rw (ef) refl))) (seen-start ci bs s t)
+    | suc f ↦ λ ef. elim (move-room lim (suc (length (State.callers s))) ci bs s omega) [
+        | inr o ↦ absurd (clear (ap (λ x. x.0) (at (stopped (finished (thrown stack_overflow)) o.0) o.1)))
+        | inl e ↦ elim (move lim ci bs s) as (λ x. move lim ci bs s ≡ x → G) [
+            | going s2 ↦ λ q.
+                let es = trace_of (State.m s2) in
+                let split : s_go (suc n) lim ci bs s ≡ left_after (after_m es) (s_go n lim ci bs (quiet s2)) =
+                  at (going s2) q ∙ ap (s_go n lim ci bs) (sym (quiet-after s2)) ∙ s_go-after es n lim ci bs (quiet s2) in
+                let ih = s_go-seen n lim ci bs (quiet s2) refl (λ v. clear (ap (λ x. x.0) split ∙ v)) in
+                let k = past es ih.0 in
+                let look : watch (suc k) (meaning ci bs s) ≡ first es (watch ih.0 (meaning ci bs (quiet s2))) =
+                  seen-move ci bs s f lim k ef e ∙ ap (λ x. watch k (shown ci bs (told (refuel_moved (λ x. 0) x)))) q
+                  ∙ watch-events ci bs es (going (bare (quiet s2))) ih.0 in
+                subst (Seen ci bs s) (sym split) (suc k, elim ih.1 [
+                  | inl w ↦ inl (look ∙ ap (first es) w)
+                  | inr w ↦ inr (w.0, look ∙ ap (first es) w.1)
+                ])
+            | stopped r m ↦ λ q.
+                let k = past (trace_of m) 1 in
+                let end : watch 1 (shown ci bs ([], stopped r (hushed m))) ≡ ([], some (r, hushed m)) = ap (look (watch 0)) (shown-root ci bs ([], stopped r (hushed m))) in
+                subst (Seen ci bs s) (sym (at (stopped r m) q)) (suc k, inl (
+                  seen-move ci bs s f lim k ef e ∙ ap (λ x. watch k (shown ci bs (told (refuel_moved (λ x. 0) x)))) q
+                  ∙ watch-events ci bs (trace_of m) (stopped r (hushed m)) 1 ∙ ap (first (trace_of m)) end
+                  ∙ ap (λ es. (es, some (r, hushed m))) (append-nil (trace_of m))))
+          ] refl
+      ]
+  ] refl

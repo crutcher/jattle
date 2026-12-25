@@ -1,0 +1,198 @@
+-- A move doesn't look at the fuel, beyond that there is some, nor at the limit on calls, beyond that there is room.
+--
+-- - `move-refuel`: any `g` over every fuel in the state commutes with a move. With `g` constant that forgets the fuel;
+--   with `g` adding, it is that more fuel changes nothing.
+-- - `move-room`: two limits give the same move, unless the smaller one is met, which ends the run.
+-- - `s_run-more`: so a run that didn't run out of fuel ends the same with more (#346).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use ltb
+from native.List use length, get_elem?, take, length-map, map-take
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, map, map-append
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, ok, thrown, unsupported, stack_overflow
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.ir.specs use CodeInfo, Stmt
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, Result, finished, out_of_fuel, next, jump, returned, Dest, SControl, plain, s_call, deliver, s_step, code_at, stmt_at, body_at,
+    Suspended, State, Moved, going, stopped, resumed, under, unwind, raise, returned_to, moved, move, s_go, s_run, weight, catch_in, suspend, with_frame
+from Rattle.eval.specs.Meaning use refuel, refuel_caller, with_fuel
+from Rattle.eval.specs.Lemmas.Machine use returned_to-stop, call-none, call-full, move-no-code, move-no-stmt, move-stop, move-done, s_run-going, s_run-stopped
+from Rattle.eval.specs.Lemmas.Laws use overflow-ends
+
+abbrev pub refuel_moved : (ℕ → ℕ) → Moved → Moved
+refuel_moved g (going s) = going (refuel g s)
+refuel_moved g (stopped r m) = stopped r m
+
+under-refuel : (g : ℕ → ℕ) (c : Suspended) (x : Moved) → under (refuel_caller g c) (refuel_moved g x) ≡ refuel_moved g (under c x)
+under-refuel g c (going s) = refl
+under-refuel g c (stopped (finished (thrown y)) m) =
+  elim (catch_in y (resumed c m)).0 as (λ x. (catch_in y (resumed c m)).0 ≡ x
+      → under (refuel_caller g c) (stopped (finished (thrown y)) m) ≡ refuel_moved g (under c (stopped (finished (thrown y)) m))) [
+    | done l ↦ λ e. rw (e) refl
+    | stop z ↦ λ e. rw (e) refl
+  ] refl
+under-refuel g c (stopped (finished (ok v)) m) = refl
+under-refuel g c (stopped out_of_fuel m) = refl
+
+unwind-refuel : (g : ℕ → ℕ) (y : Exception) (cs : List Suspended) (m : Machine)
+    → unwind y (map (refuel_caller g) cs) m ≡ refuel_moved g (unwind y cs m)
+unwind-refuel g y [] m = refl
+unwind-refuel g y (c ∷ cs) m = ap (under (refuel_caller g c)) (unwind-refuel g y cs m) ∙ under-refuel g c (unwind y cs m)
+
+raise-refuel : (g : ℕ → ℕ) (k f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine)
+    → raise k (g f) (map (refuel_caller g) cs) y m ≡ refuel_moved g (raise k f cs y m)
+raise-refuel g k f cs y m =
+  elim (catch_in y m).0 as (λ x. (catch_in y m).0 ≡ x → raise k (g f) (map (refuel_caller g) cs) y m ≡ refuel_moved g (raise k f cs y m)) [
+    | done l ↦ λ e. rw (e) refl
+    | stop z ↦ λ e. rw (e) (unwind-refuel g z cs (catch_in y m).1)
+  ] refl
+
+returned_to-refuel : (g : ℕ → ℕ) (c : Suspended) (cs : List Suspended) (v : Value) (m : Machine)
+    → returned_to (refuel_caller g c) (map (refuel_caller g) cs) v m ≡ refuel_moved g (returned_to c cs v m)
+returned_to-refuel g c cs v m =
+  elim (deliver (Suspended.dest c) v (resumed c m)).0 as (λ x. (deliver (Suspended.dest c) v (resumed c m)).0 ≡ x
+      → returned_to (refuel_caller g c) (map (refuel_caller g) cs) v m ≡ refuel_moved g (returned_to c cs v m)) [
+    | done k ↦ λ e. rw (e) refl
+    | stop y ↦ λ e. rw (e) (raise-refuel g (Suspended.code c) (Suspended.fuel c) cs y (deliver (Suspended.dest c) v (resumed c m)).1)
+  ] refl
+
+get-map : {A B : Type 0} (f : A → B) (l : List A) (i : ℕ) (o : Option A) → get_elem? l i ≡ o
+    → get_elem? (map f l) i ≡ elim o [ | none ↦ none | some a ↦ some (f a) ]
+get-map f [] i o e = rw (sym e) refl
+get-map f (x ∷ l) zero o e = rw (sym e) refl
+get-map f (x ∷ l) (suc i) o e = get-map f l i o e
+
+moved-refuel : (g : ℕ → ℕ) (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k i f : ℕ) (cs : List Suspended) (c : SControl) (m : Machine)
+    → moved lim ci bs k i (g f) (map (refuel_caller g) cs) c m ≡ refuel_moved g (moved lim ci bs k i f cs c m)
+moved-refuel g lim ci bs k i f cs (plain next) m = refl
+moved-refuel g lim ci bs k i f cs (plain (jump l)) m = refl
+moved-refuel g lim ci bs k i f cs (plain (returned v)) m =
+  let n = length-map cs (refuel_caller g) in
+  elim (get_elem? cs (length cs - 1)) as (λ o. get_elem? cs (length cs - 1) ≡ o
+      → moved lim ci bs k i (g f) (map (refuel_caller g) cs) (plain (returned v)) m ≡ refuel_moved g (moved lim ci bs k i f cs (plain (returned v)) m)) [
+    | none ↦ λ e. rw (n, get-map (refuel_caller g) cs (length cs - 1) none e, e) refl
+    | some c ↦ λ e. rw (n, get-map (refuel_caller g) cs (length cs - 1) (some c) e, e, sym (map-take (refuel_caller g) (length cs - 1) cs))
+        (returned_to-refuel g c (take (length cs - 1) cs) v m)
+  ] refl
+moved-refuel g lim ci bs k i f cs (s_call b fr dst) m =
+  let n = length-map cs (refuel_caller g) in
+  elim (body_at bs b) as (λ o. body_at bs b ≡ o
+      → moved lim ci bs k i (g f) (map (refuel_caller g) cs) (s_call b fr dst) m ≡ refuel_moved g (moved lim ci bs k i f cs (s_call b fr dst) m)) [
+    | none ↦ λ e. rw (e) (raise-refuel g k f cs unsupported m)
+    | some c2 ↦ λ e. elim (ltb (length cs) lim) as (λ o. ltb (length cs) lim ≡ o
+          → moved lim ci bs k i (g f) (map (refuel_caller g) cs) (s_call b fr dst) m ≡ refuel_moved g (moved lim ci bs k i f cs (s_call b fr dst) m)) [
+        | true ↦ λ h. rw (e, n, h) (ap (λ l. going (record { code = b; pc = 1; fuel = g f; m = with_frame fr m; callers = l }))
+            (sym (map-append (refuel_caller g) cs (suspend k i f m dst ∷ []))))
+        | false ↦ λ h. rw (e, n, h) (raise-refuel g k f cs stack_overflow m)
+      ] refl
+  ] refl
+
+-- **A move doesn't look at the fuel:** any `g` over what is left commutes with it.
+pub move-refuel : (g : ℕ → ℕ) (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) (f : ℕ) → State.fuel s ≡ suc f
+    → move lim ci bs (with_fuel (suc (g f)) (refuel g s)) ≡ refuel_moved g (move lim ci bs s)
+move-refuel g lim ci bs s f ef =
+  elim (code_at ci bs (State.code s)) as (λ x. code_at ci bs (State.code s) ≡ x → move lim ci bs (with_fuel (suc (g f)) (refuel g s)) ≡ refuel_moved g (move lim ci bs s)) [
+    | none ↦ λ ec. rw (ef, ec) (raise-refuel g (State.code s) f (State.callers s) unsupported (State.m s))
+    | some c ↦ λ ec. elim (stmt_at c (State.pc s)) as (λ x. stmt_at c (State.pc s) ≡ x
+          → move lim ci bs (with_fuel (suc (g f)) (refuel g s)) ≡ refuel_moved g (move lim ci bs s)) [
+        | none ↦ λ e. rw (ef, ec, e) (raise-refuel g (State.code s) f (State.callers s) unsupported (State.m s))
+        | some st ↦ λ e. elim (s_step bs c (State.pc s) st (State.m s)).0 as (λ x. (s_step bs c (State.pc s) st (State.m s)).0 ≡ x
+              → move lim ci bs (with_fuel (suc (g f)) (refuel g s)) ≡ refuel_moved g (move lim ci bs s)) [
+            | done sc ↦ λ d. rw (ef, ec, e, d) (moved-refuel g lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (s_step bs c (State.pc s) st (State.m s)).1)
+            | stop y ↦ λ d. rw (ef, ec, e, d) (raise-refuel g (State.code s) f (State.callers s) y (s_step bs c (State.pc s) st (State.m s)).1)
+          ] refl
+      ] refl
+  ] refl
+
+-- ---- The limit on calls
+
+-- Met: the run ends with Verne's own `StackOverflowError`.
+abbrev pub Overflows : Moved → Type 0
+Overflows x = (m : Machine) × (x ≡ stopped (finished (thrown stack_overflow)) m)
+
+moved-room : (lim lim2 : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k i f : ℕ) (cs : List Suspended) (c : SControl) (m : Machine)
+    → ltb (length cs) lim2 ≡ true → (moved lim ci bs k i f cs c m ≡ moved lim2 ci bs k i f cs c m) ⊎ Overflows (moved lim ci bs k i f cs c m)
+moved-room lim lim2 ci bs k i f cs (plain c) m r = inl (plains c)
+  where
+    plains : (c : _) → moved lim ci bs k i f cs (plain c) m ≡ moved lim2 ci bs k i f cs (plain c) m
+    plains next = refl
+    plains (jump l) = refl
+    plains (returned v) = refl
+moved-room lim lim2 ci bs k i f cs (s_call b fr dst) m r =
+  elim (body_at bs b) as (λ o. body_at bs b ≡ o → (moved lim ci bs k i f cs (s_call b fr dst) m ≡ moved lim2 ci bs k i f cs (s_call b fr dst) m)
+      ⊎ Overflows (moved lim ci bs k i f cs (s_call b fr dst) m)) [
+    | none ↦ λ e. inl (rw (e) refl)
+    | some c2 ↦ λ e. elim (ltb (length cs) lim) as (λ o. ltb (length cs) lim ≡ o
+          → (moved lim ci bs k i f cs (s_call b fr dst) m ≡ moved lim2 ci bs k i f cs (s_call b fr dst) m) ⊎ Overflows (moved lim ci bs k i f cs (s_call b fr dst) m)) [
+        | true ↦ λ h. inl (rw (e, h, r) refl)
+        | false ↦ λ h. let o = overflow-ends lim ci bs k i f cs b fr dst m c2 e h in inr (o.0, o.1)
+      ] refl
+  ] refl
+
+-- **The limit does nothing until it is met:** with room under `lim2`, a move under `lim` is the same, or overflows.
+pub move-room : (lim lim2 : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) → length (State.callers s) < lim2
+    → (move lim ci bs s ≡ move lim2 ci bs s) ⊎ Overflows (move lim ci bs s)
+move-room lim lim2 ci bs s lt =
+  let G : Type 0 = (move lim ci bs s ≡ move lim2 ci bs s) ⊎ Overflows (move lim ci bs s) in
+  elim (State.fuel s) as (λ x. State.fuel s ≡ x → G) [
+    | zero ↦ λ ef. inl (rw (ef) refl)
+    | suc f ↦ λ ef. elim (code_at ci bs (State.code s)) as (λ x. code_at ci bs (State.code s) ≡ x → G) [
+        | none ↦ λ ec. inl (rw (ef, ec) refl)
+        | some c ↦ λ ec. elim (stmt_at c (State.pc s)) as (λ x. stmt_at c (State.pc s) ≡ x → G) [
+            | none ↦ λ e. inl (rw (ef, ec, e) refl)
+            | some st ↦ λ e. elim (s_step bs c (State.pc s) st (State.m s)).0 as (λ x. (s_step bs c (State.pc s) st (State.m s)).0 ≡ x → G) [
+                | done sc ↦ λ d. rw (ef, ec, e, d) (moved-room lim lim2 ci bs (State.code s) (State.pc s) f (State.callers s) sc
+                    (s_step bs c (State.pc s) st (State.m s)).1 (grind (lt)))
+                | stop y ↦ λ d. inl (rw (ef, ec, e, d) refl)
+              ] refl
+          ] refl
+      ] refl
+  ] refl
+
+-- ---- More fuel (#346)
+
+-- `d` more fuel, in every activation.
+abbrev pub richer : ℕ → State → State
+richer d s = refuel (λ f. f + d) s
+
+pub move-more : (d lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State)
+    → (move lim ci bs (richer d s) ≡ refuel_moved (λ f. f + d) (move lim ci bs s)) ⊎ (move lim ci bs s ≡ stopped out_of_fuel (State.m s))
+move-more d lim ci bs s =
+  elim (State.fuel s) as (λ x. State.fuel s ≡ x → (move lim ci bs (richer d s) ≡ refuel_moved (λ f. f + d) (move lim ci bs s)) ⊎ (move lim ci bs s ≡ stopped out_of_fuel (State.m s))) [
+    | zero ↦ λ ef. inr (rw (ef) refl)
+    | suc f ↦ λ ef.
+        let n : State.fuel s + d ≡ suc (f + d) = omega (ef) in
+        inl (ap (λ x. move lim ci bs (with_fuel x (richer d s))) n ∙ move-refuel (λ x. x + d) lim ci bs s f ef)
+  ] refl
+
+pub s_go-more : (n d lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) (r : Result) (m : Machine)
+    → s_go n lim ci bs s ≡ (r, m) → (r ≡ out_of_fuel → ⊥) → s_go n lim ci bs (richer d s) ≡ (r, m)
+s_go-more zero d lim ci bs s r m h nf = absurd (nf (cc (h)))
+s_go-more (suc n) d lim ci bs s r m h nf =
+  let G : Type 0 = s_go (suc n) lim ci bs (richer d s) ≡ (r, m) in
+  elim (move-more d lim ci bs s) [
+    | inr z ↦ absurd (nf (cc (ap (λ x. elim x [ | going s2 ↦ s_go n lim ci bs s2 | stopped r2 m2 ↦ (r2, m2) ]) z, h)))
+    | inl e ↦ elim (move lim ci bs s) as (λ x. move lim ci bs s ≡ x → G) [
+        | going s2 ↦ λ q. rw (e, q) (s_go-more n d lim ci bs s2 r m (sym (rw (q) refl) ∙ h) nf)
+        | stopped r2 m2 ↦ λ q. rw (e, q) (sym (rw (q) refl) ∙ h)
+      ] refl
+  ]
+
+-- Any number of moves that gets a run to its end gets it to `s_run`'s.
+pub s_go-run : (n lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) (r : Result) (m : Machine)
+    → s_go n lim ci bs s ≡ (r, m) → (r ≡ out_of_fuel → ⊥) → s_run lim ci bs s ≡ (r, m)
+s_go-run zero lim ci bs s r m h nf = absurd (nf (cc (h)))
+s_go-run (suc n) lim ci bs s r m h nf =
+  elim (move lim ci bs s) as (λ x. move lim ci bs s ≡ x → s_run lim ci bs s ≡ (r, m)) [
+    | going s2 ↦ λ q. s_run-going lim ci bs s s2 q ∙ s_go-run n lim ci bs s2 r m (sym (rw (q) refl) ∙ h) nf
+    | stopped r2 m2 ↦ λ q. s_run-stopped lim ci bs s r2 m2 q ∙ sym (rw (q) refl) ∙ h
+  ] refl
+
+-- **More fuel changes nothing (#346):** a run that ended ends the same, with the same process, with more fuel.
+pub s_run-more : (d lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) (r : Result) (m : Machine)
+    → s_run lim ci bs s ≡ (r, m) → (r ≡ out_of_fuel → ⊥) → s_run lim ci bs (richer d s) ≡ (r, m)
+s_run-more d lim ci bs s r m h nf =
+  s_go-run (weight lim s) lim ci bs (richer d s) r m (s_go-more (weight lim s) d lim ci bs s r m h nf) nf
