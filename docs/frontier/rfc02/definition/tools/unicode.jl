@@ -61,11 +61,13 @@ is_operator(s) = ccall(:jl_is_operator, Cint, (Cstring,), s) != 0
 precedence(s) = ccall(:jl_operator_precedence, Cint, (Cstring,), s)
 is_syntactic(s) = ccall(:jl_is_syntactic_operator, Cint, (Cstring,), s) != 0
 known(s) = !occursin('\0', s) && (is_operator(s) || precedence(s) != 0 || is_syntactic(s))
+# those without a precedence: found by asking for every character up to U+2FFFF, and for the longer names
+append!(words, ["!", "¬", "√", "∛", "∜", "'", "->", "..."])
 ops = unique(o for w in words for o in (w, "." * w) if w != "" && known(o))
 bytes_of(s) = string("[ ", join(codeunits(s), ", "), " ]")
 suffixed(o) = known(o * "₁")
-println("\n-- Julia's operators: the name, its precedence, whether it's one that a program can't define, and whether it may have a suffix, as in `+₁`")
-println("abbrev pub operators : List (List ℕ × ℕ × Bool × Bool)\noperators = [")
-println(join((string("  (", bytes_of(o), ", ", precedence(o), ", ", is_syntactic(o), ", ", suffixed(o), ")") for o in ops), ",\n"), "\n]")
+println("\n-- Julia's operators: the name, its precedence, whether the parser calls it an operator, whether it's one that a program can't define,\n-- and whether it may have a suffix, as in `+₁`")
+println("abbrev pub operators : List (List ℕ × ℕ × Bool × Bool × Bool)\noperators = [")
+println(join((string("  (", bytes_of(o), ", ", precedence(o), ", ", is_operator(o), ", ", is_syntactic(o), ", ", suffixed(o), ")") for o in ops), ",\n"), "\n]")
 suffixes = [Int(c) for c in ALL if ccall(:jl_op_suffix_char, Cint, (UInt32,), c) != 0]
 println("\n-- the characters of such a suffix\nabbrev pub suffixes : List ℕ\nsuffixes = [\n", filled(suffixes), "\n]")

@@ -41,7 +41,7 @@ def data(name, what, names, extra=()):
         print(f"  {e}")
     print()
 
-print("-- The names of the primitives, written by tools/names.py from the sources of Julia 1.14.0-rc1. Table.antt says what each may touch.")
+print("-- The names of the primitives, written by tools/names.py from the sources of Julia 1.14.0-rc1. table.tsv says what each does and may touch, and which file here has its row.")
 print("from Prim.Native.Nat use ℕ")
 print("from std.List use List, [], ◌∷◌\nfrom std.Option use Option, none, some")
 print("from text.TextBytes use bytes\n")

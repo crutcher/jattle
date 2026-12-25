@@ -15,13 +15,13 @@ from julia.State use
 from julia.Lists use all_of, each, join, len, nth, or_else, same
 from julia.Verbs use Do, defines, definitions, give, new, ◌>>=◌, ◌>>◌
 from julia.Types use
-    alike, as_params, decl, field_names, given, late_super, open_ty, pack, put_ty, same_ty, same_val, typeof, types_given, tys_of, under,
-    upper, var_name, var_ref
+    alike, as_params, decl, field_names, given, late_super, open_ty, pack, params, put_ty, same_ty, same_val, typeof, types_given, tys_of,
+    under, upper, var_name, var_ref
 from julia.Rows use Judge, bool, complain, decimal, equal_types, in_table, not_yet, settle, tuple_of, type_error, undefined_behavior, unit
-from julia.TypeRows use TYPE, applied, bad_param, tidy, united
-from julia.Fields use is_empty, vector_of_any
+from julia.TypeRows use TYPE, applied, bad_param, tidy, type_name, united
+from julia.Fields use is_empty, new_row, vector_of_any
 from julia.Globals use it_is, meaning, module_name, own, read_global
-from julia.Code use body_of
+from julia.Code use body_of, expression, field_of, items, values
 from julia.Maps use get
 
 -- ---- A generic function: a type of its own, with one value
@@ -135,6 +135,47 @@ meets_builtin J D (only t) = give false
 meets_builtin J D bottom = give false
 meets_builtin J D t = do x ← settle (J.sub D t K.Builtin); y ← settle (J.sub D K.Builtin t); give (x || y)
 
+-- `@generated`: among the statements stands `Expr(:meta, :generated, g)`, and what g means in the module, now that the method is defined, is its
+-- generator. Then a body that stands beside it is never run.
+abbrev pub meant : Judge → ℕ → Val → Do Val
+meant J m (sym x) = do D ← definitions; read_global (len D.events) m x
+meant J m (struct t vs) = cond (alike K.GlobalRef t)
+  (elim vs [ more (def u k) (more (sym x) rest) ↦ do D ← definitions; read_global (len D.events) k x | _ ↦ undefined_behavior "a global without a name" ])
+  (give (cond (alike K.QuoteNode t) (first_or (struct t vs) vs) (struct t vs)))
+  where
+    first_or : Val → Vals → Val
+    first_or u (more v rest) = v
+    first_or u vs = u
+meant J m v = give v
+
+abbrev pub all_meant : Judge → ℕ → List Val → Do (List Val)
+all_meant J m [] = give []
+all_meant J m (v ∷ vs) = do u ← meant J m v; us ← all_meant J m vs; give (u ∷ us)
+
+abbrev pub generator_of : Judge → ℕ → Val → Do Val
+generator_of J m (ref t r) = cond (not (alike K.Expr t)) (give (ref t r)) (do
+  e ← expression r
+  cond (same e.head (bytes "new")) (do vs ← all_meant J m e.args; made vs) (not_yet "a generator that isn't a name or a `new`"))
+  where
+    made : List Val → Do Val
+    made (T ∷ vs) = new_row J T vs
+    made [] = undefined_behavior "`new` of nothing"
+generator_of J m v = meant J m v
+
+abbrev pub generator_in : Judge → ℕ → List Val → Do (Option Val)
+generator_in J m [] = give none
+generator_in J m (ref t r ∷ vs) = cond (not (alike K.Expr t)) (generator_in J m vs) (do
+  e ← expression r
+  elim (generates e.args) [
+      some g ↦ cond (same e.head (bytes "meta")) (do x ← generator_of J m g; give (some x)) (generator_in J m vs)
+    | none ↦ generator_in J m vs
+    ])
+  where
+    generates : List Val → Option Val
+    generates (sym x ∷ (g ∷ [])) = cond (same x (bytes "generated")) (some g) none
+    generates vs = none
+generator_in J m (v ∷ vs) = generator_in J m vs
+
 abbrev pub method_row : Judge → ℕ → Option Ref → Val → Val → Do Val
 method_row J m table (struct a (more (struct b types) (more (struct c vars) (more line rest)))) (ref t code) = do
   D ← definitions
@@ -152,10 +193,15 @@ method_row J m table (struct a (more (struct b types) (more (struct c vars) (mor
     add : Defs → List Val → List Var → Ty → Text → Do Val
     add D ts statics sig name = do
       b ← body_of code name m statics (file_of line)
+      c ← field_of code (bytes "code")
+      cs ← items c
+      vs ← values cs
+      g ← generator_in J m vs
       old ← replaced J D table sig D.events 0
       r ← new K.Method 208 (all_of (len (field_names D K.Method)) none)
       defines [] [] (join (each removes old) (adds (record {
-          sig = sig; name = name; home = m; body = some (record b { nargs = len ts; isva = ends_open ts }); generator = none; object = r; table = table;
+          sig = sig; name = name; home = m; body = elim g [ some x ↦ none | none ↦ some (record b { nargs = len ts; isva = ends_open ts }) ];
+          generator = g; object = r; table = table;
         }) ∷ []))
       give (ref K.Method r)
 method_row J m table v code = complain K.ErrorException (bytes "define_method: invalid argument data")
@@ -251,6 +297,15 @@ setsuper_row J (typ t) (typ u) = do
         let x : Text = elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ]
         cond (has_super D n) (not_a_supertype x "type already has a supertype.") (do may_be_super J D n x u; defines [] [] (sets_super n u ∷ []); give unit)
     ]
+setsuper_row J (typ t) v = do
+  D ← definitions
+  cond (is_empty (params (typeof v)))
+    (not_a_supertype' (elim (head_number t) [ some n ↦ elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ] | none ↦ [] ]) (type_name D (typeof v)))
+    (not_yet "the text of an error: a supertype that is no type")
+  where
+    not_a_supertype' : Text → Text → Do Val
+    not_a_supertype' x u = complain K.ErrorException (join (bytes "invalid subtyping in definition of ") (join x
+      (join (bytes ": supertype must be a type, got a value of type `") (join u (bytes "`.")))))
 setsuper_row J t v = type_error "_setsuper!" "" K.DataType t
 
 -- `_typebody!(T, svec(field types...))`, once
@@ -275,7 +330,7 @@ typebody_row (typ t) (some vs) = do
     late n (sets_types k us ∷ es) = eqb k n || late n es
     late n (e ∷ es) = late n es
     has_body : Defs → ℕ → Bool
-    has_body D n = late n D.events || elim (nth D.types n) [ some d ↦ not (is_empty d.types) | none ↦ true ]
+    has_body D n = late n D.events || elim (nth D.types n) [ some d ↦ not (is_empty d.types) || elim d.kind [ abstract ↦ true | primitive b ↦ true | _ ↦ false ] | none ↦ true ]
 typebody_row t vs = type_error "_typebody!" "" K.DataType t
 
 -- ---- Struct types: a group of them at once, since they may contain each other. rc1's `jl_resolve_typegroup`
@@ -361,6 +416,7 @@ finished J D lo e m (i ∷ is) = do
   give (record d { super = some super; types = types; kind = cond i.is_mutable d.kind (cond (some_mention lo types) (boxed i.given) d.kind) } ∷ rest)
 
 -- ---- The same definition again. A type of that name with the very same parts is kept, so running a file twice changes nothing.
+-- Two or more types that mention each other are made anew each time.
 
 -- declaration number `n` where `m` stood
 abbrev mutual
