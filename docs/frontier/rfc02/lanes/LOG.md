@@ -8,13 +8,13 @@ Written at 11:43 UTC, before the translator or the engine had run on any of the 
 
 - 26 of the 30 give Julia's bits at 7 sizes, bad inputs included, on the Mac and on x86, and on randomly changed inputs. QuickSort is refused by the rule for frames; LogisticSGD, ParseIntegers and Correlation aren't translated.
 - Of the 12 sealed loops, 10 give Julia's bits. XoshiroFill is refused; on Utf8Length the translator crashes.
-- **Five rounds on the Mac** (`results/TABLE.md`): at n = 4,096 the engine wins 4 of 30 and 0 of 12; at 65,536 it wins 6 of 30 and 2 of 12. **The kill test fires** (7.5 of 30 were needed).
+- **Five rounds on the Mac** (`results/TABLE.md`): at n = 4,096 the engine wins 4 of 30 and 0 of 12; at 65,536 it wins 6 of 30 and 1 of 12 (before the fixes 2 of 12: KMeansAssign is now at 1.046). **The kill test fires** (7.5 of 30 were needed).
 - **The same graphs as PTX** (`gpu/`): the main nest of 16 of the 42 loops runs on the RTX 4090 with Julia's bits.
 - The rule for frames is proved for the model (`frames/`), and runs as `writer` in `tr/graph.jl`; `results/rule.txt` has its verdict on every recursion that the 30 reach.
 - The vector loop of six instructions is proved (`running/`).
 - **13:35 UTC: the translator and the engine are frozen** at the commit "frozen". The 12 sealed loops are opened after it. A wrong answer may still be fixed, and is then listed under "What failed"; nothing is made faster any more.
 
-- **14:05 to 14:50 UTC: a fresh reviewer broke the claim "never a wrong answer"**, after the freeze. 25 small loops were silently wrong and two crashed; of the 30, WelfordVar and Correlation differed on other inputs than mine. All causes are fixed (below), and all numbers were taken again after that. The state from before is the commit "the 30 on the GPU".
+- **14:05 to 15:30 UTC: a fresh reviewer broke the claim "never a wrong answer"**, after the freeze. 25 small loops were silently wrong and two crashed; of the 30, WelfordVar and Correlation differed on other inputs than mine. After those fixes, random loops found ten more faults. All are fixed (below), and all numbers were taken again after the last fix. The state from before is the commit "the 30 on the GPU".
 
 ## Decisions, with reasons
 
@@ -54,7 +54,7 @@ Written at 11:43 UTC, before the translator or the engine had run on any of the 
 | 26 of 30 loops give Julia's bits, errors included | ran | `results/check.txt`, `random/inputs.jl` |
 | Frames on eight small recursions: Julia's bits, or giving up | ran | `results/check.mini3.txt` |
 | 10 of the 12 sealed loops give Julia's bits, with the translator frozen before they were opened | ran | `results/check.sealed.txt` |
-| 6 of 30 and 2 of 12 beat Julia at n = 65,536; 4 and 0 at 4,096 | ran, five rounds on the Mac, twins within 3% for all of these | `results/TABLE.md` |
+| 6 of 30 and 1 of 12 beat Julia at n = 65,536; 4 and 0 at 4,096. At 5,003 and 70,001 the ratios are the same within 0.08 | ran, five rounds on the Mac, twins within 3% for all of these | `results/TABLE.md`, `results/time.odd.txt` |
 | 16 of 42 main nests on the GPU with Julia's bits | ran | `results/gpu.txt`, `results/gpu.sealed.txt` |
 | Storing at once and taking back is cheaper than two passes for 12 of 13 loops, up to two times | ran on a busy machine: a hint | `results/gpu.time.txt` |
 | A column instruction costs at least 0.116 ns a lane on the M2, most of it loads and stores | ran, once | `tr/opcost.jl` |
@@ -78,13 +78,34 @@ My tests had one fixed input for each size. That hid most of this. The reviewer 
 | A global array was read as a constant | read when the loop starts, like an argument |
 | `muladd` rounded once where LLVM rounds twice | a product that two operations need, up to its sign, is rounded alone |
 
-Found after that by the reviewer's random loops, once these were fixed:
+**Found after that by random loops,** first the reviewer's, then longer runs, and a fourth generator of mine for recursions and math functions:
 
 - A load could be written out after a store that comes later in its turn. Now every load's place is checked when it is written out, and a wrong place is a refusal.
 - Loads in an inner loop didn't take part in the check for overlap, and packed lanes were counted too low in it.
 - An inner loop that was written out turn by turn lost the condition for its first turn.
+- An inner loop's stores ran before a step in order that could still end the loop.
+- A running value that is another one's last value (`s1 = i`) was handed to the next block one block late.
+- A number that the step to the next block needs was made only on the way out. My tests passed because an earlier call had left it in the register. Since then all tests start with rubbish in every register.
+- A value that existed already wasn't copied into the array it should have been written to.
+- A packed branch read a column that wasn't packed. Now a check of every program refuses this (`packs!` in `tr/encode.jl`). Another fault in the same place (two columns changed places inside a packed branch) was found by reading; the fix costs BlackScholes 3%.
+- "This variable never changes" was concluded while assuming that two variables are equal, and kept after that assumption fell.
+- A recursion that never calls itself, once its conditions are known, was taken for a loop without an end.
 
-**Now** (`random/`): the 350 random loops that had failed are right or refused; fresh random loops: LONG; the 37 loops that are translated, on RUNS randomly changed inputs: none wrong. Random tests show the absence of nothing: the engine and the translator are still unproved.
+**Now** (`random/`, all on x86, all after the last fix):
+
+| Test | Result |
+|---|---|
+| 57,698 new random loops, four generators | 53,842 the same bits, 403 differ only in a NaN, 159 give up, 3,292 refused (1,201 of them by an internal error), **2 differ: there Julia is wrong** (`random/julia_zero.jl`), and at `-O0` it agrees with the engine |
+| The 350 random loops that had failed | none wrong |
+| 37 of the 42 loops on randomly changed inputs (`random/inputs.jl`), 4.3 million runs; QuickSort only where it doesn't give up | none wrong |
+
+Not counted as wrong: the bits of a NaN, also where `copysign` makes a number of its sign. One loop of 18,435 differed in the last digit: `tanh` of a constant, where LLVM rounds a `muladd` once and our rule twice. Julia leaves that open, and I left it.
+
+**What this says, and what it doesn't.** Short random runs had been clean when a longer one still found a fault in about 3,000 loops. The translator and the engine are unproved, and I expect that a new kind of random loop would find more.
+
+## Found in Julia
+
+`f(x) = 0.0 * min(0.0 - x, 1.0)` gives `f(0.0) == -0.0` in 1.14.0-rc1, on x86 and on the M2; right is `0.0`, as in 1.12.6 and at `-O0`. LLVM 23.1.4 marks the call of `llvm.minimum` with `nsz` (the sign of zero doesn't matter), though the product with `0.0` still depends on it. Ready to paste in the report. I found no issue about it in Julia's, LLVM's or Verne's tracker with a few searches.
 
 ## What failed, and why
 
