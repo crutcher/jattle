@@ -1,0 +1,77 @@
+-- Two programs that never end mean different things if they print different things (RFC 02): `while true; println(1); end` and
+-- `while true; println(2); end`.
+--
+-- - `first-seen`: a tree shows one first event. So a tree that has shown one can't show another, however far one looks.
+-- - `differ`: the two loops' trees aren't equal. Nor do they show the same, which is more: it stays true for trees that differ in silent steps.
+from Prim.Native.Nat use ℕ, suc, zero, ◌≤◌
+from native.List use replicate
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from RattleTrees.Tree use Tree
+from Rattle.base.specs use Value, int, bool, nothing
+from Rattle.facts.specs.Lemmas.State use stop
+from Rattle.ir.specs use CodeInfo, Stmt, atom, call, gotoifnot, goto, ret, ssa, literal, global, main
+from Rattle.eval.specs.Process use Process, Event, start, write, stdout
+from Rattle.eval.specs.Builtins use call as builtin, printed_raw
+from Rattle.eval.specs.EvalIr use cost, waiting, weight
+from Rattle.eval.specs.Meaning use Writes, watch
+from Rattle.eval.specs.Lemmas.Fair use steps
+from Rattle.eval.specs.Lemmas.Looks use So_far, further
+from Rattle.eval.specs.Lemmas.Phase use Halt, limited, Means, Phase
+from Rattle.eval.specs.Lemmas.Code use Stop, code, code_run, code_tree, code-sound, not-limited
+
+-- `while true; println(n); end`, as lowering gives it.
+abbrev pub loop : ℕ → CodeInfo
+loop n = record {
+  code = [ gotoifnot (literal (bool true)) 5, atom (global main (bytes "println")), call [ ssa 2, literal (int n) ], goto 1, ret (literal nothing) ];
+  slotnames = []; nargs = 0; isva = false; site = none }
+
+-- **One first event.**
+pub first-seen : {A : Type 0} (t : Tree Writes A) (e e2 : Event) (es es2 : List Event) → So_far t (e ∷ es) → So_far t (e2 ∷ es2) → e ≡ e2
+first-seen t e e2 es es2 (k, h) (j, h2) = elim (dec k j) [
+  | inl le ↦ elim (further k j le t) [
+      | inl same ↦ cc (ap (λ w. w.0) (sym h ∙ same ∙ h2))
+      | inr more ↦ cc (ap (λ w. w.0) h, ap (λ w. w.0) h2, more.2)
+    ]
+  | inr le ↦ elim (further j k le t) [
+      | inl same ↦ cc (ap (λ w. w.0) (sym h2 ∙ same ∙ h))
+      | inr more ↦ cc (ap (λ w. w.0) h, ap (λ w. w.0) h2, more.2)
+    ]
+]
+  where
+    dec : (k j : ℕ) → (k ≤ j) ⊎ (j ≤ k)
+    dec zero j = inl omega
+    dec (suc k) zero = inr omega
+    dec (suc k) (suc j) = elim (dec k j) [ | inl h ↦ inl omega | inr h ↦ inr omega ]
+
+-- ---- The two loops
+
+-- One pass, on four moves: the loop has printed `n`, and it is stopped by the fuel.
+abbrev Printed_once : ℕ → List ℕ → Type 0
+Printed_once n text = (code_run (loop n) none 0 4 start).0 ≡ stop (limited steps) × (Process.trace (code_run (loop n) none 0 4 start).1 ≡ write stdout text ∷ [])
+
+one : Printed_once 1 (bytes "1\n")
+unfolding cost weight waiting replicate builtin printed_raw
+one = (refl, refl)
+
+two : Printed_once 2 (bytes "2\n")
+unfolding cost weight waiting replicate builtin printed_raw
+two = (refl, refl)
+
+-- So its tree shows that much.
+seen : (n : ℕ) (text : List ℕ) → Printed_once n text → So_far (code_tree (loop n) none start) (write stdout text ∷ [])
+seen n text p = elim (code-sound (loop n) none 0 4 start) [
+  | inl h ↦ absurd (not-limited h.0 (sym h.1 ∙ p.0))
+  | inr h ↦ subst (So_far (code_tree (loop n) none start)) p.1 h.2
+]
+
+-- **No tree shows what both loops show.** So they mean different things, even to someone who doesn't count silent steps.
+pub no-common : (t : Tree Writes (Means Stop Value)) → So_far t (write stdout (bytes "1\n") ∷ []) → So_far t (write stdout (bytes "2\n") ∷ []) → ⊥
+no-common t h h2 = absurd (cc (first-seen t (write stdout (bytes "1\n")) (write stdout (bytes "2\n")) [] [] h h2))
+
+pub differ : code_tree (loop 1) none start ≡ code_tree (loop 2) none start → ⊥
+differ same = no-common (code_tree (loop 2) none start) (subst (λ t. So_far t (write stdout (bytes "1\n") ∷ [])) same (seen 1 (bytes "1\n") one)) (seen 2 (bytes "2\n") two)
