@@ -244,7 +244,8 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 | Presubmit | before each merge | a background job; the tree stays untouched until it ends | the stamp `ship.sh` reads; the PR body |
 | The Rattle stream: Rattle notes ([ADR 0006](../adr/0006-rattle-policy/README.md)) | a note when a Rattle gap or bug costs a cycle; refinement between main-line layers | file or refine an `upstream-rattle` issue in ADR 0006's form, read-only (Rattle's source, scratch copies of verne's `.dev` scripts); work around the gap on verne's side meanwhile | `upstream-rattle` issues |
 | Side requests (the tracker, tools) | when asked | a background agent in its own worktree, opening a PR that it merges itself once its full presubmit passes | the PR |
-| Reference Julia bump | when Julia 1.14.0 is released | inline: `tools/reference_julia`, then the regenerated outputs | `git log tools/reference_julia` |
+| Drift run (#1542; [fidelity.md](design/fidelity.md#version-as-data)): `tools/shell/drift.sh` runs the corpus and the difftests' regressions under the reference, the newest 1.14 and the nightly, with the bump-time checks; each new line is triaged into the ledger, [julia-versions.md](julia-versions.md), with its upstream change and class | weekly, and before any bump | a background agent in a pool worktree; the ledger's new rows as a PR | the stamp of the newest triaged run, in the ledger's nightly section |
+| Reference Julia bump | when Julia 1.14.0 is released, and at each later bump | inline, by the playbook, [julia-bump.md](julia-bump.md): drift and triage, the tables, the specs bottom-up, then `tools/reference_julia` and the regenerated outputs | `git log tools/reference_julia` |
 
 ## Concurrency
 
