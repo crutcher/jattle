@@ -1,0 +1,190 @@
+-- The laws of catching (RFC 02): what the agreement of the two evaluators can't say, since they share `catch_in`, so
+-- that a bug in it would be in both and they would still agree.
+--
+-- - `catch-limit`, `reify-limit`: no handler takes a limit, and a limit has no value. So it ends the run where it is
+--   met: on the machine under any callers (`limit-ends`, `overflow-ends`), and in the recursion at each level
+--   (`limit-ends-rec`). The process is as it was.
+-- - `catch-is`, `catch-parts`: all that a catch does. The handler is the innermost, and is closed before its block runs
+--   (`catch-closes`, so none runs twice for one throw); the world is the handler's; the exception's value, made in the
+--   throw's world, is the newest being handled; the rest is as it was.
+-- - `catch-leaves`: what isn't caught leaves the machine as it was.
+-- - `rethrow-catch`, `rethrow-other`, `throw-keeps`: what the three ways to throw in a catch block throw, and what is
+--   being handled after.
+-- - `leave-enter`, `pop-enter`: `leave` closes what `enter` opened, and `pop_exception` ends what was caught since.
+-- - `reported-reify`: an exception caught and thrown again prints as it would have.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from native.Bool use ltb
+from native.List use length, get_elem?, take, lengths, take_left
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, int, Exception, thrown, exhausted, unsupported, stack_overflow, raised, divide_error, error_exception, undef_var_error, VarScope,
+    main_scope, local_scope
+from Rattle.ir.specs use CodeInfo, Stmt
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.eval.specs.Monad use Step
+from Rattle.eval.specs.Process use Process, with_excs
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, Handler, Result, finished, Control, next, handlers, excs, top, rest, with_handlers, with_process, handling, catch_in, catchable, reify,
+    rethrow_m, throw_m, enter_m, leave_m, pop_to, reported, run_from_with, stmt_at, step_with, Suspended, State, Moved, going, stopped, resumed, under, unwind,
+    raise, moved, s_call, body_at, Dest
+from Rattle.eval.specs.Lemmas.Machine use raise-stop, last-snoc, init-snoc, go_on, run_from-stop, caught-stop, call-full
+
+-- ---- Limits
+
+pub catch-limit : (y : Exception) (m : Machine) → catchable y ≡ false → catch_in y m ≡ (stop y, m)
+catch-limit y m e = rw (e) refl
+
+pub reify-limit : (y : Exception) (w : ℕ) (p : Process) → catchable y ≡ false → reify y w p ≡ none
+reify-limit exhausted w p e = refl
+reify-limit unsupported w p e = refl
+reify-limit stack_overflow w p e = refl
+reify-limit y w p e = absurd (cc (e))
+
+unwind-limit : (y : Exception) (cs : List Suspended) (m : Machine) → catchable y ≡ false
+    → (m2 : Machine) × (unwind y cs m ≡ stopped (finished (thrown y)) m2) × (Machine.process m2 ≡ Machine.process m)
+unwind-limit y [] m e = (m, refl, refl)
+unwind-limit y (c ∷ cs) m e =
+  let h = unwind-limit y cs m e in
+  let k = catch-limit y (resumed c h.0) e in
+  (resumed c h.0, ap (under c) h.1 ∙ rw (k) refl, h.2)
+
+-- **A limit ends the machine's run where it is met,** whatever handlers are open, here or in the callers.
+pub limit-ends : (k f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine) → catchable y ≡ false
+    → (m2 : Machine) × (raise k f cs y m ≡ stopped (finished (thrown y)) m2) × (Machine.process m2 ≡ Machine.process m)
+limit-ends k f cs y m e =
+  let c = catch-limit y m e in
+  let h = unwind-limit y cs m e in
+  (h.0, raise-stop k f cs y m y (ap (λ r. r.0) c) ∙ ap (λ r. unwind y cs r.1) c ∙ h.1, h.2)
+
+-- So does a call with no room, with Verne's own `StackOverflowError`.
+pub overflow-ends : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k i f : ℕ) (cs : List Suspended) (b : ℕ) (fr : Frame) (dst : Dest) (m : Machine) (c2 : CodeInfo)
+    → body_at bs b ≡ some c2 → ltb (length cs) lim ≡ false
+    → (m2 : Machine) × (moved lim ci bs k i f cs (s_call b fr dst) m ≡ stopped (finished (thrown stack_overflow)) m2) × (Machine.process m2 ≡ Machine.process m)
+overflow-ends lim ci bs k i f cs b fr dst m c2 e t =
+  let h = limit-ends k f cs stack_overflow m refl in
+  (h.0, call-full lim ci bs k i f cs b fr dst m c2 e t ∙ h.1, h.2)
+
+-- **And the recursion's, at each level:** a step that stops with a limit, its own or its callee's, ends the run with
+-- it, so its caller's step stops with it too.
+pub limit-ends-rec : (r : ℕ → CodeInfo → Machine → Result × Machine) (bs : Option (List CodeInfo)) (c : CodeInfo) (f i : ℕ) (m : Machine) (st : Stmt) (y : Exception)
+    → stmt_at c i ≡ some st → (step_with (r f) bs c i st m).0 ≡ stop y → catchable y ≡ false
+    → run_from_with r bs c (suc f) i m ≡ (finished (thrown y), (step_with (r f) bs c i st m).1)
+limit-ends-rec r bs c f i m st y e d l =
+  let k = catch-limit y (step_with (r f) bs c i st m).1 l in
+  run_from-stop r bs c f i m st y e d ∙ caught-stop r bs c f i y (step_with (r f) bs c i st m).1 y (ap (λ x. x.0) k) ∙ ap (λ x. (finished (thrown y), x.1)) k
+
+-- ---- What a catch does
+
+-- **All of it:** the innermost handler `h`, closed; the exception's value `v`, made in the world of the throw, the
+-- newest being handled; the world, the handler's; and nothing else.
+pub catch-is : (y : Exception) (m : Machine) (l : ℕ) → (catch_in y m).0 ≡ done l
+    → (h : Handler) × (v : Value) × (catchable y ≡ true) × (top (handlers m) ≡ some h) × (l ≡ Handler.target h)
+      × (reify y (Machine.world m) (Machine.process m) ≡ some v) × ((catch_in y m).1 ≡ handling h (rest (handlers m)) v m)
+catch-is y m l d = elim (catchable y) as (λ x. catchable y ≡ x → (h : Handler) × (v : Value) × (catchable y ≡ true) × (top (handlers m) ≡ some h) × (l ≡ Handler.target h)
+      × (reify y (Machine.world m) (Machine.process m) ≡ some v) × ((catch_in y m).1 ≡ handling h (rest (handlers m)) v m)) [
+    | false ↦ λ e. absurd (cc (ap (λ x. x.0) (catch-limit y m e), d))
+    | true ↦ λ e. elim (top (handlers m)) as (λ x. top (handlers m) ≡ x → (h : Handler) × (v : Value) × (catchable y ≡ true) × (top (handlers m) ≡ some h) × (l ≡ Handler.target h)
+      × (reify y (Machine.world m) (Machine.process m) ≡ some v) × ((catch_in y m).1 ≡ handling h (rest (handlers m)) v m)) [
+        | none ↦ λ t. let q : catch_in y m ≡ (stop y, m) = rw (e, t) refl in absurd (cc (ap (λ x. x.0) q, d))
+        | some h ↦ λ t. elim (reify y (Machine.world m) (Machine.process m)) as (λ x. reify y (Machine.world m) (Machine.process m) ≡ x
+              → (h : Handler) × (v : Value) × (catchable y ≡ true) × (top (handlers m) ≡ some h) × (l ≡ Handler.target h)
+              × (reify y (Machine.world m) (Machine.process m) ≡ some v) × ((catch_in y m).1 ≡ handling h (rest (handlers m)) v m)) [
+            | none ↦ λ r. let q : catch_in y m ≡ (stop unsupported, m) = rw (e, t, r) refl in absurd (cc (ap (λ x. x.0) q, d))
+            | some v ↦ λ r.
+                let q : catch_in y m ≡ (done (Handler.target h), handling h (rest (handlers m)) v m) = rw (e, t, r) refl in
+                (h, v, e, t, cc (ap (λ x. x.0) q, d), r, ap (λ x. x.1) q)
+          ] refl
+      ] refl
+  ] refl
+
+-- The same, a part at a time, without `handling`: so a change to that is seen here.
+pub catch-parts : (y : Exception) (m : Machine) (l : ℕ) → (catch_in y m).0 ≡ done l
+    → (h : Handler) × (v : Value) × (top (handlers m) ≡ some h) × (reify y (Machine.world m) (Machine.process m) ≡ some v)
+      × (Machine.world (catch_in y m).1 ≡ Handler.world h)
+      × (Machine.frame (catch_in y m).1 ≡ record { slots = Frame.slots (Machine.frame m); values = Frame.values (Machine.frame m); handlers = take (length (handlers m) - 1) (handlers m) })
+      × (Machine.process (catch_in y m).1 ≡ record { globals = Process.globals (Machine.process m); trace = Process.trace (Machine.process m); defs = Process.defs (Machine.process m);
+          bodies = Process.bodies (Machine.process m); heap = Process.heap (Machine.process m); naming = Process.naming (Machine.process m); excs = Process.excs (Machine.process m) ++ (v ∷ []) })
+catch-parts y m l d =
+  let c = catch-is y m l d in
+  (c.0, c.1, c.3, c.5, ap (λ x. Machine.world x) c.6, ap (λ x. Machine.frame x) c.6, ap (λ x. Machine.process x) c.6)
+
+-- **A handler is closed before its block runs:** one fewer is open, so no handler takes a second throw.
+pub catch-closes : (y : Exception) (m : Machine) (l : ℕ) → (catch_in y m).0 ≡ done l → suc (length (handlers (catch_in y m).1)) ≡ length (handlers m)
+catch-closes y m l d =
+  let c = catch-is y m l d in
+  let hs = ap handlers c.6 in
+  let n = ap (λ x. length x) hs in
+  let some_open : (length (handlers m) ≡ 0) ⊎ (suc (length (handlers m) - 1) ≡ length (handlers m)) = omega in
+  elim some_open [
+    | inl z ↦ absurd (grind (z, c.3))
+    | inr p ↦ grind (n, p, lengths)
+  ]
+
+-- What isn't caught leaves the activation as it was, and is the exception itself, or `unsupported` if that has no value.
+pub catch-leaves : (y z : Exception) (m : Machine) → (catch_in y m).0 ≡ stop z → ((z ≡ y) ⊎ (z ≡ unsupported)) × ((catch_in y m).1 ≡ m)
+catch-leaves y z m d = elim (catchable y) as (λ x. catchable y ≡ x → ((z ≡ y) ⊎ (z ≡ unsupported)) × ((catch_in y m).1 ≡ m)) [
+    | false ↦ λ e. let q = catch-limit y m e in (inl (cc (ap (λ x. x.0) q, d)), ap (λ x. x.1) q)
+    | true ↦ λ e. elim (top (handlers m)) as (λ x. top (handlers m) ≡ x → ((z ≡ y) ⊎ (z ≡ unsupported)) × ((catch_in y m).1 ≡ m)) [
+        | none ↦ λ t. let q : catch_in y m ≡ (stop y, m) = rw (e, t) refl in (inl (cc (ap (λ x. x.0) q, d)), ap (λ x. x.1) q)
+        | some h ↦ λ t. elim (reify y (Machine.world m) (Machine.process m)) as (λ x. reify y (Machine.world m) (Machine.process m) ≡ x → ((z ≡ y) ⊎ (z ≡ unsupported)) × ((catch_in y m).1 ≡ m)) [
+            | none ↦ λ r. let q : catch_in y m ≡ (stop unsupported, m) = rw (e, t, r) refl in (inr (cc (ap (λ x. x.0) q, d)), ap (λ x. x.1) q)
+            | some v ↦ λ r. let q : catch_in y m ≡ (done (Handler.target h), handling h (rest (handlers m)) v m) = rw (e, t, r) refl in absurd (cc (ap (λ x. x.0) q, d))
+          ] refl
+      ] refl
+  ] refl
+
+-- With no handler open, a throw leaves (what lowering's code is until it lowers `try`).
+pub catch-none : (y : Exception) (m : Machine) → handlers m ≡ [] → catch_in y m ≡ (stop y, m)
+catch-none y m e = elim (catchable y) as (λ x. catchable y ≡ x → catch_in y m ≡ (stop y, m)) [
+    | false ↦ λ c. catch-limit y m c
+    | true ↦ λ c. rw (c, e) refl
+  ] refl
+
+-- ---- The statements
+
+-- `rethrow()` in the machine that a catch of `v` leaves: `v` is thrown, and no longer being handled.
+pub rethrow-catch : (h : Handler) (hs : List Handler) (v : Value) (m : Machine)
+    → ((rethrow_m (handling h hs v m)).0 ≡ stop (raised v)) × (excs (rethrow_m (handling h hs v m)).1 ≡ excs m)
+rethrow-catch h hs v m =
+  let t = last-snoc (excs m) v in
+  let r = init-snoc (excs m) v in
+  (rw (t) refl, rw (t) r)
+
+-- `rethrow(e)` there throws `e` in its place, and `throw(e)` leaves it below.
+pub rethrow-other : (h : Handler) (hs : List Handler) (u v : Value) (m : Machine)
+    → ((throw_m true v (handling h hs u m)).0 ≡ stop (raised v)) × (excs (throw_m true v (handling h hs u m)).1 ≡ excs m)
+rethrow-other h hs u v m =
+  let t = last-snoc (excs m) u in
+  let r = init-snoc (excs m) u in
+  (rw (t) refl, rw (t) r)
+
+pub throw-keeps : (v : Value) (m : Machine) → throw_m false v m ≡ (stop (raised v), m)
+throw-keeps v m = refl
+
+-- What a program throws is caught as itself, so that `e === e` over a rethrow.
+pub reify-raised : (v : Value) (w : ℕ) (p : Process) → reify (raised v) w p ≡ some v
+reify-raised v w p = refl
+
+-- `leave` of the one that `enter` opened.
+pub leave-enter : (i l : ℕ) (m : Machine) → handlers (leave_m 1 (enter_m i l m).1).1 ≡ handlers m
+leave-enter i l m = init-snoc (handlers m) (record { target = l; world = Machine.world m })
+
+-- `pop_exception`, given what `enter` kept in `m`: only what was being handled then still is, whatever `ys` came since.
+pub pop-enter : (m m2 : Machine) (ys : List Value) → excs m2 ≡ excs m ++ ys → excs (pop_to (some (int (length (excs m)))) m2).1 ≡ excs m
+pop-enter m m2 ys e = ap (take (length (excs m))) e ∙ take_left (excs m) ys
+
+-- ---- The way back
+
+-- An exception of Julia's that a program caught and threw again is reported as itself. (`MethodError` isn't: its
+-- candidates are worked out again, as Julia does.)
+pub reported-reify : (bs : Option (List CodeInfo)) (y : Exception) (w : ℕ) (p : Process) (m : List ℕ) (n : List ℕ) (s : VarScope) (v : Value)
+    → (y ≡ divide_error) ⊎ ((y ≡ error_exception m) ⊎ (y ≡ undef_var_error n s)) → reify y w p ≡ some v → reported bs (raised v) p ≡ (y, p)
+reported-reify bs y w p m n s v (inl a) e = grind (a, e)
+reported-reify bs y w p m n s v (inr (inl a)) e = grind (a, e)
+reported-reify bs y w p m n s v (inr (inr a)) e = elim s as (λ x. s ≡ x → reported bs (raised v) p ≡ (y, p)) [
+    | main_scope ↦ λ q. grind (a, e, q)
+    | local_scope ↦ λ q. grind (a, e, q)
+  ] refl

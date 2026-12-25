@@ -2,10 +2,12 @@
 -- control is, so a proof about a segment of code can run just that segment, and `run_from` is `walk`
 -- followed by the rest. Exported for lowering's proofs; see ../README.md.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌
-from std.Path use ap, refl, ◌≡◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
 from std.Logic use ◌≢◌
 from Rattle.ir.specs use CodeInfo
-from Rattle.eval.specs.EvalIr use Machine, Result, finished, out_of_fuel, run_from, eval_ir, entry, stmt_at, step, Control, next, jump, returned
+from Rattle.eval.specs.EvalIr use Machine, Result, finished, out_of_fuel, run_from, eval_ir, entry, stmt_at, step, Control, next, jump, returned,
+    catch_in, runner, depth
+from Rattle.eval.specs.Lemmas.Machine use run_from-stop, caught-done, caught-stop
 from Rattle.eval.specs.Process use Process
 from Rattle.facts.specs.Lemmas.State use done, stop
 from Rattle.base.specs use ok, thrown, unsupported
@@ -16,7 +18,7 @@ pub data Walked : Type 0 where
   at : ℕ → Machine → Walked
   ended : Result → Machine → Walked
 
--- `k` statements from statement `i`, each going where it sends control.
+-- `k` statements from statement `i`, each going where it sends control, or to the catch block of what it throws.
 abbrev pub walk : CodeInfo → ℕ → ℕ → Machine → Walked
 walk ci zero i m = at i m
 walk ci (suc k) i m = elim (stmt_at ci i) [
@@ -27,7 +29,10 @@ walk ci (suc k) i m = elim (stmt_at ci i) [
           | jump l ↦ walk ci k l (step ci i st m).1
           | returned v ↦ ended (finished (ok v)) (step ci i st m).1
         ]
-      | stop y ↦ ended (finished (thrown y)) (step ci i st m).1
+      | stop y ↦ elim (catch_in y (step ci i st m).1).0 [
+          | done l ↦ walk ci k l (catch_in y (step ci i st m).1).1
+          | stop z ↦ ended (finished (thrown z)) (catch_in y (step ci i st m).1).1
+        ]
     ]
 ]
 
@@ -50,7 +55,14 @@ run_from-walk ci (suc k) f i m =
               | jump l ↦ λ q. grind (e, n, d, q, run_from-walk ci k f l (step ci i st m).1)
               | returned v ↦ λ q. grind (e, n, d, q)
             ] refl
-          | stop y ↦ λ d. grind (e, n, d)
+          | stop y ↦ λ d.
+              let m1 = (step ci i st m).1 in
+              elim (catch_in y m1).0 as (λ x. (catch_in y m1).0 ≡ x → run_from ci (suc k + f) i m ≡ resume ci f (walk ci (suc k) i m)) [
+                | done l ↦ λ c. ap (λ x. run_from ci x i m) n ∙ run_from-stop (runner none depth) none ci (k + f) i m st y e d
+                    ∙ caught-done (runner none depth) none ci (k + f) i y m1 l c ∙ run_from-walk ci k f l (catch_in y m1).1 ∙ rw (e, d, c) refl
+                | stop z ↦ λ c. ap (λ x. run_from ci x i m) n ∙ run_from-stop (runner none depth) none ci (k + f) i m st y e d
+                    ∙ caught-stop (runner none depth) none ci (k + f) i y m1 z c ∙ rw (e, d, c) refl
+              ] refl
         ] refl
   ] refl
 
@@ -72,7 +84,12 @@ walk-append ci (suc j) k i m =
               | jump l ↦ λ q. grind (e, n, d, q, walk-append ci j k l (step ci i st m).1)
               | returned v ↦ λ q. grind (e, n, d, q)
             ] refl
-          | stop y ↦ λ d. grind (e, n, d)
+          | stop y ↦ λ d.
+              let m1 = (step ci i st m).1 in
+              elim (catch_in y m1).0 as (λ x. (catch_in y m1).0 ≡ x → walk ci (suc j + k) i m ≡ then_walk ci k (walk ci (suc j) i m)) [
+                | done l ↦ λ c. ap (λ x. walk ci x i m) n ∙ rw (e, d, c) (walk-append ci j k l (catch_in y m1).1)
+                | stop z ↦ λ c. ap (λ x. walk ci x i m) n ∙ rw (e, d, c) refl
+              ] refl
         ] refl
   ] refl
 

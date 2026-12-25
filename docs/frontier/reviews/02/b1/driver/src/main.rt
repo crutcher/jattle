@@ -1,0 +1,511 @@
+//! SPIKE rfc02-b1: `try` and `catch` on Verne's two evaluators, on code written by hand from what Julia
+//! 1.14.0-rc1 lowers (`../../julia`). Each case runs on the recursion, on the machine, and on the machine
+//! paused after every move; then again with each small amount of fuel. All must end alike, with the same
+//! process. Exit status 0 if every case is right.
+
+use base::print::print_int;
+use base::values::{Exception, Outcome, Value};
+use eval::eval_ir::{entry, room, run_program, s_listen, s_run_program, start_state, take_events, Run};
+use eval::process::{start, BindingKind, Event, Process, Stream};
+use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
+use std::io;
+use std::thread;
+
+mod values;
+
+#[derive(Drop)]
+struct Case {
+    name: &'static [u8],
+    top: CodeInfo,
+    bodies: Vec<CodeInfo>,
+    fuel: u64,
+    /// What it writes, how it ends, and the exceptions still being handled then, by type.
+    out: &'static [u8],
+    end: &'static [u8],
+    excs: Vec<&'static [u8]>,
+    /// What the uncaught exception prints, if the case says (B4's do).
+    err: &'static [u8],
+}
+
+fn base(name: &[u8]) -> Operand {
+    Operand::Global(Module::Base, name.to_vec())
+}
+
+fn global(name: &[u8]) -> Operand {
+    Operand::Global(Module::Main, name.to_vec())
+}
+
+fn int(n: u64) -> Operand {
+    Operand::Literal(Value::Int(n))
+}
+
+fn nothing() -> Operand {
+    Operand::Literal(Value::Nothing)
+}
+
+fn applied(f: Operand, args: Vec<Operand>) -> Vec<Operand> {
+    let mut xs = Vec::new();
+    xs.push(f);
+    for a in args {
+        xs.push(a);
+    }
+    xs
+}
+
+fn call(f: Operand, args: Vec<Operand>) -> Stmt {
+    Stmt::Call(applied(f, args))
+}
+
+fn say(x: Operand) -> Stmt {
+    call(base(b"println"), vec![x])
+}
+
+/// `div(1, 0)`, which throws a `DivideError`.
+fn throws() -> Stmt {
+    call(base(b"div"), vec![int(1), int(0)])
+}
+
+fn sets(s: usize, x: Operand) -> Stmt {
+    Stmt::Assign(Target::ToSlot(s), Rhs::Atom(x))
+}
+
+fn sets_call(s: usize, f: Operand, args: Vec<Operand>) -> Stmt {
+    Stmt::Assign(Target::ToSlot(s), Rhs::Call(applied(f, args)))
+}
+
+fn rethrow() -> Stmt {
+    call(base(b"rethrow"), Vec::new())
+}
+
+/// Code with `slots` slots; a body's first is the function.
+fn code(stmts: Vec<Stmt>, slots: usize, nargs: usize) -> CodeInfo {
+    let mut slotnames: Vec<Vec<u8>> = Vec::new();
+    while slotnames.len() < slots {
+        slotnames.push(b"s".to_vec());
+    }
+    CodeInfo { code: stmts, slotnames, nargs, isva: false, site: None }
+}
+
+fn body(stmts: Vec<Stmt>) -> CodeInfo {
+    code(stmts, 3, 1)
+}
+
+/// `name() = …`, running body `b`: 4 statements.
+fn defines(s: &mut Vec<Stmt>, name: &[u8], b: usize) {
+    s.push(Stmt::DeclareFunction(name.to_vec()));
+    s.push(Stmt::LatestWorld);
+    s.push(Stmt::DefineMethod(name.to_vec(), Vec::new(), b));
+    s.push(Stmt::LatestWorld);
+}
+
+fn adds(s: &mut Vec<Stmt>, more: Vec<Stmt>) {
+    for x in more {
+        s.push(x);
+    }
+}
+
+/// `try; f(); catch; println(n); end`, after `s`: `f` is called at the statement after the `enter`.
+fn tries(s: &mut Vec<Stmt>, tried: Stmt, n: u64) {
+    let e = s.len() + 1;
+    adds(s, vec![
+        Stmt::Enter(e + 4), tried, Stmt::Leave(vec![e]), Stmt::Goto(e + 6),
+        say(int(n)), Stmt::PopException(e),
+    ]);
+}
+
+fn case(name: &'static [u8], top: Vec<Stmt>, bodies: Vec<CodeInfo>, out: &'static [u8], end: &'static [u8], excs: Vec<&'static [u8]>) -> Case {
+    Case { name, top: code(top, 3, 0), bodies, fuel: 10000000, out, end, excs, err: b"" }
+}
+
+/// The cases from the handlers model's Julia programs, and `finally` with nothing thrown.
+fn from_julia(cs: &mut Vec<Case>) {
+    // f0() = div(1, 0); f1() = (f0(); 8); try; f1(); catch; println(1); end; println(2)
+    let mut s = Vec::new();
+    defines(&mut s, b"f0", 0);
+    defines(&mut s, b"f1", 1);
+    tries(&mut s, call(global(b"f1"), Vec::new()), 1);
+    adds(&mut s, vec![say(int(2)), Stmt::Ret(nothing())]);
+    let f0 = body(vec![throws(), Stmt::Ret(Operand::Ssa(1))]);
+    let f1 = body(vec![call(global(b"f0"), Vec::new()), Stmt::Ret(int(8))]);
+    cs.push(case(b"deep", s, vec![f0, f1], b"1\n2\n", b"returned", Vec::new()));
+
+    // g() = try; println(1); div(1, 0); finally; println(2); end; try; g(); catch; println(3); end
+    let mut s = Vec::new();
+    defines(&mut s, b"g", 0);
+    tries(&mut s, call(global(b"g"), Vec::new()), 3);
+    s.push(Stmt::Ret(nothing()));
+    cs.push(case(b"finally", s, vec![finally(0)], b"1\n2\n3\n", b"returned", Vec::new()));
+
+    // The same with div(1, 1): the way out that doesn't throw.
+    let mut s = Vec::new();
+    defines(&mut s, b"g", 0);
+    tries(&mut s, call(global(b"g"), Vec::new()), 3);
+    s.push(Stmt::Ret(nothing()));
+    cs.push(case(b"finally, no throw", s, vec![finally(1)], b"1\n2\n", b"returned", Vec::new()));
+
+    // z() = 1; q() = "s"; try; global z = q(); catch; println(1); end: the store is refused after q returns.
+    let mut s = Vec::new();
+    defines(&mut s, b"z", 0);
+    defines(&mut s, b"q", 0);
+    let store = Stmt::Assign(Target::ToGlobal(Module::Main, b"z".to_vec()), Rhs::Call(applied(global(b"q"), Vec::new())));
+    tries(&mut s, store, 1);
+    s.push(Stmt::Ret(nothing()));
+    cs.push(case(b"store", s, vec![one()], b"1\n", b"returned", Vec::new()));
+
+    // for i in 1:1; try; try; break; catch; println(1); end; catch; println(2); end; end; div(1, 0)
+    let s = vec![
+        sets(1, int(1)), call(base(b"<="), vec![Operand::Slot(1), int(1)]), Stmt::GotoIfNot(Operand::Ssa(2), 18),
+        Stmt::Enter(14), Stmt::Enter(10), Stmt::Leave(vec![5, 4]), Stmt::Goto(18), Stmt::Leave(vec![5]), Stmt::Goto(12),
+        say(int(1)), Stmt::PopException(5), Stmt::Leave(vec![4]), Stmt::Goto(16), say(int(2)), Stmt::PopException(4),
+        sets_call(1, base(b"+"), vec![Operand::Slot(1), int(1)]), Stmt::Goto(2),
+        throws(), Stmt::Ret(Operand::Ssa(18)),
+    ];
+    cs.push(case(b"leave_two", s, Vec::new(), b"", b"DivideError", Vec::new()));
+
+    // try; global w() = 1; div(1, 0); catch; println(try; w(); catch e; 7; end); end
+    let mut s = vec![Stmt::Enter(9)];
+    defines(&mut s, b"w", 0);
+    adds(&mut s, vec![
+        throws(), Stmt::Leave(vec![1]), Stmt::Ret(Operand::Ssa(6)),
+        Stmt::Enter(13), sets_call(1, global(b"w"), Vec::new()), Stmt::Leave(vec![9]), Stmt::Goto(17),
+        Stmt::TheException, sets(2, Operand::Ssa(13)), sets(1, int(7)), Stmt::PopException(9),
+        say(Operand::Slot(1)), Stmt::PopException(1), Stmt::Ret(Operand::Ssa(17)),
+    ]);
+    cs.push(case(b"world, caught", s, vec![one()], b"7\n", b"returned", Vec::new()));
+
+    // begin; try; global v() = 1; catch; end; println(v()); end
+    let mut s = vec![Stmt::Enter(8)];
+    defines(&mut s, b"v", 0);
+    adds(&mut s, vec![
+        Stmt::Leave(vec![1]), Stmt::Goto(9), Stmt::PopException(1),
+        call(global(b"v"), Vec::new()), say(Operand::Ssa(9)), Stmt::Ret(nothing()),
+    ]);
+    cs.push(case(b"world, left", s, vec![one()], b"1\n", b"returned", Vec::new()));
+
+    // try; div(1, 0); catch; println(5); undefined_name; end
+    let s = vec![
+        Stmt::Enter(5), throws(), Stmt::Leave(vec![1]), Stmt::Ret(Operand::Ssa(2)),
+        say(int(5)), Stmt::Atom(global(b"undefined_name")), Stmt::PopException(1), Stmt::Ret(Operand::Ssa(6)),
+    ];
+    cs.push(case(b"caused_by", s, Vec::new(), b"5\n", b"UndefVarError", vec![b"DivideError"]));
+
+    // try; div(1, 0); catch; rethrow(); end
+    let s = vec![
+        Stmt::Enter(5), throws(), Stmt::Leave(vec![1]), Stmt::Ret(Operand::Ssa(2)),
+        rethrow(), Stmt::PopException(1), Stmt::Ret(Operand::Ssa(5)),
+    ];
+    cs.push(case(b"rethrow", s, Vec::new(), b"", b"DivideError", Vec::new()));
+}
+
+fn one() -> CodeInfo {
+    body(vec![Stmt::Ret(int(1))])
+}
+
+/// `try; println(1); div(1, d); finally; println(2); end`, as rc1 lowers it.
+fn finally(d: u64) -> CodeInfo {
+    body(vec![
+        Stmt::Enter(8), sets(2, int(0)), say(int(1)), sets_call(3, base(b"div"), vec![int(1), int(d)]),
+        sets(2, int(1)), Stmt::Leave(vec![1]), Stmt::Goto(12),
+        say(int(2)), rethrow(), Stmt::PopException(1), Stmt::Ret(nothing()),
+        say(int(2)), Stmt::Ret(Operand::Slot(3)),
+    ])
+}
+
+/// What no program may catch, and the paths through callers that those don't take.
+fn of_ours(cs: &mut Vec<Case>) {
+    // r() = r(); try; r(); catch; println(1); end
+    let mut s = Vec::new();
+    defines(&mut s, b"r", 0);
+    tries(&mut s, call(global(b"r"), Vec::new()), 1);
+    s.push(Stmt::Ret(nothing()));
+    let r = body(vec![call(global(b"r"), Vec::new()), Stmt::Ret(Operand::Ssa(1))]);
+    cs.push(case(b"limit: depth", s, vec![r], b"", b"StackOverflowError", Vec::new()));
+
+    // The same with a handler in every activation.
+    let mut s = Vec::new();
+    defines(&mut s, b"r", 0);
+    tries(&mut s, call(global(b"r"), Vec::new()), 1);
+    s.push(Stmt::Ret(nothing()));
+    let mut b = Vec::new();
+    tries(&mut b, call(global(b"r"), Vec::new()), 4);
+    b.push(Stmt::Ret(nothing()));
+    cs.push(case(b"limit: depth, a handler in each call", s, vec![body(b)], b"", b"StackOverflowError", Vec::new()));
+
+    // try; while true; end; catch; println(1); end, here and in a callee
+    let s = vec![Stmt::Enter(4), Stmt::Goto(2), Stmt::Leave(vec![1]), say(int(1)), Stmt::PopException(1), Stmt::Ret(nothing())];
+    let mut c = case(b"limit: fuel", s, Vec::new(), b"", b"out of fuel", Vec::new());
+    c.fuel = 5000;
+    cs.push(c);
+    let mut s = Vec::new();
+    defines(&mut s, b"spin", 0);
+    tries(&mut s, call(global(b"spin"), Vec::new()), 1);
+    s.push(Stmt::Ret(nothing()));
+    let mut c = case(b"limit: fuel, in a callee", s, vec![body(vec![Stmt::Goto(1)])], b"", b"out of fuel", Vec::new());
+    c.fuel = 5000;
+    cs.push(c);
+
+    // Something Verne doesn't support, in a `try` here and in a callee
+    let mut s = Vec::new();
+    defines(&mut s, b"u", 0);
+    tries(&mut s, call(global(b"u"), Vec::new()), 1);
+    s.push(Stmt::Ret(nothing()));
+    cs.push(case(b"limit: unsupported", s, vec![body(vec![Stmt::Unreachable])], b"", b"Unsupported", Vec::new()));
+
+    // while true; try; div(1, 0); catch; end; end
+    let s = vec![Stmt::Enter(5), throws(), Stmt::Leave(vec![1]), Stmt::Ret(nothing()), Stmt::PopException(1), Stmt::Goto(1)];
+    let mut c = case(b"throws and catches for ever", s, Vec::new(), b"", b"out of fuel", Vec::new());
+    c.fuel = 5000;
+    cs.push(c);
+
+    // h() = try; div(1, 0); catch; undefined_name; end; try; h(); catch; println(6); end; println(2): both
+    // exceptions are being handled in the outer catch block, and none after it.
+    let mut s = Vec::new();
+    defines(&mut s, b"h", 0);
+    tries(&mut s, call(global(b"h"), Vec::new()), 6);
+    adds(&mut s, vec![say(int(2)), Stmt::Ret(nothing())]);
+    let h = body(vec![
+        Stmt::Enter(5), throws(), Stmt::Leave(vec![1]), Stmt::Ret(nothing()),
+        Stmt::Atom(global(b"undefined_name")), Stmt::PopException(1), Stmt::Ret(nothing()),
+    ]);
+    cs.push(case(b"a throw in a callee's catch block", s, vec![h], b"6\n2\n", b"returned", Vec::new()));
+
+    // The same, thrown on from the outer catch block, so both stay.
+    let h = body(vec![
+        Stmt::Enter(5), throws(), Stmt::Leave(vec![1]), Stmt::Ret(nothing()),
+        Stmt::Atom(global(b"undefined_name")), Stmt::PopException(1), Stmt::Ret(nothing()),
+    ]);
+    let mut s = Vec::new();
+    defines(&mut s, b"h", 0);
+    adds(&mut s, vec![
+        Stmt::Enter(9), call(global(b"h"), Vec::new()), Stmt::Leave(vec![5]), Stmt::Ret(nothing()),
+        throws(), Stmt::PopException(5), Stmt::Ret(nothing()),
+    ]);
+    cs.push(case(b"three exceptions deep", s, vec![h], b"", b"DivideError", vec![b"DivideError", b"UndefVarError"]));
+
+    // k() = rethrow(); try; div(1, 0); catch; k(); end: a callee rethrows what its caller handles.
+    let mut s = Vec::new();
+    defines(&mut s, b"k", 0);
+    let e = s.len() + 1;
+    adds(&mut s, vec![
+        Stmt::Enter(e + 4), throws(), Stmt::Leave(vec![e]), Stmt::Ret(nothing()),
+        call(global(b"k"), Vec::new()), Stmt::PopException(e), Stmt::Ret(nothing()),
+    ]);
+    cs.push(case(b"rethrow in a callee", s, vec![body(vec![rethrow(), Stmt::Ret(nothing())])], b"", b"DivideError", Vec::new()));
+
+    // m() = (try; f0(); catch; println(1); end; f0()): it catches one, and the next leaves it.
+    let mut s = Vec::new();
+    defines(&mut s, b"f0", 0);
+    defines(&mut s, b"m", 1);
+    tries(&mut s, call(global(b"m"), Vec::new()), 2);
+    s.push(Stmt::Ret(nothing()));
+    let mut b = Vec::new();
+    tries(&mut b, call(global(b"f0"), Vec::new()), 1);
+    adds(&mut b, vec![call(global(b"f0"), Vec::new()), Stmt::Ret(nothing())]);
+    let f0 = body(vec![throws(), Stmt::Ret(Operand::Ssa(1))]);
+    cs.push(case(b"a handler closes when it catches", s, vec![f0, body(b)], b"1\n2\n", b"returned", Vec::new()));
+}
+
+fn put(out: &mut Vec<u8>, xs: &[u8]) {
+    for &x in xs {
+        out.push(x);
+    }
+}
+
+fn same_value(a: &Option<BindingKind>, b: &Option<BindingKind>) -> bool {
+    match (a, b) {
+        (Some(BindingKind::Assigned(x)), Some(BindingKind::Assigned(y))) => *x == *y,
+        (Some(BindingKind::Constant(x)), Some(BindingKind::Constant(y))) => *x == *y,
+        (Some(BindingKind::Declared), Some(BindingKind::Declared)) => true,
+        (Some(BindingKind::Imported), Some(BindingKind::Imported)) => true,
+        _ => false,
+    }
+}
+
+/// How a run ended, what it wrote, and all that its process holds, as text: equal texts are equal ends.
+fn shown(r: &Run, p: &Process) -> Vec<u8> {
+    let mut o = Vec::new();
+    put(&mut o, ended(r));
+    o.push(32);
+    put(&mut o, &printed(r));
+    put(&mut o, b" | out ");
+    put(&mut o, &written(p));
+    put(&mut o, b" | excs ");
+    for e in &p.excs {
+        put(&mut o, &type_name(e));
+        o.push(32);
+    }
+    put(&mut o, b"| events, globals, heap, world, methods, types ");
+    let counts = [p.trace.len() as u64, p.globals.len() as u64, p.heap.len() as u64, p.defs.world, p.defs.table.len() as u64, p.defs.store.len() as u64];
+    for &n in &counts {
+        print_int(&mut o, n);
+        o.push(32);
+    }
+    o
+}
+
+fn ended(r: &Run) -> &'static [u8] {
+    match r {
+        Run::Finished(Outcome::Ok(_)) => b"returned",
+        Run::Finished(Outcome::Thrown(Exception::Unsupported)) => b"Unsupported",
+        Run::Finished(Outcome::Thrown(e)) => e.type_name(),
+        Run::OutOfFuel => b"out of fuel",
+    }
+}
+
+/// What an uncaught exception prints first.
+fn printed(r: &Run) -> Vec<u8> {
+    let mut o = Vec::new();
+    if let Run::Finished(Outcome::Thrown(e)) = r {
+        cli::render_uncaught(e, &mut o);
+    }
+    o
+}
+
+/// The name of an exception value's type.
+fn type_name(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Instance(_, n, _) => n.as_ref().clone(),
+        Value::Ref(_, _, n) => n.as_ref().clone(),
+        Value::Int(_) => b"Int64".to_vec(),
+        _ => b"?".to_vec(),
+    }
+}
+
+/// Whether two ends are the same, a `MethodError`'s candidates too.
+fn same_end(a: &Run, b: &Run) -> bool {
+    match (a, b) {
+        (Run::Finished(Outcome::Thrown(x)), Run::Finished(Outcome::Thrown(y))) => *x == *y,
+        _ => true,
+    }
+}
+
+fn written(p: &Process) -> Vec<u8> {
+    let mut o = Vec::new();
+    for e in &p.trace {
+        if let Event::Write(Stream::Stdout, bytes) = e {
+            put(&mut o, bytes);
+        }
+    }
+    o
+}
+
+/// Whether two runs ended alike: the end, the exceptions, the globals and the counts.
+fn alike(a: &(Run, Process), b: &(Run, Process)) -> bool {
+    if (shown(&a.0, &a.1) != shown(&b.0, &b.1)) | !same_end(&a.0, &b.0) {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.1.excs.len() {
+        if a.1.excs[i] != b.1.excs[i] {
+            return false;
+        }
+        i += 1;
+    }
+    for g in &a.1.globals {
+        if !same_value(&eval::process::find(&a.1.globals, &g.name), &eval::process::find(&b.1.globals, &g.name)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The machine, paused after each move and its events taken out, as the binary runs it.
+fn paused(c: &Case, fuel: u64) -> (Run, Process) {
+    let mut s = start_state(fuel, entry(&c.top, start()));
+    let bodies = Some(c.bodies.clone());
+    let mut events: Vec<Event> = Vec::new();
+    loop {
+        let r = s_listen(1, room(), &c.top, &bodies, &mut s);
+        for e in take_events(&mut s) {
+            events.push(e);
+        }
+        if let Some(r) = r {
+            let mut p = s.m.process;
+            let r = match r {
+                Run::Finished(Outcome::Thrown(e)) => {
+                    let e = eval::eval_ir::uncaught(e, &mut p, &bodies);
+                    events.push(Event::Uncaught(e.clone()));
+                    Run::Finished(Outcome::Thrown(e))
+                }
+                other => other,
+            };
+            p.trace = events;
+            return (r, p);
+        }
+    }
+}
+
+fn right(c: &Case, r: &Run, p: &Process) -> bool {
+    if (c.err.len() > 0) & (printed(r) != c.err) {
+        return false;
+    }
+    if (ended(r) != c.end) | (written(p) != c.out) | (p.excs.len() != c.excs.len()) {
+        return false;
+    }
+    let mut i = 0;
+    while i < c.excs.len() {
+        if type_name(&p.excs[i]) != c.excs[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn run_case(c: &Case, o: &mut Vec<u8>) -> bool {
+    let a = run_program(c.fuel, &c.top, c.bodies.clone());
+    let b = s_run_program(c.fuel, &c.top, c.bodies.clone());
+    let d = paused(c, c.fuel);
+    let good = right(c, &a.0, &a.1);
+    let agree = alike(&a, &b) & alike(&b, &d);
+    // Each small amount of fuel, so that a run stops at every move.
+    let mut off: u64 = 0;
+    let mut f: u64 = 0;
+    while f < 80 {
+        let x = run_program(f, &c.top, c.bodies.clone());
+        let y = s_run_program(f, &c.top, c.bodies.clone());
+        if !(alike(&x, &y) & alike(&y, &paused(c, f))) {
+            off += 1;
+        }
+        f += 1;
+    }
+    put(o, if good & agree & (off == 0) { b"ok    " } else { b"WRONG " });
+    put(o, c.name);
+    if !(good & agree & (off == 0)) {
+        put(o, b"\n  recursion: ");
+        put(o, &shown(&a.0, &a.1));
+        put(o, b"\n  machine:   ");
+        put(o, &shown(&b.0, &b.1));
+        put(o, b"\n  paused:    ");
+        put(o, &shown(&d.0, &d.1));
+        put(o, b"\n  amounts of fuel that differ: ");
+        print_int(o, off);
+    }
+    o.push(10);
+    good & agree & (off == 0)
+}
+
+fn all() -> (bool, Vec<u8>) {
+    let mut cs = Vec::new();
+    from_julia(&mut cs);
+    of_ours(&mut cs);
+    values::of_b4(&mut cs);
+    let mut o = Vec::new();
+    let mut good = true;
+    for c in &cs {
+        if !run_case(c, &mut o) {
+            good = false;
+        }
+    }
+    (good, o)
+}
+
+#[never_panics]
+#[unconfined]
+fn main() -> u8 {
+    let ((good, text), _) = thread::join_with_stack(1 << 30, || all(), || ());
+    if io::write_all(1, &text).is_err() {
+        return 2;
+    }
+    if good { 0 } else { 1 }
+}

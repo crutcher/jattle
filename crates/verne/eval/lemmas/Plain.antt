@@ -1,0 +1,207 @@
+-- Code that opens no handler (RFC 02): what lowering makes until it lowers `try`. No handler is ever open in it, so a
+-- throw ends its walk (`plain_walk`), as if there were no `catch`. Exported for lowering's proofs, whose simulation is
+-- by `plain_walk`: `run_from-plain` takes it to `run_from`.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from native.List use length, take
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, thrown, unsupported, ok
+from Rattle.facts.specs.Lemmas.State use Step as SStep, St, done, stop, bind as sbind, bind_step, each
+from Rattle.ir.specs use CodeInfo, Operand, Stmt, Target, Rhs
+use Rattle.ir.specs as i
+from Rattle.types.types use Node, Decl
+from Rattle.eval.specs.Monad use MS, throw, traverse, bind
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, Result, finished, Control, next, jump, returned, handlers, read_m, callee_m, invoke, kwcall_m, is_kwcall, by_name, throws,
+    throw_call, rethrow_m, throw_m, is_rethrow, is_apply_type, apply_type_m, builtin_call, user_call, call_with, rhs_with, store, declare_m,
+    define_vals, define_typed, define_m, new_type, declared_type, declare_type_v, declare_struct_v, new_m, step, stmt_at, runner, depth, catch_in,
+    isva_at, run_from
+from Rattle.eval.specs.Lemmas.Laws use catch-none
+from Rattle.eval.specs.Lemmas.Walk use Walked, at, ended, walk, resume, run_from-walk
+
+-- ---- Steps that open no handler
+
+abbrev pub Same : {X : Type 0} → MS Machine X → Type 0
+Same k = (m : Machine) → handlers (k m).1 ≡ handlers m
+
+pub same-bind : {A B : Type 0} (k : MS Machine A) (h : A → MS Machine B) → Same k → ((a : A) → Same (h a)) → Same (bind k h)
+same-bind k h sk sh m = elim (k m).0 as (λ x. handlers (bind_step (x, (k m).1) h).1 ≡ handlers m) [
+  | done a ↦ sh a (k m).1 ∙ sk m
+  | stop y ↦ sk m
+]
+
+pub same-each : {A B : Type 0} (f : A → MS Machine B) → ((a : A) → Same (f a)) → (xs : List A) → Same (traverse f xs)
+same-each f h [] m = refl
+same-each f h (x ∷ xs) m = same-bind (f x) _ (h x) (λ b. same-bind (traverse f xs) _ (same-each f h xs) (λ bs u. refl)) m
+
+pub same-cond : {X : Type 0} (c : Bool) (k h : MS Machine X) → Same k → Same h → Same (cond c k h)
+same-cond true k h sk sh = sk
+same-cond false k h sk sh = sh
+
+same-reads : (ci : CodeInfo) (xs : List Operand) → Same (traverse (read_m ci) xs)
+same-reads ci xs = same-each (read_m ci) (λ x m. refl) xs
+
+same-callee : (ci : CodeInfo) (f : Operand) → Same (callee_m ci f)
+same-callee ci (i.global i.main n) m = refl
+same-callee ci (i.global i.base n) m = refl
+same-callee ci (i.global i.core n) m = refl
+same-callee ci (i.slot s) m = same-bind {B = List ℕ} (read_m ci (i.slot s)) (λ v. throw unsupported) (λ u. refl) (λ v u. refl) m
+same-callee ci (i.ssa j) m = same-bind {B = List ℕ} (read_m ci (i.ssa j)) (λ v. throw unsupported) (λ u. refl) (λ v u. refl) m
+same-callee ci (i.literal w) m = same-bind {B = List ℕ} (read_m ci (i.literal w)) (λ v. throw unsupported) (λ u. refl) (λ v u. refl) m
+
+same-kwcall : (ci : CodeInfo) (xs : List Operand) → Same (kwcall_m ci xs)
+same-kwcall ci [] m = refl
+same-kwcall ci (x ∷ []) m = refl
+same-kwcall ci (nt ∷ f ∷ args) m =
+  same-bind (read_m ci nt) _ (λ u. refl) (λ t. same-bind (read_m ci f) _ (λ u. refl) (λ fv. same-bind (traverse (read_m ci) args) _ (same-reads ci args) (λ vs u. refl))) m
+
+same-throw_m : (again : Bool) (v : Value) → Same (throw_m again v)
+same-throw_m false v m = refl
+same-throw_m true v m = grind
+
+same-throw_call : (ci : CodeInfo) (f : Operand) (xs : List Operand) → Same (throw_call ci f xs)
+same-throw_call ci f [] m = grind
+same-throw_call ci f (x ∷ more) m = same-bind (read_m ci x) _ (λ u. refl) (λ v. same-throw_m (is_rethrow f) v) m
+
+same-builtin_call : (ci : CodeInfo) (f : Operand) (args : List Operand) → Same (builtin_call ci f args)
+same-builtin_call ci f args = same-bind (callee_m ci f) _ (same-callee ci f) (λ n.
+  same-bind (traverse (read_m ci) args) _ (same-reads ci args) (λ vs.
+    same-cond (is_apply_type f) (apply_type_m vs) (invoke n vs) (λ m. refl) (λ m. refl)))
+
+-- With no bodies, a value called is a builtin, or it isn't supported.
+same-user_call : (r : CodeInfo → Machine → Result × Machine) (ci : CodeInfo) (f : Operand) (args : List Operand) → Same (user_call r none ci f args)
+same-user_call r ci f args = same-bind (read_m ci f) _ (λ u. refl) (λ fv m.
+  grind (λ (n : List ℕ). same-bind (traverse (read_m ci) args) (λ vs. invoke n vs) (same-reads ci args) (λ vs u. refl) m))
+
+same-call : (r : CodeInfo → Machine → Result × Machine) (ci : CodeInfo) (xs : List Operand) → Same (call_with r none ci xs)
+same-call r ci [] m = refl
+same-call r ci (f ∷ args) m =
+  same-cond (is_kwcall f) (kwcall_m ci args) _ (same-kwcall ci args)
+    (same-cond (throws f args) (throw_call ci f args) _ (same-throw_call ci f args)
+      (same-cond (by_name f) (builtin_call ci f args) _ (same-builtin_call ci f args) (same-user_call r ci f args))) m
+
+same-rhs : (r : CodeInfo → Machine → Result × Machine) (ci : CodeInfo) (x : Rhs) → Same (rhs_with r none ci x)
+same-rhs r ci (i.rhs_call xs) m = same-call r ci xs m
+same-rhs r ci (i.rhs_atom x) m = refl
+
+same-store : (t : Target) (v : Value) → Same (store t v)
+same-store (i.to_slot s) v m = refl
+same-store (i.to_global i.main n) v m = refl
+same-store (i.to_global i.base n) v m = refl
+same-store (i.to_global i.core n) v m = refl
+
+same-define_typed : (vs : List Value) (k : ℕ) (va : Bool) → Same (define_typed vs k va)
+same-define_typed vs k va m = grind
+
+same-define : (ci : CodeInfo) (f : List ℕ) (ts : List Operand) (k : ℕ) (va : Bool) → Same (define_m ci f ts k va)
+same-define ci f ts k va m =
+  grind (λ (c : Node). same-bind (traverse (read_m ci) ts) (λ vs. define_vals c vs k va) (same-reads ci ts) (λ vs u. refl) m,
+    same-bind (traverse (read_m ci) ts) (λ vs. define_typed vs k va) (same-reads ci ts) (λ vs. same-define_typed vs k va) m)
+
+same-new_type : (t : List ℕ) (dc : Decl) → Same (new_type t dc)
+same-new_type t dc m = grind
+
+same-declared : (t : List ℕ) (dc : Decl) → Same (declared_type t dc)
+same-declared t dc m = grind (same-new_type t dc m)
+
+same-declare_type : (t : List ℕ) (v : Value) → Same (declare_type_v t v)
+same-declare_type t v m = grind (λ (dc : Decl). same-declared t dc m)
+
+same-declare_struct : (t : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs : List Value) → Same (declare_struct_v t mu fs v vs)
+same-declare_struct t mu fs v vs m = grind (λ (dc : Decl). same-declared t dc m)
+
+same-new : (j : ℕ) (vs : List Value) → Same (new_m j vs)
+same-new j vs m = grind
+
+abbrev pub is_enter : Stmt → Bool
+is_enter (i.enter l) = true
+is_enter other = false
+
+-- **A statement that is no `enter`, with no handler open, leaves none open.**
+pub step-shut : (ci : CodeInfo) (j : ℕ) (st : Stmt) (m : Machine) → is_enter st ≡ false → handlers m ≡ [] → handlers (step ci j st m).1 ≡ []
+step-shut ci j (i.call xs) m n e = same-bind (call_with (runner none depth 0) none ci xs) _ (same-call (runner none depth 0) ci xs) (λ v u. refl) m ∙ e
+step-shut ci j (i.atom x) m n e = same-bind (read_m ci x) _ (λ u. refl) (λ v u. refl) m ∙ e
+step-shut ci j (i.assign t x) m n e = same-bind (rhs_with (runner none depth 0) none ci x) _ (same-rhs (runner none depth 0) ci x) (same-store t) m ∙ e
+step-shut ci j (i.goto l) m n e = e
+step-shut ci j (i.gotoifnot c l) m n e = same-bind (read_m ci c) _ (λ u. refl) (λ v u. refl) m ∙ e
+step-shut ci j (i.ret x) m n e = same-bind (read_m ci x) _ (λ u. refl) (λ v u. refl) m ∙ e
+step-shut ci j i.unreachable m n e = e
+step-shut ci j (i.newvar s) m n e = e
+step-shut ci j (i.isdefined s) m n e = e
+step-shut ci j (i.declare_function f) m n e = e
+step-shut ci j (i.define_method f ts b) m n e = same-define ci f ts b (isva_at none b) m ∙ e
+step-shut ci j (i.declare_type t s) m n e = same-bind (read_m ci s) _ (λ u. refl) (λ v. same-declare_type t v) m ∙ e
+step-shut ci j (i.new_struct xs) m n e = same-bind (traverse (read_m ci) xs) _ (same-reads ci xs) (λ vs. same-new j vs) m ∙ e
+step-shut ci j (i.declare_struct t s mu fs ts) m n e = same-bind (read_m ci s) _ (λ u. refl) (λ v.
+  same-bind (traverse (read_m ci) ts) _ (same-reads ci ts) (λ vs. same-declare_struct t mu fs v vs)) m ∙ e
+step-shut ci j i.latestworld m n e = e
+step-shut ci j (i.enter l) m n e = absurd (cc (n))
+step-shut ci j (i.leave js) m n e = grind (e)
+step-shut ci j (i.pop_exception k) m n e = grind (e)
+step-shut ci j i.the_exception m n e = grind (e)
+
+-- ---- Walks without handlers
+
+-- Code with no `enter`.
+abbrev pub NoEnter : CodeInfo → Type 0
+NoEnter ci = (j : ℕ) (st : Stmt) → stmt_at ci j ≡ some st → is_enter st ≡ false
+
+-- `k` statements from statement `i`, a throw ending the walk.
+abbrev pub plain_walk : CodeInfo → ℕ → ℕ → Machine → Walked
+plain_walk ci zero i m = at i m
+plain_walk ci (suc k) i m = elim (stmt_at ci i) [
+  | none ↦ ended (finished (thrown unsupported)) m
+  | some st ↦ elim (step ci i st m).0 [
+      | done c ↦ elim c [
+          | next ↦ plain_walk ci k (suc i) (step ci i st m).1
+          | jump l ↦ plain_walk ci k l (step ci i st m).1
+          | returned v ↦ ended (finished (ok v)) (step ci i st m).1
+        ]
+      | stop y ↦ ended (finished (thrown y)) (step ci i st m).1
+    ]
+]
+
+-- **In such code `walk` is `plain_walk`.**
+pub walk-plain : (ci : CodeInfo) → NoEnter ci → (k i : ℕ) (m : Machine) → handlers m ≡ [] → walk ci k i m ≡ plain_walk ci k i m
+walk-plain ci ne zero i m h = refl
+walk-plain ci ne (suc k) i m h = elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → walk ci (suc k) i m ≡ plain_walk ci (suc k) i m) [
+    | none ↦ λ e. rw (e) refl
+    | some st ↦ λ e.
+        let shut = step-shut ci i st m (ne i st e) h in
+        elim (step ci i st m).0 as (λ x. (step ci i st m).0 ≡ x → walk ci (suc k) i m ≡ plain_walk ci (suc k) i m) [
+          | done c ↦ λ d. elim c as (λ y. c ≡ y → walk ci (suc k) i m ≡ plain_walk ci (suc k) i m) [
+              | next ↦ λ q. grind (e, d, q, walk-plain ci ne k (suc i) (step ci i st m).1 shut)
+              | jump l ↦ λ q. grind (e, d, q, walk-plain ci ne k l (step ci i st m).1 shut)
+              | returned v ↦ λ q. grind (e, d, q)
+            ] refl
+          | stop y ↦ λ d. rw (e, d, catch-none y (step ci i st m).1 shut) refl
+        ] refl
+  ] refl
+
+-- **A run of such code, from no open handler, is its plain walk and then the rest.**
+pub run_from-plain : (ci : CodeInfo) → NoEnter ci → (k f i : ℕ) (m : Machine) → handlers m ≡ [] → run_from ci (k + f) i m ≡ resume ci f (plain_walk ci k i m)
+run_from-plain ci ne k f i m h = run_from-walk ci k f i m ∙ ap (resume ci f) (walk-plain ci ne k i m h)
+
+-- Plain walks compose: `j` statements, then `k` more.
+abbrev pub then_plain : CodeInfo → ℕ → Walked → Walked
+then_plain ci k (at i m) = plain_walk ci k i m
+then_plain ci k (ended r m) = ended r m
+
+pub plain_walk-append : (ci : CodeInfo) (j k i : ℕ) (m : Machine) → plain_walk ci (j + k) i m ≡ then_plain ci k (plain_walk ci j i m)
+plain_walk-append ci zero k i m = grind
+plain_walk-append ci (suc j) k i m =
+  let n : suc j + k ≡ suc (j + k) = omega in
+  elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → plain_walk ci (suc j + k) i m ≡ then_plain ci k (plain_walk ci (suc j) i m)) [
+    | none ↦ λ e. grind (e, n)
+    | some st ↦ λ e.
+        elim (step ci i st m).0 as (λ x. (step ci i st m).0 ≡ x → plain_walk ci (suc j + k) i m ≡ then_plain ci k (plain_walk ci (suc j) i m)) [
+          | done c ↦ λ d. elim c as (λ y. c ≡ y → plain_walk ci (suc j + k) i m ≡ then_plain ci k (plain_walk ci (suc j) i m)) [
+              | next ↦ λ q. grind (e, n, d, q, plain_walk-append ci j k (suc i) (step ci i st m).1)
+              | jump l ↦ λ q. grind (e, n, d, q, plain_walk-append ci j k l (step ci i st m).1)
+              | returned v ↦ λ q. grind (e, n, d, q)
+            ] refl
+          | stop y ↦ λ d. grind (e, n, d)
+        ] refl
+  ] refl

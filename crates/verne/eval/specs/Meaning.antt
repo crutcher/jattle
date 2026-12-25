@@ -1,0 +1,127 @@
+-- What a program means (RFC 02): the tree of all that it does, with no fuel and no limit on calls. It may be infinite.
+--
+-- The tree is grown by the machine's own `move`. A move with a fuel of one, and with room for one more caller than
+-- there are, meets no limit, so the tree knows of none. A move is a silent step, then a node for each event it wrote;
+-- a run that ends is its result, and the machine it left without the events, which the tree has shown.
+from Prim.Native.Nat use ℕ, suc, zero, Fin, ◌<◌
+from native.List use length
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+from Rattle.base.specs use thrown, stack_overflow
+from RattleTrees.Node use Node, Signature, Choice, choose, fault, fin, op, ret
+from RattleTrees.Tree use Tree, generate, node, pure, root, ◌>>=◌
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.Process use Process, Event
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.EvalIr use Machine, Result, Suspended, State, Moved, going, stopped, move, quiet, with_process, finished, out_of_fuel, entry, start_at,
+    out_of_calls, ended
+
+-- What a program does that can be seen: it writes. No event has an answer.
+abbrev pub Writes : Signature
+Writes = record { Operation = Event; Answer = λ e. Unit {0} }
+
+-- ---- Without the limits
+
+-- `g` of the fuel that each activation has left.
+abbrev pub refuel_caller : (ℕ → ℕ) → Suspended → Suspended
+refuel_caller g c = record { code = Suspended.code c; pc = Suspended.pc c; fuel = g (Suspended.fuel c); frame = Suspended.frame c;
+  world = Suspended.world c; dest = Suspended.dest c }
+
+abbrev pub with_fuel : ℕ → State → State
+with_fuel f s = record { code = State.code s; pc = State.pc s; fuel = f; m = State.m s; callers = State.callers s }
+
+abbrev pub refuel : (ℕ → ℕ) → State → State
+refuel g s = record { code = State.code s; pc = State.pc s; fuel = g (State.fuel s); m = State.m s; callers = map (refuel_caller g) (State.callers s) }
+
+-- A state with its fuel forgotten.
+abbrev pub bare : State → State
+bare s = refuel (λ f. 0) s
+
+-- A move that never meets a limit.
+abbrev pub free_move : CodeInfo → Option (List CodeInfo) → State → Moved
+free_move ci bs s = move (suc (length (State.callers s))) ci bs (with_fuel 1 s)
+
+-- ---- The tree
+
+abbrev pub trace_of : Machine → List Event
+trace_of m = Process.trace (Machine.process m)
+
+-- With no events: the tree has shown them.
+abbrev pub hushed_process : Process → Process
+hushed_process p = record { globals = Process.globals p; trace = []; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; excs = Process.excs p }
+
+abbrev pub hushed : Machine → Machine
+hushed m = with_process (hushed_process (Machine.process m)) m
+
+-- What is still to be shown: the events of the last move, and then what it came to.
+abbrev pub Seed : Type 0
+Seed = List Event × Moved
+
+abbrev pub told : Moved → Seed
+told (going s) = (trace_of (State.m s), going (quiet s))
+told (stopped r m) = (trace_of m, stopped r (hushed m))
+
+abbrev pub grow : CodeInfo → Option (List CodeInfo) → Seed → Node Writes (Result × Machine) Seed
+grow ci bs (e ∷ es, x) = op e λ _. (es, x)
+grow ci bs ([], going s) = choose (fin 0) λ _. told (free_move ci bs s)
+grow ci bs ([], stopped r m) = ret (r, m)
+
+unfoldable pub shown : CodeInfo → Option (List CodeInfo) → Seed → Tree Writes (Result × Machine)
+shown ci bs = generate (grow ci bs)
+
+-- **What the machine does from a state.** Its fuel isn't looked at.
+abbrev pub meaning : CodeInfo → Option (List CodeInfo) → State → Tree Writes (Result × Machine)
+meaning ci bs s = shown ci bs ([], going (bare s))
+
+-- ---- A program
+
+-- These events, and then `a`.
+abbrev pub writes : {A : Type 0} → List Event → A → Tree Writes A
+writes [] a = pure a
+writes (e ∷ es) a = node (op e λ _. writes es a)
+
+-- What follows a run: an exception that leaves the program is reported (`ended`).
+abbrev pub way_back : List CodeInfo → Result × Machine → Tree Writes (Result × Process)
+way_back bs x = let z = ended (some bs) (out_of_calls x.0) (hushed_process (Machine.process x.1)) in writes (Process.trace z.1) (z.0, hushed_process z.1)
+
+-- **What a program means:** its top-level thunk run in a new process, with the bodies that its `define_method`s name.
+abbrev pub program : CodeInfo → List CodeInfo → Tree Writes (Result × Process)
+program ci bs = meaning ci (some bs) (start_at 1 0 (entry ci pr.start)) >>= way_back bs
+
+-- ---- Looking at a tree
+
+-- `n` nodes of a tree: the events seen, and the result if it was reached. It knows of no machine.
+abbrev pub Sight : Type 0 → Type 0
+Sight A = List Event × Option A
+
+abbrev pub look : {A : Type 0} → (Tree Writes A → Sight A) → Node Writes A (Tree Writes A) → Sight A
+look go (ret a) = ([], some a)
+look go fault = ([], none)
+look go (choose (fin zero) next) = go (next (zero, only))
+  where
+    only : 0 < 1
+    only = omega
+look go (choose arity next) = ([], none)
+look go (op e next) = (e ∷ (go (next tt)).0, (go (next tt)).1)
+
+abbrev pub watch : {A : Type 0} → ℕ → Tree Writes A → Sight A
+watch zero t = ([], none)
+watch (suc n) t = look (watch n) (root t)
+
+-- **A run is a finite look at a tree:** some number of its nodes shows what the run wrote and how it ended.
+abbrev pub Shows : Tree Writes (Result × Process) → Result × Process → Type 0
+Shows t x = (k : ℕ) × (watch k t ≡ (Process.trace x.1, some (x.0, hushed_process x.1)))
+
+-- A run that met no limit: neither its fuel nor the limit on calls.
+abbrev pub Unlimited : Result → Type 0
+Unlimited r = (r ≢ out_of_fuel) × (r ≢ finished (thrown stack_overflow))
+
+-- **From `s`, the machine ends with `r` and `m`:** `m` has the events of `s` and then those that some number of the
+-- tree's nodes shows, and the tree ends there. No fuel is in it (the contract of a loop that has none).
+abbrev pub Ends_as : CodeInfo → Option (List CodeInfo) → State → Result → Machine → Type 0
+Ends_as ci bs s r m = (k : ℕ) × (es : List Event) × (trace_of m ≡ trace_of (State.m s) ++ es) × (watch k (meaning ci bs (quiet s)) ≡ (es, some (r, hushed m)))
+
+abbrev pub Overflow : Result → Type 0
+Overflow r = r ≡ finished (thrown stack_overflow)

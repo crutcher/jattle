@@ -11,13 +11,14 @@ from std.List use reverse-reverse
 from std.Bool use Bool, cond
 from std.Option use Option, some, none
 from std.Path use refl, ap, sym, subst, fun_ext, ◌≡◌, ◌∙◌
-from Rattle.base.specs use Value, Outcome, ok, thrown, stack_overflow, nothing, bool, type_error
+from Rattle.base.specs use Value, Outcome, ok, thrown, stack_overflow, nothing, bool, type_error, raised, Exception
 from Rattle.base.specs use tuple, of_list, method_error
 from text.TextBytes use bytes
 from Rattle.ast.specs.Lemmas.Spine use spine-apply, spine-of-apply
 from Rattle.lower.crate.proofs.Refine use Supp, SuppNode, SuppCall, Each, Links, EachArg
 from Rattle.lower.crate.proofs.Refine use lower-refines, Refines, rctx0, state0, ctx0
 from Rattle.eval.specs.Lemmas.Machine use s_eval_ir-flat
+from Rattle.eval.specs.Lemmas.Report use report-plain
 from Rattle.ir.specs.Linear use Linear, renumber
 from Rattle.ir.specs.Lemmas.Renumber use count
 from Rattle.ir.specs use CodeInfo
@@ -1970,10 +1971,15 @@ pub stepS-eq : (xs : List Expr) (o : Outcome) (s1 : State)
 stepS-eq xs (ok w) s1 = refl
 stepS-eq xs (thrown y) s1 = refl
 
+-- What the theorem leaves out: `eval` running out of nesting fuel; and a value that a program threw itself (RFC 02),
+-- whose report the lowered run works out. `eval` has no `throw`, so it gives none; that isn't proved.
+abbrev pub Apart : Exception → Type 0
+Apart y = (y ≡ stack_overflow) ⊎ ((v : Value) × (y ≡ raised v))
+
 -- A statement's run: with enough fuel it goes on with `eval`'s value, or stops with its exception.
 abbrev pub OneRuns : Expr → Process → Outcome → State → Type 0
 OneRuns x p (ok w) s1 = (k : ℕ) × (q : Process) × ((f : ℕ) → run_one (k + f) x p ≡ go_on w q) × MatchesP s1 q
-OneRuns x p (thrown y) s1 = (y ≡ stack_overflow)
+OneRuns x p (thrown y) s1 = Apart y
   ⊎ ((k : ℕ) × (q : Process) × ((f : ℕ) → run_one (k + f) x p ≡ stop (ran (thrown y)) q) × MatchesP (e.raised y s1) q)
 
 -- Matched states, after an uncaught exception, recorded by both.
@@ -1984,9 +1990,12 @@ pub one-of : (x : Expr) (p : Process) (ci : CodeInfo) (o : Outcome) (s1 : State)
     → ((F : ℕ) → run_one F x p ≡ ended_of (run_code F ci none (emit_all [] p)))
     → RunsAs ci (emit_all [] p) o s1 → OneRuns x p o s1
 one-of x p ci (ok w) s1 ro ra = (ra.0, with_bodies none ra.1, λ f. grind (ro (ra.0 + f), ra.2 f), (ra.3, refl))
-one-of x p ci (thrown y) s1 ro (inl ov) = inl ov
-one-of x p ci (thrown y) s1 ro (inr ra) =
-  inr (ra.0, emit (uncaught y) (with_bodies none ra.1), λ f. grind (ro (ra.0 + f), ra.2 f), matches-uncaught s1 (with_bodies none ra.1) y (ra.3, refl))
+one-of x p ci (thrown y) s1 ro (inl ov) = inl (inl ov)
+one-of x p ci (thrown y) s1 ro (inr ra) = elim (report-plain y) [
+  | inl own ↦ inl (inr own)
+  | inr plain ↦ inr (ra.0, emit (uncaught y) (with_bodies none ra.1), λ f. grind (ro (ra.0 + f), ra.2 f, plain none (with_bodies none ra.1)),
+      matches-uncaught s1 (with_bodies none ra.1) y (ra.3, refl))
+]
 
 -- One M4 statement, through `run_one`: as `eval` runs it.
 pub stmt-runs : (x : Expr) (p : Process) (s : State) → StmtOk x → MatchesP s p
@@ -2019,7 +2028,7 @@ stmt-runs x p s ok0 m =
 -- but for `eval` running out of nesting fuel.
 abbrev pub ProgRuns : List Expr → Value → Process → Outcome → State → Type 0
 ProgRuns xs v p (ok w) s1 = (K : ℕ) × (q : Process) × ((f : ℕ) → run_stmts (K + f) v xs p ≡ (ran (ok w), q)) × MatchesP s1 q
-ProgRuns xs v p (thrown y) s1 = (y ≡ stack_overflow)
+ProgRuns xs v p (thrown y) s1 = Apart y
   ⊎ ((K : ℕ) × (q : Process) × ((f : ℕ) → run_stmts (K + f) v xs p ≡ (ran (thrown y), q)) × MatchesP (e.raised y s1) q)
 
 -- `run_stmts` after its first statement's step.
@@ -2184,7 +2193,7 @@ s0 = record { globals = []; trace = []; defs = pr.start_defs; heap = [] }
 -- #336: an M4 program, as `julia FILE` runs it, lowered: `run_program`, with enough fuel for each
 -- statement, ends with the outcome of the tree evaluator's run of the file (`e.run`), in a process
 -- whose globals match `eval`'s and whose trace is `eval`'s, with the uncaught exception recorded at the
--- end if there is one (`e.raised`); but for `eval` running out of nesting fuel. Each top-level
+-- end if there is one (`e.raised`); but for what `Apart` leaves out. Each top-level
 -- statement must be M4 within `lower-refines`' bounds, and an inner `toplevel` not empty.
 pub program-lowers : (F : ℕ) (sp : a.Span) (args : List Expr) → F ≤ lw.fuel → EachE NestOk args → EachE StmtOk (flat args)
     → isov (e.eval F (a.apply (a.head Toplevel sp) args) s0).0 ≡ false
