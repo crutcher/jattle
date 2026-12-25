@@ -2,6 +2,7 @@
 common.py. `GENERATORS` and `CRATE` have one entry a line, so that two layers' additions merge.
 """
 from crate_dirs import crate_path
+from toolkit import ROOT
 from jtree import atom, template
 from difftest_gens.common import *  # noqa: F401,F403
 
@@ -85,7 +86,13 @@ def gen_m4_program(c):
     return program(c, first + [statement() for _ in range(1 + c.draw(4))])
 
 
-EVAL_NAMES = 51
+def _eval_names():
+    """How many names eval's driver calls: builtins.tsv's rows flagged `fuzz` (#1766)."""
+    table = (ROOT / crate_path("eval") / "builtins.tsv").read_text(encoding="utf-8").splitlines()[1:]
+    return sum(1 for fields in (t.split("\t") for t in table if t) if len(fields) == 8 and "fuzz" in fields[7].split(","))
+
+
+EVAL_NAMES = _eval_names()
 
 
 def gen_builtin(c):

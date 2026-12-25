@@ -144,9 +144,19 @@ export interface PickResult { picked: string[]; stoppedAt: string | null; notes:
 export function pickAll(run: Runner, cwd: string, shas: string[]): PickResult {
   const picked: string[] = [], notes: string[] = [];
   for (const c of shas) {
-    if (run(["git", "cherry-pick", c], cwd).status === 0) { picked.push(git(run, cwd, "rev-parse", "HEAD")); continue; }
-    const files = git(run, cwd, "diff", "--name-only", "--diff-filter=U").split("\n").filter(Boolean);
-    if (files.length === 0) return { picked, stoppedAt: c, notes: [...notes, `${c}: failed without conflicts`] };
+    if (run(["git", "cherry-pick", c], cwd).status === 0) {
+      const r = regenerateBuiltins(run, cwd, c, true);
+      notes.push(...r.notes);
+      if (!r.ok) return { picked, stoppedAt: c, notes };
+      picked.push(git(run, cwd, "rev-parse", "HEAD"));
+      continue;
+    }
+    const all = git(run, cwd, "diff", "--name-only", "--diff-filter=U").split("\n").filter(Boolean);
+    // What eval's builtins table generates is rerun from the merged table below, never merged by lines.
+    const generated = all.filter(f => builtinsGenerated(cwd).includes(f));
+    for (const f of generated) git(run, cwd, "checkout", "--ours", "--", f);
+    const files = all.filter(f => !generated.includes(f));
+    if (all.length === 0) return { picked, stoppedAt: c, notes: [...notes, `${c}: failed without conflicts`] };
     // Only both-modified files are resolved here. A file deleted on one side and changed on the other has
     // no markers, so it would pass whole: batch B26 re-added a file main had deleted that way.
     const odd = git(run, cwd, "status", "--porcelain").split("\n").filter(l => /^(DU|UD|AU|UA|DD|AA) /.test(l));
@@ -171,7 +181,10 @@ export function pickAll(run: Runner, cwd: string, shas: string[]): PickResult {
       }
     }
     if (left) return { picked, stoppedAt: c, notes };
-    git(run, cwd, "add", ...files);
+    if (files.length > 0) git(run, cwd, "add", ...files);
+    const regen = regenerateBuiltins(run, cwd, c, false);
+    notes.push(...regen.notes);
+    if (!regen.ok) return { picked, stoppedAt: c, notes };
     const cont = run(["git", "-c", "core.editor=true", "cherry-pick", "--continue"], cwd);
     if (cont.status !== 0) return { picked, stoppedAt: c, notes: [...notes, cont.stderr.trim()] };
     picked.push(git(run, cwd, "rev-parse", "HEAD"));
@@ -202,6 +215,37 @@ export function portDifftest(run: Runner, cwd: string, c: string): { ok: boolean
   if (run(["python3", PORT, "check"], cwd).status !== 0) return { ok: false, notes: [...notes, `${DIFFTEST}: difftest_split.py check fails after the port`] };
   git(run, cwd, "add", DIFFTEST, ...changed);
   return { ok: true, notes };
+}
+
+const BUILTINS_GEN = "tools/typescript/src/builtins_table.ts";
+
+/** The table and the files `builtins_table.ts` writes, as the checkout's generator lists them; none before #1766. */
+function builtinsFiles(cwd: string): { table: string; outputs: string[] } {
+  if (!existsSync(join(cwd, BUILTINS_GEN))) return { table: "", outputs: [] };
+  const r = spawnSync(process.execPath, [BUILTINS_GEN, "--outputs"], { cwd, encoding: "utf8" });
+  if (r.status !== 0) return { table: "", outputs: [] };
+  return JSON.parse(r.stdout) as { table: string; outputs: string[] };
+}
+const builtinsGenerated = (cwd: string) => builtinsFiles(cwd).outputs;
+
+/**
+ * Where commit `c` touched eval's builtins table or what it generates (#1766), rerun the generator on the
+ * merged table and stage its outputs: two layers that each add a row merge the table by rows, and the
+ * generated files then follow from it. After a clean pick (`committed`) a changed output amends the commit.
+ * A table the generator refuses (a key or a name taken twice) stops the pick.
+ */
+export function regenerateBuiltins(run: Runner, cwd: string, c: string, committed: boolean): { ok: boolean; notes: string[] } {
+  const { table, outputs } = builtinsFiles(cwd);
+  if (outputs.length === 0) return { ok: true, notes: [] };
+  const touched = git(run, cwd, "diff-tree", "--no-commit-id", "--name-only", "-r", c).split("\n");
+  if (!touched.some(f => f === table || outputs.includes(f))) return { ok: true, notes: [] };
+  const gen = run([process.execPath, BUILTINS_GEN], cwd);
+  if (gen.status !== 0) return { ok: false, notes: [`${table}: the generator refuses the merged table: ${(gen.stderr || gen.stdout).trim().split("\n").slice(-1)[0]}`] };
+  const changed = git(run, cwd, "status", "--porcelain", "--", ...outputs).split("\n").filter(Boolean);
+  if (changed.length === 0) return { ok: true, notes: [] };
+  git(run, cwd, "add", "--", ...outputs);
+  if (committed) git(run, cwd, "commit", "-q", "--amend", "--no-edit");
+  return { ok: true, notes: [`${table}: regenerated ${changed.length} output(s) from the merged table`] };
 }
 
 // ---- Prechecks

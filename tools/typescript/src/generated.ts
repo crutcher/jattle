@@ -16,6 +16,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
+import { OUTPUTS as builtinsOutputs } from "./builtins_table.ts";
 import { haveReferenceJulia, juliaCommand, referenceJulia, ROOT } from "../lib/toolkit.ts";
 
 /**
@@ -95,6 +96,12 @@ export function generators(): Generator[] {
       command: julia("tools/julia/nfc_tables.jl"),
       outputs: [`${cratePath("normalize")}/src/tables.rt`, `${cratePath("normalize")}/src/samples.rt`],
       needs: "julia",
+    },
+    {
+      gen: "tools/typescript/src/builtins_table.ts",
+      command: [process.execPath, "tools/typescript/src/builtins_table.ts"],
+      outputs: builtinsOutputs,
+      needs: null,
     },
     {
       gen: "tools/typescript/src/answer_unfolded.ts",
