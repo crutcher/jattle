@@ -74,6 +74,12 @@ named for it (for example `X.out` and `X.out@patched`). The harness takes the pr
 reads the reference by default, and compares each program with the expectation for that profile if
 there is one, and with the reference's if not. So an extra profile costs files only where it differs.
 
+As built (#1536): a profile is a file, `tests/conformance/profiles/NAME.toml`, and its README says how to
+add one. `tools/typescript/src/profiles.ts` reads them: `expectation --profile P FILE` gives the file
+a profile reads, `command P` the Julia it runs (refused for a profile with no binary, such as `arm64`,
+or for a binary that isn't the profile's by version and commit), and `check`, in presubmit, holds the
+reference to `tools/reference_julia` and every `X@P` file to a known profile and a real difference.
+
 The reference stays the official binary. A patched build is never the reference by default: its
 expectations sit beside the reference's, and the maintainer decides if that ever changes.
 
