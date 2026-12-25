@@ -47,8 +47,8 @@ one the expectation on main holds, and drift under rc1 lists nothing, so the see
 | A type's `objectid`, `jl_type_hash` and `hash` | the `types` difftest's regressions `thash 01030413` (a union of three), `thash 0240` (`Type{Float64}`), `thash 42` (`UnitRange{Int64}`), `thash 020222` (`Tuple{Float64, Float64}`) | e.g. `thash 42`: `220888710 220888710 10169435655795960947` | `579836283 579836283 4582420625045911239` | `8dda794eec` (JuliaLang/julia#65077, "types: Seed TypeName hashes from the module's hash"): the seed is `module->hash`, not the random `build_id.lo` (`src/datatype.c:85`). RFC 08's probes saw it first (below). The build-id table retires with it | `types`' type-hash rule (#1610) and `build_ids.rt`, `base`'s `ObjectId.antt` | intended |
 
 **From RFC 08's review run** (2026-12-23, nightly `1.15.0-DEV.1397`, commit `14085d322fc`), on probes
-that are not in the corpus. Their probes are on RFC 08's branch (#929, `docs/frontier/reviews/08/`),
-and in `docs/frontier/research/probes/fidelity/`:
+that are not in the corpus. Their probes are in RFC 08's record, [`docs/frontier/reviews/08/`](frontier/reviews/08/)
+(from #929), and in [`docs/frontier/research/probes/fidelity/`](frontier/research/probes/fidelity/):
 
 | What differs | Where | 1.14.0-rc1 | nightly | Upstream | Verne | Class |
 |---|---|---|---|---|---|---|

@@ -3,9 +3,10 @@
 The decision is [ADR 0008](../../adr/0008-fidelity-contract/README.md), from RFC 08 (#923), adopted by
 the maintainer on 2026-12-25. This page is the contract it adopts: the reference profile, the classes
 of observables, the claim Verne makes, the rules for numerics, version as data, and the conformance
-profiles and structural tests the maintainer asked for. The RFC's evidence and measurements are in
-its draft PRs, #929 and #1499 (`docs/frontier/rfcs/08-fidelity-charter.md` and
-`docs/frontier/reviews/08/` on their branches); this page cites them as "the RFC".
+profiles and structural tests the maintainer asked for. The RFC's evidence and measurements are its
+record on `main`: [`docs/frontier/rfcs/08-fidelity-charter.md`](../frontier/rfcs/08-fidelity-charter.md)
+and [`docs/frontier/reviews/08/`](../frontier/reviews/08/), from its draft PRs #929 and #1499; this page
+cites them as "the RFC".
 
 **In one paragraph.** Julia doesn't print one thing: the same 1.14.0-rc1 binary on one machine gives
 three different float `sum`s, orders stdout and stderr differently on a file and on a pipe, fuses some
