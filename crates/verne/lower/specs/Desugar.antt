@@ -450,6 +450,28 @@ is_call (e_app f a) = is_call f
 is_call (e_head g sp) = same_head g Call
 is_call other = false
 
+-- Whether a signature is a `where`: `f(x::T) where T = …` and `function f(x::T) where T … end` define a
+-- method with static parameters (#1235).
+abbrev pub is_where : Expr → Bool
+is_where (e_app f a) = is_where f
+is_where (e_head g sp) = same_head g (HeadToken KwWhere)
+is_where other = false
+
+-- A `where` signature's call, its bounds dropped: `f(x::T)` of `f(x::T) where T where S`.
+abbrev pub where_call : Expr → Expr
+where_call (e_app (e_app (e_head g sp) x) b) = cond (same_head g (HeadToken KwWhere)) (where_call x) (e_app (e_app (e_head g sp) x) b)
+where_call other = other
+
+-- A method with static parameters (#1235) isn't supported yet (#1236 adds their IR): `bad` applied to the
+-- method without them, which throws `Unsupported` when it runs, and whose scopes are still resolved. (A
+-- static parameter in its body is read as a global there, and assigning it isn't Julia's error.)
+abbrev pub def_where : (Expr → Core) → ℕ → Expr → Core → Core
+def_where d at sig body = app bad (def_of d at (where_call sig) body)
+
+-- A definition by its signature: with static parameters, or not.
+abbrev pub def_any : (Expr → Core) → ℕ → Expr → Core → Core
+def_any d at sig body = cond (is_where sig) (def_where d at sig body) (def_of d at sig body)
+
 -- Whether a tree defines a function or a method (#656): what gives a statement method bodies, and
 -- puts the program's run past its first definition.
 abbrev pub has_def : Core → Bool
@@ -470,7 +492,7 @@ has_def other = false
 -- `function f end`; `function f(x) … end`.
 abbrev pub function_of : (Expr → Core) → ℕ → List Expr → Core
 function_of d at (e_sym f _ ∷ []) = fn_decl f
-function_of d at (sig ∷ body ∷ []) = def_of d at sig (d body)
+function_of d at (sig ∷ body ∷ []) = def_any d at sig (d body)
 function_of d at args = bad
 
 -- `x = v`; `f(x) = v`, a definition; a pattern of names is destructured; with any other left side,
@@ -489,8 +511,9 @@ setter other v = bad
 abbrev pub eq_of : (Expr → Core) → Head → Span → List Expr → Core
 eq_of d h sp (e_sym x _ ∷ v ∷ []) = assign x sp (d v)
 eq_of d h sp (l ∷ v ∷ []) = cond (is_call l) (def_of d (Span.start sp) l (d v))
+  (cond (is_where l) (def_where d (Span.start sp) l (d v))
   (cond (is_getter (d l)) (setter (d l) (d v))
-    (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ []))))
+    (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ [])))))
 eq_of d h sp args = generic d h args
 
 -- ---- Keyword names (#397)
