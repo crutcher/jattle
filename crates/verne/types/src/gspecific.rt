@@ -15,7 +15,7 @@ use crate::instances::same_syms;
 use crate::gmatch::{ancestor_of, copy_param};
 use crate::nodes::{is_any_node, is_bottom};
 use crate::specific::{botparam, more_specific, ms, obviously_disjoint, term};
-use crate::{find, nominal_le, well_formed, Decl, Node, Param, NO_WRAPPER};
+use crate::{find, intern, nominal_le, well_formed, Decl, Node, Param, NO_WRAPPER};
 
 ghost { use Rattle.types.specs.GSpecific as sgs };
 ghost { use Rattle.types.specs.GStore as sgst };
@@ -1149,6 +1149,56 @@ fn botp_ub(store: &[Node], u: &Option<Side>) -> Option<bool>
     }
 }
 
+/// A union's member as `Type{Union{}}`, where this can tell (`sgs.botp_s1`).
+fn botp_s1(store: &[Node], g: &[GNode], env: &[Opened], x: &Side) -> Option<bool>
+    ensures { result ≡ sgs.botp_s1 store.now g.now env.now x.now }
+{
+    match x {
+        Side::OnA(c) => Some(botparam(store.len(), store, *c)),
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::Free(v) => {
+                        let u = ub_side(g, env, *v);
+                        botp_ub(store, &u)
+                    }
+                    GNode::App(_, _) => Some(false),
+                    GNode::GTuple(_) => Some(false),
+                    GNode::GVararg(_, _) => Some(false),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Each member of a union as `Type{Union{}}` (`sgs.botp_all`).
+fn botp_all(store: &[Node], g: &[GNode], env: &[Opened], xs: &[u32]) -> Option<bool>
+    ensures { result ≡ sgs.botp_all store.now g.now env.now xs.now }
+{
+    let mut acc: Option<bool> = Some(true);
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        let y = norm(g, &Side::OnG(xs[i]));
+        acc = and3(botp_s1(store, g, env, &y), acc);
+    }
+    acc
+}
+
+/// A union as `Type{Union{}}`: each member (`sgs.botp_union`).
+fn botp_union(store: &[Node], g: &[GNode], env: &[Opened], xs: &[u32]) -> Option<bool>
+    ensures { result ≡ sgs.botp_union store.now g.now env.now xs.now }
+{
+    if xs.len() == 0 {
+        return Some(false);
+    }
+    botp_all(store, g, env, xs)
+}
+
 /// An element as `Type{Union{}}`, where this can tell (`sgs.botp_s`).
 fn botp_s(store: &[Node], g: &[GNode], env: &[Opened], x: &Side) -> Option<bool>
     ensures { result ≡ sgs.botp_s store.now g.now env.now x.now }
@@ -1159,6 +1209,7 @@ fn botp_s(store: &[Node], g: &[GNode], env: &[Opened], x: &Side) -> Option<bool>
             let i = *h as usize;
             if i < g.len() {
                 match &g[i] {
+                    GNode::GUnion(xs) => botp_union(store, g, env, xs),
                     GNode::Free(v) => {
                         let u = ub_side(g, env, *v);
                         botp_ub(store, &u)
@@ -1468,6 +1519,141 @@ fn bv_step(g: &[GNode], p: &PSide, q: &PSide) -> bool
     !d & a & !b & !c
 }
 
+// ---- Unions (layer 3c): Julia nests them to the right
+
+/// A union's first arm, its first member (`sgs.arm_a`).
+fn arm_a(store: &[Node], g: &[GNode], x: &Side) -> Option<Side>
+    ensures { result ≡ sgs.arm_a store.now g.now x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::Union(xs) => match xs.split_first() {
+                        Some((x0, _)) => Some(Side::OnA(*x0)),
+                        None => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::GUnion(xs) => match xs.split_first() {
+                        Some((x0, _)) => Some(Side::OnG(*x0)),
+                        None => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// A closed union's second arm, from its members (`sgs.arm_b_a`): the second member, or the union of all
+/// but the first, interned.
+fn arm_b_a(store: &mut Vec<Node>, xs: &[u32]) -> Option<Side>
+    ensures { (result, store.new) ≡ sgs.arm_b_a xs.now store.old }
+{
+    match xs.split_first() {
+        None => None,
+        Some((_, rest)) => match rest.split_first() {
+            None => None,
+            Some((x1, more)) => {
+                if more.len() == 0 {
+                    return Some(Side::OnA(*x1));
+                }
+                let mut v: Vec<u32> = Vec::new();
+                v.extend_from_slice(rest);
+                let h = intern(store, Node::Union(v));
+                if h < 4294967296 {
+                    Some(Side::OnA(h as u32))
+                } else {
+                    None
+                }
+            }
+        },
+    }
+}
+
+/// An open union's second arm, from its members (`sgs.arm_b_g`): the second member, or the union of all
+/// but the first, put.
+fn arm_b_g(g: &mut Vec<GNode>, xs: &[u32]) -> Option<Side>
+    ensures { (result, g.new) ≡ sgs.arm_b_g xs.now g.old }
+{
+    match xs.split_first() {
+        None => None,
+        Some((_, rest)) => match rest.split_first() {
+            None => None,
+            Some((x1, more)) => {
+                if more.len() == 0 {
+                    return Some(Side::OnG(*x1));
+                }
+                let mut v: Vec<u32> = Vec::new();
+                v.extend_from_slice(rest);
+                match put_g(g, GNode::GUnion(v)) {
+                    Some(h) => Some(Side::OnG(h)),
+                    None => None,
+                }
+            }
+        },
+    }
+}
+
+/// A union's second arm (`sgs.arm_b`): the union of all its members but the first, put in its store
+/// where there are two or more of them.
+fn arm_b(store: &mut Vec<Node>, g: &mut Vec<GNode>, x: &Side) -> Option<Side>
+    ensures { (result, store.new, g.new) ≡ sgs.arm_b store.old g.old x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            if i >= store.len() {
+                return None;
+            }
+            let mut xs: Vec<u32> = Vec::new();
+            match &store[i] {
+                Node::Union(ms) => xs.extend_from_slice(ms),
+                _ => {}
+            }
+            arm_b_a(store, &xs)
+        }
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i >= g.len() {
+                return None;
+            }
+            let mut xs: Vec<u32> = Vec::new();
+            match &g[i] {
+                GNode::GUnion(ms) => xs.extend_from_slice(ms),
+                _ => {}
+            }
+            arm_b_g(g, &xs)
+        }
+    }
+}
+
+/// `!(ms(b.a, a) || ms(b.b, a))`, given both (`sgs.ur3`).
+fn ur3(store: &mut Vec<Node>, g: &mut Vec<GNode>, m1: Option<bool>, m2: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ur3 m1 (m2, store.old, g.old) }
+{
+    not3(or3(m1, m2))
+}
+
+/// `m && !ms(b, a)`, given `ms(b, a)` (`sgs.ub_end`).
+fn ub_end(store: &mut Vec<Node>, g: &mut Vec<GNode>, m: Option<bool>, r: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ub_end m (r, store.old, g.old) }
+{
+    and3(m, not3(r))
+}
+
 // ---- `ms`
 
 /// `ms(a, b)` in at most `f` steps (`sgs.ms_g`): `a` more specific than `b` under the environment, `inv`
@@ -1538,12 +1724,276 @@ fn ms_t(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &
     if !inv & any_s(store, y) & !is_var(g, x) {
         return Some(true);
     }
-    if union_s(store, g, x) | union_s(store, g, y) | typeish(store, g, x) | typeish(store, g, y) {
+    if union_s(store, g, x) {
+        return ms_ua(h, store, ds, g, env, inv, x, y);
+    }
+    if typeish(store, g, x) | typeish(store, g, y) {
         return None;
+    }
+    if union_s(store, g, y) {
+        return ms_ub(h, store, ds, g, env, inv, x, y);
     }
     let sx = shape(store, ds, g, x);
     let sy = shape(store, ds, g, y);
     ms_dt(h, store, ds, g, env, inv, x, y, &sx, &sy)
+}
+
+/// A union on the left (`sgs.ms_ua`): `b`'s binders opened; else not where `b <: a`; else an arm beats `b`,
+/// and, where `b` is a union, no arm of `b` beats `a`.
+fn ms_ua(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_ua f store.old ds.now g.old env.old inv x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match all_s(g, y) {
+        Some(k) => {
+            let o = open_all(g, env, k);
+            let r = ms_open_b(f - 1, store, ds, g, env, inv, x, o);
+            match o {
+                Some(_) => {
+                    let _ = env.pop();
+                }
+                None => {}
+            }
+            r
+        }
+        None => {
+            let s = sub_s(store, ds, g, env, y, x);
+            ua1(f - 1, store, ds, g, env, inv, x, y, s)
+        }
+    }
+}
+
+/// After `b <: a` (`sgs.ua1`).
+fn ua1(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, s: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ua1 f ds.now env.old inv x.now y.now (s, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match s {
+        Some(true) => Some(false),
+        None => None,
+        Some(false) => {
+            let xa = arm_a(store, g, x);
+            let xb = arm_b(store, g, x);
+            ua2(f - 1, store, ds, g, env, inv, x, y, &xa, &xb)
+        }
+    }
+}
+
+/// With `a`'s arms (`sgs.ua2`).
+fn ua2(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, xa: &Option<Side>, xb: &Option<Side>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ua2 f ds.now env.old inv x.now y.now xa.now (xb.now, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match xa {
+        Some(a) => match xb {
+            Some(b) => {
+                let m = ms_g(f - 1, store, ds, g, env, inv, a, y);
+                ua3(f - 1, store, ds, g, env, inv, x, y, b, m)
+            }
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// After `ms(a.a, b)` (`sgs.ua3`).
+fn ua3(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, xb: &Side, m: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ua3 f ds.now env.old inv x.now y.now xb.now (m, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match m {
+        Some(true) => ua_last(f - 1, store, ds, g, env, inv, x, y),
+        _ => {
+            let m2 = ms_g(f - 1, store, ds, g, env, inv, xb, y);
+            ua4(f - 1, store, ds, g, env, inv, x, y, m, m2)
+        }
+    }
+}
+
+/// After `ms(a.b, b)` (`sgs.ua4`).
+fn ua4(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, m1: Option<bool>, m2: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ua4 f ds.now env.old inv x.now y.now m1 (m2, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    ua5(f - 1, store, ds, g, env, inv, x, y, or3(m1, m2))
+}
+
+/// Whether an arm of `a` beats `b` (`sgs.ua5`).
+fn ua5(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, m: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ua5 f store.old ds.now g.old env.old inv x.now y.now m }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match m {
+        Some(true) => ua_last(f - 1, store, ds, g, env, inv, x, y),
+        Some(false) => Some(false),
+        None => None,
+    }
+}
+
+/// The union rule's last line (`sgs.ua_last`): where `b` is a union, no arm of `b` beats `a`.
+fn ua_last(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ua_last f store.old ds.now g.old env.old inv x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    if union_s(store, g, y) {
+        let ya = arm_a(store, g, y);
+        let yb = arm_b(store, g, y);
+        ur1(f - 1, store, ds, g, env, inv, x, &ya, &yb)
+    } else {
+        Some(true)
+    }
+}
+
+/// With `b`'s arms (`sgs.ur1`).
+fn ur1(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, ya: &Option<Side>, yb: &Option<Side>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ur1 f ds.now env.old inv x.now ya.now (yb.now, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match ya {
+        Some(a) => match yb {
+            Some(b) => {
+                let m = ms_g(f - 1, store, ds, g, env, inv, a, x);
+                ur2(f - 1, store, ds, g, env, inv, x, b, m)
+            }
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// After `ms(b.a, a)` (`sgs.ur2`).
+fn ur2(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, yb: &Side, m: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ur2 f ds.now env.old inv x.now yb.now (m, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match m {
+        Some(true) => Some(false),
+        _ => {
+            let m2 = ms_g(f - 1, store, ds, g, env, inv, yb, x);
+            ur3(store, g, m, m2)
+        }
+    }
+}
+
+/// A union on the right, the left none (`sgs.ms_ub`): `a`'s binders opened; else `a` beats an arm, and
+/// the union doesn't beat `a`.
+fn ms_ub(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ms_ub f store.old ds.now g.old env.old inv x.now y.now }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match all_s(g, x) {
+        Some(h) => {
+            let o = open_all(g, env, h);
+            let r = ms_open_a(f - 1, store, ds, g, env, inv, y, o);
+            match o {
+                Some(_) => {
+                    let _ = env.pop();
+                }
+                None => {}
+            }
+            r
+        }
+        None => {
+            let ya = arm_a(store, g, y);
+            let yb = arm_b(store, g, y);
+            ub1(f - 1, store, ds, g, env, inv, x, y, &ya, &yb)
+        }
+    }
+}
+
+/// With `b`'s arms (`sgs.ub1`).
+fn ub1(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, ya: &Option<Side>, yb: &Option<Side>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ub1 f ds.now env.old inv x.now y.now ya.now (yb.now, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match ya {
+        Some(a) => match yb {
+            Some(b) => {
+                let m = ms_g(f - 1, store, ds, g, env, inv, x, a);
+                ub2(f - 1, store, ds, g, env, inv, x, y, b, m)
+            }
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// After `ms(a, b.a)` (`sgs.ub2`).
+fn ub2(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, yb: &Side, m: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ub2 f ds.now env.old inv x.now y.now yb.now (m, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match m {
+        Some(true) => ub4(f - 1, store, ds, g, env, inv, x, y, Some(true)),
+        _ => {
+            let m2 = ms_g(f - 1, store, ds, g, env, inv, x, yb);
+            ub3(f - 1, store, ds, g, env, inv, x, y, m, m2)
+        }
+    }
+}
+
+/// After `ms(a, b.b)` (`sgs.ub3`).
+fn ub3(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, m1: Option<bool>, m2: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ub3 f ds.now env.old inv x.now y.now m1 (m2, store.old, g.old) }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    ub4(f - 1, store, ds, g, env, inv, x, y, or3(m1, m2))
+}
+
+/// Whether `a` beats an arm of `b`, then `!ms(b, a)` (`sgs.ub4`).
+fn ub4(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &mut Vec<Opened>, inv: bool, x: &Side, y: &Side, m: Option<bool>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ sgs.ub4 f store.old ds.now g.old env.old inv x.now y.now m }
+    ensures kept { env.new ≡ env.old }
+{
+    if f == 0 {
+        return None;
+    }
+    match m {
+        Some(false) => Some(false),
+        _ => {
+            let r = ms_g(f - 1, store, ds, g, env, inv, y, x);
+            ub_end(store, g, m, r)
+        }
+    }
 }
 
 /// Two tuples, once the flags' first difference `k` is known (`sgs.ms_tup`).
