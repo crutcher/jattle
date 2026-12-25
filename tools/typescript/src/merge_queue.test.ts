@@ -201,8 +201,8 @@ test("landing: drafts readied, bases retargeted, main ends at the tested tree; a
   git(run, work, "worktree", "add", "-q", "--detach", wt, "origin/main");
   const lines: string[] = [];
   const env = { run, worktree: wt, hub, sleep: () => {}, log: (l: string) => lines.push(l), recorded: (n: number) => [n === 1 ? c1 : c2], currentPicks: (n: number) => [n === 1 ? c1 : c2] };
-  // a recorded patch that differs: nothing is pushed
-  expect(land({ ...env, recorded: () => ["0000"] }, tested, [[1, [c1]], [2, [c2]]])).toBe(false);
+  // a PR whose commits now differ from what was recorded and don't replay to the tested tree: nothing is pushed
+  expect(land({ ...env, recorded: () => ["0000"], currentPicks: () => [c2] }, tested, [[1, [c1]], [2, [c2]]])).toBe(false);
   expect(hub.calls).toEqual([]);
   // recorded as the patch ids land compares
   const pid = (c: string) => run(["git", "patch-id", "--stable"], work, run(["git", "show", c], work).stdout).stdout.split(" ")[0]!;
@@ -233,4 +233,39 @@ test("a stack merges once GitHub knows its rebuilt layers mergeable", () => {
   expect(land(env, c2, [[1, [c1]], [2, [c2]]])).toBe(true);
   expect(hub.calls).toEqual(["stack 2"]);
   expect(sleeps).toBeGreaterThanOrEqual(5);
+});
+
+test("landing goes on past a rebase whose commits replay to the tested tree, and stops on a real change", () => {
+  const { origin, work, commit } = fixture();
+  // main: a three-line file; the PR, first on an older main, edits line 1
+  git(run, work, "checkout", "-q", "-b", "old", "origin/main");
+  commit("f.txt", "one\ntwo\nthree\n", "base");
+  git(run, work, "checkout", "-q", "-b", "p1");
+  const original = commit("f.txt", "ONE\ntwo\nthree\n", "edit one");
+  // main moves on: line 2 changes, so the rebased patch has other context and another patch id
+  git(run, work, "checkout", "-q", "old");
+  commit("f.txt", "one\nTWO\nthree\n", "main edits two");
+  git(run, work, "push", "-q", "-f", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  git(run, work, "checkout", "-q", "-b", "tested-branch", "origin/main");
+  const tested = commit("f.txt", "ONE\nTWO\nthree\n", "edit one (tested copy)");
+  git(run, work, "checkout", "-q", "-b", "rebased", "origin/main");
+  const rebased = commit("f.txt", "ONE\nTWO\nthree\n", "edit one");
+  const changed = commit("f.txt", "ONE\nTWO\nTHREE\n", "and three");
+  git(run, work, "push", "-q", "origin", "rebased:p1");
+  const pid = (c: string) => run(["git", "patch-id", "--stable"], work, run(["git", "show", c], work).stdout).stdout.split(" ")[0]!;
+  expect(pid(original)).not.toBe(pid(rebased));
+  const prs = new Map([[1, { number: 1, head: "p1", base: "main", draft: false, state: "open", merged: false, title: "pr 1" } as PrInfo]]);
+  const wt = join(work, "..", "wt");
+  git(run, work, "worktree", "add", "-q", "--detach", wt, "origin/main");
+  const lines: string[] = [];
+  const env = (picks: string[]) => ({ run, worktree: wt, hub: fakeHub(origin, work, prs, []), sleep: () => {}, log: (l: string) => lines.push(l), recorded: () => [pid(original)], currentPicks: () => picks });
+  // a real change since assembly: stop, nothing pushed
+  const stopped = env([rebased, changed]);
+  expect(land(stopped, tested, [[1, [tested]]])).toBe(false);
+  expect(stopped.hub.calls).toEqual([]);
+  // only rebased: it replays to the tested tree, and lands
+  const going = env([rebased]);
+  expect(land(going, tested, [[1, [tested]]])).toBe(true);
+  expect(lines.join("\n")).toContain("replayed give the tested tree");
 });

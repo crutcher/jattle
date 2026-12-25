@@ -413,6 +413,16 @@ export interface LandEnv {
   currentPicks: (pr: number) => string[];
 }
 
+/** Whether `picks`, cherry-picked onto the parent of `tested`'s first commit, end at `tested`'s last tree. */
+export function replaysTo(run: Runner, w: string, picks: string[], tested: string[]): boolean {
+  if (picks.length === 0 || tested.length === 0) return false;
+  git(run, w, "checkout", "-q", "--detach", `${tested[0]}~1`);
+  for (const c of picks) {
+    if (run(["git", "cherry-pick", c], w).status !== 0) { run(["git", "cherry-pick", "--abort"], w); return false; }
+  }
+  return git(run, w, "rev-parse", "HEAD^{tree}") === git(run, w, "rev-parse", `${tested[tested.length - 1]}^{tree}`);
+}
+
 /** Rebuild a branch from the tested commits on `onto`, force-push it, and give the new head. */
 function rebuild(env: LandEnv, branch: string, shas: string[], onto: string): string {
   const { run, worktree: w } = env;
@@ -439,13 +449,24 @@ function rebuild(env: LandEnv, branch: string, shas: string[], onto: string): st
 export function land(env: LandEnv, tested: string, plan: [number, string[]][]): boolean {
   const { run, worktree: w, hub, log } = env;
   const pid = (c: string) => patchId(run, w, c);
-  for (const [n] of plan) {
+  for (const [n, tested] of plan) {
     const info = hub.pr(n);
     if (info.state !== "open") { log(`#${n} is ${info.merged ? "merged" : info.state}: stop`); return false; }
     const rec = env.recorded(n);
     if (rec === null) { log(`#${n}: no picks recorded at assembly: stop`); return false; }
-    const now = env.currentPicks(n).map(pid);
-    if (now.join() !== rec.join()) { log(`#${n} changed since it was assembled: stop; assemble and test it again`); return false; }
+    const picks = env.currentPicks(n);
+    const now = picks.map(pid);
+    if (now.join() === rec.join()) continue;
+    // Its owner rebased it, or changed it. A rebase that resolved its conflicts as the batch did (B32's
+    // #1861, rebased onto the difftest split) gives the tested tree again when its commits are replayed
+    // where the tested ones were picked; anything else stops. Only for a PR the batch added nothing to:
+    // a fixup of the batch's own isn't among the PR's commits.
+    if (tested.length === rec.length && replaysTo(run, w, picks, tested)) {
+      log(`  #${n} was rebased since assembly; its commits replayed give the tested tree: going on`);
+      continue;
+    }
+    log(`#${n} changed since it was assembled: stop; assemble and test it again`);
+    return false;
   }
   const relink: number[][] = [];
   const unstackHolding = (n: number) => {
