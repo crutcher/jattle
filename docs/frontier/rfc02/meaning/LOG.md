@@ -25,8 +25,19 @@ all builtins (none throws `exhausted` or `stack_overflow`): 150 to 250 lines. Se
 
 ## Where it stands
 
-11:35 UTC. The generic part is proved in a mock project (nothing of Verne in it yet): looks at trees, and a `Phase`, which is a part of a run with its tree and four laws.
-Builds wait for the quiet period to end.
+12:16 UTC. Everything below is proved from two lemmas that are still open in `eval/lemmas/Fair.antt`: no step and no delivery throws one of the two exceptions that stand for a limit. A subagent works on them.
+Until they are closed, `eval`'s contracts have two holes, and the files above are checked in a copy where the two lemmas are parameters. There is no Bazel verdict yet.
+
+| File | What it says |
+|---|---|
+| `eval/lemmas/Looks.antt`, `Phase.antt` | looks at a tree; a part of a run with its tree and four laws (blind, sound, full, grows), and one part after another |
+| `eval/lemmas/Code.antt` | a statement's code is such a part, for every limit; the recursion is the machine at every limit (`rec-same`) |
+| `lower/lemmas/File.antt` | a whole file is one (`file`), and `run_program_at` is its run, told with today's words (`file-today`) |
+| `cli/proofs/Means.antt` | **the headline** (`session-means`): what `session` does is a finite look at the file's tree, then the last words. Both directions (`ours-right`); an engine that always gives up fails (`gives_up-wrong`) |
+| `eval/lemmas/Limits.antt` | RFC 12 for any code, and for any limit that a host asks about before a move: `honest`, `monotone`, `fit`; today's two limits are such a host (`today`) |
+| `cli/proofs/Endings.antt` | RFC 01: the endings of a file as a type; it names a limit exactly where one stopped the run (`how-honest`), and larger limits change no answer (`how-grows`) |
+| `eval/lemmas/Bodies.antt` | **the two trees are one** (`tied`): the machine's tree is the bodies' trees, their calls as nodes, put together. An equation between trees. `call-is`: a call means what the callee means alone, then its caller |
+| `eval/lemmas/Endless.antt`, `lower/lemmas/Endless.antt` | two endless programs that print differently mean different things, for code and for whole files |
 
 ## The root path, in ten lines (read)
 
@@ -50,8 +61,24 @@ Builds wait for the quiet period to end.
 | **The parser's limit is reported as a syntax error, on a file that Julia runs:** 16,000 nested parentheses give `ParseError` and exit 1; Julia prints the value, exit 0 (its own parser overflows, warns, and falls back). With 9,000 both print it | ran | `x = ((…1…))` |
 | **By default an endless loop prints nothing:** `while true; println(1); end` writes nothing on the recursion, which gives a statement's effects at its end. `--machine` prints at once | ran, one second each | the contract of `session::step` allows both |
 
+| **What a waiting caller costs** (`f(n) = n == 0 ? 0 : f(n - 1) + 1`, resident memory at depths 5,000 and 25,000): the machine 1.4 KB and about 141 bytes for each more local; the recursion 5.2 KB and about 141 | ran, on the binary of `972d148d` | so `call_depth` doesn't bound memory: at 200,000 calls, 0.3 GB for a small function and 11.5 GB for one with 400 locals |
+
 ## Decisions, with reasons
+
+1. **The claim is about `session`,** and for all limits at once: the binary's own limits are one case (`session-under`). So both directions can be said: soundness at any limits, and completeness with enough of them.
+2. **A tree's end is honest, today's words aren't.** The tree ends with `Own` (Julia's, or the edge of our definition), a run may also end with `limited`. Today's words come from it by a map that forgets (`today_at`). So nothing shipped had to change for the headline.
+3. **A part of a run is a record with four laws** (`Phase`), so that a file follows from its statements and a statement from its code. Without it each layer would repeat the proof about fuel.
+4. **A body's tree is grown by `move` itself,** with no caller below. P7 wrote its own step by hand, and the red team rightly asked what tied it to Verne. Here a call is seen where `move` pushes a caller, and a caller goes on by the machine's own `lifted`.
+5. **A call's node is the callee's first silent step.** With that the two trees are equal, silent steps too, and no notion of "the same up to silent steps" is needed.
+6. **Limits are asked by a host that keeps its own notes** (`Limits.antt`). Today's fuel counts down inside the state, so a larger budget is another state and not another question. Counting up would make every limit a plain test on states, and `Fuel.antt` (220 lines) would go.
 
 ## What failed, and why
 
+- **Parsing a source text inside the checker:** the lexer's spec reads a private table of the Unicode crate, which can't be opened from outside. So theorems about a given program start from its `Expr`, not from its bytes.
+- **A scratch axiom for the open lemmas:** Rattle refuses a library whose logic differs. A copy with the lemmas as parameters works, and it checks the files for real (breaking `cut_by` there gave errors).
+
 ## Next step
+
+1. Close `Fair.antt`, check without parameters, and build with Bazel.
+2. The measure: three facts by three ways, by three subagents that don't see each other.
+3. The endless program that prints every number; the verdict; `ARCHITECTURE.md`; the red team; the report.
