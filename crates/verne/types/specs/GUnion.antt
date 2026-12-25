@@ -9,27 +9,39 @@
 -- `Union{Vector{T} where T, Vector{Int}}`, or of which the right holds one that `GMatch.sub_env` can't
 -- settle. Such unions give up until `∀` on the left lands (#1231).
 --
+-- Part 3 adds the `Vararg` merge (`merge_vararg_unions`, J:736) over open members and `union_g`, the
+-- whole of `jl_type_union`: members that are all closed go to `Normal.union_of`, so Stage A's answers
+-- don't change.
+--
+-- The classes (strategies/reach-for-the-class-hierarchy.md): `union_g` is a facts `St` over both stores
+-- (`USt`: Stage A's, the open one), each step on its own part through a lens (`stage_lens`,
+-- `open_lens`, with `zoom`): flattening and putting open nodes change only the open store, the drop
+-- pass and `union_of` only Stage A's. A step stops when it gives up.
+--
 -- A free variable's bounds are in `tv`, by its identity (as `GShow` takes them: name, lower bound,
 -- upper bound). Handle equality is `===`: the open store is interned, and a binder holds its
 -- variable's name (`GStore`).
-from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌+◌
-from native.Bool use eqb, ltb
-from native.List use get_elem?, length, set
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌+◌, ◌-◌
+from native.Bool use eqb, ltb, leb
+from native.List use get_elem?, get_or, length, set, replicate
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌, ◌++◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
+from std.Path use refl
 from RattleGenerated.Prelude use ⊤
 from Rattle.types.types use Node, Union, Decl, gstore-GNode, Closed, All, GUnion, BVar, Free, gsets-Verdict, Yes, No, GaveUp,
     App, GTuple, GVararg, GTypeOf, gstore-GArg, GTy, GInt, GBool, GSym, Param, Ty, IntValue, BoolValue, SymValue, TypeOf, TypeEgal,
-    gunion-Up, AParam, GParam
+    gunion-Up, AParam, GParam, gunion-Key, KeyA, KeyG, Tuple, Vararg, Intern
 from Rattle.types.specs use typename_name, typename_module
 use Rattle.types.specs.Order as so
 use Rattle.types.specs.Nodes as nd
 from Rattle.types.specs.Normal use isort
+use Rattle.types.specs.Normal as sn
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, bind_step, each
 from Rattle.types.specs.GStore use put_g, avoids, open_body, no_free
 from Rattle.types.specs.GShow use g_any, g_bottom
-from Rattle.types.specs.GSets use leaf_lb
+from Rattle.types.specs.GSets use leaf_lb, put_a
+from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
 from Rattle.types.specs.GMatch use peel, sub_env
 from Rattle.types.specs.Fast use fast_sub
 
@@ -386,3 +398,172 @@ member_cmp st ds g x y = elim (closed_id g x) [
 -- The members sorted (`isort_union`: a stable insertion sort, as `Normal.isort`).
 abbrev pub sort_g : List Node → List Decl → List gstore-GNode → List ℕ → List ℕ
 sort_g st ds g xs = isort (member_cmp st ds g) xs
+
+-- ---- 5. Merging `Vararg`s (`merge_vararg_unions`, J:736), over open members
+--
+-- As `Normal.merge`, over members that may be open: from the right, a `Tuple{t,…,t,Vararg{t}}` of at
+-- least one `t` takes the tuples of one fewer `t` just before it, passing over longer tuples and
+-- stopping at anything else. Elements are compared by key: a Stage A handle (`KeyA`) or an open handle
+-- that isn't `Closed` (`KeyG`; a `Closed` one is keyed by its Stage A handle), so `===` elements have
+-- one key whichever store holds them.
+
+abbrev pub key_of : List gstore-GNode → ℕ → gunion-Key
+key_of g h = elim (closed_id g h) [ | some a ↦ KeyA a | none ↦ KeyG h ]
+
+abbrev pub same_key : gunion-Key → gunion-Key → Bool
+same_key (KeyA a) (KeyA b) = eqb a b
+same_key (KeyG a) (KeyG b) = eqb a b
+same_key a b = false
+
+-- A tuple's number of parameters, a `Vararg` counted xs one (`jl_nparams`); none for anything else.
+abbrev pub tup_a : Node → Option ℕ
+tup_a (Tuple xs) = some (length xs)
+tup_a (Vararg xs r) = some (suc (length xs))
+tup_a n = none
+
+abbrev pub tup_node : List Node → gstore-GNode → Option ℕ
+tup_node st (Closed a) = elim (get_elem? st a) [ | some n ↦ tup_a n | none ↦ none ]
+tup_node st (GTuple xs) = some (length xs)
+tup_node st (GVararg xs r) = some (suc (length xs))
+tup_node st n = none
+
+abbrev pub tup_n : List Node → List gstore-GNode → ℕ → Option ℕ
+tup_n st g h = elim (get_elem? g h) [ | some n ↦ tup_node st n | none ↦ none ]
+
+-- Whether every parameter of a tuple is the element keyed `r`: a `Vararg`'s last never is.
+abbrev pub all_a : Node → gunion-Key → Bool
+all_a (Tuple xs) r = so.all_by (λ x. same_key (KeyA x) r) xs
+all_a n r = false
+
+abbrev pub tall_node : List Node → List gstore-GNode → gstore-GNode → gunion-Key → Bool
+tall_node st g (Closed a) r = elim (get_elem? st a) [ | some n ↦ all_a n r | none ↦ false ]
+tall_node st g (GTuple xs) r = so.all_by (λ x. same_key (key_of g x) r) xs
+tall_node st g n r = false
+
+abbrev pub tup_all : List Node → List gstore-GNode → ℕ → gunion-Key → Bool
+tup_all st g h r = elim (get_elem? g h) [ | some n ↦ tall_node st g n r | none ↦ false ]
+
+-- A `Tuple{t,…,t,Vararg{t}}` with at least one `t`: `t`'s key, and how many `t` come before the
+-- `Vararg`.
+abbrev pub anchor_a : Node → Option (gunion-Key × ℕ)
+anchor_a (Vararg xs r) = cond (ltb 0 (length xs) && sn.all_eq xs r) (some (KeyA r, length xs)) none
+anchor_a n = none
+
+abbrev pub anchor_node : List Node → List gstore-GNode → gstore-GNode → Option (gunion-Key × ℕ)
+anchor_node st g (Closed a) = elim (get_elem? st a) [ | some n ↦ anchor_a n | none ↦ none ]
+anchor_node st g (GVararg xs r) =
+    cond (ltb 0 (length xs) && so.all_by (λ x. same_key (key_of g x) (key_of g r)) xs) (some (key_of g r, length xs)) none
+anchor_node st g n = none
+
+abbrev pub anchor : List Node → List gstore-GNode → ℕ → Option (gunion-Key × ℕ)
+anchor st g h = elim (get_elem? g h) [ | some n ↦ anchor_node st g n | none ↦ none ]
+
+-- Left of index `j`, the tuples of `m - 1` parameters, all `r`, are taken (each lowering `m`): a tuple
+-- of `m` or more parameters is passed over, anything else (or a hole) stops the scan.
+abbrev pub merge_scan_g : List Node → List gstore-GNode → gunion-Key → List (Option ℕ) → ℕ → ℕ → List (Option ℕ) × ℕ
+merge_scan_g st g r temp zero m = (temp, m)
+merge_scan_g st g r temp (suc j) m =
+  cond (not (present temp j)) (temp, m)
+    (elim (tup_n st g (member temp j)) [
+      | none ↦ (temp, m)
+      | some k ↦ cond (leb m k) (merge_scan_g st g r temp j m)
+          (cond (not (eqb (suc k) m)) (temp, m)
+            (cond (tup_all st g (member temp j) r) (merge_scan_g st g r (set temp j none) j (m - 1)) (merge_scan_g st g r temp j m))) ])
+
+-- Both stores, xs one state.
+abbrev pub USt : Type 0
+USt = List Node × List gstore-GNode
+
+abbrev pub stage_lens : Lens USt (List Node)
+stage_lens = record {
+  get = λ s. s.0;
+  set = λ st s. (st, s.1);
+  get-set = λ st s. refl;
+  set-get = λ s. refl;
+  set-set = λ st st2 s. refl;
+}
+
+abbrev pub open_lens : Lens USt (List gstore-GNode)
+open_lens = record {
+  get = λ s. s.1;
+  set = λ g s. (s.0, g);
+  get-set = λ g s. refl;
+  set-get = λ s. refl;
+  set-set = λ g h s. refl;
+}
+
+-- `Tuple{t,…,t,Vararg{t}}` with `m` fixed `t`: in Stage A's store (held at a `Closed` node) when `t` is
+-- closed, else in the open store.
+abbrev pub build_va : gunion-Key → ℕ → St USt ⊤ ℕ
+build_va (KeyA a) m = bind (zoom stage_lens (put_a Intern (Vararg (replicate m a) a))) (λ v. zoom open_lens (put_g (Closed v)))
+build_va (KeyG h) m = zoom open_lens (put_g (GVararg (replicate m h) h))
+
+-- What the scan left: unchanged if it took nothing (`m` still `n`), else index `i` becomes the tuple of
+-- `m` fixed `r`.
+abbrev pub merged_g : ℕ → gunion-Key → ℕ → List (Option ℕ) × ℕ → St USt ⊤ (List (Option ℕ))
+merged_g i r n tm = cond (eqb tm.1 n) (ret tm.0) (bind (build_va r tm.1) (λ x. ret (set tm.0 i (some x))))
+
+abbrev pub merge_at_g : ℕ → List (Option ℕ) → St USt ⊤ (List (Option ℕ))
+merge_at_g i temp s =
+  cond (not (present temp i)) (done temp, s)
+    (elim (anchor s.0 s.1 (member temp i)) [
+      | none ↦ (done temp, s)
+      | some a ↦ merged_g i a.0 a.1 (merge_scan_g s.0 s.1 a.0 temp i a.1) s ])
+
+-- Indices `k`, `k - 1`, …, 1.
+abbrev pub merge_down_g : List (Option ℕ) → ℕ → St USt ⊤ (List (Option ℕ))
+merge_down_g temp zero = ret temp
+merge_down_g temp (suc k) = bind (merge_at_g (suc k) temp) (λ t. merge_down_g t k)
+
+abbrev pub merge_g : List ℕ → St USt ⊤ (List (Option ℕ))
+merge_g ts = merge_down_g (map some ts) (length ts - 1)
+
+-- ---- 6. The union (`jl_type_union`, J:780)
+
+-- The Stage A handles of members that are all closed, after `acc`; none if one isn't.
+abbrev pub closed_from : List gstore-GNode → List ℕ → List ℕ → Option (List ℕ)
+closed_from g acc [] = some acc
+closed_from g acc (h ∷ hs) = elim (closed_id g h) [ | some a ↦ closed_from g (acc ++ (a ∷ [])) hs | none ↦ none ]
+
+-- `Normal.union_of` of Stage A handles, held at a `Closed` node.
+abbrev pub close_union : List Decl → List ℕ → St USt ⊤ ℕ
+close_union ds xs s = elim (sn.union_of s.0 ds xs).1 [
+  | some a ↦ cond (ltb a (2 ^ 32)) (zoom open_lens (put_g (Closed a)) ((sn.union_of s.0 ds xs).0, s.1))
+      (stop tt, ((sn.union_of s.0 ds xs).0, s.1))
+  | none ↦ (stop tt, ((sn.union_of s.0 ds xs).0, s.1)) ]
+
+-- What is left: `Union{}`, the one member, or a union node.
+abbrev pub assemble_g : List Decl → List ℕ → St USt ⊤ ℕ
+assemble_g ds xs =
+  cond (eqb (length xs) 0) (close_union ds [])
+    (cond (eqb (length xs) 1) (ret (get_or xs 0 0)) (zoom open_lens (put_g (GUnion xs))))
+
+-- Whether the open store, the variables and the declarations fit the drop pass and the order: a handle
+-- in 32 bits, and lengths that add up below 2^63 with Stage A's store (checked after the drop).
+abbrev pub fits : List Decl → List gstore-GNode → List (List ℕ × ℕ × ℕ) → Bool
+fits ds g tv = ltb (length g) (2 ^ 32) && (ltb (length tv) (2 ^ 61) && ltb (length ds) (2 ^ 61))
+
+-- Members not all closed: dropped (giving up xs `drop_g` does), sorted, merged and assembled.
+abbrev pub open_union : List Decl → List (List ℕ × ℕ × ℕ) → List ℕ → St USt ⊤ ℕ
+open_union ds tv ms s =
+  cond (not (fits ds s.1 tv)) (stop tt, s)
+    (elim (drop_g ds s.1 tv (map some ms) s.0).0 [
+      | none ↦ (stop tt, ((drop_g ds s.1 tv (map some ms) s.0).1, s.1))
+      | some t ↦ cond (not (ltb (length (drop_g ds s.1 tv (map some ms) s.0).1) (2 ^ 61)))
+          (stop tt, ((drop_g ds s.1 tv (map some ms) s.0).1, s.1))
+          (bind (merge_g (sort_g (drop_g ds s.1 tv (map some ms) s.0).1 ds s.1 (sn.somes t))) (λ u. assemble_g ds (sn.somes u))
+            ((drop_g ds s.1 tv (map some ms) s.0).1, s.1)) ])
+
+-- The flattened members: `union_of` when all are closed, else `open_union`.
+abbrev pub members_g : List Decl → List (List ℕ × ℕ × ℕ) → List ℕ → St USt ⊤ ℕ
+members_g ds tv ms s = elim (closed_from s.1 [] ms) [ | some xs ↦ close_union ds xs s | none ↦ open_union ds tv ms s ]
+
+-- `Union{hs…}`: one member is itself; members all closed are `Normal.union_of`'s; else they are
+-- flattened (and widened), and `members_g` goes on. `stop` gives up: a `<:` this stage can't decide
+-- (#1231), a variable `tv` lacks, or a store too full.
+abbrev pub union_g : List Decl → List (List ℕ × ℕ × ℕ) → List ℕ → St USt ⊤ ℕ
+union_g ds tv hs s =
+  cond (eqb (length hs) 1) (done (get_or hs 0 0), s)
+    (elim (closed_from s.1 [] hs) [
+      | some xs ↦ close_union ds xs s
+      | none ↦ bind (zoom open_lens (flatten_g s.0 hs)) (λ ms. members_g ds tv ms) s ])

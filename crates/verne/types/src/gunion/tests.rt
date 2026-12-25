@@ -1,8 +1,8 @@
-//! `flatten_g` and `drop_g` against Julia 1.14.0-rc1's `Base.uniontypes`, each case in a fresh process
-//! (the plan's table is on #1228; the cases below were probed again for #1367).
+//! `flatten_g`, `drop_g`, the order and `union_g` against Julia 1.14.0-rc1's `Base.uniontypes`, each
+//! case in a fresh process (the plan's table is on #1228; the cases below were probed again for #1367).
 
-use super::{drop_g, flatten_g, member_cmp, sort_g};
-use crate::builtins::{ABSTRACTARRAY_INT64_1, INT64, INT8, INTEGER, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTRANGE};
+use super::{drop_g, flatten_g, member_cmp, sort_g, union_g};
+use crate::builtins::{ABSTRACTARRAY_INT64_1, INT64, INT8, INTEGER, SIGNED, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTRANGE};
 use crate::gstore::{intern_g, GArg, GNode};
 use crate::testing::{handle, put, union};
 use crate::{builtins, Node};
@@ -204,6 +204,121 @@ fn orders_as_julia() -> u8
         expect_that_pure!(log, member_cmp(&s, &ds, &g, tup_x, tup_int), eq(2));
         expect_that_pure!(log, member_cmp(&s, &ds, &g, type_x, type_int), eq(2));
         expect_that_pure!(log, member_cmp(&s, &ds, &g, type_x, all_av), eq(0));
+        Ok(())
+    }).finish()
+}
+
+/// `union_g`, the whole of `jl_type_union`, as Julia 1.14.0-rc1's `Base.uniontypes` gives the members
+/// of `Union{…}` built over `TypeVar`s: drops by the variables' bounds, the open order, the `Vararg`
+/// merge over open and closed tuples, members all closed through `union_of`, and a refusal (#1231).
+#[test]
+#[partial]
+fn unions_as_julia() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int8_s = put(&mut s, Node::Nominal(INT8))?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let signed_s = put(&mut s, Node::Nominal(SIGNED))?;
+        let av_s = put(&mut s, Node::Nominal(ABSTRACTARRAY_INT64_1))?;
+        let tup0_s = put(&mut s, Node::Tuple(vec![]))?;
+        let tup_int_s = put(&mut s, Node::Tuple(vec![int_s]))?;
+        let va_int_s = put(&mut s, Node::Vararg(vec![int_s], int_s))?;
+        let u_s = union(&mut s, &ds, &[int8_s, int_s])?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let int8 = handle(intern_g(&mut g, GNode::Closed(int8_s)))?;
+        let int = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        let integer = handle(intern_g(&mut g, GNode::Closed(integer_s)))?;
+        let signed = handle(intern_g(&mut g, GNode::Closed(signed_s)))?;
+        let av = handle(intern_g(&mut g, GNode::Closed(av_s)))?;
+        let tup0 = handle(intern_g(&mut g, GNode::Closed(tup0_s)))?;
+        let tup_int = handle(intern_g(&mut g, GNode::Closed(tup_int_s)))?;
+        let va_int = handle(intern_g(&mut g, GNode::Closed(va_int_s)))?;
+        let u = handle(intern_g(&mut g, GNode::Closed(u_s)))?;
+        let x = handle(intern_g(&mut g, GNode::Free(0)))?;
+        let y = handle(intern_g(&mut g, GNode::Free(1)))?;
+        let b0 = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        let tup_x = handle(intern_g(&mut g, GNode::GTuple(vec![x])))?;
+        let tup_xx = handle(intern_g(&mut g, GNode::GTuple(vec![x, x])))?;
+        let va_x = handle(intern_g(&mut g, GNode::GVararg(vec![x], x)))?;
+        let va_xx = handle(intern_g(&mut g, GNode::GVararg(vec![x, x], x)))?;
+        let va_xxx = handle(intern_g(&mut g, GNode::GVararg(vec![x, x, x], x)))?;
+        let va_y = handle(intern_g(&mut g, GNode::GVararg(vec![y], y)))?;
+        let av_x = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(x), GArg::GInt(1)])))?;
+        let tup0b = handle(intern_g(&mut g, GNode::GTuple(vec![b0])))?;
+        let av0 = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(b0), GArg::GInt(1)])))?;
+        let all_av = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, av0)))?;
+        let all_tup_int = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, int, tup0b)))?;
+        let t = b"T".to_vec();
+        let sn = b"S".to_vec();
+        let free = vec![(t.to_vec(), bottom, any), (sn.to_vec(), bottom, any)];
+        // Members all closed are `union_of`'s: `Union{Int8, Integer}` is `Integer`; one member is itself.
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[int8, integer]), eq(Some(integer)));
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[x]), eq(Some(x)));
+        // `Union{T, Integer}` for `T<:Int64` is `Integer`; `Union{T, Int64}` for `T<:Integer` is
+        // `Union{Int64, T}`; `Union{T, Signed}` for `Signed<:T<:Signed` is `Signed`.
+        let tv = vec![(t.to_vec(), bottom, int)];
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &tv, &[x, integer]), eq(Some(integer)));
+        let tv = vec![(t.to_vec(), bottom, integer)];
+        let int_x = handle(intern_g(&mut g, GNode::GUnion(vec![int, x])))?;
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &tv, &[x, int]), eq(Some(int_x)));
+        let tv = vec![(t.to_vec(), signed, signed)];
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &tv, &[x, signed]), eq(Some(signed)));
+        // `Union{T, Union{}}` is `T`; `Union{AbstractVector{T}, Int8, T}` is `[Int8, AbstractVector{T}, T]`;
+        // a Stage A union's members join the rest: `Union{Union{Int8, Int64}, T}` is `[Int64, Int8, T]`.
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[x, bottom]), eq(Some(x)));
+        let sorted = handle(intern_g(&mut g, GNode::GUnion(vec![int8, av_x, x])))?;
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[av_x, int8, x]), eq(Some(sorted)));
+        let split = handle(intern_g(&mut g, GNode::GUnion(vec![int, int8, x])))?;
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[u, x]), eq(Some(split)));
+        // The `Vararg` merge over open tuples: `Union{Tuple{T}, Tuple{T, T, Vararg{T}}}` is
+        // `Tuple{T, Vararg{T}}`, as is `Union{Tuple{T, T}, Tuple{T}, Tuple{T, T, T, Vararg{T}}}`;
+        // `Union{Tuple{}, Tuple{T}, Tuple{T, Vararg{T}}}` is `[Tuple{T}, Tuple{Vararg{T}}]` (the closed
+        // `Tuple{}` sorts first and is taken; `Tuple{T}` is passed over).
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[tup_x, va_xx]), eq(Some(va_x)));
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[tup_xx, tup_x, va_xxx]), eq(Some(va_x)));
+        let va0_x = handle(intern_g(&mut g, GNode::GVararg(vec![], x)))?;
+        let merged = handle(intern_g(&mut g, GNode::GUnion(vec![tup_x, va0_x])))?;
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[tup0, tup_x, va_x]), eq(Some(merged)));
+        // No merge across variables: `Union{Tuple{T}, Tuple{S, Vararg{S}}}` stays.
+        let apart = handle(intern_g(&mut g, GNode::GUnion(vec![tup_x, va_y])))?;
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[tup_x, va_y]), eq(Some(apart)));
+        // Closed tuples merge beside open members: `Union{T, Tuple{}, Tuple{Int64, Vararg{Int64}}}` is
+        // `[Tuple{Vararg{Int64}}, T]`; and `Union{Tuple{Int64}, Tuple{T, Vararg{T}}, Tuple{}}` is
+        // `[Tuple{Int64}, Tuple{Vararg{T}}]`.
+        let va0_int_s = put(&mut s, Node::Vararg(vec![], int_s))?;
+        let va0_int = handle(intern_g(&mut g, GNode::Closed(va0_int_s)))?;
+        let closed_merge = handle(intern_g(&mut g, GNode::GUnion(vec![va0_int, x])))?;
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[x, tup0, va_int]), eq(Some(closed_merge)));
+        let open_merge = handle(intern_g(&mut g, GNode::GUnion(vec![tup_int, va0_x])))?;
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[tup_int, va_x, tup0]), eq(Some(open_merge)));
+        // `Union{Union{T, Int8} where T<:Integer, S}` is `[Integer, S]`: split and rewrapped (the variable
+        // alone is its upper bound, `Int8` loses the binder), then `Int8` goes under `Integer`.
+        let body = handle(intern_g(&mut g, GNode::GUnion(vec![b0, int8])))?;
+        let e = handle(intern_g(&mut g, GNode::All(t.to_vec(), bottom, integer, body)))?;
+        let widened = handle(intern_g(&mut g, GNode::GUnion(vec![integer, y])))?;
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[e, y]), eq(Some(widened)));
+        // `Union{Union{Tuple{T}, AbstractVector{T}} where T, Int8}` splits into two `UnionAll`s, each then
+        // on the left of a `<:`: Julia gives `[Int8, AbstractVector{T} where T, Tuple{T} where T]`, and
+        // `union_g` gives up (#1231).
+        let body = handle(intern_g(&mut g, GNode::GUnion(vec![tup0b, av0])))?;
+        let e = handle(intern_g(&mut g, GNode::All(t.to_vec(), bottom, any, body)))?;
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[e, int8]), eq(None));
+        // `Union{Tuple{Int64}, Tuple{T} where T<:Int64}` is `Tuple{T} where T<:Int64`; swapped, the
+        // binder is on the left of a `<:` and `union_g` gives up (#1231), where Julia gives `Tuple{Int64}`.
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[tup_int, all_tup_int]), eq(Some(all_tup_int)));
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[all_tup_int, tup_int]), eq(None));
+        // `Union{AbstractVector{T} where T, AbstractVector{Int64}}` gives up too.
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &free, &[all_av, av]), eq(None));
         Ok(())
     }).finish()
 }
