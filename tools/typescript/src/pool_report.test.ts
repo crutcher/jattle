@@ -3,7 +3,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { batchOutcome, classOf, clip, hours, type Kind, kindOf, longestBelow, prKind, Reader, readKinds, readRuns, render, report, union } from "./pool_report.ts";
+import { batchOutcome, classOf, clip, hours, type Kind, kindOf, longestBelow, prKind, Reader, readKinds, readRuns, render, report, sharesOf, union, wholeKind } from "./pool_report.ts";
 
 const T0 = Date.parse("2026-12-24T19:00:00Z") / 1000;
 const at = (minutes: number) => new Date((T0 + minutes * 60) * 1000).toISOString();
@@ -103,7 +103,7 @@ test("a run: active time leaves out long gaps; calls are timed and classed; its 
   expect(b.batchLogs.map((x) => x.path)).toEqual([log, failing]);
 });
 
-test("a run's Kind: assigned, its first issue's, meta for integration and main sessions, else none", () => {
+test("a run's Kind as one task: assigned, meta for integration and main sessions, its first issue's, else none", () => {
   const run = (description: string, issues: number[], main = false) => ({ ...new Reader("x", main, description).finish(1), issues });
   expect(kindOf(run("#100 a feature", [100, 200]), kinds, [])).toBe("Feature");
   expect(kindOf(run("#999 unknown", [999, 200]), kinds, [])).toBe("Meta");
@@ -111,6 +111,49 @@ test("a run's Kind: assigned, its first issue's, meta for integration and main s
   expect(kindOf(run("Survey", []), kinds, [])).toBeNull();
   expect(kindOf(run("Survey", []), kinds, [[/^Survey/, "Introspection"]])).toBe("Introspection");
   expect(kindOf(run("", [100], true), kinds, [])).toBe("Meta");
+  // The merge coordinator's brief names the feature issues in its queue; its time is meta all the same.
+  expect(kindOf(run("Merge coordinator", [100]), kinds, [])).toBe("Meta");
+  expect(wholeKind(run("#100 a feature", [100]), [])).toBeNull();
+});
+
+test("a run's hours by Kind are by task: cut at each coordinator message, shared among the issues it assigns", () => {
+  const reader = new Reader("x", false, "#100 a feature");
+  const lines = [
+    asks(0, "Follow the brief. Do #100."),
+    says(60),
+    // The reply to the last report names #100; the work assigned comes after "Next".
+    asks(60, "The coordinator sent a message while you were working:\nCoordinator here. Good work on #100. Next, in pool-05: #200 and #100."),
+    says(120),
+    // A summary of the conversation quotes the coordinator and starts no task.
+    asks(121, "This session is being continued from a previous conversation. Coordinator here. Next: #100."),
+    gives(125, "none", "a tool's result is no task"),
+    says(150),
+    // No issue named: the task continues the one before it.
+    asks(150, "The coordinator sent a message while you were working:\nCoordinator here. Next, continue the ports."),
+    says(180),
+    asks(180, "Coordinator here. Next, a planning pass over #100."),
+    says(210),
+    asks(210, "Coordinator here. Next, #999, which the project doesn't hold, and #200."),
+    says(240),
+  ];
+  for (const line of lines) reader.line(line);
+  const run = reader.finish(3600);
+  expect(run.tasks.map((k) => [(k.t - T0) / 60, k.issues])).toEqual([[0, [100]], [60, [200, 100]], [150, []], [180, [100]], [210, [999, 200]]]);
+  // #100 is Feature, #200 Meta. Hours: 1 F; 1.5 half each; 0.5 half each (continued); 0.5 F; 0.5 M.
+  expect(sharesOf(run, run.spans, kinds, [])).toEqual({ Introspection: 0, Meta: 1.5, Feature: 2.5, none: 0 });
+  // `--assign` on a task's message gives that task a Kind; on the description, the whole run.
+  expect(sharesOf(run, run.spans, kinds, [[/planning pass/, "Introspection"]])).toEqual({ Introspection: 0.5, Meta: 1.5, Feature: 2, none: 0 });
+  expect(sharesOf(run, run.spans, kinds, [[/^#100/, "Meta"]])).toEqual({ Introspection: 0, Meta: 4, Feature: 0, none: 0 });
+  // Only the window's part of each task counts.
+  expect(sharesOf(run, clip(run.spans, T0 + 30 * 60, T0 + 90 * 60), kinds, [])).toEqual({ Introspection: 0, Meta: 0.25, Feature: 0.75, none: 0 });
+  // A first task with no issue takes the run's first issue with a Kind; with none, its time has no Kind.
+  const bare = (description: string) => {
+    const r = new Reader("y", false, description);
+    for (const line of [asks(0, "Look around."), says(30), asks(30, "Coordinator here. Next, #200."), says(60)]) r.line(line);
+    return r.finish(2700);
+  };
+  expect(sharesOf(bare("Survey for #100"), bare("").spans, kinds, [])).toEqual({ Introspection: 0, Meta: 0.5, Feature: 0.5, none: 0 });
+  expect(sharesOf(bare("Survey"), bare("").spans, kinds, [])).toEqual({ Introspection: 0, Meta: 0.5, Feature: 0, none: 0.5 });
 });
 
 test("a PR's Kind: its issues', else its title's prefix", () => {
@@ -145,9 +188,10 @@ test("the report: the split, the pool, tool time, integration, hand-offs and bat
   const logs = new Map([[log, "Presubmit passed for abc.\n"], [failing, "== Everything builds\nerror: the name `f` is already taken\n"]]);
   const r = report(runs, T0, T0 + 3 * 3600, kinds, [], prs, null, 2, logs);
   expect([r.agentRuns, r.unassigned.map((u) => u.description)]).toEqual([3, ["Survey of something"]]);
-  // Feature: aaa's hour. Meta: bbb's 20 minutes and the main session's 14. No Kind: ccc's 12.
-  expect(r.time.Feature).toBeCloseTo(1);
-  expect(r.time.Meta).toBeCloseTo(34 / 60);
+  // aaa's hour is one task that assigns #100 (Feature) and #200 (Meta): half each. Meta also has bbb's
+  // 20 minutes and the main session's 14. No Kind: ccc's 12.
+  expect(r.time.Feature).toBeCloseTo(0.5);
+  expect(r.time.Meta).toBeCloseTo(64 / 60);
   expect(r.time.none).toBeCloseTo(0.2);
   expect([r.coordinator, r.integration].map((x) => Math.round(x * 60))).toEqual([14, 20]);
   expect(r.prs).toMatchObject({ merged: 2, count: { Feature: 1, Meta: 1 }, lines: { Feature: 300, Meta: 100 }, handoff: { prs: 2, longest: 1.5 } });
@@ -162,16 +206,16 @@ test("the report: the split, the pool, tool time, integration, hand-offs and bat
   expect(r.conflicts).toEqual([{ path: "a/PROOFS.md", n: 1 }, { path: "tools/README.md", n: 1 }]);
   expect(r.batches.map((b) => b.passed)).toEqual([true, false]);
   const text = render(r, true);
-  expect(text).toContain("**By time: 0 : 36 : 64.**");
-  expect(text).toContain("| Time, agent-hours (1.6) | 0.0 (0%) | 0.6 (36%) | 1.0 (64%) | 0.2 |");
+  expect(text).toContain("**By time: 0 : 68 : 32.**");
+  expect(text).toContain("| Time, agent-hours (1.6) | 0.0 (0%) | 1.1 (68%) | 0.5 (32%) | 0.2 |");
   expect(text).toContain("- Survey of something (0.2 h)");
   expect(text).toContain("2 started; of the 2 whose log gives an outcome, 1 failed (50%).");
   expect(text).toContain("| `p2.log` | Everything builds | error: the name `f` is already taken |");
-  expect(text).toContain("| #100 unions of tuples | #100 | Feature | pool-05 | 1.0 | 3 | 500 |");
+  expect(text).toContain("| #100 unions of tuples | 1 | Meta 0.5, Feature 0.5 | pool-05 | 1.0 | 3 | 500 |");
   // A log from a `--batch-logs` directory counts once, though a transcript names it too.
   expect(report(runs, T0, T0 + 3 * 3600, kinds, [], prs, null, 2, logs, [failing, join(dir, "p3.log")]).batches.map((b) => b.passed)).toEqual([true, false, null]);
   // A narrower window takes only what falls in it.
   const half = report(runs, T0, T0 + 1800, kinds, [], null, 4, 2, logs);
   expect([half.agentRuns, half.prs, half.pool.capacity, half.batches.length]).toEqual([1, null, 2, 0]);
-  expect(half.time.Feature).toBeCloseTo(0.5);
+  expect(half.time.Feature).toBeCloseTo(0.25);
 });

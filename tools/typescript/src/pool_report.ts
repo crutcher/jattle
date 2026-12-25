@@ -23,9 +23,16 @@
  *
  * **Time** is agent-hours: within a transcript, the gaps between records, leaving out gaps over 45
  * minutes (a wait for a person, or for a quota). A main session's own time (the coordinator) is its
- * gaps of 5 minutes or less, and counts as meta. A run's Kind is that of the first issue its
- * description names, else its brief's first issue, in the schedule project; a run that takes Handoff,
- * rebases or merges is meta. Runs with no Kind are listed, to be given one with `--assign`.
+ * gaps of 5 minutes or less, and counts as meta.
+ *
+ * **Kind** is by task, since a run lasts hours and holds many tasks. A run is cut at each message from
+ * the coordinator; its brief is its first task. A task's time is shared equally among the issues its
+ * message assigns (those named from the message's "Next" on, else in its first 1300 characters) that
+ * have a Kind in the schedule project. A task that names none continues the task before it; a first
+ * task that names none takes the first issue of the run's description or brief. A run that takes
+ * Handoff, rebases or merges (the merge coordinator) is meta throughout, whatever issues its brief
+ * names. Time with no Kind is listed by run, to be given one with `--assign`, which matches a run's
+ * description (the whole run) or a task's message (that task).
  *
  * **Tool time** is foreground Bash calls by class, each from its call to its result. A batch presubmit
  * is a `presubmit_snapshot.sh` run whose output goes to a log (`L=FILE.log` or `> FILE.log`), found in
@@ -52,11 +59,14 @@ const PROJECT = "4";
 
 type Span = [number, number];
 export type Call = { t: number; dur: number; cls: string; dev: boolean; background: boolean; signals: string[]; command: string };
+/** One task of a run: when its message came, the part of it that assigns work, and the issues named there. */
+export type Task = { t: number; text: string; issues: number[] };
 export type Run = {
   id: string;
   main: boolean;
   description: string;
   issues: number[];
+  tasks: Task[];
   worktree: string;
   spans: Span[];
   calls: Call[];
@@ -92,6 +102,13 @@ export function classOf(command: string): string {
   return "other";
 }
 
+/** The part of a task's message that assigns work: from its "Next", past the reply to the last report,
+ *  when that comes early; else its start. */
+export function assigningPart(text: string): string {
+  const next = text.indexOf("Next");
+  return next >= 0 && next < 700 ? text.slice(next, next + 1300) : text.slice(0, 1300);
+}
+
 /** Reads one transcript, a JSON record a line. A main session leaves out its agents' records. */
 export class Reader {
   private times: number[] = [];
@@ -102,7 +119,7 @@ export class Reader {
 
   constructor(id: string, main: boolean, description: string) {
     const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-    this.run = { id, main, description, issues: [], worktree: "", spans: [], calls: [], tools: 0, tokens, conflicts: [], batchLogs: [] };
+    this.run = { id, main, description, issues: [], tasks: [], worktree: "", spans: [], calls: [], tools: 0, tokens, conflicts: [], batchLogs: [] };
   }
 
   line(text: string): void {
@@ -119,8 +136,16 @@ export class Reader {
     if (Number.isNaN(t)) return;
     this.times.push(t);
     const content = o.message?.content;
-    if (o.type === "user" && this.prompt === null) {
-      this.prompt = typeof content === "string" ? content : (content ?? []).map((x: any) => x?.text ?? "").join(" ");
+    if (o.type === "user") {
+      const text = (typeof content === "string" ? content : (content ?? []).map((x: any) => x?.text ?? "").join(" ")).trim();
+      const first = this.prompt === null;
+      if (first) this.prompt = text;
+      // A new task: the brief, and each later message from the coordinator. A summary of the
+      // conversation so far, which quotes those messages, is not one.
+      if (text !== "" && (first || /coordinator/i.test(text.slice(0, 120))) && !text.startsWith("This session is being continued")) {
+        const assigning = assigningPart(text);
+        this.run.tasks.push({ t, text: assigning, issues: [...new Set([...assigning.matchAll(/#(\d+)\b/g)].map((m) => Number(m[1])))] });
+      }
     }
     if (o.type === "assistant") {
       const u = o.message?.usage ?? {};
@@ -167,6 +192,7 @@ export class Reader {
     }
     const named = (s: string) => [...s.matchAll(/#(\d{3,5})\b/g)].map((m) => Number(m[1]));
     this.run.issues = [...new Set([...named(this.run.description), ...named((this.prompt ?? "").slice(0, 3000))])];
+    this.run.tasks.sort((a, b) => a.t - b.t);
     this.run.worktree = [...this.dirs.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "";
     return this.run;
   }
@@ -213,12 +239,46 @@ export function longestBelow(lists: Span[][], n: number, since: number, until: n
   return best;
 }
 
-/** A run's Kind: `--assign`'s, its first issue's that has one, meta for integration work, else none. */
-export function kindOf(run: Run, kinds: Map<number, Kind>, assign: [RegExp, Kind][]): Kind | null {
+/** The Kind of a whole run, when it has one whatever its tasks: `--assign`'s by its description, or
+ *  meta for a main session and for integration work (the merge coordinator's brief names feature
+ *  issues, and its time is still meta). Else null: the run's Kind is by task. */
+export function wholeKind(run: Run, assign: [RegExp, Kind][]): Kind | null {
   for (const [pattern, kind] of assign) if (pattern.test(run.description)) return kind;
-  if (run.main) return "Meta";
+  return run.main || INTEGRATION.test(run.description) ? "Meta" : null;
+}
+
+/** A run's Kind when it is taken as one task: the whole run's, else its first issue's that has one. */
+export function kindOf(run: Run, kinds: Map<number, Kind>, assign: [RegExp, Kind][]): Kind | null {
+  const whole = wholeKind(run, assign);
+  if (whole) return whole;
   for (const n of run.issues) if (kinds.has(n)) return kinds.get(n)!;
-  return INTEGRATION.test(run.description) ? "Meta" : null;
+  return null;
+}
+
+export type Shares = Record<Kind | "none", number>;
+
+/** A run's hours by Kind, task by task: each task's part of `spans` (from its message to the next
+ *  one), shared equally among the Kinds of the issues it assigns. A task that assigns no issue with a
+ *  Kind continues the task before it; the first such takes the run's first issue that has a Kind. */
+export function sharesOf(run: Run, spans: Span[], kinds: Map<number, Kind>, assign: [RegExp, Kind][]): Shares {
+  const out: Shares = { Introspection: 0, Meta: 0, Feature: 0, none: 0 };
+  const whole = wholeKind(run, assign);
+  if (whole || run.tasks.length === 0) {
+    out[whole ?? kindOf(run, kinds, assign) ?? "none"] += hours(spans);
+    return out;
+  }
+  const first = run.issues.find((n) => kinds.has(n));
+  let before: Kind[] = first === undefined ? [] : [kinds.get(first)!];
+  run.tasks.forEach((task, i) => {
+    const named = task.issues.filter((n) => kinds.has(n)).map((n) => kinds.get(n)!);
+    const assigned = assign.find(([pattern]) => pattern.test(task.text));
+    const of = assigned ? [assigned[1]] : named.length > 0 ? named : before;
+    before = of;
+    const time = hours(clip(spans, i === 0 ? -Infinity : task.t, run.tasks[i + 1]?.t ?? Infinity));
+    if (of.length === 0) out.none += time;
+    for (const kind of of) out[kind] += time / of.length;
+  });
+  return out;
 }
 
 export type Pr = { number: number; title: string; mergedAt: string; lines: number; issues: number[]; handoffAt: string | null };
@@ -254,10 +314,11 @@ export type Report = ReturnType<typeof report>;
 /** The report's numbers, from the runs and what GitHub gave. */
 export function report(all: Run[], since: number, until: number, kinds: Map<number, Kind>, assign: [RegExp, Kind][], prs: Pr[] | null, pool: number | null, fewerThan: number, logs: Map<string, string>, more: string[] = []) {
   const runs = all.map((r) => ({ ...r, spans: clip(r.spans, since, until), calls: r.calls.filter((c) => c.t >= since && c.t < until), batchLogs: r.batchLogs.filter((b) => b.t >= since && b.t < until) })).filter((r) => r.spans.length > 0 || r.calls.length > 0);
-  const rows = runs.map((r) => ({ run: r, kind: kindOf(r, kinds, assign), hours: hours(r.spans) }));
+  // `all`'s spans, not the clipped ones, say which task a stretch belongs to; the clip is by the window.
+  const rows = runs.map((r) => ({ run: r, shares: sharesOf(r, r.spans, kinds, assign), hours: hours(r.spans) }));
   const agents = rows.filter((x) => !x.run.main);
   const time: Record<string, number> = { Introspection: 0, Meta: 0, Feature: 0, none: 0 };
-  for (const x of rows) time[x.kind ?? "none"]! += x.hours;
+  for (const x of rows) for (const k of [...KINDS, "none"] as const) time[k]! += x.shares[k];
   const coordinator = rows.filter((x) => x.run.main).reduce((s, x) => s + x.hours, 0);
   const integration = agents.filter((x) => INTEGRATION.test(x.run.description)).reduce((s, x) => s + x.hours, 0);
 
@@ -307,14 +368,14 @@ export function report(all: Run[], since: number, until: number, kinds: Map<numb
     agentRuns: agents.length,
     agentHours: agents.reduce((s, x) => s + x.hours, 0),
     coordinator, integration, time,
-    unassigned: rows.filter((x) => x.kind === null).map((x) => ({ id: x.run.id, description: x.run.description, hours: x.hours })),
+    unassigned: rows.filter((x) => x.shares.none > 0).map((x) => ({ id: x.run.id, description: x.run.description, hours: x.shares.none })),
     prs: merged === null ? null : { merged: merged.length, count, lines, handoff: { prs: waits.length, median: at(0.5), p90: at(0.9), longest: waits[waits.length - 1] ?? 0 } },
     pool: { size, worktrees, busy: worktrees.filter((w) => w.name !== "(none)").reduce((s, w) => s + w.hours, 0), capacity: size * wall, fewerThan, quiet },
     classes: [...classes.entries()].map(([name, v]) => ({ name, ...v })).sort((a, b) => b.hours - a.hours),
     dev, signals: [...signals.entries()].map(([name, v]) => ({ name, ...v })),
     conflicts: [...conflicts.entries()].map(([path, n]) => ({ path, n })).sort((a, b) => b.n - a.n || (a.path < b.path ? -1 : 1)),
     batches,
-    rows: rows.map((x) => ({ id: x.run.id, main: x.run.main, description: x.run.description, issue: x.run.issues[0] ?? null, kind: x.kind, worktree: x.run.worktree, hours: x.hours, tools: x.run.tools, tokens: x.run.tokens })),
+    rows: rows.map((x) => ({ id: x.run.id, main: x.run.main, description: x.run.description, issue: x.run.issues[0] ?? null, tasks: x.run.tasks.filter((k, i) => i === 0 || (k.t >= since && k.t < until)).length, shares: x.shares, worktree: x.run.worktree, hours: x.hours, tools: x.run.tools, tokens: x.run.tokens })),
   };
 }
 
@@ -340,7 +401,7 @@ export function render(r: Report, withRuns: boolean): string {
   }
   out.push("", `Over or under its share, in points: ${KINDS.map((k) => `${k.toLowerCase()} ${total > 0 ? ((x) => (x >= 0 ? "+" : "") + x)(Math.round((100 * r.time[k]!) / total) - TARGET[k]) : 0}`).join(", ")}.`);
   if (r.unassigned.length > 0) {
-    out.push("", `**${r.unassigned.length} runs have no Kind** (${h(r.time.none!)} h, left out of the ratio). Give each one with \`--assign 'REGEX=KIND'\`:`, "");
+    out.push("", `**${r.unassigned.length} runs have time with no Kind** (${h(r.time.none!)} h, left out of the ratio). Give each one with \`--assign 'REGEX=KIND'\`:`, "");
     for (const u of r.unassigned) out.push(`- ${u.description || u.id} (${h(u.hours)} h)`);
   }
   out.push("", "## Pool utilisation", "");
@@ -370,9 +431,10 @@ export function render(r: Report, withRuns: boolean): string {
     out.push("");
   }
   if (withRuns) {
-    out.push("## Runs", "", "| Run | Issue | Kind | Worktree | Hours | Tool calls | Tokens out | Tokens read from cache (M) |", "|---|---|---|---|---|---|---|---|");
+    out.push("## Runs", "", "| Run | Tasks | Hours by Kind | Worktree | Hours | Tool calls | Tokens out | Tokens read from cache (M) |", "|---|---|---|---|---|---|---|---|");
+    const split = (s: Shares) => ([...KINDS, "none"] as const).filter((k) => s[k] >= 0.05).map((k) => `${k === "none" ? "?" : k} ${h(s[k])}`).join(", ");
     for (const x of [...r.rows].sort((a, b) => b.hours - a.hours)) {
-      out.push(`| ${x.main ? "(main session)" : x.description || x.id} | ${x.issue ? "#" + x.issue : ""} | ${x.kind ?? "?"} | ${x.worktree} | ${h(x.hours)} | ${x.tools} | ${x.tokens.output} | ${(x.tokens.cacheRead / 1e6).toFixed(1)} |`);
+      out.push(`| ${x.main ? "(main session)" : x.description || x.id} | ${x.main ? "" : x.tasks} | ${split(x.shares)} | ${x.worktree} | ${h(x.hours)} | ${x.tools} | ${x.tokens.output} | ${(x.tokens.cacheRead / 1e6).toFixed(1)} |`);
     }
     out.push("");
   }
