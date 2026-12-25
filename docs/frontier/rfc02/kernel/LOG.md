@@ -64,6 +64,7 @@ Nothing of the kernel is proved. What ran:
 - **Regular expressions:** 20,720 random pairs of pattern and subject, none differs; 7,280 more were refused by name.
 - **`BigInt`:** 27,019 lines of output in 11 programs, the same.
 - **The examples in the documentation of Base,** as programs, each input at top level and shown as the REPL would: @DOCS@ `tests/docs/docs.py KERNEL IMAGE JULIA OUT`.
+- **Type inference as data:** @INFER@ `tests/programs/inferred.jl`.
 - **The signature that a method is compiled for** (inference asks for it): 13,500 random calls over 40 functions, both forms, none differs. `tests/programs/compilable.jl`.
 - **Julia's own test files:** @SUITE@
 
@@ -104,6 +105,8 @@ Nothing of the kernel is proved. What ran:
 - *The checker's cache of rc1's results went by file name*, and hid that my own script for rc1's side used up two closure numbers in `Main`. It goes by content now.
 - *Two more stubs that lied,* found by Julia's own tests and then by looking at every C function that answers with a constant. `jl_normalize_to_compilable_sig` always said `nothing`, so inference threw a `TypeError` in `round.(Union{Int,Missing}, x)`.
   `jl_is_in_pure_context` always said no, so that a generator could `eval`, switch tasks and ask for reflection, which rc1 refuses. Both are ported now.
+- *Lowered code didn't know of its own `Vararg`:* C copies two marks from the method into the code, and I had left that out. So inference took `f(x...) = x` for a function of one argument. With another number of arguments it stopped, and with just one it gave a wrong type, without a word.
+  Neither the 204 programs nor two red teams met it. Julia's own test of `Base.Fix` did.
 - *A generated function whose generator throws* passed that error on. rc1 runs the plain body, if there is one, and so `ntuple(f, Val(1:2))` is a `TypeError`.
 - *`@nospecialize` was dropped* for methods that a program defines itself. A field of the method shows it, and inference uses it.
 - *Hexadecimal floats* (`0x1p-53`) weren't read. Julia's parser caught its own error and logged it, so the program ran on with a message on standard error.
