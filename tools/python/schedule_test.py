@@ -1332,6 +1332,14 @@ class PathsTest(unittest.TestCase):
             for p in schedule.area_paths(label):  # a crate's name that isn't one fails in crate_dirs
                 self.assertTrue(schedule.os.path.exists(schedule.os.path.join(root, p)), f"{label}: {p}")
 
+    def test_the_area_paths_are_tracked(self):
+        # An ignored path exists only once something builds it (#1529): a fresh checkout has none.
+        root = schedule.os.path.join(schedule.os.path.dirname(schedule.os.path.abspath(schedule.__file__)), "..", "..")
+        for label in set(schedule.AREA_CRATES) | set(schedule.AREA_DIRS):
+            for p in schedule.area_paths(label):
+                listed = schedule.subprocess.run(["git", "ls-files", "--", p], cwd=root, capture_output=True, text=True).stdout
+                self.assertTrue(listed.strip(), f"{label}: {p} is not tracked")
+
 
 class ClaimProtocolTest(unittest.TestCase):
     """`claim`, `heartbeat`, `sync` and the audit against the fake project, with a fake clock."""
