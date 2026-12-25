@@ -386,13 +386,36 @@ a sibling layer, so the rule is what to do before handing off.
   worktrees for 129 minutes. Put it on its issue with the `decision` label, go on with what it
   doesn't block, and fill free worktrees from the Ready queue before asking anything in the session.
 - **Write a spill when one of these costs you a cycle.** `scratch/` is git-ignored and not shared
-  between worktrees, so put it in your report under "Spills" (#1743); 101 agent runs wrote none.
+  between worktrees, so end your report with a "Spills" section
+  ([AGENT_START.md](AGENT_START.md#5-hand-it-off), step 4; #1743); 101 agent runs wrote none.
+- **GitHub says "rate limit exceeded" with quota left.** Every agent shares one account. Its
+  GraphQL budget ran out several times on 2026-12-25, and the secondary limit (too many writes close
+  together) refuses a call while `gh api rate_limit` still shows thousands remaining. Space writes
+  about three seconds apart; on a refusal, wait and retry, don't loop. REST has its own budget: a
+  PR's body, an issue's comments and a new comment all work through `gh api repos/crutcher/verne/…`
+  while GraphQL (`gh pr view`, `gh issue view`, `schedule.py`) is out.
+- **A `schedule.py` verb on one item takes minutes.** `review`, `kind`, `add`, `claim` and `release`
+  each read the whole project first (#1943). Give the call five minutes, not a tool's default two: cut
+  off, it has usually made its write and printed nothing. `schedule.py sync` with no flag is not a
+  dry run of everything: it renumbers Rank and Iteration, and only the claim and label mirrors wait
+  for `--apply`.
+- **Ask before force-pushing a branch others build on.** A shared base (`rfc/base`, the bottom of
+  someone's stack) was rebased and force-pushed with byte-identical content and a sound reason, and
+  it was still everyone's branch: each PR on it shows as changed, and a sibling mid-rebase loses its
+  base. Ask the coordinator first; your own layers' branches are yours to force-push.
+- **Look for an open PR that deletes the file before you change it.** A port in Handoff
+  (`binary_check.py` to `binary_check.ts`, #1907) deletes its Python file when it merges, and a
+  change made to that file meanwhile is lost in the merge or has to be made twice.
+  `gh pr list --search "FILENAME in:title,body"` before claiming; put the change after the port, as
+  a follow-up issue that names it (#1930 did).
 
 ## Shell
 
 - **Bash reads a script as it runs it:** a script in the checkout that outlives a branch switch reads
   the new file at its old offset. `presubmit_snapshot.sh` and `ship.sh` are each one function, called
-  at the end, so bash parses all of it first (spill 054).
+  at the end, so bash parses all of it first (spill 054). The same holds for an edit:
+  `tests/conformance/regenerate.sh` runs for four and a half minutes, reading itself and calling
+  `compare.ts` throughout, so don't edit either, or switch branches, until it ends.
 - **A daemon inherits a `flock`'s descriptor and keeps the lock:** Bazel's server, started inside a
   locked run, held `build/presubmit_snapshot.lock` after it ended. Close the lock's fd for such
   children (`cmd 9>&-`) (#794).
