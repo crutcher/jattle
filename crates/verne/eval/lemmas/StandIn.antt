@@ -1,0 +1,55 @@
+-- One body in place of another (RFC 02): at a call, anything that shows the same as the callee will do, however many silent steps it takes.
+--
+-- - `Shows_in t u`: every look at `t` is a look at `u`. It counts no silent steps, so it relates engines that take different ones.
+-- - `then-shows`, `next-shows`: what follows a tree may be put after any other that shows the same, and the other way round.
+-- - **`stand-in`:** a callee whose tree shows in another body's leaves its callers' program as it was, as far as anyone can see. `other-engine`: the
+--   same for any tree at all, such as what a compiled function does.
+from Prim.Native.Nat use ℕ
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from RattleTrees.Tree use Tree, ◌>>=◌
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.EvalIr use Suspended, State
+from Rattle.eval.specs.Meaning use Writes, watch, meaning, bare, refuel_caller
+from Rattle.eval.specs.Lemmas.Looks use split, through, inside, then_see
+from Rattle.eval.specs.Lemmas.Bodies use Ended, alone, close, rest, call-is
+from std.List use map
+
+abbrev pub Shows_in : {A : Type 0} → Tree Writes A → Tree Writes A → Type 0
+Shows_in t u = (k : ℕ) → (j : ℕ) × (watch j u ≡ watch k t)
+
+pub shows-refl : {A : Type 0} (t : Tree Writes A) → Shows_in t t
+shows-refl t k = (k, refl)
+
+pub shows-trans : {A : Type 0} (t u v : Tree Writes A) → Shows_in t u → Shows_in u v → Shows_in t v
+shows-trans t u v h h2 k = let a = h k in let b = h2 a.0 in (b.0, b.1 ∙ a.1)
+
+pub then-shows : {A B : Type 0} (t u : Tree Writes A) (next : A → Tree Writes B) → Shows_in t u → Shows_in (t >>= next) (u >>= next)
+then-shows t u next h k = elim (split next k t) [
+  | inl w ↦ let a = h k in (a.0, inside next a.0 u (watch k t).0 (a.1 ∙ ap (λ o. ((watch k t).0, o)) w.0) ∙ sym w.1)
+  | inr w ↦ let a = h w.0 in let b = through next a.0 w.1 u w.2 w.3 (a.1 ∙ w.4) in (b.0, b.1 ∙ sym w.5)
+]
+
+pub next-shows : {A B : Type 0} (t : Tree Writes A) (next next2 : A → Tree Writes B) → ((a : A) → Shows_in (next a) (next2 a)) → Shows_in (t >>= next) (t >>= next2)
+next-shows t next next2 h k = elim (split next k t) [
+  | inl w ↦ (k, inside next2 k t (watch k t).0 (ap (λ o. ((watch k t).0, o)) w.0) ∙ sym w.1)
+  | inr w ↦
+      let a = h w.3 w.1 in
+      let b = through next2 w.0 a.0 t w.2 w.3 w.4 in
+      (b.0, b.1 ∙ ap (then_see w.2) a.1 ∙ sym w.5)
+]
+
+mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
+  -- What waits below the running body.
+  abbrev below : List Suspended → Ended → Tree Writes Ended
+  below cs x = close ci bs (rest ci bs (map (refuel_caller (λ f. 0)) cs) x)
+
+  -- **Anything that shows what the callee shows may run in its place.**
+  pub other-engine : (s : State) (u : Tree Writes Ended) → Shows_in (meaning ci bs (alone s)) u → Shows_in (meaning ci bs s) (u >>= below (State.callers s))
+  other-engine s u h = subst (λ t. Shows_in t (u >>= below (State.callers s))) (sym (call-is ci bs s)) (then-shows (meaning ci bs (alone s)) u (below (State.callers s)) h)
+
+  pub stand-in : (s s2 : State) → State.callers s ≡ State.callers s2 → Shows_in (meaning ci bs (alone s)) (meaning ci bs (alone s2)) → Shows_in (meaning ci bs s) (meaning ci bs s2)
+  stand-in s s2 same h =
+    subst (Shows_in (meaning ci bs s)) (ap (λ cs. meaning ci bs (alone s2) >>= below cs) same ∙ sym (call-is ci bs s2)) (other-engine s (meaning ci bs (alone s2)) h)
