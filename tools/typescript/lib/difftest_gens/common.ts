@@ -132,6 +132,21 @@ export function genPrecision(c: Choices): bigint {
   return 1n + c.draw(299);
 }
 
+/**
+ * A Float64's bit pattern, by its fields: a sign, an exponent field at its edges (subnormals and zero,
+ * the smallest normals, around 1, where integers stop being exact, the largest, and the infinities and
+ * NaNs) or anywhere, and digits that are edgy or anywhere.
+ */
+export function genF64(c: Choices): bigint {
+  const sign = c.draw(1);
+  const field = c.draw(1) === 0n ? at([0n, 1n, 2n, 1022n, 1023n, 1024n, 1075n, 1076n, 2045n, 2046n, 2047n], c.draw(10)) : c.draw(2047);
+  const digits = c.draw(1) === 0n ? pyMod(edgyWord(c), 1n << 52n) : at([0n, 1n, (1n << 52n) - 1n, 1n << 51n], c.draw(3));
+  return (sign << 63n) | (field << 52n) | digits;
+}
+
+/** Python's `a % b`: the sign of `b` (a replayed stream can make `a` negative). */
+export const pyMod = (a: bigint, b: bigint) => ((a % b) + b) % b;
+
 /** The generators by the names operations use, of those ported (Python's `common.GENERATORS` has the rest). */
 export const GENERATORS: Record<string, Generator> = {
   int: genInt,
