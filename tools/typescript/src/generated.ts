@@ -77,6 +77,12 @@ export function generators(): Generator[] {
       needs: "julia",
     },
     {
+      gen: "tools/julia/build_ids.jl",
+      command: julia("tools/julia/build_ids.jl"),
+      outputs: [`${cratePath("types")}/src/build_ids.rt`],
+      needs: "julia",
+    },
+    {
       gen: "tools/julia/nfc_tables.jl",
       command: julia("tools/julia/nfc_tables.jl"),
       outputs: [`${cratePath("normalize")}/src/tables.rt`, `${cratePath("normalize")}/src/samples.rt`],

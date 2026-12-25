@@ -6,6 +6,7 @@ recorded rc1 runs printed, and its parts agree with values the Rattle port's tes
 
 import contextlib
 import io
+import re
 import pathlib
 import tempfile
 import unittest
@@ -31,6 +32,26 @@ class TypehashModelTest(unittest.TestCase):
         m = tm.Model({})
         self.assertEqual(m.objectid(tm.INT64), 121901828)
         self.assertEqual(tm.bswap64(0x0102030405060708), 0x0807060504030201)
+
+    def test_the_generated_table_has_the_recorded_build_ids(self):
+        # crates/verne/types/src/build_ids.rt (tools/julia/build_ids.jl), against a run recorded apart from it.
+        text = (ROOT / "crates" / "verne" / "types" / "src" / "build_ids.rt").read_text()
+
+        def table(name):
+            body = re.search(r"pub const " + name + r": \[\w+; \d+\] = \[([^\]]*)\]", text).group(1)
+            return [int(x) for x in body.split(",")]
+
+        names_, starts, lens, los = table("MODULE_NAMES"), table("MODULE_STARTS"), table("MODULE_LENS"), table("BUILD_ID_LO")
+        ids = {bytes(names_[a:a + n]).decode(): lo for a, n, lo in zip(starts, lens, los)}
+        recorded = {}
+        for line in (ROOT / "tests" / "typehash" / "rc1-1.txt").read_text().splitlines():
+            w = line.split()
+            if w[0] == "build_id" and w[1] != "A":
+                recorded[w[1]] = int(w[3], 16)
+        self.assertEqual(sorted(recorded), ["Base", "Base.Order", "Core", "Main"])
+        for name, lo in recorded.items():
+            self.assertEqual(ids.get(name), lo, name)
+        self.assertEqual(len(ids), len(set(ids.values())))
 
     def test_a_wrong_build_id_is_caught(self):
         lines = (ROOT / "tests" / "typehash" / "rc1-1.txt").read_text().splitlines()
