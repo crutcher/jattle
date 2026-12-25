@@ -6,10 +6,12 @@
 //! `Yes` keeps its promise (`lgse.search-ok`). Past the choices or the budget it gives up. Layer 2
 //! (#1384): the left side's choices, as Julia's `forall_exists_subtype` (S:3602) carries the environment
 //! across them. Within a try, each choice of the closed `a`'s unions is interned and matched on the
-//! constraints so far (`left_at`); then one guess, checked against the whole `a`.
+//! constraints so far (`left_at`); then one guess, checked against the whole `a`. Layer 3 (#1385): an
+//! open `a`, its run of ∀ binders closed by their upper bounds (`upper_at`, Julia's `subtype_left_var`
+//! S:1148), where that loses none of its values, and the closed result searched (`search_open`).
 
 use crate::gmatch::{copy_param, fresh, match_at, peel, values};
-use crate::gsets::{put_a, try_env, Put, Verdict};
+use crate::gsets::{close_at, diagonal, occurs, put_a, tcov, tfree, try_env, Put, Verdict};
 use crate::gstore::{copy_store, put_g, GNode};
 use crate::meet::copy_node;
 use crate::{Decl, Node, Param};
@@ -330,6 +332,140 @@ pub fn search(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -
 {
     let none: Vec<usize> = Vec::new();
     search_at(SEARCH_BUDGET, SEARCH_BUDGET, store, ds, g, a, b, &none)
+}
+
+/// Handle `h` with its run of binders closed by their upper bounds under `sigma` (innermost first), in at
+/// most `f` steps, nodes put by mode `m` (`sse.upper_at`): a binder takes its closed upper bound where it
+/// occurs only covariantly in what follows it, or where its bounds close to one type; else none.
+pub fn upper_at(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], h: u32) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sse.upper_at m.now f ds.now g.now sigma.now h store.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::All(_, l, u, b) => {
+            if !(tfree(k, g, *u) & tcov(k, g, *l)) {
+                return None;
+            }
+            match close_at(m, k, store, ds, g, sigma, *u) {
+                Some(cu) => {
+                    let o = occurs(k, g, *b, 0, false);
+                    let ok = if o.1 == 0 {
+                        true
+                    } else {
+                        match close_at(m, k, store, ds, g, sigma, *l) {
+                            Some(cl) => cl == cu,
+                            None => return None,
+                        }
+                    };
+                    if ok {
+                        let mut inner: Vec<u32> = Vec::new();
+                        inner.push(cu);
+                        inner.extend_from_slice(sigma);
+                        upper_at(m, k, store, ds, g, &inner, *b)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        }
+        _ => {
+            if !tfree(f, g, h) {
+                return None;
+            }
+            close_at(m, f, store, ds, g, sigma, h)
+        }
+    }
+}
+
+/// `a` closed by its upper bounds by `Find` (`sse.upper_found`), the store left as it is.
+fn upper_found(ds: &[Decl], g: &[GNode], a: u32, store: &mut Vec<Node>) -> Option<u32>
+    ensures { result ≡ sse.upper_found ds.now g.now a store.old }
+    ensures { store.new ≡ store.old }
+{
+    let none: Vec<u32> = Vec::new();
+    upper_at(&Put::Find, g.len(), store, ds, g, &none, a)
+}
+
+/// The search's verdict on the closed `c`, for the open `a` (`sse.confirm`): a `Yes` stands where `a`
+/// closes to `c` again by `Find` in the store the search left; anything else gives up.
+fn confirm(ds: &[Decl], g: &[GNode], a: u32, c: u32, v: Verdict, store: &mut Vec<Node>) -> Verdict
+    ensures { (result, store.new) ≡ sse.confirm ds.now g.now a c (v, store.old) }
+{
+    match v {
+        Verdict::Yes(env) => {
+            match upper_found(ds, g, a, store) {
+                Some(c2) => {
+                    if c2 == c {
+                        Verdict::Yes(env)
+                    } else {
+                        Verdict::GaveUp
+                    }
+                }
+                None => Verdict::GaveUp,
+            }
+        }
+        _ => Verdict::GaveUp,
+    }
+}
+
+/// Whether the node at `h` is a `UnionAll` (`sse.is_all`).
+fn is_all(g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sse.is_all g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether the run of binders at `h`, read at fuel `f`, has a diagonal binder (`sse.diag_run`).
+fn diag_run(f: usize, g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sse.diag_run f g.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, b) => diagonal(g, *b) | diag_run(f - 1, g, *b),
+        _ => false,
+    }
+}
+
+/// Whether open `a` is below `b` (`sse.search_open`): `a`'s run of ∀ binders closed by their upper
+/// bounds (`upper_at`, interned), then `search`. A `Yes` keeps its promise for the open `a`
+/// (`lgup.search_open-ok`): closing loses none of `a`'s values. It gives up where the closing stops (a
+/// binder that occurs invariantly with bounds that differ, or a part with no Stage A type) and where
+/// the search does, and never says `No`.
+pub fn search_open(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sse.search_open 256 store.old ds.now g.now a b }
+{
+    if is_all(g, a) & diag_run(g.len(), g, b) {
+        return Verdict::GaveUp;
+    }
+    let none: Vec<u32> = Vec::new();
+    match upper_at(&Put::Intern, g.len(), store, ds, g, &none, a) {
+        Some(c) => {
+            let v = search(store, ds, g, c, b);
+            confirm(ds, g, a, c, v, store)
+        }
+        None => Verdict::GaveUp,
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,471 @@
+-- ∀ variables on the left, closed by their upper bounds (#1231 layer 3, #1385).
+--
+-- `search_open` closes an open `a`'s run of binders by their upper bounds (`upper_at`) and searches the
+-- closed result. A value of `a` has a witness `t` for each binder, between its bounds; it is still a
+-- value when `t` is replaced by the closed upper bound `cu`, which holds every value of `t`:
+--   - `grows`: where the binder has no invariant occurrence in what follows it, membership grows with
+--     the binder's value (a value of the body under `t` is one under `cu`). An invariant position
+--     doesn't see the binder at all, so `moves` carries it unchanged.
+--   - `moves`: where the binder doesn't occur (invariantly or at all), or where its two values have the
+--     same values (a binder whose bounds close to one type), membership is the same under both.
+-- Both go by the fuel, as `memG` and `occurs` do, so the counts are read at the fuel membership is.
+-- `upper-means`: in a store the closing by `Find` leaves as it is, a value of `a` is a value of the closed
+-- type. `search_open-ok`: a `Yes` for the closed type, confirmed by `Find` in the store the search left,
+-- holds for `a` (`verdict_open`).
+from Prim.Native.Nat use ℕ, suc, zero
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, bind, Keeps, step-cases, keeps-bind
+from Rattle.types.types use Node, Decl, Param, Ty, Declared, gstore-GNode, gstore-GArg,
+    Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, Find, Intern, gsets-Verdict, Yes, No, GaveUp
+from Rattle.types.specs.Sets use Value, Values, vnil, vcons, tuple, valid, valid_all, WellFormed
+from Rattle.types.specs.Atoms use Declared as DeclaredIn
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+from Rattle.types.specs.GSets use memA, memG, memG_node, in_all, anyG, eachG, allG, each_thenG, sameG, param_eqG, params_eqG,
+    sat, occurs, occ_node, occ_list, occ_args, occ_arg, occ_add, close_at, fail_a, step_opt, memOpen, UniqueInstances, tfree, tcov
+from Rattle.types.specs.GStore use as_step
+from Rattle.types.specs.GMatch use in_bv
+from Rattle.types.specs.Lemmas.GSets use Iff, Same, same-refl-n, same-trans-n, keeps-close, keeps-fail, bind-done, close-means, close-back
+from Rattle.types.specs.Lemmas.GMatch use Keeps_promise
+from Rattle.types.specs.Lemmas.GSearch use search-ok
+use Rattle.types.specs.GSearch as sse
+
+-- ---- Binder values that differ at one position
+
+-- `σ` and `σ'` agree but at `j`.
+abbrev pub AgreeBut : List ℕ → List ℕ → ℕ → Type 0
+AgreeBut σ σ' j = (k : ℕ) → eqb k j ≡ false → get_elem? σ k ≡ get_elem? σ' k
+
+-- At `j`, the two values have the same values; or each value of `σ`'s is one of `σ'`'s.
+abbrev pub SameAt : List Node → List Decl → List ℕ → List ℕ → ℕ → Type 0
+SameAt st ds σ σ' j = (w : Value) → valid ds w ≡ true → Iff (in_bv st ds σ j w) (in_bv st ds σ' j w)
+
+abbrev pub SubAt : List Node → List Decl → List ℕ → List ℕ → ℕ → Type 0
+SubAt st ds σ σ' j = (w : Value) → valid ds w ≡ true → in_bv st ds σ j w → in_bv st ds σ' j w
+
+pub agree-sym : (σ σ' : List ℕ) (j : ℕ) → AgreeBut σ σ' j → AgreeBut σ' σ j
+agree-sym σ σ' j ag k e = sym (ag k e)
+
+pub agree-shift : (t : ℕ) (σ σ' : List ℕ) (j : ℕ) → AgreeBut σ σ' j → AgreeBut (t ∷ σ) (t ∷ σ') (suc j)
+agree-shift t σ σ' j ag zero e = refl
+agree-shift t σ σ' j ag (suc k) e = let a : get_elem? σ k ≡ get_elem? σ' k = ag k (grind (e)) in grind (a)
+
+-- Two values for the innermost binder, the rest the same.
+pub agree-head : (t u : ℕ) (σ : List ℕ) → AgreeBut (t ∷ σ) (u ∷ σ) 0
+agree-head t u σ zero e = absurd (grind (e))
+agree-head t u σ (suc k) e = refl
+
+pub same-sym : (st : List Node) (ds : List Decl) (σ σ' : List ℕ) (j : ℕ) → SameAt st ds σ σ' j → SameAt st ds σ' σ j
+same-sym st ds σ σ' j s w vw = ((s w vw).1, (s w vw).0)
+
+pub same-shift : (st : List Node) (ds : List Decl) (t : ℕ) (σ σ' : List ℕ) (j : ℕ) → SameAt st ds σ σ' j
+    → SameAt st ds (t ∷ σ) (t ∷ σ') (suc j)
+same-shift st ds t σ σ' j s = s
+
+pub sub-shift : (st : List Node) (ds : List Decl) (t : ℕ) (σ σ' : List ℕ) (j : ℕ) → SubAt st ds σ σ' j
+    → SubAt st ds (t ∷ σ) (t ∷ σ') (suc j)
+sub-shift st ds t σ σ' j s = s
+
+-- ---- Counts that split
+
+-- A hypothesis on an invariant count that holds of each part of a saturating sum.
+abbrev pub Splits : (ℕ → Type 0) → Type 0
+Splits H = (a b : ℕ) → H (sat a b) → H a × H b
+
+pub zero-splits : Splits (λ c. c ≡ 0)
+zero-splits a b e = (grind (e), grind (e))
+
+pub or-splits : (S : Type 0) → Splits (λ c. (c ≡ 0) ⊎ S)
+or-splits S a b h = elim h [ | inl e ↦ (inl (grind (e)), inl (grind (e))) | inr s ↦ (inr s, inr s) ]
+
+-- ---- Lists, given a move for each part
+
+pub any-gen : (ds : List Decl) (M M' : List ℕ → Value → ℕ → Type 0) (σ σ' : List ℕ) (H : ℕ → Type 0) → Splits H
+    → (o : ℕ → ℕ → Bool → ℕ × ℕ) (j : ℕ) (inv : Bool) (v : Value) → valid ds v ≡ true
+    → ((x : ℕ) → H (o x j inv).1 → M σ v x → M' σ' v x)
+    → (xs : List ℕ) → H (occ_list o j inv xs).1 → anyG M σ v xs → anyG M' σ' v xs
+any-gen ds M M' σ σ' H sp o j inv v vv mv [] h m = m
+any-gen ds M M' σ σ' H sp o j inv v vv mv (x ∷ xs) h m =
+  let hs = sp (o x j inv).1 (occ_list o j inv xs).1 h in
+  elim m [
+    | inl a ↦ inl (mv x hs.0 a)
+    | inr b ↦ inr (any-gen ds M M' σ σ' H sp o j inv v vv mv xs hs.1 b)
+  ]
+
+pub each-gen : (ds : List Decl) (M M' : List ℕ → Value → ℕ → Type 0) (σ σ' : List ℕ) (H : ℕ → Type 0) → Splits H
+    → (o : ℕ → ℕ → Bool → ℕ × ℕ) (j : ℕ) (inv : Bool)
+    → ((x : ℕ) (w : Value) → valid ds w ≡ true → H (o x j inv).1 → M σ w x → M' σ' w x)
+    → (ws : Values) → valid_all ds ws ≡ true → (xs : List ℕ) → H (occ_list o j inv xs).1 → eachG M σ ws xs → eachG M' σ' ws xs
+each-gen ds M M' σ σ' H sp o j inv mv vnil vv [] h m = m
+each-gen ds M M' σ σ' H sp o j inv mv vnil vv (x ∷ xs) h m = absurd m
+each-gen ds M M' σ σ' H sp o j inv mv (vcons w ws) vv [] h m = absurd m
+each-gen ds M M' σ σ' H sp o j inv mv (vcons w ws) vv (x ∷ xs) h m =
+  let hs = sp (o x j inv).1 (occ_list o j inv xs).1 h in
+  ( mv x w (and-l (valid ds w) (valid_all ds ws) vv) hs.0 m.0
+  , each-gen ds M M' σ σ' H sp o j inv mv ws (and-r (valid ds w) (valid_all ds ws) vv) xs hs.1 m.1 )
+
+pub all-gen : (ds : List Decl) (M M' : List ℕ → Value → ℕ → Type 0) (σ σ' : List ℕ) (r : ℕ)
+    → ((w : Value) → valid ds w ≡ true → M σ w r → M' σ' w r)
+    → (ws : Values) → valid_all ds ws ≡ true → allG M σ ws r → allG M' σ' ws r
+all-gen ds M M' σ σ' r mv vnil vv m = m
+all-gen ds M M' σ σ' r mv (vcons w ws) vv m =
+  ( mv w (and-l (valid ds w) (valid_all ds ws) vv) m.0
+  , all-gen ds M M' σ σ' r mv ws (and-r (valid ds w) (valid_all ds ws) vv) m.1 )
+
+pub then-gen : (ds : List Decl) (M M' : List ℕ → Value → ℕ → Type 0) (σ σ' : List ℕ) (H : ℕ → Type 0) → Splits H
+    → (o : ℕ → ℕ → Bool → ℕ × ℕ) (j : ℕ) (inv : Bool)
+    → ((x : ℕ) (w : Value) → valid ds w ≡ true → H (o x j inv).1 → M σ w x → M' σ' w x)
+    → (r : ℕ) → H (o r j inv).1
+    → (ws : Values) → valid_all ds ws ≡ true → (xs : List ℕ) → H (occ_list o j inv xs).1 → each_thenG M σ ws xs r → each_thenG M' σ' ws xs r
+then-gen ds M M' σ σ' H sp o j inv mv r hr ws vv [] h m = all-gen ds M M' σ σ' r (λ w vw. mv r w vw hr) ws vv m
+then-gen ds M M' σ σ' H sp o j inv mv r hr vnil vv (x ∷ xs) h m = absurd m
+then-gen ds M M' σ σ' H sp o j inv mv r hr (vcons w ws) vv (x ∷ xs) h m =
+  let hs = sp (o x j inv).1 (occ_list o j inv xs).1 h in
+  ( mv x w (and-l (valid ds w) (valid_all ds ws) vv) hs.0 m.0
+  , then-gen ds M M' σ σ' H sp o j inv mv r hr ws (and-r (valid ds w) (valid_all ds ws) vv) xs hs.1 m.1 )
+
+-- ---- `moves`: the same membership where the binder is absent, or its two values are the same
+
+-- No invariant occurrence counted at an invariant position: the binder is absent. Or the two values
+-- have the same values.
+abbrev pub Absent : List Node → List Decl → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Absent st ds σ σ' j c = (c ≡ 0) ⊎ SameAt st ds σ σ' j
+
+pub absent-sym : (st : List Node) (ds : List Decl) (σ σ' : List ℕ) (j c : ℕ) → Absent st ds σ σ' j c → Absent st ds σ' σ j c
+absent-sym st ds σ σ' j c h = elim h [ | inl e ↦ inl e | inr s ↦ inr (same-sym st ds σ σ' j s) ]
+
+abbrev pub Moves : ℕ → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → Type 0
+Moves f st ds g ρ = (σ σ' : List ℕ) (j h : ℕ) (v : Value) → valid ds v ≡ true → AgreeBut σ σ' j
+  → Absent st ds σ σ' j (occurs f g h j true).1 → memG f st ds g ρ σ v h → memG f st ds g ρ σ' v h
+
+-- An invariant part's values, the same under both.
+pub same-moves : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → Moves f st ds g ρ
+    → (σ σ' : List ℕ) (j k : ℕ) → AgreeBut σ σ' j → Absent st ds σ σ' j (occurs f g k j true).1
+    → (w : Value) → valid ds w ≡ true → Iff (memG f st ds g ρ σ w k) (memG f st ds g ρ σ' w k)
+same-moves f st ds g ρ ih σ σ' j k ag h w vw =
+  ( ih σ σ' j k w vw ag h
+  , ih σ' σ j k w vw (agree-sym σ σ' j ag) (absent-sym st ds σ σ' j (occurs f g k j true).1 h) )
+
+pub params-moves : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → Moves f st ds g ρ
+    → (σ σ' : List ℕ) (j : ℕ) → AgreeBut σ σ' j → (ps : List Param) (xs : List gstore-GArg)
+    → Absent st ds σ σ' j (occ_args (λ k i v. occurs f g k i v) j xs).1
+    → params_eqG (λ s w k. memG f st ds g ρ s w k) st ds σ ps xs → params_eqG (λ s w k. memG f st ds g ρ s w k) st ds σ' ps xs
+params-moves f st ds g ρ ih σ σ' j ag [] [] h pe = pe
+params-moves f st ds g ρ ih σ σ' j ag [] (x ∷ xs) h pe = absurd pe
+params-moves f st ds g ρ ih σ σ' j ag (p ∷ ps) [] h pe = absurd pe
+params-moves f st ds g ρ ih σ σ' j ag (Ty a ∷ ps) (GTy k ∷ xs) h pe =
+  let hs = or-splits (SameAt st ds σ σ' j) (occurs f g k j true).1 (occ_args (λ k2 i v. occurs f g k2 i v) j xs).1 h in
+  ( λ w vw. let i = same-moves f st ds g ρ ih σ σ' j k ag hs.0 w vw in (λ ma. i.0 ((pe.0 w vw).0 ma), λ mk. (pe.0 w vw).1 (i.1 mk))
+  , params-moves f st ds g ρ ih σ σ' j ag ps xs hs.1 pe.1 )
+params-moves f st ds g ρ ih σ σ' j ag (Declared d ∷ ps) (GTy k ∷ xs) h pe =
+  let hs = or-splits (SameAt st ds σ σ' j) (occurs f g k j true).1 (occ_args (λ k2 i v. occurs f g k2 i v) j xs).1 h in
+  ( λ w vw. let i = same-moves f st ds g ρ ih σ σ' j k ag hs.0 w vw in (λ ma. i.0 ((pe.0 w vw).0 ma), λ mk. (pe.0 w vw).1 (i.1 mk))
+  , params-moves f st ds g ρ ih σ σ' j ag ps xs hs.1 pe.1 )
+params-moves f st ds g ρ ih σ σ' j ag (p ∷ ps) (x ∷ xs) h pe =
+  let hs = or-splits (SameAt st ds σ σ' j) (occ_arg (λ k2 i v. occurs f g k2 i v) j x).1 (occ_args (λ k2 i v. occurs f g k2 i v) j xs).1 h in
+  (pe.0, params-moves f st ds g ρ ih σ σ' j ag ps xs hs.1 pe.1)
+
+-- One node, given `moves` one step down.
+pub node-moves : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → Moves f st ds g ρ
+    → (σ σ' : List ℕ) (j : ℕ) (v : Value) → valid ds v ≡ true → AgreeBut σ σ' j → (nd : gstore-GNode)
+    → Absent st ds σ σ' j (occ_node (λ k i w. occurs f g k i w) j true nd).1
+    → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v nd → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ' v nd
+node-moves f st ds g ρ ih σ σ' j v vv ag (Closed a) h m = m
+node-moves f st ds g ρ ih σ σ' j v vv ag (Free i) h m = m
+node-moves f st ds g ρ ih σ σ' j v vv ag (BVar k) h m = elim (dec (eqb k j)) [
+  | inl y ↦
+    let kj : k ≡ j = grind (y) in
+    elim h [
+      | inl e ↦ absurd (grind (e, y))
+      | inr s ↦ subst (λ i. in_bv st ds σ' i v) (sym kj) ((s v vv).0 (subst (λ i. in_bv st ds σ i v) kj m))
+    ]
+  | inr n ↦ subst (λ o. elim o [ | some t ↦ memA st ds v t ≡ true | none ↦ ⊥ ]) (ag k n) m
+]
+node-moves f st ds g ρ ih σ σ' j v vv ag (App w xs) h m =
+  (m.0, m.1, m.2, m.3, params-moves f st ds g ρ ih σ σ' j ag (Decl.params m.1) xs h m.4, m.5)
+node-moves f st ds g ρ ih σ σ' j v vv ag (All x l u b) h m =
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ k i w. occurs f g k i w in
+  let S = SameAt st ds σ σ' j in
+  let h1 = or-splits S (occ_add (o l j true) (o u j true)).1 (o b (suc j) true).1 h in
+  let h2 = or-splits S (o l j true).1 (o u j true).1 h1.0 in
+  ( m.0, m.1
+  , λ w vw ml. m.2 w vw (ih σ' σ j l w vw (agree-sym σ σ' j ag) (absent-sym st ds σ σ' j (o l j true).1 h2.0) ml)
+  , λ w vw mt. ih σ σ' j u w vw ag h2.1 (m.3 w vw mt)
+  , m.4
+  , ih (m.0 ∷ σ) (m.0 ∷ σ') (suc j) b v vv (agree-shift m.0 σ σ' j ag)
+      (elim h1.1 [ | inl e ↦ inl e | inr s ↦ inr (same-shift st ds m.0 σ σ' j s) ]) m.5 )
+node-moves f st ds g ρ ih σ σ' j v vv ag (GUnion xs) h m =
+  any-gen ds (λ s w k. memG f st ds g ρ s w k) (λ s w k. memG f st ds g ρ s w k) σ σ' (λ c. Absent st ds σ σ' j c)
+    (or-splits (SameAt st ds σ σ' j)) (λ k i w. occurs f g k i w) j true v vv (λ x hx mx. ih σ σ' j x v vv ag hx mx) xs h m
+node-moves f st ds g ρ ih σ σ' j (tuple ws) vv ag (GTuple xs) h m =
+  each-gen ds (λ s w k. memG f st ds g ρ s w k) (λ s w k. memG f st ds g ρ s w k) σ σ' (λ c. Absent st ds σ σ' j c)
+    (or-splits (SameAt st ds σ σ' j)) (λ k i w. occurs f g k i w) j true (λ x w vw hx mx. ih σ σ' j x w vw ag hx mx) ws vv xs h m
+node-moves f st ds g ρ ih σ σ' j (tuple ws) vv ag (GVararg xs t) h m =
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ k i w. occurs f g k i w in
+  let S = SameAt st ds σ σ' j in
+  let h1 = or-splits S (occ_list o j true xs).1 (occ_add (o t j true) (o t j true)).1 h in
+  let h2 = or-splits S (o t j true).1 (o t j true).1 h1.1 in
+  then-gen ds (λ s w k. memG f st ds g ρ s w k) (λ s w k. memG f st ds g ρ s w k) σ σ' (λ c. Absent st ds σ σ' j c)
+    (or-splits S) o j true (λ x w vw hx mx. ih σ σ' j x w vw ag hx mx) t h2.0 ws vv xs h1.0 m
+node-moves f st ds g ρ ih σ σ' j v vv ag (GTypeOf a) h m =
+  (m.0, m.1, λ w vw. let i = same-moves f st ds g ρ ih σ σ' j a ag h w vw in (λ ma. i.0 ((m.2 w vw).0 ma), λ mk. (m.2 w vw).1 (i.1 mk)), m.3)
+node-moves f st ds g ρ ih σ σ' j v vv ag nd h m = absurd m
+
+-- `moves`, by the fuel.
+pub moves : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → Moves f st ds g ρ
+moves zero st ds g ρ σ σ' j h v vv ag hy m = absurd m
+moves (suc f) st ds g ρ σ σ' j h v vv ag hy m = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+    let o : ℕ → ℕ → Bool → ℕ × ℕ = λ k i w. occurs f g k i w in
+    let unf : (s : List ℕ) → memG (suc f) st ds g ρ s v h ≡ memG_node M st ds g ρ s v y.0 =
+      λ s. ap (λ q. elim q [ | some n ↦ memG_node M st ds g ρ s v n | none ↦ ⊥ ]) y.1 in
+    let cu : (occurs (suc f) g h j true).1 ≡ (occ_node o j true y.0).1 =
+      let F : Option gstore-GNode → ℕ × ℕ = λ q. elim q [ | some n ↦ occ_node o j true n | none ↦ (0, 0) ] in
+      ap (λ q. (F q).1) y.1 in
+    let r = node-moves f st ds g ρ (moves f st ds g ρ) σ σ' j v vv ag y.0
+      (subst (λ c. Absent st ds σ σ' j c) cu hy) (subst (λ T. T) (unf σ) m) in
+    subst (λ T. T) (sym (unf σ')) r
+  | inr n0 ↦ absurd (subst (λ q. elim q [ | some n ↦ memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v n | none ↦ ⊥ ]) n0 m)
+]
+
+-- ---- `grows`: membership grows with a binder that has no invariant occurrence
+
+abbrev pub Grows : ℕ → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → Type 0
+Grows f st ds g ρ = (σ σ' : List ℕ) (j h : ℕ) (v : Value) → valid ds v ≡ true → AgreeBut σ σ' j → SubAt st ds σ σ' j
+  → (occurs f g h j false).1 ≡ 0 → memG f st ds g ρ σ v h → memG f st ds g ρ σ' v h
+
+-- One node, given `grows` one step down and `moves` there.
+pub node-grows : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → Grows f st ds g ρ
+    → (σ σ' : List ℕ) (j : ℕ) (v : Value) → valid ds v ≡ true → AgreeBut σ σ' j → SubAt st ds σ σ' j → (nd : gstore-GNode)
+    → (occ_node (λ k i w. occurs f g k i w) j false nd).1 ≡ 0
+    → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v nd → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ' v nd
+node-grows f st ds g ρ ih σ σ' j v vv ag sb (Closed a) h m = m
+node-grows f st ds g ρ ih σ σ' j v vv ag sb (Free i) h m = m
+node-grows f st ds g ρ ih σ σ' j v vv ag sb (BVar k) h m = elim (dec (eqb k j)) [
+  | inl y ↦
+    let kj : k ≡ j = grind (y) in
+    subst (λ i. in_bv st ds σ' i v) (sym kj) (sb v vv (subst (λ i. in_bv st ds σ i v) kj m))
+  | inr n ↦ subst (λ o. elim o [ | some t ↦ memA st ds v t ≡ true | none ↦ ⊥ ]) (ag k n) m
+]
+node-grows f st ds g ρ ih σ σ' j v vv ag sb (App w xs) h m =
+  (m.0, m.1, m.2, m.3, params-moves f st ds g ρ (moves f st ds g ρ) σ σ' j ag (Decl.params m.1) xs (inl h) m.4, m.5)
+node-grows f st ds g ρ ih σ σ' j v vv ag sb (All x l u b) h m =
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ k i w. occurs f g k i w in
+  let h1 = zero-splits (occ_add (o l j true) (o u j true)).1 (o b (suc j) false).1 h in
+  let h2 = zero-splits (o l j true).1 (o u j true).1 h1.0 in
+  let mv = moves f st ds g ρ in
+  ( m.0, m.1
+  , λ w vw ml. m.2 w vw (mv σ' σ j l w vw (agree-sym σ σ' j ag) (inl h2.0) ml)
+  , λ w vw mt. mv σ σ' j u w vw ag (inl h2.1) (m.3 w vw mt)
+  , m.4
+  , ih (m.0 ∷ σ) (m.0 ∷ σ') (suc j) b v vv (agree-shift m.0 σ σ' j ag) (sub-shift st ds m.0 σ σ' j sb) h1.1 m.5 )
+node-grows f st ds g ρ ih σ σ' j v vv ag sb (GUnion xs) h m =
+  any-gen ds (λ s w k. memG f st ds g ρ s w k) (λ s w k. memG f st ds g ρ s w k) σ σ' (λ c. c ≡ 0)
+    zero-splits (λ k i w. occurs f g k i w) j false v vv (λ x hx mx. ih σ σ' j x v vv ag sb hx mx) xs h m
+node-grows f st ds g ρ ih σ σ' j (tuple ws) vv ag sb (GTuple xs) h m =
+  each-gen ds (λ s w k. memG f st ds g ρ s w k) (λ s w k. memG f st ds g ρ s w k) σ σ' (λ c. c ≡ 0)
+    zero-splits (λ k i w. occurs f g k i w) j false (λ x w vw hx mx. ih σ σ' j x w vw ag sb hx mx) ws vv xs h m
+node-grows f st ds g ρ ih σ σ' j (tuple ws) vv ag sb (GVararg xs t) h m =
+  let o : ℕ → ℕ → Bool → ℕ × ℕ = λ k i w. occurs f g k i w in
+  let h1 = zero-splits (occ_list o j false xs).1 (occ_add (o t j false) (o t j false)).1 h in
+  let h2 = zero-splits (o t j false).1 (o t j false).1 h1.1 in
+  then-gen ds (λ s w k. memG f st ds g ρ s w k) (λ s w k. memG f st ds g ρ s w k) σ σ' (λ c. c ≡ 0)
+    zero-splits o j false (λ x w vw hx mx. ih σ σ' j x w vw ag sb hx mx) t h2.0 ws vv xs h1.0 m
+node-grows f st ds g ρ ih σ σ' j v vv ag sb (GTypeOf a) h m =
+  (m.0, m.1, λ w vw. let i = same-moves f st ds g ρ (moves f st ds g ρ) σ σ' j a ag (inl h) w vw in
+    (λ ma. i.0 ((m.2 w vw).0 ma), λ mk. (m.2 w vw).1 (i.1 mk)), m.3)
+node-grows f st ds g ρ ih σ σ' j v vv ag sb nd h m = absurd m
+
+-- `grows`, by the fuel.
+pub grows : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → Grows f st ds g ρ
+grows zero st ds g ρ σ σ' j h v vv ag sb hy m = absurd m
+grows (suc f) st ds g ρ σ σ' j h v vv ag sb hy m = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+    let o : ℕ → ℕ → Bool → ℕ × ℕ = λ k i w. occurs f g k i w in
+    let unf : (s : List ℕ) → memG (suc f) st ds g ρ s v h ≡ memG_node M st ds g ρ s v y.0 =
+      λ s. ap (λ q. elim q [ | some n ↦ memG_node M st ds g ρ s v n | none ↦ ⊥ ]) y.1 in
+    let cu : (occurs (suc f) g h j false).1 ≡ (occ_node o j false y.0).1 =
+      let F : Option gstore-GNode → ℕ × ℕ = λ q. elim q [ | some n ↦ occ_node o j false n | none ↦ (0, 0) ] in
+      ap (λ q. (F q).1) y.1 in
+    let r = node-grows f st ds g ρ (grows f st ds g ρ) σ σ' j v vv ag sb y.0 (sym cu ∙ hy) (subst (λ T. T) (unf σ) m) in
+    subst (λ T. T) (sym (unf σ')) r
+  | inr n0 ↦ absurd (subst (λ q. elim q [ | some n ↦ memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v n | none ↦ ⊥ ]) n0 m)
+]
+
+-- ---- The closing by upper bounds, by `Find`, keeps the store
+
+pub keeps-cond : {A : Type 0} (c : Bool) (m k : St (List Node) ⊤ A) → Keeps Same m → Keeps Same k → Keeps Same (cond c m k)
+keeps-cond true m k km kk = km
+keeps-cond false m k km kk = kk
+
+pub keeps-unode : (ds : List Decl) (g : List gstore-GNode) (f : ℕ) (σ : List ℕ) (h : ℕ)
+    → ((σ2 : List ℕ) (h2 : ℕ) → Keeps Same (sse.upper_at Find f ds g σ2 h2)) → (n : gstore-GNode)
+    → Keeps Same (sse.upper_node (λ σ2 h2. sse.upper_at Find f ds g σ2 h2) Find f ds g σ h n)
+keeps-unode ds g f σ h ih (All x l u b) =
+  let R : List ℕ → ℕ → St (List Node) ⊤ ℕ = λ σ2 h2. sse.upper_at Find f ds g σ2 h2 in
+  keeps-cond (tfree f g u && tcov f g l) (bind (close_at Find f ds g σ u) (λ cu. cond (eqb (occurs f g b 0 false).1 0) (R (cu ∷ σ) b)
+    (bind (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a)))) fail_a (
+  keeps-bind Same same-refl-n same-trans-n (close_at Find f ds g σ u)
+    (λ cu. cond (eqb (occurs f g b 0 false).1 0) (R (cu ∷ σ) b) (bind (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a)))
+    (keeps-close ds g σ f u)
+    (λ cu. keeps-cond (eqb (occurs f g b 0 false).1 0) (R (cu ∷ σ) b) (bind (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a))
+      (ih (cu ∷ σ) b)
+      (keeps-bind Same same-refl-n same-trans-n (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a) (keeps-close ds g σ f l)
+        (λ cl. keeps-cond (eqb cl cu) (R (cu ∷ σ) b) fail_a (ih (cu ∷ σ) b) keeps-fail)))) keeps-fail
+keeps-unode ds g f σ h ih n = keeps-cond (tfree (suc f) g h) (close_at Find (suc f) ds g σ h) fail_a (keeps-close ds g σ (suc f) h) keeps-fail
+
+-- A step guarded by `cond` that fails otherwise, done: the guard held and the step was done.
+pub cond-fail-done : (c : Bool) (X : St (List Node) ⊤ ℕ) (st : List Node) (d : ℕ) (st2 : List Node)
+    → cond c X fail_a st ≡ (done d, st2) → (c ≡ true) × (X st ≡ (done d, st2))
+cond-fail-done true X st d st2 e = (refl, e)
+cond-fail-done false X st d st2 e = absurd (grind (e))
+
+pub keeps-upper : (ds : List Decl) (g : List gstore-GNode) (f : ℕ) (σ : List ℕ) (h : ℕ) → Keeps Same (sse.upper_at Find f ds g σ h)
+keeps-upper ds g zero σ h s = refl
+keeps-upper ds g (suc f) σ h s = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let e : sse.upper_at Find (suc f) ds g σ h s ≡ sse.upper_node (λ σ2 h2. sse.upper_at Find f ds g σ2 h2) Find f ds g σ h y.0 s =
+      ap (λ q. elim q [ | some n ↦ sse.upper_node (λ σ2 h2. sse.upper_at Find f ds g σ2 h2) Find f ds g σ h n s | none ↦ (stop tt, s) ]) y.1 in
+    subst (λ p. p.1 ≡ s) (sym e) (keeps-unode ds g f σ h (keeps-upper ds g f) y.0 s)
+  | inr n0 ↦ grind (n0)
+]
+
+-- The closing by `Find`, as code returns it: what `upper_found` gives, the store as it was.
+pub as_step-upper : (ds : List Decl) (g : List gstore-GNode) (a : ℕ) (st : List Node) (o : Option ℕ) (s2 : List Node)
+    → (as_step o, s2) ≡ sse.upper_at Find (length g) ds g [] a st → (o ≡ sse.upper_found ds g a st) × (s2 ≡ st)
+as_step-upper ds g a st (some c) s2 e =
+  let kept : (sse.upper_at Find (length g) ds g [] a st).1 ≡ st = keeps-upper ds g (length g) [] a st in
+  (grind (e), grind (e, kept))
+as_step-upper ds g a st none s2 e =
+  let kept : (sse.upper_at Find (length g) ds g [] a st).1 ≡ st = keeps-upper ds g (length g) [] a st in
+  (grind (e), grind (e, kept))
+
+-- ---- The closing's meaning: a value of `a` is a value of the closed type
+
+abbrev pub UpperMeans : ℕ → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → Type 0
+UpperMeans f st ds g ρ = (σ : List ℕ) (h c : ℕ) → sse.upper_at Find f ds g σ h st ≡ (done c, st) → (v : Value) → valid ds v ≡ true
+  → memG f st ds g ρ σ v h → memA st ds v c ≡ true
+
+-- One node, given the meaning one step down.
+pub upper-node-means : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds → (f : ℕ) → UpperMeans f st ds g ρ
+    → (σ : List ℕ) (h c : ℕ) (n : gstore-GNode) → get_elem? g h ≡ some n
+    → sse.upper_node (λ σ2 h2. sse.upper_at Find f ds g σ2 h2) Find f ds g σ h n st ≡ (done c, st)
+    → (v : Value) → valid ds v ≡ true → memG (suc f) st ds g ρ σ v h → memA st ds v c ≡ true
+upper-node-means st ds g ρ wf ok dc ui f ih σ h c (All x l u b) at e0 v vv m0 =
+  let R : List ℕ → ℕ → St (List Node) ⊤ ℕ = λ σ2 h2. sse.upper_at Find f ds g σ2 h2 in
+  let cd = cond-fail-done (tfree f g u && tcov f g l) (bind (close_at Find f ds g σ u) (λ cu. cond (eqb (occurs f g b 0 false).1 0) (R (cu ∷ σ) b)
+    (bind (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a)))) st c st e0 in
+  let tu : tfree f g u ≡ true = and-l (tfree f g u) (tcov f g l) cd.0 in
+  let tl : tcov f g l ≡ true = and-r (tfree f g u) (tcov f g l) cd.0 in
+  let e = cd.1 in
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+  let unf : memG (suc f) st ds g ρ σ v h ≡ memG_node M st ds g ρ σ v (All x l u b) =
+    ap (λ q. elim q [ | some n ↦ memG_node M st ds g ρ σ v n | none ↦ ⊥ ]) at in
+  let m : in_all M st ds g σ v l u b = subst (λ T. T) unf m0 in
+  let K : ℕ → St (List Node) ⊤ ℕ = λ cu. cond (eqb (occurs f g b 0 false).1 0) (R (cu ∷ σ) b)
+    (bind (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a)) in
+  let bd = bind-done (close_at Find f ds g σ u) K st st c (keeps-close ds g σ f u) e in
+  let cu = bd.0 in
+  let mu = close-means st ds g ρ σ wf ok dc ui f u cu tu bd.1 in
+  let up : (w : Value) → valid ds w ≡ true → memA st ds w m.0 ≡ true → memA st ds w cu ≡ true =
+    λ w vw mt. (mu w vw).0 (m.3 w vw mt) in
+  elim (dec (eqb (occurs f g b 0 false).1 0)) [
+    | inl y ↦
+      let r : R (cu ∷ σ) b st ≡ (done c, st) = grind (bd.2, y) in
+      let z : (occurs f g b 0 false).1 ≡ 0 = grind (y) in
+      ih (cu ∷ σ) b c r v vv (grows f st ds g ρ (m.0 ∷ σ) (cu ∷ σ) 0 b v vv (agree-head m.0 cu σ) up z m.5)
+    | inr n0 ↦
+      let r1 : bind (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a) st ≡ (done c, st) = grind (bd.2, n0) in
+      let bl = bind-done (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a) st st c (keeps-close ds g σ f l) r1 in
+      let ml = close-back st ds g ρ σ wf ok dc ui f l bl.0 tl bl.1 in
+      elim (dec (eqb bl.0 cu)) [
+        | inl q ↦
+          let r : R (cu ∷ σ) b st ≡ (done c, st) = grind (bl.2, q) in
+          let lc : bl.0 ≡ cu = grind (q) in
+          let same : SameAt st ds (m.0 ∷ σ) (cu ∷ σ) 0 =
+            λ w vw. (up w vw, λ mc. m.2 w vw (ml w vw (subst (λ k. memA st ds w k ≡ true) (sym lc) mc))) in
+          ih (cu ∷ σ) b c r v vv (moves f st ds g ρ (m.0 ∷ σ) (cu ∷ σ) 0 b v vv (agree-head m.0 cu σ) (inr same) m.5)
+        | inr q ↦ absurd (grind (bl.2, q))
+      ]
+  ]
+upper-node-means st ds g ρ wf ok dc ui f ih σ h c n at e v vv m0 =
+  let cd = cond-fail-done (tfree (suc f) g h) (close_at Find (suc f) ds g σ h) st c st e in
+  (close-means st ds g ρ σ wf ok dc ui (suc f) h c cd.0 cd.1 v vv).0 m0
+
+-- The meaning, by the fuel.
+pub upper-means : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds → (f : ℕ) → UpperMeans f st ds g ρ
+upper-means st ds g ρ wf ok dc ui zero σ h c e v vv m = absurd m
+upper-means st ds g ρ wf ok dc ui (suc f) σ h c e v vv m = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let unf : sse.upper_at Find (suc f) ds g σ h st ≡ sse.upper_node (λ σ2 h2. sse.upper_at Find f ds g σ2 h2) Find f ds g σ h y.0 st =
+      ap (λ q. elim q [ | some n ↦ sse.upper_node (λ σ2 h2. sse.upper_at Find f ds g σ2 h2) Find f ds g σ h n st | none ↦ (stop tt, st) ]) y.1 in
+    upper-node-means st ds g ρ wf ok dc ui f (upper-means st ds g ρ wf ok dc ui f) σ h c y.0 y.1 (sym unf ∙ e) v vv m
+  | inr n0 ↦ absurd (subst (λ q. elim q [ | some n ↦ memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v n | none ↦ ⊥ ]) n0 m)
+]
+
+-- ---- The verdict on an open `a`
+
+abbrev pub Keeps_open : List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → ℕ → gsets-Verdict × List Node → Type 0
+Keeps_open ds g ρ a b r = WellFormed r.1 → DeclsOk ds → DeclaredIn r.1 ds → UniqueInstances r.1 ds → sse.verdict_open r.1 ds g ρ a b r.0
+
+pub gave_up-open : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ) (st : List Node)
+    → Keeps_open ds g ρ a b (GaveUp, st)
+gave_up-open ds g ρ a b st wf ok dc ui = tt
+
+-- A closed type's verdict, confirmed: a `Yes` for the closed `c` stands for `a` where `a` closes to `c`
+-- again in the store the search left.
+pub confirm-ok : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b c : ℕ) (r : gsets-Verdict × List Node)
+    → Keeps_promise ds g ρ c b r → Keeps_open ds g ρ a b (sse.confirm ds g a c r)
+confirm-ok ds g ρ a b c (Yes env, st) kp = elim (dec_opt (sse.upper_found ds g a st)) [
+  | inl y ↦ elim (dec (eqb y.0 c)) [
+      | inl q ↦
+        let e : sse.confirm ds g a c (Yes env, st) ≡ (Yes env, st) = grind (y.1, q) in
+        let yc : y.0 ≡ c = grind (q) in
+        let found : sse.upper_at Find (length g) ds g [] a st ≡ (done y.0, st) =
+          let kept : (sse.upper_at Find (length g) ds g [] a st).1 ≡ st = keeps-upper ds g (length g) [] a st in
+          elim (step-cases (sse.upper_at Find (length g) ds g [] a st).0) [
+            | inl d ↦ let dc : d.0 ≡ y.0 = grind (y.1, d.1) in grind (d.1, dc, kept)
+            | inr sp ↦ absurd (grind (y.1, sp.1))
+          ] in
+        subst (λ r. Keeps_open ds g ρ a b r) (sym e) (λ wf ok dc ui v vv ma.
+          kp wf ok dc ui v vv (subst (λ k. memA st ds v k ≡ true) yc (upper-means st ds g ρ wf ok dc ui (length g) [] a y.0 found v vv ma)))
+      | inr q ↦
+        let e : sse.confirm ds g a c (Yes env, st) ≡ (GaveUp, st) = grind (y.1, q) in
+        subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b st)
+    ]
+  | inr n0 ↦
+    let e : sse.confirm ds g a c (Yes env, st) ≡ (GaveUp, st) = grind (n0) in
+    subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b st)
+]
+confirm-ok ds g ρ a b c (No, st) kp = gave_up-open ds g ρ a b st
+confirm-ok ds g ρ a b c (GaveUp, st) kp = gave_up-open ds g ρ a b st
+
+-- `search_open`'s verdict keeps its promise for the open `a`, in the store it leaves.
+pub search_open-ok : (budget : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ)
+    → Keeps_open ds g ρ a b (sse.search_open budget st ds g a b)
+search_open-ok budget st ds g ρ a b = elim (dec (sse.is_all g a && sse.diag_run (length g) g b)) [
+  | inl y ↦
+    let e : sse.search_open budget st ds g a b ≡ (GaveUp, st) = grind (y) in
+    subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b st)
+  | inr n0 ↦
+    let u = sse.upper_at Intern (length g) ds g [] a st in
+    elim (step-cases u.0) [
+      | inl d ↦
+        let e : sse.search_open budget st ds g a b ≡ sse.confirm ds g a d.0 (sse.search budget u.1 ds g d.0 b) = grind (n0, d.1) in
+        subst (λ r. Keeps_open ds g ρ a b r) (sym e) (confirm-ok ds g ρ a b d.0 (sse.search budget u.1 ds g d.0 b) (search-ok budget u.1 ds g ρ d.0 b))
+      | inr s ↦
+        let e : sse.search_open budget st ds g a b ≡ (GaveUp, u.1) = grind (n0, s.1) in
+        subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b u.1)
+    ]
+]

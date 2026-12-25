@@ -1,7 +1,7 @@
-use super::{next_at, search};
+use super::{next_at, search, search_open};
 use crate::gsets::Verdict;
 use crate::builtins;
-use crate::builtins::{BOOL, INT64, NOTHING, FLOAT64, TYPENAME_ABSTRACTARRAY};
+use crate::builtins::{ABSTRACTARRAY_INT64_1, BOOL, INT64, INTEGER, NOTHING, FLOAT64, TYPENAME_ABSTRACTARRAY};
 use crate::gstore::{intern_g, GArg, GNode};
 use crate::testing::{handle, put};
 use crate::Node;
@@ -144,6 +144,77 @@ fn search_tries_the_left_sides_choices() -> u8
         expect_that_pure!(log, yes_env(search(&mut s, &ds, &g, tup_or_int, b2)), eq(Some(vec![int_s])));
         // Union{Tuple{Int},Int} <: Tuple{T} where T doesn't hold: no guess passes, so it gives up.
         expect_that_pure!(log, gave_up(search(&mut s, &ds, &g, tup_or_int, b1)), eq(true));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn search_open_closes_left_binders_by_their_upper_bounds() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let t_int_s = put(&mut s, Node::Tuple(vec![int_s]))?;
+        let t_any_any_s = put(&mut s, Node::Tuple(vec![any_s, any_s]))?;
+        let t_int_integer_s = put(&mut s, Node::Tuple(vec![int_s, integer_s]))?;
+        let vec_int_s = put(&mut s, Node::Nominal(ABSTRACTARRAY_INT64_1))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let int = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        let integer = handle(intern_g(&mut g, GNode::Closed(integer_s)))?;
+        let t_int = handle(intern_g(&mut g, GNode::Closed(t_int_s)))?;
+        let t_any_any = handle(intern_g(&mut g, GNode::Closed(t_any_any_s)))?;
+        let t_int_integer = handle(intern_g(&mut g, GNode::Closed(t_int_integer_s)))?;
+        let vec_int = handle(intern_g(&mut g, GNode::Closed(vec_int_s)))?;
+        let t = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        let t1 = handle(intern_g(&mut g, GNode::BVar(1)))?;
+        let tup_t = handle(intern_g(&mut g, GNode::GTuple(vec![t])))?;
+        // (Tuple{T} where T<:Int) <: Tuple{Int}: T is covariant, so it takes Int64.
+        let a10 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, int, tup_t)))?;
+        expect_that_pure!(log, yes_env(search_open(&mut s, &ds, &g, a10, t_int)), eq(Some(vec![])));
+        // (Tuple{T} where T<:Integer) <: Tuple{Int} doesn't hold: Tuple{Integer} isn't below it.
+        let a11 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, integer, tup_t)))?;
+        expect_that_pure!(log, gave_up(search_open(&mut s, &ds, &g, a11, t_int)), eq(true));
+        // (AbstractVector{T} where T<:Int) <: AbstractVector{Int}: T is invariant and its bounds differ.
+        let vec_t = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t), GArg::GInt(1)])))?;
+        let a12 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, int, vec_t)))?;
+        expect_that_pure!(log, gave_up(search_open(&mut s, &ds, &g, a12, vec_int)), eq(true));
+        // (AbstractVector{T} where Int<:T<:Int) <: AbstractVector{Int}: its bounds are one type.
+        let a13 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), int, int, vec_t)))?;
+        expect_that_pure!(log, yes_env(search_open(&mut s, &ds, &g, a13, vec_int)), eq(Some(vec![])));
+        // (Tuple{T,T} where T) <: Tuple{Any,Any}.
+        let tt = handle(intern_g(&mut g, GNode::GTuple(vec![t, t])))?;
+        let a14 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, any, tt)))?;
+        expect_that_pure!(log, yes_env(search_open(&mut s, &ds, &g, a14, t_any_any)), eq(Some(vec![])));
+        // (Tuple{T} where T<:Int) <: (Tuple{S} where S<:Integer): closed, then searched, S = Int64.
+        expect_that_pure!(log, yes_env(search_open(&mut s, &ds, &g, a10, a11)), eq(Some(vec![int_s])));
+        // A closed left side is searched as it is.
+        expect_that_pure!(log, yes_env(search_open(&mut s, &ds, &g, t_int, a11)), eq(Some(vec![int_s])));
+        // Two binders: (Tuple{T,S} where S<:Integer where T<:Int) <: Tuple{Int,Integer}.
+        let ts = handle(intern_g(&mut g, GNode::GTuple(vec![t1, t])))?;
+        let inner = handle(intern_g(&mut g, GNode::All(b"S".to_vec(), bottom, integer, ts)))?;
+        let a2 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, int, inner)))?;
+        expect_that_pure!(log, yes_env(search_open(&mut s, &ds, &g, a2, t_int_integer)), eq(Some(vec![])));
+        // A binder in a later binder's bound counts as invariant: (Tuple{S} where S<:T where T<:Int) gives up.
+        let inner2 = handle(intern_g(&mut g, GNode::All(b"S".to_vec(), bottom, t, tup_t)))?;
+        let a3 = handle(intern_g(&mut g, GNode::All(b"T".to_vec(), bottom, int, inner2)))?;
+        expect_that_pure!(log, gave_up(search_open(&mut s, &ds, &g, a3, t_int)), eq(true));
+        // Against a diagonal right binder the closing gives up: Julia says no to
+        // (Tuple{T1,T2} where Int<:T2<:Int where Int<:T1<:Int) <: (Tuple{S,S} where S), as S is above two
+        // variables, though the closed Tuple{Int,Int} is below it.
+        let inner4 = handle(intern_g(&mut g, GNode::All(b"T2".to_vec(), int, int, ts)))?;
+        let a4 = handle(intern_g(&mut g, GNode::All(b"T1".to_vec(), int, int, inner4)))?;
+        let b4 = handle(intern_g(&mut g, GNode::All(b"S".to_vec(), bottom, any, tt)))?;
+        expect_that_pure!(log, gave_up(search_open(&mut s, &ds, &g, a4, b4)), eq(true));
         Ok(())
     }).finish()
 }

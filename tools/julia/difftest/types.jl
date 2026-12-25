@@ -186,14 +186,30 @@ function subenv_query(bs)
     st = try stack_from(bs[2+n:sep-1]) catch; return "error" end
     isempty(st) && return "error"
     a = st[end]
+    vars = binders_of(bs[2:1+n])
+    body = open_body(bs[sep+1:end], vars)
+    body === nothing && return "error"
+    u = try foldr((v, x) -> UnionAll(v, x), vars; init = body) catch; return "error" end
+    (a, u, n, body)
+end
+
+# A run of binders by their bound codes, outermost first: 0 none, 1 `<:Integer`, 2 `>:Integer`, 3
+# `Int64<:T<:Int64` (#1385).
+function binders_of(codes)
     vars = Any[]
-    for k in 1:n
-        code = bs[1+k]
-        lb, ub = code == 1 ? (Union{}, Integer) : code == 2 ? (Integer, Any) : (Union{}, Any)
+    for (k, code) in enumerate(codes)
+        lb, ub = code == 1 ? (Union{}, Integer) : code == 2 ? (Integer, Any) : code == 3 ? (Int64, Int64) : (Union{}, Any)
         push!(vars, TypeVar(Symbol("T", k), lb, ub))
     end
+    vars
+end
+
+# An open program's top type, binder `k` as 80 + k (`vars`, outermost first): leaves, unions of 2 to 4,
+# tuples, `Vararg` tuples, `Type{top}` as 64 and `AbstractVector{top}` as 96; `nothing` where it doesn't read.
+function open_body(bs, vars)
+    n = length(vars)
     os = Any[]
-    for b in bs[sep+1:end]
+    for b in bs
         kind, m = b ÷ 16, Int(b % 16)
         if b < 16
             push!(os, LEAVES[b + 1])
@@ -202,10 +218,10 @@ function subenv_query(bs)
         elseif 80 <= b < 80 + n
             push!(os, vars[b - 79])
         elseif b == 96
-            isempty(os) && return "error"
+            isempty(os) && return nothing
             push!(os, AbstractVector{pop!(os)})
         elseif b == 64
-            isempty(os) && return "error"
+            isempty(os) && return nothing
             push!(os, Type{pop!(os)})
         elseif kind == 1 && 2 <= m <= 4
             length(os) >= m || continue
@@ -221,13 +237,36 @@ function subenv_query(bs)
             push!(os, Tuple{xs[1:m]..., Vararg{xs[end]}})
         end
     end
-    isempty(os) && return "error"
-    body = os[end]
-    u = try foldr((v, x) -> UnionAll(v, x), vars; init = body) catch; return "error" end
-    (a, u, n, body)
+    isempty(os) ? nothing : os[end]
+end
+
+# One side of `subopen`: `n` (from `lo` to 2), the binders' bound codes, and an open program for the
+# body; the body under its binders, or `nothing`.
+function open_side(bs, lo)
+    isempty(bs) && return nothing
+    n = Int(bs[1])
+    (lo <= n <= 2 && length(bs) >= 1 + n) || return nothing
+    vars = binders_of(bs[2:1+n])
+    body = open_body(bs[2+n:end], vars)
+    body === nothing && return nothing
+    try foldr((v, x) -> UnionAll(v, x), vars; init = body) catch; nothing end
+end
+
+# `subopen` (#1385): a left side with 1 or 2 binders, 255, a right side with 0 to 2 (`open_side`); `yes`
+# where `a <: b`, else `no`.
+function subopen_of(t)
+    bs = bytes_of(t)
+    sep = findfirst(==(0xff), bs)
+    sep === nothing && return "error"
+    a = open_side(bs[1:sep-1], 1)
+    b = open_side(bs[sep+1:end], 0)
+    (a === nothing || b === nothing) && return "error"
+    a <: b ? "yes" : "no"
 end
 
 const OPS = Dict(
+    # `<:` with ∀ variables on the left (#1385).
+    "subopen" => subopen_of,
     # A run of binders' values guessed by `sub_env`, against Julia's static parameters (#1230).
     "subenv" => subenv_of,
     # Unions and tuples of builtins, nested, in normal form and printed.
