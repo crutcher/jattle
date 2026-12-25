@@ -54,7 +54,7 @@ enough. It has to count what the last collection looked at. The timings wait for
 | Conformance programs, collecting before every move | the same output | the same from all 211, in 437,388 collections |
 | `excs` left out | both exception programs fail, no program without `try` | so |
 | The callers' frames left out | the programs with the handle in a caller fail | so, after the slot's program was rewritten; below |
-| Lines | 250–350 | 368 added in `crates/`, of which about 80 only choose the trigger and report counts |
+| Lines | 250–350 | 366 added in `crates/`, of which about 80 only choose the trigger and report counts |
 | Specs changed | the brief stops at more than a few places | none |
 | Every time | see the forecast | **not measured** |
 
@@ -145,11 +145,11 @@ only by what it reads. Names in quotes are the driver's cases.
 | **`excs` left out** | four of the new driver cases |
 | Only the newest of `excs` | "held below another exception" |
 | The globals left out | `global`, `statements` |
-| The running frame left out | all nine root programs, seven driver cases |
+| The running frame left out | all nine root programs, eight driver cases |
 | Tuples, instances or cells not followed | 4, 2 and 3 programs |
 | The handles don't move with the cells | `argument`, `cell`, `identity`, `slot` |
-| A handle given twice | four driver cases, by the count of cells made |
-| A collection inside a return | all nine root programs |
+| A handle given twice | five driver cases, by the count of cells made |
+| A collection inside a return | all nine root programs, "held by a waiting caller's slot only" |
 | A collection after the run, before the exception is printed | "uncaught from a callee, printed after the run" |
 
 The first version missed one: with only the slots left out, nothing failed. That led to point 2 above.
@@ -177,14 +177,17 @@ In RFC 03's terms (its draft, `03-heap-and-state-interfaces.md`):
 
 ## What clashes with B2
 
-Little. The store and the collector are in a new file, `eval/src/store.rt`. In `eval_ir.rt` this branch changes `new_cell`, adds
-`collect` with two helpers above `move_one`, and three lines at its head; `s_run_program` gets a sister that takes a process.
-It touches neither `raised`, `catch_in` nor any file of proofs or specs. At the start of this spike B2 had pushed nothing, so
-this is from the plan, not from a merge.
+A trial merge with `spike/rfc02-b2` at `be84f953`, where `eval` builds proved with handlers, has two conflicts, each of one line:
+`Process.heap`'s type in `process.rt`, and `materialize`'s signature in `reflect.rt`, which B2 made `pub`. `eval_ir.rt` merges
+by itself. The merged code wasn't built. The store and the collector are in a file of their own, `eval/src/store.rt`.
 
-- **`move_one`'s contract** is where they meet. B2 proves it for handlers; a collection in front makes it "the same move from
-  an equal state". If the model leaves collection out, B2's proof can stand and gets one lemma before it.
-- **`Process.excs` has to be in the model** for the roots to name it. Today it is left out of `Process`'s model, as are the handlers.
+What the merge doesn't show:
+
+- **B2's proved functions that touch cells** (`new_cell`, `cell_field`, `setprop`, `materialize`) read a `Vec<Cell>` by position.
+  With the store, their proofs need `place` and "this handle is present".
+- **`move_one`'s contract** is where the two meet. A collection in front makes a move "the same move from an equal state". If the
+  model leaves collection out, B2's proof can stand and gets one lemma before it.
+- **B2 has put `excs` and the handlers in the model,** which A3 needs to name the roots. This branch, from B4, has neither.
 
 ## Corrections to the handoff
 
