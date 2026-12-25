@@ -1,0 +1,201 @@
+//! Julia's `objectid` recipe for types and immutable values (`specs/ObjectId.antt`, #1610), the
+//! word-level parts, ported from the C runtime at v1.14.0-rc1: `bitmix` and `int32hash`
+//! (src/support/hashing.{h,c}), a type name's hash (src/datatype.c:85), `typekey_hash`'s steps
+//! (src/jltypes.c:2062-2085), `hash_svec`, `bits_hash` and `immut_id_`'s cases (src/builtins.c). The
+//! types crate folds these over a type; a type name's hash reads its module's build id, which is Exact
+//! for names `jl_init_types` makes (0) and Profile for the rest (ADR 0008).
+
+use crate::hashing::{int64hash, memhash, symbol_id};
+
+ghost { use Rattle.base.specs.ObjectId as oi };
+ghost { use Rattle.base.specs.Hashing as hs };
+ghost { from native.List use length };
+
+/// `bswap_64` (hashing.h:31): the bytes of `x` in the other order, read from the lowest up.
+pub fn bswap64(x: u64) -> u64
+    ensures { result ≡ oi.bswap64 x }
+{
+    let mut r: u64 = 0;
+    let mut i: u32 = 0;
+    while i < 8 {
+        r = r * 256 + (x >> (8 * i)) % 256;
+        i += 1;
+    }
+    r
+}
+
+/// `bitmix(a, b)` on 64 bits (hashing.h:28-32): `int64hash(a ^ bswap_64(b))`.
+pub fn bitmix(a: u64, b: u64) -> u64
+    ensures { result ≡ oi.bitmix a b }
+{
+    int64hash(a ^ bswap64(b))
+}
+
+/// `int32hash` (hashing.c:17-26).
+pub fn int32hash(a0: u32) -> u32
+    ensures { result ≡ oi.int32hash a0 }
+{
+    let a1 = a0.wrapping_add(2127912214).wrapping_add(a0 << 12);
+    let a2 = (a1 ^ 3345072700) ^ (a1 >> 19);
+    let a3 = a2.wrapping_add(374761393).wrapping_add(a2 << 5);
+    let a4 = a3.wrapping_add(3550635116) ^ (a3 << 9);
+    let a5 = a4.wrapping_add(4251993797).wrapping_add(a4 << 3);
+    (a5 ^ 3042594569) ^ (a5 >> 16)
+}
+
+/// The `k`-byte signed integer whose bits are `v` (below 2^(8k)), as a `uint32_t`: sign-extended.
+fn sext32(v: u64, k: u64) -> u32
+    requires { 1 ≤ k }
+    requires { k ≤ 2 }
+    requires { v < 2 ^ (8 * k) }
+    ensures { result ≡ oi.sext32 v k }
+{
+    let top: u64 = if k == 1 { 256 } else { 65536 };
+    if v >= top / 2 { (v + 4294967296 - top) as u32 } else { v as u32 }
+}
+
+/// `k` bytes of `bs` from the start, the first the lowest.
+fn le_start(bs: &[u8], k: usize) -> u64
+    requires { k ≤ 8 }
+    requires { k ≤ length bs.now }
+    ensures { result ≡ hs.le bs.now 0 k }
+    ensures below { result < 2 ^ (8 * k) }
+{
+    let mut r: u64 = 0;
+    let mut j = k;
+    while j > 0 {
+        j -= 1;
+        r = r * 256 + bs[j] as u64;
+    }
+    r
+}
+
+/// `bits_hash` (builtins.c:391-408) of an immutable value's bytes: `int32hash` of a 1-, 2- or 4-byte
+/// signed integer, `int64hash` of 8 bytes, `memhash` of any other size.
+pub fn bits_hash(bs: &[u8]) -> u64
+    ensures { result ≡ oi.bits_hash bs.now }
+{
+    let n = bs.len();
+    if n == 1 {
+        int32hash(sext32(le_start(bs, 1), 1)) as u64
+    } else if n == 2 {
+        int32hash(sext32(le_start(bs, 2), 2)) as u64
+    } else if n == 4 {
+        int32hash(le_start(bs, 4) as u32) as u64
+    } else if n == 8 {
+        int64hash(le_start(bs, 8))
+    } else {
+        memhash(bs)
+    }
+}
+
+/// A type name's hash (datatype.c:85): `bitmix(bitmix(lo, name->hash), 0xa1ada1da)`, where `lo` is the
+/// declaring module's `build_id.lo`, or 0 for a name `jl_init_types` makes (its module is NULL).
+pub fn typename_hash(lo: u64, name: &[u8]) -> u64
+    ensures { result ≡ oi.typename_hash lo name.now }
+{
+    bitmix(bitmix(lo, symbol_id(name)), 2712510938)
+}
+
+/// `typekey_hash`'s step (jltypes.c:2080): `hash = bitmix(hashp, hash)`, kept to an `unsigned`.
+pub fn key_mix(p: u32, h: u32) -> u32
+    ensures { result ≡ oi.key_mix p h }
+{
+    (bitmix(p as u64, h as u64) % 4294967296) as u32
+}
+
+/// The constant an unbounded `Vararg` mixes in (jltypes.c:2074).
+pub const VARARG_KEY: u32 = 105835179;
+
+/// 0 made 1, as each of `type_hash`'s cases ends.
+pub fn nonzero(h: u32) -> u32
+    ensures { result ≡ oi.nonzero h }
+{
+    if h == 0 { 1 } else { h }
+}
+
+/// `typekey_hash`'s finish (jltypes.c:2083-2084): `bitmix(~tn->hash, hash)`, 0 made 1.
+pub fn key_finish(tn: u64, h: u32) -> u32
+    ensures { result ≡ oi.key_finish tn h }
+{
+    nonzero((bitmix(!tn, h as u64) % 4294967296) as u32)
+}
+
+/// `typekey_hash` (jltypes.c:2062-2085) of a type name's hash and its parameters' hashes, none a
+/// `Vararg`: folded from 3, then the finish.
+pub fn typekey_hash(tn: u64, ps: &[u32]) -> u32
+    ensures { result ≡ oi.typekey_hash tn ps.now }
+{
+    let mut h: u32 = 3;
+    for &p in ps {
+        h = key_mix(p, h);
+    }
+    key_finish(tn, h)
+}
+
+/// `type_hash` of a `Union` (jltypes.c:1996-2006): its sides' hashes added as `unsigned`s, 0 made 1.
+pub fn union_key(a: u32, b: u32) -> u32
+    ensures { result ≡ oi.union_key a b }
+{
+    nonzero(a.wrapping_add(b))
+}
+
+/// `typeegal_hash` (jltypes.c:2049-2053): `bitmix(TypeEgal's name hash, hash)`, kept to 32 bits, 0
+/// made 1.
+pub fn typeegal_key(tn: u64, h: u32) -> u32
+    ensures { result ≡ oi.typeegal_key tn h }
+{
+    nonzero((bitmix(tn, h as u64) % 4294967296) as u32)
+}
+
+/// `type_hash` of a value that is no type (jltypes.c:2016-2019): its `objectid` kept to 32 bits, 0 made 1.
+pub fn value_key(oid: u64) -> u32
+    ensures { result ≡ oi.value_key oid }
+{
+    nonzero((oid % 4294967296) as u32)
+}
+
+/// `hash_svec` (builtins.c:412-422) continued from `h`: each `objectid` mixed in.
+pub fn svec_fold(us: &[u64], h: u64) -> u64
+    ensures { result ≡ oi.svec_fold us.now h }
+{
+    let mut acc = h;
+    for &u in us {
+        acc = bitmix(acc, u);
+    }
+    acc
+}
+
+/// `objectid` of a `DataType` whose cached `hash` is 0 (builtins.c:561-565): `bitmix(~name->hash,
+/// hash_svec(parameters))`.
+pub fn datatype_oid(tn: u64, us: &[u64]) -> u64
+    ensures { result ≡ oi.datatype_oid tn us.now }
+{
+    bitmix(!tn, svec_fold(us, 0))
+}
+
+/// `immut_id_` of an instance with no bytes (builtins.c:496-497): `~h`, `h` its type's `hash`.
+pub fn immut_empty(h: u64) -> u64
+    ensures { result ≡ oi.immut_empty h }
+{
+    !h
+}
+
+/// `immut_id_` of an instance whose bytes hold no pointer or padding (builtins.c:499-513):
+/// `bits_hash(bytes) ^ h`.
+pub fn immut_bits(bs: &[u8], h: u64) -> u64
+    ensures { result ≡ oi.immut_bits bs.now h }
+{
+    bits_hash(bs) ^ h
+}
+
+/// `immut_id_` field by field (builtins.c:514-544): each field's `objectid` (0 for an undefined one)
+/// mixed into `h`.
+pub fn immut_fields(h: u64, us: &[u64]) -> u64
+    ensures { result ≡ oi.immut_fields h us.now }
+{
+    svec_fold(us, h)
+}
+
+#[cfg(test)]
+mod tests;
