@@ -441,7 +441,7 @@ const RAN = IdDict{Method,Union{Ran,NoPlace}}()
 function ran(m::Method)
     r = get!(RAN, m) do
         try
-            make_ran(m, Base.uncompressed_ir(m))
+            make_ran(m, K.only_generated(m) ? nothing : Base.uncompressed_ir(m))
         catch e
             e isa NoPlace || rethrow()
             e
@@ -450,7 +450,22 @@ function ran(m::Method)
     r isa Ran ? r : throw(r)
 end
 
-function make_ran(m::Method, info::Core.CodeInfo)
+const NAMED_ONLY = IdDict{Method,Union{Ran,NoPlace}}()
+"""
+A method without its code. rc1 looked at it when it chose a method for a call of these programs, and took another; or a program only asked whether it's
+there. With it, a wrong choice shows, and who runs it is told that the image doesn't have its code.
+"""
+only_named(m::Method) = get!(NAMED_ONLY, m) do
+    try
+        make_ran(m, nothing; generates = false)
+    catch e
+        e isa NoPlace || rethrow()
+        e
+    end
+end
+
+"In terms: with its code, or without it. Without code it may still have a generator, which makes the code."
+function make_ran(m::Method, info::Union{Core.CodeInfo,Nothing}; generates = true)
     m_sig = m.module === K.Recorded && m.name === :return_type ? Tuple{typeof(Core.Compiler.return_type),Vararg{Any}} : m.sig
     vars, sig = Any[], m_sig
     while sig isa UnionAll
@@ -458,17 +473,19 @@ function make_ran(m::Method, info::Core.CodeInfo)
         sig = sig.body
     end
     used, mentions = Set{Int}(), NAMES()
-    foreach(info.code) do s
+    statements = info === nothing ? Any[] : info.code
+    foreach(statements) do s
         operands(x -> x isa Core.SSAValue ? push!(used, x.id) : x isa GlobalRef ? push!(mentions, (x.mod, x.name)) : nothing, s)
     end
-    code = Any[stmt(s, i in used) for (i, s) in enumerate(info.code)]
+    code = Any[stmt(s, i in used) for (i, s) in enumerate(statements)]
     # The line that a stack trace shows for a statement: 0 where rc1 knows none
-    lines = Any[max(0, Int(ccall(:jl_cdi_firstxy, NTuple{2,Int32}, (Any, Int32), info.debuginfo, i)[1])) for i in eachindex(info.code)]
+    lines = Any[max(0, Int(ccall(:jl_cdi_firstxy, NTuple{2,Int32}, (Any, Int32), info.debuginfo, i)[1])) for i in eachindex(statements)]
     file = replace(String(m.file), dirname(Sys.BINDIR) * "/" => "")
     name = free_name(string(spelled(String(m.name)), "‹", spelled(basename(file)), ":", m.line, "›"))
-    generator = isdefined(m, :generator) ? app("some", val(m.generator)) : app("none")
+    generator = generates && isdefined(m, :generator) ? app("some", val(m.generator)) : app("none")
     its_object = object(Method, 0, string("the method ", m.name, ", ", file, ":", m.line))
-    Ran(m, name, mentions, ty(m_sig), vars, code, Any[text(x) for x in info.slotnames], lines, text(file), generator, its_object.start)
+    slots = Any[text(x) for x in (info === nothing ? Symbol[] : info.slotnames)]
+    Ran(m, name, mentions, ty(m_sig), vars, code, slots, lines, text(file), generator, its_object.start)
 end
 
 # ---- The runs
@@ -490,14 +507,18 @@ const OLD_TYPES = Base.IdSet{Core.TypeName}()       # of the programs' own modul
 type_names(f, @nospecialize(T)) = T isa DataType ? (f(T.name); foreach(P -> type_names(f, P), T.parameters)) :
     T isa Union ? (type_names(f, T.a); type_names(f, T.b)) : T isa UnionAll ? type_names(f, T.body) :
     T isa Core.TypeofVararg && isdefined(T, :T) ? type_names(f, T.T) : T isa Core.TypeEq ? type_names(f, T.T) : nothing
+const OWN_MODULES = Module[]     # those that the programs' file has made, without `Main`
 const VARIABLES = Dict{Tuple{Module,Symbol},Any}()       # their global variables with the values they had then, or UNSET
 is_ours(m::Module) = m === Main || parentmodule(m) !== m && is_ours(parentmodule(m))
+"`Main` and what the programs' file made in it: not `Base`, whose parent is `Main` too, nor the tools."
+of_programs(m::Module) = m === Main || !(m in (Base, @__MODULE__(), K.P)) && parentmodule(m) !== m && of_programs(parentmodule(m))
 
 K.MAY_NOTE[] = asked -> !any(x -> is_new(x isa Type ? x : typeof(x)), asked)
 
 function begin_the_world(m::Module = Main, seen = Base.IdSet{Module}())
     WORLD[] = Base.get_world_counter()
     push!(seen, m)
+    m !== Main && of_programs(m) && push!(OWN_MODULES, m)
     for n in names(m; all = true)
         there = isdefinedglobal(m, n)
         is_declared(m, n) && (VARIABLES[(m, n)] = there ? getglobal(m, n) : K.UNSET)
@@ -523,9 +544,11 @@ struct Trace
     read::NAMES                 # names that a statement mentioned when it ran
     seen::Base.IdSet{Any}       # the types of all values, and all types that were values
     lent::Set{Tuple{Symbol,Any}}    # what the toy took from rc1: builtins, intrinsics, C functions
+    calls::Base.IdSet{Any}      # the types, as a tuple type, of each call, and of each question which method would run
 end
-Trace() = Trace([], Base.IdSet{Method}(), NAMES(), NAMES(), Base.IdSet{Any}(), Set{Tuple{Symbol,Any}}())
-extent(t::Trace) = map(length, (t.methods, t.asked, t.read))
+Trace() = Trace([], Base.IdSet{Method}(), NAMES(), NAMES(), Base.IdSet{Any}(), Set{Tuple{Symbol,Any}}(), Base.IdSet{Any}())
+extent(t::Trace) = map(length, (t.methods, t.asked, t.read, t.calls))
+note_method(t::Trace, m::Method) = m in t.ran || !is_old(m) || (push!(t.ran, m); push!(t.methods, m); nothing)
 
 "Notes what the last step gave, and what the next one will do."
 function look(st, t::Trace)
@@ -536,17 +559,9 @@ function look(st, t::Trace)
         v isa Type && !is_new(v) && push!(t.seen, v)
     end
     m = fr.code.method
-    m === nothing || m in t.ran || !is_old(m) || (push!(t.ran, m); push!(t.methods, m))
+    m === nothing || note_method(t, m)
     s = fr.code.info.code[fr.pc]
     operands(x -> x isa GlobalRef && push!(t.read, (x.mod, x.name)), s)
-    s isa Expr && s.head === :(=) && (s = s.args[2])
-    s isa Expr && s.head === :call && length(s.args) > 2 || return
-    f, m, name = try
-        Any[K.value(fr, x) for x in s.args[1:3]]
-    catch
-        return      # the step will throw it
-    end
-    f isa Core.Builtin && m isa Module && name isa Symbol && push!(t.asked, (m, name))
     nothing
 end
 
@@ -558,34 +573,73 @@ mutable struct Program
     steps::Int          # on the toy
     why::String         # it's left out, or ""
     defines::Bool       # it defines something, so it ends otherwise when it runs again
+    wrote::Any          # what rc1 wrote to the streams 1 and 2
+    note::String        # the toy ends it otherwise than rc1, or ""
 end
-Program(@nospecialize(f), given = () -> Any[]) = Program(f, given, Trace(), nothing, 0, "", false)
+Program(@nospecialize(f), given = () -> Any[]) = Program(f, given, Trace(), nothing, 0, "", false, (UInt8[], UInt8[]), "")
 
 const PATIENCE = 1_000_000      # steps of the toy, for one program
 
 "Runs a program on the toy. Gives how it ended."
 function toy!(p::Program)
-    empty!(K.LOANS)
-    p.steps, threw, value = K.run(p.f, p.given(), WORLD[]) do st
-        st.run.steps < PATIENCE || throw(K.Stop(string("over ", PATIENCE, " steps")))
-        look(st, p.trace)
+    empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
+    (p.steps, threw, value), wrote = captured() do
+        K.run(p.f, p.given(), WORLD[]) do st
+            st.run.steps < PATIENCE || throw(K.Stop(string("over ", PATIENCE, " steps")))
+            look(st, p.trace)
+        end
     end
-    union!(p.trace.lent, keys(K.LOANS))
-    threw, value
+    union!(p.trace.lent, keys(K.LOANS)); union!(p.trace.calls, K.QUESTIONS); union!(p.trace.asked, K.ASKED)
+    foreach(m -> note_method(p.trace, m), K.GENERATED)
+    (threw, value), wrote
 end
 function natively(p::Program)
-    try
-        false, Base.invokelatest(p.f, p.given()...)
-    catch e
-        true, e
-    finally
-        K.forget_tasks()
+    captured() do
+        try
+            false, Base.invokelatest(p.f, p.given()...)
+        catch e
+            true, e
+        finally
+            K.forget_tasks()
+        end
     end
+end
+
+"Runs `f()`, and gives its answer and what went to the streams 1 and 2 meanwhile, whoever wrote it."
+function captured(f)
+    paths = (tempname(), tempname())
+    files = map(path -> open(path, "w"), paths)
+    kept = map(n -> ccall(:dup, Cint, (Cint,), n), (1, 2))
+    foreach((n, file) -> ccall(:dup2, Cint, (Cint, Cint), fd(file), n), (1, 2), files)
+    answer = try
+        f()
+    finally
+        foreach((1, 2), kept, files) do n, k, file
+            ccall(:dup2, Cint, (Cint, Cint), k, n); ccall(:close, Cint, (Cint,), k); close(file)
+        end
+    end
+    wrote = map(read, paths)
+    foreach(rm, paths)
+    answer, wrote
 end
 
 "No object, and holds none: only then can a checker compare it as a term."
 plain(@nospecialize(x)) = x isa Union{Type,Symbol,Module} || !(x isa Core.TypeofVararg) && !ismutable(x) &&
     (isprimitivetype(typeof(x)) ? writable(x) : all(i -> isdefined(x, i) && plain(getfield(x, i)), 1:nfields(x)))
+
+"A checker can compare it, since its Strings can be compared by their letters."
+comparable(@nospecialize(x)) = x isa String || plain(x) || !(x isa Union{Type,Symbol,Module,Core.TypeofVararg}) && !ismutable(x) &&
+    !isprimitivetype(typeof(x)) && all(i -> isdefined(x, i) && comparable(getfield(x, i)), 1:nfields(x))
+
+"An exception, field by field: a gap where it holds what can't be compared, or counts worlds."
+function what_threw(@nospecialize(e))
+    vs = app("empty")
+    for i in nfields(e):-1:1
+        fits = fieldname(typeof(e), i) !== :world && isdefined(e, i) && comparable(getfield(e, i))
+        vs = fits ? app("more", val(getfield(e, i)), vs) : app("gap", vs)
+    end
+    app("struct", ty(typeof(e)), vs)
+end
 
 same_end((threw, a), (threw_too, b)) = threw == threw_too && (threw ? typeof(a) === typeof(b) :
     a === b || a isa Type && b isa Type && a == b || !plain(a) && shown(a) == shown(b))
@@ -600,14 +654,16 @@ function try_out!(p::Program)
     says((threw, x)) = string(threw ? "throws " : "answers ", shown(x))
     p.why = try
         ran(which(p.f, Tuple{map(Core.Typeof, p.given())...}))      # first, since a run may change the literals in its code
-        ended = toy!(p)
+        ended, wrote = toy!(p)
         p.defines = any(((_, w),) -> (w isa Symbol ? w : nameof(w)) in DEFINERS, p.trace.lent)
-        p.ended = p.defines ? ended : natively(p)       # `alone` asks rc1 about the others
+        p.ended, p.wrote = p.defines ? (ended, wrote) : natively(p)       # `alone` asks rc1 about the others
         foreach(ran, p.trace.methods)
         for (m, n) in union(p.trace.read, p.trace.asked)
             has_value(m, n) && !writable(value_of(m, n)) && no_place(m, ".", n)
         end
-        same_end(p.ended, ended) ? "" : string("the toy ", says(ended), ", and rc1 ", says(p.ended))
+        # The toy only finds out what a program needs. If it ends otherwise than rc1, rc1's end still counts, and the program stays
+        p.note = !same_end(p.ended, ended) ? string("the toy ", says(ended), ", and rc1 ", says(p.ended)) : p.wrote != wrote ? "the toy writes otherwise" : ""
+        ""
     catch e
         e isa Union{NoPlace,K.Stop} || rethrow()
         first(split(sprint(showerror, e), '\n'))
@@ -621,12 +677,19 @@ function alone(file)
     out = read(`$(Base.julia_cmd()) --startup-file=no --threads=1,0 $(@__FILE__) --alone $file`, String)
     Dict(Pair(split(l, '\t'; limit = 2)...) for l in split(out, '\n') if startswith(l, r"t\d+\t"))
 end
-ending((threw, x)) = threw ? string("throws ", typeof(x)) : string("answers ", shown(x))
+ending((threw, x), wrote) = string(threw ? string("throws ", typeof(x)) : string("answers ", shown(x)), all(isempty, wrote) ? "" : string(", writes ", map(String ∘ copy, wrote)))
 tests() = sort!([getglobal(Main, n) for n in names(Main; all = true) if occursin(r"^t\d+$", String(n)) && hasmethod(getglobal(Main, n), Tuple{})];
     by = f -> which(f, Tuple{}).line)
+"The three streams as plain files. rc1 makes others, by what the shell gives it, which hold pointers. What a program writes is the same."
+plain_streams() = foreach((name, n) -> setglobal!(Base, name, Base.Filesystem.File(RawFD(n))), (:stdin, :stdout, :stderr), 0:2)
+
 function run_alone()
+    plain_streams()
     yield()     # Julia's own tasks go first, since `natively` empties the queue
-    foreach(f -> println(nameof(f), '\t', ending(natively(Program(f)))), tests())
+    for f in tests()
+        ended, wrote = natively(Program(f))
+        println(nameof(f), '\t', ending(ended, wrote))
+    end
 end
 
 "All that these globals lead to, as a list. As long as nothing of it changes, it comes out the same."
@@ -652,9 +715,12 @@ end
 same(@nospecialize(a), @nospecialize(b)) =
     a isa Vector{Any} && b isa Vector{Any} ? length(a) == length(b) && all(i -> same(a[i], b[i]), eachindex(a)) : a === b
 
-"The names in the code of these programs' methods, and those that builtins were asked for."
+"The names in the code of these programs' methods, and those that builtins were asked for. Of a module that a program file makes, all."
 function names_in(programs)
     names = NAMES()
+    for m in OWN_MODULES, n in Base.names(m; all = true)
+        (has_value(m, n) || is_declared(m, n)) && n !== nameof(m) && !(n in (:eval, :include)) && (!has_value(m, n) || writable(value_of(m, n))) && push!(names, (m, n))
+    end
     for p in programs
         foreach(m -> union!(names, ran(m).mentions), p.trace.methods)
         union!(names, p.trace.asked, p.trace.read)
@@ -675,11 +741,11 @@ function settle!(programs)
             !(at_first(isconst, m, n) && (x isa Union{Type,Module,Symbol,String} || isbits(x)))]
         before = snapshot(changing)
         for p in kept
-            extent_before, ended = extent(p.trace), p.ended
+            extent_before, ended, wrote = extent(p.trace), p.ended, p.wrote
             try_out!(p)
             now = snapshot(changing)
             if p.why == ""
-                p.why = !same_end(ended, p.ended) ? "it ends otherwise after the other programs" : same(before, now) ? "" : "it changes a global"
+                p.why = !same_end(ended, p.ended) || wrote != p.wrote ? "it ends otherwise after the other programs" : same(before, now) ? "" : "it changes a global"
             end
             steady &= p.why == "" && extent(p.trace) == extent_before
             before = now
@@ -696,13 +762,11 @@ function begin_with_the_known()
 end
 
 """
-From which module does this one have the name? An image says that a module's names are its own, which is enough as long as they stay as they are.
-But a program may define `length` in `Main`, or import it from `Base` and add a method. Then its image has to say that `Main` uses `Base`.
+From which module does this one have the name by `using`? Only asked of the programs' own modules. Of `Base` and the like an image says that all names
+are their own, which nobody can tell apart as long as no program defines a name there.
 """
 function giver(m::Module, n::Symbol)
-    kind = binding_kind(m, n)
-    is_ours(m) && kind in (Base.PARTITION_KIND_IMPLICIT_CONST, Base.PARTITION_KIND_IMPLICIT_GLOBAL) &&
-        Base.binding_kind(Base.lookup_binding_partition(Base.get_world_counter(), GlobalRef(m, n))) != kind || return nothing
+    of_programs(m) && binding_kind(m, n) in (Base.PARTITION_KIND_IMPLICIT_CONST, Base.PARTITION_KIND_IMPLICIT_GLOBAL) || return nothing
     for used in ccall(:jl_module_usings, Any, (Any,), m)
         Base.isexported(used, n) && has_value(used, n) && return used
     end
@@ -721,15 +785,21 @@ function meanings(names)
         if haskey(given, (m, n))
             push!(known, (app("exports", home(given[(m, n)]), text(n)), string(plainly(given[(m, n)]), " exports ", n)))
         elseif !has_value(m, n) && !is_declared(m, n)
-            Base.invokelatest(isdefinedglobal, m, n) || push!(left_out, said * " means nothing")       # else a program gave it a meaning
+            # in a module that isn't here whole, the image has to say so
+            of_programs(m) || push!(known, (app("means", home(m), text(n), app("constant", app("none"))), said * " means nothing"))
         elseif has_value(m, n) && !writable(value_of(m, n))
             push!(left_out, string(said, " is ", summary(value_of(m, n))))
         else
             push!(known, (app("means", home(m), text(n), meaning(m, n)), said))
         end
     end
+    # `Base` has more names than are here. Who asks for one of them isn't told that it means nothing, but that the image doesn't have it
+    for m in sort!(unique(m for (m, _) in names); by = home)
+        of_programs(m) || push!(known, (app("uses", home(m), ELSEWHERE), string("not all names of ", plainly(m), " are here")))
+    end
     known, left_out
 end
+const ELSEWHERE = 1_000_000      # the number of no module
 
 "The names of all objects and variables in these terms, and in the objects that they lead to."
 function starts(xs)
@@ -759,15 +829,40 @@ function declarations(seen; with_fields = true)
     ds
 end
 
+"""
+What rc1 looked at when it chose the methods for these calls: all that match, but for those that ran, which are in the image anyway. And the calls for
+which it has none.
+"""
+function matching(calls, ran_ones)
+    named, without = IdDict{Method,Ran}(), Any[]
+    of_callee = IdDict{Any,Vector{Method}}()        # `_methods_by_ftype` leaves out what a better method covers, so it's asked for all calls at once
+    for tt in sort!(collect(Any, calls); by = string)
+        is_new(tt) && continue
+        tt isa DataType || continue
+        all_methods = get!(of_callee, tt.parameters[1]) do
+            Method[m.method for m in Base._methods_by_ftype(Tuple{tt.parameters[1],Vararg{Any}}, -1, WORLD[])]
+        end
+        found = filter(m -> tt <: m.sig, all_methods)
+        isempty(found) && push!(without, tt)
+        for m in found
+            m in ran_ones && continue
+            r = only_named(m)
+            r isa Ran && (named[m] = r)
+        end
+    end
+    sort!(collect(Ran, values(named)); by = r -> r.object), without
+end
+
 "All that an image of these programs says. `others` are the terms that will stand beside it."
 function gather(programs, others)
     all(what) = foldl(union!, (getfield(p.trace, what) for p in programs); init = Base.IdSet{Any}())
     methods = Ran[ran(m) for m in unique(m for p in programs for m in p.trace.methods)]
+    named, without = matching(all(:calls), Base.IdSet{Any}(r.method for r in methods))
     known, left_out = meanings(names_in(programs))
     # programs that were tried and left out may have brought up objects
-    needed = starts([others..., (first(k) for k in known)..., (x for r in methods for x in (r.code, r.generator, app("start", r.object)))...])
+    needed = starts([others..., (first(k) for k in known)..., (x for r in [named; methods] for x in (r.code, r.generator, app("start", r.object)))...])
     filter!(o -> o.start in needed, OBJECTS)
-    (; methods, meanings = known, left_out, declarations = declarations(all(:seen)), lent = foldl(union, (p.trace.lent for p in programs); init = Set{Tuple{Symbol,Any}}()))
+    (; methods = [named; methods], without, meanings = known, left_out, declarations = declarations(all(:seen)), lent = foldl(union, (p.trace.lent for p in programs); init = Set{Tuple{Symbol,Any}}()))
 end
 
 function meaning(m::Module, n::Symbol)
@@ -813,6 +908,7 @@ function write_method(io, r::Ran)
     println(io, r.name, " = record {")
     println(io, "  sig = ", whole(r.sig), ";")
     println(io, "  name = ", name, "; home = ", home(m.module), "; generator = ", whole(r.generator), "; object = start ", r.object, "; table = none;")
+    isempty(r.code) && return println(io, "  body = none }")
     println(io, "  body = some (record {")
     println(io, "    name = ", name, "; home = ", home(m.module), "; file = ", whole(r.file), "; nargs = ", Int(m.nargs), "; isva = ", m.isva, "; statics = ",
         whole(r.statics), ";")
@@ -848,6 +944,7 @@ function write_image(io, g)
     a_list(io, "events", "S.Event", [
         [(whole(t), string(i - 1, " ", note)) for (i, (t, note)) in enumerate(g.meanings)];
         [("adds " * r.name, string(length(g.meanings) + i - 1)) for (i, r) in enumerate(g.methods)]])
+    a_list(io, "pub without_method", "Ty", [(whole(ty(tt)), string(i)) for (i, tt) in enumerate(g.without)])
     println(io, "\nabbrev pub image : S.Image")
     println(io, "image = record { heap = objects; defs = record { types = declarations; modules = modules; events = events } }")
 end
@@ -961,18 +1058,19 @@ function batch(file, outdir)
     programs = [Program(f) for f in tests()]
     isempty(programs) && error(file, " defines no function of no argument that's called t and a number")
     source = readlines(file)
+    plain_streams()
     begin_the_world()
     begin_with_the_known()
     foreach(programs) do p
         try_out!(p)
-        p.why == "" && !p.ended[1] && !plain(p.ended[2]) && (p.why = string("it answers an object, ", shown(p.ended[2])))
+        p.why == "" && !p.ended[1] && !comparable(p.ended[2]) && (p.why = string("it answers an object, ", shown(p.ended[2])))
         p.why == "" && is_new(p.ended[1] || !(p.ended[2] isa Type) ? typeof(p.ended[2]) : p.ended[2]) && (p.why = "it ends with something of a type that it made")
     end
     if any(p -> p.defines, programs)
         endings = alone(file)
         for p in programs
             said = get(endings, string(nameof(p.f)), "doesn't end")
-            p.defines && p.why == "" && said != ending(p.ended) && (p.why = string("the toy ", ending(p.ended), ", and rc1 ", said))
+            p.defines && p.why == "" && said != ending(p.ended, p.wrote) && (p.why = string("not judged: the toy ", ending(p.ended, p.wrote), ", and rc1 ", said))
         end
     end
     settle!(programs)
@@ -983,24 +1081,27 @@ function batch(file, outdir)
         from = which(p.f, Tuple{}).line
         to = startswith(source[from], "function ") ? something(findnext(==("end"), source, from), from) : from
         text = from == to ? source[from] : string(nameof(p.f), "()  ", join(map(strip, source[from+1:to-1]), "; "))
-        string(strip(first(text, 200)), "    ", p.steps, " steps", isempty(whole_to_rc1) ? "" : string(", and rc1 did ", join(whole_to_rc1, ", ")))
+        string(strip(first(text, 200)), "    ", p.steps, " steps", isempty(whole_to_rc1) ? "" : string(", and rc1 did ", join(whole_to_rc1, ", ")), p.note == "" ? "" : string("; ", first(p.note, 200)))
     end
-    calls = [(val(p.f), val(p.ended[2]), said(p)) for p in kept if !p.ended[1]]
-    throws = [(val(p.f), ty(typeof(p.ended[2])), string(said(p), ", threw ", plainly(typeof(p.ended[2])))) for p in kept if p.ended[1]]
-    g = gather(kept, [])
+    bytes_of(xs) = isempty(xs) ? "[]" : string("(", join(map(Int, xs), " ∷ "), " ∷ [])")
+    wrote(p) = string(bytes_of(p.wrote[1]), ", ", bytes_of(p.wrote[2]))
+    calls = [(val(p.f), val(p.ended[2]), wrote(p), said(p)) for p in kept if !p.ended[1]]
+    throws = [(val(p.f), what_threw(p.ended[2]), wrote(p), string(said(p), ", threw ", plainly(typeof(p.ended[2])))) for p in kept if p.ended[1]]
+    g = gather(kept, Any[x for c in [calls; throws] for x in c[1:2]])
 
     name = string(join(uppercasefirst.(split(first(splitext(basename(file))), r"[^A-Za-z0-9]+"))), "Image")
     reasons = [string(nameof(p.f), ": ", p.why) for p in skipped]
-    pairs(xs) = [(string("(", whole(a), ", ", whole(b), ")"), string(i - 1, " ", note)) for (i, (a, b, note)) in enumerate(xs)]
+    pairs(xs) = [(string("(", whole(a), ", ", whole(b), ", ", w, ")"), string(i - 1, " ", note)) for (i, (a, b, w, note)) in enumerate(xs)]
     write_file(joinpath(outdir, name * ".antt"), g, function (io)
             println(io, "-- Small programs and how they end in Julia 1.14.0-rc1, as data: `image` is what all of them need. `calls` has each function with")
-            println(io, "-- its answer, and `throws` each function that throws, with the exception's type. None takes an argument. The steps are the toy's.")
+            println(io, "-- its answer, and `throws` each function that throws, with the exception, where a gap is what can't be compared. Then what it writes to the")
+            println(io, "-- streams 1 and 2. None takes an argument. The steps are the toy's. `without_method` are the calls for which rc1 has no method.")
             println(io, "-- Written by tools/export.jl --batch from ", basename(file), ": ", length(calls), " calls and ", length(throws), " throws.")
             isempty(skipped) || println(io, "-- Programs that are left out:")
             foreach(l -> println(io, "--     ", l), reasons)
         end, function (io)
-            a_list(io, "pub calls", "(Val × Val)", pairs(calls))
-            a_list(io, "pub throws", "(Val × Ty)", pairs(throws))
+            a_list(io, "pub calls", "(Val × Val × List ℕ × List ℕ)", pairs(calls))
+            a_list(io, "pub throws", "(Val × Val × List ℕ × List ℕ)", pairs(throws))
         end)
     report(name, g, string(length(calls), " calls, ", length(throws), " throws, ", length(skipped), " programs left out"))
     foreach(l -> println("  ", l), reasons)

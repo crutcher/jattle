@@ -18,6 +18,9 @@ const LOANS = Dict{Tuple{Symbol,Any},Int}()
 const SOURCES = IdDict{Method,Core.CodeInfo}()      # what each method runs. The toy asks rc1 for what isn't here
 const METHODS = Set{Method}()       # the methods that it asked for
 
+# What a run asked: which method runs for these types, and what these names mean; and the methods whose code came from a generator. An image has to know.
+const QUESTIONS, ASKED, GENERATED = Base.IdSet{Any}(), Set{Tuple{Module,Symbol}}(), Base.IdSet{Method}()
+question(@nospecialize(tt)) = (tt isa Type && push!(QUESTIONS, tt); nothing)
 loan(kind::Symbol, @nospecialize(what)) = (LOANS[(kind, what)] = get(LOANS, (kind, what), 0) + 1; nothing)
 
 struct Unset end
@@ -91,11 +94,14 @@ end
 "The code that this call runs; or the match, if only a generator makes the code of that method."
 function code_for(@nospecialize(f), args::Vector{Any}, w::UInt)
     tt = Tuple{Core.Typeof(f),Any[Core.Typeof(a) for a in args]...}
+    question(tt)
     codes = get!(IdDict{Any,Any}, CODES, w)
     known = get(codes, tt, nothing)
+    known isa Core.MethodMatch && push!(GENERATED, known.method)
     known === nothing || return known
     m = choose(tt, w)
     m === nothing && throw(MethodError(f, (args...,), w))
+    only_generated(m.method) && push!(GENERATED, m.method)
     codes[tt] = only_generated(m.method) ? m : code_of(m.method, m.sparams)
 end
 
@@ -128,7 +134,7 @@ function enter_thunk!(st, info::Core.CodeInfo)
 end
 
 is_in_world(@nospecialize(f)) =
-    f isa Function && nameof(f) in (:_invoke_in_world, :invoke_in_world, :_call_in_world, :_call_in_world_total)
+    f isa Core.Builtin && nameof(f) in (:_invoke_in_world, :invoke_in_world, :_call_in_world, :_call_in_world_total)
 
 """
 What rc1's inference answered. An image that held all of inference would be too large for a checker, so it has this in the place of
@@ -152,7 +158,12 @@ module Recorded
         end
         nothing
     end
-    note!(asked, @nospecialize(type)) = (find(asked) === nothing && (ANSWERS.first = Answer(asked, type, ANSWERS.first)); nothing)
+    # There's one answer for all worlds. If a definition changes it, it's `Any`, which is always true
+    function note!(asked, @nospecialize(type))
+        a = find(asked)
+        a === nothing ? (ANSWERS.first = Answer(asked, type, ANSWERS.first)) : a.type === type || (a.type = Any)
+        nothing
+    end
     # A program may ask about what it has just made. No image can hold that question, and `Any` is always true
     return_type(asked...) = (a = find(asked); a === nothing ? Any : a.type)
 end
@@ -204,6 +215,8 @@ function call!(st, fr, @nospecialize(f), args::Vector{Any}, w::UInt)
             return store!(fr, intrinsic(f, args))
         elseif f isa Core.Builtin
             loan(:builtin, f)
+            f === applicable && question(Tuple{map(Core.Typeof, args)...})
+            names_asked(args)
             return store!(fr, in_world(w, f, args...))
         elseif f === Core.Compiler.return_type
             loan(:handed_over, :return_type)
@@ -226,10 +239,19 @@ function call!(st, fr, @nospecialize(f), args::Vector{Any}, w::UInt)
     end
 end
 
+names_asked(args) = length(args) > 1 && args[1] isa Module && args[2] isa Symbol && push!(ASKED, (args[1], args[2]))
+
 function invoke!(st, fr, @nospecialize(f), @nospecialize(which), args::Vector{Any}, w::UInt)
-    m = which isa Method ? which :
-        which isa Type ? choose(Tuple{Core.Typeof(f),which.parameters...}, w).method :
-        return store!(fr, Core.invoke(f, which, args...))
+    if !(which isa Method)
+        # rc1 says what's wrong with the types
+        which isa Type && Base.unwrap_unionall(which) <: Tuple && Tuple{Any[Core.Typeof(a) for a in args]...} <: which || return store!(fr, Core.invoke(f, which, args...))
+        f isa Core.Builtin && return call!(st, fr, f, args, w)
+        asked = Tuple{Core.Typeof(f),which.parameters...}
+        question(asked)
+        found = choose(asked, w)
+        found === nothing && throw(MethodError(f, which, w))
+    end
+    m = which isa Method ? which : found.method
     tt = Tuple{Core.Typeof(f),Any[Core.Typeof(a) for a in args]...}
     _, sparams = ccall(:jl_type_intersection_with_env, Any, (Any, Any), tt, m.sig)::Core.SimpleVector
     only_generated(m) && return call!(st, fr, P.generated, to_generate(m, sparams, f, args, w), max(w, SINCE))
@@ -314,6 +336,8 @@ function foreign_call!(st, fr, s::Expr)
     roots = Any[value(fr, a) for a in s.args[6+n:end]]
     c = c_symbol(name)
     loan(:c_function, c)
+    names_asked(args)
+    c in (:jl_gf_invoke_lookup, :jl_gf_invoke_lookup_worlds, :jl_method_lookup_by_tt, :jl_matching_methods) && question(args[1])
     c === :jl_finalize_th && return call!(st, fr, P.finalize_object, args[2:2], fr.world)
     c === :jl_task_get_next && return call!(st, fr, P.next_task, args, fr.world)
     c === :jl_gensym && return call!(st, fr, P.gensym, Any[], fr.world)

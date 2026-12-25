@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Runs many small programs on the definition, in the checker, and compares how each ends with rc1.
+"""Runs many small programs on the definition, in the checker, and compares how each ends, and what it writes, with rc1.
 
     tools/compare.py PROGRAMS.jl WORKDIR [PART]     PROGRAMS.jl has functions `t001()`, `t002()`, ..., and whatever they need
 
 The programs are split into parts of 20, which are exported and run side by side, 6 at a time (NPROC). PART picks one of them, from 1.
 The definition is the one around this file, or the folder that DEFINITION names, such as a commit written out with `git archive`.
-Needs Julia 1.14.0-rc1 (JULIA) and AnTT (as check.sh finds it). Prints each program that ends otherwise than in rc1, and a count.
+Needs Julia 1.14.0-rc1 (JULIA) and AnTT (as check.sh finds it).
+
+**A program counts as right only if the checker prints a 1 for it.** Everything else is named: it ends otherwise, it writes otherwise, it stops and says
+why, it isn't over after so many moves (MOVES), or the checker gave no answer in time (LIMIT, in seconds).
 """
 import hashlib, json, os, pathlib, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -14,8 +17,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 D = HERE.parent
 SRC = pathlib.Path(os.environ.get("DEFINITION", D)) / "src"
 JULIA = os.environ.get("JULIA", os.path.expanduser("~/.local/opt/julia-1.14.0-rc1/bin/julia"))
-NPROC, SIZE, TERM = int(os.environ.get("NPROC", 6)), 20, 1
-MOVES, LIMIT = int(os.environ.get("MOVES", 20000)), int(os.environ.get("LIMIT", 40))       # of one program: moves, and seconds
+NPROC, SIZE = int(os.environ.get("NPROC", 6)), 20
+MOVES, LIMIT = int(os.environ.get("MOVES", 1000000)), int(os.environ.get("LIMIT", 100))       # of one program: moves, and seconds
 source, work = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).resolve()
 only = int(sys.argv[3]) if len(sys.argv) > 3 else None
 
@@ -62,36 +65,136 @@ ENV = dict(os.environ, ANTT_CACHE_DIR=str(work / "cache"))
 ANTT = os.environ.get("ANTT", os.path.expanduser("~/.local/share/rattle-toolchains/3237c149/antt"))
 
 EXPORTER = "".join((D / f).read_text() for f in ("tools/export.jl", "tools/toy.jl", "tools/known.txt", "prelude/Prelude.jl"))
-RUNNER = '''from Prim.Native.Nat use ℕ, suc
-from std.Bool use Bool, cond, false
+RUNNER = '''from Prim.Native.Nat use ℕ, suc, zero, ◌*◌
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
-from std.Option use Option, some
-from julia.State use Ending, Ty, Val, ref, returned, struct, uncaught
-from julia.Types use same_ty, same_val
-from julia.Lists use from, upto
+from std.Option use Option, none, some
+from julia.State use
+    Cell, Datum, Ending, Request, State, Text, Ty, Val, Vals, answers, bytes, clock, empty, entropy, event, gap, more, named, number, quiet, read,
+    ref, returned, struct, system, type, typ, uncaught, write
+from julia.Known use String
+from julia.Types use alike, given, same_ty, same_val
+from julia.Lists use all_of, join, len, nth, same
+from julia.Maps use get, same_ref
 from julia.Choice use ours
-from julia.Run use booted, quietly
-from many.%(name)sImage use calls, image, throws
+from julia.Rows use Judge, nobody, unsettled
+from julia.Run use booted
+from julia.Step use move
+from julia.Meaning use view
+from julia.Driven use asked
+from many.%(name)sImage use calls, image, throws, without_method
 
-abbrev pub ending : Val → Option Ending
-ending f = (quietly ours %(moves)d (booted image f [])).over
+-- ---- The judge: ours. But where it finds no method, the image may only lack it. rc1 has said for which calls there is none.
 
-abbrev right : Option Ending → Val → Bool
-right (some (returned a)) v = same_val a v
-right _ v = false
+abbrev same_all : List Ty → List Val → Bool
+same_all [] [] = true
+same_all (t ∷ ts) (typ u ∷ us) = same_ty t u && same_all ts us
+same_all _ _ = false
 
-abbrev thrown : Option Ending → Ty → Bool
-thrown (some (uncaught (struct t _))) u = same_ty t u
-thrown (some (uncaught (ref t _))) u = same_ty t u
-thrown _ u = false
+abbrev among : List Ty → List Ty → Bool
+among ts [] = false
+among ts (named n us ∷ l) = same_all ts (given us) || among ts l
+among ts (_ ∷ l) = among ts l
 
-abbrev wrong : ℕ → List (Val × Val) → List (ℕ × Option Ending)
-wrong n [] = []
-wrong n ((f, v) ∷ l) = let e = ending f in cond (right e v) (wrong (suc n) l) ((n, e) ∷ wrong (suc n) l)
+-- the type of something that the program has made while it ran: all its methods are here
+abbrev made_here : List Ty → Bool
+made_here (named n ps ∷ ts) = leb (len image.defs.types) n
+made_here (type (typ (named n ps)) ∷ ts) = leb (len image.defs.types) n
+made_here _ = false
 
-abbrev wrong_throws : ℕ → List (Val × Ty) → List (ℕ × Option Ending)
-wrong_throws n [] = []
-wrong_throws n ((f, v) ∷ l) = let e = ending f in cond (thrown e v) (wrong_throws (suc n) l) ((n, e) ∷ wrong_throws (suc n) l)
+abbrev careful : Judge
+careful = record ours { choose = λ D w ts. elim (ours.choose D w ts) [
+    nobody ↦ cond (among ts without_method || made_here ts) nobody (unsettled MISSING)
+  | c ↦ c
+  ] }
+  where
+    MISSING : Text
+    MISSING = %(missing)s
+
+-- ---- The host: it takes what is written, has nothing to read, a clock that goes on by a second each time, and no other news.
+
+abbrev host : ℕ → Request → Datum
+host k (write fd bs) = number (len bs)
+host k (read fd n) = bytes []
+host k clock = number (1000000000 * suc k)
+host k (entropy n) = bytes (all_of n 7)
+host k event = number 0
+host k (system x ds) = number (cond (same x %(time)s) %(now)d 0)
+
+-- Moves of the one thread, till it's over: how many were left, how often it asked, what it wrote to the streams 1 and 2, the last word first, and the state
+abbrev play : ℕ → ℕ → List Text → List Text → State → ℕ × List Text × List Text × State
+play zero k out err s = (0, out, err, s)
+play (suc n) k out err s = elim s.over [
+    some e ↦ (suc n, out, err, s)
+  | none ↦ elim (asked (view s)) [
+      some q ↦ let after = move careful 0 (answers (host k q)) s in elim q [
+        write fd bs ↦ cond (leb fd 1) (play n (suc k) (bs ∷ out) err after) (play n (suc k) out (bs ∷ err) after)
+      | _ ↦ play n (suc k) out err after
+      ]
+    | none ↦ play n k out err (move careful 0 quiet s)
+    ]
+  ]
+
+abbrev all_said : List Text → Text → Text
+all_said [] x = x
+all_said (y ∷ ys) x = all_said ys (join y x)
+
+-- ---- Is it what rc1 says? Strings are compared by their letters, and an expected gap is what can't be compared.
+
+abbrev letters : List Cell → List Cell → Bool
+letters [] [] = true
+letters (some v ∷ a) (some w ∷ b) = same_val v w && letters a b
+letters _ _ = false
+
+abbrev same_string : State → Val → Val → Bool
+same_string s (ref t r) (ref u q) = same_ty t u && (same_ref r q || (alike String t && elim (get r s.heap) [
+    some a ↦ elim (get q s.heap) [ some b ↦ letters a.cells b.cells | none ↦ false ]
+  | none ↦ false
+  ]))
+same_string s v w = same_val v w
+
+abbrev mutual
+  as_expected : State → Val → Val → Bool
+  as_expected s (struct t vs) (struct u ws) = same_ty t u && all_expected s vs ws
+  as_expected s v w = same_string s v w
+
+  all_expected : State → Vals → Vals → Bool
+  all_expected s (more v vs) (more w ws) = as_expected s v w && all_expected s vs ws
+  all_expected s (more v vs) (gap ws) = all_expected s vs ws
+  all_expected s (gap vs) (gap ws) = all_expected s vs ws
+  all_expected s empty empty = true
+  all_expected s vs ws = false
+
+abbrev from_cells : List Cell → Vals
+from_cells [] = empty
+from_cells (some v ∷ cs) = more v (from_cells cs)
+from_cells (none ∷ cs) = gap (from_cells cs)
+
+abbrev right : State → Ending → Val → Bool
+right s (returned v) w = as_expected s v w
+right s _ w = false
+
+abbrev thrown : State → Ending → Val → Bool
+thrown s (uncaught (ref t r)) (struct u ws) = same_ty t u && elim (get r s.heap) [ some o ↦ all_expected s (from_cells o.cells) ws | none ↦ false ]
+thrown s (uncaught v) w = as_expected s v w
+thrown s _ w = false
+
+-- 1 as in rc1, 2 it ends otherwise, 3 it isn't over, 4 it writes otherwise, 0 there's no such program; how many moves were left; the ending; what it wrote
+abbrev Report : Type 0
+Report = ℕ × ℕ × Option Ending × Text × Text
+
+abbrev report : (State → Ending → Val → Bool) → Option (Val × Val × List ℕ × List ℕ) → Report
+report is none = (0, 0, none, [], [])
+report is (some (f, v, out, err)) = told (play %(moves)d 0 [] [] (booted image f []))
+  where
+    told : ℕ × List Text × List Text × State → Report
+    told (n, o, e, s) = elim s.over [
+        none ↦ (3, n, none, all_said o [], all_said e [])
+      | some x ↦ cond (is s x v)
+          (cond (same (all_said o []) out && same (all_said e []) err) (1, n, none, [], []) (4, n, some x, all_said o [], all_said e []))
+          (2, n, some x, all_said o [], all_said e [])
+      ]
 '''
 
 def readable(t):         # lists of byte numbers as text, the rest on one line
@@ -102,7 +205,7 @@ def readable(t):         # lists of byte numbers as text, the rest on one line
     return re.sub(r"\((?:\d+ ∷ )+\[\]\)", text, t)
 
 def listed(s, part):     # the notes of a list in the image: number -> program
-    i = s.index("abbrev pub %s :" % part); t = s[i:]; j = t.find("\n]"); t = t[:j if j >= 0 else 0]
+    i = s.index("\n%s = [" % part); t = s[i:]; t = t[:t.index("\n]")] if not t.startswith("\n%s = []" % part) else ""
     return len(re.findall(r"\n  \(", t)), dict((int(a), b) for a, b in re.findall(r"--  ?(\d+) (t\d+.*)", t))
 
 def one_part(p):
@@ -120,16 +223,29 @@ def one_part(p):
     if code == 0 and image.exists(): kept.write_text(key)
     if code != 0 or not image.exists(): return name, 0, 0, len(progs), [f"{name}: not exported ({err.strip().splitlines()[0][:200] if err.strip() else code})"], []
     left = [l.strip() for l in out.splitlines() if re.match(r"\s+t\d+", l)]
-    s = image.read_text(); runner = RUNNER % dict(name=name, moves=MOVES); terms = []
+    as_term = lambda t: "(" + " ∷ ".join(map(str, t.encode())) + " ∷ [])"
+    now = int.from_bytes(__import__("struct").pack(">d", 1.8e9), "big")
+    s = image.read_text(); terms = []
+    runner = RUNNER % dict(name=name, moves=MOVES, now=now, time=as_term("time"), missing=as_term("this image has no method for the call, and rc1 may have one"))
     notes = {}
-    for part, f in (("calls", "wrong"), ("throws", "wrong_throws")):
+    for part, f in (("calls", "right"), ("throws", "thrown")):
         k, notes[part] = listed(s, part)
-        for i in range(0, k, TERM):
-            terms.append(f"{part}_{i}"); runner += f"\nabbrev pub {part}_{i} : List (ℕ × Option Ending)\n{part}_{i} = {f} {i} (upto {TERM} (from {i} {part}))\n"
+        for i in range(k):
+            terms.append(f"{part}_{i}"); runner += f"\nabbrev pub {part}_{i} : Report\n{part}_{i} = report {f} (nth {part} {i})\n"
     (project / "src" / f"Run{name}.antt").write_text(runner)
     return name, sum(listed(s, x)[0] for x in ("calls", "throws")), terms, len(progs), left, notes
 
-total = bad = 0
+KINDS = {"as in rc1": 0, "end otherwise": 0, "write otherwise": 0, "stop and say why": 0, "aren't over after the moves": 0, "no answer in time": 0}
+def judge(out):          # what the checker printed for one program: its kind, and what to show
+    m = re.match(r"\s*\((\d+), (\d+), (.*)\)\s*$", re.sub(r"\b(?:julia\.State|std\.Option|std\.List)\.", "", readable(out)))
+    if not m or m.group(1) not in "1234": return "no answer in time", out[:300]
+    rest = m.group(3)
+    if m.group(1) == "1": return "as in rc1", MOVES - int(m.group(2))
+    if m.group(1) == "3": return "aren't over after the moves", rest[-200:]
+    if m.group(1) == "4": return "write otherwise", rest[:400]
+    return ("stop and say why" if re.match(r"some \(+stops\b", rest) else "end otherwise"), rest[:400]
+
+total, moves = 0, []
 with ThreadPoolExecutor(NPROC) as pool:
     results = list(pool.map(one_part, parts))
     (project / "src" / "Lib.antt").write_text("".join(f"pub mod {r[0]}Image\npub mod Run{r[0]}\n" for r in results if r[2]))
@@ -138,18 +254,17 @@ with ThreadPoolExecutor(NPROC) as pool:
     for r in results: total += r[1]
     print(f"{total} programs to run", flush=True)
     done = 0
-    waiting = {pool.submit(run, [ANTT, "nf", "--whole", "--step-limit", "2000000000", f"src/Run{r[0]}.antt", t], project, LIMIT): (r, t) for r in results if r[2] for t in r[2]}
+    waiting = {pool.submit(run, [ANTT, "nf", "--whole", "--step-limit", "200000000000", f"src/Run{r[0]}.antt", t], project, LIMIT): (r, t) for r in results if r[2] for t in r[2]}
     for w in as_completed(waiting):
         (r, t), (code, out, err) = waiting[w], w.result()
-        part, first = t.split("_"); done += 1
-        if done % 25 == 0: print(f"... {done} done, {bad} otherwise", flush=True)
-        notes = r[5][part]
-        if not out.strip():
-            for k in range(int(first), int(first) + TERM):
-                if k in notes: bad += 1; print(f"{r[0]} {notes[k][:100]}\n      no answer: {err.strip()[-160:]}", flush=True)
-            continue
-        for m in re.finditer(r"\((\d+), (some \(|none)((?:(?!\(\d+, (?:some|none)).)*)", readable(out).replace("julia.State.", "")):
-            bad += 1; print(f"{r[0]} {notes.get(int(m.group(1)), t)[:110]}\n      {(m.group(2) + m.group(3))[:330]}", flush=True)
+        part, i = t.split("_"); done += 1
+        kind, shown = judge(out) if out.strip() else ("no answer in time", err.strip()[-160:])
+        KINDS[kind] += 1
+        if kind == "as in rc1": moves.append(shown)
+        else: print(f"{kind.upper()}: {r[0]} {r[5][part].get(int(i), t)[:130]}\n      {shown}", flush=True)
+        if done % 25 == 0: print(f"... {done} done, {KINDS['as in rc1']} as in rc1", flush=True)
 for r in results:
     for l in r[4]: print("left out:", l[:200])
-print(f"{total} programs ran, {total - bad} end as in rc1, {bad} otherwise; {sum(r[3] for r in results) - total} left out")
+assert sum(KINDS.values()) == total, "each program is counted once"
+print(f"{total} programs ran: " + ", ".join(f"{n} {k}" for k, n in KINDS.items() if n or k == "as in rc1") + f"; {sum(r[3] for r in results) - total} left out" +
+    (f"; the longest took {max(moves)} moves" if moves else ""))

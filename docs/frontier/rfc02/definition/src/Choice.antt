@@ -310,6 +310,56 @@ open_still e (typ (type (typ (var v)))) = elim (found (var_ref v) e) [ some b �
     untold b = elim b.pin [ some x ↦ false | none ↦ elim (join b.contains b.above) [ [] ↦ true | t ∷ ts ↦ false ] ]
 open_still e y = false
 
+-- ---- `Type{X}` against the kinds, which are `DataType` and its like
+
+-- The members of `Type{X}` are all types that equal X, however they are written: `Int` is a DataType, but `(S where Int<:S<:Int)` equals it and is a
+-- UnionAll. So `Type{Int} <: DataType` is false and `Type{Int} <: Union{DataType, UnionAll}` is true. For the common forms of X these are the kinds
+-- that such a type can have; where rc1's rule goes further, nobody can tell here.
+
+-- Is `r` a parameter by itself, once, and in no other one?
+abbrev pub stands_once : Ref → Bool → List Val → Bool
+stands_once r seen [] = seen
+stands_once r seen (typ (var v) ∷ ps) = cond (same_ref r (var_ref v)) (not seen && stands_once r true ps) (stands_once r seen ps)
+stands_once r seen (p ∷ ps) = not (any_free_val (same_ref r) [] p) && stands_once r seen ps
+
+-- like `Vector`, or `Dict{Int}`: only other `where`s equal it
+abbrev pub is_wrapper : List Var → Ty → Bool
+is_wrapper vs (every v t) = is_wrapper (v ∷ vs) t
+is_wrapper vs (named n ps) = not (eqb n K.Tuple′) && all_once vs
+  where
+    all_once : List Var → Bool
+    all_once [] = true
+    all_once (v ∷ us) = is_bottom (lower v) && not (open_ty [] (upper v)) && stands_once (var_ref v) false (given ps) && all_once us
+is_wrapper vs t = false
+
+abbrev pub is_nominal : Ty → Bool
+is_nominal (named n ps) = not (eqb n K.Tuple′ || alike K.TypeofBottom (named n ps)) && not (open_ty [] (named n ps))
+is_nominal t = false
+
+abbrev pub all_nominal : List Ty → Bool
+all_nominal [] = true
+all_nominal (t ∷ ts) = is_nominal t && all_nominal ts
+
+abbrev pub within_kinds : List Binder → Ty → (Ty → Bool) → Answer
+within_kinds e x has = cond (has K.AnyType) (yes e) (cond (is_bottom x) (told (has K.TypeofBottom)) (cond (not (has K.UnionAll)) no (of_form x)))
+  where
+    told : Bool → Answer
+    told b = cond b (yes e) no
+    needs : Ty → Bool → Answer
+    needs k sure = cond (not (has k)) no (cond sure (yes e) (can't_tell "which kinds the types have that equal a parameter of `Type`"))
+    of_form : Ty → Answer
+    of_form (named n ps) = needs K.DataType (is_nominal (named n ps))
+    of_form (union a b) = needs K.Union (all_nominal (members (union a b) []))
+    of_form (every v t) = needs K.UnionAll (is_wrapper [] (every v t))
+    of_form (type (typ t)) = needs K.TypeEq (is_nominal t)
+    of_form (only t) = needs K.TypeEgal true
+    of_form (var v) = no
+    of_form t = needs K.UnionAll false
+
+abbrev pub is_one_of : List Ty → Ty → Bool
+is_one_of [] k = false
+is_one_of (t ∷ ts) k = alike k t || is_one_of ts k
+
 -- The left side is taken apart first, since the answer has to be yes whatever it stands for.
 abbrev pub below_by : Ask → Defs → List Binder → Ty → Ty → Answer
 below_by J D e a (var v) = below_var J e a v
@@ -318,10 +368,14 @@ below_by J D e (union a a') b = and_then (J.below e a b) (λ e'. J.below e' a' b
 below_by J D e (every v a) b = below_every J e v a b
 below_by J D e (var u) (every v b) = or_try (below_open J D e (var u) v b) (J.below e (upper u) (every v b))
 below_by J D e a (every v b) = below_open J D e a v b
-below_by J D e a (union b b') =
-  or_try (into J e a (closed_first (split e (members (union b b') [])))) (elim a [ var v ↦ J.below e (upper v) (union b b') | _ ↦ no ])
+below_by J D e a (union b b') = or_try (into J e a (closed_first (split e (members (union b b') [])))) (elim a [
+    var v ↦ J.below e (upper v) (union b b')
+  | type x ↦ elim x [ typ t ↦ within_kinds e t (is_one_of (members (union b b') [])) | _ ↦ no ]
+  | _ ↦ no
+  ])
 below_by J D e (var v) b = J.below e (upper v) b
 below_by J D e (type x) (type y) = J.equal e x y
+below_by J D e (type (typ t)) b = within_kinds e t (is_one_of (b ∷ []))
 below_by J D e (type x) b = no
 below_by J D e (only x) (type y) = J.equal e x y
 below_by J D e (only x) (only y) = cond (same_val x y) (yes e) no

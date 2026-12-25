@@ -86,3 +86,18 @@ t055() = Base.issingletontype(W55), isdefined(W55, :instance), W55.instance === 
 L(f, xs...) = Base.invokelatest(f, xs...)
 t056() = L(invoke, tuple, Tuple{Int}, 1), L(invoke, isa, Tuple{Int,DataType}, 1, Int), E(() -> L(invoke, identity, Any, 1)), E(() -> L(invoke, tuple, Tuple{Int}, 1.5)), E(() -> L(invoke, identity, Tuple{Int,Int}, 1, 2))
 t057() = E(() -> L(Core.compilerbarrier, :bad, 1)), E(() -> L(Core.invoke_in_world, 5, identity, 1)), E(() -> L(Core._task, identity, -1)), E(() -> L(Core.memoryrefoffset, 1)), E(() -> L(Core.define_method, Main, :f57, 1, 1))
+
+# vectors and memories whose elements are small unions: a reference into them holds a number and no pointer
+t058() = (v = Union{Int,Missing}[1, missing]; push!(v, 3); (length(v), v[1], v[2] === missing, v[3]))
+t059() = (v = Union{Int,Missing}[1, missing]; w = copy(v); w[1] = 5; (v[1], w[1], w[2] === missing))
+t060() = (v = Union{Nothing,Float64}[1.5, nothing]; append!(v, [nothing, 2.5]); (length(v), v[4], v[3] === nothing))
+t061() = (v = [1, missing, 3]; (sum(skipmissing(v)), eltype(v)))
+t062() = (m = Memory{Union{Int8,Nothing}}(undef, 3); m[1] = nothing; m[2] = Int8(5); m[3] = Int8(7); n = copy(m); (n[1] === nothing, n[2], n[3]))
+t063() = (v = Union{Int,Missing}[1, missing, 3, missing]; deleteat!(v, 1); insert!(v, 2, 9); pop!(v); (length(v), v[1] === missing, v[2], v[3]))
+t064() = (v = Vector{Union{Int8,Int16}}(undef, 2); v[1] = Int8(3); v[2] = Int16(300); w = [v; Int8(1)]; (w[2], typeof(w[2]), typeof(w[3])))
+t065() = (v = Union{Int,Missing}[1, missing, 3]; resize!(v, 5); v[5] = 7; empty!(v); push!(v, missing); (length(v), v[1] === missing))
+t066() = (v = Union{Int,Missing}[missing, 2]; w = collect(reverse(v)); (w[1], w[2] === missing, any(ismissing, w), coalesce(v[1], 0)))
+# the shown names of nameless functions, and an inner function
+t067() = nameof(x -> x)
+t068() = (h(y) = y; (nameof(h), h(3)))
+t069() = (f = (x -> y -> x + y); (nameof(f(1)), f(1)(2)))

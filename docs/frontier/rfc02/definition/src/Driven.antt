@@ -18,7 +18,7 @@ from julia.Moves use Tidy, either, tidy_put
 from julia.Tasks use Dice
 from julia.Step use Deed, does, gives_way, goes_on, move, outcome, picks, settled
 from julia.Run use booted_with
-from julia.Meaning use Engine, Sight, ended, heard, over_stays, request_of, run, view, waits, wants
+from julia.Meaning use Engine, Sight, ended, heard, heard_at, over_stays, request_of, run, view, waits, wants
 
 -- ---- A host, and a run with it
 
@@ -37,8 +37,11 @@ asked (waits (q ∷ qs)) = q
 asked _ = none
 
 -- What the next move gets from this host: the answer, if the thread waits for one, and else nothing.
+abbrev pub input_at : Host → Talk → Sight → Input
+input_at W said v = elim (asked v) [ some q ↦ answers (W said q) | none ↦ quiet ]
+
 abbrev pub input_for : Host → Talk → State → Input
-input_for W said s = elim (asked (view s)) [ some q ↦ answers (W said q) | none ↦ quiet ]
+input_for W said s = input_at W said (view s)
 
 -- **`n` moves of the one thread with this host:** what was said by then, and the state.
 abbrev pub drive : Judge → Host → ℕ → Talk × State → Talk × State
@@ -66,13 +69,14 @@ pub record Ready (J : Judge) (s : State) : Type 1 where
   pub start : engine.Own
   pub right : engine.decode start ≡ s
 
--- `n` moves of its own. Each may be many of the definition's.
+-- `n` moves of its own. Each may be many of the definition's. The host goes by what the engine itself shows.
 abbrev pub drives : {J : Judge} (E : Engine J) → Host → ℕ → Talk × E.Own → Talk × E.Own
 drives E W zero (said, e) = (said, e)
-drives E W (suc n) (said, e) = let u = input_for W said (E.decode e) in drives E W n (join said (heard (E.decode e) 0 u), E.go e (0, u))
+drives E W (suc n) (said, e) = let u = input_at W said (E.shows e) in drives E W n (join said (heard_at u 0 (E.shows e)), E.go e (0, u))
 
--- What it said by then, and the state that it stands for. The theorems see an engine only through `decode`: its words, too, are read off the
--- states that it stands for. That it really wrote them is for the engine to show.
+-- What it said by then, and what it shows; and the state that it stands for
+abbrev pub tells : {J : Judge} (E : Engine J) → Talk × E.Own → Talk × Sight
+tells E (said, e) = (said, E.shows e)
 abbrev pub stands : {J : Judge} (E : Engine J) → Talk × E.Own → Talk × State
 stands E (said, e) = (said, E.decode e)
 
@@ -233,7 +237,7 @@ mod _ (J : Judge) (W : Host) where
     let (k, leads) = quiet_on (E.extra e (0, u)) said' s' o' in
     let there : drive J W k (said', s') ≡ (said', E.decode e') = leads ∙ ap (λ s. (said', s)) (sym (E.right e (0, u))) in
     let (m, more, same) = stays_on E n said' e' (rw (ap (λ p. p.1) there) at (one_on k said' s' o')) in
-    (suc (k + m), omega (more), same ∙ rw (← there) (drive_on k m (said', s')))
+    (suc (k + m), omega (more), rw (E.seen e) (same ∙ rw (← there) (drive_on k m (said', s'))))
 
 -- ---- The theorems
 
@@ -246,6 +250,13 @@ mod _ (J : Judge) (W : Host) (s : State) where
   abbrev pub gets_to : Ready J s → ℕ → Talk × State
   gets_to A n = stands A.engine (drives A.engine W n ([], A.start))
 
+  -- What the host has heard from it by then, and what it sees of it: both by what the engine itself shows
+  abbrev pub tells_host : Ready J s → ℕ → Talk × Sight
+  tells_host A n = tells A.engine (drives A.engine W n ([], A.start))
+
+  told : (A : Ready J s) (n : ℕ) → tells_host A n ≡ sees (gets_to A n)
+  told A n = ap (λ v. ((gets_to A n).0, v)) (A.engine.seen _)
+
   -- For a program, `s` is `booted im f vs`, and `one` is `one_at_first _ im f vs`.
   mod _ (one : OneThread s) where
     -- **An engine is always on the run,** and at least as far as it has made moves.
@@ -254,24 +265,24 @@ mod _ (J : Judge) (W : Host) (s : State) where
 
     -- **If an engine has ended, so does the run:** after the same words, and in the same way.
     pub honest : (A : Ready J s) (n : ℕ) (said : Talk) (x : Ending)
-        → sees (gets_to A n) ≡ (said, ended x)
+        → tells_host A n ≡ (said, ended x)
         → (m : ℕ) × (sees (the_run m) ≡ (said, ended x))
-    honest A n said x e = let (m, _, same) = on_the_run A n in (m, ap sees (sym same) ∙ e)
+    honest A n said x e = let (m, _, same) = on_the_run A n in (m, ap sees (sym same) ∙ sym (told A n) ∙ e)
 
     -- **If the run has ended after `n` moves, so has every engine** after `n` of its own: after the same words, and in the same way.
     pub finishes : (A : Ready J s) (n : ℕ) (said : Talk) (x : Ending)
         → sees (the_run n) ≡ (said, ended x)
-        → sees (gets_to A n) ≡ (said, ended x)
-    finishes A n said x e = let (m, more, same) = on_the_run A n in ap sees (same ∙ later J W n m _ x more (ap (λ p. p.1) e)) ∙ e
+        → tells_host A n ≡ (said, ended x)
+    finishes A n said x e = let (m, more, same) = on_the_run A n in told A n ∙ ap sees (same ∙ later J W n m _ x more (ap (λ p. p.1) e)) ∙ e
 
     -- **What an engine has said is a beginning of what the run says,** from some move on.
-    pub beginning_of : (A : Ready J s) (n : ℕ) → (m : ℕ) × ((k : ℕ) → m ≤ k → Begins (gets_to A n).0 (the_run k).0)
+    pub beginning_of : (A : Ready J s) (n : ℕ) → (m : ℕ) × ((k : ℕ) → m ≤ k → Begins (tells_host A n).0 (the_run k).0)
     beginning_of A n = let (m, _, same) = on_the_run A n in (m, λ k more. rw (ap (λ p. p.0) same) (says_on J W m k _ more))
 
     -- **Two engines that have both ended said the same and ended the same,** however much room each of them had.
     pub agree : (A B : Ready J s) (n k : ℕ) (said said' : Talk) (x x' : Ending)
-        → sees (gets_to A n) ≡ (said, ended x)
-        → sees (gets_to B k) ≡ (said', ended x')
+        → tells_host A n ≡ (said, ended x)
+        → tells_host B k ≡ (said', ended x')
         → (said ≡ said') × (x ≡ x')
     agree A B n k said said' x x' e e' =
       let (a, ea) = honest A n said x e in
