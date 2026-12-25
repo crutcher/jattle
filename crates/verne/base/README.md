@@ -78,6 +78,18 @@ side, `moved-holds`, `move-holds-at`, `moves-holds` (`held_in`: the old slots' e
 `pos-range`, `dist-pos`, `pos-before`, `at-set-same`, `at-set-ne`, `keep-nonzero`, `nfull-set`,
 `nfull-le`, `nfull-lt`, `cnt` and `cnt-all`, `tablesz-ge`.
 
+[`lemmas/SlotInsert.antt`](lemmas/SlotInsert.antt), exported as `Rattle.base.specs.Lemmas.SlotInsert`
+(#2160, part 3): `insert-law` (and `insert-ok`, for any number of tries): `insert` of an entry whose
+hash is the key's into a well-formed table gives a well-formed table, and `ins_ok` says what it holds.
+With `Added`, the old entries and the new one, and no entry held before passed the test with the hash
+(`plus`, `absent`). With `Existing x`, the same entries (`same`), `x` among them, passing the test.
+`probe`'s answers: `probe-free` (`free_at`: a slot that isn't full, reached from the key's home slot
+within the new `maxprobe` over slots that aren't empty, from `probe1-free`, `probe2-free` and
+`empty-case`), `probe-absent` (after a free answer no full slot holds the key, by `probe1-find` and
+`find-complete`), `probe-found`. `put-wf`, `put-holds`, `wf-raise`, `settle-wf` (with `grown-room`
+and `tablesz-ge-x`), `rehash-size`, and the branches `ins-at`, `ins-full`, `ins-free-settle`,
+`ins-first`.
+
 ## How it is checked
 
 - **Proofs:** `same` returns exactly `specs.identical`. Two planted bugs were refused when it was
