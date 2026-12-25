@@ -53,6 +53,23 @@ class Comparing(unittest.TestCase):
         v = code([], "Main.f", "Main.g", "%2(Int64(0x1))")
         self.assertEqual(ip.compare_code(j, v), [(0, 0), (1, 1)])
 
+    def test_an_operand_made_by_a_rejected_statement_is_no_match(self):
+        # #1615: the second calls don't pair (their slots can't pair one to one), so the two `%2`s are
+        # different values, and `return %2` doesn't match either.
+        f = ("g", "Main", "f")
+
+        def raw(k):
+            return (["#self#", "", ""], [("call", (f, ("slot", 2))), ("call", (f, ("slot", k))), ("return", ("ssa", 2))])
+
+        self.assertEqual(ip.compare_code(raw(3), raw(2)), [(0, 0)])
+        self.assertEqual(ip.compare_code(raw(3), raw(3)), [(0, 0), (1, 1), (2, 2)])
+
+    def test_a_jump_to_a_rejected_statement_falls_through_to_the_next_pair(self):
+        # The jump's target pair is dropped in the first round; the check runs again until none drops.
+        j = code(["", ""], "goto #3", "_1 = true", "_2 = true", "return %3")
+        v = code([""], "goto #3", "_1 = true", "_1 = true", "return %3")
+        self.assertEqual(ip.compare_code(j, v), [(0, 0), (1, 1)])
+
     def test_named_slots_compare_by_name(self):
         self.assertEqual(ip.compare_code(code(["a"], "_1"), code(["b"], "_1")), [])
         self.assertEqual(ip.compare_code(code(["", "a"], "_2"), code(["a"], "_1")), [(0, 0)])
@@ -80,6 +97,13 @@ class Scoring(unittest.TestCase):
         self.assertAlmostEqual(p, 2 / 3)
         self.assertEqual(t.julia_gap, {"latestworld": 1})
         self.assertEqual(t.same_slots, 1)
+
+    def test_a_rejected_operand_scores_below_parity(self):
+        # #1615's example, as answers: one statement of three matches.
+        t = ip.Tally()
+        jans = hexed("top\nslots #self#,,\nMain.f(_2)\nMain.f(_3)\nreturn %2\n")
+        vans = hexed("top\nslots #self#,,\nMain.f(_2)\nMain.f(_2)\nreturn %2\n")
+        self.assertAlmostEqual(ip.score_case(t, jans, vans, last_only=False), 1 / 3)
 
     def test_only_the_last_statement(self):
         t = ip.Tally()
