@@ -9,6 +9,7 @@ std=core,os,access,heap,global,alloc,std; crates=(); before=""
 for c in ${std//,/ }; do crates+=("$c=$bin/external/rattle+/library/$c/$c.rti$before"); before="$before,$c"; done
 all="${before#,}"
 crates+=("facts=$bin/crates/rattle/facts/facts.rti,$all" "nat=$bin/crates/math/nat/nat.rti,$all,facts"
+    "utf8=$bin/crates/util/utf8/utf8.rti,$all" "normalize=$bin/crates/util/normalize/normalize.rti,$all,utf8"
     "show=$bin/crates/rattle/show/show.rti,$all" "base=$bin/crates/verne/base/base.rti,$all,facts,nat,show")
 exec nice -n 19 "$rattle/build/rattle" build --unproved --threads 4 "$@" --crate-name kernel --output "$out" \
-    --library-crates "$std" "${crates[@]}" "kernel=$src/main.rt,base,$all"
+    --library-crates "$std" "${crates[@]}" "kernel=$src/main.rt,base,normalize,utf8,$all"

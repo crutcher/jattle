@@ -1,0 +1,209 @@
+//! `IdSet`'s table (idset.c and smallintset.c at v1.14.0-rc1): keys in the order they came, and an index of small integers by object id.
+
+use crate::kernel::{K, R};
+use crate::mem::Val;
+
+impl K {
+    fn idset_hash(&mut self, keys: u64, i: u64) -> R<u64> {
+        let k = if i < self.mem.ld(keys) { self.memory_word(keys, i) } else { 0 };
+        if k == 0 { Ok(0) } else { let v = self.unbox(k); self.object_id(v) }
+    }
+
+    fn index_width(&self, a: u64) -> u64 {
+        self.memory_layout(a).size
+    }
+
+    /// `jl_intref`
+    fn index_at(&self, a: u64, width: u64, i: u64) -> u64 {
+        let v = self.mem.ldn(self.mem.ld(a + 8) + width * i, width);
+        if v == (1u64 << (8 * width)) - 1 { 0 } else { v }
+    }
+
+    /// `smallintset_insert_`: 1 and the distance from the key's own place, or 0 if there was no room.
+    fn index_insert(&mut self, a: u64, hash: u64, value: u64) -> u64 {
+        let size = self.mem.ld(a);
+        if size <= 1 {
+            return 0;
+        }
+        let width = self.index_width(a);
+        let most = if size <= 1024 { 16 } else { size >> 6 };
+        let start = hash & (size - 1);
+        let mut i = start;
+        let mut n = 0;
+        loop {
+            if self.index_at(a, width, i) == 0 {
+                let at = self.mem.ld(a + 8) + width * i;
+                self.mem.stn(at, width, value);
+                return n + 1;
+            }
+            i = (i + 1) & (size - 1);
+            n += 1;
+            if n > most || i == start {
+                return 0;
+            }
+        }
+    }
+
+    fn index_rehash(&mut self, a: u64, keys: u64, size: u64, most: u64) -> R<u64> {
+        let old = self.mem.ld(a);
+        let width = self.index_width(a);
+        let mut most = most;
+        let mut i = 0;
+        while i < old {
+            most = most.max(self.index_at(a, width, i));
+            i += 1;
+        }
+        let mut size = size;
+        loop {
+            // jl_alloc_int_1d
+            let one = if most + 1 < 0xff { self.known.uint8 } else if most + 1 < 0xffff { self.known.uint16 } else { self.known.uint32 };
+            let new = self.new_index(one, size)?;
+            let mut i = 0;
+            while i < old {
+                let v = self.index_at(a, width, i);
+                if v != 0 {
+                    let h = self.idset_hash(keys, v - 1)?;
+                    if self.index_insert(new, h, v) == 0 {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if i == old {
+                return Ok(new);
+            }
+            size <<= 1;
+        }
+    }
+
+    fn new_index(&mut self, one: u64, size: u64) -> R<u64> {
+        let kind = self.sym("not_atomic");
+        let cpu = self.cpu_space()?;
+        let t = self.apply_type(self.known.genericmemory, &[kind, one, cpu])?;
+        // new memory of the kernel's is all zeros
+        Ok(self.new_memory(t, size)?.w)
+    }
+
+    /// `jl_smallintset_insert`
+    fn index_add(&mut self, a: u64, keys: u64, i: u64) -> R<u64> {
+        let mut a = a;
+        if i + 1 >= (1u64 << (8 * self.index_width(a))) - 1 {
+            let n = self.mem.ld(a);
+            a = self.index_rehash(a, keys, n, i + 1)?;
+        }
+        loop {
+            let h = self.idset_hash(keys, i)?;
+            let probe = self.index_insert(a, h, i + 1);
+            let size = self.mem.ld(a);
+            if probe != 0 {
+                if probe - 1 <= crate::modules::long_probe(size) {
+                    return Ok(a);
+                }
+                let step = crate::modules::sample_stride(size);
+                let width = self.index_width(a);
+                let (mut n, mut j) = (0, 0);
+                while j < size {
+                    n += (self.index_at(a, width, j) != 0) as u64;
+                    j += step;
+                }
+                if 2 * n * step <= size {
+                    return Ok(a);
+                }
+                return self.index_rehash(a, keys, size << 1, 0);
+            }
+            let new = if size < 32 { 32 } else if size >= 1 << 19 || size <= 1 << 8 { size << 1 } else { size << 2 };
+            a = self.index_rehash(a, keys, new, 0)?;
+        }
+    }
+
+    /// `jl_idset_put_key`: the keys with one more; `max` and `new` are where the program wants the new end and the key's place.
+    pub fn idset_put_key(&mut self, keys: u64, key: Val, max: u64, new: u64) -> R<u64> {
+        let key = self.boxed(key);
+        let mut keys = keys;
+        let n = self.mem.ld(keys);
+        let mut i = self.mem.ld(max);
+        self.mem.st(new, i);
+        if i == n {
+            // idset_compact
+            let data = self.mem.ld(keys + 8);
+            let (mut from, mut to, mut moved) = (0, 0, false);
+            while from < n {
+                let k = self.mem.ld(data + 8 * from);
+                if k != 0 {
+                    if from != to {
+                        moved = true;
+                        self.mem.st(data + 8 * to, k);
+                        self.mem.st(data + 8 * from, 0);
+                    }
+                    to += 1;
+                }
+                from += 1;
+            }
+            i = to;
+            if moved {
+                self.mem.st(new, 0u64.wrapping_sub(to).wrapping_sub(1));
+            }
+            if i >= n / 3 * 2 {
+                let size = if n < 4 { 4 } else { (n * 3) >> 1 };
+                let t = self.tag(keys);
+                let more = self.new_memory(t, size)?.w;
+                let to = self.mem.ld(more + 8);
+                let mut j = 0;
+                while j < i {
+                    self.mem.st(to + 8 * j, self.mem.ld(data + 8 * j));
+                    j += 1;
+                }
+                keys = more;
+            }
+        }
+        let data = self.mem.ld(keys + 8);
+        self.mem.st(data + 8 * i, key);
+        self.mem.st(max, i + 1);
+        Ok(keys)
+    }
+
+    /// `jl_idset_put_idx`: below zero, all of the first `-i` keys anew.
+    pub fn idset_put_idx(&mut self, keys: u64, index: u64, i: i64) -> R<u64> {
+        if i >= 0 {
+            return self.index_add(index, keys, i as u64);
+        }
+        let mut a = index;
+        let width = self.index_width(a);
+        let data = self.mem.ld(a + 8);
+        let mut j = 0;
+        while j < self.mem.ld(a) {
+            self.mem.stn(data + width * j, width, 0);
+            j += 1;
+        }
+        let n = i.wrapping_neg() as u64;
+        let mut j = 0;
+        while j < n {
+            if j < self.mem.ld(keys) && self.memory_word(keys, j) != 0 {
+                a = self.index_add(a, keys, j)?;
+            }
+            j += 1;
+        }
+        Ok(a)
+    }
+
+    /// `jl_idset_pop`: the place of a key that is no longer there, or -1.
+    pub fn idset_pop(&mut self, keys: u64, index: u64, key: Val) -> R<u64> {
+        let at = self.idset_find(keys, index, key)?;
+        if at == u64::MAX {
+            return Ok(at);
+        }
+        let width = self.index_width(index);
+        let data = self.mem.ld(index + 8);
+        let mut j = 0;
+        while j < self.mem.ld(index) {
+            if self.mem.ldn(data + width * j, width) == at + 1 {
+                self.mem.stn(data + width * j, width, (1u64 << (8 * width)) - 1);
+                break;
+            }
+            j += 1;
+        }
+        let keys_at = self.mem.ld(keys + 8);
+        self.mem.st(keys_at + 8 * at, 0);
+        Ok(at)
+    }
+}

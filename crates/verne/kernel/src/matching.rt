@@ -1,0 +1,155 @@
+//! What type inference and reflection ask of the method table (`jl_matching_methods`, gf.c): every method that a type of calls may
+//! reach, the most specific first. Where that order isn't clear the kernel gives up.
+
+use crate::dispatch::Choice;
+use crate::kernel::{K, R, IS_DISPATCH_TUPLE};
+use crate::mem::Val;
+use crate::{gave_up, not_supported};
+
+struct Match {
+    method: u64,
+    types: u64,
+    sparams: u64,
+    covers: bool,
+}
+
+impl K {
+    /// `make_method_match`
+    fn method_match(&mut self, m: &Match) -> u64 {
+        let o = self.mem.alloc(self.known.methodmatch, 32);
+        self.mem.st(o, m.types);
+        self.mem.st(o + 8, m.sparams);
+        self.mem.st(o + 16, m.method);
+        self.mem.st(o + 24, m.covers as u64);
+        o
+    }
+
+    /// `jl_matching_methods`: a vector of matches, or `nothing` if there are more than `limit` (below zero: no limit).
+    pub fn matching_methods(&mut self, types: u64, table: u64, limit: i32, ambiguous: bool, world: u64, from: u64, to: u64, ambig: u64) -> R<Val> {
+        if ambig != 0 {
+            self.mem.stn(ambig, 4, 0);
+        }
+        let u = self.unwrap_unionall(types);
+        if !self.is_tuple_type(u) || self.svec_len(self.type_params(u)) == 0 || self.param(u, 0) == self.bottom {
+            let v = self.vector_any(&[])?;
+            return Ok(self.obj(v));
+        }
+        if table != self.roots.nothing {
+            let name = self.sym("methodtable");
+            let core = self.obj(self.roots.core);
+            if self.get_global(core, name, world)?.w != table {
+                not_supported!("a method table other than Julia's own");
+            }
+        }
+        // The answer is only said to hold in this world, unless that is the newest, which it may hold after. C finds a wider range
+        // for some questions; nothing but the life of a cached answer hangs on it.
+        let first = self.run.added.iter().filter(|a| a.0 <= world).map(|a| a.0).max().unwrap_or(self.image_world.min(world));
+        if from != 0 && self.mem.ld(from) < first {
+            self.mem.st(from, first);
+        }
+        if to != 0 && world < self.world && self.mem.ld(to) > world {
+            self.mem.st(to, world);
+        }
+        let mut found = Vec::new();
+        if types == u && self.type_flags(u) & IS_DISPATCH_TUPLE != 0 {
+            let call = self.svec_items(self.type_params(u));
+            match self.choose(&call, world)? {
+                Choice::Found(method, sparams) => found.push(Match { method, types, sparams, covers: true }),
+                Choice::NoMethod => {}
+                Choice::Ambiguous => gave_up!("the methods for an ambiguous call"),
+            }
+        } else {
+            let near = self.reachable_methods(u, world);
+            for method in near {
+                let sig = self.mem.ld(method + 48);
+                if let Some(env) = self.match_type(types, sig)? {
+                    found.push(Match { method, types, sparams: env, covers: true });
+                    continue;
+                }
+                if self.has_empty_intersection(types, sig)? {
+                    continue;
+                }
+                let (t, env) = self.intersect_env(types, sig)?;
+                if t != self.bottom {
+                    found.push(Match { method, types: t, sparams: env, covers: false });
+                }
+            }
+            found = match self.sort_matches(found, limit, ambiguous)? {
+                Some(l) => l,
+                None => return Ok(self.nothing()),
+            };
+        }
+        if limit >= 0 && found.len() as i64 > limit as i64 {
+            return Ok(self.nothing());
+        }
+        let mut items = Vec::new();
+        for m in &found {
+            items.push(self.method_match(m));
+        }
+        let v = self.vector_any(&items)?;
+        Ok(self.obj(v))
+    }
+
+    /// The most specific first, and without those that earlier ones cover (`sort_mlmatches`), for sets with a clear order.
+    fn sort_matches(&mut self, found: Vec<Match>, limit: i32, ambiguous: bool) -> R<Option<Vec<Match>>> {
+        let n = found.len();
+        let mut left = found;
+        let mut out: Vec<Match> = Vec::new();
+        while left.len() > 0 {
+            // one that no other beats, the newest first, as the table is walked
+            let mut i = 0;
+            let mut pick = left.len();
+            while i < left.len() {
+                let mut j = 0;
+                let mut beaten = false;
+                while j < left.len() && !beaten {
+                    beaten = i != j && self.method_more_specific(left[j].method, left[i].method)?;
+                    j += 1;
+                }
+                if !beaten {
+                    pick = i;
+                    break;
+                }
+                i += 1;
+            }
+            if pick == left.len() {
+                gave_up!("an order among {} methods", n);
+            }
+            let m = left.remove(pick);
+            // a method that covers the question hides those that it beats; one that it doesn't is ambiguous with it
+            if m.covers {
+                for o in &left {
+                    if !self.method_more_specific(m.method, o.method)? {
+                        gave_up!("ambiguous methods for a type of calls");
+                    }
+                }
+                out.push(m);
+                break;
+            }
+            for o in &left {
+                let (a, b) = (m.types, o.types);
+                if !self.method_more_specific(m.method, o.method)? && !self.has_empty_intersection(a, b)? {
+                    gave_up!("ambiguous methods for a type of calls");
+                }
+            }
+            out.push(m);
+            if limit >= 0 && out.len() as i64 > limit as i64 {
+                return Ok(None);
+            }
+        }
+        let _ = ambiguous;
+        Ok(Some(out))
+    }
+
+    /// `jl_type_intersection_with_env`: the intersection, and the values of the second type's variables in it.
+    pub fn intersect_env(&mut self, a: u64, b: u64) -> R<(u64, u64)> {
+        if let Some(env) = self.match_type(a, b)? {
+            return Ok((a, env));
+        }
+        let r = self.intersect(a, b)?;
+        if r == self.bottom || b == self.unwrap_unionall(b) {
+            return Ok((r, self.roots.empty_svec));
+        }
+        gave_up!("the static parameters of an intersection")
+    }
+}

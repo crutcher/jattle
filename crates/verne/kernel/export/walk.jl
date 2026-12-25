@@ -238,7 +238,7 @@ const symbol_places = Set{UInt64}()
 field_bits(p::UInt64, n::Core.TypeName) = p == 0 ? p : copy_bytes(p, 4 * ((length(n.names) + 31) >> 5))
 copy_layout(p::UInt64) = p == 0 ? p : copy_bytes(p, layout_bytes(unsafe_load(Ptr{Layout}(p))))
 function copy_bytes(p::UInt64, n::Int)
-    get!(place, p) do
+    get!(place, p | 1) do
         at = room(UInt64(0), (n + 7) >> 3)
         put_bytes!(at, p, n)
         at
@@ -312,13 +312,25 @@ end
 
 # Tables that Julia has in C: Unicode's categories and widths as runs of code points (the first of each run, then its values), and what
 # the reader says of operators: a name, then 1 if it is one, 2 if it is a syntactic one, and its precedence from bit 8 on.
+# a loop, not a comprehension: that would leave a closure of this module in Base's caches
+function column(rows, i)
+    out = Memory{UInt8}(undef, length(rows))
+    for j in eachindex(rows); out[j] = rows[j][i]; end
+    out
+end
 function unicode_tables()
-    starts = UInt32[]; categories = UInt8[]; widths = UInt8[]
+    starts = UInt32[]; rows = NTuple{4, UInt8}[]; cases = UInt32[]
     for c in UInt32(0):UInt32(0x10ffff)
-        k = UInt8(ccall(:utf8proc_category, Cint, (UInt32,), c)); w = UInt8(ccall(:utf8proc_charwidth, Cint, (UInt32,), c))
-        (c == 0 || k != categories[end] || w != widths[end]) && (push!(starts, c); push!(categories, k); push!(widths, w))
+        # `utf8proc_property_t`: two bytes of bit fields after nine numbers and three fields of 16 bits
+        classes = unsafe_load(ccall(:utf8proc_get_property, Ptr{UInt8}, (UInt32,), c), 22)
+        row = (UInt8(ccall(:utf8proc_category, Cint, (UInt32,), c)), UInt8(ccall(:utf8proc_charwidth, Cint, (UInt32,), c)),
+               classes & 0x3f, classes >> 6)
+        (c == 0 || row != rows[end]) && (push!(starts, c); push!(rows, row))
+        u = ccall(:utf8proc_toupper, UInt32, (UInt32,), c); l = ccall(:utf8proc_tolower, UInt32, (UInt32,), c)
+        t = ccall(:utf8proc_totitle, UInt32, (UInt32,), c)
+        u == l == t == c || push!(cases, c, u, l, t)
     end
-    Core.svec(Memory{UInt32}(starts), Memory{UInt8}(categories), Memory{UInt8}(widths))
+    Core.svec(Memory{UInt32}(starts), column(rows, 1), column(rows, 2), column(rows, 3), column(rows, 4), Memory{UInt32}(cases))
 end
 function operator_table()
     out = Any[]

@@ -33,7 +33,10 @@ functions! {
     ModuleName "jl_module_name", ModuleParent "jl_module_parent", ModuleNames "jl_module_names", ModuleGetLoc "jl_module_getloc",
     ModuleUsings "jl_module_usings", BaseRelativeTo "jl_base_relative_to", IdStartChar "jl_id_start_char", IdChar "jl_id_char", OpSuffix "jl_op_suffix_char",
     Category "utf8proc_category", CharWidth "utf8proc_charwidth", ToUpper "utf8proc_toupper", ToLower "utf8proc_tolower", ToTitle "utf8proc_totitle",
-    GraphemeBreak "utf8proc_grapheme_break_stateful", IdSetPeek "jl_idset_peek_bp", ObjectId "jl_object_id", TypeHash "jl_type_hash",
+    GraphemeBreak "utf8proc_grapheme_break_stateful", IdSetPeek "jl_idset_peek_bp", IdSetPutKey "jl_idset_put_key", IdSetPutIdx "jl_idset_put_idx", IdSetPop "jl_idset_pop",
+    GraphemeBreak2 "utf8proc_grapheme_break", Decompose "utf8proc_decompose", DecomposeCustom "utf8proc_decompose_custom",
+    Reencode "utf8proc_reencode", IsUpper "utf8proc_isupper", IsLower "utf8proc_islower",
+    Gensym "jl_gensym", GetUname "jl_get_UNAME", FieldOffset "jl_get_field_offset", NewStructT "jl_new_structt", ObjectId "jl_object_id", TypeHash "jl_type_hash",
     EqGet "jl_eqtable_get", EqPut "jl_eqtable_put", EqPop "jl_eqtable_pop", EqNext "jl_eqtable_nextind", IdTableRehash "jl_idtable_rehash",
     GetFieldTypes "jl_get_fieldtypes", ResolveTypegroup "jl_resolve_typegroup", MethodDef "jl_method_def", Lower "jl_lower",
     StoredInline "jl_stored_inline", LayoutInline "jl_islayout_inline", TypesEqual "jl_types_equal", TypeUnionAll "jl_type_unionall",
@@ -53,7 +56,7 @@ functions! {
     ClockNow "jl_clock_now", Hrtime "jl_hrtime", GenericFunction "jl_new_generic_function", ModuleMakePublic "jl_module_public",
     ExitOnSigint "jl_exit_on_sigint", CoverageEnabled "jl_coverage_enabled_for", ModuleNextCounter "jl_module_next_counter",
     GetEdition "jl_get_module_edition", SetEdition "jl_set_module_edition", BeginModule "jl_begin_new_module", EndModule "jl_end_new_module",
-    CallInTypeinfWorld "jl_call_in_typeinf_world", MatchingMethods "jl_matching_methods",
+    FieldIndex "jl_field_index", CallInTypeinfWorld "jl_call_in_typeinf_world", MatchingMethods "jl_matching_methods",
 }
 
 /// A stream that the program may write to: the address of its C state inside its `IOStream`, and what isn't yet written out.
@@ -71,6 +74,7 @@ pub struct Host {
     pub zero: u64,
     /// Modules being defined, and those that have ended but wait for `__init__`.
     pub open_modules: Vec<u64>,
+    pub gensyms: u64,
     pub ended_modules: Vec<u64>,
     /// The C functions that were called, for the ledger.
     pub used: Vec<u64>,
@@ -78,7 +82,7 @@ pub struct Host {
 
 impl Host {
     pub fn new() -> Host {
-        Host { streams: Vec::new(), finalizers: Vec::new(), errno: 0, zero: 0, open_modules: Vec::new(), ended_modules: Vec::new(), used: vec![0; NAMES.len()] }
+        Host { streams: Vec::new(), finalizers: Vec::new(), errno: 0, zero: 0, open_modules: Vec::new(), gensyms: 0, ended_modules: Vec::new(), used: vec![0; NAMES.len()] }
     }
 
     pub fn flush(&mut self) {
@@ -193,19 +197,6 @@ impl K {
     /// The category of a code point (utf8proc's number), from the table in the image.
     pub fn category(&self, c: u32) -> u8 {
         self.unicode(c, 1)
-    }
-
-    /// A row of the image's Unicode table: 1 for categories, 2 for widths.
-    fn unicode(&self, c: u32, row: u64) -> u8 {
-        let t = self.roots.unicode;
-        let starts = self.svec_ref(t, 0);
-        let (mut lo, mut hi) = (0, self.mem.ld(starts));
-        let p = self.mem.ld(starts + 8);
-        while hi - lo > 1 {
-            let mid = (lo + hi) / 2;
-            if self.mem.ldn(p + 4 * mid, 4) as u32 <= c { lo = mid } else { hi = mid }
-        }
-        self.mem.byte(self.mem.ld(self.svec_ref(t, row) + 8) + lo)
     }
 
     fn c_string(&self, p: u64) -> Vec<u8> {
@@ -360,7 +351,7 @@ impl K {
 
     // ---- Tables of identity
 
-    fn memory_word(&self, m: u64, i: u64) -> u64 {
+    pub fn memory_word(&self, m: u64, i: u64) -> u64 {
         self.mem.ld(self.mem.ld(m + 8) + 8 * i)
     }
 
@@ -494,7 +485,7 @@ impl K {
     }
 
     /// `jl_idset_peek_bp`
-    fn idset_find(&mut self, keys: u64, idxs: u64, key: Val) -> R<u64> {
+    pub fn idset_find(&mut self, keys: u64, idxs: u64, key: Val) -> R<u64> {
         let size = self.mem.ld(idxs);
         if size == 0 {
             return Ok(u64::MAX);
@@ -535,7 +526,7 @@ impl K {
     }
 
     /// The declared type of a C call's result, with the method's static parameters put in.
-    fn foreign_type(&mut self, t: Val) -> R<u64> {
+    pub fn foreign_type(&mut self, t: Val) -> R<u64> {
         if !self.held(t.t) && self.has_free_typevars(t.w) {
             let method = self.run.code.codes[self.run.cur.code as usize].method;
             if method == 0 {
@@ -632,6 +623,11 @@ impl K {
         let world = self.run.cur.world;
         match ALL[f.f as usize] {
             C::StringPtr => word(a[0].w + 8),
+            C::FieldIndex => match self.field_index(a[0].w, a[1].w) {
+                Some(i) => word(i),
+                None if a[2].w as u32 != 0 => Err(self.field_error(a[0].w, a[1])),
+                None => word(u32::MAX as u64),
+            },
             C::IosWritable | C::IosIsOpen => {
                 let known = self.host.streams.iter().any(|s| s.at == a[0].w);
                 if !known {
@@ -810,6 +806,71 @@ impl K {
                 let i = self.idset_find(a[0].w, a[1].w, a[2])?;
                 word(i)
             }
+            C::IdSetPutKey => {
+                let m = self.idset_put_key(a[0].w, a[1], a[2].w, a[3].w)?;
+                Ok(self.obj(m))
+            }
+            C::IdSetPutIdx => {
+                let m = self.idset_put_idx(a[0].w, a[1].w, a[2].w as i64)?;
+                Ok(self.obj(m))
+            }
+            C::IdSetPop => {
+                let i = self.idset_pop(a[0].w, a[1].w, a[2])?;
+                word(i)
+            }
+            C::GraphemeBreak => word(self.grapheme_break(a[0].w as u32, a[1].w as u32, a[2].w) as u64),
+            C::GraphemeBreak2 => word(self.grapheme_break(a[0].w as u32, a[1].w as u32, 0) as u64),
+            C::ToUpper => word(self.case_of(a[0].w as u32, 1) as u64),
+            C::ToLower => word(self.case_of(a[0].w as u32, 2) as u64),
+            C::ToTitle => word(self.case_of(a[0].w as u32, 3) as u64),
+            // utf8proc.c: a letter with a lower case, or a title one's upper; and the other way round
+            C::IsLower => word((self.case_of(a[0].w as u32, 1) != a[0].w as u32 && self.case_of(a[0].w as u32, 2) == a[0].w as u32) as u64),
+            C::IsUpper => word((self.case_of(a[0].w as u32, 2) != a[0].w as u32 && self.case_of(a[0].w as u32, 1) == a[0].w as u32) as u64),
+            C::Decompose => {
+                let n = self.decompose(a[0].w, a[1].w, a[2].w, a[3].w, a[4].w, 0, 0)?;
+                word(n)
+            }
+            C::DecomposeCustom => {
+                let n = self.decompose(a[0].w, a[1].w, a[2].w, a[3].w, a[4].w, a[5].w, a[6].w)?;
+                word(n)
+            }
+            C::Reencode => {
+                let n = self.reencode(a[0].w, a[1].w, a[2].w)?;
+                word(n)
+            }
+            C::Gensym => {
+                self.host.gensyms += 1;
+                let s = self.sym(&format!("##{}", 230 + self.host.gensyms));
+                Ok(self.obj(s))
+            }
+            C::GetUname => {
+                let s = self.sym("Linux");
+                Ok(self.obj(s))
+            }
+            C::FieldOffset => {
+                let n = self.nfields(a[0].w);
+                let i = a[1].w as u32 as u64;
+                if i.wrapping_sub(1) >= n {
+                    let i = self.int(i);
+                    return Err(self.bounds_error(a[0], i));
+                }
+                match self.field_of(a[0].w, i - 1) {
+                    Some(f) => word(f.offset),
+                    None => not_supported!("a field's offset without a layout"),
+                }
+            }
+            C::NewStructT => {
+                let mut fields = Vec::new();
+                let mut i = 0;
+                while i < self.nfields(a[1].t) {
+                    match self.get_field(a[1], i)? {
+                        Some(v) => fields.push(v),
+                        None => return Err(self.undef_ref()),
+                    }
+                    i += 1;
+                }
+                self.construct_all(a[0], &fields)
+            }
             C::ObjectId => {
                 let h = self.object_id(a[0])?;
                 word(h)
@@ -889,18 +950,34 @@ impl K {
                 Ok(self.obj(r))
             }
             C::IntersectionEnv => {
-                let (r, env) = match self.match_type(a[0].w, a[1].w)? {
-                    Some(env) => (a[0].w, env),
-                    None => {
-                        let r = self.intersect(a[0].w, a[1].w)?;
-                        if r != self.bottom {
-                            not_supported!("the static parameters of an intersection");
-                        }
-                        (r, self.roots.empty_svec)
-                    }
-                };
+                let (r, env) = self.intersect_env(a[0].w, a[1].w)?;
                 let s = self.svec(&[r, env]);
                 Ok(self.obj(s))
+            }
+            C::MatchingMethods => {
+                self.matching_methods(a[0].w, a[1].w, a[2].w as i32, a[3].w as u32 != 0, a[4].w, a[5].w, a[6].w, a[7].w)
+            }
+            C::CallInTypeinfWorld => {
+                // gf.c: the inference code of Julia's own image, in the world that the image ends with
+                let mut args = Vec::new();
+                let mut i = 1;
+                while i < a[1].w as u32 as u64 {
+                    let o = self.mem.ld(a[0].w + 8 * i);
+                    args.push(self.unbox(o));
+                    i += 1;
+                }
+                let f = self.unbox(self.mem.ld(a[0].w));
+                self.call_julia(f, &args, self.image_world)
+            }
+            C::Getenv => {
+                let name = self.c_string(a[0].w);
+                match std::env::var(String::from_utf8_lossy(&name).into_owned()) {
+                    Ok(v) => {
+                        let s = self.string(v.as_bytes());
+                        word(s.w + 8)
+                    }
+                    Err(_) => word(0),
+                }
             }
             C::InstantiateEnv => not_supported!("the C function `jl_instantiate_type_in_env`"),
             C::StringToMemory => {
