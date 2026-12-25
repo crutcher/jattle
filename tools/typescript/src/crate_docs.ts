@@ -7,7 +7,7 @@
  *
  * What is checked is what can be read off the README: that it exists, its title names the crate, and
  * it has the sections that the crate's kind requires; and that a top-level library crate has a proof
- * ledger, `PROOFS.md` (#369), which `tools/python/proof_ledger.py` checks. Whether they say anything
+ * ledger, `PROOFS.md` (#369), which `tools/typescript/src/proof_ledger.ts` checks. Whether they say anything
  * true is review's job.
  *
  * And every container level of `crates/` (#770): `crates/` itself and any directory between it and a

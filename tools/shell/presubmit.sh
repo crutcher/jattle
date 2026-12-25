@@ -126,12 +126,12 @@ bun tools/typescript/src/limits.ts || fail "a proved crate doesn't limit what it
 echo "all of them"
 
 step "The proof ledgers check (#369)"
-python3 tools/python/proof_ledger.py > /tmp/proof_ledger.$$ 2>&1 || { cat /tmp/proof_ledger.$$; rm -f /tmp/proof_ledger.$$; fail "a proof ledger names a claim, theorem or check that doesn't exist"; }
+bun tools/typescript/src/proof_ledger.ts > /tmp/proof_ledger.$$ 2>&1 || { cat /tmp/proof_ledger.$$; rm -f /tmp/proof_ledger.$$; fail "a proof ledger names a claim, theorem or check that doesn't exist"; }
 head -1 /tmp/proof_ledger.$$
 rm -f /tmp/proof_ledger.$$
 # A warning, not a failure: a new public contract wants a ledger row, or a reason it needs none.
 if git rev-parse --verify -q origin/main >/dev/null; then
-  python3 tools/python/proof_ledger.py --missing --since origin/main | grep ' has a contract' | sed 's/^/warning: /' || true
+  bun tools/typescript/src/proof_ledger.ts --missing --since origin/main | grep ' has a contract' | sed 's/^/warning: /' || true
 fi
 
 step "No crate is past the line budget"
