@@ -74,6 +74,13 @@ class JuliaProbeTest(unittest.TestCase):
         run = probe(LAUNCHER, "--command")
         self.assertEqual((run.returncode, run.stdout.split("\n")), (0, ["julia", f"+{WANT}", *FLAGS.split(), ""]), run.stderr)
 
+    def test_the_callers_variables_that_change_answers_are_cleared(self):
+        names = ("JULIA_USE_FLISP_LOWERING", "JULIA_PROJECT", "JULIA_LOAD_PATH")
+        # This stand-in also prints whichever of them it sees.
+        julia = BINARY.replace("VERSION", WANT, 1) + f'env | grep -E "^({"|".join(names)})=" || true\n'
+        run = probe(julia, "-e", "1 + 1", env=dict.fromkeys(names, "1"))
+        self.assertEqual((run.returncode, run.stdout), (0, f"{WANT}: {FLAGS} -e 1 + 1\n"), run.stderr)
+
     def test_another_julia_is_refused(self):
         run = probe(BINARY.replace("VERSION", "1.12.6", 1), "-e", "1 + 1")
         self.assertEqual((run.returncode, run.stdout), (1, ""))
