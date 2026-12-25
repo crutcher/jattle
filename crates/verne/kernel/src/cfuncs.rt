@@ -53,14 +53,16 @@ functions! {
     IsSyntacticOperator "jl_is_syntactic_operator", OperatorPrecedence "jl_operator_precedence", NewStructUninit "jl_new_struct_uninit",
     SetNthField "jl_set_nth_field", CopyAst "jl_copy_ast", TypenameHash "jl_typename_hash", ToplevelEval "jl_toplevel_eval",
     ToplevelEvalIn "jl_toplevel_eval_in", EvalThunk "jl_eval_thunk", CompressCodelocs "jl_compress_codelocs", Getenv "getenv",
-    ClockNow "jl_clock_now", Hrtime "jl_hrtime", GenericFunction "jl_new_generic_function", ModuleMakePublic "jl_module_public",
+    Hrtime "jl_hrtime", GenericFunction "jl_new_generic_function", ModuleMakePublic "jl_module_public",
     ExitOnSigint "jl_exit_on_sigint", CoverageEnabled "jl_coverage_enabled_for", ModuleNextCounter "jl_module_next_counter",
     GetEdition "jl_get_module_edition", SetEdition "jl_set_module_edition", BeginModule "jl_begin_new_module", EndModule "jl_end_new_module",
-    FieldIndex "jl_field_index", CpuWake "jl_cpu_wake", CpuPause "jl_cpu_pause", CallInTypeinfWorld "jl_call_in_typeinf_world", MatchingMethods "jl_matching_methods",
+    FieldIndex "jl_field_index", CpuWake "jl_cpu_wake", CpuPause "jl_cpu_pause", PrecompileReplace "jl_set_precompile_field_replace", IoLock "jl_iolock_begin", IoUnlock "jl_iolock_end", CallInTypeinfWorld "jl_call_in_typeinf_world", MatchingMethods "jl_matching_methods",
     GfInvokeWorlds "jl_gf_invoke_lookup_worlds", MethtableLookup "jl_methtable_lookup", GetLinfo "jl_specializations_get_linfo",
     LinfoLookup "jl_specializations_lookup", StructEquiv "jl_types_struct_equiv", Memrchr "memrchr", GetBacktrace "jl_get_backtrace",
     TypeMorespecific "jl_type_morespecific",
-    SizeofStat "jl_sizeof_stat", Stat "jl_stat", Lstat "jl_lstat", Fstat "jl_fstat", StatDev "jl_stat_dev", StatIno "jl_stat_ino",
+    SizeofStat "jl_sizeof_stat", VerMajor "jl_ver_major", VerMinor "jl_ver_minor", VerPatch "jl_ver_patch", ModuleOfBinding "jl_get_module_of_binding", UnixTime "jl_clock_now",  ModuleUuid "jl_module_uuid", IosFile "ios_file", IosClose "ios_close", IosAvailable "jl_nb_available", IosFill "ios_fillbuf",
+    IosReadAll "ios_readall", IosRead "ios_read", IosGetc "ios_getc", IosPeekc "ios_peekc", IosEof "ios_eof_blocking", IosPos "ios_pos",
+    IosSeek "ios_seek", IosSkip "ios_skip", IosSeekEnd "ios_seek_end", IosFilesize "ios_filesize", ReadUntil "jl_readuntil", Stat "jl_stat", Lstat "jl_lstat", Fstat "jl_fstat", StatDev "jl_stat_dev", StatIno "jl_stat_ino",
     StatNlink "jl_stat_nlink", StatMode "jl_stat_mode", StatUid "jl_stat_uid", StatGid "jl_stat_gid", StatRdev "jl_stat_rdev",
     StatSize "jl_stat_size", StatBlksize "jl_stat_blksize", StatBlocks "jl_stat_blocks", StatMtime "jl_stat_mtime", StatCtime "jl_stat_ctime",
     Getuid "getuid", GetPasswd "uv_os_get_passwd2", OwnPasswd "uv_os_get_passwd", FreePasswd "uv_os_free_passwd", Getpwnam "getpwnam_r", PcreJitStackCreate "pcre2_jit_stack_create_8", PcreMatchContextCreate "pcre2_match_context_create_8",
@@ -101,6 +103,8 @@ pub struct Host {
     pub open_modules: Vec<u64>,
     pub gensyms: u64,
     pub regexes: Vec<crate::regex::Regex>,
+    /// The files that are open for reading.
+    pub files: Vec<crate::outside::File>,
     pub started: std::time::Instant,
     /// `Method.specializations`, for those who ask: method, type, instance.
     pub instances: Vec<(u64, u64, u64)>,
@@ -111,7 +115,7 @@ pub struct Host {
 
 impl Host {
     pub fn new() -> Host {
-        Host { streams: Vec::new(), finalizers: Vec::new(), errno: 0, zero: 0, open_modules: Vec::new(), gensyms: 0, regexes: Vec::new(), started: std::time::Instant::now(), instances: Vec::new(), ended_modules: Vec::new(), used: vec![0; NAMES.len()] }
+        Host { streams: Vec::new(), finalizers: Vec::new(), errno: 0, zero: 0, open_modules: Vec::new(), gensyms: 0, regexes: Vec::new(), files: Vec::new(), started: std::time::Instant::now(), instances: Vec::new(), ended_modules: Vec::new(), used: vec![0; NAMES.len()] }
     }
 
     pub fn flush(&mut self) {
@@ -579,7 +583,8 @@ impl K {
                 for b in bytes {
                     s.buffer.push(*b);
                 }
-                if s.buffer.len() > 1 << 16 {
+                // standard error isn't held back, so that it is there if the run is cut
+                if s.buffer.len() > 1 << 16 || s.fd == 2 {
                     write_out(s.fd, &s.buffer);
                     s.buffer.clear();
                 }
@@ -657,14 +662,14 @@ impl K {
                 None if a[2].w as u32 != 0 => Err(self.field_error(a[0].w, a[1])),
                 None => word(u32::MAX as u64),
             },
-            C::IosWritable | C::IosIsOpen => {
-                let known = self.host.streams.iter().any(|s| s.at == a[0].w);
-                if !known {
-                    not_supported!("a stream other than stdout and stderr");
+            C::IosWritable | C::IosIsOpen | C::IosReadable => {
+                let f = ALL[f.f as usize];
+                if self.host.streams.iter().any(|s| s.at == a[0].w) {
+                    return word((f != C::IosReadable) as u64);
                 }
-                word(1)
+                let open = self.host.files.iter().any(|s| s.at == a[0].w);
+                word((open && f != C::IosWritable) as u64)
             }
-            C::IosReadable => word(0),
             C::IosWrite => {
                 self.write_stream(a[0].w, a[1].w, a[2].w)?;
                 word(a[2].w)
@@ -673,6 +678,7 @@ impl K {
                 self.write_stream_bytes(a[1].w, &[a[0].w as u8])?;
                 word(1)
             }
+            C::IosFlush if self.host.files.iter().any(|s| s.at == a[0].w) => word(0),
             C::IosFlush => {
                 self.host.flush();
                 word(0)
@@ -682,7 +688,7 @@ impl K {
                 not_supported!("writing through Core.stdout")
             }
             C::UvPutb => not_supported!("writing through Core.stdout"),
-            C::DisableFinalizers | C::EnableFinalizers | C::RunFinalizers | C::SafePoint | C::CpuWake | C::CpuPause | C::ExitOnSigint => Ok(self.nothing()),
+            C::DisableFinalizers | C::EnableFinalizers | C::RunFinalizers | C::SafePoint | C::CpuWake | C::CpuPause | C::PrecompileReplace | C::IoLock | C::IoUnlock | C::ExitOnSigint => Ok(self.nothing()),
             C::CurrentTask => Ok(self.obj(self.roots.task)),
             C::AllocString => Ok(self.alloc_string(a[0].w)),
             C::SymbolName => word(a[0].w + 24),
@@ -1082,8 +1088,15 @@ impl K {
                 let v = self.vector_any(&items)?;
                 Ok(self.obj(v))
             }
-            C::HasTypevar => word(self.has_typevar(a[0].w, a[1].w) as u64),
-            C::HasFreeTypevars => word(self.has_free_typevars(a[0].w) as u64),
+            // a type's parameter may be a value: an address stands for it here
+            C::HasTypevar => {
+                let t = self.boxed(a[0]);
+                word(self.has_typevar(t, a[1].w) as u64)
+            }
+            C::HasFreeTypevars => {
+                let t = self.boxed(a[0]);
+                word(self.has_free_typevars(t) as u64)
+            }
             C::Intersection => {
                 let r = self.intersect(a[0].w, a[1].w)?;
                 Ok(self.obj(r))

@@ -7,6 +7,14 @@ use crate::mem::Val;
 use crate::not_supported;
 use crate::regex;
 
+/// A file open for reading: its stream's address, what is in it, and how far it was read.
+#[derive(Drop)]
+pub struct File {
+    pub at: u64,
+    data: Vec<u8>,
+    place: usize,
+}
+
 /// The fields of the line of `/etc/passwd` that has this in one of them.
 fn password_row(field: usize, value: &[u8]) -> Option<Vec<Vec<u8>>> {
     let text = std::fs::read("/etc/passwd").ok()?;
@@ -66,6 +74,120 @@ impl K {
             }
             C::Getuid => word(linux::getuid() as u32 as u64),
 
+            C::UnixTime => {
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                let seconds = match t {
+                    Ok(d) => d.as_micros() as f64 / 1e6,
+                    Err(_) => 0.0,
+                };
+                word(seconds.to_bits())
+            }
+            C::VerMajor => word(1),
+            C::VerMinor => word(14),
+            C::VerPatch => word(0),
+            C::ModuleOfBinding => {
+                let world = self.run.cur.world;
+                let b = self.module_binding(a[0].w, a[1].w);
+                let (b, p) = self.leaf(b, world)?;
+                if self.partition_kind(p) == crate::modules::IMPLICIT_CONST {
+                    not_supported!("the module of a constant that came by `using`");
+                }
+                word(self.binding_module(b))
+            }
+            C::ModuleUuid => {
+                let o = self.mem.alloc(ret, 16);
+                self.mem.st(o, self.mem.ld(a[0].w + 64));
+                self.mem.st(o + 8, self.mem.ld(a[0].w + 72));
+                Ok(Val { t: ret, w: o })
+            }
+            C::IosFile => {
+                if a[3].w as u32 != 0 || a[4].w as u32 != 0 || a[5].w as u32 != 0 {
+                    not_supported!("a file open for writing");
+                }
+                let name = self.c_string(a[1].w);
+                let name = String::from_utf8_lossy(&name).to_string();
+                match std::fs::read(&name) {
+                    Ok(data) => {
+                        self.host.files.retain(|s| s.at != a[0].w);
+                        self.host.files.push(File { at: a[0].w, data, place: 0 });
+                        word(a[0].w)
+                    }
+                    Err(e) => {
+                        self.host.errno = e.raw_os_error().unwrap_or(5) as u64;
+                        word(0)
+                    }
+                }
+            }
+            C::IosClose => {
+                if self.host.streams.iter().any(|s| s.at == a[0].w) {
+                    not_supported!("closing standard output or error");
+                }
+                self.host.files.retain(|s| s.at != a[0].w);
+                word(0)
+            }
+            C::IosAvailable | C::IosFill | C::IosReadAll | C::IosRead | C::IosGetc | C::IosPeekc | C::IosEof | C::IosPos | C::IosSeek | C::IosSkip
+            | C::IosSeekEnd | C::IosFilesize | C::ReadUntil => {
+                let i = match self.host.files.iter().position(|s| s.at == a[0].w) {
+                    Some(i) => i,
+                    None => not_supported!("reading from a stream that isn't a file"),
+                };
+                let (size, place) = (self.host.files[i].data.len(), self.host.files[i].place);
+                let left = size.saturating_sub(place);
+                match f {
+                    C::IosAvailable | C::IosFill => word(left as u64),
+                    C::IosEof => word((left == 0) as u64),
+                    C::IosPos => word(place as u64),
+                    C::IosFilesize => word(size as u64),
+                    C::IosSeekEnd => {
+                        self.host.files[i].place = size;
+                        word(0)
+                    }
+                    C::IosSeek | C::IosSkip => {
+                        let to = if f == C::IosSeek { a[1].w as i64 } else { place as i64 + a[1].w as i64 };
+                        if to < 0 {
+                            not_supported!("a seek to before a file's beginning");
+                        }
+                        self.host.files[i].place = to as usize;
+                        word(0)
+                    }
+                    C::IosPeekc | C::IosGetc => {
+                        if left == 0 {
+                            return word(u32::MAX as u64);
+                        }
+                        if f == C::IosGetc {
+                            self.host.files[i].place += 1;
+                        }
+                        word(self.host.files[i].data[place] as u64)
+                    }
+                    C::ReadUntil => {
+                        let delimiter = a[1].w as u8;
+                        let rest = self.host.files[i].data[place.min(size)..].to_vec();
+                        let (mut n, found) = match rest.iter().position(|b| *b == delimiter) {
+                            Some(n) => (n + 1, true),
+                            None => (rest.len(), false),
+                        };
+                        self.host.files[i].place = place + n;
+                        let how = a[3].w as u8;
+                        if found && how != 0 {
+                            n -= 1;
+                            if how == 2 && n > 0 && rest[n - 1] == b'\r' {
+                                n -= 1;
+                            }
+                        }
+                        if a[2].w as u8 == 0 {
+                            not_supported!("a line of a file as bytes");
+                        }
+                        Ok(self.string(&rest[..n]))
+                    }
+                    _ => {
+                        let n = left.min(a[2].w as usize);
+                        let bytes = self.host.files[i].data[place.min(size)..place.min(size) + n].to_vec();
+                        self.write_bytes(a[1].w, &bytes);
+                        self.host.files[i].place += n;
+                        word(n as u64)
+                    }
+                }
+            }
             C::FreePasswd => Ok(self.nothing()),
             C::GetPasswd | C::OwnPasswd => {
                 // uv_passwd_t: username, uid, gid, shell, homedir, gecos

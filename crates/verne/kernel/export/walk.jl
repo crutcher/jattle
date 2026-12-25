@@ -152,7 +152,9 @@ end
 # build's id (two words), its uuid (two), marks (1: it re-exports; 2: a top module), counter with edition, and its hash.
 # The list: how many, and then for each a module, the first and last world, and marks.
 const USINGS = 64; const IDS = USINGS + 8 * 32
+const modules_seen = Any[]
 function fill_module!(p::UInt64, at::UInt64, m::Module)
+    push!(modules_seen, m)
     IDS == 320 && unsafe_load(Ptr{NTuple{2,UInt64}}(p + IDS)) == reinterpret(NTuple{2,UInt64}, ccall(:jl_module_build_id, UInt128, (Any,), m)) ||
         error("a module's record isn't where the exporter takes it to be")
     put!(at, 0, visit(address(nameof(m)))); put!(at, 1, visit(address(parentmodule(m))))
@@ -169,7 +171,8 @@ function fill_module!(p::UInt64, at::UInt64, m::Module)
     put!(at, 10, UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 50)) != 0) | UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 47)) != 0) << 1 |
         # whether inference is off here (0), and how many methods it looks at: -1 for no answer
         UInt64(ccall(:jl_get_module_infer, Cint, (Any,), m) % UInt8) << 8 | UInt64(ccall(:jl_get_module_max_methods, Cint, (Any,), m) % UInt8) << 16)
-    put!(at, 11, m === Main ? raw(p + IDS, 4) >> 32 << 32 : raw(p + IDS, 4)); # the exporter counts in Main too put!(at, 12, UInt64(objectid(m)))
+    put!(at, 11, m === Main ? raw(p + IDS, 4) >> 32 << 32 : raw(p + IDS, 4)) # the exporter counts in Main too
+    put!(at, 12, UInt64(objectid(m)))
 end
 
 # Whether a plain type holds a `Ptr`, which means nothing in another process.
@@ -400,6 +403,9 @@ end
 # `extra`: objects to carry along, such as questions with rc1's answers for a test.
 function write_image(path::String, extra::Vector{Any} = Any[])
     GC.enable(false)
+    # the packages that are loaded: `using` finds them in the image, by a table that Base has for the purpose
+    packages = Base.PkgId[id for id in keys(Base.loaded_modules) if !(id.name in ("Main", "Base", "Core"))]
+    Base.PRERESOLVED[] = Base.PreresolvedTable([Base.PreresolvedPkg(Base.PkgId(Main), packages, nothing, nothing, UInt128(0), nothing)])
     names = Core.svec((ccall(:jl_symbol, Any, (Cstring,), unsafe_string(ccall(:jl_intrinsic_name, Cstring, (Cint,), i)))
                        for i in 0:findfirst(i -> unsafe_string(ccall(:jl_intrinsic_name, Cstring, (Cint,), i)) == "invalid", 0:1000)-2)...)
     table = Core.svec(all_methods()...)
@@ -418,6 +424,7 @@ function write_image(path::String, extra::Vector{Any} = Any[])
     push!(keep, Core.svec(symbols...)); push!(found, visit(address(keep[end]))); drain()
     push!(found, UInt64(Base.get_world_counter()))
     append!(found, more)
+    push!(keep, Core.svec(modules_seen...)); push!(found, visit(address(keep[end]))); drain()
     open(path, "w") do io
         write(io, MAGIC, UInt64(length(words)), BASE, UInt64(length(found)), found, words)
     end

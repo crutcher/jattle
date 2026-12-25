@@ -4,6 +4,7 @@
 //! in another order than C's.
 
 use crate::kernel::{K, R, IS_DISPATCH_TUPLE};
+use crate::subtype::*;
 
 #[derive(Clone, Copy)]
 pub struct Found {
@@ -17,6 +18,8 @@ pub struct Found {
 
 struct Order {
     t: Vec<Found>,
+    /// All methods of the function, matching or not.
+    near: Vec<u64>,
     /// For i and j, whether j is among the interferences of i: 0 unknown, 1 no, 2 yes.
     known: Vec<u8>,
     /// 0 unseen, 1 done, else 1 + its depth.
@@ -56,10 +59,48 @@ impl Order {
                 ij = 1;
                 ji = 1;
             }
+            if ij == 2 && ji == 2 && self.only_bottom(k, i, j)? {
+                ij = 1;
+                ji = 1;
+            }
             self.known[i * n + j] = ij;
             self.known[j * n + i] = ji;
         }
         Ok(self.known[i * n + j] == 2)
+    }
+
+    /// Whether two methods meet only where an argument is `Union{}` and a method for `Type{Union{}}` takes those calls: C's table doesn't record
+    /// such a pair (`typemap_bottom_search`).
+    fn only_bottom(&self, k: &mut K, i: usize, j: usize) -> R<bool> {
+        let meet = k.intersect(self.sig(k, i), self.sig(k, j))?;
+        let u = k.unwrap_unionall(meet);
+        if !k.is_tuple_type(u) {
+            return Ok(false);
+        }
+        let args = k.svec_items(k.type_params(u));
+        let newer = k.mem.ld(self.t[i].method + 40).max(k.mem.ld(self.t[j].method + 40));
+        let mut a = 0;
+        while a < args.len() {
+            let at = a as u64;
+            a += 1;
+            if !is_typeeq(k, args[a - 1]) || type_arg(k, args[a - 1]) != k.bottom {
+                continue;
+            }
+            let mut b = 0;
+            while b < self.near.len() {
+                let (sig, world) = (k.mem.ld(self.near[b] + 48), k.mem.ld(self.near[b] + 40));
+                b += 1;
+                // it was there when the newer of the two came
+                if world > newer {
+                    continue;
+                }
+                let s = k.unwrap_unionall(sig);
+                if at < nparams(k, s) && is_typeeq(k, k.param(s, at)) && type_arg(k, k.param(s, at)) == k.bottom && k.subtype(meet, sig)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// `method_morespecific_recorded`: they meet, and i is more specific than j.
@@ -311,14 +352,15 @@ impl Order {
 
 impl K {
     /// `sort_method_matches`: the matches in the order of the choice, without those that can never be chosen, and whether some calls
-    /// are ambiguous; `None` if there are more than `limit` (below zero: no limit).
-    pub fn sort_found(&mut self, found: Vec<Found>, limit: i32, keep_ambiguous: bool, need_ambiguity: bool) -> R<Option<(Vec<Found>, bool)>> {
+    /// are ambiguous; `None` if there are more than `limit` (below zero: no limit). `near` holds all methods of the function.
+    pub fn sort_found(&mut self, found: Vec<Found>, near: Vec<u64>, limit: i32, keep_ambiguous: bool, need_ambiguity: bool) -> R<Option<(Vec<Found>, bool)>> {
         let n = found.len();
         if n <= 1 {
             return Ok(Some((found, false)));
         }
         let mut o = Order {
             t: found,
+            near,
             known: vec![0; n * n],
             visited: vec![0; n],
             stack: Vec::new(),
@@ -364,7 +406,8 @@ impl K {
         let u = self.unwrap_unionall(types);
         let single = types == u && self.type_flags(u) & IS_DISPATCH_TUPLE != 0;
         let mut found = Vec::new();
-        for method in self.reachable_methods(u, world) {
+        let near = self.reachable_methods(u, world);
+        for &method in &near {
             let sig = self.mem.ld(method + 48);
             let (t, env, covers) = self.intersection(types, sig, true)?;
             if t != self.bottom && (covers || !single) {
@@ -372,7 +415,7 @@ impl K {
                 found.push(Found { method, types: t, sparams, covers });
             }
         }
-        let r = self.sort_found(found, limit, keep_ambiguous, need_ambiguity)?;
+        let r = self.sort_found(found, near, limit, keep_ambiguous, need_ambiguity)?;
         if let Some((l, _)) = &r {
             if limit >= 0 && l.len() > limit as usize {
                 return Ok(None);
