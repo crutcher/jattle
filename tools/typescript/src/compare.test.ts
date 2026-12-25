@@ -20,6 +20,8 @@ import {
   structureTrees,
   cutAtError,
   cutFrames,
+  untraced,
+  userFrames,
   folderDefaults,
   headerModes,
   modesOf,
@@ -64,10 +66,10 @@ describe("a program's modes", () => {
     const d = folderDefaults();
     expect(d.get("tests/conformance/run")).toEqual(["paths", "merged"]);
     expect(d.get("tests/conformance/syntax_errors")).toEqual(["paths"]);
-    expect(d.get("tests/conformance/reports")).toEqual(["paths", "frames"]);
+    expect(d.get("tests/conformance/reports")).toEqual(["paths", "frames", "untraced"]);
   });
   test("its header's, else its folder's, else the fallback", () => {
-    expect(modesOf(join(ROOT, "tests/conformance/reports/divide_error.jl"))).toEqual(["paths", "frames"]);
+    expect(modesOf(join(ROOT, "tests/conformance/reports/divide_error.jl"))).toEqual(["paths", "frames", "untraced"]);
     const dir = mkdtempSync(join(tmpdir(), "compare-"));
     try {
       writeFileSync(join(dir, "a.jl"), "println(1)\n");
@@ -100,7 +102,125 @@ describe("each mode on Julia's recorded output", () => {
     expect(writePaths("~/prog/frames.jl", { path: "/home/user/prog/frames.jl", home: "" })).toBe("~/prog/frames.jl");
   });
 
-  test("`frames` cuts the stack trace, to the line before `in expression starting at`", () => {
+  const framesOf = (name: string) => {
+    const out = normalize(recorded(`${name}.stderr`), ["paths", "frames"], PLACE(name)).split("\n");
+    const at = out.indexOf("Stacktrace:");
+    return at < 0 ? [] : out.slice(at, out.findIndex((l) => l.startsWith("in expression starting at ")));
+  };
+
+  test("`frames` keeps the user's frames of rc1's traces, renumbered, and drops Base's (#1544)", () => {
+    // An error at top level, thrown by Base's `error`: Base's frame goes, the top-level scope's stays.
+    expect(recorded("frames_top.stderr")).toContain(" [1] error(s::String)\n   @ Base error.jl:56\n [2] top-level scope");
+    expect(framesOf("frames_top")).toEqual(["Stacktrace:", " [1] top-level scope", "   @ FILE:3:1"]);
+    // Two calls deep: name, signature, module, file:line:column of each.
+    expect(framesOf("frames_deep")).toEqual([
+      "Stacktrace:",
+      " [1] inner(x::Int64)",
+      "   @ Main FILE:2:12",
+      " [2] outer(x::Int64)",
+      "   @ Main FILE:4:5",
+      " [3] top-level scope",
+      "   @ FILE:7:1",
+    ]);
+    // Base frames between the user's (`map` over a tuple), and `[inlined]` on the user's own frame.
+    expect(recorded("frames_base.stderr")).toContain(" [2] map(f::typeof(check), t::Tuple{Int64, Int64, Int64})\n   @ Base tuple.jl:366 [inlined]");
+    expect(framesOf("frames_base")).toEqual([
+      "Stacktrace:",
+      " [1] check(x::Int64)",
+      "   @ Main FILE:2:20",
+      " [2] total(xs::Tuple{Int64, Int64, Int64})",
+      "   @ Main FILE:3:17",
+      " [3] top-level scope",
+      "   @ FILE:4:1",
+    ]);
+    expect(recorded("frames_inlined.stderr")).toContain("   @ Main ~/prog/frames_inlined.jl:2:19 [inlined]");
+    expect(framesOf("frames_inlined")).toEqual([
+      "Stacktrace:",
+      " [1] half(x::Int64)",
+      "   @ Main FILE:2:19",
+      " [2] whole(x::Int64)",
+      "   @ Main FILE:4:5",
+      " [3] top-level scope",
+      "   @ FILE:6:1",
+    ]);
+  });
+
+  test("`frames` keeps a fold's frames once, with no count", () => {
+    expect(recorded("frames_repeated.stderr")).toMatch(/repeated 79984 times/);
+    expect(framesOf("frames_repeated")).toEqual(["Stacktrace:", " [1] down(n::Int64)", "   @ Main FILE:2:11", " (repeated)"]);
+    // A fold two frames long, and the frames Julia lists after it, numbered 79983 and 79984 there.
+    expect(recorded("frames_mutual.stderr")).toMatch(/repeated 39991 times\n   \[79983\] pong/);
+    expect(framesOf("frames_mutual")).toEqual([
+      "Stacktrace:",
+      " [1] pong(n::Int64)",
+      "   @ Main FILE:3:11",
+      " [2] ping(n::Int64)",
+      "   @ Main FILE:2:11",
+      " (repeated)",
+      " [3] pong(n::Int64)",
+      "   @ Main FILE:3:11",
+      " [4] ping(n::Int64)",
+      "   @ Main FILE:2:11",
+    ]);
+    // Another count, and another depth of the same fold, is the same trace.
+    const other = recorded("frames_repeated.stderr").replace("repeated 79984 times", "repeated 12 times");
+    expect(normalize(other, ["paths", "frames"], PLACE("frames_repeated"))).toBe(normalize(recorded("frames_repeated.stderr"), ["paths", "frames"], PLACE("frames_repeated")));
+  });
+
+  test("`frames` on its own reads the path in full or with `~`; a trace of Base alone is cut whole", () => {
+    const place = PLACE("frames_deep");
+    const alone = userFrames(recorded("frames_deep.stderr"), place);
+    expect(alone).toContain(" [1] inner(x::Int64)\n   @ Main FILE:2:12\n");
+    expect(alone).not.toContain("error.jl");
+    expect(userFrames("ERROR: x\nStacktrace:\n [1] f()\n   @ Main /home/user/prog/frames_deep.jl:3:1\nin expression starting at q\n", place)).toContain(" [1] f()\n   @ Main FILE:3:1\n");
+    // No frame of the program's: nothing is left of the block, as when the whole trace was cut.
+    const base = "ERROR: x\nStacktrace:\n [1] error(s::String)\n   @ Base error.jl:56\n [2] g()\n   @ Main /other/file.jl:1:1\nin expression starting at q\n";
+    expect(userFrames(base, place)).toBe("ERROR: x\nin expression starting at q\n");
+    // With no end line, the block runs to the end.
+    expect(userFrames("a\nStacktrace:\n [1] f()\n   @ Base x.jl:1\n", place)).toBe("a");
+    // A line of the block that is no frame is kept, so a trace this can't read shows as a difference.
+    expect(userFrames("a\nStacktrace:\n something new\nin expression starting at q\n", place)).toBe("a\nStacktrace:\n something new\nin expression starting at q\n");
+    // The same frames, numbered and marked differently on the two sides, are one trace.
+    const julia = "Stacktrace:\n [1] error(s::String)\n   @ Base error.jl:56\n [2] f(x::Int64)\n   @ Main FILE:2:3 [inlined]\n [3] top-level scope\n   @ FILE:4:1\nin expression starting at FILE:4\n";
+    const verne = "Stacktrace:\n [1] f(x::Int64)\n   @ Main FILE:2:3\n [2] top-level scope\n   @ FILE:4:1\nin expression starting at FILE:4\n";
+    expect(userFrames(julia, place)).toBe(verne);
+    expect(userFrames(verne, place)).toBe(verne);
+    expect(userFrames(verne.replace("FILE:2:3", "FILE:2:4"), place)).not.toBe(verne);
+  });
+
+  test("`untraced`: the expectation's trace is cut for a program Verne can't trace yet, and a trace on Verne's side fails", () => {
+    const modes = parseModes("paths frames untraced");
+    const expected = normalize(recorded("frames_deep.stderr"), ["paths", "frames"], PLACE("frames_deep"));
+    const verne = "ERROR: LoadError: too deep: 2\nin expression starting at FILE:7\n";
+    expect(expected).toContain("Stacktrace:");
+    expect(agree(expected, verne, modes, "reports/p.jl", [])).toBeNull();
+    // Without the mark, the missing frames are a difference.
+    expect(agree(expected, verne, ["paths", "frames"], "reports/p.jl", [])).toMatch(/^the text differs/);
+    // With the mark the rest is still compared,
+    expect(agree(expected, verne.replace("too deep: 2", "too deep: 3"), modes, "reports/p.jl", [])).toMatch(/^the text differs/);
+    // and a trace on Verne's side, even the right one, says the mark is stale.
+    expect(agree(expected, expected, modes, "reports/p.jl", [])).toMatch(/is `untraced`, and the output has a stack trace/);
+    expect(agree(expected, expected, ["paths", "frames"], "reports/p.jl", [])).toBeNull();
+    expect(() => parseModes("paths untraced")).toThrow(/goes with `frames`/);
+  });
+
+  test("reports/ is untraced by default, and its expectations record user frames", () => {
+    const all = untraced();
+    expect(all.length).toBeGreaterThan(50);
+    expect(all.every((u) => u.program.startsWith("reports/"))).toBe(true);
+    // Every runtime error has at least the frame of its top-level expression to record.
+    expect(all.filter((u) => u.frames === 0)).toEqual([]);
+    // Each recorded frame is the program's own: no Base path, no `[inlined]`, no count.
+    for (const u of all) {
+      const err = readFileSync(join(ROOT, "tests/conformance", u.program.replace(/\.jl$/, ".err")), "latin1");
+      const lines = err.split("\n");
+      const at = lines.slice(lines.indexOf("Stacktrace:") + 1).filter((l) => l.startsWith("   @ "));
+      expect([u.program, at.filter((l) => !/^   @ (\S+ )?FILE:\d+(:\d+)?$/.test(l))]).toEqual([u.program, []]);
+      expect(err).not.toMatch(/repeated \d+ times|\[inlined\]/);
+    }
+  });
+
+  test("the cut of a whole trace, which `untraced` applies, runs to the line before `in expression starting at`", () => {
     const out = cutFrames(recorded("frames.stderr"));
     expect(out).not.toContain("Stacktrace:");
     expect(out).not.toContain(" [1] g(x::Int64)");
@@ -110,7 +230,7 @@ describe("each mode on Julia's recorded output", () => {
     expect(cutFrames("a\nStacktrace:\n [1] f\n")).toBe("a");
   });
 
-  test("`paths` and `frames` together give today's reports/ expectation", () => {
+  test("`paths` and `frames` together give a reports/ expectation", () => {
     expect(normalize(recorded("frames.stderr"), ["paths", "frames"], PLACE("frames"))).toBe(
       [
         "ERROR: LoadError: MethodError: no method matching h(::Int64)",
@@ -120,6 +240,11 @@ describe("each mode on Julia's recorded output", () => {
         "  h(!Matched::String)",
         "   @ Main FILE:1",
         "",
+        "Stacktrace:",
+        " [1] g(x::Int64)",
+        "   @ Main FILE:2:8",
+        " [2] top-level scope",
+        "   @ FILE:4:1",
         "in expression starting at FILE:4",
         "",
       ].join("\n"),
@@ -378,11 +503,11 @@ describe("the command line", () => {
   const report = join(ROOT, "tests/conformance/reports/divide_error.jl");
 
   test("`modes` prints each file's modes", () => {
-    expect(run(["modes", report])).toEqual({ code: 0, out: `${report}\tpaths frames\n`, err: "" });
+    expect(run(["modes", report])).toEqual({ code: 0, out: `${report}\tpaths frames untraced\n`, err: "" });
   });
   test("`normalize` reads stdin, by the file's modes, as the path given", () => {
-    const got = run(["normalize", "--as", "/x/p.jl", report], "at /x/p.jl\nStacktrace:\n [1] f\nin expression starting at /x/p.jl:2\n");
-    expect(got).toEqual({ code: 0, out: "at FILE\nin expression starting at FILE:2\n", err: "" });
+    const got = run(["normalize", "--as", "/x/p.jl", report], "at /x/p.jl\nStacktrace:\n [1] error(s::String)\n   @ Base error.jl:56\n [2] f()\n   @ Main /x/p.jl:2:1\nin expression starting at /x/p.jl:2\n");
+    expect(got).toEqual({ code: 0, out: "at FILE\nStacktrace:\n [1] f()\n   @ Main FILE:2:1\nin expression starting at FILE:2\n", err: "" });
     expect(run(["normalize", "--as", "/x/p.jl", "--without", "paths", report], "/x/p.jl\n").out).toBe("/x/p.jl\n");
   });
   test("`--merged` needs a `merged` program", () => {
