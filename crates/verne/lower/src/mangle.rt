@@ -1,0 +1,264 @@
+//! Lowering's own names (#1545; `specs/Mangle.antt`): the names of closures' types, keyword bodies and
+//! generators, as Julia 1.14.0-rc1's JuliaLowering derives them from a module's counter and its bindings.
+//! A module's naming state is a `Gen`; each derivation takes it and leaves it advanced, a step of facts'
+//! `PSt Gen`.
+
+use base::print::{append, push_decimal};
+use core::marker::Model;
+use lexer::scan::same;
+
+use crate::mem;
+
+ghost { use Rattle.lower.specs.Mangle as mg };
+
+/// One module's naming state (`mg.Gen`): its counter, and the bindings `h##i` lowering has reserved in
+/// it, in the order it reserved them.
+#[derive(Drop)]
+pub struct Gen {
+    pub counter: u64,
+    pub reserved: Vec<Vec<u8>>,
+}
+
+impl Model for Gen {
+    ghost Value = { mg.Gen };
+    ghost Gen = { λ counter reserved. record { counter = counter; reserved = reserved } };
+}
+
+/// A new module's naming state (`mg.gen0`): its counter at 1.
+pub fn gen0() -> Gen
+    ensures { result ≡ mg.gen0 }
+{
+    Gen { counter: 1, reserved: Vec::new() }
+}
+
+/// The counter's next number (`mg.next`, `jl_module_next_counter`).
+pub fn next(g: &mut Gen) -> u64
+    ensures { result ≡ (mg.next g.old).0 }
+    ensures { g.new ≡ (mg.next g.old).1 }
+{
+    let k = g.counter;
+    g.counter = k.saturating_add(1);
+    k
+}
+
+/// The binding `b##i` (`mg.slot_name`).
+pub fn slot_name(b: &[u8], i: u64) -> Vec<u8>
+    ensures { result ≡ mg.slot_name b.now i }
+{
+    let mut out: Vec<u8> = Vec::new();
+    append(&mut out, b);
+    append(&mut out, b"##");
+    push_decimal(&mut out, i);
+    out
+}
+
+/// Whether `b##i` is bound in the module (`mg.taken`).
+fn taken(others: &[Vec<u8>], rs: &[Vec<u8>], b: &[u8], i: u64) -> bool
+    ensures { result ≡ mg.taken others.now rs.now b.now i }
+{
+    let s = slot_name(b, i);
+    mem(&s, others) | mem(&s, rs)
+}
+
+/// The search's first loop (`mg.grow`): `hi` from 0, then `2hi + 1`, while `b##hi` is taken.
+fn grow(others: &[Vec<u8>], rs: &[Vec<u8>], b: &[u8]) -> u64
+    ensures { result ≡ mg.grow mg.search_fuel others.now rs.now b.now 0 }
+{
+    let mut hi: u64 = 0;
+    let mut fuel: u64 = 64;
+    while fuel > 0 {
+        if hi >= 4611686018427387904 {
+            return hi;
+        }
+        if !taken(others, rs, b, hi) {
+            return hi;
+        }
+        hi = 2 * hi + 1;
+        fuel = fuel - 1;
+    }
+    hi
+}
+
+/// Its second (`mg.narrow`): a binary search for a free `b##i` from `lo` to `hi`.
+fn narrow(others: &[Vec<u8>], rs: &[Vec<u8>], b: &[u8], lo0: u64, hi0: u64) -> u64
+    ensures { result ≡ mg.narrow mg.search_fuel others.now rs.now b.now lo0 hi0 }
+{
+    let mut lo = lo0;
+    let mut hi = hi0;
+    let mut fuel: u64 = 64;
+    while fuel > 0 {
+        if lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if taken(others, rs, b, mid) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+            fuel = fuel - 1;
+        } else {
+            return hi;
+        }
+    }
+    hi
+}
+
+/// Where the binary search starts (`mg.low_of`).
+fn low_of(hi: u64) -> u64
+    ensures { result ≡ mg.low_of hi }
+{
+    if hi == 0 { 0 } else { (hi - 1) / 2 + 1 }
+}
+
+/// The index `reserve` picks for `b` (`mg.pick`).
+fn pick(others: &[Vec<u8>], rs: &[Vec<u8>], b: &[u8]) -> u64
+    ensures { result ≡ mg.pick others.now rs.now b.now }
+{
+    let hi = grow(others, rs, b);
+    narrow(others, rs, b, low_of(hi), hi)
+}
+
+/// `reserve_module_binding_i` (`mg.reserve`): the binding `b##i` its search finds, now reserved.
+pub fn reserve(others: &[Vec<u8>], b: &[u8], g: &mut Gen) -> Vec<u8>
+    ensures { result ≡ (mg.reserve others.now b.now g.old).0 }
+    ensures { g.new ≡ (mg.reserve others.now b.now g.old).1 }
+{
+    let i = pick(others, &g.reserved, b);
+    g.reserved.push(slot_name(b, i));
+    slot_name(b, i)
+}
+
+/// Whether a name has a `#` (`mg.has_hash`).
+fn has_hash(f: &[u8]) -> bool
+    ensures { result ≡ mg.has_hash f.now }
+{
+    for &c in f {
+        if c == 35 {
+            return true;
+        }
+    }
+    false
+}
+
+/// `module_unique_name` (`mg.unique`): the counter in decimal for a name with a `#`, else a reserved
+/// `f##i`.
+fn unique(others: &[Vec<u8>], f: &[u8], g: &mut Gen) -> Vec<u8>
+    ensures { result ≡ (mg.unique others.now f.now g.old).0 }
+    ensures { g.new ≡ (mg.unique others.now f.now g.old).1 }
+{
+    if has_hash(f) {
+        let mut out: Vec<u8> = Vec::new();
+        push_decimal(&mut out, next(g));
+        out
+    } else {
+        reserve(others, f, g)
+    }
+}
+
+/// Whether a function is anonymous (`mg.is_anon`): JuliaLowering names it `#->#` or `#anon#`.
+fn is_anon(f: &[u8]) -> bool
+    ensures { result ≡ mg.is_anon f.now }
+{
+    same(f, b"#->#") | same(f, b"#anon#")
+}
+
+/// What a closure's type name starts with (`mg.closure_base`).
+fn closure_base(others: &[Vec<u8>], outer: &[u8], f: &[u8], g: &mut Gen) -> Vec<u8>
+    ensures { result ≡ (mg.closure_base others.now outer.now f.now g.old).0 }
+    ensures { g.new ≡ (mg.closure_base others.now outer.now f.now g.old).1 }
+{
+    if is_anon(f) {
+        let mut out = b"#".to_vec();
+        let n = unique(others, outer, g);
+        append(&mut out, &n);
+        return out;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    if !starts_hash(f) {
+        append(&mut out, b"#");
+    }
+    append(&mut out, f);
+    out
+}
+
+/// Whether a name starts with `#` (`mg.starts_hash`).
+fn starts_hash(f: &[u8]) -> bool
+    ensures { result ≡ mg.starts_hash f.now }
+{
+    if f.len() == 0 { false } else { f[0] == 35 }
+}
+
+/// `closure_type_name` (`mg.closure_name`): a closure's type name, from the outermost function it is
+/// nested in and its own name.
+pub fn closure_name(others: &[Vec<u8>], outer: &[u8], f: &[u8], g: &mut Gen) -> Vec<u8>
+    ensures { result ≡ (mg.closure_name others.now outer.now f.now g.old).0 }
+    ensures { g.new ≡ (mg.closure_name others.now outer.now f.now g.old).1 }
+{
+    let mut out = closure_base(others, outer, f, g);
+    append(&mut out, b"#");
+    let n = unique(others, outer, g);
+    append(&mut out, &n);
+    out
+}
+
+/// A keyword body's name (`mg.kw_body_name`): `#f#kw_body#k`.
+pub fn kw_body_name(f: &[u8], g: &mut Gen) -> Vec<u8>
+    ensures { result ≡ (mg.kw_body_name f.now g.old).0 }
+    ensures { g.new ≡ (mg.kw_body_name f.now g.old).1 }
+{
+    let mut out = b"#".to_vec();
+    append(&mut out, f);
+    append(&mut out, b"#kw_body#");
+    push_decimal(&mut out, next(g));
+    out
+}
+
+/// A generator's name (`mg.generator_name`): the reserved `#f@generator##i`.
+pub fn generator_name(others: &[Vec<u8>], f: &[u8], g: &mut Gen) -> Vec<u8>
+    ensures { result ≡ (mg.generator_name others.now f.now g.old).0 }
+    ensures { g.new ≡ (mg.generator_name others.now f.now g.old).1 }
+{
+    let mut b = b"#".to_vec();
+    append(&mut b, f);
+    append(&mut b, b"@generator");
+    reserve(others, &b, g)
+}
+
+/// What lowering names (`mg.Naming`): a closure (the outermost function it is nested in, and its own
+/// name), a keyword body, a generator (each its function's name).
+#[derive(Drop)]
+pub enum Naming {
+    Closure(Vec<u8>, Vec<u8>),
+    KwBody(Vec<u8>),
+    Generator(Vec<u8>),
+}
+
+impl Model for Naming {
+    ghost Value = { mg.Naming };
+    ghost Closure = { mg.closure };
+    ghost KwBody = { mg.kw_body };
+    ghost Generator = { mg.generator };
+}
+
+/// One name (`mg.name_one`).
+pub fn name_one(others: &[Vec<u8>], n: &Naming, g: &mut Gen) -> Vec<u8>
+    ensures { result ≡ (mg.name_one others.now n.now g.old).0 }
+    ensures { g.new ≡ (mg.name_one others.now n.now g.old).1 }
+{
+    match n {
+        Naming::Closure(outer, f) => closure_name(others, outer, f, g),
+        Naming::KwBody(f) => kw_body_name(f, g),
+        Naming::Generator(f) => generator_name(others, f, g),
+    }
+}
+
+/// Each in turn (`mg.name_all`, `Control`'s `mapM`).
+pub fn name_all(others: &[Vec<u8>], ns: &[Naming], g: &mut Gen) -> Vec<Vec<u8>>
+    ensures { result ≡ (mg.name_all others.now ns.now g.old).0 }
+    ensures { g.new ≡ (mg.name_all others.now ns.now g.old).1 }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for n in ns {
+        out.push(name_one(others, n, g));
+    }
+    out
+}

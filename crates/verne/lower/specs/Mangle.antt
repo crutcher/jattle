@@ -1,0 +1,167 @@
+-- Lowering's own names (#1545; ADR 0008, `docs/design/fidelity.md`'s "Names that depend on history"):
+-- the names of closures' types, keyword bodies and generators, as Julia 1.14.0-rc1's JuliaLowering
+-- derives them from a per-module counter and the module's bindings. Closure names are Exact: Verne
+-- prints `#1` for `f = x -> x; println(f)` where rc1 does, so a counter shared by every module, or one
+-- that the statements' order didn't advance as rc1's does, would differ.
+--
+-- The sources, at `v1.14.0-rc1` (`~/git/julia`, `origin/verne/base-1.14.0-rc1`):
+-- - `JuliaLowering/src/runtime.jl:319-365`: `reserve_module_binding_i` and `module_unique_name`;
+-- - `JuliaLowering/src/closure_conversion.jl:319-328`: `closure_type_name`;
+-- - `JuliaLowering/src/desugaring.jl:2799` (a keyword body's name) and `:2607` (a generator's);
+-- - `src/module.c:606` and `:767`: a module's counter starts at 1, and `jl_module_next_counter` gives it
+--   and adds one.
+--
+-- What advances which (measured on rc1 for #1545, as a file and under `-e`, which agree; Base's loading
+-- doesn't touch `Main`'s counter, so a program's first closure is `#1`):
+-- - an anonymous function (`x -> …`, `function (x) … end`, a `do` block, a generator's body) takes two
+--   numbers from the counter at top level or inside another anonymous function or keyword body
+--   (`#1#2`; `#1` prints). Inside a named function `h` it takes the first two free bindings `h##i`
+--   instead (`#h##0#h##1`), and leaves the counter alone;
+-- - a named local function `g` takes one binding: `#g#g##0` at top level (in a `let`; a second `let`'s
+--   `g` is `#g#g##1`), `#g#h##0` inside `h`;
+-- - a function with keywords takes one number for its body, in desugaring, before any closure of its
+--   statement (`#k#kw_body#9`); a local one's body is a closure too (`#w#kw_body#12#m2##0`);
+-- - `gensym()` is not this: its counter is the process's (`src/symbol.c:129`), compared up to renaming.
+--
+-- Plan (strategies/reach-for-the-class-hierarchy.md): `Gen` is one module's naming state, and every
+-- derivation is a step of facts' `PSt Gen` (naming never fails), bound with `pst-core`; naming a list of
+-- closures in conversion order is `Control`'s `mapM` (`name_all`). That the counter and the bindings only
+-- grow is `Keeps Grows`, from facts' `keeps-pst-*` rules (`proofs/Mangle.antt`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌-◌, ◌/◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from text.TextBytes use bytes
+from Rattle.base.specs.Print use decimal
+from Rattle.lexer.specs.Lex use same
+from Rattle.lower.specs.Desugar use mem
+from Rattle.lower.specs.Lower use sat_add
+from Rattle.facts.specs.Lemmas.Zoo use MonadCore
+from Rattle.facts.specs.Lemmas.PlainState use PSt, pst-core
+from Rattle.facts.specs.Lemmas.Control use mapM
+
+-- One module's naming state: its counter (`jl_module_t.counter`), and the bindings lowering has reserved
+-- in it (`h##0`, `h##1`, …), in the order it reserved them.
+pub record Gen : Type 0 where
+  pub counter : ℕ
+  pub reserved : List (List ℕ)
+
+-- A new module's: its counter at 1 (`module.c:606`), nothing reserved.
+abbrev pub gen0 : Gen
+gen0 = record { counter = 1; reserved = [] }
+
+-- `jl_module_next_counter`: the counter, and one more after it. It stops at 2^64 - 1 (rc1's is a
+-- `uint32_t` that would wrap at 2^32; no program makes that many closures).
+abbrev pub next : PSt Gen ℕ
+next g = (Gen.counter g, record { counter = sat_add (Gen.counter g) 1; reserved = Gen.reserved g })
+
+-- The binding `b##i`.
+abbrev pub slot_name : List ℕ → ℕ → List ℕ
+slot_name b i = b ++ bytes "##" ++ decimal i
+
+-- Whether `b##i` is bound in the module: one of its other bindings (`others`), or one reserved.
+abbrev pub taken : List (List ℕ) → List (List ℕ) → List ℕ → ℕ → Bool
+taken others rs b i = mem (slot_name b i) others || mem (slot_name b i) rs
+
+-- A bound on the search, so its arithmetic stays in a machine word: past 2^62 bindings of one name it
+-- stops. No module has that many.
+abbrev pub reach : ℕ
+reach = 4611686018427387904
+
+-- Each of the search's loops has this many steps: past `reach`, the first stops first. Opaque, so that
+-- no tactic unrolls the loops (strategies/choose-what-unfolds.md); `search_fuel-is` in
+-- `proofs/Mangle.antt` gives its value.
+unfoldable pub search_fuel : ℕ
+search_fuel = 64
+
+-- `reserve_module_binding_i`'s first loop: `hi` from 0, then `2hi + 1`, while `b##hi` is taken.
+abbrev pub grow : ℕ → List (List ℕ) → List (List ℕ) → List ℕ → ℕ → ℕ
+grow zero others rs b hi = hi
+grow (suc f) others rs b hi = cond (ltb hi reach && taken others rs b hi) (grow f others rs b (2 * hi + 1)) hi
+
+-- Its second: a binary search below `hi` for a free `b##i`, from `lo`. Julia's midpoint is
+-- `(lo + hi) ÷ 2`, which is `lo + (hi - lo) ÷ 2` when `lo < hi`.
+abbrev pub narrow : ℕ → List (List ℕ) → List (List ℕ) → List ℕ → ℕ → ℕ → ℕ
+narrow zero others rs b lo hi = hi
+narrow (suc f) others rs b lo hi = cond (ltb lo hi)
+  (cond (taken others rs b (lo + (hi - lo) / 2))
+    (narrow f others rs b (lo + (hi - lo) / 2 + 1) hi)
+    (narrow f others rs b lo (lo + (hi - lo) / 2)))
+  hi
+
+-- Where the binary search starts: `hi == 0 ? 0 : (hi - 1) ÷ 2 + 1`.
+abbrev pub low_of : ℕ → ℕ
+low_of hi = cond (eqb hi 0) 0 ((hi - 1) / 2 + 1)
+
+-- The index `reserve` picks for `b`.
+abbrev pub pick : List (List ℕ) → List (List ℕ) → List ℕ → ℕ
+pick others rs b = narrow search_fuel others rs b (low_of (grow search_fuel others rs b 0)) (grow search_fuel others rs b 0)
+
+-- `reserve_module_binding_i(mod, b)`: the binding `b##i` for the `i` its search finds, now reserved.
+-- With one name's bindings made only by it, they are `b##0` to `b##(n-1)`, and it gives `b##n`.
+abbrev pub reserve : List (List ℕ) → List ℕ → PSt Gen (List ℕ)
+reserve others b g =
+  (slot_name b (pick others (Gen.reserved g) b),
+   record { counter = Gen.counter g; reserved = Gen.reserved g ++ (slot_name b (pick others (Gen.reserved g) b) ∷ []) })
+
+-- Whether a name has a `#`.
+abbrev pub has_hash : List ℕ → Bool
+has_hash [] = false
+has_hash (c ∷ cs) = eqb c 35 || has_hash cs
+
+-- `module_unique_name(mod, f)`: the counter, in decimal, for a name with a `#` (an anonymous function's,
+-- a keyword body's); a reserved `f##i` for any other.
+abbrev pub unique : List (List ℕ) → List ℕ → PSt Gen (List ℕ)
+unique others f g = cond (has_hash f) (decimal (next g).0, (next g).1) (reserve others f g)
+
+-- Whether a name starts with `#`.
+abbrev pub starts_hash : List ℕ → Bool
+starts_hash [] = false
+starts_hash (c ∷ cs) = eqb c 35
+
+-- The names JuliaLowering gives anonymous functions: `#->#` for `x -> …`, `#anon#` for
+-- `function (x) … end`.
+abbrev pub is_anon : List ℕ → Bool
+is_anon self = same self (bytes "#->#") || same self (bytes "#anon#")
+
+-- What a closure's type name starts with: a number for an anonymous function; its own name if that has
+-- a `#` at the front (a keyword body's), or `#` and its name.
+abbrev pub closure_base : List (List ℕ) → List ℕ → List ℕ → PSt Gen (List ℕ)
+closure_base others outer self = cond (is_anon self)
+  (MonadCore.bind pst-core (unique others outer) (λ n. MonadCore.pure pst-core (bytes "#" ++ n)))
+  (MonadCore.pure pst-core (cond (starts_hash self) self (bytes "#" ++ self)))
+
+-- `closure_type_name`: a closure's type name, from the functions it is nested in, outermost first, the
+-- last its own (`#->#` for `x -> …`): `outer` is the first and `self` the last (the same for a closure
+-- at top level). Its base, then `#` and another unique name from `outer`.
+abbrev pub closure_name : List (List ℕ) → List ℕ → List ℕ → PSt Gen (List ℕ)
+closure_name others outer self =
+  MonadCore.bind pst-core (closure_base others outer self) (λ b.
+    MonadCore.bind pst-core (unique others outer) (λ n. MonadCore.pure pst-core (b ++ bytes "#" ++ n)))
+
+-- A keyword body's name (desugaring.jl:2799): `#f#kw_body#k` for a function `f` (`_` for one that
+-- isn't named by a plain name), with the counter's next number.
+abbrev pub kw_body_name : List ℕ → PSt Gen (List ℕ)
+kw_body_name f g = (bytes "#" ++ f ++ bytes "#kw_body#" ++ decimal (next g).0, (next g).1)
+
+-- A generated function's generator (desugaring.jl:2607): the reserved `#f@generator##i`.
+abbrev pub generator_name : List (List ℕ) → List ℕ → PSt Gen (List ℕ)
+generator_name others f = reserve others (bytes "#" ++ f ++ bytes "@generator")
+
+-- ---- Naming in order
+
+-- What lowering names, in the order it names them: a closure (`outer` and `self` as `closure_name`
+-- takes them), a keyword body (its function's name), a generator (its function's).
+pub data Naming : Type 0 where
+  closure : List ℕ → List ℕ → Naming
+  kw_body : List ℕ → Naming
+  generator : List ℕ → Naming
+
+abbrev pub name_one : List (List ℕ) → Naming → PSt Gen (List ℕ)
+name_one others (closure outer self) = closure_name others outer self
+name_one others (kw_body f) = kw_body_name f
+name_one others (generator f) = generator_name others f
+
+-- Each in turn, threading the module's state: `Control`'s `mapM`.
+abbrev pub name_all : List (List ℕ) → List Naming → PSt Gen (List (List ℕ))
+name_all others ns = mapM pst-core (name_one others) ns
