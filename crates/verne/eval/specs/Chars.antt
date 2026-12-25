@@ -1,13 +1,21 @@
 -- A `Char`'s code point and arithmetic, as Julia 1.14's `base/char.jl` computes them on the character's
 -- word (#1582), transcribed test for test: `UInt32(c::Char)` (`codepoint`), `Char(u::UInt32)`, and `+%`
 -- and `-%` of a character and an integer. A character is its bytes left-aligned in 32 bits (`Value`'s
--- `chr`). Where Julia throws (`InvalidCharError`, `CodePointError`, an `InexactError` from `UInt32` or
--- `Int32`), these give none: Verne has no unsigned values to name in those errors yet.
+-- `chr`). Where Julia throws, these throw what Julia does (#1643): `InvalidCharError` for a malformed
+-- character, `CodePointError` past the code points, and the `InexactError` of a conversion to `UInt32` or
+-- `Int32` that doesn't fit, which Julia's `check_sign_bit` and `checked_trunc` name `trunc` from a wider
+-- type, `convert` from one as wide.
 from Prim.Native.Nat use ℕ, ◌^◌, ◌-◌, ◌+◌, ◌*◌, ◌/◌, ◌%◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
 from std.Option use Option, some, none
 use Rattle.base.specs.Int64 as i
+from Rattle.base.specs use OutcomeP, ok, thrown, int, inexact_to, invalid_char_error, code_point_error
+from text.TextBytes use bytes
+
+-- A word, or the exception Julia throws instead of giving one (`src/chars.rt`'s `Coded`).
+abbrev pub Coded : Type 0
+Coded = OutcomeP ℕ
 
 -- `leading_ones` of a word whose top byte is `b`, as far as 8: only whether it is 1, and how it compares
 -- with the bytes there are, matter, and a top byte of 255 is malformed either way.
@@ -45,48 +53,55 @@ abbrev pub groups : ℕ → ℕ
 groups v = v % 128 + v / 2 ^ 8 % 128 * 2 ^ 6 + v / 2 ^ 16 % 128 * 2 ^ 12 + v / 2 ^ 24 % 128 * 2 ^ 18
 
 -- `codepoint(c)`, `UInt32(c::Char)` of the word `u`: an ASCII byte's value, the groups of a character that
--- isn't malformed; none for a malformed one (`InvalidCharError`).
-abbrev pub codepoint : ℕ → Option ℕ
-codepoint u = cond (ltb u (2 ^ 31)) (some (u / 2 ^ 24)) (cond (malformed u) none (some (groups (payload u))))
+-- isn't malformed; `InvalidCharError` for a malformed one.
+abbrev pub codepoint : ℕ → Coded
+codepoint u = cond (ltb u (2 ^ 31)) (ok (u / 2 ^ 24)) (cond (malformed u) (thrown (invalid_char_error u)) (ok (groups (payload u))))
 
 -- The six-bit groups of `u`, spread a byte apart: Julia's `c` in `Char(u::UInt32)`.
 abbrev pub spread : ℕ → ℕ
 spread u = u % 64 + u / 2 ^ 6 % 64 * 2 ^ 8 + u / 2 ^ 12 % 64 * 2 ^ 16 + u / 2 ^ 18 % 64 * 2 ^ 24
 
--- `Char(u::UInt32)`, for `u < 2^32`: the word; none at `0x200000` and above (`CodePointError`). The marker
--- bits don't meet the spread groups, so `|` is `+` here too.
-abbrev pub char_of_point : ℕ → Option ℕ
+-- `Char(u::UInt32)`, for `u < 2^32`: the word; `CodePointError` at `0x200000` and above. The marker bits
+-- don't meet the spread groups, so `|` is `+` here too.
+abbrev pub char_of_point : ℕ → Coded
 char_of_point u =
-  cond (ltb u 128) (some (u * 2 ^ 24)) (
-  cond (leb (2 ^ 21) u) none (
-  cond (ltb u (2 ^ 11)) (some (spread u * 2 ^ 16 + 3229614080)) (
-  cond (ltb u (2 ^ 16)) (some (spread u * 2 ^ 8 + 3766517760)) (some (spread u + 4034953344)))))
+  cond (ltb u 128) (ok (u * 2 ^ 24)) (
+  cond (leb (2 ^ 21) u) (thrown (code_point_error u)) (
+  cond (ltb u (2 ^ 11)) (ok (spread u * 2 ^ 16 + 3229614080)) (
+  cond (ltb u (2 ^ 16)) (ok (spread u * 2 ^ 8 + 3766517760)) (ok (spread u + 4034953344)))))
 
--- `Char(UInt32(z))` of an `Int64` word: none for `z` out of `UInt32` (`InexactError`), or past the code
--- points.
-abbrev pub char_of_int : ℕ → Option ℕ
-char_of_int z = cond (ltb z (2 ^ 32)) (char_of_point z) none
+-- `Char(UInt32(z))` of an `Int64` word: `InexactError: trunc(UInt32, z)` for `z` out of `UInt32`, else
+-- `char_of_point`'s.
+abbrev pub char_of_int : ℕ → Coded
+char_of_int z = cond (ltb z (2 ^ 32)) (char_of_point z) (thrown (inexact_to (bytes "trunc") (bytes "UInt32") (int z)))
 
 -- Whether an `Int64` word is an `Int32`'s, as `Int32(y)` asks.
 abbrev pub is_int32 : ℕ → Bool
 is_int32 y = ltb y (2 ^ 31) || leb (2 ^ 64 - 2 ^ 31) y
 
--- `Char(UInt32(s))` of an `Int32`'s 32 bits: none for a negative one (`InexactError`), or past the code
--- points.
-abbrev pub char_of_s32 : ℕ → Option ℕ
-char_of_s32 s = cond (ltb s (2 ^ 31)) (char_of_point s) none
+-- `Char(UInt32(s))` of an `Int32`'s 32 bits: `InexactError: convert(UInt32, s)` for a negative one, its
+-- value given as the `Int64` of the same number (they print alike, and Verne has no `Int32` values); else
+-- `char_of_point`'s.
+abbrev pub char_of_s32 : ℕ → Coded
+char_of_s32 s = cond (ltb s (2 ^ 31)) (char_of_point s)
+  (thrown (inexact_to (bytes "convert") (bytes "UInt32") (int (s + (2 ^ 64 - 2 ^ 32)))))
 
--- `x +% y` (`neg` false) or `x -% y` (`neg` true) of the word `c` and an `Int64` word `y`. An ASCII
--- character adds in `Int64`: below `0x80` the sum is a character again, else `Char(UInt32(z))`, which gives
--- the same for those, so one call covers both. Any other adds its code point and `y` as `Int32`s,
--- wrapping, then `Char(UInt32(s))`.
-abbrev pub char_shift : Bool → ℕ → ℕ → Option ℕ
-char_shift neg c y =
+-- `x +% y` (`neg` false) or `x -% y` (`neg` true) of the word `c` and an integer `y`: an `Int64`'s word, or
+-- (`narrow`) a `Bool`'s 0 or 1. An ASCII character adds as `Int32(u) ± y`, an `Int64` for an `Int64` `y` and
+-- an `Int32` for a `Bool`: below `0x80` the sum is a character again, else `Char(UInt32(z))`, which gives
+-- the same for those, so one call covers both. Any other adds its code point and `Int32(y)` as `Int32`s,
+-- wrapping, then `Char(UInt32(s))`; `Int32(y)` of a `y` out of `Int32` is `InexactError: trunc(Int32, y)`,
+-- after the code point's own error.
+abbrev pub char_shift : Bool → Bool → ℕ → ℕ → Coded
+char_shift neg narrow c y =
   cond (ltb c (2 ^ 31))
-    (char_of_int (cond neg (i.sub (c / 2 ^ 24) y) (i.add (c / 2 ^ 24) y)))
+    (cond narrow
+      (char_of_s32 (cond neg ((c / 2 ^ 24 + (2 ^ 32 - y)) % 2 ^ 32) (c / 2 ^ 24 + y)))
+      (char_of_int (cond neg (i.sub (c / 2 ^ 24) y) (i.add (c / 2 ^ 24) y))))
     (elim (codepoint c) [
-      | none ↦ none
-      | some p ↦ cond (is_int32 y)
+      | thrown e ↦ thrown e
+      | ok p ↦ cond (is_int32 y)
           (char_of_s32 (cond neg ((p + (2 ^ 32 - y % 2 ^ 32)) % 2 ^ 32) ((p + y % 2 ^ 32) % 2 ^ 32)))
-          none
+          (thrown (inexact_to (bytes "trunc") (bytes "Int32") (int y)))
     ])
+

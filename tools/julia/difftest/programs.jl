@@ -47,7 +47,8 @@ function run(t)
         e isa UndefVarError ? :UndefVarError : e isa TypeError ? :TypeError :
         e isa StackOverflowError ? :StackOverflowError : e isa InexactError ? :InexactError :
         e isa BoundsError ? :BoundsError : e isa FieldError ? :FieldError : e isa DomainError ? :DomainError :
-        e isa StringIndexError ? :StringIndexError :
+        e isa StringIndexError ? :StringIndexError : e isa Base.InvalidCharError ? :InvalidCharError :
+        e isa Base.CodePointError ? :CodePointError :
         e isa ArgumentError ? :Unsupported : e isa ErrorException ? :ErrorException : rethrow()
     end
     printed = take!(io)

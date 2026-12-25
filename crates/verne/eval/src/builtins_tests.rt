@@ -1,6 +1,6 @@
 //! The builtins called directly: what `print` writes of tuples, as Julia prints them (#378).
 
-use base::values::{Outcome, Value};
+use base::values::{Exception, Outcome, Value};
 use expect::{eq, quoted, expect_that_pure, Env, Failure, Log, Rng};
 
 use crate::builtins::call;
@@ -666,6 +666,16 @@ fn strings_in_order_and_isequal() -> u8
     }).finish()
 }
 
+/// Julia's `InexactError` of function `f` to type `t` (#1643), thrown.
+fn inexact_to(f: &[u8], t: &[u8], v: Value) -> Outcome {
+    Outcome::Thrown(Exception::InexactTo(Box::new(f.to_vec()), Box::new(t.to_vec()), v))
+}
+
+/// Julia's `InexactError` of the conversion to `t`, thrown.
+fn inexact(t: &[u8], v: Value) -> Outcome {
+    Outcome::Thrown(Exception::InexactError(t.to_vec(), v))
+}
+
 #[test]
 #[partial]
 fn character_arithmetic() -> u8
@@ -692,24 +702,40 @@ fn character_arithmetic() -> u8
         expect_that_pure!(log, outcome(b"Int64", one(ch(0xf09f9880))), eq(Outcome::Ok(int(128512))));
         expect_that_pure!(log, outcome(b"Int64", one(ch(0xc0800000))), eq(Outcome::Ok(int(0))));
         expect_that_pure!(log, outcome(b"Float64", one(ch(0x61000000))), eq(Outcome::Ok(Value::Float(97.0))));
-        // Where Julia throws, refused: below 0, past `UInt32` or the code points, a malformed character.
-        expect_that_pure!(log, outcome(b"-", two(ch(0x61000000), int(98))), eq(refused()));
-        expect_that_pure!(log, outcome(b"+", two(ch(0x61000000), int(1 << 40))), eq(refused()));
-        expect_that_pure!(log, outcome(b"+", two(ch(0xc3a90000), int(1 << 40))), eq(refused()));
-        expect_that_pure!(log, outcome(b"+", two(ch(0xf0000000), int(1))), eq(refused()));
-        expect_that_pure!(log, outcome(b"Int64", one(ch(0xff000000))), eq(refused()));
-        expect_that_pure!(log, outcome(b"-", two(ch(0x61000000), ch(0x80000000))), eq(refused()));
+        // Where Julia throws, its exception (#1643): `trunc` to `UInt32` of an `Int64` sum, `trunc` to `Int32`
+        // of an addend, `convert` to `UInt32` of an `Int32` sum, `CodePointError` past the code points,
+        // `InvalidCharError` of a malformed character (the first one's, of two).
+        expect_that_pure!(log, outcome(b"-", two(ch(0x61000000), int(98))), eq(inexact_to(b"trunc", b"UInt32", int(u64::MAX))));
+        expect_that_pure!(log, outcome(b"+", two(ch(0x61000000), int(1 << 40))), eq(inexact_to(b"trunc", b"UInt32", int((1 << 40) + 97))));
+        expect_that_pure!(log, outcome(b"+", two(ch(0xc3a90000), int(1 << 40))), eq(inexact_to(b"trunc", b"Int32", int(1 << 40))));
+        expect_that_pure!(log, outcome(b"-", two(ch(0xc3a90000), int(1000))), eq(inexact_to(b"convert", b"UInt32", int(u64::MAX - 766))));
+        expect_that_pure!(log, outcome(b"-", two(ch(0), Value::Bool(true))), eq(inexact_to(b"convert", b"UInt32", int(u64::MAX))));
+        expect_that_pure!(log, outcome(b"+", two(ch(0x61000000), int(1 << 31))), eq(Outcome::Thrown(Exception::CodePointError(0x80000061))));
+        expect_that_pure!(log, outcome(b"+", two(ch(0xf0000000), int(1))), eq(Outcome::Thrown(Exception::InvalidCharError(0xf0000000))));
+        expect_that_pure!(log, outcome(b"Int64", one(ch(0xff000000))), eq(Outcome::Thrown(Exception::InvalidCharError(0xff000000))));
+        expect_that_pure!(log, outcome(b"-", two(ch(0xff000000), ch(0x80000000))), eq(Outcome::Thrown(Exception::InvalidCharError(0xff000000))));
+        expect_that_pure!(log, outcome(b"-", two(ch(0x61000000), ch(0x80000000))), eq(Outcome::Thrown(Exception::InvalidCharError(0x80000000))));
         // `Char(n)` (#1582): the character at a code point, past U+10FFFF too; of a `Bool` or a character.
         expect_that_pure!(log, outcome(b"Char", one(int(97))), eq(Outcome::Ok(ch(0x61000000))));
         expect_that_pure!(log, outcome(b"Char", one(int(233))), eq(Outcome::Ok(ch(0xc3a90000))));
         expect_that_pure!(log, outcome(b"Char", one(int(1114112))), eq(Outcome::Ok(ch(0xf4908080))));
         expect_that_pure!(log, outcome(b"Char", one(Value::Bool(true))), eq(Outcome::Ok(ch(0x01000000))));
         expect_that_pure!(log, outcome(b"Char", one(ch(0x61000000))), eq(Outcome::Ok(ch(0x61000000))));
-        // Below 0, from 0x200000, or of a float, refused; and of anything else, or with no argument or two,
-        // where Julia's `MethodError` lists Base's constructors.
-        expect_that_pure!(log, outcome(b"Char", one(int(u64::MAX))), eq(refused()));
-        expect_that_pure!(log, outcome(b"Char", one(int(2097152))), eq(refused()));
-        expect_that_pure!(log, outcome(b"Char", one(Value::Float(2.0))), eq(refused()));
+        // Of a float, `Char(UInt32(x))`: `-0.0` is `'\0'`, `2.0` is `'\x02'`.
+        expect_that_pure!(log, outcome(b"Char", one(Value::Float(2.0))), eq(Outcome::Ok(ch(0x02000000))));
+        expect_that_pure!(log, outcome(b"Char", one(Value::Float(-0.0))), eq(Outcome::Ok(ch(0))));
+        // Below 0, past `UInt32` or from 0x200000, Julia's exceptions (#1643); of a float that isn't whole,
+        // negative or past `UInt32`, `UInt32(x)`'s.
+        expect_that_pure!(log, outcome(b"Char", one(int(u64::MAX))), eq(inexact_to(b"trunc", b"UInt32", int(u64::MAX))));
+        expect_that_pure!(log, outcome(b"Char", one(int(1 << 32))), eq(inexact_to(b"trunc", b"UInt32", int(1 << 32))));
+        expect_that_pure!(log, outcome(b"Char", one(int(2097152))), eq(Outcome::Thrown(Exception::CodePointError(2097152))));
+        expect_that_pure!(log, outcome(b"Char", one(Value::Float(2097152.0))), eq(Outcome::Thrown(Exception::CodePointError(2097152))));
+        expect_that_pure!(log, outcome(b"Char", one(Value::Float(2.5))), eq(inexact(b"UInt32", Value::Float(2.5))));
+        expect_that_pure!(log, outcome(b"Char", one(Value::Float(-1.0))), eq(inexact(b"UInt32", Value::Float(-1.0))));
+        expect_that_pure!(log, outcome(b"Char", one(Value::Float(4294967296.0))), eq(inexact(b"UInt32", Value::Float(4294967296.0))));
+        expect_that_pure!(log, outcome(b"Char", one(Value::Float(f64::NAN))), eq(inexact(b"UInt32", Value::Float(f64::NAN))));
+        // Of anything else, or with no argument or two, refused: Julia's `MethodError` lists Base's
+        // constructors, one of them `LinearAlgebra`'s at a path in Julia's installation.
         expect_that_pure!(log, outcome(b"Char", one(Value::Nothing)), eq(refused()));
         expect_that_pure!(log, outcome(b"Char", Vec::new()), eq(refused()));
         expect_that_pure!(log, outcome(b"Char", two(int(1), int(2))), eq(refused()));

@@ -16,9 +16,9 @@ use types::type_of::declare_function;
 use types::{Decl, NO_WRAPPER};
 
 ghost { use Rattle.eval.specs.Builtins as b };
-ghost { from Rattle.base.specs use method_error, unsupported, int };
+ghost { from Rattle.base.specs use method_error, unsupported, int, chr };
 
-ghost { from Rattle.facts.specs.Lemmas.State use done, stop };
+ghost { from Rattle.facts.specs.Lemmas.State use done, stop, map_step };
 ghost { use Rattle.base.specs.Float64 as f64s };
 
 /// How many operations have a function value (`b.OPS`): the intrinsics after them (from 100) have none.
@@ -1164,13 +1164,13 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                 if o == 55 {
                     return Outcome::Ok(Value::Bool(identical(x, y)));
                 }
-                char_shift_out(o == 2, *c, *k)
+                char_shift_out(o == 2, false, *c, *k)
             }
             Value::Bool(k) => {
                 if o == 55 {
                     return Outcome::Ok(Value::Bool(identical(x, y)));
                 }
-                char_shift_out(o == 2, *c, if *k { 1 } else { 0 })
+                char_shift_out(o == 2, true, *c, if *k { 1 } else { 0 })
             }
             _ => Outcome::Ok(Value::Bool(identical(x, y))),
         },
@@ -1179,7 +1179,7 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                 if o == 55 {
                     return Outcome::Ok(Value::Bool(identical(x, y)));
                 }
-                char_shift_out(false, *c, *k)
+                char_shift_out(false, false, *c, *k)
             }
             _ => Outcome::Ok(Value::Bool(identical(x, y))),
         },
@@ -1188,7 +1188,7 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                 if o == 55 {
                     return Outcome::Ok(Value::Bool(identical(x, y)));
                 }
-                char_shift_out(false, *c, if *k { 1 } else { 0 })
+                char_shift_out(false, true, *c, if *k { 1 } else { 0 })
             }
             _ => Outcome::Ok(Value::Bool(identical(x, y))),
         },
@@ -1196,8 +1196,34 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
     }
 }
 
-/// `Char(x)` (`b.char_call`, #1582): of an `Int64`, `Char(UInt32(n))`; of a `Bool`, its 0 or 1; of a
-/// character, itself; refused where Julia throws, and for anything else.
+/// A character, or the exception Julia throws instead (`map_step chr`).
+fn char_out(r: chars::Coded) -> Outcome
+    ensures { result ≡ map_step chr r }
+{
+    match r {
+        chars::Coded::Word(w) => Outcome::Ok(Value::Char(w)),
+        chars::Coded::Threw(e) => Outcome::Thrown(e),
+    }
+}
+
+/// `Char(UInt32(x))` of a float (`b.char_of_float`, #1643): `InexactError: UInt32(x)` unless `x` is whole,
+/// from 0, below 2^32.
+fn char_of_float(x: f64) -> Outcome
+    ensures { result ≡ b.char_of_float x }
+{
+    match float64::to_int(x) {
+        Outcome::Ok(Value::Int(w)) => {
+            if w < 4294967296 {
+                return char_out(chars::char_of_point(w));
+            }
+            Outcome::Thrown(Exception::InexactError(b"UInt32".to_vec(), Value::Float(x)))
+        }
+        _ => Outcome::Thrown(Exception::InexactError(b"UInt32".to_vec(), Value::Float(x))),
+    }
+}
+
+/// `Char(x)` (`b.char_call`, #1582): of an `Int64` or a `Float64`, `Char(UInt32(x))`, with Julia's
+/// exceptions (#1643); of a `Bool`, its 0 or 1; of a character, itself; refused for anything else.
 fn char_call(vs: &[Value]) -> Outcome
     ensures { result ≡ b.char_call vs.now }
 {
@@ -1205,10 +1231,8 @@ fn char_call(vs: &[Value]) -> Outcome
         return Outcome::Thrown(Exception::Unsupported);
     }
     match vs[0] {
-        Value::Int(n) => match chars::char_of_int(n) {
-            Some(w) => Outcome::Ok(Value::Char(w)),
-            None => Outcome::Thrown(Exception::Unsupported),
-        },
+        Value::Int(n) => char_out(chars::char_of_int(n)),
+        Value::Float(x) => char_of_float(x),
         Value::Bool(k) => Outcome::Ok(Value::Char(if k { 16777216 } else { 0 })),
         Value::Char(c) => Outcome::Ok(Value::Char(c)),
         _ => Outcome::Thrown(Exception::Unsupported),
@@ -1216,13 +1240,11 @@ fn char_call(vs: &[Value]) -> Outcome
 }
 
 /// `c + y`, or `c - y` when `neg` (`b.char_shift_out`, #1582): a character, or refused where Julia throws.
-fn char_shift_out(neg: bool, c: u32, y: u64) -> Outcome
-    ensures { result ≡ b.char_shift_out neg c y }
+fn char_shift_out(neg: bool, narrow: bool, c: u32, y: u64) -> Outcome
+    requires { narrow ≡ true → y ≤ 1 }
+    ensures { result ≡ b.char_shift_out neg narrow c y }
 {
-    match chars::char_shift(neg, c, y) {
-        Some(w) => Outcome::Ok(Value::Char(w)),
-        None => Outcome::Thrown(Exception::Unsupported),
-    }
+    char_out(chars::char_shift(neg, narrow, c, y))
 }
 
 /// `c - d` (`b.char_diff`, #1582): the code points' difference.
@@ -1230,10 +1252,10 @@ fn char_diff(c: u32, d: u32) -> Outcome
     ensures { result ≡ b.char_diff c d }
 {
     match chars::codepoint(c) {
-        None => Outcome::Thrown(Exception::Unsupported),
-        Some(p) => match chars::codepoint(d) {
-            None => Outcome::Thrown(Exception::Unsupported),
-            Some(q) => Outcome::Ok(Value::Int(int64::sub(p, q))),
+        chars::Coded::Threw(e) => Outcome::Thrown(e),
+        chars::Coded::Word(p) => match chars::codepoint(d) {
+            chars::Coded::Threw(e) => Outcome::Thrown(e),
+            chars::Coded::Word(q) => Outcome::Ok(Value::Int(int64::sub(p as u64, q as u64))),
         },
     }
 }
@@ -1243,12 +1265,12 @@ fn char_number(o: u64, c: u32) -> Outcome
     ensures { result ≡ b.char_number o c }
 {
     match chars::codepoint(c) {
-        None => Outcome::Thrown(Exception::Unsupported),
-        Some(p) => {
+        chars::Coded::Threw(e) => Outcome::Thrown(e),
+        chars::Coded::Word(p) => {
             if o == 29 {
-                Outcome::Ok(Value::Int(p))
+                Outcome::Ok(Value::Int(p as u64))
             } else {
-                Outcome::Ok(Value::Float(float64::to_float(p)))
+                Outcome::Ok(Value::Float(float64::to_float(p as u64)))
             }
         }
     }
