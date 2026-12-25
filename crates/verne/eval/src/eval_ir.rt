@@ -14,6 +14,7 @@ use crate::closest::closest;
 use crate::eval::base_name;
 use lexer::scan::same;
 use crate::define;
+use crate::store::{new_store, reach};
 use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Cell, Defs, Event, Process};
 use dispatch::{dispatch_cached, new_cache, Dispatched};
 use types::type_of::{lookup_tuple, type_value};
@@ -370,7 +371,7 @@ fn empty_process() -> Process {
         trace: Vec::new(),
         defs: Defs { store: Vec::new(), decls: Vec::new(), table: Vec::new(), world: 0, cache: new_cache() },
         bodies: None,
-        heap: Vec::new(),
+        heap: new_store(),
         excs: Vec::new(),
     }
 }
@@ -739,13 +740,11 @@ fn new_cell(i: usize, d: u32, n: Vec<u8>, vs: &[Value], m: &mut Machine) -> Step
     ensures { result ≡ (spec.new_cell i (d, n) (drop 1 vs.now) m.old).0 }
     ensures { m.new ≡ (spec.new_cell i (d, n) (drop 1 vs.now) m.old).1 }
 {
-    let h = m.process.heap.len();
-    if h >= 4294967296 {
-        return Stepped::Fail(Exception::Unsupported);
-    }
     let (_, rest) = vs.split_at(1);
-    m.process.heap.push(Cell { decl: d, name: n.clone(), fields: rest.to_vec() });
-    put_value(i, Value::Ref(d, h as u32, Box::new(n)), m);
+    let Some(h) = m.process.heap.add(Cell { decl: d, name: n.clone(), fields: rest.to_vec() }) else {
+        return Stepped::Fail(Exception::Unsupported)
+    };
+    put_value(i, Value::Ref(d, h, Box::new(n)), m);
     Stepped::Done(Control::Next)
 }
 
@@ -1623,6 +1622,46 @@ fn raised(e: Exception, s: &mut State) -> Option<Run>
     }
 }
 
+// ---- SPIKE rfc02-a2: a collection, at the head of a move
+
+fn reach_held<'a>(xs: &'a [Option<Value>], todo: &mut Vec<&'a Value>) -> u64 {
+    for x in xs {
+        if let Some(v) = x {
+            reach(v, todo);
+        }
+    }
+    xs.len() as u64
+}
+
+fn reach_frame<'a>(fr: &'a Frame, todo: &mut Vec<&'a Value>) -> u64 {
+    reach_held(&fr.slots, todo) + reach_held(&fr.values, todo)
+}
+
+/// The roots, all of them between two moves: the globals, the exceptions being handled, the running frame
+/// and each waiting caller's.
+fn collect(s: &mut State) {
+    let mut todo: Vec<&Value> = Vec::new();
+    let mut looked: u64 = 0;
+    for g in &s.m.process.globals {
+        looked += 1;
+        match &g.kind {
+            BindingKind::Assigned(v) => reach(v, &mut todo),
+            BindingKind::Constant(v) => reach(v, &mut todo),
+            _ => {}
+        }
+    }
+    for v in &s.m.process.excs {
+        looked += 1;
+        reach(v, &mut todo);
+    }
+    looked += reach_frame(&s.m.frame, &mut todo);
+    for c in &s.callers {
+        looked += reach_frame(&c.frame, &mut todo);
+    }
+    let (marks, inside) = s.m.process.heap.mark(todo);
+    s.m.process.heap.sweep(&marks, looked + inside, s.callers.len());
+}
+
 /// One move (`spec.move`): with no fuel left, out of fuel; else a step of the running activation, which
 /// spends one unit. A call pushes it, with room for `lim` callers, and the callee starts with the fuel the
 /// caller has left; a return pops into the caller on top, which goes on with its own. None while the run
@@ -1630,6 +1669,9 @@ fn raised(e: Exception, s: &mut State) -> Option<Run>
 fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut State) -> Option<Run>
     ensures { spec.as_moved result s.new ≡ spec.move lim ci.now bodies.now s.old }
 {
+    if s.m.process.heap.is_due(s.callers.len()) {
+        collect(s);
+    }
     if s.fuel == 0 {
         return Some(Run::OutOfFuel);
     }
@@ -1800,7 +1842,12 @@ pub fn s_eval_ir_in(fuel: u64, ci: &CodeInfo, p: Process) -> (Run, Process)
 pub fn s_run_program(fuel: u64, ci: &CodeInfo, bodies: Vec<CodeInfo>) -> (Run, Process)
     ensures { result ≡ spec.s_run_program fuel ci.now bodies }
 {
-    let mut s = start_state(fuel, entry(ci, start()));
+    s_run_program_in(fuel, ci, bodies, start())
+}
+
+/// SPIKE rfc02-a2: the same in a given process, whose store says when to collect.
+pub fn s_run_program_in(fuel: u64, ci: &CodeInfo, bodies: Vec<CodeInfo>, p: Process) -> (Run, Process) {
+    let mut s = start_state(fuel, entry(ci, p));
     let prog = Some(bodies);
     let r = s_run(room(), ci, &prog, &mut s);
     let r = match r {

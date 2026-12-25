@@ -11,7 +11,8 @@ use crate::{ending_at, exit_code, fuel, line_from, prepare, render_log, stderr_r
 use core::marker::Model;
 use eval::process::{Event, Stream};
 use lexer::scan::same;
-use lower::run::{advance, begin_program, take_trace, Going, Running};
+use lower::run::{advance, begin_program, store_of, take_trace, Going, Running};
+use eval::store::{Counts, Trigger};
 use syntax::tree::Node;
 use utf8::valid_text;
 
@@ -67,6 +68,33 @@ impl Model for Stage {
     ghost Value = { ss.Stage };
     ghost Live = { ss.live };
     ghost Last = { ss.last };
+}
+
+/// SPIKE rfc02-a2: when a program about to run collects.
+pub fn collects(stage: &mut Stage, trigger: Trigger, least: usize, reports: bool) {
+    if let Stage::Live(l) = stage {
+        let h = store_of(&mut l.running);
+        h.collects(trigger, least);
+        h.reports = reports;
+    }
+}
+
+/// SPIKE rfc02-a2: what the collections did, one line for stderr.
+fn counted(c: &Counts, live: usize) -> Vec<u8> {
+    let mut o: Vec<u8> = Vec::new();
+    let names: [&[u8]; 8] = [b"collections", b"moved", b"freed", b"frames", b"looked", b"longest", b"most", b"live"];
+    let values: [u64; 8] = [c.collections, c.moved, c.freed, c.frames, c.looked, c.longest, c.most, live as u64];
+    let mut i: usize = 0;
+    o.extend_from_slice(b"GC");
+    while i < 8 {
+        o.push(32);
+        o.extend_from_slice(names[i]);
+        o.push(61);
+        base::print::print_int(&mut o, values[i]);
+        i += 1;
+    }
+    o.push(10);
+    o
 }
 
 /// verne's own error line, and status 1 (`ss.fail`).
@@ -153,6 +181,9 @@ pub fn step(n: u64, stage: Stage) -> (Vec<Effect>, Option<Stage>)
         }
         Going::Over(x, p, k) => {
             effects_of(&sh, &src, &p.trace, &mut out);
+            if p.heap.reports {
+                out.push(Effect::Write(2, counted(&p.heap.counts, p.heap.cells.len())));
+            }
             let line = line_from(&src, &nodes, &error, k);
             conclude(&full, &sh, &src, &ending_at(broken, x), &line, &mut out);
             (out, None)

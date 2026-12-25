@@ -4,7 +4,8 @@
 //! one file that `cli::session::wanted_file` names, and which of that path's prefixes is the home
 //! directory (`home_tags`), and performs the effects in order. It is proved never to panic.
 
-use cli::session::{open, step, wanted_file, Effect, Stage};
+use cli::session::{collects, open, step, wanted_file, Effect, Stage};
+use eval::store::Trigger;
 use std::env;
 use std::ffi::RefOsStr;
 use std::fs;
@@ -79,6 +80,32 @@ fn perform(first: Stage) -> u8 {
     0
 }
 
+/// SPIKE rfc02-a2: `VERNE_GC` is `never` (the default), `store`, `frames`, `work` or `always`, `VERNE_GC_LEAST` the
+/// smallest store that is collected, and `VERNE_GC_COUNTS` asks for the counts on stderr.
+#[unconfined]
+fn configured(stage: Stage) -> Stage {
+    let mut stage = stage;
+    let trigger = match env::var_os("VERNE_GC") {
+        None => Trigger::Never,
+        Some(v) => match v.as_bytes() {
+            b"store" => Trigger::Store,
+            b"frames" => Trigger::Frames,
+            b"work" => Trigger::Work,
+            b"always" => Trigger::Always,
+            _ => Trigger::Never,
+        },
+    };
+    let mut least: usize = 1024;
+    if let Some(v) = env::var_os("VERNE_GC_LEAST") {
+        least = 0;
+        for &b in v.as_bytes() {
+            least = least * 10 + (b - 48) as usize;
+        }
+    }
+    collects(&mut stage, trigger, least, env::var_os("VERNE_GC_COUNTS").is_some());
+    stage
+}
+
 #[never_panics]
 #[unconfined]
 fn main() -> u8 {
@@ -106,7 +133,7 @@ fn main() -> u8 {
     };
     // The interpreter recurses along a node's arguments, and a file's top level is one node: its own
     // thread's stack of 1 GiB (reserved, not used until needed) runs millions of statements (#310).
-    let (status, _) = thread::join_with_stack(1 << 30, || perform(open(&args, &cwd, &tags, &read)), || ());
+    let (status, _) = thread::join_with_stack(1 << 30, || perform(configured(open(&args, &cwd, &tags, &read))), || ());
     status
 }
 

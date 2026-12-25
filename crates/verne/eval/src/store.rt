@@ -1,0 +1,211 @@
+//! SPIKE rfc02-a2: a store of mutable instances that can be collected. Not proved.
+//!
+//! The live cells in the order they were made, and beside them their handles, which only grow, so a
+//! handle's place is found by binary search. A handle is never given twice, so a collection moves cells
+//! and changes no value of the program.
+
+use base::values::Value;
+use core::marker::Model;
+
+use crate::process::Cell;
+
+ghost { use Rattle.eval.specs.Process as pr };
+ghost { from std.List use List };
+
+/// When the machine collects, at the head of a move.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Trigger {
+    Never,
+    /// The store has doubled since the last collection, and holds at least `least` cells.
+    Store,
+    /// The same, and as many more cells as there are callers waiting.
+    Frames,
+    /// The store has doubled, or grown by an eighth of the values that the last collection looked at,
+    /// whichever is more; and by at least `least` cells.
+    Work,
+    /// Before every move; with more than 1,000 callers waiting, only when the store has doubled, since each
+    /// collection walks them all.
+    Always,
+}
+
+/// What the collections did, to report.
+#[derive(Clone, Copy, Drop)]
+pub struct Counts {
+    pub collections: u64,
+    /// Cells put in another place, and cells dropped.
+    pub moved: u64,
+    pub freed: u64,
+    /// Callers' frames walked, and values looked at: slots, statement values, elements and fields.
+    pub frames: u64,
+    pub looked: u64,
+    /// The most values that one collection looked at, and the most cells the store held.
+    pub longest: u64,
+    pub most: u64,
+}
+
+#[derive(Drop)]
+pub struct Store {
+    pub cells: Vec<Cell>,
+    handles: Vec<u32>,
+    next: u64,
+    trigger: Trigger,
+    least: usize,
+    /// How many cells make the next collection due.
+    due: usize,
+    pub counts: Counts,
+    /// Whether the binary writes the counts to stderr at the end.
+    pub reports: bool,
+}
+
+impl Model for Store {
+    ghost Value = { List pr.Cell };
+    ghost Store = { λ cells handles next trigger least due counts reports. cells };
+}
+
+pub fn new_store() -> Store {
+    Store {
+        cells: Vec::new(), handles: Vec::new(), next: 0, trigger: Trigger::Never, least: 0, due: 0,
+        counts: Counts { collections: 0, moved: 0, freed: 0, frames: 0, looked: 0, longest: 0, most: 0 },
+        reports: false,
+    }
+}
+
+fn larger(a: usize, b: usize) -> usize {
+    if a < b { b } else { a }
+}
+
+impl Store {
+    pub fn collects(&mut self, trigger: Trigger, least: usize) {
+        self.trigger = trigger;
+        self.least = least;
+        self.due = least;
+    }
+
+    /// The place of handle `h`, if its cell is still here.
+    pub fn place(&self, h: u32) -> Option<usize> {
+        let mut low: usize = 0;
+        let mut high = self.handles.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.handles[mid] < h { low = mid + 1; } else { high = mid; }
+        }
+        if low < self.handles.len() {
+            if self.handles[low] == h {
+                return Some(low);
+            }
+        }
+        None
+    }
+
+    /// A new cell's handle, or none when they have run out.
+    pub fn add(&mut self, c: Cell) -> Option<u32> {
+        if self.next >= 4294967296 {
+            return None;
+        }
+        let h = self.next as u32;
+        self.next += 1;
+        self.cells.push(c);
+        self.handles.push(h);
+        if self.cells.len() as u64 > self.counts.most {
+            self.counts.most = self.cells.len() as u64;
+        }
+        Some(h)
+    }
+
+    /// How many cells were ever made: the same whatever was collected.
+    pub fn made(&self) -> u64 {
+        self.next
+    }
+
+    /// Whether to collect now, with `callers` waiting.
+    pub fn is_due(&self, callers: usize) -> bool {
+        match self.trigger {
+            Trigger::Never => false,
+            Trigger::Store => self.cells.len() >= self.due,
+            Trigger::Frames => self.cells.len() >= self.due + callers,
+            Trigger::Work => self.cells.len() >= self.due,
+            Trigger::Always => (callers <= 1000) | (self.cells.len() > self.due),
+        }
+    }
+
+    /// Which cells the values in `todo` reach, and how many values were looked at on the way.
+    pub fn mark(&self, todo: Vec<&Value>) -> (Vec<bool>, u64) {
+        let mut todo = todo;
+        let mut looked: u64 = 0;
+        let mut marks: Vec<bool> = Vec::new();
+        while marks.len() < self.cells.len() {
+            marks.push(false);
+        }
+        while let Some(v) = todo.pop() {
+            match v {
+                Value::Tuple(xs) => {
+                    for x in xs {
+                        looked += 1;
+                        reach(x, &mut todo);
+                    }
+                }
+                Value::Instance(_, _, t) => reach(t, &mut todo),
+                Value::Ref(_, h, _) => match self.place(*h) {
+                    Some(i) => {
+                        if !marks[i] {
+                            marks[i] = true;
+                            for x in &self.cells[i].fields {
+                                looked += 1;
+                                reach(x, &mut todo);
+                            }
+                        }
+                    }
+                    None => lost(*h),
+                },
+                _ => {}
+            }
+        }
+        (marks, looked)
+    }
+
+    /// Drops every cell without a mark and closes the gaps, in order. `looked` is what finding out took.
+    pub fn sweep(&mut self, marks: &[bool], looked: u64, frames: usize) {
+        let n = self.cells.len();
+        let mut to: usize = 0;
+        let mut from: usize = 0;
+        while from < n {
+            if marks[from] {
+                if to < from {
+                    self.cells.swap(to, from);
+                    self.handles[to] = self.handles[from];
+                    self.counts.moved += 1;
+                }
+                to += 1;
+            }
+            from += 1;
+        }
+        self.cells.truncate(to);
+        self.handles.truncate(to);
+        self.counts.collections += 1;
+        self.counts.freed += (n - to) as u64;
+        self.counts.frames += frames as u64;
+        self.counts.looked += looked;
+        if looked > self.counts.longest {
+            self.counts.longest = looked;
+        }
+        self.due = match self.trigger {
+            Trigger::Work => to + larger(self.least, larger(to, looked as usize / 8)),
+            _ => larger(self.least, 2 * to),
+        };
+    }
+}
+
+/// Puts `v` on the list if it can hold a handle.
+pub fn reach<'a>(v: &'a Value, todo: &mut Vec<&'a Value>) {
+    match v {
+        Value::Tuple(_) => todo.push(v),
+        Value::Instance(_, _, _) => todo.push(v),
+        Value::Ref(_, _, _) => todo.push(v),
+        _ => {}
+    }
+}
+
+/// A handle whose cell was collected: some value lived outside the roots. Nothing else ends like this.
+pub fn lost(h: u32) {
+    panic!("SPIKE rfc02-a2: the collector lost cell {}", h);
+}

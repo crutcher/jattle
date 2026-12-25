@@ -1,0 +1,128 @@
+//! SPIKE rfc02-a2: what only an exception being handled holds. The machine collects before every move, so a
+//! value outside the roots is lost at once.
+
+use crate::{base, body, case, defines, global, int, nothing, rethrow, sets_call, throws, Case};
+use crate::values::{catches, closes, declares, does, field, new, open, put, returned, sym, throw, uncaught};
+use ir::{Operand, Stmt};
+
+/// `f() = throw(S(M(42)))`: the caller never held the `M`.
+fn throws_held() -> ir::CodeInfo {
+    let mut b = Vec::new();
+    let m = new(&mut b, b"M", vec![int(42)]);
+    let s = new(&mut b, b"S", vec![m]);
+    b.push(throw(s));
+    body(b)
+}
+
+/// `f() = throw(M(42))`.
+fn throws_mutable() -> ir::CodeInfo {
+    let mut b = Vec::new();
+    let m = new(&mut b, b"M", vec![int(42)]);
+    b.push(throw(m));
+    body(b)
+}
+
+/// `g() = (M(0); M(1); 3)`.
+fn makes() -> ir::CodeInfo {
+    let mut b = Vec::new();
+    new(&mut b, b"M", vec![int(0)]);
+    new(&mut b, b"M", vec![int(1)]);
+    b.push(Stmt::Ret(int(3)));
+    body(b)
+}
+
+fn first(s: &mut Vec<Stmt>) {
+    declares(s, b"M", true);
+    declares(s, b"S", false);
+    defines(s, b"f", 0);
+    defines(s, b"g", 1);
+}
+
+/// `catch`, which reads its exception only after `g()`: where the block starts, and the exception.
+fn catches_late(s: &mut Vec<Stmt>, t: usize) -> (usize, usize) {
+    let c = catches(s, t);
+    s.pop();
+    does(s, global(b"g"), Vec::new());
+    (c, put(s, Stmt::TheException))
+}
+
+pub fn of_a2(cs: &mut Vec<Case>) {
+    // `h() = (b = f(); g(); println(b.n))`, the call's value straight into the slot. Lowering never does this: it
+    // puts each value in a statement first, so there a caller's slot holds nothing that a statement doesn't.
+    let mut f = Vec::new();
+    let m = new(&mut f, b"M", vec![int(42)]);
+    f.push(Stmt::Ret(m));
+    let mut h = Vec::new();
+    h.push(sets_call(2, global(b"f"), Vec::new()));
+    does(&mut h, global(b"g"), Vec::new());
+    let x = does(&mut h, base(b"getproperty"), vec![Operand::Slot(2), sym(b"n")]);
+    h.push(Stmt::Ret(x));
+    let mut s = Vec::new();
+    first(&mut s);
+    defines(&mut s, b"h", 2);
+    let x = does(&mut s, global(b"h"), Vec::new());
+    s.push(crate::say(x));
+    s.push(Stmt::Ret(nothing()));
+    cs.push(case(b"held by a waiting caller's slot only", s, vec![body(f), makes(), body(h)], b"42\n", b"returned", Vec::new()));
+
+    // An object inside an immutable exception.
+    let mut s = Vec::new();
+    first(&mut s);
+    let t = open(&mut s);
+    does(&mut s, global(b"f"), Vec::new());
+    let (c, e) = catches_late(&mut s, t);
+    let m = does(&mut s, base(b"getproperty"), vec![Operand::Ssa(e), sym(b"n")]);
+    if let Operand::Ssa(m) = m {
+        field(&mut s, m, b"n");
+    }
+    closes(&mut s, t, c);
+    returned(cs, b"held by the exception being handled", s, vec![throws_held(), makes()], b"42\n");
+
+    // A mutable exception from a callee.
+    let mut s = Vec::new();
+    first(&mut s);
+    let t = open(&mut s);
+    does(&mut s, global(b"f"), Vec::new());
+    let (c, e) = catches_late(&mut s, t);
+    field(&mut s, e, b"n");
+    closes(&mut s, t, c);
+    returned(cs, b"a mutable exception from a callee", s, vec![throws_mutable(), makes()], b"42\n");
+
+    // The same, below a second exception, while a third is caught and closed.
+    let mut s = Vec::new();
+    first(&mut s);
+    let t = open(&mut s);
+    does(&mut s, global(b"f"), Vec::new());
+    let e = catches(&mut s, t);
+    s.pop();
+    let u = open(&mut s);
+    s.push(throws());
+    let i = catches(&mut s, u);
+    does(&mut s, global(b"g"), Vec::new());
+    closes(&mut s, u, i);
+    let e2 = put(&mut s, Stmt::TheException);
+    field(&mut s, e2, b"n");
+    closes(&mut s, t, e);
+    returned(cs, b"held below another exception", s, vec![throws_mutable(), makes()], b"42\n");
+
+    // Never read: thrown on by `rethrow()`, caught outside, and then uncaught, printed after the run.
+    let mut s = Vec::new();
+    first(&mut s);
+    let o = open(&mut s);
+    let t = open(&mut s);
+    does(&mut s, global(b"f"), Vec::new());
+    let e = catches(&mut s, t);
+    s.pop();
+    does(&mut s, global(b"g"), Vec::new());
+    s.push(rethrow());
+    closes(&mut s, t, e);
+    let e = catches(&mut s, o);
+    field(&mut s, e, b"n");
+    closes(&mut s, o, e);
+    returned(cs, b"thrown on without being read", s, vec![throws_mutable(), makes()], b"42\n");
+
+    let mut s = Vec::new();
+    first(&mut s);
+    does(&mut s, global(b"f"), Vec::new());
+    uncaught(cs, b"uncaught from a callee, printed after the run", s, vec![throws_mutable(), makes()], b"Raised", b"M(42)", Vec::new());
+}
