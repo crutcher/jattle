@@ -113,6 +113,12 @@ an index by signal, one page per strategy. Below are the idioms those moves use.
   can't print, panic or loop (`check`'s `requires`); `check_partial` for one that can't yet be shown to end. Check with `verify_that_pure!(x, m)?` (ends the body; the spec is a fact after it) and
   `expect_that_pure!(log, x, m)` (goes on), as googletest-rust names them (#943). See `crates/rattle/expect/README.md`.
 - A test with `assert_that_panics!` declares `always io { ⊤ }` and `panics_only_if { ⊤ }`.
+- **Up the ladder, a helper `fn` with no `ensures` is opaque to `prove_that!`/`prove_true!`:** a proof
+  knows nothing about its result, so a claim about it is a goal the tactic can't close. A `macro_rules!`
+  helper is transparent, because the proof sees what it expands to and the contracts of the calls in it
+  (treeform's `leaf!`, `why!`, utf8's `first!`; #1714, #1718). `ladder.ts prove-up` tries every runner
+  check, so make the helpers macros first. What the tactic can compute on literals is in
+  docs/PITFALLS.md, "Macros and tests".
 
 ## Workflow
 
