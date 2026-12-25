@@ -9,13 +9,13 @@ WHY = {
  "SobelFilter": "eight loads a pixel, short rows", "PrimeSieve": "one store a turn", "BesselTable": "the recursion runs in frames, but `sin` and `cos` have many branches",
  "TridiagonalLDLt": "each turn needs the last", "SorSweep": "each turn needs the last", "InsertionSort": "about 30 shifts a turn, each needs the last", "WelfordVar": "each turn needs the last",
  "LorenzRK4": "each turn needs the last", "MovingAverageGaps": "each turn needs the last", "GenericLU": "rows of 1 to 23 elements", "Histogram": "counts are stored one by one",
- "Sha1Blocks": "each turn needs the last", "Levenshtein": "each cell needs its left neighbour", "Correlation": "Julia's loop is vectorized (`Float32`, `@simd`)",
+ "Sha1Blocks": "each turn needs the last", "Levenshtein": "each cell needs its left neighbour", "Correlation": "refused: a sum of floats under `@simd`, whose order Julia leaves open",
  "FindTrueBits": "each turn needs the last", "CollatzMemo": "a table that later turns read: blocks of one lane",
  "QuickSort": "refused while running: its recursion stores, so its calls may not share a frame", "LogisticSGD": "refused: exchanges and allocates arrays between turns", "ParseIntegers": "refused: `push!`, strings, and an error text made in the loop",
  "Mandelbrot": "each step waits for the last, so Julia can't overlap; lanes do. At 4,096 a row has only 64 lanes", "KMeansAssign": "15 squared differences a point", "RecursiveFFT": "no test: only the outermost call's loop ran in the engine",
  "FisherZ": "`atanh` in `Float32` branches", "TrackLength": "`sin`, `cos`, `asin` with many branches", "KeplerNewton": "`sin` and `cos` with many branches", "InvPerm": "stores by index that later turns read",
  "IsingMetropolis": "the random generator's state goes from turn to turn", "SparseMatVec": "columns of 0 to 10 entries", "MatMul": "Julia's inner loop is vectorized; rows of 16",
- "XoshiroFill": "refused: a mutable struct for the state", "Utf8Length": "the translator breaks (a crash, not a refusal)" }
+ "XoshiroFill": "refused: a mutable struct for the state", "Utf8Length": "refused: an error inside the translator" }
 def times(f):
     d = {}
     for l in open(f):

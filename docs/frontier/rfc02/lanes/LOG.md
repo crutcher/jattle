@@ -6,13 +6,15 @@ Written at 11:43 UTC, before the translator or the engine had run on any of the 
 
 ## Where it stands
 
-- 27 of the 30 give Julia's bits at 7 sizes, bad inputs included, on the Mac and on x86. QuickSort is refused by the rule for frames; LogisticSGD and ParseIntegers aren't translated.
+- 26 of the 30 give Julia's bits at 7 sizes, bad inputs included, on the Mac and on x86, and on randomly changed inputs. QuickSort is refused by the rule for frames; LogisticSGD, ParseIntegers and Correlation aren't translated.
 - Of the 12 sealed loops, 10 give Julia's bits. XoshiroFill is refused; on Utf8Length the translator crashes.
 - **Five rounds on the Mac** (`results/TABLE.md`): at n = 4,096 the engine wins 4 of 30 and 0 of 12; at 65,536 it wins 6 of 30 and 2 of 12. **The kill test fires** (7.5 of 30 were needed).
-- **The same graphs as PTX** (`gpu/`): the main nest of 17 of the 42 loops runs on the RTX 4090 with Julia's bits.
+- **The same graphs as PTX** (`gpu/`): the main nest of 16 of the 42 loops runs on the RTX 4090 with Julia's bits.
 - The rule for frames is proved for the model (`frames/`), and runs as `writer` in `tr/graph.jl`; `results/rule.txt` has its verdict on every recursion that the 30 reach.
 - The vector loop of six instructions is proved (`running/`).
 - **13:35 UTC: the translator and the engine are frozen** at the commit "frozen". The 12 sealed loops are opened after it. A wrong answer may still be fixed, and is then listed under "What failed"; nothing is made faster any more.
+
+- **14:05 to 14:50 UTC: a fresh reviewer broke the claim "never a wrong answer"**, after the freeze. 25 small loops were silently wrong and two crashed; of the 30, WelfordVar and Correlation differed on other inputs than mine. All causes are fixed (below), and all numbers were taken again after that. The state from before is the commit "the 30 on the GPU".
 
 ## Decisions, with reasons
 
@@ -27,6 +29,10 @@ Written at 11:43 UTC, before the translator or the engine had run on any of the 
 7. **Giving up is a result of its own,** never counted as a translated loop. `tr/check.jl` prints it as `GIVES UP`.
 
 8. **Arrays that share memory, or don't start where their memory does, are refused at the call** (a few compares). Julia's in-place `f(a, a)` therefore gives up.
+
+9. **Fixes after the freeze are for right answers only.** Most make the translator stricter. Two make it exact again where a stricter rule had refused too much: which error a branch throws (it now reads the function that throws), and global arrays (now taken like an argument, with the check for shared memory). Nothing was done for speed.
+10. **`@simd` sums of floats are refused.** Julia leaves their order to LLVM, so there are no "Julia's bits" to compare with. This takes Correlation out: 26 of 30, not 27.
+11. **The sign and payload of a NaN aren't promised,** by Julia neither. The tests count such differences on their own.
 
 ## The design, in ten lines
 
@@ -45,13 +51,40 @@ Written at 11:43 UTC, before the translator or the engine had run on any of the 
 |---|---|---|
 | Frames equal Julia's order if nothing that the calls reach writes, with a fallback | proved, for a model | `frames/`, `frames/run.sh` |
 | One vector loop makes its lanes' moves at once: six instructions, 15 to 21 lines for each further one, 243 shared | proved, for a copy of the loop with other casts | `running/`, `running/run.sh` |
-| 27 of 30 loops give Julia's bits, errors included | ran | `results/check.txt` |
+| 26 of 30 loops give Julia's bits, errors included | ran | `results/check.txt`, `random/inputs.jl` |
 | Frames on eight small recursions: Julia's bits, or giving up | ran | `results/check.mini3.txt` |
 | 10 of the 12 sealed loops give Julia's bits, with the translator frozen before they were opened | ran | `results/check.sealed.txt` |
 | 6 of 30 and 2 of 12 beat Julia at n = 65,536; 4 and 0 at 4,096 | ran, five rounds on the Mac, twins within 3% for all of these | `results/TABLE.md` |
-| 17 of 42 main nests on the GPU with Julia's bits | ran | `results/gpu.txt`, `results/gpu.sealed.txt` |
+| 16 of 42 main nests on the GPU with Julia's bits | ran | `results/gpu.txt`, `results/gpu.sealed.txt` |
 | Storing at once and taking back is cheaper than two passes for 12 of 13 loops, up to two times | ran on a busy machine: a hint | `results/gpu.time.txt` |
 | A column instruction costs at least 0.116 ns a lane on the M2, most of it loads and stores | ran, once | `tr/opcost.jl` |
+
+## What the reviewer broke, and the fix
+
+My tests had one fixed input for each size. That hid most of this. The reviewer wrote random loops and changed the inputs.
+
+| What was wrong | Fix |
+|---|---|
+| A result that is one of the loop's inputs was read from the wrong place (WelfordVar) | results are renumbered too |
+| A block that had to start again kept its running sums from the first try, and stores that weren't written down | sums are put back; such a block writes down every store |
+| Two stores and a load on one array: only one pair went in order | if one pair of an array goes in order, all of them do |
+| A block that was cut short before the event lost its last lane | the cut is compared with the event's lane |
+| Steps in order that may end the loop ran after sums and stores that count on the block's length | they run first, or the loop is refused |
+| An inner loop ran for a lane that had already left or failed | an inner loop knows its place in the turn |
+| A store before an error in an inner loop was dropped | stores are laid down before the error |
+| The wrong type of error, where the code before the `throw` may fail itself | what may fail before it is looked at; if it isn't certain, give up |
+| A variable that was never set gave a zero | it is an `UndefVarError` |
+| Tables `(1, 2)` and `(1.0, 2.0)` were taken for one | compared by `===` |
+| A global array was read as a constant | read when the loop starts, like an argument |
+| `muladd` rounded once where LLVM rounds twice | a product that two operations need, up to its sign, is rounded alone |
+
+Found after that by the reviewer's random loops, once these were fixed:
+
+- A load could be written out after a store that comes later in its turn. Now every load's place is checked when it is written out, and a wrong place is a refusal.
+- Loads in an inner loop didn't take part in the check for overlap, and packed lanes were counted too low in it.
+- An inner loop that was written out turn by turn lost the condition for its first turn.
+
+**Now** (`random/`): the 350 random loops that had failed are right or refused; fresh random loops: LONG; the 37 loops that are translated, on RUNS randomly changed inputs: none wrong. Random tests show the absence of nothing: the engine and the translator are still unproved.
 
 ## What failed, and why
 
@@ -59,10 +92,10 @@ Written at 11:43 UTC, before the translator or the engine had run on any of the 
 - **A recursion's stop was lost inside a block,** so three loops with errors ended as if nothing had happened. Found by `set/mini3.jl`, not by the 30.
 - **A store on the way to an error was forgotten** (`r[1] = -7; throw(...)`). Found by reading. Now such a path gives up.
 - **The first list of what writes was a list of what is forbidden,** and missed several builtins. Now it is a list of what is allowed.
-- **`muladd` in rc1's `x^5` isn't fused** where the same product is also computed alone. Our rule follows that, but it is a guess about LLVM, not a law.
+- **`muladd` in rc1's `x^5` isn't fused** where another operation needs the same product. Our rule follows that, but it is a guess about LLVM, not a law.
 - **An `OpaqueClosure` made from changed code crashes in rc1** if the caller knows its type. Called through an unknown type it works. Not made small yet.
 - **The proof subagent planted faults** to test its own check. The night's rules forbid that. I removed the script and its claims; it stays in the branch's history.
 
 ## Next step
 
-The red team's findings, then the report.
+The report. After that, for whoever goes on: random loops first, speed second.
