@@ -43,7 +43,7 @@ statement does.
 | `Bits` | Single bits, counting ones, and logic on bits. |
 | `Floats` | binary64 as RattleIeee defines it: what `odd` builds, a pattern's fields, `units`. |
 | `Fuel` | Fuel stability: a fuelled recursion whose step reads only handles below its own gives one answer at any fuel above the handle. |
-| `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation; `elim-some` and `elim-none`, an `elim` of an `Option` whose case is known. |
+| `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation; `elim-some` and `elim-none`, an `elim` of an `Option` whose case is known, and `elim-some1`/`elim-none1` for one into `Type 0`. |
 | `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, its law by length, and that it is equality (AnTT alone checks it). |
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
 | `State` | State with a short circuit (`St S E A` is `S → Step E A × S`, Haskell's `ExceptT E (State S) A`: a stop keeps the state, as an imperative language keeps what ran before a throw; the file's header says why, and why the parameters come in this order): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). Loops over an `each`: `each_rest` with `-start`, `-step` (a stop ends the whole) and `-end`. |
@@ -136,6 +136,10 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   (`≡ d`, for `at : o ≡ none`): one step of a function that looks something up and branches, such as
   `types`' `atoms (suc f) L store h` at a handle that holds `n` (#712). `s` and `d` are read off the
   goal, so there is no need to write the branches, or a step lemma for each function.
+- `elim-some1 at` and `elim-none1 at`: the same for an `elim` whose branches are types (`s : A → Type 0`,
+  `d : Type 0`), as a fuelled walk into `Type 0` is, such as `types`' `memG (suc f) … h` (#1761); `elim-some`'s
+  result lives in `Type 0` and can't hold them. Read off the goal too, so they need a typed `let` or a
+  known goal.
 
 ### `State`
 - **What it is:** a spec that threads a state by hand (`let r = f s in … r.1`), with a type of its own
