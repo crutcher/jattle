@@ -14,4 +14,7 @@ Its `--check`, a static presubmit step, fails when a program cites no issue, or 
 cites has closed: a program whose gap closed runs, and moves to `run/`, where Julia's output is
 expected.
 
+A program may say which issue will lift its refusal, in a comment line of its own, `# Lifted by: #N`
+(#2057): `grep -l 'Lifted by: #N' *.jl` then lists what moves to `run/` when #N lands.
+
 `regenerate.sh` checks that Julia runs each program without error.

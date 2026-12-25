@@ -112,9 +112,12 @@ def gen_arity(c):
 
 def gen_vtag(c):
     """A value's type: an Int64 most often, then a Float64, a Bool, an integer of another width (4 to 12:
-    `UInt8`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32`, `UInt64`, `Int128`, `UInt128`, #1645), and
-    nothing."""
-    t = [0, 0, 0, 3, 3, 1, 1, 2, 4, 4][c.draw(9)]
+    `UInt8`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32`, `UInt64`, `Int128`, `UInt128`, #1645),
+    nothing, and a kind that is no number (13 to 18, #2057: a symbol, a type, a tuple, a range, a struct's
+    instance, a function)."""
+    t = [0, 0, 0, 3, 3, 1, 1, 2, 4, 4, 13, 13][c.draw(11)]
+    if t == 13:
+        return 13 + c.draw(5)
     return 4 + c.draw(8) if t == 4 else t
 
 
@@ -176,6 +179,12 @@ def gen_str_arg(c):
     return int("3" + (bs + bytes(4 - len(bs))).hex(), 16)
 
 
+def gen_seq_name(c):
+    """A function of a `seq` line (#2057), by its index in eval.jl's SEQ_NAMES: `length`, `getindex`, `first`,
+    `last`, `iterate`, `lastindex`, `firstindex`."""
+    return c.draw(6)
+
+
 GENERATORS = {
     "intrinsic": gen_intrinsic,
     "m4prog": gen_m4_program,
@@ -183,6 +192,7 @@ GENERATORS = {
     "arity": gen_arity,
     "vtag": gen_vtag,
     "vword": gen_vword,
+    "seqname": gen_seq_name,
     "sname": gen_str_name,
     "sarity": gen_str_arity,
     "sarg": gen_str_arg,
@@ -193,6 +203,7 @@ CRATE = {
     "binary": f"bazel-bin/{crate_path('eval')}/driver/eval_driver_unproved",
     "ops": {
         "call": ["builtin", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
+        "seq": ["seqname", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
         "run": ["m4prog"],
         "floatlit": ["floatlit"],
         "intr": ["intrinsic", "f64any", "f64any", "f64any"],

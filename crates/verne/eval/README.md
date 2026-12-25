@@ -61,6 +61,14 @@ the conformance run (#292) will use it.
     `div`'s `RoundingMode` argument, and a keyword call's keywords (both empty for now).
   - A comparison of one argument (a function in Julia) is `Unsupported`, as is `===` of any but two (an `ArgumentError` in Julia).
   - So is a name outside the table.
+  - `length`, `getindex`, `first`, `last`, `iterate`, `lastindex`, `firstindex` and destructuring take
+    a number (its own one element), a tuple, a range, a string or a character. Of a struct's instance,
+    a symbol, a type or a function they are Julia's `MethodError` (`b.no_scalar`, #2057), not the
+    number's answer.
+  - Calls Julia has a method for and the table lacks are `Unsupported` (`b.kind_refusing`, #2057,
+    #2144), not a `MethodError`: `T[…]` (a `Vector{T}`, #2061); `+`, `-`, `*`, `/` and `mod` with a
+    range; `x % T`; `!f`; two symbols in order; an index, a count or a state of another width than
+    `Int64`'s; `first(x, n)` of a negative `n` (an `ArgumentError`).
 
 ## Specs
 
@@ -204,6 +212,13 @@ A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported f
   Julia's), a tuple (by position) and a number (once). `indexed_iterate` of anything but a tuple goes
   through `iterate`, its end a `BoundsError`. Proved equal to the spec; seven planted bugs refused;
   29 hand-picked programs agree with Julia, and `src/builtins_tests.rt` checks each case.
+- **Values that are no numbers** (#2057): a number indexes and iterates as its own one element, and a
+  struct's instance, a symbol, a type and a function did too: `for x in N()` ran once, and `Int[]`
+  was `Int`. `call_full` now gives those Julia's `MethodError` before the operation runs
+  (`no_scalar`), and refuses what Julia answers and the table can't (`kind_refusing`); `r[]` is a
+  range's only element. Both are written operation first, so `lower`'s proofs still compute a call
+  by its name alone. The difference test's `call` generator draws these kinds and names (below), and
+  `values_that_are_no_numbers_do_not_iterate_or_index` checks each case.
 - **Destructuring's builtins** (#378): `getfield` and `indexed_iterate` are proved equal to the spec
   (`field_of`, `iterate_at`, `iterate_of`); `element`'s `found` clause bounds the next position, so
   `k + 1` can't overflow. Four planted bugs were refused (the position not advanced, a number's pair
@@ -217,7 +232,7 @@ A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported f
   more element, and `close-of_list`). Three planted bugs were refused (`(1,)`'s comma after two
   elements, `,` without its space, and `close` without the comma in the spec). `src/builtins_tests.rt`
   checks `print` and `println` of tuples, nested and empty, against what Julia 1.14 prints.
-- **The differential test:** [`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `eval` calls each builtin through [`driver`](driver). It uses zero to three arguments of each type, Int64 words near the edges, small divisors and shift counts, against Julia's `Base` functions ([`tools/julia/difftest/eval.jl`](../../../tools/julia/difftest/eval.jl)), including what they print. 65,000 cases on four seeds agree, with the regressions in [`tests/difftest/eval`](../../../tests/difftest/eval).
+- **The differential test:** [`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `eval` calls each builtin through [`driver`](driver). It uses zero to three arguments of each type (numbers of every width, `nothing`, and since #2057 a symbol, a type, a tuple, a range, a struct's instance and a function), Int64 words near the edges, small divisors and shift counts, against Julia's `Base` functions ([`tools/julia/difftest/eval.jl`](../../../tools/julia/difftest/eval.jl)), including what they print. 80,000 cases on four seeds agree, and every call of one or two of those kinds with each builtin (39,000 calls, and 88,000 of three), with the regressions in [`tests/difftest/eval`](../../../tests/difftest/eval).
 - **Float literals:** `tools/typescript/src/difftest.ts eval`'s `floatlit` runs `floatlit`'s literals against Julia's
   own values, bit for bit. These are decimal and hex literals at the edges of the range, ties below the least
   subnormal, and long mantissas. 30,000 agree, with 12 regressions. Three planted bugs in

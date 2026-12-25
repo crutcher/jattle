@@ -1858,8 +1858,10 @@ fn unary(o: u64, name: &[u8], a: &Value) -> Outcome
             None => method_error(name),
         }
     } else if o == 23 {
-        match *a {
-            Value::Bool(x) => Outcome::Ok(Value::Bool(!x)),
+        match a {
+            Value::Bool(x) => Outcome::Ok(Value::Bool(!*x)),
+            // `!f` is a function in Julia (#2057): not supported yet.
+            Value::Function(_, _) => Outcome::Thrown(Exception::Unsupported),
             _ => method_error(name),
         }
     } else if o == 24 {
@@ -2160,6 +2162,10 @@ fn index_many(name: &[u8], v: &Value, is: &[Value]) -> Outcome
     match v {
         Value::Range(a, z) => {
             if is.len() == 0 {
+                // `r[]` is a range's only element (#2057).
+                if *a == *z {
+                    return Outcome::Ok(Value::Int(*a));
+                }
                 return Outcome::Thrown(Exception::BoundsError(Value::Range(*a, *z), Vec::new()));
             }
             let (first, rest) = is.split_at(1);
@@ -2612,11 +2618,129 @@ pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     ensures { result ≡ b.call_full name.now vs.now }
     ensures printed { out.new ≡ out.old ++ b.printed name.now vs.now }
 {
-    if print_refusing(name, vs) | text_refusing(name, vs) {
+    let o = op_of(name);
+    if kind_refusing(o, vs) | print_refusing(name, vs) | text_refusing(name, vs) {
         return Outcome::Thrown(Exception::Unsupported);
     }
-    let r = call_inner(name, vs, out);
-    fill(op_of(name), vs.to_vec(), r)
+    let r = if no_scalar(o, vs) { method_error(name) } else { call_inner(name, vs, out) };
+    fill(o, vs.to_vec(), r)
+}
+
+/// Whether a value is of a kind Base's methods for a number don't take (`b.unscalar`, #2057).
+fn unscalar(v: &Value) -> bool
+    ensures { result ≡ b.unscalar v.now }
+{
+    match v {
+        Value::Function(_, _) => true,
+        Value::Type(_, _) => true,
+        Value::Instance(_, _, _) => true,
+        Value::Symbol(_) => true,
+        Value::Ref(_, _, _) => true,
+        _ => false,
+    }
+}
+
+/// A call of an operation that treats a value it doesn't know as a number, on a value Julia has no such
+/// method for (`b.no_scalar`, #2057).
+fn no_scalar(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ b.no_scalar o vs.now }
+{
+    if vs.len() == 0 {
+        return false;
+    }
+    ((o == 32) | (o == 33) | (o == 35) | ((37 <= o) & (o <= 41))) & unscalar(&vs[0])
+}
+
+/// A value's kind, for `kind_refusing` (`b.arg_kind`, #2057).
+fn kind_of(v: &Value) -> u64
+    ensures { result ≡ b.arg_kind v.now }
+{
+    match v {
+        Value::Range(_, _) => 1,
+        Value::Function(_, _) => 2,
+        Value::Type(_, _) => 3,
+        Value::Symbol(_) => 4,
+        other => {
+            if is_fixed(other) {
+                5
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// The kind of a call's first argument, 9 where there is none (`b.kind0`).
+fn kind0(vs: &[Value]) -> u64
+    ensures { result ≡ b.kind0 vs.now }
+{
+    if vs.len() > 0 {
+        return kind_of(&vs[0]);
+    }
+    9
+}
+
+/// Its second's (`b.kind1`).
+fn kind1(vs: &[Value]) -> u64
+    ensures { result ≡ b.kind1 vs.now }
+{
+    if vs.len() > 1 {
+        return kind_of(&vs[1]);
+    }
+    9
+}
+
+/// Its third's (`b.kind2`).
+fn kind2(vs: &[Value]) -> u64
+    ensures { result ≡ b.kind2 vs.now }
+{
+    if vs.len() > 2 {
+        return kind_of(&vs[2]);
+    }
+    9
+}
+
+/// Whether no argument is a range (`b.no_range`).
+fn no_range(xs: &[Value]) -> bool
+    ensures { result ≡ b.no_range xs.now }
+{
+    for x in xs {
+        if let Value::Range(_, _) = x {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a call's second argument is a negative `Int64` (`b.negative_count`).
+fn negative_count(vs: &[Value]) -> bool
+    ensures { result ≡ b.negative_count vs.now }
+{
+    if vs.len() > 1 {
+        if let Value::Int(w) = &vs[1] {
+            return int64::less(*w, 0);
+        }
+    }
+    false
+}
+
+/// A call Julia has a method for that the operations here lack (`b.kind_refusing`, #2057): not supported yet.
+fn kind_refusing(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ b.kind_refusing o vs.now }
+{
+    let a = kind0(vs);
+    let c = kind1(vs);
+    let d = kind2(vs);
+    let plain = no_range(vs);
+    let neg = negative_count(vs);
+    let scalar = (o == 32) | (o == 33) | (o == 35) | ((37 <= o) & (o <= 41));
+    (scalar & ((c == 5) | (d == 5)))
+        | ((o == 33) & (a == 3))
+        | (((o == 37) | (o == 38)) & neg)
+        | (((o == 5) | (o == 6)) & (c == 3))
+        | (((o == 2) | (o == 6) | (o == 27)) & ((a == 1) | (c == 1)))
+        | (((o == 1) | (o == 3)) & !plain)
+        | ((17 <= o) & (o <= 20) & (a == 4) & (c == 4))
 }
 
 /// Whether a value holds a mutable instance (`b.has_ref`, #740).

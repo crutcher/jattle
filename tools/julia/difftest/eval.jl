@@ -11,7 +11,12 @@ end
 
 # Tags 4 to 12 are integers of other widths (#1645), as the driver's `value` makes them.
 const WIDE = (UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64)
-value(tag, w) = tag == 0 ? reinterpret(Int64, UInt64(w)) : tag == 1 ? isodd(w) : tag == 3 ? reinterpret(Float64, UInt64(w)) :
+# Tags 13 to 18 are the kinds a builtin for numbers must not answer for (#2057): a symbol, a type, a tuple,
+# a range, an instance of a struct with no fields, and a function.
+struct DifftestS end
+difftest_f() = 0
+value(tag, w) = tag == 13 ? :s : tag == 14 ? Int64 : tag == 15 ? (reinterpret(Int64, UInt64(w)), isodd(w)) :
+    tag == 16 ? (1:Int64(w % 4)) : tag == 17 ? DifftestS() : tag == 18 ? difftest_f : tag == 0 ? reinterpret(Int64, UInt64(w)) : tag == 1 ? isodd(w) : tag == 3 ? reinterpret(Float64, UInt64(w)) :
     4 <= tag <= 10 ? UInt64(w) % WIDE[tag - 3] : tag == 11 ? Int128(reinterpret(Int64, UInt64(w))) :
     tag == 12 ? (UInt128(w) << 64) | UInt128(w) : nothing
 
@@ -22,7 +27,8 @@ include(joinpath(@__DIR__, "programs.jl"))
 # and `^` of one, with any number. A fold of three (`+`, `*`, `&`, `|`, `xor`, `⊻`) refuses where a step does.
 const OTHER_WIDTH = Union{UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int128, UInt128}
 nofit(x) = x isa OTHER_WIDTH && !(typemin(Int64) <= x <= typemax(Int64))
-const NOT_ARITH = (===, !==, println, print, Char, Float64, Int64, Bool, ^)
+const SCALAR = (length, getindex, first, last, iterate, lastindex, firstindex)
+const NOT_ARITH = (===, !==, println, print, Char, Float64, Int64, Bool, ^, SCALAR...)
 function refused_pair(f, x, y)
     any(g -> f === g, NOT_ARITH) && return f === (^) && x isa Number && y isa Number && (x isa OTHER_WIDTH || y isa OTHER_WIDTH)
     (x isa Float64 || y isa Float64) && (nofit(x) || nofit(y)) && return true
@@ -56,12 +62,52 @@ unsupported_char(f, args) = f === Char && !(length(args) == 1 && args[1] isa Uni
 
 # `Float64`, `Int64` or `Bool` of more than one argument, one a number (#1649): Verne refuses it, since
 # Julia's closest candidates then depend on which arguments meet which methods.
-unsupported_conversion(f, args) = any(t -> f === t, (Float64, Int64, Bool)) && length(args) != 1 && any(a -> a isa Number, args)
+# The same of a struct's instance, with any others: its type may be under `Number`.
+unsupported_conversion(f, args) = any(t -> f === t, (Float64, Int64, Bool)) &&
+    ((length(args) != 1 && any(a -> a isa Number, args)) || any(a -> a isa DifftestS, args))
 
-function call(k, n, t1, v1, t2, v2, t3, v3)
-    f = getfield(Base, Symbol(NAMES[k + 1]))
+# What `firstindex`, `lastindex` and `iterate` refuse of their second argument (eval's `index_end`, `range_iter`
+# and `tuple_iter`): a dimension below 1, or a range's that is no `Int64` or `Bool` (Julia's errors there name
+# types Verne doesn't have); a range's or a tuple's state that is no `Int64`.
+const NO_SCALAR = Union{Symbol, Type, Function, DifftestS, Tuple, Nothing}
+function unsupported_second(f, args)
+    length(args) == 2 || return false
+    x, d = args
+    if f === firstindex || f === lastindex
+        x isa NO_SCALAR && return false
+        return d isa Union{Int64, Bool} ? d <= 0 : x isa UnitRange
+    end
+    f === iterate && x isa Union{UnitRange, Tuple} && !(d isa Int64)
+end
+
+# A range indexed by several indices, one a range (eval's `index_many`): an array in Julia, or a `BoundsError`.
+unsupported_many(f, args) = f === getindex && length(args) == 3 && args[1] isa UnitRange &&
+    any(x -> x isa UnitRange, args[2:3])
+
+# Calls Julia has a method for (or an error of its own) that Verne refuses, as eval's `kind_refusing` and
+# `unary` say (#2057): an index, count or state of another width; `T[…]`; a negative count;
+# `!f`; `rem(x, T)` and `mod(x, T)`; `-`, `/` and `mod` with a range, `+` and `*` with one among their arguments; two symbols ordered.
+arg_kind(x) = x isa UnitRange ? 1 : x isa Type ? 3 : x isa Function ? 2 : x isa Symbol ? 4 : x isa OTHER_WIDTH ? 5 : 0
+function unsupported_kinds(f, args)
+    a, b, c = (i <= length(args) ? arg_kind(args[i]) : 9 for i in 1:3)
+    is(fs...) = any(g -> f === g, fs)
+    (is(SCALAR...) && (b == 5 || c == 5)) || (f === getindex && a == 3) ||
+        (is(first, last) && length(args) >= 2 && args[2] isa Int64 && args[2] < 0) || (f === (!) && length(args) == 1 && a == 2) || (is(rem, mod) && b == 3) ||
+        (is(-, mod, /) && (a == 1 || b == 1)) || (is(+, *) && any(x -> x isa UnitRange, args)) || (is(<, <=, >, >=) && a == 4 && b == 4)
+end
+
+# The functions of a `seq` line (#2057), as the driver's `seq_name` lists them: what a collection answers.
+# They are builtins that `call`'s names (the table's `fuzz` rows) leave out.
+const SEQ_NAMES = ["length", "getindex", "first", "last", "iterate", "lastindex", "firstindex"]
+seq(k, n, t1, v1, t2, v2, t3, v3) = call_of(getfield(Base, Symbol(SEQ_NAMES[k + 1])), n, t1, v1, t2, v2, t3, v3)
+call(k, n, t1, v1, t2, v2, t3, v3) = call_of(getfield(Base, Symbol(NAMES[k + 1])), n, t1, v1, t2, v2, t3, v3)
+
+function call_of(f, n, t1, v1, t2, v2, t3, v3)
     # A tuple: an array would promote a Bool among Int64s.
     args = (value(t1, v1), value(t2, v2), value(t3, v3))[1:min(n, 3)]
+    unsupported_kinds(f, args) && return "Unsupported -"
+    unsupported_second(f, args) && return "Unsupported -"
+    unsupported_many(f, args) && return "Unsupported -"
     unsupported_power(f, args) && return "Unsupported -"
     unsupported_char(f, args) && return "Unsupported -"
     unsupported_conversion(f, args) && return "Unsupported -"
@@ -74,7 +120,7 @@ function call(k, n, t1, v1, t2, v2, t3, v3)
         # `===` of any but two arguments is an ArgumentError, which M4 reports as unsupported.
         e isa DivideError ? :DivideError : e isa MethodError ? :MethodError : e isa InexactError ? :InexactError :
             e isa DomainError ? :DomainError : e isa Base.InvalidCharError ? :InvalidCharError :
-            e isa Base.CodePointError ? :CodePointError : e isa ArgumentError ? :Unsupported : rethrow()
+            e isa Base.CodePointError ? :CodePointError : e isa ArgumentError ? :Unsupported : nameof(typeof(e))
     end
     printed = take!(io)
     # Which NaN a fold of three or more gives when NaNs meet isn't stable (LLVM may commute the
@@ -167,6 +213,7 @@ end
 const OPS = Dict(
     "intr" => intr,
     "call" => call,
+    "seq" => seq,
     "str" => str,
     "floatlit" => floatlit,
     "run" => run,
