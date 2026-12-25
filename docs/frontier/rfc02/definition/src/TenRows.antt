@@ -1,0 +1,144 @@
+-- Ten rows of the table, two or three of each kind, each with one equation that says all it does: what it gives, and the state after it, whatever
+-- state it finds. That is what "specified in full" means here. Nothing else in the folder rests on these; they show that the rows can be
+-- reasoned about as they stand.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+use julia.Known as K
+use julia.Names as N
+from julia.State use
+    Cell, Obj, Ref, State, Text, Ty, Val, bits, clock, constant, def, empty, gave_up, item, means, more, number, ref, struct, sym, typ
+from julia.Lists use len, nth, set
+from julia.Maps use get, get-put, put
+from julia.Types use alike, is_named, isa_type, typeof
+from julia.Rows use Judge, Verdict, bool, fails, holds, settle, unsure
+from julia.Verbs use Got, give, got, obj_set, perform, stopped, stored, threw, with_defs, ◌>>=◌
+from julia.TypeRows use is_type, isa_row, typeof_row
+from julia.Memory use element_type, memoryrefget_row, memoryrefnew_row, memoryrefset_row
+from julia.Globals use declare_const_row, own
+from julia.Intrinsics use bits_of, intrinsic
+from julia.Outside use outside, says, wonders
+from julia.Record use is_atomic
+from julia.Calls use Here, builtin
+from julia.Fields use ref_type
+
+mod _ (J : Judge) (me : Ref) (s : State) where
+
+  -- ---- Operations on bits. They read one thing of the state: how wide the type is, here an Int64.
+
+  add_int_gives : (a b : ℕ) → bits_of s.defs K.Int64 ≡ some 64
+      → perform me (intrinsic N.add_int J (bits K.Int64 a ∷ (bits K.Int64 b ∷ []))) s ≡ (got (bits K.Int64 ((a + b) % 2 ^ 64)), s)
+  add_int_gives a b w = rw w refl
+
+  -- An unsigned division throws Julia's DivideError if it's by zero, and nothing else can go wrong.
+  udiv_int_gives : (a b : ℕ) → bits_of s.defs K.Int64 ≡ some 64 → eqb b 0 ≡ false
+      → perform me (intrinsic N.udiv_int J (bits K.Int64 a ∷ (bits K.Int64 b ∷ []))) s ≡ (got (bits K.Int64 (a / b)), s)
+  udiv_int_gives a b w z = rw (w, z) refl
+
+  udiv_int_throws : (a : ℕ) → bits_of s.defs K.Int64 ≡ some 64
+      → perform me (intrinsic N.udiv_int J (bits K.Int64 a ∷ (bits K.Int64 0 ∷ []))) s ≡ (threw (struct K.DivideError empty), s)
+  udiv_int_throws a w = rw w refl
+
+  -- ---- Types. They read the definitions and change nothing.
+
+  typeof_gives : (v : Val) → perform me (typeof_row v) s ≡ (got (typ (typeof v)), s)
+  typeof_gives v = refl
+
+  -- `isa` is the judge's answer, and "can't tell" ends the run.
+  abbrev pub as_said : Verdict → Got Val
+  as_said holds = got (bool true)
+  as_said fails = got (bool false)
+  as_said (unsure why) = stopped (gave_up why)
+
+  isa_gives : (x : Val) (t : Ty) → is_type (typ t) ≡ true → perform me (isa_row J x (typ t)) s ≡ (as_said (J.sub s.defs (isa_type x) t), s)
+  isa_gives x t y = rw y (by_verdict (J.sub s.defs (isa_type x) t))
+    where
+      by_verdict : (v : Verdict) → perform me (settle v >>= (λ ok. give (bool ok))) s ≡ (as_said v, s)
+      by_verdict holds = refl
+      by_verdict fails = refl
+      by_verdict (unsure why) = refl
+
+  -- ---- Memory. `r` is a Memory's own object, no window onto another's bytes, and it has cells; `t` is the reference's type, for elements that
+  -- aren't atomic.
+
+  abbrev pub PLAIN : Val
+  PLAIN = sym (bytes "not_atomic")
+
+  memoryrefget_gives : (t : Ty) (r : Ref) (e : ℕ) (o : Obj) (v : Val) (b : ℕ)
+      → get r s.heap ≡ some o → alike K.Window o.type ≡ false → alike K.String o.type ≡ false → eqb (len o.cells) 0 ≡ false
+      → is_atomic t ≡ false
+      → nth o.cells e ≡ some (some v)
+      → perform me (memoryrefget_row (item t r e) PLAIN (bits K.Bool b)) s ≡ (got v, s)
+  memoryrefget_gives t r e o v b there no_window no_string some_cells plain here = rw (plain, there, no_window, no_string, some_cells, there, here) refl
+
+  stored_there : (r : Ref) (e : ℕ) (c : Cell) (o : Obj) → get r s.heap ≡ some o → stored r e c s ≡ record s { heap = put r (obj_set e c o) s.heap }
+  stored_there r e c o there = rw there refl
+
+  memoryrefset_gives : (t : Ty) (r : Ref) (e : ℕ) (o : Obj) (old : Cell) (v : Val) (b : ℕ)
+      → get r s.heap ≡ some o → alike K.Window o.type ≡ false → alike K.String o.type ≡ false → eqb (len o.cells) 0 ≡ false
+      → is_atomic t ≡ false
+      → nth o.cells e ≡ some old
+      → J.sub s.defs (isa_type v) (element_type t) ≡ holds
+      → perform me (memoryrefset_row J (item t r e) v PLAIN (bits K.Bool b)) s ≡ (got v, stored r e (some v) s)
+  memoryrefset_gives t r e o old v b there no_window no_string some_cells plain here fits =
+    rw (plain, there, no_window, no_string, some_cells, fits, there, here) (ap (λ u. (got v, u)) (stored_there r e (some v) o there))
+
+  -- `memoryref(m, i)`, for a Memory with cells: a reference to its i-th element, or a BoundsError. No order is asked and no element read.
+  memoryrefnew_gives : (t : Ty) (r : Ref) (o : Obj) (i b : ℕ)
+      → get r s.heap ≡ some o → alike K.Window o.type ≡ false → alike K.String o.type ≡ false → is_named K.GenericMemory′ t ≡ true
+      → (leb 1 i && leb i (len o.cells)) ≡ true
+      → perform me (memoryrefnew_row (ref t r ∷ (bits K.Int64 i ∷ (bits K.Bool b ∷ [])))) s ≡ (got (item (ref_type t) r (i - 1)), s)
+  memoryrefnew_gives t r o i b there no_window no_string memory inside = rw (memory, there, no_window, no_string, inside) refl
+
+  memoryrefnew_throws : (t : Ty) (r : Ref) (o : Obj) (i b : ℕ)
+      → get r s.heap ≡ some o → alike K.Window o.type ≡ false → alike K.String o.type ≡ false → is_named K.GenericMemory′ t ≡ true
+      → (leb 1 i && leb i (len o.cells)) ≡ false
+      → perform me (memoryrefnew_row (ref t r ∷ (bits K.Int64 i ∷ (bits K.Bool b ∷ [])))) s
+          ≡ (threw (struct K.BoundsError (more (ref t r) (more (bits K.Int64 i) empty))), s)
+  memoryrefnew_throws t r o i b there no_window no_string memory outside = rw (memory, there, no_window, no_string, outside) refl
+
+  -- ---- Definitions
+
+  -- A constant whose name means nothing yet: one more event, at the end.
+  declare_const_gives : (m : ℕ) (x : Text) (v : Val) → own m x s.defs.events ≡ none
+      → perform me (declare_const_row (def K.Module m) (sym x) (some v)) s ≡ (got v, with_defs [] [] (means m x (constant (some v)) ∷ []) s)
+  declare_const_gives m x v new = rw new refl
+
+  -- ---- Control
+
+  throw_throws : (h : Here) (e : Val) → perform me (builtin N.throw h (e ∷ [])) s ≡ (threw e, s)
+  throw_throws h e = refl
+
+  -- ---- Questions to the host: without an answer the task asks, and with one it has its value. Either way nothing else changes.
+
+  jl_hrtime_asks : (w : ℕ) (t : Ty) → perform me (outside N.jl_hrtime J w none t []) s ≡ (got (wonders clock), s)
+  jl_hrtime_asks w t = refl
+
+  jl_hrtime_gives : (w n : ℕ) (t : Ty) → perform me (outside N.jl_hrtime J w (some (clock, number n)) t []) s ≡ (got (says (bits t n)), s)
+  jl_hrtime_gives w n t = refl
+
+-- ---- And from two of them: **what was written is read again.**
+
+len_set : {A : Type 0} (l : List A) (i : ℕ) (c : A) → len (set l i c) ≡ len l
+len_set [] i c = refl
+len_set (x ∷ l) zero c = refl
+len_set (x ∷ l) (suc i) c = ap suc (len_set l i c)
+
+nth_there : {A : Type 0} (l : List A) (i : ℕ) (c old : A) → nth l i ≡ some old → nth (set l i c) i ≡ some c
+nth_there [] i c old p = grind
+nth_there (x ∷ l) zero c old p = refl
+nth_there (x ∷ l) (suc i) c old p = nth_there l i c old p
+
+read_again : (J : Judge) (me : Ref) (s : State) (t : Ty) (r : Ref) (e : ℕ) (o : Obj) (old : Cell) (v : Val) (b : ℕ)
+    → get r s.heap ≡ some o → alike K.Window o.type ≡ false → alike K.String o.type ≡ false → eqb (len o.cells) 0 ≡ false
+    → is_atomic t ≡ false
+    → nth o.cells e ≡ some old
+    → perform me (memoryrefget_row (item t r e) (sym (bytes "not_atomic")) (bits K.Bool b)) (stored r e (some v) s) ≡ (got v, stored r e (some v) s)
+read_again J me s t r e o old v b there no_window no_string some_cells plain here =
+  memoryrefget_gives J me (stored r e (some v) s) t r e (obj_set e (some v) o) v b
+    (ap (λ u. get r u.heap) (stored_there J me s r e (some v) o there) ∙ get-put r (obj_set e (some v) o) s.heap)
+    no_window no_string (ap (λ n. eqb n 0) (len_set o.cells e (some v)) ∙ some_cells) plain (nth_there o.cells e (some v) old here)

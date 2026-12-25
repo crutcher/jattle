@@ -10,15 +10,23 @@
 - **Likeliest failure.** Typed memory read through raw pointers of another type. Second: a primitive that calls back into Julia, which wants a continuation in the state.
 - **What the red team will find:** at least two programs that the state can't express. My guesses: finalizers and weak references, and memory that C gave us.
 
-## Where it stands (13:40 UTC)
+## Where it stands (14:45 UTC)
 
-The state, the step, subtyping, method choice, and about 260 of the 423 primitives are written and check from nothing in 3.4 s. Tasks, requests, exits, exceptions, floats, definitions at run time, imports, macros' quoted code, generated functions, finalizers, weak references, identity tables and windows onto memory are in. What C calls back into Julia is a prelude in Julia, compared with rc1's own C code in 12,039 cases.
+The state, the step, subtyping, method choice, and 297 of the 432 primitives are written and check from nothing in 5 to 7 s. All that a program can say with `Base` alone runs, but for what is listed under "Not there" in the report.
 
-**The main test is `tools/compare.py`:** 290 small programs of `Base` (text, values, control), run by the checker on this definition with our own method choice, and compared with rc1. Two rounds so far; each found real errors, which are repaired. The count of the last round stands under "Checks".
+**The main tests,** each a comparison with rc1:
 
-Red team 1 found 13 programs that the state couldn't express; what became of each is below. Red team 2, a cold reader, is reading.
+| | How many | Otherwise than rc1 |
+|---|---|---|
+| Small programs of `Base` (`tools/programs/many_{text,values,control,edges,define,tasks}.jl`), run by the checker with our own method choice: `tools/compare.py` | about 440 | none; about ten stop with a reason |
+| Primitives called one by one, also with wrong arguments | about 3,500 calls | the known differences (DECISIONS.md, last table) |
+| Questions about types and method choice, drawn from `Base`'s own methods: `tools/ask.py` | 6,000 since the last repair | none |
+| Random operations on bits and floats | 15,707 | none |
+| The prelude against rc1's C code | 20,044 | none |
 
-Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`.
+Red team 1 found 13 programs that the state couldn't express; what became of each is below. Red team 2, a cold reader, found 32 wrong sentences and 24 places where the definition went on in silence; all but one are repaired. A tester called every written primitive directly and found 41 causes; all are repaired or declared. A fresh agent is attacking the main claim.
+
+Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md`.
 
 ## What is proved or measured, and where
 
@@ -29,11 +37,11 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`.
 | `independent`: programs of two tasks that touch nothing in common can change places; `moves`: the same for whole moves of two threads | proved | `src/Commute.antt`, `src/Moves.antt` |
 | `nobody_sees`: an engine that threw objects away and still answers, answers right; the same for whole moves | proved | `src/Collect.antt`, `src/Moves.antt` |
 | `paused`: a run that was stopped after any move goes on as if it hadn't been | proved | `src/Meaning.antt` |
-| For every engine with a `decode`: what it said is a beginning of what the run says; if it ended, the run ends so; if the run ends, so does the engine with room; two engines agree (one thread, a world that answers) | proved | `src/Driven.antt` |
-| All of it from nothing: 44 modules, 5,728 declarations, none with a hole, 3.4 s | ran, 13:36 | `./check.sh check --no-cache src` |
-| 6,228 random operations on bits and 9,479 on floats: none differs from rc1's compiled code | ran | `tools/fuzz_bits.jl`, `tools/fuzz_floats.jl` |
+| For every engine with a `decode`: what it said is a beginning of what the run says; if it ended, the run ends so; if the run ends, so does the engine with room; two engines agree (one thread, a host that only answers) | proved | `src/Driven.antt` |
+| `loop_in_lanes`: a loop done in lanes that don't clash ends in the state of its moves in order, names and addresses too | proved | `src/Lanes.antt` |
+| All of it from nothing: 50 modules, 6,026 declarations, none with a hole or an axiom, 6.7 s on a busy machine, 4.6 s before | ran, 14:38 | `./check.sh check --no-cache src` |
 | `objectid` of symbols and strings, 17 cases: as rc1 | ran | `src/Hash.antt` |
-| The prelude: 12,039 comparisons with rc1's C code, identity tables place by place | ran | `prelude/test.jl` |
+| The table of operators: 195,360 names asked, all as rc1 | ran | `tools/unicode.jl` |
 
 ## Decisions, with reasons
 
@@ -60,7 +68,7 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`.
 21. **A task's first call is the prelude's `start_task(t)`,** which never comes back; so only the main task's stack may empty.
 22. **Five C functions of our own,** for the prelude: wait for an event, leave, run this code, note something about a task.
 23. **A program's `CodeInfo` is an ordinary object** and is read once, when it's used. rc1's recorded choices of methods are gone.
-24. **Floats are Rattle's own IEEE library,** with one NaN. `muladd` is fused, as rc1's compiler does and its interpreter doesn't. A float that doesn't fit an integer goes to the nearest end, and NaN to 0; rc1's answer there depends on the machine. `@simd` sums run in order.
+24. **Floats are Rattle's own IEEE library,** with one NaN. `muladd` is fused, as rc1's compiler does and its interpreter doesn't. `@simd` sums run in order.
 25. **A `Bool` is a byte to operations on integers,** and an answer keeps its lowest bit.
 26. **`objectid` hashes how a value is written,** so what is `===` has the same. For symbols and strings it's rc1's own number. For all else rc1's depends on when Julia was built, so ours differs, and so does the order of a `Dict` with types, functions or plain structs as keys.
 27. **Types made in steps** take events of their own (`sets_super`, `sets_types`).
@@ -70,6 +78,16 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`.
 31. **A number finds its object again** (`whose`), so pointers survive as bytes; it reads what every `make` writes, so it clashes with making.
 32. **A maker that runs out takes a new stretch** from a counter in the state (`room`); only two makers that both run out clash.
 33. **rc1's rule for overlapping signatures is copied case by case** (`Specific.antt`), with a third answer, "can't tell".
+
+34. **An answer belongs to what was asked.** The host's answer is kept with its request. If the statement, run again, asks something else, another thread has changed what it reads, and the run ends as undefined.
+35. **Four reasons to stop:** unsupported, gave up, undefined (the program did what Julia leaves open), impossible (an image, the host or this definition is wrong). The last was apart from "undefined" only after the cold reader: the program was blamed for our mistakes.
+36. **What rc1 refuses is refused in its order:** counts and types first (`arity`, `wants`), then atomic orders (`Orders.antt`), then the deed. The first version checked none of it, and `add_int(1, Int32(1))` was 2.
+37. **A float that doesn't fit an integer gives what rc1's own C code gives,** the lowest bits of the number. Before it was the nearest end. *Why changed:* the C code is rc1's too, and written down; a compiled answer depends on the processor.
+38. **Where rc1's compiler and its runtime disagree, the runtime is right.** Three such places so far.
+39. **The prelude lowers only the constructors that `Base._defaultctors` writes,** 69 lines, the same statements as rc1's for 1,291 constructors. All other lowering is Julia's own code in an image, or stops.
+40. **A program's own `@generated`:** what stands in its code is evaluated when the method is defined, and that is the generator, as in rc1.
+41. **Lanes share one maker.** A lane has to know the count and the record that the lane before it ends with; an engine can work out both when a program asks. *Lost:* a maker for each lane, which gives objects other names than the plain loop does.
+42. **An image holds the methods and names that a trial run on the toy reached,** not all of `Base`. So a program chooses among those, and the choice among all of `Base`'s methods is tested apart (`tools/ask.py`). If our run goes another way than the toy's, a method or a name is missing and the program ends otherwise than in rc1, which the comparison shows. It showed a real mistake once: the main task didn't count as begun, so spawned tasks took a branch of `Base` that rc1 never takes.
 
 ## What became of red team 1's findings
 
@@ -99,6 +117,10 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`.
 - A comparison with rc1 ran on files that were being edited, and said nothing. It runs on a copy of a commit now.
 - Names that clash with library names (`native`, `text`), helper functions that aren't `abbrev` in the library (`xor`), and a `cat` without input that waited for two minutes.
 
+## Red team 2, the cold reader
+
+Two days hold for the core: 14 hours, 18 with the statements of the theorems. Everything written by hand takes six to seven days, 11 hours of it `Choice` and `Specific`. Of its ten hardest places seven are changed (a worked example of a call, a table of the verbs, a drawing of a stretch, `contains`, `afterwards`, "host" for the outside, windows explained); three stay: which signature wins, four kinds of nothing, and layouts inside `Memory`. Not repaired: two threads that run one task (no program gets there with one thread).
+
 ## Next step
 
-Read the third round of the 290 programs and repair; take in the exporter's questions about types with rc1's answers, the lanes, and the cold reader's findings; then the table's open cells, ten rows in full, a fresh attack on the main claim, and the report.
+Read the attacker's report and repair; the exporter's programs with tasks; then the last round of all programs on the last commit, and the report.
