@@ -14,10 +14,11 @@ Without a rule, specs for float reductions (M8), math functions (#793), `Dict` o
 texts (M10) would each pick one of these by accident, and a version bump would rewrite them all with no
 record of why.
 
-RFC 08 measured this (its draft PRs, #929 and #1499): every line that varied across eight rc1 command
-lines, the nightly and 1.12.6 fell into a class; `-O1` gave in-order reductions and changed no
-conformance expectation; `exp` and `x^n`, rebuilt from a few specified operations with the reference
-build's choice at each `muladd` site, matched rc1's bits on 10^6 inputs each.
+RFC 08 measured this (its record, [`docs/frontier/reviews/08/`](../../docs/frontier/reviews/08/), from
+its draft PRs #929 and #1499): every line that varied across eight rc1 command lines, the nightly and
+1.12.6 fell into a class; `-O1` gave in-order reductions and changed no conformance expectation; `exp`
+and `x^n`, rebuilt from a few specified operations with the reference build's choice at each `muladd`
+site, matched rc1's bits on 10^6 inputs each.
 
 ## Decision
 
