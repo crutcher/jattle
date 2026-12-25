@@ -302,9 +302,14 @@ def _iteration(t, draw):
 
 
 def _stmt(t, draw, indent):
-    """A statement (a block's child): an expression, or a form that ends with `end`."""
+    """A statement (a block's child): an expression, a form that ends with `end`, or a docstring and
+    what it documents, on the next line (#2076)."""
     if isinstance(t, Node) and t.head in ("if", "while", "for", "function", "let", "block"):
         return _compound(t, draw, indent)
+    if isinstance(t, Node) and t.head == "doc":
+        if len(t.children) != 2:
+            raise PrintError(f"a docstring is its string and what it documents: {t!r}")
+        return _src(t.children[0], draw) + "\n" + "    " * indent + _stmt(t.children[1], draw, indent)
     return _src(t, draw, indent)
 
 
@@ -349,8 +354,8 @@ def _src(t, draw, indent=0):
     if h in ("toplevel", "toplevel-;"):
         sep = "; " if h == "toplevel-;" else "\n"
         return sep.join(_stmt(x, draw, 0) for x in c) + ("" if h == "toplevel-;" else "\n")
-    if h in ("if", "while", "for", "function", "let", "block"):
-        return _compound(t, draw, indent)
+    if h in ("if", "while", "for", "function", "let", "block", "doc"):
+        return _stmt(t, draw, indent)
     if h == "call-i":
         a, op = c[0], c[1]
         p = _bin_prec(op.text)

@@ -300,10 +300,11 @@ def gen_source_text(c):
 # them, so no generator has to know what binds tighter or which operators would lex as one.
 
 def program(c, statements):
-    """The program of these statements, printed: each on a line of its own, or after a `;`."""
+    """The program of these statements, printed: each on a line of its own, or after a `;`. A docstring
+    (#2076) always starts a line, which is where Julia reads one."""
     lines = []
     for s in statements:
-        if lines and c.draw(1):
+        if lines and not (isinstance(s, Node) and s.head == "doc") and c.draw(1):
             lines[-1].append(s)
         else:
             lines.append([s])
@@ -850,6 +851,10 @@ DEF_FORMS = {
 }
 
 
+# Docstrings' texts (#2076): any, since lowering drops them.
+DOC_TEXTS = ['"Doc."', '"Adds `x`."', '"f(x)\\n\\nTwice."']
+
+
 def gen_def_run_program(c):
     """Programs with function definitions to run (#656): one to three definitions, long and short forms,
     with no parameters to two, plain or typed (`Int`, `Bool`, `Any`), a name now and then defined
@@ -1016,10 +1021,19 @@ def gen_def_run_program(c):
         signatures[me, tuple(annotated)] = [(me, a, gives) for a in accepts]
         return tree
 
+    def documented(tree):
+        """A definition, now and then with a docstring, whose text lowering drops (#2076)."""
+        return T("(doc (string ?s) ?d)").fill(s=atom(pick(c, DOC_TEXTS)), d=tree) if c.draw(3) == 3 else tree
+
     # Now and then a global with a parameter's name.
     global_names = [n for n in ("a", "b") if c.draw(3) == 3]
     statements = [T("(= ?x ?v)").fill(x=n, v=value(pick(c, list(DEF_VALUES)))) for n in global_names]
-    statements += [definition() for _ in range(1 + c.draw(2))]
+    statements += [documented(definition()) for _ in range(1 + c.draw(2))]
+    # Now and then a docstring of a function's name or of a signature alone, which defines nothing (#2076).
+    if c.draw(7) == 7:
+        f, takes, _ = pick(c, able(None))
+        alone = atom(f) if c.draw(1) else T("(call ?f ?x...)").fill(f=atom(f), x=[atom(n) for n in "abc"[:len(takes)]])
+        statements.append(T("(doc (string ?s) ?x)").fill(s=atom(pick(c, DOC_TEXTS)), x=alone))
     plain = lambda sort: value(astray(sort))
     for _ in range(1 + c.draw(2)):
         f, takes, _ = pick(c, able(None))

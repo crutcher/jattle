@@ -1997,6 +1997,211 @@ fn let_of(n: u64, rev: Vec<Expr>) -> Core
     }
 }
 
+/// Whether a spine is rooted at head `h` (`ds.doc_root`, #2076).
+fn doc_root(h: Head, e: &Expr) -> bool
+    ensures { result ≡ ds.doc_root h e.now }
+{
+    match e {
+        Expr::App(p) => doc_root(h, &p.0),
+        Expr::Head(g, _) => same_head(*g, h),
+        _ => false,
+    }
+}
+
+/// Whether a macro's name is `@doc`, Core's or written (`ds.doc_macro`, #2076).
+fn doc_macro(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_macro e.now }
+{
+    match e {
+        Expr::GlobalRef(m, t, _) => same(m, b"Core") & same(t, b"@doc"),
+        Expr::Sym(t, _) => same(t, b"@doc"),
+        _ => false,
+    }
+}
+
+/// Whether a docstring is a string literal (`ds.doc_text`, #2076).
+fn doc_text(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_text e.now }
+{
+    match e {
+        Expr::Lit(Lit::Str(_), _) => true,
+        _ => false,
+    }
+}
+
+/// A name, a quoted name or a dotted path (`ds.doc_name`, #2076).
+fn doc_name(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_name e.now }
+{
+    match e {
+        Expr::Sym(_, _) => true,
+        Expr::Quoted(x) => match &**x {
+            Expr::Sym(_, _) => true,
+            _ => false,
+        },
+        Expr::App(p) => doc_root(Head::Token(TokenKind::Dot), &p.0),
+        _ => false,
+    }
+}
+
+/// The head of a signature's argument, as `Docs.validcall` reads it (`ds.doc_arg_head`, #2076).
+fn doc_arg_head(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_arg_head e.now }
+{
+    match e {
+        Expr::App(p) => doc_arg_head(&p.0),
+        Expr::Head(h, _) => same_head(*h, Head::Token(TokenKind::ColonColon)) | same_head(*h, Head::Splat) | same_head(*h, Head::Parameters),
+        Expr::Kw => true,
+        _ => false,
+    }
+}
+
+/// A signature's argument (`ds.doc_arg`, #2076).
+fn doc_arg(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_arg e.now }
+{
+    match e {
+        Expr::Sym(_, _) => true,
+        Expr::App(p) => doc_arg_head(&p.0),
+        _ => false,
+    }
+}
+
+/// Whether a call is a signature (`ds.doc_sig_call`, #2076).
+fn doc_sig_call(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_sig_call e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::Head(g, _) => same_head(*g, Head::Call),
+            _ => doc_sig_call(&p.0) & doc_arg(&p.1),
+        },
+        _ => false,
+    }
+}
+
+/// A signature, under `where`s or not (`ds.doc_sig`, #2076).
+fn doc_sig(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_sig e.now }
+{
+    match where_inner(e) {
+        Some(c) => doc_sig_call(&c),
+        None => doc_sig_call(e),
+    }
+}
+
+/// A name or a signature (`ds.doc_one`, #2076).
+fn doc_one(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_one e.now }
+{
+    doc_name(e) | doc_sig(e)
+}
+
+/// A tuple of names and signatures (`ds.doc_tuple`, #2076).
+fn doc_tuple(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_tuple e.now }
+{
+    match e {
+        Expr::App(p) => doc_tuple(&p.0) & doc_one(&p.1),
+        Expr::Head(g, _) => same_head(*g, Head::Tuple),
+        _ => false,
+    }
+}
+
+/// What a docstring documents alone (`ds.doc_only`, #2076).
+fn doc_only(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_only e.now }
+{
+    doc_one(e) | doc_tuple(e)
+}
+
+/// A definition's keyword (`ds.doc_kw`, #2076).
+fn doc_kw(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_kw e.now }
+{
+    match e {
+        Expr::App(p) => doc_kw(&p.0),
+        Expr::Head(g, _) => {
+            let k = *g;
+            same_head(k, Head::Token(TokenKind::KwFunction))
+                | same_head(k, Head::Token(TokenKind::KwMacro))
+                | same_head(k, Head::Token(TokenKind::KwStruct))
+                | same_head(k, Head::Token(TokenKind::KwAbstract))
+                | same_head(k, Head::Token(TokenKind::KwPrimitive))
+                | same_head(k, Head::Token(TokenKind::KwConst))
+                | same_head(k, Head::Token(TokenKind::KwGlobal))
+                | same_head(k, Head::Token(TokenKind::KwModule))
+                | same_head(k, Head::Token(TokenKind::KwBaremodule))
+        }
+        _ => false,
+    }
+}
+
+/// An assignment's documented left side (`ds.doc_lhs`, #2076).
+fn doc_lhs(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_lhs e.now }
+{
+    match e {
+        Expr::Sym(_, _) => true,
+        Expr::App(p) => {
+            let f = &p.0;
+            doc_root(Head::Call, f)
+                | doc_root(Head::Token(TokenKind::KwWhere), f)
+                | doc_root(Head::Token(TokenKind::ColonColon), f)
+                | doc_root(Head::Token(TokenKind::Dot), f)
+        }
+        _ => false,
+    }
+}
+
+/// `l = r`, documented by its left side (`ds.doc_eq`, #2076).
+fn doc_eq(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_eq e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Head(g, _) => same_head(*g, Head::Token(TokenKind::Eq)) & doc_lhs(&q.1),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A definition that a docstring documents (`ds.doc_defines`, #2076).
+fn doc_defines(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_defines e.now }
+{
+    doc_kw(e) | doc_eq(e)
+}
+
+/// A macro call (`ds.macrocall_of`, #2076): a docstring that lowering supports is its expression, kept
+/// (a definition) or `nothing` (a name or a signature), its text dropped; any other, the head over its
+/// arguments.
+fn macrocall_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.macrocall_of (ds.dsg n) hd (reverse rev) }
+{
+    if rev.len() != 3 {
+        return generic_from(n, Core::Head(hd), rev);
+    }
+    let alone = doc_only(&rev[0]);
+    if !(doc_macro(&rev[2]) & doc_text(&rev[1]) & (alone | doc_defines(&rev[0]))) {
+        return generic_from(n, Core::Head(hd), rev);
+    }
+    if alone {
+        return Core::Lit(Lit::Nothing);
+    }
+    let mut rest = rev;
+    rest.pop();
+    rest.pop();
+    match rest.pop() {
+        Some(x) => dsg(n, x),
+        None => Core::Bad,
+    }
+}
+
 /// A head over its arguments (`ds.by_head`).
 fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.by_head (ds.dsg n) hd sp (reverse rev) }
@@ -2070,6 +2275,10 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     // `x -> body` (#1578).
     if same_head(hd, Head::Token(TokenKind::Arrow)) {
         return arrow_of(n, sp.start, rev);
+    }
+    // A docstring, `"…" x` (#2076).
+    if same_head(hd, Head::Macrocall) {
+        return macrocall_of(n, hd, rev);
     }
     generic_from(n, Core::Head(hd), rev)
 }

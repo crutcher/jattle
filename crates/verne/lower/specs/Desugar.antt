@@ -10,15 +10,15 @@ from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
 from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from Rattle.ast.specs use Expr, Lit, spine
-from Rattle.ast.specs use bool as lit_bool
+from Rattle.ast.specs use bool as lit_bool, str as l_str, nothing as l_nothing, global_ref as e_global
 from Rattle.ast.specs use Span, literal_power, negative
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, quoted as e_quoted, app as e_app
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters, Curly, Splat
-from Rattle.syntax.types use Comparison
+from Rattle.syntax.types use Comparison, Macrocall
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
-from Rattle.lexer.types use KwWhere, Supertype, Arrow
+from Rattle.lexer.types use KwWhere, Supertype, Arrow, KwMacro, KwPrimitive, KwConst, KwModule, KwBaremodule
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.base.specs.Print use decimal
 from RattleGenerated.Prelude use min
@@ -811,9 +811,116 @@ abbrev pub dot_of : (Expr → Core) → List Expr → Core
 dot_of d (a ∷ e_quoted (e_sym x _) ∷ []) = dot_name (d a) x
 dot_of d other = bad
 
+-- Docstrings (#2076). The parser makes `"…" x` the macro call `Core.@doc "…" x`, as JuliaSyntax does,
+-- and `@doc "…" x` is the same macro written out (no program can define a macro here, so `@doc` is
+-- Core's). Lowering keeps the documented expression and drops the text, as Core's `ignoredoc` does
+-- before `Docs` replaces it (`boot.jl`): a definition runs and gives its value, which is also what
+-- Julia's `Docs.docm` gives back for it; a name, a signature or a tuple of them documents nothing
+-- and gives `nothing` (in Julia with `Docs` loaded, a `Docs.Binding`, which Verne has no value for).
+-- Not yet: an interpolated docstring, whose parts Julia evaluates, and what Julia can't document
+-- (`"…" 1`, Julia's error), which stay the macro call that no evaluator runs.
+
+-- Whether a spine is rooted at head `h`: `h` applied to its arguments.
+abbrev pub doc_root : Head → Expr → Bool
+doc_root h (e_app f a) = doc_root h f
+doc_root h (e_head g sp) = same_head g h
+doc_root h other = false
+
+-- Whether a macro's name is `@doc`: the parser's `Core.@doc`, or `@doc` written.
+abbrev pub doc_macro : Expr → Bool
+doc_macro (e_global m t sp) = same m (bytes "Core") && same t (bytes "@doc")
+doc_macro (e_sym t sp) = same t (bytes "@doc")
+doc_macro other = false
+
+-- Whether a docstring is a string literal, with no interpolation.
+abbrev pub doc_text : Expr → Bool
+doc_text (e_lit (l_str s) sp) = true
+doc_text other = false
+
+-- A name as Core's `isbasicdoc` reads it: a name, a quoted name (`:f`), or a dotted path (`Base.f`).
+abbrev pub doc_name : Expr → Bool
+doc_name (e_sym t sp) = true
+doc_name (e_quoted (e_sym t sp)) = true
+doc_name (e_app f a) = doc_root (HeadToken Dot) f
+doc_name other = false
+
+-- The head of a signature's argument as `Docs.validcall` reads it: `x::T` or `::T`, `xs...`, a
+-- keyword argument, or `parameters`.
+abbrev pub doc_arg_head : Expr → Bool
+doc_arg_head (e_app f a) = doc_arg_head f
+doc_arg_head (e_head h sp) = same_head h (HeadToken ColonColon) || same_head h Splat || same_head h Parameters
+doc_arg_head e_kw = true
+doc_arg_head other = false
+
+-- A signature's argument (`validcall`): a name, or one of the heads above.
+abbrev pub doc_arg : Expr → Bool
+doc_arg (e_sym t sp) = true
+doc_arg (e_app f a) = doc_arg_head f
+doc_arg other = false
+
+-- Whether a call is a signature: a call (the function in any form) whose arguments are each `doc_arg`.
+abbrev pub doc_sig_call : Expr → Bool
+doc_sig_call (e_app (e_head g sp) f) = same_head g Call
+doc_sig_call (e_app f a) = doc_sig_call f && doc_arg a
+doc_sig_call other = false
+
+-- A signature, `f(x::T)`, or one under `where`s (`f(x::T) where T`), as Core's `iscallexpr` and
+-- `Docs.calldoc` read it.
+abbrev pub doc_sig : Expr → Bool
+doc_sig e = elim (where_inner e) [ | some c ↦ doc_sig_call c | none ↦ doc_sig_call e ]
+
+-- What a docstring documents alone, with no definition: a name or a signature.
+abbrev pub doc_one : Expr → Bool
+doc_one x = doc_name x || doc_sig x
+
+-- A tuple of them, `"…" f, g(x)` (`Docs.multidoc`), each documented alone.
+abbrev pub doc_tuple : Expr → Bool
+doc_tuple (e_app f a) = doc_tuple f && doc_one a
+doc_tuple (e_head g sp) = same_head g Tuple
+doc_tuple other = false
+
+abbrev pub doc_only : Expr → Bool
+doc_only x = doc_one x || doc_tuple x
+
+-- A definition's keyword, which `Docs.docm` documents: a function or macro, a type, `const`, `global`, or
+-- a module.
+abbrev pub doc_kw : Expr → Bool
+doc_kw (e_app f a) = doc_kw f
+doc_kw (e_head g sp) = same_head g (HeadToken KwFunction) || same_head g (HeadToken KwMacro) || same_head g (HeadToken KwStruct)
+  || same_head g (HeadToken KwAbstract) || same_head g (HeadToken KwPrimitive) || same_head g (HeadToken KwConst)
+  || same_head g (HeadToken KwGlobal) || same_head g (HeadToken KwModule) || same_head g (HeadToken KwBaremodule)
+doc_kw other = false
+
+-- An assignment's left side that `Docs.docm` documents: a name, a method's signature (`f(x)`, under
+-- `where`s or a return type), a typed name, or a dotted path.
+abbrev pub doc_lhs : Expr → Bool
+doc_lhs (e_sym t sp) = true
+doc_lhs (e_app f a) = doc_root Call f || doc_root (HeadToken KwWhere) f || doc_root (HeadToken ColonColon) f || doc_root (HeadToken Dot) f
+doc_lhs other = false
+
+-- `l = r`, documented by its left side.
+abbrev pub doc_eq : Expr → Bool
+doc_eq (e_app (e_app (e_head g sp) l) r) = same_head g (HeadToken Eq) && doc_lhs l
+doc_eq other = false
+
+-- A definition that a docstring documents.
+abbrev pub doc_defines : Expr → Bool
+doc_defines x = doc_kw x || doc_eq x
+
+-- A macro call's documented expression, when it is a docstring that lowering supports: `@doc`, a string
+-- literal, and an expression documented alone or a definition.
+abbrev pub doc_target : List Expr → Option Expr
+doc_target (m ∷ s ∷ x ∷ []) = cond (doc_macro m && doc_text s && (doc_only x || doc_defines x)) (some x) none
+doc_target other = none
+
+-- A macro call: a docstring, its expression kept (a definition) or `nothing` (a name or a signature),
+-- the text dropped; any other, the head over its arguments, which no evaluator runs.
+abbrev pub macrocall_of : (Expr → Core) → Head → List Expr → Core
+macrocall_of d h args = elim (doc_target args) [ | some x ↦ cond (doc_only x) (lit l_nothing) (d x) | none ↦ generic d h args ]
+
 -- `x = v`, a declaration, a loop, a `let`, a definition, implicit multiplication (`2c`, Julia's `*(2, c)`, #395),
 -- `a <: b` (a head of its own in the syntax, Julia's call `<:(a, b)`, #740), `where` (#1235), a curly
--- (`curly_of`, whose `<:X` is a bound, #1235), or any other head
+-- (`curly_of`, whose `<:X` is a bound, #1235), a docstring (`macrocall_of`, #2076), or any other head
 -- over its arguments.
 abbrev pub by_head : (Expr → Core) → Head → Span → List Expr → Core
 by_head d h sp args =
@@ -834,7 +941,8 @@ by_head d h sp args =
                     (cond (same_head h (HeadToken KwFunction)) (function_of d (Span.start sp) args)
                       (cond (same_head h (HeadToken KwAbstract)) (abstract_of args)
                         (cond (same_head h (HeadToken KwStruct)) (struct_of (Span.start sp) args)
-                          (cond (same_head h (HeadToken Arrow)) (arrow_of d (Span.start sp) args) (generic d h args))))))))))))))))))
+                          (cond (same_head h (HeadToken Arrow)) (arrow_of d (Span.start sp) args)
+                            (cond (same_head h Macrocall) (macrocall_of d h args) (generic d h args)))))))))))))))))))
 
 -- `a.x`'s object and field, when the object is a name (#740): what `a.x op= v` may read twice.
 abbrev pub name_getter : Core → Option (List ℕ × List ℕ)

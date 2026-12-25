@@ -53,6 +53,17 @@ that scopes don't care about. It adds forms for what they do care about:
 | `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; a curly, `Type{T}`, `Union{…}` or `Tuple{…}`, nested as deep as the parser admits (`CURLY_DEPTH`, its depth; RFC 12, #1248), as its nodes in postorder, each a name or a head of `k`, `tcurly`, #655, #739, #764, which lowering makes `Core.apply_type` calls innermost first, as Julia does (`curly_ops`); or a vararg, `tva_any` and `tva`, #739; or a type only Core's path names, `Core.IntrinsicFunction` or `Core.Builtin`, `tcore` (`core_type_expr`, #1650), which lowering reads as Core's global; none for `Any`), the body. Not yet: defaults, keywords, other computed types (`bad` parameters), a return type, `where` (`bad`) |
 | `bad` | what isn't supported, or no parse gives |
 
+A docstring (#2076, `macrocall_of`) adds no form. The parser makes `"…" x` the macro call `Core.@doc "…" x`,
+as JuliaSyntax does, and `@doc "…" x` is the same call written out. Desugaring keeps the documented
+expression and drops the text, as Core's `ignoredoc` does in `boot.jl` before `Docs` loads: a
+definition (a method, `function f end`, a type, `const`, `global`, `x = v`, a macro or a module)
+desugars as it would undocumented, and gives the same value as Julia's `Docs.docm`; a name, a dotted
+path, a quoted name, a signature (`f(x::T)`, under `where`s) or a tuple of them documents nothing and
+is `nothing`, none of it evaluated. Julia with `Docs` loaded gives a `Docs.Binding` there, which Verne
+has no value for; only a program that uses the docstring's value sees the difference. Verne stores no
+docs yet. Not yet: an interpolated docstring, whose parts Julia evaluates, and what Julia can't
+document (`"…" 1`, its error); both stay the macro call, which no evaluator runs.
+
 `desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level
 down, so that only `dsg` recurses, and the fuel (2^60) is more than any expression's size.
 
