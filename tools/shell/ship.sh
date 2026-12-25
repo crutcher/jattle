@@ -31,8 +31,13 @@ body=$(git log -1 --format=%b | grep -v -e '^Co-Authored-By:' -e '^Claude-Sessio
 footer="🤖 Generated with [Claude Code](https://claude.com/claude-code)"
 [ -n "$session" ] && footer="$footer"$'\n\n'"$session"
 git push -q -u origin "$branch"
-if gh pr view "$branch" --json number > /dev/null 2>&1; then
-  gh pr edit "$branch" --title "$title" --body "$body"$'\n\n'"$footer" > /dev/null
+if existing=$(gh pr view "$branch" --json number --jq .number 2> /dev/null); then
+  # Its title and body through REST, not `gh pr edit`: under gh 2.46 (Ubuntu's package) that fails on
+  # this repository, on Projects (classic)'s deprecation, and changes nothing (#1108).
+  text=$(mktemp)
+  printf '%s\n\n%s' "$body" "$footer" > "$text"
+  gh api -X PATCH "repos/{owner}/{repo}/pulls/$existing" -f title="$title" -F body=@"$text" > /dev/null
+  rm -f "$text"
 else
   gh pr create --base main --head "$branch" --title "$title" --body "$body"$'\n\n'"$footer"
 fi

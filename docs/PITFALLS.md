@@ -296,7 +296,13 @@ belongs to.
 - **A PR in a GitHub stack merges only through `gh stack merge`.**
 - **A stack layer of two commits merges under its branch name** (#1001 landed as "exception kind"): `gh stack
   submit` titles a PR from its commit only when it has one, and `gh stack merge --squash` uses the title
-  as the commit's subject. Keep one commit per layer, or set the title (`gh pr edit N --title`) before merging.
+  as the commit's subject. Keep one commit per layer, or set the title before merging, through REST:
+  `gh api -X PATCH 'repos/{owner}/{repo}/pulls/N' -f title=…` (see the next entry).
+- **`gh pr edit` fails under gh 2.46 (Ubuntu's package) and changes nothing** (#1108): "GraphQL:
+  Projects (classic) is being deprecated … (repository.pullRequest.projectCards)". Change a PR's title
+  or body through REST, as `tools/shell/ship.sh` does: `gh api -X PATCH 'repos/{owner}/{repo}/pulls/N'
+  -f title=… -F body=@FILE`. gh 2.102 doesn't fail this way; REST works under both. Labels have their
+  own REST call: `gh api -X POST 'repos/{owner}/{repo}/issues/N/labels' -f 'labels[]=handoff'`.
 - **`gh stack submit` fails on a stale remote-tracking branch** ("stale info") of the same name as an
   old, deleted one: `git fetch --prune` first.
 - **A planting script that backs files up by base name clobbers one with another**: `specs/Atoms.antt`
