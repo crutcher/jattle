@@ -24,7 +24,9 @@
  * `RattleIeee`, `RattleSep`, ...), and Verne's crates' `specs/` and `lemmas/` (importable from other
  * crates) and `proofs/` (only from the crate itself), marked as such. Rattle's own `proofs/`
  * directories aren't listed, since no other crate can import them. The index is cached, so a search
- * reads only the sources that changed since the last one.
+ * reads only the sources that changed since the last one. Without a Rattle checkout (`RATTLE`, by default
+ * the repository's sibling `rattle`), or with one that lacks a library, it says on standard error which
+ * libraries it left out, and searches Verne's crates alone.
  *
  * `--symbols CRATE` lists what one of Verne's crates declares, private names and Rattle's items included:
  * run it before naming a helper, since the name may be taken (#794, from napes's #995). The words match
@@ -35,7 +37,7 @@
  */
 import { readFileSync } from "node:fs";
 import { relative } from "node:path";
-import { index, ROOT, verneCrates, type Named, type Sym } from "./symbol_index.ts";
+import { index, leftOut, ROOT, verneCrates, type Named, type Sym } from "./symbol_index.ts";
 
 const TOKEN = /[\p{L}\p{N}_?'-]+|[^\s\p{L}\p{N}_()]+/gu;
 /** Python's `len`, which counts code points. */
@@ -163,6 +165,8 @@ export function main(argv: string[]): number {
   }
   limit ??= 15;
   if (!query.length && !rulesets) return fail("give a query, or --rulesets");
+  // A search without AnTT's and Rattle's libraries looks complete and isn't (#1046): say what is missing.
+  for (const line of leftOut()) console.error(`warning: ${line}`);
 
   const hits = search(index().symbols, query, byName, rulesets);
   const shown = hits.slice(0, Math.max(0, limit < 0 ? hits.length + limit : limit));

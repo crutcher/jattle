@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { printSymbols, score, search } from "./lemmas.ts";
-import { index, sources, type Sym } from "./symbol_index.ts";
+import { index, leftOut, sources, type Sym } from "./symbol_index.ts";
 
 let dir = "";
 let symbols: Sym[] = [];
@@ -139,4 +139,28 @@ test("symbols are printed exact first, and counted", () => {
   expect(lines.slice(0, 2).map((l) => l.split(/\s+/)[0])).toEqual(["take", "a_take"]);
   expect(lines[0]).toBe("take    fn  crates/nat/src/lib.rt:2");
   expect(lines.slice(2)).toEqual(["2 of 3 names (more with --limit)", "0 of 0 names"]);
+});
+
+test("without a Rattle checkout, the libraries left out are named, and the crates' own are still searched (#1046)", () => {
+  const none = join(dir, "no-rattle");
+  const lines = leftOut(none);
+  expect(lines[0]).toBe(`AnTT's native and std libraries, Rattle's libraries and its logic libraries left out: no Rattle checkout at ${none}`);
+  expect(lines[1]).toStartWith("only Verne's crates are searched; set RATTLE to a full Rattle checkout");
+  expect(lines.length).toBe(2);
+  const nat = join(dir, "verne/crates/nat");
+  const own = index(sources(none, new Map([["nat", nat]])), join(dir, "cache2.json")).symbols;
+  expect(search(own, ["take", "++"], false, false).map((h) => h.sym.name)).toEqual(["take-snoc"]);
+});
+
+test("a checkout without a library names that library alone", () => {
+  // The test's checkout has AnTT's native library only.
+  const rattle = join(dir, "rattle");
+  expect(leftOut(rattle)).toEqual([
+    `AnTT's std library left out: ${join(rattle, "antt/lib/src")} isn't there`,
+    `Rattle's libraries left out: ${join(rattle, "rattle/library")} isn't there`,
+    `Rattle's logic libraries left out: ${join(rattle, "rattle/logic")} isn't there`,
+    "the rest is searched; set RATTLE to a full Rattle checkout (the commit docs/TOOLCHAIN.md pins) to search what is left out: RATTLE=/path/to/rattle bun tools/typescript/src/lemmas.ts ...",
+  ]);
+  for (const p of ["antt/lib/src", "rattle/library", "rattle/logic"]) mkdirSync(join(rattle, p), { recursive: true });
+  expect(leftOut(rattle)).toEqual([]);
 });
