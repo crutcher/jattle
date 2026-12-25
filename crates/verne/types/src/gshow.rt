@@ -7,13 +7,15 @@
 //! prints in place as `<:U` or `>:L`. Layer 5: a last parameter with the wrapper's own bounds is dropped
 //! (`AbstractArray{Int64}`). Layer 6: an instance printed by an alias (`AbstractVector{T} where T`). Layer 7:
 //! an alias's free parameters join the `where` clause in front of the run's binders (`make_wheres`). The
-//! class plan is on #1227.
+//! class plan is on #1227. A union prints the members an alias shows alone after the others, then its
+//! bare variables (#1590, `gunion_order`).
 
 use crate::gstore::{GArg, GNode, avoids, copy_arg, free_of};
 use crate::instances::same_syms;
-use crate::show::{alias_name, show_type, tail_len};
+use crate::show::{alias_name, family, mark, order_of, show_type, tail_len};
 use crate::builtins::{ALIAS_POSITIONS, ALIAS_VALUES, ALIAS_WRAPPERS, TYPENAME_PARAM_COUNTS, TYPENAME_PARAM_LBS, TYPENAME_PARAM_STARTS, TYPENAME_PARAM_UBS};
-use crate::{typename_name, Decl, Node};
+use crate::builtins::{NO_SUPER, NO_WRAPPER_INDEX, TYPENAME_SUPER_COUNTS, TYPENAME_SUPER_DECLS, TYPENAME_SUPER_KINDS, TYPENAME_SUPER_STARTS, TYPENAME_SUPER_VALUES, TYPENAME_SUPER_WRAPPERS};
+use crate::{at, typename_name, Decl, Node};
 use base::print::{print_int, push_decimal, push_escape_raw};
 use lexer::scan::{is_identifier, same};
 
@@ -21,6 +23,9 @@ ghost { use Rattle.types.specs.GShow as sh };
 ghost { use Rattle.types.specs.Show as ss };
 ghost { from Rattle.types.types use Tuple, Vararg };
 ghost { from native.List use length, drop, take };
+ghost { use Rattle.types.specs.Kinds as sk };
+ghost { from native.Bool use eqb };
+ghost { from native.List use get_or };
 
 /// Whether handle `h` is Stage A's `Any` (`sh.g_any`).
 pub fn closed_any(store: &[Node], g: &[GNode], h: u32) -> bool
@@ -1147,6 +1152,212 @@ fn run_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32
     }
 }
 
+// ---- A union's members in print (#1590)
+
+/// A member's run of binders taken off: how many, and the body (`sh.run_from`, with the store's length
+/// as fuel).
+fn run_of(g: &[GNode], h: u32) -> (usize, u32)
+    ensures { result ≡ sh.run_from (length g.now) g.now h 0 }
+{
+    let mut cur = h;
+    let mut m: usize = 0;
+    let mut fuel = g.len();
+    while fuel > 0 {
+        let i = cur as usize;
+        if i >= g.len() {
+            return (m, cur);
+        }
+        match &g[i] {
+            GNode::All(_, _, _, b) => {
+                cur = *b;
+                m += 1;
+            }
+            _ => {
+                return (m, cur);
+            }
+        }
+        fuel -= 1;
+    }
+    (m, cur)
+}
+
+/// Whether argument `x`, under the `m` binders of a member's run, is or may be the `Int` `v`
+/// (`sh.garg_may`).
+fn garg_may(g: &[GNode], m: usize, v: u32, x: &GArg) -> bool
+    ensures { result ≡ sh.garg_may g.now m v x.now }
+{
+    match x {
+        GArg::GInt(u) => *u == v as u64,
+        GArg::GTy(k) => {
+            let i = *k as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::BVar(j) => (*j as usize) < m,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether type name `w`'s instances meet alias `a`'s family through its supertypes (`sh.tn_meets`).
+fn tn_meets(ds: &[Decl], a: usize, w: u32) -> bool
+    ensures { result ≡ sh.tn_meets ds.now a w }
+{
+    let aw = at(&ALIAS_WRAPPERS, a, 0);
+    let pos = at(&ALIAS_POSITIONS, a, 0);
+    let v = at(&ALIAS_VALUES, a, 0);
+    let mut cur = w;
+    let mut fuel = TYPENAME_SUPER_WRAPPERS.len();
+    while fuel > 0 {
+        let c = cur as usize;
+        let s = at(&TYPENAME_SUPER_WRAPPERS, c, NO_WRAPPER_INDEX);
+        if s == aw {
+            if pos >= at(&TYPENAME_SUPER_COUNTS, c, 0) {
+                return false;
+            }
+            let k = at(&TYPENAME_SUPER_STARTS, c, 0) as usize + pos as usize;
+            let kind = at(&TYPENAME_SUPER_KINDS, k, 0);
+            let value = at(&TYPENAME_SUPER_VALUES, k, 0);
+            return (kind == 0) | ((kind == 1) & (value == v));
+        }
+        if s == NO_WRAPPER_INDEX {
+            let d = at(&TYPENAME_SUPER_DECLS, c, NO_SUPER);
+            return (d != NO_SUPER) & family(ds, a, d);
+        }
+        cur = s;
+        fuel -= 1;
+    }
+    false
+}
+
+/// Whether type name `w` applied to `xs`, under the `m` binders of a member's run, meets alias `a`'s
+/// family (`sh.app_meets`).
+fn app_meets(ds: &[Decl], g: &[GNode], m: usize, a: usize, w: u32, xs: &[GArg]) -> bool
+    ensures { result ≡ sh.app_meets ds.now g.now m a w xs.now }
+{
+    if w == at(&ALIAS_WRAPPERS, a, 0) {
+        let pos = at(&ALIAS_POSITIONS, a, 0) as usize;
+        if pos < xs.len() {
+            garg_may(g, m, at(&ALIAS_VALUES, a, 0), &xs[pos])
+        } else {
+            false
+        }
+    } else {
+        tn_meets(ds, a, w)
+    }
+}
+
+/// How member `h` stands to alias `a`, by its run's body (`sh.gmark`).
+fn gmark(store: &[Node], ds: &[Decl], g: &[GNode], a: usize, h: u32) -> u32
+    ensures { result ≡ sh.gmark store.now ds.now g.now a h }
+{
+    let r = run_of(g, h);
+    let i = r.1 as usize;
+    if i >= g.len() {
+        return 0;
+    }
+    match &g[i] {
+        GNode::Closed(c) => mark(store, ds, a, *c),
+        GNode::App(w, xs) => {
+            let by = match galias_of(*w, xs) {
+                Some(b) => a == b,
+                None => false,
+            };
+            if by {
+                2
+            } else if app_meets(ds, g, r.0, a, *w, xs) {
+                1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Whether member `h` is a bare variable (`sh.is_var`).
+fn is_var(g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sh.is_var g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::BVar(_) => true,
+        GNode::Free(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether alias `a` shows a member of `xs` alone (`ss.alone`).
+fn galone(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32], a: usize) -> bool
+    ensures { result ≡ ss.alone (sh.gmark store.now ds.now g.now) xs.now a }
+{
+    let mut met: Vec<u32> = Vec::new();
+    for &x in xs {
+        if 0 < gmark(store, ds, g, a, x) {
+            met.push(x);
+        }
+    }
+    met.len() == 1
+}
+
+/// The members of `xs` that print by alias `a`.
+fn ghits(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32], a: usize) -> Vec<u32>
+    ensures { result ≡ sk.keep (λ x. eqb (sh.gmark store.now ds.now g.now a x) 2) xs.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for &x in xs {
+        if gmark(store, ds, g, a, x) == 2 {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// The members of `xs` that an alias shows alone, alias by alias (`ss.lates`).
+fn glates(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32]) -> Vec<u32>
+    ensures { result ≡ ss.lates (sh.gmark store.now ds.now g.now) xs.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut a: usize = 0;
+    while a < ALIAS_WRAPPERS.len() {
+        if galone(store, ds, g, xs, a) {
+            let h = ghits(store, ds, g, xs, a);
+            out.extend_from_slice(&h);
+        }
+        a += 1;
+    }
+    out
+}
+
+/// The bare variables among `xs`.
+fn vars_of(g: &[GNode], xs: &[u32]) -> Vec<u32>
+    ensures { result ≡ sk.keep (sh.is_var g.now) xs.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for &x in xs {
+        if is_var(g, x) {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// A union's members `xs` in print (`sh.gunion_order`).
+fn gunion_order(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32]) -> Vec<u32>
+    ensures { result ≡ sh.gunion_order store.now ds.now g.now xs.now }
+{
+    let ls = glates(store, ds, g, xs);
+    let vs = vars_of(g, xs);
+    order_of(xs, &ls, &vs)
+}
+
 /// Handle `h` printed under `env`, in at most `f` steps down the store (`sh.show_g`).
 pub fn show_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], h: u32, out: &mut Vec<u8>)
     requires { length g.now < 2 ^ 32 }
@@ -1180,8 +1391,9 @@ pub fn show_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>
             run_g(e, store, ds, g, tv, env, &pb.0, pb.1, out);
         }
         GNode::GUnion(xs) => {
+            let ys = gunion_order(store, ds, g, xs);
             out.extend_from_slice(b"Union{");
-            handles_join(e, store, ds, g, tv, env, xs, out);
+            handles_join(e, store, ds, g, tv, env, &ys, out);
             out.extend_from_slice(b"}");
         }
         GNode::GTuple(xs) => tuple_g(e, store, ds, g, tv, env, xs, out),

@@ -16,6 +16,8 @@
 -- parameters elided as the alias's own unbounded ones (`AbstractVector`), wherever a datatype prints. Layer 7:
 -- a free variable as an alias's parameter joins the `where` clause in front of the run's binders
 -- (`make_wheres`), and is elided as they are (`AbstractVector` for `AbstractArray{T,1}` with `T` free).
+-- #1590: a union prints the members that an alias shows alone after the others, and then its bare
+-- variables (`gunion_order`, after Stage A's `order_of`).
 from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌^◌, ◌+◌
 from RattleGenerated.Prelude use min
 from native.Bool use eqb, ltb
@@ -24,7 +26,9 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
-from Rattle.types.types use Node, Decl, Tuple, Vararg, Nominal, builtins-ALIAS_WRAPPERS, builtins-ALIAS_POSITIONS, builtins-TYPENAME_PARAM_STARTS, builtins-TYPENAME_PARAM_COUNTS,
+from Rattle.types.types use Node, Decl, Tuple, Vararg, Nominal, builtins-NO_SUPER, builtins-NO_WRAPPER_INDEX, builtins-TYPENAME_SUPER_WRAPPERS,
+    builtins-TYPENAME_SUPER_DECLS, builtins-TYPENAME_SUPER_STARTS, builtins-TYPENAME_SUPER_COUNTS, builtins-TYPENAME_SUPER_KINDS,
+    builtins-TYPENAME_SUPER_VALUES, builtins-ALIAS_VALUES, builtins-ALIAS_WRAPPERS, builtins-ALIAS_POSITIONS, builtins-TYPENAME_PARAM_STARTS, builtins-TYPENAME_PARAM_COUNTS,
     builtins-TYPENAME_PARAM_LBS, builtins-TYPENAME_PARAM_UBS, gstore-GNode, gstore-GArg, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym
 from Rattle.types.specs use typename_name
 from Rattle.types.specs.Show use show_type, join_from, show_node, alias_from, alias_name
@@ -32,6 +36,8 @@ from Rattle.types.specs.Nodes use is_any, is_bottom
 from Rattle.base.specs.Print use decimal, print_int, escape_raw
 from Rattle.types.specs.Instances use same_syms
 from Rattle.types.specs.GStore use avoids, free_of
+from Rattle.types.specs.Kinds use keep
+use Rattle.types.specs.Show as ss
 from Rattle.lexer.specs.Lex use is_identifier
 from Rattle.facts.specs.Lemmas.Bytes use same_bytes
 
@@ -497,6 +503,93 @@ run_at r st g tv env ws b = elim (get_elem? g b) [
   | none ↦ r (env ++ ws) b ++ wheres_shown r st g env ws
 ]
 
+-- ---- #1590: a union's members in print, as Stage A's (`ss.order_of`): those that an alias shows
+-- alone last, then the bare variables. A member's mark (`ss.mark`'s, for alias `a`) is its run's
+-- body's: a closed type's is Stage A's; an `App` prints by `a` (2), or meets `a`'s family (1) when it is
+-- of `a`'s type name with a fixed parameter that is or may be `a`'s, or of a type name whose supertypes
+-- reach one. A variable of the member's own run may be the parameter (`AbstractArray{Int64}` meets
+-- `AbstractVector`); one bound outside it, or free, may not, as Julia's `typeintersect_env` holds it
+-- fixed (`Union{AbstractVector{T}, Integer, AbstractArray{Int64, N}} where {T, N}` prints as
+-- `Union{AbstractArray{Int64, N}, Integer, AbstractVector{T}} where {T, N}`). A type name's own
+-- parameter passed up to the fixed parameter counts as meeting it (no builtin type name has one:
+-- `AbstractRange`'s is `1`). A variable is a bare `BVar` or `Free` member.
+
+-- A member's run of binders, from `m` of them on, taken off in at most `f` steps: how many, and the body.
+abbrev pub run_node : (ℕ → ℕ × ℕ) → ℕ → ℕ → gstore-GNode → ℕ × ℕ
+run_node r m h (All x l u b) = r b
+run_node r m h n = (m, h)
+
+abbrev pub run_from : ℕ → List gstore-GNode → ℕ → ℕ → ℕ × ℕ
+run_from zero g h m = (m, h)
+run_from (suc f) g h m = elim (get_elem? g h) [ | some n ↦ run_node (λ k. run_from f g k (suc m)) m h n | none ↦ (m, h) ]
+
+-- Whether node `n`, under the `m` binders of a member's run, is a variable of that run.
+abbrev pub own_node : ℕ → gstore-GNode → Bool
+own_node m (BVar j) = ltb j m
+own_node m n = false
+
+-- Whether an argument, under the `m` binders of a member's run, is or may be the `Int` `v`.
+abbrev pub garg_may : List gstore-GNode → ℕ → ℕ → gstore-GArg → Bool
+garg_may g m v (GInt u) = eqb u v
+garg_may g m v (GTy k) = elim (get_elem? g k) [ | some n ↦ own_node m n | none ↦ false ]
+garg_may g m v x = false
+
+-- Whether a supertype's argument, coded (`kind`, `value`) as `TYPENAME_SUPER_KINDS` codes it, is or may
+-- be the `Int` `v`: that `Int`, or the type name's own parameter.
+abbrev pub super_may : ℕ → ℕ → ℕ → Bool
+super_may v kind value = eqb kind 0 || (eqb kind 1 && eqb value v)
+
+-- Whether type name `w`'s instances meet alias `a`'s family through its supertypes, in at most `f`
+-- steps: the supertype of `a`'s type name, with its fixed parameter as `super_may` reads it, or a
+-- declaration that meets it (`ss.family`).
+abbrev pub tn_meets_from : ℕ → List Decl → ℕ → ℕ → Bool
+tn_meets_from zero ds a w = false
+tn_meets_from (suc f) ds a w =
+  cond (eqb (get_or builtins-TYPENAME_SUPER_WRAPPERS w builtins-NO_WRAPPER_INDEX) (get_or builtins-ALIAS_WRAPPERS a 0))
+    (ltb (get_or builtins-ALIAS_POSITIONS a 0) (get_or builtins-TYPENAME_SUPER_COUNTS w 0)
+      && super_may (get_or builtins-ALIAS_VALUES a 0)
+           (get_or builtins-TYPENAME_SUPER_KINDS (get_or builtins-TYPENAME_SUPER_STARTS w 0 + get_or builtins-ALIAS_POSITIONS a 0) 0)
+           (get_or builtins-TYPENAME_SUPER_VALUES (get_or builtins-TYPENAME_SUPER_STARTS w 0 + get_or builtins-ALIAS_POSITIONS a 0) 0))
+    (cond (eqb (get_or builtins-TYPENAME_SUPER_WRAPPERS w builtins-NO_WRAPPER_INDEX) builtins-NO_WRAPPER_INDEX)
+      (not (eqb (get_or builtins-TYPENAME_SUPER_DECLS w builtins-NO_SUPER) builtins-NO_SUPER)
+        && ss.family ds a (get_or builtins-TYPENAME_SUPER_DECLS w builtins-NO_SUPER))
+      (tn_meets_from f ds a (get_or builtins-TYPENAME_SUPER_WRAPPERS w builtins-NO_WRAPPER_INDEX)))
+
+-- A chain of type names is no longer than the table.
+abbrev pub tn_meets : List Decl → ℕ → ℕ → Bool
+tn_meets ds a w = tn_meets_from (length builtins-TYPENAME_SUPER_WRAPPERS) ds a w
+
+-- Whether type name `w` applied to `xs`, under the `m` binders of a member's run, meets alias `a`'s family.
+abbrev pub app_meets : List Decl → List gstore-GNode → ℕ → ℕ → ℕ → List gstore-GArg → Bool
+app_meets ds g m a w xs = cond (eqb w (get_or builtins-ALIAS_WRAPPERS a 0))
+  (elim (get_elem? xs (get_or builtins-ALIAS_POSITIONS a 0)) [ | some x ↦ garg_may g m (get_or builtins-ALIAS_VALUES a 0) x | none ↦ false ])
+  (tn_meets ds a w)
+
+abbrev pub gnode_mark : List Node → List Decl → List gstore-GNode → ℕ → ℕ → gstore-GNode → ℕ
+gnode_mark st ds g m a (Closed c) = ss.mark st ds a c
+gnode_mark st ds g m a (App w xs) = cond (ss.is_alias a (galias_of w xs)) 2 (cond (app_meets ds g m a w xs) 1 0)
+gnode_mark st ds g m a n = 0
+
+-- How member `h` stands to alias `a`, by its run's body.
+abbrev pub gmark_run : List Node → List Decl → List gstore-GNode → ℕ → ℕ × ℕ → ℕ
+gmark_run st ds g a r = elim (get_elem? g r.1) [ | some n ↦ gnode_mark st ds g r.0 a n | none ↦ 0 ]
+
+abbrev pub gmark : List Node → List Decl → List gstore-GNode → ℕ → ℕ → ℕ
+gmark st ds g a h = gmark_run st ds g a (run_from (length g) g h 0)
+
+abbrev pub var_node : gstore-GNode → Bool
+var_node (BVar k) = true
+var_node (Free v) = true
+var_node n = false
+
+-- Whether member `h` is a bare variable.
+abbrev pub is_var : List gstore-GNode → ℕ → Bool
+is_var g h = elim (get_elem? g h) [ | some n ↦ var_node n | none ↦ false ]
+
+-- A union's members `xs` in print.
+abbrev pub gunion_order : List Node → List Decl → List gstore-GNode → List ℕ → List ℕ
+gunion_order st ds g xs = ss.order_of xs (ss.lates (gmark st ds g) xs) (keep (is_var g) xs)
+
 -- Node `n` at handle `h` printed under `env`, given the printing `r` of a handle under an environment.
 abbrev pub show_gnode : (List (List ℕ × ℕ × ℕ) → ℕ → List ℕ) → List Node → List Decl → List gstore-GNode
     → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → gstore-GNode → List ℕ
@@ -507,7 +600,7 @@ show_gnode r st ds g tv env h (Free i) =
   elim (get_elem? tv i) [ | some v ↦ var_shown (r env) st g v.0 v.1 v.2 | none ↦ bytes "#free" ]
 show_gnode r st ds g tv env h (All n l u b) =
   let pb = peel (length g) g env h [] in run_at r st g tv env pb.0 pb.1
-show_gnode r st ds g tv env h (GUnion xs) = bytes "Union{" ++ (join_from (r env) xs 0 ++ bytes "}")
+show_gnode r st ds g tv env h (GUnion xs) = bytes "Union{" ++ (join_from (r env) (gunion_order st ds g xs) 0 ++ bytes "}")
 show_gnode r st ds g tv env h (GTuple xs) = show_node (r env) (g_any st g) ds (Tuple xs)
 show_gnode r st ds g tv env h (GVararg xs t) = show_node (r env) (g_any st g) ds (Vararg xs t)
 show_gnode r st ds g tv env h (GTypeOf a) = run_shown r st g tv env [] h (GTypeOf a)

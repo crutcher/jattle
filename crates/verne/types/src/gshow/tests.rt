@@ -1,7 +1,7 @@
 //! Printing open types, against what Julia 1.14.0-rc1's `repr` prints (probed on #1227).
 
 use super::show_open;
-use crate::builtins::{INT64, INTEGER, REAL, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTRANGE, TYPENAME_ORDINALRANGE, TYPENAME_UNITRANGE};
+use crate::builtins::{ABSTRACTARRAY_INT64_1, INT64, INT8, INTEGER, REAL, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTRANGE, TYPENAME_ORDINALRANGE, TYPENAME_UNITRANGE};
 use crate::gstore::{intern_g, GArg, GNode};
 use crate::testing::{handle, put};
 use crate::{builtins, Decl, Node};
@@ -595,6 +595,109 @@ fn alias_free_parameters_join_the_where_clause() -> u8
         expect_that_pure!(log, shown(&s, &ds, &g, &tv, below), eq(b"AbstractVector{S} where S<:T<:Integer".to_vec()));
         let vb = handle(intern_g(&mut g, GNode::App(a, vec![GArg::GTy(below), GArg::GInt(1)])))?;
         expect_that_pure!(log, shown(&s, &ds, &g, &tv, vb), eq(b"AbstractVector{AbstractVector{S} where S<:T<:Integer}".to_vec()));
+        Ok(())
+    }).finish()
+}
+
+/// `UnionAll` of name `n`, bounds `lb` and `ub`, over body `b`.
+fn all_g(g: &mut Vec<GNode>, n: &[u8], lb: u32, ub: u32, b: u32) -> usize {
+    intern_g(g, GNode::All(n.to_vec(), lb, ub, b))
+}
+
+/// An open union prints the members an alias shows alone after the others, then its bare variables
+/// (#1590), as Julia 1.14.0-rc1's `show_unionaliases` does; each union is in the order Julia stores it
+/// (`Base.uniontypes`, probed on #1590).
+#[test]
+#[partial]
+fn open_unions_print_alias_members_last() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let i8_s = put(&mut s, Node::Nominal(INT8))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let real_s = put(&mut s, Node::Nominal(REAL))?;
+        let av64_s = put(&mut s, Node::Nominal(ABSTRACTARRAY_INT64_1))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bottom = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let int = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        let i8 = handle(intern_g(&mut g, GNode::Closed(i8_s)))?;
+        let integer = handle(intern_g(&mut g, GNode::Closed(integer_s)))?;
+        let real = handle(intern_g(&mut g, GNode::Closed(real_s)))?;
+        let av64 = handle(intern_g(&mut g, GNode::Closed(av64_s)))?;
+        let a = TYPENAME_ABSTRACTARRAY;
+        let t0 = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        let t1 = handle(intern_g(&mut g, GNode::BVar(1)))?;
+        let tv: Vec<(Vec<u8>, u32, u32)> = vec![(b"T".to_vec(), bottom, any)];
+        let f0 = handle(intern_g(&mut g, GNode::Free(0)))?;
+        let vt0 = handle(intern_g(&mut g, GNode::App(a, vec![GArg::GTy(t0), GArg::GInt(1)])))?;
+        // `Union{Integer, AbstractVector{T}} where T`
+        let u = handle(intern_g(&mut g, GNode::GUnion(vec![vt0, integer])))?;
+        let x = handle(all_g(&mut g, b"T", bottom, any, u))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, x), eq(b"Union{Integer, AbstractVector{T}} where T".to_vec()));
+        // With `T` free, the alias's parameter is elided.
+        let vf = handle(intern_g(&mut g, GNode::App(a, vec![GArg::GTy(f0), GArg::GInt(1)])))?;
+        let x = handle(intern_g(&mut g, GNode::GUnion(vec![vf, integer])))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, x), eq(b"Union{Integer, AbstractVector}".to_vec()));
+        // Bare variables go last, after the alias's member.
+        let u = handle(intern_g(&mut g, GNode::GUnion(vec![vt0, integer, t0])))?;
+        let x = handle(all_g(&mut g, b"T", bottom, any, u))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, x), eq(b"Union{Integer, AbstractVector{T}, T} where T".to_vec()));
+        let u = handle(intern_g(&mut g, GNode::GUnion(vec![av64, integer, t0])))?;
+        let x = handle(all_g(&mut g, b"T", bottom, integer, u))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, x), eq(b"Union{Integer, AbstractVector{Int64}, T} where T<:Integer".to_vec()));
+        // A run of binders over a member printed by the alias.
+        let vv = handle(all_g(&mut g, b"T", bottom, integer, vt0))?;
+        let x = handle(intern_g(&mut g, GNode::GUnion(vec![vv, integer])))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, x), eq(b"Union{Integer, AbstractVector{T} where T<:Integer}".to_vec()));
+        let tt0 = handle(intern_g(&mut g, GNode::GTuple(vec![t0])))?;
+        let u = handle(intern_g(&mut g, GNode::GUnion(vec![i8, vt0, tt0])))?;
+        let x = handle(all_g(&mut g, b"T", bottom, any, u))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, x), eq(b"Union{Int8, Tuple{T}, AbstractVector{T}} where T".to_vec()));
+        // `Union{Tuple{T}, AbstractVector{S}} where {T, S<:T}`
+        let tt1 = handle(intern_g(&mut g, GNode::GTuple(vec![t1])))?;
+        let u = handle(intern_g(&mut g, GNode::GUnion(vec![vt0, tt1])))?;
+        let inner = handle(intern_g(&mut g, GNode::All(b"S".to_vec(), bottom, t0, u)))?;
+        let x = handle(all_g(&mut g, b"T", bottom, any, inner))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, x), eq(b"Union{Tuple{T}, AbstractVector{S}} where {T, S<:T}".to_vec()));
+        // Two members under the alias: the stored order stands.
+        let u = handle(intern_g(&mut g, GNode::GUnion(vec![i8, vt0, av64])))?;
+        let x = handle(all_g(&mut g, b"T", bottom, any, u))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, x), eq(b"Union{Int8, AbstractVector{T}, AbstractVector{Int64}} where T".to_vec()));
+        // `AbstractArray{Int8}`, its dimension a variable of its own run, meets `AbstractVector`.
+        let ti8 = handle(intern_g(&mut g, GNode::GTuple(vec![i8])))?;
+        let a8n = handle(intern_g(&mut g, GNode::App(a, vec![GArg::GTy(i8), GArg::GTy(t0)])))?;
+        let aa8 = handle(all_g(&mut g, b"N", bottom, any, a8n))?;
+        let x = handle(intern_g(&mut g, GNode::GUnion(vec![ti8, av64, aa8])))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, x), eq(b"Union{Tuple{Int8}, AbstractVector{Int64}, AbstractArray{Int8}}".to_vec()));
+        // A dimension bound outside the member is held fixed, and doesn't meet it.
+        let a64n = handle(intern_g(&mut g, GNode::App(a, vec![GArg::GTy(int), GArg::GTy(t0)])))?;
+        let vt1 = handle(intern_g(&mut g, GNode::App(a, vec![GArg::GTy(t1), GArg::GInt(1)])))?;
+        let u = handle(intern_g(&mut g, GNode::GUnion(vec![vt1, a64n, integer])))?;
+        let inner = handle(all_g(&mut g, b"N", bottom, any, u))?;
+        let x = handle(all_g(&mut g, b"T", bottom, any, inner))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, x), eq(b"Union{AbstractArray{Int64, N}, Integer, AbstractVector{T}} where {T, N}".to_vec()));
+        // `UnitRange{T}` and `AbstractRange{T}` meet `AbstractVector`, not `AbstractMatrix`.
+        let urt = handle(intern_g(&mut g, GNode::App(TYPENAME_UNITRANGE, vec![GArg::GTy(t0)])))?;
+        let u = handle(intern_g(&mut g, GNode::GUnion(vec![urt, av64, integer])))?;
+        let x = handle(all_g(&mut g, b"T", bottom, real, u))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, x), eq(b"Union{UnitRange{T}, AbstractVector{Int64}, Integer} where T<:Real".to_vec()));
+        let art = handle(intern_g(&mut g, GNode::App(TYPENAME_ABSTRACTRANGE, vec![GArg::GTy(t0)])))?;
+        let m64 = handle(intern_g(&mut g, GNode::App(a, vec![GArg::GTy(int), GArg::GInt(2)])))?;
+        let u = handle(intern_g(&mut g, GNode::GUnion(vec![art, m64, integer])))?;
+        let x = handle(all_g(&mut g, b"T", bottom, any, u))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, x), eq(b"Union{AbstractRange{T}, Integer, AbstractMatrix{Int64}} where T".to_vec()));
+        // Two aliases, each alone: `AbstractMatrix` first.
+        let u = handle(intern_g(&mut g, GNode::GUnion(vec![vt0, m64, integer])))?;
+        let x = handle(all_g(&mut g, b"T", bottom, any, u))?;
+        expect_that_pure!(log, shown(&s, &ds, &g, &tv, x), eq(b"Union{Integer, AbstractMatrix{Int64}, AbstractVector{T}} where T".to_vec()));
         Ok(())
     }).finish()
 }
