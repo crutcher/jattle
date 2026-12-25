@@ -10,6 +10,7 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Path use refl, ◌≡◌
 from native.Bits use two-pow-le-two-pow
+from Rattle.core.specs.Numbers.Bits use rotate_left
 from Prim.Native.Nat use ◌<◌, ◌≤◌
 from std.Option use Option, some, none
 -- Int64 words: `W`, the sign, the magnitude (typemin's is 2^63), a word from a sign and a magnitude.
@@ -317,3 +318,128 @@ hash_real nn num pw dn den h =
           (unit_den nn num (tz num) (real_pow pw (tz num) (tz den)) dn h)
           (generic nn num (tz num) (real_pow pw (tz num) (tz den)) dn
             (hash_integer dn (den / 2 ^ tz den) (bit_xor h (cond dn 1 0)))))))
+
+-- ---- Symbols (#1609): `objectid` of a `Symbol` is the `hash` that `jl_symbol` stores when it interns
+-- the name (src/symbol.c:23-28 at rc1), and `hash(x::Symbol) = objectid(x)` (hashing.jl:296). The byte
+-- hash is `memhash` (src/support/hashing.c:52-63): the second word of MurmurHash3_x64_128
+-- (src/support/MurmurHash3.c:217-307) from the seed `0xcafe8881`. `wadd` and `wmul` are `+` and `*` on
+-- `uint64_t`, mod 2^64.
+abbrev pub wadd : ℕ → ℕ → ℕ
+wadd a b = (a + b) % W
+
+abbrev pub wmul : ℕ → ℕ → ℕ
+wmul a b = a * b % W
+
+-- `ROTL64` (MurmurHash3.c:27), Rattle's `rotate_left` on 64 bits.
+abbrev pub rotl : ℕ → ℕ → ℕ
+rotl x r = rotate_left 64 x r
+
+-- `_MHASH_SEED_` (hashing.c:50), `c1` and `c2` (MurmurHash3.c:226-227), in decimal.
+abbrev pub mm_seed : ℕ
+mm_seed = 3405678721
+
+abbrev pub mm_c1 : ℕ
+mm_c1 = 9782798678568883157
+
+abbrev pub mm_c2 : ℕ
+mm_c2 = 5545529020109919103
+
+-- `fmix64` (MurmurHash3.c:47-56), in its five steps.
+abbrev pub fmix_a : ℕ → ℕ
+fmix_a k = bit_xor k (k / 2 ^ 33)
+
+abbrev pub fmix64 : ℕ → ℕ
+fmix64 k = fmix_a (wmul (fmix_a (wmul (fmix_a k) 18397679294719823053)) 14181476777654086739)
+
+-- A block's two words, scrambled (MurmurHash3.c:240, 244).
+abbrev pub mm_k1 : ℕ → ℕ
+mm_k1 k = wmul (rotl (wmul k mm_c1) 31) mm_c2
+
+abbrev pub mm_k2 : ℕ → ℕ
+mm_k2 k = wmul (rotl (wmul k mm_c2) 33) mm_c1
+
+-- One block's step of each running word (MurmurHash3.c:240-246): `h1` first, then `h2` from the new `h1`.
+abbrev pub mm_h1 : ℕ → ℕ → ℕ → ℕ
+mm_h1 h1 h2 k1 = wadd (wmul (wadd (rotl (bit_xor h1 (mm_k1 k1)) 27) h2) 5) 1390208809
+
+abbrev pub mm_h2 : ℕ → ℕ → ℕ → ℕ
+mm_h2 h2 h1 k2 = wadd (wmul (wadd (rotl (bit_xor h2 (mm_k2 k2)) 31) h1) 5) 944331445
+
+-- The body (MurmurHash3.c:236-247): `r` blocks of 16 bytes from place `pos`.
+abbrev pub mm_blocks : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+mm_blocks bs pos zero h1 h2 = (h1, h2)
+mm_blocks bs pos (suc r) h1 h2 =
+  mm_blocks bs (pos + 16) r (mm_h1 h1 h2 (le64 bs pos)) (mm_h2 h2 (mm_h1 h1 h2 (le64 bs pos)) (le64 bs (pos + 8)))
+
+-- The tail (MurmurHash3.c:252-279): the `len & 15` bytes after the blocks. Bytes 9 to 15 go into `h2`, and
+-- bytes 1 to 8 into `h1`; the `switch` xors the shifted bytes, which is `le` of them.
+abbrev pub mm_rest : ℕ → ℕ
+mm_rest n = n % 16
+
+abbrev pub mm_tail2 : List ℕ → ℕ → ℕ
+mm_tail2 bs h2 =
+  cond (ltb 8 (mm_rest (length bs)))
+    (bit_xor h2 (mm_k2 (le bs (length bs / 16 * 16 + 8) (mm_rest (length bs) - 8))))
+    h2
+
+abbrev pub mm_tail1 : List ℕ → ℕ → ℕ
+mm_tail1 bs h1 =
+  cond (ltb 0 (mm_rest (length bs)))
+    (bit_xor h1 (mm_k1 (le bs (length bs / 16 * 16) (cond (ltb 8 (mm_rest (length bs))) 8 (mm_rest (length bs))))))
+    h1
+
+-- The finalization (MurmurHash3.c:284-296) of the running words and the length: `out[1]`, the new `h2`.
+abbrev pub mm_fa : ℕ → ℕ → ℕ → ℕ
+mm_fa h1 h2 n = wadd (bit_xor h1 n) (bit_xor h2 n)
+
+abbrev pub mm_fb : ℕ → ℕ → ℕ → ℕ
+mm_fb h1 h2 n = wadd (bit_xor h2 n) (mm_fa h1 h2 n)
+
+abbrev pub mm_final : ℕ → ℕ → ℕ → ℕ
+mm_final h1 h2 n = wadd (fmix64 (mm_fb h1 h2 n)) (wadd (fmix64 (mm_fa h1 h2 n)) (fmix64 (mm_fb h1 h2 n)))
+
+-- `memhash` (hashing.c:52-63) of a byte list.
+abbrev pub memhash : List ℕ → ℕ
+memhash bs =
+  mm_final
+    (mm_tail1 bs (mm_blocks bs 0 (length bs / 16) mm_seed mm_seed).0)
+    (mm_tail2 bs (mm_blocks bs 0 (length bs / 16) mm_seed mm_seed).1)
+    (length bs)
+
+-- `int64hash` (hashing.c:29-39), `inthash` on 64 bits (hashing.h:19), in its seven steps.
+abbrev pub ih1 : ℕ → ℕ
+ih1 k = wadd (W - 1 - k) (k * 2 ^ 21 % W)
+
+abbrev pub ih2 : ℕ → ℕ
+ih2 k = bit_xor k (k / 2 ^ 24)
+
+abbrev pub ih3 : ℕ → ℕ
+ih3 k = wadd (wadd k (k * 2 ^ 3 % W)) (k * 2 ^ 8 % W)
+
+abbrev pub ih4 : ℕ → ℕ
+ih4 k = bit_xor k (k / 2 ^ 14)
+
+abbrev pub ih5 : ℕ → ℕ
+ih5 k = wadd (wadd k (k * 2 ^ 2 % W)) (k * 2 ^ 4 % W)
+
+abbrev pub ih6 : ℕ → ℕ
+ih6 k = bit_xor k (k / 2 ^ 28)
+
+abbrev pub ih7 : ℕ → ℕ
+ih7 k = wadd k (k * 2 ^ 31 % W)
+
+abbrev pub int64hash : ℕ → ℕ
+int64hash k = ih7 (ih6 (ih5 (ih4 (ih3 (ih2 (ih1 k))))))
+
+-- `~(uintptr_t)0/3*2` (symbol.c:25), `0xaaaaaaaaaaaaaaaa`.
+abbrev pub oid_mask : ℕ
+oid_mask = 12297829382473034410
+
+-- `hash_symbol` (symbol.c:23-28): the name's `memhash`, masked, negated, then `inthash`. It is the
+-- symbol's `objectid`, and so its one-argument `hash` (hashing.jl:296).
+abbrev pub symbol_id : List ℕ → ℕ
+symbol_id bs = int64hash ((W - bit_xor (memhash bs) oid_mask) % W)
+
+-- `hash(x::Symbol, h)`: the generic `hash(data, h) = hash(objectid(data), h)` (hashing.jl:46).
+abbrev pub hash_symbol : List ℕ → ℕ → ℕ
+hash_symbol bs h = hash_uint64 (symbol_id bs) h
