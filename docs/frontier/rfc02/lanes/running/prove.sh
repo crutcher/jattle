@@ -8,4 +8,4 @@ step contracts --library-crates "$(IFS=,; echo "${BELOW[*]}")" --threads "$THREA
 CRATE=("${BASE[@]}"); files --antt proofs
 step theorem --threads "$THREADS" --output $S/running.theorem --crate-name running "${LOGIC[@]}" "${CRATE[@]}" --contracts $S/running.contracts src/lib.rt
 step typing --crate-name running --threads "$THREADS" --output $S/running.typing "${LOGIC[@]}" "${ALL[@]}" --contracts $S/running.contracts $S/running.theorem
-ls -la $S
+echo "proved: contracts, theorem and typing of the crate ($(du -h $S/running.typing | cut -f1))"

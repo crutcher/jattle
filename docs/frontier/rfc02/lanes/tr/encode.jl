@@ -46,22 +46,31 @@ function encode(g::G, outs::Vector{R}, names)
 end
 family(names, op) = (best = ("", -1); for (k, v) in names; startswith(k, "v_") && v <= op && v > best[2] && (best = (k, v)); end; "$(best[1])+$(op - best[2])")
 
-# Nanoseconds, roughly, on the M2: an instruction's dispatch, and its work for each lane. One rule for all loops.
-const LANE = Dict("LDC" => 0.05, "LDG" => 0.6, "STC" => 0.15, "STG" => 0.8, "FOLD" => 0.9, "GFOLD" => 1.2, "VFOLD" => 0.1, "CAPV" => 0.15, "CAPS" => 0.1, "CAPB" => 0.1, "PK" => 0.1, "PKB" => 0.1)
+# Nanoseconds on the M2: an instruction's dispatch, and its work for each lane, as `opcost.jl` measured them. One rule for all loops.
+const LANE = Dict("LDC" => 0.1, "LDG" => 0.5, "STC" => 0.2, "STG" => 0.8, "FOLD" => 0.9, "GFOLD" => 1.2, "VFOLD" => 0.1, "CAPV" => 0.15, "CAPS" => 0.1, "CAPB" => 0.1, "PK" => 0.1, "PKB" => 0.3, "SCAT" => 0.3, "FLUSH" => 0.02,
+    "v_sqrt" => 0.31, "v_sitofh" => 0.2, "v_uitofh" => 0.2, "v_ctlz" => 0.63, "v_cttz" => 0.2, "v_sdiv" => 0.35, "v_udiv" => 0.31, "v_srem" => 0.46, "v_urem" => 0.42, "v_hmin" => 0.6, "v_hmax" => 0.6, "v_over" => 0.35,
+    "v_f3" => 0.14, "v_h3" => 0.14, "v_i3" => 0.17, "v_i3r" => 0.17, "v_f4" => 0.16, "v_f22" => 0.17, "v_fma2" => 0.2, "v_sel" => 0.16, "v_sf" => 0.15, "v_si" => 0.15)
 function cost(g::G, names)
-    names_ = names; total = 0.0
-    slow = Set{Int}(); for f in ("sdiv", "udiv", "srem", "urem"); for k in 0:2; push!(slow, names["v_"*f] + k); end; end
-    for k in 12:14; push!(slow, names["v_f2"] + k, names["v_h2"] + k); end; push!(slow, names["v_sqrt"], names["v_hsqrt"])
+    total = 0.0; back = sort([(v, String(k)) for (k, v) in names if startswith(k, "v_")]); fam(op) = back[searchsortedlast(back, op; by=first)]
+    one = get(g.consts, UInt64(1), nothing)
     for (p, i) in enumerate(g.code)
         times = 1.0; lanes = 1.0; serial = false
         for (a, b, t) in g.spans
-            a <= p <= b || continue
-            if p == a; continue; end
+            a < p <= b || continue
             o = g.code[a][1]
-            if o == "BLOCK"; times *= ceil(t / 512); lanes = min(t, 512.0); elseif o == "SER"; serial = true; else times *= t; end
+            if o == "BLOCK"; times *= ceil(t / 512); lanes = min(t, 512.0); elseif o == "SER"; serial = true; elseif o in ("ARM", "UIF"); times *= t; else times *= t; end
         end
         op = i[1]
-        c = serial ? 1.3 * lanes : op isa Int ? 3 + lanes * (op in slow ? 0.5 : 0.16) : haskey(LANE, op) ? 4 + lanes * LANE[op] : op == "BLOCK" ? 40.0 : op == "VLOOP" ? 40.0 : 1.5
+        c = if serial; 1.3 * lanes
+        elseif op isa Int
+            (k, f) = fam(op); 3 + lanes * (f in ("v_f2", "v_h2") && op - k >= 12 ? 0.17 : f == "v_i2" && 6 <= op - k <= 8 ? 0.21 : get(LANE, f, 0.125))
+        elseif op == "LDC"; 4 + lanes * (i[5] == one ? (i[6] >> 16 == 8 ? 0.08 : 0.2) : 0.5)
+        elseif op == "STC"; 4 + lanes * (i[5] == one ? 0.15 : 0.5)
+        elseif haskey(LANE, op); 4 + lanes * LANE[op]
+        elseif op == "BLOCK" || op == "VLOOP"; 40.0
+        elseif op == "SER"; 2.0 * lanes
+        elseif op == "ARM"; 15.0
+        else 1.5; end
         total += times * c
     end
     total

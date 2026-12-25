@@ -273,7 +273,8 @@ function groups!(g, edges)
         end
         if low[v] == index[v]
             c = Int[]; while true; w = pop!(stack); delete!(on, w); push!(c, w); w == v && break; end
-            if length(c) > 1 || v in deps(v)
+            # A cycle that only goes round an inner loop isn't one through the turn before.
+            if (length(c) > 1 || v in deps(v)) && any(w -> w < 0 || node(g, w).op === :phi && node(g, w).imm[1] == B, c)
                 for w in c
                     w > 0 && node(g, w).scope != B && giveup("an inner loop needs the turn before")
                     w > 0 && node(g, w).op in (:out, :which) && giveup("an inner loop needs the turn before")
@@ -383,24 +384,96 @@ function chainof(g, i, ops, left)
     ([a, b], Any[(o, 0)])
 end
 
+packed(g) = :masked in g.mode || :arm in g.mode       # a lane's place in a column isn't its number
+"Roughly, what an operation costs on a lane, in units of a simple one."
+weight(x) = x.op in (:const, :input, :dim, :phi, :out, :which) ? 0 : x.op in (:sdiv, :udiv, :srem, :urem) ? 3 : x.op in (:mul, :load, :fsqrt) ? 2 : x.bool && x.op in (:band, :bor, :bxor, :bnot) ? 0.2 : 1
+"""
+Branches. All selects on the condition of `i` are made together. What only one side of them needs is run for the lanes that take that side,
+if it costs more than moving its operands and results; otherwise everybody computes both sides.
+"""
+function arms!(g, i)
+    c = node(g, i).args[1]; here_ = g.cur[end]; uniform = kindof(g, c) === :U
+    good(j) = kindof(g, j) === :V && node(g, j).scope == here_ && !haskey(g.groupof, j) && find(g, j) === nothing
+    S = [i]
+    below_(j) = (seen = Set{Int}(); work = copy(node(g, j).args); while !isempty(work); a = pop!(work); a in seen && continue; push!(seen, a); node(g, a).op === :phi || append!(work, node(g, a).args); end; seen)
+    down = Dict(i => below_(i))
+    for j in sort(collect(keys(g.uses[end])))
+        x = node(g, j); j != i && x.op === :select && x.args[1] == c && good(j) && ready(g, j) || continue
+        d = below_(j); any(s -> s in d || j in down[s], S) && continue
+        push!(S, j); down[j] = d
+    end
+    function cone(side)
+        roots = unique([node(g, s).args[side] for s in S]); all_ = Set{Int}(); work = copy(roots)
+        while !isempty(work); a = pop!(work); (a in all_ || !good(a) || node(g, a).op in (:phi, :out, :which)) && continue; push!(all_, a); append!(work, node(g, a).args); end
+        in_ = Set{Int}()
+        for a in sort(collect(all_); rev=true)
+            all(u -> u isa Int && (u in in_ || u in S && count(==(a), node(g, u).args) == 1 && node(g, u).args[side] == a), g.users[a]) && push!(in_, a)
+        end
+        inputs = unique([a for n in in_ for a in node(g, n).args if !(a in in_)])
+        outs = [s for s in S if node(g, s).args[side] in in_]
+        w = sum(n -> weight(node(g, n)), in_; init=0.0)
+        moved = length([a for a in inputs if kindof(g, a) !== :U]) + length(outs)
+        (nodes=in_, inputs=inputs, outs=outs, costly=uniform ? w >= 1 : w > 2.5 * moved)
+    end
+    A = (cone(2), cone(3)); any(a -> a.costly, A) || return false
+    # What the branches need from outside exists before them.
+    m = uniform ? sreg(g, c) : bit(g, c)
+    for (k, a) in enumerate(A), v in unique([a.inputs; [node(g, s).args[k+1] for s in S if !(node(g, s).args[k+1] in a.nodes)]])
+        a.costly || uniform || continue; kindof(g, v) === :U ? sreg(g, v) : kindof(g, v) === :A ? col(g, v) : operand_(g, v)
+    end
+    ds = Dict{Int,R}(s => new(g, :v) for s in S)
+    if uniform
+        for (side, want) in ((2, 1), (3, 0))
+            at = out!(g, "UIF", m, want, 0); push!(g.scopes, Dict())
+            for s in S; (r, one) = operand(g, node(g, s).args[side]); out!(g, fam(g, one ? "splat" : "copy"), ds[s], r); end
+            pop!(g.scopes); patch!(g, at, 4, here(g)); push!(g.spans, (at, here(g) - 1, 0.5))
+        end
+    else
+        both = all(a -> a.costly, A); first_ = !both && A[1].costly ? 3 : 2      # the side that everybody computes, if one is cheap
+        both || for s in S; (r, one) = operand(g, node(g, s).args[first_]); out!(g, fam(g, one ? "splat" : "copy"), ds[s], r); end
+        for (side, want) in ((2, 1), (3, 0))
+            a = A[side-1]; a.costly || continue
+            idx = new(g, :v); at = out!(g, "ARM", 0, m, want, 0, idx)
+            push!(g.scopes, Dict()); push!(g.mode, :arm); push!(g.cur, here_); push!(g.uses, g.uses[end])
+            for s in S; (r, one) = operand(g, node(g, s).args[side]); out!(g, "SCAT", ds[s], r, idx, one ? 1 : 0); end
+            patch!(g, at, 5, here(g)); pop_!(g)
+            moved = R[]
+            others = [node(g, s).args[side] for s in S if !(node(g, s).args[side] in a.nodes)]
+            for v in unique([a.inputs; others])
+                kindof(g, v) === :U && continue
+                r = kindof(g, v) === :A ? find(g, -v) : find(g, v); r in moved && continue; push!(moved, r)
+                spare = new(g, r.cls === :b ? :b : :v); out!(g, r.cls === :b ? "PKB" : "PK", r, spare); push!(g.keep, (spare, at))
+            end
+            patch!(g, at, 2, here(g)); push!(g.spans, (at, here(g) - 1, 0.5)); push!(g.keep, (idx, here(g) - 1))
+        end
+    end
+    for s in S; note!(g, s, ds[s]); end
+    true
+end
+
 function col(g, i; into=nothing)
     x = node(g, i)
     r = find(g, i); r !== nothing && r.cls in (:v, :p) && return r
     k = kindof(g, i)
+    if k === :V && x.op === :select && !haskey(g.groupof, i) && x.scope == g.cur[end] && arms!(g, i)
+        r = find(g, i); into === nothing && return r
+        out!(g, fam(g, "copy"), into, r); return into
+    end
     if k === :U; s = sreg(g, i); d = new(g, :v); out!(g, fam(g, "splat"), d, s); return d; end
     if k === :A
         key = -i; r = find(g, key); r === nothing || return r
         d = new(g, :v); out!(g, fam(g, "iota"), d, sreg(g, i), sreg(g, g.step[i])); return note!(g, key, d)
     end
+    :arm in g.mode && inside(g.p, x.scope, g.B) && haskey(g.groupof, i) && error("a serial value inside a branch")
     if haskey(g.groupof, i); group!(g, g.groupof[i]); r = find(g, i); r === nothing && error("a serial value has no column: %$i $(x.op)"); return r; end
     op = x.op
     if op === :load
-        a, off, esz, _, w = x.imm; j = x.args[1]; kj = kindof(g, j); kj === :A && :masked in g.mode && (kj = :V)
+        a, off, esz, _, w = x.imm; j = x.args[1]; kj = kindof(g, j); kj === :A && packed(g) && (kj = :V)
         if kj === :V; c = col(g, j); d = new(g, :v); out!(g, "LDG", d, a, c, esz, off, w)
         else
             base = sreg(g, j); st = kj === :A ? sreg(g, g.step[j]) : constreg(g, UInt64(0))
             a in g.own && out!(g, "OWN", a, base, st, 0)
-            aim = w == 8 && esz == 8 && kj === :A && sconst(g, g.step[j]) == 1 && !(a in writesB(g)) && !(:masked in g.mode)
+            aim = w == 8 && esz == 8 && kj === :A && sconst(g, g.step[j]) == 1 && !(a in writesB(g)) && !packed(g)
             d = new(g, aim ? :p : :v); out!(g, "LDC", d, a, base, st, esz | w << 16, off | (aim ? 1 << 31 : 0))
         end
         return note!(g, i, d)
@@ -770,7 +843,7 @@ function masked!(g, l, us, vs)
         patch!(g, at, 3, here(g)); latch!(g, l, ks)
         patch!(g, at, 4, here(g))
         for k in ks; f = g.phireg[L.phi[k]]; f.cls === :s || out!(g, f.cls === :b ? "PKB" : "PK", f, 0); end
-        for r in outside; out!(g, r.cls === :b ? "PKB" : "PK", r, new(g, r.cls === :b ? :b : :v)); push!(g.keep, (r, at)); end
+        for r in outside; spare = new(g, r.cls === :b ? :b : :v); out!(g, r.cls === :b ? "PKB" : "PK", r, spare); push!(g.keep, (r, at), (spare, at)); end
         for r in (live, ids); push!(g.keep, (r, here(g) - 1)); end
         pop_!(g); patch!(g, at, 2, here(g)); push!(g.spans, (at, here(g) - 1, trip(g, l)))
     end

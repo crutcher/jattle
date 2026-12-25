@@ -47,10 +47,41 @@ macro_rules! bits { ($a:ident, $n:ident, $q:ident, $e:expr) => {{
 /// 0 add, 1 subtract, 2 multiply, 3 subtract the other way round, 4 divide
 #[inline(always)] fn fo<const O: usize>(x: V, y: V) -> V { match O { 0 => x + y, 1 => x - y, 2 => x * y, 3 => y - x, _ => x / y } }
 #[inline(always)] fn ho<const O: usize>(x: N, y: N) -> N { match O { 0 => x + y, 1 => x - y, 2 => x * y, 3 => y - x, _ => x / y } }
+/// 64-bit products. ARM's vectors have only 32 by 32 bits, so they are put together from three of those.
+#[inline(always)] fn mul(x: U, y: U) -> U {
+    if cfg!(target_arch = "aarch64") {
+        let (xl, yl, xh, yh): (H, H, H, H) = (x.cast(), y.cast(), (x >> U::splat(32)).cast(), (y >> U::splat(32)).cast());
+        xl.cast::<u64>() * yl.cast::<u64>() + ((xh * yl + xl * yh).cast::<u64>() << U::splat(32))
+    } else { x * y }
+}
+/// Quotient or remainder of whole numbers. If all eight of both fit into 53 bits, a division of doubles gives the same.
+#[inline(always)] fn divide<const S: bool, const R: bool>(x: U, y: U) -> U {
+    let (half, all) = (U::splat(1 << 52), U::splat(1 << 53));
+    let small = if S { (x + half).simd_le(all) & (y + half).simd_le(all) } else { x.simd_le(all) & y.simd_le(all) };
+    if small.all() {
+        let (a, b): (V, V) = if S { (x.cast::<i64>().cast(), y.cast::<i64>().cast()) } else { (x.cast::<i64>().cast(), y.cast::<i64>().cast()) };
+        let q = (a / b).trunc();
+        let z = if R { a - q * b } else { q };
+        return z.cast::<i64>().cast();
+    }
+    let (x, y) = (x.to_array(), y.to_array()); let mut z = [0; 8];
+    for l in 0..8 { z[l] = if y[l] == 0 { 0 } else if S { let (a, b) = (x[l] as i64, y[l] as i64); (if R { a.wrapping_rem(b) } else { a.wrapping_div(b) }) as u64 } else if R { x[l] % y[l] } else { x[l] / y[l] }; }
+    U::from_array(z)
+}
+/// As Julia's `min` and `max`: a NaN wins, and -0.0 is below 0.0.
+#[cfg(target_arch = "aarch64")] use std::arch::aarch64::{vmaxq_f64, vminq_f64};
+#[cfg(target_arch = "aarch64")] macro_rules! pairs { ($f:ident, $x:ident, $y:ident) => {{ let (a, b) = ($x.to_array(), $y.to_array()); let mut z = [0.0; 8]; unsafe { for k in 0..4 {
+    let r = $f(std::mem::transmute::<[f64; 2], _>([a[2 * k], a[2 * k + 1]]), std::mem::transmute::<[f64; 2], _>([b[2 * k], b[2 * k + 1]])); let r: [f64; 2] = std::mem::transmute(r); z[2 * k] = r[0]; z[2 * k + 1] = r[1]; } } V::from_array(z) }}; }
+#[cfg(target_arch = "aarch64")] #[inline(always)] fn least(x: V, y: V) -> V { pairs!(vminq_f64, x, y) }
+#[cfg(target_arch = "aarch64")] #[inline(always)] fn most(x: V, y: V) -> V { pairs!(vmaxq_f64, x, y) }
+#[cfg(not(target_arch = "aarch64"))] #[inline(always)] fn least(x: V, y: V) -> V { (x.is_nan() | x.simd_lt(y) | (x.simd_eq(y) & x.is_sign_negative())).select(x, y) }
+#[cfg(not(target_arch = "aarch64"))] #[inline(always)] fn most(x: V, y: V) -> V { (x.is_nan() | x.simd_gt(y) | (x.simd_eq(y) & x.is_sign_positive())).select(x, y) }
+const SIGN: u64 = 1 << 63;
+
 /// 0 add, 1 subtract, 2 multiply, 3 and, 4 or, 5 xor, 6 shift left, 7 shift right, 8 the same with the sign
 #[inline(always)] fn io<const O: usize>(x: U, y: U) -> U {
     match O {
-        0 => x + y, 1 => x - y, 2 => x * y, 3 => x & y, 4 => x | y, 5 => x ^ y,
+        0 => x + y, 1 => x - y, 2 => mul(x, y), 3 => x & y, 4 => x | y, 5 => x ^ y,
         6 => y.simd_lt(U::splat(64)).select(x << (y & U::splat(63)), U::splat(0)),
         7 => y.simd_lt(U::splat(64)).select(x >> (y & U::splat(63)), U::splat(0)),
         _ => (x.cast::<i64>() >> y.simd_min(U::splat(63)).cast::<i64>()).cast::<u64>(),
@@ -89,13 +120,16 @@ unsafe fn cf3<const O: usize, const P: usize, const K: usize>(r: *const *mut u64
 /// `a < b ? c : d` and its like
 unsafe fn sf<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); lanes!(a, n, q, cmpf!(O, f(a, 0, K, q), f(a, 1, K, q)).select(u(a, 2, K, q), u(a, 3, K, q))) } }
 unsafe fn si<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); lanes!(a, n, q, ci::<O>(u(a, 0, K, q), u(a, 1, K, q)).select(u(a, 2, K, q), u(a, 3, K, q))) } }
+/// Eight bits as eight conditions
+#[inline(always)] fn spread(m: u8) -> Mask<i64, 8> { (U::splat(m as u64) & U::from_array([1, 2, 4, 8, 16, 32, 64, 128])).simd_ne(U::splat(0)) }
 /// `bits ? a : b`. The bits are operand 2.
 unsafe fn sel<const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i);
     let m = a.p[2] as *const u8;
-    lanes!(a, n, q, Mask::<i64, 8>::from_bitmask(*m.add(q / 8) as u64).select(u(a, 0, K, q), u(a, 1, K, q)))
+    lanes!(a, n, q, spread(*m.add(q / 8)).select(u(a, 0, K, q), u(a, 1, K, q)))
 } }
 
 macro_rules! one { ($name:ident, $a:ident, $q:ident, $e:expr) => { unsafe fn $name(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let $a = &Args::of::<0>(r, i); lanes!($a, n, $q, $e) } } }; }
+macro_rules! two { ($name:ident, $x:ident, $y:ident, $e:expr) => { unsafe fn $name<const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); lanes!(a, n, q, { let ($x, $y) = (u(a, 0, K, q), u(a, 1, K, q)); $e }) } } }; }
 macro_rules! each2 { ($name:ident, $x:ident, $y:ident, $e:expr) => { unsafe fn $name<const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); let mut q = 0; while q < n {
     let $x = if K & 1 == 1 { a.s[0] } else { *a.p[0].add(q) }; let $y = if K & 2 == 2 { a.s[1] } else { *a.p[1].add(q) }; *a.d.add(q) = $e; q += 1; } } } }; }
 one!(neg, a, q, (-f(a, 0, 0, q)).to_bits());
@@ -128,13 +162,13 @@ one!(ctlz, a, q, col(a, 0, q).leading_zeros());
 one!(cttz, a, q, col(a, 0, q).trailing_zeros());
 one!(bswap, a, q, col(a, 0, q).swap_bytes());
 one!(bitrev, a, q, col(a, 0, q).reverse_bits());
-each2!(sdiv, x, y, if y == 0 { 0 } else { (x as i64).wrapping_div(y as i64) as u64 });
-each2!(udiv, x, y, if y == 0 { 0 } else { x / y });
-each2!(srem, x, y, if y == 0 { 0 } else { (x as i64).wrapping_rem(y as i64) as u64 });
-each2!(urem, x, y, if y == 0 { 0 } else { x % y });
-each2!(fmin, x, y, fmin1(f64::from_bits(x), f64::from_bits(y)).to_bits());
-each2!(fmax, x, y, fmax1(f64::from_bits(x), f64::from_bits(y)).to_bits());
-each2!(copysign, x, y, f64::from_bits(x).copysign(f64::from_bits(y)).to_bits());
+two!(sdiv, x, y, divide::<true, false>(x, y));
+two!(udiv, x, y, divide::<false, false>(x, y));
+two!(srem, x, y, divide::<true, true>(x, y));
+two!(urem, x, y, divide::<false, true>(x, y));
+two!(fmin, x, y, least(V::from_bits(x), V::from_bits(y)).to_bits());
+two!(fmax, x, y, most(V::from_bits(x), V::from_bits(y)).to_bits());
+two!(copysign, x, y, (x & U::splat(!SIGN)) | (y & U::splat(SIGN)));
 each2!(hcopysign, x, y, f32::from_bits(x as u32).copysign(f32::from_bits(y as u32)).to_bits() as u64);
 each2!(hmin, x, y, hmin1(f32::from_bits(x as u32), f32::from_bits(y as u32)).to_bits() as u64);
 each2!(hmax, x, y, hmax1(f32::from_bits(x as u32), f32::from_bits(y as u32)).to_bits() as u64);
@@ -153,7 +187,7 @@ unsafe fn over<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8],
         word |= (over1(O, x, y) as u64) << (q % 64); q += 1; } *a.d.add(w) = word; w += 1; }
 } }
 /// Conditions as numbers 0 and 1, and back
-unsafe fn b2v(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<0>(r, i); let m = a.p[0] as *const u8; lanes!(a, n, q, Mask::<i64, 8>::from_bitmask(*m.add(q / 8) as u64).select(U::splat(1), U::splat(0))) } }
+unsafe fn b2v(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<0>(r, i); let m = a.p[0] as *const u8; lanes!(a, n, q, spread(*m.add(q / 8)).select(U::splat(1), U::splat(0))) } }
 unsafe fn v2b(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<0>(r, i); bits!(a, n, q, col(a, 0, q).simd_ne(U::splat(0))) } }
 unsafe fn splat(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<1>(r, i); lanes!(a, n, q, U::splat(a.s[0])) } }
 /// `s0 + lane * s1`
