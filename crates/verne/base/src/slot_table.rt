@@ -1,0 +1,542 @@
+//! `Dict`'s open-addressing table (#2042, `specs/SlotTable.antt`, docs/design/collections.md §5.2),
+//! transcribed from base/dict.jl at v1.14.0-rc1: home slots, short hashes, linear probing, tombstones,
+//! growth and `rehash!`, deletion's cleanup, `skip_deleted`, `pop!`, `empty!` and `sizehint!`. A slot holds
+//! its metadata byte and its entry's handle, which the caller maps to a key and a value; a key enters as
+//! its `hash` word, and the caller's `EntryMatch` compares it (`key === k || isequal(key, k)`). So the slot
+//! layout, and with it iteration order, is Julia's for any key type whose hash is (ADR 0008).
+
+use core::marker::Model;
+
+ghost { use Rattle.base.specs.SlotTable as st };
+ghost { from native.List use length, replicate, set };
+ghost { from std.Option use some, none };
+ghost { from Prim.Native.Nat use ◌^◌ };
+
+/// A table: `Dict`'s fields (dict.jl:65-75), with `ents` for `keys` and `vals` (`st.Tab`). Slot `j` is
+/// place `j - 1`.
+#[derive(Drop)]
+pub struct Table {
+    pub slots: Vec<u8>,
+    pub ents: Vec<u32>,
+    pub ndel: u64,
+    pub count: u64,
+    pub age: u64,
+    pub idxfloor: u64,
+    pub maxprobe: u64,
+    pub popcursor: u64,
+}
+
+impl Model for Table {
+    ghost Value = { st.Tab };
+    ghost Table = {
+        λ slots ents ndel count age idxfloor maxprobe popcursor. record { slots = slots; ents = ents; ndel = ndel;
+          count = count; age = age; idxfloor = idxfloor; maxprobe = maxprobe; popcursor = popcursor }
+    };
+}
+
+/// The hash of the key an entry holds: Julia's one-argument `hash(k)`.
+pub trait EntryHash {
+    ghost hash_of: { Self → ℕ → ℕ };
+
+    fn entry_hash(&self, e: u32) -> u64
+        ensures { result ≡ hash_of self.now e };
+}
+
+/// Whether an entry holds the key being looked for: `key === k || isequal(key, k)`.
+pub trait EntryMatch {
+    ghost hit: { Self → ℕ → Bool };
+
+    fn entry_hit(&self, e: u32) -> bool
+        ensures { result ≡ hit self.now e };
+}
+
+/// What `ht_keyindex2_shorthash!` finds for a key (`st.probe`): its slot, a free slot and the new
+/// `maxprobe`, or no room within `maxallowed`.
+#[derive(Drop)]
+pub enum Probe {
+    Found(u64),
+    Free(u64, u64),
+    Full,
+}
+
+/// What an insert did: the entry of an equal key already there (the caller writes the new key and value
+/// into it), or the new entry added.
+#[derive(Drop)]
+pub enum Placed {
+    Existing(u32),
+    Added,
+}
+
+/// The largest table (`st.max_slots`); a larger one is out of memory.
+pub const MAX_SLOTS: u64 = 1099511627776;
+
+/// `Dict{K,V}()` (`st.fresh`).
+pub fn fresh() -> Table
+    ensures { result ≡ st.fresh }
+{
+    Table { slots: Vec::new(), ents: Vec::new(), ndel: 0, count: 0, age: 0, idxfloor: 1, maxprobe: 0, popcursor: 1 }
+}
+
+/// Slot `j`'s byte, 0 past the end (`st.at`).
+fn byte_at(ss: &[u8], j: u64) -> u64
+    ensures { result ≡ st.at ss.now j }
+    ensures byte { result < 2 ^ 8 }
+{
+    let p = if j == 0 { 0 } else { j - 1 };
+    if p < ss.len() as u64 { ss[p as usize] as u64 } else { 0 }
+}
+
+/// Slot `j`'s entry, 0 past the end.
+fn ent_at(es: &[u32], j: u64) -> u32
+    ensures { result ≡ st.at es.now j }
+{
+    let p = if j == 0 { 0 } else { j - 1 };
+    if p < es.len() as u64 { es[p as usize] } else { 0 }
+}
+
+/// Slot `j`'s byte set to `b` (nothing past the end).
+fn set_byte(ss: &mut Vec<u8>, j: u64, b: u8)
+    ensures { ss.new ≡ set ss.old (j - 1) b }
+{
+    let p = if j == 0 { 0 } else { j - 1 };
+    if p < ss.len() as u64 {
+        ss[p as usize] = b;
+    }
+}
+
+/// Slot `j`'s entry set to `e` (nothing past the end).
+fn set_ent(es: &mut Vec<u32>, j: u64, e: u32)
+    ensures { es.new ≡ set es.old (j - 1) e }
+{
+    let p = if j == 0 { 0 } else { j - 1 };
+    if p < es.len() as u64 {
+        es[p as usize] = e;
+    }
+}
+
+/// `age += 1`, a `UInt` (`st.inc`).
+fn inc(a: u64) -> u64
+    ensures { result ≡ st.inc a }
+{
+    a.wrapping_add(1)
+}
+
+/// The slot after `j`, round a table of `sz` slots (`st.nxt`).
+pub fn nxt(sz: u64, j: u64) -> u64
+    ensures { result ≡ st.nxt sz j }
+    ensures in_table { 0 < sz → 1 ≤ result × result ≤ sz }
+{
+    if sz == 0 { j } else { j % sz + 1 }
+}
+
+/// The slot before `j` (`st.prv`).
+fn prv(sz: u64, j: u64) -> u64
+    ensures { result ≡ st.prv sz j }
+{
+    if j == 1 { sz } else if j == 0 { 0 } else { j - 1 }
+}
+
+/// `hashindex` (dict.jl:128-133): a key's home slot (`st.hashindex`).
+pub fn hashindex(hk: u64, sz: u64) -> u64
+    ensures { result ≡ st.hashindex hk sz }
+    ensures in_table { 0 < sz → 1 ≤ result × result ≤ sz }
+{
+    if sz == 0 { 1 } else { hk % sz + 1 }
+}
+
+/// `_shorthash7` (dict.jl:123): the top 7 bits of a hash, with the high bit set (`st.shorthash7`).
+pub fn shorthash7(hk: u64) -> u8
+    ensures { result ≡ st.shorthash7 hk }
+{
+    ((hk >> 57) + 128) as u8
+}
+
+/// `_tablesz` (abstractdict.jl:587): 16, or the least power of two at least `x` (`st.tablesz`).
+pub fn tablesz(x: u128) -> u128
+    requires { x < 2 ^ 66 }
+    ensures { result ≡ st.tablesz x }
+    ensures at_least { 16 ≤ result }
+{
+    if x < 16 {
+        return 16;
+    }
+    let mut p: u128 = 16;
+    let mut k: u32 = 64;
+    while k > 0 && p < x {
+        p *= 2;
+        k -= 1;
+    }
+    p
+}
+
+/// `max(16, sz >> 6)` (dict.jl:308, `st.maxallowed`).
+fn maxallowed(sz: u64) -> u64
+    ensures { result ≡ st.maxallowed sz }
+{
+    if sz / 64 < 16 { 16 } else { sz / 64 }
+}
+
+/// `ht_keyindex` (dict.jl:241-263): the slot of the key whose hash is `hk`, or 0 (`st.find`).
+pub fn find<M: EntryMatch>(t: &Table, hk: u64, m: &M) -> u64
+    ensures { result ≡ st.find (M-EntryMatch.hit m.now) t.now hk }
+{
+    let sz = t.slots.len() as u64;
+    if t.count == 0 {
+        return 0;
+    }
+    let sh = shorthash7(hk) as u64;
+    let mut j = hashindex(hk, sz);
+    let mut k = t.maxprobe;
+    'scan: loop {
+        let b = byte_at(&t.slots, j);
+        if b == 0 {
+            return 0;
+        }
+        if (b == sh) & m.entry_hit(ent_at(&t.ents, j)) {
+            return j;
+        }
+        if k == 0 {
+            return 0;
+        }
+        k -= 1;
+        j = nxt(sz, j);
+    }
+}
+
+/// `ht_keyindex2_shorthash!`'s second loop (dict.jl:304-316, `st.probe2`).
+fn probe2(ss: &[u8], sz: u64, j0: u64, iter0: u128, r0: u64) -> Probe
+    requires { (r0 ≡ 0) ⊎ (iter0 + r0 ≤ st.maxallowed sz) }
+    ensures { result ≡ st.probe2 ss.now sz j0 iter0 r0 }
+{
+    let mut j = j0;
+    let mut iter = iter0;
+    let mut r = r0;
+    while r > 0 {
+        if byte_at(ss, j) < 128 {
+            return Probe::Free(j, iter as u64);
+        }
+        j = nxt(sz, j);
+        iter += 1;
+        r -= 1;
+    }
+    Probe::Full
+}
+
+/// `ht_keyindex2_shorthash!`'s first loop (dict.jl:282-302), then its second: where the key whose hash is
+/// `hk` is, or would go (`st.probe`). The table has slots.
+pub fn probe<M: EntryMatch>(t: &Table, hk: u64, m: &M) -> Probe
+    ensures { result ≡ st.probe (M-EntryMatch.hit m.now) t.now hk }
+{
+    let sz = t.slots.len() as u64;
+    let sh = shorthash7(hk) as u64;
+    let mp = t.maxprobe;
+    let mut j = hashindex(hk, sz);
+    let mut k = mp;
+    let mut avail: u64 = 0;
+    'scan: loop {
+        let b = byte_at(&t.slots, j);
+        if b == 0 {
+            return Probe::Free(if avail == 0 { j } else { avail }, mp);
+        }
+        if (b == sh) & m.entry_hit(ent_at(&t.ents, j)) {
+            return Probe::Found(j);
+        }
+        if (b == 127) & (avail == 0) {
+            avail = j;
+        }
+        if k == 0 {
+            if avail != 0 {
+                return Probe::Free(avail, mp);
+            }
+            let ma = maxallowed(sz) as u128;
+            let first = (mp as u128) + 1;
+            let r = if first < ma { (ma - first) as u64 } else { 0 };
+            return probe2(&t.slots, sz, nxt(sz, j), first, r);
+        }
+        k -= 1;
+        j = nxt(sz, j);
+    }
+}
+
+/// `rehash!`'s placing (dict.jl:167-170): the first empty slot from `j`, `sz` steps at most (`st.place`).
+fn place(ss: &[u8], sz: u64, j0: u64) -> u64
+    ensures { result ≡ st.place ss.now sz j0 sz }
+    ensures in_table { 0 < sz → 1 ≤ j0 → j0 ≤ sz → 1 ≤ result × result ≤ sz }
+{
+    let mut j = j0;
+    let mut k = sz;
+    while k > 0 {
+        if byte_at(ss, j) == 0 {
+            return j;
+        }
+        j = nxt(sz, j);
+        k -= 1;
+    }
+    j
+}
+
+/// Old slot `i` moved into `acc`, a table of `nsz` slots (dict.jl:163-176): its byte kept, its probe
+/// distance into `maxprobe` (`st.move`).
+fn move_one<H: EntryHash>(acc: &mut Table, nsz: u64, olds: &[u8], oldes: &[u32], i: u64, hs: &H)
+    requires { 16 ≤ nsz }
+    ensures { acc.new ≡ st.move (H-EntryHash.hash_of hs.now) olds.now oldes.now nsz i acc.old }
+{
+    let b = byte_at(olds, i);
+    if b >= 128 {
+        let e = ent_at(oldes, i);
+        let i0 = hashindex(hs.entry_hash(e), nsz);
+        let ix = place(&acc.slots, nsz, i0);
+        let pr = ((ix as u128 + nsz as u128 - i0 as u128) % nsz as u128) as u64;
+        if acc.maxprobe < pr {
+            acc.maxprobe = pr;
+        }
+        set_byte(&mut acc.slots, ix, b as u8);
+        set_ent(&mut acc.ents, ix, e);
+        acc.count = acc.count.saturating_add(1);
+    }
+}
+
+/// `rehash!(h, newsz)` (dict.jl:139-194): the full slots moved in slot order into `tablesz(newsz)` slots,
+/// each keeping its byte; false, and the table as it was, past `MAX_SLOTS` (`st.rehash`).
+pub fn rehash<H: EntryHash>(t: &mut Table, newsz: u128, hs: &H) -> bool
+    requires { newsz < 2 ^ 66 }
+    ensures { st.rehash (H-EntryHash.hash_of hs.now) t.old newsz ≡ st.kept result t.new }
+{
+    let big = tablesz(newsz);
+    if big > MAX_SLOTS as u128 {
+        return false;
+    }
+    let nsz = big as u64;
+    if t.count == 0 {
+        t.slots = vec![0u8; nsz as usize];
+        t.ents = vec![0u32; nsz as usize];
+        t.ndel = 0;
+        t.maxprobe = 0;
+        t.age = inc(t.age);
+        t.idxfloor = 1;
+        t.popcursor = 1;
+        return true;
+    }
+    let mut acc = Table {
+        slots: vec![0u8; nsz as usize],
+        ents: vec![0u32; nsz as usize],
+        ndel: 0,
+        count: 0,
+        age: 0,
+        idxfloor: 0,
+        maxprobe: 0,
+        popcursor: 0,
+    };
+    let osz = t.slots.len() as u64;
+    let mut i: u64 = 1;
+    while i <= osz {
+        move_one(&mut acc, nsz, &t.slots, &t.ents, i, hs);
+        i += 1;
+    }
+    let Table { slots: ns, ents: ne, ndel: _, count: cnt, age: _, idxfloor: _, maxprobe: mp, popcursor: _ } = acc;
+    t.slots = ns;
+    t.ents = ne;
+    t.count = cnt;
+    t.maxprobe = mp;
+    t.ndel = 0;
+    t.age = inc(inc(t.age));
+    t.idxfloor = 1;
+    t.popcursor = 1;
+    true
+}
+
+/// `_setindex!`'s writes (dict.jl:327-337): entry `e` into the free slot `j` with byte `sh` (`st.put`).
+fn put(t: &mut Table, j: u64, sh: u8, e: u32)
+    ensures { t.new ≡ st.put t.old j sh e }
+{
+    if (byte_at(&t.slots, j) == 127) & (t.ndel > 0) {
+        t.ndel -= 1;
+    }
+    set_byte(&mut t.slots, j, sh);
+    set_ent(&mut t.ents, j, e);
+    t.count = t.count.saturating_add(1);
+    t.age = inc(t.age);
+    if j < t.idxfloor {
+        t.idxfloor = j;
+    }
+}
+
+/// The growth check after an insert (dict.jl:339-344): more than 2/3 full, tombstones counted (`st.settle`).
+fn settle<H: EntryHash>(t: &mut Table, hs: &H) -> bool
+    ensures { st.settle (H-EntryHash.hash_of hs.now) t.old ≡ st.kept result t.new }
+{
+    let c = t.count as u128;
+    if (t.slots.len() as u128) * 2 < (c + t.ndel as u128) * 3 {
+        let grown = if 64000 < c { c * 2 } else if c * 4 < 4 { 4 } else { c * 4 };
+        return rehash(t, grown, hs);
+    }
+    true
+}
+
+/// `setindex!(h, v, key)` (dict.jl:358-370) through `ht_keyindex2_shorthash!` (dict.jl:270-322), for the
+/// key whose hash is `hk`, entered as `e` (`st.insert`): `Existing` with the entry of an equal key, or
+/// `Added`; none when the table can't grow. `hs` must already give `e`'s hash, `hk`: growing after the
+/// insertion rehashes `e` too.
+pub fn insert<H: EntryHash, M: EntryMatch>(t: &mut Table, hk: u64, e: u32, m: &M, hs: &H) -> Option<Placed>
+    ensures { st.insert (H-EntryHash.hash_of hs.now) (M-EntryMatch.hit m.now) hk e t.old ≡ st.pack result t.new }
+{
+    let sh = shorthash7(hk);
+    let mut f: u32 = 64;
+    while f > 0 {
+        f -= 1;
+        let sz = t.slots.len() as u64;
+        if sz == 0 {
+            if !rehash(t, 4, hs) {
+                return None;
+            }
+            let j = hashindex(hk, t.slots.len() as u64);
+            put(t, j, sh, e);
+            if !settle(t, hs) {
+                return None;
+            }
+            return Some(Placed::Added);
+        }
+        match probe(t, hk, m) {
+            Probe::Found(j) => {
+                t.age = inc(t.age);
+                return Some(Placed::Existing(ent_at(&t.ents, j)));
+            }
+            Probe::Free(j, mp) => {
+                t.maxprobe = mp;
+                put(t, j, sh, e);
+                if !settle(t, hs) {
+                    return None;
+                }
+                return Some(Placed::Added);
+            }
+            Probe::Full => {
+                let grown = if 64000 < t.count { (sz as u128) * 2 } else { (sz as u128) * 4 };
+                if !rehash(t, grown, hs) {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `_delete!`'s cleanup (dict.jl:640-646): slot `j` emptied, then each tombstone just before it; the number
+/// emptied (`st.clear_back … 0 sz`).
+fn clear_back(ss: &mut Vec<u8>, sz: u64, j0: u64) -> u64
+    ensures { st.clear_back ss.old sz j0 0 sz ≡ (ss.new, result) }
+{
+    let mut j = j0;
+    let mut c: u64 = 0;
+    let mut k = sz;
+    while k > 0 {
+        set_byte(ss, j, 0);
+        j = prv(sz, j);
+        c += 1;
+        k -= 1;
+        if byte_at(ss, j) != 127 {
+            return c;
+        }
+    }
+    c
+}
+
+/// `_delete!(h, j)` (dict.jl:631-656, `st.delete_at`).
+pub fn delete_at(t: &mut Table, j: u64)
+    ensures { t.new ≡ st.delete_at t.old j }
+{
+    let sz = t.slots.len() as u64;
+    if byte_at(&t.slots, nxt(sz, j)) == 0 {
+        let c = clear_back(&mut t.slots, sz, j);
+        let nd = t.ndel.saturating_add(1);
+        t.ndel = if nd < c { 0 } else { nd - c };
+    } else {
+        set_byte(&mut t.slots, j, 127);
+        t.ndel = t.ndel.saturating_add(1);
+    }
+    t.count = if t.count == 0 { 0 } else { t.count - 1 };
+    t.age = inc(t.age);
+}
+
+/// `delete!(h, key)` (dict.jl:681-687, `st.delete`).
+pub fn delete<M: EntryMatch>(t: &mut Table, hk: u64, m: &M)
+    ensures { t.new ≡ st.delete (M-EntryMatch.hit m.now) t.old hk }
+{
+    let j = find(t, hk, m);
+    if j != 0 {
+        delete_at(t, j);
+    }
+}
+
+/// `skip_deleted(h, i)` (dict.jl:689-697): the first full slot from `i` (from 1 for 0), or 0 (`st.skip`).
+pub fn skip_deleted(ss: &[u8], i: u64) -> u64
+    ensures { result ≡ st.skip ss.now i }
+    ensures bounded { result ≤ length ss.now }
+{
+    let mut j = if i == 0 { 1 } else { i };
+    let n = ss.len() as u64;
+    let mut k = if n + 1 < j { 0 } else { n + 1 - j };
+    while k > 0 {
+        if byte_at(ss, j) >= 128 {
+            return j;
+        }
+        j += 1;
+        k -= 1;
+    }
+    0
+}
+
+/// `pop!(h)` (dict.jl:620-629): the entry of the first full slot from `popcursor` (else from `idxfloor`,
+/// which moves up to it), deleted; none when the table is empty (`st.pop`).
+pub fn pop(t: &mut Table) -> Option<u32>
+    ensures { st.pop t.old ≡ st.pack_pop result t.new }
+{
+    if t.count == 0 {
+        return None;
+    }
+    let mut idx = skip_deleted(&t.slots, t.popcursor);
+    if idx == 0 {
+        idx = skip_deleted(&t.slots, t.idxfloor);
+        if idx != 0 {
+            t.idxfloor = idx;
+        }
+    }
+    if idx == 0 {
+        return None;
+    }
+    t.popcursor = idx + 1;
+    let e = ent_at(&t.ents, idx);
+    delete_at(t, idx);
+    Some(e)
+}
+
+/// `empty!(h)` (dict.jl:224-238): every slot empty, the size kept (`st.empty`).
+pub fn empty(t: &mut Table)
+    ensures { t.new ≡ st.empty t.old }
+{
+    let sz = t.slots.len();
+    t.slots = vec![0u8; sz];
+    t.ndel = 0;
+    t.count = 0;
+    t.maxprobe = 0;
+    t.age = inc(t.age);
+    t.idxfloor = if sz == 0 { 1 } else { sz as u64 };
+    t.popcursor = 1;
+}
+
+/// `sizehint!(d, n; shrink)` (dict.jl:196-204), `maxv` the key type's `max_values` (`st.sizehint`).
+pub fn sizehint<H: EntryHash>(t: &mut Table, n: u64, maxv: u64, shrink: bool, hs: &H) -> bool
+    ensures { st.sizehint (H-EntryHash.hash_of hs.now) t.old n maxv shrink ≡ st.kept result t.new }
+{
+    let lo = if n < t.count { t.count } else { n };
+    let capped = if maxv < lo { maxv } else { lo };
+    let want = tablesz((3 * (capped as u128) + 1) / 2);
+    let oldsz = t.slots.len() as u128;
+    let same = if shrink { want == oldsz } else { want <= oldsz };
+    if same {
+        return true;
+    }
+    rehash(t, want, hs)
+}
+
+#[cfg(test)]
+mod tests;

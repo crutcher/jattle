@@ -246,9 +246,30 @@ export function genCharWord(c: Choices): bigint {
   return bs.reduce((w, x) => (w << 8n) | BigInt(x), 0n);
 }
 
+/** `dict`'s key type (#2042): 0 for `Int64`, 1 for `String`. */
+export function genDictKind(c: Choices): bigint {
+  return c.draw(1);
+}
+
+/** How many operations `dict` runs: none, a few, past the first growths (11 and 43 keys), or up to 240. */
+export function genDictLen(c: Choices): bigint {
+  if (c.draw(1) !== 0n) return at([0n, 1n, 2n, 10n, 11n, 12n, 43n, 44n, 100n, 240n], c.draw(9));
+  return c.draw(240);
+}
+
+/** 240 words, each naming one of `dict`'s operations by its low byte (see base.jl's `dict_run`). */
+export function genDictOps(c: Choices): bigint {
+  let sum = 0n;
+  for (let k = 0n; k < 240n; k++) sum += c.draw((1n << 64n) - 1n) << (64n * k);
+  return sum;
+}
+
 /** base's own generators; `f64bits`, `intnear` and `f64print`, which eval's use too, are `common.ts`'s. */
 export const GENERATORS: Record<string, Generator> = {
   f64round: genF64Round,
+  dkind: genDictKind,
+  dlen: genDictLen,
+  dops: genDictOps,
   f64narrow: genF64Narrow,
   f64fma: genF64Fma,
   shiftcount: genShiftCount,
@@ -341,6 +362,7 @@ export const CRATE: Crate = {
     hashpair: ["intnear", "f64bits", "hseed"],
     hashset: ["tuplen", "limbs", "hseed"],
     hashdict: ["tuplen", "limbs", "hseed"],
+    dict: ["dkind", "dlen", "dops"],
     ishl: ["word", "shiftcount"],
     isshr: ["word", "shiftcount"],
     iushr: ["word", "shiftcount"],

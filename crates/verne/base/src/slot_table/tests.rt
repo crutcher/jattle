@@ -1,0 +1,119 @@
+//! The slot table (#2042) against `Dict{Int,Int}` in Julia 1.14.0-rc1: slots, counters, lookups, deletions
+//! and `pop!` after inserting the keys 0 to 11. The difftest (`dict`) runs random sequences.
+
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+
+use crate::hashing::{hash_uint64, HASH_SEED};
+use crate::slot_table::{delete, find, fresh, insert, pop, tablesz, EntryHash, EntryMatch, Placed, Table};
+
+ghost { use Rattle.base.specs.Hashing as hs };
+ghost { from native.Bool use eqb };
+
+/// Entry `e` holds the `Int64` key `e`.
+#[derive(Drop)]
+struct Own {}
+
+impl EntryHash for Own {
+    ghost hash_of = { λ s e. hs.hash_uint64 e 13679853920966426665 };
+
+    fn entry_hash(&self, e: u32) -> u64 {
+        hash_uint64(e as u64, HASH_SEED)
+    }
+}
+
+/// Looks for the key `k`.
+#[derive(Drop)]
+struct Key {
+    k: u32,
+}
+
+impl EntryMatch for Key {
+    ghost hit = { λ s e. eqb e s.k };
+
+    fn entry_hit(&self, e: u32) -> bool {
+        e == self.k
+    }
+}
+
+/// The table after `d[k] = 0` for `k` in `0:11`; false if an insertion didn't add.
+fn twelve() -> (Table, bool) {
+    let mut t = fresh();
+    let mut ok = true;
+    for k in 0..12u32 {
+        match insert(&mut t, hash_uint64(k as u64, HASH_SEED), k, &Key { k: k }, &Own {}) {
+            Some(Placed::Added) => {}
+            _ => ok = false,
+        }
+    }
+    (t, ok)
+}
+
+/// `(count, ndel, maxprobe, age, idxfloor, popcursor)`.
+fn counters(t: &Table) -> Vec<u64> {
+    vec![t.count, t.ndel, t.maxprobe, t.age, t.idxfloor, t.popcursor]
+}
+
+#[test]
+#[partial]
+fn twelve_keys_lay_out_as_julia_does() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let (t, ok) = twelve();
+        expect_that_pure!(log, ok, eq(true));
+        // d.slots and d.keys (a key's entry is the key; an empty slot's is 0); the eleventh key grew the table
+        // to 64 slots. Iteration meets the keys 3, 2, 1, 4, 5, 6, 8, 7, 10, 11, 0, 9.
+        expect_that_pure!(log, t.slots.clone(), eq(vec![252, 174, 0, 223, 216, 166, 244, 0, 0, 0, 0, 159, 0, 195, 187, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 138, 0, 0, 145, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 237, 0]));
+        expect_that_pure!(log, t.ents.clone(), eq(vec![3, 2, 0, 1, 4, 5, 6, 0, 0, 0, 0, 8, 0, 7, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 9, 0]));
+        // (count, ndel, maxprobe, age, idxfloor, popcursor)
+        expect_that_pure!(log, counters(&t), eq(vec![12, 0, 3, 15, 1, 1]));
+        // Base.ht_keyindex(d, 5) and (d, 40): 0 for a key that isn't there (Julia's -1).
+        expect_that_pure!(log, find(&t, hash_uint64(5, HASH_SEED), &Key { k: 5 }), eq(6));
+        expect_that_pure!(log, find(&t, hash_uint64(40, HASH_SEED), &Key { k: 40 }), eq(0));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn deletions_and_pop_clear_as_julia_does() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let (mut t, _) = twelve();
+        // delete!(d, 3) leaves a tombstone (slot 2 is full); delete!(d, 11) empties its slot.
+        delete(&mut t, hash_uint64(3, HASH_SEED), &Key { k: 3 });
+        delete(&mut t, hash_uint64(11, HASH_SEED), &Key { k: 11 });
+        expect_that_pure!(log, t.slots.clone(), eq(vec![127, 174, 0, 223, 216, 166, 244, 0, 0, 0, 0, 159, 0, 195, 187, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 145, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 237, 0]));
+        expect_that_pure!(log, counters(&t), eq(vec![10, 1, 3, 17, 1, 1]));
+        // pop!(d) is 2 => 0, from slot 2; slot 3 is empty, so the tombstone before it goes too.
+        expect_that_pure!(log, pop(&mut t), eq(Some(2)));
+        expect_that_pure!(log, counters(&t), eq(vec![9, 0, 3, 18, 1, 3]));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn sizes_round_as_julia_does() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // Base._tablesz.(0, 1, 16, 17, 44, 64, 65)
+        expect_that_pure!(log, vec![tablesz(0), tablesz(1), tablesz(16), tablesz(17)], eq(vec![16, 16, 16, 32]));
+        expect_that_pure!(log, vec![tablesz(44), tablesz(64), tablesz(65)], eq(vec![64, 64, 128]));
+        Ok(())
+    }).finish()
+}

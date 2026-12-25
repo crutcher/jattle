@@ -51,6 +51,13 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
   - `hashtup n v h`: `hash` of the tuple of `n` `Int64` words of `v`, the lowest first; `hashset n v h` and
     `hashdict n v h`: of the `Set` of those words and the `Dict(k => ~k)` over them (repeats collapse);
     `hashpair a b h`: of `i64(a) => f64(b)`
+  - `dict strs n v` (#2042): a `Dict` with `Int64` keys (`String` keys when `strs` isn't 0) after the
+    operations that `n` words of `v` name, the lowest first. A word's low byte `b` picks an insertion
+    (`b % 16` up to 8, 15, or 14 when `(w >> 8) % 8` isn't 0), a deletion (9 to 11), `sizehint!` of
+    `(w >> 8) % 100` with `shrink` from bit 16 (12), `pop!` (13) or `empty!` (14); the key is `w >> 8` when
+    `b ≥ 192`, else `(w >> 8) % 48`, and the `String` key numbered `k` is `k`'s bytes, the lowest first, up to
+    its highest that isn't 0. It writes the slot bytes in hex (`-` for none), the keys of the full slots in
+    slot order (`-` for none), then `count`, `ndel`, `maxprobe`, `age` and `idxfloor`
 - **Output:** the result as a word in hex (a float's bits), `1` or `0` for `ilt`, `bpow`, `havefma` and the float
   comparisons, `skip` for `ftwomul` of a NaN product, two words for `hashsym`, or `DivideError`, `DomainError` or `InexactError`.
 - **A line of fewer than three words gives no output line,** so the answers no longer line up with
