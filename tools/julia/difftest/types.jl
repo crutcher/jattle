@@ -209,6 +209,9 @@ end
 function open_body(bs, vars)
     n = length(vars)
     os = Any[]
+    # Inner binders (#1518): 112 + c opens one with bound code `c`, 79 is the innermost open one, 127
+    # closes it over the top; a program that leaves one open doesn't read.
+    inner = TypeVar[]
     for b in bs
         kind, m = b ÷ 16, Int(b % 16)
         if b < 16
@@ -217,6 +220,15 @@ function open_body(bs, vars)
             push!(os, UnitRange{Int64})
         elseif 80 <= b < 80 + n
             push!(os, vars[b - 79])
+        elseif 112 <= b <= 116
+            push!(inner, binders_of([b - 112])[1])
+            inner[end] = TypeVar(Symbol("U", length(inner)), inner[end].lb, inner[end].ub)
+        elseif b == 79
+            isempty(inner) || push!(os, inner[end])
+        elseif b == 127
+            (isempty(inner) || isempty(os)) && continue
+            v = pop!(inner)
+            push!(os, UnionAll(v, pop!(os)))
         elseif b == 96
             isempty(os) && return nothing
             push!(os, AbstractVector{pop!(os)})
@@ -237,7 +249,7 @@ function open_body(bs, vars)
             push!(os, Tuple{xs[1:m]..., Vararg{xs[end]}})
         end
     end
-    isempty(os) ? nothing : os[end]
+    (isempty(os) || !isempty(inner)) ? nothing : os[end]
 end
 
 # One side of `subopen`: `n` (from `lo` to 2), the binders' bound codes, and an open program for the
@@ -350,6 +362,8 @@ const OPS = Dict(
     "gnorm" => gnorm_of,
     # `<:` with ∀ variables on the left (#1385).
     "subopen" => subopen_of,
+    # The same, on programs aimed at inner ∀s (#1518).
+    "subinner" => subopen_of,
     # A run of binders' values guessed by `sub_env`, against Julia's static parameters (#1230).
     "subenv" => subenv_of,
     # Unions and tuples of builtins, nested, in normal form and printed.

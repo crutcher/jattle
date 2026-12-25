@@ -21,7 +21,8 @@ use base::values::Value;
 use dispatch::{dispatch, Dispatched, Entry};
 use types::layout::layout_of;
 use base::print::push_decimal;
-use types::{builtins, intern, Node};
+use types::{builtins, intern, Decl, Node, Param};
+use types::templates::{builtin_supers, instantiate, Instance};
 
 /// Leaf `b` (0 to 15): a builtin, `Any`, `Union{}`, or a kind.
 fn leaf(b: u8) -> Node {
@@ -419,16 +420,39 @@ fn wrap_binders(store: &mut Vec<Node>, g: &mut Vec<GNode>, codes: &[u8], body: u
 /// (80 + k, its `BVar` counted from the innermost of `n`), the union of the top `m` (16 + m, m from 2
 /// to 4; `Union{x}` is `x`, so 17 changes nothing), a tuple of the top `m` (32 + m, m up to 4), a tuple
 /// of the top `m` and a `Vararg` of the one above them (48 + m, m up to 3), `Type{top}` (64, #1240) and
-/// `AbstractVector{top}` (96). Gives the body's handle in `g`.
+/// `AbstractVector{top}` (96). Inner binders (#1518): 112 + c opens one with bound code `c` (`bounds`),
+/// 79 is the innermost open one, and 127 closes it over the top (`top where U`); a program that leaves
+/// one open doesn't read. Gives the body's handle in `g`.
 fn build_open(prog: &[u8], n: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) -> Option<u32> {
     let mut stack: Vec<u32> = Vec::new();
+    // The inner binders open (#1518), innermost last, by their bound codes.
+    let mut inner: Vec<u8> = Vec::new();
     for &b in prog {
         let (kind, m) = (b / 16, (b % 16) as usize);
         let node = if b < 16 || b == 66 {
             let h = if b == 66 { intern(store, Node::Nominal(UNITRANGE_INT64)) } else { intern(store, leaf(b)) };
             GNode::Closed(h as u32)
         } else if (b >= 80) && ((b - 80) as usize) < n {
-            GNode::BVar((n - 1 - (b - 80) as usize) as u32)
+            GNode::BVar((inner.len() + n - 1 - (b - 80) as usize) as u32)
+        } else if (b >= 112) && (b <= 116) {
+            inner.push(b - 112);
+            continue;
+        } else if b == 79 {
+            if inner.is_empty() {
+                continue;
+            }
+            GNode::BVar(0)
+        } else if b == 127 {
+            if inner.is_empty() || stack.is_empty() {
+                continue;
+            }
+            let body = stack.pop()?;
+            let code = inner.pop()?;
+            let (l, u) = bounds(store, code);
+            let lc = intern_g(g, GNode::Closed(l)) as u32;
+            let uc = intern_g(g, GNode::Closed(u)) as u32;
+            let name = vec![b'U', b'1' + inner.len() as u8];
+            GNode::All(name, lc, uc, body)
         } else if b == 96 {
             let t = stack.pop()?;
             GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t), GArg::GInt(1)])
@@ -457,6 +481,9 @@ fn build_open(prog: &[u8], n: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) 
         };
         let h = intern_g(g, node);
         stack.push(u32::try_from(h).ok()?);
+    }
+    if !inner.is_empty() {
+        return None;
     }
     stack.last().copied()
 }
@@ -512,6 +539,26 @@ fn subenv_op(prog: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// The declarations `subopen` reads with (#1518): the builtins, and `AbstractVector{L}` and
+/// `AbstractVector{AbstractVector{L}}` made (`instantiate`) for `L` among `Int64`, `Integer`, `Bool` and
+/// `Float64`, so a closing of either finds its instance.
+fn subopen_decls(store: &mut Vec<Node>) -> Vec<Decl> {
+    let mut ds = builtins();
+    let mut tg: Vec<GNode> = Vec::new();
+    let supers = builtin_supers(&mut tg);
+    let leaves: Vec<u32> = vec![INT64, INTEGER, BOOL, FLOAT64];
+    let mut i: usize = 0;
+    while i < leaves.len() {
+        let ps = vec![Param::Declared(leaves[i]), Param::IntValue(1)];
+        if let Instance::Found(d) = instantiate(8, store, &mut ds, &tg, &supers, TYPENAME_ABSTRACTARRAY, &ps) {
+            let ps2 = vec![Param::Declared(d), Param::IntValue(1)];
+            let _ = instantiate(8, store, &mut ds, &tg, &supers, TYPENAME_ABSTRACTARRAY, &ps2);
+        }
+        i += 1;
+    }
+    ds
+}
+
 /// One side of `subopen`: `n` (from `min` to 2), each binder's bound code, outermost first, and an open
 /// program for the body (`build_open`); the body wrapped in its binders.
 fn open_side(p: &[u8], min: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) -> Option<u32> {
@@ -528,12 +575,12 @@ fn open_side(p: &[u8], min: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) ->
 /// right side (0 to 2 binders). Prints `yes` where `gsearch::search_open` shows `a <: b`, `refused` where
 /// it gives up, `error` for a program it can't read.
 fn subopen_op(prog: &[u8], out: &mut Vec<u8>) {
-    let ds = builtins();
     let Some(sep) = prog.iter().position(|&b| b == 255) else {
         out.extend_from_slice(b"error");
         return
     };
     let mut store: Vec<Node> = Vec::new();
+    let ds = subopen_decls(&mut store);
     let mut g: Vec<GNode> = Vec::new();
     let Some(a) = open_side(&prog[..sep], 1, &mut store, &mut g) else {
         out.extend_from_slice(b"error");
@@ -708,7 +755,7 @@ fn respond(src: &[u8]) -> Vec<u8> {
             dispatch_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else if op == b"subenv" {
             subenv_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
-        } else if op == b"subopen" {
+        } else if (op == b"subopen") | (op == b"subinner") {
             subopen_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else if op == b"gnorm" {
             gnorm_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);

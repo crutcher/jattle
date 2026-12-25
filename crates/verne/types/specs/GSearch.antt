@@ -33,7 +33,7 @@ from std.Path use refl, ◌≡◌
 from Rattle.types.types use Node, Decl, gstore-GNode, GUnion, GTuple, GVararg, gsets-Verdict, GaveUp, Ty, Tuple, Vararg, Union, Intern,
     All, gsets-Put, Find, Yes, No, Closed, BVar, App, GTypeOf, gstore-GArg, GTy, GInt
 from Rattle.types.specs.GStore use put_g
-from Rattle.types.specs.GSets use try_env, put_a, close_at, fail_a, step_opt, occurs, memOpen, diagonal, leaf_lb, tfree, tcov
+from Rattle.types.specs.GSets use try_env, put_a, close_at, close_node, fail_a, step_opt, occurs, memOpen, diagonal, leaf_lb, tfree, tcov
 from Rattle.types.specs.Atoms use is_sub
 from Rattle.types.specs.Order use all_by
 from Rattle.types.specs.Kinds use any_by
@@ -206,16 +206,36 @@ search budget st ds g a b = search_at budget budget st ds g a b []
 -- close to one type (its only value). Any other binder stops the closing, and the search gives up. A
 -- binder in a later binder's bounds counts as invariant there (`occurs`).
 
+-- ---- Inner ∀s whose bounds close to one type (layer 4b, #1518)
+
+-- Node `n` closed as `close_node` closes it, its parts by `R` (given the binder values), except that an
+-- inner `UnionAll` whose bounds close to one type `cu` of the store is closed as its body with `cu` for
+-- its binder, and a `Type{…}` stops it. Such a binder ranges over the one type, so the closing has the
+-- open term's values both ways (`lemmas/GEClose.antt`). It is the yes side of Julia's `depth0` rule
+-- (subtype.c S:3090–3118): an ∃ binder outside an inner ∀ in an invariant position takes the one type
+-- the ∀ ranges over (`Vector{Vector{T} where Int<:T<:Int} <: Vector{Vector{S}} where S`, S = Int64).
+abbrev pub eclose_node : gsets-Put → (List ℕ → ℕ → St (List Node) ⊤ ℕ) → List Decl → List ℕ → gstore-GNode → St (List Node) ⊤ ℕ
+eclose_node m R ds σ (All x l u b) = bind (R σ l) (λ cl. bind (R σ u) (λ cu s. cond (eqb cl cu && ltb cu (length s)) (R (cu ∷ σ) b s) (stop tt, s)))
+eclose_node m R ds σ (GTypeOf a) = fail_a
+eclose_node m R ds σ n = close_node m (R σ) ds σ n
+
+-- Handle `h` closed under `σ` as `close_at` closes it, and through inner ∀s whose bounds close to one
+-- type (`eclose_node`), in at most `f` steps, nodes put by mode `m`.
+abbrev pub eclose_at : gsets-Put → ℕ → List Decl → List gstore-GNode → List ℕ → ℕ → St (List Node) ⊤ ℕ
+eclose_at m zero ds g σ h s = (stop tt, s)
+eclose_at m (suc f) ds g σ h s = elim (get_elem? g h) [ | some n ↦ eclose_node m (λ σ2 k. eclose_at m f ds g σ2 k) ds σ n s | none ↦ (stop tt, s) ]
+
 -- Node `n` at handle `h`, with its run of binders closed by their upper bounds, `R` for the rest. A
 -- closing's meaning is proved both ways only for a term with no `Type{…}` (`tfree`), and closed to open
 -- where a `Type{…}` is only among union or tuple members (`tcov`, #1305): an upper bound and the body
--- need the first, a lower bound the second; elsewhere it gives up.
+-- need the first, a lower bound the second; elsewhere it gives up. What follows the run is closed by
+-- `eclose_at` (#1518), which has no `Type{…}` and goes through inner ∀s whose bounds close to one type.
 abbrev pub upper_node : (List ℕ → ℕ → St (List Node) ⊤ ℕ) → gsets-Put → ℕ → List Decl → List gstore-GNode → List ℕ → ℕ
     → gstore-GNode → St (List Node) ⊤ ℕ
 upper_node R m f ds g σ h (All x l u b) = cond (tfree f g u && tcov f g l) (
   bind (close_at m f ds g σ u) (λ cu. cond (eqb (occurs f g b 0 false).1 0) (R (cu ∷ σ) b)
     (bind (close_at m f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a)))) fail_a
-upper_node R m f ds g σ h n = cond (tfree (suc f) g h) (close_at m (suc f) ds g σ h) fail_a
+upper_node R m f ds g σ h n = eclose_at m (suc f) ds g σ h
 
 -- Handle `h` with its run of binders closed by their upper bounds under `σ`, in at most `f` steps, nodes
 -- put by mode `m`.

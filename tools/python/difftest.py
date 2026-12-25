@@ -2270,6 +2270,82 @@ def gen_gnorm_program(c):
     return int.from_bytes(bytes([len(fresh)] + codes) + body + top, "big")
 
 
+# Inner binders in an open program (#1518): open one with a bound code, the innermost open one, close it.
+INNER_OPEN, INNER_VAR, INNER_CLOSE = 112, 79, 127
+
+
+def subinner_left(c, n, i):
+    """A `subinner` left element as a shape: an inner ∀ (`"i"`, mostly `Int64<:U<:Int64`, code 3) under
+    `AbstractVector{}` (`"iv"`), under two (`"ivv"`), in a tuple (`"it"`) or bare (`"iu"`); else a leaf
+    (`"l"`), `AbstractVector{}` of one (`"vl"`), or one of the `n` outer binders (`"b"`), which need not
+    be mentioned."""
+    x = SUBOPEN_LEAVES[c.draw(len(SUBOPEN_LEAVES) - 1)]
+    code = [3, 3, 3, 0, 1, 2][c.draw(5)]
+    shapes = ["iv", "iv", "ivv", "ivv", "it", "iu", "l", "vl", "b", "iv"]
+    return (shapes[c.draw(len(shapes) - 1)], c.draw(n - 1), x, code)
+
+
+def subinner_bytes(el):
+    k, b, x, code = el
+    i = [INNER_OPEN + code]
+    return {"b": [BINDER + (b or 0)], "l": [x], "vl": [x, ABSTRACTVECTOR],
+            "iv": i + [INNER_VAR, ABSTRACTVECTOR, INNER_CLOSE], "ivv": i + [INNER_VAR, ABSTRACTVECTOR, INNER_CLOSE, ABSTRACTVECTOR],
+            "it": i + [INNER_VAR, TUPLE_OF + 1, INNER_CLOSE], "iu": i + [INNER_VAR, INNER_CLOSE],
+            "sv": [BINDER + (b or 0), ABSTRACTVECTOR], "svv": [BINDER + (b or 0), ABSTRACTVECTOR, ABSTRACTVECTOR],
+            "st": [BINDER + (b or 0), TUPLE_OF + 1], "vvl": [x, ABSTRACTVECTOR, ABSTRACTVECTOR], "tl": [x, TUPLE_OF + 1]}[k]
+
+
+def subinner_right(c, el, rb):
+    """A right element over a left one: mostly the same shape with right binder `rb` where the inner ∀
+    was (an ∃ binder outside an inner ∀, Julia's `depth0`), or, with `rb` none, `Int64` or another leaf
+    there; now and then `Any` or an inner ∀ on the right too."""
+    k, b, x, code = el
+    y = [INT64, INT64, x, SUBOPEN_LEAVES[c.draw(len(SUBOPEN_LEAVES) - 1)]][c.draw(3)]
+    if rb is None and c.draw(9) == 0:
+        return ("l", None, ANY, 0)
+    if rb is None and c.draw(9) == 0:
+        return ("iv", None, x, [0, 3][c.draw(1)])
+    if k in ("iv", "vl"):
+        return ("sv", rb, x, 0) if rb is not None else ("vl", None, y, 0)
+    if k == "ivv":
+        return ("svv", rb, x, 0) if rb is not None else ("vvl", None, y, 0)
+    if k == "it":
+        return ("st", rb, x, 0) if rb is not None else ("tl", None, [y, INTEGER, ANY][c.draw(2)], 0)
+    if k in ("iu", "l"):
+        return ("b", rb, x, 0) if rb is not None else ("l", None, [y, INTEGER, REAL, ANY][c.draw(3)], 0)
+    return ("b", rb, x, 0) if rb is not None else ("l", None, ANY, 0)
+
+
+def gen_subinner_program(c):
+    """A `subinner` case (#1518, the `subopen` op on other programs): a left side with 1 or 2 outer
+    binders (a program can't start with a zero byte) whose tuple of 1 to 3 elements holds inner ∀s
+    (`subinner_left`), mostly with bounds that are one type, under `AbstractVector{}` (invariant) or in
+    a tuple (covariant); and a right side shaped like it (`subinner_right`), each element over a binder
+    of its own (up to 2) or none, so that the ∃ binders sit outside the inner ∀s, where Julia's `depth0`
+    rule decides, and `a <: b` holds about as often as not."""
+    na = 1 + c.draw(1)
+    m = 1 + c.draw(2)
+    left = [subinner_left(c, na, i) for i in range(m)]
+    right = []
+    nb = 0
+    for el in left:
+        rb = None
+        if nb < 2 and c.draw(2) > 0:
+            # A binder already used, now and then, for a diagonal or a shared ∃ binder.
+            rb = c.draw(nb - 1) if nb and c.draw(3) == 0 else nb
+            nb = max(nb, rb + 1)
+        right.append(subinner_right(c, el, rb))
+    out = bytearray([na] + [[0, 0, 1, 3][c.draw(3)] for _ in range(na)])
+    if m == 1 and c.draw(3) == 0:
+        out += bytes(subinner_bytes(left[0]))
+        rest = bytes(subinner_bytes(right[0]))
+    else:
+        out += b"".join(bytes(subinner_bytes(el)) for el in left) + bytes([TUPLE_OF + m])
+        rest = b"".join(bytes(subinner_bytes(el)) for el in right) + bytes([TUPLE_OF + m])
+    out += bytes([SEP, nb] + [[0, 0, 0, 1, 3][c.draw(4)] for _ in range(nb)]) + rest
+    return int.from_bytes(bytes(out), "big")
+
+
 # Leaves for specificity, most telling first: the numeric tower, `Any`, then the kinds and the rest.
 MS_LEAVES = [INT64, INTEGER, REAL, ANY, SIGNED, FLOAT64, INT8, DATATYPE, UNION_T, TYPEOFBOTTOM, TYPEEQ, UNIONALL,
              BOOL, NOTHING, NUMBER, BOTTOM]
@@ -2493,7 +2569,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program, "hseed": gen_hash_seed, "hlen": gen_hash_len, "hpow": gen_hash_pow, "hden": gen_hash_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "subinnerprog": gen_subinner_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program, "hseed": gen_hash_seed, "hlen": gen_hash_len, "hpow": gen_hash_pow, "hden": gen_hash_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -2582,6 +2658,7 @@ CRATES = {
             "subenv": ["subenvprog"],
             "subopen": ["subopenprog"],
             "gnorm": ["gnormprog"],
+            "subinner": ["subinnerprog"],
         },
     },
     "lower": {
