@@ -8,14 +8,15 @@ close rate. Nothing is stored in the repository (docs/PLANNING.md). A plan step 
 republishes the console; between plan steps the console is not refreshed.
 
 The forecast is `schedule.py`'s own: its measured room a day (`capacity`: agent-hours and layers) and
-its packing (`derive`), run at the room the slowest and the fastest recent day would give for the
-cone's edges (`budget_forecast`). Now, Next and Later are the project's Day iterations: today's,
+its packing (`derive`), run for the cone's edges at the room the interquartile range of the last
+week's days would give (`budget_forecast`). Now, Next and Later are the project's Day iterations: today's,
 tomorrow's, and the rest (`bands_by_day`).
 
     python3 tools/python/trajectory.py build/trajectory/trajectory.json
 """
 
 import datetime
+import itertools
 import json
 import os
 import re
@@ -160,13 +161,22 @@ def scaled(cap, factor):
     return max(1, round(cap * factor))
 
 
+# The days whose agent-hours set the cone's width (`spread_of`).
+SPREAD_DAYS = 7
+
+
 def spread_of(days):
-    """The cone's factors from the recent days' agent-hours (`schedule.actual_days`): the fastest day
-    and the slowest over their mean, (fast, slow); (1, 1) with no hours."""
-    mean = statistics.mean(days) if days else 0
-    if not mean:
+    """The cone's factors from the recent days' agent-hours (`schedule.actual_days`, the last
+    `SPREAD_DAYS`): their interquartile range over their median, (third quartile, first quartile), so
+    the band is the likely range and not the worst day; (1, 1) with no hours. The days before the
+    first with any hours are left out: the record hadn't started (as in `close_rate`)."""
+    days = list(itertools.dropwhile(lambda h: not h, days))
+    if len(days) < 2:
         return 1.0, 1.0
-    return max(days) / mean, min(days) / mean
+    q1, med, q3 = statistics.quantiles(days, n=4, method="inclusive")
+    if not med:
+        return 1.0, 1.0
+    return q3 / med, q1 / med
 
 
 def budget_forecast(rows, cap, factors, today):
@@ -529,7 +539,8 @@ def build(today=None):
     srows_all = schedule.items(proj)
     srows = schedule.scheduled(proj, srows_all)
     cap = schedule.capacity(proj, duration=1)
-    per_day = schedule.actual_days(srows_all, (proj.get("actuals") or {}).get("median", (None,))[0])
+    per_day = schedule.actual_days(srows_all, (proj.get("actuals") or {}).get("median", (None,))[0],
+                                   days=SPREAD_DAYS)
     factors = spread_of(per_day)
     etas, ends, clears = budget_forecast(srows, cap, factors, today)
     by_row = {r["number"]: r for r in srows}

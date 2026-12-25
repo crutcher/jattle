@@ -90,9 +90,9 @@ class Forecast(unittest.TestCase):
     def test_the_cone_is_derive_at_the_fast_measured_and_slow_room(self):
         cap = {"budget": (4, 100), "default": (1, 1)}
         rows = [task(n, "M1" if n < 5 else "M2", h=1) for n in range(1, 9)] + [task(20, "M2", epic=True)]
-        # Days of 2, 4 and 6 hours: the fastest is 1.5 times the mean, the slowest half of it.
-        factors = trajectory.spread_of([2.0, 4.0, 6.0])
-        self.assertEqual(factors, (1.5, 0.5))
+        # Days of 1 to 7 hours (and one of 60): the quartiles, 2.5 and 5.5... over the median, 4.
+        self.assertEqual(trajectory.spread_of([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 60.0]), (5.5 / 4, 2.5 / 4))
+        factors = (1.5, 0.5)
         etas, ends, clears = trajectory.budget_forecast(rows, cap, factors, D(2026, 12, 25))
         # Measured: 4 an iteration, so #1-#4 today and #5-#8 tomorrow; fast, 6 an iteration; slow, 2.
         self.assertEqual(etas[5], {"from": "2026-12-25", "mid": "2026-12-26", "to": "2026-12-27",
@@ -103,6 +103,9 @@ class Forecast(unittest.TestCase):
         # A task count for room scales too, never below one.
         self.assertEqual(trajectory.scaled(8, 0.01), 1)
         self.assertEqual(trajectory.spread_of([0, 0, 0]), (1.0, 1.0))
+        self.assertEqual(trajectory.spread_of([5.0]), (1.0, 1.0))
+        # Days before the record starts don't count; a quiet day inside it does.
+        self.assertEqual(trajectory.spread_of([0, 0, 2.0, 0, 4.0, 6.0]), trajectory.spread_of([2.0, 0, 4.0, 6.0]))
 
     def test_coverage_counts_tasks_not_epics(self):
         rows = [task(1, h=2, l=1), task(2, h=0.5), task(3), task(4, epic=True)]
