@@ -14,6 +14,9 @@ show_value(x::Type) = "T" * bytes2hex(codeunits(sprint(show, x)))
 # A string (#744): `s` and its bytes; a character, `c` and its bytes.
 show_value(x::String) = "s" * bytes2hex(codeunits(x))
 show_value(x::Char) = "c" * bytes2hex(codeunits(string(x)))
+# An integer of another width (#1645): `x` and its type and printed value, as `UInt8(255)`.
+show_value(x::Union{Int8, UInt8, Int16, UInt16, Int32, UInt32, UInt64, Int128, UInt128}) =
+    "x" * bytes2hex(codeunits(string(typeof(x), "(", x, ")")))
 show_value(x) = "Unsupported"
 
 

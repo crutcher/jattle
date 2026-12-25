@@ -27,7 +27,7 @@ from text.TextBytes use bytes
 from Rattle.ast.specs use Expr, lit, sym, head, kw, named, quoted, app, literal_power, Lit, int as lit_int, float as lit_float, bool as lit_bool, str as lit_str, char as lit_char, nothing as lit_nothing, global_ref
 from Rattle.base.specs use typ, str, chr,
     Value, int, float, bool, nothing, Outcome, OutcomeP, ok, thrown, Exception, undef_var_error, main_scope, type_error, stack_overflow, method_error,
-    unsupported
+    unsupported, fixed, IntKind, kind_bits, u8k, u16k, u32k, u64k, i128k, u128k
 from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.syntax.specs.Validate use Scaled
 from RattleIeee.Round use round
@@ -38,6 +38,7 @@ from Rattle.lexer.types use Eq, AmpAmp, BarBar
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.lexer.specs.Lex use same
 use Rattle.base.specs.Int64 as i
+use Rattle.base.specs.Intrinsics as n
 use Rattle.eval.specs.Builtins as b
 from Rattle.eval.specs.BaseNames use is_base_export
 from Rattle.types.specs.Typeof use type_value
@@ -153,13 +154,42 @@ float_lit single neg sc =
           (round binary64 neg (Scaled.m sc) (Scaled.base sc ^ Scaled.e sc))
           (round binary64 neg (Scaled.m sc * Scaled.base sc ^ Scaled.e sc) 1))))))
 
--- An integer literal: a decimal one that an `Int64` holds (`-9223372036854775808` does); any other
--- isn't supported yet (#293). A float literal: `float_lit`. Strings and characters aren't values yet
--- (#744).
+-- An unsigned literal's width, from its base, its digits and its value (JuliaSyntax's `parse_uint_literal`,
+-- #1645): hex and binary by the digits written, leading zeros too (`0x0f` is a `UInt8`, `0x000f` a `UInt16`);
+-- octal by the digits and the value (`0o377` is a `UInt8`, `0o777` a `UInt16`); 0 past 128 bits (a `BigInt`).
+abbrev pub sized : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+sized d a b c x y = cond (leb d a) 8 (cond (leb d b) 16 (cond (leb d c) 32 (cond (leb d x) 64 (cond (leb d y) 128 0))))
+
+abbrev pub oct_bits : ℕ → ℕ → ℕ
+oct_bits d v = cond (ltb v (2 ^ 64))
+  (cond (leb d 3 && leb v 255) 8 (cond (leb d 6 && leb v 65535) 16 (cond (leb d 11 && ltb v (2 ^ 32)) 32
+    (cond (leb d 22) 64 (cond (leb d 43) 128 0)))))
+  (cond (leb d 43) 128 0)
+
+abbrev pub uint_bits : ℕ → ℕ → ℕ → ℕ
+uint_bits base d v = cond (eqb base 16) (sized d 2 4 8 16 32) (cond (eqb base 2) (sized d 8 16 32 64 128) (oct_bits d v))
+
+-- The unsigned type of a width.
+abbrev pub bits_kind : ℕ → Option IntKind
+bits_kind b = cond (eqb b 8) (some u8k) (cond (eqb b 16) (some u16k) (cond (eqb b 32) (some u32k)
+  (cond (eqb b 64) (some u64k) (cond (eqb b 128) (some u128k) none))))
+
+-- An unsigned literal of a width: its value's word, negated as Julia's `-` wraps it (`-0x01` is `0xff`).
+abbrev pub uint_value : ℕ → Bool → ℕ → Outcome
+uint_value b neg v = elim (bits_kind b) [ | some k ↦ ok (fixed k (n.wrap (kind_bits k) neg v)) | none ↦ thrown unsupported ]
+
+-- An integer literal: a decimal one is an `Int64` if that holds it (`-9223372036854775808` does), and
+-- otherwise an `Int128` if that does (#1645); hex, binary and octal ones are unsigned, `uint_bits` wide.
+-- Wider ones are `BigInt`s, which aren't supported yet (#293).
+abbrev pub int_lit : Bool → ℕ → ℕ → ℕ → Outcome
+int_lit neg base d v = cond (eqb base 10)
+  (cond (cond neg (leb v (2 ^ 63)) (ltb v (2 ^ 63))) (ok (int (cond neg (i.neg v) v)))
+    (cond (cond neg (leb v (2 ^ 127)) (ltb v (2 ^ 127))) (ok (fixed i128k (n.wrap 128 neg v))) (thrown unsupported)))
+  (cond (ltb v (2 ^ 128)) (uint_value (uint_bits base d v) neg v) (thrown unsupported))
+
+-- A float literal: `float_lit`.
 abbrev pub lit_value : Lit → Outcome
-lit_value (lit_int neg l) =
-  cond (eqb (IntLiteral.base l) 10 && cond neg (leb (IntLiteral.value l) (2 ^ 63)) (ltb (IntLiteral.value l) (2 ^ 63)))
-    (ok (int (cond neg (i.neg (IntLiteral.value l)) (IntLiteral.value l)))) (thrown unsupported)
+lit_value (lit_int neg l) = int_lit neg (IntLiteral.base l) (IntLiteral.digits l) (IntLiteral.value l)
 lit_value (lit_float single neg sc) = float_lit single neg sc
 lit_value (lit_bool x) = ok (bool x)
 lit_value (lit_str b) = ok (str b)

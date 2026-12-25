@@ -3014,6 +3014,8 @@ CRATES = {
             "xshl": ["fixkind", "fixword", "fixword", "fixcount"],
             "xshr": ["fixkind", "fixword", "fixword", "fixcount"],
             "xushr": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xprint": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xshow": ["fixkind", "fixword", "fixword", "fixcount"],
             "xconv": ["fixkind", "fixkind", "fixword"],
             "xwrap": ["fixkind", "fixkind", "fixword"],
         },

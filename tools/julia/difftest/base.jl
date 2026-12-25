@@ -168,6 +168,8 @@ const OPS = Dict(
     "xshl" => fixed_op((x, y, c) -> fword(x << c)),
     "xshr" => fixed_op((x, y, c) -> fword(x >> c)),
     "xushr" => fixed_op((x, y, c) -> fword(x >>> c)),
+    "xprint" => fixed_op((x, y, c) -> bytes2hex(codeunits(string(x)))),
+    "xshow" => fixed_op((x, y, c) -> bytes2hex(codeunits(repr(x)))),
     # `convert(T, x)` and `rem(x, T)` of a word of the type `from` to the type `to`.
     "xconv" => (to, from, a) -> fixed_outcome(() -> convert(FIXED[Int(to) + 1], fixed(from, a))),
     "xwrap" => (to, from, a) -> fword(rem(fixed(from, a), FIXED[Int(to) + 1])),
