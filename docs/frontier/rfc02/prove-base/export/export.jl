@@ -10,7 +10,7 @@ const SAMPLES=Any[
  (Base.power_by_squaring,[(a,p) for a in E for p in (0,1,2,3,4,5,8,10,12,63,64,typemax(Int),-1,-2,-3,typemin(Int))]),
  (binomial,vcat([(a,b) for a in (0,1,2,5,10,61,67,-1,-2,-5,typemin(Int),typemax(Int)) for b in (0,1,2,3,5,33,34,-1)],[(a,typemax(Int)) for a in (-3,-2,-1,0,5,typemax(Int),typemin(Int))]))]
 # ---- numbering
-const types=Any[Int64,Bool,Nothing,DataType,Symbol,String,Module,Float64,UInt64,Int128,UInt128,Int32,UInt32,Int8,UInt8,Int16,UInt16]
+const types=Any[Int64,Bool,Nothing,DataType,Symbol,String,Module,Float64,UInt64,Int128,UInt128,Int32,UInt32,Int8,UInt8,Int16,UInt16,DivideError,DomainError,OverflowError]
 const syms=Any[]; const strs=Any[]; const mods=Any[]
 num(l,@nospecialize x)=(i=findfirst(y->y===x,l); i===nothing ? (push!(l,x); length(l)-1) : i-1)
 tnum(@nospecialize T)=(i=findfirst(y->y===T || (y isa Type && T isa Type && y==T && typeof(y)===typeof(T)),types); i===nothing ? (push!(types,T); length(types)-1) : i-1)
@@ -106,7 +106,7 @@ open(ARGS[1],"w") do io
     println(io,"abbrev pub methods : Tree (List Entry)\nmethods = $(tree(gk,["methods_$k" for k in gk]))\n")
     println(io,"-- what rc1's primitives on types answered, by their numbers below\nabbrev pub facts : Primitive → List Fact"); for (p,r) in ft; println(io,"facts $p = $r"); end; println(io,"facts _ = []\n")
     println(io,"-- a type's field by name: type, symbol, place\nabbrev pub fields : List (List ℕ)\nfields = $(list([list(string.([k...,v])) for (k,v) in sort!(collect(fieldrows))]))\n")
-    println(io,"-- a tuple's type from its elements' types\nabbrev pub tuples : List Fact\ntuples = $(list(["record { asks = $(list(string.(k))); gives = ty $v }" for (k,v) in sort!(collect(tuples);by=string)]))\n")
+    println(io,"-- a tuple's type from its elements' types\nabbrev pub tuples : List Fact\ntuples = $(list(["record { asks = $(list(string.(k))); gives = ty $v }" for (k,v) in sort!(collect(tuples);by=p->p[1])]))\n")
     println(io,"abbrev pub image : Image\nimage = record { bodies = bodies; methods = methods; facts = facts; fields = fields; tuples = tuples; divide_error = $(val(DivideError())) }\n")
     for (f,_) in SAMPLES; println(io,"abbrev pub ",nameof(f),"_fn : Val\n",nameof(f),"_fn = fn ",tnum(typeof(f))); end
     println(io,"\n-- types"); for (i,t) in enumerate(types); println(io,"--   ",i-1," ",first(string(t),160)); end
