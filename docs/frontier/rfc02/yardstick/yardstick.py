@@ -307,6 +307,29 @@ def reach():
     with ThreadPoolExecutor(at_once) as pool: list(pool.map(one, todo))
     print(len(todo), "tried,", len(ids_all("reach", ".json")), "noted")
 
+def reached():           # of the written primitives and of the step's cases, how many; and what is run most
+    from collections import Counter
+    text, names = NAMES(), {}
+    for base, data in ((BUILTIN, "Builtin"), (INTRINSIC, "Intrinsic"), (FOREIGN, "Foreign")):
+        names |= {base + n: (data.lower(), c) for n, c in enumerate(constructors(text, data)) if c != "other"}
+    rows = [r.split("\t") for r in (HERE.parent / "definition/table.tsv").read_text().split("\n")[1:] if r]
+    written = {(r[1], r[0]) for r in rows if r[10] != "-"}
+    notes, programs, runs = Counter(), Counter(), ids_all("reach", ".json")
+    for i in runs:
+        c = Counter({int(k): n for k, n in json.loads((W / "reach" / f"{i}.json").read_text()).items()})
+        notes += c; programs += Counter({k: 1 for k in {k % 10000 for k in c}})
+    by = lambda f: sum((Counter({f(k): n}) for k, n in notes.items()), Counter())
+    callee, form, rhs, comes = by(lambda k: k % 10000), by(lambda k: k // 10000 % 100), by(lambda k: k // 1000000 % 100), by(lambda k: k // 100000000 % 100)
+    args = {a: sum(n for k, n in notes.items() if k // 10000000000 >> b & 1) for b, a in enumerate(ARGS)}
+    print(len(runs), "programs,", sum(notes.values()), "moves")
+    prims = {names[k]: n for k, n in callee.items() if k in names}
+    print("written primitives reached:", len(written & set(prims)), "of", len(written), "| asked for, and not written:", " ".join(sorted(c for d, c in set(prims) - written)))
+    print("written, not reached:", " ".join(sorted(c for d, c in written - set(prims))))
+    for title, table, count in (("statement", FORMS, form), ("right side", RHS, rhs), ("comes next", COMES, comes)):
+        print(title, "|", ", ".join(f"{x} {count[n + 1]}" for n, x in enumerate(table)))
+    print("operand |", ", ".join(f"{a} {n}" for a, n in args.items()))
+    print("most run |", ", ".join(f"{c} {n} ({programs[k]})" for k, (c, n) in sorted(((k, (names[k][1], n)) for k, n in callee.items() if k in names), key=lambda x: -x[1][1])[:30]))
+
 # ---- The table
 
 ADDRESS = re.compile(rb"0x[0-9a-f]{16}")       # an address is chance
@@ -358,4 +381,4 @@ def table():
         print(f"| {part} | {sum(c.values())} | " + " | ".join(str(c[k]) for k in kinds) + f" | right of ended or stopped: {100 * c['right'] / max(1, ended):.1f}%")
 
 if __name__ == "__main__":
-    {"collect": collect, "rc1": lambda: rc1(*sys.argv[3:4]), "export": export, "judge": judge, "reach": reach, "table": table}[stage]()
+    {"collect": collect, "rc1": lambda: rc1(*sys.argv[3:4]), "export": export, "judge": judge, "reach": reach, "reached": reached, "table": table}[stage]()
