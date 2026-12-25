@@ -23,6 +23,9 @@ The driver runs each case on the recursion, on the machine, and on the machine p
 (`s_listen`), and compares the end, the output, the handled exceptions, the globals, and the sizes of the rest of the
 process. Then it does the same with each amount of fuel from 0 to 79, so that a run stops at every early move.
 
+*On `spike/rfc02-b4` the driver has 43 more cases, and `Process` holds values: see [B4](../b4/README.md), which answers
+"What is `e`?" below.*
+
 ## Against the forecast
 
 | What | Forecast | Result |
