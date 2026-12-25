@@ -20,21 +20,27 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from std.Path use refl
-from Rattle.types.types use Node, Nominal, Decl, Param, Ty, IntValue, BoolValue, SymValue, gstore-GNode, gstore-GArg,
-    Closed, App, GTuple, GVararg, GTy, GInt, GBool, GSym, templates-Instance, Found, Misfit, Unmade, gsettle-Settle, Throws,
+from Rattle.types.types use Node, Nominal, TypeOf, Decl, Param, Ty, IntValue, BoolValue, SymValue, gstore-GNode, gstore-GArg,
+    Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym, templates-Instance, Found, Misfit, Unmade, gsettle-Settle, Throws,
     Declined, Intern, builtins-TYPENAME_PARAM_COUNTS
 from Rattle.types.specs.Nodes use is_bottom, is_any
 use Rattle.types.specs.Normal as sn
 use Rattle.types.specs.Instances as si
 use Rattle.types.specs.Templates as stp
-from Rattle.types.specs.GStore use put_g, scoped, no_free
+from Rattle.types.specs.GStore use put_g, scoped, no_free, open_var, same_gargs, same_handles
 from Rattle.types.specs.GShow use g_bottom
 from Rattle.types.specs.GSets use put_a
 from Rattle.types.specs.GUnion use USt, stage_lens, open_lens, closed_id, closed_from
-from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind
+use Rattle.types.specs.GUnion as su
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, each
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
 
 -- ---- Outcomes
+
+-- The code's `Result` as a step, for any result.
+abbrev pub as_res : {A : Type 0} → Result A gsettle-Settle → Step gsettle-Settle A
+as_res (Ok a) = done a
+as_res (Err e) = stop e
 
 -- The code's `Result` as a step.
 abbrev pub as_settle : Result ℕ gsettle-Settle → Step gsettle-Settle ℕ
@@ -160,3 +166,86 @@ app_g f supers w xs s =
       | some ps ↦ app_closed f supers w ps s
       | none ↦ with_ds s.1 (app_open s.1 w xs (s.0, s.2)) ])
     (stop Declined, s)
+
+-- ---- Substitution (`inst_type_w_`, J:2955)
+
+-- The three stores' lenses: Stage A's, the open one, and both (the declarations kept).
+abbrev pub tstage_lens : Lens TSt (List Node)
+tstage_lens = record {
+  get = λ s. s.0;
+  set = λ st s. (st, s.1, s.2);
+  get-set = λ st s. refl;
+  set-get = λ s. refl;
+  set-set = λ st st2 s. refl;
+}
+
+abbrev pub topen_lens : Lens TSt (List gstore-GNode)
+topen_lens = record {
+  get = λ s. s.2;
+  set = λ g s. (s.0, s.1, g);
+  get-set = λ g s. refl;
+  set-get = λ s. refl;
+  set-set = λ g h s. refl;
+}
+
+abbrev pub two_lens : Lens TSt USt
+two_lens = record {
+  get = λ s. (s.0, s.2);
+  set = λ u s. (u.0, s.1, u.1);
+  get-set = λ u s. refl;
+  set-get = λ s. refl;
+  set-set = λ u v s. refl;
+}
+
+-- `Type{a}`: Stage A's `TypeOf` at a `Closed` node when `a` is closed, else a `GTypeOf` node.
+abbrev pub typeof_g : ℕ → St USt gsettle-Settle ℕ
+typeof_g a s = elim (closed_id s.1 a) [
+  | some c ↦ bind (zoom stage_lens (declined (put_a Intern (TypeOf c)))) (λ x. zoom open_lens (put_s (Closed x))) s
+  | none ↦ zoom open_lens (put_s (GTypeOf a)) s ]
+
+-- `Union{ys…}` by `GUnion.union_g`, with the declarations of the state and the free variables `tv`.
+abbrev pub union_t : List (List ℕ × ℕ × ℕ) → List ℕ → St TSt gsettle-Settle ℕ
+union_t tv ys s = zoom two_lens (declined (su.union_g s.1 tv ys)) s
+
+-- An argument with its type rebuilt by `r`.
+abbrev pub subst_arg : (ℕ → St TSt gsettle-Settle ℕ) → gstore-GArg → St TSt gsettle-Settle gstore-GArg
+subst_arg r (GTy k) = bind (r k) (λ k2. ret (GTy k2))
+subst_arg r a = ret a
+
+-- Node `n` at handle `h`, `e` binders inside the body, with the body's variable made `u`: its parts by
+-- `r` (a handle and its depth); the variable by `open_var` (an outer binder's index drops by one, an
+-- inner one's stays); a node whose parts are unchanged is itself (Julia returns `t`); else the node is
+-- settled again: `app_g` (instantiating with fuel `fi`), `union_t`, `tuple_g`, `typeof_g`, or a new
+-- `All`.
+abbrev pub subst_node : (ℕ → ℕ → St TSt gsettle-Settle ℕ) → ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → ℕ
+    → gstore-GNode → ℕ → St TSt gsettle-Settle ℕ
+subst_node r fi supers tv u h (Closed a) e = ret h
+subst_node r fi supers tv u h (App w xs) e =
+  bind (each (subst_arg (λ k. r k e)) xs) (λ ys. cond (same_gargs ys xs) (ret h) (app_g fi supers w ys))
+subst_node r fi supers tv u h (BVar j) e = zoom topen_lens (declined (open_var u h e j))
+subst_node r fi supers tv u h (Free i) e = ret h
+subst_node r fi supers tv u h (All n l ub b) e =
+  bind (r l e) (λ l2. bind (r ub e) (λ u2. bind (r b (suc e)) (λ b2.
+    cond (eqb l2 l && (eqb u2 ub && eqb b2 b)) (ret h) (zoom topen_lens (put_s (All n l2 u2 b2))))))
+subst_node r fi supers tv u h (GUnion xs) e =
+  bind (each (λ k. r k e) xs) (λ ys. cond (same_handles ys xs) (ret h) (union_t tv ys))
+subst_node r fi supers tv u h (GTuple xs) e =
+  bind (each (λ k. r k e) xs) (λ ys. cond (same_handles ys xs) (ret h) (zoom two_lens (tuple_g ys none)))
+subst_node r fi supers tv u h (GVararg xs t) e =
+  bind (each (λ k. r k e) xs) (λ ys. bind (r t e) (λ t2.
+    cond (same_handles ys xs && eqb t2 t) (ret h) (zoom two_lens (tuple_g ys (some t2)))))
+subst_node r fi supers tv u h (GTypeOf a) e = bind (r a e) (λ a2. cond (eqb a2 a) (ret h) (zoom two_lens (typeof_g a2)))
+
+-- With fuel `f`; running out, or a handle past the store, is declined.
+abbrev pub subst_at : ℕ → ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → ℕ → St TSt gsettle-Settle ℕ
+subst_at zero fi supers tv u h e s = (stop Declined, s)
+subst_at (suc f) fi supers tv u h e s = elim (get_elem? s.2 h) [
+  | some n ↦ subst_node (λ k d. subst_at f fi supers tv u k d) fi supers tv u h n e s
+  | none ↦ (stop Declined, s) ]
+
+-- `b`, the body of an `All`, with its variable made `u` (locally closed: a free variable, or a type with
+-- no dangling bound one), each node rebuilt settled as Julia's `inst_type_w_` does; `tv` holds the free
+-- variables' bounds for `union_g`. The store's length is fuel enough: a node's parts are older. An open
+-- store of 2^32 nodes is declined.
+abbrev pub subst_g : ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → St TSt gsettle-Settle ℕ
+subst_g fi supers tv u b s = cond (ltb (length s.2) (2 ^ 32)) (subst_at (length s.2) fi supers tv u b 0 s) (stop Declined, s)

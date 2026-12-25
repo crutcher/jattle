@@ -5,25 +5,29 @@
 //!
 //! An outcome is `Ok(handle)`, or `Err(Settle)`: `Throws` where Julia throws, `Declined` where this
 //! stage can't decide. Each function is `specs/GSettle.antt`'s, over facts' `St`.
+//!
+//! `subst_g` (#1368 part 3) is Julia's `inst_type_w_`: an `All`'s body with its variable given a value,
+//! each changed node settled again by these constructors and `gunion::union_g`.
 
 use crate::builtins::TYPENAME_PARAM_COUNTS;
 use crate::gsets::{put_a, Put};
 use crate::gshow::closed_bottom;
-use crate::gstore::{copy_arg, no_free, put_g, scoped, GArg, GNode};
-use crate::gunion::{closed_from, closed_id};
+use crate::gstore::{copy_arg, copy_node, no_free, open_var, put_g, same_gargs, scoped, GArg, GNode};
+use crate::gunion::{closed_from, closed_id, union_g};
 use crate::instances::fits;
 use crate::instances::{any_at, bottom_at};
 use crate::normal::tuple_of;
 use crate::templates::{instantiate, typename_bounds, Instance};
-use crate::{Decl, Node, Param};
+use crate::{same_list, Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GSettle as sgs };
 ghost { use Rattle.types.specs.Normal as sn };
 ghost { use Rattle.types.specs.GShow as sh };
 ghost { use Rattle.types.specs.GSets as sgsets };
 ghost { use Rattle.types.specs.GStore as sgst };
-ghost { from Rattle.types.types use Closed, GTuple, GVararg, App, Nominal, Intern };
+ghost { from Rattle.types.types use Closed, GTuple, GVararg, App, Nominal, Intern, All, GUnion, GTypeOf };
 ghost { from native.List use drop };
+ghost { from Rattle.facts.specs.Lemmas.State use each };
 
 /// Why a constructor didn't settle: Julia throws (`Throws`), or this stage can't decide (`Declined`).
 #[derive(Drop)]
@@ -268,6 +272,255 @@ pub fn app_g(fuel: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec
         }
         None => app_open(store, ds, g, w, xs),
     }
+}
+
+// ---- Substitution (`inst_type_w_`, J:2955)
+
+/// `Type{a}` (`sgs.typeof_g`): Stage A's `TypeOf` at a `Closed` node when `a` is closed, else a
+/// `GTypeOf` node.
+fn typeof_g(store: &mut Vec<Node>, g: &mut Vec<GNode>, a: u32) -> Result<u32, Settle>
+    ensures { (sgs.as_settle result, (store.new, g.new)) ≡ sgs.typeof_g a (store.old, g.old) }
+{
+    match closed_id(g, a) {
+        Some(c) => match put_a(&Put::Intern, store, Node::TypeOf(c)) {
+            Some(x) => put_s(g, GNode::Closed(x)),
+            None => Err(Settle::Declined),
+        },
+        None => put_s(g, GNode::GTypeOf(a)),
+    }
+}
+
+/// Handles, each substituted (`each` of `sgs.subst_at`).
+fn subst_list(f: usize, fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    tv: &[(Vec<u8>, u32, u32)], u: u32, xs: &[u32], e: usize) -> Result<Vec<u32>, Settle>
+    requires { f + e < 2 ^ 33 }
+    ensures {
+        (sgs.as_res result, (store.new, ds.new, g.new)) ≡ each (λ k. sgs.subst_at f fi supers.now tv.now u k e) xs.now (store.old, ds.old, g.old)
+    }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match subst_at(f, fi, store, ds, g, supers, tv, u, xs[i], e) {
+            Ok(k) => out.push(k),
+            Err(err) => return Err(err),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Arguments, each substituted (`each` of `sgs.subst_arg` of `sgs.subst_at`).
+fn subst_args(f: usize, fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    tv: &[(Vec<u8>, u32, u32)], u: u32, xs: &[GArg], e: usize) -> Result<Vec<GArg>, Settle>
+    requires { f + e < 2 ^ 33 }
+    ensures {
+        (sgs.as_res result, (store.new, ds.new, g.new))
+            ≡ each (sgs.subst_arg (λ k. sgs.subst_at f fi supers.now tv.now u k e)) xs.now (store.old, ds.old, g.old)
+    }
+{
+    let mut out: Vec<GArg> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match &xs[i] {
+            GArg::GTy(k) => match subst_at(f, fi, store, ds, g, supers, tv, u, *k, e) {
+                Ok(k2) => out.push(GArg::GTy(k2)),
+                Err(err) => return Err(err),
+            },
+            other => out.push(copy_arg(other)),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// An `App` node's arguments substituted (`sgs.subst_node`'s arm, with `sgs.subst_at` at fuel `f` for
+/// the parts): itself if unchanged, else `app_g`.
+fn subst_app(f: usize, fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    tv: &[(Vec<u8>, u32, u32)], u: u32, h: u32, w: u32, xs: &[GArg], e: usize) -> Result<u32, Settle>
+    requires { f + e + 1 < 2 ^ 33 }
+    ensures {
+        (sgs.as_settle result, (store.new, ds.new, g.new))
+            ≡ sgs.subst_node (λ k d. sgs.subst_at f fi supers.now tv.now u k d) fi supers.now tv.now u h (App w xs.now) e (store.old, ds.old, g.old)
+    }
+{
+    match subst_args(f, fi, store, ds, g, supers, tv, u, xs, e) {
+        Ok(ys) => {
+            if same_gargs(&ys, xs) {
+                Ok(h)
+            } else {
+                app_g(fi, store, ds, g, supers, w, &ys)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// An `All` node's bounds and body substituted: itself if unchanged, else a new `All`.
+fn subst_all(f: usize, fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    tv: &[(Vec<u8>, u32, u32)], u: u32, h: u32, name: Vec<u8>, l: u32, ub: u32, b: u32, e: usize) -> Result<u32, Settle>
+    requires { f + e + 1 < 2 ^ 33 }
+    ensures {
+        (sgs.as_settle result, (store.new, ds.new, g.new))
+            ≡ sgs.subst_node (λ k d. sgs.subst_at f fi supers.now tv.now u k d) fi supers.now tv.now u h (All name l ub b) e (store.old, ds.old, g.old)
+    }
+{
+    match subst_at(f, fi, store, ds, g, supers, tv, u, l, e) {
+        Ok(l2) => match subst_at(f, fi, store, ds, g, supers, tv, u, ub, e) {
+            Ok(u2) => match subst_at(f, fi, store, ds, g, supers, tv, u, b, e + 1) {
+                Ok(b2) => {
+                    if (l2 == l) & (u2 == ub) & (b2 == b) {
+                        Ok(h)
+                    } else {
+                        put_s(g, GNode::All(name, l2, u2, b2))
+                    }
+                }
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+/// A union's members substituted: itself if unchanged, else `union_g`.
+fn subst_union(f: usize, fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    tv: &[(Vec<u8>, u32, u32)], u: u32, h: u32, xs: &[u32], e: usize) -> Result<u32, Settle>
+    requires { f + e + 1 < 2 ^ 33 }
+    ensures {
+        (sgs.as_settle result, (store.new, ds.new, g.new))
+            ≡ sgs.subst_node (λ k d. sgs.subst_at f fi supers.now tv.now u k d) fi supers.now tv.now u h (GUnion xs.now) e (store.old, ds.old, g.old)
+    }
+{
+    match subst_list(f, fi, store, ds, g, supers, tv, u, xs, e) {
+        Ok(ys) => {
+            if same_list(&ys, xs) {
+                Ok(h)
+            } else {
+                match union_g(store, ds, g, tv, &ys) {
+                    Some(x) => Ok(x),
+                    None => Err(Settle::Declined),
+                }
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// A tuple's elements substituted: itself if unchanged, else `tuple_g`.
+fn subst_tuple(f: usize, fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    tv: &[(Vec<u8>, u32, u32)], u: u32, h: u32, xs: &[u32], e: usize) -> Result<u32, Settle>
+    requires { f + e + 1 < 2 ^ 33 }
+    ensures {
+        (sgs.as_settle result, (store.new, ds.new, g.new))
+            ≡ sgs.subst_node (λ k d. sgs.subst_at f fi supers.now tv.now u k d) fi supers.now tv.now u h (GTuple xs.now) e (store.old, ds.old, g.old)
+    }
+{
+    match subst_list(f, fi, store, ds, g, supers, tv, u, xs, e) {
+        Ok(ys) => {
+            if same_list(&ys, xs) {
+                Ok(h)
+            } else {
+                tuple_g(store, g, &ys, None)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// A `Vararg` tuple's elements and rest substituted: itself if unchanged, else `tuple_g`.
+fn subst_vararg(f: usize, fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    tv: &[(Vec<u8>, u32, u32)], u: u32, h: u32, xs: &[u32], t: u32, e: usize) -> Result<u32, Settle>
+    requires { f + e + 1 < 2 ^ 33 }
+    ensures {
+        (sgs.as_settle result, (store.new, ds.new, g.new))
+            ≡ sgs.subst_node (λ k d. sgs.subst_at f fi supers.now tv.now u k d) fi supers.now tv.now u h (GVararg xs.now t) e (store.old, ds.old, g.old)
+    }
+{
+    match subst_list(f, fi, store, ds, g, supers, tv, u, xs, e) {
+        Ok(ys) => match subst_at(f, fi, store, ds, g, supers, tv, u, t, e) {
+            Ok(t2) => {
+                if same_list(&ys, xs) & (t2 == t) {
+                    Ok(h)
+                } else {
+                    tuple_g(store, g, &ys, Some(t2))
+                }
+            }
+            Err(err) => Err(err),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+/// `Type{a}` substituted: itself if unchanged, else `typeof_g`.
+fn subst_typeof(f: usize, fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    tv: &[(Vec<u8>, u32, u32)], u: u32, h: u32, a: u32, e: usize) -> Result<u32, Settle>
+    requires { f + e + 1 < 2 ^ 33 }
+    ensures {
+        (sgs.as_settle result, (store.new, ds.new, g.new))
+            ≡ sgs.subst_node (λ k d. sgs.subst_at f fi supers.now tv.now u k d) fi supers.now tv.now u h (GTypeOf a) e (store.old, ds.old, g.old)
+    }
+{
+    match subst_at(f, fi, store, ds, g, supers, tv, u, a, e) {
+        Ok(a2) => {
+            if a2 == a {
+                Ok(h)
+            } else {
+                typeof_g(store, g, a2)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Handle `h`, `e` binders inside the body, with the body's variable made `u`, with fuel `f`
+/// (`sgs.subst_at`): a node whose parts are unchanged is itself; a changed one is settled again.
+fn subst_at(f: usize, fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    tv: &[(Vec<u8>, u32, u32)], u: u32, h: u32, e: usize) -> Result<u32, Settle>
+    requires { f + e < 2 ^ 33 }
+    ensures {
+        (sgs.as_settle result, (store.new, ds.new, g.new)) ≡ sgs.subst_at f fi supers.now tv.now u h e (store.old, ds.old, g.old)
+    }
+{
+    if f == 0 {
+        return Err(Settle::Declined);
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return Err(Settle::Declined);
+    }
+    let k = f - 1;
+    let n = copy_node(&g[i]);
+    match n {
+        GNode::Closed(_) => Ok(h),
+        GNode::App(w, xs) => subst_app(k, fi, store, ds, g, supers, tv, u, h, w, &xs, e),
+        GNode::BVar(j) => match open_var(g, u, h, e, j) {
+            Some(x) => Ok(x),
+            None => Err(Settle::Declined),
+        },
+        GNode::Free(_) => Ok(h),
+        GNode::All(name, l, ub, b) => subst_all(k, fi, store, ds, g, supers, tv, u, h, name, l, ub, b, e),
+        GNode::GUnion(xs) => subst_union(k, fi, store, ds, g, supers, tv, u, h, &xs, e),
+        GNode::GTuple(xs) => subst_tuple(k, fi, store, ds, g, supers, tv, u, h, &xs, e),
+        GNode::GVararg(xs, t) => subst_vararg(k, fi, store, ds, g, supers, tv, u, h, &xs, t, e),
+        GNode::GTypeOf(a) => subst_typeof(k, fi, store, ds, g, supers, tv, u, h, a, e),
+    }
+}
+
+/// `b`, an `All`'s body, with its variable made `u` (`sgs.subst_g`, Julia's `inst_type_w_`): `u` is
+/// locally closed (a free variable, or a type with no dangling bound one); `tv` holds the free
+/// variables' bounds for `union_g`; `fi` is `instantiate`'s fuel and `supers` `builtin_supers`' result.
+/// Each changed node is settled again (`app_g`, `union_g`, `tuple_g`, Stage A's `Type{…}`); an unchanged
+/// one is itself, so what the substitution doesn't reach is not normalized again. An open store of 2^32
+/// nodes is declined.
+pub fn subst_g(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    tv: &[(Vec<u8>, u32, u32)], u: u32, b: u32) -> Result<u32, Settle>
+    ensures { (sgs.as_settle result, (store.new, ds.new, g.new)) ≡ sgs.subst_g fi supers.now tv.now u b (store.old, ds.old, g.old) }
+{
+    if g.len() >= 4294967296 {
+        return Err(Settle::Declined);
+    }
+    subst_at(g.len(), fi, store, ds, g, supers, tv, u, b, 0)
 }
 
 #[cfg(test)]
