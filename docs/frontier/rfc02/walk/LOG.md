@@ -10,9 +10,9 @@
 - **Laws:** the output law holds on every program at once; the pasted line fails first on something in `Defs` (the type store or the method table).
 - **Likeliest failure:** what "a line" is, when a call returns into the middle of one. `back` after `next` won't be the same place there.
 
-## Where it stands (12:25 UTC)
+## Where it stands (12:55 UTC): done
 
-All of the brief's "Do" and both items under "If there is time" exist and run. A first red team found that the main claim was false in ordinary programs; its findings are fixed. A second one is at work on the new build.
+All of the brief's "Do" and both items under "If there is time" exist and run. Two red teams each found that the main claim was false in ordinary programs. Their findings are fixed, and each has a law or a kept session. Nobody has attacked the build after the second round of fixes.
 
 | Piece | Where |
 |---|---|
@@ -27,15 +27,16 @@ All of the brief's "Do" and both items under "If there is time" exist and run. A
 
 ## What is proved or measured, and where
 
-Nothing is proved. Ran, on the build after the red team's fixes:
+Nothing is proved. Ran, on the last build:
 
-- 970 program files (`tests/conformance`, `tests/bench`, 350 made ones): stdout, stderr and exit status as `verne --machine`.
-- 18 laws, four rounds on 173 programs (conformance and the bug) and on 150 and 200 made ones, two of the rounds with small limits: 30,407 tries, none broken.
+- 1,020 program files (`tests/conformance`, `tests/bench`, 400 made ones): stdout, stderr and exit status as `verne --machine`.
+- 20 laws, four rounds: 173 programs (conformance and the bug) twice, 200 and 200 made ones; two of the rounds with small limits. 30,368 tries, none broken.
 - The lines of 3,168 statements of `tests/conformance/run` are those of JuliaLowering (rc1), both ways round; 74 structs are left out.
 - Every top-level statement of those programs has exact lines and scopes. When one hasn't, the walker says so. A line table is accepted only if the marked code without its marks is the code that runs.
-- After 1.19 million moves: `back` 0.11 ms (median of 200), the first one from the end 0.6 ms, any place 0.7 to 1.0 ms (worst 2.0), from the start again 61 to 80 ms.
-- After 102 million: `back` 0.11 ms, the first one 70 ms, any place 81 ms (worst 126), from the start again 5.4 s.
-- With 60,000 live objects: `back` 4.8 ms, the state's line 245,489 characters.
+- 278 programs that the red teams wrote: no crash, no hang. One more, 20,000 nested tuples, takes as long as in Verne itself (17 s; crutcher/verne#1728 knows why).
+- After 1.19 million moves: `back` 0.11 ms (median of 200), the first one from the end 0.5 to 1.0 ms, any place 0.7 ms (worst 2.8). From the start again, 61 to 80 ms (an earlier build).
+- After 102 million: `back` 0.11 ms, the first one 74 ms, any place 77 ms (worst 116), from the start again 6.2 s.
+- With 60,000 live objects: `back` 2.6 to 3.6 ms, the state's line 245,489 characters.
 - These times: one core each, on a busy machine. One binary under two names agreed within 3% on `back`; still a hint.
 - The bug's run at step 43 as text: 720 characters with the state, 356 as an address that replays. The source has 795 bytes.
 
@@ -56,9 +57,11 @@ Nothing is proved. Ran, on the build after the red team's fixes:
 
 - **The first version of the claim.** At 12:00 this log said that all lines and scopes were exact. The laws held, and a red team still broke it in ordinary programs: wrong names inside inner functions, the line not given back after a nested block, `when` blind to the last line, a break missed when a line's end made it true. The laws had compared the walker with itself. The new ones compare it with what the program prints.
 - Reading an outer local's name inside an inner function captures it, and changes the code. So each name of an inner function is tried alone, and one that captures is left out.
+- **The second version of the claim.** The second red team broke it again: after the last call of a block the walker showed the line around the block, with that line's names, and an inner function's `print q` gave a global where the program means the outer function's `q`. No law looked at a return's line, or at a name that the code doesn't hold.
+- Reading every name after every line took 58 s on a function with 700 `if`s, and 865 MB on one with 800 locals. A name is in scope in a whole scope or not at all, so one read per scope is enough (1.1 s, and 0.1 s); 569 pages came out the same, byte for byte.
 - Finding a nested block's end by putting `nothing` in the place of its last statement: that takes away a local's first assignment, and with it the scope of later code. `nothing` goes after the statement now.
 - `back into` first went to the last stop. After a call at the top that was always the return into the middle of line 31, which tells nobody anything. It goes to lines now.
 
 ## Next step
 
-The red team's findings, then `R/night/reports/walk.md`.
+The report. After that, the decisions in it: above all, whether lowering itself gives lines and scopes.

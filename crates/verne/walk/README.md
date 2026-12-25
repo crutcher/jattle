@@ -35,18 +35,20 @@ A whole session is in [session.txt](../../../docs/frontier/rfc02/walk/session.tx
 - **`back`** goes to the last line of this call, or of its caller. It depends on the place alone; `undo` goes back over what you typed.
 - **A line's end** is a place too. `break if` is asked when a line starts and when one ends, so a condition that the last line of a call makes true is found, "in the middle of a step".
 - **A default argument** is computed by code of its own, which has the line of the function's definition.
+- **A return** is shown on the line that made the call, also when nothing of that line is left to do.
+- **A name of the function around** an inner function is refused there, not guessed: the inner function's code doesn't hold its value.
 - **`print`** runs an expression on a copy, with the names in sight. It can't change the run.
 
 ## How it is checked
 
 All in [docs/frontier/rfc02/walk](../../../docs/frontier/rfc02/walk):
 
-- `laws.sh` tries 19 laws at random points of every conformance program: going back after `next` or `into` is where you were; a run that was
+- `laws.sh` tries 20 laws at random points of every conformance program: going back after `next` or `into` is where you were; a run that was
   walked about in ends as one that wasn't, and as `verne --machine` does; a saved run, pasted, is the same moment and goes on to the same end;
   what `print x` says is what the next line prints; `run back` finds the breaks that `run` found. `make_programs.py` writes more programs.
 - `against_verne.py` compares output, errors and exit status with the real binary.
 - `lines_against_julia.jl` compares the lines with those of Julia's own lowering.
-- `cases.sh` compares ten kept sessions, each of which was wrong once.
+- `cases.sh` compares fourteen kept sessions, most of which were wrong once.
 
 `back` after `next` is only promised from a line's start, and not across the end of a run that threw.
 
@@ -55,5 +57,7 @@ All in [docs/frontier/rfc02/walk](../../../docs/frontier/rfc02/walk):
 - A saved line is checked against damage when it is pasted, not against a forger: who writes one by hand can put the machine in a state that
   no program reaches. The command `check` runs the program from its start and says whether it comes to that state.
 - A pasted line names a version by its format alone. One from another version of Verne is refused if its code or its state differs.
+- In a very long function with hundreds of nested blocks, not every block's end is looked for. The walker then says that a line in the middle of a step may be a neighbour.
+- A value's text is cut at 1,000 bytes in lists and at 20,000 for `print`.
 - A page has the last 4,000 steps at most, and is at most some 24 MB.
-- Going back copies the live state, so it takes longer with many live objects.
+- Going back copies the live state, so it takes longer with many live objects, and the kept states take memory: 300,000 live objects took 467 MB.

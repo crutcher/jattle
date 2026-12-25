@@ -51,6 +51,8 @@ pub enum Quality {
 
 /// How many times a top-level statement may be lowered again to learn about it, and how many reads one lowering has.
 const TRIES: usize = 600;
+/// And in all, times the statements of its code, so that a very long function doesn't take a minute.
+const WORK: usize = 100_000;
 const READS: usize = 400_000;
 
 /// A source statement that gets a mark. The first place is the whole top-level statement, which gets none.
@@ -65,7 +67,7 @@ struct Place {
     /// Whether it ends in a jump (`return`, `break`, `continue`).
     jumps: bool,
     closure: bool,
-    /// Its block's number. A name is in scope in all of a block or in none of it.
+    /// Its scope's number. A name is in scope in all of a block or in none of it, and `if` and `begin` open no scope.
     block: usize,
 }
 
@@ -79,6 +81,8 @@ struct Marks<'a> {
     cut: Option<(usize, bool)>,
     around: usize,
     blocks: usize,
+    /// The scope around, unless what is walked may open one.
+    scope: Option<usize>,
     local: bool,
     closure: bool,
 }
@@ -114,7 +118,7 @@ const NOWHERE: Span = Span { start: 0, stop: 0 };
 impl<'a> Marks<'a> {
     fn new(prefix: &'a [u8], top: usize, reads: &'a dyn Fn(usize, bool) -> Vec<Vec<u8>>, cut: Option<(usize, bool)>) -> Marks<'a> {
         let whole = Place { at: top, parent: 0, next: None, last: false, jumps: false, closure: false, block: 0 };
-        Marks { prefix, places: vec![whole], reads, counts: vec![0], cut, around: 0, blocks: 0, local: false, closure: false }
+        Marks { prefix, places: vec![whole], reads, counts: vec![0], cut, around: 0, blocks: 0, scope: None, local: false, closure: false }
     }
 
     /// A mark and its reads, then the statement `e`.
@@ -155,7 +159,12 @@ impl<'a> Marks<'a> {
         let mut out = Vec::new();
         let n = kids.len();
         let mut before: Option<usize> = None;
-        let block = self.new_block();
+        let around = self.scope;
+        let block = match around {
+            Some(b) => b,
+            None => self.new_block(),
+        };
+        self.scope = Some(block);
         for (i, k) in kids.into_iter().enumerate() {
             if is_block(&k) {
                 let k = self.walk(k);
@@ -169,6 +178,7 @@ impl<'a> Marks<'a> {
             }
             before = Some(k);
         }
+        self.scope = around;
         out
     }
 
@@ -213,6 +223,10 @@ impl<'a> Marks<'a> {
     fn walk(&mut self, e: Expr) -> Expr {
         let (h, mut kids) = spine(e);
         kids.reverse();
+        let scope = self.scope;
+        if !matches!(h, Expr::Head(Head::Block | Head::Token(Kind::KwIf | Kind::KwElseif), _)) {
+            self.scope = None;
+        }
         let mut new = match &h {
             Expr::Head(Head::Block, _) => self.block(kids, false),
             // Its condition runs once a turn, so it has a mark inside.
@@ -240,6 +254,7 @@ impl<'a> Marks<'a> {
             Expr::Head(Head::Token(Kind::KwStruct | Kind::KwAbstract | Kind::KwMacro | Kind::KwQuote), _) => kids,
             _ => self.all(kids, 0),
         };
+        self.scope = scope;
         new.reverse();
         fold(h, new)
     }
@@ -372,6 +387,8 @@ struct Ask<'a> {
     real: Vec<&'a CodeInfo>,
     prefix: Vec<u8>,
     tries: usize,
+    /// How many it may lower.
+    most: usize,
 }
 
 impl<'a> Ask<'a> {
@@ -399,7 +416,9 @@ pub fn tables(how: &How, e: &Expr, ci: &CodeInfo, fresh: &[CodeInfo]) -> (Table,
     let line = |at: usize| cli::lines::line_at(how.src, at);
     let mut real = vec![ci];
     real.extend(fresh.iter());
-    let mut ask = Ask { how, e, real, prefix: unused("walk", &[how.src]), tries: 0 };
+    let size: usize = real.iter().map(|c| c.code.len()).sum();
+    let most = TRIES.min(WORK / size.max(1)).max(8);
+    let mut ask = Ask { how, e, real, prefix: unused("walk", &[how.src]), tries: 0, most };
     let nothing = |_: usize, _: bool| Vec::new();
     let is_struct = matches!(head_of(e), Some(Head::Token(Kind::KwStruct)));
 
@@ -463,7 +482,7 @@ pub fn tables(how: &How, e: &Expr, ci: &CodeInfo, fresh: &[CodeInfo]) -> (Table,
     let chunk = (READS / open.max(1)).max(1);
     for some in names.chunks(chunk) {
         let reads = |k: usize, closure: bool| if closure || first.get(k) != Some(&k) { Vec::new() } else { some.to_vec() };
-        match if ask.tries < TRIES { ask.lower(&reads, None) } else { None } {
+        match if ask.tries < ask.most { ask.lower(&reads, None) } else { None } {
             Some((u, _)) if ask.fits(&u) => add(&mut scope, &u),
             _ => {
                 quality = Quality::Lines;
@@ -486,7 +505,7 @@ pub fn tables(how: &How, e: &Expr, ci: &CodeInfo, fresh: &[CodeInfo]) -> (Table,
             _ => {
                 for (k, ns) in &inner {
                     for n in ns {
-                        if ask.tries >= TRIES {
+                        if ask.tries >= ask.most {
                             scope[*k] = None;
                             quality = Quality::Lines;
                             break;
@@ -526,7 +545,7 @@ pub fn tables(how: &How, e: &Expr, ci: &CodeInfo, fresh: &[CodeInfo]) -> (Table,
             // `global x` in the inner function: then reading it there takes nothing from around.
             names.retain(|n| {
                 let reads = |at: usize, _: bool| if at == k { vec![n.clone()] } else { Vec::new() };
-                ask.tries >= TRIES || !ask.lower(&reads, None).map_or(false, |(u, _)| ask.fits(&u))
+                ask.tries >= ask.most || !ask.lower(&reads, None).map_or(false, |(u, _)| ask.fits(&u))
             });
         }
         hidden[k] = names;
@@ -555,7 +574,7 @@ pub fn tables(how: &How, e: &Expr, ci: &CodeInfo, fresh: &[CodeInfo]) -> (Table,
             let mut known = false;
             // `nothing` after the statement, which keeps the names that it assigns; or, if nothing gets past it, in its place.
             for keep in [true, false] {
-                if known || ask.tries >= TRIES {
+                if known || ask.tries >= ask.most {
                     break;
                 }
                 let Some((u, _)) = ask.lower(&nothing, Some((k, keep))) else { continue };

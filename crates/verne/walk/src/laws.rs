@@ -82,7 +82,7 @@ const LAWS: [&str; 20] = [
     "what a run printed when a limit cut it is a beginning of what it prints without the limit",
     "a run that a limit cut, given more, goes on as one that had more from the start",
     "`print x` before `println(\"@\", x)` gives what the program then prints, or it throws",
-    "the line that `when x changed` names has x in it, or is the call that made x an argument",
+    "the line that `when x changed` names has x in it, or is in the block that gives x its value, or made x an argument",
     "`run back` finds the breaks that `run` found, the last first",
     "any session of commands leaves the run as it was",
     "a saved line with one letter changed is refused, or is the same moment",
@@ -123,6 +123,23 @@ fn same_codes(a: &[ir::CodeInfo], b: &[ir::CodeInfo]) -> bool {
         })
 }
 
+/// Whether the line here is in a block whose value `x` gets: a line above, less indented, starts with `x =`.
+fn gives(s: &Session, x: &str) -> bool {
+    let deep = |l: &str| l.len() - l.trim_start().len();
+    let Some(n) = s.walk.line(s.walk.now.acts.len() - 1) else { return false };
+    let mut least = deep(&s.source_line(n));
+    for k in (1..n).rev() {
+        let l = s.source_line(k);
+        if !l.trim().is_empty() && deep(&l) < least {
+            least = deep(&l);
+            if l.trim_start().starts_with(&format!("{x} = ")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn has_word(line: &str, x: &str) -> bool {
     line.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '!')).any(|w| w == x)
 }
@@ -159,7 +176,7 @@ fn talk(path: &str, name: &str, dice: &mut Dice, t: &mut Tally, end: &Done, fuel
                         if let Some((c, _, _)) = s.walk.last_change(&w) {
                             let told = s.question(x);
                             let line = s.walk.line(s.walk.now.acts.len() - 1).map(|n| s.source_line(n)).unwrap_or_default();
-                            t.hold(14, name, at, told.is_ok() && (c == born || has_word(&line, x)));
+                            t.hold(14, name, at, told.is_ok() && (c == born || has_word(&line, x) || gives(&s, x)));
                         }
                     }
                 }
