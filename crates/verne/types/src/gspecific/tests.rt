@@ -1,8 +1,8 @@
-//! `more_specific_g` against Julia 1.14.0-rc1's `Base.morespecific` (#1233 layers 2 and 3b).
+//! `more_specific_g` against Julia 1.14.0-rc1's `Base.morespecific` (#1233 layers 2, 3b and 3c).
 
 use super::{more_specific_g, ms_run};
 use crate::builtins;
-use crate::builtins::{ABSTRACTARRAY_INT64_1, INT64, INTEGER, TYPENAME_ABSTRACTARRAY};
+use crate::builtins::{ABSTRACTARRAY_INT64_1, INT64, INTEGER, NOTHING, SIGNED, STRING, TYPENAME_ABSTRACTARRAY};
 use crate::gstore::{GArg, GNode};
 use crate::testing::{all_g, closed, gput, put, union};
 use crate::Node;
@@ -179,3 +179,88 @@ fn open_ms_agrees_with_julia() -> u8
     }).finish()
 }
 
+#[test]
+#[partial]
+fn open_ms_unions_agree_with_julia() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let signed_s = put(&mut s, Node::Nominal(SIGNED))?;
+        let string_s = put(&mut s, Node::Nominal(STRING))?;
+        let nothing_s = put(&mut s, Node::Nominal(NOTHING))?;
+        let int_string_s = union(&mut s, &ds, &[int_s, string_s])?;
+        let three_s = union(&mut s, &ds, &[int_s, string_s, nothing_s])?;
+        let t_int_string_s = put(&mut s, Node::Tuple(vec![int_string_s]))?;
+        let t_three_s = put(&mut s, Node::Tuple(vec![three_s]))?;
+        let t_integer_s = put(&mut s, Node::Tuple(vec![integer_s]))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = closed(&mut g, any_s)?;
+        let bottom = closed(&mut g, bottom_s)?;
+        let int = closed(&mut g, int_s)?;
+        let integer = closed(&mut g, integer_s)?;
+        let signed = closed(&mut g, signed_s)?;
+        let string = closed(&mut g, string_s)?;
+        let int_string = closed(&mut g, int_string_s)?;
+        let t_int_string = closed(&mut g, t_int_string_s)?;
+        let t_three = closed(&mut g, t_three_s)?;
+        let t_integer = closed(&mut g, t_integer_s)?;
+        let t = gput(&mut g, GNode::BVar(0))?;
+        let tup_t = gput(&mut g, GNode::GTuple(vec![t]))?;
+        let tup_integer_t = all_g(&mut g, b"T", bottom, integer, tup_t)?;
+        // Neither under the other, so `ms_run` is Julia's answer (rc1).
+        // Tuple{Union{Int64,String}} against Tuple{T} where T<:Integer: the union's Int64 beats Integer.
+        expect_that_pure!(log, ms_run(&mut s, &ds, &g, t_int_string, tup_integer_t), eq(Some(true)));
+        expect_that_pure!(log, ms_run(&mut s, &ds, &g, tup_integer_t, t_int_string), eq(Some(false)));
+        // Three members, Union{Nothing, Union{Int64,String}}: the second arm put in Stage A's store.
+        expect_that_pure!(log, ms_run(&mut s, &ds, &g, t_three, tup_integer_t), eq(Some(true)));
+        expect_that_pure!(log, ms_run(&mut s, &ds, &g, tup_integer_t, t_three), eq(Some(false)));
+        // An open union of three, Union{Int64, Union{String,T}} where T<:Signed: the second arm put in the open store.
+        let u3 = gput(&mut g, GNode::GUnion(vec![int, string, t]))?;
+        let tup_u3 = gput(&mut g, GNode::GTuple(vec![u3]))?;
+        let tup_u3_signed = all_g(&mut g, b"T", bottom, signed, tup_u3)?;
+        expect_that_pure!(log, ms_run(&mut s, &ds, &g, tup_u3_signed, tup_integer_t), eq(Some(true)));
+        expect_that_pure!(log, ms_run(&mut s, &ds, &g, tup_integer_t, tup_u3_signed), eq(Some(false)));
+        // Tuple{Union{Int64,String},T} where T against Tuple{Integer,T} where T.
+        let us_t = gput(&mut g, GNode::GTuple(vec![int_string, t]))?;
+        let us_t_w = all_g(&mut g, b"T", bottom, any, us_t)?;
+        let integer_t = gput(&mut g, GNode::GTuple(vec![integer, t]))?;
+        let integer_t_w = all_g(&mut g, b"T", bottom, any, integer_t)?;
+        expect_that_pure!(log, ms_run(&mut s, &ds, &g, us_t_w, integer_t_w), eq(Some(true)));
+        expect_that_pure!(log, ms_run(&mut s, &ds, &g, integer_t_w, us_t_w), eq(Some(false)));
+        // Tuple{Integer,T} where T against Tuple{Union{Int64,T},T} where T: an open union on the right.
+        let u_int_t = gput(&mut g, GNode::GUnion(vec![int, t]))?;
+        let ut_t = gput(&mut g, GNode::GTuple(vec![u_int_t, t]))?;
+        let ut_t_w = all_g(&mut g, b"T", bottom, any, ut_t)?;
+        expect_that_pure!(log, ms_run(&mut s, &ds, &g, integer_t_w, ut_t_w), eq(Some(true)));
+        expect_that_pure!(log, ms_run(&mut s, &ds, &g, ut_t_w, integer_t_w), eq(Some(false)));
+        // Tuple{T,Union{Int64,String}} where T against Tuple{T,Integer} where T.
+        let t_us = gput(&mut g, GNode::GTuple(vec![t, int_string]))?;
+        let t_us_w = all_g(&mut g, b"T", bottom, any, t_us)?;
+        let t_integer = gput(&mut g, GNode::GTuple(vec![t, integer]))?;
+        let t_integer_w = all_g(&mut g, b"T", bottom, any, t_integer)?;
+        expect_that_pure!(log, ms_run(&mut s, &ds, &g, t_us_w, t_integer_w), eq(Some(true)));
+        expect_that_pure!(log, ms_run(&mut s, &ds, &g, t_integer_w, t_us_w), eq(Some(false)));
+        // Never more specific than itself.
+        expect_that_pure!(log, ms_run(&mut s, &ds, &g, tup_u3_signed, tup_u3_signed), eq(Some(false)));
+        // Through `more_specific_g`, `<:` decides these: Tuple{Integer} is under Tuple{Union{Int64,T}} where T,
+        // which isn't under it, so Julia says true, and false the other way. But `search_open` gives up on
+        // `Tuple{Integer} <: (Tuple{Union{Int64,T}} where T)` (a binder as a union's member, inside a tuple),
+        // and Julia's answer then rests on that `<:`, so these are `None` until the search covers it.
+        let tup_u_int_t = gput(&mut g, GNode::GTuple(vec![u_int_t]))?;
+        let u2_any = all_g(&mut g, b"T", bottom, any, tup_u_int_t)?;
+        expect_that_pure!(log, msg(&mut s, &ds, &g, t_integer, u2_any)?, eq(None));
+        expect_that_pure!(log, msg(&mut s, &ds, &g, u2_any, t_integer)?, eq(None));
+        let u3_any = all_g(&mut g, b"T", bottom, any, tup_u3)?;
+        expect_that_pure!(log, msg(&mut s, &ds, &g, t_integer, u3_any)?, eq(None));
+        expect_that_pure!(log, msg(&mut s, &ds, &g, u3_any, t_integer)?, eq(None));
+        Ok(())
+    }).finish()
+}
