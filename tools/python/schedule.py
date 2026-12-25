@@ -272,7 +272,7 @@ def items(proj):
     """Every issue in the project, in its manual (dragged) order, with what `derive` needs (its
     milestone, whether it is an epic, and the open issues of this repository that it is blocked by),
     and what the queue needs: its Status and queue state, Agent, Claimable (lower case, or None),
-    labels, last update, and the pull requests that close it."""
+    labels, last update, the pull requests that close it, and its open sub-issues (`subs`)."""
     out, after = [], None
     while True:
         data = graphql("""query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 {
@@ -303,6 +303,7 @@ ITEM_FIELDS = """
 ISSUE_FIELDS = """id number title state url updatedAt issueType { name } milestone { title }
   labels(first: 50) { nodes { name } }
   closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number state updatedAt } }
+  subIssues(first: 50) { nodes { number state } }
   blockedBy(first: 100) { nodes { number state repository { nameWithOwner } } }"""
 PR_FIELDS = """id number title state url createdAt updatedAt mergeable baseRefName headRefName author { login }
   labels(first: 30) { nodes { name } } commits(last: 1) { nodes { commit { committedDate } } }"""
@@ -330,6 +331,8 @@ def issue_row(node, issue):
             "updated": issue.get("updatedAt"),
             "prs": [{"number": p["number"], "state": p["state"], "updated": p.get("updatedAt")}
                     for p in (issue.get("closedByPullRequestsReferences") or {}).get("nodes", [])],
+            "subs": sorted(s["number"] for s in (issue.get("subIssues") or {}).get("nodes", [])
+                           if s["state"] == "OPEN"),
             "blockers": sorted(b["number"] for b in (issue.get("blockedBy") or {}).get("nodes", [])
                                if b["state"] == "OPEN"
                                and b["repository"]["nameWithOwner"] == f"{OWNER}/{REPO}")}
@@ -437,6 +440,38 @@ def open_prs():
     out = gh_read("pr", "list", "-R", f"{OWNER}/{REPO}", "--state", "open", "--limit", "1000", "--json",
                   "id,number,title,state,url,createdAt,updatedAt,mergeable,baseRefName,headRefName,author,labels")
     return [pr_row(p) for p in json.loads(out)]
+
+
+# A pull request's body naming an issue it is for: a closing keyword, or `Part of` (a layer below the
+# last, #1897). GitHub records a closing reference only for a PR based on the default branch.
+PR_REF = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part\s+of)\s*:?\s+#(\d+)\b")
+
+
+def pr_refs(prs):
+    """The issues each open pull request names in its body (`PR_REF`): {issue: [PR numbers]}. `prs` are
+    {"number", "body"}."""
+    out = {}
+    for p in prs:
+        for n in sorted({int(m) for m in PR_REF.findall(p.get("body") or "")}):
+            out.setdefault(n, []).append(p["number"])
+    return out
+
+
+def open_pr_bodies():
+    """The repository's open pull requests' numbers and bodies, for `pr_refs`."""
+    return json.loads(gh_read("pr", "list", "-R", f"{OWNER}/{REPO}", "--state", "open", "--limit", "1000", "--json",
+                              "number,body"))
+
+
+def last_handoffs(threads_by_number):
+    """Each thread's last `**Handed off** #A, #B` comment's PR numbers, by number, for the threads with
+    one: whoever posted it, and whatever claim it closed (#1897)."""
+    out = {}
+    for n, thread in threads_by_number.items():
+        handed = [r for r in claim_records(thread) if r["kind"] == "handed off"]
+        if handed:
+            out[n] = max(handed, key=lambda r: r["id"])["prs"]
+    return out
 
 
 def main_moved_at():
@@ -2022,7 +2057,8 @@ def parked_work(issues, prs, every_open_pr):
             "prs": waiting, "stacks": stacks_of(merged, {p["number"] for p in waiting})}
 
 
-def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None, claims=None, scopes=None):
+def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None, claims=None, scopes=None,
+          handoffs=None, refs=None, open_numbers=None):
     """What keeps the schedule and the queue from showing the work: a read-only check, for a plan step.
 
     `rows` are the project's issues in schedule order (`items`; `scheduled` gives only the open ones,
@@ -2036,8 +2072,14 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None, c
       stale            claimed issues (In progress, or labelled status:in-progress) with no activity
                        on the issue or a PR that closes it for `stale_hours`: the lease is over;
       ready_blocked    Ready issues with an open blocker or a `decision`;
-      review_no_pr     In review issues (or labelled status:ready-for-review) with no open PR that
-                       closes them;
+      review_no_pr     In review issues (or labelled status:ready-for-review) that no open PR is
+                       for (#1897): none closes them (GitHub's record, `prs`), none is named by
+                       their last hand-off (`handoffs`, {issue: [PRs]}, `last_handoffs`), none names
+                       them in its body as `Closes` or `Part of` (`refs`, `pr_refs`: a stacked
+                       layer, or a PR on another base), and none is so for one of their open
+                       sub-issues (`subs`); `open_numbers` are the repository's open PR numbers
+                       (by default, those of `prs`). What is left is waiting on nothing: release the
+                       claim, or close the issue;
       closed_not_done  closed project issues whose Status isn't Done;
       open_done        open project issues whose Status is Done: the Auto-close issue workflow closes
                        an issue when it is set to Done, so one here is about to be closed, or was
@@ -2083,6 +2125,17 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None, c
         times = [at(t) for t in s["times"] if t]
         return bool(times) and max(times) < old
 
+    handoffs, refs = handoffs or {}, refs or {}
+    live = set(open_numbers) if open_numbers is not None else {p["number"] for p in open_prs}
+
+    def has_pr(n, depth=0):
+        """Whether an open PR is for issue `n`, or for one of its open sub-issues."""
+        row = by_row.get(n) or {}
+        return (any(p["state"] == "OPEN" for p in row.get("prs") or [])
+                or any(m in live for m in handoffs.get(n, ()))
+                or any(m in live for m in refs.get(n, ()))
+                or (depth < 3 and any(has_pr(m, depth + 1) for m in row.get("subs") or ())))
+
     return {
         "missing": sorted(i["number"] for i in repo_open if i["number"] not in inside),
         "no_kind": [r["number"] for r in open_rows if not r.get("kind")],
@@ -2092,7 +2145,7 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None, c
         "ready_blocked": [r["number"] for r in open_rows
                           if r.get("queue") == "ready" and (r["blockers"] or "decision" in (r.get("labels") or ()))],
         "review_no_pr": sorted(n for n, s in seen.items() if n in by_row and claim_state(s) == "review"
-                               and not any(p["state"] == "OPEN" for p in by_row[n].get("prs") or [])),
+                               and not has_pr(n)),
         "closed_not_done": [r["number"] for r in closed_rows if r.get("queue") != "done"],
         "open_done": [r["number"] for r in open_rows if r.get("queue") == "done"],
         "pr_no_handoff": sorted(p["number"] for p in open_prs if p.get("author") and p["author"] != OWNER
@@ -2144,7 +2197,9 @@ AUDIT_NAMES = {"missing": "open issues not in the project", "no_kind": "project 
                "no_task": "epics with no open task in the project", "conflicts": "issues placed before a blocker",
                "stale": f"claimed, with no activity for {LEASE_HOURS} hours",
                "ready_blocked": "Ready, but blocked or awaiting a decision",
-               "review_no_pr": "In review, with no open PR that closes it",
+               "review_no_pr": "In review, but no open PR is for it (none closes it, its last hand-off "
+                               "names none, none says Closes or Part of it, nor so for a sub-issue): release "
+                               "the claim, or close the issue",
                "closed_not_done": "closed, but Status isn't Done",
                "open_done": "open, but Status is Done, which closes the issue (Auto-close issue)",
                "pr_no_handoff": "another author's PR claimed outside Handoff or Float",
@@ -2266,10 +2321,15 @@ def main(argv=None):
         now = utcnow()
         rows, prs = items(proj), project_prs(proj)
         ready = [r["number"] for r in rows if r["state"] == "OPEN" and r.get("queue") == "ready"]
-        claimed = claim_threads(rows + prs, ready)
+        # The open sub-issues of the items in review, whose hand-offs count for their parents (#1897).
+        subs = {m for r in rows if r["state"] == "OPEN" and r.get("queue") == "review" for m in r.get("subs") or ()}
+        claimed = claim_threads(rows + prs, set(ready) | subs)
+        bodies = open_pr_bodies()
         found = audit(rows, repo_open_issues(), now, prs=prs, main_at=main_moved_at(),
                       claims=live_claims(claimed, now),
-                      scopes={n: item_footprint(claimed[n]["body"], claimed[n]["labels"]) for n in ready})
+                      scopes={n: item_footprint(claimed[n]["body"], claimed[n]["labels"]) for n in ready},
+                      handoffs=last_handoffs(claimed), refs=pr_refs(bodies),
+                      open_numbers={p["number"] for p in bodies})
         for key, name in AUDIT_NAMES.items():
             got = found[key]
             shown = (", ".join(f"#{a} before #{b}" for a, b in got) if key == "conflicts"
