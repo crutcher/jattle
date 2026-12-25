@@ -5,6 +5,7 @@
 
 import contextlib
 import io
+import json
 import re
 import unittest
 
@@ -13,6 +14,14 @@ import schedule
 # Claims settle at once here: no wait before the re-read, no pause between reads.
 schedule.CLAIM_WAIT = 0
 schedule.READ_PAUSE = 0
+
+
+def no_github(*args):
+    raise AssertionError(f"a test reached GitHub with no fake project: gh {' '.join(args)}")
+
+
+# No test runs `gh`: a FakeProject answers its lists, and without one a call is a failure.
+schedule.gh_read = no_github
 
 
 class FakeProject:
@@ -56,6 +65,8 @@ class FakeProject:
         self.thread, self.bodies, self.login, self.next_id = {}, {}, "crutcher", 1000
         self.after_comment = None  # called after each posted comment: another agent's claim, say
         schedule.VIEWER.clear()
+        # A fake project answers `gh`'s lists too, from the moment it is made.
+        schedule.gh_read = self.gh_read
 
     def pr_node(self, p):
         """A pull request's project item, with its content, as the queries ask for it."""
@@ -252,6 +263,27 @@ class FakeProject:
             return {"updateProjectV2Field": {"projectV2Field": {"configuration": self.config()}}}
         raise AssertionError(query)
 
+    def gh_read(self, *args):
+        """Answers schedule.py's `gh` lists from the same items: the open pull requests, the open issues,
+        the issues with a label, and when main moved."""
+        labels = lambda names: [{"name": l} for l in names]
+        if args[:2] == ("pr", "list"):
+            return json.dumps([{"id": f"C{p['number']}", "number": p["number"], "title": f"PR {p['number']}",
+                                "state": p["state"], "url": f"p/{p['number']}", "createdAt": "2027-01-01T00:00:00Z",
+                                "updatedAt": None, "mergeable": "MERGEABLE", "baseRefName": p["base"],
+                                "headRefName": p["head"], "author": {"login": p["author"]}, "labels": labels(p["labels"])}
+                               for p in self.prs if p["state"] == "OPEN"])
+        if args[:2] == ("issue", "list"):
+            wanted = args[args.index("--label") + 1] if "--label" in args else None
+            every = "all" in args
+            return json.dumps([{"id": f"C{i['number']}", "number": i["number"], "state": i["state"],
+                                "labels": labels(i["labels"]), "updatedAt": i["updated"]}
+                               for i in self.items
+                               if (every or i["state"] == "OPEN") and (wanted is None or wanted in i["labels"])])
+        if args[0] == "api" and args[1].endswith("/commits/main"):
+            return "2027-01-01T00:00:00Z\n"
+        raise AssertionError(args)
+
     def rest(self, method, path, **fields):
         """Answers schedule.py's REST calls: the labels' creation and update."""
         self.writes += 1
@@ -347,14 +379,8 @@ class ScheduleTest(unittest.TestCase):
     QUEUE_ROWS = [(n, 10 * n, "OPEN", {"status": "In progress", "agent": "a1"}) for n in range(1, 8)]
 
     def run_main(self, *argv):
-        """The command line's output, with the repository's open pull requests (which `sync` lists
-        through `gh`) taken as none."""
-        saved, schedule.open_prs = schedule.open_prs, lambda: []
-        try:
-            with contextlib.redirect_stdout(io.StringIO()) as out:
-                schedule.main(list(argv))
-        finally:
-            schedule.open_prs = saved
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            schedule.main(list(argv))
         return out.getvalue()
 
     def test_item_rows_reads_the_items_asked_for_as_the_whole_read_gives_them(self):

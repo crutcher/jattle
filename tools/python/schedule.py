@@ -425,18 +425,23 @@ def pr_row(pr, item=None, status=None, agent=None, head_at=None):
             "kind": None, "milestone": None, "rank": None, "prs": []}
 
 
+def gh_read(*args):
+    """What `gh ARGS` prints: the repository's lists that GraphQL isn't asked for (`gh pr list`,
+    `gh issue list`, `gh api`). Tests replace this function, as they do `graphql` and `rest`, so that
+    no test reaches GitHub (#1943: two tests of `sync` listed the real open pull requests)."""
+    return subprocess.run(["gh", *args], capture_output=True, text=True, check=True).stdout
+
+
 def open_prs():
     """The repository's open pull requests, as `pr_row`s outside the project (no item or Status)."""
-    out = subprocess.run(["gh", "pr", "list", "-R", f"{OWNER}/{REPO}", "--state", "open", "--limit", "1000", "--json",
-                          "id,number,title,state,url,createdAt,updatedAt,mergeable,baseRefName,headRefName,author,labels"],
-                         capture_output=True, text=True, check=True).stdout
+    out = gh_read("pr", "list", "-R", f"{OWNER}/{REPO}", "--state", "open", "--limit", "1000", "--json",
+                  "id,number,title,state,url,createdAt,updatedAt,mergeable,baseRefName,headRefName,author,labels")
     return [pr_row(p) for p in json.loads(out)]
 
 
 def main_moved_at():
     """When main's head commit was made."""
-    out = subprocess.run(["gh", "api", f"repos/{OWNER}/{REPO}/commits/main", "--jq", ".commit.committer.date"],
-                         capture_output=True, text=True, check=True).stdout
+    out = gh_read("api", f"repos/{OWNER}/{REPO}/commits/main", "--jq", ".commit.committer.date")
     return out.strip() or None
 
 
@@ -1916,9 +1921,8 @@ def labelled_issues():
     """The repository's issues, open or closed, with a `status:*` claim label."""
     out = {}
     for label in (CLAIMED, IN_REVIEW):
-        got = subprocess.run(["gh", "issue", "list", "-R", f"{OWNER}/{REPO}", "--label", label, "--state", "all",
-                              "--limit", "1000", "--json", "id,number,state,labels"],
-                             capture_output=True, text=True, check=True).stdout
+        got = gh_read("issue", "list", "-R", f"{OWNER}/{REPO}", "--label", label, "--state", "all",
+                      "--limit", "1000", "--json", "id,number,state,labels")
         for i in json.loads(got):
             out[i["number"]] = {"number": i["number"], "issue": i["id"], "state": i["state"],
                                 "labels": [l["name"] for l in i["labels"]]}
@@ -2128,9 +2132,8 @@ def show_parked(work, now):
 
 def repo_open_issues():
     """The repository's open issues, for `audit`."""
-    out = subprocess.run(["gh", "issue", "list", "-R", f"{OWNER}/{REPO}", "--state", "open", "--limit", "5000",
-                          "--json", "number,labels,updatedAt"], capture_output=True, text=True, check=True).stdout
-    got = json.loads(out)
+    got = json.loads(gh_read("issue", "list", "-R", f"{OWNER}/{REPO}", "--state", "open", "--limit", "5000",
+                             "--json", "number,labels,updatedAt"))
     if len(got) >= 5000:
         sys.exit("schedule.py audit: 5000 open issues, at gh's --limit; raise it")
     return [{"number": i["number"], "labels": [l["name"] for l in i["labels"]], "updatedAt": i["updatedAt"]}
