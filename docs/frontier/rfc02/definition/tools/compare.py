@@ -72,7 +72,7 @@ from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from julia.State use
-    Cell, Datum, Ending, Request, State, Text, Ty, Val, Vals, answers, bytes, clock, empty, entropy, event, exits, gap, more, named, number, only, quiet, read,
+    Cell, Datum, Ending, Request, State, Text, Ty, Val, Vals, answers, bytes, clock, empty, entropy, event, every, exits, gap, more, named, number, only, quiet, read,
     ref, returned, struct, system, type, typ, uncaught, write
 from julia.Known use String
 from julia.Types use alike, given, same_ty, same_val
@@ -99,12 +99,17 @@ among ts [] = false
 among ts (named n us ∷ l) = same_all ts (given us) || among ts l
 among ts (_ ∷ l) = among ts l
 
--- the type of something that the program has made while it ran: all its methods are here
+-- something of a type that the program has made while it ran, or that type itself: all its methods are here
+abbrev is_made : Ty → Bool
+is_made (every v t) = is_made t
+is_made (named n ps) = leb (len image.defs.types) n
+is_made t = false
+
 abbrev made_here : List Ty → Bool
-made_here (named n ps ∷ ts) = leb (len image.defs.types) n
-made_here (type (typ (named n ps)) ∷ ts) = leb (len image.defs.types) n
-made_here (only (typ (named n ps)) ∷ ts) = leb (len image.defs.types) n
-made_here _ = false
+made_here (type (typ t) ∷ ts) = is_made t
+made_here (only (typ t) ∷ ts) = is_made t
+made_here (t ∷ ts) = is_made t
+made_here [] = false
 
 abbrev found : Choice → Bool
 found nobody = false
