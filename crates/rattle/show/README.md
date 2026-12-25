@@ -24,10 +24,11 @@ The testing libraries re-export it, so tests keep writing `testkit::Text` and `e
 
 ## Semantics
 
-- **Writing is total.** Everything here is proved to end and never to panic, except the two functions that print, `report` and `Text::report`. They are `#[partial]` and say `always io { ⊤ }`.
+- **Writing is total.** Everything here is proved to end and never to panic, except the two functions that print, `report` and `Text::report`. They are `#[partial]`.
+- **`report` says what it writes** (#1484): each of its calls is a write of the next bytes to standard error (`always io`, over `specs.Writing 2 bytes io.old`, std's `WritesOn`), and nothing else; true means every byte went (`specs.Reported bytes io.old io.new true`), false that a write failed or took nothing (std's `GivesUp`). `Text::report` says the same of the text's bytes. A caller's own `io` contract can cite them.
 - **`report` stops at a failed write,** or at a write of no bytes, and returns `false`. It is std's `io::write_all`, which tries again only after a signal interrupts a write.
 - **Lists:** `show_list` prints `[a, b, c]` by default. A type may print its lists another way: `u8` prints a list of bytes as `b"text"`, with `\xNN` for the bytes outside ASCII's printable ones.
-- **Text has no contract** beyond totality: what a value looks like is tested, not specified.
+- **`Text`'s bytes are stated** for `new` (empty), `bytes`, `push`, `push_text` and `push_byte` (the old bytes, then the new). What `push_decimal`, `push_hex` and `Show`'s implementations add is tested, not specified.
 
 ## Implementing `Show`
 
@@ -46,7 +47,7 @@ them directly.
 
 ## How it is checked
 
-- **Proofs:** totality, for all but the two printing functions, and the digit alphabet's contracts and round trip.
+- **Proofs:** totality, for all but the two printing functions; what `report` and `Text::report` write; what `Text`'s `push`, `push_text` and `push_byte` add; and the digit alphabet's contracts and round trip.
 - **Tests:** `crates/rattle/show/src/tests.rt` prints through `report`. [`tests`](tests/README.md), a package of its own so that it can use `expect` (which depends on `show`), checks with `expect_that_io!` the exact text that every `Show` implementation, `push_decimal`, `push_hex` and `push_quoted` write, each kind of escape included, and the whole digit alphabet in bases 36 and 62. A mutation run over the crate runs both packages' tests (`tools/python/mutants.py` takes every test target under `crates/rattle/show`), so together they have to cover it.
 
 ## Pitfalls
