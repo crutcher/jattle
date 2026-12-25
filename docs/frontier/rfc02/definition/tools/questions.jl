@@ -163,6 +163,20 @@ function nested()
     UnionAll(T, UnionAll(N, Tuple{members...}))
 end
 
+"The same with counts: `Vararg{T,N}` and `NTuple{N,T}` beside arrays and values that share the N."
+function counted()
+    T = TypeVar(:T, Union{}, draw(Any[Any, Any, Integer, Real]))
+    N = TypeVar(:N)
+    parts = Any[NTuple{N,T}, NTuple{N,T}, NTuple{N,Int64}, NTuple{2,T}, Tuple{T,Vararg{T}}, Tuple{T,Vararg{T,N}}, Tuple{Vararg{T}}, Array{T,N}, Array{Int64,N}, AbstractArray{T,N}, Array{T}, Vector{T}, Val{N}, Val{2},
+        Int64, T, Vector{NTuple{N,T}}, Ref{NTuple{N,Int64}}, Tuple{Int64,Int64}, Tuple{Int64,UInt8}, Tuple{}, Tuple{Vararg{Int64}}, Matrix{Int64}, Any]
+    members = Any[draw(parts) for _ in 1:draw(Any[1, 1, 2])]
+    chance(0.6) && push!(members, draw(Any[Vararg{T,N}, Vararg{T,N}, Vararg{Int64,N}, Vararg{T}, Vararg{Int64}, Vararg{Any,N}, Vararg{T,2}, Vararg{NTuple{N,T}}]))
+    UnionAll(T, UnionAll(N, Tuple{members...}))
+end
+const MAKERS = Dict("two tuples with variables" => braided, "two tuples with types inside types" => nested, "two tuples with counts" => counted)
+"One of the three, or the one that ONLY asks for."
+some_tuple() = get(() -> draw(collect(values(MAKERS))), MAKERS, ONLY)()
+
 const KINDS = Any[DataType, UnionAll, Union, Core.TypeofBottom, Core.TypeEq, Core.TypeEgal]
 const PAIRS = [
     "two signatures of one function" => () -> two_of(some_sigs()),
@@ -178,6 +192,7 @@ const PAIRS = [
     "a form with its variables filled in, and the form" => () -> (T = formed(small(), small()); (filled(T), T)),
     "two tuples with variables" => () -> (A = braided(); (A, chance(0.2) ? filled(A) : braided())),
     "two tuples with types inside types" => () -> (nested(), nested()),
+    "two tuples with counts" => () -> (A = counted(); (A, chance(0.2) ? filled(A) : counted())),
     "the type of one type, and kinds of types" => () -> (A = draw(PIECES); (Type{chance(0.5) ? A : formed(A, small())}, Union{draw(KINDS),draw(KINDS)})),
 ]
 
@@ -210,12 +225,14 @@ const ONLY = get(ENV, "ONLY", "")      # one kind of pair, to look at it closely
 subtypes(n) = questions(n, () -> ((about, pair) = draw(filter(p -> ONLY in ("", p.first), PAIRS)); (something(pair(), (nothing, nothing))..., about)),
     (a, b) -> a <: b && !contradicted(a, b))
 
-const SMALL = Any[Int64, Nothing, Bool, Task, Vector{Int64}, Vector{Any}, Vector{Vector{Int64}}, Tuple{Int64}, Tuple{Nothing}, Tuple{Int64,Int64}]
+const SMALL = Any[Int64, Nothing, Bool, Task, Vector{Int64}, Vector{Any}, Vector{Vector{Int64}}, Tuple{}, Tuple{Int64}, Tuple{Nothing}, Tuple{Int64,Int64}, Tuple{Int64,UInt8}, Val{0}, Val{1}]
 "rc1 says yes to some pairs of tuples, and a type of values that is below the first and not below the second says that it's wrong."
 function contradicted(@nospecialize(a), @nospecialize(b))
     x = Base.unwrap_unionall(a)
     a isa UnionAll && x isa DataType && x.name === Tuple.name && 1 <= length(x.parameters) <= 3 || return false
-    for c in Iterators.product(ntuple(_ -> SMALL, length(x.parameters))...)
+    most = length(x.parameters)
+    each = [SMALL; filter(p -> p isa Type && isconcretetype(p), collect(x.parameters))]
+    for n in (Base.isvarargtype(x.parameters[most]) ? (0:most) : (most:most)), c in Iterators.product(ntuple(_ -> each, n)...)
         t = Tuple{c...}
         t <: a && !(t <: b) && return true
     end
@@ -236,7 +253,7 @@ function specific(n)
             s, sigs = draw(all_sigs)
             s, draw(sigs)
         else
-            make = occursin("inside", ONLY) || ONLY == "" && chance(0.5) ? nested : braided
+            make = get(() -> draw(collect(values(MAKERS))), MAKERS, ONLY)
             make(), make()
         end
         names = Set((string(a), string(b)))
@@ -294,7 +311,7 @@ end
 function fitted(n)
     found, asked, left = Tuple[], Set{String}(), Dict(true => cld(3n, 4), false => fld(n, 4))
     for _ in 1:300n
-        sig = chance(0.5) ? braided() : nested()
+        sig = some_tuple()
         types = call(sig)
         types === nothing && continue
         !isempty(types) && chance(0.4) && (types[draw(1:length(types))] = draw(LEAVES))

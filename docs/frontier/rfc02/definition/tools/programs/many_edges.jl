@@ -183,3 +183,7 @@ t111() = Tuple{Int64} <: (Tuple{T} where {S, T>:S}), Vector{Int64} <: (Vector{T}
 p112(x::Int64, y::T, z::Vararg{T,2}) where T = 1
 p112(x::T, y::T...) where T = 2
 t112() = p112(1, 2, 3, 4), p112(1, 2, 3), p112(1, :a, :b, :c), p112(:a, :b, :c, :d)
+p113(x::Tuple{T, Vararg{T,N}}, y::Vector{T}, z::Vararg{T,N}) where {T,N} = 1
+p113(x::Tuple{T,T}, y::Vararg{T,2}) where T = 2
+t113() = p113((Any[], Any[]), Any[], Any[]), p113((1, 2), [3], 4), p113((1, 2), 3, 4)
+t114() = (Val(0), 1) isa (Tuple{Val{N}, Int, Vararg{Int, N}} where N), (Val(0), 1) isa (Tuple{Val{N}, Vararg{Int, N}} where N), (Val(1), 1) isa (Tuple{Val{N}, Vararg{Int, N}} where N)
