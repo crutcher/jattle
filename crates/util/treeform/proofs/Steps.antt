@@ -6,7 +6,8 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.treeform.crate.invariants use offset
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
 from Rattle.treeform.specs use
-    Text, add, close, finish, grow, is_tag, kind_at, later, level, on, read, row, row_before, run, view
+    Step, Text, add, close, done, finish, grow, is_tag, kind_at, later, level, odd_line, on, read, read_line, row, row_before,
+    run, run_line, stop, view
 from Rattle.treeform.specs.Lemmas.Reading use after, run-break
 from Rattle.treeform.types use Next, On, Open, Tree
 from native.Bool use eqb, ltb
@@ -83,12 +84,10 @@ read-space kinds stack s i e =
     let none' : (i + 1) - (i + 1) ≡ 0 = omega in
     read-byte kinds stack s i i 32 e refl ∙ rw (none, none') refl
 
--- Any other byte.
-pub read-more : (kinds : Bool) (stack : List Open) (s : Text) (start i c : ℕ) → start ≤ i → get_elem? s i ≡ some c
-    → eqb c 10 ≡ false → ((c ≡ 32) × (start ≡ i) → ⊥)
-    → run kinds stack (line s start i) (drop i s) ≡ run kinds stack (line s start (i + 1)) (drop (i + 1) s)
-read-more kinds stack s start i c le e other not-space =
-    read-byte kinds stack s start i c e other ∙ ap (λ l. run kinds stack l (drop (i + 1) s)) (grown (ltb start i) refl)
+-- One more byte of the line, not a space of its indentation.
+pub grow-next : (s : Text) (start i c : ℕ) → start ≤ i → get_elem? s i ≡ some c → ((c ≡ 32) × (start ≡ i) → ⊥)
+    → grow (line s start i) c ≡ line s start (i + 1)
+grow-next s start i c le e not-space = grown (ltb start i) refl
   where
     first : (l : Text) → get_elem? l 0 ≡ some c → take 1 l ≡ c ∷ []
     first [] bad = absurd (grind only (bad))
@@ -103,6 +102,13 @@ read-more kinds stack s start i c le e other not-space =
         let one : i + 1 - start ≡ 1 = omega in
         let c-is : eqb c 32 ≡ false = grind only (not-space, same) in
         rw (none, one, c-is) (sym (first (drop start s) (ap (λ k. get_elem? (drop k s) 0) same ∙ head-of s i e)))
+
+-- Any other byte.
+pub read-more : (kinds : Bool) (stack : List Open) (s : Text) (start i c : ℕ) → start ≤ i → get_elem? s i ≡ some c
+    → eqb c 10 ≡ false → ((c ≡ 32) × (start ≡ i) → ⊥)
+    → run kinds stack (line s start i) (drop i s) ≡ run kinds stack (line s start (i + 1)) (drop (i + 1) s)
+read-more kinds stack s start i c le e other not-space =
+    read-byte kinds stack s start i c e other ∙ ap (λ l. run kinds stack l (drop (i + 1) s)) (grow-next s start i c le e not-space)
 
 -- What the line's row leaves, when the code's is `x` and the next line is `next` levels in.
 pub read-line : (kinds : Bool) (stack : List Open) (s body : Text) (start i c next : ℕ) (x : Next)
@@ -141,6 +147,84 @@ pub next-byte : (kinds : Bool) (stack stack' : List Open) (s : Text) (start i c 
 next-byte kinds stack stack' s start i c start' i' e le other not-space stack-is start-is i-is inv =
     let c-ok : eqb c 10 ≡ false = grind only (other) in
     rw (stack-is, start-is, i-is) (inv ∙ read-more kinds (reverse stack) s start i c le e c-ok not-space)
+
+-- ---- The line `read` refuses a text on, by the same steps (#1881)
+
+-- What `run_line` does after a line, by the step its row leaves, when the next line is `l` levels in.
+abbrev pub after_line : Bool → ℕ → Text → Option ℕ → Step → Option ℕ
+after_line kinds n s l (stop r) = some (odd_line n l)
+after_line kinds n s l (done t) = none
+after_line kinds n s l (on st) = run_line kinds (suc n) st [] s
+
+after_line-is : (kinds : Bool) (n : ℕ) (s : Text) (l : Option ℕ) (x : Step)
+    → elim x [ | stop r ↦ some (odd_line n l) | done t ↦ none | on st ↦ run_line kinds (suc n) st [] s ] ≡ after_line kinds n s l x
+after_line-is kinds n s l (stop r) = refl
+after_line-is kinds n s l (done t) = refl
+after_line-is kinds n s l (on st) = refl
+
+pub line-break : (kinds : Bool) (n : ℕ) (stack : List Open) (s : Text) (start i : ℕ) → get_elem? s i ≡ some 10
+    → run_line kinds n stack (line s start i) (drop i s)
+      ≡ after_line kinds n (drop (i + 1) s) (level (drop (i + 1) s)) (row_before kinds stack (line s start i) (level (drop (i + 1) s)))
+line-break kinds n stack s start i e =
+    ap (run_line kinds n stack (line s start i)) (drop_next s i e)
+      ∙ after_line-is kinds n (drop (i + 1) s) (level (drop (i + 1) s)) (row_before kinds stack (line s start i) (level (drop (i + 1) s)))
+
+line-byte : (kinds : Bool) (n : ℕ) (stack : List Open) (s : Text) (start i c : ℕ) → get_elem? s i ≡ some c → eqb c 10 ≡ false
+    → run_line kinds n stack (line s start i) (drop i s) ≡ run_line kinds n stack (grow (line s start i) c) (drop (i + 1) s)
+line-byte kinds n stack s start i c e other =
+    ap (run_line kinds n stack (line s start i)) (drop_next s i e) ∙ rw other refl
+
+line-space : (kinds : Bool) (n : ℕ) (stack : List Open) (s : Text) (i : ℕ) → get_elem? s i ≡ some 32
+    → run_line kinds n stack (line s i i) (drop i s) ≡ run_line kinds n stack (line s (i + 1) (i + 1)) (drop (i + 1) s)
+line-space kinds n stack s i e =
+    let none : i - i ≡ 0 = omega in
+    let none' : (i + 1) - (i + 1) ≡ 0 = omega in
+    line-byte kinds n stack s i i 32 e refl ∙ rw (none, none') refl
+
+line-more : (kinds : Bool) (n : ℕ) (stack : List Open) (s : Text) (start i c : ℕ) → start ≤ i → get_elem? s i ≡ some c
+    → eqb c 10 ≡ false → ((c ≡ 32) × (start ≡ i) → ⊥)
+    → run_line kinds n stack (line s start i) (drop i s) ≡ run_line kinds n stack (line s start (i + 1)) (drop (i + 1) s)
+line-more kinds n stack s start i c le e other not-space =
+    line-byte kinds n stack s start i c e other ∙ ap (λ l. run_line kinds n stack l (drop (i + 1) s)) (grow-next s start i c le e not-space)
+
+-- What the line's row leaves, as `run_line` counts it.
+pub line-line : (kinds : Bool) (stack : List Open) (s body : Text) (start i c next n : ℕ) (x : Next)
+    → get_elem? s i ≡ some c → c ≡ 10 → level (drop (i + 1) s) ≡ some next → body ≡ line s start i
+    → view x ≡ row kinds (reverse stack) body next
+    → read_line kinds s ≡ run_line kinds n (reverse stack) (line s start i) (drop i s)
+    → read_line kinds s ≡ after_line kinds n (drop (i + 1) s) (some next) (view x)
+line-line kinds stack s body start i c next n x e c-is lev body-is x-is inv =
+    inv
+      ∙ line-break kinds n (reverse stack) s start i (e ∙ ap some c-is)
+      ∙ ap (λ l. after_line kinds n (drop (i + 1) s) l (row_before kinds (reverse stack) (line s start i) l)) lev
+      ∙ ap (λ b. after_line kinds n (drop (i + 1) s) (some next) (row kinds (reverse stack) b next)) (sym body-is)
+      ∙ ap (after_line kinds n (drop (i + 1) s) (some next)) (sym x-is)
+
+pub next-line-l : (kinds : Bool) (s : Text) (i next n n' start' i' : ℕ) (open' stack' : List Open)
+    → read_line kinds s ≡ after_line kinds n (drop (i + 1) s) (some next) (view (On open')) → stack' ≡ open' → n' ≡ suc n
+    → start' ≡ i + 1 → i' ≡ i + 1
+    → read_line kinds s ≡ run_line kinds n' (reverse stack') (line s start' i') (drop i' s)
+next-line-l kinds s i next n n' start' i' open' stack' step stack-is n-is start-is i-is =
+    let none : i' - start' ≡ 0 = omega in
+    rw (stack-is, n-is, none, i-is) step
+
+pub next-space-l : (kinds : Bool) (stack stack' : List Open) (s : Text) (start i c start' i' n n' : ℕ)
+    → get_elem? s i ≡ some c → c ≡ 32 → start ≡ i → stack' ≡ stack → n' ≡ n → start' ≡ i + 1 → i' ≡ i + 1
+    → read_line kinds s ≡ run_line kinds n (reverse stack) (line s start i) (drop i s)
+    → read_line kinds s ≡ run_line kinds n' (reverse stack') (line s start' i') (drop i' s)
+next-space-l kinds stack stack' s start i c start' i' n n' e c-is at stack-is n-is start-is i-is inv =
+    let here : read_line kinds s ≡ run_line kinds n (reverse stack) (line s i i) (drop i s) =
+      inv ∙ ap (λ k. run_line kinds n (reverse stack) (line s k i) (drop i s)) at in
+    rw (stack-is, n-is, start-is, i-is) (here ∙ line-space kinds n (reverse stack) s i (e ∙ ap some c-is))
+
+pub next-byte-l : (kinds : Bool) (stack stack' : List Open) (s : Text) (start i c start' i' n n' : ℕ)
+    → get_elem? s i ≡ some c → start ≤ i → (c ≡ 10 → ⊥) → ((c ≡ 32) × (start ≡ i) → ⊥)
+    → stack' ≡ stack → n' ≡ n → start' ≡ start → i' ≡ i + 1
+    → read_line kinds s ≡ run_line kinds n (reverse stack) (line s start i) (drop i s)
+    → read_line kinds s ≡ run_line kinds n' (reverse stack') (line s start' i') (drop i' s)
+next-byte-l kinds stack stack' s start i c start' i' n n' e le other not-space stack-is n-is start-is i-is inv =
+    let c-ok : eqb c 10 ≡ false = grind only (other) in
+    rw (stack-is, n-is, start-is, i-is) (inv ∙ line-more kinds n (reverse stack) s start i c le e c-ok not-space)
 
 -- ---- `finish`'s loop
 
