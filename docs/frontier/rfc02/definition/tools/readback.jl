@@ -4,8 +4,8 @@
 #     for x in image callee arguments; do ./check.sh nf --whole src/PushImage.antt $x; done | $JULIA tools/readback.jl tools/programs/push.jl
 #
 # It shares no code with tools/export.jl. It turns each term back into what it stands for in Julia, and asks rc1 for the same thing:
-# every declaration, binding, method, statement and choice. Then the toy kernel runs the call on what was read, with the code, the meanings of
-# names and the choices from the image alone. The first difference ends it.
+# every declaration, binding, method, statement and choice. Then the toy kernel runs the call on what was read: the code, the meanings of names and
+# the choices are the image's alone, and the builtins, types and memory are rc1's, as always on the toy. The first difference ends it.
 module ReadBack
 
 const TOY = let top = normpath(@__DIR__, "../../../../.."), file = "docs/frontier/boot-julia/BootKernel/src/BootKernel.jl"
@@ -336,9 +336,12 @@ end
 
 # ---- The run
 
-"A statement for the toy: each name stands replaced by what it means in the image, so that the toy can't ask rc1."
+"A statement for the toy: each constant's name stands replaced by what it means in the image, so that the toy can't ask rc1. A variable stays."
 function closed(@nospecialize(x), means)
-    x isa GlobalRef && return haskey(means, (x.mod, x.name)) ? QuoteNode(means[(x.mod, x.name)]) : GlobalRef(ReadBack, Symbol("not in the image: ", x))
+    if x isa GlobalRef
+        haskey(means, (x.mod, x.name)) || return GlobalRef(ReadBack, Symbol("not in the image: ", x))
+        return isconst(x.mod, x.name) ? QuoteNode(means[(x.mod, x.name)]) : x
+    end
     x === SKIP ? nothing : x isa Lit ? QuoteNode(x.value) :
         x isa Core.GotoIfNot ? Core.GotoIfNot(closed(x.cond, means), x.dest) : x isa Core.ReturnNode ? Core.ReturnNode(closed(x.val, means)) :
         x isa Core.EnterNode && isdefined(x, :scope) ? Core.EnterNode(x.catch_dest, closed(x.scope, means)) :
@@ -397,9 +400,15 @@ function main(program, image, callee, arguments)
     means, methods = Dict{Tuple{Module,Symbol},Any}(), Dict{Int,Any}()
     for (place, e) in enumerate(IMAGE[:events])
         if e.head == "means"
-            m, name = module_of(e.args[1]), Symbol(text(e.args[2]))
-            check(isempty(methods) && !haskey(means, (m, name)) && e.args[3].head == "constant", "the binding of ", m, ".", name)
-            means[(m, name)] = val(present(e.args[3].args[1]))
+            m, name, meaning = module_of(e.args[1]), Symbol(text(e.args[2])), e.args[3]
+            check(isempty(methods) && !haskey(means, (m, name)) && isconst(m, name) == (meaning.head == "constant"), "the binding of ", m, ".", name)
+            cell = if meaning.head == "constant"
+                meaning.args[1]
+            else
+                check(meaning.head == "variable" && ty(meaning.args[2]) == Core.get_binding_type(m, name), "the type of ", m, ".", name)
+                only(only(o for (k, o) in IMAGE[:heap] if k == meaning.args[1])[:held].args[1])
+            end
+            means[(m, name)] = val(present(cell))
             check(same_value(means[(m, name)], getglobal(m, name)), "what ", m, ".", name, " means")
         else
             check(e.head == "adds", "an event ", e.head)
@@ -429,7 +438,8 @@ function main(program, image, callee, arguments)
         length(largest[2]), " here, ", length(Base.uncompressed_ir(largest[1]).code), " there)")
     println(length(IMAGE[:types]), " declarations (", hidden, " fields of the runtime's own types written `Any`), ", length(means), " bindings and ",
         length(IMAGE[:chosen]), " choices are rc1's")
-    println("run from the image alone, `", f, "(", join(map(repr, given), ", "), ")` ", threw ? "throws " : "answers ", repr(answer), " after ", steps, " steps")
+    println("run from the image alone, `", f, "(", join(map(repr, given), ", "), ")` ", threw ? "throws " : "answers ", repr(answer), " after ",
+        steps, " steps")
 end
 
 end
