@@ -14,6 +14,7 @@ import * as base from "./base.ts";
 import * as bigfloat from "./bigfloat.ts";
 import * as bigint from "./bigint.ts";
 import * as cli from "./cli.ts";
+import * as syntax from "./syntax.ts";
 import * as common from "./common.ts";
 import { at, Choices, type Generator } from "./common.ts";
 import * as nat from "./nat.ts";
@@ -28,7 +29,7 @@ export interface Crate {
 }
 
 /** The ported crates, by name. */
-export const MODULES: Record<string, { GENERATORS: Record<string, Generator>; CRATE: Crate }> = { nat, unicode, bigint, bigfloat, base, cli };
+export const MODULES: Record<string, { GENERATORS: Record<string, Generator>; CRATE: Crate }> = { nat, unicode, bigint, bigfloat, base, cli, syntax };
 
 export const CRATES: Record<string, Crate> = Object.fromEntries(Object.entries(MODULES).map(([name, m]) => [name, m.CRATE]));
 
