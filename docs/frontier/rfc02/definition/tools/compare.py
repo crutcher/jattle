@@ -4,6 +4,7 @@
     tools/compare.py PROGRAMS.jl WORKDIR [PART]     PROGRAMS.jl has functions `t001()`, `t002()`, ..., and whatever they need
 
 The programs are split into parts of 20, which are exported and run side by side, 6 at a time (NPROC). PART picks one of them, from 1.
+The definition is the one around this file, or the folder that DEFINITION names, such as a commit written out with `git archive`.
 Needs Julia 1.14.0-rc1 (JULIA) and AnTT (as check.sh finds it). Prints each program that ends otherwise than in rc1, and a count.
 """
 import hashlib, json, os, pathlib, re, subprocess, sys
@@ -11,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 HERE = pathlib.Path(__file__).resolve().parent
 D = HERE.parent
+SRC = pathlib.Path(os.environ.get("DEFINITION", D)) / "src"
 JULIA = os.environ.get("JULIA", os.path.expanduser("~/.local/opt/julia-1.14.0-rc1/bin/julia"))
 NPROC, SIZE, TERM = int(os.environ.get("NPROC", 6)), 20, 1
 MOVES, LIMIT = int(os.environ.get("MOVES", 20000)), int(os.environ.get("LIMIT", 40))       # of one program: moves, and seconds
@@ -49,10 +51,11 @@ config = json.loads((D / "antt-project.json").read_text())
 # a copy of the definition, so that it may be edited while this runs
 copy = work / "definition" / "src"
 copy.mkdir(parents=True, exist_ok=True)
-modules = [l for l in (D / "src" / "Lib.antt").read_text().splitlines() if not re.search(r"Image$|mod Examples$|mod Table$", l)]
+modules = [l for l in (SRC / "Lib.antt").read_text().splitlines() if not re.search(r"Image$|mod Examples$|mod Table$", l)]
 (copy / "Lib.antt").write_text("\n".join(modules) + "\n")
 for l in modules:
-    if l.startswith("pub mod "): (copy / f"{l.split()[2]}.antt").write_text((D / "src" / f"{l.split()[2]}.antt").read_text())
+    if l.startswith("pub mod "): (copy / f"{l.split()[2]}.antt").write_text((SRC / f"{l.split()[2]}.antt").read_text())
+(copy.parent / "antt-project.json").write_text(json.dumps(config))
 config["name"] = "many"; config["mounts"]["julia"] = str(copy.parent)
 (project / "antt-project.json").write_text(json.dumps(config))
 ENV = dict(os.environ, ANTT_CACHE_DIR=str(work / "cache"))
@@ -130,7 +133,8 @@ total = bad = 0
 with ThreadPoolExecutor(NPROC) as pool:
     results = list(pool.map(one_part, parts))
     (project / "src" / "Lib.antt").write_text("".join(f"pub mod {r[0]}Image\npub mod Run{r[0]}\n" for r in results if r[2]))
-    list(pool.map(lambda r: run([ANTT, "check", f"src/Run{r[0]}.antt"], project, 100), [r for r in results if r[2]]))
+    for r, (code, out, err) in zip(results, pool.map(lambda r: run([ANTT, "check", f"src/Run{r[0]}.antt"], project, 100) if r[2] else (0, "", ""), results)):
+        if code != 0: sys.exit(f"{r[0]} doesn't check, so nothing was run:\n" + "\n".join((out + err).splitlines()[:8])[:1500])
     for r in results: total += r[1]
     print(f"{total} programs to run", flush=True)
     done = 0
