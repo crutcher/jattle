@@ -54,7 +54,7 @@ checks; a foundation library meets its foundation standard too.
 
 An edit reruns its crate's whole theorem check, so keep each crate small enough that an edit's proof
 comes back while you wait: split a crate when an edit's reproof passes about 30 seconds
-(`tools/python/crate_size.py --time CRATE`). Time follows the proofs' difficulty more than their length, but
+(`bun tools/typescript/src/crate_size.ts --time CRATE`). Time follows the proofs' difficulty more than their length, but
 lines are the cheap proxy: presubmit warns past 10,000 lines of code, specs and proofs (#143).
 
 ## The loop

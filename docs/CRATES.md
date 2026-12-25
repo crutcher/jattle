@@ -121,7 +121,7 @@ between the summary and **How it is checked**.
   checks that it exists. A `checked:` status names a test function or a difftest operation first, and a check
   by hand only after it (spill 049). The README's **How it is checked** tells the story, and the ledger lists the
   claims.
-- **Size:** under `tools/python/crate_size.py`'s budget, or with an issue to split it (#143).
+- **Size:** under `tools/typescript/src/crate_size.ts`'s budget, or with an issue to split it (#143).
 - **Listed:** a library has a row in its group's README (`crates/GROUP/README.md`, which
   `crate_docs.py` checks), and a lemma library one in its crate's row; a tool, in
   [tools/README.md](../tools/README.md).

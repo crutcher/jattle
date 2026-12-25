@@ -131,6 +131,6 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   `Head` changes, also rerun `matchers/names.py`; a new head may need a name in `spec_parse.py`'s
   `HEAD_NAMES`.
 - **The crate is over the size budget:** 13,400 lines against
-  [`tools/python/crate_size.py`](../../../tools/python/crate_size.py)'s 10,000 (#143), and an edit reproves all of it,
+  [`tools/typescript/src/crate_size.ts`](../../../tools/typescript/src/crate_size.ts)'s 10,000 (#143), and an edit reproves all of it,
   in about 39 s. While working, check one module with
   `bazel run //crates/verne/syntax:syntax.dev -- --only PREFIX`.
