@@ -38,7 +38,7 @@ for a host at the system's edge, with its reason (`cli`'s `interpret_deep` start
 is limited after the crates it calls. `tools/typescript/src/limits.ts` checks the tables in presubmit.
 
 The marks are claims, so a library's ledger has a `CRATE.marks` row (`proved: `marks``, which
-`proof_ledger.py` checks against the root), and the stack's claims rest on them (`stack.never_panics`).
+`proof_ledger.ts` checks against the root), and the stack's claims rest on them (`stack.never_panics`).
 
 ## Tests
 
@@ -117,7 +117,7 @@ between the summary and **How it is checked**.
 - **Public items** have a one-line summary and their contract in words.
 - **A proved library** has tests or laws beyond its proofs.
 - **A proof ledger:** a top-level library crate has `PROOFS.md`, one row per claim it makes, with
-  its status and what it rests on (#369). `tools/python/proof_ledger.py` checks it, and `tools/typescript/src/crate_docs.ts`
+  its status and what it rests on (#369). `tools/typescript/src/proof_ledger.ts` checks it, and `tools/typescript/src/crate_docs.ts`
   checks that it exists. A `checked:` status names a test function or a difftest operation first, and a check
   by hand only after it (spill 049). The README's **How it is checked** tells the story, and the ledger lists the
   claims.
