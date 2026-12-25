@@ -93,7 +93,10 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(report["ok"])
         self.assertEqual(report["except"], [])
-        self.assertEqual({n: s for n, s in states(report).items() if s != "ok"}, {"bazel slots": "absent"})
+        # The row files' merge driver is the real clone's git config, set or not (#1742).
+        self.assertIn(states(report).pop("row merge"), ("ok", "absent"))
+        rest = {n: s for n, s in states(report).items() if n != "row merge"}
+        self.assertEqual({n: s for n, s in rest.items() if s != "ok"}, {"bazel slots": "absent"})
 
     def test_the_plain_report_says_the_same(self):
         run = self.machine.run()
