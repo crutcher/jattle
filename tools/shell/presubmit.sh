@@ -143,6 +143,7 @@ bun tools/typescript/src/check_names.ts || fail "a doc or source names a check w
 bun tools/typescript/src/copies.ts || fail "a file marked copy-of differs from its source: change both (tools/typescript/src/copies.ts)"
 bun tools/typescript/src/crate_tests.ts || fail "a crate has no tests, or PENDING is stale: docs/CRATES.md, \"Tests\" (tools/typescript/src/crate_tests.ts)"
 bun tools/typescript/src/limits.ts || fail "a proved crate doesn't limit what its functions may do: docs/CRATES.md, \"Marks\" (tools/typescript/src/limits.ts)"
+bun tools/typescript/src/version_tags.ts > /dev/null || fail "a spec's version tag is malformed, tags nothing, or is newer than the reference: docs/julia-bump.md (tools/typescript/src/version_tags.ts)"
 echo "all of them"
 
 step "The proof ledgers check (#369)"
