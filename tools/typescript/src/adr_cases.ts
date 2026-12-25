@@ -71,6 +71,22 @@ export function cases(): Case[] {
       what: "`<:` isn't transitive through `Type{T}`'s kind cover over tuples",
       places: [`${types}/src/subtype/tests.rt`, `${types}/PROOFS.md`],
     },
+    // 0007 and 0008 (#2012): their other places (the CLI's README, the syntax-errors folder, bigint's
+    // README and spec, the difftest's generators) gain their citations under #963.
+    {
+      n: "0007",
+      file: "0007-closer-at-first-byte.md",
+      issue: 537,
+      what: "A file whose first byte is `)` or `]` fails with an `AssertionError`, not a `ParseError` (new in 1.14)",
+      places: ["README.md"],
+    },
+    {
+      n: "0008",
+      file: "0008-bigint-second-sign.md",
+      issue: 189,
+      what: "`parse(BigInt, …)` accepts a second sign and inner spaces that every other integer type rejects",
+      places: ["README.md"],
+    },
   ];
 }
 

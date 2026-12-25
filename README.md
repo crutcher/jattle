@@ -292,12 +292,14 @@ maintainer's fork of Julia. Reporting them upstream is
   - [#370](https://github.com/crutcher/verne/issues/370): a `'` after a suffixed adjoint does the
     same (1.14).
   - [#537](https://github.com/crutcher/verne/issues/537): a file starting with `)` or `]` fails with
-    an `AssertionError`, not a `ParseError`.
+    an `AssertionError`, not a `ParseError`. Verne reports the `ParseError`
+    ([case 0007](variants/0007-closer-at-first-byte.md)).
   - [#1013](https://github.com/crutcher/verne/issues/1013): the operator `..` is no longer parsed
     like the others: `(.., 1)` is a `ParseError`, and `..x` is accepted (1.14).
 - **Numbers**
   - [#189](https://github.com/crutcher/verne/issues/189): `parse(BigInt, …)` accepts a second sign
-    and spaces that `parse(Int, …)` rejects.
+    and spaces that `parse(Int, …)` rejects. Verne's `BigInt::from_text` doesn't
+    ([case 0008](variants/0008-bigint-second-sign.md)).
   - [#917](https://github.com/crutcher/verne/issues/917): `x^n` on `Float64` rounds wrongly for about
     a quarter of inputs on x86-64 (since 1.12).
   - [#1010](https://github.com/crutcher/verne/issues/1010): `fourthroot(::Float16)` and
