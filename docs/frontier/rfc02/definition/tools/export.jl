@@ -604,7 +604,7 @@ mutable struct Program
 end
 Program(@nospecialize(f), given = () -> Any[]) = Program(f, given, Trace(), nothing, 0, "", false, (UInt8[], UInt8[]), "")
 
-const PATIENCE = 1_000_000      # steps of the toy, for one program
+const PATIENCE = parse(Int, get(ENV, "PATIENCE", "1000000"))      # steps of the toy, for one program
 
 "Runs a program on the toy. Gives how it ended."
 function toy!(p::Program)

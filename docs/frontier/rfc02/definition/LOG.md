@@ -10,17 +10,35 @@
 - **Likeliest failure.** Typed memory read through raw pointers of another type. Second: a primitive that calls back into Julia, which wants a continuation in the state.
 - **What the red team will find:** at least two programs that the state can't express. My guesses: finalizers and weak references, and memory that C gave us.
 
-## Where it stands (14:45 UTC)
+## Where it stands (19:43 UTC)
 
-The state, the step, subtyping, method choice, and 297 of the 432 primitives are written and check from nothing in 5 to 7 s. All that a program can say with `Base` alone runs, but for what is listed under "Not there" in the report.
+The state, the step, subtyping, method choice, and 310 of the 438 primitives are written and check from nothing in about 4 s. All that a program can say with `Base` alone runs, but for what is listed under "Not there" in the report.
 
-**The main tests,** each a comparison with rc1:
+**Programs against rc1** (`tools/compare.py`): run by the checker with our own method choice; the ending, the exception's fields and what was written have to be the same, and the checker has to print so.
+
+| | Ran | As in rc1 | Stop with a reason | Otherwise | Too long | Left out |
+|---|---|---|---|---|---|---|
+| `many_text.jl`: strings, numbers as text, regular `Base` text functions | 99 | 98 | 1 | 0 | 0 | 1 |
+| `many_values.jl`: numbers, arrays, dictionaries, sorting | 99 | 99 | 0 | 0 | 0 | 1 |
+| `many_control.jl`: loops, exceptions, closures, keywords | 87 | 82 | 5 | 0 | 0 | 3 |
+| `many_edges.jl`: odd corners that broke something once | 127 | 123 | 4 | 0 | 0 | 0 |
+| `many_rows.jl`: one primitive each | 284 | 284 | 0 | 0 | 0 | 0 |
+| `many_define.jl`: methods, types and modules made while running | 131 | 128 | 1 | 2 | 0 | 1 |
+| `many_tasks.jl`: tasks, channels, locks | 63 | 63 | 0 | 0 | 0 | 0 |
+| `many_output.jl`: printing, to both streams | 29 | 28 | 1 | 0 | 0 | 1 |
+| `many_exit.jl`: `exit`, its hooks, finalizers at the end | 14 | 13 | 1 | 0 | 0 | 0 |
+| `many_errors.jl`: the whole text of an error | 1 | 1 | 0 | 0 | 0 | 0 |
+| **All** | 934 | 919 | 13 | 2 | 0 | 7 |
+| The fresh attacker's programs | 146 | 126 | 15 | 2 | 3 | 14 |
+
+"Otherwise" are two programs that differ by a warning of rc1's about an access that it calls deprecated (DECISIONS.md, last table). "Left out" are programs that need over a million steps, or something that an image can't hold.
+
+**The other tests:**
 
 | | How many | Otherwise than rc1 |
 |---|---|---|
-| Small programs of `Base` (`tools/programs/many_{text,values,control,edges,define,tasks}.jl`), run by the checker with our own method choice: `tools/compare.py` | about 440 | none; about ten stop with a reason |
-| Primitives called one by one, also with wrong arguments | about 3,500 calls | the known differences (DECISIONS.md, last table) |
-| Questions about types and method choice, drawn from `Base`'s own methods: `tools/ask.py` | 6,000 since the last repair | none |
+| Primitives called one by one, also with wrong arguments | 5,209 calls: 5,057 as rc1, 37 otherwise, 76 stop, 39 left out | 19 known differences (DECISIONS.md, last table) and 18 of the test's own, such as globals that an earlier call had changed |
+| Questions about types, method choice and static parameters, from `Base`'s own methods, three shapes of tuples, and types grown at random: `tools/ask.py` | 252,000 on the last commit | no wrong subtype; 12 otherwise, in forms that nobody writes: a bound inside a bound, or types that have no values; 461 "can't tell", all about kinds of types |
 | Random operations on bits and floats | 15,707 | none |
 | The prelude against rc1's C code | 20,044 | none |
 
@@ -39,7 +57,7 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 | `paused`: a run that was stopped after any move goes on as if it hadn't been | proved | `src/Meaning.antt` |
 | For every engine with a `decode`: what it said is a beginning of what the run says; if it ended, the run ends so; if the run ends, so does the engine with room; two engines agree (one thread, a host that only answers) | proved | `src/Driven.antt` |
 | `loop_in_lanes`: a loop done in lanes that don't clash ends in the state of its moves in order, names and addresses too | proved | `src/Lanes.antt` |
-| All of it from nothing: 50 modules, 6,026 declarations, none with a hole or an axiom, 6.7 s on a busy machine, 4.6 s before | ran, 14:38 | `./check.sh check --no-cache src` |
+| All of it from nothing: 52 modules, 6,505 declarations, none with a hole or an axiom, about 4 s | ran, 19:43 | `./check.sh check --no-cache src` |
 | `objectid` of symbols and strings, 17 cases: as rc1 | ran | `src/Hash.antt` |
 | The table of operators: 195,360 names asked, all as rc1 | ran | `tools/unicode.jl` |
 
@@ -108,6 +126,7 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 60. **Bounds as rc1 asks them:** a type has to be the lower bound itself, or lie below the upper one. *Lost:* nothing; the rule that I had was longer.
 61. **A tail with a count ends at its count when two signatures are compared:** `Tuple{Int, T, Vararg{T,2}}` has four members and no fifth. 11 of 2,000 pairs were in the wrong order.
 62. **Which places give a method's static parameter its value.** Not the upper bound of a `where` inside a parameter: `f(::Type{Vector{P} where P<:T}) where T` finds no T, as in rc1; its lower bound does unless that variable stands only in tuples. The members of a `Union` are tried in rc1's order, so `f(::Union{AbstractVector{T}, AbstractVector{Bool}}) where T` finds T for a `BitVector`. *Lost:* six of 4,000 random calls still find a static parameter otherwise, all through a bound inside a bound.
+63. **A type that is itself a member of a `Union` asks nothing of the others,** as in rc1: `f(::Union{Vector{T}, Vector{Any}}) where T` finds no T for a `Vector{Any}`. Found by the last quarter of a million random questions.
 
 ## What became of red team 1's findings
 
@@ -167,4 +186,4 @@ Also: `push!` onto a `Vector{Union{Int,Missing}}` stopped, and blamed the progra
 
 ## Next step
 
-Read the attacker's report and repair; the exporter's programs with tasks; then the last round of all programs on the last commit, and the report.
+For whoever goes on: programs with two threads (a run begins with one, and nothing starts another); `jl_type_intersection`, which 8 of the kernel's programs wanted too; stack traces as arrays; the types that equal a parameter of `Type`, where the last questions still end in "can't tell"; and new shapes of question about types, since each has found something.
