@@ -1,0 +1,541 @@
+-- `Dict`'s slot table, part 2 (#2160): a write into a slot that isn't full keeps every slot placed, and
+-- `rehash` keeps the table well-formed. Laws about specs/SlotTable.antt; part 1 is SlotMap.antt.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, set, replicate, length-set, length-replicate, get_or-set_same, get_or-set-ne
+from native.Nat use mod-lt, mod-eq_of_lt, add-mod-mod, mod-add-mod, add-mod_right
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+use Rattle.base.specs.SlotTable as st
+from Rattle.base.specs.Lemmas.SlotMap use pos, dist, pos-zero, pos-dist, nxt-pos, nfull, home, placed, Wf,
+  get_or-replicate0, nfull-replicate, nfull-pos
+
+-- ## Slots and steps
+
+pub pos-range : (sz h d : ℕ) → 0 < sz → (1 ≤ pos sz h d) × (pos sz h d ≤ sz)
+pos-range sz h d nz = (omega, grind (mod-lt))
+
+-- Slot `e` steps round, for `e` short of the size, is `e` steps away.
+pub dist-pos : (sz h e : ℕ) → 1 ≤ h → h ≤ sz → e < sz → dist sz h (pos sz h e) ≡ e
+dist-pos sz h e lo hi lt =
+  let a : (h - 1 + e) % sz + 1 + sz - h ≡ (h - 1 + e) % sz + (sz + 1 - h) = omega in
+  let b : ((h - 1 + e) % sz + (sz + 1 - h)) % sz ≡ (h - 1 + e + (sz + 1 - h)) % sz = mod-add-mod (h - 1 + e) sz (sz + 1 - h) in
+  let c : h - 1 + e + (sz + 1 - h) ≡ e + sz = omega in
+  let d : (e + sz) % sz ≡ e % sz = add-mod_right e sz in
+  let f : e % sz ≡ e = mod-eq_of_lt lt in
+  rw (a, b, c, d, f) refl
+
+-- Slots fewer steps round than slot `j` aren't `j`.
+pub pos-before : (sz h j i : ℕ) → 1 ≤ h → h ≤ sz → i < dist sz h j → pos sz h i ≢ j
+pos-before sz h j i lo hi lt q =
+  let nz : 0 < sz = omega in
+  let dl : dist sz h j < sz = mod-lt (j + sz - h) nz in
+  let e : dist sz h (pos sz h i) ≡ i = dist-pos sz h i lo hi (omega) in
+  absurd (omega (rw q at e))
+
+-- ## Writes
+
+pub at-set-same : (ss : List ℕ) (p b : ℕ) → 1 ≤ p → p ≤ length ss → st.at (set ss (p - 1) b) p ≡ b
+at-set-same ss p b lo hi = get_or-set_same ss (p - 1) b 0 (omega)
+
+pub at-set-ne : (ss : List ℕ) (p x b : ℕ) → 1 ≤ p → 1 ≤ x → x ≢ p → st.at (set ss (p - 1) b) x ≡ st.at ss x
+at-set-ne ss p x b lo xl ne = get_or-set-ne ss (p - 1) (x - 1) b 0 (λ q. ne (omega))
+
+-- A write changes the number of full slots by what it put and what it took.
+pub nfull-set : (ss : List ℕ) (i b : ℕ) → i < length ss
+  → nfull (set ss i b) + cond (st.filled (get_or ss i 0)) 1 0 ≡ nfull ss + cond (st.filled b) 1 0
+unfolding nfull
+nfull-set [] i b lt = absurd (omega)
+nfull-set (x ∷ r) zero b lt = omega
+nfull-set (x ∷ r) (suc i) b lt = omega (nfull-set r i b (omega))
+
+pub nfull-le : (ss : List ℕ) → nfull ss ≤ length ss
+unfolding nfull
+nfull-le [] = omega
+nfull-le (x ∷ r) = grind (nfull-le r)
+
+pub at-cons : (b : ℕ) (r : List ℕ) (x : ℕ) → 1 ≤ x → st.at (b ∷ r) (x + 1) ≡ st.at r x
+at-cons b r zero lo = absurd (omega)
+at-cons b r (suc x) lo =
+  let q : suc x + 1 - 1 ≡ suc x = omega in
+  let q2 : suc x - 1 ≡ x = omega in
+  rw (q, q2) refl
+
+pub nfull-lt-step : (b : ℕ) (r : List ℕ) (c : Bool) → st.filled b ≡ c
+  → (nfull r < length r → (x : ℕ) × (1 ≤ x) × (x ≤ length r) × (st.filled (st.at r x) ≡ false))
+  → nfull (b ∷ r) < length (b ∷ r) → (x : ℕ) × (1 ≤ x) × (x ≤ length (b ∷ r)) × (st.filled (st.at (b ∷ r) x) ≡ false)
+unfolding nfull
+nfull-lt-step b r true e ih lt =
+  let y = ih (grind (e, lt)) in
+  (y.0 + 1, omega, omega (y.2), rw (at-cons b r y.0 y.1) y.3)
+nfull-lt-step b r false e ih lt = (1, omega, omega, e)
+
+-- Fewer full slots than slots: one isn't full.
+pub nfull-lt : (ss : List ℕ) → nfull ss < length ss → (x : ℕ) × (1 ≤ x) × (x ≤ length ss) × (st.filled (st.at ss x) ≡ false)
+nfull-lt [] lt = absurd (omega)
+nfull-lt (b ∷ r) lt = nfull-lt-step b r (st.filled b) refl (nfull-lt r) lt
+
+pub eq-split : (a b : ℕ) (c : Bool) → eqb a b ≡ c → (a ≡ b) ⊎ (a ≢ b)
+eq-split a b true e = inl (grind (e))
+eq-split a b false e = inr (grind (e))
+
+pub eq-or-ne : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+eq-or-ne a b = eq-split a b (eqb a b) refl
+
+-- A full byte written leaves no slot empty that wasn't.
+pub keep-nonzero : (ss : List ℕ) (p x b : ℕ) → 1 ≤ p → p ≤ length ss → st.filled b ≡ true → st.at ss x ≢ 0
+  → st.at (set ss (p - 1) b) x ≢ 0
+keep-nonzero ss p x b lo hi fb nz =
+  elim (eq-or-ne (x - 1) (p - 1)) [
+    | inl q ↦
+        let w : get_or (set ss (p - 1) b) (x - 1) 0 ≡ b = rw q (get_or-set_same ss (p - 1) b 0 (omega)) in
+        grind (w, fb)
+    | inr q ↦ rw (get_or-set-ne ss (p - 1) (x - 1) b 0 (λ r. q (sym r))) nz ]
+
+-- ## The first empty slot
+
+-- Steps that meet no empty slot, then one more that does.
+pub path-cons : (ss : List ℕ) (sz h d e : ℕ) → st.at ss (pos sz h d) ≢ 0
+  → ((i : ℕ) → i < e → st.at ss (pos sz h (suc d + i)) ≢ 0) → (i : ℕ) → i < suc e → st.at ss (pos sz h (d + i)) ≢ 0
+path-cons ss sz h d e p0 rest zero lt =
+  let q : d ≡ d + 0 = omega in
+  subst (λ x. st.at ss (pos sz h x) ≢ 0) q p0
+path-cons ss sz h d e p0 rest (suc i) lt =
+  let q : suc d + i ≡ d + suc i = omega in
+  subst (λ x. st.at ss (pos sz h x) ≢ 0) q (rest i (omega))
+
+pub place-step : (ss : List ℕ) (sz h d t k : ℕ) → 0 < sz → (c : Bool) → eqb (st.at ss (pos sz h d)) 0 ≡ c
+  → (e : ℕ) × (e ≤ t) × (st.place ss sz (pos sz h (suc d)) k ≡ pos sz h (suc d + e)) × (st.at ss (pos sz h (suc d + e)) ≡ 0)
+    × ((i : ℕ) → i < e → st.at ss (pos sz h (suc d + i)) ≢ 0)
+  → (e : ℕ) × (e ≤ suc t) × (st.place ss sz (pos sz h d) (suc k) ≡ pos sz h (d + e)) × (st.at ss (pos sz h (d + e)) ≡ 0)
+    × ((i : ℕ) → i < e → st.at ss (pos sz h (d + i)) ≢ 0)
+place-step ss sz h d t k nz true eb ih =
+  let q : d + 0 ≡ d = omega in
+  let z0 : st.at ss (pos sz h d) ≡ 0 = grind (eb) in
+  (0, omega, rw (q, z0) refl, rw q z0, λ i. λ lt. absurd (omega))
+place-step ss sz h d t k nz false eb ih =
+  let sh2 : suc d + ih.0 ≡ d + suc ih.0 = omega in
+  let p0 : st.at ss (pos sz h d) ≢ 0 = grind (eb) in
+  (suc ih.0, omega (ih.1), grind (eb, nxt-pos sz h d nz, ih.2, sh2), rw (← sh2) ih.3, path-cons ss sz h d ih.0 p0 ih.4)
+
+-- `place` (rehash!'s search) ends at the first empty slot, when there is one within its steps.
+pub place-finds : (ss : List ℕ) (sz h d t k : ℕ) → 0 < sz → t ≤ k → st.at ss (pos sz h (d + t)) ≡ 0
+  → (e : ℕ) × (e ≤ t) × (st.place ss sz (pos sz h d) k ≡ pos sz h (d + e)) × (st.at ss (pos sz h (d + e)) ≡ 0)
+    × ((i : ℕ) → i < e → st.at ss (pos sz h (d + i)) ≢ 0)
+
+place-finds ss sz h d zero zero nz le z =
+  let q : d ≡ d + 0 = omega in
+  (0, omega, subst (λ x. st.place ss sz (pos sz h d) 0 ≡ pos sz h x) q refl, z, λ i. λ lt. absurd (omega))
+place-finds ss sz h d zero (suc k) nz le z =
+  let q : d + 0 ≡ d = omega in
+  let z' : st.at ss (pos sz h d) ≡ 0 = subst (λ x. st.at ss (pos sz h x) ≡ 0) q z in
+  (0, omega, rw (q, z') refl, z, λ i. λ lt. absurd (omega))
+place-finds ss sz h d (suc t) zero nz le z = absurd (omega)
+place-finds ss sz h d (suc t) (suc k) nz le z =
+  let sh : d + suc t ≡ suc d + t = omega in
+  place-step ss sz h d t k nz (eqb (st.at ss (pos sz h d)) 0) refl
+    (place-finds ss sz h (suc d) t k nz (omega) (subst (λ x. st.at ss (pos sz h x) ≡ 0) sh z))
+
+-- ## Filling a slot
+
+-- Every full slot placed, within `mp` steps.
+abbrev pub all_placed : (ℕ → ℕ) → List ℕ → List ℕ → ℕ → Type 0
+all_placed hs ss es mp = (j : ℕ) → 1 ≤ j → j ≤ length ss → st.filled (st.at ss j) ≡ true → placed hs ss es mp j
+
+pub hashindex-range : (hk sz : ℕ) → 0 < sz → (1 ≤ st.hashindex hk sz) × (st.hashindex hk sz ≤ sz)
+hashindex-range hk sz nz = (grind (nz), grind (nz, mod-lt))
+
+-- Entry `e` written into slot `p`, which isn't full, with its short hash: when no slot on the way from
+-- its home slot is empty and `mp'` reaches it, every full slot is placed within `mp'`.
+pub fill-placed : (hs : ℕ → ℕ) (ss es : List ℕ) (mp mp' p b e : ℕ) → 1 ≤ p → p ≤ length ss → length es ≡ length ss
+  → st.filled (st.at ss p) ≡ false → st.filled b ≡ true → b ≡ st.shorthash7 (hs e) → mp ≤ mp'
+  → dist (length ss) (st.hashindex (hs e) (length ss)) p ≤ mp'
+  → ((i : ℕ) → i < dist (length ss) (st.hashindex (hs e) (length ss)) p
+      → st.at ss (pos (length ss) (st.hashindex (hs e) (length ss)) i) ≢ 0)
+  → all_placed hs ss es mp → all_placed hs (set ss (p - 1) b) (set es (p - 1) e) mp'
+fill-placed hs ss es mp mp' p b e lo hi le nf fb be mle dle path old j jlo jhi f =
+  let L : length (set ss (p - 1) b) ≡ length ss = length-set ss (p - 1) b in
+  let nz : 0 < length ss = omega in
+  elim (eq-or-ne j p) [
+    | inl q ↦
+        let E : st.at (set es (p - 1) e) p ≡ e = at-set-same es p e lo (omega) in
+        let B : st.at (set ss (p - 1) b) p ≡ b = at-set-same ss p b lo hi in
+        let hr = hashindex-range (hs e) (length ss) nz in
+        let c0 : st.at (set ss (p - 1) b) p ≡ st.shorthash7 (hs (st.at (set es (p - 1) e) p)) = rw (B, E) be in
+        let c1 : dist (length (set ss (p - 1) b)) (st.hashindex (hs (st.at (set es (p - 1) e) p)) (length (set ss (p - 1) b))) p ≤ mp' =
+          rw (L, E) dle in
+        let c2 : (i : ℕ) → i < dist (length (set ss (p - 1) b)) (st.hashindex (hs (st.at (set es (p - 1) e) p)) (length (set ss (p - 1) b))) p
+            → st.at (set ss (p - 1) b) (pos (length (set ss (p - 1) b)) (st.hashindex (hs (st.at (set es (p - 1) e) p)) (length (set ss (p - 1) b))) i) ≢ 0 =
+          rw (L, E) (λ i. λ lt.
+            rw (at-set-ne ss p (pos (length ss) (st.hashindex (hs e) (length ss)) i) b lo (pos-range (length ss) (st.hashindex (hs e) (length ss)) i nz).0
+                (pos-before (length ss) (st.hashindex (hs e) (length ss)) p i hr.0 hr.1 lt))
+              (path i lt)) in
+        subst (λ y. placed hs (set ss (p - 1) b) (set es (p - 1) e) mp' y) (sym q) (c0, c1, c2)
+    | inr q ↦
+        let B' : st.at (set ss (p - 1) b) j ≡ st.at ss j = at-set-ne ss p j b lo jlo q in
+        let E' : st.at (set es (p - 1) e) j ≡ st.at es j = at-set-ne es p j e lo jlo q in
+        let o = old j jlo (omega (jhi, L)) (rw B' at f) in
+        let c0 : st.at (set ss (p - 1) b) j ≡ st.shorthash7 (hs (st.at (set es (p - 1) e) j)) = rw (B', E') o.0 in
+        let c1 : dist (length (set ss (p - 1) b)) (st.hashindex (hs (st.at (set es (p - 1) e) j)) (length (set ss (p - 1) b))) j ≤ mp' =
+          rw (L, E') (omega (o.1, mle)) in
+        let c2 : (i : ℕ) → i < dist (length (set ss (p - 1) b)) (st.hashindex (hs (st.at (set es (p - 1) e) j)) (length (set ss (p - 1) b))) j
+            → st.at (set ss (p - 1) b) (pos (length (set ss (p - 1) b)) (st.hashindex (hs (st.at (set es (p - 1) e) j)) (length (set ss (p - 1) b))) i) ≢ 0 =
+          rw (L, E') (λ i. λ lt. keep-nonzero ss p (pos (length ss) (st.hashindex (hs (st.at es j)) (length ss)) i) b lo hi fb (o.2 i lt)) in
+        (c0, c1, c2) ]
+
+-- ## rehash!
+
+-- A table being filled by `rehash`'s moves: `N` slots, no tombstones, `count` the full slots, each placed.
+pub record Moving (hs : ℕ → ℕ) (N : ℕ) (t : st.Tab) : Type 0 where
+  pub len_s : length (st.Tab.slots t) ≡ N
+  pub len_e : length (st.Tab.ents t) ≡ N
+  pub count_is : st.Tab.count t ≡ nfull (st.Tab.slots t)
+  pub clean : (x : ℕ) → (st.at (st.Tab.slots t) x ≡ 0) ⊎ (st.filled (st.at (st.Tab.slots t) x) ≡ true)
+  pub placed_all : all_placed hs (st.Tab.slots t) (st.Tab.ents t) (st.Tab.maxprobe t)
+
+pub blank-moving : (hs : ℕ → ℕ) (N : ℕ) → Moving hs N (st.blank N)
+blank-moving hs N =
+  let z : (x : ℕ) → st.at (replicate N 0) x ≡ 0 = λ x. get_or-replicate0 N (x - 1) in
+  record {
+    len_s = length-replicate N 0;
+    len_e = length-replicate N 0;
+    count_is = sym (nfull-replicate N);
+    clean = λ x. inl (z x);
+    placed_all = λ j. λ lo. λ hi. λ f. absurd (grind (f, z j)) }
+
+-- An entry written into an empty slot `p` that a probe from its home slot reaches.
+pub fill-moving : (hs : ℕ → ℕ) (N : ℕ) (t : st.Tab) (p b e mp' : ℕ) → Moving hs N t → N ≤ st.max_slots
+  → 1 ≤ p → p ≤ N → st.at (st.Tab.slots t) p ≡ 0 → st.filled b ≡ true → b ≡ st.shorthash7 (hs e)
+  → st.Tab.maxprobe t ≤ mp' → dist N (st.hashindex (hs e) N) p ≤ mp'
+  → ((i : ℕ) → i < dist N (st.hashindex (hs e) N) p → st.at (st.Tab.slots t) (pos N (st.hashindex (hs e) N) i) ≢ 0)
+  → Moving hs N (record t { slots = set (st.Tab.slots t) (p - 1) b; ents = set (st.Tab.ents t) (p - 1) e;
+      count = st.succ_w (st.Tab.count t); maxprobe = mp' })
+fill-moving hs N t p b e mp' m big lo hi z fb be mle dle path =
+  let ns = nfull-set (st.Tab.slots t) (p - 1) b (omega (m.len_s)) in
+  let nl = nfull-le (st.Tab.slots t) in
+  record {
+    len_s = length-set (st.Tab.slots t) (p - 1) b ∙ m.len_s;
+    len_e = length-set (st.Tab.ents t) (p - 1) e ∙ m.len_e;
+    count_is = grind (m.count_is, m.len_s, ns, nl, z, fb, big);
+    clean = λ x.
+      elim (eq-or-ne (x - 1) (p - 1)) [
+        | inl q ↦ inr (rw (q, get_or-set_same (st.Tab.slots t) (p - 1) b 0 (omega (m.len_s))) fb)
+        | inr q ↦ rw (get_or-set-ne (st.Tab.slots t) (p - 1) (x - 1) b 0 (λ r. q (sym r))) (m.clean x) ];
+    placed_all = fill-placed hs (st.Tab.slots t) (st.Tab.ents t) (st.Tab.maxprobe t) mp' p b e lo (omega (m.len_s))
+      (m.len_e ∙ sym m.len_s) (grind (z)) fb be mle (rw (m.len_s) dle) (rw (m.len_s) path) m.placed_all }
+
+-- `move` when old slot `i` is full: specs/SlotTable.antt's record, word for word.
+abbrev pub moved : (ℕ → ℕ) → List ℕ → List ℕ → ℕ → ℕ → st.Tab → st.Tab
+moved hs olds oldes nsz i t =
+  record t {
+    slots = set (st.Tab.slots t) (st.place (st.Tab.slots t) nsz (st.hashindex (hs (st.at oldes i)) nsz) nsz - 1) (st.at olds i);
+    ents = set (st.Tab.ents t) (st.place (st.Tab.slots t) nsz (st.hashindex (hs (st.at oldes i)) nsz) nsz - 1) (st.at oldes i);
+    count = st.succ_w (st.Tab.count t);
+    maxprobe = cond (ltb (st.Tab.maxprobe t)
+        ((st.place (st.Tab.slots t) nsz (st.hashindex (hs (st.at oldes i)) nsz) nsz + nsz - st.hashindex (hs (st.at oldes i)) nsz) % nsz))
+      ((st.place (st.Tab.slots t) nsz (st.hashindex (hs (st.at oldes i)) nsz) nsz + nsz - st.hashindex (hs (st.at oldes i)) nsz) % nsz)
+      (st.Tab.maxprobe t) }
+
+-- The full case: the entry goes to the first empty slot from its home slot, which there is while the
+-- table has room.
+pub moved-moving : (hs : ℕ → ℕ) (olds oldes : List ℕ) (N i : ℕ) (t : st.Tab) → 0 < N → N ≤ st.max_slots → Moving hs N t
+  → st.filled (st.at olds i) ≡ true → st.at olds i ≡ st.shorthash7 (hs (st.at oldes i)) → st.Tab.count t < N
+  → Moving hs N (moved hs olds oldes N i t)
+moved-moving hs olds oldes N i t nz big m f byte room =
+  let hr = hashindex-range (hs (st.at oldes i)) N nz in
+  let nl = nfull-lt (st.Tab.slots t) (omega (m.count_is, m.len_s, room)) in
+  let zx : st.at (st.Tab.slots t) nl.0 ≡ 0 = elim (m.clean nl.0) [ | inl a ↦ a | inr a ↦ absurd (cc only (a, nl.3)) ] in
+  let tl : dist N (st.hashindex (hs (st.at oldes i)) N) nl.0 < N = mod-lt (nl.0 + N - st.hashindex (hs (st.at oldes i)) N) nz in
+  let back : pos N (st.hashindex (hs (st.at oldes i)) N) (dist N (st.hashindex (hs (st.at oldes i)) N) nl.0) ≡ nl.0 =
+    pos-dist N (st.hashindex (hs (st.at oldes i)) N) nl.0 hr.0 hr.1 nl.1 (omega (nl.2, m.len_s)) in
+  let z0 : st.at (st.Tab.slots t) (pos N (st.hashindex (hs (st.at oldes i)) N) (0 + dist N (st.hashindex (hs (st.at oldes i)) N) nl.0)) ≡ 0 =
+    let q : 0 + dist N (st.hashindex (hs (st.at oldes i)) N) nl.0 ≡ dist N (st.hashindex (hs (st.at oldes i)) N) nl.0 = omega in
+    rw (q, back) zx in
+  let pf = place-finds (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) 0 (dist N (st.hashindex (hs (st.at oldes i)) N) nl.0) N nz
+    (omega (tl)) z0 in
+  let q0 : 0 + pf.0 ≡ pf.0 = omega in
+  let pe : st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N ≡ pos N (st.hashindex (hs (st.at oldes i)) N) pf.0 =
+    sym (ap (λ y. st.place (st.Tab.slots t) N y N) (pos-zero N (st.hashindex (hs (st.at oldes i)) N) hr.0 hr.1)) ∙ pf.2
+      ∙ ap (λ y. pos N (st.hashindex (hs (st.at oldes i)) N) y) q0 in
+  let pr = pos-range N (st.hashindex (hs (st.at oldes i)) N) pf.0 nz in
+  let pz : st.at (st.Tab.slots t) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N) ≡ 0 = rw (pe, ← q0) pf.3 in
+  let dp : dist N (st.hashindex (hs (st.at oldes i)) N) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N) ≡ pf.0 =
+    rw pe (dist-pos N (st.hashindex (hs (st.at oldes i)) N) pf.0 hr.0 hr.1 (omega (pf.1, tl))) in
+  let path : (j : ℕ) → j < dist N (st.hashindex (hs (st.at oldes i)) N) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N)
+      → st.at (st.Tab.slots t) (pos N (st.hashindex (hs (st.at oldes i)) N) j) ≢ 0 =
+    λ j. λ lt.
+      let qj : 0 + j ≡ j = omega in
+      rw (← qj) (pf.4 j (omega (lt, dp))) in
+  fill-moving hs N t (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N) (st.at olds i) (st.at oldes i)
+    (cond (ltb (st.Tab.maxprobe t) (dist N (st.hashindex (hs (st.at oldes i)) N) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N)))
+      (dist N (st.hashindex (hs (st.at oldes i)) N) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N)) (st.Tab.maxprobe t))
+    m big (rw pe pr.0) (rw pe pr.1) pz f byte (grind) (grind) path
+
+pub move-moving-at : (hs : ℕ → ℕ) (olds oldes : List ℕ) (N i : ℕ) (t : st.Tab) → 0 < N → N ≤ st.max_slots → Moving hs N t
+  → (c : Bool) → st.filled (st.at olds i) ≡ c
+  → (c ≡ true → (st.at olds i ≡ st.shorthash7 (hs (st.at oldes i))) × (st.Tab.count t < N))
+  → Moving hs N (cond c (moved hs olds oldes N i t) t)
+    × (st.Tab.count (cond c (moved hs olds oldes N i t) t) ≡ st.Tab.count t + cond c 1 0)
+move-moving-at hs olds oldes N i t nz big m true f h =
+  let r = h refl in
+  (moved-moving hs olds oldes N i t nz big m f r.0 r.1, grind (r.1, big))
+move-moving-at hs olds oldes N i t nz big m false f h = (m, omega)
+
+-- One old slot moved: the table stays `Moving`, and `count` goes up by one if the slot was full.
+pub move-moving : (hs : ℕ → ℕ) (olds oldes : List ℕ) (N i : ℕ) (t : st.Tab) → 0 < N → N ≤ st.max_slots → Moving hs N t
+  → (st.filled (st.at olds i) ≡ true → (st.at olds i ≡ st.shorthash7 (hs (st.at oldes i))) × (st.Tab.count t < N))
+  → Moving hs N (st.move hs olds oldes N i t)
+    × (st.Tab.count (st.move hs olds oldes N i t) ≡ st.Tab.count t + cond (st.filled (st.at olds i)) 1 0)
+move-moving hs olds oldes N i t nz big m h =
+  move-moving-at hs olds oldes N i t nz big m (st.filled (st.at olds i)) refl (λ q. h (rw q refl))
+
+-- The full slots from `j`, `k` of them looked at.
+pub cnt : List ℕ → ℕ → ℕ → ℕ
+cnt ss j zero = 0
+cnt ss j (suc k) = cond (st.filled (st.at ss j)) 1 0 + cnt ss (j + 1) k
+
+pub cnt-cons : (b : ℕ) (r : List ℕ) (j k : ℕ) → 1 ≤ j → cnt (b ∷ r) (j + 1) k ≡ cnt r j k
+unfolding cnt
+cnt-cons b r j zero lo = refl
+cnt-cons b r j (suc k) lo = rw (at-cons b r j lo, cnt-cons b r (j + 1) k (omega)) refl
+
+pub cnt-all : (ss : List ℕ) → cnt ss 1 (length ss) ≡ nfull ss
+unfolding cnt nfull
+cnt-all [] = refl
+cnt-all (b ∷ r) = rw (cnt-cons b r 1 (length r) (omega), cnt-all r) refl
+
+-- Old slots `i` to `i + k - 1` moved, while the table has room for their full slots.
+pub moves-moving : (hs : ℕ → ℕ) (olds oldes : List ℕ) (N i k : ℕ) (t : st.Tab) → 0 < N → N ≤ st.max_slots → Moving hs N t
+  → ((x : ℕ) → i ≤ x → x < i + k → st.filled (st.at olds x) ≡ true → st.at olds x ≡ st.shorthash7 (hs (st.at oldes x)))
+  → st.Tab.count t + cnt olds i k ≤ N
+  → Moving hs N (st.moves hs olds oldes N i k t) × (st.Tab.count (st.moves hs olds oldes N i k t) ≡ st.Tab.count t + cnt olds i k)
+unfolding cnt
+moves-moving hs olds oldes N i zero t nz big m bytes room = (m, omega)
+moves-moving hs olds oldes N i (suc k) t nz big m bytes room =
+  let mm = move-moving hs olds oldes N i t nz big m (λ f. (bytes i (omega) (omega) f, grind (f, room))) in
+  let ih = moves-moving hs olds oldes N (i + 1) k (st.move hs olds oldes N i t) nz big mm.0
+    (λ x. λ lo. λ hi. bytes x (omega) (omega)) (omega (mm.1, room)) in
+  (ih.0, omega (ih.1, mm.1))
+
+pub grow-ge : (p x k : ℕ) → p ≤ st.grow p x k
+grow-ge p x zero = omega
+grow-ge p x (suc k) = grind (grow-ge (p * 2) x k)
+
+pub tablesz-ge : (x : ℕ) → 16 ≤ st.tablesz x
+tablesz-ge x = grind (grow-ge 16 x 64)
+
+-- `rehash`'s two tables, word for word: no entries, and the full slots moved.
+abbrev pub rehashed0 : st.Tab → ℕ → st.Tab
+rehashed0 t newsz = record t { slots = replicate (st.tablesz newsz) 0; ents = replicate (st.tablesz newsz) 0; ndel = 0;
+  maxprobe = 0; age = st.inc (st.Tab.age t); idxfloor = 1; popcursor = 1 }
+
+abbrev pub rehashed : (ℕ → ℕ) → st.Tab → ℕ → st.Tab
+rehashed hs t newsz = record t {
+  slots = st.Tab.slots (st.moves hs (st.Tab.slots t) (st.Tab.ents t) (st.tablesz newsz) 1 (length (st.Tab.slots t)) (st.blank (st.tablesz newsz)));
+  ents = st.Tab.ents (st.moves hs (st.Tab.slots t) (st.Tab.ents t) (st.tablesz newsz) 1 (length (st.Tab.slots t)) (st.blank (st.tablesz newsz)));
+  count = st.Tab.count (st.moves hs (st.Tab.slots t) (st.Tab.ents t) (st.tablesz newsz) 1 (length (st.Tab.slots t)) (st.blank (st.tablesz newsz)));
+  maxprobe = st.Tab.maxprobe (st.moves hs (st.Tab.slots t) (st.Tab.ents t) (st.tablesz newsz) 1 (length (st.Tab.slots t)) (st.blank (st.tablesz newsz)));
+  ndel = 0; age = st.inc (st.inc (st.Tab.age t)); idxfloor = 1; popcursor = 1 }
+
+abbrev pub or_tab : st.Tab → Option st.Tab → st.Tab
+or_tab d none = d
+or_tab d (some x) = x
+
+pub rehashed0-wf : (hs : ℕ → ℕ) (t : st.Tab) (newsz : ℕ) → st.Tab.count t ≡ 0 → st.tablesz newsz ≤ st.max_slots
+  → Wf hs (rehashed0 t newsz)
+rehashed0-wf hs t newsz cz big =
+  let L : length {A = ℕ} (replicate (st.tablesz newsz) 0) ≡ st.tablesz newsz = length-replicate (st.tablesz newsz) 0 in
+  let z : (j : ℕ) → st.at (replicate (st.tablesz newsz) 0) j ≡ 0 = λ j. get_or-replicate0 (st.tablesz newsz) (j - 1) in
+  record {
+    ents_len = refl;
+    size_ok = rw L big;
+    count_is = cz ∙ sym (nfull-replicate (st.tablesz newsz));
+    floor_in = (omega, omega);
+    floor_ok = λ j. λ lo. λ hi. absurd (omega);
+    placed_all = λ j. λ lo. λ hi. λ f. absurd (grind (f, z j)) }
+
+pub rehashed-wf : (hs : ℕ → ℕ) (t : st.Tab) (newsz : ℕ) → Wf hs t → st.Tab.count t < st.tablesz newsz
+  → st.tablesz newsz ≤ st.max_slots → Wf hs (rehashed hs t newsz)
+rehashed-wf hs t newsz w room big =
+  let nz : 0 < st.tablesz newsz = omega (tablesz-ge newsz) in
+  let mm = moves-moving hs (st.Tab.slots t) (st.Tab.ents t) (st.tablesz newsz) 1 (length (st.Tab.slots t)) (st.blank (st.tablesz newsz))
+    nz big (blank-moving hs (st.tablesz newsz))
+    (λ x. λ lo. λ hi. λ f. (w.placed_all x lo (omega (hi)) f).0)
+    (omega (cnt-all (st.Tab.slots t), w.count_is, room)) in
+  let m = mm.0 in
+  record {
+    ents_len = m.len_e ∙ sym m.len_s;
+    size_ok = rw (m.len_s) big;
+    count_is = m.count_is;
+    floor_in = (omega, omega);
+    floor_ok = λ j. λ lo. λ hi. absurd (omega);
+    placed_all = m.placed_all }
+
+pub rehash-wf-at : (hs : ℕ → ℕ) (t : st.Tab) (newsz : ℕ) (t' : st.Tab) → Wf hs t → st.Tab.count t < st.tablesz newsz
+  → (c1 : Bool) → ltb st.max_slots (st.tablesz newsz) ≡ c1 → (c2 : Bool) → eqb (st.Tab.count t) 0 ≡ c2
+  → cond c1 none (cond c2 (some (rehashed0 t newsz)) (some (rehashed hs t newsz))) ≡ some t' → Wf hs t'
+rehash-wf-at hs t newsz t' w room true e1 c2 e2 r = absurd (cc only r)
+rehash-wf-at hs t newsz t' w room false e1 true e2 r =
+  subst (λ x. Wf hs x) (ap (or_tab (rehashed0 t newsz)) r) (rehashed0-wf hs t newsz (grind (e2)) (grind (e1)))
+rehash-wf-at hs t newsz t' w room false e1 false e2 r =
+  subst (λ x. Wf hs x) (ap (or_tab (rehashed0 t newsz)) r) (rehashed-wf hs t newsz w room (grind (e1)))
+
+-- `rehash` into a table with room for every entry keeps the table well-formed.
+pub rehash-wf : (hs : ℕ → ℕ) (t : st.Tab) (newsz : ℕ) (t' : st.Tab) → Wf hs t → st.Tab.count t < st.tablesz newsz
+  → st.rehash hs t newsz ≡ some t' → Wf hs t'
+rehash-wf hs t newsz t' w room r =
+  rehash-wf-at hs t newsz t' w room (ltb st.max_slots (st.tablesz newsz)) refl (eqb (st.Tab.count t) 0) refl r
+
+-- ## The entries a table holds
+
+-- Entry `x` is in a full slot.
+abbrev pub holds : st.Tab → ℕ → Type 0
+holds t x = (j : ℕ) × (1 ≤ j) × (j ≤ length (st.Tab.slots t)) × (st.filled (st.at (st.Tab.slots t) j) ≡ true) × (st.at (st.Tab.ents t) j ≡ x)
+
+-- Old slots `i` to `i + k - 1` hold `x` in a full slot.
+abbrev pub held_in : List ℕ → List ℕ → ℕ → ℕ → ℕ → Type 0
+held_in olds oldes i k x = (y : ℕ) × (i ≤ y) × (y < i + k) × (st.filled (st.at olds y) ≡ true) × (st.at oldes y ≡ x)
+
+-- The slot `moved` writes, in range and empty before.
+pub moved-slot : (hs : ℕ → ℕ) (olds oldes : List ℕ) (N i : ℕ) (t : st.Tab) → 0 < N → Moving hs N t → st.Tab.count t < N
+  → (1 ≤ st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N)
+    × (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N ≤ N)
+    × (st.at (st.Tab.slots t) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N) ≡ 0)
+moved-slot hs olds oldes N i t nz m room =
+  let hr = hashindex-range (hs (st.at oldes i)) N nz in
+  let nl = nfull-lt (st.Tab.slots t) (omega (m.count_is, m.len_s, room)) in
+  let zx : st.at (st.Tab.slots t) nl.0 ≡ 0 = elim (m.clean nl.0) [ | inl a ↦ a | inr a ↦ absurd (cc only (a, nl.3)) ] in
+  let tl : dist N (st.hashindex (hs (st.at oldes i)) N) nl.0 < N = mod-lt (nl.0 + N - st.hashindex (hs (st.at oldes i)) N) nz in
+  let back : pos N (st.hashindex (hs (st.at oldes i)) N) (dist N (st.hashindex (hs (st.at oldes i)) N) nl.0) ≡ nl.0 =
+    pos-dist N (st.hashindex (hs (st.at oldes i)) N) nl.0 hr.0 hr.1 nl.1 (omega (nl.2, m.len_s)) in
+  let z0 : st.at (st.Tab.slots t) (pos N (st.hashindex (hs (st.at oldes i)) N) (0 + dist N (st.hashindex (hs (st.at oldes i)) N) nl.0)) ≡ 0 =
+    let q : 0 + dist N (st.hashindex (hs (st.at oldes i)) N) nl.0 ≡ dist N (st.hashindex (hs (st.at oldes i)) N) nl.0 = omega in
+    rw (q, back) zx in
+  let pf = place-finds (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) 0 (dist N (st.hashindex (hs (st.at oldes i)) N) nl.0) N nz
+    (omega (tl)) z0 in
+  let q0 : 0 + pf.0 ≡ pf.0 = omega in
+  let pe : st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N ≡ pos N (st.hashindex (hs (st.at oldes i)) N) pf.0 =
+    sym (ap (λ y. st.place (st.Tab.slots t) N y N) (pos-zero N (st.hashindex (hs (st.at oldes i)) N) hr.0 hr.1)) ∙ pf.2
+      ∙ ap (λ y. pos N (st.hashindex (hs (st.at oldes i)) N) y) q0 in
+  let pr = pos-range N (st.hashindex (hs (st.at oldes i)) N) pf.0 nz in
+  (rw pe pr.0, rw pe pr.1, rw (pe, ← q0) pf.3)
+
+-- `moved` keeps what the table held, and adds old slot `i`'s entry.
+pub moved-holds : (hs : ℕ → ℕ) (olds oldes : List ℕ) (N i : ℕ) (t : st.Tab) → 0 < N → Moving hs N t → st.Tab.count t < N
+  → st.filled (st.at olds i) ≡ true
+  → ((x : ℕ) → holds t x → holds (moved hs olds oldes N i t) x)
+    × holds (moved hs olds oldes N i t) (st.at oldes i)
+    × ((x : ℕ) → holds (moved hs olds oldes N i t) x → holds t x ⊎ (st.at oldes i ≡ x))
+moved-holds hs olds oldes N i t nz m room f =
+  let s = moved-slot hs olds oldes N i t nz m room in
+  let L : length (set (st.Tab.slots t) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N - 1) (st.at olds i))
+      ≡ length (st.Tab.slots t) =
+    length-set (st.Tab.slots t) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N - 1) (st.at olds i) in
+  ( λ x. λ h.
+      let ne : h.0 ≢ st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N =
+        λ q. cc only (h.3, rw (← q) at s.2) in
+      (h.0, h.1, omega (h.2, L),
+        rw (at-set-ne (st.Tab.slots t) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N) h.0 (st.at olds i) s.0 h.1 ne) h.3,
+        rw (at-set-ne (st.Tab.ents t) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N) h.0 (st.at oldes i) s.0 h.1 ne) h.4),
+    (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N, s.0, omega (s.1, L, m.len_s),
+      rw (at-set-same (st.Tab.slots t) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N) (st.at olds i) s.0
+        (omega (s.1, m.len_s))) f,
+      at-set-same (st.Tab.ents t) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N) (st.at oldes i) s.0
+        (omega (s.1, m.len_e))),
+    λ x. λ h.
+      elim (eq-or-ne h.0 (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N)) [
+        | inl q ↦
+            inr (sym (at-set-same (st.Tab.ents t) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N) (st.at oldes i) s.0
+              (omega (s.1, m.len_e))) ∙ rw q at h.4)
+        | inr q ↦
+            inl (h.0, h.1, omega (h.2, L),
+              rw (at-set-ne (st.Tab.slots t) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N) h.0 (st.at olds i) s.0 h.1 q) at h.3,
+              rw (at-set-ne (st.Tab.ents t) (st.place (st.Tab.slots t) N (st.hashindex (hs (st.at oldes i)) N) N) h.0 (st.at oldes i) s.0 h.1 q) at h.4) ] )
+
+pub move-holds-at : (hs : ℕ → ℕ) (olds oldes : List ℕ) (N i : ℕ) (t : st.Tab) → 0 < N → Moving hs N t
+  → (c : Bool) → st.filled (st.at olds i) ≡ c → (c ≡ true → st.Tab.count t < N)
+  → ((x : ℕ) → holds t x ⊎ held_in olds oldes i 1 x → holds (cond c (moved hs olds oldes N i t) t) x)
+    × ((x : ℕ) → holds (cond c (moved hs olds oldes N i t) t) x → holds t x ⊎ held_in olds oldes i 1 x)
+move-holds-at hs olds oldes N i t nz m true f room =
+  let mh = moved-holds hs olds oldes N i t nz m (room refl) f in
+  ( λ x. λ h. elim h [
+      | inl a ↦ mh.0 x a
+      | inr a ↦
+          let yi : a.0 ≡ i = omega (a.1, a.2) in
+          rw (← a.4, yi) mh.1 ],
+    λ x. λ h. elim (mh.2 x h) [
+      | inl a ↦ inl a
+      | inr a ↦ inr (i, omega, omega, f, a) ] )
+move-holds-at hs olds oldes N i t nz m false f room =
+  ( λ x. λ h. elim h [
+      | inl a ↦ a
+      | inr a ↦
+          let yi : a.0 ≡ i = omega (a.1, a.2) in
+          absurd (cc only (f, rw yi at a.3)) ],
+    λ x. λ h. inl h )
+
+-- Old slots `i` to `i + k - 1` moved: the table then holds what it held and their full slots' entries,
+-- and nothing else.
+pub moves-holds : (hs : ℕ → ℕ) (olds oldes : List ℕ) (N i k : ℕ) (t : st.Tab) → 0 < N → N ≤ st.max_slots → Moving hs N t
+  → ((x : ℕ) → i ≤ x → x < i + k → st.filled (st.at olds x) ≡ true → st.at olds x ≡ st.shorthash7 (hs (st.at oldes x)))
+  → st.Tab.count t + cnt olds i k ≤ N
+  → ((x : ℕ) → holds t x ⊎ held_in olds oldes i k x → holds (st.moves hs olds oldes N i k t) x)
+    × ((x : ℕ) → holds (st.moves hs olds oldes N i k t) x → holds t x ⊎ held_in olds oldes i k x)
+unfolding cnt
+moves-holds hs olds oldes N i zero t nz big m bytes room =
+  ( λ x. λ h. elim h [ | inl a ↦ a | inr a ↦ absurd (omega (a.1, a.2)) ],
+    λ x. λ h. inl h )
+moves-holds hs olds oldes N i (suc k) t nz big m bytes room =
+  let mm = move-moving hs olds oldes N i t nz big m (λ f. (bytes i (omega) (omega) f, grind (f, room))) in
+  let mh = move-holds-at hs olds oldes N i t nz m (st.filled (st.at olds i)) refl (λ f. grind (f, room)) in
+  let ih = moves-holds hs olds oldes N (i + 1) k (st.move hs olds oldes N i t) nz big mm.0
+    (λ x. λ lo. λ hi. bytes x (omega) (omega)) (omega (mm.1, room)) in
+  ( λ x. λ h. ih.0 x (elim h [
+      | inl a ↦ inl (mh.0 x (inl a))
+      | inr a ↦ elim (eq-or-ne a.0 i) [
+          | inl q ↦ inl (mh.0 x (inr (a.0, omega (q), omega (q), a.3, a.4)))
+          | inr q ↦ inr (a.0, omega (a.1, q), omega (a.2), a.3, a.4) ] ]),
+    λ x. λ h. elim (ih.1 x h) [
+      | inl a ↦ elim (mh.1 x a) [
+          | inl b ↦ inl b
+          | inr b ↦ inr (b.0, b.1, omega (b.2), b.3, b.4) ]
+      | inr a ↦ inr (a.0, omega (a.1), omega (a.2), a.3, a.4) ] )
+
+-- A table with no full slot holds nothing.
+pub holds-none : (t : st.Tab) (x : ℕ) → st.Tab.count t ≡ nfull (st.Tab.slots t) → st.Tab.count t ≡ 0 → holds t x → ⊥
+holds-none t x ci cz h = absurd (omega (ci, cz, nfull-pos (st.Tab.slots t) (h.0 - 1) h.3))
+
+pub rehash-holds-at : (hs : ℕ → ℕ) (t : st.Tab) (newsz : ℕ) (t' : st.Tab) → Wf hs t → st.Tab.count t < st.tablesz newsz
+  → (c1 : Bool) → ltb st.max_slots (st.tablesz newsz) ≡ c1 → (c2 : Bool) → eqb (st.Tab.count t) 0 ≡ c2
+  → cond c1 none (cond c2 (some (rehashed0 t newsz)) (some (rehashed hs t newsz))) ≡ some t'
+  → ((x : ℕ) → holds t x → holds t' x) × ((x : ℕ) → holds t' x → holds t x)
+rehash-holds-at hs t newsz t' w room true e1 c2 e2 r = absurd (cc only r)
+rehash-holds-at hs t newsz t' w room false e1 true e2 r =
+  let cz : st.Tab.count t ≡ 0 = grind (e2) in
+  let z : (j : ℕ) → st.at (replicate (st.tablesz newsz) 0) j ≡ 0 = λ j. get_or-replicate0 (st.tablesz newsz) (j - 1) in
+  let back : (x : ℕ) → holds (rehashed0 t newsz) x → ⊥ = λ x. λ h. cc only (h.3, z h.0) in
+  subst (λ y. ((x : ℕ) → holds t x → holds y x) × ((x : ℕ) → holds y x → holds t x)) (ap (or_tab (rehashed0 t newsz)) r)
+    (λ x. λ h. absurd (holds-none t x w.count_is cz h), λ x. λ h. absurd (back x h))
+rehash-holds-at hs t newsz t' w room false e1 false e2 r =
+  let big : st.tablesz newsz ≤ st.max_slots = grind (e1) in
+  let nz : 0 < st.tablesz newsz = omega (tablesz-ge newsz) in
+  let z : (j : ℕ) → st.at (replicate (st.tablesz newsz) 0) j ≡ 0 = λ j. get_or-replicate0 (st.tablesz newsz) (j - 1) in
+  let mh = moves-holds hs (st.Tab.slots t) (st.Tab.ents t) (st.tablesz newsz) 1 (length (st.Tab.slots t)) (st.blank (st.tablesz newsz))
+    nz big (blank-moving hs (st.tablesz newsz))
+    (λ x. λ lo. λ hi. λ f. (w.placed_all x lo (omega (hi)) f).0)
+    (omega (cnt-all (st.Tab.slots t), w.count_is, room)) in
+  subst (λ y. ((x : ℕ) → holds t x → holds y x) × ((x : ℕ) → holds y x → holds t x)) (ap (or_tab (rehashed0 t newsz)) r)
+    ( λ x. λ h. mh.0 x (inr (h.0, h.1, omega (h.2), h.3, h.4)),
+      λ x. λ h. elim (mh.1 x h) [
+        | inl a ↦ absurd (cc only (a.3, z a.0))
+        | inr a ↦ (a.0, a.1, omega (a.2), a.3, a.4) ] )
+
+-- `rehash` into a table with room keeps exactly the entries held.
+pub rehash-holds : (hs : ℕ → ℕ) (t : st.Tab) (newsz : ℕ) (t' : st.Tab) → Wf hs t → st.Tab.count t < st.tablesz newsz
+  → st.rehash hs t newsz ≡ some t' → ((x : ℕ) → holds t x → holds t' x) × ((x : ℕ) → holds t' x → holds t x)
+rehash-holds hs t newsz t' w room r =
+  rehash-holds-at hs t newsz t' w room (ltb st.max_slots (st.tablesz newsz)) refl (eqb (st.Tab.count t) 0) refl r
