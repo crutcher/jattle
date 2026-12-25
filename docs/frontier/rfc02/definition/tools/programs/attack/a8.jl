@@ -1,0 +1,28 @@
+S(x) = Symbol(x)
+mutable struct Bx; v::Any; end
+struct Pq{T<:Real,N}; x::NTuple{N,T}; end
+fac(::Val{0}) = 1
+fac(::Val{N}) where N = N * fac(Val(N - 1))
+struct It; n::Int; end
+Base.iterate(i::It, s = 1) = s > i.n ? nothing : s == 3 ? error("three") : (s, s + 1)
+Base.IteratorSize(::Type{It}) = Base.SizeUnknown()
+t001() = (a = [1, 2, 3, 4, 5]; copyto!(a, 2, a, 1, 3); Tuple(a))
+t002() = (a = [1, 2]; append!(a, a); push!(a, a...); Tuple(a))
+t003() = (a = [1, 2, 3]; a[1:2] = a[2:3]; b = @view a[2:3]; b .= a[1:2]; Tuple(a))
+t004() = (r = try; [x for x in It(5)]; catch e; e.msg; end; S(r))
+t005() = (l = Any[]; f() = foreach([1, 2, 3]) do x; x == 2 && return; push!(l, x); end; f(); Tuple(l))
+t006() = (fac(Val(4)), Pq((1, 2)) isa Pq{Int,2}, S(repr(Pq((1.0,)))))
+t007() = S(repr([1 2; 3 4])), S(repr([[1], [2, 3]])), S(repr((a = 1,)))
+t008() = S(repr(:(a + b * c))), S(repr(1//2)), S(repr(1 + 2im)), S(repr(0x0f)), S(repr(NaN32)), S(repr(Inf16))
+t009() = S(repr(Int8[1, 2])), S(repr(Any[])), S(repr(Union{Int,Missing}[1, missing])), S(repr(Symbol("a b"))), S(repr(Some(1)))
+t010() = S(repr(Tuple{Int,Vararg{String}})), S(repr(Type{Int})), S(repr(NTuple{3,Int})), S(repr(Array{T,1} where T<:Real))
+t011() = (s = "añb😀"; (s[end], S(first(s, 2)), S(last(s, 2)), findfirst("ñ", s), findfirst(==('b'), s), thisind(s, 3), collect(eachindex(s)) |> Tuple))
+t012() = (bitstring(1.5f0) |> S, string(255, base = 16, pad = 4) |> S, digits(123) |> Tuple, S(bytes2hex([0x0a, 0xff])), codepoint('é'), 'z' - 'a', 'a' + 1)
+t013() = Tuple(S(x) for x in eachline(IOBuffer("a\nb\r\n\nc")))
+t014() = (S(unescape_string("\\u00e9\\n\\x41")), S(escape_string("é\n\u200b")), transcode(UInt16, "é😀") |> Tuple, isascii("é"))
+t015() = Tuple(S(x) for x in split("a1b22c", isdigit)), occursin("b2", "ab2"), S(replace("abcb", 'b' => "", "c" => "X")), S(filter(isuppercase, "aBcD"))
+t016() = (f(n) = n == 0 ? 0 : g(n - 1) + 1; g(n) = n == 0 ? 0 : f(n - 1) + 1; f(7))
+t017() = (d = Dict{Any,Int}(); k = [1]; d[k] = 1; push!(k, 2); (haskey(d, k), haskey(d, [1]), length(d)))
+t018() = (merge(+, Dict(:a => 1, :b => 2), Dict(:a => 10)) |> x -> (x[:a], x[:b]), mergewith!(-, Dict(:a => 1), Dict(:a => 5))[:a])
+t019() = (x = 1; f() = (x = 2; try; return x; finally; x = 3; end); (f(), x))
+t020() = (a = [1, 2, 3, 4]; filter!(x -> (push!(a, 9); false), copy(a)); length(a))

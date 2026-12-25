@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Runs many small programs on the definition, in the checker, and compares how each ends, and what it writes, with rc1.
 
-    tools/compare.py PROGRAMS.jl WORKDIR [PART]     PROGRAMS.jl has functions `t001()`, `t002()`, ..., and whatever they need;
+    tools/compare.py PROGRAMS.jl WORKDIR [PART|t012]     PROGRAMS.jl has functions `t001()`, `t002()`, ..., and whatever they need;
                                                     a program that leaves with `exit(n)` is called `x001()` and so on
 
-The programs are split into parts of 20, which are exported and run side by side, 6 at a time (NPROC). PART picks one of them, from 1.
+The programs are split into parts of 20, which are exported and run side by side, 6 at a time (NPROC). PART picks one of them, from 1;
+`t012` picks that program alone.
 The definition is the one around this file, or the folder that DEFINITION names, such as a commit written out with `git archive`.
 Needs Julia 1.14.0-rc1 (JULIA) and AnTT (as check.sh finds it).
 
 **A program counts as right only if the checker prints a 1 for it.** Everything else is named: it ends otherwise, it writes otherwise, it stops and says
-why, it isn't over after so many moves (MOVES), or the checker gave no answer in time (LIMIT, in seconds).
+why, it isn't over after so many moves (MOVES), the checker gave no answer in time (LIMIT, in seconds), or
+it ran out of memory (ROOM, such as 20GiB; the checker's own limit is 8GiB). A run of 100,000 moves takes some 5 GB and 3 minutes, and one of 400,000
+takes 20 GB and 6 to 9 minutes on an idle machine. PATIENCE is how many steps a program may take in rc1, a million if nothing is said.
 """
 import hashlib, json, os, pathlib, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -21,7 +24,8 @@ JULIA = os.environ.get("JULIA", os.path.expanduser("~/.local/opt/julia-1.14.0-rc
 NPROC, SIZE = int(os.environ.get("NPROC", 6)), 20
 MOVES, LIMIT = int(os.environ.get("MOVES", 1000000)), int(os.environ.get("LIMIT", 100))       # of one program: moves, and seconds
 source, work = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).resolve()
-only = int(sys.argv[3]) if len(sys.argv) > 3 else None
+only = sys.argv[3] if len(sys.argv) > 3 else None
+ROOM = ["--memory-limit", os.environ["ROOM"]] if "ROOM" in os.environ else []
 
 def run(cmd, cwd, limit, out=None):
     try:
@@ -42,11 +46,12 @@ def split_tail(c):       # lines after a one-line program, up to the next, belon
 head, programs, extra = chunks[0], [], []
 for c in chunks[1:]:
     a, b = split_tail(c)
-    programs.append(a); extra.append(b)
+    if not only or only.isdigit() or re.match(r"(?:function )?%s\(\)" % re.escape(only), a): programs.append(a)
+    extra.append(b)
 common = head + "\n".join(extra)
 stem = "".join(w.capitalize() for w in source.stem.split("_"))
 parts = [(i // SIZE + 1, programs[i:i + SIZE]) for i in range(0, len(programs), SIZE)]
-if only: parts = [p for p in parts if p[0] == only]
+if only and only.isdigit(): parts = [p for p in parts if p[0] == int(only)]
 
 project = work / "project"
 (project / "src").mkdir(parents=True, exist_ok=True)
@@ -252,7 +257,7 @@ def one_part(p):
     (project / "src" / f"Run{name}.antt").write_text(runner)
     return name, sum(listed(s, x)[0] for x in ("calls", "throws", "leavers")), terms, len(progs), left, notes
 
-KINDS = {"as in rc1": 0, "end otherwise": 0, "write otherwise": 0, "stop and say why": 0, "aren't over after the moves": 0, "no answer in time": 0}
+KINDS = {"as in rc1": 0, "end otherwise": 0, "write otherwise": 0, "stop and say why": 0, "aren't over after the moves": 0, "no answer in time": 0, "out of memory": 0}
 def judge(out):          # what the checker printed for one program: its kind, and what to show
     m = re.match(r"\s*\((\d+), (\d+), (.*)\)\s*$", re.sub(r"\b(?:julia\.State|std\.Option|std\.List)\.", "", readable(out)))
     if not m or m.group(1) not in "1234": return "no answer in time", out[:300]
@@ -271,11 +276,11 @@ with ThreadPoolExecutor(NPROC) as pool:
     for r in results: total += r[1]
     print(f"{total} programs to run", flush=True)
     done = 0
-    waiting = {pool.submit(run, [ANTT, "nf", "--whole", "--step-limit", "200000000000", f"src/Run{r[0]}.antt", t], project, LIMIT): (r, t) for r in results if r[2] for t in r[2]}
+    waiting = {pool.submit(run, [ANTT, "nf", "--whole", *ROOM, "--step-limit", "200000000000", f"src/Run{r[0]}.antt", t], project, LIMIT): (r, t) for r in results if r[2] for t in r[2]}
     for w in as_completed(waiting):
         (r, t), (code, out, err) = waiting[w], w.result()
         part, i = t.split("_"); done += 1
-        kind, shown = judge(out) if out.strip() else ("no answer in time", err.strip()[-160:])
+        kind, shown = judge(out) if out.strip() else ("out of memory" if "--memory-limit" in err else "no answer in time", err.strip()[-160:])
         KINDS[kind] += 1
         if kind == "as in rc1": moves.append(shown)
         else: print(f"{kind.upper()}: {r[0]} {r[5][part].get(int(i), t)[:130]}\n      {shown}", flush=True)
