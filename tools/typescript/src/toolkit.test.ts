@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { join } from "node:path";
 import { findJulia, juliaCommand, rattleEnum, rattleVariants, referenceFlags, referenceJulia } from "../lib/toolkit.ts";
 
 test("the reference Julia is a version", () => {
