@@ -5,17 +5,20 @@
 -- and don't assume an order.
 pub mod Lemmas
 pub mod Allows
-from Prim.Native.Nat use ℕ, suc, zero
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌
 from native.Bool use eqb, ltb, leb
-from native.List use length, get_elem?
+from native.List use length, get_elem?, set, replicate
+from Rattle.types.specs.Sets use wf_from
+from Rattle.facts.specs.Lemmas.PlainState use PSt
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
+from std.Path use ◌≡◌
 from Rattle.types.types use Node, Decl
 from Rattle.types.specs.Atoms use is_sub
 from Rattle.types.specs.Specific use more_specific
 from Rattle.types.specs.Order use all_by
-from Rattle.dispatch.types use Entry, Dispatched, Runs, NoMethod, Ambiguous
+from Rattle.dispatch.types use Entry, Dispatched, Runs, NoMethod, Ambiguous, Cache, Hit, SLOTS
 
 -- Live in world `w`: from its first world, to its last if it has one.
 abbrev pub live : ℕ → Entry → Bool
@@ -65,3 +68,58 @@ decide store ds table (i ∷ is) = elim (first_winner store ds table (i ∷ is) 
 -- What a call of type `ct` in world `w` runs.
 abbrev pub dispatch : List Node → List Decl → List Entry → ℕ → ℕ → Dispatched
 dispatch store ds table w ct = decide store ds table (applicables store ds w ct table 0)
+
+-- ---- A leaf cache of dispatch's answers (#352)
+--
+-- As Julia's `leafcache` (gf.c), keyed by the call's type, which an interned store gives one handle, and
+-- by its world. A slot holds one answer, and the call's type picks the slot. Its state is a `PSt` (facts'
+-- `PlainState`): `through` reads it, and adds what the search found. `lemmas/Cache.antt` proves that what
+-- `through` gives is the search's answer, while the cache holds for the store, the declarations and the
+-- table (`CacheOk`), and that it still holds after.
+
+-- A cached answer: a call of type `ct` in world `w` runs entry `k`.
+abbrev pub hit : ℕ → ℕ → ℕ → Hit
+hit ct w k = record { ct = ct; world = w; entry = k }
+
+-- The slot of a call of type `ct`.
+abbrev pub slot_of : ℕ → ℕ
+slot_of ct = ct % SLOTS
+
+-- `SLOTS` empty slots.
+abbrev pub empty_cache : Cache
+empty_cache = record { slots = replicate SLOTS none }
+
+-- What a cached answer gives a call of type `ct` in world `w`: the entry it ran, if it was that call.
+abbrev pub answer : ℕ → ℕ → Option Hit → Option ℕ
+answer w ct (some h) = cond (eqb (Hit.ct h) ct && eqb (Hit.world h) w) (some (Hit.entry h)) none
+answer w ct none = none
+
+-- What the cache holds for a call of type `ct` in world `w`.
+abbrev pub probe : Cache → ℕ → ℕ → Option ℕ
+probe c w ct = elim (get_elem? (Cache.slots c) (slot_of ct)) [ | some o ↦ answer w ct o | none ↦ none ]
+
+-- The cache holding that a call of type `ct` in world `w` runs entry `k`, in that call's slot.
+abbrev pub remember : Cache → ℕ → ℕ → ℕ → Cache
+remember c w ct k = cond (ltb (slot_of ct) (length (Cache.slots c)))
+  (record { slots = set (Cache.slots c) (slot_of ct) (some (hit ct w k)) }) c
+
+-- The cache after the search found `d`: it holds an answer that runs a method, and no other.
+abbrev pub learn : ℕ → ℕ → Dispatched → Cache → Cache
+learn w ct (Runs k) c = remember c w ct k
+learn w ct other c = c
+
+-- What a call of type `ct` in world `w` runs, through the cache: what it holds; else, in a well-formed
+-- store, what the search finds, which it then holds; `none` in a store that isn't.
+abbrev pub through : List Node → List Decl → List Entry → ℕ → ℕ → PSt Cache (Option Dispatched)
+through store ds table w ct c = elim (probe c w ct) [
+  | some k ↦ (some (Runs k), c)
+  | none ↦ cond (wf_from store 0)
+      (some (dispatch store ds table w ct), learn w ct (dispatch store ds table w ct) c) (none, c)
+]
+
+-- The cache holds for a store, declarations and a table: each answer it holds was found in a well-formed
+-- store, and is what the search finds now. Opaque, so that a goal of a crate that keeps a cache doesn't
+-- unfold the search; its laws are `lemmas/Cache.antt`'s.
+unfoldable pub CacheOk : List Node → List Decl → List Entry → Cache → Type 0
+CacheOk store ds table c = (i : ℕ) (h : Hit) → get_elem? (Cache.slots c) i ≡ some (some h)
+  → (wf_from store 0 ≡ true) × (dispatch store ds table (Hit.world h) (Hit.ct h) ≡ Runs (Hit.entry h))

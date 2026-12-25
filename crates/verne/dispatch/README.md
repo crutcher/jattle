@@ -11,9 +11,15 @@ type, in a given world, runs:
 Specificity isn't transitive, so the claims don't assume an order: they say exactly what each answer
 means (`lemmas/Dispatch.antt`).
 
+A leaf cache of its answers (#352), keyed by the call's type and world, gives a call exactly what
+`dispatch` gives, for as long as the store, the declarations and the table it holds for stay the same
+(`lemmas/Cache.antt`).
+
 - **Done:** the spec, the code proved equal to it, and the three claims (#640, layer 3a); the
   difftest against Julia's method tables (layer 3b).
-- **Next:** calls through dispatch in `eval` (#641), and `MethodError`'s messages (#642).
+- **Done:** the leaf cache, its spec as a `PSt`, and the claim that a call through it gets the search's
+  answer (#352, layer 1); [`dispatch_bench`](bench) times both.
+- **Next:** `eval` calls through the cache (#352, layer 3).
 
 **Use it when** a call has to pick a method from a table of signatures.
 **Not for** a method's own code, or running it: `eval` does that (#641).
@@ -26,6 +32,10 @@ means (`lemmas/Dispatch.antt`).
 | `Dispatched` | `Runs(k)`, an index into the table; `NoMethod`; `Ambiguous(app)`, the applicable entries' indices, in order. |
 | `dispatch(store, decls, table, w, ct)` | What a call of type `ct` in world `w` runs (`specs.dispatch`), as above. Requires a well-formed store (`types::well_formed`) of at most 2^32 nodes. |
 | `live(w, e)`, `applicable(store, decls, w, ct, e, bd)` | Live in world `w`; and the call's type under the signature too (`specs.live`, `specs.applicable`). `bd` is the store's `types::subtype::bound` (required: `bd ≡ sa.bound store`), which `dispatch` computes once per call, since it reads every node. |
+| `Cache`, `new_cache()`, `SLOTS` | A leaf cache (#352): `SLOTS` (64) slots, each an `Option<Hit>`; a call's type picks its slot (`ct % SLOTS`). `new_cache` is empty (`specs.empty_cache`), and holds for any store, declarations and table (`empty-ok`). |
+| `Hit` | A cached answer: `ct`, the call's type; `world`; `entry`, the index of the entry it runs. |
+| `dispatch_cached(store, decls, table, w, ct, &mut cache)` | What a call runs, through the cache (`specs.through`): its hit, or else `dispatch`'s answer, which it then holds if it runs a method; `None` if the store isn't well formed. While the cache holds (`specs.CacheOk`), that is `dispatch`'s answer after the store's check (`through-search`), and the cache still holds after (`keeps-through`). Requires a store of at most 2^32 nodes. |
+| `probe(&cache, w, ct)`, `remember(&mut cache, w, ct, k)` | Its two steps: what the cache holds for a call (`specs.probe`); the cache holding that the call runs `k` (`specs.remember`). |
 | `beats(store, decls, e, f, bd)` | Julia's `jl_method_morespecific` (`specs.beats`): `e`'s signature more specific (`types::specific::more_specific`), or, between type-equal signatures, `e` defined in a later world. |
 
 ## Specs
@@ -33,6 +43,8 @@ means (`lemmas/Dispatch.antt`).
 | File | What it defines |
 |---|---|
 | [`Lib.antt`](specs/Lib.antt) | `live`, `applicable`, `beats`; by index, `applicable_at`, `beats_at`; `applicables` (the applicable entries' indices), `wins` (beats every other of a list), `first_winner`, `decide`, `dispatch`. |
+| [`Lib.antt`](specs/Lib.antt), the cache | `hit`, `slot_of`, `empty_cache`, `answer`, `probe`, `remember`, `learn`; `through`, a call through the cache as a `PSt Cache (Option Dispatched)` (facts' `PlainState`); `CacheOk`, the cache holding for a store, declarations and table (opaque: its laws are below). |
+| [`Lemmas/Cache`](lemmas/Cache.antt) | The cache's claims: `through-search` (a call through a cache that holds gets `dispatch`'s answer), `keeps-through` (the cache holds after, in facts' `Keeps` form), `through-ok` (both); `empty-ok`, `probe-hit` (a hit is the search's answer, in a well-formed store), `remember-ok`, `learn-ok`. |
 | [`Lemmas/Dispatch`](lemmas/Dispatch.antt) | The claims: `dispatch-runs` (the entry run is applicable, and beats every other applicable entry), `dispatch-none` (none applicable), `dispatch-ambiguous` (the entries given are the applicable ones, at least one, none beating every other). With `app-below`, `app-at` (an index is among `applicables` exactly when its entry is applicable), `fw-some`, `fw-none`, `wins-at`, `decide-runs`, `decide-none`, `decide-amb`. |
 
 ## How it is checked
@@ -40,6 +52,8 @@ means (`lemmas/Dispatch.antt`).
 - **Proofs:** each function is proved equal to its spec, and the three claims are proved of the
   spec. The crate is `#![total]`. `<:` is `types::fast::is_subtype_fast_bd`, which is `is_sub` in a
   well-formed store (`fast-is_sub`), given the store's bound.
+- **The cache's planted bugs,** each refused by the build: a hit that ignores the world
+  (`probe-hit`'s proof fails); an ambiguity held as a hit (`learn-ok`'s).
 - **Planted bugs,** each refused by the build: a type-equal tie going to the earlier entry; an
   entry not live in its first world; the first applicable entry taken as the winner; a false
   `dispatch-none`.
@@ -65,6 +79,12 @@ means (`lemmas/Dispatch.antt`).
     covered only by the tests.
 
 ## Pitfalls
+
+- **A cache holds for one store, one list of declarations and one table.** Its owner keeps that
+  (`CacheOk`), and empties it (`new_cache`) when any of them changes: a grown store can change
+  `is_sub`'s answers on old handles in the model, since the store's length sets its fuel, so no
+  answer is known to survive a change yet (the store frame, RFC 11's `SameBelow`). The key's world
+  is exact: an answer found in world 3 isn't used in world 4.
 
 - **`Ambiguous` gives every applicable entry, not Julia's candidate list.** Julia's message lists
   only the entries that aren't dominated: `p(1)` lists `a` and `c`, not `b`. `MethodError`'s

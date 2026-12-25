@@ -19,7 +19,8 @@ flat; `tools/python/group_check.py` checks only that no other group depends on i
 | [base_testing](base/testing) | `base`'s testing subcrate: matchers on an `Outcome` (`throws(kind)`, `throws_that`, `thrown`, `returns`), for every check form, `prove_that!` included. |
 | [types](types) | Julia's types, Stage A (#25): a store that interns type nodes to handles, so that a store never holds two equal nodes (#354). Later: normalization, the subtype relation, the flags. |
 | [types_testing](types/testing) | `types`' testing subcrate: the store's helpers (`put`, `tuple`, `tup`, `union`, `handle`), each returning `Err` in place of asserting, and `TypesEnv::check_types`, a runner whose body is handed a store and the builtins. |
-| [dispatch](dispatch) | Method tables and dispatch (#640, M7): the entry a call runs, by Julia 1.14's rule; `NoMethod`; `Ambiguous`. |
+| [dispatch](dispatch) | Method tables and dispatch (#640, M7): the entry a call runs, by Julia 1.14's rule; `NoMethod`; `Ambiguous`. A leaf cache of its answers, by the call's type and world, proved to give what the search gives (#352). |
+| [dispatch_bench](dispatch/bench) | A program that times a call's dispatch with the leaf cache and without, with [`bench`](../rattle/bench). |
 | [eval](eval) | The interpreter: builtins, and running lowered code. |
 | [limits](limits) | Verne's own resource limits (RFC 12): one record (parse depth, type nesting, call depth, fuel, stack), a profile per target (`cli`, `difftest`, `testing`), each proved to fit its stack; hidden from Julia. |
 | [cli](cli) | `verne FILE`: parse, lower and run a file, and report as `julia FILE` does. |

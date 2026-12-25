@@ -274,7 +274,8 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
   SPEC.md's old ambiguity claim was "at least two applicable methods are each not less specific
   than every other". It is false for `p(1)` above: of `a`, `b` and `c`, only `a` is beaten by
   nothing.
-- **A cache** (#352) must return what the search returns, keyed as `world-age.md` says.
+- **A cache** (#352) must return what the search returns, keyed as `world-age.md` says. See
+  [The cache](#the-cache-352) below.
 - **Done (#640, layer 3a):** `crates/verne/dispatch`, with `beats` and `dispatch` as above, the code proved
   equal to them, and the claims proved (`dispatch-runs`, `dispatch-none`, `dispatch-ambiguous`).
   `Ambiguous` carries every applicable entry. The message's candidate list, which Julia trims to
@@ -282,6 +283,43 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
 - **Done (#640, layer 3b):** the difftest's op `dispatch`, against tables defined in Julia, in the
   newest world. A call with a type value is left out: in 1.14, `f(Int)` reaches `f(::DataType)`,
   though `Type{Int} <: DataType` is false. That is for the calls layer (#641).
+
+### The cache (#352)
+
+Surveyed in the 1.14.0-rc1 source (`src/gf.c`). A generic call goes through three tiers before the search:
+- **`call_cache`** (gf.c:5339, `jl_lookup_generic_`): 4,096 slots shared by every function, four of them
+  hashed from the call site. A slot holds a method-table entry. It is matched against the arguments'
+  types one by one (`sig_match_fast`), without building the call's tuple type, and against the entry's
+  `min_world` and `max_world`. Only leaf signatures go in, at a slot picked at random among the four.
+- **The `leafcache`** (gf.c:1680, `lookup_leafcache`): a dictionary from a dispatch tuple type, which is
+  concrete and so hash-consed, to a chain of entries, each with a world range. A call builds its tuple
+  type, hashes it by identity, and walks the chain for an entry live in its world. The chain is
+  type-equal to the key, so no `<:` is asked.
+- **`mt->cache`**, a typemap of entries by type, searched by subtyping.
+
+A miss runs the search (`jl_mt_assoc_by_type`) and adds what it finds. Adding a method that shadows
+others ends every leafcache entry's range at the new world and empties it (`invalidate_leafcache`,
+gf.c:3099, called from `jl_method_table_insert`): "very cheap, so we don't mind being very conservative".
+Errors aren't cached: a `MethodError` is thrown from the search, and its message asks again.
+
+Verne's cache, in `crates/verne/dispatch`:
+- **One tier, the leafcache's key in `call_cache`'s shape.** The key is the call's type, whose handle
+  identifies it because the store is interned, and the call's world. A cache is `SLOTS` (64) slots,
+  and the type's handle modulo `SLOTS` picks one, so a lookup is one comparison. A slot holds only an
+  answer that runs a method.
+- **The world is exact.** An answer found in world `w` holds for `w`. Julia's entries carry a range,
+  which a later layer could compute from the table's `min` and `max`, if worlds that change without a
+  new method (a new global) make it worth it.
+- **The claim** (`lemmas/Cache.antt`): while the cache holds for the store, the declarations and the
+  table (`CacheOk`), a call through it (`through`, a `PSt` of facts' `PlainState`) gets exactly the
+  search's answer after the store's check, and the cache holds after (facts' `Keeps`).
+- **Invalidation.** The cache's owner (`eval`'s `Defs`) empties it when the store, the declarations
+  or the table change, as `invalidate_leafcache` empties its own. It can't yet keep answers across a
+  grown store: the store's length sets `is_sub`'s fuel in the model, so that old handles' answers
+  survive is RFC 11's store frame (`SameBelow`, forecast at 850 to 1,450 lines of `types` lemmas). A
+  call that interns no new node leaves the store as it was, so a loop's calls hit.
+- **Speed:** `crates/verne/dispatch/bench`. The search for the survey's `p(1.0)` took 687 ns at O3, the
+  store's check included, and a hit 1.9 ns.
 
 ### Calls
 
@@ -364,7 +402,9 @@ M7's model:
 - deleting methods;
 - the overwrite warning;
 - `Vararg{T, N}`;
-- the interference sets, which are an optimization of the rule above, and the cache's job.
+- the interference sets, which are an optimization of the rule above;
+- `call_cache`'s matching of arguments' types without building the call's tuple type, and the
+  `mt->cache` typemap.
 
 ## The layers
 

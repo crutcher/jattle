@@ -2,7 +2,8 @@
 //! entries, each a signature's handle in `types`' store and the worlds it is live in; `dispatch`
 //! gives the entry a call runs, as Julia 1.14 picks it, or says that none applies, or that the call
 //! is ambiguous. Each function is its spec's (`specs/Lib.antt`); `lemmas/Dispatch.antt` proves the
-//! three claims of `docs/SPEC.md`'s Dispatch section of the spec. See README.md.
+//! three claims of `docs/SPEC.md`'s Dispatch section of the spec. A leaf cache of its answers, by the
+//! call's type and world (#352), gives exactly what it gives (`lemmas/Cache.antt`). See README.md.
 
 #![targets("x86_64-linux")]
 #![total]
@@ -11,7 +12,7 @@
 use types::fast::is_subtype_fast_bd;
 use types::subtype::bound;
 use types::specific::more_specific;
-use types::{Decl, Node};
+use types::{well_formed, Decl, Node};
 
 ghost { from native.List use length, get_elem?, drop };
 ghost { from Prim.Native.Nat use ◌^◌ };
@@ -163,6 +164,98 @@ pub fn dispatch(store: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32) -
         Some(k) => Dispatched::Runs(k),
         None => Dispatched::Ambiguous(app),
     }
+}
+
+/// The slots of a dispatch cache (#352). A call's type picks its slot, as Julia's `call_cache` picks
+/// one by the call site; a handle is a small number, so its remainder spreads well.
+pub const SLOTS: usize = 64;
+
+/// A cached answer: a call of type `ct` in world `world` runs the table's entry `entry`.
+#[derive(Clone, Copy, Drop)]
+pub struct Hit {
+    pub ct: u32,
+    pub world: u64,
+    pub entry: usize,
+}
+
+/// A leaf dispatch cache (#352): what calls ran, each in the slot its call's type picks. A call's type
+/// is a handle in an interned store, so one handle is one type, as Julia's leaf types are by identity.
+/// It holds only the answers that run a method, as Julia's caches do: an error is rare, and its message
+/// asks again. Which store, declarations and table its answers hold for is the owner's to keep
+/// (`specs.CacheOk`); a change to any of them empties it (`new_cache`).
+#[derive(Drop)]
+pub struct Cache {
+    pub slots: Vec<Option<Hit>>,
+}
+
+/// A cache with nothing in it (`specs.empty_cache`): `SLOTS` empty slots.
+pub fn new_cache() -> Cache
+    ensures { result ≡ specs.empty_cache }
+{
+    let mut slots: Vec<Option<Hit>> = Vec::new();
+    let mut i: usize = 0;
+    while i < SLOTS {
+        slots.push(None);
+        i += 1;
+    }
+    Cache { slots }
+}
+
+/// What the cache holds for a call of type `ct` in world `w` (`specs.probe`): the entry it ran, if its
+/// slot holds that call.
+pub fn probe(cache: &Cache, w: u64, ct: u32) -> Option<usize>
+    ensures { result ≡ specs.probe cache.now w ct }
+{
+    let i = ct as usize % SLOTS;
+    if i >= cache.slots.len() {
+        return None;
+    }
+    match &cache.slots[i] {
+        Some(h) => {
+            if (h.ct == ct) & (h.world == w) {
+                Some(h.entry)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// The cache with the answer that a call of type `ct` in world `w` runs entry `k` (`specs.remember`), in
+/// that call's slot, in place of what was there.
+pub fn remember(cache: &mut Cache, w: u64, ct: u32, k: usize)
+    ensures { cache.new ≡ specs.remember cache.old w ct k }
+{
+    let i = ct as usize % SLOTS;
+    if i < cache.slots.len() {
+        cache.slots[i] = Some(Hit { ct, world: w, entry: k });
+    }
+}
+
+/// What a call of type `ct` in world `w` runs, through the cache (`specs.through`): what it holds, or
+/// else `dispatch`'s answer, which it then holds if it runs a method. `None` if the store isn't well
+/// formed, which `dispatch` requires; a hit needs no such check, since what the cache holds was found
+/// in a well-formed store. `lemmas/Cache.antt` proves that this is `dispatch`'s answer, for a cache
+/// that holds for the store, the declarations and the table (`through-search`), and that it still holds
+/// after (`keeps-through`).
+pub fn dispatch_cached(store: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32, cache: &mut Cache) -> Option<Dispatched>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    ensures { (result, cache.new) ≡ specs.through store.now ds.now table.now w ct cache.old }
+{
+    match probe(cache, w, ct) {
+        Some(k) => return Some(Dispatched::Runs(k)),
+        None => {}
+    }
+    if !well_formed(store) {
+        return None;
+    }
+    let d = dispatch(store, ds, table, w, ct);
+    match &d {
+        Dispatched::Runs(k) => remember(cache, w, ct, *k),
+        _ => {}
+    }
+    Some(d)
 }
 
 #[cfg(test)]

@@ -1,0 +1,140 @@
+-- The leaf cache's claim (#352): a call through the cache gets exactly what the search gets.
+--   - `through-search`: while the cache holds for the store, the declarations and the table
+--     (`CacheOk`), what `through` gives is `dispatch`'s answer in the call's world, or `none` in a store
+--     that isn't well formed, as `dispatch` alone gives it after that check.
+--   - `keeps-through`: and the cache holds after, in facts' `Keeps` form for a `PSt` (`PlainState`).
+--   - `empty-ok`: an empty cache holds for anything, so its owner empties it when the store, the
+--     declarations or the table change.
+--   - `probe-hit`: what a slot holds is what the search finds, in a well-formed store.
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌
+from RattleGenerated.Prelude use ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?, set, replicate
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Logic use ◌⊎◌, inl, inr, ◌≢◌
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.facts.specs.Lemmas.State use Keeps
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other
+from Rattle.types.types use Node, Decl
+from Rattle.types.specs.Sets use wf_from
+from Rattle.dispatch.types use Entry, Dispatched, Runs, NoMethod, Ambiguous, Cache, Hit, SLOTS
+from Rattle.dispatch.specs use dispatch, hit, slot_of, empty_cache, answer, probe, remember, learn, through, CacheOk
+
+-- ---- An empty cache
+
+-- No slot of an empty cache holds an answer.
+abbrev pub nones : ℕ → List (Option Hit)
+nones n = replicate n none
+
+pub none-at : (n i : ℕ) (h : Hit) → get_elem? (nones n) i ≡ some (some h) → ⊥
+unfolding replicate
+none-at zero i h e = absurd (cc (e))
+none-at (suc n) zero h e = absurd (cc (e))
+none-at (suc n) (suc i) h e = none-at n i h e
+
+pub empty-ok : (store : List Node) (ds : List Decl) (table : List Entry) → CacheOk store ds table empty_cache
+unfolding CacheOk
+empty-ok store ds table i h e = absurd (none-at SLOTS i h e)
+
+-- ---- A hit
+
+-- What an answer that gives `k` held.
+pub hit-of : (store : List Node) (ds : List Decl) (table : List Entry) (c : Cache) (w ct k : ℕ) (a : Option Hit)
+    → CacheOk store ds table c → get_elem? (Cache.slots c) (slot_of ct) ≡ some a → answer w ct a ≡ some k
+    → (wf_from store 0 ≡ true) × (dispatch store ds table w ct ≡ Runs k)
+unfolding CacheOk
+hit-of store ds table c w ct k (some h) ok g e =
+    let r = ok (slot_of ct) h g in
+    let ec : Hit.ct h ≡ ct = grind (e) in
+    let ew : Hit.world h ≡ w = grind (e) in
+    let ek : Hit.entry h ≡ k = grind (e) in
+    (r.0, rw (← ec, ← ew, ← ek) r.1)
+hit-of store ds table c w ct k none ok g e = absurd (grind (e))
+
+-- What the cache holds for a call is what the search finds for it, in a well-formed store.
+pub probe-hit : (store : List Node) (ds : List Decl) (table : List Entry) (c : Cache) (w ct k : ℕ)
+    → CacheOk store ds table c → probe c w ct ≡ some k
+    → (wf_from store 0 ≡ true) × (dispatch store ds table w ct ≡ Runs k)
+probe-hit store ds table c w ct k ok e = elim (dec_opt (get_elem? (Cache.slots c) (slot_of ct))) [
+  | inl x ↦ hit-of store ds table c w ct k x.0 ok x.1 (grind (x.1, e))
+  | inr n ↦ absurd (grind (n, e))
+]
+
+-- ---- Remembering
+
+-- A slot written, or the cache as it was.
+pub remember-at : (store : List Node) (ds : List Decl) (table : List Entry) (c : Cache) (w ct k : ℕ)
+    → CacheOk store ds table c → wf_from store 0 ≡ true → dispatch store ds table w ct ≡ Runs k
+    → (b : Bool) → ltb (slot_of ct) (length (Cache.slots c)) ≡ b
+    → CacheOk store ds table (cond b (record { slots = set (Cache.slots c) (slot_of ct) (some (hit ct w k)) }) c)
+unfolding CacheOk
+remember-at store ds table c w ct k ok wf d false e = ok
+remember-at store ds table c w ct k ok wf d true e = λ i h g.
+    let j = slot_of ct in
+    let v : Option Hit = some (hit ct w k) in
+    elim (dec (eqb i j)) [
+      | inl same ↦
+          let ie : i ≡ j = grind (same) in
+          let lt : j < length (Cache.slots c) = grind (e) in
+          let at = at_set_same (Cache.slots c) j v lt in
+          let hh : h ≡ hit ct w k = cc (g, at, ie) in
+          rw hh (wf, d)
+      | inr other ↦
+          let ne : i ≢ j = λ ie. absurd (grind (other, ie)) in
+          ok i h (sym (at_set_other (Cache.slots c) j i v ne) ∙ g)
+    ]
+
+-- Remembering what the search found keeps the cache holding.
+pub remember-ok : (store : List Node) (ds : List Decl) (table : List Entry) (c : Cache) (w ct k : ℕ)
+    → CacheOk store ds table c → wf_from store 0 ≡ true → dispatch store ds table w ct ≡ Runs k
+    → CacheOk store ds table (remember c w ct k)
+remember-ok store ds table c w ct k ok wf d =
+    remember-at store ds table c w ct k ok wf d (ltb (slot_of ct) (length (Cache.slots c))) refl
+
+-- And so does learning any answer of the search.
+pub learn-ok : (store : List Node) (ds : List Decl) (table : List Entry) (c : Cache) (w ct : ℕ)
+    → CacheOk store ds table c → wf_from store 0 ≡ true
+    → (d : Dispatched) → dispatch store ds table w ct ≡ d → CacheOk store ds table (learn w ct d c)
+learn-ok store ds table c w ct ok wf (Runs k) e = remember-ok store ds table c w ct k ok wf e
+learn-ok store ds table c w ct ok wf NoMethod e = ok
+learn-ok store ds table c w ct ok wf (Ambiguous a) e = ok
+
+-- ---- The claims
+
+-- **A call through the cache gets what the search gets.**
+pub through-search : (store : List Node) (ds : List Decl) (table : List Entry) (c : Cache) (w ct : ℕ)
+    → CacheOk store ds table c
+    → (through store ds table w ct c).0 ≡ cond (wf_from store 0) (some (dispatch store ds table w ct)) none
+through-search store ds table c w ct ok = elim (dec_opt (probe c w ct)) [
+  | inl x ↦
+      let ph = probe-hit store ds table c w ct x.0 ok x.1 in
+      grind (x.1, ph.0, ph.1)
+  | inr n ↦ grind (n)
+]
+
+-- **And the cache still holds after.**
+pub keeps-through : (store : List Node) (ds : List Decl) (table : List Entry) (w ct : ℕ)
+    → Keeps (λ (a b : Cache). CacheOk store ds table a → CacheOk store ds table b) (through store ds table w ct)
+keeps-through store ds table w ct c ok = elim (dec_opt (probe c w ct)) [
+  | inl x ↦
+      let eq : (through store ds table w ct c).1 ≡ c = grind (x.1) in
+      subst (CacheOk store ds table) (sym eq) ok
+  | inr n ↦ elim (dec (wf_from store 0)) [
+      | inl wf ↦
+          let eq : (through store ds table w ct c).1 ≡ learn w ct (dispatch store ds table w ct) c = grind (n, wf) in
+          subst (CacheOk store ds table) (sym eq) (learn-ok store ds table c w ct ok wf (dispatch store ds table w ct) refl)
+      | inr nwf ↦
+          let eq : (through store ds table w ct c).1 ≡ c = grind (n, nwf) in
+          subst (CacheOk store ds table) (sym eq) ok
+    ]
+]
+
+-- The two together, for a caller that keeps the cache: what it gets, and that the cache holds after.
+pub through-ok : (store : List Node) (ds : List Decl) (table : List Entry) (c : Cache) (w ct : ℕ)
+    → CacheOk store ds table c
+    → ((through store ds table w ct c).0 ≡ cond (wf_from store 0) (some (dispatch store ds table w ct)) none)
+      × CacheOk store ds table (through store ds table w ct c).1
+through-ok store ds table c w ct ok = (through-search store ds table c w ct ok, keeps-through store ds table w ct c ok)
