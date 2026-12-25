@@ -27,6 +27,41 @@ ir_operand(x, m) = "lit(" * replace(repr(x), "\n" => " ") * ")"
 
 ir_call(f, args, m) = ir_operand(f, m) * "(" * join([ir_operand(a, m) for a in args], ", ") * ")"
 
+# `ir`'s definitions (`ir::Stmt`), each of which stands for a run of Julia's statements (#1909). Julia's
+# code never has them as they are: ir.jl's `definitions` puts them in place of the runs they stand for.
+#   declare_function f                 `Core.define_method(Main, :f)`
+#   define_method f(T…) body #k        a method of `f` whose arguments' types are `T…`, with the code's `k`th
+#                                      body (from 0); with no name, the first type is the callee's
+#   declare_type A <: S                an abstract type
+#   declare_struct [mutable ]P <: S {a, b}(T, U)    a struct, its fields' names and their types
+struct IrDeclareFunction
+    name::Symbol
+end
+struct IrDefineMethod
+    name::Symbol
+    types::Vector{Any}
+    body::Int
+end
+struct IrDeclareType
+    name::Symbol
+    super::Any
+end
+struct IrDeclareStruct
+    name::Symbol
+    super::Any
+    mutable::Bool
+    fields::Vector{Symbol}
+    types::Vector{Any}
+end
+
+ir_list(xs, m) = join([ir_operand(x, m) for x in xs], ", ")
+
+ir_stmt(s::IrDeclareFunction, m) = "declare_function " * string(s.name)
+ir_stmt(s::IrDefineMethod, m) = "define_method " * string(s.name) * "(" * ir_list(s.types, m) * ") body #" * string(s.body)
+ir_stmt(s::IrDeclareType, m) = "declare_type " * string(s.name) * " <: " * ir_operand(s.super, m)
+ir_stmt(s::IrDeclareStruct, m) = "declare_struct " * (s.mutable ? "mutable " : "") * string(s.name) * " <: " *
+    ir_operand(s.super, m) * " {" * join(string.(s.fields), ", ") * "}(" * ir_list(s.types, m) * ")"
+
 # A statement as `ir`'s `Show` writes one: `Base.+(_1, 1)`, `_1 = %5`, `goto #7 if not %3`.
 function ir_stmt(s, m)
     s isa Core.GotoNode && return "goto #" * string(s.label)
