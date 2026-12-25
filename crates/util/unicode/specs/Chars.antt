@@ -1,0 +1,87 @@
+-- Julia's `Char`: the UTF-8 bytes of one character, at most four, left-aligned in a 32-bit word, valid or
+-- not (base/char.jl, #1770). One home for what `syntax` (`char_bits`), `base` (`char_bytes`), `eval`
+-- (`codepoint`, `Char(u::UInt32)`) and `normalize` (`encode_point`) each defined: the word of some bytes
+-- (`word`), the bytes of a word (`word_bytes`, Julia's `codeunits`), the UTF-8 bytes of a code point
+-- (`encode`), `Char(u::UInt32)` (`of_point`) and `codepoint(c)` (`codepoint`), each transcribed from
+-- Julia test for test. `lemmas/Chars.antt` proves that they agree.
+from Prim.Native.Nat use ℕ, ◌^◌, ◌+◌, ◌*◌, ◌/◌, ◌%◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+
+-- The word of the bytes that start the list, as `read(io, Char)` builds it: the first four, left-aligned,
+-- a missing one 0 (syntax's `char_bits`).
+abbrev pub word : List ℕ → ℕ
+word bs = get_or bs 0 0 * 2 ^ 24 + get_or bs 1 0 * 2 ^ 16 + get_or bs 2 0 * 2 ^ 8 + get_or bs 3 0
+
+-- The bytes of the word `c`, Julia's `codeunits(c)`: the top byte, and each next one while a lower byte
+-- isn't 0 (base's `char_bytes`). `'\0'` is one byte, 0.
+abbrev pub word_bytes : ℕ → List ℕ
+word_bytes c = c / 2 ^ 24 % 256 ∷ cond (eqb (c % 2 ^ 24) 0) [] (
+    c / 2 ^ 16 % 256 ∷ cond (eqb (c % 2 ^ 16) 0) [] (
+    c / 2 ^ 8 % 256 ∷ cond (eqb (c % 2 ^ 8) 0) [] (c % 256 ∷ [])))
+
+-- The UTF-8 bytes of the code point `p`, for `p < 2^21`: one byte below 0x80, else a lead with the count
+-- and six bits in each continuation byte. Surrogates and code points past U+10FFFF too, as Julia's
+-- `Char(u)` encodes them.
+abbrev pub encode : ℕ → List ℕ
+encode p = cond (ltb p 128) [ p ] (cond (ltb p 2048) [ 192 + p / 64, 128 + p % 64 ]
+    (cond (ltb p 65536) [ 224 + p / 4096, 128 + p / 64 % 64, 128 + p % 64 ]
+      [ 240 + p / 262144 % 8, 128 + p / 4096 % 64, 128 + p / 64 % 64, 128 + p % 64 ]))
+
+-- The six-bit groups of `u`, spread a byte apart: Julia's `c` in `Char(u::UInt32)`.
+abbrev pub spread : ℕ → ℕ
+spread u = u % 64 + u / 2 ^ 6 % 64 * 2 ^ 8 + u / 2 ^ 12 % 64 * 2 ^ 16 + u / 2 ^ 18 % 64 * 2 ^ 24
+
+-- `Char(u::UInt32)`: the word of the code point `u`, or none from `0x200000` (Julia's `CodePointError`).
+-- The marker bits don't meet the spread groups, so `|` is `+`.
+abbrev pub of_point : ℕ → Option ℕ
+of_point u =
+  cond (ltb u 128) (some (u * 2 ^ 24)) (
+  cond (leb (2 ^ 21) u) none (
+  cond (ltb u (2 ^ 11)) (some (spread u * 2 ^ 16 + 3229614080)) (
+  cond (ltb u (2 ^ 16)) (some (spread u * 2 ^ 8 + 3766517760)) (some (spread u + 4034953344)))))
+
+-- `leading_ones` of a word whose top byte is `b`, as far as 8: only whether it is 1, and how it compares
+-- with the bytes there are, matter, and a top byte of 255 is malformed either way.
+abbrev pub lead_ones : ℕ → ℕ
+lead_ones b =
+  cond (ltb b 128) 0 (cond (ltb b 192) 1 (cond (ltb b 224) 2 (cond (ltb b 240) 3 (
+  cond (ltb b 248) 4 (cond (ltb b 252) 5 (cond (ltb b 254) 6 (cond (ltb b 255) 7 8)))))))
+
+-- `trailing_zeros(u) & 56`, in bytes, for `u ≥ 2^31`: how many low bytes are zero, at most 3.
+abbrev pub zero_bytes : ℕ → ℕ
+zero_bytes u = cond (eqb (u % 2 ^ 24) 0) 3 (cond (eqb (u % 2 ^ 16) 0) 2 (cond (eqb (u % 2 ^ 8) 0) 1 0))
+
+-- `((u & 0x00c0c0c0) ⊻ 0x00808080) >> t0 != 0`: a byte under the top one and above the `z` zero bytes
+-- isn't a continuation byte.
+abbrev pub bad_cont : ℕ → ℕ → Bool
+bad_cont u z =
+  (ltb z 3 && not (eqb (u / 2 ^ 16 % 256 / 64) 2)) ||
+  (ltb z 2 && not (eqb (u / 2 ^ 8 % 256 / 64) 2)) ||
+  (ltb z 1 && not (eqb (u % 256 / 64) 2))
+
+-- Julia's `ismalformed`, for `u ≥ 2^31`: a lone continuation byte as the lead, more bytes than the lead
+-- counts, or a byte that isn't a continuation.
+abbrev pub malformed : ℕ → Bool
+malformed u =
+  eqb (lead_ones (u / 2 ^ 24)) 1 || ltb 32 (8 * lead_ones (u / 2 ^ 24) + 8 * zero_bytes u) || bad_cont u (zero_bytes u)
+
+-- `u &= 0xffffffff >> l1; u >>= t0`, for a word that isn't malformed (so `2 ≤ l1 ≤ 4`).
+abbrev pub payload : ℕ → ℕ
+payload u =
+  (u % cond (eqb (lead_ones (u / 2 ^ 24)) 2) (2 ^ 30) (cond (eqb (lead_ones (u / 2 ^ 24)) 3) (2 ^ 29) (2 ^ 28)))
+    / cond (eqb (zero_bytes u) 0) 1 (cond (eqb (zero_bytes u) 1) (2 ^ 8)
+        (cond (eqb (zero_bytes u) 2) (2 ^ 16) (2 ^ 24)))
+
+-- The seven-bit groups of the payload, joined: Julia's `|` of `(v & 0x7f)`, `(v & 0x7f00) >> 2`,
+-- `(v & 0x7f0000) >> 4` and `(v & 0x7f000000) >> 6`. They don't overlap, so `|` is `+`.
+abbrev pub groups : ℕ → ℕ
+groups v = v % 128 + v / 2 ^ 8 % 128 * 2 ^ 6 + v / 2 ^ 16 % 128 * 2 ^ 12 + v / 2 ^ 24 % 128 * 2 ^ 18
+
+-- `codepoint(c)`, `UInt32(c::Char)` of the word `u`: an ASCII byte's value, the groups of a character that
+-- isn't malformed; none for a malformed one (Julia's `InvalidCharError`).
+abbrev pub codepoint : ℕ → Option ℕ
+codepoint u = cond (ltb u (2 ^ 31)) (some (u / 2 ^ 24)) (cond (malformed u) none (some (groups (payload u))))

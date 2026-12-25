@@ -1,0 +1,193 @@
+//! Julia's `Char`: the UTF-8 bytes of one character, at most four, left-aligned in a 32-bit word, valid or
+//! not (`specs/Chars.antt`, base/char.jl, #1770). The word of some bytes (`word`), the bytes of a word
+//! (`push_bytes`, Julia's `codeunits`), the UTF-8 bytes of a code point (`push_utf8`), `Char(u::UInt32)`
+//! (`of_point`) and `codepoint(c)` (`codepoint`). `specs.Lemmas.Chars` proves that they agree: `Char(u)`
+//! is the word of `u`'s UTF-8 bytes, whose `codeunits` are those bytes and whose `codepoint` is `u`.
+
+ghost { use Rattle.unicode.specs.Chars as ch };
+ghost { from native.List use get_or };
+
+/// The byte at `i`, or 0 past the end.
+fn byte_at(bs: &[u8], i: usize) -> u32
+    ensures { (result ≡ get_or bs.now i 0) × (result < 256) }
+{
+    if i < bs.len() {
+        return bs[i] as u32;
+    }
+    0
+}
+
+/// The word of the bytes that start `bs` (`ch.word`), as `read(io, Char)` builds it: the first four,
+/// left-aligned, a missing one 0.
+pub fn word(bs: &[u8]) -> u32
+    ensures { result ≡ ch.word bs.now }
+{
+    byte_at(bs, 0) * 16777216 + byte_at(bs, 1) * 65536 + byte_at(bs, 2) * 256 + byte_at(bs, 3)
+}
+
+/// The bytes of the word `c` after what `out` holds (`ch.word_bytes`), Julia's `codeunits(c)`: its top
+/// byte, then each next one while a byte below it is set.
+pub fn push_bytes(out: &mut Vec<u8>, c: u32)
+    ensures { out.new ≡ out.old ++ ch.word_bytes c }
+{
+    out.push((c / 16777216 % 256) as u8);
+    if c % 16777216 != 0 {
+        out.push((c / 65536 % 256) as u8);
+        if c % 65536 != 0 {
+            out.push((c / 256 % 256) as u8);
+            if c % 256 != 0 {
+                out.push((c % 256) as u8);
+            }
+        }
+    }
+}
+
+/// The UTF-8 bytes of the code point `p` after what `out` holds (`ch.encode`), surrogates and code points
+/// past U+10FFFF too, as `Char(u)` encodes them.
+pub fn push_utf8(out: &mut Vec<u8>, p: u32)
+    requires { p < 2 ^ 21 }
+    ensures { out.new ≡ out.old ++ ch.encode p }
+{
+    if p < 128 {
+        out.push(p as u8);
+    } else if p < 2048 {
+        out.push((192 + p / 64) as u8);
+        out.push((128 + p % 64) as u8);
+    } else if p < 65536 {
+        out.push((224 + p / 4096) as u8);
+        out.push((128 + p / 64 % 64) as u8);
+        out.push((128 + p % 64) as u8);
+    } else {
+        out.push((240 + p / 262144 % 8) as u8);
+        out.push((128 + p / 4096 % 64) as u8);
+        out.push((128 + p / 64 % 64) as u8);
+        out.push((128 + p % 64) as u8);
+    }
+}
+
+/// `leading_ones` of a word whose top byte is `b`, as far as 8 (`ch.lead_ones`).
+fn lead_ones(b: u64) -> u64
+    ensures { result ≡ ch.lead_ones b }
+{
+    if b < 128 {
+        return 0;
+    }
+    if b < 192 {
+        return 1;
+    }
+    if b < 224 {
+        return 2;
+    }
+    if b < 240 {
+        return 3;
+    }
+    if b < 248 {
+        return 4;
+    }
+    if b < 252 {
+        return 5;
+    }
+    if b < 254 {
+        return 6;
+    }
+    if b < 255 {
+        return 7;
+    }
+    8
+}
+
+/// How many low bytes of the word are zero, at most 3 (`ch.zero_bytes`).
+fn zero_bytes(u: u64) -> u64
+    ensures { result ≡ ch.zero_bytes u }
+{
+    if u % 16777216 == 0 {
+        return 3;
+    }
+    if u % 65536 == 0 {
+        return 2;
+    }
+    if u % 256 == 0 {
+        return 1;
+    }
+    0
+}
+
+/// A byte between the top one and the zero bytes that isn't a continuation byte (`ch.bad_cont`).
+fn bad_cont(u: u64, z: u64) -> bool
+    ensures { result ≡ ch.bad_cont u z }
+{
+    ((z < 3) & (u / 65536 % 256 / 64 != 2)) | ((z < 2) & (u / 256 % 256 / 64 != 2)) | ((z < 1) & (u % 256 / 64 != 2))
+}
+
+/// Julia's `ismalformed`, for a word of at least 2^31 (`ch.malformed`).
+fn malformed(u: u64) -> bool
+    requires { u < 2 ^ 32 }
+    ensures { result ≡ ch.malformed u }
+{
+    let l1 = lead_ones(u / 16777216);
+    let z = zero_bytes(u);
+    (l1 == 1) | (32 < 8 * l1 + 8 * z) | bad_cont(u, z)
+}
+
+/// The word with the lead's ones masked and the zero bytes shifted out (`ch.payload`).
+fn payload(u: u64) -> u64
+    ensures { result ≡ ch.payload u }
+{
+    let l1 = lead_ones(u / 16777216);
+    let z = zero_bytes(u);
+    let m = if l1 == 2 { 1073741824 } else if l1 == 3 { 536870912 } else { 268435456 };
+    let d = if z == 0 { 1 } else if z == 1 { 256 } else if z == 2 { 65536 } else { 16777216 };
+    u % m / d
+}
+
+/// The seven-bit groups, joined (`ch.groups`).
+fn groups(v: u64) -> u64
+    requires { v < 2 ^ 32 }
+    ensures { result ≡ ch.groups v }
+    ensures bound { result < 2 ^ 32 }
+{
+    v % 128 + v / 256 % 128 * 64 + v / 65536 % 128 * 4096 + v / 16777216 % 128 * 262144
+}
+
+/// `codepoint(c)` of the word `u` (`ch.codepoint`): none for a malformed character, where Julia throws
+/// `InvalidCharError`.
+pub fn codepoint(u: u32) -> Option<u32>
+    ensures { result ≡ ch.codepoint u }
+{
+    let w = u as u64;
+    if w < 2147483648 {
+        return Some((w / 16777216) as u32);
+    }
+    if malformed(w) {
+        return None;
+    }
+    Some(groups(payload(w)) as u32)
+}
+
+/// The six-bit groups of `u`, a byte apart (`ch.spread`).
+fn spread(u: u64) -> u64
+    requires { u < 2 ^ 32 }
+    ensures { result ≡ ch.spread u }
+{
+    u % 64 + u / 64 % 64 * 256 + u / 4096 % 64 * 65536 + u / 262144 % 64 * 16777216
+}
+
+/// `Char(u::UInt32)` (`ch.of_point`): none from `0x200000`, where Julia throws `CodePointError`.
+pub fn of_point(u: u32) -> Option<u32>
+    ensures { result ≡ ch.of_point u }
+{
+    let w = u as u64;
+    if w < 128 {
+        return Some((w * 16777216) as u32);
+    }
+    if 2097152 <= w {
+        return None;
+    }
+    if w < 2048 {
+        return Some((spread(w) * 65536 + 3229614080) as u32);
+    }
+    if w < 65536 {
+        return Some((spread(w) * 256 + 3766517760) as u32);
+    }
+    Some((spread(w) + 4034953344) as u32)
+}
