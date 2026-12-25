@@ -1,0 +1,162 @@
+-- Settling constructors (#1228 layer 3, #1368 part 2): `Tuple{…}` and a builtin type name applied to
+-- arguments, built in the open store as Julia builds them. What is closed settles at Stage A and is held
+-- at a `Closed` node (`Normal.tuple_of`, `Templates.instantiate`); what is open becomes a `GTuple`,
+-- `GVararg` or `App` node.
+--
+-- An outcome is a `Step` over `gsettle-Settle`: `Throws` where Julia throws (a `Union{}` element of a
+-- tuple, an argument outside its bounds), `Declined` where this stage can't decide (a `<:` with a
+-- binder, #1231; a type name it can't instantiate yet; a full store). Sub-actions that stop with `tt`
+-- (`put_g`, `put_a`, `typename_bounds`) are `Declined` (`declined`).
+--
+-- The state is the stores the code takes: Stage A's and the open one (`GUnion.USt`, its lenses); with
+-- the declarations between them (`TSt`) for an application, which may make an instance.
+-- facts' `St` and `Lens` (`zoom`) give the steps; `bind`'s laws (`left-id`, `assoc`) are what the
+-- proofs use.
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use ⊤, Result, Ok, Err
+from native.Bool use eqb, ltb, leb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use refl
+from Rattle.types.types use Node, Nominal, Decl, Param, Ty, IntValue, BoolValue, SymValue, gstore-GNode, gstore-GArg,
+    Closed, App, GTuple, GVararg, GTy, GInt, GBool, GSym, templates-Instance, Found, Misfit, Unmade, gsettle-Settle, Throws,
+    Declined, Intern, builtins-TYPENAME_PARAM_COUNTS
+from Rattle.types.specs.Nodes use is_bottom, is_any
+use Rattle.types.specs.Normal as sn
+use Rattle.types.specs.Instances as si
+use Rattle.types.specs.Templates as stp
+from Rattle.types.specs.GStore use put_g, scoped, no_free
+from Rattle.types.specs.GShow use g_bottom
+from Rattle.types.specs.GSets use put_a
+from Rattle.types.specs.GUnion use USt, stage_lens, open_lens, closed_id, closed_from
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind
+from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
+
+-- ---- Outcomes
+
+-- The code's `Result` as a step.
+abbrev pub as_settle : Result ℕ gsettle-Settle → Step gsettle-Settle ℕ
+as_settle (Ok a) = done a
+as_settle (Err e) = stop e
+
+-- A check's `Result` as a step.
+abbrev pub as_unit : Result ⊤ gsettle-Settle → Step gsettle-Settle ⊤
+as_unit (Ok u) = done tt
+as_unit (Err e) = stop e
+
+-- A stop with `tt` is one this stage declines.
+abbrev pub declined : {S A : Type 0} → St S ⊤ A → St S gsettle-Settle A
+declined m s = (elim (m s).0 [ | done a ↦ done a | stop e ↦ stop Declined ], (m s).1)
+
+-- A node in the open store, declined when its handle won't fit a `u32`.
+abbrev pub put_s : gstore-GNode → St (List gstore-GNode) gsettle-Settle ℕ
+put_s n = declined (put_g n)
+
+-- ---- Tuples (`jl_apply_tuple_type`, `inst_tuple_w_`, J:2882)
+
+-- Closed elements and a closed or absent rest: `Normal.tuple_of` (none for a `Union{}` element), at a
+-- `Closed` node.
+abbrev pub close_tuple : List ℕ → Option ℕ → St USt gsettle-Settle ℕ
+close_tuple ys va s = elim (sn.tuple_of s.0 ys va).1 [
+  | some a ↦ cond (ltb a (2 ^ 32)) (zoom open_lens (put_s (Closed a)) ((sn.tuple_of s.0 ys va).0, s.1))
+      (stop Declined, ((sn.tuple_of s.0 ys va).0, s.1))
+  | none ↦ (stop Throws, ((sn.tuple_of s.0 ys va).0, s.1)) ]
+
+-- Not all closed: a `GTuple`, or a `GVararg` unless the rest is `Union{}` (which Julia drops).
+abbrev pub open_tuple : List Node → List ℕ → Option ℕ → St (List gstore-GNode) gsettle-Settle ℕ
+open_tuple st xs none g = put_s (GTuple xs) g
+open_tuple st xs (some r) g = cond (g_bottom st g r) (put_s (GTuple xs) g) (put_s (GVararg xs r) g)
+
+-- The rest's Stage A handle, when every part is closed.
+abbrev pub closed_rest : List gstore-GNode → Option ℕ → Option (Option ℕ)
+closed_rest g none = some none
+closed_rest g (some r) = elim (closed_id g r) [ | some c ↦ some (some c) | none ↦ none ]
+
+-- `Tuple{xs…}`, or `Tuple{xs…, Vararg{r}}` for `some r`: `Throws` for a `Union{}` element (Julia's
+-- "Tuple field type cannot be Union{}"); all closed, Stage A's tuple; else an open node.
+abbrev pub tuple_g : List ℕ → Option ℕ → St USt gsettle-Settle ℕ
+tuple_g xs va s =
+  cond (sn.any_of (g_bottom s.0 s.1) xs) (stop Throws, s)
+    (elim (closed_from s.1 [] xs) [
+      | some ys ↦ elim (closed_rest s.1 va) [
+          | some vc ↦ close_tuple ys vc s
+          | none ↦ zoom open_lens (open_tuple s.0 xs va) s ]
+      | none ↦ zoom open_lens (open_tuple s.0 xs va) s ])
+
+-- ---- Applications (`jl_apply_type`, `inst_datatype_inner`, `check_datatype_parameters`, J:2165)
+
+-- The three stores, Stage A's, the declarations and the open one, as one state.
+abbrev pub TSt : Type 0
+TSt = List Node × List Decl × List gstore-GNode
+
+-- An outcome over the two stores, with the declarations `ds` put back between them.
+abbrev pub with_ds : List Decl → Step gsettle-Settle ℕ × USt → Step gsettle-Settle ℕ × TSt
+with_ds ds r = (r.0, (r.1.0, ds, r.1.1))
+
+-- An argument as a Stage A parameter: a closed type, or a value; none for a type not at Stage A.
+abbrev pub arg_param : List gstore-GNode → gstore-GArg → Option Param
+arg_param g (GTy h) = elim (closed_id g h) [ | some a ↦ some (Ty a) | none ↦ none ]
+arg_param g (GInt v) = some (IntValue v)
+arg_param g (GBool b) = some (BoolValue b)
+arg_param g (GSym v) = some (SymValue v)
+
+-- The arguments after `acc` as Stage A parameters, when all are.
+abbrev pub params_from : List gstore-GNode → List Param → List gstore-GArg → Option (List Param)
+params_from g acc [] = some acc
+params_from g acc (x ∷ xs) = elim (arg_param g x) [ | some p ↦ params_from g (acc ++ (p ∷ [])) xs | none ↦ none ]
+
+-- Whether a type argument has no variable: nothing bound outside it, and no free one.
+abbrev pub var_free : List gstore-GNode → gstore-GArg → Bool
+var_free g (GTy h) = scoped g h 0 && no_free g h
+var_free g x = false
+
+-- Whether argument `x` may stand at a parameter with bounds `b` (Julia's `within_typevar`, J:1551): a
+-- Stage A type or a value when within them (`Instances.fits`), else `Throws`; a type with a variable
+-- always, as Julia checks only a closed one; a type with no variable that isn't at Stage A (a
+-- `UnionAll`) under the bounds `Union{}` and `Any`, else `Declined` (a `<:` with a binder, #1231).
+abbrev pub arg_ok : List Decl → List gstore-GNode → ℕ × ℕ → gstore-GArg → St (List Node) gsettle-Settle ⊤
+arg_ok ds g b x st = elim (arg_param g x) [
+  | some p ↦ cond (si.fits st ds b.0 b.1 p).1 (done tt, (si.fits st ds b.0 b.1 p).0) (stop Throws, (si.fits st ds b.0 b.1 p).0)
+  | none ↦ cond (var_free g x) (cond (is_bottom st b.0 && is_any st b.1) (done tt, st) (stop Declined, st)) (done tt, st) ]
+
+-- Each argument against its parameter's bounds, in order.
+abbrev pub args_each : List Decl → List gstore-GNode → List (ℕ × ℕ) → List gstore-GArg → St (List Node) gsettle-Settle ⊤
+args_each ds g [] [] st = (done tt, st)
+args_each ds g (b ∷ bs) (x ∷ xs) st = bind (arg_ok ds g b x) (λ u. args_each ds g bs xs) st
+args_each ds g bs xs st = (stop Declined, st)
+
+-- The same, after a check that the counts agree (declined if not).
+abbrev pub args_ok : List Decl → List gstore-GNode → List (ℕ × ℕ) → List gstore-GArg → St (List Node) gsettle-Settle ⊤
+args_ok ds g bs xs st = cond (eqb (length bs) (length xs)) (args_each ds g bs xs st) (stop Declined, st)
+
+-- What `instantiate` gave, at a `Closed` node: the instance's `Nominal`; `Throws` for a misfit; `Declined`
+-- for what it can't make.
+abbrev pub found_closed : templates-Instance → St USt gsettle-Settle ℕ
+found_closed (Found d) s = bind (zoom stage_lens (declined (put_a Intern (Nominal d)))) (λ a. zoom open_lens (put_s (Closed a))) s
+found_closed (Misfit k) s = (stop Throws, s)
+found_closed Unmade s = (stop Declined, s)
+
+-- All arguments at Stage A: the instance, by `instantiate` with fuel `f`.
+abbrev pub app_closed : ℕ → List (Option ℕ) → ℕ → List Param → St TSt gsettle-Settle ℕ
+app_closed f supers w ps s =
+  with_ds (stp.instantiate f s.0 s.1 s.2 supers w ps).2
+    (found_closed (stp.instantiate f s.0 s.1 s.2 supers w ps).0 ((stp.instantiate f s.0 s.1 s.2 supers w ps).1, s.2))
+
+-- Some argument open: each checked against its bounds, then an `App` node.
+abbrev pub app_open : List Decl → ℕ → List gstore-GArg → St USt gsettle-Settle ℕ
+app_open ds w xs s =
+  bind (zoom stage_lens (declined (stp.typename_bounds w)))
+    (λ bs. bind (zoom stage_lens (args_ok ds s.1 bs xs)) (λ u. zoom open_lens (put_s (App w xs)))) s
+
+-- Builtin type name `w` applied to `xs`: declined for a type name past the table, a count other than
+-- its parameters', or an open store of 2^32 nodes; all at Stage A, its instance; else an open node.
+abbrev pub app_g : ℕ → List (Option ℕ) → ℕ → List gstore-GArg → St TSt gsettle-Settle ℕ
+app_g f supers w xs s =
+  cond (ltb w (length builtins-TYPENAME_PARAM_COUNTS) && (eqb (length xs) (get_or builtins-TYPENAME_PARAM_COUNTS w 0)
+      && ltb (length s.2) (2 ^ 32)))
+    (elim (params_from s.2 [] xs) [
+      | some ps ↦ app_closed f supers w ps s
+      | none ↦ with_ds s.1 (app_open s.1 w xs (s.0, s.2)) ])
+    (stop Declined, s)
