@@ -48,6 +48,20 @@ struct Fuzz {
 }
 
 impl Fuzz {
+    fn is_open_nan(&self, t: u64, b: &[u8]) -> bool {
+        match self.k.float_format(t) {
+            Some(f) => whole(b) == crate::intrinsics::unsure(f),
+            None => false,
+        }
+    }
+
+    fn is_nan(&self, t: u64, b: &[u8]) -> bool {
+        match self.k.float_format(t) {
+            Some(f) => crate::intrinsics::is_nan(f, whole(b)),
+            None => false,
+        }
+    }
+
     fn size(&self, t: u64) -> u64 {
         match self.k.layout(t) {
             Some(l) => l.size,
@@ -148,6 +162,15 @@ struct Tally {
     gave_up: u64,
     lacking: u64,
     note: String,
+}
+
+/// Up to eight bytes as a word.
+fn whole(b: &[u8]) -> u64 {
+    let mut w = 0;
+    for (i, x) in b.iter().take(8).enumerate() {
+        w |= (*x as u64) << (8 * i);
+    }
+    w
 }
 
 fn hex(b: &[u8]) -> String {
@@ -262,6 +285,17 @@ fn main() {
                 Err(stop) => Err(stop),
             };
             let (same, answer) = match got {
+                // a NaN whose bits rc1 leaves to chance has a mark of its own in the kernel, and is right if rc1 has any NaN
+                Ok(Ok((t, b))) if z.is_open_nan(t, &b) => match &want {
+                    Want::Value(i, w) if t == z.types[*i] && z.is_nan(t, w) => {
+                        tally.gave_up += 1;
+                        if tally.note.len() == 0 {
+                            tally.note = String::from("a NaN of unknown bits");
+                        }
+                        continue;
+                    }
+                    _ => (false, format!("{} {}", z.type_name_of(t), hex(&b))),
+                },
                 Ok(Ok((t, b))) => match &want {
                     Want::Value(i, w) => (t == z.types[*i] && b == *w, format!("{} {}", z.type_name_of(t), hex(&b))),
                     _ => (false, format!("{} {}", z.type_name_of(t), hex(&b))),
@@ -289,6 +323,7 @@ fn main() {
                     continue;
                 }
                 Err(Stop::Throw(_)) => (false, String::from("a field threw")),
+                Err(Stop::Exit(_)) => (false, String::from("the program ended")),
             };
             if !same {
                 tally.wrong += 1;

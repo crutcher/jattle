@@ -708,10 +708,10 @@ fn odd_fma(a: f64, b: f64, c: f64) -> f64 {
 
 fn fma(f: Fmt, x: u64, y: u64, z: u64) -> u64 {
     if f == Fmt::F64 {
-        // C's algorithm gives the same for finite numbers, and is a thousand times as fast as the exact one
+        // `ffma` works with numbers of any size, and takes a thousand times as long
         let finite = |w: u64| w & inf_bits(f) != inf_bits(f);
         if finite(x) && finite(y) && finite(z) {
-            return openlibm_fma(x, y, z);
+            return exact_fma(x, y, z);
         }
         return to_word(ffma(of_word(x), of_word(y), of_word(z)));
     }
@@ -730,6 +730,43 @@ fn fma(f: Fmt, x: u64, y: u64, z: u64) -> u64 {
     }
     // one rounding, for Float16 too
     convert(Fmt::F64, f, to_word(r))
+}
+
+/// The fused operation on finite `Float64`s, in 128 bits: the product fits in 106 of them, and of a term too small to line up only
+/// whether anything is left counts. (openlibm's `fma` rounds a few cases near a power of two and near zero otherwise.)
+fn exact_fma(x: u64, y: u64, z: u64) -> u64 {
+    let f = Fmt::F64;
+    let ((sx, mx, ex), (sy, my, ey), (sz, mz, ez)) = (parts(f, x), parts(f, y), parts(f, z));
+    if mx == 0 || my == 0 {
+        return arith(Prim::add_float, f, arith(Prim::mul_float, f, x, y), z);
+    }
+    let up = |m: u128, e: i64| {
+        let n = m.leading_zeros() as i64 - 2;
+        (m << n as u32, e - n)
+    };
+    let (p, ep) = up(mx as u128 * my as u128, ex + ey);
+    if mz == 0 {
+        return round_wide(sx != sy, p, ep, false);
+    }
+    let (q, eq) = up(mz as u128, ez);
+    // the larger one first
+    let first = ep > eq || ep == eq && p >= q;
+    let ((s, a, e), (t, b, d)) = if first { ((sx != sy, p, ep), (sz, q, eq)) } else { ((sz, q, eq), (sx != sy, p, ep)) };
+    let far = (e - d) as u64;
+    let (b, lost) = if far >= 128 { (0, true) } else { (b >> far as u32, far > 0 && b << (128 - far) as u32 != 0) };
+    if s == t {
+        return round_wide(s, a + b, e, lost);
+    }
+    // what was lost of the smaller one takes a little less than one from the difference
+    let m = a - b - lost as u128;
+    if m == 0 && !lost { 0 } else { round_wide(s, m, e, lost) }
+}
+
+/// `pack` for a wide significand.
+fn round_wide(sign: bool, m: u128, e: i64, sticky: bool) -> u64 {
+    let cut = 64 - (m.leading_zeros() as i64).min(64);
+    let rest = cut > 0 && m << (128 - cut) as u32 != 0;
+    pack(Fmt::F64, sign, (m >> cut as u32) as u64, e + cut, sticky || rest)
 }
 
 /// C's `muladd_float` rounds the product and then the sum at every width, as compiled code does at 16 bits.
