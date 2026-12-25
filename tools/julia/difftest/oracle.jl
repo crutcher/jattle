@@ -10,6 +10,8 @@
 # reads its operands). Every table may use these: they come before its `include`.
 bytes_of(t) = iszero(t) ? UInt8[] : UInt8.(reverse(digits(t, base = 256)))
 text_of(t) = String(bytes_of(t))
+# A word's bits as a `Float64` (#1773: base's and eval's tables both read floats so).
+f64(w) = reinterpret(Float64, UInt64(w))
 
 include(ARGS[1])
 

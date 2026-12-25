@@ -91,7 +91,6 @@ end
 
 # The float intrinsics (#1539), each called compiled from a closure (Julia's interpreter calls C for an
 # intrinsic instead, with other NaNs), in the order of the driver's `intrinsic_name`.
-f64(w) = reinterpret(Float64, UInt64(w))
 const INTRINSICS = [
     (a, b, c) -> Core.Intrinsics.add_float(f64(a), f64(b)),
     (a, b, c) -> Core.Intrinsics.sub_float(f64(a), f64(b)),

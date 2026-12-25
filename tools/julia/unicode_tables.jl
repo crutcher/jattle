@@ -11,8 +11,7 @@
 const T = Base.JuliaSyntax.Tokenize
 const JS = Base.JuliaSyntax
 
-const REFERENCE = VersionNumber(strip(read(joinpath(dirname(@__DIR__), "reference_julia"), String)))
-VERSION == REFERENCE || error("the reference is Julia $REFERENCE, and this is $VERSION")
+include(joinpath(@__DIR__, "gen_common.jl"))
 
 function ranges(test)
     found = Tuple{UInt32, UInt32}[]
@@ -132,9 +131,7 @@ for (name, _, _) in tables
     println(proofs, "unfolding is_$(name)")
     println(proofs, "unicode-is_$(name)-returns known = known.in_ranges.ensures.value\n")
 end
-# A crate's directory, wherever its group puts it (#778).
-crate_path(name) = readchomp(`bun $(joinpath(dirname(dirname(@__DIR__)), "tools", "typescript", "src", "crate_dirs.ts")) $name`)
-root = joinpath(dirname(dirname(@__DIR__)), crate_path("lexer"))
+root = joinpath(ROOT, crate_path("lexer"))
 write(joinpath(root, "proofs", "UnicodeTables.antt"), take!(proofs))
 write(joinpath(root, "specs", "Unicode.antt"), take!(spec))
 write(joinpath(root, "src", "unicode.rt"), take!(code))
@@ -149,7 +146,7 @@ function runs(f, last = 0x10ffff)
 end
 versions = "utf8proc $(unsafe_string(ccall(:utf8proc_version, Cstring, ()))), " *
     "Unicode $(unsafe_string(ccall(:utf8proc_unicode_version, Cstring, ())))"
-unicode = joinpath(dirname(dirname(@__DIR__)), crate_path("unicode"))
+unicode = joinpath(ROOT, crate_path("unicode"))
 
 # A constant array, twelve numbers a line. AnTT's `types` holds arrays of up to 10,000 (RFC 09).
 function put_array(io, name, type, xs)

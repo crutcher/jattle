@@ -6,10 +6,8 @@
 #
 # Run it under the reference Julia (tools/reference_julia) only, and check the result in.
 
-const REFERENCE = VersionNumber(strip(read(joinpath(dirname(@__DIR__), "reference_julia"), String)))
-VERSION == REFERENCE || error("the reference is Julia $REFERENCE, and this is $VERSION")
+include(joinpath(@__DIR__, "gen_common.jl"))
 
-const ROOT = dirname(dirname(@__DIR__))
 exported = sort!(unique!(String[string(n) for n in union(names(Base), names(Core))]); by = codeunits)
 
 # The table as two arrays of integers, which specs can name (`types` holds arrays of up to 10000 known
@@ -92,8 +90,6 @@ unfoldable pub is_base_export : List ℕ → Bool
 is_base_export n = in_flat n base_names-LENS base_names-BYTES
 """
 
-# A crate's directory, wherever its group puts it (#778).
-crate_path(name) = readchomp(`bun $(joinpath(dirname(dirname(@__DIR__)), "tools", "typescript", "src", "crate_dirs.ts")) $name`)
 write(joinpath(ROOT, crate_path("eval"), "src", "base_names.rt"), take!(code))
 write(joinpath(ROOT, crate_path("eval"), "specs", "BaseNames.antt"), spec)
 println("$(length(exported)) names, $(length(BYTES)) bytes")

@@ -5,8 +5,7 @@
 #
 # Run it under the reference Julia (tools/reference_julia) only, and check the result in.
 
-const REFERENCE = VersionNumber(strip(read(joinpath(dirname(@__DIR__), "reference_julia"), String)))
-VERSION == REFERENCE || error("the reference is Julia $REFERENCE, and this is $VERSION")
+include(joinpath(@__DIR__, "gen_common.jl"))
 
 # The declarations, each after its supertype, so that a supertype's index is always less. `Any` is
 # a node of its own, not one of these.
@@ -228,7 +227,5 @@ end
 for (i, T) in enumerate(TYPES)
     println(io, "/// `$(name(T))`'s declaration.\npub const $(constname(T)): u32 = $(i - 1);\n")
 end
-# A crate's directory, wherever its group puts it (#778).
-crate_path(name) = readchomp(`bun $(joinpath(dirname(dirname(@__DIR__)), "tools", "typescript", "src", "crate_dirs.ts")) $name`)
-write(joinpath(dirname(dirname(@__DIR__)), crate_path("types"), "src", "builtins.rt"), take!(io))
+write(joinpath(ROOT, crate_path("types"), "src", "builtins.rt"), take!(io))
 println("$(length(TYPES)) builtin types")

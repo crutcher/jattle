@@ -11,8 +11,7 @@
 # each version bump (the playbook's "rerun ... the build-id table"). From 1.15 (JuliaLang/julia#65077) the
 # seed is the module's hash, and the table retires.
 
-const REFERENCE = VersionNumber(strip(read(joinpath(dirname(@__DIR__), "reference_julia"), String)))
-VERSION == REFERENCE || error("the reference is Julia $REFERENCE, and this is $VERSION")
+include(joinpath(@__DIR__, "gen_common.jl"))
 
 include(joinpath(@__DIR__, "type_modules.jl"))
 lo(m) = UInt64(Base.module_build_id(m) % UInt64)
@@ -47,7 +46,5 @@ table("BUILD_ID_LO", "u64", lo.(MODS))
 for m in (Core, Base, Main)
     println(io, "/// `$(modname(m))`'s index.\npub const MODULE_$(uppercase(modname(m))): u32 = $(findfirst(==(m), MODS) - 1);\n")
 end
-# A crate's directory, wherever its group puts it (#778).
-crate_path(name) = readchomp(`bun $(joinpath(dirname(dirname(@__DIR__)), "tools", "typescript", "src", "crate_dirs.ts")) $name`)
-write(joinpath(dirname(dirname(@__DIR__)), crate_path("types"), "src", "build_ids.rt"), take!(io))
+write(joinpath(ROOT, crate_path("types"), "src", "build_ids.rt"), take!(io))
 println("$(length(MODS)) modules")

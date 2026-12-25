@@ -6,8 +6,7 @@
 #
 # Run it under the reference Julia (tools/reference_julia) only, and check the result in.
 
-const REFERENCE = VersionNumber(strip(read(joinpath(dirname(@__DIR__), "reference_julia"), String)))
-VERSION == REFERENCE || error("the reference is Julia $REFERENCE, and this is $VERSION")
+include(joinpath(@__DIR__, "gen_common.jl"))
 const U = Base.Unicode
 
 points() = (u for u in 0x0:0x10ffff if !(0xd800 <= u <= 0xdfff))
@@ -103,9 +102,7 @@ table("DECOMP_DATA", "Their NFDs, one after another.", data)
 table("COMP_FIRST", "The primary composites' first code points: $(length(comps)).", [c[1] for c in comps])
 table("COMP_SECOND", "Their second code points.", [c[2] for c in comps])
 table("COMP_RESULT", "The composites.", [c[3] for c in comps])
-# A crate's directory, wherever its group puts it (#778).
-crate_path(name) = readchomp(`bun $(joinpath(dirname(dirname(@__DIR__)), "tools", "typescript", "src", "crate_dirs.ts")) $name`)
-write(joinpath(dirname(dirname(@__DIR__)), crate_path("normalize"), "src", "tables.rt"), take!(io))
+write(joinpath(ROOT, crate_path("normalize"), "src", "tables.rt"), take!(io))
 println("$(length(ranges)) class ranges, $(length(keys)) decompositions ($(length(data)) code points), $(length(comps)) compositions")
 
 # Samples for the tests (#526): inputs and their NFC, as Julia gives it. Every primary composite from its
@@ -146,5 +143,5 @@ function stable(name, xs)
     println(sio, "\n];\n")
 end
 stable("SAMPLE_IN_LENS", inlens); stable("SAMPLE_IN", ins); stable("SAMPLE_OUT_LENS", outlens); stable("SAMPLE_OUT", outs)
-write(joinpath(dirname(dirname(@__DIR__)), crate_path("normalize"), "src", "samples.rt"), take!(sio))
+write(joinpath(ROOT, crate_path("normalize"), "src", "samples.rt"), take!(sio))
 println("$(length(samples)) samples")
