@@ -169,6 +169,26 @@ coordinator.**
    **Handed off** #A, #B by `<login>/<ref>`
    ```
 
+4. Say what cost you time. A **spill** is time lost because something wasn't written where you
+   looked: a tool that surprised you, a wrong assumption, a missing note, a repair of the tooling, a
+   feature whose absence forced a workaround ([META_CYCLE.md](META_CYCLE.md#hooks-done-every-time-their-event-happens)). End your
+   report with a "Spills" section, one list item per spill, or "none":
+
+   ```
+   ## Spills
+   - kind: tool-surprise; cost: 10 min; when: 2026-12-25, #1801
+     Doing: a probe that prints closure names.
+     Missed: plain `julia` outside the repository is 1.13, not the reference.
+     Found by: printing VERSION.
+     Index fix: a PITFALLS entry; run probes through tools/shell/julia_probe.sh.
+   ```
+
+   The kinds are missing-index, missing-doc, wrong-assumption, name-collision, tool-surprise,
+   tooling-repair and feature-gap. A loose line is better than none. `scratch/` is git-ignored and
+   each worktree has its own, so a spill left there is seen by nobody: the report is how it travels.
+   The coordinator files each item in the main checkout (`bun tools/typescript/src/spill.ts report`).
+   With no coordinator reading your report, post the section as a comment on the issue.
+
 Then you are done. The coordinator runs the full presubmit on the top of the stack and merges it, or
 comments on the PR with what it needs.
 
