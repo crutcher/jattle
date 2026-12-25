@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Plant bugs safely, and see each one caught (#650).
 
+The command is `bun tools/typescript/src/plant.ts` now (#2116), and its library `tools/typescript/lib/plant.ts`.
+This copy stays for `tools/python/mutants.py`, which imports `Planting`, until mutants is ported.
+Both write `build/plant.lock` alike, so either one's `--restore` puts back the other's killed run.
+
 A plant is a named set of edits (a file, text that occurs in it exactly once, and its replacement)
 and a check: a command that should fail, or print a match of `caught_if`, while the plant is in.
 Each plant is put in, checked, and taken out. The files are restored from backups taken first, and
