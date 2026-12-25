@@ -53,7 +53,10 @@ mutable struct Loop
     writes::Set{Int}        # arrays written in it, also in its inner loops
     simd::Bool
     before::Dict{Int,Int}   # for each array that it writes: the version of the memory that it starts from
+    calls::Vector{Any}      # of a recursion, whose turns are calls: (guard, arguments) of each place where it calls itself
+    ret::Vector{Int}        # and what a call answers
 end
+Loop(id, parent, guard, tys, init, next, phi, items, exits, writes, simd, before) = Loop(id, parent, guard, tys, init, next, phi, items, exits, writes, simd, before, Any[], Int[])
 
 struct ArrInfo
     T::DataType             # element
@@ -806,7 +809,7 @@ function call(u, mi, a::Vector{Val}, ty, g)
     if any(==(mi), u.stack); throw(Recursive(mi)); end
     length(u.stack) > 40 && giveup("calls too deep")
     if isrecursive(mi)
-        return reccall(u, newrec!(u, mi), a, g)
+        return newrec!(u, mi, a, g)
     end
     code, rt = codeof(mi)
     push!(u.stack, mi); u.depth += 1
@@ -1000,7 +1003,68 @@ function isrecursive(mi)
         false
     end
 end
-newrec!(u, mi) = giveup("recursion: $(mi.def.name)")
-reccall(u, r, a, g) = giveup("recursion")
+"""
+The rule for frames, on typed code: a block of calls may share a frame if no code that they can reach writes. Gives `nothing`, or what writes.
+Code that can't be followed counts as writing.
+"""
+function writer(mi, seen=Set{Any}())
+    mi in seen && return nothing; push!(seen, mi); length(seen) > 200 && return "too much code to follow"
+    code = try; codeof(mi)[1]; catch; return "code that can't be read: $(mi.def.name)"; end
+    for (i, st) in enumerate(code.ci.code)
+        st isa Expr || continue
+        if st.head === :foreigncall; return "$(mi.def.name) calls C"
+        elseif st.head === :invoke
+            code.ci.ssavaluetypes[i] === Union{} && continue
+            w = writer(mitype(st), seen); w === nothing || return w
+        elseif st.head === :call
+            f = resolve(st.args[1])
+            f isa Core.IntrinsicFunction && (nameof(f) in (:pointerset, :atomic_pointerset, :llvmcall) ? (return "$(mi.def.name) writes through a pointer") : continue)
+            f in (Core.memoryrefset!, Core.setfield!) && return "$(mi.def.name) stores"
+            f isa Core.Builtin || return "$(mi.def.name) calls what is known only while running"
+        end
+    end
+    nothing
+end
+
+"A recursion is read like a loop: its variables are the function's arguments, and its turns are the calls."
+function newrec!(u, mi, a, g)
+    w = writer(mi); w === nothing || giveup("a recursion that writes, so its calls can't share a frame: $w")
+    isempty(u.recof) || giveup("a recursion inside a recursion")
+    curloop(u) == 0 && giveup("a recursion outside of a loop")
+    code, rt = codeof(mi); isempty(code.heads) || giveup("a loop inside a recursion")
+    for x in unique([it.what[1] for it in u.items[end] if it.kind === :store]); u.memv[(curloop(u), x)] = get(u.memv, (curloop(u), x), 0) + 1; end
+    id = length(u.loops) + 1; L = Loop(id, curloop(u), g, DataType[], Int[], Int[], Int[], Item[], 1, Set{Int}(), false, Dict()); push!(u.loops, L)
+    push!(u.cur, id); push!(u.items, Item[]); u.recof[mi] = id
+    v = try
+        params = Val[]
+        for x in a
+            if x isa Sc || x isa Agg
+                xs = flat(u, x); any(y -> u.nodes[y].ty === Bool, xs) && giveup("a condition as an argument of a recursion")
+                push!(params, build(tyofval(u, x), Int[newphi!(u, L, u.nodes[y].ty, y) for y in xs]))
+            elseif x isa Obj || x isa Arr; push!(params, x)
+            else; giveup("an argument of a recursion that isn't a number"); end
+        end
+        u.fixed[id] = (a, rt)
+        inline(u, mi, code, params, Cube())
+    finally
+        delete!(u.recof, mi); pop!(u.cur); L.items = pop!(u.items)
+    end
+    isempty(L.writes) || giveup("a recursion that writes, so its calls can't share a frame")
+    any(it -> it.kind === :loop, L.items) && giveup("a loop inside a recursion")
+    isempty(L.calls) && giveup("a recursion that never calls itself")
+    L.ret = flat(u, v); any(y -> u.nodes[y].ty === Bool, L.ret) && giveup("a recursion that answers with a condition")
+    L.next = copy(L.calls[1][2])
+    item!(u, :loop, g, id)
+    outof(u, id, v)
+end
+function reccall(u, id, a, g)
+    L = u.loops[id]; u.cur[end] == id || giveup("a recursion called from an inner loop"); a0, rt = u.fixed[id]; xs = Int[]
+    for (x, y) in zip(a, a0)
+        if y isa Obj || y isa Arr; eqval(x, y) || giveup("a recursion with another function or array")
+        else; tyofval(u, x) === tyofval(u, y) || giveup("a recursion whose arguments change their type"); append!(xs, flat(u, x)); end
+    end
+    push!(L.calls, (g, xs)); j = length(L.calls)
+    build(rt, Int[push(u, Node(:callres, Int[], (id, j, k), T, id)) for (k, T) in enumerate(leaves(rt))])
+end
 
 end

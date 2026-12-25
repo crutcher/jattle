@@ -44,6 +44,18 @@ function encode(g::G, outs::Vector{R}, names)
         end
         push!(text, string(p - 1, ": ", i[1] isa Int ? family(names, i[1]) : i[1], " ", join([a isa R ? "$(a.cls)$(at[a])" : a isa Label ? "->$(a.at-1)" : string(a) for a in i[2:end]], " ")))
     end
+    # The columns and bits that the body of a recursion uses: each frame has its own.
+    for (p, i) in enumerate(g.code)
+        i[1] == "REC" || continue; body, ret, e = i[3].at, i[4].at, i[2].at; mine = Dict{Int,Bool}()
+        for q in p+2:e-1, (k, a) in enumerate(g.code[q])
+            a isa R && a.cls !== :s && (q >= body && q < ret || k == (q < body ? 2 : 3)) || continue
+            mine[at[a]] = a.cls === :b; a.cls === :ids && (mine[at[a]+1] = false)
+        end
+        size(code, 2) == n && (code = hcat(code, UInt32[names["HALT"]; zeros(UInt32, 7)]))
+        code[2, p+1] = size(code, 2); code[3, p+1] = length(mine)
+        for (r, b) in sort(collect(mine)); code = hcat(code, UInt32[names["RL"], r, b, 0, 0, 0, 0, 0]); end
+    end
+    n = size(code, 2)
     Program(vec(code), n, ns, nb, nv, UInt64[c[1] for c in consts], first_input, Any[k for (k, _) in inputs], UInt32[at[r] for r in outs], copy(g.sites), text, cost(g, names))
 end
 family(names, op) = (best = ("", -1); for (k, v) in names; startswith(k, "v_") && v <= op && v > best[2] && (best = (k, v)); end; "$(best[1])+$(op - best[2])")
@@ -72,6 +84,8 @@ function cost(g::G, names)
         elseif op == "BLOCK" || op == "VLOOP"; 40.0
         elseif op == "SER"; 2.0 * lanes
         elseif op == "ARM"; 15.0
+        elseif op == "REC" || op == "CALLS"; 200.0
+        elseif op in ("PARG", "PASS", "RESV", "PRET"); 4 + 0.5 * lanes
         else 1.5; end
         total += times * c
     end

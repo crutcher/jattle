@@ -18,17 +18,23 @@ pub struct Machine {
     /// Old contents of what a block has stored before its end.
     /// A branch: the lanes that take it, and whether they were moved to the front.
     amask: [u64; W], apacked: bool, aall: bool,
-    log: Vec<(*mut u8, u64, u32)>, logging: bool, clash: bool, ranges: Vec<Range>, site: u32,
+    log: Vec<(*mut u8, u64, u32)>, logging: bool, clash: bool, ranges: Vec<Range>, site: u32, fr: Frames,
 }
 /// All places `base + step * lane` that a block has touched of one array: how far apart the bases lie.
 #[derive(Copy, Clone, Default)]
 struct Range { any: bool, stores: bool, first: i64, lo: i64, hi: i64, gcd: u64, step: i64, mixed: bool }
 
+/// Frames of a recursion: one for each depth. A frame holds up to 512 calls, in columns of its own. `regs` are the columns (and sets of
+/// bits) that the function's body uses; `root` says which lane of the loop a call belongs to.
+#[derive(Default)]
+struct Frames { regs: Vec<(usize, bool)>, place: Vec<usize>, cells: Vec<Vec<u64>>, root: Vec<Vec<u64>>, depth: usize, body: (usize, usize), on: bool, calls: u64, fail: Option<(usize, u32)>, mixed: bool, over: bool }
+const DEEPEST: usize = 400; const MOST: u64 = 1 << 32;
+
 const GO: u32 = 0; const LEFT: u32 = 1; const STOP: u32 = 2;
 
 macro_rules! ops { ($($name:ident)*) => { #[allow(non_camel_case_types, clippy::upper_case_acronyms)] #[derive(Copy, Clone, PartialEq)] #[repr(u32)] enum C { $($name),* } const NAMES: &[&str] = &[$(stringify!($name)),*]; }; }
 ops! {
-    NOP ULOOP UIF LEAVES FAILS BLOCK CAPN CAPU EVB EVA VLOOP LVB CAPV CAPS CAPB CAPK PK PKB LASTV LASTB LASTA ADVA SWAP CLRB IDX ARM SCAT SHFT
+    NOP ULOOP UIF LEAVES FAILS BLOCK CAPN CAPU EVB EVA VLOOP LVB CAPV CAPS CAPB CAPK PK PKB LASTV LASTB LASTA ADVA SWAP CLRB IDX ARM SCAT SHFT REC RLST PARG CALLS CALL PASS RESV PRET RL HALT
     SER LNA LDL LDB STL STB SEV LDC LDG LDS STC STG STS SSTS OUT FLUSH OWN BAND BOR BXOR BNOT BANDN BFILL CMPA FOLD GFOLD VFOLD
     mov add sub mul and or xor shl lshr ashr sdiv udiv srem urem ctpop ctlz cttz bswap bitrev eq ne slt sle ult ule not select
     fadd fsub fmul fdiv fneg fabs fsqrt ffloor fceil ftrunc frint fma fmin fmax fcopysign feq fne flt fle
@@ -149,6 +155,20 @@ impl Machine {
                 C::CAPN => { let d = self.s(i[1]) as i64; if d > 0 && (d as usize) < self.n { self.n = d as usize; } }
                 C::CAPU => { // a place that all lanes read, and one lane writes: nobody after that lane
                     let l = first_lane(C::eq as u32, self.s(i[1]), self.s(i[2]), self.s(i[3]), 1, self.n); if l < self.n { self.n = l + 1; }
+                }
+                C::REC => { if self.rec(i, pc) == STOP { return STOP; } pc = i[1] as usize; }
+                C::CALLS => { self.calls(pc, i[1] as usize); pc = i[1] as usize; }
+                C::HALT => return GO,
+                C::EVB if self.fr.on => { // in a recursion: note the first lane of the loop that fails
+                    let m = self.mask(0, 0); let mut w = 0; let root = self.fr.root[self.fr.depth].as_ptr();
+                    while w * 64 < self.n {
+                        let mut x = if i[1] == 0 { m[w] } else { m[w] & (if i[2] != 0 { self.bits(i[1])[w] } else { !self.bits(i[1])[w] }) };
+                        while x != 0 {
+                            let l = w * 64 + x.trailing_zeros() as usize; x &= x - 1; let b = *root.add(l) as usize;
+                            match self.fr.fail { Some((c, k)) => { if k != i[4] { self.fr.mixed = true; } if b < c { self.fr.fail = Some((b, k)); } } None => self.fr.fail = Some((b, i[4])) }
+                        }
+                        w += 1;
+                    }
                 }
                 C::EVB => {
                     let m = self.mask(0, 0); let mut w = 0;
@@ -439,6 +459,85 @@ impl Machine {
         (self.amask, self.apacked, self.aall) = around;
     } }
 
+    /// A recursion that writes nothing, started by all lanes that want it. i = [op, end, body, results, guard bits, want, seq, site for giving up].
+    /// Calls of one depth share a frame, whoever made them. If one fails, the first lane that has a failing call is the event.
+    unsafe fn rec(&mut self, i: &[u32; 8], pc: usize) -> u32 { unsafe {
+        let (body, ret, end) = (i[2] as usize, i[3] as usize, i[1] as usize); let list = self.code[pc];
+        let (n0, live0, inner0, around) = (self.n, self.live, self.inner, (self.amask, self.apacked, self.aall));
+        let mut m = self.mask(0, 0); if i[4] != 0 { for w in 0..W { let g = self.bits(i[4])[w]; m[w] &= if i[5] != 0 { g } else { !g }; } }
+        let mut who = Vec::with_capacity(B); for w in 0..W { let mut x = m[w]; while x != 0 { who.push(w * 64 + x.trailing_zeros() as usize); x &= x - 1; } }
+        if who.is_empty() { return GO; }
+        if self.fr.regs.is_empty() || self.fr.body.0 != body {
+            self.fr.regs = (0..list[2] as usize).map(|k| { let e = self.code[list[1] as usize + k]; (e[1] as usize, e[2] != 0) }).collect();
+            self.fr.place = vec![usize::MAX; self.r.len()]; for (k, &(r, _)) in self.fr.regs.iter().enumerate() { self.fr.place[r] = k; }
+            self.fr.cells.clear(); self.fr.root.clear();
+        }
+        self.fr.body = (body, ret); self.fr.depth = 0; self.fr.calls = who.len() as u64; self.fr.fail = None; self.fr.mixed = false; self.fr.over = false;
+        self.frame(0);
+        for q in pc + 1..body { let a = self.code[q]; let (d, v) = (self.at(0, a[1]), self.r[a[2] as usize]); for (t, &l) in who.iter().enumerate() { *d.add(t) = if a[3] != 0 { *v } else { *v.add(l) }; } }
+        for (t, &l) in who.iter().enumerate() { self.fr.root[0][t] = if self.bids.is_null() { l as u64 } else { *self.bids.add(l) }; }
+        let old = self.pointers(); self.enter(0);
+        self.fr.on = true; self.n = who.len(); self.live = 0; self.inner = true;
+        self.run(body, ret);
+        self.fr.on = false;
+        let from: Vec<*mut u64> = (ret..end).map(|q| self.r[self.code[q][2] as usize]).collect();
+        self.leave(&old); (self.n, self.live, self.inner) = (n0, live0, inner0); (self.amask, self.apacked, self.aall) = around;
+        for (q, v) in (ret..end).zip(from) { let a = self.code[q]; let d = self.r[a[1] as usize]; for (t, &l) in who.iter().enumerate() { *d.add(l) = if a[3] != 0 { *v } else { *v.add(t) }; } }
+        if self.fr.over || self.fr.mixed { self.site = i[7]; return STOP; }
+        if let Some((lane, k)) = self.fr.fail {
+            self.accept(lane, i[6], true, k);
+            if live0 != 0 { for l in 0..n0 { let b = if self.bids.is_null() { l } else { *self.bids.add(l) as usize }; if b >= self.ev_lane { let k = self.bits_mut(live0 as u32); k[l / 64] &= !(1 << (l % 64)); } } }
+            else { self.n = self.n.min(if inner0 { self.ev_lane } else { self.ev_lane + 1 }); }
+        }
+        GO
+    } }
+    /// Room for the frame at this depth.
+    fn frame(&mut self, depth: usize) { while self.fr.cells.len() <= depth { self.fr.cells.push(vec![0; self.fr.regs.len() * (B + 16) + 16]); self.fr.root.push(vec![0; B]); } }
+    /// Where the frame at `depth` keeps a column.
+    unsafe fn at(&mut self, depth: usize, reg: u32) -> *mut u64 { unsafe { self.fr.cells[depth].as_mut_ptr().add(self.fr.place[reg as usize] * (B + 16)) } }
+    fn pointers(&self) -> Vec<(*mut u64, *mut u64)> { self.fr.regs.iter().map(|&(r, _)| (self.r[r], self.own[r])).collect() }
+    fn leave(&mut self, old: &[(*mut u64, *mut u64)]) { for (k, &(p, q)) in old.iter().enumerate() { let r = self.fr.regs[k].0; self.r[r] = p; self.own[r] = q; } }
+    unsafe fn enter(&mut self, depth: usize) { unsafe { for k in 0..self.fr.regs.len() { let r = self.fr.regs[k].0; let p = self.fr.cells[depth].as_mut_ptr().add(k * (B + 16)); self.r[r] = p; self.own[r] = p; } } }
+
+    /// All calls that a frame makes at one point of the body, whoever makes them, in frames of 512, one after the other.
+    unsafe fn calls(&mut self, from: usize, to: usize) { unsafe {
+        let depth = self.fr.depth; let n = self.n; let around = (self.live, self.amask, self.apacked, self.aall);
+        let mut list: Vec<(u32, u32)> = Vec::new(); let mut q = from;
+        while q < to { let c = self.code[q]; let mut w = 0;
+            while w * 64 < n { let g = if c[2] == 0 { u64::MAX } else if c[3] != 0 { self.bits(c[2])[w] } else { !self.bits(c[2])[w] }; let mut x = g & below(n, w); while x != 0 { list.push((q as u32, (w * 64) as u32 + x.trailing_zeros())); x &= x - 1; } w += 1; }
+            q = c[1] as usize; }
+        if list.is_empty() { return; }
+        self.fr.calls += list.len() as u64;
+        if depth + 1 >= DEEPEST || self.fr.calls > MOST || self.fr.over { self.fr.over = true; return; }
+        self.frame(depth + 1); let old = self.pointers(); let (body, ret) = self.fr.body;
+        for part in list.chunks(B) {
+            // Runs of the same call site
+            let mut a = 0;
+            while a < part.len() {
+                let site = part[a].0; let mut b = a; while b < part.len() && part[b].0 == site { b += 1; }
+                let c = self.code[site as usize];
+                for q in site as usize + 1..c[1] as usize { let e = self.code[q]; if e[0] != C::PASS as u32 { continue; }
+                    let d = self.at(depth + 1, e[1]); let v = self.r[e[2] as usize]; for t in a..b { *d.add(t) = if e[3] != 0 { *v } else { *v.add(part[t].1 as usize) }; } }
+                for t in a..b { self.fr.root[depth + 1][t] = self.fr.root[depth][part[t].1 as usize]; }
+                a = b;
+            }
+            self.enter(depth + 1); self.fr.depth = depth + 1; self.n = part.len(); self.live = 0;
+            self.run(body, ret);
+            let c = self.code[from]; let sources: Vec<(u32, *mut u64)> = (from + 1..c[1] as usize).filter(|&q| self.code[q][0] == C::RESV as u32).map(|q| (self.code[q][4], self.r[self.code[q][2] as usize])).collect();
+            self.leave(&old); self.fr.depth = depth;
+            let mut a = 0;
+            while a < part.len() {
+                let site = part[a].0; let mut b = a; while b < part.len() && part[b].0 == site { b += 1; }
+                let c = self.code[site as usize];
+                for q in site as usize + 1..c[1] as usize { let e = self.code[q]; if e[0] != C::RESV as u32 { continue; }
+                    let v = sources.iter().find(|x| x.0 == e[4]).unwrap().1; let d = self.r[e[1] as usize]; for t in a..b { *d.add(part[t].1 as usize) = if e[3] != 0 { *v } else { *v.add(t) }; } }
+                a = b;
+            }
+            if self.fr.over { break; }
+        }
+        self.n = n; (self.live, self.amask, self.apacked, self.aall) = around;
+    } }
+
     /// Moves the live lanes to the front.
     unsafe fn pack(&mut self, from: usize, to: usize, ids: usize, count: usize) { unsafe {
         let mut list = [0u16; B]; let mut c = 0; let m = *self.bits(self.live as u32);
@@ -474,7 +573,7 @@ pub unsafe extern "C" fn lanes_new(code: *const u32, len: usize, ns: usize, nb: 
     let at = at.add(nb * W); for k in 0..nv { r.push(at.add(k * gap)); }
     Box::into_raw(Box::new(Machine { code, t: ops::table().0, own: r.clone(), r, arr: vec![Arr { p: std::ptr::null_mut(), len: 0 }; na], _cells: cells, saved: Vec::new(),
         n: 1, live: 0, bids: std::ptr::null(), cids: std::ptr::null(), inner: false, leaving: [0; W], gone: Vec::with_capacity(B), ev: false, ev_lane: 0, ev_seq: 0, ev_fail: false, ev_k: 0, lane: 0, amask: [0; W], apacked: false, aall: false,
-        log: Vec::new(), logging: false, clash: false, ranges: vec![Range::default(); na], site: 0 }))
+        log: Vec::new(), logging: false, clash: false, ranges: vec![Range::default(); na], site: 0, fr: Frames::default() }))
 } }
 /// Runs it. Numbers `first ..` are the inputs. Gives 0, or 1 + the place where it failed or gave up.
 #[unsafe(no_mangle)]

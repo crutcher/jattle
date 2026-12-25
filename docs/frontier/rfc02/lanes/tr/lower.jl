@@ -25,6 +25,8 @@ mutable struct PLoop
     writes::Set{Int}
     simd::Bool
     before::Dict{Int,Int}
+    calls::Vector{Any}
+    ret::Vector{Int}
 end
 
 mutable struct Prog
@@ -158,6 +160,7 @@ function lower(p::Prog, i::Int)
     if op === :out && n.imm in p.never || op === :which && n.imm[1] in p.never; return p.map[i] = T === Bool ? bool(p, false) : num(p, UInt64(0)); end
     r = if op === :const; T === Bool ? bool(p, n.imm) : num(p, raw(n.imm))
     elseif op in (:input, :dim, :which); put(p, P(op, Int[], n.imm, T === Bool, n.scope))
+    elseif op === :callres; put(p, P(:callres, Int[], n.imm, false, n.scope))
     elseif op === :phi; put(p, P(:phi, Int[], n.imm, T === Bool, n.scope))
     elseif op === :out; put(p, P(:out, [lower(p, n.args[1])], n.imm, T === Bool, n.scope))
     elseif op === :load
@@ -263,7 +266,7 @@ function program(u::Unit, top::Int, outs::Vector{Int}, assume=())
 end
 function lowerloop!(p, id)
     L = p.u.loops[id]; items = Item[]
-    x = PLoop(id, L.parent, Cube(), Int[lower(p, i) for i in L.init], Int[], Int[lower(p, i) for i in L.phi], items, L.exits, L.writes, L.simd, L.before)
+    x = PLoop(id, L.parent, Cube(), Int[lower(p, i) for i in L.init], Int[], Int[lower(p, i) for i in L.phi], items, L.exits, L.writes, L.simd, L.before, Any[], Int[])
     p.loops[id] = x
     done = Set{Any}()
     for it in L.items
@@ -283,6 +286,8 @@ function lowerloop!(p, id)
     end
     merge!(p, items)
     x.next = Int[lower(p, i) for i in L.next]
+    for (j, (c, a)) in enumerate(L.calls); g = guard(p, c); g === nothing || push!(x.calls, (g, Int[lower(p, i) for i in a], j)); end
+    x.ret = Int[lower(p, i) for i in L.ret]
     x
 end
 "Two stores to one place from the two sides of a branch are one store of a choice, if nothing between them can end the first side's turn."

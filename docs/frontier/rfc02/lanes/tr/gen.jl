@@ -78,6 +78,7 @@ function liveness!(g)
             it.kind === :store && (push!(work, it.what[2]); append!(work, [v[2] for v in it.what[3]]))
             it.kind === :loop && useitems(it.what)
         end
+        append!(work, callsuse(g, l)); append!(work, loop(g, l).ret)
     end
     useitems(p.top)
     while !isempty(work)
@@ -91,6 +92,9 @@ function liveness!(g)
     end
     g.loops_live = loops
 end
+isrec(g, l) = !isempty(loop(g, l).calls)
+"What the calls of a recursion read: their conditions and arguments."
+callsuse(g, l) = Int[x for (c, a, _) in loop(g, l).calls for x in [first.(c); a]]
 effects(g, l) = any(it -> it.kind in (:store, :fail, :giveup) || it.kind === :loop && effects(g, it.what), loop(g, l).items)
 # `loops_live` is kept beside the struct, since it is only a set of numbers
 const LIVELOOPS = IdDict{Any,Set{Int}}()
@@ -112,6 +116,7 @@ function usersof!(g)
         foreach(q -> add(q[1], (:item, it.seq)), it.guard)
         it.kind === :store && (add(it.what[2], (:item, it.seq)); foreach(v -> add(v[2], (:item, it.seq)), it.what[3]))
     end
+    for l in g.loops_live; foreach(a -> add(a, (:call, l)), callsuse(g, l)); foreach(a -> add(a, (:call, l)), loop(g, l).ret); end
     for o in g.p.outs; add(o, (:result, o)); end
 end
 
@@ -126,6 +131,8 @@ writesB(g) = loop(g, g.B).writes
 function kinds!(g)
     B = g.B; p = g.p; order = sort(collect(g.live))
     LB = loop(g, B)
+    for l in g.loops_live; isrec(g, l) && inside(p, l, B) || continue; push!(g.masked, l); for k in livephis(g, l); g.kind[loop(g, l).phi[k]] = :V; end; end
+    for i in order; node(g, i).op === :callres && (g.kind[i] = :V); end
     for k in livephis(g, B)
         f = LB.phi[k]; nx = node(g, LB.next[k]); s = 0
         if !node(g, f).bool && nx.op === :add && nx.args[1] == f && !inside(p, node(g, nx.args[2]).scope, B); s = nx.args[2]
@@ -320,7 +327,7 @@ function reaches(g, i, set, B, seen=Set{Int}())
     any(a -> reaches(g, a, set, B, seen), node(g, i).args)
 end
 function loopneeds(g, l)
-    r = Int[]; append!(r, first.(loop(g, l).guard))
+    r = Int[]; append!(r, first.(loop(g, l).guard)); append!(r, callsuse(g, l))
     for it in items(g, l)
         append!(r, first.(it.guard)); it.kind === :store && (push!(r, it.what[2]); append!(r, [v[2] for v in it.what[3]])); it.kind === :loop && append!(r, loopneeds(g, it.what))
     end
@@ -389,7 +396,7 @@ end
 const DUP = Dict{Int,Any}()
 packed(g) = :masked in g.mode || :arm in g.mode       # a lane's place in a column isn't its number
 "Roughly, what an operation costs on a lane, in units of a simple one."
-weight(x) = x.op in (:const, :input, :dim, :phi, :out, :which) ? 0 : x.op in (:sdiv, :udiv, :srem, :urem) ? 3 : x.op in (:mul, :load, :fsqrt) ? 2 : x.bool && x.op in (:band, :bor, :bxor, :bnot) ? 0.2 : 1
+weight(x) = x.op in (:const, :input, :dim, :phi, :out, :which, :callres) ? 0 : x.op in (:sdiv, :udiv, :srem, :urem) ? 3 : x.op in (:mul, :load, :fsqrt) ? 2 : x.bool && x.op in (:band, :bor, :bxor, :bnot) ? 0.2 : 1
 """
 Branches. All selects on the condition of `i` are made together. What only one side of them needs is run for the lanes that take that side,
 if it costs more than moving its operands and results; otherwise everybody computes both sides.
@@ -407,7 +414,7 @@ function arms!(g, i)
     end
     function cone(side)
         roots = unique([node(g, s).args[side] for s in S]); all_ = Set{Int}(); work = copy(roots)
-        while !isempty(work); a = pop!(work); (a in all_ || !good(a) || node(g, a).op in (:phi, :out, :which)) && continue; push!(all_, a); append!(work, node(g, a).args); end
+        while !isempty(work); a = pop!(work); (a in all_ || !good(a) || node(g, a).op in (:phi, :out, :which, :callres)) && continue; push!(all_, a); append!(work, node(g, a).args); end
         in_ = Set{Int}()
         for a in sort(collect(all_); rev=true)
             all(u -> u isa Int && (u in in_ || u in S && count(==(a), node(g, u).args) == 1 && node(g, u).args[side] == a), g.users[a]) && push!(in_, a)
@@ -559,7 +566,7 @@ function counts(g, l)
         it.kind === :store && (go(it.what[2]); foreach(v -> go(v[2]), it.what[3]))
         if it.kind === :loop; foreach(i -> go(i, 2), needs(g, it.what)); for k in livephis(g, it.what); go(loop(g, it.what).init[k], 2); end; end
     end
-    for k in livephis(g, l); go(loop(g, l).next[k]); end
+    for k in livephis(g, l); go(loop(g, l).next[k]); end; foreach(i -> go(i, 2), callsuse(g, l))
     for o in outsof(g, l); go(node(g, o).args[1], 2); end
     for q in g.groups; for n in q.nodes, a in node(g, n).args; get(g.groupof, a, 0) == 0 && go(a, 2); end; end
     c
@@ -576,7 +583,7 @@ function needs(g, l)
             foreach(q -> go(q[1]), it.guard); it.kind === :store && (go(it.what[2]); foreach(v -> go(v[2]), it.what[3]))
             it.kind === :loop && (for k in livephis(g, it.what); go(loop(g, it.what).init[k]); end; loop_(it.what))
         end
-        for k in livephis(g, m); go(loop(g, m).next[k]); end
+        for k in livephis(g, m); go(loop(g, m).next[k]); end; foreach(go, callsuse(g, m))
         for o in outsof(g, m); go(node(g, o).args[1]); end
     end
     loop_(l); sort(collect(r))
@@ -622,7 +629,7 @@ end
 function ready(g, i, seen=Set{Int}())
     i in seen && return true; push!(seen, i)
     find(g, i) === nothing || return true
-    x = node(g, i); x.op in (:out, :which, :phi) && return !inside(g.p, x.scope, g.cur[end]) && x.op !== :phi && false
+    x = node(g, i); x.op === :callres && return false; x.op in (:out, :which, :phi) && return !inside(g.p, x.scope, g.cur[end]) && x.op !== :phi && false
     all(a -> ready(g, a, seen), x.args)
 end
 
@@ -726,6 +733,7 @@ end
 function loop!(g, l)
     L = loop(g, l)
     l == g.B && return block!(g, l)
+    isrec(g, l) && return rec!(g, l)
     us, vs = split_(g, L.guard)
     if g.mode[end] !== :uniform && l in g.masked; return masked!(g, l, us, vs); end
     # The variables live on after the loop, so they are made outside the condition.
@@ -853,6 +861,58 @@ function masked!(g, l, us, vs)
     for (i, d) in caps; before[i] = d; push!(g.keep, (d, here(g))); end
     for i in whichof(g, l); before[i] = bits[node(g, i).imm[2]]; push!(g.keep, (before[i], here(g))); end
 end
+
+# ---------------------------------------------------------------- recursion
+"""
+A recursion: the body of the function runs on a frame, a block of calls in columns of its own. Where the body calls, all calls of the frame that
+don't wait for each other's answers go out together.
+"""
+function rec!(g, l)
+    L = loop(g, l); us, vs = split_(g, L.guard); g.mode[end] === :uniform && giveup("a recursion that isn't in the lanes")
+    foreach(q -> bit(g, q[1]), vs); ks = livephis(g, l); before = g.scopes[end]; seq = [it.seq for it in items(g, node_parent(g, l)) if it.kind === :loop && it.what == l][1]
+    for i in needs(g, l); kindof(g, i) === :U || giveup("a recursion that reads a lane's value from outside"); sreg(g, i); end
+    from = [operand(g, L.init[k]) for k in ks]
+    dst = Dict(i => new(g, :v) for i in outsof(g, l)); for (_, d) in dst; push!(g.keep, (d, here(g))); end
+    when(g, us) do
+        (m, want) = isempty(vs) ? (0, true) : allbits(g, vs)
+        at = out!(g, "REC", 0, 0, 0, m, want ? 1 : 0, seq, site!(g, (:giveup, "a recursion that is too deep, or fails in several ways"))); out!(g, "RLST", 0, 0)
+        ps = [new(g, :v) for _ in ks]; for (p, (r, one)) in zip(ps, from); out!(g, "PARG", p, r, one ? 1 : 0); end
+        patch!(g, at, 3, here(g)); push_!(g, :masked, l)
+        for (k, p) in zip(ks, ps); note!(g, L.phi[k], p); end
+        events = copy(items(g, l)); rest = copy(L.calls); later = Tuple{Int,Int}[]
+        function check!(all_)
+            for it in copy(events)
+                all_ || all(q -> ready(g, q[1]), it.guard) || continue
+                a, b = split_(g, it.guard); foreach(q -> bit(g, q[1]), b)
+                when(g, a) do; (x, w) = isempty(b) ? (0, true) : allbits(g, b); out!(g, "EVB", x, w ? 1 : 0, 1, what(g, it), it.seq); end
+                filter!(!=(it), events)
+            end
+        end
+        while !isempty(rest)
+            now = [c for c in rest if all(q -> ready(g, q[1]), c[1]) && all(k -> ready(g, c[2][k]), ks)]; isempty(now) && giveup("calls that wait for each other")
+            check!(false)
+            made = [(isempty(c) ? (0, true) : allbits(g, c), [operand(g, a[k]) for k in ks], j) for (c, a, j) in now]
+            top = out!(g, "CALLS", 0); answers = Tuple{Int,R}[]
+            for ((x, w), as, j) in made
+                q = out!(g, "CALL", 0, x, w ? 1 : 0)
+                for (p, (r, one)) in zip(ps, as); out!(g, "PASS", p, r, one ? 1 : 0); end
+                for i in sort(collect(g.live)); y = node(g, i); y.op === :callres && y.imm[1] == l && y.imm[2] == j || continue
+                    d = new(g, :v); push!(later, (out!(g, "RESV", d, 0, 0, y.imm[3]), y.imm[3])); push!(answers, (i, d)); end
+                patch!(g, q, 2, here(g))
+            end
+            patch!(g, top, 2, here(g)); for (i, d) in answers; note!(g, i, d); end
+            filter!(c -> !(c in now), rest)
+        end
+        check!(true)
+        ret = Dict(k => operand(g, L.ret[k]) for k in unique([[k for (_, k) in later]; [findfirst(==(node(g, i).args[1]), L.ret) for i in keys(dst)]]))
+        for (q, k) in later; (r, one) = ret[k]; g.code[q][3] = r; g.code[q][4] = one ? 1 : 0; end
+        patch!(g, at, 4, here(g)); pop_!(g)
+        for (i, d) in dst; (r, one) = ret[findfirst(==(node(g, i).args[1]), L.ret)]; out!(g, "PRET", d, r, one ? 1 : 0); end
+        patch!(g, at, 2, here(g)); push!(g.spans, (at, here(g) - 1, 8.0))
+    end
+    for (i, d) in dst; before[i] = d; push!(g.keep, (d, here(g))); end
+end
+node_parent(g, l) = g.p.u.loops[l].parent
 
 # ---------------------------------------------------------------- the lanes
 function block!(g, l)
@@ -1056,6 +1116,6 @@ function generate(p::Prog, names, B; inputs=())
 end
 "The loops whose turns may become lanes, from the outside in."
 function candidates(p::Prog)
-    g = G(p, Dict{String,Int}(), 0); liveness!(g); sort(collect(g.loops_live))
+    g = G(p, Dict{String,Int}(), 0); liveness!(g); sort([l for l in g.loops_live if !isrec(g, l)])
 end
 end
