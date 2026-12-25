@@ -1,7 +1,7 @@
 //! The line of the statement that stopped a run (#360), as `julia FILE` reports it.
 
 use super::{exit_code, interpret_line, render_logs, render_uncaught, report, stderr_report, Ending, ScopeError};
-use super::session::{open, step, wanted_file, Effect};
+use super::session::{open, step, step_to, wanted_file, Effect, Teller};
 use base::values::{Exception, VarScope};
 use expect::{eq, expect_that_pure, prove_that, Env, Failure, Log, Rng};
 
@@ -406,6 +406,70 @@ fn the_evaluator_option() -> u8
             eq(b"write 2 ERROR: usage: verne [--machine | --recursion] FILE\n\nexit 1\n".to_vec()));
         let args: Vec<Vec<u8>> = vec![b"verne".to_vec(), b"--machine".to_vec(), b"b/../a.jl".to_vec()];
         expect_that_pure!(log, wanted_file(&args, &Some(b"/w".to_vec())), eq(Some(b"/w/a.jl".to_vec())));
+        Ok(())
+    }).finish()
+}
+
+/// A binding that keeps how many effects each telling brought (#921), to show when they come.
+#[derive(Drop)]
+struct Tellings {
+    sizes: Vec<usize>,
+    all: Vec<Effect>,
+}
+
+impl Teller for Tellings {
+    ghost Told = { ⊤ };
+
+    ghost told = { λ _. tt };
+
+    ghost tell_one = { λ _ _. tt };
+
+    fn tell(&mut self, effects: Vec<Effect>) {
+        let mut effects = effects;
+        if effects.len() > 0 {
+            self.sizes.push(effects.len());
+        }
+        self.all.append(&mut effects);
+    }
+}
+
+/// `verne` on `src` stepped through a binding, as the binary steps it: the sizes of the tellings, and
+/// every effect as text.
+#[partial]
+fn told_in(args: &[&[u8]], src: &[u8]) -> (Vec<usize>, Vec<u8>) {
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    for a in args {
+        all.push(a.to_vec());
+    }
+    let read: Option<Vec<u8>> = Some(src.to_vec());
+    let cwd: Option<Vec<u8>> = Some(b"/w".to_vec());
+    let tags: Vec<Vec<u8>> = Vec::new();
+    let mut by = Tellings { sizes: Vec::new(), all: Vec::new() };
+    let mut next = Some(open(&all, &cwd, &tags, &read));
+    while let Some(stage) = next {
+        let (b, rest) = step_to(65536, stage, by);
+        by = b;
+        next = rest;
+    }
+    let Tellings { sizes, all } = by;
+    (sizes, effects_text(all))
+}
+
+/// Through a binding (#921), each `println` is told by itself, as it happens, on either evaluator: on
+/// the recursion too, inside a call and a loop of one top-level statement, not at its end; the effects are
+/// the collecting `step`'s. The report and the status come together at the end.
+#[test]
+#[partial]
+fn each_write_is_told_as_it_happens() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let src: &[u8] = b"function g(n)\n  for i in 1:n\n    println(i)\n  end\nend\ng(3)\n";
+        let plain = session_text(&[b"verne", b"a.jl"], src);
+        let ones: Vec<usize> = vec![1, 1, 1, 2];
+        expect_that_pure!(log, told_in(&[b"verne", b"a.jl"], src), eq((ones.clone(), plain.clone())));
+        expect_that_pure!(log, told_in(&[b"verne", b"--machine", b"a.jl"], src), eq((ones, plain)));
         Ok(())
     }).finish()
 }

@@ -1,14 +1,16 @@
 //! `verne FILE`: runs a Julia file (#291), as `julia FILE` does. Everything it does is
 //! `cli::session`'s, a proved pseudo-main with no IO (#313): its effects are the bytes for stdout and
-//! stderr and the exit status, given as the program runs. This wrapper only reads the arguments, the working directory, the
-//! one file that `cli::session::wanted_file` names, and which of that path's prefixes is the home
-//! directory (`home_tags`), and performs the effects in order. It is proved never to panic.
+//! stderr and the exit status, told to this wrapper's binding (`Writes`, a `Teller`) as the program
+//! runs. This wrapper only reads the arguments, the working directory, the one file that
+//! `cli::session::wanted_file` names, and which of that path's prefixes is the home directory
+//! (`home_tags`), and performs the effects in order. It is proved never to panic.
 
-use cli::session::{open, step, wanted_file, Effect, Stage};
+use cli::session::{open, step_to, wanted_file, Effect, Stage, Teller};
 use std::env;
 use std::ffi::RefOsStr;
 use std::fs;
 use std::io;
+use std::os::linux::exit_group;
 use std::os::unix::fs::MetadataExt;
 use std::path::RefPath;
 use std::thread;
@@ -51,32 +53,56 @@ fn home_tags(path: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// How many moves the machine makes, at most, between two writes of what it did: a few milliseconds. It
-/// also pauses after each move that makes an event, so each write is made before the program's next move
-/// (#921); the recursion pauses only between top-level statements.
+/// also pauses after each move that makes an event, and the recursion tells each step's effects as the step
+/// ends, so each write is made before the program's next step (#921).
 const MOVES: u64 = 65536;
 
-/// Performs a session's effects, each as soon as `step` gives it, to its exit status; 1 if a write fails.
-/// It loops for as long as the program runs, which may be for ever.
-#[partial]
-#[never_panics]
-#[unconfined]
-fn perform(first: Stage) -> u8 {
-    let mut next = Some(first);
-    while let Some(stage) = next {
-        let (effects, rest) = step(MOVES, stage);
-        next = rest;
+/// The binding that performs a session's effects (#921): each write as soon as the session tells it, and
+/// the exit status kept for `main`. A write that fails ends the process at once with status 1, as no later
+/// output can follow it, even inside a statement that never ends.
+#[derive(Drop)]
+struct Writes {
+    code: u8,
+}
+
+impl Teller for Writes {
+    ghost Told = { ⊤ };
+
+    ghost told = { λ _. tt };
+
+    ghost tell_one = { λ _ _. tt };
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn tell(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
                 Effect::Write(file, bytes) => {
                     if io::write_all(file, &bytes).is_err() {
-                        return 1;
+                        exit_group(1);
                     }
                 }
-                Effect::Exit(code) => return code,
+                Effect::Exit(code) => self.code = code,
             }
         }
     }
-    0
+}
+
+/// Performs a session's effects, each as soon as `step_to` tells it, to its exit status. It loops for as
+/// long as the program runs, which may be for ever.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn perform(first: Stage) -> u8 {
+    let mut writes = Writes { code: 0 };
+    let mut next = Some(first);
+    while let Some(stage) = next {
+        let (w, rest) = step_to(MOVES, stage, writes);
+        writes = w;
+        next = rest;
+    }
+    writes.code
 }
 
 #[never_panics]

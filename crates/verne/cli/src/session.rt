@@ -2,23 +2,26 @@
 //! binary's `main` to perform. `open` and `step` give them a little at a time, as the program runs
 //! (#921); neither does IO, so what they return is all that it does.
 //! An option before the file chooses the evaluator (#1566): `verne --machine FILE` runs the program by
-//! the machine, `--recursion` (the default) by the recursion. The effects are the same either way; only
-//! when `step` gives them differs: the machine pauses after each event, the recursion between top-level
-//! statements.
+//! the machine, `--recursion` (the default) by the recursion. The effects are the same either way.
+//! `step_to` hands them to the host's binding, a `Teller`, as they happen, on either evaluator (#921):
+//! the machine pauses after each event, and the recursion hands each step's on as the step ends. `step`
+//! is `step_to` through the collecting binding, `Vec<Effect>`.
 
 use crate::paths::{resolve, shown};
 use crate::{ending_at, exit_code, fuel, line_from, prepare, render_log, stderr_report, Ending, Prepared, Root};
 use core::marker::Model;
-use eval::process::{Event, Stream};
+use eval::process::{Event, Observer, Stream};
 use lexer::scan::same;
-use lower::run::{advance, begin_program, take_trace, Going, Running};
+use lower::run::{advance_to, begin_program, Going, Running};
 use syntax::tree::Node;
 use utf8::valid_text;
 
 ghost { use Rattle.cli.specs.Session as ss };
 ghost { from native.List use length };
 ghost { use Rattle.syntax.specs.Validate as v };
-ghost { from Rattle.cli.types use Write, Exit };
+ghost { from Rattle.cli.types use Write, Exit, session-Effect as session_Effect };
+ghost { from Prim.Native.Nat use ℕ };
+ghost { from std.List use List, foldl, [], ◌∷◌, ◌++◌ };
 
 /// An effect at the OS boundary: bytes written to a file descriptor, or the exit status.
 #[derive(Drop)]
@@ -131,33 +134,98 @@ fn ran(root: Root, full: Vec<u8>, sh: Vec<u8>, src: &[u8]) -> Stage
     }
 }
 
-/// A session taken a little further: the next effects, in order, and the stage with the rest, or none after
-/// the end. A running program goes on by lower's `advance(n, …)`: on the machine, up to `n` moves, to the
-/// first that makes an event (give `n` at least 1); on the recursion, one top-level statement. What it did
-/// comes out now. What a stage has left to do is what it gives now, then what the next has left.
-pub fn step(n: u64, stage: Stage) -> (Vec<Effect>, Option<Stage>)
-    ensures { ss.left_of stage ≡ result.0 ++ ss.left result.1 }
+/// The binding a host gives a session (#921): what it does with effects, as the session gives them. What
+/// a binding keeps is its own (`told`), and telling it effects is a left fold of its `tell_one`: Writer's
+/// `tell`, into any state. `Vec<Effect>` keeps them; the binary writes them.
+pub trait Teller {
+    ghost Told: { Type 0 };
+
+    ghost told: { Self → Told };
+
+    ghost tell_one: { Told → session_Effect → Told };
+
+    fn tell(&mut self, effects: Vec<Effect>)
+        ensures { told self.new ≡ foldl tell_one (told self.old) effects };
+}
+
+/// The collecting binding: the effects kept, in order.
+impl Teller for Vec<Effect> {
+    ghost Told = { List session_Effect };
+
+    ghost told = { λ it. it };
+
+    ghost tell_one = { λ l e. l ++ (e ∷ []) };
+
+    fn tell(&mut self, effects: Vec<Effect>) {
+        let mut effects = effects;
+        self.append(&mut effects);
+    }
+}
+
+/// A session's binding as eval's (`Observer`): a run's events told to the host's `Teller` as the session's
+/// effects (`ss.effect_of`), rendered against the file's names.
+struct Telling<T> {
+    sh: Vec<u8>,
+    src: Vec<u8>,
+    teller: T,
+}
+
+impl<T: Teller> Observer for Telling<T> {
+    ghost Heard = { List ℕ × List ℕ × T-Teller.Told };
+
+    ghost heard = { λ it. (it.sh, it.src, T-Teller.told it.teller) };
+
+    ghost hear_one = { λ h e. (h.0, h.1, foldl T-Teller.tell_one h.2 (ss.effect_of h.0 h.1 e)) };
+
+    fn hear(&mut self, events: Vec<Event>) {
+        let mut out: Vec<Effect> = Vec::new();
+        effects_of(&self.sh, &self.src, &events, &mut out);
+        self.teller.tell(out);
+    }
+}
+
+/// A session taken a little further through the host's binding `teller` (#921): the next effects told to
+/// it as they happen, and the stage with the rest, or none after the end. A running program goes on by
+/// lower's `advance_to(n, …)`: on the machine, up to `n` moves, to the first that makes an event (give `n`
+/// at least 1); on the recursion, one top-level statement, each step's effects told as the step ends. What
+/// a stage has left to do is what the binding was told, then what the next has left (`ss.Gave`).
+pub fn step_to<T: Teller>(n: u64, stage: Stage, teller: T) -> (T, Option<Stage>)
+    ensures { ss.Gave T-Teller.tell_one (T-Teller.told teller) (T-Teller.told result.0) (ss.left_of stage) (ss.left result.1) }
 {
     let l = match stage {
-        Stage::Last(es) => return (es, None),
+        Stage::Last(es) => {
+            let mut teller = teller;
+            teller.tell(es);
+            return (teller, None);
+        }
         Stage::Live(l) => l,
     };
     let Live { full, sh, src, nodes, broken, error, running } = l;
-    let mut out: Vec<Effect> = Vec::new();
-    match advance(n, running) {
-        Going::More(r) => {
-            let mut running = r;
-            let done = take_trace(&mut running);
-            effects_of(&sh, &src, &done, &mut out);
-            (out, Some(Stage::Live(Live { full, sh, src, nodes, broken, error, running })))
-        }
+    let mut by = Telling { sh, src, teller };
+    let g = advance_to(n, running, &mut by);
+    let Telling { sh, src, teller } = by;
+    match g {
+        Going::More(running) => (teller, Some(Stage::Live(Live { full, sh, src, nodes, broken, error, running }))),
         Going::Over(x, p, k) => {
+            let mut out: Vec<Effect> = Vec::new();
             effects_of(&sh, &src, &p.trace, &mut out);
             let line = line_from(&src, &nodes, &error, k);
             conclude(&full, &sh, &src, &ending_at(broken, x), &line, &mut out);
-            (out, None)
+            let mut teller = teller;
+            teller.tell(out);
+            (teller, None)
         }
     }
+}
+
+/// A session taken a little further: the next effects, in order, and the stage with the rest, or none after
+/// the end: `step_to` through the collecting binding. What a stage has left to do is what it gives now, then
+/// what the next has left.
+pub fn step(n: u64, stage: Stage) -> (Vec<Effect>, Option<Stage>)
+    ensures { ss.left_of stage ≡ result.0 ++ ss.left result.1 }
+{
+    let out: Vec<Effect> = Vec::new();
+    step_to(n, stage, out)
 }
 
 /// Whether an argument chooses the evaluator (`ss.is_root_option`): `--machine` or `--recursion`.

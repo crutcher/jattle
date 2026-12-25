@@ -40,9 +40,11 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
   read. `main` only reads the arguments, the working directory, and the file
   `cli::session::wanted_file` names (by its absolute path, as Julia opens it, #487), and which of
   that path's prefixes is `HOME` (`home_tags`, for the `~` form), and performs
-  the effects in order, each as soon as `cli::session::step` gives it (`perform`, #921). With
-  `--machine`, a program's output is written while it runs, each write before the program's next move;
-  with the recursion (the default), a top-level statement's output is written when it ends. That `main` does so is by reading it and by `tools/python/binary_check.py`, which runs
+  the effects in order, each as soon as `cli::session::step_to` tells it (`perform`, through `Writes`,
+  its binding, #921). On either evaluator a program's output is written while it runs, each write before
+  the program's next step: the machine pauses after each event, and the recursion (the default) tells each
+  step's output as the step ends. A write that fails (a closed pipe) ends the process with status 1 at
+  once (`exit_group`), even inside a statement that never ends. That `main` does so is by reading it and by `tools/python/binary_check.py`, which runs
   this binary on the conformance programs byte for byte; it isn't a proof, since `main` is
   `#[unconfined]` (`std::fs::read` is, and Rattle has no confined stderr yet, #556).
 - **The native stack:** the interpreter recurses along a node's arguments, and a file's top level is

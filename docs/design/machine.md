@@ -130,7 +130,7 @@ A `State` is a value, so a run can stop after any number of moves and go on late
   next move, in program order. That is the eager binding (#367, and the maintainer's answer on #921). The
   recursion can't pause inside a statement, since a waiting caller lives on the host's stack; there
   `advance` runs a whole top-level statement, and its events come out at the statement's end, still in
-  order. So the recursion is eager at statement boundaries only.
+  order. Through a binding it needn't pause (below): `advance_to` hands each step's events on as it ends.
 - **The recursion through a binding** (the maintainer's decision on #921: keep the recursion, and give it
   the environment binding). The recursion still can't pause, but it needn't: it runs with an `Observer`,
   the binding's operation for effects (`crates/verne/eval/src/process.rt`), and `run_from_to` hands each
@@ -139,7 +139,10 @@ A `State` is a value, so a run can stop after any number of moves and go on late
   is its own (`hear_all` of its `hear_one`: Writer's `tell` into any state); the collecting binding,
   `Vec<Event>`, keeps the list, and through it the recursion is today's (`run_from`, `eval_ir_in`). The
   proof rests on the recursion being blind to its trace too (`blind-runner`, `run_from_with-quiet`), and
-  through any binding both roots hear the same events (`s_eval_ir_in-heard`).
+  through any binding both roots hear the same events (`s_eval_ir_in-heard`). Lower carries it up to a
+  program (`advance_to`, whose contract `Taken` says what the binding heard, then what is left, is what was
+  left), and the cli to the host's binding (`step_to`, a `Teller`; the binary's writes each effect as it
+  comes).
 - `whole_of` doesn't say which root runs it: the two agree exactly (`run_code-closed`, from
   `s_eval_ir-flat` and `s_eval_ir_in-agrees`). Fuel is counted the same on both, so nothing here needs
   agreement "up to fuel".
@@ -159,6 +162,7 @@ A `State` is a value, so a run can stop after any number of moves and go on late
   frame, and the globals.
 - **M10, `try` and `catch`:** a handler is one more field of an activation, and a throw pops callers until
   one has a handler.
-- **Output as it happens:** done (above). The cli's `session::step` gives a session's effects a few at a
-  time, and the binary's `perform` writes each as it comes: with `--machine`, each before the program's
-  next move; with the recursion, the default, at each top-level statement's end.
+- **Output as it happens:** done (above). The cli's `session::step_to` tells a session's effects to the
+  host's binding as they happen, and the binary's binding writes each as it comes, before the program's
+  next step, on either evaluator: measured on a loop that prints for ever (`tools/shell/probe.sh --mem
+  1G`, 5 s), the recursion wrote 756,184 lines and the machine 741,039, each at a flat 1.6 MB.

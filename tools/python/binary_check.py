@@ -26,7 +26,7 @@ conformance test expects them to differ.
 Every check runs twice (#1566): as `verne FILE`, by the default evaluator (the recursion), and as
 `verne --machine FILE`, by the machine. `verne --help` must write the usage to stdout and exit 0.
 Programs that never end (`ENDLESS`, #921) must write what they print while they run, and one that prints
-for ever must keep its memory.
+for ever must keep its memory: by both evaluators, as the recursion tells each step's output as it ends.
 """
 import os
 import pathlib
@@ -122,7 +122,7 @@ def starts_like(source, got, want, work):
 # and a loop that prints, by the machine only, which writes inside a statement (the recursion, the
 # default, writes a statement's output when it ends, so it writes none of this one's).
 ENDLESS = [("a loop after a print", "println(1); while true end\n", 1, [[], ["--machine"]]),
-           ("a loop that prints", "i = 0\nwhile true\n  global i = i + 1\n  println(i)\nend\n", 40000, [["--machine"]])]
+           ("a loop that prints", "i = 0\nwhile true\n  global i = i + 1\n  println(i)\nend\n", 40000, [[], ["--machine"]])]
 
 
 def endless(work):
