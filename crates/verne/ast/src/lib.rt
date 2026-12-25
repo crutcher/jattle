@@ -17,14 +17,15 @@ use syntax::parser::same_head;
 use syntax::stream::{is_trivia, same};
 use syntax::tree::{Head, Node};
 use syntax::validate::kind_of;
+use syntax::escapes::{char_value, string_value};
 
 ghost { from std.List use reverse };
 ghost { from std.Option use some, none };
 ghost { from native.List use length, take, drop };
 ghost { from Rattle.syntax.specs.Validate use leaf_span };
 
-/// A literal's value: an integer literal's, a float literal's, or a Bool's (`specs.Lit`). A number's
-/// leaf may start with its sign, which JuliaSyntax glues on (`-1`).
+/// A literal's value: an integer literal's, a float literal's, a Bool's, a string's or a character's
+/// (`specs.Lit`). A number's leaf may start with its sign, which JuliaSyntax glues on (`-1`).
 #[derive(Drop)]
 pub enum Lit {
     /// Whether it is negative, and its magnitude.
@@ -32,6 +33,10 @@ pub enum Lit {
     /// Whether it is a Float32, whether it is negative, and its magnitude.
     Float(bool, bool, Scaled),
     Bool(bool),
+    /// A string's bytes, its chunks joined and their escapes decoded (#70).
+    Str(Vec<u8>),
+    /// A character's 32 bits: Julia's `Char`, its bytes left-aligned, invalid ones too (#70).
+    Char(u32),
 }
 
 impl Model for Lit {
@@ -39,6 +44,8 @@ impl Model for Lit {
     ghost Int = { specs.int };
     ghost Float = { specs.float };
     ghost Bool = { specs.bool };
+    ghost Str = { specs.str };
+    ghost Char = { specs.char };
 }
 
 /// Where a node is in the source (`specs.Span`, #360): its first byte, and the byte after its last.
@@ -88,6 +95,8 @@ pub fn copy_lit(l: &Lit) -> Lit
         Lit::Int(neg, i) => Lit::Int(*neg, IntLiteral { value: i.value.clone(), base: i.base, digits: i.digits }),
         Lit::Float(f32, neg, x) => Lit::Float(*f32, *neg, Scaled { m: x.m.clone(), base: x.base, negative: x.negative, e: x.e.clone(), digits: x.digits }),
         Lit::Bool(b) => Lit::Bool(*b),
+        Lit::Str(s) => Lit::Str(s.clone()),
+        Lit::Char(c) => Lit::Char(*c),
     }
 }
 
@@ -141,10 +150,30 @@ fn spine_go(e: Expr, rev: Vec<Expr>) -> (Expr, Vec<Expr>)
     }
 }
 
-/// A leaf from its text (`specs.leaf_expr`).
-fn leaf_expr(text: &[u8], h: Head, sp: Span) -> Expr
+/// A string chunk's value as a literal, or a bad one's symbol (`specs.str_or`).
+fn str_or(v: Option<Vec<u8>>, text: &[u8], sp: Span) -> Expr
+    ensures { result ≡ specs.str_or v text.now sp }
+{
+    match v {
+        Some(b) => Expr::Lit(Lit::Str(b), sp),
+        None => Expr::Sym(normalize::symbol_of(text), sp),
+    }
+}
+
+/// A character's value as a literal, or a bad one's symbol (`specs.char_or`).
+fn char_or(v: Option<u32>, text: &[u8], sp: Span) -> Expr
+    ensures { result ≡ specs.char_or v text.now sp }
+{
+    match v {
+        Some(c) => Expr::Lit(Lit::Char(c), sp),
+        None => Expr::Sym(normalize::symbol_of(text), sp),
+    }
+}
+
+/// A leaf from its text (`specs.leaf_expr`); `raw` is its raw-string flag.
+fn leaf_expr(text: &[u8], h: Head, raw: bool, sp: Span) -> Expr
     requires { length text.now < 2 ^ 60 }
-    ensures { result ≡ specs.leaf_expr text.now h sp }
+    ensures { result ≡ specs.leaf_expr text.now h raw sp }
 {
     let k = kind_of(h);
     let negative = minus(text);
@@ -160,6 +189,12 @@ fn leaf_expr(text: &[u8], h: Head, sp: Span) -> Expr
     }
     if same(k, Kind::BoolLiteral) {
         return Expr::Lit(Lit::Bool(text.len() == 4), sp);
+    }
+    if same(k, Kind::String) | same(k, Kind::CmdString) {
+        return str_or(string_value(text, same(k, Kind::CmdString), raw), text, sp);
+    }
+    if same(k, Kind::Char) {
+        return char_or(char_value(text), text, sp);
     }
     // Named as Julia names it: NFC, with Julia's fold (#527).
     Expr::Sym(normalize::symbol_of(text), sp)
@@ -212,7 +247,7 @@ fn is_infix(n: &Node) -> bool
 pub enum Rule {
     /// The head over its arguments.
     Plain,
-    /// Parentheses give what they hold.
+    /// Parentheses give what they hold, and so does a character literal's `char` node.
     Parens,
     /// A call, `dotcall`, `macrocall`, `ref`, `curly`, `tuple`, `vect` or `braces`: its arguments fixed
     /// by its row, an infix call's operator first, and its `parameters` placed.
@@ -231,6 +266,8 @@ pub enum Rule {
     Elseif,
     For,
     Let,
+    /// A string: its chunks joined (#70).
+    Str,
 }
 
 impl Model for Rule {
@@ -246,6 +283,7 @@ impl Model for Rule {
     ghost Elseif = { specs.r_elseif };
     ghost For = { specs.r_for };
     ghost Let = { specs.r_let };
+    ghost Str = { specs.r_string };
 }
 
 /// A node's rule: the table (`specs.rule_of`).
@@ -277,8 +315,11 @@ pub fn rule_of(n: &Node) -> Rule
     if same_head(h, Head::Token(Kind::KwLet)) {
         return Rule::Let;
     }
-    if same_head(h, Head::Parens) {
+    if same_head(h, Head::Parens) | same_head(h, Head::CharLit) {
         return Rule::Parens;
+    }
+    if same_head(h, Head::StringLit) {
+        return Rule::Str;
     }
     if same_head(h, Head::Call) | same_head(h, Head::Dotcall) | same_head(h, Head::Macrocall)
         | same_head(h, Head::Ref) | same_head(h, Head::Curly) | same_head(h, Head::Tuple)
@@ -306,7 +347,101 @@ fn inner_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
         Rule::Elseif => first_node(Rule::Elseif, n.head, sp, rev),
         Rule::For => first_node(Rule::For, n.head, sp, rev),
         Rule::Let => first_node(Rule::Let, n.head, sp, rev),
+        Rule::Str => string_node(n.head, sp, rev),
     }
+}
+
+/// Whether an expression is a string literal (`specs.is_str`).
+fn is_str(e: &Expr) -> bool
+    ensures { result ≡ specs.is_str e.now }
+{
+    match e {
+        Expr::Lit(l, _) => match l {
+            Lit::Str(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Two string literals as one, over both their spans (`specs.join2`).
+fn join2(d: Expr, x: Expr) -> Expr
+    ensures { result ≡ specs.join2 d x }
+{
+    match d {
+        Expr::Lit(l, sa) => match l {
+            Lit::Str(a) => match x {
+                Expr::Lit(m, sb) => match m {
+                    Lit::Str(b) => {
+                        let mut joined = a;
+                        joined.extend_from_slice(&b);
+                        Expr::Lit(Lit::Str(joined), Span { start: sa.start, stop: sb.stop })
+                    }
+                    other => Expr::Lit(other, sb),
+                },
+                other => other,
+            },
+            _ => x,
+        },
+        _ => x,
+    }
+}
+
+/// `x` onto a string's parts so far, whose end is the latest (`specs.glue` of them reversed): a string
+/// literal after a string literal joins it.
+fn glue(done: &mut Vec<Expr>, x: Expr)
+    ensures { reverse done.new ≡ specs.glue (reverse done.old) x }
+{
+    let n = done.len();
+    if n > 0 {
+        if is_str(&done[n - 1]) & is_str(&x) {
+            match done.pop() {
+                Some(d) => {
+                    done.push(join2(d, x));
+                    return;
+                }
+                None => {}
+            }
+        }
+    }
+    done.push(x);
+}
+
+/// A string's parts, given the latest first, in source order with adjacent string literals joined
+/// (`specs.join_strs` of them reversed).
+fn join_strs(rev: Vec<Expr>) -> Vec<Expr>
+    ensures { result ≡ specs.join_strs (reverse rev) }
+{
+    let mut rest = rev;
+    let mut done: Vec<Expr> = Vec::new();
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(a) => glue(&mut done, a),
+            None => {}
+        }
+    }
+    done
+}
+
+/// A string node from its parts, given the latest first (`specs.rewrite specs.r_string`): one literal
+/// alone, once the chunks are joined, is the string's value; else `string` over the parts.
+fn string_node(h: Head, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.string_of h sp (specs.join_strs (reverse rev)) }
+{
+    let mut parts = join_strs(rev);
+    if parts.len() == 1 {
+        match parts.pop() {
+            Some(e) => match e {
+                Expr::Lit(l, ls) => match l {
+                    Lit::Str(s) => return Expr::Lit(Lit::Str(s), sp),
+                    other => parts.push(Expr::Lit(other, ls)),
+                },
+                other => parts.push(other),
+            },
+            None => {}
+        }
+    }
+    apply_all(Expr::Head(h, sp), parts)
 }
 
 /// Parentheses, from their arguments given the latest first: what they hold, if one thing
@@ -832,7 +967,7 @@ pub fn to_expr(src: &[u8], nodes: &[Node]) -> Option<Expr>
     let mut at: usize = 0;
     for n in nodes {
         if n.leaf {
-            let expr = if is_trivia(*n) { None } else { Some(leaf_expr(piece(src, at, at + n.span), n.head, Span { start: at, stop: at + n.span })) };
+            let expr = if is_trivia(*n) | same_head(n.head, Head::Tombstone) { None } else { Some(leaf_expr(piece(src, at, at + n.span), n.head, (n.flags / 512) % 2 == 1, Span { start: at, stop: at + n.span })) };
             stack.push(Entry { more: 0, expr });
             at += n.span;
         } else if same_head(n.head, Head::Tombstone) {

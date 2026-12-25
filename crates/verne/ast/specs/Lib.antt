@@ -17,6 +17,9 @@ from Rattle.syntax.types use Error as ErrorHead
 from Rattle.normalize.specs use symbol_of
 from Rattle.lexer.specs.Lex use same as same_text
 from text.TextBytes use bytes
+from Rattle.lexer.types use String as StringKind, CmdString, Char as CharKind
+from Rattle.syntax.types use StringLit, CharLit
+from Rattle.syntax.specs.Validate use string_value, char_value
 from Rattle.lexer.types use Integer, HexInt, OctInt, BinInt, Float, Float32, BoolLiteral, Eq, Question, KwIf, KwElseif, KwFor, KwLet, KwIn, ColonColon, KwFunction, KwStruct
 from Rattle.syntax.specs.Literal use IntLiteral, int_literal
 from Rattle.syntax.specs.Validate use Scaled, scaled, kind_of, sign_width, minus
@@ -24,11 +27,14 @@ from Rattle.syntax.specs.Stream use same, is_trivia
 from Rattle.syntax.specs.Classes use same_head
 
 -- A literal's value: an integer literal's (whether it is negative, and its magnitude), a float
--- literal's (whether it is a Float32, whether it is negative, and its magnitude), or a Bool's.
+-- literal's (whether it is a Float32, whether it is negative, and its magnitude), a Bool's, a
+-- string's bytes, or a character's 32 bits (Julia's `Char`: its bytes left-aligned, #70).
 pub data Lit : Type 0 where
   int : Bool → IntLiteral → Lit
   float : Bool → Bool → Scaled → Lit
   bool : Bool → Lit
+  str : List ℕ → Lit
+  char : ℕ → Lit
 
 -- Where a node is in the source (#360): its first byte, and the byte after its last.
 pub record Span : Type 0 where
@@ -52,7 +58,7 @@ pub data Expr : Type 0 where
 pub data Rule : Type 0 where
   -- The head over its arguments, as Julia keeps most heads.
   r_plain : Rule
-  -- Parentheses give what they hold.
+  -- Parentheses give what they hold, and so does a character literal's `char` node (#70).
   r_parens : Rule
   -- A call, `dotcall`, `macrocall`, `ref`, `curly`, `tuple`, `vect` or `braces`: its arguments fixed
   -- by its row (`row_of`), an infix call's operator first, and its `parameters` placed.
@@ -71,6 +77,8 @@ pub data Rule : Type 0 where
   r_elseif : Rule
   r_for : Rule
   r_let : Rule
+  -- A string: its chunks joined (`_string_to_Expr`, #70).
+  r_string : Rule
 
 -- `f` applied to the arguments, the first first.
 -- How many nodes an expression has: a measure for recursion over it.
@@ -123,18 +131,36 @@ literal_power other = false
 abbrev pub node : Head → Span → List Expr → Expr
 node h sp args = apply (head h sp) args
 
+-- A string chunk's or a character's value as a literal (`parse_julia_literal`, #70), or, for a bad
+-- one, which a validated parse has made an error leaf already, the symbol any other leaf is.
+abbrev pub str_or : Option (List ℕ) → List ℕ → Span → Expr
+str_or (some b) text sp = lit (str b) sp
+str_or none text sp = sym (symbol_of text) sp
+
+abbrev pub char_or : Option ℕ → List ℕ → Span → Expr
+char_or (some c) text sp = lit (char c) sp
+char_or none text sp = sym (symbol_of text) sp
+
 -- A leaf, from its text: a literal, or a symbol (an identifier, or an operator in call position,
 -- which the parser gives the identifier's kind). A number's leaf may start with its sign (`-1`).
--- A symbol is named as Julia names it: its text's NFC, with Julia's fold (`symbol_of`, #527).
-abbrev pub leaf_expr : List ℕ → Head → Span → Expr
-leaf_expr text h sp =
+-- A string chunk is its bytes, decoded as `raw` says (the leaf's raw-string flag), and a character
+-- its `Char` (#70). A symbol is named as Julia names it: its text's NFC, with Julia's fold
+-- (`symbol_of`, #527).
+abbrev pub leaf_expr : List ℕ → Head → Bool → Span → Expr
+leaf_expr text h raw sp =
     let k = kind_of h in
     let body = drop (sign_width text) text in
     cond (same k Integer || same k HexInt || same k OctInt || same k BinInt) (lit (int (minus text) (int_literal body)) sp)
       (cond (same k Float) (lit (float false (minus text) (scaled body)) sp)
          (cond (same k Float32) (lit (float true (minus text) (scaled body)) sp)
             (cond (same k BoolLiteral) (lit (bool (eqb (length text) 4)) sp)
-              (sym (symbol_of text) sp))))
+              (cond (same k StringKind || same k CmdString) (str_or (string_value text (same k CmdString) raw) text sp)
+                (cond (same k CharKind) (char_or (char_value text) text sp)
+                  (sym (symbol_of text) sp))))))
+
+-- Whether a leaf is a raw string's or command's chunk: its RAW_STRING flag (bit 9).
+abbrev pub is_raw : Node → Bool
+is_raw n = eqb (n.flags / 512 % 2) 1
 
 -- The first two arguments swapped: an infix call's operator goes first.
 abbrev pub swap : List Expr → List Expr
@@ -316,6 +342,39 @@ short_fn sp other = node (HeadToken KwFunction) sp other
 abbrev pub struct_expr : Node → Span → List Expr → Expr
 struct_expr n sp args = node n.head sp (lit (bool (eqb (n.flags / 256 % 2) 1)) sp ∷ args)
 
+-- ---- Strings (#70): JuliaSyntax's `_string_to_Expr`
+
+-- Whether an expression is a string literal.
+abbrev pub is_str : Expr → Bool
+is_str (lit (str s) sp) = true
+is_str other = false
+
+-- Two string literals as one, over both their spans.
+abbrev pub join2 : Expr → Expr → Expr
+join2 (lit (str a) sa) (lit (str b) sb) = lit (str (a ++ b)) (record { start = sa.start; stop = sb.stop })
+join2 d x = x
+
+-- `x` onto a string's parts so far, the latest first: a string literal after a string literal joins
+-- it, over both their spans. A string's chunks are split where a triple-quoted string's indentation or
+-- a backslash before a newline is trivia.
+abbrev pub glue : List Expr → Expr → List Expr
+glue [] x = x ∷ []
+glue (d ∷ done) x = cond (is_str d && is_str x) (join2 d x ∷ done) (x ∷ d ∷ done)
+
+abbrev pub join_go : List Expr → List Expr → List Expr
+join_go [] done = done
+join_go (x ∷ rest) done = join_go rest (glue done x)
+
+-- A string's parts in source order, adjacent string literals joined.
+abbrev pub join_strs : List Expr → List Expr
+join_strs args = reverse (join_go args [])
+
+-- A string node from its parts: one literal alone is the string's value, over the node's span (Julia's
+-- `"a"` is the `String` itself); anything else is `string` over the parts, as an interpolation is.
+abbrev pub string_of : Head → Span → List Expr → Expr
+string_of h sp (lit (str s) ls ∷ []) = lit (str s) sp
+string_of h sp parts = node h sp parts
+
 -- ---- The table (#296): every head's rule, in one place
 
 -- Which head is which rule: JuliaSyntax's `_node_to_expr`, a branch each, and `r_plain` for a head
@@ -330,10 +389,11 @@ rule_of n =
               (cond (same_head n.head (HeadToken KwElseif)) r_elseif
                 (cond (same_head n.head (HeadToken KwFor)) r_for
                   (cond (same_head n.head (HeadToken KwLet)) r_let
-                    (cond (same_head n.head Parens) r_parens
+                    (cond (same_head n.head Parens || same_head n.head CharLit) r_parens
+                    (cond (same_head n.head StringLit) r_string
                       (cond (same_head n.head Call || same_head n.head Dotcall || same_head n.head Macrocall
                           || same_head n.head Ref || same_head n.head Curly || same_head n.head Tuple
-                          || same_head n.head Vect || same_head n.head Braces) r_args r_plain)))))))))
+                          || same_head n.head Vect || same_head n.head Braces) r_args r_plain))))))))))
 
 -- A node by its rule, from its arguments in source order.
 abbrev pub rewrite : Rule → Node → Span → List Expr → Expr
@@ -349,6 +409,7 @@ rewrite r_op_eq n sp args = op_eq sp args
 rewrite r_elseif n sp args = node n.head sp (first_arg (first_rule r_elseif sp) args)
 rewrite r_for n sp args = node n.head sp (first_arg (first_rule r_for sp) args)
 rewrite r_let n sp args = node n.head sp (first_arg (first_rule r_let sp) args)
+rewrite r_string n sp args = string_of n.head sp (join_strs args)
 
 -- An inner node, from its arguments in source order.
 abbrev pub inner_expr : Node → Span → List Expr → Expr
@@ -381,11 +442,12 @@ abbrev pub inner_span : Node → ℕ → Span
 inner_span n at = record { start = at - n.span; stop = at }
 
 -- One green node, read with the entries before it; `at` is where its bytes start, if a leaf, and where
--- the bytes after its subtree start, if not.
+-- the bytes after its subtree start, if not. A tombstone leaf (the parser leaves one in a triple-quoted
+-- string) has no `Expr`: JuliaSyntax's tree drops it.
 abbrev pub step : List ℕ → Node → ℕ → List Entry → Option (List Entry)
 step src n at stack =
     cond n.leaf
-      (some (record { size = 1; expr = cond (is_trivia n) none (some (leaf_expr (take n.span (drop at src)) n.head (leaf_span_of n at))) } ∷ stack))
+      (some (record { size = 1; expr = cond (is_trivia n || same_head n.head Tombstone) none (some (leaf_expr (take n.span (drop at src)) n.head (is_raw n) (leaf_span_of n at))) } ∷ stack))
       (cond (same_head n.head Tombstone) (some (record { size = 1; expr = none } ∷ stack)) (elim (take_args n.descendants n.descendants stack []) [
         | none ↦ none
         | some r ↦ some (record { size = suc n.descendants; expr = cond (is_trivia n) none (some (inner_expr n (inner_span n at) r.0)) } ∷ r.1)

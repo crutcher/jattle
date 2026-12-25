@@ -777,14 +777,56 @@ def gen_args_program(c):
 
 
 def gen_ast_program(c):
-    """For ast's conversion: a quarter function definitions (`gen_def_program`), a quarter heads with
-    rows (`gen_args_program`), the rest M5's programs."""
-    k = c.draw(3)
+    """For ast's conversion: a fifth each function definitions (`gen_def_program`), heads with rows
+    (`gen_args_program`) and string and character literals (`gen_string_program`), the rest M5's
+    programs."""
+    k = c.draw(4)
     if k == 0:
         return gen_def_program(c)
     if k == 1:
         return gen_args_program(c)
+    if k == 2:
+        return gen_string_program(c)
     return gen_m5_program(c)
+
+
+def _bytes_of(n):
+    return n.to_bytes((n.bit_length() + 7) // 8, "big")
+
+
+def gen_string_program(c):
+    """String and character literals for ast's conversion (#70), a statement or two of `x = ` one: a
+    string dense with escapes (`gen_escape_text`); a triple-quoted one whose lines are indented, its
+    indentation trivia; a backslash before a newline, which splits a string into chunks; interpolations
+    of names and numbers; and characters (`gen_char_literal`). Not an interpolated string literal,
+    `"a$("b")"`: ast joins it into the text around it (a known difference, in ast's README)."""
+
+    good = [b"a", b"Z", b" ", "\u00e9".encode(), b"\\n", b"\\t", b"\\\\", b'\\"', b"\\$", b"\\x41", b"\\xe2\\x88\\x80",
+            b"\\xff", b"\\u00e9", b"\\U1f600", b"\\ud800", b"\\101", b"\\0", b"\\e"]
+
+    def plain():
+        # A quarter texts dense with escapes, good and bad (most bad ones make a parse error); the rest good.
+        if c.draw(3) == 0:
+            return _bytes_of(gen_escape_text(c)).replace(b'"', b"").replace(b"$", b"")
+        return b"".join(good[c.draw(len(good) - 1)] for _ in range(c.draw(6)))
+
+    def literal():
+        k = c.draw(5)
+        if k == 0:
+            return b'"' + plain() + b'"'
+        if k == 1:
+            indent = [b"", b"  ", b"    ", b"\t", b" \t"][c.draw(4)]
+            lines = [plain().replace(b"\n", b"").replace(b"\r", b"") for _ in range(1 + c.draw(3))]
+            body = b"".join(indent + line + b"\n" for line in lines)
+            return b'"""\n' + body + (indent if c.draw(1) else b"") + b'"""'
+        if k == 2:
+            return b'"' + plain() + b"\\\n" + [b"", b"  ", b"\t"][c.draw(2)] + plain() + b'"'
+        if k == 3:
+            parts = [plain(), b"$x", b"$(y)", b"$(1)", b"$(x + 1)", plain()]
+            return b'"' + b"".join(parts[c.draw(5)] for _ in range(1 + c.draw(3))) + b'"'
+        return b"'" + _bytes_of(gen_char_literal(c)).replace(b"'", b"") + b"'"
+
+    return int.from_bytes(b"\n".join(b"x = " + literal() for _ in range(1 + c.draw(1))), "big")
 
 
 # The sorts of `gen_def_run_program`'s expressions, each with its simplest values: `Type` is a type as

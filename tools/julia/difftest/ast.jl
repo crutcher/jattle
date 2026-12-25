@@ -7,6 +7,9 @@ sx(x::Symbol) = ":" * string(x)
 sx(x::Bool) = string(x)
 sx(x::Integer) = string(x)
 sx(x::AbstractFloat) = "float"
+# A string as `s` and its bytes in hex; a character as `c` and its 32 bits in eight hex digits (#70).
+sx(x::String) = "s" * bytes2hex(codeunits(x))
+sx(x::Char) = "c" * string(reinterpret(UInt32, x), base = 16, pad = 8)
 sx(e::Expr) = "(" * join([string(e.head); [sx(a) for a in e.args if !(a isa LineNumberNode)]], " ") * ")"
 sx(x) = "?" * string(typeof(x))
 
