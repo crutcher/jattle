@@ -8,6 +8,13 @@
 # a PR handed off in conflict waits in Handoff until someone notices (#1845 did, on two table rows).
 # The hand-off goes ahead all the same, and the exit status is unchanged.
 #
+# A rate limit is not a refusal of this account (the agents share one account's limits; a burst of
+# writes gets "API rate limit already exceeded" from the GraphQL API while the quota is far from spent).
+# When GitHub answers with one, the script does what the REST API still allows (the label; a PR's
+# title, state and base, so the comments on the issues its title names), says what it left undone and
+# to retry later, and exits 75. A second run repeats nothing and does the rest. What REST can't do: set
+# the project's Status, and say which issues a PR closes.
+#
 #   tools/shell/handoff.sh [--agent REF] PR [PR...]
 #
 # REF is the agent, `<login>/<ref>` or a ref alone (the account's), as for `schedule.py claim`; default
@@ -22,7 +29,7 @@
 # Test seams (tools/shell/handoff_test.sh): HANDOFF_FAKE_NO_PROJECT=1 makes every `gh project` call fail
 # as it does for an account without project access; HANDOFF_PAUSE is the seconds after each write (1).
 set -euo pipefail
-usage() { sed -n '11,11p' "$0" | sed 's/^#   //' >&2; exit 2; }
+usage() { sed -n '18,18p' "$0" | sed 's/^#   //' >&2; exit 2; }
 REPO=crutcher/verne OWNER=crutcher NUMBER=4
 SCHEDULE_DIR="$(cd "$(dirname "$0")/../python" && pwd)"
 PAUSE=${HANDOFF_PAUSE:-1}
@@ -50,10 +57,41 @@ project_gh() {
 ERR=$(mktemp)
 trap 'rm -f "$ERR"' EXIT
 PROJECT_OK=yes
+# Whether GitHub's error in file $1 is a rate limit, primary or secondary (burst), and not a refusal.
+rate_limited() { grep -qiE 'rate limit.*exceeded|secondary rate limit|submitted too quickly' "$1"; }
+# What a rate limit left undone, a line each; any makes the exit status 75.
+UNDONE=""
+# A REST call that must work: on a rate limit, says to retry and exits 75; on another failure, exits 1.
+rest() {
+  gh api "$@" 2> "$ERR" && return 0
+  if rate_limited "$ERR"; then
+    echo "handoff.sh: GitHub answered with a rate limit, not a refusal: $(tr '\n' ' ' < "$ERR")" >&2
+    echo "handoff.sh: nothing is wrong with the PR or this account. Retry in a few minutes: a second run" \
+         "repeats nothing." >&2
+    exit 75
+  fi
+  cat "$ERR" >&2
+  exit 1
+}
 # Switches to the label alone, once, saying why: `gh project`'s error is in $ERR.
 label_only() {
   [ $PROJECT_OK = yes ] || return 0
   PROJECT_OK=no
+  # `gh project` can hide a rate limit behind "unknown owner type" (its lookup of the owner is what
+  # was refused), so a failure that doesn't name one is checked with the smallest GraphQL query.
+  local probe
+  probe=$(mktemp)
+  if ! rate_limited "$ERR" && ! gh api graphql -f query='{ viewer { login } }' > /dev/null 2> "$probe" \
+     && rate_limited "$probe"; then
+    cat "$probe" >> "$ERR"
+  fi
+  rm -f "$probe"
+  if rate_limited "$ERR"; then
+    echo "handoff.sh: GitHub answered the project call with a rate limit, not a refusal:" \
+         "$(tr '\n' ' ' < "$ERR")" >&2
+    UNDONE+="Status Handoff in the schedule project (the REST API can't set it)"$'\n'
+    return 0
+  fi
   echo "handoff.sh: this account can't write the schedule project (#$NUMBER of $OWNER): $(tr '\n' ' ' < "$ERR")" >&2
   echo "handoff.sh: falling back to the \`handoff\` label alone. The coordinator's \`schedule.py sync\` sets" \
        "Status Handoff from the label at the next plan step (RFC #1459)." >&2
@@ -73,9 +111,25 @@ fi
 # "N URL STATE BASE" (STATE is GitHub's MERGEABLE, CONFLICTING or UNKNOWN), the issues, the title. A PR is
 # given as gh takes it (a number, a URL or a branch); its closing issues come from the GraphQL API, which
 # every gh can ask (`gh pr view --json closingIssuesReferences` fails before gh 2.47 or so, #1526).
+#
+# Under a rate limit on GraphQL it answers from the REST API, with no closing issues (REST doesn't give
+# them), and returns 75; with REST limited too it writes nothing, and `rest` has said to retry.
 pr_info() {
-  local n
-  n=$(gh pr view "$1" -R $REPO --json number --jq .number)
+  local n=${1##*/}  # a number, or a URL's last part, needs no call
+  [[ "$n" =~ ^[0-9]+$ ]] || n=$(gh pr view "$1" -R $REPO --json number --jq .number)
+  # A refused query writes its error as JSON on stdout too: nothing of it is passed on.
+  local got
+  if got=$(pr_graphql "$n" 2> "$ERR"); then
+    printf '%s\n' "$got"
+    return 0
+  fi
+  rate_limited "$ERR" || { cat "$ERR" >&2; return 1; }
+  rest "repos/$REPO/pulls/$n" --jq '"\(.number) \(.html_url) \(if .mergeable == true then "MERGEABLE"
+    elif .mergeable == false then "CONFLICTING" else "UNKNOWN" end) \(.base.ref)\n\n\(.title)"'
+  return 75
+}
+pr_graphql() {
+  local n=$1
   gh api graphql -F n="$n" -f owner="${REPO%/*}" -f name="${REPO#*/}" \
     -f query='query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) {
       pullRequest(number: $n) { number url title mergeable baseRefName closingIssuesReferences(first: 50) { nodes { number } } } } }' \
@@ -86,7 +140,16 @@ pr_info() {
 # "issue pr" lines: each open issue a PR closes or names in its title, for the comments.
 TARGETS=""
 for PR in "$@"; do
-  INFO=$(pr_info "$PR")
+  INFO=$(pr_info "$PR") && CODE=0 || CODE=$?
+  if [ $CODE = 75 ] && [ -z "$INFO" ]; then
+    exit 75
+  elif [ $CODE = 75 ]; then
+    echo "handoff.sh: GitHub answered the query for $PR with a rate limit; read it through the REST API," \
+         "which doesn't say which issues it closes." >&2
+    UNDONE+="the **Handed off** comment on the issues $PR closes (its title's issues have theirs)"$'\n'
+  elif [ $CODE != 0 ]; then
+    exit $CODE
+  fi
   N=$(sed -n 1p <<< "$INFO" | cut -d' ' -f1)
   URL=$(sed -n 1p <<< "$INFO" | cut -d' ' -f2)
   STATE=$(sed -n 1p <<< "$INFO" | cut -d' ' -f3)
@@ -101,7 +164,7 @@ for PR in "$@"; do
   esac
   CLOSES=$(sed -n 2p <<< "$INFO")
   NAMED=$(sed -n '3,$p' <<< "$INFO" | grep -oE '#[0-9]+' | tr -d '#' || true)
-  gh api -X POST "repos/$REPO/issues/$N/labels" -f 'labels[]=handoff' > /dev/null
+  rest -X POST "repos/$REPO/issues/$N/labels" -f 'labels[]=handoff' > /dev/null
   sleep "$PAUSE"
   if [ $PROJECT_OK = yes ]; then
     if ITEM=$(project_gh item-add $NUMBER --owner $OWNER --url "$URL" --format json --jq .id 2> "$ERR") \
@@ -124,7 +187,7 @@ done
 
 # One `**Handed off**` comment per issue, naming its PRs, in layer 1's form (schedule.py's claim_line).
 if [ -n "$AGENT" ] && [[ "$AGENT" != */* ]]; then
-  AGENT="$(gh api user --jq .login)/$AGENT"
+  AGENT="$(rest user --jq .login)/$AGENT"
 fi
 for I in $(cut -d' ' -f1 <<< "$TARGETS" | sort -un); do
   PRS=$(awk -v i="$I" '$1 == i { print $2 }' <<< "$TARGETS" | sort -un | tr '\n' ' ')
@@ -138,12 +201,20 @@ print(schedule.claim_line("handed off", agent, prs=[int(n) for n in sys.argv[3:]
 EOF
 )
   # Run again, it posts nothing new (a pipe into `grep -q` could fail by SIGPIPE under pipefail).
-  SAID=$(gh api --paginate "repos/$REPO/issues/$I/comments" --jq '.[].body')
+  SAID=$(rest --paginate "repos/$REPO/issues/$I/comments" --jq '.[].body')
   if grep -qxF -- "$BODY" <<< "$SAID"; then
     echo "handoff: #$I already says $BODY"
     continue
   fi
-  gh api -X POST "repos/$REPO/issues/$I/comments" -f body="$BODY" > /dev/null
+  rest -X POST "repos/$REPO/issues/$I/comments" -f body="$BODY" > /dev/null
   sleep "$PAUSE"
   echo "handoff: #$I: $BODY"
 done
+
+if [ -n "$UNDONE" ]; then
+  echo "handoff.sh: a rate limit left this undone:" >&2
+  sed 's/^/  - /' <<< "${UNDONE%$'\n'}" >&2
+  echo "handoff.sh: nothing is wrong with the PRs or this account. Retry in a few minutes: a second run" \
+       "repeats nothing and does the rest." >&2
+  exit 75
+fi
