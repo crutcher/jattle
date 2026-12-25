@@ -296,7 +296,9 @@ export function theoremExists(repo: Repo, crate: string, name: string): boolean 
     }
   }
   const thm = new RegExp(`${BOL}${SPACE}*(abbrev |unfoldable )?pub ${esc(name)}(${SPACE}|${EOL}|\\{)`, "u");
-  return repo.crateFiles(crate, [".antt"]).some((p) => thm.test(repo.text(p)));
+  // What a reject law fixture states is refused, so it proves nothing (law_fixtures.ts, #843).
+  const refused = (p: string) => /(^|\/)fixtures\/reject\/[^/]*$/u.test(p);
+  return repo.crateFiles(crate, [".antt"]).some((p) => !refused(p) && thm.test(repo.text(p)));
 }
 
 /** The first `n` lines of `text` from `start`, as Python's `text[start:].split("\n")[:n]`. */
