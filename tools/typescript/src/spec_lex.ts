@@ -172,7 +172,7 @@ export function primeAfterCloser(tokens: Named[], text: number[] = []): number |
 
 const same = (a: Named[], b: Named[]) => a.length === b.length && a.every((x, i) => x[0] === b[i]?.[0] && x[1] === b[i]?.[1]);
 
-/** Where two token lists first differ (`toolkit.first_difference`'s index). */
+/** Where two token lists first differ: the first index at which they differ, or the shorter one's length. */
 function firstDifference(a: Named[], b: Named[]): number {
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) if (a[i]?.[0] !== b[i]?.[0] || a[i]?.[1] !== b[i]?.[1]) return i;

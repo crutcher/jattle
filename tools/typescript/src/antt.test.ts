@@ -60,7 +60,7 @@ test("a run that fails is an AnttError with its stdout and stderr, and the names
 
 test("it waits for a lock that Python's fcntl.flock holds on Try.lock, and doesn't touch Try.antt meanwhile", () => {
   const ready = join(dir, "locked");
-  // As toolkit.py's antt_nf does: lock Try.lock, write Try.antt, and hold the lock a while.
+  // As the Python tools' antt_nf did: lock Try.lock, write Try.antt, and hold the lock a while.
   const holder = spawn("python3", [
     "-c",
     [

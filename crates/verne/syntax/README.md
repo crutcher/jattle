@@ -83,7 +83,7 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   with AnTT (after [`tools/shell/spec_check.sh`](../../../tools/shell/spec_check.sh)), on tokens from the proved
   lexer, and compares trees and diagnostics (through `validate`) with Julia: on the parse corpus
   (`--corpus`), on texts, and on random texts (`--fuzz`).
-  [`tools/python/spec_tree.py`](../../../tools/python/spec_tree.py) checks that Julia's own trees in the corpus are
+  [`tools/typescript/src/spec_tree.ts`](../../../tools/typescript/src/spec_tree.ts) checks that Julia's own trees in the corpus are
   `well_formed` (312 of 312 at the split, #143). Both are run by hand, not by presubmit.
 - **Float literals and escapes against Julia:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `syntax`
   runs `validate::float_check` through [`driver`](driver) on literals biased to the edges of
@@ -109,7 +109,7 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   `rattle_test` of its own.
 - **Not proved:** that `parse_all`'s tree is `well_formed`. [docs/SPEC.md](../../../docs/SPEC.md)
   states it as the goal, and #21 tracks the proof (#108: deep nesting breaks it as stated); no
-  theorem uses `Tree.antt` yet, and only the conformance test and `spec_tree.py` bear on it. Of
+  theorem uses `Tree.antt` yet, and only the conformance test and `spec_tree.ts` bear on it. Of
   `parse_validated` (lex, parse, validate) is proved equal to the spec's whole pipeline: `fits`
   carries `leaf_span s.out ≤ s.byte` through every stream function, so a parse's leaves fit in its
   source (#277). Nor that the leaves follow the tokens (#634): the difftest's `aligned` checks it on
