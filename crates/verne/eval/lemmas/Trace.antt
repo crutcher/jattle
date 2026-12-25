@@ -20,7 +20,7 @@ from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
 from std.Option use Option, some, none
 from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
-from Rattle.base.specs use Value, function, thrown, unsupported, Exception
+from Rattle.base.specs use Value, function, thrown, unsupported, Exception, not_callable
 from Rattle.facts.specs.Lemmas.State use Step as SStep, St, done, stop, bind as sbind, bind_step, each, ret, map_step, bind_split
 from Rattle.eval.specs.Lemmas.Machine use step-factor
 from Rattle.base.specs use stack_overflow, ok
@@ -29,7 +29,7 @@ from Rattle.ir.specs use CodeInfo, Operand, Stmt, Target, Rhs
 use Rattle.ir.specs as i
 from Rattle.eval.specs.EvalIr use
     Machine, Frame, Result, finished, out_of_fuel, Control, next, jump, returned, read_m, with_process, machine_process, callee_m, invoke,
-    kwcall_m, is_kwcall, by_name, is_apply_type, apply_type_m, is_type_var, type_var_m, builtin_call, fn_of, has_bodies, prog_bodies, isva_at, stored, store,
+    kwcall_m, is_kwcall, by_name, is_apply_type, apply_type_m, is_type_var, type_var_m, builtin_call, decl_of, has_bodies, prog_bodies, isva_at, stored, store,
     declare_m, define_vals, define_typed, define_m, new_type, declared_type, declare_type_v, declare_struct_v, declare_param_v, new_m, step_with, runner, depth, code_at, stmt_at,
     Called, ready, enter, ready_m, s_apply, s_user_call, s_call_with, s_rhs_with, Dest, to_ssa, to_place, SControl, plain, s_call, plain_m,
     deliver, on_called, s_step, Suspended, State, Moved, going, stopped, returned_to, resumed, moved, move, s_go, s_run, weight, quiet,
@@ -152,21 +152,23 @@ blind-plain t k h m = ap (λ r. (map_step plain r.0, r.1)) (h m)
 pub blind-s_apply : (t : List Event) (bs : Option (List CodeInfo)) (dl : ℕ) (fv : Value) (vs : List Value) → Blind (after_m t) (s_apply bs dl fv vs)
 blind-s_apply t bs dl fv vs m = grind
 
--- The arguments read, then a builtin or a method called.
+-- The arguments read, then a builtin or a method called; with no method bodies, `not_callable` (#1801).
 pub blind-builtin : (t : List Event) (ci : CodeInfo) (n : List ℕ) (args : List Operand)
     → Blind (after_m t) (ready_m (bind (traverse (read_m ci) args) (λ vs. invoke n vs)))
 blind-builtin t ci n args =
   blind-ready t _ (blind-bind (after_m t) (traverse (read_m ci) args) (λ vs. invoke n vs) (blind-reads t ci args) (λ vs. blind-invoke t n vs))
 
-pub blind-method : (t : List Event) (bs : Option (List CodeInfo)) (ci : CodeInfo) (dl : ℕ) (fv : Value) (args : List Operand)
-    → Blind (after_m t) (bind (traverse (read_m ci) args) (λ vs. s_apply bs dl fv vs))
-blind-method t bs ci dl fv args =
-  blind-bind (after_m t) (traverse (read_m ci) args) (λ vs. s_apply bs dl fv vs) (blind-reads t ci args) (λ vs. blind-s_apply t bs dl fv vs)
+pub blind-method : (t : List Event) (bs : Option (List CodeInfo)) (ci : CodeInfo) (fv : Value) (args : List Operand)
+    → Blind (after_m t) (bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_apply bs (decl_of fv) fv vs) (throw (not_callable fv vs))))
+blind-method t bs ci fv args =
+  blind-bind (after_m t) (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_apply bs (decl_of fv) fv vs) (throw (not_callable fv vs)))
+    (blind-reads t ci args)
+    (λ vs. blind-cond (after_m t) (has_bodies bs) (s_apply bs (decl_of fv) fv vs) (throw (not_callable fv vs)) (blind-s_apply t bs (decl_of fv) fv vs) (λ m. refl))
 
 pub blind-s_user_call : (t : List Event) (bs : Option (List CodeInfo)) (ci : CodeInfo) (f : Operand) (args : List Operand)
     → Blind (after_m t) (s_user_call bs ci f args)
 blind-s_user_call t bs ci f args = blind-bind (after_m t) (read_m ci f) _ (blind-read t ci f) (λ fv m.
-  grind (λ (n : List ℕ). blind-builtin t ci n args m, λ (dl : ℕ). blind-method t bs ci dl fv args m))
+  grind (λ (n : List ℕ). blind-builtin t ci n args m, blind-method t bs ci fv args m))
 
 pub blind-s_call : (t : List Event) (bs : Option (List CodeInfo)) (ci : CodeInfo) (xs : List Operand) → Blind (after_m t) (s_call_with bs ci xs)
 blind-s_call t bs ci [] m = refl

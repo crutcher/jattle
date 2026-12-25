@@ -10,9 +10,9 @@ from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
 from std.List use append_assoc, append-nil
 from Rattle.ir.specs.Linear use LOperand, LStmt
-from Rattle.base.specs use Value, Outcome, ok, thrown, nothing, Exception, unsupported
+from Rattle.base.specs use Value, Outcome, ok, thrown, nothing, Exception, unsupported, not_callable
 from Rattle.ir.specs use CodeInfo, atom, global, main, ssa, unreachable, call, base, slot, core, Module
-from Rattle.eval.specs.EvalIr use callee_m, is_kwcall, is_apply_type, is_type_var, read_global, fn_of
+from Rattle.eval.specs.EvalIr use callee_m, is_kwcall, is_apply_type, is_type_var, read_global
 from Rattle.eval.specs.Monad use pure
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
@@ -960,18 +960,16 @@ call-walks-value lin xs ys t op0 j0 ops vs i m v oj rv0 z is st =
     | thrown y ↦ λ e. grind (found, args, e, rv0, z)
   ] refl
 
--- Else, with no method bodies, the value isn't called: `unsupported`.
-pub call-walks-other : (lin : Linear) (xs ys : List Item) (t : ℕ) (op0 : LOperand) (j0 : ℕ) (ops : List LOperand) (m : Machine) (v : Value)
+-- Else, with no method bodies, the value isn't called: the arguments read, `not_callable` (#1801).
+pub call-walks-other : (lin : Linear) (xs ys : List Item) (t : ℕ) (op0 : LOperand) (j0 : ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine) (v : Value)
     → operand (tables lin).0 op0 ≡ ssa j0 → read (renumber lin) (ssa j0) m ≡ ok v → eqb (bt.value_op v) 0 ≡ true
-    → Linear.items lin ≡ xs ++ (item t (l_call (op0 ∷ ops)) ∷ ys)
-    → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown unsupported)) m
-call-walks-other lin xs ys t op0 j0 ops m v oj rv0 z is =
+    → Linear.items lin ≡ xs ++ (item t (l_call (op0 ∷ ops)) ∷ ys) → AllStable lin ops vs i m
+    → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown (not_callable v vs))) m
+call-walks-other lin xs ys t op0 j0 ops vs i m v oj rv0 z is st =
   let found : stmt_at (renumber lin) (count xs + 1) ≡ some (call (ssa j0 ∷ operands (tables lin).0 ops)) =
     grind (oj, is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (op0 ∷ ops))) in
-  elim (fn_of v) as (λ q. fn_of v ≡ q → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown unsupported)) m) [
-    | some d ↦ λ fv. grind (found, rv0, fv, z)
-    | none ↦ λ fv. grind (found, rv0, fv, z)
-  ] refl
+  let args = reads-all lin ops vs i m st in
+  grind (found, args, rv0, z)
 
 -- The call statement of a value the callee's statement read, on operands that read their values:
 -- `value_call_r`'s flow and state.
@@ -986,9 +984,9 @@ main-step lin lp xs ys t op0 ops v vs m s j0 is h oj st agree room =
   elim (eqb (bt.value_op v) 0) as (λ q. eqb (bt.value_op v) 0 ≡ q
       → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.value_call_r v vs s).0 (rv.value_call_r v vs s).1) [
     | true ↦ λ z.
-        let cw = call-walks-other lin xs ys t op0 j0 ops m v oj rv0 z is in
-        let same-u : rv.value_call_r v vs s ≡ (rv.threw unsupported, s) = grind (z) in
-        let out : Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.threw unsupported) s = (1, m, cw, agree.0) in
+        let cw = call-walks-other lin xs ys t op0 j0 ops vs (count xs + 1 - 1) m v oj rv0 z is st.1 in
+        let same-u : rv.value_call_r v vs s ≡ (rv.threw (not_callable v vs), s) = grind (z) in
+        let out : Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.threw (not_callable v vs)) s = (1, m, cw, agree.0) in
         subst goal (sym same-u) out
     | false ↦ λ z.
         let cw = call-walks-value lin xs ys t op0 j0 ops vs (count xs + 1 - 1) m v oj rv0 z is st.1 in
