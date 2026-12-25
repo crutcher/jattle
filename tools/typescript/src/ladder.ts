@@ -25,14 +25,17 @@
  *
  * **prove-up** tries each runner check on a line of its own (`expect_that_pure!(log, x, m);`,
  * `expect_true_pure!(log, c);`, `verify_that_pure!(x, m)?;`, `verify_true_pure!(c)?;`) as `prove_that!(x, m);`
- * or `prove_true!(c);`. It builds each file's crate, sends back each claim whose goal the build names (by
- * the file and line of its goal), and repeats until the build passes. Every other failure restores the
- * files. The files' crates are taken in `order`'s order.
+ * or `prove_true!(c);`, and names what each file then uses in its `use expect::{…}` (`fixImports`; #1879). It
+ * builds each file's crate, sends back each claim whose goal the build names (by the file and line of its
+ * goal), and repeats until the build passes. Every other failure restores the files and prints the build's
+ * first error. The files' crates are taken in `order`'s order.
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { crates, read, tracked, type Crate } from "../lib/repo.ts";
 import { CHECK_NAMES, CHECK_RUNGS, rungCalls } from "./checks.ts";
 import { build, drive, dropPanicMarks, dropPartialMarks, goalLines, markPartial, restoreFn, splitPass, toStrict } from "./ladder_passes.ts";
+
+const ANSI = /\x1b\[[0-9;]*m/g;
 
 // ---- Crates and their dependencies (lib/repo.ts finds them: tracked files only)
 
@@ -169,6 +172,64 @@ export function unproved(output: string): Map<string, Set<number>> {
   return goalLines(output, /goal prove_(?:that|true|fails)!prove_that[-\d]*-requires, line (\d+)/);
 }
 
+/**
+ * `text` with each runner check on a line of its own rewritten as a proof, and its `use expect::{…}` naming
+ * what it then uses (`fixImports`), with the lines it rewrote, each mapped to its runner form. The import
+ * is fixed only when it is on one line, so that every line keeps its number.
+ */
+export function rewrite(text: string): { text: string; changed: Map<number, string> } {
+  const lines = text.split("\n");
+  const changed = new Map<number, string>();
+  lines.forEach((l, i) => {
+    const p = proved(l);
+    if (p !== null) { changed.set(i + 1, l); lines[i] = p; }
+  });
+  return { text: importsInPlace(lines.join("\n")), changed };
+}
+
+/** `text` with the claims at `back`'s lines given back their runner forms, and its imports fixed again. */
+export function giveBack(text: string, changed: Map<number, string>, back: Iterable<number>): { text: string; sent: number } {
+  const lines = text.split("\n");
+  let sent = 0;
+  for (const n of back) {
+    const was = changed.get(n);
+    if (was !== undefined) { lines[n - 1] = was; changed.delete(n); sent++; }
+  }
+  return { text: importsInPlace(lines.join("\n")), sent };
+}
+
+/** `fixImports`, when the file's `use expect::{…}` is on one line; otherwise `text` as it is. */
+export function importsInPlace(text: string): string {
+  const m = /^\s*use expect::\{([^}]*)\};/m.exec(text);
+  if (!m || m[0].trimStart().includes("\n")) return text;
+  return fixImports(text);
+}
+
+/**
+ * What a failing build says first, beside unproved claims: its first error that isn't about goals, or
+ * else the first goal it names, with the place the error points to.
+ */
+export function firstError(output: string): string {
+  const lines = output.replace(ANSI, "").split("\n");
+  const at = (i: number): string => {
+    for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+      const m = /^\s*-->\s+(\S+)/.exec(lines[j] ?? "");
+      if (m) return ` (${m[1]})`;
+    }
+    return "";
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i] ?? "";
+    if (/^error/.test(l) && !/has goals that its tactic doesn't prove/.test(l)) return l.trim() + at(i);
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const g = /^\s+(goal .*)$/.exec(lines[i] ?? "");
+    if (g) return (g[1] ?? "").slice(0, 200);
+  }
+  const bazel = lines.find((l) => /ERROR:/.test(l));
+  return bazel ? bazel.trim().slice(0, 200) : "no error in the build's output";
+}
+
 export function proveUp(files: string[], rounds = 30): number {
   const all = crates();
   const rank = new Map(order(all).map((o, i) => [o.crate.pkg, i]));
@@ -185,14 +246,9 @@ export function proveUp(files: string[], rounds = 30): number {
     const original = new Map<string, string>(g.files.map((f) => [f, readFileSync(f, "utf8")]));
     const tried = new Map<string, Map<number, string>>(); // file → line → its runner form
     for (const f of g.files) {
-      const lines = (original.get(f) as string).split("\n");
-      const changed = new Map<number, string>();
-      lines.forEach((l, i) => {
-        const p = proved(l);
-        if (p !== null) { changed.set(i + 1, l); lines[i] = p; }
-      });
-      tried.set(f, changed);
-      writeFileSync(f, lines.join("\n"));
+      const r = rewrite(original.get(f) as string);
+      tried.set(f, r.changed);
+      writeFileSync(f, r.text);
     }
     const restore = (why: string) => {
       for (const [f, text] of original) writeFileSync(f, text);
@@ -208,14 +264,11 @@ export function proveUp(files: string[], rounds = 30): number {
       for (const [f, ls] of bad) {
         const changed = tried.get(f);
         if (!changed) continue;
-        const lines = readFileSync(f, "utf8").split("\n");
-        for (const n of ls) {
-          const back = changed.get(n);
-          if (back !== undefined) { lines[n - 1] = back; changed.delete(n); sent++; }
-        }
-        writeFileSync(f, lines.join("\n"));
+        const r = giveBack(readFileSync(f, "utf8"), changed, ls);
+        sent += r.sent;
+        writeFileSync(f, r.text);
       }
-      if (sent === 0) { restore("the build fails for another reason"); break; }
+      if (sent === 0) { restore(`the build fails for a reason other than the claims tried: ${firstError(output)}`); break; }
     }
     if (!done && status === 0) restore(`still failing after ${rounds} rounds`);
     if (done) {
