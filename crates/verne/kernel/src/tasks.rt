@@ -53,6 +53,8 @@ pub struct Tasks {
     pub thread: u64,
     threads: Vec<(u64, u64)>,
     pools: Vec<(u64, u64)>,
+    /// The exceptions that a task had when it ended, if there were any.
+    ended: Vec<(u64, Vec<Val>)>,
     /// The task that `jl_switch` is to go to.
     next: u64,
     pub switching: bool,
@@ -70,6 +72,7 @@ impl Tasks {
             thread: 0,
             threads: Vec::new(),
             pools: Vec::new(),
+            ended: Vec::new(),
             next: 0,
             switching: false,
             current: 0,
@@ -313,6 +316,7 @@ impl K {
     /// The end of the program: `jl_atexit_hook`. Gives the status, which a hook may change by `exit(n)`.
     pub fn at_exit(&mut self, status: i32) -> R<i32> {
         let mut status = status;
+        let first = self.run.tasks.current == 0 || self.run.tasks.current == self.roots.task;
         loop {
             // whatever ran is over, wherever it was
             self.leave_all();
@@ -329,10 +333,30 @@ impl K {
             };
             match r {
                 Ok(()) => return Ok(status),
+                Err(Stop::Exit(_)) if !first => {
+                    not_supported!("`exit` in an exit hook, where another task than the program's first one had ended it")
+                }
                 Err(Stop::Exit(n)) => status = n,
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// `jl_get_excstack`: the exceptions that a task is handling, or that it ended with, the newest last.
+    pub fn exceptions_of(&mut self, task: u64) -> R<Vec<Val>> {
+        if task == self.current_task() {
+            let from = if self.run.tasks.current == 0 || self.run.tasks.current == self.roots.task { 0 } else { self.run.tasks.place.exceptions };
+            return Ok(self.run.exceptions[from..].to_vec());
+        }
+        if self.mem.byte(task + STATE) == 0 {
+            return Err(self.error("Inspecting the exception stack of a task which might be running concurrently isn't allowed."));
+        }
+        for (t, held) in &self.run.tasks.ended {
+            if *t == task {
+                return Ok(held.clone());
+            }
+        }
+        Ok(Vec::new())
     }
 
     /// The end of a task that a switch had started: `jl_finish_task`. Its hook in Base finds the next one and never comes back.
@@ -346,6 +370,10 @@ impl K {
         self.mem.st(t + INVOKED, 0);
         if failed {
             self.mem.set_byte(t + FAILED, 1);
+        }
+        let held = self.run.exceptions[self.run.tasks.place.exceptions..].to_vec();
+        if held.len() > 0 {
+            self.run.tasks.ended.push((t, held));
         }
         self.mem.set_byte(t + STATE, if failed { 2 } else { 1 });
         let hook = self.sym("task_done_hook");

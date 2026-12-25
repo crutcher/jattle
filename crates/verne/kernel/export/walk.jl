@@ -375,7 +375,8 @@ function all_methods()
 end
 
 # Tables that Julia has in C: Unicode's categories and widths as runs of code points (the first of each run, then its values), and what
-# the reader says of operators: a name, then 1 if it is one, 2 if it is a syntactic one, and its precedence from bit 8 on.
+# the reader says of operators: a name, then 1 if it is one, 2 if it is a syntactic one, 4 if a unary one, 8 if both unary and binary,
+# and its precedence from bit 8 on.
 # a loop, not a comprehension: that would leave a closure of this module in Base's caches
 function column(rows, i)
     out = Memory{UInt8}(undef, length(rows))
@@ -398,23 +399,28 @@ function unicode_tables()
 end
 function operator_table()
     out = Any[]
-    seen = Set{Symbol}(); dotted = Symbol[]
-    kinds = Symbol[Symbol(string(k)) for k in values(Base.JuliaSyntax._kind_int_to_str)]
-    for s in Iterators.flatten((kinds, names(Base; all = true), names(Core; all = true)))
-        s in seen && continue
+    seen = Set{Symbol}(); more = Symbol[]
+    function row(s, always = false)
+        s in seen && return
         push!(seen, s)
-        occursin('\0', string(s)) && continue
-        # and its dotted form, which is a name of its own
-        Base.isoperator(s) && !startswith(string(s), ".") && push!(dotted, Symbol(".", s))
-        row = Int(Base.isoperator(s)) | Int(ccall(:jl_is_syntactic_operator, Cint, (Cstring,), s)) << 1 | Int(Base.operator_precedence(s)) << 8
-        row & 3 == 0 || push!(out, s, row)
+        occursin('\0', string(s)) && return
+        bits = Int(Base.isoperator(s)) | Int(ccall(:jl_is_syntactic_operator, Cint, (Cstring,), s)) << 1 |
+               Int(Base.isunaryoperator(s)) << 2 | Int(Base.is_unary_and_binary_operator(s)) << 3 | Int(Base.operator_precedence(s)) << 8
+        # `in` and `isa` are no operators, and have a precedence
+        bits == 0 && !always || push!(out, s, bits)
     end
-    for s in dotted
-        s in seen && continue
-        push!(seen, s)
-        row = Int(Base.isoperator(s)) | Int(ccall(:jl_is_syntactic_operator, Cint, (Cstring,), s)) << 1 | Int(Base.operator_precedence(s)) << 8
-        row & 3 == 0 || push!(out, s, row)
+    foreach(row, Symbol[Symbol(string(k)) for k in values(Base.JuliaSyntax._kind_int_to_str)])
+    foreach(row, names(Base; all = true)); foreach(row, names(Core; all = true))
+    # Unicode's operators, which Base mostly doesn't define
+    for c in 0xa1:0x1ffff
+        isvalid(Char, c) && Base.isoperator(Symbol(Char(c))) && row(Symbol(Char(c)))
     end
+    # an operator's updating and dotted forms are names of their own
+    for s in out
+        s isa Symbol && Base.isoperator(s) && push!(more, Symbol(s, "="), Symbol(".", s), Symbol(".", s, "="))
+    end
+    # with those that aren't operators, since their first character would leave that open
+    foreach(s -> row(s, true), more)
     Core.svec(out...)
 end
 

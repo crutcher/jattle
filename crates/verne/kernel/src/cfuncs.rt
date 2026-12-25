@@ -51,7 +51,8 @@ functions! {
     InPureContext "jl_is_in_pure_context", TopLevelEffect "jl_check_top_level_effect", ObjectInImage "jl_object_in_image",
     Errno "jl_errno", SetErrno "jl_set_errno", StrtodC "jl_strtod_c", StrtofC "jl_strtof_c", GfInvokeLookup "jl_gf_invoke_lookup",
     Threadid "jl_threadid", GetPtls "jl_get_ptls_states", BacktraceHere "jl_backtrace_from_here", IsOperator "jl_is_operator",
-    IsSyntacticOperator "jl_is_syntactic_operator", OperatorPrecedence "jl_operator_precedence", NewStructUninit "jl_new_struct_uninit",
+    IsSyntacticOperator "jl_is_syntactic_operator", IsUnary "jl_is_unary_operator", IsBoth "jl_is_unary_and_binary_operator",
+    CategoryString "utf8proc_category_string", OperatorPrecedence "jl_operator_precedence", NewStructUninit "jl_new_struct_uninit",
     SetNthField "jl_set_nth_field", CopyAst "jl_copy_ast", TypenameHash "jl_typename_hash", ToplevelEval "jl_toplevel_eval",
     ToplevelEvalIn "jl_toplevel_eval_in", EvalThunk "jl_eval_thunk", CompressCodelocs "jl_compress_codelocs", Getenv "getenv",
     Hrtime "jl_hrtime", Rand "jl_rand", GenericFunction "jl_new_generic_function", ModuleMakePublic "jl_module_public",
@@ -936,6 +937,12 @@ impl K {
                 word(yes as u64)
             }
             C::Category => word(self.category(a[0].w as u32) as u64),
+            C::CategoryString => {
+                const NAMES: [&[u8]; 30] = [b"Cn", b"Lu", b"Ll", b"Lt", b"Lm", b"Lo", b"Mn", b"Mc", b"Me", b"Nd", b"Nl", b"No", b"Pc", b"Pd",
+                    b"Ps", b"Pe", b"Pi", b"Pf", b"Po", b"Sm", b"Sc", b"Sk", b"So", b"Zs", b"Zl", b"Zp", b"Cc", b"Cf", b"Cs", b"Co"];
+                let s = self.symbol(NAMES[self.category(a[0].w as u32) as usize]);
+                word(s + 24)
+            }
             C::CharWidth => word(self.unicode(a[0].w as u32, 2) as u64),
             C::IdSetPeek => {
                 let i = self.idset_find(a[0].w, a[1].w, a[2])?;
@@ -1212,7 +1219,8 @@ impl K {
                 word(r as u64)
             }
             C::TypeUnionAll => {
-                let u = self.unionall(a[0].w, a[1].w)?;
+                let body = self.boxed(a[1]);
+                let u = self.unionall(a[0].w, body)?;
                 Ok(self.obj(u))
             }
             C::FindFreeTypevars => {
@@ -1423,11 +1431,12 @@ impl K {
                 Err(Stop::Throw(a[0]))
             }
             C::GetExcstack => {
+                let held = self.exceptions_of(a[0].w)?;
                 let mut items = Vec::new();
-                let mut i = self.run.exceptions.len();
-                while i > 0 {
+                let mut i = held.len();
+                while i > 0 && ((held.len() - i) as i64) < a[2].w as u32 as i32 as i64 {
                     i -= 1;
-                    let e = self.run.exceptions[i];
+                    let e = held[i];
                     items.push(self.boxed(e));
                     if a[1].w != 0 {
                         let bt = self.unknown_backtrace()?;
@@ -1575,6 +1584,12 @@ impl K {
                 let yes = self.operator_row(&s)? & 2 != 0;
                 word(yes as u64)
             }
+            C::IsUnary | C::IsBoth => {
+                let s = self.c_string(a[0].w);
+                let bit = if NAMES[f.f as usize] == "jl_is_unary_operator" { 4 } else { 8 };
+                let yes = self.operator_row(&s)? & bit != 0;
+                word(yes as u64)
+            }
             C::OperatorPrecedence => {
                 let s = self.c_string(a[0].w);
                 let p = self.operator_row(&s)? >> 8;
@@ -1584,7 +1599,7 @@ impl K {
         }
     }
 
-    /// What Julia's reader says of a name as an operator, from the table in the image: bit 0 operator, bit 1 syntactic, from bit 8 its
+    /// What Julia's reader says of a name as an operator, from the table in the image: bit 0 operator, bit 1 syntactic, bit 2 unary, bit 3 both, from bit 8 its
     /// precedence. A name that has an operator's first character and isn't in the table isn't settled here.
     fn operator_row(&mut self, name: &[u8]) -> R<u64> {
         let s = self.symbol(name);
@@ -1603,6 +1618,8 @@ impl K {
         let text = String::from_utf8_lossy(name).to_string();
         match text.chars().next() {
             Some(c) if (c as u32) >= 0xa1 && id_start(c as u32, self.category(c as u32)) => Ok(0),
+            // the table has every operator of one character
+            Some(c) if c.len_utf8() == name.len() => Ok(0),
             _ => not_supported!("whether `{}` is an operator", text),
         }
     }
