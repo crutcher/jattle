@@ -79,6 +79,13 @@ export function genNat(c: Choices): bigint {
 
 export const genWord: Generator = edgyWord;
 
+/** A signed integer: a sign, then a natural biased to limb edges. */
+export function genInt(c: Choices): bigint {
+  const negative = c.draw(1) === 1n;
+  const n = genNat(c);
+  return negative ? -n : n;
+}
+
 /** A shift or a bit index: small, or near the edge of a limb. */
 export function genShift(c: Choices): bigint {
   if (c.draw(1) === 0n) return c.draw(400);
@@ -95,6 +102,13 @@ export const NOT_DIGITS = Buffer.from("!/:@[`{~");
 
 /** Bytes as one number, big-endian: Python's `int.from_bytes(b, "big")`. */
 export const bytesInt = (bytes: Iterable<number>) => [...bytes].reduce((n, b) => (n << 8n) | BigInt(b), 0n);
+
+/** A natural's bytes, big-endian and as few as hold it (none for 0): Python's `n.to_bytes((n.bit_length() + 7) // 8, "big")`. */
+export function intBytes(n: bigint): number[] {
+  if (n === 0n) return [];
+  const h = n.toString(16);
+  return [...Buffer.from(h.length % 2 ? `0${h}` : h, "hex")];
+}
 
 /** Text of up to 8 characters, mostly digits, as a number whose bytes are the text. */
 export function genText(c: Choices): bigint {
@@ -120,6 +134,7 @@ export function genPrecision(c: Choices): bigint {
 
 /** The generators by the names operations use, of those ported (Python's `common.GENERATORS` has the rest). */
 export const GENERATORS: Record<string, Generator> = {
+  int: genInt,
   nat: genNat,
   word: genWord,
   shift: genShift,
