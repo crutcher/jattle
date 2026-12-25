@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { duplicateImports, duplicateTsImports, git, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Stack } from "../lib/merge_queue.ts";
+import { definedName, duplicateImports, duplicateTsImports, git, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Stack } from "../lib/merge_queue.ts";
 
 const run = spawnRunner;
 
@@ -26,6 +26,28 @@ test("a TypeScript name imported twice after a merge (B29's join)", () => {
   const text = 'import { join } from "node:path";\nimport { spawnSync } from "node:child_process";\nimport { join } from "node:path";\nimport { a as b, type C } from "./x.ts";\n';
   expect(duplicateTsImports(text)).toEqual(["join"]);
   expect(duplicateTsImports('import { a as b } from "x";\nimport { a } from "y";\n')).toEqual([]);
+});
+
+test("definitions in Rattle and AnTT, and the ones a diff removes for good", () => {
+  expect(definedName("pub fn closed_of(g: &[GNode]) -> u64", "a.rt")).toBe("closed_of");
+  expect(definedName("    fn holds(&self) -> bool {", "a.rt")).toBe("holds");
+  expect(definedName("abbrev pub closed_of : List GNode → ℕ → Option ℕ", "a.antt")).toBe("closed_of");
+  expect(definedName("pub found-of : (m : St) → ⊤", "a.antt")).toBe("found-of");
+  expect(definedName("  let x : ℕ = 1", "a.antt")).toBeNull();
+  const diff = "+++ b/a.rt\n-pub fn gone(x: u64) -> u64\n-fn moved() {}\n+++ b/b.rt\n+fn moved() {}\n";
+  expect(removedDefinitions(diff)).toEqual(["gone"]);
+});
+
+test("a name one layer removes and another still uses (B31's closed_of)", () => {
+  const { work, commit } = fixture();
+  commit("a.rt", "pub fn closed_of(x: u64) -> u64 { x }\n", "define");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  commit("b.rt", "fn user() -> u64 { closed_of(1) }\n", "a layer uses it");
+  commit("a.rt", "pub fn node_of(x: u64) -> u64 { x }\n", "a layer removes it");
+  expect(removedButUsed(run, work, "origin/main").map(f => f.detail)).toEqual(["`closed_of`: b.rt:1:fn user() -> u64 { closed_of(1) }"]);
+  commit("b.rt", "fn user() -> u64 { node_of(1) }\n", "fixed");
+  expect(removedButUsed(run, work, "origin/main")).toEqual([]);
 });
 
 const stack = (number: number, prs: [number, string][]): Stack => ({ number, base: "main", prs: prs.map(([n, s]) => ({ number: n, state: s })) });
