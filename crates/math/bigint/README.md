@@ -51,6 +51,7 @@ operation's contract is the mathematical function.
 | `powermod` | `specs.PowMod self p m result`: `Some r`, a remainder with `m`'s sign, congruent modulo `m` to `self^p` (or, for `p < 0`, with `r·self^(-p)` congruent to 1: the power of the inverse); `None` when `m` is 0, or `p < 0` and `self` has no inverse. By squaring on remainders |
 | `factorial` | `specs.factorial_int self`: `Some (pos (factorial_of (magnitude self)))`, and `None` for a negative integer |
 | `binomial` | `specs.binomial_of self k`: `choose` (Pascal's rule) on the magnitudes; 0 for a negative `k`; for a negative `self`, `(-1)^k·C(k - self - 1, k)`. By the product `C(b + i + 1, i + 1) = C(b + i, i)·(b + i + 1) / (i + 1)`, exact at each step |
+| `ndigits0z`, `ndigits` | `specs.ndigits_of self base`: the steps of `specs.digit_step` from the magnitude to 0, `⌊a/c⌋` in a positive base, and in a negative base `x ↦ cld(x, base)` on the magnitude and sign; 0 for 0; `None` for a base in `[-1, 1]`. `ndigits` is at least `pad` (`specs.pad_digits`). The count is a `Nat` |
 
 ## Representation
 
