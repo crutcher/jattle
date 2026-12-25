@@ -26,7 +26,12 @@ function question(@nospecialize(tt))
     tt isa Type && push!(QUESTIONS, tt isa DataType && Base.has_free_typevars(tt) ? Tuple{map(closed, collect(Any, tt.parameters))...} : tt)
     nothing
 end
-loan(kind::Symbol, @nospecialize(what)) = (LOANS[(kind, what)] = get(LOANS, (kind, what), 0) + 1; nothing)
+const STOPS_AT = Set{String}()      # C functions, at whose first call the run ends: tools/export.jl may put some here
+function loan(kind::Symbol, @nospecialize(what))
+    kind === :c_function && string(what) in STOPS_AT && throw(Unwritten(string(what)))
+    LOANS[(kind, what)] = get(LOANS, (kind, what), 0) + 1
+    nothing
+end
 
 struct Unset end
 const UNSET = Unset()
@@ -58,6 +63,11 @@ struct Stop <: Exception
     why::String
 end
 Base.showerror(io::IO, e::Stop) = print(io, e.why)
+
+"The program asked for one of `STOPS_AT`."
+struct Unwritten <: Exception
+    name::String
+end
 
 "A program has left, with this status. It may only do so if `MAY_LEAVE`, since its last hooks are those of this very process."
 struct Left <: Exception
@@ -569,7 +579,7 @@ function step!(st::State)
     try
         run_statement!(st, fr, fr.code.info.code[fr.pc])
     catch e
-        e isa Stop && rethrow()
+        e isa Union{Stop,Unwritten} && rethrow()
         raise!(st, e)
     end
     nothing

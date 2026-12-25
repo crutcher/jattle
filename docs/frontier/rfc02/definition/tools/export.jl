@@ -601,10 +601,18 @@ mutable struct Program
     defines::Bool       # it defines something, so it ends otherwise when it runs again
     wrote::Any          # what rc1 wrote to the streams 1 and 2
     note::String        # the toy ends it otherwise than rc1, or ""
+    stops_at::String    # the C function that the definition doesn't have, or "": only with UNTIL_UNWRITTEN
 end
-Program(@nospecialize(f), given = () -> Any[]) = Program(f, given, Trace(), nothing, 0, "", false, (UInt8[], UInt8[]), "")
+Program(@nospecialize(f), given = () -> Any[]) = Program(f, given, Trace(), nothing, 0, "", false, (UInt8[], UInt8[]), "", "")
 
 const PATIENCE = parse(Int, get(ENV, "PATIENCE", "1000000"))      # steps of the toy, for one program
+
+# UNTIL_UNWRITTEN: a program's run ends where the definition has to stop, at the first call of a C function that table.tsv gives no row. Its image has
+# what it needs up to there, and what rc1 does afterwards doesn't matter. The checker still has to say that it stops there.
+haskey(ENV, "UNTIL_UNWRITTEN") && for line in eachline(joinpath(@__DIR__, "..", "table.tsv"))
+    row = split(line, '\t')
+    row[2] == "foreign" && row[11] == "-" && push!(K.STOPS_AT, row[1])
+end
 
 "Runs a program on the toy. Gives how it ended."
 function toy!(p::Program)
@@ -617,7 +625,7 @@ function toy!(p::Program)
                 look(st, p.trace)
             end
         catch e
-            e isa K.Left || rethrow()
+            e isa Union{K.Left,K.Unwritten} || rethrow()
             steps, false, e
         end
     end
@@ -696,13 +704,14 @@ function try_out!(p::Program)
         ran(which(p.f, Tuple{map(Core.Typeof, p.given())...}))      # first, since a run may change the literals in its code
         ended, wrote = toy!(p)
         p.defines = any(((_, w),) -> (w isa Symbol ? w : nameof(w)) in DEFINERS, p.trace.lent)
+        ended[2] isa K.Unwritten && ((p.stops_at, p.defines, ended) = (ended[2].name, true, (false, nothing)))     # `defines`: it runs once
         p.ended, p.wrote = p.defines ? (ended, wrote) : natively(p)       # `alone` asks rc1 about the others
         foreach(ran, p.trace.methods)
         for (m, n) in union(p.trace.read, p.trace.asked)
             has_value(m, n) && !writable(value_of(m, n)) && no_place(m, ".", n)
         end
         # The toy only finds out what a program needs. If it ends otherwise than rc1, rc1's end still counts, and the program stays
-        p.note = !same_end(p.ended, ended) ? string("the toy ", says(ended), ", and rc1 ", says(p.ended)) : p.wrote != wrote ? "the toy writes otherwise" : ""
+        p.note = p.stops_at != "" ? string("the definition stops at ", p.stops_at) : !same_end(p.ended, ended) ? string("the toy ", says(ended), ", and rc1 ", says(p.ended)) : p.wrote != wrote ? "the toy writes otherwise" : ""
         ""
     catch e
         e isa Union{NoPlace,K.Stop} || rethrow()
@@ -1200,7 +1209,7 @@ function batch(file, outdir)
         endings = alone(file)
         for p in programs
             said = get(endings, string(nameof(p.f)), "doesn't end")
-            p.defines && p.why == "" && said != ending(p.ended, p.wrote) && (p.why = string("not judged: the toy ", ending(p.ended, p.wrote), ", and rc1 ", said))
+            p.defines && p.stops_at == "" && p.why == "" && said != ending(p.ended, p.wrote) && (p.why = string("not judged: the toy ", ending(p.ended, p.wrote), ", and rc1 ", said))
         end
     end
     settle!(programs)

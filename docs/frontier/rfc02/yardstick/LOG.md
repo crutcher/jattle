@@ -24,6 +24,12 @@ All 1,241 programs were run twice on each. Six write something else, apart from 
 - `unsupported/intrinsic_top_level_muladd`, `unsupported/intrinsic_value_muladd`: `muladd` rounds once on ARM, twice on x86.
 - `iddict-0`: the order of an `IdDict`, which goes by addresses. Two runs on x86 gave the same order, so two runs don't show everything that is chance.
 
+**Images in two passes.** An image holds what a program reaches in rc1, so the exporter first runs it to its end, for a million steps at most. That gave 864 of 1,241
+images. Of the other 377, 280 weren't over: 259 of those show a type, and there rc1 goes through all names of `Base`, while the definition stops at once. To
+call them "too long" would have been a limit of the tool. So the rest got a second pass (`UNTIL_UNWRITTEN=1`): the exporter's run ends at the first C function that
+the definition has no row for, since the definition can't get past it, and the image has what is needed up to there. **The checker still has to say that it stops**;
+and if it went on instead, what it writes is compared with the untouched run in rc1 as for all others.
+
 ## Causes known before the count
 
 - Printing a type looks through all names of `Base` (`jl_module_names`) and stops: counted apart.
