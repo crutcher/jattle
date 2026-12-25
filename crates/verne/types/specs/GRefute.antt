@@ -1,18 +1,23 @@
--- Refuting `a <: b` for an open `a` by one instance of each side (#1233 layer 1; rules 1 and 2, #2227).
+-- Refuting `a <: b` for an open `a` by an instance of `a` (#1233 layer 1; rules 1 and 2, #2227; rule 3,
+-- #2259).
 --
 -- Specificity with variables asks `<:` questions whose answer is no (`(Tuple{T} where T) <: Tuple{Int64}`
 -- for a method on `Int64` against a `where` method), and `search_open` never says no. One instance of
 -- `a` settles them: each binder of `a`'s run takes a value between its bounds (here its upper bound,
 -- closed under the values before it, by `upper_env`), and the body closes to a Stage A type `c`. The
--- instance's values are `a`'s, so if `c` isn't below `b`'s instance `cb` (`is_sub`, which is complete),
--- `a` isn't below `b` either (`lemmas/GRefute.antt`'s `refute-ok`).
+-- instance's values are `a`'s, so if some value of `c` isn't `b`'s, `a` isn't below `b` either
+-- (`lemmas/GRefute.antt`'s `refute-ok`).
 --
--- Rule 1, the right side: where `b`'s binders occur only covariantly (`cov_run`: in the upper bounds and
--- the body, only closed types, binders, unions, tuples and `Vararg`), `b`'s values are among those of
--- its instance at the upper bounds, `cb` (`up_find`); a closed `b` is its own. Rule 2, the left side: a
--- diagonal binder above a leaf lower bound can't take `Any`, so where `a` has one, up to `leaf_tries`
--- more instances give each diagonal binder a leaf: a concrete declaration with no parameters below its
--- upper bound (`pick`).
+-- The right side (`out_run`): `b`'s binders take values below their upper bounds, closed under the upper
+-- bounds before them (`τ`), each bound covariant. Below them, `out_part` says that `c` has a value no
+-- instance of `b`'s body has. Rule 1: a covariant part's values are among its closing's under `τ`, so
+-- `c` not below that closing (`is_sub`, which is complete) is enough; a closed `b` is its own. Rule 3:
+-- `Type{T}`, `T` a binder with upper bound `u`, holds only type objects of types below `u`, so a type
+-- object of `c`'s whose type isn't below `u` is enough (`obj_out`: `Type{x}`'s own, or a kind's object
+-- for `Any`); and a tuple with an element so refuted, the other elements inhabited (`tup_out`). Rule 2,
+-- the left side: a diagonal binder above a leaf lower bound can't take `Any`, so where `a` has one, up
+-- to `leaf_tries` more instances give each diagonal binder a leaf: a concrete declaration with no
+-- parameters below its upper bound (`pick`).
 --
 -- The checks on `a`'s values are `check_find`'s: each value a handle of the store, above the closed lower
 -- bound and below the closed upper one, a leaf if the binder is diagonal (`diag_ok`), and each closing
@@ -27,8 +32,10 @@ from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind
-from Rattle.types.types use Node, Any, Nominal, Decl, gstore-GNode, Closed, BVar, Free, All, GUnion, GTuple, GVararg, Intern,
-    gsets-Verdict, Yes, No, GaveUp
+from Rattle.types.types use Node, Any, Nominal, Tuple, TypeOf, Decl, gstore-GNode, Closed, BVar, Free, All, GUnion, GTuple, GVararg,
+    GTypeOf, Intern, gsets-Verdict, Yes, No, GaveUp, builtins-TYPEOFBOTTOM
+from Rattle.types.specs use find
+from Rattle.types.specs.Kinds use member_kinds
 from Rattle.types.specs use nominal_le
 from Rattle.types.specs.Order use all_by
 from Rattle.types.specs.GSets use close_at, found_at, lb_ok, ub_ok, diag_ok, diagonal, put_a, intern_pass, reads_ok
@@ -51,26 +58,7 @@ upper_env (suc f) ds g σ h s = elim (get_elem? g h) [
   | none ↦ (done [], s)
 ]
 
--- ---- The refutation
-
--- `h`'s run of binders under `σ`, with `env` as their values, outermost first: each value checked as
--- `check_node` checks it; then the body closed under all of them, by `Find`, not below `cb`.
-abbrev pub refute_node : (List ℕ → List ℕ → ℕ → Bool) → ℕ → List Node → List Decl → List gstore-GNode → List ℕ → List ℕ
-    → ℕ → ℕ → gstore-GNode → Bool
-refute_node R f st ds g σ (t ∷ env) cb h (All x l u b) =
-  ltb t (length st) && lb_ok f st ds g σ l t && ub_ok f st ds g σ u t && diag_ok st ds g b l t && R (t ∷ σ) env b
-refute_node R f st ds g σ [] cb h n =
-  elim (found_at (suc f) ds g σ h st) [ | some c ↦ not (is_sub st ds c cb) | none ↦ false ]
-refute_node R f st ds g σ env cb h n = false
-
-abbrev pub refute_find : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → List ℕ → ℕ → ℕ → Bool
-refute_find zero st ds g σ env cb h = false
-refute_find (suc f) st ds g σ env cb h = elim (get_elem? g h) [
-  | some n ↦ refute_node (λ σ2 env2 h2. refute_find f st ds g σ2 env2 cb h2) f st ds g σ env cb h n
-  | none ↦ false
-]
-
--- ---- The right side (rule 1): its upper-bound instance, where its binders occur only covariantly
+-- ---- The right side: covariant parts
 
 -- A part whose values only grow as the binders' values grow: a closed type, a binder, a free variable,
 -- and unions, tuples and `Vararg` tuples of such parts. A type name's parameters (invariant), an inner
@@ -88,30 +76,147 @@ abbrev pub cov_ok : ℕ → List gstore-GNode → ℕ → Bool
 cov_ok zero g h = true
 cov_ok (suc f) g h = elim (get_elem? g h) [ | some n ↦ cov_node (cov_ok f g) n | none ↦ true ]
 
--- `h`'s run of binders: each upper bound, and the body, `cov_ok`. Lower bounds don't matter.
-abbrev pub cov_run_node : (ℕ → Bool) → ℕ → List gstore-GNode → ℕ → gstore-GNode → Bool
-cov_run_node R f g h (All x l u b) = cov_ok f g u && R b
-cov_run_node R f g h n = cov_ok (suc f) g h
+-- ---- Rule 3: `Type{T}` against a type object outside `T`'s bound
 
-abbrev pub cov_run : ℕ → List gstore-GNode → ℕ → Bool
-cov_run zero g h = false
-cov_run (suc f) g h = elim (get_elem? g h) [ | some n ↦ cov_run_node (cov_run f g) f g h n | none ↦ false ]
+-- A binder's index.
+abbrev pub ty_bv : gstore-GNode → Option ℕ
+ty_bv (BVar k) = some k
+ty_bv n = none
 
--- `h`'s run's upper-bound instance under `τ`, by `Find`: each binder's value its upper bound closed under
--- the values before it, then the body closed under all of them.
-abbrev pub up_node : (List ℕ → ℕ → Option ℕ) → ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ
-    → gstore-GNode → Option ℕ
-up_node R f st ds g τ h (All x l u b) = elim (found_at f ds g τ u st) [ | some c ↦ R (c ∷ τ) b | none ↦ none ]
-up_node R f st ds g τ h n = found_at (suc f) ds g τ h st
+-- A kind `tval k` may have: declared, and not under `TypeofBottom` (whose one object is `Union{}`).
+abbrev pub kind_ok : List Decl → ℕ → Bool
+kind_ok ds k = ltb k (length ds) && not (nominal_le ds k builtins-TYPEOFBOTTOM)
 
-abbrev pub up_find : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → Option ℕ
-up_find zero st ds g τ h = none
-up_find (suc f) st ds g τ h = elim (get_elem? g h) [
-  | some n ↦ up_node (λ τ2 h2. up_find f st ds g τ2 h2) f st ds g τ h n
-  | none ↦ none
+-- The first such kind of a list.
+abbrev pub kind_pick : List Decl → List ℕ → Option ℕ
+kind_pick ds [] = none
+kind_pick ds (k ∷ ks) = cond (kind_ok ds k) (some k) (kind_pick ds ks)
+
+-- Whether the closed `c` has a type object whose type isn't below the closed `u`: `Type{x}`'s own
+-- object, of one of `x`'s kinds, where `x` isn't below `u`; a kind's object for `Any`, where `Any`
+-- isn't below `u`.
+abbrev pub obj_node : List Node → List Decl → ℕ → Node → Bool
+obj_node st ds u (TypeOf x) = elim (kind_pick ds (member_kinds st x)) [ | some k ↦ not (is_sub st ds x u) | none ↦ false ]
+obj_node st ds u (Nominal e) = kind_ok ds e && elim (find st Any) [
+  | some w ↦ ltb w 4294967296 && not (is_sub st ds w u)
+  | none ↦ false
+]
+obj_node st ds u n = false
+
+abbrev pub obj_out : List Node → List Decl → ℕ → ℕ → Bool
+obj_out st ds u c = elim (get_elem? st c) [ | some n ↦ obj_node st ds u n | none ↦ false ]
+
+-- `Type{a}`, `a` binder `k` whose upper bound closed to `u` (`τ`'s entry `k`): `c` has a type object
+-- outside it.
+abbrev pub ty_out : List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → Bool
+ty_out st ds g τ c a = elim (get_elem? g a) [
+  | some n ↦ elim (ty_bv n) [
+      | some k ↦ elim (get_elem? τ k) [ | some u ↦ obj_out st ds u c | none ↦ false ]
+      | none ↦ false
+    ]
+  | none ↦ false
 ]
 
--- What `up_find` reads of `b`, interned: its run's upper bounds (`upper_env`), then its closings
+-- Whether the closed `c` has a value: `Any`, a declaration that isn't `TypeofBottom`'s, `Type{x}` with
+-- such a kind, and a tuple of such types.
+abbrev pub inh_node : (ℕ → Bool) → List Node → List Decl → Node → Bool
+inh_node R st ds Any = true
+inh_node R st ds (Nominal d) = kind_ok ds d
+inh_node R st ds (TypeOf x) = elim (kind_pick ds (member_kinds st x)) [ | some k ↦ true | none ↦ false ]
+inh_node R st ds (Tuple ys) = all_by R ys
+inh_node R st ds n = false
+
+abbrev pub inh : ℕ → List Node → List Decl → ℕ → Bool
+inh zero st ds c = false
+inh (suc f) st ds c = elim (get_elem? st c) [ | some n ↦ inh_node (inh f st ds) st ds n | none ↦ false ]
+
+-- Some element pair refuted by `R`, the lists in step.
+abbrev pub some_out : (ℕ → ℕ → Bool) → List ℕ → List ℕ → Bool
+some_out R [] xs = false
+some_out R (y ∷ ys) [] = false
+some_out R (y ∷ ys) (x ∷ xs) = R y x || some_out R ys xs
+
+-- A tuple part: `c` a tuple as long, whose elements are inhabited, one of them refuted against its element.
+abbrev pub tup_out : (ℕ → ℕ → Bool) → List Node → List Decl → List ℕ → Node → Bool
+tup_out R st ds xs (Tuple ys) = eqb (length ys) (length xs) && all_by (inh (length st) st ds) ys && some_out R ys xs
+tup_out R st ds xs n = false
+
+abbrev pub out_node : (ℕ → ℕ → Bool) → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → gstore-GNode → Bool
+out_node R st ds g τ c (GTypeOf a) = ty_out st ds g τ c a
+out_node R st ds g τ c (GTuple xs) = elim (get_elem? st c) [ | some m ↦ tup_out R st ds xs m | none ↦ false ]
+out_node R st ds g τ c n = false
+
+-- Whether the closed `c` has a value that part `h` has under no binder values below `τ`'s, in at most
+-- `f` steps: a covariant part by its closing under `τ` (rule 1); else `Type{T}` and tuples (rule 3).
+abbrev pub out_part : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → Bool
+out_part zero st ds g τ c h = false
+out_part (suc f) st ds g τ c h = cond (cov_ok (suc f) g h)
+  (elim (found_at (suc f) ds g τ h st) [ | some cb ↦ not (is_sub st ds c cb) | none ↦ false ])
+  (elim (get_elem? g h) [ | some n ↦ out_node (λ c2 h2. out_part f st ds g τ c2 h2) st ds g τ c n | none ↦ false ])
+
+-- `h`'s run of binders under `τ`: each upper bound covariant, closed by `Find` under the bounds before
+-- it; then `out_part` at the body.
+abbrev pub out_run_node : (List ℕ → ℕ → Bool) → ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ
+    → gstore-GNode → Bool
+out_run_node R f st ds g τ c h (All x l u b) =
+  cond (cov_ok f g u) (elim (found_at f ds g τ u st) [ | some cu ↦ R (cu ∷ τ) b | none ↦ false ]) false
+out_run_node R f st ds g τ c h n = out_part (suc f) st ds g τ c h
+
+abbrev pub out_run : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → Bool
+out_run zero st ds g τ c h = false
+out_run (suc f) st ds g τ c h = elim (get_elem? g h) [
+  | some n ↦ out_run_node (λ τ2 h2. out_run f st ds g τ2 c h2) f st ds g τ c h n
+  | none ↦ false
+]
+
+-- Whether `out_run` may hold for `b`, so that `refute` builds an instance: each upper bound of the run
+-- covariant, and the body a covariant part, `Type{T}`, or a tuple of such parts.
+-- Whether `a` is a binder.
+abbrev pub bv_node : gstore-GNode → Bool
+bv_node (BVar k) = true
+bv_node n = false
+
+abbrev pub bv_at : List gstore-GNode → ℕ → Bool
+bv_at g a = elim (get_elem? g a) [ | some n ↦ bv_node n | none ↦ false ]
+
+abbrev pub part_node : (ℕ → Bool) → List gstore-GNode → gstore-GNode → Bool
+part_node R g (GTypeOf a) = bv_at g a
+part_node R g (GTuple xs) = all_by R xs
+part_node R g n = false
+
+abbrev pub part_ok : ℕ → List gstore-GNode → ℕ → Bool
+part_ok zero g h = false
+part_ok (suc f) g h = cov_ok (suc f) g h || elim (get_elem? g h) [ | some n ↦ part_node (part_ok f g) g n | none ↦ false ]
+
+abbrev pub run_ok_node : (ℕ → Bool) → ℕ → List gstore-GNode → ℕ → gstore-GNode → Bool
+run_ok_node R f g h (All x l u b) = cov_ok f g u && R b
+run_ok_node R f g h n = part_ok (suc f) g h
+
+abbrev pub run_ok : ℕ → List gstore-GNode → ℕ → Bool
+run_ok zero g h = false
+run_ok (suc f) g h = elim (get_elem? g h) [ | some n ↦ run_ok_node (run_ok f g) f g h n | none ↦ false ]
+
+-- ---- The refutation
+
+-- `h`'s run of binders under `σ`, with `env` as their values, outermost first: each value checked as
+-- `check_node` checks it; then the body closed under all of them, by `Find`, with a value `b` lacks
+-- (`out_run`).
+abbrev pub refute_node : (List ℕ → List ℕ → ℕ → Bool) → ℕ → List Node → List Decl → List gstore-GNode → List ℕ → List ℕ
+    → ℕ → ℕ → gstore-GNode → Bool
+refute_node R f st ds g σ (t ∷ env) b h (All x l u bd) =
+  ltb t (length st) && lb_ok f st ds g σ l t && ub_ok f st ds g σ u t && diag_ok st ds g bd l t && R (t ∷ σ) env bd
+refute_node R f st ds g σ [] b h n =
+  elim (found_at (suc f) ds g σ h st) [ | some c ↦ out_run (length g) st ds g [] c b | none ↦ false ]
+refute_node R f st ds g σ env b h n = false
+
+abbrev pub refute_find : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → List ℕ → ℕ → ℕ → Bool
+refute_find zero st ds g σ env b h = false
+refute_find (suc f) st ds g σ env b h = elim (get_elem? g h) [
+  | some n ↦ refute_node (λ σ2 env2 h2. refute_find f st ds g σ2 env2 b h2) f st ds g σ env b h n
+  | none ↦ false
+]
+
+-- What `out_run` reads of `b`, interned: its run's upper bounds (`upper_env`), then its closings
 -- (`intern_pass`). `false` where a bound doesn't close.
 abbrev pub prep_step : List Decl → List gstore-GNode → ℕ → Step ⊤ (List ℕ) × List Node → Bool × List Node
 prep_step ds g b (done env, s) = (true, (intern_pass (length g) ds g [] env b s).1)
@@ -122,18 +227,17 @@ prep_b st ds g b = prep_step ds g b (upper_env (length g) ds g [] b st)
 
 -- ---- The refutation of one instance
 
--- Given the instance's values `env`, against `b`'s upper-bound instance, if found.
-abbrev pub refute_in : List Node → List Decl → List gstore-GNode → List ℕ → ℕ → Option ℕ → gsets-Verdict
-refute_in st ds g env a (some cb) = cond (reads_ok (length g) g env a && refute_find (length g) st ds g [] env cb a) No GaveUp
-refute_in st ds g env a none = GaveUp
+-- Given the instance's values `env`, against `b`.
+abbrev pub refute_in : List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → gsets-Verdict
+refute_in st ds g env a b = cond (reads_ok (length g) g env a && refute_find (length g) st ds g [] env b a) No GaveUp
 
 -- `a <: b` refuted, given the instance's values (an env builder's answer): what the refutation looks up
--- interned (`intern_pass`, as `check` does), then the refutation in the store that made, against `b`'s
--- upper-bound instance found there. `No` where it holds, else `GaveUp`.
+-- interned (`intern_pass`, as `check` does), then the refutation in the store that made. `No` where it
+-- holds, else `GaveUp`.
 abbrev pub refute_step : List Decl → List gstore-GNode → ℕ → ℕ → Step ⊤ (List ℕ) × List Node → gsets-Verdict × List Node
 refute_step ds g a b (done env, s) =
   let st2 = (intern_pass (length g) ds g [] env a s).1 in
-  (refute_in st2 ds g env a (up_find (length g) st2 ds g [] b), st2)
+  (refute_in st2 ds g env a b, st2)
 refute_step ds g a b (stop e, s) = (GaveUp, s)
 
 -- ---- The left side (rule 2): leaf instances for its diagonal binders
@@ -221,9 +325,9 @@ abbrev pub refute_prepped : List Decl → List gstore-GNode → ℕ → ℕ → 
 refute_prepped ds g a b (true, s) = refute_go ds g a b s
 refute_prepped ds g a b (false, s) = (GaveUp, s)
 
--- `a <: b` refuted where `b`'s run is covariant (a closed `b` is); else `GaveUp`.
+-- `a <: b` refuted where `out_run` may hold for `b` (`run_ok`; a closed `b` does); else `GaveUp`.
 abbrev pub refute : List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
-refute st ds g a b = cond (cov_run (length g) g b) (refute_prepped ds g a b (prep_b st ds g b)) (GaveUp, st)
+refute st ds g a b = cond (run_ok (length g) g b) (refute_prepped ds g a b (prep_b st ds g b)) (GaveUp, st)
 
 -- ---- `<:` for specificity
 
