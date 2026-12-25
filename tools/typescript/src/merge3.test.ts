@@ -32,7 +32,7 @@ test("a line changed on one side takes that side", () => {
 test("both sides only added: ours, then theirs", () => {
   const r = resolveText(block("gnorm 01\ngnorm 02\n", "", "subinner 03\n"));
   expect(r.text).toBe("head\ngnorm 01\ngnorm 02\nsubinner 03\ntail\n");
-  expect(r.notes).toContain("union (base empty)");
+  expect(r.notes).toContain("both added (rowmerge)");
 });
 
 test("a line both changed, apart: word-merged; overlapping: left with its markers", () => {
@@ -61,6 +61,13 @@ test("rows reordered on one side and edited on the other (B20's base README)", (
   const r = resolveText(block("| print | p |\n| hashing | h |\n", "| hashing | h |\n| print | p |\n", "| hashing | h, more |\n| print | p |\n"));
   expect(r.unresolved).toBe(0);
   expect(r.text).toBe("head\n| print | p |\n| hashing | h, more |\ntail\n");
+});
+
+test("lines both sides added past shared lines: ours, then theirs, a line in both kept twice (code)", () => {
+  const r = resolveText(block("fn a() {\n    1\n}\n", "", "fn b() {\n    2\n}\n"));
+  expect(r.text).toBe("head\nfn a() {\n    1\n}\nfn b() {\n    2\n}\ntail\n");
+  const s = resolveText(block("| a |\n| x |\n", "| a |\n", "| a |\n| y |\n"));
+  expect(s.text).toBe("head\n| a |\n| x |\n| y |\ntail\n");
 });
 
 test("theirs' added rows follow the row they followed", () => {
