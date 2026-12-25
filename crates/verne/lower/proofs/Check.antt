@@ -1,0 +1,1020 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Check ⦃this_target : ThisTarget⦄ where
+
+-- A type checker over M4 statements, sound against `eval` (#2127; design on the issue). This file's first
+-- part is the checker's table of builtin calls, each row proved against the builtin. A row gives the type of
+-- a call's value from its arguments' types (`optype`), as Julia 1.14.0-rc1's `Base.return_types` gives
+-- it over `Int64`, `Bool` and `Float64`. `RowOk` says the builtin agrees: on arguments of those types it
+-- throws, but never `StackOverflowError`, or gives a value of the row's type. Either way it leaves Main's
+-- globals as they were.
+--
+-- Julia's table (probed 2026-12-25), which `rows.py` in the PR turned into `table`:
+--   - `+`, `-`: `Int64` from `Int64` and `Bool`; `Float64` if either side is;
+--   - `*`, `÷`/`div`, `%`/`rem`: the same, but `Bool × Bool → Bool`;
+--   - `/`: `Float64`;
+--   - `&`, `|`, `xor`/`⊻`: over `Int64` and `Bool`, `Bool × Bool → Bool`, else `Int64` (no method on `Float64`,
+--     so no row);
+--   - `==`, `!=`/`≠`, `<`, `<=`/`≤`, `>`, `>=`/`≥`, `===`, `!==`: `Bool`;
+--   - unary `-`: `Int64` from `Int64` or `Bool`, `Float64` from `Float64`; `!` on `Bool`; `~` on `Int64` and `Bool`;
+--   - `println`, `print` of one value: `Nothing`.
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌
+from native.Bool use eqb
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, false≢true
+from std.Option use Option, some, none
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.facts.specs.Lemmas.Cases use dec
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes-same
+from Rattle.lexer.specs.Lex use same
+use Rattle.eval.specs.Eval as e
+use Rattle.eval.specs.Builtins as b
+from RattleIeee.Float use Float
+use Rattle.base.specs.Float64 as f
+use Rattle.lexer.specs.Lex as lx
+from Rattle.base.specs use Value, int, ok, bool, float, nothing, Outcome, thrown, Exception, stack_overflow
+
+-- ---- Types, and what they mean of a value
+
+pub data Ty : Type 0 where
+  tint : Ty
+  tbool : Ty
+  tfloat : Ty
+  tnothing : Ty
+
+abbrev pub has_ty : Ty → Value → Bool
+has_ty tint (int k) = true
+has_ty tbool (bool x) = true
+has_ty tfloat (float x) = true
+has_ty tnothing nothing = true
+has_ty t other = false
+
+abbrev pub ty_eq : Ty → Ty → Bool
+ty_eq tint tint = true
+ty_eq tbool tbool = true
+ty_eq tfloat tfloat = true
+ty_eq tnothing tnothing = true
+ty_eq t u = false
+
+pub ty_eq-eq : (t u : Ty) → ty_eq t u ≡ true → t ≡ u
+ty_eq-eq tint tint h = refl
+ty_eq-eq tbool tbool h = refl
+ty_eq-eq tfloat tfloat h = refl
+ty_eq-eq tnothing tnothing h = refl
+ty_eq-eq t u h = absurd (false≢true h)
+
+abbrev pub tys_eq : List Ty → List Ty → Bool
+tys_eq [] [] = true
+tys_eq (t ∷ ts) (u ∷ us) = ty_eq t u && tys_eq ts us
+tys_eq ts us = false
+
+pub tys_eq-eq : (ts us : List Ty) → tys_eq ts us ≡ true → ts ≡ us
+tys_eq-eq [] [] h = refl
+tys_eq-eq (t ∷ ts) (u ∷ us) h =
+  let a : t ≡ u = ty_eq-eq t u (grind (h)) in
+  let r : ts ≡ us = tys_eq-eq ts us (grind (h)) in
+  grind (a, r)
+tys_eq-eq ts us h = absurd (grind (h))
+
+-- Each value its type's, in order.
+abbrev pub all_ty : List Ty → List Value → Bool
+all_ty [] [] = true
+all_ty (t ∷ ts) (v ∷ vs) = has_ty t v && all_ty ts vs
+all_ty ts vs = false
+
+pub all_ty-snoc : (ts : List Ty) (vs : List Value) (t : Ty) (v : Value) → all_ty ts vs ≡ true → has_ty t v ≡ true
+    → all_ty (ts ++ (t ∷ [])) (vs ++ (v ∷ [])) ≡ true
+all_ty-snoc [] [] t v h hv = grind (hv)
+all_ty-snoc (u ∷ us) (w ∷ ws) t v h hv = grind (h, all_ty-snoc us ws t v (grind (h)) hv)
+all_ty-snoc ts vs t v h hv = absurd (grind (h))
+
+-- An exception other than `StackOverflowError`: the checker's claims rule that one out, as a checked
+-- statement nests no deeper than its fuel.
+abbrev pub not_so : Exception → Bool
+not_so stack_overflow = false
+not_so y = true
+
+-- An outcome a type allows: a value of it, or an exception but `StackOverflowError`.
+abbrev pub okty : Ty → Outcome → Bool
+okty t (ok v) = has_ty t v
+okty t (thrown y) = not_so y
+
+-- A value of a type, rebuilt from its payload: what `has_ty` lets a proof compute with.
+abbrev pub iv : Value → ℕ
+iv (int k) = k
+iv other = 0
+
+abbrev pub bv : Value → Bool
+bv (bool x) = x
+bv other = false
+
+abbrev pub fv : Value → Float
+fv (float x) = x
+fv other = f.to_float 0
+
+abbrev pub canon_of : Ty → Value → Value
+canon_of tint v = int (iv v)
+canon_of tbool v = bool (bv v)
+canon_of tfloat v = float (fv v)
+canon_of tnothing v = nothing
+
+pub ty-canon : (t : Ty) (v : Value) → has_ty t v ≡ true → v ≡ canon_of t v
+ty-canon tint (int k) h = refl
+ty-canon tbool (bool x) h = refl
+ty-canon tfloat (float x) h = refl
+ty-canon tnothing nothing h = refl
+ty-canon t v h = absurd (false≢true h)
+
+-- ---- The builtin a name reads as, and its calls
+
+-- The value Base gives a name (`e.base_name`), when it gives one.
+abbrev pub fn_of : List ℕ → Value
+fn_of n = elim (e.base_name n) [ | ok v ↦ v | thrown y ↦ nothing ]
+
+abbrev pub call_of : List ℕ → List Value → e.State → Outcome × e.State
+call_of n vs s = e.value_call (fn_of n) vs s
+
+-- A row holds: the name reads as a builtin, and a call of it on values of the row's types throws (not
+-- `StackOverflowError`) or gives a value of its type, and leaves the globals as they were.
+abbrev pub RowOk : List ℕ → List Ty → Ty → Type 0
+RowOk n ts t = (e.base_name n ≡ ok (fn_of n))
+  × ((vs : List Value) (s : e.State) → all_ty ts vs ≡ true
+      → (okty t (call_of n vs s).0 ≡ true) × (e.State.globals (call_of n vs s).1 ≡ e.State.globals s))
+
+-- A row of two arguments, from its call on values rebuilt from payloads.
+abbrev pub Row2 : List ℕ → Ty → Ty → Ty → Value → Value → e.State → Type 0
+Row2 n t1 t2 r x y s = (okty r (call_of n (canon_of t1 x ∷ canon_of t2 y ∷ []) s).0 ≡ true)
+  × (e.State.globals (call_of n (canon_of t1 x ∷ canon_of t2 y ∷ []) s).1 ≡ e.State.globals s)
+
+pub row-2-at : (n : List ℕ) (t1 t2 r : Ty) → ((x y : Value) (s : e.State) → Row2 n t1 t2 r x y s)
+    → (vs : List Value) (s : e.State) → all_ty (t1 ∷ t2 ∷ []) vs ≡ true
+    → (okty r (call_of n vs s).0 ≡ true) × (e.State.globals (call_of n vs s).1 ≡ e.State.globals s)
+row-2-at n t1 t2 r k (x ∷ y ∷ []) s h =
+  let ex : x ≡ canon_of t1 x = ty-canon t1 x (grind (h)) in
+  let ey : y ≡ canon_of t2 y = ty-canon t2 y (grind (h)) in
+  let ev : (x ∷ y ∷ []) ≡ (canon_of t1 x ∷ canon_of t2 y ∷ []) = grind (ex, ey) in
+  subst (λ ws. (okty r (call_of n ws s).0 ≡ true) × (e.State.globals (call_of n ws s).1 ≡ e.State.globals s)) (sym ev) (k x y s)
+row-2-at n t1 t2 r k vs s h = absurd (grind (h))
+
+pub row-2 : (n : List ℕ) (t1 t2 r : Ty) → e.base_name n ≡ ok (fn_of n)
+    → ((x y : Value) (s : e.State) → Row2 n t1 t2 r x y s) → RowOk n (t1 ∷ t2 ∷ []) r
+row-2 n t1 t2 r bn k = (bn, row-2-at n t1 t2 r k)
+
+abbrev pub Row1 : List ℕ → Ty → Ty → Value → e.State → Type 0
+Row1 n t1 r x s = (okty r (call_of n (canon_of t1 x ∷ []) s).0 ≡ true)
+  × (e.State.globals (call_of n (canon_of t1 x ∷ []) s).1 ≡ e.State.globals s)
+
+pub row-1-at : (n : List ℕ) (t1 r : Ty) → ((x : Value) (s : e.State) → Row1 n t1 r x s)
+    → (vs : List Value) (s : e.State) → all_ty (t1 ∷ []) vs ≡ true
+    → (okty r (call_of n vs s).0 ≡ true) × (e.State.globals (call_of n vs s).1 ≡ e.State.globals s)
+row-1-at n t1 r k (x ∷ []) s h =
+  let ex : x ≡ canon_of t1 x = ty-canon t1 x (grind (h)) in
+  let ev : (x ∷ []) ≡ (canon_of t1 x ∷ []) = grind (ex) in
+  subst (λ ws. (okty r (call_of n ws s).0 ≡ true) × (e.State.globals (call_of n ws s).1 ≡ e.State.globals s)) (sym ev) (k x s)
+row-1-at n t1 r k vs s h = absurd (grind (h))
+
+pub row-1 : (n : List ℕ) (t1 r : Ty) → e.base_name n ≡ ok (fn_of n)
+    → ((x : Value) (s : e.State) → Row1 n t1 r x s) → RowOk n (t1 ∷ []) r
+row-1 n t1 r bn k = (bn, row-1-at n t1 r k)
+
+-- ---- The table
+
+abbrev pub Row : Type 0
+Row = List ℕ × List Ty × Ty
+
+abbrev pub AllOk : List Row → Type 0
+AllOk [] = Unit {0}
+AllOk (r ∷ rs) = RowOk r.0 r.1 r.2 × AllOk rs
+
+-- The type of a call of `n` on arguments of types `ts`: the first row that names both.
+abbrev pub optype_in : List Row → List ℕ → List Ty → Option Ty
+optype_in [] n ts = none
+optype_in (r ∷ rs) n ts = cond (same r.0 n && tys_eq r.1 ts) (some r.2) (optype_in rs n ts)
+
+pub optype-ok : (rs : List Row) → AllOk rs → (n : List ℕ) (ts : List Ty) (t : Ty) → optype_in rs n ts ≡ some t → RowOk n ts t
+optype-ok [] ok0 n ts t h = absurd (grind (h))
+optype-ok (r ∷ rs) ok0 n ts t h =
+  elim (dec (same r.0 n && tys_eq r.1 ts)) [
+    | inl hy ↦
+        let en : r.0 ≡ n = same_bytes-same r.0 n (grind (hy)) in
+        let et : r.1 ≡ ts = tys_eq-eq r.1 ts (grind (hy)) in
+        let some-eq : some r.2 ≡ some t = grind (hy, h) in
+        let er : r.2 ≡ t = ap (λ (o : Option Ty). elim o [ | some a ↦ a | none ↦ r.2 ]) some-eq in
+        subst (λ q. RowOk n ts q) er (subst (λ q. RowOk n q r.2) et (subst (λ q. RowOk q r.1 r.2) en ok0.0))
+    | inr hn ↦ optype-ok rs ok0.1 n ts t (grind (hn, h))
+  ]
+
+-- ---- Each row, proved by computing the builtin's call on symbolic payloads
+
+pub row-plus-ii : RowOk (bytes "+") (tint ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-plus-ii = row-2 (bytes "+") tint tint tint refl (λ x y s. (refl, refl))
+pub row-plus-ib : RowOk (bytes "+") (tint ∷ tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-plus-ib = row-2 (bytes "+") tint tbool tint refl (λ x y s. (refl, refl))
+pub row-plus-if : RowOk (bytes "+") (tint ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-plus-if = row-2 (bytes "+") tint tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-plus-bi : RowOk (bytes "+") (tbool ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-plus-bi = row-2 (bytes "+") tbool tint tint refl (λ x y s. (refl, refl))
+pub row-plus-bb : RowOk (bytes "+") (tbool ∷ tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-plus-bb = row-2 (bytes "+") tbool tbool tint refl (λ x y s. (refl, refl))
+pub row-plus-bf : RowOk (bytes "+") (tbool ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-plus-bf = row-2 (bytes "+") tbool tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-plus-fi : RowOk (bytes "+") (tfloat ∷ tint ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-plus-fi = row-2 (bytes "+") tfloat tint tfloat refl (λ x y s. (refl, refl))
+pub row-plus-fb : RowOk (bytes "+") (tfloat ∷ tbool ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-plus-fb = row-2 (bytes "+") tfloat tbool tfloat refl (λ x y s. (refl, refl))
+pub row-plus-ff : RowOk (bytes "+") (tfloat ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-plus-ff = row-2 (bytes "+") tfloat tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-minus-ii : RowOk (bytes "-") (tint ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-minus-ii = row-2 (bytes "-") tint tint tint refl (λ x y s. (refl, refl))
+pub row-minus-ib : RowOk (bytes "-") (tint ∷ tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-minus-ib = row-2 (bytes "-") tint tbool tint refl (λ x y s. (refl, refl))
+pub row-minus-if : RowOk (bytes "-") (tint ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-minus-if = row-2 (bytes "-") tint tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-minus-bi : RowOk (bytes "-") (tbool ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-minus-bi = row-2 (bytes "-") tbool tint tint refl (λ x y s. (refl, refl))
+pub row-minus-bb : RowOk (bytes "-") (tbool ∷ tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-minus-bb = row-2 (bytes "-") tbool tbool tint refl (λ x y s. (refl, refl))
+pub row-minus-bf : RowOk (bytes "-") (tbool ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-minus-bf = row-2 (bytes "-") tbool tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-minus-fi : RowOk (bytes "-") (tfloat ∷ tint ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-minus-fi = row-2 (bytes "-") tfloat tint tfloat refl (λ x y s. (refl, refl))
+pub row-minus-fb : RowOk (bytes "-") (tfloat ∷ tbool ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-minus-fb = row-2 (bytes "-") tfloat tbool tfloat refl (λ x y s. (refl, refl))
+pub row-minus-ff : RowOk (bytes "-") (tfloat ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-minus-ff = row-2 (bytes "-") tfloat tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-fdiv-ii : RowOk (bytes "/") (tint ∷ tint ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-fdiv-ii = row-2 (bytes "/") tint tint tfloat refl (λ x y s. (refl, refl))
+pub row-fdiv-ib : RowOk (bytes "/") (tint ∷ tbool ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-fdiv-ib = row-2 (bytes "/") tint tbool tfloat refl (λ x y s. (refl, refl))
+pub row-fdiv-if : RowOk (bytes "/") (tint ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-fdiv-if = row-2 (bytes "/") tint tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-fdiv-bi : RowOk (bytes "/") (tbool ∷ tint ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-fdiv-bi = row-2 (bytes "/") tbool tint tfloat refl (λ x y s. (refl, refl))
+pub row-fdiv-bb : RowOk (bytes "/") (tbool ∷ tbool ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-fdiv-bb = row-2 (bytes "/") tbool tbool tfloat refl (λ x y s. (refl, refl))
+pub row-fdiv-bf : RowOk (bytes "/") (tbool ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-fdiv-bf = row-2 (bytes "/") tbool tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-fdiv-fi : RowOk (bytes "/") (tfloat ∷ tint ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-fdiv-fi = row-2 (bytes "/") tfloat tint tfloat refl (λ x y s. (refl, refl))
+pub row-fdiv-fb : RowOk (bytes "/") (tfloat ∷ tbool ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-fdiv-fb = row-2 (bytes "/") tfloat tbool tfloat refl (λ x y s. (refl, refl))
+pub row-fdiv-ff : RowOk (bytes "/") (tfloat ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-fdiv-ff = row-2 (bytes "/") tfloat tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-times-ii : RowOk (bytes "*") (tint ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-times-ii = row-2 (bytes "*") tint tint tint refl (λ x y s. (refl, refl))
+pub row-times-ib : RowOk (bytes "*") (tint ∷ tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-times-ib = row-2 (bytes "*") tint tbool tint refl (λ x y s. (refl, refl))
+pub row-times-if : RowOk (bytes "*") (tint ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-times-if = row-2 (bytes "*") tint tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-times-bi : RowOk (bytes "*") (tbool ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-times-bi = row-2 (bytes "*") tbool tint tint refl (λ x y s. (refl, refl))
+pub row-times-bb : RowOk (bytes "*") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-times-bb = row-2 (bytes "*") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-times-bf : RowOk (bytes "*") (tbool ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-times-bf = row-2 (bytes "*") tbool tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-times-fi : RowOk (bytes "*") (tfloat ∷ tint ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-times-fi = row-2 (bytes "*") tfloat tint tfloat refl (λ x y s. (refl, refl))
+pub row-times-fb : RowOk (bytes "*") (tfloat ∷ tbool ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-times-fb = row-2 (bytes "*") tfloat tbool tfloat refl (λ x y s. (refl, refl))
+pub row-times-ff : RowOk (bytes "*") (tfloat ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-times-ff = row-2 (bytes "*") tfloat tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-div-ii : RowOk (bytes "÷") (tint ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-div-ii = row-2 (bytes "÷") tint tint tint refl (λ x y s. elim (dec (eqb (iv y) 0)) [ | inl h0 ↦ elim (dec (eqb (iv x) (2 ^ 63))) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] | inr h0 ↦ elim (dec (eqb (iv x) (2 ^ 63))) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] ])
+pub row-div-ib : RowOk (bytes "÷") (tint ∷ tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-div-ib = row-2 (bytes "÷") tint tbool tint refl (λ x y s. elim (dec (bv y)) [ | inl h0 ↦ (grind (h0), grind (h0)) | inr h0 ↦ (grind (h0), grind (h0)) ])
+pub row-div-if : RowOk (bytes "÷") (tint ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-div-if = row-2 (bytes "÷") tint tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-div-bi : RowOk (bytes "÷") (tbool ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-div-bi = row-2 (bytes "÷") tbool tint tint refl (λ x y s. elim (dec (bv x)) [ | inl h0 ↦ elim (dec (eqb (iv y) 0)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] | inr h0 ↦ elim (dec (eqb (iv y) 0)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] ])
+pub row-div-bb : RowOk (bytes "÷") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-div-bb = row-2 (bytes "÷") tbool tbool tbool refl (λ x y s. elim (dec (bv x)) [ | inl h0 ↦ elim (dec (bv y)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] | inr h0 ↦ elim (dec (bv y)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] ])
+pub row-div-bf : RowOk (bytes "÷") (tbool ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-div-bf = row-2 (bytes "÷") tbool tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-div-fi : RowOk (bytes "÷") (tfloat ∷ tint ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-div-fi = row-2 (bytes "÷") tfloat tint tfloat refl (λ x y s. (refl, refl))
+pub row-div-fb : RowOk (bytes "÷") (tfloat ∷ tbool ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-div-fb = row-2 (bytes "÷") tfloat tbool tfloat refl (λ x y s. (refl, refl))
+pub row-div-ff : RowOk (bytes "÷") (tfloat ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-div-ff = row-2 (bytes "÷") tfloat tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-divn-ii : RowOk (bytes "div") (tint ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-divn-ii = row-2 (bytes "div") tint tint tint refl (λ x y s. elim (dec (eqb (iv y) 0)) [ | inl h0 ↦ elim (dec (eqb (iv x) (2 ^ 63))) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] | inr h0 ↦ elim (dec (eqb (iv x) (2 ^ 63))) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] ])
+pub row-divn-ib : RowOk (bytes "div") (tint ∷ tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-divn-ib = row-2 (bytes "div") tint tbool tint refl (λ x y s. elim (dec (bv y)) [ | inl h0 ↦ (grind (h0), grind (h0)) | inr h0 ↦ (grind (h0), grind (h0)) ])
+pub row-divn-if : RowOk (bytes "div") (tint ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-divn-if = row-2 (bytes "div") tint tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-divn-bi : RowOk (bytes "div") (tbool ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-divn-bi = row-2 (bytes "div") tbool tint tint refl (λ x y s. elim (dec (bv x)) [ | inl h0 ↦ elim (dec (eqb (iv y) 0)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] | inr h0 ↦ elim (dec (eqb (iv y) 0)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] ])
+pub row-divn-bb : RowOk (bytes "div") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-divn-bb = row-2 (bytes "div") tbool tbool tbool refl (λ x y s. elim (dec (bv x)) [ | inl h0 ↦ elim (dec (bv y)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] | inr h0 ↦ elim (dec (bv y)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] ])
+pub row-divn-bf : RowOk (bytes "div") (tbool ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-divn-bf = row-2 (bytes "div") tbool tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-divn-fi : RowOk (bytes "div") (tfloat ∷ tint ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-divn-fi = row-2 (bytes "div") tfloat tint tfloat refl (λ x y s. (refl, refl))
+pub row-divn-fb : RowOk (bytes "div") (tfloat ∷ tbool ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-divn-fb = row-2 (bytes "div") tfloat tbool tfloat refl (λ x y s. (refl, refl))
+pub row-divn-ff : RowOk (bytes "div") (tfloat ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-divn-ff = row-2 (bytes "div") tfloat tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-rem-ii : RowOk (bytes "%") (tint ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-rem-ii = row-2 (bytes "%") tint tint tint refl (λ x y s. elim (dec (eqb (iv y) 0)) [ | inl h0 ↦ (grind (h0), grind (h0)) | inr h0 ↦ (grind (h0), grind (h0)) ])
+pub row-rem-ib : RowOk (bytes "%") (tint ∷ tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-rem-ib = row-2 (bytes "%") tint tbool tint refl (λ x y s. elim (dec (bv y)) [ | inl h0 ↦ (grind (h0), grind (h0)) | inr h0 ↦ (grind (h0), grind (h0)) ])
+pub row-rem-if : RowOk (bytes "%") (tint ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-rem-if = row-2 (bytes "%") tint tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-rem-bi : RowOk (bytes "%") (tbool ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-rem-bi = row-2 (bytes "%") tbool tint tint refl (λ x y s. elim (dec (bv x)) [ | inl h0 ↦ elim (dec (eqb (iv y) 0)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] | inr h0 ↦ elim (dec (eqb (iv y) 0)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] ])
+pub row-rem-bb : RowOk (bytes "%") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-rem-bb = row-2 (bytes "%") tbool tbool tbool refl (λ x y s. elim (dec (bv x)) [ | inl h0 ↦ elim (dec (bv y)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] | inr h0 ↦ elim (dec (bv y)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] ])
+pub row-rem-bf : RowOk (bytes "%") (tbool ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-rem-bf = row-2 (bytes "%") tbool tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-rem-fi : RowOk (bytes "%") (tfloat ∷ tint ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-rem-fi = row-2 (bytes "%") tfloat tint tfloat refl (λ x y s. (refl, refl))
+pub row-rem-fb : RowOk (bytes "%") (tfloat ∷ tbool ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-rem-fb = row-2 (bytes "%") tfloat tbool tfloat refl (λ x y s. (refl, refl))
+pub row-rem-ff : RowOk (bytes "%") (tfloat ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-rem-ff = row-2 (bytes "%") tfloat tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-remn-ii : RowOk (bytes "rem") (tint ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-remn-ii = row-2 (bytes "rem") tint tint tint refl (λ x y s. elim (dec (eqb (iv y) 0)) [ | inl h0 ↦ (grind (h0), grind (h0)) | inr h0 ↦ (grind (h0), grind (h0)) ])
+pub row-remn-ib : RowOk (bytes "rem") (tint ∷ tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-remn-ib = row-2 (bytes "rem") tint tbool tint refl (λ x y s. elim (dec (bv y)) [ | inl h0 ↦ (grind (h0), grind (h0)) | inr h0 ↦ (grind (h0), grind (h0)) ])
+pub row-remn-if : RowOk (bytes "rem") (tint ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-remn-if = row-2 (bytes "rem") tint tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-remn-bi : RowOk (bytes "rem") (tbool ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-remn-bi = row-2 (bytes "rem") tbool tint tint refl (λ x y s. elim (dec (bv x)) [ | inl h0 ↦ elim (dec (eqb (iv y) 0)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] | inr h0 ↦ elim (dec (eqb (iv y) 0)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] ])
+pub row-remn-bb : RowOk (bytes "rem") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-remn-bb = row-2 (bytes "rem") tbool tbool tbool refl (λ x y s. elim (dec (bv x)) [ | inl h0 ↦ elim (dec (bv y)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] | inr h0 ↦ elim (dec (bv y)) [ | inl h1 ↦ (grind (h0, h1), grind (h0, h1)) | inr h1 ↦ (grind (h0, h1), grind (h0, h1)) ] ])
+pub row-remn-bf : RowOk (bytes "rem") (tbool ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-remn-bf = row-2 (bytes "rem") tbool tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-remn-fi : RowOk (bytes "rem") (tfloat ∷ tint ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-remn-fi = row-2 (bytes "rem") tfloat tint tfloat refl (λ x y s. (refl, refl))
+pub row-remn-fb : RowOk (bytes "rem") (tfloat ∷ tbool ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-remn-fb = row-2 (bytes "rem") tfloat tbool tfloat refl (λ x y s. (refl, refl))
+pub row-remn-ff : RowOk (bytes "rem") (tfloat ∷ tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-remn-ff = row-2 (bytes "rem") tfloat tfloat tfloat refl (λ x y s. (refl, refl))
+pub row-and-ii : RowOk (bytes "&") (tint ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-and-ii = row-2 (bytes "&") tint tint tint refl (λ x y s. (refl, refl))
+pub row-and-ib : RowOk (bytes "&") (tint ∷ tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-and-ib = row-2 (bytes "&") tint tbool tint refl (λ x y s. (refl, refl))
+pub row-and-bi : RowOk (bytes "&") (tbool ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-and-bi = row-2 (bytes "&") tbool tint tint refl (λ x y s. (refl, refl))
+pub row-and-bb : RowOk (bytes "&") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-and-bb = row-2 (bytes "&") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-or-ii : RowOk (bytes "|") (tint ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-or-ii = row-2 (bytes "|") tint tint tint refl (λ x y s. (refl, refl))
+pub row-or-ib : RowOk (bytes "|") (tint ∷ tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-or-ib = row-2 (bytes "|") tint tbool tint refl (λ x y s. (refl, refl))
+pub row-or-bi : RowOk (bytes "|") (tbool ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-or-bi = row-2 (bytes "|") tbool tint tint refl (λ x y s. (refl, refl))
+pub row-or-bb : RowOk (bytes "|") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-or-bb = row-2 (bytes "|") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-xor-ii : RowOk (bytes "xor") (tint ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-xor-ii = row-2 (bytes "xor") tint tint tint refl (λ x y s. (refl, refl))
+pub row-xor-ib : RowOk (bytes "xor") (tint ∷ tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-xor-ib = row-2 (bytes "xor") tint tbool tint refl (λ x y s. (refl, refl))
+pub row-xor-bi : RowOk (bytes "xor") (tbool ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-xor-bi = row-2 (bytes "xor") tbool tint tint refl (λ x y s. (refl, refl))
+pub row-xor-bb : RowOk (bytes "xor") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-xor-bb = row-2 (bytes "xor") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-xors-ii : RowOk (bytes "⊻") (tint ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-xors-ii = row-2 (bytes "⊻") tint tint tint refl (λ x y s. (refl, refl))
+pub row-xors-ib : RowOk (bytes "⊻") (tint ∷ tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-xors-ib = row-2 (bytes "⊻") tint tbool tint refl (λ x y s. (refl, refl))
+pub row-xors-bi : RowOk (bytes "⊻") (tbool ∷ tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-xors-bi = row-2 (bytes "⊻") tbool tint tint refl (λ x y s. (refl, refl))
+pub row-xors-bb : RowOk (bytes "⊻") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-xors-bb = row-2 (bytes "⊻") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-eq-ii : RowOk (bytes "==") (tint ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-eq-ii = row-2 (bytes "==") tint tint tbool refl (λ x y s. (refl, refl))
+pub row-eq-ib : RowOk (bytes "==") (tint ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-eq-ib = row-2 (bytes "==") tint tbool tbool refl (λ x y s. (refl, refl))
+pub row-eq-if : RowOk (bytes "==") (tint ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-eq-if = row-2 (bytes "==") tint tfloat tbool refl (λ x y s. (refl, refl))
+pub row-eq-bi : RowOk (bytes "==") (tbool ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-eq-bi = row-2 (bytes "==") tbool tint tbool refl (λ x y s. (refl, refl))
+pub row-eq-bb : RowOk (bytes "==") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-eq-bb = row-2 (bytes "==") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-eq-bf : RowOk (bytes "==") (tbool ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-eq-bf = row-2 (bytes "==") tbool tfloat tbool refl (λ x y s. (refl, refl))
+pub row-eq-fi : RowOk (bytes "==") (tfloat ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-eq-fi = row-2 (bytes "==") tfloat tint tbool refl (λ x y s. (refl, refl))
+pub row-eq-fb : RowOk (bytes "==") (tfloat ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-eq-fb = row-2 (bytes "==") tfloat tbool tbool refl (λ x y s. (refl, refl))
+pub row-eq-ff : RowOk (bytes "==") (tfloat ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-eq-ff = row-2 (bytes "==") tfloat tfloat tbool refl (λ x y s. (refl, refl))
+pub row-ne-ii : RowOk (bytes "!=") (tint ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ne-ii = row-2 (bytes "!=") tint tint tbool refl (λ x y s. (refl, refl))
+pub row-ne-ib : RowOk (bytes "!=") (tint ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ne-ib = row-2 (bytes "!=") tint tbool tbool refl (λ x y s. (refl, refl))
+pub row-ne-if : RowOk (bytes "!=") (tint ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ne-if = row-2 (bytes "!=") tint tfloat tbool refl (λ x y s. (refl, refl))
+pub row-ne-bi : RowOk (bytes "!=") (tbool ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ne-bi = row-2 (bytes "!=") tbool tint tbool refl (λ x y s. (refl, refl))
+pub row-ne-bb : RowOk (bytes "!=") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ne-bb = row-2 (bytes "!=") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-ne-bf : RowOk (bytes "!=") (tbool ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ne-bf = row-2 (bytes "!=") tbool tfloat tbool refl (λ x y s. (refl, refl))
+pub row-ne-fi : RowOk (bytes "!=") (tfloat ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ne-fi = row-2 (bytes "!=") tfloat tint tbool refl (λ x y s. (refl, refl))
+pub row-ne-fb : RowOk (bytes "!=") (tfloat ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ne-fb = row-2 (bytes "!=") tfloat tbool tbool refl (λ x y s. (refl, refl))
+pub row-ne-ff : RowOk (bytes "!=") (tfloat ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ne-ff = row-2 (bytes "!=") tfloat tfloat tbool refl (λ x y s. (refl, refl))
+pub row-nes-ii : RowOk (bytes "≠") (tint ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-nes-ii = row-2 (bytes "≠") tint tint tbool refl (λ x y s. (refl, refl))
+pub row-nes-ib : RowOk (bytes "≠") (tint ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-nes-ib = row-2 (bytes "≠") tint tbool tbool refl (λ x y s. (refl, refl))
+pub row-nes-if : RowOk (bytes "≠") (tint ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-nes-if = row-2 (bytes "≠") tint tfloat tbool refl (λ x y s. (refl, refl))
+pub row-nes-bi : RowOk (bytes "≠") (tbool ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-nes-bi = row-2 (bytes "≠") tbool tint tbool refl (λ x y s. (refl, refl))
+pub row-nes-bb : RowOk (bytes "≠") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-nes-bb = row-2 (bytes "≠") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-nes-bf : RowOk (bytes "≠") (tbool ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-nes-bf = row-2 (bytes "≠") tbool tfloat tbool refl (λ x y s. (refl, refl))
+pub row-nes-fi : RowOk (bytes "≠") (tfloat ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-nes-fi = row-2 (bytes "≠") tfloat tint tbool refl (λ x y s. (refl, refl))
+pub row-nes-fb : RowOk (bytes "≠") (tfloat ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-nes-fb = row-2 (bytes "≠") tfloat tbool tbool refl (λ x y s. (refl, refl))
+pub row-nes-ff : RowOk (bytes "≠") (tfloat ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-nes-ff = row-2 (bytes "≠") tfloat tfloat tbool refl (λ x y s. (refl, refl))
+pub row-lt-ii : RowOk (bytes "<") (tint ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-lt-ii = row-2 (bytes "<") tint tint tbool refl (λ x y s. (refl, refl))
+pub row-lt-ib : RowOk (bytes "<") (tint ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-lt-ib = row-2 (bytes "<") tint tbool tbool refl (λ x y s. (refl, refl))
+pub row-lt-if : RowOk (bytes "<") (tint ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-lt-if = row-2 (bytes "<") tint tfloat tbool refl (λ x y s. (refl, refl))
+pub row-lt-bi : RowOk (bytes "<") (tbool ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-lt-bi = row-2 (bytes "<") tbool tint tbool refl (λ x y s. (refl, refl))
+pub row-lt-bb : RowOk (bytes "<") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-lt-bb = row-2 (bytes "<") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-lt-bf : RowOk (bytes "<") (tbool ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-lt-bf = row-2 (bytes "<") tbool tfloat tbool refl (λ x y s. (refl, refl))
+pub row-lt-fi : RowOk (bytes "<") (tfloat ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-lt-fi = row-2 (bytes "<") tfloat tint tbool refl (λ x y s. (refl, refl))
+pub row-lt-fb : RowOk (bytes "<") (tfloat ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-lt-fb = row-2 (bytes "<") tfloat tbool tbool refl (λ x y s. (refl, refl))
+pub row-lt-ff : RowOk (bytes "<") (tfloat ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-lt-ff = row-2 (bytes "<") tfloat tfloat tbool refl (λ x y s. (refl, refl))
+pub row-le-ii : RowOk (bytes "<=") (tint ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-le-ii = row-2 (bytes "<=") tint tint tbool refl (λ x y s. (refl, refl))
+pub row-le-ib : RowOk (bytes "<=") (tint ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-le-ib = row-2 (bytes "<=") tint tbool tbool refl (λ x y s. (refl, refl))
+pub row-le-if : RowOk (bytes "<=") (tint ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-le-if = row-2 (bytes "<=") tint tfloat tbool refl (λ x y s. (refl, refl))
+pub row-le-bi : RowOk (bytes "<=") (tbool ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-le-bi = row-2 (bytes "<=") tbool tint tbool refl (λ x y s. (refl, refl))
+pub row-le-bb : RowOk (bytes "<=") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-le-bb = row-2 (bytes "<=") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-le-bf : RowOk (bytes "<=") (tbool ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-le-bf = row-2 (bytes "<=") tbool tfloat tbool refl (λ x y s. (refl, refl))
+pub row-le-fi : RowOk (bytes "<=") (tfloat ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-le-fi = row-2 (bytes "<=") tfloat tint tbool refl (λ x y s. (refl, refl))
+pub row-le-fb : RowOk (bytes "<=") (tfloat ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-le-fb = row-2 (bytes "<=") tfloat tbool tbool refl (λ x y s. (refl, refl))
+pub row-le-ff : RowOk (bytes "<=") (tfloat ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-le-ff = row-2 (bytes "<=") tfloat tfloat tbool refl (λ x y s. (refl, refl))
+pub row-les-ii : RowOk (bytes "≤") (tint ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-les-ii = row-2 (bytes "≤") tint tint tbool refl (λ x y s. (refl, refl))
+pub row-les-ib : RowOk (bytes "≤") (tint ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-les-ib = row-2 (bytes "≤") tint tbool tbool refl (λ x y s. (refl, refl))
+pub row-les-if : RowOk (bytes "≤") (tint ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-les-if = row-2 (bytes "≤") tint tfloat tbool refl (λ x y s. (refl, refl))
+pub row-les-bi : RowOk (bytes "≤") (tbool ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-les-bi = row-2 (bytes "≤") tbool tint tbool refl (λ x y s. (refl, refl))
+pub row-les-bb : RowOk (bytes "≤") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-les-bb = row-2 (bytes "≤") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-les-bf : RowOk (bytes "≤") (tbool ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-les-bf = row-2 (bytes "≤") tbool tfloat tbool refl (λ x y s. (refl, refl))
+pub row-les-fi : RowOk (bytes "≤") (tfloat ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-les-fi = row-2 (bytes "≤") tfloat tint tbool refl (λ x y s. (refl, refl))
+pub row-les-fb : RowOk (bytes "≤") (tfloat ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-les-fb = row-2 (bytes "≤") tfloat tbool tbool refl (λ x y s. (refl, refl))
+pub row-les-ff : RowOk (bytes "≤") (tfloat ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-les-ff = row-2 (bytes "≤") tfloat tfloat tbool refl (λ x y s. (refl, refl))
+pub row-gt-ii : RowOk (bytes ">") (tint ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-gt-ii = row-2 (bytes ">") tint tint tbool refl (λ x y s. (refl, refl))
+pub row-gt-ib : RowOk (bytes ">") (tint ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-gt-ib = row-2 (bytes ">") tint tbool tbool refl (λ x y s. (refl, refl))
+pub row-gt-if : RowOk (bytes ">") (tint ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-gt-if = row-2 (bytes ">") tint tfloat tbool refl (λ x y s. (refl, refl))
+pub row-gt-bi : RowOk (bytes ">") (tbool ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-gt-bi = row-2 (bytes ">") tbool tint tbool refl (λ x y s. (refl, refl))
+pub row-gt-bb : RowOk (bytes ">") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-gt-bb = row-2 (bytes ">") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-gt-bf : RowOk (bytes ">") (tbool ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-gt-bf = row-2 (bytes ">") tbool tfloat tbool refl (λ x y s. (refl, refl))
+pub row-gt-fi : RowOk (bytes ">") (tfloat ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-gt-fi = row-2 (bytes ">") tfloat tint tbool refl (λ x y s. (refl, refl))
+pub row-gt-fb : RowOk (bytes ">") (tfloat ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-gt-fb = row-2 (bytes ">") tfloat tbool tbool refl (λ x y s. (refl, refl))
+pub row-gt-ff : RowOk (bytes ">") (tfloat ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-gt-ff = row-2 (bytes ">") tfloat tfloat tbool refl (λ x y s. (refl, refl))
+pub row-ge-ii : RowOk (bytes ">=") (tint ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ge-ii = row-2 (bytes ">=") tint tint tbool refl (λ x y s. (refl, refl))
+pub row-ge-ib : RowOk (bytes ">=") (tint ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ge-ib = row-2 (bytes ">=") tint tbool tbool refl (λ x y s. (refl, refl))
+pub row-ge-if : RowOk (bytes ">=") (tint ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ge-if = row-2 (bytes ">=") tint tfloat tbool refl (λ x y s. (refl, refl))
+pub row-ge-bi : RowOk (bytes ">=") (tbool ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ge-bi = row-2 (bytes ">=") tbool tint tbool refl (λ x y s. (refl, refl))
+pub row-ge-bb : RowOk (bytes ">=") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ge-bb = row-2 (bytes ">=") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-ge-bf : RowOk (bytes ">=") (tbool ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ge-bf = row-2 (bytes ">=") tbool tfloat tbool refl (λ x y s. (refl, refl))
+pub row-ge-fi : RowOk (bytes ">=") (tfloat ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ge-fi = row-2 (bytes ">=") tfloat tint tbool refl (λ x y s. (refl, refl))
+pub row-ge-fb : RowOk (bytes ">=") (tfloat ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ge-fb = row-2 (bytes ">=") tfloat tbool tbool refl (λ x y s. (refl, refl))
+pub row-ge-ff : RowOk (bytes ">=") (tfloat ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ge-ff = row-2 (bytes ">=") tfloat tfloat tbool refl (λ x y s. (refl, refl))
+pub row-ges-ii : RowOk (bytes "≥") (tint ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ges-ii = row-2 (bytes "≥") tint tint tbool refl (λ x y s. (refl, refl))
+pub row-ges-ib : RowOk (bytes "≥") (tint ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ges-ib = row-2 (bytes "≥") tint tbool tbool refl (λ x y s. (refl, refl))
+pub row-ges-if : RowOk (bytes "≥") (tint ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ges-if = row-2 (bytes "≥") tint tfloat tbool refl (λ x y s. (refl, refl))
+pub row-ges-bi : RowOk (bytes "≥") (tbool ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ges-bi = row-2 (bytes "≥") tbool tint tbool refl (λ x y s. (refl, refl))
+pub row-ges-bb : RowOk (bytes "≥") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ges-bb = row-2 (bytes "≥") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-ges-bf : RowOk (bytes "≥") (tbool ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ges-bf = row-2 (bytes "≥") tbool tfloat tbool refl (λ x y s. (refl, refl))
+pub row-ges-fi : RowOk (bytes "≥") (tfloat ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ges-fi = row-2 (bytes "≥") tfloat tint tbool refl (λ x y s. (refl, refl))
+pub row-ges-fb : RowOk (bytes "≥") (tfloat ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ges-fb = row-2 (bytes "≥") tfloat tbool tbool refl (λ x y s. (refl, refl))
+pub row-ges-ff : RowOk (bytes "≥") (tfloat ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-ges-ff = row-2 (bytes "≥") tfloat tfloat tbool refl (λ x y s. (refl, refl))
+pub row-egal-ii : RowOk (bytes "===") (tint ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-egal-ii = row-2 (bytes "===") tint tint tbool refl (λ x y s. (refl, refl))
+pub row-egal-ib : RowOk (bytes "===") (tint ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-egal-ib = row-2 (bytes "===") tint tbool tbool refl (λ x y s. (refl, refl))
+pub row-egal-if : RowOk (bytes "===") (tint ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-egal-if = row-2 (bytes "===") tint tfloat tbool refl (λ x y s. (refl, refl))
+pub row-egal-bi : RowOk (bytes "===") (tbool ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-egal-bi = row-2 (bytes "===") tbool tint tbool refl (λ x y s. (refl, refl))
+pub row-egal-bb : RowOk (bytes "===") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-egal-bb = row-2 (bytes "===") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-egal-bf : RowOk (bytes "===") (tbool ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-egal-bf = row-2 (bytes "===") tbool tfloat tbool refl (λ x y s. (refl, refl))
+pub row-egal-fi : RowOk (bytes "===") (tfloat ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-egal-fi = row-2 (bytes "===") tfloat tint tbool refl (λ x y s. (refl, refl))
+pub row-egal-fb : RowOk (bytes "===") (tfloat ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-egal-fb = row-2 (bytes "===") tfloat tbool tbool refl (λ x y s. (refl, refl))
+pub row-egal-ff : RowOk (bytes "===") (tfloat ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-egal-ff = row-2 (bytes "===") tfloat tfloat tbool refl (λ x y s. (refl, refl))
+pub row-negal-ii : RowOk (bytes "!==") (tint ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-negal-ii = row-2 (bytes "!==") tint tint tbool refl (λ x y s. (refl, refl))
+pub row-negal-ib : RowOk (bytes "!==") (tint ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-negal-ib = row-2 (bytes "!==") tint tbool tbool refl (λ x y s. (refl, refl))
+pub row-negal-if : RowOk (bytes "!==") (tint ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-negal-if = row-2 (bytes "!==") tint tfloat tbool refl (λ x y s. (refl, refl))
+pub row-negal-bi : RowOk (bytes "!==") (tbool ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-negal-bi = row-2 (bytes "!==") tbool tint tbool refl (λ x y s. (refl, refl))
+pub row-negal-bb : RowOk (bytes "!==") (tbool ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-negal-bb = row-2 (bytes "!==") tbool tbool tbool refl (λ x y s. (refl, refl))
+pub row-negal-bf : RowOk (bytes "!==") (tbool ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-negal-bf = row-2 (bytes "!==") tbool tfloat tbool refl (λ x y s. (refl, refl))
+pub row-negal-fi : RowOk (bytes "!==") (tfloat ∷ tint ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-negal-fi = row-2 (bytes "!==") tfloat tint tbool refl (λ x y s. (refl, refl))
+pub row-negal-fb : RowOk (bytes "!==") (tfloat ∷ tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-negal-fb = row-2 (bytes "!==") tfloat tbool tbool refl (λ x y s. (refl, refl))
+pub row-negal-ff : RowOk (bytes "!==") (tfloat ∷ tfloat ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-negal-ff = row-2 (bytes "!==") tfloat tfloat tbool refl (λ x y s. (refl, refl))
+pub row-neg-i : RowOk (bytes "-") (tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-neg-i = row-1 (bytes "-") tint tint refl (λ x s. (refl, refl))
+pub row-neg-b : RowOk (bytes "-") (tbool ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-neg-b = row-1 (bytes "-") tbool tint refl (λ x s. (refl, refl))
+pub row-neg-f : RowOk (bytes "-") (tfloat ∷ []) tfloat
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-neg-f = row-1 (bytes "-") tfloat tfloat refl (λ x s. (refl, refl))
+pub row-not-b : RowOk (bytes "!") (tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-not-b = row-1 (bytes "!") tbool tbool refl (λ x s. (refl, refl))
+pub row-bnot-i : RowOk (bytes "~") (tint ∷ []) tint
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-bnot-i = row-1 (bytes "~") tint tint refl (λ x s. (refl, refl))
+pub row-bnot-b : RowOk (bytes "~") (tbool ∷ []) tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-bnot-b = row-1 (bytes "~") tbool tbool refl (λ x s. (refl, refl))
+pub row-println-i : RowOk (bytes "println") (tint ∷ []) tnothing
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-println-i = row-1 (bytes "println") tint tnothing refl (λ x s. (refl, refl))
+pub row-println-b : RowOk (bytes "println") (tbool ∷ []) tnothing
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-println-b = row-1 (bytes "println") tbool tnothing refl (λ x s. (refl, refl))
+pub row-println-f : RowOk (bytes "println") (tfloat ∷ []) tnothing
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-println-f = row-1 (bytes "println") tfloat tnothing refl (λ x s. (refl, refl))
+pub row-println-n : RowOk (bytes "println") (tnothing ∷ []) tnothing
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-println-n = row-1 (bytes "println") tnothing tnothing refl (λ x s. (refl, refl))
+pub row-print-i : RowOk (bytes "print") (tint ∷ []) tnothing
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-print-i = row-1 (bytes "print") tint tnothing refl (λ x s. (refl, refl))
+pub row-print-b : RowOk (bytes "print") (tbool ∷ []) tnothing
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-print-b = row-1 (bytes "print") tbool tnothing refl (λ x s. (refl, refl))
+pub row-print-f : RowOk (bytes "print") (tfloat ∷ []) tnothing
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-print-f = row-1 (bytes "print") tfloat tnothing refl (λ x s. (refl, refl))
+pub row-print-n : RowOk (bytes "print") (tnothing ∷ []) tnothing
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater
+row-print-n = row-1 (bytes "print") tnothing tnothing refl (λ x s. (refl, refl))
+-- The rows, in order.
+abbrev pub table : List Row
+table =
+  (bytes "+", (tint ∷ tint ∷ []), tint)
+  ∷ (bytes "+", (tint ∷ tbool ∷ []), tint)
+  ∷ (bytes "+", (tint ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "+", (tbool ∷ tint ∷ []), tint)
+  ∷ (bytes "+", (tbool ∷ tbool ∷ []), tint)
+  ∷ (bytes "+", (tbool ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "+", (tfloat ∷ tint ∷ []), tfloat)
+  ∷ (bytes "+", (tfloat ∷ tbool ∷ []), tfloat)
+  ∷ (bytes "+", (tfloat ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "-", (tint ∷ tint ∷ []), tint)
+  ∷ (bytes "-", (tint ∷ tbool ∷ []), tint)
+  ∷ (bytes "-", (tint ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "-", (tbool ∷ tint ∷ []), tint)
+  ∷ (bytes "-", (tbool ∷ tbool ∷ []), tint)
+  ∷ (bytes "-", (tbool ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "-", (tfloat ∷ tint ∷ []), tfloat)
+  ∷ (bytes "-", (tfloat ∷ tbool ∷ []), tfloat)
+  ∷ (bytes "-", (tfloat ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "/", (tint ∷ tint ∷ []), tfloat)
+  ∷ (bytes "/", (tint ∷ tbool ∷ []), tfloat)
+  ∷ (bytes "/", (tint ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "/", (tbool ∷ tint ∷ []), tfloat)
+  ∷ (bytes "/", (tbool ∷ tbool ∷ []), tfloat)
+  ∷ (bytes "/", (tbool ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "/", (tfloat ∷ tint ∷ []), tfloat)
+  ∷ (bytes "/", (tfloat ∷ tbool ∷ []), tfloat)
+  ∷ (bytes "/", (tfloat ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "*", (tint ∷ tint ∷ []), tint)
+  ∷ (bytes "*", (tint ∷ tbool ∷ []), tint)
+  ∷ (bytes "*", (tint ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "*", (tbool ∷ tint ∷ []), tint)
+  ∷ (bytes "*", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "*", (tbool ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "*", (tfloat ∷ tint ∷ []), tfloat)
+  ∷ (bytes "*", (tfloat ∷ tbool ∷ []), tfloat)
+  ∷ (bytes "*", (tfloat ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "÷", (tint ∷ tint ∷ []), tint)
+  ∷ (bytes "÷", (tint ∷ tbool ∷ []), tint)
+  ∷ (bytes "÷", (tint ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "÷", (tbool ∷ tint ∷ []), tint)
+  ∷ (bytes "÷", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "÷", (tbool ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "÷", (tfloat ∷ tint ∷ []), tfloat)
+  ∷ (bytes "÷", (tfloat ∷ tbool ∷ []), tfloat)
+  ∷ (bytes "÷", (tfloat ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "div", (tint ∷ tint ∷ []), tint)
+  ∷ (bytes "div", (tint ∷ tbool ∷ []), tint)
+  ∷ (bytes "div", (tint ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "div", (tbool ∷ tint ∷ []), tint)
+  ∷ (bytes "div", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "div", (tbool ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "div", (tfloat ∷ tint ∷ []), tfloat)
+  ∷ (bytes "div", (tfloat ∷ tbool ∷ []), tfloat)
+  ∷ (bytes "div", (tfloat ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "%", (tint ∷ tint ∷ []), tint)
+  ∷ (bytes "%", (tint ∷ tbool ∷ []), tint)
+  ∷ (bytes "%", (tint ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "%", (tbool ∷ tint ∷ []), tint)
+  ∷ (bytes "%", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "%", (tbool ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "%", (tfloat ∷ tint ∷ []), tfloat)
+  ∷ (bytes "%", (tfloat ∷ tbool ∷ []), tfloat)
+  ∷ (bytes "%", (tfloat ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "rem", (tint ∷ tint ∷ []), tint)
+  ∷ (bytes "rem", (tint ∷ tbool ∷ []), tint)
+  ∷ (bytes "rem", (tint ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "rem", (tbool ∷ tint ∷ []), tint)
+  ∷ (bytes "rem", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "rem", (tbool ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "rem", (tfloat ∷ tint ∷ []), tfloat)
+  ∷ (bytes "rem", (tfloat ∷ tbool ∷ []), tfloat)
+  ∷ (bytes "rem", (tfloat ∷ tfloat ∷ []), tfloat)
+  ∷ (bytes "&", (tint ∷ tint ∷ []), tint)
+  ∷ (bytes "&", (tint ∷ tbool ∷ []), tint)
+  ∷ (bytes "&", (tbool ∷ tint ∷ []), tint)
+  ∷ (bytes "&", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "|", (tint ∷ tint ∷ []), tint)
+  ∷ (bytes "|", (tint ∷ tbool ∷ []), tint)
+  ∷ (bytes "|", (tbool ∷ tint ∷ []), tint)
+  ∷ (bytes "|", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "xor", (tint ∷ tint ∷ []), tint)
+  ∷ (bytes "xor", (tint ∷ tbool ∷ []), tint)
+  ∷ (bytes "xor", (tbool ∷ tint ∷ []), tint)
+  ∷ (bytes "xor", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "⊻", (tint ∷ tint ∷ []), tint)
+  ∷ (bytes "⊻", (tint ∷ tbool ∷ []), tint)
+  ∷ (bytes "⊻", (tbool ∷ tint ∷ []), tint)
+  ∷ (bytes "⊻", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "==", (tint ∷ tint ∷ []), tbool)
+  ∷ (bytes "==", (tint ∷ tbool ∷ []), tbool)
+  ∷ (bytes "==", (tint ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "==", (tbool ∷ tint ∷ []), tbool)
+  ∷ (bytes "==", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "==", (tbool ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "==", (tfloat ∷ tint ∷ []), tbool)
+  ∷ (bytes "==", (tfloat ∷ tbool ∷ []), tbool)
+  ∷ (bytes "==", (tfloat ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "!=", (tint ∷ tint ∷ []), tbool)
+  ∷ (bytes "!=", (tint ∷ tbool ∷ []), tbool)
+  ∷ (bytes "!=", (tint ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "!=", (tbool ∷ tint ∷ []), tbool)
+  ∷ (bytes "!=", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "!=", (tbool ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "!=", (tfloat ∷ tint ∷ []), tbool)
+  ∷ (bytes "!=", (tfloat ∷ tbool ∷ []), tbool)
+  ∷ (bytes "!=", (tfloat ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "≠", (tint ∷ tint ∷ []), tbool)
+  ∷ (bytes "≠", (tint ∷ tbool ∷ []), tbool)
+  ∷ (bytes "≠", (tint ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "≠", (tbool ∷ tint ∷ []), tbool)
+  ∷ (bytes "≠", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "≠", (tbool ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "≠", (tfloat ∷ tint ∷ []), tbool)
+  ∷ (bytes "≠", (tfloat ∷ tbool ∷ []), tbool)
+  ∷ (bytes "≠", (tfloat ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "<", (tint ∷ tint ∷ []), tbool)
+  ∷ (bytes "<", (tint ∷ tbool ∷ []), tbool)
+  ∷ (bytes "<", (tint ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "<", (tbool ∷ tint ∷ []), tbool)
+  ∷ (bytes "<", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "<", (tbool ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "<", (tfloat ∷ tint ∷ []), tbool)
+  ∷ (bytes "<", (tfloat ∷ tbool ∷ []), tbool)
+  ∷ (bytes "<", (tfloat ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "<=", (tint ∷ tint ∷ []), tbool)
+  ∷ (bytes "<=", (tint ∷ tbool ∷ []), tbool)
+  ∷ (bytes "<=", (tint ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "<=", (tbool ∷ tint ∷ []), tbool)
+  ∷ (bytes "<=", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "<=", (tbool ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "<=", (tfloat ∷ tint ∷ []), tbool)
+  ∷ (bytes "<=", (tfloat ∷ tbool ∷ []), tbool)
+  ∷ (bytes "<=", (tfloat ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "≤", (tint ∷ tint ∷ []), tbool)
+  ∷ (bytes "≤", (tint ∷ tbool ∷ []), tbool)
+  ∷ (bytes "≤", (tint ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "≤", (tbool ∷ tint ∷ []), tbool)
+  ∷ (bytes "≤", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "≤", (tbool ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "≤", (tfloat ∷ tint ∷ []), tbool)
+  ∷ (bytes "≤", (tfloat ∷ tbool ∷ []), tbool)
+  ∷ (bytes "≤", (tfloat ∷ tfloat ∷ []), tbool)
+  ∷ (bytes ">", (tint ∷ tint ∷ []), tbool)
+  ∷ (bytes ">", (tint ∷ tbool ∷ []), tbool)
+  ∷ (bytes ">", (tint ∷ tfloat ∷ []), tbool)
+  ∷ (bytes ">", (tbool ∷ tint ∷ []), tbool)
+  ∷ (bytes ">", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes ">", (tbool ∷ tfloat ∷ []), tbool)
+  ∷ (bytes ">", (tfloat ∷ tint ∷ []), tbool)
+  ∷ (bytes ">", (tfloat ∷ tbool ∷ []), tbool)
+  ∷ (bytes ">", (tfloat ∷ tfloat ∷ []), tbool)
+  ∷ (bytes ">=", (tint ∷ tint ∷ []), tbool)
+  ∷ (bytes ">=", (tint ∷ tbool ∷ []), tbool)
+  ∷ (bytes ">=", (tint ∷ tfloat ∷ []), tbool)
+  ∷ (bytes ">=", (tbool ∷ tint ∷ []), tbool)
+  ∷ (bytes ">=", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes ">=", (tbool ∷ tfloat ∷ []), tbool)
+  ∷ (bytes ">=", (tfloat ∷ tint ∷ []), tbool)
+  ∷ (bytes ">=", (tfloat ∷ tbool ∷ []), tbool)
+  ∷ (bytes ">=", (tfloat ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "≥", (tint ∷ tint ∷ []), tbool)
+  ∷ (bytes "≥", (tint ∷ tbool ∷ []), tbool)
+  ∷ (bytes "≥", (tint ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "≥", (tbool ∷ tint ∷ []), tbool)
+  ∷ (bytes "≥", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "≥", (tbool ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "≥", (tfloat ∷ tint ∷ []), tbool)
+  ∷ (bytes "≥", (tfloat ∷ tbool ∷ []), tbool)
+  ∷ (bytes "≥", (tfloat ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "===", (tint ∷ tint ∷ []), tbool)
+  ∷ (bytes "===", (tint ∷ tbool ∷ []), tbool)
+  ∷ (bytes "===", (tint ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "===", (tbool ∷ tint ∷ []), tbool)
+  ∷ (bytes "===", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "===", (tbool ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "===", (tfloat ∷ tint ∷ []), tbool)
+  ∷ (bytes "===", (tfloat ∷ tbool ∷ []), tbool)
+  ∷ (bytes "===", (tfloat ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "!==", (tint ∷ tint ∷ []), tbool)
+  ∷ (bytes "!==", (tint ∷ tbool ∷ []), tbool)
+  ∷ (bytes "!==", (tint ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "!==", (tbool ∷ tint ∷ []), tbool)
+  ∷ (bytes "!==", (tbool ∷ tbool ∷ []), tbool)
+  ∷ (bytes "!==", (tbool ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "!==", (tfloat ∷ tint ∷ []), tbool)
+  ∷ (bytes "!==", (tfloat ∷ tbool ∷ []), tbool)
+  ∷ (bytes "!==", (tfloat ∷ tfloat ∷ []), tbool)
+  ∷ (bytes "-", (tint ∷ []), tint)
+  ∷ (bytes "-", (tbool ∷ []), tint)
+  ∷ (bytes "-", (tfloat ∷ []), tfloat)
+  ∷ (bytes "!", (tbool ∷ []), tbool)
+  ∷ (bytes "~", (tint ∷ []), tint)
+  ∷ (bytes "~", (tbool ∷ []), tbool)
+  ∷ (bytes "println", (tint ∷ []), tnothing)
+  ∷ (bytes "println", (tbool ∷ []), tnothing)
+  ∷ (bytes "println", (tfloat ∷ []), tnothing)
+  ∷ (bytes "println", (tnothing ∷ []), tnothing)
+  ∷ (bytes "print", (tint ∷ []), tnothing)
+  ∷ (bytes "print", (tbool ∷ []), tnothing)
+  ∷ (bytes "print", (tfloat ∷ []), tnothing)
+  ∷ (bytes "print", (tnothing ∷ []), tnothing)
+  ∷ []
+pub table-ok : AllOk table
+table-ok = (row-plus-ii, (row-plus-ib, (row-plus-if, (row-plus-bi, (row-plus-bb, (row-plus-bf, (row-plus-fi, (row-plus-fb, (row-plus-ff, (row-minus-ii, (row-minus-ib, (row-minus-if, (row-minus-bi, (row-minus-bb, (row-minus-bf, (row-minus-fi, (row-minus-fb, (row-minus-ff, (row-fdiv-ii, (row-fdiv-ib, (row-fdiv-if, (row-fdiv-bi, (row-fdiv-bb, (row-fdiv-bf, (row-fdiv-fi, (row-fdiv-fb, (row-fdiv-ff, (row-times-ii, (row-times-ib, (row-times-if, (row-times-bi, (row-times-bb, (row-times-bf, (row-times-fi, (row-times-fb, (row-times-ff, (row-div-ii, (row-div-ib, (row-div-if, (row-div-bi, (row-div-bb, (row-div-bf, (row-div-fi, (row-div-fb, (row-div-ff, (row-divn-ii, (row-divn-ib, (row-divn-if, (row-divn-bi, (row-divn-bb, (row-divn-bf, (row-divn-fi, (row-divn-fb, (row-divn-ff, (row-rem-ii, (row-rem-ib, (row-rem-if, (row-rem-bi, (row-rem-bb, (row-rem-bf, (row-rem-fi, (row-rem-fb, (row-rem-ff, (row-remn-ii, (row-remn-ib, (row-remn-if, (row-remn-bi, (row-remn-bb, (row-remn-bf, (row-remn-fi, (row-remn-fb, (row-remn-ff, (row-and-ii, (row-and-ib, (row-and-bi, (row-and-bb, (row-or-ii, (row-or-ib, (row-or-bi, (row-or-bb, (row-xor-ii, (row-xor-ib, (row-xor-bi, (row-xor-bb, (row-xors-ii, (row-xors-ib, (row-xors-bi, (row-xors-bb, (row-eq-ii, (row-eq-ib, (row-eq-if, (row-eq-bi, (row-eq-bb, (row-eq-bf, (row-eq-fi, (row-eq-fb, (row-eq-ff, (row-ne-ii, (row-ne-ib, (row-ne-if, (row-ne-bi, (row-ne-bb, (row-ne-bf, (row-ne-fi, (row-ne-fb, (row-ne-ff, (row-nes-ii, (row-nes-ib, (row-nes-if, (row-nes-bi, (row-nes-bb, (row-nes-bf, (row-nes-fi, (row-nes-fb, (row-nes-ff, (row-lt-ii, (row-lt-ib, (row-lt-if, (row-lt-bi, (row-lt-bb, (row-lt-bf, (row-lt-fi, (row-lt-fb, (row-lt-ff, (row-le-ii, (row-le-ib, (row-le-if, (row-le-bi, (row-le-bb, (row-le-bf, (row-le-fi, (row-le-fb, (row-le-ff, (row-les-ii, (row-les-ib, (row-les-if, (row-les-bi, (row-les-bb, (row-les-bf, (row-les-fi, (row-les-fb, (row-les-ff, (row-gt-ii, (row-gt-ib, (row-gt-if, (row-gt-bi, (row-gt-bb, (row-gt-bf, (row-gt-fi, (row-gt-fb, (row-gt-ff, (row-ge-ii, (row-ge-ib, (row-ge-if, (row-ge-bi, (row-ge-bb, (row-ge-bf, (row-ge-fi, (row-ge-fb, (row-ge-ff, (row-ges-ii, (row-ges-ib, (row-ges-if, (row-ges-bi, (row-ges-bb, (row-ges-bf, (row-ges-fi, (row-ges-fb, (row-ges-ff, (row-egal-ii, (row-egal-ib, (row-egal-if, (row-egal-bi, (row-egal-bb, (row-egal-bf, (row-egal-fi, (row-egal-fb, (row-egal-ff, (row-negal-ii, (row-negal-ib, (row-negal-if, (row-negal-bi, (row-negal-bb, (row-negal-bf, (row-negal-fi, (row-negal-fb, (row-negal-ff, (row-neg-i, (row-neg-b, (row-neg-f, (row-not-b, (row-bnot-i, (row-bnot-b, (row-println-i, (row-println-b, (row-println-f, (row-println-n, (row-print-i, (row-print-b, (row-print-f, (row-print-n, tt)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+

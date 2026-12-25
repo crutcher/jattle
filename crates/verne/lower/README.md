@@ -358,6 +358,18 @@ value `R` accepts. `same-run` shows two "every fuel past `k`" claims name one va
 turns a claim like `greater` into stability (`greater-stable`). `and-unstable` shows `n > 0 && n`
 stable for neither `Int64` nor `Bool`, from its runs at `n = 5` and `n = 0`.
 
+### A type checker over M4 (`proofs/Check.antt`, #2127)
+
+A checker whose every accepted statement is `Stable` (design on #2127). Its first part is the table of
+builtin calls: a row names a builtin, its arguments' types over `Int64`, `Bool`, `Float64` and
+`Nothing`, and the call's type, as Julia 1.14.0-rc1's `Base.return_types` gives it. `RowOk` says
+`eval`'s builtin agrees: on values of those types the call throws (never `StackOverflowError`) or gives
+a value of the row's type, and leaves Main's globals as they were. `table-ok` proves all 201 rows, each
+by computing the call on symbolic payloads (`row-2`, `row-1`); the divisions split on a zero divisor
+and on `typemin ÷ -1` first. `optype-ok` gives the row `optype_in` finds. The rows were written
+from the Julia probe by a script, quoted in the PR that added them; Verne's binary printed what
+Julia printed for each row on 1045 sample calls.
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
