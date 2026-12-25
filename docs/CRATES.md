@@ -40,9 +40,11 @@ is limited after the crates it calls. `tools/typescript/src/limits.ts` checks th
 The marks are claims, so a library's ledger has a `CRATE.marks` row (`proved: `marks``, which
 `proof_ledger.ts` checks against the root), and the stack's claims rest on them (`stack.never_panics`).
 `proof_ledger.ts` refuses a crate's ledger without that row, or with another status in it (`open: #N`
-is allowed while the root lacks a mark), so the id can't name another claim (#1096). The libraries
-under `tests/` (the drivers' `driver`, the conformance checkers) have no ledger, and the tool reads
-none there: no claim of the stack rests on them, and what they prove is their build's.
+is allowed while the root lacks a mark), so the id can't name another claim (#1096). A library or
+driver under `tests/` keeps a ledger if it opts in by having a `PROOFS.md` (#1096): the tool then reads
+it as a crate named by its target (`bigint_driver.marks`, in `tests/drivers/bigint`), checks its rows,
+asks for its marks row, and `--missing` asks for a row for each of its public contracts. The proved
+drivers and their shared `driver` have one; a package without the file is not read.
 
 ## Tests
 
