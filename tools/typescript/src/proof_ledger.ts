@@ -6,15 +6,19 @@
  *     bun tools/typescript/src/proof_ledger.ts --claim ID   one claim, and everything it rests on
  *     bun tools/typescript/src/proof_ledger.ts --missing    the contracts no ledger row cites: each crate's
  *                                                           public Rattle functions with an `ensures` (not
- *                                                           tests, not drivers)
+ *                                                           tests, not a crate's `driver` package), and
+ *                                                           each opted-in test library's
  *     bun tools/typescript/src/proof_ledger.ts --missing --since REF
  *                                                           only those added since the git revision REF
  *                                                           (presubmit warns of these for `origin/main`: a
  *                                                           new public contract wants a row, or a reason it
  *                                                           needs none)
  *
- * A ledger is `crates/GROUP/NAME/PROOFS.md`, or `docs/PROOFS.md` for the stack. Its claims are the rows
- * of a table with the columns `Id | Claim | Status | Rests on`:
+ * A ledger is `crates/GROUP/NAME/PROOFS.md`, or `docs/PROOFS.md` for the stack. A library or driver under
+ * `tests/` (a package with a `rattle_library` or `rattle_binary` and a `src/`) has one if it opts in by
+ * having the file, `tests/drivers/bigint/PROOFS.md`, and is then read as a crate named by its target,
+ * `bigint_driver` (#1096). Its claims are the rows of a table with the columns `Id | Claim | Status |
+ * Rests on`:
  *
  * | Id | Claim | Status | Rests on |
  * |---|---|---|---|
@@ -46,6 +50,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { crateDirs } from "../lib/crate_dirs.ts";
+import { type Crate, crates as packages } from "../lib/crate_size.ts";
 import { comparePaths, pyStrip, ROOT, SPACE, splitLines, walk, WORD } from "../lib/toolkit.ts";
 
 /** The order of strength, strongest first. */
@@ -164,8 +169,36 @@ export function parseLedger(path: string, text: string): { claims: Claim[]; erro
 }
 
 /**
+ * The libraries and drivers under `tests/` that keep a ledger (#1096): each package of `found` under
+ * `tests/` that has a `PROOFS.md`, by its target's name, which is the prefix of its ledger's ids
+ * (`bigint_driver.marks`). Having the file opts a package in: its claims are counted, checked as a
+ * crate's are, and `--missing` asks for a row for each of its contracts.
+ */
+export function testLibraries(root: string, found: Crate[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const { pkg, target } of [...found].sort((a, b) => comparePaths(a.pkg, b.pkg))) {
+    if (pkg.split("/")[0] !== "tests" || !existsSync(join(root, pkg, "PROOFS.md"))) continue;
+    const had = out.get(target);
+    if (had !== undefined) throw new Error(`two ledgers' packages named ${target}: ${had} and ${pkg}`);
+    out.set(target, pkg);
+  }
+  return out;
+}
+
+/** Every package with a ledger to read: the crates (`crate_dirs`), then the test libraries that opt in. */
+export function ledgerDirs(root: string = ROOT): Map<string, string> {
+  const out = new Map(crateDirs(root));
+  for (const [name, pkg] of testLibraries(root, packages(root))) {
+    const had = out.get(name);
+    if (had !== undefined) throw new Error(`a crate and a test library are both named ${name}: ${had} and ${pkg}`);
+    out.set(name, pkg);
+  }
+  return out;
+}
+
+/**
  * The repository a run reads: its root, and each crate's directory relative to it, by name (#778;
- * `crate_dirs`', unless a test gives its own). It keeps each file's text, so make a new one after a
+ * `ledgerDirs`', unless a test gives its own: the crates and the test libraries with a ledger). It keeps each file's text, so make a new one after a
  * file changes.
  */
 export class Repo {
@@ -174,7 +207,7 @@ export class Repo {
 
   constructor(
     readonly root: string = ROOT,
-    readonly crates: Map<string, string> = crateDirs(),
+    readonly crates: Map<string, string> = ledgerDirs(root),
   ) {}
 
   rel(crate: string): string {
