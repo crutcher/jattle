@@ -1,10 +1,12 @@
 //! The lexer's unit tests, written with the token matchers, and the matchers' own tests.
 
 use super::{kind_is, lex, text_is, tok, Piece};
-use super::tree::{green_of, green_text, tree_is};
+use super::julia::{bytes, julia_token, own_kind};
+use super::tree::{green, green_of, green_text, tree_is, untokenize, Line};
 use expect::{contains_substring, each, elements_are, ends_with, eq, failure_at, starts_with, has_len, none, not, some, Matcher, Show, Text, verify_that_why, expect_that_pure, Env, Failure, Log, Rng};
 use lexer::scan::is_identifier;
 use lexer::token::Kind;
+use syntax::tree::{Head, Node};
 
 // ---- The lexer
 
@@ -390,11 +392,185 @@ fn a_tree_failure_shows_the_smallest_subtree() -> u8
         start.push(b"verify_that_why!(tree, tree_is(expected_tree))");
         expect_that_pure!(log, why.bytes(), starts_with(start.bytes()));
         let mut expected = Text::new();
-        expected.push(b"\n  Expected: is the tree\n        toplevel\t5\t1\n          call\t5\t5\n            Identifier\t1\n            Whitespace-t\t1\n            Identifier\t1\n            Whitespace-t\t1\n            Integer\t1\n    Actual: ");
-        // The text from "Expected" on.
+        expected.push(b"\n  Expected: is the tree\n        toplevel\t5\t1\n          call\t5\t5\n            Identifier\t1\n            Whitespace-t\t1\n            Identifier\t1\n            Whitespace-t\t1\n            Integer\t1\n    Actual: \n        toplevel\t5\t1\n          call-i\t5\t5\n            Identifier\t1\n            Whitespace-t\t1\n            Identifier\t1\n            Whitespace-t\t1\n            Integer\t1,\n      which differs at line 1");
+        // The text from "Expected" on, with the actual tree a line each (`Line`'s `show_list`).
         expect_that_pure!(log, why.bytes(), contains_substring(expected.bytes()));
         expect_that_pure!(log, why.bytes(), ends_with(b"which differs at line 1, in the subtree\n          call-i\t5\t5\n            Identifier\t1\n            Whitespace-t\t1\n            Identifier\t1\n            Whitespace-t\t1\n            Integer\t1\n      where the expected tree has\n          call\t5\t5\n            Identifier\t1\n            Whitespace-t\t1\n            Identifier\t1\n            Whitespace-t\t1\n            Integer\t1"));
             Ok(())
+    }).finish()
+}
+
+/// `tree_is`'s explanation at its edges: a tree that stops early, or runs on, shows `(nothing)` on
+/// the side that has no line there; a tree that is the one expected says so (under `not`); a tree
+/// that differs at its root shows all of it; and the subtree of the line that differs stops at that
+/// line's next sibling.
+#[test]
+#[partial]
+fn a_tree_failure_at_its_edges() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let root = green_text(b"toplevel\t1\t1\n");
+        let whole = green_text(b"toplevel\t1\t1\n  Identifier\t1\n");
+        let mut short = Text::new();
+        verify_that_why!(&mut short, root.clone(), tree_is(whole.clone()));
+        expect_that_pure!(log, short.bytes(), ends_with(b"which differs at line 1, in the subtree\n        (nothing)\n      where the expected tree has\n          Identifier\t1"));
+        let mut long = Text::new();
+        verify_that_why!(&mut long, whole.clone(), tree_is(root.clone()));
+        expect_that_pure!(log, long.bytes(), ends_with(b"which differs at line 1, in the subtree\n          Identifier\t1\n      where the expected tree has\n        (nothing)"));
+        let mut at_root = Text::new();
+        verify_that_why!(&mut at_root, whole.clone(), tree_is(green_text(b"block\t1\t1\n  Identifier\t1\n")));
+        expect_that_pure!(log, at_root.bytes(), ends_with(b"which differs at line 0, in the subtree\n        toplevel\t1\t1\n          Identifier\t1\n      where the expected tree has\n        block\t1\t1\n          Identifier\t1"));
+        let mut same = Text::new();
+        verify_that_why!(&mut same, whole.clone(), not(tree_is(whole.clone())));
+        expect_that_pure!(log, same.bytes(), ends_with(b"which is the tree"));
+        let mut sibling = Text::new();
+        verify_that_why!(&mut sibling, green_text(b"toplevel\t2\t2\n  Identifier\t1\n  Integer\t1\n"), tree_is(green_text(b"toplevel\t2\t2\n  Integer\t1\n  Integer\t1\n")));
+        expect_that_pure!(log, sibling.bytes(), ends_with(b"which differs at line 1, in the subtree\n          Identifier\t1\n      where the expected tree has\n          Integer\t1"));
+        Ok(())
+    }).finish()
+}
+
+/// `green_text` reads an indent of any width (half of it is the depth), a line with no span (0), and
+/// every digit of a span and of a count of children.
+#[test]
+#[partial]
+fn green_text_reads_each_field() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut want: Vec<Line> = Vec::new();
+        want.push(Line { depth: 0, head: b"a".to_vec(), span: 0, children: None });
+        want.push(Line { depth: 0, head: b"b".to_vec(), span: 1, children: None });
+        want.push(Line { depth: 1, head: b"cd".to_vec(), span: 90, children: Some(19) });
+        expect_that_pure!(log, green_text(b"a\n b\t1\n   cd\t90\t19\n"), tree_is(want));
+        Ok(())
+    }).finish()
+}
+
+/// `green` on nodes made by hand: a leaf the lexer's kind is kept for is named from its own text (a
+/// compound assignment's `+%`), which starts where the leaf before it ends; and a `Tombstone` is no
+/// child.
+#[test]
+#[partial]
+fn green_names_a_leaf_from_its_text_and_skips_a_tombstone() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut nodes: Vec<Node> = Vec::new();
+        nodes.push(Node { head: Head::Token(Kind::Identifier), flags: 0, span: 1, descendants: 0, leaf: true, orig: Kind::Identifier });
+        nodes.push(Node { head: Head::Token(Kind::CompoundOp), flags: 0, span: 2, descendants: 0, leaf: true, orig: Kind::CompoundOp });
+        nodes.push(Node { head: Head::Tombstone, flags: 0, span: 0, descendants: 0, leaf: true, orig: Kind::EndMarker });
+        nodes.push(Node { head: Head::Toplevel, flags: 0, span: 3, descendants: 3, leaf: false, orig: Kind::EndMarker });
+        expect_that_pure!(log, green(b"a+%", &nodes), tree_is(green_text(b"toplevel\t3\t2\n  Identifier\t1\n  +%\t2\n")));
+        Ok(())
+    }).finish()
+}
+
+/// Heads with the suffixes of their flags, as JuliaSyntax's `untokenize` writes them: each suffix,
+/// each on the heads it belongs to and not on the others, and the operators outside ASCII that keep
+/// a kind of their own (`∈`) or are `Operator`s (`∉`).
+#[test]
+#[partial]
+fn untokenize_writes_each_suffix() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, untokenize(Head::Call, 0), eq(bytes("call")));
+        expect_that_pure!(log, untokenize(Head::Call, 1), eq(bytes("call-t")));
+        expect_that_pure!(log, untokenize(Head::Call, 1 << 3), eq(bytes("call-i")));
+        expect_that_pure!(log, untokenize(Head::Call, 2 << 3), eq(bytes("call-pre")));
+        expect_that_pure!(log, untokenize(Head::Call, 3 << 3), eq(bytes("call-post")));
+        expect_that_pure!(log, untokenize(Head::Call, 256), eq(bytes("call")));
+        expect_that_pure!(log, untokenize(Head::Call, 512), eq(bytes("call-,")));
+        expect_that_pure!(log, untokenize(Head::Token(Kind::Subtype), 512), eq(bytes("<:-,")));
+        expect_that_pure!(log, untokenize(Head::Block, 512), eq(bytes("block")));
+        expect_that_pure!(log, untokenize(Head::Nrow, 0), eq(bytes("nrow")));
+        expect_that_pure!(log, untokenize(Head::Nrow, 2 << 8), eq(bytes("nrow-2")));
+        expect_that_pure!(log, untokenize(Head::Ncat, (12 << 8) | 1), eq(bytes("ncat-t-12")));
+        expect_that_pure!(log, untokenize(Head::TypedNcat, 0xff00), eq(bytes("typed_ncat-255")));
+        expect_that_pure!(log, untokenize(Head::StringLit, 1), eq(bytes("string-t")));
+        expect_that_pure!(log, untokenize(Head::StringLit, 256), eq(bytes("string-s")));
+        expect_that_pure!(log, untokenize(Head::StringLit, 512), eq(bytes("string-r")));
+        expect_that_pure!(log, untokenize(Head::Cmdstring, 768), eq(bytes("cmdstring-s-r")));
+        expect_that_pure!(log, untokenize(Head::Token(Kind::Identifier), 256), eq(bytes("Identifier-s")));
+        expect_that_pure!(log, untokenize(Head::Tuple, 1), eq(bytes("tuple-t")));
+        expect_that_pure!(log, untokenize(Head::Tuple, 256), eq(bytes("tuple-p")));
+        expect_that_pure!(log, untokenize(Head::Tuple, 512), eq(bytes("tuple-,")));
+        expect_that_pure!(log, untokenize(Head::Macrocall, 768), eq(bytes("macrocall-p-,")));
+        expect_that_pure!(log, untokenize(Head::Token(Kind::KwQuote), 256), eq(bytes("quote-:")));
+        expect_that_pure!(log, untokenize(Head::Toplevel, 256), eq(bytes("toplevel-;")));
+        expect_that_pure!(log, untokenize(Head::Token(Kind::KwFunction), 256), eq(bytes("function-=")));
+        expect_that_pure!(log, untokenize(Head::Token(Kind::KwStruct), 256), eq(bytes("struct-mut")));
+        expect_that_pure!(log, untokenize(Head::Token(Kind::KwModule), 256), eq(bytes("module-bare")));
+        expect_that_pure!(log, untokenize(Head::Token(Kind::KwModule), 1), eq(bytes("module-t")));
+        expect_that_pure!(log, untokenize(Head::Token(Kind::UnicodeOperator(0x2208)), 0), eq(bytes("∈")));
+        expect_that_pure!(log, untokenize(Head::Token(Kind::UnicodeOperator(0x2209)), 0), eq(bytes("Operator")));
+        Ok(())
+    }).finish()
+}
+
+/// The eleven operators outside ASCII that keep a kind of their own in 1.14 (`own_kind`), and their
+/// neighbours, which don't; and `julia_token`'s names for them and for a compound assignment's
+/// operator, which is `+%`, `-%` or `*%` by its text and `Operator` otherwise.
+#[test]
+#[partial]
+fn julia_names_operators_outside_ascii_and_compound_ones() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let own: [u32; 11] = [0x2208, 0x22c6, 0x00b1, 0x2213, 0x00ac, 0x221a, 0x221b, 0x221c, 0x2254, 0x2a74, 0x2255];
+        for c in own.iter() {
+            expect_that_pure!(log, own_kind(*c), eq(true));
+        }
+        let others: [u32; 8] = [0x2209, 0x2207, 0x22c5, 0x00b0, 0x2212, 0x221d, 0x2a75, 0x2256];
+        for c in others.iter() {
+            expect_that_pure!(log, own_kind(*c), eq(false));
+        }
+        expect_that_pure!(log, julia_token(Kind::UnicodeOperator(0x2208), "∈".as_bytes()).0, eq(bytes("∈")));
+        expect_that_pure!(log, julia_token(Kind::UnicodeOperator(0x221a), "√".as_bytes()).0, eq(bytes("√")));
+        expect_that_pure!(log, julia_token(Kind::UnicodeOperator(0x2209), "∉".as_bytes()).0, eq(bytes("Operator")));
+        expect_that_pure!(log, julia_token(Kind::CompoundOp, b"+%").0, eq(bytes("+%")));
+        expect_that_pure!(log, julia_token(Kind::CompoundOp, b"-%").0, eq(bytes("-%")));
+        expect_that_pure!(log, julia_token(Kind::CompoundOp, b"*%").0, eq(bytes("*%")));
+        expect_that_pure!(log, julia_token(Kind::CompoundOp, b"/%").0, eq(bytes("Operator")));
+        expect_that_pure!(log, julia_token(Kind::CompoundOp, b"+").0, eq(bytes("Operator")));
+        Ok(())
+    }).finish()
+}
+
+/// A piece shows its text with the bytes outside ASCII as they are, so an operator such as `∈` reads
+/// as itself in a failure.
+#[test]
+#[partial]
+fn a_piece_shows_its_text_as_utf8() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut shown = Text::new();
+        for piece in lex("a ∈ b".as_bytes()).iter() {
+            piece.show(&mut shown);
+            shown.push(b"; ");
+        }
+        let mut want = Text::new();
+        want.push(b" \"");
+        want.push("∈".as_bytes());
+        want.push(b"\" at 2; ");
+        expect_that_pure!(log, shown.bytes(), contains_substring(want.bytes()));
+        Ok(())
     }).finish()
 }
 
