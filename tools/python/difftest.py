@@ -2830,6 +2830,7 @@ CRATES = {
             "dispatch": ["dispatchprog"],
             "typeof": ["valueprog"],
             "flags": ["rangeprog"],
+            "thash": ["rangeprog"],
             "layout": ["typeprog"],
             "subenv": ["subenvprog"],
             "subopen": ["subopenprog"],

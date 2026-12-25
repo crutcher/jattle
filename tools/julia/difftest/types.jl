@@ -60,6 +60,14 @@ function flags_of(t)
     string(Int(isconcretetype(x)), Int(Base.isdispatchtuple(x)), Int(isbitstype(x)))
 end
 
+# The top type's `objectid`, `jl_type_hash` and `hash` (#1610), in decimal.
+function thash_of(t)
+    st = try stack_of(t) catch; return "error" end
+    isempty(st) && return "empty"
+    x = st[end]
+    string(objectid(x), " ", Base._jl_type_hash(x), " ", hash(x))
+end
+
 # Whether the type below the top is `<:` the top.
 function sub_of(t)
     st = try stack_of(t) catch; return "error" end
@@ -387,6 +395,8 @@ const OPS = Dict(
     "typeof" => typeof_of,
     # The memoized flags: isconcretetype, isdispatchtuple, isbitstype.
     "flags" => flags_of,
+    # The top type's objectid, jl_type_hash and hash (#1610).
+    "thash" => thash_of,
     # The top type's layout: size, alignment, pointers, offsets; `none` for none (a kind's isn't modelled).
     "layout" => layout_of,
 )
