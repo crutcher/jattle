@@ -50,6 +50,41 @@ class MutantsTest(unittest.TestCase):
         changed = {lines[i].strip() for i in code_lines(lines)}
         self.assertEqual(changed, {"let y = x + 1;", "total += y;", "y", "!a && true"})
 
+    def test_a_test_attribute_covers_its_item_only(self):
+        # lexer's bytes.rt: a `#[cfg(test)] use` near the top hid every function below it, and an inline
+        # `#[test]` function was mutated.
+        lines = """#[cfg(test)]
+use expect::prove_true;
+
+pub fn a(x: u64) -> bool
+{
+    x < 3
+}
+
+#[test]
+#[partial]
+fn t() {
+    prove_true!(a(1) == true);
+}
+
+pub fn b(x: u64) -> bool {
+    x > 4
+}
+
+#[cfg(test)]
+mod inline
+{
+    fn u() {
+        let z = 1 + 2;
+    }
+}
+
+pub fn c(x: u64) -> u64 {
+    x + 1
+}
+""".split("\n")
+        self.assertEqual([lines[i].strip() for i in code_lines(lines)], ["x < 3", "x > 4", "x + 1"])
+
     def test_one_function(self):
         lines = SOURCE.split("\n")
         self.assertEqual({lines[i].strip() for i in code_lines(lines, "short")}, {"!a && true"})
@@ -116,6 +151,22 @@ class KnownTest(unittest.TestCase):
             self.assertEqual([str(p.relative_to(src)) for p in crate_sources(pathlib.Path(d))],
                              ["inner/deep.rt", "lib.rt", "text.rt"])
             self.assertEqual(crate_sources(pathlib.Path(d), ["text.rt"]), [src / "text.rt"])
+
+    def test_a_test_module_in_its_own_file_is_left_alone(self):
+        # lower's lib.rt declares `#[cfg(test)] mod lower_tests;`: the file's `#[cfg(test)]` is in lib.rt.
+        with tempfile.TemporaryDirectory() as d:
+            src = pathlib.Path(d) / "src"
+            (src / "deep" / "inner_tests").mkdir(parents=True)
+            files = {"lib.rt": "mod deep;\n#[cfg(test)]\nmod lower_tests;\nmod plain;\n",
+                     "lower_tests.rt": "", "plain.rt": "",
+                     "deep.rt": "#[cfg(test)]\n  pub(crate) mod inner_tests;\n",
+                     "deep/inner_tests/mod.rt": "", "deep/inner_tests/more.rt": "", "deep/kept.rt": ""}
+            for f, text in files.items():
+                (src / f).write_text(text)
+            self.assertEqual([str(p.relative_to(src)) for p in crate_sources(pathlib.Path(d))],
+                             ["deep/kept.rt", "deep.rt", "lib.rt", "plain.rt"])
+            # Named, it is mutated still.
+            self.assertEqual(crate_sources(pathlib.Path(d), ["lower_tests.rt"]), [src / "lower_tests.rt"])
 
     def test_a_missing_file_lists_nothing(self):
         self.assertEqual(read_known(pathlib.Path("/nonexistent/x.txt")), {})
