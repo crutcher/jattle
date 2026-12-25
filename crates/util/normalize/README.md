@@ -53,7 +53,7 @@ constants, and the table exists once.
   stepping one byte, not one character; `·` (U+0387) not folded.
 - **Tests** run on `testkit`'s runner, where they can't print or panic (#977). One claim is proved at
   build (`prove_true!`: `symbol_of` keeps an ASCII name as it is); the rest are `verify_true_pure!`, since the
-  tactic doesn't evaluate the specs over the tables. `known_values` checks the lookups on values Julia gives: U+0301's class is 230; `é`
+  tactic doesn't evaluate the specs over the tables (`ladder.ts prove-up` tried each again for #1718). `known_values` checks the lookups on values Julia gives: U+0301's class is 230; `é`
   decomposes to `e` and U+0301 and composes back; `A` and a Hangul syllable aren't in the table.
   `nfd_values` checks NFD on values Julia's `normalize(s, :NFD)` gives: precomposed letters, Hangul
   syllables of two and three jamo, marks reordered by class but not past a starter, and a full
