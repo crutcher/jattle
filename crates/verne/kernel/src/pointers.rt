@@ -1,0 +1,111 @@
+//! The intrinsics that touch memory, after `runtime_intrinsics.c`; the rest are pure on bits (`intrinsics.rt`).
+
+use crate::intrinsics::Prim;
+use crate::kernel::{K, R};
+use crate::mem::Val;
+use crate::not_supported;
+
+impl K {
+    #[inline(always)]
+    pub fn intrinsic(&mut self, id: u64, sp: usize, n: usize) -> R<Val> {
+        let p = self.run.prims[id as usize];
+        match p {
+            Prim::pointerref | Prim::pointerset | Prim::atomic_fence | Prim::atomic_pointerref | Prim::atomic_pointerset
+            | Prim::atomic_pointerswap | Prim::atomic_pointermodify | Prim::atomic_pointerreplace | Prim::cglobal | Prim::llvmcall => {
+                self.pointer_intrinsic(p, sp, n)
+            }
+            _ => {
+                // up to four arguments, without a list on the heap
+                let regs = &self.run.regs;
+                let a = [regs[sp + 1], regs[sp + 2], regs[sp + 3], regs[sp + 4]];
+                if n > 4 {
+                    not_supported!("an intrinsic with {} arguments", n);
+                }
+                self.pure_intrinsic(p, &a[..n])
+            }
+        }
+    }
+
+    /// The element type of a `Ptr{T}`, and how far apart elements are.
+    fn pointee(&mut self, what: &str, p: Val) -> R<(u64, u64)> {
+        if self.type_name(p.t) != self.ptr_name {
+            return Err(self.type_error(what, self.known.ptr, p));
+        }
+        let t = self.param(p.t, 0);
+        if t == self.known.any {
+            return Ok((t, 8));
+        }
+        if !self.is_datatype(t) || self.type_flags(t) & crate::kernel::IS_BITS == 0 {
+            return match self.layout(t) {
+                Some(l) if self.type_flags(t) & crate::kernel::IS_CONCRETE != 0 && !self.is_mutable_type(t) => Ok((t, stride(l.size, l.flags))),
+                _ => Err(self.error(&format!("{}: invalid pointer", what))),
+            };
+        }
+        match self.layout(t) {
+            Some(l) => Ok((t, stride(l.size, self.alignment(t)))),
+            None => Err(self.error(&format!("{}: invalid pointer", what))),
+        }
+    }
+
+    fn alignment(&self, t: u64) -> u64 {
+        // the third half-word after the size, the number of fields, the number of pointers and the first pointer
+        self.mem.ldn(self.mem.ld(t + 40) + 16, 2)
+    }
+
+    #[inline(never)]
+    fn pointer_intrinsic(&mut self, p: Prim, sp: usize, n: usize) -> R<Val> {
+        let a = self.args(sp, 0, n);
+        match p {
+            Prim::pointerref => {
+                let (t, step) = self.pointee("pointerref", a[0])?;
+                self.check_type("pointerref", a[1], self.known.int64)?;
+                self.check_type("pointerref", a[2], self.known.int64)?;
+                let at = a[0].w.wrapping_add(a[1].w.wrapping_sub(1).wrapping_mul(step));
+                if t == self.known.any {
+                    let o = self.mem.ld(at);
+                    return if o == 0 { Err(self.undef_ref()) } else { Ok(self.unbox(o)) };
+                }
+                Ok(self.read_inline(t, at))
+            }
+            Prim::pointerset => {
+                let (t, step) = self.pointee("pointerset", a[0])?;
+                self.check_type("pointerset", a[2], self.known.int64)?;
+                self.check_type("pointerset", a[3], self.known.int64)?;
+                let at = a[0].w.wrapping_add(a[2].w.wrapping_sub(1).wrapping_mul(step));
+                if t == self.known.any {
+                    let o = self.boxed(a[1]);
+                    self.mem.st(at, o);
+                } else {
+                    self.check_type("pointerset", a[1], t)?;
+                    self.write_inline(at, a[1]);
+                }
+                Ok(a[0])
+            }
+            Prim::atomic_fence => Ok(self.nothing()),
+            Prim::atomic_pointerref => {
+                let (t, _) = self.pointee("atomic_pointerref", a[0])?;
+                if t == self.known.any {
+                    let o = self.mem.ld(a[0].w);
+                    return if o == 0 { Err(self.undef_ref()) } else { Ok(self.unbox(o)) };
+                }
+                Ok(self.read_inline(t, a[0].w))
+            }
+            Prim::atomic_pointerset => {
+                let (t, _) = self.pointee("atomic_pointerset", a[0])?;
+                if t == self.known.any {
+                    let o = self.boxed(a[1]);
+                    self.mem.st(a[0].w, o);
+                } else {
+                    self.check_type("atomic_pointerset", a[1], t)?;
+                    self.write_inline(a[0].w, a[1]);
+                }
+                Ok(a[0])
+            }
+            _ => not_supported!("the intrinsic {}", self.symbol_text(self.svec_ref(self.roots.intrinsics, self.run.regs[sp].w))),
+        }
+    }
+}
+
+fn stride(size: u64, align: u64) -> u64 {
+    if align == 0 { size } else { (size + align - 1) / align * align }
+}

@@ -1,0 +1,135 @@
+//! The command line, and whole programs.
+
+use std::io::Write;
+use crate::kernel::{Stop, K, R};
+use crate::mem::Val;
+
+struct Options {
+    out: String,
+    limit: u64,
+    stats: bool,
+}
+
+pub fn command(args: &[String]) -> i32 {
+    if args.len() < 3 {
+        eprintln!("usage: kernel IMAGE light | kernel IMAGE run FILE [--out OUT] [--limit STEPS] [--stats]");
+        return 64;
+    }
+    let start = std::time::Instant::now();
+    let mut k = crate::image::load(&args[1], 1 << 24);
+    let loaded = start.elapsed().as_micros();
+    let mut o = Options { out: String::new(), limit: u64::MAX, stats: false };
+    let mut files = Vec::new();
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                o.out = args[i].clone();
+            }
+            "--limit" => {
+                i += 1;
+                o.limit = args[i].parse().unwrap_or(u64::MAX);
+            }
+            "--stats" => o.stats = true,
+            "--trace" => k.run.trace = true,
+            _ => files.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    k.run.limit = o.limit;
+    k.run.profile = o.stats;
+    let start = std::time::Instant::now();
+    let r = match args[2].as_str() {
+        "light" => k.light(),
+        "run" => k.program(&files[0]),
+        _ => {
+            eprintln!("kernel: no such command");
+            return 64;
+        }
+    };
+    k.host.flush();
+    let took = start.elapsed().as_micros() as u64;
+    let ending = k.ending(r);
+    k.host.flush();
+    if o.out.len() > 0 {
+        if let Ok(mut f) = std::fs::File::create(&o.out) {
+            let _ = f.write_all(ending.as_bytes());
+            let _ = f.write_all(b"\n");
+        }
+    } else if ending != "ok" {
+        eprintln!("{}", ending);
+    }
+    if o.stats {
+        let steps = k.run.steps;
+        eprintln!("loaded in {} us; {} steps in {} us, {} ns a step; {} calls found, {} codes; {} MB", loaded, steps, took,
+            took * 1000 / (steps + 1), k.run.found.len(), k.run.code.codes.len(), k.mem.words.len() >> 17);
+    }
+    if ending == "ok" { 0 } else if ending.starts_with("kernel: ") { 3 } else { 1 }
+}
+
+impl K {
+    fn base_global(&mut self, name: &str) -> R<Val> {
+        let s = self.sym(name);
+        let base = self.obj(self.roots.base);
+        self.get_global(base, s, self.world)
+    }
+
+    fn light(&mut self) -> R<()> {
+        let plus = self.base_global("+")?;
+        let one = self.int(1);
+        let two = self.call_julia(plus, &[one, one], self.world)?;
+        let println = self.base_global("println")?;
+        self.call_julia(println, &[two], self.world)?;
+        Ok(())
+    }
+
+    /// `Base.include_string(Main, source, path)`, as Julia's own `include` does once it has read the file.
+    fn program(&mut self, path: &str) -> R<()> {
+        let source = match std::fs::read(path) {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("kernel: no such file");
+                std::process::exit(66)
+            }
+        };
+        let include = self.base_global("include_string")?;
+        let source = self.string(&source);
+        let path = self.string(path.as_bytes());
+        let main = self.obj(self.roots.main);
+        self.call_julia(include, &[main, source, path], self.world)?;
+        Ok(())
+    }
+
+    /// How a run ended, in one line: `ok`, the first line of Julia's own message, or the kernel's reason for stopping.
+    fn ending(&mut self, r: R<()>) -> String {
+        match r {
+            Ok(()) => "ok".to_string(),
+            Err(Stop::Not(what)) => format!("kernel: not supported: {}\n{}", what, self.backtrace(30)),
+            Err(Stop::GaveUp(what)) => format!("kernel: gave up: {}\n{}", what, self.backtrace(30)),
+            Err(Stop::Throw(e)) => {
+                let mut e = e;
+                // LoadError(file, line, error): the error inside is the program's
+                while self.symbol_text(self.mem.ld(self.type_name(e.t))) == "LoadError" {
+                    e = self.unbox(self.mem.ld(e.w + 16));
+                }
+                match self.message(e) {
+                    Ok(text) => match text.split('\n').next() {
+                        Some(line) => line.to_string(),
+                        None => text,
+                    },
+                    Err(Stop::Not(what)) => format!("kernel: not supported: {} (while showing a {})\n{}", what, self.show(e.t), self.backtrace(30)),
+                    Err(Stop::GaveUp(what)) => format!("kernel: gave up: {} (while showing a {})\n{}", what, self.show(e.t), self.backtrace(30)),
+                    Err(Stop::Throw(e2)) => format!("kernel: an error of type {} while showing one of type {}", self.show(e2.t), self.show(e.t)),
+                }
+            }
+        }
+    }
+
+    fn message(&mut self, e: Val) -> R<String> {
+        let sprint = self.base_global("sprint")?;
+        let showerror = self.base_global("showerror")?;
+        let s = self.call_julia(sprint, &[showerror, e], self.world)?;
+        Ok(self.text(s.w))
+    }
+}

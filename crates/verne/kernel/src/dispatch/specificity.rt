@@ -1,0 +1,586 @@
+//! Which of two signatures is the more specific: the end of `subtype.c`, function by function.
+
+use crate::kernel::{K, R};
+use crate::subtype::*;
+
+/// The `where`s that a comparison is under, innermost last, each with how often its variable occurs (`jl_typeenv_t`).
+type Env = Vec<(u64, u64)>;
+
+fn num_occurs(v: u64, env: &Env) -> u64 {
+    let mut i = env.len();
+    while i > 0 {
+        i -= 1;
+        if env[i].0 == v {
+            return env[i].1;
+        }
+    }
+    0
+}
+
+/// `count_missing_wrap`: how many of the variables would have to be bound around `x`.
+fn missing_wrap(k: &K, x: u64, env: &Env) -> i64 {
+    if !has_free(k, x) {
+        return 0;
+    }
+    let mut wrapped: Vec<u64> = Vec::new();
+    let mut i = env.len();
+    while i > 0 {
+        i -= 1;
+        let v = env[i].0;
+        // C goes through what it has wrapped, latest first, until one settles it
+        let mut need = 0;
+        let mut j = wrapped.len();
+        while j > 0 && need == 0 {
+            j -= 1;
+            if wrapped[j] == v {
+                need = -1;
+            } else if has_typevar(k, var_lb(k, wrapped[j]), v) || has_typevar(k, var_ub(k, wrapped[j]), v) {
+                need = 1;
+            }
+        }
+        if need == 1 || need == 0 && has_typevar(k, x, v) {
+            wrapped.push(v);
+        }
+    }
+    wrapped.len() as i64
+}
+
+/// `obvious_subtype_msp`
+fn obvious(k: &K, x: u64, y: u64, y0: u64, wrapx: i64, wrapy: i64) -> Option<bool> {
+    let (mut x, mut y) = (x, y);
+    if wrapx != 0 || wrapy != 0 {
+        let mut n = wrapx - wrapy;
+        while n > 0 && k.is_unionall(y) {
+            y = ua_body(k, y);
+            n -= 1;
+        }
+        while n < 0 && k.is_unionall(x) {
+            x = ua_body(k, x);
+            n += 1;
+        }
+        if n > 0 {
+            return match obvious_subtype(k, k.unwrap_unionall(x), y, y0) {
+                Some(false) => Some(false),
+                _ => None,
+            };
+        }
+    }
+    obvious_subtype(k, x, y, y0)
+}
+
+/// `jl_type_unionall`, for types that a signature has already.
+fn bind(k: &mut K, v: u64, t: u64) -> u64 {
+    if t == v {
+        return var_ub(k, v);
+    }
+    if has_typevar(k, t, v) { new_unionall(k, v, t) } else { t }
+}
+
+fn bind_all(k: &mut K, t: u64, env: &Env) -> u64 {
+    let mut t = t;
+    let mut i = env.len();
+    while i > 0 {
+        i -= 1;
+        if is_type_or_var(k, t) {
+            t = bind(k, env[i].0, t);
+        }
+    }
+    t
+}
+
+/// `eq_msp`
+fn eq_msp(k: &mut K, a: u64, b: u64, a0: u64, b0: u64, env: &Env) -> R<bool> {
+    if !is_type_or_var(k, a) || !is_type_or_var(k, b) {
+        return Ok(egal(k, a, b));
+    }
+    if a == b || k.tag(a) == k.tag(b) && struct_equiv(k, a, b) {
+        return Ok(true);
+    }
+    if obviously_unequal(k, a, b) {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (a, b);
+    if k.is_datatype(a) && !is_concrete(k, b) {
+        (a, b) = (b, a);
+    }
+    let wa = missing_wrap(k, a, env);
+    let wb = missing_wrap(k, b, env);
+    let any = k.known.any;
+    let ab = if b == any || a == k.bottom { Some(true) } else { obvious(k, a, b, b0, wa, wb) };
+    if ab == Some(false) {
+        return Ok(false);
+    }
+    let ba = if a == any || b == k.bottom { Some(true) } else { obvious(k, b, a, a0, wb, wa) };
+    if ba == Some(false) {
+        return Ok(false);
+    }
+    a = bind_all(k, a, env);
+    b = bind_all(k, b, env);
+    if ab.is_none() && !k.search(a, b, None)? {
+        return Ok(false);
+    }
+    Ok(ba.is_some() || k.search(b, a, None)?)
+}
+
+/// `sub_msp`
+fn sub_msp(k: &mut K, x: u64, y: u64, y0: u64, env: &Env) -> R<bool> {
+    if y == k.known.any || x == k.bottom {
+        return Ok(true);
+    }
+    if x == y || k.tag(x) == k.tag(y) && (k.is_unionall(y) || k.is_union(y)) && struct_equiv(k, x, y) {
+        return Ok(true);
+    }
+    let wx = missing_wrap(k, x, env);
+    let wy = missing_wrap(k, y, env);
+    if let Some(r) = obvious(k, x, y, y0, wx, wy) {
+        return Ok(r);
+    }
+    let x = bind_all(k, x, env);
+    let y = bind_all(k, y, env);
+    k.search(x, y, None)
+}
+
+/// `nth_tuple_elt`: 0 if there is none.
+fn nth_elt(k: &K, t: u64, i: u64) -> u64 {
+    let n = nparams(k, t);
+    if n == 0 {
+        return 0;
+    }
+    if i + 1 < n {
+        return k.param(t, i);
+    }
+    let last = k.param(t, n - 1);
+    let va = k.unwrap_unionall(last);
+    if k.is_vararg(va) {
+        let num = va_num(k, va);
+        if num != 0 && is_long(k, num) && i as i64 >= n as i64 - 1 + long(k, num) {
+            return 0;
+        }
+        return va_elem(k, va);
+    }
+    if i == n - 1 { last } else { 0 }
+}
+
+fn tuple_kind(k: &K, t: u64) -> Va {
+    let n = nparams(k, t);
+    if n == 0 { Va::None } else { vararg_kind(k, k.param(t, n - 1)) }
+}
+
+/// `tuple_morespecific`
+fn tuple_msp(k: &mut K, c: u64, p: u64, c0: u64, p0: u64, invariant: bool, env: &mut Env) -> R<bool> {
+    let plen = nparams(k, p);
+    if plen == 0 {
+        return Ok(false);
+    }
+    let clen = nparams(k, c);
+    if clen == 0 {
+        return Ok(true);
+    }
+    let ckind = tuple_kind(k, c);
+    let pkind = tuple_kind(k, p);
+    let cva = ckind == Va::Bound || ckind == Va::Unbound;
+    let pva = pkind == Va::Bound || pkind == Va::Unbound;
+    let (mut cdiag, mut pdiag, mut some) = (false, false, false);
+    let mut i = 0;
+    loop {
+        if cva && pva && i >= clen && i >= plen {
+            break;
+        }
+        let ce = nth_elt(k, c, i);
+        let pe = nth_elt(k, p, i);
+        if ce == 0 {
+            if pe == 0 {
+                break;
+            }
+            return Ok(true);
+        }
+        if pe == 0 {
+            if !cva && !some {
+                return Ok(false);
+            }
+            break;
+        }
+        if morespecific(k, pe, ce, p0, c0, invariant, env)? {
+            return Ok(false);
+        }
+        cdiag = cdiag || k.is_typevar(ce) && num_occurs(ce, env) > 1;
+        pdiag = pdiag || k.is_typevar(pe) && num_occurs(pe, env) > 1;
+        if cva && pva && i + 1 >= clen && i + 1 >= plen && (some || cdiag && !pdiag) {
+            return Ok(true);
+        }
+        let cms = morespecific(k, ce, pe, c0, p0, invariant, env)?;
+        if !cms && !sub_msp(k, ce, pe, p0, env)? {
+            return Ok(some && cva && ckind == Va::Bound && num_occurs(va_num(k, k.param(c, clen - 1)), env) > 1);
+        }
+        if !cms && i == clen - 1 && clen == plen && !cva && pva && eq_msp(k, ce, pe, c0, p0, env)? && k.is_typevar(ce) && k.is_typevar(pe)
+            && !cdiag && pdiag
+        {
+            return Ok(false);
+        }
+        some = some || cms;
+        i += 1;
+    }
+    if cva && pva && clen > plen && (!pdiag || cdiag) {
+        return Ok(true);
+    }
+    if cva && !pva && !some {
+        return Ok(false);
+    }
+    Ok(some || cdiag && !pdiag)
+}
+
+/// `tuple_full_length`
+fn full_length(k: &K, t: u64) -> i64 {
+    let n = nparams(k, t);
+    if n == 0 {
+        return 0;
+    }
+    let last = k.unwrap_unionall(k.param(t, n - 1));
+    if k.is_vararg(last) {
+        let num = va_num(k, last);
+        if num != 0 && is_long(k, num) {
+            return n as i64 + long(k, num) - 1;
+        }
+    }
+    n as i64
+}
+
+/// `args_morespecific_fix1`: a's vararg has a variable for its length and b has none, so give a the length of b. `None` if that
+/// changes nothing.
+fn fix_length(k: &mut K, a: u64, b: u64, a0: u64, b0: u64, swap: bool, env: &mut Env) -> R<Option<bool>> {
+    let n = nparams(k, a);
+    let tail = full_length(k, b) - n as i64 + 1;
+    if tail <= 0 {
+        return Ok(None);
+    }
+    let var = va_num(k, k.unwrap_unionall(k.param(a, n - 1)));
+    let num = box_long(k, tail);
+    let fixed = k.substitute_var(a, var, num)?;
+    let mut changed = false;
+    let mut i = 0;
+    while i + 1 < n {
+        changed = changed || k.param(a, i) != k.param(fixed, i);
+        i += 1;
+    }
+    if !changed {
+        return Ok(None);
+    }
+    if eq_msp(k, b, fixed, b0, a0, env)? {
+        return Ok(Some(swap));
+    }
+    Ok(Some(if swap { morespecific(k, b, fixed, b0, a0, false, env)? } else { morespecific(k, fixed, b, a0, b0, false, env)? }))
+}
+
+/// `jl_is_typeofbottom_param`
+fn is_bottom_param(k: &K, t: u64) -> bool {
+    let mut t = t;
+    if t == 0 {
+        return false;
+    }
+    loop {
+        t = k.unwrap_unionall(t);
+        if k.is_typevar(t) {
+            t = var_ub(k, t);
+        } else if k.is_union(t) {
+            if !is_bottom_param(k, left(k, t)) {
+                return false;
+            }
+            t = right(k, t);
+        } else {
+            return is_typeofbottom_alias(k, t);
+        }
+    }
+}
+
+/// `tuple_cmp_typeofbottom`
+fn cmp_bottom(k: &K, a: u64, b: u64) -> i32 {
+    let (la, lb) = (nparams(k, a), nparams(k, b));
+    let mut i = 0;
+    while i < la || i < lb {
+        let x = i < la && is_bottom_param(k, k.param(a, i));
+        let y = i < lb && is_bottom_param(k, k.param(b, i));
+        if x != y {
+            return x as i32 - y as i32;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn occurs_later(k: &K, t: u64, i: u64, v: u64) -> bool {
+    let n = nparams(k, t);
+    let mut j = i + 1;
+    while j < n {
+        if has_typevar(k, k.param(t, j), v) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn under_a(k: &mut K, a: u64, b: u64, a0: u64, b0: u64, invariant: bool, env: &mut Env) -> R<bool> {
+    let (v, body) = (ua_var(k, a), ua_body(k, a));
+    env.push((v, count_occurs(k, body, v)));
+    let r = morespecific(k, body, b, a0, b0, invariant, env)?;
+    env.pop();
+    Ok(r)
+}
+
+fn under_b(k: &mut K, a: u64, b: u64, a0: u64, b0: u64, invariant: bool, env: &mut Env) -> R<bool> {
+    let (v, body) = (ua_var(k, b), ua_body(k, b));
+    env.push((v, count_occurs(k, body, v)));
+    let r = morespecific(k, a, body, a0, b0, invariant, env)?;
+    env.pop();
+    Ok(r)
+}
+
+/// `type_morespecific_`
+fn morespecific(k: &mut K, a: u64, b: u64, a0: u64, b0: u64, invariant: bool, env: &mut Env) -> R<bool> {
+    if a == b {
+        return Ok(false);
+    }
+    let any = k.known.any;
+    if is_tuple(k, a) && is_tuple(k, b) {
+        let c = cmp_bottom(k, a, b);
+        if c != 0 {
+            return Ok(c > 0);
+        }
+        let ka = tuple_kind(k, a);
+        let kb = tuple_kind(k, b);
+        let short = |v: Va| v == Va::None || v == Va::Int;
+        if ka == Va::Bound && short(kb) && fix_length(k, a, b, a0, b0, false, env)? == Some(true) {
+            return Ok(true);
+        }
+        if kb == Va::Bound && short(ka) && fix_length(k, b, a, b0, a0, true, env)? == Some(false) {
+            return Ok(false);
+        }
+        return tuple_msp(k, a, b, a0, b0, invariant, env);
+    }
+    if !invariant {
+        if a == any {
+            return Ok(false);
+        }
+        if b == any && !k.is_typevar(a) {
+            return Ok(true);
+        }
+    }
+    if k.is_union(a) {
+        if k.is_unionall(b) {
+            return under_b(k, a, b, a0, b0, invariant, env);
+        }
+        if sub_msp(k, b, a, a0, env)? {
+            return Ok(false);
+        }
+        let (a1, a2) = (left(k, a), right(k, a));
+        if morespecific(k, a1, b, a0, b0, invariant, env)? || morespecific(k, a2, b, a0, b0, invariant, env)? {
+            if k.is_union(b) {
+                let (b1, b2) = (left(k, b), right(k, b));
+                if morespecific(k, b1, a, b0, a0, invariant, env)? || morespecific(k, b2, a, b0, a0, invariant, env)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    if k.is_type_of(a) && !invariant {
+        if b == k.known.typeofbottom {
+            return Ok(false);
+        }
+        let p = type_arg(k, a);
+        if k.is_typevar(p) {
+            let ub = var_ub(k, p);
+            if k.is_kind(b) && !sub_msp(k, any, ub, b0, env)? {
+                return Ok(true);
+            }
+        } else if p == k.bottom {
+            let type_ = k.known.type_;
+            if sub_msp(k, b, type_, type_, env)? {
+                return Ok(true);
+            }
+        } else if k.is_kind(b) {
+            return Ok(true);
+        }
+    }
+    if k.is_union(b) {
+        if k.is_unionall(a) {
+            return under_a(k, a, b, a0, b0, invariant, env);
+        }
+        let (b1, b2) = (left(k, b), right(k, b));
+        if morespecific(k, a, b1, a0, b0, invariant, env)? || morespecific(k, a, b2, a0, b0, invariant, env)? {
+            return Ok(!morespecific(k, b, a, b0, a0, invariant, env)?);
+        }
+        return Ok(false);
+    }
+    if k.is_type_of(a) && k.is_type_of(b) {
+        let (x, y) = (type_arg(k, a), type_arg(k, b));
+        let (fx, fy) = (has_free(k, x), has_free(k, y));
+        if !fx && !fy && !k.types_equal(x, y)? {
+            return Ok(false);
+        }
+        if morespecific(k, x, y, a0, b0, true, env)? && (k.is_typevar(x) || !fx || fy) {
+            return Ok(true);
+        }
+        if morespecific(k, y, x, b0, a0, true, env)? && (k.is_typevar(y) || !fy || fx) {
+            return Ok(false);
+        }
+        if eq_msp(k, x, y, a0, b0, env)? {
+            return Ok(!fx && fy);
+        }
+        return Ok(false);
+    }
+    if k.is_kind(a) && is_typeeq(k, b) && !invariant {
+        let p = type_arg(k, b);
+        if k.is_typevar(p) && sub_msp(k, any, var_ub(k, p), b0, env)? {
+            return Ok(true);
+        }
+    }
+    if k.is_datatype(a) && k.is_datatype(b) {
+        if a == k.known.typeofbottom && is_kind_or_anytype(k, b) {
+            return Ok(true);
+        }
+        let mut t = a;
+        while t != any {
+            if t == 0 {
+                crate::not_supported!("morespecific: a type without a supertype yet, {}", k.show(a));
+            }
+            if k.type_name(t) == k.type_name(b) {
+                // a declared subtype comes first
+                if t != a {
+                    return Ok(true);
+                }
+                return params_msp(k, t, b, a0, b0, env);
+            }
+            t = k.type_super(t);
+        }
+        return Ok(false);
+    }
+    if k.is_typevar(a) {
+        if k.is_typevar(b) {
+            let (la, ua, lb, ub) = (var_lb(k, a), var_ub(k, a), var_lb(k, b), var_ub(k, b));
+            return Ok(morespecific(k, ua, ub, a0, b0, false, env)? && !morespecific(k, la, lb, a0, b0, false, env)?
+                || morespecific(k, lb, la, b0, a0, false, env)? && !morespecific(k, ub, ua, b0, a0, false, env)?);
+        }
+        if !k.is_type(b) {
+            return Ok(false);
+        }
+        let ub = var_ub(k, a);
+        if invariant {
+            if ub == k.bottom {
+                return Ok(true);
+            }
+            if !has_free(k, b) {
+                return Ok(false);
+            }
+            if eq_msp(k, ub, b, a0, b0, env)? {
+                return Ok(num_occurs(a, env) >= 2);
+            }
+        } else if b == any && ub == any && num_occurs(a, env) >= 2 {
+            return Ok(true);
+        }
+        return morespecific(k, ub, b, a0, b0, false, env);
+    }
+    if k.is_typevar(b) {
+        if !k.is_type(a) {
+            return Ok(true);
+        }
+        let ub = var_ub(k, b);
+        if invariant {
+            if ub == k.bottom {
+                return Ok(false);
+            }
+            if has_free(k, a) {
+                if morespecific(k, a, ub, a0, b0, false, env)? {
+                    return Ok(true);
+                }
+                if eq_msp(k, a, ub, a0, b0, env)? {
+                    return Ok(num_occurs(b, env) < 2);
+                }
+                return Ok(false);
+            }
+            return Ok(!obviously_disjoint(k, a, ub, true) && !morespecific(k, ub, a, b0, a0, false, env)?);
+        }
+        return morespecific(k, a, ub, a0, b0, false, env);
+    }
+    if k.is_unionall(a) {
+        return under_a(k, a, b, a0, b0, invariant, env);
+    }
+    if k.is_unionall(b) {
+        return under_b(k, a, b, a0, b0, invariant, env);
+    }
+    Ok(false)
+}
+
+/// The part of `type_morespecific_` for two types of one name: their parameters keep a score.
+fn params_msp(k: &mut K, a: u64, b: u64, a0: u64, b0: u64, env: &mut Env) -> R<bool> {
+    let (mut sa, mut sb) = (0, 0);
+    let (mut va, mut vb) = (false, false);
+    let (mut da, mut db) = (false, false);
+    let n = nparams(k, a);
+    let mut i = 0;
+    while i < n {
+        let (x, y) = (k.param(a, i), k.param(b, i));
+        let (fx, fy) = (has_free(k, x), has_free(k, y));
+        if !fx && !fy && !k.types_equal(x, y)? {
+            return Ok(false);
+        }
+        if morespecific(k, x, y, a0, b0, true, env)? && (k.is_typevar(x) || !fx || fy) {
+            sa += 1;
+        } else if morespecific(k, y, x, b0, a0, true, env)? && (k.is_typevar(y) || !fy || fx) {
+            sb += 1;
+        } else if eq_msp(k, x, y, a0, b0, env)? {
+            if !fx && fy {
+                sa += 1;
+            } else if fx && !fy {
+                sb += 1;
+            }
+        }
+        if k.is_typevar(y) && !is_type_or_var(k, x) {
+            va = true;
+        } else if k.is_typevar(x) && !is_type_or_var(k, y) {
+            vb = true;
+        }
+        da = da || k.is_typevar(x) && occurs_later(k, a, i, x);
+        db = db || k.is_typevar(y) && occurs_later(k, b, i, y);
+        i += 1;
+    }
+    if va && !vb {
+        return Ok(true);
+    }
+    if vb && !va || sb > sa || db && !da {
+        return Ok(false);
+    }
+    Ok(sa > sb || da && !db)
+}
+
+impl K {
+    /// `jl_type_morespecific`
+    pub fn more_specific(&mut self, a: u64, b: u64) -> R<bool> {
+        if obviously_disjoint(self, a, b, true) || has_free(self, a) || has_free(self, b) {
+            return Ok(false);
+        }
+        if self.subtype(b, a)? {
+            return Ok(false);
+        }
+        if self.subtype(a, b)? {
+            return Ok(true);
+        }
+        morespecific(self, a, b, a, b, false, &mut Vec::new())
+    }
+
+    /// `jl_method_morespecific`: of two methods with equal signatures, the later one.
+    pub fn method_more_specific(&mut self, ma: u64, mb: u64) -> R<bool> {
+        let (a, b) = (self.mem.ld(ma + 48), self.mem.ld(mb + 48));
+        if obviously_disjoint(self, a, b, true) || has_free(self, a) || has_free(self, b) {
+            return Ok(false);
+        }
+        if self.subtype(b, a)? {
+            return Ok(self.types_equal(a, b)? && self.mem.ld(ma + 40) > self.mem.ld(mb + 40));
+        }
+        if self.subtype(a, b)? {
+            return Ok(true);
+        }
+        morespecific(self, a, b, a, b, false, &mut Vec::new())
+    }
+}

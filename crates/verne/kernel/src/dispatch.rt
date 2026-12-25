@@ -1,12 +1,72 @@
-//! Choosing methods. STUB.
-use crate::kernel::{K, R};
-use crate::not_supported;
+//! Choosing methods: what `jl_gf_invoke_lookup_worlds` finds (`gf.c`). Methods are kept by the name of the function's type; a call
+//! looks under the names of its function's type and of that type's supertypes, refuses most methods by a glance at their arguments,
+//! asks subtyping about the rest, and specificity about those that apply.
 
-pub struct Calls {}
+mod specificity;
+
+use std::collections::HashMap;
+use crate::kernel::{K, R, HAS_FREE_TYPEVARS, IS_CONCRETE};
+use crate::mem::mix;
+use crate::subtype::*;
+use crate::{gave_up, not_supported};
+
+/// How many arguments a method keeps a head for.
+const HEADS: usize = 5;
+/// Heads that aren't the name of a type: anything may be there; only a type may be there.
+const ANYTHING: u64 = 0;
+const A_TYPE: u64 = 1;
+
+/// A method, with what a glance needs.
+#[derive(Clone, Copy)]
+struct Entry {
+    method: u64,
+    sig: u64,
+    /// The worlds in which it is seen.
+    from: u64,
+    to: u64,
+    /// How many arguments it takes at least, the function included, and whether it takes more.
+    fixed: u32,
+    more: bool,
+    /// Whether the signature has no `where`: then each argument is a question of its own.
+    closed: bool,
+    heads: [u64; HEADS],
+}
+
+/// A remembered choice; `method` is 0 for none, and 1 for an ambiguity.
+#[derive(Clone, Copy)]
+struct Memo {
+    at: usize,
+    len: usize,
+    hash: u64,
+    method: u64,
+    sparams: u64,
+}
+
+pub struct Calls {
+    entries: Vec<Entry>,
+    /// Entries by the name of the first parameter's type; for a first parameter `Type{X}`, by the name of X plus 1.
+    by_name: HashMap<u64, Vec<u32>>,
+    /// Entries whose first parameter has no such name: every call looks at them.
+    others: Vec<u32>,
+    /// Choices made since the last new method. They hold from the world `since` on.
+    memo: Vec<Memo>,
+    memo_calls: Vec<u64>,
+    since: u64,
+    /// For tests: turns the memory of choices off.
+    pub forget: bool,
+}
 
 impl Calls {
     pub fn new() -> Calls {
-        Calls {}
+        Calls {
+            entries: Vec::new(),
+            by_name: HashMap::new(),
+            others: Vec::new(),
+            memo: Vec::new(),
+            memo_calls: Vec::new(),
+            since: 0,
+            forget: false,
+        }
     }
 }
 
@@ -17,17 +77,389 @@ pub enum Choice {
     Ambiguous,
 }
 
-impl K {
-    /// Puts the image's methods into the tables.
-    pub fn index_methods(&mut self) {}
+const MEMO: usize = 1 << 13;
 
-    /// Adds a method, from the world `self.world` on (already raised by the caller).
+/// The head of a signature's parameter.
+fn head(k: &K, p: u64) -> u64 {
+    let mut t = p;
+    loop {
+        t = k.unwrap_unionall(t);
+        if !k.is_typevar(t) {
+            break;
+        }
+        t = var_ub(k, t);
+    }
+    if k.is_datatype(t) {
+        return if t == k.known.any { ANYTHING } else { k.type_name(t) };
+    }
+    if k.is_type_of(t) { A_TYPE } else { ANYTHING }
+}
+
+/// The key of a signature's first parameter in `by_name`, or 0.
+fn key(k: &K, p: u64) -> u64 {
+    let mut t = p;
+    let mut under_type = 0;
+    loop {
+        t = k.unwrap_unionall(t);
+        if k.is_typevar(t) {
+            t = var_ub(k, t);
+        } else if k.is_type_of(t) && under_type == 0 {
+            under_type = 1;
+            t = type_arg(k, t);
+        } else {
+            break;
+        }
+    }
+    if k.is_datatype(t) { k.type_name(t) + under_type } else { 0 }
+}
+
+impl K {
+    fn entry(&self, method: u64, from: u64, to: u64) -> Option<Entry> {
+        let sig = self.mem.ld(method + 48);
+        let t = self.unwrap_unionall(sig);
+        if !is_tuple(self, t) || nparams(self, t) == 0 {
+            return None;
+        }
+        let n = nparams(self, t);
+        let last = self.param(t, n - 1);
+        let (mut fixed, mut more) = (n as u32, false);
+        match vararg_kind(self, last) {
+            Va::None => {}
+            Va::Int => fixed = fixed - 1 + long(self, va_num(self, last)) as u32,
+            _ => {
+                fixed -= 1;
+                more = true;
+            }
+        }
+        let mut heads = [ANYTHING; HEADS];
+        let mut i = 0;
+        while i < HEADS && (i as u64) < n && !self.is_vararg(self.param(t, i as u64)) {
+            heads[i] = head(self, self.param(t, i as u64));
+            i += 1;
+        }
+        Some(Entry { method, sig, from, to, fixed, more, closed: !self.is_unionall(sig), heads })
+    }
+
+    fn put_entry(&mut self, e: Entry) {
+        let i = self.calls.entries.len() as u32;
+        let first = self.param(self.unwrap_unionall(e.sig), 0);
+        let name = if self.is_vararg(first) { 0 } else { key(self, first) };
+        self.calls.entries.push(e);
+        if name == 0 {
+            self.calls.others.push(i);
+        } else {
+            self.calls.by_name.entry(name).or_insert_with(Vec::new).push(i);
+        }
+    }
+
+    /// Puts the image's methods into the tables.
+    pub fn index_methods(&mut self) {
+        self.find_special_types();
+        let list = self.roots.methods;
+        let n = self.svec_len(list);
+        self.calls.entries.reserve(n as usize + 1024);
+        let mut i = 0;
+        while i < n {
+            let m = self.svec_ref(list, i);
+            i += 1;
+            let from = self.mem.ld(m + 40);
+            if let Some(e) = self.entry(m, from, u64::MAX) {
+                self.put_entry(e);
+            }
+        }
+        self.calls.since = self.world;
+    }
+
+    /// Adds a method, from the world `self.world` on (already raised by the caller): `jl_method_table_insert`. A method with an equal
+    /// signature isn't seen from that world on.
     pub fn add_method(&mut self, method: u64) -> R<()> {
-        not_supported!("stub")
+        let world = self.world;
+        let e = match self.entry(method, world, u64::MAX) {
+            Some(e) => e,
+            None => not_supported!("a method whose signature isn't a tuple type, {}", self.show(self.mem.ld(method + 48))),
+        };
+        let first = self.param(self.unwrap_unionall(e.sig), 0);
+        let name = if self.is_vararg(first) { 0 } else { key(self, first) };
+        let near = if name == 0 {
+            self.calls.others.clone()
+        } else {
+            match self.calls.by_name.get(&name) {
+                Some(l) => l.clone(),
+                None => Vec::new(),
+            }
+        };
+        for i in near {
+            let o = self.calls.entries[i as usize];
+            if o.to != u64::MAX || o.fixed != e.fixed || o.more != e.more || o.heads != e.heads {
+                continue;
+            }
+            if self.types_equal(e.sig, o.sig)? {
+                self.calls.entries[i as usize].to = world - 1;
+                // its dispatch_status: no longer the latest
+                self.mem.set_byte(o.method + 28, 0);
+            }
+        }
+        self.mem.st(method + 40, world);
+        let status = self.mem.byte(method + 28);
+        self.mem.set_byte(method + 28, status | 1);
+        self.put_entry(e);
+        self.calls.since = world;
+        self.calls.memo.clear();
+        self.calls.memo_calls.clear();
+        Ok(())
+    }
+
+    /// `jl_method_table_disable`: the method isn't seen from the world `self.world` on (already raised by the caller).
+    pub fn remove_method(&mut self, method: u64) {
+        let world = self.world;
+        let mut i = 0;
+        while i < self.calls.entries.len() {
+            if self.calls.entries[i].method == method && self.calls.entries[i].to == u64::MAX {
+                self.calls.entries[i].to = world - 1;
+                self.mem.set_byte(method + 28, 0);
+            }
+            i += 1;
+        }
+        self.calls.since = world;
+        self.calls.memo.clear();
+        self.calls.memo_calls.clear();
+    }
+
+    /// The names under which a value of a lookup type can be asked for: its type's and its supertypes'. `None` for a type of which
+    /// that can't be said.
+    fn names_of(&self, t: u64, out: &mut Vec<u64>) -> bool {
+        if !self.is_datatype(t) {
+            return false;
+        }
+        let mut t = t;
+        loop {
+            out.push(self.type_name(t));
+            if t == self.known.any {
+                return true;
+            }
+            t = self.type_super(t);
+            if t == 0 {
+                return false;
+            }
+        }
+    }
+
+    /// The entries that a call to this function can reach.
+    fn reach(&self, f: u64, out: &mut Vec<u32>) {
+        let mut names = Vec::new();
+        let mut all = false;
+        if self.is_type_of(f) {
+            let t = type_arg(self, f);
+            // a type can be equal to one with another name only if it is a union, or has a bare variable for its body
+            let u = self.unwrap_unionall(t);
+            if self.is_datatype(u) && u != self.known.typeofbottom && self.names_of(u, &mut names) {
+                for n in &mut names {
+                    *n += 1;
+                }
+                // `Tuple{Union{A, B}}` is equal to a union of tuples; those have no key
+            } else {
+                all = true;
+            }
+            self.names_of(self.tag(t), &mut names);
+        } else {
+            self.names_of(f, &mut names);
+            if f == self.known.typeofbottom || !self.is_datatype(f) {
+                all = true;
+            }
+        }
+        if all {
+            // rare: a union, or `Union{}`, as the function
+            for i in 0..self.calls.entries.len() {
+                out.push(i as u32);
+            }
+            return;
+        }
+        for n in &names {
+            if let Some(l) = self.calls.by_name.get(n) {
+                out.extend_from_slice(l);
+            }
+        }
+        out.extend_from_slice(&self.calls.others);
     }
 
     /// The method for a call whose function and arguments have these lookup types, as seen in a world.
     pub fn choose(&mut self, call: &[u64], world: u64) -> R<Choice> {
-        not_supported!("stub")
+        let mut h = call.len() as u64;
+        for t in call {
+            h = mix(h, if self.is_type_of(*t) { type_arg(self, *t) + self.tag(*t) } else { *t });
+        }
+        let remember = world >= self.calls.since && !self.calls.forget;
+        let slot = (h >> 20) as usize & (MEMO - 1);
+        if remember && self.calls.memo.len() > 0 {
+            let m = self.calls.memo[slot];
+            if m.hash == h && m.len == call.len() && self.same_call(call, m.at) {
+                return Ok(match m.method {
+                    0 => Choice::NoMethod,
+                    1 => Choice::Ambiguous,
+                    _ => Choice::Found(m.method, m.sparams),
+                });
+            }
+        }
+        let r = self.choose_slowly(call, world)?;
+        if remember {
+            if self.calls.memo.len() == 0 {
+                self.calls.memo.resize(MEMO, Memo { at: 0, len: 0, hash: 0, method: 0, sparams: 0 });
+            }
+            let at = self.calls.memo_calls.len();
+            self.calls.memo_calls.extend_from_slice(call);
+            let (method, sparams) = match r {
+                Choice::Found(m, s) => (m, s),
+                Choice::NoMethod => (0, 0),
+                Choice::Ambiguous => (1, 0),
+            };
+            self.calls.memo[slot] = Memo { at, len: call.len(), hash: h, method, sparams };
+        }
+        Ok(r)
+    }
+
+    fn same_call(&self, call: &[u64], at: usize) -> bool {
+        let mut i = 0;
+        while i < call.len() {
+            let (a, b) = (call[i], self.calls.memo_calls[at + i]);
+            // the wrapper around a type is made anew for each call
+            if a != b && !(self.is_type_of(a) && self.tag(a) == self.tag(b) && type_arg(self, a) == type_arg(self, b)) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// The methods that apply to a call, with the values of their static parameters.
+    pub fn applicable(&mut self, call: &[u64], world: u64) -> R<Vec<(u64, u64)>> {
+        if call.len() == 0 {
+            return Ok(Vec::new());
+        }
+        let mut near = Vec::new();
+        self.reach(call[0], &mut near);
+        // the names of the first arguments' types
+        let mut names: Vec<u64> = Vec::new();
+        let mut ends = [0usize; HEADS];
+        let mut known = [false; HEADS];
+        let mut i = 0;
+        while i < HEADS && i < call.len() {
+            let t = call[i];
+            known[i] = true;
+            if self.is_type_of(t) {
+                names.push(A_TYPE);
+                if !has_free(self, type_arg(self, t)) {
+                    self.names_of(self.tag(type_arg(self, t)), &mut names);
+                } else {
+                    known[i] = false;
+                }
+            } else {
+                // a kind, or `typeof(Union{})`, may be under a `Type{...}`
+                if is_kind_or_anytype(self, t) {
+                    names.push(A_TYPE);
+                }
+                known[i] = self.names_of(t, &mut names);
+            }
+            ends[i] = names.len();
+            i += 1;
+        }
+        let mut found: Vec<(u64, u64)> = Vec::new();
+        let mut tuple = 0;
+        let n = call.len() as u32;
+        for i in near {
+            let e = self.calls.entries[i as usize];
+            if world < e.from || world > e.to || n < e.fixed || n > e.fixed && !e.more {
+                continue;
+            }
+            let mut a = 0;
+            let mut may = true;
+            while a < HEADS && a < call.len() {
+                let from = if a == 0 { 0 } else { ends[a - 1] };
+                if e.heads[a] != ANYTHING && known[a] && !names[from..ends[a]].contains(&e.heads[a]) {
+                    may = false;
+                    break;
+                }
+                a += 1;
+            }
+            if !may {
+                continue;
+            }
+            if e.closed {
+                if self.applies_closed(call, e.sig)? {
+                    found.push((e.method, self.roots.empty_svec));
+                }
+                continue;
+            }
+            if tuple == 0 {
+                tuple = self.call_type(call);
+            }
+            if let Some(env) = self.match_type(tuple, e.sig)? {
+                found.push((e.method, env));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether a call is under a signature without variables: then each argument is under its parameter.
+    fn applies_closed(&mut self, call: &[u64], sig: u64) -> R<bool> {
+        let n = nparams(self, sig);
+        let mut i = 0;
+        while i < call.len() {
+            let mut p = self.param(sig, if (i as u64) < n { i as u64 } else { n - 1 });
+            if self.is_vararg(p) {
+                p = va_elem(self, p);
+            }
+            if !self.subtype(call[i], p)? {
+                return Ok(false);
+            }
+            i += 1;
+        }
+        Ok(true)
+    }
+
+    fn choose_slowly(&mut self, call: &[u64], world: u64) -> R<Choice> {
+        let found = self.applicable(call, world)?;
+        if found.len() == 0 {
+            return Ok(Choice::NoMethod);
+        }
+        if found.len() == 1 {
+            return Ok(Choice::Found(found[0].0, found[0].1));
+        }
+        // one that beats all others
+        let n = found.len();
+        let mut beats = vec![false; n * n];
+        let mut i = 0;
+        while i < n {
+            let mut j = 0;
+            let mut all = true;
+            while j < n {
+                if i != j {
+                    let b = self.method_more_specific(found[i].0, found[j].0)?;
+                    beats[i * n + j] = b;
+                    all = all && b;
+                }
+                j += 1;
+            }
+            if all {
+                return Ok(Choice::Found(found[i].0, found[i].1));
+            }
+            i += 1;
+        }
+        // `more specific` isn't transitive: C now drops those that others cover. Two that nothing beats are an ambiguity for sure
+        let mut unbeaten = 0;
+        let mut j = 0;
+        while j < n {
+            let mut i = 0;
+            while i < n && !beats[i * n + j] {
+                i += 1;
+            }
+            if i == n {
+                unbeaten += 1;
+            }
+            j += 1;
+        }
+        if unbeaten >= 2 {
+            return Ok(Choice::Ambiguous);
+        }
+        gave_up!("a choice among {} methods with no order, for a call to {}", n, self.show(call[0]))
     }
 }

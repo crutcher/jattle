@@ -1,8 +1,1190 @@
-//! The machine. STUB.
-pub struct Run {}
+//! The machine: frames of registers in one array, a call cache, handlers and exceptions as plain lists.
+//!
+//! A frame's registers are its slots, then one for each statement. Arguments are worked out straight into the first registers of the
+//! frame that is called. The machine runs Julia's code without using our own stack, except where the kernel itself has to ask Julia
+//! code for something (`call_julia`): those runs are nested, and counted.
+
+use crate::builtins::{builtin_of_name, Builtin};
+use crate::decode::{Decoded, Op, Opd, Other, CONST, NONE, REG, SLOT};
+use crate::dispatch::Choice;
+use crate::intrinsics::{prim_of_name, Prim};
+use crate::kernel::{Stop, K, R};
+use crate::mem::{mix, Table, Val, UNSET};
+use crate::{gave_up, not_supported};
+
+/// Bits of the spare half of a type record's flag word, beside "held as bits" (bit 48).
+const INFO_KIND: u64 = 2;
+const INFO_BUILTIN: u64 = 4;
+
+/// So many frames, and Julia's `StackOverflowError` is thrown. rc1's own limit depends on the frames' sizes: 8 MB of stack.
+const MAX_FRAMES: usize = 200_000;
+/// So many runs inside runs, and the kernel gives up.
+const MAX_NEST: u32 = 150;
+
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub code: u32,
+    /// The next instruction, as an index into all instructions.
+    pub pc: u32,
+    /// The frame's first register, the one before its statements' registers (so that `ssa + pc` is a statement's), and its end.
+    pub base: u32,
+    pub ssa: u32,
+    pub top: u32,
+    /// How many methods had been added to the tables in this frame's world.
+    pub ver: u32,
+    pub world: u64,
+    pub sparams: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Handler {
+    pub frame: u32,
+    pub to: u32,
+    pub scope: Val,
+}
+
+/// What a call with these types found, from `ver` on.
+#[derive(Clone, Copy)]
+pub struct Found {
+    ver: u32,
+    keys: u32,
+    n: u32,
+    code: u32,
+    sparams: u64,
+    method: u64,
+}
+
+pub struct Run {
+    pub code: Decoded,
+    pub regs: Vec<Val>,
+    pub cur: Frame,
+    pub frames: Vec<Frame>,
+    pub handlers: Vec<Handler>,
+    pub exceptions: Vec<Val>,
+    pub scope: Val,
+    /// The call cache: entries by the hash of their keys, and for each call in the code the entry that it used last.
+    pub calls: Table,
+    pub found: Vec<Found>,
+    pub keys: Vec<u64>,
+    pub sites: Vec<u32>,
+    /// The worlds in which methods were added after the image was made, in order, with the method.
+    pub added: Vec<(u64, u64)>,
+    /// Decoded code by method; generated code by method and the call's keys is in `found`.
+    pub bodies: Table,
+    pub prims: Vec<Prim>,
+    pub nest: u32,
+    /// Set when the exception on its way is the one already on top of the list: `rethrow`.
+    pub rethrown: bool,
+    pub steps: u64,
+    pub limit: u64,
+    /// Steps for each method, if somebody asked.
+    pub profile: bool,
+    pub calls_of: Vec<u64>,
+    pub trace: bool,
+    /// Set by the loader or on first use.
+    pub modules: Vec<u64>,
+    pub last_memory_type: (u64, u64),
+    pub vector_any: (u64, u64),
+    pub cpu: u64,
+    pub typeapp: u64,
+}
 
 impl Run {
     pub fn new() -> Run {
-        Run {}
+        Run {
+            code: Decoded::new(),
+            regs: vec![UNSET; 1 << 16],
+            cur: Frame { code: 0, pc: 0, base: 0, ssa: 0, top: 0, ver: 0, world: 0, sparams: 0 },
+            frames: Vec::new(),
+            handlers: Vec::new(),
+            exceptions: Vec::new(),
+            scope: UNSET,
+            calls: Table::new(1 << 14),
+            found: Vec::new(),
+            keys: Vec::new(),
+            sites: Vec::new(),
+            added: Vec::new(),
+            bodies: Table::new(1 << 12),
+            prims: Vec::new(),
+            nest: 0,
+            rethrown: false,
+            steps: 0,
+            limit: u64::MAX,
+            profile: false,
+            calls_of: Vec::new(),
+            trace: false,
+            modules: Vec::new(),
+            last_memory_type: (0, 0),
+            vector_any: (0, 0),
+            cpu: 0,
+            typeapp: 0,
+        }
+    }
+}
+
+impl K {
+    /// Marks the kinds of types and the types of builtin functions, and numbers the intrinsics. After loading.
+    pub fn index_functions(&mut self) {
+        let kinds = [
+            self.known.datatype,
+            self.known.unionall,
+            self.known.union_,
+            self.known.typeofbottom,
+            self.known.typeeq,
+            self.known.typeegal,
+        ];
+        for t in kinds {
+            let w = self.mem.ld(t + 48);
+            self.mem.st(t + 48, w | INFO_KIND << 48);
+        }
+        let list = self.roots.intrinsics;
+        let n = self.svec_len(list);
+        let mut i = 0;
+        while i < n {
+            let name = self.symbol_text(self.svec_ref(list, i));
+            self.run.prims.push(prim_of_name(&name).unwrap_or(Prim::llvmcall));
+            i += 1;
+        }
+        // builtin functions are constants of Core
+        let bindings = self.mem.ld(self.roots.core + 16);
+        let n = self.svec_len(bindings);
+        let mut i = 0;
+        while i < n {
+            let b = self.svec_ref(bindings, i);
+            i += 1;
+            let g = self.mem.ld(b);
+            let p = self.mem.ld(b + 16);
+            if g == 0 || p == 0 {
+                continue;
+            }
+            let v = self.mem.ld(p);
+            if v == 0 {
+                continue;
+            }
+            let t = self.tag(v);
+            if self.type_super(t) != self.known.builtin || t == self.known.intrinsicfunction {
+                continue;
+            }
+            let name = self.symbol_text(self.mem.ld(g + 8));
+            let b = builtin_of_name(&name);
+            if b != Builtin::Unknown {
+                let w = self.mem.ld(t + 48) & 0xffff_ffff_ffff;
+                self.mem.st(t + 48, w | INFO_BUILTIN << 48 | (b as u64) << 56);
+            }
+        }
+        self.run.cur.world = self.world;
+        self.run.scope = self.nothing();
+        self.run.modules.push(self.roots.main);
+    }
+
+    #[inline(always)]
+    fn info(&self, t: u64) -> u64 {
+        self.mem.ld(t + 48) >> 48
+    }
+
+    fn version(&self, world: u64) -> u32 {
+        // the last entry is the newest: nearly every question is about the end of the list
+        let a = &self.run.added;
+        let mut n = a.len();
+        while n > 0 && a[n - 1].0 > world {
+            n -= 1;
+        }
+        n as u32
+    }
+
+    /// Tells the machine that a method was added in `self.world`.
+    pub fn method_added(&mut self, m: u64) {
+        self.run.added.push((self.world, m));
+    }
+
+    // ---- Operands
+
+    #[inline(always)]
+    pub fn get(&mut self, o: Opd) -> R<Val> {
+        let i = (o >> 2) as usize;
+        match o & 3 {
+            REG => Ok(self.run.regs[self.run.cur.base as usize + i]),
+            SLOT => {
+                let v = self.run.regs[self.run.cur.base as usize + i];
+                if v.t == 0 { self.unset_slot(i) } else { Ok(v) }
+            }
+            CONST => Ok(self.run.code.consts[i]),
+            _ => {
+                if let Other::Global { part, value, .. } = self.run.code.others[i] {
+                    let w = self.run.cur.world;
+                    if part != 0 && self.mem.ld(part + 8) <= w && w <= self.mem.ld(part + 16) {
+                        return Ok(value);
+                    }
+                }
+                self.other_operand(i)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unset_slot(&mut self, i: usize) -> R<Val> {
+        let info = self.run.code.codes[self.run.cur.code as usize].info;
+        let name = self.vector_items(self.mem.ld(info + 32))[i];
+        let scope = self.symbol_val("local");
+        let world = self.run.cur.world;
+        Err(self.undef_var(name, world, scope))
+    }
+
+    #[inline(never)]
+    fn other_operand(&mut self, i: usize) -> R<Val> {
+        match self.run.code.others[i] {
+            Other::Global { binding, .. } => {
+                let w = self.run.cur.world;
+                if let Some((part, value)) = self.constant_partition(binding, w)? {
+                    self.run.code.others[i] = Other::Global { binding, part, value };
+                    return Ok(value);
+                }
+                match self.binding_value(binding, w)? {
+                    Some(v) => Ok(v),
+                    None => {
+                        let name = self.binding_name(binding);
+                        let m = self.binding_module(binding);
+                        let m = self.obj(m);
+                        Err(self.undef_var(name, w, m))
+                    }
+                }
+            }
+            Other::Static(n) => {
+                let p = self.svec_ref(self.run.cur.sparams, n as u64);
+                match self.static_value(p)? {
+                    Some(v) => Ok(v),
+                    None => {
+                        let var = if self.tag(p) == self.known.svec { self.svec_ref(p, 0) } else { p };
+                        let name = self.mem.ld(self.unwrap_var(var));
+                        let scope = self.symbol_val("static_parameter");
+                        let w = self.run.cur.world;
+                        Err(self.undef_var(name, w, scope))
+                    }
+                }
+            }
+            Other::IsDefinedSlot(n) => {
+                let set = self.run.regs[self.run.cur.base as usize + n as usize].t != 0;
+                Ok(self.bool_(set))
+            }
+            Other::IsDefinedStatic(n) => {
+                let p = self.svec_ref(self.run.cur.sparams, n as u64);
+                let set = self.static_value(p)?.is_some();
+                Ok(self.bool_(set))
+            }
+            Other::Exception => {
+                let n = self.run.exceptions.len();
+                if n == 0 {
+                    not_supported!("the current exception where there is none");
+                }
+                Ok(self.run.exceptions[n - 1])
+            }
+        }
+    }
+
+    fn unwrap_var(&self, v: u64) -> u64 {
+        let mut v = v;
+        while self.tag(v) == self.known.svec {
+            v = self.svec_ref(v, 0);
+        }
+        v
+    }
+
+    /// `jl_sparam_defined_value`: a static parameter's value, unless matching left it open.
+    pub fn static_value(&mut self, p: u64) -> R<Option<Val>> {
+        let t = self.tag(p);
+        if t == self.known.typevar {
+            return Ok(None);
+        }
+        if t == self.known.svec {
+            // (variable, whether it is constrained to one value)
+            if self.svec_len(p) == 2 {
+                let tv = self.svec_ref(p, 0);
+                let one = self.svec_ref(p, 1);
+                if self.tag(tv) == self.known.typevar && self.unbox(one) == self.bool_(true) && self.mem.ld(tv + 8) == self.mem.ld(tv + 16) {
+                    return Ok(Some(self.unbox(self.mem.ld(tv + 8))));
+                }
+            }
+            return Ok(None);
+        }
+        Ok(Some(self.unbox(p)))
+    }
+
+    // ---- Calls
+
+    /// Room for registers up to `n`.
+    #[inline(always)]
+    fn room(&mut self, n: usize) {
+        if n > self.run.regs.len() {
+            self.grow(n)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, n: usize) {
+        let mut size = self.run.regs.len();
+        while size < n {
+            size *= 2;
+        }
+        self.run.regs.resize(size, UNSET);
+    }
+
+    /// A key of the call cache: an argument's type, or if it is itself a type its own address, marked.
+    #[inline(always)]
+    fn key(&self, v: Val) -> u64 {
+        if self.info(v.t) & INFO_KIND != 0 { v.w | 1 } else { v.t }
+    }
+
+    #[inline(always)]
+    fn keys_match(&self, e: Found, sp: usize, n: usize) -> bool {
+        if e.n as usize != n {
+            return false;
+        }
+        let mut i = 0;
+        while i < n {
+            if self.run.keys[e.keys as usize + i] != self.key(self.run.regs[sp + i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// The code for the call whose function and `n - 1` arguments are at `sp`.
+    #[inline(always)]
+    fn lookup(&mut self, sp: usize, n: usize, ver: u32, world: u64, site: usize) -> R<Found> {
+        if site != 0 {
+            let e = self.run.sites[site];
+            if e != 0 {
+                let e = self.run.found[e as usize - 1];
+                if e.ver == ver && self.keys_match(e, sp, n) {
+                    return Ok(e);
+                }
+            }
+        }
+        self.lookup_table(sp, n, ver, world, site)
+    }
+
+    #[inline(never)]
+    fn lookup_table(&mut self, sp: usize, n: usize, ver: u32, world: u64, site: usize) -> R<Found> {
+        let mut h = mix(0, n as u64);
+        let mut i = 0;
+        while i < n {
+            h = mix(h, self.key(self.run.regs[sp + i]));
+            i += 1;
+        }
+        let mut older = usize::MAX;
+        let mut at = self.run.calls.start(h);
+        while let Some((i, e)) = self.run.calls.next(h, at) {
+            let f = self.run.found[e as usize];
+            if self.keys_match(f, sp, n) {
+                if f.ver == ver {
+                    if site != 0 {
+                        self.run.sites[site] = e as u32 + 1;
+                    }
+                    return Ok(f);
+                }
+                if f.ver < ver && (older == usize::MAX || self.run.found[older].ver < f.ver) {
+                    older = e as usize;
+                }
+            }
+            at = i + 1;
+        }
+        let mut call = Vec::with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            let v = self.run.regs[sp + i];
+            call.push(self.lookup_type(v)?);
+            i += 1;
+        }
+        // An older answer still holds if no method that was added since applies to this call.
+        if older != usize::MAX {
+            let mut holds = true;
+            let mut j = self.run.found[older].ver as usize;
+            while j < ver as usize && holds {
+                let m = self.run.added[j].1;
+                let sig = self.mem.ld(m + 48);
+                holds = self.match_signature(&call, sig)?.is_none();
+                j += 1;
+            }
+            if holds {
+                self.run.found[older].ver = ver;
+                if site != 0 {
+                    self.run.sites[site] = older as u32 + 1;
+                }
+                return Ok(self.run.found[older]);
+            }
+        }
+        let (method, sparams) = match self.choose(&call, world)? {
+            Choice::Found(m, s) => (m, s),
+            Choice::NoMethod | Choice::Ambiguous => {
+                let f = self.run.regs[sp];
+                let args = self.args(sp, 0, n - 1);
+                return Err(self.method_error(f, &args, world));
+            }
+        };
+        let (code, whole) = self.code_for(method, sparams, &call, world)?;
+        let keys = self.run.keys.len() as u32;
+        let mut i = 0;
+        while i < n {
+            let key = self.key(self.run.regs[sp + i]);
+            self.run.keys.push(key);
+            i += 1;
+        }
+        let f = Found { ver, keys, n: n as u32, code, sparams, method };
+        if !whole {
+            // code that a generator made for this world only
+            return Ok(f);
+        }
+        self.run.found.push(f);
+        let e = self.run.found.len() - 1;
+        self.run.calls.add(h, e as u64);
+        if site != 0 {
+            self.run.sites[site] = e as u32 + 1;
+        }
+        Ok(f)
+    }
+
+    /// The decoded body of a method for a call, and whether it holds in every later world too (until a new method applies).
+    pub fn code_for(&mut self, method: u64, sparams: u64, call: &[u64], world: u64) -> R<(u32, bool)> {
+        let nargs = self.mem.ld(method + 168) as u32;
+        let isva = self.mem.byte(method + 184) != 0;
+        let generator = self.mem.ld(method + 112);
+        if generator != 0 {
+            let info = self.generate(method, generator, sparams, call, world, nargs, isva)?;
+            let code = self.decode(info, method, nargs, isva)?;
+            return Ok((code, true));
+        }
+        let mut at = self.run.bodies.start(method);
+        while let Some((i, code)) = self.run.bodies.next(method, at) {
+            if self.run.code.codes[code as usize].method == method {
+                return Ok((code as u32, true));
+            }
+            at = i + 1;
+        }
+        let info = self.mem.ld(method + 88);
+        if info == 0 {
+            not_supported!("a method without code, {}", self.symbol_text(self.mem.ld(method)));
+        }
+        if self.tag(info) != self.known.codeinfo {
+            not_supported!("compressed code of {}", self.symbol_text(self.mem.ld(method)));
+        }
+        let code = self.decode(info, method, nargs, isva)?;
+        self.run.bodies.add(method, code as u64);
+        Ok((code, true))
+    }
+
+    /// `jl_code_for_staged`: runs a generated function's generator, as Julia code, for the types of a call.
+    fn generate(&mut self, method: u64, generator: u64, sparams: u64, call: &[u64], world: u64, nargs: u32, isva: bool) -> R<u64> {
+        let mut args = vec![Val { t: self.known.uint64, w: world }, self.obj(method)];
+        for p in self.svec_items(sparams) {
+            match self.static_value(p)? {
+                Some(v) => args.push(v),
+                None => args.push(self.unbox(p)),
+            }
+        }
+        let fixed = nargs as usize - isva as usize;
+        let mut i = 0;
+        while i < fixed {
+            args.push(self.unbox(call[i]));
+            i += 1;
+        }
+        if isva {
+            let mut rest = Vec::new();
+            while i < call.len() {
+                rest.push(self.unbox(call[i]));
+                i += 1;
+            }
+            let rest = self.new_tuple(&rest)?;
+            args.push(rest);
+        }
+        let g = self.unbox(generator);
+        let at = self.mem.ld(method + 40);
+        let info = self.call_julia(g, &args, at)?;
+        if info.t != self.known.codeinfo {
+            return Err(self.error("As of Julia 1.12, generated functions must return `CodeInfo`. See `Base.generated_body_to_codeinfo`."));
+        }
+        Ok(info.w)
+    }
+
+    /// Starts the frame of a call whose function and arguments are at `sp`; the current frame waits.
+    #[inline(always)]
+    fn enter(&mut self, f: Found, sp: usize, n: usize, world: u64, ver: u32) -> R<()> {
+        let c = self.run.code.codes[f.code as usize];
+        let nargs = c.nargs as usize;
+        if c.isva {
+            let fixed = nargs - 1;
+            let mut rest = Vec::with_capacity(n - fixed);
+            let mut i = fixed;
+            while i < n {
+                rest.push(self.run.regs[sp + i]);
+                i += 1;
+            }
+            let rest = self.new_tuple(&rest)?;
+            self.run.regs[sp + fixed] = rest;
+        } else if n != nargs {
+            not_supported!("a call with {} arguments of a body with {}", n, nargs);
+        }
+        let mut i = nargs;
+        let nslots = c.nslots as usize;
+        let top = sp + nslots + c.len as usize;
+        self.room(top + 64);
+        while i < nslots {
+            self.run.regs[sp + i] = UNSET;
+            i += 1;
+        }
+        if self.run.frames.len() >= MAX_FRAMES {
+            return Err(self.stack_overflow());
+        }
+        if self.run.profile {
+            self.count_call(f.code);
+        }
+        let old = self.run.cur;
+        self.run.frames.push(old);
+        self.run.cur = Frame {
+            code: f.code,
+            pc: c.start,
+            base: sp as u32,
+            ssa: (sp as u32 + c.nslots).wrapping_sub(c.start),
+            top: top as u32,
+            ver,
+            world,
+            sparams: f.sparams,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn count_call(&mut self, code: u32) {
+        while self.run.calls_of.len() <= code as usize {
+            self.run.calls_of.push(0);
+        }
+        self.run.calls_of[code as usize] += 1;
+    }
+
+    /// Calls what is at `sp` with the `n - 1` values after it. `Some` if that gave a value at once, `None` if a frame was started.
+    #[inline(always)]
+    fn call(&mut self, sp: usize, n: usize, world: u64, ver: u32, site: usize) -> R<Option<Val>> {
+        let f = self.run.regs[sp];
+        if f.t == self.known.intrinsicfunction {
+            return Ok(Some(self.intrinsic(f.w, sp, n - 1)?));
+        }
+        let info = self.info(f.t);
+        if info & INFO_BUILTIN != 0 {
+            let b = info >> 8;
+            return self.call_builtin(b, sp, n, world, ver);
+        }
+        let e = self.lookup(sp, n, ver, world, site)?;
+        self.enter(e, sp, n, world, ver)?;
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn call_builtin(&mut self, number: u64, sp: usize, n: usize, world: u64, ver: u32) -> R<Option<Val>> {
+        let b = crate::builtins::ALL[number as usize];
+        match b {
+            Builtin::ApplyIterate | Builtin::CallLatest | Builtin::InvokeLatest | Builtin::InvokeInWorld | Builtin::CallInWorld
+            | Builtin::CallInWorldTotal | Builtin::Invoke | Builtin::ModifyField | Builtin::ModifyGlobal | Builtin::MemoryRefModify => {
+                self.call_calling(b, sp, n, world, ver)
+            }
+            _ => Ok(Some(self.builtin(b, sp, n - 1, world)?)),
+        }
+    }
+
+    /// Moves the function and arguments from `sp + from` on down to `sp`.
+    fn shift(&mut self, sp: usize, from: usize, n: usize) {
+        let mut i = from;
+        while i < n {
+            self.run.regs[sp + i - from] = self.run.regs[sp + i];
+            i += 1;
+        }
+    }
+
+    /// The builtins that call Julia code.
+    #[inline(never)]
+    fn call_calling(&mut self, b: Builtin, sp: usize, n: usize, world: u64, ver: u32) -> R<Option<Val>> {
+        match b {
+            Builtin::ApplyIterate => {
+                if n < 3 {
+                    return Err(self.argument_error("_apply_iterate: too few arguments (expected 2)"));
+                }
+                let iterate = self.run.regs[sp + 1];
+                let f = self.run.regs[sp + 2];
+                let mut items = Vec::new();
+                let mut i = 3;
+                // `svec(xs...)` and the like need no copy, but a copy is no wrong answer: `svec` of a simple vector is that vector
+                if n == 4 && self.info(f.t) >> 8 == Builtin::Svec as u64 && self.info(f.t) & INFO_BUILTIN != 0 {
+                    let x = self.run.regs[sp + 3];
+                    if x.t == self.known.svec {
+                        return Ok(Some(x));
+                    }
+                }
+                while i < n {
+                    let x = self.run.regs[sp + i];
+                    // the arguments stay above what a nested run would use
+                    self.splat(iterate, x, &mut items, sp + n, world)?;
+                    i += 1;
+                }
+                self.room(sp + items.len() + 64);
+                self.run.regs[sp] = f;
+                let mut i = 0;
+                while i < items.len() {
+                    self.run.regs[sp + 1 + i] = items[i];
+                    i += 1;
+                }
+                self.call_any(sp, items.len() + 1, world, ver)
+            }
+            Builtin::CallLatest | Builtin::InvokeLatest => {
+                if n < 2 {
+                    return Err(self.argument_error("invokelatest: too few arguments (expected 1)"));
+                }
+                self.shift(sp, 1, n);
+                let world = self.world;
+                let ver = self.version(world);
+                self.call_any(sp, n - 1, world, ver)
+            }
+            Builtin::InvokeInWorld | Builtin::CallInWorld | Builtin::CallInWorldTotal => {
+                if n < 3 {
+                    return Err(self.argument_error("invoke_in_world: too few arguments (expected 2)"));
+                }
+                let w = self.run.regs[sp + 1];
+                self.check_type("invoke_in_world", w, self.known.uint64)?;
+                self.shift(sp, 2, n);
+                let world = if w.w < self.world { w.w } else { self.world };
+                let ver = self.version(world);
+                self.call_any(sp, n - 2, world, ver)
+            }
+            Builtin::Invoke => {
+                if n < 3 {
+                    return Err(self.argument_error("invoke: too few arguments (expected 2)"));
+                }
+                self.invoke(sp, n, world, ver)
+            }
+            Builtin::ModifyField => {
+                let (x, f, op, v) = (self.run.regs[sp + 1], self.run.regs[sp + 2], self.run.regs[sp + 3], self.run.regs[sp + 4]);
+                self.modify_field(x, f, op, v, sp + n, world)
+            }
+            _ => not_supported!("the builtin {}", self.show(self.run.regs[sp].t)),
+        }
+    }
+
+    #[inline(never)]
+    fn call_any(&mut self, sp: usize, n: usize, world: u64, ver: u32) -> R<Option<Val>> {
+        let f = self.run.regs[sp];
+        if f.t == self.known.intrinsicfunction {
+            return Ok(Some(self.intrinsic(f.w, sp, n - 1)?));
+        }
+        let info = self.info(f.t);
+        if info & INFO_BUILTIN != 0 {
+            let b = crate::builtins::ALL[(info >> 8) as usize];
+            return match b {
+                Builtin::ApplyIterate | Builtin::CallLatest | Builtin::InvokeLatest | Builtin::InvokeInWorld | Builtin::CallInWorld
+                | Builtin::CallInWorldTotal | Builtin::Invoke | Builtin::ModifyField | Builtin::ModifyGlobal | Builtin::MemoryRefModify => {
+                    self.call_calling(b, sp, n, world, ver)
+                }
+                _ => Ok(Some(self.builtin(b, sp, n - 1, world)?)),
+            };
+        }
+        let e = self.lookup_table(sp, n, ver, world, 0)?;
+        self.enter(e, sp, n, world, ver)?;
+        Ok(None)
+    }
+
+    /// Adds what `x` iterates over to `items`: `jl_f__apply_iterate`'s own cases, and `iterate` for the rest.
+    fn splat(&mut self, iterate: Val, x: Val, items: &mut Vec<Val>, sp: usize, world: u64) -> R<()> {
+        if x.t == self.known.svec {
+            for p in self.svec_items(x.w) {
+                if p == 0 {
+                    return Err(self.undef_ref());
+                }
+                items.push(self.unbox(p));
+            }
+            return Ok(());
+        }
+        let name = self.type_name(x.t);
+        if name == self.tuple_name || name == self.namedtuple_name {
+            let n = match self.layout(x.t) {
+                Some(l) => l.nfields,
+                None => 0,
+            };
+            let mut i = 0;
+            while i < n {
+                match self.get_field(x, i)? {
+                    Some(v) => items.push(v),
+                    None => return Err(self.undef_ref()),
+                }
+                i += 1;
+            }
+            return Ok(());
+        }
+        if name == self.array_name && self.param(x.t, 1) != 0 {
+            // an Array's items in memory order, whatever its dimensions
+            let r = match self.get_field(x, 0)? {
+                Some(r) => r,
+                None => return Err(self.undef_ref()),
+            };
+            let size = match self.get_field(x, 1)? {
+                Some(s) => s,
+                None => return Err(self.undef_ref()),
+            };
+            let dims = match self.layout(size.t) {
+                Some(l) => l.nfields,
+                None => 0,
+            };
+            let mut n = 1;
+            let mut i = 0;
+            while i < dims {
+                if let Some(d) = self.get_field(size, i)? {
+                    n *= d.w;
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < n {
+                match self.memoryref_at(r, i)? {
+                    Some(v) => items.push(v),
+                    None => return Err(self.undef_ref()),
+                }
+                i += 1;
+            }
+            return Ok(());
+        }
+        if name == self.memory_name {
+            let r = self.memory_start(x)?;
+            let n = self.mem.ld(x.w);
+            let mut i = 0;
+            while i < n {
+                match self.memoryref_at(r, i)? {
+                    Some(v) => items.push(v),
+                    None => return Err(self.undef_ref()),
+                }
+                i += 1;
+            }
+            return Ok(());
+        }
+        let mut next = self.call_julia_at(iterate, &[x], world, sp)?;
+        while !self.is_nothing(next) {
+            let (item, state) = match (self.get_field(next, 0)?, self.get_field(next, 1)?) {
+                (Some(item), Some(state)) => (item, state),
+                _ => return Err(self.undef_ref()),
+            };
+            items.push(item);
+            next = self.call_julia_at(iterate, &[x, state], world, sp)?;
+        }
+        Ok(())
+    }
+
+    /// `Core.invoke(f, T, args...)`, for a tuple type or a method.
+    fn invoke(&mut self, sp: usize, n: usize, world: u64, ver: u32) -> R<Option<Val>> {
+        let f = self.run.regs[sp + 1];
+        let which = self.run.regs[sp + 2];
+        self.shift(sp + 1, 2, n - 1);
+        self.run.regs[sp] = f;
+        let n = n - 2;
+        let mut call = Vec::with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            let v = self.run.regs[sp + i];
+            call.push(self.lookup_type(v)?);
+            i += 1;
+        }
+        let method = if which.t == self.known.method {
+            which.w
+        } else if which.t == self.known.methodinstance {
+            self.mem.ld(which.w)
+        } else {
+            let t = self.unwrap_unionall(which.w);
+            if !self.is_kind(which.t) || !self.is_tuple_type(t) {
+                return Err(self.type_error("invoke", self.known.type_, which));
+            }
+            let args = self.new_tuple_type_of(&call[1..])?;
+            if !self.subtype(args, which.w)? {
+                return Err(self.error("invoke: argument type error"));
+            }
+            if which.w != t {
+                not_supported!("invoke with a signature that has a where");
+            }
+            let mut sig = vec![call[0]];
+            for p in self.svec_items(self.type_params(t)) {
+                sig.push(p);
+            }
+            match self.choose(&sig, world)? {
+                Choice::Found(m, _) => m,
+                _ => {
+                    let args = self.args(sp, 0, n - 1);
+                    return Err(self.method_error(f, &args, world));
+                }
+            }
+        };
+        let sig = self.mem.ld(method + 48);
+        let sparams = match self.match_signature(&call, sig)? {
+            Some(s) => s,
+            None => return Err(self.error("invoke: argument type error")),
+        };
+        let (code, _) = self.code_for(method, sparams, &call, world)?;
+        self.enter(Found { ver, keys: 0, n: n as u32, code, sparams, method }, sp, n, world, ver)?;
+        Ok(None)
+    }
+
+    fn new_tuple_type_of(&mut self, items: &[u64]) -> R<u64> {
+        self.tuple_type(items)
+    }
+
+    fn modify_field(&mut self, x: Val, f: Val, op: Val, v: Val, sp: usize, world: u64) -> R<Option<Val>> {
+        let i = self.checked_field("modifyfield!", x, f, true)?;
+        let old = match self.get_field(x, i)? {
+            Some(old) => old,
+            None => return Err(self.undef_ref()),
+        };
+        let new = self.call_julia_at(op, &[old, v], world, sp)?;
+        let ft = self.field_type(x.t, i)?;
+        if !self.isa(new, ft)? {
+            return Err(self.type_error("modifyfield!", ft, new));
+        }
+        self.put_field(x.t, x.w, i, new)?;
+        let pair = self.modify_result(ft, old, new)?;
+        Ok(Some(pair))
+    }
+
+    // ---- Runs
+
+    /// Calls a Julia function from the kernel itself, and waits for what it returns or throws.
+    pub fn call_julia(&mut self, f: Val, args: &[Val], world: u64) -> R<Val> {
+        let sp = self.run.cur.top as usize + 64;
+        self.call_julia_at(f, args, world, sp)
+    }
+
+    fn call_julia_at(&mut self, f: Val, args: &[Val], world: u64, sp: usize) -> R<Val> {
+        // whatever is being worked out for a call may lie in the 64 registers after the frame, or in as many as the call has arguments
+        let sp = if sp < self.run.cur.top as usize + 64 { self.run.cur.top as usize + 64 } else { sp };
+        self.room(sp + args.len() + 64);
+        self.run.regs[sp] = f;
+        let mut i = 0;
+        while i < args.len() {
+            self.run.regs[sp + 1 + i] = args[i];
+            i += 1;
+        }
+        let ver = self.version(world);
+        self.nested(|k: &mut K| k.call_any(sp, args.len() + 1, world, ver))
+    }
+
+    /// Runs what `start` starts to its end, inside the current run.
+    fn nested(&mut self, start: impl FnOnce(&mut K) -> R<Option<Val>>) -> R<Val> {
+        if self.run.nest >= MAX_NEST {
+            gave_up!("{} runs inside each other", MAX_NEST);
+        }
+        self.run.nest += 1;
+        let cur = self.run.cur;
+        let floor = self.run.frames.len();
+        let handlers = self.run.handlers.len();
+        let scope = self.run.scope;
+        let r = match start(self) {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => self.go(floor, handlers),
+            Err(Stop::Throw(e)) => {
+                self.run.exceptions.push(e);
+                Err(Stop::Throw(e))
+            }
+            Err(e) => Err(e),
+        };
+        self.run.nest -= 1;
+        if let Err(Stop::Throw(_)) = &r {
+            // the one who asked throws it again, and that adds it again
+            self.run.exceptions.pop();
+        }
+        if let Err(Stop::Throw(_)) | Ok(_) = &r {
+            self.run.frames.truncate(floor);
+            self.run.handlers.truncate(handlers);
+            self.run.cur = cur;
+            self.run.scope = scope;
+        }
+        r
+    }
+
+    /// Runs a top-level statement's code (`Expr(:thunk, code)`), in the newest world.
+    pub fn run_thunk(&mut self, info: u64) -> R<Val> {
+        let nslots = self.mem.ld(self.mem.ld(info + 40) + 16) as u32;
+        let code = self.decode(info, 0, 0, false)?;
+        let c = self.run.code.codes[code as usize];
+        let sp = self.run.cur.top as usize + 64;
+        self.room(sp + nslots as usize + c.len as usize + 64);
+        let world = self.world;
+        let ver = self.version(world);
+        let empty = self.roots.empty_svec;
+        self.nested(|k: &mut K| {
+            k.enter(Found { ver, keys: 0, n: 0, code, sparams: empty, method: 0 }, sp, 0, world, ver)?;
+            Ok(None)
+        })
+    }
+
+    /// Runs until the frame above `floor` returns.
+    fn go(&mut self, floor: usize, handlers: usize) -> R<Val> {
+        loop {
+            match self.steps(floor) {
+                Ok(v) => return Ok(v),
+                Err(Stop::Throw(e)) => {
+                    if self.run.trace {
+                        self.trace_throw(e);
+                    }
+                    if !self.run.rethrown {
+                        self.run.exceptions.push(e);
+                    }
+                    self.run.rethrown = false;
+                    if !self.unwind(handlers) {
+                        return Err(Stop::Throw(e));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn trace_throw(&mut self, e: Val) {
+        eprintln!("throw {}", self.show(e.t));
+        let n = match self.layout(e.t) {
+            Some(l) => l.nfields,
+            None => 0,
+        };
+        let mut i = 0;
+        while i < n {
+            if let Ok(Some(v)) = self.get_field(e, i) {
+                let a = self.boxed(v);
+                let mut text = self.show(a);
+                if text.len() > 300 {
+                    text = text.chars().take(300).collect();
+                }
+                eprintln!("    .{} = {} :: {}", i + 1, text, self.show(v.t));
+            }
+            i += 1;
+        }
+        eprintln!("{}", self.backtrace(12));
+    }
+
+    /// Gives control to the innermost handler of this run, if it has one.
+    fn unwind(&mut self, handlers: usize) -> bool {
+        while self.run.handlers.len() > handlers {
+            let h = match self.run.handlers.pop() {
+                Some(h) => h,
+                None => return false,
+            };
+            self.run.scope = h.scope;
+            if (h.frame as usize) < self.run.frames.len() {
+                self.run.cur = self.run.frames[h.frame as usize];
+                self.run.frames.truncate(h.frame as usize);
+            }
+            if h.to != NONE {
+                self.run.cur.pc = h.to;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The value of the statement at `pc`: into its register, and its slot if it assigns one.
+    #[inline(always)]
+    fn store(&mut self, v: Val, dst: u32) {
+        let cur = self.run.cur;
+        self.run.regs[cur.ssa.wrapping_add(cur.pc) as usize] = v;
+        if dst != NONE {
+            self.run.regs[(cur.base + dst) as usize] = v;
+        }
+        self.run.cur.pc = cur.pc + 1;
+    }
+
+    fn steps(&mut self, floor: usize) -> R<Val> {
+        loop {
+            self.run.steps += 1;
+            if self.run.steps > self.run.limit {
+                gave_up!("the step limit");
+            }
+            let pc = self.run.cur.pc;
+            let ins = self.run.code.ins[pc as usize];
+            match ins.op {
+                Op::Call { first, n } => {
+                    let sp = self.run.cur.top as usize;
+                    let n = n as usize;
+                    if n > 60 {
+                        self.room(sp + n + 64);
+                    }
+                    let mut i = 0;
+                    while i < n {
+                        let v = self.get(self.run.code.opds[first as usize + i])?;
+                        self.run.regs[sp + i] = v;
+                        i += 1;
+                    }
+                    let (world, ver) = (self.run.cur.world, self.run.cur.ver);
+                    if self.run.sites.len() <= pc as usize {
+                        self.run.sites.resize(self.run.code.ins.len(), 0);
+                    }
+                    if let Some(v) = self.call(sp, n, world, ver, pc as usize)? {
+                        self.store(v, ins.dst);
+                    }
+                }
+                Op::Move(o) => {
+                    let v = self.get(o)?;
+                    self.store(v, ins.dst);
+                }
+                Op::Goto(to) => self.run.cur.pc = to,
+                Op::IfNot { cond, to } => {
+                    let v = self.get(cond)?;
+                    if v.t != self.known.bool_ {
+                        return Err(self.type_error("if", self.known.bool_, v));
+                    }
+                    self.run.cur.pc = if v.w & 1 == 0 { to } else { pc + 1 };
+                }
+                Op::Return(o) => {
+                    let v = self.get(o)?;
+                    if self.run.frames.len() == floor + 1 {
+                        return Ok(v);
+                    }
+                    self.run.cur = match self.run.frames.pop() {
+                        Some(f) => f,
+                        None => not_supported!("a return from nowhere"),
+                    };
+                    let dst = self.run.code.ins[self.run.cur.pc as usize].dst;
+                    self.store(v, dst);
+                }
+                _ => self.rare(ins.op, ins.dst)?,
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn rare(&mut self, op: Op, dst: u32) -> R<()> {
+        match op {
+            Op::New { first, n } => {
+                let mut fields = Vec::with_capacity(n as usize);
+                let mut i = 1;
+                while i < n {
+                    fields.push(self.get(self.run.code.opds[(first + i) as usize])?);
+                    i += 1;
+                }
+                let t = self.get(self.run.code.opds[first as usize])?;
+                let v = self.construct(t, &fields)?;
+                self.store(v, dst);
+            }
+            Op::SplatNew { t, args } => {
+                let t = self.get(t)?;
+                let args = self.get(args)?;
+                let mut fields = Vec::new();
+                let n = match self.layout(args.t) {
+                    Some(l) => l.nfields,
+                    None => 0,
+                };
+                let mut i = 0;
+                while i < n {
+                    match self.get_field(args, i)? {
+                        Some(v) => fields.push(v),
+                        None => return Err(self.undef_ref()),
+                    }
+                    i += 1;
+                }
+                let v = self.construct_all(t, &fields)?;
+                self.store(v, dst);
+            }
+            Op::Enter { to, scope } => {
+                let depth = self.run.exceptions.len() as u64;
+                let old = self.run.scope;
+                if scope != NONE {
+                    let s = self.get(scope)?;
+                    self.run.scope = s;
+                }
+                self.run.handlers.push(Handler { frame: self.run.frames.len() as u32, to, scope: old });
+                let v = self.int(depth);
+                self.store(v, dst);
+            }
+            Op::Leave(n) => {
+                let mut i = 0;
+                while i < n {
+                    if let Some(h) = self.run.handlers.pop() {
+                        self.run.scope = h.scope;
+                    }
+                    i += 1;
+                }
+                let v = self.nothing();
+                self.store(v, dst);
+            }
+            Op::PopException(o) => {
+                let v = self.get(o)?;
+                self.run.exceptions.truncate(v.w as usize);
+                let v = self.nothing();
+                self.store(v, dst);
+            }
+            Op::NewVar(i) => {
+                self.run.regs[(self.run.cur.base + i) as usize] = UNSET;
+                self.run.cur.pc += 1;
+            }
+            Op::Foreign(i) => {
+                let f = self.run.code.foreigns[i as usize];
+                let mut args = Vec::with_capacity(f.n as usize);
+                let mut i = 0;
+                while i < f.n {
+                    args.push(self.get(self.run.code.opds[(f.first + i) as usize])?);
+                    i += 1;
+                }
+                let v = self.foreign_call(f, &args)?;
+                self.store(v, dst);
+            }
+            Op::ForeignGlobal(o) => {
+                let name = self.get(o)?;
+                let name = self.symbol_text(name.w);
+                let v = self.foreign_global(&name)?;
+                self.store(v, dst);
+            }
+            Op::LatestWorld => {
+                // inside a method the world never changes
+                if self.run.code.codes[self.run.cur.code as usize].method == 0 {
+                    self.run.cur.world = self.world;
+                    self.run.cur.ver = self.version(self.world);
+                }
+                let v = self.nothing();
+                self.store(v, dst);
+            }
+            Op::Nothing => {
+                let v = self.nothing();
+                self.store(v, dst);
+            }
+            Op::CopyAst(o) => {
+                let v = self.get(o)?;
+                if self.held(v.t) {
+                    self.store(v, dst);
+                } else {
+                    let c = self.copy_ast(v.w)?;
+                    let v = self.obj(c);
+                    self.store(v, dst);
+                }
+            }
+            Op::Lacks(i) => not_supported!("{}", self.run.code.lacks[i as usize]),
+            Op::Call { .. } | Op::Move(_) | Op::Goto(_) | Op::IfNot { .. } | Op::Return(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Where the machine is: the names of the methods that wait, innermost first.
+    pub fn backtrace(&self, most: usize) -> String {
+        let mut out = String::new();
+        let mut i = self.run.frames.len();
+        let mut f = self.run.cur;
+        let mut n = 0;
+        while n < most {
+            let c = self.run.code.codes[f.code as usize];
+            let line = f.pc.wrapping_sub(c.start) + 1;
+            if c.method == 0 {
+                out.push_str(&format!("  top level, statement {}\n", line));
+            } else {
+                let name = self.symbol_text(self.mem.ld(c.method));
+                let file = self.symbol_text(self.mem.ld(c.method + 16));
+                let at = self.mem.ldn(c.method + 24, 4);
+                out.push_str(&format!("  {} at {}:{}, statement {}\n", name, file, at, line));
+            }
+            if i <= 1 {
+                break;
+            }
+            i -= 1;
+            f = self.run.frames[i];
+            n += 1;
+        }
+        out
     }
 }

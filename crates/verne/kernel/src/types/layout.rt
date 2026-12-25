@@ -1,0 +1,811 @@
+//! Where a type's fields are: `jl_compute_field_offsets` and what it asks (`datatype.c`).
+
+use crate::kernel::{Layout, HAS_CONCRETE_SUBTYPE, HAS_FREE_TYPEVARS, IS_BITS, IS_CONCRETE, IS_IDENTITY_FREE, IS_MUTATION_FREE,
+                    IS_PRIMITIVE, K, R, ZERO_INIT};
+use crate::not_supported;
+use super::{bound, Binders, Env, Visit, IN_LB, IN_UB, IN_UNIONALL};
+
+pub fn align_up(n: u64, a: u64) -> u64 {
+    (n + a - 1) & !(a - 1)
+}
+
+/// `next_power_of_two`, 0 for 0
+fn power_of_two(n: u64) -> u64 {
+    if n == 0 { 0 } else { n.next_power_of_two() }
+}
+
+const MAX_ATOMIC_SIZE: u64 = 16;
+/// `sizeof(jl_mutex_t)`
+const MUTEX: u64 = 16;
+
+#[derive(Clone, Copy)]
+struct Place {
+    offset: u64,
+    size: u64,
+    is_ptr: bool,
+}
+
+/// What `jl_get_layout` puts into a record.
+struct Shape {
+    size: u64,
+    align: u64,
+    /// The flags but for the width of the fields' records.
+    flags: u64,
+    npointers: u64,
+    places: Vec<Place>,
+    /// The offsets of the pointers in words; empty if the record names none.
+    pointers: Vec<u64>,
+}
+
+struct Members {
+    /// A member, whether it has free variables, whether it may be stored in place.
+    found: Vec<(u64, bool, bool)>,
+}
+
+impl Visit for Members {
+    /// `union_member_visit`
+    fn at(&mut self, k: &K, t: u64, pos: u32, binders: Binders) -> i32 {
+        if pos & (IN_LB | IN_UB) != 0 {
+            return -1;
+        }
+        if k.is_union(t) || k.is_unionall(t) {
+            return 0;
+        }
+        if k.tag(t) == k.types.typeapp {
+            return 1;
+        }
+        let mut free = k.has_free_under(t, binders);
+        if !free && k.is_typevar(t) {
+            free = k.has_free_under(k.mem.ld(t + 8), binders) || k.has_free_under(k.mem.ld(t + 16), binders);
+        }
+        let boxed = pos & IN_UNIONALL != 0 || k.always_boxed(t, binders);
+        self.found.push((t, free, !boxed));
+        -1
+    }
+}
+
+impl K {
+    #[inline]
+    fn flag(&self, t: u64, flag: u64) -> bool {
+        self.type_flags(t) & flag != 0
+    }
+
+    /// `jl_isbits`
+    pub fn is_bits_type(&self, t: u64) -> bool {
+        self.is_datatype(t) && self.flag(t, IS_BITS)
+    }
+
+    /// `jl_is_datatype_singleton`
+    pub fn is_singleton_type(&self, t: u64) -> bool {
+        self.type_instance(t) != 0 && match self.layout(t) {
+            Some(l) => l.size == 0 && l.npointers == 0,
+            None => false,
+        }
+    }
+
+    fn may_inline(&self, t: u64) -> bool {
+        self.mem.byte(self.type_name(t) + 104) & 4 != 0
+    }
+
+    fn is_memory_type(&self, t: u64) -> bool {
+        self.is_named(t, self.memory_name)
+    }
+
+    /// `normalize_typeofbottom_layout_alias`
+    fn as_stored(&self, t: u64) -> u64 {
+        if self.tag(t) == self.known.typeeq && self.mem.ld(t) == self.bottom { self.known.typeofbottom } else { t }
+    }
+
+    /// `free_typevars_walk` with binders
+    fn has_free_under(&self, t: u64, env: Binders) -> bool {
+        self.walk(&mut super::FreeVars, t, 0, env) != 0
+    }
+
+    fn always_boxed(&self, t: u64, env: Binders) -> bool {
+        let t = self.as_stored(t);
+        if self.is_datatype(t) { !self.may_inline(t) } else { self.is_type_of(t) && !self.has_free_under(t, env) }
+    }
+
+    /// `union_members_may_coincide`
+    fn members_may_coincide(&self, u: u64, env: Binders) -> bool {
+        let mut m = Members { found: Vec::new() };
+        if self.walk(&mut m, u, 0, env) != 0 {
+            return true;
+        }
+        for i in 0..m.found.len() {
+            for j in i + 1..m.found.len() {
+                let ((a, fa, ia), (b, fb, ib)) = (m.found[i], m.found[j]);
+                if !(fa || fb) || !(ia || ib) {
+                    continue;
+                }
+                let meet = if self.is_datatype(b) {
+                    self.names_meet(a, self.type_name(b))
+                } else if self.is_datatype(a) {
+                    self.names_meet(b, self.type_name(a))
+                } else {
+                    true
+                };
+                if meet {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// `tname_intersection` (typemap.c), for `tparam` 0
+    fn names_meet(&self, a: u64, name: u64) -> bool {
+        if a == self.known.any {
+            return true;
+        }
+        let a = self.unwrap_unionall(a);
+        if self.is_union(a) {
+            return self.names_meet(self.mem.ld(a), name) || self.names_meet(self.mem.ld(a + 8), name);
+        }
+        if self.is_typevar(a) {
+            return self.names_meet(self.mem.ld(a + 16), name);
+        }
+        let kind = self.tag(a);
+        let a = if kind == self.known.typeegal {
+            self.tag(self.mem.ld(a))
+        } else if kind == self.known.typeeq {
+            self.known.typeeq
+        } else {
+            a
+        };
+        if !self.is_datatype(a) {
+            return false;
+        }
+        let b = self.primary(name);
+        let known = &self.known;
+        if (a == known.typeeq && self.is_kind(b)) || (self.is_kind(a) && (b == known.typeeq || b == known.typeegal)) {
+            return true;
+        }
+        // whether the two chains of supertypes meet at either type
+        let mut x = b;
+        while x != known.any && x != 0 {
+            if self.type_name(x) == self.type_name(a) {
+                return true;
+            }
+            x = self.type_super(x);
+        }
+        let mut x = a;
+        while x != known.any && x != 0 {
+            if self.type_name(x) == name {
+                return true;
+            }
+            x = self.type_super(x);
+        }
+        false
+    }
+
+    /// `layout_uses_free_typevars`
+    fn layout_varies(&mut self, t: u64, env: Binders) -> R<bool> {
+        let kind = self.tag(t);
+        if kind == self.known.typevar {
+            return Ok(!bound(env, t));
+        }
+        if kind == self.types.typeapp {
+            return Ok(true);
+        }
+        if kind == self.known.unionall {
+            if self.has_free_under(t, env) {
+                return Ok(true);
+            }
+            return self.body_layout_varies(t, env);
+        }
+        if kind == self.known.datatype {
+            if self.flag(t, IS_CONCRETE) || self.mem.ld(t + 40) != 0 || self.always_boxed(t, env) {
+                return Ok(false);
+            }
+            let name = self.type_name(t);
+            if name == self.namedtuple_name {
+                return Ok(self.layout_varies(self.param(t, 0), env)? || self.layout_varies(self.param(t, 1), env)?);
+            }
+            if name == self.tuple_name {
+                return Ok(true);
+            }
+            let types = self.field_types(t)?;
+            for f in self.svec_items(types) {
+                if self.layout_varies(f, env)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if kind == self.known.union_ {
+            if self.members_may_coincide(t, env) {
+                return Ok(true);
+            }
+            let mut i = 0;
+            while i < self.union_len(t) {
+                let mut n = i;
+                if let Some(m) = self.union_member(t, &mut n) {
+                    if self.layout_varies(m, env)? {
+                        return Ok(true);
+                    }
+                }
+                i += 1;
+            }
+            return Ok(false);
+        }
+        if kind == self.known.typeeq || kind == self.known.typeegal {
+            return if self.always_boxed(t, env) { Ok(false) } else { self.layout_varies(self.mem.ld(t), env) };
+        }
+        if kind == self.known.vararg {
+            let (e, n) = (self.mem.ld(t), self.mem.ld(t + 8));
+            if e == 0 {
+                return Ok(false);
+            }
+            return Ok((n != 0 && self.layout_varies(n, env)?) || self.layout_varies(e, env)?);
+        }
+        Ok(false)
+    }
+
+    /// The type under all of its `where`s, whose variables count as bound.
+    fn body_layout_varies(&mut self, t: u64, env: Binders) -> R<bool> {
+        if !self.is_unionall(t) {
+            // a variable alone, or a type application, has been seen above only outside a `where`
+            return if self.is_datatype(t) || self.is_union(t) || self.is_type_of(t) || self.is_vararg(t) {
+                self.layout_varies(t, env)
+            } else {
+                Ok(false)
+            };
+        }
+        let inner = Env { var: self.mem.ld(t), val: 0, prev: env };
+        self.body_layout_varies(self.mem.ld(t + 8), Some(&inner))
+    }
+
+    /// `jl_has_fixed_layout`
+    fn has_fixed_layout(&mut self, t: u64) -> R<bool> {
+        if self.flag(t, IS_CONCRETE) && self.type_fields(t) != 0 {
+            return Ok(true);
+        }
+        if self.is_memory_type(t) {
+            return Ok(false);
+        }
+        if self.mem.ld(t + 40) != 0 {
+            return Ok(true);
+        }
+        if self.is_abstract_type(t) {
+            return Ok(false);
+        }
+        let name = self.type_name(t);
+        if name == self.namedtuple_name {
+            return Ok(!self.layout_varies(self.param(t, 0), None)? && !self.layout_varies(self.param(t, 1), None)?);
+        }
+        if name == self.tuple_name {
+            return Ok(false);
+        }
+        let types = self.field_types(t)?;
+        for f in self.svec_items(types) {
+            if self.layout_varies(f, None)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `jl_struct_try_layout`
+    fn try_layout(&mut self, t: u64) -> R<bool> {
+        if self.mem.ld(t + 40) != 0 || self.is_memory_type(t) {
+            return Ok(true);
+        }
+        if !self.has_fixed_layout(t)? {
+            return Ok(false);
+        }
+        self.compute_layout(t)?;
+        Ok(true)
+    }
+
+    /// `jl_datatype_isinlinealloc`
+    fn is_inline_type(&mut self, t: u64, pointer_free: bool) -> R<bool> {
+        if !self.may_inline(t) || !self.try_layout(t)? {
+            return Ok(false);
+        }
+        if let Some(l) = self.layout(t) {
+            if l.npointers > 0 {
+                let uninitialized = self.mem.ldn(self.type_name(t) + 100, 4);
+                return Ok(!pointer_free && uninitialized == 0 && l.flags >> 1 & 3 < 2);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `union_isinlinable`: the number of members, or 0 if one can't be stored in place.
+    fn inline_members(&mut self, t: u64, pointer_free: bool, size: &mut u64, align: &mut u64, as_field: bool) -> R<u64> {
+        if self.is_union(t) {
+            let a = self.inline_members(self.mem.ld(t), true, size, align, as_field)?;
+            if a == 0 {
+                return Ok(0);
+            }
+            let b = self.inline_members(self.mem.ld(t + 8), true, size, align, as_field)?;
+            return Ok(if b == 0 { 0 } else { a + b });
+        }
+        let t = self.as_stored(t);
+        if !self.is_datatype(t) || !self.is_inline_type(t, pointer_free)? {
+            return Ok(0);
+        }
+        let (mut n, a) = self.size_align(t)?;
+        // a primitive type's place in a struct is as large as its boundary asks
+        if as_field && self.flag(t, IS_PRIMITIVE) {
+            n = align_up(n, a);
+        }
+        if *size < n {
+            *size = n;
+        }
+        if *align < a {
+            *align = a;
+        }
+        Ok(1)
+    }
+
+    /// `jl_datatype_size` and `jl_datatype_align`
+    pub fn size_align(&mut self, t: u64) -> R<(u64, u64)> {
+        match self.value_layout(t) {
+            Some(l) => Ok((l.size, self.mem.ldn(l.at + 16, 2))),
+            None => not_supported!("the size of a type with no layout, {}", self.show(t)),
+        }
+    }
+
+    /// `jl_islayout_inline`: whether a field of this type holds its value in place, with the size and the boundary.
+    pub fn inline_place(&mut self, t: u64) -> R<Option<(u64, u64)>> {
+        let (mut size, mut align) = (0, 0);
+        let n = self.inline_members(t, false, &mut size, &mut align, true)?;
+        Ok(if n > 0 && n < 127 { Some((size, align)) } else { None })
+    }
+
+    /// `jl_uniontype_size`: the size that every member fits, if all can be stored in place.
+    pub fn union_place(&mut self, t: u64) -> R<Option<u64>> {
+        let (mut size, mut align) = (0, 0);
+        let n = self.inline_members(t, false, &mut size, &mut align, false)?;
+        Ok(if n > 0 { Some(size) } else { None })
+    }
+
+    /// `jl_pointer_egal`: whether values of this type are `===` only as the same object.
+    pub fn is_pointer_egal(&self, t: u64) -> bool {
+        let known = &self.known;
+        if t == known.any {
+            return false;
+        }
+        if t == known.symbol || t == known.bool_ {
+            return true;
+        }
+        let u = self.unwrap_unionall(t);
+        // abstract types aren't marked as mutable
+        if self.is_datatype(u) && self.is_mutable_type(u) && t != known.string && t != known.svec && !self.is_kind(t) {
+            return true;
+        }
+        if self.is_datatype(t) && self.is_singleton_type(t) {
+            return true;
+        }
+        if self.is_type_of(t) {
+            let e = self.mem.ld(t);
+            if e == self.bottom {
+                return true;
+            }
+            return self.tag(t) == known.typeegal && self.is_datatype(e) && e != known.typeofbottom
+                && (self.flag(e, IS_CONCRETE) || self.nparams(e) == 0);
+        }
+        self.is_union(t) && self.is_pointer_egal(self.mem.ld(t)) && self.is_pointer_egal(self.mem.ld(t + 8))
+    }
+
+    /// `is_type_mutationfree` and `is_type_identityfree`
+    fn has_flag_all(&self, t: u64, flag: u64) -> bool {
+        let t = self.as_stored(self.unwrap_unionall(t));
+        if self.is_union(t) {
+            return self.has_flag_all(self.mem.ld(t), flag) && self.has_flag_all(self.mem.ld(t + 8), flag);
+        }
+        self.is_datatype(t) && self.flag(t, flag)
+    }
+
+    /// `jl_field_isatomic`
+    pub fn field_is_atomic(&self, t: u64, i: u64) -> bool {
+        let bits = self.mem.ld(self.type_name(t) + 32);
+        bits != 0 && self.mem.byte(bits + i / 8) >> (i % 8) & 1 == 1
+    }
+
+    /// `jl_field_isconst`
+    pub fn field_is_const(&self, t: u64, i: u64) -> bool {
+        let bits = self.mem.ld(self.type_name(t) + 40);
+        !self.is_mutable_type(t) || (bits != 0 && self.mem.byte(bits + i / 8) >> (i % 8) & 1 == 1)
+    }
+
+    /// `jl_special_vector_alignment`: a tuple of `VecElement`s lies as a vector does.
+    fn vector_align(&mut self, n: u64, t: u64) -> R<u64> {
+        if !self.is_datatype(t) || self.type_name(t) != self.vecelement() {
+            return Ok(0);
+        }
+        let e = self.field_type(t, 0)?;
+        if !self.is_datatype(e) || !self.flag(e, IS_PRIMITIVE) {
+            return Ok(0);
+        }
+        match self.layout(e) {
+            Some(l) => Ok(if power_of_two(l.size) != l.size || l.unused_bits() != 0 { 0 } else { power_of_two(n * l.size) }),
+            None => Ok(0),
+        }
+    }
+
+    fn vecelement(&mut self) -> u64 {
+        if self.vecelement_name == 0 {
+            let s = self.sym("VecElement");
+            if let Some(b) = self.find_binding(self.roots.core, s) {
+                self.vecelement_name = self.wrapper_name(self.mem.ld(self.mem.ld(b + 16)));
+            }
+        }
+        self.vecelement_name
+    }
+
+    /// `jl_get_layout`: a new record.
+    fn put_layout(&mut self, s: &Shape) -> u64 {
+        let mut largest = 0;
+        let mut farthest = 0;
+        for p in &s.places {
+            if p.size > largest {
+                largest = p.size;
+            }
+            farthest = p.offset;
+        }
+        if s.npointers > 0 && s.pointers.len() > 0 && s.pointers[s.pointers.len() - 1] > farthest {
+            farthest = s.pointers[s.pointers.len() - 1];
+        }
+        let kind = if largest < 1 << 7 && farthest < 1 << 8 { 0 } else if largest < 1 << 15 && farthest < 1 << 16 { 1 } else { 2 };
+        let w = 2u64 << kind;
+        let n = s.places.len() as u64;
+        let first = if s.pointers.len() > 0 { s.pointers[0] } else { 0xffff_ffff };
+        let named = if first == 0xffff_ffff { 0 } else { s.npointers };
+        let at = self.mem.alloc(0, 20 + n * w + named * (w / 2));
+        self.mem.stn(at, 4, s.size);
+        self.mem.stn(at + 4, 4, n);
+        self.mem.stn(at + 8, 4, s.npointers);
+        self.mem.stn(at + 12, 4, first);
+        self.mem.stn(at + 16, 2, s.align);
+        self.mem.stn(at + 18, 2, s.flags | kind << 1);
+        let half = 4 * w;
+        for i in 0..n {
+            let p = s.places[i as usize];
+            self.mem.stn(at + 20 + i * w, w, p.is_ptr as u64 | p.size << 1 | p.offset << half);
+        }
+        for i in 0..named {
+            self.mem.stn(at + 20 + n * w + i * (w / 2), w / 2, s.pointers[i as usize]);
+        }
+        at
+    }
+
+    fn set_layout(&mut self, t: u64, at: u64) {
+        self.mem.st(t + 40, at);
+    }
+
+    /// `jl_maybe_allocate_singleton_instance`
+    pub(crate) fn make_instance(&mut self, t: u64) {
+        if self.type_instance(t) != 0 || !self.flag(t, IS_CONCRETE) || self.is_mutable_type(t) {
+            return;
+        }
+        if let Some(l) = self.layout(t) {
+            // the size of a type with an opaque layout is its wrapper's
+            let size = match self.value_layout(t) {
+                Some(v) => v.size,
+                None => l.size,
+            };
+            if size == 0 && l.npointers == 0 {
+                let a = self.mem.alloc(t, 0);
+                self.mem.st(t + 32, a);
+            }
+        }
+    }
+
+    /// The kernel's own two bytes in a type's record: whether a value is held as its bits, and its size.
+    pub(crate) fn set_held(&mut self, t: u64) {
+        let held = match self.layout(t) {
+            Some(l) if self.flag(t, IS_BITS) && l.size > 0 && l.size <= 8 && !self.is_memory_type(t) => 1 | l.size << 8,
+            _ => 0,
+        };
+        let w = self.mem.ld(t + 48);
+        self.mem.st(t + 48, w & 0xffff_ffff_ffff | held << 48);
+    }
+
+    /// `jl_compute_field_offsets`: the type's layout record, its flags, and the instance of a type with only one.
+    pub fn compute_layout(&mut self, t: u64) -> R<()> {
+        self.lay_out(t)?;
+        self.set_held(t);
+        Ok(())
+    }
+
+    fn lay_out(&mut self, t: u64) -> R<()> {
+        let name = self.type_name(t);
+        if self.wrapper(name) == 0 {
+            return Ok(());
+        }
+        let w = self.primary(name);
+        if t == w && self.mem.ld(t + 40) != 0 {
+            self.set_layout(t, 0);
+            self.set_flag(t, ZERO_INIT, false);
+            self.set_flag(t, HAS_CONCRETE_SUBTYPE, true);
+        }
+        if name == self.memory_name {
+            return self.lay_out_memory(t);
+        }
+        let mutable = self.is_mutable_type(t);
+        let mut is_bits = self.flag(t, IS_CONCRETE) && self.may_inline(t);
+        let mut mutation_free = match self.layout(w) {
+            Some(l) => !l.is_opaque(),
+            None => true,
+        };
+        let mut identity_free = !mutable;
+        if let Some(l) = self.layout(w) {
+            // the same for all parameters
+            self.set_layout(t, l.at);
+            self.set_flag(t, ZERO_INIT, self.flag(w, ZERO_INIT));
+            self.set_flag(t, HAS_CONCRETE_SUBTYPE, self.flag(w, HAS_CONCRETE_SUBTYPE));
+            if !l.is_opaque() {
+                self.set_flag(t, IS_BITS, is_bits && l.npointers == 0);
+                self.make_instance(t);
+            }
+            return Ok(());
+        }
+        if self.type_fields(t) == 0 || self.type_fields(w) == 0 {
+            not_supported!("the layout of a type whose fields aren't known, {}", self.show(t));
+        }
+        let types = self.svec_items(self.type_fields(t));
+        let n = types.len();
+        let uninitialized = self.mem.ldn(name + 100, 4) as usize;
+        if n == 0 {
+            let k = &self.known;
+            if t == k.symbol || t == k.string {
+                let at = self.put_layout(&Shape { size: 0, align: 1, flags: 1 << 7, npointers: 1, places: Vec::new(), pointers: Vec::new() });
+                self.set_layout(t, at);
+                return Ok(());
+            }
+            if t == k.svec || t == k.module {
+                let at = self.put_layout(&Shape { size: 0, align: 8, flags: 1 << 7, npointers: 1, places: Vec::new(), pointers: Vec::new() });
+                self.set_layout(t, at);
+                return Ok(());
+            }
+            let at = self.put_layout(&Shape { size: 0, align: 1, flags: 1 << 7, npointers: 0, places: Vec::new(), pointers: Vec::new() });
+            self.set_layout(t, at);
+        } else {
+            let mut i = 0;
+            while self.flag(t, HAS_CONCRETE_SUBTYPE) && i < n - uninitialized {
+                let f = types[i];
+                let inhabited = f != self.bottom && (!self.is_datatype(f) || self.flag(f, HAS_CONCRETE_SUBTYPE));
+                self.set_flag(t, HAS_CONCRETE_SUBTYPE, inhabited);
+                i += 1;
+            }
+            if !self.flag(t, IS_CONCRETE) && self.flag(t, HAS_FREE_TYPEVARS) && !self.has_fixed_layout(t)? {
+                return Ok(());
+            }
+        }
+        for i in 0..n {
+            if !is_bits && !identity_free && !mutation_free {
+                break;
+            }
+            let f = types[i];
+            if is_bits && self.is_datatype(f) && self.mem.ld(f + 40) == 0 && self.may_inline(f) {
+                self.try_layout(f)?;
+            }
+            is_bits = is_bits && self.is_bits_type(f);
+            mutation_free = mutation_free && (!mutable || self.field_is_const(t, i as u64)) && self.has_flag_all(f, IS_MUTATION_FREE);
+            identity_free = identity_free && self.has_flag_all(f, IS_IDENTITY_FREE);
+        }
+        if self.mem.ld(t + 40) == 0 {
+            self.lay_out_fields(t, &types, uninitialized)?;
+        }
+        self.set_flag(t, IS_BITS, is_bits);
+        self.set_flag(t, IS_MUTATION_FREE, mutation_free);
+        self.set_flag(t, IS_IDENTITY_FREE, identity_free);
+        self.make_instance(t);
+        Ok(())
+    }
+
+    fn lay_out_fields(&mut self, t: u64, types: &[u64], uninitialized: usize) -> R<()> {
+        let n = types.len();
+        let mut places = Vec::with_capacity(n);
+        let mut size = 0u64;
+        let mut align = 1u64;
+        let mut npointers = 0;
+        let mut zero_init = false;
+        let mut padding = false;
+        let mut bits_egal = true;
+        let mut same = true;
+        let mut lock = false;
+        for i in 0..n {
+            let f = types[i];
+            let stored = self.as_stored(f);
+            let atomic = self.field_is_atomic(t, i as u64);
+            let mut inline = self.inline_place(f)?;
+            if atomic && !self.is_datatype(stored) {
+                inline = None;
+            }
+            let (mut fsize, mut falign);
+            let is_ptr = inline.is_none();
+            if let Some((s, a)) = inline {
+                fsize = s;
+                falign = a;
+                if self.is_union(f) {
+                    fsize += 1;
+                    zero_init = true;
+                    bits_egal = false;
+                } else if let Some(l) = self.layout(stored) {
+                    let whole = self.size_align(stored)?.0;
+                    if fsize > whole {
+                        bits_egal = false;
+                        padding = true;
+                    }
+                    padding |= l.has_padding();
+                    bits_egal &= l.is_bits_egal();
+                    if i + uninitialized >= n && l.npointers > 0 && 8 * l.npointers != fsize {
+                        // unset, it may hold anything next to the pointer that says so
+                        bits_egal = false;
+                    }
+                    zero_init |= self.flag(stored, ZERO_INIT);
+                    npointers += l.npointers;
+                }
+            } else {
+                fsize = 8;
+                falign = 8;
+                zero_init = true;
+                npointers += 1;
+                bits_egal &= self.is_pointer_egal(f);
+            }
+            if atomic && fsize > MAX_ATOMIC_SIZE {
+                lock = true;
+            }
+            if atomic && fsize <= MAX_ATOMIC_SIZE {
+                fsize = power_of_two(fsize);
+                falign = fsize;
+            }
+            if falign != 0 {
+                let at = align_up(size, falign);
+                padding |= at != size;
+                size = at;
+                if falign > align {
+                    align = falign;
+                }
+            }
+            same &= types[0] == f;
+            if fsize >= 1 << 31 || size + fsize >= 1 << 32 {
+                let text = format!("type {} has field offset {} that exceeds the page size", self.name_text(self.type_name(t)), size as i32);
+                return Err(self.error_rt(&text));
+            }
+            places.push(Place { offset: size, size: fsize, is_ptr });
+            size += fsize;
+        }
+        if lock {
+            let by = align_up(MUTEX, align);
+            for p in places.iter_mut() {
+                p.offset += by;
+            }
+            size += by;
+            padding = true;
+        }
+        if same && self.is_tuple_type(t) {
+            let a = self.vector_align(n as u64, types[0])?;
+            if a > align {
+                align = a;
+            }
+        }
+        if align_up(size, align) > size {
+            padding = true;
+            size = align_up(size, align);
+        }
+        if t == self.known.unionall {
+            // its flags follow its two fields
+            padding = true;
+            size = 24;
+        }
+        if t == self.known.method || t == self.known.task {
+            not_supported!("a new layout for {}, whose C struct is larger", self.show(t));
+        }
+        let mut pointers = Vec::with_capacity(npointers as usize);
+        for i in 0..n {
+            let from = places[i].offset / 8;
+            if places[i].is_ptr {
+                pointers.push(from);
+                continue;
+            }
+            let stored = self.as_stored(types[i]);
+            if self.is_datatype(stored) {
+                if let Some(l) = self.layout(stored) {
+                    for j in 0..l.npointers {
+                        pointers.push(from + self.ptr_offset(l, j));
+                    }
+                }
+            }
+        }
+        let flags = padding as u64 | (bits_egal as u64) << 7;
+        let at = self.put_layout(&Shape { size, align, flags, npointers, places, pointers });
+        self.set_layout(t, at);
+        self.set_flag(t, ZERO_INIT, zero_init);
+        Ok(())
+    }
+
+    /// `jl_get_genericmemory_layout`: the record is that of an element.
+    fn lay_out_memory(&mut self, t: u64) -> R<()> {
+        if !self.flag(t, IS_CONCRETE) {
+            return Ok(());
+        }
+        let kind = self.param(t, 0);
+        let e = self.as_stored(self.param(t, 1));
+        let space = self.param(t, 2);
+        if !self.is_type(e) {
+            let at = self.put_layout(&Shape { size: 0, align: 8, flags: 0, npointers: 1, places: Vec::new(), pointers: Vec::new() });
+            self.set_layout(t, at);
+            self.set_flag(t, HAS_CONCRETE_SUBTYPE, false);
+            return Ok(());
+        }
+        let atomic = kind == self.sym("atomic");
+        let mut inline = self.inline_place(e)?;
+        if atomic && !self.is_datatype(e) {
+            inline = None;
+        }
+        let in_place = inline.is_some();
+        let is_union = in_place && self.is_union(e);
+        let mut zero_init = true;
+        let mut lock = false;
+        let mut npointers = 1;
+        let mut pointers = Vec::new();
+        let (mut size, mut align) = (8, 8);
+        if let Some((s, a)) = inline {
+            // a type of no size may ask for no boundary
+            align = if a == 0 { 1 } else { a };
+            size = align_up(s, align);
+            if atomic {
+                if size > MAX_ATOMIC_SIZE {
+                    lock = true;
+                } else if size > 0 {
+                    size = power_of_two(size);
+                    align = size;
+                }
+            }
+            if !is_union {
+                zero_init = self.flag(e, ZERO_INIT);
+                if let Some(l) = self.layout(e) {
+                    if self.first_ptr(l).is_some() {
+                        npointers = l.npointers;
+                        for j in 0..npointers {
+                            pointers.push(self.ptr_offset(l, j));
+                        }
+                    }
+                }
+            }
+            if lock {
+                let by = align_up(MUTEX, 16);
+                size += by;
+                if align < 8 {
+                    align = 8;
+                    size = align_up(size, align);
+                }
+                zero_init = true;
+                for p in pointers.iter_mut() {
+                    *p += by / 8;
+                }
+            }
+        }
+        if pointers.len() == 0 {
+            // C counts this mark among the offsets, so such a record has the widest form
+            pointers.push(0xffff_ffff);
+        }
+        let flags = 1 | (!in_place as u64) << 3 | (is_union as u64) << 4 | (atomic as u64) << 5 | (lock as u64) << 6;
+        let at = self.put_layout(&Shape { size, align, flags, npointers, places: Vec::new(), pointers });
+        self.set_layout(t, at);
+        self.set_flag(t, ZERO_INIT, zero_init);
+        if self.is_core_space(space) && (atomic || kind == self.sym("not_atomic")) {
+            // the one empty memory of this type
+            let data = if size > 0 { size } else { is_union as u64 };
+            let m = self.mem.alloc(t, 16 + data);
+            self.mem.st(m + 8, m + 16);
+            self.mem.st(t + 32, m);
+        }
+        Ok(())
+    }
+
+    /// Whether it is `Core.CPU`, the address space 0 of `Core`'s own kind (`jl_is_addrspacecore`).
+    fn is_core_space(&self, a: u64) -> bool {
+        let t = self.tag(a);
+        self.is_addrspace(a) && self.param(t, 0) == self.roots.core && self.mem.byte(a) == 0
+    }
+
+    pub fn layout_align(&self, l: Layout) -> u64 {
+        self.mem.ldn(l.at + 16, 2)
+    }
+}

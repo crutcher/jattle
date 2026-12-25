@@ -1,8 +1,1209 @@
-//! C functions. STUB.
-pub struct Host {}
+//! The C functions that Julia's own code calls, each after its source at v1.14.0-rc1. One that isn't here ends the run: "not supported".
+
+use std::io::Write;
+use base::hashing::{int64hash, memhash};
+use base::objectid::{bitmix, int32hash};
+use crate::decode::Foreign;
+use crate::kernel::{Layout, Stop, K, R};
+use crate::mem::{Val, UNSET};
+use crate::not_supported;
+
+macro_rules! functions {
+    ($($id:ident $name:literal,)*) => {
+        #[derive(Clone, Copy, PartialEq)]
+        pub enum C { $($id,)* }
+        const ALL: &[C] = &[$(C::$id,)*];
+        pub const NAMES: &[&str] = &[$($name,)*];
+        pub fn number_of(name: &str) -> Option<u32> {
+            match name { $($name => Some(C::$id as u32),)* _ => None }
+        }
+    };
+}
+
+functions! {
+    StringPtr "jl_string_ptr", IosWritable "ios_get_writable", IosReadable "ios_get_readable", IosIsOpen "ios_isopen", IosWrite "ios_write",
+    IosPutc "ios_putc", IosFlush "ios_flush", UvPuts "jl_uv_puts", UvPutb "jl_uv_putb",
+    DisableFinalizers "jl_gc_disable_finalizers_internal", EnableFinalizers "jl_gc_enable_finalizers_internal",
+    RunFinalizers "jl_gc_run_pending_finalizers", SafePoint "jl_gc_safepoint", CurrentTask "jl_get_current_task", AllocString "jl_alloc_string",
+    SymbolName "jl_symbol_name", SymbolN "jl_symbol_n", Symbol "jl_symbol", CstrToString "jl_cstr_to_string",
+    PcharToString "jl_pchar_to_string", Strlen "strlen", Memchr "memchr", Memmove "memmove", Memcpy "memcpy", Memset "memset", Memcmp "memcmp",
+    Strcmp "strcmp", ModuleGlobalRef "jl_module_globalref", GetModuleBinding "jl_get_module_binding", GetBindingPartition "jl_get_binding_partition",
+    RestrictionValue "jl_bpart_get_restriction_value", BindingDeprecated "jl_is_binding_deprecated", IsConst "jl_is_const",
+    IsImported "jl_is_imported", BindingResolved "jl_binding_resolved_p", ModulePublic "jl_module_public_p", ModuleExports "jl_module_exports_p",
+    ModuleName "jl_module_name", ModuleParent "jl_module_parent", ModuleNames "jl_module_names", ModuleGetLoc "jl_module_getloc",
+    ModuleUsings "jl_module_usings", BaseRelativeTo "jl_base_relative_to", IdStartChar "jl_id_start_char", IdChar "jl_id_char", OpSuffix "jl_op_suffix_char",
+    Category "utf8proc_category", CharWidth "utf8proc_charwidth", ToUpper "utf8proc_toupper", ToLower "utf8proc_tolower", ToTitle "utf8proc_totitle",
+    GraphemeBreak "utf8proc_grapheme_break_stateful", IdSetPeek "jl_idset_peek_bp", ObjectId "jl_object_id", TypeHash "jl_type_hash",
+    EqGet "jl_eqtable_get", EqPut "jl_eqtable_put", EqPop "jl_eqtable_pop", EqNext "jl_eqtable_nextind", IdTableRehash "jl_idtable_rehash",
+    GetFieldTypes "jl_get_fieldtypes", ResolveTypegroup "jl_resolve_typegroup", MethodDef "jl_method_def", Lower "jl_lower",
+    StoredInline "jl_stored_inline", LayoutInline "jl_islayout_inline", TypesEqual "jl_types_equal", TypeUnionAll "jl_type_unionall",
+    TypeUnion "jl_type_union", FindFreeTypevars "jl_find_free_typevars", HasTypevar "jl_has_typevar", HasFreeTypevars "jl_has_free_typevars",
+    Intersection "jl_type_intersection", IntersectionEnv "jl_type_intersection_with_env", EmptyIntersection "jl_has_empty_intersection",
+    InstantiateEnv "jl_instantiate_type_in_env",
+    StringToMemory "jl_string_to_genericmemory", MemoryToString "jl_genericmemory_to_string", MemoryCopyTo "jl_genericmemory_copyto",
+    PtrToMemory "jl_ptr_to_genericmemory", MemoryOwner "jl_genericmemory_owner", MemorySlice "jl_genericmemory_copy_slice",
+    TlsWorldAge "jl_get_tls_world_age", WorldCounter "jl_get_world_counter", ValuePtr "jl_value_ptr", IntrinsicName "jl_intrinsic_name",
+    Rethrow "jl_rethrow", RethrowOther "jl_rethrow_other", GetExcstack "jl_get_excstack", CurrentException "jl_current_exception",
+    InPureContext "jl_is_in_pure_context", TopLevelEffect "jl_check_top_level_effect", ObjectInImage "jl_object_in_image",
+    Errno "jl_errno", SetErrno "jl_set_errno", StrtodC "jl_strtod_c", StrtofC "jl_strtof_c", GfInvokeLookup "jl_gf_invoke_lookup",
+    Threadid "jl_threadid", GetPtls "jl_get_ptls_states", BacktraceHere "jl_backtrace_from_here", IsOperator "jl_is_operator",
+    IsSyntacticOperator "jl_is_syntactic_operator", OperatorPrecedence "jl_operator_precedence", NewStructUninit "jl_new_struct_uninit",
+    SetNthField "jl_set_nth_field", CopyAst "jl_copy_ast", TypenameHash "jl_typename_hash", ToplevelEval "jl_toplevel_eval",
+    ToplevelEvalIn "jl_toplevel_eval_in", EvalThunk "jl_eval_thunk", CompressCodelocs "jl_compress_codelocs", Getenv "getenv",
+    ClockNow "jl_clock_now", Hrtime "jl_hrtime", GenericFunction "jl_new_generic_function", ModuleMakePublic "jl_module_public",
+    ExitOnSigint "jl_exit_on_sigint", CoverageEnabled "jl_coverage_enabled_for", ModuleNextCounter "jl_module_next_counter",
+    CallInTypeinfWorld "jl_call_in_typeinf_world", MatchingMethods "jl_matching_methods",
+}
+
+/// A stream that the program may write to: the address of its C state inside its `IOStream`, and what isn't yet written out.
+pub struct Stream {
+    pub at: u64,
+    pub fd: i32,
+    pub buffer: Vec<u8>,
+}
+
+pub struct Host {
+    pub streams: Vec<Stream>,
+    pub finalizers: Vec<(Val, Val)>,
+    pub errno: u64,
+    /// A word of zeros for C globals that the kernel never sets.
+    pub zero: u64,
+    /// Modules being defined, and those that have ended but wait for `__init__`.
+    pub open_modules: Vec<u64>,
+    pub ended_modules: Vec<u64>,
+    /// The C functions that were called, for the ledger.
+    pub used: Vec<u64>,
+}
 
 impl Host {
     pub fn new() -> Host {
-        Host {}
+        Host { streams: Vec::new(), finalizers: Vec::new(), errno: 0, zero: 0, open_modules: Vec::new(), ended_modules: Vec::new(), used: vec![0; NAMES.len()] }
     }
+
+    pub fn flush(&mut self) {
+        for s in &mut self.streams {
+            write_out(s.fd, &s.buffer);
+            s.buffer.clear();
+        }
+    }
+}
+
+fn write_out(fd: i32, bytes: &[u8]) {
+    if bytes.len() == 0 {
+        return;
+    }
+    if fd == 1 {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(bytes);
+        let _ = out.flush();
+    } else {
+        let mut out = std::io::stderr();
+        let _ = out.write_all(bytes);
+        let _ = out.flush();
+    }
+}
+
+fn fmix(k: u64) -> u64 {
+    let a = (k ^ (k >> 33)).wrapping_mul(0xff51afd7ed558ccd);
+    let b = (a ^ (a >> 33)).wrapping_mul(0xc4ceb9fe1a85ec53);
+    b ^ (b >> 33)
+}
+
+/// `memhash_seed` (hashing.c): the second word of `MurmurHash3_x64_128`.
+pub fn memhash_seed(bs: &[u8], seed: u32) -> u64 {
+    let c1 = 0x87c37b91114253d5u64;
+    let c2 = 0x4cf5ad432745937fu64;
+    let word = |from: usize, n: usize| {
+        let mut w = 0u64;
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            w = w << 8 | bs[from + i] as u64;
+        }
+        w
+    };
+    let mix1 = |k: u64| k.wrapping_mul(c1).rotate_left(31).wrapping_mul(c2);
+    let mix2 = |k: u64| k.wrapping_mul(c2).rotate_left(33).wrapping_mul(c1);
+    let (mut h1, mut h2) = (seed as u64, seed as u64);
+    let n = bs.len();
+    let mut i = 0;
+    while i + 16 <= n {
+        h1 = (h1 ^ mix1(word(i, 8))).rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52dce729);
+        h2 = (h2 ^ mix2(word(i + 8, 8))).rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x38495ab5);
+        i += 16;
+    }
+    let r = n - i;
+    if r > 8 {
+        h2 ^= mix2(word(i + 8, r - 8));
+    }
+    if r > 0 {
+        h1 ^= mix1(word(i, if r > 8 { 8 } else { r }));
+    }
+    h1 ^= n as u64;
+    h2 ^= n as u64;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    h1 = fmix(h1);
+    h2 = fmix(h2);
+    h1 = h1.wrapping_add(h2);
+    h2.wrapping_add(h1)
+}
+
+/// `is_wc_cat_id_start` (julia_extensions.c), with utf8proc's numbers for the categories.
+fn id_start(wc: u32, cat: u8) -> bool {
+    let within = |a: u32, b: u32| wc >= a && wc <= b;
+    matches!(cat, 1 | 2 | 3 | 4 | 5 | 10 | 20)
+        || (cat == 22 && !within(0x2190, 0x21FF) && wc != 0xfffc && wc != 0xfffd && wc != 0x233f && wc != 0x00a6)
+        || (within(0x2140, 0x2a1c)
+            && (within(0x2140, 0x2144) || matches!(wc, 0x223f | 0x22be | 0x22bf | 0x22a4 | 0x22a5)
+                || (within(0x2200, 0x2233)
+                    && (matches!(wc, 0x2202 | 0x2205 | 0x2206 | 0x2207 | 0x220e | 0x220f | 0x2200 | 0x2203 | 0x2204 | 0x2210 | 0x2211 | 0x221e | 0x221f)
+                        || wc >= 0x222b))
+                || within(0x22c0, 0x22c3) || within(0x25F8, 0x25ff)
+                || (wc >= 0x266f
+                    && (matches!(wc, 0x266f | 0x27d8 | 0x27d9 | 0x2a1b | 0x2a1c) || within(0x27c0, 0x27c1) || within(0x29b0, 0x29b4)
+                        || within(0x2a00, 0x2a06) || within(0x2a09, 0x2a16)))))
+        || matches!(wc, 0x1d6c1 | 0x1d6db | 0x1d6fb | 0x1d715 | 0x1d735 | 0x1d74f | 0x1d76f | 0x1d789 | 0x1d7a9 | 0x1d7c3)
+        || within(0x207a, 0x207e) || within(0x208a, 0x208e) || within(0x2220, 0x2222) || within(0x299b, 0x29af)
+        || wc == 0x2118 || wc == 0x212E || within(0x309B, 0x309C) || within(0x1D7CE, 0x1D7E1)
+}
+
+impl K {
+    /// Gives Base's `stdout` and `stderr` their C state again: the image has no pointers to outside.
+    pub fn open_streams(&mut self) {
+        self.host.zero = self.mem.alloc(self.known.nothing_t, 64);
+        for (name, fd) in [("stdout", 1), ("stderr", 2)] {
+            let s = self.sym(name);
+            let b = match self.find_binding(self.roots.base, s) {
+                Some(b) => b,
+                None => continue,
+            };
+            let o = self.mem.ld(b + 8);
+            if o == 0 || self.symbol_text(self.mem.ld(self.type_name(self.tag(o)))) != "IOStream" {
+                continue;
+            }
+            // IOStream(handle, ios, ...): the handle points into the vector `ios`
+            let at = self.mem.ld(self.mem.ld(o + 8));
+            self.mem.st(o, at);
+            self.host.streams.push(Stream { at, fd, buffer: Vec::new() });
+        }
+    }
+
+    /// The category of a code point (utf8proc's number), from the table in the image.
+    pub fn category(&self, c: u32) -> u8 {
+        self.unicode(c, 1)
+    }
+
+    /// A row of the image's Unicode table: 1 for categories, 2 for widths.
+    fn unicode(&self, c: u32, row: u64) -> u8 {
+        let t = self.roots.unicode;
+        let starts = self.svec_ref(t, 0);
+        let (mut lo, mut hi) = (0, self.mem.ld(starts));
+        let p = self.mem.ld(starts + 8);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if self.mem.ldn(p + 4 * mid, 4) as u32 <= c { lo = mid } else { hi = mid }
+        }
+        self.mem.byte(self.mem.ld(self.svec_ref(t, row) + 8) + lo)
+    }
+
+    fn c_string(&self, p: u64) -> Vec<u8> {
+        let mut n = 0;
+        while self.mem.byte(p + n) != 0 {
+            n += 1;
+        }
+        self.mem.bytes(p, n)
+    }
+
+    // ---- Object ids
+
+    /// `jl_object_id` (builtins.c)
+    pub fn object_id(&mut self, v: Val) -> R<u64> {
+        if v.t == self.known.symbol {
+            return Ok(self.mem.ld(v.w + 16));
+        }
+        if v.t == self.known.datatype {
+            let h = self.mem.ldn(v.w + 48, 4);
+            if h != 0 {
+                return Ok(h);
+            }
+        }
+        if v.t == self.known.typename {
+            return Ok(self.mem.ld(v.w + 88));
+        }
+        if self.is_mutable_type(v.t) {
+            if v.t == self.known.string {
+                return Ok(memhash_seed(&self.string_bytes(v.w), 0xedc3b677));
+            }
+            if v.t == self.known.svec {
+                return self.svec_id(v.w);
+            }
+            if v.t == self.known.datatype {
+                let h = !self.mem.ld(self.type_name(v.w) + 88);
+                let ps = self.svec_id(self.type_params(v.w))?;
+                return Ok(bitmix(h, ps));
+            }
+            if v.t == self.known.module {
+                return Ok(self.mem.ld(v.w + 96));
+            }
+            return Ok(int64hash(v.w));
+        }
+        let h = self.mem.ldn(v.t + 48, 4);
+        self.immutable_id(v.t, v, h)
+    }
+
+    fn svec_id(&mut self, s: u64) -> R<u64> {
+        let mut h = 0;
+        for p in self.svec_items(s) {
+            let u = if p == 0 { 0 } else { self.object_id(self.unbox(p))? };
+            h = bitmix(h, u);
+        }
+        Ok(h)
+    }
+
+    fn bits_id(&self, a: u64, size: u64) -> u64 {
+        match size {
+            1 => int32hash(self.mem.byte(a) as i8 as i32 as u32) as i32 as u64,
+            2 => int32hash(self.mem.ldn(a, 2) as u16 as i16 as i32 as u32) as i32 as u64,
+            4 => int32hash(self.mem.ldn(a, 4) as u32) as i32 as u64,
+            8 => int64hash(self.mem.ldn(a, 8)),
+            _ => memhash(&self.mem.bytes(a, size)),
+        }
+    }
+
+    /// `immut_id_`
+    fn immutable_id(&mut self, t: u64, v: Val, h: u64) -> R<u64> {
+        let l = match self.layout(t) {
+            Some(l) => l,
+            None => not_supported!("the object id of a type with no layout"),
+        };
+        if l.size == 0 {
+            return Ok(!h);
+        }
+        let padded = l.flags & 1 == 1;
+        let plain = l.flags >> 7 & 1 == 1;
+        let at = self.boxed(v);
+        if l.nfields == 0 || (!padded && plain && l.npointers == 0) {
+            if l.nfields == 0 && padded {
+                not_supported!("the object id of a primitive value with unused bits");
+            }
+            return Ok(self.bits_id(at, l.size) ^ h);
+        }
+        if t == self.known.unionall {
+            return self.type_id(at, &mut Vec::new());
+        }
+        let mut h = h;
+        let mut i = 0;
+        while i < l.nfields {
+            let f = self.field(l, i);
+            let u = match self.get_field(Val { t, w: v.w }, i)? {
+                None => 0,
+                Some(x) => if f.is_ptr { self.object_id(x)? } else { self.immutable_id(x.t, x, 0)? },
+            };
+            h = bitmix(h, u);
+            i += 1;
+        }
+        Ok(h)
+    }
+
+    /// `type_object_id_`, with the type variables bound on the way.
+    fn type_id(&mut self, v: u64, env: &mut Vec<u64>) -> R<u64> {
+        if v == 0 {
+            return Ok(0);
+        }
+        let t = self.tag(v);
+        if t == self.known.typevar {
+            let mut i = 0;
+            while i < env.len() {
+                if env[env.len() - 1 - i] == v {
+                    return Ok(((i as u64) << 8) + 42);
+                }
+                i += 1;
+            }
+            return Ok(int64hash(v));
+        }
+        if t == self.known.union_ {
+            let h = self.object_id(self.obj(t))?;
+            let a = self.type_id(self.mem.ld(v), env)?;
+            let b = self.type_id(self.mem.ld(v + 8), env)?;
+            return Ok(bitmix(bitmix(h, a), b));
+        }
+        if t == self.known.typeeq || t == self.known.typeegal {
+            let h = self.object_id(self.obj(t))?;
+            let a = self.type_id(self.mem.ld(v), env)?;
+            return Ok(bitmix(h, a));
+        }
+        if t == self.known.unionall {
+            let var = self.mem.ld(v);
+            let mut h = self.mem.ld(self.mem.ld(var) + 16);
+            h = bitmix(h, self.type_id(self.mem.ld(var + 8), env)?);
+            h = bitmix(h, self.type_id(self.mem.ld(var + 16), env)?);
+            env.push(var);
+            let b = self.type_id(self.mem.ld(v + 8), env)?;
+            env.pop();
+            return Ok(bitmix(h, b));
+        }
+        if t == self.known.datatype {
+            if self.type_flags(v) & crate::kernel::IS_CONCRETE != 0 {
+                return Ok(self.mem.ldn(v + 48, 4));
+            }
+            let mut h = !self.mem.ld(self.type_name(v) + 88);
+            for p in self.svec_items(self.type_params(v)) {
+                h = bitmix(h, self.type_id(p, env)?);
+            }
+            return Ok(h);
+        }
+        if t == self.known.vararg {
+            let e = self.mem.ld(v);
+            let n = self.mem.ld(v + 8);
+            let a = self.type_id(if e == 0 { self.known.any } else { e }, env)?;
+            let b = self.type_id(if n == 0 { self.roots.nothing } else { n }, env)?;
+            return Ok(bitmix(a, b));
+        }
+        self.object_id(self.unbox(v))
+    }
+
+    // ---- Tables of identity
+
+    fn memory_word(&self, m: u64, i: u64) -> u64 {
+        self.mem.ld(self.mem.ld(m + 8) + 8 * i)
+    }
+
+    /// `jl_table_peek_bp`: where the key's value is.
+    fn eq_find(&mut self, h: u64, key: Val) -> R<Option<u64>> {
+        let size = self.mem.ld(h) / 2;
+        if size == 0 {
+            return Ok(None);
+        }
+        let most = if size <= 1024 { 16 } else { size >> 6 };
+        let id = self.object_id(key)?;
+        let mut i = (id & (size - 1)) * 2;
+        let start = i;
+        let mut probe = 0;
+        loop {
+            let k = self.memory_word(h, i);
+            if k == 0 {
+                return Ok(None);
+            }
+            if self.egal(key, self.unbox(k))? {
+                if self.memory_word(h, i + 1) != 0 {
+                    return Ok(Some(i + 1));
+                }
+                if !self.is_nothing(key) {
+                    return Ok(None);
+                }
+            }
+            i = (i + 2) & (2 * size - 1);
+            probe += 1;
+            if probe > most || i == start {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn eq_rehash(&mut self, a: u64, size: u64) -> R<u64> {
+        let t = self.tag(a);
+        let mut b = self.new_memory(t, size)?.w;
+        let n = self.mem.ld(a);
+        let mut i = 0;
+        while i < n {
+            let v = self.memory_word(a, i + 1);
+            if v != 0 {
+                let k = self.memory_word(a, i);
+                self.eq_assign(&mut b, k, v)?;
+            }
+            i += 2;
+        }
+        Ok(b)
+    }
+
+    /// `jl_table_assign_bp`: whether the key is new, and how far from its place it went.
+    fn eq_assign(&mut self, table: &mut u64, key: u64, value: u64) -> R<(bool, u64)> {
+        if self.mem.ld(*table) == 0 {
+            let t = self.tag(*table);
+            *table = self.new_memory(t, 32)?.w;
+        }
+        let k = self.unbox(key);
+        let id = self.object_id(k)?;
+        loop {
+            let a = *table;
+            let size = self.mem.ld(a) / 2;
+            let most = if size <= 1024 { 16 } else { size >> 6 };
+            let mut i = (id & (size - 1)) * 2;
+            let start = i;
+            let mut empty = u64::MAX;
+            let mut probe = 0;
+            let data = self.mem.ld(a + 8);
+            loop {
+                let k2 = self.mem.ld(data + 8 * i);
+                let v2 = self.mem.ld(data + 8 * (i + 1));
+                if k2 == 0 {
+                    if empty == u64::MAX {
+                        empty = i;
+                    }
+                    break;
+                }
+                if self.egal(k, self.unbox(k2))? {
+                    if v2 != 0 {
+                        self.mem.st(data + 8 * (i + 1), value);
+                        return Ok((false, 0));
+                    }
+                    if empty == u64::MAX {
+                        empty = i;
+                    }
+                }
+                if empty == u64::MAX && v2 == 0 {
+                    empty = i;
+                }
+                i = (i + 2) & (2 * size - 1);
+                probe += 1;
+                if probe > most || i == start {
+                    break;
+                }
+            }
+            if empty != u64::MAX {
+                self.mem.st(data + 8 * empty, key);
+                self.mem.st(data + 8 * (empty + 1), value);
+                return Ok((true, (empty.wrapping_sub(start) & (2 * size - 1)) / 2));
+            }
+            let n = 2 * size;
+            let new = if n < 32 { 32 } else if n >= 1 << 19 || n <= 1 << 8 { n << 1 } else { n << 2 };
+            *table = self.eq_rehash(a, new)?;
+        }
+    }
+
+    fn eq_put(&mut self, h: u64, key: Val, value: Val, inserted: u64) -> R<u64> {
+        let (key, value) = (self.boxed(key), self.boxed(value));
+        let mut h = h;
+        let (new, probe) = self.eq_assign(&mut h, key, value)?;
+        if inserted != 0 {
+            self.mem.stn(inserted, 4, new as u64);
+        }
+        let size = self.mem.ld(h) / 2;
+        // jl_table_long_probe and jl_table_sample_stride (julia_internal.h)
+        if new && probe > crate::modules::long_probe(size) {
+            let step = crate::modules::sample_stride(size);
+            let (mut used, mut live) = (0, 0);
+            let mut i = 0;
+            while i < 2 * size {
+                used += (self.memory_word(h, i) != 0) as u64;
+                live += (self.memory_word(h, i + 1) != 0) as u64;
+                i += 2 * step;
+            }
+            if 2 * used * step > size {
+                let n = self.mem.ld(h);
+                h = self.eq_rehash(h, if 4 * live * step > size { n << 1 } else { n })?;
+            }
+        }
+        Ok(h)
+    }
+
+    /// `jl_idset_peek_bp`
+    fn idset_find(&mut self, keys: u64, idxs: u64, key: Val) -> R<u64> {
+        let size = self.mem.ld(idxs);
+        if size == 0 {
+            return Ok(u64::MAX);
+        }
+        let l = self.memory_layout(idxs);
+        let width = l.size;
+        let tombstone = if width >= 8 { u64::MAX } else { (1u64 << (8 * width)) - 1 };
+        let most = if size <= 1024 { 16 } else { size >> 6 };
+        let id = self.object_id(key)?;
+        let data = self.mem.ld(idxs + 8);
+        let mut i = id & (size - 1);
+        let start = i;
+        let mut probe = 0;
+        while probe <= most {
+            let v = self.mem.ldn(data + width * i, width);
+            if v == 0 {
+                return Ok(u64::MAX);
+            }
+            if v != tombstone && v - 1 < self.mem.ld(keys) {
+                let k = self.memory_word(keys, v - 1);
+                if k != 0 && self.egal(self.unbox(k), key)? {
+                    return Ok(v - 1);
+                }
+            }
+            i = (i + 1) & (size - 1);
+            if i == start {
+                break;
+            }
+            probe += 1;
+        }
+        Ok(u64::MAX)
+    }
+
+    // ---- Calls
+
+    fn pointer(&mut self, ret: u64, a: u64) -> Val {
+        Val { t: ret, w: a }
+    }
+
+    /// The declared type of a C call's result, with the method's static parameters put in.
+    fn foreign_type(&mut self, t: Val) -> R<u64> {
+        if !self.held(t.t) && self.has_free_typevars(t.w) {
+            let method = self.run.code.codes[self.run.cur.code as usize].method;
+            if method == 0 {
+                not_supported!("a C call's type with a type variable outside a method");
+            }
+            let sig = self.mem.ld(method + 48);
+            let ps = self.svec_items(self.run.cur.sparams);
+            return self.instantiate_in_env(t.w, sig, &ps);
+        }
+        Ok(t.w)
+    }
+
+    fn write_stream(&mut self, at: u64, p: u64, n: u64) -> R<()> {
+        let bytes = self.mem.bytes(p, n);
+        self.write_stream_bytes(at, &bytes)
+    }
+
+    pub fn write_stream_bytes(&mut self, at: u64, bytes: &[u8]) -> R<()> {
+        for s in &mut self.host.streams {
+            if s.at == at {
+                for b in bytes {
+                    s.buffer.push(*b);
+                }
+                if s.buffer.len() > 1 << 16 {
+                    write_out(s.fd, &s.buffer);
+                    s.buffer.clear();
+                }
+                return Ok(());
+            }
+        }
+        not_supported!("writing to a stream other than stdout and stderr")
+    }
+
+    /// Writes to Julia's `stderr`, as `jl_printf(JL_STDERR, ...)` does.
+    pub fn warn(&mut self, text: &str) {
+        self.host.flush();
+        write_out(2, text.as_bytes());
+    }
+
+    fn union_inline_size(&self, t: u64, whole: bool) -> Option<(u64, u64)> {
+        // union_isinlinable: (members, bytes)
+        if self.is_union(t) {
+            let (na, a) = self.union_inline_size(self.mem.ld(t), true)?;
+            let (nb, b) = self.union_inline_size(self.mem.ld(t + 8), true)?;
+            return Some((na + nb, if a > b { a } else { b }));
+        }
+        if !self.is_datatype(t) || self.is_mutable_type(t) || self.is_abstract_type(t) {
+            return None;
+        }
+        let flags = self.type_flags(t);
+        if flags & crate::kernel::IS_CONCRETE == 0 || flags & crate::kernel::MAYBE_SUBTYPE_OF_CACHE == 0 {
+            return None;
+        }
+        let l = self.layout(t)?;
+        if l.npointers > 0 && whole {
+            return None;
+        }
+        Some((1, l.size))
+    }
+
+    pub fn stored_inline(&self, t: u64) -> u64 {
+        match self.union_inline_size(t, self.is_union(t)) {
+            Some((n, _)) if n > 0 && n < 127 => n,
+            _ => 0,
+        }
+    }
+
+    pub fn foreign_global(&mut self, name: &str) -> R<Val> {
+        match name {
+            // no finalizer is ever pending, since nothing is collected
+            "jl_gc_have_pending_finalizers" => {
+                let z = self.host.zero;
+                let t = self.pointer_type(self.known.int32)?;
+                Ok(self.pointer(t, z))
+            }
+            _ => not_supported!("the C global `{}`", name),
+        }
+    }
+
+    pub fn pointer_type(&mut self, to: u64) -> R<u64> {
+        self.apply_type(self.known.ptr, &[to])
+    }
+
+    pub fn foreign_call(&mut self, f: Foreign, a: &[Val]) -> R<Val> {
+        self.host.used[f.f as usize] += 1;
+        let t = self.get(f.ret)?;
+        let ret = self.foreign_type(t)?;
+        let word = |w: u64| Ok(Val { t: ret, w });
+        let world = self.run.cur.world;
+        match ALL[f.f as usize] {
+            C::StringPtr => word(a[0].w + 8),
+            C::IosWritable | C::IosIsOpen => {
+                let known = self.host.streams.iter().any(|s| s.at == a[0].w);
+                if !known {
+                    not_supported!("a stream other than stdout and stderr");
+                }
+                word(1)
+            }
+            C::IosReadable => word(0),
+            C::IosWrite => {
+                self.write_stream(a[0].w, a[1].w, a[2].w)?;
+                word(a[2].w)
+            }
+            C::IosPutc => {
+                self.write_stream_bytes(a[1].w, &[a[0].w as u8])?;
+                word(1)
+            }
+            C::IosFlush => {
+                self.host.flush();
+                word(0)
+            }
+            C::UvPuts => {
+                // Core.stdout and Core.stderr: their pointers are zeros in an image
+                not_supported!("writing through Core.stdout")
+            }
+            C::UvPutb => not_supported!("writing through Core.stdout"),
+            C::DisableFinalizers | C::EnableFinalizers | C::RunFinalizers | C::SafePoint | C::ExitOnSigint => Ok(self.nothing()),
+            C::CurrentTask => Ok(self.obj(self.roots.task)),
+            C::AllocString => Ok(self.alloc_string(a[0].w)),
+            C::SymbolName => word(a[0].w + 24),
+            C::SymbolN => {
+                let bytes = self.mem.bytes(a[0].w, a[1].w);
+                let s = self.symbol(&bytes);
+                Ok(self.obj(s))
+            }
+            C::Symbol => {
+                let bytes = self.c_string(a[0].w);
+                let s = self.symbol(&bytes);
+                Ok(self.obj(s))
+            }
+            C::CstrToString => {
+                let bytes = self.c_string(a[0].w);
+                Ok(self.string(&bytes))
+            }
+            C::PcharToString => {
+                let bytes = self.mem.bytes(a[0].w, a[1].w);
+                Ok(self.string(&bytes))
+            }
+            C::Strlen => word(self.c_string(a[0].w).len() as u64),
+            C::Memchr => {
+                let (p, c, n) = (a[0].w, a[1].w as u8, a[2].w);
+                let mut i = 0;
+                while i < n {
+                    if self.mem.byte(p + i) == c {
+                        return word(p + i);
+                    }
+                    i += 1;
+                }
+                word(0)
+            }
+            C::Memmove | C::Memcpy => {
+                self.mem.copy(a[0].w, a[1].w, a[2].w);
+                word(a[0].w)
+            }
+            C::Memset => {
+                self.mem.fill(a[0].w, a[1].w as u8, a[2].w);
+                word(a[0].w)
+            }
+            C::Memcmp => {
+                let mut i = 0;
+                while i < a[2].w {
+                    let (x, y) = (self.mem.byte(a[0].w + i), self.mem.byte(a[1].w + i));
+                    if x != y {
+                        // the sign is all that C promises, and all that Base reads
+                        return word(if x < y { u32::MAX as u64 } else { 1 });
+                    }
+                    i += 1;
+                }
+                word(0)
+            }
+            C::Strcmp => {
+                let (x, y) = (self.c_string(a[0].w), self.c_string(a[1].w));
+                word(if x < y { u32::MAX as u64 } else if x == y { 0 } else { 1 })
+            }
+            C::ModuleGlobalRef => {
+                let b = self.module_binding(a[0].w, a[1].w);
+                Ok(self.obj(self.mem.ld(b)))
+            }
+            C::GetModuleBinding => {
+                if a[2].w == 0 {
+                    return match self.find_binding(a[0].w, a[1].w) {
+                        Some(b) => Ok(self.obj(b)),
+                        None => not_supported!("a null binding"),
+                    };
+                }
+                let b = self.module_binding(a[0].w, a[1].w);
+                Ok(self.obj(b))
+            }
+            C::GetBindingPartition => {
+                let p = self.partition(a[0].w, a[1].w)?;
+                Ok(self.obj(p))
+            }
+            C::RestrictionValue => {
+                let v = self.mem.ld(a[0].w);
+                if v == 0 { Err(self.undef_ref()) } else { Ok(self.unbox(v)) }
+            }
+            C::BindingDeprecated => {
+                let b = self.module_binding(a[0].w, a[1].w);
+                let p = self.partition(b, world)?;
+                word(self.mem.ld(p + 32) >> 5 & 1)
+            }
+            C::IsConst => {
+                let b = self.module_binding(a[0].w, a[1].w);
+                let (_, p) = self.leaf(b, world)?;
+                word(crate::modules::is_defined_constant(self.partition_kind(p)) as u64)
+            }
+            C::ModuleName => Ok(self.obj(self.mem.ld(a[0].w))),
+            C::ModuleParent => Ok(self.obj(self.mem.ld(a[0].w + 8))),
+            C::ModuleNames => self.module_names(a[0].w, a[1].w != 0, a[2].w != 0, a[3].w != 0, a[4].w),
+            C::ModuleGetLoc => {
+                if a[1].w != 0 {
+                    let line = self.mem.ldn(a[0].w + 40, 4);
+                    self.mem.stn(a[1].w, 4, line);
+                }
+                Ok(self.obj(self.mem.ld(a[0].w + 32)))
+            }
+            C::ModulePublic | C::ModuleExports => {
+                let b = self.module_binding(a[0].w, a[1].w);
+                let p = self.partition(b, world)?;
+                let exported = self.mem.ld(p + 32) >> 4 & 1;
+                let public = self.mem.ld(b + 32) >> 2 & 1;
+                word(if ALL[f.f as usize] == C::ModulePublic { exported | public } else { exported })
+            }
+            C::BaseRelativeTo => {
+                // toplevel.c: the nearest ancestor that is a "top module", or Base
+                let mut m = a[0].w;
+                loop {
+                    if self.mem.ld(m + 80) >> 1 & 1 == 1 {
+                        return Ok(self.obj(m));
+                    }
+                    let up = self.mem.ld(m + 8);
+                    if up == m || up == 0 {
+                        break;
+                    }
+                    m = up;
+                }
+                Ok(self.obj(self.roots.base))
+            }
+            C::IdStartChar => {
+                let c = a[0].w as u32;
+                let yes = match c {
+                    0x41..=0x5a | 0x61..=0x7a | 0x5f => true,
+                    0..=0xa0 => false,
+                    0x1f8b2 => true,
+                    _ => c <= 0x10ffff && id_start(c, self.category(c)),
+                };
+                word(yes as u64)
+            }
+            C::IdChar => {
+                let c = a[0].w as u32;
+                let yes = match c {
+                    0x41..=0x5a | 0x61..=0x7a | 0x5f | 0x30..=0x39 | 0x21 => true,
+                    0..=0xa0 => false,
+                    _ => {
+                        c <= 0x10ffff && {
+                            let cat = self.category(c);
+                            // Mn Mc Me Nd No Pc Sk
+                            id_start(c, cat) || matches!(cat, 6 | 7 | 8 | 9 | 11 | 12 | 21) || (c >= 0x2032 && c <= 0x2037) || c == 0x2057 || c == 0x1f8b2
+                        }
+                    }
+                };
+                word(yes as u64)
+            }
+            C::Category => word(self.category(a[0].w as u32) as u64),
+            C::CharWidth => word(self.unicode(a[0].w as u32, 2) as u64),
+            C::IdSetPeek => {
+                let i = self.idset_find(a[0].w, a[1].w, a[2])?;
+                word(i)
+            }
+            C::ObjectId => {
+                let h = self.object_id(a[0])?;
+                word(h)
+            }
+            C::EqGet => {
+                match self.eq_find(a[0].w, a[1])? {
+                    Some(i) => Ok(self.unbox(self.memory_word(a[0].w, i))),
+                    None => Ok(a[2]),
+                }
+            }
+            C::EqPut => {
+                let h = self.eq_put(a[0].w, a[1], a[2], a[3].w)?;
+                Ok(self.obj(h))
+            }
+            C::EqPop => {
+                let at = self.eq_find(a[0].w, a[1])?;
+                if a[3].w != 0 {
+                    self.mem.stn(a[3].w, 4, at.is_some() as u64);
+                }
+                match at {
+                    Some(i) => {
+                        let v = self.memory_word(a[0].w, i);
+                        let data = self.mem.ld(a[0].w + 8);
+                        let nothing = self.roots.nothing;
+                        self.mem.st(data + 8 * (i - 1), nothing);
+                        self.mem.st(data + 8 * i, 0);
+                        Ok(self.unbox(v))
+                    }
+                    None => Ok(a[2]),
+                }
+            }
+            C::EqNext => {
+                // iddict.c: the first index from `i` on, in steps of two, whose value is set
+                let n = self.mem.ld(a[0].w);
+                let mut i = a[1].w;
+                if i & 1 == 1 {
+                    i += 1;
+                }
+                while i < n && self.memory_word(a[0].w, i + 1) == 0 {
+                    i += 2;
+                }
+                word(if i >= n { u64::MAX } else { i })
+            }
+            C::IdTableRehash => {
+                let h = self.eq_rehash(a[0].w, a[1].w)?;
+                Ok(self.obj(h))
+            }
+            C::GetFieldTypes => {
+                let s = self.field_types(a[0].w)?;
+                Ok(self.obj(s))
+            }
+            C::ResolveTypegroup => self.resolve_typegroup(a),
+            C::MethodDef => {
+                let m = self.method_def(a[0].w, a[1].w, a[2].w, a[3].w)?;
+                Ok(self.obj(m))
+            }
+            C::Lower => self.lower(a[0], a[1], a[2].w, a[3].w != 0, a[4]),
+            C::StoredInline => word(self.stored_inline(a[0].w)),
+            C::TypesEqual => {
+                let r = self.types_equal(a[0].w, a[1].w)?;
+                word(r as u64)
+            }
+            C::TypeUnionAll => {
+                let u = self.unionall(a[0].w, a[1].w)?;
+                Ok(self.obj(u))
+            }
+            C::FindFreeTypevars => {
+                let s = self.free_typevars(a[0].w);
+                let items = self.svec_items(s);
+                let v = self.vector_any(&items)?;
+                Ok(self.obj(v))
+            }
+            C::HasTypevar => word(self.has_typevar(a[0].w, a[1].w) as u64),
+            C::HasFreeTypevars => word(self.has_free_typevars(a[0].w) as u64),
+            C::Intersection => {
+                let r = self.intersect(a[0].w, a[1].w)?;
+                Ok(self.obj(r))
+            }
+            C::IntersectionEnv => {
+                let (r, env) = match self.match_type(a[0].w, a[1].w)? {
+                    Some(env) => (a[0].w, env),
+                    None => {
+                        let r = self.intersect(a[0].w, a[1].w)?;
+                        if r != self.bottom {
+                            not_supported!("the static parameters of an intersection");
+                        }
+                        (r, self.roots.empty_svec)
+                    }
+                };
+                let s = self.svec(&[r, env]);
+                Ok(self.obj(s))
+            }
+            C::InstantiateEnv => not_supported!("the C function `jl_instantiate_type_in_env`"),
+            C::StringToMemory => {
+                let n = self.mem.ld(a[0].w);
+                let t = ret;
+                let t = if self.is_datatype(t) && self.type_name(t) == self.memory_name { t } else { self.byte_memory()? };
+                if n == 0 {
+                    return Ok(self.obj(self.type_instance(t)));
+                }
+                let m = self.mem.alloc(t, 24);
+                self.mem.st(m, n);
+                self.mem.st(m + 8, a[0].w + 8);
+                self.mem.st(m + 16, a[0].w);
+                Ok(Val { t, w: m })
+            }
+            C::MemoryToString => {
+                let (m, n) = (a[0].w, a[1].w);
+                if n == 0 {
+                    return Ok(self.string(b""));
+                }
+                let p = self.mem.ld(m + 8);
+                if p != m + 16 {
+                    let o = self.mem.ld(m + 16);
+                    if o != 0 && self.tag(o) == self.known.string {
+                        let small = |k: u64| k + 9 <= 2024;
+                        if small(self.mem.ld(m)) == small(n) {
+                            self.mem.set_byte(o + 8 + n, 0);
+                            self.mem.st(o, n);
+                            return Ok(self.obj(o));
+                        }
+                    }
+                }
+                let bytes = self.mem.bytes(p, n);
+                Ok(self.string(&bytes))
+            }
+            C::MemoryCopyTo => {
+                self.copy_memory(a[0].w, a[1].w, a[2].w, a[3].w, a[4].w)?;
+                Ok(self.nothing())
+            }
+            C::MemoryOwner => {
+                let m = a[0].w;
+                if self.mem.ld(m + 8) == m + 16 || self.mem.ld(m) == 0 {
+                    return Ok(self.obj(m));
+                }
+                let o = self.mem.ld(m + 16);
+                Ok(self.obj(if o == 0 { m } else { o }))
+            }
+            C::TlsWorldAge => word(world),
+            C::WorldCounter => word(self.world),
+            C::ValuePtr => {
+                let p = self.boxed(a[0]);
+                word(p)
+            }
+            C::IntrinsicName => {
+                let i = a[0].w;
+                let s = self.svec_ref(self.roots.intrinsics, i);
+                word(s + 24)
+            }
+            C::Rethrow => {
+                let n = self.run.exceptions.len();
+                if n == 0 {
+                    return Err(self.error("rethrow() not allowed outside a catch block"));
+                }
+                self.run.rethrown = true;
+                Err(Stop::Throw(self.run.exceptions[n - 1]))
+            }
+            C::RethrowOther => {
+                let n = self.run.exceptions.len();
+                if n == 0 {
+                    return Err(self.error("rethrow(exc) not allowed outside a catch block"));
+                }
+                self.run.exceptions[n - 1] = a[0];
+                self.run.rethrown = true;
+                Err(Stop::Throw(a[0]))
+            }
+            C::GetExcstack => {
+                let mut items = Vec::new();
+                let mut i = self.run.exceptions.len();
+                while i > 0 {
+                    i -= 1;
+                    let e = self.run.exceptions[i];
+                    items.push(self.boxed(e));
+                    if a[1].w != 0 {
+                        // no backtraces: an empty list of addresses, and one of the objects they need
+                        let bt = self.empty_backtrace()?;
+                        items.push(bt);
+                        let more = self.vector_any(&[])?;
+                        items.push(more);
+                    }
+                }
+                let v = self.vector_any(&items)?;
+                Ok(self.obj(v))
+            }
+            C::CurrentException => match self.run.exceptions.last() {
+                Some(e) => Ok(*e),
+                None => Ok(self.nothing()),
+            },
+            C::InPureContext | C::CoverageEnabled => word(0),
+            C::TopLevelEffect => Ok(self.nothing()),
+            // what an image holds is a question of how the objects came to be, and only decides what is stored with code
+            C::ObjectInImage => word(0),
+            C::Errno => word(self.host.errno),
+            C::SetErrno => {
+                self.host.errno = a[0].w;
+                Ok(self.nothing())
+            }
+            C::StrtodC => {
+                let bytes = self.c_string(a[0].w);
+                let (n, text) = decimal_prefix(&bytes);
+                if a[1].w != 0 {
+                    self.mem.st(a[1].w, a[0].w + n as u64);
+                }
+                self.host.errno = 0;
+                match text.parse::<f64>() {
+                    Ok(x) => {
+                        if x.is_infinite() || (x == 0.0 && text.bytes().take_while(|b| *b != b'e').any(|b| b >= b'1' && b <= b'9')) {
+                            self.host.errno = 34;
+                        }
+                        word(x.to_bits())
+                    }
+                    Err(_) => not_supported!("the number {}", text),
+                }
+            }
+            C::GfInvokeLookup => {
+                let sig = self.unwrap_unionall(a[0].w);
+                if a[0].w != sig {
+                    not_supported!("looking up a method for a type with a where");
+                }
+                let ps = self.svec_items(self.type_params(sig));
+                match self.choose(&ps, a[2].w)? {
+                    crate::dispatch::Choice::Found(m, _) => Ok(self.obj(m)),
+                    _ => Ok(self.nothing()),
+                }
+            }
+            C::Threadid => word(0),
+            C::CopyAst => {
+                let v = self.copy_ast(a[0].w)?;
+                Ok(self.obj(v))
+            }
+            C::ToplevelEval | C::ToplevelEvalIn => self.toplevel_eval(a[0].w, a[1]),
+            C::EvalThunk => {
+                self.run.modules.push(a[0].w);
+                let r = self.run_thunk(a[1].w);
+                self.run.modules.pop();
+                r
+            }
+            C::CompressCodelocs => {
+                // line numbers are only for backtraces, which the kernel doesn't keep: a string that says "none"
+                let n = a[2].w;
+                let _ = n;
+                Ok(self.string(b""))
+            }
+            C::ModuleMakePublic => {
+                let mut i = 0;
+                while i < a[2].w {
+                    let name = self.mem.ld(a[1].w + 8 * i);
+                    self.make_public(a[0].w, name, a[3].w != 0)?;
+                    i += 1;
+                }
+                Ok(self.nothing())
+            }
+            C::ModuleNextCounter => {
+                let w = self.mem.ld(a[0].w + 88);
+                let n = (w as u32).wrapping_add(1);
+                self.mem.st(a[0].w + 88, w >> 32 << 32 | n as u64);
+                word(n as u64)
+            }
+            C::IsOperator => {
+                let s = self.c_string(a[0].w);
+                let yes = self.operator_row(&s)? & 1 != 0;
+                word(yes as u64)
+            }
+            C::IsSyntacticOperator => {
+                let s = self.c_string(a[0].w);
+                let yes = self.operator_row(&s)? & 2 != 0;
+                word(yes as u64)
+            }
+            C::OperatorPrecedence => {
+                let s = self.c_string(a[0].w);
+                let p = self.operator_row(&s)? >> 8;
+                word(p)
+            }
+            _ => not_supported!("the C function `{}`", NAMES[f.f as usize]),
+        }
+    }
+
+    /// What Julia's reader says of a name as an operator, from the table in the image: bit 0 operator, bit 1 syntactic, from bit 8 its
+    /// precedence. A name that has an operator's first character and isn't in the table isn't settled here.
+    fn operator_row(&mut self, name: &[u8]) -> R<u64> {
+        let s = self.symbol(name);
+        let t = self.roots.operators;
+        let n = self.svec_len(t);
+        let mut i = 0;
+        while i < n {
+            if self.svec_ref(t, i) == s {
+                return Ok(self.unbox(self.svec_ref(t, i + 1)).w);
+            }
+            i += 2;
+        }
+        if name.len() == 0 || name[0].is_ascii_alphanumeric() || name[0] == b'_' || name[0] == b'@' || name[0] == b'#' || name[0] == b'"' {
+            return Ok(0);
+        }
+        let text = String::from_utf8_lossy(name).to_string();
+        match text.chars().next() {
+            Some(c) if (c as u32) >= 0xa1 && id_start(c as u32, self.category(c as u32)) => Ok(0),
+            _ => not_supported!("whether `{}` is an operator", text),
+        }
+    }
+
+    /// The type `Memory{UInt8}`.
+    pub fn byte_memory(&mut self) -> R<u64> {
+        let kind = self.sym("not_atomic");
+        let space = self.cpu_space()?;
+        self.apply_type(self.known.genericmemory, &[kind, self.known.uint8, space])
+    }
+
+    /// `Core.CPU`, a constant.
+    pub fn cpu_space(&mut self) -> R<u64> {
+        if self.run.cpu == 0 {
+            let s = self.sym("CPU");
+            let b = self.module_binding(self.roots.core, s);
+            self.run.cpu = match self.binding_value(b, self.world)? {
+                Some(v) => self.boxed(v),
+                None => not_supported!("an image without Core.CPU"),
+            };
+        }
+        Ok(self.run.cpu)
+    }
+
+    fn empty_backtrace(&mut self) -> R<u64> {
+        let nothing = self.known.nothing_t;
+        let p = self.pointer_type(nothing)?;
+        self.new_vector(p, 0)
+    }
+
+    /// `jl_genericmemory_copyto`: `n` elements from one memory to another of the same type, from the places that two references say.
+    fn copy_memory(&mut self, dest: u64, to: u64, src: u64, from: u64, n: u64) -> R<()> {
+        if self.tag(dest) != self.tag(src) {
+            return Err(self.argument_error("jl_genericmemory_copyto requires source and dest to have same type"));
+        }
+        let l: Layout = self.memory_layout(dest);
+        if l.flags >> 3 & 1 == 1 {
+            self.mem.copy(to, from, 8 * n);
+        } else if l.flags >> 4 & 1 == 1 {
+            let (d, s) = (self.mem.ld(dest + 8), self.mem.ld(src + 8));
+            let (dn, sn) = (self.mem.ld(dest), self.mem.ld(src));
+            self.mem.copy(d + dn * l.size + to, s + sn * l.size + from, n);
+            self.mem.copy(d + to * l.size, s + from * l.size, n * l.size);
+        } else {
+            self.mem.copy(to, from, n * l.size);
+        }
+        Ok(())
+    }
+
+    /// `jl_lower`: Julia's own lowering, as Julia code.
+    pub fn lower(&mut self, module: Val, x: Val, world: u64, warn: bool, loc: Val) -> R<Val> {
+        let s = self.sym("_lower");
+        let b = self.module_binding(self.roots.core, s);
+        let f = match self.binding_value(b, self.world)? {
+            Some(f) if !self.is_nothing(f) => f,
+            _ => not_supported!("lowering without Julia's own lowerer in the image"),
+        };
+        let world = Val { t: self.known.uint64, w: world };
+        let warn = self.bool_(warn);
+        let r = self.call_julia(f, &[module, x, world, warn, loc], self.world)?;
+        if r.t != self.known.svec || self.svec_len(r.w) < 1 {
+            return Err(self.error("Result from lowering should be `svec(a::Any, x::Any...)`"));
+        }
+        Ok(r)
+    }
+
+    pub fn unset(&self) -> Val {
+        UNSET
+    }
+}
+
+/// The longest prefix that C's `strtod` reads as a decimal number, and that prefix.
+fn decimal_prefix(bytes: &[u8]) -> (usize, String) {
+    let mut i = 0;
+    let digit = |i: usize| i < bytes.len() && bytes[i].is_ascii_digit();
+    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+        i += 1;
+    }
+    while digit(i) {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while digit(i) {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'-' || bytes[j] == b'+') {
+            j += 1;
+        }
+        if digit(j) {
+            while digit(j) {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    (i, String::from_utf8_lossy(&bytes[..i]).to_string())
 }

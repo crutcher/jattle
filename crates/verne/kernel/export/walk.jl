@@ -93,7 +93,7 @@ function payload(p::UInt64, @nospecialize(x), @nospecialize(T))
     x isa Core.SimpleVector && return 1 + length(x)
     x isa String && return 1 + (Int(raw(p, 0)) + 8) >> 3
     T.name === GenericMemory.body.body.body.name && return 2 + (memory_bytes(p, T) + 7) >> 3
-    x isa Module && return 12
+    x isa Module && return 13
     x isa Union{} && return 0
     x isa Array && return 2 + ndims(x)
     (Int(layout(T).size) + 7) >> 3
@@ -149,7 +149,7 @@ function fill_ref!(p::UInt64, at::UInt64, i, @nospecialize(R))
 end
 
 # A module, in words of the kernel's own: name, parent, bindings (a simple vector), the list of what it uses, file, line, the
-# build's id (two words), its uuid (two), marks (1: it re-exports; 2: a top module), and counter with edition.
+# build's id (two words), its uuid (two), marks (1: it re-exports; 2: a top module), counter with edition, and its hash.
 # The list: how many, and then for each a module, the first and last world, and marks.
 const USINGS = 64; const IDS = USINGS + 8 * 32
 function fill_module!(p::UInt64, at::UInt64, m::Module)
@@ -167,7 +167,7 @@ function fill_module!(p::UInt64, at::UInt64, m::Module)
     put!(at, 4, visit(raw(p, 4))); put!(at, 5, raw(p, 5) & 0xffffffff)
     for i in 0:3; put!(at, 6 + i, raw(p + IDS, i)); end
     put!(at, 10, UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 50)) != 0) | UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 47)) != 0) << 1)
-    put!(at, 11, raw(p + IDS, 4))
+    put!(at, 11, raw(p + IDS, 4)); put!(at, 12, UInt64(objectid(m)))
 end
 
 # Whether a plain type holds a `Ptr`, which means nothing in another process.
@@ -310,6 +310,30 @@ function all_methods()
     sort!(found; by = m -> m.primary_world)
 end
 
+# Tables that Julia has in C: Unicode's categories and widths as runs of code points (the first of each run, then its values), and what
+# the reader says of operators: a name, then 1 if it is one, 2 if it is a syntactic one, and its precedence from bit 8 on.
+function unicode_tables()
+    starts = UInt32[]; categories = UInt8[]; widths = UInt8[]
+    for c in UInt32(0):UInt32(0x10ffff)
+        k = UInt8(ccall(:utf8proc_category, Cint, (UInt32,), c)); w = UInt8(ccall(:utf8proc_charwidth, Cint, (UInt32,), c))
+        (c == 0 || k != categories[end] || w != widths[end]) && (push!(starts, c); push!(categories, k); push!(widths, w))
+    end
+    Core.svec(Memory{UInt32}(starts), Memory{UInt8}(categories), Memory{UInt8}(widths))
+end
+function operator_table()
+    out = Any[]
+    seen = Set{Symbol}()
+    kinds = Symbol[Symbol(string(k)) for k in values(Base.JuliaSyntax._kind_int_to_str)]
+    for s in Iterators.flatten((kinds, names(Base; all = true), names(Core; all = true)))
+        s in seen && continue
+        push!(seen, s)
+        occursin('\0', string(s)) && continue
+        row = Int(Base.isoperator(s)) | Int(ccall(:jl_is_syntactic_operator, Cint, (Cstring,), s)) << 1 | Int(Base.operator_precedence(s)) << 8
+        row & 3 == 0 || push!(out, s, row)
+    end
+    Core.svec(out...)
+end
+
 # `extra`: objects to carry along, such as questions with rc1's answers for a test.
 function write_image(path::String, extra::Vector{Any} = Any[])
     GC.enable(false)
@@ -325,6 +349,8 @@ function write_image(path::String, extra::Vector{Any} = Any[])
     symbols = Any[object(p) for p in keys(place) if p in symbol_places]
     push!(keep, Core.svec(symbols...)); push!(found, visit(address(keep[end]))); drain()
     push!(found, UInt64(Base.get_world_counter()))
+    push!(keep, unicode_tables(), operator_table())
+    for x in (keep[end-1], keep[end], ()); push!(found, visit(address(x))); drain(); end
     open(path, "w") do io
         write(io, MAGIC, UInt64(length(words)), BASE, UInt64(length(found)), found, words)
     end

@@ -1,0 +1,849 @@
+//! Definitions of types: the builtins `Core._structtype` and so on (`builtins.c`), and `jl_resolve_typegroup` (`datatype.c`),
+//! by which every `struct` is made.
+
+use std::collections::{HashMap, HashSet};
+use crate::kernel::{Stop, IS_BITS, IS_IDENTITY_FREE, IS_MUTATION_FREE, IS_PRIMITIVE, K, R};
+use crate::mem::Val;
+use crate::not_supported;
+use super::{Deferred, Env, Making};
+use super::identity::bitmix;
+
+/// `jl_typename_t`'s flags, at 104
+const ABSTRACT: u8 = 1;
+const MUTABLE: u8 = 2;
+const MAY_INLINE: u8 = 4;
+
+impl K {
+    /// `JL_TYPECHK`
+    fn check_arg(&mut self, func: &str, v: Val, t: u64) -> R<()> {
+        if v.t == t {
+            return Ok(());
+        }
+        let got = self.boxed(v);
+        Err(self.type_error_rt(func, "", t, got))
+    }
+
+    /// `jl_new_typename_in`
+    fn new_typename(&mut self, name: u64, module: u64, flags: u8) -> u64 {
+        let tn = self.mem.alloc(self.known.typename, 112);
+        let single = self.demangled(name);
+        self.mem.st(tn, name);
+        self.mem.st(tn + 8, module);
+        self.mem.st(tn + 16, single);
+        self.mem.st(tn + 64, self.roots.empty_svec);
+        self.mem.st(tn + 72, self.roots.empty_svec);
+        // the low word of the module's build id
+        let build = if module == 0 { 0 } else { self.mem.ld(module + 56) };
+        self.mem.st(tn + 88, bitmix(bitmix(build, self.mem.ld(name + 16)), 0xa1ad_a1da));
+        self.mem.set_byte(tn + 104, flags);
+        tn
+    }
+
+    /// `jl_demangle_typename`: the `f` of `#f#12`
+    fn demangled(&mut self, name: u64) -> u64 {
+        let s = self.symbol_bytes(name);
+        let at = |i: usize| if i < s.len() { s[i] } else { 0 };
+        if at(0) != b'#' {
+            return name;
+        }
+        let find = |from: usize| (from..s.len()).find(|&i| s[i] == b'#');
+        let first = find(1);
+        let mut end = first;
+        if let Some(e) = first {
+            if at(e + 1) == b'#' {
+                end = find(e + 2);
+            }
+        }
+        let n = match end {
+            Some(e) if e != 1 => e - 1,
+            _ => s.len() - 1,
+        };
+        // the name of a function with no name of its own keeps its `#`
+        let anonymous = match first {
+            Some(e) => at(e + 1) == b'#' && at(e + 2).is_ascii_digit(),
+            None => false,
+        };
+        if at(1).is_ascii_digit() || anonymous {
+            let text = s[..n + 1].to_vec();
+            return self.symbol(&text);
+        }
+        let text = s[1..n + 1].to_vec();
+        self.symbol(&text)
+    }
+
+    /// `jl_process_field_attrs`: the bits of the atomic fields and those of the constant ones, checked first.
+    fn field_attributes(&mut self, attrs: u64, nfields: u64, mutable: bool) -> R<(u64, u64)> {
+        let list = self.svec_items(attrs);
+        let (atomic, constant) = (self.sym("atomic"), self.sym("const"));
+        let mut i = 0;
+        while i + 1 < list.len() {
+            let (f, a) = (list[i], list[i + 1]);
+            i += 2;
+            if !self.is_int(f) {
+                return Err(self.type_error_rt("typeassert", "", self.known.int64, f));
+            }
+            if self.tag(a) != self.known.symbol {
+                return Err(self.type_error_rt("typeassert", "", self.known.symbol, a));
+            }
+            let n = self.mem.ld(f);
+            if n < 1 || n > nfields {
+                return Err(self.error_rt(&format!("invalid field attribute {}", n as i64)));
+            }
+            let text = self.symbol_text(a);
+            if a != atomic && a != constant {
+                return Err(self.error_rt(&format!("invalid field attribute {}", text)));
+            }
+            if !mutable {
+                return Err(self.error_rt(&format!("invalid field attribute {} for immutable struct", text)));
+            }
+        }
+        let mut bits = [0u64, 0u64];
+        let mut i = 0;
+        while i + 1 < list.len() {
+            let n = self.mem.ld(list[i]) - 1;
+            let which = if list[i + 1] == atomic { 0 } else { 1 };
+            i += 2;
+            if bits[which] == 0 {
+                bits[which] = self.mem.alloc(0, (nfields + 31) / 32 * 4);
+            }
+            let at = bits[which] + n / 8;
+            let b = self.mem.byte(at) | 1 << (n % 8);
+            self.mem.set_byte(at, b);
+        }
+        Ok((bits[0], bits[1]))
+    }
+
+    /// `jl_setup_type_wrapper`: the type under a `where` for each parameter.
+    fn set_wrapper(&mut self, tn: u64, params: u64, t: u64) -> u64 {
+        let mut w = t;
+        for &p in self.svec_items(params).iter().rev() {
+            w = self.new_unionall(p, w);
+        }
+        self.mem.st(tn + 48, w);
+        w
+    }
+
+    /// `jl_new_datatype`; 0 for a supertype or field types that come later.
+    fn new_datatype(&mut self, name: u64, module: u64, sup: u64, params: u64, names: u64, types: u64, attrs: u64, flags: u8, ninitialized: i64) -> R<u64> {
+        let t = self.new_datatype_object();
+        let tn = self.new_typename(name, module, flags);
+        self.mem.st(t, tn);
+        self.mem.st(t + 8, sup);
+        self.mem.st(t + 16, params);
+        self.mem.st(t + 24, types);
+        self.mem.st(tn + 24, names);
+        let nfields = self.svec_len(names);
+        self.mem.stn(tn + 100, 4, (nfields as i64 - ninitialized) as u64 & 0xffff_ffff);
+        let (atomic, constant) = self.field_attributes(attrs, nfields, flags & MUTABLE != 0)?;
+        self.mem.st(tn + 32, atomic);
+        self.mem.st(tn + 40, constant);
+        self.set_wrapper(tn, params, t);
+        if flags & (MUTABLE | ABSTRACT) == 0 && types != 0 {
+            self.mem.set_byte(tn + 104, flags | MAY_INLINE);
+        }
+        self.precompute(t, false)?;
+        if flags & ABSTRACT == 0 && types != 0 {
+            self.compute_layout(t)?;
+        }
+        Ok(t)
+    }
+
+    /// The checks that the three definitions share: a module, a name, the parameters.
+    fn check_definition(&mut self, func: &str, args: &[Val], n: usize) -> R<()> {
+        self.count_args(func, args.len(), n, n)?;
+        self.check_arg(func, args[0], self.known.module)?;
+        self.check_arg(func, args[1], self.known.symbol)?;
+        self.check_arg(func, args[2], self.known.svec)
+    }
+
+    /// `Core._structtype(module, name, parameters, fieldnames, fieldattrs, mutable, ninitialized)`
+    pub fn structtype(&mut self, args: &[Val]) -> R<Val> {
+        self.check_definition("_structtype", args, 7)?;
+        self.check_arg("_structtype", args[3], self.known.svec)?;
+        self.check_arg("_structtype", args[4], self.known.svec)?;
+        self.check_arg("_structtype", args[5], self.known.bool_)?;
+        self.check_arg("_structtype", args[6], self.known.int64)?;
+        let flags = if args[5].w & 1 == 1 { MUTABLE } else { 0 };
+        let t = self.new_datatype(args[1].w, args[0].w, 0, args[2].w, args[3].w, 0, args[4].w, flags, args[6].w as i64)?;
+        Ok(self.obj(self.wrapper(self.type_name(t))))
+    }
+
+    /// `Core._abstracttype(module, name, parameters)`
+    pub fn abstracttype(&mut self, args: &[Val]) -> R<Val> {
+        self.check_definition("_abstracttype", args, 3)?;
+        let none = self.roots.empty_svec;
+        let t = self.new_datatype(args[1].w, args[0].w, 0, args[2].w, none, none, none, ABSTRACT, 0)?;
+        Ok(self.obj(self.wrapper(self.type_name(t))))
+    }
+
+    /// `Core._primitivetype(module, name, parameters, nbits)`, with `jl_new_primitivetype`
+    pub fn primitivetype(&mut self, args: &[Val]) -> R<Val> {
+        self.check_definition("_primitivetype", args, 4)?;
+        let name = self.symbol_text(args[1].w);
+        if args[3].t != self.known.int64 {
+            return Err(self.error_rt(&format!("invalid declaration of primitive type {}", name)));
+        }
+        let nbits = args[3].w as i64;
+        if nbits < 1 || nbits >= 1 << 23 {
+            return Err(self.error_rt(&format!("invalid number of bits in primitive type {}", name)));
+        }
+        let none = self.roots.empty_svec;
+        let t = self.new_datatype(args[1].w, args[0].w, 0, args[2].w, none, none, none, 0, 0)?;
+        let bits = nbits as u64;
+        let bytes = (bits + 7) / 8;
+        let whole = bytes.next_power_of_two();
+        let align = if whole > 16 { 16 } else { whole };
+        let size = super::layout::align_up(bytes, align);
+        self.set_flag(t, IS_PRIMITIVE | IS_MUTATION_FREE | IS_IDENTITY_FREE, true);
+        self.set_flag(t, IS_BITS, args[2].w == none);
+        let unused = 8 * size - bits;
+        let at = self.mem.alloc(0, 20);
+        self.mem.stn(at, 4, size);
+        self.mem.stn(at + 12, 4, 0xffff_ffff);
+        self.mem.stn(at + 16, 2, align);
+        self.mem.stn(at + 18, 2, (unused != 0) as u64 | 1 << 7 | unused << 8);
+        self.mem.st(t + 40, at);
+        self.mem.st(t + 32, 0);
+        self.set_held(t);
+        Ok(self.obj(self.wrapper(self.type_name(t))))
+    }
+
+    /// `Core._setsuper!(type, super)`
+    pub fn setsuper(&mut self, args: &[Val]) -> R<Val> {
+        self.count_args("_setsuper!", args.len(), 2, 2)?;
+        let t = self.definition("_setsuper!", args[0])?;
+        let name = self.name_text(self.type_name(t));
+        if self.type_super(t) != 0 {
+            return Err(self.error_rt(&format!("invalid subtyping in definition of {}: type already has a supertype.", name)));
+        }
+        let sup = self.boxed(args[1]);
+        if self.is_datatype(sup) && self.type_name(sup) == self.type_name(t) {
+            return Err(self.error_rt(&format!("invalid subtyping in definition of {}: a type cannot subtype itself.", name)));
+        }
+        self.check_supertype(sup, &name)?;
+        self.mem.st(t + 8, sup);
+        Ok(self.nothing())
+    }
+
+    /// The `DataType` under the `where`s of a type that is being defined.
+    fn definition(&mut self, func: &str, v: Val) -> R<u64> {
+        let t = self.boxed(v);
+        let t = self.unwrap_unionall(t);
+        if self.is_datatype(t) { Ok(t) } else { Err(self.type_error_rt(func, "", self.known.datatype, t)) }
+    }
+
+    /// `jl_check_valid_supertype`
+    fn check_supertype(&mut self, sup: u64, name: &str) -> R<()> {
+        if self.is_unionall(sup) {
+            let body = self.unwrap_unionall(sup);
+            self.check_supertype(body, name)?;
+            not_supported!("the error for a supertype with unbound parameters (jl_static_show), in the definition of {}", name);
+        }
+        let what = if self.is_union(sup) {
+            "cannot subtype a Union type."
+        } else if self.is_typevar(sup) {
+            "cannot subtype a type variable."
+        } else if self.is_type_of(sup) {
+            "cannot add subtypes to Type."
+        } else if !self.is_datatype(sup) {
+            not_supported!("the error for a supertype that isn't a type (jl_static_show), in the definition of {}", name);
+        } else if self.is_tuple_type(sup) {
+            "cannot subtype a tuple type."
+        } else if self.is_named(sup, self.namedtuple_name) {
+            "cannot subtype a named tuple type."
+        } else if self.subtype_q(sup, self.known.type_)? {
+            "cannot add subtypes to Type."
+        } else if self.subtype_q(sup, self.known.builtin)? {
+            "cannot add subtypes to Core.Builtin."
+        } else if !self.is_abstract_type(sup) {
+            "can only subtype abstract types."
+        } else {
+            return Ok(());
+        };
+        Err(self.error_rt(&format!("invalid subtyping in definition of {}: {}", name, what)))
+    }
+
+    /// `jl_check_field_types`
+    fn check_field_types(&mut self, types: u64, name: u64) -> R<()> {
+        for t in self.svec_items(types) {
+            if !self.is_type(t) && !self.is_typevar(t) {
+                let text = self.symbol_text(name);
+                return Err(self.type_error_rt(&text, "type definition", self.known.type_, t));
+            }
+        }
+        Ok(())
+    }
+
+    /// `references_name`: whether a field of type `p` could hold the type of this name in place.
+    fn references_name(&self, p: u64, name: u64, affects: bool, free: bool) -> bool {
+        let free = free && self.has_free_typevars(p);
+        let mut p = p;
+        while self.is_unionall(p) {
+            let v = self.mem.ld(p);
+            if self.references_name(self.mem.ld(v + 8), name, false, free) || self.references_name(self.mem.ld(v + 16), name, false, free) {
+                return true;
+            }
+            p = self.mem.ld(p + 8);
+        }
+        if self.is_union(p) || self.is_vararg(p) {
+            let (a, b) = (self.mem.ld(p), self.mem.ld(p + 8));
+            return (a != 0 && self.references_name(a, name, affects, free)) || (b != 0 && self.references_name(b, name, affects, free));
+        }
+        if !self.is_datatype(p) {
+            return false;
+        }
+        let own = self.type_name(p);
+        if affects && own == name {
+            return true;
+        }
+        let primary = self.primary(own);
+        let mut affects = own == self.memory_name || self.mem.ld(primary + 40) == 0;
+        if !affects && free && self.svec_len(self.mem.ld(own + 24)) > 0 {
+            for t in self.svec_items(self.type_fields(primary)) {
+                if !self.is_typevar(t) && self.has_free_typevars(t) {
+                    affects = true;
+                    break;
+                }
+            }
+        }
+        self.svec_items(self.type_params(p)).iter().any(|&q| self.references_name(q, name, affects, free))
+    }
+
+    /// Whether a type that isn't mutable can be stored in place, or could then hold itself.
+    fn decide_inline(&mut self, t: u64) {
+        let name = self.type_name(t);
+        let types = self.svec_items(self.type_fields(t));
+        if types.len() > 0 && self.references_name(self.type_super(t), name, false, true) {
+            return;
+        }
+        let itself = types.iter().any(|&f| self.references_name(f, name, true, true));
+        self.set_may_inline(name, !itself);
+    }
+
+    fn set_may_inline(&mut self, name: u64, on: bool) {
+        let b = self.mem.byte(name + 104);
+        self.mem.set_byte(name + 104, if on { b | MAY_INLINE } else { b & !MAY_INLINE });
+    }
+
+    /// `Core._typebody!(type[, fieldtypes])`
+    pub fn typebody(&mut self, args: &[Val]) -> R<Val> {
+        self.count_args("_typebody!", args.len(), 1, 2)?;
+        let t = self.definition("_typebody!", args[0])?;
+        let name = self.type_name(t);
+        if args.len() == 2 {
+            self.check_arg("_typebody!", args[1], self.known.svec)?;
+            let types = args[1].w;
+            self.check_field_types(types, self.mem.ld(name))?;
+            if self.type_fields(t) != 0 {
+                return Err(self.error_rt("Internal Error: Expected type fields to be unset"));
+            }
+            self.mem.st(t + 24, types);
+            if !self.is_mutable_type(t) {
+                self.decide_inline(t);
+            }
+        }
+        self.finish_partial(t, false)?;
+        if !self.is_abstract_type(t) && self.type_flags(t) & IS_PRIMITIVE == 0 {
+            self.compute_layout(t)?;
+        }
+        Ok(args[0])
+    }
+
+    fn finish_partial(&mut self, t: u64, d: bool) -> R<()> {
+        let r = self.reinstantiate(t, d);
+        if r.is_err() {
+            self.types.partial.remove(&self.type_name(t));
+        }
+        r
+    }
+
+    /// `jl_reinstantiate_inner_types`: the types with `t`'s name that were made before `t` was whole get what they lack.
+    fn reinstantiate(&mut self, t: u64, d: bool) -> R<()> {
+        let name = self.type_name(t);
+        let vars = self.svec_items(self.type_params(t));
+        if vars.len() == 0 || self.types.partial.get(&name).is_none() {
+            return Ok(());
+        }
+        let top = Making { tt: t, prev: None };
+        let sup = self.type_super(t);
+        // the list may grow meanwhile
+        let mut i = 0;
+        while let Some(x) = self.partial_at(name, i) {
+            i += 1;
+            let vals = self.svec_items(self.type_params(x));
+            let s = self.inst_with(&vars, &vals, None, sup, &top, d)?;
+            self.mem.st(x + 8, s);
+        }
+        let types = self.type_fields(t);
+        if types == self.roots.empty_svec {
+            return Ok(());
+        }
+        let mut i = 0;
+        while let Some(x) = self.partial_at(name, i) {
+            i += 1;
+            let vals = self.svec_items(self.type_params(x));
+            let below = Making { tt: x, prev: Some(&top) };
+            let fields = self.with_env(&vars, &vals, None, types, &below, d)?;
+            self.mem.st(x + 24, fields);
+            if self.is_concrete(x) {
+                self.compute_layout(x)?;
+            }
+        }
+        self.types.partial.remove(&name);
+        Ok(())
+    }
+
+    fn partial_at(&self, name: u64, i: usize) -> Option<u64> {
+        match self.types.partial.get(&name) {
+            Some(list) if i < list.len() => Some(list[i]),
+            _ => None,
+        }
+    }
+
+    /// `t` where each variable has its value.
+    fn inst_with(&mut self, vars: &[u64], vals: &[u64], env: super::Binders, t: u64, top: &Making, d: bool) -> R<u64> {
+        if vars.len() == 0 {
+            return self.inst(t, env, Some(top), true, 0, d);
+        }
+        let e = Env { var: vars[0], val: vals[0], prev: env };
+        self.inst_with(&vars[1..], &vals[1..], Some(&e), t, top, d)
+    }
+
+    /// `Core._equiv_typedef(a, b)`
+    pub fn equiv_typedef(&mut self, args: &[Val]) -> R<Val> {
+        self.count_args("_equiv_typedef", args.len(), 2, 2)?;
+        let (a, b) = (self.boxed(args[0]), self.boxed(args[1]));
+        let same = self.equiv_type(a, b)?;
+        Ok(self.bool_(same))
+    }
+
+    fn same_field_bits(&self, a: u64, b: u64, nfields: u64) -> bool {
+        if a == 0 || b == 0 {
+            return a == b;
+        }
+        self.mem.bytes(a, (nfields + 31) / 32 * 4) == self.mem.bytes(b, (nfields + 31) / 32 * 4)
+    }
+
+    /// `equiv_type`: whether defining `b` again as it was gives `a`.
+    fn equiv_type(&mut self, a: u64, b: u64) -> R<bool> {
+        let (ta, tb) = (self.unwrap_unionall(a), self.unwrap_unionall(b));
+        if !self.is_datatype(ta) || !self.is_datatype(tb) {
+            return Ok(false);
+        }
+        let (na, nb) = (self.type_name(ta), self.type_name(tb));
+        let names = self.mem.ld(na + 24);
+        let n = self.svec_len(names);
+        let shape = (ABSTRACT | MUTABLE) as u8;
+        let primitive = self.type_flags(ta) & IS_PRIMITIVE;
+        if self.mem.ld(na) != self.mem.ld(nb)
+            || (self.mem.byte(na + 104) ^ self.mem.byte(nb + 104)) & shape != 0
+            || self.mem.ldn(na + 100, 4) != self.mem.ldn(nb + 100, 4)
+            || primitive != self.type_flags(tb) & IS_PRIMITIVE
+            || !self.egal_objects(names, self.mem.ld(nb + 24))
+            || !self.same_field_bits(self.mem.ld(na + 32), self.mem.ld(nb + 32), n)
+            || !self.same_field_bits(self.mem.ld(na + 40), self.mem.ld(nb + 40), n)
+            || self.nparams(ta) != self.nparams(tb)
+        {
+            return Ok(false);
+        }
+        if primitive != 0 {
+            let bits = |l: Option<crate::kernel::Layout>| match l {
+                Some(l) => 8 * l.size - l.unused_bits(),
+                None => 0,
+            };
+            if bits(self.value_layout(ta)) != bits(self.value_layout(tb)) {
+                return Ok(false);
+            }
+        }
+        let sa = self.rewrap_unionall(self.type_super(ta), self.wrapper(na));
+        let sb = self.rewrap_unionall(self.type_super(tb), self.wrapper(nb));
+        let sb = self.substitute_datatype(sb, tb, ta)?;
+        if !self.types_equal_q(sa, sb)? {
+            return Ok(false);
+        }
+        let params = self.svec_items(self.type_params(ta));
+        match self.apply_type(self.wrapper(nb), &params) {
+            Ok(_) => (),
+            Err(Stop::Throw(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        let (mut a, mut b) = (self.wrapper(na), self.wrapper(nb));
+        while self.is_unionall(a) {
+            let (va, vb) = (self.mem.ld(a), self.mem.ld(b));
+            if !self.struct_equiv(self.mem.ld(va + 8), self.mem.ld(vb + 8))
+                || !self.struct_equiv(self.mem.ld(va + 16), self.mem.ld(vb + 16))
+                || self.mem.ld(va) != self.mem.ld(vb)
+            {
+                return Ok(false);
+            }
+            a = self.instantiate_unionall(a, vb)?;
+            b = self.mem.ld(b + 8);
+        }
+        Ok(true)
+    }
+
+    // ---- A group of types that may refer to each other
+
+    /// `is_typename_reachable`
+    fn name_reachable(&self, t: u64, name: u64, seen: &mut HashSet<u64>) -> bool {
+        if t == 0 || self.is_typevar(t) {
+            return false;
+        }
+        if self.is_union(t) {
+            return self.name_reachable(self.mem.ld(t), name, seen) || self.name_reachable(self.mem.ld(t + 8), name, seen);
+        }
+        if self.is_unionall(t) {
+            return self.name_reachable(self.mem.ld(t + 8), name, seen);
+        }
+        if !self.is_datatype(t) {
+            return false;
+        }
+        if self.type_name(t) == name {
+            return true;
+        }
+        for p in self.svec_items(self.type_params(t)) {
+            if self.name_reachable(p, name, seen) {
+                return true;
+            }
+        }
+        let mut types = self.type_fields(t);
+        if types == 0 && self.wrapper(self.type_name(t)) != 0 {
+            types = self.type_fields(self.primary(self.type_name(t)));
+        }
+        if types == 0 {
+            return true;
+        }
+        if seen.insert(t) {
+            for f in self.svec_items(types) {
+                if self.name_reachable(f, name, seen) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// `find_typegroup_ref`: the first of the group's stand-ins in `t`, or 0.
+    fn find_group_ref(&self, t: u64, subst: &HashMap<u64, u64>) -> u64 {
+        if t == 0 {
+            return 0;
+        }
+        let kind = self.tag(t);
+        let known = &self.known;
+        let (a, b) = if kind == known.typevar {
+            if subst.contains_key(&t) {
+                return t;
+            }
+            (self.mem.ld(t + 8), self.mem.ld(t + 16))
+        } else if kind == self.types.typeapp || kind == known.unionall || kind == known.union_ || kind == known.vararg {
+            (self.mem.ld(t), self.mem.ld(t + 8))
+        } else if kind == known.datatype {
+            for p in self.svec_items(self.type_params(t)) {
+                let found = self.find_group_ref(p, subst);
+                if found != 0 {
+                    return found;
+                }
+            }
+            return 0;
+        } else {
+            return 0;
+        };
+        let found = self.find_group_ref(a, subst);
+        if found != 0 { found } else { self.find_group_ref(b, subst) }
+    }
+
+    /// `resolve_type_refs`: `t` with the stand-ins replaced by the types, and the deferred applications done.
+    fn resolve_refs(&mut self, t: u64, subst: &mut HashMap<u64, u64>) -> R<u64> {
+        let kind = self.tag(t);
+        if kind == self.known.typevar {
+            if let Some(&x) = subst.get(&t) {
+                return Ok(x);
+            }
+            let (lb0, ub0) = (self.mem.ld(t + 8), self.mem.ld(t + 16));
+            let lb = self.resolve_refs(lb0, subst)?;
+            let ub = self.resolve_refs(ub0, subst)?;
+            if lb == lb0 && ub == ub0 {
+                return Ok(t);
+            }
+            let v = self.make_typevar(self.mem.ld(t), lb, ub)?;
+            subst.insert(t, v);
+            return Ok(v);
+        }
+        if kind == self.types.typeapp {
+            if let Some(&x) = subst.get(&t) {
+                return Ok(x);
+            }
+            let mut head = t;
+            let mut params = Vec::new();
+            // the last parameter first, as C resolves them
+            while self.tag(head) == self.types.typeapp {
+                let p = self.resolve_refs(self.mem.ld(head + 8), subst)?;
+                params.push(p);
+                head = self.mem.ld(head);
+            }
+            params.reverse();
+            let r = if head == self.known.union_ {
+                self.union_of(&params)?
+            } else {
+                head = self.resolve_refs(head, subst)?;
+                if self.is_typevar(head) {
+                    return Err(self.type_error_rt("Type{...} expression", "", self.known.unionall, head));
+                }
+                if self.is_datatype(head) && self.wrapper(self.type_name(head)) != 0 {
+                    head = self.wrapper(self.type_name(head));
+                }
+                self.apply_type_in(head, &params, true)?
+            };
+            subst.insert(t, r);
+            return Ok(r);
+        }
+        if kind == self.known.unionall {
+            let (var, body) = (self.mem.ld(t), self.mem.ld(t + 8));
+            let v = self.resolve_refs(var, subst)?;
+            let b = self.resolve_refs(body, subst)?;
+            return if v == var && b == body { Ok(t) } else { self.unionall(v, b) };
+        }
+        if kind == self.known.union_ {
+            let (a, b) = (self.mem.ld(t), self.mem.ld(t + 8));
+            let x = self.resolve_refs(a, subst)?;
+            let y = self.resolve_refs(b, subst)?;
+            return if x == a && y == b { Ok(t) } else { self.union_of(&[x, y]) };
+        }
+        if kind == self.known.vararg {
+            let (e, n) = (self.mem.ld(t), self.mem.ld(t + 8));
+            let x = if e == 0 { 0 } else { self.resolve_refs(e, subst)? };
+            let m = if n == 0 { 0 } else { self.resolve_refs(n, subst)? };
+            return if x == e && m == n { Ok(t) } else { self.wrap_vararg(x, m, true, 0) };
+        }
+        if kind == self.known.datatype {
+            let params = self.svec_items(self.type_params(t));
+            let mut new = Vec::with_capacity(params.len());
+            for &p in &params {
+                new.push(self.resolve_refs(p, subst)?);
+            }
+            if new == params {
+                return Ok(t);
+            }
+            return self.apply_type_in(self.wrapper(self.type_name(t)), &new, true);
+        }
+        Ok(t)
+    }
+
+    /// `type_references_any`
+    fn references_any(&self, t: u64, set: &[u64]) -> bool {
+        if t == 0 {
+            return false;
+        }
+        let kind = self.tag(t);
+        let known = &self.known;
+        if kind == known.datatype {
+            return set.contains(&t) || self.svec_items(self.type_params(t)).iter().any(|&p| self.references_any(p, set));
+        }
+        if kind == known.typevar {
+            return self.references_any(self.mem.ld(t + 8), set) || self.references_any(self.mem.ld(t + 16), set);
+        }
+        (kind == known.union_ || kind == known.unionall || kind == known.vararg)
+            && (self.references_any(self.mem.ld(t), set) || self.references_any(self.mem.ld(t + 8), set))
+    }
+
+    /// `jl_resolve_typegroup(module, typevars, infos, old_types)`: the types of a group of `struct`s, as a tuple. Each info is
+    /// `svec(parameters, fieldnames, fieldattrs, mutable, ninitialized, super, fieldtypes)`.
+    pub fn resolve_typegroup(&mut self, args: &[Val]) -> R<Val> {
+        let (module, vars, infos, old) = (args[0].w, args[1].w, args[2].w, args[3].w);
+        if self.types.deferred.is_some() {
+            not_supported!("a group of types defined while another one is");
+        }
+        self.types.deferred = Some(Deferred { list: Vec::new(), group: Vec::new() });
+        let made = self.make_group(module, vars, infos, old);
+        let deferred = self.types.deferred.take();
+        let (types, found) = made?;
+        if let Some(d) = deferred {
+            // those that refer to a type that the old one stands in for are dropped
+            let mut discarded = Vec::new();
+            for i in 0..types.len() {
+                if self.unwrap_unionall(found[i]) != types[i] {
+                    discarded.push(types[i]);
+                }
+            }
+            for t in d.list {
+                if discarded.len() == 0 || !self.references_any(t, &discarded) {
+                    self.publish(t)?;
+                }
+            }
+        }
+        let vals: Vec<Val> = found.iter().map(|&t| self.obj(t)).collect();
+        self.new_tuple(&vals)
+    }
+
+    /// `jl_cache_type_if_absent`
+    fn publish(&mut self, t: u64) -> R<()> {
+        if self.has_free_typevars(t) {
+            return Ok(());
+        }
+        let params = self.svec_items(self.type_params(t));
+        if self.find_type(self.type_name(t), &params)? != 0 {
+            return Ok(());
+        }
+        if self.mem.ld(t + 40) == 0 && self.type_fields(t) != 0 && self.is_concrete(t) {
+            self.compute_layout(t)?;
+        }
+        self.cache_type(t)
+    }
+
+    /// The new types, and what the definition gives for each: its wrapper, or an equal old type.
+    fn make_group(&mut self, module: u64, vars: u64, infos: u64, old: u64) -> R<(Vec<u64>, Vec<u64>)> {
+        let vars = self.svec_items(vars);
+        let infos: Vec<Vec<u64>> = self.svec_items(infos).iter().map(|&s| self.svec_items(s)).collect();
+        let n = vars.len();
+        let mut types = Vec::with_capacity(n);
+        let mut subst = HashMap::new();
+        for i in 0..n {
+            let info = &infos[i];
+            let mutable = self.mem.byte(info[3]) & 1 == 1;
+            let t = self.new_datatype_object();
+            let tn = self.new_typename(self.mem.ld(vars[i]), module, if mutable { MUTABLE } else { 0 });
+            self.mem.st(t, tn);
+            self.mem.st(tn + 24, info[1]);
+            let uninitialized = self.svec_len(info[1]) as i64 - self.mem.ld(info[4]) as i64;
+            self.mem.stn(tn + 100, 4, uninitialized as u64 & 0xffff_ffff);
+            self.mem.st(t + 8, self.known.any);
+            self.mem.st(t + 16, self.roots.empty_svec);
+            subst.insert(vars[i], t);
+            if let Some(d) = &mut self.types.deferred {
+                d.group.push(t);
+            }
+            types.push(t);
+        }
+        let mut found = Vec::with_capacity(n);
+        for i in 0..n {
+            let name = self.symbol_text(self.mem.ld(vars[i]));
+            let params = infos[i][0];
+            for p in self.svec_items(params) {
+                if !self.is_typevar(p) {
+                    continue;
+                }
+                let var = self.symbol_text(self.mem.ld(p));
+                let r = self.find_group_ref(p, &subst);
+                if r != 0 {
+                    let other = self.symbol_text(self.mem.ld(r));
+                    return Err(self.error_rt(&format!("invalid type parameter bound in definition of {}: bound of {} references {}, whose definition is not yet complete", name, var, other)));
+                }
+                if self.resolve_refs(p, &mut subst)? != p {
+                    return Err(self.error_rt(&format!("invalid type parameter bound in definition of {}: bound of {} is not a type", name, var)));
+                }
+            }
+            self.mem.st(types[i] + 16, params);
+            let w = self.set_wrapper(self.type_name(types[i]), params, types[i]);
+            subst.insert(vars[i], w);
+            found.push(w);
+        }
+        for &t in &types {
+            self.precompute(t, false)?;
+        }
+        for i in 0..n {
+            let sup = infos[i][5];
+            if sup == self.roots.nothing || sup == 0 {
+                continue;
+            }
+            let name = self.symbol_text(self.mem.ld(vars[i]));
+            let s = self.resolve_refs(sup, &mut subst)?;
+            if self.is_datatype(s) && self.type_name(s) == self.type_name(types[i]) {
+                return Err(self.error_rt(&format!("invalid subtyping in definition of {}: a type cannot subtype itself.", name)));
+            }
+            self.check_supertype(s, &name)?;
+            self.mem.st(types[i] + 8, s);
+        }
+        for i in 0..n {
+            let mut fields = Vec::new();
+            for f in self.svec_items(infos[i][6]) {
+                fields.push(self.resolve_refs(f, &mut subst)?);
+            }
+            let fields = self.svec(&fields);
+            self.check_field_types(fields, self.mem.ld(vars[i]))?;
+            self.mem.st(types[i] + 24, fields);
+        }
+        for i in 0..n {
+            let t = types[i];
+            if self.is_mutable_type(t) {
+                continue;
+            }
+            if n == 1 {
+                self.decide_inline(t);
+                continue;
+            }
+            let name = self.type_name(t);
+            let fields = self.svec_items(self.type_fields(t));
+            if fields.len() == 0 || !self.name_reachable(self.type_super(t), name, &mut HashSet::new()) {
+                let mut seen = HashSet::new();
+                let mut itself = false;
+                for f in fields {
+                    itself = itself || self.name_reachable(f, name, &mut seen);
+                }
+                self.set_may_inline(name, !itself);
+            }
+        }
+        for i in 0..n {
+            let t = types[i];
+            let tn = self.type_name(t);
+            let nfields = self.svec_len(infos[i][1]);
+            let (atomic, constant) = self.field_attributes(infos[i][2], nfields, self.is_mutable_type(t))?;
+            self.mem.st(tn + 32, atomic);
+            self.mem.st(tn + 40, constant);
+            self.compute_layout(t)?;
+            self.precompute(t, false)?;
+            self.make_instance(t);
+        }
+        for &t in &types {
+            self.finish_partial(t, true)?;
+        }
+        for i in 0..n {
+            let o = self.svec_ref(old, i as u64);
+            if o != self.roots.nothing && self.is_same_definition(o, found[i])? {
+                found[i] = o;
+            }
+        }
+        Ok((types, found))
+    }
+
+    /// Whether the old type is the same as the new one, its fields too (step 7 of `jl_resolve_typegroup`).
+    fn is_same_definition(&mut self, old: u64, new: u64) -> R<bool> {
+        if !self.equiv_type(old, new)? {
+            return Ok(false);
+        }
+        let (a, b) = (self.unwrap_unionall(old), self.unwrap_unionall(new));
+        let (fa, fb) = (self.type_fields(a), self.type_fields(b));
+        if fa == 0 || fb == 0 {
+            return Ok(true);
+        }
+        let (fa, fb) = (self.svec_items(fa), self.svec_items(fb));
+        if fa.len() != fb.len() {
+            return Ok(false);
+        }
+        let (pa, pb) = (self.svec_items(self.type_params(a)), self.svec_items(self.type_params(b)));
+        for j in 0..fb.len() {
+            let mut f = self.substitute_datatype(fb[j], b, a)?;
+            for k in 0..pb.len() {
+                f = self.substitute_var(f, pb[k], pa[k])?;
+            }
+            let (free_old, free_new) = (self.has_free_typevars(fa[j]), self.has_free_typevars(f));
+            let same = if free_old { free_new && self.struct_equiv(fa[j], f) } else { !free_new && self.types_equal_q(fa[j], f)? };
+            if !same {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl K {
+    /// The type of a new function: `jl_new_datatype(name, module, super, ...)` with no parameters and no fields. Its only value is its instance.
+    pub fn new_function_type(&mut self, name: u64, module: u64, sup: u64) -> R<u64> {
+        let e = self.roots.empty_svec;
+        let t = self.new_datatype(name, module, sup, e, e, e, e, 0, 0)?;
+        if self.type_instance(t) == 0 {
+            let f = self.mem.alloc(t, 0);
+            self.mem.st(t + 32, f);
+        }
+        Ok(t)
+    }
+}

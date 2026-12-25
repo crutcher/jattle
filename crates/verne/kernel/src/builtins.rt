@@ -8,6 +8,8 @@ macro_rules! builtins {
     ($($id:ident $name:literal,)*) => {
         #[derive(Clone, Copy, PartialEq)]
         pub enum Builtin { Unknown, $($id,)* }
+        /// The builtins by number: `ALL[b as usize] == b`.
+        pub const ALL: &[Builtin] = &[Builtin::Unknown, $(Builtin::$id,)*];
         pub fn builtin_of_name(name: &str) -> Builtin {
             match name { $($name => Builtin::$id,)* _ => Builtin::Unknown }
         }
@@ -50,7 +52,7 @@ impl K {
         self.run.regs[sp + 1 + i]
     }
 
-    fn args(&self, sp: usize, from: usize, n: usize) -> Vec<Val> {
+    pub fn args(&self, sp: usize, from: usize, n: usize) -> Vec<Val> {
         let mut out = Vec::with_capacity(n - from);
         let mut i = from;
         while i < n {
@@ -109,16 +111,14 @@ impl K {
                 if n < 1 {
                     return Err(self.argument_error("apply_type: too few arguments (expected 1)"));
                 }
-                let t = self.arg(sp, 0);
-                let mut ps = Vec::with_capacity(n - 1);
-                let mut i = 1;
+                let mut a = Vec::with_capacity(n);
+                let mut i = 0;
                 while i < n {
                     let v = self.arg(sp, i);
-                    ps.push(self.boxed(v));
+                    a.push(self.boxed(v));
                     i += 1;
                 }
-                self.check_apply(t, &ps)?;
-                let r = self.apply_type(t.w, &ps)?;
+                let r = self.apply_type_builtin(&a)?;
                 Ok(self.unbox(r))
             }
             MemoryRefNew => self.f_memoryrefnew(sp, n),
@@ -484,30 +484,6 @@ impl K {
     }
 
     /// The checks of `jl_f_apply_type`, before `jl_apply_type`.
-    fn check_apply(&mut self, t: Val, ps: &[u64]) -> R<()> {
-        if t.t == self.known.typeofbottom {
-            return Err(self.type_error("Type{...} expression", self.known.unionall, t));
-        }
-        if t.w == self.known.vararg {
-            return Ok(());
-        }
-        if t.w == self.known.union_ {
-            for p in ps {
-                if !self.is_type(*p) && !self.is_typevar(*p) {
-                    let v = self.unbox(*p);
-                    return Err(self.type_error("Union", self.known.type_, v));
-                }
-            }
-            return Ok(());
-        }
-        if t.t == self.known.unionall || t.w == self.known.tuple || t.w == self.known.type_ || t.w == self.known.typeeq
-            || t.w == self.known.typeegal || self.is_kind(t.t)
-        {
-            return Ok(());
-        }
-        Err(self.type_error("Type{...} expression", self.known.unionall, t))
-    }
-
     // ---- ===
 
     /// `jl_egal`
@@ -543,7 +519,7 @@ impl K {
             return self.egal_svec(self.type_params(x.w), self.type_params(y.w));
         }
         if t == k.unionall || t == k.typeeq || t == k.typeegal {
-            return self.egal_types(x.w, y.w);
+            return Ok(self.egal_types(x.w, y.w));
         }
         if self.is_mutable_type(t) {
             return Ok(false);
@@ -681,7 +657,7 @@ impl K {
         self.field_bit(t, i, 32)
     }
 
-    fn checked_field(&mut self, what: &str, v: Val, f: Val, writes: bool) -> R<u64> {
+    pub fn checked_field(&mut self, what: &str, v: Val, f: Val, writes: bool) -> R<u64> {
         let t = v.t;
         if writes {
             if t == self.known.module {
@@ -1288,30 +1264,37 @@ impl K {
 
     /// A new `Vector{Any}` of these objects.
     pub fn vector_any(&mut self, items: &[u64]) -> R<u64> {
-        let one = self.known.any;
-        let kind = self.sym("not_atomic");
-        let cpu = self.run.cpu;
-        let (mt, vt) = if self.run.vector_any == (0, 0) {
-            let mt = self.apply_type(self.known.genericmemory, &[kind, one, cpu])?;
-            let dim = self.int(1);
-            let dim = self.boxed(dim);
-            let vt = self.apply_type(self.known.array, &[one, dim])?;
-            self.run.vector_any = (mt, vt);
-            (mt, vt)
-        } else {
-            self.run.vector_any
-        };
-        let m = self.new_memory(mt, items.len() as u64)?.w;
-        let data = self.mem.ld(m + 8);
+        let v = self.new_vector(self.known.any, items.len() as u64)?;
+        let data = self.mem.ld(v);
         let mut i = 0;
         while i < items.len() {
             self.mem.st(data + 8 * i as u64, items[i]);
             i += 1;
         }
+        Ok(v)
+    }
+
+    /// A new `Vector{one}` of `n` elements that aren't set.
+    pub fn new_vector(&mut self, one: u64, n: u64) -> R<u64> {
+        let (mt, vt) = if one == self.known.any && self.run.vector_any != (0, 0) {
+            self.run.vector_any
+        } else {
+            let kind = self.sym("not_atomic");
+            let cpu = self.cpu_space()?;
+            let mt = self.apply_type(self.known.genericmemory, &[kind, one, cpu])?;
+            let dim = self.int(1);
+            let dim = self.boxed(dim);
+            let vt = self.apply_type(self.known.array, &[one, dim])?;
+            if one == self.known.any {
+                self.run.vector_any = (mt, vt);
+            }
+            (mt, vt)
+        };
+        let m = self.new_memory(mt, n)?.w;
         let v = self.mem.alloc(vt, 24);
-        self.mem.st(v, data);
+        self.mem.st(v, self.mem.ld(m + 8));
         self.mem.st(v + 8, m);
-        self.mem.st(v + 16, items.len() as u64);
+        self.mem.st(v + 16, n);
         Ok(v)
     }
 
@@ -1391,5 +1374,54 @@ impl K {
     /// A field's place, for code outside this file.
     pub fn field_of(&self, t: u64, i: u64) -> Option<Field> {
         self.layout(t).map(|l: Layout| self.field(l, i))
+    }
+}
+
+impl K {
+    /// `Expr(:splatnew, T, args)`: `new` with a tuple's fields, all of them (`jl_new_structt`).
+    pub fn construct_all(&mut self, t: Val, fields: &[Val]) -> R<Val> {
+        if t.t == self.known.datatype {
+            if let Some(l) = self.layout(t.w) {
+                if (fields.len() as u64) < l.nfields {
+                    return Err(self.argument_error("new: too few arguments (expected more)"));
+                }
+                if fields.len() as u64 > l.nfields {
+                    return Err(self.argument_error("new: too many arguments (expected fewer)"));
+                }
+            }
+        }
+        self.construct(t, fields)
+    }
+
+    /// The element `i` places after the one that a `MemoryRef` is at.
+    pub fn memoryref_at(&mut self, r: Val, i: u64) -> R<Option<Val>> {
+        let p = self.mem.ld(r.w);
+        let m = self.mem.ld(r.w + 8);
+        let l = self.memory_layout(m);
+        let step = match K::elements(l) {
+            Elements::Union => 1,
+            Elements::Boxed => 8,
+            Elements::Plain => if l.size == 0 { 1 } else { l.size },
+        };
+        let at = self.new_memoryref(r.t, p + i * step, m);
+        self.memoryref_get(at)
+    }
+
+    /// A `MemoryRef` to the first element of a memory.
+    pub fn memory_start(&mut self, m: Val) -> R<Val> {
+        let l = self.memory_layout(m.w);
+        let t = self.memoryref_type(m.t)?;
+        let counts = K::elements(l) == Elements::Union || (l.size == 0 && K::elements(l) != Elements::Boxed);
+        let p = if counts { 0 } else { self.mem.ld(m.w + 8) };
+        Ok(self.new_memoryref(t, p, m.w))
+    }
+
+    /// What `modifyfield!` and the like return: `Pair{T, T}(old, new)`.
+    pub fn modify_result(&mut self, t: u64, old: Val, new: Val) -> R<Val> {
+        let s = self.sym("Pair");
+        let core = self.obj(self.roots.core);
+        let pair = self.get_global(core, s, self.world)?;
+        let pt = self.apply_type(pair.w, &[t, t])?;
+        self.new_struct(pt, &[old, new])
     }
 }

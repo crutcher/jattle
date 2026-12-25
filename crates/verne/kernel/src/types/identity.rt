@@ -1,0 +1,597 @@
+//! `===` and `objectid` of objects (`builtins.c`), and the hash that a type carries (`jltypes.c`).
+
+use base::hashing::memhash;
+use base::objectid::{bits_hash, nonzero};
+use crate::kernel::{Layout, IS_CONCRETE, K, R};
+use crate::not_supported;
+use super::{Binders, Env};
+
+/// The binders above a place in a type, for `type_object_id`.
+#[derive(Clone, Copy)]
+struct Above<'a> {
+    var: u64,
+    prev: Option<&'a Above<'a>>,
+}
+
+/// `int64hash` (hashing.c)
+#[inline(always)]
+pub fn int64hash(key: u64) -> u64 {
+    let mut k = (!key).wrapping_add(key << 21);
+    k ^= k >> 24;
+    k = k.wrapping_add(k << 3).wrapping_add(k << 8);
+    k ^= k >> 14;
+    k = k.wrapping_add(k << 2).wrapping_add(k << 4);
+    k ^= k >> 28;
+    k.wrapping_add(k << 31)
+}
+
+/// `bitmix` (hashing.h)
+#[inline(always)]
+pub fn bitmix(a: u64, b: u64) -> u64 {
+    int64hash(a ^ b.swap_bytes())
+}
+
+/// `bitmix` of two `unsigned`s, kept to an `unsigned`.
+#[inline(always)]
+pub fn bitmix32(a: u32, b: u32) -> u32 {
+    bitmix(a as u64, b as u64) as u32
+}
+
+impl Layout {
+    pub fn has_padding(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    pub fn is_bits_egal(&self) -> bool {
+        self.flags >> 7 & 1 != 0
+    }
+
+    /// The bits of a primitive type's last bytes that aren't part of its value.
+    pub fn unused_bits(&self) -> u64 {
+        self.flags >> 8 & 0x7f
+    }
+
+    /// `jl_is_layout_opaque`
+    pub fn is_opaque(&self) -> bool {
+        self.nfields == 0 && self.npointers > 0
+    }
+}
+
+impl K {
+    /// The index of the first pointer inside, as words, or `None`.
+    pub fn first_ptr(&self, l: Layout) -> Option<u64> {
+        let v = self.mem.ldn(l.at + 12, 4);
+        if v == 0xffff_ffff { None } else { Some(v) }
+    }
+
+    /// `jl_ptr_offset`: where pointer `i` is, in words.
+    pub fn ptr_offset(&self, l: Layout, i: u64) -> u64 {
+        let w = 2u64 << (l.flags >> 1 & 3);
+        let from = l.at + 20 + l.nfields * w;
+        self.mem.ldn(from + i * (w / 2), w / 2)
+    }
+
+    /// The layout of a concrete type's values, or that of its name's wrapper (`jl_datatype_layout`).
+    pub fn value_layout(&self, t: u64) -> Option<Layout> {
+        match self.layout(t) {
+            Some(l) if !l.is_opaque() => Some(l),
+            _ => self.layout(self.unwrap_unionall(self.mem.ld(self.type_name(t) + 48))),
+        }
+    }
+
+    fn bytes_equal(&self, a: u64, b: u64, n: u64) -> bool {
+        let mut i = 0;
+        while i < n {
+            let k = if n - i < 8 { n - i } else { 8 };
+            if self.mem.ldn(a + i, k) != self.mem.ldn(b + i, k) {
+                return false;
+            }
+            i += k;
+        }
+        true
+    }
+
+    /// `primitive_bits_equal`: padding bits don't count.
+    fn primitive_equal(&self, a: u64, b: u64, l: Layout) -> bool {
+        let bits = 8 * l.size - l.unused_bits();
+        let n = (bits + 7) / 8;
+        if n == 0 {
+            return true;
+        }
+        let mask = 0xffu64 >> (8 * n - bits);
+        self.bytes_equal(a, b, n - 1) && (self.mem.byte(a + n - 1) ^ self.mem.byte(b + n - 1)) as u64 & mask == 0
+    }
+
+    /// `jl_egal` of the objects at `a` and `b`.
+    pub fn egal_objects(&self, a: u64, b: u64) -> bool {
+        if a == b {
+            return true;
+        }
+        if a == 0 || b == 0 {
+            return false;
+        }
+        let t = self.tag(a);
+        if t != self.tag(b) {
+            return false;
+        }
+        let k = &self.known;
+        if t == k.symbol || t == k.nothing_t {
+            return false;
+        }
+        if t == k.datatype {
+            if self.type_name(a) != self.type_name(b) {
+                return false;
+            }
+            if self.type_name(a) != self.tuple_name && (self.type_flags(a) | self.type_flags(b)) & IS_CONCRETE != 0 {
+                return false;
+            }
+            return self.egal_svecs(self.type_params(a), self.type_params(b));
+        }
+        if t == k.svec {
+            return self.egal_svecs(a, b);
+        }
+        if t == k.string {
+            let n = self.mem.ld(a);
+            return n == self.mem.ld(b) && self.bytes_equal(a + 8, b + 8, n);
+        }
+        if t == k.unionall || t == k.typeeq || t == k.typeegal {
+            return self.egal_types_in(a, b, None, true);
+        }
+        if self.is_mutable_type(t) {
+            return false;
+        }
+        self.egal_bits(a, b, t)
+    }
+
+    fn egal_svecs(&self, a: u64, b: u64) -> bool {
+        if a == b {
+            return true;
+        }
+        let n = self.svec_len(a);
+        if n != self.svec_len(b) {
+            return false;
+        }
+        let mut i = 0;
+        while i < n {
+            if !self.egal_objects(self.svec_ref(a, i), self.svec_ref(b, i)) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// `jl_egal__bits`: the bytes at `a` and `b` as values of the immutable type `t`.
+    pub fn egal_bits(&self, a: u64, b: u64, t: u64) -> bool {
+        let l = match self.value_layout(t) {
+            Some(l) => l,
+            None => return false,
+        };
+        if l.size == 0 {
+            return true;
+        }
+        if l.nfields == 0 {
+            return if l.has_padding() { self.primitive_equal(a, b, l) } else { self.bytes_equal(a, b, l.size) };
+        }
+        if !l.has_padding() && l.is_bits_egal() {
+            return self.bytes_equal(a, b, l.size);
+        }
+        self.compare_fields(a, b, t, l)
+    }
+
+    fn compare_fields(&self, a: u64, b: u64, t: u64, l: Layout) -> bool {
+        let types = self.type_fields(t);
+        let mut i = 0;
+        while i < l.nfields {
+            let f = self.field(l, i);
+            let mut ft = self.svec_ref(types, i);
+            i += 1;
+            let (x, y) = (a + f.offset, b + f.offset);
+            if f.is_ptr {
+                if !self.egal_objects(self.mem.ld(x), self.mem.ld(y)) {
+                    return false;
+                }
+                continue;
+            }
+            if self.is_union(ft) {
+                let mut n = self.mem.byte(x + f.size - 1) as u64;
+                if n != self.mem.byte(y + f.size - 1) as u64 {
+                    return false;
+                }
+                ft = match self.union_member(ft, &mut n) {
+                    Some(m) => m,
+                    None => return false,
+                };
+            } else if let Some(fl) = self.value_layout(ft) {
+                if let Some(p) = self.first_ptr(fl) {
+                    let (p, q) = (self.mem.ld(x + 8 * p), self.mem.ld(y + 8 * p));
+                    if (p == 0) != (q == 0) {
+                        return false;
+                    }
+                    if p == 0 {
+                        continue;
+                    }
+                }
+            }
+            if !self.egal_bits(x, y, ft) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `jl_types_struct_equiv`: the same type but for the names of variables.
+    pub fn struct_equiv(&self, a: u64, b: u64) -> bool {
+        self.egal_types_in(a, b, None, false)
+    }
+
+    /// `egal_types` (builtins.c)
+    fn egal_types_in(&self, a: u64, b: u64, env: Binders, names: bool) -> bool {
+        if a == b {
+            return true;
+        }
+        if a == 0 || b == 0 {
+            return false;
+        }
+        let t = self.tag(a);
+        if t != self.tag(b) {
+            return false;
+        }
+        let k = &self.known;
+        if t == k.datatype {
+            if self.type_name(a) != self.type_name(b) {
+                return false;
+            }
+            let (p, q) = (self.type_params(a), self.type_params(b));
+            let n = self.svec_len(p);
+            if n != self.svec_len(q) {
+                return false;
+            }
+            let mut i = 0;
+            while i < n {
+                if !self.egal_types_in(self.svec_ref(p, i), self.svec_ref(q, i), env, names) {
+                    return false;
+                }
+                i += 1;
+            }
+            return true;
+        }
+        if t == k.typevar {
+            let mut e = env;
+            while let Some(x) = e {
+                if x.var == a {
+                    return x.val == b;
+                }
+                e = x.prev;
+            }
+            return false;
+        }
+        if t == k.unionall {
+            let (v, w) = (self.mem.ld(a), self.mem.ld(b));
+            if names && self.mem.ld(v) != self.mem.ld(w) {
+                return false;
+            }
+            if !self.egal_types_in(self.mem.ld(v + 8), self.mem.ld(w + 8), env, names)
+                || !self.egal_types_in(self.mem.ld(v + 16), self.mem.ld(w + 16), env, names)
+            {
+                return false;
+            }
+            let inner = Env { var: v, val: w, prev: env };
+            return self.egal_types_in(self.mem.ld(a + 8), self.mem.ld(b + 8), Some(&inner), names);
+        }
+        if t == k.union_ {
+            return self.egal_types_in(self.mem.ld(a), self.mem.ld(b), env, names)
+                && self.egal_types_in(self.mem.ld(a + 8), self.mem.ld(b + 8), env, names);
+        }
+        if t == k.typeegal {
+            return self.egal_types_in(self.mem.ld(a), self.mem.ld(b), env, true);
+        }
+        if t == k.typeeq {
+            return self.egal_types_in(self.mem.ld(a), self.mem.ld(b), env, names);
+        }
+        if t == k.vararg {
+            return self.egal_types_in(self.mem.ld(a), self.mem.ld(b), env, names)
+                && self.egal_types_in(self.mem.ld(a + 8), self.mem.ld(b + 8), env, names);
+        }
+        self.egal_objects(a, b)
+    }
+
+    // ---- `objectid`
+
+    /// `jl_object_id` of the object at `a`.
+    pub fn id_of_object(&self, a: u64) -> R<u64> {
+        let t = self.tag(a);
+        let k = &self.known;
+        if t == k.symbol {
+            return Ok(self.mem.ld(a + 16));
+        }
+        if t == k.datatype {
+            let h = self.mem.ld(a + 48) & 0xffff_ffff;
+            if h != 0 {
+                return Ok(h);
+            }
+            return Ok(bitmix(!self.name_hash(self.type_name(a)), self.hash_svec(self.type_params(a))?));
+        }
+        if t == k.typename {
+            return Ok(self.name_hash(a));
+        }
+        if t == k.svec {
+            return self.hash_svec(a);
+        }
+        if t == k.module {
+            return Ok(self.id_of_module(a));
+        }
+        if t == k.string {
+            not_supported!("objectid of a String (memhash with its own seed)");
+        }
+        if self.is_mutable_type(t) {
+            return Ok(int64hash(a));
+        }
+        self.id_of_immutable(t, a, self.mem.ld(t + 48) & 0xffff_ffff)
+    }
+
+    /// `jl_typename_t`'s `hash`
+    pub fn name_hash(&self, name: u64) -> u64 {
+        self.mem.ld(name + 88)
+    }
+
+    /// A module's `hash` (`jl_new_module__`): its name's, mixed with its parent's.
+    pub fn id_of_module(&self, m: u64) -> u64 {
+        let name = self.mem.ld(self.mem.ld(m) + 16);
+        let parent = self.mem.ld(m + 8);
+        if parent == m || parent == 0 {
+            bitmix(name, self.mem.ld(self.known.module + 48) & 0xffff_ffff)
+        } else {
+            bitmix(name, self.id_of_module(parent))
+        }
+    }
+
+    fn hash_svec(&self, s: u64) -> R<u64> {
+        let mut h = 0;
+        let mut i = 0;
+        while i < self.svec_len(s) {
+            let x = self.svec_ref(s, i);
+            let u = if x == 0 { 0 } else { self.id_of_object(x)? };
+            h = bitmix(h, u);
+            i += 1;
+        }
+        Ok(h)
+    }
+
+    /// `immut_id_`: the bytes at `a` as a value of type `t`, mixed into `h`.
+    pub fn id_of_immutable(&self, t: u64, a: u64, h: u64) -> R<u64> {
+        let l = match self.value_layout(t) {
+            Some(l) => l,
+            None => not_supported!("objectid of a value of a type with no layout, {}", self.show(t)),
+        };
+        if l.size == 0 {
+            return Ok(!h);
+        }
+        if l.nfields == 0 || (!l.has_padding() && l.is_bits_egal() && l.npointers == 0) {
+            if l.nfields == 0 && l.has_padding() {
+                let bits = 8 * l.size - l.unused_bits();
+                let n = (bits + 7) / 8;
+                let mut bytes = self.mem.bytes(a, n);
+                let last = bytes.len() - 1;
+                bytes[last] &= (0xffu64 >> (8 * n - bits)) as u8;
+                return Ok(bits_hash(&bytes) ^ h);
+            }
+            return Ok(bits_hash(&self.mem.bytes(a, l.size)) ^ h);
+        }
+        if t == self.known.unionall {
+            return self.type_object_id(a, None);
+        }
+        let types = self.type_fields(t);
+        let mut h = h;
+        let mut i = 0;
+        while i < l.nfields {
+            let f = self.field(l, i);
+            let at = a + f.offset;
+            let u = if f.is_ptr {
+                let p = self.mem.ld(at);
+                if p == 0 { 0 } else { self.id_of_object(p)? }
+            } else {
+                let mut ft = self.svec_ref(types, i);
+                if self.is_union(ft) {
+                    let mut n = self.mem.byte(at + f.size - 1) as u64;
+                    ft = match self.union_member(ft, &mut n) {
+                        Some(m) => m,
+                        None => not_supported!("a union's byte out of range"),
+                    };
+                }
+                let unset = match self.value_layout(ft) {
+                    Some(fl) => match self.first_ptr(fl) {
+                        Some(p) => self.mem.ld(at + 8 * p) == 0,
+                        None => false,
+                    },
+                    None => false,
+                };
+                if unset { 0 } else { self.id_of_immutable(ft, at, 0)? }
+            };
+            h = bitmix(h, u);
+            i += 1;
+        }
+        Ok(h)
+    }
+
+    /// `type_object_id_`: a variable bound above counts by its place.
+    fn type_object_id(&self, v: u64, env: Option<&Above>) -> R<u64> {
+        if v == 0 {
+            return Ok(0);
+        }
+        let t = self.tag(v);
+        let k = &self.known;
+        if t == k.typevar {
+            let mut e = env;
+            let mut i = 0u64;
+            while let Some(x) = e {
+                if x.var == v {
+                    return Ok((i << 8) + 42);
+                }
+                i += 1;
+                e = x.prev;
+            }
+            return Ok(int64hash(v));
+        }
+        if t == k.union_ {
+            let h = bitmix(self.id_of_object(t)?, self.type_object_id(self.mem.ld(v), env)?);
+            return Ok(bitmix(h, self.type_object_id(self.mem.ld(v + 8), env)?));
+        }
+        if t == k.typeeq || t == k.typeegal {
+            return Ok(bitmix(self.id_of_object(t)?, self.type_object_id(self.mem.ld(v), env)?));
+        }
+        if t == k.unionall {
+            let var = self.mem.ld(v);
+            let mut h = self.mem.ld(self.mem.ld(var) + 16);
+            h = bitmix(h, self.type_object_id(self.mem.ld(var + 8), env)?);
+            h = bitmix(h, self.type_object_id(self.mem.ld(var + 16), env)?);
+            let inner = Above { var, prev: env };
+            return Ok(bitmix(h, self.type_object_id(self.mem.ld(v + 8), Some(&inner))?));
+        }
+        if t == k.datatype {
+            if self.type_flags(v) & IS_CONCRETE != 0 {
+                return Ok(self.mem.ld(v + 48) & 0xffff_ffff);
+            }
+            let mut h = !self.name_hash(self.type_name(v));
+            let ps = self.type_params(v);
+            let mut i = 0;
+            while i < self.svec_len(ps) {
+                h = bitmix(h, self.type_object_id(self.svec_ref(ps, i), env)?);
+                i += 1;
+            }
+            return Ok(h);
+        }
+        if t == k.vararg {
+            let e = self.mem.ld(v);
+            let n = self.mem.ld(v + 8);
+            let e = self.type_object_id(if e == 0 { self.known.any } else { e }, env)?;
+            let n = self.type_object_id(if n == 0 { self.roots.nothing } else { n }, env)?;
+            return Ok(bitmix(e, n));
+        }
+        if t == k.symbol || t == k.module {
+            return self.id_of_object(v);
+        }
+        self.id_of_immutable(t, v, self.mem.ld(t + 48) & 0xffff_ffff)
+    }
+
+    // ---- The hash that a type carries
+
+    /// `type_hash` (jltypes.c): 0 if it has no stable hash, unless `nofail`.
+    pub fn type_hash(&self, t: u64, nofail: bool) -> R<u32> {
+        let u = self.unwrap_unionall(t);
+        let k = self.tag(u);
+        let known = &self.known;
+        if k == known.datatype {
+            let h = self.mem.ld(u + 48) as u32;
+            if h != 0 {
+                return Ok(h);
+            }
+            let name = self.type_name(u);
+            if !nofail && self.mem.ld(name + 48) != t {
+                return Ok(0);
+            }
+            return self.key_hash(name, &self.svec_items(self.type_params(u)), true);
+        }
+        if k == known.typevar {
+            return self.type_hash(self.mem.ld(u + 16), nofail);
+        }
+        if k == known.union_ {
+            if !nofail {
+                return Ok(0);
+            }
+            let a = self.type_hash(self.mem.ld(u), true)?;
+            let b = self.type_hash(self.mem.ld(u + 8), true)?;
+            return Ok(nonzero(a.wrapping_add(b)));
+        }
+        if k == known.typeeq {
+            if self.is_typeofbottom_param(u) {
+                return Ok(self.mem.ld(known.typeofbottom + 48) as u32);
+            }
+            return self.typeeq_hash(self.mem.ld(u), nofail);
+        }
+        if k == known.typeegal {
+            let h = self.type_hash(self.mem.ld(u), true)?;
+            return Ok(nonzero(bitmix(self.name_hash(self.type_name(known.typeegal)), h as u64) as u32));
+        }
+        Ok(nonzero(self.id_of_object(u)? as u32))
+    }
+
+    /// `jl_is_typeofbottom_param` (subtype.c)
+    pub fn is_typeofbottom_param(&self, t: u64) -> bool {
+        if t == 0 {
+            return false;
+        }
+        let t = self.unwrap_unionall(t);
+        if self.is_typevar(t) {
+            return self.is_typeofbottom_param(self.mem.ld(t + 16));
+        }
+        if self.is_union(t) {
+            return self.is_typeofbottom_param(self.mem.ld(t)) && self.is_typeofbottom_param(self.mem.ld(t + 8));
+        }
+        t == self.known.typeofbottom || (self.tag(t) == self.known.typeeq && self.is_bottom_bound(self.mem.ld(t)))
+    }
+
+    /// `is_bottom_bound` (subtype.c)
+    fn is_bottom_bound(&self, t: u64) -> bool {
+        if self.is_typevar(t) {
+            return self.is_bottom_bound(self.mem.ld(t + 16));
+        }
+        if self.is_union(t) {
+            return self.is_bottom_bound(self.mem.ld(t)) && self.is_bottom_bound(self.mem.ld(t + 8));
+        }
+        t == self.bottom
+    }
+
+    /// `typevar_admits_all`
+    fn admits_all(&self, t: u64) -> bool {
+        if !self.is_typevar(t) {
+            return false;
+        }
+        let mut t = t;
+        while self.is_typevar(t) && self.mem.ld(t + 8) == self.bottom {
+            t = self.mem.ld(t + 16);
+        }
+        t == self.known.any
+    }
+
+    fn typeeq_hash(&self, t: u64, nofail: bool) -> R<u32> {
+        if self.admits_all(t) {
+            return self.type_hash(self.types.anytype, nofail);
+        }
+        if self.tag(t) == self.known.typeeq && self.admits_all(self.mem.ld(t)) {
+            return self.type_hash(self.known.typeeq, nofail);
+        }
+        self.key_hash(self.type_name(self.known.typeeq), &[t], nofail)
+    }
+
+    /// `typekey_hash`: a type's hash, from its name and parameters.
+    pub fn key_hash(&self, name: u64, params: &[u64], nofail: bool) -> R<u32> {
+        let mut h = 3u32;
+        for &p in params {
+            let mut p = p;
+            let mut repeats = 1;
+            if self.is_vararg(p) {
+                let n = self.mem.ld(p + 8);
+                if n != 0 && self.tag(n) == self.known.int64 {
+                    repeats = self.mem.ld(n);
+                } else {
+                    h = bitmix32(0x064e_eaab, h);
+                }
+                p = self.mem.ld(p);
+                if p == 0 {
+                    p = self.known.any;
+                }
+            }
+            let hp = self.type_hash(p, nofail)?;
+            if hp == 0 {
+                return Ok(0);
+            }
+            let mut i = 0;
+            while i < repeats {
+                h = bitmix32(hp, h);
+                i += 1;
+            }
+        }
+        Ok(nonzero(bitmix(!self.name_hash(name), h as u64) as u32))
+    }
+}

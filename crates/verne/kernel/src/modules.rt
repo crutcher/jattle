@@ -49,7 +49,7 @@ pub fn is_constant(k: u64) -> bool {
     k == IMPLICIT_CONST || k == CONST || k == CONST_IMPORT || k == UNDEF_CONST || k == BACKDATED_CONST
 }
 
-fn is_defined_constant(k: u64) -> bool {
+pub fn is_defined_constant(k: u64) -> bool {
     is_constant(k) && k != UNDEF_CONST
 }
 
@@ -59,13 +59,13 @@ fn is_import(k: u64) -> bool {
 
 /// `struct implicit_search_gap`: where a new partition would go.
 #[derive(Clone, Copy)]
-struct Gap {
+pub struct Gap {
     insert: u64,
     replace: u64,
     parent: u64,
     min: u64,
     max: u64,
-    flags: u64,
+    pub flags: u64,
 }
 
 /// `struct implicit_search_resolution`.
@@ -150,7 +150,7 @@ impl K {
     }
 
     /// `jl_get_binding_partition__`: the partition for a world, if there is one, and else the gap it would fill.
-    fn present(&self, b: u64, world: u64) -> (u64, Gap) {
+    pub fn present(&self, b: u64, world: u64) -> (u64, Gap) {
         let mut gap = Gap { insert: b + 16, replace: self.mem.ld(b + 16), parent: b, min: 0, max: FOREVER, flags: 0 };
         while self.is_partition(gap.replace) {
             let min = self.mem.ld(gap.replace + 8);
@@ -420,7 +420,7 @@ impl K {
         }
     }
 
-    fn names_of(&self, b: u64) -> (String, String) {
+    fn binding_names(&self, b: u64) -> (String, String) {
         (self.symbol_text(self.mem.ld(self.binding_module(b))), self.symbol_text(self.binding_name(b)))
     }
 
@@ -515,10 +515,10 @@ impl K {
                 }
             }
         } else if is_explicit_import(old_kind) {
-            let (m, n) = self.names_of(b);
+            let (m, n) = self.binding_names(b);
             return Err(self.error(&format!("cannot declare {}.{} constant; it was already declared as an import", m, n)));
         } else if old_kind == GLOBAL {
-            let (m, n) = self.names_of(b);
+            let (m, n) = self.binding_names(b);
             return Err(self.error(&format!("cannot declare {}.{} constant; it was already declared global", m, n)));
         }
         let new = if self.mem.ld(p + 8) == new_world {
@@ -571,7 +571,7 @@ impl K {
         let t = if strong && set_type == 0 { self.known.any } else { set_type };
         let p = self.partition(b, new_world)?;
         let kind = self.partition_kind(p);
-        let (m, n) = self.names_of(b);
+        let (m, n) = self.binding_names(b);
         if kind == GLOBAL {
             if set_type != 0 {
                 let old = self.mem.ld(p);
@@ -612,7 +612,7 @@ impl K {
         if kind == DECLARED {
             return Ok(self.known.any);
         }
-        let (m, n) = self.names_of(b);
+        let (m, n) = self.binding_names(b);
         if is_guard(kind) {
             return Err(self.error(&format!("Global {}.{} does not exist and cannot be assigned.\nNote: Julia 1.9 and 1.10 inadvertently omitted this error check (#56933).\nHint: Declare it using `global {}` inside `{}` before attempting assignment.", m, n, n, m)));
         }
@@ -678,7 +678,7 @@ impl K {
         if is_guard(kind) || kind == DECLARED {
             return Ok(0);
         }
-        let (m, n) = self.names_of(b);
+        let (m, n) = self.binding_names(b);
         if !is_import(kind) {
             return Err(self.error(&format!("cannot define function {}; it already has a value", n)));
         }
@@ -809,7 +809,7 @@ impl K {
         } else if is_explicit_import(old) {
             let same = self.mem.ld(p) == b || self.leaf(self.mem.ld(p), new_world)?.0 == self.leaf(b, new_world)?.0;
             if !same {
-                let (m, n) = self.names_of(to_b);
+                let (m, n) = self.binding_names(to_b);
                 return Err(self.error(&format!("importing {} into {} conflicts with an existing import", n, m)));
             }
             if explicit && old != IMPORTED {
@@ -830,7 +830,7 @@ impl K {
 
     /// `jl_new_module_`, with the names that a module starts with.
     pub fn new_module(&mut self, name: u64, parent: u64, uses_core: bool, uses_base: bool) -> R<u64> {
-        let m = self.mem.alloc(self.known.module, 96);
+        let m = self.mem.alloc(self.known.module, 104);
         self.mem.st(m, name);
         self.mem.st(m + 8, if parent == 0 { m } else { parent });
         self.mem.st(m + 16, self.roots.empty_svec);
@@ -838,6 +838,8 @@ impl K {
         self.mem.st(m + 32, file);
         // no build id: Julia draws one from the clock, which no run can repeat
         self.mem.st(m + 88, self.mem.ld(self.roots.main + 88) & !0xffff_ffff | 1);
+        let over = if parent == 0 { self.mem.ldn(self.known.module + 48, 4) } else { self.mem.ld(parent + 96) };
+        self.mem.st(m + 96, base::objectid::bitmix(self.mem.ld(name + 16), over));
         if uses_core {
             self.append_using(m, self.roots.core, 0, 0);
         }
@@ -850,5 +852,23 @@ impl K {
         self.mem.st(b + 16, p);
         self.mem.st(b + 32, 4);
         Ok(m)
+    }
+}
+
+/// `jl_table_long_probe` and `jl_table_sample_stride` (julia_internal.h), for the tables of `iddict.c`.
+pub fn long_probe(size: u64) -> u64 {
+    let p = 2 * size.trailing_zeros() as u64;
+    if size <= 1024 && p > 8 { 8 } else { p }
+}
+
+pub fn sample_stride(size: u64) -> u64 {
+    if size > 1024 { size / 1024 } else { 1 }
+}
+
+impl K {
+    /// `jl_set_initial_const`: a constant that a new module has in every world.
+    pub fn set_initial_constant(&mut self, b: u64, v: u64) {
+        let p = self.new_partition(b, v, 0, FOREVER, CONST);
+        self.mem.st(b + 16, p);
     }
 }

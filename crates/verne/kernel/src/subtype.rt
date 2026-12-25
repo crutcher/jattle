@@ -1,26 +1,4890 @@
-//! Subtyping. STUB.
-use crate::kernel::{K, R};
-use crate::mem::Val;
-use crate::not_supported;
+//! Subtyping, as `subtype.c` of rc1 does it: a port function by function, with its environment of variables and its backtracking over
+//! unions. The names are C's, so that the two can be read side by side. What isn't ported gives up; nothing is guessed.
 
-pub struct Sub {}
+use std::cell::Cell;
+use std::cmp::Ordering;
+use crate::kernel::{K, R, HAS_CONCRETE_SUBTYPE, HAS_FREE_TYPEVARS, IS_BITS, IS_CONCRETE, IS_DISPATCH_TUPLE, MAYBE_SUBTYPE_OF_CACHE};
+use crate::mem::Val;
+use crate::{gave_up, not_supported};
+
+/// What the kernel keeps for subtyping.
+pub struct Sub {
+    /// Search states that are free for use.
+    pool: Vec<Box<St>>,
+    /// Set by a test that has no way to say so, when it met something it can't compare. Whoever asked then gives up.
+    pub doubt: Cell<bool>,
+    /// `Core.AnyType`, `Core.Intersect`, `Core.TypeApp`: internal types with no field in `Known`.
+    pub anytype: u64,
+    pub intersect: u64,
+    pub typeapp: u64,
+    /// How many questions went to the full search (for the tests).
+    pub searches: u64,
+}
 
 impl Sub {
     pub fn new() -> Sub {
-        Sub {}
+        Sub { pool: Vec::new(), doubt: Cell::new(false), anytype: 0, intersect: 0, typeapp: 0, searches: 0 }
+    }
+}
+
+// ---- Reading types. `k.mem.ld` with a name.
+
+#[inline(always)]
+pub fn var_name(k: &K, v: u64) -> u64 {
+    k.mem.ld(v)
+}
+#[inline(always)]
+pub fn var_lb(k: &K, v: u64) -> u64 {
+    k.mem.ld(v + 8)
+}
+#[inline(always)]
+pub fn var_ub(k: &K, v: u64) -> u64 {
+    k.mem.ld(v + 16)
+}
+#[inline(always)]
+pub fn ua_var(k: &K, u: u64) -> u64 {
+    k.mem.ld(u)
+}
+#[inline(always)]
+pub fn ua_body(k: &K, u: u64) -> u64 {
+    k.mem.ld(u + 8)
+}
+/// Of a `Union` or an `Intersect`.
+#[inline(always)]
+pub fn left(k: &K, u: u64) -> u64 {
+    k.mem.ld(u)
+}
+#[inline(always)]
+pub fn right(k: &K, u: u64) -> u64 {
+    k.mem.ld(u + 8)
+}
+/// The `T` of a `Type{T}` or `TypeEgal{T}`.
+#[inline(always)]
+pub fn type_arg(k: &K, t: u64) -> u64 {
+    k.mem.ld(t)
+}
+#[inline(always)]
+pub fn is_typeeq(k: &K, t: u64) -> bool {
+    k.tag(t) == k.known.typeeq
+}
+#[inline(always)]
+pub fn is_typeegal(k: &K, t: u64) -> bool {
+    k.tag(t) == k.known.typeegal
+}
+#[inline(always)]
+pub fn is_intersect(k: &K, t: u64) -> bool {
+    k.tag(t) == k.sub.intersect
+}
+#[inline(always)]
+pub fn is_typeapp(k: &K, t: u64) -> bool {
+    k.tag(t) == k.sub.typeapp
+}
+#[inline(always)]
+pub fn is_long(k: &K, t: u64) -> bool {
+    k.tag(t) == k.known.int64
+}
+#[inline(always)]
+pub fn long(k: &K, t: u64) -> i64 {
+    k.mem.ld(t) as i64
+}
+pub fn box_long(k: &mut K, n: i64) -> u64 {
+    let a = k.mem.alloc(k.known.int64, 8);
+    k.mem.st(a, n as u64);
+    a
+}
+#[inline(always)]
+pub fn nparams(k: &K, t: u64) -> u64 {
+    k.svec_len(k.type_params(t))
+}
+#[inline(always)]
+pub fn is_concrete(k: &K, t: u64) -> bool {
+    k.is_datatype(t) && k.type_flags(t) & IS_CONCRETE != 0
+}
+#[inline(always)]
+pub fn is_type_or_var(k: &K, t: u64) -> bool {
+    k.is_type(t) || k.is_typevar(t)
+}
+#[inline(always)]
+pub fn is_tuple(k: &K, t: u64) -> bool {
+    k.is_datatype(t) && k.type_name(t) == k.tuple_name
+}
+/// `jl_unwrap_vararg`
+#[inline(always)]
+pub fn va_elem(k: &K, v: u64) -> u64 {
+    let t = k.mem.ld(v);
+    if t == 0 { k.known.any } else { t }
+}
+/// `jl_unwrap_vararg_num`: 0 if there is none.
+#[inline(always)]
+pub fn va_num(k: &K, v: u64) -> u64 {
+    k.mem.ld(v + 8)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Va {
+    None,
+    Int,
+    Bound,
+    Unbound,
+}
+
+pub fn vararg_kind(k: &K, v: u64) -> Va {
+    if !k.is_vararg(v) {
+        return Va::None;
+    }
+    let n = va_num(k, v);
+    if n == 0 {
+        Va::Unbound
+    } else if is_long(k, n) {
+        Va::Int
+    } else {
+        Va::Bound
+    }
+}
+
+pub fn is_va_tuple(k: &K, t: u64) -> bool {
+    let n = nparams(k, t);
+    n > 0 && k.is_vararg(k.param(t, n - 1))
+}
+
+pub fn new_pair(k: &mut K, tag: u64, a: u64, b: u64) -> u64 {
+    let u = k.mem.alloc(tag, 16);
+    k.mem.st(u, a);
+    k.mem.st(u + 8, b);
+    u
+}
+pub fn new_typevar(k: &mut K, name: u64, lb: u64, ub: u64) -> u64 {
+    let v = k.mem.alloc(k.known.typevar, 24);
+    k.mem.st(v, name);
+    k.mem.st(v + 8, lb);
+    k.mem.st(v + 16, ub);
+    v
+}
+pub fn new_union(k: &mut K, a: u64, b: u64) -> u64 {
+    let t = k.known.union_;
+    new_pair(k, t, a, b)
+}
+/// `jl_new_unionall`: one more word than Julia shows, for the facts below.
+pub fn new_unionall(k: &mut K, var: u64, body: u64) -> u64 {
+    let u = k.mem.alloc(k.known.unionall, 24);
+    k.mem.st(u, var);
+    k.mem.st(u + 8, body);
+    u
+}
+
+// Facts about a `UnionAll`, found once. They sit in the word after its two fields, where C has them too: an object of two words is
+// always followed by a spare word, as the next tag has to fall on an odd one.
+const FREEVARS_KNOWN: u64 = 1;
+const FREEVARS: u64 = 2;
+const OCCURSINV_KNOWN: u64 = 4;
+const OCCURSINV: u64 = 8;
+
+#[inline(always)]
+fn fact(k: &K, u: u64, known: u64, bit: u64) -> Option<bool> {
+    if u + 24 > k.mem.end() {
+        return None;
+    }
+    let f = k.mem.ld(u + 16);
+    if f & known != 0 { Some(f & bit != 0) } else { None }
+}
+
+fn set_fact(k: &K, u: u64, known: u64, bit: u64, v: bool) -> bool {
+    if u + 24 <= k.mem.end() {
+        let i = ((u + 16 - crate::mem::BASE) >> 3) as usize;
+        // only a memo: a reader that misses it works it out again
+        unsafe {
+            let p = k.mem.words.as_ptr().add(i) as *mut u64;
+            *p = k.mem.words[i] | known | (if v { bit } else { 0 });
+        }
+    }
+    v
+}
+
+// ---- Free and bound variables
+
+/// `jl_has_free_typevars`
+#[inline]
+pub fn has_free(k: &K, t: u64) -> bool {
+    if k.is_datatype(t) {
+        return k.type_flags(t) & HAS_FREE_TYPEVARS != 0;
+    }
+    let mut b = Vec::new();
+    free_walk(k, t, &mut b)
+}
+
+/// Whether `t` has a variable that is not among the binders `b`.
+fn free_walk(k: &K, t: u64, b: &mut Vec<u64>) -> bool {
+    let mut t = t;
+    loop {
+        let tag = k.tag(t);
+        if tag == k.known.datatype {
+            if k.type_flags(t) & HAS_FREE_TYPEVARS == 0 {
+                return false;
+            }
+            if b.is_empty() {
+                return true;
+            }
+            let n = nparams(k, t);
+            let mut i = 0;
+            while i < n {
+                if free_walk(k, k.param(t, i), b) {
+                    return true;
+                }
+                i += 1;
+            }
+            return false;
+        } else if tag == k.known.typevar {
+            return !b.contains(&t);
+        } else if tag == k.known.unionall {
+            if let Some(f) = fact(k, t, FREEVARS_KNOWN, FREEVARS) {
+                if !f || b.is_empty() {
+                    return f;
+                }
+            } else if b.is_empty() {
+                let v = ua_var(k, t);
+                let mut inner = vec![v];
+                let mut none = Vec::new();
+                let f = free_walk(k, var_lb(k, v), &mut none) || free_walk(k, var_ub(k, v), &mut none) || free_walk(k, ua_body(k, t), &mut inner);
+                return set_fact(k, t, FREEVARS_KNOWN, FREEVARS, f);
+            }
+            let v = ua_var(k, t);
+            if free_walk(k, var_lb(k, v), b) || free_walk(k, var_ub(k, v), b) {
+                return true;
+            }
+            b.push(v);
+            let r = free_walk(k, ua_body(k, t), b);
+            b.pop();
+            return r;
+        } else if tag == k.known.union_ || tag == k.sub.intersect {
+            if free_walk(k, left(k, t), b) {
+                return true;
+            }
+            t = right(k, t);
+        } else if tag == k.known.vararg {
+            let n = va_num(k, t);
+            if n != 0 && free_walk(k, n, b) {
+                return true;
+            }
+            t = k.mem.ld(t);
+            if t == 0 {
+                return false;
+            }
+        } else if tag == k.known.typeeq || tag == k.known.typeegal {
+            t = type_arg(k, t);
+        } else {
+            return tag == k.sub.typeapp;
+        }
+    }
+}
+
+/// `jl_is_known_closed`
+#[inline]
+fn known_closed(k: &K, t: u64) -> bool {
+    let tag = k.tag(t);
+    if tag == k.known.datatype {
+        return k.type_flags(t) & HAS_FREE_TYPEVARS == 0;
+    }
+    tag == k.known.unionall && fact(k, t, FREEVARS_KNOWN, FREEVARS) == Some(false)
+}
+
+/// `jl_has_bound_typevars`: whether one of the variables `vars` is free in `t`.
+pub fn has_any_of(k: &K, t: u64, vars: &[u64]) -> bool {
+    if vars.len() == 0 || known_closed(k, t) {
+        return false;
+    }
+    let mut b = Vec::new();
+    bound_walk(k, t, vars, &mut b)
+}
+
+/// `jl_has_typevar`
+pub fn has_typevar(k: &K, t: u64, v: u64) -> bool {
+    has_any_of(k, t, &[v])
+}
+
+fn bound_walk(k: &K, t: u64, vars: &[u64], b: &mut Vec<u64>) -> bool {
+    let mut t = t;
+    loop {
+        let tag = k.tag(t);
+        if tag == k.known.datatype {
+            if k.type_flags(t) & HAS_FREE_TYPEVARS == 0 {
+                return false;
+            }
+            let n = nparams(k, t);
+            let mut i = 0;
+            while i < n {
+                if bound_walk(k, k.param(t, i), vars, b) {
+                    return true;
+                }
+                i += 1;
+            }
+            return false;
+        } else if tag == k.known.typevar {
+            return vars.contains(&t) && !b.contains(&t);
+        } else if tag == k.known.unionall {
+            if fact(k, t, FREEVARS_KNOWN, FREEVARS) == Some(false) {
+                return false;
+            }
+            let v = ua_var(k, t);
+            if bound_walk(k, var_lb(k, v), vars, b) || bound_walk(k, var_ub(k, v), vars, b) {
+                return true;
+            }
+            b.push(v);
+            let r = bound_walk(k, ua_body(k, t), vars, b);
+            b.pop();
+            return r;
+        } else if tag == k.known.union_ || tag == k.sub.intersect {
+            if bound_walk(k, left(k, t), vars, b) {
+                return true;
+            }
+            t = right(k, t);
+        } else if tag == k.known.vararg {
+            let n = va_num(k, t);
+            if n != 0 && bound_walk(k, n, vars, b) {
+                return true;
+            }
+            t = k.mem.ld(t);
+            if t == 0 {
+                return false;
+            }
+        } else if tag == k.known.typeeq || tag == k.known.typeegal {
+            t = type_arg(k, t);
+        } else if tag == k.sub.typeapp {
+            if bound_walk(k, left(k, t), vars, b) {
+                return true;
+            }
+            t = right(k, t);
+        } else {
+            return false;
+        }
+    }
+}
+
+/// `var_occurs_inside`: whether `var` occurs in `t` under a constructor, or, with `want_inv`, under an invariant one.
+pub fn occurs_inside(k: &K, t: u64, var: u64, want_inv: bool, under: bool) -> bool {
+    let mut t = t;
+    let mut under = under;
+    loop {
+        if t == var {
+            return under;
+        }
+        let tag = k.tag(t);
+        if tag == k.known.datatype {
+            if k.type_flags(t) & HAS_FREE_TYPEVARS == 0 {
+                return false;
+            }
+            under = under || !want_inv || k.type_name(t) != k.tuple_name;
+            let n = nparams(k, t);
+            let mut i = 0;
+            while i < n {
+                if occurs_inside(k, k.param(t, i), var, want_inv, under) {
+                    return true;
+                }
+                i += 1;
+            }
+            return false;
+        } else if tag == k.known.unionall {
+            let v = ua_var(k, t);
+            if v == var || fact(k, t, FREEVARS_KNOWN, FREEVARS) == Some(false) {
+                return false;
+            }
+            if occurs_inside(k, var_lb(k, v), var, want_inv, under) || occurs_inside(k, var_ub(k, v), var, want_inv, under) {
+                return true;
+            }
+            t = ua_body(k, t);
+        } else if tag == k.known.union_ || tag == k.sub.intersect {
+            if occurs_inside(k, left(k, t), var, want_inv, under) {
+                return true;
+            }
+            t = right(k, t);
+        } else if tag == k.known.vararg {
+            let n = va_num(k, t);
+            if n != 0 && occurs_inside(k, n, var, want_inv, true) {
+                return true;
+            }
+            t = k.mem.ld(t);
+            if t == 0 {
+                return false;
+            }
+            under = under || !want_inv;
+        } else if tag == k.known.typeeq || tag == k.known.typeegal {
+            under = true;
+            t = type_arg(k, t);
+        } else if tag == k.sub.typeapp {
+            under = true;
+            if occurs_inside(k, left(k, t), var, want_inv, under) {
+                return true;
+            }
+            t = right(k, t);
+        } else {
+            return false;
+        }
+    }
+}
+
+/// `var_occurs_invariant`
+pub fn occurs_invariant(k: &K, t: u64, var: u64) -> bool {
+    occurs_inside(k, t, var, true, false)
+}
+
+/// `unionall_body_occurs_inv`
+fn body_occurs_inv(k: &K, u: u64) -> bool {
+    match fact(k, u, OCCURSINV_KNOWN, OCCURSINV) {
+        Some(f) => f,
+        None => set_fact(k, u, OCCURSINV_KNOWN, OCCURSINV, occurs_invariant(k, ua_body(k, u), ua_var(k, u))),
+    }
+}
+
+/// `var_occurs_noncovariant`: whether `var` occurs in an invariant position, or under another `where`.
+fn occurs_noncovariant(k: &K, t: u64, var: u64, bad: bool) -> bool {
+    let mut t = t;
+    let mut bad = bad;
+    loop {
+        if t == var {
+            return bad;
+        }
+        let tag = k.tag(t);
+        if tag == k.known.datatype {
+            if k.type_flags(t) & HAS_FREE_TYPEVARS == 0 {
+                return false;
+            }
+            bad = bad || k.type_name(t) != k.tuple_name;
+            let n = nparams(k, t);
+            let mut i = 0;
+            while i < n {
+                if occurs_noncovariant(k, k.param(t, i), var, bad) {
+                    return true;
+                }
+                i += 1;
+            }
+            return false;
+        } else if tag == k.known.unionall {
+            let v = ua_var(k, t);
+            if v == var || fact(k, t, FREEVARS_KNOWN, FREEVARS) == Some(false) {
+                return false;
+            }
+            if occurs_noncovariant(k, var_lb(k, v), var, true) || occurs_noncovariant(k, var_ub(k, v), var, true) {
+                return true;
+            }
+            bad = true;
+            t = ua_body(k, t);
+        } else if tag == k.known.union_ {
+            if occurs_noncovariant(k, left(k, t), var, bad) {
+                return true;
+            }
+            t = right(k, t);
+        } else if tag == k.sub.intersect || tag == k.sub.typeapp {
+            return has_typevar(k, t, var);
+        } else if tag == k.known.vararg {
+            let n = va_num(k, t);
+            if n != 0 && occurs_noncovariant(k, n, var, true) {
+                return true;
+            }
+            t = k.mem.ld(t);
+            if t == 0 {
+                return false;
+            }
+        } else if tag == k.known.typeeq || tag == k.known.typeegal {
+            bad = true;
+            t = type_arg(k, t);
+        } else {
+            return false;
+        }
+    }
+}
+
+/// `count_occurs`
+pub fn count_occurs(k: &K, t: u64, v: u64) -> u64 {
+    if t == v {
+        return 1;
+    }
+    let tag = k.tag(t);
+    if tag == k.known.union_ {
+        let a = count_occurs(k, left(k, t), v);
+        let b = count_occurs(k, right(k, t), v);
+        return if a > b { a } else { b };
+    }
+    if tag == k.known.unionall {
+        return if ua_var(k, t) == v { 0 } else { count_occurs(k, ua_body(k, t), v) };
+    }
+    if tag == k.known.vararg {
+        let e = k.mem.ld(t);
+        let n = va_num(k, t);
+        return if e == 0 { 0 } else { count_occurs(k, e, v) + if n != 0 { count_occurs(k, n, v) } else { 0 } };
+    }
+    if tag == k.known.typeeq || tag == k.known.typeegal {
+        return count_occurs(k, type_arg(k, t), v);
+    }
+    if tag == k.known.datatype {
+        let n = nparams(k, t);
+        let mut c = 0;
+        let mut i = 0;
+        while i < n {
+            c += count_occurs(k, k.param(t, i), v);
+            i += 1;
+        }
+        return c;
+    }
+    0
+}
+
+// ---- Egality
+
+/// `jl_egal` of two objects.
+pub fn egal(k: &K, a: u64, b: u64) -> bool {
+    if a == b {
+        return true;
+    }
+    let t = k.tag(a);
+    if t != k.tag(b) {
+        return false;
+    }
+    if t == k.known.datatype {
+        if k.type_name(a) != k.type_name(b) {
+            return false;
+        }
+        if k.type_name(a) != k.tuple_name && (k.type_flags(a) | k.type_flags(b)) & IS_CONCRETE != 0 {
+            return false;
+        }
+        return egal_svec(k, k.type_params(a), k.type_params(b));
+    }
+    if t == k.known.unionall || t == k.known.typeeq || t == k.known.typeegal {
+        return egal_types(k, a, b, &mut Vec::new(), true);
+    }
+    if t == k.known.union_ || t == k.sub.intersect {
+        return egal(k, left(k, a), left(k, b)) && egal(k, right(k, a), right(k, b));
+    }
+    if t == k.known.vararg {
+        return egal_or_unset(k, k.mem.ld(a), k.mem.ld(b)) && egal_or_unset(k, k.mem.ld(a + 8), k.mem.ld(b + 8));
+    }
+    if t == k.known.typevar || t == k.known.symbol || t == k.known.module || t == k.known.task {
+        return false;
+    }
+    if t == k.known.svec {
+        return egal_svec(k, a, b);
+    }
+    if t == k.known.string {
+        let n = k.mem.ld(a);
+        return n == k.mem.ld(b) && egal_bytes(k, a + 8, b + 8, n);
+    }
+    if k.is_mutable_type(t) {
+        return false;
+    }
+    egal_bits(k, a, b, t)
+}
+
+fn egal_or_unset(k: &K, a: u64, b: u64) -> bool {
+    a == b || a != 0 && b != 0 && egal(k, a, b)
+}
+
+fn egal_svec(k: &K, a: u64, b: u64) -> bool {
+    let n = k.svec_len(a);
+    if n != k.svec_len(b) {
+        return false;
+    }
+    let mut i = 0;
+    while i < n {
+        if !egal(k, k.svec_ref(a, i), k.svec_ref(b, i)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn egal_bytes(k: &K, a: u64, b: u64, n: u64) -> bool {
+    let mut i = 0;
+    while i + 8 <= n {
+        if k.mem.ldn(a + i, 8) != k.mem.ldn(b + i, 8) {
+            return false;
+        }
+        i += 8;
+    }
+    k.mem.ldn(a + i, n - i) == k.mem.ldn(b + i, n - i)
+}
+
+/// `jl_egal__bits`: the values of the immutable type `t` at `a` and at `b`.
+fn egal_bits(k: &K, a: u64, b: u64, t: u64) -> bool {
+    let l = match k.layout(t) {
+        Some(l) => l,
+        None => {
+            k.sub.doubt.set(true);
+            return false;
+        }
+    };
+    if l.size == 0 {
+        return true;
+    }
+    let padded = l.flags & 1 != 0;
+    if !padded && (l.nfields == 0 || l.flags >> 7 & 1 != 0) {
+        return egal_bytes(k, a, b, l.size);
+    }
+    let types = k.type_fields(t);
+    if l.nfields == 0 || types == 0 {
+        k.sub.doubt.set(true);
+        return false;
+    }
+    let mut i = 0;
+    while i < l.nfields {
+        let f = k.field(l, i);
+        let (x, y) = (a + f.offset, b + f.offset);
+        if f.is_ptr {
+            if !egal_or_unset(k, k.mem.ld(x), k.mem.ld(y)) {
+                return false;
+            }
+        } else {
+            let mut ft = k.svec_ref(types, i);
+            if k.is_union(ft) {
+                let mut n = k.mem.byte(x + f.size - 1) as u64;
+                if n != k.mem.byte(y + f.size - 1) as u64 {
+                    return false;
+                }
+                ft = match k.union_member(ft, &mut n) {
+                    Some(m) => m,
+                    None => return false,
+                };
+            }
+            if !k.is_datatype(ft) {
+                k.sub.doubt.set(true);
+                return false;
+            }
+            if !egal_bits(k, x, y, ft) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `egal_types`: the same type up to the identity of its variables, and, without `names`, up to their names too.
+fn egal_types(k: &K, a: u64, b: u64, env: &mut Vec<(u64, u64)>, names: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    let t = k.tag(a);
+    if t != k.tag(b) {
+        return false;
+    }
+    if t == k.known.datatype {
+        if k.type_name(a) != k.type_name(b) {
+            return false;
+        }
+        let n = nparams(k, a);
+        if n != nparams(k, b) {
+            return false;
+        }
+        let mut i = 0;
+        while i < n {
+            if !egal_types(k, k.param(a, i), k.param(b, i), env, names) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    if t == k.known.typevar {
+        let mut i = env.len();
+        while i > 0 {
+            i -= 1;
+            if env[i].0 == a {
+                return env[i].1 == b;
+            }
+        }
+        return false;
+    }
+    if t == k.known.unionall {
+        let (va, vb) = (ua_var(k, a), ua_var(k, b));
+        if names && var_name(k, va) != var_name(k, vb) {
+            return false;
+        }
+        if !(egal_types(k, var_lb(k, va), var_lb(k, vb), env, names) && egal_types(k, var_ub(k, va), var_ub(k, vb), env, names)) {
+            return false;
+        }
+        env.push((va, vb));
+        let r = egal_types(k, ua_body(k, a), ua_body(k, b), env, names);
+        env.pop();
+        return r;
+    }
+    if t == k.known.union_ {
+        return egal_types(k, left(k, a), left(k, b), env, names) && egal_types(k, right(k, a), right(k, b), env, names);
+    }
+    if t == k.known.typeegal {
+        return egal_types(k, type_arg(k, a), type_arg(k, b), env, true);
+    }
+    if t == k.known.typeeq {
+        return egal_types(k, type_arg(k, a), type_arg(k, b), env, names);
+    }
+    if t == k.known.vararg {
+        let (ea, eb) = (k.mem.ld(a), k.mem.ld(b));
+        if (ea == 0) != (eb == 0) || ea != 0 && !egal_types(k, ea, eb, env, names) {
+            return false;
+        }
+        let (na, nb) = (va_num(k, a), va_num(k, b));
+        return if na != 0 && nb != 0 { egal_types(k, na, nb, env, names) } else { na == nb };
+    }
+    egal(k, a, b)
+}
+
+/// `jl_types_struct_equiv`
+pub fn struct_equiv(k: &K, a: u64, b: u64) -> bool {
+    egal_types(k, a, b, &mut Vec::new(), false)
+}
+
+// ---- Quick tests
+
+/// `is_bottom_bound`
+fn is_bottom_bound(k: &K, t: u64) -> bool {
+    let mut t = t;
+    loop {
+        if k.is_typevar(t) {
+            t = var_ub(k, t);
+        } else if k.is_union(t) {
+            if !is_bottom_bound(k, left(k, t)) {
+                return false;
+            }
+            t = right(k, t);
+        } else {
+            return t == k.bottom;
+        }
+    }
+}
+
+/// `is_typeofbottom_typealias`
+pub fn is_typeofbottom_alias(k: &K, t: u64) -> bool {
+    t == k.known.typeofbottom || is_typeeq(k, t) && is_bottom_bound(k, type_arg(k, t))
+}
+
+fn normalize_bottom_alias(k: &K, t: u64) -> u64 {
+    if is_typeofbottom_alias(k, t) { k.known.typeofbottom } else { t }
+}
+
+/// `obviously_egal`
+pub fn obviously_egal(k: &K, a: u64, b: u64) -> bool {
+    if a == b {
+        return true;
+    }
+    let t = k.tag(a);
+    if t != k.tag(b) {
+        return false;
+    }
+    if t == k.known.datatype {
+        if k.type_name(a) != k.type_name(b) || (k.type_flags(a) | k.type_flags(b)) & IS_CONCRETE != 0 {
+            return false;
+        }
+        let n = nparams(k, a);
+        if n != nparams(k, b) {
+            return false;
+        }
+        let mut i = 0;
+        while i < n {
+            if !obviously_egal(k, k.param(a, i), k.param(b, i)) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    if t == k.known.union_ || t == k.sub.intersect {
+        return obviously_egal(k, left(k, a), left(k, b)) && obviously_egal(k, right(k, a), right(k, b));
+    }
+    if t == k.known.unionall {
+        return ua_var(k, a) == ua_var(k, b) && obviously_egal(k, ua_body(k, a), ua_body(k, b));
+    }
+    if t == k.known.vararg {
+        let (na, nb) = (va_num(k, a), va_num(k, b));
+        return obviously_egal(k, va_elem(k, a), va_elem(k, b)) && (na == 0 && nb == 0 || na != 0 && nb != 0 && obviously_egal(k, na, nb));
+    }
+    if t == k.known.typeeq || t == k.known.typeegal {
+        return obviously_egal(k, type_arg(k, a), type_arg(k, b));
+    }
+    if t == k.known.typevar || k.is_kind(t) {
+        return false;
+    }
+    egal(k, a, b)
+}
+
+/// `has_concrete_supertype`
+fn has_concrete_supertype(k: &K, t: u64) -> bool {
+    let u = k.unwrap_unionall(t);
+    if k.is_datatype(u) {
+        if k.is_abstract_type(u) || k.type_flags(u) & MAYBE_SUBTYPE_OF_CACHE == 0 {
+            return false;
+        }
+        if k.type_name(u) == k.tuple_name {
+            let n = nparams(k, u);
+            let mut i = 0;
+            while i < n {
+                let mut p = k.param(u, i);
+                if k.is_vararg(p) {
+                    p = va_elem(k, p);
+                }
+                if !has_concrete_supertype(k, p) {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        return true;
+    }
+    if k.is_union(u) {
+        return has_concrete_supertype(k, left(k, u)) && has_concrete_supertype(k, right(k, u));
+    }
+    if k.is_typevar(u) {
+        return has_concrete_supertype(k, var_ub(k, u));
+    }
+    k.is_type_of(u) || u == k.bottom
+}
+
+/// `jl_type_equality_is_identity`
+pub fn equality_is_identity(k: &K, a: u64, b: u64) -> bool {
+    let ca = is_concrete(k, a);
+    let cb = is_concrete(k, b);
+    if ca && cb {
+        if k.type_name(a) != k.tuple_name || k.type_name(b) != k.tuple_name {
+            return true;
+        }
+        if k.type_flags(a) & k.type_flags(b) & HAS_CONCRETE_SUBTYPE != 0 {
+            return true;
+        }
+    }
+    ca && !has_concrete_supertype(k, b) || cb && !has_concrete_supertype(k, a)
+}
+
+/// `obviously_unequal`
+pub fn obviously_unequal(k: &K, a: u64, b: u64) -> bool {
+    if a == b {
+        return false;
+    }
+    let mut a = normalize_bottom_alias(k, a);
+    let mut b = normalize_bottom_alias(k, b);
+    if a == b {
+        return false;
+    }
+    a = k.unwrap_unionall(a);
+    b = k.unwrap_unionall(b);
+    if k.is_datatype(a) {
+        if b == k.bottom {
+            return true;
+        }
+        if k.is_datatype(b) {
+            if k.type_name(a) != k.type_name(b) || equality_is_identity(k, a, b) && a != b {
+                return true;
+            }
+            let mut na = nparams(k, a);
+            let mut nb = nparams(k, b);
+            if k.type_name(a) == k.tuple_name {
+                let (va, vb) = (is_va_tuple(k, a), is_va_tuple(k, b));
+                if va {
+                    na -= 1;
+                }
+                if vb {
+                    nb -= 1;
+                }
+                if !va && !vb && na != nb {
+                    return true;
+                }
+            } else if na != nb {
+                return true;
+            }
+            let n = if na < nb { na } else { nb };
+            let mut i = 0;
+            while i < n {
+                if obviously_unequal(k, k.param(a, i), k.param(b, i)) {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+    } else if a == k.bottom && k.is_datatype(b) {
+        return true;
+    }
+    if is_typeegal(k, a) && is_typeegal(k, b) {
+        return obviously_unequal(k, type_arg(k, a), type_arg(k, b));
+    }
+    if k.is_typevar(a) && k.is_typevar(b) && obviously_unequal(k, var_ub(k, a), var_ub(k, b)) {
+        return true;
+    }
+    if is_long(k, a) {
+        if is_long(k, b) && long(k, a) != long(k, b) {
+            return true;
+        }
+    } else if is_long(k, b) {
+        return true;
+    }
+    (k.tag(a) == k.known.symbol || k.tag(b) == k.known.symbol) && a != b
+}
+
+/// `in_union`
+pub fn in_union(k: &K, u: u64, x: u64) -> bool {
+    u == x || k.is_union(u) && (in_union(k, left(k, u), x) || in_union(k, right(k, u), x))
+}
+
+/// `obviously_in_union`
+pub fn obviously_in_union(k: &K, u: u64, x: u64) -> bool {
+    if k.is_union(x) {
+        return obviously_in_union(k, u, left(k, x)) && obviously_in_union(k, u, right(k, x));
+    }
+    if k.is_union(u) {
+        return obviously_in_union(k, left(k, u), x) || obviously_in_union(k, right(k, u), x);
+    }
+    obviously_egal(k, u, x)
+}
+
+pub fn is_kind_or_anytype(k: &K, t: u64) -> bool {
+    k.is_kind(t) || t == k.sub.anytype
+}
+
+fn may_contain_types(k: &K, d: u64) -> bool {
+    let mut d = d;
+    loop {
+        if d == k.known.any || d == k.sub.anytype {
+            return true;
+        }
+        let s = k.type_super(d);
+        if s == k.known.any {
+            return false;
+        }
+        if s == 0 {
+            return true;
+        }
+        d = s;
+    }
+}
+
+/// `super_with_name`: `Any` if there is none, 0 if unsure.
+fn super_with_name(k: &K, t: u64, name: u64) -> u64 {
+    let mut t = t;
+    while t != k.known.any && k.type_name(t) != name {
+        t = k.type_super(t);
+        if t == 0 {
+            return 0;
+        }
+    }
+    t
+}
+
+fn params_never_equal(k: &K, x: u64, y: u64) -> bool {
+    let (vx, vy) = (k.is_typevar(x), k.is_typevar(y));
+    let (mut x, mut y) = (x, y);
+    if vx && vy {
+        return false;
+    }
+    if vx || vy {
+        if !k.is_type(if vx { y } else { x }) {
+            return false;
+        }
+        if vx {
+            x = var_ub(k, x);
+        } else {
+            y = var_ub(k, y);
+        }
+    }
+    x = k.unwrap_unionall(x);
+    y = k.unwrap_unionall(y);
+    if !k.is_datatype(x) || !k.is_datatype(y) || x == k.known.any || y == k.known.any {
+        return false;
+    }
+    let any = k.known.any;
+    k.type_name(x) != k.type_name(y) && super_with_name(k, x, k.type_name(y)) == any && super_with_name(k, y, k.type_name(x)) == any
+}
+
+/// `obviously_disjoint`
+pub fn obviously_disjoint(k: &K, a: u64, b: u64, specificity: bool) -> bool {
+    disjoint(k, a, b, specificity, !specificity)
+}
+
+fn disjoint(k: &K, a: u64, b: u64, specificity: bool, covariant: bool) -> bool {
+    let (mut a, mut b) = (a, b);
+    let any = k.known.any;
+    if covariant {
+        while k.is_typevar(a) {
+            a = var_ub(k, a);
+        }
+        while k.is_typevar(b) {
+            b = var_ub(k, b);
+        }
+    }
+    if a == b || a == any || b == any {
+        return false;
+    }
+    if specificity && a == k.known.typeofbottom {
+        return false;
+    }
+    if is_concrete(k, a) && is_concrete(k, b) && equality_is_identity(k, a, b) {
+        return true;
+    }
+    a = k.unwrap_unionall(a);
+    b = k.unwrap_unionall(b);
+    if k.is_union(a) {
+        return disjoint(k, left(k, a), b, specificity, covariant) && disjoint(k, right(k, a), b, specificity, covariant);
+    }
+    if k.is_union(b) {
+        return disjoint(k, a, left(k, b), specificity, covariant) && disjoint(k, a, right(k, b), specificity, covariant);
+    }
+    if !specificity && (k.is_type_of(a) || k.is_type_of(b)) {
+        if k.is_type_of(a) && k.is_type_of(b) {
+            let (ta, tb) = (type_arg(k, a), type_arg(k, b));
+            if has_free(k, ta) || has_free(k, tb) {
+                return params_never_equal(k, ta, tb);
+            }
+            return (is_concrete(k, ta) || is_concrete(k, tb)) && disjoint(k, ta, tb, false, false) || params_never_equal(k, ta, tb);
+        }
+        let d = if k.is_type_of(a) { b } else { a };
+        return k.is_datatype(d) && !may_contain_types(k, d);
+    }
+    if k.is_datatype(a) && k.is_datatype(b) {
+        if k.type_name(a) != k.type_name(b) {
+            let s = super_with_name(k, a, k.type_name(b));
+            if s == 0 {
+                return false;
+            }
+            if s == any {
+                let s = super_with_name(k, b, k.type_name(a));
+                if s == 0 {
+                    return false;
+                }
+                if s == any {
+                    return true;
+                }
+                b = s;
+            } else {
+                a = s;
+            }
+            if specificity {
+                return false;
+            }
+        }
+        let is_tuple = k.type_name(a) == k.tuple_name;
+        let mut n = nparams(k, a);
+        if is_tuple {
+            let mut nb = nparams(k, b);
+            let (va, vb) = (is_va_tuple(k, a), is_va_tuple(k, b));
+            if va {
+                n -= 1;
+            }
+            if vb {
+                nb -= 1;
+            }
+            if !va && !vb && !specificity && n != nb {
+                return true;
+            }
+            if nb < n {
+                n = nb;
+            }
+        }
+        let mut i = 0;
+        while i < n {
+            let mut x = k.param(a, i);
+            let mut y = k.param(b, i);
+            i += 1;
+            if is_tuple && covariant {
+                while k.is_typevar(x) {
+                    x = var_ub(k, x);
+                }
+                while k.is_typevar(y) {
+                    y = var_ub(k, y);
+                }
+            }
+            if k.is_typevar(x) || k.is_typevar(y) {
+                if !specificity && !is_tuple && params_never_equal(k, x, y) {
+                    return true;
+                }
+                continue;
+            }
+            if k.is_type(x) {
+                if k.is_type(y) {
+                    if is_tuple && (x == k.bottom || y == k.bottom) {
+                    } else if disjoint(k, x, y, specificity, is_tuple && covariant) {
+                        return true;
+                    }
+                } else if x != any {
+                    return true;
+                }
+            } else if k.is_type(y) {
+                if y != any {
+                    return true;
+                }
+            } else if !egal(k, x, y) {
+                return true;
+            }
+        }
+    } else if a == k.bottom || b == k.bottom {
+        return true;
+    }
+    false
+}
+
+/// `is_leaf_bound`
+pub fn is_leaf_bound(k: &K, v: u64) -> bool {
+    if v == k.bottom {
+        return true;
+    }
+    if is_intersect(k, v) {
+        return false;
+    }
+    if k.is_type_of(v) {
+        return true;
+    }
+    if k.is_datatype(v) {
+        return !k.is_abstract_type(v) && k.type_flags(v) & IS_CONCRETE != 0;
+    }
+    !k.is_type(v) && !k.is_typevar(v)
+}
+
+fn is_leaf_typevar(k: &K, v: u64) -> bool {
+    is_leaf_bound(k, var_lb(k, v))
+}
+
+/// `singleton_typevar_subtype`
+fn singleton_var_subtype(k: &K, v: u64, a: u64) -> bool {
+    a == v || a == k.known.any || k.is_union(a) && (singleton_var_subtype(k, v, left(k, a)) || singleton_var_subtype(k, v, right(k, a)))
+}
+
+/// `subtype_singleton_typevar`
+fn subtype_singleton_var(k: &K, a: u64, v: u64) -> bool {
+    a == v || a == k.bottom || k.is_union(a) && subtype_singleton_var(k, left(k, a), v) && subtype_singleton_var(k, right(k, a), v)
+}
+
+// ---- Unions, joins and meets (`jltypes.c`)
+
+
+fn module_name(k: &K, t: u64) -> Vec<u8> {
+    let m = k.mem.ld(k.type_name(t) + 8);
+    if m == 0 { Vec::new() } else { k.symbol_bytes(k.mem.ld(m)) }
+}
+
+fn is_singleton(k: &K, t: u64) -> bool {
+    k.type_instance(t) != 0 && match k.layout(t) {
+        Some(l) => l.size == 0 && l.npointers == 0,
+        None => false,
+    }
+}
+
+/// `value_param_cmp`
+fn value_param_cmp(k: &K, a: u64, b: u64) -> Ordering {
+    let t = k.tag(a);
+    if t != k.tag(b) {
+        return name_cmp(k, t, k.tag(b));
+    }
+    if t == k.known.int64 {
+        return long(k, a).cmp(&long(k, b));
+    }
+    if t == k.known.symbol {
+        return k.symbol_bytes(a).cmp(&k.symbol_bytes(b));
+    }
+    if k.type_flags(t) & IS_BITS != 0 {
+        if let Some(l) = k.layout(t) {
+            if l.flags & 1 == 0 {
+                return k.mem.bytes(a, l.size).cmp(&k.mem.bytes(b, l.size));
+            }
+        }
+    }
+    Ordering::Equal
+}
+
+/// `datatype_name_cmp`
+pub fn name_cmp(k: &K, a: u64, b: u64) -> Ordering {
+    if !k.is_datatype(a) {
+        return if k.is_datatype(b) { Ordering::Greater } else { Ordering::Equal };
+    }
+    if !k.is_datatype(b) {
+        return Ordering::Less;
+    }
+    let c = module_name(k, a).cmp(&module_name(k, b));
+    if c != Ordering::Equal {
+        return c;
+    }
+    let c = k.symbol_bytes(k.mem.ld(k.type_name(a))).cmp(&k.symbol_bytes(k.mem.ld(k.type_name(b))));
+    if c != Ordering::Equal {
+        return c;
+    }
+    let n = nparams(k, a);
+    let c = n.cmp(&nparams(k, b));
+    if c != Ordering::Equal {
+        return c;
+    }
+    let mut i = 0;
+    while i < 3 && i < n {
+        let x = k.param(a, i);
+        let y = k.param(b, i);
+        i += 1;
+        if x == y {
+            continue;
+        }
+        let is_value = |p: u64| !k.is_type(p) && !k.is_typevar(p) && !k.is_vararg(p);
+        let c = if k.is_datatype(x) && k.is_datatype(y) {
+            name_cmp(k, x, y)
+        } else if k.is_unionall(x) && k.is_unionall(y) {
+            name_cmp(k, k.unwrap_unionall(x), k.unwrap_unionall(y))
+        } else if is_value(x) && is_value(y) {
+            value_param_cmp(k, x, y)
+        } else {
+            Ordering::Equal
+        };
+        if c != Ordering::Equal {
+            return c;
+        }
+    }
+    Ordering::Equal
+}
+
+/// `union_sort_cmp`; 0 is a place left empty.
+fn union_sort_cmp(k: &K, a: u64, b: u64) -> Ordering {
+    if a == 0 {
+        return if b == 0 { Ordering::Equal } else { Ordering::Greater };
+    }
+    if b == 0 {
+        return Ordering::Less;
+    }
+    if k.is_datatype(a) {
+        if !k.is_datatype(b) {
+            return Ordering::Less;
+        }
+        if is_singleton(k, a) {
+            return if is_singleton(k, b) { name_cmp(k, a, b) } else { Ordering::Less };
+        }
+        if is_singleton(k, b) {
+            return Ordering::Greater;
+        }
+        let bits = |t: u64| k.type_flags(t) & IS_BITS != 0;
+        if bits(a) {
+            return if bits(b) { name_cmp(k, a, b) } else { Ordering::Less };
+        }
+        return if bits(b) { Ordering::Greater } else { name_cmp(k, a, b) };
+    }
+    if k.is_datatype(b) {
+        return Ordering::Greater;
+    }
+    if k.is_type_of(a) {
+        return if k.is_type_of(b) { name_cmp(k, type_arg(k, a), type_arg(k, b)) } else { Ordering::Less };
+    }
+    if k.is_type_of(b) {
+        return Ordering::Greater;
+    }
+    name_cmp(k, k.unwrap_unionall(a), k.unwrap_unionall(b))
+}
+
+/// `jl_rewrap_unionall`
+pub fn rewrap(k: &mut K, t: u64, u: u64) -> u64 {
+    if !k.is_unionall(u) {
+        return t;
+    }
+    let t = rewrap(k, t, ua_body(k, u));
+    let v = ua_var(k, u);
+    if t == v {
+        return var_ub(k, v);
+    }
+    // without the binder where it isn't used: the test that `jl_type_unionall` makes, by which `Union{...} where T` comes apart
+    if has_typevar(k, t, v) { new_unionall(k, v, t) } else { t }
+}
+
+/// `flatten_type_union`
+fn flatten(k: &mut K, e: u64, out: &mut Vec<u64>, widen: bool) {
+    let mut e = e;
+    while k.is_union(e) {
+        flatten(k, left(k, e), out, widen);
+        e = right(k, e);
+    }
+    if widen && k.is_unionall(e) {
+        let u = k.unwrap_unionall(e);
+        if k.is_union(u) {
+            let from = out.len();
+            flatten(k, left(k, u), out, widen);
+            flatten(k, right(k, u), out, widen);
+            let mut i = from;
+            while i < out.len() {
+                out[i] = rewrap(k, out[i], e);
+                i += 1;
+            }
+            return;
+        }
+    }
+    out.push(e);
+}
+
+/// `isort_union`
+fn isort(k: &K, a: &mut [u64]) {
+    let mut i = 1;
+    while i < a.len() {
+        let x = a[i];
+        let mut j = i;
+        while j > 0 && union_sort_cmp(k, x, a[j - 1]) == Ordering::Less {
+            a[j] = a[j - 1];
+            j -= 1;
+        }
+        a[j] = x;
+        i += 1;
+    }
+}
+
+/// `simple_subtype`. `free`: bit 0 if `a` has free variables, bit 1 if `b` has.
+fn simple_subtype(k: &mut K, a: u64, b: u64, free: u32, is_union: bool) -> R<bool> {
+    if a == k.bottom || b == k.known.any || egal(k, a, b) {
+        return Ok(true);
+    }
+    if free == 0 {
+        let mergeable = is_union || !(is_typeeq(k, a) && is_typeeq(k, b) && k.tag(type_arg(k, a)) != k.tag(type_arg(k, b)));
+        return if mergeable { k.subtype(a, b) } else { Ok(false) };
+    }
+    if k.is_typevar(a) {
+        let na = var_ub(k, a);
+        let free = free & (has_free(k, na) as u32 | 2);
+        return simple_subtype(k, na, b, free, is_union);
+    }
+    if k.is_typevar(b) {
+        let nb = var_lb(k, b);
+        if is_leaf_bound(k, nb) {
+            return Ok(false);
+        }
+        let free = free & ((has_free(k, nb) as u32) << 1 | 1);
+        return simple_subtype(k, a, nb, free, is_union);
+    }
+    if b == k.known.typeofbottom {
+        return Ok(is_typeeq(k, a) && type_arg(k, a) == k.bottom);
+    }
+    Ok(false)
+}
+
+/// `simple_subtype2`: whether a <: b, and whether b <: a.
+fn simple_subtype2(k: &mut K, a: u64, b: u64, free: u32, is_union: bool) -> R<(bool, bool)> {
+    if egal(k, a, b) {
+        return Ok((true, true));
+    }
+    if a == k.bottom || b == k.known.any {
+        return Ok((true, false));
+    }
+    if b == k.bottom || a == k.known.any {
+        return Ok((false, true));
+    }
+    if free != 0 {
+        let ab = simple_subtype(k, a, b, free, is_union)?;
+        let ba = simple_subtype(k, b, a, (free & 2) >> 1 | (free & 1) << 1, is_union)?;
+        return Ok((ab, ba));
+    }
+    if is_typeeq(k, a) && is_typeeq(k, b) && k.tag(type_arg(k, a)) != k.tag(type_arg(k, b)) {
+        return Ok((false, false));
+    }
+    if k.tag(a) == k.tag(b) && struct_equiv(k, a, b) {
+        return Ok((true, true));
+    }
+    Ok((k.subtype(a, b)?, k.subtype(b, a)?))
+}
+
+/// `merge_vararg_unions`: `Union{Tuple{}, Tuple{T}, Tuple{T, T, Vararg{T}}}` is `Tuple{Vararg{T}}`.
+fn merge_varargs(k: &mut K, temp: &mut Vec<u64>) -> R<()> {
+    let mut i = temp.len();
+    while i > 1 {
+        i -= 1;
+        let tt = temp[i];
+        if tt == 0 || !is_tuple(k, tt) {
+            continue;
+        }
+        let n = nparams(k, tt);
+        if n <= 1 {
+            continue;
+        }
+        let va = k.param(tt, n - 1);
+        if vararg_kind(k, va) != Va::Unbound {
+            continue;
+        }
+        let t = va_elem(k, va);
+        let all_are = |k: &K, u: u64, n: u64| {
+            let mut j = 0;
+            while j < n && egal(k, k.param(u, j), t) {
+                j += 1;
+            }
+            j == n
+        };
+        let mut least = n - 1;
+        if !all_are(k, tt, n - 1) {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 {
+            j -= 1;
+            let u = temp[j];
+            if u == 0 || !is_tuple(k, u) {
+                break;
+            }
+            let m = nparams(k, u);
+            if m >= least {
+                continue;
+            }
+            if m != least - 1 {
+                break;
+            }
+            if all_are(k, u, m) {
+                temp[j] = 0;
+                least -= 1;
+            }
+        }
+        if least < n - 1 {
+            let mut ps = Vec::new();
+            let mut j = 0;
+            while j < least {
+                ps.push(t);
+                j += 1;
+            }
+            ps.push(va);
+            temp[i] = k.tuple_type(&ps)?;
+        }
+    }
+    Ok(())
+}
+
+fn fold_union(k: &mut K, temp: &[u64]) -> u64 {
+    let mut u = k.bottom;
+    let mut i = temp.len();
+    while i > 0 {
+        i -= 1;
+        if temp[i] != 0 {
+            u = if u == k.bottom { temp[i] } else { new_union(k, temp[i], u) };
+        }
+    }
+    u
+}
+
+/// `simple_union`
+pub fn simple_union(k: &mut K, a: u64, b: u64) -> R<u64> {
+    let mut temp = Vec::new();
+    flatten(k, a, &mut temp, true);
+    let na = temp.len();
+    flatten(k, b, &mut temp, true);
+    let n = temp.len();
+    let mut count = n;
+    let (mut ra, mut rb) = (na, n - na);
+    let mut i = 0;
+    while i < na {
+        let free = has_free(k, temp[i]) as u32;
+        let mut j = na;
+        while j < n {
+            if temp[j] != 0 {
+                let free2 = free | (has_free(k, temp[j]) as u32) << 1;
+                let (ab, ba) = simple_subtype2(k, temp[i], temp[j], free2, false)?;
+                if ab {
+                    temp[i] = 0;
+                    if !ba {
+                        ra = 0;
+                    }
+                    count -= 1;
+                    break;
+                } else if ba {
+                    temp[j] = 0;
+                    rb = 0;
+                    count -= 1;
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    if count == ra {
+        return Ok(a);
+    }
+    if count == rb {
+        return Ok(b);
+    }
+    let mut i = 0;
+    while i < n {
+        let (from, to) = if i < na { (0, na) } else { (na, n) };
+        let mut j = from;
+        while j < to {
+            if j != i && temp[i] != 0 && temp[j] != 0 {
+                let free = has_free(k, temp[i]) as u32 | (has_free(k, temp[j]) as u32) << 1;
+                if simple_subtype(k, temp[i], temp[j], free, false)? {
+                    temp[i] = 0;
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    isort(k, &mut temp);
+    merge_varargs(k, &mut temp)?;
+    Ok(fold_union(k, &temp))
+}
+
+/// How `simple_intersect` answers when neither side holds the other.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Meet {
+    /// `Union{}`: too small.
+    Under,
+    /// An internal `Intersect{a, b}`.
+    Exact,
+    /// Too large.
+    Over,
+}
+
+/// `simple_intersect`
+pub fn simple_intersect(k: &mut K, a: u64, b: u64, how: Meet) -> R<u64> {
+    let mut temp = Vec::new();
+    flatten(k, a, &mut temp, false);
+    let na = temp.len();
+    flatten(k, b, &mut temp, false);
+    let n = temp.len();
+    let mut met = vec![false; n];
+    let mut i = 0;
+    while i < na {
+        let free = has_free(k, temp[i]);
+        let mut j = na;
+        while j < n {
+            if !met[i] || !met[j] {
+                let empty = if !free && !has_free(k, temp[j]) {
+                    k.has_empty_intersection(temp[i], temp[j])?
+                } else {
+                    obviously_disjoint(k, temp[i], temp[j], false)
+                };
+                if !empty {
+                    met[i] = true;
+                    met[j] = true;
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < n {
+        if !met[i] {
+            temp[i] = 0;
+        }
+        i += 1;
+    }
+    // -1: a member is strictly above one of the other side; 1: equal to one; 2: strictly below one
+    let mut state = vec![0i32; n];
+    let mut all_disjoint = true;
+    let mut i = 0;
+    while i < na {
+        if temp[i] != 0 {
+            all_disjoint = false;
+            let free = has_free(k, temp[i]) as u32;
+            let mut j = na;
+            while j < n {
+                if temp[j] != 0 {
+                    let free2 = free | (has_free(k, temp[j]) as u32) << 1;
+                    let (ab, ba) = simple_subtype2(k, temp[i], temp[j], free2, false)?;
+                    if ba && !ab {
+                        state[i] = -1;
+                        if state[j] >= 0 {
+                            state[j] = 2;
+                        }
+                    } else if ab && !ba {
+                        state[j] = -1;
+                        if state[i] >= 0 {
+                            state[i] = 2;
+                        }
+                    } else if ab {
+                        if state[i] == 0 {
+                            state[i] = 1;
+                        }
+                        if state[j] == 0 {
+                            state[j] = 1;
+                        }
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    let mut subs = [true, true];
+    if !all_disjoint {
+        let mut rs = [true, true];
+        let mut i = 0;
+        while i < n {
+            let s = (i >= na) as usize;
+            subs[s] = subs[s] && (temp[i] == 0 || state[i] > 0);
+            rs[s] = rs[s] && temp[i] != 0 && state[i] > 0;
+            i += 1;
+        }
+        if rs[0] {
+            return Ok(a);
+        }
+        if rs[1] {
+            return Ok(b);
+        }
+    }
+    if all_disjoint || how == Meet::Under && !subs[0] && !subs[1] {
+        return Ok(k.bottom);
+    }
+    if !subs[0] && !subs[1] && how == Meet::Exact {
+        let t = k.sub.intersect;
+        if t == 0 {
+            gave_up!("a meet of two types, without Core.Intersect");
+        }
+        return Ok(new_pair(k, t, a, b));
+    }
+    let (from, to) = if subs[0] { (0, na) } else if subs[1] { (na, n) } else { (0, n) };
+    if !subs[0] && !subs[1] {
+        let mut j = 0;
+        while j < n {
+            if state[j] < (if j < na { 2 } else { 0 }) {
+                temp[j] = 0;
+            }
+            j += 1;
+        }
+    }
+    let mut part = temp[from..to].to_vec();
+    isort(k, &mut part);
+    Ok(fold_union(k, &part))
+}
+
+/// `simple_join`: a least upper bound.
+pub fn simple_join(k: &mut K, a: u64, b: u64) -> R<u64> {
+    if a == k.bottom || b == k.known.any || obviously_egal(k, a, b) {
+        return Ok(b);
+    }
+    if b == k.bottom || a == k.known.any {
+        return Ok(a);
+    }
+    if !is_type_or_var(k, a) || !is_type_or_var(k, b) {
+        return Ok(k.known.any);
+    }
+    if k.is_kind(a) && is_typeegal(k, b) && k.tag(type_arg(k, b)) == a {
+        return Ok(a);
+    }
+    if k.is_kind(b) && is_typeegal(k, a) && k.tag(type_arg(k, a)) == b {
+        return Ok(b);
+    }
+    if a == k.known.typeofbottom && is_typeeq(k, b) && type_arg(k, b) == k.bottom {
+        return Ok(a);
+    }
+    if b == k.known.typeofbottom && is_typeeq(k, a) && type_arg(k, a) == k.bottom {
+        return Ok(b);
+    }
+    if k.is_typevar(a) && obviously_egal(k, b, var_lb(k, a)) {
+        return Ok(a);
+    }
+    if k.is_typevar(b) && obviously_egal(k, a, var_lb(k, b)) {
+        return Ok(b);
+    }
+    simple_union(k, a, b)
+}
+
+/// `simple_meet`: a greatest lower bound.
+pub fn simple_meet(k: &mut K, a: u64, b: u64, how: Meet) -> R<u64> {
+    if a == k.known.any || b == k.bottom || obviously_egal(k, a, b) {
+        return Ok(b);
+    }
+    if b == k.known.any || a == k.bottom {
+        return Ok(a);
+    }
+    if how == Meet::Exact && (is_intersect(k, a) || is_intersect(k, b)) {
+        let t = k.sub.intersect;
+        return Ok(new_pair(k, t, a, b));
+    }
+    if !is_type_or_var(k, a) || !is_type_or_var(k, b) {
+        return Ok(k.bottom);
+    }
+    if k.is_kind(a) && is_typeegal(k, b) && k.tag(type_arg(k, b)) == a {
+        return Ok(b);
+    }
+    if k.is_kind(b) && is_typeegal(k, a) && k.tag(type_arg(k, a)) == b {
+        return Ok(a);
+    }
+    if a == k.known.typeofbottom && is_typeeq(k, b) && type_arg(k, b) == k.bottom {
+        return Ok(b);
+    }
+    if b == k.known.typeofbottom && is_typeeq(k, a) && type_arg(k, a) == k.bottom {
+        return Ok(a);
+    }
+    if k.is_typevar(a) && obviously_egal(k, b, var_ub(k, a)) {
+        return Ok(a);
+    }
+    if k.is_typevar(b) && obviously_egal(k, a, var_ub(k, b)) {
+        return Ok(b);
+    }
+    simple_intersect(k, a, b, how)
+}
+
+/// `widen_intersect`: a real type above an internal `Intersect`.
+fn widen_intersect(k: &mut K, t: u64) -> R<u64> {
+    if t == 0 || !is_intersect(k, t) {
+        return Ok(t);
+    }
+    let a = widen_intersect(k, left(k, t))?;
+    let b = widen_intersect(k, right(k, t))?;
+    simple_meet(k, a, b, Meet::Over)
+}
+
+/// `jl_rename_unionall`: the same type with a variable of its own.
+pub fn rename_unionall(k: &mut K, u: u64) -> R<u64> {
+    let v = ua_var(k, u);
+    let (name, lb, ub) = (var_name(k, v), var_lb(k, v), var_ub(k, v));
+    let w = new_typevar(k, name, lb, ub);
+    let body = ua_body(k, u);
+    let body = k.substitute_var(body, v, w)?;
+    Ok(new_unionall(k, w, body))
+}
+
+/// `jl_sparam_defined_value`: what a static parameter's entry is worth, or 0 if it has no definite value.
+pub fn sparam_defined(k: &K, sp: u64) -> u64 {
+    if k.tag(sp) != k.known.svec {
+        return sp;
+    }
+    if k.svec_len(sp) != 2 {
+        return 0;
+    }
+    let v = k.svec_ref(sp, 0);
+    if !k.is_typevar(v) || !is_true(k, k.svec_ref(sp, 1)) || var_lb(k, v) != var_ub(k, v) {
+        return 0;
+    }
+    var_lb(k, v)
+}
+
+fn is_true(k: &K, a: u64) -> bool {
+    k.tag(a) == k.known.bool_ && k.mem.byte(a) != 0
+}
+
+/// `wrap_tvar_env`: a variable in the environment that a match gives, with whether every call pins it.
+fn wrap_var(k: &mut K, v: u64, constrained: bool) -> u64 {
+    let b = k.bool_(constrained);
+    let b = k.boxed(b);
+    k.svec(&[v, b])
+}
+
+// ---- Which kinds the members of a `Type{T}` have
+
+const KIND_BOTTOM: u32 = 1;
+const KIND_DATATYPE: u32 = 2;
+const KIND_UNION: u32 = 4;
+const KIND_UNIONALL: u32 = 8;
+const KIND_TYPEEQ: u32 = 16;
+const KIND_TYPEEGAL: u32 = 32;
+const KIND_ALL: u32 = 63;
+
+/// The variables bound on the way into a type, and whether their bounds pin them (`typeeq_varctx_t`).
+type VarCtx = Vec<(u64, bool)>;
+
+fn ctx_find(w: &VarCtx, v: u64) -> Option<bool> {
+    let mut i = w.len();
+    while i > 0 {
+        i -= 1;
+        if w[i].0 == v {
+            return Some(w[i].1);
+        }
+    }
+    None
+}
+
+fn pins(k: &K, v: u64) -> bool {
+    var_lb(k, v) == var_ub(k, v)
+}
+
+/// `typeeq_splittable`
+fn splittable(k: &K, p: u64, w: &mut VarCtx) -> bool {
+    if k.is_union(p) || k.is_vararg(p) {
+        return true;
+    }
+    if k.is_typevar(p) {
+        if ctx_find(w, p) == Some(true) {
+            return splittable(k, var_lb(k, p), w);
+        }
+        let ub = var_ub(k, p);
+        return has_free(k, ub) || !is_concrete(k, ub) || splittable(k, ub, w);
+    }
+    if k.is_unionall(p) {
+        let v = ua_var(k, p);
+        w.push((v, pins(k, v)));
+        let r = splittable(k, ua_body(k, p), w);
+        w.pop();
+        return r;
+    }
+    if is_tuple(k, p) {
+        let n = nparams(k, p);
+        let mut i = 0;
+        while i < n {
+            if splittable(k, k.param(p, i), w) {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+/// `typeeq_bottomable`
+fn bottomable(k: &K, p: u64, w: &mut VarCtx) -> bool {
+    if p == k.bottom {
+        return true;
+    }
+    if k.is_typevar(p) {
+        let lb = var_lb(k, p);
+        return match ctx_find(w, p) {
+            Some(pinned) => pinned && bottomable(k, lb, w),
+            None => lb == k.bottom || k.is_typevar(lb),
+        };
+    }
+    if k.is_union(p) {
+        return bottomable(k, left(k, p), w) && bottomable(k, right(k, p), w);
+    }
+    if k.is_unionall(p) {
+        let v = ua_var(k, p);
+        w.push((v, pins(k, v)));
+        let r = bottomable(k, ua_body(k, p), w);
+        w.pop();
+        return r;
+    }
+    if is_tuple(k, p) {
+        let n = nparams(k, p);
+        let mut i = 0;
+        while i < n {
+            let q = k.param(p, i);
+            if !k.is_vararg(q) && bottomable(k, q, w) {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+fn arms_stable(k: &K, t: u64) -> bool {
+    if k.is_union(t) { arms_stable(k, left(k, t)) && arms_stable(k, right(k, t)) } else { k.is_datatype(t) || k.is_type_of(t) }
+}
+
+fn all_tuplish(k: &K, t: u64) -> bool {
+    let t = k.unwrap_unionall(t);
+    if k.is_union(t) { all_tuplish(k, left(k, t)) && all_tuplish(k, right(k, t)) } else { is_tuple(k, t) }
+}
+
+/// `typeeq_kind_mask1`
+fn kind_mask1(k: &K, t: u64, w: &mut VarCtx) -> u32 {
+    if t == k.bottom {
+        return KIND_BOTTOM;
+    }
+    if k.is_typevar(t) {
+        return match ctx_find(w, t) {
+            Some(true) => kind_mask1(k, var_lb(k, t), w),
+            Some(false) => kind_mask1(k, var_ub(k, t), w),
+            None => KIND_ALL,
+        };
+    }
+    if is_typeeq(k, t) {
+        let p = type_arg(k, t);
+        return if k.is_typevar(p) || bottomable(k, p, w) { KIND_TYPEEQ | KIND_DATATYPE } else { KIND_TYPEEQ };
+    }
+    if is_typeegal(k, t) {
+        return KIND_TYPEEGAL;
+    }
+    if k.is_datatype(t) {
+        if t == k.known.typeofbottom {
+            return KIND_DATATYPE | KIND_TYPEEQ;
+        }
+        let mut mask = KIND_DATATYPE;
+        if is_tuple(k, t) {
+            let n = nparams(k, t);
+            let mut i = 0;
+            while i < n {
+                let p = k.param(t, i);
+                if splittable(k, p, w) {
+                    mask |= KIND_UNION;
+                }
+                if !k.is_vararg(p) && bottomable(k, p, w) {
+                    mask |= KIND_BOTTOM;
+                }
+                i += 1;
+            }
+        }
+        return mask;
+    }
+    if k.is_union(t) {
+        if !arms_stable(k, t) {
+            return KIND_ALL;
+        }
+        let mut mask = KIND_UNION;
+        if all_tuplish(k, t) {
+            mask |= KIND_DATATYPE;
+        }
+        let collapse = has_free(k, t);
+        let (a, b) = (left(k, t), right(k, t));
+        let la = bottomable(k, a, w);
+        let lb = bottomable(k, b, w);
+        if la || collapse {
+            mask |= kind_mask1(k, b, w);
+        }
+        if lb || collapse {
+            mask |= kind_mask1(k, a, w);
+        }
+        if la && lb {
+            mask |= KIND_BOTTOM;
+        }
+        return mask;
+    }
+    if k.is_unionall(t) {
+        let v = ua_var(k, t);
+        if pins(k, v) {
+            w.push((v, true));
+            let r = kind_mask1(k, ua_body(k, t), w);
+            w.pop();
+            return r;
+        }
+        // like a wrapper: each variable once, directly a parameter of a plain type
+        let mut core = t;
+        let mut wrapperlike = true;
+        while k.is_unionall(core) {
+            let v = ua_var(k, core);
+            let body = ua_body(k, core);
+            if !pins(k, v) && (var_lb(k, v) != k.bottom || has_free(k, var_ub(k, v)) || count_occurs(k, body, v) != 1) {
+                wrapperlike = false;
+                break;
+            }
+            core = body;
+        }
+        if wrapperlike && k.is_datatype(core) && !is_tuple(k, core) && core != k.known.typeofbottom {
+            let n = nparams(k, core);
+            let mut u = t;
+            while k.is_unionall(u) {
+                let v = ua_var(k, u);
+                if !pins(k, v) {
+                    let mut i = 0;
+                    while i < n && k.param(core, i) != v {
+                        i += 1;
+                    }
+                    if i == n {
+                        wrapperlike = false;
+                        break;
+                    }
+                }
+                u = ua_body(k, u);
+            }
+            if wrapperlike {
+                return 0;
+            }
+        }
+        w.push((v, false));
+        let r = kind_mask1(k, ua_body(k, t), w);
+        w.pop();
+        return r;
+    }
+    KIND_ALL
+}
+
+/// `typeeq_kind_mask`
+fn kind_mask(k: &K, t: u64) -> u32 {
+    if t == k.bottom { KIND_BOTTOM } else { KIND_UNIONALL | kind_mask1(k, t, &mut Vec::new()) }
+}
+
+fn kind_of_bit(k: &K, bit: u32) -> u64 {
+    match bit {
+        KIND_BOTTOM => k.known.typeofbottom,
+        KIND_DATATYPE => k.known.datatype,
+        KIND_UNION => k.known.union_,
+        KIND_UNIONALL => k.known.unionall,
+        KIND_TYPEEQ => k.known.typeeq,
+        _ => k.known.typeegal,
+    }
+}
+
+fn kind_le(k: &K, kind: u64, y: u64) -> bool {
+    if !k.is_datatype(y) {
+        return false;
+    }
+    let mut t = kind;
+    while t != k.known.any {
+        if t == y {
+            return true;
+        }
+        t = k.type_super(t);
+    }
+    y == k.known.any
+}
+
+/// `typeeq_mask_le`: whether all these kinds are under the datatype `y`.
+fn mask_le(k: &K, mask: u32, y: u64) -> bool {
+    let mut bit = 1;
+    while bit < 64 {
+        if mask & bit != 0 && !kind_le(k, kind_of_bit(k, bit), y) {
+            return false;
+        }
+        bit *= 2;
+    }
+    true
+}
+
+/// `typeeq_mask_meets`
+fn mask_meets(k: &K, mask: u32, y: u64) -> bool {
+    let mut bit = 1;
+    while bit < 64 {
+        if mask & bit != 0 && kind_le(k, kind_of_bit(k, bit), y) {
+            return true;
+        }
+        bit *= 2;
+    }
+    false
+}
+
+/// `typeeq_unpin_tvar`
+fn unpin(k: &mut K, t: u64) -> R<u64> {
+    let mut t = t;
+    while k.is_typevar(t) {
+        let (lb, ub) = (var_lb(k, t), var_ub(k, t));
+        if lb != ub && (has_free(k, lb) || has_free(k, ub) || !k.types_equal(lb, ub)?) {
+            break;
+        }
+        t = lb;
+    }
+    Ok(t)
+}
+
+fn closed_components(k: &K, y: u64, out: &mut Vec<u64>) {
+    if k.is_union(y) {
+        closed_components(k, left(k, y), out);
+        closed_components(k, right(k, y), out);
+    } else if out.len() < 32 && !has_free(k, y) {
+        out.push(y);
+    }
+}
+
+/// `typeeq_subtype_kind_cover`: whether every kind that a member of `Type{t}` may have is under some closed member of the union `y`.
+/// C builds the two unions and asks once; a kind has no parameters, so it is under a union only if it is under a member.
+fn kind_cover(k: &mut K, t: u64, y: u64) -> R<bool> {
+    let mask = kind_mask(k, t);
+    let mut closed = Vec::new();
+    closed_components(k, y, &mut closed);
+    let mut bit = 1;
+    while bit < 64 {
+        if mask & bit != 0 {
+            let kind = kind_of_bit(k, bit);
+            let mut found = false;
+            for c in &closed {
+                if k.subtype(kind, *c)? {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Ok(false);
+            }
+        }
+        bit *= 2;
+    }
+    Ok(closed.len() > 0)
+}
+
+fn has_kind_component(k: &K, y: u64) -> bool {
+    if k.is_union(y) { has_kind_component(k, left(k, y)) || has_kind_component(k, right(k, y)) } else { is_kind_or_anytype(k, y) }
+}
+
+// ---- Which variables a match pins
+
+/// `pins_typeof_static`
+fn pins_typeof(k: &K, v: u64, t: u64) -> bool {
+    if t == v {
+        return true;
+    }
+    let mut t = t;
+    while k.is_unionall(t) {
+        let w = ua_var(k, t);
+        if var_ub(k, w) == v && var_lb(k, w) == k.bottom && pins_typeof(k, w, ua_body(k, t)) {
+            return true;
+        }
+        if w == v {
+            return false;
+        }
+        t = ua_body(k, t);
+    }
+    if k.is_union(t) {
+        return pins_typeof(k, v, left(k, t)) && pins_typeof(k, v, right(k, t));
+    }
+    if is_tuple(k, t) {
+        let n = nparams(k, t);
+        let mut i = 0;
+        while i < n {
+            let p = k.param(t, i);
+            if !k.is_vararg(p) && pins_typeof(k, v, p) {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+/// `constrains_param_static`
+pub fn constrains(k: &K, var: u64, t: u64, covariant: bool) -> bool {
+    if t == var {
+        return !covariant || var_lb(k, var) == k.bottom;
+    }
+    let mut t = t;
+    while k.is_unionall(t) {
+        let w = ua_var(k, t);
+        if covariant && var_lb(k, w) == k.bottom && has_typevar(k, var_ub(k, w), var) && pins_typeof(k, w, ua_body(k, t))
+            && constrains(k, var, var_ub(k, w), true)
+        {
+            return true;
+        }
+        if w == var {
+            return false;
+        }
+        t = ua_body(k, t);
+    }
+    if k.is_union(t) {
+        return constrains(k, var, left(k, t), covariant) && constrains(k, var, right(k, t), covariant);
+    }
+    if is_typeeq(k, t) {
+        return constrains(k, var, type_arg(k, t), false);
+    }
+    // a variable that isn't free in `t` can't be the one that `t` pins; C walks on, to the same end
+    if !k.is_datatype(t) || k.type_flags(t) & HAS_FREE_TYPEVARS == 0 {
+        return false;
+    }
+    let n = nparams(k, t);
+    let tuple = k.type_name(t) == k.tuple_name;
+    let mut i = 0;
+    while i < n {
+        let p = k.param(t, i);
+        i += 1;
+        if tuple && i == n && k.is_vararg(p) {
+            let num = va_num(k, p);
+            return if num != 0 { constrains(k, var, num, covariant) } else { false };
+        }
+        if constrains(k, var, p, tuple && covariant) {
+            return true;
+        }
+    }
+    false
+}
+
+// ---- The search's state (`jl_stenv_t`)
+
+pub const BOUND_NONE: i8 = 0;
+pub const BOUND_PROXY: i8 = 1;
+pub const BOUND_EQ: i8 = 2;
+pub const BOUND_EGAL: i8 = 3;
+
+/// Where in a type's structure a question stands (`jl_param_pos_t`).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pos {
+    None,
+    Cov,
+    Inv,
+}
+
+/// The counters of a variable that a saved environment keeps, in C's order.
+#[derive(Clone, Copy)]
+pub struct Counts {
+    pub occurs: i8,
+    pub occurs_inv: i8,
+    pub occurs_cov: i8,
+    pub cov_diag: i8,
+    pub max_offset: i8,
+    pub lb_certainty: i8,
+    pub lb_required: bool,
+    pub lb_spell: i8,
+    pub pinned: bool,
+}
+
+/// A variable of a `where` that the search is under (`jl_varbinding_t`).
+#[derive(Clone, Copy)]
+pub struct Vb {
+    pub var: u64,
+    pub lb: u64,
+    pub ub: u64,
+    /// Its list of inner variables in `St::inners`, plus 1; 0 for none.
+    pub inner: usize,
+    pub ua: u64,
+    pub existential: bool,
+    pub c: Counts,
+    pub concrete: bool,
+    pub constraintkind: i8,
+    pub constraint_used: bool,
+    pub intvalued: bool,
+    pub limited: bool,
+    pub intersected: bool,
+    pub widened_to_kind: bool,
+    pub tainted_inner: bool,
+    pub depth0: i32,
+}
+
+/// Which members of unions the search is looking at (`jl_unionstate_t`): one bit for each decision.
+#[derive(Clone)]
+pub struct Us {
+    pub depth: usize,
+    pub more: usize,
+    pub used: usize,
+    pub bits: Vec<u64>,
+}
+
+impl Us {
+    fn new() -> Us {
+        Us { depth: 0, more: 0, used: 0, bits: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        self.depth = 0;
+        self.more = 0;
+        self.used = 0;
+    }
+
+    fn set(&mut self, i: usize, b: bool) {
+        while self.bits.len() <= i >> 6 {
+            self.bits.push(0);
+        }
+        let m = 1u64 << (i & 63);
+        if b {
+            self.bits[i >> 6] |= m;
+        } else {
+            self.bits[i >> 6] &= !m;
+        }
+    }
+
+    fn get(&self, i: usize) -> bool {
+        self.bits[i >> 6] >> (i & 63) & 1 == 1
+    }
+
+    /// `next_union_state`
+    pub fn next(&mut self) -> bool {
+        if self.more == 0 {
+            return false;
+        }
+        self.used = self.more;
+        self.set(self.used - 1, true);
+        true
+    }
+
+    /// `pick_union_decision`
+    pub fn decide(&mut self) -> bool {
+        if self.depth >= self.used {
+            self.set(self.used, false);
+            self.used += 1;
+        }
+        let ui = self.get(self.depth);
+        self.depth += 1;
+        if !ui {
+            self.more = self.depth;
+        }
+        ui
+    }
+
+    /// `push_unionstate`: the bits up to `used` are kept.
+    pub fn save(&self) -> Us {
+        let n = (self.used + 63) >> 6;
+        let mut bits = Vec::new();
+        if n > 0 {
+            bits.extend_from_slice(&self.bits[0..n]);
+        }
+        Us { depth: self.depth, more: self.more, used: self.used, bits }
+    }
+
+    /// `pop_unionstate`
+    pub fn load(&mut self, s: &Us) {
+        self.depth = s.depth;
+        self.more = s.more;
+        self.used = s.used;
+        let mut i = 0;
+        while i < s.bits.len() {
+            if i < self.bits.len() {
+                self.bits[i] = s.bits[i];
+            } else {
+                self.bits.push(s.bits[i]);
+            }
+            i += 1;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SavedVar {
+    lb: u64,
+    ub: u64,
+    inner: usize,
+    c: Counts,
+}
+
+/// A saved environment: a place in `St::saves`. They are freed in the order opposite to their making.
+#[derive(Clone, Copy)]
+pub struct Saved {
+    base: usize,
+    rdepth: usize,
+}
+
+pub struct St {
+    /// Innermost last.
+    pub vars: Vec<Vb>,
+    pub l: Us,
+    pub r: Us,
+    /// The values found for the outer variables of the right side; 0 where there is none.
+    pub envout: Vec<u64>,
+    pub envidx: usize,
+    pub invdepth: i32,
+    pub bound_channel: i8,
+    pub value_descent: bool,
+    pub spell_channel: i8,
+    pub intersection: bool,
+    pub emptiness_only: bool,
+    pub triangular: i32,
+    pub ignore_lb_required: bool,
+    /// Whether neither input has free variables; `None` until asked.
+    pub closed_inputs: Option<bool>,
+    pub inputs: [u64; 2],
+    pub intersecting: Vec<(u64, u64)>,
+    pub loffset: i64,
+    pub vararg_elements: i32,
+    pub inners: Vec<Vec<u64>>,
+    saves: Vec<SavedVar>,
+    covs: Vec<i8>,
+    level: u32,
+    fuel: u32,
+}
+
+/// Beyond these a search gives up: C goes on until its stack or the user's patience ends.
+const DEEPEST: u32 = 700;
+const FUEL: u32 = 20_000_000;
+
+impl St {
+    fn new() -> St {
+        St {
+            vars: Vec::new(),
+            l: Us::new(),
+            r: Us::new(),
+            envout: Vec::new(),
+            envidx: 0,
+            invdepth: 0,
+            bound_channel: BOUND_EGAL,
+            value_descent: false,
+            spell_channel: BOUND_EGAL,
+            intersection: false,
+            emptiness_only: false,
+            triangular: 0,
+            ignore_lb_required: false,
+            closed_inputs: Some(false),
+            inputs: [0, 0],
+            intersecting: Vec::new(),
+            loffset: 0,
+            vararg_elements: 0,
+            inners: Vec::new(),
+            saves: Vec::new(),
+            covs: Vec::new(),
+            level: 0,
+            fuel: FUEL,
+        }
+    }
+
+    /// `init_stenv`
+    fn reset(&mut self, envsz: usize) {
+        self.vars.clear();
+        self.l.clear();
+        self.r.clear();
+        self.envout.clear();
+        self.envout.resize(envsz, 0);
+        self.envidx = 0;
+        self.invdepth = 0;
+        self.bound_channel = BOUND_EGAL;
+        self.value_descent = false;
+        self.spell_channel = BOUND_EGAL;
+        self.intersection = false;
+        self.emptiness_only = false;
+        self.triangular = 0;
+        self.ignore_lb_required = false;
+        self.closed_inputs = Some(false);
+        self.inputs = [0, 0];
+        self.intersecting.clear();
+        self.loffset = 0;
+        self.vararg_elements = 0;
+        self.inners.clear();
+        self.saves.clear();
+        self.covs.clear();
+        self.level = 0;
+        self.fuel = FUEL;
+    }
+
+    /// `lookup`
+    #[inline]
+    pub fn lookup(&self, v: u64) -> Option<usize> {
+        let mut i = self.vars.len();
+        while i > 0 {
+            i -= 1;
+            if self.vars[i].var == v {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn has_inner(&self, vb: usize, v: u64) -> bool {
+        let n = self.vars[vb].inner;
+        n != 0 && self.inners[n - 1].contains(&v)
+    }
+
+    /// `lookup_binding`: the binding, or whether `v` is some binding's inner variable.
+    pub fn find(&self, v: u64) -> (Option<usize>, bool) {
+        if let Some(i) = self.lookup(v) {
+            return (Some(i), false);
+        }
+        let mut i = 0;
+        while i < self.vars.len() {
+            if self.has_inner(i, v) {
+                return (None, true);
+            }
+            i += 1;
+        }
+        (None, false)
+    }
+
+    pub fn push_inner(&mut self, vb: usize, v: u64) {
+        if self.has_inner(vb, v) {
+            return;
+        }
+        if self.vars[vb].inner == 0 {
+            self.inners.push(Vec::new());
+            self.vars[vb].inner = self.inners.len();
+        }
+        let n = self.vars[vb].inner;
+        self.inners[n - 1].push(v);
+    }
+
+    // ---- Saving and restoring
+
+    pub fn save_env(&mut self) -> Saved {
+        let s = Saved { base: self.saves.len(), rdepth: self.r.depth };
+        let mut i = 0;
+        while i < self.vars.len() {
+            let v = &self.vars[i];
+            self.saves.push(SavedVar { lb: v.lb, ub: v.ub, inner: v.inner, c: v.c });
+            i += 1;
+        }
+        s
+    }
+
+    pub fn resave_env(&mut self, s: &mut Saved) {
+        let mut i = 0;
+        while i < self.vars.len() {
+            let v = &self.vars[i];
+            self.saves[s.base + i] = SavedVar { lb: v.lb, ub: v.ub, inner: v.inner, c: v.c };
+            i += 1;
+        }
+        s.rdepth = self.r.depth;
+    }
+
+    /// `restore_env`; `bounds` is C's `root`: without it only the counters go back.
+    pub fn restore_env(&mut self, s: &Saved, bounds: bool) {
+        let mut i = 0;
+        while i < self.vars.len() {
+            let o = self.saves[s.base + i];
+            let v = &mut self.vars[i];
+            if bounds {
+                v.lb = o.lb;
+                v.ub = o.ub;
+                v.inner = o.inner;
+            }
+            v.c = o.c;
+            i += 1;
+        }
+        self.r.depth = s.rdepth;
+        let mut i = self.envidx;
+        while i < self.envout.len() {
+            self.envout[i] = 0;
+            i += 1;
+        }
+    }
+
+    pub fn free_env(&mut self, s: Saved) {
+        self.saves.truncate(s.base);
+    }
+
+    fn cov_count(&self, vb: usize) -> i8 {
+        let c = &self.vars[vb].c;
+        if c.occurs_cov > c.cov_diag { c.occurs_cov } else { c.cov_diag }
+    }
+
+    /// `env_unchanged`
+    fn env_unchanged(&self, k: &K, s: &Saved) -> bool {
+        let mut i = 0;
+        while i < self.vars.len() {
+            let v = &self.vars[i];
+            if v.existential {
+                let o = self.saves[s.base + i];
+                if v.lb != o.lb || v.ub != o.ub {
+                    return false;
+                }
+                let was = if o.c.occurs_cov > o.c.cov_diag { o.c.occurs_cov } else { o.c.cov_diag };
+                if self.cov_count(i) > 1 && was <= 1 && is_leaf_typevar(k, v.var) && !body_occurs_inv(k, v.ua) {
+                    return false;
+                }
+                if v.c.lb_required != o.c.lb_required {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+
+    // The covariant counts of all variables, kept in `covs` from a place on.
+
+    /// `push_consistency_scope`
+    pub fn push_scope(&mut self) -> usize {
+        let at = self.get_cov();
+        let mut i = 0;
+        while i < self.vars.len() {
+            self.vars[i].c.occurs_cov = 0;
+            i += 1;
+        }
+        at
+    }
+
+    /// `pop_consistency_scope`
+    pub fn pop_scope(&mut self, at: usize) {
+        let mut i = 0;
+        while i < self.vars.len() && at + i < self.covs.len() {
+            let was = self.covs[at + i];
+            let c = &mut self.vars[i].c;
+            if c.occurs_cov > c.cov_diag {
+                c.cov_diag = c.occurs_cov;
+            }
+            c.occurs_cov = was;
+            i += 1;
+        }
+        self.covs.truncate(at);
+    }
+
+    /// `push_forall_bound_scope`
+    fn push_forall_scope(&mut self) -> usize {
+        let at = self.get_cov();
+        let mut i = 0;
+        while i < self.vars.len() {
+            if !self.vars[i].existential {
+                self.vars[i].c.occurs_cov = 0;
+            }
+            i += 1;
+        }
+        at
+    }
+
+    fn pop_forall_scope(&mut self, at: usize) {
+        let mut i = 0;
+        while i < self.vars.len() {
+            if !self.vars[i].existential {
+                let was = self.covs[at + i];
+                let c = &mut self.vars[i].c;
+                if c.occurs_cov > c.cov_diag {
+                    c.cov_diag = c.occurs_cov;
+                }
+                c.occurs_cov = was;
+            }
+            i += 1;
+        }
+        self.covs.truncate(at);
+    }
+
+    /// `get_occurs_cov`, into new room.
+    fn get_cov(&mut self) -> usize {
+        let at = self.covs.len();
+        let mut i = 0;
+        while i < self.vars.len() {
+            self.covs.push(self.vars[i].c.occurs_cov);
+            i += 1;
+        }
+        at
+    }
+
+    fn get_cov_at(&mut self, at: usize) {
+        let mut i = 0;
+        while i < self.vars.len() {
+            self.covs[at + i] = self.vars[i].c.occurs_cov;
+            i += 1;
+        }
+    }
+
+    fn set_cov(&mut self, at: usize) {
+        let mut i = 0;
+        while i < self.vars.len() {
+            self.vars[i].c.occurs_cov = self.covs[at + i];
+            i += 1;
+        }
+    }
+
+    fn max_cov(&mut self, at: usize) {
+        let mut i = 0;
+        while i < self.vars.len() {
+            if self.vars[i].c.occurs_cov > self.covs[at + i] {
+                self.covs[at + i] = self.vars[i].c.occurs_cov;
+            }
+            i += 1;
+        }
+    }
+
+    // ---- Tests on variables
+
+    fn has_existential_var(&self, k: &K, t: u64) -> bool {
+        if known_closed(k, t) {
+            return false;
+        }
+        let mut vars = Vec::new();
+        for v in &self.vars {
+            if v.existential {
+                vars.push(v.var);
+            }
+        }
+        has_any_of(k, t, &vars)
+    }
+
+    fn has_universal_var(&self, k: &K, t: u64) -> bool {
+        let mut vars = Vec::new();
+        for v in &self.vars {
+            if !v.existential {
+                vars.push(v.var);
+            }
+            if v.inner != 0 {
+                vars.extend_from_slice(&self.inners[v.inner - 1]);
+            }
+        }
+        has_any_of(k, t, &vars)
+    }
+
+    fn has_env_var(&self, k: &K, t: u64) -> bool {
+        has_free(k, t) && (self.has_universal_var(k, t) || self.has_existential_var(k, t))
+    }
+
+    /// `var_outside`: whether x's binder is outside y's.
+    fn var_outside(&self, x: u64, y: u64) -> bool {
+        let mut i = self.vars.len();
+        while i > 0 {
+            i -= 1;
+            if self.vars[i].var == x {
+                return false;
+            }
+            if self.vars[i].var == y {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `reachable_var`: whether y can be reached from x through bounds.
+    pub fn reachable(&self, k: &K, x: u64, y: u64) -> bool {
+        self.reachable_(k, x, y, &mut Vec::new())
+    }
+
+    fn reachable_(&self, k: &K, x: u64, y: u64, log: &mut Vec<u64>) -> bool {
+        if in_union(k, x, y) {
+            return true;
+        }
+        if k.is_union(x) || is_intersect(k, x) {
+            return self.reachable_(k, left(k, x), y, log) || self.reachable_(k, right(k, x), y, log);
+        }
+        if !k.is_typevar(x) || log.contains(&x) {
+            return false;
+        }
+        let (xv, inner) = self.find(x);
+        let (lb, ub) = match xv {
+            Some(i) => (self.vars[i].lb, self.vars[i].ub),
+            None => {
+                if !inner {
+                    return false;
+                }
+                (var_lb(k, x), var_ub(k, x))
+            }
+        };
+        log.push(x);
+        let r = self.reachable_(k, ub, y, log) || self.reachable_(k, lb, y, log);
+        log.pop();
+        r
+    }
+
+    /// `typeeq_vars_bound_in_env`: whether a variable in `t` is bound in this search, or among `w`.
+    fn vars_bound(&self, k: &K, t: u64, w: &VarCtx) -> bool {
+        let tag = k.tag(t);
+        if tag == k.known.typevar {
+            let (vb, inner) = self.find(t);
+            return vb.is_some() || inner || ctx_find(w, t).is_some();
+        }
+        if tag == k.known.datatype {
+            if k.type_flags(t) & HAS_FREE_TYPEVARS == 0 {
+                return false;
+            }
+            let n = nparams(k, t);
+            let mut i = 0;
+            while i < n {
+                if self.vars_bound(k, k.param(t, i), w) {
+                    return true;
+                }
+                i += 1;
+            }
+            return false;
+        }
+        if tag == k.known.unionall {
+            let v = ua_var(k, t);
+            return self.vars_bound(k, var_lb(k, v), w) || self.vars_bound(k, var_ub(k, v), w) || self.vars_bound(k, ua_body(k, t), w);
+        }
+        if tag == k.known.union_ || tag == k.sub.intersect || tag == k.sub.typeapp {
+            return self.vars_bound(k, left(k, t), w) || self.vars_bound(k, right(k, t), w);
+        }
+        if tag == k.known.vararg {
+            let (e, n) = (k.mem.ld(t), va_num(k, t));
+            return n != 0 && self.vars_bound(k, n, w) || e != 0 && self.vars_bound(k, e, w);
+        }
+        if tag == k.known.typeeq || tag == k.known.typeegal {
+            return self.vars_bound(k, type_arg(k, t), w);
+        }
+        false
+    }
+
+    /// `typeeq_is_dangling_key`
+    fn dangling_key(&self, k: &K, t: u64, w: &VarCtx) -> bool {
+        has_free(k, t) && !self.vars_bound(k, t, w)
+    }
+
+    /// `widen_pinned_Type`: the concrete kind of a `Type{...}` with one member, or 0.
+    fn widen_pinned(&self, k: &K, t: u64, w: &VarCtx) -> u64 {
+        if is_typeegal(k, t) {
+            return k.tag(type_arg(k, t));
+        }
+        if is_typeeq(k, t) {
+            let p = type_arg(k, t);
+            if p == k.bottom {
+                return k.known.typeofbottom;
+            }
+            if !k.is_typevar(p) && self.dangling_key(k, p, w) {
+                return k.tag(p);
+            }
+        }
+        0
+    }
+
+    /// `widen_Type_if_concrete`
+    fn widen_type(&self, k: &K, t: u64, w: &mut VarCtx, existential: bool) -> u64 {
+        let p = self.widen_pinned(k, t, w);
+        if p != 0 {
+            return p;
+        }
+        if is_typeeq(k, t) && !k.is_typevar(type_arg(k, t)) {
+            let tag = k.tag(type_arg(k, t));
+            if existential || mask_le(k, kind_mask(k, type_arg(k, t)), tag) {
+                return tag;
+            }
+        }
+        if k.is_union(t) {
+            let a = self.widen_type(k, left(k, t), w, existential);
+            let b = self.widen_type(k, right(k, t), w, existential);
+            if a == b {
+                return a;
+            }
+        }
+        if k.is_unionall(t) {
+            let v = ua_var(k, t);
+            w.push((v, false));
+            let body = self.widen_type(k, ua_body(k, t), w, existential);
+            w.pop();
+            if body != ua_body(k, t) && !has_typevar(k, body, v) {
+                return body;
+            }
+        }
+        t
+    }
+
+    /// `record_var_pin`
+    fn record_pin(&mut self, k: &K, vb: usize, a: u64, pos: Pos) {
+        if self.envout.len() > 0 && pos == Pos::Inv && self.invdepth > self.vars[vb].depth0 && !self.vars[vb].c.pinned
+            && !self.has_existential_var(k, a)
+        {
+            self.vars[vb].c.pinned = true;
+        }
+    }
+
+    /// `record_var_occurrence`
+    pub fn record(&mut self, vb: Option<usize>, pos: Pos) {
+        if let Some(i) = vb {
+            let deep = self.invdepth > self.vars[i].depth0;
+            let intersected = self.vars[i].intersected;
+            let c = &mut self.vars[i].c;
+            if c.occurs < 2 {
+                c.occurs += 1;
+            }
+            if pos == Pos::Inv && deep {
+                if c.occurs_inv < 2 {
+                    c.occurs_inv += 1;
+                }
+            } else if pos != Pos::None {
+                if c.occurs_cov < 2 {
+                    c.occurs_cov += 1;
+                }
+            }
+            if !intersected {
+                c.max_offset = -1;
+            }
+        }
+    }
+
+    /// `mark_required_tuple_element`
+    fn mark_required(&mut self, k: &K, rhs: u64) {
+        if self.ignore_lb_required {
+            return;
+        }
+        let mut i = 0;
+        while i < self.vars.len() {
+            let v = &self.vars[i];
+            if v.existential && v.lb != k.bottom && !v.c.lb_required && constrains(k, v.var, rhs, true) {
+                self.vars[i].c.lb_required = true;
+            }
+            i += 1;
+        }
+    }
+
+    /// `pick_union_element`
+    pub fn pick(&mut self, k: &K, u: u64, on_right: bool) -> u64 {
+        let mut u = u;
+        while k.is_union(u) {
+            let ui = if on_right { self.r.decide() } else { self.l.decide() };
+            u = if ui { right(k, u) } else { left(k, u) };
+        }
+        u
+    }
+
+    // ---- The search
+
+    /// `subtype_ccheck`: whether a variable's bounds stay consistent; a question of its own, with its own unions on the left.
+    pub fn ccheck(&mut self, k: &mut K, x: u64, y: u64) -> R<bool> {
+        if is_long(k, x) && is_long(k, y) {
+            return Ok(long(k, x) == long(k, y) + self.loffset);
+        }
+        if x == y || x == k.bottom && k.is_type(y) || y == k.known.any && k.is_type(x) || k.is_union(x) && egal(k, x, y) {
+            return Ok(true);
+        }
+        if x == k.known.any && k.is_datatype(y) {
+            return Ok(false);
+        }
+        if obviously_in_union(k, y, x) {
+            return Ok(true);
+        }
+        let old = self.l.save();
+        let scope = self.push_scope();
+        let (channel, spell, descent) = (self.bound_channel, self.spell_channel, self.value_descent);
+        if has_free(k, x) {
+            if self.bound_channel > BOUND_PROXY {
+                self.bound_channel = BOUND_PROXY;
+            }
+            if self.spell_channel > BOUND_PROXY {
+                self.spell_channel = BOUND_PROXY;
+            }
+        } else {
+            self.value_descent = true;
+        }
+        let sub = self.local_forall_exists(k, x, y, Pos::Cov, 1)?;
+        self.bound_channel = channel;
+        self.spell_channel = spell;
+        self.value_descent = descent;
+        self.pop_scope(scope);
+        self.l.load(&old);
+        Ok(sub)
+    }
+
+    /// `subtype_left_var`
+    fn left_var(&mut self, k: &mut K, x: u64, y: u64, pos: Pos) -> R<bool> {
+        if is_long(k, x) && is_long(k, y) {
+            return Ok(long(k, x) == long(k, y) + self.loffset);
+        }
+        if x == y && !k.is_unionall(y) || x == k.bottom && k.is_type(y) || y == k.known.any && k.is_type(x) || k.is_union(x) && egal(k, x, y) {
+            return Ok(true);
+        }
+        if x == k.known.any && k.is_datatype(y) {
+            return Ok(false);
+        }
+        self.subtype(k, x, y, pos)
+    }
+
+    /// `var_lt`: whether the variable b is under a; then a bounds it from above.
+    fn var_lt(&mut self, k: &mut K, b: u64, a: u64, pos: Pos, bb: Option<usize>, inner: bool) -> R<bool> {
+        let i = match bb {
+            Some(i) => i,
+            None => {
+                if inner {
+                    return if self.intersection { Ok(true) } else { self.left_var(k, var_ub(k, b), a, pos) };
+                }
+                return Ok(singleton_var_subtype(k, b, a));
+            }
+        };
+        self.record(bb, pos);
+        if self.loffset != 0 && !k.is_typevar(a) && a != k.bottom && a != k.known.any {
+            return Ok(false);
+        }
+        if !self.vars[i].existential {
+            let scope = self.push_forall_scope();
+            let ub = self.vars[i].ub;
+            let sub = self.left_var(k, ub, a, pos)?;
+            self.pop_forall_scope(scope);
+            return Ok(sub);
+        }
+        self.record_pin(k, i, a, pos);
+        if self.vars[i].ub == a {
+            return Ok(true);
+        }
+        let lb = self.vars[i].lb;
+        if !(lb == k.bottom && !is_type_or_var(k, a) || self.ccheck(k, lb, a)?) {
+            return Ok(false);
+        }
+        let old = self.vars[i].ub;
+        if self.intersection {
+            let depth0 = self.vars[i].depth0;
+            let ub = self.intersect_aside(k, a, old, depth0)?;
+            if ub != b && !self.reachable(k, ub, b) {
+                self.vars[i].ub = ub;
+            }
+        } else {
+            self.vars[i].ub = simple_meet(k, old, a, Meet::Exact)?;
+        }
+        Ok(true)
+    }
+
+    /// `var_gt`: whether the variable b is above a; then a bounds it from below.
+    fn var_gt(&mut self, k: &mut K, b: u64, a: u64, pos: Pos, bb: Option<usize>, inner: bool) -> R<bool> {
+        let i = match bb {
+            Some(i) => i,
+            None => {
+                if inner {
+                    return if self.intersection { Ok(true) } else { self.left_var(k, a, var_lb(k, b), pos) };
+                }
+                return Ok(subtype_singleton_var(k, a, b));
+            }
+        };
+        self.record(bb, pos);
+        if self.loffset != 0 && !k.is_typevar(a) && a != k.bottom && a != k.known.any {
+            return Ok(false);
+        }
+        if !self.vars[i].existential {
+            let scope = self.push_forall_scope();
+            let lb = self.vars[i].lb;
+            let sub = self.left_var(k, a, lb, pos)?;
+            self.pop_forall_scope(scope);
+            return Ok(sub);
+        }
+        self.record_pin(k, i, a, pos);
+        if a != k.bottom && self.vars[i].c.lb_certainty < self.bound_channel {
+            self.vars[i].c.lb_certainty = self.bound_channel;
+        }
+        if self.vars[i].lb == a {
+            if self.vars[i].c.lb_spell < self.spell_channel {
+                self.vars[i].c.lb_spell = self.spell_channel;
+            }
+            return Ok(true);
+        }
+        let ub = self.vars[i].ub;
+        if !(ub == k.known.any && !is_type_or_var(k, a)) {
+            let saved = self.ignore_lb_required;
+            self.ignore_lb_required = true;
+            let ok = self.ccheck(k, a, ub)?;
+            self.ignore_lb_required = saved;
+            if !ok {
+                return Ok(false);
+            }
+        }
+        let v = self.vars[i];
+        let pinned = v.lb == v.ub && v.lb != k.bottom;
+        let lb = simple_join(k, v.lb, a)?;
+        if pinned && lb == a && self.spell_channel <= v.c.lb_spell {
+        } else if !self.intersection || !k.is_typevar(lb) || !self.reachable(k, lb, b) {
+            if v.lb != lb {
+                self.vars[i].lb = lb;
+                self.vars[i].c.lb_spell = self.spell_channel;
+            }
+        }
+        Ok(true)
+    }
+
+    /// `subtype_var`; `gt` is C's `R`: the variable is on the right.
+    fn subtype_var(&mut self, k: &mut K, b: u64, a: u64, gt: bool, pos: Pos, bb: Option<usize>, inner: bool) -> R<bool> {
+        if self.intersection {
+            let (blb, bub) = match bb {
+                Some(i) => (self.vars[i].lb, self.vars[i].ub),
+                None => if inner { (var_lb(k, b), var_ub(k, b)) } else { (b, b) },
+            };
+            if bub == blb && k.is_typevar(bub) && bub != b {
+                let (bubb, bubinner) = self.find(bub);
+                return self.subtype_var(k, bub, a, gt, pos, bubb, bubinner);
+            }
+        }
+        if self.loffset != 0 && is_long(k, a) {
+            let old = if gt { -self.loffset } else { self.loffset };
+            let na = long(k, a) + old;
+            let na = box_long(k, na);
+            self.loffset = 0;
+            let sub = if gt { self.var_gt(k, b, na, pos, bb, inner)? } else { self.var_lt(k, b, na, pos, bb, inner)? };
+            self.loffset = if gt { -old } else { old };
+            return Ok(sub);
+        }
+        if gt { self.var_gt(k, b, a, pos, bb, inner) } else { self.var_lt(k, b, a, pos, bb, inner) }
+    }
+
+    /// `unalias_unionall`: a fresh variable if this one is already in the environment.
+    pub fn unalias(&self, k: &mut K, u: u64) -> R<u64> {
+        let var = ua_var(k, u);
+        let mut i = self.vars.len();
+        while i > 0 {
+            i -= 1;
+            let v = &self.vars[i];
+            if v.var == var || v.lb != var_lb(k, v.var) && has_typevar(k, v.lb, var) || v.ub != var_ub(k, v.var) && has_typevar(k, v.ub, var)
+                || self.has_inner(i, var)
+            {
+                return rename_unionall(k, u);
+            }
+        }
+        Ok(u)
+    }
+
+    /// `may_capture_free_var`
+    pub fn may_capture(&mut self, k: &K, t: u64, v: u64) -> bool {
+        if k.is_datatype(t) && k.type_flags(t) & HAS_FREE_TYPEVARS == 0 {
+            return false;
+        }
+        let closed = match self.closed_inputs {
+            Some(c) => c,
+            None => {
+                let c = !has_free(k, self.inputs[0]) && !has_free(k, self.inputs[1]);
+                self.closed_inputs = Some(c);
+                c
+            }
+        };
+        !closed && has_typevar(k, t, v)
+    }
+
+    /// `eq_pinned_envout_marker`: the entry for a value known only up to `==`, or 0.
+    fn eq_marker(&self, k: &mut K, u: u64, vb: &Vb, lb: u64, constrained: bool) -> u64 {
+        if k.is_type(lb) && lb != k.bottom && vb.c.lb_certainty < BOUND_EGAL && !has_free(k, lb) {
+            let name = var_name(k, ua_var(k, u));
+            let v = new_typevar(k, name, lb, lb);
+            return wrap_var(k, v, constrained || vb.c.lb_certainty == BOUND_EQ);
+        }
+        0
+    }
+
+    /// `subtype_unionall_envout_value`: what the match says of the variable of `u`. `new_var` is 0, or what already stands for it.
+    fn envout_value(&self, k: &mut K, t: u64, u: u64, vb: &Vb, lb: u64, new_var: u64, constrained: bool) -> u64 {
+        let var = ua_var(k, u);
+        if vb.intvalued && lb == k.known.any {
+            let tag = k.known.vararg;
+            return new_pair(k, tag, 0, 0);
+        }
+        if !vb.c.pinned && lb != k.bottom {
+            if vb.c.occurs_inv != 0 && (vb.tainted_inner || self.has_env_var(k, lb)) {
+                let c = constrained && !self.has_existential_var(k, lb);
+                return wrap_var(k, lb, c);
+            }
+            if is_leaf_bound(k, lb) && !self.has_env_var(k, lb) {
+                let m = self.eq_marker(k, u, vb, lb, constrained);
+                return if m != 0 { m } else { lb };
+            }
+            if constrained && !has_free(k, t) && !has_free(k, lb) && k.is_datatype(t)
+                && k.type_flags(t) & (IS_CONCRETE | IS_DISPATCH_TUPLE) != 0
+            {
+                return lb;
+            }
+            if k.is_typevar(lb) {
+                return wrap_var(k, lb, constrained);
+            }
+            let (name, bottom) = (var_name(k, var), k.bottom);
+            let v = new_typevar(k, name, bottom, lb);
+            return wrap_var(k, v, constrained);
+        }
+        if lb == vb.ub || lb != k.bottom {
+            if vb.tainted_inner || self.has_env_var(k, lb) {
+                let c = constrained && !self.has_existential_var(k, lb);
+                return wrap_var(k, lb, c);
+            }
+            let m = self.eq_marker(k, u, vb, lb, constrained);
+            return if m != 0 { m } else { lb };
+        }
+        if new_var != 0 {
+            return wrap_var(k, new_var, constrained);
+        }
+        if lb == var_lb(k, var) && vb.ub == var_ub(k, var) {
+            return wrap_var(k, var, constrained);
+        }
+        let name = var_name(k, var);
+        let v = new_typevar(k, name, vb.lb, vb.ub);
+        wrap_var(k, v, constrained)
+    }
+
+    /// `subtype_unionall`: the variable of `u` is existential if `u` is on the right (`on_right`), else universal.
+    fn subtype_unionall(&mut self, k: &mut K, t: u64, u: u64, on_right: bool, pos: Pos) -> R<bool> {
+        let mut u = self.unalias(k, u)?;
+        if self.may_capture(k, t, ua_var(k, u)) {
+            u = rename_unionall(k, u)?;
+        }
+        let var = ua_var(k, u);
+        let depth0 = self.invdepth;
+        self.vars.push(new_binding(k, u, on_right, depth0));
+        let me = self.vars.len() - 1;
+        let mut ans;
+        if on_right {
+            self.envidx += 1;
+            ans = self.subtype(k, t, ua_body(k, u), pos)?;
+            self.envidx -= 1;
+        } else {
+            let ub = self.vars[me].ub;
+            if !self.intersection && self.vars[me].lb == k.bottom && k.is_union(ub) && !body_occurs_inv(k, u)
+                && !occurs_noncovariant(k, ua_body(k, u), var, false)
+            {
+                self.vars[me].ub = self.pick(k, ub, false);
+            }
+            ans = self.subtype(k, ua_body(k, u), t, pos)?;
+        }
+
+        // the diagonal rule: a variable that occurs more than once, and only covariantly, stands for concrete types
+        let diagonal = self.cov_count(me) > 1 && !body_occurs_inv(k, u);
+        let c = self.vars[me].c;
+        let widen = c.occurs_inv == 0 && (diagonal || c.occurs_cov == 1 && c.cov_diag == 0);
+        let lb = self.vars[me].lb;
+        let widened_lb = if widen { self.widen_type(k, lb, &mut Vec::new(), self.intersection) } else { lb };
+        if ans && (self.vars[me].concrete || diagonal && is_leaf_typevar(k, var)) {
+            let concrete_lb = if diagonal { widened_lb } else { lb };
+            if self.vars[me].concrete && !diagonal && !is_leaf_bound(k, self.vars[me].ub) {
+                ans = false;
+            } else if k.is_typevar(lb) {
+                if let Some(i) = self.lookup(lb) {
+                    self.vars[i].concrete = true;
+                }
+            } else if !is_leaf_bound(k, concrete_lb) {
+                ans = false;
+            }
+        }
+        let mut vb = match self.vars.pop() {
+            Some(v) => v,
+            None => gave_up!("subtype: an environment out of step"),
+        };
+        if !ans {
+            return Ok(false);
+        }
+        vb.ub = widen_intersect(k, vb.ub)?;
+        let mut new_var = if vb.lb == vb.ub { vb.lb } else { 0 };
+
+        // bounds of outer variables that mention this one, which is going out of scope
+        let mut i = self.vars.len();
+        while i > 0 {
+            i -= 1;
+            if !self.vars[i].existential {
+                continue;
+            }
+            let ub_has = has_typevar(k, self.vars[i].ub, var);
+            let lb_has = has_typevar(k, self.vars[i].lb, var);
+            if ub_has || lb_has {
+                if self.vars[i].depth0 != vb.depth0 && vb.lb != vb.ub {
+                    return Ok(false);
+                }
+                self.vars[i].tainted_inner = true;
+                if new_var == 0 {
+                    let name = var_name(k, var);
+                    new_var = new_typevar(k, name, vb.lb, vb.ub);
+                    self.push_inner(0, new_var);
+                }
+                if ub_has {
+                    self.vars[i].ub = k.substitute_var(self.vars[i].ub, var, new_var)?;
+                }
+                if lb_has {
+                    self.vars[i].lb = k.substitute_var(self.vars[i].lb, var, new_var)?;
+                }
+            }
+            if new_var != 0 && self.vars[i].inner != 0 {
+                let list = self.vars[i].inner - 1;
+                let mut j = 0;
+                while j < self.inners[list].len() {
+                    let v = self.inners[list][j];
+                    j += 1;
+                    if has_typevar(k, var_lb(k, v), var) {
+                        let b = k.substitute_var(var_lb(k, v), var, new_var)?;
+                        k.mem.st(v + 8, b);
+                    }
+                    if has_typevar(k, var_ub(k, v), var) {
+                        let b = k.substitute_var(var_ub(k, v), var, new_var)?;
+                        k.mem.st(v + 16, b);
+                    }
+                }
+            }
+        }
+
+        if on_right && self.envidx < self.envout.len() {
+            let mut lb = widened_lb;
+            if vb.c.pinned && self.has_existential_var(k, vb.lb) && !self.has_env_var(k, vb.ub) {
+                lb = vb.ub;
+            }
+            let cov = if vb.c.occurs_cov > vb.c.cov_diag { vb.c.occurs_cov } else { vb.c.cov_diag };
+            let constrained = vb.c.occurs_inv != 0
+                || cov != 0 && var_lb(k, var) == k.bottom && (vb.c.lb_certainty > BOUND_PROXY || vb.c.lb_required);
+            let val = self.envout_value(k, t, u, &vb, lb, new_var, constrained);
+            let old = self.envout[self.envidx];
+            if old != 0 && !egal(k, old, val) {
+                // two members of a union that say different things
+                let (a, b) = (sparam_defined(k, old), sparam_defined(k, val));
+                if a != 0 && b != 0 && egal(k, a, b) {
+                    if k.tag(old) != k.known.svec {
+                        self.envout[self.envidx] = val;
+                    }
+                } else {
+                    let pinned = |v: u64| !(k.tag(v) == k.known.svec && k.svec_len(v) == 2) || is_true(k, k.svec_ref(v, 1));
+                    let both = pinned(old) && pinned(val);
+                    self.envout[self.envidx] = wrap_var(k, var, both);
+                }
+            } else {
+                self.envout[self.envidx] = val;
+            }
+        }
+        Ok(true)
+    }
+
+    /// `check_vararg_length`: whether n is the length that the vararg v has.
+    fn check_vararg_length(&mut self, k: &mut K, v: u64, n: i64) -> R<bool> {
+        let num = va_num(k, v);
+        if num == 0 {
+            return Ok(true);
+        }
+        let nn = box_long(k, n);
+        self.invdepth += 1;
+        let ans = self.subtype(k, nn, num, Pos::Inv)? && self.subtype(k, num, nn, Pos::None)?;
+        self.invdepth -= 1;
+        Ok(ans)
+    }
+
+    /// `subtype_tuple_varargs`
+    fn tuple_varargs(&mut self, k: &mut K, vtx: u64, vty: u64, lastx: u64, lasty: u64, vx: i64, vy: i64, x_reps: u32, pos: Pos) -> R<bool> {
+        let (xp0, yp0) = (va_elem(k, vtx), va_elem(k, vty));
+        let (mut xp1, mut yp1) = (va_num(k, vtx), va_num(k, vty));
+        let (mut vx, mut vy) = (vx, vy);
+        let xlv = if xp1 != 0 && k.is_typevar(xp1) { self.lookup(xp1) } else { None };
+        let ylv = if yp1 != 0 && k.is_typevar(yp1) { self.lookup(yp1) } else { None };
+        let max_x = match xlv { Some(i) => self.vars[i].c.max_offset, None => 0 };
+        let max_y = match ylv { Some(i) => self.vars[i].c.max_offset, None => 0 };
+        let xl = match xlv { Some(i) => self.vars[i].lb, None => xp1 };
+        let yl = match ylv { Some(i) => self.vars[i].lb, None => yp1 };
+        let mut only_length = false;
+        if xp1 == 0 {
+            if yl != 0 && is_long(k, yl) {
+                return Ok(false);
+            }
+        } else if is_long(k, xl) && long(k, xl) + 1 == vx {
+            if yl != 0 {
+                if is_long(k, yl) {
+                    return Ok(long(k, yl) + 1 == vy);
+                }
+            } else {
+                only_length = true;
+            }
+        }
+        if !only_length {
+            let x_same = vx > 1 || lastx != 0 && obviously_egal(k, xp0, lastx);
+            let y_same = vy > 1 || lasty != 0 && obviously_egal(k, yp0, lasty);
+            let x_reps = if y_same && x_same { x_reps + 1 } else { 1 };
+            let (free_x, free_y) = (has_free(k, xp0), has_free(k, yp0));
+            if x_reps > 2 || x_same && self.r.depth == 0 && y_same && !free_x && !free_y {
+            } else if (if self.r.depth == 0 { !free_x } else { is_concrete(k, xp0) }) && !free_y {
+                if !k.subtype(xp0, yp0)? {
+                    return Ok(false);
+                }
+            } else {
+                if !self.subtype(k, xp0, yp0, pos)? {
+                    return Ok(false);
+                }
+                if x_reps < 2 && !self.subtype(k, xp0, yp0, Pos::Cov)? {
+                    return Ok(false);
+                }
+            }
+        }
+        if yp1 == 0 {
+            return Ok(true);
+        }
+        if xp1 == 0 {
+            let mut yl = yp1;
+            let mut ylv = None;
+            if k.is_typevar(yl) {
+                ylv = self.lookup(yl);
+                if let Some(i) = ylv {
+                    yl = self.vars[i].lb;
+                }
+            }
+            if is_long(k, yl) {
+                return Ok(false);
+            }
+            if let Some(i) = ylv {
+                let v = &self.vars[i];
+                if v.depth0 != self.invdepth || v.lb != k.bottom || v.ub != k.known.any {
+                    return Ok(false);
+                }
+                self.vars[i].intvalued = true;
+            }
+            self.invdepth += 1;
+            let any = k.known.any;
+            let ans = self.subtype(k, any, yp1, Pos::Inv)?;
+            if let Some(i) = ylv {
+                if !self.vars[i].intersected {
+                    self.vars[i].c.max_offset = max_y;
+                }
+            }
+            self.invdepth -= 1;
+            return Ok(ans);
+        }
+        // Vararg{T,N} <: Vararg{T2,N2}: N and N2 are equal
+        self.invdepth += 1;
+        if k.is_typevar(xp1) {
+            if let Some(i) = self.lookup(xp1) {
+                self.vars[i].intvalued = true;
+                if is_long(k, self.vars[i].lb) {
+                    xp1 = self.vars[i].lb;
+                }
+            }
+        }
+        if k.is_typevar(yp1) {
+            if let Some(i) = self.lookup(yp1) {
+                self.vars[i].intvalued = true;
+                if is_long(k, self.vars[i].lb) {
+                    yp1 = self.vars[i].lb;
+                }
+            }
+        }
+        let ans = if is_long(k, xp1) && is_long(k, yp1) {
+            long(k, xp1) - vx == long(k, yp1) - vy
+        } else {
+            if is_long(k, xp1) && vx != vy {
+                let n = long(k, xp1) + vy - vx;
+                xp1 = box_long(k, n);
+                vx = vy;
+            }
+            if is_long(k, yp1) && vy != vx {
+                let n = long(k, yp1) + vx - vy;
+                yp1 = box_long(k, n);
+                vy = vx;
+            }
+            self.loffset = vx - vy;
+            let r = self.forall_exists_equal(k, xp1, yp1)?;
+            self.loffset = 0;
+            r
+        };
+        if let Some(i) = ylv {
+            if !self.vars[i].intersected {
+                self.vars[i].c.max_offset = max_y;
+            }
+        }
+        if let Some(i) = xlv {
+            if !self.vars[i].intersected {
+                self.vars[i].c.max_offset = max_x;
+            }
+        }
+        self.invdepth -= 1;
+        Ok(ans)
+    }
+
+    /// `subtype_tuple_tail`
+    fn tuple_tail(&mut self, k: &mut K, xd: u64, yd: u64, pos: Pos) -> R<bool> {
+        let (lx, ly) = (nparams(k, xd), nparams(k, yd));
+        let (mut i, mut j) = (0, 0);
+        let (mut vx, mut vy) = (0i64, 0i64);
+        let mut x_reps = 1;
+        let (mut lastx, mut lasty) = (0, 0);
+        let (mut xi, mut yi) = (0, 0);
+        loop {
+            if i < lx {
+                xi = k.param(xd, i);
+                if i == lx - 1 && (vx != 0 || k.is_vararg(xi)) {
+                    vx += 1;
+                }
+            }
+            if j < ly {
+                yi = k.param(yd, j);
+                if j == ly - 1 && (vy != 0 || k.is_vararg(yi)) {
+                    vy += 1;
+                }
+            }
+            if i >= lx {
+                break;
+            }
+            let mut all_varargs = vx != 0 && vy != 0;
+            if !all_varargs && vy == 1 && va_elem(k, yi) == k.known.any {
+                // Tuple{...} <: Tuple{..., Vararg{Any, _}}: nothing left to test but the length
+                xi = k.param(xd, lx - 1);
+                if k.is_vararg(xi) {
+                    all_varargs = true;
+                    vy += (lx - i - 1) as i64;
+                    vx = 1;
+                } else {
+                    break;
+                }
+            }
+            if all_varargs {
+                return self.tuple_varargs(k, xi, yi, lastx, lasty, vx, vy, x_reps, pos);
+            }
+            if j >= ly {
+                return Ok(vx != 0);
+            }
+            if vx != 0 {
+                xi = va_elem(k, xi);
+            }
+            if vy != 0 {
+                yi = va_elem(k, yi);
+            }
+            let required = vx == 0 && pos == Pos::Cov;
+            let x_same = vx > 1 || lastx != 0 && obviously_egal(k, xi, lastx);
+            let y_same = vy > 1 || lasty != 0 && obviously_egal(k, yi, lasty);
+            x_reps = if y_same && x_same { x_reps + 1 } else { 1 };
+            if x_reps > 2 {
+            } else {
+                let free_x = has_free(k, xi);
+                let free_y = has_free(k, yi);
+                if x_same && self.r.depth == 0
+                    && (y_same && !free_x && !free_y || yi == lastx && vx == 0 && vy != 0 && is_concrete(k, xi))
+                {
+                } else if (if self.r.depth == 0 { !free_x } else { is_concrete(k, xi) }) && !free_y {
+                    if !k.subtype(xi, yi)? {
+                        return Ok(false);
+                    }
+                } else if !self.subtype(k, xi, yi, pos)? {
+                    return Ok(false);
+                }
+            }
+            if required {
+                self.mark_required(k, yi);
+            }
+            lastx = xi;
+            lasty = yi;
+            if i + 1 < lx || vx == 0 {
+                i += 1;
+            }
+            if j + 1 < ly || vy == 0 {
+                j += 1;
+            }
+        }
+        if vy != 0 && vx == 0 && lx + 1 >= ly {
+            return self.check_vararg_length(k, yi, (lx + 1 - ly) as i64);
+        }
+        Ok(true)
+    }
+
+    /// `subtype_tuple`
+    fn subtype_tuple(&mut self, k: &mut K, xd: u64, yd: u64, pos: Pos) -> R<bool> {
+        let (lx, ly) = (nparams(k, xd) as i64, nparams(k, yd) as i64);
+        if lx == 0 && ly == 0 {
+            return Ok(true);
+        }
+        let (mut vvx, mut vvy) = (Va::None, Va::None);
+        let (mut xva, mut yva) = (0, 0);
+        let mut xbb = None;
+        if lx > 0 {
+            xva = k.param(xd, lx as u64 - 1);
+            vvx = vararg_kind(k, xva);
+            if vvx == Va::Bound {
+                xbb = self.lookup(va_num(k, xva));
+            }
+        }
+        if ly > 0 {
+            yva = k.param(yd, ly as u64 - 1);
+            vvy = vararg_kind(k, yva);
+        }
+        let xlb = match xbb { Some(b) => self.vars[b].lb, None => 0 };
+        let known = xlb != 0 && is_long(k, xlb);
+        let fixed_y = vvy == Va::None || vvy == Va::Int;
+        if vvx != Va::None && vvx != Va::Int && !known {
+            let forall = match xbb { Some(b) => !self.vars[b].existential, None => false };
+            if vvx == Va::Unbound || forall {
+                if fixed_y || lx < ly {
+                    return Ok(false);
+                }
+            } else if vvy == Va::None && !self.check_vararg_length(k, xva, ly + 1 - lx)? {
+                return Ok(false);
+            }
+        } else {
+            let nx = if vvx == Va::Int { lx + long(k, va_num(k, xva)) - 1 } else if known { lx + long(k, xlb) - 1 } else { lx };
+            let ny = if vvy == Va::Int { ly + long(k, va_num(k, yva)) - 1 } else if vvy != Va::None { ly - 1 } else { ly };
+            if if fixed_y { nx != ny } else { ny > nx } {
+                return Ok(false);
+            }
+        }
+        self.tuple_tail(k, xd, yd, if pos == Pos::None { Pos::Cov } else { pos })
+    }
+
+    /// `subtype`
+    pub fn subtype(&mut self, k: &mut K, x: u64, y: u64, pos: Pos) -> R<bool> {
+        self.level += 1;
+        if self.level > DEEPEST {
+            gave_up!("subtype: too deep");
+        }
+        if self.fuel == 0 {
+            gave_up!("subtype: too long");
+        }
+        self.fuel -= 1;
+        let r = self.subtype_(k, x, y, pos)?;
+        self.level -= 1;
+        Ok(r)
+    }
+
+    fn subtype_(&mut self, k: &mut K, x: u64, y: u64, pos: Pos) -> R<bool> {
+        let (mut x, mut y) = (x, y);
+        if k.is_union(x) {
+            if obviously_egal(k, x, y) {
+                return Ok(true);
+            }
+            if self.r.depth == 0 && k.is_typevar(y) && !has_free(k, x) {
+                let mut yvar = y;
+                let (mut yb, mut yinner) = self.find(yvar);
+                while self.intersection {
+                    let lb = match yb {
+                        Some(i) if self.vars[i].lb == self.vars[i].ub && k.is_typevar(self.vars[i].lb) => self.vars[i].lb,
+                        _ => break,
+                    };
+                    yvar = lb;
+                    (yb, yinner) = self.find(yvar);
+                }
+                let whole = match yb {
+                    Some(i) => !self.vars[i].existential || !self.has_existential_var(k, self.vars[i].ub),
+                    None => true,
+                };
+                if whole {
+                    return self.subtype_var(k, yvar, x, true, pos, yb, yinner);
+                }
+            }
+            x = self.pick(k, x, false);
+        }
+        if k.is_union(y) {
+            if obviously_in_union(k, y, x) {
+                return Ok(true);
+            }
+            if is_typeeq(k, x) && has_kind_component(k, y) {
+                let p = unpin(k, type_arg(k, x))?;
+                if !k.is_typevar(p) && !self.dangling_key(k, p, &Vec::new()) && kind_cover(k, p, y)? {
+                    return Ok(true);
+                }
+            }
+            if k.is_unionall(x) {
+                return self.subtype_unionall(k, y, x, false, pos);
+            }
+            let mut ui = true;
+            if k.is_typevar(x) {
+                let exists = match self.lookup(x) { Some(i) => self.vars[i].existential, None => false };
+                ui = (exists || has_free(k, y)) && self.r.decide();
+            }
+            if ui {
+                y = self.pick(k, y, true);
+            }
+        }
+        if is_intersect(k, y) {
+            return Ok(self.subtype(k, x, left(k, y), pos)? && self.subtype(k, x, right(k, y), pos)?);
+        }
+        if is_intersect(k, x) {
+            gave_up!("subtype: a meet on the left");
+        }
+        if k.is_typevar(x) {
+            if k.is_typevar(y) {
+                return self.two_vars(k, x, y, pos);
+            }
+            let (xb, xinner) = self.find(x);
+            if k.is_unionall(y) {
+                let (forall, xub) = match xb {
+                    Some(i) => (!self.vars[i].existential, self.vars[i].ub),
+                    None => (!xinner || !self.intersection, if xinner { var_ub(k, x) } else { x }),
+                };
+                if forall && xub != y {
+                    return self.subtype_unionall(k, x, y, true, pos);
+                }
+            }
+            return self.subtype_var(k, x, y, false, pos, xb, xinner);
+        }
+        if k.is_typevar(y) {
+            let (yb, yinner) = self.find(y);
+            return self.subtype_var(k, y, x, true, pos, yb, yinner);
+        }
+        let any = k.known.any;
+        if y == any && !has_free(k, x) || x == k.bottom && !has_free(k, y) {
+            return Ok(true);
+        }
+        let ux = k.unwrap_unionall(x);
+        let uy = k.unwrap_unionall(y);
+        if (x != ux || y != uy) && y != any && k.is_datatype(ux) && k.is_datatype(uy) {
+            if uy == any {
+                return Ok(true);
+            }
+            let mut xd = ux;
+            while xd != 0 && xd != any && k.type_name(xd) != k.type_name(uy) {
+                xd = k.type_super(xd);
+            }
+            if xd == any {
+                return Ok(false);
+            }
+        }
+        let wants_env = self.envidx < self.envout.len();
+        if k.is_unionall(x) {
+            if x == y && !wants_env {
+                return Ok(true);
+            }
+            return self.subtype_unionall(k, y, x, false, pos);
+        }
+        if y == k.known.type_ && !wants_env && k.is_type_of(x) && !has_free(k, x) {
+            return Ok(true);
+        }
+        if k.is_unionall(y) {
+            return self.subtype_unionall(k, x, y, true, pos);
+        }
+        if is_typeegal(k, x) {
+            let a = type_arg(k, x);
+            if is_typeegal(k, y) {
+                return Ok(egal(k, a, type_arg(k, y)));
+            }
+            if is_typeeq(k, y) {
+                let saved = self.spell_channel;
+                if self.spell_channel > BOUND_EQ {
+                    self.spell_channel = BOUND_EQ;
+                }
+                self.invdepth += 1;
+                let ans = self.forall_exists_equal(k, a, type_arg(k, y))?;
+                self.invdepth -= 1;
+                self.spell_channel = saved;
+                return Ok(ans);
+            }
+            return self.subtype(k, k.tag(a), y, pos);
+        }
+        if is_typeegal(k, y) {
+            return Ok(false);
+        }
+        let bottom = k.bottom;
+        if x == k.known.typeofbottom && is_typeeq(k, y) {
+            self.invdepth += 1;
+            let ans = self.forall_exists_equal(k, bottom, type_arg(k, y))?;
+            self.invdepth -= 1;
+            return Ok(ans);
+        }
+        if is_typeeq(k, x) && is_typeeq(k, y) {
+            let (channel, spell) = (self.bound_channel, self.spell_channel);
+            if pos != Pos::Inv && !self.value_descent {
+                if self.bound_channel > BOUND_EQ {
+                    self.bound_channel = BOUND_EQ;
+                }
+                if self.spell_channel > BOUND_EQ {
+                    self.spell_channel = BOUND_EQ;
+                }
+            }
+            self.invdepth += 1;
+            let ans = self.forall_exists_equal(k, type_arg(k, x), type_arg(k, y))?;
+            self.invdepth -= 1;
+            self.bound_channel = channel;
+            self.spell_channel = spell;
+            return Ok(ans);
+        }
+        if is_typeeq(k, x) && k.is_datatype(y) {
+            let anytype = k.sub.anytype;
+            if y == anytype || y == any {
+                return Ok(true);
+            }
+            let p = unpin(k, type_arg(k, x))?;
+            if !k.is_typevar(p) {
+                if self.dangling_key(k, p, &Vec::new()) {
+                    return self.subtype(k, k.tag(p), y, pos);
+                }
+                return Ok(mask_le(k, kind_mask(k, p), y));
+            }
+            return self.subtype(k, anytype, y, pos);
+        }
+        if k.is_datatype(x) && is_typeeq(k, y) {
+            let p = type_arg(k, y);
+            if k.is_typevar(p) {
+                if !is_kind_or_anytype(k, x) {
+                    return Ok(false);
+                }
+                let type_ = k.known.type_;
+                return self.subtype(k, type_, y, pos);
+            }
+            if is_typeeq(k, p) {
+                let inner = type_arg(k, p);
+                if k.is_typevar(inner) {
+                    if let Some(i) = self.lookup(inner) {
+                        let v = &self.vars[i];
+                        if v.existential && v.lb == bottom && v.ub == any {
+                            let typeeq = k.known.typeeq;
+                            return self.subtype(k, x, typeeq, pos);
+                        }
+                    }
+                }
+            }
+            return Ok(false);
+        }
+        if k.is_datatype(x) && k.is_datatype(y) {
+            if x == y || y == any {
+                return Ok(true);
+            }
+            let mut xd = x;
+            while xd != any && k.type_name(xd) != k.type_name(y) {
+                xd = k.type_super(xd);
+                if xd == 0 {
+                    not_supported!("subtype: a type whose definition refers to itself in its supertype, {}", k.show(x));
+                }
+            }
+            if xd == any {
+                return Ok(false);
+            }
+            if k.type_name(xd) == k.tuple_name {
+                return self.subtype_tuple(k, xd, y, pos);
+            }
+            let n = nparams(k, xd);
+            self.invdepth += 1;
+            let mut ans = true;
+            let mut i = 0;
+            while i < n {
+                let (xi, yi) = (k.param(xd, i), k.param(y, i));
+                if !(xi == yi || self.forall_exists_equal(k, xi, yi)?) {
+                    ans = false;
+                    break;
+                }
+                i += 1;
+            }
+            self.invdepth -= 1;
+            return Ok(ans);
+        }
+        if k.is_type(y) {
+            return Ok(x == bottom);
+        }
+        if is_long(k, x) && is_long(k, y) {
+            return Ok(long(k, x) == long(k, y) + self.loffset);
+        }
+        Ok(egal(k, x, y))
+    }
+
+    /// The part of `subtype` for a variable on each side.
+    fn two_vars(&mut self, k: &mut K, x: u64, y: u64, pos: Pos) -> R<bool> {
+        if x == y {
+            return Ok(true);
+        }
+        let (xx, xinner) = self.find(x);
+        let (yy, yinner) = self.find(y);
+        let xfree = xx.is_none() && !xinner;
+        let yfree = yy.is_none() && !yinner;
+        if xfree && yfree {
+            return Ok(false);
+        }
+        let (xlb, xub) = match xx {
+            Some(i) => (self.vars[i].lb, self.vars[i].ub),
+            None => if xinner { (var_lb(k, x), var_ub(k, x)) } else { (x, x) },
+        };
+        let (ylb, yub) = match yy {
+            Some(i) => (self.vars[i].lb, self.vars[i].ub),
+            None => if yinner { (var_lb(k, y), var_ub(k, y)) } else { (y, y) },
+        };
+        if self.intersection {
+            if xub != x && (k.is_typevar(xub) && xub == xlb || !is_type_or_var(k, xub)) {
+                return self.subtype(k, xub, y, pos);
+            }
+            if yub != y && (k.is_typevar(yub) && yub == ylb || !is_type_or_var(k, yub)) {
+                return self.subtype(k, x, yub, pos);
+            }
+        }
+        let xr = match xx { Some(i) => self.vars[i].existential, None => false };
+        let yr = match yy { Some(i) => self.vars[i].existential, None => false };
+        if xr {
+            if yr {
+                if self.intersection && self.by_bounds(k, xlb, yub) {
+                    return Ok(true);
+                }
+                if self.var_outside(x, y) {
+                    self.record(xx, pos);
+                    return self.var_gt(k, y, x, pos, yy, yinner);
+                }
+            }
+            if let (Some(i), Some(j)) = (xx, yy) {
+                self.record(yy, pos);
+                if !yr && self.vars[i].depth0 < self.vars[j].depth0 {
+                    return self.var_lt(k, x, ylb, pos, xx, xinner);
+                }
+            }
+            return self.var_lt(k, x, y, pos, xx, xinner);
+        }
+        if yr {
+            if let (Some(i), Some(j)) = (xx, yy) {
+                self.record(xx, pos);
+                // ∀x ∃y: y may depend on x; ∃y ∀x: one y for every x, so it is above x's upper bound
+                if self.vars[j].depth0 < self.vars[i].depth0 {
+                    return self.var_gt(k, y, xub, pos, yy, yinner);
+                }
+            }
+            return self.var_gt(k, y, x, pos, yy, yinner);
+        }
+        if xfree {
+            return Ok(singleton_var_subtype(k, x, y));
+        }
+        if yfree {
+            return Ok(subtype_singleton_var(k, xub, y));
+        }
+        if xinner && yinner && self.intersection {
+            return Ok(true);
+        }
+        Ok(self.subtype(k, xub, y, pos)? || self.subtype(k, x, ylb, pos)?)
+    }
+
+    fn is_existential_var(&self, k: &K, t: u64) -> bool {
+        if !k.is_typevar(t) {
+            return false;
+        }
+        match self.lookup(t) {
+            Some(i) => self.vars[i].existential,
+            None => false,
+        }
+    }
+
+    /// `local_forall_exists_subtype`; `limit_slow` is -1 for "find out".
+    fn local_forall_exists(&mut self, k: &mut K, x: u64, y: u64, pos: Pos, limit_slow: i32) -> R<bool> {
+        let old_more = self.r.more;
+        if obviously_in_union(k, y, x) {
+            return Ok(true);
+        }
+        let kindx = !has_free(k, x);
+        let kindy = !has_free(k, y);
+        if kindx && kindy {
+            return k.subtype(x, y);
+        }
+        if !(!kindx && self.has_existential_var(k, x) || !kindy && self.has_existential_var(k, y)) {
+            let old = self.r.save();
+            self.l.clear();
+            self.r.clear();
+            let sub = self.forall_exists(k, x, y, pos)?;
+            self.r.load(&old);
+            return Ok(sub);
+        }
+        let entry = self.get_cov();
+        let max = self.get_cov();
+        if self.is_existential_var(k, x) != self.is_existential_var(k, y) {
+            self.l.used = 0;
+            let mut sub;
+            loop {
+                self.l.more = 0;
+                self.l.depth = 0;
+                self.set_cov(entry);
+                sub = self.subtype(k, x, y, pos)?;
+                self.max_cov(max);
+                if !sub || !self.l.next() {
+                    break;
+                }
+            }
+            if sub {
+                self.set_cov(max);
+            }
+            self.covs.truncate(entry);
+            return Ok(sub);
+        }
+        let limit_slow = if limit_slow == -1 { kindx || kindy } else { limit_slow != 0 };
+        let mut se = self.save_env();
+        let mut limited = false;
+        let mut ini_count = 0;
+        let mut latest = Us::new();
+        let mut sub;
+        loop {
+            let mut count = ini_count;
+            self.get_cov_at(max);
+            if ini_count == 0 {
+                self.l.used = 0;
+            } else {
+                self.l.load(&latest);
+            }
+            loop {
+                self.l.more = 0;
+                self.l.depth = 0;
+                if count < 4 {
+                    count += 1;
+                }
+                self.set_cov(entry);
+                sub = self.subtype(k, x, y, pos)?;
+                self.max_cov(max);
+                if limit_slow && count == 4 {
+                    limited = true;
+                }
+                if !sub || !self.l.next() {
+                    break;
+                }
+                if limited || self.r.more == old_more {
+                    // the choices made so far on the right are kept
+                    ini_count = count;
+                    latest = self.l.save();
+                    self.set_cov(max);
+                    self.resave_env(&mut se);
+                    self.r.more = old_more;
+                }
+            }
+            if sub || self.r.more == old_more {
+                break;
+            }
+            self.r.next();
+            self.restore_env(&se, true);
+            self.r.more = old_more;
+        }
+        if sub {
+            self.set_cov(max);
+            if self.r.more > old_more && (limited || self.env_unchanged(k, &se)) {
+                self.r.more = old_more;
+            }
+        }
+        self.free_env(se);
+        self.covs.truncate(entry);
+        Ok(sub)
+    }
+
+    /// `equal_var`
+    fn equal_var(&mut self, k: &mut K, v: u64, x: u64) -> R<bool> {
+        if v == x {
+            return Ok(true);
+        }
+        let (vb, inner) = self.find(v);
+        if self.intersection {
+            if let Some(i) = vb {
+                let w = self.vars[i];
+                if w.lb == w.ub && k.is_typevar(w.lb) {
+                    return self.equal_var(k, w.lb, x);
+                }
+            }
+        }
+        self.record(vb, Pos::Inv);
+        let slow = if has_free(k, x) { 0 } else { 1 };
+        let i = match vb {
+            Some(i) => i,
+            None => {
+                if inner && self.intersection {
+                    return Ok(true);
+                }
+                if inner {
+                    let (lb, ub) = (var_lb(k, v), var_ub(k, v));
+                    return Ok(self.local_forall_exists(k, x, lb, Pos::Inv, slow)? && self.local_forall_exists(k, ub, x, Pos::None, 0)?);
+                }
+                return Ok(false);
+            }
+        };
+        if !self.vars[i].existential {
+            let lb = self.vars[i].lb;
+            if !self.local_forall_exists(k, x, lb, Pos::Inv, slow)? {
+                return Ok(false);
+            }
+            let ub = self.vars[i].ub;
+            return self.local_forall_exists(k, ub, x, Pos::None, 0);
+        }
+        self.record_pin(k, i, x, Pos::Inv);
+        if x != k.bottom && self.vars[i].c.lb_certainty < self.bound_channel {
+            self.vars[i].c.lb_certainty = self.bound_channel;
+        }
+        if self.vars[i].lb == x {
+            if self.vars[i].c.lb_spell < self.spell_channel {
+                self.vars[i].c.lb_spell = self.spell_channel;
+            }
+            return self.var_lt(k, v, x, Pos::None, vb, inner);
+        }
+        let saved = self.ignore_lb_required;
+        if k.is_typevar(x) {
+            self.ignore_lb_required = true;
+        }
+        let ub = self.vars[i].ub;
+        let ok = self.ccheck(k, x, ub)?;
+        self.ignore_lb_required = saved;
+        if !ok {
+            return Ok(false);
+        }
+        let lb = self.vars[i].lb;
+        if self.vars[i].ub != x && !self.ccheck(k, lb, x)? {
+            return Ok(false);
+        }
+        let w = self.vars[i];
+        let pinned = w.lb == w.ub && w.lb != k.bottom;
+        let lb = if w.ub == x { simple_join(k, w.lb, x)? } else { x };
+        if pinned && lb == x && self.spell_channel <= w.c.lb_spell {
+        } else if !self.intersection || !k.is_typevar(lb) || !self.reachable(k, lb, v) {
+            if w.lb != lb {
+                self.vars[i].lb = lb;
+                self.vars[i].c.lb_spell = self.spell_channel;
+            }
+        }
+        if !self.intersection || !self.reachable(k, x, v) {
+            self.vars[i].ub = x;
+        }
+        Ok(true)
+    }
+
+    /// `forall_exists_equal`
+    pub fn forall_exists_equal(&mut self, k: &mut K, x: u64, y: u64) -> R<bool> {
+        if obviously_egal(k, x, y) {
+            return Ok(true);
+        }
+        if indefinite_tuple(k, x) && definite_tuple(k, y) || definite_tuple(k, x) && indefinite_tuple(k, y) {
+            return Ok(false);
+        }
+        if k.is_datatype(x) && k.is_datatype(y) {
+            if k.type_name(x) != k.type_name(y) {
+                return Ok(false);
+            }
+            if k.type_name(x) != k.tuple_name {
+                return self.subtype(k, x, y, Pos::Inv);
+            }
+        }
+        if k.is_union(x) && k.is_union(y) && !self.r.decide() {
+            return Ok(self.forall_exists_equal(k, left(k, x), left(k, y))? && self.forall_exists_equal(k, right(k, x), right(k, y))?);
+        }
+        if self.loffset == 0 && k.is_typevar(y) && k.is_type(x) && (!self.intersection || !k.is_union(x)) {
+            return self.equal_var(k, y, x);
+        }
+        if self.loffset == 0 && k.is_typevar(x) && k.is_typevar(y) {
+            let xx = self.lookup(x);
+            let yy = self.lookup(y);
+            if let (Some(i), Some(j)) = (xx, yy) {
+                if !self.vars[i].existential && self.vars[j].existential && self.vars[j].depth0 >= self.vars[i].depth0 {
+                    self.record(xx, Pos::Inv);
+                    self.record(xx, Pos::None);
+                    return self.equal_var(k, y, x);
+                }
+            }
+        }
+        let old = self.l.save();
+        let mut sub = self.local_forall_exists(k, x, y, Pos::Inv, -1)?;
+        if sub {
+            self.loffset = -self.loffset;
+            sub = self.local_forall_exists(k, y, x, Pos::None, 0)?;
+            self.loffset = -self.loffset;
+        }
+        self.l.load(&old);
+        Ok(sub)
+    }
+
+    /// `exists_subtype`
+    fn exists(&mut self, k: &mut K, x: u64, y: u64, se: &Saved, pos: Pos) -> R<bool> {
+        self.r.used = 0;
+        loop {
+            self.r.depth = 0;
+            self.r.more = 0;
+            self.l.depth = 0;
+            self.l.more = 0;
+            if self.subtype(k, x, y, pos)? {
+                return Ok(true);
+            }
+            if self.r.next() {
+                // what `envout` holds already is still needed
+                let old = self.envidx;
+                self.envidx = self.envout.len();
+                self.restore_env(se, true);
+                self.envidx = old;
+            } else {
+                self.restore_env(se, true);
+                return Ok(false);
+            }
+        }
+    }
+
+    /// `forall_exists_subtype`
+    fn forall_exists(&mut self, k: &mut K, x: u64, y: u64, pos: Pos) -> R<bool> {
+        let mut se = self.save_env();
+        self.l.used = 0;
+        let mut sub;
+        loop {
+            sub = self.exists(k, x, y, &se, pos)?;
+            if !sub || !self.l.next() {
+                break;
+            }
+            self.resave_env(&mut se);
+        }
+        self.free_env(se);
+        Ok(sub)
+    }
+
+    // ---- For intersection
+
+    /// `try_subtype_by_bounds`
+    pub fn by_bounds(&self, k: &K, a: u64, b: u64) -> bool {
+        if k.is_union(a) {
+            return self.by_bounds(k, left(k, a), b) && self.by_bounds(k, right(k, a), b);
+        }
+        if k.is_union(b) {
+            return self.by_bounds(k, a, left(k, b)) || self.by_bounds(k, a, right(k, b));
+        }
+        if a == k.bottom || b == k.known.any || obviously_egal(k, a, b) {
+            return true;
+        }
+        if !k.is_typevar(b) {
+            return false;
+        }
+        if k.is_typevar(a) && self.var_by_bounds(k, a, b) {
+            return true;
+        }
+        let (vb, inner) = self.find(b);
+        if vb.is_none() && !inner {
+            return subtype_singleton_var(k, a, b);
+        }
+        let blb = match vb { Some(i) => self.vars[i].lb, None => var_lb(k, b) };
+        obviously_in_union(k, a, blb)
+    }
+}
+
+/// A new variable in the environment, from its `where`.
+pub fn new_binding(k: &K, u: u64, existential: bool, depth0: i32) -> Vb {
+    let var = ua_var(k, u);
+    Vb {
+        var,
+        lb: var_lb(k, var),
+        ub: var_ub(k, var),
+        inner: 0,
+        ua: u,
+        existential,
+        c: Counts {
+            occurs: 0,
+            occurs_inv: 0,
+            occurs_cov: 0,
+            cov_diag: 0,
+            max_offset: 0,
+            lb_certainty: BOUND_NONE,
+            lb_required: false,
+            lb_spell: 0,
+            pinned: false,
+        },
+        concrete: false,
+        constraintkind: 0,
+        constraint_used: false,
+        intvalued: false,
+        limited: false,
+        intersected: false,
+        widened_to_kind: false,
+        tainted_inner: false,
+        depth0,
+    }
+}
+
+/// `is_indefinite_length_tuple_type`
+fn indefinite_tuple(k: &K, t: u64) -> bool {
+    let t = k.unwrap_unionall(t);
+    if !is_tuple(k, t) {
+        return false;
+    }
+    let n = nparams(k, t);
+    n > 0 && vararg_kind(k, k.param(t, n - 1)) == Va::Unbound
+}
+
+/// `is_definite_length_tuple_type`
+fn definite_tuple(k: &K, t: u64) -> bool {
+    let t = if k.is_typevar(t) { var_ub(k, t) } else { t };
+    let t = k.unwrap_unionall(t);
+    if !is_tuple(k, t) {
+        return false;
+    }
+    let n = nparams(k, t);
+    if n == 0 {
+        return true;
+    }
+    let v = vararg_kind(k, k.param(t, n - 1));
+    v == Va::None || v == Va::Int
+}
+
+// ---- A quick answer without a search
+
+/// `concrete_min`: the least number of concrete types under `t`: 0, 1, or 2 for many.
+fn concrete_min(k: &K, t: u64) -> u32 {
+    let t = k.unwrap_unionall(t);
+    if t == k.bottom {
+        return 1;
+    }
+    if k.is_type_of(t) {
+        return 0;
+    }
+    if k.is_datatype(t) {
+        if is_concrete(k, t) {
+            return 1;
+        }
+        if is_tuple(k, t) {
+            let mut count = 1;
+            let n = nparams(k, t);
+            let mut i = 0;
+            while i < n {
+                match concrete_min(k, k.param(t, i)) {
+                    0 => count = 0,
+                    1 => {}
+                    m => return m,
+                }
+                i += 1;
+            }
+            return count;
+        }
+        return 2;
+    }
+    if k.is_vararg(t) || k.is_typevar(t) {
+        return 0;
+    }
+    if k.is_union(t) {
+        let a = concrete_min(k, left(k, t));
+        return if a > 1 { a } else { a + concrete_min(k, right(k, t)) };
+    }
+    1
+}
+
+/// `find_var_body`: the body of the `where` that binds `v` in `t`, or 0.
+fn find_var_body(k: &K, t: u64, v: u64) -> u64 {
+    let tag = k.tag(t);
+    if tag == k.known.unionall {
+        let w = ua_var(k, t);
+        if w == v {
+            return ua_body(k, t);
+        }
+        let b = find_var_body(k, var_lb(k, w), v);
+        if b != 0 {
+            return b;
+        }
+        let b = find_var_body(k, var_ub(k, w), v);
+        if b != 0 {
+            return b;
+        }
+        return find_var_body(k, ua_body(k, t), v);
+    }
+    if tag == k.known.union_ {
+        let b = find_var_body(k, left(k, t), v);
+        return if b != 0 { b } else { find_var_body(k, right(k, t), v) };
+    }
+    if tag == k.known.vararg {
+        let (e, n) = (k.mem.ld(t), va_num(k, t));
+        if e != 0 {
+            let b = find_var_body(k, e, v);
+            if b != 0 {
+                return b;
+            }
+            if n != 0 {
+                return find_var_body(k, n, v);
+            }
+        }
+        return 0;
+    }
+    if tag == k.known.datatype {
+        let n = nparams(k, t);
+        let mut i = 0;
+        while i < n {
+            let b = find_var_body(k, k.param(t, i), v);
+            if b != 0 {
+                return b;
+            }
+            i += 1;
+        }
+    }
+    0
+}
+
+/// The one concrete type above a `TypeEgal{T}` or `Type{Union{}}`; else the type itself.
+fn tag_of_pinned(k: &K, t: u64) -> u64 {
+    let u = k.unwrap_unionall(t);
+    if is_typeegal(k, u) || is_typeeq(k, u) && type_arg(k, u) == k.bottom { k.tag(type_arg(k, u)) } else { t }
+}
+
+/// `obvious_subtype`: the answer if a look at the two types gives it. Bounds of variables are widened, so `None` is common.
+pub fn obvious_subtype(k: &K, x: u64, y: u64, y0: u64) -> Option<bool> {
+    let any = k.known.any;
+    let (mut x, mut y) = (x, y);
+    if x == y || y == any {
+        return Some(true);
+    }
+    while k.is_unionall(x) {
+        if !k.is_unionall(y) {
+            return match obvious_subtype(k, k.unwrap_unionall(x), y, y0) {
+                Some(false) => Some(false),
+                _ => None,
+            };
+        }
+        x = ua_body(k, x);
+        y = ua_body(k, y);
+    }
+    y = k.unwrap_unionall(y);
+    x = normalize_bottom_alias(k, x);
+    y = normalize_bottom_alias(k, y);
+    if x == y || y == any {
+        return Some(true);
+    }
+    if k.is_typevar(x) || k.is_typevar(y) {
+        return None;
+    }
+    if x == k.bottom {
+        return Some(true);
+    }
+    if y == k.bottom {
+        return Some(false);
+    }
+    if k.is_vararg(x) {
+        return if k.is_vararg(y) { None } else { Some(false) };
+    }
+    if is_intersect(k, y) {
+        let a = obvious_subtype(k, x, left(k, y), y0);
+        if a == Some(false) {
+            return a;
+        }
+        let b = obvious_subtype(k, x, right(k, y), y0);
+        if b == Some(false) {
+            return b;
+        }
+        return if a.is_some() && b.is_some() { Some(true) } else { None };
+    }
+    if is_intersect(k, x) {
+        return None;
+    }
+    if !k.is_type(x) || !k.is_type(y) {
+        return Some(egal(k, x, y));
+    }
+    if is_typeegal(k, x) {
+        let a = type_arg(k, x);
+        if is_typeegal(k, y) {
+            return Some(egal(k, a, type_arg(k, y)));
+        }
+        return if k.is_datatype(y) { obvious_subtype(k, k.tag(a), y, y0) } else { None };
+    }
+    if is_typeegal(k, y) {
+        return Some(false);
+    }
+    if k.is_union(x) {
+        return if obvious_subtype(k, left(k, x), y, y0) == Some(true) && obvious_subtype(k, right(k, x), y, y0) == Some(true) {
+            Some(true)
+        } else {
+            None
+        };
+    }
+    if k.is_union(y) {
+        return match obvious_subtype(k, x, left(k, y), y0) {
+            Some(true) => Some(true),
+            Some(false) => obvious_subtype(k, x, right(k, y), y0),
+            None => match obvious_subtype(k, x, right(k, y), y0) {
+                Some(true) => Some(true),
+                _ => None,
+            },
+        };
+    }
+    if x == any {
+        return Some(false);
+    }
+    if is_typeeq(k, y) && k.is_datatype(x) && x != k.known.typeofbottom {
+        let t0 = type_arg(k, y);
+        if k.is_typevar(t0) {
+            return if is_kind_or_anytype(k, x) { None } else { Some(false) };
+        }
+        if !is_typeeq(k, t0) {
+            return Some(false);
+        }
+    }
+    if !k.is_datatype(y) || !k.is_datatype(x) {
+        return None;
+    }
+    let name = k.type_name(y);
+    if k.type_name(x) != name {
+        let mut t = x;
+        while k.type_name(t) != name {
+            t = k.type_super(t);
+            if t == 0 {
+                return None;
+            }
+            if t == any {
+                return Some(false);
+            }
+        }
+        return match obvious_subtype(k, t, y, y0) {
+            Some(true) => Some(true),
+            _ => None,
+        };
+    }
+    let tuple = name == k.tuple_name;
+    if !tuple && k.type_flags(x) & HAS_FREE_TYPEVARS == 0 {
+        let wrapper = k.mem.ld(name + 48);
+        if obvious_subtype(k, wrapper, y, y0) == Some(true) {
+            return Some(true);
+        }
+    }
+    let mut uncertain = false;
+    let (npx, npy) = (nparams(k, x), nparams(k, y));
+    let (mut vx, mut vy) = (Va::None, Va::None);
+    let mut vxt = 0;
+    let (mut full_x, mut full_y) = (npx as i64, npy as i64);
+    if tuple {
+        if npx > 0 {
+            let xva = k.param(x, npx - 1);
+            vx = vararg_kind(k, xva);
+            if vx != Va::None {
+                vxt = va_elem(k, xva);
+                full_x -= 1;
+                if vx == Va::Int {
+                    full_x += long(k, va_num(k, xva));
+                }
+            }
+        }
+        if npy > 0 {
+            let yva = k.param(y, npy - 1);
+            vy = vararg_kind(k, yva);
+            if vy != Va::None {
+                full_y -= 1;
+                if vy == Va::Int {
+                    full_y += long(k, va_num(k, yva));
+                }
+            }
+        }
+        let fixed = |v: Va| v == Va::None || v == Va::Int;
+        if full_x != full_y || !fixed(vx) || !fixed(vy) {
+            if fixed(vy) && (fixed(vx) || vx == Va::Unbound || full_x > full_y || npx as i64 > full_y) {
+                return Some(false);
+            }
+            if full_x < full_y {
+                return Some(false);
+            }
+            uncertain = true;
+        }
+    } else if npx != npy {
+        return Some(false);
+    }
+    let fixed_y = if vy == Va::None { npy } else { npy - 1 };
+    let fixed_x = if vx == Va::None { npx } else { npx - 1 };
+    let mut i = 0;
+    while i < fixed_y {
+        let a = if i >= fixed_x { vxt } else { k.param(x, i) };
+        let b = k.param(y, i);
+        i += 1;
+        if tuple || k.is_typevar(b) {
+            match obvious_subtype(k, a, b, y0) {
+                Some(false) => return Some(false),
+                Some(true) => uncertain = uncertain || has_free(k, b),
+                None => uncertain = true,
+            }
+        } else if !obviously_egal(k, a, b) {
+            let free_b = has_free(k, b);
+            match obvious_subtype(k, a, b, y0) {
+                Some(false) => return Some(false),
+                Some(true) => uncertain = uncertain || free_b,
+                None => uncertain = true,
+            }
+            if free_b {
+                uncertain = true;
+            } else {
+                match obvious_subtype(k, b, a, y0) {
+                    Some(false) => return Some(false),
+                    Some(true) => uncertain = uncertain || has_free(k, a),
+                    None => uncertain = true,
+                }
+            }
+        }
+    }
+    let end = full_x;
+    if (i as i64) < end {
+        // what is left of x, against y's vararg
+        let nth = |i: u64| if vx != Va::None && i + 1 >= npx { vxt } else { k.param(x, i) };
+        let b = va_elem(k, k.param(y, i));
+        let var = k.is_typevar(b);
+        if var {
+            let body = find_var_body(k, y0, b);
+            if occurs_invariant(k, if body == 0 { y0 } else { body }, b) {
+                return None;
+            }
+        }
+        let mut a1 = nth(i);
+        if end > npy as i64 && var && is_leaf_typevar(k, b) && concrete_min(k, a1) > 1 {
+            return Some(false);
+        }
+        a1 = tag_of_pinned(k, a1);
+        while (i as i64) < end {
+            let a = nth(i);
+            if i > npy && var && is_leaf_typevar(k, b) {
+                let a2 = tag_of_pinned(k, a);
+                if !obviously_egal(k, a1, a2) {
+                    if is_concrete(k, a1) && obvious_subtype(k, a2, a1, y0) == Some(false)
+                        || is_concrete(k, a2) && obvious_subtype(k, a1, a2, y0) == Some(false)
+                    {
+                        return Some(false);
+                    }
+                    uncertain = true;
+                }
+            }
+            match obvious_subtype(k, a, b, y0) {
+                Some(false) => return Some(false),
+                Some(true) => uncertain = uncertain || has_free(k, b),
+                None => uncertain = true,
+            }
+            i += 1;
+            // the same vararg over and over
+            if vx != Va::None && i >= npx + 2 {
+                break;
+            }
+        }
+    }
+    if uncertain { None } else { Some(true) }
+}
+
+/// `might_intersect_concrete`
+fn might_intersect_concrete(k: &K, a: u64) -> bool {
+    let a = k.unwrap_unionall(a);
+    if k.is_typevar(a) || k.is_type_of(a) {
+        return true;
+    }
+    if k.is_union(a) {
+        return might_intersect_concrete(k, left(k, a)) || might_intersect_concrete(k, right(k, a));
+    }
+    if k.is_vararg(a) {
+        return might_intersect_concrete(k, va_elem(k, a));
+    }
+    if k.is_datatype(a) {
+        let tuple = is_tuple(k, a);
+        let n = nparams(k, a);
+        let mut i = 0;
+        while i < n {
+            let p = k.param(a, i);
+            if k.is_typevar(p) || tuple && (p == k.bottom || might_intersect_concrete(k, p)) {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+// ---- What the rest of the kernel calls
+
+impl K {
+    /// Finds the internal types that `Known` has no field for.
+    pub fn find_special_types(&mut self) {
+        if self.sub.anytype != 0 {
+            return;
+        }
+        // every kind is directly under `AnyType`
+        self.sub.anytype = self.type_super(self.known.datatype);
+        let core = self.roots.core;
+        for (name, at) in [("Intersect", 0), ("TypeApp", 1)] {
+            let s = self.sym(name);
+            if let Some(b) = self.find_binding(core, s) {
+                let p = self.mem.ld(b + 16);
+                let t = if p == 0 { 0 } else { self.mem.ld(p) };
+                if at == 0 {
+                    self.sub.intersect = t;
+                } else {
+                    self.sub.typeapp = t;
+                }
+            }
+        }
+    }
+
+    fn state(&mut self, envsz: usize) -> Box<St> {
+        let mut e = match self.sub.pool.pop() {
+            Some(e) => e,
+            None => Box::new(St::new()),
+        };
+        e.reset(envsz);
+        e
+    }
+
+    /// One full search from nothing, `forall_exists_subtype`; the values of the right side's outer variables go to `out`.
+    pub fn search(&mut self, a: u64, b: u64, out: Option<&mut Vec<u64>>) -> R<bool> {
+        if self.sub.anytype == 0 {
+            self.find_special_types();
+        }
+        self.sub.searches += 1;
+        let n = match &out {
+            Some(o) => o.len(),
+            None => 0,
+        };
+        let mut e = self.state(n);
+        e.closed_inputs = None;
+        e.inputs = [a, b];
+        let r = e.forall_exists(self, a, b, Pos::None);
+        if let Some(o) = out {
+            o.clear();
+            o.extend_from_slice(&e.envout);
+        }
+        self.sub.pool.push(e);
+        let r = r?;
+        self.settled(a, b)?;
+        Ok(r)
+    }
+
+    /// Gives up if some comparison on the way couldn't be made.
+    fn settled(&self, a: u64, b: u64) -> R<()> {
+        if self.sub.doubt.get() {
+            self.sub.doubt.set(false);
+            gave_up!("subtype: values that can't be compared, in {} and {}", self.show(a), self.show(b));
+        }
+        Ok(())
+    }
+
+    /// The answer for two plain `DataType`s, the right one without parameters: a walk up the supertypes.
+    #[inline(always)]
+    fn plain_subtype(&self, a: u64, b: u64) -> Option<bool> {
+        if self.tag(a) != self.known.datatype || self.tag(b) != self.known.datatype {
+            return None;
+        }
+        if self.svec_len(self.type_params(b)) != 0 || self.type_name(b) == self.tuple_name {
+            return None;
+        }
+        let any = self.known.any;
+        let mut t = a;
+        while t != any {
+            if t == b {
+                return Some(true);
+            }
+            t = self.type_super(t);
+            if t == 0 {
+                return None;
+            }
+        }
+        Some(false)
+    }
+
+    /// `jl_subtype`
+    pub fn subtype(&mut self, a: u64, b: u64) -> R<bool> {
+        if a == b || b == self.known.any || a == self.bottom {
+            return Ok(true);
+        }
+        if let Some(r) = self.plain_subtype(a, b) {
+            return Ok(r);
+        }
+        self.subtype_env(a, b, None)
+    }
+
+    /// `jl_subtype_env`: `out`, if given, has room for one value for each outer `where` of `b`. An entry stays 0 where C leaves NULL.
+    pub fn subtype_env(&mut self, a: u64, b: u64, out: Option<&mut Vec<u64>>) -> R<bool> {
+        if b == self.known.any || a == self.bottom {
+            return Ok(true);
+        }
+        if a == b || self.tag(a) == self.tag(b) && !self.is_datatype(b) && self.is_type(b) && struct_equiv(self, a, b) {
+            if let Some(o) = out {
+                let mut u = a;
+                let mut i = 0;
+                while i < o.len() && self.is_unionall(u) {
+                    let v = ua_var(self, u);
+                    u = ua_body(self, u);
+                    let c = constrains(self, v, u, true);
+                    o[i] = wrap_var(self, v, c);
+                    i += 1;
+                }
+            }
+            self.settled(a, b)?;
+            return Ok(true);
+        }
+        if is_typeapp(self, a) || is_typeapp(self, b) {
+            not_supported!("subtype: a TypeApp");
+        }
+        let wants_env = match &out {
+            Some(o) => o.len() > 0,
+            None => false,
+        };
+        let quick = obvious_subtype(self, a, b, b);
+        self.settled(a, b)?;
+        match quick {
+            Some(false) => Ok(false),
+            Some(true) if !wants_env => Ok(true),
+            _ => self.search(a, b, out),
+        }
+    }
+
+    /// `jl_types_equal`
+    pub fn types_equal(&mut self, a: u64, b: u64) -> R<bool> {
+        if a == b || self.tag(a) == self.tag(b) && struct_equiv(self, a, b) {
+            return Ok(true);
+        }
+        let differ = obviously_unequal(self, a, b);
+        self.settled(a, b)?;
+        if differ {
+            return Ok(false);
+        }
+        let (mut a, mut b) = (a, b);
+        if self.is_datatype(a) && !is_concrete(self, b) {
+            (a, b) = (b, a);
+        }
+        let quick = |k: &K, a: u64, b: u64| if b == k.known.any || a == k.bottom { Some(true) } else { obvious_subtype(k, a, b, b) };
+        let ab = quick(self, a, b);
+        let ba = if ab == Some(false) { None } else { quick(self, b, a) };
+        self.settled(a, b)?;
+        if ab == Some(false) || ba == Some(false) {
+            return Ok(false);
+        }
+        if ab.is_none() && !self.search(a, b, None)? {
+            return Ok(false);
+        }
+        Ok(ba.is_some() || self.search(b, a, None)?)
+    }
+
+    /// `jl_egal` of two types.
+    pub fn egal_types(&self, a: u64, b: u64) -> bool {
+        egal(self, a, b)
+    }
+
+    /// `jl_isa`
+    pub fn isa(&mut self, v: Val, t: u64) -> R<bool> {
+        if t == self.known.any || v.t == t {
+            return Ok(true);
+        }
+        if self.is_kind(v.t) {
+            return self.isa_type(v.w, v.t, t);
+        }
+        if self.is_datatype(t) {
+            if self.type_flags(t) & IS_CONCRETE != 0 {
+                return Ok(false);
+            }
+            if let Some(r) = self.plain_subtype(v.t, t) {
+                return Ok(r);
+            }
+        } else if self.is_unionall(t) && self.mem.ld(self.type_name(v.t) + 48) == t {
+            return Ok(true);
+        }
+        self.subtype(v.t, t)
+    }
+
+    /// The part of `jl_isa` for a value `x` that is itself a type, of kind `kind`.
+    fn isa_type(&mut self, x: u64, kind: u64, t: u64) -> R<bool> {
+        if self.sub.anytype == 0 {
+            self.find_special_types();
+        }
+        if t == self.sub.anytype || t == self.known.type_ {
+            return Ok(true);
+        }
+        if is_typeapp(self, t) {
+            not_supported!("isa: a TypeApp");
+        }
+        if has_free(self, x) {
+            return if is_concrete(self, t) { Ok(false) } else { self.subtype(kind, t) };
+        }
+        if is_concrete(self, t) {
+            return Ok(false);
+        }
+        if is_typeeq(self, t) {
+            return self.types_equal(x, type_arg(self, t));
+        }
+        if is_typeegal(self, t) {
+            return Ok(egal(self, x, type_arg(self, t)));
+        }
+        let t2 = self.unwrap_unionall(t);
+        if is_typeeq(self, t2) {
+            let mut p = type_arg(self, t2);
+            if self.is_typevar(p) {
+                if var_lb(self, p) == self.bottom {
+                    while self.is_typevar(p) {
+                        p = var_ub(self, p);
+                    }
+                    if !has_free(self, p) {
+                        return self.subtype(x, p);
+                    }
+                } else if var_ub(self, p) == self.known.any {
+                    while self.is_typevar(p) {
+                        p = var_lb(self, p);
+                    }
+                    if !has_free(self, p) {
+                        return self.subtype(p, x);
+                    }
+                }
+            }
+        } else if self.is_datatype(t2) {
+            return self.subtype(kind, t);
+        }
+        if self.subtype(kind, t)? {
+            return Ok(true);
+        }
+        if has_identity_part(self, t2) {
+            let w = wrap_egal(self, x);
+            return self.subtype(w, t);
+        }
+        Ok(false)
+    }
+
+    /// `jl_has_empty_intersection`
+    pub fn has_empty_intersection(&mut self, a: u64, b: u64) -> R<bool> {
+        let r = self.intersect_types(a, b, true)?;
+        Ok(r == self.bottom)
+    }
+
+    /// Whether a call with this tuple of lookup types is under a signature (`jl_subtype_matching`), and then the values of the
+    /// signature's static parameters, as a simple vector: a value; or `svec(variable, whether every call pins it)`.
+    pub fn match_type(&mut self, call: u64, sig: u64) -> R<Option<u64>> {
+        let mut n = 0;
+        let mut s = sig;
+        while self.is_unionall(s) {
+            n += 1;
+            s = ua_body(self, s);
+        }
+        let mut env = vec![0; n];
+        if !self.subtype_env(call, sig, Some(&mut env))? {
+            return Ok(None);
+        }
+        // C's `jl_type_intersection_env_s`: with a value missing, all are the variables themselves
+        if env.contains(&0) {
+            let mut i = 0;
+            let mut s = sig;
+            while i < n {
+                let v = ua_var(self, s);
+                s = ua_body(self, s);
+                let c = constrains(self, v, s, true);
+                env[i] = wrap_var(self, v, c);
+                i += 1;
+            }
+        }
+        Ok(Some(self.svec(&env)))
+    }
+
+    /// The same for a call given by its lookup types.
+    pub fn match_signature(&mut self, call: &[u64], sig: u64) -> R<Option<u64>> {
+        let t = self.call_type(call);
+        self.match_type(t, sig)
+    }
+
+    /// The tuple type of a call's lookup types: a type of its own, not one that `apply_type` would find.
+    pub fn call_type(&mut self, call: &[u64]) -> u64 {
+        let ps = self.svec(call);
+        let mut concrete = true;
+        let mut free = false;
+        for p in call {
+            concrete = concrete && is_concrete(self, *p);
+            free = free || has_free(self, *p);
+        }
+        let any = self.known.any;
+        let t = self.mem.alloc(self.known.datatype, 56);
+        self.mem.st(t, self.tuple_name);
+        self.mem.st(t + 8, any);
+        self.mem.st(t + 16, ps);
+        let flags = if concrete { IS_CONCRETE } else { 0 } | if free { HAS_FREE_TYPEVARS } else { 0 } | HAS_CONCRETE_SUBTYPE | MAYBE_SUBTYPE_OF_CACHE | IS_DISPATCH_TUPLE;
+        self.mem.st(t + 48, flags << 32);
+        t
+    }
+}
+
+/// `jl_has_intersect_type_not_kind`: whether `t` may hold a type by its identity.
+fn has_identity_part(k: &K, t: u64) -> bool {
+    let t = k.unwrap_unionall(t);
+    if t == k.known.any || k.is_type_of(t) {
+        return true;
+    }
+    if k.is_union(t) {
+        return has_identity_part(k, left(k, t)) || has_identity_part(k, right(k, t));
+    }
+    k.is_typevar(t) && has_identity_part(k, var_ub(k, t))
+}
+
+/// `jl_wrap_TypeEgal`
+pub fn wrap_egal(k: &mut K, t: u64) -> u64 {
+    if t == k.bottom {
+        return k.known.typeofbottom;
+    }
+    let w = k.mem.alloc(k.known.typeegal, 8);
+    k.mem.st(w, t);
+    w
+}
+
+// ---- Intersection
+
+impl St {
+    fn var_by_bounds(&self, k: &K, a: u64, b: u64) -> bool {
+        self.compareto(k, a, b, -1) || self.compareto(k, b, a, 1)
+    }
+
+    /// `compareto_var`
+    fn compareto(&self, k: &K, x: u64, y: u64, cmp: i32) -> bool {
+        if x == y {
+            return true;
+        }
+        if !k.is_typevar(x) {
+            return false;
+        }
+        let (lb, ub) = match self.find(x) {
+            (Some(i), _) => (self.vars[i].lb, self.vars[i].ub),
+            (None, true) => (var_lb(k, x), var_ub(k, x)),
+            _ => return false,
+        };
+        (cmp > 0 || self.compareto(k, ub, y, cmp)) && (cmp < 0 || self.compareto(k, lb, y, cmp))
+    }
+
+    fn intersect_aside(&mut self, k: &mut K, x: u64, y: u64, depth: i32) -> R<u64> {
+        gave_up!("intersection inside a search")
     }
 }
 
 impl K {
-    pub fn subtype(&mut self, a: u64, b: u64) -> R<bool> {
-        not_supported!("stub")
+    /// `intersect_types`
+    pub fn intersect_types(&mut self, x: u64, y: u64, emptiness_only: bool) -> R<u64> {
+        if obviously_disjoint(self, x, y, false) {
+            return Ok(self.bottom);
+        }
+        if self.subtype(x, y)? {
+            return Ok(x);
+        }
+        if self.subtype(y, x)? {
+            return Ok(y);
+        }
+        gave_up!("the intersection of {} and {}", self.show(x), self.show(y))
     }
 
-    pub fn types_equal(&mut self, a: u64, b: u64) -> R<bool> {
-        not_supported!("stub")
-    }
-
-    pub fn isa(&mut self, v: Val, t: u64) -> R<bool> {
-        not_supported!("stub")
+    /// `jl_type_intersection`
+    pub fn intersect(&mut self, a: u64, b: u64) -> R<u64> {
+        self.intersect_types(a, b, false)
     }
 }
