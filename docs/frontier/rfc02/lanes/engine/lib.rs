@@ -12,7 +12,7 @@ pub struct Arr { p: *mut u8, len: usize }
 pub struct Machine {
     code: Vec<[u32; 8]>, t: Vec<F>, r: Vec<*mut u64>, own: Vec<*mut u64>, arr: Vec<Arr>, _cells: Vec<u64>, saved: Vec<(usize, *mut u64)>,
     /// The lanes: how many, which are live (0: all), and their numbers in the block and in the region around (null: their own).
-    n: usize, live: usize, bids: *const u64, cids: *const u64, inner: bool, leaving: [u64; W],
+    n: usize, live: usize, bids: *const u64, cids: *const u64, inner: bool, leaving: [u64; W], gone: Vec<(u32, u32)>,
     /// The first event of the block in Julia's order: its lane, its place in the turn, what it is.
     ev: bool, ev_lane: usize, ev_seq: u32, ev_fail: bool, ev_k: u32, lane: usize,
     /// Old contents of what a block has stored before its end.
@@ -184,21 +184,18 @@ impl Machine {
                 C::LVB => {
                     let live = self.live as u32; let mut any = 0; let mut rest = 0;
                     for w in 0..W { let x = self.bits(live)[w]; let y = if i[1] == 0 { x } else if i[2] != 0 { x & self.bits(i[1])[w] } else { x & !self.bits(i[1])[w] }; self.leaving[w] = y; any |= y; rest |= x & !y; }
-                    if any != 0 { self.run(pc, i[3] as usize); let gone = self.leaving; let b = self.bits_mut(live); for w in 0..W { b[w] &= !gone[w]; } if rest == 0 { return LEFT; } }
+                    if any != 0 {
+                        self.gone.clear(); let c = self.cids;
+                        for w in 0..W { let mut x = self.leaving[w]; while x != 0 { let l = w * 64 + x.trailing_zeros() as usize; x &= x - 1; self.gone.push((l as u32, if c.is_null() { l as u32 } else { *c.add(l) as u32 })); } }
+                        self.run(pc, i[3] as usize); let gone = self.leaving; let b = self.bits_mut(live); for w in 0..W { b[w] &= !gone[w]; } if rest == 0 { return LEFT; } }
                     pc = i[3] as usize;
                 }
                 C::CAPV | C::CAPS | C::CAPB | C::CAPK => {
-                    let (d, v) = (self.r[i[1] as usize], self.r[i[2] as usize]); let c = self.cids; let mut w = 0;
-                    while w * 64 < self.n {
-                        let mut x = self.leaving[w];
-                        while x != 0 {
-                            let l = w * 64 + x.trailing_zeros() as usize; x &= x - 1;
-                            let to = if c.is_null() { l } else { *c.add(l) as usize };
-                            if op == C::CAPV as u32 { *d.add(to) = *v.add(l); } else if op == C::CAPS as u32 { *d.add(to) = *v; }
-                            else { let bit = if op == C::CAPK as u32 { 1 } else { *v.add(l / 64) >> (l % 64) & 1 }; let q = d.add(to / 64); *q = *q & !(1 << (to % 64)) | bit << (to % 64); }
-                        }
-                        w += 1;
-                    }
+                    let (d, v) = (self.r[i[1] as usize], self.r[i[2] as usize]);
+                    if op == C::CAPV as u32 { for &(l, to) in &self.gone { *d.add(to as usize) = *v.add(l as usize); } }
+                    else if op == C::CAPS as u32 { for &(_, to) in &self.gone { *d.add(to as usize) = *v; } }
+                    else if op == C::CAPK as u32 { if self.cids.is_null() { for w in 0..W { *d.add(w) |= self.leaving[w]; } } else { for &(_, to) in &self.gone { *d.add(to as usize / 64) |= 1 << (to % 64); } } }
+                    else { for &(l, to) in &self.gone { let (l, to) = (l as usize, to as usize); let bit = *v.add(l / 64) >> (l % 64) & 1; let q = d.add(to / 64); *q = *q & !(1 << (to % 64)) | bit << (to % 64); } }
                 }
                 C::LASTV => { let x = *self.r[i[2] as usize].add(self.n - 1); self.set(i[1], x); }
                 C::LASTB => { let l = self.n - 1; let x = self.bits(i[2])[l / 64] >> (l % 64) & 1; self.set(i[1], x); }
@@ -312,6 +309,7 @@ impl Machine {
             }
             if i[6] >> 31 == 1 { self.r[x] = self.own[x]; }
             let d = self.r[x];
+            if by == 16 && w == 8 { ops::every_other(p as *const u64, d, n); return; }
             macro_rules! go { ($t:ty) => {{ let mut l = 0; if by == w as i64 { let q = p as *const $t; while l < n { *d.add(l) = q.add(l).read_unaligned() as u64; l += 1; } } else { while l < n { *d.add(l) = (p.offset(by as isize * l as isize) as *const $t).read_unaligned() as u64; l += 1; } } }}; }
             match w { 8 => go!(u64), 4 => go!(u32), 2 => go!(u16), _ => go!(u8) }
             return;
@@ -475,7 +473,7 @@ pub unsafe extern "C" fn lanes_new(code: *const u32, len: usize, ns: usize, nb: 
     let at = base.add((ns + 7) / 8 * 8); for k in 0..nb { r.push(at.add(k * W)); }
     let at = at.add(nb * W); for k in 0..nv { r.push(at.add(k * gap)); }
     Box::into_raw(Box::new(Machine { code, t: ops::table().0, own: r.clone(), r, arr: vec![Arr { p: std::ptr::null_mut(), len: 0 }; na], _cells: cells, saved: Vec::new(),
-        n: 1, live: 0, bids: std::ptr::null(), cids: std::ptr::null(), inner: false, leaving: [0; W], ev: false, ev_lane: 0, ev_seq: 0, ev_fail: false, ev_k: 0, lane: 0, amask: [0; W], apacked: false, aall: false,
+        n: 1, live: 0, bids: std::ptr::null(), cids: std::ptr::null(), inner: false, leaving: [0; W], gone: Vec::with_capacity(B), ev: false, ev_lane: 0, ev_seq: 0, ev_fail: false, ev_k: 0, lane: 0, amask: [0; W], apacked: false, aall: false,
         log: Vec::new(), logging: false, clash: false, ranges: vec![Range::default(); na], site: 0 }))
 } }
 /// Runs it. Numbers `first ..` are the inputs. Gives 0, or 1 + the place where it failed or gave up.

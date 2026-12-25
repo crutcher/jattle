@@ -56,6 +56,40 @@ function deepest(p, args)
     end
     s
 end
+# Two numbers are less, equal, greater or unordered (bits 1, 2, 4, 8). A comparison holds for some of the four, so `and`, `or` and `not` of
+# comparisons of the same two numbers are again one comparison, or the opposite of one.
+const HOLDS = Dict(:lt => 1, :le => 3, :eq => 2, :ne => 13)
+"(kind, a, b, when it holds) for a comparison of floats or its opposite; `b == 0` if it only asks whether `a` is a NaN."
+function compares(p, i)
+    x = p.n[i]; neg = x.op === :bnot; neg && (x = p.n[x.args[1]]); s = string(x.op)
+    length(s) == 3 && s[1] in "fh" && haskey(HOLDS, Symbol(s[2:3])) || return nothing
+    a, b = x.args; m = HOLDS[Symbol(s[2:3])]
+    if a == b; m = m & 10; m = m == 2 ? 7 : m == 8 ? 8 : return nothing; return (s[1], a, 0, neg ? 15 - m : m); end
+    if isconst(p, a) && !isconst(p, b) || isconst(p, a) == isconst(p, b) && a > b; a, b = b, a; m = m & 10 | (m & 1) << 2 | (m & 4) >> 2; end
+    (s[1], a, b, neg ? 15 - m : m)
+end
+isnumber(p, k, i) = isconst(p, i) && (k == 'f' ? !isnan(reinterpret(Float64, cval(p, i))) : !isnan(reinterpret(Float32, cval(p, i) % UInt32)))
+function combined(p, op, i, j)
+    x = compares(p, i); x === nothing && return nothing; y = compares(p, j); y === nothing && return nothing
+    x[1] == y[1] && x[2] == y[2] || return nothing
+    (k, a, b, m) = x; (_, _, c, n) = y
+    b == c || b == 0 && isnumber(p, k, c) || c == 0 && isnumber(p, k, b) || return nothing
+    b = max(b, c); m = op === :band ? m & n : m | n
+    m == 0 && return bool(p, false); m == 15 && return bool(p, true)
+    cmp(o, u, v) = put(p, P(Symbol(k, o), [u, v], nothing, true, deepest(p, [u, v]))); non(u) = put(p, P(:bnot, [u], nothing, true, p.n[u].scope))
+    b == 0 && return m == 8 ? cmp(:ne, a, a) : m == 7 ? cmp(:eq, a, a) : nothing
+    m == 1 ? cmp(:lt, a, b) : m == 3 ? cmp(:le, a, b) : m == 2 ? cmp(:eq, a, b) : m == 13 ? cmp(:ne, a, b) : m == 4 ? cmp(:lt, b, a) : m == 6 ? cmp(:le, b, a) :
+        m == 14 ? non(cmp(:lt, a, b)) : m == 12 ? non(cmp(:le, a, b)) : m == 11 ? non(cmp(:lt, b, a)) : m == 9 ? non(cmp(:le, b, a)) : m == 8 && isnumber(p, k, b) ? cmp(:ne, a, a) : m == 7 && isnumber(p, k, b) ? cmp(:eq, a, a) : nothing
+end
+"The same, looking also one step into `a & (b & c)`."
+function joined(p, op, i, j)
+    r = combined(p, op, i, j); r === nothing || return r
+    for (u, v) in ((i, j), (j, i)); x = p.n[u]; x.op === op || continue
+        for (s, t) in ((x.args[1], x.args[2]), (x.args[2], x.args[1])); r = combined(p, op, s, v); r === nothing || return mk(p, op, [t, r], true); end
+    end
+    nothing
+end
+
 function mk(p, op::Symbol, args::Vector{Int}, isbool=false, imm=nothing)
     if length(args) == 2 && !isbool && all(a -> isconst(p, a), args)
         x = fold1(op, cval(p, args[1]), cval(p, args[2])); x === nothing || return num(p, x)
@@ -74,6 +108,12 @@ function mk(p, op::Symbol, args::Vector{Int}, isbool=false, imm=nothing)
         op === :mul && c == 1 && return args[1]
         op === :mul && count_ones(c) == 1 && return mk(p, :shl, [args[1], num(p, UInt64(trailing_zeros(c)))])
     end
+    if op in (:and, :or) && args[1] == args[2]; return args[1]; end
+    if op === :select
+        c, a, b = args; a == b && return a
+        isconst(p, c) && return cval(p, c) == 1 ? a : b
+        p.n[c].op === :bnot && return mk(p, :select, [p.n[c].args[1], b, a])
+    end
     if op === :b2i       # a Bool in memory is 0 or 1 already
         a = p.n[args[1]]; a.op === :ne && isconst(p, a.args[2]) && cval(p, a.args[2]) == 0 && width(p, a.args[1]) <= 1 && return a.args[1]
     end
@@ -82,6 +122,8 @@ function mk(p, op::Symbol, args::Vector{Int}, isbool=false, imm=nothing)
         isconst(p, a) && return (cval(p, a) == 1) == one ? b : a
         isconst(p, b) && return (cval(p, b) == 1) == one ? a : b
         a == b && return a
+        haskey(ENV, "NOJOIN") || (r = joined(p, op, a, b); r === nothing || return r)
+        a > b && (args = [b, a])
     elseif op === :bnot
         isconst(p, args[1]) && return bool(p, cval(p, args[1]) == 0)
         p.n[args[1]].op === :bnot && return p.n[args[1]].args[1]
@@ -197,7 +239,19 @@ function guard(p, c::Cube)
         if isconst(p, j); (cval(p, j) == 1) == want || return nothing; continue; end
         (j, want) in out || push!(out, (j, want))
     end
-    out
+    again = true
+    while again
+        again = false
+        for i in 1:length(out), j in i+1:length(out)
+            both = [w ? n : mk(p, :bnot, [n], true) for (n, w) in (out[i], out[j])]
+            r = combined(p, :band, both...); r === nothing && continue
+            deleteat!(out, (i, j)); want = true
+            while p.n[r].op === :bnot; r = p.n[r].args[1]; want = !want; end
+            if isconst(p, r); (cval(p, r) == 1) == want || return nothing; else (r, want) in out || push!(out, (r, want)); end
+            again = true; break
+        end
+    end
+    sort!(out)
 end
 
 function program(u::Unit, top::Int, outs::Vector{Int}, assume=())

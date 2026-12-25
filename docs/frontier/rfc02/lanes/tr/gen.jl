@@ -49,8 +49,9 @@ mutable struct G
     dirty::Bool
     base::Int                                # the scopes below serial code
     busy::Set{Int}                           # selects that are being made
+    within::Vector{Set{Int}}                 # the operations of the branches that are being written
 end
-G(p, names, B) = G(p, names, [], B, Dict(), Dict(), Set(), [], Dict(), Set(), Set(), Dict(), [Dict()], [Dict()], [:uniform], [0], 0, Dict(), Dict(), [], [], [], Set(), Dict(), Dict(), Dict(), false, false, 0, Set())
+G(p, names, B) = G(p, names, [], B, Dict(), Dict(), Set(), [], Dict(), Set(), Set(), Dict(), [Dict()], [Dict()], [:uniform], [0], 0, Dict(), Dict(), [], [], [], Set(), Dict(), Dict(), Dict(), false, false, 0, Set(), [])
 
 node(g, i) = g.p.n[i]
 loop(g, l) = g.p.loops[l]
@@ -385,6 +386,7 @@ function chainof(g, i, ops, left)
     ([a, b], Any[(o, 0)])
 end
 
+const DUP = Dict{Int,Any}()
 packed(g) = :masked in g.mode || :arm in g.mode       # a lane's place in a column isn't its number
 "Roughly, what an operation costs on a lane, in units of a simple one."
 weight(x) = x.op in (:const, :input, :dim, :phi, :out, :which) ? 0 : x.op in (:sdiv, :udiv, :srem, :urem) ? 3 : x.op in (:mul, :load, :fsqrt) ? 2 : x.bool && x.op in (:band, :bor, :bxor, :bnot) ? 0.2 : 1
@@ -399,7 +401,7 @@ function arms!(g, i)
     below_(j) = (seen = Set{Int}(); work = copy(node(g, j).args); while !isempty(work); a = pop!(work); a in seen && continue; push!(seen, a); node(g, a).op === :phi || append!(work, node(g, a).args); end; seen)
     down = Dict(i => below_(i))
     for j in sort(collect(keys(g.uses[end])))
-        x = node(g, j); j != i && x.op === :select && x.args[1] == c && good(j) && ready(g, j) || continue
+        x = node(g, j); j != i && x.op === :select && x.args[1] == c && good(j) && (isempty(g.within) || j in g.within[end]) && ready(g, j) || continue
         d = below_(j); any(s -> s in d || j in down[s], S) && continue
         push!(S, j); down[j] = d
     end
@@ -426,18 +428,18 @@ function arms!(g, i)
     ds = Dict{Int,R}(s => new(g, :v) for s in S)
     if uniform
         for (side, want) in ((2, 1), (3, 0))
-            at = out!(g, "UIF", m, want, 0); push!(g.scopes, Dict())
+            at = out!(g, "UIF", m, want, 0); push!(g.scopes, Dict()); push!(g.within, A[side-1].nodes)
             for s in S; (r, one) = operand(g, node(g, s).args[side]); out!(g, fam(g, one ? "splat" : "copy"), ds[s], r); end
-            pop!(g.scopes); patch!(g, at, 4, here(g)); push!(g.spans, (at, here(g) - 1, 0.5))
+            pop!(g.within); pop!(g.scopes); patch!(g, at, 4, here(g)); push!(g.spans, (at, here(g) - 1, 0.5))
         end
     else
         # The costlier side first: if everybody takes it, nothing else happens. A cheap side is made for all, and kept where it is wanted.
         for (side, want) in (A[1].costly ? ((2, 1), (3, 0)) : ((3, 0), (2, 1)))
             a = A[side-1]
             idx = new(g, :v); at = out!(g, "ARM", 0, m, want, 0, idx)
-            push!(g.scopes, Dict()); push!(g.mode, a.costly ? :arm : g.mode[end]); push!(g.cur, here_); push!(g.uses, g.uses[end])
+            push!(g.scopes, Dict()); push!(g.mode, a.costly ? :arm : g.mode[end]); push!(g.cur, here_); push!(g.uses, g.uses[end]); push!(g.within, a.nodes)
             for s in S; (r, one) = operand(g, node(g, s).args[side]); out!(g, "SCAT", ds[s], r, idx, one ? 1 : 0); end
-            patch!(g, at, 5, here(g)); pop_!(g)
+            patch!(g, at, 5, here(g)); pop_!(g); pop!(g.within)
             moved = R[]
             others = [node(g, s).args[side] for s in S if !(node(g, s).args[side] in a.nodes)]
             a.costly && for v in unique([a.inputs; others])
@@ -467,7 +469,7 @@ function col(g, i; into=nothing)
     end
     :arm in g.mode && inside(g.p, x.scope, g.B) && haskey(g.groupof, i) && error("a serial value inside a branch")
     if haskey(g.groupof, i); group!(g, g.groupof[i]); r = find(g, i); r === nothing && error("a serial value has no column: %$i $(x.op)"); return r; end
-    op = x.op
+    op = x.op; haskey(ENV, "DUP") && push!(get!(DUP, i, []), (copy(g.mode), length(g.code), g.cur[end], x.scope))
     if op === :load
         a, off, esz, _, w = x.imm; j = x.args[1]; kj = kindof(g, j); kj === :A && packed(g) && (kj = :V)
         if kj === :V; c = col(g, j); d = new(g, :v); out!(g, "LDG", d, a, c, esz, off, w)

@@ -153,6 +153,12 @@ unsafe fn sel<const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsa
 } }
 
 #[inline(always)] pub unsafe fn all_below(x: *const u64, n: u64) -> bool { unsafe { (x as *const U).read_unaligned().simd_lt(U::splat(n)).all() } }
+/// `d[l] = p[2 l]`. The last few go one by one, so that nothing past the last is read.
+pub unsafe fn every_other(p: *const u64, d: *mut u64, n: usize) { unsafe {
+    let mut q = 0;
+    while q + L < n { let (a, b) = ((p.add(2 * q) as *const U).read_unaligned(), (p.add(2 * q + L) as *const U).read_unaligned()); (d.add(q) as *mut U).write_unaligned(simd_swizzle!(a, b, [0, 2, 4, 6, 8, 10, 12, 14])); q += L; }
+    while q < n { *d.add(q) = *p.add(2 * q); q += 1; }
+} }
 /// `d = v` where the bit is set
 pub unsafe fn blend(d: *mut u64, v: *const u64, one: bool, m: &[u64; W], n: usize) { unsafe {
     let m = m.as_ptr() as *const u8; let mut q = 0;
