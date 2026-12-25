@@ -49,11 +49,48 @@ class FakeProject:
         self.iterations = [{"id": f"it{k}", "title": f"Iteration {k}", "startDate": f"2027-01-{7 * k:02d}",
                             "duration": 14} for k in range(1, iterations + 1)]
         self.refuse = refuse_new_iterations
-        self.writes = 0
+        # `writes`: the values and other changes written; `requests`: the mutations sent (a batch of
+        # values is one); `whole_reads`: the reads of every item of the project.
+        self.writes = self.requests = self.whole_reads = 0
         # Each issue's comments, as `threads` gives them, and its body; the account `gh` runs as.
         self.thread, self.bodies, self.login, self.next_id = {}, {}, "crutcher", 1000
         self.after_comment = None  # called after each posted comment: another agent's claim, say
         schedule.VIEWER.clear()
+
+    def pr_node(self, p):
+        """A pull request's project item, with its content, as the queries ask for it."""
+        return {"id": p["id"], "status": {"name": p["status"]} if p["status"] else None,
+                "agent": {"text": p["agent"]} if p["agent"] else None,
+                "content": {"id": f"C{p['number']}", "number": p["number"], "title": f"PR {p['number']}",
+                            "state": p["state"], "url": f"p/{p['number']}", "createdAt": "2027-01-01T00:00:00Z",
+                            "updatedAt": None, "mergeable": "MERGEABLE", "baseRefName": p["base"],
+                            "headRefName": p["head"], "author": {"login": p["author"]},
+                            "labels": {"nodes": [{"name": l} for l in p["labels"]]},
+                            "commits": {"nodes": [{"commit": {"committedDate": "2027-01-01T00:00:00Z"}}]}}}
+
+    def issue_node(self, i):
+        """An issue's project item, with its content, as the queries ask for it."""
+        by_number = {j["number"]: j for j in self.items}
+        it = next((it for it in self.iterations if it["id"] == i["iteration"]), None)
+        return {"id": i["id"], "rank": None if i["rank"] is None else {"number": float(i["rank"])},
+                "iteration": {"title": it["title"], "iterationId": it["id"], "startDate": it["startDate"]} if it else {},
+                "kind": {"name": i["kind"]} if i["kind"] else None,
+                "status": {"name": i["status"]} if i["status"] else None,
+                "agent": {"text": i["agent"]} if i["agent"] and self.agent_field else None,
+                "claimable": ({"name": i.get("claimable")} if i.get("claimable") and self.claimable_options is not None
+                              else None),
+                "content": {"id": f"C{i['number']}", "number": i["number"], "title": f"Issue {i['number']}",
+                            "state": i["state"], "url": f"u/{i['number']}", "updatedAt": i["updated"],
+                            "issueType": {"name": i["type"]} if i["type"] else None,
+                            "milestone": {"title": i["milestone"]} if i["milestone"] else None,
+                            "labels": {"nodes": [{"name": l} for l in
+                                                 (["epic"] if i["epic"] else ["bug"]) + i["labels"]]},
+                            "closedByPullRequestsReferences": {"nodes": [
+                                {"number": n, "state": st, "updatedAt": t} for n, st, t in i["prs"]]},
+                            "blockedBy": {"nodes": [
+                                {"number": b, "state": by_number[b]["state"] if b in by_number else "OPEN",
+                                 "repository": {"nameWithOwner": f"{schedule.OWNER}/{schedule.REPO}"}}
+                                for b in i["blockers"]]}}}
 
     def post(self, number, body, author=None, at=None):
         """Adds a comment to issue `number`'s thread; returns its id."""
@@ -90,43 +127,31 @@ class FakeProject:
                       if self.claimable_options is not None else []),
                     {}]}}]}}}
         if "items(first" in query and "on PullRequest" in query:
-            return {"node": {"items": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
-                {"id": p["id"], "status": {"name": p["status"]} if p["status"] else None,
-                 "agent": {"text": p["agent"]} if p["agent"] else None,
-                 "content": {"id": f"C{p['number']}", "number": p["number"], "title": f"PR {p['number']}",
-                             "state": p["state"], "url": f"p/{p['number']}", "createdAt": "2027-01-01T00:00:00Z",
-                             "updatedAt": None, "mergeable": "MERGEABLE", "baseRefName": p["base"],
-                             "headRefName": p["head"], "author": {"login": p["author"]},
-                             "labels": {"nodes": [{"name": l} for l in p["labels"]]},
-                             "commits": {"nodes": [{"commit": {"committedDate": "2027-01-01T00:00:00Z"}}]}}}
-                for p in self.prs]}}}
+            self.whole_reads += 1
+            return {"node": {"items": {"pageInfo": {"hasNextPage": False, "endCursor": None},
+                                       "nodes": [self.pr_node(p) for p in self.prs]}}}
+        if "items(last: 1" in query:
+            return {"node": {"items": {"nodes": [{"id": self.items[-1]["id"]}] if self.items else []}}}
         if "items(first" in query:
-            by_number = {i["number"]: i for i in self.items}
-            by_id = {it["id"]: it for it in self.iterations}
-
-            def iteration(i):
-                it = by_id.get(i["iteration"])
-                return {"title": it["title"], "iterationId": it["id"], "startDate": it["startDate"]} if it else {}
-
-            return {"node": {"items": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
-                {"id": i["id"], "rank": None if i["rank"] is None else {"number": float(i["rank"])},
-                 "iteration": iteration(i), "kind": {"name": i["kind"]} if i["kind"] else None,
-                 "status": {"name": i["status"]} if i["status"] else None,
-                 "agent": {"text": i["agent"]} if i["agent"] and self.agent_field else None,
-                 "claimable": ({"name": i.get("claimable")} if i.get("claimable") and self.claimable_options is not None
-                               else None),
-                 "content": {"id": f"C{i['number']}", "number": i["number"], "title": f"Issue {i['number']}",
-                             "state": i["state"], "url": f"u/{i['number']}", "updatedAt": i["updated"],
-                             "issueType": {"name": i["type"]} if i["type"] else None,
-                             "milestone": {"title": i["milestone"]} if i["milestone"] else None,
-                             "labels": {"nodes": [{"name": l} for l in
-                                                  (["epic"] if i["epic"] else ["bug"]) + i["labels"]]},
-                             "closedByPullRequestsReferences": {"nodes": [
-                                 {"number": n, "state": st, "updatedAt": t} for n, st, t in i["prs"]]},
-                             "blockedBy": {"nodes": [
-                                 {"number": b, "state": by_number[b]["state"] if b in by_number else "OPEN",
-                                  "repository": {"nameWithOwner": f"{schedule.OWNER}/{schedule.REPO}"}}
-                                 for b in i["blockers"]]}}} for i in self.items]}}}
+            self.whole_reads += 1
+            return {"node": {"items": {"pageInfo": {"hasNextPage": False, "endCursor": None},
+                                       "nodes": [self.issue_node(i) for i in self.items]}}}
+        if "projectItems(first" in query:
+            # `item_rows`: the items asked for, each with its content's fields and its project item.
+            out = {}
+            for n in map(int, re.findall(r"\bn(\d+): issueOrPullRequest", query)):
+                issue = next((i for i in self.items if i["number"] == n), None)
+                pr = next((p for p in self.prs if p["number"] == n), None)
+                node = self.issue_node(issue) if issue else self.pr_node(pr) if pr else None
+                if node is None:
+                    # An issue that exists outside the project, as one just filed.
+                    out[f"n{n}"] = {"id": f"C{n}", "number": n, "title": f"Issue {n}", "state": "OPEN", "url": f"u/{n}",
+                                    "projectItems": {"nodes": [{"id": "X", "project": {"id": "P"}}]}}
+                    continue
+                content = node.pop("content")
+                out[f"n{n}"] = {**content, "projectItems": {"nodes": [
+                    {"id": "X", "project": {"id": "P"}}, {**node, "project": {"id": "P1"}}]}}
+            return {"repository": out}
         if "viewer" in query:
             return {"viewer": {"login": self.login}}
         if "search(" in query:
@@ -141,6 +166,21 @@ class FakeProject:
             return {"repository": {"labels": {"nodes": [dict(l) for l in self.repo_labels.values()]}}}
         if "repository(" in query:
             return {"repository": {"issue": {"id": f"C{v['n']}"}}}
+        self.requests += 1
+        batch = re.findall(r'm\d+: updateProjectV2ItemFieldValue\(input: \{projectId: \$p, itemId: "([^"]*)", '
+                           r'fieldId: "([^"]*)", value: \{(number|iterationId): ("[^"]*"|[-0-9.]+)\}\}\)', query)
+        if batch:
+            assert len(batch) == query.count("updateProjectV2ItemFieldValue") <= schedule.BATCH, query
+            for item_id, field, kind, value in batch:
+                self.writes += 1
+                item = next(i for i in self.items if i["id"] == item_id)
+                if kind == "number":
+                    assert field == "F1"
+                    item["rank"] = float(value) if "." in value else int(value)
+                else:
+                    assert field == "F2" and any(it["id"] == value.strip('"') for it in self.iterations), value
+                    item["iteration"] = value.strip('"')
+            return {}
         self.writes += 1
         if "createProjectV2Field" in query and "SINGLE_SELECT" in query:
             assert v["n"] == schedule.CLAIMABLE_FIELD and self.claimable_options is None
@@ -301,6 +341,145 @@ class ScheduleTest(unittest.TestCase):
         fake, proj = self.use([(5, 10, "OPEN"), (7, 30, "OPEN"), (6, 20, "OPEN"), (8, 40, "OPEN")])
         self.assertEqual(schedule.sync(proj)[0], {7: 15})
         self.assertEqual(schedule.sync(proj)[0], {})
+
+    # ---- One item's verbs read one item, and a sync without --apply writes nothing (#1943)
+
+    QUEUE_ROWS = [(n, 10 * n, "OPEN", {"status": "In progress", "agent": "a1"}) for n in range(1, 8)]
+
+    def run_main(self, *argv):
+        """The command line's output, with the repository's open pull requests (which `sync` lists
+        through `gh`) taken as none."""
+        saved, schedule.open_prs = schedule.open_prs, lambda: []
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                schedule.main(list(argv))
+        finally:
+            schedule.open_prs = saved
+        return out.getvalue()
+
+    def test_item_rows_reads_the_items_asked_for_as_the_whole_read_gives_them(self):
+        prs = [(50, "napes", "Handoff", ["handoff"], "main", "napes/x")]
+        fake, proj = self.use([(5, 10, "OPEN", {"kind": "Meta", "status": "Ready", "blockers": [6], "iteration": "it2",
+                                                "labels": ["claim:any"], "prs": [(9, "OPEN", None)]}),
+                               (6, 20, "CLOSED")], statuses=FakeProject.QUEUE, prs=prs)
+        whole = {r["number"]: r for r in schedule.items(proj)}
+        whole_prs = {r["number"]: r for r in schedule.project_prs(proj)}
+        reads = fake.whole_reads
+        got = schedule.item_rows(proj, [5, 6, 50, 77, 5])
+        self.assertEqual(fake.whole_reads, reads)
+        # An issue's row, a closed issue's, a pull request's; an issue outside the project is left out.
+        self.assertEqual(got, {5: whole[5], 6: whole[6], 50: whole_prs[50]})
+        self.assertEqual(schedule.item_rows(proj, []), {})
+        with self.assertRaises(SystemExit) as e:
+            schedule.item_row(proj, 77)
+        self.assertIn("#77 isn't in the project", str(e.exception))
+
+    def test_review_release_and_kind_never_read_the_whole_project(self):
+        fake, proj = self.use(self.QUEUE_ROWS, statuses=FakeProject.QUEUE)
+        said = self.run_main("review", "3")
+        self.assertEqual(fake.item(3)["status"], "In review")
+        self.assertIn("#3 ", said)
+        self.assertIn("In review", said)
+        said = self.run_main("kind", "4", "Meta")
+        self.assertEqual(fake.item(4)["kind"], "Meta")
+        self.assertIn("(Meta)", said)
+        said = self.run_main("release", "5", "--reason", "done elsewhere")
+        self.assertEqual((fake.item(5)["status"], fake.item(5)["agent"]), ("Ready", None))
+        self.assertIn("#5 ", said)
+        self.assertEqual(fake.whole_reads, 0)
+        # An issue that isn't in the project is refused as before.
+        with self.assertRaises(SystemExit) as e:
+            self.run_main("review", "99")
+        self.assertIn("#99 isn't in the project (schedule.py add 99)", str(e.exception))
+        self.assertEqual(fake.whole_reads, 0)
+
+    def test_claim_reads_its_issue_alone(self):
+        fake, proj = self.use([(n, 10 * n, "OPEN", {"status": "Ready"}) for n in range(1, 8)], statuses=FakeProject.QUEUE)
+        wait, schedule.CLAIM_WAIT = schedule.CLAIM_WAIT, 0
+        try:
+            self.run_main("claim", "3", "--agent", "a1", "--branch", "crutcher/a1/x", "--session", "none")
+        finally:
+            schedule.CLAIM_WAIT = wait
+        self.assertEqual((fake.item(3)["status"], fake.item(3)["agent"]), ("In progress", "a1"))
+        self.assertEqual(fake.whole_reads, 0)
+
+    def test_add_and_move_read_the_whole_project_once(self):
+        fake, proj = self.use([(n, 10 * n, "OPEN") for n in range(1, 8)])
+        self.run_main("move", "6", "--after", "2")
+        self.assertEqual([n for n, _ in fake.order()], [1, 2, 6, 3, 4, 5, 7])
+        self.assertEqual(fake.whole_reads, 1)
+        self.run_main("add", "12", "--kind", "Meta")
+        self.assertEqual(fake.order()[-1][0], 12)
+        self.assertEqual(fake.whole_reads, 2)
+        # Already there: its kind is set, with no read of the project at all.
+        self.run_main("add", "12", "--kind", "Feature")
+        self.assertEqual(fake.item(12)["kind"], "Feature")
+        self.assertEqual(fake.whole_reads, 2)
+
+    def test_move_takes_several_issues_in_the_order_given_with_one_sync(self):
+        fake, proj = self.use([(n, 10 * n, "OPEN") for n in range(1, 9)])
+        said = self.run_main("move", "7", "3", "8", "--after", "1")
+        self.assertEqual([n for n, _ in fake.order()], [1, 7, 3, 8, 2, 4, 5, 6])
+        ranks = [r for _, r in fake.order()]
+        self.assertEqual(ranks, sorted(set(ranks)))
+        self.assertEqual(fake.whole_reads, 1)
+        # Each moved issue's row is printed, in the order given.
+        self.assertEqual(re.findall(r"#(\d+)", said), ["7", "3", "8"])
+        self.run_main("move", "5", "6", "--first")
+        self.assertEqual([n for n, _ in fake.order()][:3], [5, 6, 1])
+        # The same as one at a time.
+        one, proj1 = self.use([(n, 10 * n, "OPEN") for n in range(1, 9)])
+        schedule.move(proj1, 7, 1)
+        schedule.move(proj1, 3, 7)
+        schedule.move(proj1, 8, 3)
+        self.assertEqual([n for n, _ in one.order()], [1, 7, 3, 8, 2, 4, 5, 6])
+        for bad, why in ((["move", "3", "--after", "3"], "can't be moved after itself"),
+                         (["move", "3", "99", "--after", "1"], "#99 isn't in the project"),
+                         (["move", "3", "--after", "99"], "#99 isn't in the project")):
+            before = one.order()
+            with self.assertRaises(SystemExit) as e:
+                self.run_main(*bad)
+            self.assertIn(why, str(e.exception))
+            self.assertEqual(one.order(), before)
+
+    def test_ranks_and_iterations_are_written_a_batch_to_a_request(self):
+        fake, proj = self.use([(n, None, "OPEN") for n in range(1, 51)], iterations=8)
+        schedule.sync(proj)
+        # 50 ranks and 50 iterations: 100 values, in 3 + 3 requests of at most BATCH.
+        self.assertEqual(fake.writes, 100)
+        self.assertEqual(fake.requests, 6)
+        self.assertEqual([r for _, r in fake.order()], [10 * n for n in range(1, 51)])
+        self.assertEqual(sum(1 for t in fake.placed().values() if t), 50)
+        schedule.sync(proj)
+        self.assertEqual(fake.requests, 6)
+
+    def test_sync_without_apply_writes_nothing_and_prints_the_plan(self):
+        rows = [(5, 10, "OPEN"), (7, 30, "OPEN"), (6, 20, "OPEN"), (8, None, "OPEN")]
+        fake, proj = self.use(rows, statuses=FakeProject.QUEUE)
+        before = (fake.order(), fake.placed())
+        said = self.run_main("sync")
+        self.assertEqual((fake.writes, fake.requests), (0, 0))
+        self.assertEqual((fake.order(), fake.placed()), before)
+        # The plan is what --apply then does.
+        self.assertIn("#7: rank 15", said)
+        self.assertIn("#8: rank 30", said)
+        self.assertIn("#5: Iteration 1", said)
+        self.assertIn("a dry run: --apply makes them", said)
+        applied = self.run_main("sync", "--apply")
+        self.assertEqual(fake.order(), [(5, 10), (7, 15), (6, 20), (8, 30)])
+        self.assertEqual(set(fake.placed().values()), {"Iteration 1"})
+        plan = [l for l in said.splitlines() if re.match(r"#\d+: ", l)]
+        self.assertEqual(plan, [l for l in applied.splitlines() if re.match(r"#\d+: ", l)])
+        # In step: neither says anything to change.
+        self.assertNotRegex(self.run_main("sync"), r"(?m)^#\d+: ")
+
+    def test_a_dry_sync_adds_no_iteration_and_reports_the_overflow(self):
+        fake, proj = self.use([(n, 10 * n, "OPEN") for n in range(1, 31)], iterations=2)
+        said = self.run_main("sync")
+        self.assertEqual((fake.writes, fake.requests, len(fake.iterations)), (0, 0, 2))
+        self.assertIn("no room in the field for #17", said)
+        self.run_main("sync", "--apply")
+        self.assertEqual(len(fake.iterations), 4)
 
     # ---- Iterations, derived from the order
 

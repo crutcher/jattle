@@ -10,7 +10,9 @@
                                  closed; not an epic; its files clear of every live claim's), of
                                  kind K if given, that a claimer of that kind may take (by the
                                  item's claim:* label, else its Claimable field, else maintainer)
-  schedule.py move N --after M   moves issue N to just after issue M (--first: to the top)
+  schedule.py move N [N...] --after M
+                                 moves issue N to just after issue M (--first: to the top); several
+                                 issues go there in the order given, with one renumbering at the end
   schedule.py sync [--claims] [--apply]
                                  renumbers Rank to follow the order dragged in the project, and
                                  derives each open issue's Iteration from that order (not with
@@ -18,7 +20,12 @@
                                  releases expired leases, and gives Status Handoff to the PRs labelled
                                  `handoff` that have none (handoff.sh's label-only fallback), and
                                  keeps the claim:* labels and the Claimable field in step (the label
-                                 wins): a dry run without --apply
+                                 wins). Without --apply all of it is a dry run: nothing is written,
+                                 and it prints what --apply would change (#1943)
+
+The verbs on one item (add, kind, claim, review, release, move) read that item alone, in one query
+(`item_rows`); only `move` and `add` then read the whole project, once, to renumber. Rank and Iteration
+are written twenty values to a request (`set_values`).
   --per-iteration N              (add, move, sync) open tasks per iteration; 8 by default
   schedule.py audit [--strict]   what keeps the schedule and the queue from showing the work
   schedule.py check              resolves the names this tool looks up (exit 1 if one is missing)
@@ -271,50 +278,108 @@ def items(proj):
         data = graphql("""query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 {
           items(first: 100, after: $after, orderBy: {field: POSITION, direction: ASC}) {
             pageInfo { hasNextPage endCursor }
-            nodes { id
-              rank: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldNumberValue { number } }
-              iteration: fieldValueByName(name: "%s") {
-                ... on ProjectV2ItemFieldIterationValue { title iterationId startDate } }
-              kind: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-              status: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-              agent: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldTextValue { text } }
-              claimable: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-              content { ... on Issue { id number title state url updatedAt issueType { name } milestone { title }
-                labels(first: 50) { nodes { name } }
-                closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number state updatedAt } }
-                blockedBy(first: 100) { nodes { number state repository { nameWithOwner } } } } } } } } } }"""
-                       % (RANK, ITERATION, KIND, STATUS, AGENT, CLAIMABLE_FIELD), id=proj["id"],
+            nodes { id %s content { ... on Issue { %s } } } } } } }""" % (ITEM_FIELDS, ISSUE_FIELDS), id=proj["id"],
                        **({"after": after} if after else {}))
         page = data["node"]["items"]
         for node in page["nodes"]:
             issue = node.get("content") or {}
             if "number" not in issue:
                 continue  # a draft or a pull request
-            rank = (node.get("rank") or {}).get("number")
-            iteration = node.get("iteration") or {}
-            labels = [l["name"] for l in (issue.get("labels") or {}).get("nodes", [])]
-            status = (node.get("status") or {}).get("name")
-            out.append({"item": node["id"], "issue": issue.get("id"), "number": issue["number"], "title": issue["title"],
-                        "state": issue["state"], "url": issue["url"],
-                        "rank": None if rank is None else int(rank) if rank == int(rank) else rank,
-                        "iteration": iteration.get("title"), "iteration_id": iteration.get("iterationId"),
-                        "iteration_start": iteration.get("startDate"),
-                        "kind": (node.get("kind") or {}).get("name"),
-                        "milestone": (issue.get("milestone") or {}).get("title"),
-                        "type": (issue.get("issueType") or {}).get("name"),
-                        "epic": is_epic(issue.get("issueType"), labels), "labels": labels,
-                        "status": status, "queue": queue_state(status),
-                        "agent": (node.get("agent") or {}).get("text") or None,
-                        "claimable": ((node.get("claimable") or {}).get("name") or "").strip().lower() or None,
-                        "updated": issue.get("updatedAt"),
-                        "prs": [{"number": p["number"], "state": p["state"], "updated": p.get("updatedAt")}
-                                for p in (issue.get("closedByPullRequestsReferences") or {}).get("nodes", [])],
-                        "blockers": sorted(b["number"] for b in (issue.get("blockedBy") or {}).get("nodes", [])
-                                           if b["state"] == "OPEN"
-                                           and b["repository"]["nameWithOwner"] == f"{OWNER}/{REPO}")})
+            out.append(issue_row(node, issue))
         if not page["pageInfo"]["hasNextPage"]:
             return out
         after = page["pageInfo"]["endCursor"]
+
+
+# What `items` and `item_row` ask of a project item (its fields' values) and of its issue.
+ITEM_FIELDS = """
+  rank: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldNumberValue { number } }
+  iteration: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldIterationValue { title iterationId startDate } }
+  kind: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+  status: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+  agent: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldTextValue { text } }
+  claimable: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+""" % (RANK, ITERATION, KIND, STATUS, AGENT, CLAIMABLE_FIELD)
+ISSUE_FIELDS = """id number title state url updatedAt issueType { name } milestone { title }
+  labels(first: 50) { nodes { name } }
+  closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number state updatedAt } }
+  blockedBy(first: 100) { nodes { number state repository { nameWithOwner } } }"""
+PR_FIELDS = """id number title state url createdAt updatedAt mergeable baseRefName headRefName author { login }
+  labels(first: 30) { nodes { name } } commits(last: 1) { nodes { commit { committedDate } } }"""
+
+
+def issue_row(node, issue):
+    """An issue in the project as a row: `node` is its project item (id and field values), `issue` its
+    content."""
+    rank = (node.get("rank") or {}).get("number")
+    iteration = node.get("iteration") or {}
+    labels = [l["name"] for l in (issue.get("labels") or {}).get("nodes", [])]
+    status = (node.get("status") or {}).get("name")
+    return {"item": node["id"], "issue": issue.get("id"), "number": issue["number"], "title": issue["title"],
+            "state": issue["state"], "url": issue["url"],
+            "rank": None if rank is None else int(rank) if rank == int(rank) else rank,
+            "iteration": iteration.get("title"), "iteration_id": iteration.get("iterationId"),
+            "iteration_start": iteration.get("startDate"),
+            "kind": (node.get("kind") or {}).get("name"),
+            "milestone": (issue.get("milestone") or {}).get("title"),
+            "type": (issue.get("issueType") or {}).get("name"),
+            "epic": is_epic(issue.get("issueType"), labels), "labels": labels,
+            "status": status, "queue": queue_state(status),
+            "agent": (node.get("agent") or {}).get("text") or None,
+            "claimable": ((node.get("claimable") or {}).get("name") or "").strip().lower() or None,
+            "updated": issue.get("updatedAt"),
+            "prs": [{"number": p["number"], "state": p["state"], "updated": p.get("updatedAt")}
+                    for p in (issue.get("closedByPullRequestsReferences") or {}).get("nodes", [])],
+            "blockers": sorted(b["number"] for b in (issue.get("blockedBy") or {}).get("nodes", [])
+                               if b["state"] == "OPEN"
+                               and b["repository"]["nameWithOwner"] == f"{OWNER}/{REPO}")}
+
+
+def item_rows(proj, numbers):
+    """The project's rows for the issues and pull requests `numbers`, as {number: row}, read in one
+    query that asks for those items alone (#1943): an issue's row as `items` gives it, a pull
+    request's as `project_prs` does. A number that isn't in the project, or doesn't exist, is left
+    out. The one-item verbs read through this, where they used to read every item of the project."""
+    numbers = list(dict.fromkeys(numbers))
+    if not numbers:
+        return {}
+    parts = " ".join("""n%d: issueOrPullRequest(number: %d) { __typename
+        ... on Issue { %s projectItems(first: 20) { nodes { id project { id } %s } } }
+        ... on PullRequest { %s projectItems(first: 20) { nodes { id project { id } %s } } } }"""
+                     % (n, n, ISSUE_FIELDS, ITEM_FIELDS, PR_FIELDS, ITEM_FIELDS) for n in numbers)
+    data = graphql("query($o: String!, $r: String!) { repository(owner: $o, name: $r) { %s } }" % parts,
+                   o=OWNER, r=REPO)["repository"]
+    out = {}
+    for n in numbers:
+        content = data.get(f"n{n}") or {}
+        node = next((i for i in (content.get("projectItems") or {}).get("nodes", [])
+                     if (i.get("project") or {}).get("id") == proj["id"]), None)
+        if node is None:
+            continue
+        if "baseRefName" in content:
+            head = (content.get("commits") or {}).get("nodes") or [{}]
+            out[n] = pr_row(content, item=node["id"], status=(node.get("status") or {}).get("name"),
+                            agent=(node.get("agent") or {}).get("text") or None,
+                            head_at=((head[-1] or {}).get("commit") or {}).get("committedDate"))
+        else:
+            out[n] = issue_row(node, content)
+    return out
+
+
+def item_row(proj, number):
+    """The project's row for issue or pull request `number` (`item_rows`), or an exit saying it isn't
+    in the project."""
+    row = item_rows(proj, [number]).get(number)
+    if row is None:
+        sys.exit(f"schedule.py: #{number} isn't in the project (schedule.py add {number})")
+    return row
+
+
+def show_one(proj, number):
+    """Prints the open issue `number`'s row, read alone, as `list` would print it."""
+    row = item_rows(proj, [number]).get(number)
+    if row and not row.get("pr") and row["state"] == "OPEN":
+        show([row])
 
 
 def project_prs(proj):
@@ -474,12 +539,6 @@ def resequence(ranks):
     return new
 
 
-def set_rank(proj, item, rank):
-    graphql("""mutation($p: ID!, $i: ID!, $f: ID!, $v: Float!) { updateProjectV2ItemFieldValue(input:
-      {projectId: $p, itemId: $i, fieldId: $f, value: {number: $v}}) { clientMutationId } }""",
-            p=proj["id"], i=item, f=proj["rank"], v=rank)
-
-
 def set_kind(proj, item, kind):
     """Sets an item's Kind (one of `KINDS`)."""
     if not proj.get("kind"):
@@ -498,14 +557,32 @@ def place_after(proj, item, after):
             p=proj["id"], i=item, **({"a": after} if after else {}))
 
 
-def sync_ranks(proj, rows, unset=()):
+# How many field values one mutation sets (`set_values`).
+BATCH = 20
+
+
+def set_values(proj, values):
+    """Sets many items' field values, `BATCH` to a request: `values` is a list of (item id, field id,
+    value), the value as GraphQL text (`{number: 30}`, `{iterationId: "…"}`). One request per value,
+    with a pause after each, made a re-rank of a hundred items take minutes (#1943)."""
+    for k in range(0, len(values), BATCH):
+        graphql("mutation($p: ID!) { %s }" % " ".join(
+            "m%d: updateProjectV2ItemFieldValue(input: {projectId: $p, itemId: %s, fieldId: %s, value: %s}) "
+            "{ clientMutationId }" % (j, json.dumps(item), json.dumps(field), value)
+            for j, (item, field, value) in enumerate(values[k:k + BATCH])), p=proj["id"])
+
+
+def sync_ranks(proj, rows, unset=(), apply=True):
     """Makes the open issues' ranks rise along the dragged order; `unset` are issues whose rank to
-    disregard (one just moved). Returns the ranks it changed, as {number: rank}."""
-    changed = {}
+    disregard (one just moved). Returns the ranks it changed, as {number: rank}. Without `apply` it
+    writes nothing: `rows` and the result are then what a run with it would give."""
+    changed, values = {}, []
     for k, rank in resequence([None if r["number"] in unset else r["rank"] for r in rows]).items():
         if rows[k]["rank"] != rank:
-            set_rank(proj, rows[k]["item"], rank)
+            values.append((rows[k]["item"], proj["rank"], "{number: %s}" % json.dumps(rank)))
             rows[k]["rank"] = changed[rows[k]["number"]] = rank
+    if apply:
+        set_values(proj, values)
     return changed
 
 
@@ -622,45 +699,44 @@ def add_iterations(proj, count):
     return True
 
 
-def set_iteration(proj, item, iteration):
-    graphql("""mutation($p: ID!, $i: ID!, $f: ID!, $v: String!) { updateProjectV2ItemFieldValue(input:
-      {projectId: $p, itemId: $i, fieldId: $f, value: {iterationId: $v}}) { clientMutationId } }""",
-            p=proj["id"], i=item, f=proj["iteration"], v=iteration)
-
-
-def sync_iterations(proj, rows, per=PER_ITERATION):
+def sync_iterations(proj, rows, per=PER_ITERATION, apply=True):
     """Sets each open issue's Iteration to the one `derive` gives, adding iterations to the field if
     it needs more, or putting the overflow in the last one if GitHub won't add them. Writes only the
-    issues whose iteration changes. Returns ({number: title} changed, the conflicts, the overflow)."""
+    issues whose iteration changes. Returns ({number: title} changed, the conflicts, the overflow).
+    Without `apply` it writes nothing, and adds no iteration: the issues past the field's last
+    iteration are then reported as in it, and as the overflow."""
     if not proj["iteration"]:
         sys.exit(f"schedule.py: the project has no {ITERATION!r} field")
     place = derive(rows, per)
     needed = max(place.values(), default=-1) + 1
     overflow = []
     if needed > len(proj["iterations"]["active"]):
-        if not proj["iterations"]["active"] or not add_iterations(proj, needed - len(proj["iterations"]["active"])):
+        if not proj["iterations"]["active"] or not (apply and add_iterations(proj, needed - len(proj["iterations"]["active"]))):
             last = len(proj["iterations"]["active"]) - 1
             if last < 0:
                 sys.exit(f"schedule.py: the {ITERATION!r} field has no current or future iteration")
             overflow = sorted(n for n, at in place.items() if at > last)
             place = {n: min(at, last) for n, at in place.items()}
     active = proj["iterations"]["active"]
-    changed = {}
+    changed, values = {}, []
     for r in rows:
         it = active[place[r["number"]]]
         if r["iteration_id"] != it["id"]:
-            set_iteration(proj, r["item"], it["id"])
+            values.append((r["item"], proj["iteration"], "{iterationId: %s}" % json.dumps(it["id"])))
             r.update(iteration=it["title"], iteration_id=it["id"], iteration_start=it["start"])
             changed[r["number"]] = it["title"]
+    if apply:
+        set_values(proj, values)
     return changed, conflicts(rows, place), overflow
 
 
-def sync(proj, unset=(), per=PER_ITERATION):
+def sync(proj, unset=(), per=PER_ITERATION, apply=True, rows=None):
     """Brings Rank into step with the dragged order (`sync_ranks`), then derives the iterations from
     it (`sync_iterations`). Returns the ranks changed, as {number: rank}, then what
-    `sync_iterations` returns."""
-    rows = scheduled(proj)
-    return (sync_ranks(proj, rows, unset), *sync_iterations(proj, rows, per))
+    `sync_iterations` returns. Without `apply` it writes nothing, and the result is the plan. `rows`
+    are the open issues in schedule order, if the caller has read them; they are brought up to date."""
+    rows = scheduled(proj) if rows is None else rows
+    return (sync_ranks(proj, rows, unset, apply), *sync_iterations(proj, rows, per, apply))
 
 
 def find(rows, number):
@@ -670,19 +746,28 @@ def find(rows, number):
     sys.exit(f"schedule.py: #{number} isn't in the project (schedule.py add {number})")
 
 
+def last_item(proj):
+    """The id of the project's last item in its manual order, or None if it has none."""
+    nodes = graphql("""query($id: ID!) { node(id: $id) { ... on ProjectV2 {
+      items(last: 1, orderBy: {field: POSITION, direction: ASC}) { nodes { id } } } } }""",
+                    id=proj["id"])["node"]["items"]["nodes"]
+    return nodes[0]["id"] if nodes else None
+
+
 def add(proj, number, per=PER_ITERATION, kind=None):
-    rows = items(proj)
-    if any(r["number"] == number for r in rows):
+    known = item_rows(proj, [number]).get(number)
+    if known:
         print(f"#{number} is already in the project")
         if kind:
-            set_kind(proj, find(rows, number)["item"], kind)
+            set_kind(proj, known["item"], kind)
         return None
+    last = last_item(proj)
     issue = graphql("""query($o: String!, $r: String!, $n: Int!) { repository(owner: $o, name: $r) {
       issue(number: $n) { id } } }""", o=OWNER, r=REPO, n=number)["repository"]["issue"]
     item = graphql("""mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: {projectId: $p, contentId: $c})
       { item { id } } }""", p=proj["id"], c=issue["id"])["addProjectV2ItemById"]["item"]["id"]
-    if rows:
-        place_after(proj, item, rows[-1]["item"])
+    if last:
+        place_after(proj, item, last)
     if kind:
         set_kind(proj, item, kind)
     return sync(proj, unset={number}, per=per)
@@ -822,10 +907,7 @@ def comment(row, body):
 
 def open_row(proj, number):
     """The open issue or pull request `number` in the project."""
-    rows = items(proj)
-    if not any(r["number"] == number for r in rows):
-        rows = project_prs(proj) or rows
-    row = find(rows, number)
+    row = item_row(proj, number)
     if row["state"] != "OPEN":
         sys.exit(f"schedule.py: #{number} is closed")
     return row
@@ -1863,10 +1945,21 @@ def migrate_status(proj, rows, plan, apply=False):
 
 
 def move(proj, number, after, per=PER_ITERATION):
-    rows = items(proj)
-    row = find(rows, number)
-    place_after(proj, row["item"], find(rows, after)["item"] if after else None)
-    return sync(proj, unset={number}, per=per)
+    """Moves issue `number`, or each of a list of them in the order given, to just after issue
+    `after` (None: to the top), then brings the ranks and iterations into step once (`sync`). The
+    items are read alone (`item_rows`); the one whole-project read is the sync's."""
+    numbers = [number] if isinstance(number, int) else list(number)
+    if after in numbers:
+        sys.exit(f"schedule.py move: #{after} can't be moved after itself")
+    rows = item_rows(proj, numbers + ([after] if after else []))
+    for n in numbers + ([after] if after else []):
+        if n not in rows:
+            sys.exit(f"schedule.py: #{n} isn't in the project (schedule.py add {n})")
+    at = rows[after]["item"] if after else None
+    for n in numbers:
+        place_after(proj, rows[n]["item"], at)
+        at = rows[n]["item"]
+    return sync(proj, unset=set(numbers), per=per)
 
 
 def show(rows):
@@ -1878,9 +1971,10 @@ def show(rows):
               + kind + held)
 
 
-def report(proj, result, verbose):
+def report(proj, result, verbose, rows=None):
     """Prints the issues placed before a blocker and the overflow; if `verbose`, also what a sync
-    changed and how many open issues each iteration holds."""
+    changed and how many open issues each iteration holds (counted over `rows`, the synced rows, if
+    given, in place of another read of the project)."""
     ranks, iterations, clashes, overflow = result
     if verbose:
         for number, rank in ranks.items():
@@ -1894,7 +1988,7 @@ def report(proj, result, verbose):
     if not verbose:
         return
     counts = {}
-    for r in scheduled(proj):
+    for r in scheduled(proj) if rows is None else rows:
         counts[r["iteration"]] = counts.get(r["iteration"], 0) + 1
     for it in proj["iterations"]["active"]:
         print(f"{it['title']} ({it['start']}): {counts.get(it['title'], 0)} open issues")
@@ -2073,8 +2167,9 @@ def main(argv=None):
                                  "is missing, 2 if GitHub can't be asked")
     s = sub.add_parser("sync", help="renumber Rank and derive Iteration; mirror the claim comments into Status and "
                                      "Agent, release expired leases, and give `handoff`-labelled PRs Status "
-                                     "Handoff (a dry run without --apply)")
-    s.add_argument("--apply", action="store_true", help="make the claim changes (one write a second)")
+                                     "Handoff. Without --apply it writes nothing, and prints what it would change")
+    s.add_argument("--apply", action="store_true", help="make the changes: the ranks and iterations, then the "
+                                                        "claim mirror")
     s.add_argument("--claims", action="store_true", help="only the claim mirror: leave Rank and Iteration alone")
     a = sub.add_parser("add")
     a.add_argument("number", type=int)
@@ -2125,8 +2220,8 @@ def main(argv=None):
     mg.add_argument("--apply", action="store_true", help="make the changes (one write a second)")
     mg.add_argument("--ready", type=int, default=READY_LIMIT, metavar="N",
                     help=f"leave at most N items Ready (default {READY_LIMIT})")
-    m = sub.add_parser("move")
-    m.add_argument("number", type=int)
+    m = sub.add_parser("move", help="move one issue, or several in the order given, to just after another")
+    m.add_argument("number", type=int, nargs="+")
     where = m.add_mutually_exclusive_group(required=True)
     where.add_argument("--after", type=int)
     where.add_argument("--first", action="store_true")
@@ -2182,13 +2277,16 @@ def main(argv=None):
             return 1
     elif args.command == "sync":
         if not args.claims:
-            report(proj, sync(proj, per=args.per_iteration), True)
+            rows = scheduled(proj)
+            report(proj, sync(proj, per=args.per_iteration, apply=args.apply, rows=rows), True, rows)
+            if not args.apply:
+                print("the ranks and iterations above are a dry run: --apply makes them")
         sync_claims(proj, args.apply)
         sync_handoff(proj, args.apply)
         sync_claimable(proj, args.apply)
     elif args.command == "kind":
-        set_kind(proj, find(items(proj), args.number)["item"], args.kind)
-        show([r for r in scheduled(proj) if r["number"] == args.number])
+        set_kind(proj, item_row(proj, args.number)["item"], args.kind)
+        show_one(proj, args.number)
     elif args.command == "next":
         rows, ready = scheduled(proj), "ready" in proj["statuses"]
         candidates = [r["number"] for r in rows if ready and r.get("queue") == "ready"]
@@ -2209,16 +2307,16 @@ def main(argv=None):
         result = add(proj, args.number, args.per_iteration, args.kind)
         if result:
             report(proj, result, False)
-        show([r for r in scheduled(proj) if r["number"] == args.number])
+        show_one(proj, args.number)
     elif args.command == "claim":
         print(claim(proj, args.number, args.agent, args.branch, args.layers, args.session, args.force,
                     split_paths(args.paths), args.env, args.lease_hours))
     elif args.command == "review":
         review(proj, args.number)
-        show([r for r in scheduled(proj) if r["number"] == args.number])
+        show_one(proj, args.number)
     elif args.command == "release":
         release(proj, args.number, args.reason, args.agent)
-        show([r for r in scheduled(proj) if r["number"] == args.number])
+        show_one(proj, args.number)
     elif args.command == "handoff":
         now = datetime.datetime.now(datetime.timezone.utc)
         work = parked_work(items(proj), project_prs(proj), open_prs())
@@ -2245,7 +2343,8 @@ def main(argv=None):
         print(f"{len(plan['changes']):4}  changes" + ("" if args.apply else " (a dry run: --apply makes them)"))
     elif args.command == "move":
         report(proj, move(proj, args.number, None if args.first else args.after, args.per_iteration), False)
-        show([r for r in scheduled(proj) if r["number"] == args.number])
+        shown = item_rows(proj, args.number)
+        show([shown[n] for n in args.number if n in shown and shown[n]["state"] == "OPEN"])
 
 
 if __name__ == "__main__":

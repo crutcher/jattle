@@ -115,7 +115,7 @@ completion, so the work stays visible on GitHub if the session dies:
    checked, which issue it serves (`Closes #N` for a layer's sub-issue), and the session URL.
 3. Put each PR into Handoff with `tools/shell/handoff.sh --agent REF PR...`: the `handoff` label,
    Status **Handoff**, and a `**Handed off** #A, #B` comment on each issue the PRs close or name.
-   An account that can't write the project gets the label alone, and the next `schedule.py sync`
+   An account that can't write the project gets the label alone, and the next `schedule.py sync --apply`
    sets the Status. Run `schedule.py review N` on the issue, which moves it to In Review.
 4. Then report to the coordinator, with the PR numbers.
 
