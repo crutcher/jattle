@@ -11,12 +11,12 @@ use julia.Known as K
 from julia.State use
     Cell, Decl, Defs, Event, Method, Place, Ref, Text, Ty, Val, Vals, adds, bits, bottom, boxed, def, empty, every, inside, item, layout,
     more, mutable, named, nowhere, only, plain, ptr, ref, struct, sym, tvar, typ, type, union, var, vararg, varargs
-from julia.Lists use each, join, len, nth, or_else, same
+from julia.Lists use each, if_some, join, len, nth, or_else, same
 from julia.Verbs use Do, cell, definitions, give, head, new, throw, write, ◌>>=◌, ◌>>◌
 from julia.Types use
     alike, decl, field_names, field_types, given, is_mutable, is_named, isa_type, kind_of, looked_up, pack, pack_cells, place_of, super_of,
     typeof, unpack, wrapper
-from julia.Layout use element, fields_placed, layout_of, stride
+from julia.Layout use concrete, element, fields_placed, layout_of, stride
 from julia.Flags use name_flags, type_flags
 from julia.Bytes use fresh
 from julia.Rows use
@@ -96,12 +96,20 @@ abbrev pub is_empty : {A : Type 0} → List A → Bool
 is_empty [] = true
 is_empty (x ∷ xs) = false
 
--- the one value of a type without fields
-abbrev pub instance_field : Defs → Ty → Do Val
-instance_field D t = elim (decl D t) [
-    none ↦ undefined_reference
-  | some d ↦ elim d.kind [ plain _ ↦ cond (is_empty (field_types D t)) (give (struct t empty)) undefined_reference | _ ↦ undefined_reference ]
-  ]
+-- `T.instance`: the one value of a type that has just one. Such a type is concrete and immutable, and so is the type of each of its fields.
+abbrev pub values_of : (Ty → Option Val) → List Ty → Option Vals
+values_of f [] = some empty
+values_of f (t ∷ ts) = elim (f t) [ some v ↦ if_some (values_of f ts) (λ vs. more v vs) | none ↦ none ]
+
+abbrev pub only_value : ℕ → Defs → Ty → Option Val
+only_value zero D t = none
+only_value (suc k) D t = cond (alike K.TypeofBottom t) (some (typ bottom)) (cond (not (concrete D t)) none (elim (decl D t) [
+    some d ↦ elim d.kind [ plain _ ↦ if_some (values_of (only_value k D) (field_types D t)) (λ vs. struct t vs) | _ ↦ none ]
+  | none ↦ none
+  ]))
+
+abbrev pub instance_of : Defs → Ty → Option Val
+instance_of D t = only_value 100 D t
 
 abbrev pub is : Text → String → Bool
 is x s = same x (bytes s)
@@ -112,7 +120,7 @@ datatype_field D n ps x =
   (cond (is x "super") (super_field D (named n ps))
   (cond (is x "parameters") (give (struct K.SimpleVector ps))
   (cond (is x "types") (give (svec (each typ (field_types D (named n ps)))))
-  (cond (is x "instance") (instance_field D (named n ps))
+  (cond (is x "instance") (elim (instance_of D (named n ps)) [ some v ↦ give v | none ↦ undefined_reference ])
   (cond (is x "layout") (give (ptr VOID (layout (named n ps)) 0))
   (cond (is x "flags") (elim (layout_of D (named n ps)) [ some l ↦ give (bits K.UInt16 (type_flags D (named n ps))) | none ↦ not_yet "a type nested so deep" ])
   (not_yet "this field of a DataType")))))))
@@ -317,10 +325,7 @@ filled _ = bool false
 
 -- which fields of a type, or of its name, are ever without a value
 abbrev pub type_has : Defs → Ty → Text → Do Val
-type_has D (named n ps) x = cond (is x "instance") (cond (eqb n K.GenericMemory′) (not_yet "the instance of a Memory type") (give (bool (elim (decl D (named n ps)) [
-    some d ↦ elim d.kind [ plain k ↦ is_empty (field_types D (named n ps)) | _ ↦ false ]
-  | none ↦ false
-  ])))) (give (bool true))
+type_has D (named n ps) x = cond (is x "instance") (cond (eqb n K.GenericMemory′) (not_yet "the instance of a Memory type") (give (bool (elim (instance_of D (named n ps)) [ some v ↦ true | none ↦ false ])))) (give (bool true))
 type_has D (vararg t) x = give (bool (is x "T"))
 type_has D t x = give (bool true)
 

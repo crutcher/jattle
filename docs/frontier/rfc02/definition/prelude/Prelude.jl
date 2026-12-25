@@ -39,6 +39,7 @@ function modify_field(x, name, op, v, order)
     old = Core.getfield(x, name, order)
     while true
         new = op(old, v)
+        new isa T || throw(TypeError(:modifyfield!, "", T, new))
         r = Core.replacefield!(x, name, old, new, order, order)
         Core.getfield(r, 2) && return Pair{T, T}(old, new)
         old = Core.getfield(r, 1)
@@ -51,6 +52,7 @@ function modify_memory(ref, op, v, order, boundscheck)
     old = Core.memoryrefget(ref, order, boundscheck)
     while true
         new = op(old, v)
+        new isa T || throw(TypeError(:memoryrefmodify!, "", T, new))
         r = Core.memoryrefreplace!(ref, old, new, order, order, boundscheck)
         Core.getfield(r, 2) && return Pair{T, T}(old, new)
         old = Core.getfield(r, 1)
@@ -62,6 +64,7 @@ function modify_global(m, name, op, v)
     old = Core.getglobal(m, name)
     while true
         new = op(old, v)
+        new isa T || throw(TypeError(:modifyglobal!, GlobalRef(m, name), T, new))
         r = Core.replaceglobal!(m, name, old, new)
         Core.getfield(r, 2) && return Pair{T, T}(old, new)
         old = Core.getfield(r, 1)
@@ -73,6 +76,7 @@ function modify_pointer(p, op, v, order)
     old = Core.Intrinsics.atomic_pointerref(p, :sequentially_consistent)
     while true
         new = op(old, v)
+        T === Any || new isa T || throw(TypeError(:atomic_pointermodify, "", T, new))
         r = Core.Intrinsics.atomic_pointerreplace(p, old, new, :sequentially_consistent, :sequentially_consistent)
         Core.getfield(r, 2) && return Pair{T, T}(old, new)
         old = Core.getfield(r, 1)
@@ -221,15 +225,18 @@ function copy_ast(x)
     return e
 end
 
-# gensym(): "##", what the program asked for, and a count
+# gensym(): "##" and a count, and gensym(tag) with the tag in between
 mutable struct Counter
     n::Int
 end
 const GENSYMS = Counter(0)
+function gensym()
+    GENSYMS.n += 1
+    return Symbol("##" * Base.string(GENSYMS.n))
+end
 function gensym(tag::String)
     GENSYMS.n += 1
-    n = Base.string(GENSYMS.n)
-    return tag == "" ? Symbol("##" * n) : Symbol("##" * tag * "#" * n)
+    return Symbol("##" * tag * "#" * Base.string(GENSYMS.n))
 end
 
 # The table inside an `IdDict` (iddict.c): keys at odd places, their values after them. A key without a value was deleted, and is `nothing`.
