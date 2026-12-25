@@ -1,0 +1,593 @@
+-- Single moves of the machine in three small programs: what `free_move` (`Meaning.antt`), a move that no limit stops, does at
+-- each statement of their code. Nothing here is about a run, a tree or a loop. Proofs about the programs start from these facts,
+-- in whatever way they go on.
+--
+--   1. function sum_to(n); s = 0; i = 1; while i <= n; s += i; i += 1; end; s; end
+--   2. g(x) = x + 1, and f(x) = g(x) * 2
+--   3. count(n) = n == 0 ? 0 : 1 + count(n - 1)
+--
+-- - `sum-1` to `sum-21`, `g-1` to `g-4`, `f-1` to `f-6`, `count-1` to `count-16`: the move at that statement. Its first argument says
+--   that the running code is that body. A branch has `-true` and `-false`. A return has `-end`, with no caller, and `-to`, with any
+--   caller on top; `g-4-to-f` and `count-16-to-count` are the two returns that these programs make, the next state in full.
+-- - `sum-0`, `g-0`, `f-0`, `count-0`: the state that a call starts in is the one at statement 1.
+-- - `Enters`: what the moves that call, `f-4` and `count-12`, ask of dispatch. `g-enters`, `count-enters` and `count-enters-again`: it
+--   holds in the processes that these programs make (`process_2`, `process_3`), whose names `names-2` and `names-3` read.
+-- - `add-small` to `equal-false`: what the integer operations give for numbers that don't wrap. A move asks for `i64.add x y ≡ z`:
+--   `add-small x y h` makes `z` the sum in ℕ, and `refl` the word as it is.
+--
+-- The states (`sum_at` and the others) are shut, so two of them are compared by their arguments: a chain of moves needs no implicit
+-- argument and checks fast. `unfolding sum_at` opens them. The moves hold by computation, in a few milliseconds each.
+--
+-- To use one, `use Rattle.eval.specs.Lemmas.Common as c`; then, for `here : code_at ci bs (c.Place.code at) ≡ some c.SUM_TO`,
+--   `c.sum-8 here (c.atmost-true i n le small)` proves
+--   `free_move ci bs (c.sum_at at 8 x (some c.ATMOST, some (int i), some (int n), v8) a b r)
+--     ≡ going (c.sum_at at 9 x (some c.ATMOST, some (int i), some (int n), some (bool true)) a b r)`.
+--
+-- The bodies are the real lowering's (`lower_stmt_warns`, `lower/src/run.rt`), each program a file of its own, as the driver in
+-- `lower/driver` printed them: its operation `ir` shows these statements and slots, and a copy of it wrote them as AnTT, with
+-- `nargs`, `isva` and `site`. Only the statements' numbers were added.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb, ltb
+from native.List use length, replicate
+from std.Bool use Bool, true, false, not
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from text.TextBytes use bytes
+from Rattle.types.types use Node, builtins-COUNT
+from Rattle.base.specs use Value, int, bool, function, ok
+use Rattle.base.specs.Int64 as i64
+from Rattle.ir.specs use CodeInfo, slot, ssa, global, literal, main, core, call, atom, assign, goto, gotoifnot, ret, newvar, to_slot, rhs_atom
+from Rattle.facts.specs.Lemmas.State use done
+from Rattle.eval.specs.Process use Process, Defs, find, start
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Define as d
+use Rattle.eval.specs.Builtins as builtins
+use Rattle.eval.specs.Eval as e
+from Rattle.eval.specs.EvalIr use Machine, State, Suspended, going, stopped, finished, code_at, body_at, has_bodies, read_global, enter, entry_frame, s_apply,
+    fn_of, suspend, to_ssa, returned_to, with_world, declare_m, define_m, call_type
+from Rattle.eval.specs.Meaning use free_move
+from Rattle.eval.specs.Lemmas.Machine use last-snoc, init-snoc
+
+-- ---- States
+
+-- A slot's or a statement's value, if it has one; and several of them.
+abbrev pub Val : Type 0
+Val = Option Value
+abbrev pub Val2 : Type 0
+Val2 = Val × Val
+abbrev pub Val3 : Type 0
+Val3 = Val × Val × Val
+abbrev pub Val4 : Type 0
+Val4 = Val × Val × Val × Val
+abbrev pub Val5 : Type 0
+Val5 = Val × Val × Val × Val × Val
+abbrev pub Val7 : Type 0
+Val7 = Val × Val × Val × Val × Val × Val × Val
+
+-- Where a body of the program (its top-level code `ci`, its method bodies `bs`) runs: the code's number, as `code_at` counts, the
+-- process, the world, and the callers that wait, the innermost last.
+pub record Place (ci : CodeInfo) (bs : Option (List CodeInfo)) : Type 0 where
+  pub code : ℕ
+  pub process : Process
+  pub world : ℕ
+  pub callers : List Suspended
+
+-- A frame with these slots and these values of statements, and no handler open: none of the bodies opens one.
+abbrev pub machine : List Val → List Val → Process → ℕ → Machine
+machine slots values p w = record { frame = record { slots = slots; values = values; handlers = [] }; process = p; world = w }
+
+-- At statement `j`, with these slots and values. A free move doesn't look at the fuel, and leaves 0.
+abbrev pub state_at : {ci : CodeInfo} {bs : Option (List CodeInfo)} → Place ci bs → ℕ → List Val → List Val → State
+state_at at j slots values = record { code = Place.code at; pc = j; fuel = 0; m = machine slots values (Place.process at) (Place.world at); callers = Place.callers at }
+
+-- What a call of `body` on `vs` starts in, the function itself the first of `vs`.
+abbrev pub first_state : {ci : CodeInfo} {bs : Option (List CodeInfo)} → Place ci bs → CodeInfo → List Value → State
+first_state at body vs = record { code = Place.code at; pc = 1; fuel = 0; callers = Place.callers at;
+  m = record { frame = entry_frame body vs; process = Place.process at; world = Place.world at } }
+
+-- ---- Names
+
+-- Base's operators, as the values that a program reads by their names.
+abbrev pub PLUS : Value
+PLUS = function (builtins-COUNT + 0) (bytes "+")
+abbrev pub MINUS : Value
+MINUS = function (builtins-COUNT + 1) (bytes "-")
+abbrev pub TIMES : Value
+TIMES = function (builtins-COUNT + 2) (bytes "*")
+abbrev pub EQUAL : Value
+EQUAL = function (builtins-COUNT + 14) (bytes "==")
+abbrev pub ATMOST : Value
+ATMOST = function (builtins-COUNT + 17) (bytes "<=")
+
+-- In Main, the name `n` stands for `v`.
+abbrev pub Reads : {ci : CodeInfo} {bs : Option (List CodeInfo)} → Place ci bs → List ℕ → Value → Type 0
+Reads at n v = read_global n (Place.process at) ≡ ok v
+
+-- An operator's name does, unless the program has bound it: `reads-base at (bytes "+") h` is a `Reads at (bytes "+") PLUS`.
+pub reads-base : {ci : CodeInfo} {bs : Option (List CodeInfo)} (at : Place ci bs) (n : List ℕ) → find n (Process.globals (Place.process at)) ≡ none
+    → read_global n (Place.process at) ≡ e.base_name n
+reads-base at n unbound = rw (unbound) refl
+
+-- ---- Integers: an `Int64` from 0 up is its number, below 2^63
+
+pub add-small : (x y : ℕ) → x + y < 2 ^ 63 → i64.add x y ≡ x + y
+add-small x y small = omega
+
+pub sub-small : (x y : ℕ) → y ≤ x → x < 2 ^ 63 → i64.sub x y ≡ x - y
+sub-small x y le small = omega
+
+pub mul-small : (x y : ℕ) → x * y < 2 ^ 63 → i64.mul x y ≡ x * y
+mul-small x y small = omega
+
+-- `x <= y` is `not (i64.less y x)`.
+pub atmost-true : (x y : ℕ) → x ≤ y → y < 2 ^ 63 → not (i64.less y x) ≡ true
+atmost-true x y le small = grind
+
+pub atmost-false : (x y : ℕ) → y < x → x < 2 ^ 63 → not (i64.less y x) ≡ false
+atmost-false x y lt small = grind
+
+-- `x == y` is `eqb x y`, for any words.
+pub equal-true : (x y : ℕ) → x ≡ y → eqb x y ≡ true
+equal-true x y same = grind
+
+pub equal-false : (x y : ℕ) → (x ≡ y → ⊥) → eqb x y ≡ false
+equal-false x y other = grind
+
+-- ---- Calls
+
+-- A process with the types `st`: dispatch adds a call's type to the process's types, and changes nothing else.
+abbrev pub with_types : List Node → Process → Process
+with_types st p = pr.set_defs (d.with_store st (Process.defs p)) p
+
+-- **Dispatch enters a body:** in process `p` and world `w`, a call of the function `fv` on `vs` runs `body`, code `k`, and leaves the types `st`.
+-- True in any real program once `g(x) = x + 1` is defined, if `g` has no other method, for a number; from the second such call on, `st` is what `p` has already.
+pub record Enters (bs : Option (List CodeInfo)) (p : Process) (w : ℕ) (fv : Value) (vs : List Value) (k : ℕ) (body : CodeInfo) (st : List Node) : Type 0 where
+  -- The declaration of `fv`'s type; and `fv` is no builtin.
+  pub decl : ℕ
+  pub callee : fn_of fv ≡ some decl
+  pub no_builtin : builtins.builtin_of fv ≡ none
+  pub found : body_at bs k ≡ some body
+  -- With no frame, as dispatch doesn't look at it (`apply-frame`).
+  pub runs : s_apply bs decl fv vs (machine [] [] p w) ≡ (done (enter k (entry_frame body (fv ∷ vs))), machine [] [] (with_types st p) w)
+
+apply-frame : (bs : Option (List CodeInfo)) (dl : ℕ) (fv : Value) (vs : List Value) (slots values : List Val) (p : Process) (w : ℕ)
+    → s_apply bs dl fv vs (machine slots values p w)
+      ≡ ((s_apply bs dl fv vs (machine [] [] p w)).0, machine slots values (Machine.process (s_apply bs dl fv vs (machine [] [] p w)).1) w)
+apply-frame bs dl fv vs slots values p w = grind
+
+has-bodies : (bs : Option (List CodeInfo)) (k : ℕ) {body : CodeInfo} → body_at bs k ≡ some body → has_bodies bs ≡ true
+has-bodies (some l) k found = refl
+has-bodies none zero found = absurd (cc (found))
+has-bodies none (suc k) found = absurd (cc (found))
+
+body-code : (ci : CodeInfo) (bs : Option (List CodeInfo)) (k : ℕ) {body : CodeInfo} → body_at bs k ≡ some body → code_at ci bs k ≡ some body
+body-code ci bs zero found = absurd (cc (found))
+body-code ci bs (suc k) found = found
+
+-- The body entered is the code there: the first argument of its own moves.
+pub entered : (ci : CodeInfo) {bs : Option (List CodeInfo)} {p : Process} {w : ℕ} {fv : Value} {vs : List Value} {k : ℕ} {body : CodeInfo} {st : List Node}
+    → Enters bs p w fv vs k body st → code_at ci bs k ≡ some body
+entered ci {bs = bs} {k = k} en = body-code ci bs k en.found
+
+-- A free move has room for one caller more than there are.
+room : (n : ℕ) → ltb n (suc n) ≡ true
+room n = grind
+
+-- The activation that runs in `s`, waiting for the value of the call at its statement.
+abbrev pub suspended : State → Suspended
+suspended s = suspend (State.code s) (State.pc s) 0 (State.m s) (to_ssa (State.pc s))
+
+-- Where a callee runs, called in `s` at the place `at`: code `k`, in process `p`.
+abbrev pub into : {ci : CodeInfo} {bs : Option (List CodeInfo)} → Place ci bs → ℕ → Process → State → Place ci bs
+into at k p s = record { code = k; process = p; world = Place.world at; callers = Place.callers at ++ (suspended s ∷ []) }
+
+-- ---- Program 1: `sum_to`
+
+abbrev pub SUM_TO : CodeInfo
+SUM_TO = record { code = [
+    newvar 3,                                           -- 1
+    newvar 4,                                           -- 2
+    assign (to_slot 3) (rhs_atom (literal (int 0))),    -- 3
+    assign (to_slot 4) (rhs_atom (literal (int 1))),    -- 4
+    atom (global main (bytes "<=")),                    -- 5
+    atom (slot 4),                                      -- 6
+    atom (slot 2),                                      -- 7
+    call [ ssa 5, ssa 6, ssa 7 ],                       -- 8
+    gotoifnot (ssa 8) 20,                               -- 9
+    atom (global main (bytes "+")),                     -- 10
+    atom (slot 3),                                      -- 11
+    atom (slot 4),                                      -- 12
+    call [ ssa 10, ssa 11, ssa 12 ],                    -- 13
+    assign (to_slot 3) (rhs_atom (ssa 13)),             -- 14
+    atom (global main (bytes "+")),                     -- 15
+    atom (slot 4),                                      -- 16
+    call [ ssa 15, ssa 16, literal (int 1) ],           -- 17
+    assign (to_slot 4) (rhs_atom (ssa 17)),             -- 18
+    goto 5,                                             -- 19
+    atom (slot 3),                                      -- 20
+    ret (ssa 20),                                       -- 21
+  ]; slotnames = [ bytes "#self#", bytes "n", bytes "s", bytes "i" ]; nargs = 2; isva = false; site = some 0 }
+
+-- At statement `j`: the slots `x` (`#self#`, `n`, `s`, `i`), then the values of statements 5 to 8 (`t`, the test), 10 to 13 (`a`, the
+-- new `s`), 15 to 17 (`b`, the new `i`) and 20 (`r`). No other statement ever has one.
+unfoldable pub sum_at : {ci : CodeInfo} {bs : Option (List CodeInfo)} → Place ci bs → ℕ → Val4 → Val4 → Val4 → Val3 → Val → State
+sum_at at j x t a b r = state_at at j (x.0 ∷ x.1 ∷ x.2 ∷ x.3 ∷ [])
+  (none ∷ none ∷ none ∷ none ∷ t.0 ∷ t.1 ∷ t.2 ∷ t.3 ∷ none ∷ a.0 ∷ a.1 ∷ a.2 ∷ a.3 ∷ none ∷ b.0 ∷ b.1 ∷ b.2 ∷ none ∷ none ∷ r ∷ none ∷ [])
+
+pub sum-0 : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} {f n : Value} → first_state at SUM_TO (f ∷ n ∷ [])
+    ≡ sum_at at 1 (some f, some n, none, none) (none, none, none, none) (none, none, none, none) (none, none, none) none
+unfolding sum_at replicate
+sum-0 = refl
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} (here : code_at ci bs (Place.code at) ≡ some SUM_TO) where
+  unfolding sum_at builtins.call builtins.printed_raw
+
+  pub sum-1 : {f n s i r : Val} {t a : Val4} {b : Val3}
+      → free_move ci bs (sum_at at 1 (f, n, s, i) t a b r) ≡ going (sum_at at 2 (f, n, none, i) t a b r)
+  sum-1 = rw (here) refl
+
+  pub sum-2 : {f n s i r : Val} {t a : Val4} {b : Val3}
+      → free_move ci bs (sum_at at 2 (f, n, s, i) t a b r) ≡ going (sum_at at 3 (f, n, s, none) t a b r)
+  sum-2 = rw (here) refl
+
+  pub sum-3 : {f n s i r : Val} {t a : Val4} {b : Val3}
+      → free_move ci bs (sum_at at 3 (f, n, s, i) t a b r) ≡ going (sum_at at 4 (f, n, some (int 0), i) t a b r)
+  sum-3 = rw (here) refl
+
+  pub sum-4 : {f n s i r : Val} {t a : Val4} {b : Val3}
+      → free_move ci bs (sum_at at 4 (f, n, s, i) t a b r) ≡ going (sum_at at 5 (f, n, s, some (int 1)) t a b r)
+  sum-4 = rw (here) refl
+
+  pub sum-5 : {v5 v6 v7 v8 r : Val} {x a : Val4} {b : Val3} → Reads at (bytes "<=") ATMOST
+      → free_move ci bs (sum_at at 5 x (v5, v6, v7, v8) a b r) ≡ going (sum_at at 6 x (some ATMOST, v6, v7, v8) a b r)
+  sum-5 name = rw (here, name) refl
+
+  pub sum-6 : {f n s v5 v6 v7 v8 r : Val} {a : Val4} {b : Val3} {i : Value}
+      → free_move ci bs (sum_at at 6 (f, n, s, some i) (v5, v6, v7, v8) a b r) ≡ going (sum_at at 7 (f, n, s, some i) (v5, some i, v7, v8) a b r)
+  sum-6 = rw (here) refl
+
+  pub sum-7 : {f s i v5 v6 v7 v8 r : Val} {a : Val4} {b : Val3} {n : Value}
+      → free_move ci bs (sum_at at 7 (f, some n, s, i) (v5, v6, v7, v8) a b r) ≡ going (sum_at at 8 (f, some n, s, i) (v5, v6, some n, v8) a b r)
+  sum-7 = rw (here) refl
+
+  pub sum-8 : {v8 r : Val} {x a : Val4} {b : Val3} {i n : ℕ} {o : Bool} → not (i64.less n i) ≡ o
+      → free_move ci bs (sum_at at 8 x (some ATMOST, some (int i), some (int n), v8) a b r)
+        ≡ going (sum_at at 9 x (some ATMOST, some (int i), some (int n), some (bool o)) a b r)
+  sum-8 atmost = rw (here) (rw (atmost) refl)
+
+  pub sum-9-true : {v5 v6 v7 r : Val} {x a : Val4} {b : Val3} {o : Bool} → o ≡ true
+      → free_move ci bs (sum_at at 9 x (v5, v6, v7, some (bool o)) a b r) ≡ going (sum_at at 10 x (v5, v6, v7, some (bool o)) a b r)
+  sum-9-true holds = rw (here, holds) refl
+
+  pub sum-9-false : {v5 v6 v7 r : Val} {x a : Val4} {b : Val3} {o : Bool} → o ≡ false
+      → free_move ci bs (sum_at at 9 x (v5, v6, v7, some (bool o)) a b r) ≡ going (sum_at at 20 x (v5, v6, v7, some (bool o)) a b r)
+  sum-9-false fails = rw (here, fails) refl
+
+  pub sum-10 : {v10 v11 v12 v13 r : Val} {x t : Val4} {b : Val3} → Reads at (bytes "+") PLUS
+      → free_move ci bs (sum_at at 10 x t (v10, v11, v12, v13) b r) ≡ going (sum_at at 11 x t (some PLUS, v11, v12, v13) b r)
+  sum-10 name = rw (here, name) refl
+
+  pub sum-11 : {f n i v10 v11 v12 v13 r : Val} {t : Val4} {b : Val3} {s : Value}
+      → free_move ci bs (sum_at at 11 (f, n, some s, i) t (v10, v11, v12, v13) b r) ≡ going (sum_at at 12 (f, n, some s, i) t (v10, some s, v12, v13) b r)
+  sum-11 = rw (here) refl
+
+  pub sum-12 : {f n s v10 v11 v12 v13 r : Val} {t : Val4} {b : Val3} {i : Value}
+      → free_move ci bs (sum_at at 12 (f, n, s, some i) t (v10, v11, v12, v13) b r) ≡ going (sum_at at 13 (f, n, s, some i) t (v10, v11, some i, v13) b r)
+  sum-12 = rw (here) refl
+
+  pub sum-13 : {v13 r : Val} {x t : Val4} {b : Val3} {s i z : ℕ} → i64.add s i ≡ z
+      → free_move ci bs (sum_at at 13 x t (some PLUS, some (int s), some (int i), v13) b r)
+        ≡ going (sum_at at 14 x t (some PLUS, some (int s), some (int i), some (int z)) b r)
+  sum-13 sum = rw (here) (rw (sum) refl)
+
+  pub sum-14 : {f n s i v10 v11 v12 r : Val} {t : Val4} {b : Val3} {z : Value}
+      → free_move ci bs (sum_at at 14 (f, n, s, i) t (v10, v11, v12, some z) b r) ≡ going (sum_at at 15 (f, n, some z, i) t (v10, v11, v12, some z) b r)
+  sum-14 = rw (here) refl
+
+  pub sum-15 : {v15 v16 v17 r : Val} {x t a : Val4} → Reads at (bytes "+") PLUS
+      → free_move ci bs (sum_at at 15 x t a (v15, v16, v17) r) ≡ going (sum_at at 16 x t a (some PLUS, v16, v17) r)
+  sum-15 name = rw (here, name) refl
+
+  pub sum-16 : {f n s v15 v16 v17 r : Val} {t a : Val4} {i : Value}
+      → free_move ci bs (sum_at at 16 (f, n, s, some i) t a (v15, v16, v17) r) ≡ going (sum_at at 17 (f, n, s, some i) t a (v15, some i, v17) r)
+  sum-16 = rw (here) refl
+
+  pub sum-17 : {v17 r : Val} {x t a : Val4} {i z : ℕ} → i64.add i 1 ≡ z
+      → free_move ci bs (sum_at at 17 x t a (some PLUS, some (int i), v17) r) ≡ going (sum_at at 18 x t a (some PLUS, some (int i), some (int z)) r)
+  sum-17 sum = rw (here) (rw (sum) refl)
+
+  pub sum-18 : {f n s i v15 v16 r : Val} {t a : Val4} {z : Value}
+      → free_move ci bs (sum_at at 18 (f, n, s, i) t a (v15, v16, some z) r) ≡ going (sum_at at 19 (f, n, s, some z) t a (v15, v16, some z) r)
+  sum-18 = rw (here) refl
+
+  pub sum-19 : {r : Val} {x t a : Val4} {b : Val3}
+      → free_move ci bs (sum_at at 19 x t a b r) ≡ going (sum_at at 5 x t a b r)
+  sum-19 = rw (here) refl
+
+  pub sum-20 : {f n i r : Val} {t a : Val4} {b : Val3} {s : Value}
+      → free_move ci bs (sum_at at 20 (f, n, some s, i) t a b r) ≡ going (sum_at at 21 (f, n, some s, i) t a b (some s))
+  sum-20 = rw (here) refl
+
+  pub sum-21-end : {x t a : Val4} {b : Val3} {v : Value} → Place.callers at ≡ []
+      → free_move ci bs (sum_at at 21 x t a b (some v)) ≡ stopped (finished (ok v)) (State.m (sum_at at 21 x t a b (some v)))
+  sum-21-end top = rw (here, top) refl
+
+  pub sum-21-to : {x t a : Val4} {b : Val3} {v : Value} {cs : List Suspended} {c : Suspended} → Place.callers at ≡ cs ++ (c ∷ [])
+      → free_move ci bs (sum_at at 21 x t a b (some v)) ≡ returned_to c cs v (State.m (sum_at at 21 x t a b (some v)))
+  sum-21-to {cs = cs} {c = c} top = rw (here, top, last-snoc cs c, init-snoc cs c) refl
+
+-- ---- Program 2: `g`, and `f`, which calls it
+
+abbrev pub G : CodeInfo
+G = record { code = [
+    atom (global main (bytes "+")),                     -- 1
+    atom (slot 2),                                      -- 2
+    call [ ssa 1, ssa 2, literal (int 1) ],             -- 3
+    ret (ssa 3),                                        -- 4
+  ]; slotnames = [ bytes "#self#", bytes "x" ]; nargs = 2; isva = false; site = some 0 }
+
+abbrev pub F : CodeInfo
+F = record { code = [
+    atom (global main (bytes "*")),                     -- 1
+    atom (global main (bytes "g")),                     -- 2
+    atom (slot 2),                                      -- 3
+    call [ ssa 2, ssa 3 ],                              -- 4
+    call [ ssa 1, ssa 4, literal (int 2) ],             -- 5
+    ret (ssa 5),                                        -- 6
+  ]; slotnames = [ bytes "#self#", bytes "x" ]; nargs = 2; isva = false; site = some 13 }
+
+-- At statement `j`: the slots `x` (`#self#`, `x`), then the values of the statements before the `ret`, which has none.
+unfoldable pub g_at : {ci : CodeInfo} {bs : Option (List CodeInfo)} → Place ci bs → ℕ → Val2 → Val3 → State
+g_at at j x v = state_at at j (x.0 ∷ x.1 ∷ []) (v.0 ∷ v.1 ∷ v.2 ∷ none ∷ [])
+
+unfoldable pub f_at : {ci : CodeInfo} {bs : Option (List CodeInfo)} → Place ci bs → ℕ → Val2 → Val5 → State
+f_at at j x v = state_at at j (x.0 ∷ x.1 ∷ []) (v.0 ∷ v.1 ∷ v.2 ∷ v.3 ∷ v.4 ∷ none ∷ [])
+
+pub g-0 : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} {f x : Value} → first_state at G (f ∷ x ∷ []) ≡ g_at at 1 (some f, some x) (none, none, none)
+unfolding g_at replicate
+g-0 = refl
+
+pub f-0 : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} {f x : Value} → first_state at F (f ∷ x ∷ []) ≡ f_at at 1 (some f, some x) (none, none, none, none, none)
+unfolding f_at replicate
+f-0 = refl
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} (here : code_at ci bs (Place.code at) ≡ some G) where
+  unfolding g_at builtins.call builtins.printed_raw
+
+  pub g-1 : {v1 v2 v3 : Val} {x : Val2} → Reads at (bytes "+") PLUS
+      → free_move ci bs (g_at at 1 x (v1, v2, v3)) ≡ going (g_at at 2 x (some PLUS, v2, v3))
+  g-1 name = rw (here, name) refl
+
+  pub g-2 : {f v1 v2 v3 : Val} {x : Value}
+      → free_move ci bs (g_at at 2 (f, some x) (v1, v2, v3)) ≡ going (g_at at 3 (f, some x) (v1, some x, v3))
+  g-2 = rw (here) refl
+
+  pub g-3 : {v3 : Val} {x : Val2} {n z : ℕ} → i64.add n 1 ≡ z
+      → free_move ci bs (g_at at 3 x (some PLUS, some (int n), v3)) ≡ going (g_at at 4 x (some PLUS, some (int n), some (int z)))
+  g-3 sum = rw (here) (rw (sum) refl)
+
+  pub g-4-end : {v1 v2 : Val} {x : Val2} {v : Value} → Place.callers at ≡ []
+      → free_move ci bs (g_at at 4 x (v1, v2, some v)) ≡ stopped (finished (ok v)) (State.m (g_at at 4 x (v1, v2, some v)))
+  g-4-end top = rw (here, top) refl
+
+  pub g-4-to : {v1 v2 : Val} {x : Val2} {v : Value} {cs : List Suspended} {c : Suspended} → Place.callers at ≡ cs ++ (c ∷ [])
+      → free_move ci bs (g_at at 4 x (v1, v2, some v)) ≡ returned_to c cs v (State.m (g_at at 4 x (v1, v2, some v)))
+  g-4-to {cs = cs} {c = c} top = rw (here, top, last-snoc cs c, init-snoc cs c) refl
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} (here : code_at ci bs (Place.code at) ≡ some F) where
+  unfolding f_at g_at builtins.call builtins.printed_raw replicate
+
+  pub f-1 : {v1 v2 v3 v4 v5 : Val} {x : Val2} → Reads at (bytes "*") TIMES
+      → free_move ci bs (f_at at 1 x (v1, v2, v3, v4, v5)) ≡ going (f_at at 2 x (some TIMES, v2, v3, v4, v5))
+  f-1 name = rw (here, name) refl
+
+  pub f-2 : {v1 v2 v3 v4 v5 : Val} {x : Val2} {g : Value} → Reads at (bytes "g") g
+      → free_move ci bs (f_at at 2 x (v1, v2, v3, v4, v5)) ≡ going (f_at at 3 x (v1, some g, v3, v4, v5))
+  f-2 name = rw (here, name) refl
+
+  pub f-3 : {f v1 v2 v3 v4 v5 : Val} {x : Value}
+      → free_move ci bs (f_at at 3 (f, some x) (v1, v2, v3, v4, v5)) ≡ going (f_at at 4 (f, some x) (v1, v2, some x, v4, v5))
+  f-3 = rw (here) refl
+
+  -- The call: `g` starts, and `f` waits at statement 4.
+  pub f-4 : {v1 v4 v5 : Val} {x : Val2} {g v : Value} {k : ℕ} {st : List Node} → Enters bs (Place.process at) (Place.world at) g (v ∷ []) k G st
+      → free_move ci bs (f_at at 4 x (v1, some g, some v, v4, v5))
+        ≡ going (g_at (into at k (with_types st (Place.process at)) (f_at at 4 x (v1, some g, some v, v4, v5))) 1 (some g, some v) (none, none, none))
+  f-4 {v1} {v4} {v5} {x} {g} {v} {k} {st} en =
+    let run = apply-frame bs en.decl g (v ∷ []) (x.0 ∷ x.1 ∷ []) (v1 ∷ some g ∷ some v ∷ v4 ∷ v5 ∷ none ∷ []) (Place.process at) (Place.world at) in
+    rw (here, en.no_builtin, en.callee, has-bodies bs k en.found, run, en.runs, en.found, room (length (Place.callers at))) refl
+
+  pub f-5 : {v2 v3 v5 : Val} {x : Val2} {y z : ℕ} → i64.mul y 2 ≡ z
+      → free_move ci bs (f_at at 5 x (some TIMES, v2, v3, some (int y), v5)) ≡ going (f_at at 6 x (some TIMES, v2, v3, some (int y), some (int z)))
+  f-5 product = rw (here) (rw (product) refl)
+
+  pub f-6-end : {v1 v2 v3 v4 : Val} {x : Val2} {v : Value} → Place.callers at ≡ []
+      → free_move ci bs (f_at at 6 x (v1, v2, v3, v4, some v)) ≡ stopped (finished (ok v)) (State.m (f_at at 6 x (v1, v2, v3, v4, some v)))
+  f-6-end top = rw (here, top) refl
+
+  pub f-6-to : {v1 v2 v3 v4 : Val} {x : Val2} {v : Value} {cs : List Suspended} {c : Suspended} → Place.callers at ≡ cs ++ (c ∷ [])
+      → free_move ci bs (f_at at 6 x (v1, v2, v3, v4, some v)) ≡ returned_to c cs v (State.m (f_at at 6 x (v1, v2, v3, v4, some v)))
+  f-6-to {cs = cs} {c = c} top = rw (here, top, last-snoc cs c, init-snoc cs c) refl
+
+-- `g` returns to the `f` that called it, whose place is `at`: `f` goes on, in the process that `g` left.
+pub g-4-to-f : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} {k : ℕ} {p : Process} {v1 v2 v3 v4 v5 w1 w2 : Val} {x y : Val2} {v : Value}
+    → code_at ci bs k ≡ some G
+    → free_move ci bs (g_at (into at k p (f_at at 4 x (v1, v2, v3, v4, v5))) 4 y (w1, w2, some v)) ≡ going (f_at (record at { process = p }) 5 x (v1, v2, v3, some v, v5))
+unfolding g_at f_at
+g-4-to-f {at = at} {v1 = v1} {v2 = v2} {v3 = v3} {v4 = v4} {v5 = v5} {x = x} here =
+  let f = suspended (f_at at 4 x (v1, v2, v3, v4, v5)) in rw (here, last-snoc (Place.callers at) f, init-snoc (Place.callers at) f) refl
+
+-- ---- Program 3: `count`, which calls itself
+
+abbrev pub COUNT : CodeInfo
+COUNT = record { code = [
+    atom (global main (bytes "==")),                    -- 1
+    atom (slot 2),                                      -- 2
+    call [ ssa 1, ssa 2, literal (int 0) ],             -- 3
+    gotoifnot (ssa 3) 7,                                -- 4
+    assign (to_slot 3) (rhs_atom (literal (int 0))),    -- 5
+    goto 15,                                            -- 6
+    atom (global main (bytes "+")),                     -- 7
+    atom (global main (bytes "count")),                 -- 8
+    atom (global main (bytes "-")),                     -- 9
+    atom (slot 2),                                      -- 10
+    call [ ssa 9, ssa 10, literal (int 1) ],            -- 11
+    call [ ssa 8, ssa 11 ],                             -- 12
+    call [ ssa 7, literal (int 1), ssa 12 ],            -- 13
+    assign (to_slot 3) (rhs_atom (ssa 13)),             -- 14
+    atom (slot 3),                                      -- 15
+    ret (ssa 15),                                       -- 16
+  ]; slotnames = [ bytes "#self#", bytes "n", bytes "" ]; nargs = 2; isva = false; site = some 0 }
+
+-- At statement `j`: the slots `x` (`#self#`, `n`, and the one without a name that holds the `?:`'s value), then the values of
+-- statements 1 to 3 (`t`, the test), 7 to 13 (`u`, the second branch) and 15 (`r`). No other statement ever has one.
+unfoldable pub count_at : {ci : CodeInfo} {bs : Option (List CodeInfo)} → Place ci bs → ℕ → Val3 → Val3 → Val7 → Val → State
+count_at at j x t u r = state_at at j (x.0 ∷ x.1 ∷ x.2 ∷ [])
+  (t.0 ∷ t.1 ∷ t.2 ∷ none ∷ none ∷ none ∷ u.0 ∷ u.1 ∷ u.2 ∷ u.3 ∷ u.4 ∷ u.5 ∷ u.6 ∷ none ∷ r ∷ none ∷ [])
+
+pub count-0 : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} {f n : Value} → first_state at COUNT (f ∷ n ∷ [])
+    ≡ count_at at 1 (some f, some n, none) (none, none, none) (none, none, none, none, none, none, none) none
+unfolding count_at replicate
+count-0 = refl
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} (here : code_at ci bs (Place.code at) ≡ some COUNT) where
+  unfolding count_at builtins.call builtins.printed_raw replicate
+
+  pub count-1 : {v1 v2 v3 r : Val} {x : Val3} {u : Val7} → Reads at (bytes "==") EQUAL
+      → free_move ci bs (count_at at 1 x (v1, v2, v3) u r) ≡ going (count_at at 2 x (some EQUAL, v2, v3) u r)
+  count-1 name = rw (here, name) refl
+
+  pub count-2 : {f q v1 v2 v3 r : Val} {u : Val7} {n : Value}
+      → free_move ci bs (count_at at 2 (f, some n, q) (v1, v2, v3) u r) ≡ going (count_at at 3 (f, some n, q) (v1, some n, v3) u r)
+  count-2 = rw (here) refl
+
+  pub count-3 : {v3 r : Val} {x : Val3} {u : Val7} {n : ℕ} {o : Bool} → eqb n 0 ≡ o
+      → free_move ci bs (count_at at 3 x (some EQUAL, some (int n), v3) u r) ≡ going (count_at at 4 x (some EQUAL, some (int n), some (bool o)) u r)
+  count-3 equal = rw (here) (rw (equal) refl)
+
+  pub count-4-true : {v1 v2 r : Val} {x : Val3} {u : Val7} {o : Bool} → o ≡ true
+      → free_move ci bs (count_at at 4 x (v1, v2, some (bool o)) u r) ≡ going (count_at at 5 x (v1, v2, some (bool o)) u r)
+  count-4-true holds = rw (here, holds) refl
+
+  pub count-4-false : {v1 v2 r : Val} {x : Val3} {u : Val7} {o : Bool} → o ≡ false
+      → free_move ci bs (count_at at 4 x (v1, v2, some (bool o)) u r) ≡ going (count_at at 7 x (v1, v2, some (bool o)) u r)
+  count-4-false fails = rw (here, fails) refl
+
+  pub count-5 : {f n q r : Val} {t : Val3} {u : Val7}
+      → free_move ci bs (count_at at 5 (f, n, q) t u r) ≡ going (count_at at 6 (f, n, some (int 0)) t u r)
+  count-5 = rw (here) refl
+
+  pub count-6 : {r : Val} {x t : Val3} {u : Val7}
+      → free_move ci bs (count_at at 6 x t u r) ≡ going (count_at at 15 x t u r)
+  count-6 = rw (here) refl
+
+  pub count-7 : {v7 v8 v9 v10 v11 v12 v13 r : Val} {x t : Val3} → Reads at (bytes "+") PLUS
+      → free_move ci bs (count_at at 7 x t (v7, v8, v9, v10, v11, v12, v13) r) ≡ going (count_at at 8 x t (some PLUS, v8, v9, v10, v11, v12, v13) r)
+  count-7 name = rw (here, name) refl
+
+  pub count-8 : {v7 v8 v9 v10 v11 v12 v13 r : Val} {x t : Val3} {c : Value} → Reads at (bytes "count") c
+      → free_move ci bs (count_at at 8 x t (v7, v8, v9, v10, v11, v12, v13) r) ≡ going (count_at at 9 x t (v7, some c, v9, v10, v11, v12, v13) r)
+  count-8 name = rw (here, name) refl
+
+  pub count-9 : {v7 v8 v9 v10 v11 v12 v13 r : Val} {x t : Val3} → Reads at (bytes "-") MINUS
+      → free_move ci bs (count_at at 9 x t (v7, v8, v9, v10, v11, v12, v13) r) ≡ going (count_at at 10 x t (v7, v8, some MINUS, v10, v11, v12, v13) r)
+  count-9 name = rw (here, name) refl
+
+  pub count-10 : {f q v7 v8 v9 v10 v11 v12 v13 r : Val} {t : Val3} {n : Value}
+      → free_move ci bs (count_at at 10 (f, some n, q) t (v7, v8, v9, v10, v11, v12, v13) r)
+        ≡ going (count_at at 11 (f, some n, q) t (v7, v8, v9, some n, v11, v12, v13) r)
+  count-10 = rw (here) refl
+
+  pub count-11 : {v7 v8 v11 v12 v13 r : Val} {x t : Val3} {n z : ℕ} → i64.sub n 1 ≡ z
+      → free_move ci bs (count_at at 11 x t (v7, v8, some MINUS, some (int n), v11, v12, v13) r)
+        ≡ going (count_at at 12 x t (v7, v8, some MINUS, some (int n), some (int z), v12, v13) r)
+  count-11 difference = rw (here) (rw (difference) refl)
+
+  -- The call: a `count` starts, and this one waits at statement 12.
+  pub count-12 : {v7 v9 v10 v12 v13 r : Val} {x t : Val3} {c v : Value} {k : ℕ} {st : List Node} → Enters bs (Place.process at) (Place.world at) c (v ∷ []) k COUNT st
+      → free_move ci bs (count_at at 12 x t (v7, some c, v9, v10, some v, v12, v13) r)
+        ≡ going (count_at (into at k (with_types st (Place.process at)) (count_at at 12 x t (v7, some c, v9, v10, some v, v12, v13) r)) 1
+            (some c, some v, none) (none, none, none) (none, none, none, none, none, none, none) none)
+  count-12 {v7} {v9} {v10} {v12} {v13} {r} {x} {t} {c} {v} {k} {st} en =
+    let run = apply-frame bs en.decl c (v ∷ []) (x.0 ∷ x.1 ∷ x.2 ∷ [])
+      (t.0 ∷ t.1 ∷ t.2 ∷ none ∷ none ∷ none ∷ v7 ∷ some c ∷ v9 ∷ v10 ∷ some v ∷ v12 ∷ v13 ∷ none ∷ r ∷ none ∷ []) (Place.process at) (Place.world at) in
+    rw (here, en.no_builtin, en.callee, has-bodies bs k en.found, run, en.runs, en.found, room (length (Place.callers at))) refl
+
+  pub count-13 : {v8 v9 v10 v11 v13 r : Val} {x t : Val3} {y z : ℕ} → i64.add 1 y ≡ z
+      → free_move ci bs (count_at at 13 x t (some PLUS, v8, v9, v10, v11, some (int y), v13) r)
+        ≡ going (count_at at 14 x t (some PLUS, v8, v9, v10, v11, some (int y), some (int z)) r)
+  count-13 sum = rw (here) (rw (sum) refl)
+
+  pub count-14 : {f n q v7 v8 v9 v10 v11 v12 r : Val} {t : Val3} {z : Value}
+      → free_move ci bs (count_at at 14 (f, n, q) t (v7, v8, v9, v10, v11, v12, some z) r) ≡ going (count_at at 15 (f, n, some z) t (v7, v8, v9, v10, v11, v12, some z) r)
+  count-14 = rw (here) refl
+
+  pub count-15 : {f n r : Val} {t : Val3} {u : Val7} {q : Value}
+      → free_move ci bs (count_at at 15 (f, n, some q) t u r) ≡ going (count_at at 16 (f, n, some q) t u (some q))
+  count-15 = rw (here) refl
+
+  pub count-16-end : {x t : Val3} {u : Val7} {v : Value} → Place.callers at ≡ []
+      → free_move ci bs (count_at at 16 x t u (some v)) ≡ stopped (finished (ok v)) (State.m (count_at at 16 x t u (some v)))
+  count-16-end top = rw (here, top) refl
+
+  pub count-16-to : {x t : Val3} {u : Val7} {v : Value} {cs : List Suspended} {c : Suspended} → Place.callers at ≡ cs ++ (c ∷ [])
+      → free_move ci bs (count_at at 16 x t u (some v)) ≡ returned_to c cs v (State.m (count_at at 16 x t u (some v)))
+  count-16-to {cs = cs} {c = c} top = rw (here, top, last-snoc cs c, init-snoc cs c) refl
+
+-- `count` returns to the `count` that called it, whose place is `at`: that one goes on, in the process that this one left.
+pub count-16-to-count : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} {k : ℕ} {p : Process} {v7 v8 v9 v10 v11 v12 v13 r : Val}
+    {x t y s : Val3} {u : Val7} {v : Value} → code_at ci bs k ≡ some COUNT
+    → free_move ci bs (count_at (into at k p (count_at at 12 x t (v7, v8, v9, v10, v11, v12, v13) r)) 16 y s u (some v))
+      ≡ going (count_at (record at { process = p }) 13 x t (v7, v8, v9, v10, v11, some v, v13) r)
+unfolding count_at
+count-16-to-count {at = at} {v7 = v7} {v8 = v8} {v9 = v9} {v10 = v10} {v11 = v11} {v12 = v12} {v13 = v13} {r = r} {x = x} {t = t} here =
+  let c = suspended (count_at at 12 x t (v7, v8, v9, v10, v11, v12, v13) r) in rw (here, last-snoc (Place.callers at) c, init-snoc (Place.callers at) c) refl
+
+-- ---- What the calls ask, in the processes that these programs make
+
+-- A definition at the top, `f(…) = …`, whose body is the program's `b`: `declare_function` and `define_method`, a `latestworld` after each.
+newest : Machine → Machine
+newest m = with_world (Defs.world (Process.defs (Machine.process m))) m
+
+defined : List ℕ → ℕ → Machine → Machine
+unfolding newest
+defined f b m = newest (define_m G f (global core (bytes "Any") ∷ []) b false (newest (declare_m f m).1)).1
+
+-- After program 2's two definitions, in world 5; and after program 3's one, in world 3.
+pub process_2 : Process
+process_2 = Machine.process (defined (bytes "f") 1 (defined (bytes "g") 0 (machine [] [] start 1)))
+
+pub process_3 : Process
+process_3 = Machine.process (defined (bytes "count") 0 (machine [] [] start 1))
+
+-- The first function that a program defines, `f`; and the types after a call of it on an `Int64`.
+abbrev pub first_function : List ℕ → Value
+first_function f = function (length (Defs.decls (Process.defs start))) f
+
+pub types_after : Process → List ℕ → List Node
+types_after p f = (call_type (Defs.store (Process.defs p)) (first_function f) (int 0 ∷ [])).0
+
+pub names-2 : (read_global (bytes "g") process_2 ≡ ok (first_function (bytes "g"))) × (read_global (bytes "+") process_2 ≡ ok PLUS)
+    × (read_global (bytes "*") process_2 ≡ ok TIMES)
+unfolding process_2 defined
+names-2 = (refl, refl, refl)
+
+pub names-3 : (read_global (bytes "count") process_3 ≡ ok (first_function (bytes "count"))) × (read_global (bytes "==") process_3 ≡ ok EQUAL)
+    × (read_global (bytes "+") process_3 ≡ ok PLUS) × (read_global (bytes "-") process_3 ≡ ok MINUS)
+unfolding process_3 defined
+names-3 = (refl, refl, refl, refl)
+
+pub g-enters : (x : ℕ) → Enters (some (G ∷ F ∷ [])) process_2 5 (first_function (bytes "g")) (int x ∷ []) 1 G (types_after process_2 (bytes "g"))
+unfolding process_2 defined types_after call_type
+g-enters x = record { decl = length (Defs.decls (Process.defs start)); callee = refl; no_builtin = refl; found = refl; runs = refl }
+
+pub count-enters : (n : ℕ) → Enters (some (COUNT ∷ [])) process_3 3 (first_function (bytes "count")) (int n ∷ []) 1 COUNT (types_after process_3 (bytes "count"))
+unfolding process_3 defined types_after call_type
+count-enters n = record { decl = length (Defs.decls (Process.defs start)); callee = refl; no_builtin = refl; found = refl; runs = refl }
+
+-- Inside `count`, the type of the call is there already, and the process stays as it is.
+pub count-enters-again : (n : ℕ) → let p = with_types (types_after process_3 (bytes "count")) process_3 in
+    Enters (some (COUNT ∷ [])) p 3 (first_function (bytes "count")) (int n ∷ []) 1 COUNT (Defs.store (Process.defs p))
+unfolding process_3 defined types_after call_type
+count-enters-again n = record { decl = length (Defs.decls (Process.defs start)); callee = refl; no_builtin = refl; found = refl; runs = refl }

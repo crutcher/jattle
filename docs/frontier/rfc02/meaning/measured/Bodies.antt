@@ -1,0 +1,315 @@
+-- Calls of three small programs (`Common.antt`), proved with the trees of their bodies (`Bodies.antt`): `sum_to(n)` is `n * (n + 1) / 2`,
+-- `f(x)` is `(x + 1) * 2`, and `count(n)` is `n`.
+--
+-- - `Gives`: what is said of a call. `g-gives`, `sum-gives`, `f-gives`, `count-gives`: the facts.
+-- - A body's own tree is an equation, a chain of its moves: `move ⟫ move ⟫ ends move`, or `⟫ calls … move` where it calls.
+-- - `gives` closes such a tree, and `closes-call` a call's node in it, by the callee's fact alone.
+-- - `above-any`: a fact holds above any callers.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌^◌
+from native.List use replicate
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, some, none
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from RattleTrees.Node use Signature, op, ret
+from RattleTrees.Tree use Tree, node, pure, step, ◌>>=◌
+from RattleTrees.Proofs.Tree use bind-pure, pure-bind, step-bind
+from Rattle.types.types use Node
+from Rattle.base.specs use Value, bool, int, ok
+use Rattle.base.specs.Int64 as i64
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.Process use Defs, Process
+from Rattle.eval.specs.EvalIr use Frame, Machine, Result, Suspended, State, Moved, code_at, finished, going, stopped, with_process
+from Rattle.eval.specs.Meaning use Writes, bare, free_move, meaning, told, trace_of
+from Rattle.eval.specs.Lemmas.Bodies use Ended, Open, alone, back, begun, body, call-is, close, close-bind, close-call, close-of, close-step, open-call, open-ended, open-move, opened, rest, tied
+use Rattle.eval.specs.Lemmas.Common as c
+
+-- ---- Silent steps
+
+-- `n` silent steps, and then `t`.
+unfoldable pub waits : {E : Signature} {A : Type 0} → ℕ → Tree E A → Tree E A
+waits zero t = t
+waits (suc n) t = step (waits n t)
+
+-- What passes one silent step on passes them all on.
+waits-through : {E F : Signature} {A B : Type 0} (f : Tree E A → Tree F B) → ((t : Tree E A) → f (step t) ≡ step (f t))
+    → (n : ℕ) (t : Tree E A) → f (waits n t) ≡ waits n (f t)
+unfolding waits
+waits-through f one zero t = refl
+waits-through f one (suc n) t = one (waits n t) ∙ ap step (waits-through f one n t)
+
+pub waits-add : {E : Signature} {A : Type 0} (m n : ℕ) (t : Tree E A) → waits m (waits n t) ≡ waits (m + n) t
+unfolding waits
+waits-add zero n t = let e : n ≡ zero + n = omega in ap (λ k. waits k t) e
+waits-add (suc m) n t = let e : suc (m + n) ≡ suc m + n = omega in ap step (waits-add m n t) ∙ ap (λ k. waits k t) e
+
+-- ---- The open tree of a body that writes nothing
+
+-- Such a body is in such states: no caller waits in them, and no event.
+pub record Quiet (s : State) : Type 0 where
+  pub alone : State.callers s ≡ []
+  pub still : trace_of (State.m s) ≡ []
+
+abbrev machine_of : Moved → Machine
+machine_of (going s) = State.m s
+machine_of (stopped r m) = m
+
+told-still : (x : Moved) → trace_of (machine_of x) ≡ [] → told x ≡ ([], x)
+told-still (going s) e = λ i. (e i, going (record s { m = with_process (record (Machine.process (State.m s)) { trace = sym e i }) (State.m s) }))
+told-still (stopped r m) e = λ i. (e i, stopped r (with_process (record (Machine.process m) { trace = sym e i }) m))
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} where
+  one-move : {s : State} {x : Moved} → State.callers s ≡ [] → trace_of (machine_of x) ≡ [] → free_move ci bs s ≡ x → opened ci bs ([], going s) ≡ step (opened ci bs ([], x))
+  one-move {s} {x} top still e = open-move ci bs s top ∙ ap (λ x. step (opened ci bs (told x))) e ∙ ap (λ x. step (opened ci bs x)) (told-still x still)
+
+  -- A move is a silent step, and then the rest.
+  infixr 20 ◌⟫◌
+  pub ◌⟫◌ : {s s2 : State} {n : ℕ} {t : Open Ended} ⦃q : Quiet s⦄ ⦃q2 : Quiet s2⦄ → free_move ci bs s ≡ going s2
+      → opened ci bs ([], going s2) ≡ waits n t → opened ci bs ([], going s) ≡ waits (suc n) t
+  unfolding waits
+  ◌⟫◌ ⦃q⦄ ⦃q2⦄ e then = one-move q.alone q2.still e ∙ ap step then
+
+  -- The last move.
+  pub ends : {s : State} {r : Result} ⦃q : Quiet s⦄ → free_move ci bs s ≡ stopped r (State.m s) → opened ci bs ([], going s) ≡ waits 1 (pure (r, State.m s))
+  unfolding waits
+  ends {s} {r} ⦃q⦄ e = one-move q.alone q.still e ∙ ap step (open-ended ci bs r (State.m s))
+
+  -- A move that calls: a silent step, and the call's node.
+  pub calls : {s s2 : State} {caller : Suspended} ⦃q : Quiet s⦄ → State.callers s2 ≡ caller ∷ [] → trace_of (State.m s2) ≡ [] → free_move ci bs s ≡ going s2
+      → opened ci bs ([], going s) ≡ waits 1 (node (op (inl (alone s2)) λ x. opened ci bs (back caller x)))
+  unfolding waits
+  calls {s2 = s2} {caller} ⦃q⦄ one still e = one-move q.alone still e ∙ ap step (open-call ci bs s2 caller [] one)
+
+  -- ---- A body closed
+
+  -- **What a call's node becomes:** what the call means, and then the rest of the body with its answer.
+  pub closed-call : {A : Type 0} (s : State) (next : Ended → Open A) → close ci bs (node (op (inl (alone s)) next)) ≡ (meaning ci bs (alone s) >>= λ x. close ci bs (next x))
+  closed-call s next =
+    let s0 = bare (alone s) in
+    close-call ci bs (alone s) next ∙ sym (close-step ci bs (begun ci bs s0 >>= next))
+    ∙ ap (close ci bs) (sym (step-bind (begun ci bs s0) next) ∙ ap (λ t. t >>= next) (sym (open-move ci bs s0 refl)))
+    ∙ close-bind ci bs (body ci bs s0) next
+    ∙ ap (λ t. t >>= λ x. close ci bs (next x)) (ap (close ci bs) (sym (bind-pure (body ci bs s0))) ∙ sym (tied ci bs (alone s)))
+
+-- **A call that starts in `s` gives `v`,** and leaves the process `p`: alone, it takes some silent steps, and ends so. It writes nothing.
+pub record Gives (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) (v : Value) (p : Process) : Type 0 where
+  pub steps : ℕ
+  -- The callee's own, which no caller sees.
+  pub frame : Frame
+  pub means : meaning ci bs (alone s) ≡ waits steps (pure (finished (ok v), record { frame = frame; process = p; world = Machine.world (State.m s) }))
+
+-- What the caller finds: the callee's machine at its end.
+abbrev pub left : {ci : CodeInfo} {bs : Option (List CodeInfo)} {s : State} {v : Value} {p : Process} → Gives ci bs s v p → Ended
+left {s = s} {v = v} {p = p} g = (finished (ok v), record { frame = g.frame; process = p; world = Machine.world (State.m s) })
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} where
+  -- What follows a call follows its silent steps, with its end.
+  after-call : {A : Type 0} {s : State} {v : Value} {p : Process} (g : Gives ci bs s v p) (next : Ended → Tree Writes A)
+      → (meaning ci bs (alone s) >>= next) ≡ waits g.steps (next (left g))
+  after-call g next = ap (λ t. t >>= next) g.means ∙ waits-through (λ t. t >>= next) (λ t. step-bind t next) g.steps (pure (left g))
+    ∙ ap (waits g.steps) (pure-bind (left g) next)
+
+  -- **Above any callers,** the machine takes these silent steps, and then does what the callers make of the end.
+  pub above-any : {s : State} {v : Value} {p : Process} (g : Gives ci bs s v p)
+      → meaning ci bs s ≡ waits g.steps (close ci bs (rest ci bs (State.callers (bare s)) (left g)))
+  above-any {s} g = call-is ci bs s ∙ after-call g (λ x. close ci bs (rest ci bs (State.callers (bare s)) x))
+
+  -- Closed, the open tree `t` is some silent steps and then the end `x`.
+  abbrev pub Closes : Open Ended → Ended → Type 0
+  Closes t x = (n : ℕ) × (close ci bs t ≡ waits n (pure x))
+
+  closes-end : (x : Ended) → Closes (pure x) x
+  unfolding waits
+  closes-end x = (0, close-of ci bs (ret x))
+
+  closes-waits : {t : Open Ended} {x : Ended} (n : ℕ) → Closes t x → Closes (waits n t) x
+  closes-waits {t} {x} n (k, e) = (n + k, waits-through (close ci bs) (close-step ci bs) n t ∙ ap (waits n) e ∙ waits-add n k (pure x))
+
+  -- **A call,** by the fact about its callee as a whole: `t` is the rest of the body, once the callee has given its value.
+  pub closes-call : {s : State} {v : Value} {p : Process} {x : Ended} {t : Open Ended} {next : Ended → Open Ended} (g : Gives ci bs s v p)
+      → next (left g) ≡ t → Closes t x → Closes (node (op (inl (alone s)) next)) x
+  closes-call {s} {x = x} {next = next} g then (k, e) =
+    (g.steps + k, closed-call s next ∙ after-call g (λ x. close ci bs (next x)) ∙ ap (waits g.steps) (ap (close ci bs) then ∙ e) ∙ waits-add g.steps k (pure x))
+
+  -- **From the open tree to the call:** a body whose tree closes to the end `v` gives `v`.
+  pub gives : {s : State} {v : Value} {p : Process} {fr : Frame} {t : Open Ended} → body ci bs (bare s) ≡ t
+      → Closes t (finished (ok v), record { frame = fr; process = p; world = Machine.world (State.m s) }) → Gives ci bs s v p
+  gives {s} {fr = fr} tree (n, e) = record { steps = n; frame = fr; means = tied ci bs (alone s) ∙ ap (close ci bs) (bind-pure (body ci bs (bare s)) ∙ tree) ∙ e }
+
+-- Where a callee runs, alone: code `k`, called in `at`, with the types `st` added.
+abbrev called : {ci : CodeInfo} {bs : Option (List CodeInfo)} → c.Place ci bs → ℕ → List Node → c.Place ci bs
+called at k st = record { code = k; process = c.with_types st (c.Place.process at); world = c.Place.world at; callers = [] }
+
+-- ---- `g`, and the open trees of the others
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} (at : c.Place ci bs) (quiet : Process.trace (c.Place.process at) ≡ []) where
+  -- The place without its callers.
+  abbrev top : c.Place ci bs
+  top = record at { callers = [] }
+
+  instance g-quiet : {j : ℕ} {x : c.Val2} {v : c.Val3} → Quiet (c.g_at top j x v)
+  unfolding c.g_at
+  g-quiet = record { alone = refl; still = quiet }
+
+  g-open : {f : Value} {x : ℕ} → code_at ci bs (c.Place.code at) ≡ some c.G → c.Reads at (bytes "+") c.PLUS → x + 1 < 2 ^ 63
+      → body ci bs (c.first_state at c.G (f ∷ int x ∷ []))
+        ≡ waits 4 (pure (finished (ok (int (x + 1))), State.m (c.g_at top 4 (some f, some (int x)) (some c.PLUS, some (int x), some (int (x + 1))))))
+  g-open {x = x} here plus small =
+    ap (λ s. opened ci bs ([], going s)) (c.g-0 {at = top})
+    ∙ (c.g-1 here plus ⟫ c.g-2 here ⟫ c.g-3 here (c.add-small x 1 small) ⟫ ends (c.g-4-end here refl))
+
+  pub g-gives : {f : Value} {x : ℕ} → code_at ci bs (c.Place.code at) ≡ some c.G → c.Reads at (bytes "+") c.PLUS → x + 1 < 2 ^ 63
+      → Gives ci bs (c.first_state at c.G (f ∷ int x ∷ [])) (int (x + 1)) (c.Place.process at)
+  unfolding c.g_at
+  g-gives here plus small = gives (g-open here plus small) (closes-waits 4 (closes-end _))
+
+  -- ---- `sum_to`: a loop
+
+  instance sum-quiet : {j : ℕ} {x t a : c.Val4} {b : c.Val3} {r : c.Val} → Quiet (c.sum_at top j x t a b r)
+  unfolding c.sum_at
+  sum-quiet = record { alone = refl; still = quiet }
+
+  -- From `s` on, the open tree of `sum_to` is silent steps, and then its end with `r`.
+  abbrev Sums : State → ℕ → Type 0
+  Sums s r = (n : ℕ) × (x t a : c.Val4) × (b : c.Val3)
+    × (opened ci bs ([], going s) ≡ waits n (pure (finished (ok (int r)), State.m (c.sum_at top 21 x t a b (some (int r))))))
+
+  mod _ (here : code_at ci bs (c.Place.code at) ≡ some c.SUM_TO) (atmost : c.Reads at (bytes "<=") c.ATMOST) (plus : c.Reads at (bytes "+") c.PLUS) where
+    -- The loop with `k` rounds to go, at `s` and `i`; `r` in the end.
+    sum-loop : {f : Value} {n r : ℕ} → n + 1 < 2 ^ 63 → r < 2 ^ 63 → (k i s : ℕ) → i + k ≡ n + 1 → 2 * r + k ≡ 2 * s + k * (2 * i + k)
+        → {t a : c.Val4} {b : c.Val3} → Sums (c.sum_at top 5 (some f, some (int n), some (int s), some (int i)) t a b none) r
+    sum-loop {n = n} {r} small fits zero i s rounds total =
+      let same : s ≡ r = omega in
+      subst (Sums _) same (_, _, _, _, _, c.sum-5 here atmost ⟫ c.sum-6 here ⟫ c.sum-7 here ⟫ c.sum-8 here (c.atmost-false i n omega omega)
+        ⟫ c.sum-9-false here refl ⟫ c.sum-20 here ⟫ ends (c.sum-21-end here refl))
+    sum-loop {n = n} {r} small fits (suc k) i s rounds total =
+      let more = sum-loop small fits k (i + 1) (s + i) omega omega in
+      (_, more.1, more.2, more.3, more.4, c.sum-5 here atmost ⟫ c.sum-6 here ⟫ c.sum-7 here ⟫ c.sum-8 here (c.atmost-true i n omega omega)
+        ⟫ c.sum-9-true here refl ⟫ c.sum-10 here plus ⟫ c.sum-11 here ⟫ c.sum-12 here ⟫ c.sum-13 here (c.add-small s i omega) ⟫ c.sum-14 here
+        ⟫ c.sum-15 here plus ⟫ c.sum-16 here ⟫ c.sum-17 here (c.add-small i 1 omega) ⟫ c.sum-18 here ⟫ c.sum-19 here ⟫ more.5)
+
+    sum-open : {f : Value} {n r : ℕ} → 2 * r ≡ n * (n + 1) → r < 2 ^ 63 → Sums (alone (c.first_state at c.SUM_TO (f ∷ int n ∷ []))) r
+    sum-open {n = n} {r} total fits =
+      let loop = sum-loop (small n total) fits n 1 0 omega omega in
+      (_, loop.1, loop.2, loop.3, loop.4, ap (λ s. opened ci bs ([], going s)) (c.sum-0 {at = top}) ∙ (c.sum-1 here ⟫ c.sum-2 here ⟫ c.sum-3 here ⟫ c.sum-4 here ⟫ loop.5))
+      where
+        small : (n : ℕ) → 2 * r ≡ n * (n + 1) → n + 1 < 2 ^ 63
+        small zero e = omega
+        small (suc m) e = omega
+
+    -- **`sum_to(n)` is `n * (n + 1) / 2`.**
+    pub sum-gives : {f : Value} {n r : ℕ} → 2 * r ≡ n * (n + 1) → r < 2 ^ 63 → Gives ci bs (c.first_state at c.SUM_TO (f ∷ int n ∷ [])) (int r) (c.Place.process at)
+    unfolding c.sum_at
+    sum-gives total fits = let o = sum-open total fits in gives o.5 (closes-waits _ (closes-end _))
+
+  -- ---- `f`, which calls `g`
+
+  instance f-quiet : {j : ℕ} {x : c.Val2} {v : c.Val5} → Quiet (c.f_at top j x v)
+  unfolding c.f_at
+  f-quiet = record { alone = refl; still = quiet }
+
+  -- `f(x)`, waiting for `g(x)`.
+  abbrev pub f-waits : Value → Value → ℕ → Suspended
+  f-waits f g x = c.suspended (c.f_at top 4 (some f, some (int x)) (some c.TIMES, some g, some (int x), none, none))
+
+  -- **`f`'s own tree:** silent steps, a call of `g`, and the rest.
+  f-open : {f g : Value} {x k : ℕ} {st : List Node} → code_at ci bs (c.Place.code at) ≡ some c.F → c.Reads at (bytes "*") c.TIMES → c.Reads at (bytes "g") g
+      → c.Enters bs (c.Place.process at) (c.Place.world at) g (int x ∷ []) k c.G st
+      → body ci bs (c.first_state at c.F (f ∷ int x ∷ []))
+        ≡ waits 4 (node (op (inl (c.first_state (called at k st) c.G (g ∷ int x ∷ []))) λ y. opened ci bs (back (f-waits f g x) y)))
+  unfolding c.g_at replicate
+  f-open here times its-g enters = ap (λ s. opened ci bs ([], going s)) (c.f-0 {at = top})
+    ∙ (c.f-1 here times ⟫ c.f-2 here its-g ⟫ c.f-3 here ⟫ calls refl quiet (c.f-4 here enters))
+
+  -- The rest, with `g`'s value.
+  f-rest : {x : c.Val2} {v2 v3 : c.Val} {y : ℕ} → code_at ci bs (c.Place.code at) ≡ some c.F → y * 2 < 2 ^ 63
+      → opened ci bs ([], going (c.f_at top 5 x (some c.TIMES, v2, v3, some (int y), none)))
+        ≡ waits 2 (pure (finished (ok (int (y * 2))), State.m (c.f_at top 6 x (some c.TIMES, v2, v3, some (int y), some (int (y * 2))))))
+  f-rest {y = y} here fits = c.f-5 here (c.mul-small y 2 fits) ⟫ ends (c.f-6-end here refl)
+
+  -- ---- `count`, which calls itself
+
+  instance count-quiet : {j : ℕ} {x t : c.Val3} {u : c.Val7} {r : c.Val} → Quiet (c.count_at top j x t u r)
+  unfolding c.count_at
+  count-quiet = record { alone = refl; still = quiet }
+
+  -- `count(n + 1)`, about to call `count(n)`; `self` is what the name `count` stands for.
+  abbrev pub count-calling : Value → Value → ℕ → State
+  count-calling f self n = c.count_at top 12 (some f, some (int (suc n)), none) (some c.EQUAL, some (int (suc n)), some (bool false))
+    (some c.PLUS, some self, some c.MINUS, some (int (suc n)), some (int n), none, none) none
+
+  -- What such a call becomes: its node, and what the caller makes of the answer.
+  abbrev pub count-call : Value → Value → ℕ → ℕ → List Node → Open Ended
+  count-call f self n k st = node (op (inl (c.first_state (called at k st) c.COUNT (self ∷ int n ∷ []))) λ y. opened ci bs (back (c.suspended (count-calling f self n)) y))
+
+  mod _ (here : code_at ci bs (c.Place.code at) ≡ some c.COUNT) where
+    -- **`count`'s own tree:** at 0, silent steps and the end;
+    count-zero : {f : Value} → c.Reads at (bytes "==") c.EQUAL → body ci bs (c.first_state at c.COUNT (f ∷ int 0 ∷ []))
+        ≡ waits 8 (pure (finished (ok (int 0)), State.m (c.count_at top 16 (some f, some (int 0), some (int 0)) (some c.EQUAL, some (int 0), some (bool true))
+            (none, none, none, none, none, none, none) (some (int 0)))))
+    count-zero equal = ap (λ s. opened ci bs ([], going s)) (c.count-0 {at = top})
+      ∙ (c.count-1 here equal ⟫ c.count-2 here ⟫ c.count-3 here refl ⟫ c.count-4-true here refl ⟫ c.count-5 here ⟫ c.count-6 here ⟫ c.count-15 here ⟫ ends (c.count-16-end here refl))
+
+    count-calls : {f self : Value} {n k : ℕ} {st : List Node} → c.Enters bs (c.Place.process at) (c.Place.world at) self (int n ∷ []) k c.COUNT st
+        → opened ci bs ([], going (count-calling f self n)) ≡ waits 1 (count-call f self n k st)
+    unfolding c.count_at replicate
+    count-calls enters = calls ⦃q = count-quiet⦄ refl quiet (c.count-12 {at = top} here enters)
+
+    -- above 0, silent steps, a call of `count` on one less, and the rest.
+    count-more : {f self : Value} {n k : ℕ} {st : List Node} → c.Reads at (bytes "==") c.EQUAL → c.Reads at (bytes "+") c.PLUS → c.Reads at (bytes "-") c.MINUS
+        → c.Reads at (bytes "count") self → c.Enters bs (c.Place.process at) (c.Place.world at) self (int n ∷ []) k c.COUNT st → suc n < 2 ^ 63
+        → body ci bs (c.first_state at c.COUNT (f ∷ int (suc n) ∷ [])) ≡ waits 10 (count-call f self n k st)
+    count-more {n = n} equal plus minus its-self enters fits =
+      let one-less : i64.sub (suc n) 1 ≡ n = omega in
+      ap (λ s. opened ci bs ([], going s)) (c.count-0 {at = top})
+      ∙ (c.count-1 here equal ⟫ c.count-2 here ⟫ c.count-3 here (c.equal-false (suc n) 0 omega) ⟫ c.count-4-false here refl ⟫ c.count-7 here plus ⟫ c.count-8 here its-self
+        ⟫ c.count-9 here minus ⟫ c.count-10 here ⟫ c.count-11 here one-less ⟫ count-calls enters)
+
+    -- The rest, with that call's value.
+    count-rest : {x t : c.Val3} {v8 v9 v10 v11 : c.Val} {y : ℕ} → suc y < 2 ^ 63
+        → opened ci bs ([], going (c.count_at top 13 x t (some c.PLUS, v8, v9, v10, v11, some (int y), none) none))
+          ≡ waits 4 (pure (finished (ok (int (suc y))), State.m (c.count_at top 16 (x.0, x.1, some (int (suc y))) t
+              (some c.PLUS, v8, v9, v10, v11, some (int y), some (int (suc y))) (some (int (suc y))))))
+    count-rest {y = y} fits =
+      let one-more : i64.add 1 y ≡ suc y = omega in c.count-13 here one-more ⟫ c.count-14 here ⟫ c.count-15 here ⟫ ends (c.count-16-end here refl)
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} (at : c.Place ci bs) (quiet : Process.trace (c.Place.process at) ≡ []) where
+  -- `g`'s value comes to `f`, in the process `p` that `g` left.
+  f-back : {s : State} {f g v : Value} {x : ℕ} {p : Process} (its : Gives ci bs s v p) (still : Process.trace p ≡ [])
+      → back (f-waits at quiet f g x) (left its)
+        ≡ ([], going (c.f_at (top (record at { process = p }) still) 5 (some f, some (int x)) (some c.TIMES, some g, some (int x), some v, none)))
+  unfolding c.f_at
+  f-back its still = told-still (going _) still
+
+  -- **`f(x)` is `(x + 1) * 2`,** by the fact about `g`.
+  pub f-gives : {f g : Value} {x k : ℕ} {st : List Node} → code_at ci bs (c.Place.code at) ≡ some c.F
+      → c.Reads at (bytes "+") c.PLUS → c.Reads at (bytes "*") c.TIMES → c.Reads at (bytes "g") g
+      → c.Enters bs (c.Place.process at) (c.Place.world at) g (int x ∷ []) k c.G st → (x + 1) * 2 < 2 ^ 63
+      → Gives ci bs (c.first_state at c.F (f ∷ int x ∷ [])) (int ((x + 1) * 2)) (c.with_types st (c.Place.process at))
+  unfolding c.f_at
+  f-gives {k = k} {st} here plus times its-g enters fits =
+    let its-value = g-gives (called at k st) quiet (c.entered ci enters) plus omega in
+    let rest-of-f = f-rest (record at { process = c.with_types st (c.Place.process at) }) quiet here fits in
+    gives (f-open at quiet here times its-g enters) (closes-waits 4 (closes-call its-value (ap (opened ci bs) (f-back its-value quiet) ∙ rest-of-f) (closes-waits 2 (closes-end _))))
+
+  -- `count`'s value comes to the `count` that called it.
+  count-back : {s : State} {f self v : Value} {n : ℕ} {p : Process} (its : Gives ci bs s v p) (still : Process.trace p ≡ [])
+      → back (c.suspended (count-calling at quiet f self n)) (left its)
+        ≡ ([], going (c.count_at (top (record at { process = p }) still) 13 (some f, some (int (suc n)), none) (some c.EQUAL, some (int (suc n)), some (bool false))
+            (some c.PLUS, some self, some c.MINUS, some (int (suc n)), some (int n), some v, none) none))
+  unfolding c.count_at
+  count-back its still = told-still (going _) still
+
+  -- **`count(n)` is `n`,** by induction: the call inside is the fact about one less. Dispatch enters the same body each time, and adds no type.
+  pub count-gives : {self : Value} → c.Reads at (bytes "==") c.EQUAL → c.Reads at (bytes "+") c.PLUS → c.Reads at (bytes "-") c.MINUS → c.Reads at (bytes "count") self
+      → ((n : ℕ) → c.Enters bs (c.Place.process at) (c.Place.world at) self (int n ∷ []) (c.Place.code at) c.COUNT (Defs.store (Process.defs (c.Place.process at))))
+      → (n : ℕ) → n < 2 ^ 63 → {f : Value} → Gives ci bs (c.first_state at c.COUNT (f ∷ int n ∷ [])) (int n) (c.Place.process at)
+  unfolding c.count_at
+  count-gives equal plus minus its-self enters zero fits = gives (count-zero at quiet (c.entered ci (enters 0)) equal) (closes-waits 8 (closes-end _))
+  count-gives {self} equal plus minus its-self enters (suc n) fits =
+    let here = c.entered ci (enters 0) in
+    let its-value = count-gives equal plus minus its-self enters n omega {f = self} in
+    gives (count-more at quiet here equal plus minus its-self (enters n) fits)
+      (closes-waits 10 (closes-call its-value (ap (opened ci bs) (count-back its-value quiet) ∙ count-rest at quiet here fits) (closes-waits 4 (closes-end _))))

@@ -25,8 +25,8 @@ all builtins (none throws `exhausted` or `stack_overflow`): 150 to 250 lines. Se
 
 ## Where it stands
 
-12:54 UTC. **The headline is proved, with no open lemma,** and Bazel accepted it at 12:40: `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`, 234 actions, 168 s.
-Since then: `Throws`, `StandIn`, `Engines` in `eval`, and `Thrown` in `lower`, checked without Bazel; Bazel's verdict on them is running. One of three measurements is in. The red team is at work.
+13:08 UTC. **Everything in this table is proved, with no open lemma,** and Bazel accepts it (last build at 13:03: `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`; since then only `node-is` in `Bodies.antt` is new).
+The verdict on trees or data is written: [TREES-OR-DATA.md](TREES-OR-DATA.md). The red team is at work.
 
 | File | What it says |
 |---|---|
@@ -38,9 +38,9 @@ Since then: `Throws`, `StandIn`, `Engines` in `eval`, and `Thrown` in `lower`, c
 | `cli/proofs/Means.antt` | **the headline** (`session-means`): what `session` does is a finite look at the file's tree, then the last words. Both directions (`ours-right`); an engine that always gives up fails (`gives_up-wrong`) |
 | `eval/lemmas/Hosts.antt`, `Limits.antt`, `Fit.antt` | RFC 12 for any code, and for any limit that a host asks about before a move: honest and monotone, once on plain data (`on-the-way`, `goes-on`) and once on the tree (`honest`, `monotone`); today's two limits are such a host (`today`); never more than `lim` callers wait (`fit`) |
 | `cli/proofs/Endings.antt` | RFC 01: the endings of a file as a type; it names a limit exactly where one stopped the run (`how-honest`), and larger limits change no answer (`how-grows`) |
-| `eval/lemmas/Bodies.antt` | **the two trees are one** (`tied`): the machine's tree is the bodies' trees, their calls as nodes, put together. An equation between trees. `call-is`: a call means what the callee means alone, then its caller |
+| `eval/lemmas/Bodies.antt` | **the two trees are one** (`tied`): the machine's tree is the bodies' trees, their calls as nodes, put together. An equation between trees. `call-is`: a call means what the callee means alone, then its caller. `node-is`: the same, seen from the caller's own tree |
 | `eval/lemmas/StandIn.antt` | at a call, any tree that shows what the callee's body shows may run in its place, however many silent steps it takes (`stand-in`, `other-engine`) |
-| `eval/lemmas/Engines.antt` | the same question without trees: an engine with states of its own, whose turn is one or more of the machine's moves, writes nothing else (`writes-no-more`), ends only where the machine ends (`on-its-way`), and ends where it does (`finishes`). The machine with shortcuts for some states is one (`jump-right`) |
+| `eval/lemmas/Engines.antt` | the same question without trees: an engine with states of its own, matched to the machine's by a relation, whose turn is one or more of the machine's moves, writes nothing else (`writes-no-more`), ends only where the machine ends (`on-its-way`), and ends where it does (`finishes`). The machine with shortcuts for some states is one (`jump-right`) |
 | `lower/proofs/Thrown.antt` | `program-lowers` with nothing left out (`program-lowers-all`): what this branch had lost against `main` |
 | `eval/lemmas/Endless.antt`, `lower/lemmas/Endless.antt` | two endless programs that print differently mean different things, for code and for whole files |
 | `eval/lemmas/Counting.antt`, `lower/lemmas/Counting.antt`, `cli/proofs/Counting.antt` | `i = 1; while true; println(i); global i += 1; end` never ends (`up-never-ends`), its tree shows every number in order (`up-shows`), and the binary prints 1 to 512,409,557,603,043,101 and then says that it ran out of fuel (`session-counts`), if the parser gives the expected tree (the driver of `ast` shows that it does) |
@@ -67,6 +67,7 @@ Since then: `Throws`, `StandIn`, `Engines` in `eval`, and `Thrown` in `lower`, c
 | **The parser's limit is reported as a syntax error, on a file that Julia runs:** 16,000 nested parentheses give `ParseError` and exit 1; Julia prints the value, exit 0 (its own parser overflows, warns, and falls back). With 9,000 both print it | ran | `x = ((…1…))` |
 | **By default an endless loop prints nothing:** `while true; println(1); end` writes nothing on the recursion, which gives a statement's effects at its end. `--machine` prints at once | ran, one second each | the contract of `session::step` allows both |
 
+| **Trees or data:** three facts, three fresh agents, one way each. Plain data 108 lines, the whole run's tree 137, bodies' trees 197 | ran, one try each | [measured/](measured/), [TREES-OR-DATA.md](TREES-OR-DATA.md) |
 | **What a waiting caller costs** (`f(n) = n == 0 ? 0 : f(n - 1) + 1`, resident memory at depths 5,000 and 25,000): the machine 1.4 KB and about 141 bytes for each more local; the recursion 5.2 KB and about 141 | ran, on the binary of `972d148d` | so `call_depth` doesn't bound memory: at 200,000 calls, 0.3 GB for a small function and 11.5 GB for one with 400 locals |
 
 ## Decisions, with reasons
@@ -76,7 +77,9 @@ Since then: `Throws`, `StandIn`, `Engines` in `eval`, and `Thrown` in `lower`, c
 3. **A part of a run is a record with four laws** (`Phase`), so that a file follows from its statements and a statement from its code. Without it each layer would repeat the proof about fuel.
 4. **A body's tree is grown by `move` itself,** with no caller below. P7 wrote its own step by hand, and the red team rightly asked what tied it to Verne. Here a call is seen where `move` pushes a caller, and a caller goes on by the machine's own `lifted`.
 5. **A call's node is the callee's first silent step.** With that the two trees are equal, silent steps too, and no notion of "the same up to silent steps" is needed.
-6. **Limits are asked by a host that keeps its own notes** (`Limits.antt`). Today's fuel counts down inside the state, so a larger budget is another state and not another question. Counting up would make every limit a plain test on states, and `Fuel.antt` (220 lines) would go.
+6. **The step on plain data is the definition; trees are grown from it.** The reasons, the numbers and the strongest case against are on the verdict's page.
+7. **An engine is matched to the machine by a relation, not by a function.** With a function, an engine that drops a frame at a tail call, or forgets a value that nobody reads, wouldn't fit. That those two fit now is a guess: neither was tried.
+8. **Limits are asked by a host that keeps its own notes** (`Limits.antt`). Today's fuel counts down inside the state, so a larger budget is another state and not another question. Counting up would make every limit a plain test on states, and `Fuel.antt` (220 lines) would go.
 
 ## What failed, and why
 
@@ -86,6 +89,6 @@ Since then: `Throws`, `StandIn`, `Engines` in `eval`, and `Thrown` in `lower`, c
 
 ## Next step
 
-1. The verdict on trees or data, when the other two measurements are in: `TREES-OR-DATA.md`.
-2. What the red team finds: fix it or report it.
-3. The report, then the clean-up of the scratch worktrees.
+1. What the red team finds: fix it or report it.
+2. The report, then the clean-up of the scratch worktrees.
+3. For another day, the test that could still move the verdict: replace a body that calls a function it doesn't know (`f(f(x))` for `y = f(x); f(y)`), whatever `f` does, once over data and once over trees.

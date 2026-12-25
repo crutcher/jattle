@@ -1,0 +1,220 @@
+-- What a call gives, said of the tree of a whole run (`Meaning.antt`), and proved for the three programs of `Common.antt`.
+--
+-- - `Goes ci bs s t`: from the state `s`, the tree is some silent steps, and then `t`. `h ▸ rest` puts the move `h` before `rest`.
+-- - `Gives at body vs v q`: a call of `body` on `vs` gives `v` and leaves the process `q`, whoever waits for it. `then_call` uses such a fact
+--   whole, inside the caller's own chain of moves.
+-- - `g-gives`, `f-gives`, `sum_to-gives`, `count-gives`: the four calls. `f-gives` uses `g-gives`, and `count-gives` itself.
+--
+-- A state in the tree has no events in its process, since the tree has shown them: that is what `Calm` asks.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌<◌, ◌≤◌, ◌^◌
+from native.List use length, length-map
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from RattleTrees.Node use choose, fin
+from RattleTrees.Tree use Tree, step
+from RattleTrees.Proofs.Tree use root-node, root_injective
+from Rattle.types.types use Node
+from Rattle.base.specs use Value, int
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.Process use Process, Event, Defs
+from Rattle.eval.specs.EvalIr use Machine, Moved, Result, State, Suspended, code_at, going, move, quiet, returned_to
+from Rattle.eval.specs.Meaning use Writes, bare, free_move, meaning, refuel_caller, shown, told, trace_of, with_fuel
+from Rattle.eval.specs.Lemmas.Fuel use move-refuel, refuel_moved
+from Rattle.eval.specs.Lemmas.Meaning use shown-root
+from Rattle.eval.specs.Lemmas.Trace use after_s, quiet-after
+from Rattle.eval.specs.Lemmas.Common use Enters, Place, Reads, Val, Val2, Val3, Val4, Val5, Val7, add-small, sub-small, atmost-true, atmost-false, equal-false, entered, first_state, into, machine, mul-small, suspended, with_types,
+    PLUS, TIMES, ATMOST, SUM_TO, G, F, sum_at, sum-0, sum-1, sum-2, sum-3, sum-4, sum-5, sum-6, sum-7, sum-8, sum-9-true, sum-9-false,
+    sum-10, sum-11, sum-12, sum-13, sum-14, sum-15, sum-16, sum-17, sum-18, sum-19, sum-20, sum-21-to, g_at, g-0, g-1, g-2, g-3, g-4-to, f_at, f-0, f-1, f-2, f-3, f-4, f-5, f-6-to,
+    EQUAL, MINUS, COUNT, count_at, count-0, count-1, count-2, count-3, count-4-true, count-4-false, count-5, count-6, count-7, count-8, count-9, count-10, count-11,
+    count-12, count-13, count-14, count-15, count-16-to
+
+-- ---- Silent steps
+
+-- `n` silent steps, and then `t`.
+abbrev pub waits : {A : Type 0} → ℕ → Tree Writes A → Tree Writes A
+waits zero t = t
+waits (suc n) t = step (waits n t)
+
+-- **From `s`, the tree is some silent steps, and then `t`.**
+pub record Goes (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) (t : Tree Writes (Result × Machine)) : Type 0 where
+  pub silent : ℕ
+  pub tree : meaning ci bs s ≡ waits silent t
+
+-- No events: they have all been shown.
+pub record Calm (es : List Event) : Type 0 where
+  pub calm : es ≡ []
+
+quiet-same : (s : State) → trace_of (State.m s) ≡ [] → quiet s ≡ s
+quiet-same s calm = ap (λ t. after_s t (quiet s)) (sym calm) ∙ quiet-after s
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} where
+  -- The tree once a move came to `x`.
+  abbrev pub after_move : Moved → Tree Writes (Result × Machine)
+  after_move x = shown ci bs (told (refuel_moved (λ f. 0) x))
+
+  after-going : (s : State) → trace_of (State.m s) ≡ [] → after_move (going s) ≡ meaning ci bs s
+  after-going s calm = ap (λ es. shown ci bs (es, going (quiet (bare s)))) calm ∙ ap (λ u. shown ci bs ([], going u)) (quiet-same (bare s) calm)
+
+  -- **A state's tree is a silent step, and then what its move came to.**
+  pub one-move : (s : State) → meaning ci bs s ≡ step (after_move (free_move ci bs s))
+  one-move s =
+    let limit = length-map (State.callers s) (refuel_caller (λ f. 0)) in
+    let free : free_move ci bs (bare s) ≡ refuel_moved (λ f. 0) (free_move ci bs s) =
+      ap (λ l. move (suc l) ci bs (with_fuel 1 (bare s))) limit ∙ move-refuel (λ f. 0) (suc (length (State.callers s))) ci bs (with_fuel 1 s) 0 refl in
+    root_injective (shown-root ci bs ([], going (bare s)) ∙ ap (λ x. choose (fin 0) λ _. shown ci bs (told x)) free ∙ sym (root-node _))
+
+  pub from-same : {s s2 : State} {t : Tree Writes (Result × Machine)} → s ≡ s2 → Goes ci bs s2 t → Goes ci bs s t
+  from-same e h = record { silent = h.silent; tree = ap (meaning ci bs) e ∙ h.tree }
+
+  -- One move, the last of a chain.
+  pub last-move : {s : State} {x : Moved} → free_move ci bs s ≡ x → Goes ci bs s (after_move x)
+  last-move {s} h = record { silent = 1; tree = one-move s ∙ ap (λ x. step (after_move x)) h }
+
+  -- Moves that came to a state with no event to show, and what follows from there: after one move `h`, `h ▸ rest`.
+  pub then_go : {s s2 : State} {x : Moved} {t : Tree Writes (Result × Machine)} ⦃q : Calm (trace_of (State.m s2))⦄
+      → Goes ci bs s (after_move x) → x ≡ going s2 → Goes ci bs s2 t → Goes ci bs s t
+  then_go {s} {s2} {x} {t} ⦃q⦄ h e rest = let r = go h.silent in record { silent = r.0; tree = h.tree ∙ r.1 }
+    where
+      go : (n : ℕ) → (k : ℕ) × (waits n (after_move x) ≡ waits k t)
+      go zero = (rest.silent, ap after_move e ∙ after-going s2 q.calm ∙ rest.tree)
+      go (suc n) = let r = go n in (suc r.0, ap step r.1)
+
+  infixr 5 ◌▸◌
+  pub ◌▸◌ : {s s2 : State} {t : Tree Writes (Result × Machine)} ⦃q : Calm (trace_of (State.m s2))⦄ → free_move ci bs s ≡ going s2
+      → Goes ci bs s2 t → Goes ci bs s t
+  h ▸ rest = then_go (last-move h) refl rest
+
+-- ---- A call
+
+mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
+  -- The tree from where the caller `c`, with `cs` below it, goes on with `v` in the process `q`: `returned_to` looks at nothing else.
+  unfoldable pub back : List Suspended → Suspended → Value → Process → Tree Writes (Result × Machine)
+  back cs c v q = after_move {ci = ci} {bs = bs} (returned_to c cs v (machine [] [] q 0))
+
+pub returns : {ci : CodeInfo} {bs : Option (List CodeInfo)} {s : State} {cs : List Suspended} {c : Suspended} {v : Value} {p q : Process}
+    → free_move ci bs s ≡ returned_to c cs v (machine [] [] p 0) → p ≡ q → Goes ci bs s (back ci bs cs c v q)
+unfolding back
+returns {cs = cs} {c = c} {v = v} h e = last-move (h ∙ ap (λ p. returned_to c cs v (machine [] [] p 0)) e)
+
+-- **A call of `body` on `vs` at `at` gives `v`, and leaves the process `q`:** whoever waits for it, `c`, and below it, `cs`, the tree from
+-- where the call starts is some silent steps, and then the tree from where `c` goes on with `v`.
+abbrev pub Gives : {ci : CodeInfo} {bs : Option (List CodeInfo)} → Place ci bs → CodeInfo → List Value → Value → Process → Type 0
+Gives {ci} {bs} at body vs v q = (cs : List Suspended) (c : Suspended) → Place.callers at ≡ cs ++ (c ∷ [])
+    → Goes ci bs (first_state at body vs) (back ci bs cs c v q)
+
+-- **What the caller does after a call.** The callee's fact is used whole: `s2` is where the caller is with the value.
+pub then_call : {ci : CodeInfo} {bs : Option (List CodeInfo)} {s s2 : State} {cs : List Suspended} {c : Suspended} {v : Value} {q : Process}
+    {t : Tree Writes (Result × Machine)} ⦃calm2 : Calm (trace_of (State.m s2))⦄
+    → Goes ci bs s (back ci bs cs c v q) → returned_to c cs v (machine [] [] q 0) ≡ going s2 → Goes ci bs s2 t → Goes ci bs s t
+unfolding back
+then_call h e rest = then_go h e rest
+
+-- ---- The states' process
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} where
+  unfolding sum_at g_at f_at count_at
+
+  pub in-sum : {j : ℕ} {x t a : Val4} {b : Val3} {r : Val} → Machine.process (State.m (sum_at at j x t a b r)) ≡ Place.process at
+  in-sum = refl
+  instance pub calm-sum : {j : ℕ} {x t a : Val4} {b : Val3} {r : Val} ⦃q : Calm (Process.trace (Place.process at))⦄ → Calm (trace_of (State.m (sum_at at j x t a b r)))
+  calm-sum ⦃q⦄ = q
+  pub in-g : {j : ℕ} {x : Val2} {v : Val3} → Machine.process (State.m (g_at at j x v)) ≡ Place.process at
+  in-g = refl
+  instance pub calm-g : {j : ℕ} {x : Val2} {v : Val3} ⦃q : Calm (Process.trace (Place.process at))⦄ → Calm (trace_of (State.m (g_at at j x v)))
+  calm-g ⦃q⦄ = q
+  pub in-f : {j : ℕ} {x : Val2} {v : Val5} → Machine.process (State.m (f_at at j x v)) ≡ Place.process at
+  in-f = refl
+  instance pub calm-f : {j : ℕ} {x : Val2} {v : Val5} ⦃q : Calm (Process.trace (Place.process at))⦄ → Calm (trace_of (State.m (f_at at j x v)))
+  calm-f ⦃q⦄ = q
+  pub in-count : {j : ℕ} {x t : Val3} {u : Val7} {r : Val} → Machine.process (State.m (count_at at j x t u r)) ≡ Place.process at
+  in-count = refl
+  instance pub calm-count : {j : ℕ} {x t : Val3} {u : Val7} {r : Val} ⦃q : Calm (Process.trace (Place.process at))⦄ → Calm (trace_of (State.m (count_at at j x t u r)))
+  calm-count ⦃q⦄ = q
+
+-- ---- `g`
+
+pub g-gives : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} {f : Value} {x : ℕ} ⦃q : Calm (Process.trace (Place.process at))⦄
+    → code_at ci bs (Place.code at) ≡ some G → Reads at (bytes "+") PLUS → x + 1 < 2 ^ 63
+    → Gives at G (f ∷ int x ∷ []) (int (x + 1)) (Place.process at)
+g-gives {at = at} {x = x} here plus small cs c top =
+  from-same (g-0 {at = at}) (g-1 here plus ▸ g-2 here ▸ g-3 here (add-small x 1 small) ▸ returns (g-4-to here top) in-g)
+
+-- ---- `f`, which calls `g`
+
+-- `f` gets the value of its call: it goes on after the statement, in the process that `g` left.
+f-back : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} {x : Val2} {v1 v2 v3 v4 v5 : Val} {v : Value} {q : Process}
+    → returned_to (suspended (f_at at 4 x (v1, v2, v3, v4, v5))) (Place.callers at) v (machine [] [] q 0)
+      ≡ going (f_at (record at { process = q }) 5 x (v1, v2, v3, some v, v5))
+unfolding f_at
+f-back = refl
+
+pub f-gives : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} {f g : Value} {k x : ℕ} {st : List Node} ⦃q : Calm (Process.trace (Place.process at))⦄
+    → code_at ci bs (Place.code at) ≡ some F → Reads at (bytes "+") PLUS → Reads at (bytes "*") TIMES → Reads at (bytes "g") g
+    → Enters bs (Place.process at) (Place.world at) g (int x ∷ []) k G st → (x + 1) * 2 < 2 ^ 63
+    → Gives at F (f ∷ int x ∷ []) (int ((x + 1) * 2)) (with_types st (Place.process at))
+f-gives {ci = ci} {at = at} {x = x} here plus times name en small cs c top =
+  from-same (f-0 {at = at}) (f-1 here times ▸ f-2 here name ▸ f-3 here ▸ f-4 here en ▸
+    then_call (from-same (sym g-0) (g-gives (entered ci en) plus omega (Place.callers at) _ refl)) f-back
+      (f-5 here (mul-small (x + 1) 2 small) ▸ returns (f-6-to here top) in-f))
+
+-- ---- `sum_to`
+
+-- The sum `s` of 1 to `j` has `2 * s ≡ j * (j + 1)`.
+last-small : (n total : ℕ) → 2 * total ≡ n * (n + 1) → total < 2 ^ 63 → n + 1 < 2 ^ 63
+last-small zero total sum small = omega
+last-small (suc zero) total sum small = omega
+last-small (suc (suc n)) total sum small = omega
+
+sum-below : (j d s total : ℕ) → 2 * s ≡ j * (j + 1) → 2 * total ≡ (j + suc d) * (j + suc d + 1) → s + suc j ≤ total
+sum-below j d s total so sum = omega
+
+sum-next : (j s : ℕ) → 2 * s ≡ j * (j + 1) → 2 * (s + suc j) ≡ suc j * (suc j + 1)
+sum-next j s so = omega
+
+sum-end : (j n s total : ℕ) → 2 * s ≡ j * (j + 1) → j + zero ≡ n → 2 * total ≡ n * (n + 1) → s ≡ total
+sum-end j n s total so left sum = grind
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} {f : Value} {n total : ℕ} ⦃q : Calm (Process.trace (Place.process at))⦄
+    (here : code_at ci bs (Place.code at) ≡ some SUM_TO) (atmost : Reads at (bytes "<=") ATMOST) (plus : Reads at (bytes "+") PLUS)
+    (sum : 2 * total ≡ n * (n + 1)) (small : total < 2 ^ 63) where
+  -- At the loop's head, before the turn for `suc j`: `s` is `1 + … + j`, and `d` turns are left.
+  turns : (d j s : ℕ) {t a : Val4} {b : Val3} {cs : List Suspended} {c : Suspended} → Place.callers at ≡ cs ++ (c ∷ []) → 2 * s ≡ j * (j + 1) → j + d ≡ n
+      → Goes ci bs (sum_at at 5 (some f, some (int n), some (int s), some (int (suc j))) t a b none) (back ci bs cs c (int total) (Place.process at))
+  turns zero j s {cs = cs} {c = c} top so left =
+    let n-small = last-small n total sum small in
+    let same = sum-end j n s total so left sum in
+    sum-5 here atmost ▸ sum-6 here ▸ sum-7 here ▸ sum-8 here (atmost-false (suc j) n omega omega) ▸ sum-9-false here refl ▸ sum-20 here
+    ▸ rw (sym same) (returns (sum-21-to here top) in-sum)
+  turns (suc d) j s top so left =
+    let n-small = last-small n total sum small in
+    let s-small = sum-below j d s total so (sum ∙ ap (λ n. n * (n + 1)) (sym left)) in
+    sum-5 here atmost ▸ sum-6 here ▸ sum-7 here ▸ sum-8 here (atmost-true (suc j) n omega omega) ▸ sum-9-true here refl
+    ▸ sum-10 here plus ▸ sum-11 here ▸ sum-12 here ▸ sum-13 here (add-small s (suc j) omega) ▸ sum-14 here
+    ▸ sum-15 here plus ▸ sum-16 here ▸ sum-17 here (add-small (suc j) 1 omega ∙ omega) ▸ sum-18 here ▸ sum-19 here ▸ turns d (suc j) (s + suc j) top (sum-next j s so) omega
+
+  pub sum_to-gives : Gives at SUM_TO (f ∷ int n ∷ []) (int total) (Place.process at)
+  sum_to-gives cs c top = from-same (sum-0 {at = at}) (sum-1 here ▸ sum-2 here ▸ sum-3 here ▸ sum-4 here ▸ turns n 0 0 top refl omega)
+
+-- ---- `count`, which calls itself
+
+count-back : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} {x t : Val3} {v7 v8 v9 v10 v11 v12 v13 r : Val} {v : Value} {q : Process}
+    → returned_to (suspended (count_at at 12 x t (v7, v8, v9, v10, v11, v12, v13) r)) (Place.callers at) v (machine [] [] q 0)
+      ≡ going (count_at (record at { process = q }) 13 x t (v7, v8, v9, v10, v11, some v, v13) r)
+unfolding count_at
+count-back = refl
+
+pub count-gives : (n : ℕ) {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : Place ci bs} {f c : Value} {k : ℕ} ⦃q : Calm (Process.trace (Place.process at))⦄
+    → code_at ci bs (Place.code at) ≡ some COUNT
+    → Reads at (bytes "==") EQUAL → Reads at (bytes "+") PLUS → Reads at (bytes "-") MINUS → Reads at (bytes "count") c
+    → ((m : ℕ) → Enters bs (Place.process at) (Place.world at) c (int m ∷ []) k COUNT (Defs.store (Process.defs (Place.process at)))) → n < 2 ^ 63
+    → Gives at COUNT (f ∷ int n ∷ []) (int n) (Place.process at)
+count-gives zero {at = at} here equal plus minus name en small cs c top =
+  from-same (count-0 {at = at}) (count-1 here equal ▸ count-2 here ▸ count-3 here refl ▸ count-4-true here refl ▸ count-5 here ▸ count-6 here
+    ▸ count-15 here ▸ returns (count-16-to here top) in-count)
+count-gives (suc n) {ci = ci} {at = at} here equal plus minus name en small cs c top =
+  from-same (count-0 {at = at}) (count-1 here equal ▸ count-2 here ▸ count-3 here (equal-false (suc n) 0 omega) ▸ count-4-false here refl
+    ▸ count-7 here plus ▸ count-8 here name ▸ count-9 here minus ▸ count-10 here ▸ count-11 here (sub-small (suc n) 1 omega small ∙ omega) ▸ count-12 here (en n) ▸
+    then_call (from-same (sym count-0) (count-gives n (entered ci (en n)) equal plus minus name en omega (Place.callers at) _ refl)) count-back
+      (count-13 here (add-small 1 n omega ∙ omega) ▸ count-14 here ▸ count-15 here ▸ returns (count-16-to here top) in-count))

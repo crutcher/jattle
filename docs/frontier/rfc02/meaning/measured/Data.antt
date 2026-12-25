@@ -1,0 +1,181 @@
+-- Three small programs, proved in plain data: a run is some number of the machine's free moves, from one state to another.
+-- The single moves are `Common.antt`'s.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌
+from native.List use length, get_elem?, take
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, int, ok
+from Rattle.types.types use Node
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.Process use Process, Defs
+from Rattle.eval.specs.EvalIr use Machine, State, Suspended, Moved, going, stopped, finished, returned_to, put_value, with_process, code_at
+from Rattle.eval.specs.Meaning use free_move
+from Rattle.eval.specs.Lemmas.Machine use lifted, last-snoc, init-snoc, split-last, none-last
+use Rattle.eval.specs.Lemmas.Common as c
+
+-- ---- Runs
+
+-- `n` moves from `x`. A run that has stopped stays as it is.
+unfoldable pub moves : CodeInfo → Option (List CodeInfo) → ℕ → Moved → Moved
+moves ci bs zero x = x
+moves ci bs (suc n) (going s) = moves ci bs n (free_move ci bs s)
+moves ci bs (suc n) (stopped r m) = stopped r m
+
+-- **Some number of moves leads from `x` to `y`.**
+unfoldable pub Leads : CodeInfo → Option (List CodeInfo) → Moved → Moved → Type 0
+Leads ci bs x y = (n : ℕ) × (moves ci bs n x ≡ y)
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} where
+  unfolding Leads moves
+
+  pub stay : {x y : Moved} → x ≡ y → Leads ci bs x y
+  stay e = (0, e)
+
+  pub step : {s : State} {y z : Moved} → free_move ci bs s ≡ y → Leads ci bs y z → Leads ci bs (going s) z
+  step e h = (suc h.0, ap (moves ci bs h.0) e ∙ h.1)
+
+  join : {y z : Moved} (n : ℕ) (x : Moved) → moves ci bs n x ≡ y → Leads ci bs y z → Leads ci bs x z
+  join zero x e h = (h.0, ap (moves ci bs h.0) e ∙ h.1)
+  join (suc n) (going s) e h = let r = join n (free_move ci bs s) e h in (suc r.0, r.1)
+  join (suc n) (stopped r m) e h = (h.0, ap (moves ci bs h.0) e ∙ h.1)
+
+  pub then : {x y z : Moved} → Leads ci bs x y → Leads ci bs y z → Leads ci bs x z
+  then {x = x} h k = join h.0 x h.1 k
+
+-- ---- Calls
+
+-- **The activation that runs in `s` returns `v`** to the callers `cs` below it, whoever they are, and leaves the process `p`.
+unfoldable pub Gives : CodeInfo → Option (List CodeInfo) → List Suspended → State → Value → Process → Type 0
+Gives ci bs cs s v p = (m : Machine) × (Machine.process m ≡ p) × Leads ci bs (going s) (lifted cs (stopped (finished (ok v)) m))
+
+-- **A call of `body` on `vs` gives `v`**, run at the place `at`, whose callers are any; and it leaves the process `p`.
+abbrev pub Call : {ci : CodeInfo} {bs : Option (List CodeInfo)} → c.Place ci bs → CodeInfo → List Value → Value → Process → Type 0
+Call {ci} {bs} at body vs v p = Gives ci bs (c.Place.callers at) (c.first_state at body vs) v p
+
+-- State `s`, past the call at its statement: the value `v` is there, and the callee left the process `p`.
+unfoldable pub past : State → Value → Process → State
+past s v p = record { code = State.code s; pc = suc (State.pc s); fuel = 0; m = put_value (State.pc s) v (with_process p (State.m s)); callers = State.callers s }
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} where
+  unfolding Gives past
+
+  -- A move, and then what the next state gives.
+  pub on : {cs : List Suspended} {s s2 : State} {v : Value} {p : Process} → free_move ci bs s ≡ going s2 → Gives ci bs cs s2 v p → Gives ci bs cs s v p
+  on {s = s} e h = (h.0, h.1, step {s = s} e h.2)
+
+  -- The same state, written in another way.
+  pub from-here : {cs : List Suspended} {s s2 : State} {v : Value} {p : Process} → s ≡ s2 → Gives ci bs cs s2 v p → Gives ci bs cs s v p
+  from-here {cs} {v = v} {p = p} e h = subst (λ x. Gives ci bs cs x v p) (sym e) h
+
+  -- A return, whatever the callers: from `Common.antt`'s two moves, `-end` with no caller and `-to` with one on top.
+  pub gives : {s : State} {v : Value} {p : Process} (cs : List Suspended)
+      → (cs ≡ [] → free_move ci bs s ≡ stopped (finished (ok v)) (State.m s))
+      → ((below : List Suspended) (top : Suspended) → cs ≡ below ++ (top ∷ []) → free_move ci bs s ≡ returned_to top below v (State.m s))
+      → Machine.process (State.m s) ≡ p → Gives ci bs cs s v p
+  gives {s} {v} cs end to same = (State.m s, same, step {s = s} whole (stay refl))
+    where
+      whole : free_move ci bs s ≡ lifted cs (stopped (finished (ok v)) (State.m s))
+      whole = elim (get_elem? cs (length cs - 1)) as (λ o. get_elem? cs (length cs - 1) ≡ o → free_move ci bs s ≡ lifted cs (stopped (finished (ok v)) (State.m s))) [
+          | none ↦ λ e. rw (e) (end (none-last cs e))
+          | some top ↦ λ e. rw (e) (to (take (length cs - 1) cs) top (split-last cs e))
+        ] refl
+
+  -- What a run comes to that first goes on for some moves.
+  pub after : {cs : List Suspended} {s s2 : State} {v : Value} {p : Process} → Leads ci bs (going s) (going s2) → Gives ci bs cs s2 v p → Gives ci bs cs s v p
+  after h k = (k.0, k.1, then h k.2)
+
+  -- **What a caller gets,** whatever waits below it: the run comes to the return of `v` to `top`, wherever `top` keeps it.
+  pub returns : {s : State} {v : Value} {p : Process} (below : List Suspended) (top : Suspended) → Gives ci bs (below ++ (top ∷ [])) s v p
+      → (m : Machine) × (Machine.process m ≡ p) × Leads ci bs (going s) (returned_to top below v m)
+  returns below top h = (h.0, h.1, then h.2 (stay (rw (last-snoc below top, init-snoc below top) refl)))
+
+  -- **A call, for its caller:** if the move of `s` starts a callee above `s`, which gives `v`, then `s` goes on past its call.
+  pub called : {s s2 : State} {v : Value} {p : Process} (below : List Suspended) → State.callers s ≡ below → free_move ci bs s ≡ going s2
+      → Gives ci bs (below ++ (c.suspended s ∷ [])) s2 v p → Leads ci bs (going s) (going (past s v p))
+  called {s} {v = v} below under e h =
+    let r = returns below (c.suspended s) h in
+    step {s = s} e (then r.2 (stay (rw (sym under) (ap (λ q. going (past s v q)) r.1))))
+
+-- ---- Program 1: `sum_to`
+
+-- Neither the sum of a round nor the last `i` wraps, if the whole sum doesn't.
+sum-fits : (j d s : ℕ) → s * 2 ≡ j * (j + 1) → (j + suc d) * (j + suc d + 1) / 2 < 2 ^ 63 → s + suc j < 2 ^ 63
+sum-fits j d s sum small = omega
+
+last-fits : (n : ℕ) → n * (n + 1) / 2 < 2 ^ 63 → suc n < 2 ^ 63
+last-fits zero small = omega
+last-fits (suc zero) small = omega
+last-fits (suc (suc n)) small = omega
+
+mod _ {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : c.Place ci bs} (here : code_at ci bs (c.Place.code at) ≡ some c.SUM_TO)
+    (atmost : c.Reads at (bytes "<=") c.ATMOST) (plus : c.Reads at (bytes "+") c.PLUS) where
+
+  -- The loop from its head, where `i` is `suc j` and `s` the sum up to `j`: `d` rounds are left. What the statements hold from the last round doesn't matter.
+  sum-loop : {n : ℕ} → suc n < 2 ^ 63 → n * (n + 1) / 2 < 2 ^ 63 → (d j s : ℕ) → j + d ≡ n → s * 2 ≡ j * (j + 1) → {f r : c.Val} {t a : c.Val4} {b : c.Val3}
+      → Gives ci bs (c.Place.callers at) (c.sum_at at 5 (f, some (int n), some (int s), some (int (suc j))) t a b r) (int (n * (n + 1) / 2)) (c.Place.process at)
+  sum-loop {n} top small zero j s end sum =
+    let whole : n * (n + 1) / 2 ≡ s = grind (end, sum) in
+    rw (whole) (on (c.sum-5 here atmost) (on (c.sum-6 here) (on (c.sum-7 here) (on (c.sum-8 here (c.atmost-false (suc j) n omega omega)) (on (c.sum-9-false here refl)
+      (on (c.sum-20 here) (gives (c.Place.callers at) (c.sum-21-end here) (λ below c2. c.sum-21-to here) (unfold c.sum_at in refl))))))))
+  sum-loop {n} top small (suc d) j s left sum =
+    on (c.sum-5 here atmost) (on (c.sum-6 here) (on (c.sum-7 here) (on (c.sum-8 here (c.atmost-true (suc j) n omega omega)) (on (c.sum-9-true here refl)
+      (on (c.sum-10 here plus) (on (c.sum-11 here) (on (c.sum-12 here) (on (c.sum-13 here (c.add-small s (suc j) (sum-fits j d s sum (rw (left) small)))) (on (c.sum-14 here)
+        (on (c.sum-15 here plus) (on (c.sum-16 here) (on (c.sum-17 here omega) (on (c.sum-18 here) (on (c.sum-19 here)
+          (sum-loop top small d (suc j) (s + suc j) omega omega)))))))))))))))
+
+  -- **A call of `sum_to` with `n` gives `n * (n + 1) / 2`**, and changes nothing else.
+  pub sum_to-gives : {f : Value} (n : ℕ) → n * (n + 1) / 2 < 2 ^ 63 → Call at c.SUM_TO (f ∷ int n ∷ []) (int (n * (n + 1) / 2)) (c.Place.process at)
+  sum_to-gives n small = from-here (c.sum-0 {at = at})
+    (on (c.sum-1 here) (on (c.sum-2 here) (on (c.sum-3 here) (on (c.sum-4 here) (sum-loop (last-fits n small) small n 0 0 omega refl)))))
+
+-- ---- Program 2: `g`, and `f`, which calls it
+
+-- **A call of `g` with `x` gives `x + 1`**, and changes nothing else.
+pub g-gives : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : c.Place ci bs} {g : Value} (x : ℕ) → code_at ci bs (c.Place.code at) ≡ some c.G
+    → c.Reads at (bytes "+") c.PLUS → x + 1 < 2 ^ 63 → Call at c.G (g ∷ int x ∷ []) (int (x + 1)) (c.Place.process at)
+g-gives {at = at} x here plus small = from-here (c.g-0 {at = at})
+  (on (c.g-1 here plus) (on (c.g-2 here) (on (c.g-3 here (c.add-small x 1 small))
+    (gives (c.Place.callers at) (c.g-4-end here) (λ below top. c.g-4-to here) (unfold c.g_at in refl)))))
+
+-- `f` past its call of `g`, which gave `v` and left `p`.
+f-past : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : c.Place ci bs} {v1 v2 v3 v4 v5 : c.Val} {x : c.Val2} {v : Value} {p : Process}
+    → past (c.f_at at 4 x (v1, v2, v3, v4, v5)) v p ≡ c.f_at (record at { process = p }) 5 x (v1, v2, v3, some v, v5)
+unfolding past c.f_at
+f-past = refl
+
+-- **A call of `f` with `x` gives `(x + 1) * 2`**, and changes nothing but the types, where dispatch adds that of the call of `g`. Of `g` only `g-gives` is used.
+pub f-gives : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : c.Place ci bs} {f g : Value} {k : ℕ} {st : List Node} (x : ℕ) → code_at ci bs (c.Place.code at) ≡ some c.F
+    → c.Reads at (bytes "*") c.TIMES → c.Reads at (bytes "g") g → c.Reads at (bytes "+") c.PLUS
+    → c.Enters bs (c.Place.process at) (c.Place.world at) g (int x ∷ []) k c.G st → (x + 1) * 2 < 2 ^ 63
+    → Call at c.F (f ∷ int x ∷ []) (int ((x + 1) * 2)) (c.with_types st (c.Place.process at))
+f-gives {ci = ci} {at = at} x here times name plus en small = from-here (c.f-0 {at = at})
+  (on (c.f-1 here times) (on (c.f-2 here name) (on (c.f-3 here)
+    (after (called (c.Place.callers at) (unfold c.f_at in refl) (c.f-4 here en ∙ ap going (sym c.g-0)) (g-gives x (c.entered ci en) plus omega))
+      (from-here f-past (on (c.f-5 here (c.mul-small (x + 1) 2 small))
+        (gives (c.Place.callers at) (c.f-6-end here) (λ below top. c.f-6-to here) (unfold c.f_at in refl))))))))
+
+-- ---- Program 3: `count`, which calls itself
+
+-- `count` past its call of itself, which gave `v` and left `p`.
+count-past : {ci : CodeInfo} {bs : Option (List CodeInfo)} {at : c.Place ci bs} {v7 v8 v9 v10 v11 v12 v13 r : c.Val} {x t : c.Val3} {v : Value} {p : Process}
+    → past (c.count_at at 12 x t (v7, v8, v9, v10, v11, v12, v13) r) v p ≡ c.count_at (record at { process = p }) 13 x t (v7, v8, v9, v10, v11, some v, v13) r
+unfolding past c.count_at
+count-past = refl
+
+-- **A call of `count` with `n` gives `n`**, for every `n`, and changes nothing else. Dispatch leaves the process as it is, since a process in which `count` runs
+-- has the type of the call already (`count-enters-again`).
+pub count-gives : {ci : CodeInfo} {bs : Option (List CodeInfo)} {count : Value} (n : ℕ) {at : c.Place ci bs}
+    → c.Reads at (bytes "==") c.EQUAL → c.Reads at (bytes "+") c.PLUS → c.Reads at (bytes "-") c.MINUS → c.Reads at (bytes "count") count
+    → ((i : ℕ) → c.Enters bs (c.Place.process at) (c.Place.world at) count (int i ∷ []) (c.Place.code at) c.COUNT (Defs.store (Process.defs (c.Place.process at))))
+    → n < 2 ^ 63 → Call at c.COUNT (count ∷ int n ∷ []) (int n) (c.Place.process at)
+count-gives {ci = ci} zero {at = at} equal plus minus name enters small = let here = c.entered ci (enters 0) in from-here (c.count-0 {at = at})
+  (on (c.count-1 here equal) (on (c.count-2 here) (on (c.count-3 here (c.equal-true 0 0 refl)) (on (c.count-4-true here refl) (on (c.count-5 here) (on (c.count-6 here)
+    (on (c.count-15 here) (gives (c.Place.callers at) (c.count-16-end here) (λ below top. c.count-16-to here) (unfold c.count_at in refl)))))))))
+count-gives {ci = ci} (suc n) {at = at} equal plus minus name enters small = let here = c.entered ci (enters 0) in from-here (c.count-0 {at = at})
+  (on (c.count-1 here equal) (on (c.count-2 here) (on (c.count-3 here (c.equal-false (suc n) 0 omega)) (on (c.count-4-false here refl) (on (c.count-7 here plus)
+    (on (c.count-8 here name) (on (c.count-9 here minus) (on (c.count-10 here) (on (c.count-11 here (c.sub-small (suc n) 1 omega small ∙ omega))
+      (after (called (c.Place.callers at) (unfold c.count_at in refl) (c.count-12 here (enters n) ∙ ap going (sym c.count-0)) (count-gives n equal plus minus name enters omega))
+        (from-here count-past (on (c.count-13 here (c.add-small 1 n omega ∙ omega)) (on (c.count-14 here) (on (c.count-15 here)
+          (gives (c.Place.callers at) (c.count-16-end here) (λ below top. c.count-16-to here) (unfold c.count_at in refl))))))))))))))))
