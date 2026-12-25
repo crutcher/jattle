@@ -1,0 +1,106 @@
+-- The lanes of a block as machines that share a memory (`blocks.Memory`), and what it means that a loop makes their moves at once (`blocks.Together`).
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.running.specs.Base use Lane, cell, lanes
+from blocks.Memory use Act, World, ends, live, load, quiet, store
+from blocks.Together use Calm, at_once
+from native.Bool use ltb
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use cond
+from std.List use List
+from std.Logic use ite, ◌≢◌
+from std.Path use ◌≡◌
+
+-- What one lane still has to do in an instruction: load a word of the shared memory, then go on; at last write a register of its own, or a word of the memory.
+pub data Todo : Type 0 where
+  get : (address : ℕ) → (ℕ → Todo) → Todo
+  put_own : (register word : ℕ) → Todo
+  put_shared : (address word : ℕ) → Todo
+
+-- A lane: its registers, which nobody else can see, and what it is doing.
+pub data State : Type 0 where
+  doing : (own : ℕ → ℕ) → Todo → State
+  done : (own : ℕ → ℕ) → State
+
+abbrev pub own_with : (ℕ → ℕ) → (register word : ℕ) → ℕ → ℕ
+own_with own r v r' = ite (ℕ_discrete r' r) v (own r')
+
+abbrev pub act : State → Act ℕ ℕ ℕ (Unit {0}) State
+act (doing own (get x k)) = load x λ v. doing own (k v)
+act (doing own (put_own r v)) = quiet (done (own_with own r v))
+act (doing own (put_shared x v)) = store x v (done own)
+act (done _) = ends tt
+
+-- Where a slice's lanes are: in a register of each lane, or side by side in the shared memory.
+pub data Place : Type 0 where
+  own : (register : ℕ) → Place
+  shared : (start : ℕ) → Place
+
+-- A lane has its registers at hand, and asks for a word of the memory.
+abbrev pub reading : Place → (l : ℕ) (regs : ℕ → ℕ) → (ℕ → Todo) → Todo
+reading (own r) l regs k = k (regs r)
+reading (shared p) l regs k = get (p + l) k
+
+abbrev pub writing : Place → (l word : ℕ) → Todo
+writing (own r) l v = put_own r v
+writing (shared p) l v = put_shared (p + l) v
+
+abbrev pub asks : Place → ℕ
+asks (own _) = 0
+asks (shared _) = 1
+
+-- One instruction, for lane `l`.
+abbrev pub instruction : (f : ℕ → ℕ → ℕ → ℕ → ℕ) (a b c d : Place) (l : ℕ) (regs : ℕ → ℕ) → Todo
+instruction f a b c d l regs = reading a l regs λ x. reading b l regs λ y. reading c l regs λ z. writing d l (f l x y z)
+
+-- What the engine holds: each register is a block, with a word for each lane, and there is one shared memory.
+pub record Block : Type 0 where
+  pub file : ℕ → List ℕ
+  pub mem : ℕ → ℕ
+
+abbrev pub Lanes : Type 0
+Lanes = World ℕ ℕ ℕ (Unit {0}) State
+
+-- Lane `l` has the `l`th word of each register.
+abbrev pub regs_of : Block → (l : ℕ) → ℕ → ℕ
+regs_of s l r = cell (s.file r) l
+
+-- Of all lanes, the first `m` are to do this.
+abbrev pub lanes_of : (m : ℕ) → (ℕ → (ℕ → ℕ) → Todo) → Block → Lanes
+lanes_of m todo s = record {
+  pool = λ l. live (cond (ltb l m) (doing (regs_of s l) (todo l (regs_of s l))) (done (regs_of s l)));
+  mem = s.mem;
+}
+
+abbrev pub at_rest : Block → Lanes
+at_rest s = record { pool = λ l. live (done (regs_of s l)); mem = s.mem }
+
+-- `count` times, each of the first `m` lanes makes a move, all at once. No two of those clash, so one after the other gives the same (`at_once_is_in_turn`).
+abbrev pub Rounds : (m count : ℕ) → Lanes → Lanes → Type 0
+Rounds m zero s t = s ≡ t
+Rounds m (suc count) s t =
+    let moving = lanes m (λ l. l) 0 in
+    Calm ℕ_discrete ℕ_discrete (λ l. l) act s moving × Rounds m count (at_once ℕ_discrete ℕ_discrete (λ l. l) act s moving s) t
+
+-- The first `m` lanes of the slice are at this place.
+abbrev pub Shows : (m : ℕ) → Place → List ℕ → Block → Type 0
+Shows m (own r) slice s = (l : ℕ) → l < m → cell (s.file r) l ≡ cell slice l
+Shows m (shared p) slice s = (l : ℕ) → l < m → s.mem (p + l) ≡ cell slice l
+
+-- All of the slice was at this place, all of the new one is, and there is no other change.
+abbrev pub Changes : Place → (old new : List ℕ) → Block → Block → Type 0
+Changes (own r) old new s t = (s.file r ≡ old) × (t.file r ≡ new) × ((r' : ℕ) → r' ≢ r → t.file r' ≡ s.file r') × (t.mem ≡ s.mem)
+Changes (shared p) old new s t =
+    ((l : ℕ) → l < length old → s.mem (p + l) ≡ cell old l)
+    × ((l : ℕ) → l < length new → t.mem (p + l) ≡ cell new l)
+    × ((x : ℕ) → ((l : ℕ) → l < length old → x ≢ p + l) → t.mem x ≡ s.mem x)
+    × (t.file ≡ s.file)
+
+-- The loop made the moves of `m` lanes at once: each lane computed a word that the instruction allows, from what it read before any lane wrote.
+abbrev pub AtOnce : (allowed : Lane) (m : ℕ) (a b c old new : List ℕ) → Type 0
+AtOnce allowed m a b c old new =
+    (f : ℕ → ℕ → ℕ → ℕ → ℕ)
+    × ((l x y z : ℕ) → allowed x y z (f l x y z))
+    × ((in_a in_b in_c in_d : Place) (s t : Block)
+        → Shows m in_a a s → Shows m in_b b s → Shows m in_c c s → Changes in_d old new s t
+        → Rounds m (asks in_a + asks in_b + asks in_c + 1) (lanes_of m (instruction f in_a in_b in_c in_d) s) (at_rest t))

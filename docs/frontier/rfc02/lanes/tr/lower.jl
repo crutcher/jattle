@@ -24,6 +24,7 @@ mutable struct PLoop
     exits::Int
     writes::Set{Int}
     simd::Bool
+    before::Dict{Int,Int}
 end
 
 mutable struct Prog
@@ -144,6 +145,11 @@ function lowerop(p, op, T, A, a, n)
     elseif op === :fpiseq
         nan(x) = mk(p, fl(A, :ne), [x, x], true)
         return mk(p, :bor, [mk(p, :eq, a, true), mk(p, :band, [nan(a[1]), nan(a[2])], true)], true)
+    elseif op === :muladd_float
+        # Julia leaves open whether this is one rounding or two. LLVM fuses it, unless the same code also wants the bare product.
+        bare = any(q -> haskey(p.u.seen, Graph.Node(:mul_float, q, nothing, T, Graph.deepest(p.u, q))), (n.args[1:2], n.args[[2, 1]]))
+        bare || return mk(p, fl(A, :ma), a)
+        return mk(p, fl(A, :add), [mk(p, fl(A, :mul), a[1:2]), a[3]])
     elseif haskey(FLOATS, op); b = T === Bool; return mk(p, fl(A, FLOATS[op]), a, b)
     elseif op === :zext_int; return A === Bool ? mk(p, :b2i, a) : a[1]
     elseif op === :sext_int; return z(p, T, sx(p, A, a[1]))
@@ -196,7 +202,7 @@ function program(u::Unit, top::Int, outs::Vector{Int})
 end
 function lowerloop!(p, id)
     L = p.u.loops[id]; items = Item[]
-    x = PLoop(id, L.parent, Cube(), Int[lower(p, i) for i in L.init], Int[], Int[lower(p, i) for i in L.phi], items, L.exits, L.writes, L.simd)
+    x = PLoop(id, L.parent, Cube(), Int[lower(p, i) for i in L.init], Int[], Int[lower(p, i) for i in L.phi], items, L.exits, L.writes, L.simd, L.before)
     p.loops[id] = x
     done = Set{Any}()
     for it in L.items
@@ -207,7 +213,7 @@ function lowerloop!(p, id)
         end
         what = it.what
         if it.kind === :store
-            what = (what[1], lower(p, what[2]), [(b, storable(p, v), sizeof(u_ty(p, v))) for (b, v) in what[3]], Base.aligned_sizeof(p.u.arrs[what[1]].T))
+            what = (what[1], lower(p, what[2]), [(b, storable(p, v), sizeof(u_ty(p, v))) for (b, v) in what[3]], Base.aligned_sizeof(p.u.arrs[what[1]].T), what[4][2])
         elseif it.kind === :loop
             lowerloop!(p, what); p.loops[what].guard = g
         end

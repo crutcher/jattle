@@ -513,7 +513,8 @@ what(g, it) = isleave(it) ? it.what : site!(g, (it.kind, it.what))
 
 "Runs `f` only if all these conditions, which are numbers, hold."
 function when(f, g, lits)
-    at = [out!(g, "UIF", sreg(g, i), want ? 1 : 0, 0) for (i, want) in lits]
+    rs = [sreg(g, i) for (i, _) in lits]         # all of them before the first jump: a jump could skip one that is used later
+    at = [out!(g, "UIF", r, want ? 1 : 0, 0) for (r, (_, want)) in zip(rs, lits)]
     isempty(at) && return f()
     push!(g.scopes, Dict()); f(); pop!(g.scopes)
     for a in at; patch!(g, a, 4, here(g)); end
@@ -529,11 +530,12 @@ function allbits(g, lits)
     (acc, true)
 end
 
-"Loads that see the memory before a store that is about to happen."
-function loadsbefore!(g, arrs)
+"Loads that see the memory before a store that is about to happen: `vers` gives the version that each array still has."
+versions(its) = (d = Dict{Int,Int}(); for it in its; d[it.what[1]] = max(get(d, it.what[1], 0), it.what[5]); end; d)
+function loadsbefore!(g, vers)
     for i in sort(collect(keys(g.uses[end])))
         x = node(g, i)
-        x.op === :load && x.imm[1] in arrs && x.scope == g.cur[end] && find(g, i) === nothing && !haskey(g.groupof, i) && ready(g, i) && value(g, i)
+        x.op === :load && haskey(vers, x.imm[1]) && x.imm[4][2] <= vers[x.imm[1]] && x.scope == g.cur[end] && find(g, i) === nothing && !haskey(g.groupof, i) && ready(g, i) && value(g, i)
     end
 end
 "Can it be made now, or does it wait for an inner loop?"
@@ -549,9 +551,9 @@ function commit!(g, its)
     isempty(its) && return
     mode = g.mode[end]
     for it in its; foreach(v -> value(g, v[2]), it.what[3]); value(g, it.what[2]); foreach(q -> value(g, q[1]), it.guard); end
-    mode in (:uniform, :serial) || loadsbefore!(g, Set(it.what[1] for it in its))
+    mode === :serial || loadsbefore!(g, versions(its))
     for it in its
-        a, idx, vs, esz = it.what
+        a, idx, vs, esz, _ = it.what
         if mode === :uniform || mode === :serial
             when(g, it.guard) do
                 for (b, v, w) in vs; mode === :uniform ? out!(g, "STS", sreg(g, v), a, sreg(g, idx), esz | w << 16, b) : out!(g, "SSTS", sreg(g, v), a, sreg(g, idx), esz | w << 16, b, 0, it.seq); end
@@ -679,7 +681,7 @@ function turn!(g, l, which; caps=nothing, whichbits=Dict(), captures=Dict())
         if it.kind === :store; push!(pending, it)
         elseif it.kind === :loop
             if !isempty(pending); commit!(g, pending); pending = Item[]; end
-            if effects(g, it.what); loadsbefore!(g, loop(g, it.what).writes); end
+            if effects(g, it.what); loadsbefore!(g, loop(g, it.what).before); end
             loop!(g, it.what)
         elseif mode === :uniform
             isleave(it) && (results(); isempty(pending) || (commit!(g, pending); pending = Item[]))
@@ -821,7 +823,7 @@ function block!(g, l)
         direct = Dict{Int,Any}()
         if length(pending) >= 1
             for it in pending     # the last operation may write into the array itself
-                a, idx, vs, esz = it.what
+                a, idx, vs, esz, _ = it.what
                 isempty(it.guard) && !(a in ordered) && length(vs) == 1 && vs[1][3] == 8 && esz == 8 && kindof(g, idx) === :A && sconst(g, g.step[idx]) == 1 && count(x -> x.what[1] == a, pending) == 1 || continue
                 v = vs[1][2]; x = node(g, v)
                 kindof(g, v) === :V && !haskey(g.groupof, v) && get(g.uses[end], v, 0) == 1 && find(g, v) === nothing && !x.bool && !(x.op in (:load, :phi, :out, :which)) && x.scope == l || continue
@@ -834,7 +836,7 @@ function block!(g, l)
         rest = [it for it in pending if !haskey(direct, it.seq)]
         for it in pending; haskey(direct, it.seq) && (foreach(a -> prepare(g, a), node(g, direct[it.seq]).args); sreg(g, it.what[2])); end
         for it in rest; foreach(v -> operand(g, v[2]), it.what[3]); value(g, it.what[2]); foreach(q -> value(g, q[1]), it.guard); end
-        loadsbefore!(g, Set(it.what[1] for it in pending))
+        loadsbefore!(g, versions(pending))
         inorder = [it for it in rest if it.what[1] in ordered]; commit!(g, [it for it in rest if !(it.what[1] in ordered)])
         for it in pending
             haskey(direct, it.seq) || continue
@@ -921,7 +923,7 @@ function group!(g, q)
         for it in sort(gr.items; by=x -> x.seq)
             if it.kind === :store
                 # Loads of this lane that come before the store
-                for i in gr.nodes; x = node(g, i); x.op === :load && x.imm[1] == it.what[1] && i in gr.nodes && sreg(g, i); end
+                for i in gr.nodes; x = node(g, i); x.op === :load && x.imm[1] == it.what[1] && x.imm[4][2] <= it.what[5] && sreg(g, i); end
                 commit!(g, [it])
             else
                 for i in gr.nodes; haskey(cols, i) && before(g, i, it) && sreg(g, i); end

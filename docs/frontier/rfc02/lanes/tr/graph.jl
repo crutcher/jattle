@@ -52,6 +52,7 @@ mutable struct Loop
     exits::Int              # how many ways out
     writes::Set{Int}        # arrays written in it, also in its inner loops
     simd::Bool
+    before::Dict{Int,Int}   # for each array that it writes: the version of the memory that it starts from
 end
 
 struct ArrInfo
@@ -644,7 +645,7 @@ function builtin(u, f, a::Vector{Val}, ty, g)
         elseif name in (:and_int, :or_int, :xor_int) && ty === Bool
             return Sc(mk(u, name === :and_int ? :and : name === :or_int ? :or : :xor, Bool, [num(u, a[1]), num(u, a[2])]))
         elseif name === :muladd_float
-            return Sc(mk(u, :fma_float, ty, Int[num(u, x) for x in a]))     # both machines have it, and LLVM uses it
+            return Sc(mk(u, :muladd_float, ty, Int[num(u, x) for x in a]))
         elseif name === :have_fma; return sc(u, true)
         elseif name in PLAIN
             ids = Int[num(u, x) for x in a]
@@ -805,7 +806,7 @@ function loop!(u, fr, h, es, g; inits=nothing)
     saved = (length(u.items[end]), u.seq, copy(u.memv))
     for pass in 1:12
         id = length(u.loops) + 1
-        L = Loop(id, curloop(u), g, DataType[], Int[], Int[], Int[], Item[], 0, copy(writes), false)
+        L = Loop(id, curloop(u), g, DataType[], Int[], Int[], Int[], Item[], 0, copy(writes), false, Dict())
         push!(u.loops, L); push!(u.cur, id); push!(u.items, Item[]); fr.loopid[h] = id
         slots = Any[]
         for (k, i) in enumerate(phis)
@@ -878,7 +879,7 @@ function loop!(u, fr, h, es, g; inits=nothing)
         L.exits = length(out)
         length(out) == 0 && giveup("a loop with no way out")
         for w in L.writes
-            l = curloop(u); u.memv[(l, w)] = get(u.memv, (l, w), 0) + 1
+            l = curloop(u); L.before[w] = get(u.memv, (l, w), 0); u.memv[(l, w)] = L.before[w] + 1
             for x in u.cur; push!(u.loops[x].writes, w); end
         end
         item!(u, :loop, g, id)

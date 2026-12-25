@@ -2,18 +2,30 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Loads
+pub mod Once
 pub mod Tie
 pub mod Vector
-from Prim.Native.Nat use ◌%◌, ◌+◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌, ◌≤◌
+from native.List use length
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.running.crate.needs use
-    step-each!loop-q-in-Add-preserved-goal, step-each!loop-q-in-MulAdd-preserved-goal, step-each!loop-q-preserved-goal,
-    step-each_u!loop-q-preserved-goal
-from Rattle.running.crate.proofs.Vector use Blind, operand, splat_lanes, turn, turn_float, two_floats, two_words
-from Rattle.running.specs use cell
+    once-each-loop-q-preserved-goal, once-step-returns-goal, step-each!loop-q-in-Add-preserved-goal, step-each!loop-q-in-MulAdd-preserved-goal, step-each!loop-q-preserved-goal,
+    step-each_u!loop-q-preserved-goal, step_at_once-returns-goal
+from Rattle.running.crate.proofs.Vector use Blind, after_store, operand, splat_lanes, turn, turn_float, two_floats, two_words
+from Rattle.running.crate.proofs.Once use fills, made_by
+from Rattle.running.crate.proofs.Tie use at_once_from
+from Rattle.running.specs use Filled, Made, cell, lane, num
+from Rattle.running.types use Add, AddI, Mul, MulAdd, Op
+from Rattle.core.specs.Numbers.F64 use forget_nan_bits, from_bits, to_bits
 from RattleIeee.Arithmetic use add, mul
-from RattleIeee.Float use binary64, fin, inf, nan
-from std.Path use refl, ◌∙◌
+from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Fits use add-fits, mul-fits
+from RattleTriples.Tests use T
+from RattleIeee.Float use Float, binary64, fin, inf, nan
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub ruleset default_tactic = (auto)
 
@@ -65,3 +77,41 @@ step-each_u!loop-q-preserved known =
       known.each_u!add.range-length
       (two_words (λ x y. (x + y) % 2 ^ 64) (cell known.args.a.now) (λ _. known.args.m)
         known.each_u!add.ensures.value known.each_u!u.ensures.value (known.splat-m.ensures.value ∙ splat_lanes 8 known.args.m known.each_u!loop-q.q))
+
+-- Some word is always allowed.
+bits : (x : Float) → T (fits binary64 x) → (r : ℕ) × (forget_nan_bits (from_bits r) ≡ forget_nan_bits x)
+bits x fitting = (to_bits x, ap forget_nan_bits (of_bits-to_bits binary64 x fitting))
+
+some_word : (op : Op) (m x y z : ℕ) → (r : ℕ) × lane op m x y z r
+some_word Mul _ x y _ = bits _ (mul-fits _ (num x) (num y))
+some_word Add _ x y _ = bits _ (add-fits _ (num x) (num y))
+some_word MulAdd _ x y z = bits _ (add-fits _ (mul binary64 (num x) (num y)) (num z))
+some_word AddI m x _ _ = (_, refl)
+
+pub step_at_once-returns {𝓁} : step_at_once-returns-goal {𝓁}
+step_at_once-returns known =
+    at_once_from _ (some_word known.args.op known.args.m) _ _ _ _ _ _ known.requires.in_d
+      (subst (Made _ _ _ _ _ _) (sym known.end-d) known.step.ensures.value)
+
+-- ---- The same instructions, with the loop as one function
+
+pub once-each-loop-q-preserved {𝓁} : once-each-loop-q-preserved-goal {𝓁}
+once-each-loop-q-preserved generics known =
+    let (filled, whole, _) = known.loop-q.invariant in
+    let room : known.loop-q.q + 8 ≤ length known.loop-q.d = omega (known.requires.room, known.loop-q.d-keeps_length, known.loop-q-test.is) in
+    let is = after_store known.loop-q.q known.loop-q.d known.index.ensures.value (known.end-value ∙ known.copy_to_slice.ensures.value) in
+    (subst (λ q. Filled (generics.F-Fn.post known.args.vector) q known.args.d.old known.borrow-index.new) (sym known.q.is)
+        (subst (Filled (generics.F-Fn.post known.args.vector) (known.loop-q.q + 8) known.args.d.old) (sym is)
+          (fills known.vector.result known.vector.range-length room whole filled known.vector.ensures.value)),
+      omega, omega)
+
+finish : {op as : Op} {m n : ℕ} {a b c old new end : List ℕ} → op ≡ as → new ≡ end → Made (lane as m) n a b c old end → Made (lane op m) n a b c old new
+finish {m} {n} {a} {b} {c} {old} {end} arm last made = subst (λ op. Made (lane op m) n a b c old _) (sym arm) (subst (Made _ _ _ _ _ _) (sym last) made)
+
+pub once-step-returns {𝓁} : once-step-returns-goal {𝓁}
+once-step-returns known = elim known.match-op.branch [
+  | inl way ↦ finish way.in-Mul.is (known.end-d ∙ way.d-is) (made_by omega way.each.ensures.value λ q z run size. ?mul)
+  | inr (inl way) ↦ ?
+  | inr (inr (inl way)) ↦ ?
+  | inr (inr (inr way)) ↦ ?
+]
