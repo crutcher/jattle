@@ -1,4 +1,5 @@
-# The only handle is in a waiting caller's slot: the statement that made `b`'s object has since made another.
+# A waiting caller's slot holds the handle, and the statement that made the object has since made another. Lowering
+# copies each value through a statement of its own, which holds it too: the slot alone is B1's driver's case.
 mutable struct M
     x
 end
