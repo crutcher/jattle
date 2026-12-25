@@ -156,6 +156,11 @@ class SourceTest(unittest.TestCase):
                     ("(function (call f x) (block (macrocall (macro_name inline)) x))", "function f(x)\n    @inline\n    x\nend"),
                     ("(macrocall (macro_name noinline) (function (call f x) (block x)))", "@noinline function f(x)\n    x\nend"))
 
+    def test_unnamed_parameters(self):
+        """Unnamed parameters as JuliaSyntax reads them (#2078), alone and taking the rest."""
+        self.prints(("(function-= (call f (::-pre Int) (... (::-pre Bool))) 1)", "f(::Int, ::Bool...) = 1"),
+                    ("(function-= (call f x (::-pre (curly Union Int Bool))) x)", "f(x, ::Union{Int, Bool}) = x"))
+
     def test_operators_called_by_name(self):
         self.prints(("(call + a b)", "+(a, b)"), ("(call | a)", "|(a)"), ("(call - (... a))", "-(a...)"),
                     ("(call f (& x))", "f(&x)"),
