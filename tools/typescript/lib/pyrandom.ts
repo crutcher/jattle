@@ -112,6 +112,20 @@ export class PyRandom {
     return Number(r);
   }
 
+  /** `randbelow` for any size of `n` > 0, as a bigint: the words `getrandbits` draws are the same. */
+  randbelowBig(n: bigint): bigint {
+    const k = n.toString(2).length;
+    let r = this.getrandbits(k);
+    while (r >= n) r = this.getrandbits(k);
+    return r;
+  }
+
+  /** `randint(a, b)` for any size of integer (a choice up to 2^64 - 1, a power's exponent). */
+  randintBig(a: bigint, b: bigint): bigint {
+    if (b < a) throw new RangeError(`empty range in randint(${a}, ${b})`);
+    return a + this.randbelowBig(b - a + 1n);
+  }
+
   /** `randint(a, b)`: a random integer in [a, b]. */
   randint(a: number, b: number): number {
     if (b < a) throw new RangeError(`empty range in randint(${a}, ${b})`);

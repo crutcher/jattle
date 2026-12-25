@@ -255,11 +255,11 @@ PY
 
   if have_julia; then
     # The engine (difftest.ts, over lib/pipes.ts), the generators (difftest_gens, over jtree.py, served
-    # by difftest_cases.py), and what the drivers or the oracles share, test every crate; an oracle's own
-    # table, its crate.
-    shared='tools/typescript/src/difftest\.ts|tools/typescript/lib/pipes\.ts|tools/python/(difftest|difftest_cases|jtree)\.py|tools/python/difftest_gens/(common|__init__)\.py|tools/julia/difftest/(oracle|programs|specificity)\.jl'
-    for crate in $(python3 -c 'import sys; sys.path.insert(0, "tools/python"); import difftest; print(" ".join(sorted(difftest.CRATES)))'); do
-      if echo "$changed" | grep -qE "^($(bun tools/typescript/src/crate_dirs.ts "$crate")/|tests/drivers/$crate/|tests/driver/|tools/julia/difftest/$crate\.jl\$|tools/python/difftest_gens/$crate\.py\$|($shared)\$)"; then
+    # by difftest_cases.py; and lib/difftest_gens, a crate's at a time, #1971), and what the drivers or
+    # the oracles share, test every crate; an oracle's own table, or a crate's generators, its crate.
+    shared='tools/typescript/src/difftest\.ts|tools/typescript/lib/(pipes|pyrandom)\.ts|tools/typescript/lib/difftest_gens/(common|index)\.ts|tools/python/(difftest|difftest_cases|jtree)\.py|tools/python/difftest_gens/(common|__init__)\.py|tools/julia/difftest/(oracle|programs|specificity)\.jl'
+    for crate in $(bun tools/typescript/src/difftest.ts --crates); do
+      if echo "$changed" | grep -qE "^($(bun tools/typescript/src/crate_dirs.ts "$crate")/|tests/drivers/$crate/|tests/driver/|tools/julia/difftest/$crate\.jl\$|tools/python/difftest_gens/$crate\.py\$|tools/typescript/lib/difftest_gens/$crate\.ts\$|($shared)\$)"; then
         step "A short comparison of $crate with Julia $reference_julia"
         bun tools/typescript/src/difftest.ts "$crate" --fuzz 500 --seed 1 || fail "$crate differs from Julia"
       fi
@@ -299,7 +299,7 @@ if [ $build = yes ] && have_julia; then
   # 1G; the largest, lower's, peaked at about 400 MB on 2026-12-24), where systemd-run is there. The
   # drivers are built already, by `bazel build //...`, so each runs with --no-build and none waits for a
   # Bazel slot.
-  crates=$(python3 -c 'import sys; sys.path.insert(0, "tools/python"); import difftest; print("\n".join(sorted(difftest.CRATES)))')
+  crates=$(bun tools/typescript/src/difftest.ts --crates)
   want=${PRESUBMIT_DIFFTESTS:-2}
   limit() {
     local slots

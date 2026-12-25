@@ -18,7 +18,8 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/tests/drivers/nat/nat_dri
 ```
 
 - **Input:** one operation a line, `op a b ...`, each operand in hex. Blank lines are skipped. The
-  operations are those of `CRATES["nat"]` in `difftest.py` and of
+  operations are those of `CRATE` in
+  [`tools/typescript/lib/difftest_gens/nat.ts`](../../../tools/typescript/lib/difftest_gens/nat.ts) and of
   [`tools/julia/difftest/nat.jl`](../../../tools/julia/difftest/nat.jl).
 - **Output:** one line for each operation: a number in lowercase hex with no leading 0, `1` or `0` for
   a test (`lt`, `eq`, `testbit`), `none` where `Nat` gives `None` (`tz` of 0, `fromtext` of bad text),
@@ -66,5 +67,5 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/tests/drivers/nat/nat_dri
 - **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
   `crates/math/nat/`, `tools/typescript/src/difftest.ts` or its oracle (`tools/julia/difftest/`) changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`) isn't
   on the PATH ([PITFALLS.md](../../../docs/PITFALLS.md)).
-- **The operation tables:** `tools/python/difftest_test.py` checks that the operations this driver names
-  (`op == b"..."`) are those of `difftest.py` and of `nat.jl`.
+- **The operation tables:** `tools/typescript/src/difftest_gens.test.ts` checks that the operations this
+  driver names (`op == b"..."`) are those of `nat.ts` and of `nat.jl`.

@@ -1,0 +1,95 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { cratePath } from "../lib/crate_dirs.ts";
+import { Choices, EDGES, GENERATORS as COMMON } from "../lib/difftest_gens/common.ts";
+import { CRATES, fuzz, GENERATORS, made } from "../lib/difftest_gens/index.ts";
+import { PyRandom } from "../lib/pyrandom.ts";
+import { ROOT } from "../lib/toolkit.ts";
+
+// The TypeScript generators (#1971): their tables, their constants, and their draws, which must be
+// Python's draw for draw.
+
+const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
+const stream = (text: string) => (text ? text.split(" ").map((w) => BigInt(`0x${w}`)) : []);
+const hex = (s: bigint[]) => s.map((v) => v.toString(16)).join(" ");
+
+// Driver operations that difftest doesn't run (difftest_test.py's NOT_DIFFTESTED, for the ported crates).
+const NOT_DIFFTESTED: Record<string, string[]> = {};
+
+describe("tables", () => {
+  test("each ported crate's operations are its oracle's and its driver's", () => {
+    for (const [crate, spec] of Object.entries(CRATES)) {
+      const skip = new Set(NOT_DIFFTESTED[crate] ?? []);
+      const julia = new Set([...read(`tools/julia/difftest/${crate}.jl`).matchAll(/^\s*"(\w+)" =>/gm)].map((m) => m[1] as string).filter((o) => !skip.has(o)));
+      const driverSrc = read(`${(spec.driver.split(":")[0] ?? "").replace(/^\/+/, "")}/src/main.rt`);
+      const driver = new Set([...driverSrc.matchAll(/op(?: == |, )b"(\w+)"/g)].map((m) => m[1] as string).filter((o) => !skip.has(o)));
+      const ops = Object.keys(spec.ops).sort();
+      expect(ops, `${crate}: its module and ${crate}.jl`).toEqual([...julia].sort());
+      expect(ops, `${crate}: its module and the driver`).toEqual([...driver].sort());
+      for (const [op, kinds] of Object.entries(spec.ops)) for (const k of kinds) expect(GENERATORS[k], `${crate}'s ${op}: ${k}`).toBeDefined();
+    }
+  });
+
+  test("the edges and the limit are crates/rattle/check's", () => {
+    const source = read(`${cratePath("check")}/src/lib.rt`);
+    const block = source.slice(source.indexOf("const EDGES"));
+    const body = block.slice(block.indexOf("= [") + 3, block.indexOf("];"));
+    const edges = [...body.matchAll(/0x[0-9a-f_]+|\d+/g)].map((m) => BigInt(m[0].replace(/_/g, "")));
+    expect(edges).toEqual(EDGES);
+    expect(Number(/const LIMIT: usize = (\d+);/.exec(source)?.[1])).toBe(Choices.LIMIT);
+  });
+
+  test("genNat draws the mix of crates/math/nat/testing's nats()", () => {
+    const source = read(`${cratePath("nat")}/testing/src/lib.rt`);
+    const k = (name: string) => Number(new RegExp(`pub const ${name}: \\w+ = (\\d+);`).exec(source)?.[1]);
+    const gen = read("tools/typescript/lib/difftest_gens/common.ts");
+    expect(gen).toContain(`const average = c.draw(${k("LONG_ONE_IN") - 1}) === ${k("LONG_ONE_IN") - 1}n ? ${k("LONG_AVERAGE_LIMBS")} : ${k("AVERAGE_LIMBS")};`);
+    expect(gen).toContain(`while (k < ${k("MAX_LIMBS")}n && more(c, average))`);
+  });
+});
+
+describe("draws", () => {
+  test("nat's cases are the ones Python made at seed 1", () => {
+    // The first 100 cases of `difftest_cases.py nat`'s `fuzz 100 1`, before nat.py went.
+    const want = read("tools/typescript/src/difftest_gens_testdata/nat_seed1.txt").trimEnd().split("\n");
+    const spec = CRATES.nat;
+    if (spec === undefined) throw new Error("no nat");
+    const got = fuzz(spec, Object.keys(spec.ops).sort(), 100n, new PyRandom(1n)).map((c) => `${c.line}\t${hex(c.stream)}`);
+    expect(got).toEqual(want);
+    // A stream replays to its case.
+    for (const row of want.slice(0, 20)) {
+      const [line, s] = row.split("\t");
+      expect(made(spec, Object.keys(spec.ops).sort(), new Choices(stream(s ?? ""))).line).toBe(line as string);
+    }
+  });
+
+  test("the common generators draw as their Python copies do", async () => {
+    // Through the case server's `gen`, for each generator Python still has.
+    const names = Object.keys(COMMON);
+    const requests = names.flatMap((n) => [`gen ${n} 300 1`, `gen ${n} 300 7`]);
+    const server = Bun.spawn(["python3", join(ROOT, "tools/python/difftest_cases.py"), "bigint"], { stdin: "pipe", stdout: "pipe" });
+    server.stdin.write(`${requests.join("\n")}\nend\n`);
+    void server.stdin.end();
+    const out = (await new Response(server.stdout).text()).trimEnd().split("\n");
+    expect(out.pop()).toBe("end");
+    const want: string[] = [];
+    for (const n of names) {
+      for (const seed of [1n, 7n]) {
+        const rng = new PyRandom(seed);
+        for (let i = 0; i < 300; i++) {
+          const c = new Choices(null, rng);
+          const v = (COMMON[n] as (c: Choices) => bigint)(c);
+          want.push(`${v.toString(16)}\t${hex(c.made)}`);
+        }
+      }
+    }
+    expect(out).toEqual(want);
+  });
+
+  test("a replayed choice is cut to its bound, and past the end is 0", () => {
+    const c = new Choices([5n, 9n]);
+    expect([c.draw(7), c.draw(3), c.draw(3)]).toEqual([5n, 3n, 0n]);
+    expect(c.made).toEqual([5n, 3n, 0n]);
+  });
+});

@@ -13,6 +13,7 @@
  *                                                       Julia said where the driver refused
  *     bun tools/typescript/src/difftest.ts types --only subarm --refusals yes    also list the refusals where Julia
  *                                                       said yes, each case decoded where a decoder is known
+ *     bun tools/typescript/src/difftest.ts --crates      every crate with a difftest, a line each
  *
  * Each crate has a driver (a Rattle binary that reads `op a b ...` lines with operands in hex), and an
  * operation table for Julia, `tools/julia/difftest/CRATE.jl`. The regressions in
@@ -26,10 +27,12 @@
  * something else.
  *
  * This file is the engine: running the driver and Julia, comparing, shrinking, the command. The
- * generators stay in Python (`tools/python/difftest_gens/`, a module for each crate), and
- * `tools/python/difftest_cases.py` serves the cases they make: one process a run, asked for the
- * generated cases (`fuzz N SEED`) and for the case each stream makes (`make`, for `--replay` and
- * shrinking). To a case, the engine is its operation line.
+ * generators are moving to TypeScript a crate at a time: a ported crate's are in `lib/difftest_gens/`
+ * (#1971), and the engine makes its cases itself; the rest are Python's
+ * (`tools/python/difftest_gens/`, a module for each crate), and `tools/python/difftest_cases.py` serves
+ * the cases they make: one process a run, asked for the generated cases (`fuzz N SEED`) and for the
+ * case each stream makes (`make`, for `--replay` and shrinking). To a case, the engine is its
+ * operation line.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { constants } from "node:os";
@@ -37,6 +40,8 @@ import { dirname, join } from "node:path";
 import { writeErr, writeOut } from "../lib/output.ts";
 import { pyText, textLines } from "../lib/pipes.ts";
 import { juliaCommand, ROOT, SPACE, splitLines } from "../lib/toolkit.ts";
+import { Choices, type Crate as TsCrate, CRATES as TS_CRATES, fuzz as fuzzCases, made as madeCase } from "../lib/difftest_gens/index.ts";
+import { PyRandom } from "../lib/pyrandom.ts";
 
 // ---- Python's text and numbers
 
@@ -104,7 +109,10 @@ const CASES = join(ROOT, "tools/python/difftest_cases.py");
 export function crates(): Record<string, Crate> {
   const done = Bun.spawnSync(["python3", CASES, "--crates"], { stderr: "inherit" });
   if (done.exitCode !== 0) fail("error: tools/python/difftest_cases.py --crates failed");
-  return JSON.parse(pyText(done.stdout)) as Record<string, Crate>;
+  const table = JSON.parse(pyText(done.stdout)) as Record<string, Crate>;
+  // The crates whose generators are TypeScript's (#1971): their cases are made here.
+  for (const [name, spec] of Object.entries(TS_CRATES)) table[name] = { driver: spec.driver, binary: spec.binary, ops: Object.keys(spec.ops).sort(byCodePoint) };
+  return table;
 }
 
 /** A process that answers batches of lines with a line `end` after each answer (`difftest_cases.py`, `oracle.jl`). */
@@ -136,7 +144,13 @@ export class Generators {
     readonly only: string[],
   ) {}
 
+  /** The crate's generators, where they are TypeScript's (`lib/difftest_gens/`); else the case server makes its cases. */
+  private get local(): TsCrate | undefined {
+    return TS_CRATES[this.crate];
+  }
+
   private async ask(requests: string[]): Promise<Case[]> {
+    if (this.local !== undefined) return this.answer(this.local, requests);
     if (this.server === null) {
       const only = this.only.length ? ["--only", ...this.only] : [];
       this.server = new Server(["python3", CASES, this.crate, ...only]);
@@ -150,6 +164,17 @@ export class Generators {
       const [line, stream] = answer.replace(/\n$/, "").split("\t");
       out.push({ line: line ?? "", stream: readStream(stream ?? "") });
     }
+  }
+
+  /** The requests answered here, as the case server answers them. */
+  private answer(spec: TsCrate, requests: string[]): Case[] {
+    const ops = this.only.length ? this.only : Object.keys(spec.ops).sort(byCodePoint);
+    return requests.flatMap((request): Case[] => {
+      const words = pySplit(request);
+      if (words[0] === "fuzz") return fuzzCases(spec, ops, pyInt(words[1] ?? ""), new PyRandom(pyInt(words[2] ?? "")));
+      if (words[0] === "make") return [madeCase(spec, ops, new Choices(words.slice(1).map((w) => pyInt(w, 16))))];
+      throw new Error(`the ${this.crate} generators can't answer \`${request}\``);
+    });
   }
 
   /** `n` generated cases from seed `seed`. */
@@ -682,6 +707,12 @@ const print = (text: string) => writeOut(`${text}\n`);
 
 export async function main(argv: string[]): Promise<number> {
   const table = crates();
+  // Every crate with a difftest, a line each, for presubmit (#1971): some crates' generators are
+  // Python's and some TypeScript's, so neither side's list is the whole.
+  if (argv.length === 1 && argv[0] === "--crates") {
+    print(Object.keys(table).sort(byCodePoint).join("\n"));
+    return 0;
+  }
   let parsed: Args | "help";
   try {
     parsed = parseArgs(argv, Object.keys(table).sort(byCodePoint));

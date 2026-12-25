@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { load, missing, parseArgs, pyRepr, Repo, summary, transitive } from "./proof_ledger.ts";
+import { checkExists, load, missing, parseArgs, pyRepr, Repo, summary, transitive } from "./proof_ledger.ts";
 
 const LEDGER_HEAD = "| Id | Claim | Status | Rests on |\n|---|---|---|---|\n";
 let root = "";
@@ -55,6 +55,14 @@ test("a good ledger", () => {
   const levels = transitive(claims);
   expect(levels.get("a.thm")).toBe("proved");
   expect(levels.get("a.later")).toBe("open");
+});
+
+test("a difftest operation in a crate whose generators are TypeScript's (#1971)", () => {
+  mkdirSync(join(root, "tools/typescript/lib/difftest_gens"), { recursive: true });
+  write("tools/typescript/lib/difftest_gens/b.ts", 'export const GENERATORS = {\n  sub: genSub,\n};\n\nexport const CRATE: Crate = {\n  ops: {\n    mul: ["nat", "nat"],\n  },\n};\n');
+  expect(checkExists(repo(), null, "difftest b mul")).toBe(true);
+  expect(checkExists(repo(), null, "difftest b sub")).toBe(false);
+  expect(checkExists(repo(), null, "difftest c mul")).toBe(false);
 });
 
 test("a trait's method declared with its contract", () => {
