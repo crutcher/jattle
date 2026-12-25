@@ -15,13 +15,14 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from Rattle.types.types use Node, Any, Nominal, Decl, NO_WRAPPER, Param, Declared, gstore-GNode, Closed, templates-Instance, Found, Misfit,
-    Unmade, structs-TypeName, builtins-TYPENAME_COUNT, builtins-NO_SUPER
+    Unmade, structs-TypeName, builtins-TYPENAME_COUNT, builtins-NO_SUPER, structs-Var, Free, App, gstore-GArg, GTy
+from Rattle.base.specs use Value, typ, ty_a, ty_g
 from Rattle.types.specs use intern
 from Rattle.types.types use build_ids-MODULE_MAIN
 from Rattle.types.specs.Instances use instance_of, first_misfit
 from Rattle.types.specs.Show use braced
 from Rattle.types.specs.Premises use params_all
-from Rattle.types.specs.GStore use put_g
+from Rattle.types.specs.GStore use put_g, abstract_body, union_all, no_free
 from Rattle.types.specs.GSettle use TSt, subst_g
 from Rattle.types.specs.Templates use canon_from, sup_ok, is_none
 from Rattle.facts.specs.Lemmas.State use Step, done, stop, step_value
@@ -154,3 +155,118 @@ instantiate_struct fi supers names k ps s = elim (get_elem? names k) [
             | none ↦ (Unmade, s) ])
       | none ↦ (Unmade, s) ]
   | none ↦ (Unmade, s) ]
+
+-- ---- Declaring a type name (#1236, layer 2)
+
+-- `TypeVar` `id`, at open store handle `h`: its name and bounds from `tv`, both bounds closed.
+abbrev pub var_at : List gstore-GNode → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → Option structs-Var
+var_at g tv h id = elim (get_elem? tv id) [
+  | some e ↦ elim (step_value (closed_at g e.1)) [
+      | some la ↦ elim (step_value (closed_at g e.2)) [
+          | some ua ↦ some (record { id = id; free = h; name = e.0; lb = e.1; ub = e.2; la = la; ua = ua })
+          | none ↦ none ]
+      | none ↦ none ]
+  | none ↦ none ]
+
+abbrev pub free_node : gstore-GNode → Option ℕ
+free_node (Free id) = some id
+free_node n = none
+
+-- The parameter a value gives: a `TypeVar`, a `Free` node.
+abbrev pub var_of : List gstore-GNode → List (List ℕ × ℕ × ℕ) → Value → Option structs-Var
+var_of g tv (typ (ty_g h) n) = elim (get_elem? g h) [
+  | some nd ↦ elim (free_node nd) [ | some id ↦ var_at g tv h id | none ↦ none ]
+  | none ↦ none ]
+var_of g tv v = none
+
+-- Each value's parameter, after `acc`.
+abbrev pub vars_from : List gstore-GNode → List (List ℕ × ℕ × ℕ) → List structs-Var → List Value → Option (List structs-Var)
+vars_from g tv acc [] = some acc
+vars_from g tv acc (p ∷ ps) = elim (var_of g tv p) [
+  | some x ↦ vars_from g tv (acc ++ (x ∷ [])) ps
+  | none ↦ none ]
+
+-- A type value's open store handle.
+abbrev pub g_handle : Value → List gstore-GNode → Step ⊤ ℕ × List gstore-GNode
+g_handle (typ (ty_a a) n) g = put_g (Closed a) g
+g_handle (typ (ty_g h) n) g = cond (ltb h (length g)) (done h, g) (stop tt, g)
+g_handle v g = (stop tt, g)
+
+-- Each parameter's `TypeVar` made a bound variable, the first first.
+abbrev pub abstract_from : List structs-Var → ℕ → List gstore-GNode → Step ⊤ ℕ × List gstore-GNode
+abstract_from [] b g = (done b, g)
+abstract_from (v ∷ vs) b g = cond (ltb (length g) (2 ^ 32))
+  (elim (step_value (abstract_body g b (structs-Var.id v)).0) [
+    | some b2 ↦ abstract_from vs b2 (abstract_body g b (structs-Var.id v)).1
+    | none ↦ (stop tt, (abstract_body g b (structs-Var.id v)).1) ])
+  (stop tt, g)
+
+-- A template with no `TypeVar` left.
+abbrev pub checked : Step ⊤ ℕ × List gstore-GNode → Step ⊤ ℕ × List gstore-GNode
+checked (r, g) = elim (step_value r) [
+  | some b ↦ cond (ltb (length g) (2 ^ 32)) (cond (no_free g b) (done b, g) (stop tt, g)) (stop tt, g)
+  | none ↦ (stop tt, g) ]
+
+abbrev pub template : List structs-Var → ℕ → List gstore-GNode → Step ⊤ ℕ × List gstore-GNode
+template vs h g = checked (abstract_from vs h g)
+
+-- Each field type's template, after `acc`.
+abbrev pub templates_from : List structs-Var → List ℕ → List Value → List gstore-GNode → Step ⊤ (List ℕ) × List gstore-GNode
+templates_from vs acc [] g = (done acc, g)
+templates_from vs acc (t ∷ ts) g = elim (step_value (g_handle t g).0) [
+  | some h ↦ elim (step_value (template vs h (g_handle t g).1).0) [
+      | some x ↦ templates_from vs (acc ++ (x ∷ [])) ts (template vs h (g_handle t g).1).1
+      | none ↦ (stop tt, (template vs h (g_handle t g).1).1) ]
+  | none ↦ (stop tt, (g_handle t g).1) ]
+
+abbrev pub var_args : List structs-Var → List gstore-GArg
+var_args [] = []
+var_args (v ∷ vs) = GTy (structs-Var.free v) ∷ var_args vs
+
+abbrev pub var_names : List structs-Var → List (List ℕ)
+var_names [] = []
+var_names (v ∷ vs) = structs-Var.name v ∷ var_names vs
+
+abbrev pub var_bounds : List structs-Var → List (ℕ × ℕ)
+var_bounds [] = []
+var_bounds (v ∷ vs) = (structs-Var.la v, structs-Var.ua v) ∷ var_bounds vs
+
+-- `UnionAll` of each parameter around `b`, the first outermost.
+abbrev pub bind_all : List structs-Var → ℕ → List gstore-GNode → Step ⊤ ℕ × List gstore-GNode
+bind_all [] b g = (done b, g)
+bind_all (v ∷ vs) b g = elim (step_value (bind_all vs b g).0) [
+  | some b2 ↦ cond (ltb (length (bind_all vs b g).1) (2 ^ 32))
+      (union_all (bind_all vs b g).1 (structs-Var.name v) (structs-Var.lb v) (structs-Var.ub v) (structs-Var.id v) b2)
+      (stop tt, (bind_all vs b g).1)
+  | none ↦ (stop tt, (bind_all vs b g).1) ]
+
+-- The type name, declared once its wrapper is made.
+abbrev pub named : List ℕ → Bool → List (List ℕ) → List structs-Var → ℕ → List ℕ → structs-TypeName
+named name mutable fields vs st fts = record {
+  name = name; vars = var_names vs; bounds = var_bounds vs; sup = st; mutable = mutable; fields = fields; ftypes = fts }
+
+-- `struct name{ps…} <: sup` with fields `fields` of types `ts`: the wrapper's handle, the open store and the
+-- type names after.
+abbrev pub declare_name : List (List ℕ × ℕ × ℕ) → List ℕ → Bool → ℕ → List (List ℕ) → List Value → List Value
+    → List gstore-GNode × List structs-TypeName → Step ⊤ ℕ × (List gstore-GNode × List structs-TypeName)
+declare_name tv name mutable sup fields ts ps (g, names) = elim (wrapper_of (length names)) [
+  | some w ↦ elim (vars_from g tv [] ps) [
+      | some vs ↦ elim (step_value (put_g (Closed sup) g).0) [
+          | some st ↦ elim (step_value (templates_from vs [] ts (put_g (Closed sup) g).1).0) [
+              | some fts ↦
+                  let g3 = (templates_from vs [] ts (put_g (Closed sup) g).1).1 in
+                  elim (step_value (put_g (App w (var_args vs)) g3).0) [
+                    | some body ↦ elim (step_value (bind_all vs body (put_g (App w (var_args vs)) g3).1).0) [
+                        | some wh ↦ (done wh, ((bind_all vs body (put_g (App w (var_args vs)) g3).1).1,
+                            names ++ (named name mutable fields vs st fts ∷ [])))
+                        | none ↦ (stop tt, ((bind_all vs body (put_g (App w (var_args vs)) g3).1).1, names)) ]
+                    | none ↦ (stop tt, ((put_g (App w (var_args vs)) g3).1, names)) ]
+              | none ↦ (stop tt, ((templates_from vs [] ts (put_g (Closed sup) g).1).1, names)) ]
+          | none ↦ (stop tt, ((put_g (Closed sup) g).1, names)) ]
+      | none ↦ (stop tt, (g, names)) ]
+  | none ↦ (stop tt, (g, names)) ]
+
+-- The place of wrapper `h` among `ws`, from `i`.
+abbrev pub name_of : List ℕ → ℕ → ℕ → Option ℕ
+name_of [] h i = none
+name_of (w ∷ ws) h i = cond (eqb w h) (some i) (name_of ws h (suc i))

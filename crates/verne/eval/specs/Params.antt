@@ -1,0 +1,155 @@
+-- Parametric types in a process (#1236, layer 2; docs/design/parametric.md §3), as `params.rt` does
+-- them: `Core.TypeVar`, a struct declared with parameters (its name bound to its wrapper, a `UnionAll`
+-- of the open store), and `Core.apply_type` of such a wrapper (`Structs.instantiate_struct`).
+--
+-- Each function is the code's, step by step.
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, true, false, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, ty_a, ty_g, symbol, type_error_in, Exception
+from Rattle.types.types use Node, Decl, Bottom, Nominal, Param, Ty, gstore-GNode, Closed, Free, All, structs-TypeName, templates-Instance, Found, Misfit,
+    Unmade, builtins-COUNT, builtins-UNIONALL
+from Rattle.types.specs use intern
+from Rattle.types.specs.Show use show_type
+from Rattle.types.specs.GStore use put_g
+use Rattle.types.specs.Structs as st
+from Rattle.facts.specs.Lemmas.State use Step, step_value
+from Rattle.eval.specs.Process use Defs, BindingKind, declared
+use Rattle.eval.specs.Define as d
+
+abbrev pub FUEL : ℕ
+FUEL = 64
+
+-- The definitions with new open parts.
+abbrev pub with_open : List Node → List gstore-GNode → List (List ℕ × ℕ × ℕ) → List structs-TypeName → List ℕ → Defs → Defs
+with_open s g tv names ws ds = record { store = s; decls = Defs.decls ds; table = Defs.table ds; world = Defs.world ds;
+  g = g; tvars = tv; names = names; wrappers = ws }
+
+abbrev pub with_g : List gstore-GNode → Defs → Defs
+with_g g ds = with_open (Defs.store ds) g (Defs.tvars ds) (Defs.names ds) (Defs.wrappers ds) ds
+
+-- ---- `Core.TypeVar`
+
+-- The new variable `x`, its upper bound's handle given: its entry in the table, and its `Free` node.
+abbrev pub tv_free : List ℕ → Step ⊤ ℕ × List gstore-GNode → Defs → Outcome × Defs
+tv_free x (r, g) ds = elim (step_value r) [
+  | some h ↦ (ok (typ (ty_g h) x), with_g g ds)
+  | none ↦ (thrown unsupported, with_g g ds) ]
+
+abbrev pub tv_ub : List ℕ → ℕ → Step ⊤ ℕ × List gstore-GNode → Defs → Outcome × Defs
+tv_ub x lb (r, g) ds = elim (step_value r) [
+  | some ub ↦ cond (ltb (length (Defs.tvars ds)) (2 ^ 32))
+      (tv_free x (put_g (Free (length (Defs.tvars ds))) g)
+        (with_open (Defs.store ds) g (Defs.tvars ds ++ ((x, lb, ub) ∷ [])) (Defs.names ds) (Defs.wrappers ds) ds))
+      (thrown unsupported, with_g g ds)
+  | none ↦ (thrown unsupported, with_g g ds) ]
+
+-- The upper bound's handle: the value's, or `Any`'s.
+abbrev pub ub_handle : List Value → List gstore-GNode → Step ⊤ ℕ × List gstore-GNode
+ub_handle (u ∷ us) g = st.g_handle u g
+ub_handle [] g = put_g (Closed builtins-COUNT) g
+
+abbrev pub tv_lb : List ℕ → List Value → Step ⊤ ℕ × List gstore-GNode → Defs → Outcome × Defs
+tv_lb x rest (r, g) ds = elim (step_value r) [
+  | some lb ↦ tv_ub x lb (ub_handle rest g) ds
+  | none ↦ (thrown unsupported, with_g g ds) ]
+
+-- `Union{}` interned, then its `Closed` node, the lower bound.
+abbrev pub tv_bottom : List ℕ → List Value → Defs → Outcome × Defs
+tv_bottom x rest ds =
+  let ds1 = with_open (intern (Defs.store ds) Bottom).0 (Defs.g ds) (Defs.tvars ds) (Defs.names ds) (Defs.wrappers ds) ds in
+  cond (ltb (intern (Defs.store ds) Bottom).1 (2 ^ 32))
+    (tv_lb x rest (put_g (Closed (intern (Defs.store ds) Bottom).1) (Defs.g ds1)) ds1)
+    (thrown unsupported, ds1)
+
+abbrev pub type_var : List Value → Defs → Outcome × Defs
+type_var (symbol x ∷ rest) ds = cond (ltb 1 (length rest)) (thrown unsupported, ds) (tv_bottom x rest ds)
+type_var vs ds = (thrown unsupported, ds)
+
+-- ---- A struct with parameters
+
+abbrev pub a_handle : Value → Option ℕ
+a_handle (typ (ty_a a) n) = some a
+a_handle v = none
+
+abbrev pub name_free : Option BindingKind → Bool
+name_free none = true
+name_free (some declared) = true
+name_free k = false
+
+-- The type name declared, or not: its wrapper as a value printed `t`.
+abbrev pub declared_name : List ℕ → Step ⊤ ℕ × (List gstore-GNode × List structs-TypeName) → Defs → Outcome × Defs
+declared_name t (r, (g, names)) ds = elim (step_value r) [
+  | some wh ↦ (ok (typ (ty_g wh) t), with_open (Defs.store ds) g (Defs.tvars ds) names (Defs.wrappers ds ++ (wh ∷ [])) ds)
+  | none ↦ (thrown unsupported, with_open (Defs.store ds) g (Defs.tvars ds) names (Defs.wrappers ds) ds) ]
+
+abbrev pub declare_params : List ℕ → Bool → List (List ℕ) → Value → List Value → List Value → Defs → Outcome × Defs
+declare_params t mu fs sup ts ps ds = elim (d.super_of (Defs.store ds) (Defs.decls ds) sup) [
+  | some s ↦ elim (d.non_type ts) [
+      | some x ↦ (thrown (type_error_in t (bytes "type definition") (bytes "Type") x), ds)
+      | none ↦ elim (a_handle sup) [
+          | some a ↦ declared_name t (st.declare_name (Defs.tvars ds) t mu a fs ts ps (Defs.g ds, Defs.names ds)) ds
+          | none ↦ (thrown unsupported, ds) ] ]
+  | none ↦ (thrown (d.bad_super t), ds) ]
+
+-- ---- `P{X…}`
+
+-- Each value's parameter, a Stage A type, after `acc`.
+abbrev pub stage_params : List Value → List Param → Option (List Param)
+stage_params [] acc = some acc
+stage_params (v ∷ vs) acc = elim (a_handle v) [
+  | some a ↦ stage_params vs (acc ++ (Ty a ∷ []))
+  | none ↦ none ]
+
+-- `TypeError: in P, in T, expected T<:B, got X`.
+abbrev pub misfit_at : structs-TypeName → Defs → ℕ → Value → Exception
+misfit_at tn ds i x = elim (get_elem? (structs-TypeName.vars tn) i) [
+  | some v ↦ elim (get_elem? (structs-TypeName.bounds tn) i) [
+      | some b ↦ type_error_in (structs-TypeName.name tn) v (v ++ bytes "<:" ++ show_type (Defs.store ds) (Defs.decls ds) b.1) x
+      | none ↦ unsupported ]
+  | none ↦ unsupported ]
+
+abbrev pub misfit_error : Defs → ℕ → ℕ → List Value → Exception
+misfit_error ds k i args = elim (get_elem? (Defs.names ds) k) [
+  | some tn ↦ elim (get_elem? args i) [ | some x ↦ misfit_at tn ds i x | none ↦ unsupported ]
+  | none ↦ unsupported ]
+
+-- The instance found or made, as a type value; the store after.
+abbrev pub found : ℕ → Defs → Outcome × Defs
+found dl ds =
+  let ds1 = with_open (intern (Defs.store ds) (Nominal dl)).0 (Defs.g ds) (Defs.tvars ds) (Defs.names ds) (Defs.wrappers ds) ds in
+  cond (ltb (intern (Defs.store ds) (Nominal dl)).1 (2 ^ 32))
+    (ok (typ (ty_a (intern (Defs.store ds) (Nominal dl)).1)
+      (show_type (Defs.store ds1) (Defs.decls ds1) (intern (Defs.store ds) (Nominal dl)).1)), ds1)
+    (thrown unsupported, ds1)
+
+-- What `instantiate_struct` gave, and the stores after it.
+abbrev pub instanced : ℕ → List Value → templates-Instance × (List Node × List Decl × List gstore-GNode) → Defs → Outcome × Defs
+instanced k args (r, (s, dls, g)) ds =
+  let ds1 : Defs = record { store = s; decls = dls; table = Defs.table ds; world = Defs.world ds; g = g; tvars = Defs.tvars ds;
+    names = Defs.names ds; wrappers = Defs.wrappers ds } in
+  elim r [
+    | Found dl ↦ found dl ds1
+    | Misfit i ↦ (thrown (misfit_error ds1 k i args), ds1)
+    | Unmade ↦ (thrown unsupported, ds1) ]
+
+abbrev pub apply_param : ℕ → List Value → Defs → Outcome × Defs
+apply_param h args ds = elim (st.name_of (Defs.wrappers ds) h 0) [
+  | some k ↦ elim (stage_params args []) [
+      | some ps ↦ instanced k args (st.instantiate_struct FUEL [] (Defs.names ds) k ps (Defs.store ds, Defs.decls ds, Defs.g ds)) ds
+      | none ↦ (thrown unsupported, ds) ]
+  | none ↦ (thrown unsupported, ds) ]
+
+-- ---- `typeof` of an open type
+
+abbrev pub open_kind : gstore-GNode → Outcome
+open_kind (All x l u b) = ok (typ (ty_a builtins-UNIONALL) (bytes "UnionAll"))
+open_kind n = thrown unsupported
+
+abbrev pub typeof_open : ℕ → Defs → Outcome
+typeof_open h ds = elim (get_elem? (Defs.g ds) h) [ | some n ↦ open_kind n | none ↦ thrown unsupported ]
