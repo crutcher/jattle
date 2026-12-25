@@ -24,13 +24,14 @@ numbers don't. Nor for checking values: `expect`'s matchers say what was expecte
 | `Log::note(&mut self, label, &value)` | Context for the failures before it, `label = value` on a line of its own; not a failure, and printed only with failures: `if !(…checks…) { log.note(b"program", &quoted(src)); }` (#1119). |
 | `Log::expect(ok, message)` | A check: if `ok` is false, records a failure that says `message`. Prints nothing. |
 | `Log::fail(message)`, `failures()`, `text()` | Records a failure; how many; what they say, one to a line. |
-| `Log::finish(self) -> u8` | The host: prints the failures and a count to standard error, and gives the exit status (0 if none). `#[partial]`, since it prints. |
+| `Log::summary(&self) -> Text` | What `finish` prints: the failures, one to a line, then `N check(s) failed`. |
+| `Log::finish(self) -> u8` | The host: prints its `summary` to standard error, in one `report`, and gives the exit status (0 if none, else 1). `#[partial]`, since it prints; its `io` contract says its calls are writes to standard error only, and that it reported something when a check failed. |
 | `Failure::new(text)`, `message(bytes)`, `text()` | Why a body stopped, as a value: return it as `Err` to end the body. |
 | `Recorder::new()` | A recorder with no failures. |
-| `Recorder::fail(&mut self, message)` | Prints `message` to standard error, and counts a failure. `#[partial]`, since it prints. |
+| `Recorder::fail(&mut self, message)` | Prints `message` and a newline to standard error, in one `report` (its `io` contract names those bytes), and counts a failure. `#[partial]`, since it prints. |
 | `Recorder::failures(&self)` | How many failures it has recorded. |
 | `Recorder::finish(self) -> u8` | The test's exit status: 0 if nothing failed, 1 if something did. |
-| `Rng::new(seed)`, `next()` | splitmix64: the same seed gives the same numbers. |
+| `Rng::new(seed)`, `next()` | splitmix64, tested against the reference's numbers: the same seed gives the same numbers. |
 | `Rng::below(n)` | A number from 0 to `n - 1` (0 if `n` is 0), nearly uniform. |
 | `Text`, `report` | From `show`: a message built in pieces, and writing bytes to standard error. |
 
@@ -48,13 +49,17 @@ numbers don't. Nor for checking values: `expect`'s matchers say what was expecte
 
 ## How it is checked
 
-- **Proofs:** totality and panic freedom; `below`'s bound; `Log::expect` leaves the log as it was when its
-  check passes and records a failure when it doesn't, and `finish` gives 0 exactly when nothing failed.
+- **Proofs:** totality and panic freedom; `below`'s bound, and 0 for `n = 0`; `Log::expect` leaves the log as it was when its
+  check passes and records a failure when it doesn't; `fail` (both) adds one failure, and `Log::fail` its message and a newline; `and` adds the counts;
+  `finish` (both) gives 0 exactly when nothing failed and 1 otherwise; `Env::new`'s seed is 1. What is printed is stated over
+  `show`'s `report` contract (#1484): `Recorder::fail` writes its message and a newline to standard error and nothing
+  else, and `Log::finish` writes only to standard error, and something whenever a check failed.
 - **Tests:** `crates/rattle/testkit/tests`, in a package of its own because it uses `expect`, which is built
   on `testkit`: `Rng` is reproducible and in range, and an empty recorder finishes with 0. The runner's
   tests run on the runner, checking inner runs' logs: a passing body records nothing, each failed check
   is one failure with its message, an `Err` ends the body and comes last, and the seed decides the
-  draws.
+  draws, `Rng` is splitmix64 (the reference's numbers for seeds 0 and 7), and `summary` is the failures then the count.
+- **Mutants:** `tools/python/mutants.py testkit --all` kills all 51 (#1484; none is listed in `tests/mutants/testkit.txt`).
 - **Plants refused:** `check` dropping the `Err`, `fail` losing its newline (tests fail); `expect`
   inverted (its contract); a body that prints (the build).
 - **Proved since:** that a runner records the body's `Err` (`Log::ended`'s contract, which every runner

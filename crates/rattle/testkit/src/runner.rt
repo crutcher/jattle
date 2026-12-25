@@ -24,7 +24,7 @@
 //! ```
 
 use crate::Rng;
-use show::{report, Show, Text};
+use show::{Show, Text};
 
 /// Why a test's body stopped: what failed, as text. A value, never printed by the body.
 #[derive(Drop)]
@@ -68,13 +68,12 @@ impl Log {
     /// Records a failure that says `message`.
     pub fn fail(&mut self, message: &Text)
         ensures { 0 < self.new.failures }
+        ensures { self.old.failures < 18446744073709551615 → self.new.failures ≡ self.old.failures + 1 }
+        ensures { self.new.text.bytes ≡ self.old.text.bytes ++ message.now.bytes ++ [ 10 ] }
     {
         self.text.push_text(message);
         self.text.push_byte(b'\n');
         self.failures = self.failures.saturating_add(1);
-        if self.failures == 0 {
-            self.failures = 1;
-        }
     }
 
     /// A check: if `ok` is false, records a failure that says `message`.
@@ -130,33 +129,39 @@ impl Log {
     pub fn and(self, other: Log) -> Log
         ensures { (self.failures ≡ 0) → (other.failures ≡ 0) → (result.failures ≡ 0) }
         ensures { (0 < self.failures) ⊎ (0 < other.failures) → 0 < result.failures }
+        ensures { self.failures + other.failures ≤ 18446744073709551615 → result.failures ≡ self.failures + other.failures }
     {
         let Log { failures, mut text } = self;
         let Log { failures: more, text: more_text } = other;
         text.push_text(&more_text);
-        let mut total = failures.saturating_add(more);
-        if total == 0 && (failures > 0 || more > 0) {
-            total = 1;
-        }
-        Log { failures: total, text }
+        Log { failures: failures.saturating_add(more), text }
     }
 
-    /// The host: writes the failures to standard error, and gives the test's exit status, 0 if
-    /// nothing failed and 1 if something did.
+    /// What `finish` writes when something failed: the failures, one to a line, then
+    /// `N check(s) failed` and a newline.
+    pub fn summary(&self) -> Text
+        ensures { 0 < length result.bytes }
+    {
+        let mut out = Text::new();
+        out.push_text(&self.text);
+        out.push_decimal(self.failures);
+        out.push(b" check(s) failed\n");
+        out
+    }
+
+    /// The host: writes the failures to standard error (its `summary`, in one `report`), and gives
+    /// the test's exit status, 0 if nothing failed and 1 if something did.
     #[partial]
     pub fn finish(self) -> u8
         ensures { (result ≡ 0) ↔ (self.failures ≡ 0) }
-        always io { ⊤ }
+        ensures { result ≤ 1 }
+        always io { specs.Own (specs.WritingSome io.old) io.log }
+        ensures io { 0 < self.failures → specs.WroteSome io.old io.new }
     {
-        let Log { failures, text } = self;
-        if failures == 0 {
+        if self.failures == 0 {
             return 0;
         }
-        report(text.bytes());
-        let mut summary = Text::new();
-        summary.push_decimal(failures);
-        summary.push(b" check(s) failed\n");
-        report(summary.bytes());
+        self.summary().report();
         1
     }
 }
@@ -169,7 +174,9 @@ pub struct Env {
 
 impl Env {
     /// The default environment: seed 1.
-    pub fn new() -> Env {
+    pub fn new() -> Env
+        ensures { result.seed ≡ 1 }
+    {
         Env { seed: 1 }
     }
 
