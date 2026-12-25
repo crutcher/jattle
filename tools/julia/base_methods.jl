@@ -14,10 +14,8 @@
 # the list out (and a string or character in it is refused). This script checks that sameness on samples of
 # each kind of value, and stops if any list differs.
 
-const REFERENCE = VersionNumber(strip(read(joinpath(dirname(@__DIR__), "reference_julia"), String)))
-VERSION == REFERENCE || error("the reference is Julia $REFERENCE, and this is $VERSION")
+include(joinpath(@__DIR__, "gen_common.jl"))
 
-const ROOT = dirname(dirname(@__DIR__))
 
 # The operations, by Verne's codes (eval's `builtins::canon`) and the names Julia reports.
 const OPS = [(1, "+", +), (2, "-", -), (3, "*", *), (4, "div", div), (5, "rem", rem), (6, "mod", mod),
@@ -233,7 +231,6 @@ for (o, k) in listed_keys
 end
 println(spec, "[]", ")"^length(listed_keys))
 
-crate_path(name) = readchomp(`bun $(joinpath(ROOT, "tools", "typescript", "src", "crate_dirs.ts")) $name`)
 if "--print" in ARGS
     print(String(take!(code)))
     print(String(take!(spec)))
