@@ -32,7 +32,8 @@ from Rattle.types.specs.GSets use memA, memG, memG_node, in_all, anyG, eachG, al
     sat, occurs, occ_node, occ_list, occ_args, occ_arg, occ_add, close_at, fail_a, step_opt, memOpen, UniqueInstances, tfree, tcov
 from Rattle.types.specs.GStore use as_step
 from Rattle.types.specs.GMatch use in_bv
-from Rattle.types.specs.Lemmas.GSets use mem-none, occurs-unf, MoveG, MovesG, valid-allv, any-rel, each-rel, then-rel
+from Rattle.types.specs.Lemmas.GSets use mem-none, occurs-unf, MoveG, MovesG, valid-allv, any-rel, each-rel, then-rel, found-some, as_step-keeps
+from Rattle.types.specs.GSets use found
 from Rattle.types.specs.Lemmas.GSets use Iff, Same, same-refl-n, same-trans-n, keeps-close, keeps-fail, bind-done, close-means, close-back,
     keeps-node, node-means
 from Rattle.types.specs.GSets use is_leaf, leaf_lb, diag_ok, tfree_node, args_by
@@ -471,12 +472,7 @@ keeps-upper ds g (suc f) σ h s = elim (dec_opt (get_elem? g h)) [
 -- The closing by `Find`, as code returns it: what `upper_found` gives, the store as it was.
 pub as_step-upper : (ds : List Decl) (g : List gstore-GNode) (a : ℕ) (st : List Node) (o : Option ℕ) (s2 : List Node)
     → (as_step o, s2) ≡ sse.upper_at Find (length g) ds g [] a st → (o ≡ sse.upper_found ds g a st) × (s2 ≡ st)
-as_step-upper ds g a st (some c) s2 e =
-  let kept : (sse.upper_at Find (length g) ds g [] a st).1 ≡ st = keeps-upper ds g (length g) [] a st in
-  (grind (e), grind (e, kept))
-as_step-upper ds g a st none s2 e =
-  let kept : (sse.upper_at Find (length g) ds g [] a st).1 ≡ st = keeps-upper ds g (length g) [] a st in
-  (grind (e), grind (e, kept))
+as_step-upper ds g a st = as_step-keeps (sse.upper_at Find (length g) ds g [] a) (keeps-upper ds g (length g) [] a) st
 
 -- ---- The closing's meaning: a value of `a` is a value of the closed type
 
@@ -551,41 +547,50 @@ pub gave_up-open : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option
     → Keeps_open ds g ρ a b (GaveUp, st)
 gave_up-open ds g ρ a b st wf ok dc ui = tt
 
+-- A verdict reached in another form keeps its promise as that form does (#1764).
+pub open-by : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ) (r q : gsets-Verdict × List Node)
+    → r ≡ q → Keeps_open ds g ρ a b q → Keeps_open ds g ρ a b r
+open-by ds g ρ a b r q e k = subst (λ x. Keeps_open ds g ρ a b x) (sym e) k
+
+-- A verdict that is a give-up keeps its promise.
+pub open-gave-up : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ) (st : List Node) (r : gsets-Verdict × List Node)
+    → r ≡ (GaveUp, st) → Keeps_open ds g ρ a b r
+open-gave-up ds g ρ a b st r e = open-by ds g ρ a b r (GaveUp, st) e (gave_up-open ds g ρ a b st)
+
+-- A verdict on the closed `k`, confirmed by a closing `m` that keeps the store (#1764): a `Yes` for `k`
+-- stands for `a` where `m` finds `k` again in the store the search left, given what `m` means there.
+pub confirm_by-ok : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b k : ℕ) (m : St (List Node) ⊤ ℕ) → Keeps Same m
+    → (r : gsets-Verdict × List Node)
+    → ((st : List Node) → r.1 ≡ st → m st ≡ (done k, st) → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds
+        → (v : Value) → valid ds v ≡ true → memOpen st ds g ρ [] v a → memA st ds v k ≡ true)
+    → Keeps_promise ds g ρ k b r → Keeps_open ds g ρ a b (sse.confirm_by (found m) k r)
+confirm_by-ok ds g ρ a b k m km (Yes env, st) means kp = elim (dec_opt (found m st)) [
+  | inl y ↦ elim (dec (eqb y.0 k)) [
+      | inl q ↦
+        let yk : y.0 ≡ k = grind (q) in
+        let fd : m st ≡ (done k, st) = subst (λ c. m st ≡ (done c, st)) yk (found-some m km st y.0 y.1) in
+        open-by ds g ρ a b (sse.confirm_by (found m) k (Yes env, st)) (Yes env, st) (grind (y.1, q))
+          (λ wf ok dc ui v vv ma. kp wf ok dc ui v vv (means st refl fd wf ok dc ui v vv ma))
+      | inr q ↦ open-gave-up ds g ρ a b st (sse.confirm_by (found m) k (Yes env, st)) (grind (y.1, q))
+    ]
+  | inr n0 ↦ open-gave-up ds g ρ a b st (sse.confirm_by (found m) k (Yes env, st)) (grind (n0))
+]
+confirm_by-ok ds g ρ a b k m km (No, st) means kp = gave_up-open ds g ρ a b st
+confirm_by-ok ds g ρ a b k m km (GaveUp, st) means kp = gave_up-open ds g ρ a b st
+
 -- A closed type's verdict, confirmed: a `Yes` for the closed `c` stands for `a` where `a` closes to `c`
 -- again in the store the search left.
 pub confirm-ok : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b c : ℕ) (r : gsets-Verdict × List Node)
     → Keeps_promise ds g ρ c b r → Keeps_open ds g ρ a b (sse.confirm ds g a c r)
-confirm-ok ds g ρ a b c (Yes env, st) kp = elim (dec_opt (sse.upper_found ds g a st)) [
-  | inl y ↦ elim (dec (eqb y.0 c)) [
-      | inl q ↦
-        let e : sse.confirm ds g a c (Yes env, st) ≡ (Yes env, st) = grind (y.1, q) in
-        let yc : y.0 ≡ c = grind (q) in
-        let found : sse.upper_at Find (length g) ds g [] a st ≡ (done y.0, st) =
-          let kept : (sse.upper_at Find (length g) ds g [] a st).1 ≡ st = keeps-upper ds g (length g) [] a st in
-          elim (step-cases (sse.upper_at Find (length g) ds g [] a st).0) [
-            | inl d ↦ let dc : d.0 ≡ y.0 = grind (y.1, d.1) in grind (d.1, dc, kept)
-            | inr sp ↦ absurd (grind (y.1, sp.1))
-          ] in
-        subst (λ r. Keeps_open ds g ρ a b r) (sym e) (λ wf ok dc ui v vv ma.
-          kp wf ok dc ui v vv (subst (λ k. memA st ds v k ≡ true) yc (upper-means st ds g ρ wf ok dc ui (length g) [] a y.0 found v vv ma)))
-      | inr q ↦
-        let e : sse.confirm ds g a c (Yes env, st) ≡ (GaveUp, st) = grind (y.1, q) in
-        subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b st)
-    ]
-  | inr n0 ↦
-    let e : sse.confirm ds g a c (Yes env, st) ≡ (GaveUp, st) = grind (n0) in
-    subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b st)
-]
-confirm-ok ds g ρ a b c (No, st) kp = gave_up-open ds g ρ a b st
-confirm-ok ds g ρ a b c (GaveUp, st) kp = gave_up-open ds g ρ a b st
+confirm-ok ds g ρ a b c r = confirm_by-ok ds g ρ a b c (sse.upper_at Find (length g) ds g [] a) (keeps-upper ds g (length g) [] a) r
+  (λ st e fd wf ok dc ui v vv ma. upper-means st ds g ρ wf ok dc ui (length g) [] a c fd v vv ma)
 
 -- `close_search`'s verdict keeps its promise for the open `a`, in the store it leaves.
 pub close_search-ok : (budget : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ)
     → Keeps_open ds g ρ a b (sse.close_search budget st ds g a b)
 close_search-ok budget st ds g ρ a b = elim (dec (sgn.is_all g a && sse.diag_run (length g) g b)) [
   | inl y ↦
-    let e : sse.close_search budget st ds g a b ≡ (GaveUp, st) = grind (y) in
-    subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b st)
+    open-gave-up ds g ρ a b st (sse.close_search budget st ds g a b) (grind (y))
   | inr n0 ↦
     let u = sse.upper_at Intern (length g) ds g [] a st in
     elim (step-cases u.0) [
@@ -593,7 +598,6 @@ close_search-ok budget st ds g ρ a b = elim (dec (sgn.is_all g a && sse.diag_ru
         let e : sse.close_search budget st ds g a b ≡ sse.confirm ds g a d.0 (sse.search budget u.1 ds g d.0 b) = grind (n0, d.1) in
         subst (λ r. Keeps_open ds g ρ a b r) (sym e) (confirm-ok ds g ρ a b d.0 (sse.search budget u.1 ds g d.0 b) (search-ok budget u.1 ds g ρ d.0 b))
       | inr s ↦
-        let e : sse.close_search budget st ds g a b ≡ (GaveUp, u.1) = grind (n0, s.1) in
-        subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b u.1)
+        open-gave-up ds g ρ a b u.1 (sse.close_search budget st ds g a b) (grind (n0, s.1))
     ]
 ]
