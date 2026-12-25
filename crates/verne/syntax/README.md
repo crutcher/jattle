@@ -97,10 +97,10 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   (`tests/difftest/syntax/regressions.txt`) hold the ties and the two spec bugs it and a planted bug
   found (#272). Presubmit runs it when this crate or the difftest tools change.
 - **Conformance:** [`tests/conformance/parser/check`](../../../tests/conformance/parser/check) matches
-  the parser's green tree with Julia's `.green` for each of the 312 files of
-  `tests/conformance/parse`. 304 agree; the other 8 are in
-  [`known_differences.txt`](../../../tests/conformance/parser/known_differences.txt) (escapes and
-  over-long characters, #70) and must still differ. Presubmit reruns `regenerate.sh` when Julia is on
+  the validated tree (`parse_validated`) with Julia's `.green` for each of the 320 files of
+  `tests/conformance/parse`. All agree: escapes and over-long characters, once the 8 known
+  differences, are error leaves after `validate` as in Julia (#70), and
+  [`known_differences.txt`](../../../tests/conformance/parser/known_differences.txt) is empty. Presubmit reruns `regenerate.sh` when Julia is on
   the path, and fails if the expectations change.
 - **Unit tests:** in [`syntax_matchers`](matchers) (`src/tests.rt`, `parses_*`). This crate has no
   `rattle_test` of its own.
