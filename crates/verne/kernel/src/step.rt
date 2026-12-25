@@ -1123,9 +1123,6 @@ impl K {
     fn invoke(&mut self, sp: usize, n: usize, world: u64, ver: u32) -> R<Option<Val>> {
         let f = self.run.regs[sp + 1];
         let which = self.run.regs[sp + 2];
-        if which.t == self.known.codeinstance {
-            not_supported!("invoke of a code instance");
-        }
         self.shift(sp + 1, 2, n - 1);
         self.run.regs[sp] = f;
         let n = n - 2;
@@ -1139,6 +1136,27 @@ impl K {
         let args = self.args(sp, 0, n - 1);
         let method = if which.t == self.known.method {
             which.w
+        } else if which.t == self.known.codeinstance {
+            // inference calls a function so, to try it on constants
+            let mi = self.mem.ld(which.w);
+            if self.tag(mi) != self.known.methodinstance {
+                not_supported!("invoke of code with an ABI of its own");
+            }
+            let mut all = vec![f];
+            all.extend_from_slice(&args);
+            let given = self.new_tuple(&all)?;
+            let types = self.mem.ld(mi + 8);
+            let method = self.mem.ld(mi);
+            if self.tag(method) != self.known.method {
+                not_supported!("invoke of a top-level statement's code");
+            }
+            if !self.isa(given, types)? || !self.isa(given, self.mem.ld(method + 48))? {
+                return Err(self.type_error("invoke: argument type error", types, given));
+            }
+            if self.mem.ld(which.w + 24) > world || world > self.mem.ld(which.w + 32) {
+                return Err(self.error("invoke: CodeInstance not valid for this world"));
+            }
+            method
         } else {
             if !self.is_kind(which.t) || !self.is_tuple_type(self.unwrap_unionall(which.w)) {
                 let expected = self.any_tuple_type()?;
