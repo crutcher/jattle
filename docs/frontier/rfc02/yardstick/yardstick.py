@@ -164,7 +164,7 @@ def judge():
         def one(i):
             f = said / f"{i}.json"
             tried = json.loads((said / f"{i}.not").read_text()) if (said / f"{i}.not").exists() else dict(room=0, limit=0)
-            if f.exists() or tried["room"] >= room and tried["limit"] >= limit: return
+            if f.exists() or tried["room"] >= room and (tried["limit"] >= limit or "ResourceLimit" in tried.get("err", "")): return     # more time gives no more room
             code = -1
             while isinstance(code, int) and code < 0:       # ended from outside, to give memory back: once more, later
                 while "KEEP_FREE" in os.environ and free() < float(os.environ["KEEP_FREE"]): time.sleep(5)
