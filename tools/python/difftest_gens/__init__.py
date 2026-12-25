@@ -13,6 +13,7 @@ MODULES = [
     "cli",
     "types",
     "lower",
+    "ir",
     "eval",
     "base",
     "bigint",

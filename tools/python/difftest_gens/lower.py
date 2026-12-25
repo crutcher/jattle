@@ -173,6 +173,13 @@ def gen_closure_run_program(c):
     return int.from_bytes(b"\n".join(stmts) + b"\n", "big")
 
 
+def gen_ir_program(c):
+    """Programs whose lowered code ir's difftest reads (#1905), as tools/python/ir_parity.py draws them:
+    lowering's (`gen_lower_run_program`: definitions, M5's statements, closures) three times in four, the
+    rest the programs that ask about types (`gen_type_run_program`)."""
+    return gen_lower_run_program(c) if c.draw(3) else gen_type_run_program(c)
+
+
 def gen_lower_run_program(c):
     """For lowering's runs: a quarter programs with definitions (`gen_def_run_program`), a quarter with
     closures (`gen_closure_run_program`, #1578), the rest M5's."""
@@ -244,6 +251,7 @@ GENERATORS = {
     "scopetle": gen_scope_tle,
     "typerun": gen_type_run_program,
     "lowerrun": gen_lower_run_program,
+    "irprog": gen_ir_program,
 }
 
 CRATE = {

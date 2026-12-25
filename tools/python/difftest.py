@@ -198,7 +198,10 @@ def compare(crate, cases):
     lines = [line(op, args) for op, args in cases]
     if not lines:
         return []
-    got, want = run_driver(crate, lines), run_julia(crate, lines)
+    # A crate may put something else in the driver's cases, as `ir` puts Julia's lowered code (`ir_wires`).
+    prepare = CRATES[crate].get("prepare")
+    driver_lines = prepare(lines, lambda ls: run_julia(crate, ls)) if prepare else lines
+    got, want = run_driver(crate, driver_lines), run_julia(crate, lines)
     if len(got) != len(lines) or len(want) != len(lines):
         sys.exit(f"error: {len(lines)} cases gave {len(got)} answers from the driver and {len(want)} from Julia")
     for text, g, w in zip(lines, got, want):
