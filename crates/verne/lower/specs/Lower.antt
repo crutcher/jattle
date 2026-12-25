@@ -823,10 +823,45 @@ closure_node t at ns ts cs body b = cond (closure_ok ts cs)
   (emit (l_new_struct (l_global main t ∷ [])) (hoist (r_closure t at ns ts cs body) b))
   (unsupported b)
 
--- A struct by its parameters: one with parameters (#1702) isn't lowered yet.
+-- A struct's parameter's `Core.TypeVar(:T)`, or `Core.TypeVar(:T, B)` with its upper bound (#1702).
+abbrev pub tv_call : List ℕ × Option (List ℕ) → LStmt
+tv_call (x, none) = l_call (l_global core (bytes "TypeVar") ∷ l_literal (symbol x) ∷ [])
+tv_call (x, some u) = l_call (l_global core (bytes "TypeVar") ∷ l_literal (symbol x) ∷ l_global main u ∷ [])
+
+-- The parameters' `Core.TypeVar`s, in order, each name bound to its call's operand (#1702).
+abbrev pub tv_ops : List (List ℕ × Option (List ℕ)) → Build → List (List ℕ × LOperand) × Build
+tv_ops [] b = ([], b)
+tv_ops ((x, u) ∷ vs) b =
+  (((x, (emit (tv_call (x, u)) b).0) ∷ (tv_ops vs (emit (tv_call (x, u)) b).1).0), (tv_ops vs (emit (tv_call (x, u)) b).1).1)
+
+-- The bound operands, in order.
+abbrev pub env_ops : List (List ℕ × LOperand) → List LOperand
+env_ops [] = []
+env_ops (p ∷ ps) = p.1 ∷ env_ops ps
+
+-- A field's type with the parameters bound (#1702): a parameter's name is its `TypeVar`; any other type is
+-- a method parameter's (`type_op`).
+abbrev pub ftype_op : List (List ℕ × LOperand) → Option PType → Build → LOperand × Build
+ftype_op env (some (tname t)) b = elim (ssa_op t env) [ | some o ↦ (o, b) | none ↦ type_op (some (tname t)) b ]
+ftype_op env t b = type_op t b
+
+abbrev pub ftype_ops : List (List ℕ × LOperand) → List (Option PType) → Build → List LOperand × Build
+ftype_ops env [] b = ([], b)
+ftype_ops env (t ∷ ts) b = ((ftype_op env t b).0 ∷ (ftype_ops env ts (ftype_op env t b).1).0, (ftype_ops env ts (ftype_op env t b).1).1)
+
+-- `struct P{T<:B…} <: S … end` (#1702): each parameter's `Core.TypeVar`, as 1.14 makes them before
+-- `resolve_typegroup`; the fields' types, a parameter's its `TypeVar`; the struct declared with the
+-- `TypeVar`s, the world advanced; the value `nothing`. Its default constructors are #1703's.
+abbrev pub param_struct_node : List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → List (List ℕ × Option (List ℕ)) → Build → LOperand × Build
+param_struct_node t s m ns ts ps b =
+  let tv = tv_ops ps b in
+  let fo = ftype_ops tv.0 ts tv.1 in
+  (nothing_op, emit_ l_latestworld (emit_ (l_declare_struct t (sup_operand s) m ns fo.0 (env_ops tv.0)) fo.1))
+
+-- A struct by its parameters: none, `struct_decl_node`; some, `param_struct_node` (#1702).
 abbrev pub struct_or : ℕ → List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → List (List ℕ × Option (List ℕ)) → Build → LOperand × Build
 struct_or at t s m ns ts [] b = struct_decl_node at t s m ns ts b
-struct_or at t s m ns ts (p ∷ ps) b = unsupported b
+struct_or at t s m ns ts (p ∷ ps) b = param_struct_node t s m ns ts (p ∷ ps) b
 
 -- A method, its parameters' kinds allowed (`va_ok`): the closures in its body defined first (#1578).
 abbrev pub method_built : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → LOperand × Build
