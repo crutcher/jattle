@@ -1,0 +1,153 @@
+-- Far: MPFR's digits past the exact scales (#253). Bounds that hold a ratio strictly inside a unit
+-- decide its count of digits, its decimal exponent and its nearest rounding (`sci_round`).
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, eqb, ltb, leb, false, true, ◌⊎◌, inl, inr, ◌&&◌, ◌||◌
+from RattleIntegers.Integer use ℤ, pos, ◌-ℤ◌, ◌+ℤ◌, positive_part, negative_part
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from native.Nat use div-lt_iff_lt-mul, pow-suc, pow-zero
+from Rattle.nat.specs use round_up
+from Rattle.nat.types use NearestEven
+from Rattle.nat.specs.Lemmas.Widths use scale-cmp
+from native.Nat use pow-add
+from native.Bits use two-pow-pos
+from RattleGenerated.Prelude use not
+from native.Nat use le-div_iff_mul-le, div-add-mod', mod-lt, lt_of_mul-lt-mul_right, one-le-pow, mul-le-mul_left
+from Rattle.numtext.specs use dlen, dec_exp, scale_round
+from Rattle.numtext.crate.proofs.Text use dlen-step, dlen-small, dlen-le-pow, dlen-pos
+from Rattle.bigfloat.specs.Lemmas.Bounds use down-bounds, up-bounds
+
+-- ---- Integer parts of a difference of naturals
+
+pub parts-sub : (a b : ℕ) → (positive_part (pos a -ℤ pos b) ≡ a - b) × (negative_part (pos a -ℤ pos b) ≡ b - a)
+parts-sub a b = grind
+
+-- ---- Comparing a·2^x with b·2^y by shifting one of them
+
+pub shift-le-left : (a b x y : ℕ) → y ≤ x → leb (a * 2 ^ x) (b * 2 ^ y) ≡ not (ltb b (a * 2 ^ (x - y)))
+shift-le-left a b x y ge =
+    let e : 2 ^ x ≡ 2 ^ (x - y) * 2 ^ y = grind (pow-add 2 (x - y) y, ge) in
+    let c = scale-cmp b (a * 2 ^ (x - y)) (2 ^ y) (two-pow-pos y) in
+    grind (e, c.0)
+
+pub shift-le-right : (a b x y : ℕ) → x < y → leb (a * 2 ^ x) (b * 2 ^ y) ≡ not (ltb (b * 2 ^ (y - x)) a)
+shift-le-right a b x y lt =
+    let e : 2 ^ y ≡ 2 ^ (y - x) * 2 ^ x = grind (pow-add 2 (y - x) x, lt) in
+    let c = scale-cmp (b * 2 ^ (y - x)) a (2 ^ x) (two-pow-pos x) in
+    grind (e, c.0)
+
+-- ---- Digits from bounds
+
+-- A number of at least 10^j has more than j digits.
+pub dlen-ge-pow : (j n : ℕ) → 10 ^ j ≤ n → j + 1 ≤ dlen n
+dlen-ge-pow zero n big = grind (dlen-pos n)
+dlen-ge-pow (suc j) n big =
+    let p1 : 1 ≤ 10 ^ j = one-le-pow j 10 (omega only) in
+    let ps : 10 ^ suc j ≡ 10 ^ j * 10 = pow-suc 10 j in
+    let ten : 10 ≤ n = grind (p1, ps, big) in
+    let below : 10 ^ j ≤ n / 10 = (le-div_iff_mul-le {k = 10} {x = 10 ^ j} {y = n} (omega only)).1 (grind (ps, big)) in
+    let ih = dlen-ge-pow j (n / 10) below in
+    grind (ih, dlen-step n ten)
+
+-- Between 10^(c-1) and 10^c: exactly c digits.
+pub dlen-exact : (c n : ℕ) → 1 ≤ c → 10 ^ (c - 1) ≤ n → n < 10 ^ c → dlen n ≡ c
+dlen-exact c n one low high =
+    let up = dlen-le-pow c n one high in
+    let down = dlen-ge-pow (c - 1) n low in
+    omega only (up, down, one)
+
+-- ---- Nearest from strict bounds on twice the ratio
+
+-- Twice A/B strictly between q and q + 1: A/B to nearest (ties never arise) is (q + 1)/2.
+pub nearest-of-bounds : (A B q : ℕ) → 0 < B → q * B < 2 * A → 2 * A < (q + 1) * B
+    → A / B + cond (round_up NearestEven (A / B) (A % B) B) 1 0 ≡ (q + 1) / 2
+nearest-of-bounds A B q nz low high =
+    let j = A / B in
+    let r = A % B in
+    let split : j * B + r ≡ A = div-add-mod' A B in
+    let rb : r < B = mod-lt A {m = B} nz in
+    let top : q * B < (2 * j + 2) * B = grind (low, split, rb) in
+    let bot : (2 * j) * B < (q + 1) * B = grind (high, split) in
+    let qt : q < 2 * j + 2 = lt_of_mul-lt-mul_right B {m = q} {n = 2 * j + 2} top in
+    let qb : 2 * j < q + 1 = lt_of_mul-lt-mul_right B {m = 2 * j} {n = q + 1} bot in
+    let c : (q ≡ 2 * j) ⊎ (q ≡ 2 * j + 1) = omega only (qt, qb) in
+    elim c [
+      | inl ev ↦
+          let small : 2 * r < B = grind (high, split, ev) in
+          grind (small, ev)
+      | inr od ↦
+          let large : B < 2 * r = grind (low, split, od) in
+          grind (large, od)
+    ]
+
+-- ---- The two branches of `sci_round`
+
+-- Above 1 (`k > 0`): `num = mant·2^kk` with `c` digits, `m < c`, and bounds on `10^(c-m)` that hold
+-- twice `num / 10^(c-m)` strictly between `q` and `q + 1` decide its exponent and its digits.
+pub far-up : (m mant kk c q lo hi kp : ℕ) → 1 ≤ m → m < c
+    → 10 ^ (c - 1) ≤ mant * 2 ^ kk → mant * 2 ^ kk < 10 ^ c
+    → lo * 2 ^ kp ≤ 10 ^ (c - m) → 10 ^ (c - m) ≤ hi * 2 ^ kp → kp ≤ kk
+    → q * hi < mant * 2 ^ (kk - kp + 1) → mant * 2 ^ (kk - kp + 1) < (q + 1) * lo
+    → (dec_exp (mant * 2 ^ kk) 1 ≡ pos (c - 1)) × (scale_round (mant * 2 ^ kk) 1 (pos (m - 1) -ℤ pos (c - 1)) ≡ (q + 1) / 2)
+far-up m mant kk c q lo hi kp one mc low high plo phi kpk below above =
+    let db = down-bounds mant (kk - kp + 1) lo hi kp (10 ^ (c - m)) q plo phi below above in
+    let sum : kk - kp + 1 + kp ≡ suc kk = omega only (kpk) in
+    let e2 : 2 ^ (kk - kp + 1 + kp) ≡ 2 ^ kk * 2 = ap (λ x. 2 ^ x) sum ∙ pow-suc 2 kk in
+    let b1 : q * 10 ^ (c - m) < 2 * (mant * 2 ^ kk) = grind (db.0, e2) in
+    let b2 : 2 * (mant * 2 ^ kk) < (q + 1) * 10 ^ (c - m) = grind (db.1, e2) in
+    let pp = parts-sub (m - 1) (c - 1) in
+    let pe = parts-sub c 1 in
+    let d1 : dlen 1 ≡ 1 = dlen-small 1 (omega only) in
+    let dn : dlen (mant * 2 ^ kk) ≡ c = dlen-exact c (mant * 2 ^ kk) (omega only (mc, one)) low high in
+    let pc : pos c -ℤ pos 1 ≡ pos (c - 1) = grind (mc, one) in
+    let ex : dec_exp (mant * 2 ^ kk) 1 ≡ pos (c - 1) = grind (d1, dn, pe, pc, low) in
+    let tp : positive_part (pos (m - 1) -ℤ pos (c - 1)) ≡ 0 = grind (pp.0, mc) in
+    let tn : negative_part (pos (m - 1) -ℤ pos (c - 1)) ≡ c - m = grind (pp.1, mc, one) in
+    let pw : 0 < 10 ^ (c - m) = one-le-pow (c - m) 10 (omega only) in
+    let nb = nearest-of-bounds (mant * 2 ^ kk) (10 ^ (c - m)) q pw b1 b2 in
+    let sr : scale_round (mant * 2 ^ kk) 1 (pos (m - 1) -ℤ pos (c - 1)) ≡ (q + 1) / 2 = grind (tp, tn, nb) in
+    (ex, sr)
+
+-- Below 1 (`k ≤ 0`): `mant` with `a` digits over `2^kn` with `D`, `a < D`, the test of whether `2^kn`
+-- reaches `mant·10^(D-a)` (`b` is 0 if so, else 1), and bounds on `10^T`, `T = m - 1 + (D - a) + b`,
+-- that hold twice `mant·10^T / 2^kn` strictly between `q` and `q + 1`, decide its exponent and digits.
+pub far-down : (m mant kn a D b q lo hi kp : ℕ) → 1 ≤ m → dlen mant ≡ a → 1 ≤ D
+    → 10 ^ (D - 1) ≤ 2 ^ kn → 2 ^ kn < 10 ^ D → a < D
+    → b ≡ cond (leb (2 ^ kn) (mant * 10 ^ (D - a))) 0 1
+    → lo * 2 ^ kp ≤ 10 ^ (m - 1 + (D - a) + b) → 10 ^ (m - 1 + (D - a) + b) ≤ hi * 2 ^ kp → kp ≤ kn
+    → q * 2 ^ (kn - kp) < 2 * mant * lo → 2 * mant * hi < (q + 1) * 2 ^ (kn - kp)
+    → (dec_exp mant (2 ^ kn) ≡ (pos a -ℤ pos D) -ℤ pos b)
+      × (scale_round mant (2 ^ kn) (pos (m - 1) -ℤ ((pos a -ℤ pos D) -ℤ pos b)) ≡ (q + 1) / 2)
+far-down m mant kn a D b q lo hi kp one da d1 low high aD bis plo phi kpk below above =
+    let T = m - 1 + (D - a) + b in
+    let ub = up-bounds (2 * mant) lo hi kp (10 ^ T) q (kn - kp) plo phi below above in
+    let sum : kp + (kn - kp) ≡ kn = omega only (kpk) in
+    let p2 : 2 ^ (kp + (kn - kp)) ≡ 2 ^ kn = ap (λ x. 2 ^ x) sum in
+    let b1 : q * 2 ^ kn < 2 * (mant * 10 ^ T) = grind (ub.0, p2) in
+    let b2 : 2 * (mant * 10 ^ T) < (q + 1) * 2 ^ kn = grind (ub.1, p2) in
+    let dD : dlen (2 ^ kn) ≡ D = dlen-exact D (2 ^ kn) d1 low high in
+    let pd = parts-sub a D in
+    let ex : dec_exp mant (2 ^ kn) ≡ (pos a -ℤ pos D) -ℤ pos b =
+      let c : (leb (2 ^ kn) (mant * 10 ^ (D - a)) ≡ true) ⊎ (leb (2 ^ kn) (mant * 10 ^ (D - a)) ≡ false) = grind in
+      elim c [
+        | inl hit ↦ grind (da, dD, pd, hit, bis, aD)
+        | inr miss ↦ grind (da, dD, pd, miss, bis, aD)
+      ] in
+    let tp : positive_part (pos (m - 1) -ℤ ((pos a -ℤ pos D) -ℤ pos b)) ≡ T = grind (aD, one) in
+    let tn : negative_part (pos (m - 1) -ℤ ((pos a -ℤ pos D) -ℤ pos b)) ≡ 0 = grind (aD, one) in
+    let nb = nearest-of-bounds (mant * 10 ^ T) (2 ^ kn) q (two-pow-pos kn) b1 b2 in
+    let sr : scale_round mant (2 ^ kn) (pos (m - 1) -ℤ ((pos a -ℤ pos D) -ℤ pos b)) ≡ (q + 1) / 2 = grind (tp, tn, nb) in
+    (ex, sr)
+
+-- Whether `2^kn` reaches `mant·10^j`, from a test against a bound on `10^j`: a bound below that it
+-- reaches, or one above that it passes.
+pub reach-yes : (kn mant lo kp j x : ℕ) → x ≡ mant * lo → leb (1 * 2 ^ kn) (x * 2 ^ kp) ≡ true → lo * 2 ^ kp ≤ 10 ^ j
+    → leb (2 ^ kn) (mant * 10 ^ j) ≡ true
+reach-yes kn mant lo kp j x xe t low =
+    let s : mant * (lo * 2 ^ kp) ≤ mant * 10 ^ j = mul-le-mul_left mant low in
+    grind (xe, t, s)
+
+pub reach-no : (kn mant hi kp j x : ℕ) → x ≡ mant * hi → leb (1 * 2 ^ kn) (x * 2 ^ kp) ≡ false → 10 ^ j ≤ hi * 2 ^ kp
+    → leb (2 ^ kn) (mant * 10 ^ j) ≡ false
+reach-no kn mant hi kp j x xe t high =
+    let s : mant * 10 ^ j ≤ mant * (hi * 2 ^ kp) = mul-le-mul_left mant high in
+    grind (xe, t, s)
