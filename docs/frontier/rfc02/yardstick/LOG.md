@@ -23,3 +23,9 @@ All 1,241 programs were run twice on each. Six write something else, apart from 
 - `run/intrinsics`, `unsupported/intrinsic_top_level_profile`, `unsupported/intrinsic_value_profile`: the sign of a NaN that arithmetic makes.
 - `unsupported/intrinsic_top_level_muladd`, `unsupported/intrinsic_value_muladd`: `muladd` rounds once on ARM, twice on x86.
 - `iddict-0`: the order of an `IdDict`, which goes by addresses. Two runs on x86 gave the same order, so two runs don't show everything that is chance.
+
+## Causes known before the count
+
+- Printing a type looks through all names of `Base` (`jl_module_names`) and stops: counted apart.
+- F38 of the register on `rfc02/trunk`: the definition makes up a layout for types that have none (`Vector{T}` with a free `T`, `Real`, `Tuple{Real}`), where rc1 has a null
+  pointer. Programs that differ through it count as *differs*, with this cause; it isn't repaired while the count runs.
