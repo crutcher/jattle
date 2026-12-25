@@ -31,11 +31,12 @@
  * unchanged is taken from it unread; one that changed is read and hashed, and parsed again only if its
  * hash differs. `RATTLE` names the Rattle checkout (by default the repository's sibling `rattle`).
  */
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
+import { crateDirs } from "../lib/crate_dirs.ts";
+import { isDir, ROOT, splitLines, walk, WORD as W } from "../lib/toolkit.ts";
 
-export const ROOT = join(import.meta.dir, "../../..");
+export { ROOT };
 export const RATTLE = process.env.RATTLE ?? join(ROOT, "..", "rattle");
 export const CACHE = join(ROOT, "build", "symbol_index", "cache.json");
 /** Bumped whenever `parse` changes what it gives, so an old cache is reread. */
@@ -79,7 +80,6 @@ export type Sym = Decl & Place;
 export type Named = Name & Place;
 
 // Python's `\w` knows Unicode letters and digits; JavaScript's knows only ASCII.
-const W = String.raw`[\p{L}\p{N}_]`;
 const DECL = /^\s*(abbrev |unfoldable )?pub ([^\s:]+) :(.*)$/u;
 const RULESET = /^\s*pub ruleset ([^\s=]+)\s*=\s*\((.*)$/u;
 const RECORD = new RegExp(String.raw`^\s*(pub )?record (\S+) (.*)(?<!${W})where\s*$`, "u");
@@ -87,13 +87,6 @@ const DATA = /^\s*pub data (\S+)(.*)$/u;
 const SECTION = /^\s*-- (?:-{3,}|─{2,}|#{1,4}) (.*?)[\s─-]*$/u;
 const COMMENT = /^\s*--(?: ?)(.*)$/u;
 const isWord = (c: string | undefined) => c !== undefined && new RegExp(W, "u").test(c);
-
-/** Python's `str.splitlines()`. */
-export function splitLines(text: string): string[] {
-  const lines = text.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/u);
-  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-  return lines;
-}
 
 /** Python's `" ".join(s.split())`. */
 export const squash = (s: string) => s.split(/\s+/u).filter(Boolean).join(" ");
@@ -244,63 +237,12 @@ export function rattleNames(lines: string[]): Name[] {
   return out;
 }
 
-/** Every file under `dir` whose name ends in `suffix`, sorted as Python sorts paths (part by part). */
-export function walk(dir: string, suffix: string | string[]): string[] {
-  const suffixes = typeof suffix === "string" ? [suffix] : suffix;
-  const out: string[] = [];
-  const visit = (d: string) => {
-    let entries;
-    try {
-      entries = readdirSync(d, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      const p = join(d, e.name);
-      if (e.isDirectory()) visit(p);
-      else if (suffixes.some((x) => e.name.endsWith(x)) && (e.isFile() || (e.isSymbolicLink() && statSync(p, { throwIfNoEntry: false })?.isFile()))) out.push(p);
-    }
-  };
-  visit(dir);
-  return out.sort(comparePaths);
-}
-
-export function comparePaths(a: string, b: string): number {
-  const pa = a.split("/");
-  const pb = b.split("/");
-  for (let i = 0; i < Math.min(pa.length, pb.length); i++) {
-    const x = pa[i] ?? "";
-    const y = pb[i] ?? "";
-    if (x !== y) return x < y ? -1 : 1;
-  }
-  return pa.length - pb.length;
-}
-
-const isDir = (p: string) => statSync(p, { throwIfNoEntry: false })?.isDirectory() ?? false;
-
 /**
- * Verne's top-level crates, name → absolute directory: each package under `crates/` with a
- * `rattle_library` or `rattle_binary` and a `src/`, not inside another such package (as
- * `tools/python/crate_dirs.py` finds them, #778).
+ * Verne's top-level crates, name → absolute directory: `lib/crate_dirs.ts`'s `crateDirs` (#778), under
+ * `root`.
  */
 export function verneCrates(root: string = ROOT): Map<string, string> {
-  const listed = spawnSync("git", ["ls-files", "*BUILD.bazel"], { cwd: root, encoding: "utf8" }).stdout ?? "";
-  const pkgs = new Set<string>();
-  for (const build of listed.split("\n").filter(Boolean)) {
-    const pkg = dirname(build);
-    if (!pkg.startsWith("crates/") || !isDir(join(root, pkg, "src"))) continue;
-    const text = readFileSync(join(root, build), "utf8");
-    if (/rattle_(library|binary)\(\s*name\s*=\s*"[^"]+"/.test(text)) pkgs.add(pkg);
-  }
-  const out = new Map<string, string>();
-  for (const pkg of [...pkgs].sort(comparePaths)) {
-    const parts = pkg.split("/");
-    if (parts.slice(1, -1).some((_, k) => pkgs.has(parts.slice(0, k + 2).join("/")))) continue;
-    const name = parts[parts.length - 1] ?? pkg;
-    if (out.has(name)) throw new Error(`two crates named ${name}: ${out.get(name)} and ${pkg}`);
-    out.set(name, join(root, pkg));
-  }
-  return out;
+  return new Map([...crateDirs(root)].map(([name, dir]) => [name, join(root, dir)]));
 }
 
 /** The library roots searched, in order: AnTT's, Rattle's, then Verne's crates by name. */

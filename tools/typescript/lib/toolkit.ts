@@ -4,7 +4,7 @@
  * imports what it needs.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /**
@@ -76,4 +76,28 @@ export function comparePaths(a: string, b: string): number {
     if (x !== y) return x < y ? -1 : 1;
   }
   return pa.length - pb.length;
+}
+
+/** Whether `path` is a directory (following links); false if it doesn't exist. */
+export const isDir = (path: string) => statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+
+/** Every file under `dir` whose name ends in `suffix`, at any depth, sorted as Python sorts paths (part by part). */
+export function walk(dir: string, suffix: string | string[]): string[] {
+  const suffixes = typeof suffix === "string" ? [suffix] : suffix;
+  const out: string[] = [];
+  const visit = (d: string) => {
+    let entries;
+    try {
+      entries = readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) visit(p);
+      else if (suffixes.some((x) => e.name.endsWith(x)) && (e.isFile() || (e.isSymbolicLink() && statSync(p, { throwIfNoEntry: false })?.isFile()))) out.push(p);
+    }
+  };
+  visit(dir);
+  return out.sort(comparePaths);
 }

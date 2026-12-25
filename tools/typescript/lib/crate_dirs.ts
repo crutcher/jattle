@@ -28,12 +28,16 @@ export function topLevel(packages: Iterable<string>): Map<string, string> {
   return out;
 }
 
-let cache: Map<string, string> | undefined;
+const cache = new Map<string, Map<string, string>>();
 
-/** Every top-level crate of the repository: name → directory, relative to the root. */
-export function crateDirs(): Map<string, string> {
-  cache ??= topLevel(crates().map((c) => c.pkg));
-  return cache;
+/** Every top-level crate of the repository (or of another checkout, `root`): name → directory, relative to it. */
+export function crateDirs(root: string = ROOT): Map<string, string> {
+  let dirs = cache.get(root);
+  if (dirs === undefined) {
+    dirs = topLevel(crates(root).map((c) => c.pkg));
+    cache.set(root, dirs);
+  }
+  return dirs;
 }
 
 export class NoCrate extends Error {}
