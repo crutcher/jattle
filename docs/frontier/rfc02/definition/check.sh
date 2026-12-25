@@ -15,7 +15,6 @@ lib=$(cd "$rattle/antt/lib" && pwd)
 logic=$(cd "$rattle/rattle/logic/semantics" && pwd)
 printf '{"name": "julia", "mounts": {"std": "%s", "native": "%s/native", "text": "%s/native-text", "RattleIeee": "%s/ieee", "RattleIntegers": "%s/integers"}, "native-extensions": ["nat", "char", "string"]}\n' \
   "$lib" "$lib" "$lib" "$logic" "$logic" > antt-project.json
-export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-$PWD/.cache}
-mkdir -p "$ANTT_CACHE_DIR"
+# The cache is AnTT's own, ~/.cache/antt, one for all checkouts: it is safe with several runs at once. To check from nothing: ./check.sh check --no-cache src
 [ $# -gt 0 ] || set -- check src
 exec nice -n 19 "$antt" "$@"
