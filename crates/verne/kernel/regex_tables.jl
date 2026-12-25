@@ -38,4 +38,13 @@ open(ARGS[1], "w") do io
                          ("KATAKANA","Katakana"), ("ARABIC","Arabic"), ("HEBREW","Hebrew")]
     list(io, name, "`\\p{$script}`, which means the script's extensions: ranges.", ranges(set("\\p{$script}")))
   end
+  texts = Tuple{Int,String}[]
+  for i in vcat(-200:-1, 1:400)
+    text = try Base.PCRE.err_message(i) catch; continue end
+    push!(texts, (i, text))
+  end
+  println(io, "\n/// PCRE2's text for each of its errors.")
+  println(io, "pub const ERRORS: [(i32, &str); ", length(texts), "] = [")
+  foreach(t -> println(io, "    (", t[1], ", ", replace(repr(t[2]), "\\\$" => "\$"), "),"), texts)
+  println(io, "];")
 end
