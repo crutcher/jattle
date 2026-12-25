@@ -6,16 +6,16 @@ use crate::kernel::{K, R, IS_DISPATCH_TUPLE};
 use crate::mem::Val;
 use crate::{gave_up, not_supported};
 
-struct Match {
-    method: u64,
-    types: u64,
-    sparams: u64,
-    covers: bool,
+pub struct Match {
+    pub method: u64,
+    pub types: u64,
+    pub sparams: u64,
+    pub covers: bool,
 }
 
 impl K {
     /// `make_method_match`
-    fn method_match(&mut self, m: &Match) -> u64 {
+    pub fn method_match(&mut self, m: &Match) -> u64 {
         let o = self.mem.alloc(self.known.methodmatch, 32);
         self.mem.st(o, m.types);
         self.mem.st(o + 8, m.sparams);
@@ -88,6 +88,62 @@ impl K {
         }
         let v = self.vector_any(&items)?;
         Ok(self.obj(v))
+    }
+
+    /// The most specific of the methods whose signature covers a type of calls.
+    pub fn covering_method(&mut self, types: u64, world: u64) -> R<Option<(u64, u64)>> {
+        let u = self.unwrap_unionall(types);
+        if !self.is_tuple_type(u) || self.svec_len(self.type_params(u)) == 0 {
+            return Ok(None);
+        }
+        let mut found = Vec::new();
+        for method in self.reachable_methods(u, world) {
+            if let Some(env) = self.match_type(types, self.mem.ld(method + 48))? {
+                found.push((method, env));
+            }
+        }
+        for a in &found {
+            let mut all = true;
+            for b in &found {
+                all = all && (a.0 == b.0 || self.method_more_specific(a.0, b.0)?);
+            }
+            if all {
+                return Ok(Some(*a));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The method with exactly this signature, or 0.
+    pub fn same_signature(&mut self, sig: u64, world: u64) -> R<u64> {
+        let u = self.unwrap_unionall(sig);
+        if !self.is_tuple_type(u) || self.svec_len(self.type_params(u)) == 0 {
+            return Ok(0);
+        }
+        for method in self.reachable_methods(u, world) {
+            if self.types_equal(sig, self.mem.ld(method + 48))? {
+                return Ok(method);
+            }
+        }
+        Ok(0)
+    }
+
+    /// `jl_specializations_get_linfo`: the instance of a method for a type of calls, made if `sparams` is given and there is none.
+    pub fn method_instance(&mut self, method: u64, types: u64, sparams: u64) -> R<u64> {
+        for i in &self.host.instances {
+            if i.0 == method && (i.1 == types || self.egal_types(i.1, types)) {
+                return Ok(i.2);
+            }
+        }
+        if sparams == 0 {
+            return Ok(0);
+        }
+        let mi = self.mem.alloc(self.known.methodinstance, 48);
+        self.mem.st(mi, method);
+        self.mem.st(mi + 8, types);
+        self.mem.st(mi + 16, sparams);
+        self.host.instances.push((method, types, mi));
+        Ok(mi)
     }
 
     /// The most specific first, and without those that earlier ones cover (`sort_mlmatches`), for sets with a clear order.

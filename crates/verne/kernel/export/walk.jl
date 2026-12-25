@@ -167,7 +167,7 @@ function fill_module!(p::UInt64, at::UInt64, m::Module)
     put!(at, 4, visit(raw(p, 4))); put!(at, 5, raw(p, 5) & 0xffffffff)
     for i in 0:3; put!(at, 6 + i, raw(p + IDS, i)); end
     put!(at, 10, UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 50)) != 0) | UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 47)) != 0) << 1)
-    put!(at, 11, raw(p + IDS, 4)); put!(at, 12, UInt64(objectid(m)))
+    put!(at, 11, m === Main ? raw(p + IDS, 4) >> 32 << 32 : raw(p + IDS, 4)); # the exporter counts in Main too put!(at, 12, UInt64(objectid(m)))
 end
 
 # Whether a plain type holds a `Ptr`, which means nothing in another process.

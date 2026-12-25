@@ -89,6 +89,8 @@ pub struct Run {
     pub pending: Vec<Pending>,
     /// Set while a pending question is worked out, when `return_type` is an ordinary function.
     pub asking: bool,
+    /// Questions to type inference that the image has no answer to.
+    pub asked: Vec<String>,
     /// The module of the code that is being decoded.
     pub decoding: u64,
     pub nest: u32,
@@ -98,7 +100,9 @@ pub struct Run {
     pub limit: u64,
     /// Steps for each method, if somebody asked.
     pub profile: bool,
-    pub calls_of: Vec<u64>,
+    /// The step at which the loop looks up next.
+    pub pause: u64,
+    pub samples: Vec<u64>,
     pub trace: bool,
     /// Set by the loader or on first use.
     pub modules: Vec<u64>,
@@ -127,13 +131,15 @@ impl Run {
             prims: Vec::new(),
             pending: Vec::new(),
             asking: false,
+            asked: Vec::new(),
             decoding: 0,
             nest: 0,
             rethrown: false,
             steps: 0,
             limit: u64::MAX,
             profile: false,
-            calls_of: Vec::new(),
+            pause: 0,
+            samples: Vec::new(),
             trace: false,
             modules: Vec::new(),
             last_memory_type: (0, 0),
@@ -279,9 +285,8 @@ impl K {
             self.run.pending[i as usize].answer = v;
             return Ok(v);
         }
-        if self.run.trace {
-            eprintln!("infer {} for {}", self.show(args[0].t), self.show(args[1].w));
-        }
+        let question = format!("{} for {}", self.show(args[0].t), self.show(args[1].w));
+        self.run.asked.push(question);
         let before = self.run.asking;
         self.run.asking = true;
         let r = self.call_julia(f, &args, world);
@@ -683,9 +688,6 @@ impl K {
         if self.run.frames.len() >= MAX_FRAMES {
             return Err(self.stack_overflow());
         }
-        if self.run.profile {
-            self.count_call(f.code);
-        }
         let old = self.run.cur;
         self.run.frames.push(old);
         self.run.cur = Frame {
@@ -702,11 +704,52 @@ impl K {
     }
 
     #[inline(never)]
-    fn count_call(&mut self, code: u32) {
-        while self.run.calls_of.len() <= code as usize {
-            self.run.calls_of.push(0);
+    /// Every so many steps: where the machine is, for the profile, and whether it has gone on for too long.
+    #[cold]
+    #[inline(never)]
+    fn pause(&mut self) -> R<()> {
+        if self.run.steps > self.run.limit {
+            gave_up!("the step limit");
         }
-        self.run.calls_of[code as usize] += 1;
+        if !self.run.profile {
+            self.run.pause = self.run.limit + 1;
+            return Ok(());
+        }
+        let code = self.run.cur.code as usize;
+        while self.run.samples.len() <= code {
+            self.run.samples.push(0);
+        }
+        self.run.samples[code] += 1;
+        self.run.pause = self.run.limit.min(self.run.steps + 997) + 1;
+        Ok(())
+    }
+
+    /// The methods that took the most steps, by samples.
+    pub fn profile(&self, most: usize) -> String {
+        let mut rows: Vec<(u64, usize)> = Vec::new();
+        let mut all = 0;
+        let mut i = 0;
+        while i < self.run.samples.len() {
+            all += self.run.samples[i];
+            rows.push((self.run.samples[i], i));
+            i += 1;
+        }
+        rows.sort_unstable();
+        let mut out = String::new();
+        let mut n = 0;
+        while n < most && n < rows.len() {
+            let (k, code) = rows[rows.len() - 1 - n];
+            n += 1;
+            if k == 0 {
+                break;
+            }
+            let m = self.run.code.codes[code].method;
+            let place = if m == 0 { "top level".to_string() } else {
+                format!("{} at {}:{}", self.symbol_text(self.mem.ld(m)), self.symbol_text(self.mem.ld(m + 16)), self.mem.ldn(m + 24, 4))
+            };
+            out.push_str(&format!("{:>5} of 1000  {}\n", k * 1000 / (all + 1), place));
+        }
+        out
     }
 
     /// Calls what is at `sp` with the `n - 1` values after it. `Some` if that gave a value at once, `None` if a frame was started.
@@ -1153,8 +1196,8 @@ impl K {
     fn steps(&mut self, floor: usize) -> R<Val> {
         loop {
             self.run.steps += 1;
-            if self.run.steps > self.run.limit {
-                gave_up!("the step limit");
+            if self.run.steps >= self.run.pause {
+                self.pause()?;
             }
             let pc = self.run.cur.pc;
             let ins = self.run.code.ins[pc as usize];

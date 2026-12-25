@@ -57,6 +57,9 @@ functions! {
     ExitOnSigint "jl_exit_on_sigint", CoverageEnabled "jl_coverage_enabled_for", ModuleNextCounter "jl_module_next_counter",
     GetEdition "jl_get_module_edition", SetEdition "jl_set_module_edition", BeginModule "jl_begin_new_module", EndModule "jl_end_new_module",
     FieldIndex "jl_field_index", CallInTypeinfWorld "jl_call_in_typeinf_world", MatchingMethods "jl_matching_methods",
+    GfInvokeWorlds "jl_gf_invoke_lookup_worlds", MethtableLookup "jl_methtable_lookup", GetLinfo "jl_specializations_get_linfo",
+    LinfoLookup "jl_specializations_lookup", StructEquiv "jl_types_struct_equiv", Memrchr "memrchr", GetBacktrace "jl_get_backtrace",
+    TypeMorespecific "jl_type_morespecific", MethodMorespecific "jl_method_morespecific", FillStructv "jl_new_structv",
 }
 
 /// A stream that the program may write to: the address of its C state inside its `IOStream`, and what isn't yet written out.
@@ -75,6 +78,8 @@ pub struct Host {
     /// Modules being defined, and those that have ended but wait for `__init__`.
     pub open_modules: Vec<u64>,
     pub gensyms: u64,
+    /// `Method.specializations`, for those who ask: method, type, instance.
+    pub instances: Vec<(u64, u64, u64)>,
     pub ended_modules: Vec<u64>,
     /// The C functions that were called, for the ledger.
     pub used: Vec<u64>,
@@ -82,7 +87,7 @@ pub struct Host {
 
 impl Host {
     pub fn new() -> Host {
-        Host { streams: Vec::new(), finalizers: Vec::new(), errno: 0, zero: 0, open_modules: Vec::new(), gensyms: 0, ended_modules: Vec::new(), used: vec![0; NAMES.len()] }
+        Host { streams: Vec::new(), finalizers: Vec::new(), errno: 0, zero: 0, open_modules: Vec::new(), gensyms: 0, instances: Vec::new(), ended_modules: Vec::new(), used: vec![0; NAMES.len()] }
     }
 
     pub fn flush(&mut self) {
@@ -870,6 +875,70 @@ impl K {
                     i += 1;
                 }
                 self.construct_all(a[0], &fields)
+            }
+            C::GfInvokeWorlds => {
+                // gf.c: the most specific method whose signature covers the type
+                let u = self.unwrap_unionall(a[0].w);
+                let found = if u == a[0].w && self.type_flags(u) & crate::kernel::IS_DISPATCH_TUPLE != 0 {
+                    let ps = self.svec_items(self.type_params(u));
+                    match self.choose(&ps, a[2].w)? {
+                        crate::dispatch::Choice::Found(m, s) => Some((m, s)),
+                        _ => None,
+                    }
+                } else {
+                    self.covering_method(a[0].w, a[2].w)?
+                };
+                match found {
+                    Some((m, s)) => {
+                        let o = self.method_match(&crate::matching::Match { method: m, types: a[0].w, sparams: s, covers: true });
+                        Ok(self.obj(o))
+                    }
+                    None => Ok(self.nothing()),
+                }
+            }
+            C::MethtableLookup => {
+                // a method with exactly this signature
+                let m = self.same_signature(a[0].w, a[1].w)?;
+                Ok(if m == 0 { self.nothing() } else { self.obj(m) })
+            }
+            C::GetLinfo => {
+                let mi = self.method_instance(a[0].w, a[1].w, a[2].w)?;
+                Ok(self.obj(mi))
+            }
+            C::LinfoLookup => {
+                let mi = self.method_instance(a[0].w, a[1].w, 0)?;
+                Ok(if mi == 0 { self.nothing() } else { self.obj(mi) })
+            }
+            C::StructEquiv => word(self.egal_types(a[0].w, a[1].w) as u64),
+            C::TypeMorespecific => word(self.more_specific(a[0].w, a[1].w)? as u64),
+            C::MethodMorespecific => word(self.method_more_specific(a[0].w, a[1].w)? as u64),
+            C::FillStructv => {
+                let mut fields = Vec::new();
+                let mut i = 0;
+                while i < a[2].w as u32 as u64 {
+                    let o = self.mem.ld(a[1].w + 8 * i);
+                    fields.push(self.unbox(o));
+                    i += 1;
+                }
+                self.construct(a[0], &fields)
+            }
+            C::Memrchr => {
+                let (p, c, n) = (a[0].w, a[1].w as u8, a[2].w);
+                let mut i = n;
+                while i > 0 {
+                    i -= 1;
+                    if self.mem.byte(p + i) == c {
+                        return word(p + i);
+                    }
+                }
+                word(0)
+            }
+            C::GetBacktrace => {
+                // no backtraces are kept: an empty list of addresses, and one of the objects that they need
+                let bt = self.empty_backtrace()?;
+                let more = self.vector_any(&[])?;
+                let s = self.svec(&[bt, more]);
+                Ok(self.obj(s))
             }
             C::ObjectId => {
                 let h = self.object_id(a[0])?;
