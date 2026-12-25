@@ -10,6 +10,10 @@ import unittest
 
 import schedule
 
+# Claims settle at once here: no wait before the re-read, no pause between reads.
+schedule.CLAIM_WAIT = 0
+schedule.READ_PAUSE = 0
+
 
 class FakeProject:
     """Answers schedule.py's GraphQL calls from a list of items in their manual order."""
@@ -39,6 +43,26 @@ class FakeProject:
                             "duration": 14} for k in range(1, iterations + 1)]
         self.refuse = refuse_new_iterations
         self.writes = 0
+        # Each issue's comments, as `threads` gives them, and its body; the account `gh` runs as.
+        self.thread, self.bodies, self.login, self.next_id = {}, {}, "crutcher", 1000
+        self.after_comment = None  # called after each posted comment: another agent's claim, say
+        schedule.VIEWER.clear()
+
+    def post(self, number, body, author=None, at=None):
+        """Adds a comment to issue `number`'s thread; returns its id."""
+        self.next_id += 1
+        at = at or schedule.utcnow()
+        self.thread.setdefault(number, []).append({"databaseId": self.next_id, "body": body,
+                                                   "author": {"login": author or self.login},
+                                                   "createdAt": at.strftime("%Y-%m-%dT%H:%M:%SZ")})
+        return self.next_id
+
+    def node(self, n):
+        """Issue or PR `n` as `threads` asks for it."""
+        known = next((i for i in self.items + self.prs if i["number"] == n), None)
+        labels = (known or {}).get("labels") or []
+        return {"id": f"C{n}", "number": n, "state": (known or {}).get("state", "OPEN"), "body": self.bodies.get(n, ""),
+                "labels": {"nodes": [{"name": l} for l in labels]}, "comments": {"nodes": list(self.thread.get(n, []))}}
 
     def config(self):
         return {"duration": 14, "iterations": self.iterations, "completedIterations": []}
@@ -91,6 +115,13 @@ class FakeProject:
                                  {"number": b, "state": by_number[b]["state"] if b in by_number else "OPEN",
                                   "repository": {"nameWithOwner": f"{schedule.OWNER}/{schedule.REPO}"}}
                                  for b in i["blockers"]]}}} for i in self.items]}}}
+        if "viewer" in query:
+            return {"viewer": {"login": self.login}}
+        if "search(" in query:
+            return {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None},
+                               "nodes": [{"number": n} for n in sorted(self.thread)]}}
+        if "issueOrPullRequest" in query:
+            return {"repository": {f"i{n}": self.node(int(n)) for n in re.findall(r"\bi(\d+): issueOrPullRequest", query)}}
         if "label(name" in query:
             return {"repository": {"label": {"id": f"L:{v['l']}"} if v["l"].startswith("status:") else None}}
         if "repository(" in query:
@@ -110,8 +141,12 @@ class FakeProject:
                 item["labels"] = [l for l in item["labels"] if l not in names]
             return {}
         if "addComment" in query:
-            self.comments.append((self.by_content(v["s"])["number"], v["b"]))
-            return {}
+            number = int(v["s"][1:])
+            self.comments.append((number, v["b"]))
+            posted = self.post(number, v["b"])
+            if self.after_comment:
+                self.after_comment(number, v["b"])
+            return {"addComment": {"commentEdge": {"node": {"databaseId": posted}}}}
         if "clearProjectV2ItemFieldValue" in query:
             assert v["f"] == "F5"
             next(i for i in self.items + self.prs if i["id"] == v["i"])["agent"] = None
@@ -420,7 +455,8 @@ class ScheduleTest(unittest.TestCase):
         item = fake.item(7)
         self.assertEqual((item["status"], item["agent"], item["labels"]), ("In Progress", "a469d9", ["status:in-progress"]))
         self.assertEqual(fake.comments, [(7, body)])
-        for part in ("`a469d9`", "https://s/1", "`crutcher/a469d9/work`", "1: the field; 2: the command"):
+        for part in ("`crutcher/a469d9`", "- session: https://s/1", "- branch: crutcher/a469d9/work",
+                     "- layers: 1: the field; 2: the command"):
             self.assertIn(part, body)
         self.assertEqual(warned, "")  # no Ready option to be missing
         # No In review option yet: the label says it.
@@ -428,8 +464,7 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual((item["status"], item["labels"]), ("In Progress", ["status:ready-for-review"]))
         schedule.release(proj, 7, reason="Superseded.")
         self.assertEqual((item["status"], item["agent"], item["labels"]), ("Todo", None, []))
-        self.assertIn("Superseded.", fake.comments[-1][1])
-        self.assertIn("`a469d9`", fake.comments[-1][1])
+        self.assertEqual(fake.comments[-1][1], "**Released** `crutcher/a469d9` (Superseded.)")
 
     def test_claim_review_release_with_the_queue_options(self):
         fake, proj = self.use([(7, 10, "OPEN", {"status": "Ready"}), (8, 20, "OPEN", {"status": "Backlog", "blockers": [7]})],
@@ -895,3 +930,353 @@ class HandoffTest(unittest.TestCase):
         found = schedule.audit([], [], now, prs=prs, main_at=main)
         self.assertEqual((found["pr_no_handoff"], found["float_mergeable"], found["float_stale"]), ([1], [4], [5]))
         self.assertEqual(schedule.audit([], [], now, prs=prs, main_at=old)["float_stale"], [])  # main hasn't moved
+
+
+UTC = schedule.datetime.timezone.utc
+T0 = schedule.datetime.datetime(2027, 1, 10, 12, 0, tzinfo=UTC)
+
+
+def at(hours=0, seconds=0):
+    return T0 + schedule.datetime.timedelta(hours=hours, seconds=seconds)
+
+
+def rec(kind, agent, id, t, **more):
+    """A claim record as `parse_comment` gives it, for `settle`."""
+    r = {"kind": kind, "agent": agent, "id": id, "at": t, "author": None, "session": None, "branch": None,
+         "layers": None, "paths": [], "env": None, "prs": [], "reason": None, "text": None,
+         "lease": t + schedule.datetime.timedelta(hours=schedule.LEASE_HOURS) if kind in ("claimed", "heartbeat")
+         else None}
+    r.update(more)
+    return r
+
+
+class ClaimGrammarTest(unittest.TestCase):
+    """The claim comment's grammar and the race rule (RFC #1459): pure, no project."""
+
+    def test_a_claim_round_trips(self):
+        body = schedule.claimed_comment("napes/7f3a21", at(48), "https://s/9", "napes/7f3a21/union-vararg",
+                                        "2 (the Vararg merge; union_g)",
+                                        ["crates/verne/types/src/gunion.rt", "crates/verne/types/specs/GUnion.antt"],
+                                        "remote (TOOLCHAIN.md profile \"portable\")", notes=["For people."])
+        self.assertEqual(body.splitlines()[0], "**Claimed** by `napes/7f3a21` · lease until 2027-01-12T12:00Z")
+        r = schedule.parse_comment(body, "napes", 5, at())
+        self.assertEqual((r["kind"], r["agent"], r["lease"], r["session"], r["branch"], r["layers"], r["env"]),
+                         ("claimed", "napes/7f3a21", at(48), "https://s/9", "napes/7f3a21/union-vararg",
+                          "2 (the Vararg merge; union_g)", "remote (TOOLCHAIN.md profile \"portable\")"))
+        self.assertEqual(r["paths"], ["crates/verne/types/src/gunion.rt", "crates/verne/types/specs/GUnion.antt"])
+        # Re-emitted from the record, it is the same comment.
+        self.assertEqual(schedule.claimed_comment(r["agent"], r["lease"], r["session"], r["branch"], r["layers"],
+                                                  r["paths"], r["env"], notes=["For people."]), body)
+        none = schedule.parse_comment(schedule.claimed_comment("crutcher/cloud-3fa9c1", at(1)), "crutcher", 6, at())
+        self.assertEqual((none["agent"], none["session"], none["branch"], none["paths"]),
+                         ("crutcher/cloud-3fa9c1", None, None, []))
+
+    def test_the_one_line_forms_round_trip(self):
+        forms = [("heartbeat", {"lease": at(60)}), ("released", {"reason": "lost the race to `crutcher/a469d9`"}),
+                 ("released", {}), ("revoked", {"reason": "the layer moved to #12"}), ("handed off", {"prs": [1501, 1502]}),
+                 ("redirect", {"text": "Rebase onto #1500 first.\nThen drop layer 3."})]
+        for kind, given in forms:
+            body = schedule.claim_line(kind, "napes/7f3a21", **given)
+            r = schedule.parse_comment(body, "crutcher", 9, at())
+            self.assertEqual((r["kind"], r["agent"]), (kind, "napes/7f3a21"), body)
+            for key, value in given.items():
+                self.assertEqual(r[key], value, body)
+            self.assertEqual(schedule.claim_line(kind, r["agent"], lease=r["lease"], reason=r["reason"], prs=r["prs"],
+                                                 text=r["text"]), body)
+        self.assertEqual(schedule.claim_line("released", None, reason="x"), "**Released** (x)")
+        self.assertIsNone(schedule.parse_comment("Claimed it, see above.", "crutcher", 1, at()))
+        self.assertIsNone(schedule.parse_comment("**Note**: claimed", "crutcher", 1, at()))
+
+    def test_the_old_claim_comments_still_parse(self):
+        # The forms on the issues before #1459 (#1240, #1228), with the default lease.
+        old = ("**Claimed** by agent `a469d9`: https://claude.ai/code/session_01CPMiGg9Sdvf8swiBm16M2X\n"
+               "- Branch: `crutcher/a469d9/parametric-conformance`\n- Layers: 1: cases; 2: posing\n\n"
+               "A claim with no commit or PR activity for 48 hours goes back to the queue (docs/PLANNING.md).")
+        r = schedule.parse_comment(old, "crutcher", 8044757165, at())
+        self.assertEqual((r["kind"], r["agent"], r["lease"], r["branch"], r["layers"], r["session"]),
+                         ("claimed", "crutcher/a469d9", at(48), "crutcher/a469d9/parametric-conformance",
+                          "1: cases; 2: posing", "https://claude.ai/code/session_01CPMiGg9Sdvf8swiBm16M2X"))
+        hand = ("**Claimed by an agent** of session a469d9 (the coordinator): https://claude.ai/code/session_01X. "
+                "Branch `crutcher/a469d9/normalize-params`, in its own worktree.")
+        h = schedule.parse_comment(hand, "crutcher", 8043737563, at())
+        self.assertEqual((h["kind"], h["agent"], h["lease"], h["session"]),
+                         ("claimed", "crutcher/a469d9", at(48), "https://claude.ai/code/session_01X"))
+        released = schedule.parse_comment("**Released**: the claim by agent `a469d9` is given back to the queue. "
+                                          "Layers 1 and 2 merged (#1413, #1414).", "crutcher", 8048321546, at(3))
+        self.assertEqual((released["kind"], released["agent"]), ("released", "crutcher/a469d9"))
+        bare = schedule.parse_comment("**Released**: given back.", "crutcher", 1, at())
+        self.assertEqual(bare["agent"], None)  # ends whatever claim holds the issue
+        held = schedule.settle([r, released], at(1))
+        self.assertEqual((held["holder"], held["ended"]["of"]), (None, "crutcher/a469d9"))
+        self.assertEqual(schedule.settle([r], at(1))["holder"]["agent"], "crutcher/a469d9")
+        self.assertEqual(schedule.settle([r], at(49))["expired"]["agent"], "crutcher/a469d9")
+
+    def test_two_claims_seconds_apart_the_earlier_wins(self):
+        a = rec("claimed", "crutcher/a469d9", 101, at())
+        b = rec("claimed", "napes/7f3a21", 102, at(seconds=3))
+        for order in ([a, b], [b, a]):
+            held = schedule.settle(order, at(seconds=8))
+            self.assertEqual(held["holder"]["id"], 101)
+            self.assertEqual([r["id"] for r in held["losers"]], [102])
+        # In the same second, the comment id breaks the tie.
+        c = rec("claimed", "napes/7f3a21", 100, at())
+        self.assertEqual(schedule.settle([a, c], at(seconds=8))["holder"]["agent"], "napes/7f3a21")
+        # The loser's own release doesn't touch the winner; the loser never comes back.
+        lost = rec("released", "napes/7f3a21", 103, at(seconds=9), reason="lost the race to `crutcher/a469d9`")
+        held = schedule.settle([a, b, lost], at(40))
+        self.assertEqual(held["holder"]["id"], 101)
+        self.assertEqual(schedule.settle([a, b, lost], at(50))["expired"]["id"], 101)
+        # The holder's second claim renews it.
+        again = rec("claimed", "crutcher/a469d9", 104, at(30))
+        self.assertEqual(schedule.settle([a, b, again], at(70))["holder"]["id"], 104)
+
+    def test_a_released_claim_frees_the_issue(self):
+        a = rec("claimed", "crutcher/a469d9", 101, at())
+        gone = rec("released", "crutcher/a469d9", 102, at(2))
+        b = rec("claimed", "napes/7f3a21", 103, at(3))
+        held = schedule.settle([a, gone], at(4))
+        self.assertEqual((held["holder"], held["ended"]["of"], held["expired"]), (None, "crutcher/a469d9", None))
+        self.assertEqual(schedule.settle([a, gone, b], at(4))["holder"]["agent"], "napes/7f3a21")
+        # A revocation ends it too; a release naming another agent doesn't.
+        self.assertIsNone(schedule.settle([a, rec("revoked", "crutcher/a469d9", 102, at(2))], at(4))["holder"])
+        self.assertEqual(schedule.settle([a, rec("released", "napes/7f3a21", 102, at(2))], at(4))["holder"]["id"], 101)
+
+    def test_an_expired_claim_loses_the_issue(self):
+        a = rec("claimed", "crutcher/a469d9", 101, at())
+        held = schedule.settle([a], at(49))
+        self.assertEqual((held["holder"], held["expired"]["id"]), (None, 101))
+        b = rec("claimed", "napes/7f3a21", 102, at(49))
+        held = schedule.settle([a, b], at(50))
+        self.assertEqual((held["holder"]["id"], held["losers"], held["expired"]), (102, [], None))
+        # A heartbeat after the lease ended doesn't revive it.
+        late = rec("heartbeat", "crutcher/a469d9", 102, at(49))
+        self.assertEqual(schedule.settle([a, late], at(50))["expired"]["id"], 101)
+
+    def test_a_heartbeat_extends_the_lease(self):
+        a = rec("claimed", "crutcher/a469d9", 101, at())
+        beat = rec("heartbeat", "crutcher/a469d9", 102, at(40))
+        held = schedule.settle([a, beat], at(60))
+        self.assertEqual((held["holder"]["id"], held["holder"]["lease"]), (101, at(88)))
+        # Another agent's claim within the extended lease loses.
+        b = rec("claimed", "napes/7f3a21", 103, at(60))
+        self.assertEqual(schedule.settle([a, beat, b], at(61))["holder"]["id"], 101)
+        # Another agent's heartbeat extends nothing.
+        other = rec("heartbeat", "napes/7f3a21", 102, at(40))
+        self.assertIsNone(schedule.settle([a, other], at(60))["holder"])
+
+    def test_a_hand_off_has_no_lease_and_redirects_are_kept(self):
+        a = rec("claimed", "napes/7f3a21", 101, at())
+        off = rec("handed off", "napes/7f3a21", 102, at(5), prs=[1501])
+        go = rec("redirect", "napes/7f3a21", 103, at(6), text="rebase")
+        held = schedule.settle([a, off, go], at(500))
+        self.assertEqual((held["holder"]["handed"], held["holder"]["prs"], [r["id"] for r in held["redirects"]]),
+                         (True, [1501], [103]))
+        self.assertEqual(schedule.settle([a, off, rec("claimed", "crutcher/a469d9", 104, at(400))], at(401))
+                         ["holder"]["agent"], "napes/7f3a21")
+
+    def test_identities_and_the_agent_field(self):
+        self.assertEqual(schedule.identity("a469d9"), "crutcher/a469d9")
+        self.assertEqual(schedule.identity("7f3a21", "napes"), "napes/7f3a21")
+        self.assertEqual(schedule.identity("`Napes/7f3a21`"), "napes/7f3a21")
+        self.assertEqual(schedule.agent_field("crutcher/a469d9"), "a469d9")
+        self.assertEqual(schedule.agent_field("napes/7f3a21"), "napes/7f3a21")
+        self.assertTrue(schedule.same_agent("a469d9", "crutcher/a469d9"))
+        self.assertFalse(schedule.same_agent("a469d9", "napes/a469d9"))
+        self.assertFalse(schedule.same_agent(None, "crutcher/a469d9"))
+
+
+class PathsTest(unittest.TestCase):
+    """The files an item or a claim covers, and their overlaps (RFC #1459)."""
+
+    def test_an_items_files_are_the_paths_in_its_body(self):
+        body = ("Change `crates/verne/types/src/gunion.rt` and crates/verne/types/specs/GUnion.antt, then "
+                "tools/python/schedule.py. See FLOW.md and https://github.com/crutcher/verne/blob/main/docs/X.md.")
+        self.assertEqual(schedule.item_footprint(body, ["area:eval"]),
+                         {"crates/verne/types", "tools/python/schedule.py", "FLOW.md"})
+
+    def test_with_no_paths_the_area_label_decides(self):
+        self.assertEqual(schedule.item_footprint("Make it faster.", ["area:lower", "bug"]),
+                         {"crates/verne/lower", "crates/verne/ir"})
+        self.assertEqual(schedule.item_footprint("Make it faster.", ["bug"]), set())
+
+    def test_scopes_are_crates_or_paths(self):
+        self.assertEqual(schedule.scope_of("crates/math/nat/src/nat.rt"), "crates/math/nat")
+        self.assertEqual(schedule.scope_of("crates/verne/README.md"), "crates/verne/README.md")
+        self.assertEqual(schedule.scope_of("tools/python/*.py"), "tools/python")
+        self.assertTrue(schedule.overlap({"tools"}, {"tools/python/schedule.py"}))
+        self.assertFalse(schedule.overlap({"tools/python/schedule.py"}, {"tools/python/trajectory.py"}))
+        self.assertFalse(schedule.overlap({"crates/math/nat"}, {"crates/math/natural"}))
+
+    def test_paths_overlap_with_a_live_claim(self):
+        claims = {
+            10: {"holder": rec("claimed", "napes/7f3a21", 1, at()), "expired": None, "scope": {"crates/verne/types"}},
+            11: {"holder": None, "expired": rec("claimed", "crutcher/b", 2, at()), "scope": {"crates/math/nat"}},
+            12: {"holder": rec("claimed", "crutcher/c", 3, at()), "expired": None, "scope": {"crates/verne/types"}},
+        }
+        scopes = {20: {"crates/verne/types"}, 21: {"crates/math/nat"}, 22: {"docs"}, 10: {"crates/verne/types"}}
+        self.assertEqual(schedule.overlapping(scopes, claims), {20: [10, 12], 10: [12]})
+        self.assertEqual(schedule.overlap_pairs(scopes, claims), [(10, 12), (20, 10), (20, 12)])
+        rows = [{"number": n, "state": "OPEN", "epic": False, "blockers": [], "labels": [], "queue": "ready"}
+                for n in (20, 21, 22)]
+        self.assertEqual(schedule.next_item(rows, ready=True, skip={20})["number"], 21)
+
+    def test_claimable(self):
+        rows = [{"number": n, "state": "OPEN", "epic": False, "blockers": [], "labels": ls, "queue": "ready"}
+                for n, ls in ((1, ["claim:local"]), (2, []), (3, ["claim:any"]))]
+        self.assertEqual([schedule.next_item(rows, ready=True, claimable=w)["number"] for w in schedule.CLAIMABLE],
+                         [3, 2, 1])
+
+    def test_the_area_paths_exist(self):
+        root = schedule.os.path.join(schedule.os.path.dirname(schedule.os.path.abspath(schedule.__file__)), "..", "..")
+        for label in set(schedule.AREA_CRATES) | set(schedule.AREA_DIRS):
+            for p in schedule.area_paths(label):  # a crate's name that isn't one fails in crate_dirs
+                self.assertTrue(schedule.os.path.exists(schedule.os.path.join(root, p)), f"{label}: {p}")
+
+
+class ClaimProtocolTest(unittest.TestCase):
+    """`claim`, `heartbeat`, `sync` and the audit against the fake project, with a fake clock."""
+
+    def setUp(self):
+        self.saved = schedule.graphql, schedule.utcnow
+        self.clock = [at()]
+        schedule.utcnow = lambda: self.clock[0]
+
+    def tearDown(self):
+        schedule.graphql, schedule.utcnow = self.saved
+
+    def use(self, rows, **options):
+        schedule.graphql = fake = FakeProject(rows, statuses=FakeProject.QUEUE, **options)
+        return fake, schedule.project()
+
+    def claim(self, proj, number, agent="a469d9", **more):
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            body = schedule.claim(proj, number, agent, "b", session="https://s/1", **more)
+        return body, said.getvalue()
+
+    def test_a_claim_that_loses_the_race_releases_and_exits(self):
+        fake, proj = self.use([(7, 10, "OPEN", {"status": "Ready"})])
+
+        def rival(number, body):  # napes's claim, posted just before ours, unseen when we checked
+            if body.startswith("**Claimed** by `crutcher/a469d9`"):
+                mine = fake.thread[number].pop()
+                fake.post(number, schedule.claimed_comment("napes/7f3a21", at(48), branch="napes/7f3a21/x"), "napes")
+                fake.thread[number][-1]["databaseId"] = mine["databaseId"] - 0.5
+                fake.thread[number].append(mine)
+
+        fake.after_comment = rival
+        with self.assertRaises(SystemExit) as lost:
+            self.claim(proj, 7)
+        self.assertIn("lost the race to napes/7f3a21", str(lost.exception))
+        self.assertEqual(fake.comments[-1][1], "**Released** `crutcher/a469d9` (lost the race to `napes/7f3a21`)")
+        self.assertEqual((fake.item(7)["status"], fake.item(7)["agent"]), ("Ready", None))  # no field written
+
+    def test_a_claim_that_wins_sets_the_fields(self):
+        fake, proj = self.use([(7, 10, "OPEN", {"status": "Ready"})])
+
+        def rival(number, body):  # napes's claim, posted just after ours
+            if body.startswith("**Claimed** by `crutcher/a469d9`"):
+                fake.post(number, schedule.claimed_comment("napes/7f3a21", at(48)), "napes")
+
+        fake.after_comment = rival
+        body, _ = self.claim(proj, 7, paths=["tools/python/schedule.py"], env="local")
+        self.assertIn("- paths: tools/python/schedule.py", body)
+        self.assertIn("- env: local", body)
+        self.assertEqual((fake.item(7)["status"], fake.item(7)["agent"]), ("In progress", "a469d9"))
+
+    def test_a_claim_held_by_comment_is_refused_or_taken_over(self):
+        fake, proj = self.use([(7, 10, "OPEN", {"status": "Ready"})])
+        fake.post(7, schedule.claimed_comment("napes/7f3a21", at(48)), "napes", at(-1))
+        with self.assertRaises(SystemExit) as held:
+            self.claim(proj, 7)
+        self.assertIn("claimed by `napes/7f3a21`", str(held.exception))
+        self.assertEqual(fake.comments, [])
+        self.claim(proj, 7, force=True)
+        self.assertEqual(fake.comments[0][1], "**Released** `napes/7f3a21` (taken over by `crutcher/a469d9`)")
+        self.assertEqual(fake.item(7)["agent"], "a469d9")
+
+    def test_comment_only_writes_no_field(self):
+        fake, proj = self.use([(7, 10, "OPEN", {"status": "Ready"}), (8, 20, "OPEN", {"labels": ["claim:any"]})])
+        fake.login = "napes"
+        writes = fake.writes
+        _, warned = self.claim(None, 7, agent="7f3a21", comment_only=True)
+        self.assertIn("isn't labelled `claim:any`", warned)
+        self.assertEqual(fake.writes - writes, 1)  # the comment, nothing else
+        self.assertTrue(fake.comments[0][1].startswith("**Claimed** by `napes/7f3a21`"))
+        self.assertEqual((fake.item(7)["status"], fake.item(7)["agent"]), ("Ready", None))
+        _, warned = self.claim(None, 8, agent="napes/7f3a21", comment_only=True)
+        self.assertEqual(warned, "")
+
+    def test_heartbeat(self):
+        fake, proj = self.use([(7, 10, "OPEN", {"status": "Ready"})])
+        self.claim(proj, 7)
+        self.clock[0] = at(40)
+        with contextlib.redirect_stderr(io.StringIO()):
+            body = schedule.heartbeat(7, "a469d9")
+        self.assertEqual(body, "**Heartbeat** by `crutcher/a469d9` · lease until 2027-01-14T04:00Z")
+        with self.assertRaises(SystemExit):
+            schedule.heartbeat(7, "napes/7f3a21")
+        self.clock[0] = at(200)
+        with self.assertRaises(SystemExit) as over:
+            schedule.heartbeat(7, "a469d9")
+        self.assertIn("lease ended", str(over.exception))
+
+    def test_sync_mirrors_the_comments_and_releases_expired_leases(self):
+        old, recent = "2027-01-01T00:00:00Z", "2027-01-14T00:00:00Z"
+        fake, proj = self.use([
+            (1, 10, "OPEN", {"status": "Ready"}),                                        # napes claims by comment
+            (2, 20, "OPEN", {"status": "In progress", "agent": "b", "updated": old}),     # lease over, idle
+            (3, 30, "OPEN", {"status": "In progress", "agent": "c", "updated": recent}),  # lease over, active
+            (4, 40, "OPEN", {"status": "In progress", "agent": "napes/d"}),              # handed off
+            (5, 50, "OPEN", {"status": "In progress", "agent": "e"}),                    # released by comment
+            (6, 60, "OPEN", {"status": "In progress", "agent": "f"}),                    # in step already
+            (7, 70, "OPEN", {"status": "Ready", "updated": old}),                         # lease over, not shown
+        ])
+        fake.post(1, schedule.claimed_comment("napes/7f3a21", at(48)), "napes", at())
+        fake.post(2, schedule.claimed_comment("crutcher/b", at(-100)), at=at(-148))
+        fake.post(3, schedule.claimed_comment("crutcher/c", at(-100)), at=at(-148))
+        fake.post(4, schedule.claimed_comment("napes/d", at(1)), "napes", at(-47))
+        fake.post(4, schedule.claim_line("handed off", "napes/d", prs=[90]), "napes", at(-46))
+        fake.post(5, schedule.claimed_comment("crutcher/e", at(40)), at=at(-8))
+        fake.post(5, schedule.claim_line("released", "crutcher/e", reason="done for now"), at=at(-1))
+        fake.post(6, schedule.claimed_comment("crutcher/f", at(40)), at=at(-8))
+        fake.post(7, schedule.claimed_comment("napes/g", at(-100)), "napes", at(-148))
+        fake.post(99, schedule.claimed_comment("napes/z", at(40)), "napes", at(-8))  # not in the project
+        self.clock[0] = at(1)
+        writes = fake.writes
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            plan = schedule.sync_claims(proj)
+        self.assertEqual(fake.writes, writes)  # a dry run
+        changes = {c["number"]: (c["status"], c["agent"], c["comment"]) for c in plan["changes"]}
+        self.assertEqual(changes, {1: ("progress", "napes/7f3a21", None),
+                                   2: ("ready", "", "**Released** `crutcher/b` (lease expired)"),
+                                   4: ("review", None, None), 5: ("ready", "", None)})
+        self.assertEqual((plan["active"], plan["outside"]), ([3], [99]))
+        self.assertIn("(a dry run: --apply makes them)", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.sync_claims(proj, apply=True)
+        state = {n: (fake.item(n)["status"], fake.item(n)["agent"]) for n in range(1, 8)}
+        self.assertEqual(state, {1: ("In progress", "napes/7f3a21"), 2: ("Ready", None), 3: ("In progress", "c"),
+                                 4: ("In review", "napes/d"), 5: ("Ready", None), 6: ("In progress", "f"),
+                                 7: ("Ready", None)})
+        self.assertEqual(fake.comments, [(2, "**Released** `crutcher/b` (lease expired)")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(schedule.sync_claims(proj)["changes"], [])  # in step now
+
+    def test_audit_and_next_see_overlapping_claims(self):
+        fake, proj = self.use([(4, 5, "OPEN", {"status": "Ready", "kind": "Meta"}),  # claimed by comment only
+                               (1, 10, "OPEN", {"status": "Ready", "kind": "Meta"}),
+                               (2, 20, "OPEN", {"status": "Ready", "kind": "Meta"}),
+                               (3, 30, "OPEN", {"status": "Backlog", "kind": "Meta"})])
+        fake.bodies = {1: "Edit crates/verne/types/src/x.rt.", 2: "Edit docs/PLANNING.md."}
+        fake.post(3, schedule.claimed_comment("napes/7f3a21", at(48), paths=["crates/verne/types/specs/X.antt"]),
+                  "napes", at())
+        fake.post(4, schedule.claimed_comment("napes/e", at(48)), "napes", at())
+        claimed = schedule.claim_threads(schedule.items(proj), [1, 2])
+        claims = schedule.live_claims(claimed, at(1))
+        scopes = {n: schedule.item_footprint(claimed[n]["body"], claimed[n]["labels"]) for n in (1, 2)}
+        found = schedule.audit(schedule.items(proj), [], at(1), claims=claims, scopes=scopes)
+        self.assertEqual((found["overlaps"], found["lease_expired"]), ([(1, 3)], []))  # #4's files are unknown
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            schedule.main(["next"])
+        self.assertIn("#2 ", out.getvalue())
+        self.assertIn("skipped #1: its files overlap the live claim on #3", err.getvalue())
