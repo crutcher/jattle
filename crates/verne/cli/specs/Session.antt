@@ -1,12 +1,17 @@
 -- The pseudo-main (#313): everything `verne FILE` does, as a list of effects at the OS boundary,
--- from its arguments and what reading the file gave. `session` does no IO, so its effects are all that
--- it does; the binary's `main` only reads the arguments and the file, and performs the effects in
--- order. The run's effects are #367's trace of events in the order they happened, a write to stdout or a
--- log record rendered to stderr, then the ending's report, then the exit status (#957).
+-- from its arguments and what reading the file gave: `session`. The code gives them a little at a time, so
+-- that they are performed as the program runs (#921): `open` is a stage with all of them left to do, and
+-- `step` gives the next few and the stage that has the rest. Neither does IO, so these effects are all that
+-- it does; the binary's `main` only reads the arguments and the file, and performs the effects in order.
+-- The run's effects are #367's trace of events in the order they happened, a write to stdout or a log
+-- record rendered to stderr, then the ending's report, then the exit status (#957).
 --
 -- One option may come before the file (#1566): `--machine` or `--recursion` chooses which evaluator runs
 -- the program, and `--help` (or `-h`) writes the usage. Which evaluator runs isn't in this spec at all:
--- the two agree exactly (eval's `lemmas/Agree.antt`), so a run's effects are the same either way.
+-- the two agree exactly (eval's `lemmas/Agree.antt`), so a run's effects are the same either way. They
+-- differ only in when `step` gives them: the machine pauses after each event, so each is performed before
+-- the program's next move; the recursion can pause only between top-level statements, so a statement's
+-- effects come at its end (lower's `advance`, #921).
 from Prim.Native.Nat use ℕ
 from native.Bool use ltb
 from native.List use length, get_or
@@ -18,8 +23,10 @@ from Rattle.cli.types use session-Effect as Effect, Write, Exit
 from Rattle.utf8.specs use valid_text
 from Rattle.facts.specs.Lemmas.Bytes use same_bytes
 from Rattle.cli.specs.Paths use resolve, shown
-from Rattle.cli.specs use interpret, run_line, run_trace, render_log, stderr_report, exit_code
-from Rattle.eval.specs.Process use Event, write, uncaught, log, stdout, stderr
+from Rattle.cli.specs use interpret, run_line, run_trace, render_log, stderr_report, exit_code, ending_at, line_from
+from Rattle.eval.specs.Process use Process, Event, write, uncaught, log, stdout, stderr
+from Rattle.syntax.types use tree-Node as Node
+use Rattle.lower.specs.Run as rn
 
 -- verne's own error line, and status 1.
 abbrev pub fail : List ℕ → List Effect
@@ -104,3 +111,37 @@ session args cwd tags read =
     cond (ltb (length args) 1) (Exit 2 ∷ [])
       (cond (is_help (get_or args 1 [])) (Write 1 help ∷ Exit 0 ∷ [])
         (session_at (file_at args) args cwd tags read))
+
+-- ---- A little at a time
+
+-- A program that is running: the file as `ran` names it, its source, what the report of its end needs
+-- (`Prepared`), and the program where it is paused.
+pub record Live : Type 0 where
+  pub full : List ℕ
+  pub sh : List ℕ
+  pub src : List ℕ
+  pub nodes : List Node
+  pub broken : Bool
+  pub error : Option ℕ
+  pub running : rn.Running
+
+-- The effects of a program's end: what it did last, the ending's report, and the status.
+abbrev pub end_of : Live → rn.Ended × Process × ℕ → List Effect
+end_of l w =
+  let e = ending_at (Live.broken l) w.0 in
+  effects_of (Live.sh l) (Live.src l) (Process.trace w.1)
+    ++ (Write 2 (stderr_report (Live.full l) (Live.sh l) (Live.src l) e (line_from (Live.src l) (Live.nodes l) (Live.error l) w.2)) ∷ Exit (exit_code e) ∷ [])
+
+-- A session part-way: a program running, or effects with nothing left to run.
+pub data Stage : Type 0 where
+  live : Live → Stage
+  last : List Effect → Stage
+
+-- The effects a stage has left to do; none after the end.
+abbrev pub left_of : Stage → List Effect
+left_of (live l) = end_of l (rn.whole_of (Live.running l))
+left_of (last es) = es
+
+abbrev pub left : Option Stage → List Effect
+left none = []
+left (some s) = left_of s

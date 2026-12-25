@@ -150,5 +150,6 @@ A `State` is a value, so a run can stop after any number of moves and go on late
   frame, and the globals.
 - **M10, `try` and `catch`:** a handler is one more field of an activation, and a throw pops callers until
   one has a handler.
-- **Output as it happens:** done in the lowering layer (above); the binary's loop is the next layer of
-  #921.
+- **Output as it happens:** done (above). The cli's `session::step` gives a session's effects a few at a
+  time, and the binary's `perform` writes each as it comes: with `--machine`, each before the program's
+  next move; with the recursion, the default, at each top-level statement's end.
