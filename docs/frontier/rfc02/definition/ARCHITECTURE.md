@@ -20,7 +20,7 @@
 1. **A running program is a value:** objects, tasks and definitions as plain data. One *move* does a thread's next statement whole. Only a call takes more: a move to go in, and then the callee's own ([an example](src/Step.antt), first page).
 2. **`Base` is input.** So are Julia's parser, lowerer and inference: they are Julia code in the image, and run like yours.
 3. **What is left of Julia's C code is a table of primitives,** each a small program over eight verbs (read a cell, write one, make an object, ask for a definition, …). So what a primitive touches can be read off, and a theorem is proved once and not for each.
-4. **Where C calls back into Julia** (splatting an iterator, a generator, a task's first call, finalizers) there are 500 lines of Julia of our own, the prelude, with ordinary frames.
+4. **Where C calls back into Julia** (splatting an iterator, a generator, a task's first call, finalizers) there are 535 lines of Julia of our own, the prelude, with ordinary frames.
 5. **Questions about types and methods go to a judge** that answers yes, no, or "can't tell". "Can't tell" ends the run, and is never read as "no".
 6. **The outside is one door:** a task waits with a request, and the answer is an input. A run is its start and its log, the same on every engine.
 7. **An engine is anything with a `decode` into this state and two proofs:** its steps are moves, and what it shows the host is what the host would see of that state. Then what it said is a beginning of what the program says; if it ends, it ends as the program does; and with room enough it ends. Proved once for all engines, so far for programs with one thread, with a host that only answers. This says nothing about who does the work: an engine that only notes its inputs, and lets `decode` run them, passes too.
@@ -32,7 +32,7 @@
 
 **Values are trees, and only raw pointers see bytes.** So a proof about a struct's field, or an array's element, never meets a layout. The price: `unsafe_load`, `reinterpret`, `BigFloat` and buffers go through a layer of 550 lines from cells to bytes and back, and that is where both red teams found most of their holes. *The other way:* memory is bytes, as in C. That layer goes, and every field read in every proof goes through a layout. Going back later means a new state and new proofs, so this is the one to talk about.
 
-**Which method runs is rc1's own rule, followed case by case.** It gives rc1's answers: in the last round, none of 6,000 questions drawn from `Base`'s methods came out differently. But nobody can say what the rule *means*: a reader who went through all of the definition could follow each of its lines and still not say which of two signatures wins. *The other way:* an order that one can state in a sentence, and a stop where rc1 disagrees with it. Then the definition is shorter and explains something, and some programs stop.
+**Which method runs is rc1's own rule, followed case by case.** It gives rc1's answers: in the last round, none of 60,000 questions drawn from `Base`'s methods came out differently, and 181 ended in "can't tell". Three mistakes in it were still found on the last morning, by asking more. But nobody can say what the rule *means*: a reader who went through all of the definition could follow each of its lines and still not say which of two signatures wins. *The other way:* an order that one can state in a sentence, and a stop where rc1 disagrees with it. Then the definition is shorter and explains something, and some programs stop.
 
 ## How to read it
 

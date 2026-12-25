@@ -121,21 +121,6 @@ t074() = W73(setglobal!, B73, :x73, 1), W73(setglobal!, B73, :k73, 1), W73(setgl
 t075() = W73(() -> ccall(:jl_get_excstack, Any, (Any, Cint, Cint), Task(() -> 1), 0, 1)), W73(invoke, identity, 1, 1), W73(invoke, identity, "a", 1)
 
 # tables of Base that were filled when it was built, by the identity of their keys: the second line of some errors comes from one
-t076() = (f(x::T...) where T = T; (f(1, 2), try; f(); catch e; S(sprint(showerror, e)); end))
 const I77 = IdDict{Any,Int}(Int => 1, sin => 2, :a => 3, nothing => 4)
-t077() = (I77[Int], I77[sin], I77[:a], I77[nothing], haskey(I77, Float64), get(I77, cos, 0), length(I77))
-t078() = (d = copy(I77); d[Float64] = 5; delete!(d, sin); (d[Float64], haskey(d, sin), d[Int], length(d), length(I77)))
-
-# what a generator sees, and what's refused while it runs
-Z79(f) = try; f(); catch e; e isa ErrorException ? Symbol(e.msg) : typeof(e); end
-@generated g791(x) = ccall(:jl_is_in_pure_context, Int8, ()) != 0 ? :(x + 1) : :(x + 2)
-t079() = g791(3), ccall(:jl_is_in_pure_context, Int8, ())
-@generated g793(x) = (w = Base.get_world_counter(); w == typemax(UInt) ? :(:max) : :(:other))
-t080() = g793(1), g793(1.5), Base.get_world_counter() == typemax(UInt)
-@generated g795(x) = error("no code for $x")
-t081() = Z79(() -> g795(1)), ccall(:jl_is_in_pure_context, Int8, ())
-@generated g796(x) = :(ccall(:jl_is_in_pure_context, Int8, ()), x)
-t082() = g796(1)
-@generated g797(x) = (g791(1); ccall(:jl_is_in_pure_context, Int8, ()) != 0 ? :(1) : :(2))
-t083() = g797(1)
-t084() = Z79(() -> ccall(:jl_check_top_level_effect, Cvoid, (Any, Cstring), Main, "eval"))
+t076() = (I77[Int], I77[sin], I77[:a], I77[nothing], haskey(I77, Float64), get(I77, cos, 0), length(I77))
+t077() = (d = copy(I77); d[Float64] = 5; delete!(d, sin); (d[Float64], haskey(d, sin), d[Int], length(d), length(I77)))

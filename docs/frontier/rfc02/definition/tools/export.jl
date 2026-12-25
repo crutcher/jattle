@@ -609,10 +609,16 @@ const PATIENCE = 1_000_000      # steps of the toy, for one program
 "Runs a program on the toy. Gives how it ended."
 function toy!(p::Program)
     empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
+    steps = 0
     (p.steps, threw, value), wrote = captured() do
-        K.run(p.f, p.given(), WORLD[]) do st
-            st.run.steps < PATIENCE || throw(K.Stop(string("over ", PATIENCE, " steps")))
-            look(st, p.trace)
+        try
+            K.run(p.f, p.given(), WORLD[]) do st
+                (steps = st.run.steps) < PATIENCE || throw(K.Stop(string("over ", PATIENCE, " steps")))
+                look(st, p.trace)
+            end
+        catch e
+            e isa K.Left || rethrow()
+            steps, false, e
         end
     end
     union!(p.trace.lent, keys(K.LOANS)); union!(p.trace.calls, K.QUESTIONS); union!(p.trace.asked, K.ASKED)
@@ -631,9 +637,12 @@ function natively(p::Program)
     end
 end
 
+"Two files that Julia's own exit hook doesn't remove, for a program that leaves runs that hook here."
+outputs() = (tempname(; cleanup = false), tempname(; cleanup = false))
+
 "Runs `f()`, and gives its answer and what went to the streams 1 and 2 meanwhile, whoever wrote it."
 function captured(f)
-    paths = (tempname(), tempname())
+    paths = outputs()
     files = map(path -> open(path, "w"), paths)
     kept = map(n -> ccall(:dup, Cint, (Cint,), n), (1, 2))
     foreach((n, file) -> ccall(:dup2, Cint, (Cint, Cint), fd(file), n), (1, 2), files)
@@ -709,8 +718,64 @@ function alone(file)
     Dict(Pair(split(l, '\t'; limit = 2)...) for l in split(out, '\n') if startswith(l, r"t\d+\t"))
 end
 ending((threw, x), wrote) = string(threw ? string("throws ", typeof(x)) : string("answers ", shown(x)), all(isempty, wrote) ? "" : string(", writes ", map(String ∘ copy, wrote)))
-tests() = sort!([getglobal(Main, n) for n in names(Main; all = true) if occursin(r"^t\d+$", String(n)) && hasmethod(getglobal(Main, n), Tuple{})];
+tests(called = r"^t\d+$") = sort!([getglobal(Main, n) for n in names(Main; all = true) if occursin(called, String(n)) && hasmethod(getglobal(Main, n), Tuple{})];
     by = f -> which(f, Tuple{}).line)
+
+# ---- Programs that leave: `x001()` and so on, which end with `exit(n)`. rc1 runs each in a process of its own.
+
+const DIDNT_LEAVE = 99
+function run_leaving(name)
+    plain_streams()
+    yield()
+    Base.invokelatest(getglobal(Main, Symbol(name)))
+    ccall(:_exit, Cvoid, (Cint,), DIDNT_LEAVE)
+end
+function leaves_natively(p::Program, file)
+    paths = outputs()
+    done = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --startup-file=no --threads=1,0 $(@__FILE__) --leave $file $(nameof(p.f))`), stdout = paths[1], stderr = paths[2]))
+    wrote = map(read, paths)
+    foreach(rm, paths)
+    done.exitcode, wrote
+end
+
+"The same with the toy, which runs the hooks of this process, and then puts them back."
+function leaves!(p::Program)
+    hooks = Base.atexit_hooks
+    start, size = hooks.ref, hooks.size
+    kept = copy(start.mem)
+    K.MAY_LEAVE[] = true
+    try
+        return toy!(p)
+    finally
+        K.MAY_LEAVE[] = false
+        for i in eachindex(kept)
+            isassigned(kept, i) ? (start.mem[i] = kept[i]) : isassigned(start.mem, i) && Base._unsetindex!(start.mem, i)
+        end
+        setfield!(hooks, :ref, start)
+        setfield!(hooks, :size, size)
+        setglobal!(Base, :_atexit_hooks_finished, false)
+    end
+end
+
+function try_leaving!(p::Program, file)
+    p.why = try
+        ran(which(p.f, Tuple{}))
+        leaves!(p)       # to see what it needs
+        # only the program's own: `Base`'s hooks count in a table each time how often it was changed
+        looked_at = [(m, n) for (m, n) in names_in([p]) if of_programs(m) && has_value(m, n) && writable(at_first(getglobal, m, n))]
+        before = snapshot(looked_at)
+        ended, wrote = leaves!(p)
+        status, p.wrote = leaves_natively(p, file)
+        p.ended = false, K.Left(status)
+        foreach(ran, p.trace.methods)
+        p.note = !(ended[2] isa K.Left) ? "the toy doesn't leave" : ended[2].status != status ? string("the toy leaves with ", ended[2].status) :
+            p.wrote != wrote ? "the toy writes otherwise" : ""
+        same(before, snapshot(looked_at)) ? "" : "it changes a global"
+    catch e
+        e isa Union{NoPlace,K.Stop} || rethrow()
+        first(split(sprint(showerror, e), '\n'))
+    end
+end
 "The three streams as plain files. rc1 makes others, by what the shell gives it, which hold pointers. What a program writes is the same."
 plain_streams() = foreach((name, n) -> setglobal!(Base, name, Base.Filesystem.File(RawFD(n))), (:stdin, :stdout, :stderr), 0:2)
 
@@ -1109,9 +1174,10 @@ end
 
 function batch(file, outdir)
     programs = [Program(f) for f in tests()]
-    isempty(programs) && error(file, " defines no function of no argument that's called t and a number")
+    isempty(programs) && isempty(tests(r"^x\d+$")) && error(file, " defines no function of no argument that's called t and a number")
     source = readlines(file)
     plain_streams()
+    filter!(writable, Base.atexit_hooks)       # without the one that ends the profiler's own task
     begin_the_world()
     begin_with_the_known()
     foreach(programs) do p
@@ -1127,6 +1193,9 @@ function batch(file, outdir)
         end
     end
     settle!(programs)
+    leaving = [Program(f) for f in tests(r"^x\d+$")]
+    foreach(p -> try_leaving!(p, file), leaving)
+    append!(programs, leaving)
 
     kept, skipped = filter(p -> p.why == "", programs), filter(p -> p.why != "", programs)
     function said(p)
@@ -1138,16 +1207,17 @@ function batch(file, outdir)
     end
     bytes_of(xs) = isempty(xs) ? "[]" : string("(", join(map(Int, xs), " ∷ "), " ∷ [])")
     wrote(p) = string(bytes_of(p.wrote[1]), ", ", bytes_of(p.wrote[2]))
-    calls = [(val(p.f), val(p.ended[2]), wrote(p), said(p)) for p in kept if !p.ended[1]]
+    calls = [(val(p.f), val(p.ended[2]), wrote(p), said(p)) for p in kept if !p.ended[1] && !(p.ended[2] isa K.Left)]
+    exits = [(val(p.f), p.ended[2].status, wrote(p), said(p)) for p in kept if p.ended[2] isa K.Left]
     throws = [(val(p.f), what_threw(p.ended[2]), wrote(p), string(said(p), ", threw ", plainly(typeof(p.ended[2])))) for p in kept if p.ended[1]]
-    g = gather(kept, Any[x for c in [calls; throws] for x in c[1:2]])
+    g = gather(kept, Any[x for c in [calls; throws; exits] for x in c[1:2]])
 
     name = string(join(uppercasefirst.(split(first(splitext(basename(file))), r"[^A-Za-z0-9]+"))), "Image")
     reasons = [string(nameof(p.f), ": ", p.why) for p in skipped]
     pairs(xs) = [(string("(", whole(a), ", ", whole(b), ", ", w, ")"), string(i - 1, " ", note)) for (i, (a, b, w, note)) in enumerate(xs)]
     write_file(joinpath(outdir, name * ".antt"), g, function (io)
             println(io, "-- Small programs and how they end in Julia 1.14.0-rc1, as data: `image` is what all of them need. `calls` has each function with")
-            println(io, "-- its answer, and `throws` each function that throws, with the exception, where a gap is what can't be compared. Then what it writes to the")
+            println(io, "-- its answer, `throws` each that throws, with the exception, where a gap is what can't be compared, and `leavers` each that leaves, with its status. Then what it writes to the")
             println(io, "-- streams 1 and 2. None takes an argument. The steps are the toy's. `without_method` are the calls for which rc1 has no method.")
             println(io, "-- Written by tools/export.jl --batch from ", basename(file), ": ", length(calls), " calls and ", length(throws), " throws.")
             isempty(skipped) || println(io, "-- Programs that are left out:")
@@ -1155,8 +1225,9 @@ function batch(file, outdir)
         end, function (io)
             a_list(io, "pub calls", "(Val × Val × List ℕ × List ℕ)", pairs(calls))
             a_list(io, "pub throws", "(Val × Val × List ℕ × List ℕ)", pairs(throws))
+            a_list(io, "pub leavers", "(Val × ℕ × List ℕ × List ℕ)", pairs(exits))
         end)
-    report(name, g, string(length(calls), " calls, ", length(throws), " throws, ", length(skipped), " programs left out"))
+    report(name, g, string(length(calls), " calls, ", length(throws), " throws, ", isempty(exits) ? "" : string(length(exits), " exits, "), length(skipped), " programs left out"))
     foreach(l -> println("  ", l), reasons)
 end
 
@@ -1165,6 +1236,7 @@ function main(args...)
     # a program's own name is all that the image says of where it lies
     Base.include_string(Main, read(program, String), basename(program))
     args[1] == "--alone" && return Base.invokelatest(run_alone)
+    args[1] == "--leave" && return Base.invokelatest(run_leaving, args[3])
     args[1] == "--batch" ? Base.invokelatest(batch, args[2:end]...) : Base.invokelatest(one, args...)
     nothing
 end

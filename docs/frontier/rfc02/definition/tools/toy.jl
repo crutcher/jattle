@@ -59,6 +59,13 @@ struct Stop <: Exception
 end
 Base.showerror(io::IO, e::Stop) = print(io, e.why)
 
+"A program has left, with this status. It may only do so if `MAY_LEAVE`, since its last hooks are those of this very process."
+struct Left <: Exception
+    status::Int
+end
+Base.showerror(io::IO, e::Left) = print(io, "the program exits")
+const MAY_LEAVE = Ref(false)
+
 "What all tasks of a run share."
 mutable struct Run
     watch::Any                      # called before each step, with the state
@@ -374,7 +381,10 @@ function foreign_call!(st, fr, s::Expr)
     c === :jl_eval_thunk && return enter_thunk!(st, args[2])
     c === :jl_get_tls_world_age && return store!(fr, fr.world)
     c === :verne_event && throw(Stop("no task can go on before something happens outside"))
-    c in (:jl_exit, :verne_exit) && throw(Stop("the program exits"))
+    if c in (:jl_exit, :verne_exit)
+        MAY_LEAVE[] || throw(Stop("the program exits"))
+        return c === :jl_exit ? call!(st, fr, P.exit_program, args, fr.world) : throw(Left(args[1]))
+    end
     key = (name isa Ptr ? Ptr : name, ret, types, s.args[4], s.args[5])
     wrapper = get!(WRAPPERS, key) do
         names = [Symbol(:a, i) for i in 1:n]

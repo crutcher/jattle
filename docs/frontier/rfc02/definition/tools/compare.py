@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Runs many small programs on the definition, in the checker, and compares how each ends, and what it writes, with rc1.
 
-    tools/compare.py PROGRAMS.jl WORKDIR [PART]     PROGRAMS.jl has functions `t001()`, `t002()`, ..., and whatever they need
+    tools/compare.py PROGRAMS.jl WORKDIR [PART]     PROGRAMS.jl has functions `t001()`, `t002()`, ..., and whatever they need;
+                                                    a program that leaves with `exit(n)` is called `x001()` and so on
 
 The programs are split into parts of 20, which are exported and run side by side, 6 at a time (NPROC). PART picks one of them, from 1.
 The definition is the one around this file, or the folder that DEFINITION names, such as a commit written out with `git archive`.
@@ -30,7 +31,7 @@ def run(cmd, cwd, limit, out=None):
         return -1, "", "no answer in %d s" % limit
 
 # ---- the parts: what isn't a program goes into each
-chunks = re.split(r"(?m)^(?=(?:function )?t\d+\()", source.read_text())
+chunks = re.split(r"(?m)^(?=(?:function )?[tx]\d+\()", source.read_text())
 def split_tail(c):       # lines after a one-line program, up to the next, belong to all parts
     lines = c.split("\n")
     if lines[0].startswith("function"):
@@ -65,13 +66,13 @@ ENV = dict(os.environ, ANTT_CACHE_DIR=str(work / "cache"))
 ANTT = os.environ.get("ANTT", os.path.expanduser("~/.local/share/rattle-toolchains/3237c149/antt"))
 
 EXPORTER = "".join((D / f).read_text() for f in ("tools/export.jl", "tools/toy.jl", "tools/known.txt", "prelude/Prelude.jl"))
-RUNNER = '''from Prim.Native.Nat use ℕ, suc, zero, ◌*◌
-from native.Bool use leb
+RUNNER = '''from Prim.Native.Nat use ℕ, suc, zero, ◌%%◌, ◌*◌
+from native.Bool use eqb, leb
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from julia.State use
-    Cell, Datum, Ending, Request, State, Text, Ty, Val, Vals, answers, bytes, clock, empty, entropy, event, gap, more, named, number, only, quiet, read,
+    Cell, Datum, Ending, Request, State, Text, Ty, Val, Vals, answers, bytes, clock, empty, entropy, event, exits, gap, more, named, number, only, quiet, read,
     ref, returned, struct, system, type, typ, uncaught, write
 from julia.Known use String
 from julia.Types use alike, given, same_ty, same_val
@@ -83,7 +84,7 @@ from julia.Run use booted
 from julia.Step use move
 from julia.Meaning use view
 from julia.Driven use asked
-from many.%(name)sImage use calls, image, throws, without_method
+from many.%(name)sImage use calls, image, leavers, throws, without_method
 
 -- ---- The judge: ours. But where it finds no method, the image may only lack it. There is none if rc1 has said so, or if the image has one that is
 -- younger than the world that was asked about, for it has all that match.
@@ -191,7 +192,11 @@ thrown s _ w = false
 abbrev Report : Type 0
 Report = ℕ × ℕ × Option Ending × Text × Text
 
-abbrev report : (State → Ending → Val → Bool) → Option (Val × Val × List ℕ × List ℕ) → Report
+abbrev left : State → Ending → ℕ → Bool
+left s (exits n) m = eqb (n %% 256) m  -- the system keeps no more of it
+left s _ m = false
+
+abbrev report : {A : Type 0} → (State → Ending → A → Bool) → Option (Val × A × List ℕ × List ℕ) → Report
 report is none = (0, 0, none, [], [])
 report is (some (f, v, out, err)) = told (play %(moves)d 0 [] [] (booted image f []))
   where
@@ -213,7 +218,7 @@ def readable(t):         # lists of byte numbers as text, the rest on one line
 
 def listed(s, part):     # the notes of a list in the image: number -> program
     i = s.index("\n%s = [" % part); t = s[i:]; t = t[:t.index("\n]")] if not t.startswith("\n%s = []" % part) else ""
-    return len(re.findall(r"\n  \(", t)), dict((int(a), b) for a, b in re.findall(r"--  ?(\d+) (t\d+.*)", t))
+    return len(re.findall(r"\n  \(", t)), dict((int(a), b) for a, b in re.findall(r"--  ?(\d+) ([tx]\d+.*)", t))
 
 def one_part(p):
     n, progs = p
@@ -229,18 +234,18 @@ def one_part(p):
     image = project / "src" / f"{name}Image.antt"
     if code == 0 and image.exists(): kept.write_text(key)
     if code != 0 or not image.exists(): return name, 0, 0, len(progs), [f"{name}: not exported ({err.strip().splitlines()[0][:200] if err.strip() else code})"], []
-    left = [l.strip() for l in out.splitlines() if re.match(r"\s+t\d+", l)]
+    left = [l.strip() for l in out.splitlines() if re.match(r"\s+[tx]\d+", l)]
     as_term = lambda t: "(" + " ∷ ".join(map(str, t.encode())) + " ∷ [])"
     now = int.from_bytes(__import__("struct").pack(">d", 1.8e9), "big")
     s = image.read_text(); terms = []
     runner = RUNNER % dict(name=name, moves=MOVES, now=now, time=as_term("time"), missing=as_term("this image has no method for the call, and rc1 may have one"))
     notes = {}
-    for part, f in (("calls", "right"), ("throws", "thrown")):
+    for part, f in (("calls", "right"), ("throws", "thrown"), ("leavers", "left")):
         k, notes[part] = listed(s, part)
         for i in range(k):
             terms.append(f"{part}_{i}"); runner += f"\nabbrev pub {part}_{i} : Report\n{part}_{i} = report {f} (nth {part} {i})\n"
     (project / "src" / f"Run{name}.antt").write_text(runner)
-    return name, sum(listed(s, x)[0] for x in ("calls", "throws")), terms, len(progs), left, notes
+    return name, sum(listed(s, x)[0] for x in ("calls", "throws", "leavers")), terms, len(progs), left, notes
 
 KINDS = {"as in rc1": 0, "end otherwise": 0, "write otherwise": 0, "stop and say why": 0, "aren't over after the moves": 0, "no answer in time": 0}
 def judge(out):          # what the checker printed for one program: its kind, and what to show
