@@ -1,0 +1,159 @@
+//! `jl_macroexpand` (ast.c): the macro calls of an expression worked out, as `macroexpand` and `@macroexpand` show them. The names of
+//! a macro's own variables are the business of rc1's old lowerer, written in Scheme, which isn't here: an expansion that needs them
+//! stops.
+
+use crate::kernel::{K, R};
+use crate::mem::Val;
+use crate::not_supported;
+
+/// The macros that an expression is inside of: for each, its module.
+type Scope = Vec<u64>;
+
+impl K {
+    pub fn macroexpand(&mut self, x: u64, module: u64, recursive: bool, in_place: bool, names: bool) -> R<Val> {
+        let x = if in_place { x } else { self.copy_ast(x)? };
+        let x = self.expand_macros(x, module, &Vec::new(), !recursive)?;
+        if names && self.has_scope(x) {
+            not_supported!("`macroexpand` of a macro with names of its own");
+        }
+        Ok(self.unbox(x))
+    }
+
+    fn head(&self, x: u64) -> String {
+        if self.tag(x) == self.known.expr { self.symbol_text(self.mem.ld(x)) } else { String::new() }
+    }
+
+    fn expr_args(&self, x: u64) -> Vec<u64> {
+        self.vector_items(self.mem.ld(x + 8))
+    }
+
+    fn set_expr_arg(&mut self, x: u64, i: usize, v: u64) {
+        let data = self.mem.ld(self.mem.ld(x + 8));
+        self.mem.st(data + 8 * i as u64, v);
+    }
+
+    fn new_expr(&mut self, head: &str, args: &[u64]) -> R<u64> {
+        let s = self.sym(head);
+        let v = self.vector_any(args)?;
+        let x = self.mem.alloc(self.known.expr, 16);
+        self.mem.st(x, s);
+        self.mem.st(x + 8, v);
+        Ok(x)
+    }
+
+    fn has_scope(&self, x: u64) -> bool {
+        let h = self.head(x);
+        h == "hygienic-scope" || h == "escape" || h.len() > 0 && h != "inert" && self.expr_args(x).iter().any(|a| self.has_scope(*a))
+    }
+
+    /// `need_esc_node`: whether names, or effects, may be in it.
+    fn needs_escape(&self, x: u64) -> bool {
+        let h = self.head(x);
+        if h.len() > 0 {
+            return !["inert", "leave", "core", "line", "lineinfo", "meta", "boundscheck", "inline", "noinline"].contains(&h.as_str());
+        }
+        let t = self.tag(x);
+        t == self.known.symbol || t == self.known.globalref || ["GotoNode", "GotoIfNot", "ReturnNode", "PiNode", "PhiNode", "PhiCNode", "UpsilonNode", "NewvarNode", "CodeInfo"].contains(&self.show(t).as_str())
+    }
+
+    fn expand_macros(&mut self, x: u64, module: u64, scope: &Scope, one: bool) -> R<u64> {
+        let h = self.head(x);
+        let h = h.as_str();
+        if h == "" || h == "inert" || h == "module" || h == "toplevel" || h == "meta" {
+            return Ok(x);
+        }
+        let args = self.expr_args(x);
+        if h == "quote" && args.len() == 1 {
+            not_supported!("`macroexpand` of a quoted expression");
+        }
+        if h == "hygienic-scope" && args.len() >= 2 {
+            let mut inner = scope.clone();
+            inner.push(args[1]);
+            let a = self.expand_macros(args[0], module, &inner, one)?;
+            if self.head(a) == "escape" && !self.needs_escape(self.expr_args(a)[0]) {
+                return Ok(self.expr_args(a)[0]);
+            }
+            if !self.needs_escape(a) {
+                return Ok(a);
+            }
+            if a != args[0] {
+                self.set_expr_arg(x, 0, a);
+            }
+            return Ok(x);
+        }
+        if h == "macrocall" {
+            let within = match scope.last() {
+                Some(m) => *m,
+                None => module,
+            };
+            let (r, of, line) = self.call_macro(&args, module, within)?;
+            if !self.needs_escape(r) {
+                return Ok(r);
+            }
+            let mut inner = scope.clone();
+            let wrap = self.head(r) != "escape";
+            let mut r = if wrap { r } else { self.expr_args(r)[0] };
+            r = self.copy_ast(r)?;
+            if wrap {
+                inner.push(of);
+            }
+            if !one {
+                r = self.expand_macros(r, module, &inner, one)?;
+            }
+            if wrap && self.needs_escape(r) {
+                return if self.head(r) == "escape" { Ok(self.expr_args(r)[0]) } else { self.new_expr("hygienic-scope", &[r, of, line]) };
+            }
+            return Ok(r);
+        }
+        if h == "do" && args.len() == 2 && self.head(args[0]) == "macrocall" {
+            // the function that `do` makes comes first
+            let mut call = self.expr_args(args[0]);
+            call.insert(2, args[1]);
+            let call = self.new_expr("macrocall", &call)?;
+            return self.expand_macros(call, module, scope, one);
+        }
+        let mut inner = scope.clone();
+        if h == "escape" {
+            inner.pop();
+        }
+        for (i, a) in args.iter().enumerate() {
+            let b = self.expand_macros(*a, module, &inner, one)?;
+            if b != *a {
+                self.set_expr_arg(x, i, b);
+            }
+        }
+        Ok(x)
+    }
+
+    /// `jl_invoke_julia_macro`: what a macro makes of its arguments, the module that it was written in, and the line it was given.
+    fn call_macro(&mut self, args: &[u64], module: u64, within: u64) -> R<(u64, u64, u64)> {
+        if args.len() < 2 {
+            return Err(self.error("macrocall: too few arguments (expected 3)"));
+        }
+        let line = if self.tag(args[1]) == self.known.linenumbernode {
+            args[1]
+        } else {
+            let l = self.mem.alloc(self.known.linenumbernode, 16);
+            self.mem.st(l + 8, self.roots.nothing);
+            l
+        };
+        let s = self.sym("_toplevel_eval");
+        let core = self.obj(self.roots.core);
+        let eval = self.get_global(core, s, self.world)?;
+        let (m, name) = (self.obj(within), self.unbox(args[0]));
+        let f = self.call_julia(eval, &[m, name], self.world)?;
+        let mut given = vec![self.obj(line), self.obj(module)];
+        let mut types = vec![f.t, self.known.linenumbernode, self.known.module];
+        for a in &args[2..] {
+            let v = self.unbox(*a);
+            given.push(v);
+            types.push(if self.is_type(*a) { self.type_egal(*a)? } else { v.t });
+        }
+        let of = match self.choose(&types, self.world)? {
+            crate::dispatch::Choice::Found(m, _) => self.mem.ld(m + 8),
+            _ => return Err(self.method_error(f, &given, self.world)),
+        };
+        let r = self.call_julia(f, &given, self.world)?;
+        Ok((self.boxed(r), of, line))
+    }
+}

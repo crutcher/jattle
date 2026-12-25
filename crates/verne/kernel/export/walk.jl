@@ -398,12 +398,20 @@ function unicode_tables()
 end
 function operator_table()
     out = Any[]
-    seen = Set{Symbol}()
+    seen = Set{Symbol}(); dotted = Symbol[]
     kinds = Symbol[Symbol(string(k)) for k in values(Base.JuliaSyntax._kind_int_to_str)]
     for s in Iterators.flatten((kinds, names(Base; all = true), names(Core; all = true)))
         s in seen && continue
         push!(seen, s)
         occursin('\0', string(s)) && continue
+        # and its dotted form, which is a name of its own
+        Base.isoperator(s) && !startswith(string(s), ".") && push!(dotted, Symbol(".", s))
+        row = Int(Base.isoperator(s)) | Int(ccall(:jl_is_syntactic_operator, Cint, (Cstring,), s)) << 1 | Int(Base.operator_precedence(s)) << 8
+        row & 3 == 0 || push!(out, s, row)
+    end
+    for s in dotted
+        s in seen && continue
+        push!(seen, s)
         row = Int(Base.isoperator(s)) | Int(ccall(:jl_is_syntactic_operator, Cint, (Cstring,), s)) << 1 | Int(Base.operator_precedence(s)) << 8
         row & 3 == 0 || push!(out, s, row)
     end
@@ -542,6 +550,11 @@ function write_image(path::String, extra::Vector{Any} = Any[])
     GC.enable(false)
     # tasks that Julia's start left in the queue get to where they wait for the outside
     while !isempty(Base.workqueue_for(1)); yield(); end
+    # each thread's scheduler task is made when it is first needed
+    let once = Base.get_sched_task
+        @atomic :release once.ss = Core.AtomicMemory{UInt8}(undef, 0)
+        @atomic :release once.xs = typeof(once.xs)(undef, 0)
+    end
     # Julia's own hook for the end that closes its profiler's channel to the outside, which no kernel has
     filter!(f -> !startswith(string(nameof(typeof(f))), "#start_profile_listener"), Base.atexit_hooks)
     # the packages that are loaded: `using` finds them in the image, by a table that Base has for the purpose
@@ -558,6 +571,13 @@ function write_image(path::String, extra::Vector{Any} = Any[])
     tables = Any[unicode_tables(), operator_table(), (), generated_bodies(), Base.JLOptions(), inferred_types()]
     more = UInt64[visit(address(x)) for x in tables]
     push!(keep, tables)
+    drain()
+    # the option strings that name rc1 itself, which `julia_cmd` puts together
+    options = Base.JLOptions()
+    for name in (:julia_bindir, :julia_bin, :image_file, :cpu_target)
+        text = unsafe_string(getfield(options, name)); push!(keep, text)
+        put!(more[5], fieldoffset(Base.JLOptions, Base.fieldindex(Base.JLOptions, name)) ÷ 8, visit(address(text)) + 8)
+    end
     drain()
     before = length(words)
     cache = inference_cache()

@@ -58,7 +58,9 @@ functions! {
     ExitOnSigint "jl_exit_on_sigint", CoverageEnabled "jl_coverage_enabled_for", ModuleNextCounter "jl_module_next_counter",
     GetEdition "jl_get_module_edition", SetEdition "jl_set_module_edition", BeginModule "jl_begin_new_module", EndModule "jl_end_new_module",
     FieldIndex "jl_field_index", CpuWake "jl_cpu_wake", CpuPause "jl_cpu_pause", PrecompileReplace "jl_set_precompile_field_replace", IoLock "jl_iolock_begin", TestFailure "jl_test_failure_breakpoint", IoUnlock "jl_iolock_end", CallInTypeinfWorld "jl_call_in_typeinf_world", MatchingMethods "jl_matching_methods",
-    MethodDisable "jl_method_table_disable",
+    MethodDisable "jl_method_table_disable", MethodTable "jl_method_get_table", Macroexpand "jl_macroexpand", Strerror "strerror",
+    TmpDir "uv_os_tmpdir", GcCollect "jl_gc_collect", NewWeakRef "jl_gc_new_weakref_th", EnterThreads "jl_enter_threaded_region",
+    ExitThreads "jl_exit_threaded_region", InThreads "jl_in_threaded_region",
     GfInvokeWorlds "jl_gf_invoke_lookup_worlds", MethtableLookup "jl_methtable_lookup", GetLinfo "jl_specializations_get_linfo",
     LinfoLookup "jl_specializations_lookup", StructEquiv "jl_types_struct_equiv", Memrchr "memrchr", GetBacktrace "jl_get_backtrace",
     TypeMorespecific "jl_type_morespecific", PtrToArray1d "jl_ptr_to_array_1d", WidenDiagonal "jl_widen_diagonal", IsDebugbuild "jl_is_debugbuild", TypeHash "jl_type_hash",
@@ -106,6 +108,51 @@ functions! {
     ArgumentDatatype "jl_argument_datatype", ArgumentTypename "jl_argument_datatypename", IstopMod "jl_istopmod", HasConcreteSubtype "jl_has_concrete_subtype", CompressIr "jl_compress_ir", EvalGlobalref "jl_eval_globalref", Argnames "jl_uncompress_argnames", Homedir "uv_os_homedir", MethodMorespecific "jl_method_morespecific", FillStructv "jl_new_structv",
 }
 
+/// `strerror`, by number, as glibc has it in English.
+const ERRORS: [&str; 41] = [
+    "Success",
+    "Operation not permitted",
+    "No such file or directory",
+    "No such process",
+    "Interrupted system call",
+    "Input/output error",
+    "No such device or address",
+    "Argument list too long",
+    "Exec format error",
+    "Bad file descriptor",
+    "No child processes",
+    "Resource temporarily unavailable",
+    "Cannot allocate memory",
+    "Permission denied",
+    "Bad address",
+    "Block device required",
+    "Device or resource busy",
+    "File exists",
+    "Invalid cross-device link",
+    "No such device",
+    "Not a directory",
+    "Is a directory",
+    "Invalid argument",
+    "Too many open files in system",
+    "Too many open files",
+    "Inappropriate ioctl for device",
+    "Text file busy",
+    "File too large",
+    "No space left on device",
+    "Illegal seek",
+    "Read-only file system",
+    "Too many links",
+    "Broken pipe",
+    "Numerical argument out of domain",
+    "Numerical result out of range",
+    "Resource deadlock avoided",
+    "File name too long",
+    "No locks available",
+    "Function not implemented",
+    "Directory not empty",
+    "Too many levels of symbolic links",
+];
+
 /// A stream that the program may write to: the address of its C state inside its `IOStream`, and what isn't yet written out.
 pub struct Stream {
     pub at: u64,
@@ -117,6 +164,9 @@ pub struct Host {
     pub streams: Vec<Stream>,
     pub finalizers: Vec<(Val, Val)>,
     pub errno: u64,
+    /// Whether there are weak references, and how many threaded regions the program is in.
+    pub weak: bool,
+    pub threaded: u64,
     /// A word of zeros for C globals that the kernel never sets.
     pub zero: u64,
     /// Modules being defined, and those that have ended but wait for `__init__`.
@@ -137,7 +187,7 @@ pub struct Host {
 
 impl Host {
     pub fn new() -> Host {
-        Host { streams: Vec::new(), finalizers: Vec::new(), errno: 0, zero: 0, open_modules: Vec::new(), gensyms: 0, regexes: Vec::new(), answers: crate::answers::Answers::new(), files: Vec::new(), started: std::time::Instant::now(), instances: std::collections::HashMap::new(), ended_modules: Vec::new(), used: vec![0; NAMES.len()] }
+        Host { streams: Vec::new(), finalizers: Vec::new(), errno: 0, weak: false, threaded: 0, zero: 0, open_modules: Vec::new(), gensyms: 0, regexes: Vec::new(), answers: crate::answers::Answers::new(), files: Vec::new(), started: std::time::Instant::now(), instances: std::collections::HashMap::new(), ended_modules: Vec::new(), used: vec![0; NAMES.len()] }
     }
 
     pub fn flush(&mut self) {
@@ -663,15 +713,16 @@ impl K {
                 let t = self.pointer_type(self.tag(o))?;
                 Ok(self.pointer(t, o))
             }
-            // as `julia --threads=1,0` has it: one thread, in the default pool, and none that is interactive
+            // as rc1 starts: the program's own thread in the pool `:interactive`, and one in `:default`
             "jl_n_threads" | "jl_n_threadpools" | "jl_n_threads_per_pool" => {
                 let o = self.mem.alloc(self.known.int64, 16);
                 let int32 = self.pointer_type(self.known.int32)?;
                 match name {
-                    "jl_n_threads" => self.mem.stn(o, 4, 1),
+                    "jl_n_threads" => self.mem.stn(o, 4, 2),
                     "jl_n_threadpools" => self.mem.stn(o, 4, 2),
                     _ => {
                         self.mem.st(o, o + 8);
+                        self.mem.stn(o + 8, 4, 1);
                         self.mem.stn(o + 12, 4, 1);
                         let t = self.pointer_type(int32)?;
                         return Ok(self.pointer(t, o));
@@ -1170,6 +1221,64 @@ impl K {
             C::MatchingMethods => {
                 self.matching_methods(a[0].w, a[1].w, a[2].w as i32, a[3].w as u32 != 0, a[4].w, a[5].w, a[6].w, a[7].w)
             }
+            C::MethodTable => {
+                let own = self.mem.ld(a[0].w + 80);
+                Ok(self.obj(if own != 0 && own != self.roots.nothing { own } else { self.roots.method_table }))
+            }
+            C::Macroexpand => {
+                let x = self.boxed(a[0]);
+                self.macroexpand(x, a[1].w, a[2].w as u32 != 0, a[3].w as u32 != 0, a[4].w as u32 != 0)
+            }
+            C::Strerror => {
+                let s = match ERRORS.get(a[0].w as u32 as usize) {
+                    Some(s) => s.to_string(),
+                    None => not_supported!("the text of the system error {}", a[0].w as i32),
+                };
+                let s = self.string(s.as_bytes());
+                word(s.w + 8)
+            }
+            C::TmpDir => {
+                let dir = ["TMPDIR", "TMP", "TEMP", "TEMPDIR"].iter().filter_map(|n| std::env::var(n).ok()).next();
+                let mut dir = match dir { Some(d) => d, None => "/tmp".to_string() }.into_bytes();
+                if dir.len() > 1 && dir[dir.len() - 1] == b'/' {
+                    dir.pop();
+                }
+                let room = self.mem.ld(a[1].w);
+                if dir.len() as u64 >= room {
+                    self.mem.st(a[1].w, dir.len() as u64 + 1);
+                    // UV_ENOBUFS
+                    return word(-105i32 as u32 as u64);
+                }
+                self.mem.st(a[1].w, dir.len() as u64);
+                dir.push(0);
+                self.mem.put_bytes(a[0].w, &dir);
+                word(0)
+            }
+            C::GcCollect => {
+                // nothing is ever collected here, and only these two could tell. Base's own closures only give back what C lent.
+                let tells = self.host.finalizers.iter().any(|f| f.0.t >= self.image_end || { let t = self.show(f.0.t); !t.starts_with("Ptr") && t.matches('#').count() < 2 && !(t == "#close" && self.show(f.1.t) == "IOStream") });
+                if tells || self.host.weak {
+                    let names: Vec<String> = self.host.finalizers.iter().map(|f| self.show(f.0.t)).collect();
+                    not_supported!("a collection, with finalizers ({}) or weak references about", names.join(", "));
+                }
+                Ok(self.nothing())
+            }
+            C::NewWeakRef => {
+                self.host.weak = true;
+                let v = self.boxed(a[1]);
+                let r = self.mem.alloc(self.known.weakref, 8);
+                self.mem.st(r, v);
+                Ok(self.obj(r))
+            }
+            C::EnterThreads => {
+                self.host.threaded += 1;
+                Ok(self.nothing())
+            }
+            C::ExitThreads => {
+                self.host.threaded -= 1;
+                Ok(self.nothing())
+            }
+            C::InThreads => word(self.host.threaded),
             C::MethodDisable => {
                 if !self.remove_method(a[0].w)? {
                     let name = self.symbol_text(self.mem.ld(a[0].w));
@@ -1383,7 +1492,7 @@ impl K {
                     _ => Ok(self.nothing()),
                 }
             }
-            C::Threadid => word(0),
+            C::Threadid => word(self.run.tasks.thread),
             C::CopyAst => {
                 let v = self.copy_ast(a[0].w)?;
                 Ok(self.obj(v))

@@ -47,8 +47,12 @@ pub struct Tasks {
     pub waiting: Vec<Waiting>,
     /// The world in which each task was made.
     born: Vec<(u64, u64)>,
-    /// The thread of each task that has one.
-    threads: Vec<u64>,
+    /// rc1 starts with two threads: the program's, in the pool `:interactive`, and one in `:default` for `Threads.@spawn`. Here one
+    /// runs at a time, and the other goes on wherever a task waits. Which of the two runs, the thread of each task that has one, and
+    /// the pool of each task but the first.
+    pub thread: u64,
+    threads: Vec<(u64, u64)>,
+    pools: Vec<(u64, u64)>,
     /// The task that `jl_switch` is to go to.
     next: u64,
     pub switching: bool,
@@ -63,7 +67,9 @@ impl Tasks {
         Tasks {
             waiting: Vec::new(),
             born: Vec::new(),
+            thread: 0,
             threads: Vec::new(),
+            pools: Vec::new(),
             next: 0,
             switching: false,
             current: 0,
@@ -116,7 +122,74 @@ impl K {
         }
         let world = self.run.cur.world;
         self.run.tasks.born.push((t, world));
+        let pool = self.pool_of(parent);
+        self.run.tasks.pools.push((t, pool));
         Ok(self.obj(t))
+    }
+
+    fn pool_of(&self, t: u64) -> u64 {
+        self.run.tasks.pools.iter().find(|p| p.0 == t).map_or(0, |p| p.1)
+    }
+
+    fn thread_of(&self, t: u64) -> Option<u64> {
+        if t == self.roots.task {
+            return Some(0);
+        }
+        match self.run.tasks.threads.iter().find(|p| p.0 == t) {
+            Some(p) => Some(p.1),
+            None if t == self.current_task() => Some(self.run.tasks.thread),
+            None => None,
+        }
+    }
+
+    /// Notes which thread the running task is on, before the other one gets its turn.
+    fn stay(&mut self) {
+        let t = self.current_task();
+        if t != self.roots.task && self.run.tasks.threads.iter().all(|p| p.0 != t) {
+            let n = self.run.tasks.thread;
+            self.run.tasks.threads.push((t, n));
+        }
+    }
+
+    /// The next task in a thread's queue, by Base's own function.
+    fn pop_task(&mut self, pop: Val, thread: u64) -> R<Option<Val>> {
+        let queue = self.task_queue(thread)?;
+        let world = self.run.cur.world;
+        self.stay();
+        let before = std::mem::replace(&mut self.run.tasks.thread, thread);
+        let t = self.call_julia(pop, &[queue], world)?;
+        if t.t == self.known.task {
+            return Ok(Some(t));
+        }
+        self.run.tasks.thread = before;
+        Ok(None)
+    }
+
+    fn task_queue(&mut self, thread: u64) -> R<Val> {
+        let name = self.sym("workqueue_for");
+        let base = self.obj(self.roots.base);
+        let world = self.run.cur.world;
+        let of = self.get_global(base, name, world)?;
+        let id = self.int(thread + 1);
+        self.call_julia(of, &[id], world)
+    }
+
+    /// Where a task waits, the other thread has its turn, if it has something to do.
+    fn take_turns(&mut self) -> R<()> {
+        if !self.run.tasks.threads.iter().any(|t| t.1 == 1) {
+            return Ok(());
+        }
+        let other = 1 - self.run.tasks.thread;
+        let queue = self.task_queue(other)?;
+        let name = self.sym("isempty");
+        let base = self.obj(self.roots.base);
+        let world = self.run.cur.world;
+        let empty = self.get_global(base, name, world)?;
+        if self.call_julia(empty, &[queue], world)?.w == 0 {
+            self.stay();
+            self.run.tasks.thread = other;
+        }
+        Ok(())
     }
 
     pub fn task_function(&mut self, f: C, a: &[Val], ret: u64) -> R<Val> {
@@ -135,17 +208,23 @@ impl K {
                 Ok(self.nothing())
             }
             C::GetTaskTid => {
-                let on = a[0].w == self.current_task() || a[0].w == self.roots.task || self.run.tasks.threads.contains(&a[0].w);
-                word(if on { 0 } else { 0xffff })
+                word(match self.thread_of(a[0].w) {
+                    Some(n) => n,
+                    None => 0xffff,
+                })
             }
             C::SetTaskTid => {
-                if a[1].w as u32 != 0 {
-                    not_supported!("a second thread");
+                let to = a[1].w as u32 as u64;
+                if to > 1 {
+                    not_supported!("a third thread");
                 }
-                if !self.run.tasks.threads.contains(&a[0].w) {
-                    self.run.tasks.threads.push(a[0].w);
+                match self.thread_of(a[0].w) {
+                    Some(n) => word((n == to) as u64),
+                    None => {
+                        self.run.tasks.threads.push((a[0].w, to));
+                        word(1)
+                    }
                 }
-                word(1)
             }
             C::Exit => Err(Stop::Exit(a[0].w as i32)),
             C::FinalizeNow => {
@@ -164,17 +243,32 @@ impl K {
             C::InFinalizer => word(self.run.finalizing as u64),
             // the ones that weren't started yet are still among the newborn
             C::IsTaskStarted => word(!self.run.tasks.born.iter().any(|b| b.0 == a[0].w) as u64),
-            C::GetTaskPool | C::ThreadPoolId => word(1),
-            C::SetTaskPool => word((a[1].w as u8 == 1) as u64),
-            C::WakeupThread | C::ProcessEvents => word(0),
+            C::GetTaskPool => word(self.pool_of(a[0].w)),
+            C::ThreadPoolId => word(if a[0].w as u16 > 1 { 0xff } else { a[0].w as u16 as u64 }),
+            C::SetTaskPool => {
+                let to = a[1].w as u8 as u64;
+                if to > 1 {
+                    return word(0);
+                }
+                self.run.tasks.pools.retain(|p| p.0 != a[0].w);
+                self.run.tasks.pools.push((a[0].w, to));
+                word(1)
+            }
+            C::ProcessEvents => {
+                self.take_turns()?;
+                word(0)
+            }
+            C::WakeupThread => word(0),
             C::WakeupPool | C::SigatomicBegin | C::SigatomicEnd => Ok(self.nothing()),
             C::TaskGetNext => {
-                let world = self.run.cur.world;
-                let t = self.call_julia(a[0], &[a[1]], world)?;
-                if t.t != self.known.task {
-                    gave_up!("every task waits, and nothing outside is waited for");
+                let me = self.run.tasks.thread;
+                if let Some(t) = self.pop_task(a[0], me)? {
+                    return Ok(t);
                 }
-                Ok(t)
+                match self.pop_task(a[0], 1 - me)? {
+                    Some(t) => Ok(t),
+                    None => gave_up!("every task waits, and nothing outside is waited for"),
+                }
             }
             _ => not_supported!("a C function about tasks"),
         }
@@ -288,6 +382,11 @@ impl K {
             };
             self.run.tasks.waiting.push(w);
         }
+        match self.thread_of(new) {
+            Some(n) if n != self.run.tasks.thread => not_supported!("a switch to a task of the other thread"),
+            _ => {}
+        }
+        self.stay();
         self.run.tasks.current = new;
         self.run.tasks.next = 0;
         if let Some(i) = self.run.tasks.waiting.iter().position(|w| w.task == new) {
