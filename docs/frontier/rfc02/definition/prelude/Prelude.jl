@@ -29,43 +29,47 @@ function splat(iterate, f, args...)
     return Core._apply_iterate(iterate, f, all)
 end
 
-# modifyfield!, modifyglobal! and memoryrefmodify!: read, call, and write if nothing has changed meanwhile
+# modifyfield!, modifyglobal! and memoryrefmodify!: read, call, and write if nothing has changed meanwhile. The pair has the place's type
 function modify_field(x, name, op, v, order)
+    T = Core.fieldtype(Core.typeof(x), name)
     old = Core.getfield(x, name, order)
     while true
         new = op(old, v)
         r = Core.replacefield!(x, name, old, new, order, order)
-        Core.getfield(r, 2) && return Pair{Any, Any}(old, new)
+        Core.getfield(r, 2) && return Pair{T, T}(old, new)
         old = Core.getfield(r, 1)
     end
 end
 
 function modify_memory(ref, op, v, order, boundscheck)
+    T = Core._svec_ref(Core.typeof(ref).parameters, 2)
     old = Core.memoryrefget(ref, order, boundscheck)
     while true
         new = op(old, v)
         r = Core.memoryrefreplace!(ref, old, new, order, order, boundscheck)
-        Core.getfield(r, 2) && return Pair{Any, Any}(old, new)
+        Core.getfield(r, 2) && return Pair{T, T}(old, new)
         old = Core.getfield(r, 1)
     end
 end
 
 function modify_global(m, name, op, v)
+    T = Core.get_binding_type(m, name)
     old = Core.getglobal(m, name)
     while true
         new = op(old, v)
         r = Core.replaceglobal!(m, name, old, new)
-        Core.getfield(r, 2) && return Pair{Any, Any}(old, new)
+        Core.getfield(r, 2) && return Pair{T, T}(old, new)
         old = Core.getfield(r, 1)
     end
 end
 
 function modify_pointer(p, op, v, order)
+    T = Core._svec_ref(Core.typeof(p).parameters, 1)
     old = Core.Intrinsics.atomic_pointerref(p, :sequentially_consistent)
     while true
         new = op(old, v)
         r = Core.Intrinsics.atomic_pointerreplace(p, old, new, :sequentially_consistent, :sequentially_consistent)
-        Core.getfield(r, 2) && return Pair{Any, Any}(old, new)
+        Core.getfield(r, 2) && return Pair{T, T}(old, new)
         old = Core.getfield(r, 1)
     end
 end
@@ -73,15 +77,16 @@ end
 # A task from its first move to its last: call its function, keep the result, and let `Base` wake whoever waits for it. `Base`'s hook then
 # runs something else for ever, so this never comes back.
 function start_task(t::Task)
-    failed = t._isexception         # scheduled with an error, before it ever ran
-    result = t.result
-    if !failed
-        try
-            result = Core.isdefined(t, :invoked) ? Core.invoke(t.code, Core.getfield(t, :invoked)) : t.code()
-        catch e
-            failed = true
-            result = e
-        end
+    note(t, 1, true)
+    failed = false
+    result = nothing
+    try
+        t._isexception && throw(t.result)         # scheduled with an error, before it ever ran
+        result = Core.isdefined(t, :invoked) ? Core.invoke(t.code, Core.getfield(t, :invoked)) : t.code()
+    catch e
+        failed = true
+        result = e
+        note(t, 2, nothing)                       # what it was handling, for `current_exceptions(t)`
     end
     Core.setfield!(t, :_isexception, failed)
     Core.setfield!(t, :result, result)
@@ -110,64 +115,92 @@ function exit_program(code::Int32)
     catch e
         Core.println(Core.stderr, "\natexit hook threw an error: ", e)
     end
-    run_finalizers(e -> true)
+    run_all(take(e -> e.f !== nothing))
     leave(code)
 end
 
-# Finalizers: one list for the program, the newest first, as in rc1 with one thread. The definition itself never collects anything, so
-# they run when a program asks (`finalize`) and at the end. The world may also say that nothing can reach an entry's object any more
-# (`on_event`): an engine that collects says it exactly when it's so.
+# Finalizers and weak references: one list for the program, the newest first, as in rc1 with one thread. The definition itself never
+# collects anything, so a finalizer runs when a program asks (`finalize`) and at the end. The world may also say that nothing can reach an
+# entry's object any more (`on_event`): an engine that collects says it when it's so, and names the entry by its number.
 mutable struct Entry
-    f::Any
+    number::UInt
+    f::Any         # the finalizer; `nothing` if `x` is a weak reference that is to be emptied
     x::Any
     next::Any      # the next older entry, or nothing
 end
-mutable struct Finalizers
+mutable struct Entries
+    count::UInt
     first::Any
 end
-const FINALIZERS = Finalizers(nothing)
+const ENTRIES = Entries(0, nothing)
 
-add_finalizer(f, x) = (FINALIZERS.first = Entry(f, x, FINALIZERS.first); nothing)
+function add_entry(f, x)
+    n = ENTRIES.count + UInt(1)
+    ENTRIES.count = n
+    ENTRIES.first = Entry(n, f, x, ENTRIES.first)
+    return nothing
+end
+add_finalizer(f, x) = add_entry(f, x)
+add_weak(w) = (add_entry(nothing, w); w)
 
-# take the newest entry that passes out of the list
-function take_finalizer(passes)
-    before = nothing
-    e = FINALIZERS.first
+# take all that pass out of the list; they are linked in the same order
+function take(passes)
+    first = last = before = nothing
+    e = ENTRIES.first
     while e !== nothing
+        next = e.next
         if passes(e)
-            before === nothing ? (FINALIZERS.first = e.next) : (before.next = e.next)
-            return e
+            before === nothing ? (ENTRIES.first = next) : (before.next = next)
+            e.next = nothing
+            last === nothing ? (first = e) : (last.next = e)
+            last = e
+        else
+            before = e
         end
-        before = e
+        e = next
+    end
+    return first
+end
+
+# only those that were there when it began, each in the newest world
+function run_all(e)
+    while e !== nothing
+        try
+            e.f === nothing ? Core.setfield!(e.x, :value, nothing) : Core.invokelatest(e.f, e.x)
+        catch err
+            Core.println(Core.stderr, "error in running finalizer: ", err)
+        end
         e = e.next
     end
     return nothing
 end
 
-function run_finalizers(passes)
-    while true
-        e = take_finalizer(passes)
-        e === nothing && return nothing
-        try
-            e.f(e.x)
-        catch err
-            Core.println(Core.stderr, "error in running finalizer: ", err)
-        end
-    end
+finalize_object(x) = run_all(take(e -> e.f !== nothing && e.x === x))
+on_event(n::UInt) = run_all(take(e -> e.number === n))
+
+# A generated function: its generator is Julia code that gets the types of the arguments, in the world of its method, and gives a CodeInfo.
+# That is kept, for this method and these types, so a generator runs once, and whatever its code holds is the same at the next call.
+mutable struct Generated
+    method::Any
+    types::Any
+    code::Any
+    next::Any
 end
+mutable struct AllGenerated
+    first::Any
+end
+const GENERATED = AllGenerated(nothing)
 
-finalize_object(x) = run_finalizers(e -> e.x === x)
-
-# A generated function: its generator is Julia code that gets the types of the arguments and gives a CodeInfo. Then that code runs with the
-# arguments themselves
-function generated(generator, world, source, statics, args)
-    types = Core.svec()
-    i = 1
-    while i <= Core._svec_len(args)
-        types = Core._apply_iterate(Base.iterate, Core.svec, types, (Core.Typeof(Core._svec_ref(args, i)),))
-        i += 1
+function generated(generator, world::UInt, born::UInt, method, statics, types, args)
+    g = GENERATED.first
+    while g !== nothing
+        g.method === method && g.types === types && g.code.min_world <= world <= g.code.max_world && return run_code(g.code, statics, args)
+        g = g.next
     end
-    return run_code(Core._apply_iterate(Base.iterate, generator, Core.svec(world, source), statics, types), statics, args)
+    code = Core._apply_iterate(Base.iterate, Core.invoke_in_world, Core.svec(born, generator, world, method), statics, types)
+    code isa Core.CodeInfo || error("As of Julia 1.12, generated functions must return `CodeInfo`. See `Base.generated_body_to_codeinfo`.")
+    GENERATED.first = Generated(method, types, code, GENERATED.first)
+    return run_code(code, statics, args)
 end
 
 # `quote ... end` without a `\$`: each time it runs, a copy that nobody else has
@@ -191,9 +224,130 @@ function gensym(tag::String)
     return tag == "" ? Symbol("##" * n) : Symbol("##" * tag * "#" * n)
 end
 
-# Three things that Julia has no name for. The definition has a row for each, as for any other C function.
+# The table inside an `IdDict` (iddict.c): keys at odd places, their values after them. A key without a value was deleted, and is `nothing`.
+longest_probe(n) = n <= 1024 ? 16 : n >> 6
+first_place(key, n) = Core.Intrinsics.and_int(objectid(key), UInt(n - 1)) % Int * 2 + 1       # n: how many pairs fit, a power of two
+
+# the place of the key's value, or 0
+function table_find(t::Memory{Any}, key)
+    n = length(t) >> 1
+    n == 0 && return 0
+    i = start = first_place(key, n)
+    tries = 0
+    while true
+        isassigned(t, i) || return 0
+        if t[i] === key
+            isassigned(t, i + 1) && return i + 1
+            key === nothing || return 0
+        end
+        i = i + 2 > 2n ? 1 : i + 2
+        tries += 1
+        (tries > longest_probe(n) || i == start) && return 0
+    end
+end
+
+function table_rehash(t::Memory{Any}, n)
+    new = Memory{Any}(undef, n)
+    i = 1
+    while i <= length(t)
+        if isassigned(t, i + 1)
+            new = table_put(new, t[i], t[i + 1])[1]
+        end
+        i += 2
+    end
+    return new
+end
+
+# the table, which may be a new one; whether the key is new in it; and how far from its first place it went
+function table_put(t::Memory{Any}, key, val)
+    length(t) == 0 && (t = Memory{Any}(undef, 32))
+    while true
+        n = length(t) >> 1
+        i = start = first_place(key, n)
+        free = 0
+        tries = 0
+        while true
+            if !isassigned(t, i)
+                free == 0 && (free = i)
+                break
+            end
+            if t[i] === key
+                if isassigned(t, i + 1)
+                    t[i + 1] = val
+                    return (t, false, 0)
+                end
+                free == 0 && (free = i)
+            end
+            free == 0 && !isassigned(t, i + 1) && (free = i)
+            i = i + 2 > 2n ? 1 : i + 2
+            tries += 1
+            (tries > longest_probe(n) || i == start) && break
+        end
+        if free != 0
+            t[free] = key
+            t[free + 1] = val
+            return (t, true, ((free - start) & (2n - 1)) >> 1)
+        end
+        l = length(t)
+        t = table_rehash(t, l < 32 ? 32 : (l >= 1 << 19 || l <= 1 << 8) ? 2l : 4l)
+    end
+end
+
+# jl_eqtable_put
+function eqtable_put(t::Memory{Any}, key, val, inserted::Ptr{Cint})
+    (t, new, far) = table_put(t, key, val)
+    inserted == C_NULL || unsafe_store!(inserted, new ? Cint(1) : Cint(0))
+    n = length(t) >> 1
+    long = 2 * trailing_zeros(n)
+    n <= 1024 && long > 8 && (long = 8)
+    if new && far > long        # too crowded there: make room, or drop what was deleted
+        step = n > 1024 ? n >> 10 : 1
+        used = live = 0
+        i = 1
+        while i <= 2n
+            isassigned(t, i) && (used += 1)
+            isassigned(t, i + 1) && (live += 1)
+            i += 2step
+        end
+        2 * used * step > n && (t = table_rehash(t, 4 * live * step > n ? 4n : 2n))
+    end
+    return t
+end
+
+function eqtable_get(t::Memory{Any}, key, default)
+    i = table_find(t, key)
+    return i == 0 ? default : t[i]
+end
+
+function eqtable_pop(t::Memory{Any}, key, default, found::Ptr{Cint})
+    i = table_find(t, key)
+    found == C_NULL || unsafe_store!(found, i == 0 ? Cint(0) : Cint(1))
+    i == 0 && return default
+    val = t[i]
+    t[i - 1] = nothing
+    Base._unsetindex!(t, i)
+    return val
+end
+
+# the first place from `i` on, counted from 0, that has a value; or the largest number
+function eqtable_next(t::Memory{Any}, i::UInt)
+    j = (i + (i & UInt(1))) % Int
+    while j < length(t) && !isassigned(t, j + 2)
+        j += 2
+    end
+    return j >= length(t) ? typemax(UInt) : j % UInt
+end
+
+# A Memory over somebody else's bytes (`unsafe_wrap`): the pointer, and how many elements. A program sees it as a `Memory{T}`, never as this.
+mutable struct Window
+    const at::Any
+    const length::Int
+end
+
+# Four things that Julia has no name for. The definition has a row for each, as for any other C function.
 wait_for_event() = ccall(:verne_event, Int, ())
 leave(code) = ccall(:verne_exit, Union{}, (Int32,), code)
+note(t, i, x) = ccall(:verne_note, Cvoid, (Any, Int, Any), t, i, x)       # in a task's object: 1, it has begun; 2, what it's handling now
 run_code(code, statics, args) = ccall(:verne_run_code, Any, (Any, Any, Any), code, statics, args)
 
 end

@@ -12,7 +12,6 @@ module Toy
 # Its methods say where they are from, so it's loaded under a name without folders
 isdefined(Main, :Prelude) || Base.include_string(Main, read(joinpath(@__DIR__, "..", "prelude", "Prelude.jl"), String), "Prelude.jl")
 const P = Main.Prelude
-const SINCE = Base.get_world_counter()      # `Base` runs its parser in a world of its own, which is older than the prelude
 
 const LOANS = Dict{Tuple{Symbol,Any},Int}()
 const SOURCES = IdDict{Method,Core.CodeInfo}()      # what each method runs. The toy asks rc1 for what isn't here
@@ -115,6 +114,34 @@ end
 is_in_world(@nospecialize(f)) =
     f isa Function && nameof(f) in (:_invoke_in_world, :invoke_in_world, :_call_in_world, :_call_in_world_total)
 
+"""
+What rc1's inference answered. An image that held all of inference would be too large for a checker, so it has this in the place of
+`Core.Compiler.return_type`: a method that looks the answer up.
+"""
+module Recorded
+    mutable struct Answer
+        asked::Any
+        type::Any
+        next::Any
+    end
+    mutable struct Answers
+        first::Any
+    end
+    const ANSWERS = Answers(nothing)
+    function find(asked)
+        a = ANSWERS.first
+        while a !== nothing
+            a.asked === asked && return a
+            a = a.next
+        end
+        nothing
+    end
+    note!(asked, @nospecialize(type)) = (find(asked) === nothing && (ANSWERS.first = Answer(asked, type, ANSWERS.first)); nothing)
+    return_type(asked...) = find(asked).type
+end
+
+const SINCE = Base.get_world_counter()      # `Base` runs its parser in a world of its own, which is older than the prelude
+
 function call!(st, fr, @nospecialize(f), args::Vector{Any}, w::UInt)
     while true
         if f === Core._apply_iterate
@@ -160,17 +187,19 @@ function call!(st, fr, @nospecialize(f), args::Vector{Any}, w::UInt)
         elseif f isa Core.Builtin
             loan(:builtin, f)
             return store!(fr, in_world(w, f, args...))
-        elseif f === Base.rethrow
-            throw(isempty(args) ? st.exceptions[end] : args[1])
         elseif f === Base.current_exceptions
             none = Union{Ptr{Nothing},Base.InterpreterIP}[]     # the kernel keeps no backtraces
             handled = Any[(exception = e, backtrace = none) for e in st.exceptions]
             return store!(fr, Base.ExceptionStack(handled))
-        elseif f isa Core.OpaqueClosure || f === Core.Compiler.return_type || f === Core.Compiler.typeinf_ext_toplevel
+        elseif f === Core.Compiler.return_type
+            loan(:handed_over, :return_type)
+            Recorded.note!((args...,), in_world(w, f, args...))
+            f = Recorded.return_type
+        elseif f isa Core.OpaqueClosure || f === Core.Compiler.typeinf_ext_toplevel
             loan(:handed_over, f isa Core.OpaqueClosure ? :opaque_closure : nameof(f))
             return store!(fr, in_world(w, f, args...))
         else
-            typeof(f).name.module === P && (w = max(w, SINCE))
+            typeof(f).name.module in (P, Recorded) && (w = max(w, SINCE))
             push!(st.frames, frame(code_for(f, args, w), f, args, w))
             return nothing
         end
@@ -267,6 +296,13 @@ function foreign_call!(st, fr, s::Expr)
     end
     # these count for the host, but each `try` of the host's sets the count back, and `step!` has one
     c in (:jl_sigatomic_begin, :jl_sigatomic_end) && return store!(fr, nothing)
+    own = c === :jl_eqtable_put ? P.eqtable_put : c === :jl_eqtable_get ? P.eqtable_get : c === :jl_eqtable_pop ? P.eqtable_pop :
+        c === :jl_eqtable_nextind ? P.eqtable_next : nothing
+    own === nothing || return call!(st, fr, own, args, fr.world)
+    c === :jl_gc_new_weakref_th && return call!(st, fr, P.add_weak, Any[WeakRef(args[2])], fr.world)
+    c === :jl_rethrow && throw(pop!(st.exceptions))
+    c === :jl_rethrow_other && (pop!(st.exceptions); throw(args[1]))
+    c === :verne_note && return store!(fr, nothing)
     c === :verne_event && throw(Stop("no task can go on before something happens outside"))
     c in (:jl_exit, :verne_exit) && throw(Stop("the program exits"))
     key = (name isa Ptr ? Ptr : name, ret, types, s.args[4], s.args[5])
@@ -446,7 +482,8 @@ function run(watch, @nospecialize(f), args::Vector{Any}, w::UInt)
     finally
         run.ended = Stop("the program is over")
         forget_tasks()
-        P.FINALIZERS.first = nothing        # each run starts with the prelude as new
+        P.ENTRIES.first = P.GENERATED.first = nothing       # each run starts with the prelude as new
+        P.ENTRIES.count = 0
         P.GENSYMS.n = 0
     end
 end

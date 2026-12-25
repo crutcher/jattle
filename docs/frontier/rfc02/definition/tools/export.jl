@@ -253,8 +253,8 @@ function val(@nospecialize(x))
     x isa Core.TypeName && return app("def", ty(Core.TypeName), number(x))
     T = typeof(x)
     x isa GenericMemoryRef && return app("item", ty(T), app("start", held(x.mem).start), Core.memoryrefoffset(x) - 1)
-    if x isa Ptr
-        x == C_NULL || no_place("a pointer into this process")
+    if x isa Ptr || x isa Cstring || x isa Cwstring
+        UInt(Ptr{Cvoid}(x)) == 0 || no_place("a pointer into this process")
         return app("ptr", ty(T), app("nowhere"), 0)
     end
     isprimitivetype(T) && return app("bits", ty(T), reinterpret(UNSIGNED[sizeof(T)], x))
@@ -444,7 +444,8 @@ function ran(m::Method)
 end
 
 function make_ran(m::Method, info::Core.CodeInfo)
-    vars, sig = Any[], m.sig
+    m_sig = m.module === K.Recorded && m.name === :return_type ? Tuple{typeof(Core.Compiler.return_type),Vararg{Any}} : m.sig
+    vars, sig = Any[], m_sig
     while sig isa UnionAll
         push!(vars, tyvar(sig.var))
         sig = sig.body
@@ -460,7 +461,7 @@ function make_ran(m::Method, info::Core.CodeInfo)
     name = free_name(string(spelled(String(m.name)), "‹", spelled(basename(file)), ":", m.line, "›"))
     generator = isdefined(m, :generator) ? app("some", val(m.generator)) : app("none")
     its_object = object(Method, 0, string("the method ", m.name, ", ", file, ":", m.line))
-    Ran(m, name, mentions, ty(m.sig), vars, code, Any[text(x) for x in info.slotnames], lines, text(file), generator, its_object.start)
+    Ran(m, name, mentions, ty(m_sig), vars, code, Any[text(x) for x in info.slotnames], lines, text(file), generator, its_object.start)
 end
 
 # ---- The runs
@@ -678,7 +679,7 @@ function gather(programs, others)
     methods = Ran[ran(m) for m in unique(m for p in programs for m in p.trace.methods)]
     known, left_out = meanings(names_in(programs))
     # programs that were tried and left out may have brought up objects
-    needed = starts([others..., (first(k) for k in known)..., (x for r in methods for x in (r.code, r.generator, app("start", r.object)))...])
+    needed = starts([others..., (text(nameof(m)) for m in MODULES)..., (first(k) for k in known)..., (x for r in methods for x in (r.code, r.generator, app("start", r.object)))...])
     filter!(o -> o.start in needed, OBJECTS)
     (; methods, meanings = known, left_out, declarations = declarations(all(:seen)), lent = foldl(union, (p.trace.lent for p in programs)))
 end
@@ -725,7 +726,7 @@ function write_method(io, r::Ran)
     println(io, "abbrev ", r.name, " : S.Method")
     println(io, r.name, " = record {")
     println(io, "  sig = ", whole(r.sig), ";")
-    println(io, "  name = ", name, "; home = ", home(m.module), "; generator = ", whole(r.generator), "; object = start ", r.object, ";")
+    println(io, "  name = ", name, "; home = ", home(m.module), "; generator = ", whole(r.generator), "; object = start ", r.object, "; table = none;")
     println(io, "  body = some (record {")
     println(io, "    name = ", name, "; home = ", home(m.module), "; file = ", whole(r.file), "; nargs = ", Int(m.nargs), "; isva = ", m.isva, "; statics = ",
         whole(r.statics), ";")

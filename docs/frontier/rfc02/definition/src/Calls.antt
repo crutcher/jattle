@@ -1,7 +1,7 @@
 -- What a call does: a builtin, an operation on bits, a C function, or a method. Each is done whole, in one move, or it says what is next.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use min, ℕ, suc, zero, ◌%◌, ◌+◌, ◌-◌, ◌^◌
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
@@ -9,37 +9,40 @@ use julia.Known as K
 use julia.Names as N
 from julia.Names use Builtin, Foreign, Intrinsic, builtin_name, intrinsic_name
 from julia.State use
-    Body, Datum, Defs, Ref, Request, Task, Ty, Val, adds, bits, def, empty, gave_up, inside, letters, named, primitive, ptr, ref, struct,
+    Body, Cell, Datum, Defs, Frame, Ref, Request, Task, Ty, Val, adds, bits, def, empty, every, gave_up, inside, letters, named, primitive, ptr, ref, struct,
     sym, tvar, typ, var
-from julia.Lists use each, join, len, nth, or_else, same
+from julia.Lists use all_of, each, from, join, len, nth, or_else, same, upto
 from julia.Verbs use Do, definitions, give, new, stop, throw, ◌>>=◌
-from julia.Types use alike, decl, given, is_named, looked_up, open_ty, pack, params, tys_of
+from julia.Maps use same_ref
+from julia.Types use alike, decl, given, is_named, looked_up, open_ty, pack, params, same_val, tys_of
 from julia.Layout use layout_of
 from julia.Floats use Size, convert_floats, one_float, size_of, test_floats, three_floats, two_floats
 from julia.Bits use checked_quotient, convert, fits_checked, fits_quotient, lossy, one, quotient, shift, test, two
-from julia.Rows use Choice, Judge, bool, complain, int, new_text, no_row, nonsense, runs, settle, svec, tuple_of, type_error, unit, unsettled
+from julia.Rows use Choice, Judge, bool, complain, int, new_text, no_row, nonsense, not_yet, runs, settle, svec, tuple_of, type_error, unit, unsettled
 from julia.Fields use getfield_row, isdefined_row, nfields_row, setfield_row
 from julia.Memory use
     bitcast_row, egal, isassigned_row, memorynew_row, memoryrefget_row, memoryrefnew_row, memoryrefoffset_row, memoryrefset_row,
-    memoryrefunset_row, peek, pointerref_row, pointerset_row, poke
+    memoryrefunset_row, move_bytes, pointerref_row, pointerset_row
 from julia.TypeRows use
     apply_type_row, fieldtype_row, ifelse_row, isa_row, need_type, sizeof_row, subtype_row, svec_len_row, svec_ref_row, tuple_row,
     typeassert_row, typeof_row
-from julia.Globals use binding_type_row, declare_const_row, declare_global_row, getglobal_row, isdefinedglobal_row, setglobal_row
+from julia.Globals use
+    binding_type_row, declare_const_row, declare_global_row, getglobal_row, isdefinedglobal_row, read_global, setglobal_row
 from julia.Code use body_of
 from julia.Define use
-    abstracttype_row, equiv_row, expr_row, generic_row, import_row, method_row, primitivetype_row, setsuper_row, structtype_row, typebody_row,
+    abstracttype_row, ends_open, equiv_row, expr_row, generic_row, import_row, method_row, own_table, primitivetype_row, setsuper_row, structtype_row, typebody_row,
     typegroup_row, using_row
 from julia.Swaps use
     memoryrefreplace_row, memoryrefsetonce_row, memoryrefswap_row, pointerreplace_row, pointerswap_row, replacefield_row, replaceglobal_row,
     setfieldonce_row, setglobalonce_row, swapfield_row, swapglobal_row
-from julia.Tasks use task_number, task_row
+from julia.Tasks use exceptions_row, note, started, task_number, task_row
 from julia.Runtime use bytes_at, text_at
 from julia.Outside use outside, says, wonders
 
 -- What the running task knows of itself.
 pub record Here : Type 0 where
   pub judge : Judge
+  pub thread : ℕ
   pub me : Ref
   pub task : Task
   pub world : ℕ
@@ -50,16 +53,42 @@ pub record Here : Type 0 where
 pub data Next : Type 0 where
   gives : Val → Next  -- the statement has its value
   calls : Val → List Val → ℕ → Next  -- its value will be what this call gives, in that world
-  enters : Body → List Val → List Val → ℕ → Next  -- the same, for code: its arguments, the function first, and its static parameters
+  enters : Frame → Next  -- the same, for code
   returns : Val → Next  -- the frame is done
   becomes : Task → Next  -- only the task itself changes
   asks : Request → Next
+  rethrows : Option Val → Next  -- the exception that is being handled, with its old trace, or this one in its place
   chooses : Ref → Next  -- the task that this thread is to go on with
   switches : Next  -- to that one, now
   ends : ℕ → Next  -- the program, with this exit code
 
 abbrev pub value : Do Val → Do Next
 value m = do v ← m; give (gives v)
+
+-- ---- A frame for a body of code. The last argument of a `f(x, ys...)` takes the rest, as a tuple
+
+abbrev pub arranged : Body → List Val → List Cell
+arranged b vs = cond b.isva (join (each some (upto (b.nargs - 1) vs)) (some (tuple_row (from (b.nargs - 1) vs)) ∷ [])) (each some vs)
+
+abbrev pub padded : ℕ → List Cell → List Cell
+padded zero cs = cs
+padded (suc n) [] = none ∷ padded n []
+padded (suc n) (c ∷ cs) = c ∷ padded n cs
+
+-- a method, if it is one, its code, its arguments with the function first, its static parameters, and the world it runs in
+abbrev pub frame_of : Option Ref → Body → List Val → List Val → ℕ → Frame
+frame_of m b vs statics w = record {
+  body = b;
+  pc = 1;
+  slots = padded (len b.slots) (arranged b vs);
+  vals = all_of (len b.code) none;
+  statics = statics;
+  handlers = [];
+  world = w;
+  method = m;
+  called = each looked_up vs;
+  instead = none;
+}
 
 -- ---- Operations on bits
 
@@ -148,16 +177,30 @@ stored_inline v result = give (in_c false result)
 abbrev pub foreign : Foreign → Here → Ty → List Val → Do Next
 foreign N.jl_string_ptr h t (ref u r ∷ []) = give (gives (ptr t (inside r) 0))
 foreign N.jl_symbol_name h t (sym x ∷ []) = give (gives (ptr t (letters x) 0))
-foreign N.jl_value_ptr h t (ref u r ∷ []) = give (gives (ptr t (inside r) 0))
+foreign N.jl_value_ptr h t (ref u r ∷ []) = cond (alike K.String u) (not_yet "the address of a String itself, 8 bytes before its letters") (give (gives (ptr t (inside r) 0)))
 foreign N.jl_stored_inline h t (v ∷ []) = value (stored_inline v t)
-foreign N.memmove h t (ptr a p i ∷ ptr b q j ∷ (bits u n ∷ [])) =
-  cond (eqb n 0) (give (gives (ptr t p i))) (do x ← peek q j n; y ← poke p i n x; give (gives (ptr t p i)))
-foreign N.memcpy h t (ptr a p i ∷ ptr b q j ∷ (bits u n ∷ [])) =
-  cond (eqb n 0) (give (gives (ptr t p i))) (do x ← peek q j n; y ← poke p i n x; give (gives (ptr t p i)))
+foreign N.memmove h t (ptr a p i ∷ ptr b q j ∷ (bits u n ∷ [])) = cond (eqb n 0) (give (gives (ptr t p i))) (do x ← move_bytes p i q j n; give (gives (ptr t p i)))
+foreign N.memcpy h t (ptr a p i ∷ ptr b q j ∷ (bits u n ∷ [])) = cond (eqb n 0) (give (gives (ptr t p i))) (do x ← move_bytes p i q j n; give (gives (ptr t p i)))
 foreign N.jl_get_current_task h t [] = give (gives (ref K.Task h.me))
 foreign N.jl_get_tls_world_age h t [] = give (gives (bits t h.world))
 foreign N.jl_get_world_counter h t [] = do D ← definitions; give (gives (bits t (len D.events)))
 foreign N.jl_set_next_task h t (ref u r ∷ []) = give (chooses r)
+foreign N.jl_rethrow h t [] = give (rethrows none)
+foreign N.jl_rethrow_other h t (e ∷ []) = give (rethrows (some e))
+foreign N.jl_is_task_started h t (ref u r ∷ []) = value (started r t)
+foreign N.jl_get_excstack h t (ref u r ∷ bits a with_trace ∷ (bits b n ∷ [])) =
+  value (exceptions_row (cond (same_ref r h.me) (some h.task.caught) none) r (not (eqb with_trace 0)) n)
+foreign N.jl_toplevel_eval_in h t (def a m ∷ e ∷ []) = do
+  D ← definitions
+  f ← read_global (len D.events) 0 (bytes "_toplevel_eval")  -- Julia's own, which lowers with Julia code; module 0 is Core
+  cond (same_val f unit) (not_yet "eval, in an image without Julia's own") (give (calls f (def a m ∷ (e ∷ [])) (len D.events)))
+foreign N.jl_eqtable_put h t vs = give (calls K.eqtable_put vs h.world)
+foreign N.jl_eqtable_get h t vs = give (calls K.eqtable_get vs h.world)
+foreign N.jl_eqtable_pop h t vs = give (calls K.eqtable_pop vs h.world)
+foreign N.jl_eqtable_nextind h t vs = give (calls K.eqtable_next vs h.world)
+foreign N.jl_gc_new_weakref_th h t (_ ∷ v ∷ []) = do
+  r ← new K.WeakRef 8 (some v ∷ [])
+  give (calls K.add_weak (ref K.WeakRef r ∷ []) h.world)
 foreign N.jl_get_next_task h t [] = give (gives (ref K.Task (or_else h.chosen h.me)))
 foreign N.jl_switch h t [] = elim h.chosen [
     none ↦ give (gives unit)
@@ -173,20 +216,21 @@ foreign N.jl_tagged_gensym h t (ptr u p o ∷ bits v n ∷ []) = do
   s ← new_text x
   give (calls K.gensym (s ∷ []) h.world)
 foreign N.jl_process_events h t [] = give (gives (bits t 0))  -- nothing that we support happens by itself
-foreign N.jl_threadid h t [] = give (gives (bits t 0))
+foreign N.jl_threadid h t [] = give (gives (bits t h.thread))
 foreign N.jl_get_task_tid h t (_ ∷ []) = give (gives (bits t 0))
 foreign N.jl_set_task_tid h t (_ ∷ n ∷ []) = give (gives (bits t 1))
 foreign N.jl_finalize_th h t (_ ∷ x ∷ []) = give (calls K.finalize_object (x ∷ []) h.world)
 foreign N.jl_exit h t (bits u n ∷ []) = give (calls K.exit_program (bits K.Int32 n ∷ []) h.world)
 foreign (N.other x) h t (bits u n ∷ []) = cond (same x (bytes "verne_exit")) (give (ends n)) (no_row x)
 foreign (N.other x) h t (ref u r ∷ struct a statics ∷ (struct b vs ∷ [])) = cond (same x (bytes "verne_run_code") && alike K.CodeInfo u)
-  (do b ← body_of r (bytes "generated") 0 [] (bytes "none"); give (enters b (given vs) (given statics) h.world))
+  (do b ← body_of r (bytes "generated") 0 [] (bytes "none"); give (enters (frame_of none b (given vs) (given statics) h.world)))
   (no_row x)
+foreign (N.other x) h t (ref u r ∷ bits b n ∷ (v ∷ [])) = cond (same x (bytes "verne_note")) (value (note h.task.caught r n v)) (no_row x)
 foreign N.jl_eval_thunk h t (def a m ∷ ref u r ∷ _) = do
   D ← definitions
   b ← body_of r (bytes "top-level scope") m [] (bytes "none")
-  give (enters b [] [] (len D.events))
-foreign N.jl_method_def h t (about ∷ table ∷ (code ∷ (def a m ∷ []))) = value (method_row h.judge m about code)
+  give (enters (frame_of none b [] [] (len D.events)))
+foreign N.jl_method_def h t (about ∷ table ∷ (code ∷ (def a m ∷ []))) = value (method_row h.judge m (own_table table) about code)
 foreign N.jl_resolve_typegroup h t (def a m ∷ vars ∷ (infos ∷ (olds ∷ []))) = value (typegroup_row h.judge m vars infos olds)
 foreign f h t vs = do a ← outside f h.judge h.world h.answer t vs; give (elim a [ says v ↦ gives v | wonders q ↦ asks q ])
 
@@ -195,13 +239,22 @@ foreign f h t vs = do a ← outside f h.judge h.world h.answer t vs; give (elim 
 abbrev pub method_error : {A : Type 0} → Val → List Val → ℕ → Do A
 method_error f vs w = throw (struct K.MethodError (pack (f ∷ tuple_row vs ∷ (bits K.UInt64 w ∷ []))))
 
+-- A generator sees the types of the arguments, and those that the last one of a `f(x, ys...)` takes as one tuple.
+abbrev pub with_rest : Ty → List Val → List Val
+with_rest sig ts = let ps = params_of sig in cond (ends_open ps) (join (upto (len ps - 1) ts) (tuple_row (from (len ps - 1) ts) ∷ [])) ts
+  where
+    params_of : Ty → List Val
+    params_of (every v t) = params_of t
+    params_of t = params t
+
 -- a method that was picked by other types than the arguments' own: its static parameters are still the arguments'
 abbrev pub entered : Here → Defs → Val → List Val → Choice → Do Next
 entered h D f vs (runs i statics) = elim (nth D.events i) [
     some (adds m) ↦ elim m.body [
-      some b ↦ give (enters b (f ∷ vs) statics h.world)
+      some b ↦ give (enters (frame_of (some m.object) b (f ∷ vs) statics h.world))
     | none ↦ elim m.generator [
-        some g ↦ give (calls K.generated (g ∷ (bits K.UInt64 h.world ∷ (ref K.Method m.object ∷ (svec statics ∷ (svec (f ∷ vs) ∷ []))))) h.world)
+        some g ↦ give (calls K.generated (g ∷ (bits K.UInt64 h.world ∷ (bits K.UInt64 (suc i) ∷ (
+          ref K.Method m.object ∷ (svec statics ∷ (svec (with_rest m.sig (each (λ v. typ (looked_up v)) (f ∷ vs))) ∷ (svec (f ∷ vs) ∷ []))))))) h.world)
       | none ↦ nonsense "a method without code"
       ]
     ]
@@ -286,7 +339,7 @@ builtin N._import h (m ∷ k ∷ (x ∷ [])) = value (declare_const_row m x (som
 builtin N._import h (m ∷ k ∷ (x ∷ (y ∷ (bits t b ∷ [])))) = value (import_row m k x y (eqb b 1))
 builtin N._expr h vs = value (expr_row vs)
 builtin N.define_method h (def t m ∷ sym x ∷ []) = value (generic_row m x)
-builtin N.define_method h (def t m ∷ f ∷ (about ∷ (code ∷ []))) = value (method_row h.judge m about code)
+builtin N.define_method h (def t m ∷ f ∷ (about ∷ (code ∷ []))) = value (method_row h.judge m (own_table f) about code)
 builtin N.throw h (e ∷ []) = throw e
 builtin N.throw_methoderror h (f ∷ vs) = method_error f vs h.world
 builtin N.current_scope h [] = give (gives h.task.scope)
@@ -314,8 +367,8 @@ builtin N.invoke h (f ∷ typ t ∷ vs) = do
   D ← definitions
   ok ← settle (h.judge.sub D (named K.Tuple′ (pack (each (λ v. typ (looked_up v)) vs))) t)
   cond ok (invoked h D f vs (h.judge.choose D h.world (looked_up f ∷ tys_of (params t)))) (type_error "invoke: argument type error" "" t (tuple_row vs))
-builtin N._call_in_world_total h (bits t w ∷ f ∷ vs) = give (calls f vs w)
-builtin N.invoke_in_world h (bits t w ∷ f ∷ vs) = give (calls f vs w)
+builtin N._call_in_world_total h (bits t w ∷ f ∷ vs) = do D ← definitions; give (calls f vs (min w (len D.events)))
+builtin N.invoke_in_world h (bits t w ∷ f ∷ vs) = do D ← definitions; give (calls f vs (min w (len D.events)))
 builtin b h vs = no_row (builtin_name b)
 
 -- ---- Methods

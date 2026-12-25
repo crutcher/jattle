@@ -141,6 +141,7 @@ pub record Method : Type 0 where
   pub body : Option Body  -- none: only its generator makes code
   pub generator : Option Val
   pub object : Ref  -- the `Method` that a program can look at
+  pub table : Option Ref  -- none: every call sees it. Otherwise only who asks for this table of its own, as compilers for GPUs do
 
 -- What a name in a module means.
 pub data Meaning : Type 0 where
@@ -173,27 +174,6 @@ pub record Obj : Type 0 where
 
 -- ---- Tasks
 
-pub record Handler : Type 0 where
-  pub target : ℕ  -- the catch block's first statement
-  pub scope : Val  -- as it was at `enter`; the world too
-  pub world : ℕ
-
-pub record Frame : Type 0 where
-  pub body : Body
-  pub pc : ℕ
-  pub slots : List Cell
-  pub vals : List Cell  -- each statement's value, once it has run
-  pub statics : List Val
-  pub handlers : List Handler  -- the innermost first
-  pub world : ℕ
-
--- What it takes to name new objects. Each task is a maker; a lane of a loop could be one too.
-pub record Maker : Type 0 where
-  pub made : ℕ  -- how many objects so far
-  pub low : ℕ  -- the addresses that it has left: for its objects from the low end, for its children from the high end
-  pub high : ℕ
-  pub children : ℕ
-
 -- What the task waits for from outside. The world sees and answers with plain data, and never with an object.
 pub data Datum : Type 0 where
   number : ℕ → Datum
@@ -207,22 +187,56 @@ pub data Request : Type 0 where
   event : Request  -- nothing here can go on: what happened outside?
   system : Text → List Datum → Request  -- any other C function that touches the outside, by its name
 
--- What one move may get from outside.
-pub data Input : Type 0 where
-  quiet : Input
-  answers : Datum → Input  -- the world's answer to what this task waits for
-  interrupts : Val → Input  -- the world throws this into the task: Ctrl-C, or a host's limit that the program is to see
-
--- An exception being handled, and where it was thrown: a function's name, a file and a line for each frame.
-pub record Caught : Type 0 where
-  pub value : Val
-  pub trace : List (Text × Text × ℕ)
-
 -- What a task does next.
 pub data Doing : Type 0 where
   statement : Doing  -- the running frame's next one
   calling : Val → List Val → ℕ → Doing  -- this call, in that world. Its value goes where the running frame's statement puts it
   waiting : Request → Doing  -- for the world's answer. Then the statement runs again, with it
+
+pub record Handler : Type 0 where
+  pub target : ℕ  -- the catch block's first statement
+  pub scope : Val  -- as it was at `enter`; the world too
+  pub world : ℕ
+
+pub record Frame : Type 0 where
+  pub body : Body
+  pub pc : ℕ
+  pub slots : List Cell
+  pub vals : List Cell  -- each statement's value, once it has run
+  pub statics : List Val
+  pub handlers : List Handler  -- the innermost first
+  pub world : ℕ
+  pub method : Option Ref  -- the `Method` that this is a call of; none for code at top level
+  pub called : List Ty  -- with a function and arguments of these types: a stack trace names them, and the slots may have changed since
+  pub instead : Option Doing  -- set if the frame came in between (see `happens`): its value goes nowhere, and then the task does this
+
+-- What it takes to name new objects. Each task is a maker; a lane of a loop could be one too.
+pub record Maker : Type 0 where
+  pub made : ℕ  -- how many objects so far
+  pub low : ℕ  -- the addresses that it has left: for its objects from the low end, for its children from the high end
+  pub high : ℕ
+  pub children : ℕ
+
+-- What one move may get from outside.
+pub data Input : Type 0 where
+  quiet : Input
+  answers : Datum → Input  -- the world's answer to what this task waits for
+  interrupts : Val → Input  -- the world throws this into the task: Ctrl-C, or a host's limit that the program is to see
+  happens : ℕ → Input  -- before it goes on, the task runs the prelude's `on_event` with this number: a finalizer whose object is gone
+
+-- A line of a stack trace.
+pub record Spot : Type 0 where
+  pub name : Text
+  pub home : ℕ
+  pub file : Text
+  pub line : ℕ
+  pub method : Option Ref
+  pub called : List Ty
+
+-- An exception being handled, and where it was thrown, the innermost frame first.
+pub record Caught : Type 0 where
+  pub value : Val
+  pub trace : List Spot
 
 pub record Task : Type 0 where
   pub stack : List Frame  -- the running one first. Its callers stand at the statement that waits for a value
@@ -256,6 +270,7 @@ pub record Image : Type 0 where
   pub defs : Defs
 
 pub record Thread : Type 0 where
+  pub number : ℕ  -- from 0
   pub runs : Ref  -- a task
   pub next : Option Ref  -- the one to switch to, once chosen
 

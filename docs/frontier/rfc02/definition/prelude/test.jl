@@ -30,4 +30,45 @@ let a = Thing(1), b = Thing(2), a2 = Thing(1), b2 = Thing(2)
     finalize(b); Prelude.finalize_object(b2); finalize(b); Prelude.finalize_object(b2); finalize(a); Prelude.finalize_object(a2)
 end
 isequal(heard, ours) && length(ours) == 6 || error("finalizers: ", heard, " ", ours)
-println(n + 1, " comparisons, all equal")
+n += 1
+# the pairs that a modify gives have the place's type
+let x = Box(7, "s"); Prelude.modify_field(x, :a, +, 1, :sequentially_consistent) isa Pair{Int, Int} && Prelude.modify_field(x, :b, (a, b) -> b, 1, :not_atomic) isa Pair{Any, Any} || error("pairs"); global n += 1; end
+# one that puts itself back runs once
+let a = Thing(1), times = Ref(0)
+    again(x) = (times[] += 1; Prelude.add_finalizer(again, x))
+    Prelude.add_finalizer(again, a); Prelude.finalize_object(a); Prelude.finalize_object(a)
+    times[] == 2 || error("a finalizer that puts itself back ran ", times[], " times"); global n += 1
+end
+let w = Prelude.add_weak(WeakRef(Thing(3))); Prelude.on_event(Prelude.ENTRIES.count); w.value === nothing || error("weak"); global n += 1; end
+# the table inside an IdDict: the same table, place by place, as rc1's C code, for random puts, gets and pops
+same_table(a, b) = length(a) == length(b) && all(i -> isassigned(a, i) == isassigned(b, i) && (!isassigned(a, i) || a[i] === b[i]), eachindex(a))
+using Random
+for seed in 1:20
+    rng = Xoshiro(seed)
+    a = Memory{Any}(undef, 32); b = Memory{Any}(undef, 32)
+    keys = Any[nothing, :a, "b", 1:300..., (Ref(i) for i in 1:50)..., Int, 2.5]
+    for step in 1:600
+        k = rand(rng, keys); v = rand(rng, 1:9)
+        global n += 1
+        if rand(rng) < 0.6
+            x = Ref{Cint}(7); y = Ref{Cint}(7)
+            a = ccall(:jl_eqtable_put, Memory{Any}, (Any, Any, Any, Ptr{Cint}), a, k, v, x)
+            b = GC.@preserve y Prelude.eqtable_put(b, k, v, Base.unsafe_convert(Ptr{Cint}, y))
+            x[] == y[] || error("put says ", x[], " ", y[])
+        elseif rand(rng) < 0.5
+            x = Ref{Cint}(7); y = Ref{Cint}(7)
+            p = ccall(:jl_eqtable_pop, Any, (Any, Any, Any, Ptr{Cint}), a, k, :none, x)
+            q = GC.@preserve y Prelude.eqtable_pop(b, k, :none, Base.unsafe_convert(Ptr{Cint}, y))
+            p === q && x[] == y[] || error("pop")
+        else
+            ccall(:jl_eqtable_get, Any, (Any, Any, Any), a, k, :none) === Prelude.eqtable_get(b, k, :none) || error("get")
+            i = UInt(rand(rng, 0:length(a)))
+            ccall(:jl_eqtable_nextind, Csize_t, (Any, Csize_t), a, i) == Prelude.eqtable_next(b, i) || error("next ", i)
+        end
+        same_table(a, b) || error("tables differ after ", step, " steps of ", seed)
+    end
+end
+for x in (:(a + b * f(1, :c)), quote let y = 2; y end end)
+    y = Prelude.copy_ast(x); x == y && x !== y || error("copy_ast"); global n += 1
+end
+println(n, " comparisons, all equal")

@@ -9,17 +9,17 @@ from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use
-    Decl, Defs, Event, Kind, Map, Text, Ty, Val, Vals, Var, abstract, adds, bits, bottom, boxed, constant, declared, def, empty, every, gap,
-    imported, item, means, more, mutable, named, only, plain, primitive, ref, removes, sets_super, sets_types, struct, sym, typ, type,
+    Ref, Decl, Defs, Event, Kind, Map, Text, Ty, Val, Vals, Var, abstract, adds, bits, bottom, boxed, constant, declared, def, empty, every, gap,
+    imported, means, more, mutable, named, only, plain, primitive, ref, removes, sets_super, sets_types, struct, sym, typ, type,
     union, uses, var, vararg, varargs, variable
 from julia.Lists use all_of, each, join, len, nth, or_else, same
 from julia.Verbs use Do, defines, definitions, give, new, ◌>>=◌, ◌>>◌
 from julia.Types use
     alike, as_params, decl, field_names, given, late_super, open_ty, pack, put_ty, same_ty, typeof, types_given, tys_of, under, var_name,
     var_ref
-from julia.Rows use Judge, bool, complain, holds, int, nonsense, not_yet, settle, tuple_of, type_error, unit
+from julia.Rows use Judge, bool, complain, holds, in_table, nonsense, not_yet, settle, tuple_of, type_error, unit
 from julia.TypeRows use TYPE, applied, tidy, united
-from julia.Fields use ref_type
+from julia.Fields use vector_of_any
 from julia.Globals use module_name, own, read_global
 from julia.Code use body_of
 
@@ -87,29 +87,34 @@ called_name D (every v t) = called_name D t
 called_name D t = bytes "Any"
 
 -- The method that this signature replaces, if there's one: an equal signature, not a more specific one.
-abbrev pub replaced : Judge → Defs → Ty → List Event → ℕ → Do (List ℕ)
-replaced J D sig [] i = give []
-replaced J D sig (adds m ∷ es) i = do
-  rest ← replaced J D sig es (suc i)
-  there ← cond (same_ty sig m.sig) (give true) (both_ways J D sig m.sig)
+abbrev pub replaced : Judge → Defs → Option Ref → Ty → List Event → ℕ → Do (List ℕ)
+replaced J D table sig [] i = give []
+replaced J D table sig (adds m ∷ es) i = do
+  rest ← replaced J D table sig es (suc i)
+  there ← cond (not (in_table table m.table)) (give false) (cond (same_ty sig m.sig) (give true) (both_ways J D sig m.sig))
   give (cond there (i ∷ rest) rest)
   where
     both_ways : Judge → Defs → Ty → Ty → Do Bool
     both_ways J D a b = elim (J.sub D a b) [ holds ↦ settle (J.sub D b a) | _ ↦ give false ]
-replaced J D sig (removes j ∷ es) i = do rest ← replaced J D sig es (suc i); give (dropped j rest)
+replaced J D table sig (removes j ∷ es) i = do rest ← replaced J D table sig es (suc i); give (dropped j rest)
   where
     dropped : ℕ → List ℕ → List ℕ
     dropped j [] = []
     dropped j (k ∷ ks) = cond (eqb j k) ks (k ∷ dropped j ks)
-replaced J D sig (_ ∷ es) i = replaced J D sig es (suc i)
+replaced J D table sig (_ ∷ es) i = replaced J D table sig es (suc i)
+
+-- The table that a definition names, if it names one: `@overlay`
+abbrev pub own_table : Val → Option Ref
+own_table (ref t r) = cond (alike K.MethodTable t) (some r) none
+own_table v = none
 
 abbrev pub file_of : Val → Text
 file_of (struct t (more n (more (sym x) vs))) = x
 file_of v = bytes "none"
 
 -- `svec(svec(types...), svec(variables...), line)` and a `CodeInfo`
-abbrev pub method_row : Judge → ℕ → Val → Val → Do Val
-method_row J m (struct a (more (struct b types) (more (struct c vars) (more line rest)))) (ref t code) = do
+abbrev pub method_row : Judge → ℕ → Option Ref → Val → Val → Do Val
+method_row J m table (struct a (more (struct b types) (more (struct c vars) (more line rest)))) (ref t code) = do
   D ← definitions
   let ts = given types
   let statics = vars_of (given vars)
@@ -120,13 +125,13 @@ method_row J m (struct a (more (struct b types) (more (struct c vars) (more line
     (cond (open_ty [] sig) (complain K.ArgumentError (join (bytes "method definition for ") (join name (bytes " has free type variables"))))
     (do
       b ← body_of code name m statics (file_of line)
-      old ← replaced J D sig D.events 0
+      old ← replaced J D table sig D.events 0
       r ← new K.Method 208 (all_of (len (field_names D K.Method)) none)
       defines [] [] (join (each removes old) (adds (record {
-          sig = sig; name = name; home = m; body = some (record b { nargs = len ts; isva = ends_open ts }); generator = none; object = r;
+          sig = sig; name = name; home = m; body = some (record b { nargs = len ts; isva = ends_open ts }); generator = none; object = r; table = table;
         }) ∷ []))
       give (ref K.Method r))))
-method_row J m v code = complain K.ErrorException (bytes "define_method: invalid argument data")
+method_row J m table v code = complain K.ErrorException (bytes "define_method: invalid argument data")
 
 -- ---- Types made in steps: declared, then a supertype, then the types of its fields
 
@@ -392,13 +397,9 @@ import_row a b c d e = type_error "_import" "" K.Module a
 
 -- ---- `Expr(head, args...)`: three objects, since its arguments are a `Vector{Any}`
 
-abbrev pub ANYS : Ty
-ANYS = named K.GenericMemory′ (more (sym (bytes "not_atomic")) (more (typ K.Any) (more (bits (named K.AddrSpace′ (more (def K.Module 0) empty)) 0) empty)))
-
 abbrev pub expr_row : List Val → Do Val
 expr_row (sym x ∷ vs) = do
-  m ← new ANYS (8 * len vs) (each some vs)
-  a ← new (named K.Array′ (more (typ K.Any) (more (int 1) empty))) 24 (some (item (ref_type ANYS) m 0) ∷ (some (tuple_of (K.Int64 ∷ []) (int (len vs) ∷ [])) ∷ []))
-  e ← new K.Expr 16 (some (sym x) ∷ (some (ref (named K.Array′ (more (typ K.Any) (more (int 1) empty))) a) ∷ []))
+  a ← vector_of_any vs
+  e ← new K.Expr 16 (some (sym x) ∷ (some a ∷ []))
   give (ref K.Expr e)
 expr_row vs = type_error "Expr" "" K.Symbol unit

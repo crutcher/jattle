@@ -4,20 +4,20 @@
 from Prim.Native.Nat use ℕ, suc, zero
 from Prim.Native.String use String
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use
-    Defs, Event, Ref, Text, Ty, Val, Vals, Var, abstract, adds, bits, bottom, empty, every, more, named, only, removes, typ, type, union,
+    Defs, Event, Ref, Text, Ty, Val, Vals, Var, abstract, adds, bits, bottom, empty, every, more, named, only, removes, struct, typ, type, union,
     var, vararg, varargs
 from julia.Lists use each, nth, or_else, upto
 from julia.Maps use same_ref
 from julia.Types use
     alike, any_free, any_free_val, given, has_ty, kind_of, lower, members, no_repeats, open_ty, pack, same_ty, same_val, super_of, union_of,
     upper, var_ref
-from julia.Rows use Choice, Judge, Verdict, fails, holds, nobody, runs, several, unsettled, unsure
+from julia.Rows use Choice, Judge, Verdict, fails, holds, in_table, nobody, runs, several, unsettled, unsure
 from julia.Specific use decide, more_specific
 
 -- A variable that the type on the right binds, and what the comparison found out about it so far.
@@ -91,20 +91,33 @@ same_param J p q = cond (same_val p q) (yes []) (elim p [
 
 -- ---- Tuples: covariant, and the last member may stand for many
 
+-- Lengths that no number says: `m` and `k` more, for a length `m` that a variable on the left stands for; and one that's never the same.
+-- They equal only themselves, and no program can make such a value.
+abbrev pub longer : ℕ → Val → Val
+longer zero m = m
+longer (suc k) m = struct bottom (more (bits K.Int64 (suc k)) (more m empty))
+abbrev pub ANY_LENGTH : Val
+ANY_LENGTH = struct bottom empty
+
+-- one type that stands for many members: asked twice, so that the diagonal rule sees that they are many
+abbrev pub many_below : Ask → List Binder → Ty → Ty → Answer
+many_below J e s t = and_then (J.below e s t) (λ e'. J.below e' s t)
+
 abbrev pub all_below : Ask → List Binder → List Val → Ty → Answer
 all_below J e [] t = yes e
-all_below J e (typ (vararg s) ∷ xs) t = and_then (J.below e s t) (λ e'. J.below e' s t)  -- twice, since it stands for many
-all_below J e (typ (varargs s n) ∷ xs) t = or_try (J.below e s t) (can't_tell "a tuple with Vararg{T, N} on the left")
+all_below J e (typ (vararg s) ∷ xs) t = many_below J e s t
+all_below J e (typ (varargs s n) ∷ xs) t = many_below J e s t
 all_below J e (typ s ∷ xs) t = and_then (J.below e s t) (λ e'. all_below J e' xs t)
 all_below J e (v ∷ xs) t = no
 
 abbrev pub counted : Ask → List Binder → List Val → Ty → Val → ℕ → Answer
 counted J e [] t n k = J.equal e (bits K.Int64 k) n
-counted J e (typ (vararg s) ∷ xs) t n k = can't_tell "a tuple of any length against one of length N"
-counted J e (typ (varargs s m) ∷ xs) t n k = can't_tell "two tuples with a length of their own"
+counted J e (typ (vararg s) ∷ xs) t n k = and_then (many_below J e s t) (λ e'. J.equal e' ANY_LENGTH n)
+counted J e (typ (varargs s m) ∷ xs) t n k = and_then (many_below J e s t) (λ e'. J.equal e' (longer k m) n)
 counted J e (typ s ∷ xs) t n k = and_then (J.below e s t) (λ e'. counted J e' xs t n (suc k))
 counted J e (v ∷ xs) t n k = no
 
+-- What is on the left has to fit whatever its variables stand for. So `Vararg{T, N}` there may be of any length, and none is too short.
 abbrev pub tuples : Ask → List Binder → List Val → List Val → Answer
 tuples J e [] [] = yes e
 tuples J e (x ∷ xs) [] = no
@@ -112,17 +125,25 @@ tuples J e xs (typ (vararg t) ∷ []) = all_below J e xs t
 tuples J e xs (typ (varargs t n) ∷ []) = counted J e xs t n 0
 tuples J e [] (y ∷ ys) = no
 tuples J e (typ (vararg s) ∷ xs) (y ∷ ys) = no
-tuples J e (typ (varargs s n) ∷ xs) (y ∷ ys) = can't_tell "a tuple with Vararg{T, N} on the left"
+tuples J e (typ (varargs s n) ∷ xs) (y ∷ ys) = no
 tuples J e (typ s ∷ xs) (typ t ∷ ys) = and_then (J.below e s t) (λ e'. tuples J e' xs ys)
 tuples J e (x ∷ xs) (y ∷ ys) = no
 
--- all other parameters: invariant
+-- all other parameters, and a tuple's own members where the tuple is a parameter: invariant
+abbrev pub all_equal_to : Ask → List Binder → List Val → Ty → Val → ℕ → Answer
+all_equal_to J e [] t n k = J.equal e (bits K.Int64 k) n
+all_equal_to J e (typ (vararg s) ∷ xs) t n k = no
+all_equal_to J e (typ (varargs s m) ∷ xs) t n k = and_then (J.equal e (typ s) (typ t)) (λ e'. J.equal e' (longer k m) n)
+all_equal_to J e (typ s ∷ xs) t n k = and_then (J.equal e (typ s) (typ t)) (λ e'. all_equal_to J e' xs t n (suc k))
+all_equal_to J e (v ∷ xs) t n k = no
+
 abbrev pub all_equal : Ask → List Binder → List Val → List Val → Answer
 all_equal J e [] [] = yes e
-all_equal J e (typ (vararg s) ∷ xs) ys = can't_tell "a tuple with Vararg as a parameter"
-all_equal J e xs (typ (vararg t) ∷ ys) = can't_tell "a tuple with Vararg as a parameter"
-all_equal J e (typ (varargs s n) ∷ xs) ys = can't_tell "a tuple with Vararg as a parameter"
-all_equal J e xs (typ (varargs t n) ∷ ys) = can't_tell "a tuple with Vararg as a parameter"
+all_equal J e (typ (vararg s) ∷ xs) (typ (vararg t) ∷ ys) = J.equal e (typ s) (typ t)
+all_equal J e xs (typ (varargs t n) ∷ ys) = all_equal_to J e xs t n 0
+all_equal J e (typ (vararg s) ∷ xs) ys = no
+all_equal J e (typ (varargs s m) ∷ xs) ys = no
+all_equal J e xs (typ (vararg t) ∷ ys) = no
 all_equal J e (x ∷ xs) (y ∷ ys) = and_then (J.equal e x y) (λ e'. all_equal J e' xs ys)
 all_equal J e _ _ = no
 
@@ -339,11 +360,11 @@ pub record Candidate : Type 0 where
   pub sig : Ty
   pub statics : List Val
 
--- the methods that a call fits, among events counted from `i`; and why there may be one more
+-- the methods that a call fits, among events counted from `i`; and why there may be one more. Only those that every call sees
 abbrev pub candidates : Ask → Defs → Ty → List ℕ → List Event → ℕ → List Candidate × Option Text
 candidates J D a gone [] i = ([], none)
 candidates J D a gone (adds m ∷ es) i = let (rest, doubt) = candidates J D a gone es (suc i) in
-  cond (among i gone) ((rest, doubt)) (elim (fit J D [] a m.sig) [
+  cond (among i gone || not (in_table none m.table)) ((rest, doubt)) (elim (fit J D [] a m.sig) [
       fits vs _ ↦ (record { place = i; sig = m.sig; statics = vs } ∷ rest, doubt)
     | misses ↦ (rest, doubt)
     | doubtful why ↦ (rest, some why)

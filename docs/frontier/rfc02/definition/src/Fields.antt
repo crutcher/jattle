@@ -1,15 +1,15 @@
 -- Fields: `getfield`, `setfield!`, `isdefined`, `nfields`, `new`. A field is a cell of an object, a part of a value, or, for a type and other
 -- things that definitions made, an answer computed on the spot.
-from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌-◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌
 from Prim.Native.String use String
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use
-    Cell, Defs, Ref, Text, Ty, Val, Vals, bits, bottom, def, empty, every, inside, item, layout, named, nowhere, only, plain, ptr, ref,
+    Cell, Defs, Place, Ref, Text, Ty, Val, Vals, bits, bottom, def, empty, every, inside, item, layout, more, named, nowhere, only, plain, ptr, ref,
     struct, sym, tvar, typ, type, union, var, vararg, varargs
 from julia.Lists use each, join, len, nth, or_else, same
 from julia.Verbs use Do, cell, definitions, give, head, new, throw, write, ◌>>=◌, ◌>>◌
@@ -18,7 +18,7 @@ from julia.Types use
 from julia.Layout use element, fields_placed, stride
 from julia.Flags use name_flags, type_flags
 from julia.Bytes use fresh
-from julia.Rows use Judge, bool, complain, int, not_yet, nonsense, out_of_bounds, pointer_to, settle, svec, type_error, undefined_reference
+from julia.Rows use Judge, bool, complain, int, not_yet, nonsense, out_of_bounds, pointer_to, settle, svec, tuple_of, type_error, undefined_reference
 
 -- The type of a reference to a Memory's elements, and back: the same parameters.
 abbrev pub ref_type : Ty → Ty
@@ -27,6 +27,17 @@ ref_type t = t
 abbrev pub memory_type : Ty → Ty
 memory_type (named n ps) = named K.GenericMemory′ ps
 memory_type t = t
+
+-- `Memory{t}`. Module 0 is Core
+abbrev pub memory_of : Ty → Ty
+memory_of t = named K.GenericMemory′ (more (sym (bytes "not_atomic")) (more (typ t) (more (bits (named K.AddrSpace′ (more (def K.Module 0) empty)) 0) empty)))
+
+-- a new `Vector{Any}`: a Memory, and an object that says where in it the vector begins and how long it is
+abbrev pub vector_of_any : List Val → Do Val
+vector_of_any vs = do
+  m ← new (memory_of K.Any) (8 * len vs) (each some vs)
+  a ← new (named K.Array′ (more (typ K.Any) (more (int 1) empty))) 24 (some (item (ref_type (memory_of K.Any)) m 0) ∷ (some (tuple_of (K.Int64 ∷ []) (int (len vs) ∷ [])) ∷ []))
+  give (ref (named K.Array′ (more (typ K.Any) (more (int 1) empty))) a)
 
 abbrev pub is_memory : Ty → Bool
 is_memory t = is_named K.GenericMemory′ t
@@ -41,11 +52,28 @@ abbrev pub no_field : {A : Type 0} → Ty → Val → Val → Do A
 no_field t v (sym x) = throw (struct K.FieldError (pack (typ t ∷ sym x ∷ [])))
 no_field t v i = out_of_bounds v i
 
--- How many elements a Memory has. One that was made over a String has the String's bytes, without the zero at the end.
-abbrev pub elements : Ref → Do ℕ
-elements r = do
+-- What a Memory's name stands for: cells of its own, or a window onto bytes that are another's, as `unsafe_wrap` makes them. A window is an
+-- object of the prelude's type `Window`, which holds a pointer and a count; a program sees it as a `Memory`, never as that.
+pub data Store : Type 0 where
+  cells : ℕ → Store  -- how many
+  window : Place → ℕ → ℕ → Store  -- where its first element is, and how many there are
+
+abbrev pub window_from : Option Cell → Option Cell → Do Store
+window_from (some (some (ptr t p o))) (some (some (bits u n))) = give (window p o n)
+window_from a b = nonsense "a window without its pointer"
+
+abbrev pub store_of : Ref → Do Store
+store_of r = do
   h ← head r
-  elim h [ none ↦ nonsense "a reference to no object" | some o ↦ give (cond (alike K.String o.type) (o.size - 1) o.size) ]
+  elim h [
+      none ↦ nonsense "a reference to no object"
+    | some o ↦ cond (alike K.Window o.type) (do a ← cell r 0; n ← cell r 1; window_from a n)
+        (give (cells (cond (alike K.String o.type) (o.size - 1) o.size)))  -- without the zero at a String's end
+  ]
+
+-- How many elements a Memory has, or letters a String.
+abbrev pub elements : Ref → Do ℕ
+elements r = do s ← store_of r; give (elim s [ cells n ↦ n | window p o n ↦ n ])
 
 abbrev pub VOID : Ty
 VOID = pointer_to K.Nothing
@@ -122,13 +150,14 @@ part t v f none = no_field t v f
 -- a Memory's two fields are its length, and a pointer to its first element
 abbrev pub memory_field : Ref → ℕ → Do Val
 memory_field r zero = do n ← elements r; give (int n)
-memory_field r i = give (ptr VOID (inside r) 0)
+memory_field r i = do s ← store_of r; give (elim s [ cells n ↦ ptr VOID (inside r) 0 | window p o n ↦ ptr VOID p o ])
 
 -- A MemoryRef's: a pointer to the element, and the Memory. For elements without a size the pointer is just the element's number.
 abbrev pub item_field : Defs → Ty → Ref → ℕ → ℕ → Do Val
 item_field D t r i zero = elim (element D (memory_type t)) [
     none ↦ not_yet "a Memory of such elements"
-  | some e ↦ give (cond (eqb e.1.size 0) (ptr VOID nowhere i) (cond e.1.tagged (ptr VOID nowhere i) (ptr VOID (inside r) (i * stride e.1))))
+  | some e ↦ cond (eqb e.1.size 0 || e.1.tagged) (give (ptr VOID nowhere i))
+      (do s ← store_of r; give (elim s [ cells n ↦ ptr VOID (inside r) (i * stride e.1) | window p o n ↦ ptr VOID p (o + i * stride e.1) ]))
   ]
 item_field D t r i n = give (ref (memory_type t) r)
 

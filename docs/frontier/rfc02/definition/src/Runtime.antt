@@ -1,7 +1,7 @@
 -- C functions that ask nothing of the outside: on strings and memory, on types, and on modules.
 from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, false, ◌&&◌
+from std.Bool use Bool, cond, false
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
@@ -9,19 +9,19 @@ use julia.Known as K
 use julia.Names as N
 from julia.Names use Foreign, name_of
 from julia.State use
-    Cell, Defs, Place, Ref, Text, Ty, Val, bits, constant, def, empty, every, gap, inside, letters, more, named, nowhere, ptr, ref, struct,
+    Cell, Defs, Place, Ref, Text, Ty, Val, bits, constant, def, empty, every, gap, inside, letters, more, nowhere, ptr, ref, struct,
     sym, typ, var
 from julia.Lists use all_of, each, from, len, nth, upto
 from julia.Maps use same_ref
-from julia.Verbs use Do, definitions, give, head, new, ◌>>=◌
+from julia.Verbs use Do, definitions, give, head, new, throw, ◌>>=◌
 from julia.Types use alike, any_free, field_types, same_ty, upper, var_ref
 from julia.Layout use element, fields_placed, stride
 from julia.Bytes use byte_list
-from julia.Fields use new_row
-from julia.Memory use peek, poke, read_cells, read_text, write_cells
+from julia.Fields use Store, VOID, elements, memory_of, new_row, store_of, window
+from julia.Memory use cell_at, move_elements, peek, poke, read_cells, read_text
 from julia.Globals use it_is, meaning, module_name
 from julia.Hash use object_id
-from julia.Rows use Judge, complain, letter_cells, new_text, no_row, nonsense, not_yet, settle, svec, unit
+from julia.Rows use Judge, complain, int, letter_cells, new_text, no_row, nonsense, not_yet, settle, svec, unit
 
 -- ---- Texts behind a pointer
 
@@ -46,6 +46,10 @@ abbrev pub first_byte : ℕ → List ℕ → ℕ → Option ℕ
 first_byte c [] i = none
 first_byte c (b ∷ bs) i = cond (eqb b c) (some i) (first_byte c bs (suc i))
 
+abbrev pub last_byte : ℕ → List ℕ → ℕ → Option ℕ → Option ℕ
+last_byte c [] i found_ = found_
+last_byte c (b ∷ bs) i found_ = last_byte c bs (suc i) (cond (eqb b c) (some i) found_)
+
 -- -1, 0 or 1, as a C int
 abbrev pub compared : List ℕ → List ℕ → ℕ
 compared [] [] = 0
@@ -53,29 +57,39 @@ compared [] (b ∷ bs) = 2 ^ 32 - 1
 compared (a ∷ as_) [] = 1
 compared (a ∷ as_) (b ∷ bs) = cond (eqb a b) (compared as_ bs) (cond (ltb a b) (2 ^ 32 - 1) 1)
 
--- ---- Strings and Memory. A `Memory{UInt8}` that was made over a String is that String's object, seen at another type
+-- ---- Strings and Memory. A `Memory{UInt8}` that was made over a String is a window onto it
 
--- `Memory{UInt8}`. Module 0 is Core
-abbrev pub BYTES : Ty
-BYTES = named K.GenericMemory′ (more (sym (bytes "not_atomic")) (more (typ K.UInt8) (more (bits (named K.AddrSpace′ (more (def K.Module 0) empty)) 0) empty)))
+abbrev pub new_window : Ty → Place → ℕ → ℕ → Do Val
+new_window t p o n = do
+  r ← new K.Window 16 (some (ptr VOID p o) ∷ (some (int n) ∷ []))
+  give (ref t r)
 
--- rc1 cuts the String itself short if fewer bytes are wanted. Nothing else can reach it then, so here it's a new one.
+-- the String that a Memory's bytes belong to, if it's a window onto one from its first letter on
+abbrev pub is_string : Ref → Do Bool
+is_string r = do h ← head r; give (elim h [ some o ↦ alike K.String o.type | none ↦ false ])
+
+abbrev pub string_under : Store → Do (Option Ref)
+string_under (window (inside q) zero n) = do b ← is_string q; give (cond b (some q) none)
+string_under _ = give none
+
+-- The String itself, if it has as many letters as are wanted. rc1 cuts it short if fewer are wanted; here that gives a new one.
 abbrev pub string_of_memory : Ref → ℕ → Do Val
 string_of_memory r n = do
   bs ← read_text r
-  D ← definitions
-  h ← head r
-  cond (elim h [ some o ↦ alike K.String o.type && eqb (len bs) n | none ↦ false ]) (give (ref K.String r)) (new_text (upto n bs))
+  s ← store_of r
+  q ← string_under s
+  fresh_ ← give (new_text (upto n bs))
+  elim q [ some p ↦ do m ← elements p; cond (eqb m n) (give (ref K.String p)) fresh_ | none ↦ fresh_ ]
 
--- where a pointer into a Memory stands, in elements
-abbrev pub element_at : Defs → Ty → ℕ → ℕ
-element_at D t o = elim (element D t) [ some e ↦ elim (stride e.1) [ zero ↦ o | suc k ↦ o / suc k ] | none ↦ 0 ]
+abbrev pub owner_row : Val → Do Val
+owner_row (ref t r) = do s ← store_of r; q ← string_under s; give (elim q [ some p ↦ ref K.String p | none ↦ ref t r ])
+owner_row v = nonsense "the owner of what is no Memory"
 
-abbrev pub copied : Ty → Ref → ℕ → Ref → ℕ → ℕ → Do Val
-copied t r o s i n = do
+-- `n` elements of a Memory's type
+abbrev pub copied : Ty → Place → ℕ → Place → ℕ → ℕ → Do Val
+copied t p o q i n = do
   D ← definitions
-  cs ← read_cells s (element_at D t i) n
-  write_cells r (element_at D t o) cs
+  elim (element D t) [ some e ↦ move_elements D e.0 (stride e.1) n p o q i | none ↦ nonsense "a Memory of such elements" ]
 
 -- `n` references from a `Ptr{Any}`
 abbrev pub all_there : List Cell → Do (List Val)
@@ -108,7 +122,9 @@ abbrev pub runtime : Foreign → Judge → ℕ → Ty → List Val → Do Val
 runtime N.jl_alloc_string J w t (bits u n ∷ []) = do
   r ← new K.String (n + 9) (letter_cells (all_of (suc n) 0))
   give (ref K.String r)
-runtime N.jl_string_to_genericmemory J w t (ref u r ∷ []) = give (ref BYTES r)
+runtime N.jl_string_to_genericmemory J w t (ref u r ∷ []) = do n ← elements r; new_window (memory_of K.UInt8) (inside r) 0 n
+runtime N.jl_ptr_to_genericmemory J w t (typ u ∷ ptr a p o ∷ (bits b n ∷ (_ ∷ []))) = new_window u p o n
+runtime N.jl_genericmemory_owner J w t (v ∷ []) = owner_row v
 runtime N.jl_genericmemory_to_string J w t (ref u r ∷ bits v n ∷ []) = string_of_memory r n
 runtime N.jl_pchar_to_string J w t (ptr u p o ∷ bits v n ∷ []) = do x ← bytes_at p o n; new_text x
 runtime N.jl_cstr_to_string J w t (ptr u p o ∷ []) = do x ← text_at p o; new_text x
@@ -118,13 +134,18 @@ runtime N.strcmp J w t (ptr u p o ∷ ptr v q i ∷ []) = do x ← text_at p o; 
 runtime N.memset J w t (ptr u p o ∷ bits v c ∷ (bits z n ∷ [])) =
   cond (eqb n 0) (give (ptr t p o)) (do x ← poke p o n (c % 256 * ((256 ^ n - 1) / 255)); give (ptr t p o))
 runtime N.memcmp J w t (ptr u p o ∷ ptr v q i ∷ (bits z n ∷ [])) = do x ← bytes_at p o n; y ← bytes_at q i n; give (bits t (compared x y))
+runtime N.memrchr J w t (ptr u p o ∷ bits v c ∷ (bits z n ∷ [])) = do
+  x ← bytes_at p o n
+  give (elim (last_byte (c % 256) x 0 none) [ some i ↦ ptr t p (o + i) | none ↦ ptr t nowhere 0 ])
 runtime N.memchr J w t (ptr u p o ∷ bits v c ∷ (bits z n ∷ [])) = do
   x ← bytes_at p o n
   give (elim (first_byte (c % 256) x 0) [ some i ↦ ptr t p (o + i) | none ↦ ptr t nowhere 0 ])
 runtime N.jl_genericmemory_copyto J w t (ref a r ∷ ptr b p o ∷ (ref c s ∷ (ptr d q i ∷ (bits v n ∷ [])))) =
-  cond (same_ty a c) (copied a r o s i n) (complain K.ArgumentError (bytes "jl_genericmemory_copyto requires source and dest to have same type"))
+  cond (same_ty a c) (copied a p o q i n) (complain K.ArgumentError (bytes "jl_genericmemory_copyto requires source and dest to have same type"))
 runtime N.jl_new_structv J w t (T ∷ ptr u (inside r) o ∷ (bits v n ∷ [])) = do
-  cs ← read_cells r (o / 8) n
+  D ← definitions
+  c ← cell_at D r o
+  cs ← elim c [ some x ↦ read_cells r x.0 n | none ↦ nonsense "values where no cell begins" ]
   vs ← all_there cs
   new_row J T vs
 runtime N.jl_types_equal J w t (typ a ∷ typ b ∷ []) = do yes_ ← both_ways J a b; give (bits t (cond yes_ 1 0))
@@ -147,6 +168,27 @@ runtime N.jl_gc_collect J w t vs = give unit
 runtime N.jl_gc_enable J w t (bits u n ∷ []) = give (bits t 1)
 runtime N.jl_gc_enable J w t (ptr u p o ∷ bits v n ∷ []) = give (bits t 1)
 runtime N.jl_get_ptls_states J w t [] = give (ptr t nowhere 0)
+runtime N.jl_cpu_wake J w t [] = give unit
+runtime N.jl_cpu_suspend J w t [] = give unit
+runtime N.jl_gc_safepoint J w t [] = give unit
+runtime N.jl_enter_threaded_region J w t [] = give unit
+runtime N.jl_exit_threaded_region J w t [] = give unit
+runtime N.jl_in_threaded_region J w t [] = give (bits t 0)
+runtime N.jl_sigatomic_begin J w t [] = give unit
+runtime N.jl_sigatomic_end J w t [] = give unit
+runtime N.jl_iolock_begin J w t [] = give unit
+runtime N.jl_iolock_end J w t [] = give unit
+-- what this build of Julia is: 1.14, for x86-64, making no image
+runtime N.jl_generating_output J w t [] = give (bits t 0)
+runtime N.jl_is_debugbuild J w t [] = give (bits t 0)
+runtime N.jl_is_assertsbuild J w t [] = give (bits t 0)
+runtime N.jl_is_char_signed J w t [] = give (bits t 1)
+runtime N.jl_ver_major J w t [] = give (bits t 1)
+runtime N.jl_ver_minor J w t [] = give (bits t 14)
+runtime N.jl_throw J w t (e ∷ []) = throw e
+-- a processor may refuse to treat numbers near zero as zero, and says so: 1. Then arithmetic is IEEE's whatever a program asks for
+runtime N.jl_set_zero_subnormals J w t (bits u n ∷ []) = give (bits t (cond (eqb n 0) 0 1))
+runtime N.jl_get_zero_subnormals J w t [] = give (bits t 0)
 runtime N.jl_wakeup_thread J w t vs = give unit
 runtime N.jl_set_task_threadpoolid J w t vs = give (bits t 1)
 runtime N.jl_get_task_threadpoolid J w t vs = give (bits t 0)

@@ -7,7 +7,7 @@ print("-- The declarations that the step itself names, by their numbers. Written
 print("from Prim.Native.Nat use ℕ")
 print("from julia.State use Ty, Val, empty, named, struct\n")
 for i, n in enumerate(names):
-    short = n.replace("Core.", "")
+    short = n.replace("Core.", "").replace("Prelude.", "")
     if n.startswith("typeof(Prelude."):        # a function of prelude/Prelude.jl, as a value
         f = n[len("typeof(Prelude."):-1]
         print(f"abbrev pub {f} : Val\n{f} = struct (named {i} empty) empty\n")

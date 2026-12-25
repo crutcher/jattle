@@ -1,17 +1,19 @@
 -- Making a task. Nearly all else about tasks is Julia code: `Base` keeps its queues, locks and waits in ordinary objects, and needs only to
 -- make a task, to choose the next one, and to switch to it.
-from Prim.Native.Nat use ℕ, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
-from std.Bool use cond, true
+from Prim.Native.Nat use ℕ, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
-from julia.State use Cell, Defs, Ref, Text, Ty, Val, bits, calling, ref
-from julia.Lists use or_else, same
+from julia.State use Caught, Cell, Defs, Ref, Text, Ty, Val, bits, calling, ref, struct
+from julia.Lists use join, len, or_else, same, upto
 from julia.Verbs use Do, cell, definitions, give, new, starts, write, ◌>>=◌, ◌>>◌
-from julia.Types use field_names, field_types, place_of
+from julia.Types use field_names, field_types, given, place_of
 from julia.Bytes use fresh
-from julia.Rows use bool, unit
+from julia.Rows use bool, complain, not_yet, svec, unit
+from julia.Fields use vector_of_any
 
 -- ---- Random numbers: a task has five numbers of its own, and a child's come from its parent's
 
@@ -58,8 +60,11 @@ abbrev pub task_cells : Defs → List (Text × Cell) → List Text → List Ty �
 task_cells D l (x ∷ xs) (t ∷ ts) = or_else (found_value x l) (or_nothing (fresh D t)) ∷ task_cells D l xs ts
 task_cells D l _ _ = []
 
+-- After the fields that a program sees come two that it doesn't: whether the task has begun, and the exceptions that it was handling when
+-- it failed.
 abbrev pub new_cells : Defs → Val → Val → Option Val → Dice → List Cell
-new_cells D f scope invoked dice = task_cells D (first_values f scope invoked dice) (field_names D K.Task) (field_types D K.Task)
+new_cells D f scope invoked dice =
+  join (task_cells D (first_values f scope invoked dice) (field_names D K.Task) (field_types D K.Task)) (some (bool false) ∷ (some (svec []) ∷ []))
 
 -- a number in a field of a task's object, such as `_state`: 0 while it may still run
 abbrev pub task_number : Defs → Ref → Text → Do ℕ
@@ -80,3 +85,41 @@ task_row me scope world f invoked = do
   r ← new K.Task 232 (new_cells D f scope invoked (child_dice (a, b, c, d, x)))
   starts r (record { stack = []; doing = calling K.start_task (ref K.Task r ∷ []) world; caught = []; scope = scope })
   give (ref K.Task r)
+
+-- ---- What others may ask about a task
+
+abbrev pub hidden : Defs → ℕ → ℕ
+hidden D n = len (field_names D K.Task) + (n - 1)
+
+abbrev pub exceptions : List Caught → List Val
+exceptions [] = []
+exceptions (c ∷ cs) = c.value ∷ exceptions cs
+
+-- the prelude's `note`: 1, it has begun; 2, what it's handling now
+abbrev pub note : List Caught → Ref → ℕ → Val → Do Val
+note now r n v = do
+  D ← definitions
+  write r (hidden D n) (some (cond (eqb n 1) v (svec (exceptions now))))
+  give unit
+
+abbrev pub number_in : Option Cell → ℕ
+number_in (some (some (bits u n))) = n
+number_in c = 0
+
+abbrev pub started : Ref → Ty → Do Val
+started r t = do D ← definitions; c ← cell r (hidden D 1); give (bits t (number_in c))
+
+abbrev pub noted : Option Cell → List Val
+noted (some (some (struct t vs))) = given vs
+noted c = []
+
+-- `jl_get_excstack`, the newest first, as a Vector{Any}: of the running task itself, or what another noted when it failed
+abbrev pub exceptions_row : Option (List Caught) → Ref → Bool → ℕ → Do Val
+exceptions_row (some now) r true n = not_yet "a stack trace as an array"
+exceptions_row (some now) r false n = vector_of_any (upto n (exceptions now))
+exceptions_row none r with_trace n = do
+  D ← definitions
+  state ← task_number D r (bytes "_state")
+  c ← cell r (hidden D 2)
+  cond (eqb state 0) (complain K.ErrorException (bytes "Inspecting the exception stack of a task which might be running concurrently isn't allowed."))
+    (cond (with_trace && not (eqb (len (noted c)) 0)) (not_yet "a stack trace as an array") (vector_of_any (upto n (noted c))))
