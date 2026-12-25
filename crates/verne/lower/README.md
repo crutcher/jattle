@@ -406,6 +406,12 @@ first (`res-none`). A `tnone` right side of `&&`/`||` leaves the whole a `Bool`.
 `Union{}`, for an undeclared global, since it may be set later; the checker's claim holds under `Typed`,
 which binds exactly the declared globals.
 
+How far the checker reaches is measured by `tools/python/check_coverage.py`, on programs from eval's M4
+generator; `#2127` records each measurement. `proofs/CheckAgree.antt`, which that tool writes, holds 15
+programs' 78 statements, each the tool's answer as a `refl` proof of the kernel's `chk`, so the measurement's
+mirror of `chk` stays checked against the real one. Lexing those programs in the kernel normalizes `⊻` and
+`≤`, so `lower` names `util/normalize` directly.
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
