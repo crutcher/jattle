@@ -1,0 +1,383 @@
+-- What `Dict`'s slot table means as a collection (#2160): a finite map, met once each by iteration.
+-- Exported for `Dict` (C4 of #1239); see ../README.md. Laws about specs/SlotTable.antt's definitions,
+-- which the code computes exactly.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, set, replicate, length-replicate, get_or-replicate, get_or-eq_default
+from native.Nat use mod-lt, mod-eq_of_lt, add-mod-mod, mod-add-mod, add-mod_right
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+use Rattle.base.specs.SlotTable as st
+
+-- Slot `d` steps round from slot `h` (1-based), and how many steps slot `j` is from slot `h`.
+abbrev pub pos : ℕ → ℕ → ℕ → ℕ
+pos sz h d = (h - 1 + d) % sz + 1
+
+abbrev pub dist : ℕ → ℕ → ℕ → ℕ
+dist sz h j = (j + sz - h) % sz
+
+pub pos-zero : (sz h : ℕ) → 1 ≤ h → h ≤ sz → pos sz h 0 ≡ h
+pos-zero sz h lo hi =
+  let z : h - 1 + 0 ≡ h - 1 = omega in
+  let m : (h - 1) % sz ≡ h - 1 = mod-eq_of_lt (omega) in
+  rw (z, m) omega
+
+pub pos-dist : (sz h j : ℕ) → 1 ≤ h → h ≤ sz → 1 ≤ j → j ≤ sz → pos sz h (dist sz h j) ≡ j
+pos-dist sz h j a b c d =
+  let s1 : (h - 1 + (j + sz - h) % sz) % sz ≡ (h - 1 + (j + sz - h)) % sz = add-mod-mod (h - 1) (j + sz - h) sz in
+  let s2 : h - 1 + (j + sz - h) ≡ j - 1 + sz = omega in
+  let s3 : (j - 1 + sz) % sz ≡ (j - 1) % sz = add-mod_right (j - 1) sz in
+  let s4 : (j - 1) % sz ≡ j - 1 = mod-eq_of_lt (omega) in
+  rw (s1, s2, s3, s4) omega
+
+pub nxt-pos : (sz h d : ℕ) → 0 < sz → st.nxt sz (pos sz h d) ≡ pos sz h (suc d)
+nxt-pos sz h d nz =
+  let z : eqb sz 0 ≡ false = grind in
+  let a : ((h - 1 + d) % sz + 1) % sz ≡ (h - 1 + d + 1) % sz = mod-add-mod (h - 1 + d) sz 1 in
+  let b : h - 1 + suc d ≡ h - 1 + d + 1 = omega in
+  rw (z, a, b) refl
+
+-- ## Lookup
+
+-- `find_from` answers only with a slot that holds the short hash, whose entry the test accepts.
+pub find_from-sound : (m : ℕ → Bool) (ss es : List ℕ) (sz sh j k r : ℕ) → st.find_from m ss es sz sh j k ≡ r → r ≢ 0
+  → (st.at ss r ≡ sh) × (m (st.at es r) ≡ true)
+find_from-sound m ss es sz sh j zero r e ne = grind (e, ne)
+find_from-sound m ss es sz sh j (suc k) r e ne =
+  grind (e, ne, find_from-sound m ss es sz sh (st.nxt sz j) k r)
+
+-- And it finds such a slot `t` steps round from where it starts, when it may go that far and no slot
+-- before it is empty.
+pub find_from-reach : (m : ℕ → Bool) (ss es : List ℕ) (sz sh h d t k : ℕ) → 0 < sz → 0 < sh → t ≤ k
+  → ((i : ℕ) → i < t → st.at ss (pos sz h (d + i)) ≢ 0) → st.at ss (pos sz h (d + t)) ≡ sh
+  → m (st.at es (pos sz h (d + t))) ≡ true → st.find_from m ss es sz sh (pos sz h d) k ≢ 0
+find_from-reach m ss es sz sh h d zero zero nz sh0 le path tgt hit =
+  let q : d + 0 ≡ d = omega in
+  let tg : st.at ss (pos sz h d) ≡ sh = subst (λ x. st.at ss (pos sz h x) ≡ sh) q tgt in
+  let ht : m (st.at es (pos sz h d)) ≡ true = subst (λ x. m (st.at es (pos sz h x)) ≡ true) q hit in
+  grind (tg, ht)
+find_from-reach m ss es sz sh h d zero (suc k) nz sh0 le path tgt hit =
+  let q : d + 0 ≡ d = omega in
+  let tg : st.at ss (pos sz h d) ≡ sh = subst (λ x. st.at ss (pos sz h x) ≡ sh) q tgt in
+  let ht : m (st.at es (pos sz h d)) ≡ true = subst (λ x. m (st.at es (pos sz h x)) ≡ true) q hit in
+  grind (tg, ht)
+find_from-reach m ss es sz sh h d (suc t) zero nz sh0 le path tgt hit = absurd (omega le)
+find_from-reach m ss es sz sh h d (suc t) (suc k) nz sh0 le path tgt hit =
+  let q : d + 0 ≡ d = omega in
+  let p0 : st.at ss (pos sz h d) ≢ 0 = subst (λ x. st.at ss (pos sz h x) ≢ 0) q (path 0 omega) in
+  let sh' : (i : ℕ) → d + suc i ≡ suc d + i = λ i. omega in
+  let ih : st.find_from m ss es sz sh (pos sz h (suc d)) k ≢ 0 =
+    find_from-reach m ss es sz sh h (suc d) t k nz sh0 (omega)
+      (λ i. λ lt. subst (λ x. st.at ss (pos sz h x) ≢ 0) (sh' i) (path (suc i) omega))
+      (subst (λ x. st.at ss (pos sz h x) ≡ sh) (sh' t) tgt)
+      (subst (λ x. m (st.at es (pos sz h x)) ≡ true) (sh' t) hit) in
+  grind (p0, ih, nxt-pos sz h d nz)
+
+-- The same, from the start slot.
+pub find_from-reach0 : (m : ℕ → Bool) (ss es : List ℕ) (sz sh h t k : ℕ) → 0 < sz → 0 < sh → t ≤ k
+  → ((i : ℕ) → i < t → st.at ss (pos sz h i) ≢ 0) → st.at ss (pos sz h t) ≡ sh
+  → m (st.at es (pos sz h t)) ≡ true → st.find_from m ss es sz sh (pos sz h 0) k ≢ 0
+find_from-reach0 m ss es sz sh h t k nz sh0 le path tgt hit =
+  let z : (i : ℕ) → i ≡ 0 + i = λ i. omega in
+  find_from-reach m ss es sz sh h 0 t k nz sh0 le
+    (λ i. λ lt. subst (λ x. st.at ss (pos sz h x) ≢ 0) (z i) (path i lt))
+    (subst (λ x. st.at ss (pos sz h x) ≡ sh) (z t) tgt)
+    (subst (λ x. m (st.at es (pos sz h x)) ≡ true) (z t) hit)
+
+-- How many slots are full.
+pub nfull : List ℕ → ℕ
+nfull [] = 0
+nfull (b ∷ r) = cond (st.filled b) 1 0 + nfull r
+
+pub nfull-pos : (ss : List ℕ) (i : ℕ) → st.filled (get_or ss i 0) ≡ true → 1 ≤ nfull ss
+unfolding nfull
+nfull-pos [] i f = absurd (cc only f)
+nfull-pos (b ∷ r) zero f = grind (f)
+nfull-pos (b ∷ r) (suc i) f = grind (f, nfull-pos r i f)
+
+pub nfull-replicate : (n : ℕ) → nfull (replicate n 0) ≡ 0
+unfolding nfull replicate
+nfull-replicate zero = refl
+nfull-replicate (suc n) = grind (nfull-replicate n)
+
+pub get_or-nz : (ss : List ℕ) (i : ℕ) → get_or ss i 0 ≢ 0 → i < length ss
+get_or-nz [] i ne = absurd (ne refl)
+get_or-nz (b ∷ r) zero ne = omega
+get_or-nz (b ∷ r) (suc i) ne = omega (get_or-nz r i ne)
+
+-- A slot whose byte isn't 0 is in the table.
+pub at-nonzero-in : (ss : List ℕ) (r : ℕ) → st.at ss r ≢ 0 → r ≤ length ss
+at-nonzero-in ss r ne = omega (get_or-nz ss (r - 1) ne)
+
+-- ## The table's invariant
+
+-- A full slot's entry's home slot.
+abbrev pub home : (ℕ → ℕ) → List ℕ → List ℕ → ℕ → ℕ
+home hs ss es j = st.hashindex (hs (st.at es j)) (length ss)
+
+-- Full slot `j` is where a probe for its entry finds it: its byte is the entry's short hash, it is at most
+-- `mp` steps from the entry's home slot, and no slot on the way is empty.
+abbrev pub placed : (ℕ → ℕ) → List ℕ → List ℕ → ℕ → ℕ → Type 0
+placed hs ss es mp j =
+  (st.at ss j ≡ st.shorthash7 (hs (st.at es j)))
+  × (dist (length ss) (home hs ss es j) j ≤ mp)
+  × ((i : ℕ) → i < dist (length ss) (home hs ss es j) j → st.at ss (pos (length ss) (home hs ss es j) i) ≢ 0)
+
+-- A well-formed table, `hs` its entries' hashes: an entry for each slot, at most `max_slots` slots,
+-- `count` the full slots, none below `idxfloor`, and each placed.
+pub record Wf (hs : ℕ → ℕ) (t : st.Tab) : Type 0 where
+  pub ents_len : length (st.Tab.ents t) ≡ length (st.Tab.slots t)
+  pub size_ok : length (st.Tab.slots t) ≤ st.max_slots
+  pub count_is : st.Tab.count t ≡ nfull (st.Tab.slots t)
+  pub floor_in : (1 ≤ st.Tab.idxfloor t) × (st.Tab.idxfloor t ≤ length (st.Tab.slots t) + 1)
+  pub floor_ok : (j : ℕ) → 1 ≤ j → j < st.Tab.idxfloor t → st.filled (st.at (st.Tab.slots t) j) ≡ false
+  pub placed_all : (j : ℕ) → 1 ≤ j → j ≤ length (st.Tab.slots t) → st.filled (st.at (st.Tab.slots t) j) ≡ true
+    → placed hs (st.Tab.slots t) (st.Tab.ents t) (st.Tab.maxprobe t) j
+
+-- No slot of an emptied list is full.
+pub get_or-replicate0 : (n i : ℕ) → ◌≡◌ {A = ℕ} (get_or (replicate n 0) i 0) 0
+unfolding replicate
+get_or-replicate0 zero i = refl
+get_or-replicate0 (suc n) zero = refl
+get_or-replicate0 (suc n) (suc i) = get_or-replicate0 n i
+
+pub fresh-wf : (hs : ℕ → ℕ) → Wf hs st.fresh
+unfolding nfull
+fresh-wf hs = record { ents_len = refl; size_ok = omega; count_is = refl; floor_in = (omega, omega); floor_ok = λ j. λ lo. λ hi. refl;
+  placed_all = λ j. λ lo. λ hi. λ f. absurd (omega) }
+
+pub empty-wf : (hs : ℕ → ℕ) (t : st.Tab) → Wf hs t → Wf hs (st.empty t)
+empty-wf hs t w =
+  let L : length (replicate (length (st.Tab.slots t)) 0) ≡ length (st.Tab.slots t) = length-replicate (length (st.Tab.slots t)) 0 in
+  let z : (j : ℕ) → st.filled (st.at (replicate (length (st.Tab.slots t)) 0) j) ≡ false =
+    λ j. rw (get_or-replicate0 (length (st.Tab.slots t)) (j - 1)) refl in
+  record {
+    ents_len = w.ents_len ∙ sym L;
+    size_ok = rw L w.size_ok;
+    count_is = sym (nfull-replicate (length (st.Tab.slots t)));
+    floor_in = (grind, grind (L));
+    floor_ok = λ j. λ lo. λ hi. z j;
+    placed_all = λ j. λ lo. λ hi. λ f. absurd (cc only (f, z j)) }
+
+-- `find`'s answer, when not 0, is a full slot whose entry the test accepts.
+pub find-sound : (m : ℕ → Bool) (t : st.Tab) (hk : ℕ) → st.find m t hk ≢ 0
+  → (1 ≤ st.find m t hk) × (st.find m t hk ≤ length (st.Tab.slots t))
+    × (st.filled (st.at (st.Tab.slots t) (st.find m t hk)) ≡ true) × (m (st.at (st.Tab.ents t) (st.find m t hk)) ≡ true)
+find-sound m t hk ne =
+  let c : eqb (st.Tab.count t) 0 ≡ false = grind (ne) in
+  let eq : st.find_from m (st.Tab.slots t) (st.Tab.ents t) (length (st.Tab.slots t)) (st.shorthash7 hk)
+      (st.hashindex hk (length (st.Tab.slots t))) (st.Tab.maxprobe t) ≡ st.find m t hk = grind (c) in
+  let fs = find_from-sound m (st.Tab.slots t) (st.Tab.ents t) (length (st.Tab.slots t)) (st.shorthash7 hk)
+      (st.hashindex hk (length (st.Tab.slots t))) (st.Tab.maxprobe t) (st.find m t hk) eq ne in
+  let inn : st.find m t hk ≤ length (st.Tab.slots t) = at-nonzero-in (st.Tab.slots t) (st.find m t hk) (grind (fs.0)) in
+  (omega (ne), inn, grind (fs.0), fs.1)
+
+-- In a well-formed table, `find` misses no full slot whose entry the test accepts and has the hash.
+pub find-complete : (hs : ℕ → ℕ) (m : ℕ → Bool) (t : st.Tab) (hk j : ℕ) → Wf hs t → 1 ≤ j
+  → j ≤ length (st.Tab.slots t) → st.filled (st.at (st.Tab.slots t) j) ≡ true → m (st.at (st.Tab.ents t) j) ≡ true
+  → hs (st.at (st.Tab.ents t) j) ≡ hk → st.find m t hk ≢ 0
+find-complete hs m t hk j w lo hi f hit h =
+  let nz : 0 < length (st.Tab.slots t) = omega (lo, hi) in
+  let cnt : 1 ≤ st.Tab.count t = rw (w.count_is) (nfull-pos (st.Tab.slots t) (j - 1) f) in
+  let pl = w.placed_all j lo hi f in
+  let hlo : 1 ≤ st.hashindex hk (length (st.Tab.slots t)) = grind (nz) in
+  let hhi : st.hashindex hk (length (st.Tab.slots t)) ≤ length (st.Tab.slots t) = grind (nz, mod-lt) in
+  let path : (i : ℕ) → i < dist (length (st.Tab.slots t)) (st.hashindex hk (length (st.Tab.slots t))) j
+      → st.at (st.Tab.slots t) (pos (length (st.Tab.slots t)) (st.hashindex hk (length (st.Tab.slots t))) i) ≢ 0 =
+    subst (λ x. (i : ℕ) → i < dist (length (st.Tab.slots t)) (st.hashindex x (length (st.Tab.slots t))) j
+      → st.at (st.Tab.slots t) (pos (length (st.Tab.slots t)) (st.hashindex x (length (st.Tab.slots t))) i) ≢ 0) h pl.2 in
+  let tg : st.at (st.Tab.slots t) j ≡ st.shorthash7 hk = subst (λ x. st.at (st.Tab.slots t) j ≡ st.shorthash7 x) h pl.0 in
+  let back : pos (length (st.Tab.slots t)) (st.hashindex hk (length (st.Tab.slots t)))
+      (dist (length (st.Tab.slots t)) (st.hashindex hk (length (st.Tab.slots t))) j) ≡ j =
+    pos-dist (length (st.Tab.slots t)) (st.hashindex hk (length (st.Tab.slots t))) j hlo hhi lo hi in
+  let reach : st.find_from m (st.Tab.slots t) (st.Tab.ents t) (length (st.Tab.slots t)) (st.shorthash7 hk)
+      (pos (length (st.Tab.slots t)) (st.hashindex hk (length (st.Tab.slots t))) 0) (st.Tab.maxprobe t) ≢ 0 =
+    find_from-reach0 m (st.Tab.slots t) (st.Tab.ents t) (length (st.Tab.slots t)) (st.shorthash7 hk)
+      (st.hashindex hk (length (st.Tab.slots t))) (dist (length (st.Tab.slots t)) (st.hashindex hk (length (st.Tab.slots t))) j)
+      (st.Tab.maxprobe t) nz (omega)
+      (subst (λ x. dist (length (st.Tab.slots t)) x j ≤ st.Tab.maxprobe t) (ap (λ x. st.hashindex x (length (st.Tab.slots t))) h) pl.1)
+      path (rw back tg) (rw back hit) in
+  let reach' : st.find_from m (st.Tab.slots t) (st.Tab.ents t) (length (st.Tab.slots t)) (st.shorthash7 hk)
+      (st.hashindex hk (length (st.Tab.slots t))) (st.Tab.maxprobe t) ≢ 0 =
+    subst (λ x. st.find_from m (st.Tab.slots t) (st.Tab.ents t) (length (st.Tab.slots t)) (st.shorthash7 hk) x (st.Tab.maxprobe t) ≢ 0)
+      (pos-zero (length (st.Tab.slots t)) (st.hashindex hk (length (st.Tab.slots t))) hlo hhi) reach in
+  grind (cnt, reach')
+
+-- ## Iteration
+
+-- The full slots from `j`, `k` of them looked at, in slot order.
+pub fulls : List ℕ → ℕ → ℕ → List ℕ
+fulls ss j zero = []
+fulls ss j (suc k) = cond (st.filled (st.at ss j)) (j ∷ fulls ss (j + 1) k) (fulls ss (j + 1) k)
+
+pub head0 : List ℕ → ℕ
+head0 [] = 0
+head0 (x ∷ r) = x
+
+-- Whether a list holds `x`.
+pub has : List ℕ → ℕ → Bool
+has [] x = false
+has (y ∷ r) x = eqb y x || has r x
+
+-- A list rising from `lo`, each element above the one before: no element twice.
+pub rising : ℕ → List ℕ → Type 0
+rising lo [] = Unit {0}
+rising lo (x ∷ r) = (lo ≤ x) × rising (x + 1) r
+
+pub fulls-suc : (ss : List ℕ) (j k : ℕ)
+  → fulls ss j (suc k) ≡ cond (st.filled (st.at ss j)) (j ∷ fulls ss (j + 1) k) (fulls ss (j + 1) k)
+unfolding fulls
+fulls-suc ss j k = refl
+
+-- `skip_from` is the first of them, or 0.
+pub skip_from-fulls : (ss : List ℕ) (j k : ℕ) → st.skip_from ss j k ≡ head0 (fulls ss j k)
+unfolding fulls head0
+skip_from-fulls ss j zero = refl
+skip_from-fulls ss j (suc k) = grind (skip_from-fulls ss (j + 1) k)
+
+-- The steps of the laws below, by whether slot `j` is full.
+pub fulls-head-step : (ss : List ℕ) (j k : ℕ) (b : Bool) → st.filled (st.at ss j) ≡ b
+  → (fulls ss (j + 1) k ≡ []) ⊎ ((r : ℕ) × (j + 1 ≤ r) × (r < j + 1 + k) × (fulls ss (j + 1) k ≡ r ∷ fulls ss (r + 1) (j + 1 + k - (r + 1))))
+  → (fulls ss j (suc k) ≡ []) ⊎ ((r : ℕ) × (j ≤ r) × (r < j + suc k) × (fulls ss j (suc k) ≡ r ∷ fulls ss (r + 1) (j + suc k - (r + 1))))
+fulls-head-step ss j k true e ih =
+  let kk : k ≡ j + suc k - (j + 1) = omega in
+  inr (j, omega, omega, fulls-suc ss j k ∙ rw e (ap (λ x. j ∷ fulls ss (j + 1) x) kk))
+fulls-head-step ss j k false e ih =
+  elim ih [
+    | inl e2 ↦ inl (fulls-suc ss j k ∙ rw e e2)
+    | inr p ↦
+        let kk : j + 1 + k - (p.0 + 1) ≡ j + suc k - (p.0 + 1) = omega in
+        inr (p.0, omega (p.1), omega (p.2), fulls-suc ss j k ∙ rw e (p.3 ∙ ap (λ x. p.0 ∷ fulls ss (p.0 + 1) x) kk)) ]
+
+pub rising-weaken : (a b : ℕ) (l : List ℕ) → a ≤ b → rising b l → rising a l
+unfolding rising
+rising-weaken a b [] le h = tt
+rising-weaken a b (x ∷ r) le h = (omega (le, h.0), h.1)
+
+pub fulls-rising-step : (ss : List ℕ) (j k : ℕ) (b : Bool) → st.filled (st.at ss j) ≡ b
+  → rising (j + 1) (fulls ss (j + 1) k) → rising j (fulls ss j (suc k))
+unfolding rising
+fulls-rising-step ss j k true e ih = rw (fulls-suc ss j k, e) (omega, ih)
+fulls-rising-step ss j k false e ih = rw (fulls-suc ss j k, e) (rising-weaken j (j + 1) (fulls ss (j + 1) k) (omega) ih)
+
+pub fulls-sound-step : (ss : List ℕ) (j k x : ℕ) (b : Bool) → st.filled (st.at ss j) ≡ b
+  → (has (fulls ss (j + 1) k) x ≡ true → (j + 1 ≤ x) × (x < j + 1 + k) × (st.filled (st.at ss x) ≡ true))
+  → has (fulls ss j (suc k)) x ≡ true → (j ≤ x) × (x < j + suc k) × (st.filled (st.at ss x) ≡ true)
+unfolding has
+fulls-sound-step ss j k x true e ih h =
+  let h' : (eqb j x || has (fulls ss (j + 1) k) x) ≡ true =
+    subst (λ l. has l x ≡ true) (fulls-suc ss j k ∙ ap (λ c. cond c (j ∷ fulls ss (j + 1) k) (fulls ss (j + 1) k)) e) h in
+  grind (h', e, ih)
+fulls-sound-step ss j k x false e ih h =
+  let h' : has (fulls ss (j + 1) k) x ≡ true =
+    subst (λ l. has l x ≡ true) (fulls-suc ss j k ∙ ap (λ c. cond c (j ∷ fulls ss (j + 1) k) (fulls ss (j + 1) k)) e) h in
+  let r = ih h' in
+  (omega (r.0), omega (r.1), r.2)
+
+pub fulls-complete-step : (ss : List ℕ) (j k x : ℕ) (b : Bool) → st.filled (st.at ss j) ≡ b
+  → (j + 1 ≤ x → x < j + 1 + k → st.filled (st.at ss x) ≡ true → has (fulls ss (j + 1) k) x ≡ true)
+  → j ≤ x → x < j + suc k → st.filled (st.at ss x) ≡ true → has (fulls ss j (suc k)) x ≡ true
+unfolding has
+fulls-complete-step ss j k x true e ih lo hi f = rw (fulls-suc ss j k, e) (grind (ih))
+fulls-complete-step ss j k x false e ih lo hi f =
+  let xne : j ≢ x = λ q.
+    let f' : st.filled (st.at ss j) ≡ true = subst (λ y. st.filled (st.at ss y) ≡ true) (sym q) f in
+    cc only (e, f') in
+  rw (fulls-suc ss j k, e) (ih (omega (lo, xne)) (omega (hi)) f)
+
+-- They are none, or a first and the rest after it.
+pub fulls-head : (ss : List ℕ) (j k : ℕ) → (fulls ss j k ≡ [])
+  ⊎ ((r : ℕ) × (j ≤ r) × (r < j + k) × (fulls ss j k ≡ r ∷ fulls ss (r + 1) (j + k - (r + 1))))
+unfolding fulls
+fulls-head ss j zero = inl refl
+fulls-head ss j (suc k) = fulls-head-step ss j k (st.filled (st.at ss j)) refl (fulls-head ss (j + 1) k)
+
+pub fulls-rising : (ss : List ℕ) (j k : ℕ) → rising j (fulls ss j k)
+unfolding fulls rising
+fulls-rising ss j zero = tt
+fulls-rising ss j (suc k) = fulls-rising-step ss j k (st.filled (st.at ss j)) refl (fulls-rising ss (j + 1) k)
+
+-- Each is a full slot in the range, and each full slot in the range is one.
+pub fulls-sound : (ss : List ℕ) (j k x : ℕ) → has (fulls ss j k) x ≡ true
+  → (j ≤ x) × (x < j + k) × (st.filled (st.at ss x) ≡ true)
+unfolding fulls has
+fulls-sound ss j zero x h = absurd (cc only h)
+fulls-sound ss j (suc k) x h = fulls-sound-step ss j k x (st.filled (st.at ss j)) refl (fulls-sound ss (j + 1) k x) h
+
+pub fulls-complete : (ss : List ℕ) (j k x : ℕ) → j ≤ x → x < j + k → st.filled (st.at ss x) ≡ true
+  → has (fulls ss j k) x ≡ true
+fulls-complete ss j zero x lo hi f = absurd (omega)
+fulls-complete ss j (suc k) x lo hi f =
+  fulls-complete-step ss j k x (st.filled (st.at ss j)) refl (fulls-complete ss (j + 1) k x) lo hi f
+
+-- Iteration as `Dict`'s `iterate` does it: `skip_deleted` from `i`, then from the slot after each slot met,
+-- `f` steps at most.
+pub walk : List ℕ → ℕ → ℕ → List ℕ
+walk ss i zero = []
+walk ss i (suc f) = cond (eqb (st.skip ss i) 0) [] (st.skip ss i ∷ walk ss (st.skip ss i + 1) f)
+
+pub walk-suc : (ss : List ℕ) (i f : ℕ)
+  → walk ss i (suc f) ≡ cond (eqb (st.skip ss i) 0) [] (st.skip ss i ∷ walk ss (st.skip ss i + 1) f)
+unfolding walk
+walk-suc ss i f = refl
+
+pub walk-fulls : (ss : List ℕ) (i f : ℕ) → 1 ≤ i → i ≤ length ss + 1 → length ss + 1 - i ≤ f
+  → walk ss i f ≡ fulls ss i (length ss + 1 - i)
+unfolding walk fulls head0
+walk-fulls ss i zero lo hi le =
+  let z : length ss + 1 - i ≡ 0 = omega in
+  rw z refl
+walk-fulls ss i (suc f) lo hi le =
+  let sk : st.skip ss i ≡ head0 (fulls ss i (length ss + 1 - i)) = grind (skip_from-fulls ss i (length ss + 1 - i)) in
+  elim (fulls-head ss i (length ss + 1 - i)) [
+    | inl e ↦
+        let s0 : st.skip ss i ≡ 0 = rw (sk, e) refl in
+        rw (walk-suc ss i f, s0, e) refl
+    | inr p ↦
+        let sr : st.skip ss i ≡ p.0 = rw (sk, p.3) refl in
+        let rf : eqb p.0 0 ≡ false = grind (p.1, lo) in
+        let ih : walk ss (p.0 + 1) f ≡ fulls ss (p.0 + 1) (length ss + 1 - (p.0 + 1)) =
+          walk-fulls ss (p.0 + 1) f (omega) (omega (p.2, hi)) (omega (p.1, le)) in
+        let kk : length ss + 1 - (p.0 + 1) ≡ i + (length ss + 1 - i) - (p.0 + 1) = omega (hi) in
+        rw (walk-suc ss i f, sr, rf, ih, p.3, kk) refl ]
+
+-- From slot 1, iteration meets the full slots in slot order, each once: `fulls` rises, holds every full
+-- slot, and holds only those.
+pub walk-all : (ss : List ℕ) → walk ss 1 (length ss) ≡ fulls ss 1 (length ss)
+walk-all ss =
+  let e : length ss + 1 - 1 ≡ length ss = omega in
+  subst (λ x. walk ss 1 (length ss) ≡ fulls ss 1 x) e (walk-fulls ss 1 (length ss) (omega) (omega) (omega))
+
+-- Slots that aren't full drop out of `fulls`.
+pub fulls-skip-empty : (ss : List ℕ) (j k n : ℕ) → ((x : ℕ) → j ≤ x → x < j + n → st.filled (st.at ss x) ≡ false)
+  → n ≤ k → fulls ss j k ≡ fulls ss (j + n) (k - n)
+fulls-skip-empty ss j k zero e le =
+  let a : j ≡ j + 0 = omega in
+  let b : k ≡ k - 0 = omega in
+  rw (← a, ← b) refl
+fulls-skip-empty ss j zero (suc n) e le = absurd (omega)
+fulls-skip-empty ss j (suc k) (suc n) e le =
+  let ih : fulls ss (j + 1) k ≡ fulls ss (j + 1 + n) (k - n) =
+    fulls-skip-empty ss (j + 1) k n (λ x. λ lo. λ hi. e x (omega) (omega)) (omega) in
+  let a : j + 1 + n ≡ j + suc n = omega in
+  let b : k - n ≡ suc k - suc n = omega in
+  fulls-suc ss j k ∙ rw (e j (omega) (omega), ih, a, b) refl
+
+-- So iteration from `idxfloor`, where `Dict`'s starts (`skip_deleted_floor!`), meets the same slots.
+pub walk-floor : (hs : ℕ → ℕ) (t : st.Tab) → Wf hs t
+  → walk (st.Tab.slots t) (st.Tab.idxfloor t) (length (st.Tab.slots t)) ≡ fulls (st.Tab.slots t) 1 (length (st.Tab.slots t))
+walk-floor hs t w =
+  let fl = w.floor_in in
+  let wk : walk (st.Tab.slots t) (st.Tab.idxfloor t) (length (st.Tab.slots t))
+      ≡ fulls (st.Tab.slots t) (st.Tab.idxfloor t) (length (st.Tab.slots t) + 1 - st.Tab.idxfloor t) =
+    walk-fulls (st.Tab.slots t) (st.Tab.idxfloor t) (length (st.Tab.slots t)) fl.0 fl.1 (omega (fl.0)) in
+  let sk : fulls (st.Tab.slots t) 1 (length (st.Tab.slots t))
+      ≡ fulls (st.Tab.slots t) (1 + (st.Tab.idxfloor t - 1)) (length (st.Tab.slots t) - (st.Tab.idxfloor t - 1)) =
+    fulls-skip-empty (st.Tab.slots t) 1 (length (st.Tab.slots t)) (st.Tab.idxfloor t - 1)
+      (λ x. λ lo. λ hi. w.floor_ok x lo (omega (hi, fl.0))) (omega (fl.1)) in
+  let a : 1 + (st.Tab.idxfloor t - 1) ≡ st.Tab.idxfloor t = omega (fl.0) in
+  let b : length (st.Tab.slots t) - (st.Tab.idxfloor t - 1) ≡ length (st.Tab.slots t) + 1 - st.Tab.idxfloor t = omega (fl.0) in
+  wk ∙ sym (rw (a, b) at sk)
