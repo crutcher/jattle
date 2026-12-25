@@ -558,5 +558,5 @@ a sibling layer, so the rule is what to do before handing off.
 
 A crate's `specs/Allows.antt` keys its rows by path, so a root function named `tests` falls under the
 `("tests", unrestricted)` row that is meant for the test module. Its callers then can't prove they do
-nothing else (`goal tests-effects: DoesNoOther (tests-allows …)`). `limits`' test-runner profile is
+nothing else (`goal tests-effects: DoesNoOther (tests-allows …)`). `semantics`' test-runner profile is
 `testing()` for this reason (#1251). Don't name a public function after a module that has a row.
