@@ -1,0 +1,517 @@
+-- A statement's code, as a `Phase` (RFC 02): what it means, for all limits and on both evaluators.
+--
+-- - `Stop`: why a program ends before its last statement, with no limit among the reasons. A limit is `Halt`'s `limited`, so the two can't
+--   be confused (RFC 01).
+-- - `look`: any number of moves under any limits is a look at the machine's tree (`Meaning.antt`), whatever stopped it.
+-- - `far`: with enough room and fuel, `n` moves show `n` nodes, or the end.
+-- - `grown`: larger limits go on from where a limit stopped a run, and change nothing else (RFC 12's "monotone").
+-- - `code`: the four together. `rec-same`: the recursion's run is the machine's, at every limit.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use ltb
+from native.List use length, get_elem?, take, length-map
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, fun_ext, refl, sym, subst, ◌≡◌, ◌∙◌
+from RattleTrees.Tree use Tree, pure, ◌>>=◌
+from Rattle.base.specs use Value, Exception, ok, thrown, unsupported, stack_overflow, exhausted
+from Rattle.facts.specs.Lemmas.State use Step as SStep, done, stop
+from Rattle.ir.specs use CodeInfo, Stmt
+from Rattle.eval.specs.Process use Process, Event
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, Result, finished, out_of_fuel, plain, s_call, next, jump, returned, Dest, SControl, deliver, s_step, code_at, stmt_at, body_at, catch_in, catchable,
+    Suspended, State, Moved, going, stopped, resumed, under, unwind, raise, returned_to, moved, move, s_go, s_run, weight, quiet, entry, start_at,
+    suspend, with_frame, runner, run_from_with, out_of_calls
+from Rattle.eval.specs.Meaning use Writes, look, watch, meaning, shown, told, bare, refuel, trace_of, hushed, hushed_process
+from Rattle.eval.specs.Lemmas.Trace use after, after_m, after_s, Blind, left_after, s_go-after, s_run-after, s_run-quiet, quiet-after
+from Rattle.eval.specs.Lemmas.Laws use catch-leaves, overflow-ends
+from Rattle.eval.specs.Lemmas.Machine use s_go-weight, returned_to-stop, call-none
+from Rattle.eval.specs.Lemmas.Fuel use refuel_moved, move-more, move-room, s_go-room, richer, refuel-refuel
+from Rattle.eval.specs.Lemmas.Meaning use shown-root, past, watch-events, seen-move
+from Rattle.eval.specs.Lemmas.Agree use sim, ends-run
+from Rattle.eval.specs.Lemmas.Fair use Limit, steps, calls, limit_of, s_step-fair, deliver-fair
+from Rattle.eval.specs.Lemmas.Looks use Ends, So_far, then_see, through, inside, further, any-look, ends-pure
+from Rattle.eval.specs.Lemmas.Phase use Halt, self, limited, Means, Run, as_run, Look, Covers, Begins, Phase
+
+-- ---- How a program stops, told honestly
+
+-- Why a program stops before its last statement is done: an exception of Julia's left it, one that a handler could have caught; or our
+-- definition of Julia ends here (`not_supported`), or a type question that it can't settle (`gave_up`: nothing asks one yet that does).
+pub data Stop : Type 0 where
+  threw : (y : Exception) → catchable y ≡ true → Stop
+  not_supported : Stop
+  gave_up : Stop
+
+-- What stops a program, by its exception. One that stands for a limit never gets here (`fair-move`).
+abbrev pub stop_of : Exception → Stop
+stop_of y = elim (catchable y) as (λ c. catchable y ≡ c → Stop) [ | true ↦ λ e. threw y e | false ↦ λ e. not_supported ] refl
+
+-- The end that the tree shows.
+abbrev pub means_end : Result → SStep Stop Value
+means_end (finished (ok v)) = done v
+means_end (finished (thrown y)) = stop (stop_of y)
+means_end out_of_fuel = stop not_supported
+
+-- The end of a run under limits.
+abbrev pub run_end : Result → SStep (Halt Stop Limit) Value
+run_end (finished (ok v)) = done v
+run_end (finished (thrown y)) = elim (limit_of y) [ | some l ↦ stop (limited l) | none ↦ stop (self (stop_of y)) ]
+run_end out_of_fuel = stop (limited steps)
+
+-- What a limit makes the machine end with.
+abbrev pub cut_by : Limit → Result
+cut_by steps = out_of_fuel
+cut_by calls = finished (thrown stack_overflow)
+
+pub cut-end : (l : Limit) → run_end (cut_by l) ≡ stop (limited l)
+cut-end steps = refl
+cut-end calls = refl
+
+-- An end that is no limit's.
+abbrev pub Fair_end : Result → Type 0
+Fair_end (finished (ok v)) = Unit {0}
+Fair_end (finished (thrown y)) = limit_of y ≡ none
+Fair_end out_of_fuel = ⊥
+
+fair-same : (r : Result) → Fair_end r → run_end r ≡ as_run (means_end r)
+fair-same (finished (ok v)) f = refl
+fair-same (finished (thrown y)) f = rw (f) refl
+fair-same out_of_fuel f = absurd f
+
+-- ---- With no limits, no end is a limit's
+
+abbrev Fair_moved : Moved → Type 0
+Fair_moved (going s) = Unit {0}
+Fair_moved (stopped r m) = Fair_end r
+
+leaves-fair : (y z : Exception) (m : Machine) → limit_of y ≡ none → (catch_in y m).0 ≡ stop z → limit_of z ≡ none
+leaves-fair y z m f e = elim (catch-leaves y z m e).0 [
+  | inl same ↦ ap limit_of same ∙ f
+  | inr other ↦ ap limit_of other
+]
+
+fair-under : (c : Suspended) (x : Moved) → Fair_moved x → Fair_moved (under c x)
+fair-under c (going s) f = tt
+fair-under c (stopped (finished (thrown y)) m) f =
+  elim (catch_in y (resumed c m)).0 as (λ x. (catch_in y (resumed c m)).0 ≡ x → Fair_moved (under c (stopped (finished (thrown y)) m))) [
+    | done l ↦ λ e. rw (e) tt
+    | stop z ↦ λ e. rw (e) (leaves-fair y z (resumed c m) f e)
+  ] refl
+fair-under c (stopped (finished (ok v)) m) f = tt
+fair-under c (stopped out_of_fuel m) f = f
+
+fair-unwind : (y : Exception) (cs : List Suspended) (m : Machine) → limit_of y ≡ none → Fair_moved (unwind y cs m)
+fair-unwind y [] m f = f
+fair-unwind y (c ∷ cs) m f = fair-under c (unwind y cs m) (fair-unwind y cs m f)
+
+fair-raise : (k f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine) → limit_of y ≡ none → Fair_moved (raise k f cs y m)
+fair-raise k f cs y m h =
+  elim (catch_in y m).0 as (λ x. (catch_in y m).0 ≡ x → Fair_moved (raise k f cs y m)) [
+    | done l ↦ λ e. rw (e) tt
+    | stop z ↦ λ e. rw (e) (fair-unwind z cs (catch_in y m).1 (leaves-fair y z m h e))
+  ] refl
+
+fair-returned : (c : Suspended) (cs : List Suspended) (v : Value) (m : Machine) → Fair_moved (returned_to c cs v m)
+fair-returned c cs v m =
+  elim (deliver (Suspended.dest c) v (resumed c m)).0 as (λ x. (deliver (Suspended.dest c) v (resumed c m)).0 ≡ x → Fair_moved (returned_to c cs v m)) [
+    | done k ↦ λ e. rw (e) tt
+    | stop y ↦ λ e. rw (e) (fair-raise (Suspended.code c) (Suspended.fuel c) cs y (deliver (Suspended.dest c) v (resumed c m)).1
+        (deliver-fair (Suspended.dest c) v (resumed c m) y e))
+  ] refl
+
+fair-moved : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k i f : ℕ) (cs : List Suspended) (c : SControl) (m : Machine)
+    → ltb (length cs) lim ≡ true → Fair_moved (moved lim ci bs k i f cs c m)
+fair-moved lim ci bs k i f cs (plain next) m r = tt
+fair-moved lim ci bs k i f cs (plain (jump l)) m r = tt
+fair-moved lim ci bs k i f cs (plain (returned v)) m r =
+  elim (get_elem? cs (length cs - 1)) as (λ o. get_elem? cs (length cs - 1) ≡ o → Fair_moved (moved lim ci bs k i f cs (plain (returned v)) m)) [
+    | none ↦ λ e. rw (e) tt
+    | some c ↦ λ e. rw (e) (fair-returned c (take (length cs - 1) cs) v m)
+  ] refl
+fair-moved lim ci bs k i f cs (s_call b fr dst) m r =
+  elim (body_at bs b) as (λ o. body_at bs b ≡ o → Fair_moved (moved lim ci bs k i f cs (s_call b fr dst) m)) [
+    | none ↦ λ e. rw (e) (fair-raise k f cs unsupported m refl)
+    | some c2 ↦ λ e. rw (e, r) tt
+  ] refl
+
+-- **A move with fuel and room doesn't end in a limit.**
+pub fair-move : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) (f : ℕ) → State.fuel s ≡ suc f
+    → ltb (length (State.callers s)) lim ≡ true → Fair_moved (move lim ci bs s)
+fair-move lim ci bs s f ef r =
+  elim (code_at ci bs (State.code s)) as (λ x. code_at ci bs (State.code s) ≡ x → Fair_moved (move lim ci bs s)) [
+    | none ↦ λ ec. rw (ef, ec) (fair-raise (State.code s) f (State.callers s) unsupported (State.m s) refl)
+    | some c ↦ λ ec. elim (stmt_at c (State.pc s)) as (λ x. stmt_at c (State.pc s) ≡ x → Fair_moved (move lim ci bs s)) [
+        | none ↦ λ e. rw (ef, ec, e) (fair-raise (State.code s) f (State.callers s) unsupported (State.m s) refl)
+        | some st ↦ λ e. elim (s_step bs c (State.pc s) st (State.m s)).0 as (λ x. (s_step bs c (State.pc s) st (State.m s)).0 ≡ x → Fair_moved (move lim ci bs s)) [
+            | done sc ↦ λ d. rw (ef, ec, e, d) (fair-moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (s_step bs c (State.pc s) st (State.m s)).1 r)
+            | stop y ↦ λ d. rw (ef, ec, e, d) (fair-raise (State.code s) f (State.callers s) y (s_step bs c (State.pc s) st (State.m s)).1
+                (s_step-fair bs c (State.pc s) st (State.m s) y d))
+          ] refl
+      ] refl
+  ] refl
+
+-- ---- One move under two limits
+
+-- No room under the first, where the second goes on: the run ends, having written what the second's state has.
+abbrev Over : Moved → Moved → Type 0
+Over x y = (m : Machine) × (s : State) × (x ≡ stopped (finished (thrown stack_overflow)) m) × (y ≡ going s) × (trace_of (State.m s) ≡ trace_of m)
+
+over-moved : (lim lim2 : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k i f : ℕ) (cs : List Suspended) (c : SControl) (m : Machine)
+    → (ltb (length cs) lim ≡ true → ltb (length cs) lim2 ≡ true)
+    → (moved lim ci bs k i f cs c m ≡ moved lim2 ci bs k i f cs c m) ⊎ Over (moved lim ci bs k i f cs c m) (moved lim2 ci bs k i f cs c m)
+over-moved lim lim2 ci bs k i f cs (plain next) m r = inl refl
+over-moved lim lim2 ci bs k i f cs (plain (jump l)) m r = inl refl
+over-moved lim lim2 ci bs k i f cs (plain (returned v)) m r = inl refl
+over-moved lim lim2 ci bs k i f cs (s_call b fr dst) m r =
+  let x = moved lim ci bs k i f cs (s_call b fr dst) m in
+  let y = moved lim2 ci bs k i f cs (s_call b fr dst) m in
+  elim (body_at bs b) as (λ o. body_at bs b ≡ o → (x ≡ y) ⊎ Over x y) [
+    | none ↦ λ e. inl (rw (e) refl)
+    | some c2 ↦ λ e. elim (ltb (length cs) lim) as (λ o. ltb (length cs) lim ≡ o → (x ≡ y) ⊎ Over x y) [
+        | true ↦ λ h. inl (rw (e, h, r h) refl)
+        | false ↦ λ h. elim (ltb (length cs) lim2) as (λ o. ltb (length cs) lim2 ≡ o → (x ≡ y) ⊎ Over x y) [
+            | false ↦ λ h2. inl (rw (e, h, h2) refl)
+            | true ↦ λ h2.
+                let o = overflow-ends lim ci bs k i f cs b fr dst m c2 e h in
+                inr (o.0, record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []) }, o.1, rw (e, h2) refl,
+                  ap Process.trace (sym o.2))
+          ] refl
+      ] refl
+  ] refl
+
+over-move : (lim lim2 : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State)
+    → (ltb (length (State.callers s)) lim ≡ true → ltb (length (State.callers s)) lim2 ≡ true)
+    → (move lim ci bs s ≡ move lim2 ci bs s) ⊎ Over (move lim ci bs s) (move lim2 ci bs s)
+over-move lim lim2 ci bs s r =
+  let G : Type 0 = (move lim ci bs s ≡ move lim2 ci bs s) ⊎ Over (move lim ci bs s) (move lim2 ci bs s) in
+  elim (State.fuel s) as (λ x. State.fuel s ≡ x → G) [
+    | zero ↦ λ ef. inl (rw (ef) refl)
+    | suc f ↦ λ ef. elim (code_at ci bs (State.code s)) as (λ x. code_at ci bs (State.code s) ≡ x → G) [
+        | none ↦ λ ec. inl (rw (ef, ec) refl)
+        | some c ↦ λ ec. elim (stmt_at c (State.pc s)) as (λ x. stmt_at c (State.pc s) ≡ x → G) [
+            | none ↦ λ e. inl (rw (ef, ec, e) refl)
+            | some st ↦ λ e. elim (s_step bs c (State.pc s) st (State.m s)).0 as (λ x. (s_step bs c (State.pc s) st (State.m s)).0 ≡ x → G) [
+                | done sc ↦ λ d. rw (ef, ec, e, d) (over-moved lim lim2 ci bs (State.code s) (State.pc s) f (State.callers s) sc
+                    (s_step bs c (State.pc s) st (State.m s)).1 r)
+                | stop y ↦ λ d. inl (rw (ef, ec, e, d) refl)
+              ] refl
+          ] refl
+      ] refl
+  ] refl
+
+-- ---- Moves, and the nodes that they show
+
+-- One caller's room more than there are callers.
+abbrev room : State → ℕ
+room s = suc (length (State.callers s))
+
+mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
+  -- What some moves came to, seen in the tree: its end, no limit's; or, where a limit stopped them, all that was written.
+  abbrev Seen_as : State → Result × Machine → Type 0
+  Seen_as s x = (Fair_end x.0 × Ends (meaning ci bs s) (trace_of x.1) (x.0, hushed x.1))
+    ⊎ ((l : Limit) × (x.0 ≡ cut_by l) × So_far (meaning ci bs s) (trace_of x.1))
+
+  -- A move that goes on: its events, then what is seen from the next state.
+  seen-going : (s u : State) (f j : ℕ) → State.fuel s ≡ suc f → move (room s) ci bs s ≡ going u
+      → watch (suc (past (trace_of (State.m u)) j)) (meaning ci bs s) ≡ then_see (trace_of (State.m u)) (watch j (meaning ci bs (quiet u)))
+  seen-going s u f j ef e =
+    let k = past (trace_of (State.m u)) j in
+    seen-move ci bs s f (room s) k ef refl ∙ ap (λ x. watch k (shown ci bs (told (refuel_moved (λ x. 0) x)))) e
+      ∙ watch-events ci bs (trace_of (State.m u)) (going (bare (quiet u))) j
+
+  seen-stopped : (s : State) (f : ℕ) (r : Result) (m : Machine) → State.fuel s ≡ suc f → move (room s) ci bs s ≡ stopped r m
+      → watch (suc (past (trace_of m) 1)) (meaning ci bs s) ≡ (trace_of m, some (r, hushed m))
+  seen-stopped s f r m ef e =
+    let k = past (trace_of m) 1 in
+    let end : watch 1 (shown ci bs ([], stopped r (hushed m))) ≡ ([], some (r, hushed m)) =
+      ap (look (watch 0)) (shown-root ci bs ([], stopped r (hushed m))) in
+    seen-move ci bs s f (room s) k ef refl ∙ ap (λ x. watch k (shown ci bs (told (refuel_moved (λ x. 0) x)))) e
+      ∙ watch-events ci bs (trace_of m) (stopped r (hushed m)) 1 ∙ ap (then_see (trace_of m)) end
+      ∙ ap (λ es. (es, some (r, hushed m))) (append-nil (trace_of m))
+
+  room-true : (s : State) → ltb (length (State.callers s)) (room s) ≡ true
+  room-true s = grind
+
+  -- **Any number of moves, under any limits, is a look at the tree.**
+  pub look-go : (n lim : ℕ) (s : State) → trace_of (State.m s) ≡ [] → Seen_as s (s_go n lim ci bs s)
+  look-go zero lim s t = inr (steps, refl, (0, ap (λ es. (es, none)) (sym t)))
+  look-go (suc n) lim s t =
+    let next : Moved → Result × Machine = λ x. elim x [ | going s2 ↦ s_go n lim ci bs s2 | stopped r m ↦ (r, m) ] in
+    let G : Type 0 = Seen_as s (s_go (suc n) lim ci bs s) in
+    elim (State.fuel s) as (λ x. State.fuel s ≡ x → G) [
+      | zero ↦ λ ef.
+          let e : move lim ci bs s ≡ stopped out_of_fuel (State.m s) = rw (ef) refl in
+          subst (Seen_as s) (sym (ap next e)) (inr (steps, refl, (0, ap (λ es. (es, none)) (sym t))))
+      | suc f ↦ λ ef. elim (over-move lim (room s) ci bs s (λ h. room-true s)) [
+          | inr o ↦
+              let es = trace_of (State.m o.1) in
+              subst (Seen_as s) (sym (ap next o.2))
+                (inr (calls, refl, (suc (past es 0), seen-going s o.1 f 0 ef o.3 ∙ ap (λ l. (l, none)) (append-nil es ∙ o.4))))
+          | inl same ↦ elim (move lim ci bs s) as (λ x. move lim ci bs s ≡ x → G) [
+              | stopped r m ↦ λ q.
+                  let fair : Fair_end r = subst Fair_moved (sym same ∙ q) (fair-move (room s) ci bs s f ef (room-true s)) in
+                  subst (Seen_as s) (sym (ap next q)) (inl (fair, (suc (past (trace_of m) 1), seen-stopped s f r m ef (sym same ∙ q))))
+              | going u ↦ λ q.
+                  let es = trace_of (State.m u) in
+                  let split : s_go (suc n) lim ci bs s ≡ left_after (after_m es) (s_go n lim ci bs (quiet u)) =
+                    ap next q ∙ ap (s_go n lim ci bs) (sym (quiet-after u)) ∙ s_go-after es n lim ci bs (quiet u) in
+                  subst (Seen_as s) (sym split) (elim (look-go n lim (quiet u) refl) [
+                    | inl h ↦ inl (h.0, (suc (past es h.1.0), seen-going s u f h.1.0 ef (sym same ∙ q) ∙ ap (then_see es) h.1.1))
+                    | inr h ↦ inr (h.0, h.1, (suc (past es h.2.0), seen-going s u f h.2.0 ef (sym same ∙ q) ∙ ap (then_see es) h.2.1))
+                  ])
+            ] refl
+        ]
+    ] refl
+
+  -- ---- With enough room and fuel, moves show nodes
+
+  -- The end; or `n` nodes at least, and no end yet.
+  abbrev Far : ℕ → State → Result × Machine → Type 0
+  Far n s x = (Fair_end x.0 × Ends (meaning ci bs s) (trace_of x.1) (x.0, hushed x.1))
+    ⊎ ((x.0 ≡ out_of_fuel) × (j : ℕ) × (n ≤ j) × (watch j (meaning ci bs s) ≡ (trace_of x.1, none)))
+
+  far-roomy : (n : ℕ) (s : State) (x : Result × Machine) → Far n s x → x.0 ≡ finished (thrown stack_overflow) → ⊥
+  far-roomy n s x (inl h) e = absurd (cc (subst Fair_end e h.0))
+  far-roomy n s x (inr h) e = absurd (cc (sym h.0 ∙ e))
+
+  past-le : (es : List Event) (j : ℕ) → j ≤ past es j
+  past-le [] j = omega
+  past-le (e ∷ es) j = omega (past-le es j)
+
+  richer-bare : (d : ℕ) (s : State) → bare (richer d s) ≡ bare s
+  richer-bare d s = refuel-refuel (λ x. 0) (λ x. x + d) s
+
+  richer-twice : (d e : ℕ) (s : State) → richer d (richer e s) ≡ richer (e + d) s
+  richer-twice d e s =
+    let g : (λ x. x + e + d) ≡ (λ x. x + (e + d)) = fun_ext (λ x. omega) in
+    refuel-refuel (λ x. x + d) (λ x. x + e) s ∙ ap (λ h. refuel h s) g
+
+  -- `d` more fuel for each activation, and room for `lim` callers, let `n` moves go so far.
+  far : (n : ℕ) (s : State) → trace_of (State.m s) ≡ [] → (d : ℕ) × (lim : ℕ) × Far n s (s_go n lim ci bs (richer d s))
+  far zero s t = (0, 0, inr (refl, 0, omega, ap (λ es. (es, none)) (sym t)))
+  far (suc n) s t =
+    let q = richer 1 s in
+    let f1 : State.fuel q ≡ suc (State.fuel s) = omega in
+    let same_tree : (j : ℕ) → watch j (meaning ci bs q) ≡ watch j (meaning ci bs s) = λ j. ap (λ u. watch j (shown ci bs ([], going u))) (richer-bare 1 s) in
+    elim (move (room q) ci bs q) as (λ x. move (room q) ci bs q ≡ x → (d : ℕ) × (lim : ℕ) × Far (suc n) s (s_go (suc n) lim ci bs (richer d s))) [
+      | stopped r m ↦ λ e.
+          let fair : Fair_end r = subst Fair_moved e (fair-move (room q) ci bs q (State.fuel s) f1 (room-true q)) in
+          let k = suc (past (trace_of m) 1) in
+          (1, room q, subst (Far (suc n) s) (sym (ap (λ x. elim x [ | going s2 ↦ s_go n (room q) ci bs s2 | stopped r m ↦ (r, m) ]) e))
+            (inl (fair, (k, sym (same_tree k) ∙ seen-stopped q (State.fuel s) r m f1 e))))
+      | going u ↦ λ e.
+          let ih = far n (quiet u) refl in
+          let d = ih.0 in
+          let lim = ih.1 in
+          let big = room q + lim in
+          let es = trace_of (State.m u) in
+          let x = s_go n lim ci bs (richer d (quiet u)) in
+          let at : move big ci bs q ≡ going u = elim (move-room (room q) big ci bs q omega) [
+            | inl h ↦ sym h ∙ e
+            | inr o ↦ absurd (cc (sym e ∙ o.1))
+          ] in
+          let mv : move big ci bs (richer (1 + d) s) ≡ going (richer d u) =
+            ap (move big ci bs) (sym (richer-twice d 1 s)) ∙ elim (move-more d big ci bs q) [
+              | inl h ↦ h ∙ ap (refuel_moved (λ x. x + d)) at
+              | inr h ↦ absurd (cc (sym at ∙ h))
+            ] in
+          let run : s_go (suc n) big ci bs (richer (1 + d) s) ≡ left_after (after_m es) x =
+            ap (λ x. elim x [ | going s2 ↦ s_go n big ci bs s2 | stopped r m ↦ (r, m) ]) mv
+            ∙ ap (λ v. s_go n big ci bs (richer d v)) (sym (quiet-after u)) ∙ s_go-after es n big ci bs (richer d (quiet u))
+            ∙ ap (left_after (after_m es)) (s_go-room n lim big ci bs (richer d (quiet u)) omega (far-roomy n (quiet u) x ih.2)) in
+          let nodes : (j : ℕ) → watch (suc (past es j)) (meaning ci bs s) ≡ then_see es (watch j (meaning ci bs (quiet u))) =
+            λ j. sym (same_tree (suc (past es j))) ∙ seen-going q u (State.fuel s) j f1 e in
+          (1 + d, big, subst (Far (suc n) s) (sym run) (elim ih.2 [
+            | inl h ↦ inl (h.0, (suc (past es h.1.0), nodes h.1.0 ∙ ap (then_see es) h.1.1))
+            | inr h ↦ inr (h.0, suc (past es h.1), omega (h.2, past-le es h.1), nodes h.1 ∙ ap (then_see es) h.3)
+          ]))
+    ] refl
+
+  -- ---- Larger limits
+
+  -- `y` is `x`, or a limit stopped `x` and `y` wrote what `x` did, and perhaps more.
+  abbrev Grown : Result × Machine → Result × Machine → Type 0
+  Grown x y = (x ≡ y) ⊎ ((l : Limit) × (run_end x.0 ≡ stop (limited l)) × (rest : List Event) × (trace_of y.1 ≡ trace_of x.1 ++ rest))
+
+  goes-on : (n lim : ℕ) (s : State) → (rest : List Event) × (trace_of (s_go n lim ci bs s).1 ≡ trace_of (State.m s) ++ rest)
+  goes-on n lim s = (trace_of (s_go n lim ci bs (quiet s)).1,
+    ap (λ x. trace_of x.1) (ap (s_go n lim ci bs) (sym (quiet-after s)) ∙ s_go-after (trace_of (State.m s)) n lim ci bs (quiet s)))
+
+  pub grown : (n n2 lim lim2 d : ℕ) → n ≤ n2 → lim ≤ lim2 → (s : State) → Grown (s_go n lim ci bs s) (s_go n2 lim2 ci bs (richer d s))
+  grown zero n2 lim lim2 d le le2 s = let r = goes-on n2 lim2 (richer d s) in inr (steps, refl, r.0, r.1)
+  grown (suc n) zero lim lim2 d le le2 s = absurd omega
+  grown (suc n) (suc n2) lim lim2 d le le2 s =
+    let next : Moved → Result × Machine = λ x. elim x [ | going s2 ↦ s_go n lim ci bs s2 | stopped r m ↦ (r, m) ] in
+    let next2 : Moved → Result × Machine = λ x. elim x [ | going s2 ↦ s_go n2 lim2 ci bs s2 | stopped r m ↦ (r, m) ] in
+    let y = s_go (suc n2) lim2 ci bs (richer d s) in
+    let G : Type 0 = Grown (s_go (suc n) lim ci bs s) y in
+    let onward : (u : State) → move lim2 ci bs s ≡ going u → y ≡ s_go n2 lim2 ci bs (richer d u) = λ u e.
+      ap next2 (elim (move-more d lim2 ci bs s) [
+        | inl h ↦ h ∙ ap (refuel_moved (λ x. x + d)) e
+        | inr h ↦ absurd (cc (sym e ∙ h))
+      ]) in
+    elim (over-move lim lim2 ci bs s (λ h. grind (h, le2))) [
+      | inr o ↦
+          let r = goes-on n2 lim2 (richer d o.1) in
+          subst (λ x. Grown x y) (sym (ap next o.2))
+            (inr (calls, refl, r.0, ap (λ x. trace_of x.1) (onward o.1 o.3) ∙ r.1 ∙ ap (λ l. l ++ r.0) o.4))
+      | inl same ↦ elim (move lim ci bs s) as (λ x. move lim ci bs s ≡ x → G) [
+          | going u ↦ λ q.
+              subst (λ x. Grown x y) (sym (ap next q)) (subst (Grown (s_go n lim ci bs u)) (sym (onward u (sym same ∙ q))) (grown n n2 lim lim2 d omega le2 u))
+          | stopped r m ↦ λ q. elim (move-more d lim2 ci bs s) [
+              | inl h ↦ inl (ap next q ∙ sym (ap next2 (h ∙ ap (refuel_moved (λ x. x + d)) (sym same ∙ q))))
+              | inr h ↦
+                  let here : (r, m) ≡ (out_of_fuel, State.m s) = ap next (sym q ∙ same ∙ h) in
+                  let rest = goes-on (suc n2) lim2 (richer d s) in
+                  subst (λ x. Grown x y) (sym (ap next q ∙ here)) (inr (steps, refl, rest.0, rest.1))
+            ]
+        ] refl
+    ]
+
+-- ---- The phase
+
+-- The state that a statement's code starts in, with the program's bodies out of its process; and the process that it leaves, with them.
+abbrev pub begin : CodeInfo → ℕ → Process → State
+begin ci fuel p = start_at 1 fuel (entry ci (pr.with_bodies none p))
+
+abbrev pub left_by : Option (List CodeInfo) → Machine → Process
+left_by bs m = pr.with_bodies bs (Machine.process m)
+
+abbrev pub code_run : CodeInfo → Option (List CodeInfo) → ℕ → ℕ → Process → Run Stop Limit Value
+code_run ci bs lim fuel p = let x = s_run lim ci bs (begin ci fuel p) in (run_end x.0, left_by bs x.1)
+
+abbrev pub code_end : Option (List CodeInfo) → Result × Machine → Tree Writes (Means Stop Value)
+code_end bs x = pure (means_end x.0, left_by bs x.1)
+
+abbrev pub code_tree : CodeInfo → Option (List CodeInfo) → Process → Tree Writes (Means Stop Value)
+code_tree ci bs p = meaning ci bs (begin ci 0 p) >>= code_end bs
+
+not-limited : {l : Limit} (r : SStep Stop Value) → as_run r ≡ stop (limited l) → ⊥
+not-limited (done v) e = absurd (cc (e))
+not-limited (stop x) e = absurd (cc (e))
+
+mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
+  code-ends : (s : State) (x : Result × Machine) → Ends (meaning ci bs s) (trace_of x.1) (x.0, hushed x.1)
+      → Ends (meaning ci bs s >>= code_end bs) (trace_of x.1) (means_end x.0, left_by bs (hushed x.1))
+  code-ends s x h =
+    let a : Means Stop Value = (means_end x.0, left_by bs (hushed x.1)) in
+    let last = ends-pure a in
+    let w = through (code_end bs) h.0 last.0 (meaning ci bs s) (trace_of x.1) (x.0, hushed x.1) h.1 in
+    (w.0, w.1 ∙ ap (then_see (trace_of x.1)) last.1 ∙ ap (λ l. (l, some a)) (append-nil (trace_of x.1)))
+
+  pub code-blind : (lim fuel : ℕ) (t : List Event) → Blind (after t) (code_run ci bs lim fuel)
+  code-blind lim fuel t p = ap (λ x. (run_end x.0, left_by bs x.1)) (s_run-after t lim ci bs (begin ci fuel p))
+
+  pub code-sound : (lim fuel : ℕ) (p : Process) → Look (code_tree ci bs (hushed_process p)) (code_run ci bs lim fuel (hushed_process p))
+  code-sound lim fuel p =
+    let s = begin ci fuel (hushed_process p) in
+    let x = s_run lim ci bs s in
+    elim (look-go ci bs (weight lim s) lim s refl) [
+      | inl h ↦ inl (means_end x.0, fair-same x.0 h.0, code-ends s x h.1)
+      | inr h ↦ inr (h.0, ap run_end h.1 ∙ cut-end h.0, (h.2.0, inside (code_end bs) h.2.0 (meaning ci bs s) (trace_of x.1) h.2.1))
+    ]
+
+  -- The machine's own word for its end: no limit's, or the limit that it met.
+  pub raw-end : (lim fuel : ℕ) (p : Process) → Fair_end (s_run lim ci bs (begin ci fuel p)).0 ⊎ ((l : Limit) × ((s_run lim ci bs (begin ci fuel p)).0 ≡ cut_by l))
+  raw-end lim fuel p =
+    let s = begin ci fuel p in
+    let e : (s_run lim ci bs s).0 ≡ (s_run lim ci bs (quiet s)).0 = ap (λ x. x.0) (s_run-quiet lim ci bs s) in
+    elim (look-go ci bs (weight lim (quiet s)) lim (quiet s) refl) [
+      | inl h ↦ inl (subst Fair_end (sym e) h.0)
+      | inr h ↦ inr (h.0, e ∙ h.1)
+    ]
+
+  -- A run's start with more fuel is the start with that much.
+  richer-begin : (fuel fuel2 : ℕ) (p : Process) → fuel ≤ fuel2 → richer (fuel2 - fuel) (begin ci fuel p) ≡ begin ci fuel2 p
+  richer-begin fuel fuel2 p le = let e : fuel + (fuel2 - fuel) ≡ fuel2 = omega in ap (λ f. begin ci f p) e
+
+  -- What a run that goes on from `x` covers: all that is seen before `x`'s end, and the end if there is one.
+  covered : (s : State) (j : ℕ) (x y : Result × Machine) → Far ci bs j s x → Grown ci bs x y
+      → Covers (watch j (meaning ci bs s >>= code_end bs)) (run_end y.0, left_by bs y.1)
+  covered s j x y (inl h) g =
+    let a : Means Stop Value = (means_end x.0, left_by bs (hushed x.1)) in
+    let t = meaning ci bs s >>= code_end bs in
+    let same : x ≡ y = elim g [
+      | inl e ↦ e
+      | inr c ↦ absurd (not-limited (means_end x.0) (sym (fair-same x.0 h.0) ∙ c.1))
+    ] in
+    subst (λ y. Covers (watch j t) (run_end y.0, left_by bs y.1)) same (elim (any-look t (trace_of x.1) a (code-ends s x h.1) j) [
+      | inl seen ↦ subst (λ w. Covers w (run_end x.0, left_by bs x.1)) (sym seen) (fair-same x.0 h.0, refl, refl)
+      | inr part ↦ subst (λ o. Covers ((watch j t).0, o) (run_end x.0, left_by bs x.1)) (sym part.0) (part.1, part.2)
+    ])
+  covered s j x y (inr h) g =
+    let t = meaning ci bs s >>= code_end bs in
+    let w = inside (code_end bs) h.1 (meaning ci bs s) (trace_of x.1) h.3 in
+    let more : (rest : List Event) × (trace_of y.1 ≡ trace_of x.1 ++ rest) = elim g [
+      | inl e ↦ ([], ap (λ y. trace_of y.1) (sym e) ∙ sym (append-nil (trace_of x.1)))
+      | inr c ↦ (c.2, c.3)
+    ] in
+    elim (further j h.1 h.2 t) [
+      | inl same ↦ subst (λ w. Covers w (run_end y.0, left_by bs y.1)) (sym (same ∙ w)) more
+      | inr part ↦ subst (λ o. Covers ((watch j t).0, o) (run_end y.0, left_by bs y.1)) (sym part.0)
+          (part.1 ++ more.0, more.1 ∙ ap (λ l. l ++ more.0) (ap (λ w. w.0) (sym w) ∙ part.2) ∙ append_assoc (watch j t).0 part.1 more.0)
+    ]
+
+  pub code-full : (p : Process) (j : ℕ) → (n : ℕ) × ((lim fuel : ℕ) → n ≤ lim → n ≤ fuel
+      → Covers (watch j (code_tree ci bs (hushed_process p))) (code_run ci bs lim fuel (hushed_process p)))
+  code-full p j =
+    let s0 = begin ci 0 (hushed_process p) in
+    let h = far ci bs j s0 refl in
+    (h.0 + h.1, λ lim fuel le le2.
+      let s = begin ci fuel (hushed_process p) in
+      let to : richer (fuel - h.0) (richer h.0 s0) ≡ s = let e : 0 + h.0 + (fuel - h.0) ≡ fuel = omega in ap (λ f. begin ci f (hushed_process p)) e in
+      let n = j + weight lim s in
+      let g : Grown ci bs (s_go j h.1 ci bs (richer h.0 s0)) (s_run lim ci bs s) =
+        subst (Grown ci bs (s_go j h.1 ci bs (richer h.0 s0))) (ap (s_go n lim ci bs) to ∙ s_go-weight n lim ci bs s omega)
+          (grown ci bs j n h.1 lim (fuel - h.0) omega omega (richer h.0 s0)) in
+      covered s0 j (s_go j h.1 ci bs (richer h.0 s0)) (s_run lim ci bs s) h.2 g)
+
+  pub code-grows : (lim lim2 fuel fuel2 : ℕ) → lim ≤ lim2 → fuel ≤ fuel2 → (p : Process) → Begins (code_run ci bs lim fuel p) (code_run ci bs lim2 fuel2 p)
+  code-grows lim lim2 fuel fuel2 le le2 p =
+    let s = begin ci fuel p in
+    let s2 = begin ci fuel2 p in
+    let n = weight lim s + weight lim2 s2 in
+    let g : Grown ci bs (s_run lim ci bs s) (s_run lim2 ci bs s2) =
+      subst (Grown ci bs (s_run lim ci bs s)) (ap (s_go n lim2 ci bs) (richer-begin fuel fuel2 p le2) ∙ s_go-weight n lim2 ci bs s2 omega)
+        (grown ci bs (weight lim s) n lim lim2 (fuel2 - fuel) omega le s) in
+    elim g [ | inl e ↦ inl (ap (λ x. (run_end x.0, left_by bs x.1)) e) | inr h ↦ inr h ]
+
+-- **A statement's code, with what it means.**
+unfoldable pub code : CodeInfo → Option (List CodeInfo) → Phase Stop Limit Value
+code ci bs = record {
+  run = code_run ci bs;
+  tree = code_tree ci bs;
+  blind = code-blind ci bs;
+  sound = code-sound ci bs;
+  full = code-full ci bs;
+  grows = code-grows ci bs;
+}
+
+pub code-run-is : (ci : CodeInfo) (bs : Option (List CodeInfo)) (lim fuel : ℕ) (p : Process) → (code ci bs).run lim fuel p ≡ code_run ci bs lim fuel p
+unfolding code
+code-run-is ci bs lim fuel p = refl
+
+-- ---- The other evaluator
+
+-- The recursion, with `lim` levels of calls.
+abbrev pub rec_run : CodeInfo → Option (List CodeInfo) → ℕ → ℕ → Process → Run Stop Limit Value
+rec_run ci bs lim fuel p = let x = run_from_with (runner bs lim) bs ci fuel 1 (entry ci (pr.with_bodies none p)) in (run_end x.0, left_by bs x.1)
+
+-- A callee's `exhausted` is out of fuel.
+end-calls : (r : Result) → run_end (out_of_calls r) ≡ run_end r
+end-calls (finished (ok v)) = refl
+end-calls (finished (thrown exhausted)) = refl
+end-calls (finished (thrown y)) = refl
+end-calls out_of_fuel = refl
+
+-- **One meaning, two evaluators, at every limit.**
+pub rec-same : (ci : CodeInfo) (bs : Option (List CodeInfo)) (lim fuel : ℕ) (p : Process) → rec_run ci bs lim fuel p ≡ code_run ci bs lim fuel p
+rec-same ci bs lim fuel p =
+  let m = entry ci (pr.with_bodies none p) in
+  let r = run_from_with (runner bs lim) bs ci fuel 1 m in
+  let h = sim ci bs lim fuel 0 ci 1 m refl in
+  let run : s_run lim ci bs (start_at 1 fuel m) ≡ (h.0, h.1) = ends-run lim ci bs (start_at 1 fuel m) h.0 h.1 h.2 in
+  let ends : run_end r.0 ≡ run_end h.0 = sym (end-calls r.0) ∙ ap run_end (sym h.3.0) ∙ end-calls h.0 in
+  (λ j. (ends j, pr.with_bodies bs (sym h.3.1 j))) ∙ ap (λ x. (run_end x.0, left_by bs x.1)) (sym run)

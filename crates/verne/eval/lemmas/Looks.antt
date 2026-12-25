@@ -1,0 +1,157 @@
+-- What can be seen of a tree, and of one tree after another (RFC 02). `watch k` (`Meaning.antt`) is what `k` nodes show.
+--
+-- - `Ends t es a`: some number of nodes shows the events `es`, and then the end, with `a`. `So_far t es`: they show `es`, and no end yet.
+-- - `further`: more nodes show the same end, or go on from the same events.
+-- - `through`, `inside`, `split`: a look at `t >>= next` is a look at `t`, or `t`'s end and then a look at what follows.
+from Prim.Native.Nat use ℕ, suc, zero, ◌≤◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from RattleTrees.Node use Node, choose, fault, fin, graft, op, ret, ω
+from RattleTrees.Tree use Tree, pure, root, ◌>>=◌
+from RattleTrees.Proofs.Tree use root-bind, root-node
+from Rattle.eval.specs.Process use Event
+from Rattle.eval.specs.Meaning use Writes, Sight, look, watch, writes
+
+abbrev pub Ends : {A : Type 0} → Tree Writes A → List Event → A → Type 0
+Ends t es a = (k : ℕ) × (watch k t ≡ (es, some a))
+
+abbrev pub So_far : {A : Type 0} → Tree Writes A → List Event → Type 0
+So_far t es = (k : ℕ) × (watch k t ≡ (es, none))
+
+-- Events, and then what is seen after them.
+abbrev pub then_see : {A : Type 0} → List Event → Sight A → Sight A
+then_see es w = (es ++ w.0, w.1)
+
+-- `k` nodes, given the first.
+abbrev glance : {A : Type 0} → ℕ → Node Writes A (Tree Writes A) → Sight A
+glance zero n = ([], none)
+glance (suc k) n = look (watch k) n
+
+glance-root : {A : Type 0} (k : ℕ) (t : Tree Writes A) → watch k t ≡ glance k (root t)
+glance-root zero t = refl
+glance-root (suc k) t = refl
+
+-- ---- More nodes
+
+-- `v` is `w` seen further: the same if `w` reached the end, and otherwise `w`'s events and perhaps more.
+abbrev pub Further : {A : Type 0} → Sight A → Sight A → Type 0
+Further w v = (w ≡ v) ⊎ ((w.1 ≡ none) × (rest : List Event) × (v.0 ≡ w.0 ++ rest))
+
+further-node : {A : Type 0} (k j : ℕ) → ((t : Tree Writes A) → Further (watch k t) (watch j t))
+    → (n : Node Writes A (Tree Writes A)) → Further (look (watch k) n) (look (watch j) n)
+further-node k j ih (ret a) = inl refl
+further-node k j ih fault = inl refl
+further-node k j ih (choose (fin zero) t) = ih _
+further-node k j ih (choose (fin (suc c)) t) = inl refl
+further-node k j ih (choose ω t) = inl refl
+further-node k j ih (op e t) = elim (ih (t tt)) [
+  | inl same ↦ inl (ap (then_see (e ∷ [])) same)
+  | inr more ↦ inr (more.0, more.1, ap (λ l. e ∷ l) more.2)
+]
+
+pub further : {A : Type 0} (k j : ℕ) → k ≤ j → (t : Tree Writes A) → Further (watch k t) (watch j t)
+further zero j le t = inr (refl, (watch j t).0, refl)
+further (suc k) zero le t = absurd omega
+further (suc k) (suc j) le t = further-node k j (further k j omega) (root t)
+
+-- **Every look at a tree that ends is its end, or a beginning of it.**
+pub any-look : {A : Type 0} (t : Tree Writes A) (es : List Event) (a : A) → Ends t es a → (k : ℕ)
+    → (watch k t ≡ (es, some a)) ⊎ (((watch k t).1 ≡ none) × (rest : List Event) × (es ≡ (watch k t).0 ++ rest))
+any-look t es a (j, e) k = elim (dec k j) [
+  | inl le ↦ elim (further k j le t) [
+      | inl same ↦ inl (same ∙ e)
+      | inr more ↦ inr (more.0, more.1, sym (ap (λ w. w.0) e) ∙ more.2)
+    ]
+  | inr ge ↦ elim (further j k ge t) [
+      | inl same ↦ inl (sym same ∙ e)
+      | inr more ↦ absurd (cc (sym (ap (λ w. w.1) e) ∙ more.0))
+    ]
+]
+  where
+    dec : (k j : ℕ) → (k ≤ j) ⊎ (j ≤ k)
+    dec zero j = inl omega
+    dec (suc k) zero = inr omega
+    dec (suc k) (suc j) = elim (dec k j) [ | inl h ↦ inl omega | inr h ↦ inr omega ]
+
+-- ---- One tree, then another
+
+abbrev pub Through : {A B : Type 0} → (A → Tree Writes B) → ℕ → ℕ → Tree Writes A → Type 0
+Through {A} next k i t = (es : List Event) (a : A) → watch k t ≡ (es, some a) → (j : ℕ) × (watch j (t >>= next) ≡ then_see es (watch i (next a)))
+
+through-node : {A B : Type 0} (next : A → Tree Writes B) (k i : ℕ) → ((t : Tree Writes A) → Through next k i t)
+    → (n : Node Writes A (Tree Writes A)) (es : List Event) (a : A) → look (watch k) n ≡ (es, some a)
+    → (j : ℕ) × (glance j (graft (λ b. root (next b)) (λ u. u >>= next) n) ≡ then_see es (watch i (next a)))
+through-node next k i ih (ret b) es a h =
+  let same : b ≡ a = cc (ap (λ w. w.1) h) in
+  (i, sym (glance-root i (next b)) ∙ ap (λ x. watch i (next x)) same ∙ ap (λ l. then_see l (watch i (next a))) (ap (λ w. w.0) h))
+through-node next k i ih fault es a h = absurd (cc (ap (λ w. w.1) h))
+through-node next k i ih (choose (fin zero) t) es a h = let g = ih _ es a h in (suc g.0, g.1)
+through-node next k i ih (choose (fin (suc c)) t) es a h = absurd (cc (ap (λ w. w.1) h))
+through-node next k i ih (choose ω t) es a h = absurd (cc (ap (λ w. w.1) h))
+through-node next k i ih (op e t) es a h =
+  let g = ih (t tt) (watch k (t tt)).0 a (ap (λ o. ((watch k (t tt)).0, o)) (ap (λ w. w.1) h)) in
+  (suc g.0, ap (then_see (e ∷ [])) g.1 ∙ ap (λ l. then_see l (watch i (next a))) (ap (λ w. w.0) h))
+
+-- **The first tree's end, then any look at what follows it.**
+pub through : {A B : Type 0} (next : A → Tree Writes B) (k i : ℕ) (t : Tree Writes A) → Through next k i t
+through next zero i t es a h = absurd (cc (ap (λ w. w.1) h))
+through next (suc k) i t es a h =
+  let g = through-node next k i (through next k i) (root t) es a h in
+  (g.0, glance-root g.0 (t >>= next) ∙ ap (glance g.0) (root-bind t next) ∙ g.1)
+
+inside-node : {A B : Type 0} (next : A → Tree Writes B) (k : ℕ)
+    → ((t : Tree Writes A) (es : List Event) → watch k t ≡ (es, none) → watch k (t >>= next) ≡ (es, none))
+    → (n : Node Writes A (Tree Writes A)) (es : List Event) → look (watch k) n ≡ (es, none)
+    → look (watch k) (graft (λ b. root (next b)) (λ u. u >>= next) n) ≡ (es, none)
+inside-node next k ih (ret b) es h = absurd (cc (ap (λ w. w.1) h))
+inside-node next k ih fault es h = ap (λ w. (w.0, none)) h
+inside-node next k ih (choose (fin zero) t) es h = ih _ es h
+inside-node next k ih (choose (fin (suc c)) t) es h = ap (λ w. (w.0, none)) h
+inside-node next k ih (choose ω t) es h = ap (λ w. (w.0, none)) h
+inside-node next k ih (op e t) es h =
+  ap (then_see (e ∷ [])) (ih (t tt) (watch k (t tt)).0 (ap (λ o. ((watch k (t tt)).0, o)) (ap (λ w. w.1) h))) ∙ ap (λ w. (w.0, none)) h
+
+-- **Inside the first tree,** what follows it isn't seen.
+pub inside : {A B : Type 0} (next : A → Tree Writes B) (k : ℕ) (t : Tree Writes A) (es : List Event)
+    → watch k t ≡ (es, none) → watch k (t >>= next) ≡ (es, none)
+inside next zero t es h = ap (λ w. (w.0, none)) h
+inside next (suc k) t es h = ap (look (watch k)) (root-bind t next) ∙ inside-node next k (inside next k) (root t) es h
+
+-- A look at both, taken apart: inside the first; or at its end, with `i` nodes left for the next.
+abbrev pub Split : {A B : Type 0} → (A → Tree Writes B) → ℕ → Sight A → (ℕ → Sight A) → Sight B → Type 0
+Split {A} next k w ws v = ((w.1 ≡ none) × (v ≡ (w.0, none)))
+  ⊎ ((j : ℕ) × (i : ℕ) × (es : List Event) × (a : A) × (ws j ≡ (es, some a)) × (v ≡ then_see es (watch i (next a))))
+
+split-node : {A B : Type 0} (next : A → Tree Writes B) (k : ℕ)
+    → ((t : Tree Writes A) → Split next k (watch k t) (λ j. watch j t) (watch k (t >>= next)))
+    → (n : Node Writes A (Tree Writes A))
+    → Split next (suc k) (look (watch k) n) (λ j. glance j n) (look (watch k) (graft (λ b. root (next b)) (λ u. u >>= next) n))
+split-node next k ih (ret b) = inr (1, suc k, [], b, refl, refl)
+split-node next k ih fault = inl (refl, refl)
+split-node next k ih (choose (fin zero) t) = elim (ih _) [ | inl h ↦ inl h | inr h ↦ inr (suc h.0, h.1, h.2, h.3, h.4, h.5) ]
+split-node next k ih (choose (fin (suc c)) t) = inl (refl, refl)
+split-node next k ih (choose ω t) = inl (refl, refl)
+split-node next k ih (op e t) = elim (ih (t tt)) [
+  | inl h ↦ inl (h.0, ap (then_see (e ∷ [])) h.1)
+  | inr h ↦ inr (suc h.0, h.1, e ∷ h.2, h.3, ap (then_see (e ∷ [])) h.4, ap (then_see (e ∷ [])) h.5)
+]
+
+pub split : {A B : Type 0} (next : A → Tree Writes B) (k : ℕ) (t : Tree Writes A) → Split next k (watch k t) (λ j. watch j t) (watch k (t >>= next))
+split next zero t = inl (refl, refl)
+split next (suc k) t = elim (split-node next k (split next k) (root t)) [
+  | inl h ↦ inl (h.0, ap (look (watch k)) (root-bind t next) ∙ h.1)
+  | inr h ↦ inr (h.0, h.1, h.2, h.3, glance-root h.0 t ∙ h.4, ap (look (watch k)) (root-bind t next) ∙ h.5)
+]
+
+-- ---- The smallest trees
+
+pub ends-pure : {A : Type 0} (a : A) → Ends (pure a) [] a
+ends-pure a = (1, ap (look (watch 0)) (root-node (ret a)))
+
+pub ends-writes : {A : Type 0} (es : List Event) (a : A) → Ends (writes es a) es a
+ends-writes [] a = ends-pure a
+ends-writes (e ∷ es) a =
+  let h = ends-writes es a in
+  (suc h.0, ap (look (watch h.0)) (root-node (op e λ _. writes es a)) ∙ ap (then_see (e ∷ [])) h.1)

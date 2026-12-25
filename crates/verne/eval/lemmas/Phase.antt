@@ -1,0 +1,296 @@
+-- A part of a run, together with what it means (RFC 02).
+--
+-- A `Phase` runs under limits (room for so many callers, so much fuel for each activation), and has a tree that knows of none. Its
+-- laws say how the two belong together:
+--
+-- - `blind`: it doesn't see the trace before it;
+-- - `sound`: under any limits, a run is a look at the tree: to its end, or, if a limit stopped it, so far;
+-- - `full`: whatever some nodes show, every run with enough room and fuel does too. So an engine that gives up isn't one;
+-- - `grows`: larger limits change nothing but a limit's stop, and what a run cut short wrote is a beginning of what a longer one writes.
+--
+-- `seq` puts one phase after another, so a file's laws follow from those of a statement's code.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌≤◌
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from RattleTrees.Node use ret
+from RattleTrees.Tree use Tree, pure, ◌>>=◌
+from RattleTrees.Proofs.Tree use root-node
+from Rattle.facts.specs.Lemmas.State use Step as SStep, done, stop
+from Rattle.eval.specs.Process use Process, Event, emit_all
+from Rattle.eval.specs.Meaning use Writes, Sight, look, watch, writes, hushed_process
+from Rattle.eval.specs.Lemmas.Trace use after, Blind
+from Rattle.eval.specs.Lemmas.Looks use Ends, So_far, then_see, through, inside, split, any-look, ends-pure, ends-writes
+
+-- How a part stops the program: by the program itself (`X`), or because a limit was met (`Y`). A tree has no `limited`.
+pub data Halt (X Y : Type 0) : Type 0 where
+  self : X → Halt X Y
+  limited : Y → Halt X Y
+
+abbrev pub Means : Type 0 → Type 0 → Type 0
+Means X V = SStep X V × Process
+
+abbrev pub Run : Type 0 → Type 0 → Type 0 → Type 0
+Run X Y V = SStep (Halt X Y) V × Process
+
+abbrev pub as_run : {X Y V : Type 0} → SStep X V → SStep (Halt X Y) V
+as_run (done v) = done v
+as_run (stop x) = stop (self x)
+
+-- **A run is a finite look at a tree:** it wrote what some nodes show, and either the tree ends there as the run did, or a limit
+-- stopped the run and the tree goes on.
+abbrev pub Look : {X Y V : Type 0} → Tree Writes (Means X V) → Run X Y V → Type 0
+Look {X} {Y} {V} t x = ((r : SStep X V) × (x.0 ≡ as_run r) × Ends t (Process.trace x.1) (r, hushed_process x.1))
+  ⊎ ((l : Y) × (x.0 ≡ stop (limited l)) × So_far t (Process.trace x.1))
+
+-- A run shows all that a look does: its end if it has one, or else its events, and perhaps more.
+abbrev pub Covers : {X Y V : Type 0} → Sight (Means X V) → Run X Y V → Type 0
+Covers w x = elim w.1 [
+  | none ↦ (rest : List Event) × (Process.trace x.1 ≡ w.0 ++ rest)
+  | some a ↦ (x.0 ≡ as_run a.0) × (Process.trace x.1 ≡ w.0) × (hushed_process x.1 ≡ a.1)
+]
+
+-- `y` is `x`, or a limit stopped `x` and `y` wrote what `x` did, and perhaps more.
+abbrev pub Begins : {X Y V : Type 0} → Run X Y V → Run X Y V → Type 0
+Begins {Y} x y = (x ≡ y) ⊎ ((l : Y) × (x.0 ≡ stop (limited l)) × (rest : List Event) × (Process.trace y.1 ≡ Process.trace x.1 ++ rest))
+
+pub record Phase (X Y V : Type 0) : Type 0 where
+  -- room for callers, fuel for each activation, and the process
+  pub run : ℕ → ℕ → Process → Run X Y V
+  pub tree : Process → Tree Writes (Means X V)
+  pub blind : (lim fuel : ℕ) (t : List Event) → Blind (after t) (run lim fuel)
+  pub sound : (lim fuel : ℕ) (p : Process) → Look (tree (hushed_process p)) (run lim fuel (hushed_process p))
+  pub full : (p : Process) (k : ℕ) → (n : ℕ)
+    × ((lim fuel : ℕ) → n ≤ lim → n ≤ fuel → Covers (watch k (tree (hushed_process p))) (run lim fuel (hushed_process p)))
+  pub grows : (lim lim2 fuel fuel2 : ℕ) → lim ≤ lim2 → fuel ≤ fuel2 → (p : Process) → Begins (run lim fuel p) (run lim2 fuel2 p)
+
+-- ---- What a run writes comes after what was written
+
+pub rejoined : (p : Process) → after (Process.trace p) (hushed_process p) ≡ p
+rejoined p = ap (λ tr. record { globals = Process.globals p; trace = tr; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; excs = Process.excs p })
+  (append-nil (Process.trace p))
+
+pub rejoined-run : {X Y V : Type 0} (a : Phase X Y V) (lim fuel : ℕ) (p : Process)
+    → a.run lim fuel p ≡ ((a.run lim fuel (hushed_process p)).0, after (Process.trace p) (a.run lim fuel (hushed_process p)).1)
+rejoined-run a lim fuel p = ap (a.run lim fuel) (sym (rejoined p)) ∙ a.blind lim fuel (Process.trace p) (hushed_process p)
+
+extends : {X Y V : Type 0} (a : Phase X Y V) (lim fuel : ℕ) (p : Process)
+    → (more : List Event) × (Process.trace (a.run lim fuel p).1 ≡ Process.trace p ++ more)
+extends a lim fuel p = (Process.trace (a.run lim fuel (hushed_process p)).1, ap (λ r. Process.trace r.1) (rejoined-run a lim fuel p))
+
+-- ---- One phase after another
+--
+-- `f` and `g` say how the first one's stops are told in the whole (`f` a stop of the program's own, `g` a limit's).
+
+abbrev pub next_run : {X Y X2 Y2 V W : Type 0} → (X → X2) → (Y → Y2) → Run X Y V → (V → Process → Run X2 Y2 W) → Run X2 Y2 W
+next_run f g (done v, q) k = k v q
+next_run f g (stop (self x), q) k = (stop (self (f x)), q)
+next_run f g (stop (limited l), q) k = (stop (limited (g l)), q)
+
+abbrev pub next_tree : {X X2 V W : Type 0} → (X → X2) → (V → Process → Tree Writes (Means X2 W)) → Means X V → Tree Writes (Means X2 W)
+next_tree f k (done v, q) = k v q
+next_tree f k (stop x, q) = pure (stop (f x), q)
+
+mod _ {X Y X2 Y2 V W : Type 0} (f : X → X2) (g : Y → Y2) (k : V → Phase X2 Y2 W) where
+  abbrev pub then_run : ℕ → ℕ → Run X Y V → Run X2 Y2 W
+  then_run lim fuel x = next_run f g x (λ v. (k v).run lim fuel)
+
+  abbrev pub then_tree : Means X V → Tree Writes (Means X2 W)
+  then_tree = next_tree f (λ v. (k v).tree)
+
+  next-extends : (lim fuel : ℕ) (r : SStep (Halt X Y) V) (q : Process)
+      → (more : List Event) × (Process.trace (then_run lim fuel (r, q)).1 ≡ Process.trace q ++ more)
+  next-extends lim fuel (done v) q = extends (k v) lim fuel q
+  next-extends lim fuel (stop (self x)) q = ([], sym (append-nil _))
+  next-extends lim fuel (stop (limited l)) q = ([], sym (append-nil _))
+
+  pub next-blind : (lim fuel : ℕ) (t : List Event) (r : SStep (Halt X Y) V) (q : Process)
+      → then_run lim fuel (r, after t q) ≡ ((then_run lim fuel (r, q)).0, after t (then_run lim fuel (r, q)).1)
+  next-blind lim fuel t (done v) q = (k v).blind lim fuel t q
+  next-blind lim fuel t (stop (self x)) q = refl
+  next-blind lim fuel t (stop (limited l)) q = refl
+
+  -- The first one ended with `r`, seen in the tree: what follows is a look too.
+  sound-end : (lim fuel : ℕ) (t : Tree Writes (Means X V)) (r : SStep X V) (q : Process) → Ends t (Process.trace q) (r, hushed_process q)
+      → Look (t >>= then_tree) (then_run lim fuel (as_run r, q))
+  sound-end lim fuel t (done v) q e =
+    let z = (k v).run lim fuel (hushed_process q) in
+    subst (Look (t >>= then_tree)) (sym (rejoined-run (k v) lim fuel q)) (elim ((k v).sound lim fuel q) [
+      | inl h ↦ let w = through then_tree e.0 h.2.0 t (Process.trace q) (done v, hushed_process q) e.1 in
+          inl (h.0, h.1, (w.0, w.1 ∙ ap (then_see (Process.trace q)) h.2.1))
+      | inr h ↦ let w = through then_tree e.0 h.2.0 t (Process.trace q) (done v, hushed_process q) e.1 in
+          inr (h.0, h.1, (w.0, w.1 ∙ ap (then_see (Process.trace q)) h.2.1))
+    ])
+  sound-end lim fuel t (stop x) q e =
+    let last = ends-pure (stop (f x), hushed_process q) in
+    let w = through then_tree e.0 last.0 t (Process.trace q) (stop x, hushed_process q) e.1 in
+    inl (stop (f x), refl, (w.0, w.1 ∙ ap (then_see (Process.trace q)) last.1
+      ∙ ap (λ l. (l, some (stop (f x), hushed_process q))) (append-nil (Process.trace q))))
+
+  pub sound-next : (lim fuel : ℕ) (t : Tree Writes (Means X V)) (x : Run X Y V) → Look t x → Look (t >>= then_tree) (then_run lim fuel x)
+  sound-next lim fuel t x (inl h) =
+    subst (λ r. Look (t >>= then_tree) (then_run lim fuel (r, x.1))) (sym h.1) (sound-end lim fuel t h.0 x.1 h.2)
+  sound-next lim fuel t x (inr h) =
+    subst (λ r. Look (t >>= then_tree) (then_run lim fuel (r, x.1))) (sym h.1) (inr (g h.0, refl, (h.2.0, inside then_tree h.2.0 t (Process.trace x.1) h.2.1)))
+
+  -- ---- With enough room
+
+  -- What was seen past the events `es`, of a run that goes on with those events before it.
+  covers-after : (es : List Event) (w : Sight (Means X2 W)) (z : Run X2 Y2 W) → Covers w z → Covers (then_see es w) (z.0, after es z.1)
+  covers-after es (l, none) z c = (c.0, ap (λ m. es ++ m) c.1 ∙ sym (append_assoc es l c.0))
+  covers-after es (l, some a) z c = (c.0, ap (λ m. es ++ m) c.1, c.2)
+
+  -- The first one's end `(r, q)`, seen past the events `es` with `j` nodes, and then `i` nodes of what follows.
+  abbrev Follows : (p : Process) (a : Phase X Y V) (es : List Event) (r : SStep X V) (q : Process) → ℕ → Type 0
+  Follows p a es r q i = (n : ℕ) × ((lim fuel : ℕ) → n ≤ lim → n ≤ fuel
+    → Covers (then_see es (watch i (then_tree (r, q)))) (then_run lim fuel (a.run lim fuel (hushed_process p))))
+
+  abbrev Shown : (p : Process) (a : Phase X Y V) (es : List Event) (r : SStep X V) (q : Process) → Type 0
+  Shown p a es r q = (n : ℕ) × ((lim fuel : ℕ) → n ≤ lim → n ≤ fuel
+    → ((a.run lim fuel (hushed_process p)).0 ≡ as_run r) × (Process.trace (a.run lim fuel (hushed_process p)).1 ≡ es) × (hushed_process (a.run lim fuel (hushed_process p)).1 ≡ q))
+
+  follows : (p : Process) (a : Phase X Y V) (es : List Event) (r : SStep X V) (q : Process) → Shown p a es r q → (i : ℕ) → Follows p a es r q i
+  follows p a es (done v) q c i =
+    let one = c.1 c.0 c.0 omega omega in
+    let quiet : hushed_process q ≡ q = sym (ap hushed_process one.2) ∙ one.2 in
+    let d = (k v).full q i in
+    (c.0 + d.0, λ lim fuel le le2.
+      let x = a.run lim fuel (hushed_process p) in
+      let at = c.1 lim fuel omega omega in
+      let z = (k v).run lim fuel (hushed_process q) in
+      let here : x.1 ≡ after es (hushed_process q) = sym (rejoined x.1) ∙ (λ j. after (at.1 j) ((at.2 ∙ sym quiet) j)) in
+      let total : then_run lim fuel x ≡ (z.0, after es z.1) =
+        ap (λ r. then_run lim fuel (r, x.1)) at.0 ∙ ap ((k v).run lim fuel) here ∙ (k v).blind lim fuel es (hushed_process q) in
+      subst (Covers (then_see es (watch i ((k v).tree q)))) (sym total)
+        (covers-after es (watch i ((k v).tree q)) z (subst (λ u. Covers (watch i ((k v).tree u)) z) quiet (d.1 lim fuel omega omega))))
+  follows p a es (stop x) q c i =
+    (c.0, λ lim fuel le le2.
+      let y = a.run lim fuel (hushed_process p) in
+      let at = c.1 lim fuel le le2 in
+      subst (λ r. Covers (then_see es (watch i (pure (stop (f x), q)))) (then_run lim fuel (r, y.1))) (sym at.0) (last i y.1 at.1 at.2))
+    where
+      last : (i : ℕ) (u : Process) → Process.trace u ≡ es → hushed_process u ≡ q
+          → Covers {X = X2} {Y = Y2} {V = W} (then_see es (watch i (pure {E = Writes} (stop (f x), q)))) (stop (self (f x)), u)
+      last zero u t h = ([], t ∙ sym (append-nil es) ∙ sym (append-nil (es ++ [])))
+      last (suc i) u t h = subst (λ w. Covers {X = X2} {Y = Y2} {V = W} (then_see es w) (stop (self (f x)), u)) (sym (ap (look (watch i)) (root-node (ret (stop (f x), q)))))
+        (refl, t ∙ sym (append-nil es), h)
+
+  pub full-next : (a : Phase X Y V) (p : Process) (j : ℕ) → (n : ℕ) × ((lim fuel : ℕ) → n ≤ lim → n ≤ fuel
+      → Covers (watch j (a.tree (hushed_process p) >>= then_tree)) (then_run lim fuel (a.run lim fuel (hushed_process p))))
+  full-next a p j =
+    let t = a.tree (hushed_process p) in
+    elim (split then_tree j t) [
+      | inl h ↦
+          let c = a.full p j in
+          (c.0, λ lim fuel le le2.
+            let x = a.run lim fuel (hushed_process p) in
+            let so_far : Covers ((watch j t).0, none) x = subst (λ o. Covers ((watch j t).0, o) x) h.0 (c.1 lim fuel le le2) in
+            let more = next-extends lim fuel x.0 x.1 in
+            subst (λ w. Covers w (then_run lim fuel x)) (sym h.1)
+              (so_far.0 ++ more.0, more.1 ∙ ap (λ l. l ++ more.0) so_far.1 ∙ append_assoc (watch j t).0 so_far.0 more.0))
+      | inr h ↦
+          let c = a.full p h.0 in
+          let shown : Shown p a h.2 h.3.0 h.3.1 = (c.0, λ lim fuel le le2.
+            subst (λ w. Covers w (a.run lim fuel (hushed_process p))) h.4 (c.1 lim fuel le le2)) in
+          let rest = follows p a h.2 h.3.0 h.3.1 shown h.1 in
+          (rest.0, λ lim fuel le le2. subst (λ w. Covers w (then_run lim fuel (a.run lim fuel (hushed_process p)))) (sym h.5) (rest.1 lim fuel le le2))
+    ]
+
+  -- ---- Larger limits
+
+  grows-same : (lim lim2 fuel fuel2 : ℕ) → lim ≤ lim2 → fuel ≤ fuel2 → (r : SStep (Halt X Y) V) (q : Process)
+      → Begins (then_run lim fuel (r, q)) (then_run lim2 fuel2 (r, q))
+  grows-same lim lim2 fuel fuel2 le le2 (done v) q = (k v).grows lim lim2 fuel fuel2 le le2 q
+  grows-same lim lim2 fuel fuel2 le le2 (stop (self x)) q = inl refl
+  grows-same lim lim2 fuel fuel2 le le2 (stop (limited l)) q = inl refl
+
+  pub grows-next : (lim lim2 fuel fuel2 : ℕ) → lim ≤ lim2 → fuel ≤ fuel2 → (x y : Run X Y V) → Begins x y
+      → Begins (then_run lim fuel x) (then_run lim2 fuel2 y)
+  grows-next lim lim2 fuel fuel2 le le2 x y (inl same) =
+    subst (λ y. Begins (then_run lim fuel x) (then_run lim2 fuel2 y)) same (grows-same lim lim2 fuel fuel2 le le2 x.0 x.1)
+  grows-next lim lim2 fuel fuel2 le le2 x y (inr h) =
+    let more = next-extends lim2 fuel2 y.0 y.1 in
+    subst (λ r. Begins (then_run lim fuel (r, x.1)) (then_run lim2 fuel2 y)) (sym h.1)
+      (inr (g h.0, refl, h.2 ++ more.0, more.1 ∙ ap (λ l. l ++ more.0) h.3 ∙ append_assoc (Process.trace x.1) h.2 more.0))
+
+  -- **One phase, then another:** the whole has the four laws.
+  unfoldable pub seq : Phase X Y V → Phase X2 Y2 W
+  seq a = record {
+    run = λ lim fuel p. then_run lim fuel (a.run lim fuel p);
+    tree = λ p. a.tree p >>= then_tree;
+    blind = λ lim fuel t p. ap (then_run lim fuel) (a.blind lim fuel t p) ∙ next-blind lim fuel t (a.run lim fuel p).0 (a.run lim fuel p).1;
+    sound = λ lim fuel p. sound-next lim fuel (a.tree (hushed_process p)) (a.run lim fuel (hushed_process p)) (a.sound lim fuel p);
+    full = λ p j. full-next a p j;
+    grows = λ lim lim2 fuel fuel2 le le2 p. grows-next lim lim2 fuel fuel2 le le2 (a.run lim fuel p) (a.run lim2 fuel2 p) (a.grows lim lim2 fuel fuel2 le le2 p);
+  }
+
+-- ---- The smallest phases
+
+-- A value, or a stop of the program's own, with nothing done.
+unfoldable pub give : {X Y V : Type 0} → SStep X V → Phase X Y V
+give {X} {Y} {V} r = record {
+  run = λ lim fuel p. (as_run r, p);
+  tree = λ p. pure (r, p);
+  blind = λ lim fuel t p. refl;
+  sound = λ lim fuel p. inl (r, refl, ends-pure (r, hushed_process p));
+  full = λ p j. (0, λ lim fuel le le2. elim (any-look (pure (r, hushed_process p)) [] (r, hushed_process p) (ends-pure (r, hushed_process p)) j) [
+    | inl same ↦ subst (λ w. Covers {X = X} {Y = Y} {V = V} w (as_run r, hushed_process p)) (sym same) (refl, refl, refl)
+    | inr more ↦ subst (λ o. Covers {X = X} {Y = Y} {V = V} ((watch {A = Means X V} j (pure (r, hushed_process p))).0, o) (as_run r, hushed_process p)) (sym more.0) (more.1, more.2)
+  ]);
+  grows = λ lim lim2 fuel fuel2 le le2 p. inl refl;
+}
+
+-- Events written.
+unfoldable pub say : {X Y : Type 0} → List Event → Phase X Y Unit
+say {X} {Y} es = record {
+  run = λ lim fuel p. (done tt, emit_all es p);
+  tree = λ p. writes es (done tt, p);
+  blind = λ lim fuel t p. ap (λ q. (done tt, q)) (emit_all-after t es p);
+  sound = λ lim fuel p. inl (done tt, refl, ends-writes es (done tt, hushed_process p));
+  full = λ p j. (0, λ lim fuel le le2. elim (any-look (writes es (done tt, hushed_process p)) es (done tt, hushed_process p) (ends-writes es (done tt, hushed_process p)) j) [
+    | inl same ↦ subst (λ w. Covers {X = X} {Y = Y} {V = Unit} w (done tt, emit_all es (hushed_process p))) (sym same) (refl, refl, refl)
+    | inr more ↦ subst (λ o. Covers {X = X} {Y = Y} {V = Unit} ((watch {A = Means X Unit} j (writes es (done tt, hushed_process p))).0, o) (done tt, emit_all es (hushed_process p)))
+        (sym more.0) (more.1, more.2)
+  ]);
+  grows = λ lim lim2 fuel fuel2 le le2 p. inl refl;
+}
+  where
+    emit_all-after : (t es : List Event) (p : Process) → emit_all es (after t p) ≡ after t (emit_all es p)
+    emit_all-after t es p = ap (λ tr. record { globals = Process.globals p; trace = tr; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; excs = Process.excs p })
+      (append_assoc t (Process.trace p) es)
+
+-- A phase chosen by the process, whose trace it can't see; and one that starts by changing the process.
+unfoldable pub given : {X Y V : Type 0} → (Process → Phase X Y V) → Phase X Y V
+given f = record {
+  run = λ lim fuel p. (f (hushed_process p)).run lim fuel p;
+  tree = λ p. (f (hushed_process p)).tree p;
+  blind = λ lim fuel t p. (f (hushed_process p)).blind lim fuel t p;
+  sound = λ lim fuel p. (f (hushed_process p)).sound lim fuel p;
+  full = λ p j. (f (hushed_process p)).full p j;
+  grows = λ lim lim2 fuel fuel2 le le2 p. (f (hushed_process p)).grows lim lim2 fuel fuel2 le le2 p;
+}
+
+-- ---- What each one runs, and its tree, as equations (the laws beside them stay shut)
+
+mod _ {X Y X2 Y2 V W : Type 0} (f : X → X2) (g : Y → Y2) (k : V → Phase X2 Y2 W) where
+  pub seq-run : (a : Phase X Y V) (lim fuel : ℕ) (p : Process)
+      → (seq f g k a).run lim fuel p ≡ next_run f g (a.run lim fuel p) (λ v. (k v).run lim fuel)
+  unfolding seq
+  seq-run a lim fuel p = refl
+
+  pub seq-tree : (a : Phase X Y V) (p : Process) → (seq f g k a).tree p ≡ a.tree p >>= next_tree f (λ v. (k v).tree)
+  unfolding seq
+  seq-tree a p = refl
+
+pub give-run : {X Y V : Type 0} (r : SStep X V) (lim fuel : ℕ) (p : Process) → (give {Y = Y} r).run lim fuel p ≡ (as_run r, p)
+unfolding give
+give-run r lim fuel p = refl
+
+pub say-run : {X Y : Type 0} (es : List Event) (lim fuel : ℕ) (p : Process) → (say {X = X} {Y = Y} es).run lim fuel p ≡ (done tt, emit_all es p)
+unfolding say
+say-run es lim fuel p = refl
+
+pub given-run : {X Y V : Type 0} (f : Process → Phase X Y V) (lim fuel : ℕ) (p : Process) → (given f).run lim fuel p ≡ (f (hushed_process p)).run lim fuel p
+unfolding given
+given-run f lim fuel p = refl

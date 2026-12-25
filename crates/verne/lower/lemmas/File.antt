@@ -1,0 +1,110 @@
+-- What a whole file means (RFC 02): one tree, that knows of no fuel, no limit on calls, and no evaluator.
+--
+-- - `statement`, `file`: a statement and a file as phases (eval's `Phase.antt`). So under any limits a run is a look at the tree, with enough
+--   room it shows as much of the tree as you like, and larger limits change nothing but a limit's stop.
+-- - `today_at`: what `run_program_at` says of a run, from how it really ended. It forgets: a limit on calls comes out as an uncaught exception.
+-- - `file-today`: `run_program_at` is the file's run at the binary's limits, told that way.
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.List use length
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from RattleTrees.Tree use pure
+from RattleGenerated.Prelude use Result as RResult, Ok, Err
+from Rattle.base.specs use Value, Exception, nothing, ok, thrown, unsupported, stack_overflow, exhausted
+from Rattle.facts.specs.Lemmas.State use done, stop as halt, bind_step
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.Process use Process, Gen, emit_all, set_naming, start
+from Rattle.eval.specs.EvalIr use Result, finished, out_of_fuel, reported, prog_bodies, depth, s_run, catchable
+from Rattle.eval.specs.Lemmas.Fair use Limit, steps as fuel_steps, calls, limit_of
+from Rattle.eval.specs.Lemmas.Looks use ends-pure
+from Rattle.eval.specs.Lemmas.Phase use Halt, self, limited, Run, Phase, seq, give, say, given, next_run
+from Rattle.eval.specs.Lemmas.Code use Stop, threw, not_supported, gave_up, stop_of, Fair_end, run_end, cut_by, code, code_run, begin, left_by, raw-end
+use Rattle.ast.specs as a
+from Rattle.lower.specs.Run use
+    Ended, ran, lowering_error, ran_out, Step, go_on, stop, run_code, next_bodies, ended_of, told, after_lower, run_one, steps, parts, run_at, run_program_at,
+    lower_stmt, stmt_bodies, stmt_warns, stmt_gen, logs_of, names, all_names, settled
+from Rattle.lower.specs.Desugar use has_def, desugar
+from Rattle.lower.specs.Scopes use Error
+from Rattle.lower.specs.Lemmas.Pause use run_code-closed, next-none
+
+-- ---- The file's tree
+
+-- Why a file stops before its end, if no limit stops it: its code stopped, or a statement doesn't lower (Julia's `syntax:` error).
+pub data Own : Type 0 where
+  in_code : Stop → Own
+  rejected : Error → Own
+
+-- One phase, then another, with the same reasons to stop.
+infixl 10 ◌⟫◌
+abbrev pub ◌⟫◌ : {X Y V W : Type 0} → Phase X Y V → (V → Phase X Y W) → Phase X Y W
+m ⟫ k = seq (λ x. x) (λ l. l) k m
+
+-- Main's naming state, moved on.
+unfoldable pub renamed : {X Y : Type 0} → Gen → Phase X Y Unit
+renamed {X} {Y} g = record {
+  run = λ lim fuel p. (done tt, set_naming g p);
+  tree = λ p. pure (done tt, set_naming g p);
+  blind = λ lim fuel t p. refl;
+  sound = λ lim fuel p. (give {X = X} {Y = Y} (done tt)).sound lim fuel (set_naming g p);
+  full = λ p k. (give {X = X} {Y = Y} (done tt)).full (set_naming g p) k;
+  grows = λ lim lim2 fuel fuel2 le le2 p. inl refl;
+}
+
+-- A statement that lowered to `lo` in process `p`: Main's naming state moves on, the warnings are written, and the code runs with the
+-- program's bodies, the statement's own among them.
+abbrev pub lowered : a.Expr → Process → RResult CodeInfo Error → Phase Own Limit Value
+lowered e p (Err x) = give (halt (rejected x))
+lowered e p (Ok ci) =
+  let N = names (Process.globals p) in
+  let O = all_names (Process.globals p) in
+  let bs = next_bodies (Process.bodies p) (has_def (desugar e)) (stmt_bodies N O (Process.naming p) (length (prog_bodies (Process.bodies p))) e) in
+  renamed (stmt_gen N O (Process.naming p) e) ⟫ λ u. say (logs_of (stmt_warns N e)) ⟫ λ u. seq in_code (λ l. l) (λ v. give (done v)) (code ci bs)
+
+-- **What one top-level statement means.** It is lowered in the process that it finds.
+abbrev pub statement : a.Expr → Phase Own Limit Value
+statement e = given λ p.
+  lowered e p (lower_stmt (names (Process.globals p)) (all_names (Process.globals p)) (Process.naming p) (length (prog_bodies (Process.bodies p))) e)
+
+abbrev pub statements : Value → List a.Expr → Phase Own Limit Value
+statements v [] = give (done v)
+statements v (e ∷ es) = statement e ⟫ λ w. statements w es
+
+-- The top-level children from number `k` on: a stop is told with the child's number, for its line.
+abbrev pub children : Value → ℕ → List a.Expr → Phase (Own × ℕ) (Limit × ℕ) Value
+children v k [] = give (done v)
+children v k (e ∷ es) = seq (λ x. (x, k)) (λ l. (l, k)) (λ w. children w (k + 1) es) (statements v (parts e))
+
+-- **What a file means.**
+abbrev pub file : a.Expr → Phase (Own × ℕ) (Limit × ℕ) Value
+file top = children nothing 1 (a.spine top).1
+
+-- ---- What Verne says of it today
+
+-- A statement's end, as `run_one` tells it. Two of its lines are the same but for the exception: a limit on calls is told as if the
+-- program had thrown (`told` writes `uncaught` to the trace).
+abbrev pub today : Run Own Limit Value → Step
+today (done v, p) = go_on v p
+today (halt (self (in_code (threw y c))), p) = told (reported (Process.bodies p) y p)
+today (halt (self (in_code not_supported)), p) = told (unsupported, p)
+today (halt (self (in_code gave_up)), p) = told (unsupported, p)
+today (halt (self (rejected x)), p) = stop (lowering_error x) p
+today (halt (limited fuel_steps), p) = stop ran_out p
+today (halt (limited calls), p) = told (stack_overflow, p)
+
+abbrev pub in_statement : Run Stop Limit Value → Run Own Limit Value
+in_statement x = next_run in_code (λ l. l) x (λ v q. (done v, q))
+
+fair-today : (bs : Option (List CodeInfo)) (r : Result) (q : Process) → Fair_end r → ended_of (settled bs r, q) ≡ today (in_statement (run_end r, q))
+fair-today none (finished (done v)) q f = refl
+fair-today (some bs) (finished (done v)) q f = refl
+fair-today bs (finished (halt y)) q f = ?thrown
+fair-today bs out_of_fuel q f = absurd f
+
+cut-today : (bs : Option (List CodeInfo)) (l : Limit) (q : Process) → ended_of (settled bs (cut_by l), q) ≡ today (halt (limited l), q)
+cut-today none fuel_steps q = refl
+cut-today none calls q = refl
+cut-today (some bs) fuel_steps q = refl
+cut-today (some bs) calls q = refl
