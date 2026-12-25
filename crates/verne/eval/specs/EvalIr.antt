@@ -604,8 +604,10 @@ s_apply bs dl fv vs m =
                 ]
               | none ↦ (stop unsupported, m2)
             ]
-          | NoMethod ↦ (stop (method_candidates (fn_name fv) vs
-              (cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct) (is_typ fv)), m2)
+          | NoMethod ↦
+              let cs = cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct in
+              cond (is_typ fv && lacks_ctors ty.0 (pr.Defs.decls defs) dl (eqb (length cs) 0)) (stop unsupported, m2)
+                (stop (method_candidates (fn_name fv) vs cs (is_typ fv)), m2)
           | Ambiguous a ↦
               let r = am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) a in
               (stop (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (pr.set_defs (d.with_store r.0 defs) p) m)
@@ -671,20 +673,22 @@ abbrev pub code_at : CodeInfo → Option (List CodeInfo) → ℕ → Option Code
 code_at ci bs zero = some ci
 code_at ci bs (suc b) = get_elem? (prog_bodies bs) b
 
--- A caller waiting for its callee: its code, the statement it goes on at, its frame and world, and where
--- the value goes.
+-- A caller waiting for its callee: its code, the statement it goes on at, the fuel it has left (#664: a
+-- callee spends its own, as `runner` gives it), its frame and world, and where the value goes.
 pub record Suspended : Type 0 where
   pub code : ℕ
   pub pc : ℕ
+  pub fuel : ℕ
   pub frame : Frame
   pub world : ℕ
   pub dest : Dest
 
--- The running activation (its code, its statement, and the machine), and the callers waiting for it,
--- the innermost last (the top of the code's stack is its end).
+-- The running activation (its code, its statement, its fuel left, and the machine), and the callers
+-- waiting for it, the innermost last (the top of the code's stack is its end).
 pub record State : Type 0 where
   pub code : ℕ
   pub pc : ℕ
+  pub fuel : ℕ
   pub m : Machine
   pub callers : List Suspended
 
@@ -701,64 +705,107 @@ with_frame fr m = record { frame = fr; process = Machine.process m; world = Mach
 abbrev pub resumed : Suspended → Machine → Machine
 resumed c m = record { frame = Suspended.frame c; process = Machine.process m; world = Suspended.world c }
 
--- A callee returned `v` to caller `c`, with `cs` below it.
+-- A callee returned `v` to caller `c`, with `cs` below it: the caller goes on with the fuel it had left.
 abbrev pub returned_to : Suspended → List Suspended → Value → Machine → Moved
 returned_to c cs v m = elim (deliver (Suspended.dest c) v (resumed c m)).0 [
-  | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; m = (deliver (Suspended.dest c) v (resumed c m)).1; callers = cs })
+  | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; fuel = Suspended.fuel c;
+      m = (deliver (Suspended.dest c) v (resumed c m)).1; callers = cs })
   | stop y ↦ stopped (finished (thrown y)) (deliver (Suspended.dest c) v (resumed c m)).1
 ]
 
--- The caller, suspended at statement `i` of code `k`: it goes on after the statement.
-abbrev pub suspend : ℕ → ℕ → Machine → Dest → Suspended
-suspend k i m dst = record { code = k; pc = suc i; frame = Machine.frame m; world = Machine.world m; dest = dst }
+-- The caller, suspended at statement `i` of code `k` with `f` fuel left: it goes on after the statement.
+abbrev pub suspend : ℕ → ℕ → ℕ → Machine → Dest → Suspended
+suspend k i f m dst = record { code = k; pc = suc i; fuel = f; frame = Machine.frame m; world = Machine.world m; dest = dst }
 
--- A step's control, in the machine: a call pushes the running activation, with room for `lim` callers
--- (StackOverflowError past it); a return pops it, into the caller on top.
-abbrev pub moved : ℕ → ℕ → ℕ → List Suspended → SControl → Machine → Moved
-moved lim k i cs (plain next) m = going (record { code = k; pc = suc i; m = m; callers = cs })
-moved lim k i cs (plain (jump l)) m = going (record { code = k; pc = l; m = m; callers = cs })
-moved lim k i cs (plain (returned v)) m = elim (get_elem? cs (length cs - 1)) [
+-- A step's control, in the machine, with `f` fuel left after the step. A call pushes the running
+-- activation, with room for `lim` callers (StackOverflowError past it, as `runner` at no depth left), and
+-- the callee starts with the caller's `f`, as `runner` gives it; a body that isn't there isn't supported. A
+-- return pops the running activation, into the caller on top.
+abbrev pub moved : ℕ → CodeInfo → Option (List CodeInfo) → ℕ → ℕ → ℕ → List Suspended → SControl → Machine → Moved
+moved lim ci bs k i f cs (plain next) m = going (record { code = k; pc = suc i; fuel = f; m = m; callers = cs })
+moved lim ci bs k i f cs (plain (jump l)) m = going (record { code = k; pc = l; fuel = f; m = m; callers = cs })
+moved lim ci bs k i f cs (plain (returned v)) m = elim (get_elem? cs (length cs - 1)) [
   | none ↦ stopped (finished (ok v)) m
   | some c ↦ returned_to c (take (length cs - 1) cs) v m
 ]
-moved lim k i cs (s_call b fr dst) m = cond (ltb (length cs) lim)
-  (going (record { code = b; pc = 1; m = with_frame fr m; callers = cs ++ (suspend k i m dst ∷ []) }))
-  (stopped (finished (thrown stack_overflow)) m)
+moved lim ci bs k i f cs (s_call b fr dst) m = elim (code_at ci bs b) [
+  | none ↦ stopped (finished (thrown unsupported)) m
+  | some c2 ↦ cond (ltb (length cs) lim)
+      (going (record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []) }))
+      (stopped (finished (thrown stack_overflow)) m)
+]
 
--- One move: a step of the running activation; a throw ends the run (no handlers yet). Code that isn't
--- there, or a statement past it, isn't supported.
+-- One move: with no fuel left, the run ends out of fuel (as `run_from_with` at zero); else a step of the
+-- running activation, which spends one; a throw ends the run (no handlers yet). Code that isn't there, or
+-- a statement past it, isn't supported.
 abbrev pub move : ℕ → CodeInfo → Option (List CodeInfo) → State → Moved
-move lim ci bs s = elim (code_at ci bs (State.code s)) [
-  | none ↦ stopped (finished (thrown unsupported)) (State.m s)
-  | some c ↦ elim (stmt_at c (State.pc s)) [
+move lim ci bs s = elim (State.fuel s) [
+  | zero ↦ stopped out_of_fuel (State.m s)
+  | suc f ↦ elim (code_at ci bs (State.code s)) [
       | none ↦ stopped (finished (thrown unsupported)) (State.m s)
-      | some st ↦ elim (s_step bs c (State.pc s) st (State.m s)).0 [
-          | done sc ↦ moved lim (State.code s) (State.pc s) (State.callers s) sc (s_step bs c (State.pc s) st (State.m s)).1
-          | stop y ↦ stopped (finished (thrown y)) (s_step bs c (State.pc s) st (State.m s)).1
+      | some c ↦ elim (stmt_at c (State.pc s)) [
+          | none ↦ stopped (finished (thrown unsupported)) (State.m s)
+          | some st ↦ elim (s_step bs c (State.pc s) st (State.m s)).0 [
+              | done sc ↦ moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (s_step bs c (State.pc s) st (State.m s)).1
+              | stop y ↦ stopped (finished (thrown y)) (s_step bs c (State.pc s) st (State.m s)).1
+            ]
         ]
     ]
 ]
 
--- How many callers may wait before `StackOverflowError` (#663): 100,000. A caller waits on the heap, in
--- `State`, not on the host's stack: about 0.8 KB each, measured.
-abbrev pub room : ℕ
-room = 100000
+-- ---- The machine's run: total by a measure, its limits the recursion's
 
--- `f` moves at most: one budget for the whole run, callees included (#664).
-abbrev pub s_run : ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → Result × Machine
-s_run zero lim ci bs s = (out_of_fuel, State.m s)
-s_run (suc f) lim ci bs s = elim (move lim ci bs s) [ | going s2 ↦ s_run f lim ci bs s2 | stopped r m ↦ (r, m) ]
+-- A bound on the moves an activation with `f` fuel and room for `d` more callers makes, its callees'
+-- included: a step, then (for a call) the callee's with one less room, and the rest with the fuel left.
+unfoldable pub cost : ℕ → ℕ → ℕ
+cost zero d = 1
+cost (suc f) zero = suc (cost f zero)
+cost (suc f) (suc d) = suc (cost f d + cost f (suc d))
 
--- A run's first state: its own code from statement `i`, no caller waiting.
-abbrev pub start_at : ℕ → Machine → State
-start_at i m = record { code = 0; pc = i; m = m; callers = [] }
+-- The callers' bounds, the `j`th from the bottom with room for `lim - j` more above it.
+unfoldable pub waiting : ℕ → ℕ → List Suspended → ℕ
+waiting lim j [] = 0
+waiting lim j (c ∷ cs) = cost (Suspended.fuel c) (lim - j) + waiting lim (suc j) cs
+
+-- A state's measure: every move that goes on makes it smaller (`move-weight`).
+unfoldable pub weight : ℕ → State → ℕ
+weight lim s = cost (State.fuel s) (lim - length (State.callers s)) + waiting lim 0 (State.callers s)
+
+-- `n` moves at most, with room for `lim` callers.
+abbrev pub s_go : ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → Result × Machine
+s_go zero lim ci bs s = (out_of_fuel, State.m s)
+s_go (suc n) lim ci bs s = elim (move lim ci bs s) [ | going s2 ↦ s_go n lim ci bs s2 | stopped r m ↦ (r, m) ]
+
+-- The run to its end. `weight` moves always suffice, so the bound is never what stops it: its limits are
+-- the recursion's, `lim` callers deep and each activation's fuel.
+abbrev pub s_run : ℕ → CodeInfo → Option (List CodeInfo) → State → Result × Machine
+s_run lim ci bs s = s_go (weight lim s) lim ci bs s
+
+-- A run's first state: its own code from statement `i`, with `f` fuel, no caller waiting.
+abbrev pub start_at : ℕ → ℕ → Machine → State
+start_at i f m = record { code = 0; pc = i; fuel = f; m = m; callers = [] }
 
 -- A move, as the code returns it: none while running on, the state kept; or how the run ends.
 abbrev pub as_moved : Option Result → State → Moved
 as_moved none s = going s
 as_moved (some r) s = stopped r (State.m s)
 
+-- ---- The machine's roots: `eval_ir`, `eval_ir_in` and `run_program`, run by the machine
+
 -- `CodeInfo` run by the machine from its first statement, with no bodies: how it ends, and the process
 -- after (`eval_ir`'s shape).
 abbrev pub s_eval_ir : ℕ → CodeInfo → Process → Result × Process
-s_eval_ir fuel ci p = let r = s_run fuel room ci none (start_at 1 (entry ci p)) in (r.0, Machine.process r.1)
+s_eval_ir fuel ci p = let r = s_run depth ci none (start_at 1 fuel (entry ci p)) in (r.0, Machine.process r.1)
+
+-- A statement's code run by the machine with the program's bodies (`eval_ir_in`'s shape). `out_of_calls`
+-- maps an `exhausted` that a builtin might throw as the recursion does, so that the two agree exactly.
+abbrev pub s_eval_ir_in : ℕ → CodeInfo → Process → Result × Process
+s_eval_ir_in fuel ci p =
+  let r = s_run depth ci (Process.bodies p) (start_at 1 fuel (entry ci (pr.with_bodies none p))) in
+  (out_of_calls r.0, pr.with_bodies (Process.bodies p) (Machine.process r.1))
+
+-- A program with method bodies, run by the machine (`run_program`'s shape).
+abbrev pub s_run_program : ℕ → CodeInfo → List CodeInfo → Result × Process
+s_run_program fuel ci bs =
+  let r = s_run depth ci (some bs) (start_at 1 fuel (entry ci start)) in
+  (out_of_calls r.0, ending (out_of_calls r.0) (Machine.process r.1))
