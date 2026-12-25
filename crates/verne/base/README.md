@@ -67,6 +67,17 @@ short hash, it is at most `maxprobe` steps from its `home` slot, and no slot on 
 then from the slot after each slot met), `walk-all` (from slot 1 it meets `fulls`) and `walk-floor`
 (from `idxfloor` too, in a well-formed table).
 
+[`lemmas/SlotRehash.antt`](lemmas/SlotRehash.antt), exported as `Rattle.base.specs.Lemmas.SlotRehash`
+(#2160, part 2): `rehash-wf` (a `rehash` into a table with room for every entry keeps `Wf`) and
+`rehash-holds` (it keeps exactly the entries `holds` finds in full slots). On the way: `fill-placed`
+(an entry written into a slot that isn't full, with its short hash, reached from its home slot over
+slots that aren't empty, leaves every full slot placed), `place-finds` (`place` stops at the first
+empty slot), `Moving` (the table `rehash` fills: no tombstones, `count` the full slots, each placed)
+with `blank-moving`, `fill-moving`, `moved-moving`, `move-moving` and `moves-moving`, and the entries'
+side, `moved-holds`, `move-holds-at`, `moves-holds` (`held_in`: the old slots' entries); slot helpers
+`pos-range`, `dist-pos`, `pos-before`, `at-set-same`, `at-set-ne`, `keep-nonzero`, `nfull-set`,
+`nfull-le`, `nfull-lt`, `cnt` and `cnt-all`, `tablesz-ge`.
+
 ## How it is checked
 
 - **Proofs:** `same` returns exactly `specs.identical`. Two planted bugs were refused when it was
