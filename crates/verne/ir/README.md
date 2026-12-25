@@ -124,9 +124,9 @@ M10.
 - **Against Julia** (#1905): `tools/python/difftest.py ir` reads Julia 1.14's own lowered code for
   each of tools/python/ir_parity.py's corpus programs and generated programs into `CodeInfo`
   ([`driver`](driver)), and checks that `well_formed` accepts it and that `Show` writes it as
-  `tools/julia/difftest/irshow.jl` writes Julia's, the printer ir_parity compares lowering with. Code
-  with a form `ir` models differently (definitions, which take a module, a line or a `CodeInfo` as an
-  operand) is refused, about half of the generated programs' codes.
+  `tools/julia/difftest/irshow.jl` writes Julia's, the printer ir_parity compares lowering with. Julia's
+  runs of statements for a definition are written as `ir`'s definition statements first, by stated rules
+  (#1909, [`driver`](driver)). On generated programs, every code is compared.
 - **Not checked:** that lowering's shapes are Julia's; ir_parity measures that, and doesn't fail.
 
 ## Pitfalls
