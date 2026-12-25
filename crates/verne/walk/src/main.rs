@@ -1,0 +1,141 @@
+//! `verne walk FILE` (RFC 02): steps through a run of the real machine, forwards and backwards. See README.md.
+
+mod laws;
+mod lines;
+mod look;
+mod pack;
+mod page;
+mod run;
+mod session;
+mod text;
+
+use std::io::{IsTerminal, Write};
+
+use run::{Program, Walk};
+use session::Session;
+
+const USAGE: &str = "\
+usage: walk FILE                 walk through a run of FILE
+       walk --paste LINE         go on from a saved run (`-` reads the line from the input)
+       walk --page OUT FILE      write the whole walk as a web page
+       walk --run FILE           run FILE by the walker, with no questions
+       walk --fuel N ...         give each top-level statement N steps
+       walk --laws SEED FILE...  check the walker's laws at random points
+       walk --time FILE          how long going back takes";
+
+fn base_name(path: &str) -> Vec<u8> {
+    path.rsplit('/').next().unwrap_or(path).as_bytes().to_vec()
+}
+
+pub fn open(path: &str, fuel: u64) -> Result<Walk, String> {
+    match std::fs::read(path) {
+        Ok(src) => Ok(Walk::new(Program::new(src, base_name(path), base_name(path), fuel))),
+        Err(e) => Err(format!("can't read {path}: {e}")),
+    }
+}
+
+fn put(s: &str) {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(s.as_bytes());
+    let _ = out.flush();
+}
+
+fn talk(walk: Walk, name: &str) -> u8 {
+    let terminal = std::io::stdin().is_terminal();
+    let mut s = Session::new(walk, std::io::stdout().is_terminal());
+    if s.walk.now.seen == run::Seen::Quiet {
+        s.walk.enter();
+    }
+    let n = s.walk.program.src.split(|b| *b == b'\n').count();
+    put(&format!("{name}, {n} lines. `help` lists the commands.\n{}", s.show()));
+    loop {
+        put("(walk) ");
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) => {
+                put("\n");
+                return 0;
+            }
+            Ok(_) => {}
+            Err(_) => return 1,
+        }
+        if !terminal {
+            // So that a transcript reads as a session does.
+            put(&format!("{}\n", line.trim()));
+        }
+        let told = s.answer(&line);
+        put(&told);
+        if let Some((file, page)) = s.to_write.take() {
+            match std::fs::write(&file, page) {
+                Ok(()) => put(&format!("Wrote {file}.\n")),
+                Err(e) => put(&format!("can't write {file}: {e}\n")),
+            }
+        }
+        if s.done {
+            return 0;
+        }
+    }
+}
+
+fn run_file(mut w: Walk) -> u8 {
+    w.end();
+    for (f, b) in &w.log {
+        if *f == 1 {
+            let _ = std::io::stdout().write_all(b);
+        } else {
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().write_all(b);
+        }
+    }
+    let _ = std::io::stdout().flush();
+    let (err, code) = w.report();
+    let _ = std::io::stderr().write_all(&err);
+    code
+}
+
+fn drive(args: Vec<String>) -> u8 {
+    let mut args = args;
+    let mut fuel = limits::cli().fuel;
+    if args.len() > 2 && args[0] == "--fuel" {
+        match args[1].parse::<u64>() {
+            Ok(n) => fuel = n,
+            Err(_) => {
+                eprintln!("{USAGE}");
+                return 2;
+            }
+        }
+        args.drain(..2);
+    }
+    let words: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    let done = match words[..] {
+        ["--paste", "-"] => {
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            Walk::paste(&line).map(|w| talk(w, "a saved run"))
+        }
+        ["--paste", line] => Walk::paste(line).map(|w| talk(w, "a saved run")),
+        ["--run", f] => open(f, fuel).map(run_file),
+        ["--page", out, f] => open(f, fuel).and_then(|w| page::page(&mut Session::new(w, false))).and_then(|p| match std::fs::write(out, p) {
+            Ok(()) => Ok(0),
+            Err(e) => Err(format!("can't write {out}: {e}")),
+        }),
+        ["--time", f] => open(f, fuel).map(laws::time),
+        ["--laws", seed, ref files @ ..] if !files.is_empty() => Ok(laws::laws(seed.parse().unwrap_or(1), files, fuel)),
+        [f] if !f.starts_with("--") => open(f, fuel).map(|w| talk(w, f)),
+        _ => Err(USAGE.to_string()),
+    };
+    match done {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("{e}");
+            2
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // The evaluator's helpers recurse along a program's nesting, as `verne`'s do, so the same 1 GiB of stack.
+    let (code, _) = std::thread::join_with_stack(1 << 30, move || drive(args), || ());
+    std::process::exit(code as i32);
+}
