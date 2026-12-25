@@ -1,6 +1,6 @@
 -- Julia's lowered code as data, and one step of running it. Types, functions, symbols, strings and modules are numbers; the image says which.
 -- A state is `run` with a stack of frames, `done` with a value, `raised` with an exception, or `stuck`: the kernel doesn't know what to do.
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], ◌∷◌
@@ -15,14 +15,18 @@ pub data Primitive : Type 0 where
   apply_type : Primitive
   ashr_int : Primitive
   bitcast : Primitive
+  bitsizeof : Primitive
   checked_sdiv_int : Primitive
   checked_smul_int : Primitive
   checked_srem_int : Primitive
+  checked_udiv_int : Primitive
+  checked_urem_int : Primitive
   ctlz_int : Primitive
   ctpop_int : Primitive
   cttz_int : Primitive
   egal : Primitive
   eq_float : Primitive
+  eq_int : Primitive
   fieldtype : Primitive
   flipsign_int : Primitive
   fptosi : Primitive
@@ -30,14 +34,17 @@ pub data Primitive : Type 0 where
   getglobal : Primitive
   ifelse_ : Primitive
   isa : Primitive
+  isdefined : Primitive
   le_float : Primitive
   lshr_int : Primitive
   lt_float : Primitive
+  memorynew : Primitive
   memoryrefget : Primitive
   memoryrefnew : Primitive
   memoryrefset : Primitive
   mul_int : Primitive
   neg_int : Primitive
+  nfields : Primitive
   not_int : Primitive
   or_int : Primitive
   sdiv_int : Primitive
@@ -57,6 +64,7 @@ pub data Primitive : Type 0 where
   tuple_ : Primitive
   typeassert : Primitive
   typeof : Primitive
+  ule_int : Primitive
   ult_int : Primitive
   xor_int : Primitive
   zext_int : Primitive
@@ -273,6 +281,7 @@ mod _ (I : Image) where
   code_of (int t n) = cond (ltb n 4096) (some (16384 + n)) none
   code_of (bool b) = some (cond b 20481 20480)
   code_of (tup empty) = some 24576
+  code_of (tup (more (sym s) empty)) = some (28672 + s)
   code_of (fn f) = some f
   code_of _ = none
   abbrev pub codes_of : List Val → Option (List ℕ)
@@ -311,15 +320,19 @@ mod _ (I : Image) where
   do_prim slt_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (bool (slt w a b)))
   do_prim sle_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (bool (sle w a b)))
   do_prim ult_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (bool (ult a b)))
+  do_prim ule_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (bool (not (ult b a))))
+  do_prim eq_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (bool (same_word a b)))
   -- `sdiv_int` has no defined answer for 0 and for the smallest word by -1; the checked one throws
   do_prim sdiv_int (int s a ∷ int t b ∷ []) = both s t (λ w. fails_if (same_word b 0) (fails_if (quot_leaves w a b) (gives (int t (quot w a b)))))
   do_prim checked_sdiv_int (int s a ∷ int t b ∷ []) =
     both s t (λ w. cond (same_word b 0) (throws I.divide_error) (cond (quot_leaves w a b) (throws I.divide_error) (gives (int t (quot w a b)))))
+  do_prim checked_udiv_int (int s a ∷ int t b ∷ []) = both s t (λ w. cond (same_word b 0) (throws I.divide_error) (gives (int t (a / b))))
+  do_prim checked_urem_int (int s a ∷ int t b ∷ []) = both s t (λ w. cond (same_word b 0) (throws I.divide_error) (gives (int t (a % b))))
   do_prim checked_srem_int (int s a ∷ int t b ∷ []) = both s t (λ w. cond (same_word b 0) (throws I.divide_error) (gives (int t (rem w a b))))
   do_prim checked_smul_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (tup (more (int t (mul w a b)) (more (bool (mul_leaves w a b)) empty))))
   do_prim sext_int (ty t ∷ int s a ∷ []) = fails_if (leb (width t) (width s)) (gives (int t (widen (width s) (width t) a)))
   do_prim zext_int (ty t ∷ int s a ∷ []) = fails_if (leb (width t) (width s)) (gives (int t a))
-  do_prim zext_int (ty t ∷ bool b ∷ []) = fails_if (eqb (width t) 0) (gives (int t (cond b 1 0)))
+  do_prim zext_int (ty t ∷ bool b ∷ []) = fails_if (leb (width t) 8) (gives (int t (cond b 1 0)))
   do_prim trunc_int (ty t ∷ int s a ∷ []) = fails_if (eqb (width t) 0) (fails_if (leb (width s) (width t)) (gives (int t (cut (width t) a))))
   do_prim bitcast (ty t ∷ int s a ∷ []) = both (width t) (width s) (λ w. gives (int t a))
   -- doubles, as far as a finite one that isn't too large goes
@@ -344,6 +357,8 @@ mod _ (I : Image) where
   do_prim isa (v ∷ ty t ∷ []) = give (join (key_of v) (λ k. answer (I.facts isa) (k ∷ t ∷ [])))
   do_prim typeassert (v ∷ ty t ∷ []) = elim (join (key_of v) (λ k. answer (I.facts isa) (k ∷ t ∷ []))) [ some (bool true) ↦ gives v | _ ↦ fails ]
   do_prim typeof (v ∷ []) = give (join (type_of v) (λ t. some (ty t)))
+  do_prim bitsizeof (v ∷ []) = give (join (key_of v) (λ k. answer (I.facts bitsizeof) (k ∷ [])))
+  do_prim nfields (v ∷ []) = give (join (key_of v) (λ k. answer (I.facts nfields) (k ∷ [])))
   do_prim sizeof (v ∷ []) = give (join (key_of v) (λ k. answer (I.facts sizeof) (k ∷ [])))
   do_prim ifelse_ (bool b ∷ x ∷ y ∷ []) = gives (cond b x y)
   do_prim tuple_ vs = gives (tup (pack vs))

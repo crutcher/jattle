@@ -6,7 +6,7 @@
 A path goes from the start, or from the head of a loop, to the next head or to the end. At a head the state keeps only the places
 that are read later (found in the lowered code), and what changes there becomes a variable. So what is left to prove is about
 numbers alone: which tests can be true, and what one turn does.  -o 'sle mul' opens these words on the way, -m 3000 steps at most,
--p 60 paths at most.
+-p 60 paths at most, -a 'slt 64 p 0 = false' only the paths on which this test has this answer.
 """
 import argparse, os, re, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +16,7 @@ from short import short
 
 HERE = Path(__file__).resolve().parent
 ap = argparse.ArgumentParser(); ap.add_argument("name"); ap.add_argument("vars"); ap.add_argument("call")
-ap.add_argument("-o", default=""); ap.add_argument("-m", type=int, default=3000); ap.add_argument("-p", type=int, default=60); ap.add_argument("-j", type=int, default=6)
+ap.add_argument("-o", default=""); ap.add_argument("-a", action="append", default=[], help="an answer taken for granted, as in -a 'slt 64 p 0 = false'"); ap.add_argument("-m", type=int, default=3000); ap.add_argument("-p", type=int, default=60); ap.add_argument("-j", type=int, default=6)
 A = ap.parse_args(); OPEN = ("same_word band " + A.o).split(); VARS = A.vars.split()
 IMAGE = (HERE / "src/Image.antt").read_text()
 WORDS = re.findall(r"^unfoldable pub (\w+) :", (HERE / "src/Words.antt").read_text(), re.M)
@@ -97,18 +97,18 @@ def code(s):
 def words_in(s): return set(re.findall(r"[A-Za-z_][\w']*", s))
 
 # ---- running
-DIRS = Queue(); subprocess.run([str(HERE / "look.sh"), A.vars, A.call], capture_output=True, env={**os.environ, "LOOK": f"look_{A.name}"})      # makes the project in which words are shut
+DIRS = Queue(); subprocess.run([str(HERE / "look.sh"), A.vars, A.call], capture_output=True, env={**os.environ, "LOOKDIR": f"look_{A.name}"})      # makes the project in which words are shut
 for i in range(A.j):
     d = HERE / f".cache/paths/{A.name}/{i}"; shutil.rmtree(d, ignore_errors=True); shutil.copytree(HERE / f".cache/look_{A.name}", d); DIRS.put(d)
 PRIMS = re.findall(r"^  (\w+) : Primitive$", (HERE / "src/Kernel.antt").read_text(), re.M)
 FNS = sorted(set(re.findall(r"^abbrev pub (\w+_fn) ", IMAGE, re.M)))
-USES = f"""from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+USES = f"""from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from base.Image use {', '.join(FNS)}
-from base.Kernel use State, Val, blank, bool, done, empty, flt, fn, int, more, nothing, obj, prim, raised, ref, run, str, sym, tup, ty, {', '.join(PRIMS)}
+from base.Kernel use Out, State, Val, gives, throws, blank, bool, done, empty, flt, fn, int, more, nothing, obj, prim, raised, ref, run, str, sym, tup, ty, {', '.join(PRIMS)}
 from base.Fast use fast, trim
 from base.Run use calling
 """
@@ -116,7 +116,7 @@ def nf(defs, name):
     d = DIRS.get()
     try:
         used = sorted(words_in(defs) & set(WORDS) | set(OPEN))
-        (d / "src/Looking.antt").write_text(USES + "from base.Look use set, set_slot, tags_at\nfrom base.Words use " + ", ".join(used) + "\n" + defs)
+        (d / "src/Looking.antt").write_text(USES + "from base.Look use asked, gives_, set, set_slot, tags_at\nfrom base.Words use " + ", ".join(used) + "\n" + defs)
         p = subprocess.run(["./run.sh", "nf", "src/Looking.antt", name], cwd=d, capture_output=True, text=True, timeout=300)
         return "\n".join(l for l in (p.stdout + p.stderr).splitlines() if "note:" not in l)
     finally: DIRS.put(d)
@@ -176,6 +176,13 @@ def generalise(vs, s):
         under.append(f"record {{ body = {g['body']}; pc = {g['pc']}; sps = {show(g['sps'])}; slots = {put('slot')}; vals = {put('ssa')} }}")
     text = f"run [ {', '.join([top] + under)} ]"; old = [v for v in vs if v[0] in words_in(" ".join([top] + under)) - {n for n, _ in new}]
     return f["body"], f["pc"], old + new, [v[0] for v in old] + args, [keep] + cuts, text
+def open_(t, vs): return bool(words_in(t) & {v[0] for v in vs})
+def arguments(s):
+    out, i = [], 0; s = s.strip()
+    while i < len(s):
+        j = balanced(s, i) + 1 if s[i] == "(" else (re.compile(r"\s|$").search(s, i).start()); out.append(s[i:j]); i = j
+        while i < len(s) and s[i].isspace(): i += 1
+    return out[:3]
 def walk(job):
     """One look: from a path (its start, the answers so far) to its next stop"""
     vs, start, skip, s, facts, uses, total, seen = job
@@ -192,17 +199,30 @@ def walk(job):
             if h is not None: raise NewHead(b * 1000 + h)
     seen = seen | {here}
     stmt = body(f["body"]).stmts[f["pc"]]; m = re.match(r"ifnot \((slot|ssa) (\d+)\) \d+$", stmt); v = f[m[1]][int(m[2]) - 1] if m else ""
-    if not m or not v or not v.startswith("bool "): return [("note", job, total, f"body_{f['body']} place {f['pc']} waits for more than a test: {stmt}", facts, uses)]
+    known = {t: (b, f"h{i + 1}") for i, (t, b) in enumerate(facts)}
+    if stmt.startswith("call ") and not m:      # a primitive that waits: go through its choices with the answers that there are
+        out = strip(short(nf(ask(vs, "the_out", "Option Out", f"asked (fast {at} ({s}))"), "the_out"))); more = []; out = strip(out[5:]) if out.startswith("some ") else ""
+        while re.match(r"\(?cond ", out):
+            if out[0] == "(": out = out[1:balanced(out, 0)] + out[balanced(out, 0) + 1:]      # printed as (cond t) a b
+            t, a, b = arguments(out[5:]); t = code(strip(t))
+            if not open_(t, vs):
+                n, is_, _ = truth(t)
+                if not is_: break
+            elif t in known: is_, n = known[t]
+            else: return [("go", (vs, start, skip, s, facts + [(t, is_)], uses, total - at, seen - {here})) for is_ in ("true", "false")]
+            more.append(n); out = strip(a if is_ == "true" else b)
+        if out.startswith("throws "): return [("end", job, total + 1, f"raised ({code(strip(out[7:]))})", facts, uses + more)]
+        if out.startswith("gives "): return [("go", (vs, start, skip, f"gives_ ({code(strip(out[6:]))}) (fast {at} ({s}))", facts, uses + more, total + 1, seen))]
+    if not m or not v or not v.startswith("bool "): return [("note", job, total, f"body_{f['body']} place {f['pc']} waits for more than a test: {stmt}" + (f", which is {out[:300]}" if stmt.startswith("call ") else ""), facts, uses)]
     t = code(strip(v[5:])); put = lambda b: f"{'set' if m[1] == 'ssa' else 'set_slot'} {m[2]} (bool {b}) (fast {at} ({s}))"
-    if not words_in(re.sub(r"\b(eqb|leb|ltb|cond|not|true|false|suc|zero)\b", "", t)) & {v[0] for v in vs}:
+    if not open_(t, vs):
         n, b, _ = truth(t)
         return [("go", (vs, start, skip, put(b), facts, uses + [n], total, seen))] if b else [("note", job, total, f"a closed test that doesn't compute: {t}", facts, uses)]
-    known = [i for i, (u, _) in enumerate(facts) if u == t]
-    if known: return [("go", (vs, start, skip, put(facts[known[0]][1]), facts, uses + [f"h{known[0] + 1}"], total, seen))]
+    if t in known: return [("go", (vs, start, skip, put(known[t][0]), facts, uses + [known[t][1]], total, seen))]
     return [("go", (vs, start, skip, put(b), facts + [(t, b)], uses + [f"h{len(facts) + 1}"], total, seen)) for b in ("true", "false")]
 
 def main():
-    jobs = [([(v, "ℕ") for v in VARS], "start", False, f"calling {A.call} []", [], [], 0, frozenset())]; done = 0
+    jobs = [([(v, "ℕ") for v in VARS], "start", False, f"calling {A.call} []", [tuple(a.rsplit(" = ", 1)) for a in A.a], [], 0, frozenset())]; done = 0
     with ThreadPoolExecutor(A.j) as pool:
         while jobs:
             try: results = [r for rs in pool.map(walk, jobs) for r in rs]; jobs = []

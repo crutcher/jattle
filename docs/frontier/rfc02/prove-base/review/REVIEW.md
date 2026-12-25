@@ -1,5 +1,7 @@
 # Review of the ten claims, before any proof
 
+*It read the kernel of commit `d5b7b97f`. Its faults at width 0 are repaired since then, so two of the 22 declarations in `Review.antt`, which showed them, no longer check.*
+
 No false claim found. Nine are exact; `lcm` rests on a definition whose name nobody has justified. Every `Throws` says only the type of the exception.
 
 ## How it was tested

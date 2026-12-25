@@ -1,0 +1,116 @@
+-- `searchsortedfirst` for every `Vector{Int64}` in increasing order, wherever its elements lie in the memory: the proof of `SearchMem.antt`
+-- with p for the vector's first place
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+use native.Int as Z
+from Z use linear, ℤ
+from native.Nat use zero-add
+from native.List use get_or, length
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from base.HLogic use HGoes, hhere, htrimmed, hvia
+from base.Heap use Heap, hsteps
+from base.Kernel use State, Vals, done, int, more, nth, own, part, start
+from base.MemImage use image, searchsortedfirst_fn
+from base.MemStatements use Part, Search_any, Search_right, vector_from, words
+from base.SearchMem use add_is, half, half_is, head, keep, less, not_less, not_zero, out, sub_is, ult_is
+from base.Statements use W, as_int
+from base.Words use add, lshr, same_word, slt, sub, ult
+
+-- ---- the machine
+pub enters : (h : Heap) (a t m p n x : ℕ) → nth h a ≡ some (vector_from t m p n)
+  → keep (hsteps image 158 (h, start image [ searchsortedfirst_fn, own 20 a, int 0 x ])) ≡ (h, head a x n 1 (sub 64 (add 64 n 1) 1))
+unfolding same_word
+enters h a t m p n x ea = rw (ea, ea) refl
+
+-- once round: the element y in the middle is read, and it is less than x, or it isn't
+abbrev pub Reads : (h : Heap) (a t m kind p n lo len y : ℕ) (c : Vals) → Type 0
+Reads h a t m kind p n lo len y c = (eqb len 0 ≡ false) × (nth h a ≡ some (vector_from t m p n)) × (nth h m ≡ some (record { type = kind; cells = c }))
+  × (ult (sub 64 (add 64 lo (lshr 64 len 1)) 1) n ≡ true) × (part c (p + add 64 lo (lshr 64 len 1) - 1) ≡ some (int 0 y))
+pub right_half : (h : Heap) (a t m kind p n x lo len y : ℕ) (c : Vals) → Reads h a t m kind p n lo len y c → slt 64 y x ≡ true
+  → keep (hsteps image 100 (h, head a x n lo len)) ≡ (h, head a x n (add 64 (add 64 lo (lshr 64 len 1)) 1) (sub 64 len (add 64 (lshr 64 len 1) 1)))
+unfolding same_word
+right_half h a t m kind p n x lo len y c (e, ea, em, b, r) s = rw (e, ea, b, ea, em, r, s) refl
+pub left_half : (h : Heap) (a t m kind p n x lo len y : ℕ) (c : Vals) → Reads h a t m kind p n lo len y c → slt 64 y x ≡ false
+  → keep (hsteps image 87 (h, head a x n lo len)) ≡ (h, head a x n lo (lshr 64 len 1))
+unfolding same_word
+left_half h a t m kind p n x lo len y c (e, ea, em, b, r) s = rw (e, ea, b, ea, em, r, s) refl
+
+-- ---- the element at a place of the part
+pub element : (xs behind : List ℕ) (i : ℕ) → i < length xs → part (words (xs ++ behind)) (suc i) ≡ some (int 0 (get_or xs i 0))
+element [] behind i l = absurd omega
+element (x ∷ xs) behind zero l = refl
+element (x ∷ xs) behind (suc i) l = element xs behind i omega
+pub element_in : (before xs behind : List ℕ) (i : ℕ) → i < length xs → part (words (before ++ xs ++ behind)) (suc (length before + i)) ≡ some (int 0 (get_or xs i 0))
+element_in [] xs behind i l = rw (zero-add i) (element xs behind i l)
+element_in (b ∷ before) xs behind i l = ap (part (more (int 0 b) (words (before ++ xs ++ behind)))) (let e : suc (suc (length before) + i) ≡ suc (suc (length before + i)) = omega in e) ∙ element_in before xs behind i l
+
+-- ---- both together
+mod _ (h : Heap) (a t m kind x : ℕ) (before xs behind : List ℕ) (short : length xs < 2 ^ 63) (hx : x < W) (all : (i : ℕ) → i < length xs → get_or xs i 0 < W)
+      (holds : Part h a t m kind before xs behind) (sorted : (i j : ℕ) → i ≤ j → j < length xs → as_int (get_or xs i 0) Z.≤ as_int (get_or xs j 0)) where
+  abbrev n : ℕ
+  n = length xs
+  abbrev p : ℕ
+  p = suc (length before)
+  abbrev cells : Vals
+  cells = words (before ++ xs ++ behind)
+  abbrev at_ : ℕ → ℤ
+  at_ i = as_int (get_or xs i 0)
+  -- the answer, from a state s of the machine
+  abbrev Found : State → Type 0
+  Found s = (k : ℕ) × (k ≤ n) × (HGoes image (h, s) (h, done (int 0 (suc k)))) × ((i : ℕ) → i < k → at_ i Z.< as_int x) × ((i : ℕ) → k ≤ i → i < n → as_int x Z.≤ at_ i)
+  after_ : {s : State} (k : ℕ) (s' : State) → keep (hsteps image k (h, s)) ≡ (h, s') → Found s' → Found s
+  after_ k s' e (p, le, r, lo, hi) = (p, le, htrimmed image k [ 2, 3, 6, 7, 11 ] [ 4 ] (h, s') tt e r, lo, hi)
+
+  -- from the head: all before l is less than x, and nothing from l + len on is
+  abbrev Right : ℕ → ℕ → Type 0
+  Right l len = l + len ≤ n → ((i : ℕ) → i < l → at_ i Z.< as_int x) → ((i : ℕ) → l + len ≤ i → i < n → as_int x Z.≤ at_ i) → Found (head a x n (suc l) len)
+  once : (l len : ℕ) → ((l' len' : ℕ) → len' < len → Right l' len') → Right l len
+  once l len again fits below above = way (ℕ_discrete len 0)
+    where
+      q : ℕ
+      q = l + len / 2
+      way : Dec (len ≡ 0) → Found (head a x n (suc l) len)
+      way (yes z) = (l, omega fits, rw z (hvia image 26 (h, done (int 0 (suc l))) (out h a x n (suc l)) (hhere image)), below, λ i s e. above i (omega (s, z)) e)
+      way (no nz) = split (slt 64 y x) refl
+        where
+          y : ℕ
+          y = get_or xs q 0
+          hq : q < n
+          hq = omega (nz, fits)
+          mid : add 64 (suc l) (half len) ≡ suc q
+          mid = rw (half_is len) (add_is (suc l) (len / 2) (omega (hq, short)) ∙ omega)
+          reads : Reads h a t m kind p n (suc l) len y cells
+          reads = (not_zero len nz, holds.0, holds.1,
+            rw (mid, sub_is (suc q) 1 omega (omega (hq, short))) (ult_is (suc q - 1) n (omega hq)),
+            rw (mid) (ap (part cells) (let e : p + suc q - 1 ≡ suc (length before + q) = omega in e) ∙ element_in before xs behind q hq))
+          split : (b : Bool) → slt 64 y x ≡ b → Found (head a x n (suc l) len)
+          split true s =
+            let first : add 64 (add 64 (suc l) (half len)) 1 ≡ suc (suc q) = ap (λ z. add 64 z 1) mid ∙ add_is (suc q) 1 (omega (hq, short)) ∙ omega in
+            let more : add 64 (half len) 1 ≡ suc (len / 2) = rw (half_is len) (add_is (len / 2) 1 (omega (fits, short)) ∙ omega) in
+            let rest : sub 64 len (add 64 (half len) 1) ≡ len - suc (len / 2) = rw more (sub_is len (suc (len / 2)) (omega nz) (omega (fits, short))) in
+            after_ 100 (head a x n (suc (suc q)) (len - suc (len / 2)))
+              (right_half h a t m kind p n x (suc l) len y cells reads s ∙ (λ i. (h, head a x n (first i) (rest i))))
+              (again (suc q) (len - suc (len / 2)) (omega nz) (omega (nz, fits))
+                (λ i u. omega (linear, sorted i q (omega u) hq, less y x (all q hq) hx s)) (λ i u v. above i (omega (u, nz)) v))
+          split false s = after_ 87 (head a x n (suc l) (len / 2))
+            (left_half h a t m kind p n x (suc l) len y cells reads s ∙ ap (λ z. (h, head a x n (suc l) z)) (half_is len))
+            (again l (len / 2) (omega nz) (omega fits) below (λ i u v. omega (linear, not_less y x (all q hq) hx s, sorted q i u v)))
+  search : (fuel l len : ℕ) → len < fuel → Right l len
+  search zero l len f = absurd omega
+  search (suc fuel) l len f = once l len (λ l' len' less. search fuel l' len' (omega (less, f)))
+
+pub search_any : Search_any
+search_any h a t m kind x before xs behind short hx all holds sorted =
+  let len : sub 64 (add 64 (length xs) 1) 1 ≡ length xs = rw (add_is (length xs) 1 (omega short)) (sub_is (length xs + 1) 1 omega (omega short) ∙ omega) in
+  after_ h a t m kind x before xs behind short hx all holds sorted 158 (head a x (length xs) 1 (length xs))
+    (enters h a t m (suc (length before)) (length xs) x holds.0 ∙ ap (λ z. (h, head a x (length xs) 1 z)) len)
+    (search h a t m kind x before xs behind short hx all holds sorted (suc (length xs)) 0 (length xs) omega omega (λ i u. absurd omega) (λ i u v. absurd omega))
+
+-- the claim for a vector that fills its memory is a case of it
+pub search_right : Search_right
+search_right h a t m kind x xs short hx all holds sorted =
+  search_any h a t m kind x [] xs [] short hx all (holds.0, rw (append-nil xs) holds.1) sorted
