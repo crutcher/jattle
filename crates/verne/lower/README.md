@@ -11,6 +11,10 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
   `ir::linear::renumber` makes `CodeInfo`; `lower_first(src)` does all four to a program's first
   statement, and `tree_run(src)` runs a program on `eval`'s tree evaluator, for tests and drivers
   that compare the two;
+- `run::run_program_by(root, fuel, top)` and `run_program_at_by` run it by either evaluator (`eval`'s
+  `Root`, #921): `Recursion`, which `run_program` and `run_program_at` use, or `Machine`, the callers as
+  data. The contract is the same for both, as `eval` proves they agree; the driver's `mrun` runs the
+  machine against Julia.
 - `run::run_program(fuel, top)` runs a whole program through lowering, as Julia's `include` runs a
   file: each top-level statement in turn desugared, resolved with the globals that exist when it is
   reached, lowered, numbered and run by `eval_ir` (`run_one`), in the process the statements before
