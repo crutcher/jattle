@@ -310,7 +310,7 @@ mod _ (I : Image) where
   do_prim sext_int (ty t ∷ int s a ∷ []) = fails_if (leb (width t) (width s)) (gives (int t (widen (width s) (width t) a)))
   do_prim zext_int (ty t ∷ int s a ∷ []) = fails_if (leb (width t) (width s)) (gives (int t a))
   do_prim zext_int (ty t ∷ bool b ∷ []) = fails_if (eqb (width t) 0) (gives (int t (cond b 1 0)))
-  do_prim trunc_int (ty t ∷ int s a ∷ []) = fails_if (leb (width s) (width t)) (gives (int t (cut (width t) a)))
+  do_prim trunc_int (ty t ∷ int s a ∷ []) = fails_if (eqb (width t) 0) (fails_if (leb (width s) (width t)) (gives (int t (cut (width t) a))))
   do_prim bitcast (ty t ∷ int s a ∷ []) = both (width t) (width s) (λ w. gives (int t a))
   -- doubles, as far as a finite one that isn't too large goes
   do_prim sitofp (ty t ∷ int s a ∷ []) = fails_if (not (eqb t 7)) (gives (flt (below_zero (width s) a) (from_whole (mag (width s) a))))
@@ -328,7 +328,7 @@ mod _ (I : Image) where
   do_prim eq_float (flt true u ∷ flt true v ∷ []) = gives (bool (eqb u v))
   do_prim eq_float (flt _ u ∷ flt _ v ∷ []) = gives (bool (eqb (u + v) 0))
   do_prim sub_float (flt false u ∷ flt false v ∷ []) = cond (leb v u) (gives (flt false (nearest (2 * (u - v))))) (gives (flt true (nearest (2 * (v - u)))))
-  do_prim fptosi (ty t ∷ flt s u ∷ []) = fails_if (leb (2 ^ (width t - 1)) (u / unit)) (gives (int t (word (width t) s (u / unit))))
+  do_prim fptosi (ty t ∷ flt s u ∷ []) = fails_if (eqb (width t) 0) (fails_if (leb (2 ^ (width t - 1)) (u / unit)) (gives (int t (word (width t) s (u / unit)))))
   -- values and types
   do_prim egal (a ∷ b ∷ []) = give (join (alike a b) (λ r. some (bool r)))
   do_prim isa (v ∷ ty t ∷ []) = give (join (key_of v) (λ k. answer (I.facts isa) (k ∷ t ∷ [])))
@@ -404,17 +404,18 @@ mod _ (I : Image) where
   came (throws v) f fs = raised v
   came fails f fs = stuck
 
-  abbrev pub apply : List Val → Frame → List Frame → State
-  apply (prim p ∷ vs) f fs = came (do_prim p vs) f fs
-  apply vs f fs = enter (chosen (keys_of vs)) vs (f ∷ fs)
+  -- the machine for any table of primitives P; ours is `do_prim`. A theorem may run an equal table that is easier to follow
+  abbrev pub apply_by : (Primitive → List Val → Out) → List Val → Frame → List Frame → State
+  apply_by P (prim p ∷ vs) f fs = came (P p vs) f fs
+  apply_by P vs f fs = enter (chosen (keys_of vs)) vs (f ∷ fs)
   -- tuples spread out as arguments
   abbrev pub spread : List Val → Option (List Val)
   spread [] = some []
   spread (tup vs ∷ rest) = join (spread rest) (λ r. some (before vs r))
   spread _ = none
-  abbrev pub apply_all : List Val → Frame → List Frame → State
-  apply_all (prim apply_iterate ∷ it ∷ g ∷ vs) f fs = elim (spread vs) [ none ↦ stuck | some r ↦ apply (g ∷ r) f fs ]
-  apply_all vs f fs = apply vs f fs
+  abbrev pub apply_all_by : (Primitive → List Val → Out) → List Val → Frame → List Frame → State
+  apply_all_by P (prim apply_iterate ∷ it ∷ g ∷ vs) f fs = elim (spread vs) [ none ↦ stuck | some r ↦ apply_by P (g ∷ r) f fs ]
+  apply_all_by P vs f fs = apply_by P vs f fs
 
   abbrev pub build : List Val → Frame → List Frame → State
   build (ty t ∷ vs) f fs = run (wrote f (obj t (pack vs)) ∷ fs)
@@ -423,26 +424,36 @@ mod _ (I : Image) where
   build_of (ty t ∷ tup vs ∷ []) f fs = run (wrote f (obj t vs) ∷ fs)
   build_of _ f fs = stuck
 
+  abbrev pub exec_by : (Primitive → List Val → Out) → Stmt → Frame → List Frame → State
+  exec_by P (call t os) f fs = elim (values f os) [ none ↦ stuck | some vs ↦ apply_all_by P vs f fs ]
+  exec_by P (atom t o) f fs = elim (value f o) [ none ↦ stuck | some v ↦ run (wrote f v ∷ fs) ]
+  exec_by P (new t os) f fs = elim (values f os) [ none ↦ stuck | some vs ↦ build vs f fs ]
+  exec_by P (new_of t os) f fs = elim (values f os) [ none ↦ stuck | some vs ↦ build_of vs f fs ]
+  exec_by P (goto n) f fs = run (record f { pc = n } ∷ fs)
+  exec_by P (ifnot o n) f fs = elim (value f o) [ some (bool b) ↦ run (record f { pc = cond b (suc f.pc) n } ∷ fs) | _ ↦ stuck ]
+  exec_by P (ret o) f fs = elim (value f o) [ none ↦ stuck | some v ↦ back v fs ]
+  exec_by P (newvar n) f fs = run (record f { pc = suc f.pc; slots = put f.slots n none } ∷ fs)
+
+  abbrev pub step_by : (Primitive → List Val → Out) → State → State
+  step_by P (run (f ∷ fs)) = elim (code_at f.body f.pc) [ none ↦ stuck | some s ↦ exec_by P s f fs ]
+  step_by P (run []) = stuck
+  step_by P (done v) = done v
+  step_by P (raised v) = raised v
+  step_by P stuck = stuck
+  abbrev pub steps_by : (Primitive → List Val → Out) → ℕ → State → State
+  steps_by P zero s = s
+  steps_by P (suc n) s = steps_by P n (step_by P s)
+
+  abbrev pub apply : List Val → Frame → List Frame → State
+  apply = apply_by do_prim
+  abbrev pub apply_all : List Val → Frame → List Frame → State
+  apply_all = apply_all_by do_prim
   abbrev pub exec : Stmt → Frame → List Frame → State
-  exec (call t os) f fs = elim (values f os) [ none ↦ stuck | some vs ↦ apply_all vs f fs ]
-  exec (atom t o) f fs = elim (value f o) [ none ↦ stuck | some v ↦ run (wrote f v ∷ fs) ]
-  exec (new t os) f fs = elim (values f os) [ none ↦ stuck | some vs ↦ build vs f fs ]
-  exec (new_of t os) f fs = elim (values f os) [ none ↦ stuck | some vs ↦ build_of vs f fs ]
-  exec (goto n) f fs = run (record f { pc = n } ∷ fs)
-  exec (ifnot o n) f fs = elim (value f o) [ some (bool b) ↦ run (record f { pc = cond b (suc f.pc) n } ∷ fs) | _ ↦ stuck ]
-  exec (ret o) f fs = elim (value f o) [ none ↦ stuck | some v ↦ back v fs ]
-  exec (newvar n) f fs = run (record f { pc = suc f.pc; slots = put f.slots n none } ∷ fs)
-
+  exec = exec_by do_prim
   abbrev pub step : State → State
-  step (run (f ∷ fs)) = elim (code_at f.body f.pc) [ none ↦ stuck | some s ↦ exec s f fs ]
-  step (run []) = stuck
-  step (done v) = done v
-  step (raised v) = raised v
-  step stuck = stuck
-
+  step = step_by do_prim
   abbrev pub steps : ℕ → State → State
-  steps zero s = s
-  steps (suc n) s = steps n (step s)
+  steps = steps_by do_prim
 
   abbrev pub start : List Val → State
   start vs = enter (chosen (keys_of vs)) vs []

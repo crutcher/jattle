@@ -6,11 +6,11 @@
 #   OPEN='same_word mul' opens these words on the way.  FROM='head x y' starts at a state that `src/$USE.antt` exports instead.
 #   STATE=1 prints the whole state there.  MAX=2000 steps at most.
 here=$(cd "$(dirname "$0")" && pwd); vars=$1; call=$2; shift 2
-s="${FROM:-calling $call []}"; for a in "$@"; do set -- $a; k=$1; n=$2; shift 2; if [ "$n" = = ]; then s="gives_ ($*) (at $k ($s))"; else s="set $n ($*) (at $k ($s))"; fi; done
+s="${FROM:-calling $call []}"; for a in "$@"; do set -- $a; k=$1; n=$2; shift 2; if [ "$n" = = ]; then s="gives_ ($*) (fast $k ($s))"; else s="set $n ($*) (fast $k ($s))"; fi; done
 ty=$(for v in $vars z; do printf 'ℕ → '; done); w=$(for o in $OPEN; do printf '%s, ' "$o"; done)
 # a project of its own, in which the words that aren't opened are names without a meaning, so that they stay as they are
-d=$here/.cache/look; mkdir -p "$d/src" "$d/.cache"; cd "$d"; cp "$here/run.sh" .; for f in Kernel Image Run Look ${USE:-}; do cmp -s "$here/src/$f.antt" "src/$f.antt" || cp "$here/src/$f.antt" src/; done
-printf 'pub mod Words\npub mod Kernel\npub mod Image\npub mod Run\npub mod Look\npub mod Looking\n%s' "${USE:+pub mod $USE
+d=$here/.cache/look; mkdir -p "$d/src" "$d/.cache"; cd "$d"; cp "$here/run.sh" .; for f in Kernel Image Run Fast Look ${USE:-}; do cmp -s "$here/src/$f.antt" "src/$f.antt" || cp "$here/src/$f.antt" src/; done
+printf 'pub mod Words\npub mod Kernel\npub mod Image\npub mod Run\npub mod Fast\npub mod Look\npub mod Looking\n%s' "${USE:+pub mod $USE
 }" > src/Lib.antt
 python3 - "$here/src/Words.antt" "$OPEN" "$here/antt-project.json" <<'P'
 import re, sys, json
@@ -32,7 +32,8 @@ from std.Option use Option
 from base.Image use binomial_fn, fld_fn, gcd_fn, invmod_fn, ispow2_fn, isqrt_fn, lcm_fn, mod_fn, ndigits_fn, power_by_squaring_fn
 from base.Kernel use State, Val, bool, fn, int, tup, obj, more, empty, ty, nothing, flt
 from base.Look use Place, gives_, place, set, tags
-from base.Run use at, calling
+from base.Fast use fast
+from base.Run use calling
 ${w:+from base.Words use ${w%, }}
 ${USE:+use base.$USE as U}
 the_tags : $ty List ℕ
@@ -40,10 +41,10 @@ ${OPEN:+unfolding $OPEN}
 the_tags $vars z = tags ${MAX:-1500} ($s)
 the_state : $ty State
 ${OPEN:+unfolding $OPEN}
-the_state $vars z = at $1 ($s)
+the_state $vars z = fast $1 ($s)
 the_place : $ty Option Place
 ${OPEN:+unfolding $OPEN}
-the_place $vars z = place (at $1 ($s))
+the_place $vars z = place (fast $1 ($s))
 X
 }
 write 0
