@@ -11,6 +11,8 @@ What `base` claims, and how each claim stands (#369; the format is `tools/python
 | `base.power-julia` | those are Julia's `^` called with values, the message included | checked: `difftest base ipow`, `difftest base bpow` and `difftest base powmsg` | `base.pow`, `base.bool-pow` |
 | `base.float64` | the `Float64` builtins are IEEE binary64, as Julia's | proved: `fadd` | |
 | `base.intrinsics` | the float intrinsics are RattleIeee's operations on bits, with Julia's NaN rules on x86 (#1539): `fsqrt`, `fabs`, `fceil`, `ffloor`, `ftrunc`, `fround`, `fptosi`, `fptrunc`, and `bitcast` as `to_word` and `of_word` | proved: `fsqrt` | |
+| `base.fma` | `ffma` is RattleIeee's `mul_add` (one rounding of the exact `a * b + c`) with the first NaN operand quieted, `fmuladd` is `ffma`, and `have_fma` is true (#1539) | proved: `ffma` | |
+| `base.fma-julia` | those are the reference's `fma_float` and `muladd_float`, compiled; several NaN operands are Any | checked: `difftest base ffma`, and `fmuladd`, `ftwomul`, `havefma` | `base.fma` |
 | `base.intrinsics-julia` | those are the reference's intrinsics, compiled | checked: `difftest base fsqrt`, and `frint`, `fabs`, `fceil`, `ffloor`, `ftrunc`, `fcopysign`, `fptosi`, `fptrunc`, `toword`, `ofword` | `base.intrinsics` |
 | `base.mixed` | mixed comparisons are IEEE's with the integer's exact value | proved: `int_lt_float` | |
 | `base.print` | `print` of an `Int64`, a `Bool`, `nothing` and a `Float64` (shortest digits) | proved: `print_float` | |
