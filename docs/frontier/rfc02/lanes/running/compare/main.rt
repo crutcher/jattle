@@ -1,0 +1,102 @@
+//! Runs the proved loops against plain scalar code, on words with every kind of float, and times them against the engine's own cast.
+#![dialect(Rust)]
+use running::{Ins, L, Op, U, V, once, step_at_once};
+use std::hint::black_box;
+use std::time::Instant;
+
+fn word(state: &mut u64) -> u64 {
+    *state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+    let w = *state ^ (*state >> 29);
+    match w >> 60 {
+        0 => 0,
+        1 => 1 << 63,
+        2 => f64::INFINITY.to_bits(),
+        3 => f64::NEG_INFINITY.to_bits(),
+        4 => 0x7ff8_0000_0000_0000 | (w & 0xffff),
+        5 => 0xfff0_0000_0000_0001 | (w & 0xff),
+        6 => w & 0xf_ffff_ffff_ffff,
+        7 => w,
+        _ => (((w >> 20) as i32) as f64 / 1024.0).to_bits(),
+    }
+}
+
+/// One lane, as the specification has it. The flag says whether the word is a float.
+fn lane(i: &Ins, x: u64, y: u64, z: u64) -> (u64, bool) {
+    let (a, b, c) = (f64::from_bits(x), f64::from_bits(y), f64::from_bits(z));
+    match i.op {
+        Op::Mul => ((a * b).to_bits(), true),
+        Op::Add => ((a + b).to_bits(), true),
+        Op::MulAdd => ((a * b + c).to_bits(), true),
+        Op::MulAddK => ((a * b + i.k).to_bits(), true),
+        Op::AddI => (x.wrapping_add(i.u), false),
+        Op::XorShrMul => ((x ^ (x >> (i.s % 64))).wrapping_mul(i.u), false),
+    }
+}
+
+fn same(found: u64, wanted: (u64, bool)) -> bool {
+    found == wanted.0 || wanted.1 && f64::from_bits(found).is_nan() && f64::from_bits(wanted.0).is_nan()
+}
+
+const OPS: [Op; 6] = [Op::Mul, Op::Add, Op::MulAdd, Op::MulAddK, Op::AddI, Op::XorShrMul];
+
+fn check() -> (u64, u64) {
+    let (mut state, mut lanes, mut nans) = (7u64, 0u64, 0u64);
+    for round in 0..200 {
+        for n in 0..41 {
+            let up = (n + 7) / 8 * 8;
+            let room = up + round % 5;
+            let mut fill = || (0..room).map(|_| word(&mut state)).collect::<Vec<u64>>();
+            let (a, b, c, old) = (fill(), fill(), fill(), fill());
+            for op in OPS {
+                let i = Ins { op, k: 0.75, u: word(&mut state), s: 31 };
+                let (mut d, mut e) = (old.clone(), old.clone());
+                step_at_once(&i, &a, &b, &c, n, &mut d);
+                once::step(&i, &a, &b, &c, n, &mut e);
+                for l in 0..room {
+                    let wanted = if l < up { lane(&i, a[l], b[l], c[l]) } else { (old[l], false) };
+                    assert!(same(d[l], wanted) && same(e[l], wanted));
+                    lanes += 1;
+                    if d[l] != wanted.0 || e[l] != d[l] { nans += 1; }
+                }
+            }
+        }
+    }
+    (lanes, nans)
+}
+
+fn as_floats(x: U) -> V { unsafe { std::mem::transmute(x) } }
+fn as_words(x: V) -> U { unsafe { std::mem::transmute(x) } }
+fn f(s: &[u64], k: usize) -> V { as_floats(U::from_slice(&s[k..k + L])) }
+
+/// The engine's loop for `MulAdd`, with its own casts.
+#[inline(never)]
+fn engine(a: &[u64], b: &[u64], c: &[u64], n: usize, d: &mut [u64]) {
+    let mut q = 0;
+    while q < n {
+        let z: V = f(a, q) * f(b, q) + f(c, q);
+        as_words(z).copy_to_slice(&mut d[q..q + L]);
+        q += L;
+    }
+}
+
+fn timed(mut work: impl FnMut()) -> f64 {
+    let mut best = f64::INFINITY;
+    for _ in 0..20 {
+        let start = Instant::now();
+        for _ in 0..20_000 { work(); }
+        best = best.min(start.elapsed().as_secs_f64());
+    }
+    best * 1e9 / 20_000.0 / 512.0
+}
+
+fn main() {
+    let (lanes, nans) = check();
+    println!("{lanes} lanes agree with scalar code, {nans} of them NaNs with other bits");
+    let block = |x: f64| (0..512).map(|l| (x + l as f64).to_bits()).collect::<Vec<u64>>();
+    let (a, b, c, mut d) = (block(1.0), block(2.0), block(3.0), block(0.0));
+    let i = Ins { op: Op::MulAdd, k: 0.0, u: 0, s: 0 };
+    let first = timed(|| engine(black_box(&a), black_box(&b), black_box(&c), 512, black_box(&mut d)));
+    let second = timed(|| step_at_once(black_box(&i), black_box(&a), black_box(&b), black_box(&c), 512, black_box(&mut d)));
+    let third = timed(|| once::step(black_box(&i), black_box(&a), black_box(&b), black_box(&c), 512, black_box(&mut d)));
+    println!("MulAdd, ns a lane: {first:.3} with the engine's casts, {second:.3} as proved, {third:.3} as one function");
+}

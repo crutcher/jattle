@@ -1,0 +1,125 @@
+-- Bodies that the check refuses, and what goes wrong with them: counterexamples, by computation. The second and the third correct the rule.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from frames.Code use
+    Code, Mem, bad, branch, call, gives, julia, julia_all, load, out, pure, put, quiet, ret, set,
+    store, throws, together
+from frames.Demo use add, always, empty, minus, one, two
+from frames.Layouts use backwards, side_by_side
+from frames.Machine use Frame, Machine, answers, engine, fallback, moves, running
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- Each body here stands for two functions: argument 0 says which. That is how one recursive function covers mutual recursion.
+
+-- ---- A store between the calls: f() = mem[0]; g() = (x = f(); mem[0] = 7; y = f(); x + y)
+
+store_between : Code
+store_between = set 1 (always 0) (
+    branch 0 (set 2 (always 7) (call 3 [ 1 ] (store 1 2 (call 4 [ 1 ] (set 5 (add 3 4) (ret 5))))))
+      (set 2 (load 1) (ret 2)))
+
+store_between_refused : (together store_between ≡ false) × (quiet store_between ≡ false)
+unfolding store_between always add two
+store_between_refused = (refl, refl)
+
+-- In Julia's order the first call still reads 0. A machine that ran it anyway would let both read 7.
+store_between_in_order : julia_all store_between 5 [ [ 1 ] ] empty ≡ gives [ 7 ] (put empty 0 7)
+unfolding store_between always add two empty
+store_between_in_order = refl
+
+store_between_frames :
+    engine store_between 4 side_by_side 50 50 [ [ 1 ] ] empty ≡ gives [ 14 ] (put empty 0 7)
+unfolding store_between always add two empty side_by_side
+store_between_frames = refl
+
+-- ---- ONE call, and a store before it: f() = mem[0]; g(n) = (mem[0] = n; f()), for the elements 1 and 2
+
+store_before : Code
+store_before =
+    set 1 (always 0) (branch 0 (store 1 0 (call 2 [ 1 ] (ret 2))) (set 2 (load 1) (ret 2)))
+
+store_before_refused : together store_before ≡ false
+unfolding store_before always
+store_before_refused = refl
+
+-- No activation has two calls, and neither the callee nor anything after the call writes. Still two ELEMENTS may not share a frame:
+store_before_in_order :
+    julia_all store_before 5 [ [ 1 ], [ 2 ] ] empty ≡ gives [ 1, 2 ] (put (put empty 0 1) 0 2)
+unfolding store_before always empty
+store_before_in_order = refl
+
+store_before_frames :
+    engine store_before 2 side_by_side 50 50 [ [ 1 ], [ 2 ] ] empty
+    ≡ gives [ 2, 2 ] (put (put empty 0 1) 0 2)
+unfolding store_before always empty side_by_side
+store_before_frames = refl
+
+-- ---- ONE element, two calls, and a store before both: f() = error(); g() = (mem[0] += 1; f() + f())
+
+store_twice : Code
+store_twice = set 1 (always 0) (
+    branch 0
+      (set 2 (load 1) (
+        set 3 (one (λ x. x + 1) 2)
+          (store 1 3 (call 4 [ 1 ] (call 5 [ 1 ] (set 6 (add 4 5) (ret 6)))))))
+      (set 2 (pure (λ _. bad 5) []) (ret 2)))
+
+store_twice_refused : together store_twice ≡ false
+unfolding store_twice always one add two
+store_twice_refused = refl
+
+-- Neither the callee nor anything between the calls writes, so the rule's points 1 to 3 hold. But the fallback runs the store again:
+store_twice_in_order : julia_all store_twice 5 [ [ 1 ] ] empty ≡ throws 5 (put empty 0 1)
+unfolding store_twice always one add two empty
+store_twice_in_order = refl
+
+store_twice_frames :
+    engine store_twice 4 side_by_side 50 50 [ [ 1 ] ] empty ≡ throws 5 (put (put empty 0 1) 0 2)
+unfolding store_twice always one add two empty side_by_side
+store_twice_frames = refl
+
+-- ---- Why there is a budget: f(0) never ends, f(1) throws, and f(2) calls f(1), then f(0). This body passes the check.
+
+endless : Code
+endless =
+    branch 0
+      (set 1 (minus 1 0) (
+        branch 1 (set 2 (always 1) (set 3 (always 0) (call 4 [ 2 ] (call 5 [ 3 ] (ret 5)))))
+          (set 2 (pure (λ _. bad 5) []) (ret 2))))
+      (call 1 [ 0 ] (ret 1))
+
+endless_passes : together endless ≡ true
+unfolding endless minus one always
+endless_passes = refl
+
+second_never_ends : (n : ℕ) (m : Mem) → julia endless n [ 0 ] m ≡ out
+unfolding endless
+second_never_ends zero m = refl
+second_never_ends (suc n) m = rw (second_never_ends n m) refl
+
+endless_in_order : julia_all endless 3 [ [ 2 ] ] empty ≡ throws 5 empty
+unfolding endless minus one always
+endless_in_order = refl
+
+-- With the last call first the machine starts with f(0) and never meets the error: without a budget it would run forever.
+runs : Machine → Bool
+runs (running _ _ _ _) = true
+runs (answers _ _) = false
+runs (fallback _) = false
+
+goes_deeper : (k : ℕ) (rest : List (List ℕ)) (done : List ℕ) (up : List Frame) (m : Mem)
+    → runs (moves endless 1 backwards k (running ((0 ∷ []) ∷ rest) done up m)) ≡ true
+unfolding endless backwards runs
+goes_deeper zero rest done up m = refl
+goes_deeper (suc k) rest done up m = goes_deeper k [] [] _ m
+
+endless_runs_on :
+    (k : ℕ) → runs (moves endless 1 backwards (suc k) (running [ [ 2 ] ] [] [] empty)) ≡ true
+unfolding endless minus one always backwards
+endless_runs_on k = goes_deeper k _ _ _ _
+
+-- The budget ends it, and Julia's error comes out.
+endless_frames : engine endless 1 backwards 50 50 [ [ 2 ] ] empty ≡ throws 5 empty
+unfolding endless minus one always backwards
+endless_frames = refl

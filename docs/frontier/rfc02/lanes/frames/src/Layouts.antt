@@ -1,0 +1,123 @@
+-- Three ways to lay the calls of a piece out in the new frame. All are fair.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from frames.Machine use Layout
+from frames.PutOff use All2
+from frames.Sides use Fair, all2_append, all2_length, all2_reverse, all2_split
+from native.List use drop, drop_left, length, length-append, take, take_left
+from std.List use List, [], reverse, reverse-reverse, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Each activation's calls side by side, in the order of the code.
+unfoldable pub side_by_side : Layout
+side_by_side = record { lay = λ xs. xs; back = λ vs. vs }
+
+pub side_by_side_fair : Fair side_by_side
+unfolding side_by_side
+side_by_side_fair = record { home = λ R xs ws a. a; away = λ R xs vs a. (vs, a, refl) }
+
+-- The last call first: as far from Julia's order as it gets.
+unfoldable pub backwards : Layout
+backwards = record { lay = λ xs. reverse xs; back = λ vs. reverse vs }
+
+pub backwards_fair : Fair backwards
+unfolding backwards
+backwards_fair = record {
+  home = λ R xs ws a.
+      subst (λ y. All2 R y (reverse ws)) (reverse-reverse xs) (all2_reverse R (reverse xs) ws a);
+  away = λ R xs vs a. (reverse vs, all2_reverse R xs vs a, reverse-reverse vs);
+}
+
+-- All first calls, then all second calls, as `tree.rt` does it for bodies that call twice.
+abbrev pub firsts : {A : Type 0} → List A → List A
+firsts [] = []
+firsts [ x ] = [ x ]
+firsts (x ∷ _ ∷ xs) = x ∷ firsts xs
+
+abbrev pub seconds : {A : Type 0} → List A → List A
+seconds [] = []
+seconds [ x ] = []
+seconds (_ ∷ y ∷ xs) = y ∷ seconds xs
+
+abbrev pub weave : {A : Type 0} → List A → List A → List A
+weave [] ys = ys
+weave (x ∷ xs) [] = x ∷ xs
+weave (x ∷ xs) (y ∷ ys) = x ∷ y ∷ weave xs ys
+
+-- Half, rounded up.
+abbrev pub half : ℕ → ℕ
+half zero = zero
+half (suc zero) = 1
+half (suc (suc n)) = suc (half n)
+
+unfoldable pub by_turns : Layout
+by_turns = record {
+  lay = λ xs. firsts xs ++ seconds xs;
+  back = λ vs. weave (take (half (length vs)) vs) (drop (half (length vs)) vs);
+}
+
+length_firsts : {A : Type 0} (xs : List A) → length (firsts xs) ≡ half (length xs)
+length_firsts [] = refl
+length_firsts [ x ] = refl
+length_firsts (x ∷ _ ∷ xs) = ap suc (length_firsts xs)
+
+length_both : {A : Type 0} (xs : List A) → length (firsts xs ++ seconds xs) ≡ length xs
+length_both {A} xs = length-append (firsts xs) (seconds xs) ∙ go xs
+  where
+    go : (xs : List A) → length (firsts xs) + length (seconds xs) ≡ length xs
+    go [] = refl
+    go [ x ] = refl
+    go (x ∷ _ ∷ xs) = omega (go xs)
+
+woven : {A : Type 0} (vs : List A) → weave (firsts vs) (seconds vs) ≡ vs
+woven [] = refl
+woven [ x ] = refl
+woven (x ∷ y ∷ vs) = ap (λ z. x ∷ y ∷ z) (woven vs)
+
+all2_firsts : {A B : Type 0} (R : A → B → Type 0) (xs : List A) (vs : List B)
+    → All2 R xs vs
+    → All2 R (firsts xs) (firsts vs) × All2 R (seconds xs) (seconds vs)
+all2_firsts R [] [] a = (tt, tt)
+all2_firsts R [] (_ ∷ _) a = absurd a
+all2_firsts R (_ ∷ _) [] a = absurd a
+all2_firsts R [ x ] [ v ] a = (a, tt)
+all2_firsts R [ x ] (_ ∷ _ ∷ _) (_, a) = absurd a
+all2_firsts R (_ ∷ _ ∷ _) [ v ] (_, a) = absurd a
+all2_firsts R (x ∷ y ∷ xs) (v ∷ w ∷ vs) (r, (r', a)) =
+    let (b, c) = all2_firsts R xs vs a in ((r, b), (r', c))
+
+all2_weave : {A B : Type 0} (R : A → B → Type 0) (xs : List A) (vs ws : List B)
+    → All2 R (firsts xs) vs
+    → All2 R (seconds xs) ws
+    → All2 R xs (weave vs ws)
+all2_weave R [] [] [] a b = tt
+all2_weave R [] (_ ∷ _) ws a b = absurd a
+all2_weave R [] [] (_ ∷ _) a b = absurd b
+all2_weave R [ x ] [] ws a b = absurd a
+all2_weave R [ x ] [ v ] [] a b = a
+all2_weave R [ x ] (_ ∷ _ ∷ _) ws (_, a) b = absurd a
+all2_weave R [ x ] [ v ] (_ ∷ _) a b = absurd b
+all2_weave R (_ ∷ _ ∷ _) [] ws a b = absurd a
+all2_weave R (_ ∷ _ ∷ _) (_ ∷ _) [] a b = absurd b
+all2_weave R (x ∷ y ∷ xs) (v ∷ vs) (w ∷ ws) (r, a) (r', b) = (r, (r', all2_weave R xs vs ws a b))
+
+pub by_turns_fair : Fair by_turns
+unfolding by_turns
+by_turns_fair = record {
+  home = λ R xs ws a.
+      let same : length (firsts xs) ≡ half (length ws) =
+        length_firsts xs ∙ ap half (sym (length_both xs) ∙ all2_length R _ ws a) in
+      let (b, c) = all2_split R (firsts xs) (seconds xs) ws a in
+      all2_weave R xs (take (half (length ws)) ws) (drop (half (length ws)) ws)
+        (subst (λ j. All2 R (firsts xs) (take j ws)) same b)
+        (subst (λ j. All2 R (seconds xs) (drop j ws)) same c);
+  away = λ R xs vs a.
+      let (b, c) = all2_firsts R xs vs a in
+      let ws = firsts vs ++ seconds vs in
+      let same : half (length ws) ≡ length (firsts vs) =
+        ap half (length_both vs) ∙ sym (length_firsts vs) in
+      (ws, all2_append R (firsts xs) (seconds xs) (firsts vs) (seconds vs) b c,
+        ap (λ j. weave (take j ws) (drop j ws)) same
+          ∙ ap (λ y. weave y (drop (length (firsts vs)) ws)) (take_left (firsts vs) (seconds vs))
+          ∙ ap (weave (firsts vs)) (drop_left (firsts vs) (seconds vs))
+          ∙ woven vs);
+}

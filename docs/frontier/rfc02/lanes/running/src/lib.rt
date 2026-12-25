@@ -1,0 +1,99 @@
+//! The engine's vector loop, with contracts.
+#![targets("x86_64-linux")]
+#![total]
+
+use std::simd::Simd;
+use std::simd::prelude::*;
+
+pub mod once;
+
+pub const L: usize = 8;
+pub type V = Simd<f64, 8>;
+pub type U = Simd<u64, 8>;
+
+
+/// The same 64 bits, a lane at a time: `core` has this cast of a whole vector, but keeps it to itself.
+#[inline(always)]
+pub fn as_floats(x: U) -> V
+    ensures { result ≡ specs.simd.map specs.f64.from_bits x }
+{
+    let [a, b, c, d, e, f, g, h] = x.to_array();
+    V::from_array([
+        f64::from_bits(a), f64::from_bits(b), f64::from_bits(c), f64::from_bits(d),
+        f64::from_bits(e), f64::from_bits(f), f64::from_bits(g), f64::from_bits(h),
+    ])
+}
+#[inline(always)]
+pub fn as_words(x: V) -> U
+    ensures { x ≡ specs.simd.map specs.f64.from_bits result }
+{
+    let [a, b, c, d, e, f, g, h] = x.to_array();
+    U::from_array([
+        a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits(),
+        e.to_bits(), f.to_bits(), g.to_bits(), h.to_bits(),
+    ])
+}
+
+/// Eight lanes of an operand, from lane `k` on.
+#[inline(always)]
+pub fn f(s: &[u64], k: usize) -> V
+    requires { k + 8 ≤ length s.now }
+    ensures { result ≡ specs.lanes 8 (λ l. specs.f64.from_bits (specs.cell s.now l)) k }
+{
+    as_floats(U::from_slice(&s[k .. k + L]))
+}
+#[inline(always)]
+pub fn u(s: &[u64], k: usize) -> U
+    requires { k + 8 ≤ length s.now }
+    ensures { result ≡ specs.lanes 8 (specs.cell s.now) k }
+{
+    U::from_slice(&s[k .. k + L])
+}
+
+macro_rules! each {
+    ($n:ident, $out:ident, $k:ident, $e:expr) => {{
+        let mut $k = 0;
+        while $k < $n { let z: V = $e; as_words(z).copy_to_slice(&mut $out[$k .. $k + L]); $k += L; }
+    }};
+}
+macro_rules! each_u {
+    ($n:ident, $out:ident, $k:ident, $e:expr) => {{
+        let mut $k = 0;
+        while $k < $n { let z: U = $e; z.copy_to_slice(&mut $out[$k .. $k + L]); $k += L; }
+    }};
+}
+
+#[derive(Copy, Clone)]
+pub enum Op { Mul, Add, MulAdd, MulAddK, AddI, XorShrMul }
+
+/// An instruction and its constants. Which registers it names is `exec`'s business, which hands over slices.
+#[derive(Copy, Clone)]
+pub struct Ins { pub op: Op, pub k: f64, pub u: u64, pub s: u64 }
+
+#[inline(never)]
+pub fn step(i: &Ins, a: &[u64], b: &[u64], c: &[u64], n: usize, d: &mut [u64])
+    requires { specs.Fits n a.now b.now c.now d.old }
+    ensures { specs.Made (specs.lane i.now) (specs.up n) a.now b.now c.now d.old d.new }
+{
+    let k = V::splat(i.k);
+    match i.op {
+        Op::Mul => each!(n, d, q, f(a, q) * f(b, q)),
+        Op::Add => each!(n, d, q, f(a, q) + f(b, q)),
+        Op::MulAdd => each!(n, d, q, f(a, q) * f(b, q) + f(c, q)),
+        Op::MulAddK => each!(n, d, q, f(a, q) * f(b, q) + k),
+        Op::AddI => { let m = U::splat(i.u); each_u!(n, d, q, u(a, q) + m) }
+        Op::XorShrMul => {
+            let (m, s) = (U::splat(i.u), U::splat(i.s));
+            each_u!(n, d, q, { let x = u(a, q); (x ^ (x >> s)) * m })
+        }
+    }
+}
+
+/// The same loop, and its contract as `Together` states it: the lanes' moves, made at once.
+#[inline(always)]
+pub fn step_at_once(i: &Ins, a: &[u64], b: &[u64], c: &[u64], n: usize, d: &mut [u64])
+    requires { specs.Fits n a.now b.now c.now d.old }
+    ensures { specs.AtOnce (specs.lane i.now) (specs.up n) a.now b.now c.now d.old d.new }
+{
+    step(i, a, b, c, n, d)
+}

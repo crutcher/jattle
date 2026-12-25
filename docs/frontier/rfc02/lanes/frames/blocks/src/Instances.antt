@@ -1,0 +1,150 @@
+-- What each engine owes, and what it gets. None of these says a word about why moves may change places.
+from Prim.Native.Nat use suc, ℕ
+from blocks.Memory use
+    Act, Event, World, awaits, begins, calm, does, event, go, reads, ready, system, writes
+from blocks.Order use Run, Stuck, System, count, move, one_run_decides, same_moves, stay
+from blocks.Owned use AllKeep, Keeps, no_clash, owned_is_free
+from blocks.Together use Calm, In, at_once, at_once_is_in_turn, in_turn, unmoved
+from std.HLevel use Discrete
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {Task Loc V A S : Type 0} (same : Discrete Task) (at : Discrete Loc) (parent : Task → Task)
+    (act : S → Act Task Loc V A S) where
+  abbrev pub T : System
+  T = system same at parent act
+
+  abbrev pub W : Type 0
+  W = World Task Loc V A S
+
+  mod _ (owner : Loc → Option Task) where
+    -- What a round needs: different lanes, each ready, each keeping to what it owns. The engine checks the last while it runs.
+    abbrev pub Round : World Task Loc V A S → List Task → Type 0
+    Round s [] = Unit {0}
+    Round s (k ∷ ks) =
+        (f : Event Task Loc) × (ready same at parent act s k ≡ some f)
+        × Keeps same at parent act owner k f
+        × ((j : Task) → In same at parent act j ks → j ≢ k)
+        × Round s ks
+
+    abbrev member : (s : W) (ks : List Task)
+        → Round s ks
+        → (j : Task) → In same at parent act j ks
+        → (e : Event Task Loc) × (ready same at parent act s j ≡ some e)
+          × Keeps same at parent act owner j e
+    member s [] r j i = absurd i
+    member s (k ∷ ks) (f, rk, keeps, _, r) j (inl q) = (f,
+        subst (λ x. ready same at parent act s x ≡ some f) (sym q) rk,
+        subst (λ x. Keeps same at parent act owner x f) (sym q) keeps)
+    member s (k ∷ ks) (_, _, _, _, r) j (inr i) = member s ks r j i
+
+    abbrev calm_round : (s : W) (ks : List Task) → Round s ks → Calm same at parent act s ks
+    calm_round s [] r = tt
+    calm_round s (k ∷ ks) (f, rk, keeps, others, r) = (f, rk,
+        λ j i.
+          let (e, rj, keeps_j) = member s ks r j i in
+          (others j i, e, rj,
+            no_clash same at parent act owner k j f e (λ q. others j i (sym q)) keeps keeps_j),
+        calm_round s ks r)
+
+    -- An engine that goes round by round: vector instructions over a block, a warp of a GPU with its mask, threads between two barriers.
+    -- Each round may take other lanes, at other places in their code, at other depths of their stacks.
+    pub data Rounds : World Task Loc V A S → World Task Loc V A S → Type 0 where
+      rests : {s : World Task Loc V A S} → Rounds s s
+      round : {s t : World Task Loc V A S} (ks : List Task)
+          → Round s ks
+          → Rounds (at_once same at parent act s ks s) t
+          → Rounds s t
+
+    abbrev Kept : W → W → Type 0
+    Kept s t = (n : ℕ) × (r : Run T s n t) × AllKeep same at parent act owner r
+
+    one_by_one : (s w t : W) (ks : List Task)
+        → Round s ks
+        → ((j : Task)
+            → In same at parent act j ks
+            → does same at parent act w j ≡ does same at parent act s j)
+        → Kept (in_turn same at parent act ks w) t
+        → Kept w t
+    one_by_one s w t [] r h rest = rest
+    one_by_one s w t (k ∷ ks) (f, rk, keeps, others, r) h rest =
+        let (_, _, apart, _) = calm_round s (k ∷ ks) (f, rk, keeps, others, r) in
+        let (n, q, kept) =
+          one_by_one s (go same at parent act w k) t ks r
+            (λ j i.
+              unmoved same at parent act s w k j f rk (h k (inl refl)) (h j (inr i)) (apart j i))
+            rest in
+        (suc n, move k f (ap (event same at parent act) (h k (inl refl)) ∙ rk) refl q, (keeps,
+          kept))
+
+    pub rounds_run : {s t : World Task Loc V A S}
+        → Rounds s t
+        → (n : ℕ) × (r : Run T s n t) × AllKeep same at parent act owner r
+    rounds_run rests = (0, stay, tt)
+    rounds_run {s} {t} (round ks r rest) =
+        one_by_one s s t ks r (λ j i. refl)
+          (subst (λ x. Kept x t)
+            (at_once_is_in_turn same at parent act ks s s (calm_round s ks r) λ j i. refl)
+            (rounds_run rest))
+
+    -- So when the engine is done, it has what ANY order gives, one lane after the other included.
+    pub rounds_are_every_order : {s t u : World Task Loc V A S} {m : ℕ}
+        → Rounds s t
+        → Stuck T t
+        → Run T s m u
+        → Stuck T u
+        → u ≡ t
+    rounds_are_every_order e end q end' =
+        let (n, r, kept) = rounds_run e in
+        (one_run_decides T r end (owned_is_free same at parent act owner r kept) q end').0
+
+  -- Two schedules of machines that share nothing, stopped at any moment, after equally many moves of each lane (P6's `lane-alone`).
+  abbrev pub only_calm : {s t : W} {n : ℕ} → Run T s n t → Type 0
+  only_calm stay = Unit {0}
+  only_calm (move k e _ _ r) = (e ≡ calm) × only_calm r
+
+  calm_keeps :
+      {s t : W} {n : ℕ} (r : Run T s n t) → only_calm r → AllKeep same at parent act (λ _. none) r
+  calm_keeps stay c = tt
+  calm_keeps (move k e _ _ r) (q, c) =
+      (subst (Keeps same at parent act (λ _. none) k) (sym q) tt, calm_keeps r c)
+
+  pub lanes_at_any_moment :
+      {s t u : World Task Loc V A S} {n m : ℕ} (r : Run T s n t) (q : Run T s m u)
+      → only_calm r
+      → ((k : Task) → count T k r ≡ count T k q)
+      → u ≡ t
+  lanes_at_any_moment r q c same_counts =
+      (same_moves T q r (owned_is_free same at parent act (λ _. none) r (calm_keeps r c)) refl
+        same_counts).0
+
+  -- Tasks that fork, join and read, but write nothing shared: a parallel reduction in any tree. One finished run gives everybody's answer.
+  abbrev pub only_asks : {s t : W} {n : ℕ} → Run T s n t → Type 0
+  only_asks stay = Unit {0}
+  only_asks (move k e _ _ r) = ((x : Loc) → e ≡ writes x → ⊥) × only_asks r
+
+  asks_keep :
+      {s t : W} {n : ℕ} (r : Run T s n t) → only_asks r → AllKeep same at parent act (λ _. none) r
+  asks_keep stay c = tt
+  asks_keep (move k e _ _ r) (h, c) = (go' e h, asks_keep r c)
+    where
+      go' : (e : Event Task Loc)
+          → ((x : Loc) → e ≡ writes x → ⊥)
+          → Keeps same at parent act (λ _. none) k e
+      go' calm h = tt
+      go' (reads x) h = inl refl
+      go' (writes x) h = absurd (h x refl)
+      go' (begins _) h = tt
+      go' (awaits _) h = tt
+
+  pub any_tree_of_tasks : {s t u : World Task Loc V A S} {n m : ℕ} (r : Run T s n t)
+      → Stuck T t
+      → only_asks r
+      → Run T s m u
+      → Stuck T u
+      → u ≡ t
+  any_tree_of_tasks r end c q end' =
+      (one_run_decides T r end (owned_is_free same at parent act (λ _. none) r (asks_keep r c)) q
+        end').0

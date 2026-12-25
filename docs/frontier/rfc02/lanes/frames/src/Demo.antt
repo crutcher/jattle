@@ -1,0 +1,202 @@
+-- Examples, all by computation: what the check says, what the machine does, and what goes wrong with a body that the check refuses. Bodies that write are in `Refused`.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from frames.Check use together_is_julia
+from frames.Code use
+    Code, Got, Ins, Mem, Reg, bad, branch, call, gives, good, julia_all, load, pure, put, quiet,
+    ret, set, throws, together
+from frames.Layouts use backwards, backwards_fair, by_turns, side_by_side
+from frames.Machine use Machine, answers, by_frames, engine, fallback, moves, running
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ---- Operations
+
+unfoldable pub always : ℕ → Ins
+always c = pure (λ _. good c) []
+
+unfoldable pub one : (ℕ → ℕ) → Reg → Ins
+one f a = pure (λ vs. elim vs [ x ∷ _ ↦ good (f x) | [] ↦ bad 0 ]) [ a ]
+
+unfoldable pub two : (ℕ → ℕ → Got) → Reg → Reg → Ins
+two f a b =
+    pure (λ vs. elim vs [ [] ↦ bad 0 | x ∷ ys ↦ elim ys [ [] ↦ bad 0 | y ∷ _ ↦ f x y ] ]) [ a, b ]
+
+unfoldable pub add : Reg → Reg → Ins
+add = two λ x y. good (x + y)
+
+unfoldable pub minus : ℕ → Reg → Ins
+minus c = one λ x. x - c
+
+-- As Julia's `div`: an error if the second is 0.
+div : Reg → Reg → Ins
+div = two λ x y. cond (eqb y 0) (bad 99) (good (x / y))
+
+unfoldable pub empty : Mem
+empty _ = 0
+
+-- ---- fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2)
+
+fib : Code
+fib = set 1 (one (λ n. cond (ltb n 2) 1 0) 0) (
+    branch 1 (ret 0) (
+      set 2 (minus 1 0)
+        (call 3 [ 2 ] (set 4 (minus 2 0) (call 5 [ 4 ] (set 6 (add 3 5) (ret 6)))))))
+
+fib_passes : together fib ≡ true
+unfolding fib one two minus add
+fib_passes = refl
+
+four : List (List ℕ)
+four = [ [ 8 ], [ 3 ], [ 5 ], [ 1 ] ]
+
+fib_in_order : julia_all fib 9 four empty ≡ gives [ 21, 2, 5, 1 ] empty
+unfolding fib one two minus add four
+fib_in_order = refl
+
+fib_blocks_of_1 : by_frames fib 1 side_by_side 200 four empty ≡ answers [ 21, 2, 5, 1 ] empty
+unfolding fib one two minus add four side_by_side
+fib_blocks_of_1 = refl
+
+fib_blocks_of_4 : by_frames fib 4 by_turns 100 four empty ≡ answers [ 21, 2, 5, 1 ] empty
+unfolding fib one two minus add four by_turns
+fib_blocks_of_4 = refl
+
+fib_backwards : by_frames fib 3 backwards 100 four empty ≡ answers [ 21, 2, 5, 1 ] empty
+unfolding fib one two minus add four backwards
+fib_backwards = refl
+
+-- What the top frame has still to start.
+top : Machine → List (List ℕ)
+top (running todo _ _ _) = todo
+top (answers _ _) = []
+top (fallback _) = []
+
+-- After one move, both calls of both activations are in ONE frame: side by side, and all first calls before all second ones.
+fib_one_frame :
+    top (moves fib 4 side_by_side 1 (running [ [ 8 ], [ 5 ] ] [] [] empty))
+    ≡ [ 7 ] ∷ [ 6 ] ∷ [ 4 ] ∷ [ 3 ] ∷ []
+unfolding fib one two minus add side_by_side top
+fib_one_frame = refl
+
+fib_by_turns :
+    top (moves fib 4 by_turns 1 (running [ [ 8 ], [ 5 ] ] [] [] empty))
+    ≡ [ 7 ] ∷ [ 4 ] ∷ [ 6 ] ∷ [ 3 ] ∷ []
+unfolding fib one two minus add by_turns top
+fib_by_turns = refl
+
+-- And for all elements, blocks and budgets, by the theorem.
+fib_always : (b budget n : ℕ)
+    → budget ≤ n
+    → (xs : List (List ℕ)) (m : Mem) → engine fib b backwards budget n xs m ≡ julia_all fib n xs m
+fib_always b = together_is_julia fib b backwards backwards_fair fib_passes
+
+-- ---- Like adaptive Simpson: f(l, r) halves the range until it is short, then divides by what memory holds at `l`
+
+simpson : Code
+simpson = set 2 (two (λ l r. good ((l + r) / 2)) 0 1) (
+    set 3 (two (λ l r. good (cond (ltb (r - l) 2) 1 0)) 0 1) (
+      branch 3
+        (set 4 (load 0)
+          (set 5 (two (λ x l. cond (eqb x 0) (bad (100 + l)) (good (60 / x))) 4 0) (ret 5)))
+        (call 6 [ 0, 2 ] (call 7 [ 2, 1 ] (set 8 (add 6 7) (ret 8))))))
+
+simpson_passes : together simpson ≡ true
+unfolding simpson two add
+simpson_passes = refl
+
+ones : Mem
+ones i = suc i
+
+ranges : List (List ℕ)
+ranges = [ [ 0, 4 ], [ 2, 9 ] ]
+
+simpson_in_order : julia_all simpson 9 ranges ones ≡ gives [ 125, 78 ] ones
+unfolding simpson two add ranges ones
+simpson_in_order = refl
+
+simpson_blocks_of_2 : by_frames simpson 2 side_by_side 60 ranges ones ≡ answers [ 125, 78 ] ones
+unfolding simpson two add ranges ones side_by_side
+simpson_blocks_of_2 = refl
+
+simpson_blocks_of_8 : by_frames simpson 8 by_turns 60 ranges ones ≡ answers [ 125, 78 ] ones
+unfolding simpson two add ranges ones by_turns
+simpson_blocks_of_8 = refl
+
+-- Places 1 and 2 hold 0. With the last call first, the machine meets 2 before 1: after 5 moves it has fallen back, and with a 0 only at 1 it hasn't yet.
+zero_at_1 : Mem
+zero_at_1 = put ones 1 0
+
+zeros : Mem
+zeros = put zero_at_1 2 0
+
+fell_back : Machine → Bool
+fell_back (running _ _ _ _) = false
+fell_back (answers _ _) = false
+fell_back (fallback _) = true
+
+simpson_meets_2_first :
+    (fell_back (moves simpson 1 backwards 5 (running ranges [] [] zeros)) ≡ true)
+    × (fell_back (moves simpson 1 backwards 5 (running ranges [] [] zero_at_1)) ≡ false)
+unfolding simpson two add ranges zeros zero_at_1 ones backwards fell_back
+simpson_meets_2_first = (refl, refl)
+
+-- The engine names 1, as Julia does.
+simpson_first_error : engine simpson 1 backwards 60 60 ranges zeros ≡ throws 101 zeros
+unfolding simpson two add ranges zeros zero_at_1 ones backwards
+simpson_first_error = refl
+
+simpson_error_in_order : julia_all simpson 9 ranges zeros ≡ throws 101 zeros
+unfolding simpson two add ranges zeros zero_at_1 ones
+simpson_error_in_order = refl
+
+-- ---- Work between the calls that needs the first answer, and may fail, waits for both: x = f(n - 1); y = 100 / x; z = f(n - 2); y + z
+
+between : Code
+between = set 1 (one (λ n. cond (ltb n 2) 1 0) 0) (
+    branch 1 (ret 0) (
+      set 2 (minus 1 0) (
+        call 3 [ 2 ] (
+          set 7 (always 100)
+            (set 8 (div 7 3) (set 4 (minus 2 0) (call 5 [ 4 ] (set 6 (add 8 5) (ret 6)))))))))
+
+between_passes : together between ≡ true
+unfolding between one two minus add div always
+between_passes = refl
+
+between_in_order : julia_all between 9 [ [ 2 ], [ 5 ] ] empty ≡ gives [ 100, 2 ] empty
+unfolding between one two minus add div always
+between_in_order = refl
+
+between_frames : by_frames between 2 by_turns 60 [ [ 2 ], [ 5 ] ] empty ≡ answers [ 100, 2 ] empty
+unfolding between one two minus add div always by_turns
+between_frames = refl
+
+-- ---- Ackermann: the second call needs the first one's answer
+
+ackermann : Code
+ackermann =
+    branch 0
+      (set 2 (minus 1 0) (
+        branch 1 (set 3 (minus 1 1) (call 4 [ 0, 3 ] (call 5 [ 2, 4 ] (ret 5))))
+          (set 3 (always 1) (call 4 [ 2, 3 ] (ret 4)))))
+      (set 2 (one (λ n. n + 1) 1) (ret 2))
+
+ackermann_refused : together ackermann ≡ false
+unfolding ackermann one minus always
+ackermann_refused = refl
+
+-- It writes nothing, so the machine is still right: it makes the two calls in two frames, one after the other.
+ackermann_quiet : quiet ackermann ≡ true
+unfolding ackermann one minus always
+ackermann_quiet = refl
+
+ackermann_in_order : julia_all ackermann 20 [ [ 2, 1 ], [ 1, 3 ] ] empty ≡ gives [ 5, 5 ] empty
+unfolding ackermann one minus always
+ackermann_in_order = refl
+
+ackermann_frames :
+    by_frames ackermann 2 side_by_side 100 [ [ 2, 1 ], [ 1, 3 ] ] empty ≡ answers [ 5, 5 ] empty
+unfolding ackermann one minus always side_by_side
+ackermann_frames = refl

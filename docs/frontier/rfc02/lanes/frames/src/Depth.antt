@@ -1,0 +1,378 @@
+-- Julia's depth-first order is one order of the forked program. So, by `blocks.Order`, every order of it ends with Julia's answer.
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from blocks.Instances use any_tree_of_tasks, only_asks
+from blocks.Memory use Proc, event, idle, live, offered, over
+from blocks.Order use Run, Stuck
+from frames.Ahead use gives_inj, got_gives, then_gives
+use frames.Code as C
+from frames.Code use Code, Got, Ins, Mem, Reg, Regs, gives, good, julia, put, run, uses
+from frames.Fork use
+    Alone, Owed, Reach, State, Task, Tasks, Under, W, act, at, born_as, caller, came, clear, ending,
+    fetched, fetching, first, free, going, itself_or_below, loading, longer_name, not_under_call,
+    now, one_call, owes, reach_on, same, spawning
+from frames.Fuel use julia_tame
+from frames.Paid use good_inj, paid, paid_all, paid_put, paid_same
+from frames.PutOff use and_left, and_right, not_yes
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use if_neg, if_pos, inl, inr, ite, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (body : Code) (m : Mem) (h : C.quiet body ≡ true) where
+  -- The answers `vs` are there, made by earlier calls of `me`.
+  abbrev Held : W body → Task → ℕ → Owed → List ℕ → Type 0
+  Held w me j [] [] = Unit {0}
+  Held w me j [] (_ ∷ _) = ⊥
+  Held w me j (_ ∷ _) [] = ⊥
+  Held w me j ((_, u) ∷ l) (v ∷ vs) =
+      (w.pool u ≡ over (good v)) × ((i : ℕ) × (u ≡ i ∷ me) × (suc i ≤ j)) × Held w me j l vs
+
+  -- Nobody has yet been called from the call `j` of `me` or a later one.
+  abbrev Fresh : W body → Task → ℕ → Type 0
+  Fresh w me j = (u : Task) (i : ℕ) → j ≤ i → Under (i ∷ me) u → w.pool u ≡ idle
+
+  abbrev Still : Proc Got State → Type 0
+  Still o = (p : State) → o ≡ live p → ⊥
+
+  -- `me` has run to its end, depth first. It answers `v`; all that it called is at rest; nobody else has changed.
+  abbrev Did : W body → Task → ℕ → ℕ → Type 0
+  Did w me j v =
+      (w' : W body) × Reach body w w'
+      × (w'.mem ≡ m)
+      × (w'.pool me ≡ over (good v))
+      × ((u : Task) → u ≢ me → ((i : ℕ) → j ≤ i → Under (i ∷ me) u → ⊥) → w'.pool u ≡ w.pool u)
+      × ((u : Task) (i : ℕ) → j ≤ i → Under (i ∷ me) u → Still (w'.pool u))
+
+  paid_last :
+      (w : W body) (me : Task) (j : ℕ) (l : Owed) (vs : List ℕ) (e : Regs) (d : Reg) (u : Task)
+      (v : ℕ)
+      → Held w me j l vs
+      → paid (l ++ (d, u) ∷ []) (vs ++ v ∷ []) e ≡ put (paid l vs e) d v
+  paid_last w me j [] [] e d u v a = refl
+  paid_last w me j [] (_ ∷ _) e d u v a = absurd a
+  paid_last w me j (_ ∷ _) [] e d u v a = absurd a
+  paid_last w me j ((d₁, _) ∷ l) (v₁ ∷ vs) e d u v (_, _, a) =
+      paid_last w me j l vs (put e d₁ v₁) d u v a
+
+  held_still : (w w' : W body) (me : Task) (j j' : ℕ)
+      → j ≤ j'
+      → ((i : ℕ) → suc i ≤ j → w'.pool (i ∷ me) ≡ w.pool (i ∷ me))
+      → (l : Owed) (vs : List ℕ) → Held w me j l vs
+      → Held w' me j' l vs
+  held_still w w' me j j' le f [] [] a = tt
+  held_still w w' me j j' le f [] (_ ∷ _) a = absurd a
+  held_still w w' me j j' le f (_ ∷ _) [] a = absurd a
+  held_still w w' me j j' le f ((_, u) ∷ l) (v ∷ vs) (a, (i, p, q), b) =
+      (subst (λ y. w'.pool y ≡ w.pool y) (sym p) (f i q) ∙ a, (i, p, omega (q, le)),
+        held_still w w' me j j' le f l vs b)
+
+  held_last : (w : W body) (me : Task) (j : ℕ) (d : Reg) (v : ℕ)
+      → w.pool (j ∷ me) ≡ over (good v)
+      → (l : Owed) (vs : List ℕ) → Held w me (suc j) l vs
+      → Held w me (suc j) (l ++ (d, j ∷ me) ∷ []) (vs ++ v ∷ [])
+  held_last w me j d v p [] [] a = (p, (j, refl, omega), tt)
+  held_last w me j d v p [] (_ ∷ _) a = absurd a
+  held_last w me j d v p (_ ∷ _) [] a = absurd a
+  held_last w me j d v p (_ ∷ l) (_ ∷ vs) (a, b, c) = (a, b, held_last w me j d v p l vs c)
+
+  -- The rest `c` of an activation, with `n` fuel for its calls.
+  abbrev Rest : ℕ → Code → Owed → Type 0
+  Rest n c l =
+      (w : W body) (me : Task) (j : ℕ) (e : Regs) (vs : List ℕ) (v : ℕ)
+      → w.mem ≡ m
+      → w.pool me ≡ live (at me j c e l)
+      → Held w me j l vs
+      → Fresh w me j
+      → run (julia body n) c (paid l vs e) m ≡ gives v m
+      → Did w me j v
+
+  -- A move that only concerns `me`, and then the rest.
+  and_then :
+      (n : ℕ) (w : W body) (me : Task) (j : ℕ) (c : Code) (e : Regs) (l : Owed) (vs : List ℕ)
+      (v : ℕ)
+      → w.mem ≡ m
+      → Alone body w me (live (at me j c e l))
+      → Held w me j l vs
+      → Fresh w me j
+      → Rest n c l
+      → run (julia body n) c (paid l vs e) m ≡ gives v m
+      → Did w me j v
+  and_then n w me j c e l vs v p (w₁, go₁, q, r, others) a fresh rest z =
+      let fresh₁ : Fresh w₁ me j = λ u i le un.
+        others u (λ s. not_under_call i me (subst (Under (i ∷ me)) s un)) ∙ fresh u i le un in
+      let held₁ = held_still w w₁ me j j omega (λ i _. others (i ∷ me) (longer_name i me)) l vs a in
+      let (w₂, go₂, q₂, r₂, others₂, still) = rest w₁ me j e vs v (q ∙ p) r held₁ fresh₁ z in
+      (w₂, reach_on body w w₁ w₂ go₁ go₂, q₂, r₂, λ u n f. others₂ u n f ∙ others u n, still)
+
+  -- With nothing owed, nothing holds the code up.
+  clear_none : (rs : List Reg) → clear rs [] ≡ true
+  clear_none [] = refl
+  clear_none (r ∷ rs) = clear_none rs
+
+  free_none : (c : Code) → free c [] ≡ true
+  free_none (C.ret r) = refl
+  free_none (C.set d i k) = clear_none (uses i)
+  free_none (C.call d rs k) = clear_none rs
+  free_none (C.store a v k) = refl
+  free_none (C.branch c t u) = refl
+
+  acts_now : (me : Task) (j : ℕ) (c : Code) (e : Regs) (l : Owed)
+      → free c l ≡ true
+      → act body (at me j c e l) ≡ now body me j c e l
+  acts_now me j c e l q = ap (λ b. cond b (now body me j c e l) (first me j c e l)) q
+
+  fetch_one : (n : ℕ) (c : Code) (d : Reg) (u : Task) (l : Owed)
+      → free c ((d, u) ∷ l) ≡ false
+      → Rest n c l
+      → Rest n c ((d, u) ∷ l)
+  fetch_one n c d u l q ih w me j e [] v p r a fresh z = absurd a
+  fetch_one n c d u l q ih w me j e (v₁ ∷ vs) v p r (a, _, b) fresh z =
+      and_then n w me j c (put e d v₁) l vs v p
+        (fetching body w me _ u (fetched me j c e d l) (good v₁) r
+          (ap (λ b. cond b (now body me j c e ((d, u) ∷ l)) (first me j c e ((d, u) ∷ l))) q) a)
+        b fresh ih z
+
+  -- What is owed is fetched until the next instruction can go.
+  drain : (n : ℕ) (c : Code) → ((l : Owed) → free c l ≡ true → Rest n c l) → (l : Owed) → Rest n c l
+  drain n c rest [] = rest [] (free_none c)
+  drain n c rest ((d, u) ∷ l) = go (drain n c rest l) (free c ((d, u) ∷ l)) refl
+    where
+      go : Rest n c l → (b : Bool) → free c ((d, u) ∷ l) ≡ b → Rest n c ((d, u) ∷ l)
+      go ih true q = rest ((d, u) ∷ l) q
+      go ih false q = fetch_one n c d u l q ih
+
+  -- One call of the forked program, run to its end before its caller goes on.
+  abbrev Calls : ℕ → Type 0
+  Calls n =
+      (w : W body) (t : Task) (xs : List ℕ) (v : ℕ)
+      → w.mem ≡ m
+      → w.pool t ≡ live (born_as body t xs)
+      → Fresh w t 0
+      → julia body n xs m ≡ gives v m
+      → Did w t 0 v
+
+  do_ret : (n : ℕ) (r : Reg) (l : Owed) → free (C.ret r) l ≡ true → Rest n (C.ret r) l
+  do_ret n r (_ ∷ _) q w me j e vs v p s a fresh z = absurd cc
+  do_ret n r [] q w me j e (_ ∷ _) v p s a fresh z = absurd a
+  do_ret n r [] q w me j e [] v p s a fresh z =
+      let (w₁, go₁, q₁, r₁, others) = ending body w me _ (good (e r)) s refl in
+      (w₁, go₁, q₁ ∙ p, r₁ ∙ ap (λ y. over (good y)) (gives_inj z).0, λ u n _. others u n,
+        λ u i le un x y.
+          let o : w.pool u ≡ live x =
+            sym (others u λ s'. not_under_call i me (subst (Under (i ∷ me)) s' un)) ∙ y in
+          absurd let f = sym (fresh u i le un) ∙ o in cc)
+
+  do_set : (n : ℕ) (d : Reg) (i : Ins) (k : Code)
+      → ((l : Owed) → Rest n k l)
+      → (l : Owed) → free (C.set d i k) l ≡ true
+      → Rest n (C.set d i k) l
+  do_set n d i k ih l q w me j e vs v p s a fresh z =
+      let (x, y, z') = got_gives (C.exec m (paid l vs e) i) m _ v m z in
+      let z₁ : run (julia body n) k (paid l vs (put e d x)) m ≡ gives v m =
+        ap (λ e₁. run (julia body n) k e₁ m) (paid_put l vs e d x (not_yes _ (and_left _ _ q)))
+        ∙ z' in
+      and_then n w me j k (put e d x) l vs v p (move i x (and_right (not (owes d l)) _ q) y s q) a
+        fresh (ih l) z₁
+    where
+      move : (i : Ins) (x : ℕ)
+          → clear (uses i) l ≡ true
+          → C.exec m (paid l vs e) i ≡ good x
+          → w.pool me ≡ live (at me j (C.set d i k) e l)
+          → free (C.set d i k) l ≡ true
+          → Alone body w me (live (at me j k (put e d x) l))
+      move (C.pure f rs) x c y s q = going body w me _ (at me j k (put e d x) l) s (
+          acts_now me j (C.set d (C.pure f rs) k) e l q
+          ∙ ap (came λ v. at me j k (put e d v) l) (ap f (sym (paid_all l vs e rs c)) ∙ y))
+      move (C.load b) x c y s q =
+          let same_place : m (e b) ≡ x =
+            ap m (sym (paid_same l vs e b (not_yes _ (and_left _ _ c)))) ∙ good_inj y in
+          subst (λ x₁. Alone body w me (live (at me j k (put e d x₁) l)))
+            (ap (λ m₁. m₁ (e b)) p ∙ same_place)
+            (loading body w me _ (e b) (λ v. at me j k (put e d v) l) s
+              (acts_now me j (C.set d (C.load b) k) e l q))
+
+  do_branch : (n : ℕ) (c : Reg) (t u : Code)
+      → ((l : Owed) → Rest n t l)
+      → ((l : Owed) → Rest n u l)
+      → (l : Owed) → free (C.branch c t u) l ≡ true
+      → Rest n (C.branch c t u) l
+  do_branch n c t u it iu l q w me j e vs v p s a fresh z =
+      and_then n w me j (cond (eqb (e c) 0) u t) e l vs v p
+        (going body w me _ _ s (acts_now me j (C.branch c t u) e l q)) a fresh
+        (either_way (eqb (e c) 0)) (pick (eqb (e c) 0) (rw same_way at z))
+    where
+      same_way : eqb (paid l vs e c) 0 ≡ eqb (e c) 0
+      same_way = ap (λ x. eqb x 0) (paid_same l vs e c (not_yes _ (and_left _ _ q)))
+
+      either_way : (b : Bool) → Rest n (cond b u t) l
+      either_way true = iu l
+      either_way false = it l
+
+      pick : (b : Bool)
+          → cond b (run (julia body n) u (paid l vs e) m) (run (julia body n) t (paid l vs e) m)
+            ≡ gives v m
+          → run (julia body n) (cond b u t) (paid l vs e) m ≡ gives v m
+      pick true z = z
+      pick false z = z
+
+  above : (i : ℕ) (t : Task) {u : Task} → Under (i ∷ t) u → Under t u
+  above i t (p, y) = (p ++ i ∷ [], y ∙ sym (append_assoc p [ i ] t))
+
+  -- What the first of the remaining calls started is at rest and stays so.
+  rest_still : (w₂ w₃ : W body) (me : Task) (j v₀ : ℕ)
+      → w₂.pool (j ∷ me) ≡ over (good v₀)
+      → ((u : Task) → u ≢ me → ((i : ℕ) → suc j ≤ i → Under (i ∷ me) u → ⊥) → w₃.pool u ≡ w₂.pool u)
+      → ((u : Task) (i : ℕ) → 0 ≤ i → Under (i ∷ j ∷ me) u → Still (w₂.pool u))
+      → ((u : Task) (i : ℕ) → suc j ≤ i → Under (i ∷ me) u → Still (w₃.pool u))
+      → (u : Task) (i : ℕ) → j ≤ i
+      → Under (i ∷ me) u
+      → Dec (i ≡ j)
+      → Still (w₃.pool u)
+  rest_still w₂ w₃ me j v₀ r₂ others₃ still₂ still₃ u i le un (no n) = still₃ u i (after_j n le) un
+    where
+      after_j : i ≢ j → j ≤ i → suc j ≤ i
+      after_j n le = grind
+  rest_still w₂ w₃ me j v₀ r₂ others₃ still₂ still₃ u i le un (yes f) =
+      λ x y. below x y (itself_or_below un'.0 (j ∷ me) u un'.1)
+    where
+      un' : Under (j ∷ me) u
+      un' = subst (λ i'. Under (i' ∷ me) u) f un
+
+      then_live : (x : State) → w₃.pool u ≡ live x → w₂.pool u ≡ live x
+      then_live x y =
+          sym (
+            others₃ u (λ s. not_under_call j me (subst (Under (j ∷ me)) s un'))
+              λ i' le' un₂. absurd let g = one_call i' j me u un₂ un' in omega (g, le'))
+          ∙ y
+
+      below :
+          (x : State) → w₃.pool u ≡ live x → (u ≡ j ∷ me) ⊎ ((i' : ℕ) × Under (i' ∷ j ∷ me) u) → ⊥
+      below x y (inl s) = absurd let g = sym (ap (λ t. w₂.pool t) s ∙ r₂) ∙ then_live x y in cc
+      below x y (inr (i', un₂)) = still₂ u i' omega un₂ x (then_live x y)
+
+  do_call : (n : ℕ)
+      → Calls n
+      → (d : Reg) (rs : List Reg) (k : Code) → ((l : Owed) → Rest n k l)
+      → (l : Owed) → free (C.call d rs k) l ≡ true
+      → Rest n (C.call d rs k) l
+  do_call n calls d rs k ih l q w me j e vs v p s a fresh z =
+      let child : Task = j ∷ me in
+      let pays = paid l vs e in
+      let (v₀, m₁, x, z') =
+        then_gives (julia body n (map pays rs) m) (λ y m'. run (julia body n) k (put pays d y) m') v
+          m z in
+      let same_mem : m₁ ≡ m = julia_tame body h n _ m m₁ v₀ x in
+      let answer : julia body n (map e rs) m ≡ gives v₀ m =
+        ap (λ y. julia body n y m) (sym (paid_all l vs e rs q)) ∙ x ∙ ap (gives v₀) same_mem in
+      let (w₁, go₁, q₁, r₁, c₁, others₁) =
+        spawning body w me j _ _ _ s (acts_now me j (C.call d rs k) e l q)
+          (fresh child j omega ([], refl)) in
+      let fresh₁ : Fresh w₁ child 0 = λ u i _ un.
+        others₁ u (λ y. not_under_call j me (subst (Under child) y (above i child un)))
+          (λ y. not_under_call i child (subst (Under (i ∷ child)) y un))
+        ∙ fresh u j omega (above i child un) in
+      let (w₂, go₂, q₂, r₂, others₂, still₂) =
+        calls w₁ child (map e rs) v₀ (q₁ ∙ p) c₁ fresh₁ answer in
+      let mine : w₂.pool me ≡ live (at me (suc j) k e (l ++ (d, child) ∷ [])) =
+        others₂ me (λ y. longer_name j me (sym y))
+          (λ i _ un. not_under_call j me (above i child un))
+        ∙ r₁ in
+      let older : (i : ℕ) → suc i ≤ j → w₂.pool (i ∷ me) ≡ w.pool (i ∷ me) = λ i le.
+        let apart : Under child (i ∷ me) → ⊥ =
+          λ un. absurd let f = one_call i j me (i ∷ me) ([], refl) un in omega (f, le) in
+        others₂ (i ∷ me) (λ y. apart ([], y)) (λ i' _ un. apart (above i' child un))
+        ∙ others₁ (i ∷ me) (longer_name i me) λ y. apart ([], y) in
+      let held₂ =
+        held_last w₂ me j d v₀ r₂ l vs (held_still w w₂ me j (suc j) omega older l vs a) in
+      let fresh₂ : Fresh w₂ me (suc j) = λ u i le un.
+        let apart : Under child u → ⊥ =
+          λ un'. absurd let f = one_call i j me u un un' in omega (f, le) in
+        others₂ u (λ y. apart ([], y)) (λ i' _ un'. apart (above i' child un'))
+        ∙ others₁ u (λ y. not_under_call i me (subst (Under (i ∷ me)) y un)) (λ y. apart ([], y))
+        ∙ fresh u i omega un in
+      let z₂ : run (julia body n) k (paid (l ++ (d, child) ∷ []) (vs ++ v₀ ∷ []) e) m ≡ gives v m =
+        ap (λ e₁. run (julia body n) k e₁ m) (paid_last w me j l vs e d child v₀ a)
+        ∙ subst (λ m₂. run (julia body n) k (put pays d v₀) m₂ ≡ gives v m) same_mem z' in
+      let (w₃, go₃, q₃, r₃, others₃, still₃) =
+        ih (l ++ (d, child) ∷ []) w₂ me (suc j) e (vs ++ v₀ ∷ []) v q₂ mine held₂ fresh₂ z₂ in
+      (w₃, reach_on body w w₁ w₃ go₁ (reach_on body w₁ w₂ w₃ go₂ go₃), q₃, r₃,
+        λ u n f.
+          others₃ u n (λ i le. f i omega)
+          ∙ others₂ u (λ y. f j omega ([], y)) (λ i _ un. f j omega (above i child un))
+          ∙ others₁ u n λ y. f j omega ([], y),
+        λ u i le un. rest_still w₂ w₃ me j v₀ r₂ others₃ still₂ still₃ u i le un (ℕ_discrete i j))
+
+  rest_of : (n : ℕ) → Calls n → (c : Code) → C.quiet c ≡ true → (l : Owed) → Rest n c l
+  rest_of n calls (C.ret r) h = drain n (C.ret r) (do_ret n r)
+  rest_of n calls (C.set d i k) h = drain n _ (do_set n d i k (rest_of n calls k h))
+  rest_of n calls (C.call d rs k) h = drain n _ (do_call n calls d rs k (rest_of n calls k h))
+  rest_of n calls (C.store a v k) h = absurd cc
+  rest_of n calls (C.branch c t u) h = drain n _ (
+      do_branch n c t u (rest_of n calls t (and_left _ _ h))
+        (rest_of n calls u (and_right (C.quiet t) _ h)))
+
+  calls_end : (n : ℕ) → Calls n
+  calls_end zero w t xs v p r fresh z = absurd cc
+  calls_end (suc n) w t xs v p r fresh z =
+      rest_of n (calls_end n) body h [] w t 0 (C.enter xs) [] v p r tt fresh z
+
+-- ---- The theorems
+
+mod _ (body : Code) (m : Mem) (h : C.quiet body ≡ true) where
+  -- One task, called with `xs`.
+  abbrev pub beginning : List ℕ → W body
+  beginning xs = record { pool = λ u. ite (same u []) (live (born_as body [] xs)) idle; mem = m }
+
+  at_rest : (w : W body) → ((u : Task) (p : State) → w.pool u ≡ live p → ⊥) → Stuck (Tasks body) w
+  at_rest w f u e q = go (w.pool u) refl q
+    where
+      go : (o : Proc Got State)
+          → w.pool u ≡ o
+          → event same ℕ_discrete caller
+              (act body)
+              (offered same ℕ_discrete caller (act body) w u o)
+            ≡ some e
+          → ⊥
+      go idle p q = absurd cc
+      go (over _) p q = absurd cc
+      go (live x) p q = f u x p
+
+  -- Julia's order, call by call, is a finished run of the tasks in which nobody writes.
+  pub depth_first_is_an_order : (n : ℕ) (xs : List ℕ) (v : ℕ) (m' : Mem)
+      → julia body n xs m ≡ gives v m'
+      → (w : W body) × (k : ℕ) × (r : Run (Tasks body) (beginning xs) k w) × Stuck (Tasks body) w
+        × only_asks same ℕ_discrete caller (act body) r
+        × (w.pool [] ≡ over (good v))
+        × (w.mem ≡ m)
+  depth_first_is_an_order n xs v m' z =
+      let same_mem : m' ≡ m = julia_tame body h n xs m m' v z in
+      let (w, (k, r, a), q, o, _, still) =
+        calls_end body m h n (beginning xs) [] xs v refl (if_pos (same [] []) refl _ _)
+          (λ u i _ un. if_neg (same u []) (λ y. not_under_call i [] (subst (Under [ i ]) y un)) _ _)
+          (z ∙ ap (gives v) same_mem) in
+      (w, k, r,
+        at_rest w λ u p l. rest w o still u p l (itself_or_below u [] u (sym (append-nil u))), a, o,
+        q)
+    where
+      rest : (w : W body)
+          → w.pool [] ≡ over (good v)
+          → ((u : Task) (i : ℕ) → 0 ≤ i → Under [ i ] u → (p : State) → w.pool u ≡ live p → ⊥)
+          → (u : Task) (p : State) → w.pool u ≡ live p
+          → (u ≡ []) ⊎ ((i : ℕ) × Under (i ∷ []) u)
+          → ⊥
+      rest w o still u p l (inl s) = absurd let g = sym (ap (λ t. w.pool t) s ∙ o) ∙ l in cc
+      rest w o still u p l (inr (i, un)) = still u i omega un p l
+
+  -- So every order of the tasks that comes to an end has Julia's answer, and memory is as it was.
+  pub every_order_is_julia : (n : ℕ) (xs : List ℕ) (v : ℕ) (m' : Mem)
+      → julia body n xs m ≡ gives v m'
+      → (k : ℕ) (w : W body) → Run (Tasks body) (beginning xs) k w
+      → Stuck (Tasks body) w
+      → (w.pool [] ≡ over (good v)) × (w.mem ≡ m)
+  every_order_is_julia n xs v m' z k w q end =
+      let (w₁, _, r, end₁, a, o, p) = depth_first_is_an_order n xs v m' z in
+      let same_end : w ≡ w₁ = any_tree_of_tasks same ℕ_discrete caller (act body) r end₁ a q end in
+      (ap (λ x. x.pool []) same_end ∙ o, ap (λ x. x.mem) same_end ∙ p)

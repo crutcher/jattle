@@ -1,0 +1,245 @@
+-- What the frame machine answers is what Julia's order answers. The proof goes back from the end, move by move.
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from frames.Ahead use Ans
+from frames.Code use Code, Mem, gives, julia, julia_all, quiet
+from frames.Fuel use Below, fuel_only_adds, one_more_gives, rest_more
+from frames.Machine use
+    Act, Frame, Layout, Machine, Piece, all_calls, all_over, answered, answers, broke, by_frames,
+    engine, fallback, frame, join, moves, otherwise, piece, running, settle, start, step, stopped,
+    waiting
+from frames.Pieces use Gives, Met, Met₁, Quiets, Tells, join_right, met_gives, start_right
+from frames.PutOff use All2, some_inj
+from frames.Sides use Fair, all2_append, all2_map
+from native.List use drop, take, take-append-drop
+from std.Bool use true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (body : Code) (m : Mem) (b : ℕ) (L : Layout) (fair : Fair L) where
+  -- In Julia's order this stack ends with the answers `vs`; `n` is the fuel of every activation in it.
+  abbrev Final : ℕ → List (List ℕ) → List ℕ → List Frame → List ℕ → Type 0
+  Final n todo done [] vs = (ws : List ℕ) × All2 (Ans (julia body n) m) todo ws × (vs ≡ done ++ ws)
+  Final n todo done (frame ps todo' done' ∷ up) vs =
+      (ws : List ℕ) × All2 (Ans (julia body n) m) todo ws
+      × (us : List ℕ) × Met body m n ps (L.back (done ++ ws)) us
+      × Final n todo' (done' ++ us) up vs
+
+  abbrev Ends : ℕ → Machine → List ℕ → Type 0
+  Ends n (running todo done up _) vs = Final n todo done up vs
+  Ends n (answers ws _) vs = ws ≡ vs
+  Ends n (fallback _) vs = ⊥
+
+  abbrev Calm : List Frame → Type 0
+  Calm [] = Unit {0}
+  Calm (frame ps _ _ ∷ up) = Quiets ps × Calm up
+
+  abbrev Kept : Machine → Type 0
+  Kept (running _ _ up m') = (m' ≡ m) × Calm up
+  Kept (answers _ m') = m' ≡ m
+  Kept (fallback m') = m' ≡ m
+
+  met_more :
+      (n : ℕ) (ps : List Act) (vs us : List ℕ) → Met body m n ps vs us → Met body m (suc n) ps vs us
+  met_more n [] vs [] h = tt
+  met_more n [] vs (_ ∷ _) h = absurd h
+  met_more n (_ ∷ _) vs [] h = absurd h
+  met_more n (a ∷ ps) vs (u ∷ us) (h, h') = (one a h, met_more n ps _ us h')
+    where
+      one : (a : Act) {ws : List ℕ} → Met₁ body m n a ws u → Met₁ body m (suc n) a ws u
+      one (answered _) h = h
+      one (waiting e l k) (e₁, x, y) = (e₁, x, rest_more body n k e₁ m m u y)
+
+  answers_more : (n : ℕ) (xs : List (List ℕ)) (ws : List ℕ)
+      → All2 (Ans (julia body n) m) xs ws
+      → All2 (Ans (julia body (suc n)) m) xs ws
+  answers_more n = all2_map _ _ λ x v h. one_more_gives body n x m m v h
+
+  final_more : (n : ℕ) (up : List Frame) (todo : List (List ℕ)) (done vs : List ℕ)
+      → Final n todo done up vs
+      → Final (suc n) todo done up vs
+  final_more n [] todo done vs (ws, a, h) = (ws, answers_more n todo ws a, h)
+  final_more n (frame ps todo' done' ∷ up) todo done vs (ws, a, us, h, h') =
+      (ws, answers_more n todo ws a, us, met_more n ps _ us h, final_more n up todo' _ vs h')
+
+  -- The answers of a piece join those that were there.
+  put_back : (n : ℕ) (up : List Frame) (xs xs' : List (List ℕ)) (done us vs : List ℕ)
+      → All2 (Ans (julia body n) m) xs us
+      → Final n xs' (done ++ us) up vs
+      → Final n (xs ++ xs') done up vs
+  put_back n [] xs xs' done us vs a (ws, a', h) =
+      (us ++ ws, all2_append _ xs xs' us ws a a', h ∙ append_assoc done us ws)
+  put_back n (frame ps _ _ ∷ up) xs xs' done us vs a (ws, a', us', h, h') = (us ++ ws,
+      all2_append _ xs xs' us ws a a', us',
+      subst (λ y. Met body m n ps (L.back y) us') (append_assoc done us ws) h, h')
+
+  over_gives :
+      (n : ℕ) (ps : List Act) (us : List ℕ) → all_over ps ≡ some us → All2 (Gives body m n) ps us
+  over_gives n [] us h = subst (All2 (Gives body m n) []) (some_inj m h) tt
+  over_gives n (answered v ∷ ps) us h = go (λ vs. over_gives n ps vs) (all_over ps) refl h
+    where
+      go :
+          ((vs : List ℕ) → all_over ps ≡ some vs → All2 (Gives body m n) ps vs)
+          → (o : Option (List ℕ)) → all_over ps ≡ o
+          → elim o [ none ↦ none | some vs ↦ some (v ∷ vs) ] ≡ some us
+          → All2 (Gives body m n) (answered v ∷ ps) us
+      go ih none p h = absurd cc
+      go ih (some vs) p h =
+          subst (All2 (Gives body m n) (answered v ∷ ps)) (some_inj m h) (refl, ih vs p)
+  over_gives n (waiting _ _ _ ∷ ps) us h = absurd cc
+
+  settle_right :
+      (n : ℕ) (P : List ℕ → Type 0) (p : Piece) (todo : List (List ℕ)) (done : List ℕ)
+      (up : List Frame)
+      → Tells body m n P p
+      → Calm up
+      → Kept (settle body b L p todo done up)
+        × ((vs : List ℕ)
+            → Ends n (settle body b L p todo done up) vs
+            → (us : List ℕ) × P us × Final n todo (done ++ us) up vs)
+  settle_right n P (broke m') todo done up h c = (h, λ vs x. absurd x)
+  settle_right n P (piece ps m') todo done up (h, q, t) c = go (all_over ps) refl
+    where
+      go : (o : Option (List ℕ))
+          → all_over ps ≡ o
+          → Kept (elim o [
+            | some vs ↦ running todo (done ++ vs) up m'
+            | none ↦ running (L.lay (all_calls ps)) [] (frame ps todo done ∷ up) m'
+          ])
+            × ((vs : List ℕ)
+                → Ends n
+                    (elim o [
+                      | some vs ↦ running todo (done ++ vs) up m'
+                      | none ↦ running (L.lay (all_calls ps)) [] (frame ps todo done ∷ up) m'
+                    ])
+                    vs
+                → (us : List ℕ) × P us × Final n todo (done ++ us) up vs)
+      go (some us) p = ((h, c), λ vs x. (us, t us (over_gives n ps us p), x))
+      go none p = ((h, (q, c)),
+          λ vs (ws, a, us, met, x). (us,
+            t us (met_gives body m n ps (L.back ws) us (fair.home _ (all_calls ps) ws a) met), x))
+
+  step_right :
+      quiet body ≡ true
+      → (n : ℕ) (s : Machine) → Kept s
+      → Kept (step body b L s) × ((vs : List ℕ) → Ends n (step body b L s) vs → Ends (suc n) s vs)
+  step_right h n (answers ws m') k = (k, λ vs x. x)
+  step_right h n (fallback m') k = (k, λ vs x. x)
+  step_right h n (running [] done [] m') (k, _) =
+      (k, λ vs x. ([], tt, sym x ∙ sym (append-nil done)))
+  step_right h n (running [] done (frame ps todo done' ∷ up) m') (k, (q, c)) =
+      let (kept, back) =
+        settle_right n (Met body m n ps (L.back done)) (join m' ps (L.back done)) todo done' up
+          (subst (λ y. Tells body m n (Met body m n ps (L.back done)) (join y ps (L.back done)))
+            (sym k) (join_right body m n ps q (L.back done)))
+          c in
+      (kept,
+        λ vs x.
+          let (us, met, x') = back vs x in
+          ([], tt, us,
+            met_more n ps _ us
+              (subst (λ y. Met body m n ps (L.back y) us) (sym (append-nil done)) met),
+            final_more n up todo (done' ++ us) vs x'))
+  step_right h n (running (x ∷ xs) done up m') (k, c) =
+      let now = take b (x ∷ xs) in
+      let later = drop b (x ∷ xs) in
+      let (kept, back) =
+        settle_right n (All2 (Ans (julia body (suc n)) m) now) (start body m' now) later done up
+          (subst (λ y. Tells body m n (All2 (Ans (julia body (suc n)) m) now) (start body y now))
+            (sym k) (start_right body m h n now))
+          c in
+      (kept,
+        λ vs z.
+          let (us, a, z') = back vs z in
+          subst (λ y. Final (suc n) y done up vs) (take-append-drop b (x ∷ xs))
+            (put_back (suc n) up now later done us vs a (final_more n up later (done ++ us) vs z')))
+
+  moves_right :
+      quiet body ≡ true
+      → (k : ℕ) (s : Machine) → Kept s
+      → Kept (moves body b L k s) × ((vs : List ℕ) → Ends 0 (moves body b L k s) vs → Ends k s vs)
+  moves_right h zero s q = (q, λ vs x. x)
+  moves_right h (suc k) s q =
+      let (q₁, f) = step_right h k s q in
+      let (q₂, g) = moves_right h k (step body b L s) q₁ in (q₂, λ vs x. f vs (g vs x))
+
+-- ---- The theorems
+
+all_of : (body : Code) (m : Mem) (n : ℕ) (xs : List (List ℕ)) (vs : List ℕ)
+    → All2 (Ans (julia body n) m) xs vs
+    → julia_all body n xs m ≡ gives vs m
+all_of body m n [] [] a = refl
+all_of body m n [] (_ ∷ _) a = absurd a
+all_of body m n (_ ∷ _) [] a = absurd a
+all_of body m n (x ∷ xs) (v ∷ vs) (h, a) = rw (h, all_of body m n xs vs a) refl
+
+-- If the frame machine answers, memory is as it was and Julia's order gives the same answers in the same order, whatever the block, the layout and the budget.
+-- `budget` moves never go deeper than `budget` calls, so any fuel from there on will do.
+pub frames_are_julia : (body : Code) (b : ℕ) (L : Layout)
+    → Fair L
+    → quiet body ≡ true
+    → (budget : ℕ) (xs : List (List ℕ)) (m m' : Mem) (vs : List ℕ)
+    → by_frames body b L budget xs m ≡ answers vs m'
+    → (m' ≡ m) × ((n : ℕ) → budget ≤ n → julia_all body n xs m ≡ gives vs m)
+frames_are_julia body b L fair h budget xs m m' vs =
+    let (kept, back) = moves_right body m b L fair h budget (running xs [] [] m) (refl, tt) in
+    go (moves body b L budget (running xs [] [] m)) kept back
+  where
+    go : (s : Machine)
+        → Kept body m b L fair s
+        → ((ws : List ℕ)
+            → Ends body m b L fair 0 s ws
+            → Ends body m b L fair budget (running xs [] [] m) ws)
+        → stopped body b L s ≡ answers vs m'
+        → (m' ≡ m) × ((n : ℕ) → budget ≤ n → julia_all body n xs m ≡ gives vs m)
+    go (running _ _ _ _) k f p = absurd cc
+    go (fallback _) k f p = absurd cc
+    go (answers ws m₁) k f p =
+        let (vs', a, q) = f ws refl in
+        let same : ws ≡ vs = cc in
+        let kept : m₁ ≡ m' = cc in
+        (sym kept ∙ k,
+          λ n more. sym (
+            subst (λ o. Below o (julia_all body n xs m))
+              (all_of body m budget xs vs' a ∙ ap (λ y. gives y m) (sym q ∙ same))
+              (fuel_only_adds body budget n more xs m)))
+
+-- When the frame machine gives up, memory is as it was, so Julia's order can start again.
+pub fallback_is_clean : (body : Code) (b : ℕ) (L : Layout)
+    → Fair L
+    → quiet body ≡ true
+    → (budget : ℕ) (xs : List (List ℕ)) (m m' : Mem) → by_frames body b L budget xs m ≡ fallback m'
+    → m' ≡ m
+fallback_is_clean body b L fair h budget xs m m' =
+    go (moves body b L budget (running xs [] [] m))
+      (moves_right body m b L fair h budget (running xs [] [] m) (refl, tt)).0
+  where
+    go : (s : Machine) → Kept body m b L fair s → stopped body b L s ≡ fallback m' → m' ≡ m
+    go (running _ _ _ m₁) (k, _) p = let q : m₁ ≡ m' = cc in sym q ∙ k
+    go (fallback m₁) k p = let q : m₁ ≡ m' = cc in sym q ∙ k
+    go (answers _ _) k p = absurd cc
+
+-- THE THEOREM. The engine (frames, and on a fallback Julia's order) IS Julia's order: the same answers, the same first error, the same memory, and it ends when Julia's order ends.
+pub engine_is_julia : (body : Code) (b : ℕ) (L : Layout)
+    → Fair L
+    → quiet body ≡ true
+    → (budget n : ℕ) → budget ≤ n
+    → (xs : List (List ℕ)) (m : Mem) → engine body b L budget n xs m ≡ julia_all body n xs m
+engine_is_julia body b L fair h budget n more xs m = go (by_frames body b L budget xs m) refl
+  where
+    go : (s : Machine)
+        → by_frames body b L budget xs m ≡ s
+        → otherwise body b L (julia_all body n xs) s ≡ julia_all body n xs m
+    go (running _ _ _ m') p = absurd (never (moves body b L budget (running xs [] [] m)) p)
+      where
+        never : (s : Machine) {todo : List (List ℕ)} {done : List ℕ} {up : List Frame} {m' : Mem}
+            → stopped body b L s ≡ running todo done up m'
+            → ⊥
+        never (running _ _ _ _) p = absurd cc
+        never (answers _ _) p = absurd cc
+        never (fallback _) p = absurd cc
+    go (answers vs m') p =
+        let (q, r) = frames_are_julia body b L fair h budget xs m m' vs p in
+        ap (gives vs) q ∙ sym (r n more)
+    go (fallback m') p =
+        ap (julia_all body n xs) (fallback_is_clean body b L fair h budget xs m m' p)

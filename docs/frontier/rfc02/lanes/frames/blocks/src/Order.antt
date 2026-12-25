@@ -1,0 +1,558 @@
+-- One finished run without a race decides every order.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from std.Bool use Bool, cond, false, true
+from std.HLevel use Discrete
+from std.Logic use inl, inr, ite, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub either : Bool → Bool → Bool
+either true b = true
+either false b = b
+
+-- A system: at each moment a task has at most one move that it is ready to make, and that move is data, an event.
+pub record System : Type 1 where
+  pub State : Type 0
+  pub Task : Type 0
+  pub Event : Type 0
+  pub same : Discrete Task
+  pub ready : State → Task → Option Event
+  pub go : State → Task → State
+  -- The footprint: which two events must not change places, whom an event starts, and for whose end it waits.
+  pub clash : Event → Event → Bool
+  pub starts : Event → Option Task
+  pub waits : Event → Option Task
+  pub Ended : State → Task → Type 0
+  -- What another task does never changes the move I am ready to make.
+  pub steady : (s : State) (j k : Task) (e f : Event)
+      → j ≢ k
+      → ready s j ≡ some e
+      → ready s k ≡ some f
+      → ready (go s k) j ≡ some e
+  -- Two moves that don't clash may change places.
+  pub commute : (s : State) (j k : Task) (e f : Event)
+      → j ≢ k
+      → ready s j ≡ some e
+      → ready s k ≡ some f
+      → clash f e ≡ false
+      → go (go s k) j ≡ go (go s j) k
+  pub clash_sym : (e f : Event) → clash f e ≡ false → clash e f ≡ false
+  pub ended_still : (s : State) (k : Task) (e : Event) → Ended s k → ready s k ≡ some e → ⊥
+  pub waits_ended :
+      (s : State) (j u : Task) (e : Event) → ready s j ≡ some e → waits e ≡ some u → Ended s u
+  pub starts_idle : (s : State) (k c : Task) (f e : Event)
+      → ready s k ≡ some f
+      → starts f ≡ some c
+      → ready s c ≡ some e
+      → ⊥
+  pub starts_new :
+      (s : State) (k c : Task) (f : Event) → ready s k ≡ some f → starts f ≡ some c → Ended s c → ⊥
+
+mod _ (S : System) where
+  pub data Run : S.State → ℕ → S.State → Type 0 where
+    stay : {s : S.State} → Run s zero s
+    move : {s m t : S.State} {n : ℕ} (k : S.Task) (e : S.Event)
+        → S.ready s k ≡ some e
+        → S.go s k ≡ m
+        → Run m n t
+        → Run s (suc n) t
+
+  abbrev pub Stuck : S.State → Type 0
+  Stuck t = (k : S.Task) (e : S.Event) → S.ready t k ≡ some e → ⊥
+
+  -- The tasks whose future moves come after a given event, whatever the order. It grows along the run.
+  abbrev pub After : Type 0
+  After = S.Task → Bool
+
+  abbrev pub is : S.Task → S.Task → Bool
+  is i j = ite (S.same i j) true false
+
+  abbrev pub names : Option S.Task → S.Task → Bool
+  names none i = false
+  names (some c) i = is i c
+
+  abbrev pub grow : S.Task → S.Event → After → After
+  grow k e D i = either (D i) (either (is i k) (names (S.starts e) i))
+
+  abbrev pub holds : After → Option S.Task → Bool
+  holds D none = false
+  holds D (some u) = D u
+
+  abbrev pub hit : After → S.Task → S.Event → Bool
+  hit D k e = either (D k) (holds D (S.waits e))
+
+  abbrev pub nobody : After
+  nobody i = false
+
+  -- No later event clashes with `f`, unless it comes after `f` in every order.
+  abbrev pub Apart : {s t : S.State} {n : ℕ} → S.Event → After → Run s n t → Type 0
+  Apart f D stay = Unit {0}
+  Apart f D (move k e _ _ r) =
+      cond (hit D k e) (Apart f (grow k e D) r) ((S.clash f e ≡ false) × Apart f D r)
+
+  -- No race: checked along one run, at each event.
+  abbrev pub Free : {s t : S.State} {n : ℕ} → Run s n t → Type 0
+  Free stay = Unit {0}
+  Free (move k e _ _ r) = Apart e (grow k e nobody) r × Free r
+
+  some_inj : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+  some_inj p = cc
+
+  either_no : (a b : Bool) → either a b ≡ false → (a ≡ false) × (b ≡ false)
+  either_no true b p = absurd cc
+  either_no false b p = (refl, p)
+
+  either_both : (a b : Bool) → a ≡ false → b ≡ false → either a b ≡ false
+  either_both a b p q = rw (p, q) refl
+
+  apart_no : (i j : S.Task) → i ≢ j → is i j ≡ false
+  apart_no i j n = go (S.same i j)
+    where
+      go : (d : Dec (i ≡ j)) → ite d true false ≡ false
+      go (yes p) = absurd (n p)
+      go (no _) = refl
+
+  -- A move that is ready can't come to depend on an event made after it was ready.
+  clear : (s : S.State) (j k : S.Task) (e f : S.Event) (D : After)
+      → j ≢ k
+      → S.ready s j ≡ some e
+      → S.ready s k ≡ some f
+      → hit D j e ≡ false
+      → hit (grow k f D) j e ≡ false
+  clear s j k e f D n pj pk h = either_both _ _ mine (theirs (S.waits e) refl (either_no _ _ h).1)
+    where
+      new : (o : Option S.Task)
+          → S.starts f ≡ o
+          → (i : S.Task) → ((c : S.Task) → S.starts f ≡ some c → i ≢ c)
+          → names o i ≡ false
+      new none p i g = refl
+      new (some c) p i g = apart_no i c (g c p)
+
+      mine : grow k f D j ≡ false
+      mine = either_both _ _ (either_no _ _ h).0 (
+          either_both _ _ (apart_no j k n) (
+            new (S.starts f) refl j
+              λ c p q. S.starts_idle s k c f e pk p (subst (λ x. S.ready s x ≡ some e) q pj)))
+
+      theirs :
+          (o : Option S.Task) → S.waits e ≡ o → holds D o ≡ false → holds (grow k f D) o ≡ false
+      theirs none p g = refl
+      theirs (some u) p g = either_both _ _ g (
+          either_both _ _
+            (apart_no u k
+              λ q. S.ended_still s k f (subst (S.Ended s) q (S.waits_ended s j u e pj p)) pk)
+            (new (S.starts f) refl u λ c p' q.
+              S.starts_new s k c f pk p' (subst (S.Ended s) q (S.waits_ended s j u e pj p))))
+
+  event_is : {s : S.State} {j k : S.Task} {e e' : S.Event}
+      → S.ready s j ≡ some e
+      → S.ready s k ≡ some e'
+      → j ≡ k
+      → e' ≡ e
+  event_is {s} p pk q = some_inj (sym pk ∙ subst (λ x. S.ready s x ≡ some _) q p)
+
+  still : {s m : S.State} {j k : S.Task} {e e' : S.Event}
+      → S.ready s j ≡ some e
+      → S.ready s k ≡ some e'
+      → S.go s k ≡ m
+      → j ≢ k
+      → S.ready m j ≡ some e
+  still {s} {j = j} {k} {e} {e'} p pk g n =
+      subst (λ x. S.ready x j ≡ some e) g (S.steady s j k e e' n p pk)
+
+  -- At `j`'s own turn: it wasn't dependent, so the run has compared the two events.
+  own_turn :
+      {s m t : S.State} {n : ℕ} {j k : S.Task} {e e' : S.Event} (f : S.Event) (D : After)
+      (r : Run m n t)
+      → e' ≡ e
+      → j ≡ k
+      → hit D j e ≡ false
+      → cond (hit D k e') (Apart f (grow k e' D) r) ((S.clash f e' ≡ false) × Apart f D r)
+      → (S.clash f e ≡ false) × Apart f D r
+  own_turn {j = j} {k} {e} {e'} f D r p q h a =
+      let first : hit D k e' ≡ false = subst (λ x. hit D x e' ≡ false) q (rw p h) in
+      let a' : (S.clash f e' ≡ false) × Apart f D r =
+        subst (λ b. cond b (Apart f (grow k e' D) r) ((S.clash f e' ≡ false) × Apart f D r)) first
+          a in
+      (subst (λ x. S.clash f x ≡ false) p a'.0, a'.1)
+
+  -- `j` moves somewhere in this run.
+  abbrev pub Turn : {s t : S.State} {n : ℕ} → S.Task → Run s n t → Type 0
+  Turn j stay = ⊥
+  Turn j (move k _ _ _ r) = (j ≡ k) ⊎ Turn j r
+
+  -- In a finished run, whoever is ready gets a turn.
+  pub gets_turn : {s t : S.State} {n : ℕ} (j : S.Task) (e : S.Event) (r : Run s n t)
+      → Stuck t
+      → S.ready s j ≡ some e
+      → Turn j r
+  gets_turn j e stay end p = absurd (end j e p)
+  gets_turn {s = s} j e (move {m = m} k e' pk g r) end p = go (S.same j k) (gets_turn j e r end)
+    where
+      go : Dec (j ≡ k) → (S.ready m j ≡ some e → Turn j r) → (j ≡ k) ⊎ Turn j r
+      go (yes q) ih = inl q
+      go (no n) ih = inr (ih (still p pk g n))
+
+  elsewhere : {A B : Type 0} → A ⊎ B → ¬ A → B
+  elsewhere (inl a) n = absurd (n a)
+  elsewhere (inr b) n = b
+
+  -- What was ready at the start has been compared with `f` by the time of its turn.
+  pending :
+      {s t : S.State} {n : ℕ} (f : S.Event) (D : After) (j : S.Task) (e : S.Event) (r : Run s n t)
+      → Turn j r
+      → S.ready s j ≡ some e
+      → hit D j e ≡ false
+      → Apart f D r
+      → S.clash f e ≡ false
+  pending f D j e stay w p h a = absurd w
+  pending {s = s} f D j e (move {m = m} k e' pk g r) w p h a =
+      go (S.same j k) (λ D' w'. pending f D' j e r w') (hit D k e') refl a
+    where
+      go :
+          Dec (j ≡ k)
+          → ((D' : After)
+              → Turn j r
+              → S.ready m j ≡ some e
+              → hit D' j e ≡ false
+              → Apart f D' r
+              → S.clash f e ≡ false)
+          → (b : Bool) → hit D k e' ≡ b
+          → cond b (Apart f (grow k e' D) r) ((S.clash f e' ≡ false) × Apart f D r)
+          → S.clash f e ≡ false
+      go (yes q) ih b eb a' =
+          (own_turn {s = s} f D r (event_is p pk q) q h (subst (λ x. cond x _ _) (sym eb) a')).0
+      go (no n) ih true eb a' =
+          ih (grow k e' D) (elsewhere w n) (still p pk g n) (clear s j k e e' D n p pk h) a'
+      go (no n) ih false eb a' = ih D (elsewhere w n) (still p pk g n) h a'.1
+
+  -- If `j` was already dependent, its early move changes nothing for the others, who can't depend on it yet.
+  same_hit : (s : S.State) (j k : S.Task) (e f : S.Event) (D : After)
+      → j ≢ k
+      → S.ready s j ≡ some e
+      → S.ready s k ≡ some f
+      → hit (grow j e D) k f ≡ hit D k f
+  same_hit s j k e f D n pj pk =
+      ap (λ b. either b (holds (grow j e D) (S.waits f))) (drop (D k) mine)
+      ∙ ap (either (D k)) (theirs (S.waits f) refl)
+    where
+      drop : (a : Bool) {b : Bool} → b ≡ false → either a b ≡ a
+      drop true q = refl
+      drop false q = q
+
+      new : (o : Option S.Task)
+          → S.starts e ≡ o
+          → (i : S.Task) → ((c : S.Task) → S.starts e ≡ some c → i ≢ c)
+          → names o i ≡ false
+      new none p i g = refl
+      new (some c) p i g = apart_no i c (g c p)
+
+      mine : either (is k j) (names (S.starts e) k) ≡ false
+      mine = either_both _ _ (apart_no k j λ q. n (sym q)) (
+          new (S.starts e) refl k
+            λ c p q. S.starts_idle s j c e f pj p (subst (λ x. S.ready s x ≡ some f) q pk))
+
+      theirs : (o : Option S.Task) → S.waits f ≡ o → holds (grow j e D) o ≡ holds D o
+      theirs none p = refl
+      theirs (some u) p = drop (D u) (
+          either_both _ _
+            (apart_no u j
+              λ q. S.ended_still s j e (subst (S.Ended s) q (S.waits_ended s k u f pk p)) pj)
+            (new (S.starts e) refl u λ c p' q.
+              S.starts_new s j c e pj p' (subst (S.Ended s) q (S.waits_ended s k u f pk p))))
+
+  grow_swap :
+      (j k : S.Task) (e f : S.Event) (D : After) → grow j e (grow k f D) ≡ grow k f (grow j e D)
+  grow_swap j k e f D = fun_ext λ i.
+      go (D i) (either (is i k) (names (S.starts f) i)) (either (is i j) (names (S.starts e) i))
+    where
+      go : (a b c : Bool) → either (either a b) c ≡ either (either a c) b
+      go true b c = refl
+      go false true true = refl
+      go false true false = refl
+      go false false true = refl
+      go false false false = refl
+
+  abbrev tally : S.Task → S.Task → ℕ → ℕ
+  tally i k n = cond (is i k) (suc n) n
+
+  -- How often `i` moves.
+  abbrev pub count : {s t : S.State} {n : ℕ} → S.Task → Run s n t → ℕ
+  count i stay = zero
+  count i (move k _ _ _ r) = tally i k (count i r)
+
+  tally_swap : (i j k : S.Task) (n : ℕ) → tally i j (tally i k n) ≡ tally i k (tally i j n)
+  tally_swap i j k n = go (is i j) (is i k)
+    where
+      go : (a b : Bool)
+          → cond a (suc (cond b (suc n) n)) (cond b (suc n) n)
+            ≡ cond b (suc (cond a (suc n) n)) (cond a (suc n) n)
+      go true true = refl
+      go true false = refl
+      go false true = refl
+      go false false = refl
+
+  -- The same run with `j`'s next move made first.
+  record Front {s t : S.State} {n : ℕ} (r : Run s (suc n) t) (j : S.Task) (e : S.Event)
+      : Type 0 where
+    to : S.State
+    there : S.go s j ≡ to
+    rest : Run to n t
+    free : Free rest
+    behind : Apart e (grow j e nobody) rest
+    keep : (f : S.Event) (D : After) → hit D j e ≡ false → Apart f D r → Apart f D rest
+    keep_after :
+        (f : S.Event) (D : After) → hit D j e ≡ true → Apart f D r → Apart f (grow j e D) rest
+    counts : (i : S.Task) → count i r ≡ tally i j (count i rest)
+
+  holds_nobody : (o : Option S.Task) → holds nobody o ≡ false
+  holds_nobody none = refl
+  holds_nobody (some u) = refl
+
+  choose : {P Q P' Q' : Type 0} (b : Bool)
+      → (b ≡ true → P → P')
+      → (b ≡ false → Q → Q')
+      → cond b P Q
+      → cond b P' Q'
+  choose true x y = x refl
+  choose false x y = y refl
+
+  no_turn : {s t : S.State} {j : S.Task} (r : Run s zero t) → Turn j r → ⊥
+  no_turn stay w = w
+
+  -- `j` moves first anyway.
+  front_now :
+      {s m t : S.State} {n : ℕ} (j k : S.Task) (e e' : S.Event) (pk : S.ready s k ≡ some e')
+      (g : S.go s k ≡ m) (r : Run m n t)
+      → S.ready s j ≡ some e
+      → j ≡ k
+      → Free (move k e' pk g r)
+      → Front (move k e' pk g r) j e
+  front_now {s} {m} j k e e' pk g r p q free =
+      let ev : e' ≡ e = event_is p pk q in
+      let same_grow : (D : After) → grow k e' D ≡ grow j e D = λ D. rw (ev, sym q) refl in
+      record {
+        to = m;
+        there = ap (S.go s) q ∙ g;
+        rest = r;
+        free = free.1;
+        behind =
+            subst (λ D. Apart e D r) (same_grow nobody)
+              (subst (λ x. Apart x (grow k e' nobody) r) ev free.0);
+        keep = λ f D h a. (own_turn {s = s} f D r ev q h a).1;
+        keep_after = λ f D h a.
+            let first : hit D k e' ≡ true = subst (λ x. hit D x e' ≡ true) q (rw ev h) in
+            subst (λ E. Apart f E r) (same_grow D)
+              (subst (λ b. cond b (Apart f (grow k e' D) r) ((S.clash f e' ≡ false) × Apart f D r))
+                first a);
+        counts = λ i. rw q refl;
+      }
+
+  -- `k` moves first, and `j`'s move passes it by.
+  front_later :
+      {s m t : S.State} {n : ℕ} (j k : S.Task) (e e' : S.Event) (pk : S.ready s k ≡ some e')
+      (g : S.go s k ≡ m) (r : Run m (suc n) t)
+      → S.ready s j ≡ some e
+      → j ≢ k
+      → Turn j r
+      → Free (move k e' pk g r)
+      → Front r j e
+      → Front (move k e' pk g r) j e
+  front_later {s} {m} j k e e' pk g r p ne w free ih = record {
+    to = S.go s j;
+    there = refl;
+    rest =
+        move k e' (S.steady s k j e' e (λ q. ne (sym q)) pk p)
+          (sym (S.commute s j k e e' ne p pk calm) ∙ ap (λ x. S.go x j) g ∙ ih.there) ih.rest;
+    free = (ih.keep e' (grow k e' nobody) lone free.0, ih.free);
+    behind =
+        subst
+          (λ b.
+            cond b (Apart e (grow k e' (grow j e nobody)) ih.rest)
+              ((S.clash e e' ≡ false) × Apart e (grow j e nobody) ih.rest))
+          (sym (same_hit s j k e e' nobody ne p pk ∙ holds_nobody (S.waits e')))
+          (S.clash_sym e e' calm, ih.behind);
+    keep = λ f D h.
+        choose (hit D k e') (λ _. ih.keep f (grow k e' D) (clear s j k e e' D ne p pk h))
+          λ _ a. (a.0, ih.keep f D h a.1);
+    keep_after = λ f D h a.
+        subst
+          (λ b.
+            cond b (Apart f (grow k e' (grow j e D)) ih.rest)
+              ((S.clash f e' ≡ false) × Apart f (grow j e D) ih.rest))
+          (sym (same_hit s j k e e' D ne p pk))
+          (choose (hit D k e')
+            (λ _ a'.
+              subst (λ E. Apart f E ih.rest) (grow_swap j k e e' D)
+                (ih.keep_after f (grow k e' D) (grown D h) a'))
+            (λ _ a'. (a'.0, ih.keep_after f D h a'.1)) a);
+    counts = λ i. ap (tally i k) (ih.counts i) ∙ tally_swap i k j (count i ih.rest);
+  }
+    where
+      lone : hit (grow k e' nobody) j e ≡ false
+      lone = clear s j k e e' nobody ne p pk (holds_nobody (S.waits e))
+
+      calm : S.clash e' e ≡ false
+      calm = pending e' (grow k e' nobody) j e r w (still p pk g ne) lone free.0
+
+      grown : (D : After) → hit D j e ≡ true → hit (grow k e' D) j e ≡ true
+      grown D h = go (D j) (S.waits e) h
+        where
+          go : (a : Bool) (o : Option S.Task)
+              → either a (holds D o) ≡ true
+              → {x : Bool} → either (either a x) (holds (grow k e' D) o) ≡ true
+          go true o h = refl
+          go false none h = absurd cc
+          go false (some u) h {x} = rw h (last x)
+            where
+              last : (x : Bool) → either x true ≡ true
+              last true = refl
+              last false = refl
+
+  front : (n : ℕ) {s t : S.State} (j : S.Task) (e : S.Event) (r : Run s (suc n) t)
+      → Turn j r
+      → S.ready s j ≡ some e
+      → Free r
+      → Front r j e
+  front zero {s} j e (move k e' pk g r) w p free = go (S.same j k)
+    where
+      go : Dec (j ≡ k) → Front (move k e' pk g r) j e
+      go (yes q) = front_now j k e e' pk g r p q free
+      go (no ne) = absurd (no_turn r (elsewhere w ne))
+  front (suc n) {s} j e (move {m = m} k e' pk g r) w p free =
+      go (S.same j k) λ w' p'. front n j e r w' p' free.1
+    where
+      go :
+          Dec (j ≡ k)
+          → (Turn j r → S.ready m j ≡ some e → Front r j e)
+          → Front (move k e' pk g r) j e
+      go (yes q) ih = front_now j k e e' pk g r p q free
+      go (no ne) ih =
+          front_later j k e e' pk g r p ne (elsewhere w ne) free
+            (ih (elsewhere w ne) (still p pk g ne))
+
+  tally_inj : (i j : S.Task) {a b : ℕ} → tally i j a ≡ tally i j b → a ≡ b
+  tally_inj i j {a} {b} h = go (is i j) h
+    where
+      go : (c : Bool) → cond c (suc a) a ≡ cond c (suc b) b → a ≡ b
+      go true h = omega h
+      go false h = h
+
+  is_self : (i : S.Task) → is i i ≡ true
+  is_self i = go (S.same i i)
+    where
+      go : (d : Dec (i ≡ i)) → ite d true false ≡ true
+      go (yes _) = refl
+      go (no n) = absurd (n refl)
+
+  counted :
+      {s t : S.State} {n : ℕ} (i : S.Task) (c : ℕ) (r : Run s n t) → count i r ≡ suc c → Turn i r
+  counted i c stay h = absurd omega
+  counted i c (move k _ _ _ r) h = go (S.same i k) h (counted i c r)
+    where
+      go : (d : Dec (i ≡ k))
+          → cond (ite d true false) (suc (count i r)) (count i r) ≡ suc c
+          → (count i r ≡ suc c → Turn i r)
+          → (i ≡ k) ⊎ Turn i r
+      go (yes q) h ih = inl q
+      go (no _) h ih = inr (ih h)
+
+  -- THE THEOREM, at any moment. If a run has had no race so far, every other order of the same moves is in the same state now, and had none either.
+  pub same_moves : {s' u : S.State} {m : ℕ} (q : Run s' m u) {s t : S.State} {n : ℕ} (r : Run s n t)
+      → Free r
+      → s ≡ s'
+      → ((i : S.Task) → count i r ≡ count i q)
+      → (u ≡ t) × Free q × ((f : S.Event) (D : After) → Apart f D r → Apart f D q)
+  same_moves stay stay free e c = (sym e, tt, λ f D a. a)
+  same_moves stay (move k _ _ _ r) free e c =
+      absurd
+        let h : suc (count k r) ≡ 0 =
+            subst (λ b. cond b (suc (count k r)) (count k r) ≡ 0) (is_self k) (c k) in
+          omega h
+  same_moves (move j e' p g q) stay free e c =
+      absurd
+        let h : 0 ≡ suc (count j q) =
+            subst (λ b. 0 ≡ cond b (suc (count j q)) (count j q)) (is_self j) (c j) in
+          omega h
+  same_moves (move j e' p g q) {s} {n = suc n} (move k f pk gk r) free e c =
+      let whole : Run s (suc n) _ = move k f pk gk r in
+      let w : Turn j whole =
+        counted j (count j q) whole
+          (c j ∙ ap (λ b. cond b (suc (count j q)) (count j q)) (is_self j)) in
+      let ready_j : S.ready s j ≡ some e' = subst (λ x. S.ready x j ≡ some e') (sym e) p in
+      let F : Front whole j e' = front n j e' whole w ready_j free in
+      let (same, free', apart') =
+        same_moves q F.rest F.free (sym F.there ∙ ap (λ x. S.go x j) e ∙ g)
+          λ i. tally_inj i j (sym (F.counts i) ∙ c i) in
+      (same, (apart' e' (grow j e' nobody) F.behind, free'),
+        λ f' D a. go f' D F apart' w ready_j a (hit D j e') refl)
+    where
+      go : (f' : S.Event) (D : After) (F : Front (move k f pk gk r) j e')
+          → ((f'' : S.Event) (D' : After) → Apart f'' D' F.rest → Apart f'' D' q)
+          → Turn j (move k f pk gk r)
+          → S.ready s j ≡ some e'
+          → Apart f' D (move k f pk gk r)
+          → (b : Bool) → hit D j e' ≡ b
+          → cond b (Apart f' (grow j e' D) q) ((S.clash f' e' ≡ false) × Apart f' D q)
+      go f' D F to w y a true h = to f' (grow j e' D) (F.keep_after f' D h a)
+      go f' D F to w y a false h =
+          (pending f' D j e' (move k f pk gk r) w y h a, to f' D (F.keep f' D h a))
+
+  -- However a run was begun, it can be finished: at the same end, in the moves that are left, and without a race.
+  pub any_order : {s' u : S.State} {m : ℕ} (q : Run s' m u) {s t : S.State} {n : ℕ} (r : Run s n t)
+      → Stuck t
+      → Free r
+      → s ≡ s'
+      → (l : ℕ) × (n ≡ m + l)
+        × (r' : Run u l t) × Free r'
+        × ((i : S.Task) → count i r ≡ count i q + count i r')
+  any_order stay {t = t} {n} r end free e =
+      let (r', free', c) =
+        subst (λ x. (r' : Run x n t) × Free r' × ((i : S.Task) → count i r ≡ count i r')) e
+          (r, free, λ i. refl) in
+      (n, omega, r', free', λ i. omega (c i))
+  any_order (move j e' p g q) stay end free e =
+      absurd (end j e' (subst (λ x. S.ready x j ≡ some e') (sym e) p))
+  any_order (move j e' p g q) {s} {n = suc n} (move k f pk gk r) end free e =
+      let ready_j : S.ready s j ≡ some e' = subst (λ x. S.ready x j ≡ some e') (sym e) p in
+      let whole : Run s (suc n) _ = move k f pk gk r in
+      let F : Front whole j e' =
+        front n j e' whole (gets_turn j e' whole end ready_j) ready_j free in
+      let (l, el, r', free', c) =
+        any_order q F.rest end F.free (sym F.there ∙ ap (λ x. S.go x j) e ∙ g) in
+      (l, omega el, r', free',
+        λ i. F.counts i ∙ ap (tally i j) (c i) ∙ spread (is i j) (count i q) (count i r'))
+    where
+      spread : (b : Bool) (x y : ℕ) → cond b (suc (x + y)) (x + y) ≡ cond b (suc x) x + y
+      spread true x y = omega
+      spread false x y = refl
+
+  -- THE THEOREM, for finished runs. One of them without a race decides every order: the same end, after the same number of moves, and no race.
+  pub one_run_decides : {s t u : S.State} {n m : ℕ} (r : Run s n t)
+      → Stuck t
+      → Free r
+      → (q : Run s m u) → Stuck u
+      → (u ≡ t) × (m ≡ n) × Free q
+  one_run_decides {s} {t} {u} {n} {m} r end free q end' = go (any_order q r end free refl)
+    where
+      go :
+          (l : ℕ) × (n ≡ m + l)
+            × (r' : Run u l t) × Free r'
+            × ((i : S.Task) → count i r ≡ count i q + count i r')
+          → (u ≡ t) × (m ≡ n) × Free q
+      go (zero, el, r', _, c) =
+          let (same, free', _) = same_moves q r free refl λ i. c i ∙ omega (none_left r' i) in
+          (same, omega el, free')
+        where
+          none_left : {a b : S.State} (r : Run a zero b) (i : S.Task) → count i r ≡ 0
+          none_left stay i = refl
+      go (suc l, el, r', _, _) = absurd (moves r')
+        where
+          moves : Run u (suc l) t → ⊥
+          moves (move k e p _ _) = end' k e p
+
+  -- And no order goes on for longer.
+  pub no_order_is_longer :
+      {s t u : S.State} {n m : ℕ} (r : Run s n t) → Stuck t → Free r → Run s m u → m ≤ n
+  no_order_is_longer {n = n} {m} r end free q =
+      let (l, el, _, _, _) = any_order q r end free refl in omega el

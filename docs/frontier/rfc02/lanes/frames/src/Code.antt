@@ -1,0 +1,148 @@
+-- One recursive function, close to lowered code; Julia's order of running it; and the check that is read off the code once.
+from Prim.Native.Nat use suc, zero, ℕ
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+
+-- Values, addresses, errors and register names are all numbers. A register that nobody wrote holds 0.
+abbrev pub Reg : Type 0
+Reg = ℕ
+
+abbrev pub Regs : Type 0
+Regs = ℕ → ℕ
+
+abbrev pub Mem : Type 0
+Mem = ℕ → ℕ
+
+abbrev pub put : Regs → Reg → ℕ → Regs
+put e d v i = cond (eqb i d) v (e i)
+
+-- What an operation gives: a value, or an error with its number.
+pub data Got : Type 0 where
+  good : ℕ → Got
+  bad : ℕ → Got
+
+-- An operation that neither calls nor writes. The first kind is any function that may fail, as `div` does; the second reads memory.
+pub data Ins : Type 0 where
+  pure : (List ℕ → Got) → List Reg → Ins
+  load : Reg → Ins
+
+abbrev pub uses : Ins → List Reg
+uses (pure f rs) = rs
+uses (load a) = [ a ]
+
+abbrev pub exec : Mem → Regs → Ins → Got
+exec m e (pure f rs) = f (map e rs)
+exec m e (load a) = good (m (e a))
+
+-- One function is enough. For several that call each other, let argument 0 say which one is meant, and let the body branch on it (`Refused` does so).
+-- Then the check asks of ALL functions that can be reached that they don't write.
+-- A bounds check before a load is an operation of its own, which may fail.
+-- A body is a tree: straight code, and branches that don't meet again. `call` calls the function itself.
+pub data Code : Type 0 where
+  ret : Reg → Code
+  set : Reg → Ins → Code → Code
+  call : Reg → List Reg → Code → Code
+  store : Reg → Reg → Code → Code  -- the address, the value
+  branch : Reg → Code → Code → Code  -- the first if the register isn't 0
+
+-- ---- Julia's order
+
+-- `out` is no answer: the fuel, which bounds the depth of the calls, was too little. An error and an answer come with the memory as it is then.
+pub data Out (A : Type 0) : Type 0 where
+  out : Out A
+  throws : ℕ → Mem → Out A
+  gives : A → Mem → Out A
+
+abbrev pub then : {A B : Type 0} → Out A → (A → Mem → Out B) → Out B
+then out f = out
+then (throws x m) f = throws x m
+then (gives v m) f = f v m
+
+abbrev pub got : {A : Type 0} → Got → Mem → (ℕ → Out A) → Out A
+got (good v) m f = f v
+got (bad x) m f = throws x m
+
+-- `f` runs a call to its end before anything else goes on.
+abbrev pub run : (List ℕ → Mem → Out ℕ) → Code → Regs → Mem → Out ℕ
+run f (ret r) e m = gives (e r) m
+run f (set d i k) e m = got (exec m e i) m λ v. run f k (put e d v) m
+run f (call d rs k) e m = then (f (map e rs) m) λ v m'. run f k (put e d v) m'
+run f (store a v k) e m = run f k e (put m (e a) (e v))
+run f (branch c t u) e m = cond (eqb (e c) 0) (run f u e m) (run f t e m)
+
+-- An activation starts with its arguments in registers 0, 1, ..
+abbrev pub enter : List ℕ → Regs
+enter rs i = get_or rs i 0
+
+abbrev pub julia : Code → ℕ → List ℕ → Mem → Out ℕ
+julia body zero rs m = out
+julia body (suc n) rs m = run (julia body n) body (enter rs) m
+
+-- A block of elements: one after the other, and the first error ends it.
+abbrev pub julia_all : Code → ℕ → List (List ℕ) → Mem → Out (List ℕ)
+julia_all body n [] m = gives [] m
+julia_all body n (x ∷ xs) m =
+    then (julia body n x m) λ v m'. then (julia_all body n xs m') λ vs m''. gives (v ∷ vs) m''
+
+-- ---- What an activation has put off while calls are out, newest first: a call's answer, or an operation that needs one
+
+pub data Later : Type 0 where
+  asked : Reg → List ℕ → Later  -- where the answer goes, and the arguments
+  put_off : Reg → Ins → Later
+
+abbrev pub has : Reg → List Reg → Bool
+has r [] = false
+has r (x ∷ xs) = eqb r x || has r xs
+
+-- Will `r` still be written by what was put off? Will it still be read?
+abbrev pub waits : Reg → List Later → Bool
+waits r [] = false
+waits r (asked d _ ∷ l) = eqb r d || waits r l
+waits r (put_off d _ ∷ l) = eqb r d || waits r l
+
+abbrev pub wanted : Reg → List Later → Bool
+wanted r [] = false
+wanted r (asked _ _ ∷ l) = wanted r l
+wanted r (put_off _ i ∷ l) = has r (uses i) || wanted r l
+
+-- Asked before told: none of these registers waits for an answer.
+abbrev pub known : List Reg → List Later → Bool
+known [] l = true
+known (r ∷ rs) l = not (waits r l) && known rs l
+
+-- An operation may be done now, before the answers are here, if it needs none of them and nobody who was put off will miss it.
+-- In single-assignment code the last two always hold.
+abbrev pub early : Reg → Ins → List Later → Bool
+early d i l = known (uses i) l && (not (waits d l) && not (wanted d l))
+
+-- ---- The check
+
+-- Nobody writes.
+abbrev pub quiet : Code → Bool
+quiet (ret r) = true
+quiet (set d i k) = quiet k
+quiet (call d rs k) = quiet k
+quiet (store a v k) = false
+quiet (branch c t u) = quiet t && quiet u
+
+-- Neither writes nor calls.
+abbrev pub ends : Code → Bool
+ends (ret r) = true
+ends (set d i k) = ends k
+ends (call d rs k) = false
+ends (store a v k) = false
+ends (branch c t u) = ends t && ends u
+
+-- `gather l c`: with `l` put off so far, all calls on each path of `c` can join those that are out. Only registers count here, so `asked` gets no arguments.
+abbrev pub gather : List Later → Code → Bool
+gather l (ret r) = true
+gather l (set d i k) = cond (early d i l) (gather l k) (gather (put_off d i ∷ l) k)
+gather l (call d rs k) = known rs l && gather (asked d [] ∷ l) k
+gather l (store a v k) = false
+gather l (branch c t u) = cond (known [ c ] l) (gather l t && gather l u) (ends t && ends u)
+
+-- On every path, all calls may go into one frame.
+abbrev pub together : Code → Bool
+together c = gather [] c

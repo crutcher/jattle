@@ -1,0 +1,492 @@
+-- Machines that share a memory. A machine is ANY step function `act` on ANY private state `S`: what it holds (registers, a stack of
+-- callers, open handlers) is its own affair. It touches the shared world only by asking.
+from blocks.Order use System
+from std.Bool use Bool, false, true
+from std.HLevel use Discrete
+from std.Logic use if_neg, ite, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Act (Task Loc V A S : Type 0) : Type 0 where
+  ends : A → Act Task Loc V A S  -- with its answer; `A` can say that it threw
+  quiet : S → Act Task Loc V A S  -- registers, calls, returns, handlers
+  load : Loc → (V → S) → Act Task Loc V A S
+  store : Loc → V → S → Act Task Loc V A S
+  spawn : Task → S → S → Act Task Loc V A S  -- the child's name, the child, and how I go on
+  fetch : Task → (A → S) → Act Task Loc V A S
+
+pub data Proc (A S : Type 0) : Type 0 where
+  idle : Proc A S
+  live : S → Proc A S
+  over : A → Proc A S
+
+pub data Event (Task Loc : Type 0) : Type 0 where
+  calm : Event Task Loc
+  reads : Loc → Event Task Loc
+  writes : Loc → Event Task Loc
+  begins : Task → Event Task Loc
+  awaits : Task → Event Task Loc
+
+pub record World (Task Loc V A S : Type 0) : Type 0 where
+  pub pool : Task → Proc A S
+  pub mem : Loc → V
+
+-- What one move does to the world: a value, computed from the world before anything is changed.
+pub record Effect (Task Loc V A S : Type 0) : Type 0 where
+  mine : Proc A S
+  child : Option (Task × S)
+  cell : Option (Loc × V)
+
+mod _ {Task Loc V A S : Type 0} (same : Discrete Task) (at : Discrete Loc) (parent : Task → Task)
+    (act : S → Act Task Loc V A S) where
+  abbrev pub E : Type 0
+  E = Event Task Loc
+
+  abbrev pub W : Type 0
+  W = World Task Loc V A S
+
+  abbrev pub F : Type 0
+  F = Effect Task Loc V A S
+
+  abbrev pub begun : Task → S → S → Proc A S → Option (E × F)
+  begun c p q idle = some (begins c, record { mine = live q; child = some (c, p); cell = none })
+  begun c p q (live _) = none
+  begun c p q (over _) = none
+
+  abbrev pub got : Task → (A → S) → Proc A S → Option (E × F)
+  got u f idle = none
+  got u f (live _) = none
+  got u f (over v) = some (awaits u, record { mine = live (f v); child = none; cell = none })
+
+  abbrev pub offer : W → Task → Act Task Loc V A S → Option (E × F)
+  offer s k (ends v) = some (calm, record { mine = over v; child = none; cell = none })
+  offer s k (quiet p) = some (calm, record { mine = live p; child = none; cell = none })
+  offer s k (load x f) =
+      some (reads x, record { mine = live (f (s.mem x)); child = none; cell = none })
+  offer s k (store x v p) =
+      some (writes x, record { mine = live p; child = none; cell = some (x, v) })
+  offer s k (spawn c p q) = ite (same (parent c) k) (begun c p q (s.pool c)) none  -- only a parent may use a name, and once
+  offer s k (fetch u f) = got u f (s.pool u)
+
+  abbrev pub offered : W → Task → Proc A S → Option (E × F)
+  offered s k idle = none
+  offered s k (live p) = offer s k (act p)
+  offered s k (over _) = none
+
+  abbrev pub does : World Task Loc V A S → Task → Option (Event Task Loc × Effect Task Loc V A S)
+  does s k = offered s k (s.pool k)
+
+  abbrev pub born : Option (Task × S) → Task → Proc A S → Proc A S
+  born none i old = old
+  born (some (c, p)) i old = ite (same i c) (live p) old
+
+  abbrev pub put : Option (Loc × V) → Loc → V → V
+  put none x old = old
+  put (some (y, v)) x old = ite (at x y) v old
+
+  abbrev pub apply : Effect Task Loc V A S → Task → World Task Loc V A S → World Task Loc V A S
+  apply e k s = record {
+    pool = λ i. ite (same i k) e.mine (born e.child i (s.pool i));
+    mem = λ x. put e.cell x (s.mem x);
+  }
+
+  abbrev pub event : Option (E × F) → Option E
+  event none = none
+  event (some (e, _)) = some e
+
+  abbrev pub after : W → Task → Option (E × F) → W
+  after s k none = s
+  after s k (some (_, e)) = apply e k s
+
+  abbrev pub ready : World Task Loc V A S → Task → Option (Event Task Loc)
+  ready s k = event (does s k)
+
+  abbrev pub go : World Task Loc V A S → Task → World Task Loc V A S
+  go s k = after s k (does s k)
+
+  abbrev pub is_at : Loc → Loc → Bool
+  is_at x y = ite (at x y) true false
+
+  -- Two reads may change places; a read and a write, or two writes, only at different places.
+  abbrev pub clash : Event Task Loc → Event Task Loc → Bool
+  clash (reads x) (writes y) = is_at x y
+  clash (writes x) (reads y) = is_at x y
+  clash (writes x) (writes y) = is_at x y
+  clash _ _ = false
+
+  abbrev pub starts : Event Task Loc → Option Task
+  starts (begins c) = some c
+  starts _ = none
+
+  abbrev pub waits : Event Task Loc → Option Task
+  waits (awaits u) = some u
+  waits _ = none
+
+  abbrev pub Ended : World Task Loc V A S → Task → Type 0
+  Ended s u = (v : A) × (s.pool u ≡ over v)
+
+  is_at_sym : (x y : Loc) → is_at x y ≡ false → is_at y x ≡ false
+  is_at_sym x y h = go' (at x y) (at y x) h
+    where
+      go' : (d : Dec (x ≡ y)) (d' : Dec (y ≡ x))
+          → ite d true false ≡ false
+          → ite d' true false ≡ false
+      go' (yes _) d' h = absurd cc
+      go' (no n) (yes p) h = absurd (n (sym p))
+      go' (no n) (no _) h = refl
+
+  -- What the moves of every machine have in common: the one place where the six kinds of move are looked at.
+  pub record Sane (s : W) (k : Task) (f : E) (e : F) : Type 0 where
+    who : (p : S) × (s.pool k ≡ live p)
+    kid : (c : Task) (p : S) → e.child ≡ some (c, p) → (parent c ≡ k) × (s.pool c ≡ idle)
+    wrote : (x : Loc) (v : V) → e.cell ≡ some (x, v) → f ≡ writes x
+    began : (c : Task) → starts f ≡ some c → s.pool c ≡ idle
+    waited : (u : Task) → waits f ≡ some u → Ended s u
+
+  pub some_inj : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+  some_inj p = cc
+
+  pub sane : (s : W) (k : Task) (f : E) (e : F) → does s k ≡ some (f, e) → Sane s k f e
+  sane s k f e h = look (s.pool k) refl h
+    where
+      Goal : E × F → Type 0
+      Goal q = Sane s k q.0 q.1
+
+      to : {q : E × F} → some q ≡ some (f, e) → Goal q → Sane s k f e
+      to p g = subst Goal (some_inj p) g
+
+      child : (p₀ : S)
+          → s.pool k ≡ live p₀
+          → (c : Task) (p q : S) (d : Dec (parent c ≡ k)) (o : Proc A S) → s.pool c ≡ o
+          → ite d (begun c p q o) none ≡ some (f, e)
+          → Sane s k f e
+      child p₀ w c p q (yes d) idle z g = to g (record {
+        who = (p₀, w);
+        kid = λ c' p' r.
+            let r' : c ≡ c' = ap (λ x. x.0) (some_inj r) in
+            (subst (λ x. parent x ≡ k) r' d, subst (λ x. s.pool x ≡ idle) r' z);
+        wrote = λ x v r. absurd cc;
+        began = λ c' r. subst (λ x. s.pool x ≡ idle) (some_inj r) z;
+        waited = λ u r. absurd cc;
+      })
+      child p₀ w c p q (yes d) (live _) z g = absurd cc
+      child p₀ w c p q (yes d) (over _) z g = absurd cc
+      child p₀ w c p q (no _) o z g = absurd cc
+
+      end : (p₀ : S)
+          → s.pool k ≡ live p₀
+          → (u : Task) (g : A → S) (o : Proc A S) → s.pool u ≡ o
+          → got u g o ≡ some (f, e)
+          → Sane s k f e
+      end p₀ w u g idle z h = absurd cc
+      end p₀ w u g (live _) z h = absurd cc
+      end p₀ w u g (over v) z h = to h (record {
+        who = (p₀, w);
+        kid = λ c p r. absurd cc;
+        wrote = λ x v' r. absurd cc;
+        began = λ c r. absurd cc;
+        waited = λ u' r. (v, subst (λ x. s.pool x ≡ over v) (some_inj r) z);
+      })
+
+      turn : (p₀ : S)
+          → s.pool k ≡ live p₀
+          → (a : Act Task Loc V A S) → offer s k a ≡ some (f, e)
+          → Sane s k f e
+      turn p₀ w (ends v) h = to h (record {
+        who = (p₀, w);
+        kid = λ c p r. absurd cc;
+        wrote = λ x v' r. absurd cc;
+        began = λ c r. absurd cc;
+        waited = λ u r. absurd cc;
+      })
+      turn p₀ w (quiet p) h = to h (record {
+        who = (p₀, w);
+        kid = λ c p' r. absurd cc;
+        wrote = λ x v' r. absurd cc;
+        began = λ c r. absurd cc;
+        waited = λ u r. absurd cc;
+      })
+      turn p₀ w (load x g) h = to h (record {
+        who = (p₀, w);
+        kid = λ c p r. absurd cc;
+        wrote = λ x' v' r. absurd cc;
+        began = λ c r. absurd cc;
+        waited = λ u r. absurd cc;
+      })
+      turn p₀ w (store x v p) h = to h (record {
+        who = (p₀, w);
+        kid = λ c p' r. absurd cc;
+        wrote = λ x' v' r. ap (λ q. writes q.0) (some_inj r);
+        began = λ c r. absurd cc;
+        waited = λ u r. absurd cc;
+      })
+      turn p₀ w (spawn c p q) h = child p₀ w c p q (same (parent c) k) (s.pool c) refl h
+      turn p₀ w (fetch u g) h = end p₀ w u g (s.pool u) refl h
+
+      look : (o : Proc A S) → s.pool k ≡ o → offered s k o ≡ some (f, e) → Sane s k f e
+      look idle w h = absurd cc
+      look (live p) w h = turn p w (act p) h
+      look (over v) w h = absurd cc
+
+  unlike : (x y : Loc) → is_at x y ≡ false → x ≢ y
+  unlike x y h p = go' (at x y) h
+    where
+      go' : (d : Dec (x ≡ y)) → ite d true false ≡ false → ⊥
+      go' (yes _) h = absurd cc
+      go' (no n) h = n p
+
+  -- A move of `k` changes no place in the pool but its own and its new child's.
+  kept : (s : W) (k : Task) (f : E) (e : F)
+      → Sane s k f e
+      → (i : Task) → i ≢ k
+      → ((c : Task) (p : S) → e.child ≡ some (c, p) → i ≢ c)
+      → (apply e k s).pool i ≡ s.pool i
+  kept s k f e sn i n g = if_neg (same i k) n _ _ ∙ go' e.child refl
+    where
+      go' : (o : Option (Task × S)) → e.child ≡ o → born o i (s.pool i) ≡ s.pool i
+      go' none q = refl
+      go' (some (c, p)) q = if_neg (same i c) (g c p q) _ _
+
+  busy_kept : (s : W) (k : Task) (f : E) (e : F)
+      → Sane s k f e
+      → (i : Task) → i ≢ k
+      → (s.pool i ≡ idle → ⊥)
+      → (apply e k s).pool i ≡ s.pool i
+  busy_kept s k f e sn i n b =
+      kept s k f e sn i n λ c p q r. b (subst (λ x. s.pool x ≡ idle) (sym r) (sn.kid c p q).1)
+
+  mem_kept : (s : W) (k : Task) (f : E) (e : F)
+      → Sane s k f e
+      → (x : Loc) → ((y : Loc) → f ≡ writes y → x ≢ y)
+      → (apply e k s).mem x ≡ s.mem x
+  mem_kept s k f e sn x g = go' e.cell refl
+    where
+      go' : (o : Option (Loc × V)) → e.cell ≡ o → put o x (s.mem x) ≡ s.mem x
+      go' none q = refl
+      go' (some (y, v)) q = if_neg (at x y) (g y (sn.wrote y v q)) _ _
+
+  pub busy : {o : Proc A S} {p : S} → o ≡ live p → o ≡ idle → ⊥
+  busy q r = absurd cc
+
+  pub finished : {o : Proc A S} {v : A} → o ≡ over v → o ≡ idle → ⊥
+  finished q r = absurd cc
+
+  may_begin : {c j : Task} {p q : S} {e : E × F} (d : Dec (parent c ≡ j)) (o : Proc A S)
+      → ite d (begun c p q o) none ≡ some e
+      → (parent c ≡ j) × (o ≡ idle)
+  may_begin (yes d) idle h = (d, refl)
+  may_begin (yes d) (live _) h = absurd cc
+  may_begin (yes d) (over _) h = absurd cc
+  may_begin (no _) o h = absurd cc
+
+  may_get : {u : Task} {g : A → S} {e : E × F} (o : Proc A S)
+      → got u g o ≡ some e
+      → (v : A) × (o ≡ over v)
+  may_get idle h = absurd cc
+  may_get (live _) h = absurd cc
+  may_get (over v) h = (v, refl)
+
+  -- After `k`'s move `j` is ready for the same thing; and if the two don't clash, it will do exactly the same.
+  pub same_does : (s : W) (j k : Task) (e f : E) (ej ek : F)
+      → j ≢ k
+      → does s j ≡ some (e, ej)
+      → does s k ≡ some (f, ek)
+      → (x : F) × (does (apply ek k s) j ≡ some (e, x)) × (clash f e ≡ false → x ≡ ej)
+  same_does s j k e f ej ek n hj hk =
+      let (p, live_j) = sj.who in
+      let (x, hx, calm_x) = turn (act p) (subst (λ o. offered s j o ≡ some (e, ej)) live_j hj) in
+      (x, ap (offered s' j) (busy_kept s k f ek sk j n (busy live_j) ∙ live_j) ∙ hx, calm_x)
+    where
+      sj : Sane s j e ej
+      sj = sane s j e ej hj
+
+      sk : Sane s k f ek
+      sk = sane s k f ek hk
+
+      s' : W
+      s' = apply ek k s
+
+      Goal : Act Task Loc V A S → E × F → Type 0
+      Goal a q = (x : F) × (offer s' j a ≡ some (q.0, x)) × (clash f q.0 ≡ false → x ≡ q.1)
+
+      seen : (x : Loc) → clash f (reads x) ≡ false → s'.mem x ≡ s.mem x
+      seen x c =
+          mem_kept s k f ek sk x
+            λ y w r. unlike y x (subst (λ q. clash q (reads x) ≡ false) w c) (sym r)
+
+      turn : (a : Act Task Loc V A S) → offer s j a ≡ some (e, ej) → Goal a (e, ej)
+      turn (ends v) h = (ej, h, λ _. refl)
+      turn (quiet p) h = (ej, h, λ _. refl)
+      turn (load x g) h =
+          subst (Goal (load x g)) (some_inj h)
+            (record { mine = live (g (s'.mem x)); child = none; cell = none }, refl,
+              λ c. ap (λ m. record { mine = live (g m); child = none; cell = none }) (seen x c))
+      turn (store x v p) h = (ej, h, λ _. refl)
+      turn (spawn c p q) h =
+          let (mine_c, idle_c) = may_begin (same (parent c) j) (s.pool c) h in
+          let same_c : s'.pool c ≡ s.pool c =
+            kept s k f ek sk c (λ r. busy sk.who.1 (subst (λ x. s.pool x ≡ idle) r idle_c))
+              λ c' p' q' r. n (sym mine_c ∙ ap parent r ∙ (sk.kid c' p' q').0) in
+          (ej, ap (λ o. ite (same (parent c) j) (begun c p q o) none) same_c ∙ h, λ _. refl)
+      turn (fetch u g) h =
+          let (v, over_u) = may_get (s.pool u) h in
+          let same_u : s'.pool u ≡ s.pool u =
+            busy_kept s k f ek sk u (λ r. two sk.who.1 (subst (λ x. s.pool x ≡ over v) r over_u))
+              (finished over_u) in
+          (ej, ap (got u g) same_u ∙ h, λ _. refl)
+        where
+          two : {o : Proc A S} {p : S} {v : A} → o ≡ live p → o ≡ over v → ⊥
+          two q r = absurd cc
+
+  pub clash_sym : (e f : E) → clash f e ≡ false → clash e f ≡ false
+  clash_sym (reads x) (writes y) h = is_at_sym y x h
+  clash_sym (writes x) (reads y) h = is_at_sym y x h
+  clash_sym (writes x) (writes y) h = is_at_sym y x h
+  clash_sym calm f h = refl
+  clash_sym (begins _) f h = refl
+  clash_sym (awaits _) f h = refl
+  clash_sym (reads x) calm h = refl
+  clash_sym (reads x) (reads y) h = refl
+  clash_sym (reads x) (begins _) h = refl
+  clash_sym (reads x) (awaits _) h = refl
+  clash_sym (writes x) calm h = refl
+  clash_sym (writes x) (begins _) h = refl
+  clash_sym (writes x) (awaits _) h = refl
+
+  -- The two effects, in either order.
+  swap : (s : W) (j k : Task) (e f : E) (ej ek : F)
+      → j ≢ k
+      → Sane s j e ej
+      → Sane s k f ek
+      → clash f e ≡ false
+      → apply ej j (apply ek k s) ≡ apply ek k (apply ej j s)
+  swap s j k e f ej ek n sj sk c = λ i. record { pool = fun_ext pools i; mem = fun_ext mems i }
+    where
+      pools : (i : Task) → (apply ej j (apply ek k s)).pool i ≡ (apply ek k (apply ej j s)).pool i
+      pools i = go' (same i j) (same i k) ej.child ek.child refl refl
+        where
+          go' : (dj : Dec (i ≡ j)) (dk : Dec (i ≡ k)) (oj ok : Option (Task × S))
+              → ej.child ≡ oj
+              → ek.child ≡ ok
+              → ite dj ej.mine (born oj i (ite dk ek.mine (born ok i (s.pool i))))
+                ≡ ite dk ek.mine (born ok i (ite dj ej.mine (born oj i (s.pool i))))
+          go' (yes p) (yes q) oj ok hj hk = absurd (n (sym p ∙ q))
+          go' (yes p) (no _) oj none hj hk = refl
+          go' (yes p) (no _) oj (some (c', p')) hj hk = sym (
+              if_neg (same i c')
+                (λ r. busy sj.who.1 (subst (λ x. s.pool x ≡ idle) (sym r ∙ p) (sk.kid c' p' hk).1))
+                _ _)
+          go' (no _) (yes q) none ok hj hk = refl
+          go' (no _) (yes q) (some (c', p')) ok hj hk =
+              if_neg (same i c')
+                (λ r. busy sk.who.1 (subst (λ x. s.pool x ≡ idle) (sym r ∙ q) (sj.kid c' p' hj).1))
+                _ _
+          go' (no _) (no _) none ok hj hk = refl
+          go' (no _) (no _) (some _) none hj hk = refl
+          go' (no _) (no _) (some (a, pa)) (some (b, pb)) hj hk = both (same i a) (same i b)
+            where
+              both : (da : Dec (i ≡ a)) (db : Dec (i ≡ b))
+                  → ite da (live pa) (ite db (live pb) (s.pool i))
+                    ≡ ite db (live pb) (ite da (live pa) (s.pool i))
+              both (yes p) (yes q) =
+                  absurd (n (sym (sj.kid a pa hj).0 ∙ ap parent (sym p ∙ q) ∙ (sk.kid b pb hk).0))
+              both (yes p) (no _) = refl
+              both (no _) (yes q) = refl
+              both (no _) (no _) = refl
+
+      mems : (x : Loc) → (apply ej j (apply ek k s)).mem x ≡ (apply ek k (apply ej j s)).mem x
+      mems x = go' ej.cell ek.cell refl refl
+        where
+          go' : (oj ok : Option (Loc × V))
+              → ej.cell ≡ oj
+              → ek.cell ≡ ok
+              → put oj x (put ok x (s.mem x)) ≡ put ok x (put oj x (s.mem x))
+          go' none ok hj hk = refl
+          go' (some _) none hj hk = refl
+          go' (some (a, va)) (some (b, vb)) hj hk = both (at x a) (at x b)
+            where
+              both : (da : Dec (x ≡ a)) (db : Dec (x ≡ b))
+                  → ite da va (ite db vb (s.mem x)) ≡ ite db vb (ite da va (s.mem x))
+              both (yes p) (yes q) = absurd (
+                  unlike b a
+                    (subst (λ y. clash y (writes a) ≡ false) (sk.wrote b vb hk)
+                      (subst (λ y. clash f y ≡ false) (sj.wrote a va hj) c))
+                    (sym q ∙ p))
+              both (yes p) (no _) = refl
+              both (no _) (yes q) = refl
+              both (no _) (no _) = refl
+
+  pub made : (s : W) (k : Task) (f : E) → ready s k ≡ some f → (e : F) × (does s k ≡ some (f, e))
+  made s k f h = go' (does s k) h
+    where
+      go' : (o : Option (E × F)) → event o ≡ some f → (e : F) × (o ≡ some (f, e))
+      go' none h = absurd cc
+      go' (some (g, e)) h = (e, ap (λ x. some (x, e)) (some_inj h))
+
+  pub makes : (s : W) (k : Task) (f : E) (e : F) → does s k ≡ some (f, e) → go s k ≡ apply e k s
+  makes s k f e h = ap (after s k) h
+
+  pub steady : (s : W) (j k : Task) (e f : E)
+      → j ≢ k
+      → ready s j ≡ some e
+      → ready s k ≡ some f
+      → ready (go s k) j ≡ some e
+  steady s j k e f n hj hk =
+      let (ej, dj) = made s j e hj in
+      let (ek, dk) = made s k f hk in
+      let (x, dx, _) = same_does s j k e f ej ek n dj dk in
+      ap (λ w. ready w j) (makes s k f ek dk) ∙ ap event dx
+
+  -- Doing `j` after `k` is doing what `j` would have done before `k`.
+  as_before : (s : W) (j k : Task) (e f : E) (ej ek : F)
+      → j ≢ k
+      → does s j ≡ some (e, ej)
+      → does s k ≡ some (f, ek)
+      → clash f e ≡ false
+      → go (go s k) j ≡ apply ej j (apply ek k s)
+  as_before s j k e f ej ek n dj dk c =
+      let (x, dx, calm_x) = same_does s j k e f ej ek n dj dk in
+      ap (λ w. go w j) (makes s k f ek dk)
+      ∙ makes (apply ek k s) j e x dx
+      ∙ ap (λ y. apply y j (apply ek k s)) (calm_x c)
+
+  pub commute : (s : W) (j k : Task) (e f : E)
+      → j ≢ k
+      → ready s j ≡ some e
+      → ready s k ≡ some f
+      → clash f e ≡ false
+      → go (go s k) j ≡ go (go s j) k
+  commute s j k e f n hj hk c =
+      let (ej, dj) = made s j e hj in
+      let (ek, dk) = made s k f hk in
+      as_before s j k e f ej ek n dj dk c
+      ∙ swap s j k e f ej ek n (sane s j e ej dj) (sane s k f ek dk) c
+      ∙ sym (as_before s k j f e ek ej (λ q. n (sym q)) dk dj (clash_sym e f c))
+
+  pub both_ways : {o : Proc A S} {v : A} {p : S} → o ≡ over v → o ≡ live p → ⊥
+  both_ways q r = absurd cc
+
+  -- Every program of such machines is a system of the general kind, so everything proved there holds of it.
+  abbrev pub system : System
+  system = record {
+    State = W;
+    Task = Task;
+    Event = E;
+    same = same;
+    ready = ready;
+    go = go;
+    clash = clash;
+    starts = starts;
+    waits = waits;
+    Ended = Ended;
+    steady = steady;
+    commute = commute;
+    clash_sym = clash_sym;
+    ended_still = λ s k e h r. let (x, d) = made s k e r in both_ways h.1 (sane s k e x d).who.1;
+    waits_ended = λ s j u e r w. let (x, d) = made s j e r in (sane s j e x d).waited u w;
+    starts_idle = λ s k c f e r b r'.
+        let (x, d) = made s k f r in
+        let (y, d') = made s c e r' in busy (sane s c e y d').who.1 ((sane s k f x d).began c b);
+    starts_new =
+        λ s k c f r b h. let (x, d) = made s k f r in finished h.1 ((sane s k f x d).began c b);
+  }

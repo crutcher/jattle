@@ -1,0 +1,211 @@
+-- Putting operations off and doing them later: when that changes nothing.
+from Prim.Native.Nat use ℕ
+from frames.Code use
+    Got, Ins, Later, Mem, Reg, Regs, asked, bad, exec, good, has, known, load, pure, put, put_off,
+    uses, waits, wanted
+from frames.Machine use finish, try_now
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Small facts
+
+abbrev pub All2 : {A B : Type 0} → (A → B → Type 0) → List A → List B → Type 0
+All2 R [] [] = Unit {0}
+All2 R [] (_ ∷ _) = ⊥
+All2 R (_ ∷ _) [] = ⊥
+All2 R (x ∷ xs) (y ∷ ys) = R x y × All2 R xs ys
+
+pub on : {A : Type 0} (P : A → Type 0) (b : Bool) {x y : A}
+    → (b ≡ true → P x)
+    → (b ≡ false → P y)
+    → P (cond b x y)
+on P true f g = f refl
+on P false f g = g refl
+
+pub and_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_left true b h = refl
+and_left false b h = absurd cc
+
+pub and_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_right true b h = h
+and_right false b h = absurd cc
+
+or_no : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+or_no true b h = absurd cc
+or_no false b h = (refl, h)
+
+pub not_yes : (a : Bool) → not a ≡ true → a ≡ false
+not_yes true h = absurd cc
+not_yes false h = refl
+
+pub put_same : (e : Regs) (d r : Reg) (v : ℕ) → eqb r d ≡ false → put e d v r ≡ e r
+put_same e d r v h = rw h refl
+
+-- Two writes to different registers may change places.
+pub put_put : (e : Regs) (d d' : Reg) (v v' : ℕ)
+    → eqb d d' ≡ false
+    → put (put e d v) d' v' ≡ put (put e d' v') d v
+put_put e d d' v v' h = fun_ext λ r. go r (eqb r d) (eqb r d') refl refl
+  where
+    go : (r : Reg) (a b : Bool)
+        → eqb r d ≡ a
+        → eqb r d' ≡ b
+        → cond b v' (cond a v (e r)) ≡ cond a v (cond b v' (e r))
+    go r true true p q =
+        absurd (
+          (eqb-eq-false_iff d d').0 h
+            (sym ((eqb-eq-true_iff r d).0 p) ∙ (eqb-eq-true_iff r d').0 q))
+    go r true false p q = refl
+    go r false true p q = refl
+    go r false false p q = refl
+
+mod _ (m : Mem) where
+  pub some_inj : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+  some_inj p = cc
+
+  good_inj : {a b : ℕ} → good a ≡ good b → a ≡ b
+  good_inj p = cc
+
+  -- An operation that was done gave a value.
+  pub tried : (e : Regs) (i : Ins) (go : ℕ → Option Regs) (e' : Regs)
+      → try_now m e i none go ≡ some e'
+      → (w : ℕ) × (exec m e i ≡ good w) × (go w ≡ some e')
+  tried e i go e' h = look (exec m e i) refl h
+    where
+      look : (x : Got)
+          → exec m e i ≡ x
+          → elim x [ good v ↦ go v | bad _ ↦ none ] ≡ some e'
+          → (w : ℕ) × (exec m e i ≡ good w) × (go w ≡ some e')
+      look (good w) p q = (w, p, q)
+      look (bad _) p q = absurd cc
+
+  pub trying : (e : Regs) (i : Ins) (go : ℕ → Option Regs) (w : ℕ)
+      → exec m e i ≡ good w
+      → try_now m e i none go ≡ go w
+  trying e i go w p = rw p refl
+
+  -- How finishing went, one step back.
+  pub undo_asked : (d : Reg) (rs : List ℕ) (l : List Later) (v : ℕ) (vs : List ℕ) (e' e : Regs)
+      → finish m (asked d rs ∷ l) (v ∷ vs) e' ≡ some e
+      → (e₁ : Regs) × (finish m l vs e' ≡ some e₁) × (put e₁ d v ≡ e)
+  undo_asked d rs l v vs e' e h = look (finish m l vs e') refl h
+    where
+      look : (o : Option Regs)
+          → finish m l vs e' ≡ o
+          → elim o [ none ↦ none | some e₁ ↦ some (put e₁ d v) ] ≡ some e
+          → (e₁ : Regs) × (finish m l vs e' ≡ some e₁) × (put e₁ d v ≡ e)
+      look none p q = absurd cc
+      look (some e₁) p q = (e₁, p, some_inj q)
+
+  pub undo_off : (d : Reg) (i : Ins) (l : List Later) (vs : List ℕ) (e' e : Regs)
+      → finish m (put_off d i ∷ l) vs e' ≡ some e
+      → (e₁ : Regs) × (finish m l vs e' ≡ some e₁)
+        × (w : ℕ) × (exec m e₁ i ≡ good w)
+        × (put e₁ d w ≡ e)
+  undo_off d i l vs e' e h = look (finish m l vs e') refl h
+    where
+      look : (o : Option Regs)
+          → finish m l vs e' ≡ o
+          → elim o [ none ↦ none | some e₁ ↦ try_now m e₁ i none λ v. some (put e₁ d v) ] ≡ some e
+          → (e₁ : Regs) × (finish m l vs e' ≡ some e₁)
+            × (w : ℕ) × (exec m e₁ i ≡ good w)
+            × (put e₁ d w ≡ e)
+      look none p q = absurd cc
+      look (some e₁) p q =
+          let (w, x, y) = tried e₁ i (λ v. some (put e₁ d v)) e q in (e₁, p, w, x, some_inj y)
+
+  -- What was put off only changes the registers that it writes.
+  pub agree : (l : List Later) (vs : List ℕ) (e' e : Regs)
+      → finish m l vs e' ≡ some e
+      → (r : Reg) → waits r l ≡ false
+      → e r ≡ e' r
+  agree [] vs e' e h r w = ap (λ x. x r) (sym (some_inj h))
+  agree (asked d _ ∷ l) [] e' e h r w = absurd cc
+  agree (asked d rs ∷ l) (v ∷ vs) e' e h r w =
+      let (e₁, p, q) = undo_asked d rs l v vs e' e h in
+      let (w₁, w₂) = or_no _ _ w in
+      ap (λ x. x r) (sym q) ∙ put_same e₁ d r v w₁ ∙ agree l vs e' e₁ p r w₂
+  agree (put_off d i ∷ l) vs e' e h r w =
+      let (e₁, p, v, _, q) = undo_off d i l vs e' e h in
+      let (w₁, w₂) = or_no _ _ w in
+      ap (λ x. x r) (sym q) ∙ put_same e₁ d r v w₁ ∙ agree l vs e' e₁ p r w₂
+
+  pub agree_all : (l : List Later) (vs : List ℕ) (e' e : Regs)
+      → finish m l vs e' ≡ some e
+      → (rs : List Reg) → known rs l ≡ true
+      → map e rs ≡ map e' rs
+  agree_all l vs e' e h [] w = refl
+  agree_all l vs e' e h (r ∷ rs) w =
+      rw (agree l vs e' e h r (not_yes _ (and_left _ _ w)),
+          agree_all l vs e' e h rs (and_right _ _ w))
+        refl
+
+  pub agree_exec : (l : List Later) (vs : List ℕ) (e' e : Regs)
+      → finish m l vs e' ≡ some e
+      → (i : Ins) → known (uses i) l ≡ true
+      → exec m e i ≡ exec m e' i
+  agree_exec l vs e' e h (pure f rs) w = ap f (agree_all l vs e' e h rs w)
+  agree_exec l vs e' e h (load a) w =
+      ap (λ x. good (m x)) (agree l vs e' e h a (not_yes _ (and_left _ _ w)))
+
+  -- A write that nobody who was put off reads or repeats may be made before or after them.
+  unread : (e : Regs) (d : Reg) (w : ℕ) (rs : List Reg)
+      → has d rs ≡ false
+      → map (put e d w) rs ≡ map e rs
+  unread e d w [] h = refl
+  unread e d w (r ∷ rs) h =
+      let (h₁, h₂) = or_no _ _ h in rw (put_same e d r w (turn h₁), unread e d w rs h₂) refl
+    where
+      turn : eqb d r ≡ false → eqb r d ≡ false
+      turn h = (eqb-eq-false_iff r d).1 λ p. (eqb-eq-false_iff d r).0 h (sym p)
+
+  unread_exec : (e : Regs) (d : Reg) (w : ℕ) (i : Ins)
+      → has d (uses i) ≡ false
+      → exec m (put e d w) i ≡ exec m e i
+  unread_exec e d w (pure f rs) h = ap f (unread e d w rs h)
+  unread_exec e d w (load a) h = ap (λ xs. good (m (get_or xs 0 0))) (unread e d w [ a ] h)
+
+  abbrev pub after : Reg → ℕ → Option Regs → Option Regs
+  after d w none = none
+  after d w (some e) = some (put e d w)
+
+  pub passes : (l : List Later) (vs : List ℕ) (e : Regs) (d : Reg) (w : ℕ)
+      → waits d l ≡ false
+      → wanted d l ≡ false
+      → finish m l vs (put e d w) ≡ after d w (finish m l vs e)
+  passes [] vs e d w h h' = refl
+  passes (asked d₁ _ ∷ l) [] e d w h h' = refl
+  passes (asked d₁ _ ∷ l) (v ∷ vs) e d w h h' =
+      let (h₁, h₂) = or_no _ _ h in rw (passes l vs e d w h₂ h') (go (finish m l vs e) h₁)
+    where
+      go : (o : Option Regs)
+          → eqb d d₁ ≡ false
+          → elim (after d w o) [ none ↦ none | some e₁ ↦ some (put e₁ d₁ v) ]
+            ≡ after d w (elim o [ none ↦ none | some e₁ ↦ some (put e₁ d₁ v) ])
+      go none q = refl
+      go (some e₁) q = ap some (put_put e₁ d d₁ w v q)
+  passes (put_off d₁ i ∷ l) vs e d w h h' =
+      let (h₁, h₂) = or_no _ _ h in
+      let (h₃, h₄) = or_no _ _ h' in rw (passes l vs e d w h₂ h₄) (go (finish m l vs e) h₁ h₃)
+    where
+      go : (o : Option Regs)
+          → eqb d d₁ ≡ false
+          → has d (uses i) ≡ false
+          → elim (after d w o) [
+            | none ↦ none
+            | some e₁ ↦ try_now m e₁ i none λ v. some (put e₁ d₁ v)
+          ]
+            ≡ after d w
+                (elim o [ none ↦ none | some e₁ ↦ try_now m e₁ i none λ v. some (put e₁ d₁ v) ])
+      go none q q' = refl
+      go (some e₁) q q' = rw (unread_exec e₁ d w i q') (at (exec m e₁ i))
+        where
+          at : (x : Got)
+              → elim x [ good v ↦ some (put (put e₁ d w) d₁ v) | bad _ ↦ none ]
+                ≡ after d w (elim x [ good v ↦ some (put e₁ d₁ v) | bad _ ↦ none ])
+          at (good v) = ap some (put_put e₁ d d₁ w v q)
+          at (bad _) = refl
