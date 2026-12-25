@@ -12,7 +12,8 @@ stateful machine, step for step, proved to break where UAX #29's rules do.
 
 **Use it when** you need one of Julia's Unicode properties of a code point (`is_print`, the grapheme
 properties), or Julia's grapheme cluster breaks (`grapheme::is_break`), as `graphemes`, `length` of
-them, `titlecase` and JuliaSyntax's `lex_identifier` use them.
+them, `titlecase` and JuliaSyntax's `lex_identifier` use them. The lexer's identifiers go through
+clusters by it (`lexer::scan::identifier_rest`, #42).
 **Not for** the lexer's own classes (identifier and operator characters, widths), which are still
 `lexer`'s `unicode` module, nor for decoding UTF-8, which is [`utf8`](../utf8).
 

@@ -149,17 +149,76 @@ pub fn continues_identifier(c: u8, rest: &[u8]) -> bool
     identifier_at(c, rest) && !(c == 33 && bytes::starts_with(61, rest))
 }
 
-pub fn identifier_rest(text: &[u8]) -> usize
-    ensures { result ≡ spec.identifier_rest text.now }
+/// Whether the character that starts with `c` is malformed, as a Julia `Char` can be: a byte that
+/// starts no character, or a lead byte without all its continuation bytes (`spec.malformed`).
+pub fn malformed(c: u8, rest: &[u8]) -> bool
+    ensures { result ≡ spec.malformed c rest.now }
+{
+    if c < 128 {
+        return false;
+    }
+    let n = utf8::wanted(c);
+    (n == 0) | (utf8::continuations(n, rest) < n)
+}
+
+/// Julia's `isgraphemebreak!` from `state`, between the character `p` and the one that starts with `c`:
+/// a malformed one breaks, and the state moves on as the unicode crate's machine moves it
+/// (`spec.grapheme_break`, `spec.grapheme_state`).
+pub fn grapheme_break(state: &mut u32, p: u32, c: u8, rest: &[u8]) -> bool
+    ensures value { result ≡ spec.grapheme_break state.old p c rest.now }
+    ensures moved { state.new ≡ spec.grapheme_state state.old p c rest.now }
+{
+    let bad = malformed(c, rest);
+    let point = decode(c, rest).point;
+    let b = ::unicode::grapheme::is_break(state, p, point);
+    bad | b
+}
+
+/// Whether a cluster breaks before `after`, from `state` after the character `p`; at the end it does
+/// (`spec.breaks_before`).
+pub fn breaks_before(state: u32, p: u32, after: &[u8]) -> bool
+    ensures { result ≡ spec.breaks_before state p after.now }
+{
+    if after.len() == 0 {
+        return true;
+    }
+    let mut s = state;
+    grapheme_break(&mut s, p, after[0], &after[1..])
+}
+
+/// Whether an identifier, after the character `p` with grapheme state `state`, takes the character that
+/// starts with `c` (`spec.identifier_takes`), with `state` moved on past it.
+pub fn identifier_takes(state: &mut u32, p: u32, c: u8, rest: &[u8]) -> bool
+    ensures value { result ≡ spec.identifier_takes state.old p c rest.now }
+    ensures moved { state.new ≡ spec.grapheme_state state.old p c rest.now }
+{
+    if grapheme_break(state, p, c, rest) {
+        return continues_identifier(c, rest);
+    }
+    let d = decode(c, rest);
+    if d.valid & ((d.point == 8204) | (d.point == 8205)) {
+        return !breaks_before(*state, d.point, &rest[d.width - 1..]);
+    }
+    true
+}
+
+/// How many more bytes an identifier takes after its first character, `first`: identifier characters,
+/// and inside a grapheme cluster any character, as JuliaSyntax's `lex_identifier` (#42).
+pub fn identifier_rest(first: u32, text: &[u8]) -> usize
+    ensures { result ≡ spec.identifier_rest first text.now }
 {
     let mut i = 0;
+    let mut state: u32 = 0;
+    let mut p = first;
     while i < text.len() {
         let c = text[i];
         let rest = &text[i + 1..];
-        if !continues_identifier(c, rest) {
+        if !identifier_takes(&mut state, p, c, rest) {
             break;
         }
-        i += decode(c, rest).width;
+        let d = decode(c, rest);
+        p = d.point;
+        i += d.width;
     }
     i
 }
@@ -381,7 +440,8 @@ pub fn word(c: u8, rest: &[u8], text: &[u8]) -> Token
     requires { text.now ≡ c ∷ rest.now }
     ensures { result ≡ spec.word c rest.now }
 {
-    let w = decode(c, rest).width;
-    let n = w + identifier_rest(&rest[w - 1..]);
+    let d = decode(c, rest);
+    let w = d.width;
+    let n = w + identifier_rest(d.point, &rest[w - 1..]);
     Token { kind: word_kind(&text[..n]), length: n }
 }

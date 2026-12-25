@@ -12,8 +12,8 @@ crate that `rattle_files` makes in [`tests/conformance/corpus`](../../corpus/BUI
 Each `x.jl` against the `x.tokens` beside it: the lexer's tokens, as a kind name and a length, must
 be the lines of the `.tokens` file (a third column, if there is one, isn't compared).
 
-- **`lex/`:** 8 files (comments, identifiers, invalid input, numbers, operators, strings, Unicode,
-  whitespace), whose `.tokens` Julia writes (`tests/conformance/regenerate.sh`).
+- **`lex/`:** 9 files (comments, identifiers, grapheme clusters in identifiers, invalid input, numbers,
+  operators, strings, Unicode, whitespace), whose `.tokens` Julia writes (`tests/conformance/regenerate.sh`).
 - **`fixed/`:** where Verne fixes a bug in Julia (ADR 0001). Their `.tokens` are written by hand;
   see [`fixed/README.md`](../../fixed/README.md).
 

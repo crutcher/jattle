@@ -23,7 +23,7 @@ no value, only a span (reading literals is #69, #70).
 | `token` | `Kind`, Julia's raw token kinds, with each operator outside ASCII as `UnicodeOperator(u32)`; and `Token`, a kind and a length. `EndMarker` is the parser's: `tokenize` never gives it (`lex-no_end`). As in Julia 1.14, a compound assignment is its operator (`CompoundOp`) and then `=`, dots are single tokens, and a character's quotes (`CharQuote`) are apart from the adjoint (`Prime`). Julia 1.14 names most operators `Operator`, with a precedence; Verne's kinds keep their names, and `syntax_matchers::julia` projects them. |
 | `widths` | Over [`utf8`](../../util/utf8)'s decoding (#778): `char_width` and `text_width`, Julia's `textwidth`; `char_count`, Julia's `length`; `is_space_char`, Base's `isspace` (#533). |
 | `unicode` | Julia's classes of characters outside ASCII, as tables of ranges of code points. **Generated.** |
-| `scan` | Classes of characters, and runs of them: lines, whitespace, comments, words; `is_identifier`, Julia's `Base.isidentifier` (one identifier, valid UTF-8, not `true` or `false`), which `types` uses to show a name. |
+| `scan` | Classes of characters, and runs of them: lines, whitespace, comments, words, and an identifier's run through grapheme clusters (`identifier_rest`, `identifier_takes`: Julia's `lex_identifier`, by [`unicode`](../../util/unicode)'s grapheme machine, #42); `is_identifier`, Julia's `Base.isidentifier` (one identifier, valid UTF-8, not `true` or `false`), which `types` uses to show a name. |
 | `numbers` | Numeric literals, and the errors around them. |
 | `kinds` | `code(kind)` and `point(kind)`, a kind as numbers, and the tests on the token before (`after_value`, `after_name`, ...). **Generated.** |
 | `ops` | Operators and delimiters, and characters outside ASCII in code. |
@@ -57,10 +57,8 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
 
 ## Where it differs from Julia
 
-- **Left out (M10):** Julia continues an identifier through any character that doesn't start a new
-  grapheme cluster (#42); here an identifier takes only identifier characters. Julia gives
-  `ErrorBidiFormatting` for unbalanced bidirectional embeddings in a comment or string (#43); here
-  it is the ordinary token.
+- **Left out (M10):** Julia gives `ErrorBidiFormatting` for unbalanced bidirectional embeddings in a
+  comment or string (#43); here it is the ordinary token.
 - **Fixed on purpose** ([ADR 0001](../../../adr/0001-fix-proven-julia-bugs/README.md)): a word followed
   directly by an overlong encoding gives `ErrorInvalidUTF8`, where Julia throws
   ([case 0001](../../../variants/0001-overlong-utf8-after-word.md), #45); and a
