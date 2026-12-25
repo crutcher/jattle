@@ -13,4 +13,6 @@ that removes each; none is left (#778).
 | [nat_bench](nat/bench) | A program that times `Nat`'s operations by size, with [`bench`](../rattle/bench): what a faster algorithm (#122) is compared by. |
 | [nat_fuzz](nat/fuzz) | A binary: `Nat`'s laws, run for as long as it is given ([`fuzz`](../rattle/fuzz)). |
 | [bigint](bigint) | Integers of any size: a sign and a `Nat`, with `ℤ` contracts that compose with Rattle's fixed-width integers. Arithmetic and comparison so far. |
+| [bigint_testing](bigint/testing) | For tests of `BigInt`: `ints()`, a sign and a magnitude from `nats()`, as a `check::Gen`, and `laws`: `BigInt`'s laws as `check` properties, which `bigint/laws` tests and `bigint_fuzz` fuzzes. |
+| [bigint_fuzz](bigint/fuzz) | A binary: `BigInt`'s laws, run for as long as it is given ([`fuzz`](../rattle/fuzz)). |
 | [bigfloat](bigfloat) | Arbitrary-precision binary floats with MPFR's semantics: a precision per value, MPFR's five rounding modes, signed zeros, infinities and NaN, MPFR's exponent range; every result the exact value rounded (`specs.round_exact`). |

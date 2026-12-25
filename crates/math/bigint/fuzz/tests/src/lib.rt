@@ -1,0 +1,102 @@
+//! `fuzz` on `BigInt`: a bug planted in a copy of a law is found, shrunk to its least case, saved, and
+//! replayed, by `fuzz` and by `check_kept_pure`.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+#[cfg(test)]
+mod tests {
+    use bigint::BigInt;
+    use bigint_testing::ints;
+    use check::{check_kept_pure, Choices, Gen, Property};
+    use expect::{contains_substring, eq, note, verify_that_pure, verify_that_why};
+    use fuzz::memory::run;
+    use fuzz::options::{Budget, Options};
+    use fuzz::stream;
+    use nat::Nat;
+    use testkit::{Env, Failure, Log, Rng, Text};
+
+    /// `-a`, with a planted bug: only the magnitude's lowest limb is kept.
+    fn negate_low(a: &BigInt) -> BigInt {
+        let limbs = a.magnitude().to_limbs();
+        let low = if limbs.len() == 0 { 0 } else { limbs[0] };
+        if a.is_negative() {
+            return BigInt::from_nat(Nat::from_u64(low));
+        }
+        BigInt::from_negated_nat(Nat::from_u64(low))
+    }
+
+    /// A copy of `laws`' `Negates`, `a + (-a) == 0`, whose negation is the planted one, or the right one
+    /// once it is `mended`.
+    #[derive(Drop)]
+    struct Negates {
+        mended: bool,
+    }
+
+    impl Property for Negates {
+        fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+            let a = ints().draw(c);
+            note!(why, a);
+            let minus = if self.mended { a.negate() } else { negate_low(&a) };
+            verify_that_why!(why, a.add(&minus), eq(BigInt::zero()))
+        }
+    }
+
+    fn options(cases: u64) -> Options {
+        Options { targets: Vec::new(), budget: Budget { cases: Some(cases), seconds: None }, seed: 1, from: 0, corpus: None, list: false }
+    }
+
+    #[test]
+    #[partial]
+    fn finds_shrinks_saves_and_replays_a_planted_bug() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let planted = Negates { mended: false };
+            let found = run(b"Negates", &planted, &options(10000), Vec::new());
+            verify_that_pure!(found.is_clean, eq(false))?;
+            verify_that_pure!(found.saved.len(), eq(1))?;
+
+            // Shrunk to the least case: 2^64, the least integer with a second limb, not negative.
+            let Some(small) = stream::read(&found.saved[0].1) else {
+                return Err(Failure::message(b"there is no stream"))
+            };
+            let mut c = Choices::replaying(small.clone());
+            let a = ints().draw(&mut c);
+            verify_that_pure!(c.made(), eq(small.clone()))?;
+            verify_that_pure!(a, eq(BigInt::from_nat(Nat::from_u64(1).shl(64))))?;
+
+            // The next run replays it, and generates nothing.
+            let again = run(b"Negates", &planted, &options(10000), found.saved.clone());
+            verify_that_pure!(again.said, contains_substring(b"FAILED, after 0 cases and 1 of the corpus"))?;
+
+            // Once the bug is mended, the kept stream passes, and new cases run.
+            let mended = run(b"Negates", &Negates { mended: true }, &options(100), found.saved.clone());
+            verify_that_pure!(mended.is_clean, eq(true))?;
+            Ok(())
+        }).finish()
+    }
+
+    /// As a regression in a test, the find fails while the bug is there, and passes once it is mended.
+    #[test]
+    #[partial]
+    fn check_kept_replays_the_find() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let found = run(b"Negates", &Negates { mended: false }, &options(10000), Vec::new());
+            verify_that_pure!(found.saved.len(), eq(1))?;
+            let Some(small) = stream::read(&found.saved[0].1) else {
+                return Err(Failure::message(b"there is no stream"))
+            };
+            let mut planted = Log::new();
+            check_kept_pure(b"Negates", &Negates { mended: false }, &[&small], &mut planted);
+            let mut mended = Log::new();
+            check_kept_pure(b"Negates", &Negates { mended: true }, &[&small], &mut mended);
+            verify_that_pure!((planted.failures(), mended.failures()), eq((1, 0)))?;
+            Ok(())
+        }).finish()
+    }
+}

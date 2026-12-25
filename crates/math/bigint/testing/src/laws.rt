@@ -1,0 +1,238 @@
+//! The laws of `BigInt`'s operations, as `check` properties, one public unit struct a law: what `bigint`
+//! keeps, stated once, so that its tests and its users' run the same properties (docs/CRATES.md, a
+//! testing subcrate). `crates/math/bigint/laws` checks each on a few hundred cases, and
+//! `crates/math/bigint/fuzz` runs the same structs for as long as it is given. Each check is one of
+//! `expect`'s matchers on the integers themselves (`BigInt` has `PartialEq` and `Show`), so a failure
+//! says what was expected and found.
+
+use bigint::{BigInt, Division};
+use check::{edgy_u64, more, word, Choices, Gen, Property};
+use expect::{eq, le, lt, note, some, verify_that_why};
+use nat::Nat;
+use testkit::Text;
+use crate::ints;
+
+/// An integer, as `ints` draws it.
+fn int(c: &mut Choices) -> BigInt {
+    ints().draw(c)
+}
+
+/// `(a + b) - b == a`, and `a - b == a + (-b)`.
+pub struct AddsBack;
+
+impl Property for AddsBack {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let a = int(c);
+        let b = int(c);
+        note!(why, a, b);
+        verify_that_why!(why, a.add(&b).sub(&b), eq(a.clone())) && verify_that_why!(why, a.sub(&b), eq(a.add(&b.negate())))
+    }
+}
+
+/// `a + b == b + a`, `a * b == b * a`, and `a * (b + c) == a * b + a * c`.
+pub struct Ring;
+
+impl Property for Ring {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let a = int(c);
+        let b = int(c);
+        let d = int(c);
+        note!(why, a, b, d);
+        verify_that_why!(why, a.add(&b), eq(b.add(&a)))
+            && verify_that_why!(why, a.mul(&b), eq(b.mul(&a)))
+            && verify_that_why!(why, a.mul(&b.add(&d)), eq(a.mul(&b).add(&a.mul(&d))))
+    }
+}
+
+/// `-(-a) == a`, `a + (-a) == 0`, and zero is never negative.
+pub struct Negates;
+
+impl Property for Negates {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let a = int(c);
+        note!(why, a);
+        verify_that_why!(why, a.negate().negate(), eq(a.clone())) && verify_that_why!(why, a.add(&a.negate()), eq(BigInt::zero()))
+    }
+}
+
+/// Exactly one of `a < b`, `a == b` and `b < a`, and `a < b` just when `a - b` is negative.
+pub struct Orders;
+
+impl Property for Orders {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let a = int(c);
+        let b = if more(c, 1) { int(c) } else { a.clone() };
+        note!(why, a, b);
+        let lt = a.less(&b);
+        let one = (lt as u8) + (a.equal(&b) as u8) + (b.less(&a) as u8);
+        verify_that_why!(why, one, eq(1)) && verify_that_why!(why, a.sub(&b).is_negative(), eq(lt))
+    }
+}
+
+/// For each rounding, `q * d + r == a` with `|r| < |d|`; `rem` has `a`'s sign and `mod` has `d`'s;
+/// and `fld <= div <= cld`, a step apart at most.
+pub struct Divides;
+
+impl Property for Divides {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let a = int(c);
+        let d = int(c);
+        note!(why, a, d);
+        if d.is_zero() {
+            return true;
+        }
+        let mut fine = true;
+        let rounds = [Division::Truncate, Division::Floor, Division::Ceiling];
+        for how in rounds {
+            let (q, r) = a.divide(&d, how);
+            fine = fine
+                && verify_that_why!(why, q.mul(&d).add(&r), eq(a.clone()))
+                && verify_that_why!(why, r.magnitude(), lt(d.magnitude()));
+        }
+        let rem = a.rem(&d);
+        let modulo = a.rem_floor(&d);
+        let one = BigInt::from_nat(Nat::from_u64(1));
+        fine && verify_that_why!(why, rem.is_zero() || rem.is_negative() == a.is_negative(), eq(true))
+            && verify_that_why!(why, modulo.is_zero() || modulo.is_negative() == d.is_negative(), eq(true))
+            && verify_that_why!(why, a.div_floor(&d), le(a.div(&d)))
+            && verify_that_why!(why, a.div(&d), le(a.div_ceil(&d)))
+            && verify_that_why!(why, a.div_ceil(&d).sub(&a.div_floor(&d)), le(one))
+    }
+}
+
+/// `(a << k) >> k == a`, `a >> k == fld(a, 2^k)`, `a^(e+f) == a^e * a^f`, and the gcd divides both.
+pub struct Powers;
+
+impl Property for Powers {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let a = int(c);
+        let b = int(c);
+        let k = word(c, 0, 300);
+        let e = word(c, 0, 8);
+        let f = word(c, 0, 8);
+        note!(why, a, b, k, e, f);
+        let two_k = BigInt::from_nat(Nat::from_u64(1).shl(k));
+        let g = a.gcd(&b);
+        let shifts = verify_that_why!(why, a.shl(k).shr(k), eq(a.clone())) && verify_that_why!(why, a.shr(k), eq(a.div_floor(&two_k)));
+        let powers = verify_that_why!(why, a.pow(e + f), eq(a.pow(e).mul(&a.pow(f))));
+        if g.is_zero() {
+            return shifts && powers && verify_that_why!(why, a.is_zero() && b.is_zero(), eq(true));
+        }
+        shifts && powers && verify_that_why!(why, a.rem(&g), eq(BigInt::zero())) && verify_that_why!(why, b.rem(&g), eq(BigInt::zero()))
+    }
+}
+
+/// `(a & b) + (a | b) == a + b`, `a ⊻ b == (a | b) - (a & b)`, `~a == -a - 1`, and
+/// `(a & ~b) | (a & b) == a`: two's complement agrees with arithmetic.
+pub struct Bits;
+
+impl Property for Bits {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let a = int(c);
+        let b = int(c);
+        note!(why, a, b);
+        let one = BigInt::from_nat(Nat::from_u64(1));
+        verify_that_why!(why, a.and(&b).add(&a.or(&b)), eq(a.add(&b)))
+            && verify_that_why!(why, a.xor(&b), eq(a.or(&b).sub(&a.and(&b))))
+            && verify_that_why!(why, a.not(), eq(a.negate().sub(&one)))
+            && verify_that_why!(why, a.and(&b.not()).or(&a.and(&b)), eq(a.clone()))
+    }
+}
+
+/// A fixed-width integer converts to a `BigInt` and back, and a `BigInt` that converts is one that
+/// converting back gives again.
+pub struct Converts;
+
+impl Property for Converts {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let w = edgy_u64(c);
+        let half = (w >> 1) as i64;
+        let x = if c.draw(1) == 1 { -half - 1 } else { half };
+        let a = int(c);
+        note!(why, w, x, a);
+        let fixed = verify_that_why!(why, BigInt::from_u64(w).to_u64(), some(eq(w)))
+            && verify_that_why!(why, BigInt::from_i64(x).to_i64(), some(eq(x)))
+            && verify_that_why!(why, BigInt::from_u128(w as u128 * 3).to_u128(), some(eq(w as u128 * 3)))
+            && verify_that_why!(why, BigInt::from_i128(x as i128 * 3).to_i128(), some(eq(x as i128 * 3)));
+        let back = match a.to_i128() {
+            Some(y) => verify_that_why!(why, BigInt::from_i128(y), eq(a.clone())),
+            None => verify_that_why!(why, a.magnitude().bit_length() >= 128, eq(true)),
+        };
+        fixed && back
+    }
+}
+
+/// Text in a base reads back as the integer, and a `+` before a non-negative one reads the same.
+pub struct Texts;
+
+impl Property for Texts {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let a = int(c);
+        let base = word(c, 2, 62);
+        note!(why, a, base);
+        let text = a.to_text(base);
+        let back = verify_that_why!(why, BigInt::from_text(&text, base), some(eq(a.clone())));
+        if a.is_negative() {
+            return back && verify_that_why!(why, text[0], eq(b'-'));
+        }
+        let mut plus: Vec<u8> = Vec::new();
+        plus.push(b'+');
+        plus.extend_from_slice(&text);
+        back && verify_that_why!(why, BigInt::from_text(&plus, base), some(eq(a.clone())))
+    }
+}
+
+/// An integer below 2^53 converts exactly, as Rattle's own cast does, and truncates back to itself;
+/// negating flips only the sign bit; converting keeps order; and an integer's float, truncated and
+/// converted again, is itself (or an infinity, which has no integer part).
+pub struct Floats;
+
+impl Property for Floats {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let w = word(c, 0, 9007199254740992);
+        let a = int(c);
+        let b = int(c);
+        note!(why, w, a, b);
+        let exact = verify_that_why!(why, BigInt::from_u64(w).to_f64().to_bits(), eq((w as f64).to_bits()));
+        let flips = a.is_zero()
+            || verify_that_why!(why, a.negate().to_f64().to_bits(), eq(a.to_f64().to_bits() ^ 9223372036854775808));
+        let ordered = !a.less(&b) || verify_that_why!(why, a.to_f64() <= b.to_f64(), eq(true));
+        let small = BigInt::from_u64(w);
+        let back = verify_that_why!(why, BigInt::trunc_f64(small.to_f64()), some(eq(small.clone())));
+        // Any integer's float is whole, so truncating it and converting again gives it back.
+        let x = a.to_f64();
+        let again = match BigInt::trunc_f64(x) {
+            Some(t) => verify_that_why!(why, t.to_f64().to_bits(), eq(x.to_bits())),
+            None => verify_that_why!(why, x.to_bits() & 9218868437227405312, eq(9218868437227405312)),
+        };
+        exact && flips && ordered && back && again
+    }
+}
+
+/// For any finite float: `floor ≤ trunc ≤ ceil`, `ceil - floor` is 0 or 1, `round` is one of
+/// `floor` and `ceil`, and `from_f64` has a value just when `floor` and `ceil` agree, which is then
+/// that value.
+pub struct Rounds;
+
+impl Property for Rounds {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let bits = edgy_u64(c);
+        note!(why, bits);
+        let x = f64::from_bits(bits);
+        let (Some(f), Some(t), Some(u)) = (BigInt::floor_f64(x), BigInt::trunc_f64(x), BigInt::ceil_f64(x)) else {
+            return verify_that_why!(why, bits & 9218868437227405312, eq(9218868437227405312));
+        };
+        let gap = u.sub(&f);
+        let ordered = verify_that_why!(why, f.clone(), le(t.clone())) && verify_that_why!(why, t.clone(), le(u.clone()));
+        let step = verify_that_why!(why, gap.is_zero() || gap == BigInt::from_u64(1), eq(true));
+        let exact = match BigInt::from_f64(x) {
+            Some(e) => verify_that_why!(why, gap.is_zero(), eq(true)) && verify_that_why!(why, e, eq(t.clone())),
+            None => verify_that_why!(why, gap.is_zero(), eq(false)),
+        };
+        let near = match BigInt::round_f64(x) {
+            Some(r) => verify_that_why!(why, r == f || r == u, eq(true)),
+            None => verify_that_why!(why, false, eq(true)),
+        };
+        ordered && step && exact && near
+    }
+}
