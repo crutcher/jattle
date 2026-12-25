@@ -212,6 +212,7 @@ function rebuild(ci, rt, types, ps, done)
                 at[i] = length(new) + 1; emit(Core.PhiNode(ed, vs), ci.ssavaluetypes[i]; f=false)
             end
             function reach(root, path)
+                root isa Graph.Same && return QuoteNode(root.x), typeof(root.x)      # a global array
                 x = root; T = CC.widenconst(root isa Core.SSAValue ? ci.ssavaluetypes[root.id] : ci.slottypes[root.n])
                 for f in path; T = fieldtype(T, f); x = emit(Expr(:call, GlobalRef(Core, :getfield), x, f), T); end
                 x, T

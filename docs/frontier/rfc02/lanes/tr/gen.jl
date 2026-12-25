@@ -667,6 +667,8 @@ end
 function commit!(g, its)
     isempty(its) && return
     mode = g.mode[end]
+    # A group in order that may end the block says which lanes store at all, so it has to come first.
+    mode in (:lanes, :masked) && any(q -> q.mem && !q.done && any(it -> it.kind !== :store, q.items), g.groups) && giveup("a store that waits for steps in order which may end the loop")
     for it in its; foreach(v -> value(g, v[2]), it.what[3]); value(g, it.what[2]); foreach(q -> value(g, q[1]), it.guard); end
     mode === :serial || loadsbefore!(g, versions(its))
     for it in its

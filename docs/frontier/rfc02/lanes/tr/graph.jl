@@ -235,7 +235,10 @@ function lift(u, x)
     end
     T = typeof(x)
     if isbitsagg(T) && fieldcount(T) > 0; return Agg(T, Val[lift(u, getfield(x, i)) for i in 1:fieldcount(T)]); end
-    x isa Union{Memory,Array} && giveup("a global array, which may change or be one of the arguments")
+    if x isa Union{Memory,Array}       # read when the loop starts, like an argument, since it may change or be one
+        isbitstype(eltype(x)) || giveup("a global array of $(eltype(x))")
+        return Arr(get!(u.arrof, (Same(x), ())) do; push!(u.arrs, ArrInfo(eltype(x), ndims(x), nothing, "global")); length(u.arrs); end)
+    end
     Obj(x)
 end
 "A constant table by what it is: `(1, 2)` and `(1.0, 2.0)` are `isequal`, but not the same."
@@ -452,16 +455,18 @@ function tailcalls(ci, mi)
 end
 
 "The type of error that a function which only fails throws, or `nothing` if that isn't certain."
-function throws(mi)
+function throws(mi, seen=Set{Any}())
     if base(mi.def)
         n = mi.def.name; s = string(n)
         n in (:throw_boundserror, :_throw_boundserror_indices, :throw_checksize_error) && return "BoundsError"
+        n === :error && mi.specTypes === Tuple{typeof(error), String} && return "ErrorException"
         for (part, kind) in ("domain" => "DomainError", "inexact" => "InexactError", "overflow" => "OverflowError"); occursin(part, s) && return kind; end
     end
-    T = try Base.infer_exception_type(mi.specTypes) catch; Any end
-    T isa DataType && isconcretetype(T) ? string(nameof(T)) : nothing
+    T = thrown(mi); T isa DataType && isconcretetype(T) && return string(nameof(T))
+    mi in seen && return nothing; push!(seen, mi)
+    c = try codeof(mi)[1] catch; return nothing; end
+    isempty(c.heads) ? dying(c, 1, seen)[1] : nothing
 end
-failure!(u, g, kind) = kind === nothing ? item!(u, :giveup, g, "an error whose type isn't certain") : item!(u, :fail, g, kind)
 # rc1 names a global by the record of what it was bound to in this world.
 bound(x::Core.BindingPartition) = isdefined(x, :restriction) ? x.restriction : nothing
 resolve(x) = x isa Core.BindingPartition ? bound(x) : x isa GlobalRef ? (isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing) : x isa QuoteNode ? x.value : x
@@ -510,17 +515,18 @@ outof(u, l, v::Agg) = Agg(v.T, Val[outof(u, l, p) for p in v.parts])
 outof(u, l, v::ARef) = ARef(v.arr, outof(u, l, Sc(v.off)).id)
 outof(u, l, v::Val) = v
 
+# `flat`: a loop written out turn by turn. Who leaves it goes on with the turn around it, so the others have to say that they stayed.
 """
 Reads the blocks in `blocks` (a loop's body or a whole function), in order, from the block `start` with `guard`.
 Gives the edges that leave, as (from, to, guard), and those back to `start`.
 """
-function region!(u, fr::Frame, blocks, start, guard::Cube, inner)
+function region!(u, fr::Frame, blocks, start, guard::Cube, inner; flat=false)
     c = fr.code; inside = Set(blocks)
     ein = Dict{Int,Vector{Tuple{Int,Cube}}}(start => [(0, guard)])
     out = Tuple{Int,Int,Cube,Int}[]; back = Tuple{Int,Cube}[]
     skip = Set{Int}()
     edge!(a, b, g) = b == start && inner ? push!(back, (a, g)) : b in inside ? push!(get!(ein, b, Tuple{Int,Cube}[]), (a, g)) : push!(out, (a, b, g, u.seq += 1))
-    gone(b) = c.dead[b] || inner && !(b in inside)
+    gone(b) = c.dead[b] || inner && !flat && !(b in inside)
     for b in c.rpo
         b in inside && !(b in skip) || continue
         es = get(ein, b, nothing); es === nothing && continue
@@ -564,25 +570,41 @@ end
 
 "A block that can only end in an error."
 function deadend!(u, fr, b, g)
-    c = fr.code; name = nothing
+    kind, why = dying(fr.code, b)
+    kind === nothing ? item!(u, :giveup, g, why) : item!(u, :fail, g, kind)
+end
+"What code that can only end in an error throws, from block `b` on: the name of the type, or `nothing` and why it isn't certain."
+function dying(c, b, seen=Set{Any}())
     for _ in 1:20
         for i in c.blocks[b].stmts
             st = c.ci.code[i]
             st isa Expr || continue
-            w = writes(c.ci, i, "the code before an error", Set{Any}()); w === nothing || (item!(u, :giveup, g, "an error after something is written: $w"); return)
+            w = writes(c.ci, i, "the code before an error", Set{Any}()); w === nothing || return nothing, "an error after something is written: $w"
+            last_ = st.head === :invoke && c.ci.ssavaluetypes[i] === Union{} || st.head === :call && resolve(st.args[1]) === Core.throw
             # What comes before the error may fail in another way.
-            if st.head === :throw_undef_if_not || st.head === :call && resolve(st.args[1]) === Core.memoryrefnew && length(st.args) >= 4 && st.args[4] === true ||
-               st.head === :invoke && c.ci.ssavaluetypes[i] !== Union{} && !(base(mitype(st).def) && texts(mitype(st).def)); item!(u, :giveup, g, "several ways to an error"); return; end
-            if st.head === :invoke && c.ci.ssavaluetypes[i] === Union{}; name = throws(mitype(st)); @goto found
-            elseif st.head === :call && resolve(st.args[1]) === Core.throw; T = argty(c.ci, st.args[2]); name = T isa DataType && isconcretetype(T) ? string(nameof(T)) : nothing; @goto found; end
+            last_ || surely(c.ci, i) || return nothing, "several ways to an error"
+            last_ && st.head === :invoke && return throws(mitype(st), seen), "an error whose type isn't certain"
+            last_ && (T = argty(c.ci, st.args[2]); return (T isa DataType && T <: Exception ? string(nameof(T)) : nothing), "an error whose type isn't certain")
         end
         s = unique(filter(x -> x > 0, c.blocks[b].succs)); isempty(s) && break
-        length(s) == 1 || (item!(u, :giveup, g, "several ways to an error"); return)
+        length(s) == 1 || return nothing, "several ways to an error"
         b = first(s)
     end
-    @label found
-    failure!(u, g, name)
+    nothing, "an error whose type isn't certain"
 end
+"Does this statement surely not fail?"
+function surely(ci, i)
+    st = ci.code[i]
+    st.head === :throw_undef_if_not && return false
+    if st.head === :call && resolve(st.args[1]) === Core.memoryrefnew; return !(length(st.args) >= 4 && st.args[4] === true); end
+    st.head === :invoke || return true
+    mi = mitype(st); base(mi.def) && texts(mi.def) && return true
+    thrown(mi) === Union{} && return true
+    f = resolve(st.args[2]); f isa Union{Type,Function} && sizeof(typeof(f)) in (0, sizeof(DataType)) || return false
+    (try Base.infer_exception_type(f, Tuple{Any[argty(ci, x) for x in st.args[3:end]]...}) catch; Any end) === Union{}      # for the types at this call
+end
+"The types that Julia knows a function's errors to have."
+thrown(mi) = isdefined(mi, :cache) ? CC.widenconst(mi.cache.exctype) : Any
 
 function block!(u, fr, b, g, edge!, gone)
     c = fr.code; stmts = c.blocks[b].stmts
@@ -850,7 +872,7 @@ function unroll!(u, fr, h, phis, inits, g)
     all(v -> !(v isa Poison), vals) || return nothing
     for turn in 1:16
         for (k, i) in enumerate(phis); fr.env[i] = vals[k]; end
-        out, back = region!(u, fr, body, h, g, true)
+        out, back = region!(u, fr, body, h, g, true; flat=true)
         isempty(back) && return Tuple{Int,Int,Cube,Int}[(a, t, eg, 0) for (a, t, eg, _) in out]
         isempty(out) || return undo()
         length(u.nodes) - saved[4] > 4000 && return undo()
