@@ -6,6 +6,8 @@
     tools/python/mutants.py expect --file run.rt       only in crates/rattle/expect/src/run.rt (repeatable)
     tools/python/mutants.py nat --all --list           list them all, and build none
     tools/python/mutants.py nat --check-known          check the known-survivors list, and build nothing
+    tools/python/mutants.py lexer --file token.rt --all --record   record one file's run (#1710)
+    tools/python/mutants.py lexer --coverage           which files have a current record, and build nothing
     tools/python/mutants.py --changed origin/main      presubmit's sample: a few mutants of each crate changed
     tools/python/mutants.py syntax_matchers --all      a library nested in another crate's directory (#1709)
 
@@ -28,6 +30,15 @@ one a line: `operator | the changed line | why`. An entry matches that change in
 files. A listed survivor doesn't fail the run, and a listed mutant that is now killed is reported, so
 that the list stays true.
 
+A big crate, whose whole run takes days, is recorded a file at a time instead (#1710): src/FILE.rt's
+record is tests/mutants/NAME/FILE.txt, in the same form, and its entries match only in that file. Each
+starts with a stamp, `# ran at COMMIT (file BLOB): N mutants, K killed, S survived, T timed out`, which
+`--all --record` writes from a whole run of the file at a commit that has it as it is. The file's git
+blob says whether it has changed since, even once a squash merge drops the commit: `--coverage` shows
+each file's record as current, stale or missing. `--record` keeps the whys of the survivors still
+listed, drops the entries killed now, and writes each new survivor with the why UNREAD, which
+`--check-known` (and so presubmit) refuses until someone reads it. A crate keeps one kind of record.
+
 `--changed BASE` is the full presubmit's sample (#117): the crates with a file changed since BASE's
 merge base (under the crate's directory, or its known-survivors file), `--count` mutants of each (4 by
 default here), seeded from the commit so that a rerun draws the same ones, one build at a time, and no
@@ -39,6 +50,7 @@ mutant that is killed now, or one that timed out, is a note. `tools/python/mutan
 
 import argparse
 import functools
+import hashlib
 import pathlib
 import random
 import re
@@ -148,11 +160,17 @@ def all_mutants(lines, only_fn=None):
     return [(i, name, new) for i in code_lines(lines, only_fn) for name, new in mutants_of(lines[i])]
 
 
-def read_known(path):
+# The why that `--record` writes for a survivor nobody has read yet. read_known refuses it, so a record
+# can't be merged until each one is read.
+UNREAD = "UNREAD"
+
+
+def read_known(path, unread_ok=False):
     """{(operator, changed line): why} from a known-survivors file. The operator ends at the first ` | `
     and the why starts after the last, so a changed line may hold ` | ` itself (Rattle's `a | b`) and a
     why may not. A malformed line, or an operator that this tool doesn't have, is an error that names
-    the line."""
+    the line; so is a why still UNREAD, unless `unread_ok` (a per-file record, which --check-known
+    refuses instead, so that a run can still read it)."""
     known = {}
     names = {name for name, _, _ in OPERATORS} | {"delete-statement"}
     if path.exists():
@@ -166,6 +184,9 @@ def read_known(path):
             name, new, why = parts
             if name not in names:
                 sys.exit(f"error: {path}:{n}: no operator is named `{name}`")
+            if why == UNREAD and not unread_ok:
+                sys.exit(f"error: {path}:{n}: a survivor that `--record` wrote is still {UNREAD}: read it, then kill it "
+                         f"(a stronger contract, or a test) or say why it means the same as the original")
             known[(name, new)] = why
     return known
 
@@ -219,7 +240,95 @@ def commit_seed(commit):
 
 
 def known_path_of(name):
+    """A crate's one record for every file: tests/mutants/NAME.txt."""
     return ROOT / "tests/mutants" / f"{name}.txt"
+
+
+def records_dir_of(name):
+    """A crate's records one per source file (#1710): tests/mutants/NAME/, a FILE.txt for src/FILE.rt."""
+    return ROOT / "tests/mutants" / name
+
+
+def has_records(name):
+    """Whether the crate has a recorded run: one record for every file, or a record of at least one."""
+    return known_path_of(name).exists() or records_dir_of(name).is_dir()
+
+
+# A per-file record's stamp: the commit it ran at, the file's git blob hash then, and what the run found.
+# The blob says whether the file has changed since, even once the commit is squashed away.
+STAMP = re.compile(r"^# ran at ([0-9a-f]{40}) \(file ([0-9a-f]{40})\): (\d+) mutants, (\d+) killed, "
+                   r"(\d+) survived, (\d+) timed out$")
+COUNTS = ["mutants", "killed", "survived", "timeout"]
+
+
+def stamp_line(commit, blob, counts):
+    """A record's stamp. `survived` counts every survivor, listed or not: the record lists them."""
+    return (f"# ran at {commit} (file {blob}): {counts['mutants']} mutants, {counts['killed']} killed, "
+            f"{counts['survived']} survived, {counts['timeout']} timed out")
+
+
+def read_stamp(path):
+    """A record's stamp, {commit, blob, mutants, killed, survived, timeout}, or None if it has none."""
+    for line in path.read_text().splitlines():
+        m = STAMP.match(line)
+        if m:
+            return dict(zip(["commit", "blob"], m.groups()[:2]), **dict(zip(COUNTS, map(int, m.groups()[2:]))))
+    return None
+
+
+def blob_of(path):
+    """The file's git blob hash, as `git hash-object` gives it."""
+    data = path.read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def record_path_of(name, crate_dir, source):
+    """The record of one source file: src/lex/num.rt's is tests/mutants/NAME/lex/num.txt."""
+    return records_dir_of(name) / source.relative_to(crate_dir / "src").with_suffix(".txt")
+
+
+class Known:
+    """A crate's known survivors. One record for every file (tests/mutants/NAME.txt, or `--known`), whose
+    entries match in any file; or records one per source file (tests/mutants/NAME/FILE.txt, #1710), whose
+    entries match only in their file, and which a file without one doesn't have."""
+
+    def __init__(self, whole_path=None, whole=None, records=None):
+        self.whole_path, self.whole = whole_path, whole
+        self.records = records or {}  # source path → (record path, entries)
+
+    @classmethod
+    def load(cls, name, crate_dir, known=None):
+        """The crate's records; with `known`, that file as the one record for every file. A crate with
+        both kinds is an error: one truth a crate."""
+        if known is not None:
+            return cls(known, read_known(known))
+        whole, files = known_path_of(name), records_dir_of(name)
+        if whole.exists() and files.is_dir():
+            sys.exit(f"error: {name} has both {whole.relative_to(ROOT)} and {files.relative_to(ROOT)}/: keep one")
+        if whole.exists():
+            return cls(whole, read_known(whole))
+        if not files.is_dir():
+            return cls()  # no recorded run
+        records = {}
+        for path in sorted(files.rglob("*.txt")):
+            source = crate_dir / "src" / path.relative_to(files).with_suffix(".rt")
+            records[source] = (path, read_known(path, unread_ok=True))
+        return cls(records=records)
+
+    def lists(self, source, op, new):
+        """Whether the mutant (op, changed line, stripped) of `source` is listed as equivalent."""
+        if self.whole is not None:
+            return (op, new) in self.whole
+        return (op, new) in self.records.get(source, (None, {}))[1]
+
+    def path_for(self, source):
+        """The record that lists, or would list, a mutant of `source`."""
+        return self.whole_path if self.whole is not None else self.records.get(source, (None,))[0]
+
+    def __len__(self):
+        if self.whole is not None:
+            return len(self.whole)
+        return sum(len(entries) for _, entries in self.records.values())
 
 
 @functools.lru_cache(maxsize=None)
@@ -254,21 +363,25 @@ def library_of(arg, dirs):
 
 def sampled_dirs(dirs):
     """The libraries presubmit's sample maps a change to: every top-level crate, and a nested library
-    once it has a recorded run (its known-survivors file). Before that, a change under it counts for
+    once it has a recorded run (its known-survivors file, or a per-file record). Before that, a change under it counts for
     the crate around it, as it did before #1709."""
     tops = crate_dirs()
-    return {name: d for name, d in dirs.items() if name in tops or known_path_of(name).exists()}
+    return {name: d for name, d in dirs.items() if name in tops or has_records(name)}
 
 
 def changed_crates(paths, dirs):
     """The libraries that `paths` (relative to the root) touch: a file under the library's directory
-    (the innermost, for a nested one), or its known-survivors file. `dirs` is name → directory."""
+    (the innermost, for a nested one), or its known-survivors file or a per-file record of it. `dirs` is
+    name → directory."""
     out = set()
     deepest = sorted(dirs.items(), key=lambda item: len(pathlib.PurePosixPath(str(item[1])).parts), reverse=True)
     for path in paths:
         p = pathlib.PurePosixPath(path)
         if p.parent == pathlib.PurePosixPath("tests/mutants") and p.suffix == ".txt" and p.stem in dirs:
             out.add(p.stem)
+            continue
+        if len(p.parts) > 3 and p.parts[:2] == ("tests", "mutants") and p.parts[2] in dirs:
+            out.add(p.parts[2])
             continue
         for name, d in deepest:
             if pathlib.PurePosixPath(str(d)) in p.parents:
@@ -319,11 +432,12 @@ class Run:
     """One crate's mutants, built one at a time: the verdicts, the survivors that its known-survivors
     file doesn't list, and the listed ones that are killed now."""
 
-    def __init__(self, name, known_path, known):
-        self.name, self.known_path, self.known = name, known_path, known
+    def __init__(self, name, known):
+        self.name, self.known = name, known
         self.counts = {"killed": 0, "survived": 0, "equivalent": 0, "timeout": 0}
         self.survivors, self.stale, self.timeouts = [], [], []
         self.not_run = 0
+        self.verdicts = []  # (path, line index, operator, new line, verdict), each mutant built
 
 
 def classify(verdict, listed):
@@ -359,7 +473,8 @@ def run_mutants(run, target, mutants, lines_of, rel, timeout, tests, deadline=No
                 verdict = build(target, timeout, tests)
             finally:
                 planting.restore()
-            verdict, stale = classify(verdict, (op, new.strip()) in run.known)
+            verdict, stale = classify(verdict, run.known.lists(p, op, new.strip()))
+            run.verdicts.append((p, i, op, new, verdict))
             if stale:
                 run.stale.append((p, i, op, new))
             run.counts[verdict] += 1
@@ -383,7 +498,7 @@ def report(run, lines_of, rel):
     for p, i, op, new in run.survivors:
         print(f"  survived {rel[p]}:{i + 1}: {op}\n    was: {lines_of[p][i].strip()}\n    now: {new.strip()}")
     for p, i, op, new in run.stale:
-        print(f"  listed in {run.known_path.relative_to(ROOT)} but killed now: {op} | {new.strip()}")
+        print(f"  listed in {run.known.path_for(p).relative_to(ROOT)} but killed now: {op} | {new.strip()}")
 
 
 def prepare(name, only_files=(), only_fn=None):
@@ -414,6 +529,10 @@ def sample_changed(args):
     new, notes, sampled = [], [], 0
     for name in names:
         known_path = known_path_of(name)
+        if records_dir_of(name).is_dir():
+            notes.append(f"{name}: skipped, since its records are per file ({records_dir_of(name).relative_to(ROOT)}/), "
+                         f"which this sample doesn't read yet (#1710)")
+            continue
         if not known_path.exists():
             notes.append(f"{name}: skipped, since it has no recorded run ({known_path.relative_to(ROOT)} doesn't exist): "
                          f"run `tools/python/mutants.py {name} --all` and list its equivalent survivors there to include it")
@@ -430,7 +549,7 @@ def sample_changed(args):
         tests = ([] if args.no_tests else crate_tests(name)) + args.test
         if build(target, args.timeout, tests) != "survived":
             sys.exit(f"error: {target} doesn't build, or its tests don't pass, as it is")
-        run = Run(name, known_path, read_known(known_path))
+        run = Run(name, Known(known_path, read_known(known_path)))
         sampled += 1
         if not run_mutants(run, target, mutants, lines_of, rel, args.timeout, tests, deadline):
             return 130
@@ -456,6 +575,130 @@ def sample_changed(args):
     return 0
 
 
+def git(*args):
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+
+
+def record_problem(name, args, known, paths):
+    """Why `--record` can't run as asked, or None. A record must be a whole run of each file, of the text
+    that the commit it is stamped with has."""
+    if not args.all or args.only_fn or args.count is not None:
+        return "--record takes --all, and neither --fn nor --count: a record is every mutant of each file"
+    if args.known or known.whole is not None:
+        return (f"--record writes per-file records, and {name} has one record for every file "
+                f"({(known.whole_path or known_path_of(name)).relative_to(ROOT)}): keep one kind")
+    changed = git("status", "--porcelain", "--", *[str(p) for p in paths]).strip()
+    if changed:
+        return f"--record stamps the commit, but these files differ from it; commit them first:\n{changed}"
+    return None
+
+
+def entry_key(line):
+    """A record's entry line's (operator, changed line), or None for a comment or a blank."""
+    if not line.strip() or line.lstrip().startswith("#"):
+        return None
+    head, _, rest = line.partition(" | ")
+    return head.strip(), rest.rsplit(" | ", 1)[0].strip()
+
+
+def record(name, crate_dir, run, paths, lines_of):
+    """Write each file's record from a whole run of it: the stamp (commit, the file's blob, the counts),
+    the entries it had that are still survivors, and each new survivor with the why UNREAD. Returns 1 if
+    any survivor is unread, so that the run isn't taken as done."""
+    commit = git("rev-parse", "HEAD").strip()
+    unread = 0
+    for p in paths:
+        verdicts = [(op, new.strip(), v) for q, _, op, new, v in run.verdicts if q == p]
+        counts = {"mutants": len(verdicts), "killed": sum(v == "killed" for *_, v in verdicts),
+                  "survived": sum(v in ("survived", "equivalent") for *_, v in verdicts),
+                  "timeout": sum(v == "timeout" for *_, v in verdicts)}
+        survivors = [(op, new) for op, new, v in verdicts if v in ("survived", "equivalent")]
+        path = record_path_of(name, crate_dir, p)
+        old = path.read_text().splitlines() if path.exists() else [
+            f"# Mutants of {p.relative_to(ROOT)} that survive because they mean the same as the original "
+            f"(tools/python/mutants.py, #1710).",
+            "# Each line: operator | the changed line, as the mutant has it | why it is the same."]
+        comments = [line for line in old if entry_key(line) is None and line.strip() and not STAMP.match(line)]
+        kept = [line for line in old if entry_key(line) in survivors]
+        listed = {entry_key(line) for line in kept}
+        new = [f"{op} | {line} | {UNREAD}" for op, line in dict.fromkeys(survivors) if (op, line) not in listed]
+        unread += len(new)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(comments + [stamp_line(commit, blob_of(p), counts)] + kept + new) + "\n")
+        print(f"recorded {path.relative_to(ROOT)}: {counts['killed']} of {counts['mutants']} killed"
+              + (f", {len(new)} survivor(s) to read" if new else ""))
+    if unread:
+        print(f"{unread} survivor(s) are written with the why {UNREAD}: read each, then kill it (a stronger "
+              f"contract, or a test) or say why it means the same as the original. Until then the record "
+              f"doesn't pass --check-known, which presubmit runs.")
+    return 1 if unread else 0
+
+
+def check_known(name, crate_dir, known):
+    """Each listed survivor is still a mutant of its file (of any file, for a crate's one record); each
+    per-file record is stamped, names a file the crate mutates, and has no why still UNREAD. Builds
+    nothing."""
+    sources = crate_sources(crate_dir)
+    problems = 0
+    if known.whole is not None:
+        for op, new in stale_known(known.whole, [p.read_text().split("\n") for p in sources]):
+            print(f"  {known.whole_path}: no longer a mutant of {crate_path(name)}: {op} | {new}")
+            problems += 1
+    for source, (path, entries) in known.records.items():
+        rel_path = path.relative_to(ROOT)
+        if source not in sources:
+            print(f"  {rel_path}: {source.relative_to(ROOT)} isn't one of {name}'s files to mutate (moved, or deleted?)")
+            problems += 1
+            continue
+        if read_stamp(path) is None:
+            print(f"  {rel_path}: no stamp: write it with `tools/python/mutants.py {name} --file "
+                  f"{source.relative_to(crate_dir / 'src')} --all --record`")
+            problems += 1
+        for (op, new), why in entries.items():
+            if why == UNREAD:
+                print(f"  {rel_path}: a survivor still {UNREAD}: read it, then kill it (a stronger contract, or a test) "
+                      f"or say why it means the same as the original: {op} | {new}")
+                problems += 1
+        for op, new in stale_known(entries, [source.read_text().split("\n")]):
+            print(f"  {rel_path}: no longer a mutant of {source.relative_to(ROOT)}: {op} | {new}")
+            problems += 1
+    print(f"{len(known)} listed, {problems} stale")
+    return 1 if problems else 0
+
+
+def coverage(name, crate_dir, known):
+    """Each source file's record: current (stamped with the file as it is), stale (the file has changed
+    since), or none; and what the current ones' runs found. Builds nothing."""
+    rows, total, covered, found = [], 0, 0, dict.fromkeys(COUNTS, 0)
+    for source in crate_sources(crate_dir):
+        n = len(all_mutants(source.read_text().split("\n")))
+        total += n
+        rel_src = source.relative_to(ROOT)
+        if known.whole is not None:
+            rows.append(f"  {rel_src}: {n} mutants, in the crate's one record")
+            continue
+        path = known.records.get(source, (None,))[0]
+        stamp = read_stamp(path) if path else None
+        if stamp is None:
+            rows.append(f"  {rel_src}: {n} mutants, no record")
+        elif stamp["blob"] != blob_of(source):
+            rows.append(f"  {rel_src}: {n} mutants, stale: ran at {stamp['commit'][:10]}, and the file has changed since")
+        else:
+            covered += n
+            for k in COUNTS:
+                found[k] += stamp[k]
+            rows.append(f"  {rel_src}: {n} mutants, current: ran at {stamp['commit'][:10]}, {stamp['killed']} killed, "
+                        f"{stamp['survived']} survived, {stamp['timeout']} timed out")
+    print("\n".join(rows))
+    if known.whole is not None:
+        print(f"{name}: one record for every file ({known.whole_path.relative_to(ROOT)}), {total} mutants")
+        return 0
+    rate = f", {100 * found['killed'] / found['mutants']:.1f}% killed" if found["mutants"] else ""
+    print(f"{name}: current records cover {covered} of {total} mutants; their runs: {found['killed']} killed, "
+          f"{found['survived']} survived, {found['timeout']} timed out{rate}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("crate", nargs="?", help="the crate's name, as in crates/GROUP/NAME")
@@ -476,10 +719,16 @@ def main():
     ap.add_argument("--test", action="append", default=[], metavar="TARGET",
                     help="another test target that must also pass (repeatable)")
     ap.add_argument("--check-known", action="store_true",
-                    help="check that each listed survivor is still a mutant of the crate, and build nothing")
+                    help="check that each listed survivor is still a mutant of the crate, and each per-file record is "
+                         "stamped and names a file the crate has, and build nothing")
+    ap.add_argument("--record", action="store_true",
+                    help="with --all: write each file's record, tests/mutants/NAME/FILE.txt, stamped with the commit "
+                         "(#1710); a survivor not listed yet is written with the why UNREAD, to be read")
+    ap.add_argument("--coverage", action="store_true",
+                    help="which source files have a current record, a stale one, or none, and build nothing")
     args = ap.parse_args()
     if args.changed:
-        if args.crate or args.file or args.only_fn or args.all or args.list or args.known or args.check_known:
+        if args.crate or args.file or args.only_fn or args.all or args.list or args.known or args.check_known or args.record or args.coverage:
             ap.error("--changed takes no crate, and only --count, --seed, --budget, --timeout, --no-tests and --test")
         return sample_changed(args)
     if not args.crate:
@@ -487,16 +736,17 @@ def main():
     name = library_of(args.crate, library_dirs())
     crate_dir, paths, lines_of, rel, mutants = prepare(name, args.file, args.only_fn)
     target = label(name)
-    known_path = pathlib.Path(args.known) if args.known else known_path_of(name)
-    known = read_known(known_path)
+    known = Known.load(name, crate_dir, pathlib.Path(args.known) if args.known else None)
+    if args.record:
+        problem = record_problem(name, args, known, paths)
+        if problem:
+            ap.error(problem)
     if not args.all:
         mutants = pick(mutants, args.count if args.count is not None else 30, args.seed if args.seed is not None else 1)
     if args.check_known:
-        stale = stale_known(known, [p.read_text().split("\n") for p in crate_sources(crate_dir)] if args.file else list(lines_of.values()))
-        for op, new in stale:
-            print(f"  {known_path}: no longer a mutant of {crate_path(name)}: {op} | {new}")
-        print(f"{len(known)} listed, {len(stale)} stale")
-        return 1 if stale else 0
+        return check_known(name, crate_dir, known)
+    if args.coverage:
+        return coverage(name, crate_dir, known)
     if args.list:
         for p, i, op, new in mutants:
             print(f"{rel[p]}:{i + 1}: {op}: {new.strip()}")
@@ -506,10 +756,12 @@ def main():
     tests = ([] if args.no_tests else crate_tests(name)) + args.test
     if build(target, args.timeout, tests) != "survived":
         sys.exit(f"error: {target} doesn't build, or its tests don't pass, as it is")
-    run = Run(name, known_path, known)
+    run = Run(name, known)
     if not run_mutants(run, target, mutants, lines_of, rel, args.timeout, tests):
         return 130
     report(run, lines_of, rel)
+    if args.record:
+        return record(name, crate_dir, run, paths, lines_of)
     return 1 if run.survivors or run.stale else 0
 
 

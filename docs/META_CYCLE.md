@@ -157,7 +157,7 @@ an issue or one step of it. Its exits:
 - Against Julia, where there is a driver: `bun tools/typescript/src/difftest.ts`, hand-picked edges, and conformance
   outputs regenerated with `tests/conformance/regenerate.sh`.
 - For a foundation library: its laws (`check`, `expect`) and a mutation run (`tools/python/mutants.py`),
-  with each survivor explained.
+  with each survivor explained; for a big crate, a file at a time (`--file F --all --record`, #1710).
 
 ### Land: one layer becomes a merge
 

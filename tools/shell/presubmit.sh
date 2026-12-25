@@ -168,9 +168,11 @@ tail -3 /tmp/py_tools.$$
 rm -f /tmp/py_tools.$$
 tools/shell/handoff_test.sh > /tmp/handoff_test.$$ 2>&1 || { cat /tmp/handoff_test.$$; rm -f /tmp/handoff_test.$$; fail "tools/shell/handoff_test.sh fails"; }
 rm -f /tmp/handoff_test.$$
-for known in tests/mutants/*.txt; do
+# A crate's one record (NAME.txt) or its records one per file (NAME/, #1710).
+for known in tests/mutants/*.txt tests/mutants/*/; do
+  [ -e "$known" ] || continue
   name=$(basename "$known" .txt)
-  tools/python/mutants.py "$name" --check-known > /dev/null || fail "$known lists a mutant that the source no longer makes"
+  out=$(tools/python/mutants.py "$name" --check-known 2>&1) || { echo "$out"; fail "$known lists a mutant that the source no longer makes, has an unread survivor, or a record with no stamp or no file"; }
 done
 
 if [ -f tools/typescript/package.json ]; then
