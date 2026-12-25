@@ -11,7 +11,8 @@ one tool per layer, in the order #829 gives). The first port is `split_default`.
   reference Julia, `walk` and `isDir`, and Python's `\w`, whitespace, lines and path order, for ports
   whose output must match), `lib/repo.ts` (which files count, the tracked ones, and the crates with
   their deps and files: a new tool's crates and files come from here), `lib/crate_size.ts` (the crates and their lines), `lib/crate_dirs.ts`
-  (where each crate is), `lib/devout.ts` (a `.dev` output, parsed), `lib/merge3.ts` (diff3 conflict blocks resolved line by line) and `lib/merge_queue.ts` (the merge queue's steps, over a `Runner` and a `Hub` that tests replace). A shared Python module's port goes
+  (where each crate is), `lib/devout.ts` (a `.dev` output, parsed), `lib/output.ts` (`writeOut`/`writeErr`: output a
+  pipe gets whole, #1844), `lib/merge3.ts` (diff3 conflict blocks resolved line by line) and `lib/merge_queue.ts` (the merge queue's steps, over a `Runner` and a `Hub` that tests replace). A shared Python module's port goes
   here while its Python copy stays for its Python importers (#829's one exception to one copy of a
   tool); the tool's command line moves to `src/` at once, and the Python copy keeps only what its
   importers use. `lib/`'s tests sit in `src/`, beside the tool's.
@@ -22,6 +23,10 @@ one tool per layer, in the order #829 gives). The first port is `split_default`.
   flag.
 - **`bun run test`** type-checks (`tsc --noEmit`) and runs the tests. `tools/shell/presubmit.sh` runs it,
   after `bun install --frozen-lockfile`, among the static checks. `node_modules/` is git-ignored.
+- **Output:** write with `console.log`/`console.error`, or `lib/output.ts`'s `writeOut`/`writeErr` for bytes
+  or text that must end as given; never `process.stdout.write`. Every tool ends in `process.exit(main())`,
+  and an exit right after `process.stdout.write` drops what a pipe hasn't read yet: a reader that waits
+  gets at most 64 KiB (#1844).
 - **Running a tool:** from the repository's root, `bun tools/typescript/src/NAME.ts ARGS`. Write its
   usage at the top of the file, as the Python tools' docstrings do, and add a row for it to
   `tools/README.md`.

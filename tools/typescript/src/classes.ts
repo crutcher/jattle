@@ -15,6 +15,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { crateDir } from "../lib/crate_dirs.ts";
 import { isAlnumChar, juliaName, juliaText } from "../lib/julia_names.ts";
+import { writeErr } from "../lib/output.ts";
 import { juliaCommand, rattleEnum, rattleVariants, referenceJulia } from "../lib/toolkit.ts";
 
 const GEN = "tools/typescript/src/classes.ts";
@@ -439,7 +440,7 @@ export function main(): number {
   const [cmd = "", ...args] = juliaCommand("-e", DUMP, GROUPS.join(","), CLASSES.join(","), reference);
   const run = spawnSync(cmd, args, { input: feed(found), encoding: "utf8", maxBuffer: 1 << 30 });
   if (run.error !== undefined || run.status !== 0) {
-    process.stderr.write(run.stderr || `error: ${run.error?.message ?? `julia exited ${run.status}`}\n`);
+    writeErr(run.stderr || `error: ${run.error?.message ?? `julia exited ${run.status}`}\n`);
     return 1;
   }
   const { files, printed } = generate(found, heads, run.stdout.replace(/\r\n?/g, "\n"), reference);
