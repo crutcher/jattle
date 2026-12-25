@@ -52,8 +52,9 @@ python3 tools/python/schedule.py next --claimable any          # a contributor's
 python3 tools/python/schedule.py next --claimable maintainer   # the maintainer's agent, off the machine
 ```
 
-It prints the first Ready item in rank order that can start: blockers closed, no live claim, and no
-file overlap with a live claim. It only reads the project, which is public, but `gh` needs the
+It prints the first Ready item in rank order that can start: blockers closed, no live claim, and room under
+the overlap rule ([PLANNING.md](PLANNING.md#claiming): two claims in progress a crate, one a file, one
+where an issue is labelled `claim:exclusive`). It only reads the project, which is public, but `gh` needs the
 `read:project` scope for that (`gh auth refresh -s read:project`). If `next` fails for lack of
 access, list the candidates by label and check them yourself:
 

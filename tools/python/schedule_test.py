@@ -1576,15 +1576,33 @@ class PathsTest(unittest.TestCase):
         self.assertFalse(schedule.overlap({"tools/python/schedule.py"}, {"tools/python/trajectory.py"}))
         self.assertFalse(schedule.overlap({"crates/math/nat"}, {"crates/math/natural"}))
 
-    def test_paths_overlap_with_a_live_claim(self):
+    def test_the_overlap_rule(self):
+        """#1991: claims In Progress hold; two a crate, one a path outside a crate, one if exclusive."""
+        def claim(n, scope, handed=False, exclusive=False, live=True):
+            r = dict(rec("claimed", f"crutcher/a{n}", n, at()), handed=handed)
+            return {"holder": r if live else None, "expired": None if live else r, "scope": set(scope),
+                    "exclusive": exclusive}
+        types, nat, tool = "crates/verne/types", "crates/math/nat", "tools/python/schedule.py"
         claims = {
-            10: {"holder": rec("claimed", "napes/7f3a21", 1, at()), "expired": None, "scope": {"crates/verne/types"}},
-            11: {"holder": None, "expired": rec("claimed", "crutcher/b", 2, at()), "scope": {"crates/math/nat"}},
-            12: {"holder": rec("claimed", "crutcher/c", 3, at()), "expired": None, "scope": {"crates/verne/types"}},
+            10: claim(10, [types]), 12: claim(12, [types]),          # two In Progress in types: it is full
+            13: claim(13, [types, "crates/verne/eval"], handed=True),  # handed off: holds nothing
+            11: claim(11, [nat], live=False),                         # its lease is over
+            14: claim(14, ["crates/verne/lower"]),                    # one In Progress in lower: room for one
+            15: claim(15, [tool]),                                    # a file outside the crates: one claim
+            16: claim(16, ["crates/verne/syntax"], exclusive=True),   # a shared table: the crate alone
         }
-        scopes = {20: {"crates/verne/types"}, 21: {"crates/math/nat"}, 22: {"docs"}, 10: {"crates/verne/types"}}
-        self.assertEqual(schedule.overlapping(scopes, claims), {20: [10, 12], 10: [12]})
-        self.assertEqual(schedule.overlap_pairs(scopes, claims), [(10, 12), (20, 10), (20, 12)])
+        scopes = {20: {types}, 21: {nat}, 22: {"docs"}, 23: {"crates/verne/eval"}, 24: {"crates/verne/lower"},
+                  25: {"tools/python"}, 26: {"crates/verne/syntax"}, 27: {"crates/verne/lower", types}, 10: {types}}
+        self.assertEqual(schedule.overlapping(scopes, claims), {20: [10, 12], 25: [15], 26: [16], 27: [10, 12]})
+        # An exclusive issue waits for its crates to be empty of claims In Progress.
+        self.assertEqual(schedule.overlapping({24: {"crates/verne/lower"}, 23: {"crates/verne/eval"}}, claims, {24, 23}),
+                         {24: [14]})
+        # The audit's pairs: the Ready items held back; the claims are within the rule among themselves.
+        self.assertEqual(schedule.overlap_pairs(scopes, claims),
+                         [(20, 10), (20, 12), (25, 15), (26, 16), (27, 10), (27, 12)])
+        # A third claim In Progress in types, and a second beside the exclusive one, are beyond it.
+        claims[17], claims[18] = claim(17, [types]), claim(18, ["crates/verne/syntax/matchers"])
+        self.assertEqual(schedule.overlap_pairs({}, claims), [(10, 12), (10, 17), (12, 17), (16, 18)])
         rows = [{"number": n, "state": "OPEN", "epic": False, "blockers": [], "labels": [], "queue": "ready"}
                 for n in (20, 21, 22)]
         self.assertEqual(schedule.next_item(rows, ready=True, skip={20})["number"], 21)
@@ -1744,8 +1762,8 @@ class ClaimProtocolTest(unittest.TestCase):
                                (1, 10, "OPEN", {"status": "Ready", "kind": "Meta"}),
                                (2, 20, "OPEN", {"status": "Ready", "kind": "Meta"}),
                                (3, 30, "OPEN", {"status": "Backlog", "kind": "Meta"})])
-        fake.bodies = {1: "Edit crates/verne/types/src/x.rt.", 2: "Edit docs/PLANNING.md."}
-        fake.post(3, schedule.claimed_comment("napes/7f3a21", at(48), paths=["crates/verne/types/specs/X.antt"]),
+        fake.bodies = {1: "Edit tools/python/schedule.py.", 2: "Edit docs/PLANNING.md."}
+        fake.post(3, schedule.claimed_comment("napes/7f3a21", at(48), paths=["tools/python/schedule.py"]),
                   "napes", at())
         fake.post(4, schedule.claimed_comment("napes/e", at(48)), "napes", at())
         claimed = schedule.claim_threads(schedule.items(proj), [1, 2])
@@ -1756,4 +1774,28 @@ class ClaimProtocolTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             schedule.main(["next"])
         self.assertIn("#2 ", out.getvalue())
-        self.assertIn("skipped #1: its files overlap the live claim on #3", err.getvalue())
+        self.assertIn("skipped #1: its files are held by the claims in progress on #3", err.getvalue())
+
+    def test_next_follows_the_overlap_rule(self):
+        """One claim In Progress leaves its crate open; a handed-off one holds nothing; an exclusive one,
+        by its issue's label, holds the crate alone."""
+        fake, proj = self.use([(1, 10, "OPEN", {"status": "Ready", "kind": "Meta"}),
+                               (2, 20, "OPEN", {"status": "Ready", "kind": "Meta"}),
+                               (3, 30, "OPEN", {"status": "In progress", "kind": "Meta"}),
+                               (4, 40, "OPEN", {"status": "In review", "kind": "Meta"}),
+                               (5, 50, "OPEN", {"status": "In progress", "kind": "Meta", "labels": ["claim:exclusive"]})])
+        fake.bodies = {1: "Edit crates/verne/types/src/x.rt.", 2: "Edit crates/verne/lower/src/y.rt."}
+        fake.post(3, schedule.claimed_comment("napes/c", at(48), paths=["crates/verne/types/specs/X.antt"]), "napes", at())
+        fake.post(4, schedule.claimed_comment("napes/d", at(48), paths=["crates/verne/types"]), "napes", at())
+        fake.post(4, schedule.claim_line("handed off", "napes/d", prs=[90]), "napes", at())
+        def nexts():
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                schedule.main(["next"])
+            return out.getvalue(), err.getvalue()
+        out, err = nexts()
+        self.assertIn("#1 ", out)  # types has one claim In Progress and one handed off
+        self.assertEqual(err, "")
+        fake.post(5, schedule.claimed_comment("napes/e", at(48), paths=["crates/verne/types/src/table.rt"]), "napes", at())
+        out, err = nexts()
+        self.assertIn("#2 ", out)
+        self.assertIn("skipped #1: its files are held by the claims in progress on #3 #5", err)
