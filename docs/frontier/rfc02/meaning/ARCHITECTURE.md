@@ -9,7 +9,7 @@ The three RFCs ask one question from three sides: **what is a run, and who may s
 - **Three kinds of ending, one type** (`End`, `cli/proofs/Endings.antt`): Julia's own (finished, a parse or lowering error, an uncaught exception); the edge of our definition (not supported, a type question gave up); too little of something, and of what (moves, callers, nesting, source, memory). A fourth, "an effect wasn't performed", belongs to the host.
 - **A limit is a question that the host asks between two steps.** The step doesn't know it. Then *honest* and *monotone* hold for every limit at once, also for one that we haven't thought of (`eval/lemmas/Hosts.antt`, 50 lines, *proved*).
 - **The fuel should count up, in the host's notes.** Today it counts down inside the state. So more fuel is another state, and 169 lines (`Fuel.antt`) say that this doesn't matter.
-- **Limit the resource, not a stand-in for it.** Today's `fits` multiplies 200,000 calls by 4,096 bytes of native stack. On the stackless machine a waiting caller costs 1.4 KB and 141 bytes for each local, so 200,000 calls are 0.3 GB for a small function and 11.5 GB for one with 400 locals (*ran*). If the host counts the cells that wait, *fit* is the test itself, and what a cell weighs is known at compile time.
+- **Limit the resource, not a stand-in for it.** Today's `fits` multiplies 200,000 calls by 4,096 bytes of native stack. On the stackless machine a waiting caller costs 1.4 KB and 141 bytes for each local, so 200,000 calls are 0.3 GB for a small function and 11.5 GB for one with 400 locals (*ran* at up to 25,000 calls, the rest by the same slope). If the host counts the cells that wait, *fit* is the test itself, and what a cell weighs is known at compile time.
 
 ## Shape 1: the step is the definition, and hosts stand around it
 
@@ -36,7 +36,7 @@ Both evaluators and today's fuel stay. A part of a run is a record with its run,
 
 ## My pick
 
-**Shape 1 as the definition, with shape 3 as the bridge until the kernel runs everything.** Trees stay as a view: they are grown from the step by one function (`shown`, 5 lines), and the two kinds of tree are one (`tied`). So whoever needs one has it, and nobody has to believe in it.
+**Shape 1 as the definition, with shape 3 as the bridge until the kernel runs everything.** Trees stay as a view: they are grown from the step by one function (`shown`), and the two kinds of tree are one (`tied`). So whoever needs one has it, and nobody has to believe in it. Measured on three facts, data took 108 lines, trees 137 and 197.
 
 Three things to settle early, since they are cheap now and dear later:
 

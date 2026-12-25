@@ -25,7 +25,7 @@ all builtins (none throws `exhausted` or `stack_overflow`): 150 to 250 lines. Se
 
 ## Where it stands
 
-13:08 UTC. **Everything in this table is proved, with no open lemma,** and Bazel accepts it (last build at 13:03: `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`; since then only `node-is` in `Bodies.antt` is new).
+13:02 UTC. **Everything in this table is proved, with no open lemma,** and Bazel accepts it (last build at 13:00: `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`; since then only `node-is` in `Bodies.antt` is new).
 The verdict on trees or data is written: [TREES-OR-DATA.md](TREES-OR-DATA.md). The red team is at work.
 
 | File | What it says |
@@ -65,10 +65,27 @@ The verdict on trees or data is written: [TREES-OR-DATA.md](TREES-OR-DATA.md). T
 | Four programs (ends, throws, endless, cut by a limit): both evaluators write the same bytes, and what the statement says of them | ran, on the binary of `972d148d` | below |
 | The limit on calls is reported as Julia's: `ERROR: LoadError: StackOverflowError:`, exit 1 | ran | `f(n) = f(n + 1) + 1; f(0)` |
 | **The parser's limit is reported as a syntax error, on a file that Julia runs:** 16,000 nested parentheses give `ParseError` and exit 1; Julia prints the value, exit 0 (its own parser overflows, warns, and falls back). With 9,000 both print it | ran | `x = ((…1…))` |
-| **By default an endless loop prints nothing:** `while true; println(1); end` writes nothing on the recursion, which gives a statement's effects at its end. `--machine` prints at once | ran, one second each | the contract of `session::step` allows both |
-
+| **By default an endless loop prints nothing:** `while true; println(1); end` writes nothing on the recursion, which gives a statement's effects at its end. `--machine` prints at once | ran, one second each | the contract of `session::step` allows both; crutcher measured the same on crutcher/verne#1671 |
 | **Trees or data:** three facts, three fresh agents, one way each. Plain data 108 lines, the whole run's tree 137, bodies' trees 197 | ran, one try each | [measured/](measured/), [TREES-OR-DATA.md](TREES-OR-DATA.md) |
-| **What a waiting caller costs** (`f(n) = n == 0 ? 0 : f(n - 1) + 1`, resident memory at depths 5,000 and 25,000): the machine 1.4 KB and about 141 bytes for each more local; the recursion 5.2 KB and about 141 | ran, on the binary of `972d148d` | so `call_depth` doesn't bound memory: at 200,000 calls, 0.3 GB for a small function and 11.5 GB for one with 400 locals |
+| **What a waiting caller costs** (`f(n) = n == 0 ? 0 : f(n - 1) + 1`, resident memory at depths 5,000 and 25,000): the machine 1.4 KB and about 141 bytes for each more local; the recursion 5.2 KB and about 141. With `x = n + i` for each local, about 250 bytes: 100 of them and 50,000 calls take 1.3 GB on the machine | ran, on the binary of `972d148d`, once each | so `call_depth` doesn't bound memory: at 200,000 calls, by the same slope, 0.3 GB for a small function and 11.5 GB for one with 400 locals |
+
+## Which requests does the real step make already? (D4; read in `EvalIr.antt` and `Reflect.antt`)
+
+The step reaches the process through one lens (`machine_process`), so each request below is a function that could become one.
+
+| Request | Today | What stands in the way |
+|---|---|---|
+| Write output | one place, `printed` in `run_builtin_at` | **nothing: that no move reads it back is proved** (`Blind`, `Trace.antt`) |
+| Read a global | `read_global`; also `named_type`, for errors, and the callee's name | three places, one meaning |
+| Write a global | `store`, for a global target | nothing |
+| Make an object | `new_cell` | its name is the heap's length, so two makers don't commute (D9) |
+| Read or write a field | `call_process`, operators 45 and 46 | printing a mutable value (`materialize`) and reporting one (`own`) read the whole heap |
+| Choose a method | `s_apply` | it interns the call's type first, so **a question writes** (D8) |
+| Ask for a type | `typeof`, `apply_type` | the same |
+| Define a function or a type | `declare_m`, `define_m`, `new_type` | nothing; each is a move of its own |
+| Exceptions being handled | `handling`, `rethrow`, `pop_to`, kept in the process | they belong to the task |
+
+So of nine, output is clean and proved, three are single functions with nothing in the way, and types and names (D8, D9) are the real work.
 
 ## Decisions, with reasons
 
