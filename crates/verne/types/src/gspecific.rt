@@ -1,0 +1,845 @@
+//! Specificity on the open store (#1233 layer 2, `specs/GSpecific.antt`): Julia 1.14.0-rc1's
+//! `jl_type_morespecific` (subtype.c S:7816–7860) where a side has type variables. Both sides closed, it
+//! is `specific::more_specific`; a free variable on either side gives `false`, as in Julia. Otherwise,
+//! after `obviously_disjoint` on open terms (`od_s`, the model's `disjoint`), `b <: a` and `a <: b` are
+//! asked through `grefute::sub_open`. Where neither is under the other, `type_morespecific_` on open
+//! terms is needed (layer 3), so the answer is `None`, as it is wherever a `<:` gives up or the
+//! disjointness can't be told.
+
+use crate::grefute::sub_open;
+use crate::gsets::Verdict;
+use crate::gstore::{no_free, GArg, GNode};
+use crate::gnodes::closed_id;
+use crate::instances::same_syms;
+use crate::gmatch::{ancestor_of, copy_param};
+use crate::nodes::{is_any_node, is_bottom};
+use crate::specific::{more_specific, obviously_disjoint};
+use crate::{find, nominal_le, Decl, Node, Param, NO_WRAPPER};
+
+ghost { use Rattle.types.specs.GSpecific as sgs };
+ghost { from Rattle.types.specs.Sets use WellFormed };
+ghost { from Prim.Native.Nat use ◌^◌ };
+
+/// A side of a disjointness question: a handle of the open store or of Stage A's.
+#[derive(Drop)]
+pub enum Side {
+    OnG(u32),
+    OnA(u32),
+}
+
+/// A parameter or tuple element as the disjointness test reads it: a type, a value, or a declared type
+/// that has no Stage A node to compare.
+#[derive(Drop)]
+pub enum PSide {
+    PT(Side),
+    PV(Param),
+    PU,
+}
+
+/// A list of parameters or elements, by the node that holds it: a Stage A union or tuple's members, an
+/// open one's, a declaration's parameters, or an open application's arguments.
+#[derive(Drop)]
+pub enum PList {
+    ElemsA(u32),
+    ElemsG(u32),
+    ParamsA(u32),
+    ArgsG(u32),
+}
+
+/// What a side is to the disjointness test: a union, a tuple, a named type (its wrapper, its declaration
+/// if it has one, its parameters), `Type{…}`, a variable, `Union{}`, or something it doesn't read.
+#[derive(Drop)]
+pub enum Shape {
+    SUnion(PList),
+    STuple(PList),
+    SNamed(u32, Option<u32>, PList),
+    SType,
+    SVar,
+    SBottom,
+    SUnknown,
+}
+
+// ---- Three-valued answers
+
+/// `&&` on yes, no and don't know (`sgs.and3`): no wins.
+fn and3(x: Option<bool>, y: Option<bool>) -> Option<bool>
+    ensures { result ≡ sgs.and3 x y }
+{
+    match x {
+        Some(false) => Some(false),
+        Some(true) => y,
+        None => match y {
+            Some(false) => Some(false),
+            _ => None,
+        },
+    }
+}
+
+/// `||` on yes, no and don't know (`sgs.or3`): yes wins.
+fn or3(x: Option<bool>, y: Option<bool>) -> Option<bool>
+    ensures { result ≡ sgs.or3 x y }
+{
+    match x {
+        Some(true) => Some(true),
+        Some(false) => y,
+        None => match y {
+            Some(true) => Some(true),
+            _ => None,
+        },
+    }
+}
+
+/// `!` on yes, no and don't know (`sgs.not3`).
+fn not3(x: Option<bool>) -> Option<bool>
+    ensures { result ≡ sgs.not3 x }
+{
+    match x {
+        Some(b) => Some(!b),
+        None => None,
+    }
+}
+
+// ---- Sides
+
+/// A closed open-store node as its Stage A handle (`sgs.norm`).
+fn norm(g: &[GNode], x: &Side) -> Side
+    ensures { result ≡ sgs.norm g.now x.now }
+{
+    match x {
+        Side::OnG(h) => match closed_id(g, *h) {
+            Some(c) => Side::OnA(c),
+            None => Side::OnG(*h),
+        },
+        Side::OnA(c) => Side::OnA(*c),
+    }
+}
+
+/// A side with its run of binders taken off (`sgs.unwrap`, Julia's `unwrap_unionall`).
+fn unwrap(f: usize, g: &[GNode], x: &Side) -> Side
+    ensures { result ≡ sgs.unwrap f g.now x.now }
+{
+    if f == 0 {
+        return norm(g, x);
+    }
+    match x {
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i >= g.len() {
+                return Side::OnG(*h);
+            }
+            match &g[i] {
+                GNode::All(_, _, _, b) => {
+                    let body = norm(g, &Side::OnG(*b));
+                    unwrap(f - 1, g, &body)
+                }
+                _ => Side::OnG(*h),
+            }
+        }
+        Side::OnA(c) => Side::OnA(*c),
+    }
+}
+
+/// Whether a side is `Any` (`sgs.any_s`).
+fn any_s(store: &[Node], x: &Side) -> bool
+    ensures { result ≡ sgs.any_s store.now x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            (i < store.len()) && is_any_node(&store[i])
+        }
+        Side::OnG(_) => false,
+    }
+}
+
+/// Whether a side is `Core.TypeofBottom` (`sgs.tob_s`).
+fn tob_s(store: &[Node], x: &Side) -> bool
+    ensures { result ≡ sgs.tob_s store.now x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::Nominal(d) => *d == crate::builtins::TYPEOFBOTTOM,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        Side::OnG(_) => false,
+    }
+}
+
+/// Whether a side is `Union{}` (`sgs.bot_s`).
+fn bot_s(store: &[Node], x: &Side) -> bool
+    ensures { result ≡ sgs.bot_s store.now x.now }
+{
+    match x {
+        Side::OnA(c) => is_bottom(store, *c),
+        Side::OnG(_) => false,
+    }
+}
+
+/// Whether a side is a variable (`sgs.var_s`).
+fn var_s(g: &[GNode], x: &Side) -> bool
+    ensures { result ≡ sgs.var_s g.now x.now }
+{
+    match x {
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::BVar(_) => true,
+                    GNode::Free(_) => true,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        Side::OnA(_) => false,
+    }
+}
+
+/// Whether two sides are one handle (`sgs.same_s`).
+fn same_s(x: &Side, y: &Side) -> bool
+    ensures { result ≡ sgs.same_s x.now y.now }
+{
+    match x {
+        Side::OnA(c) => match y {
+            Side::OnA(d) => *c == *d,
+            Side::OnG(_) => false,
+        },
+        Side::OnG(h) => match y {
+            Side::OnG(k) => *h == *k,
+            Side::OnA(_) => false,
+        },
+    }
+}
+
+/// Whether two parameter values are the same (`sgs.same_value`).
+fn same_value(p: &Param, q: &Param) -> bool
+    ensures { result ≡ sgs.same_value p.now q.now }
+{
+    match p {
+        Param::IntValue(a) => match q {
+            Param::IntValue(b) => *a == *b,
+            _ => false,
+        },
+        Param::BoolValue(a) => match q {
+            Param::BoolValue(b) => if *a { *b } else { !*b },
+            _ => false,
+        },
+        Param::SymValue(a) => match q {
+            Param::SymValue(b) => same_syms(a, b),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// ---- Shapes
+
+/// A Stage A parameter as a side (`sgs.param_side`): a declared type by its node, where the store has it.
+fn param_side(store: &[Node], p: &Param) -> PSide
+    ensures { result ≡ sgs.param_side store.now p.now }
+{
+    match p {
+        Param::Ty(c) => PSide::PT(Side::OnA(*c)),
+        Param::Declared(d) => match find(store, &Node::Nominal(*d)) {
+            Some(c) => {
+                if c < 4294967296 {
+                    PSide::PT(Side::OnA(c as u32))
+                } else {
+                    PSide::PU
+                }
+            }
+            None => PSide::PU,
+        },
+        _ => PSide::PV(copy_param(p)),
+    }
+}
+
+/// An open argument as a side (`sgs.garg_side`).
+fn garg_side(x: &GArg) -> PSide
+    ensures { result ≡ sgs.garg_side x.now }
+{
+    match x {
+        GArg::GTy(h) => PSide::PT(Side::OnG(*h)),
+        GArg::GInt(n) => PSide::PV(Param::IntValue(*n)),
+        GArg::GBool(b) => PSide::PV(Param::BoolValue(*b)),
+        GArg::GSym(s) => PSide::PV(Param::SymValue(s.to_vec())),
+    }
+}
+
+/// How long a list is (`sgs.plen`).
+fn plen(store: &[Node], ds: &[Decl], g: &[GNode], xs: &PList) -> usize
+    ensures { result ≡ sgs.plen store.now ds.now g.now xs.now }
+{
+    match xs {
+        PList::ElemsA(c) => {
+            let i = *c as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::Union(v) => v.len(),
+                    Node::Tuple(v) => v.len(),
+                    Node::Vararg(v, _) => v.len(),
+                    _ => 0,
+                }
+            } else {
+                0
+            }
+        }
+        PList::ElemsG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::GUnion(v) => v.len(),
+                    GNode::GTuple(v) => v.len(),
+                    GNode::GVararg(v, _) => v.len(),
+                    _ => 0,
+                }
+            } else {
+                0
+            }
+        }
+        PList::ParamsA(d) => {
+            let i = *d as usize;
+            if i < ds.len() { ds[i].params.len() } else { 0 }
+        }
+        PList::ArgsG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::App(_, v) => v.len(),
+                    _ => 0,
+                }
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// A handle of a list as a side, `PU` past its end.
+fn handle_at(on_g: bool, v: &[u32], j: usize) -> PSide
+    ensures { result ≡ sgs.handle_at on_g v.now j }
+{
+    if j < v.len() {
+        if on_g { PSide::PT(Side::OnG(v[j])) } else { PSide::PT(Side::OnA(v[j])) }
+    } else {
+        PSide::PU
+    }
+}
+
+/// Entry `j` of a list as a side (`sgs.pside_at`).
+fn pside_at(store: &[Node], ds: &[Decl], g: &[GNode], xs: &PList, j: usize) -> PSide
+    ensures { result ≡ sgs.pside_at store.now ds.now g.now xs.now j }
+{
+    match xs {
+        PList::ElemsA(c) => {
+            let i = *c as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::Union(v) => handle_at(false, v, j),
+                    Node::Tuple(v) => handle_at(false, v, j),
+                    Node::Vararg(v, _) => handle_at(false, v, j),
+                    _ => PSide::PU,
+                }
+            } else {
+                PSide::PU
+            }
+        }
+        PList::ElemsG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::GUnion(v) => handle_at(true, v, j),
+                    GNode::GTuple(v) => handle_at(true, v, j),
+                    GNode::GVararg(v, _) => handle_at(true, v, j),
+                    _ => PSide::PU,
+                }
+            } else {
+                PSide::PU
+            }
+        }
+        PList::ParamsA(d) => {
+            let i = *d as usize;
+            if i < ds.len() {
+                if j < ds[i].params.len() {
+                    param_side(store, &ds[i].params[j])
+                } else {
+                    PSide::PU
+                }
+            } else {
+                PSide::PU
+            }
+        }
+        PList::ArgsG(h) => {
+            let i = *h as usize;
+            if i < g.len() {
+                match &g[i] {
+                    GNode::App(_, v) => {
+                        if j < v.len() { garg_side(&v[j]) } else { PSide::PU }
+                    }
+                    _ => PSide::PU,
+                }
+            } else {
+                PSide::PU
+            }
+        }
+    }
+}
+
+/// What a side is (`sgs.shape`).
+fn shape(store: &[Node], ds: &[Decl], g: &[GNode], x: &Side) -> Shape
+    ensures { result ≡ sgs.shape store.now ds.now g.now x.now }
+{
+    match x {
+        Side::OnA(c) => {
+            let i = *c as usize;
+            if i >= store.len() {
+                return Shape::SUnknown;
+            }
+            match &store[i] {
+                Node::Union(_) => Shape::SUnion(PList::ElemsA(*c)),
+                Node::Tuple(_) => Shape::STuple(PList::ElemsA(*c)),
+                Node::Vararg(_, _) => Shape::STuple(PList::ElemsA(*c)),
+                Node::Nominal(d) => {
+                    let j = *d as usize;
+                    if j < ds.len() {
+                        Shape::SNamed(ds[j].wrapper, Some(*d), PList::ParamsA(*d))
+                    } else {
+                        Shape::SUnknown
+                    }
+                }
+                Node::TypeOf(_) => Shape::SType,
+                Node::TypeEgal(_, _) => Shape::SType,
+                Node::Bottom => Shape::SBottom,
+                _ => Shape::SUnknown,
+            }
+        }
+        Side::OnG(h) => {
+            let i = *h as usize;
+            if i >= g.len() {
+                return Shape::SUnknown;
+            }
+            match &g[i] {
+                GNode::GUnion(_) => Shape::SUnion(PList::ElemsG(*h)),
+                GNode::GTuple(_) => Shape::STuple(PList::ElemsG(*h)),
+                GNode::GVararg(_, _) => Shape::STuple(PList::ElemsG(*h)),
+                GNode::App(w, _) => Shape::SNamed(*w, None, PList::ArgsG(*h)),
+                GNode::GTypeOf(_) => Shape::SType,
+                GNode::BVar(_) => Shape::SVar,
+                GNode::Free(_) => Shape::SVar,
+                _ => Shape::SUnknown,
+            }
+        }
+    }
+}
+
+/// Whether two named shapes have one name (`sgs.same_name`): the same wrapper, or, for declarations
+/// without one, the same declaration.
+fn same_name(w: u32, d: &Option<u32>, w2: u32, d2: &Option<u32>) -> bool
+    ensures { result ≡ sgs.same_name w d.now w2 d2.now }
+{
+    if w == NO_WRAPPER {
+        if w2 != NO_WRAPPER {
+            return false;
+        }
+        match d {
+            Some(a) => match d2 {
+                Some(b) => *a == *b,
+                None => false,
+            },
+            None => false,
+        }
+    } else {
+        w == w2
+    }
+}
+
+/// The first declaration from `i` on that is an instance of `w` (`sgs.first_from`).
+fn first_from(n: usize, ds: &[Decl], w: u32, i: usize) -> Option<u32>
+    ensures { result ≡ sgs.first_from n ds.now w i }
+{
+    if n == 0 {
+        return None;
+    }
+    if i >= ds.len() {
+        return None;
+    }
+    if ds[i].wrapper == w {
+        if i < 4294967296 {
+            return Some(i as u32);
+        }
+        return None;
+    }
+    first_from(n - 1, ds, w, i + 1)
+}
+
+/// Whether the named type `(w, d)` has a supertype named `(w2, d2)` (`sgs.named_rel`): from its
+/// declaration, or from the first instance of its wrapper (every instance has the same supertypes'
+/// names); `None` where there is none to walk from.
+fn named_rel(ds: &[Decl], w: u32, d: &Option<u32>, w2: u32, d2: &Option<u32>) -> Option<bool>
+    ensures { result ≡ sgs.named_rel ds.now w d.now w2 d2.now }
+{
+    let from = match d {
+        Some(e) => Some(*e),
+        None => first_from(ds.len(), ds, w, 0),
+    };
+    match from {
+        Some(e) => {
+            if w2 == NO_WRAPPER {
+                match d2 {
+                    Some(t) => Some(nominal_le(ds, e, *t)),
+                    None => Some(false),
+                }
+            } else {
+                match ancestor_of(ds.len(), ds, w2, e) {
+                    Some(_) => Some(true),
+                    None => Some(false),
+                }
+            }
+        }
+        None => None,
+    }
+}
+
+// ---- `obviously_disjoint` on open terms (the model's `disjoint`)
+
+/// Two shapes that aren't two tuples or named types (`sgs.od_other`): two datatypes the test doesn't
+/// read; else `Union{}` on either side.
+fn od_other(sx: &Shape, sy: &Shape) -> Option<bool>
+    ensures { result ≡ sgs.od_other sx.now sy.now }
+{
+    if dt_shape(sx) && dt_shape(sy) {
+        return None;
+    }
+    Some(bot_shape(sx) || bot_shape(sy))
+}
+
+/// Whether a shape is a datatype's (`sgs.dt_shape`).
+fn dt_shape(s: &Shape) -> bool
+    ensures { result ≡ sgs.dt_shape s.now }
+{
+    match s {
+        Shape::STuple(_) => true,
+        Shape::SNamed(_, _, _) => true,
+        Shape::SType => true,
+        _ => false,
+    }
+}
+
+/// Whether a shape is `Union{}`'s (`sgs.bot_shape`).
+fn bot_shape(s: &Shape) -> bool
+    ensures { result ≡ sgs.bot_shape s.now }
+{
+    match s {
+        Shape::SBottom => true,
+        _ => false,
+    }
+}
+
+/// The quick answers before the shapes (`sgs.od_front`).
+fn od_front(store: &[Node], ds: &[Decl], x: &Side, y: &Side) -> Option<Option<bool>>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    ensures { result ≡ sgs.od_front store.now ds.now x.now y.now }
+{
+    match x {
+        Side::OnA(c) => match y {
+            Side::OnA(d) => return Some(Some(obviously_disjoint(store, ds, *c, *d))),
+            Side::OnG(_) => {}
+        },
+        Side::OnG(_) => {}
+    }
+    if same_s(x, y) || any_s(store, x) || any_s(store, y) || tob_s(store, x) {
+        return Some(Some(false));
+    }
+    None
+}
+
+/// A side's shape after unwrapping (`sgs.ushape`).
+fn ushape(store: &[Node], ds: &[Decl], g: &[GNode], x: &Side) -> Shape
+    ensures { result ≡ sgs.ushape store.now ds.now g.now x.now }
+{
+    let u = unwrap(g.len(), g, x);
+    shape(store, ds, g, &u)
+}
+
+/// Whether `x` and `y` are obviously disjoint, in at most `f` steps (`sgs.od_s`): yes, no, or don't know.
+pub fn od_s(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], x: &Side, y: &Side) -> Option<bool>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    ensures { result ≡ sgs.od_s f store.now ds.now g.now x.now y.now }
+{
+    if f == 0 {
+        return None;
+    }
+    let nx = norm(g, x);
+    let ny = norm(g, y);
+    match od_front(store, ds, &nx, &ny) {
+        Some(r) => r,
+        None => {
+            let sx = ushape(store, ds, g, &nx);
+            let sy = ushape(store, ds, g, &ny);
+            od_shapes(f - 1, store, ds, g, &nx, &ny, &sx, &sy)
+        }
+    }
+}
+
+/// The model's `disjoint` on the unwrapped shapes, in at most `f` steps (`sgs.od_shapes`).
+fn od_shapes(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], x: &Side, y: &Side, sx: &Shape, sy: &Shape) -> Option<bool>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    ensures { result ≡ sgs.od_shapes f store.now ds.now g.now x.now y.now sx.now sy.now }
+{
+    if f == 0 {
+        return None;
+    }
+    let h = f - 1;
+    match sx {
+        Shape::SUnknown => return None,
+        _ => {}
+    }
+    match sy {
+        Shape::SUnknown => return None,
+        _ => {}
+    }
+    match sx {
+        Shape::SUnion(xs) => {
+            let uy = unwrap(g.len(), g, y);
+            return and_left(h, store, ds, g, xs, &uy, 0);
+        }
+        _ => {}
+    }
+    match sy {
+        Shape::SUnion(ys) => {
+            let ux = unwrap(g.len(), g, x);
+            return and_right(h, store, ds, g, &ux, ys, 0);
+        }
+        _ => {}
+    }
+    match sx {
+        Shape::STuple(xs) => match sy {
+            Shape::STuple(ys) => od_pairs(h, store, ds, g, true, xs, ys, 0),
+            Shape::SNamed(_, _, _) => Some(true),
+            _ => od_other(sx, sy),
+        },
+        Shape::SNamed(w, d, ps) => match sy {
+            Shape::STuple(_) => Some(true),
+            Shape::SNamed(w2, d2, qs) => {
+                if same_name(*w, d, *w2, d2) {
+                    od_pairs(h, store, ds, g, false, ps, qs, 0)
+                } else {
+                    and3(not3(named_rel(ds, *w, d, *w2, d2)), not3(named_rel(ds, *w2, d2, *w, d)))
+                }
+            }
+            _ => od_other(sx, sy),
+        },
+        _ => od_other(sx, sy),
+    }
+}
+
+/// A left union member against `uy` (`sgs.member_by` with `sgs.od_s f`).
+fn member_l(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], m: &PSide, uy: &Side) -> Option<bool>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    ensures { result ≡ sgs.member_by (λ x. sgs.od_s f store.now ds.now g.now x uy.now) m.now }
+{
+    match m {
+        PSide::PT(x) => od_s(f, store, ds, g, x, uy),
+        _ => None,
+    }
+}
+
+/// `ux` against a right union member (`sgs.member_by` with `sgs.od_s f`).
+fn member_r(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], ux: &Side, m: &PSide) -> Option<bool>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    ensures { result ≡ sgs.member_by (λ y. sgs.od_s f store.now ds.now g.now ux.now y) m.now }
+{
+    match m {
+        PSide::PT(y) => od_s(f, store, ds, g, ux, y),
+        _ => None,
+    }
+}
+
+/// Every member of the left union from `i` on disjoint from `uy` (`sgs.and_left`).
+fn and_left(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], xs: &PList, uy: &Side, i: usize) -> Option<bool>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    ensures { result ≡ sgs.and_left f store.now ds.now g.now xs.now uy.now i }
+{
+    if f == 0 {
+        return None;
+    }
+    if i < plen(store, ds, g, xs) {
+        let m = pside_at(store, ds, g, xs, i);
+        let here = member_l(f - 1, store, ds, g, &m, uy);
+        let rest = and_left(f - 1, store, ds, g, xs, uy, i + 1);
+        and3(here, rest)
+    } else {
+        Some(true)
+    }
+}
+
+/// Every member of the right union from `i` on disjoint from `ux` (`sgs.and_right`).
+fn and_right(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], ux: &Side, ys: &PList, i: usize) -> Option<bool>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    ensures { result ≡ sgs.and_right f store.now ds.now g.now ux.now ys.now i }
+{
+    if f == 0 {
+        return None;
+    }
+    if i < plen(store, ds, g, ys) {
+        let m = pside_at(store, ds, g, ys, i);
+        let here = member_r(f - 1, store, ds, g, ux, &m);
+        let rest = and_right(f - 1, store, ds, g, ux, ys, i + 1);
+        and3(here, rest)
+    } else {
+        Some(true)
+    }
+}
+
+/// Some pair of parameters from `i` on that is disjoint (`sgs.od_pairs`), over the shorter list.
+fn od_pairs(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tuple: bool, xs: &PList, ys: &PList, i: usize) -> Option<bool>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    ensures { result ≡ sgs.od_pairs f store.now ds.now g.now tuple xs.now ys.now i }
+{
+    if f == 0 {
+        return None;
+    }
+    if i >= plen(store, ds, g, xs) {
+        return Some(false);
+    }
+    if i >= plen(store, ds, g, ys) {
+        return Some(false);
+    }
+    let p = pside_at(store, ds, g, xs, i);
+    let q = pside_at(store, ds, g, ys, i);
+    let here = od_param(f - 1, store, ds, g, tuple, &p, &q);
+    let rest = od_pairs(f - 1, store, ds, g, tuple, xs, ys, i + 1);
+    or3(here, rest)
+}
+
+/// One pair of parameters (`sgs.od_param_by` with `sgs.od_s f`): a variable says nothing; in a tuple,
+/// `Union{}` says nothing; two types are disjoint as types; a type and a value are unless the type is
+/// `Any`; two values unless they are the same.
+fn od_param(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tuple: bool, p: &PSide, q: &PSide) -> Option<bool>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    ensures { result ≡ sgs.od_param_by (sgs.od_s f store.now ds.now g.now) store.now g.now tuple p.now q.now }
+{
+    match p {
+        PSide::PT(x) => match q {
+            PSide::PT(y) => {
+                if var_s(g, &norm(g, x)) || var_s(g, &norm(g, y)) {
+                    return Some(false);
+                }
+                if tuple && (bot_s(store, &norm(g, x)) || bot_s(store, &norm(g, y))) {
+                    return Some(false);
+                }
+                od_s(f, store, ds, g, x, y)
+            }
+            PSide::PV(_) => {
+                if var_s(g, &norm(g, x)) {
+                    return Some(false);
+                }
+                Some(!any_s(store, &norm(g, x)))
+            }
+            PSide::PU => {
+                if var_s(g, &norm(g, x)) {
+                    return Some(false);
+                }
+                None
+            }
+        },
+        PSide::PV(v) => match q {
+            PSide::PT(y) => {
+                if var_s(g, &norm(g, y)) {
+                    return Some(false);
+                }
+                Some(!any_s(store, &norm(g, y)))
+            }
+            PSide::PV(w) => Some(!same_value(v, w)),
+            PSide::PU => None,
+        },
+        PSide::PU => match q {
+            PSide::PT(y) => {
+                if var_s(g, &norm(g, y)) {
+                    return Some(false);
+                }
+                None
+            }
+            _ => None,
+        },
+    }
+}
+
+// ---- `jl_type_morespecific`
+
+/// The steps `od_s` takes at most (`sgs.od_fuel`); past them it doesn't know.
+pub const OD_FUEL: usize = 4096;
+
+/// After `b <: a` was asked (`sgs.ms_asked`): yes gives `false`; no asks `a <: b`.
+fn ms_asked(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, v: Verdict) -> Option<bool>
+    ensures { (result, store.new) ≡ sgs.ms_asked ds.now g.now a b (v, store.old) }
+{
+    match v {
+        Verdict::Yes(_) => Some(false),
+        Verdict::GaveUp => None,
+        Verdict::No => {
+            let w = sub_open(store, ds, g, a, b);
+            ms_second(w)
+        }
+    }
+}
+
+/// After `a <: b` was asked (`sgs.ms_second`): yes gives `true`; no needs `type_morespecific_` on open
+/// terms (layer 3), so it doesn't know yet.
+fn ms_second(v: Verdict) -> Option<bool>
+    ensures { result ≡ sgs.ms_second v }
+{
+    match v {
+        Verdict::Yes(_) => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether `a` is more specific than `b`, open store handles, with at least one side open
+/// (`sgs.more_specific_open`).
+fn more_specific_open(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Option<bool>
+    requires addressable { length store.old ≤ 2 ^ 32 }
+    requires { length g.now < 2 ^ 32 }
+    ensures { (result, store.new) ≡ sgs.more_specific_open store.old ds.now g.now a b }
+{
+    if !no_free(g, a) || !no_free(g, b) {
+        return Some(false);
+    }
+    match od_s(OD_FUEL, store, ds, g, &Side::OnG(a), &Side::OnG(b)) {
+        Some(true) => Some(false),
+        Some(false) => {
+            let v = sub_open(store, ds, g, b, a);
+            ms_asked(store, ds, g, a, b, v)
+        }
+        None => None,
+    }
+}
+
+/// Whether `a` is more specific than `b`, as Julia 1.14's `Base.morespecific` decides it, for two
+/// handles of the open store (`sgs.more_specific_g`): `Some` answer, or `None` where it can't tell. Two
+/// closed sides are `specific::more_specific`'s.
+pub fn more_specific_g(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Option<bool>
+    requires addressable { length store.old ≤ 2 ^ 32 }
+    requires wf { WellFormed store.old }
+    requires { length g.now < 2 ^ 32 }
+    ensures { (result, store.new) ≡ sgs.more_specific_g store.old ds.now g.now a b }
+{
+    match closed_id(g, a) {
+        Some(x) => match closed_id(g, b) {
+            Some(y) => Some(more_specific(store, ds, x, y)),
+            None => more_specific_open(store, ds, g, a, b),
+        },
+        None => more_specific_open(store, ds, g, a, b),
+    }
+}
+
+#[cfg(test)]
+mod tests;
