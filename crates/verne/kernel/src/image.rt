@@ -1,0 +1,149 @@
+//! Loading an image: reading it into memory, and the kernel's own tables over it.
+
+use std::fs::File;
+use std::io::Read;
+use base::hashing::symbol_id;
+use crate::kernel::{Known, Roots, K};
+use crate::mem::{Mem, Table, BASE};
+
+const MAGIC: u64 = 0x3145_4e52_454b_4c4a;
+
+fn fail(what: &str) -> ! {
+    eprintln!("kernel: {}", what);
+    std::process::exit(70)
+}
+
+fn read_words(file: &mut File, words: &mut Vec<u64>, n: usize) {
+    let start = words.len();
+    words.resize(start + n, 0);
+    let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().add(start) as *mut u8, 8 * n) };
+    if file.read_exact(bytes).is_err() {
+        fail("the image is cut short")
+    }
+}
+
+/// Reads an image, with room for `spare` more words before memory has to move.
+pub fn load(path: &str, spare: usize) -> K {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => fail("no such image"),
+    };
+    let mut head = Vec::new();
+    read_words(&mut file, &mut head, 4);
+    if head[0] != MAGIC || head[2] != BASE {
+        fail("not an image that this kernel reads")
+    }
+    let n = head[1] as usize;
+    let count = head[3] as usize;
+    let mut r = Vec::new();
+    read_words(&mut file, &mut r, count);
+    let mut words = Vec::with_capacity(n + spare);
+    read_words(&mut file, &mut words, n);
+    let roots = Roots {
+        main: r[0],
+        base: r[1],
+        core: r[2],
+        methods: r[3],
+        intrinsics: r[4],
+        task: r[5],
+        empty_svec: r[6],
+        nothing: r[7],
+        method_table: r[8],
+        extra: r[9],
+        datatypes: r[10],
+        symbols: r[11],
+    };
+    let world = r[12];
+    let mut k = K {
+        mem: Mem { words },
+        roots,
+        known: Known::none(),
+        world,
+        bottom: 0,
+        empty_tuple: 0,
+        tuple_name: 0,
+        memory_name: 0,
+        memoryref_name: 0,
+        array_name: 0,
+        ptr_name: 0,
+        namedtuple_name: 0,
+        vecelement_name: 0,
+        symbols: Table::new(1 << 16),
+        bindings: Table::new(1 << 16),
+        types: crate::types::Types::new(),
+        sub: crate::subtype::Sub::new(),
+        calls: crate::dispatch::Calls::new(),
+        run: crate::step::Run::new(),
+        host: crate::cfuncs::Host::new(),
+    };
+    k.index();
+    k
+}
+
+impl K {
+    fn index(&mut self) {
+        let list = self.roots.symbols;
+        let n = self.svec_len(list);
+        let mut i = 0;
+        while i < n {
+            let s = self.svec_ref(list, i);
+            // the hash that the image carries is Julia's; ours has to be the same, or new symbols would miss old ones
+            if i < 16 && symbol_id(&self.symbol_bytes(s)) != self.mem.ld(s + 16) {
+                fail("a symbol's hash isn't Julia's")
+            }
+            let h = self.mem.ld(s + 16);
+            self.symbols.add(h, s);
+            i += 1;
+        }
+        self.known.symbol = self.tag(self.svec_ref(list, 0));
+        self.known.svec = self.tag(list);
+        self.known.datatype = self.tag(self.known.svec);
+        self.known.nothing_t = self.tag(self.roots.nothing);
+        self.index_module(self.roots.core);
+        self.index_module(self.roots.base);
+        self.index_module(self.roots.main);
+        self.find_known();
+        self.known.type_ = self.known.type_;
+        self.bottom = {
+            // `Union{}` is the only instance of its type
+            self.type_instance(self.known.typeofbottom)
+        };
+        self.tuple_name = self.type_name(self.known.tuple);
+        self.memory_name = self.wrapper_name(self.known.genericmemory);
+        self.memoryref_name = self.wrapper_name(self.known.genericmemoryref);
+        self.array_name = self.wrapper_name(self.known.array);
+        self.ptr_name = self.wrapper_name(self.known.ptr);
+        self.namedtuple_name = self.wrapper_name(self.known.namedtuple);
+        self.index_types();
+        self.index_methods();
+    }
+
+    /// Adds a module's bindings, and those of the modules bound in it that it is the parent of.
+    pub fn index_module(&mut self, m: u64) {
+        let list = self.mem.ld(m + 16);
+        let n = self.svec_len(list);
+        let mut inner = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let b = self.svec_ref(list, i);
+            i += 1;
+            let g = self.mem.ld(b);
+            if g == 0 {
+                continue;
+            }
+            let name = self.mem.ld(g + 8);
+            self.bindings.add(K::binding_key(m, name), b);
+            let p = self.mem.ld(b + 16);
+            if p != 0 {
+                let v = self.mem.ld(p);
+                let kind = self.mem.ld(p + 32) & 15;
+                if kind == 0 && v != 0 && v != m && self.tag(v) == self.tag(m) && self.mem.ld(v + 8) == m && self.mem.ld(v) == name {
+                    inner.push(v);
+                }
+            }
+        }
+        for v in inner {
+            self.index_module(v);
+        }
+    }
+}

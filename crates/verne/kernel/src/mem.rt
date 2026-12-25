@@ -1,0 +1,275 @@
+//! Memory: one flat array of 64-bit words from `BASE` on, and a table from words to words.
+//!
+//! An object is a tag word, which is its type's address, and then its bytes, on a 16-byte boundary, laid out as Julia lays it out.
+//! Its address is that of its bytes. Nothing is ever freed.
+
+/// The address of memory's first word. An image is written for this address, so that loading it moves nothing.
+pub const BASE: u64 = 0x10000;
+
+/// A value: its type, and its bits if a value of that type is held as bits (`K::held`), or else its address.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Val {
+    pub t: u64,
+    pub w: u64,
+}
+
+/// No value: a slot that hasn't been assigned.
+pub const UNSET: Val = Val { t: 0, w: 0 };
+
+pub struct Mem {
+    pub words: Vec<u64>,
+}
+
+/// An address outside memory is a fault of the kernel or of its image, never an outcome of the program: it ends the process.
+#[cold]
+#[inline(never)]
+fn wild(a: u64, what: &str) -> ! {
+    eprintln!("kernel: {} at {:#x}, outside memory", what, a);
+    std::process::exit(70)
+}
+
+impl Mem {
+    /// The word at `a`, a multiple of 8.
+    #[inline(always)]
+    pub fn ld(&self, a: u64) -> u64 {
+        let i = a.wrapping_sub(BASE) >> 3;
+        if a & 7 != 0 || i >= self.words.len() as u64 {
+            wild(a, "a read")
+        }
+        self.words[i as usize]
+    }
+
+    #[inline(always)]
+    pub fn st(&mut self, a: u64, v: u64) {
+        let i = a.wrapping_sub(BASE) >> 3;
+        if a & 7 != 0 || i >= self.words.len() as u64 {
+            wild(a, "a write")
+        }
+        self.words[i as usize] = v;
+    }
+
+    #[inline(always)]
+    pub fn byte(&self, a: u64) -> u8 {
+        (self.ld(a & !7) >> (8 * (a & 7))) as u8
+    }
+
+    #[inline(always)]
+    pub fn set_byte(&mut self, a: u64, b: u8) {
+        let at = a & !7;
+        let shift = 8 * (a & 7);
+        let old = self.ld(at);
+        self.st(at, old & !(0xffu64 << shift) | (b as u64) << shift);
+    }
+
+    /// The `n` bytes at `a` (8 at most), at any address, as a little-endian number.
+    #[inline(always)]
+    pub fn ldn(&self, a: u64, n: u64) -> u64 {
+        let k = a & 7;
+        if n == 8 && k == 0 {
+            return self.ld(a);
+        }
+        if n == 0 {
+            return 0;
+        }
+        let mut v = self.ld(a & !7) >> (8 * k);
+        if k + n > 8 {
+            v |= self.ld((a & !7) + 8) << (8 * (8 - k));
+        }
+        if n < 8 { v & ((1u64 << (8 * n)) - 1) } else { v }
+    }
+
+    #[inline(always)]
+    pub fn stn(&mut self, a: u64, n: u64, v: u64) {
+        let k = a & 7;
+        if n == 8 && k == 0 {
+            return self.st(a, v);
+        }
+        if n == 0 {
+            return;
+        }
+        if k + n <= 8 {
+            let mask = if n == 8 { u64::MAX } else { ((1u64 << (8 * n)) - 1) << (8 * k) };
+            let at = a & !7;
+            let old = self.ld(at);
+            self.st(at, old & !mask | (v << (8 * k)) & mask);
+        } else {
+            let mut i = 0;
+            while i < n {
+                self.set_byte(a + i, (v >> (8 * i)) as u8);
+                i += 1;
+            }
+        }
+    }
+
+    /// A new object of `bytes` zero bytes, with `tag` for its type.
+    #[inline]
+    pub fn alloc(&mut self, tag: u64, bytes: u64) -> u64 {
+        // the tag goes on an odd word, so that the bytes start on a 16-byte boundary
+        if self.words.len() & 1 == 0 {
+            self.words.push(0);
+        }
+        self.words.push(tag);
+        let at = BASE + 8 * self.words.len() as u64;
+        let n = ((bytes + 7) >> 3) as usize;
+        if n <= 8 {
+            let mut i = 0;
+            while i < n {
+                self.words.push(0);
+                i += 1;
+            }
+        } else {
+            let end = self.words.len() + n;
+            self.words.resize(end, 0);
+        }
+        at
+    }
+
+    pub fn end(&self) -> u64 {
+        BASE + 8 * self.words.len() as u64
+    }
+
+    /// C's `memmove`.
+    pub fn copy(&mut self, to: u64, from: u64, n: u64) {
+        if to == from || n == 0 {
+            return;
+        }
+        if (to | from) & 7 == 0 {
+            let whole = n >> 3;
+            if to < from {
+                let mut i = 0;
+                while i < whole {
+                    let v = self.ld(from + 8 * i);
+                    self.st(to + 8 * i, v);
+                    i += 1;
+                }
+                let rest = n & 7;
+                let v = self.ldn(from + 8 * whole, rest);
+                self.stn(to + 8 * whole, rest, v);
+            } else {
+                let rest = n & 7;
+                let v = self.ldn(from + 8 * whole, rest);
+                self.stn(to + 8 * whole, rest, v);
+                let mut i = whole;
+                while i > 0 {
+                    i -= 1;
+                    let v = self.ld(from + 8 * i);
+                    self.st(to + 8 * i, v);
+                }
+            }
+        } else if to < from {
+            let mut i = 0;
+            while i < n {
+                let b = self.byte(from + i);
+                self.set_byte(to + i, b);
+                i += 1;
+            }
+        } else {
+            let mut i = n;
+            while i > 0 {
+                i -= 1;
+                let b = self.byte(from + i);
+                self.set_byte(to + i, b);
+            }
+        }
+    }
+
+    pub fn fill(&mut self, a: u64, b: u8, n: u64) {
+        let mut i = 0;
+        while i < n {
+            self.set_byte(a + i, b);
+            i += 1;
+        }
+    }
+
+    pub fn bytes(&self, a: u64, n: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n as usize);
+        let mut i = 0;
+        while i < n {
+            out.push(self.byte(a + i));
+            i += 1;
+        }
+        out
+    }
+
+    pub fn put_bytes(&mut self, a: u64, bytes: &[u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            self.set_byte(a + i as u64, bytes[i]);
+            i += 1;
+        }
+    }
+}
+
+/// Mixes a word into a hash (the kernel's own tables only: no program sees it).
+#[inline(always)]
+pub fn mix(h: u64, w: u64) -> u64 {
+    let x = (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^ (x >> 29)
+}
+
+/// A set of entries with open addressing: a hash and an address each. The caller compares what is behind the address.
+pub struct Table {
+    slots: Vec<(u64, u64)>,
+    used: usize,
+}
+
+impl Table {
+    /// Room for `n` entries before it grows.
+    pub fn new(n: usize) -> Table {
+        let mut size = 16;
+        while size < 2 * n {
+            size *= 2;
+        }
+        let mut slots = Vec::with_capacity(size);
+        slots.resize(size, (0, 0));
+        Table { slots, used: 0 }
+    }
+
+    /// The first place at or after `from` that holds an entry with this hash, as (place, address); `None` at an empty place.
+    #[inline(always)]
+    pub fn next(&self, h: u64, from: usize) -> Option<(usize, u64)> {
+        let mask = self.slots.len() - 1;
+        let mut i = from & mask;
+        loop {
+            let (k, v) = self.slots[i];
+            if v == 0 {
+                return None;
+            }
+            if k == h {
+                return Some((i, v));
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
+    pub fn start(&self, h: u64) -> usize {
+        (h as usize) & (self.slots.len() - 1)
+    }
+
+    /// Adds an entry, whose value isn't 0.
+    pub fn add(&mut self, h: u64, v: u64) {
+        if 2 * (self.used + 1) > self.slots.len() {
+            let size = 2 * self.slots.len();
+            let mut bigger = Vec::with_capacity(size);
+            bigger.resize(size, (0, 0));
+            let old = std::mem::replace(&mut self.slots, bigger);
+            for (k, v) in old {
+                if v != 0 {
+                    self.put(k, v);
+                }
+            }
+        }
+        self.used += 1;
+        self.put(h, v);
+    }
+
+    fn put(&mut self, h: u64, v: u64) {
+        let mask = self.slots.len() - 1;
+        let mut i = (h as usize) & mask;
+        while self.slots[i].1 != 0 {
+            i = (i + 1) & mask;
+        }
+        self.slots[i] = (h, v);
+    }
+}

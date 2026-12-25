@@ -1,7 +1,8 @@
 # Writes rc1's own heap as an image: every object that `Main`, `Core` and `Base` reach, laid out as rc1 lays it out, at the
 # addresses it will have in the kernel. Loaded into a module of its own that `Main` doesn't name, so that it isn't in the image.
 #
-# The file is 64-bit words: MAGIC, the count of words, BASE, the count of roots, the roots, and then memory from BASE on.
+# The file is 64-bit words: MAGIC, the count of words, BASE, the count of roots, the roots (`Roots` in src/kernel.rt has their
+# order), and then memory from BASE on.
 
 const BASE = UInt64(0x10000)
 const MAGIC = UInt64(0x31454e52454b4c4a)          # "JLKERNE1"
@@ -101,6 +102,7 @@ end
 function fill!(p::UInt64, at::UInt64)
     x = object(p); T = typeof(x)
     if x isa Symbol
+        push!(symbol_places, p)
         put!(at, 1, UInt64(name_length(p))); put!(at, 2, raw(p, 2)); put_bytes!(at + 24, p + 24, name_length(p))
     elseif x isa Core.SimpleVector
         put!(at, 0, raw(p, 0))
@@ -220,6 +222,7 @@ function short_form(@nospecialize T)
 end
 has_parameters(T::DataType) = length(T.parameters) > 0
 const datatypes = Any[]
+const symbol_places = Set{UInt64}()
 field_bits(p::UInt64, n::Core.TypeName) = p == 0 ? p : copy_bytes(p, 4 * ((length(n.names) + 31) >> 5))
 copy_layout(p::UInt64) = p == 0 ? p : copy_bytes(p, layout_bytes(unsafe_load(Ptr{Layout}(p))))
 function copy_bytes(p::UInt64, n::Int)
@@ -295,18 +298,21 @@ function all_methods()
     sort!(found; by = m -> m.primary_world)
 end
 
-function write_image(path::String)
+# `extra`: objects to carry along, such as questions with rc1's answers for a test.
+function write_image(path::String, extra::Vector{Any} = Any[])
     GC.enable(false)
     names = Core.svec((ccall(:jl_symbol, Any, (Cstring,), unsafe_string(ccall(:jl_intrinsic_name, Cstring, (Cint,), i)))
                        for i in 0:reinterpret(Int32, Core.Intrinsics.llvmcall)+0)...)
     table = Core.svec(all_methods()...)
-    push!(keep, names, table)
-    roots = Any[Main, Base, Core, table, names, current_task(), EMPTY, nothing, Core.methodtable]
+    questions = Core.svec(extra...)
+    push!(keep, names, table, questions)
+    roots = Any[Main, Base, Core, table, names, current_task(), EMPTY, nothing, Core.methodtable, questions]
     found = UInt64[visit(address(x)) for x in roots]
+    drain()
+    push!(keep, Core.svec(datatypes...)); push!(found, visit(address(keep[end]))); drain()
+    symbols = Any[object(p) for p in keys(place) if p in symbol_places]
+    push!(keep, Core.svec(symbols...)); push!(found, visit(address(keep[end]))); drain()
     push!(found, UInt64(Base.get_world_counter()))
-    drain()
-    push!(keep, Core.svec(datatypes...)); push!(found, visit(address(keep[end])))
-    drain()
     open(path, "w") do io
         write(io, MAGIC, UInt64(length(words)), BASE, UInt64(length(found)), found, words)
     end
