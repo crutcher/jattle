@@ -22,10 +22,14 @@ use driver::{lines, low_word, put_nat, put_number, put_word, read_all, words, wr
 use nat::Nat;
 
 ghost { use Rattle.nat.specs as specs_nat };
+ghost { use Rattle.bigfloat.specs as bf };
+ghost { use Rattle.bigfloat_driver.specs.Answer as ans };
+ghost { from Rattle.bigfloat.types use Finite };
 
 /// The precisions that `BigFloat`'s operations take: 1 to 2^62 − 1.
 fn fits(p: u64) -> bool
     ensures { result ≡ true → (1 ≤ p) × (p < 2 ^ 62) }
+    ensures exact { result ≡ ans.fits p }
 {
     (p >= 1) & (p < 4611686018427387904)
 }
@@ -38,7 +42,9 @@ fn width(n: &Nat) -> u128
 }
 
 /// Operand `i` (the line's word `i`, the operation being word 0), or 0 if there are fewer.
-fn int(args: &Vec<BigInt>, i: usize) -> BigInt {
+fn int(args: &Vec<BigInt>, i: usize) -> BigInt
+    ensures { result ≡ ans.int args.now i }
+{
     if (1 <= i) & (i <= args.len()) {
         return args[i - 1].clone();
     }
@@ -46,12 +52,16 @@ fn int(args: &Vec<BigInt>, i: usize) -> BigInt {
 }
 
 /// The lowest 64 bits of operand `i`'s magnitude: a precision, a mode, a count or a float's bits.
-fn word_at(args: &Vec<BigInt>, i: usize) -> u64 {
+fn word_at(args: &Vec<BigInt>, i: usize) -> u64
+    ensures { result ≡ ans.word_at args.now i }
+{
     low_word(&int(args, i).magnitude())
 }
 
 /// Operand `i` as a signed word, or none if it doesn't fit.
-fn signed(args: &Vec<BigInt>, i: usize) -> Option<i64> {
+fn signed(args: &Vec<BigInt>, i: usize) -> Option<i64>
+    ensures { result ≡ ans.signed args.now i }
+{
     int(args, i).to_i64()
 }
 
@@ -59,12 +69,15 @@ fn signed(args: &Vec<BigInt>, i: usize) -> Option<i64> {
 /// `tools/julia/difftest/bigfloat.jl`'s `scaled`; none if `k` doesn't fit a word.
 fn scaled(args: &Vec<BigInt>, ia: usize, p: u64, ik: usize) -> Option<BigFloat>
     requires { (1 ≤ p) × (p < 2 ^ 62) }
+    ensures { result ≡ ans.scaled args.now ia p ik }
 {
     let k = signed(args, ik)?;
     Some(BigFloat::from_bigint(&int(args, ia), p, Mode::Nearest).ldexp(k, p, Mode::Nearest))
 }
 
-fn mode(k: u64) -> Mode {
+fn mode(k: u64) -> Mode
+    ensures { result ≡ ans.mode_of k }
+{
     match k {
         0 => Mode::Nearest,
         1 => Mode::ToZero,
@@ -74,27 +87,35 @@ fn mode(k: u64) -> Mode {
     }
 }
 
-/// A float as an answer: `nan`, `inf`, `-inf`, `0`, `-0`, or `[-]M:E` for `± 0.M × 2^E`.
-fn float_text(x: &BigFloat) -> Vec<u8> {
+/// A finite float's text, `[-]M:E` for `± 0.M × 2^E`: the sign, the mantissa in hex, and the exponent
+/// in decimal with its sign (`ans.Texts Finite`).
+fn finite_text(negative: bool, m: &Nat, e: i64) -> Vec<u8>
+    ensures { ans.Texts Finite negative m.now e result }
+{
     let mut out: Vec<u8> = Vec::new();
-    match x.class() {
-        Class::Nan => out.extend_from_slice(b"nan"),
-        Class::Inf => out.extend_from_slice(if x.is_negative() { b"-inf" } else { b"inf" }),
-        Class::Zero => out.extend_from_slice(if x.is_negative() { b"-0" } else { b"0" }),
-        Class::Finite => {
-            if x.is_negative() {
-                out.push(b'-');
-            }
-            put_nat(&mut out, &x.mantissa());
-            out.push(b':');
-            let e = x.exponent();
-            if e < 0 {
-                out.push(b'-');
-            }
-            put_number(&mut out, e.unsigned_abs() as usize);
-        }
+    if negative {
+        out.push(b'-');
     }
+    put_nat(&mut out, m);
+    out.push(b':');
+    if e < 0 {
+        out.push(b'-');
+    }
+    put_number(&mut out, e.unsigned_abs() as usize);
     out
+}
+
+/// A float as an answer: `nan`, `inf`, `-inf`, `0`, `-0`, or `[-]M:E` for `± 0.M × 2^E`
+/// (`ans.FloatText`, by `BigFloat`'s accessors).
+fn float_text(x: &BigFloat) -> Vec<u8>
+    ensures { ans.FloatText result (bf.value_of x.now) }
+{
+    match x.class() {
+        Class::Nan => word(b"nan"),
+        Class::Inf => word(if x.is_negative() { b"-inf" } else { b"inf" }),
+        Class::Zero => word(if x.is_negative() { b"-0" } else { b"0" }),
+        Class::Finite => finite_text(x.is_negative(), &x.mantissa(), x.exponent()),
+    }
 }
 
 /// A float, or `error` when there is none (a shift that doesn't fit a word).
