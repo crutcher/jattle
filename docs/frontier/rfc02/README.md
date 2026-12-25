@@ -59,14 +59,16 @@ docs/frontier/rfc02/timing/time.py MAIN NEXT [JULIA]                # timing, by
 
 ### First numbers with the speed stack in
 
-User seconds, median of five interleaved rounds on one core (2026-12-25), by `timing/time.py`'s method.
+User seconds, median of five interleaved rounds on one core of a quiet machine (2026-12-25, load 1 to 4 on 32 cores), by `timing/time.py`'s method.
 
-| Program | `main` | here, recursion | here, `--machine` | Does it count? |
-|---|---|---|---|---|
-| `fib(27)` | 3.90 | 0.54 (**7.2 times** faster) | 0.49 (**7.9 times**) | yes: `main`'s two copies agree within 0.3% |
-| plain loop, 10 million additions | 65.9 | 4.7 (about **14 times**) | 5.5 (about 12 times) | **provisional**: `main`'s two copies are 6% apart, over the 3% rule |
+| Program | `main` | here, recursion | here, `--machine` | `julia --compile=min` | `main`'s two copies apart |
+|---|---|---|---|---|---|
+| `fib(27)` | 3.80 | 0.54 (**7.0 times** faster) | 0.49 (**7.8 times**) | 0.14 | 1.7% |
+| plain loop, 10 million additions | 62.5 | 4.65 (**13.5 times**) | 5.35 (**11.7 times**) | 2.09 | 0.3% |
 
-On the loop the machine took 18% longer than the recursion, also provisional. To be timed again on a quiet machine before anyone relies on it.
+Both count under the 3% rule. The machine takes 10% less time than the recursion on `fib` and **15% more on the loop**. Without the speed stack the two looked level there (1.02), but the gap in
+seconds was about the same, 1.0 then and 0.7 now: some 70 to 100 ns an iteration, which the slow type lookups hid. Julia's own interpreter is still 4 times faster on `fib` and 2.2 times on the loop.
+
 The branch without the speed stack took 26% longer than `main` on `fib(27)` (4.93 s). By reading, the cause is that each name read is compared with every builtin
 type's whole declaration, of which there are more, with fields; the speed stack skips that for names with no capital. `Int64(x)` still pays for it.
 
