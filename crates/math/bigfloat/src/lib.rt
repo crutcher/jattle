@@ -539,10 +539,7 @@ impl BigFloat {
         // The bounds on 10^|e| lose about one bit a squaring, and below 1 the quotient has the digits'
         // width and `precision` bits more: start past both.
         let length = digits.bit_length();
-        if length >= (1u128 << 64) {
-            return None;
-        }
-        let start = precision as u128 + length + 96;
+        let start = (precision as u128).saturating_add(length).saturating_add(96);
         if start >= (1u128 << 31) {
             return None;
         }
@@ -576,6 +573,7 @@ impl BigFloat {
     fn ziv_decimal(negative: bool, d: &Nat, e: i128, precision: u64, mode: Mode, w: u64) -> Option<BigFloat>
         requires { (1 ≤ precision) × (precision < 2 ^ 62) }
         requires sizes { (0 < d.now) × (1 ≤ w) × (w < 2 ^ 32) }
+        requires narrow { width d.now < 2 ^ 31 }
         requires bounded { (ltb_ℤ e (neg_ℤ (pos (2 ^ 62))) ≡ false) × (ltb_ℤ (pos (2 ^ 62)) e ≡ false) }
         ensures { (v : specs.Mp) → result ≡ Some v → v ≡ mp precision (specs.decimal_value mode precision negative d.now e) }
     {
@@ -584,11 +582,13 @@ impl BigFloat {
         if e >= 0 {
             let ml = d.mul(&lo);
             let mh = d.mul(&hi);
-            let wl = ml.bit_length();
-            if (wl < precision as u128 + 2) | (wl >= (1u128 << 64)) {
+            // d has fewer than 2^31 bits and lo at most w + 1, so their product's width fits a word.
+            let wd = width_below(d, 1u64 << 31);
+            let wl = width_below(&ml, wd + w + 1);
+            if wl < precision + 2 {
                 return None;
             }
-            let s = (wl - precision as u128 - 1) as u64;
+            let s = wl - precision - 1;
             let q = ml.shr(s);
             if ml.low_bits(s).is_zero() {
                 return None;
@@ -605,11 +605,12 @@ impl BigFloat {
         if lo.is_zero() {
             return None;
         }
-        let wlo = lo.bit_length();
-        if (wlo != hi.bit_length()) | (wlo >= (1u128 << 40)) {
+        // lo is below 2^(w + 1), so its width is at most w + 1.
+        let wlo = width_below(&lo, w + 1);
+        if wlo as u128 != hi.bit_length() {
             return None;
         }
-        let r = precision as u128 + 2 + wlo;
+        let r = precision as u128 + 2 + wlo as u128;
         let big = d.shl(r as u64);
         let (q, rem) = big.divrem(&hi);
         if rem.is_zero() {
@@ -895,6 +896,15 @@ impl BigFloat {
         let least = Nat::from_u64(1).shl(precision - 1);
         BigFloat { precision, class: Class::Finite, negative, mantissa: least, exponent: EMIN as i64 }
     }
+}
+
+/// The width of `n`, which is at most `b`, as a word (#1665): what lets `ziv_decimal` use a width without
+/// a check that it fits.
+fn width_below(n: &Nat, b: u64) -> u64
+    requires { width n.now ≤ b }
+    ensures { (result ≡ width n.now) × (result ≤ b) }
+{
+    n.bit_length() as u64
 }
 
 /// Bounds on `10^e` kept to about `w` bits, for Ziv's strategy (#253): `(lo, hi, k)` with

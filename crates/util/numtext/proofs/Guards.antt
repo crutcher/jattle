@@ -1,0 +1,118 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Guards ⦃this_target : ThisTarget⦄ where
+
+-- Size guards that are proofs now (#1665). `sci_round`'s shifts are below 2^40 bits, and its power of ten
+-- below 2^62, for every input. Each was a check that returned `None` before.
+--
+-- The shifts rest on one fact, `scaled-below`. If 2^x is below s·10^n, and s is at most hi·2^kp with
+-- hi < 2^(w+1), then x < w + 1 + kp + 4n, as 10 < 2^4. No bound on log2(10) is needed: the power of
+-- ten from the count of digits splits into the bounded one and 10^n.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use ◌⊎◌, inl, inr
+from RattleIntegers.Integer use positive_part
+from std.Path use refl, sym, ◌≡◌
+from native.Nat use pow-suc, pow-add, one-le-pow, mul-le-mul_left, mul-le-mul_right, pow-le-pow_right
+from native.Bits use two-pow-pos, two-pow-lt-two-pow, two-pow-le-two-pow
+from Rattle.bigfloat.specs.Lemmas.Range use ten-pow-ge
+from Rattle.numtext.crate.needs use
+    word_below-cast-result-goal, sci_round-word_below-requires-goal, sci_round-word_below-2-requires-goal,
+    sci_round-word_below-s-requires-goal
+
+-- 10^n ≤ 16^n.
+pub ten-pow-le : (n : ℕ) → 10 ^ n ≤ 2 ^ (4 * n)
+ten-pow-le zero = omega
+ten-pow-le (suc n) =
+    let ih = ten-pow-le n in
+    let e : 2 ^ (4 * suc n) ≡ 2 ^ (4 * n) * 16 = grind (pow-add 2 (4 * n) 4) in
+    grind (ih, pow-suc 10 n, e)
+
+-- A power of two at most another has at most its exponent.
+pub two-pow-le-index : (i j : ℕ) → 2 ^ i ≤ 2 ^ j → i ≤ j
+two-pow-le-index i j le =
+    let c : (j < i) ⊎ (i ≤ j) = omega in
+    elim c [ | inl lt ↦ absurd (omega only (le, two-pow-lt-two-pow j i lt)) | inr ok ↦ ok ]
+
+-- A power of two below another has a smaller exponent.
+pub two-pow-lt-index : (i j : ℕ) → 2 ^ i < 2 ^ j → i < j
+two-pow-lt-index i j lt =
+    let c : (j ≤ i) ⊎ (i < j) = omega in
+    elim c [ | inl ge ↦ absurd (omega only (lt, two-pow-le-two-pow j i ge)) | inr ok ↦ ok ]
+
+-- 2^x < s·10^n ≤ hi·2^kp·10^n < 2^(w+1)·2^kp·2^(4n).
+pub scaled-below : (x s n kp hi w : ℕ) → 2 ^ x < s * 10 ^ n → s ≤ hi * 2 ^ kp → hi < 2 ^ (w + 1)
+    → x < w + 1 + kp + 4 * n
+scaled-below x s n kp hi w lt sle hlt =
+    let q = 2 ^ kp * 10 ^ n in
+    let qpos : 1 ≤ q = grind (two-pow-pos kp, one-le-pow n 10 (omega)) in
+    let a : s * 10 ^ n ≤ hi * q = grind (mul-le-mul_right (10 ^ n) sle) in
+    let b : (hi + 1) * q ≤ 2 ^ (w + 1) * q = mul-le-mul_right q (omega only (hlt)) in
+    let c : 2 ^ (w + 1) * q ≤ 2 ^ (w + 1) * (2 ^ kp * 2 ^ (4 * n)) =
+      mul-le-mul_left (2 ^ (w + 1)) (mul-le-mul_left (2 ^ kp) (ten-pow-le n)) in
+    let e : 2 ^ (w + 1) * (2 ^ kp * 2 ^ (4 * n)) ≡ 2 ^ (w + 1 + kp + 4 * n) =
+      grind (pow-add 2 (w + 1 + kp) (4 * n), pow-add 2 (w + 1) kp) in
+    let all : 2 ^ x < 2 ^ (w + 1 + kp + 4 * n) = grind (lt, a, b, c, e, qpos) in
+    two-pow-lt-index x (w + 1 + kp + 4 * n) all
+
+-- A count of digits D with 10^(D-1) ≤ 2^k has 3(D-1) ≤ k: 10 is at least 2^3.
+pub digits-third : (D k : ℕ) → 10 ^ (D - 1) ≤ 2 ^ k → 3 * (D - 1) ≤ k
+digits-third D k le = two-pow-le-index (3 * (D - 1)) k (omega only (ten-pow-ge (D - 1), le))
+
+-- ---- The code's goals
+
+-- A number below 2^b, b ≤ 64, fits a word.
+pub word_below-cast-result {𝓁} : word_below-cast-result-goal {𝓁}
+word_below-cast-result known =
+    let r = known.requires in
+    omega only (r.0, two-pow-le-two-pow known.args.b 64 r.1)
+
+-- Above 1: 2^kk ≤ mant·2^kk < 10^c = 10^(c-m)·10^m, and 10^(c-m) ≤ hi·2^kp, so kk - kp < w + 1 + 4m.
+pub sci_round-word_below-requires {𝓁} : sci_round-word_below-requires-goal {𝓁}
+sci_round-word_below-requires known =
+    let c = known.if-digits_count_fits.c in
+    let r = known.pow10_bounds-lo.result in
+    let mant = known.args.mant.now in
+    let m = known.args.m in
+    let kk = known.kk.result in
+    let count = known.digits_count_fits-then-k-gt0.ensures.value known.if-not-digits_count_fits.is in
+    let mc : m < c = grind (known.if-cc-cc.is, known.cc.is, known.mm.is) in
+    let split : 10 ^ c ≡ 10 ^ (c - m) * 10 ^ m = grind (pow-add 10 (c - m) m, mc) in
+    let one : 1 * 2 ^ kk ≤ mant * 2 ^ kk = mul-le-mul_right (2 ^ kk) (omega only (known.requires.2)) in
+    let lt : 2 ^ kk < 10 ^ (c - m) * 10 ^ m = grind (one, count.1, split) in
+    let hlt : r.1 < 2 ^ (known.args.w + 1) = known.pow10_bounds-lo.ensures.fits.1 in
+    let sb = scaled-below kk (10 ^ (c - m)) m r.2 r.1 known.args.w lt known.pow10_bounds-lo.ensures.high hlt in
+    (omega only (sb, known.requires.1, known.requires.5), omega)
+
+-- Below 1, the exponent of the power of ten: D - 1 is at most a third of kn < 2^63, so t < 2^62.
+pub sci_round-word_below-2-requires {𝓁} : sci_round-word_below-2-requires-goal {𝓁}
+sci_round-word_below-2-requires known =
+    let D = known.if-digits_count_fits-2.big_d in
+    let kn = known.unsigned_abs-kn.result in
+    let count = known.digits_count_fits-3.ensures.value known.if-not-digits_count_fits-2.is in
+    let low : 10 ^ (D - 1) ≤ 2 ^ kn = grind (count.0, known.from_u64-one.ensures.value) in
+    let third = digits-third D kn low in
+    let small : kn < 2 ^ 63 = grind (known.unsigned_abs-kn.ensures.value, known.if-k-k.is) in
+    let back : positive_part known.if-reaches.back ≤ 1 =
+      elim known.if-reaches.branch [ | inl way ↦ grind (way.back-is) | inr way ↦ grind (way.back-is) ] in
+    (grind (known.t.is, known.mm.is, back, third, small, known.requires.1), omega)
+
+-- Below 1, the shift: 2^kn < 10^D = 10^(D-a)·10^a ≤ 10^t·10^a, and 10^t ≤ hi2·2^kp2, so kn - kp2 <
+-- w + 1 + 4a, with a at most the mantissa's width and one.
+pub sci_round-word_below-s-requires {𝓁} : sci_round-word_below-s-requires-goal {𝓁}
+sci_round-word_below-s-requires known =
+    let D = known.if-digits_count_fits-2.big_d in
+    let a = known.decimal_length-a.result in
+    let kn = known.unsigned_abs-kn.result in
+    let t = known.word_below-2.result in
+    let r2 = known.pow10_bounds-lo2.result in
+    let count = known.digits_count_fits-3.ensures.value known.if-not-digits_count_fits-2.is in
+    let high : 2 ^ kn < 10 ^ D = grind (count.1, known.from_u64-one.ensures.value) in
+    let aD : a < D = grind (known.if-a-big_d.is) in
+    let tt : D - a ≤ t = grind (known.word_below-2.ensures.value, known.t.is, known.mm.is, known.requires.0) in
+    let split : 10 ^ D ≡ 10 ^ (D - a) * 10 ^ a = grind (pow-add 10 (D - a) a, aD) in
+    let up : 10 ^ (D - a) * 10 ^ a ≤ 10 ^ t * 10 ^ a = mul-le-mul_right (10 ^ a) (pow-le-pow_right {n = 10} (omega) tt) in
+    let lt : 2 ^ kn < 10 ^ t * 10 ^ a = omega only (high, split, up) in
+    let hlt : r2.1 < 2 ^ (known.args.w + 1) = known.pow10_bounds-lo2.ensures.fits.1 in
+    let sb = scaled-below kn (10 ^ t) a r2.2 r2.1 known.args.w lt known.pow10_bounds-lo2.ensures.high hlt in
+    let abound = known.decimal_length-a.ensures.bound in
+    (omega only (sb, abound.1, known.requires.3, known.requires.5), omega)
+
