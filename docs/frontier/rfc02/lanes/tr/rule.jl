@@ -1,5 +1,5 @@
 # rule.jl FILE [names]: every recursion that a loop of the set reaches, and what the rule for frames says of it.
-include("run.jl"); include(joinpath(pwd(), ARGS[1])); using .Graph: codeof, mitype, writer
+include("run.jl"); include(joinpath(pwd(), ARGS[1])); @isdefined(LoopSet) || (const LoopSet = LoopSealed); using .Graph: codeof, mitype, writer
 function callees(mi); try ci = Base.code_typed_by_type(mi.specTypes)[1][1]; [mitype(st) for (i, st) in enumerate(ci.code) if st isa Expr && st.head === :invoke && ci.ssavaluetypes[i] !== Union{}]; catch; []; end; end
 function reach(mi, seen=Any[]); for c in callees(mi); c in seen || (push!(seen, c); reach(c, seen)); end; seen; end
 for M in LoopSet.ENTRIES; n = string(nameof(M)); length(ARGS) > 1 && !(n in ARGS[2:end]) && continue

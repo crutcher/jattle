@@ -1,5 +1,5 @@
 # show.jl FILE NAME [loop]: what the translator makes of a loop: operations, choices with their costs, and the program.
-include("run.jl"); include(joinpath(pwd(), ARGS[1]))
+include("run.jl"); include(joinpath(pwd(), ARGS[1])); @isdefined(LoopSet) || (const LoopSet = LoopSealed)
 M = getfield(LoopSet, Symbol(ARGS[2])); T = Base.typesof(M.args(64)...)
 ci = code_typed(M.f, T)[1][1]
 for (k, p) in enumerate(Top.pieces(ci, Base.method_instance(M.f, T).sparam_vals))

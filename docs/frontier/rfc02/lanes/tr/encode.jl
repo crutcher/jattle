@@ -64,8 +64,10 @@ family(names, op) = (best = ("", -1); for (k, v) in names; startswith(k, "v_") &
 const LANE = Dict("LDC" => 0.1, "LDG" => 0.5, "STC" => 0.2, "STG" => 0.8, "FOLD" => 0.9, "GFOLD" => 1.2, "VFOLD" => 0.1, "CAPV" => 0.15, "CAPS" => 0.1, "CAPB" => 0.1, "PK" => 0.1, "PKB" => 0.3, "SCAT" => 0.3, "FLUSH" => 0.02,
     "v_sqrt" => 0.31, "v_sitofh" => 0.2, "v_uitofh" => 0.2, "v_ctlz" => 0.63, "v_cttz" => 0.2, "v_sdiv" => 0.35, "v_udiv" => 0.31, "v_srem" => 0.46, "v_urem" => 0.42, "v_hmin" => 0.6, "v_hmax" => 0.6, "v_over" => 0.35,
     "v_f3" => 0.14, "v_h3" => 0.14, "v_i3" => 0.17, "v_i3r" => 0.17, "v_f4" => 0.16, "v_f22" => 0.17, "v_fma2" => 0.2, "v_sel" => 0.16, "v_sf" => 0.15, "v_si" => 0.15)
+# For the table only: how much of a program's cost, by this same estimate, is work on columns.
+const SHARE = Dict{Float64,Float64}()
 function cost(g::G, names)
-    total = 0.0; back = sort([(v, String(k)) for (k, v) in names if startswith(k, "v_")]); fam(op) = back[searchsortedlast(back, op; by=first)]
+    total = 0.0; columns = 0.0; back = sort([(v, String(k)) for (k, v) in names if startswith(k, "v_")]); fam(op) = back[searchsortedlast(back, op; by=first)]
     one = get(g.consts, UInt64(1), nothing)
     for (p, i) in enumerate(g.code)
         times = 1.0; lanes = 1.0; serial = false
@@ -87,8 +89,9 @@ function cost(g::G, names)
         elseif op == "REC" || op == "CALLS"; 200.0
         elseif op in ("PARG", "PASS", "RESV", "PRET"); 4 + 0.5 * lanes
         else 1.5; end
-        total += times * c
+        total += times * c; !serial && (op isa Int || op != "FOLD" && op != "GFOLD" && haskey(LANE, op) || op in ("LDC", "STC")) && (columns += times * c)
     end
+    SHARE[total] = columns / total
     total
 end
 end

@@ -1,6 +1,6 @@
 # check.jl FILE [names..]: every loop of the set by Julia and by the engine, on the same inputs: results, changed arrays and errors, by bits.
 include("run.jl")
-file = ARGS[1]; include(joinpath(pwd(), file))
+file = ARGS[1]; include(joinpath(pwd(), file)); @isdefined(LoopSet) || (const LoopSet = LoopSealed)
 const S = LoopSet
 bytes(x::T) where T = isprimitivetype(T) ? reinterpret(Graph.uty(T), x) : x isa String ? codeunits(x) : x isa BitArray ? (copy(x.chunks), length(x)) :
     x isa Array ? (isprimitivetype(eltype(x)) ? copy(reinterpret(Graph.uty(eltype(x)), x)) : map(bytes, x)) : [bytes(getfield(x, i)) for i in 1:nfields(x)]
