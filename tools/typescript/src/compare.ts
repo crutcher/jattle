@@ -157,7 +157,7 @@ export function folderDefaults(text?: string): Map<string, Mode[]> {
 }
 
 /** A program's name from the root, for messages. */
-const shown = (file: string) => (file.startsWith(ROOT + "/") ? file.slice(ROOT.length + 1) : file);
+export const shown = (file: string) => (file.startsWith(ROOT + "/") ? file.slice(ROOT.length + 1) : file);
 
 /**
  * A program's modes: its header's; else its folder's default, if it is in a conformance folder; else
