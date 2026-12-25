@@ -15,15 +15,23 @@ from Rattle.eval.crate.needs use text-rep-loop-i-init-goal, text-rep-overflow_ad
     text-find_bytes-returns-then-same-goal, text-find_bytes-loop-p-preserved-goal,
     text-reverse-loop-j-preserved-goal, text-no_zero-returns-then-bs-eq0-goal, text-no_zero-loop-i-preserved-goal,
     builtins-str_slice-returns-goal,
-    text-pad_rem-returns-then-r-text_width-goal, text-pad_rem-loop-j-preserved-goal
+    text-pad_rem-returns-then-r-text_width-goal, text-pad_rem-loop-j-preserved-goal,
+    text-escape_str-loop-i-preserved-goal, text-escape_str-returns-goal
+from Rattle.syntax.specs.Validate use escape_char
+from Rattle.utf8.specs use decode
+from native.List use get_or, get_elem?-eq-get_or, drop-drop, drop_of_length-le
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from native.Bool use eqb
+from std.Bool use cond, false
+from std.Path use ap, ◌∙◌
 use Rattle.eval.specs.Text as tx
 from Rattle.lexer.specs.Widths use text_width
 from native.Bool use leb
-from RattleGenerated.Prelude use inl, inr
+from RattleGenerated.Prelude use inl, inr, ⊤
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
-from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌≤◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
 from native.List use length, take, drop, drop-take
-from std.List use List, [], ◌∷◌, ◌++◌, append_assoc
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
 use Rattle.base.specs.Print as p
 use Rattle.eval.specs.Builtins as b
@@ -182,3 +190,60 @@ text-pad_rem-loop-j-preserved known =
     | inr way ↦ grind (known.loop-j.invariant, step, way.if-isvalid.is, known.isvalid.ensures.value, known.j.is, known.loop-j-test.is,
         known.len.ensures.value, known.ranges, known.wide_words)
   ]
+
+-- One character of `escape_str`, at `i`, takes the bytes of its width (syntax's `escape-step`).
+pub escape_str-step : (f : ℕ) (bs : List ℕ) (i : ℕ) → i < length bs
+    → let w = (decode (get_or bs i 0) (drop (i + 1) bs)).width in
+      1 ≤ w
+    → tx.escape_str (suc f) (drop i bs) ≡ cond (eqb (get_or bs i 0) 36) [ 36 ] (escape_char (get_or bs i 0) (drop (i + 1) bs))
+        ++ tx.escape_str f (drop (i + w) bs)
+escape_str-step f bs i inside wide =
+    let w = (decode (get_or bs i 0) (drop (i + 1) bs)).width in
+    let split : drop i bs ≡ get_or bs i 0 ∷ drop (i + 1) bs = drop_next bs i (get_elem?-eq-get_or bs 0 {n = i} inside) in
+    let skip : drop (w - 1) (drop (i + 1) bs) ≡ drop (i + w) bs =
+      drop-drop (w - 1) (i + 1) bs ∙ ap (λ k. drop k bs) (omega only (wide)) in
+    grind (split, skip)
+
+-- Past the end there is nothing more.
+pub escape_str-done : (f : ℕ) (bs : List ℕ) (i : ℕ) → length bs ≤ i → tx.escape_str f (drop i bs) ≡ []
+escape_str-done zero bs i past = refl
+escape_str-done (suc f) bs i past = grind (drop_of_length-le bs {i = i} past)
+
+-- `$` is one byte, written as itself.
+pub escape_str-dollar : (f v : ℕ) (r : List ℕ) → v ≡ 36 → tx.escape_str (suc f) (v ∷ r) ≡ [ 36 ] ++ tx.escape_str f r
+escape_str-dollar f v r h = rw h refl
+
+pub text-escape_str-loop-i-preserved {𝓁} : text-escape_str-loop-i-preserved-goal {𝓁}
+text-escape_str-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let bs = known.args.bytes.now in
+    let i = known.loop-i.i in
+    let fuel = known.loop-i.fuel in
+    let inside : i < length bs = grind (known.loop-i-test.is, known.len.ensures.value) in
+    let pos : fuel ≡ suc (fuel - 1) = omega only (inv.1, inside) in
+    elim known.if-bytes-eq36.branch [
+      | inl way ↦
+          let at = drop_at bs i known.element-bytes.is in
+          let v36 : known.element-bytes.value ≡ 36 = way.if-bytes-eq36.is in
+          let si : suc i ≡ i + 1 = omega in
+          let step : tx.escape_str fuel (drop i bs) ≡ [ 36 ] ++ tx.escape_str (fuel - 1) (drop (i + 1) bs) =
+            ap (λ g. tx.escape_str g (drop i bs)) pos ∙ ap (λ l. tx.escape_str (suc (fuel - 1)) l) at
+              ∙ escape_str-dollar (fuel - 1) known.element-bytes.value (drop (suc i) bs) v36
+              ∙ ap (λ k. [ 36 ] ++ tx.escape_str (fuel - 1) (drop k bs)) si in
+          grind (inv, step, way.push.ensures.value, way.out-is, way.i-is, way.i.is, known.fuel.is, append_assoc, inside)
+      | inr way ↦
+          let width = way.push_escaped_char.ensures.width in
+          let at = drop_at bs i known.element-bytes.is in
+          let g0 : get_or bs i 0 ≡ known.element-bytes.value = grind (at, get_elem?-eq-get_or bs 0 {n = i} inside, known.element-bytes.is) in
+          let ne : eqb (get_or bs i 0) 36 ≡ false = grind (g0, way.if-bytes-eq36.is) in
+          let step = ap (λ g. tx.escape_str g (drop i bs)) pos ∙ escape_str-step (fuel - 1) bs i inside (grind (width)) in
+          grind (inv, step, ne, width, way.push_escaped_char.ensures.text, way.out-is, way.i-is, way.i.is, known.fuel.is, append_assoc, inside)
+    ]
+
+pub text-escape_str-returns {𝓁} : text-escape_str-returns-goal {𝓁}
+text-escape_str-returns known =
+    let inv = known.loop-i.invariant in
+    let bs = known.args.bytes.now in
+    let past : length bs ≤ known.loop-i.i = grind (known.loop-i-test.is, known.len.ensures.value) in
+    let done = escape_str-done known.loop-i.fuel bs known.loop-i.i past in
+    grind (inv.2, done, append-nil known.loop-i.out)
