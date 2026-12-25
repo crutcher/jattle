@@ -242,9 +242,9 @@ PY
   if have_julia; then
     # The generators (difftest.py, over jtree.py), and what the drivers or the oracles share, test
     # every crate; an oracle's own table, its crate.
-    shared='tools/python/(difftest|jtree)\.py|tools/julia/difftest/(oracle|programs|specificity)\.jl'
+    shared='tools/python/(difftest|jtree)\.py|tools/python/difftest_gens/(common|__init__)\.py|tools/julia/difftest/(oracle|programs|specificity)\.jl'
     for crate in $(python3 -c 'import sys; sys.path.insert(0, "tools/python"); import difftest; print(" ".join(sorted(difftest.CRATES)))'); do
-      if echo "$changed" | grep -qE "^($(bun tools/typescript/src/crate_dirs.ts "$crate")/|tests/drivers/$crate/|tests/driver/|tools/julia/difftest/$crate\.jl\$|($shared)\$)"; then
+      if echo "$changed" | grep -qE "^($(bun tools/typescript/src/crate_dirs.ts "$crate")/|tests/drivers/$crate/|tests/driver/|tools/julia/difftest/$crate\.jl\$|tools/python/difftest_gens/$crate\.py\$|($shared)\$)"; then
         step "A short comparison of $crate with Julia $reference_julia"
         tools/python/difftest.py "$crate" --fuzz 500 --seed 1 || fail "$crate differs from Julia"
       fi

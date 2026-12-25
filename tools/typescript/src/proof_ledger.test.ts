@@ -21,13 +21,14 @@ const loaded = () => load(repo());
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "proof_ledger_test-"));
-  for (const d of ["crates/a/src", "crates/a/specs", "tools/python", "tests", "docs"]) mkdirSync(join(root, d), { recursive: true });
+  for (const d of ["crates/a/src", "crates/a/specs", "tools/python/difftest_gens", "tests", "docs"]) mkdirSync(join(root, d), { recursive: true });
   write(
     "crates/a/src/lib.rt",
     "pub fn f(x: u32) -> u32\n    ensures { result ≡ specs.f x }\n{\n    x\n}\n" + "fn g(x: u32) -> u32 { x }\n#[test]\nfn checks_f() {}\n",
   );
   write("crates/a/specs/Lib.antt", "pub f-thm : ⊤\nabbrev pub other : ⊤\n");
-  write("tools/python/difftest.py", 'CRATES = {\n    "a": {\n        "ops": {\n            "add": ["int"],\n        },\n    },\n}\n');
+  write("tools/python/difftest.py", "");
+  write("tools/python/difftest_gens/a.py", 'GENERATORS = {\n    "sub": gen_sub,\n}\n\nCRATE = {\n    "ops": {\n        "add": ["int"],\n    },\n}\n');
 });
 
 afterEach(() => rmSync(root, { recursive: true, force: true }));
