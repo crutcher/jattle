@@ -364,13 +364,16 @@ A checker whose every accepted statement is `Stable` (design on #2127). Its firs
 builtin calls: a row names a builtin, its arguments' types over `Int64`, `Bool`, `Float64` and
 `Nothing`, and the call's type, as Julia 1.14.0-rc1's `Base.return_types` gives it. `RowOk` says
 `eval`'s builtin agrees: on values of those types the call throws (never `StackOverflowError`) or gives
-a value of the row's type, and leaves Main's globals as they were. `table-ok` proves all 511 rows, each
+a value of the row's type, and leaves Main's globals as they were. `table-ok` proves all 1140 rows, each
 by computing the call on symbolic payloads (`row-0` to `row-3`, by arity); the divisions split on a zero
-divisor and on `typemin ÷ -1` first, and `^` on a negative power. `optype-ok` gives the row `optype_in`
-finds. The rows are `Base.return_types` itself, wherever it is one checked type, for the arithmetic,
-bitwise, shift and comparison operators, `^`, `mod`, `fld` and `cld` of two arguments, `+ * & | xor ⊻` of
-one and of three, unary `- ! ~`, and `println`/`print` of up to three; a Julia probe and a script, quoted
-in the PRs that added them (#2149, layer 5), wrote them. On 2780 sample calls Verne's binary printed what
+divisor and on `typemin ÷ -1` first, `^` on a negative power, and `Bool(x)` on `x` being 0 or 1. `optype-ok`
+gives the row `optype_in` finds. The rows are `Base.return_types` itself, wherever it is one checked type
+(585 of them `tnone`: no method), as `tools/julia/check_coverage.jl rows` lists them: the arithmetic,
+bitwise, shift and comparison operators, `^`, `mod`, `fld` and `cld` of none, one or two arguments over
+`Int64`, `Bool`, `Float64` and `Nothing`; `+`, `*`, the bitwise operators and the divisions of three
+numbers; unary `- ! ~`; the conversions `Float64`, `Int64` and `Bool` of none or one (but `Int64(::Float64)`,
+whose builtin the kernel can't yet split on a symbolic float); and `println`/`print` of up to three. A script
+quoted in the PRs that added them (#2149, #2178) wrote them. On 5280 sample calls Verne's binary printed what
 Julia printed, but for 15 powers with a float or a negative literal exponent, which Verne refuses (a throw,
 which a row allows; #793, #940).
 
@@ -399,7 +402,7 @@ second time that way (`NamedOk`, `ctable-ok`). `chain-sound` makes every accepte
 
 `tnone` is Julia's `Union{}`: no value has it, so a statement of type `tnone` always throws (`chk-throws`: no run
 of it goes on). It is the type of a name Base has no value for (`z`, never set: `z-throws`), of a call
-`Base.return_types` finds no method for (the table's 118 `tnone` rows, each proved to throw:
+`Base.return_types` finds no method for (the table's `tnone` rows, each proved to throw:
 `nomethod-throws`), of a builtin called with a keyword argument (`kwcall-sound`: the passes run, then
 `MethodError`; `kw-throws`), and of any block, call, assignment or `&&`/`||` that runs a `tnone` step
 first (`res-none`). A `tnone` right side of `&&`/`||` leaves the whole a `Bool`. Julia infers `Any`, not
