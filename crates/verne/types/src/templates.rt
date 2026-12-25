@@ -18,6 +18,9 @@ use crate::premises::{params_all, wrap_free};
 use crate::{intern, nominal_le, Decl, Node, Param, NO_WRAPPER};
 
 ghost { from Rattle.types.specs.Lemmas.Premises use DeclChecks };
+ghost { use Rattle.types.specs.Templates as stp };
+ghost { use Rattle.types.specs.GStore as sgst };
+ghost { from native.List use drop };
 
 /// A supertype argument from the tables (`kind`, `v`), of a type name with `n` parameters: parameter
 /// `v` is `BVar(n - 1 - v)`, and an `Int` or a `Bool` is itself. `None` for a declared type (kind 3), which
@@ -97,7 +100,9 @@ pub enum Instance {
 
 /// A bound as `TYPENAME_PARAM_LBS` codes it, interned: 0 is `Union{}`, 1 is `Any`, and `2 + d` is
 /// declaration `d`.
-fn bound_handle(store: &mut Vec<Node>, code: u32) -> Option<u32> {
+fn bound_handle(store: &mut Vec<Node>, code: u32) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ stp.bound_handle code store.old }
+{
     let h = if code == 0 {
         intern(store, Node::Bottom)
     } else if code == 1 {
@@ -113,7 +118,9 @@ fn bound_handle(store: &mut Vec<Node>, code: u32) -> Option<u32> {
 }
 
 /// Builtin type name `w`'s parameters' bounds, interned, for `first_misfit`.
-fn typename_bounds(store: &mut Vec<Node>, w: usize) -> Option<Vec<(u32, u32)>> {
+fn typename_bounds(store: &mut Vec<Node>, w: usize) -> Option<Vec<(u32, u32)>>
+    ensures { (sgst.as_step result, store.new) ≡ stp.typename_bounds w store.old }
+{
     if w >= TYPENAME_COUNT {
         return None;
     }
@@ -143,13 +150,22 @@ fn typename_bounds(store: &mut Vec<Node>, w: usize) -> Option<Vec<(u32, u32)>> {
 
 /// A parameter as a declaration holds it (`params_ok`'s canonical form): a type whose node is
 /// `Nominal(d)` is `Declared(d)`; any other type is refused for now (#1350); a value is itself.
-fn canonical(store: &[Node], p: &Param) -> Option<Param> {
+fn canonical(store: &[Node], p: &Param) -> Option<Param>
+    ensures { result ≡ stp.canonical store.now p.now }
+{
     match p {
         Param::Declared(d) => Some(Param::Declared(*d)),
-        Param::Ty(h) => match store.get(*h as usize) {
-            Some(Node::Nominal(d)) => Some(Param::Declared(*d)),
-            _ => None,
-        },
+        Param::Ty(h) => {
+            let i = *h as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::Nominal(d) => Some(Param::Declared(*d)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
         Param::IntValue(v) => Some(Param::IntValue(*v)),
         Param::BoolValue(b) => Some(Param::BoolValue(*b)),
         Param::SymValue(x) => Some(Param::SymValue(x.to_vec())),
@@ -159,24 +175,32 @@ fn canonical(store: &[Node], p: &Param) -> Option<Param> {
 /// A template's arguments with the instance's parameters `ps` (of `n`) put in for its `BVar`s. `None` for
 /// an argument that is neither a parameter nor a value: a nested type name (none of the builtin
 /// templates has one) or a closed type.
-fn put_args(g: &[GNode], n: usize, ps: &[Param], xs: &[GArg]) -> Option<Vec<Param>> {
+fn put_args(g: &[GNode], n: usize, ps: &[Param], xs: &[GArg]) -> Option<Vec<Param>>
+    ensures { result ≡ stp.put_from g.now n ps.now [] xs.now }
+{
     let mut out: Vec<Param> = Vec::new();
     let mut i: usize = 0;
     while i < xs.len() {
         match &xs[i] {
-            GArg::GTy(k) => match g.get(*k as usize) {
-                Some(GNode::BVar(j)) => {
-                    let jj = *j as usize;
-                    if jj >= n {
-                        return None;
-                    }
-                    if n > ps.len() {
-                        return None;
-                    }
-                    out.push(copy_param(&ps[n - 1 - jj]));
+            GArg::GTy(k) => {
+                let ki = *k as usize;
+                if ki >= g.len() {
+                    return None;
                 }
-                _ => return None,
-            },
+                match &g[ki] {
+                    GNode::BVar(j) => {
+                        let jj = *j as usize;
+                        if jj >= n {
+                            return None;
+                        }
+                        if n > ps.len() {
+                            return None;
+                        }
+                        out.push(copy_param(&ps[n - 1 - jj]));
+                    }
+                    _ => return None,
+                }
+            }
             GArg::GInt(v) => out.push(Param::IntValue(*v)),
             GArg::GBool(b) => out.push(Param::BoolValue(*b)),
             GArg::GSym(x) => out.push(Param::SymValue(x.to_vec())),
@@ -186,73 +210,18 @@ fn put_args(g: &[GNode], n: usize, ps: &[Param], xs: &[GArg]) -> Option<Vec<Para
     Some(out)
 }
 
-/// The declaration of builtin type name `w`'s instance with parameters `ps`, as Julia's `apply_type`
-/// makes it: the one that exists (`instance_of`, so the first spelling wins), else, when the parameters
-/// fit their bounds (`first_misfit`), a new one appended to `ds`, after its supertype's instance, made
-/// first, so a supertype's index is always less (`DeclsOk`). Its name is `instance_name`'s. Only an
-/// abstract type name is instantiated for now: a concrete one needs its fields' templates and a layout
-/// (#1237). `fuel` bounds the supertype chain's length; `supers` is `builtin_supers`' result.
-pub fn instantiate(fuel: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &[GNode], supers: &[Option<u32>], w: u32, ps: &[Param]) -> Instance
+/// The new declaration of `w` with parameters `cs` under `sup`, appended when the store premises allow
+/// it (`stp.push_inst`). What it checks of the new declaration is what `decl-checks-push` asks: no twin
+/// among the declarations now (the supertypes just made included); canonical parameters; a type name;
+/// an abstract supertype off `TypeofBottom` with no instance of `w` above it; a 32-bit number.
+fn push_inst(store: &[Node], ds: &mut Vec<Decl>, w: u32, cs: Vec<Param>, sup: u32) -> Instance
     ensures keeps { DeclChecks ds.old → DeclChecks ds.new }
+    ensures value { (result, ds.new) ≡ stp.push_inst store.now ds.old w cs sup }
 {
-    let wi = w as usize;
-    if fuel == 0 {
-        return Instance::Unmade;
-    }
-    if wi >= TYPENAME_COUNT {
-        return Instance::Unmade;
-    }
-    if wi >= supers.len() {
-        return Instance::Unmade;
-    }
-    let mut cs: Vec<Param> = Vec::new();
-    let mut i: usize = 0;
-    while i < ps.len() {
-        match canonical(store, &ps[i]) {
-            Some(p) => cs.push(p),
-            None => return Instance::Unmade,
-        }
-        i += 1;
-    }
-    if let Some(d) = instance_of(store, ds, w, &cs) {
-        if d < 4294967296 {
-            return Instance::Found(d as u32);
-        }
-        return Instance::Unmade;
-    }
-    let Some(bounds) = typename_bounds(store, wi) else {
-        return Instance::Unmade;
-    };
-    if let Some(k) = first_misfit(store, ds, &bounds, &cs) {
-        return Instance::Misfit(k);
-    }
-    if TYPENAME_FLAGS[wi] & 1 == 0 {
-        return Instance::Unmade;
-    }
-    let sup = match supers[wi] {
-        Some(t) => match g.get(t as usize) {
-            Some(GNode::App(sw, xs)) => {
-                let Some(sps) = put_args(g, TYPENAME_PARAM_COUNTS[wi] as usize, &cs, xs) else {
-                    return Instance::Unmade;
-                };
-                match instantiate(fuel - 1, store, ds, g, supers, *sw, &sps) {
-                    Instance::Found(d) => d,
-                    Instance::Misfit(_) => return Instance::Unmade,
-                    Instance::Unmade => return Instance::Unmade,
-                }
-            }
-            _ => return Instance::Unmade,
-        },
-        None => TYPENAME_SUPER_DECLS[wi],
-    };
     let d = ds.len();
     if d >= 4294967296 {
         return Instance::Unmade;
     }
-    // What the store premises ask of the new declaration, checked here so that `DeclChecks` carries
-    // over (`decl-checks-push`): no twin among the declarations now (the supertypes just made
-    // included); canonical parameters; an abstract supertype off `TypeofBottom`; no instance of `w`
-    // above it.
     if instance_of(store, ds, w, &cs).is_some() {
         return Instance::Unmade;
     }
@@ -277,8 +246,124 @@ pub fn instantiate(fuel: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &[
         }
     }
     let name = instance_name(store, ds, w, &cs);
-    ds.push(Decl { name, sup, flags: TYPENAME_FLAGS[wi], size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: w, params: cs });
+    let wi = w as usize;
+    let flags = if wi < TYPENAME_FLAGS.len() { TYPENAME_FLAGS[wi] } else { 0 };
+    ds.push(Decl { name, sup, flags, size: 0, fields: Vec::new(), ftypes: Vec::new(), wrapper: w, params: cs });
     Instance::Found(d as u32)
+}
+
+/// The supertype of `w`'s new instance (`stp.sup_of`): its template's instance, made by `instantiate`
+/// with fuel `fuel`, or the declaration `TYPENAME_SUPER_DECLS` names. `None` when it can't be made.
+fn sup_of(fuel: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &[GNode], supers: &[Option<u32>], w: u32, cs: &[Param]) -> Option<u32>
+    ensures keeps { DeclChecks ds.old → DeclChecks ds.new }
+    ensures value {
+        (result, store.new, ds.new) ≡ stp.sup_of (λ sw sps s2 d2. stp.instantiate fuel s2 d2 g.now supers.now sw sps) store.old ds.old g.now supers.now w cs.now
+    }
+{
+    let wi = w as usize;
+    if wi >= supers.len() {
+        return None;
+    }
+    match supers[wi] {
+        Some(t) => {
+            let ti = t as usize;
+            if ti >= g.len() {
+                return None;
+            }
+            match &g[ti] {
+                GNode::App(sw, xs) => {
+                    let n = if wi < TYPENAME_PARAM_COUNTS.len() { TYPENAME_PARAM_COUNTS[wi] as usize } else { 0 };
+                    match put_args(g, n, cs, xs) {
+                        Some(sps) => match instantiate(fuel, store, ds, g, supers, *sw, &sps) {
+                            Instance::Found(d) => Some(d),
+                            Instance::Misfit(_) => None,
+                            Instance::Unmade => None,
+                        },
+                        None => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        None => {
+            if wi < TYPENAME_SUPER_DECLS.len() {
+                Some(TYPENAME_SUPER_DECLS[wi])
+            } else {
+                Some(0)
+            }
+        }
+    }
+}
+
+/// The declaration of builtin type name `w`'s instance with parameters `ps`, as Julia's `apply_type`
+/// makes it (`stp.instantiate`): the one that exists (`instance_of`, so the first spelling wins), else,
+/// when the parameters fit their bounds (`first_misfit`), a new one appended to `ds`, after its
+/// supertype's instance, made first (`sup_of`), so a supertype's index is always less (`DeclsOk`). Its
+/// name is `instance_name`'s. Only an abstract type name is instantiated for now: a concrete one needs
+/// its fields' templates and a layout (#1237). `fuel` bounds the supertype chain's length; `supers` is
+/// `builtin_supers`' result.
+pub fn instantiate(fuel: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &[GNode], supers: &[Option<u32>], w: u32, ps: &[Param]) -> Instance
+    ensures keeps { DeclChecks ds.old → DeclChecks ds.new }
+    ensures value { (result, store.new, ds.new) ≡ stp.instantiate fuel store.old ds.old g.now supers.now w ps.now }
+{
+    let wi = w as usize;
+    if fuel == 0 {
+        return Instance::Unmade;
+    }
+    if (wi >= TYPENAME_COUNT) | (wi >= supers.len()) {
+        return Instance::Unmade;
+    }
+    let mut cs: Vec<Param> = Vec::new();
+    let mut i: usize = 0;
+    while i < ps.len() {
+        match canonical(store, &ps[i]) {
+            Some(p) => cs.push(p),
+            None => return Instance::Unmade,
+        }
+        i += 1;
+    }
+    if let Some(d) = instance_of(store, ds, w, &cs) {
+        if d < 4294967296 {
+            return Instance::Found(d as u32);
+        }
+        return Instance::Unmade;
+    }
+    after_bounds(fuel - 1, store, ds, g, supers, w, cs)
+}
+
+/// No instance yet (`stp.after_bounds`): the bounds, the first parameter outside them (`Misfit`), then,
+/// for an abstract type name, the supertype (with fuel `fuel`) and the new declaration under it.
+fn after_bounds(fuel: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &[GNode], supers: &[Option<u32>], w: u32, cs: Vec<Param>) -> Instance
+    ensures keeps { DeclChecks ds.old → DeclChecks ds.new }
+    ensures value {
+        (result, store.new, ds.new) ≡ stp.after_bounds (λ sw sps s2 d2. stp.instantiate fuel s2 d2 g.now supers.now sw sps) store.old ds.old g.now supers.now w cs
+    }
+{
+    let wi = w as usize;
+    let Some(bounds) = typename_bounds(store, wi) else {
+        return Instance::Unmade;
+    };
+    if let Some(k) = first_misfit(store, ds, &bounds, &cs) {
+        return Instance::Misfit(k);
+    }
+    let flags = if wi < TYPENAME_FLAGS.len() { TYPENAME_FLAGS[wi] } else { 0 };
+    if flags & 1 == 0 {
+        return Instance::Unmade;
+    }
+    inst_sup(fuel, store, ds, g, supers, w, cs)
+}
+
+/// The supertype, then the new declaration under it (`stp.inst_sup`).
+fn inst_sup(fuel: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &[GNode], supers: &[Option<u32>], w: u32, cs: Vec<Param>) -> Instance
+    ensures keeps { DeclChecks ds.old → DeclChecks ds.new }
+    ensures value {
+        (result, store.new, ds.new) ≡ stp.inst_sup (λ sw sps s2 d2. stp.instantiate fuel s2 d2 g.now supers.now sw sps) store.old ds.old g.now supers.now w cs
+    }
+{
+    match sup_of(fuel, store, ds, g, supers, w, &cs) {
+        Some(sup) => push_inst(store, ds, w, cs, sup),
+        None => Instance::Unmade,
+    }
 }
 
 #[cfg(test)]
