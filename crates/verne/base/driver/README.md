@@ -37,6 +37,12 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
     `Bool`), each from the seed `b` (#1543)
   - `hashint x h`: `Base.hash_integer(x, h)` of a signed integer of any size, `-` before a negative one
   - `hashbytes n v s`: `Base.hash_bytes` of `n` bytes of `v`, the lowest first, from the seed `s` (four words)
+  - `hashf`: `hash` of the float whose bits are `a`, from the seed `b`; `decf`: `decompose` of it, as three
+    `Int64` words; `hashdec`: the generic `hash(::Real)` on that `decompose` (Julia `invoke`s it)
+  - `hashrat n d h`: `hash(n // d)` of signed integers of any size, in lowest terms (`skip` for 0//0);
+    Julia uses `Rational{Int64}`'s method when the parts fit, `Rational{BigInt}`'s when not
+  - `hashreal n p d h`: the generic `hash(::Real)` of any `decompose` `(n, p, d)`, through a `Real` that
+    is only its parts; `hashbf n p h`: `hash` of the `BigFloat` `n * 2^p` at `n`'s precision
 - **Output:** the result as a word in hex (a float's bits), `1` or `0` for `ilt`, `bpow`, `havefma` and the float
   comparisons, `skip` for `ftwomul` of a NaN product, or `DivideError`, `DomainError` or `InexactError`.
 - **A line of fewer than three words gives no output line,** so the answers no longer line up with

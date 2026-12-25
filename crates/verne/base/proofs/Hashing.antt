@@ -4,14 +4,25 @@ from RattleGenerated.Prelude use ThisTarget
 mod Hashing ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, log2, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
-from RattleGenerated.Prelude use Some, inl, inr, ◌⊎◌
+from RattleGenerated.Prelude use Some, None, inl, inr, ◌⊎◌
 from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
-from native.Nat use pow-add
-from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-lt-two-pow, two-pow-pos
+from native.Nat use
+    pow-add, pow-succ', div-add-mod, div-lt_iff_lt-mul, div-div-eq-div-mul, div-eq_of_lt, div-one, le-mul_of_pos_right,
+    mod-eq_of_lt, mul-le-mul, mul-mod_right
+from native.Bits use
+    log2_self-le, lt-log2_self, lt-two-pow_self, mul-two-pow-lt-two-pow, two-pow-le-two-pow,
+    two-pow-lt-two-pow, two-pow-pos
+from Rattle.core.specs.Numbers.Bits use IsLowestOne
 from std.List use List
-from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
 use Rattle.base.specs.Hashing as hs
-from Rattle.base.crate.needs use hashing-le-loop-j-preserved-goal, hashing-byte_count-returns-goal
+from Rattle.base.crate.needs use
+    hashing-le-loop-j-preserved-goal, hashing-bit_len-returns-goal, hashing-pow2-returns-goal,
+    hashing-up-returns-then-k-ge12-goal, hashing-up-returns-goal, hashing-down-returns-then-d-ge64-goal,
+    hashing-low_zeros-returns-goal, hashing-low_zeros-returns-clause-below-goal,
+    hashing-low_zeros-returns-clause-below_len-goal, hashing-scaled-overflow_mul-result-goal,
+    hashing-scaled-returns-clause-below-goal, hashing-unit_den-float_bits-requires-goal, hashing-hash_real-returns-goal,
+    hashing-hash_real_small-hash_real-requires-goal
 
 -- `Nat::bit_length`'s contract has one answer, `top_set_bit`'s: one more than `log2`.
 pub bit_len-of : (u w : ℕ) → u < 2 ^ w → (0 < w → 2 ^ (w - 1) ≤ u) → 0 < u → w ≡ suc (log2 u)
@@ -48,17 +59,201 @@ hashing-le-loop-j-preserved known =
   , grind (inv.1, step, jj, known.r.is)
   , grind (inv.2, p, known.r.is, known.ranges-bs.value) )
 
-pub hashing-byte_count-returns {𝓁} : hashing-byte_count-returns-goal {𝓁}
-hashing-byte_count-returns known =
-  let below = known.bit_length-w.ensures.below in
-  let least = known.bit_length-w.ensures.least in
-  elim known.if-w-eq0.branch [
+-- ---- Floats and the numeric tower
+
+-- `u` is below 2^(bit_len u).
+pub below-bit_len : (u : ℕ) → u < 2 ^ hs.bit_len u
+below-bit_len u =
+  let c : (u ≡ 0) ⊎ (0 < u) = omega in
+  elim c [
+    | inl z ↦ grind (z)
+    | inr pos ↦ grind (lt-log2_self u, pos) ]
+
+-- 2^p ≤ u, when bit p of u is its lowest one.
+pub low-le : (u p : ℕ) → u % 2 ^ p ≡ 0 → u / 2 ^ p % 2 ≡ 1 → 2 ^ p ≤ u
+low-le u p m d =
+  let q1 : 0 < u / 2 ^ p = omega d in
+  let split : 2 ^ p * (u / 2 ^ p) + u % 2 ^ p ≡ u = div-add-mod u (2 ^ p) in
+  let big : 2 ^ p ≤ 2 ^ p * (u / 2 ^ p) = le-mul_of_pos_right (2 ^ p) q1 in
+  omega (split, m, big)
+
+-- `tz` by fuel: the place of the lowest one, given more fuel than the place.
+pub tz_go-of : (p f u : ℕ) → p < f → u % 2 ^ p ≡ 0 → u / 2 ^ p % 2 ≡ 1 → hs.tz_go f u ≡ p
+tz_go-of zero zero u lt m d = absurd (omega lt)
+tz_go-of (suc q) zero u lt m d = absurd (omega lt)
+tz_go-of zero (suc f) u lt m d =
+  let odd : u % 2 ≡ 1 = grind (d, div-one u) in
+  grind (odd)
+tz_go-of (suc q) (suc f) u lt m d =
+  let two : 2 ^ suc q ≡ 2 * 2 ^ q = pow-succ' 2 q in
+  let m2 : u % (2 * 2 ^ q) ≡ 0 = subst (λ x. u % x ≡ 0) two m in
+  let split : (2 * 2 ^ q) * (u / (2 * 2 ^ q)) + u % (2 * 2 ^ q) ≡ u = div-add-mod u (2 * 2 ^ q) in
+  let t : u ≡ 2 * (2 ^ q * (u / (2 * 2 ^ q))) = grind (split, m2) in
+  let half : u / 2 ≡ 2 ^ q * (u / (2 * 2 ^ q)) = omega t in
+  let even : u % 2 ≡ 0 = omega t in
+  let hm : u / 2 % 2 ^ q ≡ 0 = rw half (mul-mod_right (2 ^ q) (u / (2 * 2 ^ q))) in
+  let hd : u / 2 / 2 ^ q % 2 ≡ 1 = rw (div-div-eq-div-mul u 2 (2 ^ q), ← two) d in
+  let pos : 0 < u = omega only (low-le u (suc q) m d, two-pow-pos (suc q)) in
+  let ih = tz_go-of q f (u / 2) (omega lt) hm hd in
+  grind (ih, even, pos)
+
+-- `tz` is `trailing_zeros`: the place of the lowest one.
+pub tz-of : (u p : ℕ) → u % 2 ^ p ≡ 0 → u / 2 ^ p % 2 ≡ 1 → hs.tz u ≡ p
+tz-of u p m d = tz_go-of p u u (omega (low-le u p m d, lt-two-pow_self p)) m d
+
+-- What `Nat::trailing_zeros` gives of a magnitude below 2^(2^62): `tz`, below 2^62 and below the bit length.
+pub low-facts : (u z : ℕ) → IsLowestOne (Some z) u → u < 2 ^ hs.max_bits → (hs.tz u ≡ z) × (z < 2 ^ 62) × (z < hs.bit_len u)
+low-facts u z low big =
+  let le = low-le u z low.0 low.1 in
+  let c1 : (z < hs.max_bits) ⊎ (hs.max_bits ≤ z) = omega in
+  let zm : z < hs.max_bits = elim c1 [
+    | inl l ↦ l
+    | inr g ↦ absurd (omega only (two-pow-le-two-pow hs.max_bits z g, le, big)) ] in
+  let zb : z < 2 ^ 62 = omega only (zm, hs.max_bits-is) in
+  let c2 : (z < hs.bit_len u) ⊎ (hs.bit_len u ≤ z) = omega in
+  let zl : z < hs.bit_len u = elim c2 [
+    | inl l ↦ l
+    | inr g ↦ absurd (omega (two-pow-le-two-pow (hs.bit_len u) z g, le, below-bit_len u)) ] in
+  (tz-of u z low.0 low.1, zb, zl)
+
+pub hashing-bit_len-returns {𝓁} : hashing-bit_len-returns-goal {𝓁}
+hashing-bit_len-returns known =
+  let below = known.bit_length.ensures.below in
+  let least = known.bit_length.ensures.least in
+  let c : (known.args.u.now ≡ 0) ⊎ (0 < known.args.u.now) = omega in
+  elim c [
+    | inl z ↦
+        let c2 : (known.bit_length.result ≡ 0) ⊎ (0 < known.bit_length.result) = omega in
+        elim c2 [
+          | inl e ↦ grind (e, z)
+          | inr p ↦ absurd (omega (least p, two-pow-pos (known.bit_length.result - 1), z)) ]
+    | inr pos ↦ grind (bit_len-of known.args.u.now known.bit_length.result below least pos, pos) ]
+
+pub hashing-pow2-returns {𝓁} : hashing-pow2-returns-goal {𝓁}
+hashing-pow2-returns known =
+  let lt : 2 ^ known.args.x < 2 ^ 64 = two-pow-lt-two-pow known.args.x 64 known.requires in
+  grind (mod-eq_of_lt lt)
+
+pub hashing-up-returns-then-k-ge12 {𝓁} : hashing-up-returns-then-k-ge12-goal {𝓁}
+hashing-up-returns-then-k-ge12 known =
+  let pk : 2 ^ 12 ≤ 2 ^ known.args.k = two-pow-le-two-pow 12 known.args.k known.if-k-ge12.is in
+  let prod : 2 ^ 52 * 2 ^ 12 ≤ known.args.sig * 2 ^ known.args.k = mul-le-mul known.requires.unnamed-1 pk in
+  let e : 2 ^ 52 * 2 ^ 12 ≡ 2 ^ 64 = refl in
+  grind (prod, e)
+
+pub hashing-up-returns {𝓁} : hashing-up-returns-goal {𝓁}
+hashing-up-returns known =
+  let lt : known.args.sig * 2 ^ known.args.k < 2 ^ 64 =
+    mul-two-pow-lt-two-pow 53 known.args.k 64 known.args.sig known.requires.unnamed-2 (omega known.if-k-ge12.is) in
+  grind (lt, mod-eq_of_lt lt)
+
+pub hashing-down-returns-then-d-ge64 {𝓁} : hashing-down-returns-then-d-ge64-goal {𝓁}
+hashing-down-returns-then-d-ge64 known =
+  let big : known.args.sig < 2 ^ known.args.d =
+    omega (known.requires, two-pow-le-two-pow 53 known.args.d (omega known.if-d-ge64.is)) in
+  let m = mod-eq_of_lt big in
+  let q = div-eq_of_lt big in
+  elim known.if-sig-eq0.branch [
+    | inl way ↦ grind (m, q, way.if-sig-eq0.is, way.value-is)
+    | inr way ↦ grind (m, q, way.if-sig-eq0.is, way.value-is) ]
+
+pub hashing-low_zeros-returns {𝓁} : hashing-low_zeros-returns-goal {𝓁}
+hashing-low_zeros-returns known =
+  elim known.match-trailing_zeros.branch [
     | inl way ↦
-        let one : 2 ^ known.bit_length-w.result ≡ 1 = rw way.if-w-eq0.is refl in
-        grind (one, below, way.value-is)
+        let low : IsLowestOne (Some way.in-Some.field-0) known.args.u.now =
+          subst (λ r. IsLowestOne r known.args.u.now) way.in-Some.is known.trailing_zeros.ensures.value in
+        let f = low-facts known.args.u.now way.in-Some.field-0 low known.requires.unnamed-2 in
+        let small : way.in-Some.field-0 % 18446744073709551616 ≡ way.in-Some.field-0 = mod-eq_of_lt (omega f.1) in
+        grind (way.value-is, small, f.0)
     | inr way ↦
-        let pos : 0 < known.args.u.now = omega (least (omega way.if-w-eq0.is), two-pow-pos (known.bit_length-w.result - 1)) in
-        let w = bit_len-of known.args.u.now known.bit_length-w.result below least pos in
-        elim way.if-w-eq0-else-w-eq0.branch [
-          | inl inner ↦ grind (w, pos, way.value-is, inner.value-is, inner.if-w-eq0-else-w-eq0.is)
-          | inr inner ↦ grind (w, pos, way.value-is, inner.value-is, inner.if-w-eq0-else-w-eq0.is) ] ]
+        let low : IsLowestOne None known.args.u.now =
+          subst (λ r. IsLowestOne r known.args.u.now) way.in-None.is known.trailing_zeros.ensures.value in
+        absurd (omega (low, known.requires.unnamed-1)) ]
+
+pub hashing-low_zeros-returns-clause-below {𝓁} : hashing-low_zeros-returns-clause-below-goal {𝓁}
+hashing-low_zeros-returns-clause-below known =
+  elim known.match-trailing_zeros.branch [
+    | inl way ↦
+        let low : IsLowestOne (Some way.in-Some.field-0) known.args.u.now =
+          subst (λ r. IsLowestOne r known.args.u.now) way.in-Some.is known.trailing_zeros.ensures.value in
+        let f = low-facts known.args.u.now way.in-Some.field-0 low known.requires.unnamed-2 in
+        let small : way.in-Some.field-0 % 18446744073709551616 ≡ way.in-Some.field-0 = mod-eq_of_lt (omega f.1) in
+        grind (way.value-is, small, f.1)
+    | inr way ↦ grind (way.value-is) ]
+
+pub hashing-low_zeros-returns-clause-below_len {𝓁} : hashing-low_zeros-returns-clause-below_len-goal {𝓁}
+hashing-low_zeros-returns-clause-below_len known =
+  elim known.match-trailing_zeros.branch [
+    | inl way ↦
+        let low : IsLowestOne (Some way.in-Some.field-0) known.args.u.now =
+          subst (λ r. IsLowestOne r known.args.u.now) way.in-Some.is known.trailing_zeros.ensures.value in
+        let f = low-facts known.args.u.now way.in-Some.field-0 low known.requires.unnamed-2 in
+        let small : way.in-Some.field-0 % 18446744073709551616 ≡ way.in-Some.field-0 = mod-eq_of_lt (omega f.1) in
+        grind (way.value-is, small, f.2)
+    | inr way ↦
+        let low : IsLowestOne None known.args.u.now =
+          subst (λ r. IsLowestOne r known.args.u.now) way.in-None.is known.trailing_zeros.ensures.value in
+        absurd (omega (low, known.requires.unnamed-1)) ]
+
+pub hashing-scaled-overflow_mul-result {𝓁} : hashing-scaled-overflow_mul-result-goal {𝓁}
+hashing-scaled-overflow_mul-result known =
+  let lt = mul-two-pow-lt-two-pow known.args.l known.args.k 53 known.args.m known.requires.unnamed-1 known.requires.unnamed-2 in
+  grind (lt, known.pow2.ensures.value)
+
+pub hashing-scaled-returns-clause-below {𝓁} : hashing-scaled-returns-clause-below-goal {𝓁}
+hashing-scaled-returns-clause-below known =
+  let lt = mul-two-pow-lt-two-pow known.args.l known.args.k 53 known.args.m known.requires.unnamed-1 known.requires.unnamed-2 in
+  grind (lt, known.pow2.ensures.value)
+
+-- A magnitude shifted right by `z ≤ bit_len u` is below 2^(bit_len u - z).
+pub shifted-below : (u z : ℕ) → z ≤ hs.bit_len u → u / 2 ^ z < 2 ^ (hs.bit_len u - z)
+shifted-below u z le =
+  let split : 2 ^ hs.bit_len u ≡ 2 ^ (hs.bit_len u - z) * 2 ^ z =
+    ap (λ x. 2 ^ x) (omega le) ∙ pow-add 2 (hs.bit_len u - z) z in
+  (div-lt_iff_lt-mul {k = 2 ^ z} {x = u} {y = 2 ^ (hs.bit_len u - z)} (two-pow-pos z)).1
+    (subst (λ x. u < x) split (below-bit_len u))
+
+pub hashing-unit_den-float_bits-requires {𝓁} : hashing-unit_den-float_bits-requires-goal {𝓁}
+hashing-unit_den-float_bits-requires known =
+  let n = known.args.num.now in
+  let z = known.args.nz in
+  let bl : known.bit_len.result ≡ hs.bit_len n = known.bit_len.ensures.value in
+  let nsd53 : known.nsd.result ≤ 53 = grind (known.if-at_least_min-nsd-2.is) in
+  let sb : n / 2 ^ z < 2 ^ (hs.bit_len n - z) = shifted-below n z (omega known.requires.unnamed-2) in
+  let l53 : 2 ^ known.nsd.result ≤ 2 ^ 53 = two-pow-le-two-pow known.nsd.result 53 nsd53 in
+  let lt : n / 2 ^ z < 2 ^ known.nsd.result = grind (sb, known.nsd.is, bl) in
+  let small : n / 2 ^ z % 2 ^ 64 ≡ n / 2 ^ z = mod-eq_of_lt (omega (lt, l53)) in
+  record {
+    unnamed-1 = nsd53;
+    unnamed-2 = grind (known.low_word-then-is_neg-p.ensures.value, known.shr-then-is_neg-p.ensures.value, small, lt);
+    unnamed-3 = λ isn. grind (known.if-at_least_min-nsd-2.is, known.at_least_min.is, known.is_neg.ensures.value, isn);
+    unnamed-4 = λ isp. grind (known.if-is_neg-p.is, known.is_neg-then-at_least_min-nsd.ensures.value, isp);
+  }
+
+pub hashing-hash_real-returns {𝓁} : hashing-hash_real-returns-goal {𝓁}
+hashing-hash_real-returns known =
+  let nz = known.low_zeros-nz.ensures.value in
+  let dz = known.low_zeros-dz.ensures.value in
+  let nzm : hs.tz known.args.num.now % 2 ^ 64 ≡ hs.tz known.args.num.now =
+    mod-eq_of_lt (omega (nz, known.low_zeros-nz.ensures.below)) in
+  let dzm : hs.tz known.args.den.now % 2 ^ 64 ≡ hs.tz known.args.den.now =
+    mod-eq_of_lt (omega (dz, known.low_zeros-dz.ensures.below)) in
+  let p : known.sub-p.result ≡ hs.real_pow known.args.pw (hs.tz known.args.num.now) (hs.tz known.args.den.now) =
+    grind (known.sub-p.ensures.value, known.add.ensures.value, nz, dz, nzm, dzm) in
+  elim known.if-equal.branch [
+    | inl way ↦ grind (way.value-is, way.unit_den.ensures.value, way.if-equal.is, known.equal.ensures.value,
+        known.shr-d.ensures.value, known.from_u64.ensures.value, nz, dz, p, known.if-num_zero-den_zero.is,
+        known.if-num_zero.is, known.if-den_zero.is, known.is_zero-num_zero.ensures.value, known.is_zero-den_zero.ensures.value)
+    | inr way ↦ grind (way.value-is, way.generic.ensures.value, way.hash_integer.ensures.value, way.if-equal.is,
+        known.equal.ensures.value, known.shr-d.ensures.value, known.from_u64.ensures.value, nz, dz, p,
+        known.if-num_zero-den_zero.is, known.if-num_zero.is, known.if-den_zero.is,
+        known.is_zero-num_zero.ensures.value, known.is_zero-den_zero.ensures.value) ]
+
+-- Parts of at most 128 bits meet `hash_real`'s bound.
+pub hashing-hash_real_small-hash_real-requires {𝓁} : hashing-hash_real_small-hash_real-requires-goal {𝓁}
+hashing-hash_real_small-hash_real-requires known =
+  record {
+    unnamed-1 = hs.word-fits known.from_u128.result (grind (known.from_u128.ensures.value, known.ranges.num));
+    unnamed-2 = hs.word-fits known.from_u128-2.result (grind (known.from_u128-2.ensures.value, known.ranges.den));
+  }

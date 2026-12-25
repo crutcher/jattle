@@ -1900,6 +1900,30 @@ def gen_hash_len(c):
     return c.draw(300)
 
 
+def gen_hash_pow(c):
+    """A power of two for `decompose`: where `hash(::Real)` changes path (0, 63, 64, -1074, 1024 - 53, ...),
+    small, or up to a few thousand either way."""
+    k = c.draw(2)
+    if k == 0:
+        return [0, 1, -1, 52, 53, 63, 64, 65, -1022, -1023, -1074, -1075, -1076, 970, 971, 972, 1023, 1024][c.draw(17)]
+    if k == 1:
+        return c.draw(140) - 70
+    return c.draw(4000) - 2000
+
+
+def gen_hash_den(c):
+    """A denominator for `decompose`: ±1 (often, as a float's is), 0, a power of two, or any signed integer."""
+    k = c.draw(3)
+    sign = -1 if c.draw(1) else 1
+    if k == 0:
+        return sign
+    if k == 1:
+        return [0, 2, 3, 4, 6, 1 << 64, 3 << 70][c.draw(6)] * sign
+    if k == 2:
+        return sign << c.draw(130)
+    return gen_int(c)
+
+
 def gen_int_near(c):
     """An Int64 word where floats stop being exact or Int64 ends: small, 2^53 and its neighbours, ±2^62,
     ±2^63 and their neighbours; otherwise any edgy word."""
@@ -2474,7 +2498,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program, "hseed": gen_hash_seed, "hlen": gen_hash_len,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program, "hseed": gen_hash_seed, "hlen": gen_hash_len, "hpow": gen_hash_pow, "hden": gen_hash_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -2647,6 +2671,12 @@ CRATES = {
             "hashb": ["word", "hseed"],
             "hashint": ["int", "hseed"],
             "hashbytes": ["hlen", "nat", "hseed"],
+            "hashf": ["f64whole", "hseed"],
+            "decf": ["f64bits", "word"],
+            "hashdec": ["f64whole", "hseed"],
+            "hashrat": ["int", "nat", "hseed"],
+            "hashreal": ["int", "hpow", "hden", "hseed"],
+            "hashbf": ["int", "hpow", "hseed"],
             "ishl": ["word", "shiftcount"],
             "isshr": ["word", "shiftcount"],
             "iushr": ["word", "shiftcount"],

@@ -8,9 +8,12 @@ from native.List use get_or, length
 from RattleGenerated.Prelude use bit_xor, bit_or
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
-
-abbrev pub W : ℕ
-W = 2 ^ 64
+from std.Path use refl, ◌≡◌
+from native.Bits use two-pow-le-two-pow
+from Prim.Native.Nat use ◌<◌, ◌≤◌
+from std.Option use Option, some, none
+-- Int64 words: `W`, the sign, the magnitude (typemin's is 2^63), a word from a sign and a magnitude.
+from Rattle.base.specs.Int64 use W, add, is_neg, mag, of_signed, sub
 
 -- `HASH_SEED` and `HASH_SECRET` (hashing.jl:3-9), in decimal.
 abbrev pub hash_seed : ℕ
@@ -152,3 +155,165 @@ byte_count u = cond (eqb u 0) 1 ((bit_len u + 7) / 8)
 -- into the seed, then the magnitude's bytes.
 abbrev pub hash_integer : Bool → ℕ → ℕ → ℕ
 hash_integer neg u seed = hash_bytes (le_bytes u (byte_count u)) (bit_xor seed (cond neg 1 0))
+
+-- ---- Floats and the numeric tower (RFC 08 §2): `hash(1) == hash(1.0)`.
+
+-- A `Float64`'s bits `w`: its biased exponent, its fraction, its sign.
+abbrev pub f_exp : ℕ → ℕ
+f_exp w = w / 2 ^ 52 % 2048
+
+abbrev pub f_frac : ℕ → ℕ
+f_frac w = w % 2 ^ 52
+
+abbrev pub f_neg : ℕ → Bool
+f_neg w = leb (2 ^ 63) w
+
+abbrev pub is_nan : ℕ → Bool
+is_nan w = eqb (f_exp w) 2047 && not (eqb (f_frac w) 0)
+
+-- The significand with its hidden bit, and the power `sh` with which a finite float's magnitude is
+-- `f_sig w * 2 ^ sh / 2 ^ 1075`.
+abbrev pub f_sig : ℕ → ℕ
+f_sig w = cond (eqb (f_exp w) 0) (f_frac w) (f_frac w + 2 ^ 52)
+
+abbrev pub f_sh : ℕ → ℕ
+f_sh w = cond (eqb (f_exp w) 0) 1 (f_exp w)
+
+-- The whole magnitude of a finite float, when it is below 2^64: `sig * 2^k` for a power `sh` at least 1075
+-- (whole, a word when below 2^64), and `sig / 2^d` below that when no bit is cut off.
+abbrev pub up : ℕ → ℕ → Option ℕ
+up sig k = cond (ltb (sig * 2 ^ k) W) (some (sig * 2 ^ k)) none
+
+abbrev pub down : ℕ → ℕ → Option ℕ
+down sig d = cond (eqb (sig % 2 ^ d) 0) (some (sig / 2 ^ d)) none
+
+abbrev pub whole : ℕ → Option ℕ
+whole w = cond (leb 1075 (f_sh w)) (up (f_sig w) (f_sh w - 1075)) (down (f_sig w) (1075 - f_sh w))
+
+-- The word of the `Int64` or `UInt64` with a sign and that magnitude: a negative one from -2^63, and not
+-- -0.0, which `isequal` tells from 0.
+abbrev pub signed_whole : Bool → Option ℕ → Option ℕ
+signed_whole neg (some m) = cond neg (cond (ltb 0 m && leb m (2 ^ 63)) (some ((W - m) % W)) none) (some m)
+signed_whole neg none = none
+
+-- The word of the `Int64` (hashing.jl:166-170) or `UInt64` (:171-175) that a float equals by `isequal`, if
+-- any: `fptosi` or `fptoui` of it, when that is the same number.
+abbrev pub int_word : ℕ → Option ℕ
+int_word w = signed_whole (f_neg w) (whole w)
+
+abbrev pub hash_word_or_bits : Option ℕ → ℕ → ℕ → ℕ
+hash_word_or_bits (some v) w h = hash_uint64 v h
+hash_word_or_bits none w h = hash_uint64 w h
+
+-- `hx_NaN` (hashing.jl:163) and the bits of `NaN`, `Inf`, `-Inf` and `-0.0`.
+abbrev pub nan_bits : ℕ
+nan_bits = 9221120237041090560
+
+abbrev pub inf_bits : ℕ
+inf_bits = 9218868437227405312
+
+abbrev pub neg_inf_bits : ℕ
+neg_inf_bits = 18442240474082181120
+
+abbrev pub sign_bit : ℕ
+sign_bit = 2 ^ 63
+
+abbrev pub hx_nan : ℕ
+hx_nan = hash_uint64 nan_bits hash_seed
+
+-- `hash(x::Float64, h)` (hashing.jl:164-182): a float equal to an `Int64` or `UInt64` hashes as it; a NaN
+-- as `hx_NaN ⊻ h`, whatever its bits; any other float by its bits.
+abbrev pub hash_float64 : ℕ → ℕ → ℕ
+hash_float64 w h = cond (is_nan w) (bit_xor hx_nan h) (hash_word_or_bits (int_word w) w h)
+
+-- `decompose(x::Float64)` (base/float.jl:769-778): `num`, `pow` and `den` as `Int64` words, with
+-- `x == num * 2^pow / den`.
+abbrev pub decompose : ℕ → ℕ × ℕ × ℕ
+decompose w =
+  cond (is_nan w) (0, 0, 0)
+    (cond (eqb (f_exp w) 2047) (cond (f_neg w) (W - 1) 1, 0, 0)
+      (f_sig w, (f_sh w + (W - 1075)) % W, cond (f_neg w) (W - 1) 1))
+
+-- How many bits a magnitude may have: 2^62, more than any `BigInt` (GMP counts limbs in an `int`). Shut,
+-- so that no tactic computes `2 ^ max_bits`; `max_bits-is` gives its value.
+pub max_bits : ℕ
+max_bits = 2 ^ 62
+
+pub max_bits-is : max_bits ≡ 2 ^ 62
+unfolding max_bits
+max_bits-is = refl
+
+-- Anything below 2^128 fits: so a magnitude from a word or two meets `hash_real`'s bound.
+pub word-fits : (x : ℕ) → x < 2 ^ 128 → x < 2 ^ max_bits
+word-fits x lt =
+  let le : 2 ^ 128 ≤ 2 ^ max_bits = two-pow-le-two-pow 128 max_bits (rw max_bits-is (omega only (max_bits-is))) in
+  omega only (lt, le)
+
+-- `trailing_zeros(u)` of a magnitude, by fuel (`u` is enough): 0 for 0.
+abbrev pub tz_go : ℕ → ℕ → ℕ
+tz_go zero u = 0
+tz_go (suc f) u = cond (eqb u 0) 0 (cond (eqb (u % 2) 0) (suc (tz_go f (u / 2))) 0)
+
+abbrev pub tz : ℕ → ℕ
+tz u = tz_go u u
+
+abbrev pub xor_b : Bool → Bool → Bool
+xor_b a b = not (eqb (cond a 1 0) (cond b 1 0))
+
+-- `pow::Int64 = _pow%Int64 +% num_z%Int64 -% den_z%Int64` (hashing.jl:209).
+abbrev pub real_pow : ℕ → ℕ → ℕ → ℕ
+real_pow pw nz dz = sub (add pw (nz % W)) (dz % W)
+
+-- `ldexp(±fnum, pow)` (hashing.jl:225-226), exact: the bits of the float `m * 2^p` with sign `neg`, for
+-- `m` below 2^l, `l ≤ 53`, and an `Int64` word `p` from -1074 to `1024 - l`. A normal float's bits are its
+-- biased exponent less one at 2^52, plus the significand with its hidden bit; a subnormal's are `m` at
+-- 2^-1074.
+abbrev pub float_bits : Bool → ℕ → ℕ → ℕ → ℕ
+float_bits neg m l p =
+  cond neg sign_bit 0
+    + cond (is_neg p)
+        (cond (ltb (mag p) (l + 1022)) ((l + 1021 - mag p) * 2 ^ 52 + m * 2 ^ (53 - l)) (m * 2 ^ (1074 - mag p)))
+        ((l + 1021 + p) * 2 ^ 52 + m * 2 ^ (53 - l))
+
+-- `ifelse(den_signbit, -unum, unum) << Int(pow)` (hashing.jl:220-221), for `unum = (num >> num_z) % UInt64`.
+abbrev pub int_path : Bool → ℕ → Bool → ℕ → ℕ
+int_path nn m dn p = cond dn ((W - of_signed nn m) % W) (of_signed nn m) * 2 ^ p % W
+
+-- The generic tail (hashing.jl:233-243): `pow`, then the numerator less whole bytes of trailing zeros.
+abbrev pub shift_r : ℕ → ℕ
+shift_r p = cond (not (is_neg p) && ltb 0 p) (p % 8) 0
+
+abbrev pub hash_tail : Bool → ℕ → ℕ → ℕ → ℕ → ℕ
+hash_tail nn num nz p h1 =
+  cond (ltb nz (shift_r p)) (hash_integer nn (num * 2 ^ (shift_r p - nz)) h1) (hash_integer nn (num / 2 ^ (nz - shift_r p)) h1)
+
+abbrev pub generic : Bool → ℕ → ℕ → ℕ → Bool → ℕ → ℕ
+generic nn num nz p dn h = hash_tail nn num nz p (bit_xor (hash_integer (is_neg p) (mag p) h) (cond dn 1 0))
+
+-- A denominator of ±1 (hashing.jl:214-230): an `Int64` or `UInt64` (by its word), a `Float64`, or else the
+-- generic tail. `nsd` is `num_sig_dig`.
+abbrev pub nsd : ℕ → ℕ → ℕ
+nsd num nz = bit_len num - nz
+
+abbrev pub at_least_min : ℕ → Bool
+at_least_min p = not (is_neg p) || leb (W - 1074) p
+
+abbrev pub unit_den : Bool → ℕ → ℕ → ℕ → Bool → ℕ → ℕ
+unit_den nn num nz p dn h =
+  cond (at_least_min p && not (is_neg p) && leb (p + cond (xor_b nn dn) 1 0 + nsd num nz) 64)
+    (hash_uint64 (int_path nn (num / 2 ^ nz % W) dn p) h)
+    (cond (at_least_min p && leb (nsd num nz) 53 && (is_neg p || leb (p + nsd num nz) 1024))
+      (hash_float64 (float_bits (xor_b nn dn) (num / 2 ^ nz % W) (nsd num nz) p) h)
+      (generic nn num nz p dn h))
+
+-- `hash(x::Real, h)` (hashing.jl:186-244) of `decompose(x)`: a numerator with sign `nn` and magnitude `num`,
+-- a power of two as an `Int64` word `pw`, and a denominator with sign `dn` and magnitude `den`.
+abbrev pub hash_real : Bool → ℕ → ℕ → Bool → ℕ → ℕ → ℕ
+hash_real nn num pw dn den h =
+  cond (eqb num 0 && eqb den 0) (hash_float64 nan_bits h)
+    (cond (eqb num 0) (hash_float64 (cond dn sign_bit 0) h)
+      (cond (eqb den 0) (hash_float64 (cond nn neg_inf_bits inf_bits) h)
+        (cond (eqb (den / 2 ^ tz den) 1)
+          (unit_den nn num (tz num) (real_pow pw (tz num) (tz den)) dn h)
+          (generic nn num (tz num) (real_pow pw (tz num) (tz den)) dn
+            (hash_integer dn (den / 2 ^ tz den) (bit_xor h (cond dn 1 0)))))))
