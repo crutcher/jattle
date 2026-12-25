@@ -1,0 +1,749 @@
+//! The kernel's state, and the plain work on objects: what a value's type is, fields, boxes, strings, symbols, simple vectors.
+
+use base::hashing::symbol_id;
+use crate::mem::{mix, Mem, Table, Val, UNSET};
+
+/// Why an operation has no value. Three channels, never mixed (RFC 01): a program can catch only the first.
+pub enum Stop {
+    /// A Julia exception.
+    Throw(Val),
+    /// The kernel has no such operation. Never a made-up answer.
+    Not(Box<String>),
+    /// The kernel has it, and couldn't settle this case: a choice of method, or a question about types.
+    GaveUp(Box<String>),
+    /// The program asked for its end: `exit(n)`.
+    Exit(i32),
+}
+
+pub type R<T> = Result<T, Stop>;
+
+#[macro_export]
+macro_rules! not_supported {
+    ($($a:tt)*) => { return Err(crate::kernel::Stop::Not(Box::new(format!($($a)*)))) };
+}
+
+#[macro_export]
+macro_rules! gave_up {
+    ($($a:tt)*) => { return Err(crate::kernel::Stop::GaveUp(Box::new(format!($($a)*)))) };
+}
+
+macro_rules! known {
+    ($($field:ident $name:literal,)*) => {
+        /// Addresses of `Core`'s own objects, found by name when the image is loaded.
+        pub struct Known { $(pub $field: u64,)* }
+        impl Known {
+            pub fn none() -> Known { Known { $($field: 0,)* } }
+        }
+        impl K {
+            pub fn find_known(&mut self) {
+                $(self.known.$field = self.core_object($name);)*
+            }
+        }
+    };
+}
+
+known! {
+    any "Any", datatype "DataType", unionall "UnionAll", union_ "Union", typevar "TypeVar", vararg "TypeofVararg",
+    typeeq "TypeEq", typeegal "TypeEgal", typeofbottom "TypeofBottom", typename "TypeName", type_ "Type", tuple "Tuple",
+    svec "SimpleVector", symbol "Symbol", string "String", module "Module", nothing_t "Nothing", bool_ "Bool",
+    int8 "Int8", int16 "Int16", int32 "Int32", int64 "Int64", int128 "Int128",
+    uint8 "UInt8", uint16 "UInt16", uint32 "UInt32", uint64 "UInt64", uint128 "UInt128",
+    float16 "Float16", float32 "Float32", float64 "Float64", char_ "Char", ptr "Ptr",
+    genericmemory "GenericMemory", genericmemoryref "GenericMemoryRef", array "Array", expr "Expr", globalref "GlobalRef",
+    ssavalue "SSAValue", slotnumber "SlotNumber", argument "Argument", quotenode "QuoteNode", gotonode "GotoNode",
+    gotoifnot "GotoIfNot", phinode "PhiNode", phicnode "PhiCNode", returnnode "ReturnNode", enternode "EnterNode", newvarnode "NewvarNode", codeinfo "CodeInfo",
+    method "Method", methodinstance "MethodInstance", codeinstance "CodeInstance", methodmatch "MethodMatch", binding "Binding", bindingpartition "BindingPartition",
+    builtin "Builtin", intrinsicfunction "IntrinsicFunction", function "Function", namedtuple "NamedTuple", task "Task",
+    linenumbernode "LineNumberNode", weakref "WeakRef", opaqueclosure "OpaqueClosure", debuginfo "DebugInfo",
+    errorexception "ErrorException", typeerror "TypeError", methoderror "MethodError", boundserror "BoundsError",
+    undefvarerror "UndefVarError", undefreferror "UndefRefError", divideerror "DivideError", argumenterror "ArgumentError",
+    fielderror "FieldError", concurrencyviolation "ConcurrencyViolationError", stackoverflow "StackOverflowError",
+    addrspace "AddrSpace", typemaplevel "TypeMapLevel", typemapentry "TypeMapEntry",
+}
+
+/// What the image's header says, in the order in which the exporter writes it.
+pub struct Roots {
+    pub main: u64,
+    pub base: u64,
+    pub core: u64,
+    pub methods: u64,
+    pub intrinsics: u64,
+    pub task: u64,
+    pub empty_svec: u64,
+    pub nothing: u64,
+    pub method_table: u64,
+    /// What a test carried along: a simple vector.
+    pub extra: u64,
+    /// Every type in the image that has parameters, and every symbol.
+    pub datatypes: u64,
+    pub symbols: u64,
+    /// Unicode's runs (starts, categories, widths), and the operators, each with what the reader says of it.
+    pub unicode: u64,
+    pub operators: u64,
+    /// Bodies of generated functions that the exporter made: method, call types, static parameters, code, and so on.
+    pub generated: u64,
+    /// The options that rc1 was started with, as the C struct (`JLOptions`).
+    pub options: u64,
+    /// Answers of type inference that rc1 gave: function, argument types, type, and so on.
+    pub inferred: u64,
+    /// Every module of the image.
+    pub modules: u64,
+    /// rc1's answers of type inference: src/answers.rt.
+    pub answers: u64,
+    /// The number that rc1's next `gensym` has when a program begins.
+    pub gensym: u64,
+}
+
+pub struct K {
+    pub mem: Mem,
+    pub roots: Roots,
+    pub known: Known,
+    pub world: u64,
+    /// The newest world of the image, and the end of its part of memory.
+    pub image_world: u64,
+    pub image_end: u64,
+    /// `Union{}`, `Tuple{}`'s instance, and the type names asked for most.
+    pub bottom: u64,
+    pub empty_tuple: u64,
+    pub tuple_name: u64,
+    pub memory_name: u64,
+    pub memoryref_name: u64,
+    pub array_name: u64,
+    pub ptr_name: u64,
+    pub namedtuple_name: u64,
+    pub vecelement_name: u64,
+    /// Symbols by their hash; bindings by module and name.
+    pub symbols: Table,
+    pub bindings: Table,
+    pub types: crate::types::Types,
+    pub sub: crate::subtype::Sub,
+    pub calls: crate::dispatch::Calls,
+    pub run: crate::step::Run,
+    pub host: crate::cfuncs::Host,
+}
+
+/// A type's layout record: size, fields, pointers.
+#[derive(Clone, Copy)]
+pub struct Layout {
+    pub at: u64,
+    pub size: u64,
+    pub nfields: u64,
+    pub npointers: u64,
+    pub flags: u64,
+}
+
+/// One field: where it is, how many bytes, and whether it is a pointer to an object.
+#[derive(Clone, Copy)]
+pub struct Field {
+    pub offset: u64,
+    pub size: u64,
+    pub is_ptr: bool,
+}
+
+pub const HAS_FREE_TYPEVARS: u64 = 1;
+pub const IS_CONCRETE: u64 = 2;
+pub const IS_DISPATCH_TUPLE: u64 = 4;
+pub const IS_BITS: u64 = 8;
+pub const ZERO_INIT: u64 = 16;
+pub const HAS_CONCRETE_SUBTYPE: u64 = 32;
+pub const MAYBE_SUBTYPE_OF_CACHE: u64 = 64;
+pub const IS_PRIMITIVE: u64 = 128;
+pub const IS_MUTATION_FREE: u64 = 256;
+pub const IS_IDENTITY_FREE: u64 = 512;
+
+impl K {
+    // ---- Symbols and strings
+
+    pub fn symbol_bytes(&self, s: u64) -> Vec<u8> {
+        self.mem.bytes(s + 24, self.mem.ld(s + 8))
+    }
+
+    pub fn symbol_text(&self, s: u64) -> String {
+        String::from_utf8_lossy(&self.symbol_bytes(s)).to_string()
+    }
+
+    fn symbol_is(&self, s: u64, name: &[u8]) -> bool {
+        if self.mem.ld(s + 8) != name.len() as u64 {
+            return false;
+        }
+        let mut i = 0;
+        while i < name.len() {
+            if self.mem.byte(s + 24 + i as u64) != name[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// The symbol of this name: a word that isn't a program's, 0, then its length, its hash as Julia computes it, and its bytes.
+    pub fn symbol(&mut self, name: &[u8]) -> u64 {
+        let h = symbol_id(name);
+        let mut i = self.symbols.start(h);
+        while let Some((at, s)) = self.symbols.next(h, i) {
+            if self.symbol_is(s, name) {
+                return s;
+            }
+            i = at + 1;
+        }
+        let s = self.mem.alloc(self.known.symbol, 24 + name.len() as u64 + 1);
+        self.mem.st(s + 8, name.len() as u64);
+        self.mem.st(s + 16, h);
+        self.mem.put_bytes(s + 24, name);
+        self.symbols.add(h, s);
+        s
+    }
+
+    pub fn sym(&mut self, name: &str) -> u64 {
+        self.symbol(name.as_bytes())
+    }
+
+    pub fn string(&mut self, bytes: &[u8]) -> Val {
+        let s = self.alloc_string(bytes.len() as u64);
+        self.mem.put_bytes(s.w + 8, bytes);
+        s
+    }
+
+    pub fn alloc_string(&mut self, n: u64) -> Val {
+        let s = self.mem.alloc(self.known.string, 8 + n + 1);
+        self.mem.st(s, n);
+        Val { t: self.known.string, w: s }
+    }
+
+    pub fn string_bytes(&self, s: u64) -> Vec<u8> {
+        self.mem.bytes(s + 8, self.mem.ld(s))
+    }
+
+    pub fn text(&self, s: u64) -> String {
+        String::from_utf8_lossy(&self.string_bytes(s)).to_string()
+    }
+
+    // ---- Simple vectors
+
+    #[inline(always)]
+    pub fn svec_len(&self, s: u64) -> u64 {
+        self.mem.ld(s)
+    }
+
+    #[inline(always)]
+    pub fn svec_ref(&self, s: u64, i: u64) -> u64 {
+        self.mem.ld(s + 8 + 8 * i)
+    }
+
+    pub fn svec(&mut self, items: &[u64]) -> u64 {
+        if items.len() == 0 {
+            return self.roots.empty_svec;
+        }
+        let s = self.mem.alloc(self.known.svec, 8 + 8 * items.len() as u64);
+        self.mem.st(s, items.len() as u64);
+        let mut i = 0;
+        while i < items.len() {
+            self.mem.st(s + 8 + 8 * i as u64, items[i]);
+            i += 1;
+        }
+        s
+    }
+
+    pub fn svec_items(&self, s: u64) -> Vec<u64> {
+        let n = self.svec_len(s);
+        let mut out = Vec::with_capacity(n as usize);
+        let mut i = 0;
+        while i < n {
+            out.push(self.svec_ref(s, i));
+            i += 1;
+        }
+        out
+    }
+
+    // ---- What a type says of its values
+
+    /// The type of the object at `a`.
+    #[inline(always)]
+    pub fn tag(&self, a: u64) -> u64 {
+        self.mem.ld(a - 8)
+    }
+
+    /// Whether a value of type `t` (a `DataType` with a layout) is held as its bits: plain data of 1 to 8 bytes.
+    #[inline(always)]
+    pub fn held(&self, t: u64) -> bool {
+        self.mem.ld(t + 48) >> 48 & 1 == 1
+    }
+
+    #[inline(always)]
+    pub fn held_size(&self, t: u64) -> u64 {
+        self.mem.ld(t + 48) >> 56
+    }
+
+    #[inline(always)]
+    pub fn type_name(&self, t: u64) -> u64 {
+        self.mem.ld(t)
+    }
+
+    #[inline(always)]
+    pub fn type_super(&self, t: u64) -> u64 {
+        self.mem.ld(t + 8)
+    }
+
+    #[inline(always)]
+    pub fn type_params(&self, t: u64) -> u64 {
+        self.mem.ld(t + 16)
+    }
+
+    /// The types of its fields, or 0 if nobody has asked yet (`K::field_types` works them out).
+    #[inline(always)]
+    pub fn type_fields(&self, t: u64) -> u64 {
+        self.mem.ld(t + 24)
+    }
+
+    #[inline(always)]
+    pub fn type_instance(&self, t: u64) -> u64 {
+        self.mem.ld(t + 32)
+    }
+
+    #[inline(always)]
+    pub fn type_flags(&self, t: u64) -> u64 {
+        self.mem.ld(t + 48) >> 32 & 0xffff
+    }
+
+    #[inline(always)]
+    pub fn param(&self, t: u64, i: u64) -> u64 {
+        self.svec_ref(self.type_params(t), i)
+    }
+
+    #[inline(always)]
+    pub fn is_datatype(&self, a: u64) -> bool {
+        self.tag(a) == self.known.datatype
+    }
+
+    #[inline(always)]
+    pub fn is_unionall(&self, a: u64) -> bool {
+        self.tag(a) == self.known.unionall
+    }
+
+    #[inline(always)]
+    pub fn is_union(&self, a: u64) -> bool {
+        self.tag(a) == self.known.union_
+    }
+
+    #[inline(always)]
+    pub fn is_typevar(&self, a: u64) -> bool {
+        self.tag(a) == self.known.typevar
+    }
+
+    #[inline(always)]
+    pub fn is_vararg(&self, a: u64) -> bool {
+        self.tag(a) == self.known.vararg
+    }
+
+    /// `Type{T}` as a signature has it (`TypeEq`), or as a call has it (`TypeEgal`).
+    #[inline(always)]
+    pub fn is_type_of(&self, a: u64) -> bool {
+        let k = self.tag(a);
+        k == self.known.typeeq || k == self.known.typeegal
+    }
+
+    /// Whether the object is a type: something that `isa(x, Type)` says yes to.
+    pub fn is_type(&self, a: u64) -> bool {
+        self.is_kind(self.tag(a))
+    }
+
+    #[inline(always)]
+    pub fn is_kind(&self, t: u64) -> bool {
+        t == self.known.datatype || t == self.known.unionall || t == self.known.union_ || t == self.known.typeofbottom
+            || t == self.known.typeeq || t == self.known.typeegal
+    }
+
+    #[inline(always)]
+    pub fn is_named(&self, a: u64, name: u64) -> bool {
+        self.is_datatype(a) && self.type_name(a) == name
+    }
+
+    pub fn is_tuple_type(&self, a: u64) -> bool {
+        self.is_named(a, self.tuple_name)
+    }
+
+    /// Under all its `where`s.
+    pub fn unwrap_unionall(&self, a: u64) -> u64 {
+        let mut a = a;
+        while self.is_unionall(a) {
+            a = self.mem.ld(a + 8);
+        }
+        a
+    }
+
+    #[inline(always)]
+    pub fn is_mutable_type(&self, t: u64) -> bool {
+        self.mem.byte(self.type_name(t) + 104) & 2 != 0
+    }
+
+    #[inline(always)]
+    pub fn is_abstract_type(&self, t: u64) -> bool {
+        self.mem.byte(self.type_name(t) + 104) & 1 != 0
+    }
+
+    pub fn layout(&self, t: u64) -> Option<Layout> {
+        let at = self.mem.ld(t + 40);
+        if at == 0 {
+            return None;
+        }
+        let a = self.mem.ld(at);
+        let b = self.mem.ld(at + 8);
+        let c = self.mem.ld(at + 16);
+        Some(Layout { at, size: a & 0xffff_ffff, nfields: a >> 32, npointers: b & 0xffff_ffff, flags: c >> 16 & 0xffff })
+    }
+
+    /// Field `i`, from 0.
+    #[inline(always)]
+    pub fn field(&self, l: Layout, i: u64) -> Field {
+        match l.flags >> 1 & 3 {
+            0 => {
+                let v = self.mem.ldn(l.at + 20 + 2 * i, 2);
+                Field { is_ptr: v & 1 == 1, size: v >> 1 & 0x7f, offset: v >> 8 }
+            }
+            1 => {
+                let v = self.mem.ldn(l.at + 20 + 4 * i, 4);
+                Field { is_ptr: v & 1 == 1, size: v >> 1 & 0x7fff, offset: v >> 16 }
+            }
+            _ => {
+                let v = self.mem.ldn(l.at + 20 + 8 * i, 8);
+                Field { is_ptr: v & 1 == 1, size: v >> 1 & 0x7fff_ffff, offset: v >> 32 }
+            }
+        }
+    }
+
+    // ---- Values and objects
+
+    /// The value that the object at `a` is.
+    #[inline(always)]
+    pub fn unbox(&self, a: u64) -> Val {
+        let t = self.tag(a);
+        let info = self.mem.ld(t + 48) >> 48;
+        if info & 1 == 1 { Val { t, w: self.mem.ldn(a, info >> 8) } } else { Val { t, w: a } }
+    }
+
+    /// An object with this value: itself, or a new box.
+    #[inline(always)]
+    pub fn boxed(&mut self, v: Val) -> u64 {
+        if self.held(v.t) {
+            let a = self.mem.alloc(v.t, 8);
+            self.mem.st(a, v.w);
+            a
+        } else {
+            v.w
+        }
+    }
+
+    /// A value of the plain or inlined type `t` from the bytes at `a`.
+    #[inline(always)]
+    pub fn read_inline(&mut self, t: u64, a: u64) -> Val {
+        let info = self.mem.ld(t + 48) >> 48;
+        if info & 1 == 1 {
+            return Val { t, w: self.mem.ldn(a, info >> 8) };
+        }
+        self.read_large(t, a)
+    }
+
+    fn read_large(&mut self, t: u64, a: u64) -> Val {
+        let instance = self.type_instance(t);
+        if instance != 0 {
+            return Val { t, w: instance };
+        }
+        let size = match self.layout(t) {
+            Some(l) => l.size,
+            None => 0,
+        };
+        let b = self.mem.alloc(t, size);
+        self.mem.copy(b, a, size);
+        Val { t, w: b }
+    }
+
+    #[inline(always)]
+    pub fn write_inline(&mut self, a: u64, v: Val) {
+        let info = self.mem.ld(v.t + 48) >> 48;
+        if info & 1 == 1 {
+            self.mem.stn(a, info >> 8, v.w);
+        } else if let Some(l) = self.layout(v.t) {
+            self.mem.copy(a, v.w, l.size);
+        }
+    }
+
+    /// The bytes that hold a value: its own object's, or a new box's.
+    pub fn bytes_of(&mut self, v: Val) -> u64 {
+        self.boxed(v)
+    }
+
+    pub fn nothing(&self) -> Val {
+        Val { t: self.known.nothing_t, w: self.roots.nothing }
+    }
+
+    #[inline(always)]
+    pub fn bool_(&self, b: bool) -> Val {
+        Val { t: self.known.bool_, w: b as u64 }
+    }
+
+    #[inline(always)]
+    pub fn int(&self, n: u64) -> Val {
+        Val { t: self.known.int64, w: n }
+    }
+
+    /// An object that isn't held as bits, as a value.
+    #[inline(always)]
+    pub fn obj(&self, a: u64) -> Val {
+        Val { t: self.tag(a), w: a }
+    }
+
+    pub fn is_nothing(&self, v: Val) -> bool {
+        v.t == self.known.nothing_t
+    }
+
+    /// The `n`-th member of a union in Julia's order (left to right), counting down in `n`.
+    pub fn union_member(&self, u: u64, n: &mut u64) -> Option<u64> {
+        if self.is_union(u) {
+            if let Some(found) = self.union_member(self.mem.ld(u), n) {
+                return Some(found);
+            }
+            return self.union_member(self.mem.ld(u + 8), n);
+        }
+        if *n == 0 {
+            return Some(u);
+        }
+        *n -= 1;
+        None
+    }
+
+    /// Which member of the union a type is, for the byte that says so.
+    pub fn union_index(&self, u: u64, t: u64, n: &mut u64) -> bool {
+        if self.is_union(u) {
+            return self.union_index(self.mem.ld(u), t, n) || self.union_index(self.mem.ld(u + 8), t, n);
+        }
+        if u == t {
+            return true;
+        }
+        *n += 1;
+        false
+    }
+
+    /// Field `i`, from 0, of a value; `None` if it isn't set.
+    pub fn get_field(&mut self, v: Val, i: u64) -> R<Option<Val>> {
+        let l = match self.layout(v.t) {
+            Some(l) => l,
+            None => not_supported!("a field of a type with no layout, {}", self.show(v.t)),
+        };
+        if l.nfields == 0 {
+            return self.memory_field(v, i);
+        }
+        let f = self.field(l, i);
+        if self.held(v.t) {
+            let ft = self.field_type(v.t, i)?;
+            let bits = if f.size == 0 { 0 } else { v.w >> (8 * f.offset) };
+            if self.is_union(ft) {
+                let mut n = bits >> (8 * (f.size - 1)) & 0xff;
+                let t = match self.union_member(ft, &mut n) {
+                    Some(t) => t,
+                    None => not_supported!("a union's byte out of range"),
+                };
+                return Ok(Some(self.from_bits(t, bits)));
+            }
+            return Ok(Some(self.from_bits(ft, bits)));
+        }
+        self.field_at(v.t, v.w, i, f)
+    }
+
+    /// How many fields a value of this type has. A `Memory`'s layout is about its elements: its own fields are `length` and `ptr`.
+    #[inline(always)]
+    pub fn nfields(&self, t: u64) -> u64 {
+        match self.layout(t) {
+            Some(l) if l.nfields > 0 => l.nfields,
+            _ => if self.type_name(t) == self.memory_name { 2 } else { 0 },
+        }
+    }
+
+    fn memory_field(&mut self, v: Val, i: u64) -> R<Option<Val>> {
+        if self.type_name(v.t) != self.memory_name {
+            not_supported!("a field of a value without fields, {}", self.show(v.t));
+        }
+        if i == 0 {
+            return Ok(Some(Val { t: self.known.int64, w: self.mem.ld(v.w) }));
+        }
+        let t = self.apply_type(self.known.ptr, &[self.known.nothing_t])?;
+        Ok(Some(Val { t, w: self.mem.ld(v.w + 8) }))
+    }
+
+    /// A value of type `t` whose bits are the low ones of `bits`.
+    fn from_bits(&mut self, t: u64, bits: u64) -> Val {
+        if self.held(t) {
+            let n = self.held_size(t);
+            Val { t, w: if n == 8 { bits } else { bits & ((1u64 << (8 * n)) - 1) } }
+        } else {
+            Val { t, w: self.type_instance(t) }
+        }
+    }
+
+    #[inline(always)]
+    fn field_at(&mut self, t: u64, at: u64, i: u64, f: Field) -> R<Option<Val>> {
+        if f.is_ptr {
+            let p = self.mem.ld(at + f.offset);
+            return Ok(if p == 0 { None } else { Some(self.unbox(p)) });
+        }
+        let ft = self.field_type(t, i)?;
+        if self.is_union(ft) {
+            let mut n = self.mem.byte(at + f.offset + f.size - 1) as u64;
+            return match self.union_member(ft, &mut n) {
+                Some(m) => Ok(Some(self.read_inline(m, at + f.offset))),
+                None => not_supported!("a union's byte out of range"),
+            };
+        }
+        let v = self.read_inline(ft, at + f.offset);
+        // an inlined struct with pointers is unset if its first pointer is
+        if !self.held(ft) {
+            if let Some(l) = self.layout(ft) {
+                if l.npointers > 0 {
+                    let first = self.mem.ldn(l.at + 12, 4);
+                    if first != 0xffff_ffff && self.mem.ld(at + f.offset + 8 * first) == 0 {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some(v))
+    }
+
+    /// Writes field `i` of the object of type `t` at `at`. The value has the field's type already.
+    pub fn put_field(&mut self, t: u64, at: u64, i: u64, v: Val) -> R<()> {
+        let l = match self.layout(t) {
+            Some(l) => l,
+            None => not_supported!("a field of a type with no layout, {}", self.show(t)),
+        };
+        let f = self.field(l, i);
+        if f.is_ptr {
+            let p = self.boxed(v);
+            self.mem.st(at + f.offset, p);
+            return Ok(());
+        }
+        let ft = self.field_type(t, i)?;
+        if self.is_union(ft) {
+            let mut n = 0;
+            if !self.union_index(ft, v.t, &mut n) {
+                not_supported!("a union field that its value isn't in");
+            }
+            self.mem.fill(at + f.offset, 0, f.size);
+            self.write_inline(at + f.offset, v);
+            self.mem.set_byte(at + f.offset + f.size - 1, n as u8);
+            return Ok(());
+        }
+        self.write_inline(at + f.offset, v);
+        Ok(())
+    }
+
+    /// A new object of the concrete type `t` with these fields; those after the last given stay unset.
+    pub fn new_struct(&mut self, t: u64, fields: &[Val]) -> R<Val> {
+        let l = match self.layout(t) {
+            Some(l) => l,
+            None => not_supported!("a new object of a type with no layout, {}", self.show(t)),
+        };
+        if l.size == 0 && !self.is_mutable_type(t) {
+            let instance = self.type_instance(t);
+            if instance != 0 {
+                return Ok(Val { t, w: instance });
+            }
+        }
+        if self.held(t) {
+            // put together in a register: no object is made
+            let mut w = 0u64;
+            let mut i = 0;
+            while i < fields.len() {
+                let f = self.field(l, i as u64);
+                if f.size > 0 {
+                    let ft = self.field_type(t, i as u64)?;
+                    if self.is_union(ft) {
+                        let mut n = 0;
+                        self.union_index(ft, fields[i].t, &mut n);
+                        if self.held(fields[i].t) {
+                            w |= fields[i].w << (8 * f.offset);
+                        }
+                        w |= n << (8 * (f.offset + f.size - 1));
+                    } else {
+                        w |= fields[i].w << (8 * f.offset);
+                    }
+                }
+                i += 1;
+            }
+            return Ok(Val { t, w });
+        }
+        let at = self.mem.alloc(t, l.size);
+        let mut i = 0;
+        while i < fields.len() {
+            self.put_field(t, at, i as u64, fields[i])?;
+            i += 1;
+        }
+        Ok(Val { t, w: at })
+    }
+
+    /// A tuple of these values.
+    pub fn new_tuple(&mut self, items: &[Val]) -> R<Val> {
+        if items.len() == 0 {
+            return Ok(self.obj(self.empty_tuple));
+        }
+        let mut ts = Vec::with_capacity(items.len());
+        for v in items {
+            ts.push(v.t);
+        }
+        let t = self.tuple_type(&ts)?;
+        self.new_struct(t, items)
+    }
+
+    /// A vector's items: a `Vector{Any}`'s, or a `Vector` of any other pointers.
+    pub fn vector_items(&self, a: u64) -> Vec<u64> {
+        let n = self.mem.ld(a + 16);
+        let p = self.mem.ld(a);
+        let mut out = Vec::with_capacity(n as usize);
+        let mut i = 0;
+        while i < n {
+            out.push(self.mem.ld(p + 8 * i));
+            i += 1;
+        }
+        out
+    }
+
+    // ---- Bindings
+
+    #[inline(always)]
+    pub fn binding_key(module: u64, name: u64) -> u64 {
+        mix(mix(0, module), name)
+    }
+
+    /// The binding of a name in a module, if there is one: a `Core.Binding`.
+    pub fn find_binding(&self, module: u64, name: u64) -> Option<u64> {
+        let h = K::binding_key(module, name);
+        let mut i = self.bindings.start(h);
+        while let Some((at, b)) = self.bindings.next(h, i) {
+            let g = self.mem.ld(b);
+            if self.mem.ld(g) == module && self.mem.ld(g + 8) == name {
+                return Some(b);
+            }
+            i = at + 1;
+        }
+        None
+    }
+
+    /// The object that `Core` gives this name today, while loading.
+    fn core_object(&mut self, name: &str) -> u64 {
+        let s = self.sym(name);
+        let found = match self.find_binding(self.roots.core, s) {
+            Some(b) => {
+                let p = self.mem.ld(b + 16);
+                if p == 0 { 0 } else { self.mem.ld(p) }
+            }
+            None => 0,
+        };
+        if found == 0 {
+            eprintln!("kernel: the image has no Core.{}", name);
+            std::process::exit(70);
+        }
+        found
+    }
+
+    pub fn wrapper_name(&self, t: u64) -> u64 {
+        self.type_name(self.unwrap_unionall(t))
+    }
+}

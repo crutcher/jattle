@@ -1,0 +1,1118 @@
+//! The method table (typemap.c), and what gf.c does with it when a method comes or goes. The table is a tree of Julia's own objects,
+//! `TypeMapLevel` and `TypeMapEntry`, which the image has as rc1 left them, so that `Base.visit` finds here what it finds there.
+//!
+//! The order in which the tree is walked decides the order of `methods(f)`, so all of this follows C step by step: where an entry goes,
+//! when a list becomes a level, and what a question visits, in which order. A level looks at one argument of the signature. It has
+//! four tables, whose pairs stay in the order in which they came: `targ` for `Type{X}` with a concrete X, `arg1` for concrete types,
+//! `tname` for other `Type{...}`, and `name1` for other types with a name; then a list of what fits none of these, and what has `Any`
+//! there. The keys are type names; under the name of a type with parameters, `targ` and `arg1` have a table by type.
+
+use super::matches::Found;
+use crate::gave_up;
+use crate::idset::Keys;
+use crate::kernel::{Stop, K, R, IS_DISPATCH_TUPLE};
+use crate::subtype::*;
+
+// `jl_typemap_level_t`
+const ARG1: u64 = 0;
+const TARG: u64 = 8;
+const NAME1: u64 = 16;
+const TNAME: u64 = 24;
+const LINEAR: u64 = 32;
+const ANY: u64 = 40;
+// `jl_typemap_entry_t`
+const NEXT: u64 = 0;
+const SIG: u64 = 8;
+const SIMPLESIG: u64 = 16;
+const GUARDSIGS: u64 = 24;
+const FROM: u64 = 32;
+const TO: u64 = 40;
+const METHOD: u64 = 48;
+const IS_LEAF: u64 = 56;
+const IS_SIMPLE: u64 = 57;
+const IS_VA: u64 = 58;
+/// `MAX_METHLIST_COUNT`: a longer list becomes a level.
+const LONGEST: usize = 6;
+
+// `jl_method_t`
+const STATUS: u64 = 28;
+/// The methods that this one meets and isn't more specific than, in the order in which they were found (`jl_idset_put_key`).
+const INTERFERENCES: u64 = 32;
+pub const LATEST_WHICH: u8 = 1;
+/// The method is more specific than none that it meets.
+pub const NO_LOSERS: u8 = 4;
+
+// ---- Names of types, as the tables are keyed
+
+/// `jl_is_any`
+fn is_any(k: &K, t: u64) -> bool {
+    let mut t = t;
+    while k.is_typevar(t) {
+        t = var_ub(k, t);
+    }
+    t == k.known.any
+}
+
+/// `jl_type_extract_name`: the name under which a type is filed, or 0. `invariant`: the type is the X of a `Type{X}`.
+fn filed_under(k: &K, t: u64, invariant: bool) -> u64 {
+    let t = k.unwrap_unionall(t);
+    if k.is_vararg(t) {
+        return filed_under(k, va_elem(k, t), invariant);
+    }
+    if t == k.bottom || invariant && k.is_typeofbottom_param(t) {
+        return k.type_name(k.known.typeofbottom);
+    }
+    if k.is_typevar(t) {
+        return filed_under(k, var_ub(k, t), false);
+    }
+    if k.is_type_of(t) {
+        return k.type_name(if !invariant { k.sub.anytype } else if is_typeeq(k, t) { k.known.typeeq } else { k.known.typeegal });
+    }
+    if k.is_datatype(t) {
+        if k.is_kind(t) && !invariant {
+            return k.type_name(k.sub.anytype);
+        }
+        return k.type_name(if t == k.sub.anytype && invariant { k.known.typeeq } else { t });
+    }
+    if k.is_union(t) {
+        let a = filed_under(k, left(k, t), invariant);
+        return if a == filed_under(k, right(k, t), invariant) { a } else { 0 };
+    }
+    0
+}
+
+/// `jl_type_extract_name_precise`: whether all that the type meets is filed under that name or those above it.
+fn name_is_precise(k: &K, t: u64, invariant: bool) -> bool {
+    let t = k.unwrap_unionall(t);
+    if k.is_vararg(t) {
+        return name_is_precise(k, va_elem(k, t), invariant);
+    }
+    if invariant && k.is_typeofbottom_param(t) {
+        return true;
+    }
+    if k.is_typevar(t) {
+        let ub = var_ub(k, t);
+        // a variable bounded by a kind may also be a `Type{...}`, which has a name of its own
+        if invariant && filed_under(k, ub, false) == k.type_name(k.sub.anytype) {
+            return false;
+        }
+        return name_is_precise(k, ub, false);
+    }
+    if k.is_type_of(t) || t == k.bottom || t == k.known.typeofbottom {
+        return true;
+    }
+    if k.is_datatype(t) {
+        return invariant || !k.is_abstract_type(t);
+    }
+    if k.is_union(t) {
+        let (a, b) = (left(k, t), right(k, t));
+        return name_is_precise(k, a, invariant) && name_is_precise(k, b, invariant) && filed_under(k, a, invariant) == filed_under(k, b, invariant);
+    }
+    true
+}
+
+/// `jl_parameter_includes_bottom`: whether `Type{Union{}}` is under `Type{t}`.
+fn includes_bottom(k: &K, t: u64) -> bool {
+    k.is_typevar(t) || t == k.bottom || k.is_union(t) && includes_bottom(k, left(k, t)) && includes_bottom(k, right(k, t))
+}
+
+/// `is_cache_leaf`: whether the type is a key of `targ` (`under_type`: as the X of a `Type{X}`) or `arg1`.
+fn is_cache_leaf(k: &K, t: u64, under_type: bool) -> bool {
+    t == k.bottom || is_concrete(k, t) && (under_type || !k.is_kind(t))
+}
+
+/// `jl_supertype_height`
+fn height(k: &K, t: u64) -> u64 {
+    let (mut t, mut n) = (t, 1);
+    while t != k.known.any {
+        n += 1;
+        t = k.type_super(t);
+    }
+    n
+}
+
+/// `tname_intersection_dt`: whether a type, `ha` high, and one with this name can meet, by the names above them.
+fn meets_name(k: &K, a: u64, name: u64, ha: u64) -> bool {
+    if a == k.known.any {
+        return true;
+    }
+    let mut b = k.primary(name);
+    // `Type{X}` meets every kind, and every kind meets both of its wrappers
+    if a == k.known.typeeq && k.is_kind(b) || k.is_kind(a) && (b == k.known.typeeq || b == k.known.typeegal) {
+        return true;
+    }
+    let mut hb = 1;
+    while b != k.known.any {
+        if k.type_name(a) == k.type_name(b) {
+            return true;
+        }
+        hb += 1;
+        b = k.type_super(b);
+    }
+    let (mut a, mut ha) = (a, ha);
+    while ha > hb {
+        a = k.type_super(a);
+        ha -= 1;
+    }
+    k.type_name(a) == name
+}
+
+/// `tname_intersection`: the same for any type; `under_type`: whether it can meet `Type{X}` for an X with this name.
+fn may_meet_name(k: &K, a: u64, name: u64, under_type: bool) -> bool {
+    if a == k.known.any {
+        return true;
+    }
+    let mut a = k.unwrap_unionall(a);
+    if k.is_union(a) {
+        return may_meet_name(k, left(k, a), name, under_type) || may_meet_name(k, right(k, a), name, under_type);
+    }
+    if k.is_typevar(a) {
+        return may_meet_name(k, var_ub(k, a), name, under_type);
+    }
+    if under_type {
+        if k.is_kind(a) || a == k.sub.anytype {
+            return true;
+        }
+        if !k.is_type_of(a) {
+            return false;
+        }
+        a = k.unwrap_unionall(type_arg(k, a));
+        if a == k.bottom || k.is_typeofbottom_param(a) {
+            a = k.known.typeofbottom;
+        } else if !k.is_datatype(a) {
+            return may_meet_name(k, a, name, false);
+        }
+    } else if is_typeegal(k, a) {
+        a = k.tag(type_arg(k, a));
+    } else if is_typeeq(k, a) {
+        a = k.known.typeeq;
+    }
+    k.is_datatype(a) && meets_name(k, a, name, height(k, a))
+}
+
+/// `tname_super`: what is asked after a type's name in `tname`, or 0.
+fn above(k: &K, t: u64) -> u64 {
+    if t == k.known.any {
+        0
+    } else if t == k.known.typeofbottom {
+        k.known.typeeq
+    } else {
+        k.type_super(t)
+    }
+}
+
+/// `typemap_type_components`: whether the type meets some `Type{...}` by what its X is, and whether it holds a whole kind.
+fn kinds_in(k: &K, t: u64, by_identity: &mut bool, by_kind: &mut bool) {
+    let mut t = t;
+    loop {
+        t = k.unwrap_unionall(t);
+        if k.is_typevar(t) {
+            t = var_ub(k, t);
+        } else if k.is_union(t) {
+            kinds_in(k, left(k, t), by_identity, by_kind);
+            t = right(k, t);
+        } else {
+            break;
+        }
+    }
+    if t == k.known.any || k.is_kind(t) || t == k.sub.anytype {
+        *by_kind = true;
+    } else if k.is_type_of(t) {
+        *by_identity = true;
+    }
+}
+
+// ---- The tables: slot 0 has an index by object id, then come the pairs, each a key and what belongs to it
+
+fn is_table(k: &K, x: u64) -> bool {
+    let t = k.tag(x);
+    k.is_datatype(t) && k.type_name(t) == k.memory_name
+}
+
+/// `mtcache_hash_lookup_bp`: the address of what belongs to a key, or 0.
+fn slot_of(k: &K, table: u64, key: u64) -> R<u64> {
+    if k.mem.ld(table) == 0 {
+        return Ok(0);
+    }
+    let index = k.memory_word(table, 0);
+    let size = k.mem.ld(index);
+    if size == 0 {
+        return Ok(0);
+    }
+    let width = k.index_width(index);
+    let most = if size <= 1024 { 16 } else { size >> 6 };
+    let mut i = k.id_of_object(key)? & (size - 1);
+    let mut n = 0;
+    while n <= most && n < size {
+        let v = k.index_at(index, width, i);
+        if v == 0 {
+            return Ok(0);
+        }
+        // pair v - 1
+        let at = k.mem.ld(table + 8) + 8 * (2 * v - 1);
+        let have = k.mem.ld(at);
+        if have == key || k.tag(key) != k.known.typename && k.egal_types(have, key) {
+            return Ok(at + 8);
+        }
+        i = (i + 1) & (size - 1);
+        n += 1;
+    }
+    Ok(0)
+}
+
+/// `mtcache_hash_lookup`: 0 if there is nothing.
+fn look_up(k: &K, table: u64, key: u64) -> R<u64> {
+    let at = slot_of(k, table, key)?;
+    Ok(if at == 0 { 0 } else { k.mem.ld(at) })
+}
+
+/// `mtcache_hash_insert`, with `jl_ordereddict_reserve`: the table with one more pair, in new memory if it was full.
+fn add_pair(k: &mut K, table: u64, key: u64, value: u64) -> R<u64> {
+    let n = k.mem.ld(table);
+    // the pairs are contiguous: the first free place
+    let (mut p, mut end) = (0, if n < 3 { 0 } else { (n - 1) / 2 });
+    while p < end {
+        let mid = p + (end - p) / 2;
+        if k.memory_word(table, 2 * mid + 1) == 0 {
+            end = mid;
+        } else {
+            p = mid + 1;
+        }
+    }
+    let mut a = table;
+    let need = 2 * p + 3;
+    if need > n {
+        let t = k.tag(table);
+        a = k.new_memory(t, need.max(if n < 8 { 8 } else { (n * 3) >> 1 }))?.w;
+        let to = k.mem.ld(a + 8);
+        if n == 0 {
+            let index = k.new_index(k.known.uint8, 0)?;
+            k.mem.st(to, index);
+        }
+        let mut i = 0;
+        while i < n {
+            k.mem.st(to + 8 * i, k.memory_word(table, i));
+            i += 1;
+        }
+    }
+    let data = k.mem.ld(a + 8);
+    k.mem.st(data + 8 * (2 * p + 1), key);
+    k.mem.st(data + 8 * (2 * p + 2), value);
+    let index = k.mem.ld(data);
+    let index = k.index_add(index, Keys { memory: a, first: 1, step: 2 }, p)?;
+    k.mem.st(data, index);
+    Ok(a)
+}
+
+// ---- Putting an entry into the tree. Where C writes through a pointer, these give back what is to stand there
+
+/// `jl_typemap_alloc`, for a method that is seen in the worlds from `from` to `to`.
+fn new_entry(k: &mut K, method: u64, from: u64, to: u64) -> u64 {
+    let sig = k.mem.ld(method + 48);
+    let t = k.unwrap_unionall(sig);
+    let va = is_va_tuple(k, t);
+    let mut simple = t == sig;
+    let mut leaf = simple && !va;
+    let mut i = 0;
+    while simple && i < nparams(k, t) {
+        let p = k.param(t, i);
+        if k.is_kind(p) || p == k.sub.anytype || k.is_type_of(p) || k.is_vararg(p) || p == k.known.any {
+            leaf = false;
+        } else if !is_concrete(k, p) {
+            leaf = false;
+            simple = false;
+        }
+        i += 1;
+    }
+    let e = k.mem.alloc(k.known.typemapentry, 64);
+    k.mem.st(e + NEXT, k.roots.nothing);
+    k.mem.st(e + SIG, sig);
+    k.mem.st(e + SIMPLESIG, k.roots.nothing);
+    k.mem.st(e + GUARDSIGS, k.roots.empty_svec);
+    k.mem.st(e + FROM, from);
+    k.mem.st(e + TO, to);
+    k.mem.st(e + METHOD, method);
+    k.mem.set_byte(e + IS_LEAF, leaf as u8);
+    k.mem.set_byte(e + IS_SIMPLE, simple as u8);
+    k.mem.set_byte(e + IS_VA, va as u8);
+    e
+}
+
+/// `jl_typemap_list_insert_`: the leaf signatures stay first, then the simple ones, then the others; among its own kind the new one is
+/// the first.
+fn list_insert(k: &mut K, first: u64, e: u64) -> u64 {
+    let (leaf, simple) = (k.mem.byte(e + IS_LEAF) != 0, k.mem.byte(e + IS_SIMPLE) != 0);
+    let (mut before, mut l) = (0, first);
+    while l != k.roots.nothing {
+        if (leaf || k.mem.byte(l + IS_LEAF) == 0) && (simple || k.mem.byte(l + IS_SIMPLE) == 0) {
+            break;
+        }
+        before = l;
+        l = k.mem.ld(l + NEXT);
+    }
+    k.mem.st(e + NEXT, l);
+    if before == 0 {
+        return e;
+    }
+    k.mem.st(before + NEXT, e);
+    first
+}
+
+/// `jl_method_convert_list_to_cache`: a level that looks at argument `offs`, or with `by_type` a table by that argument's type.
+fn split_list(k: &mut K, first: u64, under_type: bool, offs: u64, by_type: bool) -> R<u64> {
+    let none = k.calls.empty_table;
+    let mut table = none;
+    let level = if by_type { 0 } else { k.mem.alloc(k.known.typemaplevel, 48) };
+    if !by_type {
+        for at in [ARG1, TARG, NAME1, TNAME] {
+            k.mem.st(level + at, none);
+        }
+        k.mem.st(level + LINEAR, k.roots.nothing);
+        k.mem.st(level + ANY, k.roots.nothing);
+    }
+    let mut e = first;
+    while e != k.roots.nothing {
+        let next = k.mem.ld(e + NEXT);
+        k.mem.st(e + NEXT, k.roots.nothing);
+        if by_type {
+            let t = k.unwrap_unionall(k.mem.ld(e + SIG));
+            let mut key = k.param(t, offs.min(nparams(k, t) - 1));
+            if k.is_vararg(key) {
+                key = va_elem(k, key);
+            }
+            if under_type {
+                key = type_arg(k, key);
+            }
+            table = table_insert(k, table, key, e, false, offs, 0)?;
+        } else {
+            level_insert(k, level, e, offs)?;
+        }
+        e = next;
+    }
+    Ok(if by_type { table } else { level })
+}
+
+/// `jl_typemap_insert_generic`. `by_type` isn't 0 where a table by type belongs: then it is the entry's key in it.
+fn insert(k: &mut K, map: u64, e: u64, under_type: bool, offs: u64, by_type: u64) -> R<u64> {
+    if is_table(k, map) {
+        return table_insert(k, map, by_type, e, false, offs, 0);
+    }
+    if k.tag(map) == k.known.typemaplevel {
+        level_insert(k, map, e, offs)?;
+        return Ok(map);
+    }
+    let (mut n, mut l) = (0, map);
+    while l != k.roots.nothing {
+        n += 1;
+        l = k.mem.ld(l + NEXT);
+    }
+    if n <= LONGEST {
+        return Ok(list_insert(k, map, e));
+    }
+    let new = split_list(k, map, under_type, offs, by_type != 0)?;
+    if by_type != 0 {
+        return table_insert(k, new, by_type, e, false, offs, 0);
+    }
+    level_insert(k, new, e, offs)?;
+    Ok(new)
+}
+
+/// `jl_typemap_memory_insert_`
+fn table_insert(k: &mut K, table: u64, key: u64, e: u64, under_type: bool, offs: u64, by_type: u64) -> R<u64> {
+    let at = slot_of(k, table, key)?;
+    if at == 0 {
+        return add_pair(k, table, key, e);
+    }
+    let new = insert(k, k.mem.ld(at), e, under_type, if by_type != 0 { offs } else { offs + 1 }, by_type)?;
+    k.mem.st(at, new);
+    Ok(table)
+}
+
+/// `jl_typemap_level_insert_`
+fn level_insert(k: &mut K, level: u64, e: u64, offs: u64) -> R<()> {
+    let sig = k.unwrap_unionall(k.mem.ld(e + SIG));
+    let l = nparams(k, sig);
+    let mut t = 0;
+    let mut va = false;
+    if l <= offs + 1 {
+        t = k.param(sig, l - 1);
+        if k.is_vararg(t) {
+            va = true;
+            t = va_elem(k, t);
+        } else if l <= offs {
+            t = 0;
+        }
+    } else {
+        t = k.param(sig, offs);
+    }
+    if t != 0 && is_any(k, t) {
+        let new = insert(k, k.mem.ld(level + ANY), e, false, offs + 1, 0)?;
+        k.mem.st(level + ANY, new);
+        return Ok(());
+    }
+    // the table, the key, and for a type with parameters its own key under that
+    let mut place = None;
+    if t != 0 && !va {
+        let bottom_name = k.type_name(k.known.typeofbottom);
+        let by_type = |t: u64| {
+            let name = if t == k.bottom { bottom_name } else { k.type_name(t) };
+            (name, if k.is_datatype(k.wrapper(name)) { 0 } else { t })
+        };
+        let u = k.unwrap_unionall(t);
+        if k.is_type_of(t) && is_cache_leaf(k, type_arg(k, t), true) {
+            let (name, own) = by_type(type_arg(k, t));
+            place = Some((TARG, name, own));
+        } else if is_cache_leaf(k, t, false) {
+            let (name, own) = by_type(t);
+            place = Some((ARG1, name, own));
+        } else if k.is_type_of(u) {
+            let name = filed_under(k, type_arg(k, u), true);
+            place = Some((TNAME, k.type_name(if name == 0 { k.known.any } else { k.primary(name) }), 0));
+        } else if k.is_typeofbottom_param(u) {
+            place = Some((TNAME, bottom_name, 0));
+        } else {
+            let name = filed_under(k, u, false);
+            if name != 0 && name != k.type_name(k.known.any) {
+                place = Some((NAME1, name, 0));
+            }
+        }
+    }
+    match place {
+        Some((at, name, own)) => {
+            let new = table_insert(k, k.mem.ld(level + at), name, e, at == TARG || at == TNAME, offs, own)?;
+            k.mem.st(level + at, new);
+        }
+        None => {
+            let new = list_insert(k, k.mem.ld(level + LINEAR), e);
+            k.mem.st(level + LINEAR, new);
+        }
+    }
+    Ok(())
+}
+
+// ---- Walking the tree
+
+/// What a walk is for.
+enum Goal {
+    /// `ml_matches`: the methods that calls of the type may reach. `left` counts down from the limit, if there is one.
+    Calls { found: Vec<Found>, left: Option<i32>, keep_ambiguous: bool },
+    /// `get_intersect_matches`: the methods that a new one meets, and the entry of the one with an equal signature, or 0.
+    Meets { found: Vec<u64>, same: u64 },
+}
+
+/// A question to the tree (`struct typemap_intersection_env`).
+struct Walk {
+    types: u64,
+    /// `types` under its `where`s, and what its trailing `Vararg` repeats, or 0.
+    body: u64,
+    va: u64,
+    /// Whether it is the type of one call.
+    single: bool,
+    world: u64,
+    /// While the entries for `Type{Union{}}` as some argument are visited: that argument's number, counted from 1. It becomes 0
+    /// once a method was found that takes all such calls.
+    search_bottom: u64,
+    goal: Goal,
+}
+
+/// What a level has to know of the asked type to go through `targ` and `tname`.
+struct Kinds {
+    /// Whether the type meets any `Type{...}` or kind.
+    any: bool,
+    /// The X if the type is a `Type{X}`, and the name it is filed under, or 0.
+    arg: u64,
+    name: u64,
+    /// Whether what is filed for `Type{Union{}}` needs no visit.
+    skip_bottom: bool,
+}
+
+impl Walk {
+    fn new(k: &K, types: u64, world: u64, goal: Goal) -> Walk {
+        let body = k.unwrap_unionall(types);
+        let n = nparams(k, body);
+        let last = if n > 0 { k.param(body, n - 1) } else { 0 };
+        let va = if n > 0 && k.is_vararg(last) { va_elem(k, last) } else { 0 };
+        let single = types == body && k.type_flags(body) & IS_DISPATCH_TUPLE != 0;
+        Walk { types, body, va, single, world, search_bottom: 0, goal }
+    }
+
+    /// `jl_typemap_intersection_visitor`: goes through the part of the tree at `map`, whose level looks at argument `offs`. False as soon
+    /// as the answer is known.
+    fn visit(&mut self, k: &mut K, map: u64, offs: u64) -> R<bool> {
+        if k.tag(map) != k.known.typemaplevel {
+            return self.list(k, map);
+        }
+        let n = nparams(k, self.body);
+        let mut t = if self.va != 0 && n <= offs + 1 { self.va } else if n > offs { k.param(self.body, offs) } else { 0 };
+        if t != 0 {
+            while k.is_typevar(t) {
+                t = var_ub(k, t);
+            }
+            if has_free(k, t) {
+                t = rewrap(k, t, self.types);
+            }
+            if !self.tables(k, map, t, offs)? {
+                return Ok(false);
+            }
+        }
+        Ok(self.list(k, k.mem.ld(map + LINEAR))? && self.visit(k, k.mem.ld(map + ANY), offs + 1)?)
+    }
+
+    fn kinds(&self, k: &mut K, t: u64) -> R<Kinds> {
+        let (mut by_identity, mut by_kind) = (false, false);
+        kinds_in(k, t, &mut by_identity, &mut by_kind);
+        let mut of = Kinds { any: by_identity || by_kind, arg: 0, name: 0, skip_bottom: false };
+        if by_identity && !by_kind {
+            let u = k.unwrap_unionall(t);
+            if k.is_type_of(u) {
+                of.arg = type_arg(k, u);
+                of.name = filed_under(k, of.arg, true);
+                of.skip_bottom = if k.is_typevar(of.arg) {
+                    // `has_covariant_var`: a variable that is also an argument's own type can't be `Union{}`
+                    let mut i = 0;
+                    while i < nparams(k, self.body) && k.param(self.body, i) != of.arg {
+                        i += 1;
+                    }
+                    i < nparams(k, self.body)
+                } else {
+                    !includes_bottom(k, of.arg)
+                };
+            } else {
+                of.skip_bottom = !k.subtype(k.known.typeofbottom, t)?;
+            }
+        }
+        Ok(of)
+    }
+
+    /// The four tables of a level, for the type `t` at its argument.
+    fn tables(&mut self, k: &mut K, level: u64, t: u64, offs: u64) -> R<bool> {
+        let (arg1, targ, name1, tname) = (k.mem.ld(level + ARG1), k.mem.ld(level + TARG), k.mem.ld(level + NAME1), k.mem.ld(level + TNAME));
+        let empty = |k: &K, table: u64| k.mem.ld(table) == 0;
+        let bottom_name = k.type_name(k.known.typeofbottom);
+        let mut of = Kinds { any: false, arg: 0, name: 0, skip_bottom: false };
+        if !empty(k, targ) || !empty(k, tname) {
+            of = self.kinds(k, t)?;
+        }
+        // what is filed for `Type{Union{}}` is visited first, and only once
+        let visit_bottom = !of.skip_bottom || of.name == bottom_name;
+        let precise = of.name != 0 && name_is_precise(k, of.arg, true);
+
+        if !empty(k, targ) && of.any {
+            if visit_bottom && !self.bottom(k, targ, offs, &mut of)? {
+                return Ok(false);
+            }
+            if of.name != bottom_name && (of.arg == 0 || has_free(k, of.arg) || is_cache_leaf(k, of.arg, true)) {
+                if of.skip_bottom && precise {
+                    let mut map = look_up(k, targ, of.name)?;
+                    if map != 0 && is_table(k, map) {
+                        if has_free(k, of.arg) {
+                            if !self.table(k, map, t, true, false, visit_bottom, offs)? {
+                                return Ok(false);
+                            }
+                            map = 0;
+                        } else {
+                            map = look_up(k, map, of.arg)?;
+                        }
+                    }
+                    if map != 0 && !self.visit(k, map, offs + 1)? {
+                        return Ok(false);
+                    }
+                } else {
+                    let t = if of.skip_bottom { t } else { k.known.any };
+                    if !self.table(k, targ, t, true, true, visit_bottom, offs)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+
+        if !empty(k, arg1) {
+            let leaf = is_cache_leaf(k, t, false);
+            let name = filed_under(k, t, false);
+            if leaf || name != 0 && name_is_precise(k, t, false) {
+                let mut map = look_up(k, arg1, name)?;
+                if map != 0 && is_table(k, map) {
+                    if leaf {
+                        map = look_up(k, map, t)?;
+                    } else {
+                        if !self.table(k, map, t, false, false, false, offs)? {
+                            return Ok(false);
+                        }
+                        map = 0;
+                    }
+                }
+                if map != 0 && !self.visit(k, map, offs + 1)? {
+                    return Ok(false);
+                }
+            } else if !self.table(k, arg1, t, false, true, false, offs)? {
+                return Ok(false);
+            }
+        }
+
+        if !empty(k, tname) && of.any {
+            if visit_bottom && !self.bottom(k, tname, offs, &mut of)? {
+                return Ok(false);
+            }
+            if of.skip_bottom && precise {
+                // the name and those above it
+                let mut up = k.primary(of.name);
+                if up == k.known.typeofbottom {
+                    up = above(k, up);
+                }
+                while up != 0 {
+                    let map = look_up(k, tname, k.type_name(up))?;
+                    if map != 0 && !self.visit(k, map, offs + 1)? {
+                        return Ok(false);
+                    }
+                    up = above(k, up);
+                }
+            } else {
+                let t = if of.skip_bottom { t } else { k.known.any };
+                if !self.table(k, tname, t, true, true, visit_bottom, offs)? {
+                    return Ok(false);
+                }
+            }
+        }
+
+        if !empty(k, name1) {
+            let name = filed_under(k, t, false);
+            if name != 0 && name_is_precise(k, t, false) {
+                let mut up = k.primary(name);
+                loop {
+                    let map = look_up(k, name1, k.type_name(up))?;
+                    if map != 0 && !self.visit(k, map, offs + 1)? {
+                        return Ok(false);
+                    }
+                    if up == k.known.any {
+                        break;
+                    }
+                    up = k.type_super(up);
+                }
+            } else if !self.table(k, name1, t, false, true, false, offs)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Visits what `targ` or `tname` has for `Type{Union{}}`. If a method in it takes all calls with `Union{}` there, no other method can
+    /// be chosen for them, and the rest of the level needn't be asked about them.
+    fn bottom(&mut self, k: &mut K, table: u64, offs: u64, of: &mut Kinds) -> R<bool> {
+        let map = look_up(k, table, k.type_name(k.known.typeofbottom))?;
+        if map == 0 {
+            return Ok(true);
+        }
+        let before = self.search_bottom;
+        self.search_bottom = offs + 1;
+        let go_on = self.visit(k, map, offs + 1)?;
+        if go_on && self.search_bottom == 0 {
+            of.skip_bottom = true;
+        }
+        self.search_bottom = before;
+        Ok(go_on)
+    }
+
+    /// `jl_typemap_intersection_memory_visitor`: every pair of a table whose key can meet `t`. `under_type`: the keys are the X of a
+    /// `Type{X}`; `names`: they are names, not types; `bottom_done`: the pair for `Type{Union{}}` was visited before.
+    fn table(&mut self, k: &mut K, table: u64, t: u64, under_type: bool, names: bool, bottom_done: bool, offs: u64) -> R<bool> {
+        let any = k.known.any;
+        let mut t = t;
+        // the type whose name is compared, or `Any` where it has none
+        let mut d = any;
+        let mut high = 0;
+        if names {
+            let mut u = k.unwrap_unionall(t);
+            if under_type {
+                u = if k.is_type_of(u) { type_arg(k, u) } else { 0 };
+            }
+            let mut named = true;
+            if u != 0 && k.is_datatype(u) {
+                d = u;
+            } else if u != 0 {
+                let name = filed_under(k, u, under_type);
+                named = name != 0;
+                d = if named { k.primary(name) } else { any };
+            }
+            if d == any && named {
+                t = any;
+            }
+            if d != any {
+                high = height(k, d);
+            }
+        }
+        let n = k.mem.ld(table);
+        let mut i = 1;
+        while i + 1 < n {
+            let key = k.memory_word(table, i);
+            if key == 0 {
+                break;
+            }
+            let map = k.memory_word(table, i + 1);
+            i += 2;
+            if names {
+                let may = if d == any { may_meet_name(k, t, key, under_type) } else { meets_name(k, d, key, high) };
+                if !may || bottom_done && key == k.type_name(k.known.typeofbottom) {
+                    continue;
+                }
+                let go_on = if is_table(k, map) {
+                    self.table(k, map, t, under_type, false, bottom_done, offs)?
+                } else {
+                    self.visit(k, map, offs + 1)?
+                };
+                if !go_on {
+                    return Ok(false);
+                }
+            } else {
+                // `concrete_intersects`
+                let meet = t == any || if under_type { k.isa(k.obj(key), t)? } else { key == t || k.subtype(key, t)? };
+                if meet && !self.visit(k, map, offs + 1)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// `jl_typemap_intersection_node_visitor`
+    fn list(&mut self, k: &mut K, first: u64) -> R<bool> {
+        let mut e = first;
+        while e != k.roots.nothing {
+            if self.world >= k.mem.ld(e + FROM) && self.world <= k.mem.ld(e + TO) && !self.entry(k, e)? {
+                return Ok(false);
+            }
+            e = k.mem.ld(e + NEXT);
+        }
+        Ok(true)
+    }
+
+    fn entry(&mut self, k: &mut K, e: u64) -> R<bool> {
+        let (sig, method) = (k.mem.ld(e + SIG), k.mem.ld(e + METHOD));
+        match &mut self.goal {
+            // `get_intersect_visitor`
+            Goal::Meets { found, same } => {
+                let covers = k.subtype(self.types, sig)?;
+                if !covers && (self.single || k.has_empty_intersection(self.types, sig)?) {
+                    return Ok(true);
+                }
+                if covers && k.subtype(sig, self.types)? && (*same == 0 || k.mem.ld(*same + FROM) < k.mem.ld(e + FROM)) {
+                    *same = e;
+                }
+                found.push(method);
+            }
+            // `ml_matches_visitor`
+            Goal::Calls { found, left, keep_ambiguous } => {
+                let (types, env, covers) = k.intersection(self.types, sig, true)?;
+                if types == k.bottom || self.single && !covers {
+                    return Ok(true);
+                }
+                // more specific than all that it meets
+                let only = k.mem.ld(k.mem.ld(method + INTERFERENCES)) == 0;
+                if let Some(n) = left {
+                    if only {
+                        if *n == 0 {
+                            found.clear();
+                            return Ok(false);
+                        }
+                        *n -= 1;
+                    }
+                }
+                let sparams = k.svec(&env);
+                if covers && only {
+                    found.clear();
+                }
+                found.push(Found { method, types, sparams, covers });
+                if covers && only {
+                    return Ok(false);
+                }
+                if *keep_ambiguous && left.is_none() {
+                    return Ok(true);
+                }
+            }
+        }
+        // `typemap_bottom_search`
+        if self.search_bottom != 0 {
+            let calls = self.bottom_calls(k, self.search_bottom - 1)?;
+            if k.subtype(calls, sig)? {
+                self.search_bottom = 0;
+            }
+        }
+        Ok(true)
+    }
+
+    /// `typemap_bottom_calls`: the asked calls whose argument `offs` is `Union{}`.
+    fn bottom_calls(&self, k: &mut K, offs: u64) -> R<u64> {
+        let l = nparams(k, self.body);
+        let unroll = self.va != 0 && l <= offs + 1;
+        let t = if unroll { self.va } else { k.param(self.body, offs) };
+        let mut var = 0;
+        if is_typeeq(k, t) && k.is_typevar(type_arg(k, t)) {
+            var = type_arg(k, t);
+            if var_lb(k, var) != k.bottom && !has_free(k, var_lb(k, var)) {
+                return Ok(k.bottom);
+            }
+            if !unroll {
+                return rewrap_with_bottom(k, self.body, self.types, var);
+            }
+        }
+        let mut params = Vec::new();
+        if unroll {
+            // the repeated argument is written out up to `offs`
+            let count = va_num(k, k.param(self.body, l - 1));
+            let mut rest = -1;
+            if count != 0 && is_long(k, count) {
+                rest = long(k, count) - (offs + 2 - l) as i64;
+                if rest < 0 {
+                    return Ok(k.bottom);
+                }
+            }
+            let mut i = 0;
+            while i <= offs {
+                params.push(if i < l - 1 { k.param(self.body, i) } else { self.va });
+                i += 1;
+            }
+            if rest != 0 {
+                let n = if rest > 0 { box_long(k, rest) } else { 0 };
+                params.push(k.wrap_vararg(self.va, n, true, 0)?);
+            }
+        } else {
+            params = k.svec_items(k.type_params(self.body));
+        }
+        params[offs as usize] = k.type_eq(k.bottom)?;
+        let calls = k.tuple_type(&params)?;
+        if var == 0 { Ok(rewrap(k, calls, self.types)) } else { rewrap_with_bottom(k, calls, self.types, var) }
+    }
+}
+
+/// `rewrap_unionall_bottom`: `t` with the `where`s of `u` around it, and `Union{}` for the variable `var`; `Union{}` if that can't be.
+fn rewrap_with_bottom(k: &mut K, t: u64, u: u64, var: u64) -> R<u64> {
+    fn go(k: &mut K, t: u64, u: u64, var: u64) -> R<u64> {
+        if !k.is_unionall(u) {
+            return Ok(t);
+        }
+        let (v, body) = (ua_var(k, u), ua_body(k, u));
+        let t = go(k, t, body, var)?;
+        if t == 0 {
+            Ok(0)
+        } else if v == var {
+            k.substitute_var_nothrow(t, var, k.bottom, 1)
+        } else if t == body {
+            Ok(u)
+        } else {
+            k.unionall(v, t)
+        }
+    }
+    let r = go(k, t, u, var)?;
+    Ok(if r == 0 { k.bottom } else { r })
+}
+
+// ---- What gf.c does with the table
+
+impl K {
+    fn table_root(&self) -> R<u64> {
+        if let Some(why) = &self.calls.unsettled {
+            gave_up!("the order of methods: {}", why);
+        }
+        Ok(self.mem.ld(self.roots.method_table))
+    }
+
+    /// Finds the table in the image.
+    pub fn open_method_table(&mut self) {
+        let root = self.mem.ld(self.roots.method_table);
+        if root == 0 {
+            self.calls.unsettled = Some("the image has no method table".to_string());
+            return;
+        }
+        // an empty memory is the only one of its type
+        self.calls.empty_table = self.type_instance(self.tag(self.mem.ld(root + TARG)));
+    }
+
+    /// The first part of `ml_matches`: what the table has for calls of a type, in the order of the walk; `None` if it is clear by then that
+    /// there are more than `limit` (below zero: no limit).
+    pub fn walk_matches(&mut self, types: u64, limit: i32, keep_ambiguous: bool, world: u64) -> R<Option<Vec<Found>>> {
+        let root = self.table_root()?;
+        let left = if limit < 0 { None } else { Some(limit) };
+        let mut w = Walk::new(self, types, world, Goal::Calls { found: Vec::new(), left, keep_ambiguous });
+        let whole = w.visit(self, root, 0)?;
+        match w.goal {
+            Goal::Calls { found, .. } => Ok(if !whole && found.len() == 0 { None } else { Some(found) }),
+            _ => Ok(None),
+        }
+    }
+
+    /// `get_intersect_matches`: the methods that one with this signature meets, as seen in a world, and the entry of the newest with an
+    /// equal signature, or 0.
+    fn walk_met(&mut self, sig: u64, world: u64) -> R<(Vec<u64>, u64)> {
+        let root = self.table_root()?;
+        let mut w = Walk::new(self, sig, world, Goal::Meets { found: Vec::new(), same: 0 });
+        w.visit(self, root, 0)?;
+        match w.goal {
+            Goal::Meets { found, same } => Ok((found, same)),
+            _ => Ok((Vec::new(), 0)),
+        }
+    }
+
+    /// The method that a deleted one had replaced, which takes calls again from the world `world` on; or 0.
+    pub fn method_under(&mut self, method: u64, world: u64) -> R<u64> {
+        let (_, same) = self.walk_met(self.mem.ld(method + 48), world)?;
+        Ok(if same == 0 { 0 } else { self.mem.ld(same + METHOD) })
+    }
+
+    /// Whether a method is in another's set of interferences.
+    fn has_interference(&self, set: u64, m: u64) -> bool {
+        let n = self.mem.ld(set);
+        let mut i = 0;
+        while i < n {
+            let x = self.memory_word(set, i);
+            if x == m {
+                return true;
+            }
+            if x == 0 {
+                break;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// The methods that a method meets and isn't more specific than.
+    pub fn interferences(&self, m: u64) -> Vec<u64> {
+        let set = self.mem.ld(m + INTERFERENCES);
+        let n = self.mem.ld(set);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < n && self.memory_word(set, i) != 0 {
+            out.push(self.memory_word(set, i));
+            i += 1;
+        }
+        out
+    }
+
+    fn add_interference(&mut self, m: u64, other: u64) -> R<()> {
+        let set = self.mem.ld(m + INTERFERENCES);
+        let mut end = self.mem.ld(set);
+        while end > 0 && self.memory_word(set, end - 1) == 0 {
+            end -= 1;
+        }
+        let (set, _, _) = self.put_key(set, other, end)?;
+        self.mem.st(m + INTERFERENCES, set);
+        Ok(())
+    }
+
+    /// `jl_method_table_insert`, for a method that is seen from the world `world` on: its place in the tree, and what it and the methods
+    /// that it meets are to each other. `replaced` is the method that it takes the place of, or 0.
+    fn insert_method(&mut self, method: u64, replaced: u64, world: u64) -> R<()> {
+        let root = self.table_root()?;
+        let e = new_entry(self, method, world, u64::MAX);
+        let new = insert(self, root, e, false, 0, 0)?;
+        self.mem.st(self.roots.method_table, new);
+
+        // jl_method_table_activate
+        let sig = self.mem.ld(method + 48);
+        let (met, same) = self.walk_met(sig, world - 1)?;
+        let old = if same == 0 { 0 } else { self.mem.ld(same + METHOD) };
+        if old != replaced {
+            gave_up!("two answers to which method a new one replaces");
+        }
+        let mut status = LATEST_WHICH | NO_LOSERS;
+        self.mem.st(method + INTERFERENCES, self.calls.empty_table);
+        if same != 0 {
+            // the old method's entry stays as it is: the new one is more specific, and once it is deleted the old one is back
+            status = LATEST_WHICH;
+            // it takes over the old method's interferences
+            let set = self.mem.ld(old + INTERFERENCES);
+            let n = self.mem.ld(set);
+            let copy = self.new_memory(self.tag(set), n)?.w;
+            let mut i = 0;
+            while i < n {
+                let m = self.memory_word(set, i);
+                self.mem.st(self.mem.ld(copy + 8) + 8 * i, m);
+                i += 1;
+            }
+            self.mem.st(method + INTERFERENCES, copy);
+            self.add_interference(old, method)?;
+            for m in met {
+                if m != old && self.has_interference(self.mem.ld(m + INTERFERENCES), old) {
+                    self.add_interference(m, method)?;
+                }
+            }
+        } else {
+            // activate_against_methods
+            let mut beaten = Vec::with_capacity(met.len());
+            for m in &met {
+                beaten.push(self.more_specific(self.mem.ld(*m + 48), sig)?);
+            }
+            let mut j = 0;
+            while j < met.len() {
+                let m = met[j];
+                let ambiguous = !beaten[j] && !self.more_specific(sig, self.mem.ld(m + 48))?;
+                if beaten[j] || ambiguous {
+                    self.add_interference(method, m)?;
+                }
+                if beaten[j] {
+                    let s = self.mem.byte(m + STATUS);
+                    self.mem.set_byte(m + STATUS, s & !NO_LOSERS);
+                } else {
+                    if !ambiguous {
+                        status &= !NO_LOSERS;
+                    }
+                    self.add_interference(m, method)?;
+                }
+                j += 1;
+            }
+        }
+        self.mem.set_byte(method + STATUS, status);
+        Ok(())
+    }
+
+    /// Puts a method into the table that the lists of methods come from. A question on the way that can't be settled doesn't stop the
+    /// program here, since calls don't need the table; the next question for a list does.
+    pub fn table_method(&mut self, method: u64, replaced: u64, world: u64) -> R<()> {
+        if self.calls.unsettled.is_some() {
+            return Ok(());
+        }
+        match self.insert_method(method, replaced, world) {
+            Err(Stop::Exit(n)) => return Err(Stop::Exit(n)),
+            Err(Stop::Not(why)) | Err(Stop::GaveUp(why)) => self.calls.unsettled = Some(*why),
+            Err(Stop::Throw(_)) => self.calls.unsettled = Some("an error while a method was added".to_string()),
+            Ok(()) => {}
+        }
+        Ok(())
+    }
+
+    /// The end of a method's life in the table (`jl_method_table_disable`): `last` is the last world that sees it. False if it isn't in the
+    /// table, or was no longer seen.
+    pub fn untable_method(&mut self, method: u64, last: u64) -> R<bool> {
+        let nothing = self.roots.nothing;
+        let mut work = vec![self.table_root()?];
+        while let Some(x) = work.pop() {
+            if x == 0 || x == nothing {
+                continue;
+            }
+            if self.tag(x) == self.known.typemaplevel {
+                for at in [ARG1, TARG, NAME1, TNAME, LINEAR, ANY] {
+                    work.push(self.mem.ld(x + at));
+                }
+            } else if is_table(self, x) {
+                let n = self.mem.ld(x);
+                let mut i = 2;
+                while i < n {
+                    work.push(self.memory_word(x, i));
+                    i += 2;
+                }
+            } else {
+                let mut e = x;
+                while e != nothing {
+                    if self.mem.ld(e + METHOD) == method {
+                        let seen = self.mem.ld(e + TO) == u64::MAX;
+                        if seen {
+                            self.mem.st(e + TO, last);
+                        }
+                        return Ok(seen);
+                    }
+                    e = self.mem.ld(e + NEXT);
+                }
+            }
+        }
+        Ok(false)
+    }
+}

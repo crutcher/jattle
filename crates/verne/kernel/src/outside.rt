@@ -1,0 +1,427 @@
+//! C functions about the world outside: the state of files, who runs the program, and regular expressions through PCRE2's names.
+
+use std::io::{IsTerminal, Read};
+use std::os::linux;
+use crate::cfuncs::C;
+use crate::kernel::{K, R};
+use crate::mem::Val;
+use crate::{gave_up, not_supported};
+use crate::regex;
+
+/// The number that rc1 shows for the descriptor of standard input, which libuv has moved away from 0.
+pub const STDIN: u64 = 11;
+
+/// A file open for reading: its stream's address, what is in it, and how far it was read.
+#[derive(Drop)]
+pub struct File {
+    pub at: u64,
+    data: Vec<u8>,
+    place: usize,
+}
+
+/// The fields of the line of `/etc/passwd` that has this in one of them.
+fn password_row(field: usize, value: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let text = std::fs::read("/etc/passwd").ok()?;
+    for line in text.split(|b| *b == b'\n') {
+        let row: Vec<Vec<u8>> = line.split(|b| *b == b':').map(|x| x.to_vec()).collect();
+        if row.len() == 7 && row[field].as_slice() == value {
+            return Some(row);
+        }
+    }
+    None
+}
+
+fn number(digits: &[u8]) -> u64 {
+    let mut n = 0u64;
+    for b in digits {
+        n = n.wrapping_mul(10).wrapping_add((*b as u64).wrapping_sub(48));
+    }
+    n
+}
+
+impl K {
+    /// Standard input as `init_stdio` makes it: a file or a device is an `IOStream`. A pipe or a terminal isn't read: the stream that
+    /// the image has says that it is open, and stops at the first C function that would read it.
+    pub fn open_stdin(&mut self) -> R<()> {
+        let mut buffer = vec![0u8; 144];
+        let ok = linux::fstat(0, &mut buffer) == 0;
+        let kind = u32::from_le_bytes([buffer[24], buffer[25], buffer[26], buffer[27]]) & 0o170000;
+        let name = self.sym("stdin");
+        let base = self.obj(self.roots.base);
+        if ok && (kind == 0o100000 || kind == 0o020000 && !std::io::stdin().is_terminal()) {
+            let fdio = self.sym("fdio");
+            let fdio = self.get_global(base, fdio, self.world)?;
+            let n = self.int(STDIN);
+            let stream = self.call_julia(fdio, &[n], self.world)?;
+            let b = self.module_binding(base.w, name);
+            self.set_global("setglobal!", b, stream, self.world)?;
+        } else {
+            let old = self.get_global(base, name, self.world)?;
+            self.mem.st(old.w + 8, 3);
+        }
+        Ok(())
+    }
+
+    pub fn outside_function(&mut self, f: C, a: &[Val], ret: u64) -> R<Val> {
+        let word = |w: u64| Ok(Val { t: ret, w });
+        match f {
+            // Julia's programs only hand the buffer on: here it is Linux's own `struct stat`
+            C::SizeofStat => word(144),
+            C::Stat | C::Lstat => {
+                let mut path = self.c_string(a[0].w);
+                path.push(0);
+                let mut buffer = vec![0u8; 144];
+                let r = if f == C::Stat { linux::stat(&path, &mut buffer) } else { linux::lstat(&path, &mut buffer) };
+                self.write_bytes(a[1].w, &buffer);
+                word(r as i32 as u32 as u64)
+            }
+            C::Fstat => {
+                let mut buffer = vec![0u8; 144];
+                let r = linux::fstat(a[0].w as u32, &mut buffer);
+                self.write_bytes(a[1].w, &buffer);
+                word(r as i32 as u32 as u64)
+            }
+            // these are `unsigned int` in C, whatever Linux has
+            C::StatDev => word(self.mem.ldn(a[0].w, 4)),
+            C::StatIno => word(self.mem.ldn(a[0].w + 8, 4)),
+            C::StatNlink => word(self.mem.ldn(a[0].w + 16, 4)),
+            C::StatMode => word(self.mem.ldn(a[0].w + 24, 4)),
+            C::StatUid => word(self.mem.ldn(a[0].w + 28, 4)),
+            C::StatGid => word(self.mem.ldn(a[0].w + 32, 4)),
+            C::StatRdev => word(self.mem.ldn(a[0].w + 40, 4)),
+            C::StatSize => word(self.mem.ldn(a[0].w + 48, 8)),
+            C::StatBlksize => word(self.mem.ldn(a[0].w + 56, 8)),
+            C::StatBlocks => word(self.mem.ldn(a[0].w + 64, 8)),
+            C::StatMtime | C::StatCtime => {
+                let at = a[0].w + if f == C::StatMtime { 88 } else { 104 };
+                let seconds = self.mem.ldn(at, 8) as i64 as f64;
+                let more = self.mem.ldn(at + 8, 8) as i64 as f64;
+                word((seconds + more * 1e-9).to_bits())
+            }
+            C::Getuid => word(linux::getuid() as u32 as u64),
+
+            C::UnixTime => {
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                let seconds = match t {
+                    Ok(d) => d.as_micros() as f64 / 1e6,
+                    Err(_) => 0.0,
+                };
+                word(seconds.to_bits())
+            }
+            C::VerMajor => word(1),
+            C::VerMinor => word(14),
+            C::VerPatch => word(0),
+            C::ModuleOfBinding => {
+                let world = self.run.cur.world;
+                let b = self.module_binding(a[0].w, a[1].w);
+                let (b, p) = self.leaf(b, world)?;
+                if self.partition_kind(p) == crate::modules::IMPLICIT_CONST {
+                    not_supported!("the module of a constant that came by `using`");
+                }
+                word(self.binding_module(b))
+            }
+            C::ModuleUuid => {
+                let o = self.mem.alloc(ret, 16);
+                self.mem.st(o, self.mem.ld(a[0].w + 64));
+                self.mem.st(o + 8, self.mem.ld(a[0].w + 72));
+                Ok(Val { t: ret, w: o })
+            }
+            C::IosFile => {
+                if a[3].w as u32 != 0 || a[4].w as u32 != 0 || a[5].w as u32 != 0 {
+                    not_supported!("a file open for writing");
+                }
+                let name = self.c_string(a[1].w);
+                let name = String::from_utf8_lossy(&name).to_string();
+                match std::fs::read(&name) {
+                    Ok(data) => {
+                        self.host.files.retain(|s| s.at != a[0].w);
+                        self.host.files.push(File { at: a[0].w, data, place: 0 });
+                        word(a[0].w)
+                    }
+                    Err(e) => {
+                        self.host.errno = e.raw_os_error().unwrap_or(5) as u64;
+                        word(0)
+                    }
+                }
+            }
+            C::IosFd => {
+                // only standard input is opened this way: `program` in run.rt
+                if a[1].w != STDIN {
+                    not_supported!("a stream on a file descriptor");
+                }
+                let mut data = Vec::new();
+                if std::io::stdin().read_to_end(&mut data).is_err() {
+                    not_supported!("reading standard input");
+                }
+                self.host.files.push(File { at: a[0].w, data, place: 0 });
+                word(a[0].w)
+            }
+            C::Cwd => {
+                let path = match std::env::current_dir() {
+                    Ok(p) => p.to_string_lossy().to_string().into_bytes(),
+                    Err(_) => not_supported!("a program without a current directory"),
+                };
+                let room = self.mem.ld(a[1].w);
+                if room <= path.len() as u64 {
+                    self.mem.st(a[1].w, path.len() as u64 + 1);
+                    return word(-105i32 as u32 as u64);
+                }
+                self.write_bytes(a[0].w, &path);
+                self.mem.set_byte(a[0].w + path.len() as u64, 0);
+                self.mem.st(a[1].w, path.len() as u64);
+                word(0)
+            }
+            C::IosClose => {
+                if self.host.streams.iter().any(|s| s.at == a[0].w) {
+                    not_supported!("closing standard output or error");
+                }
+                self.host.files.retain(|s| s.at != a[0].w);
+                word(0)
+            }
+            C::IosAvailable | C::IosFill | C::IosReadAll | C::IosRead | C::IosGetc | C::IosPeekc | C::IosEof | C::IosPos | C::IosSeek | C::IosSkip
+            | C::IosSeekEnd | C::IosFilesize | C::ReadUntil => {
+                let i = match self.host.files.iter().position(|s| s.at == a[0].w) {
+                    Some(i) => i,
+                    None => not_supported!("reading from a stream that isn't a file"),
+                };
+                let (size, place) = (self.host.files[i].data.len(), self.host.files[i].place);
+                let left = size.saturating_sub(place);
+                match f {
+                    C::IosAvailable | C::IosFill => word(left as u64),
+                    C::IosEof => word((left == 0) as u64),
+                    C::IosPos => word(place as u64),
+                    C::IosFilesize => word(size as u64),
+                    C::IosSeekEnd => {
+                        self.host.files[i].place = size;
+                        word(0)
+                    }
+                    C::IosSeek | C::IosSkip => {
+                        let to = if f == C::IosSeek { a[1].w as i64 } else { place as i64 + a[1].w as i64 };
+                        if to < 0 {
+                            not_supported!("a seek to before a file's beginning");
+                        }
+                        self.host.files[i].place = to as usize;
+                        word(0)
+                    }
+                    C::IosPeekc | C::IosGetc => {
+                        if left == 0 {
+                            return word(u32::MAX as u64);
+                        }
+                        if f == C::IosGetc {
+                            self.host.files[i].place += 1;
+                        }
+                        word(self.host.files[i].data[place] as u64)
+                    }
+                    C::ReadUntil => {
+                        let delimiter = a[1].w as u8;
+                        let rest = self.host.files[i].data[place.min(size)..].to_vec();
+                        let (mut n, found) = match rest.iter().position(|b| *b == delimiter) {
+                            Some(n) => (n + 1, true),
+                            None => (rest.len(), false),
+                        };
+                        self.host.files[i].place = place + n;
+                        let how = a[3].w as u8;
+                        if found && how != 0 {
+                            n -= 1;
+                            if how == 2 && n > 0 && rest[n - 1] == b'\r' {
+                                n -= 1;
+                            }
+                        }
+                        if a[2].w as u8 == 0 {
+                            not_supported!("a line of a file as bytes");
+                        }
+                        Ok(self.string(&rest[..n]))
+                    }
+                    _ => {
+                        let n = left.min(a[2].w as usize);
+                        let bytes = self.host.files[i].data[place.min(size)..place.min(size) + n].to_vec();
+                        self.write_bytes(a[1].w, &bytes);
+                        self.host.files[i].place += n;
+                        word(n as u64)
+                    }
+                }
+            }
+            C::FreePasswd => Ok(self.nothing()),
+            C::GetPasswd | C::OwnPasswd => {
+                // uv_passwd_t: username, uid, gid, shell, homedir, gecos
+                let uid = format!("{}", if f == C::GetPasswd { a[1].w } else { linux::geteuid() as u64 });
+                let row = match password_row(2, uid.as_bytes()) {
+                    Some(r) => r,
+                    None => return word(-2i32 as u32 as u64),
+                };
+                let mut i = 0;
+                for field in [0, 2, 3, 6, 5, 4] {
+                    let w = if field == 2 || field == 3 { number(&row[field]) } else { self.string(&row[field]).w + 8 };
+                    self.mem.st(a[0].w + 8 * i, w);
+                    i += 1;
+                }
+                word(0)
+            }
+            C::Getpwnam => {
+                // struct passwd: name, password, uid and gid in four bytes each, gecos, directory, shell
+                let name = self.c_string(a[0].w);
+                match password_row(0, &name) {
+                    None => self.mem.st(a[4].w, 0),
+                    Some(row) => {
+                        let mut i = 0;
+                        for field in [0, 1, 2, 4, 5, 6] {
+                            let w = if field == 2 { number(&row[2]) | number(&row[3]) << 32 } else { self.string(&row[field]).w + 8 };
+                            self.mem.st(a[1].w + 8 * i, w);
+                            i += 1;
+                        }
+                        self.mem.st(a[4].w, a[1].w);
+                    }
+                }
+                word(0)
+            }
+
+            C::PcreJitStackCreate | C::PcreMatchContextCreate => {
+                // nothing is compiled for the machine: an address that says "there is one"
+                let o = self.string(b"");
+                word(o.w)
+            }
+            C::PcreJitStackAssign | C::PcreJitStackFree | C::PcreMatchContextFree | C::PcreMatchDataFree | C::PcreCodeFree => Ok(self.nothing()),
+            // PCRE2_ERROR_JIT_BADOPTION: "no compiler here", which Base takes for an answer
+            C::PcreJitCompile => word(-45i32 as u32 as u64),
+            C::PcreCompile => {
+                let pattern = self.mem.bytes(a[0].w, a[1].w);
+                match regex::compile(self, &pattern, a[2].w as u32) {
+                    Ok(r) => {
+                        self.host.regexes.push(r);
+                        let n = self.host.regexes.len() as u64;
+                        // the code's address: a word with its number
+                        let o = self.mem.alloc(self.known.int64, 8);
+                        self.mem.st(o, n - 1);
+                        word(o)
+                    }
+                    Err(what) => not_supported!("{}", what),
+                }
+            }
+            C::PcreInfo => {
+                // PCRE2_ERROR_NULL
+                if a[0].w == 0 {
+                    return word(-51i32 as u32 as u64);
+                }
+                let n = self.mem.ld(a[0].w) as usize;
+                let names = self.host.regexes[n].names.clone();
+                let longest = names.iter().map(|x| x.1.len()).max().unwrap_or(0) as u64;
+                match a[1].w as u32 {
+                    4 => {
+                        let g = self.host.regexes[n].groups as u64;
+                        self.mem.stn(a[2].w, 4, g);
+                    }
+                    17 => self.mem.stn(a[2].w, 4, names.len() as u64),
+                    18 => self.mem.stn(a[2].w, 4, if names.len() == 0 { 0 } else { longest + 3 }),
+                    19 => {
+                        // each name's group in two bytes, high first, then the name and zeros; in the order of the names
+                        let mut names = names;
+                        names.sort_by(|x, y| x.1.cmp(&y.1));
+                        let mut table = Vec::new();
+                        for (g, name) in &names {
+                            let start = table.len();
+                            table.push((*g >> 8) as u8);
+                            table.push(*g as u8);
+                            table.extend_from_slice(name);
+                            table.resize(start + longest as usize + 3, 0);
+                        }
+                        let s = self.string(&table);
+                        self.mem.st(a[2].w, s.w + 8);
+                    }
+                    what => not_supported!("the question {} about a regular expression", what),
+                }
+                word(0)
+            }
+            C::PcreMatchDataCreate => {
+                let n = self.mem.ld(a[0].w) as usize;
+                let pairs = self.host.regexes[n].groups as u64 + 1;
+                let o = self.mem.alloc(self.known.svec, 8 + 16 * pairs);
+                self.mem.st(o, pairs);
+                word(o)
+            }
+            C::PcreOvectorCount => word(self.mem.ld(a[0].w)),
+            C::PcreOvectorPointer => word(a[0].w + 8),
+            C::PcreMatch => {
+                let n = self.mem.ld(a[0].w) as usize;
+                let s = self.mem.bytes(a[1].w, a[2].w);
+                let how = a[4].w as u32;
+                if how & 0x30 != 0 {
+                    not_supported!("a partial match of a regular expression");
+                }
+                let found = match regex::search(self, &self.host.regexes[n], &s, a[3].w as usize, how) {
+                    Ok(found) => found,
+                    Err(regex::Stopped::TooLong) => gave_up!("a regular expression that takes too long"),
+                    Err(regex::Stopped::NotUtf8) => not_supported!("a regular expression on a string that isn't UTF-8"),
+                    // PCRE2_ERROR_BADOFFSET
+                    Err(regex::Stopped::BadStart) if a[3].w > a[2].w => return word(-33i32 as u32 as u64),
+                    Err(regex::Stopped::BadStart) => not_supported!("a search from inside a character"),
+                };
+                match found {
+                    Some(places) => {
+                        let mut i = 0;
+                        let mut most = 0;
+                        while i < places.len() {
+                            self.mem.st(a[5].w + 8 + 8 * i as u64, places[i] as u64);
+                            if places[i] != usize::MAX {
+                                most = i / 2;
+                            }
+                            i += 1;
+                        }
+                        word(most as u64 + 1)
+                    }
+                    // PCRE2_ERROR_NOMATCH
+                    None => word(u32::MAX as u64),
+                }
+            }
+            C::PcreNumberFromName => {
+                let n = self.mem.ld(a[0].w) as usize;
+                let name = self.c_string(a[1].w);
+                match self.host.regexes[n].names.iter().find(|x| x.1 == name) {
+                    Some(x) => word(x.0 as u64),
+                    // PCRE2_ERROR_NOSUBSTRING
+                    None => word(-49i32 as u32 as u64),
+                }
+            }
+            C::PcreLengthByNumber | C::PcreCopyByNumber => {
+                let g = a[1].w as u32 as u64;
+                if g >= self.mem.ld(a[0].w) {
+                    return word(-49i32 as u32 as u64);
+                }
+                let (from, to) = (self.mem.ld(a[0].w + 8 + 16 * g), self.mem.ld(a[0].w + 16 + 16 * g));
+                if from == u64::MAX {
+                    // PCRE2_ERROR_UNSET
+                    return word(-55i32 as u32 as u64);
+                }
+                if f == C::PcreLengthByNumber {
+                    self.mem.st(a[2].w, to - from);
+                    return word(0);
+                }
+                not_supported!("a copy of a regular expression's group")
+            }
+            C::PcreErrorMessage => {
+                let asked = a[0].w as u32 as i32;
+                for (n, text) in crate::regex_tables::ERRORS.iter() {
+                    if *n == asked {
+                        let text = text.as_bytes();
+                        if a[2].w <= text.len() as u64 {
+                            not_supported!("a message of a regular expression cut short");
+                        }
+                        self.write_bytes(a[1].w, text);
+                        self.mem.set_byte(a[1].w + text.len() as u64, 0);
+                        return word(text.len() as u64);
+                    }
+                }
+                // PCRE2_ERROR_BADDATA: there is no such error
+                word(-29i32 as u32 as u64)
+            }
+            _ => not_supported!("a C function about the outside"),
+        }
+    }
+
+    fn write_bytes(&mut self, at: u64, bytes: &[u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            self.mem.set_byte(at + i as u64, bytes[i]);
+            i += 1;
+        }
+    }
+}

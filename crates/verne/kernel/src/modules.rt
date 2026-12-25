@@ -1,0 +1,894 @@
+//! Modules, bindings and their partitions by world: Julia's `module.c`. A module's record is the exporter's (`fill_module!`).
+
+use crate::kernel::{Stop, K, R};
+use crate::mem::Val;
+use crate::not_supported;
+
+pub const CONST: u64 = 0;
+pub const CONST_IMPORT: u64 = 1;
+pub const GLOBAL: u64 = 2;
+pub const IMPLICIT_GLOBAL: u64 = 3;
+pub const IMPLICIT_CONST: u64 = 4;
+pub const EXPLICIT: u64 = 5;
+pub const IMPORTED: u64 = 6;
+pub const FAILED: u64 = 7;
+pub const DECLARED: u64 = 8;
+pub const GUARD: u64 = 9;
+pub const UNDEF_CONST: u64 = 10;
+pub const BACKDATED_CONST: u64 = 11;
+const RECOMPUTE: u64 = 12;
+const CYCLE: u64 = 13;
+
+const FLAGS: u64 = 0x1f0;
+const EXPORTED: u64 = 0x10;
+const DEPRECATED: u64 = 0x20;
+const DEPWARN: u64 = 0x40;
+const IMPLICITLY_EXPORTED: u64 = 0x80;
+const IMPLICITLY_DEPRECATED: u64 = 0x100;
+const DEPWARN_FLAGS: u64 = DEPRECATED | DEPWARN | IMPLICITLY_DEPRECATED;
+
+const FOREVER: u64 = u64::MAX;
+
+pub fn is_explicit_import(k: u64) -> bool {
+    k == EXPLICIT || k == IMPORTED
+}
+
+pub fn is_binding_import(k: u64) -> bool {
+    k == IMPLICIT_GLOBAL || is_explicit_import(k)
+}
+
+pub fn is_guard(k: u64) -> bool {
+    k == FAILED || k == GUARD
+}
+
+fn is_implicit(k: u64) -> bool {
+    k == IMPLICIT_CONST || k == IMPLICIT_GLOBAL || is_guard(k)
+}
+
+pub fn is_constant(k: u64) -> bool {
+    k == IMPLICIT_CONST || k == CONST || k == CONST_IMPORT || k == UNDEF_CONST || k == BACKDATED_CONST
+}
+
+pub fn is_defined_constant(k: u64) -> bool {
+    is_constant(k) && k != UNDEF_CONST
+}
+
+/// A constant that was one in this world already, and not just since.
+pub fn is_real_constant(k: u64) -> bool {
+    k == IMPLICIT_CONST || k == CONST || k == CONST_IMPORT
+}
+
+fn is_import(k: u64) -> bool {
+    k == IMPLICIT_CONST || k == IMPLICIT_GLOBAL || is_explicit_import(k)
+}
+
+/// `struct implicit_search_gap`: where a new partition would go.
+#[derive(Clone, Copy)]
+pub struct Gap {
+    insert: u64,
+    replace: u64,
+    parent: u64,
+    min: u64,
+    max: u64,
+    pub flags: u64,
+}
+
+/// `struct implicit_search_resolution`.
+#[derive(Clone, Copy)]
+struct Resolution {
+    kind: u64,
+    what: u64,
+    min: u64,
+    max: u64,
+    saw_cycle: bool,
+    reexport: bool,
+    from: u64,
+    flags: u64,
+}
+
+fn resolution(kind: u64, min: u64, max: u64) -> Resolution {
+    Resolution { kind, what: 0, min, max, saw_cycle: false, reexport: false, from: 0, flags: 0 }
+}
+
+impl K {
+    pub fn binding_module(&self, b: u64) -> u64 {
+        self.mem.ld(self.mem.ld(b))
+    }
+
+    pub fn binding_name(&self, b: u64) -> u64 {
+        self.mem.ld(self.mem.ld(b) + 8)
+    }
+
+    /// `jl_get_module_binding` with `alloc`: the binding of a name in a module, made if there is none.
+    pub fn module_binding(&mut self, module: u64, name: u64) -> u64 {
+        if let Some(b) = self.find_binding(module, name) {
+            return b;
+        }
+        let g = self.mem.alloc(self.known.globalref, 24);
+        let b = self.mem.alloc(self.known.binding, 40);
+        self.mem.st(g, module);
+        self.mem.st(g + 8, name);
+        self.mem.st(g + 16, b);
+        self.mem.st(b, g);
+        // the list of a module's bindings grows by half when it is full; `nothing` marks a free place
+        let list = self.mem.ld(module + 16);
+        let n = self.svec_len(list);
+        let mut used = n;
+        while used > 0 && self.svec_ref(list, used - 1) == self.roots.nothing {
+            used -= 1;
+        }
+        let list = if used == n {
+            let mut items = self.svec_items(list);
+            let more = if n < 8 { 8 } else { 3 * n / 2 };
+            while (items.len() as u64) < more {
+                items.push(self.roots.nothing);
+            }
+            let bigger = self.svec(&items);
+            self.mem.st(module + 16, bigger);
+            bigger
+        } else {
+            list
+        };
+        self.mem.st(list + 8 + 8 * used, b);
+        self.bindings.add(K::binding_key(module, name), b);
+        b
+    }
+
+    #[inline(always)]
+    fn is_partition(&self, p: u64) -> bool {
+        p != 0 && self.tag(p) == self.known.bindingpartition
+    }
+
+    #[inline(always)]
+    pub fn partition_kind(&self, p: u64) -> u64 {
+        self.mem.ld(p + 32) & 15
+    }
+
+    fn new_partition(&mut self, b: u64, restriction: u64, min: u64, max: u64, kind: u64) -> u64 {
+        let p = self.mem.alloc(self.known.bindingpartition, 40);
+        self.mem.st(p, restriction);
+        self.mem.st(p + 8, min);
+        self.mem.st(p + 16, max);
+        self.mem.st(p + 24, b);
+        self.mem.st(p + 32, kind);
+        p
+    }
+
+    /// `jl_get_binding_partition__`: the partition for a world, if there is one, and else the gap it would fill.
+    pub fn present(&self, b: u64, world: u64) -> (u64, Gap) {
+        let mut gap = Gap { insert: b + 16, replace: self.mem.ld(b + 16), parent: b, min: 0, max: FOREVER, flags: 0 };
+        while self.is_partition(gap.replace) {
+            let min = self.mem.ld(gap.replace + 8);
+            if world >= min {
+                break;
+            }
+            gap.insert = gap.replace + 24;
+            gap.max = min - 1;
+            gap.parent = gap.replace;
+            gap.replace = self.mem.ld(gap.insert);
+        }
+        if self.is_partition(gap.replace) {
+            let max = self.mem.ld(gap.replace + 16);
+            if world <= max {
+                return (gap.replace, gap);
+            }
+            gap.min = max + 1;
+            gap.flags = self.mem.ld(gap.replace + 32) & FLAGS;
+        }
+        (0, gap)
+    }
+
+    /// `jl_get_binding_partition`: made by the implicit imports if there is none.
+    #[inline]
+    pub fn partition(&mut self, b: u64, world: u64) -> R<u64> {
+        let p = self.mem.ld(b + 16);
+        if p != 0 && self.is_partition(p) && self.mem.ld(p + 8) <= world && world <= self.mem.ld(p + 16) {
+            return Ok(p);
+        }
+        let (p, gap) = self.present(b, world);
+        if p != 0 {
+            return Ok(p);
+        }
+        let mut stack = Vec::new();
+        let r = self.resolve(b, &mut stack, world, true)?;
+        Ok(self.resolved(b, gap, r))
+    }
+
+    /// `jl_implicit_import_resolved`. Neighbours that say the same aren't merged: only the number of partitions differs.
+    fn resolved(&mut self, b: u64, gap: Gap, r: Resolution) -> u64 {
+        let mut kind = r.kind | (gap.flags & !DEPWARN_FLAGS) | r.flags;
+        if r.reexport {
+            kind |= IMPLICITLY_EXPORTED;
+        }
+        let max = if gap.max < r.max { gap.max } else { r.max };
+        let min = if gap.min > r.min { gap.min } else { r.min };
+        let p = self.new_partition(b, r.what, min, max, kind);
+        if self.is_partition(gap.replace) {
+            self.mem.st(p + 24, gap.replace);
+        }
+        self.mem.st(gap.insert, p);
+        p
+    }
+
+    /// `update_implicit_resolution`
+    fn update(&mut self, to: &mut Resolution, r: Resolution) -> R<()> {
+        to.min = to.min.max(r.min);
+        to.max = to.max.min(r.max);
+        to.saw_cycle |= r.saw_cycle;
+        to.reexport |= r.reexport;
+        if r.kind == CYCLE {
+            to.saw_cycle = true;
+            return Ok(());
+        }
+        if r.kind == GUARD {
+            return Ok(());
+        }
+        if to.kind == GUARD {
+            to.kind = r.kind;
+            to.what = r.what;
+            to.flags = r.flags;
+            to.from = r.from;
+            return Ok(());
+        }
+        let same = if r.kind != to.kind {
+            false
+        } else if r.kind == IMPLICIT_CONST {
+            let (x, y) = (self.unbox(r.what), self.unbox(to.what));
+            self.egal(x, y)?
+        } else {
+            r.what == to.what
+        };
+        if same {
+            to.flags |= r.flags;
+            if r.from != to.from {
+                to.from = 0;
+            }
+            return Ok(());
+        }
+        to.kind = FAILED;
+        to.what = 0;
+        to.flags = 0;
+        to.from = 0;
+        Ok(())
+    }
+
+    /// `jl_resolve_implicit_import`: what a name means by the modules that its module uses.
+    fn resolve(&mut self, b: u64, stack: &mut Vec<u64>, world: u64, trust: bool) -> R<Resolution> {
+        for s in stack.iter() {
+            if *s == b {
+                let mut r = resolution(CYCLE, 0, FOREVER);
+                r.saw_cycle = true;
+                return Ok(r);
+            }
+        }
+        let m = self.binding_module(b);
+        let name = self.binding_name(b);
+        stack.push(b);
+        let mut min = 0u64;
+        let mut max = FOREVER;
+        let mut imp = resolution(GUARD, 0, FOREVER);
+        let mut dep = resolution(GUARD, 0, FOREVER);
+        let list = self.mem.ld(m + 24);
+        let mut i = if list == 0 { 0 } else { self.mem.ld(list) };
+        while i > 0 && imp.kind != FAILED {
+            i -= 1;
+            let at = list + 8 + 32 * i;
+            let (from, first, last, marks) = (self.mem.ld(at), self.mem.ld(at + 8), self.mem.ld(at + 16), self.mem.ld(at + 24));
+            if first > world {
+                max = max.min(first - 1);
+                continue;
+            }
+            if last < world {
+                min = min.max(last + 1);
+                continue;
+            }
+            min = min.max(first);
+            max = max.min(last);
+            let reexports = self.mem.ld(from + 80) & 1 == 1;
+            let mut t = match self.find_binding(from, name) {
+                Some(t) => t,
+                None => {
+                    if !reexports {
+                        continue;
+                    }
+                    self.module_binding(from, name)
+                }
+            };
+            let (mut p, mut gap) = self.present(t, world);
+            let flags = if p != 0 { self.mem.ld(p + 32) & FLAGS } else { gap.flags };
+            while p != 0 && is_explicit_import(self.partition_kind(p)) {
+                max = max.min(self.mem.ld(p + 16));
+                min = min.max(self.mem.ld(p + 8));
+                t = self.mem.ld(p);
+                let next = self.present(t, world);
+                p = next.0;
+                gap = next.1;
+            }
+            let valid = p != 0 && (trust || !is_implicit(self.partition_kind(p)));
+            max = max.min(if valid { self.mem.ld(p + 16) } else { gap.max });
+            min = min.max(if p != 0 { self.mem.ld(p + 8).max(gap.min) } else { gap.min });
+            let exported = flags & (EXPORTED | IMPLICITLY_EXPORTED) != 0;
+            if !exported && (valid || !reexports) {
+                continue;
+            }
+            let mut to_dep = false;
+            if imp.kind != GUARD {
+                if flags & DEPRECATED != 0 {
+                    continue;
+                }
+            } else if flags & DEPRECATED != 0 {
+                if dep.kind == FAILED {
+                    continue;
+                }
+                to_dep = true;
+            }
+            let mut r = resolution(GUARD, min, max);
+            if !valid {
+                r = self.resolve(t, stack, world, trust)?;
+                if flags & EXPORTED == 0 && !r.reexport {
+                    continue;
+                }
+                r.reexport = false;
+            } else {
+                let kind = self.partition_kind(p);
+                r.flags = flags & DEPWARN_FLAGS;
+                if r.flags != 0 {
+                    r.flags |= IMPLICITLY_DEPRECATED;
+                }
+                if kind == IMPLICIT_GLOBAL {
+                    r.what = self.mem.ld(p);
+                    r.kind = IMPLICIT_GLOBAL;
+                } else if kind == GLOBAL || kind == DECLARED || kind == BACKDATED_CONST {
+                    r.what = t;
+                    r.kind = IMPLICIT_GLOBAL;
+                } else if is_defined_constant(kind) {
+                    r.what = self.mem.ld(p);
+                    r.kind = IMPLICIT_CONST;
+                } else if kind == FAILED {
+                    r.kind = FAILED;
+                }
+            }
+            if marks & 1 == 1 {
+                r.reexport = true;
+            }
+            r.from = from;
+            if to_dep {
+                self.update(&mut dep, r)?;
+            } else {
+                self.update(&mut imp, r)?;
+            }
+            if p == 0 && !r.saw_cycle {
+                self.resolved(t, gap, r);
+            }
+        }
+        stack.pop();
+        let mut best = if imp.kind == GUARD && dep.kind != GUARD { dep } else { imp };
+        best.min = best.min.max(min);
+        best.max = best.max.min(max);
+        Ok(best)
+    }
+
+    /// `jl_walk_binding_inplace`: through imports to the binding that holds the value, and its partition.
+    pub fn leaf(&mut self, b: u64, world: u64) -> R<(u64, u64)> {
+        let mut b = b;
+        let mut p = self.partition(b, world)?;
+        while is_binding_import(self.partition_kind(p)) {
+            b = self.mem.ld(p);
+            p = self.partition(b, world)?;
+        }
+        Ok((b, p))
+    }
+
+    /// The object that a binding holds in a world, or 0: `jl_get_binding_value_in_world`.
+    pub fn binding_object(&mut self, b: u64, world: u64) -> R<u64> {
+        let (b, p) = self.leaf(b, world)?;
+        let kind = self.partition_kind(p);
+        if is_constant(kind) {
+            return Ok(self.mem.ld(p));
+        }
+        if is_guard(kind) {
+            return Ok(0);
+        }
+        Ok(self.mem.ld(b + 8))
+    }
+
+    pub fn binding_value(&mut self, b: u64, world: u64) -> R<Option<Val>> {
+        let a = self.binding_object(b, world)?;
+        Ok(if a == 0 { None } else { Some(self.unbox(a)) })
+    }
+
+    /// The partition that makes this binding constant in this world and its value, for a read site to remember; `None` if it isn't.
+    pub fn constant_partition(&mut self, b: u64, world: u64) -> R<Option<(u64, Val)>> {
+        let p = self.partition(b, world)?;
+        let kind = self.partition_kind(p);
+        if is_constant(kind) && self.mem.ld(p) != 0 {
+            return Ok(Some((p, self.unbox(self.mem.ld(p)))));
+        }
+        Ok(None)
+    }
+
+    pub fn undef_var(&mut self, name: u64, world: u64, scope: Val) -> Stop {
+        let name = Val { t: self.known.symbol, w: name };
+        let world = Val { t: self.known.uint64, w: world };
+        match self.new_struct(self.known.undefvarerror, &[name, world, scope]) {
+            Ok(e) => Stop::Throw(e),
+            Err(e) => e,
+        }
+    }
+
+    /// `ErrorException(text)`
+    pub fn error(&mut self, text: &str) -> Stop {
+        let s = self.string(text.as_bytes());
+        match self.new_struct(self.known.errorexception, &[s]) {
+            Ok(e) => Stop::Throw(e),
+            Err(e) => e,
+        }
+    }
+
+    fn binding_names(&self, b: u64) -> (String, String) {
+        (self.symbol_text(self.mem.ld(self.binding_module(b))), self.symbol_text(self.binding_name(b)))
+    }
+
+    /// `jl_replace_binding_locked2`
+    fn replace(&mut self, b: u64, old: u64, restriction: u64, kind: u64, new_world: u64) -> R<u64> {
+        let (mut kind, mut what) = (kind, restriction);
+        if kind & 15 == RECOMPUTE {
+            let mut stack = Vec::new();
+            let r = self.resolve(b, &mut stack, new_world, false)?;
+            kind = r.kind | (kind & FLAGS & !DEPWARN_FLAGS) | r.flags;
+            if r.reexport {
+                kind |= IMPLICITLY_EXPORTED;
+            }
+            what = r.what;
+            if kind == self.mem.ld(old + 32) && what == self.mem.ld(old) {
+                return Ok(old);
+            }
+        }
+        let p = self.new_partition(b, what, new_world, FOREVER, kind);
+        self.mem.st(old + 16, new_world - 1);
+        self.mem.st(p + 24, old);
+        self.mem.st(b + 16, p);
+        // who used this binding through an export has to look again
+        if (self.mem.ld(old + 32) | kind) & (EXPORTED | IMPLICITLY_EXPORTED) != 0 {
+            self.reresolve_users(b, new_world)?;
+        }
+        Ok(p)
+    }
+
+    /// The part of `invalidate_code_for_globalref!` that isn't about compiled code: modules that use this one's exports look the name up again.
+    fn reresolve_users(&mut self, b: u64, new_world: u64) -> R<()> {
+        let m = self.binding_module(b);
+        let name = self.binding_name(b);
+        for user in self.users_of(m) {
+            if let Some(ub) = self.find_binding(user, name) {
+                let p = self.mem.ld(ub + 16);
+                if self.is_partition(p) && is_implicit(self.partition_kind(p)) && self.mem.ld(p + 16) == FOREVER {
+                    let mut stack = Vec::new();
+                    let r = self.resolve(ub, &mut stack, new_world, false)?;
+                    let same = self.mem.ld(p) == r.what && self.partition_kind(p) == r.kind && self.mem.ld(p + 32) & DEPWARN_FLAGS == r.flags;
+                    if !same {
+                        let flags = self.mem.ld(p + 32) & FLAGS;
+                        let q = self.new_partition(ub, r.what, new_world, FOREVER, r.kind | (flags & !DEPWARN_FLAGS) | r.flags);
+                        self.mem.st(p + 16, new_world - 1);
+                        self.mem.st(q + 24, p);
+                        self.mem.st(ub + 16, q);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The modules that use `m`, among those that this run has made or `Main`: the image's own don't change.
+    fn users_of(&self, m: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        for user in &self.run.modules {
+            let list = self.mem.ld(*user + 24);
+            let n = if list == 0 { 0 } else { self.mem.ld(list) };
+            let mut i = 0;
+            while i < n {
+                if self.mem.ld(list + 8 + 32 * i) == m {
+                    out.push(*user);
+                }
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn carried_flags(&self, p: u64) -> u64 {
+        let flags = self.mem.ld(p + 32) & FLAGS;
+        if flags & IMPLICITLY_DEPRECATED != 0 { flags & !DEPWARN_FLAGS } else { flags }
+    }
+
+    /// `jl_declare_constant_val3`, in the world after this one, which the caller then makes the current one. `val` is 0 for `const x`.
+    pub fn declare_constant(&mut self, b: u64, val: u64, kind: u64, new_world: u64) -> R<u64> {
+        let p = self.partition(b, new_world)?;
+        let old_kind = self.partition_kind(p);
+        if is_constant(old_kind) && !is_implicit(old_kind) {
+            if val == 0 {
+                return Ok(p);
+            }
+            let old = self.mem.ld(p);
+            if old == val {
+                return Ok(p);
+            }
+            if old != 0 {
+                let (x, y) = (self.unbox(val), self.unbox(old));
+                if self.egal(x, y)? {
+                    return Ok(p);
+                }
+            }
+        } else if is_explicit_import(old_kind) {
+            let (m, n) = self.binding_names(b);
+            return Err(self.error(&format!("cannot declare {}.{} constant; it was already declared as an import", m, n)));
+        } else if old_kind == GLOBAL {
+            let (m, n) = self.binding_names(b);
+            return Err(self.error(&format!("cannot declare {}.{} constant; it was already declared global", m, n)));
+        }
+        self.not_when_pure("new strong globals cannot be created in a generated function. Declare them outside using `global x::Any`.")?;
+        let new = if self.mem.ld(p + 8) == new_world {
+            let flags = self.carried_flags(p);
+            self.mem.st(p + 32, kind | flags);
+            self.mem.st(p, val);
+            p
+        } else {
+            let flags = self.carried_flags(p);
+            self.replace(b, p, val, kind | flags, new_world)?
+        };
+        if val != 0 {
+            // backdated, unless it was ever declared or imported
+            let mut q = p;
+            loop {
+                let k = self.partition_kind(q);
+                if is_constant(k) || k == GLOBAL || is_import(k) {
+                    return Ok(new);
+                }
+                let min = self.mem.ld(q + 8);
+                if min == 0 {
+                    break;
+                }
+                q = self.partition(b, min - 1)?;
+            }
+            let mut at = new + 24;
+            let mut q = p;
+            loop {
+                let (min, max, flags) = (self.mem.ld(q + 8), self.mem.ld(q + 16), self.mem.ld(q + 32) & 0xf0);
+                let back = self.new_partition(b, val, min, max, BACKDATED_CONST | flags);
+                self.mem.st(at, back);
+                at = back + 24;
+                q = self.mem.ld(q + 24);
+                if !self.is_partition(q) {
+                    break;
+                }
+            }
+        }
+        Ok(new)
+    }
+
+    /// `jl_declare_global`: `global x` (weak), or `global x::T` or a first assignment (strong).
+    pub fn declare_global(&mut self, module: u64, name: u64, set_type: u64, strong: bool) -> R<()> {
+        if !strong && set_type != 0 {
+            return Err(self.error("Weak global definitions cannot have types"));
+        }
+        let b = self.module_binding(module, name);
+        let new_world = self.world + 1;
+        let new_kind = if strong { GLOBAL } else { DECLARED };
+        let t = if strong && set_type == 0 { self.known.any } else { set_type };
+        let p = self.partition(b, new_world)?;
+        let kind = self.partition_kind(p);
+        let (m, n) = self.binding_names(b);
+        if kind == GLOBAL {
+            if set_type != 0 {
+                let old = self.mem.ld(p);
+                if !self.types_equal(set_type, old)? {
+                    return Err(self.error(&format!("cannot set type for global {}.{}. It already has a value or is already set to a different type.", m, n)));
+                }
+            }
+            return Ok(());
+        }
+        if !is_implicit(kind) && kind != DECLARED {
+            if set_type != 0 {
+                let what = if is_constant(kind) { "constant" } else { "imported binding" };
+                return Err(self.error(&format!("cannot set type for {} {}.{}.", what, m, n)));
+            }
+            return Ok(());
+        }
+        if kind == new_kind {
+            return Ok(());
+        }
+        self.not_when_pure("new strong globals cannot be created in a generated function. Declare them outside using `global x::Any`.")?;
+        let flags = self.carried_flags(p);
+        if self.mem.ld(p + 8) == new_world {
+            self.mem.st(p + 32, new_kind | flags);
+            self.mem.st(p, t);
+            return Ok(());
+        }
+        self.replace(b, p, t, new_kind | flags, new_world)?;
+        self.world = new_world;
+        Ok(())
+    }
+
+    /// The type that a global's values must have, for an assignment; or the error of one that can't be assigned.
+    fn writable(&mut self, b: u64, world: u64) -> R<u64> {
+        let p = self.partition(b, world)?;
+        let kind = self.partition_kind(p);
+        if kind == GLOBAL {
+            return Ok(self.mem.ld(p));
+        }
+        if kind == DECLARED {
+            return Ok(self.known.any);
+        }
+        let (m, n) = self.binding_names(b);
+        if is_guard(kind) {
+            return Err(self.error(&format!("Global {}.{} does not exist and cannot be assigned.\nNote: Julia 1.9 and 1.10 inadvertently omitted this error check (#56933).\nHint: Declare it using `global {}` inside `{}` before attempting assignment.", m, n, n, m)));
+        }
+        if is_constant(kind) && kind != IMPLICIT_CONST {
+            return Err(self.error(&format!("invalid assignment to constant {}.{}. This redefinition may be permitted using the `const` keyword.", m, n)));
+        }
+        let from = self.debug_module(b, p, world)?;
+        if from == 0 || from == self.binding_module(b) {
+            return Err(self.error(&format!("cannot assign a value to imported variable {}.{}", m, n)));
+        }
+        let from = self.symbol_text(self.mem.ld(from));
+        Err(self.error(&format!("cannot assign a value to imported variable {}.{} from module {}", from, n, m)))
+    }
+
+    /// `jl_binding_dbgmodule`
+    fn debug_module(&mut self, b: u64, p: u64, world: u64) -> R<u64> {
+        let kind = self.partition_kind(p);
+        if is_explicit_import(kind) || kind == IMPLICIT_GLOBAL {
+            return Ok(self.binding_module(self.mem.ld(p)));
+        }
+        if kind == IMPLICIT_CONST {
+            let mut stack = Vec::new();
+            return Ok(self.resolve(b, &mut stack, world, true)?.from);
+        }
+        Ok(self.binding_module(b))
+    }
+
+    pub fn writable_global(&mut self, b: u64, world: u64) -> R<()> {
+        self.writable(b, world)?;
+        Ok(())
+    }
+
+    /// Whether a global may be written with this value; its declared type.
+    pub fn may_set_global(&mut self, what: &str, b: u64, v: Val, world: u64) -> R<u64> {
+        let t = self.writable(b, world)?;
+        if t != self.known.any && t != v.t && !self.isa(v, t)? {
+            // `jl_type_error_global`
+            let (f, place, expected) = (self.symbol_val(what), self.obj(self.mem.ld(b)), self.obj(t));
+            return Err(self.thrown(self.known.typeerror, &[f, place, expected, v]));
+        }
+        Ok(t)
+    }
+
+    /// `setglobal!` and the like: checks and stores.
+    pub fn set_global(&mut self, what: &str, b: u64, v: Val, world: u64) -> R<()> {
+        self.may_set_global(what, b, v, world)?;
+        let a = self.boxed(v);
+        self.mem.st(b + 8, a);
+        Ok(())
+    }
+
+    /// `jl_get_binding_type`: 0 for `nothing`.
+    pub fn binding_type(&mut self, module: u64, name: u64, world: u64) -> R<u64> {
+        let b = match self.find_binding(module, name) {
+            Some(b) => b,
+            None => return Ok(0),
+        };
+        let (_, p) = self.leaf(b, world)?;
+        let kind = self.partition_kind(p);
+        if is_guard(kind) || kind == DECLARED {
+            return Ok(0);
+        }
+        if is_constant(kind) {
+            return Ok(self.known.any);
+        }
+        Ok(self.mem.ld(p))
+    }
+
+    /// `jl_get_existing_strong_gf`: the function or type that a method definition by this name extends, or 0 to make a new function.
+    pub fn existing_function(&mut self, b: u64, new_world: u64) -> R<u64> {
+        let p = self.partition(b, new_world)?;
+        let kind = self.partition_kind(p);
+        if is_constant(kind) && kind != IMPLICIT_CONST {
+            return Ok(self.mem.ld(p));
+        }
+        if is_guard(kind) || kind == DECLARED {
+            return Ok(0);
+        }
+        let (m, n) = self.binding_names(b);
+        if !is_import(kind) {
+            return Err(self.error(&format!("cannot define function {}; it already has a value", n)));
+        }
+        let (_, leaf) = self.leaf(b, new_world)?;
+        let f = if is_constant(self.partition_kind(leaf)) { self.mem.ld(leaf) } else { 0 };
+        if f == 0 {
+            if is_implicit(kind) {
+                return Ok(0);
+            }
+            let from = self.debug_module(b, p, new_world)?;
+            let from = self.symbol_text(self.mem.ld(from));
+            return Err(self.error(&format!("invalid method definition in {}: exported function {}.{} does not exist", m, from, n)));
+        }
+        if !self.is_type(f) {
+            if is_implicit(kind) {
+                return Ok(0);
+            }
+            if kind != IMPORTED {
+                let from = self.debug_module(b, p, new_world)?;
+                let from = self.symbol_text(self.mem.ld(from));
+                return Err(self.error(&format!("invalid method definition in {}: function {}.{} must be explicitly imported to be extended", m, from, n)));
+            }
+        } else if kind != IMPORTED && n == "=>" {
+            let from = self.debug_module(b, p, new_world)?;
+            let from = if from == 0 { "<multiple modules>".to_string() } else { self.symbol_text(self.mem.ld(from)) };
+            return Err(self.error(&format!("invalid method definition in {}: function {}.{} must be explicitly imported to be extended", m, from, n)));
+        }
+        // Julia warns on standard error where a type is extended without an import. Standard error isn't compared.
+        Ok(f)
+    }
+
+    /// `jl_module_public_`: `export` and `public`.
+    pub fn make_public(&mut self, module: u64, name: u64, exported: bool) -> R<()> {
+        let b = self.module_binding(module, name);
+        let new_world = self.world + 1;
+        let p = self.partition(b, new_world)?;
+        let flags = self.mem.ld(b + 32);
+        self.mem.st(b + 32, flags | 4);
+        let was = self.mem.ld(p + 32) & EXPORTED != 0;
+        if was != exported && exported {
+            let kind = self.mem.ld(p + 32);
+            let kind = if is_implicit(kind & 15) { (kind & FLAGS) | RECOMPUTE } else { kind };
+            let what = if kind & 15 == RECOMPUTE { 0 } else { self.mem.ld(p) };
+            let q = self.replace(b, p, what, kind | EXPORTED, new_world)?;
+            if q == p {
+                self.mem.st(p + 32, self.mem.ld(p + 32) | EXPORTED);
+            }
+            self.world = new_world;
+        }
+        Ok(())
+    }
+
+    /// `jl_module_using`: from the next world on, `to` uses `from`.
+    pub fn module_using(&mut self, to: u64, from: u64, marks: u64) -> R<()> {
+        if to == from {
+            return Ok(());
+        }
+        let list = self.mem.ld(to + 24);
+        let n = if list == 0 { 0 } else { self.mem.ld(list) };
+        let mut i = 0;
+        while i < n {
+            if self.mem.ld(list + 8 + 32 * i) == from && self.mem.ld(list + 24 + 32 * i) == FOREVER {
+                return Ok(());
+            }
+            i += 1;
+        }
+        let new_world = self.world + 1;
+        self.append_using(to, from, new_world, marks);
+        if marks & 1 == 1 {
+            self.mem.st(to + 80, self.mem.ld(to + 80) | 1);
+        }
+        // names already looked at and not declared are looked up again
+        for b in self.svec_items(self.mem.ld(to + 16)) {
+            if b == self.roots.nothing || b == 0 {
+                continue;
+            }
+            let p = self.mem.ld(b + 16);
+            if self.is_partition(p) && is_implicit(self.partition_kind(p)) && self.mem.ld(p + 16) == FOREVER {
+                let name = self.binding_name(b);
+                let exported = match self.find_binding(from, name) {
+                    Some(fb) => {
+                        let (q, gap) = self.present(fb, new_world);
+                        let flags = if q != 0 { self.mem.ld(q + 32) } else { gap.flags };
+                        flags & (EXPORTED | IMPLICITLY_EXPORTED) != 0
+                    }
+                    None => false,
+                };
+                if exported {
+                    let kind = self.mem.ld(p + 32) & FLAGS | RECOMPUTE;
+                    self.replace(b, p, 0, kind, new_world)?;
+                }
+            }
+        }
+        self.world = new_world;
+        Ok(())
+    }
+
+    pub fn append_using(&mut self, to: u64, from: u64, first: u64, marks: u64) {
+        let list = self.mem.ld(to + 24);
+        let n = if list == 0 { 0 } else { self.mem.ld(list) };
+        let bigger = self.mem.alloc(0, 8 + 32 * (n + 1));
+        if n > 0 {
+            self.mem.copy(bigger + 8, list + 8, 32 * n);
+        }
+        self.mem.st(bigger, n + 1);
+        let at = bigger + 8 + 32 * n;
+        self.mem.st(at, from);
+        self.mem.st(at + 8, first);
+        self.mem.st(at + 16, FOREVER);
+        self.mem.st(at + 24, marks);
+        self.mem.st(to + 24, bigger);
+    }
+
+    /// `jl_module_import`: `import from: name as asname` (explicit) or `using from: name as asname`.
+    pub fn module_import(&mut self, to: u64, from: u64, asname: u64, name: u64, explicit: bool) -> R<()> {
+        let b = self.module_binding(from, name);
+        let new_world = self.world + 1;
+        let to_b = self.module_binding(to, asname);
+        if to_b == b {
+            return Ok(());
+        }
+        let kind = if explicit { IMPORTED } else { EXPLICIT };
+        let p = self.partition(to_b, new_world)?;
+        let old = self.partition_kind(p);
+        let flags = self.carried_flags(p);
+        if is_guard(old) || is_implicit(old) || old == DECLARED {
+            self.replace(to_b, p, b, kind | flags, new_world)?;
+        } else if is_explicit_import(old) {
+            let same = self.mem.ld(p) == b || self.leaf(self.mem.ld(p), new_world)?.0 == self.leaf(b, new_world)?.0;
+            if !same {
+                let (m, n) = self.binding_names(to_b);
+                return Err(self.error(&format!("importing {} into {} conflicts with an existing import", n, m)));
+            }
+            if explicit && old != IMPORTED {
+                self.replace(to_b, p, b, kind | flags, new_world)?;
+            } else {
+                return Ok(());
+            }
+        } else {
+            let (x, y) = (self.binding_object(to_b, new_world)?, self.binding_object(b, new_world)?);
+            if x == y && x != 0 {
+                return Ok(());
+            }
+            not_supported!("an import over a name that the module has already defined");
+        }
+        self.world = new_world;
+        Ok(())
+    }
+
+    /// `jl_new_module_`, with the names that a module starts with.
+    pub fn new_module(&mut self, name: u64, parent: u64, uses_core: bool, uses_base: bool) -> R<u64> {
+        let m = self.mem.alloc(self.known.module, 104);
+        self.mem.st(m, name);
+        self.mem.st(m + 8, if parent == 0 { m } else { parent });
+        self.mem.st(m + 16, self.roots.empty_svec);
+        let file = self.sym("none");
+        self.mem.st(m + 32, file);
+        // no build id: Julia draws one from the clock, which no run can repeat
+        self.mem.st(m + 88, self.mem.ld(self.roots.main + 88) & !0xffff_ffff | 1);
+        let over = if parent == 0 { self.mem.ldn(self.known.module + 48, 4) } else { self.mem.ld(parent + 96) };
+        self.mem.st(m + 96, base::objectid::bitmix(self.mem.ld(name + 16), over));
+        if uses_core {
+            self.append_using(m, self.roots.core, 0, 0);
+        }
+        if uses_base {
+            self.append_using(m, self.roots.base, 0, 0);
+        }
+        self.run.modules.push(m);
+        let b = self.module_binding(m, name);
+        let p = self.new_partition(b, m, 0, FOREVER, CONST | EXPORTED);
+        self.mem.st(b + 16, p);
+        self.mem.st(b + 32, 4);
+        Ok(m)
+    }
+}
+
+/// `jl_table_long_probe` and `jl_table_sample_stride` (julia_internal.h), for the tables of `iddict.c`.
+pub fn long_probe(size: u64) -> u64 {
+    let p = 2 * size.trailing_zeros() as u64;
+    if size <= 1024 && p > 8 { 8 } else { p }
+}
+
+pub fn sample_stride(size: u64) -> u64 {
+    if size > 1024 { size / 1024 } else { 1 }
+}
+
+impl K {
+    /// `jl_set_initial_const`: a constant that a new module has in every world.
+    pub fn set_initial_constant(&mut self, b: u64, v: u64) {
+        let p = self.new_partition(b, v, 0, FOREVER, CONST);
+        self.mem.st(b + 16, p);
+    }
+}

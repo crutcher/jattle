@@ -1,0 +1,195 @@
+//! What type inference and reflection ask of the method table (`jl_matching_methods`, gf.c): every method that a type of calls may
+//! reach, the most specific first. Where that order isn't clear the kernel gives up.
+
+use crate::dispatch::Choice;
+use crate::kernel::{K, R, IS_DISPATCH_TUPLE};
+use crate::mem::Val;
+use crate::not_supported;
+
+pub struct Match {
+    pub method: u64,
+    pub types: u64,
+    pub sparams: u64,
+    pub covers: bool,
+}
+
+impl K {
+    /// `make_method_match`
+    pub fn method_match(&mut self, m: &Match) -> u64 {
+        let o = self.mem.alloc(self.known.methodmatch, 32);
+        self.mem.st(o, m.types);
+        self.mem.st(o + 8, m.sparams);
+        self.mem.st(o + 16, m.method);
+        self.mem.st(o + 24, m.covers as u64);
+        o
+    }
+
+    /// `jl_matching_methods`: a vector of matches, or `nothing` if there are more than `limit` (below zero: no limit).
+    pub fn matching_methods(&mut self, types: u64, table: u64, limit: i32, ambiguous: bool, world: u64, from: u64, to: u64, ambig: u64) -> R<Val> {
+        if ambig != 0 {
+            self.mem.stn(ambig, 4, 0);
+        }
+        let u = self.unwrap_unionall(types);
+        if !self.is_tuple_type(u) || self.svec_len(self.type_params(u)) == 0 || self.param(u, 0) == self.bottom {
+            let v = self.vector_any(&[])?;
+            return Ok(self.obj(v));
+        }
+        // a world that is still to come
+        if world > self.world {
+            return Ok(self.nothing());
+        }
+        if table != self.roots.nothing {
+            let name = self.sym("methodtable");
+            let core = self.obj(self.roots.core);
+            if self.get_global(core, name, world)?.w != table {
+                not_supported!("a method table other than Julia's own");
+            }
+        }
+        // The answer is only said to hold in this world, unless that is the newest, which it may hold after. C finds a wider range
+        // for some questions; nothing but the life of a cached answer hangs on it.
+        let first = self.run.added.iter().filter(|a| a.0 <= world).map(|a| a.0).max().unwrap_or(self.image_world.min(world));
+        if from != 0 && self.mem.ld(from) < first {
+            self.mem.st(from, first);
+        }
+        if to != 0 && world < self.world && self.mem.ld(to) > world {
+            self.mem.st(to, world);
+        }
+        let mut found = Vec::new();
+        let mut chosen = false;
+        if types == u && self.type_flags(u) & IS_DISPATCH_TUPLE != 0 {
+            let call = self.svec_items(self.type_params(u));
+            if let Choice::Found(method, sparams) = self.choose(&call, world)? {
+                found.push(Match { method, types, sparams, covers: true });
+                chosen = true;
+            }
+        }
+        if !chosen {
+            match self.find_matches(types, limit, ambiguous, ambig != 0, world)? {
+                None => return Ok(self.nothing()),
+                Some((l, unclear)) => {
+                    for m in l {
+                        found.push(Match { method: m.method, types: m.types, sparams: m.sparams, covers: m.covers });
+                    }
+                    if ambig != 0 {
+                        self.mem.stn(ambig, 4, unclear as u64);
+                    }
+                }
+            }
+        }
+        if limit >= 0 && found.len() as i64 > limit as i64 {
+            return Ok(self.nothing());
+        }
+        let mut items = Vec::new();
+        for m in &found {
+            items.push(self.method_match(m));
+        }
+        let v = self.vector_any(&items)?;
+        Ok(self.obj(v))
+    }
+
+    /// The most specific of the methods whose signature covers a type of calls.
+    /// (Below, for any type of calls.) This one is `jl_gf_invoke_lookup`: the method that a call with exactly these types runs.
+    pub fn invoked_method(&mut self, types: u64, world: u64) -> R<Option<u64>> {
+        let u = self.unwrap_unionall(types);
+        if u == types && self.type_flags(u) & crate::kernel::IS_DISPATCH_TUPLE != 0 {
+            let ps = self.svec_items(self.type_params(u));
+            return Ok(match self.choose(&ps, world)? {
+                crate::dispatch::Choice::Found(m, _) => Some(m),
+                _ => None,
+            });
+        }
+        Ok(self.covering_method(types, world)?.map(|(m, _)| m))
+    }
+
+    pub fn covering_method(&mut self, types: u64, world: u64) -> R<Option<(u64, u64)>> {
+        let u = self.unwrap_unionall(types);
+        if !self.is_tuple_type(u) || self.svec_len(self.type_params(u)) == 0 {
+            return Ok(None);
+        }
+        let mut found = Vec::new();
+        for method in self.reachable_methods(u, world) {
+            if let Some(env) = self.match_type(types, self.mem.ld(method + 48))? {
+                found.push((method, env));
+            }
+        }
+        for a in &found {
+            let mut all = true;
+            for b in &found {
+                all = all && (a.0 == b.0 || self.method_more_specific(a.0, b.0)?);
+            }
+            if all {
+                return Ok(Some(*a));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The method with exactly this signature, or 0.
+    pub fn same_signature(&mut self, sig: u64, world: u64) -> R<u64> {
+        let u = self.unwrap_unionall(sig);
+        if !self.is_tuple_type(u) || self.svec_len(self.type_params(u)) == 0 {
+            return Ok(0);
+        }
+        for method in self.reachable_methods(u, world) {
+            if self.types_equal(sig, self.mem.ld(method + 48))? {
+                return Ok(method);
+            }
+        }
+        Ok(0)
+    }
+
+    /// `jl_specializations_get_linfo`: the instance of a method for a type of calls, made if `sparams` is given and there is none.
+    pub fn method_instance(&mut self, method: u64, types: u64, sparams: u64) -> R<u64> {
+        let key = (method, self.type_hash(types, true)?);
+        if let Some(l) = self.host.instances.get(&key) {
+            for i in l {
+                if i.0 == types || self.egal_types(i.0, types) {
+                    return Ok(i.1);
+                }
+            }
+        }
+        // rc1 asks for equality here, and equal types can have different hashes: it looks through all types that have none of their own
+        let u = self.unwrap_unionall(types);
+        let loose = self.mem.ld(u + 48) as u32 == 0;
+        let others = if loose { self.host.loose_instances.get(&method) } else { self.host.instances.get(&key) };
+        for i in others.map_or(Vec::new(), |l| l.clone()).iter().rev() {
+            if self.types_equal(i.0, types)? {
+                return Ok(i.1);
+            }
+        }
+        let known = self.answered_instance(key, types)?;
+        if known == 0 && sparams == 0 {
+            return Ok(0);
+        }
+        let mi = if known != 0 { known } else { self.new_instance(method, types, sparams) };
+        let types = self.mem.ld(mi + 8);
+        if loose {
+            match self.host.loose_instances.get_mut(&method) {
+                Some(l) => l.push((types, mi)),
+                None => {
+                    self.host.loose_instances.insert(method, vec![(types, mi)]);
+                }
+            }
+        }
+        match self.host.instances.get_mut(&key) {
+            Some(l) => l.push((types, mi)),
+            None => {
+                self.host.instances.insert(key, vec![(types, mi)]);
+            }
+        }
+        Ok(mi)
+    }
+
+    fn new_instance(&mut self, method: u64, types: u64, sparams: u64) -> u64 {
+        let mi = self.mem.alloc(self.known.methodinstance, 48);
+        self.mem.st(mi, method);
+        self.mem.st(mi + 8, types);
+        self.mem.st(mi + 16, sparams);
+        mi
+    }
+
+    /// `jl_type_intersection_with_env`: the intersection, and the values of the second type's variables in it.
+    pub fn intersect_env(&mut self, a: u64, b: u64) -> R<(u64, u64)> {
+        self.intersect_with_env(a, b)
+    }
+}

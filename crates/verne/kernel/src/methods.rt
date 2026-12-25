@@ -1,0 +1,551 @@
+//! Defining functions and methods, modules, and evaluating at top level: `method.c`, `gf.c` and `toplevel.c` at v1.14.0-rc1.
+
+use crate::kernel::{Stop, K, R};
+use crate::mem::Val;
+use crate::not_supported;
+
+impl K {
+    /// `jl_f_define_method`: `define_method(module, name)` declares a function, and with a signature and code it adds a method.
+    pub fn f_define_method(&mut self, sp: usize, n: usize) -> R<Val> {
+        if n != 2 && n != 4 {
+            return Err(self.error("define_method requires 2 or 4 arguments"));
+        }
+        let a = self.args(sp, 0, n);
+        self.check_type("define_method", a[0], self.known.module)?;
+        if n == 2 {
+            self.check_type("define_method", a[1], self.known.symbol)?;
+            let f = self.declare_function(a[0].w, a[1].w)?;
+            return Ok(self.unbox(f));
+        }
+        let data = a[2];
+        self.check_type("define_method", data, self.known.svec)?;
+        let table = if a[1].t == self.tag(self.roots.method_table) { a[1].w } else { 0 };
+        let m = self.method_def(data.w, table, a[3].w, a[0].w)?;
+        Ok(self.obj(m))
+    }
+
+    /// `jl_declare_const_gf`: the function of this name in the module, new if there is none.
+    pub fn declare_function(&mut self, module: u64, name: u64) -> R<u64> {
+        let new_world = self.world + 1;
+        let b = self.module_binding(module, name);
+        let f = self.existing_function(b, new_world)?;
+        if f != 0 {
+            let t = self.tag(f);
+            if self.type_instance(t) == 0 && !self.is_kind(t) {
+                let name = self.symbol_text(name);
+                return Err(self.error(&format!("cannot define function {}; it already has a value", name)));
+            }
+            return Ok(f);
+        }
+        let f = self.new_function(name, module, new_world)?;
+        self.declare_constant(b, f, crate::modules::CONST, new_world)?;
+        self.world = new_world;
+        Ok(f)
+    }
+
+    /// `jl_new_generic_function_with_supertype`, for `Function`: the only value of a new type named `#name`.
+    fn new_function(&mut self, name: u64, module: u64, new_world: u64) -> R<u64> {
+        // jl_gf_supertype_name: a name that starts with `#` already stays as it is, with one more `#`
+        let mut type_name = vec![b'#'];
+        type_name.extend_from_slice(&self.symbol_bytes(name));
+        let type_name = self.symbol(&type_name);
+        let t = self.new_function_type(type_name, module, self.known.function)?;
+        let tn = self.type_name(t);
+        self.mem.st(tn + 16, name);
+        let b = self.module_binding(module, type_name);
+        self.declare_constant(b, t, crate::modules::CONST, new_world)?;
+        Ok(self.type_instance(t))
+    }
+
+    /// The type of `Core.kwcall`.
+    pub fn kwcall_type(&mut self) -> R<u64> {
+        let s = self.sym("kwcall");
+        let b = self.module_binding(self.roots.core, s);
+        Ok(match self.binding_value(b, self.world)? {
+            Some(f) => f.t,
+            None => 0,
+        })
+    }
+
+    /// `arg_datatype` and `nth_arg_datatype(a, 0)` (rtutils.c): the `DataType` that an argument's type stands for, or 0.
+    pub fn argument_datatype(&self, a: u64) -> u64 {
+        if self.is_datatype(a) {
+            return a;
+        }
+        if self.is_type_of(a) {
+            let t = self.mem.ld(a);
+            if t == self.bottom {
+                return self.known.typeofbottom;
+            }
+            if self.is_datatype(t) {
+                return t;
+            }
+            if self.is_typevar(t) {
+                return self.argument_datatype(self.mem.ld(t + 16));
+            }
+            if self.is_unionall(t) {
+                return self.argument_datatype(self.unwrap_unionall(t));
+            }
+            return 0;
+        }
+        if self.is_typevar(a) {
+            return self.argument_datatype(self.mem.ld(a + 16));
+        }
+        if self.is_unionall(a) {
+            return self.argument_datatype(self.mem.ld(a + 8));
+        }
+        if self.is_union(a) {
+            let (x, y) = (self.argument_datatype(self.mem.ld(a)), self.argument_datatype(self.mem.ld(a + 8)));
+            if x == 0 || y == 0 || self.type_name(x) != self.type_name(y) {
+                return 0;
+            }
+            return x;
+        }
+        0
+    }
+
+    /// `jl_method_def`: a new method from `svec(svec(types...), svec(typevars...), location)` and its code, in the next world.
+    pub fn method_def(&mut self, data: u64, table: u64, code: u64, module: u64) -> R<u64> {
+        if table != 0 && table != self.roots.method_table {
+            not_supported!("a method in a method table of its own");
+        }
+        let ok = self.svec_len(data) == 3 && self.tag(self.svec_ref(data, 0)) == self.known.svec && self.tag(self.svec_ref(data, 1)) == self.known.svec
+            && self.svec_len(self.svec_ref(data, 0)) > 0;
+        if !ok {
+            return Err(self.error("define_method: invalid argument data"));
+        }
+        if self.tag(code) != self.known.codeinfo {
+            not_supported!("a method whose code is an expression (a closure's method over a function of an outer scope)");
+        }
+        let atypes = self.svec_items(self.svec_ref(data, 0));
+        let tvars = self.svec_items(self.svec_ref(data, 1));
+        let location = self.svec_ref(data, 2);
+        let nargs = atypes.len();
+        let isva = self.is_vararg(atypes[nargs - 1]);
+        let ft = atypes[0];
+        if !self.is_type(ft) || (isva && nargs == 1) {
+            return Err(self.error("function type in method definition is not a type"));
+        }
+        let file = self.mem.ld(location + 8);
+        let file = if file != 0 && self.tag(file) == self.known.symbol { file } else { self.sym("") };
+        let line = self.mem.ld(location);
+
+        let kwcall = self.kwcall_type()?;
+        let named = self.argument_datatype(if ft == kwcall && nargs >= 3 { atypes[2] } else { ft });
+        let name = self.mem.ld(self.type_name(if named == 0 { self.known.any } else { named }) + 16);
+        let (name_text, file_text, line_number) = (self.symbol_text(name), self.symbol_text(file), line as u32 as i32);
+
+        let slots = self.vector_items(self.mem.ld(code + 32));
+        let mut i = 0;
+        while i < nargs {
+            let mut t = atypes[i];
+            if self.is_vararg(t) {
+                if i < nargs - 1 {
+                    return Err(self.argument_error(&format!("Vararg on non-final argument in method definition for {} at {}:{}", name_text, file_text, line_number)));
+                }
+                t = self.vararg_type(t);
+            }
+            if !(self.is_type(t) || self.is_typevar(t) || self.is_vararg(t)) || t == self.bottom {
+                let arg = self.symbol_text(slots[i]);
+                let which = if arg == "#unused#" { format!("number {}", i) } else { arg };
+                return Err(self.argument_error(&format!("invalid type for argument {} in method definition for {} at {}:{}", which, name_text, file_text, line_number)));
+            }
+            i += 1;
+        }
+        let mut sig = self.tuple_type(&atypes)?;
+        if !self.is_datatype(sig) {
+            return Err(self.error("invalid type in method definition (Union{})"));
+        }
+        let mut i = tvars.len();
+        while i > 0 {
+            i -= 1;
+            if !self.is_typevar(tvars[i]) {
+                let v = self.unbox(tvars[i]);
+                return Err(self.type_error("method signature", self.known.typevar, v));
+            }
+            if !self.has_typevar(sig, tvars[i]) {
+                let var = self.symbol_text(self.mem.ld(tvars[i]));
+                self.warn(&format!("WARNING: method definition for {} at {}:{} declares type variable {} but does not use it.\n", name_text, file_text, line_number, var));
+            }
+            sig = self.unionall(tvars[i], sig)?;
+        }
+        if self.has_free_typevars(sig) {
+            return Err(self.argument_error(&format!("method definition for {} at {}:{} has free type variables", name_text, file_text, line_number)));
+        }
+        if self.may_be_builtin(ft)? {
+            return Err(self.error(&format!("cannot add methods to builtin function `{}`", name_text)));
+        }
+
+        let m = self.mem.alloc(self.known.method, 192);
+        let empty = self.roots.empty_svec;
+        self.mem.st(m, name);
+        self.mem.st(m + 8, module);
+        self.mem.st(m + 16, file);
+        self.mem.stn(m + 24, 4, line);
+        self.mem.st(m + 48, sig);
+        self.mem.st(m + 56, empty);
+        self.mem.st(m + 152, self.roots.nothing);
+        self.mem.stn(m + 168, 4, nargs as u64);
+        self.mem.set_byte(m + 184, isva as u8);
+        self.mem.set_byte(m + 189, 255);
+        self.set_source(m, code, module)?;
+        self.world += 1;
+        self.mem.st(m + 40, self.world);
+        self.add_method(m)?;
+        self.method_added(m);
+        self.update_max_args(self.mem.ld(m + 48))?;
+        Ok(m)
+    }
+
+    /// Whether a function type meets `Core.Builtin` (`!jl_has_empty_intersection(ft, jl_builtin_type)`): no methods may be added to it.
+    fn may_be_builtin(&mut self, t: u64) -> R<bool> {
+        if self.is_union(t) {
+            return Ok(self.may_be_builtin(self.mem.ld(t))? || self.may_be_builtin(self.mem.ld(t + 8))?);
+        }
+        if self.is_type_of(t) {
+            return Ok(false);
+        }
+        let d = self.unwrap_unionall(t);
+        if self.is_typevar(d) {
+            return self.may_be_builtin(self.mem.ld(d + 16));
+        }
+        if !self.is_datatype(d) {
+            return Ok(false);
+        }
+        Ok(d == self.known.any || d == self.known.function || self.subtype(d, self.known.builtin)?)
+    }
+
+    /// The parts of `jl_method_set_source` that a run can see: the code itself, and a generated function's generator.
+    fn set_source(&mut self, m: u64, code: u64, module: u64) -> R<()> {
+        let body = self.vector_items(self.mem.ld(code));
+        let mut only = false;
+        let nargs = self.mem.ld(m + 168) as u32 as u64;
+        // which arguments the body calls (only the first eight count), and which it asks not to specialize on
+        let flags = self.mem.ld(self.mem.ld(code + 40));
+        let mut called = 0;
+        let mut j = 1;
+        while j < nargs && j <= 8 {
+            if self.mem.byte(flags + j) & 64 != 0 {
+                called |= 1 << (j - 1);
+            }
+            j += 1;
+        }
+        self.mem.stn(m + 172, 4, called);
+        let mut broad = 0u64;
+        for s in &body {
+            if self.tag(*s) != self.known.expr || self.symbol_text(self.mem.ld(*s)) != "meta" {
+                continue;
+            }
+            let args = self.vector_items(self.mem.ld(*s + 8));
+            if args.len() == 0 || self.tag(args[0]) != self.known.symbol {
+                continue;
+            }
+            let what = self.symbol_text(args[0]);
+            if what == "nospecialize" || what == "specialize" {
+                let sets = what == "nospecialize";
+                if args.len() == 1 {
+                    broad = if sets { 0xffff_ffff } else { 0 };
+                }
+                for a in &args[1..] {
+                    if self.tag(*a) != self.known.slotnumber && self.tag(*a) != self.known.argument {
+                        continue;
+                    }
+                    let slot = self.mem.ld(*a);
+                    if slot < 2 {
+                        continue;
+                    }
+                    if slot > nargs {
+                        return Err(self.error(&format!("@{} annotation applied to a non-argument", what)));
+                    }
+                    if slot - 2 < 32 {
+                        let bit = 1u64 << (slot - 2);
+                        broad = if sets { broad | bit } else { broad & !bit };
+                    }
+                }
+            } else if what == "generated" && args.len() == 2 {
+                if self.mem.ld(m + 112) != 0 {
+                    return Err(self.error("duplicate @generated function body"));
+                }
+                let g = self.eval_simple(args[1], module, &[])?;
+                let g = self.boxed(g);
+                self.mem.st(m + 112, g);
+            } else if what == "generated_only" && args.len() == 1 {
+                only = true;
+            } else if what == "nkw" && args.len() == 2 {
+                let n = self.unbox(args[1]).w;
+                self.mem.stn(m + 180, 4, n);
+            }
+        }
+        self.mem.stn(m + 176, 4, broad);
+        // jl_compress_argnames: the slots' names, each ended by a zero byte
+        let mut names = Vec::new();
+        for s in self.vector_items(self.mem.ld(code + 32)) {
+            names.extend_from_slice(&self.symbol_bytes(s));
+            names.push(0);
+        }
+        let names = self.string(&names);
+        self.mem.st(m + 72, names.w);
+        // the code says itself how many arguments it has: inference reads it there
+        self.mem.set_byte(code + 116, self.mem.byte(m + 184));
+        if self.mem.ld(code + 104) == 0 {
+            self.mem.st(code + 104, nargs);
+        }
+        // nospecializeinfer, constprop and purity, as the code says
+        self.mem.set_byte(m + 186, self.mem.byte(code + 115));
+        self.mem.set_byte(m + 188, self.mem.byte(code + 118));
+        let purity = self.mem.ldn(code + 120, 2);
+        self.mem.stn(m + 190, 2, purity);
+        if !only {
+            self.mem.st(m + 88, code);
+            self.mem.st(m + 96, self.mem.ld(code + 8));
+        }
+        Ok(())
+    }
+
+    /// `jl_interpret_toplevel_expr_in`, for what lowering leaves unevaluated in a definition: names, calls of builtins and of Julia
+    /// functions, `new`, and static parameters.
+    pub fn eval_simple(&mut self, x: u64, module: u64, sparams: &[u64]) -> R<Val> {
+        let t = self.tag(x);
+        if t == self.known.quotenode {
+            return Ok(self.unbox(self.mem.ld(x)));
+        }
+        if t == self.known.globalref || t == self.known.symbol {
+            let (m, name) = if t == self.known.symbol { (module, x) } else { (self.mem.ld(x), self.mem.ld(x + 8)) };
+            let m = self.obj(m);
+            return self.get_global(m, name, self.world);
+        }
+        if t != self.known.expr {
+            return Ok(self.unbox(x));
+        }
+        let head = self.symbol_text(self.mem.ld(x));
+        let args = self.vector_items(self.mem.ld(x + 8));
+        if head == "static_parameter" {
+            let i = self.mem.ld(args[0]) as usize;
+            if i == 0 || i > sparams.len() {
+                not_supported!("a static parameter in a definition's type");
+            }
+            return Ok(self.unbox(sparams[i - 1]));
+        }
+        if head != "call" && head != "new" {
+            not_supported!("the form `{}` in a definition", head);
+        }
+        let mut vals = Vec::with_capacity(args.len());
+        for a in &args {
+            vals.push(self.eval_simple(*a, module, sparams)?);
+        }
+        if head == "new" {
+            return self.construct(vals[0], &vals[1..]);
+        }
+        self.call_julia(vals[0], &vals[1..], self.world)
+    }
+
+    /// The type variables around a type, outermost first.
+    pub fn outer_vars(&self, t: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut t = t;
+        while self.is_unionall(t) {
+            out.push(self.mem.ld(t));
+            t = self.mem.ld(t + 8);
+        }
+        out
+    }
+
+    // ---- Top level
+
+    /// `jl_toplevel_eval_flex` for a form that is lowered already, or that needs no lowering.
+    pub fn toplevel_eval(&mut self, module: u64, x: Val) -> R<Val> {
+        if x.t == self.known.globalref {
+            let m = self.obj(self.mem.ld(x.w));
+            return self.get_global(m, self.mem.ld(x.w + 8), self.world);
+        }
+        if x.t == self.known.symbol {
+            let m = self.obj(module);
+            return self.get_global(m, x.w, self.world);
+        }
+        if x.t == self.known.linenumbernode {
+            return Ok(self.nothing());
+        }
+        if self.run.pure && x.t == self.known.expr {
+            let head = self.mem.ld(x.w);
+            if self.symbol_text(head) != "." {
+                return Err(self.error("eval cannot be used in a generated function"));
+            }
+        }
+        if x.t == self.known.quotenode {
+            return Ok(self.unbox(self.mem.ld(x.w)));
+        }
+        if x.t != self.known.expr {
+            return Ok(x);
+        }
+        let head = self.symbol_text(self.mem.ld(x.w));
+        let args = self.vector_items(self.mem.ld(x.w + 8));
+        match head.as_str() {
+            "thunk" => {
+                self.run.modules.push(module);
+                let r = self.run_thunk(args[0]);
+                self.run.modules.pop();
+                r
+            }
+            "toplevel" => {
+                let mut last = self.nothing();
+                for a in args {
+                    let v = self.unbox(a);
+                    last = self.toplevel_eval(module, v)?;
+                }
+                Ok(last)
+            }
+            "error" | "incomplete" => {
+                let e = self.unbox(args[0]);
+                if e.t == self.known.string {
+                    let text = format!("syntax: {}", self.text(e.w));
+                    return Err(self.error(&text));
+                }
+                Err(Stop::Throw(e))
+            }
+            "export" | "public" => {
+                for a in args {
+                    self.make_public(module, a, head == "export")?;
+                }
+                Ok(self.nothing())
+            }
+            "module" => {
+                if args.len() != 3 || self.tag(args[2]) != self.known.expr {
+                    return Err(self.error("syntax: malformed module expression"));
+                }
+                let std = self.unbox(args[0]).w == 1;
+                let m = self.begin_module(module, args[1], std, b"none", 0)?;
+                let body = self.vector_items(self.mem.ld(args[2] + 8));
+                for a in body {
+                    let v = self.unbox(a);
+                    self.toplevel_eval(m, v)?;
+                }
+                self.end_module(m)?;
+                Ok(self.obj(m))
+            }
+            _ => {
+                let loc = {
+                    let file = self.symbol_val("none");
+                    let line = self.int(0);
+                    self.new_struct(self.known.linenumbernode, &[line, file])?
+                };
+                let m = self.obj(module);
+                let r = self.lower(m, x, u64::MAX, true, loc)?;
+                let y = self.unbox(self.svec_ref(r.w, 0));
+                if y.t == self.known.expr && y.w == x.w {
+                    not_supported!("the form `{}` at top level", head);
+                }
+                self.toplevel_eval(module, y)
+            }
+        }
+    }
+
+    /// `jl_begin_new_module`
+    pub fn begin_module(&mut self, parent: u64, name: u64, std: bool, file: &[u8], line: u64) -> R<u64> {
+        let m = self.new_module(name, parent, !std, std)?;
+        let file = self.symbol(file);
+        self.mem.st(m + 32, file);
+        self.mem.stn(m + 40, 4, line);
+        self.mem.st(m + 64, self.mem.ld(parent + 64));
+        self.mem.st(m + 72, self.mem.ld(parent + 72));
+        if std {
+            self.own_eval(m)?;
+        }
+        let b = self.module_binding(parent, name);
+        let new_world = self.world + 1;
+        let p = self.declare_constant(b, m, crate::modules::CONST, new_world)?;
+        if self.mem.ld(p + 8) == new_world {
+            self.world = new_world;
+        }
+        self.host.open_modules.push(m);
+        Ok(m)
+    }
+
+    /// A module's own `include` and `eval`.
+    pub fn own_eval(&mut self, m: u64) -> R<()> {
+        for (owner, maker, called) in [(self.roots.base, "IncludeInto", "include"), (self.roots.core, "EvalInto", "eval")] {
+            let s = self.sym(maker);
+            let o = self.obj(owner);
+            let t = self.get_global(o, s, self.world)?;
+            let v = self.new_struct(t.w, &[Val { t: self.known.module, w: m }])?;
+            let v = self.boxed(v);
+            let s = self.sym(called);
+            let b = self.module_binding(m, s);
+            self.set_initial_constant(b, v);
+        }
+        Ok(())
+    }
+
+    /// `jl_end_new_module`: once the outermost open module is done, `__init__` runs for it and those inside it, in the order they ended.
+    pub fn end_module(&mut self, m: u64) -> R<()> {
+        self.host.open_modules.pop();
+        self.host.ended_modules.push(m);
+        if self.host.open_modules.len() > 0 {
+            return Ok(());
+        }
+        let list = std::mem::take(&mut self.host.ended_modules);
+        for m in list {
+            let s = self.sym("__init__");
+            let b = match self.find_binding(m, s) {
+                Some(b) => b,
+                None => continue,
+            };
+            let f = match self.binding_value(b, self.world)? {
+                Some(f) => f,
+                None => continue,
+            };
+            match self.call_julia(f, &[], self.world) {
+                Ok(_) => {}
+                Err(Stop::Throw(_)) => not_supported!("an error in a module's __init__"),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// `jl_module_names`
+    pub fn module_names(&mut self, m: u64, all: bool, imported: bool, usings: bool, world: u64) -> R<Val> {
+        let mut names = Vec::new();
+        let main = m == self.roots.main;
+        for b in self.svec_items(self.mem.ld(m + 16)) {
+            if b == 0 || b == self.roots.nothing {
+                break;
+            }
+            let name = self.binding_name(b);
+            let text = self.symbol_bytes(name);
+            let hidden = text.len() > 0 && text[0] == b'#';
+            let main_public = main && text != b"eval" && text != b"include";
+            let public = self.mem.ld(b + 32) & 4 != 0;
+            let (p, gap) = self.present(b, world);
+            let p = if p == 0 && usings { self.partition(b, world)? } else { p };
+            let flags = if p == 0 { gap.flags } else { self.mem.ld(p + 32) };
+            let exported = flags & 0x90 != 0;
+            if p == 0 {
+                if !public && !exported {
+                    continue;
+                }
+            } else {
+                use crate::modules::{CONST, CONST_IMPORT, DECLARED, EXPLICIT, GLOBAL, IMPORTED};
+                let kind = flags & 15;
+                let own = kind == GLOBAL || kind == CONST || kind == DECLARED;
+                if !public && !exported && !(imported && (kind == CONST_IMPORT || kind == IMPORTED)) && !(usings && kind == EXPLICIT) && !(own && (all || main_public)) {
+                    continue;
+                }
+            }
+            if !all && (flags & 0x120 != 0 || hidden) {
+                continue;
+            }
+            names.push(name);
+        }
+        if usings {
+            not_supported!("names(m; usings = true)");
+        }
+        let v = self.new_vector(self.known.symbol, names.len() as u64)?;
+        let data = self.mem.ld(v);
+        let mut i = 0;
+        while i < names.len() {
+            self.mem.st(data + 8 * i as u64, names[i]);
+            i += 1;
+        }
+        Ok(self.obj(v))
+    }
+}

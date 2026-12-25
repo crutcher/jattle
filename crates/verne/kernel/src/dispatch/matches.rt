@@ -1,0 +1,368 @@
+//! Every method that calls of a tuple type may reach, without those that can never be chosen: `ml_matches` and what it sorts with
+//! (gf.c). The methods come in the order in which the walk through the method table finds them (typemap.rt). The sort begins with
+//! the first, and goes from each method to those that are more specific, in the order in which its `interferences` have them; so two
+//! that no rule orders stand as C has them.
+
+use std::collections::HashMap;
+use super::typemap::NO_LOSERS;
+use crate::kernel::{K, R};
+
+#[derive(Clone, Copy)]
+pub struct Found {
+    pub method: u64,
+    /// The part of the question's type that the method takes.
+    pub types: u64,
+    pub sparams: u64,
+    /// Whether the method takes all of it.
+    pub covers: bool,
+}
+
+struct Order {
+    t: Vec<Found>,
+    /// For each match, the others among its method's interferences, in their order: they meet it, and it isn't more specific.
+    near: Vec<Vec<usize>>,
+    /// Whether the match's method is more specific than some other method at all (no `METHOD_SIG_NO_LOSERS`).
+    wins: Vec<bool>,
+    /// Whether its method is more specific than every method that it meets.
+    best: Vec<bool>,
+    /// 0 unseen, 1 done, else 1 + its depth.
+    visited: Vec<usize>,
+    stack: Vec<usize>,
+    result: Vec<usize>,
+    limit: Option<usize>,
+    keep_ambiguous: bool,
+    ambiguity: bool,
+    minmax: Option<usize>,
+}
+
+/// More matches than the limit.
+struct TooMany;
+
+impl Order {
+    fn new(k: &K, t: Vec<Found>, limit: i32, keep_ambiguous: bool) -> Order {
+        let n = t.len();
+        let mut number = HashMap::with_capacity(n);
+        for (i, m) in t.iter().enumerate() {
+            number.insert(m.method, i);
+        }
+        let (mut near, mut wins, mut best) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        for m in &t {
+            let set = k.interferences(m.method);
+            best.push(set.len() == 0);
+            wins.push(k.mem.byte(m.method + 28) & NO_LOSERS == 0);
+            near.push(set.iter().filter_map(|x| number.get(x).copied()).collect());
+        }
+        Order {
+            t,
+            near,
+            wins,
+            best,
+            visited: vec![0; n],
+            stack: Vec::new(),
+            result: Vec::new(),
+            limit: if limit < 0 { None } else { Some(limit as usize) },
+            keep_ambiguous,
+            ambiguity: false,
+            minmax: None,
+        }
+    }
+
+    fn sig(&self, k: &K, i: usize) -> u64 {
+        k.mem.ld(self.t[i].method + 48)
+    }
+
+    /// `method_in_interferences(j, i)`: the two meet, and i isn't more specific than j.
+    fn interferes(&self, i: usize, j: usize) -> bool {
+        self.near[i].contains(&j)
+    }
+
+    /// `method_morespecific_recorded`: they meet, and i is more specific than j.
+    fn beats(&self, i: usize, j: usize) -> bool {
+        i != j && self.interferes(j, i) && !self.interferes(i, j)
+    }
+
+    /// `union_of_sigs_covers`
+    fn union_covers(&self, k: &mut K, types: u64, list: &[usize]) -> R<bool> {
+        if list.len() == 0 {
+            return Ok(false);
+        }
+        let mut sigs = Vec::new();
+        for i in list {
+            sigs.push(self.sig(k, *i));
+        }
+        let u = k.union_of(&sigs)?;
+        k.subtype(types, u)
+    }
+
+    /// `check_blocker_transfer`: whether the covers keep `s` from being chosen wherever the match with `types` did.
+    fn blocker_transfers(&self, k: &mut K, types: u64, s: usize, covers: &[usize]) -> R<bool> {
+        if !covers.iter().any(|c| self.beats(s, *c)) {
+            return Ok(true);
+        }
+        let region = k.intersect(types, self.t[s].types)?;
+        if region == k.bottom {
+            return Ok(true);
+        }
+        let blockers: Vec<usize> = covers.iter().copied().filter(|c| self.interferes(s, *c)).collect();
+        self.union_covers(k, region, &blockers)
+    }
+
+    /// `check_dominance_transfer`: whether match `d` can go because the covers, more specific and over all of its part, do for all
+    /// others what it did.
+    fn dominance_transfers(&self, k: &mut K, d: usize, covers: &[usize]) -> R<bool> {
+        let types = self.t[d].types;
+        for &s in &self.near[d] {
+            // those that d was unordered with
+            if self.interferes(s, d) && !self.blocker_transfers(k, types, s, covers)? {
+                return Ok(false);
+            }
+        }
+        if !self.wins[d] {
+            return Ok(true);
+        }
+        let mut s = 0;
+        while s < self.t.len() {
+            if self.wins[s] && self.beats(d, s) && !self.blocker_transfers(k, types, s, covers)? {
+                return Ok(false);
+            }
+            s += 1;
+        }
+        Ok(true)
+    }
+
+    /// `check_interferences_covers`: whether more specific methods take all of match m, so that it can go.
+    fn covered(&mut self, k: &mut K, m: usize) -> R<bool> {
+        let types = self.t[m].types;
+        let prove = self.keep_ambiguous || !self.ambiguity;
+        let mut unsure = false;
+        let mut probed = None;
+        if let Some(x) = self.minmax {
+            if self.beats(x, m) && k.subtype(types, self.sig(k, x))? {
+                probed = Some(x);
+                if !prove || self.dominance_transfers(k, m, &[x])? {
+                    return Ok(true);
+                }
+                unsure = true;
+            }
+        }
+        let mut covers = Vec::new();
+        for &j in &self.near[m] {
+            // `admissible_cover`: more specific, and its own place settled
+            if !self.wins[j] || self.interferes(j, m) || self.visited[j] != 1 {
+                continue;
+            }
+            covers.push(j);
+            if probed != Some(j) && k.subtype(types, self.sig(k, j))? {
+                if !prove || self.dominance_transfers(k, m, &[j])? {
+                    return Ok(true);
+                }
+                unsure = true;
+            }
+        }
+        if covers.len() > 1 && self.union_covers(k, types, &covers)? {
+            if !prove || self.dominance_transfers(k, m, &covers)? {
+                return Ok(true);
+            }
+            unsure = true;
+        }
+        if unsure {
+            self.ambiguity = true;
+            return Ok(!self.keep_ambiguous);
+        }
+        Ok(false)
+    }
+
+    /// `check_fully_ambiguous`
+    fn fully_ambiguous(&mut self, k: &mut K, m: usize) -> R<bool> {
+        if self.keep_ambiguous && self.ambiguity {
+            return Ok(false);
+        }
+        let types = self.t[m].types;
+        for &other in &self.near[m] {
+            if !self.interferes(other, m) {
+                continue;
+            }
+            if !self.ambiguity {
+                let mut region = k.intersect(types, self.sig(k, other))?;
+                if region != k.bottom {
+                    region = k.intersect(region, self.t[other].types)?;
+                }
+                if region != k.bottom {
+                    region = k.intersect(region, self.sig(k, m))?;
+                }
+                if region == k.bottom {
+                    continue;
+                }
+                self.ambiguity = true;
+            }
+            if self.keep_ambiguous {
+                break;
+            }
+            if k.subtype(types, self.sig(k, other))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `sort_mlmatches`: visits all that are more specific than match i first, and then puts it out (Tarjan's strongly connected
+    /// components). The answer is the least depth of a cycle that i is in, or 0.
+    fn visit(&mut self, k: &mut K, i: usize) -> R<Result<usize, TooMany>> {
+        if self.visited[i] != 0 {
+            return Ok(Ok(self.visited[i] - 1));
+        }
+        self.stack.push(i);
+        let depth = self.stack.len();
+        self.visited[i] = 1 + depth;
+        let mut cycle = depth;
+        let mut j = 0;
+        while j < self.near[i].len() {
+            let other = self.near[i][j];
+            j += 1;
+            let seen = self.visited[other];
+            if !self.wins[other] || other == i || seen == 1 || seen != 0 && seen - 1 >= cycle || self.interferes(other, i) {
+                continue;
+            }
+            let c = match self.visit(k, other)? {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(e)),
+            };
+            if c != 0 && c < cycle {
+                cycle = c;
+            }
+        }
+        if self.covered(k, i)? || self.fully_ambiguous(k, i)? {
+            self.visited[i] = 1;
+            if self.stack.len() == depth {
+                self.stack.pop();
+                return Ok(Ok(0));
+            }
+        }
+        if cycle != depth {
+            return Ok(Ok(cycle));
+        }
+        let group = self.stack[depth - 1..].to_vec();
+        let mut left = 0;
+        for g in &group {
+            if self.visited[*g] != 1 {
+                left += 1;
+            }
+        }
+        if left > 1 {
+            self.ambiguity = true;
+        }
+        for g in &group {
+            if self.visited[*g] != 1 {
+                self.visited[*g] = 1;
+                if let Some(l) = self.limit {
+                    if self.result.len() >= l {
+                        return Ok(Err(TooMany));
+                    }
+                }
+                self.result.push(*g);
+            }
+        }
+        self.stack.truncate(depth - 1);
+        Ok(Ok(0))
+    }
+
+    /// The first part of `sort_method_matches`: the most specific among the methods that take the whole question, and whether it
+    /// is more specific than all others too.
+    fn find_minmax(&mut self) -> bool {
+        let n = self.t.len();
+        let mut any = false;
+        let mut i = 0;
+        while i < n && self.minmax.is_none() {
+            if self.t[i].covers {
+                any = true;
+                if self.best[i] {
+                    self.minmax = Some(i);
+                    return true;
+                }
+                let mut best = true;
+                let mut j = 0;
+                while j < n && best {
+                    best = i == j || !self.t[j].covers || self.beats(i, j);
+                    j += 1;
+                }
+                if best {
+                    self.minmax = Some(i);
+                }
+            }
+            i += 1;
+        }
+        if !any {
+            return false;
+        }
+        i = 0;
+        while i < n {
+            if !self.t[i].covers {
+                let less = match self.minmax {
+                    Some(m) => self.beats(m, i),
+                    None => false,
+                };
+                if !less {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        self.minmax.is_some()
+    }
+}
+
+impl K {
+    /// `sort_method_matches`: the matches in the order of the choice, without those that can never be chosen, and whether some calls
+    /// are ambiguous; `None` if there are more than `limit` (below zero: no limit).
+    pub fn sort_found(&mut self, found: Vec<Found>, limit: i32, keep_ambiguous: bool, need_ambiguity: bool) -> R<Option<(Vec<Found>, bool)>> {
+        let n = found.len();
+        if n <= 1 {
+            return Ok(Some((found, false)));
+        }
+        let mut o = Order::new(self, found, limit, keep_ambiguous);
+        let all = o.find_minmax();
+        if o.minmax.is_some() && limit == 0 {
+            return Ok(None);
+        }
+        if let Some(m) = o.minmax {
+            if all {
+                return Ok(Some((vec![o.t[m]], false)));
+            }
+            o.visited[m] = 1;
+            if let Some(l) = o.limit {
+                o.limit = Some(l - 1);
+            }
+        }
+        o.ambiguity = !need_ambiguity;
+        let mut i = 0;
+        while i < n {
+            if let Err(_) = o.visit(self, i)? {
+                return Ok(None);
+            }
+            i += 1;
+        }
+        let mut out = Vec::new();
+        for i in &o.result {
+            out.push(o.t[*i]);
+        }
+        if let Some(m) = o.minmax {
+            out.push(o.t[m]);
+        }
+        Ok(Some((out, o.ambiguity)))
+    }
+
+    /// `ml_matches` for `jl_matching_methods`: the methods that calls of this tuple type may reach.
+    pub fn find_matches(&mut self, types: u64, limit: i32, keep_ambiguous: bool, need_ambiguity: bool, world: u64) -> R<Option<(Vec<Found>, bool)>> {
+        let found = match self.walk_matches(types, limit, keep_ambiguous, world)? {
+            Some(l) => l,
+            None => return Ok(None),
+        };
+        let r = self.sort_found(found, limit, keep_ambiguous, need_ambiguity)?;
+        if let Some((l, _)) = &r {
+            if limit >= 0 && l.len() > limit as usize {
+                return Ok(None);
+            }
+        }
+        Ok(r)
+    }
+}

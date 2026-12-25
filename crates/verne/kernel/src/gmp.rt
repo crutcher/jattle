@@ -1,0 +1,1287 @@
+//! GMP's integer functions that `Base.GMP` calls, after the GMP manual: schoolbook algorithms on magnitudes.
+//!
+//! An `mpz_t` is the address of a `BigInt`: `alloc::Cint, size::Cint, d::Ptr{Limb}`. The sign of `size` is the number's, its
+//! magnitude the count of limbs, and the top one of those isn't zero. Limbs above them hold anything. Every function reads its
+//! operands whole before it writes a result, so a result may be an operand.
+
+use crate::cfuncs::C;
+use crate::kernel::{K, R};
+use crate::mem::Val;
+use crate::not_supported;
+
+/// The longest number that is made: 2^25 limbs, a quarter of a gigabyte. GMP would go on to 2^31 and then fail.
+const MOST_LIMBS: u64 = 1 << 25;
+
+// ---- Magnitudes: limbs, least significant first, with no zero at the top
+
+fn trim(a: &mut Vec<u64>) {
+    while a.len() > 0 && a[a.len() - 1] == 0 {
+        a.pop();
+    }
+}
+
+fn zeros(n: usize) -> Vec<u64> {
+    let mut out = Vec::with_capacity(n);
+    out.resize(n, 0);
+    out
+}
+
+fn copy_of(a: &[u64]) -> Vec<u64> {
+    a.to_vec()
+}
+
+fn small(x: u64) -> Vec<u64> {
+    let mut out = Vec::new();
+    if x != 0 {
+        out.push(x);
+    }
+    out
+}
+
+fn limb(a: &[u64], i: usize) -> u64 {
+    if i < a.len() { a[i] } else { 0 }
+}
+
+fn bit_length(a: &[u64]) -> u64 {
+    if a.len() == 0 {
+        return 0;
+    }
+    64 * a.len() as u64 - a[a.len() - 1].leading_zeros() as u64
+}
+
+fn compare(a: &[u64], b: &[u64]) -> i32 {
+    if a.len() != b.len() {
+        return if a.len() < b.len() { -1 } else { 1 };
+    }
+    let mut i = a.len();
+    while i > 0 {
+        i -= 1;
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 };
+        }
+    }
+    0
+}
+
+fn add_mag(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() };
+    let mut out = Vec::with_capacity(n + 1);
+    let mut carry = 0u128;
+    let mut i = 0;
+    while i < n {
+        let s = limb(a, i) as u128 + limb(b, i) as u128 + carry;
+        out.push(s as u64);
+        carry = s >> 64;
+        i += 1;
+    }
+    if carry != 0 {
+        out.push(1);
+    }
+    out
+}
+
+/// `a - b`, where `a` isn't the smaller one.
+fn sub_mag(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(a.len());
+    let mut borrow = 0u64;
+    let mut i = 0;
+    while i < a.len() {
+        let y = limb(b, i);
+        let d = a[i].wrapping_sub(y);
+        let e = d.wrapping_sub(borrow);
+        borrow = if a[i] < y || d < borrow { 1 } else { 0 };
+        out.push(e);
+        i += 1;
+    }
+    trim(&mut out);
+    out
+}
+
+fn mul_mag(a: &[u64], b: &[u64]) -> Vec<u64> {
+    if a.len() == 0 || b.len() == 0 {
+        return Vec::new();
+    }
+    let mut out = zeros(a.len() + b.len());
+    let mut i = 0;
+    while i < a.len() {
+        let x = a[i] as u128;
+        let mut carry = 0u128;
+        let mut j = 0;
+        while j < b.len() {
+            let s = x * b[j] as u128 + out[i + j] as u128 + carry;
+            out[i + j] = s as u64;
+            carry = s >> 64;
+            j += 1;
+        }
+        out[i + b.len()] = carry as u64;
+        i += 1;
+    }
+    trim(&mut out);
+    out
+}
+
+/// `a * m + c`, in place.
+fn mul_add_small(a: &mut Vec<u64>, m: u64, c: u64) {
+    let mut carry = c as u128;
+    let mut i = 0;
+    while i < a.len() {
+        let s = a[i] as u128 * m as u128 + carry;
+        a[i] = s as u64;
+        carry = s >> 64;
+        i += 1;
+    }
+    if carry != 0 {
+        a.push(carry as u64);
+    }
+    trim(a);
+}
+
+/// Divides `a` by `d`, not zero, in place, and gives the remainder.
+fn div_small(a: &mut Vec<u64>, d: u64) -> u64 {
+    let mut r = 0u128;
+    let mut i = a.len();
+    while i > 0 {
+        i -= 1;
+        let x = (r << 64) | a[i] as u128;
+        a[i] = (x / d as u128) as u64;
+        r = x % d as u128;
+    }
+    trim(a);
+    r as u64
+}
+
+fn shift_left(a: &[u64], n: u64) -> Vec<u64> {
+    if a.len() == 0 {
+        return Vec::new();
+    }
+    let whole = (n / 64) as usize;
+    let part = (n % 64) as u32;
+    let mut out = zeros(a.len() + whole + 1);
+    let mut i = 0;
+    while i < a.len() {
+        out[i + whole] |= a[i] << part;
+        if part != 0 {
+            out[i + whole + 1] = a[i] >> (64 - part);
+        }
+        i += 1;
+    }
+    trim(&mut out);
+    out
+}
+
+fn shift_right(a: &[u64], n: u64) -> Vec<u64> {
+    if n / 64 >= a.len() as u64 {
+        return Vec::new();
+    }
+    let whole = (n / 64) as usize;
+    let part = (n % 64) as u32;
+    let mut out = Vec::with_capacity(a.len() - whole);
+    let mut i = whole;
+    while i < a.len() {
+        let mut x = a[i] >> part;
+        if part != 0 {
+            x |= limb(a, i + 1) << (64 - part);
+        }
+        out.push(x);
+        i += 1;
+    }
+    trim(&mut out);
+    out
+}
+
+/// Whether one of the `n` lowest bits is set.
+fn low_bits(a: &[u64], n: u64) -> bool {
+    let mut i = 0;
+    while i < a.len() && 64 * (i as u64) < n {
+        let left = n - 64 * i as u64;
+        let mask = if left >= 64 { u64::MAX } else { (1u64 << left) - 1 };
+        if a[i] & mask != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Quotient and remainder of magnitudes, `b` not zero: Knuth's algorithm D (The Art of Computer Programming, 4.3.1).
+fn divide(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
+    if compare(a, b) < 0 {
+        return (Vec::new(), copy_of(a));
+    }
+    if b.len() == 1 {
+        let mut q = copy_of(a);
+        let r = div_small(&mut q, b[0]);
+        return (q, small(r));
+    }
+    let n = b.len();
+    let m = a.len() - n;
+    // D1: shift both until the divisor's top bit is set
+    let shift = b[n - 1].leading_zeros() as u64;
+    let v = shift_left(b, shift);
+    let mut u = shift_left(a, shift);
+    u.resize(a.len() + 1, 0);
+    let mut q = zeros(m + 1);
+    let base = 1u128 << 64;
+    let mut j = m + 1;
+    while j > 0 {
+        j -= 1;
+        // D3: a guess from the top limbs, at most one too big after the correction
+        let top = ((u[j + n] as u128) << 64) | u[j + n - 1] as u128;
+        let mut guess = top / v[n - 1] as u128;
+        let mut rest = top % v[n - 1] as u128;
+        while guess >= base || guess * v[n - 2] as u128 > (rest << 64) + u[j + n - 2] as u128 {
+            guess -= 1;
+            rest += v[n - 1] as u128;
+            if rest >= base {
+                break;
+            }
+        }
+        // D4: subtract guess * v
+        let g = guess as u64;
+        let mut carry = 0u128;
+        let mut borrow = 0u64;
+        let mut i = 0;
+        while i < n {
+            let p = g as u128 * v[i] as u128 + carry;
+            carry = p >> 64;
+            let y = p as u64;
+            let x = u[j + i];
+            let d = x.wrapping_sub(y);
+            let e = d.wrapping_sub(borrow);
+            borrow = if x < y || d < borrow { 1 } else { 0 };
+            u[j + i] = e;
+            i += 1;
+        }
+        let x = u[j + n];
+        let y = carry as u64;
+        let d = x.wrapping_sub(y);
+        let negative = x < y || d < borrow;
+        u[j + n] = d.wrapping_sub(borrow);
+        q[j] = g;
+        // D6: it was one too big: add v back
+        if negative {
+            q[j] = g - 1;
+            let mut c = 0u128;
+            let mut k = 0;
+            while k < n {
+                let s = u[j + k] as u128 + v[k] as u128 + c;
+                u[j + k] = s as u64;
+                c = s >> 64;
+                k += 1;
+            }
+            u[j + n] = u[j + n].wrapping_add(c as u64);
+        }
+    }
+    trim(&mut q);
+    u.truncate(n);
+    trim(&mut u);
+    (q, shift_right(&u, shift))
+}
+
+fn gcd_mag(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut x = copy_of(a);
+    let mut y = copy_of(b);
+    while y.len() != 0 {
+        let (_, r) = divide(&x, &y);
+        x = y;
+        y = r;
+    }
+    x
+}
+
+/// The floor of the square root: Newton's steps from a power of two that isn't below it.
+fn root_mag(a: &[u64]) -> Vec<u64> {
+    if a.len() == 0 {
+        return Vec::new();
+    }
+    let one = small(1);
+    let mut x = shift_left(&one, (bit_length(a) + 1) / 2);
+    loop {
+        let (q, _) = divide(a, &x);
+        let y = shift_right(&add_mag(&x, &q), 1);
+        if compare(&y, &x) >= 0 {
+            return x;
+        }
+        x = y;
+    }
+}
+
+// ---- Signed numbers
+
+pub struct Z {
+    neg: bool,
+    mag: Vec<u64>,
+}
+
+fn signed(neg: bool, mag: Vec<u64>) -> Z {
+    let neg = neg && mag.len() != 0;
+    Z { neg, mag }
+}
+
+fn of_unsigned(x: u64) -> Z {
+    Z { neg: false, mag: small(x) }
+}
+
+fn of_signed(x: i64) -> Z {
+    let m = if x < 0 { 0u64.wrapping_sub(x as u64) } else { x as u64 };
+    signed(x < 0, small(m))
+}
+
+fn sign_of(a: &Z) -> i32 {
+    if a.mag.len() == 0 { 0 } else if a.neg { -1 } else { 1 }
+}
+
+fn negated(a: &Z) -> Z {
+    signed(!a.neg, copy_of(&a.mag))
+}
+
+fn add(a: &Z, b: &Z) -> Z {
+    if a.neg == b.neg {
+        signed(a.neg, add_mag(&a.mag, &b.mag))
+    } else if compare(&a.mag, &b.mag) >= 0 {
+        signed(a.neg, sub_mag(&a.mag, &b.mag))
+    } else {
+        signed(b.neg, sub_mag(&b.mag, &a.mag))
+    }
+}
+
+fn sub(a: &Z, b: &Z) -> Z {
+    add(a, &negated(b))
+}
+
+fn mul(a: &Z, b: &Z) -> Z {
+    signed(a.neg != b.neg, mul_mag(&a.mag, &b.mag))
+}
+
+/// Which way a division rounds its quotient; the remainder is what makes `a = q*b + r`.
+const TRUNCATE: u32 = 0;
+const FLOOR: u32 = 1;
+const CEILING: u32 = 2;
+
+/// Division by a number that isn't zero.
+fn quotient_remainder(a: &Z, b: &Z, how: u32) -> (Z, Z) {
+    let (q, r) = divide(&a.mag, &b.mag);
+    let q = signed(a.neg != b.neg, q);
+    let r = signed(a.neg, r);
+    if r.mag.len() != 0 {
+        if how == FLOOR && r.neg != b.neg {
+            return (sub(&q, &of_unsigned(1)), add(&r, b));
+        }
+        if how == CEILING && r.neg == b.neg {
+            return (add(&q, &of_unsigned(1)), sub(&r, b));
+        }
+    }
+    (q, r)
+}
+
+/// `a`'s two's complement in `n` limbs, more than its magnitude has.
+fn twos(a: &Z, n: usize) -> Vec<u64> {
+    let mut out = zeros(n);
+    let mut i = 0;
+    let mut carry = 1u64;
+    while i < n {
+        let x = limb(&a.mag, i);
+        if a.neg {
+            out[i] = (!x).wrapping_add(carry);
+            carry = if carry == 1 && x == 0 { 1 } else { 0 };
+        } else {
+            out[i] = x;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The number whose two's complement these limbs are, the top bit for the sign.
+fn of_twos(mut w: Vec<u64>) -> Z {
+    let neg = w.len() != 0 && w[w.len() - 1] >> 63 != 0;
+    if neg {
+        let mut i = 0;
+        let mut carry = 1u64;
+        while i < w.len() {
+            let x = (!w[i]).wrapping_add(carry);
+            carry = if carry == 1 && x == 0 { 1 } else { 0 };
+            w[i] = x;
+            i += 1;
+        }
+    }
+    trim(&mut w);
+    signed(neg, w)
+}
+
+const AND: u32 = 0;
+const IOR: u32 = 1;
+const XOR: u32 = 2;
+
+fn logical(a: &Z, b: &Z, what: u32) -> Z {
+    let n = 1 + if a.mag.len() > b.mag.len() { a.mag.len() } else { b.mag.len() };
+    let x = twos(a, n);
+    let y = twos(b, n);
+    let mut out = zeros(n);
+    let mut i = 0;
+    while i < n {
+        out[i] = if what == AND { x[i] & y[i] } else if what == IOR { x[i] | y[i] } else { x[i] ^ y[i] };
+        i += 1;
+    }
+    of_twos(out)
+}
+
+/// `mpz_scan0` and `mpz_scan1`: the first bit at or after `from` that is `one`, or the largest count if there is none.
+fn scan(a: &Z, from: u64, one: bool) -> u64 {
+    let w = twos(a, a.mag.len() + 1);
+    let end = 64 * w.len() as u64;
+    let mut i = from;
+    while i < end {
+        if ((w[(i / 64) as usize] >> (i % 64)) & 1 != 0) == one {
+            return i;
+        }
+        i += 1;
+    }
+    // beyond the limbs all bits are the sign's
+    if a.neg == one { if from > end { from } else { end } } else { u64::MAX }
+}
+
+fn test_bit(a: &Z, n: u64) -> bool {
+    if n / 64 >= a.mag.len() as u64 {
+        return a.neg;
+    }
+    let w = twos(a, a.mag.len() + 1);
+    (w[(n / 64) as usize] >> (n % 64)) & 1 != 0
+}
+
+// ---- Extended Euclid
+
+/// `mpz_gcdext`: `g = a*s + b*t`, with the choice of `s` and `t` that the manual fixes.
+fn extended(a: &Z, b: &Z) -> (Z, Z, Z) {
+    let g = gcd_mag(&a.mag, &b.mag);
+    let sa = of_signed(sign_of(a) as i64);
+    let sb = of_signed(sign_of(b) as i64);
+    let gz = Z { neg: false, mag: copy_of(&g) };
+    if compare(&a.mag, &b.mag) == 0 {
+        return (gz, of_unsigned(0), sb);
+    }
+    if b.mag.len() == 0 {
+        return (gz, sa, of_unsigned(0));
+    }
+    if a.mag.len() == 0 {
+        return (gz, of_unsigned(0), sb);
+    }
+    let (m, _) = divide(&b.mag, &g);
+    let s = if compare(&m, &small(2)) == 0 {
+        sa
+    } else {
+        // |s| < m/2: the residue of least magnitude of the inverse of |a|/g modulo |b|/g
+        let (x, _) = divide(&a.mag, &g);
+        let mut s = inverse_mod(&x, &m);
+        if compare(&shift_left(&s.mag, 1), &m) > 0 {
+            s = sub(&s, &Z { neg: false, mag: copy_of(&m) });
+        }
+        if a.neg { negated(&s) } else { s }
+    };
+    let (t, _) = quotient_remainder(&sub(&gz, &mul(a, &s)), b, TRUNCATE);
+    (gz, s, t)
+}
+
+/// The inverse in `0..m` of `a` modulo `m`, where the two have no common divisor.
+fn inverse_mod(a: &[u64], m: &[u64]) -> Z {
+    let mut r0 = copy_of(m);
+    let (_, mut r1) = divide(a, m);
+    let mut t0 = of_unsigned(0);
+    let mut t1 = of_unsigned(1);
+    while r1.len() != 0 {
+        let (q, r) = divide(&r0, &r1);
+        let t = sub(&t0, &mul(&Z { neg: false, mag: q }, &t1));
+        r0 = r1;
+        r1 = r;
+        t0 = t1;
+        t1 = t;
+    }
+    let modulus = Z { neg: false, mag: copy_of(m) };
+    let (_, x) = quotient_remainder(&t0, &modulus, FLOOR);
+    x
+}
+
+/// `mpz_invert`: the inverse of `a` modulo `|m|`, `m` not zero, if there is one.
+fn invert(a: &Z, m: &Z) -> Option<Z> {
+    let g = gcd_mag(&a.mag, &m.mag);
+    if compare(&g, &small(1)) != 0 {
+        return None;
+    }
+    let x = inverse_mod(&a.mag, &m.mag);
+    if a.neg && x.mag.len() != 0 {
+        return Some(Z { neg: false, mag: sub_mag(&m.mag, &x.mag) });
+    }
+    Some(x)
+}
+
+/// `b^e mod m` in `0..|m|`, with `e` not negative and `m` not zero.
+fn power_mod(b: &Z, e: &[u64], m: &[u64]) -> Vec<u64> {
+    let modulus = Z { neg: false, mag: copy_of(m) };
+    let (_, r) = quotient_remainder(b, &modulus, FLOOR);
+    let x = r.mag;
+    let (_, mut out) = divide(&small(1), m);
+    let mut i = bit_length(e);
+    while i > 0 {
+        i -= 1;
+        let (_, square) = divide(&mul_mag(&out, &out), m);
+        out = square;
+        if (e[(i / 64) as usize] >> (i % 64)) & 1 != 0 {
+            let (_, next) = divide(&mul_mag(&out, &x), m);
+            out = next;
+        }
+    }
+    out
+}
+
+fn power(a: &[u64], mut e: u64) -> Vec<u64> {
+    let mut out = small(1);
+    let mut x = copy_of(a);
+    while e != 0 {
+        if e & 1 != 0 {
+            out = mul_mag(&out, &x);
+        }
+        e >>= 1;
+        if e != 0 {
+            x = mul_mag(&x, &x);
+        }
+    }
+    out
+}
+
+fn factorial(n: u64) -> Vec<u64> {
+    let mut out = small(1);
+    // factors are gathered in one limb while they fit
+    let mut held = 1u64;
+    let mut i = 2u64;
+    while i <= n {
+        if held > u64::MAX / i {
+            mul_add_small(&mut out, held, 0);
+            held = 1;
+        }
+        held *= i;
+        i += 1;
+    }
+    mul_add_small(&mut out, held, 0);
+    out
+}
+
+/// The binomial coefficient of `n`, not negative, over `k`, at most `n`: each step's division is exact.
+fn choose(n: &[u64], k: u64) -> Vec<u64> {
+    let mut out = small(1);
+    let mut factor = sub_mag(n, &small(k));
+    let mut i = 1u64;
+    while i <= k {
+        factor = add_mag(&factor, &small(1));
+        out = mul_mag(&out, &factor);
+        div_small(&mut out, i);
+        i += 1;
+    }
+    out
+}
+
+// ---- Digits
+
+/// A digit's value in this base, or 255: up to base 36 either case stands for 10 and on; above, upper case comes first.
+fn digit_value(c: u8, base: u64) -> u64 {
+    if c >= b'0' && c <= b'9' {
+        (c - b'0') as u64
+    } else if c >= b'A' && c <= b'Z' {
+        (c - b'A') as u64 + 10
+    } else if c >= b'a' && c <= b'z' {
+        (c - b'a') as u64 + if base <= 36 { 10 } else { 36 }
+    } else {
+        255
+    }
+}
+
+fn is_space(c: u8) -> bool {
+    c == b' ' || (c >= 9 && c <= 13)
+}
+
+/// The largest power of `base` in a limb, and its exponent.
+fn chunk(base: u64) -> (u64, u32) {
+    let mut p = base;
+    let mut k = 1u32;
+    while p <= u64::MAX / base {
+        p *= base;
+        k += 1;
+    }
+    (p, k)
+}
+
+/// `mpz_set_str`, after its source: `None` where it returns -1.
+fn parse(s: &[u8], base: u64) -> Option<Z> {
+    let at = |i: usize| if i < s.len() { s[i] } else { 0u8 };
+    let mut base = base;
+    let mut i = 0;
+    while is_space(at(i)) {
+        i += 1;
+    }
+    let neg = at(i) == b'-';
+    if neg {
+        i += 1;
+    }
+    let first_base = if base == 0 { 10 } else { base };
+    if digit_value(at(i), first_base) >= first_base {
+        return None;
+    }
+    if base == 0 {
+        base = 10;
+        if at(i) == b'0' {
+            base = 8;
+            i += 1;
+            if at(i) == b'x' || at(i) == b'X' {
+                base = 16;
+                i += 1;
+            } else if at(i) == b'b' || at(i) == b'B' {
+                base = 2;
+                i += 1;
+            }
+        }
+    }
+    let (most, size) = chunk(base);
+    let mut out = Vec::new();
+    let mut held = 0u64;
+    let mut count = 0u32;
+    let mut scale = 1u64;
+    while i < s.len() {
+        let c = s[i];
+        i += 1;
+        if is_space(c) {
+            continue;
+        }
+        let d = digit_value(c, base);
+        if d >= base {
+            return None;
+        }
+        held = held * base + d;
+        scale = scale.wrapping_mul(base);
+        count += 1;
+        if count == size {
+            mul_add_small(&mut out, most, held);
+            held = 0;
+            scale = 1;
+            count = 0;
+        }
+    }
+    if count != 0 {
+        mul_add_small(&mut out, scale, held);
+    }
+    Some(signed(neg, out))
+}
+
+/// `mpz_get_str`'s text: `base` from 2 to 62, or from -2 to -36 for upper case.
+fn text(a: &Z, base: i64) -> Vec<u8> {
+    let upper = base < 0;
+    let base = if base < 0 { 0u64.wrapping_sub(base as u64) } else { base as u64 };
+    let (most, size) = chunk(base);
+    let mut x = copy_of(&a.mag);
+    let mut out = Vec::new();
+    while x.len() != 0 {
+        let mut r = div_small(&mut x, most);
+        let mut k = 0;
+        while k < size && (x.len() != 0 || r != 0) {
+            let d = (r % base) as u8;
+            r /= base;
+            let c = if d < 10 {
+                b'0' + d
+            } else if base <= 36 {
+                (if upper { b'A' } else { b'a' }) + (d - 10)
+            } else if d < 36 {
+                b'A' + (d - 10)
+            } else {
+                b'a' + (d - 36)
+            };
+            out.push(c);
+            k += 1;
+        }
+    }
+    if out.len() == 0 {
+        out.push(b'0');
+    }
+    if a.neg {
+        out.push(b'-');
+    }
+    let n = out.len();
+    let mut i = 0;
+    while i < n / 2 {
+        let c = out[i];
+        out[i] = out[n - 1 - i];
+        out[n - 1 - i] = c;
+        i += 1;
+    }
+    out
+}
+
+/// `mpz_sizeinbase`: exact for a power of two, else exact or one too big, as GMP's own is.
+fn size_in_base(a: &[u64], base: u64) -> u64 {
+    let bits = bit_length(a);
+    if bits == 0 {
+        return 1;
+    }
+    if base & (base - 1) == 0 {
+        let each = base.trailing_zeros() as u64;
+        return (bits + each - 1) / each;
+    }
+    (bits as f64 * (std::f64::consts::LN_2 / (base as f64).ln())) as u64 + 1
+}
+
+// ---- Doubles
+
+/// The double next to the number toward zero; an infinity if it is too large.
+fn to_double(a: &Z) -> f64 {
+    let bits = bit_length(&a.mag);
+    if bits == 0 {
+        return 0.0;
+    }
+    let sign = if a.neg { 1u64 << 63 } else { 0 };
+    if bits > 1024 {
+        return f64::from_bits(sign | 0x7ff0_0000_0000_0000);
+    }
+    // the top 53 bits, the leading one included
+    let top = if bits >= 53 { shift_right(&a.mag, bits - 53) } else { shift_left(&a.mag, 53 - bits) };
+    let fraction = top[0] & 0x000f_ffff_ffff_ffff;
+    f64::from_bits(sign | ((bits + 1022) << 52) | fraction)
+}
+
+/// The integer part of a finite double.
+fn of_double(bits: u64) -> Z {
+    let exponent = (bits >> 52) & 0x7ff;
+    if exponent < 1023 {
+        return of_unsigned(0);
+    }
+    let whole = small((bits & 0x000f_ffff_ffff_ffff) | (1u64 << 52));
+    let e = exponent - 1023;
+    let mag = if e >= 52 { shift_left(&whole, e - 52) } else { shift_right(&whole, 52 - e) };
+    signed(bits >> 63 != 0, mag)
+}
+
+/// Compares with a double that isn't a NaN, exactly.
+fn compare_double(a: &Z, bits: u64) -> i32 {
+    let negative = bits >> 63 != 0;
+    if (bits << 1) == 0xffe0_0000_0000_0000 {
+        return if negative { 1 } else { -1 };
+    }
+    let whole = of_double(bits);
+    let c = order(a, &whole);
+    if c != 0 {
+        return c;
+    }
+    // equal to the integer part: the fraction decides
+    let back = to_double(&whole).to_bits();
+    let exact = back == bits || (bits << 1) == 0;
+    if exact { 0 } else if negative { 1 } else { -1 }
+}
+
+fn order(a: &Z, b: &Z) -> i32 {
+    let (x, y) = (sign_of(a), sign_of(b));
+    if x != y {
+        return if x < y { -1 } else { 1 };
+    }
+    let c = compare(&a.mag, &b.mag);
+    if x < 0 { -c } else { c }
+}
+
+// ---- The C functions
+
+impl K {
+    fn mpz_size(&self, x: u64) -> i32 {
+        self.mem.ldn(x + 4, 4) as u32 as i32
+    }
+
+    fn limbs_at(&self, d: u64, n: u64) -> Vec<u64> {
+        let mut out = Vec::with_capacity(n as usize);
+        let mut i = 0;
+        while i < n {
+            out.push(self.mem.ld(d + 8 * i));
+            i += 1;
+        }
+        out
+    }
+
+    fn mpz_read(&self, x: u64) -> Z {
+        let size = self.mpz_size(x) as i64;
+        let n = if size < 0 { (0 - size) as u64 } else { size as u64 };
+        let mut mag = self.limbs_at(self.mem.ld(x + 8), n);
+        trim(&mut mag);
+        signed(size < 0, mag)
+    }
+
+    /// Room for `n` limbs, the ones that are there kept.
+    fn mpz_room(&mut self, x: u64, n: u64) -> R<u64> {
+        let alloc = self.mem.ldn(x, 4);
+        let d = self.mem.ld(x + 8);
+        if d != 0 && n <= alloc {
+            return Ok(d);
+        }
+        if n > MOST_LIMBS {
+            not_supported!("a BigInt of more than 2^25 limbs");
+        }
+        // twice the old room at least: nothing is freed, and numbers that grow in place grow often
+        let mut room = if n > 2 * alloc { n } else { 2 * alloc };
+        if room == 0 {
+            room = 1;
+        }
+        let new = self.mem.alloc(self.known.int64, 8 * room);
+        if d != 0 {
+            self.mem.copy(new, d, 8 * alloc);
+        }
+        self.mem.stn(x, 4, room);
+        self.mem.st(x + 8, new);
+        Ok(new)
+    }
+
+    fn mpz_write(&mut self, x: u64, z: &Z) -> R<()> {
+        let n = z.mag.len() as u64;
+        let d = self.mpz_room(x, n)?;
+        let mut i = 0;
+        while i < z.mag.len() {
+            self.mem.st(d + 8 * i as u64, z.mag[i]);
+            i += 1;
+        }
+        let size = if z.neg { 0u64.wrapping_sub(n) } else { n };
+        self.mem.stn(x + 4, 4, size);
+        Ok(())
+    }
+
+    /// `mpz_init2`: zero, with room for this many bits.
+    fn mpz_fresh(&mut self, x: u64, bits: u64) -> R<()> {
+        self.mem.stn(x, 4, 0);
+        self.mem.stn(x + 4, 4, 0);
+        self.mem.st(x + 8, 0);
+        let n = bits / 64 + if bits % 64 != 0 { 1 } else { 0 };
+        self.mpz_room(x, n)?;
+        Ok(())
+    }
+
+    /// `mpz_export`: `count` words of `size` bytes, `order` and `endian` as the manual has them, `nails` top bits of each zero.
+    fn mpz_export(&mut self, a: &[Val]) -> R<u64> {
+        let order = a[2].w as u32 as i32;
+        let size = a[3].w;
+        let endian = a[4].w as u32 as i32;
+        let nails = a[5].w;
+        let z = self.mpz_read(a[6].w);
+        let each = 8 * size - nails;
+        let bits = bit_length(&z.mag);
+        let count = (bits + each - 1) / each;
+        let mut at = a[0].w;
+        if at == 0 && count != 0 {
+            at = self.mem.alloc(self.known.int64, count * size);
+        }
+        if a[1].w != 0 {
+            self.mem.st(a[1].w, count);
+        }
+        let mut k = 0;
+        while k < count {
+            let word = if order == 1 { count - 1 - k } else { k };
+            let mut j = 0;
+            while j < size {
+                // the j-th byte of the word, least significant first
+                let mut byte = 0u8;
+                let mut b = 0;
+                while b < 8 {
+                    let bit = 8 * j + b;
+                    let from = k * each + bit;
+                    if bit < each && from < bits && (z.mag[(from / 64) as usize] >> (from % 64)) & 1 != 0 {
+                        byte |= 1u8 << b;
+                    }
+                    b += 1;
+                }
+                let place = if endian == 1 { size - 1 - j } else { j };
+                self.mem.set_byte(at + word * size + place, byte);
+                j += 1;
+            }
+            k += 1;
+        }
+        Ok(at)
+    }
+
+    /// `mpz_import`: the reverse, a number that isn't negative.
+    fn mpz_import(&mut self, a: &[Val]) -> R<()> {
+        let count = a[1].w;
+        let order = a[2].w as u32 as i32;
+        let size = a[3].w;
+        let endian = a[4].w as u32 as i32;
+        let nails = a[5].w;
+        let from = a[6].w;
+        let each = 8 * size - nails;
+        if count > 8 * MOST_LIMBS || size > 8 * MOST_LIMBS || count * each > 64 * MOST_LIMBS {
+            not_supported!("a BigInt of more than 2^25 limbs");
+        }
+        let mut mag = zeros(((count * each + 63) / 64) as usize);
+        let mut k = 0;
+        while k < count {
+            let word = if order == 1 { count - 1 - k } else { k };
+            let mut bit = 0;
+            while bit < each {
+                let j = bit / 8;
+                let place = if endian == 1 { size - 1 - j } else { j };
+                if (self.mem.byte(from + word * size + place) >> (bit % 8)) & 1 != 0 {
+                    let to = k * each + bit;
+                    mag[(to / 64) as usize] |= 1u64 << (to % 64);
+                }
+                bit += 1;
+            }
+            k += 1;
+        }
+        trim(&mut mag);
+        self.mpz_write(a[0].w, &signed(false, mag))
+    }
+
+    pub fn gmp_function(&mut self, f: C, a: &[Val], ret: u64) -> R<Val> {
+        let word = |w: u64| Ok(Val { t: ret, w });
+        let int = |i: i32| Ok(Val { t: ret, w: i as u32 as u64 });
+        match f {
+            // for `finalizer` with a C function, which `BigInt()` asks for: nothing is collected, so it is never run
+            C::GetPtls => word(self.host.zero),
+            C::AddPtrFinalizer => Ok(self.nothing()),
+            C::GmpzInit => {
+                self.mpz_fresh(a[0].w, 0)?;
+                Ok(self.nothing())
+            }
+            C::GmpzInit2 => {
+                self.mpz_fresh(a[0].w, a[1].w)?;
+                Ok(self.nothing())
+            }
+            C::GmpzClear => Ok(self.nothing()),
+            C::GmpzRealloc2 => {
+                // a number with more limbs than the new room becomes zero
+                let z = self.mpz_read(a[0].w);
+                let room = a[1].w / 64 + if a[1].w % 64 != 0 { 1 } else { 0 };
+                let fits = z.mag.len() as u64 <= if room == 0 { 1 } else { room };
+                self.mpz_fresh(a[0].w, a[1].w)?;
+                if fits {
+                    self.mpz_write(a[0].w, &z)?;
+                }
+                Ok(self.nothing())
+            }
+            C::GmpzSet | C::GmpzNeg | C::GmpzCom | C::GmpzSqrt => {
+                let x = self.mpz_read(a[1].w);
+                let z = match f {
+                    C::GmpzSet => x,
+                    C::GmpzNeg => negated(&x),
+                    C::GmpzCom => sub(&negated(&x), &of_unsigned(1)),
+                    _ => {
+                        if x.neg {
+                            return Err(self.divide_error());
+                        }
+                        signed(false, root_mag(&x.mag))
+                    }
+                };
+                self.mpz_write(a[0].w, &z)?;
+                Ok(self.nothing())
+            }
+            C::GmpzSetUi | C::GmpzSetSi => {
+                let z = if f == C::GmpzSetUi { of_unsigned(a[1].w) } else { of_signed(a[1].w as i64) };
+                self.mpz_write(a[0].w, &z)?;
+                Ok(self.nothing())
+            }
+            C::GmpzSetD => {
+                // GMP raises SIGFPE for what isn't finite, and Julia makes a DivideError of that
+                if (a[1].w >> 52) & 0x7ff == 0x7ff {
+                    return Err(self.divide_error());
+                }
+                let z = of_double(a[1].w);
+                self.mpz_write(a[0].w, &z)?;
+                Ok(self.nothing())
+            }
+            C::GmpzGetD => word(to_double(&self.mpz_read(a[0].w)).to_bits()),
+            C::GmpzAdd | C::GmpzSub | C::GmpzMul | C::GmpzGcd | C::GmpzLcm | C::GmpzAnd | C::GmpzIor | C::GmpzXor => {
+                let x = self.mpz_read(a[1].w);
+                let y = self.mpz_read(a[2].w);
+                let z = match f {
+                    C::GmpzAdd => add(&x, &y),
+                    C::GmpzSub => sub(&x, &y),
+                    C::GmpzMul => {
+                        if (x.mag.len() + y.mag.len()) as u64 > MOST_LIMBS {
+                            not_supported!("a BigInt of more than 2^25 limbs");
+                        }
+                        mul(&x, &y)
+                    }
+                    C::GmpzGcd => signed(false, gcd_mag(&x.mag, &y.mag)),
+                    C::GmpzLcm => {
+                        if x.mag.len() == 0 || y.mag.len() == 0 {
+                            of_unsigned(0)
+                        } else {
+                            let (q, _) = divide(&x.mag, &gcd_mag(&x.mag, &y.mag));
+                            signed(false, mul_mag(&q, &y.mag))
+                        }
+                    }
+                    C::GmpzAnd => logical(&x, &y, AND),
+                    C::GmpzIor => logical(&x, &y, IOR),
+                    _ => logical(&x, &y, XOR),
+                };
+                self.mpz_write(a[0].w, &z)?;
+                Ok(self.nothing())
+            }
+            C::GmpzTdivQ | C::GmpzFdivQ | C::GmpzCdivQ | C::GmpzTdivR | C::GmpzFdivR | C::GmpzCdivR => {
+                let x = self.mpz_read(a[1].w);
+                let y = self.mpz_read(a[2].w);
+                if y.mag.len() == 0 {
+                    return Err(self.divide_error());
+                }
+                let how = match f {
+                    C::GmpzTdivQ | C::GmpzTdivR => TRUNCATE,
+                    C::GmpzFdivQ | C::GmpzFdivR => FLOOR,
+                    _ => CEILING,
+                };
+                let (q, r) = quotient_remainder(&x, &y, how);
+                let z = match f {
+                    C::GmpzTdivQ | C::GmpzFdivQ | C::GmpzCdivQ => q,
+                    _ => r,
+                };
+                self.mpz_write(a[0].w, &z)?;
+                Ok(self.nothing())
+            }
+            C::GmpzTdivQr => {
+                let x = self.mpz_read(a[2].w);
+                let y = self.mpz_read(a[3].w);
+                if y.mag.len() == 0 {
+                    return Err(self.divide_error());
+                }
+                let (q, r) = quotient_remainder(&x, &y, TRUNCATE);
+                self.mpz_write(a[0].w, &q)?;
+                self.mpz_write(a[1].w, &r)?;
+                Ok(self.nothing())
+            }
+            C::GmpzAddUi | C::GmpzSubUi | C::GmpzMulUi | C::GmpzMulSi => {
+                let x = self.mpz_read(a[1].w);
+                let y = if f == C::GmpzMulSi { of_signed(a[2].w as i64) } else { of_unsigned(a[2].w) };
+                let z = match f {
+                    C::GmpzAddUi => add(&x, &y),
+                    C::GmpzSubUi => sub(&x, &y),
+                    _ => mul(&x, &y),
+                };
+                self.mpz_write(a[0].w, &z)?;
+                Ok(self.nothing())
+            }
+            C::GmpzUiSub => {
+                let z = sub(&of_unsigned(a[1].w), &self.mpz_read(a[2].w));
+                self.mpz_write(a[0].w, &z)?;
+                Ok(self.nothing())
+            }
+            C::GmpzMul2exp => {
+                let x = self.mpz_read(a[1].w);
+                if x.mag.len() != 0 && (a[2].w >= 64 * MOST_LIMBS || bit_length(&x.mag) + a[2].w > 64 * MOST_LIMBS) {
+                    not_supported!("a BigInt of more than 2^25 limbs");
+                }
+                let z = signed(x.neg, shift_left(&x.mag, a[2].w));
+                self.mpz_write(a[0].w, &z)?;
+                Ok(self.nothing())
+            }
+            C::GmpzFdivQ2exp => {
+                let x = self.mpz_read(a[1].w);
+                let mut q = shift_right(&x.mag, a[2].w);
+                if x.neg && low_bits(&x.mag, a[2].w) {
+                    q = add_mag(&q, &small(1));
+                }
+                let z = signed(x.neg, q);
+                self.mpz_write(a[0].w, &z)?;
+                Ok(self.nothing())
+            }
+            C::GmpzPowUi => {
+                let x = self.mpz_read(a[1].w);
+                let e = a[2].w;
+                let bits = bit_length(&x.mag);
+                if bits > 1 && (e >= 64 * MOST_LIMBS || bits * e > 64 * MOST_LIMBS) {
+                    not_supported!("a BigInt of more than 2^25 limbs");
+                }
+                let z = signed(x.neg && e & 1 != 0, power(&x.mag, e));
+                self.mpz_write(a[0].w, &z)?;
+                Ok(self.nothing())
+            }
+            C::GmpzFacUi => {
+                if a[1].w > 200000 {
+                    not_supported!("the factorial of more than 200000");
+                }
+                let z = signed(false, factorial(a[1].w));
+                self.mpz_write(a[0].w, &z)?;
+                Ok(self.nothing())
+            }
+            C::GmpzBinUi => {
+                let n = self.mpz_read(a[1].w);
+                let mut k = a[2].w;
+                // over a negative number: (-1)^k times the one of k - n - 1 over k
+                let odd = n.neg && k & 1 != 0;
+                let top = if n.neg { sub_mag(&add_mag(&n.mag, &small(k)), &small(1)) } else { n.mag };
+                let z = if compare(&top, &small(k)) < 0 {
+                    of_unsigned(0)
+                } else {
+                    let other = sub_mag(&top, &small(k));
+                    if compare(&other, &small(k)) < 0 {
+                        k = limb(&other, 0);
+                    }
+                    if k > 100000 || (top.len() as u64 > 1 && k > 100000 / top.len() as u64) {
+                        not_supported!("a binomial coefficient that large");
+                    }
+                    signed(odd, choose(&top, k))
+                };
+                self.mpz_write(a[0].w, &z)?;
+                Ok(self.nothing())
+            }
+            C::GmpzPowm => {
+                let mut b = self.mpz_read(a[1].w);
+                let e = self.mpz_read(a[2].w);
+                let m = self.mpz_read(a[3].w);
+                if m.mag.len() == 0 {
+                    return Err(self.divide_error());
+                }
+                if e.neg {
+                    b = match invert(&b, &m) {
+                        Some(x) => x,
+                        None => return Err(self.divide_error()),
+                    };
+                }
+                let z = signed(false, power_mod(&b, &e.mag, &m.mag));
+                self.mpz_write(a[0].w, &z)?;
+                Ok(self.nothing())
+            }
+            C::GmpzInvert => {
+                let x = self.mpz_read(a[1].w);
+                let m = self.mpz_read(a[2].w);
+                if m.mag.len() == 0 {
+                    return Err(self.divide_error());
+                }
+                match invert(&x, &m) {
+                    Some(z) => {
+                        self.mpz_write(a[0].w, &z)?;
+                        int(1)
+                    }
+                    None => int(0),
+                }
+            }
+            C::GmpzGcdext => {
+                let x = self.mpz_read(a[3].w);
+                let y = self.mpz_read(a[4].w);
+                let (g, s, t) = extended(&x, &y);
+                self.mpz_write(a[0].w, &g)?;
+                if a[1].w != 0 {
+                    self.mpz_write(a[1].w, &s)?;
+                }
+                if a[2].w != 0 {
+                    self.mpz_write(a[2].w, &t)?;
+                }
+                Ok(self.nothing())
+            }
+            C::GmpzCmp => {
+                // GMP answers with the difference of the sizes where they differ
+                let (m, n) = (self.mpz_size(a[0].w), self.mpz_size(a[1].w));
+                if m != n {
+                    return int(m.wrapping_sub(n));
+                }
+                int(order(&self.mpz_read(a[0].w), &self.mpz_read(a[1].w)))
+            }
+            C::GmpzCmpSi => int(order(&self.mpz_read(a[0].w), &of_signed(a[1].w as i64))),
+            C::GmpzCmpUi => int(order(&self.mpz_read(a[0].w), &of_unsigned(a[1].w))),
+            C::GmpzCmpD => {
+                if (a[1].w << 1) > 0xffe0_0000_0000_0000 {
+                    return Err(self.divide_error());
+                }
+                int(compare_double(&self.mpz_read(a[0].w), a[1].w))
+            }
+            C::GmpzPopcount | C::GmpnPopcount => {
+                let mag = if f == C::GmpzPopcount {
+                    let x = self.mpz_read(a[0].w);
+                    if x.neg {
+                        return word(u64::MAX);
+                    }
+                    x.mag
+                } else {
+                    self.limbs_at(a[0].w, a[1].w)
+                };
+                let mut n = 0u64;
+                for x in mag {
+                    n += x.count_ones() as u64;
+                }
+                word(n)
+            }
+            C::GmpnCmp => {
+                let mut i = a[2].w;
+                while i > 0 {
+                    i -= 1;
+                    let (x, y) = (self.mem.ld(a[0].w + 8 * i), self.mem.ld(a[1].w + 8 * i));
+                    if x != y {
+                        return int(if x < y { -1 } else { 1 });
+                    }
+                }
+                int(0)
+            }
+            C::GmpzScan0 | C::GmpzScan1 => word(scan(&self.mpz_read(a[0].w), a[1].w, f == C::GmpzScan1)),
+            C::GmpzTstbit => int(if test_bit(&self.mpz_read(a[0].w), a[1].w) { 1 } else { 0 }),
+            C::GmpzSetbit => {
+                let x = self.mpz_read(a[0].w);
+                let k = a[1].w;
+                if k >= 64 * MOST_LIMBS {
+                    not_supported!("a BigInt of more than 2^25 limbs");
+                }
+                let at = (k / 64) as usize;
+                let n = 2 + if at > x.mag.len() { at } else { x.mag.len() };
+                let mut w = twos(&x, n);
+                w[at] |= 1u64 << (k % 64);
+                self.mpz_write(a[0].w, &of_twos(w))?;
+                Ok(self.nothing())
+            }
+            C::GmpzSizeinbase => {
+                let base = a[1].w as u32 as u64;
+                if base < 2 || base > 62 {
+                    not_supported!("mpz_sizeinbase of a base outside 2 to 62");
+                }
+                word(size_in_base(&self.mpz_read(a[0].w).mag, base))
+            }
+            C::GmpzGetStr => {
+                let base = a[1].w as u32 as i32 as i64;
+                if base < -36 || base > 62 || (base > -2 && base < 2) {
+                    not_supported!("mpz_get_str of a base outside -36 to -2 and 2 to 62");
+                }
+                let s = text(&self.mpz_read(a[2].w), base);
+                let mut at = a[0].w;
+                if at == 0 {
+                    at = self.mem.alloc(self.known.int64, s.len() as u64 + 1);
+                }
+                let mut i = 0;
+                while i < s.len() {
+                    self.mem.set_byte(at + i as u64, s[i]);
+                    i += 1;
+                }
+                self.mem.set_byte(at + s.len() as u64, 0);
+                word(at)
+            }
+            C::GmpzSetStr => {
+                let s = self.c_string(a[1].w);
+                let base = a[2].w as u32 as i32;
+                if base != 0 && (base < 2 || base > 62) {
+                    not_supported!("mpz_set_str of a base other than 0 and 2 to 62");
+                }
+                match parse(&s, base as u64) {
+                    Some(z) => {
+                        self.mpz_write(a[0].w, &z)?;
+                        int(0)
+                    }
+                    None => int(-1),
+                }
+            }
+            C::GmpzExport => word(self.mpz_export(a)?),
+            C::GmpzImport => {
+                self.mpz_import(a)?;
+                Ok(self.nothing())
+            }
+            C::GmpzLimbsWrite => {
+                let d = self.mpz_room(a[0].w, a[1].w)?;
+                word(d)
+            }
+            C::GmpzLimbsFinish => {
+                // the limbs are written: drop the zeros at the top
+                let size = a[1].w as i64;
+                let mut n = if size < 0 { 0u64.wrapping_sub(size as u64) } else { size as u64 };
+                let d = self.mem.ld(a[0].w + 8);
+                while n > 0 && self.mem.ld(d + 8 * (n - 1)) == 0 {
+                    n -= 1;
+                }
+                let s = if size < 0 { 0u64.wrapping_sub(n) } else { n };
+                self.mem.stn(a[0].w + 4, 4, s);
+                Ok(self.nothing())
+            }
+            _ => not_supported!("a function of GMP"),
+        }
+    }
+}

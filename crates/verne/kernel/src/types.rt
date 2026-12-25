@@ -1,0 +1,2167 @@
+//! Making types: `jltypes.c`. The places of values in them are in `types/layout.rt`, definitions in `types/define.rt`,
+//! `===`, `objectid` and hashes in `types/identity.rt`.
+//!
+//! A closed type exists once, as in Julia: `Types::table` finds it by its name and parameters.
+
+mod define;
+mod identity;
+mod layout;
+mod quick;
+
+use std::collections::HashMap;
+use crate::kernel::{Stop, HAS_CONCRETE_SUBTYPE, HAS_FREE_TYPEVARS, IS_CONCRETE, IS_DISPATCH_TUPLE, IS_MUTATION_FREE,
+                    IS_PRIMITIVE, K, MAYBE_SUBTYPE_OF_CACHE, R};
+use crate::mem::{mix, Table, Val};
+use crate::not_supported;
+
+/// `jl_typeenv_t`: variables and what stands for them, the innermost first. Also just binders, or pairs of them.
+#[derive(Clone, Copy)]
+pub struct Env<'a> {
+    pub var: u64,
+    pub val: u64,
+    pub prev: Option<&'a Env<'a>>,
+}
+
+pub type Binders<'a> = Option<&'a Env<'a>>;
+
+/// `jl_typestack_t`: the types being made, so that one that refers to itself finds itself.
+#[derive(Clone, Copy)]
+pub struct Making<'a> {
+    tt: u64,
+    prev: Option<&'a Making<'a>>,
+}
+
+/// What `jl_resolve_typegroup` keeps aside until its types are whole (`jl_deferred_typecache_t`).
+pub struct Deferred {
+    list: Vec<u64>,
+    group: Vec<u64>,
+}
+
+pub struct Types {
+    /// The closed types by name and parameters, under Julia's own hash.
+    table: Table,
+    /// Tuple types by the addresses of their parameters, and `TypeEgal`s by that of theirs: found again without comparing.
+    tuples: Table,
+    egals: Table,
+    /// `jl_typename_t`'s `partial`: types made while their own definition was still incomplete.
+    partial: HashMap<u64, Vec<u64>>,
+    deferred: Option<Deferred>,
+    typeapp: u64,
+    anytype: u64,
+    tuple0: u64,
+}
+
+impl Types {
+    pub fn new() -> Types {
+        Types {
+            table: Table::new(1 << 16),
+            tuples: Table::new(1 << 12),
+            egals: Table::new(1 << 10),
+            partial: HashMap::new(),
+            deferred: None,
+            typeapp: 0,
+            anytype: 0,
+            tuple0: 0,
+        }
+    }
+}
+
+/// Where a walk has come to: `JL_WALK_*` of `julia_internal.h`.
+pub const PARAM: u32 = 1;
+pub const INVARIANT: u32 = 2;
+pub const IN_VARARG: u32 = 4;
+pub const IN_TYPEEGAL: u32 = 8;
+pub const IN_UNIONALL: u32 = 16;
+pub const IN_UB: u32 = 32;
+pub const IN_LB: u32 = 64;
+
+/// `jl_type_visit_t`: 0 goes on into the node, a positive answer ends the walk, a negative one skips the node.
+pub trait Visit {
+    fn at(&mut self, k: &K, t: u64, pos: u32, binders: Binders) -> i32;
+}
+
+pub fn bound(env: Binders, var: u64) -> bool {
+    let mut e = env;
+    while let Some(x) = e {
+        if x.var == var {
+            return true;
+        }
+        e = x.prev;
+    }
+    false
+}
+
+struct FreeVars;
+
+impl Visit for FreeVars {
+    /// `free_typevar_visit`
+    fn at(&mut self, k: &K, t: u64, _pos: u32, binders: Binders) -> i32 {
+        let kind = k.tag(t);
+        if kind == k.known.datatype {
+            if k.type_flags(t) & HAS_FREE_TYPEVARS == 0 {
+                return -1;
+            }
+            return if binders.is_none() { 1 } else { 0 };
+        }
+        if kind == k.known.typevar {
+            return if bound(binders, t) { 0 } else { 1 };
+        }
+        if kind == k.types.typeapp {
+            return 1;
+        }
+        if kind == k.known.unionall && k.known_closed(t) {
+            return -1;
+        }
+        0
+    }
+}
+
+struct BoundVars<'a> {
+    env: Binders<'a>,
+}
+
+impl Visit for BoundVars<'_> {
+    /// `bound_typevar_visit`
+    fn at(&mut self, k: &K, t: u64, _pos: u32, binders: Binders) -> i32 {
+        if k.is_typevar(t) {
+            if bound(binders, t) {
+                return 0;
+            }
+            let mut e = self.env;
+            while let Some(x) = e {
+                if x.var == t {
+                    return if x.val != t { 1 } else { 0 };
+                }
+                e = x.prev;
+            }
+            return 0;
+        }
+        if k.known_closed(t) { -1 } else { 0 }
+    }
+}
+
+struct MaySubstitute {
+    var: u64,
+    ub_concrete: bool,
+    covariant: u32,
+}
+
+impl Visit for MaySubstitute {
+    /// `may_substitute_ub_visit`
+    fn at(&mut self, k: &K, t: u64, pos: u32, _binders: Binders) -> i32 {
+        if t == self.var {
+            if pos & INVARIANT != 0 || (pos & IN_VARARG != 0 && !self.ub_concrete) {
+                return 1;
+            }
+            self.covariant += 1;
+            return if self.covariant <= 1 || self.ub_concrete { 0 } else { 1 };
+        }
+        if k.is_unionall(t) && k.mem.ld(t) == self.var { -1 } else { 0 }
+    }
+}
+
+struct RefersDeferred;
+
+impl Visit for RefersDeferred {
+    /// `references_deferred_visit`
+    fn at(&mut self, k: &K, t: u64, _pos: u32, _binders: Binders) -> i32 {
+        if k.is_datatype(t) {
+            return match &k.types.deferred {
+                Some(d) => if d.group.contains(&t) || d.list.contains(&t) { 1 } else { 0 },
+                None => 0,
+            };
+        }
+        if k.is_typevar(t) {
+            return if k.refers_deferred(k.mem.ld(t + 8)) || k.refers_deferred(k.mem.ld(t + 16)) { 1 } else { 0 };
+        }
+        0
+    }
+}
+
+impl K {
+    // ---- Small constructors, and errors with their exact texts
+
+    pub fn new_unionall(&mut self, var: u64, body: u64) -> u64 {
+        let u = self.mem.alloc(self.known.unionall, 24);
+        self.mem.st(u, var);
+        self.mem.st(u + 8, body);
+        u
+    }
+
+    pub fn new_union(&mut self, a: u64, b: u64) -> u64 {
+        let u = self.mem.alloc(self.known.union_, 16);
+        self.mem.st(u, a);
+        self.mem.st(u + 8, b);
+        u
+    }
+
+    /// `jl_new_typevar`
+    pub fn make_typevar(&mut self, name: u64, lb: u64, ub: u64) -> R<u64> {
+        for (b, what) in [(lb, "lower bound"), (ub, "upper bound")] {
+            if !self.is_type(b) && !self.is_typevar(b) && self.tag(b) != self.types.typeapp {
+                return Err(self.type_error_rt("TypeVar", what, self.known.type_, b));
+            }
+        }
+        let v = self.mem.alloc(self.known.typevar, 24);
+        self.mem.st(v, name);
+        self.mem.st(v + 8, lb);
+        self.mem.st(v + 16, ub);
+        Ok(v)
+    }
+
+    /// `jl_type_error_rt`, with `got` an object.
+    pub fn type_error_rt(&mut self, func: &str, context: &str, expected: u64, got: u64) -> Stop {
+        let f = self.sym(func);
+        let c = self.string(context.as_bytes());
+        let e = self.mem.alloc(self.known.typeerror, 32);
+        self.mem.st(e, f);
+        self.mem.st(e + 8, c.w);
+        self.mem.st(e + 16, expected);
+        self.mem.st(e + 24, got);
+        Stop::Throw(Val { t: self.known.typeerror, w: e })
+    }
+
+    /// `jl_errorf`
+    pub fn error_rt(&mut self, text: &str) -> Stop {
+        let s = self.string(text.as_bytes());
+        let e = self.mem.alloc(self.known.errorexception, 8);
+        self.mem.st(e, s.w);
+        Stop::Throw(Val { t: self.known.errorexception, w: e })
+    }
+
+    pub(crate) fn nparams(&self, t: u64) -> u64 {
+        self.svec_len(self.type_params(t))
+    }
+
+    pub(crate) fn name_text(&self, name: u64) -> String {
+        self.symbol_text(self.mem.ld(name))
+    }
+
+    /// `jl_typename_t`'s `wrapper`
+    pub fn wrapper(&self, name: u64) -> u64 {
+        self.mem.ld(name + 48)
+    }
+
+    /// The type as its definition has it (`jl_unwrap_unionall(tn->wrapper)`).
+    pub fn primary(&self, name: u64) -> u64 {
+        self.unwrap_unionall(self.wrapper(name))
+    }
+
+    pub(crate) fn is_int(&self, a: u64) -> bool {
+        self.tag(a) == self.known.int64
+    }
+
+    pub fn is_concrete(&self, t: u64) -> bool {
+        self.is_datatype(t) && self.type_flags(t) & IS_CONCRETE != 0
+    }
+
+    /// A parameter that is a value, not a type (`is_value_param`).
+    pub(crate) fn is_value(&self, a: u64) -> bool {
+        !self.is_type(a) && !self.is_typevar(a) && !self.is_vararg(a)
+    }
+
+    /// `jl_unwrap_vararg`
+    pub fn vararg_type(&self, v: u64) -> u64 {
+        let t = self.mem.ld(v);
+        if t == 0 { self.known.any } else { t }
+    }
+
+    pub fn is_va_tuple(&self, t: u64) -> bool {
+        let n = self.nparams(t);
+        n > 0 && self.is_vararg(self.param(t, n - 1))
+    }
+
+    fn set_flag(&mut self, t: u64, flag: u64, on: bool) {
+        let w = self.mem.ld(t + 48);
+        self.mem.st(t + 48, if on { w | flag << 32 } else { w & !(flag << 32) });
+    }
+
+    // ---- Walks over a type
+
+    /// `jl_type_walk_node`
+    pub fn walk<V: Visit>(&self, visit: &mut V, t: u64, pos: u32, binders: Binders) -> i32 {
+        let r = visit.at(self, t, pos, binders);
+        if r != 0 {
+            return if r > 0 { r } else { 0 };
+        }
+        let kind = self.tag(t);
+        let known = &self.known;
+        if kind == known.datatype {
+            let ps = self.type_params(t);
+            let n = self.svec_len(ps);
+            let pos = pos | PARAM | if self.type_name(t) == self.tuple_name { 0 } else { INVARIANT };
+            let mut i = 0;
+            while i < n {
+                let r = self.walk(visit, self.svec_ref(ps, i), pos, binders);
+                if r != 0 {
+                    return r;
+                }
+                i += 1;
+            }
+            return 0;
+        }
+        if kind == known.union_ {
+            let r = self.walk(visit, self.mem.ld(t), pos, binders);
+            return if r != 0 { r } else { self.walk(visit, self.mem.ld(t + 8), pos, binders) };
+        }
+        if kind == known.unionall {
+            let pos = pos | IN_UNIONALL;
+            let var = self.mem.ld(t);
+            let lb = self.mem.ld(var + 8);
+            if lb != self.bottom {
+                let r = self.walk(visit, lb, pos | IN_LB, binders);
+                if r != 0 {
+                    return r;
+                }
+            }
+            let ub = self.mem.ld(var + 16);
+            if ub != known.any {
+                let r = self.walk(visit, ub, pos | IN_UB, binders);
+                if r != 0 {
+                    return r;
+                }
+            }
+            let inner = Env { var, val: 0, prev: binders };
+            return self.walk(visit, self.mem.ld(t + 8), pos, Some(&inner));
+        }
+        if kind == known.vararg {
+            let n = self.mem.ld(t + 8);
+            if n != 0 {
+                let r = self.walk(visit, n, pos | PARAM | INVARIANT, binders);
+                if r != 0 {
+                    return r;
+                }
+            }
+            let e = self.mem.ld(t);
+            return if e == 0 { 0 } else { self.walk(visit, e, pos | PARAM | IN_VARARG, binders) };
+        }
+        if kind == known.typeeq {
+            return self.walk(visit, self.mem.ld(t), pos | PARAM | INVARIANT, binders);
+        }
+        if kind == known.typeegal {
+            return self.walk(visit, self.mem.ld(t), pos | PARAM | INVARIANT | IN_TYPEEGAL, binders);
+        }
+        if kind == self.types.typeapp {
+            let r = self.walk(visit, self.mem.ld(t), pos | PARAM | INVARIANT, binders);
+            return if r != 0 { r } else { self.walk(visit, self.mem.ld(t + 8), pos | PARAM | INVARIANT, binders) };
+        }
+        0
+    }
+
+    /// `jl_is_known_closed`: known, without a walk, to have no free variables.
+    pub fn known_closed(&self, t: u64) -> bool {
+        let kind = self.tag(t);
+        if kind == self.known.datatype {
+            self.type_flags(t) & HAS_FREE_TYPEVARS == 0
+        } else {
+            kind == self.known.unionall && self.mem.ld(t + 16) & 3 == 1
+        }
+    }
+
+    /// `jl_has_free_typevars`
+    pub fn has_free_typevars(&self, t: u64) -> bool {
+        let kind = self.tag(t);
+        if kind == self.known.datatype {
+            return self.type_flags(t) & HAS_FREE_TYPEVARS != 0;
+        }
+        self.walk(&mut FreeVars, t, 0, None) != 0
+    }
+
+    /// `jl_has_bound_typevars`
+    fn has_bound_typevars(&self, t: u64, env: Binders) -> bool {
+        self.walk(&mut BoundVars { env }, t, 0, None) != 0
+    }
+
+    /// `jl_has_typevar`
+    pub fn has_typevar(&self, t: u64, var: u64) -> bool {
+        let env = Env { var, val: 0, prev: None };
+        self.has_bound_typevars(t, Some(&env))
+    }
+
+    fn may_substitute_ub(&self, t: u64, var: u64) -> bool {
+        let mut v = MaySubstitute { var, ub_concrete: self.is_concrete(self.mem.ld(var + 16)), covariant: 0 };
+        self.walk(&mut v, t, 0, None) == 0
+    }
+
+    fn refers_deferred(&self, t: u64) -> bool {
+        self.walk(&mut RefersDeferred, t, 0, None) != 0
+    }
+
+    /// `jl_find_free_typevars`, as a simple vector.
+    pub fn free_typevars(&mut self, t: u64) -> u64 {
+        let mut out = Vec::new();
+        self.find_free(t, None, &mut out);
+        self.svec(&out)
+    }
+
+    fn find_free(&self, t: u64, env: Binders, out: &mut Vec<u64>) {
+        let kind = self.tag(t);
+        let known = &self.known;
+        if kind == known.typevar {
+            if bound(env, t) {
+                return;
+            }
+            let inner = Env { var: t, val: 0, prev: env };
+            self.find_free_bounds(t, Some(&inner), out);
+            out.push(t);
+        } else if kind == self.types.typeapp {
+            out.push(t);
+        } else if kind == known.unionall {
+            let var = self.mem.ld(t);
+            self.find_free_bounds(var, env, out);
+            let inner = Env { var, val: 0, prev: env };
+            self.find_free(self.mem.ld(t + 8), Some(&inner), out);
+        } else if kind == known.datatype {
+            if self.type_flags(t) & HAS_FREE_TYPEVARS == 0 {
+                return;
+            }
+            for p in self.svec_items(self.type_params(t)) {
+                self.find_free(p, env, out);
+            }
+        } else if kind == known.union_ {
+            self.find_free(self.mem.ld(t), env, out);
+            self.find_free(self.mem.ld(t + 8), env, out);
+        } else if kind == known.typeeq || kind == known.typeegal {
+            self.find_free(self.mem.ld(t), env, out);
+        } else if kind == known.vararg && self.mem.ld(t) != 0 {
+            let n = self.mem.ld(t + 8);
+            if n != 0 {
+                self.find_free(n, env, out);
+            }
+            self.find_free(self.mem.ld(t), env, out);
+        }
+    }
+
+    fn find_free_bounds(&self, var: u64, env: Binders, out: &mut Vec<u64>) {
+        let (lb, ub) = (self.mem.ld(var + 8), self.mem.ld(var + 16));
+        if lb != self.bottom {
+            self.find_free(lb, env, out);
+        }
+        if ub != self.known.any {
+            self.find_free(ub, env, out);
+        }
+    }
+
+    // ---- The table of closed types
+
+    /// Puts every type of the image into the table by which `apply_type` finds a type that exists.
+    pub fn index_types(&mut self) {
+        let core = self.roots.core;
+        self.types.typeapp = self.core_type(core, "TypeApp");
+        self.types.anytype = self.core_type(core, "AnyType");
+        let list = self.roots.datatypes;
+        let n = self.svec_len(list);
+        let mut i = 0;
+        while i < n {
+            let t = self.svec_ref(list, i);
+            i += 1;
+            let w = self.mem.ld(t + 48);
+            let flags = w >> 32;
+            let name = self.type_name(t);
+            if name == self.tuple_name {
+                if flags & IS_CONCRETE == 0 {
+                    continue;
+                }
+            } else if flags & HAS_FREE_TYPEVARS != 0 {
+                continue;
+            }
+            let h = if self.hashes_stably(t) { w & 0xffff_ffff } else { K::unstable(name) };
+            self.types.table.add(h, t);
+        }
+        if self.empty_tuple == 0 {
+            self.find_empty_tuple();
+        }
+        self.types.tuple0 = self.tag(self.empty_tuple);
+    }
+
+    fn core_type(&mut self, core: u64, name: &str) -> u64 {
+        let s = self.sym(name);
+        if let Some(b) = self.find_binding(core, s) {
+            let p = self.mem.ld(b + 16);
+            if p != 0 && self.mem.ld(p) != 0 {
+                return self.mem.ld(p);
+            }
+        }
+        eprintln!("kernel: the image has no Core.{}", name);
+        std::process::exit(70)
+    }
+
+    /// `Tuple{}` has no parameters, so it isn't in the image's list: it is one of theirs.
+    fn find_empty_tuple(&mut self) {
+        let list = self.roots.datatypes;
+        let mut i = 0;
+        while i < self.svec_len(list) {
+            let ps = self.type_params(self.svec_ref(list, i));
+            let mut j = 0;
+            while j < self.svec_len(ps) {
+                let p = self.svec_ref(ps, j);
+                if self.is_tuple_type(p) && self.nparams(p) == 0 {
+                    self.empty_tuple = self.type_instance(p);
+                    return;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        eprintln!("kernel: the image has no Tuple{{}}");
+        std::process::exit(70)
+    }
+
+    /// Whether its hash is the same for every equal type (`typekey_hash` with `nofail` 0 isn't 0).
+    fn hashes_stably(&self, t: u64) -> bool {
+        let ps = self.type_params(t);
+        let n = self.svec_len(ps);
+        let mut i = 0;
+        while i < n {
+            let p = self.svec_ref(ps, i);
+            if !(self.is_datatype(p) && self.mem.ld(p + 48) as u32 != 0) {
+                match self.type_hash(p, false) {
+                    Ok(h) => if h == 0 {
+                        return false;
+                    },
+                    Err(_) => return false,
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// The place of a name's types that have no stable hash (Julia's `linearcache`): all together.
+    fn unstable(name: u64) -> u64 {
+        mix(0, name) | 1 << 63
+    }
+
+    fn table_hash(&self, name: u64, key: &[u64]) -> R<u64> {
+        let h = self.key_hash(name, key, false)?;
+        Ok(if h == 0 { K::unstable(name) } else { h as u64 })
+    }
+
+    /// `lookup_type`: the type with this name and these parameters, or 0.
+    fn find_type(&mut self, name: u64, key: &[u64]) -> R<u64> {
+        let h = self.table_hash(name, key)?;
+        let mut i = self.types.table.start(h);
+        while let Some((at, t)) = self.types.table.next(h, i) {
+            if self.type_name(t) == name && self.key_equal(t, key)? {
+                return Ok(t);
+            }
+            i = at + 1;
+        }
+        Ok(0)
+    }
+
+    /// `jl_cache_type_`
+    fn cache_type(&mut self, t: u64) -> R<()> {
+        let key = self.svec_items(self.type_params(t));
+        let h = self.table_hash(self.type_name(t), &key)?;
+        self.types.table.add(h, t);
+        Ok(())
+    }
+
+    /// `typekey_eq`
+    fn key_equal(&mut self, t: u64, key: &[u64]) -> R<bool> {
+        let ps = self.type_params(t);
+        if self.svec_len(ps) != key.len() as u64 {
+            return Ok(false);
+        }
+        let tuple = self.type_name(t) == self.tuple_name;
+        let mut i = 0;
+        while i < key.len() {
+            let (p, q) = (self.svec_ref(ps, i as u64), key[i]);
+            i += 1;
+            if p == q {
+                continue;
+            }
+            if tuple && (self.is_type_of(p) || self.is_type_of(q)) {
+                return Ok(false);
+            }
+            if self.equality_is_identity(p, q) || !self.types_equal_q(p, q)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `maybe_subtype_of_cache`
+    fn maybe_in_cache(&self, t: u64, covariant: bool) -> bool {
+        let u = self.unwrap_unionall(t);
+        if self.is_datatype(u) {
+            return self.type_flags(u) & MAYBE_SUBTYPE_OF_CACHE != 0;
+        }
+        if self.is_union(u) {
+            return self.maybe_in_cache(self.mem.ld(u), covariant) && self.maybe_in_cache(self.mem.ld(u + 8), covariant);
+        }
+        if self.is_typevar(u) && !covariant {
+            let lb = self.mem.ld(u + 8);
+            return lb == self.mem.ld(u + 16) || lb != self.bottom;
+        }
+        true
+    }
+
+    fn has_concrete_supertype(&self, t: u64) -> bool {
+        let u = self.unwrap_unionall(t);
+        if self.is_datatype(u) {
+            if self.is_abstract_type(u) || self.type_flags(u) & MAYBE_SUBTYPE_OF_CACHE == 0 {
+                return false;
+            }
+            if self.type_name(u) == self.tuple_name {
+                for p in self.svec_items(self.type_params(u)) {
+                    let p = if self.is_vararg(p) { self.vararg_type(p) } else { p };
+                    if !self.has_concrete_supertype(p) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if self.is_union(u) {
+            return self.has_concrete_supertype(self.mem.ld(u)) && self.has_concrete_supertype(self.mem.ld(u + 8));
+        }
+        if self.is_type_of(u) || u == self.bottom {
+            return true;
+        }
+        self.is_typevar(u) && self.has_concrete_supertype(self.mem.ld(u + 16))
+    }
+
+    /// `jl_type_equality_is_identity`
+    pub fn equality_is_identity(&self, a: u64, b: u64) -> bool {
+        let (c, d) = (self.is_concrete(a), self.is_concrete(b));
+        if c && d {
+            if self.type_name(a) != self.tuple_name || self.type_name(b) != self.tuple_name {
+                return true;
+            }
+            if self.type_flags(a) & self.type_flags(b) & HAS_CONCRETE_SUBTYPE != 0 {
+                return true;
+            }
+        }
+        (c && !self.has_concrete_supertype(b)) || (d && !self.has_concrete_supertype(a))
+    }
+
+    // ---- Unions
+
+    /// `jl_count_union_components`
+    pub fn union_len(&self, t: u64) -> u64 {
+        if self.is_union(t) { self.union_len(self.mem.ld(t)) + self.union_len(self.mem.ld(t + 8)) } else { 1 }
+    }
+
+    fn flatten_union(&mut self, t: u64, out: &mut Vec<u64>) {
+        let mut e = t;
+        while self.is_union(e) {
+            self.flatten_union(self.mem.ld(e), out);
+            e = self.mem.ld(e + 8);
+        }
+        let u = self.unwrap_unionall(e);
+        if u != e && self.is_union(u) {
+            // the union goes outside, and its `where`s to each member
+            let from = out.len();
+            self.flatten_union(self.mem.ld(u), out);
+            self.flatten_union(self.mem.ld(u + 8), out);
+            let mut i = from;
+            while i < out.len() {
+                out[i] = self.rewrap_unionall(out[i], e);
+                i += 1;
+            }
+        } else {
+            out.push(e);
+        }
+    }
+
+    /// `simple_subtype`, with whether `a` and `b` have free variables.
+    fn simple_subtype(&mut self, a: u64, b: u64, free_a: bool, free_b: bool, in_union: bool) -> R<bool> {
+        if a == self.bottom || b == self.known.any || self.egal_objects(a, b) {
+            return Ok(true);
+        }
+        if !free_a && !free_b {
+            let both = self.tag(a) == self.known.typeeq && self.tag(b) == self.known.typeeq;
+            if !in_union && both && self.tag(self.mem.ld(a)) != self.tag(self.mem.ld(b)) {
+                return Ok(false);
+            }
+            return self.subtype_q(a, b);
+        }
+        if self.is_typevar(a) {
+            let na = self.mem.ld(a + 16);
+            let free = free_a && self.has_free_typevars(na);
+            return self.simple_subtype(na, b, free, free_b, in_union);
+        }
+        if self.is_typevar(b) {
+            let nb = self.mem.ld(b + 8);
+            if self.is_leaf_bound(nb) {
+                return Ok(false);
+            }
+            let free = free_b && self.has_free_typevars(nb);
+            return self.simple_subtype(a, nb, free_a, free, in_union);
+        }
+        if b == self.known.typeofbottom {
+            return Ok(self.tag(a) == self.known.typeeq && self.mem.ld(a) == self.bottom);
+        }
+        Ok(false)
+    }
+
+    /// `is_leaf_bound` (subtype.c)
+    pub fn is_leaf_bound(&self, t: u64) -> bool {
+        if t == self.bottom || self.is_type_of(t) {
+            return true;
+        }
+        if self.is_datatype(t) {
+            return !self.is_abstract_type(t) && self.type_flags(t) & IS_CONCRETE != 0;
+        }
+        !self.is_type(t) && !self.is_typevar(t)
+    }
+
+    /// `merge_vararg_unions`: `Union{Tuple{}, Tuple{T}, Tuple{T, T, Vararg{T}}}` is `Tuple{Vararg{T}}`.
+    fn merge_varargs(&mut self, ts: &mut Vec<u64>) -> R<()> {
+        let mut i = ts.len();
+        while i > 1 {
+            i -= 1;
+            let tt = ts[i];
+            if tt == 0 || !self.is_tuple_type(tt) || self.nparams(tt) <= 1 {
+                continue;
+            }
+            let ps = self.svec_items(self.type_params(tt));
+            let last = ps.len() - 1;
+            let va = ps[last];
+            if !self.is_vararg(va) || self.mem.ld(va + 8) != 0 {
+                continue;
+            }
+            let t = self.vararg_type(va);
+            if !ps[..last].iter().all(|&p| self.egal_objects(p, t)) {
+                continue;
+            }
+            let mut least = last;
+            let mut j = i;
+            while j > 0 {
+                j -= 1;
+                let u = ts[j];
+                if u == 0 || !self.is_tuple_type(u) {
+                    break;
+                }
+                let qs = self.svec_items(self.type_params(u));
+                if qs.len() >= least {
+                    continue;
+                }
+                if qs.len() + 1 != least {
+                    break;
+                }
+                if qs.iter().all(|&q| self.egal_objects(q, t)) {
+                    ts[j] = 0;
+                    least -= 1;
+                }
+            }
+            if least == last {
+                continue;
+            }
+            let mut key = vec![t; least];
+            key.push(va);
+            ts[i] = self.apply_type(self.known.tuple, &key)?;
+        }
+        Ok(())
+    }
+
+    /// `jl_type_union`
+    pub fn union_of(&mut self, items: &[u64]) -> R<u64> {
+        if items.len() == 0 {
+            return Ok(self.bottom);
+        }
+        for &t in items {
+            if !self.is_type(t) && !self.is_typevar(t) {
+                return Err(self.type_error_rt("Union", "", self.known.type_, t));
+            }
+        }
+        if items.len() == 1 {
+            return Ok(items[0]);
+        }
+        let mut ts = Vec::new();
+        for &t in items {
+            self.flatten_union(t, &mut ts);
+        }
+        self.drop_subtypes(&mut ts, true)?;
+        self.sort_union(&mut ts);
+        self.merge_varargs(&mut ts)?;
+        Ok(self.fold_union(&ts))
+    }
+
+    /// Leaves out each member that another one covers.
+    fn drop_subtypes(&mut self, ts: &mut Vec<u64>, in_union: bool) -> R<()> {
+        let free: Vec<bool> = ts.iter().map(|&t| self.has_free_typevars(t)).collect();
+        for i in 0..ts.len() {
+            for j in 0..ts.len() {
+                if i != j && ts[i] != 0 && ts[j] != 0 && self.simple_subtype(ts[i], ts[j], free[i], free[j], in_union)? {
+                    ts[i] = 0;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fold_union(&mut self, ts: &[u64]) -> u64 {
+        let mut u = self.bottom;
+        for &t in ts.iter().rev() {
+            if t != 0 {
+                u = if u == self.bottom { t } else { self.new_union(t, u) };
+            }
+        }
+        u
+    }
+
+    /// `isort_union`
+    fn sort_union(&self, ts: &mut Vec<u64>) {
+        let mut i = 1;
+        while i < ts.len() {
+            let x = ts[i];
+            let mut j = i;
+            while j > 0 && self.union_order(x, ts[j - 1]) < 0 {
+                ts[j] = ts[j - 1];
+                j -= 1;
+            }
+            ts[j] = x;
+            i += 1;
+        }
+    }
+
+    /// `union_sort_cmp`: singletons first, then plain data, then other `DataType`s, by name.
+    fn union_order(&self, a: u64, b: u64) -> i32 {
+        if a == 0 {
+            return if b == 0 { 0 } else { 1 };
+        }
+        if b == 0 {
+            return -1;
+        }
+        let (da, db) = (self.is_datatype(a), self.is_datatype(b));
+        if da && db {
+            let (ra, rb) = (self.union_rank(a), self.union_rank(b));
+            return if ra != rb { if ra < rb { -1 } else { 1 } } else { self.name_order(a, b) };
+        }
+        if da || db {
+            return if da { -1 } else { 1 };
+        }
+        let (ta, tb) = (self.is_type_of(a), self.is_type_of(b));
+        if ta && tb {
+            return self.name_order(self.mem.ld(a), self.mem.ld(b));
+        }
+        if ta || tb {
+            return if ta { -1 } else { 1 };
+        }
+        self.name_order(self.unwrap_unionall(a), self.unwrap_unionall(b))
+    }
+
+    fn union_rank(&self, t: u64) -> i32 {
+        if self.is_singleton_type(t) {
+            0
+        } else if self.is_bits_type(t) {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// `strcmp`
+    fn text_order(&self, a: u64, b: u64) -> i32 {
+        let x = if a == 0 { Vec::new() } else { self.symbol_bytes(a) };
+        let y = if b == 0 { Vec::new() } else { self.symbol_bytes(b) };
+        let mut i = 0;
+        loop {
+            let p = if i < x.len() { x[i] as i32 } else { 0 };
+            let q = if i < y.len() { y[i] as i32 } else { 0 };
+            if p != q || p == 0 {
+                return p - q;
+            }
+            i += 1;
+        }
+    }
+
+    /// `datatype_name_cmp`: by module, name, number of parameters, and the first three of them.
+    fn name_order(&self, a: u64, b: u64) -> i32 {
+        if !self.is_datatype(a) {
+            return if self.is_datatype(b) { 1 } else { 0 };
+        }
+        if !self.is_datatype(b) {
+            return -1;
+        }
+        let (na, nb) = (self.type_name(a), self.type_name(b));
+        if na != nb {
+            let (ma, mb) = (self.mem.ld(na + 8), self.mem.ld(nb + 8));
+            let c = self.text_order(if ma == 0 { 0 } else { self.mem.ld(ma) }, if mb == 0 { 0 } else { self.mem.ld(mb) });
+            if c != 0 {
+                return c;
+            }
+            let c = self.text_order(self.mem.ld(na), self.mem.ld(nb));
+            if c != 0 {
+                return c;
+            }
+        }
+        let (n, m) = (self.nparams(a), self.nparams(b));
+        if n != m {
+            return if n < m { -1 } else { 1 };
+        }
+        let mut c = 0;
+        let mut i = 0;
+        while i < 3 && i < n {
+            let (p, q) = (self.param(a, i), self.param(b, i));
+            i += 1;
+            if p == q {
+                continue;
+            }
+            if self.is_datatype(p) && self.is_datatype(q) {
+                c = self.name_order(p, q);
+            } else if self.is_unionall(p) && self.is_unionall(q) {
+                c = self.name_order(self.unwrap_unionall(p), self.unwrap_unionall(q));
+            } else if self.is_value(p) && self.is_value(q) {
+                c = self.value_order(p, q);
+            } else {
+                c = 0;
+            }
+            if c != 0 {
+                return c;
+            }
+        }
+        c
+    }
+
+    /// `value_param_cmp`
+    fn value_order(&self, a: u64, b: u64) -> i32 {
+        let t = self.tag(a);
+        if t != self.tag(b) {
+            return self.name_order(t, self.tag(b));
+        }
+        if t == self.known.int64 {
+            let (x, y) = (self.mem.ld(a) as i64, self.mem.ld(b) as i64);
+            return if x < y { -1 } else if x > y { 1 } else { 0 };
+        }
+        if t == self.known.symbol {
+            return self.text_order(a, b);
+        }
+        if self.is_bits_type(t) {
+            if let Some(l) = self.layout(t) {
+                if !l.has_padding() {
+                    let mut i = 0;
+                    while i < l.size {
+                        let (x, y) = (self.mem.byte(a + i) as i32, self.mem.byte(b + i) as i32);
+                        if x != y {
+                            return x - y;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    // ---- `where`
+
+    /// `jl_type_unionall`
+    pub fn unionall(&mut self, v: u64, body: u64) -> R<u64> {
+        if self.is_vararg(body) {
+            let (t, n) = (self.mem.ld(body), self.mem.ld(body + 8));
+            let in_t = t != 0 && self.has_typevar(t, v);
+            let in_n = n != 0 && self.has_typevar(n, v);
+            if !in_t && !in_n {
+                return Ok(body);
+            }
+            if in_t && in_n {
+                return Err(self.error_rt("Wrapping `Vararg` directly in UnionAll is disallowed if the typevar occurs in both `T` and `N`"));
+            }
+            if in_t {
+                let w = self.unionall(v, t)?;
+                return self.wrap_vararg(w, n, true, 0);
+            }
+            return self.wrap_vararg(t, 0, true, 0);
+        }
+        if !self.is_type(body) && !self.is_typevar(body) && self.tag(body) != self.types.typeapp {
+            return Err(self.type_error_rt("UnionAll", "", self.known.type_, body));
+        }
+        if body == v {
+            return Ok(self.mem.ld(v + 16));
+        }
+        if !self.has_typevar(body, v) {
+            return Ok(body);
+        }
+        Ok(self.new_unionall(v, body))
+    }
+
+    /// `jl_rewrap_unionall`
+    pub fn rewrap_unionall(&mut self, t: u64, u: u64) -> u64 {
+        if !self.is_unionall(u) {
+            return t;
+        }
+        let t = self.rewrap_unionall(t, self.mem.ld(u + 8));
+        let v = self.mem.ld(u);
+        if t == v {
+            return self.mem.ld(v + 16);
+        }
+        if self.has_typevar(t, v) { self.new_unionall(v, t) } else { t }
+    }
+
+    // ---- Applying a type
+
+    /// `within_typevar`
+    fn within_typevar(&mut self, t: u64, lb: u64, ub: u64) -> R<bool> {
+        if self.is_typevar(t) || self.has_free_typevars(t) {
+            return Ok(true);
+        }
+        if !self.is_type(t) {
+            return Ok(lb == self.bottom && ub == self.known.any);
+        }
+        if !self.has_free_typevars(lb) && !self.subtype_q(lb, t)? {
+            return Ok(false);
+        }
+        Ok(self.has_free_typevars(ub) || self.subtype_q(t, ub)?)
+    }
+
+    /// `jl_apply_type`
+    pub fn apply_type(&mut self, t: u64, params: &[u64]) -> R<u64> {
+        self.apply_type_in(t, params, false)
+    }
+
+    /// `apply_type_`; `d`: types that refer to a group being defined are kept aside.
+    fn apply_type_in(&mut self, t: u64, params: &[u64], d: bool) -> R<u64> {
+        let n = params.len();
+        if t == self.known.tuple {
+            return self.inst_datatype(t, params.to_vec(), None, None, true, 0, d);
+        }
+        if t == self.known.union_ {
+            return self.union_of(params);
+        }
+        if t == self.known.typeeq {
+            if n == 0 {
+                return Ok(self.known.type_);
+            }
+            if n != 1 {
+                return Err(self.error_rt(&format!("too many parameters for type `TypeEq`: expected 1, got {}", n)));
+            }
+            if !self.is_valid_param(params[0]) {
+                return Err(self.type_error_rt("TypeEq", "parameter", self.known.type_, params[0]));
+            }
+            return self.type_eq(params[0]);
+        }
+        if t == self.known.typeegal {
+            if n != 1 {
+                return Err(self.error_rt(&format!("wrong number of parameters for type `TypeEgal`: expected 1, got {}", n)));
+            }
+            return self.type_egal(params[0]);
+        }
+        if n > 1 {
+            let u = self.unwrap_unionall(t);
+            if self.is_datatype(u) && n as u64 == self.nparams(u) && self.wrapper(self.type_name(u)) == t {
+                return self.inst_wrapper(t, params, 0, None, d);
+            }
+        }
+        let mut t = t;
+        let mut t0 = t;
+        for i in 0..n {
+            if !self.is_unionall(t0) {
+                let name = if self.is_datatype(t0) { self.name_text(self.type_name(t0)) } else { String::new() };
+                return Err(self.error_rt(&format!("too many parameters for type `{}`: expected {}, got {}", name, i, n)));
+            }
+            let p = params[i];
+            t0 = self.mem.ld(t0 + 8);
+            if !self.is_unionall(t) {
+                continue;
+            }
+            let var = self.mem.ld(t);
+            let (lb, ub) = (self.mem.ld(var + 8), self.mem.ld(var + 16));
+            if !self.has_free_typevars(lb) && !self.has_free_typevars(ub) && !self.within_typevar(p, lb, ub)? {
+                let inner = self.unwrap_unionall(t);
+                let mut is_wrapper = false;
+                if self.is_datatype(inner) {
+                    let mut w = self.wrapper(self.type_name(inner));
+                    while self.is_unionall(w) {
+                        if w == t {
+                            is_wrapper = true;
+                            break;
+                        }
+                        w = self.mem.ld(w + 8);
+                    }
+                }
+                if !is_wrapper {
+                    let name = if self.is_datatype(inner) { self.name_text(self.type_name(inner)) } else { "Type".to_string() };
+                    let var_name = self.symbol_text(self.mem.ld(var));
+                    return Err(self.type_error_rt(&name, &var_name, var, p));
+                }
+            }
+            t = self.instantiate_unionall_in(t, p, d)?;
+        }
+        Ok(t)
+    }
+
+    /// `Core.apply_type` (`jl_f_apply_type`), which checks its arguments first; all are objects.
+    pub fn apply_type_builtin(&mut self, args: &[u64]) -> R<u64> {
+        if args.len() == 0 {
+            return Err(self.argument_error_rt("apply_type: too few arguments (expected 1)"));
+        }
+        let t = args[0];
+        let params = &args[1..];
+        let type_ = self.known.type_;
+        if t == self.known.tuple {
+            for i in 0..params.len() {
+                let p = params[i];
+                if self.is_vararg(p) {
+                    if i + 1 != params.len() {
+                        return Err(self.type_error_rt("Tuple", "non-final parameter", type_, p));
+                    }
+                } else if !self.is_valid_param(p) {
+                    return Err(self.type_error_rt("Tuple", "parameter", type_, p));
+                }
+            }
+            return self.tuple_type(params);
+        }
+        if t == self.known.union_ {
+            return self.union_of(params);
+        }
+        if t == self.known.typeeq || t == self.known.typeegal {
+            self.count_args("apply_type", args.len(), 2, 2)?;
+            return self.apply_type(t, params);
+        }
+        if self.is_vararg(t) {
+            let (e, n) = (self.mem.ld(t), self.mem.ld(t + 8));
+            if e == 0 {
+                self.count_args("apply_type", args.len(), 2, 3)?;
+                return self.wrap_vararg(args[1], if args.len() == 3 { args[2] } else { 0 }, true, 0);
+            }
+            if n == 0 {
+                self.count_args("apply_type", args.len(), 2, 2)?;
+                return self.wrap_vararg(e, args[1], true, 0);
+            }
+        } else if self.is_unionall(t) {
+            for &p in params {
+                if !self.is_valid_param(p) {
+                    let number = self.is_nominal_isa(p, "Number");
+                    return Err(self.type_error_rt("Type", "parameter", if number { self.known.int64 } else { type_ }, p));
+                }
+            }
+            return self.apply_type(t, params);
+        } else if self.is_datatype(t) {
+            return Err(self.type_error_rt("apply_type", "", self.known.unionall, t));
+        }
+        Err(self.type_error_rt("Type{...} expression", "", self.known.unionall, t))
+    }
+
+    fn argument_error_rt(&mut self, text: &str) -> Stop {
+        let s = self.string(text.as_bytes());
+        let e = self.mem.alloc(self.known.argumenterror, 8);
+        self.mem.st(e, s.w);
+        Stop::Throw(Val { t: self.known.argumenterror, w: e })
+    }
+
+    /// `JL_NARGS`
+    fn count_args(&mut self, name: &str, n: usize, least: usize, most: usize) -> R<()> {
+        if n < least {
+            return Err(self.argument_error_rt(&format!("{}: too few arguments (expected {})", name, least)));
+        }
+        if n > most {
+            return Err(self.argument_error_rt(&format!("{}: too many arguments (expected {})", name, most)));
+        }
+        Ok(())
+    }
+
+    /// Whether the object's type is under `Base`'s or `Core`'s abstract type of this name, one with no parameters.
+    fn is_nominal_isa(&mut self, a: u64, name: &str) -> bool {
+        let s = self.sym(name);
+        let mut t = self.tag(a);
+        while t != self.known.any {
+            if self.mem.ld(self.type_name(t)) == s {
+                return true;
+            }
+            t = self.type_super(t);
+        }
+        false
+    }
+
+    /// `is_nestable_type_param`
+    fn is_nestable(&self, t: u64) -> bool {
+        let t = if self.is_named(t, self.namedtuple_name) { self.param(t, 1) } else { t };
+        if !self.is_tuple_type(t) {
+            return false;
+        }
+        self.svec_items(self.type_params(t)).iter().all(|&p| {
+            p == self.known.symbol || p == self.known.module || self.is_bits_type(p) || self.is_nestable(p)
+        })
+    }
+
+    /// `jl_valid_type_param`
+    pub fn is_valid_param(&self, a: u64) -> bool {
+        let t = self.tag(a);
+        if self.type_name(t) == self.tuple_name || self.type_name(t) == self.namedtuple_name {
+            return self.is_nestable(t);
+        }
+        if t == self.known.vararg {
+            return false;
+        }
+        self.is_kind(t) || t == self.known.typevar || t == self.known.symbol || self.is_bits_type(t) || t == self.known.module
+    }
+
+    /// `jl_instantiate_unionall`
+    pub fn instantiate_unionall(&mut self, u: u64, p: u64) -> R<u64> {
+        self.instantiate_unionall_in(u, p, false)
+    }
+
+    fn instantiate_unionall_in(&mut self, u: u64, p: u64, d: bool) -> R<u64> {
+        let env = Env { var: self.mem.ld(u), val: p, prev: None };
+        self.inst(self.mem.ld(u + 8), Some(&env), None, true, 0, d)
+    }
+
+    /// `jl_rename_unionall`: the same type with a variable of its own.
+    pub fn rename_unionall(&mut self, u: u64) -> R<u64> {
+        let var = self.mem.ld(u);
+        let v = self.make_typevar(self.mem.ld(var), self.mem.ld(var + 8), self.mem.ld(var + 16))?;
+        let env = Env { var, val: v, prev: None };
+        let body = self.inst(self.mem.ld(u + 8), Some(&env), None, false, 0, false)?;
+        let new = self.new_unionall(v, body);
+        self.mem.st(new + 16, self.mem.ld(u + 16));
+        Ok(new)
+    }
+
+    /// `jl_substitute_var`
+    pub fn substitute_var(&mut self, t: u64, var: u64, val: u64) -> R<u64> {
+        if val == var {
+            return Ok(t);
+        }
+        let env = Env { var, val, prev: None };
+        self.inst(t, Some(&env), None, true, 0, false)
+    }
+
+    /// `jl_substitute_var_nothrow`: 0 where the result can't be made.
+    pub fn substitute_var_nothrow(&mut self, t: u64, var: u64, val: u64, nothrow: u32) -> R<u64> {
+        if val == var {
+            return Ok(t);
+        }
+        let nothrow = if self.is_typevar(val) { 0 } else { nothrow };
+        let env = Env { var, val, prev: None };
+        self.inst(t, Some(&env), None, true, nothrow, false)
+    }
+
+    /// `jl_instantiate_type_in_env`: `ty` with the variables of `env`'s `where`s replaced; `Union{}` where that can't be.
+    pub fn instantiate_in_env(&mut self, ty: u64, env: u64, vals: &[u64]) -> R<u64> {
+        if !self.is_unionall(env) {
+            return Ok(ty);
+        }
+        match self.inst_in_env(ty, env, vals, None) {
+            Err(Stop::Throw(_)) => Ok(self.bottom),
+            other => other,
+        }
+    }
+
+    fn inst_in_env(&mut self, ty: u64, env: u64, vals: &[u64], prev: Binders) -> R<u64> {
+        let mut val = vals[0];
+        // `svec(value, constrained)` marks a value that subtyping wasn't sure of
+        if self.tag(val) == self.known.svec && self.svec_len(val) == 2 && self.tag(self.svec_ref(val, 1)) == self.known.bool_ {
+            val = self.svec_ref(val, 0);
+        }
+        let e = Env { var: self.mem.ld(env), val, prev };
+        let body = self.mem.ld(env + 8);
+        if self.is_unionall(body) {
+            self.inst_in_env(ty, body, &vals[1..], Some(&e))
+        } else {
+            self.inst(ty, Some(&e), None, true, 0, false)
+        }
+    }
+
+    /// `inst_datatype_env`: a name's wrapper with all its parameters.
+    fn inst_wrapper(&mut self, t: u64, params: &[u64], at: usize, env: Binders, d: bool) -> R<u64> {
+        if self.is_datatype(t) {
+            return self.inst_datatype(t, params.to_vec(), None, env, true, 0, d);
+        }
+        let e = Env { var: self.mem.ld(t), val: params[at], prev: env };
+        self.inst_wrapper(self.mem.ld(t + 8), params, at + 1, Some(&e), d)
+    }
+
+    /// `jl_apply_tuple_type`, for parameters that are types of values or have been checked.
+    pub fn tuple_type(&mut self, items: &[u64]) -> R<u64> {
+        let mut h = items.len() as u64;
+        for &t in items {
+            h = mix(h, t);
+        }
+        let mut i = self.types.tuples.start(h);
+        while let Some((at, t)) = self.types.tuples.next(h, i) {
+            if self.has_params(t, items) {
+                return Ok(t);
+            }
+            i = at + 1;
+        }
+        let t = self.inst_datatype(self.known.tuple, items.to_vec(), None, None, true, 0, false)?;
+        if self.is_tuple_type(t) && self.has_params(t, items) {
+            self.types.tuples.add(h, t);
+        }
+        Ok(t)
+    }
+
+    #[inline]
+    fn has_params(&self, t: u64, items: &[u64]) -> bool {
+        let ps = self.type_params(t);
+        if self.svec_len(ps) != items.len() as u64 {
+            return false;
+        }
+        let mut i = 0;
+        while i < items.len() {
+            if self.svec_ref(ps, i as u64) != items[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// `extract_wrapper`, 0 for none
+    fn extract_wrapper(&self, t: u64) -> u64 {
+        let t = self.unwrap_unionall(t);
+        if self.is_datatype(t) {
+            return self.wrapper(self.type_name(t));
+        }
+        if self.is_union(t) {
+            let w = self.extract_wrapper(self.mem.ld(t));
+            return if w != 0 { w } else { self.extract_wrapper(self.mem.ld(t + 8)) };
+        }
+        if self.is_typevar(t) { self.extract_wrapper(self.mem.ld(t + 16)) } else { 0 }
+    }
+
+    /// The name's wrapper, if `t` is equal to it, or else `t`.
+    fn as_wrapper(&mut self, t: u64) -> R<u64> {
+        let w = self.extract_wrapper(t);
+        if w != 0 && w != t && !self.has_free_typevars(t) && self.types_equal_q(t, w)? {
+            return Ok(w);
+        }
+        Ok(t)
+    }
+
+    /// `check_datatype_parameters`: `false` if they don't fit, which only `nothrow` may see.
+    fn check_params(&mut self, name: u64, params: &[u64], nothrow: u32) -> R<bool> {
+        let np = params.len();
+        let mut vars = Vec::with_capacity(np);
+        let mut lbs = Vec::with_capacity(np);
+        let mut ubs = Vec::with_capacity(np);
+        let mut w = self.wrapper(name);
+        while self.is_unionall(w) {
+            let v = self.mem.ld(w);
+            vars.push(v);
+            lbs.push(self.mem.ld(v + 8));
+            ubs.push(self.mem.ld(v + 16));
+            w = self.mem.ld(w + 8);
+        }
+        for i in 0..np {
+            let mut v = vars[i];
+            if !self.within_typevar(params[i], lbs[i], ubs[i])? {
+                if nothrow != 0 {
+                    return Ok(false);
+                }
+                if self.mem.ld(v + 8) != lbs[i] || self.mem.ld(v + 16) != ubs[i] {
+                    v = self.make_typevar(self.mem.ld(v), lbs[i], ubs[i])?;
+                }
+                let (func, context) = (self.name_text(name), self.symbol_text(self.mem.ld(v)));
+                return Err(self.type_error_rt(&func, &context, v, params[i]));
+            }
+            for j in i + 1..np {
+                for upper in [false, true] {
+                    let b = if upper { ubs[j] } else { lbs[j] };
+                    if b == self.known.any || b == self.bottom {
+                        continue;
+                    }
+                    let level = if nothrow == 0 { 0 } else if upper { 2 } else { 1 };
+                    let nb = self.substitute_var_nothrow(b, v, params[i], level)?;
+                    if nb == 0 {
+                        return Ok(false);
+                    }
+                    if upper {
+                        ubs[j] = nb;
+                    } else {
+                        lbs[j] = nb;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// `normalize_unionalls`
+    fn normalize_unionalls(&mut self, t: u64) -> R<u64> {
+        if self.is_union(t) {
+            let (a, b) = (self.mem.ld(t), self.mem.ld(t + 8));
+            let (x, y) = (self.normalize_unionalls(a)?, self.normalize_unionalls(b)?);
+            return Ok(if x != a || y != b { self.new_union(x, y) } else { t });
+        }
+        if self.tag(t) == self.known.typeeq {
+            let a = self.mem.ld(t);
+            let x = self.normalize_unionalls(a)?;
+            return if x != a && self.tag(x) == self.tag(a) { self.type_eq(x) } else { Ok(t) };
+        }
+        if !self.is_unionall(t) {
+            return Ok(t);
+        }
+        let mut u = t;
+        let body = self.normalize_unionalls(self.mem.ld(t + 8))?;
+        if body != self.mem.ld(t + 8) {
+            u = self.new_unionall(self.mem.ld(t), body);
+        }
+        let var = self.mem.ld(u);
+        let ub = self.mem.ld(var + 16);
+        if self.mem.ld(var + 8) == ub || self.may_substitute_ub(body, var) {
+            return match self.instantiate_unionall(u, ub) {
+                Err(Stop::Throw(_)) => Ok(u),
+                other => other,
+            };
+        }
+        Ok(u)
+    }
+
+    /// `jl_tupletype_fill`
+    fn fill_tuple(&mut self, n: u64, t: u64, check: bool, nothrow: u32, d: bool) -> R<u64> {
+        let mut t = t;
+        if check {
+            if !self.is_valid_param(t) {
+                if nothrow != 0 {
+                    return Ok(0);
+                }
+                return Err(self.type_error_rt("Vararg", "type", self.known.type_, t));
+            }
+            t = self.normalize_unionalls(t)?;
+            t = self.as_wrapper(t)?;
+        }
+        if n > 1 << 28 {
+            not_supported!("a tuple type of {} parameters", n);
+        }
+        self.inst_datatype(self.known.tuple, vec![t; n as usize], None, None, false, nothrow, d)
+    }
+
+    /// `lookup_type_stack`
+    fn find_making(&mut self, stack: Option<&Making>, name: u64, params: &[u64]) -> R<u64> {
+        let mut s = stack;
+        while let Some(x) = s {
+            if self.type_name(x.tt) == name && self.key_equal(x.tt, params)? {
+                return Ok(x.tt);
+            }
+            s = x.prev;
+        }
+        Ok(0)
+    }
+
+    /// `lookup_deferred_type`
+    fn find_deferred(&mut self, name: u64, params: &[u64]) -> R<u64> {
+        let list = match &self.types.deferred {
+            Some(d) => d.list.clone(),
+            None => return Ok(0),
+        };
+        for t in list {
+            if self.type_name(t) == name && self.key_equal(t, params)? {
+                return Ok(t);
+            }
+        }
+        Ok(0)
+    }
+
+    /// `inst_datatype_inner`: the type with `dt`'s name and these parameters, found or made. 0 if it can't be and `nothrow` is set.
+    fn inst_datatype(&mut self, dt: u64, params: Vec<u64>, stack: Option<&Making>, env: Binders, check: bool, nothrow: u32, d: bool) -> R<u64> {
+        let mut params = params;
+        let name = self.type_name(dt);
+        let is_tuple = name == self.tuple_name;
+        let is_named_tuple = name == self.namedtuple_name;
+        let mut cacheable = true;
+        if is_tuple {
+            let mut i = 0;
+            while i < params.len() {
+                let mut p = params[i];
+                if self.is_vararg(p) {
+                    if self.mem.ld(p) == 0 {
+                        p = self.param(self.known.tuple, 0);
+                        params[i] = p;
+                    }
+                    if self.vararg_type(p) == self.bottom {
+                        let mut n = self.mem.ld(p + 8);
+                        if n != 0 && self.is_int(n) {
+                            if self.mem.ld(n) == 0 {
+                                n = 0;
+                            } else {
+                                p = self.bottom;
+                            }
+                        }
+                        if n == 0 {
+                            // it can only be of length 0
+                            params.pop();
+                            break;
+                        }
+                    }
+                }
+                if p == self.bottom {
+                    if nothrow != 0 {
+                        return Ok(0);
+                    }
+                    return Err(self.error_rt("Tuple field type cannot be Union{}"));
+                }
+                if !self.is_concrete(p) {
+                    cacheable = false;
+                }
+                i += 1;
+            }
+        } else {
+            cacheable = !params.iter().any(|&p| self.has_free_typevars(p));
+        }
+        if cacheable {
+            let mut found = self.find_type(name, &params)?;
+            if found == 0 && d {
+                found = self.find_deferred(name, &params)?;
+            }
+            if found != 0 {
+                return Ok(found);
+            }
+        }
+        if check {
+            let mut changed = false;
+            for i in 0..params.len() {
+                let p = params[i];
+                if p == self.bottom || self.is_datatype(p) || self.is_vararg(p) || (!cacheable && self.has_free_typevars(p)) {
+                    continue;
+                }
+                let w = self.as_wrapper(p)?;
+                if w != p {
+                    params[i] = w;
+                    changed = true;
+                }
+            }
+            if cacheable && changed {
+                let found = self.find_type(name, &params)?;
+                if found != 0 {
+                    return Ok(found);
+                }
+            }
+        }
+        let found = self.find_making(stack, name, &params)?;
+        if found != 0 {
+            return Ok(found);
+        }
+        if check && !is_tuple {
+            if !self.check_params(name, &params, nothrow)? {
+                return Ok(0);
+            }
+        } else if params.len() == 0 {
+            return Ok(self.types.tuple0);
+        }
+        if is_tuple && self.is_vararg(params[params.len() - 1]) {
+            // `Tuple{..., Vararg{Int, 3}}` is `Tuple{..., Int, Int, Int}`
+            let last = params[params.len() - 1];
+            let e = self.vararg_type(last);
+            let n = self.mem.ld(last + 8);
+            if params.len() == 1 && e == self.known.any && n == 0 {
+                return Ok(self.known.tuple);
+            }
+            if n != 0 && self.is_int(n) {
+                let n = self.mem.ld(n);
+                if n == 0 || !self.has_free_typevars(e) {
+                    if params.len() == 1 {
+                        return self.fill_tuple(n, e, false, 0, d);
+                    }
+                    if n > 1 << 28 {
+                        not_supported!("a tuple type of {} parameters", n);
+                    }
+                    params.pop();
+                    for _ in 0..n {
+                        params.push(e);
+                    }
+                    return self.inst_datatype(self.known.tuple, params, None, None, check, nothrow, d);
+                }
+            }
+        }
+        if check {
+            let mut changed = false;
+            if is_tuple {
+                cacheable = true;
+            }
+            for i in 0..params.len() {
+                let p = params[i];
+                let q = self.normalize_unionalls(p)?;
+                if q != p {
+                    params[i] = q;
+                    changed = true;
+                }
+                if is_tuple && !self.is_concrete(q) {
+                    cacheable = false;
+                }
+            }
+            if changed {
+                if cacheable && d {
+                    let found = self.find_deferred(name, &params)?;
+                    if found != 0 {
+                        return Ok(found);
+                    }
+                }
+                let found = self.find_making(stack, name, &params)?;
+                if found != 0 {
+                    return Ok(found);
+                }
+            }
+        }
+        let defer = d && cacheable && params.iter().any(|&p| self.refers_deferred(p));
+        if cacheable && !defer {
+            // what was made meanwhile may have included it
+            let found = self.find_type(name, &params)?;
+            if found != 0 {
+                return Ok(found);
+            }
+        }
+
+        let ps = self.svec(&params);
+        let t = self.new_datatype_object();
+        self.mem.st(t, name);
+        self.mem.st(t + 16, ps);
+        let kept = self.type_flags(dt) & (IS_PRIMITIVE | IS_MUTATION_FREE);
+        self.set_flag(t, kept, true);
+        let top = Making { tt: t, prev: stack };
+        if is_tuple {
+            self.mem.st(t + 24, ps);
+        } else if is_named_tuple {
+            match self.named_tuple_fields(params[0], params[1], nothrow)? {
+                Some(types) => self.mem.st(t + 24, types),
+                None => return Ok(0),
+            }
+        } else if name == self.memoryref_name || name == self.memory_name {
+            if !self.is_typevar(params[0]) && self.tag(params[0]) != self.known.symbol {
+                if nothrow != 0 {
+                    return Ok(0);
+                }
+                return Err(self.type_error_rt("GenericMemory", "isatomic parameter", self.known.symbol, params[0]));
+            }
+            if !self.is_typevar(params[2]) && !self.is_addrspace(params[2]) {
+                if nothrow != 0 {
+                    return Ok(0);
+                }
+                return Err(self.type_error_rt("GenericMemory", "addrspace parameter", self.known.addrspace, params[2]));
+            }
+        }
+        let primary = self.primary(name);
+        self.precompute(t, cacheable)?;
+        if self.mem.ld(primary + 40) != 0 && !defer {
+            self.compute_layout(t)?;
+        }
+        let sup = self.type_super(dt);
+        if is_tuple || is_named_tuple {
+            self.mem.st(t + 8, self.known.any);
+        } else if sup != 0 {
+            let s = self.inst(sup, env, Some(&top), check, nothrow, d)?;
+            if s == 0 {
+                return Ok(0);
+            }
+            self.mem.st(t + 8, s);
+        }
+        let own = self.type_fields(dt);
+        let types = if own == 0 { self.type_fields(primary) } else { own };
+        if types == 0 || sup == 0 {
+            // its own definition isn't complete: `reinstantiate` goes on with it
+            self.types.partial.entry(name).or_insert_with(|| Vec::new()).push(t);
+        } else if !is_tuple && !is_named_tuple {
+            if self.svec_len(types) == 0 {
+                self.mem.st(t + 24, types);
+            } else if cacheable {
+                if own == 0 {
+                    self.compute_field_types(t, Some(&top), d)?;
+                } else {
+                    let fields = self.inst_field_types(types, env, Some(&top), d)?;
+                    self.mem.st(t + 24, fields);
+                }
+            }
+        }
+        if cacheable {
+            if defer {
+                if let Some(x) = &mut self.types.deferred {
+                    x.list.push(t);
+                }
+            } else {
+                if self.mem.ld(t + 40) == 0 && self.type_fields(t) != 0 && self.is_concrete(t) {
+                    self.compute_layout(t)?;
+                }
+                self.cache_type(t)?;
+            }
+        }
+        Ok(t)
+    }
+
+    /// The field types of `NamedTuple{names, types}`; `None` if it can't be, which only `nothrow` may see.
+    fn named_tuple_fields(&mut self, names: u64, types: u64, nothrow: u32) -> R<Option<u64>> {
+        if self.has_free_typevars(names) || self.has_free_typevars(types) {
+            return Ok(Some(self.roots.empty_svec));
+        }
+        let ty = self.tag(names);
+        if self.type_name(ty) != self.tuple_name {
+            if nothrow != 0 {
+                return Ok(None);
+            }
+            return Err(self.type_error_rt("NamedTuple", "names", self.known.tuple, names));
+        }
+        // a tuple of symbols holds their addresses
+        let n = self.nparams(ty);
+        let mut seen = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            if self.param(ty, i) != self.known.symbol {
+                if nothrow != 0 {
+                    return Ok(None);
+                }
+                let got = match self.get_field(self.unbox(names), i)? {
+                    Some(v) => self.boxed(v),
+                    None => not_supported!("an unset name in a NamedTuple's names"),
+                };
+                return Err(self.type_error_rt("NamedTuple", "name", self.known.symbol, got));
+            }
+            let s = self.mem.ld(names + 8 * self.slot_of(ty, i));
+            if seen.contains(&s) {
+                if nothrow != 0 {
+                    return Ok(None);
+                }
+                let text = self.symbol_text(s);
+                return Err(self.error_rt(&format!("duplicate field name in NamedTuple: \"{}\" is not unique", text)));
+            }
+            seen.push(s);
+        }
+        if types == self.bottom && n > 0 {
+            let all = vec![self.bottom; n as usize];
+            return Ok(Some(self.svec(&all)));
+        }
+        if !self.is_datatype(types) {
+            if nothrow != 0 {
+                return Ok(None);
+            }
+            return Err(self.error_rt("NamedTuple field type must be a tuple datatype"));
+        }
+        if self.is_va_tuple(types) || self.nparams(types) != n {
+            if nothrow != 0 {
+                return Ok(None);
+            }
+            return Err(self.error_rt("NamedTuple names and field types must have matching lengths"));
+        }
+        Ok(Some(self.type_params(types)))
+    }
+
+    /// Where field `i` of a tuple type is, in words.
+    fn slot_of(&self, t: u64, i: u64) -> u64 {
+        match self.layout(t) {
+            Some(l) => self.field(l, i).offset / 8,
+            None => i,
+        }
+    }
+
+    /// `jl_is_addrspacecore`
+    fn is_addrspace(&self, a: u64) -> bool {
+        self.type_name(self.tag(a)) == self.wrapper_name(self.known.addrspace)
+    }
+
+    fn new_datatype_object(&mut self) -> u64 {
+        let t = self.mem.alloc(self.known.datatype, 56);
+        self.mem.st(t + 48, (HAS_CONCRETE_SUBTYPE | MAYBE_SUBTYPE_OF_CACHE) << 32);
+        t
+    }
+
+    /// `jl_precompute_memoized_dt`: what a type says of itself, but for its layout.
+    fn precompute(&mut self, t: u64, cacheable: bool) -> R<()> {
+        let name = self.type_name(t);
+        let is_tuple = name == self.tuple_name;
+        let mut free = false;
+        let mut in_cache = true;
+        let mut concrete = self.mem.byte(name + 104) & 1 == 0;
+        let mut dispatch = is_tuple;
+        let mut inhabited = self.type_flags(t) & HAS_CONCRETE_SUBTYPE != 0;
+        let params = self.svec_items(self.type_params(t));
+        for &q in &params {
+            let mut p = q;
+            if !free {
+                free = self.has_free_typevars(p);
+                if free {
+                    concrete = false;
+                }
+            }
+            if is_tuple {
+                if concrete {
+                    concrete = self.is_concrete(p) || p == self.bottom;
+                }
+                if dispatch {
+                    let kind = self.tag(p);
+                    dispatch = if kind == self.known.datatype {
+                        (!self.is_kind(p) && self.is_concrete(p)) || p == self.known.typeofbottom
+                    } else {
+                        kind == self.known.typeegal || (kind == self.known.typeeq && self.mem.ld(p) == self.bottom)
+                    };
+                }
+            }
+            if self.is_vararg(p) {
+                p = self.mem.ld(p);
+            } else if is_tuple && inhabited {
+                if (!self.is_type(p) && !self.is_typevar(p)) || p == self.bottom {
+                    inhabited = false;
+                }
+            }
+            if in_cache {
+                in_cache = p == 0 || self.maybe_in_cache(p, is_tuple) || !self.has_free_typevars(p);
+            }
+        }
+        self.set_flag(t, HAS_FREE_TYPEVARS, free);
+        self.set_flag(t, MAYBE_SUBTYPE_OF_CACHE, in_cache);
+        self.set_flag(t, IS_CONCRETE, concrete);
+        self.set_flag(t, IS_DISPATCH_TUPLE, dispatch);
+        self.set_flag(t, HAS_CONCRETE_SUBTYPE, inhabited);
+        let h = self.key_hash(name, &params, cacheable)?;
+        let w = self.mem.ld(t + 48);
+        self.mem.st(t + 48, w & !0xffff_ffff | h as u64);
+        Ok(())
+    }
+
+    /// `inst_ftypes`: a field type that can't be is `Union{}`.
+    fn inst_field_types(&mut self, types: u64, env: Binders, stack: Option<&Making>, d: bool) -> R<u64> {
+        let mut out = Vec::new();
+        for t in self.svec_items(types) {
+            out.push(match self.inst(t, env, stack, true, 0, d) {
+                Ok(p) => if self.is_type(p) || self.is_typevar(p) { p } else { self.bottom },
+                Err(Stop::Throw(_)) => self.bottom,
+                Err(e) => return Err(e),
+            });
+        }
+        Ok(self.svec(&out))
+    }
+
+    /// `compute_fieldtypes_`
+    fn compute_field_types(&mut self, t: u64, stack: Option<&Making>, d: bool) -> R<u64> {
+        let name = self.type_name(t);
+        let primary = self.primary(name);
+        let types = self.type_fields(primary);
+        if types == 0 {
+            let text = self.name_text(name);
+            return Err(self.error_rt(&format!("cannot determine field types of incomplete type {}", text)));
+        }
+        let top = Making { tt: t, prev: stack };
+        let vars = self.svec_items(self.type_params(primary));
+        let vals = self.svec_items(self.type_params(t));
+        let fields = self.with_env(&vars, &vals, None, types, &top, d)?;
+        self.mem.st(t + 24, fields);
+        Ok(fields)
+    }
+
+    /// Instantiates `types` where each variable has its value.
+    fn with_env(&mut self, vars: &[u64], vals: &[u64], env: Binders, types: u64, top: &Making, d: bool) -> R<u64> {
+        if vars.len() == 0 {
+            return self.inst_field_types(types, env, Some(top), d);
+        }
+        let e = Env { var: vars[0], val: vals[0], prev: env };
+        self.with_env(&vars[1..], &vals[1..], Some(&e), types, top, d)
+    }
+
+    /// The types of a `DataType`'s fields, worked out once: a simple vector (`jl_get_fieldtypes`).
+    pub fn field_types(&mut self, t: u64) -> R<u64> {
+        let ts = self.type_fields(t);
+        if ts != 0 { Ok(ts) } else { self.compute_field_types(t, None, false) }
+    }
+
+    pub fn field_type(&mut self, t: u64, i: u64) -> R<u64> {
+        let ts = self.type_fields(t);
+        let ts = if ts == 0 { self.field_types(t)? } else { ts };
+        Ok(self.svec_ref(ts, i))
+    }
+
+    /// `inst_tuple_w_`
+    fn inst_tuple(&mut self, t: u64, env: Binders, stack: Option<&Making>, check: bool, nothrow: u32, d: bool) -> R<u64> {
+        let ps = self.type_params(t);
+        let n = self.svec_len(ps);
+        if n == 1 && self.is_vararg(self.svec_ref(ps, 0)) {
+            // `Tuple{Vararg{T, N}}` with both known, such as `Dims{3}`
+            let va = self.svec_ref(ps, 0);
+            let (vt, vn) = (self.vararg_type(va), self.mem.ld(va + 8));
+            let (mut e_t, mut e_n) = (0, 0);
+            let mut e = env;
+            while let Some(x) = e {
+                if x.var == vt {
+                    e_t = x.val;
+                } else if x.var == vn {
+                    e_n = x.val;
+                }
+                e = x.prev;
+            }
+            if e_t != 0 && e_n != 0 && self.is_int(e_n) {
+                let n = self.mem.ld(e_n) as i64;
+                if n >= 0 {
+                    return self.fill_tuple(n as u64, e_t, check, nothrow, d);
+                }
+                if nothrow != 0 {
+                    return Ok(0);
+                }
+                return Err(self.error_rt(&format!("Vararg length is negative: {}", n)));
+            }
+        }
+        let mut params = Vec::with_capacity(n as usize);
+        let mut changed = false;
+        for i in 0..n {
+            let e = self.svec_ref(ps, i);
+            let mut p = self.inst(e, env, stack, check, nothrow, d)?;
+            if p == 0 {
+                if nothrow == 1 || (i + 1 == n && self.is_vararg(e)) {
+                    return Ok(0);
+                }
+                p = self.bottom;
+            }
+            params.push(p);
+            changed |= p != e;
+        }
+        if !changed {
+            return Ok(t);
+        }
+        self.inst_datatype(t, params, stack, env, check, nothrow, d)
+    }
+
+    /// `inst_type_w_`: `t` with the variables of `env` replaced. With `nothrow` it is 0 where that can't be; with 2, an
+    /// inexact answer will do for a parameter that isn't invariant.
+    fn inst(&mut self, t: u64, env: Binders, stack: Option<&Making>, check: bool, nothrow: u32, d: bool) -> R<u64> {
+        let exact = if nothrow != 0 { 1 } else { 0 };
+        let kind = self.tag(t);
+        if kind == self.known.datatype {
+            let ps = self.type_params(t);
+            let n = self.svec_len(ps);
+            if n == 0 {
+                return Ok(t);
+            }
+            if self.type_name(t) == self.tuple_name {
+                return self.inst_tuple(t, env, stack, check, nothrow, d);
+            }
+            let mut params = Vec::with_capacity(n as usize);
+            let mut changed = false;
+            for i in 0..n {
+                let e = self.svec_ref(ps, i);
+                let p = self.inst(e, env, stack, check, exact, d)?;
+                if p == 0 {
+                    return Ok(0);
+                }
+                params.push(p);
+                changed |= p != e;
+            }
+            if !changed {
+                return Ok(t);
+            }
+            return self.inst_datatype(t, params, stack, env, check, nothrow, d);
+        }
+        if kind == self.known.typevar {
+            let mut e = env;
+            while let Some(x) = e {
+                if x.var == t {
+                    return Ok(x.val);
+                }
+                e = x.prev;
+            }
+            return Ok(t);
+        }
+        if kind == self.known.unionall {
+            let (var, body) = (self.mem.ld(t), self.mem.ld(t + 8));
+            let (lb0, ub0) = (self.mem.ld(var + 8), self.mem.ld(var + 16));
+            let lb = self.inst(lb0, env, stack, check, exact, d)?;
+            if lb == 0 {
+                return Ok(0);
+            }
+            let ub = self.inst(ub0, env, stack, check, nothrow, d)?;
+            let new = if ub == 0 {
+                if lb != self.bottom {
+                    return Ok(0);
+                }
+                self.bottom
+            } else if lb != lb0 || ub != ub0 {
+                self.make_typevar(self.mem.ld(var), lb, ub)?
+            } else {
+                var
+            };
+            let inner = Env { var, val: new, prev: env };
+            let new_body = self.inst(body, Some(&inner), stack, check, nothrow, d)?;
+            if new_body == 0 {
+                return Ok(0);
+            }
+            if !self.has_typevar(new_body, new) && self.has_typevar(body, var) {
+                return Ok(new_body);
+            }
+            return Ok(if new_body != body || new != var { self.new_unionall(new, new_body) } else { t });
+        }
+        if kind == self.known.union_ {
+            let (a0, b0) = (self.mem.ld(t), self.mem.ld(t + 8));
+            let mut a = self.inst(a0, env, stack, check, nothrow, d)?;
+            let mut b = self.inst(b0, env, stack, check, nothrow, d)?;
+            if nothrow != 0 {
+                if a != 0 && !self.is_typevar(a) && !self.is_type(a) {
+                    a = 0;
+                }
+                if b != 0 && !self.is_typevar(b) && !self.is_type(b) {
+                    b = 0;
+                }
+            }
+            if a == a0 && b == b0 {
+                return Ok(t);
+            }
+            if !check {
+                return Ok(self.new_union(a, b));
+            }
+            if a == 0 || b == 0 {
+                return Ok(if nothrow == 1 { 0 } else if a == 0 { b } else { a });
+            }
+            return self.union_of(&[a, b]);
+        }
+        if kind == self.known.typeeq || kind == self.known.typeegal {
+            let e = self.mem.ld(t);
+            let p = self.inst(e, env, stack, check, exact, d)?;
+            if p == 0 || p == e {
+                return Ok(if p == 0 { 0 } else { t });
+            }
+            return if kind == self.known.typeeq { self.type_eq(p) } else { self.type_egal(p) };
+        }
+        if kind == self.known.vararg {
+            let (t0, n0) = (self.mem.ld(t), self.mem.ld(t + 8));
+            let (mut e, mut n) = (0, 0);
+            if t0 != 0 {
+                e = self.inst(t0, env, stack, check, nothrow, d)?;
+                if e == 0 {
+                    if nothrow != 2 {
+                        return Ok(0);
+                    }
+                    e = self.bottom;
+                }
+                if n0 != 0 {
+                    n = self.inst(n0, env, stack, check, exact, d)?;
+                    if n == 0 {
+                        return Ok(0);
+                    }
+                }
+            }
+            if e == t0 && n == n0 {
+                return Ok(t);
+            }
+            return self.wrap_vararg(e, n, check, nothrow);
+        }
+        Ok(t)
+    }
+
+    // ---- `Type{t}`, `TypeEgal{t}`, `Vararg{t, n}`
+
+    /// `jl_wrap_Type`: `Type{t}`
+    pub fn type_eq(&mut self, t: u64) -> R<u64> {
+        let mut t = t;
+        if self.tag(t) == self.known.typeeq && self.mem.ld(t) == self.bottom {
+            t = self.known.typeofbottom;
+        }
+        let w = self.extract_wrapper(t);
+        if w != 0 && w != t && self.tag(w) == self.tag(t) {
+            t = self.as_wrapper(t)?;
+        }
+        let of_bottom = self.type_name(self.known.typeofbottom) + 56;
+        if t == self.bottom && self.mem.ld(of_bottom) != 0 {
+            return Ok(self.mem.ld(of_bottom));
+        }
+        let e = self.mem.alloc(self.known.typeeq, 8);
+        self.mem.st(e, t);
+        if t == self.bottom {
+            self.mem.st(of_bottom, e);
+        }
+        Ok(e)
+    }
+
+    /// `jl_wrap_TypeEgal`. The same object for the same `t`, so that an address stands for it.
+    pub fn type_egal(&mut self, t: u64) -> R<u64> {
+        let h = mix(0, t);
+        let mut i = self.types.egals.start(h);
+        while let Some((at, e)) = self.types.egals.next(h, i) {
+            if self.mem.ld(e) == t {
+                return Ok(e);
+            }
+            i = at + 1;
+        }
+        if !self.is_type(t) || self.has_free_typevars(t) {
+            return Err(self.type_error_rt("TypeEgal", "parameter", self.known.type_, t));
+        }
+        if t == self.bottom {
+            return Ok(self.known.typeofbottom);
+        }
+        let e = self.mem.alloc(self.known.typeegal, 8);
+        self.mem.st(e, t);
+        self.types.egals.add(h, e);
+        Ok(e)
+    }
+
+    /// The type by which a call looks up an argument that is itself a type (`jl_inst_arg_tuple_type`, and `Core.Typeof`).
+    pub fn lookup_type_of_type(&mut self, t: u64) -> R<u64> {
+        if self.has_free_typevars(t) { self.type_eq(t) } else { self.type_egal(t) }
+    }
+
+    /// `jl_wrap_vararg`; 0 for a missing type or count, and for no result where `nothrow` is set.
+    pub fn wrap_vararg(&mut self, t: u64, n: u64, check: bool, nothrow: u32) -> R<u64> {
+        let mut t = t;
+        if check {
+            if n != 0 && !self.is_typevar(n) && !self.is_union(self.unwrap_unionall(n)) {
+                if !self.is_int(n) {
+                    if nothrow != 0 {
+                        return Ok(0);
+                    }
+                    return Err(self.type_error_rt("Vararg", "count", self.known.int64, n));
+                }
+                let count = self.mem.ld(n) as i64;
+                if count < 0 {
+                    if nothrow != 0 {
+                        return Ok(0);
+                    }
+                    return Err(self.error_rt(&format!("Vararg length is negative: {}", count)));
+                }
+            }
+            if t != 0 {
+                if !self.is_valid_param(t) {
+                    if nothrow != 0 {
+                        return Ok(0);
+                    }
+                    return Err(self.type_error_rt("Vararg", "type", self.known.type_, t));
+                }
+                t = self.normalize_unionalls(t)?;
+                t = self.as_wrapper(t)?;
+            }
+        }
+        let v = self.mem.alloc(self.known.vararg, 16);
+        self.mem.st(v, t);
+        self.mem.st(v + 8, n);
+        Ok(v)
+    }
+
+    /// `jl_substitute_datatype`: `t` with every use of `x`'s name replaced by `y`'s.
+    pub fn substitute_datatype(&mut self, t: u64, x: u64, y: u64) -> R<u64> {
+        let kind = self.tag(t);
+        if kind == self.known.datatype {
+            let params = self.svec_items(self.type_params(t));
+            let mut new = Vec::with_capacity(params.len());
+            for &p in &params {
+                new.push(self.substitute_datatype(p, x, y)?);
+            }
+            let same_name = self.type_name(t) == self.type_name(x);
+            if !same_name && new == params {
+                return Ok(t);
+            }
+            let w = self.wrapper(self.type_name(if same_name { y } else { t }));
+            if self.is_tuple_type(w) {
+                return self.inst_datatype(self.known.tuple, new, None, None, false, 0, false);
+            }
+            return self.instantiate_in_env(self.unwrap_unionall(w), w, &new);
+        }
+        if kind == self.known.unionall {
+            let (var, body0) = (self.mem.ld(t), self.mem.ld(t + 8));
+            let (lb0, ub0) = (self.mem.ld(var + 8), self.mem.ld(var + 16));
+            let lb = self.substitute_datatype(lb0, x, y)?;
+            let ub = self.substitute_datatype(ub0, x, y)?;
+            let body = self.substitute_datatype(body0, x, y)?;
+            if lb != lb0 || ub != ub0 {
+                let v = self.make_typevar(self.mem.ld(var), lb, ub)?;
+                let body = self.substitute_var(body, var, v)?;
+                return Ok(self.new_unionall(v, body));
+            }
+            return Ok(if body != body0 { self.new_unionall(var, body) } else { t });
+        }
+        if kind == self.known.union_ {
+            let (a0, b0) = (self.mem.ld(t), self.mem.ld(t + 8));
+            let a = self.substitute_datatype(a0, x, y)?;
+            let b = self.substitute_datatype(b0, x, y)?;
+            return Ok(if a != a0 || b != b0 { self.new_union(a, b) } else { t });
+        }
+        if kind == self.known.typeeq || kind == self.known.typeegal {
+            let e = self.substitute_datatype(self.mem.ld(t), x, y)?;
+            if e == self.mem.ld(t) {
+                return Ok(t);
+            }
+            return if kind == self.known.typeeq { self.type_eq(e) } else { self.type_egal(e) };
+        }
+        if kind == self.known.vararg && self.mem.ld(t) != 0 {
+            let e = self.substitute_datatype(self.mem.ld(t), x, y)?;
+            if e != self.mem.ld(t) {
+                return self.wrap_vararg(e, self.mem.ld(t + 8), false, 0);
+            }
+        }
+        Ok(t)
+    }
+}
+

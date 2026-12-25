@@ -1,0 +1,352 @@
+use std::fs::File;
+use std::io::Read;
+use crate::intrinsics::{prim_of_name, Prim};
+use crate::kernel::{Stop, K};
+use crate::mem::Val;
+
+struct Input {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl Input {
+    fn byte(&mut self) -> u8 {
+        let b = self.bytes[self.at];
+        self.at += 1;
+        b
+    }
+
+    fn number(&mut self, n: usize) -> u64 {
+        let mut v = 0u64;
+        for i in 0..n {
+            v |= (self.byte() as u64) << (8 * i) as u32;
+        }
+        v
+    }
+
+    fn text(&mut self) -> String {
+        let n = self.number(4) as usize;
+        let mut b = Vec::with_capacity(n);
+        for _ in 0..n {
+            b.push(self.byte());
+        }
+        String::from_utf8_lossy(&b).to_string()
+    }
+}
+
+/// What rc1 answered.
+enum Want {
+    Value(usize, Vec<u8>),
+    Divide,
+    Error(u8, String),
+}
+
+struct Fuzz {
+    k: K,
+    types: Vec<u64>,
+    names: Vec<String>,
+}
+
+impl Fuzz {
+    fn is_open_nan(&self, t: u64, b: &[u8]) -> bool {
+        match self.k.float_format(t) {
+            Some(f) => whole(b) == crate::intrinsics::unsure(f),
+            None => false,
+        }
+    }
+
+    fn is_nan(&self, t: u64, b: &[u8]) -> bool {
+        match self.k.float_format(t) {
+            Some(f) => crate::intrinsics::is_nan(f, whole(b)),
+            None => false,
+        }
+    }
+
+    fn size(&self, t: u64) -> u64 {
+        match self.k.layout(t) {
+            Some(l) => l.size,
+            None => 0,
+        }
+    }
+
+    /// The object that holds `size` bytes of a value: `read` takes them from the input.
+    fn value(&mut self, t: u64, input: &mut Input) -> Val {
+        let size = self.size(t);
+        if self.k.held(t) {
+            return Val { t, w: input.number(size as usize) };
+        }
+        let a = self.k.mem.alloc(t, size);
+        for i in 0..size {
+            let b = input.byte();
+            self.k.mem.set_byte(a + i, b);
+        }
+        Val { t, w: a }
+    }
+
+    fn bytes_of(&mut self, v: Val) -> Vec<u8> {
+        let size = self.size(v.t);
+        let mut out = Vec::with_capacity(size as usize);
+        for i in 0..size {
+            out.push(if self.k.held(v.t) { (v.w >> (8 * i) as u32) as u8 } else { self.k.mem.byte(v.w + i) });
+        }
+        out
+    }
+
+    /// The value's type and bytes; a pair's are its first field's and then its second's.
+    fn flatten(&mut self, v: Val) -> Result<(u64, Vec<u8>), Stop> {
+        if !self.k.is_tuple_type(v.t) {
+            let b = self.bytes_of(v);
+            return Ok((v.t, b));
+        }
+        let mut out = Vec::new();
+        for i in 0..2 {
+            match self.k.get_field(v, i)? {
+                Some(f) => {
+                    for b in self.bytes_of(f) {
+                        out.push(b);
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok((v.t, out))
+    }
+
+    fn describe(&mut self, thrown: Val) -> (u8, String) {
+        let t = thrown.t;
+        if t == self.k.known.divideerror {
+            return (1, String::new());
+        }
+        let field = |k: &mut K, i: u64| match k.get_field(thrown, i) {
+            Ok(Some(v)) => v,
+            _ => Val { t: 0, w: 0 },
+        };
+        if t == self.k.known.errorexception || t == self.k.known.argumenterror {
+            let m = field(&mut self.k, 0);
+            let kind = if t == self.k.known.errorexception { 2 } else { 4 };
+            return (kind, self.k.text(m.w));
+        }
+        if t == self.k.known.typeerror {
+            let f = field(&mut self.k, 0);
+            let c = field(&mut self.k, 1);
+            let e = field(&mut self.k, 2);
+            let g = field(&mut self.k, 3);
+            let expected = self.type_name_of(e.w);
+            let got = self.type_name_of(g.t);
+            return (3, format!("{}|{}|{}|{}", self.k.symbol_text(f.w), self.k.text(c.w), expected, got));
+        }
+        (5, String::from("another exception"))
+    }
+
+    fn type_name_of(&self, t: u64) -> String {
+        if t == self.k.known.datatype {
+            return String::from("DataType");
+        }
+        if t == self.k.known.unionall {
+            return String::from("UnionAll");
+        }
+        for i in 0..self.types.len() {
+            if self.types[i] == t {
+                return self.names[i].clone();
+            }
+        }
+        format!("?{:#x}", t)
+    }
+}
+
+struct Tally {
+    name: String,
+    args: String,
+    cases: u64,
+    wrong: u64,
+    gave_up: u64,
+    lacking: u64,
+    note: String,
+}
+
+/// Up to eight bytes as a word.
+fn whole(b: &[u8]) -> u64 {
+    let mut w = 0;
+    for (i, x) in b.iter().take(8).enumerate() {
+        w |= (*x as u64) << (8 * i);
+    }
+    w
+}
+
+fn hex(b: &[u8]) -> String {
+    let mut s = String::new();
+    let mut i = b.len();
+    while i > 0 {
+        i -= 1;
+        s.push_str(&format!("{:02x}", b[i]));
+    }
+    s
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.len() < 3 {
+        eprintln!("usage: fuzz IMAGE CASES");
+        std::process::exit(64);
+    }
+    let k = image::load(&argv[1], 1 << 24);
+    let mut file = match File::open(&argv[2]) {
+        Ok(f) => f,
+        Err(_) => std::process::exit(66),
+    };
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        std::process::exit(66);
+    }
+    let mut input = Input { bytes, at: 0 };
+    let types = k.svec_items(k.roots.extra);
+    let mut names = Vec::new();
+    let n = input.number(4) as usize;
+    for _ in 0..n {
+        names.push(input.text());
+    }
+    let mut z = Fuzz { k, types, names };
+    // the pairs that checked operations give are made before the mark
+    let bool_ = z.k.known.bool_;
+    for i in 0..z.types.len() {
+        let t = z.types[i];
+        if z.k.is_tuple_type(t) {
+            let first = z.k.param(t, 0);
+            if z.k.tuple_type(&[first, bool_]).is_err() {
+                eprintln!("fuzz: no tuple type");
+                std::process::exit(1);
+            }
+        }
+    }
+    let runtime = argv.len() > 3;
+    let mark = z.k.mem.words.len();
+    let mut tallies: Vec<Tally> = Vec::new();
+    let mut shown = 0;
+    while input.at < input.bytes.len() {
+        let name = input.text();
+        let id: Prim = match prim_of_name(&name) {
+            Some(p) => p,
+            None => {
+                eprintln!("fuzz: no intrinsic {}", name);
+                std::process::exit(1)
+            }
+        };
+        let nargs = input.byte() as usize;
+        let mut kinds = Vec::new();
+        let mut at = Vec::new();
+        let mut label = String::new();
+        for _ in 0..nargs {
+            let kind = input.byte();
+            let i = input.number(2) as usize;
+            kinds.push(kind);
+            at.push(i);
+            if label.len() > 0 {
+                label.push_str(", ");
+            }
+            label.push_str(&z.names[i]);
+        }
+        let cases = input.number(4);
+        let mut tally = Tally { name: name.clone(), args: label, cases, wrong: 0, gave_up: 0, lacking: 0, note: String::new() };
+        for _ in 0..cases {
+            // values are dropped again after each case, so that memory stays small
+            z.k.mem.words.truncate(mark);
+            let mut args = Vec::with_capacity(nargs);
+            let mut said = Vec::new();
+            for j in 0..nargs {
+                let v = if kinds[j] == 0 {
+                    let t = z.types[at[j]];
+                    let v = z.value(t, &mut input);
+                    said.push(hex(&z.bytes_of(v)));
+                    v
+                } else {
+                    z.k.unbox(z.types[at[j]])
+                };
+                args.push(v);
+            }
+            let kind = input.byte();
+            let want = if kind == 0 {
+                let i = input.number(2) as usize;
+                let t = z.types[i];
+                let size = if z.k.is_tuple_type(t) { z.size(z.k.param(t, 0)) + 1 } else { z.size(t) };
+                let mut b = Vec::with_capacity(size as usize);
+                for _ in 0..size {
+                    b.push(input.byte());
+                }
+                Want::Value(i, b)
+            } else if kind == 1 {
+                Want::Divide
+            } else {
+                Want::Error(kind, input.text())
+            };
+            let asked = if runtime { z.k.intrinsic_runtime(id, &args) } else { z.k.pure_intrinsic(id, &args) };
+            let got = match asked {
+                Ok(v) => z.flatten(v).map(|x| Ok(x)),
+                Err(Stop::Throw(e)) => Ok(Err(z.describe(e))),
+                Err(stop) => Err(stop),
+            };
+            let (same, answer) = match got {
+                // a NaN whose bits rc1 leaves to chance has a mark of its own in the kernel, and is right if rc1 has any NaN
+                Ok(Ok((t, b))) if z.is_open_nan(t, &b) => match &want {
+                    Want::Value(i, w) if t == z.types[*i] && z.is_nan(t, w) => {
+                        tally.gave_up += 1;
+                        if tally.note.len() == 0 {
+                            tally.note = String::from("a NaN of unknown bits");
+                        }
+                        continue;
+                    }
+                    _ => (false, format!("{} {}", z.type_name_of(t), hex(&b))),
+                },
+                Ok(Ok((t, b))) => match &want {
+                    Want::Value(i, w) => (t == z.types[*i] && b == *w, format!("{} {}", z.type_name_of(t), hex(&b))),
+                    _ => (false, format!("{} {}", z.type_name_of(t), hex(&b))),
+                },
+                Ok(Err((code, message))) => {
+                    let same = match &want {
+                        Want::Divide => code == 1,
+                        Want::Error(c, m) => *c == code && *m == message,
+                        _ => false,
+                    };
+                    (same, format!("throws {} {}", code, message))
+                }
+                Err(Stop::GaveUp(m)) => {
+                    tally.gave_up += 1;
+                    if tally.note.len() == 0 {
+                        tally.note = format!("gave up: {}", m);
+                    }
+                    continue;
+                }
+                Err(Stop::Not(m)) => {
+                    tally.lacking += 1;
+                    if tally.note.len() == 0 {
+                        tally.note = format!("not supported: {}", m);
+                    }
+                    continue;
+                }
+                Err(Stop::Throw(_)) => (false, String::from("a field threw")),
+                Err(Stop::Exit(_)) => (false, String::from("the program ended")),
+            };
+            if !same {
+                tally.wrong += 1;
+                if tally.wrong <= 3 && shown < 4000 {
+                    shown += 1;
+                    let wanted = match &want {
+                        Want::Value(i, w) => format!("{} {}", z.names[*i], hex(w)),
+                        Want::Divide => String::from("DivideError"),
+                        Want::Error(c, m) => format!("throws {} {}", c, m),
+                    };
+                    println!("MISMATCH {} ({}) of {}: rc1 {}, kernel {}", tally.name, tally.args, said.join(" "), wanted, answer);
+                }
+            }
+        }
+        tallies.push(tally);
+    }
+    let (mut cases, mut wrong, mut gave_up, mut lacking) = (0u64, 0u64, 0u64, 0u64);
+    for t in &tallies {
+        cases += t.cases;
+        wrong += t.wrong;
+        gave_up += t.gave_up;
+        lacking += t.lacking;
+        println!("GROUP\t{}\t{}\t{}\t{}\t{}\t{}\t{}", t.name, t.args, t.cases, t.wrong, t.gave_up, t.lacking, t.note);
+    }
+    println!("TOTAL {} cases in {} groups: {} mismatches, {} gave up, {} not supported", cases, tallies.len(), wrong, gave_up, lacking);
+}

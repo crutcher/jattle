@@ -1,0 +1,187 @@
+//! The command line, and whole programs.
+
+use std::io::Write;
+use crate::kernel::{Stop, K, R};
+use crate::mem::Val;
+
+/// Where the kernel is, for the message about a fault.
+static KERNEL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct Options {
+    out: String,
+    limit: u64,
+    stats: bool,
+    profile: bool,
+}
+
+pub fn command(args: &[String]) -> i32 {
+    if args.len() < 3 {
+        eprintln!("usage: kernel IMAGE light | kernel IMAGE run FILE [--out OUT] [--limit STEPS] [--stats] [--profile]");
+        return 64;
+    }
+    let start = std::time::Instant::now();
+    let mut k = crate::image::load(&args[1], 1 << 24);
+    let loaded = start.elapsed().as_micros();
+    let mut o = Options { out: String::new(), limit: u64::MAX - 1, stats: false, profile: false };
+    let mut files = Vec::new();
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                o.out = args[i].clone();
+            }
+            "--limit" => {
+                i += 1;
+                o.limit = args[i].parse().unwrap_or(u64::MAX);
+            }
+            "--stats" => o.stats = true,
+            "--profile" => o.profile = true,
+            "--trace" => k.run.trace = true,
+            // for tests: it may print what rc1 doesn't, and says where
+            "--undecided-as-compiled" => k.run.as_compiled = true,
+            _ => files.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    k.run.limit = o.limit;
+    k.run.profile = o.profile;
+    let start = std::time::Instant::now();
+    let command = args[2].clone();
+    if command != "light" && command != "run" {
+        eprintln!("kernel: no such command");
+        return 64;
+    }
+    KERNEL.store(&k as *const K as u64, std::sync::atomic::Ordering::Relaxed);
+    std::panic::set_hook(Box::new(|info| {
+        // a fault of the kernel's own, never an outcome of the program
+        eprintln!("kernel: a fault: {}", info);
+        let k = KERNEL.load(std::sync::atomic::Ordering::Relaxed) as *const K;
+        eprintln!("{}", unsafe { (*k).backtrace(30) });
+        std::process::exit(70)
+    }));
+    let r = if command == "light" { k.light() } else { k.program(&files[0]) };
+    k.host.flush();
+    let (mut ending, mut status) = k.ending(r);
+    if status != STOPPED {
+        // what Julia does at the end of a program, however it ended
+        match k.at_exit(status) {
+            Ok(n) => status = n,
+            Err(e) => (ending, status) = k.ending(Err(e)),
+        }
+    }
+    let took = start.elapsed().as_micros() as u64;
+    k.host.flush();
+    if o.out.len() > 0 {
+        if let Ok(mut f) = std::fs::File::create(&o.out) {
+            let _ = f.write_all(ending.as_bytes());
+            let _ = f.write_all(b"\n");
+        }
+    } else if ending != "ok" {
+        eprintln!("{}", ending);
+    }
+    if o.stats {
+        let steps = k.run.steps;
+        eprintln!("loaded in {} us; {} steps in {} us, {} ns a step; {} calls found, {} codes; {} MB", loaded, steps, took,
+            took * 1000 / (steps + 1), k.run.found.len(), k.run.code.codes.len(), k.mem.words.len() >> 17);
+    }
+    for q in &k.run.asked {
+        if o.stats {
+            eprintln!("asked inference: {}", q);
+        }
+    }
+    for (place, n) in &k.run.undecided {
+        eprintln!("undecided {} times: {}", n, place);
+    }
+    if o.profile {
+        eprintln!("{}", k.profile(200));
+    }
+    status
+}
+
+/// The status when the kernel stops for a reason of its own (70 is EX_SOFTWARE). A program may end with the same number: the
+/// message tells them apart.
+const STOPPED: i32 = 70;
+
+impl K {
+    fn base_global(&mut self, name: &str) -> R<Val> {
+        let s = self.sym(name);
+        let base = self.obj(self.roots.base);
+        self.get_global(base, s, self.world)
+    }
+
+    fn light(&mut self) -> R<()> {
+        let plus = self.base_global("+")?;
+        let one = self.int(1);
+        let two = self.call_julia(plus, &[one, one], self.world)?;
+        let println = self.base_global("println")?;
+        self.call_julia(println, &[two], self.world)?;
+        Ok(())
+    }
+
+    /// `Base.include(Main, PROGRAM_FILE)`, as in rc1's `exec_options`: a program's own `include` goes by its folder.
+    fn program(&mut self, path: &str) -> R<()> {
+        if std::fs::File::open(path).is_err() {
+            eprintln!("kernel: no such file");
+            std::process::exit(66)
+        }
+        self.open_stdin()?;
+        let name = self.sym("PROGRAM_FILE");
+        let b = self.module_binding(self.roots.base, name);
+        let text = self.string(path.as_bytes());
+        self.set_global("setglobal!", b, text, self.world)?;
+        let include = self.base_global("include")?;
+        let main = self.obj(self.roots.main);
+        self.call_julia(include, &[main, text], self.world)?;
+        // `Base._start`: a `main` that is marked with `@main` runs once the file is through
+        let marked = self.base_global("should_use_main_entrypoint")?;
+        let marked = self.call_julia(marked, &[], self.world)?;
+        if marked.w & 1 == 1 {
+            let name = self.sym("main");
+            let main = self.get_global(main, name, self.world)?;
+            let args = self.base_global("ARGS")?;
+            let r = self.call_julia(main, &[args], self.world)?;
+            if r.t != self.known.nothing_t {
+                let int32 = self.obj(self.known.int32);
+                let n = self.call_julia(int32, &[r], self.world)?;
+                return Err(Stop::Exit(n.w as i32));
+            }
+        }
+        Ok(())
+    }
+
+    /// How a run ended, in one line, and the status: `ok`, the first line of Julia's own message, or the kernel's reason for stopping.
+    fn ending(&mut self, r: R<()>) -> (String, i32) {
+        match r {
+            Ok(()) => ("ok".to_string(), 0),
+            Err(Stop::Exit(n)) => ("ok".to_string(), n),
+            Err(Stop::Not(what)) => (format!("kernel: not supported: {}\n{}", what, self.backtrace(30)), STOPPED),
+            Err(Stop::GaveUp(what)) => (format!("kernel: gave up: {}\n{}", what, self.backtrace(30)), STOPPED),
+            Err(Stop::Throw(e)) => {
+                let mut e = e;
+                // LoadError(file, line, error): the error inside is the program's
+                while self.symbol_text(self.mem.ld(self.type_name(e.t))) == "LoadError" {
+                    e = self.unbox(self.mem.ld(e.w + 16));
+                }
+                let shown = self.show(e.t);
+                match self.message(e) {
+                    Ok(text) => match text.split('\n').next() {
+                        Some(line) => (line.to_string(), 1),
+                        None => (text, 1),
+                    },
+                    Err(Stop::Exit(n)) => ("ok".to_string(), n),
+                    Err(Stop::Not(what)) => (format!("kernel: not supported: {} (while showing a {})\n{}", what, shown, self.backtrace(30)), STOPPED),
+                    Err(Stop::GaveUp(what)) => (format!("kernel: gave up: {} (while showing a {})\n{}", what, shown, self.backtrace(30)), STOPPED),
+                    Err(Stop::Throw(e2)) => (format!("kernel: an error of type {} while showing one of type {}", self.show(e2.t), shown), STOPPED),
+                }
+            }
+        }
+    }
+
+    fn message(&mut self, e: Val) -> R<String> {
+        let sprint = self.base_global("sprint")?;
+        let showerror = self.base_global("showerror")?;
+        let s = self.call_julia(sprint, &[showerror, e], self.world)?;
+        Ok(self.text(s.w))
+    }
+}
