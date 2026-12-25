@@ -81,6 +81,10 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
   `regenerate.sh` when Julia is on the path, and fails if the expectations change.
 - **Unit tests:** the lexer's tests are in [`syntax_matchers`](../syntax/matchers) (`src/tests.rt`),
   written with its matchers. `lexer_test` here runs one smoke test, `classes`, in `src/bytes.rt`.
+- **Laws and fuzzing** (#1716): [`lexer_testing`](testing)'s `laws` (`Lossless`, `NoEnd`, and `Prefixes`:
+  a prefix lexes as the text does up to 8 bytes before the cut) on arbitrary bytes and Julia-like text,
+  500 cases each in its tests, and for as long as it is given by [`lexer_fuzz`](fuzz), guided by the
+  token kinds reached (129 of the 131 codes, every kind `lex` makes, in a 60-second run with `--seed 7`).
 - **Not checked:** no mutation run is recorded for this crate (`tests/mutants/` has none).
 
 ## Pitfalls
