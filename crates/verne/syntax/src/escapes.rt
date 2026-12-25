@@ -1,10 +1,13 @@
 //! The escapes of character and string literals (`v.unescape_range`, JuliaSyntax's
 //! `unescape_julia_string`): the bytes they stand for, and a diagnostic for each bad one. Used by
-//! `validate_tokens` (#92) for the diagnostics, and by literal values (#70) for the bytes.
+//! `validate_tokens` (#92) for the diagnostics, and by literal values (#70) for the bytes: a string
+//! chunk's (`string_value`) and a character literal's (`char_value`), as `parse_julia_literal` gives
+//! them.
 
 use crate::classes::{bytes_of, utf8_of};
 use crate::literal::hex_digit;
 use crate::stream::Diagnostic;
+use utf8::decode;
 
 ghost { use Rattle.syntax.specs.Validate as v };
 ghost { from RattleGenerated.Prelude use cond, ltb, eqb, length };
@@ -273,4 +276,67 @@ pub fn unescape_raw(src: &[u8], delim: u8, start: usize, e: usize) -> Vec<u8>
     }
     push_backslashes(&mut out, run / 2);
     out
+}
+
+/// How many bytes Julia's `read(io, Char)` takes from `bytes` (`v.read_char`): `decode`'s width, and
+/// none from no bytes.
+pub fn read_char(bytes: &[u8]) -> usize
+    ensures { result ≡ v.read_char bytes.now }
+{
+    if bytes.len() == 0 {
+        return 0;
+    }
+    decode(bytes[0], &bytes[1..]).width
+}
+
+/// A string chunk's value (`v.string_value`): what JuliaSyntax's `parse_julia_literal` gives a
+/// `String` or `CmdString` leaf. `raw` is the leaf's raw-string flag: a raw chunk's text by
+/// `unescape_raw` (`` ` `` delimits a command, `cmd`, and `"` a string), and another's by `unescape`,
+/// none if an escape is bad.
+pub fn string_value(text: &[u8], cmd: bool, raw: bool) -> Option<Vec<u8>>
+    ensures { result ≡ v.string_value text.now cmd raw }
+{
+    if raw {
+        return Some(unescape_raw(text, if cmd { 96 } else { 34 }, 0, text.len()));
+    }
+    let (out, _, error) = unescape(text, 0, text.len());
+    if error {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// The byte at `i`, or 0 past the end.
+fn byte_at(bs: &[u8], i: usize) -> u32
+    ensures { (result ≡ get_or bs.now i 0) × (result < 256) }
+{
+    if i < bs.len() {
+        return bs[i] as u32;
+    }
+    0
+}
+
+/// A character's bytes, at most four, left-aligned in 32 bits (`v.char_bits`): Julia's `Char`.
+fn char_bits(bs: &[u8]) -> u32
+    ensures { result ≡ v.char_bits bs.now }
+{
+    byte_at(bs, 0) * 16777216 + byte_at(bs, 1) * 65536 + byte_at(bs, 2) * 256 + byte_at(bs, 3)
+}
+
+/// A character literal's value from the text between its quotes (`v.char_value`), as
+/// `parse_julia_literal` gives a `Char` leaf: its escapes decoded, then read as one `Char`, which is
+/// its bytes left-aligned in 32 bits, invalid or overlong ones too (#744). None if an escape is bad,
+/// if there are no bytes, or if they are more than one character.
+pub fn char_value(text: &[u8]) -> Option<u32>
+    ensures { result ≡ v.char_value text.now }
+{
+    let (out, _, error) = unescape(text, 0, text.len());
+    if error | (out.len() == 0) {
+        return None;
+    }
+    if read_char(&out) != out.len() {
+        return None;
+    }
+    Some(char_bits(&out))
 }

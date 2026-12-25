@@ -359,6 +359,42 @@ def gen_char_text(c):
     return int.from_bytes(out, "big")
 
 
+def gen_char_literal(c):
+    """The text between a character literal's quotes (#70): a character's bytes (`gen_char_text`), or
+    escapes that make one: `\\x` bytes that form a character, an overlong or cut-short one, or more
+    than one; `\\u` and `\\U` across Unicode, surrogates and past U+10FFFF; octal; one-letter
+    escapes good and bad; and sometimes a byte or an escape more, which makes it more than one."""
+    def hexes(bs):
+        return b"".join(b"\\x%02x" % b for b in bs)
+
+    k = c.draw(5)
+    if k == 0:
+        n = gen_char_text(c)
+        out = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    elif k == 1:
+        # As `\x` escapes: whole characters, overlong, surrogate, past U+10FFFF, cut short, lone.
+        forms = [b"\x41", b"\xc3\xa9", b"\xe2\x88\x80", b"\xf0\x9f\x98\x80", b"\xc0\x80", b"\xe0\x80",
+                 b"\xe0\x80\x80", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xf8\x88", b"\xff", b"\x80",
+                 b"\x80\x80", b"\xc3", b"\xf0\x9f\x98"]
+        out = hexes(forms[c.draw(len(forms) - 1)])
+    elif k == 2:
+        out = hexes(bytes(c.draw(255) for _ in range(1 + c.draw(4))))
+    elif k == 3:
+        p = [0, 0x41, 0x7f, 0x80, 0xe9, 0x7ff, 0x800, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0xffff, 0x10000, 0x10ffff,
+             0x110000, 0xffffffff, c.draw(0x10ffff)][c.draw(16)]
+        digits = b"%x" % p
+        if p <= 0xffff and c.draw(1):
+            out = b"\\u" + digits[:4]
+        else:
+            out = b"\\U" + digits[:8]
+    else:
+        out = [b"\\n", b"\\t", b"\\0", b"\\7", b"\\377", b"\\400", b"\\'", b"\\\\", b"\\q", b"\\", b"\\x",
+               b"\\xg", b"\\u", b"\\U110000", b"a", "\u00e9".encode()][c.draw(15)]
+    if c.draw(3) == 0:
+        out += [b"a", b"\\n", b"\\x80", b"\x80", b"\\"][c.draw(4)]
+    return int.from_bytes(out, "big")
+
+
 def gen_invalid_text(c):
     """An ErrorInvalidUTF8 token's text: one invalid character, or, as a string's text can be, several
     characters with at least one invalid among them, and the ones `escape_string` treats apart (quotes,
@@ -1908,7 +1944,7 @@ def gen_program_text(c):
 
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
-              "floatlit": gen_float_literal, "esctext": gen_escape_text,
+              "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
               "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
@@ -1951,6 +1987,10 @@ CRATES = {
         "ops": {
             "float": ["floatlit"],
             "unescape": ["esctext"],
+            "strlit": ["esctext"],
+            "rawstr": ["esctext"],
+            "rawcmd": ["esctext"],
+            "charlit": ["charlit"],
             "reprchar": ["chartext"],
             "reprinvalid": ["invalidtext"],
             "validate": ["source"],

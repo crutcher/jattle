@@ -2,6 +2,12 @@
 
 const JS = Base.JuliaSyntax
 
+# parse_julia_literal of all of t's bytes as a leaf of kind k with flags f.
+literal_of(t, k, f) = (buf = Vector{UInt8}(text_of(t)); JS.parse_julia_literal(buf, JS.SyntaxHead(JS.Kind(k), f), 1:length(buf)))
+
+# A string chunk's value as its bytes in hex (`-` for none), or `error` for a bad escape.
+string_lit(t, k, f) = (v = literal_of(t, k, f); v isa String ? (isempty(v) ? "-" : bytes2hex(codeunits(v))) : "error")
+
 
 const OPS = Dict(
     # If t's bytes are one float literal, the diagnostics of parsing it, as `level message`, or `none`.
@@ -59,6 +65,17 @@ const OPS = Dict(
     "reprinvalid" => t -> bytes2hex(codeunits(repr(String(text_of(t))))),
     # t's escapes decoded by unescape_julia_string: the bytes in hex (or `-`), 1 if any was bad, and
     # each diagnostic as `first,last,message;`.
+    # A string chunk's value (#70), as parse_julia_literal gives it a String leaf, a raw one, and a raw
+    # CmdString.
+    "strlit" => t -> string_lit(t, "String", 0x0000),
+    "rawstr" => t -> string_lit(t, "String", JS.RAW_STRING_FLAG),
+    "rawcmd" => t -> string_lit(t, "CmdString", JS.RAW_STRING_FLAG),
+    # A character literal's value from the text between its quotes (#70): its 32 bits in hex, or
+    # `error` (parse_julia_literal's ErrorVal, or the EOFError of reading no bytes).
+    "charlit" => t -> begin
+        v = try literal_of(t, "Char", 0x0000) catch e; e isa EOFError || rethrow(); nothing end
+        v isa Char ? string(reinterpret(UInt32, v), base = 16, pad = 8) : "error"
+    end,
     "unescape" => t -> begin
         buf = Vector{UInt8}(text_of(t))
         io = IOBuffer()
