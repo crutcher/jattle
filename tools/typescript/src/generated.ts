@@ -63,6 +63,8 @@ export function generators(): Generator[] {
         `${cratePath("unicode")}/src/bidi_samples.rt`,
         `${cratePath("unicode")}/src/category.rt`,
         `${cratePath("unicode")}/specs/Category.antt`,
+        `${cratePath("unicode")}/src/width.rt`,
+        `${cratePath("unicode")}/specs/Width.antt`,
       ],
       needs: "julia",
     },
