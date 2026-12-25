@@ -21,7 +21,7 @@ from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOute
 from Rattle.lexer.types use KwWhere, Supertype, Arrow
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.base.specs.Print use decimal
-from RattleGenerated.Prelude use min
+from RattleGenerated.Prelude use min, not
 
 -- A scope block's kind: `let`'s are hard; a loop's body is neutral (soft only in the REPL).
 pub data Kind : Type 0 where
@@ -107,8 +107,9 @@ pub data Core : Type 0 where
   type_decl : List ℕ → Option (List ℕ) → Core
   -- `struct t <: s … end` (#740): where it starts (its first byte, its constructor's site), the type's
   -- name, its supertype's (none: `Any`), whether it is mutable, and its fields' names and types (none:
-  -- `Any`).
-  struct_decl : ℕ → List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → Core
+  -- `Any`); and its parameters (#1702): each a name and its upper bound's name (none: `Any`), none for a
+  -- struct without parameters.
+  struct_decl : ℕ → List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → List (List ℕ × Option (List ℕ)) → Core
   -- What no parse gives (or out of fuel).
   bad : Core
 
@@ -515,7 +516,7 @@ has_def (method f at ps b) = true
 has_def (lambda self at ps b) = true
 has_def (fn_decl f) = true
 has_def (type_decl t s) = true
-has_def (struct_decl at t s m ns ts) = true
+has_def (struct_decl at t s m ns ts ps) = true
 has_def (app f a) = has_def f || has_def a
 has_def (assign x sp v) = has_def v
 has_def (seq a b) = has_def a || has_def b
@@ -630,9 +631,82 @@ abbrev pub struct_body : Expr → List Expr → Option (List (List ℕ) × List 
 struct_body (e_head h sp) items = cond (same_head h Block) (fields_of [] [] items) none
 struct_body other items = none
 
--- A struct from its parts: a field named twice is Julia's syntax error, not supported yet.
-abbrev pub struct_parts : ℕ → Bool → Option (List ℕ × Option (List ℕ)) → Option (List (List ℕ) × List (Option PType)) → Core
-struct_parts at m (some p) (some f) = cond (has_dup f.0) bad (struct_decl at p.0 p.1 m f.0 f.1)
+-- ---- A struct's parameters (#1702)
+
+-- A parameter by its spine: `T`, or `T <: B` with `B` a name.
+abbrev pub var_shape : Expr → List Expr → Option (List ℕ × Option (List ℕ))
+var_shape (e_sym x _) [] = some (x, none)
+var_shape (e_head g sp) (e_sym x _ ∷ e_sym u _ ∷ []) = cond (same_head g (HeadToken Subtype)) (some (x, some u)) none
+var_shape other args = none
+
+abbrev pub var_of : Expr → Option (List ℕ × Option (List ℕ))
+var_of e = let (h, args) = spine e in var_shape h args
+
+-- Each parameter, after `acc`.
+abbrev pub vars_of : List Expr → List (List ℕ × Option (List ℕ)) → Option (List (List ℕ × Option (List ℕ)))
+vars_of [] acc = some acc
+vars_of (e ∷ es) acc = elim (var_of e) [ | some v ↦ vars_of es (acc ++ (v ∷ [])) | none ↦ none ]
+
+-- `P{T…}` by its spine: the name and at least one parameter.
+abbrev pub curly_sig : Expr → List Expr → Option (List ℕ × List (List ℕ × Option (List ℕ)))
+curly_sig (e_head h sp) (e_sym t _ ∷ e ∷ es) =
+  cond (same_head h Curly) (elim (vars_of (e ∷ es) []) [ | some vs ↦ some (t, vs) | none ↦ none ]) none
+curly_sig other args = none
+
+abbrev pub with_sup : Option (List ℕ) → Option (List ℕ × List (List ℕ × Option (List ℕ))) → Option (List ℕ × Option (List ℕ) × List (List ℕ × Option (List ℕ)))
+with_sup s (some c) = some (c.0, s, c.1)
+with_sup s none = none
+
+abbrev pub sig_curly : Expr → Option (List ℕ × List (List ℕ × Option (List ℕ)))
+sig_curly e = let (h, args) = spine e in curly_sig h args
+
+-- `P{T…} <: S`'s two sides, `S` a name.
+abbrev pub sub_sig : List Expr → Option (List ℕ × Option (List ℕ) × List (List ℕ × Option (List ℕ)))
+sub_sig (c ∷ e_sym s _ ∷ []) = with_sup (some s) (sig_curly c)
+sub_sig args = none
+
+-- A parametric struct's declared part, by its spine: `P{T…}`, or `P{T…} <: S` with `S` a name. A
+-- supertype with parameters isn't supported yet.
+abbrev pub param_sig : Expr → List Expr → Option (List ℕ × Option (List ℕ) × List (List ℕ × Option (List ℕ)))
+param_sig (e_head g sp) args = cond (same_head g (HeadToken Subtype)) (sub_sig args) (with_sup none (curly_sig (e_head g sp) args))
+param_sig other args = none
+
+-- A struct's declared part: `type_sig`'s, with no parameters, or a parametric one.
+abbrev pub struct_sig : Expr → Option (List ℕ × Option (List ℕ) × List (List ℕ × Option (List ℕ)))
+struct_sig e = elim (type_sig e) [
+  | some p ↦ some (p.0, p.1, [])
+  | none ↦ let (h, args) = spine e in param_sig h args ]
+
+abbrev pub var_names : List (List ℕ × Option (List ℕ)) → List (List ℕ)
+var_names [] = []
+var_names (v ∷ vs) = v.0 ∷ var_names vs
+
+-- Whether a curly's nodes name none of `xs`.
+abbrev pub names_none : List (List ℕ) → List (List ℕ × Option ℕ) → Bool
+names_none xs [] = true
+names_none xs (n ∷ ns) = not (mem n.0 xs) && names_none xs ns
+
+-- Whether a field's type is one lowering gives with parameters `xs`: a parameter named alone, or a type
+-- that names none. A curly that names one (`Tuple{T, Int}`) isn't supported yet.
+abbrev pub field_ok : List (List ℕ) → Option PType → Bool
+field_ok xs (some (tcurly ns)) = names_none xs ns
+field_ok xs t = true
+
+abbrev pub fields_ok : List (List ℕ) → List (Option PType) → Bool
+fields_ok xs [] = true
+fields_ok xs (t ∷ ts) = field_ok xs t && fields_ok xs ts
+
+-- Whether each bound names no parameter: a bound with a variable isn't supported yet.
+abbrev pub bounds_ok : List (List ℕ) → List (List ℕ × Option (List ℕ)) → Bool
+bounds_ok xs [] = true
+bounds_ok xs ((x, some u) ∷ vs) = not (mem u xs) && bounds_ok xs vs
+bounds_ok xs ((x, none) ∷ vs) = bounds_ok xs vs
+
+-- A struct from its parts: a field or a parameter named twice is Julia's syntax error, not supported yet.
+abbrev pub struct_parts : ℕ → Bool → Option (List ℕ × Option (List ℕ) × List (List ℕ × Option (List ℕ))) → Option (List (List ℕ) × List (Option PType)) → Core
+struct_parts at m (some p) (some f) =
+  cond (has_dup f.0 || has_dup (var_names p.2) || not (fields_ok (var_names p.2) f.1) || not (bounds_ok (var_names p.2) p.2)) bad
+    (struct_decl at p.0 p.1 m f.0 f.1 p.2)
 struct_parts at m p f = bad
 
 abbrev pub struct_fields : Expr → Option (List (List ℕ) × List (Option PType))
@@ -645,7 +719,7 @@ mutable_of other = none
 
 -- `struct t <: s … end` and `mutable struct …` (#740): the mutable flag, the declared part, the body.
 abbrev pub struct_of : ℕ → List Expr → Core
-struct_of at (f ∷ sig ∷ body ∷ []) = elim (mutable_of f) [ | some m ↦ struct_parts at m (type_sig sig) (struct_fields body) | none ↦ bad ]
+struct_of at (f ∷ sig ∷ body ∷ []) = elim (mutable_of f) [ | some m ↦ struct_parts at m (struct_sig sig) (struct_fields body) | none ↦ bad ]
 struct_of at args = bad
 
 -- A `quote` node: a quote of an expression (`:(a + b)`, `quote … end`, whose child is a block) isn't
