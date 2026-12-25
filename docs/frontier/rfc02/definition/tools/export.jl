@@ -1016,6 +1016,9 @@ end
 
 record(pairs...) = string("record { ", join((string(k, " = ", whole(v)) for (k, v) in pairs), "; "), " }")
 
+"AnTT takes no other white space than a blank and the end of a line, not even in a comment."
+in_comment(x) = map(c -> c == ' ' || isvalid(c) && isprint(c) && !isspace(c) ? c : '␣', x)
+
 "A list, each member on a line of its own with a comment."
 function a_list(io, name, type, members)
     println(io, "\nabbrev ", name, " : List ", type)
@@ -1023,7 +1026,7 @@ function a_list(io, name, type, members)
     isempty(members) && return println(io, name, " = []")
     println(io, name, " = [")
     for (i, (term, note)) in enumerate(members)
-        println(io, "  ", term, i < length(members) ? "," : "", "  -- ", note)
+        println(io, "  ", term, i < length(members) ? "," : "", "  -- ", in_comment(note))
     end
     println(io, "]")
 end
@@ -1091,7 +1094,7 @@ end
 function write_names(io)
     for texts in (true, false), x in NAMED
         stands(x) && (x.type == "Text") == texts || continue
-        println(io, texts ? "" : "\n", "abbrev ", x.name, " : ", x.type, x.note == "" ? "" : "  -- " * x.note, "\n", x.name, " = ", whole(x.term))
+        println(io, texts ? "" : "\n", "abbrev ", x.name, " : ", x.type, x.note == "" ? "" : "  -- " * in_comment(x.note), "\n", x.name, " = ", whole(x.term))
     end
 end
 
