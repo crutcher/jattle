@@ -26,7 +26,9 @@
  *   generated file against its generator; then `tests/conformance/regenerate.sh` under the reference
  *   Julia, which runs every unsupported program and must leave `tests/conformance` unchanged. `--quick`
  *   stops before the last two.
- * - **presubmit** runs `tools/shell/presubmit_snapshot.sh REV` to `build/merge_queue/NAME.log`, ending with
+ * - **presubmit** refuses a REV that isn't on origin/main (the mutant sample reads the crates changed since
+ *   the merge base, so a stale base samples crates the batch never touched), then runs
+ *   `tools/shell/presubmit_snapshot.sh REV` to `build/merge_queue/NAME.log`, ending with
  *   a line `PRESUBMIT-EXIT STATUS` of its own (a bare `exit 0` also appears inside the log, and once fooled
  *   a wait loop).
  * - **land** first checks that each PR's own commits are still those recorded at assembly (patch ids), so
@@ -122,12 +124,20 @@ function main(argv: string[]): number {
   if (cmd === "presubmit") {
     const [sub, a, b] = args;
     if (sub === "start" && a && b) {
+      const sha = git(run, ROOT, "rev-parse", a);
+      // On today's main, not on the main a landing just replaced with squashes of the same tree: the mutant
+      // sample takes the crates changed since the merge base with origin/main, and a stale base adds every
+      // crate the last landing touched (B33 and B36 each lost a run to an equivalent bigint mutant so).
+      run(["git", "fetch", "-q", "origin", "main"], ROOT);
+      if (run(["git", "merge-base", "--is-ancestor", "origin/main", sha], ROOT).status !== 0) {
+        out(`${a} isn't on origin/main: rebase the batch onto it first (git rebase --onto origin/main OLD_BASE ${a}),`);
+        out("so that the mutant sample reads only this batch's crates"); return 1;
+      }
       // One snapshot presubmit at a time (its flock): say so now, not in a log that ends at once with a
       // status a later `wait` reads as this batch's failure.
       if (spawnSync("flock", ["-n", join(ROOT, "build", "presubmit_snapshot.lock"), "true"]).status !== 0) {
         out("another snapshot presubmit is running: start this one after it ends"); return 1;
       }
-      const sha = git(run, ROOT, "rev-parse", a);
       writeFileSync(join(STATE, `${b}.sha`), sha + "\n");
       const log = join(STATE, `${b}.log`);
       const child = spawn("bash", ["-c", `tools/shell/presubmit_snapshot.sh ${sha} > '${log}' 2>&1; echo "PRESUBMIT-EXIT $?" >> '${log}'`],
