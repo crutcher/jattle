@@ -19,7 +19,7 @@ from std.Option use none, some, Option
 from Rattle.ir.specs.Linear use LTarget, l_to_slot, l_to_global
 from Prim.Native.Nat use ◌-◌
 from std.Path use refl, ◌≡◌, ◌∙◌
-from Rattle.base.specs use Value, bool, nothing, int
+from Rattle.base.specs use Value, bool, nothing, int, unsupported
 from std.Bool use Bool
 use Rattle.lower.specs.Reval as rv
 use Rattle.eval.specs.Reflect as rf
@@ -28,7 +28,10 @@ use Rattle.lower.specs.Scopes as sc
 use Rattle.lower.specs.Lower as lw
 from Rattle.lower.crate.proofs.Reval use init-other
 from Rattle.lower.specs.Scopes use Res
-from Rattle.syntax.types use tree-Head as Head
+from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Curly, StringLit
+from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, Dot
+from Rattle.syntax.specs.Classes use same_head
+from std.Bool use ◌||◌
 
 abbrev pub N : rv.RState → ℕ
 N s = length (rv.RState.locals s)
@@ -230,12 +233,73 @@ while-len (suc fuel) go hg c k body t =
   then-len2 (go c k t) (λ v. rv.decide_r v (λ s1. bind_view rv.loop_view (go (rv.in_loop_r c) body s1) K) (λ s1. (rv.value nothing, s1))) t (hg c k t)
     (λ v s1. decide-len v (λ s2. bind_view rv.loop_view (go (rv.in_loop_r c) body s2) K) (λ s2. (rv.value nothing, s2)) s1 ab (λ s2. refl))
 
+-- A string with interpolations (#744): a call on the values, as `a.x`.
+pub string-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.string_r go c args t).1 ≡ N t
+string-len go hg c args t = grind (values-len go hg c args t, call_vals-len _ (rv.values_r go c args t).0 (rv.values_r go c args t).1)
+
+-- Either way of a test keeps the count when both do: `node_r`'s tests, one at a time (a single `grind`
+-- over all of them met its limit at the fifteenth, #744).
+pub cond-len : (t : rv.RState) (b : Bool) (x y : rv.Flow × rv.RState) → N x.1 ≡ N t → N y.1 ≡ N t → N (cond b x y).1 ≡ N t
+cond-len t true x y p q = p
+cond-len t false x y p q = q
+
+-- `node_r`'s other ways: a jump, `while` by its arguments' shape, and `H{T…}`.
+pub jump-len : (j : rv.Flow) (c : rv.RCtx) (t : rv.RState) → N (rv.jump_r j c t).1 ≡ N t
+jump-len j c t = grind
+
+abbrev pub while_part : ℕ → (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx → List Res → rv.RState → rv.Flow × rv.RState
+while_part f go c args s = elim args [
+      | [] ↦ (rv.threw unsupported, s)
+      | k ∷ rest ↦ elim rest [ | [] ↦ (rv.threw unsupported, s) | body ∷ more ↦ elim more [
+          | [] ↦ rv.while_r f go c k body s
+          | _ ∷ _ ↦ (rv.threw unsupported, s) ] ] ]
+
+pub while-part-len : (fuel : ℕ) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (while_part fuel go c args t).1 ≡ N t
+while-part-len fuel go hg c [] t = refl
+while-part-len fuel go hg c (k ∷ []) t = refl
+while-part-len fuel go hg c (k ∷ body ∷ []) t = while-len fuel go hg c k body t
+while-part-len fuel go hg c (k ∷ body ∷ x ∷ more) t = refl
+
+pub curly-len : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
+    → (c : rv.RCtx) (args : List Res) (t : rv.RState) → N (rv.curly_r go c args t).1 ≡ N t
+curly-len go hg c args t = grind (values-len go hg c args t)
+
 pub node-len : (fuel : ℕ) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → Keeps go
     → (c : rv.RCtx) (h : Head) (args : List Res) (t : rv.RState) → N (rv.node_r fuel go c h args t).1 ≡ N t
 node-len fuel go hg c h args t =
-  let wl : (k body : Res) → N (rv.while_r fuel go c k body t).1 ≡ N t = λ k body. while-len fuel go hg c k body t in
-  grind (call-len go hg c args t, seq-len go hg c args t, and-len go hg c args t, or-len go hg c args t, chain-len go hg c args t,
-    if-len go hg c args t, return-len go hg c args t, tuple-len go hg c args t, ref-len go hg c args t, dot-len go hg c args t, wl)
+  let w14 : rv.Flow × rv.RState = cond (same_head h StringLit) (rv.string_r go c args t) (rv.threw unsupported, t) in
+  let w13 : rv.Flow × rv.RState = cond (same_head h (HeadToken Dot)) (rv.dot_r go c args t) w14 in
+  let w12 : rv.Flow × rv.RState = cond (same_head h Curly) (rv.curly_r go c args t) w13 in
+  let w11 : rv.Flow × rv.RState = cond (same_head h Ref) (rv.ref_r go c args t) w12 in
+  let w10 : rv.Flow × rv.RState = cond (same_head h Tuple) (rv.tuple_r go c args t) w11 in
+  let w9 : rv.Flow × rv.RState = cond (same_head h (HeadToken KwReturn)) (rv.return_r go c args t) w10 in
+  let w8 : rv.Flow × rv.RState = cond (same_head h (HeadToken KwContinue)) (rv.jump_r rv.continued c t) w9 in
+  let w7 : rv.Flow × rv.RState = cond (same_head h (HeadToken KwBreak)) (rv.jump_r rv.broke c t) w8 in
+  let w6 : rv.Flow × rv.RState = cond (same_head h (HeadToken KwWhile)) (while_part fuel go c args t) w7 in
+  let w5 : rv.Flow × rv.RState = cond (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) (rv.if_r go c args t) w6 in
+  let w4 : rv.Flow × rv.RState = cond (same_head h Comparison) (rv.chain_r go c args t) w5 in
+  let w3 : rv.Flow × rv.RState = cond (same_head h (HeadToken BarBar)) (rv.or_r go c args t) w4 in
+  let w2 : rv.Flow × rv.RState = cond (same_head h (HeadToken AmpAmp)) (rv.and_r go c args t) w3 in
+  let w1 : rv.Flow × rv.RState = cond (same_head h Block || same_head h Toplevel) (rv.seq_r go c args t) w2 in
+  let w0 : rv.Flow × rv.RState = cond (same_head h Call) (rv.call_r go c args t) w1 in
+  let p14 : N w14.1 ≡ N t = cond-len t (same_head h StringLit) (rv.string_r go c args t) (rv.threw unsupported, t) (string-len go hg c args t) refl in
+  let p13 : N w13.1 ≡ N t = cond-len t (same_head h (HeadToken Dot)) (rv.dot_r go c args t) w14 (dot-len go hg c args t) p14 in
+  let p12 : N w12.1 ≡ N t = cond-len t (same_head h Curly) (rv.curly_r go c args t) w13 (curly-len go hg c args t) p13 in
+  let p11 : N w11.1 ≡ N t = cond-len t (same_head h Ref) (rv.ref_r go c args t) w12 (ref-len go hg c args t) p12 in
+  let p10 : N w10.1 ≡ N t = cond-len t (same_head h Tuple) (rv.tuple_r go c args t) w11 (tuple-len go hg c args t) p11 in
+  let p9 : N w9.1 ≡ N t = cond-len t (same_head h (HeadToken KwReturn)) (rv.return_r go c args t) w10 (return-len go hg c args t) p10 in
+  let p8 : N w8.1 ≡ N t = cond-len t (same_head h (HeadToken KwContinue)) (rv.jump_r rv.continued c t) w9 (jump-len rv.continued c t) p9 in
+  let p7 : N w7.1 ≡ N t = cond-len t (same_head h (HeadToken KwBreak)) (rv.jump_r rv.broke c t) w8 (jump-len rv.broke c t) p8 in
+  let p6 : N w6.1 ≡ N t = cond-len t (same_head h (HeadToken KwWhile)) (while_part fuel go c args t) w7 (while-part-len fuel go hg c args t) p7 in
+  let p5 : N w5.1 ≡ N t = cond-len t (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) (rv.if_r go c args t) w6 (if-len go hg c args t) p6 in
+  let p4 : N w4.1 ≡ N t = cond-len t (same_head h Comparison) (rv.chain_r go c args t) w5 (chain-len go hg c args t) p5 in
+  let p3 : N w3.1 ≡ N t = cond-len t (same_head h (HeadToken BarBar)) (rv.or_r go c args t) w4 (or-len go hg c args t) p4 in
+  let p2 : N w2.1 ≡ N t = cond-len t (same_head h (HeadToken AmpAmp)) (rv.and_r go c args t) w3 (and-len go hg c args t) p3 in
+  let p1 : N w1.1 ≡ N t = cond-len t (same_head h Block || same_head h Toplevel) (rv.seq_r go c args t) w2 (seq-len go hg c args t) p2 in
+  let p0 : N w0.1 ≡ N t = cond-len t (same_head h Call) (rv.call_r go c args t) w1 (call-len go hg c args t) p1 in
+  p0
 
 -- Writing a local (`set_local`, `undefine`) is a set through `local_ix`, which keeps the list's length.
 pub undefine-len : (ids : List ℕ) (t : rv.RState) → N (rv.undefine ids t) ≡ N t
