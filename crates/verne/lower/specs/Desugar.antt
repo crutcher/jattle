@@ -46,7 +46,8 @@ pub data Core : Type 0 where
   -- A name that isn't a variable: a keyword argument's.
   quoted : List ℕ → Core
   -- A global of Core, which no program can rebind (#1235): `where`'s `Core.TypeVar`, `Core.UnionAll` and
-  -- `Core.Any`, as JuliaLowering's `core` names them.
+  -- `Core.Any`, as JuliaLowering's `core` names them. Also an intrinsic, by its name (#1595): what
+  -- `Core.Intrinsics.x` and `Base.x` read when no local `Core` or `Base` hides the module (`intrinsic_path`).
   core_ref : List ℕ → Core
   -- A value bound to a name for `body` alone, as a statement's value is (#1235): what JuliaLowering binds to
   -- an SSA variable, with no scope and no local. A curly's `<:X` (`Vector{<:X}`) binds its `Core.TypeVar`
@@ -714,10 +715,51 @@ where_of d (body ∷ bs) = elim (tv_bounds d [] bs) [
 ]
 where_of d [] = bad
 
+-- Whether `x` names one of `Core.Intrinsics`' functions that eval runs (#1595), by name: eval's float
+-- intrinsics (#1539), whose operation numbers may move (`lowers_intrinsic_calls` checks each is eval's).
+abbrev pub is_intrinsic : List ℕ → Bool
+is_intrinsic x =
+  same x (bytes "add_float") ||
+  same x (bytes "sub_float") ||
+  same x (bytes "mul_float") ||
+  same x (bytes "div_float") ||
+  same x (bytes "neg_float") ||
+  same x (bytes "abs_float") ||
+  same x (bytes "copysign_float") ||
+  same x (bytes "sqrt_llvm") ||
+  same x (bytes "ceil_llvm") ||
+  same x (bytes "floor_llvm") ||
+  same x (bytes "trunc_llvm") ||
+  same x (bytes "rint_llvm") ||
+  same x (bytes "fma_float") ||
+  same x (bytes "muladd_float") ||
+  same x (bytes "fptosi") ||
+  same x (bytes "sitofp") ||
+  same x (bytes "bitcast") ||
+  same x (bytes "have_fma") ||
+  same x (bytes "eq_float") ||
+  same x (bytes "ne_float") ||
+  same x (bytes "lt_float") ||
+  same x (bytes "le_float")
+
+-- Whether `m.x`, with `m` desugared, names an intrinsic as Julia binds it (#1595): `Core.Intrinsics.x`, or
+-- `Base.x` (Base imports `Core.Intrinsics`' names, unexported: the same functions). Julia lowers either to
+-- `getproperty` of the module; Verne has no module values, so it reads the intrinsic by its name, a global
+-- of Core called as builtins are (scopes refuse it under a local `Core` or `Base`, `core_res`).
+abbrev pub intrinsic_path : Core → List ℕ → Bool
+intrinsic_path (app (app (head h) (ref m)) (quoted k)) x =
+  same_head h (HeadToken Dot) && same m (bytes "Core") && same k (bytes "Intrinsics") && is_intrinsic x
+intrinsic_path (ref m) x = same m (bytes "Base") && is_intrinsic x
+intrinsic_path other x = false
+
+-- `m.x`, with `m` desugared: an intrinsic's path, its name (#1595); else the `.` node over `m` and `:x`.
+abbrev pub dot_name : Core → List ℕ → Core
+dot_name m x = cond (intrinsic_path m x) (core_ref x) (capply (head (HeadToken Dot)) (m ∷ quoted x ∷ []))
+
 -- `a.x`, a name after a dot, which ast quotes (#740, #296 layer 6): `getproperty(a, :x)`, as Julia
--- lowers it. Any other dot isn't supported.
+-- lowers it; an intrinsic's path, its name (`dot_name`, #1595). Any other dot isn't supported.
 abbrev pub dot_of : (Expr → Core) → List Expr → Core
-dot_of d (a ∷ e_quoted (e_sym x _) ∷ []) = capply (head (HeadToken Dot)) (d a ∷ quoted x ∷ [])
+dot_of d (a ∷ e_quoted (e_sym x _) ∷ []) = dot_name (d a) x
 dot_of d other = bad
 
 -- `x = v`, a declaration, a loop, a `let`, a definition, implicit multiplication (`2c`, Julia's `*(2, c)`, #395),

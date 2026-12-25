@@ -367,6 +367,83 @@ fn reval_runs_calls_through_locals() -> u8
     }).finish()
 }
 
+/// Calls of the intrinsics by their paths (#1595): `Core.Intrinsics.x` and `Base.x` are eval's float
+/// intrinsics, called by name. A local `Core` or `Base` hides the module, as in Julia (whose answer is then the
+/// local's property): not supported. An intrinsic as a value has none here yet: not supported.
+const INTRINSIC_CALLS: [&[u8]; 8] = [
+    b"Core.Intrinsics.add_float(1.5, 2.25)",
+    b"Base.mul_float(2.0, 3.0)",
+    b"Core.Intrinsics.bitcast(Int64, 1.0)",
+    b"begin x = 2.0; Core.Intrinsics.lt_float(x, Base.sqrt_llvm(x)) end",
+    b"let Core = 1; Core.Intrinsics.add_float(1.0, 2.0) end",
+    b"let Base = 1; Base.add_float(1.0, 2.0) end",
+    b"Core.Intrinsics.add_float",
+    b"Core.Intrinsics.add_float(print(1), print(2))",
+];
+
+#[test]
+#[partial]
+fn lowers_intrinsic_calls() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        runs_as(log, INTRINSIC_CALLS[0], Run::returned(Value::Float(3.75)), b"");
+        runs_as(log, INTRINSIC_CALLS[1], Run::returned(Value::Float(6.0)), b"");
+        runs_as(log, INTRINSIC_CALLS[2], Run::returned(Value::Int(4607182418800017408)), b"");
+        runs_as(log, INTRINSIC_CALLS[3], Run::returned(Value::Bool(false)), b"");
+        runs_as(log, INTRINSIC_CALLS[4], Run::threw(Exception::Unsupported), b"");
+        runs_as(log, INTRINSIC_CALLS[5], Run::threw(Exception::Unsupported), b"");
+        runs_as(log, INTRINSIC_CALLS[6], Run::threw(Exception::Unsupported), b"");
+        // The arguments run first; `nothing` operands aren't the intrinsic's.
+        runs_as(log, INTRINSIC_CALLS[7], Run::threw(Exception::Unsupported), b"12");
+        for src in INTRINSIC_CALLS {
+            let mut why = Text::new();
+            let agrees = reval_agrees_on(src, &mut why);
+            expect_that_pure!(log, agrees, eq(true));
+        }
+        Ok(())
+    }).finish()
+}
+
+/// The names lowering takes for intrinsics (`is_intrinsic`, #1595) are eval's float intrinsics: each a
+/// builtin of eval's table with no function value, however eval numbers them. Names that aren't: an
+/// intrinsic eval doesn't run, a builtin with a function value, the types (no function value either), and
+/// `indexed_iterate`.
+const INTRINSIC_NAMES: [&[u8]; 22] = [
+    b"add_float", b"sub_float", b"mul_float", b"div_float", b"neg_float", b"abs_float", b"copysign_float",
+    b"sqrt_llvm", b"ceil_llvm", b"floor_llvm", b"trunc_llvm", b"rint_llvm", b"fma_float", b"muladd_float",
+    b"fptosi", b"sitofp", b"bitcast", b"have_fma", b"eq_float", b"ne_float", b"lt_float", b"le_float",
+];
+
+#[test]
+#[partial]
+fn intrinsic_names_are_evals() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        for n in INTRINSIC_NAMES {
+            let o = eval::builtins::op_of(n);
+            let ok = crate::is_intrinsic(n) & (o != 0) & !eval::builtins::fn_op(o);
+            if !expect_that_pure!(log, ok, eq(true)) {
+                log.note(b"name", &quoted(n));
+            }
+        }
+        let others: [&[u8]; 6] = [b"add_int", b"+", b"sqrt", b"Float64", b"indexed_iterate", b"Intrinsics"];
+        for n in others {
+            if !expect_that_pure!(log, crate::is_intrinsic(n), eq(false)) {
+                log.note(b"name", &quoted(n));
+            }
+        }
+        Ok(())
+    }).finish()
+}
+
 #[test]
 #[partial]
 fn only_assigned_globals_are_known() -> u8

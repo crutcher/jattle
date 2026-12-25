@@ -100,7 +100,7 @@ pub enum Core {
     Ref(Vec<u8>),
     Quoted(Vec<u8>),
     /// A global of Core, which no program can rebind (#1235): `where`'s `Core.TypeVar`, `Core.UnionAll`
-    /// and `Core.Any`.
+    /// and `Core.Any`; and an intrinsic by its name, for `Core.Intrinsics.x` and `Base.x` (#1595).
     CoreRef(Vec<u8>),
     /// A value bound to a name for the body alone, with no scope and no local (#1235): a curly's bound.
     SsaLet(Vec<u8>, Box<(Core, Core)>),
@@ -1385,7 +1385,68 @@ fn type_sig(e: Expr) -> Option<(Vec<u8>, Option<Vec<u8>>)>
     sig_shape(h, rev)
 }
 
-/// `a.x`, its name quoted (`ds.dot_of`, #740): `getproperty(a, :x)`; any other dot isn't supported.
+/// Whether `x` names one of `Core.Intrinsics`' functions that eval runs (`ds.is_intrinsic`, #1595), by
+/// name, so that eval's operation numbers may move.
+pub(crate) fn is_intrinsic(x: &[u8]) -> bool
+    ensures { result ≡ ds.is_intrinsic x.now }
+{
+    same(x, b"add_float")
+        | same(x, b"sub_float")
+        | same(x, b"mul_float")
+        | same(x, b"div_float")
+        | same(x, b"neg_float")
+        | same(x, b"abs_float")
+        | same(x, b"copysign_float")
+        | same(x, b"sqrt_llvm")
+        | same(x, b"ceil_llvm")
+        | same(x, b"floor_llvm")
+        | same(x, b"trunc_llvm")
+        | same(x, b"rint_llvm")
+        | same(x, b"fma_float")
+        | same(x, b"muladd_float")
+        | same(x, b"fptosi")
+        | same(x, b"sitofp")
+        | same(x, b"bitcast")
+        | same(x, b"have_fma")
+        | same(x, b"eq_float")
+        | same(x, b"ne_float")
+        | same(x, b"lt_float")
+        | same(x, b"le_float")
+}
+
+/// Whether `m.x`, with `m` desugared, is `Core.Intrinsics.x` or `Base.x` for an intrinsic `x`
+/// (`ds.intrinsic_path`, #1595).
+fn intrinsic_path(m: &Core, x: &[u8]) -> bool
+    ensures { result ≡ ds.intrinsic_path m.now x.now }
+{
+    match m {
+        Core::App(p) => match (&p.0, &p.1) {
+            (Core::App(q), Core::Quoted(k)) => match (&q.0, &q.1) {
+                (Core::Head(h), Core::Ref(c)) => {
+                    same_head(*h, Head::Token(TokenKind::Dot)) & same(c, b"Core") & same(k, b"Intrinsics") & is_intrinsic(x)
+                }
+                _ => false,
+            },
+            _ => false,
+        },
+        Core::Ref(c) => same(c, b"Base") & is_intrinsic(x),
+        _ => false,
+    }
+}
+
+/// `m.x`, with `m` desugared (`ds.dot_name`, #1595): an intrinsic's path, its name; else the `.` node.
+fn dot_name(m: Core, k: Vec<u8>) -> Core
+    ensures { result ≡ ds.dot_name m k }
+{
+    if intrinsic_path(&m, &k) {
+        Core::CoreRef(k)
+    } else {
+        app(app(Core::Head(Head::Token(TokenKind::Dot)), m), Core::Quoted(k))
+    }
+}
+
+/// `a.x`, its name quoted (`ds.dot_of`, #740): `getproperty(a, :x)`; an intrinsic's path, its name (#1595);
+/// any other dot isn't supported.
 fn dot_of(n: u64, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.dot_of (ds.dsg n) (reverse rev) }
 {
@@ -1398,7 +1459,7 @@ fn dot_of(n: u64, rev: Vec<Expr>) -> Core
     let Some(x) = rest.pop() else { return Core::Bad };
     match x {
         Expr::Quoted(q) => match *q {
-            Expr::Sym(k, _) => app(app(Core::Head(Head::Token(TokenKind::Dot)), dsg(n, a)), Core::Quoted(k)),
+            Expr::Sym(k, _) => dot_name(dsg(n, a), k),
             _ => Core::Bad,
         },
         _ => Core::Bad,

@@ -26,6 +26,12 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret` 
     destructuring and the swap (`tuples`); ranges (`ranges`); `let`, `local` and `global`
     (`scopes_let`); `end` and `begin` in an index (`index_end`, #417); tuples and ranges ordered (`tuple_order`, #419); soft-scope warnings at their first assignment (`soft_scope`, #367); and the errors `BoundsError` (`bounds_error`, `destructure_error`) a lowering
     error after what runs before it (`lowering_error`); and an unassigned local's `UndefVarError`, which names local scope (`undef_local`, #570). None uses a string literal: strings are M10's.
+  - `Core.Intrinsics`' float functions by their paths (#1595). Julia has two profiles for an intrinsic:
+    compiled code, and at top level (or called as a value) its interpreter, which calls C, with other NaNs
+    (ADR 0008's note on #923: `ceil_llvm` keeps a signalling NaN, `fptosi(1e300)` is 0, `muladd_float` is
+    unfused). Verne follows compiled code everywhere. So `intrinsics` calls each inside a function, its
+    arguments from the top level so that none folds at compile time, and has the NaN edges;
+    `intrinsics_top_level` calls them at top level only on values where both profiles agree.
 
   The folder's default comparison modes are `paths merged` ([`compare_defaults.txt`](../compare_defaults.txt),
   #1535): the file's path written `FILE`, and, for a program that writes to stderr before it ends (one
