@@ -507,7 +507,8 @@ impl K {
     }
 
     /// One address for all equal (`===`) unions and `where` types that calls are looked up with: a new one is made each time that
-    /// such a type is computed, and no program can tell them apart.
+    /// such a type is computed. Only the cache's keys share it. The call itself keeps the type that it was given, since each `where`
+    /// has a variable of its own (`T.var`), and Base's printing asks which.
     fn canonical_type(&mut self, v: Val) -> R<u64> {
         if let Some(w) = self.run.same.get(&v.w) {
             return Ok(*w);
@@ -552,25 +553,24 @@ impl K {
 
     #[inline(never)]
     fn lookup_table(&mut self, sp: usize, n: usize, ver: u32, world: u64, site: usize) -> R<Found> {
-        let mut i = 0;
-        while i < n {
-            let v = self.run.regs[sp + i];
-            if self.info(v.t) & INFO_KIND != 0 && !self.is_datatype(v.w) {
-                self.run.regs[sp + i].w = self.canonical_type(v)?;
-            }
-            i += 1;
-        }
+        let mut few = [0u64; 16];
+        let mut many = Vec::new();
         let mut h = mix(0, n as u64);
         let mut i = 0;
         while i < n {
-            h = mix(h, self.key(self.run.regs[sp + i]));
+            let v = self.run.regs[sp + i];
+            let kind = self.info(v.t) & INFO_KIND != 0 && !self.is_datatype(v.w);
+            let key = if kind { self.canonical_type(v)? | 1 } else { self.key(v) };
+            h = mix(h, key);
+            if n <= 16 { few[i] = key; } else { many.push(key); }
             i += 1;
         }
+        let asked: &[u64] = if n <= 16 { &few[..n] } else { &many };
         let mut older = usize::MAX;
         let mut at = self.run.calls.start(h);
         while let Some((i, e)) = self.run.calls.next(h, at) {
             let f = self.run.found[e as usize];
-            if self.keys_match(f, sp, n) {
+            if f.n as usize == n && &self.run.keys[f.keys as usize..f.keys as usize + n] == asked {
                 if f.ver == ver {
                     if site != 0 {
                         self.run.sites[site] = e as u32 + 1;
@@ -587,7 +587,8 @@ impl K {
         let mut i = 0;
         while i < n {
             let v = self.run.regs[sp + i];
-            call.push(self.lookup_type(v)?);
+            let kind = self.info(v.t) & INFO_KIND != 0;
+            call.push(self.lookup_type(Val { t: v.t, w: if kind { asked[i] & !1 } else { v.w } })?);
             i += 1;
         }
         // An older answer still holds if no method that was added since applies to this call.
@@ -621,8 +622,7 @@ impl K {
         let keys = self.run.keys.len() as u32;
         let mut i = 0;
         while i < n {
-            let key = self.key(self.run.regs[sp + i]);
-            self.run.keys.push(key);
+            self.run.keys.push(asked[i]);
             i += 1;
         }
         let f = Found { ver, keys, n: n as u32, code, sparams, method };
