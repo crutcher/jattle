@@ -1,7 +1,9 @@
 // Tests of tools/typescript/src/ladder.ts (#1021).
 import { expect, test } from "bun:test";
 import { parseBuild } from "../lib/repo.ts";
-import { callArgs, countRungs, crateOf, emptyStrict, fixImports, order, proved, unproved, type Crate } from "./ladder.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { callArgs, countRungs, crateOf, emptyStrict, firstError, fixImports, giveBack, importsInPlace, order, proved, rewrite, unproved, type Crate } from "./ladder.ts";
 
 test("parseBuild reads a crate's name and its deps, without its own package or test deps", () => {
   const c = parseBuild("crates/verne/dispatch", `rattle_library(
@@ -78,3 +80,66 @@ test("emptyStrict finds a strict body with no check, and not one with a check", 
   expect(emptyStrict(full)).toBe(0);
 });
 
+
+// prove-up's rewriting, on a fixture file (#1879).
+const FIXTURE = readFileSync(join(import.meta.dir, "testdata/prove_up.rt.txt"), "utf8");
+
+test("rewrite proves each runner check and names the proofs in the import, every line in its place", () => {
+  const r = rewrite(FIXTURE);
+  const lines = r.text.split("\n");
+  expect(lines.length).toBe(FIXTURE.split("\n").length);
+  expect(lines[3]).toBe("use expect::{eq, prove_that, prove_true, Env, Failure, Log, Rng};");
+  expect(lines[13]).toBe("        prove_that!(is_continuation(0x80), eq(true));");
+  expect(lines[14]).toBe("        prove_true!(valid_text(b\"\"));");
+  expect([...r.changed.keys()]).toEqual([14, 15]);
+});
+
+test("giveBack restores a claim the build couldn't prove, and its runner form's import", () => {
+  const r = rewrite(FIXTURE);
+  const back = giveBack(r.text, r.changed, [15]);
+  const lines = back.text.split("\n");
+  expect(back.sent).toBe(1);
+  expect(lines[3]).toBe("use expect::{eq, expect_true_pure, prove_that, Env, Failure, Log, Rng};");
+  expect(lines[14]).toBe("        expect_true_pure!(log, valid_text(b\"\"));");
+  expect([...r.changed.keys()]).toEqual([14]);
+  // A line it didn't rewrite isn't given back.
+  expect(giveBack(back.text, r.changed, [5]).sent).toBe(0);
+});
+
+test("importsInPlace fixes each import for the checks after it, as in a library with a test module", () => {
+  const t = [
+    "use expect::{eq, note, verify_that_why};",
+    "fn law(why: &mut Text) -> bool { verify_that_why!(why, 1, eq(1)) }",
+    "mod tests {",
+    "    use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};",
+    "    fn t() { Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> { prove_that!(1, eq(1)); Ok(()) }) }",
+    "}",
+  ].join("\n");
+  const lines = importsInPlace(t).split("\n");
+  expect(lines.length).toBe(6);
+  expect(lines[0]).toBe("use expect::{eq, note, verify_that_why};");
+  expect(lines[3]).toBe("    use expect::{eq, prove_that, Env, Failure, Log, Rng};");
+});
+
+test("fixImports doesn't import a runner type that another use imports", () => {
+  const t = "use expect::{eq, expect_that_pure};\nuse testkit::Recorder;\nfn t(r: &mut Recorder) { prove_that!(1, eq(1)); }";
+  expect(fixImports(t).split("\n")[0]).toBe("use expect::{eq, prove_that};");
+});
+
+test("importsInPlace leaves an import that spans lines, so that no line moves", () => {
+  const t = "use expect::{\n    eq, expect_that_pure,\n};\nfn f() { prove_true!(x); }";
+  expect(importsInPlace(t)).toBe(t);
+});
+
+test("firstError names the error that isn't about goals, and else the first goal", () => {
+  const unresolved = [
+    "error: `tests-the_parts-closure-1-FnOnce-call_once` has goals that its tactic doesn't prove",
+    "  --> crates/util/utf8/src/tests.rt:11:22",
+    "error: cannot find macro `prove_that` in this scope",
+    "  --> crates/util/utf8/src/tests.rt:14:9",
+    "ERROR: Build did NOT complete successfully",
+  ].join("\n");
+  expect(firstError(unresolved)).toBe("error: cannot find macro `prove_that` in this scope (crates/util/utf8/src/tests.rt:14:9)");
+  const goals = "error: `f` has goals that its tactic doesn't prove\n  --> a.rt:3:1\n    goal f-requires, line 9 : ⟦x⟧\n";
+  expect(firstError(goals)).toBe("goal f-requires, line 9 : ⟦x⟧");
+});
