@@ -4,9 +4,10 @@ standard output, and the first line of the exception that ended the program.
 
     python3 check.py KERNEL IMAGE JULIA [--jobs N] [--limit STEPS] [--only TEXT] [--native FOLDER] FILE_OR_FOLDER...
 
-rc1's side runs once, and is kept in the folder that --native names.
+rc1 runs at -O1, once for each content of a program, and what it did is kept in the folder that --native names. A program that the
+kernel stopped counts as wrong if what it had printed by then isn't how rc1's output begins.
 """
-import argparse, collections, concurrent.futures, pathlib, re, subprocess, sys, tempfile
+import argparse, collections, concurrent.futures, hashlib, pathlib, re, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -32,7 +33,9 @@ def first_line(path):
 
 
 def native(p):
-    out = o.native / f"{p.parent.name}-{p.stem}"
+    # the path is part of what a program can print
+    key = hashlib.sha256(b"\0".join([p.read_bytes(), str(p).encode(), (HERE / "native.jl").read_bytes(), o.julia.encode()])).hexdigest()[:16]
+    out = o.native / f"{p.parent.name}-{p.stem}-{key}"
     if not out.exists():
         with open(f"{out}.stdout", "wb") as stdout:
             subprocess.run(["nice", "-n", "19", o.julia, "-O1", "--startup-file=no", str(HERE / "native.jl"), str(p), str(out)],
@@ -68,9 +71,9 @@ for p, (want, printed), (got, ours_printed, err) in results:
         steps.append(int(m.group(1)))
     if (want, printed) == (got, ours_printed):
         same += 1
-    elif got.startswith("kernel: "):
+    elif got.startswith("kernel: ") and printed.startswith(ours_printed):
         stopped += 1
-        reasons[got].append(name + ("" if printed.startswith(ours_printed) else " (AND WRONG OUTPUT BEFORE)"))
+        reasons[got].append(name)
     else:
         wrong += 1
         print(f"WRONG  {name}: ended {got[:160]!r}, rc1 {want[:160]!r}")

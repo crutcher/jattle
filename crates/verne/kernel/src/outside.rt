@@ -5,7 +5,7 @@ use std::os::linux;
 use crate::cfuncs::C;
 use crate::kernel::{K, R};
 use crate::mem::Val;
-use crate::not_supported;
+use crate::{gave_up, not_supported};
 use crate::regex;
 
 /// The number that rc1 shows for the descriptor of standard input, which libuv has moved away from 0.
@@ -285,7 +285,7 @@ impl K {
             C::PcreJitCompile => word(-45i32 as u32 as u64),
             C::PcreCompile => {
                 let pattern = self.mem.bytes(a[0].w, a[1].w);
-                match regex::compile(&pattern, a[2].w as u32) {
+                match regex::compile(self, &pattern, a[2].w as u32) {
                     Ok(r) => {
                         self.host.regexes.push(r);
                         let n = self.host.regexes.len() as u64;
@@ -298,6 +298,10 @@ impl K {
                 }
             }
             C::PcreInfo => {
+                // PCRE2_ERROR_NULL
+                if a[0].w == 0 {
+                    return word(-51i32 as u32 as u64);
+                }
                 let n = self.mem.ld(a[0].w) as usize;
                 let names = self.host.regexes[n].names.clone();
                 let longest = names.iter().map(|x| x.1.len()).max().unwrap_or(0) as u64;
@@ -343,7 +347,15 @@ impl K {
                 if how & 0x30 != 0 {
                     not_supported!("a partial match of a regular expression");
                 }
-                match regex::search(self, &self.host.regexes[n], &s, a[3].w as usize, how) {
+                let found = match regex::search(self, &self.host.regexes[n], &s, a[3].w as usize, how) {
+                    Ok(found) => found,
+                    Err(regex::Stopped::TooLong) => gave_up!("a regular expression that takes too long"),
+                    Err(regex::Stopped::NotUtf8) => not_supported!("a regular expression on a string that isn't UTF-8"),
+                    // PCRE2_ERROR_BADOFFSET
+                    Err(regex::Stopped::BadStart) if a[3].w > a[2].w => return word(-33i32 as u32 as u64),
+                    Err(regex::Stopped::BadStart) => not_supported!("a search from inside a character"),
+                };
+                match found {
                     Some(places) => {
                         let mut i = 0;
                         let mut most = 0;
@@ -384,6 +396,18 @@ impl K {
                     return word(0);
                 }
                 not_supported!("a copy of a regular expression's group")
+            }
+            C::PcreErrorMessage => {
+                let text: &[u8] = match a[0].w as u32 as i32 {
+                    -33 => b"bad offset value\0",
+                    -48 => b"no more memory\0",
+                    n => not_supported!("the message of the error {} of a regular expression", n),
+                };
+                if a[2].w < text.len() as u64 {
+                    not_supported!("a message of a regular expression cut short");
+                }
+                self.write_bytes(a[1].w, text);
+                word(text.len() as u64 - 1)
             }
             _ => not_supported!("a C function about the outside"),
         }
