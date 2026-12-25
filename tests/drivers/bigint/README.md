@@ -1,25 +1,27 @@
-# bigint_driver_unproved: BigInt's operations, a line at a time
+# bigint_driver: BigInt's operations, a line at a time
 
 Runs [`BigInt`](../../../crates/math/bigint)'s operations on lines of standard input, for the differential test against Julia
-([`tools/python/difftest.py`](../../../tools/python/difftest.py) `bigint`). `BigInt` is proved; this driver is
-unproved because it only reads and writes, through [`driver`](../../driver)'s IO
-and hex, which are std's `io::write_all` and `Nat`'s own proved text.
+([`tools/python/difftest.py`](../../../tools/python/difftest.py) `bigint`). It is proved, by the pattern of
+[`nat_driver`](../nat) (#1049, #1883): its answer to its input is total and never panics, and each answer
+is `BigInt`'s spec of the operation. Its IO is [`driver`](../../driver)'s, which is std's.
 
 ## Running it
 
 ```sh
-bazel build //tests/drivers/bigint:bigint_driver_unproved
-printf 'add -ff 1\ndiv 7 0\n' | bazel-bin/tests/drivers/bigint/bigint_driver_unproved
+bazel build //tests/drivers/bigint:bigint_driver
+printf 'add -ff 1\ndiv 7 0\n' | bazel-bin/tests/drivers/bigint/bigint_driver
 # -fe
 # error
 ```
 
 - **Input:** one operation a line, `op a b`, with signed operands in hex (`-1f`). Blank lines are
-  skipped. `pow`, `shl` and `shr` take a word in hex as `b`; `totext` and `fromtext` take a base.
+  skipped. A missing operand reads as 0. `pow`, `shl` and `shr` take the lowest 64 bits of `b`'s
+  magnitude as a word; `totext` and `fromtext` take a base, read so too.
   The operations are those of `CRATES["bigint"]` in `difftest.py` and of
   [`tools/julia/difftest/bigint.jl`](../../../tools/julia/difftest/bigint.jl).
 - **Output:** one line for each operation: an integer in signed hex, `1` or `0` for `lt` and `eq`,
-  `none` where `BigInt` gives `None`, or `unknown` for an operation it doesn't know.
+  `none` where `BigInt` gives `None`, `unknown` for an operation it doesn't know, or `malformed`
+  when an operand isn't a signed number in hex.
 - **`error`:** `div`, `rem`, `fld`, `mod` or `cld` by 0, a base outside 2 to 62, or a bit pattern
   (below) that doesn't fit in 64 bits.
 - **Odd operands:** `truncf64`, `floorf64`, `ceilf64`, `roundf64` and `exactf64` take an `f64`'s bit
@@ -29,10 +31,24 @@ printf 'add -ff 1\ndiv 7 0\n' | bazel-bin/tests/drivers/bigint/bigint_driver_unp
 
 ## How it is checked
 
-- **Tests** (`src/tests.rt`, #1189): `main` is a thin host over `respond`, the driver's answer to its
-  whole input, and the tests check `respond` on each kind of operation, against what the driver
-  wrote for them when the difftest agreed with Julia.
-- **Unproved,** and not tested on its own: only through the differential test.
+- **Proofs** (#1883): two claims, listed in [`PROOFS.md`](PROOFS.md).
+  - `respond`, the driver's answer to its whole input, is total and never panics. That covers every
+    slice of a line (`testfiles`' `Spans`, as the loop invariants in `proofs/Invariants.antt`) and every
+    `requires` of `BigInt` and `Nat` that it calls, each met by the check that writes `error`. Before the
+    proof, a malformed operand, a missing `a`, or a missing word for `pow`, `shl`, `shr`, `totext` or
+    `fromtext` stopped the driver with a panic; now they give an answer line.
+  - Each answer is the one [`specs/Answer.antt`](specs/Answer.antt) gives (`answer`'s contract): an
+    integer reads back, as signed hex, as `BigInt`'s spec of the operation (`Hex`:
+    `read_signed 16 t ≡ Some z`), a test is `1` or `0`, a conversion with no answer is `none`, and a
+    failed `requires` is `error`. `auto` proves every branch.
+  - `main` is the thin host at the system's edge (ADR 0002): it reads standard input with `read_all`,
+    and writes `respond`'s answer with `write_all`. It is accepted by inspection.
+- **Not proved:** which line and which words an answer is for. `testfiles`' `lines` and `words` promise
+  only that their spans lie in the text (`Spans`). The tests and the differential test check that.
+- **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
+  crates under `crates/` today (#1096).
+- **Tests** (`src/tests.rt`, #1189): the tests check `respond` on each kind of operation, against what
+  the driver wrote for them when the difftest agreed with Julia, and on the edges the proof made total.
 - **The differential test:** `tools/python/difftest.py bigint` builds the driver, runs generated cases
   through it and through Julia's oracle ([`tools/julia/difftest/oracle.jl`](../../../tools/julia/difftest/oracle.jl)),
   and reports each difference, shrunk. There is no regressions file yet; `--save` starts one in
