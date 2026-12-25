@@ -1,0 +1,196 @@
+-- The variables specificity opens (#1233 layer 3a): the environment of Julia 1.14.0-rc1's
+-- `type_morespecific_` (subtype.c S:7575–7814), after the RFC 05 model's `Env`, `num_occurs`,
+-- `count_occurs`, `opened`, `wrapped`, `sub` and `eq` (docs/frontier/reviews/05/specificity.jl on
+-- `rfc/05`).
+--
+-- Opening a binder makes its variable `Free id`, `id` its place in the environment: the signatures
+-- specificity compares have no free variables (`gspecific` answers `false` first), so the ids are new.
+-- Each entry keeps the variable's name and bounds, for `wrapped` to put the binder back, and how often
+-- the body uses it, up to 2: the model compares that count only with 2 (`> 1`, `>= 2`, `< 2`).
+--
+-- `sub_env` and `eq_env` ask `<:` on the wrapped terms through `grefute.sub_open`. They leave out the
+-- model's `obvious` (`obvious_subtype`, with `count_missing_wrap`), a quick answer that agrees with `<:`
+-- where it gives one, and `struct_equiv`, an equality `<:` sees too: where `<:` gives up, the answer is
+-- `none`.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, ltb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, bind
+from Rattle.types.types use Node, Decl, gstore-GNode, gstore-GArg, App, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy,
+    gsets-Verdict, Yes, No, GaveUp, genv-Opened
+from Rattle.types.specs.Nodes use is_any, is_bottom
+from Rattle.types.specs.GNodes use closed_id
+from Rattle.types.specs.GStore use put_g, open_body, union_all
+from Rattle.types.specs.GRefute use sub_open
+
+-- ---- How often a variable occurs, up to 2
+
+abbrev pub add2 : ℕ → ℕ → ℕ
+add2 a b = cond (leb 2 a) 2 (cond (leb 2 b) 2 (cond (ltb (a + b) 2) (a + b) 2))
+
+abbrev pub max2 : ℕ → ℕ → ℕ
+max2 a b = cond (ltb a b) b a
+
+-- How often `Free id` occurs in handle `h`, up to 2, in at most `f` steps (the model's `count_occurs`):
+-- once for itself; the most of a union's members; the sum of a tuple's elements (a `Vararg`'s type
+-- among them) and of an application's type arguments; a binder's body, not its bounds; `Type{T}`'s `T`.
+abbrev mutual
+  pub count_occurs : ℕ → List gstore-GNode → ℕ → ℕ → ℕ
+  count_occurs zero g id h = 0
+  count_occurs (suc f) g id h = elim (get_elem? g h) [ | some n ↦ count_node f g id n | none ↦ 0 ]
+
+  pub count_node : ℕ → List gstore-GNode → ℕ → gstore-GNode → ℕ
+  count_node zero g id n = 0
+  count_node (suc f) g id (Free i) = cond (eqb i id) 1 0
+  count_node (suc f) g id (GUnion xs) = max_from f g id xs 0
+  count_node (suc f) g id (All x l u b) = count_occurs f g id b
+  count_node (suc f) g id (GVararg xs r) = add2 (sum_from f g id xs 0) (count_occurs f g id r)
+  count_node (suc f) g id (GTuple xs) = sum_from f g id xs 0
+  count_node (suc f) g id (GTypeOf t) = count_occurs f g id t
+  count_node (suc f) g id (App w xs) = args_from f g id xs 0
+  count_node (suc f) g id n = 0
+
+  pub sum_from : ℕ → List gstore-GNode → ℕ → List ℕ → ℕ → ℕ
+  sum_from zero g id xs i = 0
+  sum_from (suc f) g id xs i = elim (get_elem? xs i) [
+    | some x ↦ add2 (count_occurs f g id x) (sum_from f g id xs (suc i))
+    | none ↦ 0
+  ]
+
+  pub max_from : ℕ → List gstore-GNode → ℕ → List ℕ → ℕ → ℕ
+  max_from zero g id xs i = 0
+  max_from (suc f) g id xs i = elim (get_elem? xs i) [
+    | some x ↦ max2 (count_occurs f g id x) (max_from f g id xs (suc i))
+    | none ↦ 0
+  ]
+
+  pub args_from : ℕ → List gstore-GNode → ℕ → List gstore-GArg → ℕ → ℕ
+  args_from zero g id xs i = 0
+  args_from (suc f) g id xs i = elim (get_elem? xs i) [
+    | some a ↦ add2 (arg_count f g id a) (args_from f g id xs (suc i))
+    | none ↦ 0
+  ]
+
+  pub arg_count : ℕ → List gstore-GNode → ℕ → gstore-GArg → ℕ
+  arg_count zero g id a = 0
+  arg_count (suc f) g id (GTy h) = count_occurs f g id h
+  arg_count (suc f) g id a = 0
+
+-- Steps enough for any term of a store that isn't huge: each goes down a handle or along a list.
+abbrev pub count_fuel : ℕ
+count_fuel = 65536
+
+-- How often the variable of environment entry `id` occurs in its body (the model's `num_occurs`).
+abbrev pub num_occurs : List genv-Opened → ℕ → ℕ
+num_occurs env id = elim (get_elem? env id) [ | some o ↦ genv-Opened.count o | none ↦ 0 ]
+
+-- ---- Opening a binder
+
+abbrev pub entry : List ℕ → ℕ → ℕ → ℕ → genv-Opened
+entry x l u c = record { name = x; lb = l; ub = u; count = c; }
+
+-- After the body is opened: the entry pushed.
+abbrev pub open_then : List ℕ → ℕ → ℕ → ℕ → List genv-Opened → Step ⊤ ℕ × List gstore-GNode
+    → Option ℕ × List gstore-GNode × List genv-Opened
+open_then x l u id env (done body, g) = (some body, g, env ++ (entry x l u (count_occurs count_fuel g id body) ∷ []))
+open_then x l u id env (stop e, g) = (none, g, env)
+
+-- After the variable's node is made: the body opened with it.
+abbrev pub open_with : List ℕ → ℕ → ℕ → ℕ → ℕ → List genv-Opened → Step ⊤ ℕ × List gstore-GNode
+    → Option ℕ × List gstore-GNode × List genv-Opened
+open_with x l u b id env (done v, g) = cond (ltb (length g) 4294967296) (open_then x l u id env (open_body g b v)) (none, g, env)
+open_with x l u b id env (stop e, g) = (none, g, env)
+
+abbrev pub open_node : List gstore-GNode → List genv-Opened → gstore-GNode → Option ℕ × List gstore-GNode × List genv-Opened
+open_node g env (All x l u b) = cond (ltb (length env) 4294967296) (open_with x l u b (length env) env (put_g (Free (length env)) g)) (none, g, env)
+open_node g env n = (none, g, env)
+
+-- A binder opened (the model's `opened`): its body, its variable made `Free id` for the next `id`, which
+-- the environment gains. `none` for a handle that isn't a binder, or a store too big to grow.
+abbrev pub open_all : List gstore-GNode → List genv-Opened → ℕ → Option ℕ × List gstore-GNode × List genv-Opened
+open_all g env h = elim (get_elem? g h) [ | some n ↦ open_node g env n | none ↦ (none, g, env) ]
+
+-- ---- Putting the binders back
+
+-- The entries below `k` put back around `t`, the innermost first, as Julia's `UnionAll` makes each: a
+-- binder whose variable doesn't occur is left out.
+abbrev pub wrap_from : ℕ → List genv-Opened → ℕ → St (List gstore-GNode) ⊤ ℕ
+wrap_from zero env t g = (done t, g)
+wrap_from (suc k) env t g = cond (ltb k 4294967296) (elim (get_elem? env k) [
+  | some o ↦ cond (ltb (length g) 4294967296)
+      (bind (λ s. union_all s (genv-Opened.name o) (genv-Opened.lb o) (genv-Opened.ub o) k t) (wrap_from k env) g)
+      (stop tt, g)
+  | none ↦ (stop tt, g)
+]) (stop tt, g)
+
+-- `t` with the opened variables put back (the model's `wrapped`).
+abbrev pub wrapped : List genv-Opened → ℕ → St (List gstore-GNode) ⊤ ℕ
+wrapped env t g = wrap_from (length env) env t g
+
+-- ---- `<:` and equality under the environment
+
+abbrev pub verdict3 : gsets-Verdict → Option Bool
+verdict3 (Yes e) = some true
+verdict3 No = some false
+verdict3 GaveUp = none
+
+-- Whether a handle is a closed `Any`, or a closed `Union{}`.
+abbrev pub any_g : List Node → List gstore-GNode → ℕ → Bool
+any_g st g h = elim (closed_id g h) [ | some c ↦ is_any st c | none ↦ false ]
+
+abbrev pub bot_g : List Node → List gstore-GNode → ℕ → Bool
+bot_g st g h = elim (closed_id g h) [ | some c ↦ is_bottom st c | none ↦ false ]
+
+-- `wx <: wy` asked, the two wrapped.
+abbrev pub ask : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Option Bool × List Node
+ask st ds g wx wy = let r = sub_open st ds g wx wy in (verdict3 r.0, r.1)
+
+abbrev pub sub_both : List Node → List Decl → ℕ → Step ⊤ ℕ × List gstore-GNode → Option Bool × List Node × List gstore-GNode
+sub_both st ds wx (done wy, g) = let r = ask st ds g wx wy in (r.0, r.1, g)
+sub_both st ds wx (stop e, g) = (none, st, g)
+
+abbrev pub sub_wrapped : List Node → List Decl → List genv-Opened → ℕ → Step ⊤ ℕ × List gstore-GNode
+    → Option Bool × List Node × List gstore-GNode
+sub_wrapped st ds env y (done wx, g) = sub_both st ds wx (wrapped env y g)
+sub_wrapped st ds env y (stop e, g) = (none, st, g)
+
+-- Whether `x <: y` under the environment (the model's `sub`): yes for `Any` on the right, `Union{}` on
+-- the left, or one handle; else asked of the two wrapped.
+abbrev pub sub_env : List Node → List Decl → List gstore-GNode → List genv-Opened → ℕ → ℕ
+    → Option Bool × List Node × List gstore-GNode
+sub_env st ds g env x y = cond (any_g st g y || bot_g st g x || eqb x y) (some true, st, g) (sub_wrapped st ds env y (wrapped env x g))
+
+-- `&&` on yes, no and don't know: no wins.
+abbrev pub and3 : Option Bool → Option Bool → Option Bool
+and3 (some false) y = some false
+and3 (some true) y = y
+and3 none (some false) = some false
+and3 none y = none
+
+-- The second direction of `eq_env`, once the first isn't no.
+abbrev pub eq_second : List Decl → List gstore-GNode → Bool → ℕ → ℕ → Option Bool × List Node → Option Bool × List Node
+eq_second ds g known wa wb (some false, st) = (some false, st)
+eq_second ds g known wa wb (r, st) = cond known (r, st) (let s = ask st ds g wb wa in (and3 r s.0, s.1))
+
+abbrev pub eq_both : List Node → List Decl → Bool → Bool → ℕ → Step ⊤ ℕ × List gstore-GNode
+    → Option Bool × List Node × List gstore-GNode
+eq_both st ds ab ba wa (done wb, g) =
+  let r = eq_second ds g ba wa wb (cond ab (some true, st) (ask st ds g wa wb)) in (r.0, r.1, g)
+eq_both st ds ab ba wa (stop e, g) = (none, st, g)
+
+abbrev pub eq_wrapped : List Node → List Decl → List genv-Opened → Bool → Bool → ℕ → Step ⊤ ℕ × List gstore-GNode
+    → Option Bool × List Node × List gstore-GNode
+eq_wrapped st ds env ab ba b (done wa, g) = eq_both st ds ab ba wa (wrapped env b g)
+eq_wrapped st ds env ab ba b (stop e, g) = (none, st, g)
+
+-- Whether types `a` and `b` are equal under the environment (the model's `eq`): yes for one handle;
+-- else each direction is yes for `Any` on the right or `Union{}` on the left, or asked of the two
+-- wrapped, the second only when the first isn't no.
+abbrev pub eq_env : List Node → List Decl → List gstore-GNode → List genv-Opened → ℕ → ℕ
+    → Option Bool × List Node × List gstore-GNode
+eq_env st ds g env a b = cond (eqb a b) (some true, st, g)
+  (eq_wrapped st ds env (any_g st g b || bot_g st g a) (any_g st g a || bot_g st g b) b (wrapped env a g))
