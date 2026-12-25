@@ -1,0 +1,189 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Means ⦃this_target : ThisTarget⦄ where
+
+-- **What `verne FILE` does is a finite look at one tree** (RFC 02): the tree of the file (lower's `File.antt`), which knows of no fuel, no limit
+-- on calls and no evaluator.
+--
+-- - `Performs`: effects that are the writes of some of the tree's nodes, then the last words: what the tree's end says, if it was reached, or
+--   what a limit says.
+-- - `session-means`: `session`'s effects are that, for every source that has something to run.
+-- - `ran-under`: the same run under any other limits. `under-means`: it performs a look too; `under-goes`: with enough room, as far as you like.
+-- - `giving-up-fails`: so an engine that always gives up is not one of ours, though its effects are honest.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from native.List use length
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from RattleTrees.Tree use Tree
+from Rattle.base.specs use Value, Exception, ok, thrown, unsupported, stack_overflow
+from Rattle.facts.specs.Lemmas.State use Step as SStep, done, stop as halt
+from Rattle.eval.specs.Process use Process, Event, start, write, stdout, uncaught
+from Rattle.eval.specs.EvalIr use depth, reported
+from Rattle.eval.specs.Meaning use Writes, Sight, watch, hushed_process
+from Rattle.eval.specs.Lemmas.Trace use after
+from Rattle.eval.specs.Lemmas.Report use blind-reported
+from Rattle.eval.specs.Lemmas.Fair use Limit, steps, calls
+from Rattle.eval.specs.Lemmas.Looks use Ends, So_far
+from Rattle.eval.specs.Lemmas.Phase use Halt, self, limited, Means, Run, as_run, Look, Covers, Phase, rejoined
+from Rattle.eval.specs.Lemmas.Code use threw, not_supported, gave_up, silent-reported
+from Rattle.lower.specs.Lemmas.File use Own, in_code, rejected, file, today, today_at, numbered, file-today
+use Rattle.lower.specs.Run as rn
+use Rattle.ast.specs as a
+use Rattle.cli.specs.Session as ss
+from Rattle.cli.types use session-Effect as Effect, Write, Exit
+from Rattle.cli.specs use Ending, stderr_report, exit_code, ending_at, line_from, fuel, Prepared, prepared, syntax_error, trace_in
+from Rattle.cli.crate.proofs.Prepared use trace_by, ending_by, line_by
+from Rattle.cli.crate.proofs.Session use ran-prepared, ended_with, effects-append
+
+-- ---- The last words
+
+mod _ (full sh src : List ℕ) where
+  -- The report on stderr and the exit status, by how the program ended and which child stopped it.
+  abbrev pub words : rn.Ended × Process × ℕ → List Effect
+  words w =
+    let q = prepared src in
+    let e = ending_at (Prepared.broken q) w.0 in
+    Write 2 (stderr_report full sh src e (line_from src (Prepared.nodes q) (Prepared.error q) w.2)) ∷ Exit (exit_code e) ∷ []
+
+  -- What the tree's end says; and what a limit says, met in some child, whatever the process was.
+  abbrev pub tells : Means (Own × ℕ) Value → List Effect
+  tells a = words (today_at (as_run a.0, a.1))
+
+  abbrev pub cut_tells : Limit × ℕ → List Effect
+  cut_tells l = words (today_at (halt (limited l), start))
+
+  -- **Effects that are a finite look at a tree:** the writes of some of its nodes, then the last words.
+  abbrev pub Performs : Tree Writes (Means (Own × ℕ) Value) → List Effect → Type 0
+  Performs t out = ((es : List Event) × (x : Means (Own × ℕ) Value) × Ends t es x × (out ≡ ss.effects_of sh src es ++ tells x))
+    ⊎ ((es : List Event) × (l : Limit × ℕ) × So_far t es × (out ≡ ss.effects_of sh src es ++ cut_tells l))
+
+  -- ---- The words and the writes don't see the record of an exception
+
+  uncaught-writes : (y : Exception) (es : List Event) → ss.effects_of sh src (es ++ (uncaught y ∷ [])) ≡ ss.effects_of sh src es
+  uncaught-writes y es = effects-append sh src es (uncaught y ∷ []) ∙ append-nil (ss.effects_of sh src es)
+
+  told-writes : (y : Exception) (p : Process) → ss.effects_of sh src (Process.trace (reported (Process.bodies p) y p).1 ++ (uncaught (reported (Process.bodies p) y p).0 ∷ []))
+      ≡ ss.effects_of sh src (Process.trace p)
+  told-writes y p = uncaught-writes (reported (Process.bodies p) y p).0 (Process.trace (reported (Process.bodies p) y p).1)
+    ∙ ap (ss.effects_of sh src) (silent-reported (Process.bodies p) y p)
+
+  -- What today's words add to the trace isn't a write.
+  today-writes : (r : SStep (Halt (Own × ℕ) (Limit × ℕ)) Value) (p : Process) → ss.effects_of sh src (Process.trace (today_at (r, p)).1) ≡ ss.effects_of sh src (Process.trace p)
+  today-writes (done v) p = refl
+  today-writes (halt (self (in_code (threw y c), k))) p = told-writes y p
+  today-writes (halt (self (in_code not_supported, k))) p = uncaught-writes unsupported (Process.trace p)
+  today-writes (halt (self (in_code gave_up, k))) p = uncaught-writes unsupported (Process.trace p)
+  today-writes (halt (self (rejected x, k))) p = refl
+  today-writes (halt (limited (steps, k))) p = refl
+  today-writes (halt (limited (calls, k))) p = uncaught-writes stack_overflow (Process.trace p)
+
+  -- The words don't depend on what was written.
+  words-quiet : (r : SStep (Halt (Own × ℕ) (Limit × ℕ)) Value) (p : Process) → words (today_at (r, p)) ≡ words (today_at (r, hushed_process p))
+  words-quiet (done v) p = refl
+  words-quiet (halt (self (in_code (threw y c), k))) p =
+    let bs = Process.bodies p in
+    let same : (reported bs y p).0 ≡ (reported bs y (hushed_process p)).0 =
+      ap (λ q. (reported bs y q).0) (sym (rejoined p)) ∙ ap (λ r. r.0) (blind-reported (Process.trace p) bs y (hushed_process p)) in
+    ap (λ y. words (rn.ran (thrown y), start, k)) same
+  words-quiet (halt (self (in_code not_supported, k))) p = refl
+  words-quiet (halt (self (in_code gave_up, k))) p = refl
+  words-quiet (halt (self (rejected x, k))) p = refl
+  words-quiet (halt (limited (steps, k))) p = refl
+  words-quiet (halt (limited (calls, k))) p = refl
+
+  words-limit : (l : Limit × ℕ) (p : Process) → words (today_at (halt (limited l), p)) ≡ cut_tells l
+  words-limit (steps, k) p = refl
+  words-limit (calls, k) p = refl
+
+  -- ---- Any run, under any limits
+
+  -- What a run does: its writes, then its last words.
+  abbrev pub does : Run (Own × ℕ) (Limit × ℕ) Value → List Effect
+  does r = ss.effects_of sh src (Process.trace r.1) ++ words (today_at r)
+
+  -- **A look in the logic is a look at the console.**
+  pub look-performs : (t : Tree Writes (Means (Own × ℕ) Value)) (r : Run (Own × ℕ) (Limit × ℕ) Value) → Look t r → Performs t (does r)
+  look-performs t r (inl h) = inl (Process.trace r.1, (h.0, hushed_process r.1), h.2,
+    ap (λ s. ss.effects_of sh src (Process.trace r.1) ++ words (today_at (s, r.1))) h.1
+    ∙ ap (λ w. ss.effects_of sh src (Process.trace r.1) ++ w) (words-quiet (as_run h.0) r.1))
+  look-performs t r (inr h) = inr (Process.trace r.1, h.0, h.2,
+    ap (λ s. ss.effects_of sh src (Process.trace r.1) ++ words (today_at (s, r.1))) h.1
+    ∙ ap (λ w. ss.effects_of sh src (Process.trace r.1) ++ w) (words-limit h.0 r.1))
+
+  -- What `verne FILE` would do with room for `lim` callers and `f` steps for each activation.
+  abbrev pub ran_under : ℕ → ℕ → a.Expr → List Effect
+  ran_under lim f x = does ((file x).run lim f start)
+
+  pub under-means : (lim f : ℕ) (x : a.Expr) → Performs ((file x).tree start) (ran_under lim f x)
+  under-means lim f x = look-performs ((file x).tree start) ((file x).run lim f start) ((file x).sound lim f start)
+
+  -- Effects that go at least as far as a look: its writes and perhaps more, or, if it saw the end, just that end.
+  abbrev pub Goes : Sight (Means (Own × ℕ) Value) → List Effect → Type 0
+  Goes w out = elim w.1 [
+    | none ↦ (rest : List Effect) × (out ≡ ss.effects_of sh src w.0 ++ rest)
+    | some x ↦ out ≡ ss.effects_of sh src w.0 ++ tells x
+  ]
+
+  covers-goes : (w : Sight (Means (Own × ℕ) Value)) (r : Run (Own × ℕ) (Limit × ℕ) Value) → Covers w r → Goes w (does r)
+  covers-goes (es, none) r c = (ss.effects_of sh src c.0 ++ words (today_at r),
+    ap (λ l. ss.effects_of sh src l ++ words (today_at r)) c.1 ∙ ap (λ l. l ++ words (today_at r)) (effects-append sh src es c.0)
+    ∙ append_assoc (ss.effects_of sh src es) (ss.effects_of sh src c.0) (words (today_at r)))
+  covers-goes (es, some x) r c =
+    ap (λ l. ss.effects_of sh src l ++ words (today_at r)) c.1
+    ∙ ap (λ w. ss.effects_of sh src es ++ w) (ap (λ s. words (today_at (s, r.1))) c.0 ∙ words-quiet (as_run x.0) r.1 ∙ ap (λ q. words (today_at (as_run x.0, q))) c.2)
+
+  -- **With enough room it goes as far as you like,** and to the end if there is one.
+  pub under-goes : (x : a.Expr) (k : ℕ) → (n : ℕ) × ((lim f : ℕ) → n ≤ lim → n ≤ f → Goes (watch k ((file x).tree start)) (ran_under lim f x))
+  under-goes x k = let h = (file x).full start k in
+    (h.0, λ lim f le le2. covers-goes (watch k ((file x).tree start)) ((file x).run lim f start) (h.1 lim f le le2))
+
+  -- ---- `session`
+
+  by-program : (q : Prepared) (x : a.Expr) → Prepared.program q ≡ some x
+      → ended_with full sh src (trace_by q) (ending_by q) (line_by src q)
+        ≡ (let w = rn.run_program_at fuel x in ended_with full sh src (Process.trace w.1) (ending_at (Prepared.broken q) w.0) (line_from src (Prepared.nodes q) (Prepared.error q) w.2))
+  by-program q x e = ap (λ o. ended_with full sh src (trace_in o)
+    (elim o [ | none ↦ syntax_error | some x ↦ ending_at (Prepared.broken q) (rn.run_program_at fuel x).0 ])
+    (elim o [ | none ↦ Prepared.error q | some x ↦ line_from src (Prepared.nodes q) (Prepared.error q) (rn.run_program_at fuel x).2 ])) e
+
+  -- **The binary's run is the one at its own limits.**
+  pub session-under : (x : a.Expr) → length src < 1152921504606846976 → Prepared.program (prepared src) ≡ some x → ss.ran full sh src ≡ ran_under depth fuel x
+  session-under x small e =
+    let r = (file x).run depth fuel start in
+    ran-prepared full sh src (prepared src) small refl ∙ by-program (prepared src) x e
+    ∙ ap (λ w. ss.effects_of sh src (Process.trace w.1) ++ words w) (file-today fuel x)
+    ∙ ap (λ l. l ++ words (today_at r)) (today-writes r.0 r.1)
+
+  -- **What `verne FILE` does is a finite look at the file's tree.**
+  pub session-means : (x : a.Expr) → length src < 1152921504606846976 → Prepared.program (prepared src) ≡ some x → Performs ((file x).tree start) (ss.ran full sh src)
+  session-means x small e = subst (Performs ((file x).tree start)) (sym (session-under x small e)) (under-means depth fuel x)
+
+  -- ---- An engine that gives up
+
+  -- An engine's effects under each pair of limits are right for a tree: always a look, and with enough room as far as you like.
+  abbrev pub Right : Tree Writes (Means (Own × ℕ) Value) → (ℕ → ℕ → List Effect) → Type 0
+  Right t out = ((lim f : ℕ) → Performs t (out lim f))
+    × ((k : ℕ) → (n : ℕ) × ((lim f : ℕ) → n ≤ lim → n ≤ f → Goes (watch k t) (out lim f)))
+
+  pub ours-right : (x : a.Expr) → Right ((file x).tree start) (λ lim f. ran_under lim f x)
+  ours-right x = (λ lim f. under-means lim f x, under-goes x)
+
+  -- It does nothing, and says that it ran out of fuel.
+  abbrev pub gives_up : ℕ → ℕ → List Effect
+  gives_up lim f = cut_tells (steps, 0)
+
+  pub gives_up-honest : (t : Tree Writes (Means (Own × ℕ) Value)) (lim f : ℕ) → Performs t (gives_up lim f)
+  gives_up-honest t lim f = inr ([], (steps, 0), (0, refl), refl)
+
+  -- **It is honest, and not right,** for a tree that writes to stdout first.
+  pub gives_up-wrong : (t : Tree Writes (Means (Own × ℕ) Value)) (k : ℕ) (bs : List ℕ) (es : List Event) (o : Option (Means (Own × ℕ) Value))
+      → watch k t ≡ (write stdout bs ∷ es, o) → Right t gives_up → ⊥
+  gives_up-wrong t k bs es o e right =
+    let h = right.1 k in
+    let g : Goes (write stdout bs ∷ es, o) (gives_up h.0 h.0) = subst (λ w. Goes w (gives_up h.0 h.0)) e (h.1 h.0 h.0 omega omega) in
+    no o g
+    where
+      no : (o : Option (Means (Own × ℕ) Value)) → Goes (write stdout bs ∷ es, o) (gives_up 0 0) → ⊥
+      no none g = absurd (cc (g.1))
+      no (some x) g = absurd (cc (g))
