@@ -128,7 +128,7 @@ class TablesTest(unittest.TestCase):
             julia = (difftest.ROOT / f"tools/julia/difftest/{crate}.jl").read_text()
             julia_ops = set(re.findall(r'^\s*"(\w+)" =>', julia, re.M)) - NOT_DIFFTESTED.get(crate, set())
             driver = (difftest.ROOT / spec["driver"].split(":")[0].lstrip("/") / "src/main.rt").read_text()
-            driver_ops = set(re.findall(r'op == b"(\w+)"', driver)) - NOT_DIFFTESTED.get(crate, set())
+            driver_ops = set(re.findall(r'op(?: == |, )b"(\w+)"', driver)) - NOT_DIFFTESTED.get(crate, set())
             self.assertEqual(set(spec["ops"]), julia_ops, f"{crate}: difftest.py and {crate}.jl")
             self.assertEqual(set(spec["ops"]), driver_ops, f"{crate}: difftest.py and the driver")
 

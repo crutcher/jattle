@@ -3,25 +3,75 @@
 //! `tools/julia/difftest/nat.jl`. An operand that isn't a number in hex gives the line `malformed`.
 //!
 //! Proved (#1049): `respond`, the driver's answer to its whole input, is total and never panics: each
-//! operation that has a `requires` is guarded by the check that writes `error` instead. `main` is the
-//! thin host at the system's edge (ADR 0002): it reads standard input, and writes what `respond` gives.
+//! operation that has a `requires` is guarded by the check that writes `error` instead. Each answer is
+//! the one `specs/Answer.antt` gives: a number reads back, in hex, as `Nat`'s spec of the operation
+//! (`answer`'s contract). `main` is the thin host at the system's edge (ADR 0002): it reads standard
+//! input, and writes what `respond` gives.
 
 #![targets("x86_64-linux")]
 #![total]
 #![never_panics]
 
-use driver::{lines, low_word, put_nat, read_all, words, write_all};
+use driver::{lines, low_word, read_all, words, write_all};
 use nat::{Nat, Rounding};
 
-fn put_bool(out: &mut Vec<u8>, b: bool) {
-    out.push(if b { b'1' } else { b'0' });
+ghost { use Rattle.nat_driver.specs.Answer as ans };
+ghost { use Rattle.nat.specs as specs_nat };
+ghost { from Rattle.facts.specs.Lemmas.Bytes use same_bytes };
+ghost { from Rattle.core.specs.Numbers.Bits use IsLowestOne };
+ghost { from RattleIeee.Float use binary64 };
+ghost { from RattleIeee.Round use round };
+ghost { from RattleIeee.Bits use of_bits };
+
+/// Whether the operation `op` is `name` (`ans.is`).
+fn is(op: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ same_bytes op.now name.now }
+{
+    if op.len() != name.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < op.len() {
+        if op[i] != name[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
-fn put_wide(out: &mut Vec<u8>, n: u128) {
-    put_nat(out, &Nat::from_u128(n));
+/// `1` for true and `0` for false (`ans.Flag`).
+fn flag(b: bool) -> Vec<u8>
+    ensures { result ≡ cond b 49 48 ∷ [] }
+{
+    vec![if b { b'1' } else { b'0' }]
 }
 
-fn mode_of(k: u64) -> Rounding {
+/// `n` in hex (`ans.Hex`), as `driver::put_nat` writes it.
+fn hex(n: &Nat) -> Vec<u8>
+    ensures { ans.Hex result n.now }
+{
+    n.to_text(16)
+}
+
+/// `n` in hex (`ans.Hex`).
+fn hex_wide(n: u128) -> Vec<u8>
+    ensures { ans.Hex result n }
+{
+    hex(&Nat::from_u128(n))
+}
+
+/// The word `w`, as an answer.
+fn word(w: &[u8]) -> Vec<u8>
+    ensures { result ≡ w.now }
+{
+    w.to_vec()
+}
+
+/// The rounding mode that the word `k` names (`ans.mode_of`).
+fn mode_of(k: u64) -> Rounding
+    ensures { result ≡ ans.mode_of k }
+{
     if k == 0 {
         return Rounding::ToZero;
     }
@@ -34,103 +84,157 @@ fn mode_of(k: u64) -> Rounding {
     Rounding::NearestAway
 }
 
-/// One operation on numbers `a` and `b`, or `a` and the word `k`. False if there is no such operation.
-fn run(out: &mut Vec<u8>, op: &[u8], a: &Nat, b: &Nat, k: u64) -> bool {
-    if op == b"add" {
-        put_nat(out, &a.add(b));
-    } else if op == b"sub" {
+/// `bitlen`: `a`'s bit length in hex.
+fn bit_length(a: &Nat) -> Vec<u8>
+    ensures { (n : ℕ) × ans.Hex result n × (a.now < 2 ^ n) × (0 < n → 2 ^ (n - 1) ≤ a.now) }
+{
+    hex_wide(a.bit_length())
+}
+
+/// `tz`: the number of `a`'s trailing zero bits in hex, or `none` for 0.
+fn trailing_zeros(a: &Nat) -> Vec<u8>
+    ensures { (z : Option ℕ) × IsLowestOne z a.now × ans.HexOrNone result z }
+{
+    match a.trailing_zeros() {
+        Some(t) => hex_wide(t),
+        None => word(b"none"),
+    }
+}
+
+/// `fromtext`: the number that `a`'s bytes, the most significant first, write in base `k`, or `none`.
+fn from_text(a: &Nat, k: u64) -> Vec<u8>
+    requires { (2 ≤ k) × (k ≤ 62) }
+    ensures { (d : List ℕ) × (specs_nat.of_digits 256 d ≡ a.now) × specs_nat.Leading d × ans.HexOrNone result (specs_nat.read k d) }
+{
+    match Nat::from_text(&a.to_digits(256), k) {
+        Some(n) => hex(&n),
+        None => word(b"none"),
+    }
+}
+
+/// `fromdigits`: the number whose digits in base `k` are `a`'s bytes, the most significant first.
+fn from_digits(a: &Nat, k: u64) -> Vec<u8>
+    ensures { (d : List ℕ) × (specs_nat.of_digits 256 d ≡ a.now) × specs_nat.Leading d × ans.Hex result (specs_nat.of_digits k d) }
+{
+    hex(&Nat::from_digits(&a.to_digits(256), k))
+}
+
+/// `ratiof64`: the bits of `a / b` rounded to the nearest binary64, in hex.
+fn ratio_f64(a: &Nat, b: &Nat) -> Vec<u8>
+    requires { 0 < b.now }
+    ensures { (w : ℕ) × ans.Hex result w × (of_bits binary64 w ≡ round binary64 false a.now b.now) }
+{
+    hex_wide(a.ratio_to_f64_bits(b, false) as u128)
+}
+
+/// `round n p mode`: `m:e:exact`, for `n` kept to `p` bits as `m × 2^e`.
+fn round_to(a: &Nat, p: u64, mode: u64) -> Vec<u8>
+    requires { 0 < p }
+    ensures { ans.Rounded result a.now p mode }
+{
+    let (r, e, exact) = a.round_to(p, mode_of(mode));
+    let mut out = hex(&r);
+    let mut shift = hex_wide(e);
+    let mut bit = flag(exact);
+    out.push(b':');
+    out.append(&mut shift);
+    out.push(b':');
+    out.append(&mut bit);
+    out
+}
+
+/// One operation on numbers `a` and `b`, or `a` and the word `k` (`ans.Binary`): `unknown` if there is
+/// no such operation.
+fn run(op: &[u8], a: &Nat, b: &Nat, k: u64) -> Vec<u8>
+    ensures { ans.Binary op.now a.now b.now k result }
+{
+    if is(op, b"add") {
+        hex(&a.add(b))
+    } else if is(op, b"sub") {
         if b.less(a) || b.equal(a) {
-            put_nat(out, &a.sub(b));
+            hex(&a.sub(b))
         } else {
-            out.extend_from_slice(b"error");
+            word(b"error")
         }
-    } else if op == b"mul" {
-        put_nat(out, &a.mul(b));
-    } else if op == b"lt" {
-        put_bool(out, a.less(b));
-    } else if op == b"eq" {
-        put_bool(out, a.equal(b));
-    } else if op == b"and" {
-        put_nat(out, &a.and(b));
-    } else if op == b"or" {
-        put_nat(out, &a.or(b));
-    } else if op == b"xor" {
-        put_nat(out, &a.xor(b));
-    } else if op == b"andnot" {
-        put_nat(out, &a.and_not(b));
-    } else if op == b"bitlen" {
-        put_wide(out, a.bit_length());
-    } else if op == b"popcount" {
-        put_wide(out, a.popcount());
-    } else if op == b"isqrt" {
-        put_nat(out, &a.isqrt());
-    } else if op == b"tz" {
-        match a.trailing_zeros() {
-            Some(t) => put_wide(out, t),
-            None => out.extend_from_slice(b"none"),
-        }
-    } else if op == b"testbit" {
-        put_bool(out, a.test_bit(k));
-    } else if op == b"shl" {
-        put_nat(out, &a.shl(k));
-    } else if op == b"lowbits" {
-        put_nat(out, &a.low_bits(k));
-    } else if op == b"shr" {
-        put_nat(out, &a.shr(k));
-    } else if op == b"tof64" {
-        put_wide(out, a.to_f64().to_bits() as u128);
-    } else if op == b"todigits" {
+    } else if is(op, b"mul") {
+        hex(&a.mul(b))
+    } else if is(op, b"lt") {
+        flag(a.less(b))
+    } else if is(op, b"eq") {
+        flag(a.equal(b))
+    } else if is(op, b"and") {
+        hex(&a.and(b))
+    } else if is(op, b"or") {
+        hex(&a.or(b))
+    } else if is(op, b"xor") {
+        hex(&a.xor(b))
+    } else if is(op, b"andnot") {
+        hex(&a.and_not(b))
+    } else if is(op, b"bitlen") {
+        bit_length(a)
+    } else if is(op, b"popcount") {
+        hex_wide(a.popcount())
+    } else if is(op, b"isqrt") {
+        hex(&a.isqrt())
+    } else if is(op, b"tz") {
+        trailing_zeros(a)
+    } else if is(op, b"testbit") {
+        flag(a.test_bit(k))
+    } else if is(op, b"shl") {
+        hex(&a.shl(k))
+    } else if is(op, b"lowbits") {
+        hex(&a.low_bits(k))
+    } else if is(op, b"shr") {
+        hex(&a.shr(k))
+    } else if is(op, b"tof64") {
+        hex_wide(a.to_f64().to_bits() as u128)
+    } else if is(op, b"todigits") {
         if k < 2 || k > 62 {
-            out.extend_from_slice(b"error");
+            word(b"error")
         } else {
-            out.extend_from_slice(&a.to_text(k));
+            a.to_text(k)
         }
-    } else if op == b"fromtext" {
-        // `a`'s bytes, the most significant first, are the text.
+    } else if is(op, b"fromtext") {
         if k < 2 || k > 62 {
-            out.extend_from_slice(b"error");
+            word(b"error")
         } else {
-            match Nat::from_text(&a.to_digits(256), k) {
-                Some(n) => put_nat(out, &n),
-                None => out.extend_from_slice(b"none"),
-            }
+            from_text(a, k)
         }
-    } else if op == b"fromdigits" {
-        put_nat(out, &Nat::from_digits(&a.to_digits(256), k));
-    } else if op == b"pow" {
-        put_nat(out, &a.pow(k));
-    } else if op == b"gcd" {
-        put_nat(out, &a.gcd(b));
-    } else if op == b"ratiof64" {
+    } else if is(op, b"fromdigits") {
+        from_digits(a, k)
+    } else if is(op, b"pow") {
+        hex(&a.pow(k))
+    } else if is(op, b"gcd") {
+        hex(&a.gcd(b))
+    } else if is(op, b"ratiof64") {
         if b.is_zero() {
-            out.extend_from_slice(b"error");
+            word(b"error")
         } else {
-            put_wide(out, a.ratio_to_f64_bits(b, false) as u128);
+            ratio_f64(a, b)
         }
-    } else if op == b"div" || op == b"rem" {
+    } else if is(op, b"div") || is(op, b"rem") {
         if b.is_zero() {
-            out.extend_from_slice(b"error");
+            word(b"error")
         } else {
             let (q, r) = a.divrem(b);
-            put_nat(out, if op == b"div" { &q } else { &r });
+            hex(if is(op, b"div") { &q } else { &r })
         }
-    } else if op == b"divsmall" || op == b"remsmall" {
+    } else if is(op, b"divsmall") || is(op, b"remsmall") {
         if k == 0 {
-            out.extend_from_slice(b"error");
+            word(b"error")
         } else {
             let (q, r) = a.divrem_small(k);
-            if op == b"divsmall" {
-                put_nat(out, &q);
+            if is(op, b"divsmall") {
+                hex(&q)
             } else {
-                put_wide(out, r as u128);
+                hex_wide(r as u128)
             }
         }
-    } else if op == b"setbit" {
-        put_nat(out, &a.set_bit(k));
+    } else if is(op, b"setbit") {
+        hex(&a.set_bit(k))
     } else {
-        return false;
+        word(b"unknown")
     }
-    true
 }
 
 /// Argument `i`, or 0 if there are fewer.
@@ -141,56 +245,42 @@ fn arg(args: &Vec<Nat>, i: usize) -> Nat {
     Nat::zero()
 }
 
-/// The answer to one operation, `op` with operands `args`.
-fn answer(out: &mut Vec<u8>, op: &[u8], args: &Vec<Nat>) {
-    let a = arg(args, 0);
-    if op == b"round" {
-        // round n p mode: `m:e:exact`, with m and e in hex.
-        let p = low_word(&arg(args, 1));
-        let mode = low_word(&arg(args, 2));
+/// The answer to one operation, `op` with first operands `a`, `b` and `c` (`ans.Answer`).
+fn answer(op: &[u8], a: &Nat, b: &Nat, c: &Nat) -> Vec<u8>
+    ensures { ans.Answer op.now a.now b.now c.now result }
+{
+    if is(op, b"round") {
+        let p = low_word(b);
+        let mode = low_word(c);
         if p == 0 || mode > 3 {
-            out.extend_from_slice(b"error");
+            word(b"error")
         } else {
-            let (r, e, exact) = a.round_to(p, mode_of(mode));
-            put_nat(out, &r);
-            out.push(b':');
-            put_wide(out, e);
-            out.push(b':');
-            put_bool(out, exact);
+            round_to(a, p, mode)
         }
-    } else if op == b"mulsmall" {
+    } else if is(op, b"mulsmall") {
         // mulsmall n f t: n × f + t, with f and t the lowest 64 bits of their operands.
-        let f = low_word(&arg(args, 1));
-        let t = low_word(&arg(args, 2));
-        put_nat(out, &a.mul_small_add(f, t));
+        hex(&a.mul_small_add(low_word(b), low_word(c)))
     } else {
-        let second = arg(args, 1);
-        if !run(out, op, &a, &second, low_word(&second)) {
-            out.extend_from_slice(b"unknown");
-        }
+        run(op, a, b, low_word(b))
     }
 }
 
-/// Answers one line: false, writing nothing, if it is blank; else its answer, or `malformed` if an
+/// The answer to one line: none if it is blank; else its operation's answer, or `malformed` if an
 /// operand isn't a number in hex.
-fn answer_line(out: &mut Vec<u8>, line: &[u8]) -> bool {
+fn answer_line(line: &[u8]) -> Option<Vec<u8>> {
     let w = words(line);
     let Some((first, rest)) = w.split_first() else {
-        return false
+        return None
     };
     let op = &line[first.0..first.1];
     let mut args: Vec<Nat> = Vec::new();
     for &(start, end) in rest {
         match Nat::from_text(&line[start..end], 16) {
             Some(n) => args.push(n),
-            None => {
-                out.extend_from_slice(b"malformed");
-                return true;
-            }
+            None => return Some(word(b"malformed")),
         }
     }
-    answer(out, op, &args);
-    true
+    Some(answer(op, &arg(&args, 0), &arg(&args, 1), &arg(&args, 2)))
 }
 
 /// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own). One
@@ -198,7 +288,8 @@ fn answer_line(out: &mut Vec<u8>, line: &[u8]) -> bool {
 fn respond(src: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     for (start, end) in lines(src) {
-        if answer_line(&mut out, &src[start..end]) {
+        if let Some(text) = answer_line(&src[start..end]) {
+            out.extend_from_slice(&text);
             out.push(b'\n');
         }
     }

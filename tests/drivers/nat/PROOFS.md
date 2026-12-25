@@ -1,0 +1,9 @@
+# nat_driver: proof ledger
+
+What `nat_driver` claims, and how each claim stands (#369; the format is `tools/python/proof_ledger.py`'s, which reads only the crates under `crates/` until #1096).
+
+| Id | Claim | Status | Rests on |
+|---|---|---|---|
+| `nat_driver.marks` | every function but `main`, the host at the edge, ends and never panics: each slice is in bounds, and each `requires` of `Nat` is met by the check that writes `error` | proved: `marks` | |
+| `nat_driver.answer` | each answer is `specs/Answer.antt`'s `Answer` for its operation and its first three operands: a number reads back in hex as `Nat`'s spec of the operation, a test is `1` or `0`, a failed `requires` is `error` | proved: `answer` | |
+| `nat_driver.julia` | its answers agree with Julia's `BigInt` (`nat.jl`) on the regressions and on generated cases | checked: `difftest nat add`, and the other ops of `difftest nat` | |
