@@ -14,5 +14,6 @@ What `fuzz` claims, and how each claim stands (#369; the format is `tools/typesc
 | `fuzz.stopped` | the case that a run stopped in is kept by the next run, and a later one doesn't replace it | checked: `keeps_every_stopped_case`, and on disk `keeps_a_corpus_on_disk` | |
 | `fuzz.guided` | features lead a run to a combination that the same number of cases without them misses | checked: `features_guide_it_where_chance_does_not_reach` | |
 | `fuzz.stream-text` | `stream::read` gives back what `stream::write` wrote | checked: `stream_laws` | |
-| `fuzz.command-line` | `parse` reads the command line as the README says | checked: `reads_the_command_line` | |
+| `fuzz.command-line` | `parse` and `read` read the command line as the README says, `--replay`'s target and source included (#2009) | checked: `reads_the_command_line`, and `reads_the_replay_options` | |
+| `fuzz.replay` | `--replay` runs one stream through its target as the corpus replays it, reports it as a find is reported, and exits 0 if the property holds, 1 if it fails, 2 if there is no stream to read; it says when the stream isn't exactly a case (#2009) | checked: `replays_one_stream`, and on disk `keeps_a_corpus_on_disk` | `fuzz.replays` |
 | `fuzz.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for the host's files and clock, in `host.rt`, and for `memory::run`, which goes on until its budget is spent); a caller's proof uses both | proved: `marks` | |
