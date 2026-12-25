@@ -77,14 +77,14 @@ function start_task(t::Task)
     result = t.result
     if !failed
         try
-            result = Core.isdefined(t, :invoked) ? Core.invoke(t.code, t.invoked) : t.code()
+            result = Core.isdefined(t, :invoked) ? Core.invoke(t.code, Core.getfield(t, :invoked)) : t.code()
         catch e
             failed = true
             result = e
         end
     end
-    t._isexception = failed
-    t.result = result
+    Core.setfield!(t, :_isexception, failed)
+    Core.setfield!(t, :result, result)
     Core.setfield!(t, :_state, failed ? 0x02 : 0x01, :release)
     try
         Core.invokelatest(Base.task_done_hook, t)

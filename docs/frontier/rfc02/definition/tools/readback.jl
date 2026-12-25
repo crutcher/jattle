@@ -1,21 +1,17 @@
 # Reads an image back as the checker evaluates it, compares all of it with rc1, and runs it.
 #
-#     JULIA="julia -O1 --startup-file=no"      # 1.14.0-rc1, and no other version
+#     JULIA="julia -O1 --startup-file=no --threads=1,0"      # 1.14.0-rc1, and no other version
 #     for x in image callee arguments; do ./check.sh nf --whole src/PushImage.antt $x; done | $JULIA tools/readback.jl tools/programs/push.jl
+#     for x in image calls throws; do ./check.sh nf --whole src/ProgramsImage.antt $x; done | $JULIA tools/readback.jl PROGRAMS.jl
 #
-# It shares no code with tools/export.jl. It turns each term back into what it stands for in Julia, and asks rc1 for the same thing:
-# every declaration, binding, method, statement and choice. Then the toy kernel runs the call on what was read: the code, the meanings of names and
-# the choices are the image's alone, and the builtins, types and memory are rc1's, as always on the toy. The first difference ends it.
+# It shares no code with tools/export.jl, but the toy kernel. It turns each term back into what it stands for in Julia, and asks rc1 for the same
+# thing: every declaration, binding, method and statement. Then the toy kernel runs each call on what was read: the code and the meanings of names are
+# the image's alone, while the choice of a method, the builtins, types and memory are rc1's, as always on the toy. The first difference ends it.
 module ReadBack
 
-const TOY = let top = normpath(@__DIR__, "../../../../.."), file = "docs/frontier/boot-julia/BootKernel/src/BootKernel.jl"
-    places = [get(ENV, "TOY", ""), joinpath(top, file), normpath(top, "../boot-julia", file)]
-    i = findfirst(isfile, places)
-    i === nothing ? error("no toy kernel: set TOY to its BootKernel.jl") : places[i]
-end
 VERSION == v"1.14.0-rc1" || error("this is for Julia 1.14.0-rc1")
-include(TOY)
-const K = BootKernel
+include("toy.jl")
+const K = Toy
 
 check(ok::Bool, what...) = ok || error(string(what...))
 
@@ -90,7 +86,7 @@ end
 
 # ---- From terms to what they stand for
 
-const IMAGE = Dict{Symbol,Any}()        # heap, types, modules, events, chosen
+const IMAGE = Dict{Symbol,Any}()        # heap, types, modules, events
 
 text(bytes) = String(UInt8[b for b in bytes])
 present(t::Term) = (check(t.head == "some", "nothing where something should be"); t.args[1])
@@ -150,7 +146,7 @@ const OBJECTS = Dict{Int,Any}()
 function object_at(k)
     haskey(OBJECTS, k) && return OBJECTS[k]
     o = only(o for (name, o) in IMAGE[:heap] if name.args[1] == k)
-    T, cells = ty(o[:type]), o[:held].args[1]
+    T, cells = ty(o[:type]), o[:cells]
     if T === String
         bytes = UInt8[val(present(c)) for c in cells]
         check(bytes[end] == 0, "no zero byte at the end of start ", k)
@@ -161,14 +157,17 @@ function object_at(k)
     for (i, c) in enumerate(cells)
         c.head == "none" && continue
         v = val(present(c))
-        memory ? (x[i] = v) : ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), x, i - 1, v)
+        memory ? Core.memoryrefset!(memoryref(x, i), v, T <: AtomicMemory ? :monotonic : :not_atomic, true) :
+            ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), x, i - 1, v)
     end
     x
 end
 
 function val(v::Term)
     h, a = v.head, v.args
-    h == "typ" && return ty(a[1])
+    h == "typ" && return let T = ty(a[1])
+        T === Vararg{Any} ? Vararg : T      # the shapes have one term for both. In a tuple type both mean the same
+    end
     h == "sym" && return Symbol(text(a[1]))
     T = ty(a[1])
     h == "def" && return T === Module ? module_of(a[2]) : T === Core.TypeName ? Base.unwrap_unionall(declared(a[2])).name : error("a definition's number")
@@ -259,7 +258,7 @@ function same_value(@nospecialize(x), @nospecialize(y), seen = Base.IdSet{Any}()
     typeof(x) === typeof(y) || return false
     (x === y || x in seen) && return true
     x isa Union{Type,Core.SimpleVector} && return x == y
-    x isa Union{String,Module,Symbol,TypeVar} || isprimitivetype(typeof(x)) && return false
+    (x isa Union{String,Module,Symbol,TypeVar} || isprimitivetype(typeof(x))) && return false
     ismutable(x) && push!(seen, x)
     x isa GenericMemory && return length(x) == length(y) &&
         all(i -> isassigned(x, i) == isassigned(y, i) && (!isassigned(x, i) || same_value(x[i], y[i], seen)), eachindex(x))
@@ -323,7 +322,9 @@ function check_method(m, world)
     check(b[:nargs] == theirs.nargs && b[:isva].head == string(theirs.isva), "the arguments of ", theirs)
     check([Symbol(text(x)) for x in b[:slots]] == info.slotnames, "the slots of ", theirs)
     object = only(o for (name, o) in IMAGE[:heap] if name == m[:object])
-    check(ty(object[:type]) === Method && isempty(object[:held].args[1]) && m[:generator].head == "none", "the object of ", theirs)
+    check(ty(object[:type]) === Method && isempty(object[:cells]), "the object of ", theirs)
+    check(isdefined(theirs, :generator) ? same_value(val(present(m[:generator])), theirs.generator) : m[:generator].head == "none",
+        "the generator of ", theirs)
     check(length(b[:code]) == length(info.code), theirs, " has ", length(info.code), " statements, and here ", length(b[:code]))
     scopes = [Base.IRShow.buildLineInfoNode(info.debuginfo, theirs, i) for i in eachindex(info.code)]
     check(b[:lines] == [isempty(s) ? 0 : s[1].line for s in scopes], "the lines of ", theirs)
@@ -331,7 +332,7 @@ function check_method(m, world)
     for (i, s) in enumerate(info.code)
         check(same(code[i], s), "statement ", i, " of ", theirs, ": ", s, ", and here ", code[i])
     end
-    theirs, code, Symbol[Symbol(text(x)) for x in b[:slots]]
+    theirs, code
 end
 
 # ---- The run
@@ -348,10 +349,9 @@ function closed(@nospecialize(x), means)
         x isa Expr && x.head === :isdefined ? x : x isa Expr ? Expr(x.head, Any[closed(a, means) for a in x.args]...) : x
 end
 
-function run(codes, means, @nospecialize(f), arguments, world)
-    K.CODES[world] = codes
-    st = K.start(K.frame(K.code_for(f, arguments, world), f, arguments, world))
-    while !st.done
+"Runs a call on the toy, with the code that `K.SOURCES` holds and no other."
+function run(means, @nospecialize(f), arguments, world)
+    ended = K.run(f, arguments, world) do st
         fr = st.frames[end]
         s = fr.code.info.code[fr.pc]
         s isa Expr && s.head === :(=) && (s = s.args[2])
@@ -359,10 +359,9 @@ function run(codes, means, @nospecialize(f), arguments, world)
             m, name = K.value(fr, s.args[2]), K.value(fr, s.args[3])
             m isa Module && name isa Symbol && check(haskey(means, (m, name)), "the image doesn't say what ", m, ".", name, " means")
         end
-        K.step!(st)
     end
     check(isempty(K.METHODS), "the run took code from rc1: ", K.METHODS)
-    st.steps, st.threw, st.value
+    ended
 end
 
 function natively(@nospecialize(f), arguments)
@@ -370,22 +369,27 @@ function natively(@nospecialize(f), arguments)
         false, Base.invokelatest(f, arguments...)
     catch e
         true, e
+    finally
+        K.forget_tasks()
     end
 end
 
 function main(program)
     Base.include_string(Main, read(program, String), basename(program))
     printed = readlines(stdin)
-    check(length(printed) == 3, "expected three lines, the image, the callee and the arguments, and found ", length(printed))
+    yield()     # Julia's own tasks leave the queue, as they did before the export
+    check(length(printed) == 3, "expected three lines: the image, and then the callee and the arguments, or the calls and the throws")
     Base.invokelatest(main, program, map(parsed, printed)...)
 end
 
-function main(program, image, callee, arguments)
+function main(program, image, second, third)
     world = Base.get_world_counter()
-    merge!(IMAGE, image[:defs], Dict(:heap => image[:heap], :chosen => image[:chosen]))
+    merge!(IMAGE, image[:defs], Dict(:heap => image[:heap]))
+    # an image of many programs has the globals as these leave them
+    second isa Term || foreach(((f, _),) -> natively(val(f), []), [second; third])
     names = [Int(k.args[1]) for (k, _) in IMAGE[:heap]]
     places = [Int(present(o[:at])) for (_, o) in IMAGE[:heap]]
-    sizes = [length(o[:held].args[1]) for (_, o) in IMAGE[:heap]]
+    sizes = [length(o[:cells]) for (_, o) in IMAGE[:heap]]
     check(issorted(names; lt = <=) && all(p -> p % 16 == 0 && p >= 2^32, places), "the names or the places of the objects")
     check(all(i -> places[i+1] >= places[i] + 16 + sizes[i], 1:length(places)-1), "two objects overlap")
 
@@ -406,7 +410,7 @@ function main(program, image, callee, arguments)
                 meaning.args[1]
             else
                 check(meaning.head == "variable" && ty(meaning.args[2]) == Core.get_binding_type(m, name), "the type of ", m, ".", name)
-                only(only(o for (k, o) in IMAGE[:heap] if k == meaning.args[1])[:held].args[1])
+                only(only(o for (k, o) in IMAGE[:heap] if k == meaning.args[1])[:cells])
             end
             means[(m, name)] = val(present(cell))
             check(same_value(means[(m, name)], getglobal(m, name)), "what ", m, ".", name, " means")
@@ -416,30 +420,33 @@ function main(program, image, callee, arguments)
         end
     end
 
-    codes = IdDict{Any,K.Code}()
-    for c in IMAGE[:chosen]
-        tt = Tuple{map(ty, c[:key])...}
-        method, code, slots = methods[Int(c[:method])]
-        statics = Core.svec(map(val, c[:statics])...)
-        match = K.choose(tt, world)
-        check(match.method === method && match.sparams == statics, "the choice for ", tt)
-        info = copy(Base.uncompressed_ir(method))
-        info.code, info.slotnames = Any[closed(s, means) for s in code], slots
-        check(!haskey(codes, tt), "two choices for ", tt)
-        codes[tt] = K.Code(info, Int(method.nargs), method.isva, statics, method)
+    for (method, code) in values(methods)
+        info = K.SOURCES[method] = copy(Base.uncompressed_ir(method))
+        info.code = Any[closed(s, means) for s in code]
     end
-    f, given = val(callee), Any[val(a) for a in arguments]
-    steps, threw, answer = run(codes, means, f, given, world)
-    their_threw, theirs = natively(f, given)
-    check(threw == their_threw && same_value(answer, theirs), "the run answers ", repr(answer), ", and rc1 ", repr(theirs))
-
     largest = argmax(m -> length(m[2]), collect(values(methods)))
     println(length(methods), " methods, and all their ", sum(m -> length(m[2]), values(methods)), " statements are rc1's (", largest[1].name, ": ",
         length(largest[2]), " here, ", length(Base.uncompressed_ir(largest[1]).code), " there)")
-    println(length(IMAGE[:types]), " declarations (", hidden, " fields of the runtime's own types written `Any`), ", length(means), " bindings and ",
-        length(IMAGE[:chosen]), " choices are rc1's")
-    println("run from the image alone, `", f, "(", join(map(repr, given), ", "), ")` ", threw ? "throws " : "answers ", repr(answer), " after ",
-        steps, " steps")
+    println(length(IMAGE[:types]), " declarations (", hidden, " fields of the runtime's own types written `Any`) and ", length(means), " bindings are rc1's")
+
+    if second isa Term
+        f, given = val(second), Any[val(a) for a in third]
+        steps, threw, answer = run(means, f, given, world)
+        their_threw, theirs = natively(f, given)
+        check(threw == their_threw && same_value(answer, theirs), "the run answers ", repr(answer), ", and rc1 ", repr(theirs))
+        println("run from the image alone, `", f, "(", join(map(repr, given), ", "), ")` ", threw ? "throws " : "answers ", repr(answer), " after ",
+            steps, " steps")
+    else
+        for (list, throws) in ((second, false), (third, true)), (f, end_) in list
+            f, said = val(f), throws ? ty(end_) : val(end_)
+            _, threw, x = run(means, f, Any[], world)
+            their_threw, theirs = natively(f, [])
+            check(threw == their_threw == throws, f, throws ? " doesn't throw" : " throws ", x)
+            check(throws ? typeof(x) === typeof(theirs) === said : same_value(x, said) && same_value(theirs, said), f, " ends with ", x, " here, and with ",
+                theirs, " in rc1. The image says ", said)
+        end
+        println("run from the image alone and in rc1, all ", length(second), " calls answer as it says, and all ", length(third), " throws throw as it says")
+    end
 end
 
 end

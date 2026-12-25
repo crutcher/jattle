@@ -12,6 +12,7 @@ module Toy
 # Its methods say where they are from, so it's loaded under a name without folders
 isdefined(Main, :Prelude) || Base.include_string(Main, read(joinpath(@__DIR__, "..", "prelude", "Prelude.jl"), String), "Prelude.jl")
 const P = Main.Prelude
+const SINCE = Base.get_world_counter()      # `Base` runs its parser in a world of its own, which is older than the prelude
 
 const LOANS = Dict{Tuple{Symbol,Any},Int}()
 const SOURCES = IdDict{Method,Core.CodeInfo}()      # what each method runs. The toy asks rc1 for what isn't here
@@ -32,8 +33,7 @@ end
 
 struct Handler
     target::Int                     # where `catch` starts
-    exceptions::Int                 # how many exceptions were being handled at `try`
-    scope::Any
+    scope::Any                      # as it was at `try`
 end
 
 mutable struct Frame
@@ -42,7 +42,6 @@ mutable struct Frame
     slots::Vector{Any}
     ssa::Vector{Any}
     handlers::Vector{Handler}
-    exceptions::Vector{Any}
     world::UInt
 end
 
@@ -64,6 +63,7 @@ end
 "One task of a run."
 mutable struct State
     frames::Vector{Frame}
+    exceptions::Vector{Any}         # those being handled, the newest last
     done::Bool
     threw::Bool
     value::Any
@@ -109,7 +109,7 @@ function frame(code::Code, @nospecialize(f), args::Vector{Any}, w::UInt)
         slots[i] = args[i-1]
     end
     code.isva && (slots[code.nargs] = (args[code.nargs-1:end]...,))
-    Frame(code, 1, slots, Any[UNSET for _ in code.info.code], Handler[], Any[], w)
+    Frame(code, 1, slots, Any[UNSET for _ in code.info.code], Handler[], w)
 end
 
 is_in_world(@nospecialize(f)) =
@@ -130,6 +130,12 @@ function call!(st, fr, @nospecialize(f), args::Vector{Any}, w::UInt)
         elseif f === Core.memoryrefmodify!
             loan(:builtin, f)
             f = P.modify_memory
+        elseif f === Core.modifyglobal!
+            loan(:builtin, f)
+            f, args = P.modify_global, args[1:4]
+        elseif f === Core.Intrinsics.atomic_pointermodify
+            loan(:intrinsic, f)
+            f = P.modify_pointer
         elseif f === Core.finalizer
             loan(:builtin, f)
             f, args = P.add_finalizer, args[1:2]
@@ -155,15 +161,16 @@ function call!(st, fr, @nospecialize(f), args::Vector{Any}, w::UInt)
             loan(:builtin, f)
             return store!(fr, in_world(w, f, args...))
         elseif f === Base.rethrow
-            throw(isempty(args) ? fr.exceptions[end] : args[1])
+            throw(isempty(args) ? st.exceptions[end] : args[1])
         elseif f === Base.current_exceptions
             none = Union{Ptr{Nothing},Base.InterpreterIP}[]     # the kernel keeps no backtraces
-            handled = Any[(exception = e, backtrace = none) for frame in st.frames for e in frame.exceptions]
+            handled = Any[(exception = e, backtrace = none) for e in st.exceptions]
             return store!(fr, Base.ExceptionStack(handled))
         elseif f isa Core.OpaqueClosure || f === Core.Compiler.return_type || f === Core.Compiler.typeinf_ext_toplevel
             loan(:handed_over, f isa Core.OpaqueClosure ? :opaque_closure : nameof(f))
             return store!(fr, in_world(w, f, args...))
         else
+            typeof(f).name.module === P && (w = max(w, SINCE))
             push!(st.frames, frame(code_for(f, args, w), f, args, w))
             return nothing
         end
@@ -207,7 +214,7 @@ function new_task(st::State, w::UInt, @nospecialize(f), size, @nospecialize(invo
         me = current_task()
         me.code = f
         try
-            st = State([frame(code_for(P.start_task, Any[me], w), P.start_task, Any[me], w)], false, false, nothing, scope, run)
+            st = State([frame(code_for(P.start_task, Any[me], w), P.start_task, Any[me], w)], [], false, false, nothing, scope, run)
             finish!(st)
             throw(Stop(string("start_task, which never ends, ", st.threw ? "threw " : "answered ", repr(st.value))))
         catch e
@@ -253,6 +260,11 @@ function foreign_call!(st, fr, s::Expr)
     loan(:c_function, c)
     c === :jl_finalize_th && return call!(st, fr, P.finalize_object, args[2:2], fr.world)
     c === :jl_task_get_next && return call!(st, fr, P.next_task, args, fr.world)
+    c === :jl_gensym && return call!(st, fr, P.gensym, Any[""], fr.world)
+    if c === :jl_tagged_gensym
+        said = GC.@preserve roots args args[2] == typemax(Csize_t) ? unsafe_string(args[1]) : unsafe_string(args...)
+        return call!(st, fr, P.gensym, Any[said], fr.world)
+    end
     # these count for the host, but each `try` of the host's sets the count back, and `step!` has one
     c in (:jl_sigatomic_begin, :jl_sigatomic_end) && return store!(fr, nothing)
     c === :verne_event && throw(Stop("no task can go on before something happens outside"))
@@ -296,8 +308,6 @@ end
 function value_of_expr(fr, x::Expr)
     h = x.head
     h === :boundscheck && return true
-    h === :the_exception && return fr.exceptions[end]
-    h === :copyast && return copy(value(fr, x.args[1]))
     if h === :static_parameter
         v = fr.code.sparams[x.args[1]]
         v isa TypeVar && throw(UndefVarError(v.name, :static_parameter))
@@ -338,8 +348,7 @@ function raise!(st, @nospecialize(e))
         fr = st.frames[end]
         if !isempty(fr.handlers)
             h = pop!(fr.handlers)
-            resize!(fr.exceptions, h.exceptions)
-            push!(fr.exceptions, e)
+            push!(st.exceptions, e)
             fr.pc, st.scope = h.target, h.scope
             return nothing
         end
@@ -360,9 +369,9 @@ function run_statement!(st, fr, @nospecialize(s))
     elseif s isa Core.GotoIfNot
         fr.pc = value(fr, s.cond)::Bool ? fr.pc + 1 : s.dest
     elseif s isa Core.EnterNode
-        push!(fr.handlers, Handler(s.catch_dest, length(fr.exceptions), st.scope))
+        push!(fr.handlers, Handler(s.catch_dest, st.scope))
         isdefined(s, :scope) && (st.scope = value(fr, s.scope))
-        fr.pc += 1
+        store!(fr, length(st.exceptions))       # `pop_exception` names this statement
     elseif s isa Core.NewvarNode
         fr.slots[s.slot.id] = UNSET
         fr.pc += 1
@@ -370,6 +379,10 @@ function run_statement!(st, fr, @nospecialize(s))
         store!(fr, value(fr, s))
     elseif s.head === :call
         call!(st, fr, value(fr, s.args[1]), Any[value(fr, a) for a in s.args[2:end]], fr.world)
+    elseif s.head === :the_exception
+        store!(fr, st.exceptions[end])
+    elseif s.head === :copyast
+        call!(st, fr, P.copy_ast, Any[value(fr, s.args[1])], fr.world)
     elseif s.head === :new
         fields = Any[value(fr, a) for a in s.args[2:end]]
         store!(fr, ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), value(fr, s.args[1]), fields, length(fields)))
@@ -381,7 +394,7 @@ function run_statement!(st, fr, @nospecialize(s))
         end
         fr.pc += 1
     elseif s.head === :pop_exception
-        pop!(fr.exceptions)
+        resize!(st.exceptions, fr.ssa[s.args[1].id])
         fr.pc += 1
     elseif s.head === :latestworld
         store!(fr, nothing)
@@ -427,13 +440,14 @@ function run(watch, @nospecialize(f), args::Vector{Any}, w::UInt)
     yield()     # the host's own tasks go as far as they can, so that its queue is the program's
     run = Run(watch, w, current_task(), 0, nothing)
     try
-        st = State([frame(code_for(f, args, w), f, args, w)], false, false, nothing, Core.current_scope(), run)
+        st = State([frame(code_for(f, args, w), f, args, w)], [], false, false, nothing, Core.current_scope(), run)
         finish!(st)
         return run.steps, st.threw, st.value
     finally
         run.ended = Stop("the program is over")
         forget_tasks()
-        P.FINALIZERS.first = nothing
+        P.FINALIZERS.first = nothing        # each run starts with the prelude as new
+        P.GENSYMS.n = 0
     end
 end
 

@@ -4,7 +4,7 @@
 from Prim.Native.Nat use ℕ, suc, zero
 from Prim.Native.String use String
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
@@ -17,7 +17,8 @@ from julia.Maps use same_ref
 from julia.Types use
     alike, any_free, any_free_val, given, has_ty, kind_of, lower, members, no_repeats, open_ty, pack, same_ty, same_val, super_of, union_of,
     upper, var_ref
-from julia.Rows use Choice, Judge, Verdict, fails, holds, nobody, runs, unsettled, unsure
+from julia.Rows use Choice, Judge, Verdict, fails, holds, nobody, runs, several, unsettled, unsure
+from julia.Specific use decide, more_specific
 
 -- A variable that the type on the right binds, and what the comparison found out about it so far.
 pub record Binder : Type 0 where
@@ -92,7 +93,7 @@ same_param J p q = cond (same_val p q) (yes []) (elim p [
 
 abbrev pub all_below : Ask → List Binder → List Val → Ty → Answer
 all_below J e [] t = yes e
-all_below J e (typ (vararg s) ∷ xs) t = J.below e s t
+all_below J e (typ (vararg s) ∷ xs) t = and_then (J.below e s t) (λ e'. J.below e' s t)  -- twice, since it stands for many
 all_below J e (typ (varargs s n) ∷ xs) t = or_try (J.below e s t) (can't_tell "a tuple with Vararg{T, N} on the left")
 all_below J e (typ s ∷ xs) t = and_then (J.below e s t) (λ e'. all_below J e' xs t)
 all_below J e (v ∷ xs) t = no
@@ -294,11 +295,16 @@ ask (suc n) D = record {
   equal = λ e p q. equal_by (ask n D) e p q;
 }
 
+abbrev pub verdict : Answer → Verdict
+verdict (yes e) = holds
+verdict no = fails
+verdict (unclear why) = unsure why
+
 abbrev pub PATIENCE : ℕ
 PATIENCE = 60
 
 abbrev pub is_below : Defs → Ty → Ty → Verdict
-is_below D a b = elim ((ask PATIENCE D).below [] a b) [ yes _ ↦ holds | no ↦ fails | unclear why ↦ unsure why ]
+is_below D a b = verdict ((ask PATIENCE D).below [] a b)
 
 -- ---- Which method
 
@@ -344,32 +350,35 @@ candidates J D a gone (adds m ∷ es) i = let (rest, doubt) = candidates J D a g
     ])
 candidates J D a gone (_ ∷ es) i = candidates J D a gone es (suc i)
 
--- One signature is more specific than another if it's a subtype and the other isn't. rc1 has more rules, for signatures that overlap.
-abbrev pub beats : Ask → Ty → Ty → Bool
-beats J a b = elim (J.below [] a b) [ yes _ ↦ elim (J.below [] b a) [ no ↦ true | _ ↦ false ] | _ ↦ false ]
+-- One signature is more specific than another if it's a subtype and the other isn't. If they overlap, a rule of rc1's decides.
+abbrev pub beats : Ask → Defs → Ty → Ty → Verdict
+beats J D a b = decide (verdict (J.below [] b a)) fails (decide (verdict (J.below [] a b)) holds
+  (more_specific D (λ s t. verdict (J.below [] s t)) PATIENCE false [] (typ a) (typ b)))
 
-abbrev pub beats_others : Ask → Candidate → List Candidate → Bool
-beats_others J c [] = true
-beats_others J c (d ∷ ds) = (eqb c.place d.place || beats J c.sig d.sig) && beats_others J c ds
+abbrev pub beats_others : Ask → Defs → Candidate → List Candidate → Verdict
+beats_others J D c [] = holds
+beats_others J D c (d ∷ ds) = cond (eqb c.place d.place) (beats_others J D c ds) (decide (beats J D c.sig d.sig) (beats_others J D c ds) fails)
 
-abbrev pub winner : Ask → List Candidate → List Candidate → Option Candidate
-winner J every_one [] = none
-winner J every_one (c ∷ cs) = cond (beats_others J c every_one) (some c) (winner J every_one cs)
-
-abbrev pub picked : Ask → List Candidate → Option Text → Choice
-picked J cs (some why) = unsettled why
-picked J [] none = nobody
-picked J (c ∷ []) none = runs c.place c.statics
-picked J cs none = elim (winner J cs cs) [
-    some c ↦ runs c.place c.statics
-  | none ↦ unsettled (bytes "two methods whose signatures overlap, with neither inside the other")
+-- The one that beats all others. If none does, the call is ambiguous.
+abbrev pub winner : Ask → Defs → List Candidate → List Candidate → Choice
+winner J D every_one [] = several
+winner J D every_one (c ∷ cs) = elim (beats_others J D c every_one) [
+    holds ↦ runs c.place c.statics
+  | fails ↦ winner J D every_one cs
+  | unsure why ↦ unsettled why
   ]
+
+abbrev pub picked : Ask → Defs → List Candidate → Option Text → Choice
+picked J D cs (some why) = unsettled why
+picked J D [] none = nobody
+picked J D (c ∷ []) none = runs c.place c.statics
+picked J D cs none = winner J D cs cs
 
 abbrev pub choose : Defs → ℕ → List Ty → Choice
 choose D w ts =
   let es = upto w D.events in
   let (cs, doubt) = candidates (ask PATIENCE D) D (named K.Tuple′ (pack (each typ ts))) (removed es) es 0 in
-  picked (ask PATIENCE D) cs doubt
+  picked (ask PATIENCE D) D cs doubt
 
 -- one method, by the place of its event
 abbrev pub fit_one : Defs → ℕ → List Ty → Choice

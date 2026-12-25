@@ -58,3 +58,11 @@ print("\nabbrev pub name_of : Foreign → List ℕ")
 for n in foreign:
     print(f'name_of {n} = bytes "{n}"')
 print("name_of (other x) = x")
+b = [{"is": "egal", "issubtype": "subtype"}.get(c, c) for c, _ in builtins]
+print("\n-- the same for the other two, as Julia writes them: for messages")
+print("abbrev pub builtin_name : Builtin → List ℕ")
+for n, (c, j) in zip(b, builtins):
+    print(f'builtin_name {n} = bytes "{j}"')
+print("\nabbrev pub intrinsic_name : Intrinsic → List ℕ")
+for n in intrinsics:
+    print(f'intrinsic_name {n} = bytes "{n}"')

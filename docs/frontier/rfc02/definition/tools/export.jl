@@ -249,6 +249,7 @@ function val(@nospecialize(x))
     x isa Union{Type,TypeVar,Core.TypeofVararg} && return app("typ", ty(x))
     x isa Symbol && return app("sym", text(x))
     x isa Module && return app("def", ty(Module), home(x))
+    x isa GlobalRef && return app("struct", ty(GlobalRef), app("more", val(x.mod), app("more", val(x.name), app("gap", app("empty")))))   # without its binding
     x isa Core.TypeName && return app("def", ty(Core.TypeName), number(x))
     T = typeof(x)
     x isa GenericMemoryRef && return app("item", ty(T), app("start", held(x.mem).start), Core.memoryrefoffset(x) - 1)
@@ -265,12 +266,15 @@ function val(@nospecialize(x))
     app("struct", ty(T), fields(x))
 end
 
+"A type whose values are plain bits, and no pointers."
+numbers(@nospecialize(T)) = isbitstype(T) && (isprimitivetype(T) ? !(T <: Ptr) && haskey(UNSIGNED, sizeof(T)) : all(numbers, fieldtypes(T)))
+
 """
 Is there a place for this value? It has to be asked first, since `val` makes objects and declarations on its way. There's none for a pointer into
 this process, for the runtime's own objects (a method, a task, a binding), and for what leads to over 10,000 objects or to a large one.
 """
 function writable(@nospecialize(x), seen = Base.IdSet{Any}())
-    x isa Union{Type,TypeVar,Core.TypeofVararg,Symbol,Module,Core.TypeName,String} && return true
+    x isa Union{Type,TypeVar,Core.TypeofVararg,GlobalRef,Symbol,Module,Core.TypeName,String} && return true
     x isa Ptr && return x == C_NULL
     x isa Core.SimpleVector && return all(y -> writable(y, seen), x)
     T = typeof(x)
@@ -279,7 +283,7 @@ function writable(@nospecialize(x), seen = Base.IdSet{Any}())
     if ismutabletype(T)
         x in seen && return true
         length(push!(seen, x)) > 10_000 && return false
-        x isa GenericMemory && return length(x) <= 10_000 && all(i -> !isassigned(x, i) || writable(x[i], seen), eachindex(x))
+        x isa GenericMemory && return length(x) <= 10_000 && (numbers(eltype(x)) || all(i -> !isassigned(x, i) || writable(x[i], seen), eachindex(x)))
         T.name.module === Core && !(x isa Union{Array,Expr,Core.Box}) && return false
     end
     all(i -> !isdefined(x, i) || writable(getfield(x, i), seen), 1:nfields(x))
@@ -453,8 +457,10 @@ function make_ran(m::Method, info::Core.CodeInfo)
     # The line that a stack trace shows for a statement: 0 where rc1 knows none
     lines = Any[max(0, Int(ccall(:jl_cdi_firstxy, NTuple{2,Int32}, (Any, Int32), info.debuginfo, i)[1])) for i in eachindex(info.code)]
     file = replace(String(m.file), dirname(Sys.BINDIR) * "/" => "")
-    Ran(m, free_name(string(spelled(String(m.name)), "‹", spelled(basename(file)), ":", m.line, "›")), mentions, ty(m.sig), vars, code,
-        Any[text(x) for x in info.slotnames], lines, text(file), isdefined(m, :generator) ? app("some", val(m.generator)) : app("none"), object(Method, 0, string("the method ", m.name, ", ", file, ":", m.line)).start)
+    name = free_name(string(spelled(String(m.name)), "‹", spelled(basename(file)), ":", m.line, "›"))
+    generator = isdefined(m, :generator) ? app("some", val(m.generator)) : app("none")
+    its_object = object(Method, 0, string("the method ", m.name, ", ", file, ":", m.line))
+    Ran(m, name, mentions, ty(m.sig), vars, code, Any[text(x) for x in info.slotnames], lines, text(file), generator, its_object.start)
 end
 
 # ---- The runs
@@ -560,7 +566,7 @@ end
 function snapshot(names)
     places, todo = IdDict{Any,Int}(), Any[]
     function noted(@nospecialize(x))
-        x isa Union{Type,TypeVar,Symbol,Module,Core.TypeName,Core.TypeofVararg,String} || isprimitivetype(typeof(x)) && return x
+        (x isa Union{Type,TypeVar,Symbol,Module,GlobalRef,Core.TypeName,Core.TypeofVararg,String} || isprimitivetype(typeof(x))) && return x
         x isa Core.SimpleVector && return Any[noted(y) for y in x]
         x isa GenericMemoryRef && return Any[noted(x.mem), Core.memoryrefoffset(x)]
         ismutable(x) && return get!(() -> (push!(todo, x); length(todo)), places, x)
@@ -570,12 +576,14 @@ function snapshot(names)
     n = 0
     while (n += 1) <= length(todo)
         x = todo[n]
-        push!(all, x isa GenericMemory ? Any[isassigned(x, i) ? noted(x[i]) : K.UNSET for i in eachindex(x)] :
+        push!(all, x isa GenericMemory && isbitstype(eltype(x)) ? GC.@preserve(x, unsafe_string(Ptr{UInt8}(pointer(x)), sizeof(x))) :
+            x isa GenericMemory ? Any[isassigned(x, i) ? noted(x[i]) : K.UNSET for i in eachindex(x)] :
             Any[isdefined(x, i) ? noted(getfield(x, i)) : K.UNSET for i in 1:nfields(x)])
     end
     all
 end
-same(@nospecialize(a), @nospecialize(b)) = a isa Vector && b isa Vector ? length(a) == length(b) && all(map(same, a, b)) : a === b
+same(@nospecialize(a), @nospecialize(b)) =
+    a isa Vector{Any} && b isa Vector{Any} ? length(a) == length(b) && all(i -> same(a[i], b[i]), eachindex(a)) : a === b
 
 "The names in the code of these programs' methods, and those that builtins were asked for."
 function names_in(programs)
@@ -875,7 +883,7 @@ function batch(file, outdir)
     pairs(xs) = [(string("(", whole(a), ", ", whole(b), ")"), string(i - 1, " ", note)) for (i, (a, b, note)) in enumerate(xs)]
     write_file(joinpath(outdir, name * ".antt"), g, function (io)
             println(io, "-- Small programs and how they end in Julia 1.14.0-rc1, as data: `image` is what all of them need. `calls` has each function with")
-            println(io, "-- its answer, and `throws` each function that throws, with the exception's type. None takes an argument. The steps are the toy kernel's.")
+            println(io, "-- its answer, and `throws` each function that throws, with the exception's type. None takes an argument. The steps are the toy's.")
             println(io, "-- Written by tools/export.jl --batch from ", basename(file), ": ", length(calls), " calls and ", length(throws), " throws.")
             isempty(skipped) || println(io, "-- Programs that are left out:")
             foreach(l -> println(io, "--     ", l), reasons)
