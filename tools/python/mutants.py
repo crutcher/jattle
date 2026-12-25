@@ -47,7 +47,7 @@ import time
 from plant import Planting, PlantError
 from toolkit import ROOT
 from crate_dirs import crate_dirs
-from crate_size import crates
+from crate_dirs import crates
 
 # (name, pattern, replacement). A pattern matches within one line of code. Each match is one mutant.
 OPERATORS = [
