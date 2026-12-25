@@ -524,6 +524,16 @@ fn is_typ(fv: &Value) -> bool
     }
 }
 
+/// Whether a callee is an instance (`spec.is_inst`, #1578).
+fn is_inst(fv: &Value) -> bool
+    ensures { result ≡ spec.is_inst fv.now }
+{
+    match fv {
+        Value::Instance(_, _, _) => true,
+        _ => false,
+    }
+}
+
 /// A function value's name (`spec.fn_name`).
 fn fn_name(fv: &Value) -> Vec<u8>
     ensures { result ≡ spec.fn_name fv.now }
@@ -639,6 +649,13 @@ fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &
     ensures { result ≡ (spec.define_m ci.now f.now ts.now b va m.old).0 }
     ensures { m.new ≡ (spec.define_m ci.now f.now ts.now b va m.old).1 }
 {
+    if f.len() == 0 {
+        let vs = match reads(ci, ts, m) {
+            Values::Done(vs) => vs,
+            Values::Fail(e) => return Stepped::Fail(e),
+        };
+        return define_typed(&vs, b, va, m);
+    }
     let k = find(&m.process.globals, f);
     let Some(c) = define::callee_node(&m.process.defs.store, &k) else {
         return Stepped::Fail(Exception::Unsupported)
@@ -648,6 +665,35 @@ fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &
         Values::Fail(e) => return Stepped::Fail(e),
     };
     let Some(hs) = define::type_handles(&vs) else {
+        return Stepped::Fail(Exception::Unsupported)
+    };
+    if define::define(&mut m.process.defs, c, hs, b, va) {
+        Stepped::Done(Control::Next)
+    } else {
+        Stepped::Fail(Exception::Unsupported)
+    }
+}
+
+/// A method whose callee's type is the first value (`spec.define_typed`, #1578): a closure's.
+fn define_typed(vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.define_typed vs.now b va m.old).0 }
+    ensures { m.new ≡ (spec.define_typed vs.now b va m.old).1 }
+{
+    let Some((first, rest)) = vs.split_first() else {
+        return Stepped::Fail(Exception::Unsupported)
+    };
+    let h = match first {
+        Value::Type(h, _) => *h as usize,
+        _ => return Stepped::Fail(Exception::Unsupported),
+    };
+    if h >= m.process.defs.store.len() {
+        return Stepped::Fail(Exception::Unsupported);
+    }
+    let c = match &m.process.defs.store[h] {
+        Node::Nominal(dl) => Node::Nominal(*dl),
+        _ => return Stepped::Fail(Exception::Unsupported),
+    };
+    let Some(hs) = define::type_handles(rest) else {
         return Stepped::Fail(Exception::Unsupported)
     };
     if define::define(&mut m.process.defs, c, hs, b, va) {
@@ -985,12 +1031,15 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
                 None => &none,
             };
             let cs = closest(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &name, m.world, ct as u32);
-            if is_typ(fv) & lacks_ctors(&m.process.defs.store, &m.process.defs.decls, dl, cs.len() == 0) {
+            if is_inst(fv) | (is_typ(fv) & lacks_ctors(&m.process.defs.store, &m.process.defs.decls, dl, cs.len() == 0)) {
                 return SValued::Fail(Exception::Unsupported);
             }
             SValued::Fail(Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(fv)))))
         }
         Dispatched::Ambiguous(app) => {
+            if is_inst(fv) {
+                return SValued::Fail(Exception::Unsupported);
+            }
             let name = fn_name(fv);
             let none: Vec<CodeInfo> = Vec::new();
             let bs: &[CodeInfo] = match bodies {
@@ -1022,6 +1071,8 @@ fn s_user_call(ci: &CodeInfo, g: &Operand, args: &[Operand], m: &mut Machine, bo
     let dl = match &fv {
         Value::Function(d, _) => *d,
         Value::Type(h, _) => *h,
+        // An instance, called (#1578): a closure's; `apply` dispatches on `Tuple{T, …}`.
+        Value::Instance(d, _, _) => *d,
         _ => return SValued::Fail(Exception::Unsupported),
     };
     if bodies.is_none() {

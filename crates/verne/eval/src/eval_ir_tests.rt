@@ -405,6 +405,77 @@ fn calls_a_method() -> u8
     }).finish()
 }
 
+fn core(name: &[u8]) -> Operand {
+    Operand::Global(Module::Core, name.to_vec())
+}
+
+/// A closure's type and method as JuliaLowering defines them (#1578), for `x -> x + 1`: the struct `#1#2`
+/// under `Function` with no fields, an instance of it (statement 4), and a method with no name whose first
+/// type is the struct's: 7 statements, body `b`.
+fn defines_closure(s: &mut Vec<Stmt>, b: usize) {
+    s.push(Stmt::DeclareStruct(b"#1#2".to_vec(), core(b"Function"), false, Vec::new(), Vec::new()));
+    s.push(Stmt::LatestWorld);
+    s.push(Stmt::Atom(main_fn(b"#1#2")));
+    s.push(Stmt::NewStruct(vec![Operand::Ssa(3)]));
+    s.push(Stmt::Atom(main_fn(b"#1#2")));
+    s.push(Stmt::DefineMethod(Vec::new(), vec![Operand::Ssa(5), core(b"Any")], b));
+    s.push(Stmt::LatestWorld);
+}
+
+#[test]
+#[partial]
+fn calls_a_closure_by_its_type() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut bodies = Vec::new();
+        bodies.push(plus_one());
+        // `f = x -> x + 1; f(3)`: the instance called dispatches on `Tuple{#1#2, Int64}`.
+        let mut s = Vec::new();
+        defines_closure(&mut s, 0);
+        s.push(call(Operand::Ssa(4), vec![int(3)]));
+        s.push(Stmt::Ret(Operand::Ssa(8)));
+        let ci = code(s, &[]);
+        let (run, p) = run_program(1000, &ci, bodies.clone());
+        expect_that_pure!(log, run, eq(Run::returned(Value::Int(4))));
+        // The machine's root calls it the same way (#921).
+        let (srun, _) = s_run_program(1000, &ci, bodies.clone());
+        expect_that_pure!(log, srun, eq(Run::returned(Value::Int(4))));
+        expect_that_pure!(log, p.trace, is_empty());
+        // `f(3, 4)`: no method applies; Julia's `no method matching (::var"#1#2")(…)` isn't shown yet.
+        let mut s2 = Vec::new();
+        defines_closure(&mut s2, 0);
+        s2.push(call(Operand::Ssa(4), vec![int(3), int(4)]));
+        s2.push(Stmt::Ret(Operand::Ssa(8)));
+        let ci2 = code(s2, &[]);
+        let (run2, _) = run_program(1000, &ci2, bodies.clone());
+        expect_that_pure!(log, run2, eq(Run::threw(Exception::Unsupported)));
+        let (srun2, _) = s_run_program(1000, &ci2, bodies.clone());
+        expect_that_pure!(log, srun2, eq(Run::threw(Exception::Unsupported)));
+        // A method with no name whose first type isn't a type: not supported.
+        let mut s3 = Vec::new();
+        s3.push(Stmt::DefineMethod(Vec::new(), vec![int(1), core(b"Any")], 0));
+        s3.push(Stmt::Ret(int(0)));
+        let (run3, _) = run_program(1000, &code(s3, &[]), bodies.clone());
+        expect_that_pure!(log, run3, eq(Run::threw(Exception::Unsupported)));
+        // An instance of a struct with no method, called: Julia's `objects of type … are not callable`
+        // isn't shown yet.
+        let mut s4 = Vec::new();
+        s4.push(Stmt::DeclareStruct(b"P".to_vec(), core(b"Any"), false, Vec::new(), Vec::new()));
+        s4.push(Stmt::LatestWorld);
+        s4.push(Stmt::Atom(main_fn(b"P")));
+        s4.push(Stmt::NewStruct(vec![Operand::Ssa(3)]));
+        s4.push(call(Operand::Ssa(4), vec![int(3)]));
+        s4.push(Stmt::Ret(Operand::Ssa(5)));
+        let (run4, _) = run_program(1000, &code(s4, &[]), bodies.clone());
+        expect_that_pure!(log, run4, eq(Run::threw(Exception::Unsupported)));
+        Ok(())
+    }).finish()
+}
+
 /// `fact(n::Int) = n <= 1 ? 1 : n * fact(n - 1)`.
 fn fact() -> CodeInfo {
     let mut s = Vec::new();
