@@ -1,7 +1,7 @@
 // Tests of tools/typescript/lib/merge3.ts: diff3 blocks resolved line by line (#1741), on the shapes the
 // merge queue met on 2026-12-25 (#39, batches B18 to B23).
 import { expect, test } from "bun:test";
-import { hasMarkers, mergeWords, opcodes, resolveText } from "../lib/merge3.ts";
+import { hasMarkers, mergeWords, opcodes, resolveBlock, resolveText } from "../lib/merge3.ts";
 
 const block = (o: string, b: string, t: string) =>
   `head\n<<<<<<< HEAD\n${o}||||||| base\n${b}=======\n${t}>>>>>>> theirs (x)\ntail\n`;
@@ -73,4 +73,17 @@ test("lines both sides added past shared lines: ours, then theirs, a line in bot
 test("theirs' added rows follow the row they followed", () => {
   const r = resolveText(block("| a | 1 |\n| b | 2 |\n", "| a | 1 |\n| b | 1 |\n", "| a | 1 |\n| new | 0 |\n| b | 1 |\n"));
   expect(r.text).toBe("head\n| a | 1 |\n| new | 0 |\n| b | 2 |\ntail\n");
+});
+
+test("a word merge that keeps a name one side renumbered away stays a conflict (B42's d-eq108)", () => {
+  const base = ["grind (z.if-d-eq108.is, z.deref-d-eq108.v, way.in, tail)\n"];
+  const ours = ["grind (z.if-d-eq108.is, z.deref-d-eq108.v, way.in, z.deref-n-d-eq108.v, tail)\n"];
+  const theirs = ["grind (z.if-d-eq110.is, z.deref-d-eq110.v, way.in, tail)\n"];
+  const r = resolveBlock(ours, base, theirs);
+  expect(r.text).toBeNull();
+  expect(r.notes[0]).toContain("which one side renamed away");
+  expect(r.notes[0]).toContain("`eq108`");
+  // A word merge with no such name still goes through.
+  const plain = resolveBlock(["f(a, b, c)\n"], ["f(a, b)\n"], ["g(a, b)\n"]);
+  expect(plain.text).toBe("g(a, b, c)\n");
 });
