@@ -1,8 +1,9 @@
 -- When may the work of two tasks change places? These are theorems about the programs of Verbs.antt; nothing here defines Julia.
--- The main one is `independent`, at the end. Before it stands what a program by one task leaves alone, and what it doesn't see.
+-- The main one is `independent`. Before it stands what a program by one task leaves alone, and what it doesn't see. At the end are parts of one
+-- task's work that are done side by side.
 from Prim.Native.Nat use ℕ, suc
 from native.Bool use eqb
-from std.Bool use false
+from std.Bool use false, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use Option, none, some
@@ -11,9 +12,9 @@ from julia.State use Cell, Decl, Defs, Event, Maker, Map, Obj, Ref, State, Task,
 from julia.Lists use len, nth, set
 from julia.Maps use get, get-put, get-put_other, put, put-put, put-put_same, same_ref, side_is, side_self
 from julia.Verbs use
-    Do, Got, Head, Touch, any_clash, begin, begins, clash, define, find_cell, find_head, find_holder, give, got, grows, holder,
-    holds, known, knows, load, locate, look, looks, make, makes, next_name, obj_set, only_one, or_this, perform, reads, redefines, searches, stop, stopped, store,
-    stored, threw, throw, touches, with_defs, with_new, with_task, writes
+    Do, Got, Head, Touch, any_clash, begin, begins, clash, clashes, define, find_cell, find_head, find_holder, give, got, grows, holder,
+    holds, known, knows, load, locate, look, looks, make, maker, makes, next_name, obj_set, only_one, or_this, perform, reads, redefines,
+    searches, stop, stopped, store, stored, threw, throw, touches, with_defs, with_new, with_task, writes
 
 -- ---- One verb at a time
 
@@ -199,6 +200,15 @@ eqb_sym i j = grind
 clash_sym : (a b : Touch) → clash a b ≡ clash b a
 clash_sym a b = grind (same_sym, eqb_sym)
 
+clash_one : (b : Touch) (l m : List Touch) → any_clash l (b ∷ m) ≡ (clashes b l || any_clash l m)
+clash_one b [] m = refl
+clash_one b (a ∷ l) m = grind (clash_sym a b, clash_one b l m)
+
+pub clash_all : (l m : List Touch) → any_clash l m ≡ any_clash m l
+clash_all [] [] = refl
+clash_all [] (b ∷ m) = clash_all [] m
+clash_all (a ∷ l) m = rw (clash_all l m) (sym (clash_one a m l))
+
 -- After the verb of `you` the verb of `me` answers and touches what it does before it, and the state is the same in both orders.
 pair : (me you : Ref) (s : State) (v w : Verb)
     → Safe me s × Safe you s
@@ -228,8 +238,7 @@ abbrev pub and_then : {M A B : Type 0} → B × M × State × Touch → (B → M
 and_then (b, m, s, x) k = let (g, n, t, l) = k b m s in (g, n, t, x ∷ l)
 
 -- **It's enough to know it of single verbs.** `ok` is what someone needs of the state, and no verb takes that away.
-pub record Fair {M : Type 0} (act : Doer M) : Type 1 where
-  pub ok : M → State → Type 0
+pub record Fair {M : Type 0} (act : Doer M) (ok : M → State → Type 0) : Type 0 where
   pub mine : (v : Verb) (m : M) (s : State) → ok m s → ok (act v m s).1 (act v m s).2
   pub yours : (v : Verb) (m n : M) (s : State) → ok n s → ok n (act v m s).2
   pub pair : (v w : Verb) (m n : M) (s : State)
@@ -262,7 +271,8 @@ mod _ {M : Type 0} (act : Doer M) where
   whole (known k) m s = and_then (act knowing m s) (λ D. whole (k D))
   whole (define ts ms es k) m s = and_then (act (defining ts ms es) m s) (λ _. whole k)
 
-  by_whole : {A : Type 0} (P : (M → State → Got A × M × State × List Touch) → M → State → Type 0)
+  -- induction over a program, as `by_verbs` above
+  pub by_whole : {A : Type 0} (P : (M → State → Got A × M × State × List Touch) → M → State → Type 0)
       → ((g : Got A) (m : M) (s : State) → P (λ m s. (g, m, s, [])) m s)
       → ((v : Verb) (k : Reply v → Do A) (m : M) (s : State)
           → P (whole (k (act v m s).0)) (act v m s).1 (act v m s).2
@@ -280,10 +290,10 @@ mod _ {M : Type 0} (act : Doer M) where
   by_whole P e h (known k) m s = h knowing k m s (by_whole P e h (k _) _ _)
   by_whole P e h (define ts ms es k) m s = h (defining ts ms es) (λ _. k) m s (by_whole P e h k _ _)
 
-mod _ {M : Type 0} {act : Doer M} (F : Fair act) where
+mod _ {M : Type 0} {act : Doer M} {ok : M → State → Type 0} (F : Fair act ok) where
   -- First one verb `w` of the one, before a whole program of the other or after it: neither changes what the other answers, keeps or touches.
   abbrev Past : {A : Type 0} → Verb → M → (M → State → Got A × M × State × List Touch) → M → State → Type 0
-  Past w n f m s = F.ok m s → F.ok n s → Free (f m s).3 (act w n s).3
+  Past w n f m s = ok m s → ok n s → Free (f m s).3 (act w n s).3
     → (f m (act w n s).2 ≡ ((f m s).0, (f m s).1, (act w n (f m s).2).2, (f m s).3))
       × (act w n (f m s).2 ≡ ((act w n s).0, (act w n s).1, (act w n (f m s).2).2, (act w n s).3))
 
@@ -297,7 +307,7 @@ mod _ {M : Type 0} {act : Doer M} (F : Fair act) where
 
   -- Then a whole program `g` of the other.
   abbrev Either_way : {A B : Type 0} → Do A → M → (M → State → Got B × M × State × List Touch) → M → State → Type 0
-  Either_way p m g n s = F.ok m s → F.ok n s → any_clash (whole act p m s).3 (g n s).3 ≡ false
+  Either_way p m g n s = ok m s → ok n s → any_clash (whole act p m s).3 (g n s).3 ≡ false
     → (whole act p m (g n s).2 ≡ ((whole act p m s).0, (whole act p m s).1, (g n (whole act p m s).2).2, (whole act p m s).3))
       × (g n (whole act p m s).2 ≡ ((g n s).0, (g n s).1, (g n (whole act p m s).2).2, (g n s).3))
 
@@ -315,9 +325,8 @@ mod _ {M : Type 0} {act : Doer M} (F : Fair act) where
 abbrev pub by_name : Doer Ref
 by_name v me s = let (a, t, x) = acts me v s in (a, me, t, x)
 
-pub named : Fair by_name
+pub named : Fair by_name Safe
 named = record {
-  ok = Safe;
   mine = λ v m s o. safe_kept m m v s o;
   yours = λ v m n s o. safe_kept m n v s o;
   pair = λ v w m n s o o' e. ap (λ (a, t, x). (a, m, t, x)) (pair m n s v w (o, o') e);
@@ -344,7 +353,6 @@ both : {A B : Type 0} (me you : Ref) (p : Do A) (q : Do B) (s : State)
       × ((perform you q (perform me p s).1).1 ≡ (perform me p (perform you q s).1).1)
       × (touches you q (perform me p s).1 ≡ touches you q s)
       × (touches me p (perform you q s).1 ≡ touches me p s)
-unfolding named
 both me you p q s t u e =
   let (a, b) = change_places named p me q you s t u (rw (performs p me s, performs q you s) e) in
   let mine = rw (performs q you s, performs p me s, performs p me (perform you q s).1, performs q you (perform me p s).1) at a in
@@ -370,3 +378,68 @@ pub same_touches : {A B : Type 0} (me you : Ref) (p : Do A) (q : Do B) (s : Stat
     → any_clash (touches me p s) (touches you q s) ≡ false
     → (touches you q (perform me p s).1 ≡ touches you q s) × (touches me p (perform you q s).1 ≡ touches me p s)
 same_touches me you p q s t u e = let (_, _, _, a, b) = both me you p q s t u e in (a, b)
+
+-- ---- Two parts of one task's work
+
+-- the state in which `me` counts on from `m`
+abbrev pub from_count : Ref → Maker → State → State
+from_count me m s = record s { makers = put me m s.makers }
+
+-- **They work for the task `me`, but count for themselves.** What they make gets the name that the task itself would give it if it counted on
+-- from their count, and an address from their own stretch. The task's count in the state stands still meanwhile.
+abbrev pub counting : Ref → Doer Maker
+counting me v m s = let (a, t, x) = acts me v (from_count me m s) in (a, maker me t, from_count me (maker me s) t, x)
+
+counting_pair : (me : Ref) (v w : Verb) (m n : Maker) (s : State)
+    → clash (counting me v m s).3 (counting me w n s).3 ≡ false
+    → counting me v m (counting me w n s).2
+      ≡ ((counting me v m s).0, (counting me v m s).1, (counting me w n (counting me v m s).2).2, (counting me v m s).3)
+counting_pair me (loading r i) (storing r' j c) m n s e = grind (e, side_self, side_is r r', get-put, get-put_other, nth_set, put-put_same)
+counting_pair me (looking r) (storing r' j c) m n s e = grind (side_self, side_is r r', get-put, get-put_other, len_set, put-put_same)
+counting_pair me (storing r i c) (storing r' j d) m n s e =
+  grind (e, side_self, side_is r r', get-put, get-put_other, set_set, put-put, put-put_same)
+counting_pair me (locating k) (storing r i c) m n s e = grind (stored_holder k r i c s, get-put, put-put_same)
+counting_pair me (beginning r T) w m n s e = grind (e, side_is r me, side_self, get-put, get-put_other, put-put, put-put_same)
+counting_pair me v (beginning r T) m n s e = grind (e, side_is r me, side_self, get-put, get-put_other, put-put, put-put_same)
+counting_pair me v w m n s e = grind (e, side_self, get-put, get-put_other, put-put, put-put_same)
+
+-- So two of them can change places too, if they don't clash. They need nothing of the state.
+abbrev pub Always : Maker → State → Type 0
+Always m s = Unit
+
+pub counted : (me : Ref) → Fair (counting me) Always
+counted me = record { mine = λ v m s o. tt; yours = λ v m n s o. tt; pair = λ v w m n s o o' e. counting_pair me v w m n s e }
+
+abbrev As_itself : {A : Type 0} → Ref → (State → Got A × State) → (State → List Touch) → Got A × Maker × State × List Touch → State → Type 0
+As_itself me f l (g, n, t, x) s = (f s ≡ (g, from_count me n t)) × (l s ≡ x)
+
+itself_one : (me : Ref) (v : Verb) (m : Maker) (s : State)
+    → let (a, n, t, x) = counting me v m s in acts me v (from_count me m s) ≡ (a, from_count me n t, x)
+itself_one me (beginning r T) m s = grind (side_is r me, side_self, get-put, get-put_other, put-put, put-put_same)
+itself_one me v m s = grind (get-put, put-put_same)
+
+-- **What one of them does, the task itself does, if it counts on from there:** the same end, the same touches, and the same state but for the
+-- task's count, which is then the one that they ended with.
+pub itself : {A : Type 0} (me : Ref) (p : Do A) (m : Maker) (s : State)
+    → let (g, n, t, x) = whole (counting me) p m s in
+      (perform me p (from_count me m s) ≡ (g, from_count me n t)) × (touches me p (from_count me m s) ≡ x)
+itself {A} me p m s = go p m s
+  where
+    one : (v : Verb) (k : Reply v → Do A) (m : Maker) (s : State)
+        → let (a, n, t, x) = counting me v m s in
+          As_itself me (perform me (k a)) (touches me (k a)) (whole (counting me) (k a) n t) (from_count me n t)
+        → As_itself me (λ s. perform me (k (acts me v s).0) (acts me v s).1) (λ s. (acts me v s).2 ∷ touches me (k (acts me v s).0) (acts me v s).1)
+            (and_then (counting me v m s) (λ a. whole (counting me) (k a))) (from_count me m s)
+    one v k m s (e, h) =
+      let c = itself_one me v m s in
+      (ap (λ r. perform me (k r.0) r.1) c ∙ e, ap (λ r. r.2 ∷ touches me (k r.0) r.1) c ∙ ap (λ l. (counting me v m s).3 ∷ l) h)
+    go : (p : Do A) (m : Maker) (s : State) → As_itself me (perform me p) (touches me p) (whole (counting me) p m s) (from_count me m s)
+    go (load r i k) m s = one (loading r i) k m s (go (k _) _ _)
+    go (store r i c k) m s = one (storing r i c) (λ _. k) m s (go k _ _)
+    go (look r k) m s = one (looking r) k m s (go (k _) _ _)
+    go (locate n k) m s = one (locating n) k m s (go (k _) _ _)
+    go (make T n h k) m s = one (making T n h) k m s (go (k _) _ _)
+    go (begin r T k) m s = one (beginning r T) (λ _. k) m s (go k _ _)
+    go (known k) m s = one knowing k m s (go (k _) _ _)
+    go (define ts ms es k) m s = one (defining ts ms es) (λ _. k) m s (go k _ _)
+    go p m s = (refl, refl)

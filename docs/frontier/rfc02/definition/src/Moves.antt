@@ -1,24 +1,26 @@
 -- The theorems of Commute.antt and Collect.antt for whole moves, as Step.antt makes them.
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, suc, zero
 from std.Bool use Bool, false
 from std.List use List, [], ◌∷◌
 from std.Logic use inr, ◌≢◌
 from std.Option use Option, none, some
-from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 from text.TextBytes use bytes
-from julia.State use Image, Input, Map, Obj, Ref, State, Task, Thread, Val, stops, undefined
-from julia.Lists use nth, set
-from julia.Maps use get, get-put, get-put_other, put, put-put, side_is, side_self
-from julia.Verbs use Do, Got, any_clash, perform, touches
+from julia.State use Image, Input, Map, Obj, Ref, State, Stop, Task, Thread, Val, quiet, stops, undefined
+from julia.Lists use all_of, each, join, nth, set
+from julia.Maps use get, get-put, get-put_other, put, put-put, put-put_same, side_is, side_self
+from julia.Verbs use
+    Do, Got, any_clash, begin, define, give, got, known, load, locate, look, make, perform, stop, stopped, store, threw, throw, touches
 from julia.Rows use Judge
 from julia.Calls use Next
 from julia.Commute use
-    IsMaker, IsTask, TasksAreMakers, Verb, acts, beginning, independent, is_there, nth_set, rest_stays, set_set, still_maker, tasks_are_makers,
-    tasks_stay, unseen
+    IsMaker, IsTask, TasksAreMakers, Verb, acts, beginning, independent, invariant, is_there, making, nth_set, rest_stays, set_set, still_maker,
+    tasks_are_makers, tasks_stay, unseen
 from julia.Collect use Dropped, careful, nobody_sees, sweep, swept
-from julia.Step use Deed, does, finishes, gives_way, goes_on, move, outcome, picks, settled
+from julia.Step use Deed, does, finishes, gives_way, goes_on, move, outcome, picks, settled, with_record
 from julia.Tasks use Dice
 from julia.Run use booted_with
+from julia.Meaning use run
 
 -- ---- What a move does to the state after its program
 
@@ -149,6 +151,128 @@ makers_after J i u s h =
         (λ T g. let p = does J a T T.doing u in let r = perform a.runs p s in
                 makers_settled i a (outcome a.runs T r.0) r.1 (still_maker a.runs a.runs p s (h a.runs (T, g))) (tasks_are_makers a.runs p s h))))
     (λ _ _. h)
+
+-- ---- Maps that `put` has filled
+
+-- To put back what a map holds changes nothing. That's so for every map that `put` has filled (`tidy_put`), but not for every list of pairs.
+abbrev pub Tidy : {A : Type 0} → Map A → Type 0
+Tidy {A} m = (r : Ref) (a : A) → get r m ≡ some a → put r a m ≡ m
+
+pub tidy_put : {A : Type 0} (r : Ref) (a : A) (m : Map A) → Tidy m → Tidy (put r a m)
+tidy_put r a m t k b e = grind (e, t k b, side_is k r, side_self, get-put, get-put_other, put-put, put-put_same)
+
+-- The tasks and their makers are in such maps when a program starts, and after every move.
+abbrev pub InOrder : State → Type 0
+InOrder s = Tidy s.tasks × Tidy s.makers
+
+pub in_order_at_first : (dice : Dice) (im : Image) (f : Val) (vs : List Val) → InOrder (booted_with dice im f vs)
+in_order_at_first dice im f vs = (tidy_put _ _ [] (λ r a e. absurd cc), tidy_put _ _ [] (λ r a e. absurd cc))
+
+verb_in_order : (me : Ref) (v : Verb) (s : State) → InOrder s → InOrder (acts me v s).1
+verb_in_order me (making T n h) s (t, m) = (t, tidy_put _ _ s.makers m)
+verb_in_order me (beginning r T) s (t, m) =
+  either InOrder (get r s.tasks)
+    (λ _. let tasks = tidy_put r T s.tasks t in
+          either InOrder (get r s.makers) (λ _. (tasks, tidy_put _ _ _ (tidy_put _ _ s.makers m))) (λ _ _. (tasks, m)))
+    (λ _ _. (t, m))
+verb_in_order me v s o = o
+
+pub in_order_after : (J : Judge) (i : ℕ) (u : Input) (s : State) → InOrder s → InOrder (move J i u s)
+in_order_after J i u s o =
+  either InOrder s.over
+    (λ _. either InOrder (nth s.threads i) (λ _. o)
+      (λ a _. either InOrder (get a.runs s.tasks) (λ _. o)
+        (λ T _. let p = does J a T T.doing u in let r = perform a.runs p s in
+                done a (outcome a.runs T r.0) r.1 (invariant a.runs InOrder (verb_in_order a.runs) p s o))))
+    (λ _ _. o)
+  where
+    done : (a : Thread) (d : Deed) (s : State) → InOrder s → InOrder (settled i a d s)
+    done a (goes_on T) s (t, m) = (tidy_put a.runs T s.tasks t, m)
+    done a (picks r T) s (t, m) = (tidy_put a.runs T s.tasks t, m)
+    done a (gives_way T) s (t, m) = either InOrder a.next (λ _. (tidy_put a.runs T s.tasks t, m)) (λ r _. (tidy_put a.runs T s.tasks t, m))
+    done a (finishes e) s o = o
+
+-- ---- A row of moves as one program
+
+-- a program, and then what `f` says of its end, be that an answer, an exception or a stop
+abbrev pub on_end : {A B : Type 0} → Do A → (Got A → Do B) → Do B
+on_end (give a) f = f (got a)
+on_end (throw e) f = f (threw e)
+on_end (stop w) f = f (stopped w)
+on_end (load r i k) f = load r i (λ c. on_end (k c) f)
+on_end (store r i c k) f = store r i c (on_end k f)
+on_end (look r k) f = look r (λ h. on_end (k h) f)
+on_end (locate n k) f = locate n (λ x. on_end (k x) f)
+on_end (make T n h k) f = make T n h (λ r. on_end (k r) f)
+on_end (begin r T k) f = begin r T (on_end k f)
+on_end (known k) f = known (λ D. on_end (k D) f)
+on_end (define ts ms es k) f = define ts ms es (on_end k f)
+
+on_end_is : {A B : Type 0} (me : Ref) (p : Do A) (f : Got A → Do B) (s : State)
+    → perform me (on_end p f) s ≡ perform me (f (perform me p s).0) (perform me p s).1
+on_end_is me (load r i k) f s = on_end_is me (k _) f s
+on_end_is me (store r i c k) f s = on_end_is me k f _
+on_end_is me (look r k) f s = on_end_is me (k _) f s
+on_end_is me (locate n k) f s = on_end_is me (k _) f s
+on_end_is me (make T n h k) f s = on_end_is me (k _) f _
+on_end_is me (begin r T k) f s = on_end_is me k f _
+on_end_is me (known k) f s = on_end_is me (k _) f s
+on_end_is me (define ts ms es k) f s = on_end_is me k f _
+on_end_is me p f s = refl
+
+-- `f` goes on from the record that a move left, if the move went on with the same task. If the task gave way or ended, this stops.
+abbrev pub if_goes_on : (Task → Do Task) → Deed → Do Task
+if_goes_on f (goes_on T) = f T
+if_goes_on f d = stop (undefined (bytes "a move that did not just go on"))
+
+-- These threads make a quiet move each, in this order.
+abbrev pub quiet_row : Judge → List ℕ → State → State
+quiet_row J is s = run J (each (λ i. (i, quiet)) is) s
+
+pub two_rows : (J : Judge) (a b : List ℕ) (s : State) → quiet_row J (join a b) s ≡ quiet_row J b (quiet_row J a s)
+two_rows J [] b s = refl
+two_rows J (i ∷ a) b s = two_rows J a b (move J i quiet s)
+
+no_answer : {A : Type 0} {w : Stop} {a : A} → stopped w ≢ got a
+no_answer e = cc
+
+mod _ (J : Judge) where
+  -- `n` quiet moves of a thread, from this record of its task to the record after them
+  abbrev pub several : Thread → ℕ → Task → Do Task
+  several a zero T = give T
+  several a (suc n) T = on_end (does J a T T.doing quiet) (λ g. if_goes_on (several a n) (outcome a.runs T g))
+
+  -- **A row of quiet moves by one thread is one program of its task.**
+  pub in_one : (i : ℕ) (a : Thread) (n : ℕ) (T T' : Task) (s t : State)
+      → s.over ≡ none
+      → nth s.threads i ≡ some a
+      → IsTask a.runs s
+      → perform a.runs (several a n T) s ≡ (got T', t)
+      → quiet_row J (all_of n i) (with_record a.runs T s) ≡ with_record a.runs T' t
+  in_one i a zero T T' s t o h k e = ap (λ r. elim r.0 [ got U ↦ with_record a.runs U r.1 | _ ↦ r.1 ]) e
+  in_one i a (suc n) T T' s t o h k e =
+    ap (quiet_row J (all_of n i))
+      (move_is J i quiet (with_record a.runs T s) a T o h (get-put a.runs T s.tasks)
+        ∙ ap (λ r. settled i a (outcome a.runs T r.0) r.1)
+            (unseen a.runs (put_back i a.runs T none) (IsTask a.runs)
+              (λ v s t. (still a.runs a.runs v s t, blind i a.runs T none a.runs v s t)) p s k).0)
+    ∙ go (outcome a.runs T (perform a.runs p s).0) refl
+        (λ U. in_one i a n U T' u t ((rest_stays a.runs p s).1 ∙ o) (ap (λ l. nth l i) (rest_stays a.runs p s).0 ∙ h)
+          (k.0, tasks_stay a.runs a.runs p s k ∙ k.1))
+    where
+      p : Do Next
+      p = does J a T T.doing quiet
+      u : State
+      u = (perform a.runs p s).1
+      after : perform a.runs (if_goes_on (several a n) (outcome a.runs T (perform a.runs p s).0)) u ≡ (got T', t)
+      after = sym (on_end_is a.runs p (λ g. if_goes_on (several a n) (outcome a.runs T g)) s) ∙ e
+      go : (d : Deed) → outcome a.runs T (perform a.runs p s).0 ≡ d
+          → ((U : Task) → perform a.runs (several a n U) u ≡ (got T', t)
+              → quiet_row J (all_of n i) (with_record a.runs U u) ≡ with_record a.runs T' t)
+          → quiet_row J (all_of n i) (settled i a d (with_record a.runs T u)) ≡ with_record a.runs T' t
+      go (goes_on U) q ih =
+        ap (λ m. quiet_row J (all_of n i) (record u { tasks = m })) (put-put_same a.runs U T u.tasks) ∙ ih U (rw q at after)
+      go d q ih = absurd (no_answer (ap (λ r. r.0) (rw q at after)))
 
 -- ---- A move by an engine that has thrown objects away
 
