@@ -1,0 +1,195 @@
+//! `jl_widen_diagonal`: a type whose variables would have to be concrete, because they occur twice, written so that they don't.
+
+use crate::kernel::{K, R};
+use crate::mem::Val;
+
+/// A variable of the `where`s around, and how often it occurs: up to twice.
+struct Var {
+    var: u64,
+    covariant: u8,
+    invariant: u8,
+    hidden: bool,
+    inner: Vec<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Place {
+    None,
+    Covariant,
+    Invariant,
+}
+
+fn found(vars: &[Var], var: u64) -> Option<usize> {
+    let mut i = vars.len();
+    while i > 0 {
+        i -= 1;
+        if vars[i].var == var && !vars[i].hidden {
+            return Some(i);
+        }
+    }
+    None
+}
+
+impl K {
+    pub fn widen_diagonal(&mut self, t: u64, u: u64) -> R<u64> {
+        let mut vars = Vec::new();
+        let mut around = u;
+        while self.is_unionall(around) {
+            vars.push(Var { var: self.mem.ld(around), covariant: 0, invariant: 0, hidden: false, inner: Vec::new() });
+            around = self.mem.ld(around + 8);
+        }
+        self.count_diagonal(t, &mut vars, Place::None);
+        if !vars.iter().any(|v| v.covariant > 1 && v.invariant == 0) {
+            return Ok(t);
+        }
+        let mut out = self.without_diagonal(t, &mut vars, 0)?;
+        // the innermost `where` first
+        while let Some(v) = vars.pop() {
+            for inner in &v.inner {
+                out = self.unionall(*inner, out)?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn count_diagonal(&mut self, t: u64, vars: &mut Vec<Var>, place: Place) {
+        if self.is_union(t) {
+            let before: Vec<(u8, u8)> = vars.iter().map(|v| (v.covariant, v.invariant)).collect();
+            self.count_diagonal(self.mem.ld(t), vars, place);
+            let one: Vec<(u8, u8)> = vars.iter().map(|v| (v.covariant, v.invariant)).collect();
+            let mut i = 0;
+            while i < vars.len() {
+                vars[i].covariant = before[i].0;
+                vars[i].invariant = before[i].1;
+                i += 1;
+            }
+            self.count_diagonal(self.mem.ld(t + 8), vars, place);
+            i = 0;
+            while i < vars.len() {
+                vars[i].covariant = vars[i].covariant.max(one[i].0);
+                vars[i].invariant = vars[i].invariant.max(one[i].1);
+                i += 1;
+            }
+        } else if self.is_unionall(t) {
+            // the variable's own `where` hides an outer one of the same name; the innermost is never hidden, as in C
+            let hides = match found(vars, self.mem.ld(t)) {
+                Some(i) if i + 1 < vars.len() => Some(i),
+                _ => None,
+            };
+            if let Some(i) = hides {
+                vars[i].hidden = true;
+            }
+            self.count_diagonal(self.mem.ld(t + 8), vars, place);
+            if let Some(i) = hides {
+                vars[i].hidden = false;
+            }
+        } else if self.tag(t) == self.known.typeeq || self.tag(t) == self.known.typeegal {
+            self.count_diagonal(self.mem.ld(t), vars, Place::Invariant);
+        } else if self.is_datatype(t) {
+            let mut inside = if self.is_tuple_type(t) { Place::Covariant } else { Place::Invariant };
+            if inside < place {
+                inside = place;
+            }
+            for p in self.svec_items(self.type_params(t)) {
+                self.count_diagonal(p, vars, inside);
+            }
+        } else if self.is_vararg(t) {
+            let (one, n) = (self.mem.ld(t), self.mem.ld(t + 8));
+            let many = if n != 0 && self.tag(n) == self.known.int64 { self.mem.ld(n) as i64 } else { 2 };
+            if one != 0 && many > 0 {
+                self.count_diagonal(one, vars, place);
+            }
+            if one != 0 && many > 1 {
+                self.count_diagonal(one, vars, place);
+            }
+            if n != 0 {
+                self.count_diagonal(n, vars, Place::Invariant);
+            }
+        } else if self.is_typevar(t) {
+            match found(vars, t) {
+                Some(i) => match place {
+                    Place::Covariant => vars[i].covariant = (vars[i].covariant + 1).min(2),
+                    Place::Invariant => vars[i].invariant = (vars[i].invariant + 1).min(2),
+                    Place::None => {}
+                },
+                None => self.count_diagonal(self.mem.ld(t + 16), vars, Place::None),
+            }
+        }
+    }
+
+    fn without_diagonal(&mut self, t: u64, vars: &mut Vec<Var>, widen: u32) -> R<u64> {
+        if self.is_typevar(t) {
+            let least = if widen > 1 { 0 } else { 1 };
+            let i = match found(vars, t) {
+                Some(i) if vars[i].invariant == 0 && vars[i].covariant > least => i,
+                _ => return Ok(t),
+            };
+            if widen != 0 {
+                return self.without_diagonal(self.mem.ld(t + 16), vars, 2);
+            }
+            // each occurrence gets a variable of its own below the old one
+            let lower = self.unbox(self.mem.ld(t + 8));
+            let upper = Val { t: self.known.typevar, w: t };
+            let v = self.new_typevar(self.mem.ld(t), lower, upper)?.w;
+            vars[i].inner.push(v);
+            return Ok(v);
+        }
+        if self.is_unionall(t) {
+            let (var, body) = (self.mem.ld(t), self.mem.ld(t + 8));
+            let hides = found(vars, var);
+            if let Some(i) = hides {
+                vars[i].hidden = true;
+            }
+            let new_body = self.without_diagonal(body, vars, widen)?;
+            if let Some(i) = hides {
+                vars[i].hidden = false;
+            }
+            let mut out = t;
+            if body == new_body || self.has_typevar(new_body, var) {
+                if body != new_body {
+                    out = self.new_unionall(var, new_body);
+                }
+                let upper = self.mem.ld(var + 16);
+                let new_upper = self.without_diagonal(upper, vars, widen)?;
+                if new_upper != upper {
+                    let lower = self.unbox(self.mem.ld(var + 8));
+                    let new_upper = self.unbox(new_upper);
+                    let v = self.new_typevar(self.mem.ld(var), lower, new_upper)?.w;
+                    let inner = self.apply_type(out, &[v])?;
+                    out = self.unionall(v, inner)?;
+                }
+            }
+            return Ok(out);
+        }
+        if self.is_union(t) {
+            let (a, b) = (self.mem.ld(t), self.mem.ld(t + 8));
+            let x = self.without_diagonal(a, vars, widen)?;
+            let y = self.without_diagonal(b, vars, widen)?;
+            return if x != a || y != b { crate::subtype::simple_union(self, x, y) } else { Ok(t) };
+        }
+        if self.is_vararg(t) {
+            let (one, n) = (self.mem.ld(t), self.mem.ld(t + 8));
+            if one == 0 {
+                return Ok(t);
+            }
+            let once = n != 0 && self.tag(n) == self.known.int64 && self.mem.ld(n) as i64 <= 1;
+            let widen = if widen == 0 { !once as u32 } else { widen };
+            let new = self.without_diagonal(one, vars, widen)?;
+            return if new != one { self.wrap_vararg(new, n, false, 0) } else { Ok(t) };
+        }
+        if self.tag(t) == self.known.typeeq || self.tag(t) == self.known.typeegal {
+            let one = self.mem.ld(t);
+            let new = self.without_diagonal(one, vars, 1)?;
+            return if new != one { self.apply_type(self.tag(t), &[new]) } else { Ok(t) };
+        }
+        if self.is_datatype(t) && self.is_tuple_type(t) {
+            let old = self.svec_items(self.type_params(t));
+            let mut new = Vec::with_capacity(old.len());
+            for p in &old {
+                new.push(self.without_diagonal(*p, vars, widen)?);
+            }
+            return if new != old { self.apply_type(self.known.tuple, &new) } else { Ok(t) };
+        }
+        Ok(t)
+    }
+}

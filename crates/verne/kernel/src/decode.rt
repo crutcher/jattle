@@ -494,6 +494,42 @@ impl K {
         None
     }
 
+    /// A type, or a list of them, written as a call of `svec` or `apply_type` on constants: its value. Anything else is left as it is.
+    fn type_in_code(&mut self, x: u64) -> R<Option<u64>> {
+        if self.tag(x) != self.known.expr {
+            return Ok(Some(x));
+        }
+        if self.symbol_text(self.mem.ld(x)) != "call" {
+            return Ok(None);
+        }
+        let mut values = Vec::new();
+        for a in self.vector_items(self.mem.ld(x + 8)) {
+            let v = match self.type_in_code(a)? {
+                Some(v) => v,
+                None => return Ok(None),
+            };
+            let t = self.tag(v);
+            if t == self.known.globalref {
+                let b = self.globalref_binding(v);
+                match self.binding_object(b, self.world)? {
+                    0 => return Ok(None),
+                    v => values.push(v),
+                }
+            } else if t == self.known.quotenode {
+                values.push(self.mem.ld(v));
+            } else if t == self.known.slotnumber || t == self.known.ssavalue {
+                return Ok(None);
+            } else {
+                values.push(v);
+            }
+        }
+        match self.show(self.tag(values[0])).as_str() {
+            "#svec" => Ok(Some(self.svec(&values[1..]))),
+            "#apply_type" => Ok(Some(self.apply_type(values[1], &values[2..])?)),
+            _ => Ok(None),
+        }
+    }
+
     fn foreign(&mut self, args: &[u64], nslots: u32) -> R<Ins> {
         let name = match self.foreign_name(args[0]) {
             Some(name) => name,
@@ -503,9 +539,14 @@ impl K {
             Some(f) => f,
             None => return Ok(self.lacks(format!("the C function `{}`", name))),
         };
-        let ret = self.operand(args[1], nslots)?;
-        let types = self.operand(args[2], nslots)?;
-        let n = if self.tag(args[2]) == self.known.svec { self.svec_len(args[2]) as usize } else { args.len() - 5 };
+        // in code that a program wrote, the types are still to be worked out: rc1 does that when it defines the method
+        let given = match (self.type_in_code(args[1])?, self.type_in_code(args[2])?) {
+            (Some(ret), Some(types)) => (ret, types),
+            _ => return Ok(self.lacks(format!("a call of the C function `{}` whose types aren't constant", name))),
+        };
+        let ret = self.operand(given.0, nslots)?;
+        let types = self.operand(given.1, nslots)?;
+        let n = if self.tag(given.1) == self.known.svec { self.svec_len(given.1) as usize } else { args.len() - 5 };
         let first = self.operands(&args[5..5 + n], nslots)?;
         self.run.code.foreigns.push(Foreign { f, ret, types, first, n: n as u32 });
         Ok(Ins { op: Op::Foreign(self.run.code.foreigns.len() as u32 - 1), dst: NONE })

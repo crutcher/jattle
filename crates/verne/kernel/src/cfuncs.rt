@@ -36,7 +36,7 @@ functions! {
     GraphemeBreak "utf8proc_grapheme_break_stateful", IdSetPeek "jl_idset_peek_bp", IdSetPutKey "jl_idset_put_key", IdSetPutIdx "jl_idset_put_idx", IdSetPop "jl_idset_pop",
     GraphemeBreak2 "utf8proc_grapheme_break", Decompose "utf8proc_decompose", DecomposeCustom "utf8proc_decompose_custom",
     Reencode "utf8proc_reencode", IsUpper "utf8proc_isupper", IsLower "utf8proc_islower",
-    Gensym "jl_gensym", GetUname "jl_get_UNAME", FieldOffset "jl_get_field_offset", NewStructT "jl_new_structt", ObjectId "jl_object_id", TypeHash "jl_type_hash",
+    Gensym "jl_gensym", GetUname "jl_get_UNAME", FieldOffset "jl_get_field_offset", NewStructT "jl_new_structt", ObjectId "jl_object_id",
     EqGet "jl_eqtable_get", EqPut "jl_eqtable_put", EqPop "jl_eqtable_pop", EqNext "jl_eqtable_nextind", IdTableRehash "jl_idtable_rehash",
     GetFieldTypes "jl_get_fieldtypes", ResolveTypegroup "jl_resolve_typegroup", MethodDef "jl_method_def", Lower "jl_lower",
     StoredInline "jl_stored_inline", LayoutInline "jl_islayout_inline", TypesEqual "jl_types_equal", TypeUnionAll "jl_type_unionall",
@@ -59,7 +59,7 @@ functions! {
     FieldIndex "jl_field_index", CpuWake "jl_cpu_wake", CpuPause "jl_cpu_pause", PrecompileReplace "jl_set_precompile_field_replace", IoLock "jl_iolock_begin", TestFailure "jl_test_failure_breakpoint", IoUnlock "jl_iolock_end", CallInTypeinfWorld "jl_call_in_typeinf_world", MatchingMethods "jl_matching_methods",
     GfInvokeWorlds "jl_gf_invoke_lookup_worlds", MethtableLookup "jl_methtable_lookup", GetLinfo "jl_specializations_get_linfo",
     LinfoLookup "jl_specializations_lookup", StructEquiv "jl_types_struct_equiv", Memrchr "memrchr", GetBacktrace "jl_get_backtrace",
-    TypeMorespecific "jl_type_morespecific",
+    TypeMorespecific "jl_type_morespecific", PtrToArray1d "jl_ptr_to_array_1d", WidenDiagonal "jl_widen_diagonal", IsDebugbuild "jl_is_debugbuild", TypeHash "jl_type_hash",
     SizeofStat "jl_sizeof_stat", VerMajor "jl_ver_major", VerMinor "jl_ver_minor", VerPatch "jl_ver_patch", ModuleOfBinding "jl_get_module_of_binding", UnixTime "jl_clock_now",  ModuleUuid "jl_module_uuid", IosFile "ios_file", IosClose "ios_close", IosAvailable "jl_nb_available", IosFill "ios_fillbuf",
     IosReadAll "ios_readall", IosRead "ios_read", IosGetc "ios_getc", IosPeekc "ios_peekc", IosEof "ios_eof_blocking", IosPos "ios_pos",
     IosSeek "ios_seek", IosSkip "ios_skip", IosSeekEnd "ios_seek_end", IosFilesize "ios_filesize", ReadUntil "jl_readuntil", Stat "jl_stat", Lstat "jl_lstat", Fstat "jl_fstat", StatDev "jl_stat_dev", StatIno "jl_stat_ino",
@@ -963,7 +963,7 @@ impl K {
                 }
                 word(0)
             }
-            C::GetBacktrace => {
+            C::GetBacktrace | C::BacktraceHere => {
                 // no backtraces are kept: an empty list of addresses, and one of the objects that they need
                 let bt = self.empty_backtrace()?;
                 let more = self.vector_any(&[])?;
@@ -1264,6 +1264,60 @@ impl K {
                     }
                     Err(_) => not_supported!("the number {}", text),
                 }
+            }
+            C::StrtofC => {
+                let bytes = self.c_string(a[0].w);
+                let (n, text) = decimal_prefix(&bytes);
+                if a[1].w != 0 {
+                    self.mem.st(a[1].w, a[0].w + n as u64);
+                }
+                self.host.errno = 0;
+                match text.parse::<f32>() {
+                    Ok(x) => {
+                        if x.is_infinite() || (x == 0.0 && text.bytes().take_while(|b| *b != b'e').any(|b| b >= b'1' && b <= b'9')) {
+                            self.host.errno = 34;
+                        }
+                        word(x.to_bits() as u64)
+                    }
+                    Err(_) => not_supported!("the number {}", text),
+                }
+            }
+            C::IsDebugbuild => word(0),
+            C::WidenDiagonal => {
+                let t = self.widen_diagonal(a[0].w, a[1].w)?;
+                Ok(self.unbox(t))
+            }
+            C::SetNthField => {
+                self.put_field(a[0].t, a[0].w, a[1].w, a[2])?;
+                Ok(self.nothing())
+            }
+            C::PtrToArray1d => {
+                // a `Memory` whose elements are elsewhere
+                let one = self.param(a[0].w, 0);
+                let v = self.new_vector(one, 0)?;
+                let empty = self.mem.ld(v + 8);
+                let m = self.mem.alloc(self.tag(empty), 16);
+                self.mem.st(m, a[2].w);
+                self.mem.st(m + 8, a[1].w);
+                self.mem.st(v, a[1].w);
+                self.mem.st(v + 8, m);
+                self.mem.st(v + 16, a[2].w);
+                Ok(self.obj(v))
+            }
+            C::NewStructUninit if !self.held(a[0].w) => {
+                let size = match self.layout(a[0].w) {
+                    Some(l) => l.size,
+                    None => not_supported!("a new object of a type without a layout"),
+                };
+                if size == 0 {
+                    not_supported!("a new object of a type without fields");
+                }
+                let o = self.mem.alloc(a[0].w, size);
+                Ok(self.obj(o))
+            }
+            C::TypeHash => {
+                let t = self.boxed(a[0]);
+                word(self.type_hash(t, false)? as u64)
             }
             C::GfInvokeLookup => {
                 let sig = self.unwrap_unionall(a[0].w);
