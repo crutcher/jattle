@@ -1078,16 +1078,21 @@ def review(proj, number):
         relabel(row, remove=[CLAIMED, IN_REVIEW])
 
 
-def release(proj, number, reason=None, agent=None):
-    """Gives a claim back to the queue: Agent cleared, Status Ready (Backlog, today's Todo, before
-    Ready exists; Float for an item in Float, so that it doesn't become Ready to merge), the claim
-    labels removed, and a `**Released**` comment naming the agent (`agent`, else the Agent field's),
-    with `reason` if given."""
+def release(proj, number, reason=None, agent=None, requeue=False):
+    """Gives a claim back: Agent cleared, the claim labels removed, and a `**Released**` comment naming
+    the agent (`agent`, else the Agent field's), with `reason` if given. Work not yet reviewed goes
+    back to the queue: Status Ready (Backlog, today's Todo, before Ready exists; Float for an item in
+    Float, so that it doesn't become Ready to merge). An item that is In review or Done keeps its
+    Status: its work is up, and letting go of the claim doesn't offer it to the next agent. `requeue`
+    sends an In review item back to the queue all the same, for work whose PR was abandoned."""
     row = open_row(proj, number)
     back = "ready" if "ready" in proj["statuses"] else "backlog"
     if floating(row) and "float" in proj["statuses"]:
         back = "float"
-    set_status(proj, row["item"], back)
+    if row.get("queue") == "done" or (row.get("queue") == "review" and not requeue):
+        back = None
+    if back:
+        set_status(proj, row["item"], back)
     if proj.get("agent") and row["agent"]:
         set_agent(proj, row["item"], None)
     relabel(row, remove=[CLAIMED, IN_REVIEW])
@@ -2267,10 +2272,12 @@ def main(argv=None):
                     help=f"the new lease, from now (default {LEASE_HOURS})")
     rv = sub.add_parser("review", help="the claim's PR is up: Status In review")
     rv.add_argument("number", type=int)
-    rl = sub.add_parser("release", help="give a claim back: Agent cleared, Status Ready (or Todo)")
+    rl = sub.add_parser("release", help="give a claim back: Agent cleared, Status Ready (or Todo); In review and Done stay")
     rl.add_argument("number", type=int)
     rl.add_argument("--reason", metavar="TEXT", help="said in the release comment")
     rl.add_argument("--agent", metavar="REF", help="the agent whose claim it is (default: the Agent field's)")
+    rl.add_argument("--requeue", action="store_true",
+                    help="send an In review item back to Ready too (its PR was abandoned)")
     ho = sub.add_parser("handoff", help="list the Handoff and Float items, PRs by stack: the plan step's triage input")
     ho.add_argument("--add", action="store_true", help="add their PRs that the project lacks to it")
     mg = sub.add_parser("migrate-status", help="move claims from the status:* labels onto Status, and mark "
@@ -2378,7 +2385,7 @@ def main(argv=None):
         review(proj, args.number)
         show_one(proj, args.number)
     elif args.command == "release":
-        release(proj, args.number, args.reason, args.agent)
+        release(proj, args.number, args.reason, args.agent, args.requeue)
         show_one(proj, args.number)
     elif args.command == "handoff":
         now = datetime.datetime.now(datetime.timezone.utc)

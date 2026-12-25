@@ -716,12 +716,27 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual((item["status"], item["agent"], item["labels"]), ("In progress", "a469d9", []))
         schedule.review(proj, 7)
         self.assertEqual((item["status"], item["labels"]), ("In review", []))
+        # Reviewed work stays In review when its claim is let go: it isn't offered to the next agent.
         schedule.release(proj, 7)
+        self.assertEqual((item["status"], item["agent"]), ("In review", None))
+        self.assertEqual(fake.comments[-1][1], "**Released** `crutcher/a469d9`")
+        # Unless it is sent back by name.
+        schedule.release(proj, 7, requeue=True)
         self.assertEqual((item["status"], item["agent"]), ("Ready", None))
         # Claiming a Backlog item that is blocked goes ahead, with warnings.
         _, warned = self.claim(proj, 8)
         self.assertIn("isn't Ready", warned)
         self.assertIn("blocked by #7", warned)
+
+    def test_release_keeps_done_and_requeues_work_in_progress(self):
+        fake, proj = self.use([(7, 10, "OPEN", {"status": "Done", "agent": "a469d9"}),
+                               (8, 20, "OPEN", {"status": "In progress", "agent": "a469d9"})],
+                              statuses=FakeProject.QUEUE)
+        schedule.release(proj, 7)
+        schedule.release(proj, 7, requeue=True)
+        self.assertEqual((fake.item(7)["status"], fake.item(7)["agent"]), ("Done", None))
+        schedule.release(proj, 8)
+        self.assertEqual((fake.item(8)["status"], fake.item(8)["agent"]), ("Ready", None))
 
     def test_with_the_queue_options_claim_and_review_remove_the_old_labels(self):
         fake, proj = self.use([(7, 10, "OPEN", {"status": "Ready", "labels": ["status:ready-for-review"]}),
