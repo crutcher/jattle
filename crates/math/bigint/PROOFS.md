@@ -26,4 +26,10 @@ What `bigint` claims, and how each claim stands (#369; the format is `tools/type
 | `bigint.binomial` | `binomial` is `n` choose `k` by Pascal's rule, 0 for a negative `k`, and `(-1)^k·C(k - n - 1, k)` for a negative `n` (`specs.binomial_of`); each division of its product is exact, by `(n + 1)·C(n, k) = C(n + 1, k + 1)·(k + 1)` | proved: `binomial` | `nat.divrem` |
 | `bigint.ndigits0z` | `ndigits0z` is the number of digits in a base, `None` for a base in `[-1, 1]`: the steps to 0, `⌊a/c⌋` in a positive base and `cld(x, base)` in a negative one (`specs.ndigits_of`) (#2001) | proved: `ndigits0z` | `nat.divrem` |
 | `bigint.ndigits` | `ndigits` is `ndigits0z`, at least `pad` (`specs.pad_digits`) | proved: `ndigits` | |
+| `bigint.cmp_i64` | `cmp_i64` is the sign of `x - y` (#2001) | proved: `cmp_i64` | |
+| `bigint.cmp_u64` | `cmp_u64` is the sign of `x - y` | proved: `cmp_u64` | |
+| `bigint.eq_i64` | `eq_i64` is `x = y` | proved: `eq_i64` | |
+| `bigint.eq_u64` | `eq_u64` is `x = y` | proved: `eq_u64` | |
+| `bigint.cmp_f64` | `cmp_f64` compares exactly with a float (`specs.cmp_float`): the sign of `x·down e - (±m·up e)`, `-1` for a NaN or `+∞`, `1` for `-∞` | proved: `cmp_f64` | |
+| `bigint.eq_f64` | `eq_f64` is `cmp_float = 0`, never for a NaN | proved: `eq_f64` | |
 | `bigint.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |
