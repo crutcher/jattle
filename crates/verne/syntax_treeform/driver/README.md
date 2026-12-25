@@ -1,7 +1,7 @@
 # syntax_treeform_driver_unproved: the printer, a tree at a time
 
 Prints trees as Julia source with [`syntax_treeform`](..)'s `source`, and parses each source back with
-its `passes`, for the round trip against JuliaSyntax ([`tools/python/jtree_check.py`](../../../../tools/python/jtree_check.py)
+its `passes`, for the round trip against JuliaSyntax ([`tools/typescript/src/jtree_check.ts`](../../../../tools/typescript/src/jtree_check.ts)
 `--rattle`, #755 layer 4). The printer and the check are proved; this driver is unproved because it only
 reads and writes, through [`driver`](../../../../tests/driver)'s IO helpers.
 
@@ -24,4 +24,4 @@ bazel build //crates/verne/syntax_treeform/driver:syntax_treeform_driver_unprove
 
 - **Tests** ([`src/tests.rt`](src/tests.rt)): `respond`, its pure core, on a tree it prints and Verne
   parses back, a part out of its place, and a text that isn't a tree.
-- **Against Julia:** `tools/python/jtree_check.py --rattle`, which presubmit runs on 2000 programs.
+- **Against Julia:** `tools/typescript/src/jtree_check.ts --rattle`, which presubmit runs on 2000 programs.

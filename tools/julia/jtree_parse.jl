@@ -1,4 +1,4 @@
-# For tools/python/jtree_check.py (#748): each line of standard input is a source in hex. For each,
+# For tools/typescript/src/jtree_check.ts (#748): each line of standard input is a source in hex. For each,
 # one line out: JuliaSyntax's tree of it, as an S-expression on one line with each leaf's kind
 # (`(toplevel (call-i a::Identifier +::Identifier 1::Integer))`), or `error` and the first
 # diagnostic's message if it doesn't parse cleanly.

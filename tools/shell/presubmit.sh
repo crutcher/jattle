@@ -325,14 +325,14 @@ fi
 
 step "jtree's printer: what it prints, JuliaSyntax reads back as the tree printed (#748)"
 if have_julia; then
-  python3 tools/python/jtree_check.py --count 5000 --seed 1 || fail "jtree's printer writes source Julia reads as another tree"
+  bun tools/typescript/src/jtree_check.ts --count 5000 --seed 1 || fail "jtree's printer writes source Julia reads as another tree"
 else
   echo "warning: skipped, since tools/shell/julia_probe.sh finds no Julia $reference_julia" >&2
 fi
 
 step "syntax_treeform's printer: it prints as jtree does, and Julia and Verne read back the tree printed (#755)"
 if [ $build = yes ] && have_julia; then
-  python3 tools/python/jtree_check.py --rattle --count 2000 --seed 1 || fail "syntax_treeform's printer differs from jtree's, or writes source read as another tree"
+  bun tools/typescript/src/jtree_check.ts --rattle --count 2000 --seed 1 || fail "syntax_treeform's printer differs from jtree's, or writes source read as another tree"
 else
   echo "warning: skipped, since tools/shell/julia_probe.sh finds no Julia $reference_julia or Bazel was skipped" >&2
 fi

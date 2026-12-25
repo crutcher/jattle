@@ -60,7 +60,7 @@ class FormTest(unittest.TestCase):
 
 
 class SourceTest(unittest.TestCase):
-    """The printer's choices that the round trip against Julia (jtree_check.py) found, one each."""
+    """The printer's choices that the round trip against Julia (jtree_check.ts) found, one each."""
 
     @staticmethod
     def L(t, k="Identifier"):
