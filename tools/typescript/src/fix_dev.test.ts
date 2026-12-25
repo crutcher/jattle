@@ -1,4 +1,4 @@
-// Tests of tools/typescript/src/fix_dev.ts: tools/python/fix_dev_test.py's cases, ported (#829).
+// Tests of tools/typescript/src/fix_dev.ts: the Python tool's test cases, ported (#829).
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

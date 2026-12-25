@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Applies the mechanical fixes a crate's `.dev` output names, and runs `.dev` again until none is left
- * (ported from `tools/python/fix_dev.py`, #829).
+ * (ported from Python, #829).
  *
  * - **Imports** (spill 002, 115 build cycles): AnTT's "not in scope" errors name the line to add, "add
  *   `from std.Bool use false`". The name goes into a one-line `from M use ...` already in the file's
