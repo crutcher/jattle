@@ -31,19 +31,21 @@ More from tonight:
 | | Plain data | Whole run's tree | Bodies' trees |
 |---|---|---|---|
 | Two engines with other silent steps | yes, by a relation between their states | not as an equation: silent steps count. "Every look at one is a look at the other" does it (`StandIn.antt`) | the same |
-| One body, whatever its callees do | only "if the callee gives this, then" | the same | **yes, and this is what it is for** |
+| One body, whatever its callees do | only "if the callee gives this, then" | **yes**, by what a call means (`call-is`) | **yes, and this is what it is for** |
 | A program that never ends | for every number of moves; no single object | **one object** (`up-never-ends`) | one object |
 | Saving a run half-way | **yes: the state is the save** | no: a tree holds functions | no |
 
 ## The strongest case against this verdict
 
-**The measurement favours data by its choice of facts.** All three are about calls that end and whose callees are known. RFC 02's promise is another one: whichever engine runs a body, no program sees a difference. With trees, that is one equation about one object: a body has a meaning, two bodies share it or not, and `call-is` carries this into every program. Over data, a body has no meaning of its own: there are only runs through it, one for each thing that a callee may do. And our programs ask nothing yet. Once they read input and wait for other tasks, a tree holds all answers at once, where data needs "for every host" in each statement.
+**The measurement favours data by its choice of facts.** All three are about calls that end and whose callees are known. RFC 02's promise is another one: whichever engine runs a body, no program sees a difference. With trees, a body has a meaning, two bodies share it or not, and `call-is` carries that to every caller. Over data there are only runs through a body, one for each thing that a callee may do. And our programs ask nothing yet. Once they read input and wait for other tasks, a tree holds all answers at once, where data needs "for every host" in each statement.
 
-My answer: the two work together, and each does what it is good at. **Facts about a body are proved over data, and one theorem carries them into every program:** two bodies that were proved to end alike, from one process, may stand in for each other wherever they are called (`swap`, `StandIn.antt`, 181 lines, once). Its first use is `same(x) = x` for `same(x) = (y = x; y)`: other code, other frame, other number of steps, and no program can tell (`short-for-long`, *proved*). The tree is in the middle of that proof, and neither end mentions it. The reverse way doesn't work: from a tree nobody gets a state to save, to show, or to run on a GPU.
+**So I tried what trees are for.** `twice(f, x) = f(f(x))` for `twice(f, x) = (y = f(x); f(y))`, as Verne lowers them: at any call, in any program, no difference can be seen, whatever `f` is, and whether it returns, throws, prints or never ends (`nested-for-named`, `Callees.antt`, *proved*). The general part took 177 lines, once; the example took 73. Trees are good at this. I didn't try it over data: there the callee may do anything for ever, so it would take a relation between whole stacks (*guess*: more lines).
+
+My answer: the two work together, and each does what it is good at. Facts about a body are proved over data, and one theorem carries them to its callers: two bodies that were proved to end alike, from one process, may stand in for each other at any call (`swap`, `StandIn.antt`, *proved*; its first use is `same(x) = x` for `same(x) = (y = x; y)`). The trees stand in the middle of such a proof, grown from the step. The reverse way doesn't work: from a tree nobody gets a state to save, to show, or to run on a GPU.
 
 ## What would change my mind
 
-- **If most of what we state next is about one body in any program:** inlining, compiled code, a `Base` function replaced by our own proved Rattle. Then statements should speak of trees, and the step is only how we grow them. The test for this is a body that calls a function it doesn't know, whatever that function does: `f(f(x))` for `y = f(x); f(y)`. `swap` doesn't cover it, since it wants both bodies to end.
+- **If most of what we state next is about one body, whatever its callees do:** inlining, compiled code, a `Base` function replaced by our own proved Rattle. Then statements should speak of trees, and the step is only how we grow them. Still open there: a method's body replaced at *all* its calls at once. Tonight's theorems replace it at one call, and the calls below that one run the old body.
 - **If programs with input or tasks** make "for every host" the longest part of each statement.
 
 The proofs that were measured are in [measured/](measured/): `Data`, `WholeRun` and `Bodies`, all three on `Common`. They aren't part of any build; to check one, put it and `Common.antt` into `crates/verne/eval/lemmas` as `Way.antt`, and name both in `specs/Lemmas.antt`.

@@ -25,7 +25,7 @@ all builtins (none throws `exhausted` or `stack_overflow`): 150 to 250 lines. Se
 
 ## Where it stands
 
-13:02 UTC. **Everything in this table is proved, with no open lemma,** and Bazel accepts it (last build at 13:00: `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`; since then only `node-is` in `Bodies.antt` is new).
+13:24 UTC. **Everything in this table is proved, with no open lemma,** and Bazel accepts it (13:14: `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`; since then `Callees` is new, and `StandIn` holds both ways: checked without Bazel, whose verdict is running).
 The verdict on trees or data is written: [TREES-OR-DATA.md](TREES-OR-DATA.md). The red team is at work.
 
 | File | What it says |
@@ -39,7 +39,8 @@ The verdict on trees or data is written: [TREES-OR-DATA.md](TREES-OR-DATA.md). T
 | `eval/lemmas/Hosts.antt`, `Limits.antt`, `Fit.antt` | RFC 12 for any code, and for any limit that a host asks about before a move: honest and monotone, once on plain data (`on-the-way`, `goes-on`) and once on the tree (`honest`, `monotone`); today's two limits are such a host (`today`); never more than `lim` callers wait (`fit`) |
 | `cli/proofs/Endings.antt` | RFC 01: the endings of a file as a type; it names a limit exactly where one stopped the run (`how-honest`), and larger limits change no answer (`how-grows`) |
 | `eval/lemmas/Bodies.antt` | **the two trees are one** (`tied`): the machine's tree is the bodies' trees, their calls as nodes, put together. An equation between trees. `call-is`: a call means what the callee means alone, then its caller. `node-is`: the same, seen from the caller's own tree |
-| `eval/lemmas/StandIn.antt` | at a call, any tree that shows what the callee's body shows, as far as a caller can see, may run in its place (`stand-in`, `other-engine`). What that needs can be proved over plain data (`swap`); two different bodies that no program can tell apart (`short-for-long`) |
+| `eval/lemmas/StandIn.antt` | at any one call, a tree that shows what the callee's body shows, as far as a caller can see, may run in its place, and no difference can be seen, either way round (`stand-in`, `other-engine`). What that needs can be proved over plain data (`swap`); two such bodies, as Verne lowers them (`short-for-long`) |
+| `eval/lemmas/Callees.antt` | the same for bodies that call what they don't know: if two bodies make the same call in the same process, and there is no difference after any answer, there is none, whatever the callee does (`same-call`). `f(f(x))` for `y = f(x); f(y)`, as Verne lowers them, at any call in any program (`nested-for-named`) |
 | `eval/lemmas/Engines.antt` | the same question without trees: an engine with states of its own, matched to the machine's by a relation, whose turn is one or more of the machine's moves, writes nothing else (`writes-no-more`), ends only where the machine ends (`on-its-way`), and ends where it does (`finishes`). The machine with shortcuts for some states is one (`jump-right`) |
 | `lower/proofs/Thrown.antt` | `program-lowers` with nothing left out (`program-lowers-all`): what this branch had lost against `main` |
 | `eval/lemmas/Endless.antt`, `lower/lemmas/Endless.antt` | two endless programs that print differently mean different things, for code and for whole files |
@@ -103,6 +104,7 @@ So of nine, output is clean and proved, three are single functions with nothing 
 ## What failed, and why
 
 - **`stand-in` was hollow for half an hour.** It asked that two bodies show the same end, and an end held the callee's whole machine, with its own frame. Two different bodies never end with the same frame, so the theorem fitted no real case. No check could see that: it was true, proved, and useless. I found it when I tried to use it. Now it compares how the callee ended and the process that it left, and it has a use in the file.
+- **Then it was true one way only.** "Everything that this shows, that shows" holds for a silent endless loop and any program at all. "No difference can be seen" has to be asked both ways. I found this when I read my own comment against the statement. `unlike` (`Endless.antt`) now shows that the relation tells two programs apart.
 
 - **Parsing a source text inside the checker:** the lexer's spec reads a private table of the Unicode crate, which can't be opened from outside. So theorems about a given program start from its `Expr`, not from its bytes.
 - **A commit before its check:** `mk.py lower theorem --only NAME` wants the name of a function, and with a lemma's name it stops at once with an error. I read "completed" as "passed" and committed `Thrown.antt` with two mistakes in it. The next commit fixes them.
@@ -112,4 +114,4 @@ So of nine, output is clean and proved, three are single functions with nothing 
 
 1. What the red team finds: fix it or report it.
 2. The report, then the clean-up of the scratch worktrees.
-3. For another day, the test that could still move the verdict: replace a body that calls a function it doesn't know (`f(f(x))` for `y = f(x); f(y)`), whatever `f` does, once over data and once over trees.
+3. For another day: a method's body replaced at all its calls at once. `same-call` replaces one body at one call; the calls below it run the old one. P7 calls the missing theorem `tie_respects`.
