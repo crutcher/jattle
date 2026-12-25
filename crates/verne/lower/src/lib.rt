@@ -327,6 +327,11 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
                         let value = dsg(n, v);
                         return def_of(n, sp.start, l, value);
                     }
+                    // `f(x::T) where T = …` (#1235): static parameters aren't supported yet.
+                    if is_where(&l) {
+                        let value = dsg(n, v);
+                        return def_where(n, sp.start, l, value);
+                    }
                     let p = dsg(n, l);
                     let value = dsg(n, v);
                     // `a.x = v` (#740): `setproperty!(a, :x, v)`.
@@ -1240,6 +1245,59 @@ pub fn has_def(c: &Core) -> bool
     }
 }
 
+/// Whether a left side is a `where` (`ds.is_where`, #1235).
+fn is_where(e: &Expr) -> bool
+    ensures { result ≡ ds.is_where e.now }
+{
+    match e {
+        Expr::App(p) => is_where(&p.0),
+        Expr::Head(g, _) => same_head(*g, Head::Token(TokenKind::KwWhere)),
+        _ => false,
+    }
+}
+
+/// A `where` signature's call, its bounds dropped (`ds.where_call`, #1235).
+fn where_call(e: Expr) -> Expr
+    ensures { result ≡ ds.where_call e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, b) = *p;
+            match f {
+                Expr::App(q) => {
+                    let (g, x) = *q;
+                    match g {
+                        Expr::Head(hd, sp) => {
+                            if same_head(hd, Head::Token(TokenKind::KwWhere)) {
+                                where_call(x)
+                            } else {
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, sp), x))), b)))
+                            }
+                        }
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, x))), b))),
+                    }
+                }
+                other => Expr::App(Box::new((other, b))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// A method with static parameters (`ds.def_where`, #1235): `bad` applied to the method without them.
+fn def_where(n: u64, at: usize, sig: Expr, body: Core) -> Core
+    ensures { result ≡ ds.def_where (ds.dsg n) at sig body }
+{
+    Core::App(Box::new((Core::Bad, def_of(n, at, where_call(sig), body))))
+}
+
+/// A definition by its signature (`ds.def_any`, #1235): with static parameters, or not.
+fn def_any(n: u64, at: usize, sig: Expr, body: Core) -> Core
+    ensures { result ≡ ds.def_any (ds.dsg n) at sig body }
+{
+    if is_where(&sig) { def_where(n, at, sig, body) } else { def_of(n, at, sig, body) }
+}
+
 /// Whether a left side is a call (`ds.is_call`).
 fn is_call(e: &Expr) -> bool
     ensures { result ≡ ds.is_call e.now }
@@ -1269,7 +1327,7 @@ fn function_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
         Some(sig) => match rest.pop() {
             Some(body) => {
                 let b = dsg(n, body);
-                def_of(n, at, sig, b)
+                def_any(n, at, sig, b)
             }
             None => Core::Bad,
         },

@@ -125,8 +125,12 @@ are not builtins yet (#1236), so such code throws `Unsupported` when it runs. A 
 by its place among the curly's bounds (`TypeVar(:#T2, B, Core.Any)` for `>:B`), first and in order, each bound
 to its name by `ssa_let`; then the head and parameters, a bound's name for a bound, `Core.apply_type`, and
 `Core.UnionAll` of each bound around it, the last innermost. The `ssa_let` has no scope, so `x = 1` in a
-parameter assigns the global, as in Julia. A method's `where` and static parameters are not lowered yet:
-they need `ir` forms of #1236. Implicit multiplication (`2c`, `2(x + 1)`, #395) desugars to a call of `*`, as
+parameter assigns the global, as in Julia. A method's `where` (`f(x::T) where T = …`, `function f(x::T)
+where T … end`) declares static parameters, which aren't lowered yet: they need `ir` forms of #1236
+(a `static_parameter` operand, and `define_method`'s type variables). Such a definition desugars to `bad`
+applied to the method without its `where` (`def_any`, `def_where`, `where_call`), so it throws `Unsupported`
+when it runs, and its scopes are resolved as Julia's are, except that a static parameter in its body is read
+as a global, and assigning it, or declaring it `local`, isn't Julia's error (#1519). Implicit multiplication (`2c`, `2(x + 1)`, #395) desugars to a call of `*`, as
 Julia's `Expr` has it. What M5 doesn't lower (wide literals, #293; other heads) is `unreachable`, which `eval_ir` reports as unsupported. `a.x`, a name after a dot, desugars to a `.` node over `a` and `:x` (`dot_of`, #740), which lowering makes `Base.getproperty(a, :x)` (`dot_node`; reval's `dot_r`; `Refine`'s `dot-any`, by `vcall-sim`), qualified as Julia's is, so a program's own `getproperty` doesn't capture it (#826); `a.x op= v`, for a name `a`, to `a.x = a.x op v` (`name_getter`, `field_update`; another object, which Julia reads once, isn't supported); `a.x = v` to a `.` node over `a`, `:x` and `v` (`eq_of` recognises the `.` node on the left: `is_getter`, `setter`), which lowering makes `Base.setproperty!(a, :x, v)` with `v`'s value, not the call's, as Julia's (a typed field's converted value is the call's; `Refine`'s `vcall-res-by` and `set-step`); other dots (`Base.f`) stay unsupported, as reading a module isn't supported. `:x`, a quote of one name, desugars to `quoted x` and lowers to the literal symbol (`quote_of`; in Refine, `quoted-any-node`, #740); a quote of anything else isn't supported. A curly `H{T…}` in an expression is a call of `Core.apply_type` on the values (`curly_node`, #740), which `reval` runs by `Reflect.apply_type_d` on its process (`curly_r`, `apply_vals`; in Refine, `curly-any`, `vapply-sim`, `apply-step` and `proc-sim`). A tuple `(a, b)` is a call of `Core.tuple`,
 and `t[i]` one of `Base.getindex` (#378), `t` evaluated first and once. In an index, `end` and `begin`
 are `Base.lastindex` and `Base.firstindex` of `t`'s value, with the index's position for several
