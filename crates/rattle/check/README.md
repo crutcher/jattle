@@ -47,16 +47,18 @@ fn laws() -> u8 requires io { [] ≡ io.old } always io { ⊤ } {
 ```
 
 A failure prints the property's name, the seed and case, the shrunk choices, and what the property
-wrote into `why` for the shrunk case. It also prints the shrunk stream as Rattle source
-(`&[0x3e8]`), to keep as a regression:
+wrote into `why` for the shrunk case (`shrunk_report`). It also prints the call that keeps the shrunk
+stream as a regression, in house style: `check_kept_pure` in the runner's body (#1016), before the
+property's other checks:
 
 ```rust
-check_kept(b"adds_back", &AddsBack, &[&[0x0, 0x1, 0x1, 0x0]], &mut recorder);
-check(b"adds_back", &AddsBack, Config::new(), &mut recorder);
+check_kept_pure(b"AddsBack", &AddsBack, &[&[0x0, 0x1, 0x1, 0x0]], log);
+check_all_pure!(log, Config { cases: 500, seed: 1 }; AddsBack);
 ```
 
-A long run with a budget and a corpus is [`fuzz`](../fuzz)'s, which runs the same properties, and whose
-finds end in a `check_kept` call like that one. It is built on `case_seed`, `shrink` and `push_stream`.
+The call names the property by its name, which is its struct's under `check_all_pure!`. A long run with a
+budget and a corpus is [`fuzz`](../fuzz)'s, which runs the same properties, and whose finds end in the same
+call. It is built on `case_seed`, `shrink` and `push_stream`.
 
 `check_kept` replays each kept case first, and every one must now pass. They live in the test's
 source, so they are reviewed with it, and need no file to read.

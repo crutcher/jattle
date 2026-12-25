@@ -75,7 +75,7 @@ the shrunk case:
 property AddsBack fails (seed 7, case 31): shrinking its 58 choices
 property AddsBack fails (seed 7, case 31)
   shrunk choices: 0 0 0 1 1 1 0
-  to keep it, add to the property's kept cases (check_kept): &[0x0, 0x0, 0x0, 0x1, 0x1, 0x1, 0x0]
+  to keep it, in its test's runner body: check_kept_pure(b"AddsBack", &AddsBack, &[&[0x0, 0x0, 0x0, 0x1, 0x1, 0x1, 0x0]], log);
   a = 0, b = 1
 ```
 
