@@ -2,9 +2,8 @@
 
 Runs [`BigInt`](../../../crates/math/bigint)'s operations on lines of standard input, for the differential test against Julia
 ([`tools/python/difftest.py`](../../../tools/python/difftest.py) `bigint`). `BigInt` is proved; this driver is
-unproved because it only reads and writes, through [`driver_unproved`](../../driver)'s IO
-and hex helpers. #140 would move the drivers' IO into one proved place; #130 would test the hex round
-trips with `check` in the meantime.
+unproved because it only reads and writes, through [`driver`](../../driver)'s IO
+and hex, which are std's `io::write_all` and `Nat`'s own proved text.
 
 ## Running it
 

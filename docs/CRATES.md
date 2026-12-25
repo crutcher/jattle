@@ -9,9 +9,9 @@ what its README holds:
 
 | Kind | Which crates | Examples |
 |---|---|---|
-| **library** | any other `rattle_library` | `crates/math/nat`, `crates/verne/lexer` |
+| **library** | any other `rattle_library` | `crates/math/nat`, `tests/driver` |
 | **test package** | a package named `tests` or `laws`, or under `tests/conformance` | `crates/math/nat/laws`, `tests/conformance/parser/check` |
-| **binary** | a `rattle_binary`, or a library whose name ends in `_unproved` | `tests/drivers/nat`, `tests/driver` |
+| **binary** | a `rattle_binary`, or a library whose name ends in `_unproved` | `tests/drivers/nat`, `tests/conformance/lexer` |
 
 ## Marks
 

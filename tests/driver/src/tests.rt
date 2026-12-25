@@ -1,43 +1,56 @@
-//! driver_unproved's tests (#1189, #130): lines and words, and the hex round trips as properties.
+//! driver's tests (#1189, #130): lines and words, and the hex round trips as properties.
 
-use super::{hex_limbs, hex_text, hex_word, lines, put_hex_bytes, put_hex_limbs, put_number, words};
-use check::{any_word, bytes, check_pure, more, Choices, Config, Gen, Property};
+use super::{hex_nat, hex_text, hex_word, lines, put_hex_bytes, put_nat, put_number, words};
+use check::{bytes, check_pure, Choices, Config, Gen, Property};
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng, Text};
+use nat::Nat;
+use nat_testing::nats;
 
-/// `limbs` without its top zero limbs.
-fn canonical(limbs: &[u64]) -> Vec<u64> {
-    let mut out = limbs.to_vec();
-    while out.last() == Some(&0) {
-        out.pop();
+/// `hex_nat(text)`, or nothing where it would panic.
+fn number(text: &[u8]) -> Option<Nat> {
+    match Nat::from_text(text, 16) {
+        Some(_) => Some(hex_nat(text)),
+        None => None,
+    }
+}
+
+/// `hex_text(text)`, or nothing where it would panic.
+fn text_of(text: &[u8]) -> Option<Vec<u8>> {
+    match Nat::from_text(text, 16) {
+        Some(_) => Some(hex_text(text)),
+        None => None,
+    }
+}
+
+/// `hex_word(text)`, or nothing where it would panic.
+fn low(text: &[u8]) -> Option<u64> {
+    match Nat::from_text(text, 16) {
+        Some(_) => Some(hex_word(text)),
+        None => None,
+    }
+}
+
+/// `put_nat`, then `hex_nat`, gives the number back.
+struct NumberRoundTrip;
+
+impl Property for NumberRoundTrip {
+    fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+        let n = nats().draw(c);
+        let mut text = Vec::new();
+        put_nat(&mut text, &n);
+        number(&text) == Some(n)
+    }
+}
+
+/// `text` without the bytes `lead` that it starts with.
+fn without_leading(text: &[u8], lead: u8) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &b in text {
+        if b != lead || out.len() > 0 {
+            out.push(b);
+        }
     }
     out
-}
-
-/// `put_hex_limbs`, then `hex_limbs`, gives the limbs back (without top zeros).
-struct LimbsRoundTrip;
-
-impl Property for LimbsRoundTrip {
-    fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
-        let mut limbs: Vec<u64> = Vec::new();
-        while limbs.len() < 8 && more(c, 3) {
-            limbs.push(any_word().draw(c));
-        }
-        let mut text = Vec::new();
-        put_hex_limbs(&mut text, &limbs);
-        canonical(&hex_limbs(&text)) == canonical(&limbs)
-    }
-}
-
-/// `put_hex_bytes`, then `hex_text`, gives the bytes back.
-struct BytesRoundTrip;
-
-impl Property for BytesRoundTrip {
-    fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
-        let b = bytes(c, 24);
-        let mut hex = Vec::new();
-        put_hex_bytes(&mut hex, &b);
-        hex_text(&hex) == b
-    }
 }
 
 /// A text as difftest writes it, Python's way: its hex with no leading `0` digit (so it may have an
@@ -47,20 +60,14 @@ struct PythonHexRoundTrip;
 
 impl Property for PythonHexRoundTrip {
     fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
-        let drawn = bytes(c, 24);
-        let mut start = 0;
-        while start < drawn.len() && drawn[start] == 0 {
-            start += 1;
-        }
-        let text = drawn[start..].to_vec();
+        let text = without_leading(&bytes(c, 24), 0);
         let mut hex = Vec::new();
         put_hex_bytes(&mut hex, &text);
-        let mut lead = 0;
-        while lead < hex.len() && hex[lead] == b'0' {
-            lead += 1;
+        let mut python = without_leading(&hex, b'0');
+        if python.len() == 0 {
+            python.push(b'0');
         }
-        let python = if lead == hex.len() { b"0".to_vec() } else { hex[lead..].to_vec() };
-        hex_text(&python) == text
+        text_of(&python) == Some(text)
     }
 }
 
@@ -84,25 +91,25 @@ fn hex() -> u8
     always io { ⊤ }
 {
     Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
-        expect_that_pure!(log, hex_limbs(b"1f"), eq(vec![0x1f]));
-        expect_that_pure!(log, hex_limbs(b"10000000000000000"), eq(vec![0, 1]));
-        expect_that_pure!(log, hex_word(b"FF"), eq(0xff));
-        expect_that_pure!(log, hex_text(b"6869"), eq(b"hi".to_vec()));
-        expect_that_pure!(log, hex_text(b"0"), eq(Vec::new()));
+        expect_that_pure!(log, number(b"10000000000000000"), eq(Some(Nat::from_limbs(vec![0, 1]))));
+        // A malformed operand is no number: `hex_nat` would panic.
+        expect_that_pure!(log, number(b"1x"), eq(None));
+        expect_that_pure!(log, low(b"FF"), eq(Some(0xff)));
+        expect_that_pure!(log, text_of(b"6869"), eq(Some(b"hi".to_vec())));
+        expect_that_pure!(log, text_of(b"0"), eq(Some(Vec::new())));
+        // An odd number of digits: the first is a byte of its own.
+        expect_that_pure!(log, text_of(b"abc"), eq(Some(vec![0x0a, 0xbc])));
         let mut out = Vec::new();
-        put_hex_limbs(&mut out, &[0, 1]);
+        put_nat(&mut out, &Nat::from_limbs(vec![0, 1]));
         expect_that_pure!(log, out, eq(b"10000000000000000".to_vec()));
         let mut zero = Vec::new();
-        put_hex_limbs(&mut zero, &[0, 0]);
+        put_nat(&mut zero, &Nat::from_limbs(vec![0, 0]));
         expect_that_pure!(log, zero, eq(b"0".to_vec()));
         let mut n = Vec::new();
         put_number(&mut n, 1234);
         expect_that_pure!(log, n, eq(b"1234".to_vec()));
-        check_pure(b"limbs_round_trip", &LimbsRoundTrip, Config { cases: 500, seed: 1 }, log);
-        check_pure(b"bytes_round_trip", &BytesRoundTrip, Config { cases: 500, seed: 1 }, log);
+        check_pure(b"number_round_trip", &NumberRoundTrip, Config { cases: 500, seed: 1 }, log);
         check_pure(b"python_hex_round_trip", &PythonHexRoundTrip, Config { cases: 500, seed: 1 }, log);
-        // An odd number of digits: the first is a byte of its own.
-        expect_that_pure!(log, hex_text(b"abc"), eq(vec![0x0a, 0xbc]));
         Ok(())
     }).finish()
 }

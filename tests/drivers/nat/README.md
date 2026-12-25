@@ -2,10 +2,8 @@
 
 Runs [`Nat`](../../../crates/math/nat)'s operations on lines of standard input, for the differential test against Julia
 ([`tools/python/difftest.py`](../../../tools/python/difftest.py) `nat`). `Nat` is proved; this driver is unproved
-because it only reads and writes, through [`driver_unproved`](../../driver)'s IO and its own
-hex and byte helpers (`bytes_of`, `put_wide`). #140 would move its number text onto `Nat`'s proved
-`from_digits` and `to_digits(16)`, and its IO onto one proved `write_all`; #130 would test its round
-trips with `check` in the meantime.
+because it only reads and writes, through [`driver`](../../driver)'s IO and
+hex, which are std's `io::write_all` and `Nat`'s own proved `from_text`, `to_text` and `to_digits`.
 
 ## Running it
 
@@ -36,7 +34,7 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/tests/drivers/nat/nat_dri
 - **Tests** (`src/tests.rt`, #1189): `main` is a thin host over `respond`, the driver's answer to its
   whole input, and the tests check `respond` on cases from the regression file, against what the driver
   wrote for them when the difftest agreed with Julia.
-- **Unproved,** and not tested on its own: only through the differential test (#130).
+- **Unproved:** beyond those tests, only the differential test checks it.
 - **The differential test:** `tools/python/difftest.py nat` builds the driver, runs the regressions in
   [`tests/difftest/nat/regressions.txt`](../../difftest/nat/regressions.txt) and 1000
   generated cases through it and through Julia's oracle

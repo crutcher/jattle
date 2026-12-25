@@ -5,8 +5,7 @@ its tokens. The spec tools use it in place of evaluating the lexer's spec with `
 [`tools/python/spec_lex.py --binary`](../../../tools/python/spec_lex.py) for large fuzzing runs against Julia's
 lexer, and [`tools/python/spec_parse.py`](../../../tools/python/spec_parse.py) for the tokens it parses. The
 lexer is proved to give what its spec gives; this driver is unproved because it only reads and
-writes, with its own copy of the drivers' IO loop and decimal writer. #140 would have it use
-[`driver_unproved`](../../driver) and then one proved `write_all`.
+writes, through [`driver`](../../driver).
 
 The package also holds [`julia_names.py`](julia_names.py), Julia's name for each of Verne's token
 kinds, which `spec_lex.py`, `spec_parse.py`, `tools/python/classes.py` and
