@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { capturing } from "../lib/output.ts";
@@ -12,6 +12,11 @@ import {
   floatTokens,
   main,
   profileDifferences,
+  STRUCTURE_CASES,
+  STRUCTURE_RECORDED,
+  structureDifferences,
+  structureExpectations,
+  structureTrees,
   cutAtError,
   cutFrames,
   folderDefaults,
@@ -43,11 +48,12 @@ describe("the header", () => {
     expect(() => headerModes("# compare: paths\n# compare: frames\n")).toThrow(/second/);
     expect(() => headerModes("# compare: path\n")).toThrow(/no mode `path`/);
   });
-  test("keeps `exact` alone, names each mode once, and refuses `structure` until #1537", () => {
+  test("keeps `exact` alone, names each mode once, and keeps `float` and `structure` apart", () => {
     expect(parseModes("exact")).toEqual(["exact"]);
     expect(() => parseModes("exact paths")).toThrow(/alone/);
     expect(() => parseModes("paths paths")).toThrow(/twice/);
-    expect(() => parseModes("structure")).toThrow(/#1537/);
+    expect(parseModes("paths structure")).toEqual(["paths", "structure"]);
+    expect(() => parseModes("float structure")).toThrow(/don't go together/);
     expect(() => parseModes("")).toThrow(BadModes);
   });
 });
@@ -227,6 +233,77 @@ describe("the float relation (`float`, #1634)", () => {
     expect(agree("2.5\n", "2.5000000000000004\n", ["paths", "merged"], "p.jl", [])).toMatch(/differs at byte 3/);
     expect(agree("2.5\n", "2.5000000000000004\n", ["paths", "merged", "float"], "p.jl", [])).toBeNull();
     expect(agree("2.5\n", "2.5\n", ["exact"], "p.jl", [])).toBeNull();
+  });
+});
+
+describe("the structure relation (`structure`, #1537)", () => {
+  test("`agree` applies it: a reordered Dict agrees, a wrong value and a float one off don't", () => {
+    const modes = parseModes("structure");
+    expect(agree('ok\nDict("b" => 2, "a" => 1)\n', 'ok\nDict("a" => 1, "b" => 2)\n', modes, "run/p.jl", [])).toBeNull();
+    expect(agree('Dict("a" => 1)\n', 'Dict("a" => 2)\n', modes, "run/p.jl", [])).toMatch(/^line 1: the values differ/);
+    expect(agree("[0.30000000000000004]\n", "[0.3]\n", modes, "run/p.jl", [])).toMatch(/the values differ/);
+    // Without the mode the reordered Dict is a difference, and with `float` the near float isn't.
+    expect(agree('Dict("b" => 2, "a" => 1)\n', 'Dict("a" => 1, "b" => 2)\n', ["exact"], "run/p.jl", [])).not.toBeNull();
+    expect(agree("[0.30000000000000004]\n", "[0.3]\n", ["float"], "run/p.jl", [])).toBeNull();
+    // A profile difference is applied first, as for every mode.
+    const entry = [{ program: "run/p.jl", julia: "Set([1])", verne: "Set([2, 3])", why: "a test" }];
+    expect(agree("Set([1])\n", "Set([3, 2])\n", modes, "run/p.jl", entry)).toBeNull();
+  });
+  test("two recorded runs of Julia, ordered by address, agree by the relation and not by bytes", () => {
+    const [first, again] = [recorded("structure_dict.stdout"), recorded("structure_dict.again")];
+    const modes = modesOf(join(DATA, "structure_dict.jl"));
+    expect(modes).toEqual(["structure"]);
+    expect(first).not.toBe(again);
+    expect(agree(first, again, modes, "structure_dict.jl", [])).toBeNull();
+    expect(agree(first, again, ["exact"], "structure_dict.jl", [])).toMatch(/^the text differs at byte/);
+    // One value changed in one of the eight pairs: a difference, on its line.
+    expect(agree(first, again.replace("K(5) => 50", "K(5) => 51"), modes, "structure_dict.jl", [])).toMatch(/^line 1: the values differ/);
+    // A pair dropped from the Set: a difference too.
+    expect(agree(first, again.replace(/Set\(K\[K\(\d\), /, "Set(K["), modes, "structure_dict.jl", [])).toMatch(/^line 2: the values differ/);
+    expect(STRUCTURE_RECORDED.map((f) => readFileSync(f).toString("latin1"))).toEqual([first, again]);
+  });
+  test("the reader's trees are written as structure_trees.jl writes Julia's", () => {
+    expect(structureTrees("f", "1\nhello world\n[1, 2]\n")).toEqual(["f:1\t(int 1)", "f:2\t-", "f:3\t(vect (int 1) (int 2))"]);
+  });
+  test("the check: a value Julia reads otherwise fails, and text Julia reads as a value is counted", () => {
+    const dir = mkdtempSync(join(tmpdir(), "structure-"));
+    try {
+      const file = join(dir, "p.out");
+      writeFileSync(file, "1\n1e5\n[1, 2]\nhello world\n");
+      const julia = (trees: string[]) => () => trees.map((t, i) => `${file}:${i + 1}\t${t}`);
+      const same = ["(int 1)", "(f64 40f86a0000000000)", "(vect (int 1) (int 2))", "-"];
+      expect(structureDifferences([file], julia(same))).toEqual({ bad: [], values: 2, stricter: 1 });
+      const other = ["(int 1)", "-", "(vect (int 1) (int 3))", "-"];
+      expect(structureDifferences([file], julia(other)).bad).toEqual([`${file}:3: the reader gives (vect (int 1) (int 2)), and Julia (vect (int 1) (int 3))`]);
+      const refused = ["-", "-", "(vect (int 1) (int 2))", "-"];
+      expect(structureDifferences([file], julia(refused)).bad).toEqual([`${file}:1: the reader gives (int 1), and Julia -`]);
+      expect(structureDifferences([file], julia(same.slice(0, 3))).bad).toEqual(["the reader saw 4 lines, and Julia 3"]);
+      // The cases file's two parts: read before the line, refused after it.
+      const cases = join(dir, "cases.txt");
+      writeFileSync(cases, "# a comment\n1\nhello world\n# Not values:\n2\ntext here\n");
+      const got = structureDifferences([cases], () => ["-", "(int 1)", "-", "-", "(int 2)", "-"].map((t, i) => `${cases}:${i + 1}\t${t}`), cases);
+      expect(got.bad).toEqual([
+        `${cases}:3: the reader refuses a line it must read: "hello world"`,
+        `${cases}:5: the reader reads a line it must refuse: "2"`,
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
+  test("the expectations it checks are those of the `structure` programs", () => {
+    const dir = mkdtempSync(join(tmpdir(), "structure-"));
+    try {
+      mkdirSync(join(dir, "run"));
+      writeFileSync(join(dir, "run/a.jl"), "# compare: structure\nprintln(1)\n");
+      writeFileSync(join(dir, "run/a.out"), "ok\n1\n");
+      writeFileSync(join(dir, "run/a.err"), "");
+      writeFileSync(join(dir, "run/b.jl"), "println(1)\n");
+      writeFileSync(join(dir, "run/b.out"), "ok\n1\n");
+      expect(structureExpectations(dir)).toEqual([join(dir, "run/a.out"), join(dir, "run/a.err")]);
+      expect(STRUCTURE_CASES.endsWith("tests/conformance/structure_cases.txt")).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
   });
 });
 
