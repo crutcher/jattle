@@ -12,6 +12,9 @@
 # the label alone, with a note: the coordinator's `schedule.py sync` sets Status Handoff from the label.
 # Options are looked up by name, so renaming or reordering the project's Status options is safe.
 #
+# It works with any `gh` from 2.46 (the version Ubuntu ships) on: a PR's closing issues come from the
+# GraphQL API, since `gh pr view --json closingIssuesReferences` needs a newer `gh` (#1526).
+#
 # Test seams (tools/shell/handoff_test.sh): HANDOFF_FAKE_NO_PROJECT=1 makes every `gh project` call fail
 # as it does for an account without project access; HANDOFF_PAUSE is the seconds after each write (1).
 set -euo pipefail
@@ -62,11 +65,23 @@ else
   label_only
 fi
 
+# A PR's number, URL, closing issues and title, as three lines: "N URL", the issues, the title. A PR is
+# given as gh takes it (a number, a URL or a branch); its closing issues come from the GraphQL API, which
+# every gh can ask (`gh pr view --json closingIssuesReferences` fails before gh 2.47 or so, #1526).
+pr_info() {
+  local n
+  n=$(gh pr view "$1" -R $REPO --json number --jq .number)
+  gh api graphql -F n="$n" -f owner="${REPO%/*}" -f name="${REPO#*/}" \
+    -f query='query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) {
+      pullRequest(number: $n) { number url title closingIssuesReferences(first: 50) { nodes { number } } } } }' \
+    --jq '.data.repository.pullRequest
+      | "\(.number) \(.url)\n\([.closingIssuesReferences.nodes[].number] | map(tostring) | join(" "))\n\(.title)"'
+}
+
 # "issue pr" lines: each open issue a PR closes or names in its title, for the comments.
 TARGETS=""
 for PR in "$@"; do
-  INFO=$(gh pr view "$PR" -R $REPO --json url,number,title,closingIssuesReferences \
-    --jq '"\(.number) \(.url)\n\([.closingIssuesReferences[].number] | map(tostring) | join(" "))\n\(.title)"')
+  INFO=$(pr_info "$PR")
   N=$(sed -n 1p <<< "$INFO" | cut -d' ' -f1)
   URL=$(sed -n 1p <<< "$INFO" | cut -d' ' -f2)
   CLOSES=$(sed -n 2p <<< "$INFO")
