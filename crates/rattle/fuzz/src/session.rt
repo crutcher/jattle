@@ -1,0 +1,91 @@
+//! One target's run, with no I/O: which case comes next, and what each one's outcome is worth saying.
+//! The host asks `next` for a case, gives it to `run`, and performs the effects that come back.
+
+use crate::options::Budget;
+use check::{case_seed, Choices, Property};
+use testkit::Text;
+
+/// What the host does for a session.
+#[derive(Drop)]
+pub enum Effect {
+    /// Writes the bytes to standard error.
+    Say(Vec<u8>),
+}
+
+/// One case to run.
+#[derive(Drop)]
+pub struct Case {
+    /// Which generated case of the run it is, from 0.
+    number: u64,
+}
+
+/// A target's run so far.
+#[derive(Drop)]
+pub struct Session {
+    name: Vec<u8>,
+    budget: Budget,
+    seed: u64,
+    /// How many cases have run.
+    ran: u64,
+    /// Whether the property has failed, which ends the run.
+    failed: bool,
+}
+
+impl Session {
+    /// A run of the target `name` that has run nothing.
+    pub fn new(name: &[u8], budget: Budget, seed: u64) -> Session {
+        Session { name: name.to_vec(), budget, seed, ran: 0, failed: false }
+    }
+
+    /// The next case, `millis` milliseconds into the run, or `None` when the run is over: the budget is
+    /// spent, or the property has failed.
+    pub fn next(&mut self, millis: u64) -> Option<Case> {
+        if self.failed || self.budget.is_spent(self.ran, millis) {
+            return None;
+        }
+        Some(Case { number: self.ran })
+    }
+
+    /// Runs `case` on `p`, and gives what there is to do about its outcome. A failure ends the run,
+    /// since a longer one would mostly find the same bug again.
+    pub fn run<P: Property>(&mut self, p: &P, case: Case) -> Vec<Effect> {
+        let mut effects: Vec<Effect> = Vec::new();
+        let mut c = Choices::random(case_seed(self.seed, case.number));
+        let mut why = Text::new();
+        let holds = p.holds(&mut c, &mut why);
+        self.ran = self.ran.saturating_add(1);
+        if !holds {
+            self.failed = true;
+            let mut message = Text::new();
+            message.push(&self.name);
+            message.push(b" fails (seed ");
+            message.push_decimal(self.seed);
+            message.push(b", case ");
+            message.push_decimal(case.number);
+            message.push(b")\n  ");
+            message.push_text(&why);
+            message.push(b"\n");
+            effects.push(Effect::Say(message.bytes().to_vec()));
+        }
+        effects
+    }
+
+    /// Whether the property has held so far.
+    pub fn is_clean(&self) -> bool {
+        !self.failed
+    }
+
+    /// What to say when the run is over, `millis` milliseconds after it began.
+    pub fn summary(&self, millis: u64) -> Vec<Effect> {
+        let mut message = Text::new();
+        message.push(&self.name);
+        message.push(if self.failed { b": FAILED after " } else { b": held for " });
+        message.push_decimal(self.ran);
+        message.push(b" cases in ");
+        message.push_decimal(millis);
+        message.push(b" ms\n");
+        let mut effects: Vec<Effect> = Vec::new();
+        effects.push(Effect::Say(message.bytes().to_vec()));
+        effects
+    }
+}

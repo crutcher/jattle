@@ -1,9 +1,9 @@
 # laws: the laws of nat's `Nat`, as property tests
 
 This package states the laws of [`nat`](../README.md)'s operations as [`check`](../../../rattle/check/README.md)
-properties, written with [`expect`](../../../rattle/expect/README.md)'s `note!` and `verify_that_why!`. It is a
-crate of tests only, apart from `nat`, so that `nat` itself stays `#![total]` (the crate's own
-comment). Its numbers come from [`nat_testing`](../testing/src/lib.rt), which is built on `nat`, so
+properties, written with [`expect`](../../../rattle/expect/README.md)'s `note!` and `verify_that_why!`. Each
+law is a public struct, so its test here and [`nat_fuzz`](../fuzz/README.md), which runs the same laws
+for longer, share it. The crate is apart from `nat`, so that `nat` needs no test library. Its numbers come from [`nat_testing`](../testing/src/lib.rt), which is built on `nat`, so
 as a test dependency of `nat` it would be a build cycle ([PITFALLS](../../../../docs/PITFALLS.md)).
 `nat` has no tests of its own beside these.
 
@@ -34,14 +34,15 @@ of at most 7 choices.
 bazel test //crates/math/nat/laws:laws_test
 ```
 
-`laws` runs every property with `check_all_pure!` on `testkit`'s runner at 500 cases, seed 1, so a run is reproducible. A
-failure prints `property NAME fails (seed 1, case K)`, the shrunk choices, the same stream as
+`laws` runs every property with `check_all_pure!` on `testkit`'s runner at 500 cases, seed 1, so a run is
+reproducible. A failure prints `property NAME fails (seed 1, case K)`, the shrunk choices, the same stream as
 Rattle source to keep with `check_kept`, the values `note!` drew, and the `verify_that_why!` that
 failed with both sides.
 
 ## How it is checked
 
-- **Tests only.** The properties are `#[cfg(test)]` code; the crate has no specs of its own.
+- **Tests only.** The crate has no specs of its own. The properties are proved to end and never to panic, and
+  what they say about `nat` is tested.
 - **Mutation testing:** `tools/python/mutants.py nat` runs every test under `crates/math/nat`, these laws
   included, against each mutant of `nat`.
 - **Against a reference:** the differential test's driver ([`tests/drivers/nat`](../../../../tests/drivers/nat))
