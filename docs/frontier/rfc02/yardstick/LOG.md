@@ -30,6 +30,16 @@ call them "too long" would have been a limit of the tool. So the rest got a seco
 the definition has no row for, since the definition can't get past it, and the image has what is needed up to there. **The checker still has to say that it stops**;
 and if it went on instead, what it writes is compared with the untouched run in rc1 as for all others.
 
+## What a count costs
+
+`needs.tsv` has each program's moves, seconds and memory, and `yardstick.py needs` writes it. `judge` reads it, and starts no program in a round that gives it less
+than it needs. `gb_held` is the most that it held, `gb_to_give` a fifth more, or twice the limit that it filled. Seconds depend on the machine and on what else it ran.
+- **Memory is what limits, not time and not cores.** Of the first 1,067 answers 992 took under 60 s and 7 over 300 s; those without an answer had filled their memory.
+- An M2 Max with 32 GB does six at once with 5 GB each. With ten it swapped (4 GB in 25 s) and finished no more of them than before.
+- The big ones belong on the machine with most memory. Several judges can share a list: one from the front, one `FROM_THE_END`, and `KEEP_FREE` so that none starts
+  while memory is short.
+- The first count went wrong in one costly way: 60 s and 3 GB for all, then 300 s and 5 GB, then 10 GB, so the big programs ran up to three times.
+
 ## Causes known before the count
 
 - Printing a type looks through all names of `Base` (`jl_module_names`) and stops: counted apart.

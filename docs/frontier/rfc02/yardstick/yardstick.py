@@ -6,6 +6,8 @@
     yardstick.py export WORK [IDS]       lowers and exports each, with what `Base` it reaches: WORK/project/src/ID.antt and RunID.antt
     yardstick.py judge WORK [IDS]        lets the checker run them, the cheap ones first: WORK/said/ID.json
     yardstick.py table WORK              sorts them, and writes WORK/table.tsv
+    yardstick.py reach WORK [IDS]        runs those that have an answer once more, and notes each move; `reached` sums it up
+    yardstick.py needs WORK              writes needs.tsv, here: the moves, seconds and memory of each program. `judge` starts none with less than it says
 
 Each stage keeps what is done, and does what is missing. NPROC says how many at once. A program is one image, in a Julia of its own.
 `judge` needs only WORK/project, AnTT and Python, so it can run on another machine: ANTT, LIB (Rattle's antt/lib), LOGIC (rattle/logic/semantics).
@@ -13,7 +15,7 @@ Each stage keeps what is done, and does what is missing. NPROC says how many at 
 **A program counts as right only if two comparisons say so:** the checker, which compares the state's ending and streams with what the image says rc1
 did, and `table`, which reads what the definition wrote off the checker's answer and compares it with what rc1 wrote when it ran the untouched file.
 """
-import json, os, pathlib, re, shutil, subprocess, sys, time
+import json, math, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -25,13 +27,21 @@ NPROC, MOVES = int(os.environ.get("NPROC", 6)), int(os.environ.get("MOVES", 1000
 stage, W = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
 SEP = "\n\x01\n"
 
+PEAK = threading.local()        # the most memory that this thread's last program held, in gigabytes
 def run(cmd, cwd, limit, env=None):
-    t = time.time()
-    try:
-        r = subprocess.run(["nice", "-n", "19"] + cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit, env=dict(os.environ, **(env or {})))
-        return r.returncode, r.stdout, r.stderr, time.time() - t
-    except subprocess.TimeoutExpired as e:
-        return "time", e.stdout or b"", e.stderr or b"", time.time() - t
+    t, PEAK.gb = time.time(), None
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(["nice", "-n", "19"] + cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=dict(os.environ, **(env or {})))
+        code = None
+        while code is None:
+            pid, status, used = os.wait4(p.pid, os.WNOHANG)
+            if pid: code = p.returncode = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else (os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status))
+            elif time.time() - t > limit:
+                p.kill(); _, _, used = os.wait4(p.pid, 0); p.returncode, code = -9, "time"
+            else: time.sleep(0.05)
+        PEAK.gb = round(used.ru_maxrss / (2**30 if sys.platform == "darwin" else 2**20), 2)
+        out.seek(0); err.seek(0)
+        return code, out.read(), err.read(), time.time() - t
 
 def ids(folder, end):
     have = sorted(p.name[:-len(end)] for p in (W / folder).glob("*" + end))
@@ -160,8 +170,14 @@ def judge():
     # ROUNDS: gigabytes, seconds, at once
     rounds = [tuple(map(int, r.split(":"))) for r in os.environ.get("ROUNDS", "5:1000:6,10:1000:3,20:1000:1").split(",")]
     todo = [i[3:] for i in images if i.startswith("Run") and wanted(i[3:])]
+    known = {}
+    if (HERE / "needs.tsv").exists():
+        for r in (HERE / "needs.tsv").read_text().split("\n")[1:]:
+            if r: known[r.split("\t")[0]] = float(r.split("\t")[5])
+    most = max(r for r, _, _ in rounds)
     for room, limit, at_once in rounds:
         def one(i):
+            if room < min(known.get(i, 0), most): return       # it's known to need more than this round gives
             f = said / f"{i}.json"
             tried = json.loads((said / f"{i}.not").read_text()) if (said / f"{i}.not").exists() else dict(room=0, limit=0)
             if f.exists() or tried["room"] >= room and (tried["limit"] >= limit or "ResourceLimit" in tried.get("err", "")): return     # more time gives no more room
@@ -171,9 +187,9 @@ def judge():
                 if f.exists(): return
                 code, out, err, took = run([antt, "nf", "--whole", "--memory-limit", f"{room}GiB", "--step-limit", "200000000000", f"src/Run{i}.antt", "answer"], project, limit, env)
             if code == 0 and out.strip():
-                f.write_text(json.dumps(dict(out=out.decode(), took=round(took, 1), room=room)))
+                f.write_text(json.dumps(dict(out=out.decode(), took=round(took, 1), room=room, gb=PEAK.gb, on=sys.platform)))
             else:
-                (said / f"{i}.not").write_text(json.dumps(dict(code=code, err=err.decode(errors="replace")[-600:], room=room, limit=limit, took=round(took, 1))))
+                (said / f"{i}.not").write_text(json.dumps(dict(code=code, err=err.decode(errors="replace")[-600:], room=room, limit=limit, took=round(took, 1), gb=PEAK.gb, on=sys.platform)))
         t = time.time(); left = [i for i in todo if not (said / f"{i}.json").exists()][::-1 if "FROM_THE_END" in os.environ else 1]
         with ThreadPoolExecutor(at_once) as pool: list(pool.map(one, left))
         now_left = [i for i in left if not (said / f"{i}.json").exists()]
@@ -303,6 +319,22 @@ abbrev pub notes : List ℕ
 notes = followed ({text[text.rindex("(nth ") + 1:].strip().rstrip(")")})
 """
 
+def needs():            # what each program took, so that the next count starts each with enough room
+    names, rows = json.loads((W / "names.json").read_text()), []
+    for i in names:
+        f = [p for p in (W / "said" / f"{i}.json", W / "said" / f"{i}.not") if p.exists()]
+        if not f: continue
+        d, log = json.loads(f[0].read_text()), (W / "logs" / f"{i}.export").read_text().split("\n")[0]
+        ended = "answered" if f[0].suffix == ".json" else "time" if d["code"] == "time" else "memory" if "ResourceLimit" in d["err"] else f"code {d['code']}"
+        again = W / "reach" / f"{i}.need"            # the same moves once more, with a note of each: for answers from before memory was measured
+        if d.get("gb") is None and ended == "answered" and again.exists(): d |= dict(gb=json.loads(again.read_text())["gb"])
+        gb, made = d.get("gb"), re.match(r"OK (\d+) s", log)
+        room = 2 * d["room"] if ended == "memory" else d["room"] if gb is None or ended != "answered" else min(d["room"], math.ceil(gb * 1.2))        # a fifth more than it held
+        rows.append((i, names[i], ended, sort_one(i)[2], d["took"], room, "" if gb is None else gb, d.get("on", ""), made.group(1) if made else ""))
+    head = ("id", "program", "ended", "moves", "seconds", "gb_to_give", "gb_held", "on", "seconds_to_export")
+    (HERE / "needs.tsv").write_text("\n".join("\t".join(map(str, r)) for r in [head] + rows) + "\n")
+    print(len(rows), "programs;", sum(r[6] != "" for r in rows), "with the memory that they held")
+
 def reach():
     from collections import Counter
     antt, out = os.environ["ANTT"], W / "reach"; out.mkdir(exist_ok=True)
@@ -313,6 +345,7 @@ def reach():
     lib.write_text("".join(f"pub mod {i}\n" for i in images + [f"Reach{i}" for i in todo]))
     def one(i):
         code, o, err, took = run([antt, "nf", "--whole", "--memory-limit", f"{room}GiB", "--step-limit", "200000000000", f"src/Reach{i}.antt", "notes"], W / "project", limit, {"ANTT_CACHE_DIR": str(W / "cache")})
+        (out / f"{i}.need").write_text(json.dumps(dict(gb=PEAK.gb, took=round(took, 1), on=sys.platform)))
         if code == 0 and o.strip(): (out / f"{i}.json").write_text(json.dumps(Counter(map(int, re.findall(rb"\d+", o)))))
         else: (out / f"{i}.not").write_text(f"{code} {took:.0f} s\n" + err.decode(errors="replace")[-1500:])
     with ThreadPoolExecutor(at_once) as pool: list(pool.map(one, todo))
@@ -392,4 +425,4 @@ def table():
         print(f"| {part} | {sum(c.values())} | " + " | ".join(str(c[k]) for k in kinds) + f" | right of ended or stopped: {100 * c['right'] / max(1, ended):.1f}%")
 
 if __name__ == "__main__":
-    {"collect": collect, "rc1": lambda: rc1(*sys.argv[3:4]), "export": export, "judge": judge, "reach": reach, "reached": reached, "table": table}[stage]()
+    {"collect": collect, "rc1": lambda: rc1(*sys.argv[3:4]), "export": export, "judge": judge, "reach": reach, "reached": reached, "needs": needs, "table": table}[stage]()
