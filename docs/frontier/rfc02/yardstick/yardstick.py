@@ -140,6 +140,12 @@ def export():
 
 # ---- The checker
 
+def free():         # gigabytes that this machine could give away now: with KEEP_FREE no program starts while there are fewer
+    if sys.platform == "linux": return int(re.search(r"MemAvailable:\s+(\d+)", pathlib.Path("/proc/meminfo").read_text()).group(1)) / 2**20
+    said = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
+    pages = lambda what: int(re.search(what + r":\s+(\d+)", said).group(1))
+    return (pages("Pages free") + pages("Pages inactive") + pages("Pages speculative")) * int(re.search(r"page size of (\d+)", said).group(1)) / 2**30
+
 def judge():
     lib, logic, antt = (os.environ[x] for x in ("LIB", "LOGIC", "ANTT"))
     mounts = {"std": lib, "native": f"{lib}/native", "text": f"{lib}/native-text", "RattleIeee": f"{logic}/ieee", "RattleIntegers": f"{logic}/integers"}
@@ -149,7 +155,8 @@ def judge():
     (project / "antt-project.json").write_text(conf("many", dict(mounts, julia=str(project / "julia"))))
     env = {"ANTT_CACHE_DIR": str(W / "cache")}
     images = [i for i in ids_all("project/src", ".antt") if i != "Lib" and not i.startswith("Reach")]
-    (project / "src/Lib.antt").write_text("".join(f"pub mod {i}\n" for i in images))
+    lib_text = "".join(f"pub mod {i}\n" for i in images)
+    if not (project / "src/Lib.antt").exists() or (project / "src/Lib.antt").read_text() != lib_text: (project / "src/Lib.antt").write_text(lib_text)
     # ROUNDS: gigabytes, seconds, at once
     rounds = [tuple(map(int, r.split(":"))) for r in os.environ.get("ROUNDS", "3:60:9,8:200:4,20:900:1").split(",")]
     todo = [i[3:] for i in images if i.startswith("Run") and wanted(i[3:])]
@@ -158,12 +165,14 @@ def judge():
             f = said / f"{i}.json"
             tried = json.loads((said / f"{i}.not").read_text()) if (said / f"{i}.not").exists() else dict(room=0, limit=0)
             if f.exists() or tried["room"] >= room and tried["limit"] >= limit: return
+            while "KEEP_FREE" in os.environ and free() < float(os.environ["KEEP_FREE"]): time.sleep(5)
+            if f.exists(): return
             code, out, err, took = run([antt, "nf", "--whole", "--memory-limit", f"{room}GiB", "--step-limit", "200000000000", f"src/Run{i}.antt", "answer"], project, limit, env)
             if code == 0 and out.strip():
                 f.write_text(json.dumps(dict(out=out.decode(), took=round(took, 1), room=room)))
             else:
                 (said / f"{i}.not").write_text(json.dumps(dict(code=code, err=err.decode(errors="replace")[-600:], room=room, limit=limit, took=round(took, 1))))
-        t = time.time(); left = [i for i in todo if not (said / f"{i}.json").exists()]
+        t = time.time(); left = [i for i in todo if not (said / f"{i}.json").exists()][::-1 if "FROM_THE_END" in os.environ else 1]
         with ThreadPoolExecutor(at_once) as pool: list(pool.map(one, left))
         now_left = [i for i in left if not (said / f"{i}.json").exists()]
         print(f"{room} GB, {limit} s: {len(left)} to run, {len(now_left)} without an answer, {time.time() - t:.0f} s", flush=True)
