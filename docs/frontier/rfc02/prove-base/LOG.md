@@ -46,7 +46,7 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 
 ## What is proved or measured, and where
 
-- *Ran:* 12,989 answers of primitives (`Int64`, `UInt64`, `Int128`, `Int8`, `Float64`, on edge values) and 378 whole runs of the ten functions, computed by the checker and equal to rc1's: `export/run.sh`, then `antt/edges.sh`, 10 s. For runs that throw, only the exception's type is compared. The nine primitives on types and memory have no edge test of their own; only the runs use them.
+- *Ran:* 12,989 answers of primitives (`Int64`, `UInt64`, `Int128`, `Int8`, `Float64`, on edge values) and 378 whole runs of the ten functions, computed by the checker and equal to rc1's: `export/run.sh`, then `antt/edges.sh`, 10 s. For runs that throw, only the exception's type is compared. The 17 primitives on types, structs and memory have no edge test of their own; only the runs use them.
 
 ## What failed, and why
 
