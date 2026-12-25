@@ -197,7 +197,31 @@ fn leaf_expr(text: &[u8], h: Head, raw: bool, sp: Span) -> Expr
         return char_or(char_value(text), text, sp);
     }
     // Named as Julia names it: NFC, with Julia's fold (#527).
-    Expr::Sym(normalize::symbol_of(text), sp)
+    Expr::Sym(macro_leaf(h, normalize::symbol_of(text)), sp)
+}
+
+/// A string or command macro's name as `@r_str` or `@c_cmd`, another name as itself
+/// (`specs.macro_leaf`, #296 layer 4).
+fn macro_leaf(h: Head, t: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ specs.macro_leaf h t }
+{
+    let str_macro = same_head(h, Head::StrMacroName);
+    if !str_macro & !same_head(h, Head::CmdMacroName) {
+        return t;
+    }
+    let mut name = t;
+    name.insert(0, b'@');
+    name.push(b'_');
+    if str_macro {
+        name.push(b's');
+        name.push(b't');
+        name.push(b'r');
+    } else {
+        name.push(b'c');
+        name.push(b'm');
+        name.push(b'd');
+    }
+    name
 }
 
 /// The arguments of an inner node, off the top of the stack (`specs.take_args`): their `Expr`s, the
@@ -261,6 +285,18 @@ pub enum Rule {
     DotOpEq,
     /// A chain of comparisons, its dotted operators named (`.<`).
     Comparison,
+    /// A macro's name, `@m` (#296 layer 4).
+    MacroName,
+    /// `var"x"` is its name.
+    Var,
+    /// `module`, `true` first (`false` for `baremodule`).
+    Module,
+    /// `local` and `global`: `local const` is `const local`, and a lone tuple is spliced.
+    Scope,
+    /// An `import`'s path is `.` over its names.
+    Importpath,
+    /// `where {T, S}`: the braces spliced.
+    Where,
     /// `..` or `...` as a name.
     Dots,
     /// `f(x) = body`.
@@ -288,6 +324,12 @@ impl Model for Rule {
     ghost Juxtapose = { specs.r_juxtapose };
     ghost DotOpEq = { specs.r_dot_op_eq };
     ghost Comparison = { specs.r_comparison };
+    ghost MacroName = { specs.r_macro_name };
+    ghost Var = { specs.r_var };
+    ghost Module = { specs.r_module };
+    ghost Scope = { specs.r_scope };
+    ghost Importpath = { specs.r_importpath };
+    ghost Where = { specs.r_where };
     ghost Dots = { specs.r_dots };
     ghost ShortFn = { specs.r_short_fn };
     ghost Struct = { specs.r_struct };
@@ -351,6 +393,24 @@ pub fn rule_of(n: &Node) -> Rule
     if same_head(h, Head::Comparison) {
         return Rule::Comparison;
     }
+    if same_head(h, Head::MacroName) {
+        return Rule::MacroName;
+    }
+    if same_head(h, Head::Token(Kind::KwVar)) {
+        return Rule::Var;
+    }
+    if same_head(h, Head::Token(Kind::KwModule)) {
+        return Rule::Module;
+    }
+    if same_head(h, Head::Token(Kind::KwLocal)) | same_head(h, Head::Token(Kind::KwGlobal)) {
+        return Rule::Scope;
+    }
+    if same_head(h, Head::Importpath) {
+        return Rule::Importpath;
+    }
+    if same_head(h, Head::Token(Kind::KwWhere)) {
+        return Rule::Where;
+    }
     Rule::Plain
 }
 
@@ -367,14 +427,20 @@ fn inner_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
         Rule::Juxtapose => juxtapose(sp, rev),
         Rule::DotOpEq => op_eq(true, n.head, sp, rev),
         Rule::Comparison => apply_all(Expr::Head(n.head, sp), dot_ops(rev)),
+        Rule::MacroName => macro_name(sp, rev),
+        Rule::Var => lone_arg(n.head, sp, rev),
+        Rule::Module => module_expr(n, sp, rev),
+        Rule::Scope => scope_decl(n, sp, rev),
+        Rule::Importpath => apply_all(Expr::Head(Head::Token(Kind::Dot), sp), unquote_all(rev)),
+        Rule::Where => where_expr(n, sp, rev),
         Rule::Dots => Expr::Sym(dots_name(n.flags), sp),
         Rule::ShortFn => short_fn(sp, rev),
         Rule::Struct => struct_expr(n, sp, rev),
         Rule::If => fold(Expr::Head(Head::Token(Kind::KwIf), sp), rev),
         Rule::OpEq => op_eq(false, n.head, sp, rev),
-        Rule::Elseif => first_node(Rule::Elseif, n.head, sp, rev),
-        Rule::For => first_node(Rule::For, n.head, sp, rev),
-        Rule::Let => first_node(Rule::Let, n.head, sp, rev),
+        Rule::Elseif => first_node(First::Elseif, n.head, sp, rev),
+        Rule::For => first_node(First::For, n.head, sp, rev),
+        Rule::Let => first_node(First::Let, n.head, sp, rev),
         Rule::Str => string_node(n.head, sp, rev),
     }
 }
@@ -803,19 +869,33 @@ fn op_eq(dot: bool, h: Head, sp: Span, rev: Vec<Expr>) -> Expr
     }
 }
 
+/// The rules that rewrite a node's first argument (`specs.first_rule`): `elseif`'s, `for`'s and `let`'s.
+#[derive(Clone, Copy, Drop)]
+enum First {
+    Elseif,
+    For,
+    Let,
+}
+
+impl Model for First {
+    ghost Value = { specs.Rule };
+    ghost Elseif = { specs.r_elseif };
+    ghost For = { specs.r_for };
+    ghost Let = { specs.r_let };
+}
+
 /// A node of `elseif`, `for` or `let`, from its arguments given the latest first: its first argument
 /// rewritten by its rule (`specs.first_rule`).
-fn first_node(r: Rule, h: Head, sp: Span, rev: Vec<Expr>) -> Expr
+fn first_node(r: First, h: Head, sp: Span, rev: Vec<Expr>) -> Expr
     ensures { result ≡ specs.node h sp (specs.first_arg (specs.first_rule r sp) (reverse rev)) }
 {
     let mut rest = rev;
     match rest.pop() {
         Some(a) => {
             let b = match r {
-                Rule::Elseif => Expr::App(Box::new((Expr::Head(Head::Block, sp), a))),
-                Rule::For => iterspec(a),
-                Rule::Let => let_binds(a),
-                _ => a,
+                First::Elseif => Expr::App(Box::new((Expr::Head(Head::Block, sp), a))),
+                First::For => iterspec(a),
+                First::Let => let_binds(a),
             };
             rest.push(b);
         }
@@ -993,6 +1073,13 @@ fn reorder(at: usize, args: Vec<Expr>) -> Vec<Expr>
 fn apply_all(f: Expr, args: Vec<Expr>) -> Expr
     ensures { result ≡ specs.apply f args }
 {
+    fold(f, reversed(args))
+}
+
+/// The arguments in the other order.
+fn reversed(args: Vec<Expr>) -> Vec<Expr>
+    ensures { result ≡ reverse args }
+{
     let mut rest = args;
     let mut rev: Vec<Expr> = Vec::new();
     while rest.len() > 0 {
@@ -1001,7 +1088,7 @@ fn apply_all(f: Expr, args: Vec<Expr>) -> Expr
             None => {}
         }
     }
-    fold(f, rev)
+    rev
 }
 
 /// A node whose rule is `Args`, from its arguments given the latest first (`specs.rewrite
@@ -1261,6 +1348,189 @@ fn to_kw(e: Expr) -> Expr
         }
         other => other,
     }
+}
+
+// ---- Names and definitions (#296 layer 4)
+
+/// A macro's name (`specs.macro_text`): `@` and its name, and `@.` is `@__dot__`.
+fn macro_text(t: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ specs.macro_text t }
+{
+    if same_text(&t, b".") {
+        return b"@__dot__".to_vec();
+    }
+    let mut name = t;
+    name.insert(0, b'@');
+    name
+}
+
+/// `macro_name`'s argument as the macro's name (`specs.macro_sym`).
+fn macro_sym(sp: Span, e: Expr) -> Expr
+    ensures { result ≡ specs.macro_sym sp e }
+{
+    match e {
+        Expr::Sym(t, _) => Expr::Sym(macro_text(t), sp),
+        Expr::App(p) => {
+            let (g, b) = *p;
+            match g {
+                Expr::App(q) => {
+                    let (h, a) = *q;
+                    match h {
+                        Expr::Head(hd, hs) => match b {
+                            Expr::Sym(t, ts) => {
+                                let name = if same_head(hd, Head::Token(Kind::Dot)) { macro_text(t) } else { t };
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, hs), a))), Expr::Sym(name, ts))))
+                            }
+                            other => Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, hs), a))), other))),
+                        },
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, a))), b))),
+                    }
+                }
+                other => Expr::App(Box::new((other, b))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// A `macro_name` node, from its arguments given the latest first (`specs.macro_name`): its first
+/// argument as the macro's name.
+fn macro_name(sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.macro_name sp (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(a) => macro_sym(sp, a),
+        None => Expr::Head(Head::MacroName, sp),
+    }
+}
+
+/// One argument alone, or the node (`specs.lone_arg`): `var"x"` is `x`.
+fn lone_arg(h: Head, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ elim (specs.only (reverse rev)) [ | some a ↦ a | none ↦ specs.node h sp (reverse rev) ] }
+{
+    let mut rest = rev;
+    if rest.len() == 1 {
+        match rest.pop() {
+            Some(a) => return a,
+            None => return Expr::Kw,
+        }
+    }
+    fold(Expr::Head(h, sp), rest)
+}
+
+/// A node's head and span replaced, its arguments kept (`specs.rehead`).
+fn rehead(g: Head, sp: Span, e: Expr) -> Expr
+    ensures { result ≡ specs.rehead g sp e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            Expr::App(Box::new((rehead(g, sp, f), a)))
+        }
+        Expr::Head(_, _) => Expr::Head(g, sp),
+        other => other,
+    }
+}
+
+/// `local` or `global`, from its arguments given the latest first (`specs.scope_decl`): `local const`
+/// is `const local`, and a lone tuple is spliced.
+fn scope_decl(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.scope_decl n.now sp (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 1 {
+        return fold(Expr::Head(n.head, sp), rest);
+    }
+    match rest.pop() {
+        Some(a) => {
+            if has_head(Head::Token(Kind::KwConst), &a) {
+                Expr::App(Box::new((Expr::Head(Head::Token(Kind::KwConst), sp), rehead(n.head, sp, a))))
+            } else if has_head(Head::Tuple, &a) {
+                rehead(n.head, sp, a)
+            } else {
+                Expr::App(Box::new((Expr::Head(n.head, sp), a)))
+            }
+        }
+        None => Expr::Kw,
+    }
+}
+
+/// A `module` (`specs.module_expr`), from its arguments given the latest first: whether it isn't bare
+/// a literal first, as Julia's `Expr(:module, !bare, name, body)`.
+fn module_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.module_expr n.now sp (reverse rev) }
+{
+    let mut all = rev;
+    all.push(Expr::Lit(Lit::Bool((n.flags / 256) % 2 != 1), sp));
+    fold(Expr::Head(n.head, sp), all)
+}
+
+/// A quoted name as the name (`specs.unquote`).
+fn unquote(e: Expr) -> Expr
+    ensures { result ≡ specs.unquote e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            match f {
+                Expr::Head(h, hs) => match a {
+                    Expr::Sym(t, ts) => {
+                        if same_head(h, Head::Token(Kind::KwQuote)) {
+                            Expr::Sym(t, ts)
+                        } else {
+                            Expr::App(Box::new((Expr::Head(h, hs), Expr::Sym(t, ts))))
+                        }
+                    }
+                    other => Expr::App(Box::new((Expr::Head(h, hs), other))),
+                },
+                g => Expr::App(Box::new((g, a))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// An `import` path's names, given the latest first, in source order and unquoted
+/// (`specs.unquote_all`).
+fn unquote_all(rev: Vec<Expr>) -> Vec<Expr>
+    ensures { result ≡ specs.unquote_all (reverse rev) }
+{
+    let mut rest = rev;
+    let mut out: Vec<Expr> = Vec::new();
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(a) => out.push(unquote(a)),
+            None => {}
+        }
+    }
+    out
+}
+
+/// `where`, from its arguments given the latest first (`specs.where_expr`): braces on the right are
+/// spliced, their `parameters` second.
+fn where_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.where_expr n.now sp (reverse rev) }
+{
+    if rev.len() != 2 {
+        return fold(Expr::Head(n.head, sp), rev);
+    }
+    if !has_head(Head::Braces, &rev[0]) {
+        return fold(Expr::Head(n.head, sp), rev);
+    }
+    let mut rest = rev;
+    let a = match rest.pop() {
+        Some(a) => a,
+        None => return Expr::Kw,
+    };
+    let b = match rest.pop() {
+        Some(b) => b,
+        None => return Expr::Kw,
+    };
+    let (_, inner) = spine(b);
+    let mut args = reorder(2, reversed(inner));
+    args.insert(0, a);
+    apply_all(Expr::Head(n.head, sp), args)
 }
 
 /// The `Expr` of a tree (`specs.to_expr`): none unless the nodes are one tree with an `Expr`. The

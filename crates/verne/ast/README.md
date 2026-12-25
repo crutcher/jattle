@@ -24,7 +24,7 @@ lists them).
 
 | File | What it defines |
 |---|---|
-| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `negative` and `literal_power`, whether an expression is a power by a negative literal (`x^-1`, `x ^= -1`), which Julia lowers as `Base.literal_pow`'s (#940); `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, the head table (#296: `Rule`, one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows; `rule_of`, every head's rule; `rewrite`, and `inner_expr` by it; the rows: `Row`, `row_of`, `fix_args` with `coalesce` and `in_parens`, `reorder` with `gather`; the rewrites of calls, #296 layer 3: `call_rule` with `prime_of`, `split_do`, `with_do` and `call_head`, `juxtapose`, `op_eq`'s dotted names, `dot_ops`), the M5 rules (`op_eq`, `first_arg` with `first_rule`: `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), strings and characters (#70: `str_or`, `char_or`, `is_raw`, and `_string_to_Expr`'s `is_str`, `join2`, `glue`, `join_go`, `join_strs`, `string_of`), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
+| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `negative` and `literal_power`, whether an expression is a power by a negative literal (`x^-1`, `x ^= -1`), which Julia lowers as `Base.literal_pow`'s (#940); `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, the head table (#296: `Rule`, one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows; `rule_of`, every head's rule; `rewrite`, and `inner_expr` by it; the rows: `Row`, `row_of`, `fix_args` with `coalesce` and `in_parens`, `reorder` with `gather`; the rewrites of calls, #296 layer 3: `call_rule` with `prime_of`, `split_do`, `with_do` and `call_head`, `juxtapose`, `op_eq`'s dotted names, `dot_ops`; names and definitions, layer 4: `macro_leaf`, `macro_name`, `lone_arg`, `module_expr`, `scope_decl` with `rehead`, `unquote_all`, `where_expr`), the M5 rules (`op_eq`, `first_arg` with `first_rule`: `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), strings and characters (#70: `str_or`, `char_or`, `is_raw`, and `_string_to_Expr`'s `is_str`, `join2`, `glue`, `join_go`, `join_strs`, `string_of`), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
 
 The conversion is a stack machine over the postorder, and an inner node is built by its head's rule
 in one table (#296): `rule_of` gives each head a `Rule`, and `rewrite` applies it. The survey on #296
@@ -76,6 +76,16 @@ name dotted), and a comparison's dotted operators, `(. <)`, are their names, `.<
 `:` quote's coalescing of `.` waits on `QuoteNode` (layer 6), as only a quote can hold `.=` or `.&&`
 alone.
 
+Names and definitions (#296 layer 4): a macro's name is `@` and its name, `@.` is `@__dot__`, and
+`@A.m`'s is the last part's (`macro_name`, `macro_text`); a string or command macro's name, `r` in
+`r"…"`, is `@r_str` or `@c_cmd` (`macro_leaf`, in `leaf_expr`); `var"x"` is its name (`lone_arg`);
+a `module` holds whether it isn't bare first (`module_expr`); `local const x = 1` is
+`(const (local (= x 1)))` and `global (x, y)` is `(global x y)` (`scope_decl`, `rehead`); an
+`import`'s path is `.` over its names, a quoted one unquoted (`unquote_all`); and `where` over braces
+splices them, their `parameters` second (`where_expr`). `->`, the anonymous `function (xs...)` and
+`try` need the first child's flags and kind, which `_node_to_expr` reads (`firstchildhead`), and come
+next.
+
 The rules for M5's heads (#332), from `_node_to_expr`: `a ? b : c` is `(if a b c)`; `x += y`, whose
 green node is `op=` over `x`, `+` and `y`, is `(+= x y)`, a `Named` head, and an `op=` over its
 operator alone (`:+=`) is the symbol `+=`; a `DotsIdentifier` (`..` or `...` as a name) is its symbol; a `for`'s iteration specs
@@ -102,7 +112,9 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   indentation, a backslash before a newline, interpolations, an overlong character); the rows (#296): nested `parameters`, `kw` in `ref` and
   `dotcall`, and `parameters` in `curly`, `vect`, `tuple` and `macrocall`; and the rewrites of calls
   (`calls_are_rewritten`): `dotcall`s, `'`, `2x`, `.+=`, comparisons, `.` coalesced or not, `do`
-  blocks lifted (also as another call's last argument) and an `->` argument left alone.
+  blocks lifted (also as another call's last argument) and an `->` argument left alone; and names
+  and definitions (`names_and_definitions`): macro names, `var`, `module`, `local`/`global`, `import`
+  paths and `where`.
 - **Proofs:** `to_expr` returns exactly `specs.to_expr`, given that the leaves fit in the source
   (every parse's do, #282). Total. `proofs/Rows.antt` proves the rows' loops (`fix_args`, `reorder`'s walk back from the end, `apply_all`). `proofs/Stack.antt` relates the `Vec` stacks to the spec's lists
   (`pop-rev`, `snoc-rev`). Eight planted bugs were refused when it was written; eight more for M5's
@@ -115,11 +127,13 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   flag) is `=`, its body in a block unless it is one, as `node_to_expr` makes it. `lower`'s test
   `heads_carry_source_spans` checks statements', a call's and leaves'. A leaf (`lit`, `sym`) carries its own bytes' span (`leaf_span_of`); a name a rewrite makes (`op_eq`'s `+=`, `dots_name`'s) its node's.
 - **The differential test:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `ast` runs
-  [`driver`](driver) on programs (`astprog`): a quarter heads with rows (`argsprog`, #296: calls,
-  `ref`, `curly`, `tuple`, `vect` and `braces` with `=` arguments and nested `parameters`), a quarter
-  the rewrites of calls (`callprog`, #296 layer 3: `dotcall`s, postfix `'` and `'ᵀ`, `2x`, `.op=`,
+  [`driver`](driver) on programs (`astprog`), a fifth each: heads with rows (`argsprog`, #296: calls,
+  `ref`, `curly`, `tuple`, `vect` and `braces` with `=` arguments and nested `parameters`), the
+  rewrites of calls (`callprog`, #296 layer 3: `dotcall`s, postfix `'` and `'ᵀ`, `2x`, `.op=`,
   dotted comparisons, `.` first in a call or `curly` with and without parentheses, `do` blocks after
-  calls, with `parameters` and inside another call), a quarter function definitions (`defprog`, #656: long and
+  calls, with `parameters` and inside another call), names and definitions (`nameprog`, layer 4: macro
+  calls with and without parentheses and `do`, `var"…"`, `module`, `local` and `global` with `const`
+  or a tuple, `import` and `using` paths, `where` with braces), function definitions (`defprog`, #656: long and
   short forms, `function f end`, annotated arguments, a return type, `return`, `(+)(x)`; and type
   definitions, #740: `abstract type`, `struct` and `mutable struct`), a fifth each; string and character literals another fifth (`gen_string_program`, #70: strings
   dense with escapes, good and bad, triple-quoted ones indented, a backslash before a newline,
