@@ -1,0 +1,291 @@
+-- **In a given world, a program with one thread has one run.** Whichever engine you take, and however much room you give it, it is at some
+-- point of that run: what it said is a beginning of what the run says, and if it has ended, it ended as the run ends. And if the run ends, so
+-- does the engine, once it has room enough.
+-- The first two sections have the definitions, and the last one has the theorems. What stands between them is there for the proofs.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌
+from native.Nat use suc-add, zero-add
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use Datum, Doing, Ending, Image, Input, Map, Ref, Request, State, Thread, Val, answers, quiet, waiting
+from julia.Lists use each, join, nth, set
+from julia.Maps use get, get-put, get-put_other, put, put-put, put-put_same, side_is, side_self
+from julia.Rows use Judge
+from julia.Verbs use Do, perform
+from julia.Commute use Verb, acts, beginning, invariant, rest_stays
+from julia.Tasks use Dice
+from julia.Step use Deed, does, gives_way, goes_on, move, outcome, picks, settled
+from julia.Run use booted_with
+from julia.Meaning use Engine, Sight, ended, heard, over_stays, request_of, run, view, waits, wants
+
+-- ---- A world, and a run in it
+
+-- What was said so far: each request with its answer, in order.
+abbrev pub Talk : Type 0
+Talk = List (Request × Datum)
+
+-- The world, here, is all that's outside of the program. It answers requests, and its answer may depend on all that was said before. It does
+-- nothing else. With interrupts, or with more threads, a run also depends on what comes when, and then `reaches` in Meaning.antt is what holds.
+abbrev pub World : Type 0
+World = Talk → Request → Datum
+
+-- What the one thread waits for, if it waits.
+abbrev pub asked : Sight → Option Request
+asked (waits (q ∷ qs)) = q
+asked _ = none
+
+-- What the next move gets from this world: the answer, if the thread waits for one, and else nothing.
+abbrev pub input_for : World → Talk → State → Input
+input_for W said s = elim (asked (view s)) [ some q ↦ answers (W said q) | none ↦ quiet ]
+
+-- **`n` moves of the one thread in this world:** what was said by then, and the state.
+abbrev pub drive : Judge → World → ℕ → Talk × State → Talk × State
+drive J W zero (said, s) = (said, s)
+drive J W (suc n) (said, s) = let u = input_for W said s in drive J W n (join said (heard s 0 u), move J 0 u s)
+
+-- What the world sees at such a point: what was said, and whether it's over.
+abbrev pub sees : Talk × State → Talk × Sight
+sees (said, s) = (said, view s)
+
+-- `a` is a beginning of `b`.
+abbrev pub Begins : Talk → Talk → Type 0
+Begins a b = (rest : Talk) × (b ≡ join a rest)
+
+-- To put back what a map holds changes nothing. That's so for every map that `put` has filled (`tidy_put`), but not for every list of pairs.
+abbrev pub Tidy : {A : Type 0} → Map A → Type 0
+Tidy {A} m = (r : Ref) (a : A) → get r m ≡ some a → put r a m ≡ m
+
+-- **One thread,** and tasks in a map that `put` has filled. Every program starts so (`one_at_first`), and so it stays (`still_one`).
+pub record OneThread (s : State) : Type 0 where
+  pub one : (th : Thread) × (s.threads ≡ th ∷ [])
+  pub tidy : Tidy s.tasks
+
+-- ---- An engine in the same world
+
+-- An engine that is set up for a state: where it starts, it stands for that.
+pub record Ready (J : Judge) (s : State) : Type 1 where
+  pub engine : Engine J
+  pub start : engine.Own
+  pub right : engine.decode start ≡ s
+
+-- `n` moves of its own. Each may be many of the definition's.
+abbrev pub drives : {J : Judge} (E : Engine J) → World → ℕ → Talk × E.Own → Talk × E.Own
+drives E W zero (said, e) = (said, e)
+drives E W (suc n) (said, e) = let u = input_for W said (E.decode e) in drives E W n (join said (heard (E.decode e) 0 u), E.go e (0, u))
+
+-- What it said by then, and the state that it stands for. The theorems see an engine only through `decode`: its words, too, are read off the
+-- states that it stands for. That it really wrote them is for the engine to show.
+abbrev pub stands : {J : Judge} (E : Engine J) → Talk × E.Own → Talk × State
+stands E (said, e) = (said, E.decode e)
+
+-- ---- One thread at first, and after each move
+
+pub tidy_put : {A : Type 0} (r : Ref) (a : A) (m : Map A) → Tidy m → Tidy (put r a m)
+tidy_put r a m t k b e = grind (e, t k b, side_is k r, side_self, get-put, get-put_other, put-put, put-put_same)
+
+pub one_at_first : (dice : Dice) (im : Image) (f : Val) (vs : List Val) → OneThread (booted_with dice im f vs)
+one_at_first dice im f vs = record { one = (_, refl); tidy = tidy_put _ _ [] (λ r a e. absurd cc) }
+
+-- by cases on what a move finds
+either : {X : Type 0} (P : State → Type 0) (o : Option X) {a : State} {f : X → State}
+    → (o ≡ none → P a)
+    → ((x : X) → o ≡ some x → P (f x))
+    → P (elim o [ none ↦ a | some x ↦ f x ])
+either P none a f = a refl
+either P (some x) a f = f x refl
+
+verb_tidy : (me : Ref) (v : Verb) (s : State) → Tidy s.tasks → Tidy (acts me v s).1.tasks
+verb_tidy me (beginning r T) s t = either (λ x. Tidy x.tasks) (get r s.tasks) (λ _. tidy_put r T s.tasks t) (λ _ _. t)
+verb_tidy me v s t = t
+
+one_program : {A : Type 0} (me : Ref) (p : Do A) (s : State) → OneThread s → OneThread (perform me p s).1
+one_program me p s o = record {
+  one = (o.one.0, (rest_stays me p s).0 ∙ o.one.1);
+  tidy = invariant me (λ x. Tidy x.tasks) (verb_tidy me) p s o.tidy;
+}
+
+one_set : (l : List Thread) (i : ℕ) (x : Thread) → (th : Thread) × (l ≡ th ∷ []) → (th : Thread) × (set l i x ≡ th ∷ [])
+one_set l zero x (y, e) = (x, rw e)
+one_set l (suc i) x (y, e) = (y, rw e)
+
+one_settled : (i : ℕ) (th : Thread) (d : Deed) (s : State) → OneThread s → OneThread (settled i th d s)
+one_settled i th (goes_on T) s o = record { one = o.one; tidy = tidy_put th.runs T s.tasks o.tidy }
+one_settled i th (picks r T) s o = record { one = one_set s.threads i _ o.one; tidy = tidy_put th.runs T s.tasks o.tidy }
+one_settled i th (gives_way T) s o =
+  either OneThread th.next (λ _. record { one = o.one; tidy = tidy_put th.runs T s.tasks o.tidy })
+    (λ r _. record { one = one_set s.threads i _ o.one; tidy = tidy_put th.runs T s.tasks o.tidy })
+one_settled i th d s o = record { one = o.one; tidy = o.tidy }
+
+pub still_one : (J : Judge) (i : ℕ) (u : Input) (s : State) → OneThread s → OneThread (move J i u s)
+still_one J i u s o =
+  either OneThread s.over
+    (λ _. either OneThread (nth s.threads i) (λ _. o)
+      (λ th _. either OneThread (get th.runs s.tasks) (λ _. record { one = o.one; tidy = o.tidy })
+        (λ T _. let p = does J th T T.doing u in let r = perform th.runs p s in
+                one_settled i th (outcome th.runs T r.0) r.1 (one_program th.runs p s o))))
+    (λ _ _. o)
+
+-- ---- Moves that do nothing
+
+none≢some : {A : Type 0} {a : A} → none ≢ some a
+none≢some e = cc
+
+-- A thread that isn't there doesn't move.
+not_there : (J : Judge) (i : ℕ) (u : Input) (s : State) → OneThread s → move J (suc i) u s ≡ s
+not_there J i u s o =
+  either (λ x. x ≡ s) s.over
+    (λ _. either (λ x. x ≡ s) (nth s.threads (suc i)) (λ _. refl) (λ th e. absurd (none≢some (sym (ap (λ l. nth l (suc i)) o.one.1) ∙ e))))
+    (λ _ _. refl)
+
+waits_for : (d : Doing) (q : Request) → request_of d ≡ some q → d ≡ waiting q
+waits_for d q e = grind (e)
+
+asked_is : (s : State) (th : Thread) → s.over ≡ none → nth s.threads 0 ≡ some th → asked (view s) ≡ wants s th
+asked_is s th eo en = rw eo (go s.threads en)
+  where
+    go : (l : List Thread) → nth l 0 ≡ some th → asked (waits (each (wants s) l)) ≡ wants s th
+    go [] e = absurd cc
+    go (y ∷ l) e = let same : y ≡ th = cc in ap (wants s) same
+
+-- A thread that waits, and gets no answer, asks again: nothing has changed.
+still_waits : (J : Judge) (s : State) (q : Request) → OneThread s → asked (view s) ≡ some q → move J 0 quiet s ≡ s
+still_waits J s q o e =
+  either (λ x. x ≡ s) s.over
+    (λ eo. either (λ x. x ≡ s) (nth s.threads 0) (λ _. refl)
+      (λ th en. let w : wants s th ≡ some q = sym (asked_is s th eo en) ∙ e in
+        either (λ x. x ≡ s) (get th.runs s.tasks) (λ eg. absurd (none≢some (rw eg at w)))
+          (λ T eg.
+            let d : T.doing ≡ waiting q = waits_for T.doing q (rw eg at w) in
+            let back : record T { doing = waiting q } ≡ T = rw (← d) refl in
+            rw d (ap (λ m. record s { tasks = m }) (ap (λ x. put th.runs x s.tasks) back ∙ o.tidy th.runs T eg)))))
+    (λ _ _. refl)
+
+-- ---- Along the run
+
+join_nil : {A : Type 0} (l : List A) → join l [] ≡ l
+join_nil [] = refl
+join_nil (x ∷ l) = ap (λ r. x ∷ r) (join_nil l)
+
+join_assoc : {A : Type 0} (a b c : List A) → join (join a b) c ≡ join a (join b c)
+join_assoc [] b c = refl
+join_assoc (x ∷ a) b c = ap (λ r. x ∷ r) (join_assoc a b c)
+
+over_is : (s : State) (x : Ending) → view s ≡ ended x → s.over ≡ some x
+over_is s x e = grind (e)
+
+mod _ (J : Judge) (W : World) where
+  drive_on : (a b : ℕ) (p : Talk × State) → drive J W b (drive J W a p) ≡ drive J W (a + b) p
+  drive_on zero b p = rw zero-add refl
+  drive_on (suc a) b (said, s) = rw suc-add (drive_on a b _)
+
+  from_there : (a b : ℕ) (p : Talk × State) → a ≤ b → drive J W b p ≡ drive J W (b - a) (drive J W a p)
+  from_there a b p le = let far : b ≡ a + (b - a) = omega (le) in ap (λ n. drive J W n p) far ∙ sym (drive_on a (b - a) p)
+
+  one_on : (n : ℕ) (said : Talk) (s : State) → OneThread s → OneThread (drive J W n (said, s)).1
+  one_on zero said s o = o
+  one_on (suc n) said s o = one_on n _ _ (still_one J 0 (input_for W said s) s o)
+
+  -- What was said stays said.
+  says_more : (n : ℕ) (p : Talk × State) → Begins p.0 (drive J W n p).0
+  says_more zero (said, s) = ([], sym (join_nil said))
+  says_more (suc n) (said, s) =
+    let u = input_for W said s in
+    let (rest, e) = says_more n (join said (heard s 0 u), move J 0 u s) in (join (heard s 0 u) rest, e ∙ join_assoc said (heard s 0 u) rest)
+
+  says_on : (a b : ℕ) (p : Talk × State) → a ≤ b → Begins (drive J W a p).0 (drive J W b p).0
+  says_on a b p le = let (rest, e) = says_more (b - a) (drive J W a p) in (rest, ap (λ q. q.0) (from_there a b p le) ∙ e)
+
+  -- Once a run has ended, more moves change nothing,
+  stays_ended : (n : ℕ) (p : Talk × State) (x : Ending) → view p.1 ≡ ended x → drive J W n p ≡ p
+  stays_ended zero p x e = refl
+  stays_ended (suc n) (said, s) x e = rw (e, join_nil said, over_stays J ((0, quiet) ∷ []) s x (over_is s x e)) (stays_ended n (said, s) x e)
+
+  later : (a b : ℕ) (p : Talk × State) (x : Ending) → a ≤ b → view (drive J W a p).1 ≡ ended x → drive J W b p ≡ drive J W a p
+  later a b p x le e = from_there a b p le ∙ stays_ended (b - a) _ x e
+
+  -- so it ends only once.
+  once : (a b : ℕ) (p : Talk × State) (x y : Ending) → view (drive J W a p).1 ≡ ended x → view (drive J W b p).1 ≡ ended y
+      → drive J W a p ≡ drive J W b p
+  once a b p x y ea eb = sym (later a (a + b) p x omega ea) ∙ later b (a + b) p y omega eb
+
+  -- Quiet moves, of whichever threads, lead to a place on the run: they are its next moves until the thread waits, and from then on they do nothing.
+  Leads : Talk → State → State → Type 0
+  Leads said s t = (k : ℕ) × (drive J W k (said, s) ≡ (said, t))
+
+  quiet_on : (is : List ℕ) (said : Talk) (s : State) → OneThread s → Leads said s (run J (each (λ i. (i, quiet)) is) s)
+  unfolding Leads
+  quiet_on [] said s o = (0, refl)
+  quiet_on (suc i ∷ is) said s o = rw (not_there J i quiet s o) (quiet_on is said s o)
+  quiet_on (zero ∷ is) said s o =
+    go (asked (view s)) refl (quiet_on is said s o) (quiet_on is said (move J 0 quiet s) (still_one J 0 quiet s o))
+    where
+      others : State → State
+      others = run J (each (λ i. (i, quiet)) is)
+      go : (w : Option Request) → asked (view s) ≡ w
+          → Leads said s (others s)
+          → Leads said (move J 0 quiet s) (others (move J 0 quiet s))
+          → Leads said s (others (move J 0 quiet s))
+      go none e a (k, b) = (suc k, rw (e, join_nil said) b)
+      go (some q) e a b = rw (still_waits J s q o e) a
+
+  -- So an engine stays on the run, wherever it begins and whatever was said before.
+  stays_on : (E : Engine J) (n : ℕ) (said : Talk) (e : E.Own) → OneThread (E.decode e)
+      → (m : ℕ) × (n ≤ m) × (stands E (drives E W n (said, e)) ≡ drive J W m (said, E.decode e))
+  unfolding Leads
+  stays_on E zero said e o = (0, omega, refl)
+  stays_on E (suc n) said e o =
+    let u : Input = input_for W said (E.decode e) in
+    let said' : Talk = join said (heard (E.decode e) 0 u) in
+    let s' : State = move J 0 u (E.decode e) in
+    let e' : E.Own = E.go e (0, u) in
+    let o' : OneThread s' = still_one J 0 u (E.decode e) o in
+    let (k, leads) = quiet_on (E.extra e (0, u)) said' s' o' in
+    let there : drive J W k (said', s') ≡ (said', E.decode e') = leads ∙ ap (λ s. (said', s)) (sym (E.right e (0, u))) in
+    let (m, more, same) = stays_on E n said' e' (rw (ap (λ p. p.1) there) at (one_on k said' s' o')) in
+    (suc (k + m), omega (more), same ∙ rw (← there) (drive_on k m (said', s')))
+
+-- ---- The theorems
+
+mod _ (J : Judge) (W : World) (s : State) where
+  -- The run from `s` in this world: what was said in `m` moves, and the state then
+  abbrev pub the_run : ℕ → Talk × State
+  the_run m = drive J W m ([], s)
+
+  -- What an engine said in `n` moves of its own, and the state that it stands for then
+  abbrev pub gets_to : Ready J s → ℕ → Talk × State
+  gets_to A n = stands A.engine (drives A.engine W n ([], A.start))
+
+  -- For a program, `s` is `booted im f vs`, and `one` is `one_at_first _ im f vs`.
+  mod _ (one : OneThread s) where
+    -- **An engine is always on the run,** and at least as far as it has made moves.
+    pub on_the_run : (A : Ready J s) (n : ℕ) → (m : ℕ) × (n ≤ m) × (gets_to A n ≡ the_run m)
+    on_the_run A n = rw A.right at (stays_on J W A.engine n [] A.start (rw A.right one))
+
+    -- **If an engine has ended, so does the run:** after the same words, and in the same way.
+    pub honest : (A : Ready J s) (n : ℕ) (said : Talk) (x : Ending)
+        → sees (gets_to A n) ≡ (said, ended x)
+        → (m : ℕ) × (sees (the_run m) ≡ (said, ended x))
+    honest A n said x e = let (m, _, same) = on_the_run A n in (m, ap sees (sym same) ∙ e)
+
+    -- **If the run has ended after `n` moves, so has every engine** after `n` of its own: after the same words, and in the same way.
+    pub finishes : (A : Ready J s) (n : ℕ) (said : Talk) (x : Ending)
+        → sees (the_run n) ≡ (said, ended x)
+        → sees (gets_to A n) ≡ (said, ended x)
+    finishes A n said x e = let (m, more, same) = on_the_run A n in ap sees (same ∙ later J W n m _ x more (ap (λ p. p.1) e)) ∙ e
+
+    -- **What an engine has said is a beginning of what the run says,** from some move on.
+    pub beginning_of : (A : Ready J s) (n : ℕ) → (m : ℕ) × ((k : ℕ) → m ≤ k → Begins (gets_to A n).0 (the_run k).0)
+    beginning_of A n = let (m, _, same) = on_the_run A n in (m, λ k more. rw (ap (λ p. p.0) same) (says_on J W m k _ more))
+
+    -- **Two engines that have both ended said the same and ended the same,** however much room each of them had.
+    pub agree : (A B : Ready J s) (n k : ℕ) (said said' : Talk) (x x' : Ending)
+        → sees (gets_to A n) ≡ (said, ended x)
+        → sees (gets_to B k) ≡ (said', ended x')
+        → (said ≡ said') × (x ≡ x')
+    agree A B n k said said' x x' e e' =
+      let (a, ea) = honest A n said x e in
+      let (b, eb) = honest B k said' x' e' in
+      let same : (said, ended x) ≡ (said', ended x') = sym ea ∙ ap sees (once J W a b _ x x' (ap (λ p. p.1) ea) (ap (λ p. p.1) eb)) ∙ eb in
+      let ends : ended x ≡ ended x' = ap (λ p. p.1) same in
+      (ap (λ p. p.0) same, cc)

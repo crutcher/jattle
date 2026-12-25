@@ -17,8 +17,9 @@
 | **What a question may write** | Nothing: no interned type, dispatch cache, method instance, or looked-up binding is in the state | Two calls commute. *They clash with a definition* made meanwhile by another task: any definition, for simplicity | firm |
 | **Global** | A name means a constant, or an object with one cell | A global is read and written with the same verbs as any object | firm |
 | **Frame** | body, place, slots, statement values, static parameters, handlers, world. The body stands in it whole | No store of code, no identity for code; a thunk from `eval` needs no home. An engine shares it. *Lost:* a number into a code store | firm |
-| **Return** | A caller stands at its statement; the callee's value goes where that statement puts it. No "what to do next" is stored | Six primitives call back into Julia in C (splatting an iterator, `modifyfield!`, a generator, a task's start, the wait for events, a callback). They become a dozen lines of *Julia* each, in a prelude of ours. *Lost:* a stack of continuations: a second kind of frame in every theorem | firm; the list is open |
-| **Task** | frames, what it does next (its statement, a pending call, or waiting for an answer), exceptions being handled, scope, finalizers. Its counter and stretch of addresses stand apart, as a *maker*, since a lane of a loop could be one too. What `Base` sees of it (`result`, `_state`, random numbers) are cells of its object | `Base`'s own scheduler is Julia code over a switch, so no scheduler is defined here | firm |
+| **Return** | A caller stands at its statement; the callee's value goes where that statement puts it. No "what to do next" is stored | Some of rc1's C functions call back into Julia: splatting an iterator, `modifyfield!`, a generator, a task's first call, the wait for events, exit hooks and finalizers. Each is a dozen lines of *Julia* here, in [a prelude of ours](prelude/Prelude.jl): ordinary code with ordinary frames. *Lost:* a stack of continuations: a second kind of frame in every theorem | firm; the list is open |
+| **Finalizer, weak reference** | Not in the state. The prelude keeps one list of finalizers, as ordinary objects. The definition never collects, so they run when `finalize` or the program's end asks. That the collector ran one earlier, or emptied a `WeakRef`, is something that *happens*, so it's an event from outside | An engine that collects reports such an event only when nothing can reach the object. *Lost:* collection as a move of the definition: then every program's meaning would depend on when it runs | open |
+| **Task** | frames, what it does next (its statement, a pending call, or waiting for an answer), exceptions being handled, scope. Its counter and stretch of addresses stand apart, as a *maker*, since a lane of a loop could be one too. What `Base` sees of it (`result`, `_state`, random numbers) are cells of its object | `Base`'s own scheduler is Julia code over a switch, so no scheduler is defined here | firm |
 | **Request** | Plain data out, plain data in. **The statement then runs again, with the answer in hand** | Nothing has to be remembered but the request. *Lost:* a stored continuation, which is a function | firm |
 | **Ending** | `returned v` (the first call came back), `exits n`, `uncaught e`, or `stops why`: unsupported, gave up, undefined | `Stop` isn't a value and no function makes one of it, so no handler can receive it. **Limits aren't here:** the step doesn't know them; whoever drives it counts, and may stop | firm |
 
@@ -35,11 +36,13 @@
 - `intrinsics` ([src/Names.antt](src/Names.antt)) is in rc1's order: an intrinsic's bits are its place there.
 - In doubt, stop with a `Stop`. Never return a plausible value.
 
-**May still change tonight:** the form of `Request`; exports and deprecation of a name; how a `CodeInfo` made by a generator gets in; what a `Binding` or `BindingPartition` looks like as a value.
+**May still change tonight:** the form of `Request`; exports and deprecation of a name; what a `Binding` or `BindingPartition` looks like as a value.
 
 ## Changed since the first version (12:40 UTC)
 
 - `State.makers`: counters and address stretches moved out of `Task` into a map of their own. `Task.doing` says what a task does next.
 - `Place.native` is now `entry`. `Ending.returned`. `Input` is what one move may get from outside: nothing, an answer, or an exception to throw.
 - `Kind.boxed`: an immutable struct that contains itself. rc1 always keeps it behind a pointer, and the layout of everything around it depends on that.
+- 12:50: finalizers left the task: they are the prelude's own data. A task's first call is the prelude's `start_task(t)`, which never comes back, so only the main task's stack can empty.
+- 12:50: code that a program makes (`eval`, a method definition, a generator's `CodeInfo`) is an object like any other, and is read once, when it's used ([src/Code.antt](src/Code.antt)). Changing the object later changes nothing.
 - A symbol's letters, a layout record and a C function have a number too, if a program asks: made from what they are, in the upper half of the addresses, so it's the same everywhere and never an object's.
