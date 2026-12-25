@@ -9,13 +9,12 @@
  * - it has no code (no `fn` in its `src/`): a crate of lemmas, checked by its proofs.
  *
  * A crate without tests yet is listed in `PENDING`, with the issue that adds them; a listed crate that
- * has tests is reported too, so the list only shrinks.
+ * has tests is reported too, so the list only shrinks. The crates and their files are `lib/repo.ts`'s:
+ * tracked files only.
  *
  *     bun tools/typescript/src/crate_tests.ts
  */
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { spawnSync } from "node:child_process";
-import { join } from "node:path";
+import { crates, read } from "../lib/repo.ts";
 
 /** Crates whose tests live in a package of another name. */
 export const HOMES: Record<string, string> = {
@@ -27,6 +26,7 @@ export const HOMES: Record<string, string> = {
 export const PENDING: string[] = [
 ];
 
+/** A crate as this check reads it: its package, its BUILD.bazel, and its `src/` files' text, joined. */
 export type Pkg = { pkg: string; build: string; src: string };
 
 /** Whether `pkg` is a test package itself. */
@@ -50,30 +50,8 @@ export function testedBy(p: Pkg, pkgs: Set<string>): string | null {
   return null;
 }
 
-function sources(dir: string): string {
-  let out = "";
-  for (const e of readdirSync(dir)) {
-    const f = join(dir, e);
-    if (statSync(f).isDirectory()) out += sources(f);
-    else if (f.endsWith(".rt")) out += readFileSync(f, "utf8");
-  }
-  return out;
-}
-
-export function crates(): Pkg[] {
-  const builds = spawnSync("git", ["ls-files", "*BUILD.bazel"], { encoding: "utf8" }).stdout.split("\n").filter(Boolean);
-  const out: Pkg[] = [];
-  for (const b of builds) {
-    const pkg = b.replace(/\/?BUILD\.bazel$/, "");
-    const build = readFileSync(b, "utf8");
-    if (!/rattle_(library|binary)\(/.test(build) || !existsSync(join(pkg, "src"))) continue;
-    out.push({ pkg, build, src: sources(join(pkg, "src")) });
-  }
-  return out;
-}
-
 export function main(): number {
-  const all = crates();
+  const all: Pkg[] = crates().map((c) => ({ pkg: c.pkg, build: c.build, src: c.files.map(read).join("") }));
   const pkgs = new Set(all.map((p) => p.pkg));
   let bad = 0;
   for (const p of all) {

@@ -29,51 +29,25 @@
  * the file and line of its goal), and repeats until the build passes. Every other failure restores the
  * files. The files' crates are taken in `order`'s order.
  */
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { spawnSync } from "node:child_process";
-import { dirname, join } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { crates, read, tracked, type Crate } from "../lib/repo.ts";
 import { CHECK_NAMES, CHECK_RUNGS, rungCalls } from "./checks.ts";
 import { build, drive, dropPanicMarks, dropPartialMarks, goalLines, markPartial, restoreFn, splitPass, toStrict } from "./ladder_passes.ts";
 
-// ---- Crates and their dependencies
+// ---- Crates and their dependencies (lib/repo.ts finds them: tracked files only)
 
-export type Crate = { pkg: string; name: string; deps: string[] };
+export type { Crate };
 
-/** A package's rattle_library or rattle_binary: its name and the packages it depends on. */
-export function parseBuild(pkg: string, text: string): Crate | null {
-  const rule = /rattle_(library|binary)\(\s*name\s*=\s*"([^"]+)"/.exec(text);
-  if (!rule) return null;
-  const deps = new Set<string>();
-  const block = /\bdeps\s*=\s*\[([^\]]*)\]/.exec(text.slice(rule.index));
-  for (const m of (block?.[1] ?? "").matchAll(/"\/\/([^":]+)(?::[^"]*)?"/g)) {
-    if (m[1] !== undefined && m[1] !== pkg) deps.add(m[1]);
-  }
-  return { pkg, name: rule[2] ?? "", deps: [...deps].sort() };
-}
+/** What ordering needs of a crate: its package and the packages it depends on. */
+export type Node = { pkg: string; deps: string[] };
 
-function git(args: string[]): string {
-  return spawnSync("git", args, { encoding: "utf8" }).stdout;
-}
-
-export function crates(): Crate[] {
-  const out: Crate[] = [];
-  for (const build of git(["ls-files", "*BUILD.bazel"]).split("\n").filter(Boolean)) {
-    const pkg = dirname(build);
-    if (!pkg.startsWith("crates/") && !pkg.startsWith("tests/")) continue;
-    if (!existsSync(join(pkg, "src"))) continue;
-    const c = parseBuild(pkg, readFileSync(build, "utf8"));
-    if (c) out.push(c);
-  }
-  return out;
-}
-
-export type Ordered = { crate: Crate; layer: number; blocks: number };
+export type Ordered<C extends Node = Crate> = { crate: C; layer: number; blocks: number };
 
 /**
  * The crates bottom-up: a crate's layer is one more than its deepest dependency's (a leaf is layer 0), and
  * within a layer the one that more crates depend on, transitively, comes first.
  */
-export function order(all: Crate[]): Ordered[] {
+export function order<C extends Node>(all: C[]): Ordered<C>[] {
   const byPkg = new Map(all.map((c) => [c.pkg, c]));
   const layer = new Map<string, number>();
   const layerOf = (pkg: string, seen: Set<string>): number => {
@@ -105,7 +79,7 @@ export function order(all: Crate[]): Ordered[] {
 }
 
 /** The crate whose package holds `file`: the nearest enclosing package with a crate. */
-export function crateOf(file: string, all: Crate[]): Crate | undefined {
+export function crateOf<C extends Node>(file: string, all: C[]): C | undefined {
   return all
     .filter((c) => file.startsWith(c.pkg + "/"))
     .sort((a, b) => b.pkg.length - a.pkg.length)[0];
@@ -285,10 +259,10 @@ export function main(argv: string[]): number {
   if (cmd === "rungs") {
     const all = crates();
     const totals = new Map<string, number[]>();
-    for (const f of git(["ls-files", "*.rt"]).split("\n").filter(Boolean)) {
+    for (const f of tracked("*.rt")) {
       const c = crateOf(f, all);
       if (!c) continue;
-      const counts = countRungs(readFileSync(f, "utf8"));
+      const counts = countRungs(read(f));
       const t = totals.get(c.pkg) ?? RUNGS.map(() => 0);
       counts.forEach((n, i) => (t[i] = (t[i] ?? 0) + n));
       totals.set(c.pkg, t);
@@ -304,7 +278,7 @@ export function main(argv: string[]): number {
     console.log(["total".padEnd(34), ...sum.map((n) => String(n).padStart(8))].join(" "));
     // A strict body that holds no check counts as one but proves nothing: a split left behind.
     let empty = 0;
-    for (const f of git(["ls-files", "*.rt"]).split("\n").filter(Boolean)) empty += emptyStrict(readFileSync(f, "utf8"));
+    for (const f of tracked("*.rt")) empty += emptyStrict(read(f));
     if (empty > 0) console.log(`warning: ${empty} strict bod${empty === 1 ? "y holds" : "ies hold"} no check`);
     return 0;
   }

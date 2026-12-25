@@ -1,6 +1,7 @@
 // Tests of tools/typescript/src/ladder.ts (#1021).
 import { expect, test } from "bun:test";
-import { callArgs, countRungs, crateOf, emptyStrict, fixImports, order, parseBuild, proved, unproved, type Crate } from "./ladder.ts";
+import { parseBuild } from "../lib/repo.ts";
+import { callArgs, countRungs, crateOf, emptyStrict, fixImports, order, proved, unproved, type Crate } from "./ladder.ts";
 
 test("parseBuild reads a crate's name and its deps, without its own package or test deps", () => {
   const c = parseBuild("crates/verne/dispatch", `rattle_library(
@@ -16,7 +17,7 @@ test("parseBuild reads a crate's name and its deps, without its own package or t
   expect(c?.deps).toEqual(["crates/verne/types", "crates/verne/types/testing"]);
 });
 
-const C = (pkg: string, deps: string[] = []): Crate => ({ pkg, name: pkg.split("/").pop() ?? "", deps });
+const C = (pkg: string, deps: string[] = []): Crate => ({ pkg, name: pkg.split("/").pop() ?? "", deps, build: "", files: [] });
 
 test("order puts each crate after what it depends on, and what blocks more first in a layer", () => {
   const all = [C("app", ["mid", "leafb"]), C("mid", ["leafa"]), C("leafa"), C("leafb"), C("lonely")];
