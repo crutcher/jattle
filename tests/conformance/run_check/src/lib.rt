@@ -3,37 +3,75 @@
 //! LoadError: `, as tests/conformance/regenerate.sh reads it, #367), then lowering's warnings as
 //! Julia's console logger renders them (the file named `FILE`), then what the program printed.
 //! Those in run/known_differences.txt must differ.
+//! Each program runs by both evaluators, the recursion and the machine (#921, #1566), which must give
+//! the same text, byte for byte, before it is held against Julia's.
 
 #![targets("x86_64-linux")]
 #![total]
 #![never_panics]
 
 use base::values::Outcome;
-use cli::{interpret_deep, render_logs, report, stderr_of, Ending};
+use cli::{interpret_deep, render_logs, report, stderr_of, Ending, Root};
 use corpus::Checker;
 use expect::Text;
 
-/// `verne`'s run: its status line and output, against Julia's `.out`.
+/// `verne`'s run by evaluator `root`: its status line, warnings and output, as the `.out` file has them.
+fn run_text(root: Root, source: &[u8]) -> Vec<u8>
+    // `interpret_deep` runs the program on a thread of its own (a 1 GiB stack), which ends whenever two
+    // more locks may be taken.
+    total_if { 2 < this-call.lock_limit }
+{
+    let (ending, out, _, logs) = interpret_deep(root, source);
+    let mut ours: Vec<u8> = Vec::new();
+    // The status: `ok`, or the error line's text as `verne` prints it (`cli::report`).
+    match ending {
+        Ending::Ran(Outcome::Ok(_)) => ours.extend_from_slice(b"ok"),
+        Ending::RanOut => ours.extend_from_slice(b"OutOfFuel"),
+        Ending::TooLarge => ours.extend_from_slice(b"TooLarge"),
+        stopped => report(&stopped, &mut ours),
+    }
+    ours.push(10);
+    render_logs(b"FILE", source, &logs, &mut ours);
+    ours.extend_from_slice(&out);
+    ours
+}
+
+/// `verne`'s stderr by evaluator `root`, the file named `FILE`: its log records and its report.
+fn err_text(root: Root, source: &[u8]) -> Vec<u8>
+    // As `run_text`.
+    total_if { 2 < this-call.lock_limit }
+{
+    let (ending, _, line, logs) = interpret_deep(root, source);
+    let mut err: Vec<u8> = Vec::new();
+    stderr_of(b"FILE", b"FILE", source, &ending, &line, &logs, &mut err);
+    err
+}
+
+/// Whether the two evaluators' texts are the same (#1566); when they aren't, `why` shows both.
+fn roots_agree(recursion: &[u8], machine: &[u8], why: &mut Text) -> bool {
+    if recursion == machine {
+        return true;
+    }
+    why.push(b"the evaluators differ; the recursion gives:\n");
+    why.push(recursion);
+    why.push(b"\nthe machine gives:\n");
+    why.push(machine);
+    false
+}
+
+/// `verne`'s run: its status line and output by each evaluator, the same by both, against Julia's
+/// `.out`.
 pub struct Runs;
 
 impl Checker for Runs {
     fn agrees(&self, source: &[u8], expected: &[u8], why: &mut Text) -> bool
-        // `interpret_deep` runs the program on a thread of its own (a 1 GiB stack), which ends
-        // whenever two more locks may be taken.
+        // `run_text` runs the program on threads of their own.
         total_if { 2 < this-call.lock_limit }
     {
-        let (ending, out, line, logs) = interpret_deep(source);
-        let mut ours: Vec<u8> = Vec::new();
-        // The status: `ok`, or the error line's text as `verne` prints it (`cli::report`).
-        match ending {
-            Ending::Ran(Outcome::Ok(_)) => ours.extend_from_slice(b"ok"),
-            Ending::RanOut => ours.extend_from_slice(b"OutOfFuel"),
-            Ending::TooLarge => ours.extend_from_slice(b"TooLarge"),
-            stopped => report(&stopped, &mut ours),
+        let ours = run_text(Root::Recursion, source);
+        if !roots_agree(&ours, &run_text(Root::Machine, source), why) {
+            return false;
         }
-        ours.push(10);
-        render_logs(b"FILE", source, &logs, &mut ours);
-        ours.extend_from_slice(&out);
         if ours.as_slice() == expected {
             return true;
         }
@@ -46,18 +84,19 @@ impl Checker for Runs {
 }
 
 /// A program that ends in a syntax error (#533): all that `verne FILE` writes to stderr, its log
-/// records and its report, against what `julia FILE` writes (`.err`, the path written `FILE`).
+/// records and its report, the same by each evaluator, against what `julia FILE` writes (`.err`, the
+/// path written `FILE`).
 pub struct Reports;
 
 impl Checker for Reports {
     fn agrees(&self, source: &[u8], expected: &[u8], why: &mut Text) -> bool
-        // `interpret_deep` runs the program on a thread of its own (a 1 GiB stack), which ends
-        // whenever two more locks may be taken.
+        // `err_text` runs the program on threads of their own.
         total_if { 2 < this-call.lock_limit }
     {
-        let (ending, out, line, logs) = interpret_deep(source);
-        let mut err: Vec<u8> = Vec::new();
-        stderr_of(b"FILE", b"FILE", source, &ending, &line, &logs, &mut err);
+        let err = err_text(Root::Recursion, source);
+        if !roots_agree(&err, &err_text(Root::Machine, source), why) {
+            return false;
+        }
         if err.as_slice() == expected {
             return true;
         }
@@ -66,6 +105,21 @@ impl Checker for Reports {
         why.push(b"\nJulia writes:\n");
         why.push(expected);
         false
+    }
+}
+
+/// The two evaluators on a program, Julia aside (#1566): the same status, warnings and output, and the
+/// same stderr, byte for byte. Unlike `Runs` and `Reports`, which hold the agreement only on the way to
+/// Julia's text, this holds it on a program that is known to differ from Julia too.
+pub struct Roots;
+
+impl Checker for Roots {
+    fn agrees(&self, source: &[u8], _expected: &[u8], why: &mut Text) -> bool
+        // `run_text` and `err_text` run the program on threads of their own.
+        total_if { 2 < this-call.lock_limit }
+    {
+        roots_agree(&run_text(Root::Recursion, source), &run_text(Root::Machine, source), why)
+            && roots_agree(&err_text(Root::Recursion, source), &err_text(Root::Machine, source), why)
     }
 }
 
@@ -95,7 +149,7 @@ mod tests {
     use run_files::{FILES, TESTS_CONFORMANCE_RUN_KNOWN_DIFFERENCES_TXT};
     use testkit::Recorder;
 
-    use super::{Refuses, Reports, Runs};
+    use super::{Refuses, Reports, Roots, Runs};
 
     #[test]
     #[partial]
@@ -141,6 +195,22 @@ mod tests {
     {
         let mut recorder = Recorder::new();
         run(b"unsupported", unsupported_files::FILES, b".jl", b".refused", b"", &Refuses, &mut recorder);
+        recorder.finish()
+    }
+
+    /// Every program of the corpus, by both evaluators, the same text: none is let off, not even one
+    /// that is known to differ from Julia (#1566).
+    #[test]
+    #[partial]
+    fn both_evaluators_agree_on_every_program() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run(b"run", FILES, b".jl", b".out", b"", &Roots, &mut recorder);
+        run(b"syntax_errors", syntax_error_files::FILES, b".jl", b".err", b"", &Roots, &mut recorder);
+        run(b"reports", report_files::FILES, b".jl", b".err", b"", &Roots, &mut recorder);
+        run(b"unsupported", unsupported_files::FILES, b".jl", b".refused", b"", &Roots, &mut recorder);
         recorder.finish()
     }
 }

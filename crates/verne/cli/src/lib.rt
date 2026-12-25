@@ -15,7 +15,8 @@ use ast::to_expr;
 use base::values::{Exception, Outcome, Value, VarScope};
 use core::marker::Model;
 use eval::process::{Event, Log};
-use lower::run::{run_program_at, Ended};
+pub use eval::eval_ir::Root;
+use lower::run::{run_program_at_by, Ended};
 pub use lower::scopes::Error as ScopeError;
 use syntax::classes::is_error;
 use syntax::parser::same_head;
@@ -83,14 +84,16 @@ fn settle(e: Ending) -> Ending
     }
 }
 
-/// An `Expr` run through lowering from no globals (`specs.lowered`): how it ends, with what it did in
-/// `trace` and the number of the statement that stopped it in `at`.
-fn lowered(x: ast::Expr, trace: &mut Vec<Event>, at: &mut u64) -> Ending
+/// An `Expr` run through lowering from no globals (`specs.lowered`), by evaluator `root` (#1566): how it
+/// ends, with what it did in `trace` and the number of the statement that stopped it in `at`. Both roots
+/// have `run_program_at`'s contract (lower's `run_program_at_by`, by eval's `lemmas/Agree.antt`), so
+/// this one holds whichever runs.
+fn lowered(root: Root, x: ast::Expr, trace: &mut Vec<Event>, at: &mut u64) -> Ending
     ensures { result ≡ (specs.lowered specs.fuel x).0 }
     ensures trace { trace.new ≡ specs.trace_in (Some x) }
     ensures at { at.new ≡ (rn.run_program_at specs.fuel x).2 }
 {
-    let (ended, p, k) = run_program_at(fuel(), x);
+    let (ended, p, k) = run_program_at_by(root, fuel(), x);
     *at = k;
     *trace = p.trace;
     match ended {
@@ -338,10 +341,11 @@ pub fn stderr_of(full: &[u8], sh: &[u8], src: &[u8], ending: &Ending, line: &Opt
     stderr_report(full, sh, src, ending, line, out);
 }
 
-/// `interpret_line` on a stack of 1 GiB, as the binary's session runs (reserved, not used until
-/// needed): a program's calls nest up to 100,000 deep (#663). For a caller outside the session, such
-/// as the conformance checkers (#714).
-pub fn interpret_deep(src: &[u8]) -> (Ending, Vec<u8>, Option<usize>, Vec<Log>)
+/// `interpret_line_by` on a stack of 1 GiB, as the binary's session runs (reserved, not used until
+/// needed): by the recursion, a program's calls nest up to 100,000 deep (#663); the machine keeps its
+/// callers on the heap, but parsing and lowering still recurse along a node. For a caller outside the
+/// session, such as the conformance checkers (#714), which run each root (#1566).
+pub fn interpret_deep(root: Root, src: &[u8]) -> (Ending, Vec<u8>, Option<usize>, Vec<Log>)
     total_if { 2 < this-call.lock_limit }
 {
     let text = src.to_vec();
@@ -349,7 +353,7 @@ pub fn interpret_deep(src: &[u8]) -> (Ending, Vec<u8>, Option<usize>, Vec<Log>)
         let mut out: Vec<u8> = Vec::new();
         let mut line: Option<usize> = None;
         let mut logs: Vec<Log> = Vec::new();
-        let ending = interpret_line(&text, &mut out, &mut line, &mut logs);
+        let ending = interpret_line_by(root, &text, &mut out, &mut line, &mut logs);
         (ending, out, line, logs)
     }, || total_if { ⊤ } {});
     r
@@ -939,8 +943,18 @@ pub fn interpret_line(src: &[u8], out: &mut Vec<u8>, line: &mut Option<usize>, l
     ensures line { line.new ≡ specs.run_line src.now }
     ensures logs { logs.new ≡ logs.old ++ specs.run_logs src.now }
 {
+    interpret_line_by(Root::Recursion, src, out, line, logs)
+}
+
+/// `interpret_line`, by evaluator `root` (#1566): the same contract, as the two roots agree.
+pub fn interpret_line_by(root: Root, src: &[u8], out: &mut Vec<u8>, line: &mut Option<usize>, logs: &mut Vec<Log>) -> Ending
+    ensures { result ≡ (specs.interpret src.now).0 }
+    ensures printed { out.new ≡ out.old ++ (specs.interpret src.now).1 }
+    ensures line { line.new ≡ specs.run_line src.now }
+    ensures logs { logs.new ≡ logs.old ++ specs.run_logs src.now }
+{
     let mut trace: Vec<Event> = Vec::new();
-    let ending = interpret_trace(src, &mut trace, line);
+    let ending = interpret_trace_by(root, src, &mut trace, line);
     eval::process::stdout_of(&trace, out);
     logs_of_trace(&trace, logs);
     ending
@@ -949,6 +963,16 @@ pub fn interpret_line(src: &[u8], out: &mut Vec<u8>, line: &mut Option<usize>, l
 /// `interpret`, with everything the run did, in order (`specs.run_trace`), and the line of the statement
 /// that stopped it (`specs.run_line`): what the session turns into effects.
 pub fn interpret_trace(src: &[u8], trace: &mut Vec<Event>, line: &mut Option<usize>) -> Ending
+    ensures { result ≡ (specs.interpret src.now).0 }
+    ensures trace { trace.new ≡ specs.run_trace src.now }
+    ensures line { line.new ≡ specs.run_line src.now }
+{
+    interpret_trace_by(Root::Recursion, src, trace, line)
+}
+
+/// `interpret_trace`, by evaluator `root` (#1566): the recursion or the machine. The contract is the
+/// same whichever runs: `lowered`'s is, as the two agree (eval's `lemmas/Agree.antt`).
+pub fn interpret_trace_by(root: Root, src: &[u8], trace: &mut Vec<Event>, line: &mut Option<usize>) -> Ending
     ensures { result ≡ (specs.interpret src.now).0 }
     ensures trace { trace.new ≡ specs.run_trace src.now }
     ensures line { line.new ≡ specs.run_line src.now }
@@ -971,7 +995,7 @@ pub fn interpret_trace(src: &[u8], trace: &mut Vec<Event>, line: &mut Option<usi
                     Ending::SyntaxError
                 }
                 Some(x) => {
-                    let e = settle(lowered(x, trace, &mut at));
+                    let e = settle(lowered(root, x, trace, &mut at));
                     salvaged = lines::stmt_line(src, &kept, at);
                     e
                 }
@@ -990,7 +1014,7 @@ pub fn interpret_trace(src: &[u8], trace: &mut Vec<Event>, line: &mut Option<usi
             Ending::SyntaxError
         }
         Some(x) => {
-            let e = lowered(x, trace, &mut at);
+            let e = lowered(root, x, trace, &mut at);
             *line = lines::stmt_line(src, &nodes, at);
             e
         }

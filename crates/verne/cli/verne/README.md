@@ -13,7 +13,12 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
 # 42true
 ```
 
-- **Input:** the path of a Julia source file, the one argument.
+- **Input:** the path of a Julia source file, and before it at most one option (#1566):
+  - `--recursion`: calls run by the recursive evaluator, `eval_ir` (the default);
+  - `--machine`: calls run by the machine (#921), which keeps its waiting callers on the heap, not
+    on the native stack. The output, the report and the exit code are the same, proved (`cli`'s
+    `interpret_trace_by`, by eval's `lemmas/Agree.antt`), and checked on the conformance programs;
+  - `--help`, `-h`: writes the usage and these options to standard output, and exits 0.
 - **Output:** on standard output, what the program prints. When it stops at an exception, a syntax
   error or a lowering error, then on standard error Julia's first line, `ERROR: LoadError: ` and
   `cli::report`'s text, such as `BoundsError: attempt to access Tuple{Int64} at index [2]`,
@@ -21,7 +26,7 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
   `in expression starting at FILE:LINE`. A lowering error's text is Julia's for its kind (#418). At a syntax
   error, the statements before it run first, as in Julia.
 - **Exit code:** 0 when the program finishes; 1 on an exception, a syntax or lowering error, a file
-  too large, a failed read or write, or no file named (`ERROR: usage: verne FILE`).
+  too large, a failed read or write, or no file named (`ERROR: usage: verne [--machine | --recursion] FILE`).
   Julia exits 1 on an error too.
 
 ## How it is checked
@@ -41,5 +46,7 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
 - **The native stack:** the interpreter recurses along a node's arguments, and a file's top level is
   one node, so `main` runs `session` on a thread with a 1 GiB stack (`thread::join_with_stack`),
   reserved, not used until needed (#310). 2,000,000 statements run (in 31 s, with 2 GiB of memory);
-  presubmit runs 300,000. The stack is outside every theorem (SPEC.md).
+  presubmit runs 300,000. The stack is outside every theorem (SPEC.md). With `--machine` a program's
+  calls don't use it (90,000 nested calls take 74 MB, not 364 MB), but parsing and lowering still
+  recurse along a node, so both evaluators run on the big stack.
 - **Tested:** by the conformance programs (#292), against `julia`'s output and exit code.
