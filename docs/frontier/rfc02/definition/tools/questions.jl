@@ -192,7 +192,20 @@ function questions(n, draw_one, answer)
 end
 
 const ONLY = get(ENV, "ONLY", "")      # one kind of pair, to look at it closely
-subtypes(n) = questions(n, () -> ((about, pair) = draw(filter(p -> ONLY in ("", p.first), PAIRS)); (something(pair(), (nothing, nothing))..., about)), (a, b) -> a <: b)
+subtypes(n) = questions(n, () -> ((about, pair) = draw(filter(p -> ONLY in ("", p.first), PAIRS)); (something(pair(), (nothing, nothing))..., about)),
+    (a, b) -> a <: b && !contradicted(a, b))
+
+const SMALL = Any[Int64, Nothing, Bool, Task, Vector{Int64}, Vector{Any}, Vector{Vector{Int64}}, Tuple{Int64}, Tuple{Nothing}, Tuple{Int64,Int64}]
+"rc1 says yes to some pairs of tuples, and a type of values that is below the first and not below the second says that it's wrong."
+function contradicted(@nospecialize(a), @nospecialize(b))
+    x = Base.unwrap_unionall(a)
+    a isa UnionAll && x isa DataType && x.name === Tuple.name && 1 <= length(x.parameters) <= 3 || return false
+    for c in Iterators.product(ntuple(_ -> SMALL, length(x.parameters))...)
+        t = Tuple{c...}
+        t <: a && !(t <: b) && return true
+    end
+    false
+end
 
 # ---- 2. More specific
 

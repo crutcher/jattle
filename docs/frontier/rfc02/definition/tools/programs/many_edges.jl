@@ -156,3 +156,6 @@ t096() = p96(1, "a"), p96(1, 2)
 p97(x::Union{Int,T}) where T = @isdefined(T)
 t097() = p97(Main), p97(1)
 t098() = Tuple{T, Union{Task, S}} where {T, S<:T} <: Tuple{T, Union{Task, T}} where T, Tuple{T, T, Vector{T}} where T <: Tuple{S, S, Any} where S
+p99(x::Union{T,S}, y::Type{T}) where {T,S} = (@isdefined(S), T)
+t099() = p99(0x1, Int), p99(1, Int), hasmethod(p99, Tuple{Int,DataType})
+t100() = (nothing, 1) isa (Tuple{T, S} where {T<:Union{Nothing, Int}, S<:T}), (nothing, 1) isa (Tuple{Union{Int, T}, Union{Nothing, T}} where T)
