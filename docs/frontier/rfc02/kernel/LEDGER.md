@@ -23,8 +23,6 @@ The first two are the large ones. The count of the 204 hardly rests on the answe
 |---|---|---|
 | `jl_get_backtrace`, `jl_get_excstack` | one address that nothing is known of | whoever asks what is there (`jl_lookup_code_address`) stops the run: **no backtraces and no line numbers** |
 | `jl_compress_codelocs` | "none" | the same |
-| `jl_normalize_to_compilable_sig`, `jl_isa_compileable_sig` | "nothing", "no" | nothing is compiled; inference uses it only to choose what to compile |
-| `jl_object_in_image` | "no" | only precompilation asks |
 | `GC.gc()` | does nothing | it stops the run if the program has finalizers or weak references of its own, since only then can it show |
 | finalizers | run by `finalize(x)` and at the end of the program | nothing is freed before. A program that waits for the collector to run one would see a difference |
 | `jl_typeinf_timing_begin`, `jl_cpu_wake`, `jl_cpu_pause` | 0 or nothing | time and threads |
@@ -34,6 +32,8 @@ The first two are the large ones. The count of the 204 hardly rests on the answe
 | `jl_compress_ir` | the `CodeInfo` itself | only inference's own cache reads it |
 | Warnings that rc1's C prints on standard error (a method that extends an imported type) | not printed | `check.py` doesn't compare standard error |
 | `Libc.uname`, `Sys.*` | the machine that wrote the image | the image is for that machine |
+
+Two lines of this table were false until the evening, with a good reason beside them: "nothing is compiled; inference uses the signature only to choose what to compile", and "only precompilation asks" what is in the image. A third stub, `jl_is_in_pure_context`, wasn't even listed. A reason isn't a check. All three give rc1's answers now.
 
 ## Lacking: a run stops with "not supported" or "gave up"
 
@@ -45,7 +45,7 @@ The first two are the large ones. The count of the 204 hardly rests on the answe
 - `llvmcall`: seven short texts of LLVM code on vectors, which `Random` needs to fill an array of 64 bytes or more.
 - Packages other than those the image was written with (`export.sh JULIA OUT PACKAGE...`; `Test`, `Random` and `InteractiveUtils` work).
 - `dlopen` and any C function outside of the list in `src/cfuncs.rt`; processes and sockets.
-- Opaque closures; `invoke` of a code instance; `exit` in an exit hook, where another task had ended the program.
+- Opaque closures; `Module(name, std, false)`; `Core.println`; `exit` in an exit hook, where another task had ended the program.
 - In regular expressions: `\X`, `\c`, `\C`, `\o{}`, `\N{U+..}`, recursion, branch reset, duplicate names, some flags, strings that aren't UTF-8.
 - `macroexpand` of a macro with names of its own, whose new names rc1's old lowerer makes up.
 - `Libc.strftime` and time zones.
@@ -53,6 +53,7 @@ The first two are the large ones. The count of the 204 hardly rests on the answe
 **Given up, because rc1's own answer isn't settled by the program** (each names the operation):
 
 - a `muladd` for which it can't be told whether rc1 rounds once or twice (K7 and K13 in the log);
+- an index out of bounds under `@inbounds`, where rc1 may have left the check out;
 - a chain under `@fastmath` (K14), the bits of some NaNs (K15), and an `fptosi` out of range;
 - subtyping and intersection beyond a set depth or number of steps.
 
