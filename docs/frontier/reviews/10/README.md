@@ -16,7 +16,7 @@ the runs; each results file records it at its start and end).
 | `dev-reorder`, `o3-reorder` | the same targets, `base_name` recognising a builtin's function first | spike `493117c` |
 | `dev-hoist`, `o3-hoist` | the same, and dispatch computing the store's `bound` once per call | spike `37d4d7e` |
 | `o3w-hoist` | `:verne_o3w_unproved`, `o3 = True` and `whole_program = True` | spike `acab2ae` (on `37d4d7e`) |
-| `jmin` | `~/.juliaup/bin/julia +1.14.0-rc1 --startup-file=no --compile=min` | |
+| `jmin` | `julia +1.14.0-rc1 --startup-file=no --compile=min` | |
 | `o3-index`, `dev-hoist`, `dev-index2`, `o3-index2` | follow-up, stage 1: `:verne_o3_unproved` with the store's index; then `:verne_unproved` and `:verne_o3_unproved` with both indexes | spikes `c961b68`, `12af84d` (on `37d4d7e`); each rebuilt bit-identical from its commit |
 | `main-base`, `main-hoist` | follow-up: the shipped binary at `b7dd902`, proved, dev level; and `:verne_unproved` there with `37d4d7e`'s hoist applied | `b7dd902` (`main` after #825), built from a clean export |
 
