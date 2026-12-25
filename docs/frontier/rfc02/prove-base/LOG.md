@@ -29,17 +29,30 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 
 ## Where it stands
 
-Choosing done; the kernel comes next.
+11:38 UTC. The kernel and the image are done and agree with rc1. The ten claims are written (`antt/src/Statements.antt`). A fresh reader is reviewing them, and the first provers are at work.
 
 ## Decisions, with reasons
 
 - **The brief's facts, checked.** 28 methods, 128 lines, `n < 2^63`: right. But the old kernel knows only `Int64`, has 13 primitives, no way to throw, no varargs, and a tuple type without its elements. All ten functions need more than that, so the kernel is rewritten and not only widened.
 - **No timing here,** so the quiet machine matters only until about 12:00 UTC: until then short probes and small AnTT files.
 
+- **One image for all ten functions,** so that `lcm` can use `gcd`'s theorem. 164 method bodies, 203 call signatures, 1,810 statements, 50 primitives. Exporting twice gives the same file. From now on the image is frozen: a new export could renumber the types, and proofs name them.
+- **A method that no sample reached is missing from the image,** and the kernel gets stuck there. That can make a proof fail. It can't make a false one pass.
+- **`Returns` speaks of a call with any frames waiting below,** and not only of a whole run: the same theorem then serves a caller. With no frames it is the whole run (`returns_top`).
+- **What an exception holds isn't claimed,** only its type.
+- **Doubles are whole numbers of 2^-1074.** Every finite double is one, in one way, so `sqrt` and rounding are defined on numbers. Infinities and NaN have no value: the kernel gets stuck.
+- **Statements were frozen before any proof** (commit `d5b7b97f`); a change after the review is logged here.
+- **Provers work in copies** (`antt/new.sh`), one fresh agent for each function, all with one brief (`BRIEF.md`).
+
 ## What is proved or measured, and where
+
+- *Ran:* 12,989 answers of primitives (`Int64`, `UInt64`, `Int128`, `Int8`, `Float64`, on edge values) and 378 whole runs of the ten functions, computed by the checker and equal to rc1's: `export/run.sh`, then `antt/edges.sh`, 10 s. For runs that throw, only the exception's type is compared. The nine primitives on types and memory have no edge test of their own; only the runs use them.
 
 ## What failed, and why
 
+- **The kernel's first try got stuck in 190 of 378 runs,** for two reasons: `getfield` on a type (`T.flags`), and the type of `Union{}`, which rc1 calls `Core.TypeofBottom`. Both are fixed. No primitive differed.
+- **A path of this machine was published:** `antt-project.json` in commit `53f1cff9` names the folder of AnTT's library. `run.sh` writes that file now, and git ignores it. The commit stays in the pushed history, since nothing is force-pushed: a line for the report.
+
 ## Next step
 
-Exporter and kernel for one image that holds all ten.
+Read the review; then `mod`, `invmod` and `ndigits`.
