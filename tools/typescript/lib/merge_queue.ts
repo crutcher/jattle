@@ -63,10 +63,13 @@ export function ghHub(run: Runner, cwd: string, repo: string): Hub {
       const p = json(`repos/${repo}/pulls/${n}`);
       return { number: n, base: p.base.ref, head: p.head.ref, draft: p.draft, state: p.state, merged: p.merged_at !== null, title: p.title, mergeable: p.mergeable };
     },
+    // Every page: the first holds only 30 of the repository's 116 stacks, and B41's #1723, in stack
+    // #1724, wasn't among them, so its REST merge was refused as stacked six times with nothing to unstack.
     stacks() {
-      return (json(`repos/${repo}/stacks`) as any[]).filter(s => s.open).map(s => ({
-        number: s.number, base: s.base.ref, prs: s.pull_requests.map((p: any) => ({ number: p.number, state: p.state })),
-      }));
+      const r = api("--paginate", `repos/${repo}/stacks?per_page=100`, "--jq",
+        ".[] | select(.open) | {number, base: .base.ref, prs: [.pull_requests[] | {number, state}]}");
+      if (r.status !== 0) throw new Error(`gh api stacks: ${r.stderr.trim()}`);
+      return r.stdout.split("\n").filter(Boolean).map(l => JSON.parse(l) as Stack);
     },
     retarget(n, base) {
       const r = api("-X", "PATCH", `repos/${repo}/pulls/${n}`, "-f", `base=${base}`);
@@ -450,6 +453,10 @@ export interface LandEnv {
   currentPicks: (pr: number) => string[];
 }
 
+function subjectOf(run: Runner, w: string, c: string): string {
+  return run(["git", "log", "-1", "--format=%s", c], w).stdout.trim();
+}
+
 /** Whether `picks`, cherry-picked onto the parent of `tested`'s first commit, end at `tested`'s last tree. */
 export function replaysTo(run: Runner, w: string, picks: string[], tested: string[]): boolean {
   if (picks.length === 0 || tested.length === 0) return false;
@@ -486,12 +493,17 @@ function rebuild(env: LandEnv, branch: string, shas: string[], onto: string): st
 export function land(env: LandEnv, tested: string, plan: [number, string[]][]): boolean {
   const { run, worktree: w, hub, log } = env;
   const pid = (c: string) => patchId(run, w, c);
+  const below = new Set<string>();
   for (const [n, tested] of plan) {
     const info = hub.pr(n);
     if (info.state !== "open") { log(`#${n} is ${info.merged ? "merged" : info.state}: stop`); return false; }
     const rec = env.recorded(n);
     if (rec === null) { log(`#${n}: no picks recorded at assembly: stop`); return false; }
-    const picks = env.currentPicks(n);
+    // A layer below in this plan whose branch an earlier, stopped landing rebuilt leaves its old commit
+    // among this layer's own (B41: #1723 rebuilt, then #1787 counted #1723's old commit as its own): a
+    // commit with the subject of a lower layer's tested one is that layer's, not this one's.
+    const picks = env.currentPicks(n).filter(c => !below.has(subjectOf(run, w, c)));
+    for (const t of tested) below.add(subjectOf(run, w, t));
     const now = picks.map(pid);
     if (now.join() === rec.join()) continue;
     // Its owner rebased it, or changed it. A rebase that resolved its conflicts as the batch did (B32's
@@ -528,11 +540,15 @@ export function land(env: LandEnv, tested: string, plan: [number, string[]][]): 
       env.sleep(6000);
       const r = hub.squash(n, `${info.title} (#${n})`);
       if (r.ok) { log(`  #${n}: ${r.message}`); git(run, w, "fetch", "-q", "origin"); return true; }
-      if (/stacked/i.test(r.message)) { unstackHolding(n); continue; }
+      if (/stacked/i.test(r.message)) {
+        if (!hub.stacks().some(st => st.prs.some(p => p.number === n))) { log(`  #${n}: refused as stacked, and no open stack holds it: ${r.message.slice(0, 160)}`); return false; }
+        unstackHolding(n); continue;
+      }
       if (/Base branch was modified|not mergeable|405/i.test(r.message)) { log(`  #${n}: ${r.message.slice(0, 120)}; retrying`); continue; }
       log(`  #${n}: MERGE FAILED: ${r.message.slice(0, 300)}`);
       return false;
     }
+    log(`  #${n}: MERGE FAILED: six tries refused`);
     return false;
   };
   let ok = true;
