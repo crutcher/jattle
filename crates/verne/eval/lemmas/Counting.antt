@@ -1,0 +1,132 @@
+-- A program that never ends, and all that it prints (RFC 02): `while true; println(i); global i += 1; end`, with `w` in `i`.
+--
+-- - `counts`: with fuel for `k` passes and `f` more, the machine writes the lines of `w`, `w + 1`, … (`k` of them, in order) and is at the loop's
+--   top again, with `f`.
+-- - `runs-out`: with fuel for `k` passes and four moves, which is just enough to print once more, it writes `k + 1` lines, and the fuel stops it.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌%◌, ◌<◌
+from native.Nat use add_assoc
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, int, bool, nothing, function
+from Rattle.ir.specs use CodeInfo, Stmt, atom, call, assign, to_global, rhs_atom, gotoifnot, goto, ret, ssa, literal, global, main
+from Rattle.eval.specs.Process use Process, Defs, Event, Gen, assigned, start_defs, write, stdout, printed, emit
+from Rattle.eval.specs.Builtins use call as builtin, printed_raw, print_all
+from Rattle.eval.specs.EvalIr use Machine, Result, State, Moved, going, stopped, out_of_fuel, move, with_process, s_run
+from Rattle.eval.specs.Lemmas.Machine use s_walk, s_run-stopped
+from Rattle.eval.specs.Lemmas.Agree use walk-run
+
+-- `while true; println(i); global i += 1; end`, as lowering gives it.
+abbrev pub UP : CodeInfo
+UP = record { code = [
+    gotoifnot (literal (bool true)) 10,
+    atom (global main (bytes "println")),
+    atom (global main (bytes "i")),
+    call [ ssa 2, ssa 3 ],
+    atom (global main (bytes "+")),
+    atom (global main (bytes "i")),
+    call [ ssa 5, ssa 6, literal (int 1) ],
+    assign (to_global main (bytes "i")) (rhs_atom (ssa 7)),
+    goto 1,
+    ret (literal nothing),
+  ]; slotnames = []; nargs = 0; isva = false; site = none }
+
+-- What `println` writes for the word `w`, and the words after it: `Int64`'s, so they wrap.
+abbrev pub line : ℕ → List ℕ
+line w = print_all (int w ∷ []) ++ (10 ∷ [])
+
+abbrev pub next_word : ℕ → ℕ
+next_word w = (w + 1) % 18446744073709551616
+
+abbrev pub lines : ℕ → ℕ → List Event
+lines w zero = []
+lines w (suc k) = write stdout (line w) ∷ lines (next_word w) k
+
+-- The word after `k` of them.
+abbrev pub later : ℕ → ℕ → ℕ
+later w zero = w
+later w (suc k) = later (next_word w) k
+
+lines-more : (w k : ℕ) → lines w k ++ (write stdout (line (later w k)) ∷ []) ≡ lines w (suc k)
+lines-more w zero = refl
+lines-more w (suc k) = ap (λ l. write stdout (line w) ∷ l) (lines-more (next_word w) k)
+
+-- ---- One pass
+
+abbrev pub V : Type 0
+V = Option Value
+
+abbrev pub with_i : ℕ → Gen → List Event → Process
+with_i w n t = record { globals = record { name = bytes "i"; kind = assigned (int w) } ∷ []; trace = t; defs = start_defs; bodies = none; heap = []; naming = n; excs = [] }
+
+-- At statement `at` with `fuel`, `w` in `i`, `t` written, and `a` to `j` in the frame.
+abbrev pub S : ℕ → ℕ → Process → (a b c d e f g h i j : V) → State
+S at fuel p a b c d e f g h i j = record { code = 0; pc = at; fuel = fuel; callers = [];
+  m = record { frame = record { slots = []; values = a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ j ∷ []; handlers = [] }; process = p; world = Defs.world start_defs } }
+
+abbrev PRINTLN : V
+PRINTLN = some (function 78 (bytes "println"))
+
+abbrev PLUS : V
+PLUS = some (function 54 (bytes "+"))
+
+-- What ends in a newline isn't empty, so it is written.
+print-ends : (text : List ℕ) (p : Process) → printed (text ++ (10 ∷ [])) p ≡ emit (write stdout (text ++ (10 ∷ []))) p
+print-ends [] p = refl
+print-ends (c ∷ text) p = refl
+
+mod _ (lim w : ℕ) (n : Gen) (t : List Event) (a b c d e f g h i j : V) where
+  -- The first four moves print.
+  prints : (fl : ℕ) → s_walk 4 lim UP none (S 1 (suc (suc (suc (suc fl)))) (with_i w n t) a b c d e f g h i j)
+      ≡ going (S 5 fl (with_i w n (t ++ (write stdout (line w) ∷ []))) a PRINTLN (some (int w)) (some nothing) e f g h i j)
+  unfolding builtin printed_raw
+  prints fl = ap (λ p. going (S 5 fl p a PRINTLN (some (int w)) (some nothing) e f g h i j)) (print-ends (print_all (int w ∷ [])) (with_i w n t))
+
+  -- The other five add one.
+  adds : (fl : ℕ) → s_walk 5 lim UP none (S 5 (suc (suc (suc (suc (suc fl))))) (with_i w n t) a b c d e f g h i j)
+      ≡ going (S 1 fl (with_i (next_word w) n t) a b c d PLUS (some (int w)) (some (int (next_word w))) h i j)
+  unfolding builtin printed_raw
+  adds fl = refl
+
+-- ---- Many
+
+-- **All that it prints, in order:** some passes on, it has written their lines and is at its top again.
+pub counts : (lim k f : ℕ) (w : ℕ) (n : Gen) (t : List Event) (a b c d e g h i j l : V)
+    → (a2 b2 c2 d2 e2 g2 h2 i2 j2 l2 : V) × (s_run lim UP none (S 1 (9 * k + f) (with_i w n t) a b c d e g h i j l)
+        ≡ s_run lim UP none (S 1 f (with_i (later w k) n (t ++ lines w k)) a2 b2 c2 d2 e2 g2 h2 i2 j2 l2))
+counts lim zero f w n t a b c d e g h i j l =
+  let fuel : 9 * 0 + f ≡ f = omega in
+  (a, b, c, d, e, g, h, i, j, l,
+    ap (λ f. s_run lim UP none (S 1 f (with_i w n t) a b c d e g h i j l)) fuel
+    ∙ ap (λ t. s_run lim UP none (S 1 f (with_i w n t) a b c d e g h i j l)) (sym (append-nil t)))
+counts lim (suc k) f w n t a b c d e g h i j l =
+  let more : ℕ = 9 * k + f in
+  let nine : 9 * suc k + f ≡ suc (suc (suc (suc (suc (suc (suc (suc (suc more)))))))) = omega in
+  let t2 = t ++ (write stdout (line w) ∷ []) in
+  let ih = counts lim k f (next_word w) n t2 a PRINTLN (some (int w)) (some nothing) PLUS (some (int w)) (some (int (next_word w))) i j l in
+  (ih.0, ih.1, ih.2, ih.3, ih.4, ih.5, ih.6, ih.7, ih.8, ih.9,
+    ap (λ f. s_run lim UP none (S 1 f (with_i w n t) a b c d e g h i j l)) nine
+    ∙ walk-run 4 lim UP none (S 1 (suc (suc (suc (suc (suc (suc (suc (suc (suc more))))))))) (with_i w n t) a b c d e g h i j l)
+        (S 5 (suc (suc (suc (suc (suc more))))) (with_i w n t2) a PRINTLN (some (int w)) (some nothing) e g h i j l) (prints lim w n t a b c d e g h i j l (suc (suc (suc (suc (suc more))))))
+    ∙ walk-run 5 lim UP none (S 5 (suc (suc (suc (suc (suc more))))) (with_i w n t2) a PRINTLN (some (int w)) (some nothing) e g h i j l)
+        (S 1 more (with_i (next_word w) n t2) a PRINTLN (some (int w)) (some nothing) PLUS (some (int w)) (some (int (next_word w))) i j l)
+        (adds lim w n t2 a PRINTLN (some (int w)) (some nothing) e g h i j l more)
+    ∙ ih.10
+    ∙ ap (λ t. s_run lim UP none (S 1 f (with_i (later (next_word w) k) n t) ih.0 ih.1 ih.2 ih.3 ih.4 ih.5 ih.6 ih.7 ih.8 ih.9))
+        (append_assoc t (write stdout (line w) ∷ []) (lines (next_word w) k)))
+
+-- **With fuel for `k` passes and four moves,** which print once more, the fuel stops it.
+pub runs-out : (lim k w : ℕ) (n : Gen) (t : List Event) (a b c d e g h i j l : V)
+    → (m : Machine) × (s_run lim UP none (S 1 (9 * k + 4) (with_i w n t) a b c d e g h i j l) ≡ (out_of_fuel, m)) × (Machine.process m ≡ with_i (later w k) n (t ++ lines w (suc k)))
+runs-out lim k w n t a b c d e g h i j l =
+  let r = counts lim k 4 w n t a b c d e g h i j l in
+  let w2 = later w k in
+  let t2 = t ++ lines w k in
+  let t3 = t2 ++ (write stdout (line w2) ∷ []) in
+  let last = S 5 0 (with_i w2 n t3) r.0 PRINTLN (some (int w2)) (some nothing) r.4 r.5 r.6 r.7 r.8 r.9 in
+  (State.m last,
+    r.10 ∙ walk-run 4 lim UP none (S 1 4 (with_i w2 n t2) r.0 r.1 r.2 r.3 r.4 r.5 r.6 r.7 r.8 r.9) last (prints lim w2 n t2 r.0 r.1 r.2 r.3 r.4 r.5 r.6 r.7 r.8 r.9 0)
+      ∙ s_run-stopped lim UP none last out_of_fuel (State.m last) refl,
+    ap (with_i w2 n) (append_assoc t (lines w k) (write stdout (line w2) ∷ []) ∙ ap (λ l. t ++ l) (lines-more w k)))
