@@ -48,6 +48,13 @@ fn is_throw""")],
         (EVAL, READ, "    let v = match reify(m.process.excs[n - 1].clone(), m.world, &m.process) {\n        Some(v) => v,\n        None => return Stepped::Fail(Exception::Unsupported),\n    };\n"),
         (EVAL, "        Some(v) => Exception::Raised(v),\n        None => Exception::ErrorException(b\"rethrow() not", "        Some(e) => e,\n        None => Exception::ErrorException(b\"rethrow() not"),
         (DRIVER, "fn type_name(v: &Value) -> Vec<u8> {\n    match v {", "fn type_name(e: &Exception) -> Vec<u8> {\n    let v = match e {\n        Exception::Raised(v) => v,\n        other => return other.type_name().to_vec(),\n    };\n    match v {")],
+    "LATE, with the throw's world beside it (no case is expected to see this)": [
+        (PROCESS, "    pub excs: Vec<Value>,", "    pub excs: Vec<(Exception, u64)>,"),
+        (EVAL, MADE, "    let v = match reify(e.clone(), m.world, &m.process) {\n        Some(_) => (e, m.world),"),
+        (EVAL, READ, "    let (e, w) = (m.process.excs[n - 1].0.clone(), m.process.excs[n - 1].1);\n    let v = match reify(e, w, &m.process) {\n        Some(v) => v,\n        None => return Stepped::Fail(Exception::Unsupported),\n    };\n"),
+        (EVAL, "        Some(v) => Exception::Raised(v),\n        None => Exception::ErrorException(b\"rethrow() not", "        Some((e, _)) => e,\n        None => Exception::ErrorException(b\"rethrow() not"),
+        (DRIVER, "fn type_name(v: &Value) -> Vec<u8> {\n    match v {", "fn type_name(e: &(Exception, u64)) -> Vec<u8> {\n    let v = match &e.0 {\n        Exception::Raised(v) => v,\n        other => return other.type_name().to_vec(),\n    };\n    match v {"),
+        (DRIVER, "        if a.1.excs[i] != b.1.excs[i] {", "        if (a.1.excs[i].0 != b.1.excs[i].0) | (a.1.excs[i].1 != b.1.excs[i].1) {")],
 }
 
 files = {f: pathlib.Path(f).read_text() for f in (EVAL, PROCESS, DRIVER)}
@@ -72,7 +79,7 @@ try:
             ran = subprocess.run([f"bazel-bin/{TARGET}/handlers_unproved"], capture_output=True, text=True, timeout=30)
             wrong = list(dict.fromkeys(line[6:] for line in ran.stdout.splitlines() if line.startswith("WRONG")))
             print(f"{name}: {'NOT SEEN' if ran.returncode == 0 else '; '.join(wrong) or f'exit {ran.returncode}'}", flush=True)
-            missed += ran.returncode == 0
+            missed += (ran.returncode == 0) != ("no case is expected" in name)
             if name.startswith("LATE"):
                 print("\n".join(l for l in ran.stdout.splitlines() if l.startswith("  recursion"))[:900])
         except subprocess.TimeoutExpired:
