@@ -148,9 +148,9 @@ class ProgramsTest(unittest.TestCase):
         return set().union(*(self.names(c) for c in tree.children))
 
     def parameter(self, tree):
-        """A parameter's name, under its default, `...` and annotation."""
+        """A parameter's name, under its default, `...`, annotation and `@nospecialize(…)` (#2077)."""
         while isinstance(tree, Node):
-            tree = tree.children[0]
+            tree = tree.children[1] if tree.head == "macrocall-p" else tree.children[0]
         return tree.text
 
     def definitions(self, tree):

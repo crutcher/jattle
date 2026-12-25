@@ -8,7 +8,7 @@ from native.List use length, take
 from native.Bool use eqb
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
 from std.Option use Option, some, none
-from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.List use List, [], ◌∷◌, ◌++◌, map, reverse
 from Rattle.ast.specs use Expr, Lit, spine
 from Rattle.ast.specs use bool as lit_bool, str as l_str, nothing as l_nothing, global_ref as e_global
 from Rattle.ast.specs use Span, literal_power, negative
@@ -337,6 +337,31 @@ ptype_of other = elim (core_type_expr other) [
   | none ↦ elim (curly_nodes curly_depth other) [ | some ns ↦ some (tcurly ns) | none ↦ none ]
 ]
 
+-- A macro's name: `@m`, or `Base.@m` (#2077; the annotation macros are read below, with docstrings).
+abbrev pub macro_name_of : Expr → Option (List ℕ)
+macro_name_of (e_sym t sp) = some t
+macro_name_of (e_app (e_app (e_head h sp) (e_sym b bs)) (e_quoted (e_sym t ts))) =
+  cond (same_head h (HeadToken Dot) && same b (bytes "Base")) (some t) none
+macro_name_of other = none
+
+-- `@nospecialize` and `@specialize`: with any arguments, a `meta` statement; on a parameter, the parameter
+-- (`unspec`).
+abbrev pub specialize_name : List ℕ → Bool
+specialize_name t = same t (bytes "@nospecialize") || same t (bytes "@specialize")
+
+-- A parameter under `@nospecialize` or `@specialize` is the parameter; `@nospecialize(x = v)`, a default,
+-- as the macro makes it (`kw`).
+abbrev pub as_kw : Expr → Expr
+as_kw (e_app (e_app (e_head h sp) l) r) = cond (same_head h (HeadToken Eq)) (e_app (e_app e_kw l) r) (e_app (e_app (e_head h sp) l) r)
+as_kw other = other
+
+abbrev pub specialize_macro : Expr → Bool
+specialize_macro m = elim (macro_name_of m) [ | some t ↦ specialize_name t | none ↦ false ]
+
+abbrev pub unspec : Expr → Expr
+unspec (e_app (e_app (e_head h sp) m) a) = cond (same_head h Macrocall && specialize_macro m) (as_kw a) (e_app (e_app (e_head h sp) m) a)
+unspec other = other
+
 -- A parameter: `x`, or `x::T` with `T` a name or a curly of names. Anything else (a keyword, varargs,
 -- another computed type) isn't supported yet; a default is the definition's (`def_args`, #739).
 abbrev pub param_typed : List Expr → Core
@@ -364,7 +389,7 @@ param_shape (e_head h sp) args = cond (same_head h (HeadToken ColonColon)) (para
 param_shape other args = bad
 
 abbrev pub param_of : Expr → Core
-param_of e = let (h, args) = spine e in param_shape h args
+param_of e = let (h, args) = spine (unspec e) in param_shape h args
 
 -- ---- Defaults (#739)
 
@@ -381,7 +406,7 @@ kw_shaped other = false
 
 abbrev pub has_default : List Expr → Bool
 has_default [] = false
-has_default (p ∷ ps) = kw_shaped p || has_default ps
+has_default (p ∷ ps) = kw_shaped (unspec p) || has_default ps
 
 -- A parameter as its name and type, for one that is a name or a typed name.
 abbrev pub pair_of : Core → Option (List ℕ × Option PType)
@@ -406,7 +431,7 @@ step_shape s h args = elim (pair_of (param_shape h args)) [
 
 abbrev pub scan : Scan → List Expr → Scan
 scan s [] = s
-scan s (p ∷ ps) = scan (step_shape s (spine p).0 (spine p).1) ps
+scan s (p ∷ ps) = scan (step_shape s (spine (unspec p)).0 (spine (unspec p)).1) ps
 
 abbrev pub req_param : List ℕ × Option PType → Core
 req_param x = param x.0 x.1
@@ -811,6 +836,135 @@ abbrev pub dot_of : (Expr → Core) → List Expr → Core
 dot_of d (a ∷ e_quoted (e_sym x _) ∷ []) = dot_name (d a) x
 dot_of d other = bad
 
+-- Whether a spine is rooted at head `h`: `h` applied to its arguments.
+abbrev pub doc_root : Head → Expr → Bool
+doc_root h (e_app f a) = doc_root h f
+doc_root h (e_head g sp) = same_head g h
+doc_root h other = false
+
+-- ---- Annotation macros (#2077)
+--
+-- Base's macros that only annotate code: in Julia they expand to `meta` forms (`@inline`, `@noinline`,
+-- `@nospecialize`, `@specialize`, `@propagate_inbounds`, `@constprop`, `@assume_effects`,
+-- `@nospecializeinfer`, `@_propagate_inbounds_meta`, `@_nospecializeinfer_meta`), or to `inbounds`
+-- around an expression (`@inbounds`). Their
+-- hints change no answer Julia gives except through undefined behaviour (an `@inbounds` index out of
+-- bounds, an `@assume_effects` that doesn't hold) or through `@boundscheck`, which they elide in code
+-- inlined under `@inbounds`. So lowering drops them: a definition or an expression they annotate is
+-- kept, and a hint alone is `nothing`, as a `meta` statement's value is. `@boundscheck` (and
+-- `@_boundscheck`) stays refused: whether its block runs depends on inlining, which Verne doesn't do
+-- (rc1 at `-O1` skips it under an inlining caller's `@inbounds`).
+
+-- `function f(x) … end`: a `function` with a body.
+abbrev pub fn_long : Expr → Bool
+fn_long (e_app (e_app (e_head g sp) s) b) = same_head g (HeadToken KwFunction)
+fn_long other = false
+
+-- A short definition's left side (`is_short_function_def`): a call, under `where`s and return types.
+abbrev pub lhs_sig : Expr → Bool
+lhs_sig (e_app (e_head g sp) x) =
+  same_head g Call || ((same_head g (HeadToken KwWhere) || same_head g (HeadToken ColonColon)) && lhs_sig x)
+lhs_sig (e_app f a) = lhs_sig f
+lhs_sig other = false
+
+-- `f(x) = …`.
+abbrev pub fn_short : Expr → Bool
+fn_short (e_app (e_app (e_head g sp) l) r) = same_head g (HeadToken Eq) && lhs_sig l
+fn_short other = false
+
+-- A function's definition, long, short or anonymous, as Julia's `is_function_def` reads it under macro
+-- calls (`unwrap_macrocalls`: a macro call's last argument).
+abbrev pub fn_def : Expr → Bool
+fn_def (e_app f a) = cond (doc_root Macrocall f) (fn_def a) (fn_long (e_app f a) || fn_short (e_app f a) || doc_root (HeadToken Arrow) f)
+fn_def other = false
+
+-- The effects' hints of `essentials.jl`, with no argument. Each is `_is_internal(__module__) && meta`: a
+-- `meta` statement in `Base`, but the value `false` in a program's `Main`, where Verne runs.
+abbrev pub purity_name : List ℕ → Bool
+purity_name t = same t (bytes "@_total_meta") || same t (bytes "@_foldable_meta") || same t (bytes "@_terminates_locally_meta")
+  || same t (bytes "@_terminates_globally_meta") || same t (bytes "@_terminates_globally_notaskstate_meta")
+  || same t (bytes "@_terminates_globally_noub_meta") || same t (bytes "@_effect_free_terminates_locally_meta")
+  || same t (bytes "@_nothrow_noub_meta") || same t (bytes "@_nothrow_meta") || same t (bytes "@_noub_meta")
+  || same t (bytes "@_notaskstate_meta") || same t (bytes "@_noub_if_noinbounds_meta")
+
+-- The other hints of `essentials.jl` with no argument, a `meta` statement anywhere.
+abbrev pub meta_name : List ℕ → Bool
+meta_name t = same t (bytes "@_propagate_inbounds_meta") || same t (bytes "@_nospecializeinfer_meta")
+
+-- `@constprop`'s setting, quoted or not.
+abbrev pub constprop_setting : Expr → Bool
+constprop_setting (e_sym t sp) = same t (bytes "aggressive") || same t (bytes "none")
+constprop_setting (e_quoted (e_sym t sp)) = same t (bytes "aggressive") || same t (bytes "none")
+constprop_setting other = false
+
+-- An effect `@assume_effects` takes (`compute_assumed_setting`), quoted or not, or negated, `!:nothrow`.
+abbrev pub effect_name : List ℕ → Bool
+effect_name t = same t (bytes "consistent") || same t (bytes "effect_free") || same t (bytes "nothrow")
+  || same t (bytes "terminates_globally") || same t (bytes "terminates_locally") || same t (bytes "notaskstate")
+  || same t (bytes "inaccessiblememonly") || same t (bytes "noub") || same t (bytes "noub_if_noinbounds")
+  || same t (bytes "foldable") || same t (bytes "removable") || same t (bytes "total")
+
+abbrev pub effect_setting : Expr → Bool
+effect_setting (e_sym t sp) = effect_name t
+effect_setting (e_quoted (e_sym t sp)) = effect_name t
+effect_setting (e_app (e_app (e_head h sp) (e_sym b bs)) a) = same_head h Call && same b (bytes "!") && effect_setting a
+effect_setting other = false
+
+-- `@assume_effects`'s arguments: effects, then anything (Julia refuses an effect it doesn't know).
+abbrev pub effects_ok : List Expr → Bool
+effects_ok [] = false
+effects_ok (x ∷ []) = true
+effects_ok (s ∷ x ∷ rest) = effect_setting s && effects_ok (x ∷ rest)
+
+abbrev pub first_of : List Expr → Option Expr
+first_of [] = none
+first_of (x ∷ rest) = some x
+
+abbrev pub last_of : List Expr → Option Expr
+last_of xs = first_of (reverse xs)
+
+-- What an annotation macro gives, by its arguments: 0, not one that lowering reads (or Julia's error at
+-- its expansion), so the macro call stays; 1, a hint alone, `nothing`; 2, its last argument, kept; 3,
+-- `false` (`purity_name`).
+abbrev pub inline_kind : List Expr → ℕ
+inline_kind [] = 1
+inline_kind (x ∷ []) = 2
+inline_kind other = 0
+
+-- A name or a literal: what isn't an `Expr` in Julia, which `@propagate_inbounds` gives back unchanged.
+abbrev pub atom_arg : Expr → Bool
+atom_arg (e_sym t sp) = true
+atom_arg (e_lit l sp) = true
+atom_arg other = false
+
+abbrev pub one_def : List Expr → ℕ
+one_def (x ∷ []) = cond (fn_def x || atom_arg x) 2 0
+one_def other = 0
+
+abbrev pub constprop_kind : List Expr → ℕ
+constprop_kind (s ∷ []) = cond (constprop_setting s) 1 0
+constprop_kind (s ∷ x ∷ []) = cond (constprop_setting s && fn_def x) 2 0
+constprop_kind other = 0
+
+-- `@assume_effects e… x`: on a definition, or a call site's expression, `x` kept; effects alone, a hint.
+abbrev pub effects_kind : List Expr → ℕ
+effects_kind xs = cond (effects_ok xs) (elim (last_of xs) [ | some x ↦ cond (fn_def x) 2 (cond (effect_setting x) 1 2) | none ↦ 0 ]) 0
+
+-- `@inline` and `@noinline` alone are hints; on a definition or any expression (a call site's, or
+-- `function f end`), the expression kept (JuliaLowering's `annotate_meta`, which 1.14 runs). `@inbounds x`
+-- is `x`. `@propagate_inbounds` and `@nospecializeinfer` take a definition, or give back a name or a
+-- literal (Julia's `pushmeta!` refuses any other expression).
+abbrev pub annot_kind : List ℕ → List Expr → ℕ
+annot_kind t xs =
+  cond (purity_name t) (cond (eqb (length xs) 0) 3 0)
+  (cond (meta_name t) (cond (eqb (length xs) 0) 1 0)
+  (cond (specialize_name t) 1
+  (cond (same t (bytes "@inline") || same t (bytes "@noinline")) (inline_kind xs)
+  (cond (same t (bytes "@inbounds")) (cond (eqb (length xs) 1) 2 0)
+  (cond (same t (bytes "@propagate_inbounds") || same t (bytes "@nospecializeinfer")) (one_def xs)
+  (cond (same t (bytes "@constprop")) (constprop_kind xs)
+  (cond (same t (bytes "@assume_effects")) (effects_kind xs) 0)))))))
+
 -- Docstrings (#2076). The parser makes `"…" x` the macro call `Core.@doc "…" x`, as JuliaSyntax does,
 -- and `@doc "…" x` is the same macro written out (no program can define a macro here, so `@doc` is
 -- Core's). Lowering keeps the documented expression and drops the text, as Core's `ignoredoc` does
@@ -819,12 +973,6 @@ dot_of d other = bad
 -- and gives `nothing` (in Julia with `Docs` loaded, a `Docs.Binding`, which Verne has no value for).
 -- Not yet: an interpolated docstring, whose parts Julia evaluates, and what Julia can't document
 -- (`"…" 1`, Julia's error), which stay the macro call that no evaluator runs.
-
--- Whether a spine is rooted at head `h`: `h` applied to its arguments.
-abbrev pub doc_root : Head → Expr → Bool
-doc_root h (e_app f a) = doc_root h f
-doc_root h (e_head g sp) = same_head g h
-doc_root h other = false
 
 -- Whether a macro's name is `@doc`: the parser's `Core.@doc`, or `@doc` written.
 abbrev pub doc_macro : Expr → Bool
@@ -903,9 +1051,10 @@ abbrev pub doc_eq : Expr → Bool
 doc_eq (e_app (e_app (e_head g sp) l) r) = same_head g (HeadToken Eq) && doc_lhs l
 doc_eq other = false
 
--- A definition that a docstring documents.
+-- A definition that a docstring documents; also one under annotation macros (`@inline f(x) = …`), which
+-- `Docs.docm` expands first (#2077).
 abbrev pub doc_defines : Expr → Bool
-doc_defines x = doc_kw x || doc_eq x
+doc_defines x = doc_kw x || doc_eq x || (doc_root Macrocall x && fn_def x)
 
 -- A macro call's documented expression, when it is a docstring that lowering supports: `@doc`, a string
 -- literal, and an expression documented alone or a definition.
@@ -913,10 +1062,35 @@ abbrev pub doc_target : List Expr → Option Expr
 doc_target (m ∷ s ∷ x ∷ []) = cond (doc_macro m && doc_text s && (doc_only x || doc_defines x)) (some x) none
 doc_target other = none
 
+-- An annotation macro's call, by `annot_kind` (#2077): kept, `nothing`, its last argument, or `false`.
+abbrev pub by_annot : (Expr → Core) → Head → List Expr → List Expr → ℕ → Core
+by_annot d h args xs k = cond (eqb k 1) (lit l_nothing)
+  (cond (eqb k 2) (elim (last_of xs) [ | some x ↦ d x | none ↦ bad ])
+  (cond (eqb k 3) (lit (lit_bool false)) (generic d h args)))
+
+-- The annotation macros that `Base` exports, which a program's `Main` sees by their bare names; the others
+-- (`@propagate_inbounds`, `@constprop`, `@assume_effects`, `@nospecializeinfer`, the `@_…_meta`s) only as
+-- `Base.@m`.
+abbrev pub exported_name : List ℕ → Bool
+exported_name t = same t (bytes "@inline") || same t (bytes "@noinline") || same t (bytes "@nospecialize")
+  || same t (bytes "@specialize") || same t (bytes "@inbounds")
+
+abbrev pub macro_seen : Expr → List ℕ → Bool
+macro_seen (e_sym s sp) t = exported_name t
+macro_seen other t = true
+
+abbrev pub annot_of : (Expr → Core) → Head → List Expr → Core
+annot_of d h (m ∷ xs) = elim (macro_name_of m) [
+  | some t ↦ by_annot d h (m ∷ xs) xs (cond (macro_seen m t) (annot_kind t xs) 0)
+  | none ↦ generic d h (m ∷ xs)
+]
+annot_of d h [] = generic d h []
+
 -- A macro call: a docstring, its expression kept (a definition) or `nothing` (a name or a signature),
--- the text dropped; any other, the head over its arguments, which no evaluator runs.
+-- the text dropped; an annotation macro (`annot_of`, #2077); any other, the head over its arguments,
+-- which no evaluator runs.
 abbrev pub macrocall_of : (Expr → Core) → Head → List Expr → Core
-macrocall_of d h args = elim (doc_target args) [ | some x ↦ cond (doc_only x) (lit l_nothing) (d x) | none ↦ generic d h args ]
+macrocall_of d h args = elim (doc_target args) [ | some x ↦ cond (doc_only x) (lit l_nothing) (d x) | none ↦ annot_of d h args ]
 
 -- `x = v`, a declaration, a loop, a `let`, a definition, implicit multiplication (`2c`, Julia's `*(2, c)`, #395),
 -- `a <: b` (a head of its own in the syntax, Julia's call `<:(a, b)`, #740), `where` (#1235), a curly

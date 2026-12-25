@@ -146,6 +146,16 @@ class SourceTest(unittest.TestCase):
                     ('(block (doc (string "D") (= x 1)))', 'begin\n    "D"\n    x = 1\nend'))
         self.refuses('(doc (string "D"))')
 
+    def test_macro_calls(self):
+        """Macro calls as JuliaSyntax reads them (#2077): arguments after spaces, or in brackets right after
+        the name, and a name qualified by a module."""
+        self.prints(("(macrocall (macro_name inline) (function-= (call f x) 1))", "@inline f(x) = 1"),
+                    ("(macrocall (. Base (macro_name propagate_inbounds)) (function-= (call f x) 1))",
+                     "Base.@propagate_inbounds f(x) = 1"),
+                    ("(function-= (call f (macrocall-p (macro_name nospecialize) x) y) 1)", "f(@nospecialize(x), y) = 1"),
+                    ("(function (call f x) (block (macrocall (macro_name inline)) x))", "function f(x)\n    @inline\n    x\nend"),
+                    ("(macrocall (macro_name noinline) (function (call f x) (block x)))", "@noinline function f(x)\n    x\nend"))
+
     def test_operators_called_by_name(self):
         self.prints(("(call + a b)", "+(a, b)"), ("(call | a)", "|(a)"), ("(call - (... a))", "-(a...)"),
                     ("(call f (& x))", "f(&x)"),

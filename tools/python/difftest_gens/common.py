@@ -851,6 +851,12 @@ DEF_FORMS = {
 }
 
 
+# Annotation macros on a definition, and hints alone in a body (#2077): lowering drops them.
+DEF_ANNOTATION_MACROS = ["(macrocall (macro_name inline) ?d)", "(macrocall (macro_name noinline) ?d)",
+                         "(macrocall (. Base (macro_name propagate_inbounds)) ?d)"]
+BODY_HINTS = ["(macrocall (macro_name inline))", "(macrocall (macro_name noinline))",
+              "(macrocall (. Base (macro_name _propagate_inbounds_meta)))"]
+
 # Docstrings' texts (#2076): any, since lowering drops them.
 DOC_TEXTS = ['"Doc."', '"Adds `x`."', '"f(x)\\n\\nTwice."']
 
@@ -999,6 +1005,9 @@ def gen_def_run_program(c):
             typed[-1] = T(annotated[-1]).fill(p=names[-1])
             accepts = [takes[:-1] + [each] * n for n in (1, 0, 2)]
             scope[-1] = (names[-1], "Tuple")
+        # Now and then a parameter under `@nospecialize`, which only hints (#2077).
+        typed = [T("(macrocall-p (macro_name nospecialize) ?p)").fill(p=x)
+                 if not (isinstance(x, Node) and x.head in ("=", "...")) and c.draw(5) == 5 else x for x in typed]
         sig = T("(call ?f ?params...)").fill(f=me, params=typed)
         gives = pick(c, ["Int", "Bool", "Int", "Bool", "Type", "Tuple"])
         k = c.draw(3)
@@ -1008,6 +1017,9 @@ def gen_def_run_program(c):
             # Mostly plain values, so that more calls have a method.
             body, gives = through_local(me, called, lambda s: value(astray(s)) if c.draw(3) else expr(s, 1, scope), scope)
         if k == 3:
+            if c.draw(4) == 4:
+                # A hint alone, first in the body (#2077).
+                body = [T(pick(c, BODY_HINTS)).fill()] + list(body)
             tree = T("(function ?sig (block ?body...))").fill(sig=sig, body=body)
         elif k == 0:
             tree = T("(function-= ?sig ?body)").fill(sig=sig, body=body)
@@ -1021,14 +1033,21 @@ def gen_def_run_program(c):
         signatures[me, tuple(annotated)] = [(me, a, gives) for a in accepts]
         return tree
 
-    def documented(tree):
-        """A definition, now and then with a docstring, whose text lowering drops (#2076)."""
-        return T("(doc (string ?s) ?d)").fill(s=atom(pick(c, DOC_TEXTS)), d=tree) if c.draw(3) == 3 else tree
+    def dressed(tree):
+        """A definition, now and then under an annotation macro (#2077), and now and then with a docstring
+        (#2076): lowering drops both. One draw decides both, a quarter each, so that the empty stream's
+        program stays short."""
+        k = c.draw(15)
+        if k >> 2 == 3:
+            tree = T(pick(c, DEF_ANNOTATION_MACROS)).fill(d=tree)
+        if k & 3 == 3:
+            tree = T("(doc (string ?s) ?d)").fill(s=atom(pick(c, DOC_TEXTS)), d=tree)
+        return tree
 
     # Now and then a global with a parameter's name.
     global_names = [n for n in ("a", "b") if c.draw(3) == 3]
     statements = [T("(= ?x ?v)").fill(x=n, v=value(pick(c, list(DEF_VALUES)))) for n in global_names]
-    statements += [documented(definition()) for _ in range(1 + c.draw(2))]
+    statements += [dressed(definition()) for _ in range(1 + c.draw(2))]
     # Now and then a docstring of a function's name or of a signature alone, which defines nothing (#2076).
     if c.draw(7) == 7:
         f, takes, _ = pick(c, able(None))
