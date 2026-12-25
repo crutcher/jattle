@@ -169,17 +169,21 @@ for (pi, p) in enumerate(progs)
     g = Dict{Symbol,Symbol}()
     all_ok = true
     for (si, s) in enumerate(stmts(ex))
+        # The kernel's `chk_top`: a top-level `x = e` has `e`'s type, checked under the declarations before
+        # it, and (re-)declares `x` with it from then on (`env_top`), unless it is `None`; any other statement
+        # is `chk`'s. The dump gives the declarations before the statement.
+        env = join(["$(k)=$(v)" for (k, v) in g], ",")
+        reason[] = nothing
         declaring = false
-        if s isa Expr && s.head === :(=) && s.args[1] isa Symbol && !haskey(g, s.args[1])
-            reason[] = nothing
+        if s isa Expr && s.head === :(=) && s.args[1] isa Symbol
             t = chk(s.args[2], g)
             t !== nothing && t !== :None && (g[s.args[1]] = t; declaring = true)
+        else
+            t = chk(s, g)
         end
         global nst += 1
         declaring && (global ndecl += 1)
-        reason[] = nothing
-        t = chk(s, g)
-        dumpio === nothing || println(dumpio, pi, "\t", si, "\t", join(["$(k)=$(v)" for (k, v) in g], ","), "\t", t === nothing ? "refused" : t)
+        dumpio === nothing || println(dumpio, pi, "\t", si, "\t", env, "\t", t === nothing ? "refused" : t)
         if t === nothing
             all_ok = false
             r = something(reason[], "?")
@@ -192,7 +196,7 @@ for (pi, p) in enumerate(progs)
     end
     all_ok && (global full += 1)
 end
-println("declaring statements (always accepted): $ndecl; the rest: $(acc - ndecl) of $(nst - ndecl) ($(round(100(acc-ndecl)/(nst-ndecl), digits=1))%)")
+println("top-level assignments that (re-)declare: $ndecl; the rest: $(acc - ndecl) of $(nst - ndecl) ($(round(100(acc-ndecl)/(nst-ndecl), digits=1))%)")
 dumpio === nothing || close(dumpio)
 println("programs: $np, statements: $nst, accepted: $acc ($(round(100acc/nst, digits=1))%), whole programs accepted: $full ($(round(100full/np, digits=1))%)")
 for (r, n) in sort(collect(reasons), by = x -> -x[2])[1:min(15, end)]

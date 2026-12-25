@@ -12,7 +12,9 @@ mod CheckSound ⦃this_target : ThisTarget⦄ where
 -- Where Julia's inference would conclude otherwise (Julia 1.14.0-rc1):
 --   - A global's type is its declaration in `g`, as `global n::Int64` gives Julia; an untyped global is
 --     `Any` to Julia's inference, so `g` is that declaration, not Julia's default.
---   - `x = e` is accepted only for `e` of `x`'s declared type; Julia converts to the declared type.
+--   - Inside a statement, `x = e` is accepted only for `e` of `x`'s declared type; Julia converts to the
+--     declared type. A top-level `x = e` (re-)declares `x` with `e`'s type from then on (`chk_top`,
+--     `env_top`, `top-sound`: layer 10), as an untyped global takes any value.
 --   - `a && b` wants `b : Bool`; Julia gives `Union{Bool, T}` for `b : T`, which the checker, having no
 --     unions, refuses.
 --   - A name is typed if declared, or if Base gives it a constant of a checked type (`nothing`, `Inf`,
@@ -112,9 +114,18 @@ abbrev pub covers : TyEnv → List e.Binding → Bool
 covers [] bs = true
 covers (d ∷ ds) bs = is_some (e.lookup d.0 bs) && covers ds bs
 
--- A state's globals are those `g` declares, each holding a value of its declared type.
+-- No two bindings share a name: `bind` keeps it so (`bind-uniq`), and a re-declaration needs it.
+abbrev pub unbound : Option Value → Bool
+unbound (some v) = false
+unbound none = true
+
+abbrev pub uniq : List e.Binding → Bool
+uniq [] = true
+uniq (b ∷ bs) = unbound (e.lookup (e.Binding.name b) bs) && uniq bs
+
+-- A state's globals are those `g` declares, each holding a value of its declared type, under distinct names.
 abbrev pub Typed : TyEnv → e.State → Type 0
-Typed g s = (typed g (e.State.globals s) ≡ true) × (covers g (e.State.globals s) ≡ true)
+Typed g s = (typed g (e.State.globals s) ≡ true) × (covers g (e.State.globals s) ≡ true) × (uniq (e.State.globals s) ≡ true)
 
 abbrev pub first_ty : List ℕ → Option Ty → Value → Bool
 first_ty n o v = elim o [ | some t ↦ has_ty t v | none ↦ false ]
@@ -233,13 +244,125 @@ bind-typed g (b ∷ rest) n t v h ht hv =
           (subst (λ c. (c && typed g (e.bind n v rest)) ≡ true) (psym hb) (bind-typed g rest n t v hr ht hv))
   ]
 
+pub same-refl : (a : List ℕ) → same a a ≡ true
+same-refl [] = refl
+same-refl (x ∷ xs) = grind (same-refl xs)
+
+pub same-flip : (a b : List ℕ) → same a b ≡ false → same b a ≡ false
+same-flip a b h =
+  elim (dec (same b a)) [
+    | inl hb ↦ absurd (false≢true (psym h ∙ subst (λ z. same a z ≡ true) (psym (same-eq b a hb)) (same-refl a)))
+    | inr hb ↦ hb
+  ]
+
+pub same-flip-true : (a b : List ℕ) → same a b ≡ true → same b a ≡ true
+same-flip-true a b h = subst (λ z. same z a ≡ true) (same-eq a b h) (same-refl a)
+
+pub unbound-none : (o : Option Value) → unbound o ≡ true → o ≡ none
+unbound-none (some v) h = absurd (false≢true h)
+unbound-none none h = refl
+
+-- A global set: another name's binding is as it was, and its own holds the value set.
+pub lookup-bind-other : (bs : List e.Binding) (n m : List ℕ) (v : Value) → same n m ≡ false → e.lookup m (e.bind n v bs) ≡ e.lookup m bs
+lookup-bind-other [] n m v h = subst (λ c. cond c (some v) none ≡ none) (psym h) refl
+lookup-bind-other (b ∷ rest) n m v h =
+  elim (dec (same (e.Binding.name b) n)) [
+    | inl hs ↦
+        let hm : same (e.Binding.name b) m ≡ false = subst (λ z. same z m ≡ false) (psym (same-eq (e.Binding.name b) n hs)) h in
+        subst (λ c. e.lookup m (cond c (record { name = e.Binding.name b; value = v } ∷ rest) (b ∷ e.bind n v rest)) ≡ e.lookup m (b ∷ rest)) (psym hs)
+          (subst (λ c. cond c (some v) (e.lookup m rest) ≡ cond c (some (e.Binding.value b)) (e.lookup m rest)) (psym hm) refl)
+    | inr hs ↦
+        subst (λ c. e.lookup m (cond c (record { name = e.Binding.name b; value = v } ∷ rest) (b ∷ e.bind n v rest)) ≡ e.lookup m (b ∷ rest)) (psym hs)
+          (ap (λ o. cond (same (e.Binding.name b) m) (some (e.Binding.value b)) o) (lookup-bind-other rest n m v h))
+  ]
+
+pub lookup-bind-same : (bs : List e.Binding) (n : List ℕ) (v : Value) → e.lookup n (e.bind n v bs) ≡ some v
+lookup-bind-same [] n v = subst (λ c. cond c (some v) none ≡ some v) (psym (same-refl n)) refl
+lookup-bind-same (b ∷ rest) n v =
+  elim (dec (same (e.Binding.name b) n)) [
+    | inl hs ↦
+        subst (λ c. e.lookup n (cond c (record { name = e.Binding.name b; value = v } ∷ rest) (b ∷ e.bind n v rest)) ≡ some v) (psym hs)
+          (subst (λ c. cond c (some v) (e.lookup n rest) ≡ some v) (psym hs) refl)
+    | inr hs ↦
+        subst (λ c. e.lookup n (cond c (record { name = e.Binding.name b; value = v } ∷ rest) (b ∷ e.bind n v rest)) ≡ some v) (psym hs)
+          (subst (λ c. cond c (some (e.Binding.value b)) (e.lookup n (e.bind n v rest)) ≡ some v) (psym hs) (lookup-bind-same rest n v))
+  ]
+
+-- `bind` replaces a binding or adds one at the end, so names stay distinct.
+pub bind-uniq : (bs : List e.Binding) (n : List ℕ) (v : Value) → uniq bs ≡ true → uniq (e.bind n v bs) ≡ true
+bind-uniq [] n v h = refl
+bind-uniq (b ∷ rest) n v h =
+  elim (dec (same (e.Binding.name b) n)) [
+    | inl hs ↦ subst (λ c. uniq (cond c (record { name = e.Binding.name b; value = v } ∷ rest) (b ∷ e.bind n v rest)) ≡ true) (psym hs) h
+    | inr hs ↦
+        let h1 = and-l (unbound (e.lookup (e.Binding.name b) rest)) (uniq rest) h in
+        let h2 = and-r (unbound (e.lookup (e.Binding.name b) rest)) (uniq rest) h in
+        subst (λ c. uniq (cond c (record { name = e.Binding.name b; value = v } ∷ rest) (b ∷ e.bind n v rest)) ≡ true) (psym hs)
+          (subst (λ o. (unbound o && uniq (e.bind n v rest)) ≡ true) (psym (lookup-bind-other rest n (e.Binding.name b) v (same-flip (e.Binding.name b) n hs)))
+            (subst (λ c. (c && uniq (e.bind n v rest)) ≡ true) (psym h1) (bind-uniq rest n v h2)))
+  ]
+
 pub set-typed : (g : TyEnv) (s : e.State) (n : List ℕ) (t : Ty) (v : Value) → Typed g s → ty_of g n ≡ some t → has_ty t v ≡ true
     → Typed g (e.set_global n v s)
 set-typed g s n t v hs ht hv =
-  (bind-typed g (e.State.globals s) n t v hs.0 ht hv, bind-covers g (e.State.globals s) n v hs.1)
+  (bind-typed g (e.State.globals s) n t v hs.0 ht hv, bind-covers g (e.State.globals s) n v hs.1, bind-uniq (e.State.globals s) n v hs.2)
 
 pub typed-globals : (g : TyEnv) (s s2 : e.State) → e.State.globals s2 ≡ e.State.globals s → Typed g s → Typed g s2
-typed-globals g s s2 eq hs = subst (λ gl. (typed g gl ≡ true) × (covers g gl ≡ true)) (psym eq) hs
+typed-globals g s s2 eq hs = subst (λ gl. (typed g gl ≡ true) × (covers g gl ≡ true) × (uniq gl ≡ true)) (psym eq) hs
+
+-- ---- Re-declaring a global (layer 10)
+
+-- Bindings that don't name `n` are typed by `g` with `n` declared again in front.
+pub typed-fresh : (g : TyEnv) (bs : List e.Binding) (n : List ℕ) (t : Ty) → typed g bs ≡ true → e.lookup n bs ≡ none
+    → typed ((n, t) ∷ g) bs ≡ true
+typed-fresh g [] n t h hl = refl
+typed-fresh g (b ∷ rest) n t h hl =
+  let hb = and-l (one_typed g (e.Binding.name b) (e.Binding.value b)) (typed g rest) h in
+  let hr = and-r (one_typed g (e.Binding.name b) (e.Binding.value b)) (typed g rest) h in
+  elim (dec (same (e.Binding.name b) n)) [
+    | inl hs ↦ absurd (none-some (e.Binding.value b) (psym (subst (λ c. cond c (some (e.Binding.value b)) (e.lookup n rest) ≡ none) hs hl)))
+    | inr hs ↦
+        let hl2 = subst (λ c. cond c (some (e.Binding.value b)) (e.lookup n rest) ≡ none) hs hl in
+        subst (λ c. (elim (cond c (some t) (ty_of g (e.Binding.name b))) [ | some u ↦ has_ty u (e.Binding.value b) | none ↦ false ] && typed ((n, t) ∷ g) rest) ≡ true)
+          (psym (same-flip (e.Binding.name b) n hs))
+          (subst (λ x. (x && typed ((n, t) ∷ g) rest) ≡ true) (psym hb) (typed-fresh g rest n t hr hl2))
+  ]
+
+-- `n` set to a value of `t`: every binding is typed by `g` with `n` declared `t` in front.
+pub bind-redecl : (g : TyEnv) (bs : List e.Binding) (n : List ℕ) (t : Ty) (v : Value) → typed g bs ≡ true → uniq bs ≡ true
+    → has_ty t v ≡ true → typed ((n, t) ∷ g) (e.bind n v bs) ≡ true
+bind-redecl g [] n t v h hq hv =
+  subst (λ c. (elim (cond c (some t) (ty_of g n)) [ | some u ↦ has_ty u v | none ↦ false ] && true) ≡ true) (psym (same-refl n))
+    (subst (λ x. (x && true) ≡ true) (psym hv) refl)
+bind-redecl g (b ∷ rest) n t v h hq hv =
+  let hb = and-l (one_typed g (e.Binding.name b) (e.Binding.value b)) (typed g rest) h in
+  let hr = and-r (one_typed g (e.Binding.name b) (e.Binding.value b)) (typed g rest) h in
+  let hu1 = and-l (unbound (e.lookup (e.Binding.name b) rest)) (uniq rest) hq in
+  let hu2 = and-r (unbound (e.lookup (e.Binding.name b) rest)) (uniq rest) hq in
+  elim (dec (same (e.Binding.name b) n)) [
+    | inl hs ↦
+        let fresh : e.lookup n rest ≡ none =
+          subst (λ z. e.lookup z rest ≡ none) (same-eq (e.Binding.name b) n hs) (unbound-none (e.lookup (e.Binding.name b) rest) hu1) in
+        subst (λ c. typed ((n, t) ∷ g) (cond c (record { name = e.Binding.name b; value = v } ∷ rest) (b ∷ e.bind n v rest)) ≡ true) (psym hs)
+          (subst (λ c. (elim (cond c (some t) (ty_of g (e.Binding.name b))) [ | some u ↦ has_ty u v | none ↦ false ] && typed ((n, t) ∷ g) rest) ≡ true)
+            (psym (same-flip-true (e.Binding.name b) n hs))
+            (subst (λ x. (x && typed ((n, t) ∷ g) rest) ≡ true) (psym hv) (typed-fresh g rest n t hr fresh)))
+    | inr hs ↦
+        subst (λ c. typed ((n, t) ∷ g) (cond c (record { name = e.Binding.name b; value = v } ∷ rest) (b ∷ e.bind n v rest)) ≡ true) (psym hs)
+          (subst (λ c. (elim (cond c (some t) (ty_of g (e.Binding.name b))) [ | some u ↦ has_ty u (e.Binding.value b) | none ↦ false ] && typed ((n, t) ∷ g) (e.bind n v rest)) ≡ true)
+            (psym (same-flip (e.Binding.name b) n hs))
+            (subst (λ x. (x && typed ((n, t) ∷ g) (e.bind n v rest)) ≡ true) (psym hb) (bind-redecl g rest n t v hr hu2 hv)))
+  ]
+
+-- **Re-declaration.** A state `g` types, with `n` set to a value of `t`, is typed by `g` with `n` declared
+-- `t` in front: what a top-level `x = e` leaves (`top-assign-sound`).
+pub redecl-typed : (g : TyEnv) (s : e.State) (n : List ℕ) (t : Ty) (v : Value) → Typed g s → has_ty t v ≡ true
+    → Typed ((n, t) ∷ g) (e.set_global n v s)
+redecl-typed g s n t v hs hv =
+  (bind-redecl g (e.State.globals s) n t v hs.0 hs.2 hv,
+   subst (λ o. (is_some o && covers g (e.bind n v (e.State.globals s))) ≡ true) (psym (lookup-bind-same (e.State.globals s) n v))
+     (bind-covers g (e.State.globals s) n v hs.1),
+   bind-uniq (e.State.globals s) n v hs.2)
 
 -- ---- What soundness claims of a step
 
@@ -989,6 +1112,95 @@ chk-sound g (suc n) (suc f) le (app x a) t s hc hs =
     (λ h hn. node-sound g (chk n g) (e.eval f) (chk-sound g n f (grind (le))) h (app x a) t s hn hs)
 chk-sound g (suc n) (suc f) le other t s hc hs = absurd (none-some t hc)
 
+-- ---- A top-level statement, and the declarations after it (layer 10)
+
+-- A top-level `x = e`: `e`'s type, whatever `x` was declared; `x` takes it from then on (`assign_env`), unless
+-- it is `tnone`, which throws before `x` is set. Inside a statement, `x = e` still wants `x`'s declared type
+-- (`chk_assign`): what a branch leaves would need a join (#2127's option 1b).
+abbrev pub top_assign : (Expr → Option Ty) → Expr → Option Ty
+top_assign ck (app (app (head h sp) (sym n sp2)) x) = ck x
+top_assign ck other = none
+
+abbrev pub assign_env : TyEnv → (Expr → Option Ty) → Expr → TyEnv
+assign_env g ck (app (app (head h sp) (sym n sp2)) x) = elim (ck x) [ | some u ↦ cond (is_none u) g ((n, u) ∷ g) | none ↦ g ]
+assign_env g ck other = g
+
+pub top-assign-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
+    → (x : Expr) (t : Ty) (s : e.State) → top_assign ck x ≡ some t → Typed g s → Res (assign_env g ck x) t (e.assign ev x s)
+top-assign-sound g ck ev sd (app (app (head h sp) (sym n sp2)) x) t s hc hs =
+  subst (λ o. Res (elim o [ | some u ↦ cond (is_none u) g ((n, u) ∷ g) | none ↦ g ]) t (e.assign ev (app (app (head h sp) (sym n sp2)) x) s)) (psym hc)
+    (elim (dec (is_none t)) [
+      | inl hn ↦
+          subst (λ b. Res (cond b g ((n, t) ∷ g)) t (e.assign ev (app (app (head h sp) (sym n sp2)) x) s)) (psym hn)
+            (res-none g (ev x s) (ValTy g t) (λ v s1. (ok v, e.set_global n v s1)) (subst (λ u. Res g u (ev x s)) (is-none t hn) (sd x t s hc hs)))
+      | inr hn ↦
+          subst (λ b. Res (cond b g ((n, t) ∷ g)) t (e.assign ev (app (app (head h sp) (sym n sp2)) x) s)) (psym hn)
+            (res-bind (ValTy g t) (ValTy ((n, t) ∷ g) t) (ev x s) (λ v s1. (ok v, e.set_global n v s1)) (sd x t s hc hs)
+              (λ v s1 q. (q.0, redecl-typed g s1 n t v q.1 q.0)))
+    ])
+top-assign-sound g ck ev sd other t s hc hs = absurd (none-some t hc)
+
+-- A step's claim, under the declarations that branch leaves.
+pub res-cond2 : (t : Ty) (b : Bool) (X Y : Option Ty) (G1 G2 : TyEnv) (A B : Outcome × e.State)
+    → (X ≡ some t → Res G1 t A) → (Y ≡ some t → Res G2 t B) → cond b X Y ≡ some t → Res (cond b G1 G2) t (cond b A B)
+res-cond2 t true X Y G1 G2 A B ha hb h = ha h
+res-cond2 t false X Y G1 G2 A B ha hb h = hb h
+
+-- A top-level node, by its head, as `chk_node` but for `x = e`.
+abbrev pub top_node : TyEnv → (Expr → Option Ty) → Head → Expr → Option Ty
+top_node g ck h x =
+  cond (same_head h Toplevel || same_head h Block) (chk_seq ck x) (
+  cond (same_head h Call) (chk_call g ck x) (
+  cond (same_head h Comparison) (chk_cmp ck x) (
+  cond (same_head h (HeadToken Eq)) (top_assign ck x) (
+  cond (same_head h (HeadToken AmpAmp)) (chk_short ck x) (
+  cond (same_head h (HeadToken BarBar)) (chk_short ck x) none)))))
+
+abbrev pub env_node : TyEnv → (Expr → Option Ty) → Head → Expr → TyEnv
+env_node g ck h x =
+  cond (same_head h Toplevel || same_head h Block) g (
+  cond (same_head h Call) g (
+  cond (same_head h Comparison) g (
+  cond (same_head h (HeadToken Eq)) (assign_env g ck x) g)))
+
+pub top-node-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
+    → (h : Head) (x : Expr) (t : Ty) (s : e.State) → top_node g ck h x ≡ some t → Typed g s → Res (env_node g ck h x) t (e.node ev h x s)
+top-node-sound g ck ev sd h x t s hc hs =
+  res-cond2 t (same_head h Toplevel || same_head h Block) _ _ _ _ _ _ (λ h1. seq-sound g ck ev sd x t s h1 hs) (λ h1.
+  res-cond2 t (same_head h Call) _ _ _ _ _ _ (λ h2. res-power g t (literal_power x) s (e.call ev x s) (call-sound g ck ev sd x t s h2 hs)) (λ h2.
+  res-cond2 t (same_head h Comparison) _ _ _ _ _ _ (λ h3. cmp-sound g ck ev sd x t s h3 hs) (λ h3.
+  res-cond2 t (same_head h (HeadToken Eq)) _ _ _ _ _ _ (λ h4. top-assign-sound g ck ev sd x t s h4 hs) (λ h4.
+  res-cond g t (same_head h (HeadToken AmpAmp)) _ _ _ _ (λ h5. short-sound g ck ev sd true x t s h5 hs) (λ h5.
+  res-cond g t (same_head h (HeadToken BarBar)) _ _ _ _ (λ h6. short-sound g ck ev sd false x t s h6 hs) (λ h6. absurd (none-some t h6)) h5) h4) h3) h2) h1) hc
+
+-- A top-level statement's type (`chk`'s, but a top-level `x = e` re-declares `x`), and the declarations after it.
+abbrev pub chk_top : ℕ → TyEnv → Expr → Option Ty
+chk_top (suc n) g (app f a) = elim (e.head_of f) [ | none ↦ none | some h ↦ top_node g (chk n g) h (app f a) ]
+chk_top n g x = chk n g x
+
+abbrev pub env_top : ℕ → TyEnv → Expr → TyEnv
+env_top (suc n) g (app f a) = elim (e.head_of f) [ | none ↦ g | some h ↦ env_node g (chk n g) h (app f a) ]
+env_top n g x = g
+
+pub top-head : (g : TyEnv) (t : Ty) (s : e.State) (o : Option Head) (C : Head → Option Ty) (E : Head → TyEnv) (N : Head → Outcome × e.State)
+    → elim o [ | none ↦ none | some h ↦ C h ] ≡ some t → ((h : Head) → C h ≡ some t → Res (E h) t (N h))
+    → Res (elim o [ | none ↦ g | some h ↦ E h ]) t (elim o [ | none ↦ (thrown unsupported, s) | some h ↦ N h ])
+top-head g t s none C E N hc k = absurd (none-some t hc)
+top-head g t s (some h) C E N hc k = k h hc
+
+-- **A top-level statement.** Accepted by `chk_top` with nesting `n` and run with fuel `f ≥ n` from a state
+-- `g` types, it gives a value of its type and a state typed by the declarations after it (`env_top`), or
+-- throws, but never `StackOverflowError`. A program's statements so run under `g₀, g₁, …`, each the `env_top`
+-- of the one before.
+pub top-sound : (g : TyEnv) (n f : ℕ) → n ≤ f → (x : Expr) (t : Ty) (s : e.State) → chk_top n g x ≡ some t → Typed g s
+    → Res (env_top n g x) t (e.eval f x s)
+top-sound g zero f le x t s hc hs = absurd (none-some t hc)
+top-sound g (suc n) zero le x t s hc hs = absurd (grind (le))
+top-sound g (suc n) (suc f) le (app x a) t s hc hs =
+  top-head g t s (e.head_of x) (λ h. top_node g (chk n g) h (app x a)) (λ h. env_node g (chk n g) h (app x a)) (λ h. e.node (e.eval f) h (app x a) s) hc
+    (λ h hn. top-node-sound g (chk n g) (e.eval f) (chk-sound g n f (grind (le))) h (app x a) t s hn hs)
+top-sound g (suc n) (suc f) le x t s hc hs = chk-sound g (suc n) (suc f) le x t s hc hs
+
 -- ---- What it gives the binary
 
 -- A step that `eval` types, and that runs as `eval` ran: a claim it goes on names a value of the type.
@@ -1028,7 +1240,7 @@ abbrev pub g_n : TyEnv
 g_n = (bytes "n", tint) ∷ []
 
 pub typed-S : (w : ℕ) → Typed g_n (S w)
-typed-S w = (refl, refl)
+typed-S w = (refl, refl, refl)
 
 pub greater-checks : chk 4 g_n stmt ≡ some tbool
 unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand
@@ -1117,3 +1329,22 @@ andint_stmt = elim (flat (ast.spine (program_of (bytes "n && true\n"))).1) [ | [
 pub and-throws : chk 4 g_n andint_stmt ≡ some tnone
 unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand Rattle.eval.specs.BaseNames.is_base_export
 and-throws = refl
+
+-- ---- Re-declaring (layer 10)
+
+-- `n = true` at the top level, with `n` declared `Int64`: a `Bool`, and `n` is declared `Bool` from then on;
+-- inside a statement the same assignment is refused.
+abbrev pub redecl_stmt : Expr
+redecl_stmt = elim (flat (ast.spine (program_of (bytes "n = true\n"))).1) [ | [] ↦ kw | x ∷ rest ↦ x ]
+
+pub redecl-checks : chk_top 4 g_n redecl_stmt ≡ some tbool
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand Rattle.eval.specs.BaseNames.is_base_export
+redecl-checks = refl
+
+pub redecl-env : env_top 4 g_n redecl_stmt ≡ (bytes "n", tbool) ∷ g_n
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand Rattle.eval.specs.BaseNames.is_base_export
+redecl-env = refl
+
+pub redecl-inner : chk 4 g_n redecl_stmt ≡ none
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand Rattle.eval.specs.BaseNames.is_base_export
+redecl-inner = refl
