@@ -3,12 +3,18 @@
     python3 -m unittest discover -s tools/python -p '*_test.py'
 """
 
-import unittest
-
+import argparse
+import contextlib
+import io
 import pathlib
 import tempfile
+import unittest
+from unittest import mock
 
-from mutants import all_mutants, code_lines, crate_sources, mutants_of, read_known, stale_known
+import mutants
+
+from mutants import (all_mutants, changed_crates, classify, code_lines, commit_seed, crate_sources, mutants_of, pick,
+                     read_known, stale_known)
 
 SOURCE = """\
 //! A crate.
@@ -107,6 +113,93 @@ class KnownTest(unittest.TestCase):
 
     def test_a_missing_file_lists_nothing(self):
         self.assertEqual(read_known(pathlib.Path("/nonexistent/x.txt")), {})
+
+
+
+class SampleTest(unittest.TestCase):
+    """Presubmit's sample (#117): which crates, which mutants, and what fails."""
+
+    DIRS = {"nat": pathlib.PurePosixPath("crates/math/nat"),
+            "bigint": pathlib.PurePosixPath("crates/math/bigint"),
+            "show": pathlib.PurePosixPath("crates/rattle/show")}
+
+    def test_a_crate_changes_with_any_file_under_it(self):
+        paths = ["crates/math/nat/src/lib.rt", "crates/math/nat/laws/src/lib.rt", "crates/rattle/show/README.md",
+                 "tools/python/mutants.py"]
+        self.assertEqual(changed_crates(paths, self.DIRS), ["nat", "show"])
+
+    def test_a_known_survivors_file_changes_its_crate(self):
+        self.assertEqual(changed_crates(["tests/mutants/bigint.txt"], self.DIRS), ["bigint"])
+        self.assertEqual(changed_crates(["tests/mutants/gone.txt", "tests/mutants/README.md"], self.DIRS), [])
+
+    def test_a_prefix_is_not_a_directory(self):
+        self.assertEqual(changed_crates(["crates/math/natural/src/lib.rt", "crates/math/nat"], self.DIRS), [])
+
+    def test_the_seed_is_the_commits(self):
+        self.assertEqual(commit_seed("cba0d8e8" + "0" * 32), 0xcba0d8e8)
+        self.assertEqual(commit_seed("cba0d8e8" + "f" * 32), commit_seed("cba0d8e8" + "0" * 32))
+
+    def test_a_sample_is_reproducible_and_in_source_order(self):
+        mutants = [(i, "op", str(i)) for i in range(100)]
+        a = pick(mutants, 4, 0xcba0d8e8)
+        self.assertEqual(a, pick(mutants, 4, 0xcba0d8e8))
+        self.assertEqual(len(a), 4)
+        self.assertEqual(a, sorted(a))
+        self.assertNotEqual(a, pick(mutants, 4, 0xb162dac5))
+
+    def test_a_small_crate_is_sampled_whole(self):
+        mutants = [(i, "op", str(i)) for i in range(3)]
+        self.assertEqual(pick(mutants, 4, 7), mutants)
+
+    def test_only_an_unlisted_survivor_survives(self):
+        self.assertEqual(classify("survived", False), ("survived", False))
+        self.assertEqual(classify("survived", True), ("equivalent", False))
+        self.assertEqual(classify("killed", True), ("killed", True))
+        self.assertEqual(classify("killed", False), ("killed", False))
+        self.assertEqual(classify("timeout", True), ("timeout", False))
+
+
+class SampleChangedTest(unittest.TestCase):
+    """`--changed` end to end, in a scratch root, with every build passing: so each mutant survives."""
+
+    CRATE = "pub fn inc(x: u64) -> u64\n{\n    let y = x + 1;\n    y\n}\n"
+
+    def run_sample(self, known):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            for name in ["one", "two"]:
+                (root / "crates/g" / name / "src").mkdir(parents=True)
+                (root / "crates/g" / name / "src/lib.rt").write_text(self.CRATE)
+            (root / "tests/mutants").mkdir(parents=True)
+            if known is not None:
+                (root / "tests/mutants/one.txt").write_text(known)
+            dirs = {n: pathlib.PurePosixPath(f"crates/g/{n}") for n in ["one", "two"]}
+            args = argparse.Namespace(changed="main", seed=5, count=4, budget=60, timeout=10, no_tests=True, test=[])
+            out = io.StringIO()
+            with mock.patch.multiple(mutants, ROOT=root, crate_dirs=lambda: dirs, crate_path=lambda n: str(dirs[n]),
+                                     label=lambda n: f"//{dirs[n]}:{n}", build=lambda *a: "survived",
+                                     changed_paths=lambda base: ["crates/g/one/src/lib.rt", "crates/g/two/README.md"]), \
+                    contextlib.redirect_stdout(out):
+                code = mutants.sample_changed(args)
+            self.assertEqual((root / "crates/g/one/src/lib.rt").read_text(), self.CRATE)
+            return code, out.getvalue()
+
+    def test_an_unlisted_survivor_fails_and_says_how_to_record_it(self):
+        code, out = self.run_sample("plus-to-minus | let y = x - 1; | the same here\n")
+        self.assertEqual(code, 1)
+        self.assertIn("equivalent crates/g/one/src/lib.rt:3: plus-to-minus", out)
+        self.assertIn("would be listed as: literal-plus-one | let y = x + 2; | WHY", out)
+        self.assertIn("two: skipped, since it has no recorded run", out)
+
+    def test_listed_survivors_pass(self):
+        code, out = self.run_sample("plus-to-minus | let y = x - 1; | same\nliteral-plus-one | let y = x + 2; | same\n")
+        self.assertEqual(code, 0, out)
+        self.assertIn("2 crate(s) changed since main, 1 sampled", out)
+
+    def test_a_crate_with_no_recorded_run_is_skipped(self):
+        code, out = self.run_sample(None)
+        self.assertEqual(code, 0, out)
+        self.assertIn("0 sampled", out)
 
 
 if __name__ == "__main__":
