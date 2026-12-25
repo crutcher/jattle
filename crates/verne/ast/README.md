@@ -24,7 +24,7 @@ lists them).
 
 | File | What it defines |
 |---|---|
-| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `negative` and `literal_power`, whether an expression is a power by a negative literal (`x^-1`, `x ^= -1`), which Julia lowers as `Base.literal_pow`'s (#940); `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, the head table (#296: `Rule`, one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows; `rule_of`, every head's rule; `rewrite`, and `inner_expr` by it; the rows: `Row`, `row_of`, `fix_args` with `coalesce` and `in_parens`, `reorder` with `gather`; the rewrites of calls, #296 layer 3: `call_rule` with `prime_of`, `split_do`, `with_do` and `call_head`, `juxtapose`, `op_eq`'s dotted names, `dot_ops`; names and definitions, layer 4: `macro_leaf`, `macro_name`, `lone_arg`, `module_expr`, `scope_decl` with `rehead`, `unquote_all`, `where_expr`; by the first child, `first_of` and `or_self`: `arrow_expr` with `arrow_left`, `function_expr` with `anon_sig`, `catch_expr`, `try_expr` with `try_parts` and `try_tail`, and `cmd_fix` with `uncmd`), the M5 rules (`op_eq`, `first_arg` with `first_rule`: `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), strings and characters (#70: `str_or`, `char_or`, `is_raw`, and `_string_to_Expr`'s `is_str`, `join2`, `glue`, `join_go`, `join_strs`, `string_of`), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
+| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `negative` and `literal_power`, whether an expression is a power by a negative literal (`x^-1`, `x ^= -1`), which Julia lowers as `Base.literal_pow`'s (#940); `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, the head table (#296: `Rule`, one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows; `rule_of`, every head's rule; `rewrite`, and `inner_expr` by it; the rows: `Row`, `row_of`, `fix_args` with `coalesce` and `in_parens`, `reorder` with `gather`; the rewrites of calls, #296 layer 3: `call_rule` with `prime_of`, `split_do`, `with_do` and `call_head`, `juxtapose`, `op_eq`'s dotted names, `dot_ops`; names and definitions, layer 4: `macro_leaf`, `macro_name`, `lone_arg`, `module_expr`, `scope_decl` with `rehead`, `unquote_all`, `where_expr`; by the first child, `first_of` and `or_self`: `arrow_expr` with `arrow_left`, `function_expr` with `anon_sig`, `catch_expr`, `try_expr` with `try_parts` and `try_tail`, and `cmd_fix` with `uncmd`; generators and n-d arrays, layer 5: `gen_rule` with `gen_nest`, `gen_step` and `iter_specs`, `filter_expr`, `ncat_rule` with `dim_expr` and `dim_at`), the M5 rules (`op_eq`, `first_arg` with `first_rule`: `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), strings and characters (#70: `str_or`, `char_or`, `is_raw`, and `_string_to_Expr`'s `is_str`, `join2`, `glue`, `join_go`, `join_strs`, `string_of`), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
 
 The conversion is a stack machine over the postorder, and an inner node is built by its head's rule
 in one table (#296): `rule_of` gives each head a `Rule`, and `rewrite` applies it. The survey on #296
@@ -96,6 +96,17 @@ is the string it holds when the macro's first child is its `CmdMacroName` (`cmd_
 through a dotted name, ``A.c`a` ``, Julia keeps its `@cmd` call, a `GlobalRef` (layer 6). `x' = 1` keeps its body out of a block,
 as `_node_to_expr` does for an adjoint signature (`short_fn`).
 
+Generators and n-d arrays (#296 layer 5): a `generator`, which the green tree keeps flat (its body,
+then an `iteration` or a `filter` for each `for`), is rebuilt nested as `_node_to_expr` does: a
+`generator` for each `for`, the last innermost, over what the later `for`s made and the `for`'s specs,
+and a `flatten` (a `Named` head, as no green node is one) around each but the innermost:
+`(x for a in A for b in B)` is `(flatten (generator (generator x (= b B)) (= a A)))` (`gen_rule`,
+`gen_nest`, `gen_step`). An `iteration`'s specs are spliced, each as `=` (`iter_specs`, by `retag`,
+`_append_iterspec!`); a `filter` stays one argument, its condition first and then its iteration's
+specs, `(filter c (= a A))` (`filter_expr`). `ncat` and `nrow` hold their dimension, the node's
+numeric flags as an `Int`, first, and `typed_ncat` second, after its type: `[1 2;;; 3 4]` is
+`(ncat 3 (row 1 2) (row 3 4))` (`ncat_rule`, `dim_expr`, `dim_at`).
+
 The rules for M5's heads (#332), from `_node_to_expr`: `a ? b : c` is `(if a b c)`; `x += y`, whose
 green node is `op=` over `x`, `+` and `y`, is `(+= x y)`, a `Named` head, and an `op=` over its
 operator alone (`:+=`) is the symbol `+=`; a `DotsIdentifier` (`..` or `...` as a name) is its symbol; a `for`'s iteration specs
@@ -125,12 +136,13 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   blocks lifted (also as another call's last argument) and an `->` argument left alone; and names
   and definitions (`names_and_definitions`): macro names, `var`, `module`, `local`/`global`, `import`
   paths, `where`, `->`'s argument shapes, `function (xs...)`, `x' = 1` and `try` with each set of
-  clauses.
+  clauses; and generators and n-d arrays (`generators_and_arrays`): one `for` and several, specs
+  spliced, `filter`s, comprehensions, and the dimension of `ncat`, `nrow` and `typed_ncat`.
 - **Proofs:** `to_expr` returns exactly `specs.to_expr`, given that the leaves fit in the source
   (every parse's do, #282). Total. `proofs/Rows.antt` proves the rows' loops (`fix_args`, `reorder`'s walk back from the end, `apply_all`). `proofs/Stack.antt` relates the `Vec` stacks to the spec's lists
   (`pop-rev`, `snoc-rev`). Eight planted bugs were refused when it was written; eight more for M5's
   heads (`proofs/Heads.antt`), and five for spines (#348); four for `->`, `catch` and `try` (#296
-  layer 4).
+  layer 4). `proofs/Generators.antt` proves `gen_nest`'s loop and `gen_node`'s body (#296 layer 5).
 - **Spans (#360):** a node's head carries the node's byte range, from the green tree: an inner node's
   is `inner_span`, from the byte after its subtree back by its width. A `struct` (#740, `struct_expr`) is Julia's
   `Expr(:struct, mutable, name, body)`: JuliaSyntax's mutable flag a literal first, with the node's span. A head a rewrite makes (`to_eq`,
@@ -139,16 +151,19 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   flag) is `=`, its body in a block unless it is one, as `node_to_expr` makes it. `lower`'s test
   `heads_carry_source_spans` checks statements', a call's and leaves'. A leaf (`lit`, `sym`) carries its own bytes' span (`leaf_span_of`); a name a rewrite makes (`op_eq`'s `+=`, `dots_name`'s) its node's.
 - **The differential test:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `ast` runs
-  [`driver`](driver) on programs (`astprog`), a fifth each: heads with rows (`argsprog`, #296: calls,
+  [`driver`](driver) on programs (`astprog`), a seventh each: heads with rows (`argsprog`, #296: calls,
   `ref`, `curly`, `tuple`, `vect` and `braces` with `=` arguments and nested `parameters`), the
   rewrites of calls (`callprog`, #296 layer 3: `dotcall`s, postfix `'` and `'ᵀ`, `2x`, `.op=`,
   dotted comparisons, `.` first in a call or `curly` with and without parentheses, `do` blocks after
   calls, with `parameters` and inside another call), names and definitions (`nameprog`, layer 4: macro
   calls with and without parentheses and `do`, `var"…"`, `module`, `local` and `global` with `const`
   or a tuple, `import` and `using` paths, `where` with braces, `->` with each shape of arguments,
-  `function (xs...)` with and without a trailing comma, and `try` with each set of clauses), function definitions (`defprog`, #656: long and
+  `function (xs...)` with and without a trailing comma, and `try` with each set of clauses), generators
+  and n-d arrays (`genprog`, layer 5: generators and comprehensions, bare, in brackets, typed and as a
+  call's argument, with one to three `for`s of one or two specs, `if`s, and `ncat`, `nrow` and
+  `typed_ncat` from runs of `;` of each depth), function definitions (`defprog`, #656: long and
   short forms, `function f end`, annotated arguments, a return type, `return`, `(+)(x)`; and type
-  definitions, #740: `abstract type`, `struct` and `mutable struct`), a fifth each; string and character literals another fifth (`gen_string_program`, #70: strings
+  definitions, #740: `abstract type`, `struct` and `mutable struct`); string and character literals (`gen_string_program`, #70: strings
   dense with escapes, good and bad, triple-quoted ones indented, a backslash before a newline,
   interpolations of names and calls, and characters); and the rest
   `m5prog`: half M4's (`m4expr`: numbers with and without signs,
