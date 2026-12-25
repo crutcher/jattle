@@ -17,8 +17,8 @@ To run it again (`RUNS` holds the folders `run` and `unsupported` of the toy's `
 
 ```sh
 bazel build //crates/verne/dispatch/choices:choices_unproved //crates/verne/ir/holds:holds_unproved
-./split.py RUNS/run RUNS/unsupported tests/conformance EXP; ./export.sh EXP
+python3 split.py RUNS/run RUNS/unsupported tests/conformance EXP; ./export.sh EXP
 for x in EXP/*.x; do choices_unproved < $x > ${x%.x}.a; done
-./tally.py EXP; ./readings.py EXP; ./yes.py EXP; ./gaps.py EXP run-many_methods lazy
-STATS=RUNS ./ir.sh EXP; ./irtally.py EXP methods.txt; cat EXP/*.ir | holds_unproved
+python3 tally.py EXP; python3 readings.py EXP; python3 yes.py EXP; python3 gaps.py EXP run-many_methods lazy
+STATS=RUNS ./ir.sh EXP; python3 irtally.py EXP methods.txt; cat EXP/*.ir | holds_unproved
 ```
