@@ -13,9 +13,9 @@ follow GMP's convention).
 
 | Item | What it is |
 |---|---|
-| `parse(text, p, mode)` | `specs.parse_result`: Julia's `tryparse(BigFloat, text; precision = p, rounding = mode)`, which strips trailing whitespace (Julia's `isspace`: category Zs, and U+2028 and U+2029 since Julia 1.14) and hands the rest to MPFR's `mpfr_set_str` in base 0. `Err(Invalid)` where Julia gives `nothing`, a 0 byte included (Julia 1.14; 1.13 threw); `Err(TooLarge)` past a decimal exponent of 30,000 or a binary one of 2^64, where Julia gives a value (#253). Decimals round through `from_decimal`, and hex and binary numbers through `round_exact`. |
+| `parse(text, p, mode)` | `specs.parse_result`, or `specs.parse_stopped` where it stops: Julia's `tryparse(BigFloat, text; precision = p, rounding = mode)`, which strips trailing whitespace (Julia's `isspace`: category Zs, and U+2028 and U+2029 since Julia 1.14) and hands the rest to MPFR's `mpfr_set_str` in base 0. `Err(Invalid)` where Julia gives `nothing`, a 0 byte included (Julia 1.14; 1.13 threw). A decimal past an exponent of 30,000 goes through `BigFloat::from_decimal_ziv` (Ziv's strategy, #253, `ZIV_FUEL` rounds), so its value is the exact one rounded, or `Err(TooLarge)` when the rounds don't decide or past 2^62 (`parse_stopped`: never a wrong value); `Err(TooLarge)` past a binary exponent of 2^64, where Julia gives a value. Decimals round through `from_decimal_ziv`, and hex and binary numbers through `round_exact`. |
 | `to_text(x)` | `specs.text_of`: Julia's `string(x)`, which is MPFR's `%Re` (`sig_digits p = 1 + ceil(p·log₁₀2)` digits, to nearest, ties to even) through Julia's `_prettify_bigfloat` (trailing zeros stripped; plain for decimal exponents from -4 to 5, `d.ddde±X` otherwise). `NaN`, `Inf`, `-Inf`, `0.0`, `-0.0`. `None` past a precision of 2^16, or a binary exponent or decimal scale of 2^17 (#253). `sci` gives the digits and exponent alone. |
-| `ParseError` | `Invalid` for text the grammar refuses (where Julia's `tryparse` gives `nothing`, a 0 byte included), and `TooLarge` past the exponents computed exactly (#253). |
+| `ParseError` | `Invalid` for text the grammar refuses (where Julia's `tryparse` gives `nothing`, a 0 byte included), and `TooLarge` for a number it doesn't compute (#253): a binary exponent past 2^64, or a decimal past 30,000 that Ziv's strategy doesn't decide or past 2^62. |
 | `decimal_length`, `decimal_exponent`, `round_scaled`, `sci` | the decimal digits and exponent `to_text` writes, for the driver and tests. |
 
 ## How it is checked
@@ -26,10 +26,17 @@ follow GMP's convention).
 - **Proofs:** every function is proved equal to its spec when the crate is built
   (`bazel build //crates/util/numtext`): its loops by `proofs/Invariants.antt`, the rest by
   `proofs/Lib.antt`'s answers and `proofs/Text.antt`'s lemmas.
-- **Against Julia:** the bigfloat difftest's `parse` and `string` operations, through
+- **Tests** of reading past the exact exponents: `1e30001` reads as `10e30000`, and an infinity or a zero
+  past MPFR's range.
+- **Against Julia:** the bigfloat difftest's `parse` and `string` operations (texts with exponents of
+  up to 18 digits since #253), through
   [`tests/drivers/bigfloat`](../../../tests/drivers/bigfloat).
 
 ## Pitfalls
 
-- **`TooLarge` is this crate's limit, not Julia's:** Julia gives a value past a decimal exponent of
-  30,000 or a binary one of 2^64 (#253).
+- **`TooLarge` is this crate's limit, not Julia's:** Julia gives a value past a binary exponent of 2^64
+  and past a decimal one of 2^62 (all infinities or zeros: past MPFR's range). Between 30,000 and 2^62 a
+  decimal is computed by Ziv's strategy, which may stop in theory; the difftest has not seen it stop
+  (#253).
+- **`parse`'s contract is a disjunction:** `parse_stopped` (the old limited answer) or `parse_result` (the
+  exact one). Its proofs answer the branches the default tactic leaves with `grind (default_tactic, …)`.

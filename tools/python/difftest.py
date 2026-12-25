@@ -263,8 +263,9 @@ def gen_float_text(c):
     """Text for parse(BigFloat, ...), as a number whose bytes are the text: spaces, a sign, then a word
     (inf, infinity, nan with a tail, @inf@, @nan@) in any case or a number (an optional 0x or 0b
     prefix, digits, a point, and an exponent with e, p or @), then trailing spaces, Unicode ones too.
-    Sometimes a byte is replaced with any byte but a digit, 0 included. Exponents stay below 10000, so
-    that no text is past BigFloat's DECIMAL_LIMIT."""
+    Sometimes a byte is replaced with any byte but a digit, 0 included. Exponents mostly have up to four
+    digits, and sometimes up to 18, past DECIMAL_LIMIT (Ziv's strategy, #253) but below 10^18, so that
+    no text is past the 2^62 from_decimal_ziv takes or a binary exponent of 2^64."""
     out = bytearray()
     for _ in range(c.draw(3) if c.draw(2) == 0 else 0):
         out += [b" ", b"\t", b"\n", b"\x0b", b"\x0c", b"\r"][c.draw(5)]
@@ -285,7 +286,7 @@ def gen_float_text(c):
         if c.draw(1):
             out += [b"e", b"E", b"p", b"P", b"@"][c.draw(4)]
             out += [b"", b"-", b"+"][c.draw(2)]
-            for _ in range(c.draw(4)):
+            for _ in range(c.draw(4) if c.draw(3) else c.draw(18)):
                 out.append(48 + c.draw(9))
     for _ in range(c.draw(2) if c.draw(2) == 0 else 0):
         out += [b" ", b"\t", "\u00a0".encode(), "\u2000".encode(), "\u3000".encode(), "\u0085".encode(), "\u202f".encode(), "\u2028".encode()][c.draw(7)]
