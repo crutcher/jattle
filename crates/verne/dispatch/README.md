@@ -19,7 +19,9 @@ A leaf cache of its answers (#352), keyed by the call's type and world, gives a 
   difftest against Julia's method tables (layer 3b).
 - **Done:** the leaf cache, its spec as a `PSt`, and the claim that a call through it gets the search's
   answer (#352, layer 1); [`dispatch_bench`](bench) times both.
-- **Next:** `eval` calls through the cache (#352, layer 3).
+- **Done:** `eval` calls through the cache, kept in its `Defs` (#352, layer 3).
+- **Next:** keep answers across a grown store (the store frame) and over a world range, and a key that
+  skips interning the call's type (see the follow-ups on #352).
 
 **Use it when** a call has to pick a method from a table of signatures.
 **Not for** a method's own code, or running it: `eval` does that (#641).
