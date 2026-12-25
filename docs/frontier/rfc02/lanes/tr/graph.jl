@@ -81,6 +81,8 @@ mutable struct Unit
 end
 Unit() = Unit(Node[], Dict{Node,Int}(), Loop[], ArrInfo[], Dict{Any,Int}(), Int[], [Item[]], 0, Dict(), Dict(), Dict(), 0, Any[], Any[], Dict(), 0)
 
+"The unsigned integer of the same size."
+uty(T) = (s = sizeof(T); s == 8 ? UInt64 : s == 4 ? UInt32 : s == 2 ? UInt16 : UInt8)
 const Num = Union{Bool,Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64,Float32,Float64,Char}
 isnum(T) = T isa DataType && isprimitivetype(T) && sizeof(T) <= 8 && !(T <: Ptr) && T !== Float16
 
@@ -136,11 +138,11 @@ function mk(u, op::Symbol, ty::DataType, args::Vector{Int}, imm=nothing)
         if n[a].op === :slt_int; return mk(u, :sle_int, Bool, reverse(n[a].args)); elseif n[a].op === :sle_int; return mk(u, :slt_int, Bool, reverse(n[a].args)); end
         if n[a].op === :ult_int; return mk(u, :ule_int, Bool, reverse(n[a].args)); elseif n[a].op === :ule_int; return mk(u, :ult_int, Bool, reverse(n[a].args)); end
     elseif op === :and || op === :or
-        a, b = args; one = op === :and
-        isconst(u, a) && return cval(u, a) === one ? b : a
-        isconst(u, b) && return cval(u, b) === one ? a : b
+        a, b = args; isand = op === :and
+        isconst(u, a) && return cval(u, a) === isand ? b : a
+        isconst(u, b) && return cval(u, b) === isand ? a : b
         a == b && return a
-        (n[a].op === :not && n[a].args[1] == b || n[b].op === :not && n[b].args[1] == a) && return konst(u, !one)
+        (n[a].op === :not && n[a].args[1] == b || n[b].op === :not && n[b].args[1] == a) && return konst(u, !isand)
         a > b && (args = [b, a])
     elseif op === :bitcast
         n[args[1]].ty === ty && return args[1]
@@ -217,12 +219,12 @@ isbitsagg(T) = T isa DataType && isconcretetype(T) && isbitstype(T) && !isprimit
 "A Julia value that is known now."
 function lift(u, x)
     x isa Num && return sc(u, x)
-    if x isa Tuple && length(x) > 8 && isbitstype(typeof(x)) && length(unique(typeof.(x))) == 1 && isnum(typeof(x[1]))
+    if x isa Tuple && length(x) > 8 && isbitstype(typeof(x)) && length(unique(typeof.(x))) == 1
         return table(u, x)
     end
     T = typeof(x)
     if isbitsagg(T) && fieldcount(T) > 0; return Agg(T, Val[lift(u, getfield(x, i)) for i in 1:fieldcount(T)]); end
-    if x isa Memory && isbitstype(eltype(x)) && isnum(eltype(x)) || x isa Vector && isnum(eltype(x)); return table(u, x); end
+    if (x isa Memory || x isa Vector) && isbitstype(eltype(x)) && length(x) > 0; return table(u, x); end
     Obj(x)
 end
 function table(u, x)
@@ -633,7 +635,7 @@ function builtin(u, f, a::Vector{Val}, ty, g)
             T = a[1].x; T <: Ptr && giveup("a pointer"); return Sc(mk(u, :bitcast, T, [num(u, a[2])]))
         elseif name === :not_int
             x = num(u, a[1]); T = u.nodes[x].ty
-            return T === Bool ? Sc(mk(u, :not, Bool, [x])) : Sc(mk(u, :xor_int, T, [x, konst(u, reinterpret(T, ~zero(Base.uinttype(T))))]))
+            return T === Bool ? Sc(mk(u, :not, Bool, [x])) : Sc(mk(u, :xor_int, T, [x, konst(u, reinterpret(T, ~zero(uty(T))))]))
         elseif name in (:and_int, :or_int, :xor_int) && ty === Bool
             return Sc(mk(u, name === :and_int ? :and : name === :or_int ? :or : :xor, Bool, [num(u, a[1]), num(u, a[2])]))
         elseif name === :muladd_float
@@ -888,7 +890,7 @@ function loop!(u, fr, h, es, g; inits=nothing)
     giveup("a loop that wasn't understood")
 end
 newphi!(u, L, T, init) = (push!(L.tys, T); push!(L.init, init); push!(L.next, 0); n = push(u, Node(:phi, Int[], (L.id, length(L.tys)), T, L.id)); push!(L.phi, n); n)
-zeroof(T) = T === Bool ? false : T === Char ? '\0' : reinterpret(T, zero(Base.uinttype(T)))
+zeroof(T) = T === Bool ? false : T === Char ? '\0' : reinterpret(T, zero(uty(T)))
 eqval(a::Sc, b::Sc) = a.id == b.id
 eqval(a::Agg, b::Agg) = a.T === b.T && all(((x, y),) -> eqval(x, y), zip(a.parts, b.parts))
 eqval(a::Arr, b::Arr) = a.id == b.id

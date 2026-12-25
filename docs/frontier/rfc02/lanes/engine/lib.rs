@@ -26,7 +26,7 @@ const GO: u32 = 0; const LEFT: u32 = 1; const STOP: u32 = 2;
 
 macro_rules! ops { ($($name:ident)*) => { #[allow(non_camel_case_types, clippy::upper_case_acronyms)] #[derive(Copy, Clone, PartialEq)] #[repr(u32)] enum C { $($name),* } const NAMES: &[&str] = &[$(stringify!($name)),*]; }; }
 ops! {
-    NOP ULOOP UIF LEAVES FAILS BLOCK CAPN EVB EVA VLOOP LVB CAPV CAPS CAPB CAPK PK PKB LASTV LASTB LASTA ADVA SWAP CLRB IDX
+    NOP ULOOP UIF LEAVES FAILS BLOCK CAPN CAPU EVB EVA VLOOP LVB CAPV CAPS CAPB CAPK PK PKB LASTV LASTB LASTA ADVA SWAP CLRB IDX
     SER LDL LDB STL STB SEV LDC LDG LDS STC STG STS SSTS OUT FLUSH OWN BAND BOR BXOR BNOT BANDN BFILL CMPA FOLD GFOLD VFOLD
     mov add sub mul and or xor shl lshr ashr sdiv udiv srem urem ctpop ctlz cttz bswap bitrev eq ne slt sle ult ule not select
     fadd fsub fmul fdiv fneg fabs fsqrt ffloor fceil ftrunc frint fma fmin fmax fcopysign feq fne flt fle
@@ -143,6 +143,9 @@ impl Machine {
                 C::FAILS => { self.site = i[3]; return STOP; }
                 C::BLOCK => { let f = self.block(i, pc); if f != GO { return f; } pc = i[1] as usize; }
                 C::CAPN => { let d = self.s(i[1]) as i64; if d > 0 && (d as usize) < self.n { self.n = d as usize; } }
+                C::CAPU => { // a place that all lanes read, and one lane writes: nobody after that lane
+                    let l = first_lane(C::eq as u32, self.s(i[1]), self.s(i[2]), self.s(i[3]), 1, self.n); if l < self.n { self.n = l + 1; }
+                }
                 C::EVB => {
                     let m = self.mask(0, 0); let mut w = 0;
                     while w * 64 < self.n {
@@ -338,7 +341,7 @@ impl Machine {
             self.n = cap; self.ev = false; self.inner = false; self.live = 0; self.bids = std::ptr::null(); self.cids = std::ptr::null(); self.clash = false;
             self.logging = i[5] != 0 && cap > 1; self.log.clear(); for r in self.ranges.iter_mut() { r.any = false; }
             self.run(pc, exits);
-            if self.logging && (self.clash || self.ev && !self.log.is_empty()) {
+            if self.clash || self.logging && self.ev && !self.log.is_empty() {
                 // Take back what was stored, and go only as far as nothing happens. One lane alone is always right.
                 while let Some((p, x, w)) = self.log.pop() { write(p, w, x); }
                 if self.clash { limit = (cap / 4).max(1); cap = limit; } else { cap = self.ev_lane.max(1); if self.ev_lane == 0 { limit = 1; } }

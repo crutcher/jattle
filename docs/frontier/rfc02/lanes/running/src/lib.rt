@@ -1,0 +1,78 @@
+//! The engine's vector loop, with contracts.
+#![targets("x86_64-linux")]
+#![total]
+
+use std::simd::Simd;
+use std::simd::prelude::*;
+
+pub const L: usize = 8;
+pub type V = Simd<f64, 8>;
+pub type U = Simd<u64, 8>;
+
+
+/// The same 64 bits, a lane at a time: `core` has this cast of a whole vector, but keeps it to itself.
+#[inline(always)]
+pub fn as_floats(x: U) -> V
+    ensures { result ≡ specs.simd.map specs.f64.from_bits x }
+{
+    let w = x.to_array();
+    V::from_array([
+        f64::from_bits(w[0]), f64::from_bits(w[1]), f64::from_bits(w[2]), f64::from_bits(w[3]),
+        f64::from_bits(w[4]), f64::from_bits(w[5]), f64::from_bits(w[6]), f64::from_bits(w[7]),
+    ])
+}
+#[inline(always)]
+pub fn as_words(x: V) -> U
+    ensures { x ≡ specs.simd.map specs.f64.from_bits result }
+{
+    let w = x.to_array();
+    U::from_array([
+        w[0].to_bits(), w[1].to_bits(), w[2].to_bits(), w[3].to_bits(),
+        w[4].to_bits(), w[5].to_bits(), w[6].to_bits(), w[7].to_bits(),
+    ])
+}
+
+/// Eight lanes of an operand, from lane `k` on.
+#[inline(always)]
+pub fn f(s: &[u64], k: usize) -> V
+    requires { k + 8 ≤ length s.now }
+    ensures { result ≡ specs.lanes 8 (λ l. specs.f64.from_bits (specs.cell s.now l)) k }
+{
+    as_floats(U::from_slice(&s[k .. k + L]))
+}
+#[inline(always)]
+pub fn u(s: &[u64], k: usize) -> U
+    requires { k + 8 ≤ length s.now }
+    ensures { result ≡ specs.lanes 8 (specs.cell s.now) k }
+{
+    U::from_slice(&s[k .. k + L])
+}
+
+macro_rules! each {
+    ($n:ident, $out:ident, $k:ident, $e:expr) => {{
+        let mut $k = 0;
+        while $k < $n { let z: V = $e; as_words(z).copy_to_slice(&mut $out[$k .. $k + L]); $k += L; }
+    }};
+}
+macro_rules! each_u {
+    ($n:ident, $out:ident, $k:ident, $e:expr) => {{
+        let mut $k = 0;
+        while $k < $n { let z: U = $e; z.copy_to_slice(&mut $out[$k .. $k + L]); $k += L; }
+    }};
+}
+
+#[derive(Copy, Clone)]
+pub enum Op { Mul, Add, MulAdd, AddI }
+
+#[inline(never)]
+pub fn step(op: Op, m: u64, a: &[u64], b: &[u64], c: &[u64], n: usize, d: &mut [u64])
+    requires { specs.Fits n a.now b.now c.now d.old }
+    ensures { specs.Made (specs.lane op m) (specs.up n) a.now b.now c.now d.old d.new }
+{
+    match op {
+        Op::Mul => each!(n, d, q, f(a, q) * f(b, q)),
+        Op::Add => each!(n, d, q, f(a, q) + f(b, q)),
+        Op::MulAdd => each!(n, d, q, f(a, q) * f(b, q) + f(c, q)),
+        Op::AddI => { let m = U::splat(m); each_u!(n, d, q, u(a, q) + m) }
+    }
+}

@@ -47,8 +47,9 @@ mutable struct G
     serialout::Dict{Int,R}
     eventsdone::Bool
     dirty::Bool
+    base::Int                                # the scopes below serial code
 end
-G(p, names, B) = G(p, names, [], B, Dict(), Dict(), Set(), [], Dict(), Set(), Set(), Dict(), [Dict()], [Dict()], [:uniform], [0], 0, Dict(), Dict(), [], [], [], Set(), Dict(), Dict(), Dict(), false, false)
+G(p, names, B) = G(p, names, [], B, Dict(), Dict(), Set(), [], Dict(), Set(), Set(), Dict(), [Dict()], [Dict()], [:uniform], [0], 0, Dict(), Dict(), [], [], [], Set(), Dict(), Dict(), Dict(), false, false, 0)
 
 node(g, i) = g.p.n[i]
 loop(g, l) = g.p.loops[l]
@@ -171,6 +172,12 @@ function kinds!(g)
                 push!(g.masked, l); changed = true
             end
         end
+        if !changed     # a value that starts affine and goes on uniform is neither
+            for i in order
+                x = node(g, i); x.op === :phi && x.imm[1] != B && get(g.kind, i, :U) === :A || continue
+                kindof(g, loop(g, x.imm[1]).next[x.imm[2]]) === :U && raise!(i, :V)
+            end
+        end
         changed || return
     end
     giveup("kinds don't settle")
@@ -279,6 +286,11 @@ function groups!(g, edges)
     end
     for i in sort(collect(g.live)); inside(p, node(g, i).scope, B) && !haskey(index, i) && visit(i); end
     for s in keys(storeat); haskey(index, -s) || visit(-s); end
+    # A value that is only handed on from the turn before
+    for k in livephis(g, B)
+        f = loop(g, B).phi[k]; kindof(g, f) === :V && !haskey(g.groupof, f) || continue
+        push!(g.groups, Group([f], [f], Item[], false, false, false)); g.groupof[f] = length(g.groups)
+    end
     # An event that depends on a group which stores has to stop that group at its lane.
     for (k, q) in enumerate(g.groups)
         q.mem || continue
@@ -322,6 +334,10 @@ function sreg(g, i)
     x = node(g, i)
     x.op === :const && return constreg(g, x.imm)
     x.op in (:input, :dim) && return inputreg(g, x)
+    if g.mode[end] === :serial && kindof(g, i) === :A && !any(d -> haskey(d, i), g.scopes[g.base+1:end])
+        r = find(g, -i); r === nothing && error("an affine value has no column in serial code")
+        d = new(g, :s); out!(g, "LDL", d, r); return note!(g, i, d)
+    end
     r = find(g, i)
     if r !== nothing
         r.cls === :s && return r
@@ -375,13 +391,12 @@ function col(g, i; into=nothing)
     if haskey(g.groupof, i); group!(g, g.groupof[i]); r = find(g, i); r === nothing && error("a serial value has no column: %$i $(x.op)"); return r; end
     op = x.op
     if op === :load
-        a, off, esz, _, w = x.imm; j = x.args[1]; kj = kindof(g, j)
+        a, off, esz, _, w = x.imm; j = x.args[1]; kj = kindof(g, j); kj === :A && :masked in g.mode && (kj = :V)
         if kj === :V; c = col(g, j); d = new(g, :v); out!(g, "LDG", d, a, c, esz, off, w)
         else
             base = sreg(g, j); st = kj === :A ? sreg(g, g.step[j]) : constreg(g, UInt64(0))
             a in g.own && out!(g, "OWN", a, base, st, 0)
-            aim = w == 8 && esz == 8 && kj === :A && sconst(g, g.step[j]) == 1 && !(a in writesB(g)) && g.mode[end] !== :masked
-            if g.mode[end] === :masked; giveup("a run of elements in a masked loop"); end
+            aim = w == 8 && esz == 8 && kj === :A && sconst(g, g.step[j]) == 1 && !(a in writesB(g)) && !(:masked in g.mode)
             d = new(g, aim ? :p : :v); out!(g, "LDC", d, a, base, st, esz | w << 16, off | (aim ? 1 << 31 : 0))
         end
         return note!(g, i, d)
@@ -534,7 +549,7 @@ function commit!(g, its)
     isempty(its) && return
     mode = g.mode[end]
     for it in its; foreach(v -> value(g, v[2]), it.what[3]); value(g, it.what[2]); foreach(q -> value(g, q[1]), it.guard); end
-    loadsbefore!(g, Set(it.what[1] for it in its))
+    mode in (:uniform, :serial) || loadsbefore!(g, Set(it.what[1] for it in its))
     for it in its
         a, idx, vs, esz = it.what
         if mode === :uniform || mode === :serial
@@ -546,7 +561,7 @@ function commit!(g, its)
         us, ls = split_(g, it.guard)
         when(g, us) do
             m = isempty(ls) ? 0 : (q = allbits(g, ls); q[2] ? q[1] : (d = new(g, :b); out!(g, "BNOT", d, q[1]); d))
-            k = kindof(g, idx)
+            k = kindof(g, idx); k === :A && :masked in g.mode && !(a in g.own) && (k = :V)
             for (b, v, w) in vs
                 (r, one) = operand(g, v)
                 if k === :V; c = col(g, idx); out!(g, "NOP", m); out!(g, "STG", r, a, c, 0, esz | w << 16, b | (one ? 1 << 31 : 0), it.seq)
@@ -571,7 +586,7 @@ function latch!(g, l, ks)
         f = g.phireg[L.phi[k]]; r = rs[j]; r == f && continue
         plain = f.cls === :v && r.cls === :v && !(r in regs) && count(==(r), rs) == 1 && haskey(g.scopes[end], L.next[k]) && g.scopes[end][L.next[k]] == r
         plain && continue
-        if f.cls === :s; r in regs || length(ks) == 1 || (tmp[j] = r; continue); end
+        if f.cls === :s && !(r in regs); tmp[j] = r; continue; end
         d = new(g, f.cls); out!(g, f.cls === :s ? "mov" : f.cls === :b ? "BOR" : fam(g, "copy"), d, r, f.cls === :b ? r : 0); tmp[j] = d
     end
     for (j, k) in enumerate(ks)
@@ -616,7 +631,7 @@ function loop!(g, l)
     L = loop(g, l)
     l == g.B && return block!(g, l)
     us, vs = split_(g, L.guard)
-    if g.mode[end] !== :uniform && l in g.masked; when(() -> nothing, g, []); return masked!(g, l, us, vs); end
+    if g.mode[end] !== :uniform && l in g.masked; return masked!(g, l, us, vs); end
     # The variables live on after the loop, so they are made outside the condition.
     before = g.scopes[end]
     names = [(i, g.outreg) for i in outsof(g, l)]
@@ -729,7 +744,6 @@ function masked!(g, l, us, vs)
         outside = R[]
         for i in used
             r = kindof(g, i) === :A ? find(g, -i) : find(g, i); r === nothing && error("a value from outside the loop is missing: $(node(g, i).op)")
-            kindof(g, i) === :A && note!(g, i, r)
             r in outside || push!(outside, r)
         end
         turn!(g, l, 0; whichbits=bits, captures=caps)
@@ -842,6 +856,7 @@ const FOLDS = Set([:fadd, :fsub, :fmul, :hadd, :hsub, :hmul, :add, :sub, :mul, :
 "Runs a group of operations lane by lane, once in a block."
 function group!(g, q)
     gr = g.groups[q]; gr.done && return
+    gr.mem && !g.eventsdone && giveup("a store in order that an inner loop waits for")
     gr.done = true; gr.late = g.eventsdone; L = loop(g, g.B)
     ing(i) = get(g.groupof, i, 0) == q
     outsideuse(i) = any(get(g.users, i, Set())) do u
@@ -877,6 +892,7 @@ function group!(g, q)
         end
     end
     for n in gr.nodes, a in node(g, n).args; ing(a) || kindof(g, a) === :U || operand_(g, a); end
+    for f in gr.phis; a = L.next[node(g, f).imm[2]]; ing(a) || kindof(g, a) === :U || operand_(g, a); end
     for it in gr.items
         foreach(z -> ing(z[1]) || kindof(g, z[1]) === :U || operand_(g, z[1]), it.guard)
         it.kind === :store && foreach(z -> ing(z) || kindof(g, z) === :U || operand_(g, z), [it.what[2]; [v[2] for v in it.what[3]]])
@@ -891,7 +907,7 @@ function group!(g, q)
         for it in sort(gr.items; by=x -> x.seq)
             if it.kind === :store
                 # Loads of this lane that come before the store
-                for i in gr.nodes; x = node(g, i); x.op === :load && x.imm[1] == it.what[1] && sreg(g, i); end
+                for i in gr.nodes; x = node(g, i); x.op === :load && x.imm[1] == it.what[1] && i in gr.nodes && sreg(g, i); end
                 commit!(g, [it])
             else
                 for i in gr.nodes; haskey(cols, i) && before(g, i, it) && sreg(g, i); end
@@ -906,7 +922,7 @@ function group!(g, q)
 end
 before(g, i, it) = true
 function serial!(g, f, nodes, q)
-    at = out!(g, "SER", 0); push!(g.scopes, Dict()); push!(g.mode, :serial); push!(g.cur, q); push!(g.uses, Dict{Int,Int}())
+    at = out!(g, "SER", 0); g.base = length(g.scopes); push!(g.scopes, Dict()); push!(g.mode, :serial); push!(g.cur, q); push!(g.uses, Dict{Int,Int}())
     f(); pop_!(g); patch!(g, at, 2, here(g)); push!(g.spans, (at, here(g) - 1, 1.0))
 end
 

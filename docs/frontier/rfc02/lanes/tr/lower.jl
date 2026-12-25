@@ -1,7 +1,7 @@
 # From typed operations to the engine's: all numbers are 64 bits in a cell, small ones with zeros above.
 module Lower
 using ..Graph
-import ..Graph: Unit, Loop, Item, Cube, GiveUp, giveup
+import ..Graph: Unit, Loop, Item, Cube, GiveUp, giveup, uty
 
 struct P
     op::Symbol
@@ -91,7 +91,7 @@ end
 
 bitsof(T) = 8 * sizeof(T)
 raw(x::Bool) = UInt64(x)
-raw(x) = UInt64(reinterpret(Base.uinttype(typeof(x)), x))
+raw(x) = UInt64(reinterpret(uty(typeof(x)), x))
 z(p, T, x) = bitsof(T) == 64 ? x : mk(p, :and, [x, num(p, (UInt64(1) << bitsof(T)) - 1)])
 function sx(p, T, x)
     w = 64 - bitsof(T); w == 0 && return x

@@ -1,0 +1,208 @@
+# Puts a program in the place of its loop, in Julia's own typed code, and runs it.
+include("top.jl"); include("lower.jl"); include("gen.jl"); include("encode.jl")
+module Run
+using ..Graph, ..Top, ..Lower, ..Gen, ..Encode
+import ..Graph: Sc, Agg, Arr, ARef, Obj, Poison, Undef, GiveUp, giveup, uty
+const CC = Core.Compiler
+const LIB = get(ENV, "LANES_LIB", joinpath(@__DIR__, "../engine/liblanes." * (Sys.isapple() ? "dylib" : "so")))
+const NAMES = Ref{Dict{String,Int}}()
+function names()
+    isassigned(NAMES) && return NAMES[]
+    b = zeros(UInt8, 1 << 16); n = @ccall LIB.lanes_names(b::Ptr{UInt8}, length(b)::Csize_t)::Csize_t
+    NAMES[] = Dict(String(split(l)[1]) => parse(Int, split(l)[2]) for l in split(String(b[1:n]), '\n') if !isempty(l))
+end
+
+struct Failed <: Exception; kind::String; end
+struct GaveUp <: Exception; why::String; end
+
+"What the engine needs to run one loop: `I` says how many numbers and arrays, `O` the types that come back."
+mutable struct Loop{NI,NA,D,O}
+    m::Ptr{Cvoid}; first::Int; ins::Vector{UInt64}; arrs::Vector{UInt}; outs::Vector{UInt64}; regs::Vector{UInt32}; sites::Vector{Any}; written::Vector{Bool}
+    piece::Any; prog::Any; lanes::Int
+end
+@inline raw(x::Bool) = UInt64(x)
+@inline raw(x::T) where T = UInt64(reinterpret(uty(T), x))
+@inline cooked(::Type{Bool}, x) = x != 0
+@inline cooked(::Type{T}, x) where T = reinterpret(T, x % uty(T))
+"Arguments: first the numbers, then the arrays. `D` lists the sizes that count as numbers: (array, dimension)."
+@generated function (l::Loop{NI,NA,D,O})(xs::Vararg{Any,N}) where {NI,NA,D,O,N}
+    b = Expr(:block)
+    push!(b.args, :(ins = l.ins; arrs = l.arrs; outs = l.outs))
+    for k in 1:NI; push!(b.args, :(@inbounds ins[$k] = raw(xs[$k]))); end
+    for (k, (a, d)) in enumerate(D); push!(b.args, :(@inbounds ins[$(NI + k)] = $(xs[NI+a] <: Array ? :(size(xs[$(NI + a)], $d)) : :(length(xs[$(NI + a)]))) % UInt64)); end
+    for k in 1:NA; push!(b.args, :(@inbounds arrs[$(2k + 1)] = UInt(pointer(xs[$(NI + k)])); @inbounds arrs[$(2k + 2)] = length(xs[$(NI + k)]) % UInt)); end
+    call = :(@ccall LIB.lanes_run(l.m::Ptr{Cvoid}, ins::Ptr{UInt64}, l.first::Csize_t, $(NI + length(D))::Csize_t, arrs::Ptr{UInt}, outs::Ptr{UInt64}, l.regs::Ptr{UInt32}, $(fieldcount(O))::Csize_t)::Int64)
+    push!(b.args, :(st = GC.@preserve xs $call), :(st == 0 || failed(l, st)))
+    push!(b.args, Expr(:tuple, [:(@inbounds cooked($(T), outs[$k])) for (k, T) in enumerate(fieldtypes(O))]...))
+    b
+end
+@noinline function failed(l, st); (k, w) = l.sites[st]; k === :fail ? throw(Failed(w)) : throw(GaveUp(w)); end
+
+"The best program for a piece: every loop of the nest is tried as the one whose turns become lanes."
+function best(piece, outs; only=nothing, force=nothing)
+    u = piece.unit; p = Lower.program(u, piece.loop, outs); all_ = Any[]; whys = String[]
+    for B in [Gen.candidates(p); 0]
+        force === nothing || B == force || continue
+        only === :order && B != 0 && continue
+        try
+            g, rs = Gen.generate(p, names(), B); push!(all_, (B, Encode.encode(g, rs, names())))
+        catch e
+            e isa GiveUp || rethrow(); push!(whys, "loop $B: $(e.why)")
+        end
+    end
+    isempty(all_) && giveup(join(whys, "; "))
+    blocks = [x for x in all_ if x[1] != 0]
+    pick = only === :blocks && !isempty(blocks) ? blocks : all_
+    (B, prog) = pick[argmin([x[2].cost for x in pick])]
+    B, prog, all_, whys
+end
+
+mutable struct Result; f::Any; loops::Vector{Any}; whys::Vector{Any}; end
+
+"`f` with its loops given to the engine. What isn't taken stays Julia's, with the reason."
+function translate(f, types; only=nothing, force=nothing, pick=(k -> true))
+    ci, rt = code_typed(f, types)[1]; mi = Base.method_instance(f, types); sp = mi.sparam_vals
+    ps = Top.pieces(ci, sp); done = Any[]; whys = Any[]
+    for (k, p) in enumerate(ps)
+        if p.why != ""; push!(whys, p.why); push!(done, nothing); continue; end
+        try
+            pick(k) || giveup("left out"); push!(done, make(ci, p, only, force)); push!(whys, "")
+        catch e; e isa GiveUp || rethrow(); push!(whys, e.why); push!(done, nothing); end
+    end
+    all(isnothing, done) && return Result(f, done, whys)
+    Result(rebuild(ci, rt, types, ps, done), done, whys)
+end
+
+struct Made; loop::Any; args::Vector{Any}; values::Dict{Int,Any}; whichs::Vector{Int}; exits::Any; types::Vector{Any}; B::Int; prog::Any; all::Any; whys::Any; end
+function make(ci, p, only, force)
+    u = p.unit; code = p.frame.code; body = Set(code.heads[p.head])
+    inbody(i) = Graph.blockof(code, i) in body
+    # Which values does the code after the loop use?
+    used = Int[]; scan(x) = x isa Core.SSAValue && inbody(x.id) && push!(used, x.id)
+    for (i, st) in enumerate(ci.code)
+        inbody(i) && continue
+        if st isa Core.PhiNode; for k in eachindex(st.values); isassigned(st.values, k) && scan(st.values[k]); end
+        else foreach(scan, operands(st)); end
+    end
+    outs = Int[]; types = Any[]; values = Dict{Int,Any}()
+    function take(v::Sc); push!(outs, v.id); push!(types, u.nodes[v.id].ty); (:num, length(outs)); end
+    take(v::Agg) = (:agg, v.T, [take(x) for x in v.parts])
+    take(v::Obj) = (:obj, v.x)
+    take(v::Undef) = (:obj, nothing)
+    take(v::Arr) = (:arr, v.id)
+    take(v::Poison) = giveup(v.why)
+    take(v) = giveup("a place in an array, used after the loop")
+    for i in unique(used); values[i] = take(Graph.arg(u, p.frame, Core.SSAValue(i))); end
+    whichs = Int[]
+    for (_, _, _, w) in p.exits; if w != 0; push!(outs, w); push!(types, Bool); push!(whichs, length(outs)); end; end
+    B, prog, all_, whys = best(p, outs; only, force)
+    # Numbers first, then sizes; both are inputs of the program in its own order.
+    nums = Any[]; dims = Any[]; order = Int[]
+    for (k, x) in enumerate(prog.inputs); x[1] === :dim ? push!(dims, k) : push!(nums, k); end
+    args = Any[prog.inputs[k][2] for k in nums]; arrs = Any[]; where_ = Dict{Int,Int}()
+    for (k, a) in enumerate(u.arrs); if a.val === nothing; push!(arrs, k); where_[k] = length(arrs); end; end
+    back = Dict(v => k for (k, v) in u.arrof)
+    for k in arrs; push!(args, back[k]); end
+    D = Tuple([(where_[prog.inputs[k][2][1]], prog.inputs[k][2][2]) for k in dims])
+    # The program's inputs are renumbered: numbers, then sizes. Arrays: those from outside, then the constant tables.
+    perm = [nums; dims]; code_ = copy(prog.code); place = Dict(k => j for (j, k) in enumerate(perm))
+    ncode = reshape(code_, 8, :); renumber!(ncode, prog, place)
+    tables = [k for (k, a) in enumerate(u.arrs) if a.val !== nothing]; na = length(u.arrs) + 1
+    amap = Dict{Int,Int}(); for (j, k) in enumerate([arrs; tables]); amap[k] = j; end
+    remap!(ncode, amap)
+    consts = prog.consts
+    m = GC.@preserve ncode consts @ccall LIB.lanes_new(ncode::Ptr{UInt32}, prog.ncode::Csize_t, prog.ns::Csize_t, prog.nb::Csize_t, prog.nv::Csize_t, consts::Ptr{UInt64}, length(consts)::Csize_t, na::Csize_t)::Ptr{Cvoid}
+    av = zeros(UInt, 2na); hold = Any[]
+    for k in tables; t = u.arrs[k].val; t isa Tuple && (t = collect(t)); push!(hold, t); av[2amap[k]+1] = UInt(pointer(t)); av[2amap[k]+2] = length(t); end
+    push!(TABLES, hold)
+    L = Loop{length(nums),length(arrs),D,Tuple{types...}}(m, prog.first, zeros(UInt64, max(1, length(perm))), av, zeros(UInt64, max(1, length(outs))), [prog.outs; UInt32(0)], prog.sites, Bool[], p, prog, B)
+    Made(L, args, values, whichs, p.exits, types, B, prog, all_, whys)
+end
+const TABLES = Any[]
+"Inputs sit in the numbers after the constants; which register is which argument is ours to choose."
+function renumber!(code, prog, place)
+    lo = prog.first; hi = lo + length(prog.inputs) - 1; kinds = shape()
+    for c in eachcol(code), k in 2:8
+        isreg(kinds, c, k) && lo <= c[k] <= hi && (c[k] = lo + place[c[k]-lo+1] - 1)
+    end
+end
+function remap!(code, amap)
+    byname = names(); second = Set(byname[x] for x in ("LDC", "LDG", "LDS", "STC", "STG", "STS", "SSTS", "OUT", "FLUSH")); own = byname["OWN"]
+    for c in eachcol(code); c[1] in second && (c[3] = amap[c[3]]); c[1] == own && (c[2] = amap[c[2]]); end
+end
+# Which words of an instruction are registers
+const REGS = Dict("UIF" => (2,), "BLOCK" => (5,), "LEAVES" => (2, 5), "CAPN" => (2,), "CAPU" => (2, 3, 4), "EVB" => (2,), "EVA" => (3, 4, 5), "VLOOP" => (5, 7, 8), "LVB" => (2,), "CAPV" => (2, 3), "CAPS" => (2, 3), "CAPB" => (2, 3), "CAPK" => (2, 3), "PK" => (2, 3), "PKB" => (2, 3),
+    "LASTV" => (2, 3), "LASTB" => (2, 3), "LASTA" => (2, 3, 4), "ADVA" => (2, 3, 4), "SWAP" => (2, 3), "CLRB" => (2,), "IDX" => (2, 3, 4), "LDL" => (2, 3), "LDB" => (2, 3), "STL" => (2, 3), "STB" => (2, 3), "SEV" => (2,),
+    "LDC" => (2, 4, 5), "LDG" => (2, 4), "LDS" => (2, 4), "STC" => (2, 4, 5), "STG" => (2, 4), "STS" => (2, 4), "SSTS" => (2, 4), "OUT" => (2, 4), "FLUSH" => (2, 4), "OWN" => (3, 4), "BAND" => (2, 3, 4), "BOR" => (2, 3, 4), "BXOR" => (2, 3, 4), "BNOT" => (2, 3), "BANDN" => (2, 3, 4),
+    "BFILL" => (2, 3), "NOP" => (2,), "FOLD" => (2, 3, 5), "GFOLD" => (2, 3, 5), "VFOLD" => (2, 3), "SER" => (), "ULOOP" => (), "FAILS" => ())
+shape() = Dict(names()[k] => v for (k, v) in REGS)
+isreg(kinds, c, k) = haskey(kinds, c[1]) ? k in kinds[c[1]] : true
+
+operands(st) = st isa Expr ? st.args : st isa Core.GotoIfNot ? Any[st.cond] : st isa Core.ReturnNode ? (isdefined(st, :val) ? Any[st.val] : Any[]) : st isa Core.PiNode ? Any[st.val] : Any[]
+
+struct New; id::Int; end          # a statement of the new code; an SSAValue is one of the old
+"The typed code with each made loop replaced by a call and jumps to where the loop left."
+function rebuild(ci, rt, types, ps, done)
+    code = ps[1].frame.code; blocks = code.blocks
+    new = Any[]; nty = Any[]; owner = Int[]; fresh = Bool[]; at = Dict{Int,Int}(); b_ = Ref(0)
+    emit(x, T; f=true) = (push!(new, x); push!(nty, T); push!(owner, b_[]); push!(fresh, f); New(length(new)))
+    start = Dict{Int,Int}(); stub = Dict{Tuple{Int,Int},Int}(); vals = Dict{Int,Any}()
+    skip = Set{Int}(); heads = Dict{Int,Any}()
+    for (p, d) in zip(ps, done); d === nothing && continue; union!(skip, code.heads[p.head]); heads[p.head] = (p, d); end
+    for b in eachindex(blocks)
+        b_[] = b
+        if haskey(heads, b)
+            p, d = heads[b]; start[b] = length(new) + 1; body = Set(code.heads[b])
+            for i in blocks[b].stmts
+                st = ci.code[i]; st isa Core.PhiNode || continue
+                ed = Int32[]; vs = Any[]
+                for k in eachindex(st.edges); Graph.blockof(code, Int(st.edges[k])) in body && continue; push!(ed, st.edges[k]); isassigned(st.values, k) ? push!(vs, st.values[k]) : resize!(vs, length(vs) + 1); end
+                at[i] = length(new) + 1; emit(Core.PhiNode(ed, vs), ci.ssavaluetypes[i]; f=false)
+            end
+            function reach(root, path)
+                x = root; T = CC.widenconst(root isa Core.SSAValue ? ci.ssavaluetypes[root.id] : ci.slottypes[root.n])
+                for f in path; T = fieldtype(T, f); x = emit(Expr(:call, GlobalRef(Core, :getfield), x, f), T); end
+                x, T
+            end
+            xs = Any[reach(a...) for a in d.args]; ats = Tuple(x[2] for x in xs)
+            mi = Base.method_instance(d.loop, ats); precompile(d.loop, ats)
+            r = emit(Expr(:invoke, mi, QuoteNode(d.loop), first.(xs)...), Tuple{d.types...})
+            gets = Dict{Int,Any}(); get_(k) = get!(() -> emit(Expr(:call, GlobalRef(Core, :getfield), r, k), d.types[k]), gets, k)
+            val(v) = v[1] === :num ? get_(v[2]) : v[1] === :obj ? QuoteNode(v[2]) : v[1] === :arr ? reach([k for (k, n) in p.unit.arrof if n == v[2]][1]...)[1] : emit(Expr(:new, v[2], Any[val(x) for x in v[3]]...), v[2])
+            for (i, v) in d.values; vals[i] = val(v); end
+            conds = [get_(k) for k in d.whichs]
+            for (j, (a, t, _, _)) in enumerate(d.exits)
+                j < length(d.exits) && (g = emit(nothing, Any))
+                stub[(a, t)] = length(new) + 1; emit(Core.GotoNode(-t), Any)
+                j < length(d.exits) && (new[g.id] = Core.GotoIfNot(conds[j], length(new) + 1))
+            end
+        elseif !(b in skip)
+            start[b] = length(new) + 1
+            for i in blocks[b].stmts; at[i] = length(new) + 1; emit(ci.code[i], ci.ssavaluetypes[i]; f=false); end
+        end
+    end
+    fix(x) = x isa New ? Core.SSAValue(x.id) : x isa Core.SSAValue ? (haskey(vals, x.id) ? fix(vals[x.id]) : Core.SSAValue(at[x.id])) : x
+    for k in eachindex(new)
+        st = new[k]
+        if st isa Core.PhiNode
+            ed = Int32[]; vs = Any[]
+            for q in eachindex(st.edges)
+                a = Graph.blockof(code, Int(st.edges[q])); e = get(stub, (a, owner[k]), 0)
+                e == 0 && !(a in skip) && (e = get(at, Int(st.edges[q]), 0)); e == 0 && continue
+                push!(ed, e); isassigned(st.values, q) ? push!(vs, fix(st.values[q])) : resize!(vs, length(vs) + 1)
+            end
+            new[k] = Core.PhiNode(ed, vs)
+        elseif st isa Core.GotoNode; new[k] = Core.GotoNode(start[st.label < 0 ? -st.label : Graph.blockof(code, st.label)])
+        elseif st isa Core.GotoIfNot; new[k] = Core.GotoIfNot(fix(st.cond), fresh[k] ? st.dest : start[Graph.blockof(code, st.dest)])
+        elseif st isa Core.ReturnNode; isdefined(st, :val) && (new[k] = Core.ReturnNode(fix(st.val)))
+        elseif st isa Core.PiNode; new[k] = Core.PiNode(fix(st.val), st.typ)
+        elseif st isa Expr; new[k] = Expr(st.head, Any[fix(x) for x in st.args]...)
+        end
+    end
+    c2 = copy(ci); c2.code = new; c2.ssavaluetypes = nty; c2.ssaflags = zeros(UInt32, length(new)); c2.debuginfo = Core.DebugInfo(:none)
+    argt = Any[CC.widenconst(t) for t in ci.slottypes]; argt[1] = Tuple{}
+    ir = CC.inflate_ir(c2, argt)
+    CC.verify_ir(ir)
+    Core.OpaqueClosure(ir)
+end
+end
