@@ -10,6 +10,9 @@
 --   (`run_control`): the two evaluators share every statement's code but the run of a body.
 -- - `move-above`, `s_walk-above`: a run above any stack `k` is the same run with `length k` more room,
 --   until it returns from its bottom activation (the stack-generic lemma a proof of calls needs).
+-- - `s_listen-going`, `s_listen-stopped`, `s_listen-weight`: a run can pause at any move, at the latest
+--   after the first one that makes an event, and go on: what it has left is the run from where it paused,
+--   which is nearer its end (#921).
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌, ◌≤◌, ◌<◌
 from std.Logic use ◌⊎◌, inl, inr
 from native.Bool use eqb, ltb, leb
@@ -27,7 +30,7 @@ from Rattle.eval.specs.EvalIr use
     Called, ready, enter, ready_m, s_user_call, s_call_with, s_rhs_with, Dest, to_ssa, to_place, SControl, plain,
     s_call, plain_m, deliver, on_called, s_step, code_at, Suspended, State, Moved, going, stopped, returned_to, resumed,
     moved, move, s_run, start_at, s_eval_ir, eval_ir, cost, waiting, weight, s_go, suspend, with_frame, body_at,
-    run_called, run_control, stored, store, builtin_call, kwcall_m, invoke, s_apply, apply
+    run_called, run_control, stored, store, builtin_call, kwcall_m, invoke, s_apply, apply, s_listen, heard
 from Rattle.eval.specs.Monad use Step, MS, pure, bind, throw, traverse
 from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, assoc, left-id
 from Rattle.eval.specs.Process use Process
@@ -498,4 +501,77 @@ s_walk-above (suc n) lim ci bs k s s2 h =
         let h3 : s_walk n lim ci bs s3 ≡ going s2 = grind (e, h) in
         grind (e, move-above lim ci bs k s, s_walk-above n lim ci bs k s3 s2 h3)
     | stopped r m ↦ λ e. absurd (cc (e, h))
+  ] refl
+
+-- ---- Pausing at an event (#921)
+
+-- **A pause leaves the run as it was:** a walk to the first event that is still going leaves the run from
+-- where it paused.
+pub s_listen-going : (n lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s s2 : State)
+    → s_listen n lim ci bs s ≡ going s2 → s_run lim ci bs s ≡ s_run lim ci bs s2
+s_listen-going zero lim ci bs s s2 w = ap (λ x. s_run lim ci bs x) (cc (w))
+s_listen-going (suc n) lim ci bs s s2 w =
+  elim (move lim ci bs s) as (λ x. move lim ci bs s ≡ x → s_run lim ci bs s ≡ s_run lim ci bs s2) [
+    | going s3 ↦ λ e. elim (heard s3) as (λ c. heard s3 ≡ c → s_run lim ci bs s ≡ s_run lim ci bs s2) [
+        | true ↦ λ h.
+            let w3 : going s3 ≡ going s2 = grind (e, h, w) in
+            s_run-going lim ci bs s s3 e ∙ ap (λ x. s_run lim ci bs x) (cc (w3))
+        | false ↦ λ h.
+            let w3 : s_listen n lim ci bs s3 ≡ going s2 = grind (e, h, w) in
+            s_run-going lim ci bs s s3 e ∙ s_listen-going n lim ci bs s3 s2 w3
+      ] refl
+    | stopped r2 m2 ↦ λ e. absurd (grind (e, w))
+  ] refl
+
+-- And one that stops is the run's end.
+pub s_listen-stopped : (n lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) (r : Result) (m : Machine)
+    → s_listen n lim ci bs s ≡ stopped r m → s_run lim ci bs s ≡ (r, m)
+s_listen-stopped zero lim ci bs s r m w = absurd (cc (w))
+s_listen-stopped (suc n) lim ci bs s r m w =
+  elim (move lim ci bs s) as (λ x. move lim ci bs s ≡ x → s_run lim ci bs s ≡ (r, m)) [
+    | going s3 ↦ λ e. elim (heard s3) as (λ c. heard s3 ≡ c → s_run lim ci bs s ≡ (r, m)) [
+        | true ↦ λ h. absurd (grind (e, h, w))
+        | false ↦ λ h.
+            let w3 : s_listen n lim ci bs s3 ≡ stopped r m = grind (e, h, w) in
+            s_run-going lim ci bs s s3 e ∙ s_listen-stopped n lim ci bs s3 r m w3
+      ] refl
+    | stopped r2 m2 ↦ λ e.
+        let w2 : stopped r2 m2 ≡ stopped r m = grind (e, w) in
+        s_run-stopped lim ci bs s r m (e ∙ w2)
+  ] refl
+
+-- A pause is no further from the end than where the walk began.
+pub s_listen-le : (n lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s s2 : State)
+    → s_listen n lim ci bs s ≡ going s2 → weight lim s2 ≤ weight lim s
+s_listen-le zero lim ci bs s s2 w = let e2 : weight lim s ≡ weight lim s2 = ap (weight lim) (cc (w)) in omega (e2)
+s_listen-le (suc n) lim ci bs s s2 w =
+  elim (move lim ci bs s) as (λ x. move lim ci bs s ≡ x → weight lim s2 ≤ weight lim s) [
+    | going s3 ↦ λ e. elim (heard s3) as (λ c. heard s3 ≡ c → weight lim s2 ≤ weight lim s) [
+        | true ↦ λ h.
+            let w3 : going s3 ≡ going s2 = grind (e, h, w) in
+            let e2 : weight lim s3 ≡ weight lim s2 = ap (weight lim) (cc (w3)) in
+            omega (e2, move-weight lim ci bs s s3 e)
+        | false ↦ λ h.
+            let w3 : s_listen n lim ci bs s3 ≡ going s2 = grind (e, h, w) in
+            omega (s_listen-le n lim ci bs s3 s2 w3, move-weight lim ci bs s s3 e)
+      ] refl
+    | stopped r2 m2 ↦ λ e. absurd (grind (e, w))
+  ] refl
+
+-- **A pause after at least one move is nearer the end**, so a host that pauses at every event can't stand
+-- still.
+pub s_listen-weight : (n lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s s2 : State)
+    → s_listen (suc n) lim ci bs s ≡ going s2 → weight lim s2 < weight lim s
+s_listen-weight n lim ci bs s s2 w =
+  elim (move lim ci bs s) as (λ x. move lim ci bs s ≡ x → weight lim s2 < weight lim s) [
+    | going s3 ↦ λ e. elim (heard s3) as (λ c. heard s3 ≡ c → weight lim s2 < weight lim s) [
+        | true ↦ λ h.
+            let w3 : going s3 ≡ going s2 = grind (e, h, w) in
+            let e2 : weight lim s3 ≡ weight lim s2 = ap (weight lim) (cc (w3)) in
+            omega (e2, move-weight lim ci bs s s3 e)
+        | false ↦ λ h.
+            let w3 : s_listen n lim ci bs s3 ≡ going s2 = grind (e, h, w) in
+            omega (s_listen-le n lim ci bs s3 s2 w3, move-weight lim ci bs s s3 e)
+      ] refl
+    | stopped r2 m2 ↦ λ e. absurd (grind (e, w))
   ] refl
