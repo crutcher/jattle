@@ -10,7 +10,7 @@ here=$(cd "$(dirname "$0")" && pwd); vars=$1; call=$2; shift 2
 s="${FROM:-${HEAP:+heap ($HEAP), }calling $call []}"; all=0; state=State; LOOK="Fast Look"; img=Image; [ -z "$HEAP" ] || { state="Heap × State"; LOOK="Heap HLook"; img=MemImage; }; for a in "$@"; do set -- $a; k=$1; n=$2; all=$((all+k)); [ "$n" = = ] && all=$((all+1)); shift 2; if [ "$n" = = ]; then s="gives_ ($*) (fast $k ($s))"; else s="set $n ($*) (fast $k ($s))"; fi; done
 ty=$(for v in $vars z_; do printf 'ℕ → '; done); 
 # a project of its own, in which the words that aren't opened are names without a meaning, so that they stay as they are
-[ -f "$here/antt-project.json" ] || "$here/run.sh" --version > /dev/null 2>&1; d=$here/.cache/${LOOKDIR:-look}; mkdir -p "$d/src" "$d/.cache"; cd "$d"; OPEN="same_word band $OPEN"; cp "$here/run.sh" .; for f in Kernel $img $([ -n "$HEAP" ] || echo Run) $LOOK ${USE:-}; do cmp -s "$here/src/$f.antt" "src/$f.antt" || cp "$here/src/$f.antt" src/; done
+[ -f "$here/antt-project.json" ] || "$here/run.sh" --version > /dev/null 2>&1; d=$here/.cache/${LOOKDIR:-look}; mkdir -p "$d/src" "$d/.cache"; cd "$d"; OPEN="same_word band $OPEN"; cp "$here/run.sh" .; for f in Kernel $img $([ -n "$HEAP" ] || echo Run) $LOOK ${USE:-}; do g=$here/src/$f.antt; [ -f "$g" ] || g=$here/look/$f.antt; cmp -s "$g" "src/$f.antt" || cp "$g" src/; done
 printf 'pub mod Words\npub mod Kernel\n%spub mod Looking\n%s' "$(for f in $img $([ -n "$HEAP" ] || echo Run) $LOOK; do echo "pub mod $f"; done)
 " "${USE:+pub mod $USE
 }" > src/Lib.antt

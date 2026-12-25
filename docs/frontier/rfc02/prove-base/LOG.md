@@ -29,7 +29,7 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 
 ## Where it stands
 
-12:43 UTC. **All ten are proved,** and both functions with memory, first for vectors that fill their memory and then for every vector. A proved Rattle `gcd` stands in for `Base`'s. Of a second ten, chosen and stated before any try, nine are proved; `powermod` is at work. The claim on one page is [CLAIM.md](CLAIM.md).
+12:53 UTC. **All ten are proved,** and both functions with memory, first for vectors that fill their memory and then for every vector. A proved Rattle `gcd` stands in for `Base`'s. Of a second ten, chosen and stated before any try, all ten are proved. The claim on one page is [CLAIM.md](CLAIM.md).
 
 | Function | By | Lines | of them machine | Minutes | Checker runs | Kit |
 |---|---|---|---|---|---|---|
@@ -54,7 +54,8 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 | `mod1` | Opus | 57 | 8, and 14 to join | 1.5 | 3 | third |
 | `cld` | Opus | 201 | 21, and 8 to join | 1 | 2 | third |
 | `fldmod` | Opus | 93 | 13, and 10 to join | 2.5 | 3 | third |
-| `gcdx` | Opus | 261, and 132 on signed words | not counted apart | 5 | 7 | third, with a loop |
+| `gcdx` | Opus | 261, and 132 on signed words | about 105 | 5 | 9 | third, with a loop |
+| `powermod` (p ≥ 0) | Opus | 1,183 in five files, 230 of them written by a script | about 590 | 17 | about 30 | third, with three loops |
 
 Minutes are the provers' own, by the clock of this machine.
 
@@ -91,7 +92,7 @@ The lines are a fair comparison. The minutes are none: both had the old proof's 
 
 ## What is proved or measured, and where
 
-- *Proved:* the 21 functions of the table, by `antt/run.sh check --no-cache src`: 1,872 declarations, none refused, 5 to 20 s. *Proved, by the lead:* `Local` (a run never looks below its own frames), `Forget` and `HLogic` (wiping values out can't change how a run ends, without and with a heap), `Fast` (an `ifelse` that doesn't stop), `Logic` and `Cuts` (calls, loops, paths). *Proved:* `fast/` (Rattle): what this `gcd` gives is what running `Base`'s own gives, and 220,256 pairs agree with rc1 beside it.
+- *Proved:* the 22 functions of the table, by `antt/run.sh check --no-cache src`: 2,067 declarations, none refused, 5 to 20 s. *Proved, by the lead:* `Local` (a run never looks below its own frames), `Forget` and `HLogic` (wiping values out can't change how a run ends, without and with a heap), `Fast` (an `ifelse` that doesn't stop), `Logic` and `Cuts` (calls, loops, paths). *Proved:* `fast/` (Rattle): what this `gcd` gives is what running `Base`'s own gives, and 220,256 pairs agree with rc1 beside it.
 - *Ran, by the first reviewer:* the first ten claims, transcribed over `BigInt`, against rc1 on edge values and 100,000 or more random inputs: no difference. *By the lead:* the same for the second ten, 200,000 or 300,000 inputs each.
 - *Ran:* 15,321 answers of primitives and 1,364 whole runs, computed by the checker and equal to rc1's (`export/run.sh`, then `antt/edges.sh`, 10 s), and 129 runs over a heap, with the memory that rc1 left (`MemEdges.antt`). For runs that throw, only the type is compared. Primitives on types and structs are only seen through whole runs.
 - *Ran:* `export/survey.jl`. Of the public functions of `Base` in the files about numbers that take one to three `Int64`s, 174 (each count of arguments apart) already run on the Julia-side kernel as in rc1, on a few edge values and with primitives that the proved kernel has. 44 more need another primitive, mostly on floating point.
@@ -104,8 +105,9 @@ The lines are a fair comparison. The minutes are none: both had the old proof's 
 - **The sampled runs missed a gap.** They were every so many of a list whose last argument turns fastest, so nearly all of `powermod`'s had m = 1. A prover found that the kernel got stuck on `powermod(3, 5, 7)`: the code asks whether a variable is defined yet, and the kernel knew only yes. The samples are spread now, and the exporter answers no where no way through the code has assigned the variable.
 - **The second review found three places where the kernel could have said something false,** none of them reached by this image: a type inside a tuple always counted as a `DataType`; a static parameter that the exporter couldn't write had a value; a small number of any width counted as an `Int64` in a question about types. All three are repaired, and all proofs passed with no change but one line in `Forget`.
 - **"Every vector" was too much:** `unsafe_wrap` makes two memories over the same bytes, and `reverse!` on one changes the other. The words say so now.
+- **The path finder gave way on `powermod`,** whose multiplier for fast division is computed by a loop two calls deeper: 32 paths in 6 minutes and 6 it couldn't join, and some lemmas too long for `rw`. The prover cut the paths at two more places with a script of its own (`antt/steps.py`). `paths.py` was made to turn every word at a head into a variable meanwhile, also in structs and waiting frames; it hasn't been tried on `powermod` since.
 - **A path of this machine was published:** `antt-project.json` in commit `53f1cff9` names the folder of AnTT's library. `run.sh` writes that file now, and git ignores it. The commit stays in the pushed history, since nothing is force-pushed: a line for the report.
 
 ## Next step
 
-`powermod`, then the report. After that: a heap for `paths.py`, words that compute by themselves when they are closed, and a loop whose head has more frames below than one.
+The report is written. After that: `paths.py` should cut long paths by itself; a heap for `paths.py`, words that compute by themselves when they are closed, and a loop whose head has more frames below than one.
