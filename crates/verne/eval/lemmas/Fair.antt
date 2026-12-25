@@ -1,13 +1,25 @@
 -- No statement ends in a limit by itself (RFC 01, RFC 12): out of fuel and no room for a call are the driver's (`move`'s), never a builtin's.
 -- So the tree of a program, grown with no limits, never ends in one (`Code.antt`).
-from std.Option use Option, some, none
-from std.Path use ◌≡◌
 from Prim.Native.Nat use ℕ
-from std.List use List
-from Rattle.base.specs use Value, Exception, stack_overflow, exhausted
-from Rattle.facts.specs.Lemmas.State use stop
-from Rattle.ir.specs use CodeInfo, Stmt
-from Rattle.eval.specs.EvalIr use Machine, Dest, deliver, s_step
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, Values, tuple, vcons, Exception, stack_overflow, exhausted
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, bind_step, map_step
+from Rattle.lexer.specs.Lex use same
+from Rattle.lexer.specs.Lemmas.End use cond-both as both
+from Rattle.ir.specs use CodeInfo, Operand, Stmt
+use Rattle.ir.specs as i
+from Rattle.types.specs.Typeof use type_value
+from Rattle.eval.specs.Eval use base_name
+from Rattle.eval.specs.EvalIr use Machine, Dest, deliver, s_step, read_m, invoke, apply_type_m, kwcall_m, ready, ready_m, s_call_with
+from Rattle.eval.specs.Monad use MS, bind, traverse
+from Rattle.eval.specs.Process use Process, Defs, Cell
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Reflect as rf
 
 -- Verne's own limits on a run: an activation's fuel, and the callers that may wait.
 pub data Limit : Type 0 where
@@ -21,11 +33,135 @@ limit_of stack_overflow = some calls
 limit_of exhausted = some steps
 limit_of other = none
 
+-- ---- What an answer ends in
+
+-- The limit that an answer stands for, if it does.
+abbrev limit_in : {A : Type 0} → Step Exception A → Option Limit
+limit_in (done a) = none
+limit_in (stop y) = limit_of y
+
+-- An answer that stands for no limit; and one with the state after it.
+abbrev Fair : {A : Type 0} → Step Exception A → Type 0
+Fair r = limit_in r ≡ none
+
+abbrev Fairs : {S A : Type 0} → Step Exception A × S → Type 0
+Fairs r = Fair r.0
+
+-- ---- The builtins on values
+
+-- `<`: tuples go by their elements.
+mutual
+  fair-less : (a c : Value) → Fair (b.less a c)
+  fair-less (tuple xs) (tuple ys) = fair-less_all xs ys
+  fair-less a c = grind_qf
+  fair-less_all : (xs ys : Values) → Fair (b.less_all xs ys)
+  fair-less_all (vcons x xs) (vcons y ys) = both Fair (b.equal x y) _ _ (fair-less_all xs ys) (fair-less x y)
+  fair-less_all xs ys = grind_qf
+
+-- Two operands, `^` apart; then any number of them, from the left.
+fair-binary : (o : ℕ) (n : List ℕ) (a c : Value) → Fair (b.binary o n a c)
+fair-binary o n a c =
+  both Fair (eqb o 49) _ _ grind_qf (both Fair (eqb o 15) _ _ refl (both Fair (eqb o 16) _ _ refl (both Fair (eqb o 21) _ _ refl (both Fair (eqb o 22) _ _ refl (
+  both Fair (leb 17 o && leb o 20 && (b.is_seq a || b.is_seq c)) _ _ (grind_qf (fair-less a c, fair-less c a)) (both Fair (b.is_float a || b.is_float c) _ _ grind_qf grind_qf))))))
+
+fair-fold : (o : ℕ) (n : List ℕ) (a : Value) (vs : List Value) → Fair (b.fold o n a vs)
+fair-fold o n a [] = refl
+fair-fold o n a (v ∷ vs) = grind (λ (w : Value). fair-fold o n w vs, fair-binary o n a v)
+
+fair-apply : (o : ℕ) (n : List ℕ) (vs : List Value) → Fair (b.apply o n vs)
+fair-apply o n (a ∷ c ∷ vs) = both Fair (b.is_nary o || b.is_nil vs) _ _ (fair-fold o n a (c ∷ vs)) grind_qf
+fair-apply o n vs = grind_qf
+
+-- Any builtin, a test of `b.call` at a time. (`text` and `intrinsic` are of any number `k`: the tactic would look `n` up in the table.)
+fair-call : (n : List ℕ) (vs : List Value) → Fair (b.call n vs)
+unfolding b.call
+fair-call n vs =
+  let o = b.op_of n in
+  let text : (k : ℕ) → Fair (b.text_call k vs) = λ k. grind_qf in
+  let intrinsic : (k : ℕ) → Fair (b.intrinsic_named n k vs) = λ k. grind_qf in
+  both Fair (eqb o 0) _ _ refl (both Fair (eqb o 25 || eqb o 26) _ _ refl (both Fair (eqb o 50) _ _ grind_qf (both Fair (eqb o 51) _ _ grind_qf (
+  both Fair (b.concat_call o vs) _ _ refl (both Fair (b.text_shape o vs) _ _ (text o) (both Fair (eqb o 57) _ _ grind_qf (both Fair (leb 52 o && leb o 56) _ _ refl (
+  both Fair (leb 28 o && leb o 30) _ _ grind_qf (both Fair (eqb o 31) _ _ refl (both Fair (eqb o 32) _ _ grind_qf (both Fair (eqb o 33) _ _ grind_qf (
+  both Fair (eqb o 34) _ _ grind_qf (both Fair (eqb o 35) _ _ grind_qf (both Fair (eqb o 36) _ _ grind_qf (both Fair (eqb o 37) _ _ grind_qf (
+  both Fair (eqb o 38) _ _ grind_qf (both Fair (eqb o 39) _ _ grind_qf (both Fair (eqb o 40) _ _ grind_qf (both Fair (eqb o 41) _ _ grind_qf (
+  both Fair (leb 100 o) _ _ (intrinsic o) (fair-apply o n vs)))))))))))))))))))))
+
+-- ---- The builtins on a process
+
+-- `fieldtype` asks each part of a union in turn, and keeps the first error, `miss`.
+fair-ask : (ds : Defs) (v : Value) (hs got : List ℕ) (miss : Option Exception) → elim miss [ | some y ↦ limit_of y | none ↦ none ] ≡ none → Fairs (rf.ask ds v hs got miss)
+fair-ask ds v [] got miss h = grind_qf
+fair-ask ds v (x ∷ hs) got miss h = grind (fair-ask ds v hs)
+
+fair-process : (n : List ℕ) (vs : List Value) (ds : Defs) (h : List Cell) → Fairs (rf.call_process n vs ds h)
+fair-process n vs ds h =
+  let o = b.op_of n in
+  both Fairs (eqb o 45) _ _ grind_qf (both Fairs (eqb o 46) _ _ grind_qf (both Fairs (eqb o 42) _ _ grind_qf (both Fairs (eqb o 43) _ _ grind_qf (
+  both Fairs (eqb o 44) _ _ grind_qf (both Fairs (eqb o 47) _ _ (grind (fair-ask)) (both Fairs (eqb o 48) _ _ grind_qf refl))))))
+
+-- Any builtin, on a process.
+fair-builtin : (n : List ℕ) (vs : List Value) (p : Process) → Fairs (rf.run_builtin n vs p)
+fair-builtin n vs p =
+  let full : (ws : List Value) → Fair (b.call_full n ws) = λ ws. both Fair (b.refusing n ws) _ _ refl (grind_qf (fair-call n ws)) in
+  both Fairs (b.proc_op (b.op_of n)) _ _ (fair-process n vs (Process.defs p) (Process.heap p)) (grind (full))
+
+-- ---- Statements
+
+-- An answer gone on with.
+fair-bind : {S A B : Type 0} (r : Step Exception A × S) (k : A → S → Step Exception B × S) → Fairs r → ((a : A) (s : S) → Fairs (k a s)) → Fairs (bind_step r k)
+fair-bind r k h hk = grind (hk)
+
+-- A name read as Base's. (Its number and its type are hidden behind variables, or the tactic would look it up in two tables.)
+fair-base : (n : List ℕ) → Fair (base_name n)
+fair-base n = go (b.op_of n) (type_value n) refl refl
+  where
+    go : (o : ℕ) (t : Option (ℕ × List ℕ)) → b.op_of n ≡ o → type_value n ≡ t → Fair (base_name n)
+    go o t e h = rw (e, h) (grind_qf only (tt))
+
+-- An operand read; and several, in order.
+fair-read : (ci : CodeInfo) (x : Operand) (m : Machine) → Fairs (read_m ci x m)
+fair-read ci (i.global i.main n) m = grind_qf (fair-base n)
+fair-read ci (i.global i.base n) m = fair-base n
+fair-read ci x m = grind_qf
+
+fair-reads : (ci : CodeInfo) (xs : List Operand) (m : Machine) → Fairs (traverse (read_m ci) xs m)
+fair-reads ci [] m = refl
+fair-reads ci (x ∷ xs) m = fair-bind (read_m ci x m) _ (fair-read ci x m) (λ v u. grind_qf (fair-reads ci xs u))
+
+-- A builtin's call, its arguments read first; `Core.apply_type`'s if `c`.
+fair-args : (ci : CodeInfo) (n : List ℕ) (c : Bool) (xs : List Operand) (m : Machine)
+    → Fairs (ready_m (bind (traverse (read_m ci) xs) (λ vs. cond c (apply_type_m vs) (invoke n vs))) m)
+fair-args ci n c xs m =
+  let as_ready : (r : Step Exception Value) → Fair r → Fair (map_step ready r) = λ r h. grind_qf in
+  as_ready _ (fair-bind (traverse (read_m ci) xs m) _ (fair-reads ci xs m) (λ vs u.
+    both (λ (k : MS Machine Value). Fairs (k u)) c _ _ grind_qf (fair-builtin n vs (Machine.process u))))
+
+-- `Core.kwcall`'s.
+fair-kwcall : (ci : CodeInfo) (xs : List Operand) (m : Machine) → Fairs (kwcall_m ci xs m)
+fair-kwcall ci (x ∷ f ∷ xs) m = fair-bind (read_m ci x m) _ (fair-read ci x m) (λ t u. fair-bind (read_m ci f u) _ (fair-read ci f u) (λ v w. grind_qf (fair-reads ci xs w)))
+fair-kwcall ci xs m = refl
+
+-- Any call: by a name of Base or Core, a throw too; or of a value, a builtin's or a method's.
+fair-called : (bs : Option (List CodeInfo)) (ci : CodeInfo) (xs : List Operand) (m : Machine) → Fairs (s_call_with bs ci xs m)
+fair-called bs ci [] m = refl
+fair-called bs ci (i.global i.base n ∷ xs) m = grind_qf (fair-args ci n false xs m)
+fair-called bs ci (i.global i.core n ∷ xs) m = grind_qf (fair-kwcall ci xs m, fair-args ci n (same n (bytes "apply_type")) xs m)
+fair-called bs ci (i.literal v ∷ xs) m = grind_qf (fair-args ci (b.canon (b.value_op v)) false xs m, fair-reads ci xs m)
+fair-called bs ci (f ∷ xs) m = fair-bind (read_m ci f m) _ (fair-read ci f m) (λ v u. grind_qf (fair-args ci (b.canon (b.value_op v)) false xs u, fair-reads ci xs u))
+
+fair-step : (bs : Option (List CodeInfo)) (ci : CodeInfo) (j : ℕ) (st : Stmt) (m : Machine) → Fairs (s_step bs ci j st m)
+fair-step bs ci j (i.call xs) m = grind_qf (fair-called bs ci xs m)
+fair-step bs ci j (i.assign x (i.rhs_call xs)) m = grind_qf (fair-called bs ci xs m)
+fair-step bs ci j (i.define_method f ts k) m = grind_qf (fair-reads ci ts m)
+fair-step bs ci j (i.new_struct xs) m = grind_qf (fair-reads ci xs m)
+fair-step bs ci j (i.declare_struct n x mu fs ts) m = grind_qf (fair-reads ci ts m)
+fair-step bs ci j st m = grind_qf
+
 -- **A statement's own exception stands for no limit.**
 pub s_step-fair : (bs : Option (List CodeInfo)) (ci : CodeInfo) (i : ℕ) (st : Stmt) (m : Machine) (y : Exception)
     → (s_step bs ci i st m).0 ≡ stop y → limit_of y ≡ none
-s_step-fair bs ci i st m y e = ?step
+s_step-fair bs ci i st m y e = ap limit_in (sym e) ∙ fair-step bs ci i st m
 
 -- **Nor does a value's delivery to its caller.**
 pub deliver-fair : (dst : Dest) (v : Value) (m : Machine) (y : Exception) → (deliver dst v m).0 ≡ stop y → limit_of y ≡ none
-deliver-fair dst v m y e = ?deliver
+deliver-fair dst v m y e = grind_qf
