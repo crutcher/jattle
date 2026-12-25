@@ -1,14 +1,15 @@
 # laws: the laws of bigint's `BigInt`, as property tests
 
-This package states the laws of [`bigint`](../README.md)'s operations as
-[`check`](../../../rattle/check/README.md) properties, with [`expect`](../../../rattle/expect/README.md)'s matchers on the
+This package checks the laws of [`bigint`](../README.md)'s operations, stated in
+[`bigint_testing`](../testing/README.md)'s `laws` as [`check`](../../../rattle/check/README.md) properties (#1715), so that
+[`bigint_fuzz`](../fuzz/README.md) runs the same ones for longer. Each is checked with [`expect`](../../../rattle/expect/README.md)'s matchers on the
 integers themselves: `BigInt` has `PartialEq` and `Show`, so a failure shows both values in decimal.
-Like [`nat`'s laws](../../nat/laws/README.md), it is a crate of tests only, apart from the library.
+Like [`nat`'s laws](../../nat/laws/README.md), it is a crate of tests only.
 `bigint` has no tests of its own beside these.
 
 ## What it checks
 
-`BigInt`'s operations, on integers drawn as a sign and then a `Nat` from `nat_testing::nats()`: a
+`BigInt`'s operations, on integers drawn by `bigint_testing::ints()`: a sign and then a `Nat` from `nat_testing::nats()`: a
 few limbs, now and then many, each limb an edge value about half the time.
 
 - **Ring:** `(a + b) - b == a`, `a - b == a + (-b)`; `+` and `*` commute, and `*` distributes.
@@ -39,7 +40,7 @@ failed with both sides.
 
 ## How it is checked
 
-- **Tests only.** The properties are `#[cfg(test)]` code; the crate has no specs of its own.
+- **Tests only.** The properties live in `bigint_testing`; this crate has one test, which runs them all, and no specs of its own.
 - **Mutation testing:** `tools/python/mutants.py bigint` runs every test under `crates/math/bigint`, these laws
   included, against each mutant of `bigint`.
 - **Against a reference:** the differential test's driver ([`tests/drivers/bigint`](../../../../tests/drivers/bigint)) compares the same operations with a reference implementation.
