@@ -453,6 +453,10 @@ export interface LandEnv {
   currentPicks: (pr: number) => string[];
 }
 
+function subjectOf(run: Runner, w: string, c: string): string {
+  return run(["git", "log", "-1", "--format=%s", c], w).stdout.trim();
+}
+
 /** Whether `picks`, cherry-picked onto the parent of `tested`'s first commit, end at `tested`'s last tree. */
 export function replaysTo(run: Runner, w: string, picks: string[], tested: string[]): boolean {
   if (picks.length === 0 || tested.length === 0) return false;
@@ -489,12 +493,17 @@ function rebuild(env: LandEnv, branch: string, shas: string[], onto: string): st
 export function land(env: LandEnv, tested: string, plan: [number, string[]][]): boolean {
   const { run, worktree: w, hub, log } = env;
   const pid = (c: string) => patchId(run, w, c);
+  const below = new Set<string>();
   for (const [n, tested] of plan) {
     const info = hub.pr(n);
     if (info.state !== "open") { log(`#${n} is ${info.merged ? "merged" : info.state}: stop`); return false; }
     const rec = env.recorded(n);
     if (rec === null) { log(`#${n}: no picks recorded at assembly: stop`); return false; }
-    const picks = env.currentPicks(n);
+    // A layer below in this plan whose branch an earlier, stopped landing rebuilt leaves its old commit
+    // among this layer's own (B41: #1723 rebuilt, then #1787 counted #1723's old commit as its own): a
+    // commit with the subject of a lower layer's tested one is that layer's, not this one's.
+    const picks = env.currentPicks(n).filter(c => !below.has(subjectOf(run, w, c)));
+    for (const t of tested) below.add(subjectOf(run, w, t));
     const now = picks.map(pid);
     if (now.join() === rec.join()) continue;
     // Its owner rebased it, or changed it. A rebase that resolved its conflicts as the batch did (B32's
