@@ -11,12 +11,17 @@ include(joinpath(@__DIR__, "programs.jl"))
 # `MethodError` lists Base's constructors, one of them at a path in Julia's installation.
 unsupported_char(f, args) = f === Char && !(length(args) == 1 && args[1] isa Union{Int64, Bool, Float64})
 
+# `Float64`, `Int64` or `Bool` of more than one argument, one a number (#1649): Verne refuses it, since
+# Julia's closest candidates then depend on which arguments meet which methods.
+unsupported_conversion(f, args) = any(t -> f === t, (Float64, Int64, Bool)) && length(args) != 1 && any(a -> a isa Number, args)
+
 function call(k, n, t1, v1, t2, v2, t3, v3)
     f = getfield(Base, Symbol(NAMES[k + 1]))
     # A tuple: an array would promote a Bool among Int64s.
     args = (value(t1, v1), value(t2, v2), value(t3, v3))[1:min(n, 3)]
     unsupported_power(f, args) && return "Unsupported -"
     unsupported_char(f, args) && return "Unsupported -"
+    unsupported_conversion(f, args) && return "Unsupported -"
     io = IOBuffer()
     result = try
         f === println ? println(io, args...) : f === print ? print(io, args...) : f(args...)
