@@ -14,9 +14,11 @@ from Rattle.ast.specs use bool as lit_bool
 from Rattle.ast.specs use Span, literal_power, negative
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, app as e_app
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters, Curly, Splat
+from Rattle.syntax.types use Braces, Comparison
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
+from Rattle.lexer.types use KwWhere, Supertype
 from Rattle.syntax.specs.Classes use same_head
 
 -- A scope block's kind: `let`'s are hard; a loop's body is neutral (soft only in the REPL).
@@ -41,6 +43,9 @@ pub data Core : Type 0 where
   ref : List ℕ → Core
   -- A name that isn't a variable: a keyword argument's.
   quoted : List ℕ → Core
+  -- A global of Core, which no program can rebind (#1235): `where`'s `Core.TypeVar`, `Core.UnionAll` and
+  -- `Core.Any`, as JuliaLowering's `core` names them.
+  core_ref : List ℕ → Core
   head : Head → Core
   named : List ℕ → Core
   kw : Core
@@ -139,6 +144,10 @@ mk g x = cond g (decl_global x) (decl_local x)
 abbrev pub is_block : Expr → Bool
 is_block (e_head h _) = same_head h Block
 is_block other = false
+
+abbrev pub is_braces : Expr → Bool
+is_braces (e_head h _) = same_head h Braces
+is_braces other = false
 
 -- The parts of a `let`'s bindings or a `for`'s specs: a `block`'s arguments, or the one.
 abbrev pub parts : Expr → List Expr
@@ -570,6 +579,63 @@ abbrev pub quote_of : List Expr → Core
 quote_of (e_sym x _ ∷ []) = quoted x
 quote_of other = bad
 
+-- ---- `where` (#1235)
+
+-- `T<:U` and `T>:L`, by the head: the variable, and its `Core.TypeVar`'s arguments after its name, `U`,
+-- and `L` and `Core.Any`.
+abbrev pub tv_pair : (Expr → Core) → Head → List ℕ → Expr → Option (List ℕ × List Core)
+tv_pair d h t u = cond (same_head h (HeadToken Subtype)) (some (t, d u ∷ []))
+  (cond (same_head h (HeadToken Supertype)) (some (t, d u ∷ core_ref (bytes "Any") ∷ [])) none)
+
+-- `L<:T<:U` and `U>:T>:L`, by the comparison's operators: the variable, and `L` and `U`, the lower bound
+-- first as Julia evaluates them.
+abbrev pub tv_chain : (Expr → Core) → List ℕ → List ℕ → List ℕ → Expr → Expr → Option (List ℕ × List Core)
+tv_chain d o o2 t l u = cond (same o (bytes "<:") && same o2 (bytes "<:")) (some (t, d l ∷ d u ∷ []))
+  (cond (same o (bytes ">:") && same o2 (bytes ">:")) (some (t, d u ∷ d l ∷ [])) none)
+
+-- A `where` bound, by its spine: `T`, `T<:U`, `T>:L`, `L<:T<:U` or `U>:T>:L`. Anything else is Julia's
+-- syntax error ("expected type name or type bounds").
+abbrev pub tv_shape : (Expr → Core) → Expr → List Expr → Option (List ℕ × List Core)
+tv_shape d (e_sym t _) [] = some (t, [])
+tv_shape d (e_head h _) (e_sym t _ ∷ u ∷ []) = tv_pair d h t u
+tv_shape d (e_head h _) (l ∷ e_sym o _ ∷ e_sym t _ ∷ e_sym o2 _ ∷ u ∷ []) = cond (same_head h Comparison) (tv_chain d o o2 t l u) none
+tv_shape d other args = none
+
+abbrev pub tv_of : (Expr → Core) → Expr → Option (List ℕ × List Core)
+tv_of d e = let (h, args) = spine e in tv_shape d h args
+
+-- The bounds in braces (`where {T, S<:T}`), each by `tv_of`, after `acc`.
+abbrev pub tv_bounds : (Expr → Core) → List (List ℕ × List Core) → List Expr → Option (List (List ℕ × List Core))
+tv_bounds d acc [] = some acc
+tv_bounds d acc (b ∷ bs) = elim (tv_of d b) [ | some x ↦ tv_bounds d (acc ++ (x ∷ [])) bs | none ↦ none ]
+
+-- A `where`'s bounds, by the spine of what follows it: braces of bounds, or one.
+abbrev pub where_shape : (Expr → Core) → Expr → List Expr → Option (List (List ℕ × List Core))
+where_shape d h args = cond (is_braces h) (tv_bounds d [] args) (elim (tv_shape d h args) [ | some x ↦ some (x ∷ []) | none ↦ none ])
+
+abbrev pub where_bounds : (Expr → Core) → Expr → Option (List (List ℕ × List Core))
+where_bounds d b = let (h, args) = spine b in where_shape d h args
+
+-- One bound around `body`, as Julia 1.14 lowers `body where T`: a hard block whose own local `T` starts as
+-- `Core.TypeVar(:T, …)`, evaluated outside it, and whose value is `Core.UnionAll(T, body)`.
+abbrev pub wrap1 : List ℕ × List Core → Core → Core
+wrap1 x body = let_in hard x.0 (capply (head Call) (core_ref (bytes "TypeVar") ∷ quoted x.0 ∷ x.1))
+  (capply (head Call) (core_ref (bytes "UnionAll") ∷ ref x.0 ∷ body ∷ []))
+
+-- The bounds around `body`, the first outermost: `body where {T, S}` is `(body where S) where T`.
+abbrev pub wrap_where : List (List ℕ × List Core) → Core → Core
+wrap_where [] body = body
+wrap_where (x ∷ rest) body = wrap1 x (wrap_where rest body)
+
+-- `body where bounds` (#1235), in an expression: its bounds around the body. A bound Julia refuses isn't
+-- supported. (A method's `where` is its signature's, which `function_of` and `def_of` read.)
+abbrev pub where_of : (Expr → Core) → List Expr → Core
+where_of d (body ∷ b ∷ []) = elim (where_bounds d b) [
+  | some bs ↦ wrap_where bs (d body)
+  | none ↦ bad
+]
+where_of d other = bad
+
 -- `a.x`, a name after a dot (#740): `getproperty(a, :x)`, as Julia lowers it. Any other dot isn't
 -- supported.
 abbrev pub dot_of : (Expr → Core) → List Expr → Core
@@ -577,7 +643,8 @@ dot_of d (a ∷ e_sym x _ ∷ []) = capply (head (HeadToken Dot)) (d a ∷ quote
 dot_of d other = bad
 
 -- `x = v`, a declaration, a loop, a `let`, a definition, implicit multiplication (`2c`, Julia's `*(2, c)`, #395),
--- `a <: b` (a head of its own in the syntax, Julia's call `<:(a, b)`, #740), or any other head over its arguments.
+-- `a <: b` (a head of its own in the syntax, Julia's call `<:(a, b)`, #740), `where` (#1235), or any other head
+-- over its arguments.
 abbrev pub by_head : (Expr → Core) → Head → Span → List Expr → Core
 by_head d h sp args =
     cond (same_head h (HeadToken Eq)) (eq_of d h sp args)
@@ -590,11 +657,12 @@ by_head d h sp args =
               (cond (same_head h (HeadToken Subtype)) (capply (app (head Call) (ref (bytes "<:"))) (map d args))
               (cond (same_head h (HeadToken KwQuote)) (quote_of args)
               (cond (same_head h (HeadToken Dot)) (dot_of d args)
+              (cond (same_head h (HeadToken KwWhere)) (where_of d args)
                 (cond (same_head h Call && has_dup (names_of args)) (app kw_repeat (generic d h args))
                   (cond (same_head h (HeadToken Amp)) invalid
                     (cond (same_head h (HeadToken KwFunction)) (function_of d (Span.start sp) args)
                       (cond (same_head h (HeadToken KwAbstract)) (abstract_of args)
-                        (cond (same_head h (HeadToken KwStruct)) (struct_of (Span.start sp) args) (generic d h args)))))))))))))))
+                        (cond (same_head h (HeadToken KwStruct)) (struct_of (Span.start sp) args) (generic d h args))))))))))))))))
 
 -- `a.x`'s object and field, when the object is a name (#740): what `a.x op= v` may read twice.
 abbrev pub name_getter : Core → Option (List ℕ × List ℕ)

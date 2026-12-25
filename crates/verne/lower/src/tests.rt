@@ -82,6 +82,10 @@ fn sexp_step<'a>(c: &'a Core, out: &mut Text, todo: &mut Vec<Work<'a>>) {
             out.push_byte(b':');
             out.push(k);
         }
+        Core::CoreRef(k) => {
+            out.push(b"Core.");
+            out.push(k);
+        }
         Core::Head(h) => {
             out.push_byte(b'(');
             head_text(*h, out);
@@ -282,6 +286,33 @@ fn let_makes_a_hard_block_per_binding() -> u8
         // `let x = 1, y` is a block for `x`, holding a block for `y`; no bindings, one hard block.
         expect_that_pure!(log, core_of(b"let x = 1, y\nx\nend"), eq(text("(let hard x 1 (scope hard (seq (local y) (block x))))")));
         expect_that_pure!(log, core_of(b"let\nend"), eq(text("(scope hard (block))")));
+            Ok(())
+    }).finish()
+}
+
+/// `where` in an expression (#1235), as Julia 1.14 lowers it: each bound a hard `let` whose local starts
+/// as `Core.TypeVar(:T, …)`, around `Core.UnionAll` of it and the body, the first bound outermost. A bound
+/// that Julia refuses ("expected type name or type bounds") isn't supported.
+#[test]
+#[partial]
+fn where_is_typevars_and_unionalls() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, core_of(b"A where T"), eq(text("(let hard T (call Core.TypeVar :T) (call Core.UnionAll T A))")));
+        expect_that_pure!(log, core_of(b"A where T<:U"), eq(text("(let hard T (call Core.TypeVar :T U) (call Core.UnionAll T A))")));
+        expect_that_pure!(log, core_of(b"A where T>:L"), eq(text("(let hard T (call Core.TypeVar :T L Core.Any) (call Core.UnionAll T A))")));
+        // Both chains give the lower bound first, as Julia evaluates it.
+        expect_that_pure!(log, core_of(b"A where L<:T<:U"), eq(text("(let hard T (call Core.TypeVar :T L U) (call Core.UnionAll T A))")));
+        expect_that_pure!(log, core_of(b"A where U>:T>:L"), eq(text("(let hard T (call Core.TypeVar :T L U) (call Core.UnionAll T A))")));
+        expect_that_pure!(log, core_of(b"A where {T, S<:T}"),
+            eq(text("(let hard T (call Core.TypeVar :T) (call Core.UnionAll T (let hard S (call Core.TypeVar :S T) (call Core.UnionAll S A))))")));
+        expect_that_pure!(log, core_of(b"A where {}"), eq(text("A")));
+        expect_that_pure!(log, core_of(b"A where 1"), eq(text("bad")));
+        expect_that_pure!(log, core_of(b"A where Int<:T>:Int"), eq(text("bad")));
             Ok(())
     }).finish()
 }
