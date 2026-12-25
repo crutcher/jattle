@@ -10,7 +10,7 @@
 - **Likeliest failure.** Typed memory read through raw pointers of another type. Second: a primitive that calls back into Julia, which wants a continuation in the state.
 - **What the red team will find:** at least two programs that the state can't express. My guesses: finalizers and weak references, and memory that C gave us.
 
-## Where it stands (19:43 UTC)
+## Where it stands (20:36 UTC)
 
 The state, the step, subtyping, method choice, and 310 of the 438 primitives are written and check from nothing in about 4 s. All that a program can say with `Base` alone runs, but for what is listed under "Not there" in the report.
 
@@ -20,16 +20,16 @@ The state, the step, subtyping, method choice, and 310 of the 438 primitives are
 |---|---|---|---|---|---|---|
 | `many_text.jl`: strings, numbers as text, regular `Base` text functions | 99 | 98 | 1 | 0 | 0 | 1 |
 | `many_values.jl`: numbers, arrays, dictionaries, sorting | 99 | 99 | 0 | 0 | 0 | 1 |
-| `many_control.jl`: loops, exceptions, closures, keywords | 87 | 82 | 5 | 0 | 0 | 3 |
-| `many_edges.jl`: odd corners that broke something once | 127 | 123 | 4 | 0 | 0 | 0 |
+| `many_control.jl`: loops, exceptions, closures, keywords | 89 | 82 | 7 | 0 | 0 | 1 |
+| `many_edges.jl`: odd corners that broke something once | 132 | 128 | 4 | 0 | 0 | 0 |
 | `many_rows.jl`: one primitive each | 284 | 284 | 0 | 0 | 0 | 0 |
 | `many_define.jl`: methods, types and modules made while running | 131 | 128 | 1 | 2 | 0 | 1 |
 | `many_tasks.jl`: tasks, channels, locks | 63 | 63 | 0 | 0 | 0 | 0 |
-| `many_output.jl`: printing, to both streams | 29 | 28 | 1 | 0 | 0 | 1 |
+| `many_output.jl`: printing, to both streams | 30 | 28 | 2 | 0 | 0 | 0 |
 | `many_exit.jl`: `exit`, its hooks, finalizers at the end | 14 | 13 | 1 | 0 | 0 | 0 |
 | `many_errors.jl`: the whole text of an error | 1 | 1 | 0 | 0 | 0 | 0 |
-| **All** | 934 | 919 | 13 | 2 | 0 | 7 |
-| The fresh attacker's programs | 146 | 126 | 15 | 2 | 3 | 14 |
+| **All** | 942 | 924 | 16 | 2 | 0 | 4 |
+| The fresh attacker's programs | 147 | 127 | 18 | 2 | 0 | 13 |
 
 "Otherwise" are two programs that differ by a warning of rc1's about an access that it calls deprecated (DECISIONS.md, last table). "Left out" are programs that need over a million steps, or something that an image can't hold.
 
@@ -37,8 +37,8 @@ The state, the step, subtyping, method choice, and 310 of the 438 primitives are
 
 | | How many | Otherwise than rc1 |
 |---|---|---|
-| Primitives called one by one, also with wrong arguments | 5,209 calls: 5,057 as rc1, 37 otherwise, 76 stop, 39 left out | 19 known differences (DECISIONS.md, last table) and 18 of the test's own, such as globals that an earlier call had changed |
-| Questions about types, method choice and static parameters, from `Base`'s own methods, three shapes of tuples, and types grown at random: `tools/ask.py` | 252,000 on the last commit | no wrong subtype; 12 otherwise, in forms that nobody writes: a bound inside a bound, or types that have no values; 461 "can't tell", all about kinds of types |
+| Primitives called one by one, also with wrong arguments | 5,209 calls: 5,057 as rc1, 37 otherwise, 77 stop, 38 left out | 19 known differences (DECISIONS.md, last table) and 18 of the test's own, such as globals that an earlier call had changed |
+| Questions about types, method choice and static parameters, from `Base`'s own methods, three shapes of tuples, and types grown at random: `tools/ask.py` | 315,000, 63,000 of them on the last commit | no wrong subtype; 17 otherwise, nearly all with a bound inside a bound; 601 "can't tell", all about kinds of types |
 | Random operations on bits and floats | 15,707 | none |
 | The prelude against rc1's C code | 20,044 | none |
 
@@ -161,6 +161,8 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 - **Questions about types that no longer found anything were the wrong questions.** They came from `Base`'s own signatures and from forms that I had thought of. After 91,500 of them, two wrong answers. Then two new shapes, asked of the same definition: of 12,000 about tuples made from two variables 366 were wrong, and of 6,000 about types inside types 65. Asked when those were repaired: a third shape, tuples with counts, found one more in 6,000, and types grown at random from a grammar, the second mostly loosened from the first, 7 in 6,000. After the repairs, 6 in 12,000 of the last kind, all in static parameters. What finds nothing any more needs a new shape, not more seeds.
 - Names that clash with library names (`native`, `text`), helper functions that aren't `abbrev` in the library (`xor`), and a `cat` without input that waited for two minutes.
 
+- **A limit of mine passed for a limit of the definition.** 18 of the attacker's programs counted as "too long for the checker", at 300 seconds and 8 GB. Run alone, with more of both, every one had an answer: 15 as in rc1, 3 a stop with a reason. napes asked for the reruns. And one of my own that I had left out as too long showed what no test of mine had: `println(typeof([1.0]))` stops.
+
 ## Red team 2, the cold reader
 
 Two days hold for the core: 14 hours, 18 with the statements of the theorems. Everything written by hand takes six to seven days, 11 hours of it `Choice` and `Specific`. Of its ten hardest places seven are changed (a worked example of a call, a table of the verbs, a drawing of a stretch, `contains`, `afterwards`, "host" for the outside, windows explained); three stay: which signature wins, four kinds of nothing, and layouts inside `Memory`. Not repaired: two threads that run one task (no program gets there with one thread).
@@ -186,4 +188,12 @@ Also: `push!` onto a `Vector{Union{Int,Missing}}` stopped, and blamed the progra
 
 ## Next step
 
-For whoever goes on: programs with two threads (a run begins with one, and nothing starts another); `jl_type_intersection`, which 8 of the kernel's programs wanted too; stack traces as arrays; the types that equal a parameter of `Type`, where the last questions still end in "can't tell"; and new shapes of question about types, since each has found something.
+For whoever goes on: programs with two threads (a run begins with one, and nothing starts another); `jl_type_intersection`, which 8 of the kernel's programs wanted too; `jl_module_names`, without which printing a type such as `Vector{Int64}` stops, since Julia looks through all names of `Base` for a short one; stack traces as arrays; the types that equal a parameter of `Type`, where the last questions still end in "can't tell"; and new shapes of question about types, since each has found something.
+
+**A possible follow-up, if somebody needs it: run the long programs again on the last commit.** All of my own programs but four ran on `8cedad55`. These ran only on the commit before, `743ba50c`, which differs in one rule about unions, so nothing says that they'd end otherwise:
+
+- the attacker's `a1` (34 programs), and `a6` t013, `a7` t012, t013 and t018, `a8` t007, t008 and t010;
+- of mine, `many_control` t044 and t045, and `many_output` t017 and t030 (over a million steps each, and each stops with a reason);
+- one of the 20 conformance programs that the coordinating session had picked.
+
+Each needs 5 to 20 GB and 3 to 10 minutes on an idle machine. One at a time: `ROOM=20GiB LIMIT=3000 PATIENCE=5000000 MOVES=5000000 tools/compare.py tools/programs/attack/a7.jl WORKDIR t012`; without the last word, all of a file.
