@@ -8,19 +8,22 @@
   schedule.py next [--kind K] [--claimable any|maintainer|local]
                                  the first Ready issue in the order that can start (its blockers
                                  closed; not an epic; its files clear of every live claim's), of
-                                 kind K if given, that a claimer of that kind may take
+                                 kind K if given, that a claimer of that kind may take (by the
+                                 item's claim:* label, else its Claimable field, else maintainer)
   schedule.py move N --after M   moves issue N to just after issue M (--first: to the top)
   schedule.py sync [--claims] [--apply]
                                  renumbers Rank to follow the order dragged in the project, and
                                  derives each open issue's Iteration from that order (not with
                                  --claims); then mirrors the claim comments into Status and Agent,
                                  releases expired leases, and gives Status Handoff to the PRs labelled
-                                 `handoff` that have none (handoff.sh's label-only fallback): a dry
-                                 run without --apply
+                                 `handoff` that have none (handoff.sh's label-only fallback), and
+                                 keeps the claim:* labels and the Claimable field in step (the label
+                                 wins): a dry run without --apply
   --per-iteration N              (add, move, sync) open tasks per iteration; 8 by default
   schedule.py audit [--strict]   what keeps the schedule and the queue from showing the work
   schedule.py check              resolves the names this tool looks up (exit 1 if one is missing)
-  schedule.py setup              creates the Agent field if it is missing; names the Status options
+  schedule.py setup              creates what is missing of the Agent and Claimable fields and the
+                                 claim:* labels; names the Status options still to add
   schedule.py claim N --agent REF --branch B [--layers TEXT] [--paths P,...] [--env TEXT]
                     [--session URL] [--lease-hours H] [--force] [--comment-only]
                                  claims issue N for an agent (REF: <login>/<ref>, or a ref alone): posts
@@ -82,6 +85,13 @@ within its lease wins, ties broken by comment id (`settle`). A claim's `paths` (
 paths its issue's body names, else its `area:*` label's) are checked against the Ready items: `next`
 skips those that overlap a live claim, and `audit` lists the overlaps.
 
+Who may claim a Ready item is its Claimable value (#1459): `any` (any agent, a contributor's included),
+`maintainer` (the maintainer's agents, on any machine) or `local` (the coordinator's pool on this
+machine). It is a single-select project field mirrored by the labels `claim:any`, `claim:maintainer`
+and `claim:local`, which accounts without project access can read and set; the label wins when they
+disagree (`sync` mirrors it), and an item with neither reads as `maintainer`. `setup` creates the
+field and the labels; `next --claimable` picks by it; `audit` lists the Ready items out of step.
+
 The project, its fields and its items are looked up at run time by the project's title and owner.
 """
 import argparse, datetime, functools, json, os, re, subprocess, sys, time
@@ -89,7 +99,7 @@ import argparse, datetime, functools, json, os, re, subprocess, sys, time
 OWNER = "crutcher"
 REPO = "verne"
 TITLE = "Verne schedule"
-RANK, ITERATION, KIND, STATUS, AGENT = "Rank", "Iteration", "Kind", "Status", "Agent"
+RANK, ITERATION, KIND, STATUS, AGENT, CLAIMABLE_FIELD = "Rank", "Iteration", "Kind", "Status", "Agent", "Claimable"
 KINDS = ("Feature", "Meta", "Introspection")
 # The work queue's states (docs/PLANNING.md), each with the Status option names that mean it, lower
 # case, the preferred first: Todo is Backlog until the maintainer renames it.
@@ -121,6 +131,20 @@ def graphql(query, **variables):
     if query.lstrip().startswith("mutation"):
         time.sleep(PAUSE)
     return json.loads(out.stdout)["data"]
+
+
+def rest(method, path, **fields):
+    """Runs a REST call through `gh api` (`fields` as `-f` strings); returns its JSON, or None for an
+    empty answer. Tests replace this function."""
+    args = ["gh", "api", "-X", method, path]
+    for name, value in fields.items():
+        args += ["-f", f"{name}={value}"]
+    out = subprocess.run(args, capture_output=True, text=True)
+    if out.returncode:
+        sys.exit(f"schedule.py: gh api {method} {path} failed: {out.stderr.strip() or out.stdout.strip()}")
+    if method != "GET":
+        time.sleep(PAUSE)
+    return json.loads(out.stdout) if out.stdout.strip() else None
 
 
 ITERATIONS = "iterations { id title startDate duration } completedIterations { id title startDate duration }"
@@ -171,8 +195,9 @@ def queue_options(field):
 
 
 def project():
-    """The project's id, the ids of its Rank, Iteration, Kind, Status and Agent fields, the Iteration
-    field's iterations, the Kind field's options by name, and the Status field's by queue state."""
+    """The project's id, the ids of its Rank, Iteration, Kind, Status, Agent and Claimable fields, the
+    Iteration field's iterations, the Kind field's options by name, the Status field's by queue state,
+    and the Claimable field's by value (`CLAIMABLE`)."""
     found = find_project()
     if not found:
         sys.exit(f"schedule.py: no project titled {TITLE!r} for {OWNER}")
@@ -181,10 +206,14 @@ def project():
     kind = fields.get(KIND)
     status = fields.get(STATUS)
     agent = fields.get(AGENT)
+    claimable = fields.get(CLAIMABLE_FIELD)
     return {"id": found["id"], "rank": fields[RANK]["id"], "iteration": iteration and iteration["id"],
             "iterations": iterations_of((iteration or {}).get("configuration") or {}),
             "kind": kind and kind["id"], "kinds": {o["name"]: o["id"] for o in (kind or {}).get("options") or []},
-            "status": status and status["id"], "statuses": queue_options(status), "agent": agent and agent["id"]}
+            "status": status and status["id"], "statuses": queue_options(status), "agent": agent and agent["id"],
+            "claimable": claimable and claimable["id"],
+            "claimables": {o["name"].strip().lower(): o["id"] for o in (claimable or {}).get("options") or []
+                           if o["name"].strip().lower() in CLAIMABLE}}
 
 
 def labels_mark_claims(proj):
@@ -195,7 +224,8 @@ def labels_mark_claims(proj):
 def check():
     """The external names this tool looks up, resolved (spill 041: a rename changed `TITLE` while the
     project kept its old one): the repository, the project by its title, its Rank, Iteration, Kind,
-    Status and Agent fields, the Kind field's options, and the Status options that exist today. Gives
+    Status, Agent and Claimable fields, the Kind and Claimable fields' options, and the Status options
+    that exist today. Gives
     the names that don't resolve; raises `OSError` if GitHub can't be asked."""
     repo = subprocess.run(["gh", "repo", "view", f"{OWNER}/{REPO}", "--json", "name"], capture_output=True, text=True)
     if repo.returncode and ("Could not resolve" in repo.stderr or "not found" in repo.stderr.lower()):
@@ -208,8 +238,11 @@ def check():
     if not found:
         return missing + [f"project {TITLE!r} of {OWNER}"]
     fields = found["fields"]
-    missing += [f"field {name!r} of project {TITLE!r}" for name in (RANK, ITERATION, KIND, STATUS, AGENT)
-                if name not in fields]
+    missing += [f"field {name!r} of project {TITLE!r}" for name in (RANK, ITERATION, KIND, STATUS, AGENT,
+                                                                    CLAIMABLE_FIELD) if name not in fields]
+    if CLAIMABLE_FIELD in fields:
+        options = {o["name"].strip().lower() for o in fields[CLAIMABLE_FIELD].get("options") or []}
+        missing += [f"option {v!r} of field {CLAIMABLE_FIELD!r}" for v in CLAIMABLE if v not in options]
     if KIND in fields:
         options = {o["name"] for o in fields[KIND].get("options") or []}
         missing += [f"option {k!r} of field {KIND!r}" for k in KINDS if k not in options]
@@ -231,8 +264,8 @@ def is_epic(issue_type, labels):
 def items(proj):
     """Every issue in the project, in its manual (dragged) order, with what `derive` needs (its
     milestone, whether it is an epic, and the open issues of this repository that it is blocked by),
-    and what the queue needs: its Status and queue state, Agent, labels, last update, and the pull
-    requests that close it."""
+    and what the queue needs: its Status and queue state, Agent, Claimable (lower case, or None),
+    labels, last update, and the pull requests that close it."""
     out, after = [], None
     while True:
         data = graphql("""query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 {
@@ -245,11 +278,13 @@ def items(proj):
               kind: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
               status: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
               agent: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldTextValue { text } }
+              claimable: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
               content { ... on Issue { id number title state url updatedAt issueType { name } milestone { title }
                 labels(first: 50) { nodes { name } }
                 closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number state updatedAt } }
                 blockedBy(first: 100) { nodes { number state repository { nameWithOwner } } } } } } } } } }"""
-                       % (RANK, ITERATION, KIND, STATUS, AGENT), id=proj["id"], **({"after": after} if after else {}))
+                       % (RANK, ITERATION, KIND, STATUS, AGENT, CLAIMABLE_FIELD), id=proj["id"],
+                       **({"after": after} if after else {}))
         page = data["node"]["items"]
         for node in page["nodes"]:
             issue = node.get("content") or {}
@@ -270,6 +305,7 @@ def items(proj):
                         "epic": is_epic(issue.get("issueType"), labels), "labels": labels,
                         "status": status, "queue": queue_state(status),
                         "agent": (node.get("agent") or {}).get("text") or None,
+                        "claimable": ((node.get("claimable") or {}).get("name") or "").strip().lower() or None,
                         "updated": issue.get("updatedAt"),
                         "prs": [{"number": p["number"], "state": p["state"], "updated": p.get("updatedAt")}
                                 for p in (issue.get("closedByPullRequestsReferences") or {}).get("nodes", [])],
@@ -818,9 +854,6 @@ def claim(proj, number, agent, branch, layers=None, session=None, force=False, p
     thread = threads([number])[number]
     if comment_only:
         row = thread
-        if me.split("/")[0] != OWNER and CLAIM_ANY not in row["labels"]:
-            print(f"schedule.py claim: #{number} isn't labelled `{CLAIM_ANY}`: contributors' agents claim only "
-                  "those (#1459)", file=sys.stderr)
         handed, float_note = False, False
     else:
         if not proj.get("agent"):
@@ -849,6 +882,9 @@ def claim(proj, number, agent, branch, layers=None, session=None, force=False, p
                   file=sys.stderr)
     if row.get("state", "OPEN") != "OPEN":
         sys.exit(f"schedule.py: #{number} is closed")
+    if me.split("/")[0] != OWNER.lower() and claimable_of(row) != "any":
+        print(f"schedule.py claim: #{number} isn't labelled `{CLAIM_ANY}` (it reads as {claimable_of(row)}): "
+              "contributors' agents claim only those (#1459)", file=sys.stderr)
     if "decision" in row["labels"]:
         print(f"schedule.py claim: #{number} has an open `decision`", file=sys.stderr)
     before = settle(claim_records(thread), utcnow())["holder"]
@@ -964,9 +1000,23 @@ def release(proj, number, reason=None, agent=None):
 CLAIM_WAIT = 5.0
 # Seconds between the batches of a bulk read (`threads`), under GitHub's rate limits.
 READ_PAUSE = 1.0
-# The label of items any agent may claim, a contributor's included (#1459, layer 3 makes the rest).
-CLAIM_ANY = "claim:any"
+# Who may claim a Ready item (#1459): the project's single-select Claimable field, mirrored as a label
+# so that accounts without project access can read and set it. `any`: any agent, a contributor's
+# included; `maintainer`: the maintainer's agents, on any machine; `local`: the coordinator's pool on
+# this machine. An item with neither reads as `maintainer` (GitHub's fields have no default).
 CLAIMABLE = ("any", "maintainer", "local")
+CLAIMABLE_DEFAULT = "maintainer"
+CLAIM_LABELS = {v: f"claim:{v}" for v in CLAIMABLE}
+CLAIM_ANY = CLAIM_LABELS["any"]
+# What `setup` creates: each value's label (color, description: GitHub allows 100 characters) and its
+# field option (color, description).
+CLAIMABLE_SPEC = {
+    "any": ("0e8a16", "Any agent may claim it, a contributor's included (RFC #1459)", "GREEN"),
+    "maintainer": ("fbca04", "Only the maintainer's agents may claim it, on any machine (the default; RFC #1459)",
+                   "YELLOW"),
+    "local": ("d93f0b", "Only the coordinator's own agents, on the maintainer's machine, may claim it (RFC #1459)",
+              "RED"),
+}
 CLAIM_HEAD = re.compile(r"^\s*\*\*(Claimed|Heartbeat|Released|Handed off|Redirect|Revoked)\b", re.I)
 # An agent's identity in backticks: `<login>/<ref>` (a branch, with two slashes, isn't one).
 IDENTITY = re.compile(r"`([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9][A-Za-z0-9._-]*)`")
@@ -1269,17 +1319,103 @@ def overlap_pairs(scopes, claims):
     return sorted(pairs)
 
 
-def claimable_by(row, who):
-    """Whether an item may be taken by a claimer of kind `who` (`CLAIMABLE`; #1459): "any" (anyone's
-    agent, a contributor's included) takes only items labelled `claim:any`; "maintainer" (the
-    maintainer's agents, on any machine) anything not labelled `claim:local`; "local" (the
-    coordinator's pool) anything."""
+def claim_labels(row):
+    """The Claimable values that `row`'s `claim:*` labels give, in `CLAIMABLE`'s order."""
     labels = row.get("labels") or ()
+    return [v for v in CLAIMABLE if CLAIM_LABELS[v] in labels]
+
+
+def claimable_of(row):
+    """Who may claim an item (`CLAIMABLE`; #1459): its `claim:*` label, which wins, since contributors
+    can set labels but not the project's fields; else its Claimable field; else `CLAIMABLE_DEFAULT`.
+    With more than one label, the narrowest (`local` before `maintainer` before `any`)."""
+    labels = claim_labels(row)
+    if labels:
+        return labels[-1]
+    return row.get("claimable") if row.get("claimable") in CLAIMABLE else CLAIMABLE_DEFAULT
+
+
+def claimable_by(row, who):
+    """Whether an item may be taken by a claimer of kind `who` (`CLAIMABLE`; #1459), by its value
+    (`claimable_of`: the label, else the field, else `maintainer`): "any" (anyone's agent, a
+    contributor's included) takes only `any` items; "maintainer" (the maintainer's agents, on any
+    machine) anything but `local` ones; "local" (the coordinator's pool) anything."""
+    value = claimable_of(row)
     if who == "any":
-        return CLAIM_ANY in labels
+        return value == "any"
     if who == "maintainer":
-        return "claim:local" not in labels
+        return value != "local"
     return True
+
+
+def claimable_drift(row):
+    """How an item's `claim:*` label and Claimable field are out of step, or None: "labels" (more than
+    one label), "differ" (a label and a field that disagree), "no field" (a label, no field), "no
+    label" (a field, no label), or "neither"."""
+    labels, field = claim_labels(row), row.get("claimable") if row.get("claimable") in CLAIMABLE else None
+    if len(labels) > 1:
+        return "labels"
+    if labels and field:
+        return None if labels[0] == field else "differ"
+    if labels:
+        return "no field"
+    return "no label" if field else "neither"
+
+
+def plan_claimable_sync(rows):
+    """What `sync` changes to keep the `claim:*` labels and the Claimable field in step, without
+    changing it. The label wins when they disagree, since contributors can set labels but not the
+    project's fields; a field with no label gets its label, so that accounts without project access
+    see it. An item with neither is left alone (it reads as `maintainer`: a plan step sets it), and so
+    is one with two labels (`audit` lists it). `rows` are the project's issues (`items`). Returns
+    [{number, item, issue, field, add, why}]: the field value to set (or None), the label to add (or
+    None)."""
+    out = []
+    for r in rows:
+        if r.get("state", "OPEN") != "OPEN" or not r.get("item") or r.get("pr"):
+            continue
+        drift = claimable_drift(r)
+        if drift in ("differ", "no field"):
+            label = claim_labels(r)[0]
+            out.append({"number": r["number"], "item": r["item"], "issue": r.get("issue"), "field": label,
+                        "add": None, "why": f"labelled {CLAIM_LABELS[label]}"})
+        elif drift == "no label":
+            out.append({"number": r["number"], "item": r["item"], "issue": r.get("issue"), "field": None,
+                        "add": CLAIM_LABELS[r["claimable"]], "why": f"{CLAIMABLE_FIELD} {r['claimable']}"})
+    return out
+
+
+def set_claimable(proj, item, value):
+    """Sets an item's Claimable field to `value` (`CLAIMABLE`)."""
+    if not proj.get("claimable") or value not in proj["claimables"]:
+        sys.exit(f"schedule.py: the project's {CLAIMABLE_FIELD!r} field has no option {value!r} "
+                 "(schedule.py setup creates it)")
+    graphql("""mutation($p: ID!, $i: ID!, $f: ID!, $o: String!) { updateProjectV2ItemFieldValue(input:
+      {projectId: $p, itemId: $i, fieldId: $f, value: {singleSelectOptionId: $o}}) { clientMutationId } }""",
+            p=proj["id"], i=item, f=proj["claimable"], o=proj["claimables"][value])
+
+
+def sync_claimable(proj, apply=False, rows=None):
+    """Keeps the `claim:*` labels and the Claimable field in step (`plan_claimable_sync`): prints the
+    changes, and with `apply` makes them. Returns the plan."""
+    if not proj.get("claimable"):
+        print(f"   -  no {CLAIMABLE_FIELD!r} field: schedule.py setup creates it and the claim:* labels")
+        return []
+    rows = items(proj) if rows is None else rows
+    plan = plan_claimable_sync(rows)
+    by_number = {r["number"]: r for r in rows}
+    for c in plan:
+        r = by_number[c["number"]]
+        print(f"#{c['number']}: " + (f"{CLAIMABLE_FIELD} {r.get('claimable') or '(none)'} -> {c['field']}"
+                                     if c["field"] else f"add label {c['add']}") + f"  ({c['why']})")
+    print(f"{len(plan):4}  claimable changes" + ("" if apply else " (a dry run: --apply makes them)"))
+    if apply:
+        for c in plan:
+            if c["field"]:
+                set_claimable(proj, c["item"], c["field"])
+            if c["add"]:
+                relabel(by_number[c["number"]], add=[c["add"]])
+    return plan
 
 
 THREAD = ("id number state body labels(first: 50) { nodes { name } } "
@@ -1475,8 +1611,12 @@ def sync_handoff(proj, apply=False, project_rows=None, repo_prs=None):
 
 
 def setup(found=None):
-    """Creates the Agent field if the project lacks it; returns lines saying what it did and which
-    queue states the Status field has an option for (Ready and In review are added in the web UI)."""
+    """Makes what the queue needs, where it is missing, and changes nothing that is there: the Agent
+    field; the Claimable field (a single select of `CLAIMABLE`, #1459); and the `claim:*` labels, with
+    their descriptions (`CLAIMABLE_SPEC`; a label whose description or color differs is updated).
+    Returns lines saying what it did, and which queue states the Status field has an option for (Ready
+    and In review are added in the web UI), and which Claimable options an existing field lacks
+    (added in the web UI too: replacing a field's options through the API would clear its values)."""
     found = found or find_project()
     if not found:
         sys.exit(f"schedule.py: no project titled {TITLE!r} for {OWNER}")
@@ -1492,6 +1632,37 @@ def setup(found=None):
     for state, wanted in QUEUE.items():
         lines.append(f"{STATUS} for {state}: " + (repr(names[have[state]]) if state in have
                                                   else f"missing; add {wanted[0].capitalize()!r} in the web UI"))
+    field = found["fields"].get(CLAIMABLE_FIELD)
+    if field:
+        options = {o["name"].strip().lower() for o in field.get("options") or []}
+        absent = [v for v in CLAIMABLE if v not in options]
+        lines.append(f"field {CLAIMABLE_FIELD!r}: present" + (
+            f"; missing options {', '.join(map(repr, absent))}: add them in the web UI" if absent else ""))
+    else:
+        # `graphql` passes strings only, so the options go into the text; json.dumps quotes as GraphQL does.
+        options = ", ".join(f"{{name: {json.dumps(v)}, color: {spec[2]}, description: {json.dumps(spec[1])}}}"
+                            for v, spec in CLAIMABLE_SPEC.items())
+        graphql("""mutation($p: ID!, $n: String!) { createProjectV2Field(input: {projectId: $p,
+          dataType: SINGLE_SELECT, name: $n, singleSelectOptions: [%s]}) {
+          projectV2Field { ... on ProjectV2SingleSelectField { id name } } } }""" % options,
+                p=found["id"], n=CLAIMABLE_FIELD)
+        lines.append(f"field {CLAIMABLE_FIELD!r}: created, options {', '.join(CLAIMABLE)} "
+                     f"(an item with none reads as {CLAIMABLE_DEFAULT!r})")
+    labels = graphql("""query($o: String!, $r: String!) { repository(owner: $o, name: $r) {
+      labels(first: 100, query: "claim:") { nodes { name color description } } } }""",
+                     o=OWNER, r=REPO)["repository"]["labels"]["nodes"]
+    labels = {l["name"]: l for l in labels}
+    for v, (color, description, _) in CLAIMABLE_SPEC.items():
+        name, label = CLAIM_LABELS[v], labels.get(CLAIM_LABELS[v])
+        if label is None:
+            rest("POST", f"repos/{OWNER}/{REPO}/labels", name=name, color=color, description=description)
+            lines.append(f"label {name!r}: created")
+        elif (label.get("description") or "") != description or (label.get("color") or "").lower() != color:
+            rest("PATCH", f"repos/{OWNER}/{REPO}/labels/{name.replace(':', '%3A')}", color=color,
+                 description=description)
+            lines.append(f"label {name!r}: description and color updated")
+        else:
+            lines.append(f"label {name!r}: present")
     return lines
 
 
@@ -1780,7 +1951,11 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None, c
                        claims that overlap (`overlap_pairs`; `claims` from `live_claims`, `scopes` the
                        Ready issues' footprints by number);
       lease_expired    issues In progress (or with an Agent) whose claim comment's lease is over
-                       (`claims`): `sync --apply` releases those idle for `LEASE_HOURS`.
+                       (`claims`): `sync --apply` releases those idle for `LEASE_HOURS`;
+      claimable_drift  Ready issues whose `claim:*` label and Claimable field disagree, or with only
+                       one of them, or with two labels (`claimable_drift`): `sync --apply` mirrors the
+                       label (#1459);
+      claimable_unset  Ready issues with neither: they read as `maintainer` until a plan step sets one.
     """
     claims, scopes = claims or {}, scopes or {}
     open_rows = [r for r in rows if r.get("state", "OPEN") == "OPEN"]
@@ -1830,6 +2005,10 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None, c
         "overlaps": overlap_pairs(scopes, claims),
         "lease_expired": sorted(n for n, s in claims.items() if s["expired"] and n in by_row
                                 and (by_row[n].get("queue") == "progress" or by_row[n].get("agent"))),
+        "claimable_drift": [r["number"] for r in open_rows if r.get("queue") == "ready"
+                            and claimable_drift(r) not in (None, "neither")],
+        "claimable_unset": [r["number"] for r in open_rows if r.get("queue") == "ready"
+                            and claimable_drift(r) == "neither"],
     }
 
 
@@ -1873,7 +2052,10 @@ AUDIT_NAMES = {"missing": "open issues not in the project", "no_kind": "project 
                "float_mergeable": "Float PRs labelled mergeable (a Float PR is never merged)",
                "float_stale": f"Float PRs not rebased for {FLOAT_STALE_DAYS} days while main moved",
                "overlaps": "Ready or claimed items whose files overlap a live claim's paths",
-               "lease_expired": "claim comments past their lease (sync --apply releases the idle ones)"}
+               "lease_expired": "claim comments past their lease (sync --apply releases the idle ones)",
+               "claimable_drift": "Ready, its claim:* label and Claimable field out of step (sync --apply "
+                                  "mirrors the label)",
+               "claimable_unset": "Ready, with no claim:* label or Claimable field (read as maintainer)"}
 
 
 def split_paths(text):
@@ -1903,8 +2085,10 @@ def main(argv=None):
     nx = sub.add_parser("next", help="the first item that can start: the first Ready one once Status has Ready")
     nx.add_argument("--kind", choices=KINDS)
     nx.add_argument("--claimable", choices=CLAIMABLE,
-                    help="who is picking: any (anyone's agent: claim:any items only), maintainer, or local")
-    sub.add_parser("setup", help=f"create the {AGENT!r} field if it is missing, and name the Status options")
+                    help="who is picking: any (anyone's agent: Claimable any only), maintainer (not local), "
+                         "or local (anything)")
+    sub.add_parser("setup", help=f"create what is missing of the {AGENT!r} and {CLAIMABLE_FIELD!r} fields and "
+                                 "the claim:* labels, and name the Status options")
     cl = sub.add_parser("claim", help="claim an issue: the claim comment, the race rule, then Status In progress "
                                       "and Agent")
     cl.add_argument("number", type=int)
@@ -1999,6 +2183,7 @@ def main(argv=None):
             report(proj, sync(proj, per=args.per_iteration), True)
         sync_claims(proj, args.apply)
         sync_handoff(proj, args.apply)
+        sync_claimable(proj, args.apply)
     elif args.command == "kind":
         set_kind(proj, find(items(proj), args.number)["item"], args.kind)
         show([r for r in scheduled(proj) if r["number"] == args.number])

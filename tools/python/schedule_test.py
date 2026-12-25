@@ -21,9 +21,11 @@ class FakeProject:
     TODAY = ("Todo", "In Progress", "Done")
     QUEUE = ("Backlog", "Ready", "In progress", "In review", "Done")
 
-    def __init__(self, rows, iterations=3, refuse_new_iterations=False, statuses=TODAY, agent_field=True, prs=()):
+    def __init__(self, rows, iterations=3, refuse_new_iterations=False, statuses=TODAY, agent_field=True, prs=(),
+                 claimable_field=False):
         # rows: (number, rank, state), or (number, rank, state, {milestone, epic, blockers, iteration,
-        # kind, status, agent, labels, updated, prs, type}). `epic` is the label; `type` the issue type.
+        # kind, status, agent, claimable, labels, updated, prs, type}). `epic` is the label; `type` the
+        # issue type; `claimable` the Claimable field's option name.
         self.items = []
         for n, r, s, *more in rows:
             more = more[0] if more else {}
@@ -31,6 +33,7 @@ class FakeProject:
                                "milestone": more.get("milestone"), "epic": more.get("epic", False),
                                "blockers": more.get("blockers", []), "iteration": more.get("iteration"),
                                "kind": more.get("kind"), "status": more.get("status"), "agent": more.get("agent"),
+                               "claimable": more.get("claimable"),
                                "labels": list(more.get("labels", [])), "updated": more.get("updated"),
                                "prs": more.get("prs", []), "type": more.get("type")})
         # prs: (number, author, status, labels, base, head) pull request items, kept apart from the issues.
@@ -38,6 +41,10 @@ class FakeProject:
                      "base": b, "head": h, "state": "OPEN"} for n, a, st, ls, b, h in prs]
         self.statuses = {f"s{k}": name for k, name in enumerate(statuses)}
         self.agent_field = agent_field
+        # The Claimable field's option names, or None without the field; the repository's labels by name
+        # (the status:* ones are taken as there), as {"name", "color", "description"}.
+        self.claimable_options = list(schedule.CLAIMABLE) if claimable_field else None
+        self.repo_labels = {}
         self.comments = []
         self.iterations = [{"id": f"it{k}", "title": f"Iteration {k}", "startDate": f"2027-01-{7 * k:02d}",
                             "duration": 14} for k in range(1, iterations + 1)]
@@ -78,6 +85,9 @@ class FakeProject:
                     {"id": "F4", "name": schedule.STATUS,
                      "options": [{"id": i, "name": name} for i, name in self.statuses.items()]},
                     *([{"id": "F5", "name": schedule.AGENT}] if self.agent_field else []),
+                    *([{"id": "F6", "name": schedule.CLAIMABLE_FIELD,
+                        "options": [{"id": f"c:{o}", "name": o} for o in self.claimable_options]}]
+                      if self.claimable_options is not None else []),
                     {}]}}]}}}
         if "items(first" in query and "on PullRequest" in query:
             return {"node": {"items": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
@@ -103,6 +113,8 @@ class FakeProject:
                  "iteration": iteration(i), "kind": {"name": i["kind"]} if i["kind"] else None,
                  "status": {"name": i["status"]} if i["status"] else None,
                  "agent": {"text": i["agent"]} if i["agent"] and self.agent_field else None,
+                 "claimable": ({"name": i.get("claimable")} if i.get("claimable") and self.claimable_options is not None
+                               else None),
                  "content": {"id": f"C{i['number']}", "number": i["number"], "title": f"Issue {i['number']}",
                              "state": i["state"], "url": f"u/{i['number']}", "updatedAt": i["updated"],
                              "issueType": {"name": i["type"]} if i["type"] else None,
@@ -123,10 +135,17 @@ class FakeProject:
         if "issueOrPullRequest" in query:
             return {"repository": {f"i{n}": self.node(int(n)) for n in re.findall(r"\bi(\d+): issueOrPullRequest", query)}}
         if "label(name" in query:
-            return {"repository": {"label": {"id": f"L:{v['l']}"} if v["l"].startswith("status:") else None}}
+            known = v["l"].startswith("status:") or v["l"] in self.repo_labels
+            return {"repository": {"label": {"id": f"L:{v['l']}"} if known else None}}
+        if "labels(first" in query:
+            return {"repository": {"labels": {"nodes": [dict(l) for l in self.repo_labels.values()]}}}
         if "repository(" in query:
             return {"repository": {"issue": {"id": f"C{v['n']}"}}}
         self.writes += 1
+        if "createProjectV2Field" in query and "SINGLE_SELECT" in query:
+            assert v["n"] == schedule.CLAIMABLE_FIELD and self.claimable_options is None
+            self.claimable_options = re.findall(r'name: "([^"]*)", color: [A-Z]+, description: "[^"]*"', query)
+            return {}
         if "createProjectV2Field" in query:
             assert "dataType: TEXT" in query and v["n"] == schedule.AGENT
             self.agent_field = True
@@ -174,6 +193,9 @@ class FakeProject:
             elif v["f"] == "F5":
                 assert self.agent_field
                 item["agent"] = v["v"]
+            elif v["f"] == "F6":
+                assert v["o"][2:] in self.claimable_options
+                item["claimable"] = v["o"][2:]
             else:
                 assert v["f"] == "F2" and any(it["id"] == v["v"] for it in self.iterations), v
                 item["iteration"] = v["v"]
@@ -189,6 +211,20 @@ class FakeProject:
                                for i, t, d, n in given]
             return {"updateProjectV2Field": {"projectV2Field": {"configuration": self.config()}}}
         raise AssertionError(query)
+
+    def rest(self, method, path, **fields):
+        """Answers schedule.py's REST calls: the labels' creation and update."""
+        self.writes += 1
+        if method == "POST" and path == f"repos/{schedule.OWNER}/{schedule.REPO}/labels":
+            assert fields["name"] not in self.repo_labels
+            self.repo_labels[fields["name"]] = dict(fields)
+            return dict(fields)
+        prefix = f"repos/{schedule.OWNER}/{schedule.REPO}/labels/"
+        if method == "PATCH" and path.startswith(prefix):
+            name = path[len(prefix):].replace("%3A", ":")
+            self.repo_labels[name].update(fields)
+            return dict(self.repo_labels[name])
+        raise AssertionError((method, path, fields))
 
     def by_content(self, content):
         return next(i for i in self.items + self.prs if f"C{i['number']}" == content)
@@ -207,13 +243,14 @@ class FakeProject:
 
 class ScheduleTest(unittest.TestCase):
     def setUp(self):
-        self.saved = schedule.graphql
+        self.saved = schedule.graphql, schedule.rest
 
     def tearDown(self):
-        schedule.graphql = self.saved
+        schedule.graphql, schedule.rest = self.saved
 
     def use(self, rows, **options):
         schedule.graphql = fake = FakeProject(rows, **options)
+        schedule.rest = fake.rest
         return fake, schedule.project()
 
     def test_resequence_keeps_a_rising_run_and_fills_between(self):
@@ -546,6 +583,32 @@ class ScheduleTest(unittest.TestCase):
         self.assertIn("field 'Agent': present", schedule.setup())
         self.assertEqual(fake.writes, writes)
 
+    def test_setup_makes_the_claimable_field_and_labels_once(self):
+        fake, _ = self.use([(7, 10, "OPEN")])
+        fake.repo_labels["claim:any"] = {"name": "claim:any", "color": "0e8a16", "description": "old words"}
+        lines = schedule.setup()
+        self.assertIn("field 'Claimable': created, options any, maintainer, local (an item with none reads as "
+                      "'maintainer')", lines)
+        self.assertEqual(fake.claimable_options, ["any", "maintainer", "local"])
+        self.assertIn("label 'claim:any': description and color updated", lines)
+        self.assertIn("label 'claim:maintainer': created", lines)
+        self.assertIn("label 'claim:local': created", lines)
+        self.assertEqual(sorted(fake.repo_labels), ["claim:any", "claim:local", "claim:maintainer"])
+        for name, label in fake.repo_labels.items():
+            self.assertLessEqual(len(label["description"]), 100, name)  # GitHub's limit
+            self.assertEqual(label["description"], schedule.CLAIMABLE_SPEC[name[6:]][1])
+        # Again, it changes nothing.
+        writes = fake.writes
+        again = schedule.setup()
+        self.assertEqual(fake.writes, writes)
+        self.assertIn("field 'Claimable': present", again)
+        self.assertEqual([l for l in again if l.startswith("label")],
+                         [f"label 'claim:{v}': present" for v in schedule.CLAIMABLE])
+        # A field that lacks an option is reported, not rewritten (that would clear its values).
+        fake.claimable_options = ["any", "maintainer"]
+        self.assertIn("field 'Claimable': present; missing options 'local': add them in the web UI", schedule.setup())
+        self.assertEqual(fake.writes, writes)
+
     def test_next_iterations_continue_the_titles_and_dates(self):
         its = [{"title": "Sprint 9", "start": "2026-12-28", "duration": 7}]
         self.assertEqual(schedule.next_iterations(its, 2),
@@ -575,16 +638,19 @@ class CheckTest(unittest.TestCase):
     STATUS = {"id": "s", "name": "Status", "options": [{"id": "t", "name": "Todo"}, {"id": "p", "name": "In Progress"},
                                                        {"id": "d", "name": "Done"}]}
     AGENT = {"id": "g", "name": "Agent"}
+    CLAIMABLE = {"id": "c", "name": "Claimable", "options": [{"id": "x", "name": "any"},
+                                                              {"id": "y", "name": "maintainer"},
+                                                              {"id": "z", "name": "local"}]}
 
     def fields(self, *nodes):
         return [{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [
             {"id": "r", "name": "Rank"}, {"id": "i", "name": "Iteration"}, *nodes]}}]
 
     def test_all_resolve(self):
-        self.projects(self.fields(self.KIND, self.STATUS, self.AGENT))
+        self.projects(self.fields(self.KIND, self.STATUS, self.AGENT, self.CLAIMABLE))
         self.assertEqual(schedule.check(), [])
         # The queue's own option names resolve too, in any case.
-        self.projects(self.fields(self.KIND, self.AGENT, {"id": "s", "name": "Status", "options": [
+        self.projects(self.fields(self.KIND, self.AGENT, self.CLAIMABLE, {"id": "s", "name": "Status", "options": [
             {"id": "b", "name": "BACKLOG"}, {"id": "r", "name": "Ready"}, {"id": "p", "name": "In progress"},
             {"id": "v", "name": "In review"}, {"id": "d", "name": "Done"}]}))
         self.assertEqual(schedule.check(), [])
@@ -592,12 +658,18 @@ class CheckTest(unittest.TestCase):
     def test_a_missing_status_option_or_agent_field(self):
         self.projects(self.fields(self.KIND, {"id": "s", "name": "Status", "options": [{"id": "t", "name": "Todo"}]}))
         self.assertEqual(schedule.check(), [f"field 'Agent' of project {schedule.TITLE!r}",
+                                            f"field 'Claimable' of project {schedule.TITLE!r}",
                                             "option 'in progress' of field 'Status'", "option 'done' of field 'Status'"])
+
+    def test_a_missing_claimable_option(self):
+        self.projects(self.fields(self.KIND, self.STATUS, self.AGENT, {"id": "c", "name": "Claimable", "options": [
+            {"id": "x", "name": "Any"}, {"id": "y", "name": "maintainer"}]}))
+        self.assertEqual(schedule.check(), ["option 'local' of field 'Claimable'"])
 
     def test_a_missing_kind_option(self):
         self.projects(self.fields({"id": "k", "name": "Kind", "options": [{"id": "a", "name": "Feature"},
                                                                           {"id": "b", "name": "Meta"}]},
-                                  self.STATUS, self.AGENT))
+                                  self.STATUS, self.AGENT, self.CLAIMABLE))
         self.assertEqual(schedule.check(), ["option 'Introspection' of field 'Kind'"])
 
     def test_a_renamed_project_is_missing(self):
@@ -607,11 +679,11 @@ class CheckTest(unittest.TestCase):
     def test_a_missing_field(self):
         self.projects([{"id": "P", "title": schedule.TITLE, "fields": {"nodes": [{"id": "r", "name": "Rank"}]}}])
         self.assertEqual(schedule.check(), [f"field {name!r} of project {schedule.TITLE!r}"
-                                            for name in ("Iteration", "Kind", "Status", "Agent")])
+                                            for name in ("Iteration", "Kind", "Status", "Agent", "Claimable")])
 
     def test_a_missing_repository(self):
         schedule.subprocess.run = lambda *a, **k: subprocess_result(1, "", "GraphQL: Could not resolve to a Repository")
-        self.projects(self.fields(self.KIND, self.STATUS, self.AGENT))
+        self.projects(self.fields(self.KIND, self.STATUS, self.AGENT, self.CLAIMABLE))
         self.assertEqual(schedule.check(), [f"repository {schedule.OWNER}/{schedule.REPO}"])
 
     def test_no_network_is_an_error_not_a_missing_name(self):
@@ -958,6 +1030,100 @@ class HandoffTest(unittest.TestCase):
         found = schedule.audit([], [], now, prs=prs, main_at=main)
         self.assertEqual((found["pr_no_handoff"], found["float_mergeable"], found["float_stale"]), ([1], [4], [5]))
         self.assertEqual(schedule.audit([], [], now, prs=prs, main_at=old)["float_stale"], [])  # main hasn't moved
+
+
+class ClaimableTest(unittest.TestCase):
+    """The Claimable field and the `claim:*` labels (#1459 layer 3, #1462)."""
+
+    def setUp(self):
+        self.saved = schedule.graphql, schedule.rest
+
+    def tearDown(self):
+        schedule.graphql, schedule.rest = self.saved
+
+    def use(self, rows, **options):
+        schedule.graphql = fake = FakeProject(rows, statuses=FakeProject.QUEUE, claimable_field=True, **options)
+        schedule.rest = fake.rest
+        fake.repo_labels = {f"claim:{v}": {"name": f"claim:{v}"} for v in schedule.CLAIMABLE}
+        return fake, schedule.project()
+
+    def test_the_label_wins_then_the_field_then_maintainer(self):
+        of = schedule.claimable_of
+        self.assertEqual(of({"labels": ["claim:any"], "claimable": "local"}), "any")
+        self.assertEqual(of({"labels": [], "claimable": "any"}), "any")
+        self.assertEqual(of({"labels": [], "claimable": None}), "maintainer")
+        self.assertEqual(of({"labels": ["claim:any", "claim:local"]}), "local")  # two labels: the narrowest
+        drift = schedule.claimable_drift
+        self.assertEqual([drift(r) for r in ({"labels": ["claim:any"], "claimable": "any"},
+                                             {"labels": ["claim:any"], "claimable": "local"},
+                                             {"labels": ["claim:any"]}, {"labels": [], "claimable": "any"},
+                                             {"labels": []}, {"labels": ["claim:any", "claim:maintainer"]})],
+                         [None, "differ", "no field", "no label", "neither", "labels"])
+        for who, takes in (("any", ["any"]), ("maintainer", ["any", "maintainer"]),
+                           ("local", ["any", "maintainer", "local"])):
+            self.assertEqual([v for v in schedule.CLAIMABLE if schedule.claimable_by({"claimable": v}, who)], takes)
+            self.assertEqual([v for v in schedule.CLAIMABLE
+                              if schedule.claimable_by({"labels": [f"claim:{v}"], "claimable": "any"}, who)], takes)
+
+    def test_next_claimable_any_takes_only_any_items(self):
+        fake, proj = self.use([(1, 10, "OPEN", {"status": "Ready"}),                                 # maintainer
+                               (2, 20, "OPEN", {"status": "Ready", "claimable": "local"}),
+                               (3, 30, "OPEN", {"status": "Ready", "claimable": "maintainer"}),
+                               (4, 40, "OPEN", {"status": "Ready", "labels": ["claim:local"], "claimable": "any"}),
+                               (5, 50, "OPEN", {"status": "Ready", "claimable": "any"}),
+                               (6, 60, "OPEN", {"status": "Ready", "labels": ["claim:any"]})])
+        picked = {}
+        for who in schedule.CLAIMABLE:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                schedule.main(["next", "--claimable", who])
+            picked[who] = int(re.search(r"#(\d+)", out.getvalue()).group(1))
+        self.assertEqual(picked, {"any": 5, "maintainer": 1, "local": 1})
+        rows = schedule.scheduled(proj)
+        taken = []
+        while (r := schedule.next_item(rows, ready=True, claimable="any", skip=set(taken))) is not None:
+            taken.append(r["number"])
+        self.assertEqual(taken, [5, 6])  # never a maintainer or local item
+        taken = []
+        while (r := schedule.next_item(rows, ready=True, claimable="maintainer", skip=set(taken))) is not None:
+            taken.append(r["number"])
+        self.assertEqual(taken, [1, 3, 5, 6])
+
+    def test_sync_mirrors_the_label_and_audit_flags_drift(self):
+        fake, proj = self.use([(1, 10, "OPEN", {"status": "Ready", "labels": ["claim:any"], "claimable": "local"}),
+                               (2, 20, "OPEN", {"status": "Ready", "labels": ["claim:any"]}),
+                               (3, 30, "OPEN", {"status": "Ready", "claimable": "local"}),
+                               (4, 40, "OPEN", {"status": "Ready"}),
+                               (5, 50, "OPEN", {"status": "Ready", "labels": ["claim:any", "claim:local"]}),
+                               (6, 60, "OPEN", {"status": "Ready", "labels": ["claim:maintainer"],
+                                                "claimable": "maintainer"}),
+                               (7, 70, "OPEN", {"status": "Backlog", "labels": ["claim:any"]})])
+        found = schedule.audit(schedule.items(proj), [], at())
+        self.assertEqual((found["claimable_drift"], found["claimable_unset"]), ([1, 2, 3, 5], [4]))
+        writes = fake.writes
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            plan = schedule.sync_claimable(proj)
+        self.assertEqual(fake.writes, writes)  # a dry run
+        self.assertEqual([(c["number"], c["field"], c["add"]) for c in plan],
+                         [(1, "any", None), (2, "any", None), (3, None, "claim:local"), (7, "any", None)])
+        self.assertIn("#1: Claimable local -> any  (labelled claim:any)", out.getvalue())
+        self.assertIn("#3: add label claim:local  (Claimable local)", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.sync_claimable(proj, apply=True)
+        self.assertEqual([(fake.item(n)["claimable"], [l for l in fake.item(n)["labels"] if l.startswith("claim:")])
+                          for n in range(1, 8)],
+                         [("any", ["claim:any"]), ("any", ["claim:any"]), ("local", ["claim:local"]), (None, []),
+                          (None, ["claim:any", "claim:local"]), ("maintainer", ["claim:maintainer"]),
+                          ("any", ["claim:any"])])
+        found = schedule.audit(schedule.items(proj), [], at())
+        self.assertEqual((found["claimable_drift"], found["claimable_unset"]), ([5], [4]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(schedule.sync_claimable(proj), [])  # in step now
+        # Without the field, sync says to run setup and changes nothing.
+        schedule.graphql = fake = FakeProject([(1, 10, "OPEN", {"labels": ["claim:any"]})])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(schedule.sync_claimable(schedule.project(), apply=True), [])
+        self.assertIn("schedule.py setup creates it", out.getvalue())
+        self.assertEqual(fake.writes, 0)
 
 
 UTC = schedule.datetime.timezone.utc
