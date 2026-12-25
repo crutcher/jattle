@@ -2,15 +2,24 @@
 -- (store, handle). So facts' interning laws (`keeps-intern_by`: the store only grows; `find_by-at`)
 -- hold of it, and the open store's `intern_g` will be the same instance over `GNode`. `intern` keeps
 -- its own definition, since Stage A's proofs unfold it; this is the bridge.
-from Prim.Native.Nat use ℕ, suc
-from std.List use List, [], ◌∷◌
+from Prim.Native.Nat use ℕ, suc, ◌^◌
+from native.Bool use ltb, eqb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
-from std.Path use refl, ◌≡◌
-from Rattle.facts.specs.Lemmas.Cases use dec_opt
+from std.Path use refl, sym, subst, ◌≡◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
 from RattleGenerated.Prelude use inl, inr
-from Rattle.facts.specs.Lemmas.Interning use find_by, intern_by, found_or_added, Prefix, keeps-intern_by
-from Rattle.types.types use Node
+from Rattle.facts.specs.Lemmas.Interning use find_by, intern_by, found_or_added, Prefix, keeps-intern_by, prefix-refl, prefix-trans,
+    prefix-same
+from Rattle.types.types use Node, Nominal, Tuple, Vararg, builtins-INT64, builtins-FLOAT64, builtins-BOOL, builtins-NOTHING,
+    builtins-UNITRANGE_INT64, builtins-SYMBOL, builtins-ANYTYPE
 from Rattle.types.specs use find_from, find, intern, same_node
+from Rattle.types.specs.Normal use tuple_of, any_of
+from Rattle.types.specs.Nodes use is_bottom
+from Rattle.types.specs.Typeof use typeof_in, types_in, tuple_from, egal_of, egal_node_of, kind_of, nominal, type_kind, lookup_tuple
+from Rattle.base.specs use Value, Values, int, float, bool, nothing, tuple, range, function, typ, vnil, vcons, instance, symbol, ref
 
 pub find_from-is-find_by : (s : List Node) (n : Node) (i : ℕ) → find_from s n i ≡ find_by same_node s n i
 find_from-is-find_by [] n i = refl
@@ -28,3 +37,94 @@ intern-is-intern_by s n =
 -- Interning keeps every handle: the store afterwards is the store before, then more.
 pub intern-prefix : (s : List Node) (n : Node) → Prefix s (intern s n).0
 intern-prefix s n = grind (intern-is-intern_by s n, keeps-intern_by same_node n s)
+
+-- ---- A value's type keeps every handle (#352)
+--
+-- `typeof_in` and `lookup_tuple` only intern, so the store after is the store before, then more; and
+-- when it is no longer, it is the same store (`lookup_tuple-same`). A cache of what the store's handles
+-- mean (dispatch's leaf cache, in `eval`) keeps its answers across a call that interned nothing new.
+
+-- Either way of a branch keeps the prefix.
+pub cond-prefix : {X : Type 0} (s : List Node) (b : Bool) (a c : List Node × X) → Prefix s a.0 → Prefix s c.0 → Prefix s (cond b a c).0
+cond-prefix s true a c pa pc = pa
+cond-prefix s false a c pa pc = pc
+
+-- A store equal to one that keeps the prefix keeps it too.
+pub eq-prefix : (s t u : List Node) → u ≡ t → Prefix s t → Prefix s u
+eq-prefix s t u e p = subst (Prefix s) (sym e) p
+
+pub egal_of-prefix : (s : List Node) (t : ℕ) → Prefix s (egal_of s t).0
+egal_of-prefix s t = elim (dec_opt (get_elem? s t)) [
+  | inl x ↦ eq-prefix s (intern s (egal_node_of t x.0)).0 (egal_of s t).0 (grind (x.1)) (intern-prefix s (egal_node_of t x.0))
+  | inr n ↦ eq-prefix s s (egal_of s t).0 (grind (n)) (prefix-refl s)
+]
+
+pub kind_of-prefix : (s : List Node) (t : ℕ) → Prefix s (kind_of s t).0
+kind_of-prefix s t = elim (dec_opt (get_elem? s t)) [
+  | inl x ↦ eq-prefix s (intern s (Nominal (type_kind x.0))).0 (kind_of s t).0 (grind (x.1)) (intern-prefix s (Nominal (type_kind x.0)))
+  | inr n ↦ eq-prefix s s (kind_of s t).0 (grind (n)) (prefix-refl s)
+]
+
+pub tuple_of-prefix : (s : List Node) (xs : List ℕ) (va : Option ℕ) → Prefix s (tuple_of s xs va).0
+tuple_of-prefix s xs none =
+    cond-prefix s (any_of (is_bottom s) xs) (s, none) ((intern s (Tuple xs)).0, some (intern s (Tuple xs)).1)
+      (prefix-refl s) (intern-prefix s (Tuple xs))
+tuple_of-prefix s xs (some r) =
+    cond-prefix s (any_of (is_bottom s) xs) (s, none)
+      (cond (is_bottom s r) ((intern s (Tuple xs)).0, some (intern s (Tuple xs)).1) ((intern s (Vararg xs r)).0, some (intern s (Vararg xs r)).1))
+      (prefix-refl s)
+      (cond-prefix s (is_bottom s r) ((intern s (Tuple xs)).0, some (intern s (Tuple xs)).1) ((intern s (Vararg xs r)).0, some (intern s (Vararg xs r)).1)
+        (intern-prefix s (Tuple xs)) (intern-prefix s (Vararg xs r)))
+
+pub tuple_from-prefix : (s : List Node) (r : List Node × Option (List ℕ)) → Prefix s r.0 → Prefix s (tuple_from r).0
+tuple_from-prefix s r p = elim (dec_opt r.1) [
+  | inl x ↦ eq-prefix s (tuple_of r.0 x.0 none).0 (tuple_from r).0 (grind (x.1))
+      (prefix-trans s r.0 (tuple_of r.0 x.0 none).0 p (tuple_of-prefix r.0 x.0 none))
+  | inr n ↦ eq-prefix s r.0 (tuple_from r).0 (grind (n)) p
+]
+
+abbrev mutual
+  pub typeof_in-prefix : (look : Bool) (s : List Node) (v : Value) → Prefix s (typeof_in look s v).0
+  typeof_in-prefix look s (int n) = intern-prefix s (Nominal builtins-INT64)
+  typeof_in-prefix look s (float x) = intern-prefix s (Nominal builtins-FLOAT64)
+  typeof_in-prefix look s (bool b) = intern-prefix s (Nominal builtins-BOOL)
+  typeof_in-prefix look s nothing = intern-prefix s (Nominal builtins-NOTHING)
+  typeof_in-prefix look s (range a b) = intern-prefix s (Nominal builtins-UNITRANGE_INT64)
+  typeof_in-prefix look s (function d n) = intern-prefix s (Nominal d)
+  typeof_in-prefix look s (instance d n t) = intern-prefix s (Nominal d)
+  typeof_in-prefix look s (symbol x) = intern-prefix s (Nominal builtins-SYMBOL)
+  typeof_in-prefix look s (ref d c n) = intern-prefix s (Nominal d)
+  typeof_in-prefix look s (typ h n) =
+    cond-prefix s (eqb h builtins-ANYTYPE) (s, none) (cond look (egal_of s h) (kind_of s h)) (prefix-refl s)
+      (cond-prefix s look (egal_of s h) (kind_of s h) (egal_of-prefix s h) (kind_of-prefix s h))
+  typeof_in-prefix look s (tuple xs) = tuple_from-prefix s (types_in false s xs []) (types_in-prefix false s xs [])
+
+  pub types_in-prefix : (look : Bool) (s : List Node) (xs : Values) (acc : List ℕ) → Prefix s (types_in look s xs acc).0
+  types_in-prefix look s vnil acc = prefix-refl s
+  types_in-prefix look s (vcons x xs) acc =
+    let t = typeof_in look s x in
+    let pt : Prefix s t.0 = typeof_in-prefix look s x in
+    elim (dec_opt t.1) [
+      | inl y ↦ elim (dec (ltb y.0 (2 ^ 32))) [
+          | inl small ↦ eq-prefix s (types_in look t.0 xs (acc ++ (y.0 ∷ []))).0 (types_in look s (vcons x xs) acc).0 (grind (y.1, small))
+              (prefix-trans s t.0 (types_in look t.0 xs (acc ++ (y.0 ∷ []))).0 pt (types_in-prefix look t.0 xs (acc ++ (y.0 ∷ []))))
+          | inr big ↦ eq-prefix s t.0 (types_in look s (vcons x xs) acc).0 (grind (y.1, big)) pt
+        ]
+      | inr n ↦ eq-prefix s t.0 (types_in look s (vcons x xs) acc).0 (grind (n)) pt
+    ]
+
+-- A call's type keeps every handle.
+pub lookup_tuple-prefix : (s : List Node) (xs : Values) → Prefix s (lookup_tuple s xs).0
+lookup_tuple-prefix s xs = tuple_from-prefix s (types_in true s xs []) (types_in-prefix true s xs [])
+
+-- And a call's type that leaves the store as long as it was leaves it as it was.
+pub lookup_tuple-same : (s : List Node) (xs : Values) → length (lookup_tuple s xs).0 ≡ length s → (lookup_tuple s xs).0 ≡ s
+lookup_tuple-same s xs e = prefix-same s (lookup_tuple s xs).0 (lookup_tuple-prefix s xs) e
+
+-- So does any value's type.
+pub typeof_in-same : (look : Bool) (s : List Node) (v : Value) → length (typeof_in look s v).0 ≡ length s → (typeof_in look s v).0 ≡ s
+typeof_in-same look s v e = prefix-same s (typeof_in look s v).0 (typeof_in-prefix look s v) e
+
+-- And interning one node.
+pub intern-same : (s : List Node) (n : Node) → length (intern s n).0 ≡ length s → (intern s n).0 ≡ s
+intern-same s n e = prefix-same s (intern s n).0 (intern-prefix s n) e
