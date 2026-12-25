@@ -71,7 +71,7 @@ from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from julia.State use
-    Cell, Datum, Ending, Request, State, Text, Ty, Val, Vals, answers, bytes, clock, empty, entropy, event, gap, more, named, number, quiet, read,
+    Cell, Datum, Ending, Request, State, Text, Ty, Val, Vals, answers, bytes, clock, empty, entropy, event, gap, more, named, number, only, quiet, read,
     ref, returned, struct, system, type, typ, uncaught, write
 from julia.Known use String
 from julia.Types use alike, given, same_ty, same_val
@@ -102,6 +102,7 @@ among ts (_ ∷ l) = among ts l
 abbrev made_here : List Ty → Bool
 made_here (named n ps ∷ ts) = leb (len image.defs.types) n
 made_here (type (typ (named n ps)) ∷ ts) = leb (len image.defs.types) n
+made_here (only (typ (named n ps)) ∷ ts) = leb (len image.defs.types) n
 made_here _ = false
 
 abbrev found : Choice → Bool

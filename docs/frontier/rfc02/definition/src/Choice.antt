@@ -100,6 +100,22 @@ longer (suc k) m = struct bottom (more (bits K.Int64 (suc k)) (more m empty))
 abbrev pub ANY_LENGTH : Val
 ANY_LENGTH = struct bottom empty
 
+-- A tuple of open length on the left is `Tuple{Vararg{T, N}} where N`, so an N that nothing is known about can stand for its length. But only once:
+-- the next open length is another one.
+abbrev pub any_length : List Binder → Val → Answer
+any_length e (typ (var v)) = elim (found (var_ref v) e) [
+    some b ↦ elim b.pin [
+      none ↦ cond (is_any (upper v) && is_bottom (lower v)) (yes (changed (var_ref v) (λ c. record c { pin = some ANY_LENGTH }) e)) no
+    | some x ↦ no
+    ]
+  | none ↦ no
+  ]
+any_length e n = no
+
+abbrev pub open_lengths : List Binder → ℕ
+open_lengths [] = 0
+open_lengths (b ∷ e) = elim b.pin [ some x ↦ cond (same_val x ANY_LENGTH) (suc (open_lengths e)) (open_lengths e) | none ↦ open_lengths e ]
+
 -- one type that stands for many members: asked twice, so that the diagonal rule sees that they are many
 abbrev pub many_below : Ask → List Binder → Ty → Ty → Answer
 many_below J e s t = and_then (J.below e s t) (λ e'. J.below e' s t)
@@ -113,7 +129,7 @@ all_below J e (v ∷ xs) t = no
 
 abbrev pub counted : Ask → List Binder → List Val → Ty → Val → ℕ → Answer
 counted J e [] t n k = J.equal e (bits K.Int64 k) n
-counted J e (typ (vararg s) ∷ xs) t n k = and_then (many_below J e s t) (λ e'. J.equal e' ANY_LENGTH n)
+counted J e (typ (vararg s) ∷ xs) t n k = and_then (many_below J e s t) (λ e'. any_length e' n)
 counted J e (typ (varargs s m) ∷ xs) t n k = and_then (many_below J e s t) (λ e'. J.equal e' (longer k m) n)
 counted J e (typ s ∷ xs) t n k = and_then (J.below e s t) (λ e'. counted J e' xs t n (suc k))
 counted J e (v ∷ xs) t n k = no
@@ -216,17 +232,20 @@ below_bound J e t (var w) = elim (found (var_ref w) e) [
   ]
 below_bound J e t u = cond (is_any u) (yes e) (J.below e t u)
 
-abbrev pub in_bounds : Ask → List Binder → Var → Val → Answer
-in_bounds J e v (typ t) = and_then (below_bound J e t (upper v))
-  (λ e'. cond (is_bottom (lower v)) (yes e')
-    (cond (mentions e' (lower v)) (can't_tell "a lower bound with a variable in it") (apart e' (J.below [] (lower v) t))))
-in_bounds J e v x = cond (is_any (upper v)) (yes e) no
+-- What stands in an invariant place, as T in `Vector{T}`, is one type. If its bound mentions an N from outside, as in `T<:NTuple{N, Int}`, then an open
+-- length doesn't fit it.
+abbrev pub in_bounds : Ask → List Binder → Binder → Val → Answer
+in_bounds J e b (typ t) = let v = b.name in and_then (below_bound J e t (upper v))
+  (λ e'. cond (elim b.pin [ some x ↦ not (eqb (open_lengths e) (open_lengths e')) | none ↦ false ]) no
+    (cond (is_bottom (lower v)) (yes e')
+      (cond (mentions e' (lower v)) (can't_tell "a lower bound with a variable in it") (apart e' (J.below [] (lower v) t)))))
+in_bounds J e b x = cond (is_any (upper b.name)) (yes e) no
 
 abbrev pub closing : Ask → Defs → List Binder → Answer
 closing J D [] = no
 closing J D (b ∷ e) = and_then (fits_pin J b.pin (join b.contains b.above)) (λ _. cond (crooked D b)
   (cond (is_bottom (lower b.name)) no (can't_tell "the diagonal rule with a lower bound"))
-  (elim (meant D b) [ none ↦ yes e | some v ↦ in_bounds J e b.name v ]))
+  (elim (meant D b) [ none ↦ yes e | some v ↦ in_bounds J e b v ]))
 
 -- ---- Below
 

@@ -206,7 +206,7 @@ function call!(st, fr, @nospecialize(f), args::Vector{Any}, w::UInt)
         elseif f === Core._call_latest || f === Core.invokelatest
             loan(:builtin, f)
             f, args, w = args[1], args[2:end], Base.get_world_counter()
-        elseif is_in_world(f) && args[1] isa Integer
+        elseif is_in_world(f) && length(args) > 1 && args[1] isa UInt
             loan(:builtin, :call_in_world)
             w, f, args = UInt(args[1]), args[2], args[3:end]
         elseif f === Core.current_scope

@@ -624,12 +624,17 @@ function captured(f)
     answer, wrote
 end
 
+"rc1 lets `Core._abstracttype(Main, :T, Core.svec(1))` through, and then even `isa` on the answer reads a wild address."
+broken(@nospecialize(x)) = typeof(x) === UnionAll && typeof(getfield(x, :var)) !== TypeVar
+
 "No object, and holds none: only then can a checker compare it as a term."
-plain(@nospecialize(x)) = x isa Union{Type,Symbol,Module} || !(x isa Core.TypeofVararg) && !ismutable(x) &&
+plain(@nospecialize(x)) = !broken(x) && _plain(x)
+_plain(@nospecialize(x)) = x isa Union{Type,Symbol,Module} || !(x isa Core.TypeofVararg) && !ismutable(x) &&
     (isprimitivetype(typeof(x)) ? writable(x) : all(i -> isdefined(x, i) && plain(getfield(x, i)), 1:nfields(x)))
 
 "A checker can compare it, since its Strings can be compared by their letters."
-comparable(@nospecialize(x)) = x isa String || plain(x) || !(x isa Union{Type,Symbol,Module,Core.TypeofVararg}) && !ismutable(x) &&
+comparable(@nospecialize(x)) = !broken(x) && _comparable(x)
+_comparable(@nospecialize(x)) = x isa String || plain(x) || !(x isa Union{Type,Symbol,Module,Core.TypeofVararg}) && !ismutable(x) &&
     !isprimitivetype(typeof(x)) && all(i -> isdefined(x, i) && comparable(getfield(x, i)), 1:nfields(x))
 
 "An exception, field by field: a gap where it holds what can't be compared, or counts worlds."

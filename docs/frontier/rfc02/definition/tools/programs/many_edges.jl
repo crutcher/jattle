@@ -102,3 +102,9 @@ t066() = (v = Union{Int,Missing}[missing, 2]; w = collect(reverse(v)); (w[1], w[
 t067() = nameof(x -> x)
 t068() = (h(y) = y; (nameof(h), h(3)))
 t069() = (f = (x -> y -> x + y); (nameof(f(1)), f(1)(2)))
+
+# tuples of open length: an N can stand for one such length, once, and not from inside an invariant place
+const V70 = Tuple{Vararg{Int}}
+t070() = Tuple{V70,V70} <: (Tuple{NTuple{N,Int},NTuple{N,Int}} where N), Tuple{Vararg{V70}} <: (Tuple{Vararg{NTuple{N,Int}}} where N), Tuple{V70} <: (Tuple{S} where {N,S<:NTuple{N,Int}}), Tuple{V70,Int} <: (Tuple{S,Int} where {N,S<:NTuple{N,Int}}), Tuple{V70,V70} <: (Tuple{S,S} where {N,S<:NTuple{N,Int}}), Tuple{Type{V70}} <: (Tuple{Type{S}} where {N,S<:NTuple{N,Int}}), Tuple{Type{V70}} <: (Tuple{Type{NTuple{N,Int}}} where N)
+t071() = Tuple{Type{V70}} <: (Tuple{Type{<:NTuple{N,Int}}} where N), Tuple{V70,V70} <: (Tuple{NTuple{N,Int},NTuple{M,Int}} where {N,M}), Tuple{V70} <: (Tuple{Union{NTuple{N,Int},Char}} where N), Tuple{Tuple{V70}} <: (Tuple{Tuple{NTuple{N,Int}}} where N), Tuple{Vector{V70}} <: (Tuple{Vector{<:NTuple{N,Int}}} where N), Tuple{Vector{V70}} <: (Tuple{Vector{S}} where {S<:NTuple{N,Int} where N}), Tuple{V70,Val{3}} <: (Tuple{NTuple{N,Int},Val{N}} where N)
+t072() = Tuple{Val{3},V70} <: (Tuple{Val{N},NTuple{N,Int}} where N), Tuple{V70,V70} <: (Tuple{NTuple{N,Int},Vararg{Any}} where N), Tuple{Vararg{Int}} <: (Tuple{Int,Vararg{Int,N}} where N), Tuple{Int,Vararg{Int}} <: (Tuple{Int,Vararg{Int,N}} where N), Tuple{Tuple{Int,Vararg{Int}}} <: (Tuple{Tuple{Int,Vararg{Int,N}}} where N), Tuple{Tuple{Int,Vararg{Int}}} <: (Tuple{Tuple{Vararg{Int,N}}} where N), Tuple{Union{Int,Char},Type{T} where T<:Tuple} <: (Tuple{Union{Int,Char},Type{<:NTuple{N,Any}}} where N)
