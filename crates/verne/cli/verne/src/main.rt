@@ -5,7 +5,8 @@
 //! `cli::session::wanted_file` names, and which of that path's prefixes is the home directory
 //! (`home_tags`), and performs the effects in order. It is proved never to panic.
 
-use cli::session::{open, step_to, wanted_file, Effect, Stage, Teller};
+use cli::session::{open, step, step_to, wanted_file, Effect, Stage, Teller};
+use limits::runtime::Effects;
 use std::env;
 use std::ffi::RefOsStr;
 use std::fs;
@@ -89,18 +90,33 @@ impl Teller for Writes {
     }
 }
 
-/// Performs a session's effects, each as soon as `step_to` tells it, to its exit status. It loops for as
-/// long as the program runs, which may be for ever.
+/// Performs a session's effects to its exit status, as the `cli` runtime profile's effect mode says
+/// (#1688): `Eager`, the binary's, performs each as soon as `step_to` tells it; `Collect` keeps them all
+/// (`step`, the collecting binding) and performs them at the end. The effects are the same either way. It
+/// loops for as long as the program runs, which may be for ever.
 #[partial]
 #[never_panics]
 #[unconfined]
 fn perform(first: Stage) -> u8 {
     let mut writes = Writes { code: 0 };
     let mut next = Some(first);
-    while let Some(stage) = next {
-        let (w, rest) = step_to(MOVES, stage, writes);
-        writes = w;
-        next = rest;
+    match limits::runtime::cli().effects {
+        Effects::Eager => {
+            while let Some(stage) = next {
+                let (w, rest) = step_to(MOVES, stage, writes);
+                writes = w;
+                next = rest;
+            }
+        }
+        Effects::Collect => {
+            let mut all: Vec<Effect> = Vec::new();
+            while let Some(stage) = next {
+                let (mut some, rest) = step(MOVES, stage);
+                all.append(&mut some);
+                next = rest;
+            }
+            writes.tell(all);
+        }
     }
     writes.code
 }
