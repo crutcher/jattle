@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests of tools/shell/handoff.sh against a fake `gh` on the PATH, without the network: the label-only
 # fallback for an account that can't write the schedule project (#1461), the `**Handed off**` comments,
-# a second run posting nothing new, and a gh as old as 2.46, which has no `closingIssuesReferences` in
+# a second run posting nothing new, each PR's mergeable state with a warning on a conflict, and a gh as old as 2.46, which has no `closingIssuesReferences` in
 # `gh pr view --json` (#1526). The presubmit's static checks run it.
 #
 #   tools/shell/handoff_test.sh
@@ -13,16 +13,17 @@ mkdir -p "$WORK/bin" "$WORK/comments"
 
 # The fake gh: answers what handoff.sh asks, already filtered as its --jq would be, and logs each call.
 # PRs: 1470 closes #1460 and names it; 1471 closes #1461 and names #1459 (an open issue) and #1470 (a
-# PR); 1472 closes #1461 and names #1300 (closed). FAKE_GH_EDIT_FAILS=1: `gh project item-edit` fails.
+# PR), and GitHub doesn't know yet whether it merges; 1472 closes #1461, names #1300 (closed) and
+# conflicts with its base. FAKE_GH_EDIT_FAILS=1: `gh project item-edit` fails.
 # FAKE_GH_OLD=1: gh 2.46.0, whose `gh pr view --json` refuses `closingIssuesReferences` as it does.
 cat > "$WORK/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "gh $*" >> "$FAKE_GH/log"
-info() {  # a PR's number and URL, closing issues, and title, as handoff.sh's jq writes them
+info() {  # a PR's number, URL, mergeable state and base, closing issues, and title, as handoff.sh's jq writes them
   case "$1" in
-    1470) printf '1470 https://github.com/crutcher/verne/pull/1470\n1460\nschedule.py: claims (#1460)\n' ;;
-    1471) printf '1471 https://github.com/crutcher/verne/pull/1471\n1461\nhandoff.sh (#1459 layer 2, on #1470)\n' ;;
-    1472) printf '1472 https://github.com/crutcher/verne/pull/1472\n1461\nmore of it (#1300)\n' ;;
+    1470) printf '1470 https://github.com/crutcher/verne/pull/1470 MERGEABLE main\n1460\nschedule.py: claims (#1460)\n' ;;
+    1471) printf '1471 https://github.com/crutcher/verne/pull/1471 UNKNOWN crutcher/a/base\n1461\nhandoff.sh (#1459 layer 2, on #1470)\n' ;;
+    1472) printf '1472 https://github.com/crutcher/verne/pull/1472 CONFLICTING main\n1461\nmore of it (#1300)\n' ;;
     *) echo "no PR $1" >&2; exit 1 ;;
   esac
 }
@@ -41,7 +42,7 @@ case "$1 $2" in
     info "$n" > /dev/null && echo "$n" ;;
   "api graphql")
     n=$(sed -nE 's/.* -F n=([0-9]+) .*/\1/p' <<< "$*")
-    [[ "$*" == *"closingIssuesReferences(first: 50)"* ]] || { echo "fake gh: unexpected query: $*" >&2; exit 3; }
+    [[ "$*" == *"mergeable baseRefName closingIssuesReferences(first: 50)"* ]] || { echo "fake gh: unexpected query: $*" >&2; exit 3; }
     info "$n" ;;
   *)
     [ "$1" = api ] || { echo "fake gh: unexpected: $*" >&2; exit 3; }
@@ -83,6 +84,12 @@ expect_eq "fallback notes" "$(grep -c "can't write the schedule project" "$WORK/
 grep -q 'HANDOFF_FAKE_NO_PROJECT=1' "$WORK/err" || fail "the note doesn't give gh's error: $(cat "$WORK/err")"
 grep -q 'schedule.py sync' "$WORK/err" || fail "the note doesn't say sync sets the Status: $(cat "$WORK/err")"
 expect_eq "outputs" "$(grep -c '(label only)$' "$WORK/out")" 3
+# Each PR's line says whether it merges; the one that conflicts is warned about, and still handed off.
+expect_eq "mergeable" "$(grep -c '^handoff: https://github.com/crutcher/verne/pull/1470: mergeable into main (label only)$' "$WORK/out")" 1
+expect_eq "unknown" "$(grep -c '^handoff: .*/pull/1471: mergeable state not known yet; check `gh pr view 1471 --json mergeable`' "$WORK/out")" 1
+expect_eq "conflicting" "$(grep -c '^handoff: .*/pull/1472: CONFLICTING with main' "$WORK/out")" 1
+expect_eq "conflict warnings" "$(grep -c '^handoff.sh: warning: #1472 conflicts with its base, main\. Rebase it and push' "$WORK/err")" 1
+expect_eq "warnings" "$(grep -c 'warning:' "$WORK/err")" 1
 expect_eq "#1460" "$(comments 1460)" '**Handed off** #1470 by `napes/7f3a21`'
 expect_eq "#1461" "$(comments 1461)" '**Handed off** #1471, #1472 by `napes/7f3a21`'
 expect_eq "#1459" "$(comments 1459)" '**Handed off** #1471 by `napes/7f3a21`'
@@ -128,7 +135,7 @@ expect_eq "2.46 label" "$(grep -c 'api -X POST repos/crutcher/verne/issues/1471/
 expect_eq "2.46 item-edit" "$(grep -c '^gh project item-edit' "$WORK/log")" 1
 expect_eq "2.46 #1461" "$(comments 1461)" '**Handed off** #1471 by `napes/7f3a21`'
 expect_eq "2.46 #1459" "$(comments 1459)" '**Handed off** #1471 by `napes/7f3a21`'
-expect_eq "2.46 output" "$(cat "$WORK/out" | head -1)" "handoff: https://github.com/crutcher/verne/pull/1471"
+expect_eq "2.46 output" "$(cat "$WORK/out" | head -1)" "handoff: https://github.com/crutcher/verne/pull/1471: mergeable state not known yet; check \`gh pr view 1471 --json mergeable\`"
 
 # 6. No PR: the usage, exit 2.
 code=0; run || code=$?
