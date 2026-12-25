@@ -31,7 +31,7 @@ def run(cmd, cwd, limit, out=None):
         return -1, "", "no answer in %d s" % limit
 
 # ---- the parts: what isn't a program goes into each
-chunks = re.split(r"(?m)^(?=(?:function )?[tx]\d+\()", source.read_text())
+chunks = re.split(r"(?m)^(?=(?:function )?[tx]\d+\(\))", source.read_text())
 def split_tail(c):       # lines after a one-line program, up to the next, belong to all parts
     lines = c.split("\n")
     if lines[0].startswith("function"):
