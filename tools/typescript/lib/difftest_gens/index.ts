@@ -1,0 +1,65 @@
+/**
+ * difftest's generators in TypeScript (#1971): the crates whose generators are ported, a module each,
+ * and making their cases as `tools/python/difftest_cases.py` makes the rest.
+ *
+ * **Adding a crate** (one issue each under #829): port `tools/python/difftest_gens/CRATE.py` to
+ * `CRATE.ts` here, draw for draw (`common.ts` says how), with what it needs from `common.py` moved
+ * into `common.ts`; add it to `MODULES`; delete the Python module and its line of
+ * `difftest_gens/__init__.py`'s `MODULES`. `difftest.ts` then makes the crate's cases here, and the
+ * case server no longer knows it. `difftest_gens.test.ts` checks the tables against the oracle and the
+ * driver, and the common generators against their Python copies while those still exist.
+ */
+import type { PyRandom } from "../pyrandom.ts";
+import * as common from "./common.ts";
+import { at, Choices, type Generator } from "./common.ts";
+import * as nat from "./nat.ts";
+
+/** A crate's driver, and its operations: each one's operand generators, and those whose second operand is sometimes the first. */
+export interface Crate {
+  driver: string;
+  binary: string;
+  ops: Record<string, string[]>;
+  same?: string[];
+}
+
+/** The ported crates, by name. */
+export const MODULES: Record<string, { GENERATORS: Record<string, Generator>; CRATE: Crate }> = { nat };
+
+export const CRATES: Record<string, Crate> = Object.fromEntries(Object.entries(MODULES).map(([name, m]) => [name, m.CRATE]));
+
+/** Every ported generator, by the name operations use. */
+export const GENERATORS: Record<string, Generator> = Object.assign({}, common.GENERATORS, ...Object.values(MODULES).map((m) => m.GENERATORS));
+
+/** An operation line, as the driver and Julia read it: the operation, then each operand in hex (Python's `line`). */
+export const line = (op: string, args: bigint[]) => [op, ...args.map((a) => a.toString(16))].join(" ");
+
+/** The case that choices `c` make: an operation of `ops` and its operands (Python's `make_case`). */
+export function makeCase(spec: Crate, ops: string[], c: Choices): [string, bigint[]] {
+  const op = at(ops, c.draw(ops.length - 1));
+  const kinds = spec.ops[op];
+  if (kinds === undefined) throw new Error(`KeyError: '${op}'`);
+  const gen = (kind: string) => {
+    const g = GENERATORS[kind];
+    if (g === undefined) throw new Error(`no generator ${kind}`);
+    return g(c);
+  };
+  const args = [gen(kinds[0] as string)];
+  if (kinds.length === 2 && (spec.same ?? []).includes(op) && c.draw(4) === 4n) args.push(args[0] as bigint);
+  else for (const kind of kinds.slice(1)) args.push(gen(kind));
+  return [op, args];
+}
+
+/** A case as the engine takes it: its operation line, and the stream it used. */
+export function made(spec: Crate, ops: string[], c: Choices): { line: string; stream: bigint[] } {
+  const [op, args] = makeCase(spec, ops, c);
+  return { line: line(op, args), stream: c.made };
+}
+
+/** `n` cases drawn from one `rng`, as the case server's `fuzz` draws them. */
+export function fuzz(spec: Crate, ops: string[], n: bigint, rng: PyRandom): { line: string; stream: bigint[] }[] {
+  const out = [];
+  for (let i = 0n; i < n; i++) out.push(made(spec, ops, new Choices(null, rng)));
+  return out;
+}
+
+export { Choices };

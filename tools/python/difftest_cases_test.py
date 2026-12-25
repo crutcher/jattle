@@ -54,6 +54,13 @@ class ServeTest(unittest.TestCase):
         (case,) = difftest_cases.serve(spec, sorted(spec["ops"]), "make")
         self.assertEqual(case.split("\t")[0], "add 0 0")
 
+    def test_gen_draws_one_generator(self):
+        rng, want = random.Random(3), []
+        for _ in range(30):
+            c = Choices(rng=rng)
+            want.append(f"{format(difftest.GENERATORS['word'](c), 'x')}\t{show_stream(c.made)}")
+        self.assertEqual(difftest_cases.serve(CRATES["bigint"], [], "gen word 30 3"), want)
+
     def test_ir_gives_ir_paritys_programs(self):
         # ir_parity.py's own loop, before its port to ir_parity.ts (#1967).
         rng, want = random.Random(7), []

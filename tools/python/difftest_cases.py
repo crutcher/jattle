@@ -13,6 +13,8 @@ until its input ends. It reads the whole batch first, so a large one can't fill 
 
     fuzz N SEED      N generated cases, drawn from one `random.Random(SEED)` as `difftest.py` draws them
     make HEX...      the case a stream of choices makes (`--replay`, and shrinking's candidates)
+    gen NAME N SEED  N values of one generator, each from a fresh stream: for holding a generator ported
+                     to TypeScript to its Python copy while both exist (#1971), for any crate
     ir N SEED        N of `ir_parity.ts`'s generated programs (#1967): each a `lowerrun` or, one in
                      four, a `typerun`, answered as its bytes in hex, for any crate
 
@@ -47,6 +49,12 @@ def serve(spec, ops, request):
         for _ in range(int(words[1])):
             c = Choices(rng=rng)
             out.append(answer(make_case(spec, ops, c), c.made))
+        return out
+    if words[:1] == ["gen"] and len(words) == 4:
+        rng, gen, out = random.Random(int(words[3])), GENERATORS[words[1]], []
+        for _ in range(int(words[2])):
+            c = Choices(rng=rng)
+            out.append(f"{line('', [gen(c)]).strip()}\t{show_stream(c.made)}")
         return out
     if words[:1] == ["ir"] and len(words) == 3:
         rng = random.Random(int(words[2]))

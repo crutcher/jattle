@@ -21,3 +21,13 @@ test("getrandbits and random", () => {
   expect(r.getrandbits(32)).toBe(1390851128n);
   expect(r.random()).toBe(0.9478653606090632);
 });
+
+test("randintBig draws as Python's randint does at any size", () => {
+  // Python: r = random.Random(7); [r.randint(0, t) for t in [0, 1, 2**64 - 1, 2**64 - 1, 10**30, 2**200, 5]]
+  const r = new PyRandom(7);
+  const tops = [0n, 1n, (1n << 64n) - 1n, (1n << 64n) - 1n, 10n ** 30n, 1n << 200n, 5n];
+  expect(tops.map((t) => r.randintBig(0n, t))).toEqual([
+    0n, 0n, 12007621696699967246n, 691672907343361484n, 243219004536618414012314642266n,
+    399006819711802072375996511403812424709698380176738991273945n, 1n,
+  ]);
+});
