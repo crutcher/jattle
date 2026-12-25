@@ -17,6 +17,11 @@ needs `lower`, which will stand above `xir` once eval runs `XCode` (#1693), so a
   [`lower_testing`](../../lower/testing/README.md)'s `program`, seed 1, each of which must lower to
   some code.
 
+- **Eval's `XCode` roots** (#1692, `RunsAlike`, `GeneratedRunsAlike`): the same codes, from the run
+  corpus and from 500 generated programs, each run in a new process by `eval_ir_by` and, embedded, by
+  `eval_ir_x_by`, on both evaluators (`Root::Recursion`, `Root::Machine`): the same ending and the same
+  output. `eval/lemmas/AgreeX.antt` proves it for every code; this checks the code.
+
 ## Running it
 
 ```
