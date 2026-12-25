@@ -95,14 +95,15 @@ merged() { has_mode "$1" merged; }
 
 # `record SOURCE TARGET`: stdin, a new expectation for SOURCE, written to TARGET. A `float` program's
 # (#1634) is kept as it was where the new one agrees with it by the float relation, so that a profile's
-# last-place wobble in a float doesn't rewrite it; any other change, and every `exact` program's,
+# last-place wobble in a float doesn't rewrite it, and a `structure` program's (#1537) where it agrees
+# by the structure relation, so that an order that changes from run to run doesn't; any other change, and every `exact` program's,
 # rewrites it. Under another profile the same holds against the reference's TARGET: a `float` program
 # that agrees with it by the relation has no file of the profile's, and anything else goes through
 # `write`.
 record() {
   local source=$1 target=$2
   cat > "$work/new"
-  if [ -f "$target" ] && has_mode "$source" float && "${compare[@]}" agree "$source" "$target" "$work/new" 2> /dev/null; then
+  if [ -f "$target" ] && { has_mode "$source" float || has_mode "$source" structure; } && "${compare[@]}" agree "$source" "$target" "$work/new" 2> /dev/null; then
     [ -z "$profile" ] || rm -f "$target@$profile"
     return
   fi
