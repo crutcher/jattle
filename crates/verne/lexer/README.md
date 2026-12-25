@@ -89,7 +89,7 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
   - [`tools/typescript/src/kinds.ts`](../../../tools/typescript/src/kinds.ts) (`bun tools/typescript/src/kinds.ts`), after changing `enum Kind` in `src/token.rt` or a
     test on kinds in `specs/Lex.antt` (it reads their clauses, such as `after_value`'s): writes
     `src/kinds.rt`, `specs/Kinds.antt`, `lemmas/Kinds.antt` and `proofs/Kinds.antt`. Then rerun
-    `crates/verne/syntax/matchers/names.py`, and `tools/python/classes.py` for the parser.
+    `crates/verne/syntax/matchers/names.py`, and `tools/typescript/src/classes.ts` for the parser.
   - [`tools/julia/unicode_tables.jl`](../../../tools/julia/unicode_tables.jl), under the reference Julia only: writes
     `src/unicode.rt`, `specs/Unicode.antt` and `proofs/UnicodeTables.antt`.
   - [`tools/typescript/src/answer_unfolded.ts`](../../../tools/typescript/src/answer_unfolded.ts) `MODULE FILE`,

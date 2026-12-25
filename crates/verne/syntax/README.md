@@ -129,7 +129,7 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   `Parse.antt` does (`Arrow as PArrow`, `Colon as PColon`, `Plus as PPlus`, `Comparison as
   PComparison`). In Rattle, qualify them (`Kind::Plus`, `Prec::Plus`).
 - **Compare kinds with `stream::same`,** by number: `Kind` has no `PartialEq`.
-- **Generated files are not edited by hand.** [`tools/python/classes.py`](../../../tools/python/classes.py), under
+- **Generated files are not edited by hand.** [`tools/typescript/src/classes.ts`](../../../tools/typescript/src/classes.ts), under
   the reference Julia, writes `specs/Classes.antt`, `src/classes.rt` and `lemmas/Classes.antt` from
   JuliaSyntax and from `Kind`, `Prec` and `Head`; rerun it when any of them changes. When `Kind` or
   `Head` changes, also rerun `matchers/names.py`; a new head may need a name in `spec_parse.py`'s
