@@ -70,6 +70,17 @@ export function juliaVersion(julia: string = findJulia()): string | null {
   return out.error === undefined && out.status === 0 ? out.stdout.trim() : null;
 }
 
+/**
+ * Why a tool that compares with Julia can't run, or null if the Julia that would run is the reference
+ * one: the message Python's `require_reference_julia` stops with.
+ */
+export function referenceJuliaProblem(julia: string = JULIA): string | null {
+  const have = juliaVersion(julia);
+  const want = referenceJulia();
+  if (have === want) return null;
+  return `error: this needs Julia ${want} (tools/reference_julia), and \`${julia}\` ` + (have ? `is ${have}` : "doesn't run") + ": put it on the path, or set JULIA";
+}
+
 /** Whether the Julia that would run is the reference one. */
 export function haveReferenceJulia(julia: string = findJulia()): boolean {
   return juliaVersion(julia) === referenceJulia();
