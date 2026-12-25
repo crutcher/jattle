@@ -443,3 +443,69 @@ symbol_id bs = int64hash ((W - bit_xor (memhash bs) oid_mask) % W)
 -- `hash(x::Symbol, h)`: the generic `hash(data, h) = hash(objectid(data), h)` (hashing.jl:46).
 abbrev pub hash_symbol : List ℕ → ℕ → ℕ
 hash_symbol bs h = hash_uint64 (symbol_id bs) h
+
+-- The folds of collections (#2040, docs/design/collections.md §5.1).
+
+-- `hash(x::Char, h)` (char.jl:265-266): the code word plus `0xd4d64234` (in 64 bits, so no wrap for a
+-- 32-bit word), shifted up 32 bits mod 2^64, xored with `h`, then `hash_finalizer`.
+abbrev pub char_add : ℕ
+char_add = 3570811444
+
+abbrev pub hash_char : ℕ → ℕ → ℕ
+hash_char c h = finalizer (bit_xor ((c + char_add) * 2 ^ 32 % W) h)
+
+-- `hash(s::String, h)` (hashing.jl:666-668) is `hash_bytes` of its bytes by the pointer method
+-- (hashing.jl:315-388). That method reads the same bytes at the same places as the array method
+-- (hashing.jl:410-480): `load_le(T, ptr, p)` at the 1-based place `p` is `load_le_array(T, arr,
+-- firstidx + p - 1)`, and the alignment only says which loads may assume it. So they are one function.
+abbrev pub hash_string : List ℕ → ℕ → ℕ
+hash_string bs h = hash_bytes bs h
+
+-- `tuplehash_seed` (tuple.jl:606).
+abbrev pub tuplehash_seed : ℕ
+tuplehash_seed = 8633297058295171728
+
+-- `hash(t::Tuple, h) = hash(t[1], hash(tail(t), h))` (tuple.jl:607-608), and the loop for long tuples
+-- (tuple.jl:609-615): the elements from the last to the first, each hashed into the running word.
+-- `f i acc` is element `i`'s (0-based) `hash(t[i+1], acc)`, by its own type's rule. `tuple_rest f k acc`
+-- folds elements `k - 1` down to 0 into `acc`.
+abbrev pub tuple_rest : (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+tuple_rest f zero acc = acc
+tuple_rest f (suc k) acc = tuple_rest f k (f k acc)
+
+abbrev pub tuple_hash : (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+tuple_hash f n h = tuple_rest f n (bit_xor h tuplehash_seed)
+
+-- `hash(p::Pair, h) = hash(p.second, hash(p.first, xor(seed, h)))` (pair.jl:44-47): element 0 is
+-- `first`, element 1 `second`.
+abbrev pub pair_seed : ℕ
+pair_seed = 10721711381560217238
+
+abbrev pub pair_hash : (ℕ → ℕ → ℕ) → ℕ → ℕ
+pair_hash f h = f 1 (f 0 (bit_xor pair_seed h))
+
+-- `hash(x::NamedTuple, h) = xor(objectid(_nt_names(x)), hash(Tuple(x), h))` (namedtuple.jl:250), given
+-- the names tuple's `objectid` (the types crate's, from its type `Tuple{Symbol, …}`).
+abbrev pub named_tuple_hash : ℕ → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+named_tuple_hash oid f n h = bit_xor oid (tuple_hash f n h)
+
+-- The words xored into `acc`, in order (xor makes the order not matter).
+abbrev pub xor_all : ℕ → List ℕ → ℕ
+xor_all acc [] = acc
+xor_all acc (e ∷ es) = xor_all (bit_xor acc e) es
+
+-- `hash(a::AbstractDict, h)` (abstractdict.jl:540-548): `hasha_seed` xored with each entry's
+-- `hash(k, hash(v))`, then `hash` of that `UInt` from `h`. `es` are the entries' words.
+abbrev pub hasha_seed : ℕ
+hasha_seed = 7869401882969331001
+
+abbrev pub dict_hash : List ℕ → ℕ → ℕ
+dict_hash es h = hash_uint64 (xor_all hasha_seed es) h
+
+-- `hash(s::AbstractSet, h)` (set.jl:697-704): `hashs_seed` xored with each element's one-argument
+-- `hash(x)`, then `hash` of that from `h`.
+abbrev pub hashs_seed : ℕ
+hashs_seed = 9595721889312465102
+
+abbrev pub set_hash : List ℕ → ℕ → ℕ
+set_hash es h = hash_uint64 (xor_all hashs_seed es) h

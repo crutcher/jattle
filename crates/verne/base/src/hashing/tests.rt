@@ -1,4 +1,5 @@
-//! `hash` of words and integers (#1543) and of symbols (#1609), with the values Julia 1.14.0-rc1 gives.
+//! `hash` of words and integers (#1543), of symbols (#1609), and of characters, strings, tuples, pairs, named
+//! tuples, dicts and sets (#2040), with the values Julia 1.14.0-rc1 gives.
 
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use nat::Nat;
@@ -6,7 +7,49 @@ use nat::Nat;
 use crate::float64::to_float;
 use crate::hashing::{decompose_float64, hash_bool, hash_bytes, hash_float64, hash_integer, hash_real_small, hash_symbol, hash_uint64, symbol_id,
     HASH_SEED};
+use crate::hashing::{hash_char, hash_dict, hash_named_tuple, hash_pair, hash_set, hash_string, hash_tuple, ElemHash};
 use crate::int64::{is_neg, mag};
+
+ghost { use Rattle.base.specs.Hashing as hs };
+ghost { from native.Bool use eqb };
+
+/// The tuple `(1, 2, …)` of `Int64`s, as long as the fold asks: element `i` is `i + 1`.
+#[derive(Drop)]
+struct Upto {}
+
+impl ElemHash for Upto {
+    ghost elem = { λ s i h. hs.hash_uint64 ((i + 1) % 2 ^ 64) h };
+
+    fn hash_elem(&self, i: usize, h: u64) -> u64 {
+        hash_uint64((i as u64).wrapping_add(1), h)
+    }
+}
+
+/// The tuple `(1, 2.5, :a, 'c', "s")`, and `2.5` past its end.
+#[derive(Drop)]
+struct Mixed {}
+
+impl ElemHash for Mixed {
+    ghost elem = {
+        λ s i h. cond (eqb i 0) (hs.hash_uint64 1 h) (cond (eqb i 2) (hs.hash_symbol [ 97 ] h)
+          (cond (eqb i 3) (hs.hash_char 1660944384 h) (cond (eqb i 4) (hs.hash_string [ 115 ] h)
+          (hs.hash_float64 4612811918334230528 h))))
+    };
+
+    fn hash_elem(&self, i: usize, h: u64) -> u64 {
+        if i == 0 {
+            hash_uint64(1, h)
+        } else if i == 2 {
+            hash_symbol(b"a", h)
+        } else if i == 3 {
+            hash_char(0x63000000, h)
+        } else if i == 4 {
+            hash_string(b"s", h)
+        } else {
+            hash_float64(0x4004000000000000, h)
+        }
+    }
+}
 
 /// `Base.hash_integer(x, HASH_SEED)` of a magnitude given as two words, `hi * 2^64 + lo`, and a sign.
 fn of_integer(neg: bool, hi: u64, lo: u64) -> u64 {
@@ -222,6 +265,93 @@ fn the_generic_method_agrees_with_the_word_and_float_ones() -> u8
             expect_that_pure!(log, hash_float64(to_float(small).to_bits(), h), eq(hash_uint64(small, h)));
             k += 1;
         }
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn chars_and_strings_hash_as_julia_does() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // hash('a'), hash('a', 0), hash('é'), and the word 0xffffffff (no valid character) from 12345.
+        expect_that_pure!(log, hash_char(0x61000000, HASH_SEED), eq(0x650c4f24fe2abffe));
+        expect_that_pure!(log, hash_char(0x61000000, 0), eq(0x08411d877aec442f));
+        expect_that_pure!(log, hash_char(0xc3a90000, HASH_SEED), eq(0x01ff641ffd842a63));
+        expect_that_pure!(log, hash_char(0xffffffff, 12345), eq(0x8e775cf9ef21787a));
+        // hash(""), hash("abc"), hash("abc", 0); the pointer method agrees with the array one.
+        expect_that_pure!(log, hash_string(b"", HASH_SEED), eq(0xa4e1cf06589269de));
+        expect_that_pure!(log, hash_string(b"abc", HASH_SEED), eq(0xc324573487da12d4));
+        expect_that_pure!(log, hash_string(b"abc", 0), eq(0xcb475beafa9c0da2));
+        expect_that_pure!(log, hash_bytes(b"abc", HASH_SEED), eq(0xc324573487da12d4));
+        // hash(String(UInt8.(1:50)), 7): past rapidhash's 48-byte rounds.
+        let mut bs: Vec<u8> = Vec::new();
+        for i in 1..51 {
+            bs.push(i as u8);
+        }
+        expect_that_pure!(log, hash_string(&bs, 7), eq(0x42bba929e21f76fb));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn tuples_pairs_and_named_tuples_hash_as_julia_does() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let one_two = Upto {};
+        // hash(()), hash((1, 2)), hash((1, 2), 0), and hash((1, 2.5, :a, 'c', "s")).
+        expect_that_pure!(log, hash_tuple(&one_two, 0, HASH_SEED), eq(0xca173b47726b8ab9));
+        expect_that_pure!(log, hash_tuple(&one_two, 2, HASH_SEED), eq(0xf1e34940497ec092));
+        expect_that_pure!(log, hash_tuple(&one_two, 2, 0), eq(0x00b5593dac0637c3));
+        expect_that_pure!(log, hash_tuple(&Mixed {}, 5, HASH_SEED), eq(0x4d84ee1398899187));
+        // hash(Tuple(1:40), 9): past 32 elements Julia loops (tuple.jl:609), to the same value.
+        expect_that_pure!(log, hash_tuple(&one_two, 40, 9), eq(0xab7081c800fc6d72));
+        // hash(1 => 2); hash(1 => 2.5, 3) (Mixed's element 1 is 2.5).
+        expect_that_pure!(log, hash_pair(&one_two, HASH_SEED), eq(0xa7d8fa8cfeec4b4c));
+        expect_that_pure!(log, hash_pair(&Mixed {}, 3), eq(0x6896a336b0f80991));
+        // hash((a = 1, b = 2)), given objectid((:a, :b)).
+        expect_that_pure!(log, hash_named_tuple(0xaa14c055ff2f3545, &one_two, 2, HASH_SEED), eq(0x5bf78915b651f5d7));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn dicts_and_sets_hash_as_julia_does() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // hash(Dict(1 => 2, 3 => 4)): each entry's hash(k, hash(v)), in either order.
+        let e1 = hash_uint64(1, hash_uint64(2, HASH_SEED));
+        let e2 = hash_uint64(3, hash_uint64(4, HASH_SEED));
+        expect_that_pure!(log, e1, eq(0x8ba99604a8a7163c));
+        expect_that_pure!(log, e2, eq(0x768f71d621efcf72));
+        let mut es: Vec<u64> = Vec::new();
+        es.push(e1);
+        es.push(e2);
+        expect_that_pure!(log, hash_dict(&es, HASH_SEED), eq(0xa617204d28ab3d6d));
+        let mut rs: Vec<u64> = Vec::new();
+        rs.push(e2);
+        rs.push(e1);
+        expect_that_pure!(log, hash_dict(&rs, HASH_SEED), eq(0xa617204d28ab3d6d));
+        // hash(Set([1, 2, 3])), from each element's hash(x).
+        let mut xs: Vec<u64> = Vec::new();
+        xs.push(hash_uint64(3, HASH_SEED));
+        xs.push(hash_uint64(1, HASH_SEED));
+        xs.push(hash_uint64(2, HASH_SEED));
+        expect_that_pure!(log, hash_set(&xs, HASH_SEED), eq(0x38739b9b3aa8d320));
+        // The empty ones.
+        expect_that_pure!(log, hash_dict(&Vec::new(), HASH_SEED), eq(0xafd1856031cb04e8));
+        expect_that_pure!(log, hash_set(&Vec::new(), HASH_SEED), eq(0x30eb9122d664daae));
         Ok(())
     }).finish()
 }

@@ -561,5 +561,100 @@ pub fn hash_symbol(name: &[u8], h: u64) -> u64
     hash_uint64(symbol_id(name), h)
 }
 
+/// `hash(x::Char, h)` (char.jl:265-266) of the `Char` whose word is `c` (Julia's left-aligned UTF-8
+/// layout, `Value::Char`'s): `hash_finalizer(((c + 0xd4d64234) << 32) ⊻ h)`, in 64 bits. Exact (ADR 0008).
+pub fn hash_char(c: u32, h: u64) -> u64
+    ensures { result ≡ hs.hash_char c h }
+{
+    finalizer((((c as u64) + 3570811444) << 32) ^ h)
+}
+
+/// `hash(s::String, h)` (hashing.jl:666-668) of the string whose bytes are `bs`: `hash_bytes`' pointer
+/// method, which reads as the array method does (`hs.hash_string`). Exact (ADR 0008).
+pub fn hash_string(bs: &[u8], h: u64) -> u64
+    ensures { result ≡ hs.hash_string bs.now h }
+{
+    hash_bytes(bs, h)
+}
+
+/// `tuplehash_seed` (tuple.jl:606).
+pub const TUPLEHASH_SEED: u64 = 8633297058295171728;
+
+/// The seed of `hash(::Pair, h)` (pair.jl:44).
+pub const PAIR_SEED: u64 = 10721711381560217238;
+
+/// `hasha_seed` (abstractdict.jl:540), the start of an `AbstractDict`'s hash.
+pub const HASHA_SEED: u64 = 7869401882969331001;
+
+/// `hashs_seed` (set.jl:697), the start of an `AbstractSet`'s hash.
+pub const HASHS_SEED: u64 = 9595721889312465102;
+
+/// The elements of a tuple or a pair, each hashed by its own type's rule: `hash_elem(i, h)` is
+/// Julia's `hash(t[i + 1], h)`. The folds below take one, so that a caller's values (eval's, the types
+/// crate's) choose each element's rule.
+pub trait ElemHash {
+    ghost elem: { Self → ℕ → ℕ → ℕ };
+
+    fn hash_elem(&self, i: usize, h: u64) -> u64
+        ensures { result ≡ elem self.now i h };
+}
+
+/// `hash(t::Tuple, h)` (tuple.jl:606-615) of the `n` elements `e` gives: from `h ⊻ tuplehash_seed`,
+/// the last element first.
+pub fn hash_tuple<E: ElemHash>(e: &E, n: usize, h: u64) -> u64
+    ensures { result ≡ hs.tuple_hash (E-ElemHash.elem e.now) n h }
+{
+    let mut acc = h ^ TUPLEHASH_SEED;
+    let mut j = n;
+    while j > 0 {
+        j -= 1;
+        acc = e.hash_elem(j, acc);
+    }
+    acc
+}
+
+/// `hash(p::Pair, h)` (pair.jl:44-47), element 0 being `first` and 1 `second`.
+pub fn hash_pair<E: ElemHash>(e: &E, h: u64) -> u64
+    ensures { result ≡ hs.pair_hash (E-ElemHash.elem e.now) h }
+{
+    let a = e.hash_elem(0, PAIR_SEED ^ h);
+    e.hash_elem(1, a)
+}
+
+/// `hash(x::NamedTuple, h)` (namedtuple.jl:250): the names tuple's `objectid` `oid` xored with the
+/// values' tuple hash.
+pub fn hash_named_tuple<E: ElemHash>(oid: u64, e: &E, n: usize, h: u64) -> u64
+    ensures { result ≡ hs.named_tuple_hash oid (E-ElemHash.elem e.now) n h }
+{
+    oid ^ hash_tuple(e, n, h)
+}
+
+/// The words of `es` xored into `acc` (`hs.xor_all`).
+fn xor_all(acc: u64, es: &[u64]) -> u64
+    ensures { result ≡ hs.xor_all acc es.now }
+{
+    let mut hv = acc;
+    for &x in es {
+        hv ^= x;
+    }
+    hv
+}
+
+/// `hash(a::AbstractDict, h)` (abstractdict.jl:540-548), given each entry's `hash(k, hash(v))` in `es`,
+/// in any order.
+pub fn hash_dict(es: &[u64], h: u64) -> u64
+    ensures { result ≡ hs.dict_hash es.now h }
+{
+    hash_uint64(xor_all(HASHA_SEED, es), h)
+}
+
+/// `hash(s::AbstractSet, h)` (set.jl:697-704), given each element's one-argument `hash(x)` in `es`, in
+/// any order.
+pub fn hash_set(es: &[u64], h: u64) -> u64
+    ensures { result ≡ hs.set_hash es.now h }
+{
+    hash_uint64(xor_all(HASHS_SEED, es), h)
+}
+
 #[cfg(test)]
 mod tests;
