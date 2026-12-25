@@ -96,12 +96,15 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   ([`tools/julia/difftest/syntax.jl`](../../../tools/julia/difftest/syntax.jl)). Its regressions
   (`tests/difftest/syntax/regressions.txt`) hold the ties and the two spec bugs it and a planted bug
   found (#272). Presubmit runs it when this crate or the difftest tools change.
-- **Conformance:** [`tests/conformance/parser/check`](../../../tests/conformance/parser/check) matches
-  the validated tree (`parse_validated`) with Julia's `.green` for each of the 320 files of
-  `tests/conformance/parse`. All agree: escapes and over-long characters, once the 8 known
-  differences, are error leaves after `validate` as in Julia (#70), and
-  [`known_differences.txt`](../../../tests/conformance/parser/known_differences.txt) is empty. Presubmit reruns `regenerate.sh` when Julia is on
-  the path, and fails if the expectations change.
+- **Conformance:** [`tests/conformance/parser/check`](../../../tests/conformance/parser/check) runs
+  the parse tests of `tests/conformance/parse`, each a source and its `.tree` (#755): the validated
+  tree (`parse_validated`), projected by `syntax_treeform`, against Julia's, 319 of 321 (the other
+  2 are `Float32` leaves, #1523, in
+  [`known_differences.txt`](../../../tests/conformance/parser/known_differences.txt)). It also
+  matches the validated tree with Julia's lossless `.green`, for the 320 tests that have one, which
+  catches trivia, spans and leaf kinds: all agree (escapes and over-long characters, once 8
+  differences, are error leaves after `validate` as in Julia, #70). Presubmit reruns
+  `regenerate.sh` when Julia is on the path, and fails if the expectations change.
 - **Unit tests:** in [`syntax_matchers`](matchers) (`src/tests.rt`, `parses_*`). This crate has no
   `rattle_test` of its own.
 - **Not proved:** that `parse_all`'s tree is `well_formed`. [docs/SPEC.md](../../../docs/SPEC.md)

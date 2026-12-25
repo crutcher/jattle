@@ -97,7 +97,7 @@ The lexer's tests are this crate's tests. A property of `check`, `covers_the_sou
 The lexer's conformance test runs `tests/conformance/lexer/check` (`lexer_conformance`, a proved crate since #218) on each
 corpus file. A difference prints as an `expect_that_io!` failure, with the file, the token and the byte where the lists part.
 
-The parser's conformance test runs `tests/conformance/parser/check` on each file of the parse corpus, against its `.green`. Today 312 of the 320 trees agree. The other 8 are listed in `tests/conformance/parser/known_differences.txt` with their reason (literals' escapes, #70), and are checked to still differ, so one that starts to agree has to leave the list. Planted changes to a `.green` file, to that list, to `untokenize` and to tombstones each fail a test.
+The parser's conformance test, `tests/conformance/parser/check`, compares each parse test's projected tree with its `.tree` (`tree_is` over rows of the `.tree` form), and, for each test that has a `.green`, the green tree that `green` writes with it: all 320 agree, and `tests/conformance/parser/green_known_differences.txt` is empty (#70 made the 8 escape differences error leaves). Planted changes to a `.green` file, to that list, to `untokenize` and to tombstones each fail a test.
 
 ## Pitfalls
 
