@@ -1,0 +1,84 @@
+//! `more_specific_g` against Julia 1.14.0-rc1's `Base.morespecific` (#1233 layer 2).
+
+use super::more_specific_g;
+use crate::builtins;
+use crate::builtins::{ABSTRACTARRAY_INT64_1, INT64, INTEGER, TYPENAME_ABSTRACTARRAY};
+use crate::gstore::{GArg, GNode};
+use crate::testing::{all_g, closed, gput, put, union};
+use crate::Node;
+use crate::{well_formed, Decl};
+use expect::{eq, expect_that_pure, verify_true_pure};
+use testkit::{Env, Failure, Log, Rng};
+
+/// `more_specific_g`, on a store checked to meet its premises.
+fn msg(s: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Result<Option<bool>, Failure> {
+    verify_true_pure!(s.len() <= 4294967296)?;
+    verify_true_pure!(well_formed(s))?;
+    verify_true_pure!(g.len() < 4294967296)?;
+    Ok(more_specific_g(s, ds, g, a, b))
+}
+
+#[test]
+#[partial]
+fn open_specificity_agrees_with_julia() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let t_int_s = put(&mut s, Node::Tuple(vec![int_s]))?;
+        let t_integer_s = put(&mut s, Node::Tuple(vec![integer_s]))?;
+        let vec_int_s = put(&mut s, Node::Nominal(ABSTRACTARRAY_INT64_1))?;
+        let int_or_vec_s = union(&mut s, &ds, &[int_s, vec_int_s])?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = closed(&mut g, any_s)?;
+        let bottom = closed(&mut g, bottom_s)?;
+        let int = closed(&mut g, int_s)?;
+        let integer = closed(&mut g, integer_s)?;
+        let t_int = closed(&mut g, t_int_s)?;
+        let t_integer = closed(&mut g, t_integer_s)?;
+        let vec_int = closed(&mut g, vec_int_s)?;
+        let int_or_vec = closed(&mut g, int_or_vec_s)?;
+        let t = gput(&mut g, GNode::BVar(0))?;
+        let tup_t = gput(&mut g, GNode::GTuple(vec![t]))?;
+        let tup_any_t = all_g(&mut g, b"T", bottom, any, tup_t)?;
+        let tup_integer_t = all_g(&mut g, b"T", bottom, integer, tup_t)?;
+        // Two closed sides are Stage A's: Tuple{Int64} is more specific than Tuple{Integer}.
+        expect_that_pure!(log, msg(&mut s, &ds, &g, t_int, t_integer)?, eq(Some(true)));
+        // Tuple{Int64} is more specific than Tuple{T} where T: it is below it, and Tuple{Any} refutes the
+        // other way.
+        expect_that_pure!(log, msg(&mut s, &ds, &g, t_int, tup_any_t)?, eq(Some(true)));
+        expect_that_pure!(log, msg(&mut s, &ds, &g, tup_any_t, t_int)?, eq(Some(false)));
+        // (Tuple{T} where T) isn't more specific than (Tuple{T} where T<:Integer), which is below it.
+        expect_that_pure!(log, msg(&mut s, &ds, &g, tup_any_t, tup_integer_t)?, eq(Some(false)));
+        // Julia says true the other way, but `<:` with an open right side gives up, so this does too.
+        expect_that_pure!(log, msg(&mut s, &ds, &g, tup_integer_t, tup_any_t)?, eq(None));
+        // Obviously disjoint, so false: a tuple against a named type,
+        expect_that_pure!(log, msg(&mut s, &ds, &g, tup_any_t, vec_int)?, eq(Some(false)));
+        // Union{} against an open type,
+        expect_that_pure!(log, msg(&mut s, &ds, &g, bottom, tup_any_t)?, eq(Some(false)));
+        // a union whose members each are, on either side,
+        expect_that_pure!(log, msg(&mut s, &ds, &g, tup_any_t, int_or_vec)?, eq(Some(false)));
+        expect_that_pure!(log, msg(&mut s, &ds, &g, int_or_vec, tup_any_t)?, eq(Some(false)));
+        // AbstractArray{T,2} where T against AbstractVector{Int64}, by the dimension,
+        let arr2 = gput(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t), GArg::GInt(2)]))?;
+        let arr2_t = all_g(&mut g, b"T", bottom, any, arr2)?;
+        expect_that_pure!(log, msg(&mut s, &ds, &g, arr2_t, vec_int)?, eq(Some(false)));
+        // and AbstractVector{T} where T against Integer, by the names.
+        let arr1 = gput(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t), GArg::GInt(1)]))?;
+        let arr1_t = all_g(&mut g, b"T", bottom, any, arr1)?;
+        expect_that_pure!(log, msg(&mut s, &ds, &g, arr1_t, integer)?, eq(Some(false)));
+        // A free variable on either side gives false.
+        let free = gput(&mut g, GNode::Free(0))?;
+        let tup_free = gput(&mut g, GNode::GTuple(vec![free]))?;
+        expect_that_pure!(log, msg(&mut s, &ds, &g, tup_free, t_int)?, eq(Some(false)));
+        expect_that_pure!(log, msg(&mut s, &ds, &g, int, tup_free)?, eq(Some(false)));
+        Ok(())
+    }).finish()
+}

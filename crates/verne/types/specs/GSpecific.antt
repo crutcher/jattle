@@ -1,0 +1,339 @@
+-- Specificity on the open store (#1233 layer 2): Julia 1.14.0-rc1's `jl_type_morespecific` (subtype.c
+-- S:7816–7860) where a side has type variables, after the RFC 05 model (docs/frontier/reviews/05/
+-- specificity.jl on `rfc/05`), whose `more_specific` is:
+--
+--   (disjoint(a, b) || has_free(a) || has_free(b)) && return false
+--   ask(b, a) && return false
+--   ask(a, b) || more_specific_no_subtype(a, b)
+--
+-- Two closed sides are Stage A's `more_specific` (conservative by definition). A `Free` on either side
+-- gives `false`. `disjoint` is `od_s`, on sides that are handles of either store (`Side`), three-valued:
+-- where it can't read a shape it doesn't know. `ask` is `grefute.sub_open`. Where neither side is under
+-- the other, `type_morespecific_` on open terms is layer 3, so the answer is `none`, as it is wherever a
+-- `<:` gives up or the disjointness isn't known.
+--
+-- `od_s` leaves out the model's second line (two concrete types whose equality is identity are disjoint
+-- unless the same) where a side is open: an open side isn't concrete, and its closed parts reach Stage
+-- A's test, which has the line. A "not disjoint" that Julia would call disjoint is harmless here: the
+-- `<:` asks that follow give `false`, Julia's answer, or `true` only where `a <: b`, which no two
+-- disjoint types with `a` inhabited meet.
+from Prim.Native.Nat use ℕ, suc, zero
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from Rattle.types.types use Node, Decl, Param, Ty, Declared, IntValue, BoolValue, SymValue, Nominal, Union, Tuple, Vararg,
+    TypeOf, TypeEgal, Bottom, gstore-GNode, gstore-GArg, GTy, GInt, GBool, GSym, App, BVar, Free, All, GUnion, GTuple, GVararg,
+    GTypeOf, gsets-Verdict, Yes, No, GaveUp, NO_WRAPPER, builtins-TYPEOFBOTTOM,
+    gspecific-Side, OnG, OnA, gspecific-PSide, PT, PV, PU, gspecific-PList, ElemsA, ElemsG, ParamsA, ArgsG,
+    gspecific-Shape, SUnion, STuple, SNamed, SType, SVar, SBottom, SUnknown
+from Rattle.types.specs use find, nominal_le
+from Rattle.types.specs.Nodes use is_any_node, is_bottom
+from Rattle.types.specs.Instances use same_bool, same_syms
+from Rattle.types.specs.GNodes use closed_id
+from Rattle.types.specs.GStore use no_free
+from Rattle.types.specs.GMatch use ancestor_of
+from Rattle.types.specs.Specific use more_specific, obviously_disjoint
+from Rattle.types.specs.GRefute use sub_open
+
+-- ---- Three-valued answers: yes, no, don't know
+
+abbrev pub and3 : Option Bool → Option Bool → Option Bool
+and3 (some false) y = some false
+and3 (some true) y = y
+and3 none (some false) = some false
+and3 none y = none
+
+abbrev pub or3 : Option Bool → Option Bool → Option Bool
+or3 (some true) y = some true
+or3 (some false) y = y
+or3 none (some true) = some true
+or3 none y = none
+
+abbrev pub not3 : Option Bool → Option Bool
+not3 (some b) = some (not b)
+not3 none = none
+
+-- ---- Sides
+
+-- A closed open-store node as its Stage A handle.
+abbrev pub norm : List gstore-GNode → gspecific-Side → gspecific-Side
+norm g (OnG h) = elim (closed_id g h) [ | some c ↦ OnA c | none ↦ OnG h ]
+norm g (OnA c) = OnA c
+
+-- A side with its run of binders taken off (Julia's `unwrap_unionall`), each body normalized.
+abbrev pub unwrap_node : (gspecific-Side → gspecific-Side) → List gstore-GNode → ℕ → gstore-GNode → gspecific-Side
+unwrap_node R g h (All x l u b) = R (norm g (OnG b))
+unwrap_node R g h n = OnG h
+
+abbrev pub unwrap : ℕ → List gstore-GNode → gspecific-Side → gspecific-Side
+unwrap zero g x = norm g x
+unwrap (suc f) g (OnG h) = elim (get_elem? g h) [ | some n ↦ unwrap_node (unwrap f g) g h n | none ↦ OnG h ]
+unwrap (suc f) g (OnA c) = OnA c
+
+abbrev pub any_s : List Node → gspecific-Side → Bool
+any_s st (OnA c) = elim (get_elem? st c) [ | some n ↦ is_any_node n | none ↦ false ]
+any_s st (OnG h) = false
+
+abbrev pub tob_node_s : Node → Bool
+tob_node_s (Nominal d) = eqb d builtins-TYPEOFBOTTOM
+tob_node_s n = false
+
+abbrev pub tob_s : List Node → gspecific-Side → Bool
+tob_s st (OnA c) = elim (get_elem? st c) [ | some n ↦ tob_node_s n | none ↦ false ]
+tob_s st (OnG h) = false
+
+abbrev pub bot_s : List Node → gspecific-Side → Bool
+bot_s st (OnA c) = is_bottom st c
+bot_s st (OnG h) = false
+
+abbrev pub var_node : gstore-GNode → Bool
+var_node (BVar k) = true
+var_node (Free i) = true
+var_node n = false
+
+abbrev pub var_s : List gstore-GNode → gspecific-Side → Bool
+var_s g (OnG h) = elim (get_elem? g h) [ | some n ↦ var_node n | none ↦ false ]
+var_s g (OnA c) = false
+
+abbrev pub same_s : gspecific-Side → gspecific-Side → Bool
+same_s (OnA c) (OnA d) = eqb c d
+same_s (OnG h) (OnG k) = eqb h k
+same_s x y = false
+
+abbrev pub same_value : Param → Param → Bool
+same_value (IntValue a) (IntValue b) = eqb a b
+same_value (BoolValue a) (BoolValue b) = same_bool a b
+same_value (SymValue a) (SymValue b) = same_syms a b
+same_value p q = false
+
+-- ---- Shapes
+
+-- A Stage A parameter as a side: a declared type by its node, where the store has one.
+abbrev pub param_side : List Node → Param → gspecific-PSide
+param_side st (Ty c) = PT (OnA c)
+param_side st (Declared d) = elim (find st (Nominal d)) [ | some c ↦ cond (ltb c 4294967296) (PT (OnA c)) PU | none ↦ PU ]
+param_side st p = PV p
+
+abbrev pub garg_side : gstore-GArg → gspecific-PSide
+garg_side (GTy h) = PT (OnG h)
+garg_side (GInt n) = PV (IntValue n)
+garg_side (GBool b) = PV (BoolValue b)
+garg_side (GSym s) = PV (SymValue s)
+
+abbrev pub elems_a : Node → List ℕ
+elems_a (Union xs) = xs
+elems_a (Tuple xs) = xs
+elems_a (Vararg xs r) = xs
+elems_a n = []
+
+abbrev pub elems_g : gstore-GNode → List ℕ
+elems_g (GUnion xs) = xs
+elems_g (GTuple xs) = xs
+elems_g (GVararg xs r) = xs
+elems_g n = []
+
+abbrev pub args_g : gstore-GNode → List gstore-GArg
+args_g (App w xs) = xs
+args_g n = []
+
+abbrev pub plen : List Node → List Decl → List gstore-GNode → gspecific-PList → ℕ
+plen st ds g (ElemsA c) = elim (get_elem? st c) [ | some n ↦ length (elems_a n) | none ↦ 0 ]
+plen st ds g (ElemsG h) = elim (get_elem? g h) [ | some n ↦ length (elems_g n) | none ↦ 0 ]
+plen st ds g (ParamsA d) = elim (get_elem? ds d) [ | some de ↦ length (Decl.params de) | none ↦ 0 ]
+plen st ds g (ArgsG h) = elim (get_elem? g h) [ | some n ↦ length (args_g n) | none ↦ 0 ]
+
+abbrev pub handle_at : Bool → List ℕ → ℕ → gspecific-PSide
+handle_at on_g v j = elim (get_elem? v j) [ | some x ↦ cond on_g (PT (OnG x)) (PT (OnA x)) | none ↦ PU ]
+
+abbrev pub pside_at : List Node → List Decl → List gstore-GNode → gspecific-PList → ℕ → gspecific-PSide
+pside_at st ds g (ElemsA c) j = elim (get_elem? st c) [ | some n ↦ handle_at false (elems_a n) j | none ↦ PU ]
+pside_at st ds g (ElemsG h) j = elim (get_elem? g h) [ | some n ↦ handle_at true (elems_g n) j | none ↦ PU ]
+pside_at st ds g (ParamsA d) j = elim (get_elem? ds d) [
+  | some de ↦ elim (get_elem? (Decl.params de) j) [ | some p ↦ param_side st p | none ↦ PU ]
+  | none ↦ PU
+]
+pside_at st ds g (ArgsG h) j = elim (get_elem? g h) [
+  | some n ↦ elim (get_elem? (args_g n) j) [ | some x ↦ garg_side x | none ↦ PU ]
+  | none ↦ PU
+]
+
+abbrev pub shape_decl : List Decl → ℕ → gspecific-Shape
+shape_decl ds d = elim (get_elem? ds d) [ | some de ↦ SNamed (Decl.wrapper de) (some d) (ParamsA d) | none ↦ SUnknown ]
+
+abbrev pub shape_a : List Decl → ℕ → Node → gspecific-Shape
+shape_a ds c (Union ms) = SUnion (ElemsA c)
+shape_a ds c (Tuple xs) = STuple (ElemsA c)
+shape_a ds c (Vararg xs r) = STuple (ElemsA c)
+shape_a ds c (Nominal d) = shape_decl ds d
+shape_a ds c (TypeOf t) = SType
+shape_a ds c (TypeEgal k t) = SType
+shape_a ds c Bottom = SBottom
+shape_a ds c n = SUnknown
+
+abbrev pub shape_g : ℕ → gstore-GNode → gspecific-Shape
+shape_g h (GUnion xs) = SUnion (ElemsG h)
+shape_g h (GTuple xs) = STuple (ElemsG h)
+shape_g h (GVararg xs r) = STuple (ElemsG h)
+shape_g h (App w xs) = SNamed w none (ArgsG h)
+shape_g h (GTypeOf a) = SType
+shape_g h (BVar k) = SVar
+shape_g h (Free i) = SVar
+shape_g h n = SUnknown
+
+abbrev pub shape : List Node → List Decl → List gstore-GNode → gspecific-Side → gspecific-Shape
+shape st ds g (OnA c) = elim (get_elem? st c) [ | some n ↦ shape_a ds c n | none ↦ SUnknown ]
+shape st ds g (OnG h) = elim (get_elem? g h) [ | some n ↦ shape_g h n | none ↦ SUnknown ]
+
+-- One name: the same wrapper, or, for declarations without one, the same declaration.
+abbrev pub same_decl : Option ℕ → Option ℕ → Bool
+same_decl (some a) (some b) = eqb a b
+same_decl x y = false
+
+abbrev pub same_name : ℕ → Option ℕ → ℕ → Option ℕ → Bool
+same_name w d w2 d2 = cond (eqb w NO_WRAPPER) (eqb w2 NO_WRAPPER && same_decl d d2) (eqb w w2)
+
+-- The first declaration from `i` on that is an instance of `w`, in `n` steps.
+abbrev pub first_from : ℕ → List Decl → ℕ → ℕ → Option ℕ
+first_from zero ds w i = none
+first_from (suc n) ds w i = elim (get_elem? ds i) [
+  | some de ↦ cond (eqb (Decl.wrapper de) w) (cond (ltb i 4294967296) (some i) none) (first_from n ds w (suc i))
+  | none ↦ none
+]
+
+-- Whether the named type `(w, d)` has a supertype named `(w2, d2)` (the model's `super_named` isn't
+-- `Any`): walked from its declaration, or from its wrapper's first instance, as every instance has the
+-- same supertypes' names.
+abbrev pub reaches_name : List Decl → ℕ → ℕ → Option ℕ → Bool
+reaches_name ds e w2 d2 = cond (eqb w2 NO_WRAPPER)
+  (elim d2 [ | some t ↦ nominal_le ds e t | none ↦ false ])
+  (elim (ancestor_of (length ds) ds w2 e) [ | some k ↦ true | none ↦ false ])
+
+abbrev pub walk_from : List Decl → ℕ → Option ℕ → Option ℕ
+walk_from ds w (some e) = some e
+walk_from ds w none = first_from (length ds) ds w 0
+
+abbrev pub named_rel : List Decl → ℕ → Option ℕ → ℕ → Option ℕ → Option Bool
+named_rel ds w d w2 d2 = elim (walk_from ds w d) [ | some e ↦ some (reaches_name ds e w2 d2) | none ↦ none ]
+
+-- ---- `obviously_disjoint` on open terms (the model's `disjoint`)
+
+abbrev pub dt_shape : gspecific-Shape → Bool
+dt_shape (STuple xs) = true
+dt_shape (SNamed w d ps) = true
+dt_shape SType = true
+dt_shape s = false
+
+abbrev pub bot_shape : gspecific-Shape → Bool
+bot_shape SBottom = true
+bot_shape s = false
+
+-- Two shapes that aren't two tuples or named types: two datatypes it doesn't read; else `Union{}` on
+-- either side (a variable is no datatype).
+abbrev pub od_other : gspecific-Shape → gspecific-Shape → Option Bool
+od_other sx sy = cond (dt_shape sx && dt_shape sy) none (some (bot_shape sx || bot_shape sy))
+
+-- One pair of parameters: a variable says nothing; in a tuple, `Union{}` says nothing; two types are
+-- disjoint as types (`R`); a type and a value are unless the type is `Any`; two values unless the same.
+abbrev pub od_param_by : (gspecific-Side → gspecific-Side → Option Bool) → List Node → List gstore-GNode → Bool
+    → gspecific-PSide → gspecific-PSide → Option Bool
+od_param_by R st g t (PT x) (PT y) =
+  cond (var_s g (norm g x) || var_s g (norm g y)) (some false) (
+  cond (t && (bot_s st (norm g x) || bot_s st (norm g y))) (some false) (R x y))
+od_param_by R st g t (PT x) (PV v) = cond (var_s g (norm g x)) (some false) (some (not (any_s st (norm g x))))
+od_param_by R st g t (PT x) PU = cond (var_s g (norm g x)) (some false) none
+od_param_by R st g t (PV v) (PT y) = cond (var_s g (norm g y)) (some false) (some (not (any_s st (norm g y))))
+od_param_by R st g t (PV v) (PV w) = some (not (same_value v w))
+od_param_by R st g t (PV v) PU = none
+od_param_by R st g t PU (PT y) = cond (var_s g (norm g y)) (some false) none
+od_param_by R st g t PU q = none
+
+-- The quick answers before the shapes: Stage A's test for two closed sides; else the model's noes for one
+-- handle, `Any`, and `Core.TypeofBottom` on the left.
+abbrev pub od_front : List Node → List Decl → gspecific-Side → gspecific-Side → Option (Option Bool)
+od_front st ds (OnA c) (OnA d) = some (some (obviously_disjoint st ds c d))
+od_front st ds x y = cond (same_s x y || any_s st x || any_s st y || tob_s st x) (some (some false)) none
+
+-- A side's shape after unwrapping.
+abbrev pub ushape : List Node → List Decl → List gstore-GNode → gspecific-Side → gspecific-Shape
+ushape st ds g x = shape st ds g (unwrap (length g) g x)
+
+-- A union member against the other side, by `R`; a member that isn't a type isn't known.
+abbrev pub member_by : (gspecific-Side → Option Bool) → gspecific-PSide → Option Bool
+member_by R (PT x) = R x
+member_by R m = none
+
+-- `od_s f x y`: whether `x` and `y` are obviously disjoint, in at most `f` steps (the model's
+-- `disjoint`). Unions member by member, tuples and named types by their parameters (`od_pairs`), two
+-- names by their supertypes; a variable or `Union{}` against a type (`od_other`).
+abbrev mutual
+  pub od_s : ℕ → List Node → List Decl → List gstore-GNode → gspecific-Side → gspecific-Side → Option Bool
+  od_s zero st ds g x y = none
+  od_s (suc f) st ds g x y = elim (od_front st ds (norm g x) (norm g y)) [
+    | some r ↦ r
+    | none ↦ od_shapes f st ds g (norm g x) (norm g y) (ushape st ds g (norm g x)) (ushape st ds g (norm g y))
+  ]
+
+  pub od_shapes : ℕ → List Node → List Decl → List gstore-GNode → gspecific-Side → gspecific-Side
+      → gspecific-Shape → gspecific-Shape → Option Bool
+  od_shapes zero st ds g x y sx sy = none
+  od_shapes (suc f) st ds g x y SUnknown sy = none
+  od_shapes (suc f) st ds g x y sx SUnknown = none
+  od_shapes (suc f) st ds g x y (SUnion xs) sy = and_left f st ds g xs (unwrap (length g) g y) 0
+  od_shapes (suc f) st ds g x y sx (SUnion ys) = and_right f st ds g (unwrap (length g) g x) ys 0
+  od_shapes (suc f) st ds g x y (STuple xs) (STuple ys) = od_pairs f st ds g true xs ys 0
+  od_shapes (suc f) st ds g x y (STuple xs) (SNamed w2 d2 qs) = some true
+  od_shapes (suc f) st ds g x y (SNamed w d ps) (STuple ys) = some true
+  od_shapes (suc f) st ds g x y (SNamed w d ps) (SNamed w2 d2 qs) = cond (same_name w d w2 d2) (od_pairs f st ds g false ps qs 0)
+    (and3 (not3 (named_rel ds w d w2 d2)) (not3 (named_rel ds w2 d2 w d)))
+  od_shapes (suc f) st ds g x y sx sy = od_other sx sy
+
+  pub and_left : ℕ → List Node → List Decl → List gstore-GNode → gspecific-PList → gspecific-Side → ℕ → Option Bool
+  and_left zero st ds g xs uy i = none
+  and_left (suc f) st ds g xs uy i = cond (ltb i (plen st ds g xs))
+    (and3 (member_by (λ x. od_s f st ds g x uy) (pside_at st ds g xs i)) (and_left f st ds g xs uy (suc i))) (some true)
+
+  pub and_right : ℕ → List Node → List Decl → List gstore-GNode → gspecific-Side → gspecific-PList → ℕ → Option Bool
+  and_right zero st ds g ux ys i = none
+  and_right (suc f) st ds g ux ys i = cond (ltb i (plen st ds g ys))
+    (and3 (member_by (λ y. od_s f st ds g ux y) (pside_at st ds g ys i)) (and_right f st ds g ux ys (suc i))) (some true)
+
+  pub od_pairs : ℕ → List Node → List Decl → List gstore-GNode → Bool → gspecific-PList → gspecific-PList → ℕ → Option Bool
+  od_pairs zero st ds g t xs ys i = none
+  od_pairs (suc f) st ds g t xs ys i = cond (ltb i (plen st ds g xs)) (cond (ltb i (plen st ds g ys))
+    (or3 (od_param_by (od_s f st ds g) st g t (pside_at st ds g xs i) (pside_at st ds g ys i)) (od_pairs f st ds g t xs ys (suc i)))
+    (some false)) (some false)
+
+-- ---- `jl_type_morespecific`
+
+abbrev pub od_fuel : ℕ
+od_fuel = 4096
+
+-- After `a <: b` was asked: yes gives `true`; no needs `type_morespecific_` on open terms (layer 3).
+abbrev pub ms_second : gsets-Verdict → Option Bool
+ms_second (Yes env) = some true
+ms_second v = none
+
+-- After `b <: a` was asked: yes gives `false`; no asks `a <: b`.
+abbrev pub ms_asked : List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node → Option Bool × List Node
+ms_asked ds g a b (Yes env, s) = (some false, s)
+ms_asked ds g a b (GaveUp, s) = (none, s)
+ms_asked ds g a b (No, s) = let r = sub_open s ds g a b in (ms_second r.0, r.1)
+
+abbrev pub ms_od : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Option Bool → Option Bool × List Node
+ms_od st ds g a b (some true) = (some false, st)
+ms_od st ds g a b (some false) = ms_asked ds g a b (sub_open st ds g b a)
+ms_od st ds g a b none = (none, st)
+
+abbrev pub more_specific_open : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Option Bool × List Node
+more_specific_open st ds g a b = cond (not (no_free g a) || not (no_free g b)) (some false, st)
+  (ms_od st ds g a b (od_s od_fuel st ds g (OnG a) (OnG b)))
+
+-- Whether `a` is more specific than `b`, for two handles of the open store: `some` answer, or `none`.
+abbrev pub more_specific_g : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Option Bool × List Node
+more_specific_g st ds g a b = elim (closed_id g a) [
+  | some x ↦ elim (closed_id g b) [ | some y ↦ (some (more_specific st ds x y), st) | none ↦ more_specific_open st ds g a b ]
+  | none ↦ more_specific_open st ds g a b
+]
