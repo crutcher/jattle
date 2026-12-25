@@ -267,6 +267,19 @@ def compare_code(julia, verne):
     jk, vk = [key(s, jn) for s in js], [key(s, vn) for s in vs]
     sm = difflib.SequenceMatcher(None, jk, vk, autojunk=False)
     pairs = [(b.a + i, b.b + i) for b in sm.get_matching_blocks() for i in range(b.size)]
+    # An operand matches only if the statements that made it matched (#1615): SSA values and jump
+    # targets are looked up among the pairs that survive, and since a jump can go forward, the check is
+    # repeated over the survivors until none is dropped. Pairs only ever drop out, so this ends.
+    while True:
+        good = surviving(pairs, js, vs)
+        if len(good) == len(pairs):
+            return good
+        pairs = good
+
+
+def surviving(pairs, js, vs):
+    """The pairs, in order, whose operands match given `pairs`: an SSA operand names a paired statement,
+    a jump lands on paired statements, and slots pair one to one, in the order the pairs first use them."""
     fwd = dict(pairs)
     vpaired = sorted(fwd.values())
     jpaired = sorted(fwd)
@@ -277,7 +290,6 @@ def compare_code(julia, verne):
         nv = next((i for i in vpaired if i >= lv - 1), None)
         return (nj is None and nv is None) or (nj is not None and fwd[nj] == nv)
 
-    # Slots pair one to one, in the order the pairs first use them.
     slot_fwd, slot_back, good = {}, {}, []
     for i, j in pairs:
         ok, fw, bk = True, dict(slot_fwd), dict(slot_back)
