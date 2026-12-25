@@ -16,7 +16,10 @@ from std.Bool use not
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, true, false, ◌&&◌
 from Prim.Native.Nat use ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌+◌
-from RattleIeee.Arithmetic use add, sub, mul, div
+from RattleIeee.Arithmetic use add, sub, mul, div, sqrt, to_whole, toward_positive, toward_negative, toward_zero, ties_even
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use binary32
+use RattleIeee.Bits as ib
 from Rattle.core.specs.Numbers.F64 use to_bits, from_bits
 from RattleGenerated.Prelude use bit_or, bit_xor
 from std.Bool use cond
@@ -38,6 +41,11 @@ quiet x = from_bits (bit_or (to_bits x) (2 ^ 51))
 -- An operation's result as Julia gives it, from its operands and IEEE's result `r`.
 abbrev pub julia : Float → Float → Float → Float
 julia a b r = cond (is_nan a) (quiet a) (cond (is_nan b) (quiet b) (cond (is_nan r) default_nan r))
+
+-- A one-operand operation's result as Julia gives it, from its operand and IEEE's result `r`: a NaN
+-- operand quieted, and the default NaN for an invalid operation.
+abbrev pub julia1 : Float → Float → Float
+julia1 a r = cond (is_nan a) (quiet a) (cond (is_nan r) default_nan r)
 
 abbrev pub fadd : Float → Float → Float
 fadd a b = julia a b (add binary64 a b)
@@ -142,16 +150,10 @@ frem x y =
     (round binary64 (leb (2 ^ 63) bx) (units mx % units my) (2 ^ 1074))
     (cond (eqb mx 9218868437227405312 || ltb 9218868437227405312 my || eqb my 0) (of_bits binary64 9221120237041090560) x)
 
--- `round(x)`: the nearest integer, ties to even, with `x`'s sign (`-0.3` gives `-0.0`); an infinity
--- stays, and a NaN is quieted (`rint`).
+-- `round(x)` (`rint_llvm`): the nearest integer, ties to even, with `x`'s sign (`-0.3` gives `-0.0`);
+-- an infinity stays, and a NaN is quieted.
 abbrev pub fround : Float → Float
-fround x =
-  let b = to_bits x in
-  let m = b % 2 ^ 63 in
-  cond (ltb 9218868437227405312 m) (quiet x)
-    (cond (eqb m 9218868437227405312) x
-      (round binary64 (leb (2 ^ 63) b)
-        (units m / 2 ^ 1074 + cond (round_up NearestEven (units m / 2 ^ 1074) (units m % 2 ^ 1074) (2 ^ 1074)) 1 0) 1))
+fround x = julia1 x (to_whole ties_even binary64 x)
 
 -- `copysign(r, y)`: `r`'s magnitude with `y`'s sign, by their patterns.
 abbrev pub copysign : Float → Float → Float
@@ -168,3 +170,61 @@ fmod x y =
      let zero = of_int binary64 (pos 0) in
      cond (feq r zero) (copysign r y)
        (cond (not (eqb (cond (flt zero r) 1 0) (cond (flt zero y) 1 0))) (fadd r y) r))
+
+-- ---- The intrinsics (#1539; RFC 08, ADR 0008 decision 4)
+--
+-- Each is `Core.Intrinsics`' function as the reference compiles it (x86-64 with FMA), on bits. Those the
+-- operations above already are: `add_float` `fadd`, `sub_float` `fsub`, `mul_float` `fmul`, `div_float`
+-- `fdiv`, `neg_float` `fneg`, `copysign_float` `copysign`, `rint_llvm` `fround`, `sitofp` `to_float`;
+-- and Base's `rem` of two floats is `frem` (1.14 has no `rem_float`).
+--
+-- The NaN rules, and their class (docs/design/fidelity.md):
+-- - An invalid operation gives x86's default NaN, `0xfff8…` (Profile: another CPU gives another NaN).
+-- - A NaN operand of `+ - * /`, `sqrt`, `ceil`, `floor`, `trunc`, `rint` gives that NaN quieted, the
+--   first of two (Profile).
+-- - `neg`, `abs`, `copysign` and `reinterpret` move bits, a NaN's too (Exact).
+-- - `fptosi` of a NaN, an infinity, or a float out of the Int64 range is `typemin(Int64)` (x86's
+--   `cvttsd2si`; Profile: LLVM calls it poison).
+-- - `fptrunc` of a NaN keeps its sign and the top 22 bits of its payload, quieted (Profile).
+-- - `fma`'s rule is its own (`ffma`, below).
+-- Julia's interpreter, which runs some top-level code, calls C for an intrinsic instead: there `ceil`
+-- keeps a signalling NaN, `fptosi` of 1e300 is 0 and `muladd_float` is not fused. Verne gives the
+-- compiled answers.
+
+-- `sqrt_llvm`: IEEE's root, rounded once; `-0.0` stays, and a negative number gives the default NaN.
+abbrev pub fsqrt : Float → Float
+fsqrt a = julia1 a (sqrt binary64 a)
+
+-- `abs_float`: the sign bit cleared.
+abbrev pub fabs : Float → Float
+fabs a = from_bits (to_bits a % 2 ^ 63)
+
+-- `ceil_llvm`, `floor_llvm`, `trunc_llvm`: to a whole number upward, downward, and toward zero; a zero
+-- keeps its sign (`ceil(-0.3)` is `-0.0`), an infinity stays, and a NaN is quieted.
+abbrev pub fceil : Float → Float
+fceil a = julia1 a (to_whole toward_positive binary64 a)
+
+abbrev pub ffloor : Float → Float
+ffloor a = julia1 a (to_whole toward_negative binary64 a)
+
+abbrev pub ftrunc : Float → Float
+ftrunc a = julia1 a (to_whole toward_zero binary64 a)
+
+-- `fptosi(Int64, x)`: `x` cut toward zero, as an Int64 word, if that is in range; else `typemin(Int64)`.
+abbrev pub fptosi : Float → ℕ
+fptosi x =
+    cond (not (is_nan x) && le minus_two63 x && lt x two63) (int_unsigned 64 (float_as_signed 64 x)) (2 ^ 63)
+
+-- `bitcast` (`reinterpret`) between Float64 and Int64: the pattern as a word, and back.
+abbrev pub to_word : Float → ℕ
+to_word x = to_bits x
+
+abbrev pub of_word : ℕ → Float
+of_word w = from_bits w
+
+-- `fptrunc(Float32, x)`, as a Float32's pattern: the nearest Float32, or for a NaN its sign, the quiet
+-- NaN's field, and its payload's top 22 bits.
+abbrev pub fptrunc : Float → ℕ
+fptrunc x =
+    cond (is_nan x) (to_bits x / 2 ^ 63 * 2 ^ 31 + 2143289344 + to_bits x % 2 ^ 51 / 2 ^ 29)
+      (ib.to_bits binary32 (rounded binary32 x))
