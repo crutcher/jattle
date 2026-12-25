@@ -17,7 +17,9 @@ adds others). A proved crate should refuse every one: a change that still proves
 survivors are equivalent to the original, such as `i < n` for `i != n` in a loop that counts up to n;
 read each one.
 
-Contracts, ghost code, comments and tests (test modules, and files named tests.rt) are left alone.
+Contracts, ghost code, comments and tests are left alone: a `#[cfg(test)]` module, inline to its
+closing brace or in a file of its own (lower's `lower_tests.rt`), the item after `#[test]` or
+`#[cfg(test)]`, and files named tests.rt.
 Each file is restored after each build, and on any exit. A build that runs past `--timeout` counts as
 neither.
 
@@ -82,18 +84,26 @@ SKIP_LINE = re.compile(r"^\s*(//|ensures|requires|always|ghost|#\[|#!\[|use |pub
 
 def code_lines(lines, only_fn=None):
     """Indices of the lines that may be changed: inside a function's body, not in a contract, a ghost
-    block, a test module, or a comment. With `only_fn`, only in that function."""
+    block, a test, or a comment. A test is a `#[cfg(test)]` module, to its closing brace, or the item
+    after `#[test]` or `#[cfg(test)]` (a function's body; other attributes may come between). With
+    `only_fn`, only in that function."""
     out = []
-    in_tests = False
     depth = 0
-    fn_name, fn_depth, in_body = None, None, False
+    tests_depth = None  # in a #[cfg(test)] module: the depth outside it
+    pending = False  # a #[test] or #[cfg(test)] waits for its item
+    fn_name, fn_depth, in_body, fn_test = None, None, False, False
     for i, line in enumerate(lines):
         stripped = line.strip()
-        if re.match(r"#\[cfg\(test\)\]", stripped):
-            in_tests = True
+        item_is_test = False
+        if re.match(r"#\[(cfg\(test\)|test)\]", stripped):
+            pending = True
+        elif pending and stripped and not stripped.startswith(("#[", "//")):
+            item_is_test, pending = True, False
+        if item_is_test and tests_depth is None and re.match(r"(pub(\(crate\))? )?mod \w+", stripped) and not stripped.endswith(";"):
+            tests_depth = depth
         m = re.match(r"(pub(\(crate\))? )?(const )?fn (\w+)", stripped)
         if m and not in_body:
-            fn_name, fn_depth, in_body = m.group(4), depth, False
+            fn_name, fn_depth, in_body, fn_test = m.group(4), depth, False, item_is_test
         opens, closes = line.count("{"), line.count("}")
         # The body starts at the first line that is only `{`, or that ends a signature with `{`
         # (but not a contract's braces, which close on the same line).
@@ -102,10 +112,13 @@ def code_lines(lines, only_fn=None):
             depth += opens - closes
             continue
         depth += opens - closes
-        if in_body and depth <= fn_depth:
-            fn_name, in_body = None, False
+        if tests_depth is not None and closes and depth <= tests_depth:
+            tests_depth = None
             continue
-        if in_tests or not in_body or SKIP_LINE.match(line) or "ghost" in line or not stripped:
+        if in_body and depth <= fn_depth:
+            fn_name, in_body, fn_test = None, False, False
+            continue
+        if tests_depth is not None or fn_test or not in_body or SKIP_LINE.match(line) or "ghost" in line or not stripped:
             continue
         if only_fn and fn_name != only_fn:
             continue
@@ -164,12 +177,32 @@ def stale_known(known, files):
     return sorted(k for k in known if k not in made)
 
 
+TEST_MOD = re.compile(r"^\s*#\[cfg\(test\)\]\s*\n\s*(?:pub(?:\(crate\))? )?mod (\w+);", re.M)
+
+
+def test_module_files(src, paths):
+    """The files among `paths` that hold a test module declared in another file, `#[cfg(test)] mod
+    NAME;` (lower's `lower_tests.rt`, eval's `builtins_tests.rt`): NAME.rt, or NAME/mod.rt and every file
+    under NAME/, beside a lib.rt, main.rt or mod.rt, or under the directory of the file's own name.
+    code_lines can't see their `#[cfg(test)]`, which is in the declaring file."""
+    out = set()
+    for p in paths:
+        here = p.parent if p.name in ("lib.rt", "main.rt", "mod.rt") else p.parent / p.stem
+        for name in TEST_MOD.findall(p.read_text()):
+            out.add(here / f"{name}.rt")
+            out |= {q for q in paths if here / name in q.parents}
+    return out
+
+
 def crate_sources(crate_dir, only_files=()):
-    """The crate's source files that may be mutated: every .rt under src/ but tests.rt."""
+    """The crate's source files that may be mutated: every .rt under src/ but tests.rt and a test
+    module in a file of its own (test_module_files)."""
     src = crate_dir / "src"
     if only_files:
         return [src / f for f in only_files]
-    return sorted(p for p in src.rglob("*.rt") if p.name != "tests.rt")
+    paths = sorted(p for p in src.rglob("*.rt") if p.name != "tests.rt")
+    tests = test_module_files(src, paths)
+    return [p for p in paths if p not in tests]
 
 
 def pick(mutants, count, seed):
