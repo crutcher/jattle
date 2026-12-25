@@ -22,6 +22,8 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
   - `mul a pa b pb p mode`
   - `ldexp a pa k p mode`
   - `sqrt a pa ka p mode`
+  - `exp a pa ka p mode` (#1449): `none` where the crate doesn't answer yet, past MPFR's exponent 89 or
+    a scale below -2^12. `bigfloat.jl` gives `none` there too, so `none` anywhere else is a difference.
   - `add`, `sub`, `div`: `a pa ka b pb kb p mode`
 - **Output:** one line for each operation: `nan`, `inf`, `-inf`, `0`, `-0`, or `[-]M:E` for
   `± 0.M × 2^E`, with `M` in hex and `E` in decimal. `error` for a precision of 0 or of 2^62 and past
