@@ -312,6 +312,20 @@ else
   echo "warning: skipped, since julia $reference_julia isn't on the path" >&2
 fi
 
+step "A sample of the changed crates' mutants: no new survivor (#117)"
+# Last, since each mutant rebuilds its crate's outputs in bazel-bin, which the steps above run. A few
+# mutants of each crate changed since origin/main (PRESUBMIT_MUTANTS, default 4; 0 skips the step),
+# seeded from the commit, built one at a time, and none started past PRESUBMIT_MUTANTS_BUDGET seconds
+# (default 900). A crate with no tests/mutants/NAME.txt is skipped with a note; only a survivor that
+# its file doesn't list fails.
+if [ $build = yes ] && [ "${PRESUBMIT_MUTANTS:-4}" -gt 0 ] && git rev-parse --verify -q origin/main > /dev/null; then
+  tools/python/mutants.py --changed origin/main --count "${PRESUBMIT_MUTANTS:-4}" --budget "${PRESUBMIT_MUTANTS_BUDGET:-900}" ||
+    fail "a mutant of a changed crate survived, and tests/mutants/ doesn't list it: see above for how to kill or record it"
+  [ -z "$(git status --porcelain)" ] || fail "the mutants left the tree changed: tools/python/plant.py --restore puts it back"
+else
+  echo "warning: skipped, since Bazel was skipped, PRESUBMIT_MUTANTS is 0, or there is no origin/main" >&2
+fi
+
 echo
 if [ $build = no ]; then
   echo "The steps that ran passed, but Bazel was skipped: this is NOT a pass."
