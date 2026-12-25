@@ -3,8 +3,14 @@
 const LEAVES = Any[Int64, Int8, Float64, Bool, Nothing, Real, Integer, Signed, Any, Union{}, Number, DataType, Union, UnionAll, Core.TypeEq, Core.TypeofBottom]
 
 
+# Operands come as their hex (oracle.jl's `RAW_OPERANDS`), read two digits to a byte as the driver's
+# `hex_bytes` reads them: a leading `00` stays, an odd count reads as if led by `0`, and input that isn't
+# hex is `error` (#1657). Each operation below takes the program's bytes.
+const RAW_OPERANDS = true
+prog_bytes(w) = (h = isodd(length(w)) ? "0" * w : w; all(isxdigit, h) ? hex2bytes(h) : nothing)
+
 # The program's stack of types; throws where building it throws.
-stack_of(t) = stack_from(bytes_of(t))
+stack_of(t) = stack_from(t)
 
 function stack_from(bs)
     st = Any[]
@@ -103,7 +109,7 @@ end
 # `which` finds the call's method in the newest world: `runs k` for the `k`th definition (from 0),
 # else `ambiguous` if some method applies (as `showerror` tells), else `none`.
 function dispatch_of(t)
-    bs = bytes_of(t)
+    bs = t
     isempty(bs) && return "short"
     n = Int(bs[1])
     st = try stack_from(bs[2:end]) catch; return "error" end
@@ -135,7 +141,7 @@ end
 # `Tuple{Int64}` (#1004); `32 + n` makes a tuple of the top `n`.
 function typeof_of(t)
     st = Any[]
-    for b in bytes_of(t)
+    for b in t
         if b <= 9
             push!(st, Any[1, 1.0, true, nothing, 1:3, Int64, Union{}, Union{Bool, Int64}, Type{Int64}, Tuple{Int64}][b + 1])
         elseif 32 <= b <= 36
@@ -170,7 +176,7 @@ end
 # finds (`jl_type_intersection_with_env`), each in hex; `no` where `a <: b` is false; `open` where Julia
 # leaves a parameter undetermined, which any answer agrees with.
 function subenv_of(t)
-    q = subenv_query(bytes_of(t))
+    q = subenv_query(t)
     q isa Tuple || return q
     a, u, n, body = q
     a <: u || return "no"
@@ -278,7 +284,7 @@ end
 # `subopen` (#1385): a left side with 1 or 2 binders, 255, a right side with 0 to 2 (`open_side`); `yes`
 # where `a <: b`, else `no`.
 function subopen_of(t)
-    bs = bytes_of(t)
+    bs = t
     sep = findfirst(==(0xff), bs)
     sep === nothing && return "error"
     a = open_side(bs[1:sep-1], 1)
@@ -368,7 +374,7 @@ function gnorm_of(t)
     end
 end
 
-const OPS = Dict(
+const BYTE_OPS = Dict(
     # Parameters normalized when applied, over free `TypeVar`s and `where` (#1370).
     "gnorm" => gnorm_of,
     # `<:` with ∀ variables on the left (#1385).
@@ -400,3 +406,5 @@ const OPS = Dict(
     # The top type's layout: size, alignment, pointers, offsets; `none` for none (a kind's isn't modelled).
     "layout" => layout_of,
 )
+
+const OPS = Dict(k => (w -> (bs = prog_bytes(w); bs === nothing ? "error" : f(bs))) for (k, f) in BYTE_OPS)
