@@ -10,7 +10,7 @@ mod tests {
     use expect::{contains_substring, elements_are, eq, ge, none, note, some, starts_with, verify_that_pure, verify_that_why};
     use fuzz::options::{decimal, parse, Budget, Options, DEFAULT_SECONDS};
     use fuzz::host;
-    use fuzz::memory::run;
+    use fuzz::memory::{run, run_losing_clock};
     use fuzz::mutate::mutate;
     use fuzz::session::{Case, Session};
     use fuzz::stream;
@@ -260,13 +260,45 @@ mod tests {
     {
         Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
         {
+            // `--cases 0` with no corpus runs nothing, and that is status 2 (#1094).
             let none = run(b"Holds", &Holds, &options(Some(0), None, 1), Vec::new());
             verify_that_pure!(none.said, eq(b"Holds: nothing ran: 0 cases, in 0 ms\n".to_vec()))?;
+            verify_that_pure!(none.status, eq(2))?;
             // A corpus without a stream, as when its path is mistyped.
             let files = vec![(b"notes".to_vec(), b"none".to_vec())];
             let empty = run(b"Holds", &Holds, &options(Some(2), None, 1), files);
             verify_that_pure!(empty.said, eq(b"Holds: held for 2 cases and 0 of the corpus, in 2 ms\n".to_vec()))?;
-            verify_that_pure!((empty.is_clean, empty.is_whole), eq((true, true)))?;
+            verify_that_pure!((empty.is_clean, empty.is_whole, empty.status), eq((true, true, 0)))?;
+            Ok(())
+        }).finish()
+    }
+
+    /// The statuses (#1094): 0 when the property held, 1 when it failed; and 2 with a message of its own
+    /// when the clock can't be read, from the start (so a budget in seconds runs nothing) or later (a
+    /// budget in cases still runs every case).
+    #[test]
+    #[partial]
+    fn says_when_the_clock_cannot_be_read() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let held = run(b"Holds", &Holds, &options(Some(5), None, 1), Vec::new());
+            verify_that_pure!(held.status, eq(0))?;
+            let failed = run(b"RarelyFails", &RarelyFails, &options(Some(100000), None, 7), Vec::new());
+            verify_that_pure!(failed.status, eq(1))?;
+            let at_once = run_losing_clock(b"Holds", &Holds, &options(None, Some(10), 1), Vec::new(), Some(0));
+            verify_that_pure!(
+                at_once.said,
+                eq(b"Holds: can't read the clock\nHolds: nothing ran: 0 cases, in a time that isn't known\n".to_vec()),
+            )?;
+            verify_that_pure!(at_once.status, eq(2))?;
+            let later = run_losing_clock(b"Holds", &Holds, &options(Some(20), None, 1), Vec::new(), Some(3));
+            verify_that_pure!(
+                later.said,
+                eq(b"Holds: can't read the clock\nHolds: held for 20 cases, in a time that isn't known\n".to_vec()),
+            )?;
+            verify_that_pure!((later.is_clean, later.status), eq((true, 2)))?;
             Ok(())
         }).finish()
     }

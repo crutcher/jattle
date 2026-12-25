@@ -42,7 +42,14 @@ bazel-bin/crates/math/nat/fuzz/nat_fuzz AddsBack --seconds 60 --seed 7
 
 It reports to standard error. The exit status is 0 if every target held, 1 if one failed, and 2 if the
 command line is wrong, a corpus can't be read or written, or a `find-*` or `new-*` file in it holds no
-stream. The rest of that corpus still runs.
+stream (the rest of that corpus still runs). A target also ends with 2 (#1094):
+
+- **if the clock can't be read,** at the start or later, with the line `TARGET: can't read the clock`. A
+  budget in seconds then ends at once, as if the time were up, and one in cases still runs every case; the
+  last line gives the time as unknown.
+- **if it ran nothing:** no new case and no stream of its corpus, as `--cases 0` with no corpus, or an empty
+  one, gives. Its last line says `nothing ran`. A target that the command line doesn't name isn't run, and
+  has no status of its own.
 
 ## The corpus
 
@@ -113,7 +120,7 @@ what counts.
 | `stream` | The text of a kept stream: `write`, `read` and its file `name`. |
 | `session` | One target's run, with no I/O: `next` gives a case, `run` runs it, and what to do about it comes back as `Effect`s. |
 | `host` | The I/O: it reads the arguments, the clock and the corpus, and performs the effects. |
-| `memory` | A second host, for tests: a corpus as a list, a clock of a millisecond a case, and all that was said and saved given back. |
+| `memory` | A second host, for tests: a corpus as a list, a clock of a millisecond a case (`run_losing_clock`: one that fails from a given reading on), and all that was said and saved given back, with the exit status. |
 
 ## Semantics
 

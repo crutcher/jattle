@@ -159,20 +159,33 @@ impl Running {
     }
 }
 
-/// Milliseconds since `start`. A clock that can't be read counts as the end of time, so that a budget
-/// in seconds still ends.
+/// Milliseconds since `start`, or `None` if the clock can't be read, now or at the start.
 #[partial]
 #[unconfined]
-fn millis_since(start: &Option<Instant>) -> u64 {
+fn millis_since(start: &Option<Instant>) -> Option<u64> {
     let Some(start) = start else {
-        return u64::MAX
+        return None
     };
     match Instant::try_now() {
         Ok(now) => {
             let millis = now.duration_since(*start).as_millis();
-            if millis < u64::MAX as u128 { millis as u64 } else { u64::MAX }
+            Some(if millis < u64::MAX as u128 { millis as u64 } else { u64::MAX })
         }
-        Err(_) => u64::MAX,
+        Err(_) => None,
+    }
+}
+
+/// The time to give `session`: the milliseconds since `start`. A clock that can't be read counts as the
+/// end of time, so that a budget in seconds still ends, and the session is told (#1094).
+#[partial]
+#[unconfined]
+fn now_for(session: &mut Session, start: &Option<Instant>) -> u64 {
+    match millis_since(start) {
+        Some(millis) => millis,
+        None => {
+            session.lose_clock();
+            u64::MAX
+        }
     }
 }
 
@@ -208,8 +221,9 @@ pub fn start(names: &[&[u8]]) -> Result<Options, u8> {
 }
 
 /// Runs the target `name`, whose property is `p`: its corpus, and then new cases until the budget is
-/// spent or one fails. The exit status that it asks for: 0 if the property held, 1 if it failed, and
-/// 2 if the corpus can't be read or written, or one of its stream files holds no stream.
+/// spent or one fails. The exit status that it asks for (`Session::status`): 0 if the property held, 1 if
+/// it failed, and 2 if the corpus can't be read or written, one of its stream files holds no stream, the
+/// clock can't be read, or no case ran.
 #[partial]
 #[unconfined]
 pub fn run<P: Property>(name: &[u8], p: &P, options: &Options) -> u8 {
@@ -239,7 +253,11 @@ pub fn run<P: Property>(name: &[u8], p: &P, options: &Options) -> u8 {
         Ok(now) => Some(now),
         Err(_) => None,
     };
-    while let Some(case) = session.next(millis_since(&start)) {
+    loop {
+        let millis = now_for(&mut session, &start);
+        let Some(case) = session.next(millis) else {
+            break
+        };
         if let Some(running) = &mut running {
             running.note(case.describe(options.seed));
         }
@@ -249,9 +267,7 @@ pub fn run<P: Property>(name: &[u8], p: &P, options: &Options) -> u8 {
     if let Some(running) = running {
         running.end();
     }
-    done &= perform(session.summary(millis_since(&start)), &folder);
-    if !done || !session.is_whole() {
-        return 2;
-    }
-    if session.is_clean() { 0 } else { 1 }
+    let millis = now_for(&mut session, &start);
+    done &= perform(session.summary(millis), &folder);
+    session.status(done)
 }
