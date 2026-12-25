@@ -193,6 +193,15 @@ belongs to.
 - **A test function's goals can't be answered in `proofs/`** (spill 028): `crate.needs` doesn't
   list test-only functions. A test helper whose goals need a hand proof (`desugar_first`,
   `tree_run`) goes in the library, outside `#[cfg(test)]`.
+- **`prove_*!` sees through a macro, not a function** (#1714, #1718): a test helper `fn` with no
+  `ensures` leaves its result unknown to a proof, so prove-up gives the claim back. Build the
+  values and read the results with `macro_rules!` helpers (treeform's `leaf!`, `why!`; utf8's `first!`).
+  The verne skill's Tests section says the same.
+- **On literals, the default tactic computes Bools and enums, but compares only short byte lists**
+  (#1714): treeform's `well_formed` on literal trees and `read`'s `Reason` prove, and so does `write` of
+  `x::K`, but not of `x::Identifie`. A claim near that edge can stop proving when the other claims in
+  its closure change. Leave such a claim a runner check, and say why in the test. normalize's table
+  lookups don't prove at all, since the tactic doesn't evaluate the specs over the tables.
 - **Line numbers in expected text break when lines move.** Use `let line = line!();` on the line of
   the check.
 - **A macro variable inside ghost text** may be only a number, `true`/`false` or a path. This is why
