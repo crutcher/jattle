@@ -31,6 +31,44 @@ impl K {
         if at == self.run.frames.len() { self.run.cur } else { self.run.frames[at] }
     }
 
+    /// Whether a `BoundsError` comes from a `@boundscheck` that rc1 leaves out where it inlines the function: one that was called under
+    /// `@inbounds`, or was called so by functions that pass the mark on.
+    pub fn may_be_unchecked(&self) -> bool {
+        const INBOUNDS: u64 = 1;
+        const NOINLINE: u8 = 2;
+        let mut asks = false;
+        let mut at = self.run.frames.len();
+        while at > 1 {
+            let f = self.frame(at);
+            let code = self.run.code.codes[f.code as usize];
+            let (passes, never) = (self.mem.byte(code.info + 112) != 0, self.mem.byte(code.info + 117) == NOINLINE);
+            asks = !never && (asks && passes || self.has_boundscheck(code.info));
+            let caller = self.frame(at - 1);
+            let from = self.run.code.codes[caller.code as usize];
+            if from.interpreted {
+                asks = false;
+            }
+            if asks {
+                let flags = self.mem.ld(from.info + 24);
+                let i = caller.pc.wrapping_sub(from.start) as u64;
+                if i < self.mem.ld(flags + 16) && self.mem.ldn(self.mem.ld(flags) + 4 * i, 4) & INBOUNDS != 0 {
+                    return true;
+                }
+            }
+            at -= 1;
+        }
+        false
+    }
+
+    fn has_boundscheck(&self, info: u64) -> bool {
+        for s in self.vector_items(self.mem.ld(info)) {
+            if self.tag(s) == self.known.expr && self.symbol_text(self.mem.ld(s)) == "boundscheck" {
+                return true;
+            }
+        }
+        false
+    }
+
     /// What tells the frames from one on apart for the compiler: their code, where they are in it, and the types of their arguments.
     /// Whatever is shown for them once holds whenever they are the same.
     fn chain(&self, from: usize) -> u64 {

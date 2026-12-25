@@ -71,12 +71,16 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     programs = [(n, xs) for n, xs in blocks(base) if a.only in n]
 
-    def run(cmd):
-        try:
-            p = subprocess.run(["nice", "-n", "19"] + cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=a.seconds, cwd=a.out)
-            return p.stdout, p.returncode, p.stderr.decode(errors="replace")
-        except subprocess.TimeoutExpired as e:
-            return e.stdout or b"", "time", ""
+    def run(cmd, out):
+        # into a file: rc1 lets other tasks run while it writes to a pipe
+        with open(out, "wb") as f:
+            try:
+                p = subprocess.run(["nice", "-n", "19"] + cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.PIPE, timeout=a.seconds, cwd=a.out)
+                status, err = p.returncode, p.stderr.decode(errors="replace")
+            except subprocess.TimeoutExpired:
+                status, err = "time", ""
+        # an address is chance
+        return re.sub(rb"0x[0-9a-f]{16}", b"0x..", open(out, "rb").read()), status, err
 
     def one(item):
         name, xs = item
@@ -84,9 +88,8 @@ def main():
         quoted = ",\n    ".join(json.dumps(x, ensure_ascii=False).replace("$", "\\$") for x in xs)
         with open(path, "w", encoding="utf-8") as f:
             f.write(f"const INPUTS = String[\n    {quoted}]\n{DRIVER}")
-        want, ws, _ = run([a.julia, "-O1", "--startup-file=no", path])
-        got, gs, err = run([a.kernel, a.image, "run", path])
-        open(path[:-3] + ".rc1", "wb").write(want); open(path[:-3] + ".kernel", "wb").write(got)
+        want, ws, _ = run([a.julia, "-O1", "--startup-file=no", path], path[:-3] + ".rc1")
+        got, gs, err = run([a.kernel, a.image, "run", path], path[:-3] + ".kernel")
         if gs == 70 or gs == "time":
             why = next((l for l in err.split("\n") if l.startswith("kernel: ")), "out of time")[:110]
             # what came before the stop has to be a beginning of what rc1 printed
