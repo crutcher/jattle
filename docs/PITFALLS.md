@@ -331,6 +331,53 @@ belongs to.
   (`time` the driver on the case, and on it with the new construct swapped out) before deciding
   whose fix it is.
 
+## Many agents at once
+
+Each of these passed its own layer's checks and failed at the batch presubmit, or cost a merge
+repair, on the first day run with a pool of agents (#1720, #1717). An agent's own checks can't see
+a sibling layer, so the rule is what to do before handing off.
+
+- **Rerun the generators after every rebase onto `main`** (`bun tools/typescript/src/generated.ts
+  --check`). A generated table is stale as soon as a sibling layer adds a row to its source:
+  `NAME_MODULES` and `NAME_INITS` were generated over 36 declarations, #744 had added four, and the
+  batch failed on the generated-file check (#1636).
+- **A name imported twice merges cleanly and doesn't build.** One layer imported `builtin_supers` on
+  a line of its own, another added it to an existing `use`; git kept both, and Rattle said "the name
+  `builtin_supers` is already taken" (#1621). After a rebase, build the crates whose import lines the
+  rebase touched, even with no conflict.
+- **A new variant or field on a shared type breaks what siblings wrote meanwhile.** #744's
+  `Value::Str` and `Value::Char` left another layer's three `match`es incomplete, and two new fields
+  on `Decl` left sibling tests' record literals short (#1636, #1683). Say on the issue, before the
+  layer lands, that a shared type is changing; in tests, build such records through the testing
+  crate's constructor, never a literal.
+- **Don't name a proof step after a number other layers move.** `INTRINSIC_DECL` is `COUNT + OPS`;
+  a sibling added a builtin, and `if-d-eq96` had to become `if-d-eq97` in `Tuples.antt` (#1646).
+  Name the step for what it is about.
+- **Builtin op numbers are allocated by hand, so parallel layers take the same ones.** Three rebases
+  in one day repaired `canon`, `op_of` and hand-kept ranges in `eval/src/builtins.rt` (#744's layers,
+  #1556, #1574 and #1583). Until the table is one definition (#1766), write the numbers you take
+  on your issue before you write the code.
+- **A change to a driver's wire format lands alone, first.** The `types` driver moved from hex text to
+  bytes while three sibling layers added ops in the old format; the driver, `types.jl` and three
+  generators each needed a repair in the batch (#1664).
+- **A program under `tests/conformance/unsupported/` must run cleanly in Julia.** The folder holds
+  programs Verne refuses and Julia runs; the presubmit regenerates their expectations with the
+  reference Julia and stops on one Julia itself rejects (two batches, #1675). Run
+  `tools/shell/compare_julia.sh FILE` on it first; a program that errors in Julia belongs in `reports/`.
+- **A copy of a dispatcher needs a parity test the day it is made.** The machine's copy of `apply`
+  missed a check (`lacks_ctors`, #1052) that the recursive one had gained. They are one step now
+  (#921), but any second path through the same decision goes stale the same way.
+- **`git stash` is shared by every worktree.** A bare `git stash pop` in one worktree can apply
+  another agent's entry. Set work aside as a commit on your own branch (#1745).
+- **Don't wait on a background job with `sleep`.** 118 calls slept 7.6 agent-hours in one day, most
+  of them polling a mutant run's log, each holding a worktree. Start the job in the background and
+  take its notification, or report and let the coordinator resume you.
+- **A question that blocks the coordinator idles the pool.** One blocking question held ten
+  worktrees for 129 minutes. Put it on its issue with the `decision` label, go on with what it
+  doesn't block, and fill free worktrees from the Ready queue before asking anything in the session.
+- **Write a spill when one of these costs you a cycle.** `scratch/` is git-ignored and not shared
+  between worktrees, so put it in your report under "Spills" (#1743); 101 agent runs wrote none.
+
 ## Shell
 
 - **Bash reads a script as it runs it:** a script in the checkout that outlives a branch switch reads
