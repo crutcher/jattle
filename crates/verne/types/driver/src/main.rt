@@ -4,7 +4,11 @@ use driver::{hex_text, lines, put_hex_bytes, read_all, words, write_all};
 use types::builtins::{BOOL, DATATYPE, FLOAT64, INT64, INT8, INTEGER, NOTHING, NUMBER, REAL, SIGNED, TYPEEQ, TYPENAME_ABSTRACTARRAY, TYPEOFBOTTOM, UNION, UNIONALL, UNITRANGE_INT64};
 use types::gsearch::{search, search_open};
 use types::gsets::Verdict;
-use types::gstore::{intern_g, GArg, GNode};
+use types::gsettle::{apply_g, apply_tuple_g, typeof_g, Settle};
+use types::gstore::{intern_g, union_all, GArg, GNode};
+use types::gunion::union_g;
+use types::gshow::show_open;
+use types::templates::builtin_supers;
 use types::normal::{tuple_of, union_of};
 use types::show::show_type;
 use types::flags::{is_concrete, is_dispatch_tuple};
@@ -546,6 +550,136 @@ fn subopen_op(prog: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// A `gnorm` variable's bounds by its code, as open store handles: 0 none, 1 `<:Integer`, 2 `>:Integer`,
+/// 3 `Int64<:T<:Int64`, 4 `<:Int64`, 5 `<:Union{}`, 6 `<:` the variable before it (`prev`, none for the
+/// first).
+fn gnorm_bounds(store: &mut Vec<Node>, g: &mut Vec<GNode>, code: u8, prev: Option<u32>) -> (u32, u32) {
+    let any = intern(store, Node::Any) as u32;
+    let bottom = intern(store, Node::Bottom) as u32;
+    let integer = intern(store, Node::Nominal(INTEGER)) as u32;
+    let int = intern(store, Node::Nominal(INT64)) as u32;
+    let (l, u) = match code {
+        1 => (bottom, integer),
+        2 => (integer, any),
+        3 => (int, int),
+        4 => (bottom, int),
+        5 => (bottom, bottom),
+        _ => (bottom, any),
+    };
+    let lg = intern_g(g, GNode::Closed(l)) as u32;
+    let ug = intern_g(g, GNode::Closed(u)) as u32;
+    match (code, prev) {
+        (6, Some(v)) => (lg, v),
+        _ => (lg, ug),
+    }
+}
+
+/// `gnorm p` (#1370): `p` is `n` (1 to 3), each variable's bound code (`gnorm_bounds`; variable `k` is
+/// `T{k+1}`, a free `TypeVar`), and a program run with Julia's constructors over the open store: leaves
+/// as in `build` (0–15, 66), variable `k` (80 + k), `Union` of the top `m` (16 + m, m from 2 to 4,
+/// `gunion::union_g`), `Tuple` of the top `m` (32 + m) and with a `Vararg` of the one above them
+/// (48 + m), parameters normalized (`gsettle::apply_tuple_g`), `Type{top}` (64), `AbstractVector{top}`
+/// (96, `gsettle::apply_g`), and `top where T{k+1}` (112 + k, `gstore::union_all`). Prints the top as
+/// Julia does, in hex (`gshow::show_open`); `error` where Julia throws or the program doesn't read;
+/// `refused` where a step declines.
+fn gnorm_op(prog: &[u8], out: &mut Vec<u8>) {
+    let mut ds = builtins();
+    let mut store: Vec<Node> = Vec::new();
+    let mut g: Vec<GNode> = Vec::new();
+    let supers = builtin_supers(&mut g);
+    let Some(&n0) = prog.first() else {
+        out.extend_from_slice(b"error");
+        return
+    };
+    let n = n0 as usize;
+    if n < 1 || n > 3 || prog.len() < 1 + n {
+        out.extend_from_slice(b"error");
+        return
+    }
+    let mut tv: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    let mut vars: Vec<u32> = Vec::new();
+    for k in 0..n {
+        let prev = if k == 0 { None } else { Some(vars[k - 1]) };
+        let (l, u) = gnorm_bounds(&mut store, &mut g, prog[1 + k], prev);
+        tv.push((vec![b'T', b'1' + k as u8], l, u));
+        vars.push(intern_g(&mut g, GNode::Free(k as u32)) as u32);
+    }
+    let mut stack: Vec<u32> = Vec::new();
+    for &b in &prog[1 + n..] {
+        let (kind, m) = (b / 16, (b % 16) as usize);
+        let r: Result<u32, Settle> = if b < 16 || b == 66 {
+            let h = if b == 66 { intern(&mut store, Node::Nominal(UNITRANGE_INT64)) } else { intern(&mut store, leaf(b)) };
+            Ok(intern_g(&mut g, GNode::Closed(h as u32)) as u32)
+        } else if (b >= 80) && ((b - 80) as usize) < n {
+            Ok(vars[(b - 80) as usize])
+        } else if (b >= 112) && ((b - 112) as usize) < n {
+            let k = (b - 112) as usize;
+            let Some(t) = stack.pop() else {
+                continue
+            };
+            let (l, u) = (tv[k].1, tv[k].2);
+            match union_all(&mut g, &tv[k].0, l, u, k as u32, t) {
+                Some(h) => Ok(h),
+                None => Err(Settle::Declined),
+            }
+        } else if b == 96 {
+            let Some(t) = stack.pop() else {
+                continue
+            };
+            apply_g(64, &mut store, &mut ds, &mut g, &supers, &tv, TYPENAME_ABSTRACTARRAY, &[GArg::GTy(t), GArg::GInt(1)])
+        } else if b == 64 {
+            let Some(t) = stack.pop() else {
+                continue
+            };
+            typeof_g(&mut store, &mut g, t)
+        } else if (kind == 1) & (m >= 2) & (m <= 4) {
+            if stack.len() < m {
+                continue;
+            }
+            let xs = stack.split_off(stack.len() - m);
+            match union_g(&mut store, &ds, &mut g, &tv, &xs) {
+                Some(h) => Ok(h),
+                None => Err(Settle::Declined),
+            }
+        } else if (kind == 2) & (m <= 4) {
+            if stack.len() < m {
+                continue;
+            }
+            let xs = stack.split_off(stack.len() - m);
+            apply_tuple_g(64, &mut store, &mut ds, &mut g, &supers, &tv, &xs, None)
+        } else if (kind == 3) & (m <= 3) {
+            if stack.len() < m + 1 {
+                continue;
+            }
+            let mut xs = stack.split_off(stack.len() - m - 1);
+            let Some(r) = xs.pop() else {
+                continue
+            };
+            apply_tuple_g(64, &mut store, &mut ds, &mut g, &supers, &tv, &xs, Some(r))
+        } else {
+            continue;
+        };
+        match r {
+            Ok(h) => stack.push(h),
+            Err(Settle::Throws) => {
+                out.extend_from_slice(b"error");
+                return
+            }
+            Err(Settle::Declined) => {
+                out.extend_from_slice(b"refused");
+                return
+            }
+        }
+    }
+    let Some(&top) = stack.last() else {
+        out.extend_from_slice(b"empty");
+        return
+    };
+    let mut shown: Vec<u8> = Vec::new();
+    show_open(&store, &ds, &g, &tv, top, &mut shown);
+    put_hex_bytes(out, &shown);
+}
+
 /// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own).
 fn respond(src: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
@@ -576,6 +710,8 @@ fn respond(src: &[u8]) -> Vec<u8> {
             subenv_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else if op == b"subopen" {
             subopen_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
+        } else if op == b"gnorm" {
+            gnorm_op(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else if op == b"idem" {
             idem(&hex_text(&line[w[1].0..w[1].1]), &mut out);
         } else {
