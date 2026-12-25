@@ -1,13 +1,14 @@
 -- What a row of the table may use: its caller's world, the judge of types, and small steps that many rows share.
-from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌+◌, ◌/◌
 from Prim.Native.String use String
-from std.Bool use Bool, cond, false, true
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
-from julia.State use Defs, Ref, Text, Ty, Val, bits, empty, gave_up, more, named, ref, struct, sym, typ, undefined, unsupported
-from julia.Lists use each, join, len
+from julia.State use Defs, Ref, Text, Ty, Val, bits, empty, gave_up, impossible, more, named, ref, struct, sym, typ, undefined, unsupported
+from julia.Lists use each, join, len, same
 from julia.Verbs use Do, give, new, stop, throw, ◌>>=◌
 from julia.Maps use same_ref
 from julia.Types use pack
@@ -68,8 +69,10 @@ not_yet s = stop (unsupported (bytes s))
 -- a primitive that has no row, or none for these arguments, by its name
 abbrev pub no_row : {A : Type 0} → Text → Do A
 no_row x = stop (unsupported x)
-abbrev pub nonsense : {A : Type 0} → String → Do A
-nonsense s = stop (undefined (bytes s))
+abbrev pub undefined_behavior : {A : Type 0} → String → Do A
+undefined_behavior s = stop (undefined (bytes s))
+abbrev pub can't_happen : {A : Type 0} → String → Do A
+can't_happen s = stop (impossible (bytes s))
 
 -- an exception with a text in it, such as `ErrorException` or `ArgumentError`
 abbrev pub complain : {A : Type 0} → Ty → Text → Do A
@@ -88,9 +91,39 @@ out_of_bounds a i = throw (struct K.BoundsError (pack (a ∷ i ∷ [])))
 abbrev pub undefined_reference : {A : Type 0} → Do A
 undefined_reference = throw (struct K.UndefRefError empty)
 
+-- An atomic order that Julia knows, for an access that reads, writes, or does both. All that are allowed behave as the strongest.
+abbrev pub is_order : Bool → Bool → Text → Bool
+is_order reads writes x = same x (bytes "not_atomic") || same x (bytes "monotonic") || same x (bytes "sequentially_consistent")
+  || (same x (bytes "unordered") && not (reads && writes)) || (same x (bytes "acquire") && reads) || (same x (bytes "release") && writes)
+  || (same x (bytes "acquire_release") && reads && writes)
+
+abbrev pub with_order : Bool → Bool → Val → {A : Type 0} → Do A → Do A
+with_order reads writes (sym x) go = cond (is_order reads writes x) go (complain K.ConcurrencyViolationError (bytes "invalid atomic ordering"))
+with_order reads writes v go = type_error "atomic ordering" "" K.Symbol v
+
+abbrev pub digits : ℕ → ℕ → Text → Text
+digits zero n x = x
+digits (suc k) n x = cond (ltb n 10) ((48 + n) ∷ x) (digits k (n / 10) ((48 + n % 10) ∷ x))
+abbrev pub decimal : ℕ → Text
+decimal n = digits 40 n []
+
+-- a primitive takes at least `lo` arguments, and at most `hi` if there's a limit
+abbrev pub with_count : Text → ℕ → Option ℕ → ℕ → {A : Type 0} → Do A → Do A
+with_count who lo hi n go = cond (ltb n lo) (miscounted ": too few arguments (expected " lo)
+  (elim hi [ some k ↦ cond (ltb k n) (miscounted ": too many arguments (expected " k) go | none ↦ go ])
+  where
+    miscounted : String → ℕ → {A : Type 0} → Do A
+    miscounted what k = complain K.ArgumentError (join who (join (bytes what) (join (decimal k) (bytes ")"))))
+
 -- ---- Is a value of a type?
 
 abbrev pub settle : Verdict → Do Bool
 settle holds = give true
 settle fails = give false
 settle (unsure why) = stop (gave_up why)
+
+-- Are two types equal? Each has to be below the other, and "can't tell" ends the run.
+abbrev pub equal_types : Judge → Defs → Ty → Ty → Do Bool
+equal_types J D a b = do
+  one ← settle (J.sub D a b)
+  cond one (settle (J.sub D b a)) (give false)

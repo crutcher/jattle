@@ -10,16 +10,17 @@ use julia.Known as K
 use julia.Names as N
 from julia.Names use name_of
 from julia.State use
-    Cell, Defs, Map, Place, Ref, Text, Ty, Val, Vals, bits, empty, entry, gap, inside, item, layout, letters, more, nowhere, ptr, ref,
-    struct, sym, typ
+    Cell, Defs, Map, Place, Ref, Text, Ty, Val, Vals, bits, empty, entry, gap, inside, item, layout, letters, more, nowhere, primitive, ptr,
+    ref, struct, sym, typ
 from julia.Lists use all_of, if_some, join, len, same
 from julia.Verbs use Do, cell, definitions, give, head, new, whose, write, ◌>>=◌, ◌>>◌
-from julia.Types use alike, field_types, looked_up, params, same_ty
+from julia.Types use alike, decl, field_types, looked_up, params, same_ty, typeof
 from julia.Layout use Layout, element, fields_placed, layout_of, stride
 from julia.Bytes use byte_list, cut, fresh, is_pointer, of_byte_list, of_number, shifted, spliced, to_number
 from julia.Record use is_atomic, layout_record
 from julia.Written use written_place, written_val
-from julia.Rows use Judge, bool, complain, int, nonsense, not_yet, out_of_bounds, pointer_to, settle, type_error, unit
+from julia.Rows use
+    Judge, bool, can't_happen, complain, int, not_yet, out_of_bounds, pointer_to, settle, type_error, undefined_behavior, unit
 from julia.Fields use cells, elements, filled, loaded, memory_type, ref_type, store_of, window
 
 -- ---- Making a Memory
@@ -70,11 +71,17 @@ read_cells r i zero = give []
 read_cells r i (suc n) = do
   c ← cell r i
   rest ← read_cells r (suc i) n
-  elim c [ none ↦ nonsense "a copy past the end of a Memory" | some x ↦ give (x ∷ rest) ]
+  elim c [ none ↦ undefined_behavior "a copy past the end of a Memory" | some x ↦ give (x ∷ rest) ]
+
+-- What a program writes where no cell is, Julia leaves undefined.
+abbrev pub put_cell : Ref → ℕ → Cell → Do Val
+put_cell r i c = do
+  old ← cell r i
+  elim old [ some x ↦ do write r i c; give unit | none ↦ undefined_behavior "a write past the end of an object" ]
 
 abbrev pub write_cells : Ref → ℕ → List Cell → Do Val
 write_cells r i [] = give unit
-write_cells r i (c ∷ cs) = do write r i c; write_cells r (suc i) cs
+write_cells r i (c ∷ cs) = do put_cell r i c; write_cells r (suc i) cs
 
 -- ---- Addresses as numbers
 
@@ -89,7 +96,7 @@ address_of nowhere o = give o
 address_of (inside r) o = do
   h ← head r
   elim h [
-      none ↦ nonsense "a pointer into no object"
+      none ↦ can't_happen "a pointer into no object"
     | some x ↦ elim x.at [ some a ↦ give ((a + o) % 2 ^ 64) | none ↦ not_yet "an address: this task has used up its own" ]
   ]
 address_of p o = give ((2 ^ 63 + 16 * hashed (written_place [] [] p) 0 + o) % 2 ^ 64)
@@ -125,8 +132,8 @@ abbrev mutual
 
 abbrev pub byte_cell : Defs → Option Cell → Do ℕ
 byte_cell D (some (some v)) = do u ← flat v; elim (to_number D u) [ some x ↦ give x | none ↦ not_yet "the bytes of a value that holds references" ]
-byte_cell D (some none) = nonsense "the bytes of a cell that holds nothing"
-byte_cell D none = nonsense "bytes outside the object that a pointer points into"
+byte_cell D (some none) = give 0  -- a reference to nothing, as rc1 has it in memory
+byte_cell D none = undefined_behavior "bytes outside the object that a pointer points into"
 
 -- `n` cells of `k` bytes each, from cell `i`, as one number
 abbrev pub gather : Defs → Ref → ℕ → ℕ → ℕ → Do ℕ
@@ -141,7 +148,7 @@ abbrev pub scatter : Defs → Ty → Ref → ℕ → ℕ → ℕ → ℕ → Do 
 scatter D t r k i zero x = give unit
 scatter D t r k i (suc n) x = elim (of_number D t (cut 0 k x)) [
     none ↦ not_yet "bytes written over a value that holds references"
-  | some v ↦ do u ← deep v; write r i (some u); scatter D t r k (suc i) n (cut k (k * n) x)
+  | some v ↦ do u ← deep v; put_cell r i (some u); scatter D t r k (suc i) n (cut k (k * n) x)
   ]
 
 -- What an object's bytes are made of: cells of one type, so many bytes from one to the next; or a struct's fields, each with its first byte,
@@ -165,7 +172,7 @@ grain r = do
   D ← definitions
   h ← head r
   elim h [
-      none ↦ nonsense "a pointer into no object"
+      none ↦ can't_happen "a pointer into no object"
     | some o ↦ elim (made_of D o.type) [ some g ↦ give (D, g) | none ↦ not_yet "a pointer into an object whose type has no layout" ]
   ]
 
@@ -220,7 +227,7 @@ cell_at D r o = do
   give (elim h [ none ↦ none | some x ↦ elim (made_of D x.type) [ some g ↦ cell_in g o | none ↦ none ] ])
 
 abbrev pub peek_bytes : List ℕ → ℕ → ℕ → Do ℕ
-peek_bytes bs o n = cond (leb (o + n) (len bs)) (give (cut o n (of_byte_list bs))) (nonsense "bytes past the end")
+peek_bytes bs o n = cond (leb (o + n) (len bs)) (give (cut o n (of_byte_list bs))) (undefined_behavior "bytes past the end")
 
 -- C's own variables that a program may read. A run starts with one thread, in the default pool and not in the interactive one.
 abbrev pub POOLS : Text
@@ -234,17 +241,17 @@ peek (letters x) o n = peek_bytes (join x (0 ∷ [])) o n
 peek (layout t) o n = do
   D ← definitions
   elim (layout_record D t) [
-      some x ↦ cond (leb (o + n) x.1) (give (cut o n x.0)) (nonsense "a read past the end of a layout record")
-    | none ↦ nonsense "the layout record of a type that has none"
+      some x ↦ cond (leb (o + n) x.1) (give (cut o n x.0)) (undefined_behavior "a read past the end of a layout record")
+    | none ↦ can't_happen "the layout record of a type that has none"
     ]
-peek nowhere o n = nonsense "a read through a pointer to nothing"
+peek nowhere o n = undefined_behavior "a read through a pointer to nothing"
 peek (entry N.jl_gc_have_pending_finalizers) o n = give 0
 peek (entry f) o n = elim (c_variable (name_of f)) [ some x ↦ give (cut o n x) | none ↦ not_yet "the bytes of something in C" ]
 
 abbrev pub poke : Place → ℕ → ℕ → ℕ → Do Val
 poke (inside r) o n x = poke_object r o n x
-poke nowhere o n x = nonsense "a write through a pointer to nothing"
-poke _ o n x = nonsense "a write to what never changes"
+poke nowhere o n x = undefined_behavior "a write through a pointer to nothing"
+poke _ o n x = undefined_behavior "a write to what never changes"
 
 -- `Ptr{T}`'s T
 abbrev pub target : Ty → Ty
@@ -266,7 +273,7 @@ pointerref_row (ptr t p o) (bits _ i) = do
             inside r ↦ do
               c ← cell_at D r ((o + (i + (2 ^ 64 - 1)) * stride l) % 2 ^ 64)
               elim c [ some x ↦ do y ← cell r x.0; loaded y | none ↦ not_yet "a reference read where no cell begins" ]
-          | _ ↦ nonsense "a reference read from no object"
+          | _ ↦ undefined_behavior "a reference read from no object"
           ])
   ]
 pointerref_row p i = type_error "pointerref" "" K.Any p
@@ -292,8 +299,8 @@ pointerset_row J (ptr t p o) v (bits _ i) = do
     to_cell D l = elim p [
         inside r ↦ do
           c ← cell_at D r ((o + (i + (2 ^ 64 - 1)) * stride l) % 2 ^ 64)
-          elim c [ some x ↦ do write r x.0 (some v); give (ptr t (inside r) o) | none ↦ not_yet "a reference written where no cell begins" ]
-      | _ ↦ nonsense "a reference written into no object"
+          elim c [ some x ↦ do put_cell r x.0 (some v); give (ptr t (inside r) o) | none ↦ not_yet "a reference written where no cell begins" ]
+      | _ ↦ undefined_behavior "a reference written into no object"
       ]
 pointerset_row J p v i = type_error "pointerset" "" K.Any p
 
@@ -345,7 +352,7 @@ element_for who J m v order = type_error who "" K.Any m
 abbrev pub memoryrefset_row : Judge → Val → Val → Val → Do Val
 memoryrefset_row J m v order = do
   c ← element_for "memoryrefset!" J m v order
-  elim c.0 [ in_cell q i ↦ do write q i (some v); give v | behind p ↦ do x ← pointerset_row J p v FIRST; give v ]
+  elim c.0 [ in_cell q i ↦ do put_cell q i (some v); give v | behind p ↦ do x ← pointerset_row J p v FIRST; give v ]
 
 -- its cell, for what reads and writes in one move
 abbrev pub memory_place : String → Judge → Val → Val → Val → Do (Ref × ℕ × Ty)
@@ -357,7 +364,8 @@ abbrev pub memoryrefunset_row : Val → Val → Do Val
 memoryrefunset_row (item t r e) order = fits_order t order (do
   D ← definitions
   c ← element_of t r e
-  elim c.0 [ in_cell q i ↦ do write q i (fresh D c.1); give unit | behind p ↦ give unit ])
+  -- a plain element stays what it is: only a reference can be taken away
+  elim c.0 [ in_cell q i ↦ elim (fresh D c.1) [ some v ↦ give unit | none ↦ do put_cell q i none; give unit ] | behind p ↦ give unit ])
 memoryrefunset_row m order = type_error "memoryrefunset!" "" K.Any m
 
 abbrev pub isassigned_row : Val → Val → Do Val
@@ -393,9 +401,26 @@ move_bytes p o (inside r) i n = do
     | fields fs ↦ do x ← peek (inside r) i n; poke p o n x
   ]
 move_bytes p o q i n = do x ← peek q i n; poke p o n x
+
+-- The same bits, seen as another type of the same width. Of a byte, a `Bool` keeps the lowest bit.
+abbrev pub primitive_bits : Defs → Ty → Option ℕ
+primitive_bits D t = elim (decl D t) [ some d ↦ elim d.kind [ primitive n ↦ some n | _ ↦ none ] | none ↦ none ]
+
 abbrev pub bitcast_row : Val → Val → Do Val
-bitcast_row (typ t) (ptr u p o) = cond (is_pointer t) (give (ptr t p o)) (do a ← address_of p o; give (bits t a))
-bitcast_row (typ t) (bits u n) = cond (is_pointer t) (pointed t n) (give (bits t n))
+bitcast_row (typ t) v = do
+  D ← definitions
+  elim (primitive_bits D t) [
+      none ↦ complain K.ErrorException (bytes "bitcast: target type not a leaf primitive type")
+    | some n ↦ elim (primitive_bits D (typeof v)) [
+        none ↦ complain K.ErrorException (bytes "bitcast: value not a primitive type")
+      | some m ↦ cond (not (eqb n m)) (complain K.ErrorException (bytes "bitcast: argument bitsize does not match bitsize of target type")) (seen_as v)
+      ]
+    ]
+  where
+    seen_as : Val → Do Val
+    seen_as (ptr u p o) = cond (is_pointer t) (give (ptr t p o)) (do a ← address_of p o; give (bits t a))
+    seen_as (bits u x) = cond (is_pointer t) (pointed t x) (give (bits t (cond (alike K.Bool t) (x % 2) x)))
+    seen_as u = can't_happen "a number that isn't one"
 bitcast_row t v = type_error "bitcast" "" K.DataType t
 
 -- ---- `===`. Two values are the same if they're written the same, a String by its bytes

@@ -5,6 +5,7 @@
 
 RC1_SRC is the `src` folder of Julia 1.14.0-rc1. SURFACE has a line `c NAME programs tests` for each C function that ran.
 """
+import os
 import re
 import sys
 
@@ -15,7 +16,7 @@ intr = open(f"{src}/intrinsics.h").read()
 intrinsics = re.findall(r"(?:ADD_I|ALIAS|ADD_HIDDEN)\((\w+), *\w+\)", intr.split("enum intrinsic")[0])
 # What no program of ours called, and a kernel with tasks, atomics on locks and reflection needs all the same.
 more = """jl_set_next_task jl_switch jl_task_get_next jl_get_next_task jl_process_events jl_set_task_tid jl_get_task_tid
-jl_set_task_threadpoolid jl_get_task_threadpoolid jl_wakeup_thread jl_finalize_th jl_gc_collect jl_gc_enable jl_gc_live_bytes
+jl_set_task_threadpoolid jl_get_task_threadpoolid jl_wakeup_thread jl_finalize_th jl_gc_collect jl_gc_enable jl_gc_is_enabled jl_gc_live_bytes
 jl_exit jl_hrtime jl_module_import jl_module_using utf8proc_tolower utf8proc_totitle utf8proc_islower utf8proc_isupper jl_get_field_offset jl_field_isdefined jl_new_structv jl_matching_methods
 jl_ptr_to_genericmemory jl_rethrow jl_rethrow_other jl_is_task_started jl_get_excstack jl_get_backtrace memrchr jl_cpu_suspend
 jl_set_zero_subnormals jl_get_zero_subnormals jl_eqtable_pop jl_eqtable_nextind jl_idset_pop jl_type_morespecific
@@ -42,7 +43,7 @@ def data(name, what, names, extra=()):
 
 print("-- The names of the primitives, written by tools/names.py from the sources of Julia 1.14.0-rc1. Table.antt says what each may touch.")
 print("from Prim.Native.Nat use ℕ")
-print("from std.List use List, [], ◌∷◌")
+print("from std.List use List, [], ◌∷◌\nfrom std.Option use Option, none, some")
 print("from text.TextBytes use bytes\n")
 data("Builtin", "Functions that no program can extend. `egal` is `===`, and `subtype` is `<:`.",
      [{"is": "egal", "issubtype": "subtype"}.get(c, c) for c, _ in builtins])
@@ -71,3 +72,17 @@ for n, (c, j) in zip(b, builtins):
 print("\nabbrev pub intrinsic_name : Intrinsic → List ℕ")
 for n in intrinsics:
     print(f'intrinsic_name {n} = bytes "{n}"')
+
+# how many arguments each takes: tools/arity.tsv has it from rc1 for the builtins, and rc1's intrinsics.h for the others
+counts = {l.split("\t")[0]: l.rstrip("\n").split("\t")[1:] for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "arity.tsv"))}
+print("\n-- how many arguments a builtin takes: at least, and at most if there's a limit")
+print("abbrev pub arity : Builtin → ℕ × Option ℕ")
+for n, (c, j) in zip(b, builtins):
+    lo, hi = counts.get(j, ("0", "-"))
+    print(f'arity {n} = ({lo}, {"none" if hi == "-" else "some " + hi})')
+header = open(f"{src}/intrinsics.h").read()
+wants = dict(re.findall(r"ADD_I\((\w+), (\d+)\)", header))
+wants.update({a: wants[b] for a, b in re.findall(r"ALIAS\((\w+), (\w+)\)", header) if b in wants})
+print("\n-- the same for an intrinsic; `llvmcall` takes any number\nabbrev pub operands : Intrinsic → ℕ × Option ℕ")
+for n in intrinsics:
+    print(f"operands {n} = {'(0, none)' if n not in wants else f'({wants[n]}, some {wants[n]})'}")

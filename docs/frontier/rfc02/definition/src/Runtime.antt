@@ -9,12 +9,11 @@ use julia.Known as K
 use julia.Names as N
 from julia.Names use Foreign, name_of
 from julia.State use
-    Cell, Defs, Place, Ref, Text, Ty, Val, bits, constant, def, empty, every, gap, inside, letters, more, nowhere, ptr, ref, struct,
-    sym, typ, var
+    Cell, Defs, Place, Ref, Text, Ty, Val, bits, constant, def, empty, gap, inside, letters, more, nowhere, ptr, ref, struct, sym, typ, var
 from julia.Lists use all_of, each, from, len, nth, upto
 from julia.Maps use same_ref
 from julia.Verbs use Do, definitions, give, head, new, throw, ◌>>=◌, ◌>>◌
-from julia.Types use alike, any_free, field_types, same_ty, upper, var_ref
+from julia.Types use alike, any_free, field_types, same_ty, under_one, var_ref
 from julia.Layout use element, fields_placed, stride
 from julia.Bytes use byte_list
 from julia.Fields use Store, VOID, elements, memory_of, new_row, store_of, window
@@ -23,7 +22,8 @@ from julia.Characters use category, category_name, in_name, is_lower, is_upper, 
 from julia.Bindings use binding, module_of_row, partition_row, restriction_row
 from julia.Globals use it_is, meaning, module_name
 from julia.Hash use object_id
-from julia.Rows use Judge, complain, int, letter_cells, new_text, no_row, nonsense, not_yet, settle, svec, unit
+from julia.Rows use
+    Judge, can't_happen, complain, equal_types, int, letter_cells, new_text, no_row, not_yet, out_of_bounds, svec, undefined_behavior, unit
 
 -- ---- Texts behind a pointer
 
@@ -85,38 +85,34 @@ string_of_memory r n = do
 
 abbrev pub owner_row : Val → Do Val
 owner_row (ref t r) = do s ← store_of r; q ← string_under s; give (elim q [ some p ↦ ref K.String p | none ↦ ref t r ])
-owner_row v = nonsense "the owner of what is no Memory"
+owner_row v = undefined_behavior "the owner of what is no Memory"
 
 -- `n` elements of a Memory's type
 abbrev pub copied : Ty → Place → ℕ → Place → ℕ → ℕ → Do Val
 copied t p o q i n = do
   D ← definitions
-  elim (element D t) [ some e ↦ move_elements D e.0 (stride e.1) n p o q i | none ↦ nonsense "a Memory of such elements" ]
+  elim (element D t) [ some e ↦ move_elements D e.0 (stride e.1) n p o q i | none ↦ can't_happen "a Memory of such elements" ]
 
 -- `n` references from a `Ptr{Any}`
 abbrev pub all_there : List Cell → Do (List Val)
 all_there [] = give []
 all_there (some v ∷ cs) = do vs ← all_there cs; give (v ∷ vs)
-all_there (none ∷ cs) = nonsense "a value that isn't there"
+all_there (none ∷ cs) = undefined_behavior "a value that isn't there"
 
 -- ---- Types
 
-abbrev pub both_ways : Judge → Ty → Ty → Do Bool
-both_ways J a b = do
-  D ← definitions
-  one ← settle (J.sub D a b)
-  cond one (settle (J.sub D b a)) (give false)
-
--- `t where v`, as short as it can be said
 abbrev pub quantified : Ty → Ty → Do Val
-quantified (var v) t = cond (same_ty (var v) t) (give (typ (upper v))) (give (typ (cond (any_free (same_ref (var_ref v)) [] t) (every v t) t)))
-quantified v t = nonsense "`where` without a variable"
+quantified (var v) t = give (typ (under_one v t))
+quantified v t = undefined_behavior "`where` without a variable"
 
 abbrev pub offset_of : Defs → Ty → ℕ → Do ℕ
 offset_of D t i = elim (fields_placed D t) [
-    some p ↦ elim (nth p.0 (i - 1)) [ some f ↦ give f.0 | none ↦ nonsense "a field that isn't there" ]
-  | none ↦ nonsense "the offset of a field, in a type without a layout"
+    some p ↦ cond (eqb i 0) outside (elim (nth p.0 (i - 1)) [ some f ↦ give f.0 | none ↦ outside ])
+  | none ↦ outside
   ]
+  where
+    outside : Do ℕ
+    outside = out_of_bounds (typ t) (int i)
 
 -- ---- The rows. The type is the one that the program expects back
 
@@ -130,7 +126,9 @@ runtime N.jl_genericmemory_owner J w t (v ∷ []) = owner_row v
 runtime N.jl_genericmemory_to_string J w t (ref u r ∷ bits v n ∷ []) = string_of_memory r n
 runtime N.jl_pchar_to_string J w t (ptr u p o ∷ bits v n ∷ []) = do x ← bytes_at p o n; new_text x
 runtime N.jl_cstr_to_string J w t (ptr u p o ∷ []) = do x ← text_at p o; new_text x
-runtime N.jl_symbol_n J w t (ptr u p o ∷ bits v n ∷ []) = do x ← bytes_at p o n; give (sym x)
+runtime N.jl_symbol_n J w t (ptr u p o ∷ bits v n ∷ []) = do
+  x ← bytes_at p o n
+  elim (first_byte 0 x 0) [ some i ↦ complain K.ArgumentError (bytes "Symbol name may not contain \\0") | none ↦ give (sym x) ]
 runtime N.strlen J w t (ptr u p o ∷ []) = do x ← text_at p o; give (bits t (len x))
 runtime N.strcmp J w t (ptr u p o ∷ ptr v q i ∷ []) = do x ← text_at p o; y ← text_at q i; give (bits t (compared x y))
 runtime N.memset J w t (ptr u p o ∷ bits v c ∷ (bits z n ∷ [])) =
@@ -147,7 +145,7 @@ runtime N.jl_genericmemory_copyto J w t (ref a r ∷ ptr b p o ∷ (ref c s ∷ 
 runtime N.jl_new_structv J w t (T ∷ ptr u (inside r) o ∷ (bits v n ∷ [])) = do
   D ← definitions
   c ← cell_at D r o
-  cs ← elim c [ some x ↦ read_cells r x.0 n | none ↦ nonsense "values where no cell begins" ]
+  cs ← elim c [ some x ↦ read_cells r x.0 n | none ↦ undefined_behavior "values where no cell begins" ]
   vs ← all_there cs
   new_row J T vs
 -- characters, and the names of operators
@@ -169,14 +167,14 @@ runtime N.jl_id_char J w t (bits u c ∷ []) = give (bits t (in_name c))
 runtime N.jl_is_operator J w t (ptr u p o ∷ []) = do x ← text_at p o; give (bits t (elim (operator x) [ some r ↦ 1 | none ↦ 0 ]))
 runtime N.jl_operator_precedence J w t (ptr u p o ∷ []) = do x ← text_at p o; give (bits t (elim (operator x) [ some r ↦ r.0 | none ↦ 0 ]))
 runtime N.jl_is_syntactic_operator J w t (ptr u p o ∷ []) = do x ← text_at p o; give (bits t (elim (operator x) [ some r ↦ cond r.1 1 0 | none ↦ 0 ]))
-runtime N.jl_types_equal J w t (typ a ∷ typ b ∷ []) = do yes_ ← both_ways J a b; give (bits t (cond yes_ 1 0))
+runtime N.jl_types_equal J w t (typ a ∷ typ b ∷ []) = do D ← definitions; same_ ← equal_types J D a b; give (bits t (cond same_ 1 0))
 runtime N.jl_type_unionall J w t (typ v ∷ typ a ∷ []) = quantified v a
 runtime N.jl_has_typevar J w t (typ a ∷ typ (var v) ∷ []) = give (bits t (cond (any_free (same_ref (var_ref v)) [] a) 1 0))
 runtime N.jl_get_fieldtypes J w t (typ a ∷ []) = do D ← definitions; give (svec (each typ (field_types D a)))
 runtime N.jl_get_field_offset J w t (typ a ∷ bits u i ∷ []) = do D ← definitions; o ← offset_of D a i; give (bits t o)
 runtime N.jl_object_id J w t (v ∷ []) = do h ← object_id v; give (bits t h)
 runtime N.jl_module_name J w t (def u m ∷ []) = do D ← definitions; give (sym (module_name D m))
-runtime N.jl_module_parent J w t (def u m ∷ []) = do D ← definitions; elim (nth D.modules m) [ some p ↦ give (def K.Module p.1) | none ↦ nonsense "no such module" ]
+runtime N.jl_module_parent J w t (def u m ∷ []) = do D ← definitions; elim (nth D.modules m) [ some p ↦ give (def K.Module p.1) | none ↦ can't_happen "no such module" ]
 runtime N.jl_module_globalref J w t (def u m ∷ sym x ∷ []) = give (struct K.GlobalRef (more (def u m) (more (sym x) (gap empty))))
 runtime N.jl_get_module_binding J w t (def u m ∷ sym x ∷ (_ ∷ [])) = give (binding m x)
 runtime N.jl_get_binding_partition J w t (b ∷ bits u v ∷ []) = partition_row b v
@@ -192,8 +190,6 @@ runtime N.jl_gc_enable_finalizers_internal J w t [] = give unit
 runtime N.jl_gc_disable_finalizers_internal J w t [] = give unit
 runtime N.jl_gc_run_pending_finalizers J w t vs = give unit
 runtime N.jl_gc_collect J w t vs = give unit
-runtime N.jl_gc_enable J w t (bits u n ∷ []) = give (bits t 1)
-runtime N.jl_gc_enable J w t (ptr u p o ∷ bits v n ∷ []) = give (bits t 1)
 runtime N.jl_get_ptls_states J w t [] = give (ptr t nowhere 0)
 runtime N.jl_cpu_wake J w t [] = give unit
 runtime N.jl_cpu_suspend J w t [] = give unit

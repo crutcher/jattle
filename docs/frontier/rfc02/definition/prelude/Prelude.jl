@@ -258,6 +258,9 @@ function table_rehash(t::Memory{Any}, n)
     return new
 end
 
+# takes the reference at place `i` away
+unset(t::Memory{Any}, i::Int) = (Core.memoryrefunset!(Core.memoryrefnew(Core.memoryrefnew(t), i, true), :not_atomic, true); nothing)
+
 # the table, which may be a new one; whether the key is new in it; and how far from its first place it went
 function table_put(t::Memory{Any}, key, val)
     length(t) == 0 && (t = Memory{Any}(undef, 32))
@@ -325,7 +328,7 @@ function eqtable_pop(t::Memory{Any}, key, default, found::Ptr{Cint})
     i == 0 && return default
     val = t[i]
     t[i - 1] = nothing
-    Base._unsetindex!(t, i)
+    unset(t, i)
     return val
 end
 
@@ -366,7 +369,7 @@ function idset_add(list::Memory{Any}, key, last::Ptr{Csize_t}, place::Ptr{Int})
                 if i != k
                     moved = true
                     list[i] = list[k]
-                    Base._unsetindex!(list, k)
+                    unset(list, k)
                 end
             end
             k += 1
@@ -393,9 +396,15 @@ idset_note(list::Memory{Any}, places, i::Int) = places
 # jl_idset_pop
 function idset_remove(list::Memory{Any}, places, key)
     i = idset_find(list, places, key)
-    i == -1 || Base._unsetindex!(list, i + 1)
+    i == -1 || unset(list, i + 1)
     return i
 end
+
+# Whether the program wants a collector: nobody can see one, so all that this switch does is to say how it was set before.
+mutable struct Switch; on::Bool; end
+const COLLECTOR = Switch(true)
+gc_enable(on::Cint) = (was = COLLECTOR.on; COLLECTOR.on = on != 0; Cint(was))
+gc_is_enabled() = Cint(COLLECTOR.on)
 
 # A Memory over somebody else's bytes (`unsafe_wrap`): the pointer, and how many elements. A program sees it as a `Memory{T}`, never as this.
 mutable struct Window

@@ -297,7 +297,8 @@ function foreign_call!(st, fr, s::Expr)
     # these count for the host, but each `try` of the host's sets the count back, and `step!` has one
     c in (:jl_sigatomic_begin, :jl_sigatomic_end) && return store!(fr, nothing)
     own = c === :jl_eqtable_put ? P.eqtable_put : c === :jl_eqtable_get ? P.eqtable_get : c === :jl_eqtable_pop ? P.eqtable_pop :
-        c === :jl_eqtable_nextind ? P.eqtable_next : nothing
+        c === :jl_eqtable_nextind ? P.eqtable_next : c === :jl_idset_peek_bp ? P.idset_find : c === :jl_idset_put_key ? P.idset_add :
+        c === :jl_idset_put_idx ? P.idset_note : c === :jl_idset_pop ? P.idset_remove : c === :jl_gc_enable ? P.gc_enable : nothing
     own === nothing || return call!(st, fr, own, args, fr.world)
     c === :jl_gc_new_weakref_th && return call!(st, fr, P.add_weak, Any[WeakRef(args[2])], fr.world)
     c === :jl_rethrow && throw(pop!(st.exceptions))

@@ -9,8 +9,8 @@ from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use
-    Cell, Decl, Defs, Place, Ref, Text, Ty, Val, Vals, bits, bottom, boxed, def, empty, every, inside, item, layout, more, mutable, named, nowhere, only, plain, ptr, ref,
-    struct, sym, tvar, typ, type, union, var, vararg, varargs
+    Cell, Decl, Defs, Place, Ref, Text, Ty, Val, Vals, bits, bottom, boxed, def, empty, every, inside, item, layout, more, mutable, named,
+    nowhere, only, plain, ptr, ref, struct, sym, tvar, typ, type, union, var, vararg, varargs
 from julia.Lists use each, join, len, nth, or_else, same
 from julia.Verbs use Do, cell, definitions, give, head, new, throw, write, ◌>>=◌, ◌>>◌
 from julia.Types use
@@ -18,7 +18,9 @@ from julia.Types use
 from julia.Layout use element, fields_placed, stride
 from julia.Flags use name_flags, type_flags
 from julia.Bytes use fresh
-from julia.Rows use Judge, bool, complain, int, not_yet, nonsense, out_of_bounds, pointer_to, settle, svec, tuple_of, type_error, undefined_reference
+from julia.Rows use
+    Judge, bool, can't_happen, complain, int, not_yet, out_of_bounds, pointer_to, settle, svec, tuple_of, type_error, undefined_behavior,
+    undefined_reference, with_order
 
 -- The type of a reference to a Memory's elements, and back: the same parameters.
 abbrev pub ref_type : Ty → Ty
@@ -60,13 +62,13 @@ pub data Store : Type 0 where
 
 abbrev pub window_from : Option Cell → Option Cell → Do Store
 window_from (some (some (ptr t p o))) (some (some (bits u n))) = give (window p o n)
-window_from a b = nonsense "a window without its pointer"
+window_from a b = can't_happen "a window without its pointer"
 
 abbrev pub store_of : Ref → Do Store
 store_of r = do
   h ← head r
   elim h [
-      none ↦ nonsense "a reference to no object"
+      none ↦ can't_happen "a reference to no object"
     | some o ↦ cond (alike K.Window o.type) (do a ← cell r 0; n ← cell r 1; window_from a n)
         (give (cells (cond (alike K.String o.type) (o.size - 1) o.size)))  -- without the zero at a String's end
   ]
@@ -121,7 +123,7 @@ type_field D (type y) x = give y
 type_field D (only y) x = give y
 type_field D (vararg t) x = cond (is x "T") (give (typ t)) undefined_reference
 type_field D (varargs t n) x = give (cond (is x "T") (typ t) n)
-type_field D bottom x = nonsense "a field of Union{}"
+type_field D bottom x = can't_happen "a field of Union{}"
 
 -- The name by which a function's type is shown: `sin` for `#sin`, and `#1` for the closure `#1#2`. What follows a second `#` is left out.
 abbrev pub until_hash : Text → Text
@@ -142,7 +144,7 @@ left_out d = elim d.kind [ plain k ↦ len d.fields - k | boxed k ↦ len d.fiel
 
 abbrev pub typename_field : Defs → ℕ → Text → Do Val
 typename_field D n x = elim (nth D.types n) [
-    none ↦ nonsense "a type that nobody declared"
+    none ↦ can't_happen "a type that nobody declared"
   | some d ↦
       cond (is x "name") (give (sym d.name))
       (cond (is x "singletonname") (give (sym (shown_name d.name)))
@@ -167,7 +169,7 @@ typename_field D n x = elim (nth D.types n) [
 abbrev pub loaded : Option Cell → Do Val
 loaded (some (some v)) = give v
 loaded (some none) = undefined_reference
-loaded none = nonsense "a cell that its object doesn't have"
+loaded none = undefined_behavior "a cell that its object doesn't have"
 
 abbrev pub part : Ty → Val → Val → Option Cell → Do Val
 part t v f (some (some x)) = give x
@@ -221,10 +223,24 @@ abbrev pub fit_read : Bool → List Val → {A : Type 0} → Do A → Do A
 fit_read atomic (sym x ∷ _) go = fit_order "getfield" atomic (sym x ∷ []) go
 fit_read atomic _ go = go
 
+-- a field is named by an `Int` or a symbol
+abbrev pub INDEX : Ty
+INDEX = union K.Int64 K.Symbol
+abbrev pub is_index : Val → Bool
+is_index (sym x) = true
+is_index (bits t n) = alike K.Int64 t
+is_index v = false
+
 abbrev pub getfield_row : Val → Val → List Val → Do Val
-getfield_row v f how = do
+getfield_row v f how = ordered how (cond (not (is_index f)) (type_error "getfield" "" INDEX f) (do
   D ← definitions
-  elim (index D (typeof v) f) [ none ↦ no_field (typeof v) v f | some i ↦ fit_read (is_atomic_field D (typeof v) i) how (getfield_at D v f i) ]
+  elim (index D (typeof v) f) [ none ↦ no_field (typeof v) v f | some i ↦ fit_read (is_atomic_field D (typeof v) i) how (getfield_at D v f i) ]))
+  where
+    ordered : List Val → {A : Type 0} → Do A → Do A
+    ordered (sym x ∷ _) go = with_order true false (sym x) go
+    ordered (bits t n ∷ []) go = cond (alike K.Bool t) go (type_error "getfield" "" K.Symbol (bits t n))
+    ordered [] go = go
+    ordered (w ∷ _) go = type_error "getfield" "" K.Symbol w
 
 -- ---- setfield! and isdefined
 
@@ -234,10 +250,10 @@ changed_message who before name = join (bytes who) (join (bytes before) (join na
 
 -- The one cell of `x.f` and the field's type, once it's sure that `v` may be put there.
 abbrev pub settable : String → Judge → Val → Val → Val → List Val → Do (Ref × ℕ × Ty)
-settable who J x f v how = do
+settable who J x f v how = cond (not (is_index f)) (type_error who "" INDEX f) (do
   D ← definitions
   elim (decl D (typeof x)) [
-      none ↦ nonsense "a type that nobody declared"
+      none ↦ can't_happen "a type that nobody declared"
     | some d ↦ elim (index D (typeof x) f) [
         none ↦ no_field (typeof x) x f
       | some i ↦ cond (has_number i d.consts)
@@ -252,7 +268,7 @@ settable who J x f v how = do
             | _ ↦ complain K.ErrorException (changed_message who ": immutable struct of type " d.name)
           ])
       ]
-  ]
+  ])
 
 abbrev pub setfield_row : Judge → Val → Val → Val → List Val → Do Val
 setfield_row J x f v how = do
@@ -265,7 +281,7 @@ filled (some (some v)) = bool true
 filled _ = bool false
 
 abbrev pub isdefined_row : Val → Val → Do Val
-isdefined_row v f = do
+isdefined_row v f = cond (not (is_index f)) (type_error "isdefined" "" K.Symbol f) (do
   D ← definitions
   elim (index D (typeof v) f) [
       none ↦ give (bool false)
@@ -274,7 +290,7 @@ isdefined_row v f = do
       | ref t r ↦ cond (is_memory t) (give (bool true)) (do c ← cell r i; give (filled c))
       | _ ↦ give (bool true)
       ]
-  ]
+  ])
 
 abbrev pub nfields_row : Val → Do Val
 nfields_row v = do

@@ -1,24 +1,26 @@
 -- What a call does: a builtin, an operation on bits, a C function, or a method. Each is done whole, in one move, or it says what is next.
 from Prim.Native.Nat use min, ℕ, suc, zero, ◌%◌, ◌+◌, ◌-◌, ◌^◌
-from native.Bool use eqb
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 use julia.Names as N
-from julia.Names use Builtin, Foreign, Intrinsic, builtin_name, intrinsic_name
+from julia.Names use Builtin, Foreign, Intrinsic, arity, builtin_name, intrinsic_name, operands
 from julia.State use
-    Body, Cell, Datum, Defs, Frame, Ref, Request, Task, Ty, Val, adds, bits, def, empty, every, gave_up, inside, letters, named, primitive, ptr, ref, struct,
-    sym, tvar, typ, var
+    Body, Cell, Datum, Defs, Frame, Ref, Request, Task, Text, Ty, Val, adds, bits, def, empty, every, gave_up, inside, letters, named,
+    primitive, ptr, ref, struct, sym, tvar, typ, var
 from julia.Lists use all_of, each, from, join, len, nth, or_else, same, upto
 from julia.Verbs use Do, definitions, give, new, stop, throw, ◌>>=◌
 from julia.Maps use same_ref
-from julia.Types use alike, decl, given, is_named, looked_up, open_ty, pack, params, same_val, tys_of
+from julia.Types use alike, decl, given, is_named, looked_up, open_ty, pack, params, same_ty, same_val, tys_of
 from julia.Layout use layout_of
 from julia.Floats use Size, convert_floats, one_float, size_of, test_floats, three_floats, two_floats
 from julia.Bits use checked_quotient, convert, fits_checked, fits_quotient, lossy, one, quotient, shift, test, two
-from julia.Rows use Choice, Judge, bool, complain, int, new_text, no_row, nonsense, not_yet, runs, settle, svec, tuple_of, type_error, unit, unsettled
+from julia.Rows use
+    Choice, Judge, bool, can't_happen, complain, int, new_text, no_row, not_yet, runs, settle, svec, tuple_of, type_error, unit, unsettled,
+    with_count
 from julia.Fields use getfield_row, isdefined_row, nfields_row, setfield_row
 from julia.Memory use
     bitcast_row, egal, isassigned_row, memorynew_row, memoryrefget_row, memoryrefnew_row, memoryrefoffset_row, memoryrefset_row,
@@ -38,6 +40,7 @@ from julia.Swaps use
 from julia.Tasks use exceptions_row, note, started, task_number, task_row
 from julia.Runtime use bytes_at, text_at
 from julia.Outside use outside, says, wonders
+from Prim.Native.String use String
 
 -- What the running task knows of itself.
 pub record Here : Type 0 where
@@ -136,13 +139,31 @@ on_two D i t a b = let w = width D t in elim (two i) [
   | none ↦ elim (lossy i) [
     some f ↦ let (r, lost) = f w a b in give (tuple_of (t ∷ K.Bool ∷ []) (as_bits t r ∷ bool lost ∷ []))
   | none ↦ elim (quotient i) [
-    some f ↦ cond (fits_quotient i w a b) (give (as_bits t (f w a b))) (nonsense "a division without an answer")
+    some f ↦ cond (fits_quotient i w a b) (give (as_bits t (f w a b))) DIVIDE
   | none ↦ elim (checked_quotient i) [
     some j ↦ cond (fits_checked j w a b) (elim (quotient j) [ some f ↦ give (as_bits t (f w a b)) | none ↦ DIVIDE ]) DIVIDE
   | none ↦ elim (shift i) [
     some f ↦ give (as_bits t (f w a b))
   | none ↦ elim (size_of t) [ some z ↦ on_two_floats i z t a b | none ↦ no_row (intrinsic_name i) ]
   ] ] ] ] ] ]
+
+abbrev pub is_shift : Intrinsic → Bool
+is_shift i = elim (shift i) [ some f ↦ true | none ↦ false ]
+abbrev pub mismatched : Intrinsic → String → Do Val
+mismatched i what = complain K.ErrorException (join (intrinsic_name i) (bytes what))
+
+-- which way the width has to change, for those that change one
+abbrev pub wrong_width : Defs → Intrinsic → Ty → Ty → Option Text
+wrong_width D i t u = elim i [
+    N.sext_int ↦ wider "SExt" | N.zext_int ↦ wider "ZExt" | N.fpext ↦ wider "fpext"
+  | N.trunc_int ↦ narrower "Trunc" | N.fptrunc ↦ narrower "fptrunc"
+  | _ ↦ none
+  ]
+  where
+    wider : String → Option Text
+    wider who = cond (ltb (width D u) (width D t)) none (some (join (bytes who) (bytes ": output bitsize must be > input bitsize")))
+    narrower : String → Option Text
+    narrower who = cond (ltb (width D t) (width D u)) none (some (join (bytes who) (bytes ": output bitsize must be < input bitsize")))
 
 abbrev pub intrinsic : Intrinsic → Judge → List Val → Do Val
 intrinsic N.bitcast J (t ∷ v ∷ []) = bitcast_row t v
@@ -156,10 +177,13 @@ intrinsic N.atomic_pointerswap J (p ∷ v ∷ (order ∷ [])) = pointerswap_row 
 intrinsic N.atomic_pointerreplace J (p ∷ old ∷ (v ∷ (a ∷ (b ∷ [])))) = pointerreplace_row J p old v
 intrinsic N.atomic_fence J vs = give unit
 intrinsic i J (bits t a ∷ []) = do D ← definitions; on_one D i t a
-intrinsic i J (typ t ∷ bits u a ∷ []) = do D ← definitions; converted D i t u a
-intrinsic i J (bits t a ∷ bits u b ∷ []) = do D ← definitions; on_two D i t a b
-intrinsic i J (bits t a ∷ bits u b ∷ (bits v c ∷ [])) = elim (three_floats i) [ some f ↦ on_three_floats i f t a b c | none ↦ no_row (intrinsic_name i) ]
-intrinsic N.have_fma J (typ t ∷ []) = give (bool (elim (size_of t) [ some z ↦ true | none ↦ false ]))
+intrinsic i J (typ t ∷ bits u a ∷ []) = do
+  D ← definitions
+  elim (wrong_width D i t u) [ some said ↦ complain K.ErrorException said | none ↦ converted D i t u a ]
+intrinsic i J (bits t a ∷ bits u b ∷ []) = cond (same_ty t u || is_shift i) (do D ← definitions; on_two D i t a b) (mismatched i ": types of a and b must match")
+intrinsic i J (bits t a ∷ bits u b ∷ (bits v c ∷ [])) = cond (not (same_ty t u && same_ty u v)) (mismatched i ": types of a, b, and c must match")
+  (elim (three_floats i) [ some f ↦ on_three_floats i f t a b c | none ↦ no_row (intrinsic_name i) ])
+intrinsic N.have_fma J (typ t ∷ []) = give (bool (alike K.Float32 t || alike K.Float64 t))
 intrinsic N.cpu_supports J vs = give (bool false)
 intrinsic i J vs = no_row (intrinsic_name i)
 
@@ -190,8 +214,9 @@ foreign N.jl_get_current_task h t [] = give (gives (ref K.Task h.me))
 foreign N.jl_get_tls_world_age h t [] = give (gives (bits t h.world))
 foreign N.jl_get_world_counter h t [] = do D ← definitions; give (gives (bits t (len D.events)))
 foreign N.jl_set_next_task h t (ref u r ∷ []) = give (chooses r)
-foreign N.jl_rethrow h t [] = give (rethrows none)
-foreign N.jl_rethrow_other h t (e ∷ []) = give (rethrows (some e))
+foreign N.jl_rethrow h t [] = elim h.task.caught [ [] ↦ complain K.ErrorException (bytes "rethrow() not allowed outside a catch block") | _ ↦ give (rethrows none) ]
+foreign N.jl_rethrow_other h t (e ∷ []) =
+  elim h.task.caught [ [] ↦ complain K.ErrorException (bytes "rethrow(exc) not allowed outside a catch block") | _ ↦ give (rethrows (some e)) ]
 foreign N.jl_is_task_started h t (ref u r ∷ []) = value (started r t)
 foreign N.jl_get_excstack h t (ref u r ∷ bits a with_trace ∷ (bits b n ∷ [])) =
   value (exceptions_row (cond (same_ref r h.me) (some h.task.caught) none) r (not (eqb with_trace 0)) n)
@@ -204,6 +229,8 @@ foreign N.jl_eqtable_put h t vs = give (calls K.eqtable_put vs h.world)
 foreign N.jl_eqtable_get h t vs = give (calls K.eqtable_get vs h.world)
 foreign N.jl_eqtable_pop h t vs = give (calls K.eqtable_pop vs h.world)
 foreign N.jl_eqtable_nextind h t vs = give (calls K.eqtable_next vs h.world)
+foreign N.jl_gc_enable h t vs = give (calls K.gc_enable vs h.world)
+foreign N.jl_gc_is_enabled h t [] = give (calls K.gc_is_enabled [] h.world)
 foreign N.jl_idset_peek_bp h t vs = give (calls K.idset_find vs h.world)
 foreign N.jl_idset_put_key h t vs = give (calls K.idset_add vs h.world)
 foreign N.jl_idset_put_idx h t vs = give (calls K.idset_note vs h.world)
@@ -269,10 +296,10 @@ entered h D f vs (runs i statics) = elim (nth D.events i) [
     | none ↦ elim m.generator [
         some g ↦ give (calls K.generated (g ∷ (bits K.UInt64 h.world ∷ (bits K.UInt64 (suc i) ∷ (
           ref K.Method m.object ∷ (svec statics ∷ (svec (with_rest m.sig (each (λ v. typ (looked_up v)) (f ∷ vs))) ∷ (svec (f ∷ vs) ∷ []))))))) h.world)
-      | none ↦ nonsense "a method without code"
+      | none ↦ can't_happen "a method without code"
       ]
     ]
-  | _ ↦ nonsense "a method that nobody defined"
+  | _ ↦ can't_happen "a method that nobody defined"
   ]
 entered h D f vs (unsettled why) = stop (gave_up why)
 entered h D f vs c = method_error f vs h.world
@@ -307,18 +334,18 @@ builtin N.svec h vs = give (gives (svec vs))
 builtin N._svec_len h (v ∷ []) = value (svec_len_row v)
 builtin N._svec_ref h (v ∷ i ∷ []) = value (svec_ref_row v i)
 builtin N.apply_type h vs = value (apply_type_row h.judge vs)
-builtin N.fieldtype h (t ∷ f ∷ _) = value (fieldtype_row t f)
+builtin N.fieldtype h (t ∷ fs) = value (fieldtype_row h.judge t fs)
 builtin N.sizeof h (v ∷ []) = value (sizeof_row v)
 builtin N.bitsizeof h (v ∷ []) = value (bitsizeof_row v)
 builtin N.task_result_type h (v ∷ []) = give (gives (typ K.Any))
 builtin N.nfields h (v ∷ []) = value (nfields_row v)
-builtin N.getfield h (def t m ∷ f ∷ how) = value (cond (alike K.Module t) (getglobal_row h.world (def t m) f) (getfield_row (def t m) f how))
+builtin N.getfield h (def t m ∷ f ∷ how) = value (cond (alike K.Module t) (getglobal_row h.world (def t m) f how) (getfield_row (def t m) f how))
 builtin N.getfield h (v ∷ f ∷ how) = value (getfield_row v f how)
 builtin N.setfield h (v ∷ f ∷ (x ∷ how)) = value (setfield_row h.judge v f x how)
 builtin N.swapfield h (v ∷ f ∷ (x ∷ how)) = value (swapfield_row h.judge v f x how)
 builtin N.replacefield h (v ∷ f ∷ (old ∷ (x ∷ how))) = value (replacefield_row h.judge v f old x how)
 builtin N.setfieldonce h (v ∷ f ∷ (x ∷ how)) = value (setfieldonce_row h.judge v f x how)
-builtin N.isdefined h (def t m ∷ f ∷ _) = value (cond (alike K.Module t) (isdefinedglobal_row h.world (def t m) f) (isdefined_row (def t m) f))
+builtin N.isdefined h (def t m ∷ f ∷ _) = value (cond (alike K.Module t) (isdefinedglobal_row h.world (def t m) f []) (isdefined_row (def t m) f))
 builtin N.isdefined h (v ∷ f ∷ _) = value (isdefined_row v f)
 builtin N.memorynew h (t ∷ n ∷ []) = value (memorynew_row t n)
 builtin N.memoryrefnew h vs = value (memoryrefnew_row vs)
@@ -330,13 +357,13 @@ builtin N.memoryrefreplace h (m ∷ old ∷ (v ∷ (order ∷ _))) = value (memo
 builtin N.memoryrefsetonce h (m ∷ v ∷ (order ∷ _)) = value (memoryrefsetonce_row h.judge m v order)
 builtin N.memoryrefunset h (m ∷ order ∷ _) = value (memoryrefunset_row m order)
 builtin N.memoryref_isassigned h (m ∷ order ∷ _) = value (isassigned_row m order)
-builtin N.getglobal h (m ∷ x ∷ _) = value (getglobal_row h.world m x)
-builtin N.setglobal h (m ∷ x ∷ (v ∷ _)) = value (setglobal_row h.judge h.world m x v)
+builtin N.getglobal h (m ∷ x ∷ how) = value (getglobal_row h.world m x how)
+builtin N.setglobal h (m ∷ x ∷ (v ∷ how)) = value (setglobal_row h.judge h.world m x v how)
 builtin N.swapglobal h (m ∷ x ∷ (v ∷ _)) = value (swapglobal_row h.judge h.world m x v)
 builtin N.replaceglobal h (m ∷ x ∷ (old ∷ (v ∷ _))) = value (replaceglobal_row h.judge h.world m x old v)
 builtin N.setglobalonce h (m ∷ x ∷ (v ∷ _)) = value (setglobalonce_row h.judge h.world m x v)
 builtin N.modifyglobal h (m ∷ x ∷ (op ∷ (v ∷ _))) = give (calls K.modify_global (m ∷ (x ∷ (op ∷ (v ∷ [])))) h.world)
-builtin N.isdefinedglobal h (m ∷ x ∷ _) = value (isdefinedglobal_row h.world m x)
+builtin N.isdefinedglobal h (m ∷ x ∷ how) = value (isdefinedglobal_row h.world m x how)
 builtin N.get_binding_type h (m ∷ x ∷ []) = value (binding_type_row h.world m x)
 builtin N.declare_global h (m ∷ x ∷ (s ∷ [])) = value (declare_global_row m x s none)
 builtin N.declare_global h (m ∷ x ∷ (s ∷ (t ∷ []))) = need_type "declare_global" t (λ u. value (declare_global_row m x s (some u)))
@@ -411,6 +438,9 @@ abbrev pub run_call : Here → Val → List Val → Do Next
 run_call h f vs = do
   D ← definitions
   elim (intrinsic_of f) [
-      some i ↦ run_intrinsic i h vs
-    | none ↦ elim (builtin_of D f) [ some b ↦ builtin b h vs | none ↦ dispatch h f vs ]
+      some i ↦ let (lo, hi) = operands i in with_count (bytes "intrinsic_call") lo hi (len vs) (run_intrinsic i h vs)
+    | none ↦ elim (builtin_of D f) [
+      some b ↦ let (lo, hi) = arity b in with_count (builtin_name b) lo hi (len vs) (builtin b h vs)
+    | none ↦ dispatch h f vs
+    ]
     ]

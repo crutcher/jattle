@@ -3,7 +3,7 @@
 from Prim.Native.Nat use ℕ, ◌+◌
 from Prim.Native.String use String
 from native.Bool use eqb
-from std.Bool use Bool, cond, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
@@ -17,8 +17,8 @@ from julia.State use
 from julia.Lists use len, or_else, same, upto
 from julia.Verbs use Do, cell, definitions, give, ◌>>=◌
 from julia.Types use alike, field_names, given, place_of, tys_of
-from julia.Rows use nonsense, not_yet
-from julia.Memory use read_cells
+from julia.Rows use not_yet, undefined_behavior
+from julia.Memory use read_cells, read_text
 from julia.Fields use VOID
 
 abbrev pub is : Text → String → Bool
@@ -28,17 +28,17 @@ is x s = same x (bytes s)
 
 abbrev pub items_from : Option Cell → Option Cell → Do (List Cell)
 items_from (some (some (item t m i))) (some (some (struct u (more (bits v n) e)))) = read_cells m i n
-items_from a b = nonsense "an array without elements"
+items_from a b = undefined_behavior "an array without elements"
 
 -- the elements of a `Vector`
 abbrev pub items : Val → Do (List Cell)
 items (ref t r) = do a ← cell r 0; b ← cell r 1; items_from a b
-items v = nonsense "a list that is no array"
+items v = undefined_behavior "a list that is no array"
 
 abbrev pub values : List Cell → Do (List Val)
 values [] = give []
 values (some v ∷ cs) = do vs ← values cs; give (v ∷ vs)
-values (none ∷ cs) = nonsense "code with a hole in it"
+values (none ∷ cs) = undefined_behavior "code with a hole in it"
 
 pub record Expression : Type 0 where
   pub head : Text
@@ -46,11 +46,11 @@ pub record Expression : Type 0 where
 
 abbrev pub head_from : Option Cell → Do Text
 head_from (some (some (sym x))) = give x
-head_from c = nonsense "an `Expr` without a head"
+head_from c = undefined_behavior "an `Expr` without a head"
 
 abbrev pub value_from : Option Cell → Do Val
 value_from (some (some v)) = give v
-value_from c = nonsense "a part of some code that isn't there"
+value_from c = undefined_behavior "a part of some code that isn't there"
 
 abbrev pub expression : Ref → Do Expression
 expression r = do
@@ -77,11 +77,11 @@ static_from e = elim e.args [
 
 abbrev pub named_global : Vals → Do Arg
 named_global (more (def t m) (more (sym x) vs)) = give (global m x)
-named_global vs = nonsense "a `GlobalRef` to nothing"
+named_global vs = undefined_behavior "a `GlobalRef` to nothing"
 
 abbrev pub only_one : Vals → Do Arg
 only_one (more v vs) = give (lit v)
-only_one vs = nonsense "an empty `QuoteNode`"
+only_one vs = undefined_behavior "an empty `QuoteNode`"
 
 abbrev pub arg_of : Val → Do Arg
 arg_of (struct t vs) =
@@ -103,17 +103,33 @@ abbrev pub foreign_named : Text → List (Text × Foreign) → Foreign
 foreign_named x [] = N.other x
 foreign_named x ((y, f) ∷ l) = cond (same x y) f (foreign_named x l)
 
--- A C function's name: a symbol, or that and a library, which we drop: rc1's names are enough to tell them apart.
+-- Does a library's name begin as one of those that come with rc1? Their functions have names of their own, so ours need no library.
+abbrev pub begins : Text → Text → Bool
+begins [] y = true
+begins (a ∷ x) [] = false
+begins (a ∷ x) (b ∷ y) = eqb a b && begins x y
+
+abbrev pub from_rc1 : Text → Bool
+from_rc1 x = begins (bytes "libjulia") x || begins (bytes "libgmp") x || begins (bytes "libmpfr") x || begins (bytes "libpcre2") x
+  || begins (bytes "libopenlibm") x || begins (bytes "libutf8proc") x || begins (bytes "libc") x || begins (bytes "libm") x
+
+abbrev pub of_library : List Val → Do Arg → Do Arg
+of_library (sym y ∷ []) go = cond (from_rc1 y) go (not_yet "a C function of a library that isn't Julia's")
+of_library (ref t r ∷ []) go = cond (alike K.String t) (do y ← read_text r; cond (from_rc1 y) go (not_yet "a C function of a library that isn't Julia's")) (not_yet "a C function of a library that a program names")
+of_library [] go = go
+of_library _ go = not_yet "a C function of a library that a program names"
+
+-- A C function's name: a symbol, or that and a library.
 abbrev pub c_function : Val → Do Arg
-c_function (struct t (more (sym x) vs)) = give (lit (ptr VOID (entry (foreign_named x foreigns)) 0))
+c_function (struct t (more (sym x) vs)) = of_library (given vs) (give (lit (ptr VOID (entry (foreign_named x foreigns)) 0)))
 c_function (sym x) = give (lit (ptr VOID (entry (foreign_named x foreigns)) 0))
 c_function (ref t r) = cond (alike K.Expr t)
-  (do e ← expression r; elim e.args [ v ∷ _ ↦ c_named v | _ ↦ nonsense "a C function without a name" ])
-  (nonsense "a C function without a name")
+  (do e ← expression r; elim e.args [ v ∷ _ ↦ c_named v | _ ↦ undefined_behavior "a C function without a name" ])
+  (undefined_behavior "a C function without a name")
   where
     c_named : Val → Do Arg
-    c_named (struct t (more (sym x) vs)) = give (lit (ptr VOID (entry (foreign_named x foreigns)) 0))
-    c_named v = nonsense "a C function without a name"
+    c_named (struct t (more (sym x) vs)) = of_library (given vs) (give (lit (ptr VOID (entry (foreign_named x foreigns)) 0)))
+    c_named v = undefined_behavior "a C function without a name"
 c_function v = arg_of v
 
 abbrev pub type_of : Val → Ty
@@ -129,15 +145,15 @@ c_call (f ∷ (t ∷ (ts ∷ (n ∷ (how ∷ vs))))) = do
   g ← c_function f
   as_ ← args_of (upto (len (types_of ts)) vs)
   give (ccall g (type_of t) (types_of ts) as_)
-c_call vs = nonsense "a `foreigncall` without its parts"
+c_call vs = undefined_behavior "a `foreigncall` without its parts"
 
 abbrev pub one_arg : List Val → (Arg → Rhs) → Do Rhs
 one_arg (v ∷ vs) f = do a ← arg_of v; give (f a)
-one_arg [] f = nonsense "an expression without an argument"
+one_arg [] f = undefined_behavior "an expression without an argument"
 
 abbrev pub two_args : List Val → Do Rhs
 two_args (v ∷ (w ∷ vs)) = do a ← arg_of v; b ← arg_of w; give (splatnew a b)
-two_args vs = nonsense "`splatnew` without two arguments"
+two_args vs = undefined_behavior "`splatnew` without two arguments"
 
 abbrev pub all_args : List Val → (List Arg → Rhs) → Do Rhs
 all_args vs f = do as_ ← args_of vs; give (f as_)
@@ -176,21 +192,21 @@ abbrev pub expression_stmt : Val → Expression → Do Stmt
 expression_stmt v e =
   cond (is e.head "=") (elim e.args [
       struct t vs ∷ (w ∷ _) ↦ do r ← rhs_of w; give (assign (first_number vs) r)
-    | _ ↦ nonsense "an assignment to no slot"
+    | _ ↦ undefined_behavior "an assignment to no slot"
     ])
   (cond (is e.head "leave") (give (leave (not_nothing e.args)))
-  (cond (is e.head "pop_exception") (elim e.args [ struct t vs ∷ _ ↦ give (pop_exception (first_number vs)) | _ ↦ nonsense "`pop_exception` of nothing" ])
+  (cond (is e.head "pop_exception") (elim e.args [ struct t vs ∷ _ ↦ give (pop_exception (first_number vs)) | _ ↦ undefined_behavior "`pop_exception` of nothing" ])
   (cond (is e.head "latestworld") (give latestworld)
   (cond (no_meaning e.head) (give skip)
   (do r ← expression_rhs e; give (eval r))))))
 
 abbrev pub branch_of : Vals → Do Stmt
 branch_of (more c (more (bits t n) vs)) = do a ← arg_of c; give (gotoifnot a n)
-branch_of vs = nonsense "a branch without a target"
+branch_of vs = undefined_behavior "a branch without a target"
 
 abbrev pub return_of : Vals → Do Stmt
 return_of (more v vs) = do a ← arg_of v; give (return a)
-return_of vs = nonsense "a statement that can't be reached"
+return_of vs = undefined_behavior "a statement that can't be reached"
 
 abbrev pub enter_of : Vals → Do Stmt
 enter_of (more (bits t n) (more s vs)) = do a ← arg_of s; give (enter n (some a))
@@ -198,7 +214,7 @@ enter_of vs = give (enter (first_number vs) none)
 
 abbrev pub newvar_of : Vals → Do Stmt
 newvar_of (more (struct t vs) rest) = give (newvar (first_number vs))
-newvar_of vs = nonsense "a `NewvarNode` of no slot"
+newvar_of vs = undefined_behavior "a `NewvarNode` of no slot"
 
 abbrev pub stmt_of : Val → Do Stmt
 stmt_of (struct t vs) =

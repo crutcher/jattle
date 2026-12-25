@@ -3,7 +3,7 @@
 from Prim.Native.Nat use ℕ, suc, zero
 from Prim.Native.String use String
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
@@ -15,7 +15,7 @@ from julia.Lists use from, join, nth, or_else, same, upto
 from julia.Maps use same_ref
 from julia.Verbs use Do, cell, defines, definitions, give, new, stop, throw, write, ◌>>=◌, ◌>>◌
 from julia.Types use alike, looked_up, pack, same_ty, same_val
-from julia.Rows use Judge, bool, complain, int, settle, type_error, unit
+from julia.Rows use Judge, bool, complain, int, settle, type_error, unit, with_order
 from julia.Memory use egal
 
 pub data Found : Type 0 where
@@ -127,11 +127,37 @@ named_in who (def t m) (sym x) go = cond (alike K.Module t) (go m x) (type_error
 named_in who (def t m) v go = type_error who "" K.Symbol v
 named_in who v x go = type_error who "" K.Module v
 
-abbrev pub getglobal_row : ℕ → Val → Val → Do Val
-getglobal_row w m x = named_in "getglobal" m x (λ n y. read_global w n y)
+-- the order that a global is read or written with, if one is given: it has to be an atomic one
+abbrev pub in_order_of : Bool → Bool → String → List Val → {A : Type 0} → Do A → Do A
+in_order_of reads writes said [] go = go
+in_order_of reads writes said (o ∷ os) go = with_order reads writes o
+  (elim o [ sym x ↦ cond (same x (bytes "not_atomic")) (complain K.ConcurrencyViolationError (bytes said)) go | _ ↦ go ])
 
-abbrev pub isdefinedglobal_row : ℕ → Val → Val → Do Val
-isdefinedglobal_row w m x = named_in "isdefined" m x (λ n y. do there ← is_defined w n y; give (bool there))
+abbrev pub getglobal_row : ℕ → Val → Val → List Val → Do Val
+getglobal_row w m x how = in_order_of true false "getglobal: module binding cannot be read non-atomically" how (named_in "getglobal" m x (λ n y. read_global w n y))
+
+abbrev pub is_import : Option Meaning → Bool
+is_import (some (imported k y b)) = true
+is_import (some m) = false
+is_import none = true
+
+-- `imports`: does a name that another module gives count?
+abbrev pub isdefinedglobal_row : ℕ → Val → Val → List Val → Do Val
+isdefinedglobal_row w m x how = elim how [
+    [] ↦ asked true
+  | i ∷ os ↦ elim i [
+      bits t n ↦ cond (alike K.Bool t) (in_order_of true false "isdefined: module binding cannot be accessed non-atomically" os (asked (eqb n 1))) wrong
+    | _ ↦ wrong
+    ]
+  ]
+  where
+    asked : Bool → Do Val
+    asked imports = named_in "isdefined" m x (λ n y. do
+      D ← definitions
+      there ← is_defined w n y
+      give (bool (there && (imports || not (is_import (own n y (upto w D.events)))))))
+    wrong : Do Val
+    wrong = type_error "isdefined" "" K.Bool (elim how [ i ∷ os ↦ i | [] ↦ m ])
 
 abbrev pub binding_type_row : ℕ → Val → Val → Do Val
 binding_type_row w m x = named_in "get_binding_type" m x (λ n y. do
@@ -172,8 +198,8 @@ writable who J w m x v = named_in who m x (λ n y. do
       ]
     ])
 
-abbrev pub setglobal_row : Judge → ℕ → Val → Val → Val → Do Val
-setglobal_row J w m x v = do
+abbrev pub setglobal_row : Judge → ℕ → Val → Val → Val → List Val → Do Val
+setglobal_row J w m x v how = in_order_of false true "setglobal!: module binding cannot be written non-atomically" how do
   c ← writable "setglobal!" J w m x v
   write c.0 0 (some v)
   give v

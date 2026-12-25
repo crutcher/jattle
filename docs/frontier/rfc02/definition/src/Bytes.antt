@@ -4,8 +4,8 @@ from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from julia.State use Cell, Defs, Ty, Val, bits, nowhere, plain, primitive, ptr, struct
-from julia.Lists use if_some, then_some
-from julia.Types use alike, decl, field_types, is_named, pack, unpack
+from julia.Lists use if_some, nth, then_some
+from julia.Types use alike, decl, field_types, is_named, members, pack, same_ty, typeof, unpack
 from julia.Layout use DEEP, Layout, every_one, lay, layout_of, placed
 use julia.Known as K
 
@@ -30,19 +30,24 @@ of_byte_list (b ∷ bs) = b + of_byte_list bs * 256
 
 -- ---- From a value to its bytes. None: it has no bytes that a program may see, such as a reference to an object
 
--- the fields' numbers, each at its place; `f` gives a field's own
-abbrev pub sum_fields : (Val → Option ℕ) → List (ℕ × Layout) → List Cell → Option ℕ
-sum_fields f [] vs = some 0
-sum_fields f (p ∷ ps) [] = none
-sum_fields f (p ∷ ps) (none ∷ vs) = none
-sum_fields f (p ∷ ps) (some v ∷ vs) = then_some (f v) (λ x. if_some (sum_fields f ps vs) (λ rest. shifted p.0 x + rest))
+-- the place of a type among a union's members
+abbrev pub member_of : List Ty → Ty → ℕ
+member_of [] t = 0
+member_of (u ∷ us) t = cond (same_ty u t) 0 (suc (member_of us t))
+
+-- The fields' numbers, each at its place; `f` gives a field's own. After a union stands a byte that says which of its members is there.
+abbrev pub sum_fields : (Val → Option ℕ) → List Ty → List (ℕ × Layout) → List Cell → Option ℕ
+sum_fields f ts [] vs = some 0
+sum_fields f (t ∷ ts) (p ∷ ps) (some v ∷ vs) = then_some (f v) (λ x. if_some (sum_fields f ts ps vs) (λ rest.
+  shifted p.0 x + cond p.1.tagged (shifted (p.0 + p.1.size) (member_of (members t []) (typeof v))) 0 + rest))
+sum_fields f ts ps vs = none
 
 abbrev pub to_number_in : ℕ → Defs → Val → Option ℕ
 to_number_in zero D v = none
 to_number_in (suc n) D (bits t x) = some x
 to_number_in (suc n) D (ptr t nowhere x) = some x
 to_number_in (suc n) D (struct t vs) =
-  then_some (every_one (lay DEEP D) (field_types D t)) (λ ls. sum_fields (to_number_in n D) (placed ls 0).0 (unpack vs))
+  then_some (every_one (lay DEEP D) (field_types D t)) (λ ls. sum_fields (to_number_in n D) (field_types D t) (placed ls 0).0 (unpack vs))
 to_number_in (suc n) D _ = none
 
 abbrev pub to_number : Defs → Val → Option ℕ
@@ -57,7 +62,9 @@ is_pointer t = is_named K.Ptr′ t || alike K.Cstring t || alike K.Cwstring t
 abbrev pub fields_of : (Ty → ℕ → Option Val) → List Ty → List (ℕ × Layout) → ℕ → Option (List Val)
 fields_of f [] ps x = some []
 fields_of f (t ∷ ts) [] x = none
-fields_of f (t ∷ ts) (p ∷ ps) x = then_some (f t (cut p.0 p.1.size x)) (λ v. if_some (fields_of f ts ps x) (λ vs. v ∷ vs))
+fields_of f (t ∷ ts) (p ∷ ps) x =
+  then_some (cond p.1.tagged (nth (members t []) (cut (p.0 + p.1.size) 1 x)) (some t)) (λ u.
+  then_some (f u (cut p.0 p.1.size x)) (λ v. if_some (fields_of f ts ps x) (λ vs. v ∷ vs)))
 
 abbrev pub of_number_in : ℕ → Defs → Ty → ℕ → Option Val
 of_number_in zero D t x = none
@@ -71,6 +78,9 @@ of_number_in (suc n) D t x = cond (is_pointer t) (some (ptr t nowhere x)) (then_
 abbrev pub of_number : Defs → Ty → ℕ → Option Val
 of_number D t x = of_number_in DEEP D t x
 
--- What a new cell of this type holds: zero bytes if it's plain, and nothing if it's a reference.
+-- What a new cell of this type holds: zero bytes if it's plain, which is the first member if it's a union; and nothing if it's a reference.
 abbrev pub fresh : Defs → Ty → Cell
-fresh D t = elim (layout_of D t) [ some l ↦ cond (l.inline && not l.pointers && not l.tagged) (of_number D t 0) none | none ↦ none ]
+fresh D t = elim (layout_of D t) [
+    some l ↦ cond (l.inline && not l.pointers) (then_some (cond l.tagged (nth (members t []) 0) (some t)) (λ u. of_number D u 0)) none
+  | none ↦ none
+  ]

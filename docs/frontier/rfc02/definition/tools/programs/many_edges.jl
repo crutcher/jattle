@@ -1,0 +1,45 @@
+# What two red teams found: programs at the edge, where the definition once gave another answer than Julia without a word.
+mutable struct M; n::Int; const c::Int; s::Any; M(n) = new(n, 2 * n); end
+struct W2; a::Int8; b::Tuple{Int8, Any}; end
+struct U3; a::Union{Int32, Nothing}; b::Int8; end
+struct P{T}; x::T; y::T; end
+g71::Int = 5
+h72(::Vector{Union{S, T}}) where {S, T} = 1
+h72(::Vector{Union{A, B}}) where {A, B} = 2
+S(x) = Tuple(codeunits(x))
+E(f) = try; f(); catch e; typeof(e); end
+t001() = Vector{Union{Int, Nothing}}(undef, 2)[1]
+t002() = isassigned(Vector{Union{Int, Nothing}}(undef, 2), 1), isassigned(Vector{Any}(undef, 2), 1)
+t003() = isdefinedglobal(Main, :sin, false), isdefinedglobal(Main, :sin), isdefinedglobal(Main, :g71, false)
+t004() = E(() -> Core.getglobal(Main, :g71, :not_atomic)), E(() -> Core.setglobal!(Main, :g71, 6, :not_atomic))
+t005() = E(() -> getfield((1, 2), 0x01)), E(() -> getfield((1, 2), Int32(1))), E(() -> getfield((1, 2), true))
+t006() = E(() -> Core.Intrinsics.add_int(1, 0x01)), E(() -> Core.Intrinsics.slt_int(1, 0x01)), E(() -> Core.Intrinsics.and_int(true, 1))
+t007() = E(() -> Core.bitcast(UInt8, 300)), E(() -> Core.bitcast(Int, 0x01)), E(() -> Core.bitcast(Float64, 1))
+t008() = Core.bitcast(Bool, 0x02), Core.bitcast(Bool, 0x03), Core.bitcast(UInt8, true)
+t009() = E(rethrow)
+t010() = (v = [1, 2, 3]; GC.@preserve v (p = pointer(v); unsafe_load(Ptr{Int}(UInt(p) + 8))))
+t011() = E(() -> fieldoffset(P{Int}, 3)), fieldoffset(P{Int}, 2)
+t012() = (m = Memory{Int}(undef, 1); m[1] = 5; r = memoryref(m, 1); Core.memoryrefunset!(r, :not_atomic, true); m[1])
+t013() = (v = Union{Int32, Nothing}[Int32(7), nothing]; GC.@preserve v (p = Ptr{UInt8}(pointer(v)); (unsafe_load(p), unsafe_load(p, 9), unsafe_load(p, 10))))
+t014() = sizeof(W2), sizeof(U3), fieldoffset(W2, 2), fieldoffset(U3, 2)
+t015() = (a = GC.enable(false); b = GC.enable(true); c = GC.enable(true); (a, b, c))
+t016() = (r = Ref{Int64}(-1); Base.gc_bytes(r); r[] >= 0)
+t017() = E(() -> Symbol("a\0b")), Symbol("a", 1)
+t018() = E(() -> ccall((:strlen, "nosuchlib"), Csize_t, (Cstring,), "abc"))
+t019() = length(methods(h72).ms) isa Int, h72(Union{Int, String}[1])
+t020() = (m = which(h72, (Vector{Union{Int, String}},)); (m.name, m.nargs, m.isva, nameof(m.module)))
+t021() = (r = Ref(U3(Int32(3), Int8(4))); GC.@preserve r (p = Ptr{UInt8}(pointer_from_objref(r)); (unsafe_load(p), unsafe_load(p, 5), unsafe_load(p, 6))))
+t022() = E(() -> Core.Intrinsics.not_int(1.5)), E(() -> Core.Intrinsics.sext_int(Int8, 1)), E(() -> Core.Intrinsics.trunc_int(Int64, 0x01))
+t023() = E(() -> isdefined(1, 1.5)), E(() -> nfields(1, 2)), E(() -> Core.sizeof(Any)), E(() -> tuple()[1])
+t024() = E(() -> setfield!(M(1), :c, 3)), E(() -> setfield!((1, 2), 1, 3)), E(() -> setfield!(M(1), :n, 1.5)), E(() -> M(1).s)
+t025() = E(() -> Array{Int, 1, 2}), E(() -> Rational{String}), E(() -> Array{Int, "a"}), E(() -> Union{1})
+t026() = (x = Ref(1.0); GC.@preserve x (p = Ptr{Int}(pointer_from_objref(x)); unsafe_store!(p, 0)); x[] === 0.0)
+t027() = (try; Rational{String}; catch e; (e.func, S(e.context), e.expected isa TypeVar, e.got); end)
+t028() = (try; Array{Int, 1, 2}; catch e; S(e.msg); end)
+t029() = E(() -> Core._apply_iterate(iterate, +, 1:3, nothing)), E(() -> throw(1)), E(() -> Core.throw_methoderror(sin))
+t030() = E(() -> typeassert(1, 2)), E(() -> isa(1, 2)), E(() -> Core.ifelse(1, 2, 3)), E(() -> (1 ? 2 : 3))
+t031() = E(() -> Core.apply_type(Vector)), E(() -> Core.svec(1)[2]), E(() -> Core._svec_ref(Core.svec(1), 2))
+t032() = E(() -> Vector{Int}(undef, -1)), E(() -> Memory{Int}(undef, -1)), E(() -> memoryref(Memory{Int}(undef, 2), 4)), E(() -> memoryref(Memory{Int}(undef, 2), 3)[])
+t033() = E(() -> fieldtype(P{Int}, 3)), E(() -> fieldtype(Int, 1)), fieldtype(P, 1), E(() -> fieldtype(Union{P{Int}, Ref{Int}}, 1))
+t034() = (Core.Intrinsics.shl_int(1, 64), Core.Intrinsics.ashr_int(-1, 200), Core.Intrinsics.lshr_int(-1, 64), 1 << 64, -1 >> 200)
+t035() = E(() -> div(typemin(Int), -1)), E(() -> div(1, 0)), E(() -> rem(1, 0)), rem(typemin(Int), -1), E(() -> Core.checked_neg(typemin(Int)))

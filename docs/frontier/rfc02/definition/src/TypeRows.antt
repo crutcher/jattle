@@ -1,7 +1,7 @@
 -- Rows about types: `isa`, `<:`, `typeassert`, `apply_type`, `fieldtype`, `sizeof`, and those that only put values together.
-from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from Prim.Native.String use String
-from native.Bool use eqb, ltb
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -13,11 +13,11 @@ from julia.State use
 from julia.Lists use each, join, len, nth, same
 from julia.Verbs use Do, definitions, give, new, throw, ◌>>=◌
 from julia.Types use
-    alike, decl, field_names, field_types, given, is_named, looked_up, lower, members, open_ty, pack, place_of, put_ty, same_ty, spread,
-    typeof, union_of, upper, var_name, var_ref
+    alike, decl, field_names, field_types, given, is_named, kind_of, looked_up, lower, members, open_ty, pack, place_of, put_ty, same_ty,
+    spread, typeof, under_one, union_of, upper, var_name, var_ref
 from julia.Layout use element, is_bits, layout_of, stride
 from julia.Rows use
-    Judge, bool, complain, int, not_yet, nonsense, out_of_bounds, settle, tuple_of, type_error
+    Judge, bool, can't_happen, complain, decimal, int, not_yet, out_of_bounds, settle, tuple_of, type_error
 from julia.Fields use elements
 
 -- `Type`, as a program writes it. Its variable's name is never compared with that of an object, so it may be the main task's.
@@ -216,12 +216,6 @@ bad_param who which expected got = do
   s ← new K.String (len which + 9) (join (each (λ b. some (bits K.UInt8 b)) which) (some (bits K.UInt8 0) ∷ []))
   throw (struct K.TypeError (pack (sym who ∷ ref K.String s ∷ typ expected ∷ got ∷ [])))
 
-abbrev pub digits : ℕ → ℕ → Text → Text
-digits zero n x = x
-digits (suc k) n x = cond (ltb n 10) ((48 + n) ∷ x) (digits k (n / 10) ((48 + n % 10) ∷ x))
-abbrev pub decimal : ℕ → Text
-decimal n = digits 40 n []
-
 abbrev pub unfit : Defs → List Val → Option Val
 unfit D [] = none
 unfit D (p ∷ ps) = cond (fit_param D p) (unfit D ps) (some p)
@@ -293,7 +287,7 @@ apply_type_row J (typ (every v t) ∷ vs) = do
 apply_type_row J (typ (vararg t) ∷ (v ∷ [])) = give (typ (cond (alike K.Any t) (vararg (the_type v)) (varargs t v)))
 apply_type_row J (typ (vararg t) ∷ (v ∷ (n ∷ []))) = give (typ (varargs (the_type v) n))
 apply_type_row J (v ∷ vs) = type_error "Type{...} expression" "" K.UnionAll v
-apply_type_row J [] = nonsense "apply_type of nothing"
+apply_type_row J [] = can't_happen "apply_type of nothing"
 
 -- ---- fieldtype
 
@@ -307,26 +301,40 @@ abbrev pub unwrapped : Ty → Ty
 unwrapped (vararg t) = t
 unwrapped t = t
 
-abbrev pub field_type_at : Ty → List Ty → Val → ℕ → Do Val
-field_type_at t us f i = elim (nth us i) [
-    some u ↦ give (typ (unwrapped u))
-  | none ↦ elim (last_vararg us) [ some w ↦ give (typ w) | none ↦ out_of_bounds (typ t) f ]
+-- `fieldtype(t, f)`. `strict`: a field that isn't there is an error; else it's `Union{}`, as one member of a union may have it.
+abbrev pub at_place : Defs → Bool → Ty → Val → ℕ → Do Ty
+at_place D strict t f i = elim (nth (field_types D t) i) [
+    some u ↦ give (unwrapped u)
+  | none ↦ elim (last_vararg (field_types D t)) [ some w ↦ give w | none ↦ cond strict (out_of_bounds (typ t) f) (give bottom) ]
   ]
 
-abbrev pub fieldtype_row : Val → Val → Do Val
-fieldtype_row (typ (named n ps)) (bits u zero) = out_of_bounds (typ (named n ps)) (bits u zero)
-fieldtype_row (typ (named n ps)) (bits u (suc i)) = do
-  D ← definitions
-  field_type_at (named n ps) (field_types D (named n ps)) (bits u (suc i)) i
-fieldtype_row (typ (named n ps)) (sym x) = do
-  D ← definitions
-  elim (place_of x (field_names D (named n ps)) 0) [
-      some i ↦ field_type_at (named n ps) (field_types D (named n ps)) (sym x) i
-    | none ↦ throw (struct K.FieldError (pack (typ (named n ps) ∷ sym x ∷ [])))
-    ]
-fieldtype_row (typ (every v t)) f = not_yet "fieldtype of a type with a `where`"
-fieldtype_row (typ (union a b)) f = not_yet "fieldtype of a union"
-fieldtype_row t f = type_error "fieldtype" "" K.DataType t
+abbrev pub own_field : Defs → Bool → Ty → Val → Do Ty
+own_field D strict t (sym x) = elim (place_of x (field_names D t) 0) [
+    some i ↦ at_place D strict t (sym x) i
+  | none ↦ cond strict (throw (struct K.FieldError (pack (typ t ∷ sym x ∷ [])))) (give bottom)
+  ]
+own_field D strict t (bits u i) = cond (not (alike K.Int64 u)) (type_error "fieldtype" "" K.Symbol (bits u i))
+  (cond (eqb i 0 || leb (2 ^ 63) i) (cond strict (out_of_bounds (typ t) (bits u i)) (give bottom)) (at_place D strict t (bits u i) (i - 1)))
+own_field D strict t f = type_error "fieldtype" "" K.Symbol f
+
+abbrev pub fieldtype_in : ℕ → Judge → Defs → Bool → Ty → Val → Do Ty
+fieldtype_in zero J D strict t f = not_yet "fieldtype of a type nested so deep"
+fieldtype_in (suc n) J D strict (every v t) f = do u ← fieldtype_in n J D strict t f; give (under_one v u)
+fieldtype_in (suc n) J D strict (only (typ x)) f = fieldtype_in n J D strict (kind_of x) f
+fieldtype_in (suc n) J D strict (union a b) f = do
+  x ← of_member a (fieldtype_in n J D false a f)
+  y ← of_member b (fieldtype_in n J D false b f)
+  cond (strict && same_ty x bottom && same_ty y bottom) (do u ← fieldtype_in n J D true a f; fieldtype_in n J D true b f) (united J D (x ∷ (y ∷ [])))
+  where
+    of_member : Ty → Do Ty → Do Ty
+    of_member (type z) go = give bottom
+    of_member u go = go
+fieldtype_in (suc n) J D strict (named k ps) f = own_field D strict (named k ps) f
+fieldtype_in (suc n) J D strict t f = type_error "fieldtype" "" K.DataType (typ t)
+
+abbrev pub fieldtype_row : Judge → Val → List Val → Do Val
+fieldtype_row J (typ t) (f ∷ _) = do D ← definitions; u ← fieldtype_in 100 J D true t f; give (typ u)
+fieldtype_row J v fs = type_error "fieldtype" "" K.DataType v
 
 -- ---- sizeof
 
