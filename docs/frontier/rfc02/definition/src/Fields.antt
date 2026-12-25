@@ -2,7 +2,7 @@
 -- things that definitions made, an answer computed on the spot.
 from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌
 from Prim.Native.String use String
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -14,14 +14,16 @@ from julia.State use
 from julia.Lists use each, join, len, nth, or_else, same
 from julia.Verbs use Do, cell, definitions, give, head, new, throw, write, ◌>>=◌, ◌>>◌
 from julia.Types use
-    alike, decl, field_names, field_types, given, is_mutable, is_named, looked_up, pack, pack_cells, place_of, super_of, typeof, unpack, wrapper
+    alike, decl, field_names, field_types, given, is_mutable, is_named, isa_type, kind_of, looked_up, pack, pack_cells, place_of, super_of,
+    typeof, unpack, wrapper
 from julia.Layout use element, fields_placed, stride
 from julia.Flags use name_flags, type_flags
 from julia.Bytes use fresh
 from julia.Rows use
     Judge, bool, can't_happen, complain, int, not_yet, out_of_bounds, pointer_to, settle, svec, tuple_of, type_error, undefined_behavior,
-    undefined_reference, with_order
+    undefined_reference
 from julia.Maps use same_ref
+from julia.Orders use fitting, one_order, order_of, reading, refused, writing
 
 -- The type of a reference to a Memory's elements, and back: the same parameters.
 abbrev pub ref_type : Ty → Ty
@@ -48,7 +50,7 @@ is_memory t = is_named K.GenericMemory′ t
 -- Where a field is: by its name, or by its number from 1.
 abbrev pub index : Defs → Ty → Val → Option ℕ
 index D t (sym x) = place_of x (field_names D t) 0
-index D t (bits _ (suc n)) = some n
+index D t (bits _ (suc n)) = cond (ltb n (len (field_types D t))) (some n) none
 index D t _ = none
 
 abbrev pub no_field : {A : Type 0} → Ty → Val → Val → Do A
@@ -227,24 +229,10 @@ abbrev pub has_number : ℕ → List ℕ → Bool
 has_number n [] = false
 has_number n (m ∷ ms) = cond (eqb n m) true (has_number n ms)
 
--- Every order that an access asks for has to fit what it touches: `:not_atomic`, or none given, for a plain field, and any other for an
--- atomic one. What a program can see of the others is the same: with one thread moving at a time all are the strongest.
-abbrev pub fit_order : String → Bool → List Val → {A : Type 0} → Do A → Do A
-fit_order who atomic [] go = cond atomic (complain K.ConcurrencyViolationError (join (bytes who) (bytes ": atomic field cannot be accessed non-atomically"))) go
-fit_order who atomic (sym x ∷ orders) go = cond (same x (bytes "not_atomic"))
-  (cond atomic (complain K.ConcurrencyViolationError (join (bytes who) (bytes ": atomic field cannot be accessed non-atomically"))) go)
-  (cond atomic go (complain K.ConcurrencyViolationError (join (bytes who) (bytes ": non-atomic field cannot be accessed atomically"))))
-fit_order who atomic (_ ∷ orders) go = fit_order who atomic orders go
-
 abbrev pub is_atomic_field : Defs → Ty → ℕ → Bool
 is_atomic_field D t i = elim (decl D t) [ some d ↦ has_number i d.atomics | none ↦ false ]
 
--- reading an atomic field without naming an order is allowed
-abbrev pub fit_read : Bool → List Val → {A : Type 0} → Do A → Do A
-fit_read atomic (sym x ∷ _) go = fit_order "getfield" atomic (sym x ∷ []) go
-fit_read atomic _ go = go
-
--- a field is named by an `Int` or a symbol
+-- the field of a value that a number or a name means, or what Julia throws
 abbrev pub INDEX : Ty
 INDEX = union K.Int64 K.Symbol
 abbrev pub is_index : Val → Bool
@@ -252,16 +240,26 @@ is_index (sym x) = true
 is_index (bits t n) = alike K.Int64 t
 is_index v = false
 
+abbrev pub field_of : String → Defs → Val → Val → Do ℕ
+field_of who D v f = cond (is_index f) (elim (index D (typeof v) f) [ some i ↦ give i | none ↦ no_field (typeof v) v f ]) (type_error who "" INDEX f)
+
+-- after the field may stand an order, and after that whether to check bounds. An atomic field may be read without naming an order.
 abbrev pub getfield_row : Val → Val → List Val → Do Val
-getfield_row v f how = ordered how (cond (not (is_index f)) (type_error "getfield" "" INDEX f) (do
+getfield_row v f how = do
+  o ← elim how [
+      [] ↦ give none
+    | w ∷ ws ↦ cond (is_empty ws && has_type K.Bool w) (give none) (do n ← order_of "getfield" reading w; checked ws; give (some n))
+    ]
   D ← definitions
-  elim (index D (typeof v) f) [ none ↦ no_field (typeof v) v f | some i ↦ fit_read (is_atomic_field D (typeof v) i) how (getfield_at D v f i) ]))
+  i ← field_of "getfield" D v f
+  elim o [ some n ↦ fitting "getfield" "field" "accessed" (is_atomic_field D (typeof v) i) n | none ↦ give tt ]
+  getfield_at D v f i
   where
-    ordered : List Val → {A : Type 0} → Do A → Do A
-    ordered (sym x ∷ _) go = with_order true false (sym x) go
-    ordered (bits t n ∷ []) go = cond (alike K.Bool t) go (type_error "getfield" "" K.Symbol (bits t n))
-    ordered [] go = go
-    ordered (w ∷ _) go = type_error "getfield" "" K.Symbol w
+    has_type : Ty → Val → Bool
+    has_type t w = alike t (typeof w)
+    checked : List Val → Do (Unit {0})
+    checked [] = give tt
+    checked (w ∷ _) = cond (has_type K.Bool w) (give tt) (type_error "getfield" "" K.Bool w)
 
 -- ---- setfield! and isdefined
 
@@ -269,31 +267,41 @@ getfield_row v f how = ordered how (cond (not (is_index f)) (type_error "getfiel
 abbrev pub changed_message : String → String → Text → Text
 changed_message who before name = join (bytes who) (join (bytes before) (join name (bytes " cannot be changed")))
 
--- The one cell of `x.f` and the field's type, once it's sure that `v` may be put there.
-abbrev pub settable : String → Judge → Val → Val → Val → List Val → Do (Ref × ℕ × Ty)
-settable who J x f v how = cond (not (is_index f)) (type_error who "" INDEX f) (do
-  D ← definitions
-  elim (decl D (typeof x)) [
+abbrev pub changes : Decl → Bool
+changes d = elim d.kind [ mutable n ↦ true | _ ↦ false ]
+
+-- the field of a value that is to be changed
+abbrev pub changing : String → Defs → Val → Val → Do ℕ
+changing who D x f = cond (alike K.Module (typeof x)) (complain K.ErrorException (bytes "cannot assign variables in other modules"))
+  (elim (decl D (typeof x)) [
       none ↦ can't_happen "a type that nobody declared"
-    | some d ↦ elim (index D (typeof x) f) [
-        none ↦ no_field (typeof x) x f
-      | some i ↦ cond (has_number i d.consts)
+    | some d ↦ cond (not (changes d)) (complain K.ErrorException (changed_message who ": immutable struct of type " d.name)) (do
+        i ← field_of who D x f
+        cond (has_number i d.consts)
           (complain K.ErrorException (changed_message who ": const field ." (join (or_else (nth d.fields i) []) (join (bytes " of type ") d.name))))
-          (elim x [
-              ref t r ↦ elim (nth (field_types D t) i) [
-                none ↦ not_yet "a field without a type"
-              | some u ↦ cond (alike K.Method t) (not_yet "a change of a Method") (fit_order who (is_atomic_field D t i) how (do
-                  ok ← settle (J.sub D (looked_up v) u)
-                  cond ok (give (r, i, u)) (type_error who "" u v)))
-              ]
-            | _ ↦ complain K.ErrorException (changed_message who ": immutable struct of type " d.name)
-          ])
-      ]
+          (give i))
   ])
+
+-- The one cell of `x.f` and the field's type, once it's sure that `v` may be put there. `fits`: do the orders fit an atomic field, or another?
+abbrev pub settable : String → Judge → Val → Val → Val → (Bool → Do (Unit {0})) → Do (Ref × ℕ × Ty)
+settable who J x f v fits = do
+  D ← definitions
+  i ← changing who D x f
+  fits (is_atomic_field D (typeof x) i)
+  elim x [
+      ref t r ↦ cond (alike K.Method t) (not_yet "a change of a Method") (elim (nth (field_types D t) i) [
+        none ↦ can't_happen "a field without a type"
+      | some u ↦ do
+          ok ← settle (J.sub D (isa_type v) u)
+          cond ok (give (r, i, u)) (type_error who "" u v)
+      ])
+    | _ ↦ not_yet "a change of a type's own fields"
+    ]
 
 abbrev pub setfield_row : Judge → Val → Val → Val → List Val → Do Val
 setfield_row J x f v how = do
-  c ← settable "setfield!" J x f v how
+  n ← one_order "setfield!" writing 0 how
+  c ← settable "setfield!" J x f v (λ a. fitting "setfield!" "field" "written" a n)
   write c.0 c.1 (some v)
   give v
 
@@ -301,17 +309,31 @@ abbrev pub filled : Option Cell → Val
 filled (some (some v)) = bool true
 filled _ = bool false
 
-abbrev pub isdefined_row : Val → Val → Do Val
-isdefined_row v f = cond (not (is_index f)) (type_error "isdefined" "" K.Symbol f) (do
+-- which fields of a type, or of its name, are ever without a value
+abbrev pub type_has : Defs → Ty → Text → Do Val
+type_has D (named n ps) x = cond (is x "instance") (cond (eqb n K.GenericMemory′) (not_yet "the instance of a Memory type") (give (bool (elim (decl D (named n ps)) [
+    some d ↦ elim d.kind [ plain k ↦ is_empty (field_types D (named n ps)) | _ ↦ false ]
+  | none ↦ false
+  ])))) (give (bool true))
+type_has D (vararg t) x = give (bool (is x "T"))
+type_has D t x = give (bool true)
+
+abbrev pub isdefined_row : Val → Val → List Val → Do Val
+isdefined_row v f how = do
+  o ← elim how [ [] ↦ give none | w ∷ _ ↦ do n ← order_of "isdefined" reading w; give (some n) ]
   D ← definitions
-  elim (index D (typeof v) f) [
-      none ↦ give (bool false)
-    | some i ↦ elim v [
-        struct t vs ↦ give (filled (nth (unpack vs) i))
-      | ref t r ↦ cond (is_memory t) (give (bool true)) (cond (alike K.Method t) (not_yet "which fields of a Method are set") (do c ← cell r i; give (filled c)))
-      | _ ↦ give (bool true)
-      ]
-  ])
+  cond (not (is_index f)) (type_error "isdefined" "" K.Symbol f) (elim (index D (typeof v) f) [
+      none ↦ elim o [ some n ↦ refused (bytes "isdefined: atomic ordering cannot be specified for nonexistent field") | none ↦ give (bool false) ]
+    | some i ↦ do
+        elim o [ some n ↦ fitting "isdefined" "field" "accessed" (is_atomic_field D (typeof v) i) n | none ↦ give tt ]
+        elim v [
+            struct t vs ↦ give (filled (nth (unpack vs) i))
+          | ref t r ↦ cond (is_memory t) (give (bool true)) (cond (alike K.Method t) (not_yet "which fields of a Method are set") (do c ← cell r i; give (filled c)))
+          | typ t ↦ type_has D t (name_at D (kind_of t) i)
+          | def t n ↦ give (bool (not (is (name_at D t i) "partial" || is (name_at D t i) "Typeofwrapper")))
+          | _ ↦ give (bool true)
+          ]
+    ])
 
 abbrev pub nfields_row : Val → Do Val
 nfields_row v = do
@@ -325,7 +347,7 @@ abbrev pub all_fit : Judge → Defs → List Ty → List Val → Do Bool
 all_fit J D ts [] = give true
 all_fit J D [] (v ∷ vs) = give false
 all_fit J D (t ∷ ts) (v ∷ vs) = do
-  ok ← settle (J.sub D (looked_up v) t)
+  ok ← settle (J.sub D (isa_type v) t)
   cond ok (all_fit J D ts vs) (type_error "new" "" t v)
 
 -- The fields left out: nothing where that can be seen, and zero bytes where the field is plain.

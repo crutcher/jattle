@@ -18,6 +18,12 @@ for (op, v) in ((+, 3), (-, 5), (max, 100))
     (a[1], a[2], m[2]) === (b[1], b[2], k[2]) || error("modify_memory")
     global n += 2
 end
+for order in (:monotonic, :acquire, :release, :acquire_release, :sequentially_consistent)
+    x = Box(7, "s"); y = Box(7, "s")
+    a = modifyfield!(x, :a, +, 3, order); b = Prelude.modify_field(y, :a, +, 3, order)
+    (a[1], a[2], x.a) === (b[1], b[2], y.a) || error("modify_field with ", order)
+    global n += 1
+end
 bad(args...) = try; Core._apply_iterate(it, tuple, args...); catch e; typeof(e); end
 bad2(args...) = try; Prelude.splat(it, tuple, args...); catch e; typeof(e); end
 for a in ((nothing,), (:x,), (sin,)); bad(a...) === bad2(a...) || error("errors differ: ", a, bad(a...), bad2(a...)); global n += 1; end

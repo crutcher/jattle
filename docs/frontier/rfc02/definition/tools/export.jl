@@ -285,7 +285,7 @@ function writable(@nospecialize(x), seen = Base.IdSet{Any}())
         x in seen && return true
         length(push!(seen, x)) > 10_000 && return false
         x isa GenericMemory && return length(x) <= 10_000 && (numbers(eltype(x)) || all(i -> !isassigned(x, i) || writable(x[i], seen), eachindex(x)))
-        T.name.module === Core && !(x isa Union{Array,Expr,Core.Box}) && return false
+        T.name.module === Core && !(x isa Union{Array,Expr,Core.Box,Core.CodeInfo}) && return false
     end
     all(i -> !isdefined(x, i) || writable(getfield(x, i), seen), 1:nfields(x))
 end
@@ -473,6 +473,48 @@ end
 
 # ---- The runs
 
+"The world in which all programs begin: an image shows this one, whatever they define."
+const WORLD = Ref{UInt}(0)
+at_first(f, @nospecialize(xs...)) = Base.invoke_in_world(WORLD[], f, xs...)
+is_old(m::Method) = m.primary_world <= WORLD[]
+
+"How a name was bound then, as one of `Base`'s numbers."
+binding_kind(m::Module, n::Symbol) = Base.binding_kind(Base.lookup_binding_partition(WORLD[], GlobalRef(m, n)))
+# rc1 lets older code read a constant that was only defined later, but says so
+has_value(m::Module, n::Symbol) = haskey(VARIABLES, (m, n)) ? VARIABLES[(m, n)] !== K.UNSET :
+    binding_kind(m, n) != Base.PARTITION_KIND_BACKDATED_CONST && at_first(isdefinedglobal, m, n)
+value_of(m::Module, n::Symbol) = haskey(VARIABLES, (m, n)) ? VARIABLES[(m, n)] : at_first(getglobal, m, n)
+is_declared(m::Module, n::Symbol) = binding_kind(m, n) in (Base.PARTITION_KIND_DECLARED, Base.PARTITION_KIND_GLOBAL)
+
+const OLD_TYPES = Base.IdSet{Core.TypeName}()       # of the programs' own modules, those that were there then
+type_names(f, @nospecialize(T)) = T isa DataType ? (f(T.name); foreach(P -> type_names(f, P), T.parameters)) :
+    T isa Union ? (type_names(f, T.a); type_names(f, T.b)) : T isa UnionAll ? type_names(f, T.body) :
+    T isa Core.TypeofVararg && isdefined(T, :T) ? type_names(f, T.T) : T isa Core.TypeEq ? type_names(f, T.T) : nothing
+const VARIABLES = Dict{Tuple{Module,Symbol},Any}()       # their global variables with the values they had then, or UNSET
+is_ours(m::Module) = m === Main || parentmodule(m) !== m && is_ours(parentmodule(m))
+
+K.MAY_NOTE[] = asked -> !any(x -> is_new(x isa Type ? x : typeof(x)), asked)
+
+function begin_the_world(m::Module = Main, seen = Base.IdSet{Module}())
+    WORLD[] = Base.get_world_counter()
+    push!(seen, m)
+    for n in names(m; all = true)
+        there = isdefinedglobal(m, n)
+        is_declared(m, n) && (VARIABLES[(m, n)] = there ? getglobal(m, n) : K.UNSET)
+        there || continue
+        x = getglobal(m, n)
+        x isa Module && parentmodule(x) === m && !(x in seen) && begin_the_world(x, seen)
+        type_names(tn -> push!(OLD_TYPES, tn), x isa Type ? x : typeof(x))
+    end
+end
+
+"Does this type mention one that a program made?"
+function is_new(@nospecialize(T))
+    new = false
+    type_names(tn -> new |= is_ours(tn.module) && !(tn in OLD_TYPES), T)
+    new
+end
+
 "What a program came by when it ran on the toy."
 struct Trace
     methods::Vector{Method}     # in the order in which they first ran
@@ -490,10 +532,11 @@ function look(st, t::Trace)
     fr = st.frames[end]
     if 1 < fr.pc && fr.ssa[fr.pc-1] !== K.UNSET
         v = fr.ssa[fr.pc-1]
-        push!(t.seen, typeof(v))
-        v isa Type && push!(t.seen, v)
+        is_new(typeof(v)) || push!(t.seen, typeof(v))
+        v isa Type && !is_new(v) && push!(t.seen, v)
     end
-    fr.code.method in t.ran || (push!(t.ran, fr.code.method); push!(t.methods, fr.code.method))
+    m = fr.code.method
+    m === nothing || m in t.ran || !is_old(m) || (push!(t.ran, m); push!(t.methods, m))
     s = fr.code.info.code[fr.pc]
     operands(x -> x isa GlobalRef && push!(t.read, (x.mod, x.name)), s)
     s isa Expr && s.head === :(=) && (s = s.args[2])
@@ -514,8 +557,9 @@ mutable struct Program
     ended::Any          # how rc1 ends it: whether it threw, and what it answered or threw
     steps::Int          # on the toy
     why::String         # it's left out, or ""
+    defines::Bool       # it defines something, so it ends otherwise when it runs again
 end
-Program(@nospecialize(f), given = () -> Any[]) = Program(f, given, Trace(), nothing, 0, "")
+Program(@nospecialize(f), given = () -> Any[]) = Program(f, given, Trace(), nothing, 0, "", false)
 
 const PATIENCE = 1_000_000      # steps of the toy, for one program
 
@@ -529,8 +573,6 @@ function toy!(p::Program)
     union!(p.trace.lent, keys(K.LOANS))
     threw, value
 end
-const WORLD = Ref{UInt}(0)      # the one in which all programs run
-
 function natively(p::Program)
     try
         false, Base.invokelatest(p.f, p.given()...)
@@ -551,23 +593,40 @@ same_end((threw, a), (threw_too, b)) = threw == threw_too && (threw ? typeof(a) 
 "One line of what a value looks like in Julia."
 shown(@nospecialize(x)) = replace(repr(x), '\n' => ' ')
 
+const DEFINERS = (:jl_eval_thunk, :jl_method_def, :define_method, :declare_const, :declare_global)
+
 "Runs a program on the toy and in rc1, and looks whether all that it needs can be written."
 function try_out!(p::Program)
     says((threw, x)) = string(threw ? "throws " : "answers ", shown(x))
     p.why = try
+        ran(which(p.f, Tuple{map(Core.Typeof, p.given())...}))      # first, since a run may change the literals in its code
         ended = toy!(p)
-        world = Base.get_world_counter()
-        p.ended = natively(p)
+        p.defines = any(((_, w),) -> (w isa Symbol ? w : nameof(w)) in DEFINERS, p.trace.lent)
+        p.ended = p.defines ? ended : natively(p)       # `alone` asks rc1 about the others
         foreach(ran, p.trace.methods)
         for (m, n) in union(p.trace.read, p.trace.asked)
-            isdefinedglobal(m, n) && !writable(getglobal(m, n)) && no_place(m, ".", n)
+            has_value(m, n) && !writable(value_of(m, n)) && no_place(m, ".", n)
         end
-        world != Base.get_world_counter() ? "it defines something while it runs" :
-            same_end(p.ended, ended) ? "" : string("the toy ", says(ended), ", and rc1 ", says(p.ended))
+        same_end(p.ended, ended) ? "" : string("the toy ", says(ended), ", and rc1 ", says(p.ended))
     catch e
         e isa Union{NoPlace,K.Stop} || rethrow()
         first(split(sprint(showerror, e), '\n'))
     end
+end
+
+"""
+How each program that defines something ends in an rc1 of its own, where nobody has defined it yet: its name, and what `ending` says.
+"""
+function alone(file)
+    out = read(`$(Base.julia_cmd()) --startup-file=no --threads=1,0 $(@__FILE__) --alone $file`, String)
+    Dict(Pair(split(l, '\t'; limit = 2)...) for l in split(out, '\n') if startswith(l, r"t\d+\t"))
+end
+ending((threw, x)) = threw ? string("throws ", typeof(x)) : string("answers ", shown(x))
+tests() = sort!([getglobal(Main, n) for n in names(Main; all = true) if occursin(r"^t\d+$", String(n)) && hasmethod(getglobal(Main, n), Tuple{})];
+    by = f -> which(f, Tuple{}).line)
+function run_alone()
+    yield()     # Julia's own tasks go first, since `natively` empties the queue
+    foreach(f -> println(nameof(f), '\t', ending(natively(Program(f)))), tests())
 end
 
 "All that these globals lead to, as a list. As long as nothing of it changes, it comes out the same."
@@ -580,7 +639,7 @@ function snapshot(names)
         ismutable(x) && return get!(() -> (push!(todo, x); length(todo)), places, x)
         Any[isdefined(x, i) ? noted(getfield(x, i)) : K.UNSET for i in 1:nfields(x)]
     end
-    all = Any[noted(getglobal(m, n)) for (m, n) in names]
+    all = Any[noted(at_first(getglobal, m, n)) for (m, n) in names]
     n = 0
     while (n += 1) <= length(todo)
         x = todo[n]
@@ -598,7 +657,7 @@ function names_in(programs)
     names = NAMES()
     for p in programs
         foreach(m -> union!(names, ran(m).mentions), p.trace.methods)
-        union!(names, p.trace.asked)
+        union!(names, p.trace.asked, p.trace.read)
     end
     names
 end
@@ -611,9 +670,9 @@ function settle!(programs)
     steady = false
     while !steady
         steady = true
-        kept = filter(p -> p.why == "", programs)
-        changing = [(m, n) for (m, n) in names_in(kept) if isdefinedglobal(m, n) && writable(getglobal(m, n)) &&
-            !(isconst(m, n) && (x = getglobal(m, n); x isa Union{Type,Module,Symbol,String} || isbits(x)))]
+        kept = filter(p -> p.why == "" && !p.defines, programs)
+        changing = [(m, n) for (m, n) in names_in(kept) if has_value(m, n) && (x = at_first(getglobal, m, n); writable(x)) &&
+            !(at_first(isconst, m, n) && (x isa Union{Type,Module,Symbol,String} || isbits(x)))]
         before = snapshot(changing)
         for p in kept
             extent_before, ended = extent(p.trace), p.ended
@@ -636,15 +695,35 @@ function begin_with_the_known()
     end
 end
 
+"""
+From which module does this one have the name? An image says that a module's names are its own, which is enough as long as they stay as they are.
+But a program may define `length` in `Main`, or import it from `Base` and add a method. Then its image has to say that `Main` uses `Base`.
+"""
+function giver(m::Module, n::Symbol)
+    kind = binding_kind(m, n)
+    is_ours(m) && kind in (Base.PARTITION_KIND_IMPLICIT_CONST, Base.PARTITION_KIND_IMPLICIT_GLOBAL) &&
+        Base.binding_kind(Base.lookup_binding_partition(Base.get_world_counter(), GlobalRef(m, n))) != kind || return nothing
+    for used in ccall(:jl_module_usings, Any, (Any,), m)
+        Base.isexported(used, n) && has_value(used, n) && return used
+    end
+    no_place("the module that gives ", m, " the name ", n)
+end
+
 "What the names mean, and which have no place."
 function meanings(names)
     known, left_out = Tuple{App,String}[], String[]
-    for (m, n) in sort!(collect(names); by = p -> (home(p[1]), String(p[2])))
+    given = Dict((m, n) => giver(m, n) for (m, n) in names if giver(m, n) !== nothing)
+    for (m, k) in sort!(unique((m, k) for ((m, _), k) in given); by = p -> map(home, p))
+        push!(known, (app("uses", home(m), home(k)), string(plainly(m), " uses ", plainly(k))))
+    end
+    for (m, n) in sort!(collect(union(names, ((k, n) for ((_, n), k) in given))); by = p -> (home(p[1]), String(p[2])))
         said = string(plainly(m), ".", n)
-        if !isdefinedglobal(m, n)
-            push!(left_out, said * " means nothing")
-        elseif !writable(getglobal(m, n))
-            push!(left_out, string(said, " is ", summary(getglobal(m, n))))
+        if haskey(given, (m, n))
+            push!(known, (app("exports", home(given[(m, n)]), text(n)), string(plainly(given[(m, n)]), " exports ", n)))
+        elseif !has_value(m, n) && !is_declared(m, n)
+            Base.invokelatest(isdefinedglobal, m, n) || push!(left_out, said * " means nothing")       # else a program gave it a meaning
+        elseif has_value(m, n) && !writable(value_of(m, n))
+            push!(left_out, string(said, " is ", summary(value_of(m, n))))
         else
             push!(known, (app("means", home(m), text(n), meaning(m, n)), said))
         end
@@ -692,12 +771,12 @@ function gather(programs, others)
 end
 
 function meaning(m::Module, n::Symbol)
-    now = app("some", val(getglobal(m, n)))
-    isconst(m, n) && return app("constant", now)
-    T = Core.get_binding_type(m, n)
+    now = has_value(m, n) ? app("some", val(value_of(m, n))) : app("none")
+    at_first(isconst, m, n) && return app("constant", now)
+    T = at_first(Core.get_binding_type, m, n)
     o = object(T, 8, string("the global ", m, ".", n))
     push!(o.cells, now)
-    app("variable", app("start", o.start), ty(T))
+    binding_kind(m, n) == Base.PARTITION_KIND_DECLARED ? app("declared", app("start", o.start)) : app("variable", app("start", o.start), ty(T))
 end
 
 # ---- The file
@@ -854,7 +933,7 @@ function one(program, call, name)
     x = Meta.parse(call)
     x isa Expr && x.head === :call || error("not a call: ", call)
     p = Program(Core.eval(Main, x.args[1]), () -> Any[Core.eval(Main, a) for a in x.args[2:end]])
-    WORLD[] = Base.get_world_counter()
+    begin_the_world()
     begin_with_the_known()
     try_out!(p)
     settle!([p])
@@ -879,23 +958,32 @@ end
 # ---- Many programs in one image
 
 function batch(file, outdir)
-    tests = [getglobal(Main, n) for n in names(Main; all = true) if occursin(r"^t\d+$", String(n)) && hasmethod(getglobal(Main, n), Tuple{})]
-    isempty(tests) && error(file, " defines no function of no argument that's called t and a number")
-    line(f) = which(f, Tuple{}).line
-    programs = [Program(f) for f in sort!(tests; by = line)]
+    programs = [Program(f) for f in tests()]
+    isempty(programs) && error(file, " defines no function of no argument that's called t and a number")
     source = readlines(file)
-    WORLD[] = Base.get_world_counter()
+    begin_the_world()
     begin_with_the_known()
     foreach(programs) do p
         try_out!(p)
         p.why == "" && !p.ended[1] && !plain(p.ended[2]) && (p.why = string("it answers an object, ", shown(p.ended[2])))
+        p.why == "" && is_new(p.ended[1] || !(p.ended[2] isa Type) ? typeof(p.ended[2]) : p.ended[2]) && (p.why = "it ends with something of a type that it made")
+    end
+    if any(p -> p.defines, programs)
+        endings = alone(file)
+        for p in programs
+            said = get(endings, string(nameof(p.f)), "doesn't end")
+            p.defines && p.why == "" && said != ending(p.ended) && (p.why = string("the toy ", ending(p.ended), ", and rc1 ", said))
+        end
     end
     settle!(programs)
 
     kept, skipped = filter(p -> p.why == "", programs), filter(p -> p.why != "", programs)
     function said(p)
         whole_to_rc1 = [string(w isa Symbol ? w : nameof(w)) for (k, w) in p.trace.lent if k === :handed_over]
-        string(strip(source[line(p.f)]), "    ", p.steps, " steps", isempty(whole_to_rc1) ? "" : string(", and rc1 did ", join(whole_to_rc1, ", ")))
+        from = which(p.f, Tuple{}).line
+        to = startswith(source[from], "function ") ? something(findnext(==("end"), source, from), from) : from
+        text = from == to ? source[from] : string(nameof(p.f), "()  ", join(map(strip, source[from+1:to-1]), "; "))
+        string(strip(first(text, 200)), "    ", p.steps, " steps", isempty(whole_to_rc1) ? "" : string(", and rc1 did ", join(whole_to_rc1, ", ")))
     end
     calls = [(val(p.f), val(p.ended[2]), said(p)) for p in kept if !p.ended[1]]
     throws = [(val(p.f), ty(typeof(p.ended[2])), string(said(p), ", threw ", plainly(typeof(p.ended[2])))) for p in kept if p.ended[1]]
@@ -919,11 +1007,11 @@ function batch(file, outdir)
 end
 
 function main(args...)
-    batched = args[1] == "--batch"
-    program = args[batched ? 2 : 1]
+    program = args[startswith(args[1], "--") ? 2 : 1]
     # a program's own name is all that the image says of where it lies
     Base.include_string(Main, read(program, String), basename(program))
-    batched ? Base.invokelatest(batch, args[2:end]...) : Base.invokelatest(one, args...)
+    args[1] == "--alone" && return Base.invokelatest(run_alone)
+    args[1] == "--batch" ? Base.invokelatest(batch, args[2:end]...) : Base.invokelatest(one, args...)
     nothing
 end
 

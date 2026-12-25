@@ -11,11 +11,11 @@ from julia.State use
     Defs, Text, Ty, Val, Vals, Var, abstract, bits, bottom, def, empty, every, gap, more, named, only, primitive, ptr, ref, start,
     struct, sym, tvar, typ, type, union, var, vararg, varargs
 from julia.Lists use each, join, len, nth, same
-from julia.Verbs use Do, definitions, give, new, throw, ◌>>=◌
+from julia.Verbs use Do, definitions, give, new, throw, ◌>>=◌, ◌>>◌
 from julia.Types use
-    alike, decl, field_names, field_types, given, is_named, kind_of, looked_up, lower, members, open_ty, pack, place_of, put_ty, same_ty,
+    alike, decl, field_names, field_types, given, is_named, isa_type, kind_of, lower, members, open_ty, pack, place_of, put_ty, same_ty,
     spread, typeof, under_one, union_of, upper, var_name, var_ref
-from julia.Layout use element, is_bits, layout_of, stride
+from julia.Layout use by_kind, concrete, element, fields_placed, is_bits, layout_of, stride
 from julia.Rows use
     Judge, bool, can't_happen, complain, decimal, int, not_yet, out_of_bounds, settle, tuple_of, type_error
 from julia.Fields use elements
@@ -47,13 +47,13 @@ typeof_row v = give (typ (typeof v))
 abbrev pub isa_row : Judge → Val → Val → Do Val
 isa_row J x T = need_type "isa" T (λ t. do
   D ← definitions
-  ok ← settle (J.sub D (looked_up x) t)
+  ok ← settle (J.sub D (isa_type x) t)
   give (bool ok))
 
 abbrev pub typeassert_row : Judge → Val → Val → Do Val
 typeassert_row J x T = need_type "typeassert" T (λ t. do
   D ← definitions
-  ok ← settle (J.sub D (looked_up x) t)
+  ok ← settle (J.sub D (isa_type x) t)
   cond ok (give x) (type_error "typeassert" "" t x))
 
 abbrev pub subtype_row : Judge → Val → Val → Do Val
@@ -76,8 +76,12 @@ svec_len_row (struct t vs) = cond (alike K.SimpleVector t) (give (int (len (give
 svec_len_row v = type_error "_svec_len" "" K.SimpleVector v
 
 abbrev pub svec_ref_row : Val → Val → Do Val
-svec_ref_row (struct t vs) (bits u zero) = out_of_bounds (struct t vs) (bits u zero)
-svec_ref_row (struct t vs) (bits u (suc i)) = elim (nth (given vs) i) [ some v ↦ give v | none ↦ out_of_bounds (struct t vs) (bits u (suc i)) ]
+svec_ref_row (struct t vs) i = cond (not (alike K.SimpleVector t)) (type_error "_svec_ref" "" K.SimpleVector (struct t vs)) (member i)
+  where
+    member : Val → Do Val
+    member (bits u n) = cond (not (alike K.Int64 u)) (type_error "_svec_ref" "" K.Int64 (bits u n))
+      (elim (cond (eqb n 0) none (nth (given vs) (n - 1))) [ some v ↦ give v | none ↦ out_of_bounds (struct t vs) (bits u n) ])
+    member i = type_error "_svec_ref" "" K.Int64 i
 svec_ref_row v i = type_error "_svec_ref" "" K.SimpleVector v
 
 -- ---- Unions, as rc1 writes them: without members that another one covers, and in an order of their names
@@ -186,14 +190,25 @@ abbrev pub is_empty_type : Val → Bool
 is_empty_type (typ bottom) = true
 is_empty_type v = false
 
+abbrev pub last_of : Vals → Option Val
+last_of empty = none
+last_of (more v empty) = some v
+last_of (more v vs) = last_of vs
+last_of (gap vs) = last_of vs
+
 abbrev pub no_more : List Val → Bool
 no_more [] = true
 no_more (v ∷ vs) = false
 
+abbrev pub last_param : Val → Do (List Val)
+last_param (typ (vararg bottom)) = give []  -- there are none
+last_param (typ (varargs bottom n)) = complain K.ErrorException (bytes "Tuple field type cannot be Union{}")
+last_param v = give (v ∷ [])
+
 abbrev pub tuple_params : Defs → List Val → Do (List Val)
 tuple_params D [] = give []
 tuple_params D (v ∷ vs) =
-  cond (is_vararg v) (cond (no_more vs) (give (v ∷ [])) (type_error "Tuple" "non-final parameter" TYPE v))
+  cond (is_vararg v) (cond (no_more vs) (last_param v) (type_error "Tuple" "non-final parameter" TYPE v))
   (cond (not (fit_param D v)) (type_error "Tuple" "parameter" TYPE v)
   (cond (is_empty_type v) (complain K.ErrorException (bytes "Tuple field type cannot be Union{}"))
   (do rest ← tuple_params D vs; give (v ∷ rest))))
@@ -224,6 +239,44 @@ abbrev pub only_name : Defs → Ty → Text
 only_name D (named n ps) = type_name D (named n ps)
 only_name D t = []
 
+abbrev pub bad_type : {A : Type 0} → String → String → Ty → Val → Do A
+bad_type who which expected got = bad_param (bytes who) (bytes which) expected got
+
+-- a type without its `where`s
+abbrev pub body_of_all : Ty → Ty
+body_of_all (every v t) = body_of_all t
+body_of_all t = t
+
+-- `NamedTuple{names, T}`: as many different names as types
+abbrev pub names_fit : Defs → List Text → Vals → Do (Unit {0})
+names_fit D seen empty = give tt
+names_fit D seen (more (sym x) vs) = cond (is_named_in x seen)
+  (complain K.ErrorException (join (bytes "duplicate field name in NamedTuple: \"") (join x (bytes "\" is not unique")))) (names_fit D (x ∷ seen) vs)
+  where
+    is_named_in : Text → List Text → Bool
+    is_named_in x [] = false
+    is_named_in x (y ∷ ys) = cond (same x y) true (is_named_in x ys)
+names_fit D seen (more v vs) = bad_type "NamedTuple" "name" K.Symbol v
+names_fit D seen (gap vs) = give tt
+
+abbrev pub ANY_TUPLE : Ty
+ANY_TUPLE = named K.Tuple′ (more (typ (vararg K.Any)) empty)
+
+abbrev pub as_many : Defs → Vals → Ty → Do (Unit {0})
+as_many D names (named m ps) = cond (not (eqb m K.Tuple′)) (complain K.ErrorException (bytes "NamedTuple field type must be a tuple datatype"))
+  (cond (eqb (len (given ps)) (len (given names)) && not (elim (last_of ps) [ some v ↦ is_vararg v | none ↦ false ])) (give tt)
+    (complain K.ErrorException (bytes "NamedTuple names and field types must have matching lengths")))
+as_many D names bottom = give tt
+as_many D names t = complain K.ErrorException (bytes "NamedTuple field type must be a tuple datatype")
+
+abbrev pub pair_fits : Defs → Ty → Do (Unit {0})
+pair_fits D (named n (more names (more (typ T) empty))) = cond (not (eqb n K.NamedTuple′) || open_ty [] (named n (more names (more (typ T) empty)))) (give tt) (both names)
+  where
+    both : Val → Do (Unit {0})
+    both (struct t vs) = cond (is_named K.Tuple′ t) (names_fit D [] vs >> as_many D vs T) (bad_type "NamedTuple" "names" ANY_TUPLE (struct t vs))
+    both v = bad_type "NamedTuple" "names" ANY_TUPLE v
+pair_fits D t = give tt
+
 -- One parameter after the other. `n`: how many there were at first, and `i`: how many are done.
 abbrev pub applied_from : Judge → Defs → ℕ → ℕ → Ty → List Val → Do Ty
 applied_from J D n i t [] = give t
@@ -234,7 +287,10 @@ applied_from J D n i t (p ∷ ps) = complain K.ErrorException (join (bytes "too 
   (join (decimal i) (join (bytes ", got ") (decimal n))))))
 
 abbrev pub applied : Judge → Defs → Ty → List Val → Do Ty
-applied J D t ps = elim (unfit D ps) [ some p ↦ type_error "Type" "parameter" TYPE p | none ↦ applied_from J D (len ps) 0 t ps ]
+applied J D t ps = elim (unfit D ps) [
+    some p ↦ type_error "Type" "parameter" TYPE p
+  | none ↦ do u ← applied_from J D (len ps) 0 t ps; pair_fits D u; give u
+  ]
 
 -- After variables were replaced, unions inside may need their order again.
 abbrev mutual
@@ -261,6 +317,16 @@ some_type_not (typ (varargs t n) ∷ vs) = some (typ (varargs t n))
 some_type_not (typ t ∷ vs) = some_type_not vs
 some_type_not (v ∷ vs) = some v
 
+-- `Vararg{T, N}`: is that a type, and is this a number of them, or something that stands for one?
+abbrev pub many_of : Defs → Val → {A : Type 0} → Do A → Do A
+many_of D v go = cond (fit_param D v) go (bad_type "Vararg" "type" TYPE v)
+
+abbrev pub counted : Defs → Val → {A : Type 0} → Do A → Do A
+counted D (bits t n) go = cond (not (alike K.Int64 t)) (bad_type "Vararg" "count" K.Int64 (bits t n))
+  (cond (ltb n (2 ^ 63)) go (complain K.ErrorException (join (bytes "Vararg length is negative: -") (decimal (2 ^ 64 - n)))))
+counted D (typ t) go = elim (body_of_all t) [ var v ↦ go | union a b ↦ go | _ ↦ bad_type "Vararg" "count" K.Int64 (typ t) ]
+counted D n go = bad_type "Vararg" "count" K.Int64 n
+
 -- `TypeEq{x}` is `Type{x}`; `TypeEgal{x}` is the type of the type x and of nothing else that's equal to it
 abbrev pub equal_type : Defs → List Val → Do Val
 equal_type D (v ∷ []) = cond (fit_param D v) (give (typ (type v))) (type_error "TypeEq" "parameter" TYPE v)
@@ -284,8 +350,10 @@ apply_type_row J (typ (every v t) ∷ vs) = do
   u ← applied J D (every v t) vs
   w ← tidy J D u
   give (typ w)
-apply_type_row J (typ (vararg t) ∷ (v ∷ [])) = give (typ (cond (alike K.Any t) (vararg (the_type v)) (varargs t v)))
-apply_type_row J (typ (vararg t) ∷ (v ∷ (n ∷ []))) = give (typ (varargs (the_type v) n))
+apply_type_row J (typ (vararg t) ∷ (v ∷ [])) = do
+  D ← definitions
+  cond (alike K.Any t) (many_of D v (give (typ (vararg (the_type v))))) (counted D v (give (typ (varargs t v))))
+apply_type_row J (typ (vararg t) ∷ (v ∷ (n ∷ []))) = do D ← definitions; counted D n (many_of D v (give (typ (varargs (the_type v) n))))
 apply_type_row J (v ∷ vs) = type_error "Type{...} expression" "" K.UnionAll v
 apply_type_row J [] = can't_happen "apply_type of nothing"
 
@@ -341,14 +409,25 @@ fieldtype_row J v fs = type_error "fieldtype" "" K.DataType v
 abbrev pub no_size : {A : Type 0} → String → Text → String → Do A
 no_size before name after = complain K.ErrorException (join (bytes before) (join name (bytes after)))
 
+-- types whose C structs have more in them than Julia shows
+abbrev pub hidden_size : Ty → Option ℕ
+hidden_size t = cond (alike K.Task t) (some 232) (cond (alike K.UnionAll t) (some 24) (cond (alike K.TypeName t) (some 112) (cond (alike K.Method t) (some 208) none)))
+
+-- The bytes of a value of this type, without its header: the value itself, and not a reference to it.
 abbrev pub size_of_type : Defs → Ty → Do Val
 size_of_type D t = elim (decl D t) [
     none ↦ no_size "Argument is an abstract type and does not have a definite size." [] ""
   | some d ↦ elim d.kind [
       abstract ↦ no_size "Abstract type " d.name " does not have a definite size."
-    | _ ↦ cond (is_named K.GenericMemory′ t || alike K.String t || alike K.Symbol t || alike K.SimpleVector t)
+    | primitive b ↦ give (int (by_kind (primitive b) 0 []).size)
+    | _ ↦ cond (is_named K.GenericMemory′ t || alike K.String t || alike K.Symbol t || alike K.SimpleVector t || alike K.Module t)
         (no_size "Type " d.name " does not have a definite size.")
-        (elim (layout_of D t) [ some l ↦ give (int l.size) | none ↦ not_yet "a type nested so deep" ])
+        (cond ((is_named K.Tuple′ t || is_named K.NamedTuple′ t) && not (concrete D t)) (no_size "Argument is an incomplete " d.name " type and does not have a definite size.")
+        (cond (open_ty [] t) (not_yet "the size of a type with a free variable")
+        (elim (hidden_size t) [
+            some n ↦ give (int n)
+          | none ↦ elim (fields_placed D t) [ some p ↦ give (int p.1) | none ↦ not_yet "a type nested so deep" ]
+          ])))
     ]
   ]
 
@@ -369,10 +448,24 @@ bitsizeof_row v = do
     ]
 
 abbrev pub sizeof_row : Val → Do Val
+sizeof_row (typ (vararg t)) = give (int 16)
+sizeof_row (typ (varargs t n)) = give (int 16)
+sizeof_row (typ (var v)) = give (int 24)
+sizeof_row (typ (only x)) = give (int 8)
 sizeof_row (typ bottom) = no_size "The empty type does not have a definite size since it does not have instances." [] ""
 sizeof_row (typ (type x)) = no_size "Abstract type Type does not have a definite size." [] ""
-sizeof_row (typ t) = do D ← definitions; size_of_type D t
+sizeof_row (typ t) = do
+  D ← definitions
+  elim (body_of_all t) [
+      named n ps ↦ size_of_type D (named n ps)
+    | union a b ↦ elim (layout_of D (union a b)) [
+        some l ↦ cond l.inline (give (int l.size)) (no_size "Argument is an abstract type and does not have a definite size." [] "")
+      | none ↦ not_yet "a type nested so deep"
+      ]
+    | _ ↦ no_size "Argument is an abstract type and does not have a definite size." [] ""
+    ]
 sizeof_row (sym x) = give (int (len x))
+sizeof_row (def t n) = give (int (cond (alike K.Module t) 0 112))
 sizeof_row (ref t r) = cond (alike K.String t) (do n ← elements r; give (int n)) (do
   D ← definitions
   elim (element D t) [

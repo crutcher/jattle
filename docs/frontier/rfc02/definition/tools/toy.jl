@@ -3,9 +3,10 @@
 # It has no function of `Base` in it: `println`, `sort`, `Dict` and `show` are methods whose lowered code it runs, like the program's own. It is a
 # toy: values, memory, the choice of a method, builtins, intrinsics and C functions are the host Julia's, and `LOANS` counts each of them.
 #
-# This is a copy of the toy kernel of docs/frontier/boot-julia. It can't run whole files, and it has learned two things, to run what src/Step.antt runs:
+# This is a copy of the toy kernel of docs/frontier/boot-julia. It can't run whole files, and it has learned three things, to run what src/Step.antt runs:
 #
 #   * Where rc1's C code calls back into Julia, a function of prelude/Prelude.jl is called instead, as an ordinary call.
+#   * Definitions. A thunk, as `eval` runs it, is a frame like any other. What it calls to define things is the host's own, and so are the worlds.
 #   * Tasks. A task of the program is a task of the host, on whose stack the toy runs that task's calls. So `jl_switch` is the host's own.
 module Toy
 
@@ -27,7 +28,7 @@ struct Code
     nargs::Int
     isva::Bool
     sparams::Core.SimpleVector
-    method::Method
+    method::Union{Method,Nothing}   # `nothing` for code at top level
 end
 
 struct Handler
@@ -53,7 +54,6 @@ Base.showerror(io::IO, e::Stop) = print(io, e.why)
 "What all tasks of a run share."
 mutable struct Run
     watch::Any                      # called before each step, with the state
-    world::UInt                     # the newest that the program knows of. The toy itself defines things now and then
     main::Task                      # the host's task for the program's first call
     steps::Int
     ended::Any                      # `nothing`; or how it ended: a Stop, or whatever else a task couldn't deal with
@@ -72,7 +72,7 @@ end
 
 # ---- Calls: which method, and its frame
 
-const CODES = Dict{UInt,IdDict{Any,Code}}()
+const CODES = Dict{UInt,IdDict{Any,Any}}()
 
 in_world(w::UInt, @nospecialize(f), @nospecialize(args...)) = Core._call_in_world(w, f, args...)
 
@@ -84,20 +84,19 @@ function choose(@nospecialize(tt), w::UInt)
 end
 
 function code_of(m::Method, sparams)
-    # Many methods with a generator have a body too, for the same: the branch that `if @generated` doesn't take.
-    isdefined(m, :source) || throw(Stop(string("only a generator makes code for ", m)))
     info = get!(() -> (push!(METHODS, m); Base.uncompressed_ir(m)), SOURCES, m)
     Code(info, Int(m.nargs), m.isva, sparams, m)
 end
 
+"The code that this call runs; or the match, if only a generator makes the code of that method."
 function code_for(@nospecialize(f), args::Vector{Any}, w::UInt)
     tt = Tuple{Core.Typeof(f),Any[Core.Typeof(a) for a in args]...}
-    codes = get!(IdDict{Any,Code}, CODES, w)
+    codes = get!(IdDict{Any,Any}, CODES, w)
     known = get(codes, tt, nothing)
-    known === nothing || return known::Code
+    known === nothing || return known
     m = choose(tt, w)
     m === nothing && throw(MethodError(f, (args...,), w))
-    codes[tt] = code_of(m.method, m.sparams)
+    codes[tt] = only_generated(m.method) ? m : code_of(m.method, m.sparams)
 end
 
 function frame(code::Code, @nospecialize(f), args::Vector{Any}, w::UInt)
@@ -109,6 +108,23 @@ function frame(code::Code, @nospecialize(f), args::Vector{Any}, w::UInt)
     end
     code.isva && (slots[code.nargs] = (args[code.nargs-1:end]...,))
     Frame(code, 1, slots, Any[UNSET for _ in code.info.code], Handler[], w)
+end
+
+# Many methods with a generator have a body too, for the same: the branch that `if @generated` doesn't take.
+only_generated(m::Method) = !isdefined(m, :source)
+
+"What the prelude's `generated` gets: the generator, the world of the call and of the method, the method, its static parameters, the types, the values."
+function to_generate(m::Method, sparams, @nospecialize(f), args::Vector{Any}, w::UInt)
+    types = Any[Core.Typeof(f); map(Core.Typeof, args)]
+    m.isva && (types = Any[types[1:m.nargs-1]; (types[m.nargs:end]...,)])
+    Any[m.generator, w, m.primary_world % UInt, m, sparams, Core.svec(types...), Core.svec(f, args...)]
+end
+
+"Code at top level: it has no function and no arguments, and begins in the newest world."
+function enter_thunk!(st, info::Core.CodeInfo)
+    code = Code(info, 0, false, Core.svec(), nothing)
+    push!(st.frames, Frame(code, 1, Any[UNSET for _ in info.slotnames], Any[UNSET for _ in info.code], Handler[], Base.get_world_counter()))
+    nothing
 end
 
 is_in_world(@nospecialize(f)) =
@@ -137,8 +153,10 @@ module Recorded
         nothing
     end
     note!(asked, @nospecialize(type)) = (find(asked) === nothing && (ANSWERS.first = Answer(asked, type, ANSWERS.first)); nothing)
-    return_type(asked...) = find(asked).type
+    # A program may ask about what it has just made. No image can hold that question, and `Any` is always true
+    return_type(asked...) = (a = find(asked); a === nothing ? Any : a.type)
 end
+const MAY_NOTE = Ref{Any}(asked -> true)      # the exporter says which questions an image can hold
 
 const SINCE = Base.get_world_counter()      # `Base` runs its parser in a world of its own, which is older than the prelude
 
@@ -171,7 +189,7 @@ function call!(st, fr, @nospecialize(f), args::Vector{Any}, w::UInt)
             return store!(fr, new_task(st, w, args...))
         elseif f === Core._call_latest || f === Core.invokelatest
             loan(:builtin, f)
-            f, args, w = args[1], args[2:end], st.run.world
+            f, args, w = args[1], args[2:end], Base.get_world_counter()
         elseif is_in_world(f) && args[1] isa Integer
             loan(:builtin, :call_in_world)
             w, f, args = UInt(args[1]), args[2], args[3:end]
@@ -187,20 +205,22 @@ function call!(st, fr, @nospecialize(f), args::Vector{Any}, w::UInt)
         elseif f isa Core.Builtin
             loan(:builtin, f)
             return store!(fr, in_world(w, f, args...))
-        elseif f === Base.current_exceptions
-            none = Union{Ptr{Nothing},Base.InterpreterIP}[]     # the kernel keeps no backtraces
-            handled = Any[(exception = e, backtrace = none) for e in st.exceptions]
-            return store!(fr, Base.ExceptionStack(handled))
         elseif f === Core.Compiler.return_type
             loan(:handed_over, :return_type)
-            Recorded.note!((args...,), in_world(w, f, args...))
+            MAY_NOTE[](args) && Recorded.note!((args...,), in_world(w, f, args...))
             f = Recorded.return_type
         elseif f isa Core.OpaqueClosure || f === Core.Compiler.typeinf_ext_toplevel
             loan(:handed_over, f isa Core.OpaqueClosure ? :opaque_closure : nameof(f))
             return store!(fr, in_world(w, f, args...))
         else
             typeof(f).name.module in (P, Recorded) && (w = max(w, SINCE))
-            push!(st.frames, frame(code_for(f, args, w), f, args, w))
+            code = code_for(f, args, w)
+            if code isa Core.MethodMatch
+                f, args = P.generated, to_generate(code.method, code.sparams, f, args, w)
+                w = max(w, SINCE)
+                code = code_for(f, args, w)
+            end
+            push!(st.frames, frame(code, f, args, w))
             return nothing
         end
     end
@@ -212,6 +232,7 @@ function invoke!(st, fr, @nospecialize(f), @nospecialize(which), args::Vector{An
         return store!(fr, Core.invoke(f, which, args...))
     tt = Tuple{Core.Typeof(f),Any[Core.Typeof(a) for a in args]...}
     _, sparams = ccall(:jl_type_intersection_with_env, Any, (Any, Any), tt, m.sig)::Core.SimpleVector
+    only_generated(m) && return call!(st, fr, P.generated, to_generate(m, sparams, f, args, w), max(w, SINCE))
     push!(st.frames, frame(code_of(m, sparams), f, args, w))
     nothing
 end
@@ -300,10 +321,25 @@ function foreign_call!(st, fr, s::Expr)
         c === :jl_eqtable_nextind ? P.eqtable_next : c === :jl_idset_peek_bp ? P.idset_find : c === :jl_idset_put_key ? P.idset_add :
         c === :jl_idset_put_idx ? P.idset_note : c === :jl_idset_pop ? P.idset_remove : c === :jl_gc_enable ? P.gc_enable : nothing
     own === nothing || return call!(st, fr, own, args, fr.world)
+    c === :jl_lower && return isdefined(P, :lower) ? call!(st, fr, P.lower, args, max(fr.world, SINCE)) : throw(Stop("the prelude has no lowerer"))
     c === :jl_gc_new_weakref_th && return call!(st, fr, P.add_weak, Any[WeakRef(args[2])], fr.world)
-    c === :jl_rethrow && throw(pop!(st.exceptions))
+    if c === :jl_get_excstack        # the newest first; the toy keeps no traces
+        found = Any[]
+        for e in Iterators.take(Iterators.reverse(st.exceptions), args[3])
+            push!(found, e); args[2] != 0 && push!(found, Ptr{Cvoid}[], Any[])
+        end
+        return store!(fr, found)
+    end
+    c === :jl_rethrow && (isempty(st.exceptions) ? error("rethrow() not allowed outside a catch block") : throw(pop!(st.exceptions)))
     c === :jl_rethrow_other && (pop!(st.exceptions); throw(args[1]))
     c === :verne_note && return store!(fr, nothing)
+    if c === :verne_run_code
+        info, sparams, all = args
+        return (push!(st.frames, frame(Code(info, Int(info.nargs), info.isva, sparams, nothing), all[1], collect(Any, all)[2:end], fr.world)); nothing)
+    end
+    c === :verne_no_lowerer && throw(Stop("rc1's lowerer, for more than the constructors of a struct"))
+    c === :jl_eval_thunk && return enter_thunk!(st, args[2])
+    c === :jl_get_tls_world_age && return store!(fr, fr.world)
     c === :verne_event && throw(Stop("no task can go on before something happens outside"))
     c in (:jl_exit, :verne_exit) && throw(Stop("the program exits"))
     key = (name isa Ptr ? Ptr : name, ret, types, s.args[4], s.args[5])
@@ -434,6 +470,7 @@ function run_statement!(st, fr, @nospecialize(s))
         resize!(st.exceptions, fr.ssa[s.args[1].id])
         fr.pc += 1
     elseif s.head === :latestworld
+        fr.world = Base.get_world_counter()
         store!(fr, nothing)
     elseif s.head === :foreigncall
         foreign_call!(st, fr, s)
@@ -443,6 +480,7 @@ function run_statement!(st, fr, @nospecialize(s))
         store!(fr, nothing)
     elseif s.head in (:cfunction, :new_opaque_closure)
         loan(:handed_over, s.head)
+        fr.code.method === nothing && throw(Stop(string("the toy has no ", s.head, " at top level")))
         store!(fr, Core.eval(fr.code.method.module, s))
     else
         store!(fr, value(fr, s))
@@ -475,7 +513,7 @@ end
 "Runs a call to its end, which ends the program: other tasks go no further. Gives the number of steps, whether it threw, and what it answered or threw."
 function run(watch, @nospecialize(f), args::Vector{Any}, w::UInt)
     yield()     # the host's own tasks go as far as they can, so that its queue is the program's
-    run = Run(watch, w, current_task(), 0, nothing)
+    run = Run(watch, current_task(), 0, nothing)
     storage, run.main.storage = run.main.storage, nothing       # the program's task has none yet
     try
         st = State([frame(code_for(f, args, w), f, args, w)], [], false, false, nothing, Core.current_scope(), run)

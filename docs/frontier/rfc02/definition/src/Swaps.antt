@@ -7,12 +7,14 @@ from std.Option use none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use Cell, Ref, Ty, Val, empty, more, named, struct, sym, typ
-from julia.Verbs use Do, cell, give, write, ◌>>=◌, ◌>>◌
+from julia.Verbs use Do, cell, definitions, give, write, ◌>>=◌, ◌>>◌
 from julia.Types use typeof
 from julia.Rows use Judge, bool, int, tuple_of, undefined_behavior, undefined_reference
-from julia.Memory use egal, memory_place, pointerref_row, pointerset_row
-from julia.Fields use settable
-from julia.Globals use writable
+from julia.Memory use egal, memory_place, named_well, one_fits, pointerref_row, pointerset_row, two_fit
+from julia.Fields use changing, is_atomic_field, settable
+from julia.Globals use of_binding, writable
+from julia.Orders use both, fitting, one_order, two_orders
+from Prim.Native.String use String
 
 -- `(old = x, success = b)`, as `@NamedTuple{old::T, success::Bool}`
 abbrev pub told : Ty → Val → Bool → Val
@@ -49,26 +51,63 @@ once r i v = do
 
 -- ---- The rows
 
+-- a field, and orders for a success and a failure
+abbrev pub field_place : String → Judge → Val → Val → Val → List Val → Do (Ref × ℕ × Ty)
+field_place who J x f v how = do
+  o ← two_orders who 0 how
+  settable who J x f v (λ a. fitting who "field" "written" a o.0 >> fitting who "field" "accessed" a o.1)
+
 abbrev pub swapfield_row : Judge → Val → Val → Val → List Val → Do Val
-swapfield_row J x f v how = do c ← settable "swapfield!" J x f v how; swap c.0 c.1 v
+swapfield_row J x f v how = do
+  n ← one_order "swapfield!" both 0 how
+  c ← settable "swapfield!" J x f v (λ a. fitting "swapfield!" "field" "written" a n)
+  swap c.0 c.1 v
 abbrev pub replacefield_row : Judge → Val → Val → Val → Val → List Val → Do Val
-replacefield_row J x f expected v how = do c ← settable "replacefield!" J x f v how; replace c.0 c.1 c.2 expected v
+replacefield_row J x f expected v how = do c ← field_place "replacefield!" J x f v how; replace c.0 c.1 c.2 expected v
 abbrev pub setfieldonce_row : Judge → Val → Val → Val → List Val → Do Val
-setfieldonce_row J x f v how = do c ← settable "setfieldonce!" J x f v how; once c.0 c.1 v
+setfieldonce_row J x f v how = do c ← field_place "setfieldonce!" J x f v how; once c.0 c.1 v
+-- Before the prelude's `modify_field` calls anything: may this field be changed, with this order?
+abbrev pub modifiable : Val → Val → List Val → Do (Unit {0})
+modifiable x f how = do
+  n ← one_order "modifyfield!" both 0 how
+  D ← definitions
+  i ← changing "modifyfield!" D x f
+  fitting "modifyfield!" "field" "written" (is_atomic_field D (typeof x) i) n
 
-abbrev pub swapglobal_row : Judge → ℕ → Val → Val → Val → Do Val
-swapglobal_row J w m x v = do c ← writable "swapglobal!" J w m x v; swap c.0 0 v
-abbrev pub replaceglobal_row : Judge → ℕ → Val → Val → Val → Val → Do Val
-replaceglobal_row J w m x expected v = do c ← writable "replaceglobal!" J w m x v; replace c.0 0 c.1 expected v
-abbrev pub setglobalonce_row : Judge → ℕ → Val → Val → Val → Do Val
-setglobalonce_row J w m x v = do c ← writable "setglobalonce!" J w m x v; once c.0 0 v
+abbrev pub swapglobal_row : Judge → ℕ → Val → Val → Val → List Val → Do Val
+swapglobal_row J w m x v how = do
+  n ← one_order "swapglobal!" both 5 how
+  c ← writable "swapglobal!" J w m x v (of_binding "swapglobal!" "written" n)
+  swap c.0 0 v
 
-abbrev pub memoryrefswap_row : Judge → Val → Val → Val → Do Val
-memoryrefswap_row J m v order = do c ← memory_place "memoryrefswap!" J m v order; swap c.0 c.1 v
-abbrev pub memoryrefreplace_row : Judge → Val → Val → Val → Val → Do Val
-memoryrefreplace_row J m expected v order = do c ← memory_place "memoryrefreplace!" J m v order; replace c.0 c.1 c.2 expected v
-abbrev pub memoryrefsetonce_row : Judge → Val → Val → Val → Do Val
-memoryrefsetonce_row J m v order = do c ← memory_place "memoryrefsetonce!" J m v order; once c.0 c.1 v
+abbrev pub global_place : String → Judge → ℕ → Val → Val → Val → List Val → Do (Ref × Ty)
+global_place who J w m x v how = do
+  o ← two_orders who 5 how
+  writable who J w m x v (of_binding who "written" o.0 >> of_binding who "accessed" o.1)
+
+abbrev pub replaceglobal_row : Judge → ℕ → Val → Val → Val → Val → List Val → Do Val
+replaceglobal_row J w m x expected v how = do c ← global_place "replaceglobal!" J w m x v how; replace c.0 0 c.1 expected v
+abbrev pub setglobalonce_row : Judge → ℕ → Val → Val → Val → List Val → Do Val
+setglobalonce_row J w m x v how = do c ← global_place "setglobalonce!" J w m x v how; once c.0 0 v
+
+abbrev pub memoryrefswap_row : Judge → Val → Val → Val → Val → Do Val
+memoryrefswap_row J m v order check = do
+  named_well "memoryrefswap!" m check
+  one_fits "memoryrefswap!" both "written" m order
+  c ← memory_place "memoryrefswap!" J m v
+  swap c.0 c.1 v
+abbrev pub memoryrefreplace_row : Judge → Val → Val → Val → Val → Val → Val → Do Val
+memoryrefreplace_row J m expected v success failure check = do
+  named_well "memoryrefreplace!" m check
+  two_fit "memoryrefreplace!" m success failure
+  c ← memory_place "memoryrefreplace!" J m v
+  replace c.0 c.1 c.2 expected v
+abbrev pub memoryrefsetonce_row : Judge → Val → Val → Val → Val → Val → Do Val
+memoryrefsetonce_row J m v success failure check = do
+  named_well "memoryrefsetonce!" m check
+  two_fit "memoryrefsetonce!" m success failure
+  c ← memory_place "memoryrefsetonce!" J m v
+  once c.0 c.1 v
 
 -- through a pointer, the first value there
 abbrev pub ONE : Val

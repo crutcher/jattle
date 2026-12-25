@@ -14,9 +14,10 @@ from julia.State use
 from julia.Lists use from, join, nth, or_else, same, upto
 from julia.Maps use same_ref
 from julia.Verbs use Do, cell, defines, definitions, give, new, stop, throw, write, ◌>>=◌, ◌>>◌
-from julia.Types use alike, looked_up, pack, same_ty, same_val
-from julia.Rows use Judge, bool, complain, int, settle, type_error, unit, with_order
+from julia.Types use alike, isa_type, pack, same_ty, same_val
+from julia.Rows use Judge, bool, complain, int, settle, type_error, unit
 from julia.Memory use egal
+from julia.Orders use one_order, reading, refused, writing
 
 pub data Found : Type 0 where
   it_is : Meaning → Found
@@ -127,14 +128,14 @@ named_in who (def t m) (sym x) go = cond (alike K.Module t) (go m x) (type_error
 named_in who (def t m) v go = type_error who "" K.Symbol v
 named_in who v x go = type_error who "" K.Module v
 
--- the order that a global is read or written with, if one is given: it has to be an atomic one
-abbrev pub in_order_of : Bool → Bool → String → List Val → {A : Type 0} → Do A → Do A
-in_order_of reads writes said [] go = go
-in_order_of reads writes said (o ∷ os) go = with_order reads writes o
-  (elim o [ sym x ↦ cond (same x (bytes "not_atomic")) (complain K.ConcurrencyViolationError (bytes said)) go | _ ↦ go ])
+-- A global is atomic: an order for it can't be `:not_atomic`.
+abbrev pub of_binding : String → String → ℕ → Do (Unit {0})
+of_binding who done n = cond (eqb n 0) (refused (join (bytes who) (join (bytes ": module binding cannot be ") (join (bytes done) (bytes " non-atomically"))))) (give tt)
 
 abbrev pub getglobal_row : ℕ → Val → Val → List Val → Do Val
-getglobal_row w m x how = in_order_of true false "getglobal: module binding cannot be read non-atomically" how (named_in "getglobal" m x (λ n y. read_global w n y))
+getglobal_row w m x how = do
+  o ← one_order "getglobal" reading 2 how
+  named_in "getglobal" m x (λ n y. of_binding "getglobal" "read" o >> read_global w n y)
 
 abbrev pub is_import : Option Meaning → Bool
 is_import (some (imported k y b)) = true
@@ -143,21 +144,13 @@ is_import none = true
 
 -- `imports`: does a name that another module gives count?
 abbrev pub isdefinedglobal_row : ℕ → Val → Val → List Val → Do Val
-isdefinedglobal_row w m x how = elim how [
-    [] ↦ asked true
-  | i ∷ os ↦ elim i [
-      bits t n ↦ cond (alike K.Bool t) (in_order_of true false "isdefined: module binding cannot be accessed non-atomically" os (asked (eqb n 1))) wrong
-    | _ ↦ wrong
-    ]
-  ]
-  where
-    asked : Bool → Do Val
-    asked imports = named_in "isdefined" m x (λ n y. do
-      D ← definitions
-      there ← is_defined w n y
-      give (bool (there && (imports || not (is_import (own n y (upto w D.events)))))))
-    wrong : Do Val
-    wrong = type_error "isdefined" "" K.Bool (elim how [ i ∷ os ↦ i | [] ↦ m ])
+isdefinedglobal_row w m x how = named_in "isdefined" m x (λ n y. do
+  imports ← elim how [ [] ↦ give true | i ∷ _ ↦ elim i [ bits t b ↦ cond (alike K.Bool t) (give (eqb b 1)) (type_error "isdefined" "" K.Bool (bits t b)) | _ ↦ type_error "isdefined" "" K.Bool x ] ]
+  o ← elim how [ [] ↦ give 1 | i ∷ os ↦ one_order "isdefined" reading 1 os ]
+  of_binding "isdefined" "accessed" o
+  D ← definitions
+  there ← is_defined w n y
+  give (bool (there && (imports || not (is_import (own n y (upto w D.events)))))))
 
 abbrev pub binding_type_row : ℕ → Val → Val → Do Val
 binding_type_row w m x = named_in "get_binding_type" m x (λ n y. do
@@ -182,14 +175,15 @@ abbrev pub global_ref : ℕ → Text → Val
 global_ref m x = struct K.GlobalRef (more (def K.Module m) (more (sym x) (gap empty)))
 
 -- The object with a global's one cell, and its type, once it's sure that `v` may be put there.
-abbrev pub writable : String → Judge → ℕ → Val → Val → Val → Do (Ref × Ty)
-writable who J w m x v = named_in who m x (λ n y. do
+abbrev pub writable : String → Judge → ℕ → Val → Val → Val → Do (Unit {0}) → Do (Ref × Ty)
+writable who J w m x v fits = named_in who m x (λ n y. do
+  fits
   D ← definitions
   elim (own n y (upto w D.events)) [
       none ↦ do f ← meaning w n y; not_writable D n y f
     | some a ↦ elim a [
         variable r t ↦ do
-          ok ← settle (J.sub D (looked_up v) t)
+          ok ← settle (J.sub D (isa_type v) t)
           cond ok (give (r, t)) (throw (struct K.TypeError (pack (sym (bytes who) ∷ global_ref n y ∷ typ t ∷ v ∷ []))))
       | declared r ↦ give (r, K.Any)
       | constant c ↦ complain K.ErrorException (join (bytes "invalid assignment to constant ") (join (full_name D n y)
@@ -199,8 +193,9 @@ writable who J w m x v = named_in who m x (λ n y. do
     ])
 
 abbrev pub setglobal_row : Judge → ℕ → Val → Val → Val → List Val → Do Val
-setglobal_row J w m x v how = in_order_of false true "setglobal!: module binding cannot be written non-atomically" how do
-  c ← writable "setglobal!" J w m x v
+setglobal_row J w m x v how = do
+  o ← one_order "setglobal!" writing 5 how
+  c ← writable "setglobal!" J w m x v (of_binding "setglobal!" "written" o)
   write c.0 0 (some v)
   give v
 

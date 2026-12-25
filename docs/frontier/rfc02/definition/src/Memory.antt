@@ -2,7 +2,7 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
@@ -14,7 +14,7 @@ from julia.State use
     ref, struct, sym, typ, union
 from julia.Lists use all_of, if_some, join, len, same
 from julia.Verbs use Do, cell, definitions, give, head, new, whose, write, ◌>>=◌, ◌>>◌
-from julia.Types use alike, decl, field_types, looked_up, params, same_ty, typeof
+from julia.Types use alike, decl, field_types, is_named, isa_type, params, same_ty, typeof, wrapper
 from julia.Layout use Layout, element, fields_placed, layout_of, stride
 from julia.Bytes use byte_list, cut, fresh, is_pointer, of_byte_list, of_number, shifted, spliced, to_number
 from julia.Record use is_atomic, layout_record
@@ -22,6 +22,7 @@ from julia.Written use written_place, written_val
 from julia.Rows use
     Judge, bool, can't_happen, complain, int, not_yet, out_of_bounds, pointer_to, settle, type_error, undefined_behavior, unit
 from julia.Fields use cells, elements, filled, loaded, memory_type, ref_type, store_of, window
+from julia.Orders use Access, fitting, order_of, reading, refused, two_orders, writing
 
 -- ---- Making a Memory
 
@@ -31,14 +32,18 @@ TOO_LARGE = bytes "invalid GenericMemory size: the number of elements is either 
 -- A Memory of plain elements starts as zero bytes, where rc1's holds whatever was there. An empty one is an object like any other,
 -- where rc1 has a single empty Memory for each type: `===` can see that.
 abbrev pub memorynew_row : Val → Val → Do Val
-memorynew_row (typ t) (bits _ n) = do
+memorynew_row (typ t) (bits u n) = cond (not (alike K.Int64 u)) (type_error "memorynew" "" K.Int64 (bits u n)) (do
   D ← definitions
-  elim (element D t) [
+  cond (is_named K.GenericMemory′ t && not (has_kind (params t))) (complain K.ErrorException (bytes "GenericMemory kind must be :not_atomic or :atomic")) (elim (element D t) [
       none ↦ type_error "memorynew" "" K.DataType (typ t)
     | some e ↦ cond (ltb (n * (1 + stride e.1)) (2 ^ 63))
         (do r ← new t (n * stride e.1) (all_of n (fresh D e.0)); give (ref t r))
         (complain K.ArgumentError TOO_LARGE)
-  ]
+  ]))
+  where
+    has_kind : List Val → Bool
+    has_kind (sym x ∷ _) = same x (bytes "not_atomic") || same x (bytes "atomic")
+    has_kind vs = false
 memorynew_row t n = type_error "memorynew" "" K.DataType t
 
 -- ---- References to elements. rc1's runtime checks the bounds whatever the flag says, and so does this
@@ -57,13 +62,6 @@ memoryrefnew_row _ = not_yet "memoryrefnew of these"
 abbrev pub memoryrefoffset_row : Val → Do Val
 memoryrefoffset_row (item t r e) = give (int (e + 1))
 memoryrefoffset_row v = type_error "memoryrefoffset" "" (K.Any) v
-
--- The order that an access asks for has to fit the Memory's kind.
-abbrev pub fits_order : Ty → Val → {A : Type 0} → Do A → Do A
-fits_order t (sym x) go = cond (is_atomic t)
-  (cond (same x (bytes "not_atomic")) (complain K.ConcurrencyViolationError (bytes "memoryref: atomic memory cannot be accessed non-atomically")) go)
-  (cond (same x (bytes "not_atomic")) go (complain K.ConcurrencyViolationError (bytes "memoryref: non-atomic memory cannot be accessed atomically")))
-fits_order t v go = type_error "memoryref" "" K.Symbol v
 
 -- `n` cells from one object to another, or within one: all are read before any is written.
 abbrev pub read_cells : Ref → ℕ → ℕ → Do (List Cell)
@@ -289,7 +287,7 @@ pointerref_row p i = type_error "pointerref" "" K.Any p
 abbrev pub pointerset_row : Judge → Val → Val → Val → Do Val
 pointerset_row J (ptr t p o) v (bits _ i) = do
   D ← definitions
-  ok ← settle (J.sub D (looked_up v) (target t))
+  ok ← settle (J.sub D (isa_type v) (target t))
   cond ok
     (elim (layout_of D (target t)) [
         none ↦ not_yet "a type nested so deep"
@@ -325,62 +323,109 @@ seen_through D u (inside q) o = do
   give (elim c [ some x ↦ cond (same_ty x.1 u) (in_cell q x.0) (behind (ptr (pointer_to u) (inside q) o)) | none ↦ behind (ptr (pointer_to u) (inside q) o) ])
 seen_through D u p o = give (behind (ptr (pointer_to u) p o))
 
--- element `e` of a Memory, seen at type `t`, that has any at all; and the type of its elements
+-- of a `MemoryRef`: its second parameter
+abbrev pub element_type : Ty → Ty
+element_type t = elim (params t) [ _ ∷ ps ↦ elim ps [ typ u ∷ _ ↦ u | _ ↦ K.Any ] | _ ↦ K.Any ]
+
+-- Element `e` of a Memory, seen at type `t`, that has any at all; and the type of its elements. Only through a window does it matter how many
+-- bytes one takes.
 abbrev pub element_of : Ty → Ref → ℕ → Do (Stands × Ty)
 element_of t r e = do
   D ← definitions
   s ← store_of r
-  elim (element D (memory_type t)) [
-      none ↦ not_yet "a Memory of such elements"
-    | some u ↦ elim s [
-        cells n ↦ cond (eqb n 0) (out_of_bounds (ref (memory_type t) r) (int 1)) (give (in_cell r e, u.0))
-      | window p o n ↦ cond (eqb n 0) (out_of_bounds (ref (memory_type t) r) (int 1))
-          (do c ← seen_through D u.0 p (o + e * stride u.1); give (c, u.0))
-      ]
+  elim s [
+      cells n ↦ cond (eqb n 0) (out_of_bounds (ref (memory_type t) r) (int 1)) (give (in_cell r e, element_type t))
+    | window p o n ↦ cond (eqb n 0) (out_of_bounds (ref (memory_type t) r) (int 1)) (elim (element D (memory_type t)) [
+        none ↦ not_yet "a Memory of such elements"
+      | some u ↦ do c ← seen_through D u.0 p (o + e * stride u.1); give (c, u.0)
+      ])
   ]
 
 abbrev pub FIRST : Val
 FIRST = int 1
 
-abbrev pub memoryrefget_row : Val → Val → Do Val
-memoryrefget_row (item t r e) order = fits_order t order (do
-  c ← element_of t r e
-  elim c.0 [ in_cell q i ↦ do x ← cell q i; loaded x | behind p ↦ pointerref_row p FIRST ])
-memoryrefget_row v order = type_error "memoryrefget" "" K.Any v
+-- What an access to an element names after the values that it needs: a `MemoryRef`, one order or two, and whether to check bounds. The last
+-- one changes nothing here: only making a `MemoryRef` checks.
+abbrev pub is_item : Val → Bool
+is_item (item t r e) = true
+is_item v = false
+
+abbrev pub item_type : Val → Ty
+item_type (item t r e) = t
+item_type v = K.Any
+
+abbrev pub named_well : String → Val → Val → Do (Unit {0})
+named_well who m check = do
+  D ← definitions
+  cond (is_item m) (cond (alike K.Bool (typeof check)) (give tt) (type_error who "" K.Bool check))
+    (type_error who "" (elim (wrapper D K.GenericMemoryRef′) [ some t ↦ t | none ↦ K.Any ]) m)
+
+abbrev pub one_fits : String → Access → String → Val → Val → Do (Unit {0})
+one_fits who a done m order = do n ← order_of who a order; fitting who "memory" done (is_atomic (item_type m)) n
+
+abbrev pub two_fit : String → Val → Val → Val → Do (Unit {0})
+two_fit who m success failure = do
+  o ← two_orders who 0 (success ∷ (failure ∷ []))
+  cond (not (is_atomic (item_type m)) && not (eqb o.1 0)) (refused (bytes "invalid atomic ordering")) (do
+    fitting who "memory" "written" (is_atomic (item_type m)) o.0
+    fitting who "memory" "accessed" (is_atomic (item_type m)) o.1)
+
+abbrev pub memoryrefget_row : Val → Val → Val → Do Val
+memoryrefget_row m order check = do
+  named_well "memoryrefget" m check
+  one_fits "memoryrefget" reading "accessed" m order
+  elim m [
+      item t r e ↦ do
+        c ← element_of t r e
+        elim c.0 [ in_cell q i ↦ do x ← cell q i; loaded x | behind p ↦ pointerref_row p FIRST ]
+    | _ ↦ can't_happen "no `MemoryRef`"
+    ]
 
 -- An element and its type, once it's sure that `v` may be put there.
-abbrev pub element_for : String → Judge → Val → Val → Val → Do (Stands × Ty)
-element_for who J (item t r e) v order = fits_order t order (do
+abbrev pub element_for : String → Judge → Val → Val → Do (Stands × Ty)
+element_for who J (item t r e) v = do
   D ← definitions
   c ← element_of t r e
-  ok ← settle (J.sub D (looked_up v) c.1)
-  cond ok (give c) (type_error who "" c.1 v))
-element_for who J m v order = type_error who "" K.Any m
+  ok ← settle (J.sub D (isa_type v) c.1)
+  cond ok (give c) (type_error who "" c.1 v)
+element_for who J m v = can't_happen "no `MemoryRef`"
 
-abbrev pub memoryrefset_row : Judge → Val → Val → Val → Do Val
-memoryrefset_row J m v order = do
-  c ← element_for "memoryrefset!" J m v order
+abbrev pub memoryrefset_row : Judge → Val → Val → Val → Val → Do Val
+memoryrefset_row J m v order check = do
+  named_well "memoryrefset!" m check
+  one_fits "memoryrefset!" writing "written" m order
+  c ← element_for "memoryrefset!" J m v
   elim c.0 [ in_cell q i ↦ do put_cell q i (some v); give v | behind p ↦ do x ← pointerset_row J p v FIRST; give v ]
 
 -- its cell, for what reads and writes in one move
-abbrev pub memory_place : String → Judge → Val → Val → Val → Do (Ref × ℕ × Ty)
-memory_place who J m v order = do
-  c ← element_for who J m v order
+abbrev pub memory_place : String → Judge → Val → Val → Do (Ref × ℕ × Ty)
+memory_place who J m v = do
+  c ← element_for who J m v
   elim c.0 [ in_cell q i ↦ give (q, i, c.1) | behind p ↦ not_yet "a swap in a Memory that shows another type's bytes" ]
 
-abbrev pub memoryrefunset_row : Val → Val → Do Val
-memoryrefunset_row (item t r e) order = fits_order t order (do
-  D ← definitions
-  c ← element_of t r e
-  -- a plain element stays what it is: only a reference can be taken away
-  elim c.0 [ in_cell q i ↦ elim (fresh D c.1) [ some v ↦ give unit | none ↦ do put_cell q i none; give unit ] | behind p ↦ give unit ])
-memoryrefunset_row m order = type_error "memoryrefunset!" "" K.Any m
+abbrev pub memoryrefunset_row : Val → Val → Val → Do Val
+memoryrefunset_row m order check = do
+  named_well "memoryrefunset!" m check
+  one_fits "memoryrefunset!" writing "written" m order
+  elim m [
+      item t r e ↦ do
+        D ← definitions
+        c ← element_of t r e
+        -- a plain element stays what it is: only a reference can be taken away
+        elim c.0 [ in_cell q i ↦ elim (fresh D c.1) [ some v ↦ give unit | none ↦ do put_cell q i none; give unit ] | behind p ↦ give unit ]
+    | _ ↦ can't_happen "no `MemoryRef`"
+    ]
 
-abbrev pub isassigned_row : Val → Val → Do Val
-isassigned_row (item t r e) order = fits_order t order (do
-  s ← store_of r
-  elim s [ cells n ↦ do c ← cell r e; give (filled c) | window p o n ↦ give (bool (ltb e n)) ])
-isassigned_row m order = type_error "memoryref_isassigned" "" K.Any m
+abbrev pub isassigned_row : Val → Val → Val → Do Val
+isassigned_row m order check = do
+  named_well "memoryref_isassigned" m check
+  one_fits "memoryref_isassigned" reading "accessed" m order
+  elim m [
+      item t r e ↦ do
+        s ← store_of r
+        elim s [ cells n ↦ do c ← cell r e; give (filled c) | window p o n ↦ give (bool (ltb e n)) ]
+    | _ ↦ can't_happen "no `MemoryRef`"
+    ]
 
 -- `n` elements of type `u`, `k` bytes each, from one place to another. If both places are cells of this type, the cells themselves: so what
 -- has no bytes, such as a reference, goes along.

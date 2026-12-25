@@ -30,8 +30,12 @@ function splat(iterate, f, args...)
 end
 
 # modifyfield!, modifyglobal! and memoryrefmodify!: read, call, and write if nothing has changed meanwhile. The pair has the place's type
+# The order of an access that reads and writes, for each half of it: the strongest, or none. The rows have checked that it's one.
+half(order) = order === :not_atomic ? order : :sequentially_consistent
+
 function modify_field(x, name, op, v, order)
     T = Core.fieldtype(Core.typeof(x), name)
+    order = half(order)
     old = Core.getfield(x, name, order)
     while true
         new = op(old, v)
@@ -43,6 +47,7 @@ end
 
 function modify_memory(ref, op, v, order, boundscheck)
     T = Core._svec_ref(Core.typeof(ref).parameters, 2)
+    order = half(order)
     old = Core.memoryrefget(ref, order, boundscheck)
     while true
         new = op(old, v)
@@ -417,5 +422,80 @@ wait_for_event() = ccall(:verne_event, Int, ())
 leave(code) = ccall(:verne_exit, Union{}, (Int32,), code)
 note(t, i, x) = ccall(:verne_note, Cvoid, (Any, Int, Any), t, i, x)       # in a task's object: 1, it has begun; 2, what it's handling now
 run_code(code, statics, args) = ccall(:verne_run_code, Any, (Any, Any, Any), code, statics, args)
+
+# jl_lower. `Base._defaultctors` writes the constructors of a struct that has none of its own, and has rc1's lowerer turn them into statements while
+# the program runs. That lowerer is too large for this. All that it's asked for there has one of two shapes, and these are written here as it does:
+#
+#   T(a, b, ...) = new(a, b, ...)      where a parametric T is new{A, B, ...}
+#   T(a, b, ...) = new(...)            where a field of type F is `a isa F ? a : convert(F, a)`, and one of type Any is `a`
+# The names below are imported since `Core.svec` in a method's code is a call of `getproperty`, which takes four statements.
+using Core: svec, _expr, _svec_len, SSAValue, SlotNumber, GotoNode, GotoIfNot, ReturnNode, memoryrefget, memoryrefnew, memoryrefset!, _apply_iterate
+using Core.Intrinsics: add_int, sle_int
+const UNNAMED, SELF = Symbol(""), Symbol("#ctor-self#")
+item(xs, i) = memoryrefget(memoryrefnew(getfield(xs, :ref), i, false), :not_atomic, false)
+as_vector(xs) = getfield(_apply_iterate(iterate, _expr, (:block,), xs), :args)
+
+function filled(T, n, x)
+    xs = Array{T,1}(undef, n)
+    i = 1
+    while sle_int(i, n)
+        memoryrefset!(memoryrefnew(getfield(xs, :ref), i, false), x, :not_atomic, false)
+        i = add_int(i, 1)
+    end
+    return xs
+end
+
+function lower(mod, lambda, world, warn, loc)
+    lambda isa Expr && lambda.head === :lambda && item(item(lambda.args, 1), 1) === SELF || ccall(:verne_no_lowerer, Union{}, ())
+    args, body = item(lambda.args, 1), item(lambda.args, 2).args
+    new = item(item(body, length(body)).args, 1).args       # of the last statement, `return new(T, ...)`
+    self, code = SlotNumber(1), svec()
+    T = item(new, 1)
+    if T isa Expr                                           # Expr(:curly, T, Expr(:static_parameter, 1), ...)
+        T = T.args
+        ps, i = svec(), 2
+        while i <= length(T)
+            code = svec(code..., item(T, i))
+            ps = svec(ps..., SSAValue(i - 1))
+            i += 1
+        end
+        code = svec(code..., _expr(:call, GlobalRef(Core, :apply_type), item(T, 1), ps...))
+        T = SSAValue(i - 1)
+    else
+        T = self
+    end
+    made, slots, i = svec(T), length(args), 2
+    while i <= length(new)                                  # field i - 1, whose argument is in slot i
+        x = SlotNumber(i)
+        if !(item(new, i) isa Symbol)
+            n = _svec_len(code)
+            slots += 1
+            it, F, is, f = SlotNumber(slots), SSAValue(n + 2), SSAValue(n + 4), SSAValue(n + 9)
+            code = svec(code...,
+                GlobalRef(Core, :fieldtype), _expr(:call, SSAValue(n + 1), self, i - 1),
+                GlobalRef(Core, :isa), _expr(:call, SSAValue(n + 3), x, F),
+                GotoIfNot(is, n + 9),
+                x, _expr(:(=), it, SSAValue(n + 6)), GotoNode(n + 11),
+                GlobalRef(Base, :convert), _expr(:(=), it, _expr(:call, f, F, x)),
+                it)
+            x = SSAValue(n + 11)
+        end
+        made = svec(made..., x)
+        i += 1
+    end
+    code = svec(code..., _expr(:new, made...), ReturnNode(SSAValue(_svec_len(code) + 1)))
+    names = filled(Symbol, slots, UNNAMED)
+    i = 1
+    while i <= length(args)
+        memoryrefset!(memoryrefnew(getfield(names, :ref), i, false), item(args, i), :not_atomic, false)
+        i += 1
+    end
+    return svec(code_info(as_vector(code), names, length(args), loc.file))
+end
+
+# A `CodeInfo` that nobody has inferred yet. The lines of its statements stay unknown.
+@eval code_info(code, slots, nargs, file) = $(Expr(:new, :(Core.CodeInfo), :code, :(Core.DebugInfo(file)), :(length(code)),
+    :(filled(Core.UInt32, length(code), 0x00000000)), :slots, :(filled(Core.UInt8, length(slots), 0x08)), nothing, :(Core.Any), nothing, nothing,
+    :(UInt(1)), :(typemax(UInt)), nothing, :(nargs % UInt), false, false, false, false, false, 0x00, 0x00, 0x0000, 0xffff))
 
 end

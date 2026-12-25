@@ -9,19 +9,20 @@ from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use
-    Ref, Decl, Defs, Event, Kind, Map, Text, Ty, Val, Vals, Var, abstract, adds, bits, bottom, boxed, constant, declared, def, empty, every, gap,
-    imported, means, more, mutable, named, only, plain, primitive, ref, removes, sets_super, sets_types, struct, sym, typ, type,
-    union, uses, var, vararg, varargs, variable
+    Decl, Defs, Event, Kind, Map, Ref, Text, Ty, Val, Vals, Var, abstract, adds, bits, bottom, boxed, constant, declared, def, empty, every,
+    gap, imported, means, more, mutable, named, only, plain, primitive, ref, removes, sets_super, sets_types, struct, sym, typ, type, union,
+    uses, var, vararg, varargs, variable
 from julia.Lists use all_of, each, join, len, nth, or_else, same
 from julia.Verbs use Do, defines, definitions, give, new, ◌>>=◌, ◌>>◌
 from julia.Types use
-    alike, as_params, decl, field_names, given, late_super, open_ty, pack, put_ty, same_ty, typeof, types_given, tys_of, under, var_name,
-    var_ref
-from julia.Rows use Judge, bool, complain, equal_types, in_table, not_yet, tuple_of, type_error, undefined_behavior, unit
+    alike, as_params, decl, field_names, given, late_super, open_ty, pack, put_ty, same_ty, typeof, types_given, tys_of, under, upper,
+    var_name, var_ref
+from julia.Rows use Judge, bool, complain, equal_types, in_table, not_yet, settle, tuple_of, type_error, undefined_behavior, unit
 from julia.TypeRows use TYPE, applied, tidy, united
 from julia.Fields use vector_of_any
 from julia.Globals use module_name, own, read_global
 from julia.Code use body_of
+from julia.Maps use get
 
 -- ---- A generic function: a type of its own, with one value
 
@@ -110,6 +111,19 @@ file_of (struct t (more n (more (sym x) vs))) = x
 file_of v = bytes "none"
 
 -- `svec(svec(types...), svec(variables...), line)` and a `CodeInfo`
+-- Could a function of this type be one of Julia's builtins? Then a program can't give it a method.
+abbrev pub meets_builtin : Judge → Defs → Ty → Do Bool
+meets_builtin J D (union a b) = do x ← meets_builtin J D a; y ← meets_builtin J D b; give (x || y)
+meets_builtin J D (every v t) = meets_builtin J D t
+meets_builtin J D (var v) = above_or_below J D (upper v)
+  where
+    above_or_below : Judge → Defs → Ty → Do Bool
+    above_or_below J D t = do x ← settle (J.sub D t K.Builtin); y ← settle (J.sub D K.Builtin t); give (x || y)
+meets_builtin J D (type t) = give false
+meets_builtin J D (only t) = give false
+meets_builtin J D bottom = give false
+meets_builtin J D t = do x ← settle (J.sub D t K.Builtin); y ← settle (J.sub D K.Builtin t); give (x || y)
+
 abbrev pub method_row : Judge → ℕ → Option Ref → Val → Val → Do Val
 method_row J m table (struct a (more (struct b types) (more (struct c vars) (more line rest)))) (ref t code) = do
   D ← definitions
@@ -121,13 +135,18 @@ method_row J m table (struct a (more (struct b types) (more (struct c vars) (mor
     (cond (not (all_arguments ts)) (complain K.ArgumentError (join (bytes "invalid type for argument in method definition for ") name))
     (cond (open_ty [] sig) (complain K.ArgumentError (join (bytes "method definition for ") (join name (bytes " has free type variables"))))
     (do
+      closed ← cond (in_table none table) (meets_builtin J D (elim (tys_of ts) [ f ∷ _ ↦ f | [] ↦ K.Any ])) (give false)
+      cond closed (complain K.ErrorException (join (bytes "cannot add methods to builtin function `") (join name (bytes "`")))) (add D ts statics sig name))))
+  where
+    add : Defs → List Val → List Var → Ty → Text → Do Val
+    add D ts statics sig name = do
       b ← body_of code name m statics (file_of line)
       old ← replaced J D table sig D.events 0
       r ← new K.Method 208 (all_of (len (field_names D K.Method)) none)
       defines [] [] (join (each removes old) (adds (record {
           sig = sig; name = name; home = m; body = some (record b { nargs = len ts; isva = ends_open ts }); generator = none; object = r; table = table;
         }) ∷ []))
-      give (ref K.Method r))))
+      give (ref K.Method r)
 method_row J m table v code = complain K.ErrorException (bytes "define_method: invalid argument data")
 
 -- ---- Types made in steps: declared, then a supertype, then the types of its fields
@@ -177,19 +196,30 @@ head_number t = none
 abbrev pub is_abstract : Defs → Ty → Bool
 is_abstract D t = elim (decl D t) [ some d ↦ elim d.kind [ abstract ↦ true | _ ↦ false ] | none ↦ false ]
 
-abbrev pub set_super : Defs → ℕ → Text → Ty → Do Val
-set_super D n x (named k ps) = cond (eqb k n) (not_a_supertype x "a type cannot subtype itself.")
-  (cond (is_abstract D (named k ps)) (do defines [] [] (sets_super n (named k ps) ∷ []); give unit) (not_a_supertype x "can only subtype abstract types."))
-set_super D n x u = not_a_supertype x "can only subtype data types."
+abbrev pub may_be_super : Judge → Defs → ℕ → Text → Ty → Do (Unit {0})
+may_be_super J D n x (every v t) = do may_be_super J D n x t; not_yet "the text of an error: a supertype with unbound type parameters"
+may_be_super J D n x (union a b) = not_a_supertype x "cannot subtype a Union type."
+may_be_super J D n x (var v) = not_a_supertype x "cannot subtype a type variable."
+may_be_super J D n x (type t) = not_a_supertype x "cannot add subtypes to Type."
+may_be_super J D n x (only t) = not_a_supertype x "cannot add subtypes to Type."
+may_be_super J D n x (named k ps) = cond (eqb k n) (not_a_supertype x "a type cannot subtype itself.")
+  (cond (eqb k K.Tuple′) (not_a_supertype x "cannot subtype a tuple type.")
+  (cond (eqb k K.NamedTuple′) (not_a_supertype x "cannot subtype a named tuple type.") (do
+    kinds ← settle (J.sub D (named k ps) K.AnyType)
+    builtin ← settle (J.sub D (named k ps) K.Builtin)
+    cond kinds (not_a_supertype x "cannot add subtypes to Type.")
+      (cond builtin (not_a_supertype x "cannot add subtypes to Core.Builtin.")
+      (cond (is_abstract D (named k ps)) (give tt) (not_a_supertype x "can only subtype abstract types."))))))
+may_be_super J D n x t = not_yet "the text of an error: a supertype that is no type"
 
-abbrev pub setsuper_row : Val → Val → Do Val
-setsuper_row (typ t) (typ u) = do
+abbrev pub setsuper_row : Judge → Val → Val → Do Val
+setsuper_row J (typ t) (typ u) = do
   D ← definitions
   elim (head_number t) [
       none ↦ type_error "_setsuper!" "" K.DataType (typ t)
-    | some n ↦ set_super D n (elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ]) u
+    | some n ↦ do may_be_super J D n (elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ]) u; defines [] [] (sets_super n u ∷ []); give unit
     ]
-setsuper_row t v = type_error "_setsuper!" "" K.DataType t
+setsuper_row J t v = type_error "_setsuper!" "" K.DataType t
 
 abbrev pub typebody_row : Val → Option (List Val) → Do Val
 typebody_row (typ t) none = give (typ t)
@@ -276,6 +306,7 @@ finished J D lo e m [] = give []
 finished J D lo e m (i ∷ is) = do
   super ← resolved 100 J D e i.super []
   types ← all_resolved J D e i.types
+  may_be_super J D (elim (get (var_ref i.var) e) [ some (typ t) ↦ or_else (head_number t) 0 | _ ↦ 0 ]) (var_name i.var) super
   rest ← finished J D lo e m is
   let d = first_decl m i
   give (record d { super = some super; types = types; kind = cond i.is_mutable d.kind (cond (some_mention lo types) (boxed i.given) d.kind) } ∷ rest)
