@@ -38,6 +38,8 @@ pub data PType : Type 0 where
   -- `ys::T...` with `T` a name, `Vararg{T}`.
   tva_any : PType
   tva : List ℕ → PType
+  -- A type only Core's path names, `x::Core.Builtin` (#1650): Core's global, not Main's.
+  tcore : List ℕ → PType
 
 pub data Core : Type 0 where
   lit : Lit → Core
@@ -315,11 +317,25 @@ curly_nodes zero e = none
 curly_nodes (suc d) (e_sym t sp) = some ((t, none) ∷ [])
 curly_nodes (suc d) other = let (h, args) = spine other in curly_shape (curly_nodes d) h args
 
--- A parameter's type: a name, or a curly (`Type{T}`, `Union{…}`, `Tuple{…}`), nested up to
--- `curly_depth`.
+-- The types a program names by a `Core.` path alone (#1650), as Core doesn't export them:
+-- `Core.IntrinsicFunction`, an intrinsic's type (#1607), and `Core.Builtin`, its supertype.
+abbrev pub core_type_name : List ℕ → Bool
+core_type_name x = same x (bytes "IntrinsicFunction") || same x (bytes "Builtin")
+
+-- `Core.X`, as ast gives it, for such a type (#1650): its name.
+abbrev pub core_type_expr : Expr → Option (List ℕ)
+core_type_expr (e_app (e_app (e_head h sp) (e_sym m s1)) (e_quoted (e_sym x s2))) =
+  cond (same_head h (HeadToken Dot) && same m (bytes "Core") && core_type_name x) (some x) none
+core_type_expr other = none
+
+-- A parameter's type: a name, a type only Core's path names (`Core.Builtin`, #1650), or a curly
+-- (`Type{T}`, `Union{…}`, `Tuple{…}`), nested up to `curly_depth`.
 abbrev pub ptype_of : Expr → Option PType
 ptype_of (e_sym t sp) = some (tname t)
-ptype_of other = elim (curly_nodes curly_depth other) [ | some ns ↦ some (tcurly ns) | none ↦ none ]
+ptype_of other = elim (core_type_expr other) [
+  | some x ↦ some (tcore x)
+  | none ↦ elim (curly_nodes curly_depth other) [ | some ns ↦ some (tcurly ns) | none ↦ none ]
+]
 
 -- A parameter: `x`, or `x::T` with `T` a name or a curly of names. Anything else (a keyword, varargs,
 -- another computed type) isn't supported yet; a default is the definition's (`def_args`, #739).
@@ -765,11 +781,6 @@ intrinsic_path (app (app (head h) (ref m)) (quoted k)) x =
   same_head h (HeadToken Dot) && same m (bytes "Core") && same k (bytes "Intrinsics") && is_intrinsic x
 intrinsic_path (ref m) x = same m (bytes "Base") && is_intrinsic x
 intrinsic_path other x = false
-
--- The types a program names by a `Core.` path alone (#1650), as Core doesn't export them:
--- `Core.IntrinsicFunction`, an intrinsic's type (#1607), and `Core.Builtin`, its supertype.
-abbrev pub core_type_name : List ℕ → Bool
-core_type_name x = same x (bytes "IntrinsicFunction") || same x (bytes "Builtin")
 
 -- Whether `m.x`, with `m` desugared, is `Core.X` for such a type (#1650). Julia lowers it to `getproperty`
 -- of the module; Verne reads the type as a global of Core, as an intrinsic's path (scopes refuse it under a

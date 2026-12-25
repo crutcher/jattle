@@ -37,7 +37,8 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret` 
     `intrinsic_values` (#1607) has them as values: their type, printing, `===` and dispatch, and calls
     through them, which Julia's interpreter runs; Verne refuses such a call where the profiles differ
     (`unsupported/intrinsic_value_profile.jl`, `unsupported/intrinsic_value_muladd.jl`).
-    `intrinsic_types` (#1650) names their types by the paths `Core.IntrinsicFunction` and `Core.Builtin`.
+    `intrinsic_types` (#1650) names their types by the paths `Core.IntrinsicFunction` and `Core.Builtin`,
+    and `intrinsic_type_methods` writes methods and a struct field on them.
 
   The folder's default comparison modes are `paths merged` ([`compare_defaults.txt`](../compare_defaults.txt),
   #1535): the file's path written `FILE`, and, for a program that writes to stderr before it ends (one
