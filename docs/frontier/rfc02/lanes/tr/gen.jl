@@ -520,6 +520,10 @@ function col(g, i; into=nothing)
         if canfuse(g, a, keys(IO_)); y = node(g, a); return vec!(g, "i3", K -> (IO_[y.op] * 9 + o) * 8 + K, i, [y.args; b]; into)
         elseif canfuse(g, b, keys(IO_)); y = node(g, b); return vec!(g, "i3r", K -> (IO_[y.op] * 9 + o) * 8 + K, i, [a; y.args]; into); end
         return vec!(g, "i2", K -> o * 3 + K, i, [a, b]; into)
+    elseif op in (:fmin, :fmax) && any(a -> canfuse(g, a, keys(MO)), x.args)
+        a, b = x.args; m = op === :fmin ? 0 : 1
+        if canfuse(g, b, keys(MO)); y = node(g, b); return vec!(g, "m3r", K -> (MO[y.op] * 2 + m) * 8 + K, i, [a; y.args]; into); end
+        y = node(g, a); return vec!(g, "m3", K -> (MO[y.op] * 2 + m) * 8 + K, i, [y.args; b]; into)
     elseif op in (:sdiv, :udiv, :srem, :urem, :fmin, :fmax, :hmin, :hmax); return vec!(g, string(op), K -> K, i, x.args; into)
     elseif op in (:fcopysign, :hcopysign); return vec!(g, op === :fcopysign ? "copysign" : "hcopysign", K -> K, i, x.args; into)
     elseif op in (:phi, :out); error("no column for $(op) $(x.imm)")
@@ -542,6 +546,13 @@ function bit(g, i)
     elseif haskey(CMPI, op); return make("ci2", K -> CMPI[op] * 3 + K, x.args)
     elseif op in (:band, :bor, :bxor)
         a, b = x.args
+        if op === :band
+            un(j) = node(g, j).op === :bnot && find(g, j) === nothing && get(g.uses[end], j, 0) == 1 ? (node(g, j).args[1], 1) : (j, 0)
+            for T in (CMPF, CMPH), (s, t) in ((a, b), (b, a)); (w, N) = un(t)
+                canfuse(g, s, keys(T)) && canfuse(g, w, keys(T)) && T[node(g, s).op] < 3 && T[node(g, w).op] < 3 || continue
+                return make(T === CMPF ? "cff" : "chh", K -> ((T[node(g, s).op] * 3 + T[node(g, w).op]) * 2 + N) * 16 + K, [node(g, s).args; node(g, w).args])
+            end
+        end
         if op === :band && node(g, b).op === :bnot && find(g, b) === nothing; m, n = bit(g, a), bit(g, node(g, b).args[1]); d = new(g, :b); out!(g, "BANDN", d, m, n); return note!(g, i, d); end
         if op === :band && node(g, a).op === :bnot && find(g, a) === nothing; m, n = bit(g, b), bit(g, node(g, a).args[1]); d = new(g, :b); out!(g, "BANDN", d, m, n); return note!(g, i, d); end
         m, n = bit(g, a), bit(g, b); d = new(g, :b); out!(g, op === :band ? "BAND" : op === :bor ? "BOR" : "BXOR", d, m, n); return note!(g, i, d)
@@ -1008,6 +1019,7 @@ function prepare(g, i)
 end
 operand_(g, i) = node(g, i).bool ? (kindof(g, i) === :U ? sreg(g, i) : bit(g, i)) : operand(g, i)
 
+const MO = Dict(:fadd => 0, :fsub => 1, :fmul => 2, :fdiv => 3, :fmin => 4, :fmax => 5)
 const FOLDS = Set([:fadd, :fsub, :fmul, :hadd, :hsub, :hmul, :add, :sub, :mul, :and, :or, :xor, :fmin, :fmax, :hmin, :hmax])
 "Runs a group of operations lane by lane, once in a block."
 function group!(g, q)
@@ -1036,7 +1048,11 @@ function group!(g, q)
         f = gr.phis[1]; nx = L.next[node(g, f).imm[2]]; x = node(g, nx); s = g.phireg[f]
         fold(y) = node(g, y).op in FOLDS && f in node(g, y).args && count(==(f), node(g, y).args) == 1 && (node(g, y).args[1] == f || !(node(g, y).op in (:sub, :fsub, :hsub))) && !ing(node(g, y).args[node(g, y).args[1] == f ? 2 : 1])
         if length(gr.nodes) == 2 && fold(nx)
-            v = x.args[x.args[1] == f ? 2 : 1]; c = col(g, v); a, b = column(f), column(nx)
+            v = x.args[x.args[1] == f ? 2 : 1]; a, b = column(f), column(nx)
+            if !a && !b && x.op === :fadd && !L.simd && node(g, v).op in (:fadd, :fsub, :fmul) && kindof(g, v) === :V && !haskey(g.groupof, v) && find(g, v) === nothing && node(g, v).scope == g.cur[end] && length(get(g.users, v, Set())) == 1      # `s += a * b` in one go
+                (p, u1), (q, u2) = operand.(Ref(g), node(g, v).args); out!(g, "FOLD", s, p, string(x.op), 0, 0, q, (MO[node(g, v).op] + 1) * 4 + (u1 ? 1 : 0) + (u2 ? 2 : 0)); return
+            end
+            c = col(g, v)
             free = x.op === :add || L.simd && x.op in (:fadd, :hadd)
             if !(a && b)
                 if !a && !b && free; out!(g, "VFOLD", s, c, string(x.op)); return; end

@@ -141,6 +141,13 @@ unsafe fn ch2<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], 
 unsafe fn ci2<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); bits!(a, n, q, ci::<O>(u(a, 0, K, q), u(a, 1, K, q))) } }
 /// `(a P b) < c` and its like
 unsafe fn cf3<const O: usize, const P: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); bits!(a, n, q, cmpf!(O, fo::<P>(f(a, 0, K, q), f(a, 1, K, q)), f(a, 2, K, q))) } }
+/// `a < b && c < d` and its like; with N the second is turned round
+unsafe fn cff<const O: usize, const P: usize, const N: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); bits!(a, n, q, { let y = cmpf!(P, f(a, 2, K, q), f(a, 3, K, q)); cmpf!(O, f(a, 0, K, q), f(a, 1, K, q)) & if N == 1 { !y } else { y } }) } }
+unsafe fn chh<const O: usize, const P: usize, const N: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); bits!(a, n, q, { let y = cmpf!(P, h(a, 2, K, q), h(a, 3, K, q)); cmpf!(O, h(a, 0, K, q), h(a, 1, K, q)) & if N == 1 { !y } else { y } }) } }
+/// The smaller or larger of `a O b` and `c`, in this order and (m3r) with `c` first. Which NaN comes out depends on the order.
+#[inline(always)] fn mo<const O: usize>(x: V, y: V) -> V { match O { 0 => x + y, 1 => x - y, 2 => x * y, 3 => x / y, 4 => least(x, y), _ => most(x, y) } }
+unsafe fn m3<const O: usize, const P: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); lanes!(a, n, q, { let z = mo::<O>(f(a, 0, K, q), f(a, 1, K, q)); let c = f(a, 2, K, q); if P == 0 { least(z, c) } else { most(z, c) }.to_bits() }) } }
+unsafe fn m3r<const O: usize, const P: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); lanes!(a, n, q, { let z = mo::<O>(f(a, 1, K, q), f(a, 2, K, q)); let c = f(a, 0, K, q); if P == 0 { least(c, z) } else { most(c, z) }.to_bits() }) } }
 /// `a < b ? c : d` and its like
 unsafe fn sf<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); lanes!(a, n, q, cmpf!(O, f(a, 0, K, q), f(a, 1, K, q)).select(u(a, 2, K, q), u(a, 3, K, q))) } }
 unsafe fn si<const O: usize, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); lanes!(a, n, q, ci::<O>(u(a, 0, K, q), u(a, 1, K, q)).select(u(a, 2, K, q), u(a, 3, K, q))) } }
@@ -263,6 +270,11 @@ pub fn table() -> (Vec<F>, Vec<(&'static str, usize)>) {
     at!("ch2"); o!(k3, t, ch2, [], [0 1 2 3]);
     at!("ci2"); o!(k3, t, ci2, [], [0 1 2 3 4 5]);
     at!("cf3"); o!(k8, t, cf3, [0], [0 1 2]); o!(k8, t, cf3, [1], [0 1 2]); o!(k8, t, cf3, [2], [0 1 2]); o!(k8, t, cf3, [3], [0 1 2]);
+    macro_rules! pairs2 { ($f:ident, $(($a:tt $b:tt $c:tt))*) => { $( k16!(t, $f, [$a $b $c]); )* }; }
+    at!("cff"); pairs2!(cff, (0 0 0) (0 0 1) (0 1 0) (0 1 1) (0 2 0) (0 2 1) (1 0 0) (1 0 1) (1 1 0) (1 1 1) (1 2 0) (1 2 1) (2 0 0) (2 0 1) (2 1 0) (2 1 1) (2 2 0) (2 2 1));
+    at!("chh"); pairs2!(chh, (0 0 0) (0 0 1) (0 1 0) (0 1 1) (0 2 0) (0 2 1) (1 0 0) (1 0 1) (1 1 0) (1 1 1) (1 2 0) (1 2 1) (2 0 0) (2 0 1) (2 1 0) (2 1 1) (2 2 0) (2 2 1));
+    macro_rules! m3s { ($f:ident, $($o:tt)*) => { $( o!(k8, t, $f, [$o], [0 1]); )* }; }
+    at!("m3"); m3s!(m3, 0 1 2 3 4 5); at!("m3r"); m3s!(m3r, 0 1 2 3 4 5);
     at!("sf"); o!(k16, t, sf, [], [0 1 2 3]);
     at!("si"); o!(k16, t, si, [], [0 1 2 3 4 5]);
     at!("sel"); t.push(sel::<0>); t.push(sel::<1>); t.push(sel::<2>); t.push(sel::<3>);

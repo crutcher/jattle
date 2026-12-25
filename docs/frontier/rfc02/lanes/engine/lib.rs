@@ -273,7 +273,7 @@ impl Machine {
                     let (b, s, m, n) = (self.s(i[3]), self.s(i[4]), self.s(i[5]), self.n); let d = self.bits_mut(i[1]); let mut w = 0;
                     while w * 64 < n { let mut x = 0; for l in w * 64..n.min(w * 64 + 64) { x |= scalar(i[2], b.wrapping_add(s.wrapping_mul(l as u64)), m, 0) << (l % 64); } d[w] = x; w += 1; }
                 }
-                C::FOLD => { let k = self.folds(pc - 1, end); if k > 1 { pc += k - 1; } else { self.fold(i); } }
+                C::FOLD => { let k = self.folds(pc - 1, end); if k > 1 || i[7] != 0 { pc += k - 1; } else { self.fold(i); } }
                 C::GFOLD => { // only the lanes with the guard's bit
                     let mut x = self.s(i[1]); let v = self.r[i[2] as usize]; let m = self.mask(i[4], 0); let mut w = 0;
                     while w * 64 < self.n { let mut b = m[w]; while b != 0 { let l = w * 64 + b.trailing_zeros() as usize; b &= b - 1; x = scalar(i[3], x, *v.add(l), 0); } w += 1; }
@@ -290,18 +290,29 @@ impl Machine {
         GO
     } }
 
-    /// Several sums side by side, each in its own order: the additions of one wait for each other, but not for those of the next.
+    /// Up to four sums side by side, each in its own order: the additions of one wait for each other, but not for those of the next.
+    /// What is added may be `a + b`, `a - b` or `a * b` (i[7] / 4 is 1, 2, 3; its low bits say which are the same for all lanes).
     unsafe fn folds(&mut self, at: usize, end: usize) -> usize { unsafe {
-        let op = self.code[at][3]; let mut k = 0;
-        while k < 4 && at + k < end { let i = &self.code[at + k]; if i[0] != C::FOLD as u32 || i[4] != 0 || i[3] != op { break; } k += 1; }
-        if k < 2 || op != C::fadd as u32 { return 1; }
-        macro_rules! go { ($k:expr) => {{
-            let mut x = [0.0; $k]; let mut v = [std::ptr::null_mut(); $k];
-            for j in 0..$k { let i = self.code[at + j]; x[j] = sf(self.s(i[1])); v[j] = self.r[i[2] as usize]; }
-            for l in 0..self.n { for j in 0..$k { x[j] += sf(*v[j].add(l)); } }
-            for j in 0..$k { let i = self.code[at + j]; self.set(i[1], x[j].to_bits()); }
+        let op = self.code[at][3]; let (mut k, mut kind) = (0, 0);
+        while k < 4 && at + k < end {
+            let i = &self.code[at + k]; if i[0] != C::FOLD as u32 || i[4] != 0 || i[3] != op { break; }
+            let c = i[7] / 4; if c != 0 && kind != 0 && c != kind { break; } if c != 0 { kind = c; } k += 1;
+        }
+        if op != C::fadd as u32 || k < 2 && kind == 0 { return 1; }
+        // A plain sum beside others: `v * 1`, `v + -0.0` and `v - 0.0` are `v`.
+        static NEUTRAL: [f64; 4] = [0.0, -0.0, 0.0, 1.0]; let neutral = &NEUTRAL[kind as usize] as *const f64 as *mut u64;
+        // The running values are plain locals: in an array they would go through memory at every step.
+        macro_rules! go { ($f:expr, $($j:tt $x:ident $v:ident $w:ident $sv:ident $sw:ident),*) => {{
+            $( let i = self.code[at + $j]; let mut $x = sf(self.s(i[1])); let ($v, $w) = (self.r[i[2] as usize], if i[7] == 0 { neutral } else { self.r[i[6] as usize] }); let ($sv, $sw) = ((i[7] & 1 ^ 1) as usize, if i[7] == 0 { 0 } else { (i[7] >> 1 & 1 ^ 1) as usize }); )*
+            let n = self.n;
+            if $( $sv == 1 && $sw == 1 )&&* { let mut l = 0; while l < n { $( $x += $f(sf(*$v.add(l)), $w.add(l)); )* l += 1; } }
+            else { let mut l = 0; while l < n { $( $x += $f(sf(*$v.add(l * $sv)), $w.add(l * $sw)); )* l += 1; } }
+            $( let i = self.code[at + $j]; self.set(i[1], $x.to_bits()); )*
         }}; }
-        match k { 2 => go!(2), 3 => go!(3), _ => go!(4) }
+        macro_rules! all { ($f:expr) => { match k {
+            1 => go!($f, 0 x0 v0 w0 s0 t0), 2 => go!($f, 0 x0 v0 w0 s0 t0, 1 x1 v1 w1 s1 t1), 3 => go!($f, 0 x0 v0 w0 s0 t0, 1 x1 v1 w1 s1 t1, 2 x2 v2 w2 s2 t2),
+            _ => go!($f, 0 x0 v0 w0 s0 t0, 1 x1 v1 w1 s1 t1, 2 x2 v2 w2 s2 t2, 3 x3 v3 w3 s3 t3) } }; }
+        match kind { 0 => all!(|a: f64, _: *mut u64| a), 1 => all!(|a: f64, b: *mut u64| a + sf(*b)), 2 => all!(|a: f64, b: *mut u64| a - sf(*b)), _ => all!(|a: f64, b: *mut u64| a * sf(*b)) }
         k
     } }
 

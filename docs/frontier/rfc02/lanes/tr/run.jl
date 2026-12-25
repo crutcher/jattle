@@ -171,7 +171,7 @@ end
 const REGS = Dict("UIF" => (2,), "BLOCK" => (5,), "LEAVES" => (2, 5), "CAPN" => (2,), "CAPU" => (2, 3, 4), "EVB" => (2,), "EVA" => (3, 4, 5), "VLOOP" => (5, 7, 8), "LVB" => (2,), "CAPV" => (2, 3), "CAPS" => (2, 3), "CAPB" => (2, 3), "CAPK" => (2, 3), "PK" => (2, 3), "PKB" => (2, 3),
     "LASTV" => (2, 3), "LASTB" => (2, 3), "LASTA" => (2, 3, 4), "ADVA" => (2, 3, 4), "SWAP" => (2, 3), "CLRB" => (2,), "IDX" => (2, 3, 4), "LDL" => (2, 3), "LDB" => (2, 3), "STL" => (2, 3), "STB" => (2, 3), "SEV" => (2,), "LNA" => (2, 3, 4), "ARM" => (3, 6), "REC" => (5,), "RLST" => (), "PARG" => (2, 3), "CALLS" => (), "CALL" => (3,), "PASS" => (2, 3), "RESV" => (2, 3), "PRET" => (2, 3), "RL" => (), "HALT" => (), "SCAT" => (2, 3, 4), "SHFT" => (2, 3, 4),
     "LDC" => (2, 4, 5), "LDG" => (2, 4), "LDS" => (2, 4), "STC" => (2, 4, 5), "STG" => (2, 4), "STS" => (2, 4), "SSTS" => (2, 4), "OUT" => (2, 4), "FLUSH" => (2, 4), "OWN" => (3, 4), "BAND" => (2, 3, 4), "BOR" => (2, 3, 4), "BXOR" => (2, 3, 4), "BNOT" => (2, 3), "BANDN" => (2, 3, 4),
-    "BFILL" => (2, 3), "NOP" => (2,), "FOLD" => (2, 3, 5), "GFOLD" => (2, 3, 5), "VFOLD" => (2, 3), "SER" => (), "ULOOP" => (), "FAILS" => ())
+    "BFILL" => (2, 3), "NOP" => (2,), "FOLD" => (2, 3, 5, 7), "GFOLD" => (2, 3, 5), "VFOLD" => (2, 3), "SER" => (), "ULOOP" => (), "FAILS" => ())
 shape() = Dict(names()[k] => v for (k, v) in REGS)
 isreg(kinds, c, k) = haskey(kinds, c[1]) ? k in kinds[c[1]] : true
 

@@ -2,12 +2,15 @@
 
 ## Forecast (write it before the work, and leave it)
 
-*Follows once the set of 30 is frozen, and before the translator has run on any of them.*
+Written at 11:43 UTC, before the translator or the engine had run on any of the 30: [set/FORECAST.md](set/FORECAST.md). Unchanged since. In short: 19 of 30 in blocks, 9 wins (6 to 11).
 
 ## Where it stands
 
-- 11:35 UTC: a subagent collects 42 loops without knowing the engine; a fixed draw splits them into the 30 (`set/`) and 12 sealed ones. A second one proves the rule for frames (`frames/`).
-- Julia rc1 for macOS is unpacked on the Mac in `~/verne-lanes/jl` (same commit as here).
+- 13:10 UTC: 27 of the 30 give Julia's bits at 7 sizes, bad inputs included. QuickSort is refused by the rule for frames; LogisticSGD and ParseIntegers aren't translated.
+- One round of timing on the Mac: 4 wins at n = 4,096 and at 65,536 (SearchSorted, ChiSquareTest, PNorm, BlackScholes), a fifth at 65,536 only (CoprimePairs). The kill line is 7.5.
+- The rule for frames is proved for the model (`frames/`), and runs as `writer` in `tr/graph.jl`; `results/rule.txt` has its verdict on every recursion that the 30 reach.
+- The vector loop of six instructions is proved (`running/`).
+- The 12 sealed loops are still sealed. They open when the translator is frozen.
 
 ## Decisions, with reasons
 
@@ -16,6 +19,10 @@
    *Price:* Verne would need such an inliner over its resolved code. Calls that Julia left as calls (`exp`, `sin`, user functions) are inlined by the translator itself.
 3. **The engine is new,** a general one. The old engine has one driver for each kernel shape (map, exit loop, branch, tree), so it can't run a program made by a translator. Kept: blocks of 512, columns, fused instructions, frames.
 4. **Julia keeps the code around the loop nest** (allocating the result, the last `sqrt`). The nest is cut out of the typed code and a call to the engine is put in its place. Both sides are then timed by the same clock on the same arrays.
+
+5. **Conditions that don't change in the loop** (is this step 1? is the exponent 3?) are looked at when the loop starts, and the program is made for them. Made once for each set of answers, then kept.
+6. **A recursion whose calls of itself all come last is a loop.** Otherwise its calls go into frames, if the rule allows it. A frame that can't go on (deeper than 400, or errors of two sorts) stops the block; the block takes its stores back, tries half as many lanes, and gives up at one.
+7. **Giving up is a result of its own,** never counted as a translated loop. `tr/check.jl` prints it as `GIVES UP`.
 
 ## The design, in ten lines
 
@@ -30,8 +37,24 @@
 
 ## What is proved or measured, and where
 
+| What | How sure | Where |
+|---|---|---|
+| Frames equal Julia's order if nothing that the calls reach writes, with a fallback | proved, for a model | `frames/`, `frames/run.sh` |
+| One vector loop makes its lanes' moves at once: six instructions, 15 to 21 lines for each further one, 243 shared | proved, for a copy of the loop with other casts | `running/`, `running/run.sh` |
+| 27 of 30 loops give Julia's bits, errors included | ran | `results/check.txt` |
+| Frames on eight small recursions: Julia's bits, or giving up | ran | `results/check.mini3.txt` |
+| A column instruction costs at least 0.116 ns a lane on the M2, most of it loads and stores | ran, once | `tr/opcost.jl` |
+
 ## What failed, and why
+
+- **First timing: no loop of 25 beat Julia.** What helped, in this order: branches that run only on their lanes, programs for fixed conditions, inner loops written out, faster integer division, several sums side by side.
+- **A recursion's stop was lost inside a block,** so three loops with errors ended as if nothing had happened. Found by `set/mini3.jl`, not by the 30.
+- **A store on the way to an error was forgotten** (`r[1] = -7; throw(...)`). Found by reading. Now such a path gives up.
+- **The first list of what writes was a list of what is forbidden,** and missed several builtins. Now it is a list of what is allowed.
+- **`muladd` in rc1's `x^5` isn't fused** where the same product is also computed alone. Our rule follows that, but it is a guess about LLVM, not a law.
+- **An `OpaqueClosure` made from changed code crashes in rc1** if the caller knows its type. Called through an unknown type it works. Not made small yet.
+- **The proof subagent planted faults** to test its own check. The night's rules forbid that. I removed the script and its claims; it stays in the branch's history.
 
 ## Next step
 
-The front end of the translator (`tr/`), tested on the 16 old kernels, which aren't in the set.
+Speed by general rules (RealizedVolatility, ResistorTolerance and CalendarDays are within 10%), then freeze the translator, open the 12, time everything in five rounds.

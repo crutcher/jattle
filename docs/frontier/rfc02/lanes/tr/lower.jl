@@ -38,8 +38,9 @@ mutable struct Prog
     top::Int                       # the outermost loop
     outs::Vector{Int}              # what the code after the loop needs
     never::Set{Int}                # loops that are never entered
+    same::Dict{Int,Int}            # loop values that always equal another
 end
-Prog(u, n, seen, map, loops, top, outs) = Prog(u, n, seen, map, loops, top, outs, Set{Int}())
+Prog(u, n, seen, map, loops, top, outs, same=Dict{Int,Int}()) = Prog(u, n, seen, map, loops, top, outs, Set{Int}(), same)
 
 put(p::Prog, x::P) = get!(p.seen, x) do; push!(p.n, x); length(p.n); end
 num(p, x::UInt64) = put(p, P(:const, Int[], x, false, 0))
@@ -75,9 +76,24 @@ function combined(p, op, i, j)
     x = compares(p, i); x === nothing && return nothing; y = compares(p, j); y === nothing && return nothing
     x[1] == y[1] && x[2] == y[2] || return nothing
     (k, a, b, m) = x; (_, _, c, n) = y
+    if b != c && b != 0 && c != 0 && isnumber(p, k, b) && isnumber(p, k, c)
+        # Two different numbers b < c cut the line in six: below b, b, between, c, above c, NaN (bits 1 to 32).
+        u, v = number(p, k, b), number(p, k, c); u == v && return nothing
+        u < v || ((b, c, m, n, u, v) = (c, b, n, m, v, u))
+        low(q) = q & 3 | (q & 4 == 0 ? 0 : 28) | (q & 8) << 2; high(q) = (q & 1 == 0 ? 0 : 7) | (q & 2) << 2 | (q & 4) << 2 | (q & 8) << 2
+        z = op === :band ? low(m) & high(n) : low(m) | high(n); care = (v == Inf ? 47 : 63) & (u == -Inf ? 62 : 63)
+        z & care == 0 && return bool(p, false); z & care == care && return bool(p, true)
+        for (d, side) in ((b, low), (c, high)), q in 1:14; (side(q) ⊻ z) & care == 0 && (r = literal(p, k, a, d, q); r === nothing || return r); end
+        return nothing
+    end
     b == c || b == 0 && isnumber(p, k, c) || c == 0 && isnumber(p, k, b) || return nothing
     b = max(b, c); m = op === :band ? m & n : m | n
     m == 0 && return bool(p, false); m == 15 && return bool(p, true)
+    literal(p, k, a, b, m)
+end
+number(p, k, i) = k == 'f' ? reinterpret(Float64, cval(p, i)) : Float64(reinterpret(Float32, cval(p, i) % UInt32))
+"The comparison of `a` and `b` that holds for these of the four cases, or `nothing`."
+function literal(p, k, a, b, m)
     cmp(o, u, v) = put(p, P(Symbol(k, o), [u, v], nothing, true, deepest(p, [u, v]))); non(u) = put(p, P(:bnot, [u], nothing, true, p.n[u].scope))
     b == 0 && return m == 8 ? cmp(:ne, a, a) : m == 7 ? cmp(:eq, a, a) : nothing
     m == 1 ? cmp(:lt, a, b) : m == 3 ? cmp(:le, a, b) : m == 2 ? cmp(:eq, a, b) : m == 13 ? cmp(:ne, a, b) : m == 4 ? cmp(:lt, b, a) : m == 6 ? cmp(:le, b, a) :
@@ -155,6 +171,7 @@ fl(T, s) = Symbol(T === Float64 ? "f" : T === Float32 ? "h" : giveup("numbers of
 
 function lower(p::Prog, i::Int)
     haskey(p.map, i) && return p.map[i]
+    haskey(p.same, i) && return p.map[i] = lower(p, p.same[i])
     n = p.u.nodes[i]; op = n.op; T = n.ty
     A = isempty(n.args) ? T : p.u.nodes[n.args[1]].ty
     if op === :out && n.imm in p.never || op === :which && n.imm[1] in p.never; return p.map[i] = T === Bool ? bool(p, false) : num(p, UInt64(0)); end
@@ -257,8 +274,31 @@ function guard(p, c::Cube)
     sort!(out)
 end
 
+"""
+Loop values that are always equal: same start, and the same next value if they were equal before. All are first taken to be equal, and parted until
+nothing changes. Gives for each such value the first that equals it.
+"""
+function equals(u)
+    rep = Dict{Int,Int}(); loops = [L for L in u.loops if isempty(L.calls) && length(L.next) == length(L.phi)]; canon = zeros(Int, length(u.nodes)); first_ = true
+    while true
+        num = Dict{Any,Int}()
+        for (i, n) in enumerate(u.nodes)
+            canon[i] = n.op === :phi ? get(rep, i, i) : get!(num, (n.op, Int[canon[a] for a in n.args], n.imm, n.ty, n.scope), i)
+        end
+        new = Dict{Int,Int}()
+        for L in loops
+            heads = Dict{Any,Int}()
+            for (k, f) in enumerate(L.phi)
+                (f == 0 || L.init[k] == 0 || L.next[k] == 0) && continue
+                h = get!(heads, (u.nodes[f].ty, canon[L.init[k]], first_ ? 0 : get(rep, f, f), first_ ? 0 : canon[L.next[k]]), f); h == f || (new[f] = h)
+            end
+        end
+        !first_ && new == rep && return rep
+        rep = new; first_ = false
+    end
+end
 function program(u::Unit, top::Int, outs::Vector{Int}, assume=())
-    p = Prog(u, P[], Dict{P,Int}(), Dict{Int,Int}(), Dict{Int,PLoop}(), top, Int[])
+    p = Prog(u, P[], Dict{P,Int}(), Dict{Int,Int}(), Dict{Int,PLoop}(), top, Int[], equals(u))
     for (i, x) in assume; p.map[i] = bool(p, x); end
     lowerloop!(p, top)
     p.outs = [lower(p, o) for o in outs]
@@ -266,7 +306,7 @@ function program(u::Unit, top::Int, outs::Vector{Int}, assume=())
 end
 function lowerloop!(p, id)
     L = p.u.loops[id]; items = Item[]
-    x = PLoop(id, L.parent, Cube(), Int[lower(p, i) for i in L.init], Int[], Int[lower(p, i) for i in L.phi], items, L.exits, L.writes, L.simd, L.before, Any[], Int[])
+    x = PLoop(id, L.parent, Cube(), Int[lower(p, i) for i in L.init], Int[], Int[haskey(p.same, i) ? put(p, P(:phi, Int[], p.u.nodes[i].imm, p.u.nodes[i].ty === Bool, p.u.nodes[i].scope)) : lower(p, i) for i in L.phi], items, L.exits, L.writes, L.simd, L.before, Any[], Int[])
     p.loops[id] = x
     done = Set{Any}()
     for it in L.items
