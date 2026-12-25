@@ -172,7 +172,7 @@ intr(k, a, b, c) = show_value(INTRINSICS[k + 1](a, b, c))
 const STR_NAMES = ["length", "ncodeunits", "codeunit", "getindex", "iterate", "thisind", "nextind", "lastindex",
     "firstindex", "*", "==", "isless", "<", "isequal", "string", "repr", "print", "println",
     "prevind", "isvalid", "cmp", "startswith", "endswith", "occursin", "^",
-    "findfirst", "findnext", "getindex", "reverse", "Symbol", "lpad", "rpad", "escape_string"]
+    "findfirst", "findnext", "getindex", "reverse", "Symbol", "lpad", "rpad", "escape_string", "unescape_string"]
 
 # A string call's argument, as the driver's `str_arg` reads it: the first hex digit is its kind, and the rest
 # its payload: `1` an `Int64` (16 digits), `2` a `String` (hex pairs), `3` a `Char` (Julia's word, 8 digits),
@@ -197,6 +197,9 @@ const STR_ERRORS = (StringIndexError = :StringIndexError, BoundsError = :BoundsE
 function str(k, n, a1, a2, a3)
     f = getfield(Base, Symbol(STR_NAMES[k + 1]))
     args = (str_arg(a1), str_arg(a2), str_arg(a3))[1:min(n, 3)]
+    # `escape_string(s, esc)` and `unescape_string(s, keep)` look a character up in `esc` or `keep`, which a
+    # long range answers by walking it; Verne takes neither argument yet, so they are refused unasked.
+    (f === escape_string || f === unescape_string) && length(args) != 1 && return "Unsupported -"
     io = IOBuffer()
     threw = false
     result = try

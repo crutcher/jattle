@@ -10,7 +10,9 @@ from native.List use get_or, length, take, drop
 from Rattle.lexer.specs.Lex use same
 use Rattle.base.specs.Print as p
 from Rattle.lexer.specs.Widths use text_width
-from Rattle.syntax.specs.Validate use escape_char
+from Rattle.syntax.specs.Validate use escape_char, hex_digits, oct_digits, c_escape, Digits
+use Rattle.eval.specs.Chars as ch
+from Rattle.base.specs use ok, thrown
 from Rattle.utf8.specs use decode
 
 -- Byte `i` (1-based), or 0 outside the bytes.
@@ -177,3 +179,47 @@ abbrev pub escape_str : ℕ → List ℕ → List ℕ
 escape_str zero bs = []
 escape_str (suc f) [] = []
 escape_str (suc f) (b ∷ rest) = cond (eqb b 36) [ 36 ] (escape_char b rest) ++ escape_str f (drop ((decode b rest).width - 1) rest)
+
+-- The bytes of `Char(n)` for a code point `n` below `0x110000`.
+abbrev pub point_bytes : ℕ → List ℕ
+point_bytes n = elim (ch.char_of_point n) [ | ok w ↦ p.char_bytes w | thrown e ↦ [] ]
+
+-- `\x`, `\u` or `\U` (`c`) at `i`: up to 2, 4 or 8 hex digits; none if there are none, or past U+10FFFF.
+abbrev pub unesc_hex : List ℕ → ℕ → ℕ → Option (List ℕ × ℕ)
+unesc_hex bs i c =
+  cond (eqb (Digits.k (hex_digits bs (cond (eqb c 120) 2 (cond (eqb c 117) 4 8)) (i + 1) (length bs) 0 0)) 1
+      || ltb 1114111 (Digits.n (hex_digits bs (cond (eqb c 120) 2 (cond (eqb c 117) 4 8)) (i + 1) (length bs) 0 0))) none
+    (some (cond (eqb c 120) (Digits.n (hex_digits bs 2 (i + 1) (length bs) 0 0) ∷ [])
+        (point_bytes (Digits.n (hex_digits bs (cond (eqb c 117) 4 8) (i + 1) (length bs) 0 0))),
+      Digits.i (hex_digits bs (cond (eqb c 120) 2 (cond (eqb c 117) 4 8)) (i + 1) (length bs) 0 0) + 1))
+
+-- `\` and an octal digit `c` at `i`: up to two more; none past 255.
+abbrev pub unesc_oct : List ℕ → ℕ → ℕ → Option (List ℕ × ℕ)
+unesc_oct bs i c =
+  cond (ltb 255 (Digits.n (oct_digits bs 2 (i + 1) (length bs) (c - 48)))) none
+    (some (Digits.n (oct_digits bs 2 (i + 1) (length bs) (c - 48)) ∷ [], Digits.i (oct_digits bs 2 (i + 1) (length bs) (c - 48)) + 1))
+
+-- One step of Julia's `unescape_string(s)` (`io.jl`) at byte `i` (from 0): the bytes written and where the
+-- next step starts, or none for Julia's `ArgumentError`. Every escape is ASCII, and an ASCII byte is a
+-- character of its own however the bytes around it group, so bytes stand for characters here. A `\` that
+-- ends the text is written as itself. The digits are read as syntax's literals read them (`hex_digits`,
+-- `oct_digits`); a letter as `c_escape`, but for `'`, `$` and a backquote, which only literals take.
+abbrev pub unesc_one : List ℕ → ℕ → Option (List ℕ × ℕ)
+unesc_one bs i =
+  cond (not (eqb (get_or bs i 0) 92) || leb (length bs) (i + 1)) (some (get_or bs i 0 ∷ [], i + 1))
+  (cond (eqb (get_or bs (i + 1) 0) 120 || eqb (get_or bs (i + 1) 0) 117 || eqb (get_or bs (i + 1) 0) 85)
+     (unesc_hex bs i (get_or bs (i + 1) 0))
+  (cond (leb 48 (get_or bs (i + 1) 0) && leb (get_or bs (i + 1) 0) 55)
+     (unesc_oct bs i (get_or bs (i + 1) 0))
+  (cond (eqb (get_or bs (i + 1) 0) 39 || eqb (get_or bs (i + 1) 0) 36 || eqb (get_or bs (i + 1) 0) 96) none
+     (elim (c_escape (get_or bs (i + 1) 0)) [ | none ↦ none | some v ↦ some (v ∷ [], i + 2) ]))))
+
+-- `unescape_string(s)`'s steps from `i`, after `out`, with `f` as fuel (one step reads a byte at least).
+abbrev pub unesc_go : ℕ → List ℕ → ℕ → List ℕ → Option (List ℕ)
+unesc_go zero bs i out = some out
+unesc_go (suc f) bs i out = cond (leb (length bs) i) (some out)
+  (elim (unesc_one bs i) [ | none ↦ none | some q ↦ unesc_go f bs q.1 (out ++ q.0) ])
+
+-- Julia's `unescape_string(s)`, or none for its `ArgumentError`.
+abbrev pub unescape : List ℕ → Option (List ℕ)
+unescape bs = unesc_go (length bs) bs 0 []
