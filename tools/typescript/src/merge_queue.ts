@@ -21,7 +21,8 @@
  *   Set `git config merge.conflictstyle diff3` first: the resolver needs the base.
  * - **precheck**: no uncommitted change; in the files changed against `origin/main`, no conflict marker,
  *   every Python file parses, and no `.rt` or `.ts` file imports one name twice (two layers adding one import merge
- *   into two lines, which Rattle refuses); then `tools/shell/presubmit.sh --static`, which checks every
+ *   into two lines, which Rattle refuses), and no name whose definition the batch removed is still used
+ *   (one layer removes it, another adds a use: both merge, neither builds); then `tools/shell/presubmit.sh --static`, which checks every
  *   generated file against its generator; then `tests/conformance/regenerate.sh` under the reference
  *   Julia, which runs every unsupported program and must leave `tests/conformance` unchanged. `--quick`
  *   stops before the last two.
@@ -42,7 +43,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, appendFileSync, write
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { ghHub, git, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, spawnRunner } from "../lib/merge_queue.ts";
+import { ghHub, git, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, removedButUsed, spawnRunner } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 
 const REPO = "crutcher/verne";
@@ -98,7 +99,10 @@ function main(argv: string[]): number {
   if (cmd === "precheck") {
     if (git(run, ROOT, "status", "--porcelain", "--untracked-files=no") !== "") { out("PRECHECK FAIL: uncommitted changes"); return 1; }
     const files = git(run, ROOT, "diff", "--name-only", "origin/main", "HEAD").split("\n").filter(Boolean);
-    const found = quickChecks(run, ROOT, files, f => (existsSync(join(ROOT, f)) ? readFileSync(join(ROOT, f), "utf8") : null));
+    const found = [
+      ...quickChecks(run, ROOT, files, f => (existsSync(join(ROOT, f)) ? readFileSync(join(ROOT, f), "utf8") : null)),
+      ...removedButUsed(run, ROOT, "origin/main"),
+    ];
     for (const f of found) out(`  ${f.check}: ${f.detail}`);
     if (found.length > 0) { out("PRECHECK FAIL: quick checks"); return 1; }
     if (args.includes("--quick")) { out("PRECHECK OK (quick)"); return 0; }
@@ -117,6 +121,11 @@ function main(argv: string[]): number {
   if (cmd === "presubmit") {
     const [sub, a, b] = args;
     if (sub === "start" && a && b) {
+      // One snapshot presubmit at a time (its flock): say so now, not in a log that ends at once with a
+      // status a later `wait` reads as this batch's failure.
+      if (spawnSync("flock", ["-n", join(ROOT, "build", "presubmit_snapshot.lock"), "true"]).status !== 0) {
+        out("another snapshot presubmit is running: start this one after it ends"); return 1;
+      }
       const sha = git(run, ROOT, "rev-parse", a);
       writeFileSync(join(STATE, `${b}.sha`), sha + "\n");
       const log = join(STATE, `${b}.log`);

@@ -257,6 +257,57 @@ export function duplicateTsImports(text: string): string[] {
   return [...seen].filter(([, k]) => k > 1).map(([n]) => n).sort();
 }
 
+/** A definition line in Rattle (`fn`, `const`, `struct`, `enum`, `trait`, `type`) or AnTT (a top-level `name :`,
+ * `abbrev`, `data`, `record`): the name it defines, or null. */
+export function definedName(line: string, file: string): string | null {
+  if (file.endsWith(".rt")) {
+    const m = line.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:fn|const|struct|enum|trait|type)\s+([A-Za-z_]\w*)/);
+    return m ? m[1]! : null;
+  }
+  if (file.endsWith(".antt")) {
+    const m = line.match(/^(?:pub\s+|abbrev\s+pub\s+|abbrev\s+|data\s+|record\s+|pub\s+data\s+|pub\s+record\s+)*([A-Za-z_][\w'\-]*)\s*(?:\{[^}]*\}\s*)*:/);
+    return m ? m[1]! : null;
+  }
+  return null;
+}
+
+/**
+ * Names whose definitions the batch removed, from a unified diff of `.rt` and `.antt` files: defined on a
+ * removed line and on no added one (a definition that moved or changed its signature is re-added).
+ */
+export function removedDefinitions(diff: string): string[] {
+  const removed = new Set<string>(), added = new Set<string>();
+  let file = "";
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+++ ")) { file = line.slice(6); continue; }
+    if (line.startsWith("--- ")) continue;
+    if (line.startsWith("-")) { const n = definedName(line.slice(1), file); if (n) removed.add(n); }
+    else if (line.startsWith("+")) { const n = definedName(line.slice(1), file); if (n) added.add(n); }
+  }
+  return [...removed].filter(n => !added.has(n)).sort();
+}
+
+/**
+ * A layer that removes a definition and another that adds a use of it merge cleanly and don't build
+ * (batch B31: #1894 removed `closed_of` and `intern_g`, which #1827 and #1840 had started to use). For
+ * each name the batch removed that nothing in the checkout defines any more, the `.rt` and `.antt` lines
+ * that still name it. A name defined again anywhere is let pass: this is a cheap net, not name
+ * resolution.
+ */
+export function removedButUsed(run: Runner, cwd: string, base: string): Finding[] {
+  const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.rt", "*.antt"], cwd).stdout;
+  const out: Finding[] = [];
+  for (const name of removedDefinitions(diff)) {
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const word = `(?<![\\w'\\-])${esc}(?![\\w'\\-])`;
+    const hits = run(["git", "grep", "-n", "-P", word, "--", "*.rt", "*.antt"], cwd).stdout.split("\n").filter(Boolean);
+    const defs = hits.filter(h => { const [f, , ...rest] = h.split(":"); return definedName(rest.join(":"), f!) === name; });
+    if (defs.length > 0) continue;
+    for (const h of hits.slice(0, 5)) out.push({ check: "removed but used", detail: `\`${name}\`: ${h.slice(0, 160)}` });
+  }
+  return out;
+}
+
 export interface Finding { check: string; detail: string }
 
 /**
