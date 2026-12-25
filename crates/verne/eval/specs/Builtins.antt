@@ -5,7 +5,7 @@
 from Prim.Native.Nat use ℕ, zero, suc
 from native.Bool use eqb, leb, ltb
 from Rattle.types.types use build_ids-MODULE_BASE, build_ids-MODULE_CORE
-from Rattle.types.types use Decl, NO_WRAPPER, builtins-COUNT, builtins-FUNCTION, builtins-FLOAT64, builtins-INT64, builtins-BOOL, builtins-CHAR, builtins-BUILTIN,
+from Rattle.types.types use Decl, NO_WRAPPER, builtins-COUNT, builtins-FUNCTION, builtins-FLOAT64, builtins-INT64, builtins-BOOL, builtins-CHAR, builtins-SYMBOL, builtins-BUILTIN,
     builtins-UNSIGNED, builtins-SIGNED, builtins-UINT8, builtins-INT8, builtins-UINT16, builtins-INT16, builtins-UINT32, builtins-INT32, builtins-UINT64, builtins-INT128, builtins-UINT128
 from Rattle.types.specs.Typeof use function_decl
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
@@ -153,7 +153,7 @@ kind_op h = cond (eqb h builtins-UINT8) ops.OP_UINT8 (cond (eqb h builtins-INT8)
 -- any other value. A call of the value is a call of the operation by its name (`canon`).
 abbrev pub value_op : Value → ℕ
 value_op (function d n) = cond (op_decl d) (suc d - builtins-COUNT) 0
-value_op (typ (ty_a h) n) = cond (eqb h builtins-FLOAT64) ops.OP_FLOAT64 (cond (eqb h builtins-INT64) ops.OP_INT64 (cond (eqb h builtins-BOOL) ops.OP_BOOL (cond (eqb h builtins-CHAR) ops.OP_CHAR (kind_op h))))
+value_op (typ (ty_a h) n) = cond (eqb h builtins-FLOAT64) ops.OP_FLOAT64 (cond (eqb h builtins-INT64) ops.OP_INT64 (cond (eqb h builtins-BOOL) ops.OP_BOOL (cond (eqb h builtins-CHAR) ops.OP_CHAR (cond (eqb h builtins-SYMBOL) ops.OP_SYMBOL (kind_op h)))))
 value_op (instance d n t) = cond (is_intrinsic_decl d) (intrinsic_op t) 0
 value_op other = 0
 
@@ -445,6 +445,13 @@ abbrev mutual
   less_all (vcons x xs) (vcons y ys) = cond (equal x y) (less_all xs ys) (less x y)
 
 -- Whether a value is a tuple or a range, which `<` orders as `less` does.
+-- A `UnitRange`: `+`, `-` and `*` of one and a number are Base's range arithmetic, whose results
+-- (`StepRange`, `StepRangeLen`) verne has no values for, so refused (#2120 found it), never a
+-- `MethodError`.
+abbrev pub is_range : Value → Bool
+is_range (range a z) = true
+is_range other = false
+
 abbrev pub is_seq : Value → Bool
 is_seq (tuple xs) = true
 is_seq (range a z) = true
@@ -477,9 +484,10 @@ binary o name a b =
   cond (eqb o 16) (ok (bool (not (equal a b)))) (
   cond (eqb o 21) (ok (bool (identical a b))) (
   cond (eqb o 22) (ok (bool (not (identical a b)))) (
+  cond ((eqb o 1 || eqb o 2 || eqb o 3) && (is_range a || is_range b)) (thrown unsupported) (
   cond (leb 17 o && leb o 20 && (is_seq a || is_seq b)) (ordered o a b)
     (cond (is_fixed a || is_fixed b) (fixeds o name a b)
-      (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b)))))))))
+      (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b))))))))))
 
 -- A conversion of one value (28 `Float64`, 29 `Int64`, 30 `Bool`): exact, or `InexactError`; `nothing`
 -- is a `MethodError`.
@@ -768,7 +776,8 @@ rebound c ks o = o
 
 -- `v[]` and `v[i, j, ...]` (#405), as Julia's arrays index: trailing indices must be `1`. A range
 -- takes only `Int64` indices (another is Julia's `ArgumentError`, unsupported), the first in range;
--- a number takes integers, each `1`, and none; a tuple or `nothing` takes exactly one.
+-- a number takes integers, each `1`, and none; a tuple or `nothing` takes exactly one. `r[]` of a range is
+-- its element when it has one, else a `BoundsError`.
 abbrev pub index_many : List ℕ → Value → List Value → Outcome
 index_many name (range a z) [] = cond (eqb a z) (ok (int a)) (thrown (bounds_error (range a z) []))
 index_many name (range a z) (int w ∷ rest) =
@@ -1118,6 +1127,7 @@ ordering o = (leb 17 o && leb o 20) || eqb o 56
 -- (#1582); or `isequal` (55) of any two, one a string or a character.
 abbrev pub text_pair : ℕ → Value → Value → Bool
 text_pair o (str b) (int k) = eqb o 33 || eqb o 39 || eqb o 53 || eqb o 54 || eqb o 55 || eqb o 69 || eqb o 70 || eqb o 49
+text_pair o (str b) (range a z) = eqb o 33 || eqb o 55
 text_pair o (str a) (str b) = ordering o || eqb o 55 || (leb 71 o && leb o 75)
 text_pair o (str b) (chr c) = eqb o 55 || eqb o 72 || eqb o 73
 text_pair o (chr c) (str b) = eqb o 55 || eqb o 74 || eqb o 75
@@ -1136,7 +1146,7 @@ text_triple o x y z = false
 
 -- The operation is tested first, so that another's call computes without its arguments.
 abbrev pub text_args : ℕ → List Value → Bool
-text_args o (str b ∷ []) = eqb o 32 || eqb o 39 || eqb o 40 || eqb o 41 || eqb o 52
+text_args o (str b ∷ []) = eqb o 32 || eqb o 39 || eqb o 40 || eqb o 41 || eqb o 52 || eqb o 77 || eqb o 78
 text_args o (chr c ∷ []) = eqb o 32 || eqb o 52 || eqb o 28 || eqb o 29
 text_args o (x ∷ y ∷ []) = text_pair o x y
 text_args o (x ∷ y ∷ z ∷ []) = text_triple o x y z
@@ -1144,7 +1154,7 @@ text_args o other = false
 
 abbrev pub text_shape : ℕ → List Value → Bool
 text_shape o vs = (eqb o 1 || eqb o 2 || eqb o 28 || eqb o 29 || eqb o 32 || eqb o 33 || eqb o 39 || eqb o 40 || eqb o 41
-  || ordering o || (leb 52 o && leb o 56) || eqb o 49 || (leb 69 o && leb o 76))
+  || ordering o || (leb 52 o && leb o 56) || eqb o 49 || (leb 69 o && leb o 78))
   && text_args o vs
 
 -- Byte strings in order (#744), as Julia's `cmp(a::String, b::String)`: by the first byte that differs,
@@ -1242,6 +1252,22 @@ str_find t h k = cond (eqb (tx.last_index t) 1)
   (cond (eqb (tx.find_bytes t h k) 0) (ok nothing)
     (ok (range (tx.find_bytes t h k) (i.add (i.add (tx.find_bytes t h k) (tx.last_index t)) 18446744073709551615)))))))
 
+-- Whether `k` is an index of the bytes as an `Int64`'s word (`checkbounds(Bool, s, k)`).
+abbrev pub int_index : List ℕ → ℕ → Bool
+int_index b k = leb 1 k && ltb k 9223372036854775808 && leb k (length b)
+
+-- `s[a:z]` (`string.jl`'s `getindex(s::String, r::UnitRange{Int})`, #2120): "" for an empty range; a
+-- `BoundsError` with the range unless both ends are indices; a `StringIndexError` at `a`, then at `z`,
+-- unless a character's start; else the bytes from `a` through the end of `z`'s character.
+abbrev pub str_slice : List ℕ → ℕ → ℕ → Outcome
+str_slice b a z = cond (i.less z a) (ok (str [])) (cond (not (int_index b a && int_index b z)) (thrown (bounds_error (str b) (range a z ∷ [])))
+  (cond (not (tx.isvalid b a)) (thrown (string_index_error (str b) a)) (cond (not (tx.isvalid b z)) (thrown (string_index_error (str b) z))
+  (ok (str (take (tx.nextind_in b z - a) (drop (a - 1) b)))))))
+
+-- `Symbol(s)`: the symbol; a name with a zero byte is Julia's `ArgumentError`, refused.
+abbrev pub symbol_of : List ℕ → Outcome
+symbol_of b = cond (tx.no_zero b) (ok (symbol b)) (thrown unsupported)
+
 abbrev pub str_prevind : List ℕ → ℕ → Outcome
 str_prevind b k = cond (leb 1 k && leb k (length b + 1)) (cond (eqb k 1) (ok (int 0)) (ok (int (tx.thisind_in b (k - 1)))))
   (str_bounds b k)
@@ -1277,6 +1303,7 @@ abbrev pub text_call2 : ℕ → Value → Value → Outcome
 text_call2 o (str b) (int k) = cond (eqb o 55) (ok (bool (identical (str b) (int k)))) (cond (eqb o 49) (str_repeat b k) (cond (eqb o 33) (str_index b k) (cond (eqb o 39) (str_iterate b k)
   (cond (eqb o 53) (str_thisind b k) (cond (eqb o 69) (str_prevind b k) (cond (eqb o 70) (ok (bool (tx.isvalid b k)))
   (str_nextind b k)))))))
+text_call2 o (str b) (range a z) = cond (eqb o 33) (str_slice b a z) (ok (bool (identical (str b) (range a z))))
 text_call2 o (str a) (str b) = cond (eqb o 55) (ok (bool (identical (str a) (str b))))
   (cond (eqb o 71) (ok (cmp_of (bytes_less a b) (bytes_less b a))) (cond (eqb o 72) (ok (bool (tx.starts a b)))
   (cond (eqb o 73) (ok (bool (tx.ends a b))) (cond (eqb o 74) (ok (bool (str_occurs a b)))
@@ -1385,8 +1412,8 @@ text_call3 o x y z = thrown unsupported
 abbrev pub text_call : ℕ → List Value → Outcome
 text_call o (x ∷ y ∷ []) = text_call2 o x y
 text_call o (x ∷ y ∷ z ∷ []) = text_call3 o x y z
-text_call o (str b ∷ []) = cond (eqb o 32) (ok (int (char_count b))) (cond (eqb o 39) (str_iterate b 1)
-  (cond (eqb o 40) (ok (int (tx.last_index b))) (cond (eqb o 41) (ok (int 1)) (ok (int (length b))))))
+text_call o (str b ∷ []) = cond (eqb o 77) (ok (str (tx.rev_upto b (length b)))) (cond (eqb o 78) (symbol_of b) (cond (eqb o 32) (ok (int (char_count b))) (cond (eqb o 39) (str_iterate b 1)
+  (cond (eqb o 40) (ok (int (tx.last_index b))) (cond (eqb o 41) (ok (int 1)) (ok (int (length b))))))))
 text_call o (chr c ∷ []) = cond (eqb o 32) (ok (int 1)) (cond (eqb o 28 || eqb o 29) (char_number o c) (ok (int (length (p.char_bytes c)))))
 text_call o other = thrown unsupported
 
@@ -1400,7 +1427,7 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (text_shape (op_of name) vs) (text_call (op_of name) vs)
   (cond (eqb (op_of name) 57) (char_call vs)
   (cond (leb 58 (op_of name) && leb (op_of name) 68) (widths_call (op_of name) vs)
-  (cond ((leb 52 (op_of name) && leb (op_of name) 56) || (leb 69 (op_of name) && leb (op_of name) 76)) (thrown unsupported)
+  (cond ((leb 52 (op_of name) && leb (op_of name) 56) || (leb 69 (op_of name) && leb (op_of name) 78)) (thrown unsupported)
   (cond (leb 28 (op_of name) && leb (op_of name) 30) (conversion (op_of name) name vs)
   (cond (eqb (op_of name) 31) (ok (tuple (of_list vs)))
   (cond (eqb (op_of name) 32) (length_of name vs)

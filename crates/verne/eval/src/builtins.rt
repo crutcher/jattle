@@ -13,7 +13,7 @@ use lexer::widths::char_count;
 use crate::text;
 use crate::chars;
 use crate::base_methods;
-use types::builtins::{BOOL, BUILTIN, CHAR, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
+use types::builtins::{BOOL, BUILTIN, CHAR, SYMBOL, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
 use types::type_of::declare_function;
 use types::build_ids::{MODULE_BASE, MODULE_CORE};
 use types::{Decl, NO_WRAPPER};
@@ -219,6 +219,8 @@ pub fn value_op(v: &Value) -> u64
                 ops::OP_BOOL
             } else if *h == CHAR {
                 ops::OP_CHAR
+            } else if *h == SYMBOL {
+                ops::OP_SYMBOL
             } else {
                 kind_op(*h)
             }
@@ -926,6 +928,7 @@ fn text_pair(o: u64, x: &Value, y: &Value) -> bool
     match x {
         Value::Str(_) => match y {
             Value::Int(_) => (o == 33) | (o == 39) | (o == 53) | (o == 54) | (o == 55) | (o == 69) | (o == 70) | (o == 49),
+            Value::Range(_, _) => (o == 33) | (o == 55),
             Value::Str(_) => ordering(o) | (o == 55) | ((71 <= o) & (o <= 75)),
             Value::Char(_) => (o == 55) | (o == 72) | (o == 73),
             _ => (o == 55) & (is_text(x) | is_text(y)),
@@ -957,13 +960,13 @@ fn text_shape(o: u64, vs: &[Value]) -> bool
     ensures { result ≡ b.text_shape o vs.now }
 {
     if !((o == 1) | (o == 2) | (o == 28) | (o == 29) | (o == 32) | (o == 33) | (o == 39) | (o == 40) | (o == 41) | ordering(o)
-        | ((52 <= o) & (o <= 56)) | (o == 49) | ((69 <= o) & (o <= 76)))
+        | ((52 <= o) & (o <= 56)) | (o == 49) | ((69 <= o) & (o <= 78)))
     {
         return false;
     }
     if vs.len() == 1 {
         return match &vs[0] {
-            Value::Str(_) => (o == 32) | (o == 39) | (o == 40) | (o == 41) | (o == 52),
+            Value::Str(_) => (o == 32) | (o == 39) | (o == 40) | (o == 41) | (o == 52) | (o == 77) | (o == 78),
             Value::Char(_) => (o == 32) | (o == 52) | (o == 28) | (o == 29),
             _ => false,
         };
@@ -1040,6 +1043,12 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                     return Outcome::Ok(Value::Bool(text::isvalid(bs, *k)));
                 }
                 str_nextind(bs, *k)
+            }
+            Value::Range(a, z) => {
+                if o == 33 {
+                    return str_slice(bs, *a, *z);
+                }
+                Outcome::Ok(Value::Bool(identical(x, y)))
             }
             Value::Str(cs) => {
                 if o == 55 {
@@ -1533,6 +1542,45 @@ fn ends_char(bs: &[u8], c: u32) -> bool
     text::iterate_in(bs, text::last_index(bs)).0 == c
 }
 
+/// Whether `k` is an index of the bytes as an `Int64`'s word (`b.int_index`, #2120).
+fn int_index(bs: &[u8], k: u64) -> bool
+    ensures { result ≡ b.int_index bs.now k }
+{
+    (1 <= k) & (k < 9223372036854775808) & (k <= bs.len() as u64)
+}
+
+/// `s[a:z]` (`b.str_slice`, #2120).
+fn str_slice(bs: &[u8], a: u64, z: u64) -> Outcome
+    ensures { result ≡ b.str_slice bs.now a z }
+{
+    if int64::less(z, a) {
+        return Outcome::Ok(string(Vec::new()));
+    }
+    if !(int_index(bs, a) & int_index(bs, z)) {
+        let mut r: Vec<Value> = Vec::new();
+        r.push(Value::Range(a, z));
+        return Outcome::Thrown(Exception::BoundsError(string(bs.to_vec()), r));
+    }
+    if !text::isvalid(bs, a) {
+        return Outcome::Thrown(Exception::StringIndexError(string(bs.to_vec()), a));
+    }
+    if !text::isvalid(bs, z) {
+        return Outcome::Thrown(Exception::StringIndexError(string(bs.to_vec()), z));
+    }
+    let e = text::nextind_in(bs, z);
+    Outcome::Ok(string(bs[(a - 1) as usize..(e - 1) as usize].to_vec()))
+}
+
+/// `Symbol(s)` (`b.symbol_of`, #2120): refused for a zero byte (Julia's `ArgumentError`).
+fn symbol_of(bs: &[u8]) -> Outcome
+    ensures { result ≡ b.symbol_of bs.now }
+{
+    if text::no_zero(bs) {
+        return Outcome::Ok(Value::Symbol(Box::new(bs.to_vec())));
+    }
+    Outcome::Thrown(Exception::Unsupported)
+}
+
 /// `findnext`'s three arguments (`b.text_triple`, #2120): a string or a character, a string, an index.
 fn text_triple(o: u64, x: &Value, y: &Value, z: &Value) -> bool
     ensures { result ≡ b.text_triple o x.now y.now z.now }
@@ -1665,6 +1713,12 @@ fn text_call(o: u64, vs: &[Value]) -> Outcome
     if vs.len() == 1 {
         return match &vs[0] {
             Value::Str(bs) => {
+                if o == 77 {
+                    return Outcome::Ok(string(text::reverse(bs)));
+                }
+                if o == 78 {
+                    return symbol_of(bs);
+                }
                 if o == 32 {
                     return Outcome::Ok(Value::Int(char_count(bs) as u64));
                 }
@@ -1746,6 +1800,16 @@ fn is_number(a: &Value) -> bool
 }
 
 /// Whether a value is a tuple or a range (`b.is_seq`).
+/// A `UnitRange` (`b.is_range`, #2120).
+fn is_range(a: &Value) -> bool
+    ensures { result ≡ b.is_range a.now }
+{
+    match a {
+        Value::Range(_, _) => true,
+        _ => false,
+    }
+}
+
 fn is_seq(a: &Value) -> bool
     ensures { result ≡ b.is_seq a.now }
 {
@@ -1881,6 +1945,8 @@ pub fn binary(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
         Outcome::Ok(Value::Bool(identical(a, c)))
     } else if o == 22 {
         Outcome::Ok(Value::Bool(!identical(a, c)))
+    } else if ((o == 1) | (o == 2) | (o == 3)) & (is_range(a) | is_range(c)) {
+        Outcome::Thrown(Exception::Unsupported)
     } else if ((17 <= o) & (o <= 20)) & (is_seq(a) | is_seq(c)) {
         ordered(o, a, c)
     } else if is_fixed(a) | is_fixed(c) {
@@ -2380,6 +2446,10 @@ fn index_many(name: &[u8], v: &Value, is: &[Value]) -> Outcome
         Value::Range(a, z) => {
             if is.len() == 0 {
                 // `r[]` is a range's only element (#2057).
+                if *a == *z {
+                    return Outcome::Ok(Value::Int(*a));
+                }
+                // `r[]`: a one-element range's element (#2120 found it), as an array's.
                 if *a == *z {
                     return Outcome::Ok(Value::Int(*a));
                 }
@@ -3030,7 +3100,7 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if (58 <= o) & (o <= 68) {
         return widths_call(o, vs);
     }
-    if ((52 <= o) & (o <= 56)) | ((69 <= o) & (o <= 76)) {
+    if ((52 <= o) & (o <= 56)) | ((69 <= o) & (o <= 78)) {
         return Outcome::Thrown(Exception::Unsupported);
     }
     if (28 <= o) & (o <= 30) {
