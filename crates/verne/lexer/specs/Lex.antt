@@ -3,13 +3,11 @@
 -- A token is a kind and a length in bytes. The tokens of a text follow one another with no gap, so
 -- their lengths add up to the text's. Whitespace, comments and errors are tokens too.
 --
--- Outside ASCII, the classes of characters come from Julia's own tables (`Unicode.antt`). Two
--- things are still left out (both in M10):
---
--- - Julia continues an identifier through any character that doesn't start a new grapheme cluster
---   (#42), and here an identifier takes only identifier characters.
--- - Julia gives `ErrorBidiFormatting` for a comment or string chunk whose bidirectional embeddings
---   and isolates don't balance (#43), and here it is the ordinary token.
+-- Outside ASCII, the classes of characters come from Julia's own tables (`Unicode.antt`), and an
+-- identifier goes on through grapheme clusters as Julia's does (#42), by the unicode crate's grapheme
+-- table and machine (`identifier_takes`). One thing is still left out (M10): Julia gives
+-- `ErrorBidiFormatting` for a comment or string chunk whose bidirectional embeddings and isolates don't
+-- balance (#43), and here it is the ordinary token.
 --
 -- Deliberate differences from Julia (ADR 0001): a `'` right after a closing `"` or `` ` ``, or after a
 -- suffixed adjoint such as `'ᵀ`, is the adjoint operator, where Julia's lexer opens a character with
@@ -17,7 +15,9 @@
 -- and then `C0 80`, gives `ErrorInvalidUTF8` for that character, as Julia 1.14 does (1.13.5 threw:
 -- #45, case 0001, closed).
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
-from Rattle.utf8.specs use decode, valid_text
+from Rattle.utf8.specs use continuations, decode, valid_text, wanted
+from Rattle.unicode.specs.Grapheme use step_break, step_state
+from Rattle.unicode.specs.GraphemeTable use property
 from Rattle.facts.specs.Lemmas.Bytes use same_bytes
 use Rattle.lexer.specs.Unicode as uni
 from Rattle.lexer.specs.Bytes use
@@ -183,8 +183,54 @@ comment rest = checked (comment_extent rest) (35 ∷ rest)
 abbrev pub continues_identifier : ℕ → List ℕ → Bool
 continues_identifier c rest = char_at is_identifier_point c rest && not (eqb c 33 && starts_with 61 rest)
 
-abbrev pub identifier_rest : List ℕ → ℕ
-identifier_rest text = run continues_identifier 0 text
+-- ---- Grapheme clusters in identifiers (#42), as JuliaSyntax's `lex_identifier` has them
+
+-- Whether the character that starts with `c` is malformed, as a Julia `Char` can be: a byte that starts
+-- no character (a continuation byte, or `F8` to `FF`), or a lead byte without all the continuation bytes
+-- it asks for. An overlong form, a surrogate or a code point past U+10FFFF is invalid but not malformed:
+-- Julia's grapheme machine reads its code point, which `decode` gives.
+abbrev pub malformed : ℕ → List ℕ → Bool
+malformed c rest = not (ltb c 128) && (eqb (wanted c) 0 || ltb (continuations (wanted c) rest) (wanted c))
+
+-- Julia's `isgraphemebreak!` from state `s`, between the character `p` and the one that starts with `c`
+-- (a malformed one always breaks), and the state after it.
+abbrev pub grapheme_break : ℕ → ℕ → ℕ → List ℕ → Bool
+grapheme_break s p c rest = malformed c rest || step_break s (property p) (property (decode c rest).point)
+
+abbrev pub grapheme_state : ℕ → ℕ → ℕ → List ℕ → ℕ
+grapheme_state s p c rest = step_state s (property p) (property (decode c rest).point)
+
+-- Whether a cluster breaks before the bytes `after`, from state `s` after the character `p`. At the end
+-- of the text it does: Julia's end-of-file `Char` is malformed.
+abbrev pub breaks_before : ℕ → ℕ → List ℕ → Bool
+breaks_before s p [] = true
+breaks_before s p (c ∷ rest) = grapheme_break s p c rest
+
+-- Whether an identifier, after the character `p` with grapheme state `s`, takes the character that
+-- starts with `c`: where a cluster breaks before it, if it is an identifier character but not a `!`
+-- before a `=`; inside a cluster, any character, but a ZWNJ or ZWJ (U+200C, U+200D) that ends the
+-- cluster.
+abbrev pub identifier_takes : ℕ → ℕ → ℕ → List ℕ → Bool
+identifier_takes s p c rest =
+    cond (grapheme_break s p c rest) (continues_identifier c rest)
+      (not ((decode c rest).valid && (eqb (decode c rest).point 8204 || eqb (decode c rest).point 8205)
+        && breaks_before (grapheme_state s p c rest) (decode c rest).point (drop ((decode c rest).width - 1) rest)))
+
+-- How many bytes an identifier takes, after the character `p` with grapheme state `s`, once it has
+-- skipped `skip` bytes (the rest of a character it took), as `run` counts.
+abbrev pub cluster_run : ℕ → ℕ → ℕ → List ℕ → ℕ
+cluster_run s p skip [] = 0
+cluster_run s p (suc skip) (c ∷ rest) = suc (cluster_run s p skip rest)
+cluster_run s p zero (c ∷ rest) =
+    cond (identifier_takes s p c rest)
+      (suc (cluster_run (grapheme_state s p c rest) (decode c rest).point ((decode c rest).width - 1) rest)) 0
+
+-- How many more bytes an identifier takes after its first character, `p`, from grapheme state 0.
+-- (Julia starts at state 1 after an ASCII character, and 0 after any other. A word's first ASCII
+-- character is a letter or `_`, boundclass Other with no InCB, and from state 0 the machine reads that
+-- from the character: the same as state 1.)
+abbrev pub identifier_rest : ℕ → List ℕ → ℕ
+identifier_rest p text = cluster_run 0 p 0 text
 
 -- Two words the same: the crates' one byte-string equality, facts' `same_bytes` (#811).
 abbrev pub same : List ℕ → List ℕ → Bool
@@ -233,7 +279,7 @@ word_kind text = lookup text words Identifier
 abbrev pub word : ℕ → List ℕ → Token
 word c rest =
     let w = (decode c rest).width in
-    let n = w + identifier_rest (drop (w - 1) rest) in
+    let n = w + identifier_rest (decode c rest).point (drop (w - 1) rest) in
     token (word_kind (take n (c ∷ rest))) n
 
 -- A character outside ASCII, in code, where `after` is what follows it. The order of the tests is
@@ -263,7 +309,7 @@ non_ascii_char valid width p after =
     (cond (uni.is_space p) (extend width (whitespace_rest false 0 after))
     (cond (eqb p 8722) (with_equals width Minus after)
     (cond (eqb p 247 || eqb p 8891) (with_equals width (UnicodeOperator p) after)
-    (cond (uni.is_identifier_start p) (token Identifier (width + identifier_rest after))
+    (cond (uni.is_identifier_start p) (token Identifier (width + identifier_rest p after))
     (non_ascii_symbol width p)))))
 
 abbrev pub non_ascii : ℕ → List ℕ → Token
