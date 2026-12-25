@@ -1,6 +1,6 @@
 /**
  * AnTT, standalone (#829; ported from `tools/python/toolkit.py`'s `spec_project`, `antt_binary` and
- * `antt_nf`, which stay for spec_parse.py): normal forms in `tools/shell/spec_check.sh`'s project.
+ * `antt_nf`, which stay for spec_tree.py): normal forms in `tools/shell/spec_check.sh`'s project.
  *
  * `anttNf` writes the project's `src/Try.antt` and runs `antt nf` on each name, with the project locked
  * meanwhile, so two tools running at once queue instead of overwriting each other's `Try.antt`. The lock

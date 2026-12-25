@@ -144,7 +144,7 @@ JuliaSyntax's recursive descent (`julia/parser.jl`) function by function, over a
 `ParseStream` (`specs/Stream.antt`), followed by its `validate_tokens` (`specs/Validate.antt`). Its
 result is JuliaSyntax's lossless green tree, kept flat in postorder (`specs/Tree.antt`): every byte
 of the source is in exactly one leaf, and the tree holds kinds, flags and spans but no values.
-Reading literals' values is a later layer (#69, #70). `tools/python/spec_parse.py` checks the spec against
+Reading literals' values is a later layer (#69, #70). `tools/typescript/src/spec_parse.ts` checks the spec against
 Julia on the parse corpus and on random texts.
 
 - `parse_all(depth, src, tokens)` returns a state whose model is exactly
