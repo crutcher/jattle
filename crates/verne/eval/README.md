@@ -237,6 +237,10 @@ A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported f
   own values, bit for bit. These are decimal and hex literals at the edges of the range, ties below the least
   subnormal, and long mantissas. 30,000 agree, with 12 regressions. Three planted bugs in
   `float_lit` were refused.
+- **The division focus** (#2166): one generated call in three is of a dividing builtin (`/` most often),
+  most often of two integers of other widths and opposite signedness with small words. `/` of such a
+  pair was wrong (`Int8(-70) / 0x02` was `93.0`), and independent draws met one about once in 12,000
+  cases; with the focus, 2,000 cases draw that class 2 to 12 times (counted on 40 seeds).
 - **Whole programs:** `tools/typescript/src/difftest.ts eval` also runs generated programs (`m4prog`) through `run`, against Julia's `include_string` in a fresh module whose `print` and `println` write to a buffer. The programs set globals, print, and use every builtin, chains, `&&`, `||` and `begin` blocks. 20,000 programs on four seeds agree, as do the regressions:
   - the chain order;
   - `&&` and `||` on non-`Bool`s;
