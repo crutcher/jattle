@@ -38,6 +38,11 @@ are written twenty values to a request (`set_values`).
                                  records Actual (h) and Actual layers from the claim and hand-off
                                  comments: of issues N (handoff.sh's call), or of the issues closed
                                  in the last D days (7); a dry run without --apply
+  schedule.py estimate --from FILE [--from FILE...] [--apply]
+                                 sets Estimate (h) and Layers from TSV files of number, hours, layers
+                                 and why (a planning pass's): each value on the scale, else nothing
+                                 is written; epics, closed issues and issues outside the project are
+                                 skipped; a dry run without --apply
   schedule.py calibration [--closed-days D]
                                  a Markdown table of the actuals of the issues closed in the last D
                                  days, by Kind and by milestone (quartiles), to estimate from
@@ -1203,6 +1208,70 @@ def calibration(rows):
         return out
     return "\n".join(group("Kind", lambda r: r.get("kind") or "(none)") + [""]
                      + group("Milestone", lambda r: r.get("milestone") or "(none)"))
+
+
+# ---- Estimates, from a planning pass's table
+
+def read_estimates(lines):
+    """Estimates from TSV lines, `number<TAB>hours<TAB>layers<TAB>why` (blank lines, `#` comments and
+    a `number` header skipped): ([(line number, issue, hours, layers, why)], [errors]). Each value
+    must be on `SCALE`; an issue given twice must be given the same values."""
+    out, errors, seen = [], [], {}
+    for k, line in enumerate(lines, 1):
+        line = line.rstrip("\n")
+        if not line.strip() or line.lstrip().startswith("#") or line.split("\t")[0].strip().lower() == "number":
+            continue
+        cells = line.split("\t")
+        if len(cells) < 3:
+            errors.append(f"line {k}: want number, hours, layers and why, tab-separated: {line!r}")
+            continue
+        try:
+            n = int(cells[0].strip().lstrip("#"))
+            h, l = float(cells[1]), float(cells[2])
+        except ValueError:
+            errors.append(f"line {k}: not numbers: {line!r}")
+            continue
+        bad = [f"{name} {x:g}" for name, x in (("hours", h), ("layers", l)) if x not in SCALE]
+        if bad:
+            errors.append(f"line {k}: #{n}: {', '.join(bad)} not on the scale {', '.join(f'{x:g}' for x in SCALE)}")
+            continue
+        h, l = (int(x) if x == int(x) else x for x in (h, l))
+        if n in seen and seen[n] != (h, l):
+            errors.append(f"line {k}: #{n} given again with other values ({seen[n][0]:g} h, {seen[n][1]:g} layers before)")
+            continue
+        seen[n] = (h, l)
+        out.append((k, n, h, l, "\t".join(cells[3:]).strip()))
+    return out, errors
+
+
+def plan_estimates(rows, estimates):
+    """The values to write: [(row, field name, value)] where an estimate differs from the row's, and
+    the problems: issues not in the project, closed, or epics (which carry none)."""
+    by = {r["number"]: r for r in rows}
+    out, problems, done = [], [], set()
+    for k, n, h, l, _ in estimates:
+        r = by.get(n)
+        if r is None or r["state"] != "OPEN" or r["epic"]:
+            problems.append(f"#{n}: " + ("not in the project" if r is None else "closed" if r["state"] != "OPEN"
+                                         else "an epic, which carries no estimate"))
+            continue
+        if n in done:
+            continue
+        done.add(n)
+        for name, key, value in ((ESTIMATE, "estimate", h), (EST_LAYERS, "est_layers", l)):
+            if r.get(key) != value:
+                out.append((r, name, value))
+    return out, problems
+
+
+def write_estimates(proj, plan):
+    """Writes the planned estimates, `BATCH` to a request, paced (`set_values`)."""
+    missing = [n for n in (ESTIMATE, EST_LAYERS) if n not in proj["numbers"]]
+    if missing:
+        sys.exit(f"schedule.py: the project has no {' or '.join(map(repr, missing))} field (schedule.py setup)")
+    set_values(proj, [(r["item"], proj["numbers"][name], "{number: %s}" % json.dumps(value)) for r, name, value in plan])
+    for r, name, value in plan:
+        r[NUMBER_KEYS[name]] = value
 
 
 def find(rows, number):
@@ -2767,6 +2836,10 @@ def main(argv=None):
     ac.add_argument("number", type=int, nargs="*")
     ac.add_argument("--closed-days", type=float, default=ACTUAL_DAYS, metavar="D")
     ac.add_argument("--apply", action="store_true", help="write them (a dry run without)")
+    es = sub.add_parser("estimate", help="set Estimate (h) and Layers from TSV files of number, hours, layers and "
+                                         "why (a planning pass's); a dry run without --apply")
+    es.add_argument("--from", dest="files", action="append", required=True, metavar="FILE")
+    es.add_argument("--apply", action="store_true", help="write them, 20 to a request, paced")
     ca = sub.add_parser("calibration", help="a Markdown table of the actuals of the issues closed in the last "
                                             "--closed-days days, by Kind and by milestone")
     ca.add_argument("--closed-days", type=float, default=ACTUAL_DAYS, metavar="D")
@@ -2837,6 +2910,30 @@ def main(argv=None):
             print(f"#{r['number']}: {name} {value:g}" + ("" if r.get(NUMBER_KEYS[name]) is None or args.apply
                                                           else f" (was {r[NUMBER_KEYS[name]]:g})"))
         print(f"{len(plan)} values over {len(rows)} issues" + ("" if args.apply else " (a dry run: --apply writes them)"))
+    elif args.command == "estimate":
+        estimates, errors = [], []
+        for path in args.files:
+            with open(path) as f:
+                got, bad = read_estimates(f)
+            estimates += got
+            errors += [f"{path}: {e}" for e in bad]
+        if errors:
+            print("\n".join(errors), file=sys.stderr)
+            print(f"schedule.py estimate: {len(errors)} errors; nothing written", file=sys.stderr)
+            return 1
+        rows = items(proj)
+        plan, problems = plan_estimates(rows, estimates)
+        for line in problems:
+            print(f"skipped {line}")
+        if args.apply:
+            write_estimates(proj, plan)
+        open_tasks = [r for r in rows if r["state"] == "OPEN" and not r["epic"]]
+        print(f"{len(plan)} values to write for {len({r['number'] for r, _, _ in plan})} issues, from "
+              f"{len(estimates)} lines; {len(problems)} skipped"
+              + ("" if args.apply else " (a dry run: --apply writes them)"))
+        given = {r["number"] for r, name, _ in plan if name == ESTIMATE}
+        print(f"coverage after: {sum(1 for r in open_tasks if r.get('estimate') or r['number'] in given)} of "
+              f"{len(open_tasks)} open tasks have an {ESTIMATE!r}")
     elif args.command == "calibration":
         rows = [r for r in closed_within(items(proj), args.closed_days)
                 if r.get("actual_h") is not None or r.get("actual_layers") is not None]

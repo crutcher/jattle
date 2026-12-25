@@ -835,6 +835,45 @@ class ScheduleTest(unittest.TestCase):
         # A task over both budgets still lands, alone, in the first empty iteration.
         self.assertEqual(schedule.derive([task(1, 32, 1), task(2, 32, 20)], cap), {1: 0, 2: 1})
 
+    def test_estimates_from_a_table_are_checked_then_written_in_batches(self):
+        lines = ["number\thours\tlayers\twhy", "", "# a comment", "1\t0.25\t1\tsmall", "2\t4\t2\tbigger",
+                 "3\t2\t1\tan epic", "4\t1\t1\tclosed", "99\t1\t1\tnot in the project", "1\t0.25\t1\tagain, the same"]
+        got, errors = schedule.read_estimates(lines)
+        self.assertEqual(errors, [])
+        self.assertEqual([(n, h, l) for _, n, h, l, _ in got], [(1, 0.25, 1), (2, 4, 2), (3, 2, 1), (4, 1, 1), (99, 1, 1), (1, 0.25, 1)])
+        # Off the scale, not numbers, too few cells, or an issue given two ways: errors, by line.
+        _, errors = schedule.read_estimates(["5\t3\t1\tx", "6\tlots\t1\tx", "7\t1", "8\t1\t1\tx", "8\t2\t1\ty"])
+        self.assertEqual([e.split(":")[0] for e in errors], ["line 1", "line 2", "line 3", "line 5"])
+        self.assertIn("hours 3 not on the scale 0.25, 0.5, 1, 2, 4, 8, 16, 32", errors[0])
+        fake, proj = self.use([(1, 10, "OPEN"), (2, 20, "OPEN", {"estimate": 4}), (3, 30, "OPEN", {"epic": True}),
+                               (4, 40, "CLOSED")] + [(n, 100 + n, "OPEN") for n in range(10, 40)])
+        path = self.tmp_file("\n".join(lines + [f"{n}\t0.5\t1\tmore" for n in range(10, 40)]) + "\n")
+        said = self.run_main("estimate", "--from", path)
+        self.assertEqual((fake.writes, fake.requests), (0, 0))
+        self.assertIn("skipped #3: an epic", said)
+        self.assertIn("skipped #4: closed", said)
+        self.assertIn("skipped #99: not in the project", said)
+        # #2's hours are already 4: 2 + 1 + 60 values.
+        self.assertIn("63 values to write for 32 issues", said)
+        self.assertIn("coverage after: 32 of 32 open tasks", said)
+        self.run_main("estimate", "--from", path, "--apply")
+        self.assertEqual((fake.writes, fake.requests), (63, 4))
+        self.assertEqual((fake.item(1)["estimate"], fake.item(1)["est_layers"], fake.item(2)["est_layers"]), (0.25, 1, 2))
+        self.assertIn("0 values to write", self.run_main("estimate", "--from", path))
+        # A file with an error writes nothing.
+        bad = self.tmp_file("1\t3\t1\tx\n")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(schedule.main(["estimate", "--from", bad, "--apply"]), 1)
+        self.assertIn("nothing written", err.getvalue())
+
+    def tmp_file(self, text):
+        import tempfile
+        f = tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False)
+        f.write(text)
+        f.close()
+        self.addCleanup(lambda: __import__("os").unlink(f.name))
+        return f.name
+
     def test_calibration_tables_by_kind_and_milestone(self):
         rows = [{"kind": "Meta", "milestone": "T5", "actual_h": h, "actual_layers": l}
                 for h, l in ((1, 1), (2, 1), (3, 2), (10, 4))] + [{"kind": None, "milestone": None,
