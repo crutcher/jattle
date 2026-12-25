@@ -198,11 +198,20 @@ export function giveBack(text: string, changed: Map<number, string>, back: Itera
   return { text: importsInPlace(lines.join("\n")), sent };
 }
 
-/** `fixImports`, when the file's `use expect::{…}` is on one line; otherwise `text` as it is. */
+/**
+ * `fixImports` on each `use expect::{…}` of `text`, each naming what is used from it to the next (a test
+ * module's import names the test module's checks). Only when every such import is on one line, so that
+ * every line keeps its number; otherwise `text` as it is.
+ */
 export function importsInPlace(text: string): string {
-  const m = /^\s*use expect::\{([^}]*)\};/m.exec(text);
-  if (!m || m[0].trimStart().includes("\n")) return text;
-  return fixImports(text);
+  if (/^\s*use expect::\{[^}]*\n[^}]*\};/m.test(text)) return text;
+  const lines = text.split("\n");
+  const starts = lines.flatMap((l, i) => (/^\s*use expect::\{[^}]*\};/.test(l) ? [i] : []));
+  if (starts.length === 0) return text;
+  const cuts = [0, ...starts.slice(1), lines.length];
+  const out: string[] = [];
+  for (let k = 0; k + 1 < cuts.length; k++) out.push(fixImports(lines.slice(cuts[k], cuts[k + 1]).join("\n")));
+  return out.join("\n");
 }
 
 /**
@@ -291,8 +300,10 @@ export function fixImports(text: string): string {
   const rest = text.slice(0, m.index) + text.slice(m.index + m[0].length);
   const names = (m[2] ?? "").split(",").map((n) => n.trim()).filter(Boolean);
   const keep = names.filter((n) => !CHECKS.includes(n) && !TYPES.includes(n));
-  const testkit = /use testkit::\{([^}]*)\};/.exec(rest);
-  const have = new Set((testkit?.[1] ?? "").split(",").map((n) => n.trim()));
+  // A runner type another `use` already imports (`use testkit::{Env, …}`, `use testkit::Recorder;`).
+  const have = new Set<string>();
+  for (const u of rest.matchAll(/use [\w:]+::\{([^}]*)\};/g)) for (const n of (u[1] ?? "").split(",")) have.add(n.trim());
+  for (const u of rest.matchAll(/use [\w:]+::(\w+);/g)) have.add(u[1] ?? "");
   const used = [
     ...CHECKS.filter((c) => new RegExp(`(?<![\\p{L}\\p{N}_])${c}!\\(`, "u").test(rest)),
     ...TYPES.filter((t) => new RegExp(`\\b${t}\\b`).test(rest) && !have.has(t)),

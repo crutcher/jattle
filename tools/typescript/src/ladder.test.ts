@@ -106,6 +106,26 @@ test("giveBack restores a claim the build couldn't prove, and its runner form's 
   expect(giveBack(back.text, r.changed, [5]).sent).toBe(0);
 });
 
+test("importsInPlace fixes each import for the checks after it, as in a library with a test module", () => {
+  const t = [
+    "use expect::{eq, note, verify_that_why};",
+    "fn law(why: &mut Text) -> bool { verify_that_why!(why, 1, eq(1)) }",
+    "mod tests {",
+    "    use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};",
+    "    fn t() { Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> { prove_that!(1, eq(1)); Ok(()) }) }",
+    "}",
+  ].join("\n");
+  const lines = importsInPlace(t).split("\n");
+  expect(lines.length).toBe(6);
+  expect(lines[0]).toBe("use expect::{eq, note, verify_that_why};");
+  expect(lines[3]).toBe("    use expect::{eq, prove_that, Env, Failure, Log, Rng};");
+});
+
+test("fixImports doesn't import a runner type that another use imports", () => {
+  const t = "use expect::{eq, expect_that_pure};\nuse testkit::Recorder;\nfn t(r: &mut Recorder) { prove_that!(1, eq(1)); }";
+  expect(fixImports(t).split("\n")[0]).toBe("use expect::{eq, prove_that};");
+});
+
 test("importsInPlace leaves an import that spans lines, so that no line moves", () => {
   const t = "use expect::{\n    eq, expect_that_pure,\n};\nfn f() { prove_true!(x); }";
   expect(importsInPlace(t)).toBe(t);
