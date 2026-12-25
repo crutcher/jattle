@@ -255,9 +255,40 @@ python3 tools/python/binary_check.py || fail "verne's binary differs from Julia 
 
 step "The differential tests agree with Julia $reference_julia"
 if [ $build = yes ] && [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
-  for crate in $(python3 -c 'import sys; sys.path.insert(0, "tools/python"); import difftest; print(" ".join(sorted(difftest.CRATES)))'); do
-    tools/python/difftest.py "$crate" --fuzz 5000 --seed 1 || fail "$crate differs from Julia"
+  # Side by side, but few at a time, since the machine is shared (#1264): PRESUBMIT_DIFFTESTS at once
+  # (default 2), and never more than the Bazel gate's live slot count, which `bazel_slots.sh govern`
+  # lowers when memory or the load is high; it is read again before each crate starts. Each comparison
+  # (its harness, Julia and driver) runs under probe.sh's memory cap, PRESUBMIT_DIFFTEST_MEM (default
+  # 1G; the largest, lower's, peaked at about 400 MB on 2026-12-24), where systemd-run is there. The
+  # drivers are built already, by `bazel build //...`, so each runs with --no-build and none waits for a
+  # Bazel slot.
+  crates=$(python3 -c 'import sys; sys.path.insert(0, "tools/python"); import difftest; print("\n".join(sorted(difftest.CRATES)))')
+  want=${PRESUBMIT_DIFFTESTS:-2}
+  limit() {
+    local slots
+    slots=$(tools/shell/bazel_slots.sh show | sed -n 's/^slots \([0-9]*\),.*/\1/p')
+    local n=$want
+    if [ -n "$slots" ] && [ "$slots" -lt "$n" ]; then n=$slots; fi
+    if [ "$n" -lt 1 ]; then n=1; fi
+    echo "$n"
+  }
+  capped=(tools/shell/probe.sh --mem "${PRESUBMIT_DIFFTEST_MEM:-1G}")
+  command -v systemd-run > /dev/null || capped=()
+  logs=$(mktemp -d)
+  for crate in $crates; do
+    while [ "$(jobs -rp | wc -l)" -ge "$(limit)" ]; do wait -n || true; done
+    # The subshell has the script's `set -e`, so the status is kept by `||`, not read after.
+    ( "${capped[@]}" tools/python/difftest.py "$crate" --no-build --fuzz 5000 --seed 1 > "$logs/$crate.log" 2>&1 \
+        && echo 0 > "$logs/$crate.code" || echo $? > "$logs/$crate.code" ) &
   done
+  wait
+  differ=
+  for crate in $crates; do
+    cat "$logs/$crate.log"
+    [ "$(cat "$logs/$crate.code" 2> /dev/null)" = 0 ] || differ="$differ $crate"
+  done
+  rm -rf "$logs"
+  [ -z "$differ" ] || fail "these differ from Julia, or didn't run:$differ"
 else
   echo "warning: skipped, since julia $reference_julia isn't on the path or Bazel was skipped" >&2
 fi
