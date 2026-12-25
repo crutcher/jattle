@@ -67,3 +67,9 @@ above the product, and at the range's ends: 16,225 cases, 890 of them exact zero
 which Julia never says. Exponents are drawn just past `DECIMAL_LIMIT`, up to a million, near where
 `10^e` leaves MPFR's range (about ±1.388·10^18), and anywhere up to 2^62: 42,000 cases (seeds 1 to
 3) agree, and none was `unsupported`.
+
+`str a pa k` is numtext's `to_text` of `a × 2^k`, against Julia's `string`. Past a binary exponent of
+2^17 its digits come from Ziv's strategy (#253): `unsupported` when its rounds don't decide, and
+`toolarge` only past a precision of 2^16. The exponents are those of `ldexp` above, so about half the
+cases are past 2^17: 40,000 (seeds 1 and 2) agree, and none was `unsupported`. By hand, 65,536 bits
+at `2^±10^15` match Julia's 19,747 digits.

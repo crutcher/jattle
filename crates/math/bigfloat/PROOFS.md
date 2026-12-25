@@ -11,4 +11,5 @@ What `bigfloat` claims, and how each claim stands (#369; the format is `tools/py
 | `bigfloat.sqrt` | `sqrt` is the exact root, rounded | proved: `sqrt` | `bigfloat.from_bigint` |
 | `bigfloat.fma` | `fma` is `x * y + z`, rounded once | proved: `fma` | `bigfloat.from_bigint` |
 | `bigfloat.decimal_ziv` | `from_decimal_ziv` is `decimal_value` whenever it answers, at any exponent, and always answers inside `DECIMAL_LIMIT` (Ziv's strategy, #253) | proved: `from_decimal_ziv` | `bigfloat.div` |
+| `bigfloat.pow10_bounds` | `pow10_bounds` bounds `10^e` below and above by `lo·2^k` and `hi·2^k`, with `hi` below `2^(w+1)` | proved: `pow10_bounds` | |
 | `bigfloat.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |

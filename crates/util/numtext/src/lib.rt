@@ -15,6 +15,9 @@ use core::marker::Model;
 /// working precision doubles each round, from the precision and the digits' width plus 96 bits.
 pub const ZIV_FUEL: u64 = 8;
 
+/// The rounds of Ziv's strategy `to_text` gives digits past a binary exponent of 2^17 (#253).
+pub const SCI_FUEL: u64 = 6;
+
 /// Why text isn't a BigFloat (`parse`): `Invalid` for text the grammar refuses, a 0 byte
 /// included, and `TooLarge` for a number this crate doesn't compute (#253): a binary exponent past
 /// 2^64, or a decimal past 30,000 when Ziv's strategy doesn't decide it (`specs.stopped_of`).
@@ -28,7 +31,7 @@ pub enum ParseError {
 ghost { from native.List use take, drop, length, replicate };
 ghost { use Rattle.bigfloat.specs as bf };
 ghost { from Rattle.nat.specs use width };
-ghost { from RattleIntegers.Integer use pos, neg_ℤ, ltb_ℤ };
+ghost { from RattleIntegers.Integer use pos, neg_ℤ, ltb_ℤ, positive_part, negative_part };
 
 /// The byte at `i`, or 256 past the end (`specs.at`).
 fn at(s: &[u8], i: usize) -> u64
@@ -407,6 +410,198 @@ pub fn sci(m: u64, num: &Nat, den: &Nat) -> Option<Scientific>
     Some(Scientific { digits: d, exponent: e })
 }
 
+// ---- BigFloat to text past the exact scales: Ziv's strategy (#253)
+
+/// `floor(log10(2) · 2^64)`: only for guessing a count of digits, which is then checked.
+const LOG10_2: u128 = 5553023288523357132;
+
+/// Whether `a·2^x ≤ b·2^y`, by shifting the one with the larger exponent; `None` when they are more
+/// than 2^24 apart.
+fn le_shifted(a: &Nat, x: u128, b: &Nat, y: u128) -> Option<bool>
+    ensures { (r : Bool) → result ≡ Some r → r ≡ leb (a.now * 2 ^ x) (b.now * 2 ^ y) }
+{
+    if x >= y {
+        if x - y > (1u128 << 24) {
+            return None;
+        }
+        return Some(!b.less(&a.shl((x - y) as u64)));
+    }
+    if y - x > (1u128 << 24) {
+        return None;
+    }
+    Some(!b.shl((y - x) as u64).less(a))
+}
+
+/// A guess at the digits of `2^b` and up, `floor(b · log10 2) + 1`, which callers check.
+fn digits_guess(b: u128) -> u64
+    requires { b < 2 ^ 64 }
+    ensures { (1 ≤ result) × (result < 2 ^ 63) }
+{
+    ((b * LOG10_2) >> 64) as u64 + 1
+}
+
+/// MPFR's `m` digits of `mant × 2^k` and its decimal exponent, past the exact scales (#253), by Ziv's
+/// strategy: rounds at a working precision that doubles, for `fuel` rounds (`sci_round`). `None` when
+/// none decides.
+pub fn sci_far(m: u64, mant: &Nat, k: i128, fuel: u64) -> Option<Scientific>
+    requires { (1 ≤ m) × (m < 2 ^ 20) × (0 < mant.now) × (width mant.now ≤ 2 ^ 16) }
+    ensures { (v : specs.Decimal) → result ≡ Some v → v ≡ specs.scientific_exact m (mant.now * 2 ^ positive_part k) (2 ^ negative_part k) }
+    ensures bound {
+        (v : specs.Decimal) → result ≡ Some v
+          → (ltb_ℤ (specs.Decimal.exponent v) (neg_ℤ (pos (2 ^ 62))) ≡ false) × (ltb_ℤ (pos (2 ^ 62)) (specs.Decimal.exponent v) ≡ false)
+    }
+{
+    let mut w = 4 * m + 128;
+    let mut left = fuel;
+    while left > 0 {
+        left -= 1;
+        match sci_round(m, mant, k, w) {
+            Some(x) => {
+                return Some(x);
+            }
+            None => {}
+        }
+        if w >= (1u64 << 30) {
+            return None;
+        }
+        w = 2 * w;
+    }
+    None
+}
+
+/// One round of `sci_far` at the working precision `w`: `None` when the bounds on the powers of ten
+/// don't decide the count of digits, the exponent or the rounding.
+/// - Above 1 (`k > 0`), `num = mant·2^k` has `c` digits when bounds put it between `10^(c-1)` and
+///   `10^c`, so its exponent is `c - 1`; its digits are `num / 10^(c-m)` to nearest, decided when a
+///   quotient `q` of twice that, from the bounds on `10^(c-m)`, holds it strictly inside its unit
+///   (`down-bounds`), as `(q + 1) / 2` (`nearest-of-bounds`).
+/// - Below 1 (`k < 0`), `num = mant` and `den = 2^-k`: `den` has `D` digits, found the same way, and
+///   `mant` has `a`; the exponent is `a - D`, or one less when `2^-k` passes `mant·10^(D-a)`. The digits
+///   are `mant·10^t / 2^-k` to nearest, decided as above (`up-bounds`).
+fn sci_round(m: u64, mant: &Nat, k: i128, w: u64) -> Option<Scientific>
+    requires { (1 ≤ m) × (m < 2 ^ 20) × (0 < mant.now) × (width mant.now ≤ 2 ^ 16) × (1 ≤ w) × (w < 2 ^ 32) }
+    ensures { (v : specs.Decimal) → result ≡ Some v → v ≡ specs.scientific_exact m (mant.now * 2 ^ positive_part k) (2 ^ negative_part k) }
+    ensures bound {
+        (v : specs.Decimal) → result ≡ Some v
+          → (ltb_ℤ (specs.Decimal.exponent v) (neg_ℤ (pos (2 ^ 62))) ≡ false) × (ltb_ℤ (pos (2 ^ 62)) (specs.Decimal.exponent v) ≡ false)
+    }
+{
+    let one = Nat::from_u64(1);
+    let ten = Nat::from_u64(10);
+    let wm = mant.bit_length();
+    let mm = m as u128;
+    if (k <= -(1i128 << 63)) | (k >= (1i128 << 63)) | (wm > (1u128 << 20)) {
+        return None;
+    }
+    if k > 0 {
+        let kk = k as u128;
+        // The count of digits `c`: 10^(c-1) ≤ num < 10^c.
+        let guess = digits_guess(kk + wm - 1);
+        let c = if digits_count_fits(mant, kk, guess, w) { guess } else { guess + 1 };
+        if !digits_count_fits(mant, kk, c, w) {
+            return None;
+        }
+        let cc = c as u128;
+        if (cc <= mm) | (cc >= (1u128 << 62)) {
+            return None;
+        }
+        // Twice the digits, 2·num / 10^(c-m), between the bounds on 10^(c-m).
+        let (lo, hi, kp) = bigfloat::pow10_bounds(c - m, w);
+        if (kp > kk) | lo.is_zero() {
+            return None;
+        }
+        if kk - kp > (1u128 << 40) {
+            return None;
+        }
+        let a2 = mant.shl((kk - kp) as u64 + 1);
+        let (q, rem) = a2.divrem(&hi);
+        if rem.is_zero() {
+            return None;
+        }
+        if !a2.less(&q.add(&one).mul(&lo)) {
+            return None;
+        }
+        let n = q.add(&one).shr(1);
+        let e = (c - 1) as i128;
+        if n.equal(&ten.pow(m)) {
+            return Some(Scientific { digits: ten.pow(m - 1), exponent: e + 1 });
+        }
+        return Some(Scientific { digits: n, exponent: e });
+    }
+    let kn = k.unsigned_abs();
+    // The digits `D` of 2^kn: 10^(D-1) ≤ 2^kn < 10^D.
+    let guess = digits_guess(kn);
+    let big_d = if digits_count_fits(&one, kn, guess, w) { guess } else { guess + 1 };
+    if !digits_count_fits(&one, kn, big_d, w) {
+        return None;
+    }
+    let a = decimal_length(mant);
+    if (a >= big_d) | ((big_d as u128) >= (1u128 << 62)) {
+        return None;
+    }
+    // Whether 2^kn ≤ mant·10^(D-a), between the bounds on 10^(D-a).
+    let (lo, hi, kp) = bigfloat::pow10_bounds(big_d - a, w);
+    let reaches = match le_shifted(&one, kn, &mant.mul(&lo), kp) {
+        Some(true) => true,
+        _ => match le_shifted(&one, kn, &mant.mul(&hi), kp) {
+            Some(false) => false,
+            _ => {
+                return None;
+            }
+        },
+    };
+    let back = if reaches { 0 } else { 1 };
+    let e = a as i128 - big_d as i128 - back as i128;
+    let t = mm - 1 + (big_d - a) as u128 + back as u128;
+    if t >= (1u128 << 62) {
+        return None;
+    }
+    // Twice the digits, 2·mant·10^t / 2^kn, between the bounds on 10^t.
+    let (lo2, hi2, kp2) = bigfloat::pow10_bounds(t as u64, w);
+    if kp2 > kn {
+        return None;
+    }
+    if kn - kp2 > (1u128 << 40) {
+        return None;
+    }
+    let s = (kn - kp2) as u64;
+    let ml = mant.mul(&lo2).shl(1);
+    let mh = mant.mul(&hi2).shl(1);
+    let q = ml.shr(s);
+    if ml.low_bits(s).is_zero() {
+        return None;
+    }
+    if !mh.less(&q.add(&one).shl(s)) {
+        return None;
+    }
+    let n = q.add(&one).shr(1);
+    if n.equal(&ten.pow(m)) {
+        return Some(Scientific { digits: ten.pow(m - 1), exponent: e + 1 });
+    }
+    Some(Scientific { digits: n, exponent: e })
+}
+
+/// Whether bounds at `w` bits show `10^(c-1) ≤ x·2^b < 10^c`: that `x·2^b` has `c` digits.
+fn digits_count_fits(x: &Nat, b: u128, c: u64, w: u64) -> bool
+    requires { (1 ≤ c) × (1 ≤ w) × (w < 2 ^ 32) }
+    ensures { result ≡ true → (10 ^ (c - 1) ≤ x.now * 2 ^ b) × (x.now * 2 ^ b < 10 ^ c) }
+{
+    if c >= (1u64 << 63) {
+        return false;
+    }
+    let (_, hi1, k1) = bigfloat::pow10_bounds(c - 1, w);
+    let (lo2, _, k2) = bigfloat::pow10_bounds(c, w);
+    let below = match le_shifted(&hi1, k1, x, b) {
+        Some(r) => r,
+        None => false,
+    };
+    let above = match le_shifted(&lo2, k2, x, b) {
+        Some(r) => !r,
+        None => false,
+    };
+    below & above
+}
+
 /// Appends `n`'s decimal digits, as ASCII (`specs.digits_of`): those of `n / 10`, then the last.
 fn digits_into(n: &Nat, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.digits_of n.now }
@@ -449,7 +644,7 @@ fn zeros_into(count: usize, out: &mut Vec<u8>)
 /// (`specs.pretty`).
 fn pretty_into(ds: &[u8], e: i128, out: &mut Vec<u8>)
     requires { 1 ≤ length ds.now }
-    requires small { (ltb_ℤ e (neg_ℤ (pos (2 ^ 21))) ≡ false) × (ltb_ℤ (pos (2 ^ 21)) e ≡ false) }
+    requires small { (ltb_ℤ e (neg_ℤ (pos (2 ^ 62))) ≡ false) × (ltb_ℤ (pos (2 ^ 62)) e ≡ false) }
     ensures { out.new ≡ out.old ++ specs.pretty ds.now e }
 {
     let kept = kept(ds);
@@ -495,10 +690,36 @@ fn pretty_into(ds: &[u8], e: i128, out: &mut Vec<u8>)
     digits_into(&Nat::from_u128(e.unsigned_abs()), out);
 }
 
-/// `x` as Julia's `string(x)` writes it (`specs.text_of`): MPFR's digits to nearest, `%Re`, then
-/// `_prettify_bigfloat`. `None` past a precision of 2^16 or a binary exponent of 2^17 (#253).
+/// `to_text` past a binary exponent of 2^17 (#253): `sci_far`'s digits, written as `pretty` writes them,
+/// or `None` when its rounds don't decide.
+fn far_text(negative: bool, mantissa: &Nat, k: i128, p: u64) -> Option<Vec<u8>>
+    requires { (1 ≤ p) × (p ≤ 2 ^ 16) × (width mantissa.now ≡ p) }
+    ensures {
+        (result ≡ None)
+          ⊎ (result ≡ specs.text_digits negative (Some (specs.scientific_exact (specs.sig_digits p) (mantissa.now * 2 ^ positive_part k) (2 ^ negative_part k))))
+    }
+{
+    let digits = 1 + decimal_length(&Nat::from_u64(1).shl(p));
+    match sci_far(digits, mantissa, k, SCI_FUEL) {
+        None => None,
+        Some(d) => {
+            let mut out: Vec<u8> = Vec::new();
+            if negative {
+                out.push(45);
+            }
+            let mut ds: Vec<u8> = Vec::new();
+            digits_into(&d.digits, &mut ds);
+            pretty_into(&ds, d.exponent, &mut out);
+            Some(out)
+        }
+    }
+}
+
+/// `x` as Julia's `string(x)` writes it (`specs.text_exact`): MPFR's digits to nearest, `%Re`, then
+/// `_prettify_bigfloat`. `None` past a precision of 2^16. Past a binary exponent of 2^17 the digits
+/// come from Ziv's strategy (`sci_far`, #253), which may stop: then `None`, as `specs.text_of` says.
 pub fn to_text(x: &BigFloat) -> Option<Vec<u8>>
-    ensures { result ≡ specs.text_of (bf.precision_of x.now) (bf.value_of x.now) }
+    ensures { (result ≡ specs.text_of (bf.precision_of x.now) (bf.value_of x.now)) ⊎ (result ≡ specs.text_exact (bf.precision_of x.now) (bf.value_of x.now)) }
 {
     let mut out: Vec<u8> = Vec::new();
     let (class, negative, mantissa, exponent) = x.parts();
@@ -519,8 +740,11 @@ pub fn to_text(x: &BigFloat) -> Option<Vec<u8>>
     }
     let p = x.precision();
     let k = exponent as i128 - p as i128;
-    if (p > 65536) | (k < -131072) | (k > 131072) {
+    if p > 65536 {
         return None;
+    }
+    if (k < -131072) | (k > 131072) {
+        return far_text(negative, &mantissa, k, p);
     }
     let num = if k > 0 { mantissa.shl(k as u64) } else { mantissa.clone() };
     let den = if k < 0 { Nat::from_u64(1).shl((-k) as u64) } else { Nat::from_u64(1) };
