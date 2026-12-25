@@ -630,6 +630,14 @@ programs of them for `difftest lower run`.
   property `lowers_as_evaluated`: on 2,000 generated M4 programs, `eval_ir ∘ lower` gives the tree
   evaluator's outcome and every byte it prints, on well-formed code (#336). A bug planted in both the
   spec and the code, which the proofs then accept, was caught and shrunk to `(true || 0)`.
+- **Definitions' operands are arguments** (#1925): a `Main` global that a definition passes to
+  `define_method`, `declare_type`, `declare_struct` or `new` (a parameter's or field's type, a curly's
+  head and parameters, a supertype, a constructor's struct) is read by a statement of its own first, as
+  1.14 reads it, and `ir`'s `well_formed` accepts the code. `proofs/Args.antt` proves the operands are
+  arguments (`type_ops-args`, `sup_operand-arg`, `new_fields-args`, and `all_args-is_arg`: renumbering
+  keeps it). `lowering_m5_gives_well_formed_code` checks whole codes, bodies included, on 1,000
+  generated definitions (`lower_testing`'s `definition`), and `tools/typescript/src/ir_parity.ts` counts the
+  codes `well_formed` refuses (0; 519 before).
 - **Destructuring** (#378): desugaring (`pat`, `tup`, `pnames`, `decl_all`, and `eq_of`'s and
   `decl1`'s new cases, with `eq_of-other` in `proofs/Desugar.antt`) and scope resolution are proved
   equal to the spec. Six planted bugs were refused (a pattern taken on either part, the names in

@@ -96,12 +96,19 @@ export function parseAnswer(hexed: string): [Code[], boolean] | null {
     const last = codes[codes.length - 1];
     if (ln === "top" || ln === "body") codes.push([ln, null, []]);
     else if (ln === "error") error = true;
+    else if (ln === "ill") continue; // verne's driver: `ir::well_formed` refuses the code; `illCodes` counts them (#1925).
     else if (ln.startsWith("slots ") && last !== undefined && last[1] === null) {
       const names = ln.slice("slots ".length);
       last[1] = names ? names.split(",") : [];
     } else if (ln && last !== undefined) last[2].push(ln);
   }
   return [codes.map(([k, s, c]) => [k, s ?? [], c]), error];
+}
+
+/** How many of verne's codes in a driver's answer `ir::well_formed` refuses: lower's driver writes `ill` before each (#1925). Lowering should never give one. */
+export function illCodes(hexed: string): number {
+  if (["error", "none", TOO_SLOW, "refused"].includes(hexed)) return 0;
+  return new TextDecoder().decode(Buffer.from(hexed.replace(/ /g, ""), "hex")).split("\n").filter((ln) => ln === "ill").length;
 }
 
 /** A call's arguments: `inner` split at its commas outside parentheses. */
@@ -390,6 +397,8 @@ export class Tally {
   refused = 0;
   juliaErrors = 0;
   cut = 0;
+  ill = 0;
+  illCases: (string | null)[] = [];
   juliaGap = new Counter();
   verneGap = new Counter();
   scores: [number, string | null, string, string][] = [];
@@ -402,6 +411,11 @@ export class Tally {
 export function scoreCase(tally: Tally, jans: string, vans: string, lastOnly: boolean, src: string | null = null): number | null {
   const j = parseAnswer(jans);
   const v = parseAnswer(vans);
+  const ill = illCodes(vans);
+  if (ill) {
+    tally.ill += ill;
+    tally.illCases.push(src);
+  }
   if (j === null || (j[1] && !j[0].length)) {
     tally.juliaErrors++;
     return null;
@@ -504,6 +518,9 @@ export function report(byConstruct: Map<string, Tally>, generated: Tally, markdo
       );
     }
   }
+  const ill = rows.reduce((n, [, t]) => n + t.ill, 0);
+  const illCases = rows.flatMap(([, t]) => t.illCases);
+  print(`\nVerne's codes \`ir::well_formed\` refuses: ${ill}` + illCases.slice(0, 3).map((src) => `\n  ${JSON.stringify(src)}`).join(""));
   const juliaGap = new Counter();
   const verneGap = new Counter();
   for (const [, t] of rows) {
