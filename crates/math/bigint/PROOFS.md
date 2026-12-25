@@ -17,4 +17,6 @@ What `bigint` claims, and how each claim stands (#369; the format is `tools/type
 | `bigint.count_zeros` | `count_zeros` is the zeros of a negative integer in two's complement, the ones of `magnitude x - 1`, and `None` for one that isn't negative (`specs.zeros_of`) | proved: `count_zeros` | `nat.sub` |
 | `bigint.trailing_zeros` | `trailing_zeros` is the place of the lowest one bit, the same in two's complement as in the magnitude, and `None` for 0 | proved: `trailing_zeros` | |
 | `bigint.trailing_ones` | `trailing_ones` is the ones below the lowest zero bit in two's complement, `~x`'s trailing zeros (`specs.not_magnitude`), and `None` for -1 | proved: `trailing_ones` | `nat.sub` |
+| `bigint.isqrt` | `isqrt` is `⌊√x⌋` (`nat`'s `root`), and `None` for a negative integer (#2001) | proved: `isqrt` | |
+| `bigint.lcm` | `lcm` is the least common multiple of the magnitudes, `a / gcd a b * b`, and 0 when either is 0 | proved: `lcm` | `nat.divrem` |
 | `bigint.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |

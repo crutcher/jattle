@@ -44,6 +44,8 @@ operation's contract is the mathematical function.
 | `is_pow2` | `specs.Pow2 self result`: `true` just when `self ≡ pos (2 ^ k)` for some `k` (core's `power_of_two_test`) |
 | `count_ones`, `count_zeros` | `specs.ones_of`, `specs.zeros_of`: the ones of a number that isn't negative, the zeros of a negative one in two's complement (those of `~self`, whose magnitude is one less); `None` for the other sign, whose count is infinite |
 | `trailing_zeros`, `trailing_ones` | `IsLowestOne result (magnitude self)` and `IsLowestOne result (specs.not_magnitude self)`: two's complement has the magnitude's trailing zeros, and its trailing ones are `~self`'s trailing zeros; `None` for 0 and for -1, which have no lowest one or zero |
+| `isqrt` | `specs.isqrt_of self`: `Some (pos (root (magnitude self)))`, `⌊√self⌋` by `Nat::isqrt`, and `None` for a negative integer (#2001) |
+| `lcm` | `pos (specs.lcm_of (magnitude self) (magnitude other))`: `a / gcd a b * b` on the magnitudes, never negative, and 0 when either is 0 |
 
 ## Representation
 

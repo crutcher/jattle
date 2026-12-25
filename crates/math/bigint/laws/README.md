@@ -27,6 +27,8 @@ few limbs, now and then many, each limb an edge value about half the time.
   `ispow2(2^k)` and not `ispow2(3 * 2^k)`, and an `ispow2` integer has one bit set; `count_ones` and
   `count_zeros` count the integer or its complement, whichever isn't negative; `trailing_ones` is the
   complement's `trailing_zeros`.
+- **Roots** (#2001): `isqrt(a)` is `r` with `r² ≤ a < (r + 1)²`, or none for a negative `a`; `lcm` is
+  never negative, `|a|` and `|b|` divide it, and `lcm * gcd == |a * b|`.
 - **Floats:** `to_f64` is exact below 2^53, flips only the sign bit on negation and keeps order;
   `floor_f64 <= trunc_f64 <= ceil_f64`, a step apart at most, `round_f64` is one of them, and
   `from_f64` has a value just when the float is whole.
