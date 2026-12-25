@@ -54,8 +54,6 @@ export function generators(): Generator[] {
         `${lexer}/specs/Unicode.antt`,
         `${lexer}/src/unicode.rt`,
         `${lexer}/proofs/UnicodeTables.antt`,
-        `${cratePath("unicode")}/src/print.rt`,
-        `${cratePath("unicode")}/specs/Print.antt`,
         `${cratePath("unicode")}/proofs/Tables.antt`,
         `${cratePath("unicode")}/src/grapheme_table.rt`,
         `${cratePath("unicode")}/specs/GraphemeTable.antt`,

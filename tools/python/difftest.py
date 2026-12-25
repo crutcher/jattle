@@ -2195,11 +2195,13 @@ def gen_name_text(c):
 
 
 def gen_report_text(c):
-    """Text for a syntax error's report (#533): lines with errors, tabs and wide or combining characters
-    before them, brackets left open over several lines, and errors at the end of the text."""
+    """Text for a syntax error's report (#533): lines with errors, tabs, wide or combining characters and
+    spaces past ASCII before them, brackets left open over several lines, and errors at the end of the text."""
     pieces = [b"\n", b"\t", b" ", b"x", b"y = ", b"1 2", b"(", b")", b"[", b"]", b"f(a,", b"\n  b c)", b"begin\n", b"end",
               "一二 = ".encode(), "é".encode(), "é".encode(), "β = ".encode(), b"@@", b"\"s", b"'", b"1 +", b"=", b";;", b"\\",
-              b"\xff", b"\r\n", b"#c\n", b"if x", b"a.b.", b"::", "😀".encode(), b"\x01", b"  ", b"(1,\n2,\n3,\n4,\n5 6)"]
+              b"\xff", b"\r\n", b"#c\n", b"if x", b"a.b.", b"::", "😀".encode(), b"\x01", b"  ", b"(1,\n2,\n3,\n4,\n5 6)",
+              # Spaces past ASCII, which the marker line keeps as they are (`isspace`, #1758).
+              "\u3000".encode(), "\u00a0".encode(), "\u2028".encode(), "\u0301".encode()]
     out = bytearray()
     for _ in range(1 + c.draw(11)):
         out += pieces[c.draw(len(pieces) - 1)]

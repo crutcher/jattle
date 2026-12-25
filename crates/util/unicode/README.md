@@ -5,15 +5,16 @@ Julia's character properties, generated from the reference Julia (1.14.0-rc1: ut
 from 0, and the run's value. `lookup` finds a code point's run by binary search, and is proved once, for
 any sorted table, to give what a linear scan of the runs gives (`specs.Runs.run_value`). Each table then
 proves that it is sorted by computation, at the call. It came out of RFC 09 (#924, draft PR #1065, by
-napes): the first table is `isprint`'s, moved out of `lexer` so that `syntax`'s `repr` and, later, `base`'s don't
-depend on the lexer for it. A util crate may not depend on `verne/`, so it owns its linear spec. The
+napes): the first table was `isprint`'s, moved out of `lexer` so that `syntax`'s `repr` and, later, `base`'s don't
+depend on the lexer for it; since #1758 `is_print` reads the category table instead, as Julia defines it. A util crate may not depend on `verne/`, so it owns its linear spec. The
 second is the grapheme cluster break properties (#42), with Julia's `isgraphemebreak!` on top: utf8proc's
 stateful machine, step for step, proved to break where UAX #29's rules do. The third piece is no table:
 JuliaSyntax's `update_bidi_state` (#43), the count of bidirectional embeddings and isolates that the lexer
 checks in string chunks and block comments. The fourth is the general category (#1453), as Julia's
 `category_code`, with the classes Julia defines on it: `isspace`, `isletter`, `isnumeric`, `ispunct`
 and `isassigned`. The fifth is `textwidth` (#1453), the columns a character takes, which error
-underlines and `show`'s alignment need.
+underlines and `show`'s alignment need; the lexer's widths and `isspace` read it and `is_space` (#1758),
+in place of tables of their own.
 
 **Use it when** you need one of Julia's Unicode properties of a code point (`is_print`, the general
 category, `isspace` and the classes on the category, `textwidth`, the grapheme properties), or Julia's grapheme cluster breaks (`grapheme::is_break`), as `graphemes`, `length` of
@@ -28,8 +29,7 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
 | Item | Contract in words |
 |---|---|
 | `lookup(p, starts, values)` | Requires `starts` rising (`runs.sorted`), starting at 0, and a value for each; gives the value of the last run whose start is at most `p` (`runs.run_value p 0 starts values`). |
-| `print::STARTS`, `print::VALUES` (generated) | `isprint` as runs: 1,481 of them, value 1 where printable. |
-| `print::is_print(p)` | Julia's `isprint` of code point `p` (`specs.Print.is_print`), on every code point, ASCII and surrogates included. |
+| `print::is_print(p)` | Julia's `isprint` of code point `p` (`specs.Print.is_print`): its category is from Lu to Zs (`code_in 1 23`), Julia's definition, on every code point, ASCII and surrogates included. No table of its own since #1758. |
 | `category::STARTS`, `VALUES` (generated) | The general category as runs: 4,203 of them over 0 to 0x1fffff, the code points of Julia's `Char`s that aren't malformed, each value utf8proc's `UTF8PROC_CATEGORY_*` (Cn 0 to Co 29, the list in the file's header), and 30 past U+10FFFF. |
 | `category::code(p)` | Julia's `category_code` of the code point `p` (`specs.Category.code`), on every `u32`: 30 past U+10FFFF, as Julia's `category_code` on an integer. |
 | `classes::is_space(p)` | Julia's `isspace` (`specs.Classes.is_space`): ' ', '\t' to '\r', U+0085, and from U+00A0 the categories Zs, Zl and Zp (Zl and Zp new in 1.14), which is Unicode's `White_Space`. |
@@ -46,6 +46,7 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
 | `bidi::step(n, p)` | JuliaSyntax's `update_bidi_state(n, p)` (`specs.Bidi.step`): a line feed starts over; LRE, RLE, LRO, RLO (U+202A, B, D, E) count an embedding up and PDF (U+202C) down; LRI, RLI, FSI (U+2066 to U+2068) count an isolate up and PDI (U+2069) down. |
 | `bidi::balanced(n)` | Whether both counts are 0, Julia's `state == init_bidi_state` (`specs.Bidi.balanced`). `specs.Bidi.along` is the state after a list of code points. |
 | `specs.Lemmas.Grapheme` | `breaks-are-rules`: on every text of code points, `run` from state 0 over the table's properties is `along`: the machine breaks exactly where the rules do. `run-is-along` is the same for any text whose properties `fit`. |
+| `specs.Lemmas.Width` | `textwidth-le`: every code point is at most 2 columns wide, from `table-le` (every value of the width table is, by computation) and `run_value-le` (a lookup gives the default or a value). The lexer's `char_width-le` and its tactic use it (#1758). |
 
 ## How it is checked
 
@@ -93,8 +94,8 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
   and none of CR, LF, Control with an InCB, so GB9c never meets GB4 or GB5, which utf8proc checks in the
   other order), proved by computation over the table (`table-fits`).
 - **Against Julia:** the generated table *is* the spec, so only a test ties it to Unicode.
-  The generator reads Julia's own `isprint` on all 1,114,112 code points, so the table is Julia's as
-  written; `unicode_test` checks known values of the lookup. **Every code point:**
+  `is_print` is the categories Lu to Zs, Julia's definition; the generator stops if Julia's `isprint`
+  is ever not that on a code point from 0 to 0x1fffff. `unicode_test` checks known values. **Every code point:**
   `tools/shell/unicode_check.sh` (#1452) runs the built `is_print`, `category::code`, `classes`' five
   and `textwidth` on every code point from 0 to 0x1fffff (Julia's `Char`s that aren't malformed),
   through `tests/drivers/unicode`, and compares their runs with the reference Julia's, byte for byte;
@@ -107,7 +108,7 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
   InCB), from state 0, `isgraphemebreak!`'s state is the next code point's own boundclass and InCB, on
   every code point.
 - **Up to date:** presubmit's generated-files check (`tools/typescript/src/generated.ts`) reruns the generator
-  under the reference Julia and compares `src/print.rt`, `specs/Print.antt`, `src/grapheme_table.rt`,
+  under the reference Julia and compares `src/grapheme_table.rt`,
   `specs/GraphemeTable.antt`, `src/grapheme_samples.rt`, `src/bidi_samples.rt`, `src/category.rt`,
   `specs/Category.antt`, `src/width.rt`, `specs/Width.antt` and `proofs/Tables.antt`,
   headers included, so a table from another utf8proc or Unicode version fails it. Without the reference
