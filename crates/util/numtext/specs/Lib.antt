@@ -11,7 +11,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌
 from RattleGenerated.Prelude use Bool, false, true, cond, not, eqb, ltb, leb, ◌&&◌, ◌||◌, Result, Ok, Err
 from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ltb_ℤ, magnitude, positive_part, negative_part
 from Prim.Native.Nat use ◌/◌, ◌%◌
-from RattleGenerated.Prelude use Option, Some, None
+from RattleGenerated.Prelude use Option, Some, None, ◌≡◌, ◌⊎◌
 from Rattle.nat.specs use round_up
 from Rattle.nat.types use NearestEven
 from native.List use get_or, length, take, drop
@@ -177,25 +177,50 @@ abbrev pub has_nul : List ℕ → Bool
 has_nul [] = false
 has_nul (b ∷ rest) = eqb b 0 || has_nul rest
 
--- Past these exponents the exact value is too large to compute (decimal), or beyond any BigFloat
--- (binary), and `parse` says so instead of giving Julia's answer (#253).
+-- Whether `e` is past `±limit`.
 abbrev pub out_of_range : ℤ → ℕ → Bool
 out_of_range e limit = ltb_ℤ e (neg_ℤ (pos limit)) || ltb_ℤ (pos limit) e
 
+-- What a reading is as a BigFloat: a decimal at any exponent (#253); a binary number past an
+-- exponent of 2^64, beyond any BigFloat, is `TooLarge` instead of Julia's answer.
 abbrev pub result_of : Mode → ℕ → Reading → Result Mp ParseError
 result_of _ _ r_none = Err Invalid
 result_of _ p r_nan = Ok (mp p big_nan)
 result_of _ p (r_inf s) = Ok (mp p (big_inf s))
-result_of mode p (r_dec s d e) =
-    cond (ltb 0 d && out_of_range e 30000) (Err TooLarge) (Ok (mp p (decimal_value mode p s d e)))
+result_of mode p (r_dec s d e) = Ok (mp p (decimal_value mode p s d e))
 result_of mode p (r_bin s d e) =
     cond (ltb 0 d && out_of_range e (2 ^ 64)) (Err TooLarge) (Ok (mp p (round_exact mode p s d e)))
+
+-- Where `parse` may stop with `TooLarge` instead of the value: a decimal past the exponents computed
+-- exactly (30,000), when Ziv's strategy doesn't decide its rounding in its rounds, or past 2^62
+-- (#253). Never with a wrong value.
+abbrev pub may_stop : Reading → Bool
+may_stop (r_dec _ d e) = ltb 0 d && out_of_range e 30000
+may_stop r_none = false
+may_stop r_nan = false
+may_stop (r_inf _) = false
+may_stop (r_bin _ _ _) = false
+
+-- The reading's result where `parse` stops: `TooLarge` where it may stop, and otherwise the reading's.
+abbrev pub stopped_of : Mode → ℕ → Reading → Result Mp ParseError
+stopped_of mode p r = cond (may_stop r) (Err TooLarge) (result_of mode p r)
+
+-- A result that is the reading's, or what `parse` gives where it stops.
+abbrev pub Answers : Mode → ℕ → Reading → Result Mp ParseError → Type 0
+Answers mode p r x = (x ≡ stopped_of mode p r) ⊎ (x ≡ result_of mode p r)
 
 -- `parse(BigFloat, text)`, rounded to `p` bits by `mode`.
 abbrev pub parse_result : Mode → ℕ → List ℕ → Result Mp ParseError
 parse_result mode p t =
     let u = stripped t in
     cond (has_nul u) (Err Invalid) (result_of mode p (reading u))
+
+-- `parse(BigFloat, text)` where it stops: `TooLarge` for a decimal past an exponent of 30,000, the
+-- exponents computed exactly, and otherwise `parse_result`. `parse` gives this or `parse_result`.
+abbrev pub parse_stopped : Mode → ℕ → List ℕ → Result Mp ParseError
+parse_stopped mode p t =
+    let u = stripped t in
+    cond (has_nul u) (Err Invalid) (stopped_of mode p (reading u))
 
 -- ---- BigFloat to text: MPFR's digits (`%Re`)
 
