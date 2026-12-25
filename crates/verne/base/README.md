@@ -90,6 +90,20 @@ within the new `maxprobe` over slots that aren't empty, from `probe1-free`, `pro
 and `tablesz-ge-x`), `rehash-size`, and the branches `ins-at`, `ins-full`, `ins-free-settle`,
 `ins-first`.
 
+[`lemmas/SlotDelete.antt`](lemmas/SlotDelete.antt), exported as `Rattle.base.specs.Lemmas.SlotDelete`
+(#2160, part 4): `delete-at-law`: `delete_at` of a full slot `j` of a well-formed table gives a
+well-formed table that holds exactly the entries of the other full slots (`holds_but`), whether it
+leaves a tombstone (`drop-tomb`) or empties the run back from `j` (`drop-clear`: `Cleared` and
+`clear-back-inv` say what `clear_back` empties, and `run-blocked` that no probe's way to a full slot
+runs into it). `delete-law` (well-formed, holds only what it held) and `delete-gone` (with the key in
+the table once, `once`, `find` misses it after). `pop-law`: the entry of a full slot, and the table
+without it (`popped`), with `wf-floor` for the moved `idxfloor`; `pop-none`: `pop` gives nothing only
+when the table is empty (`floor-empty`). `sizehint-law`: with the count at most `maxv`, the table it
+gives is well-formed and holds the same entries (`hint-room`, by `tablesz-min`). Helpers:
+`skip-from-law`, `skip-law`, `nxt-prv`, `prv-range`, `nxt-range`, `nxt-ne`, `nfull-same`,
+`nfull-drop`, `nfull-zero`, `drop-wf`, `drop-holds`, `grow-min`. Not proved: that `ndel` counts the
+tombstones exactly (`Wf` doesn't track it).
+
 ## How it is checked
 
 - **Proofs:** `same` returns exactly `specs.identical`. Two planted bugs were refused when it was
