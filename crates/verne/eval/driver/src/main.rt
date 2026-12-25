@@ -178,6 +178,8 @@ fn str_name(k: u64) -> &'static [u8] {
         31 => b"rpad",
         32 => b"escape_string",
         33 => b"unescape_string",
+        34 => b"SubString",
+        35 => b"String",
         _ => b"?",
     }
 }
@@ -209,7 +211,9 @@ fn hex_pairs(h: &[u8]) -> Vec<u8> {
 
 /// A string call's argument (#2120): its first hex digit is its kind, and the rest its payload: `1` an
 /// `Int64` (16 digits, the word), `2` a `String` (its bytes as hex pairs, so a zero byte anywhere
-/// survives), `3` a `Char` (8 digits, Julia's word). Anything else is `nothing`.
+/// survives), `3` a `Char` (8 digits, Julia's word), `4` a range (two words), `5` a `SubString{String}`
+/// (#2199: `i` and `j`, a word of 16 digits each, then the parent's bytes as hex pairs; `substring_arg`).
+/// Anything else is `nothing`.
 fn str_arg(h: &[u8]) -> Value {
     if h.len() == 0 {
         return Value::Nothing;
@@ -244,8 +248,32 @@ fn str_arg(h: &[u8]) -> Value {
             z = a - 1;
         }
         Value::Range(a, z)
+    } else if (t == b'5') & (p.len() >= 32) {
+        let mut i: u64 = 0;
+        let mut j: u64 = 0;
+        let mut k = 0;
+        while k < 16 {
+            i = (i % 1152921504606846976) * 16 + hex_digit(p[k]) % 16;
+            j = (j % 1152921504606846976) * 16 + hex_digit(p[k + 16]) % 16;
+            k += 1;
+        }
+        substring_arg(hex_pairs(&p[32..]), i, j)
     } else {
         Value::Nothing
+    }
+}
+
+/// `SubString(s, i, j)` (#2199), as eval's builtin makes it; where that throws, `SubString(s, 1, 0)`, the
+/// empty view, as the oracle falls back to the same.
+fn substring_arg(bs: Vec<u8>, i: u64, j: u64) -> Value {
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(string(bs.clone()));
+    vs.push(Value::Int(i));
+    vs.push(Value::Int(j));
+    let mut printed: Vec<u8> = Vec::new();
+    match builtins::call(b"SubString", &vs, &mut printed) {
+        Outcome::Ok(v) => v,
+        Outcome::Thrown(_) => Value::Sub(Box::new(bs), 0, 0),
     }
 }
 

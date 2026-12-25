@@ -58,6 +58,10 @@ pub enum Value {
     UInt64(u64),
     Int128(u64, u64),
     UInt128(u64, u64),
+    /// A `SubString{String}` (#2199): its parent string's bytes, boxed as `Str`'s are, its offset and its
+    /// `ncodeunits`, Julia's three fields (`specs.substr`). `===` by all three; its text is the parent's
+    /// bytes from `offset + 1`, `ncodeunits` of them.
+    Sub(Box<Vec<u8>>, u64, u64),
 }
 
 impl Model for Value {
@@ -84,6 +88,7 @@ impl Model for Value {
     ghost UInt64 = { specs.fixed specs.u64k };
     ghost Int128 = { λ hi lo. specs.fixed specs.i128k (hi * 2 ^ 64 + lo) };
     ghost UInt128 = { λ hi lo. specs.fixed specs.u128k (hi * 2 ^ 64 + lo) };
+    ghost Sub = { specs.substr };
 }
 
 /// A 128-bit word from its high and low halves, as `Int128` and `UInt128` hold it.
@@ -208,6 +213,7 @@ impl Clone for Value {
             Value::Int32(w) => Value::Int32(*w),
             Value::UInt64(w) => Value::UInt64(*w),
             Value::Int128(hi, lo) => Value::Int128(*hi, *lo),
+            Value::Sub(x, o, n) => Value::Sub(Box::new(x.as_ref().clone()), *o, *n),
             Value::UInt128(hi, lo) => Value::UInt128(*hi, *lo),
         }
     }
@@ -599,6 +605,7 @@ pub fn type_of(v: &Value, out: &mut Vec<u8>)
         Value::UInt64(_) => out.extend_from_slice(b"UInt64"),
         Value::Int128(_, _) => out.extend_from_slice(b"Int128"),
         Value::UInt128(_, _) => out.extend_from_slice(b"UInt128"),
+        Value::Sub(_, _, _) => out.extend_from_slice(b"SubString{String}"),
         Value::Tuple(xs) => {
             out.extend_from_slice(b"Tuple{");
             let mut i = 0;
@@ -649,6 +656,17 @@ pub fn str_bytes(v: &Value) -> Option<&[u8]>
     }
 }
 
+/// A `SubString`'s text (`specs.sub_text`, #2199): its parent's bytes from `o + 1`, `n` of them, cut at the
+/// parent's end.
+pub fn sub_bytes(b: &[u8], o: u64, n: u64) -> &[u8]
+    ensures { result.now ≡ specs.sub_text b.now o n }
+{
+    let l = b.len() as u64;
+    let s = if o < l { o } else { l };
+    let k = if n < l - s { n } else { l - s };
+    &b[s as usize..(s + k) as usize]
+}
+
 /// Whether two values are the same as Julia's `===` sees them: the same type, and the same word, the
 /// same bits for floats (so a NaN is itself, and `0.0` isn't `-0.0`), or the same `Bool`.
 pub fn same(a: &Value, b: &Value) -> bool
@@ -677,6 +695,7 @@ pub fn same(a: &Value, b: &Value) -> bool
         (Value::UInt64(x), Value::UInt64(y)) => *x == *y,
         (Value::Int128(a, b), Value::Int128(c, d)) => (*a == *c) & (*b == *d),
         (Value::UInt128(a, b), Value::UInt128(c, d)) => (*a == *c) & (*b == *d),
+        (Value::Sub(x, o, n), Value::Sub(y, p, m)) => same_bytes(x, y) & ((*o == *p) & (*n == *m)),
         (Value::Tuple(xs), Value::Tuple(ys)) => {
             if xs.len() != ys.len() {
                 return false;
@@ -803,6 +822,15 @@ fn show_value(v: &Value, out: &mut Text) {
             out.push_hex(*hi);
             out.push(b"_");
             out.push_hex(*lo);
+            out.push_byte(b')');
+        }
+        Value::Sub(x, o, n) => {
+            out.push(b"SubString(");
+            out.push(x);
+            out.push(b", 0x");
+            out.push_hex(*o);
+            out.push(b", 0x");
+            out.push_hex(*n);
             out.push_byte(b')');
         }
         Value::Tuple(xs) => {

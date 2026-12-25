@@ -518,6 +518,10 @@ pub fn equal(a: &Value, c: &Value) -> bool
     if let (Value::Range(x0, x1), Value::Range(y0, y1)) = (a, c) {
         return (int64::less(*x1, *x0) & int64::less(*y1, *y0)) | ((*x0 == *y0) & (*x1 == *y1));
     }
+    // A `SubString` by its text (#2199).
+    if is_sub(a) | is_sub(c) {
+        return number_equal(&flat(a), &flat(c));
+    }
     number_equal(a, c)
 }
 
@@ -862,6 +866,7 @@ fn is_text(a: &Value) -> bool
     match a {
         Value::Str(_) => true,
         Value::Char(_) => true,
+        Value::Sub(_, _, _) => true,
         _ => false,
     }
 }
@@ -934,7 +939,7 @@ fn text_refusing(name: &[u8], vs: &[Value]) -> bool
 {
     let o = op_of(name);
     let reads = (o == 15) | (o == 16) | (o == 21) | (o == 22) | (o == 25) | (o == 26) | (o == 31) | (o == 50) | (o == 51) | (o == 57)
-        | ((28 <= o) & (o <= 30)) | ((58 <= o) & (o <= 68));
+        | ((28 <= o) & (o <= 30)) | ((58 <= o) & (o <= 68)) | (o == 83) | (o == 84);
     !(reads | concat_call(o, vs) | text_shape(o, vs) | text_no_method(o, vs)) & texts_in(vs)
 }
 
@@ -2369,6 +2374,8 @@ pub fn print_value(out: &mut Vec<u8>, v: &Value)
         Value::UInt64(w) => print::print_word(out, false, *w),
         Value::Int128(hi, lo) => print::print_word(out, true, values::wide(*hi, *lo)),
         Value::UInt128(hi, lo) => print::print_word(out, false, values::wide(*hi, *lo)),
+        // A `SubString` (#2199): its text, as a string's.
+        Value::Sub(x, o, n) => out.extend_from_slice(values::sub_bytes(x, *o, *n)),
     }
 }
 
@@ -2383,6 +2390,7 @@ pub fn show_value(out: &mut Vec<u8>, v: &Value)
             print_value(out, v);
         }
         Value::Str(x) => out.extend_from_slice(&repr_invalid(x)),
+        Value::Sub(x, o, n) => out.extend_from_slice(&repr_invalid(values::sub_bytes(x, *o, *n))),
         Value::Char(c) => {
             let mut text: Vec<u8> = Vec::new();
             print::print_char(&mut text, *c);
@@ -2985,10 +2993,176 @@ fn iterate_of(name: &[u8], vs: &[Value]) -> Outcome
     method_error(name)
 }
 
-/// A call of a builtin by name (`b.call`), appending what it prints (`b.printed`) to `out`.
+/// A value as a string where only its text counts (`b.flat`, #2199): a `SubString`'s text as a `String`,
+/// any other value as it is.
+fn flat(v: &Value) -> Value
+    ensures { result ≡ b.flat v.now }
+{
+    match v {
+        Value::Sub(x, o, n) => string(values::sub_bytes(x, *o, *n).to_vec()),
+        _ => v.clone(),
+    }
+}
+
+/// Each value as `flat` reads it (`b.flats`).
+fn flats(vs: &[Value]) -> Vec<Value>
+    ensures { result ≡ b.flats vs.now }
+{
+    let mut out: Vec<Value> = Vec::new();
+    for v in vs {
+        out.push(flat(v));
+    }
+    out
+}
+
+/// Whether a value is a `SubString` (`b.is_sub`).
+fn is_sub(v: &Value) -> bool
+    ensures { result ≡ b.is_sub v.now }
+{
+    match v {
+        Value::Sub(_, _, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether any of the values is a `SubString` (`b.subs_in`).
+fn subs_in(vs: &[Value]) -> bool
+    ensures { result ≡ b.subs_in vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if is_sub(&vs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether operation `o`'s answer, on strings, is their text's alone (`b.view_op`): no error names the string.
+fn view_op(o: u64) -> bool
+    ensures { result ≡ b.view_op o }
+{
+    ordering(o) | (o == 32) | (o == 40) | (o == 41) | (o == 49) | (o == 52) | (o == 55) | ((70 <= o) & (o <= 75)) | ((77 <= o) & (o <= 82))
+}
+
+/// `SubString{String}(s, i, j)` (`b.sub_new`): empty at offset 0 when `i > j`; else `i:j` in bounds, each end
+/// a character's start, and the view from `i` through `j`'s character.
+fn sub_new(bs: &[u8], i: u64, j: u64) -> Outcome
+    ensures { result ≡ b.sub_new bs.now i j }
+{
+    if int64::less(j, i) {
+        return Outcome::Ok(Value::Sub(Box::new(bs.to_vec()), 0, 0));
+    }
+    if !(int_index(bs, i) & int_index(bs, j)) {
+        let mut r: Vec<Value> = Vec::new();
+        r.push(Value::Range(i, j));
+        return Outcome::Thrown(Exception::BoundsError(string(bs.to_vec()), r));
+    }
+    if !text::isvalid(bs, i) {
+        return Outcome::Thrown(Exception::StringIndexError(string(bs.to_vec()), i));
+    }
+    if !text::isvalid(bs, j) {
+        return Outcome::Thrown(Exception::StringIndexError(string(bs.to_vec()), j));
+    }
+    let e = text::nextind_in(bs, j);
+    Outcome::Ok(Value::Sub(Box::new(bs.to_vec()), i - 1, e - i))
+}
+
+/// An index of `n` code units, as an `Int64`'s word (`b.unit_index`): `1` to `n`.
+fn unit_index(n: u64, k: u64) -> bool
+    ensures { result ≡ b.unit_index n k }
+{
+    (1 <= k) & (k < 9223372036854775808) & (k <= n)
+}
+
+/// `SubString(s::SubString, i, j)` (`b.sub_of`): `i:j` in its bounds when `i ≤ j`, then a view of the
+/// parent from `o + i` to `o + j`.
+fn sub_of(bs: &[u8], o: u64, n: u64, i: u64, j: u64) -> Outcome
+    ensures { result ≡ b.sub_of bs.now o n i j }
+{
+    if !int64::less(j, i) & !(unit_index(n, i) & unit_index(n, j)) {
+        let mut r: Vec<Value> = Vec::new();
+        r.push(Value::Range(i, j));
+        return Outcome::Thrown(Exception::BoundsError(Value::Sub(Box::new(bs.to_vec()), o, n), r));
+    }
+    sub_new(bs, int64::add(o, i), int64::add(o, j))
+}
+
+/// `SubString(s)`, `SubString(s, i)`, `SubString(s, r)` and `SubString(s, i, j)` (`b.substring_call`): of a
+/// `String` or a `SubString{String}`, `Int64` indices or a `UnitRange{Int64}`. Any other call is refused.
+fn substring_call(vs: &[Value]) -> Outcome
+    ensures { result ≡ b.substring_call vs.now }
+{
+    if vs.len() == 1 {
+        return match &vs[0] {
+            Value::Str(bs) => Outcome::Ok(Value::Sub(Box::new(bs.as_ref().clone()), 0, bs.len() as u64)),
+            Value::Sub(bs, o, n) => Outcome::Ok(Value::Sub(Box::new(bs.as_ref().clone()), *o, *n)),
+            _ => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
+    if vs.len() == 2 {
+        return match &vs[0] {
+            Value::Str(bs) => match &vs[1] {
+                Value::Int(i) => sub_new(bs, *i, text::last_index(bs)),
+                Value::Range(i, j) => sub_new(bs, *i, *j),
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            Value::Sub(bs, o, n) => match &vs[1] {
+                Value::Int(i) => sub_of(bs, *o, *n, *i, text::last_index(values::sub_bytes(bs, *o, *n))),
+                Value::Range(i, j) => sub_of(bs, *o, *n, *i, *j),
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            _ => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
+    if vs.len() == 3 {
+        if let (Value::Int(i), Value::Int(j)) = (&vs[1], &vs[2]) {
+            return match &vs[0] {
+                Value::Str(bs) => sub_new(bs, *i, *j),
+                Value::Sub(bs, o, n) => sub_of(bs, *o, *n, *i, *j),
+                _ => Outcome::Thrown(Exception::Unsupported),
+            };
+        }
+    }
+    Outcome::Thrown(Exception::Unsupported)
+}
+
+/// `String(s)` (`b.string_ctor`): a string, a `SubString`'s text, or a symbol's name. Any other call is refused.
+fn string_ctor(vs: &[Value]) -> Outcome
+    ensures { result ≡ b.string_ctor vs.now }
+{
+    if vs.len() == 1 {
+        return match &vs[0] {
+            Value::Str(bs) => Outcome::Ok(string(bs.as_ref().clone())),
+            Value::Sub(bs, o, n) => Outcome::Ok(string(values::sub_bytes(bs, *o, *n).to_vec())),
+            Value::Symbol(x) => Outcome::Ok(string(x.as_ref().clone())),
+            _ => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
+    Outcome::Thrown(Exception::Unsupported)
+}
+
+/// A call of a builtin by name (`b.call_full`), appending what it prints (`b.printed`) to `out`: its
+/// `SubString` arguments read as their text where only that counts (`b.viewed`, #2199).
 pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     ensures { result ≡ b.call_full name.now vs.now }
     ensures printed { out.new ≡ out.old ++ b.printed name.now vs.now }
+{
+    let o = op_of(name);
+    if view_op(o) && subs_in(vs) {
+        let ws = flats(vs);
+        if text_shape(o, &ws) {
+            return call_plain(name, &ws, out);
+        }
+    }
+    call_plain(name, vs, out)
+}
+
+/// A call of a builtin by name (`b.call_plain`), appending what it prints (`b.printed_plain`) to `out`.
+fn call_plain(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
+    ensures { result ≡ b.call_plain name.now vs.now }
+    ensures printed { out.new ≡ out.old ++ b.printed_plain name.now vs.now }
 {
     let o = op_of(name);
     if kind_refusing(o, vs) | print_refusing(name, vs) | text_refusing(name, vs) {
@@ -3191,6 +3365,12 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     }
     if (58 <= o) & (o <= 68) {
         return widths_call(o, vs);
+    }
+    if o == 83 {
+        return substring_call(vs);
+    }
+    if o == 84 {
+        return string_ctor(vs);
     }
     if ((52 <= o) & (o <= 56)) | ((69 <= o) & (o <= 82)) {
         return Outcome::Thrown(Exception::Unsupported);

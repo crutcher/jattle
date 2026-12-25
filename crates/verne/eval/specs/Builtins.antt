@@ -15,7 +15,7 @@ from native.List use length, get_elem?, take, drop
 from Prim.Native.Nat use ◌-◌, ◌+◌
 from text.TextBytes use bytes
 from Rattle.base.specs use
-    Value, Values, tuple, range, function, typ, ty_a, ty_g, instance, symbol, ref, str, chr, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical, string_index_error, construct_error, fixed, kind_bits, kind_signed, typed, of_typed, inexact_to,
+    Value, Values, tuple, range, function, typ, ty_a, ty_g, instance, symbol, ref, str, chr, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical, string_index_error, construct_error, fixed, substr, sub_text, kind_bits, kind_signed, typed, of_typed, inexact_to,
     IntKind, kind_name, kind_of, u8k, i8k, u16k, i16k, u32k, i32k, u64k, i128k, u128k
 from Rattle.lexer.specs.Lex use same
 use Rattle.base.specs.Int64 as i
@@ -214,6 +214,23 @@ fixed_equal a b = elim (typed a) [
   | none ↦ fixed_float_equal a b
 ]
 
+-- A value as a string where only its text counts: a `SubString`'s text as a `String`, any other value as it is.
+abbrev pub flat : Value → Value
+flat (substr b o n) = str (sub_text b o n)
+flat other = other
+
+abbrev pub flats : List Value → List Value
+flats [] = []
+flats (v ∷ vs) = flat v ∷ flats vs
+
+abbrev pub is_sub : Value → Bool
+is_sub (substr b o n) = true
+is_sub other = false
+
+abbrev pub subs_in : List Value → Bool
+subs_in [] = false
+subs_in (v ∷ vs) = is_sub v || subs_in vs
+
 -- `==` of values that aren't both tuples: numbers by their value, exactly with a float, anything
 -- else as `===`.
 abbrev pub number_equal : Value → Value → Bool
@@ -230,7 +247,7 @@ abbrev mutual
   pub equal : Value → Value → Bool
   equal (tuple xs) (tuple ys) = equal_all xs ys
   equal (range a b) (range c d) = (i.less b a && i.less d c) || (eqb a c && eqb b d)
-  equal a b = number_equal a b
+  equal a b = number_equal (flat a) (flat b)
   pub equal_all : Values → Values → Bool
   equal_all vnil vnil = true
   equal_all (vcons x xs) (vcons y ys) = equal x y && equal_all xs ys
@@ -336,6 +353,7 @@ numbers o name a b = on_ints o name a b
 abbrev pub is_text : Value → Bool
 is_text (str b) = true
 is_text (chr c) = true
+is_text (substr b o n) = true
 is_text other = false
 
 -- ---- Integers of every width (#1645, layer 3): base's methods across types (`it.arith`, `it.divs`, …)
@@ -623,6 +641,8 @@ close other = 41 ∷ []
 abbrev pub show_pick : Value → List ℕ → List ℕ
 show_pick (symbol x) q = 58 ∷ q
 show_pick (str b) q = repr_invalid b
+-- A `SubString` as a string of its text (#2199): `q` is that text.
+show_pick (substr b o n) q = repr_invalid q
 show_pick (chr c) q = repr_char (p.char_bytes c)
 show_pick (instance d n t) q = cond (eqb d INTRINSIC_DECL) (bytes "Core.Intrinsics." ++ q) q
 -- An unsigned integer (#1645): `0x0f`; a signed one as `print` writes it.
@@ -657,6 +677,8 @@ abbrev mutual
   print_value (chr c) = p.char_bytes c
   -- An integer of another width (#1645): its value in decimal.
   print_value (fixed k w) = p.print_word (kind_bits k) (kind_signed k) w
+  -- A `SubString` (#2199): its text, as a string's.
+  print_value (substr b o n) = sub_text b o n
   pub elems : Values → List ℕ
   elems vnil = []
   elems (vcons x xs) = show_pick x (print_value x) ++ more xs
@@ -1457,6 +1479,68 @@ texts_in (v ∷ vs) = is_text v || texts_in vs
 abbrev pub text_no_method : ℕ → List Value → Bool
 text_no_method o vs = cd.in_mask call_mask o && (texts_in vs && listed_rest o vs)
 
+-- ---- `SubString{String}` (#2199)
+
+-- The operations whose answer, on strings, is their text's alone, with no error that names the string:
+-- the order of two (17 to 20, `isless`, `cmp`), `length`, `lastindex`, `firstindex`, `^`, `ncodeunits`,
+-- `isequal`, `isvalid`, `startswith`, `endswith`, `occursin`, `findfirst`, `reverse`, `Symbol`, `lpad`, `rpad`,
+-- `escape_string` and `unescape_string`. `==` reads a `SubString`'s text itself (`equal`), and `print`,
+-- `string`, `repr` and `*` print it (`print_value`). Indexing, `iterate`, `thisind`, `nextind`, `prevind`,
+-- `findnext` and `codeunit` name the `SubString` or its parent's indices in their errors, and refuse one.
+abbrev pub view_op : ℕ → Bool
+view_op o = ordering o || eqb o 32 || eqb o 40 || eqb o 41 || eqb o 49 || eqb o 52 || eqb o 55 || (leb 70 o && leb o 75)
+  || (leb 77 o && leb o 82)
+
+-- Whether a call reads its `SubString` arguments as their text: such an operation, and arguments that, so
+-- read, are a shape `text_call` answers.
+abbrev pub viewing : ℕ → List Value → Bool
+viewing o vs = view_op o && subs_in vs && text_shape o (flats vs)
+
+abbrev pub viewed : ℕ → List Value → List Value
+viewed o vs = cond (viewing o vs) (flats vs) vs
+
+-- `SubString{String}(s, i, j)` (substring.jl): empty, at offset 0, when `i > j`; else `checkbounds(s, i:j)`,
+-- each end a character's start, and the view from `i` through `j`'s character.
+abbrev pub sub_new : List ℕ → ℕ → ℕ → Outcome
+sub_new b p q = cond (i.less q p) (ok (substr b 0 0))
+  (cond (not (int_index b p && int_index b q)) (thrown (bounds_error (str b) (range p q ∷ [])))
+  (cond (not (tx.isvalid b p)) (thrown (string_index_error (str b) p))
+  (cond (not (tx.isvalid b q)) (thrown (string_index_error (str b) q))
+  (ok (substr b (p - 1) (tx.nextind_in b q - p))))))
+
+-- An index of `n` code units, as an `Int64`'s word: `1` to `n`.
+abbrev pub unit_index : ℕ → ℕ → Bool
+unit_index n k = leb 1 k && ltb k 9223372036854775808 && leb k n
+
+-- `SubString(s::SubString, i, j)`: `checkbounds(s, i:j)` when `i ≤ j`, then a view of the parent from
+-- `offset + i` to `offset + j`, the sums wrapping as `Int64`'s.
+abbrev pub sub_of : List ℕ → ℕ → ℕ → ℕ → ℕ → Outcome
+sub_of b o n p q = cond (not (i.less q p) && not (unit_index n p && unit_index n q)) (thrown (bounds_error (substr b o n) (range p q ∷ [])))
+  (sub_new b (i.add o p) (i.add o q))
+
+-- `SubString(s)`, `SubString(s, i)`, `SubString(s, r)` and `SubString(s, i, j)` of a `String` or a
+-- `SubString{String}`, `Int64` indices and a `UnitRange{Int64}`. Any other call is refused: Julia converts
+-- other integers with `Int`, and its `MethodError` lists the closest of Base's methods, which Verne doesn't
+-- hold for `SubString`.
+abbrev pub substring_call : List Value → Outcome
+substring_call (str b ∷ []) = ok (substr b 0 (length b))
+substring_call (substr b o n ∷ []) = ok (substr b o n)
+substring_call (str b ∷ int i ∷ []) = sub_new b i (tx.last_index b)
+substring_call (substr b o n ∷ int i ∷ []) = sub_of b o n i (tx.last_index (sub_text b o n))
+substring_call (str b ∷ range i j ∷ []) = sub_new b i j
+substring_call (substr b o n ∷ range i j ∷ []) = sub_of b o n i j
+substring_call (str b ∷ int i ∷ int j ∷ []) = sub_new b i j
+substring_call (substr b o n ∷ int i ∷ int j ∷ []) = sub_of b o n i j
+substring_call other = thrown unsupported
+
+-- `String(s)` of a string, a `SubString`'s text, or a symbol's name. Any other call is refused, as
+-- `substring_call` refuses.
+abbrev pub string_ctor : List Value → Outcome
+string_ctor (str b ∷ []) = ok (str b)
+string_ctor (substr b o n ∷ []) = ok (str (sub_text b o n))
+string_ctor (symbol x ∷ []) = ok (str x)
+string_ctor other = thrown unsupported
+
 -- A call of a builtin: its outcome.
 unfoldable pub call : List ℕ → List Value → Outcome
 call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
@@ -1468,6 +1552,8 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (text_shape (op_of name) vs) (text_call (op_of name) vs)
   (cond (eqb (op_of name) 57) (char_call vs)
   (cond (leb 58 (op_of name) && leb (op_of name) 68) (widths_call (op_of name) vs)
+  (cond (eqb (op_of name) 83) (substring_call vs)
+  (cond (eqb (op_of name) 84) (string_ctor vs)
   (cond ((leb 52 (op_of name) && leb (op_of name) 56) || (leb 69 (op_of name) && leb (op_of name) 82)) (thrown unsupported)
   (cond (leb 28 (op_of name) && leb (op_of name) 30) (conversion (op_of name) name vs)
   (cond (eqb (op_of name) 31) (ok (tuple (of_list vs)))
@@ -1482,7 +1568,7 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 40) (index_end false name vs)
   (cond (eqb (op_of name) 41) (index_end true name vs)
   (cond (leb 100 (op_of name)) (intrinsic_named name (op_of name) vs)
-  (apply (op_of name) name vs)))))))))))))))))))))))
+  (apply (op_of name) name vs)))))))))))))))))))))))))
 
 -- A call's outcome, a `MethodError` naming the arguments (#367): what eval_ir and the tree evaluator call.
 -- `print` or `println` of a mutable instance (#740): not supported until printing reads the heap.
@@ -1496,7 +1582,7 @@ print_refusing name vs = (eqb (op_of name) 25 || eqb (op_of name) 26) && refs_in
 -- (`typeof`, `isa` and the other process operations are `Reflect`'s.)
 abbrev pub text_op : ℕ → Bool
 text_op k = eqb k 15 || eqb k 16 || eqb k 21 || eqb k 22 || eqb k 25 || eqb k 26 || eqb k 31 || eqb k 50 || eqb k 51 || eqb k 57
-  || (leb 28 k && leb k 30) || (leb 58 k && leb k 68)
+  || (leb 28 k && leb k 30) || (leb 58 k && leb k 68) || eqb k 83 || eqb k 84
 
 -- A call of another operation on a string or a character (#744): not supported yet, where Julia has
 -- methods (`'a' + 1`, `"a" * "b"`, `length`, indexing) that the operations here would answer wrongly. A call
@@ -1592,14 +1678,22 @@ kind_refusing o vs =
 abbrev pub refusing : List ℕ → List Value → Bool
 refusing name vs = kind_refusing (op_of name) vs || print_refusing name vs || text_refusing name vs
 
-abbrev pub call_full : List ℕ → List Value → Outcome
-call_full name vs = cond (refusing name vs) (thrown unsupported)
+abbrev pub call_plain : List ℕ → List Value → Outcome
+call_plain name vs = cond (refusing name vs) (thrown unsupported)
   (fill (op_of name) vs (cond (no_scalar (op_of name) vs) (thrown (method_error name [])) (call name vs)))
+
+-- A call, its `SubString` arguments read as strings of their text where the operation's answer is its
+-- arguments' text alone (`viewed`, #2199).
+abbrev pub call_full : List ℕ → List Value → Outcome
+call_full name vs = call_plain name (viewed (op_of name) vs)
 
 -- And the bytes it prints.
 unfoldable pub printed_raw : List ℕ → List Value → List ℕ
 printed_raw name vs = cond (eqb (op_of name) 25) (print_all vs ++ (10 ∷ [])) (cond (eqb (op_of name) 26) (print_all vs) [])
 
 -- What a call prints: nothing when it refuses to print a mutable instance (#740).
+abbrev pub printed_plain : List ℕ → List Value → List ℕ
+printed_plain name vs = cond (refusing name vs) [] (printed_raw name vs)
+
 abbrev pub printed : List ℕ → List Value → List ℕ
-printed name vs = cond (refusing name vs) [] (printed_raw name vs)
+printed name vs = printed_plain name (viewed (op_of name) vs)
