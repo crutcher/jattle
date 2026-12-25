@@ -378,7 +378,7 @@ step "A sample of the changed crates' mutants: no new survivor (#117)"
 if [ $build = yes ] && [ "${PRESUBMIT_MUTANTS:-4}" -gt 0 ] && git rev-parse --verify -q origin/main > /dev/null; then
   tools/python/mutants.py --changed origin/main --count "${PRESUBMIT_MUTANTS:-4}" --budget "${PRESUBMIT_MUTANTS_BUDGET:-900}" ||
     fail "a mutant of a changed crate survived, and tests/mutants/ doesn't list it: see above for how to kill or record it"
-  [ -z "$(git status --porcelain)" ] || fail "the mutants left the tree changed: tools/python/plant.py --restore puts it back"
+  [ -z "$(git status --porcelain)" ] || fail "the mutants left the tree changed: bun tools/typescript/src/plant.ts --restore puts it back"
 else
   echo "warning: skipped, since Bazel was skipped, PRESUBMIT_MUTANTS is 0, or there is no origin/main" >&2
 fi
