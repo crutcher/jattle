@@ -48,8 +48,9 @@ mutable struct G
     eventsdone::Bool
     dirty::Bool
     base::Int                                # the scopes below serial code
+    busy::Set{Int}                           # selects that are being made
 end
-G(p, names, B) = G(p, names, [], B, Dict(), Dict(), Set(), [], Dict(), Set(), Set(), Dict(), [Dict()], [Dict()], [:uniform], [0], 0, Dict(), Dict(), [], [], [], Set(), Dict(), Dict(), Dict(), false, false, 0)
+G(p, names, B) = G(p, names, [], B, Dict(), Dict(), Set(), [], Dict(), Set(), Set(), Dict(), [Dict()], [Dict()], [:uniform], [0], 0, Dict(), Dict(), [], [], [], Set(), Dict(), Dict(), Dict(), false, false, 0, Set())
 
 node(g, i) = g.p.n[i]
 loop(g, l) = g.p.loops[l]
@@ -393,7 +394,7 @@ if it costs more than moving its operands and results; otherwise everybody compu
 """
 function arms!(g, i)
     c = node(g, i).args[1]; here_ = g.cur[end]; uniform = kindof(g, c) === :U
-    good(j) = kindof(g, j) === :V && node(g, j).scope == here_ && !haskey(g.groupof, j) && find(g, j) === nothing
+    good(j) = !(j in g.busy) && kindof(g, j) === :V && node(g, j).scope == here_ && !haskey(g.groupof, j) && find(g, j) === nothing
     S = [i]
     below_(j) = (seen = Set{Int}(); work = copy(node(g, j).args); while !isempty(work); a = pop!(work); a in seen && continue; push!(seen, a); node(g, a).op === :phi || append!(work, node(g, a).args); end; seen)
     down = Dict(i => below_(i))
@@ -416,10 +417,11 @@ function arms!(g, i)
         (nodes=in_, inputs=inputs, outs=outs, costly=uniform ? w >= 1 : w > 2.5 * moved)
     end
     A = (cone(2), cone(3)); any(a -> a.costly, A) || return false
+    union!(g.busy, S)
     # What the branches need from outside exists before them.
     m = uniform ? sreg(g, c) : bit(g, c)
     for (k, a) in enumerate(A), v in unique([a.inputs; [node(g, s).args[k+1] for s in S if !(node(g, s).args[k+1] in a.nodes)]])
-        a.costly || uniform || continue; kindof(g, v) === :U ? sreg(g, v) : kindof(g, v) === :A ? col(g, v) : operand_(g, v)
+        kindof(g, v) === :U ? sreg(g, v) : kindof(g, v) === :A ? col(g, v) : operand_(g, v)
     end
     ds = Dict{Int,R}(s => new(g, :v) for s in S)
     if uniform
@@ -429,17 +431,16 @@ function arms!(g, i)
             pop!(g.scopes); patch!(g, at, 4, here(g)); push!(g.spans, (at, here(g) - 1, 0.5))
         end
     else
-        both = all(a -> a.costly, A); first_ = !both && A[1].costly ? 3 : 2      # the side that everybody computes, if one is cheap
-        both || for s in S; (r, one) = operand(g, node(g, s).args[first_]); out!(g, fam(g, one ? "splat" : "copy"), ds[s], r); end
-        for (side, want) in ((2, 1), (3, 0))
-            a = A[side-1]; a.costly || continue
+        # The costlier side first: if everybody takes it, nothing else happens. A cheap side is made for all, and kept where it is wanted.
+        for (side, want) in (A[1].costly ? ((2, 1), (3, 0)) : ((3, 0), (2, 1)))
+            a = A[side-1]
             idx = new(g, :v); at = out!(g, "ARM", 0, m, want, 0, idx)
-            push!(g.scopes, Dict()); push!(g.mode, :arm); push!(g.cur, here_); push!(g.uses, g.uses[end])
+            push!(g.scopes, Dict()); push!(g.mode, a.costly ? :arm : g.mode[end]); push!(g.cur, here_); push!(g.uses, g.uses[end])
             for s in S; (r, one) = operand(g, node(g, s).args[side]); out!(g, "SCAT", ds[s], r, idx, one ? 1 : 0); end
             patch!(g, at, 5, here(g)); pop_!(g)
             moved = R[]
             others = [node(g, s).args[side] for s in S if !(node(g, s).args[side] in a.nodes)]
-            for v in unique([a.inputs; others])
+            a.costly && for v in unique([a.inputs; others])
                 kindof(g, v) === :U && continue
                 r = kindof(g, v) === :A ? find(g, -v) : find(g, v); r in moved && continue; push!(moved, r)
                 spare = new(g, r.cls === :b ? :b : :v); out!(g, r.cls === :b ? "PKB" : "PK", r, spare); push!(g.keep, (spare, at))
@@ -447,7 +448,7 @@ function arms!(g, i)
             patch!(g, at, 2, here(g)); push!(g.spans, (at, here(g) - 1, 0.5)); push!(g.keep, (idx, here(g) - 1))
         end
     end
-    for s in S; note!(g, s, ds[s]); end
+    for s in S; note!(g, s, ds[s]); delete!(g.busy, s); end
     true
 end
 
@@ -963,6 +964,11 @@ function group!(g, q)
     afterloop(i) = any(o -> node(g, o).args[1] == i, outsof(g, g.B))
     isnext(i) = any(k -> L.next[k] == i, livephis(g, g.B))
     column(i) = (us = [u for u in get(g.users, i, Set()) if !(u isa Int && node(g, u).op === :out)]; g2 = any(u -> u isa Int ? !ing(u) : u[1] === :item ? !any(it -> it.seq == u[2], gr.items) : u[1] === :next ? !gr.late : u[1] === :init, us); g2 || afterloop(i) && !(gr.late && isnext(i)))
+    # The value that another lane had: the column moved on by one
+    if !gr.mem && isempty(gr.items) && length(gr.nodes) == 1
+        f = gr.phis[1]; nx = L.next[node(g, f).imm[2]]
+        if !node(g, f).bool && !haskey(g.groupof, nx); c = col(g, nx); d = new(g, :v); out!(g, "SHFT", d, g.phireg[f], c); gr.late = false; note!(g, f, d); return; end
+    end
     # One operation on the running value
     if !gr.mem && isempty(gr.items) && length(gr.phis) == 1 && length(gr.nodes) in (2, 3)
         f = gr.phis[1]; nx = L.next[node(g, f).imm[2]]; x = node(g, nx); s = g.phireg[f]
@@ -1021,13 +1027,28 @@ function serial!(g, f, nodes, q)
 end
 
 # ---------------------------------------------------------------- the whole
+"Puts sums next to each other: a sum may wait until the next one, if nothing in between reads it or jumps."
+function gather!(g)
+    fold(i) = i[1] == "FOLD" && i[5] == 0
+    jumps = Set{Int}(); for i in g.code, a in i; a isa Label && push!(jumps, a.at); end
+    for p in length(g.code)-1:-1:1
+        fold(g.code[p]) || continue
+        s, v = g.code[p][2], g.code[p][3]; q = p + 1
+        while q <= length(g.code) && !(q in jumps) && !fold(g.code[q]) && g.code[q][1] isa Int && !(s in g.code[q]) && v != g.code[q][2]; q += 1; end
+        q <= length(g.code) && !(q in jumps) && q > p + 1 && fold(g.code[q]) && g.code[q][4] == g.code[p][4] || continue
+        i = g.code[p]; for k in p:q-2; g.code[k] = g.code[k+1]; end; g.code[q-1] = i
+    end
+end
+
 "The program with loop `B` as lanes; `B == 0` runs everything one after another."
-function generate(p::Prog, names, B)
-    g = G(p, names, B); liveness!(g); usersof!(g)
+function generate(p::Prog, names, B; inputs=())
+    g = G(p, names, B); foreach(x -> g.inputs[x] = new(g, :s), inputs)
+    B == -1 && return g, [sreg(g, o) for o in p.outs]       # no loop: only these numbers
+    liveness!(g); usersof!(g)
     B != 0 && !(B in g.loops_live) && giveup("the loop does nothing")
     B != 0 && kinds!(g)
     loop!(g, p.top)
-    outs = [sreg(g, o) for o in p.outs]
+    outs = [sreg(g, o) for o in p.outs]; gather!(g)
     for r in outs; push!(g.keep, (r, here(g))); end
     g, outs
 end

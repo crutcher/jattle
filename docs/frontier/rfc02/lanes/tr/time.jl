@@ -18,7 +18,7 @@ for n in ARGS[4:end]
 end
 lock_ = out * ".turn"; t0 = time()
 touch(out * ".ready.$turn")
-while !(isfile(lock_) && parse(Int, "0" * read(lock_, String)) == turn); sleep(0.02); time() - t0 > 600 && exit(1); end
+while !(isfile(lock_) && strip(read(lock_, String)) == string(turn)); sleep(0.02); time() - t0 > 600 && exit(1); end
 io = open(out, "a")
 for (n, sz, j, e) in jobs
     M = getfield(S, Symbol(n)); a0 = M.args(sz); w = deepcopy(a0); fs = (j, e, j, e); ts = [Float64[] for _ in fs]
@@ -32,4 +32,4 @@ for (n, sz, j, e) in jobs
     catch err; println(io, "$n $sz 0 ", err isa Run.GaveUp ? "gave-up" : typeof(err)); end
     GC.enable(true); flush(io)
 end
-close(io); write(lock_, string(turn + 1))
+close(io)

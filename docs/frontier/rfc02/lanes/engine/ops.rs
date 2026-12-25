@@ -54,20 +54,44 @@ macro_rules! bits { ($a:ident, $n:ident, $q:ident, $e:expr) => {{
         xl.cast::<u64>() * yl.cast::<u64>() + ((xh * yl + xl * yh).cast::<u64>() << U::splat(32))
     } else { x * y }
 }
-/// Quotient or remainder of whole numbers. If all eight of both fit into 53 bits, a division of doubles gives the same.
-#[inline(always)] fn divide<const S: bool, const R: bool>(x: U, y: U) -> U {
-    let (half, all) = (U::splat(1 << 52), U::splat(1 << 53));
-    let small = if S { (x + half).simd_le(all) & (y + half).simd_le(all) } else { x.simd_le(all) & y.simd_le(all) };
-    if small.all() {
-        let (a, b): (V, V) = if S { (x.cast::<i64>().cast(), y.cast::<i64>().cast()) } else { (x.cast::<i64>().cast(), y.cast::<i64>().cast()) };
-        let q = (a / b).trunc();
-        let z = if R { a - q * b } else { q };
-        return z.cast::<i64>().cast();
+#[inline(always)] unsafe fn small(a: &Args, from: usize, to: usize) -> bool { unsafe { let mut all = U::splat(0); let mut q = from; while q < to { all |= col(a, 0, q); q += L; } all.reduce_or() < 1 << 50 } }
+/// Quotient or remainder of whole numbers. If 64 of them are below 2^50 in size, doubles give the same. For one divisor `d` the quotient is
+/// `trunc((|x| + 1/2) * (1/d))`: the exact value stays `1/(2d)` away from the next whole number, and the two roundings err by less.
+unsafe fn divide<const S: bool, const R: bool, const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe {
+    let a = &Args::of::<K>(r, i); let half = 1u64 << 50; let one = K & 2 == 2;
+    let inside = |x: u64| if S { x.wrapping_add(half) < 2 * half } else { x < half };
+    let (off, lim) = (U::splat(if S { half } else { 0 }), !(if S { 2 * half - 1 } else { half - 1 }));
+    let d = V::splat(if one { a.s[1] as i64 as f64 } else { 1.0 }); let inv = V::splat(1.0) / d; let (sign, h) = (U::splat(SIGN), U::splat(0.5f64.to_bits()));
+    let known = (!one || a.s[1] != 0 && inside(a.s[1])) && (K & 1 == 0 || inside(a.s[0]));
+    let mut from = 0;
+    while from < n {
+        let to = n.min(from + 64); let mut q = from; let mut all = U::splat(0);
+        if !(one && K & 1 == 0) || a.s[1] >= half || !small(a, from, to) { while q < to { if K & 1 == 0 { all |= col(a, 0, q) + off; } if !one { all |= col(a, 1, q) + off; } q += L; } }
+        q = from;
+        if known && one && K & 1 == 0 && a.s[1] < half && all.reduce_or() == 0 {      // nothing is negative: no sign to look after
+            let c = V::splat(0.5) * inv;
+            while q < to {
+                let x: V = col(a, 0, q).cast::<i64>().cast(); let t = x.mul_add(inv, c);
+                put(a, q, (if R { x - t.trunc() * d } else { t }).cast::<i64>().cast()); q += L;
+            }
+        } else if known && all.reduce_or() & lim == 0 {
+            while q < to {
+                let x: V = u(a, 0, K, q).cast::<i64>().cast();
+                let z = if one {
+                    let t = (x + V::from_bits((x.to_bits() & sign) | h)) * inv;
+                    if R { x - t.trunc() * d } else { t }
+                } else { let y: V = col(a, 1, q).cast::<i64>().cast(); let t = x / y; if R { x - t.trunc() * y } else { t } };
+                put(a, q, z.cast::<i64>().cast()); q += L;
+            }
+        } else {
+            while q < to {
+                let (x, y) = (if K & 1 == 1 { a.s[0] } else { *a.p[0].add(q) }, if one { a.s[1] } else { *a.p[1].add(q) });
+                *a.d.add(q) = if y == 0 { 0 } else if S { let (x, y) = (x as i64, y as i64); (if R { x.wrapping_rem(y) } else { x.wrapping_div(y) }) as u64 } else if R { x % y } else { x / y }; q += 1;
+            }
+        }
+        from = to;
     }
-    let (x, y) = (x.to_array(), y.to_array()); let mut z = [0; 8];
-    for l in 0..8 { z[l] = if y[l] == 0 { 0 } else if S { let (a, b) = (x[l] as i64, y[l] as i64); (if R { a.wrapping_rem(b) } else { a.wrapping_div(b) }) as u64 } else if R { x[l] % y[l] } else { x[l] / y[l] }; }
-    U::from_array(z)
-}
+} }
 /// As Julia's `min` and `max`: a NaN wins, and -0.0 is below 0.0.
 #[cfg(target_arch = "aarch64")] use std::arch::aarch64::{vmaxq_f64, vminq_f64};
 #[cfg(target_arch = "aarch64")] macro_rules! pairs { ($f:ident, $x:ident, $y:ident) => {{ let (a, b) = ($x.to_array(), $y.to_array()); let mut z = [0.0; 8]; unsafe { for k in 0..4 {
@@ -128,6 +152,13 @@ unsafe fn sel<const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsa
     lanes!(a, n, q, spread(*m.add(q / 8)).select(u(a, 0, K, q), u(a, 1, K, q)))
 } }
 
+#[inline(always)] pub unsafe fn all_below(x: *const u64, n: u64) -> bool { unsafe { (x as *const U).read_unaligned().simd_lt(U::splat(n)).all() } }
+/// `d = v` where the bit is set
+pub unsafe fn blend(d: *mut u64, v: *const u64, one: bool, m: &[u64; W], n: usize) { unsafe {
+    let m = m.as_ptr() as *const u8; let mut q = 0;
+    while q < n { let x = if one { U::splat(*v) } else { (v.add(q) as *const U).read_unaligned() }; let p = d.add(q) as *mut U; p.write_unaligned(spread(*m.add(q / 8)).select(x, p.read_unaligned())); q += L; }
+} }
+
 macro_rules! one { ($name:ident, $a:ident, $q:ident, $e:expr) => { unsafe fn $name(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let $a = &Args::of::<0>(r, i); lanes!($a, n, $q, $e) } } }; }
 macro_rules! two { ($name:ident, $x:ident, $y:ident, $e:expr) => { unsafe fn $name<const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); lanes!(a, n, q, { let ($x, $y) = (u(a, 0, K, q), u(a, 1, K, q)); $e }) } } }; }
 macro_rules! each2 { ($name:ident, $x:ident, $y:ident, $e:expr) => { unsafe fn $name<const K: usize>(r: *const *mut u64, i: &[u32; 8], n: usize) { unsafe { let a = &Args::of::<K>(r, i); let mut q = 0; while q < n {
@@ -162,10 +193,6 @@ one!(ctlz, a, q, col(a, 0, q).leading_zeros());
 one!(cttz, a, q, col(a, 0, q).trailing_zeros());
 one!(bswap, a, q, col(a, 0, q).swap_bytes());
 one!(bitrev, a, q, col(a, 0, q).reverse_bits());
-two!(sdiv, x, y, divide::<true, false>(x, y));
-two!(udiv, x, y, divide::<false, false>(x, y));
-two!(srem, x, y, divide::<true, true>(x, y));
-two!(urem, x, y, divide::<false, true>(x, y));
 two!(fmin, x, y, least(V::from_bits(x), V::from_bits(y)).to_bits());
 two!(fmax, x, y, most(V::from_bits(x), V::from_bits(y)).to_bits());
 two!(copysign, x, y, (x & U::splat(!SIGN)) | (y & U::splat(SIGN)));
@@ -211,7 +238,9 @@ pub fn table() -> (Vec<F>, Vec<(&'static str, usize)>) {
     at!("h2"); o!(k3, t, h2, [], [0 1 2 3 4]);
     at!("i2"); o!(k3, t, i2, [], [0 1 2 3 4 5 6 7 8]);
     macro_rules! twos { ($($f:ident)*) => { $( at!(stringify!($f)); k3!(t, $f, []); )* }; }
-    twos!(sdiv udiv srem urem fmin fmax copysign hcopysign hmin hmax);
+    macro_rules! divs { ($($n:tt $s:tt $r:tt)*) => { $( at!($n); k3!(t, divide, [$s $r]); )* }; }
+    divs!("sdiv" true false "udiv" false false "srem" true true "urem" false true);
+    twos!(fmin fmax copysign hcopysign hmin hmax);
     at!("over"); o!(k3, t, over, [], [0 1 2 3 4 5]);
     at!("f3"); o!(k8, t, f3, [0], [0 1 2 3]); o!(k8, t, f3, [1], [0 1 2 3]); o!(k8, t, f3, [2], [0 1 2 3]);
     at!("h3"); o!(k8, t, h3, [0], [0 1 2 3]); o!(k8, t, h3, [1], [0 1 2 3]); o!(k8, t, h3, [2], [0 1 2 3]);

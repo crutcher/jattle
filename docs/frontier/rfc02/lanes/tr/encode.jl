@@ -33,6 +33,8 @@ function encode(g::G, outs::Vector{R}, names)
         c = isempty(free) ? (nv += 1; base + nv - 1) : pop!(free)
         at[r] = c; push!(ends, (last_[r], c))
     end
+    # A result that nobody reads again may change places with its target instead of being copied.
+    for (p, i) in enumerate(g.code); i[1] == "SCAT" && i[3].cls === :v && last_[i[3]] == p && (i[5] = i[5] | 2); end
     n = length(g.code); code = zeros(UInt32, 8, n); text = String[]
     back = Dict(v => k for (k, v) in names)
     for (p, i) in enumerate(g.code)

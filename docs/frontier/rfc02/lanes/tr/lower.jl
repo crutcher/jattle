@@ -35,7 +35,9 @@ mutable struct Prog
     loops::Dict{Int,PLoop}
     top::Int                       # the outermost loop
     outs::Vector{Int}              # what the code after the loop needs
+    never::Set{Int}                # loops that are never entered
 end
+Prog(u, n, seen, map, loops, top, outs) = Prog(u, n, seen, map, loops, top, outs, Set{Int}())
 
 put(p::Prog, x::P) = get!(p.seen, x) do; push!(p.n, x); length(p.n); end
 num(p, x::UInt64) = put(p, P(:const, Int[], x, false, 0))
@@ -72,6 +74,9 @@ function mk(p, op::Symbol, args::Vector{Int}, isbool=false, imm=nothing)
         op === :mul && c == 1 && return args[1]
         op === :mul && count_ones(c) == 1 && return mk(p, :shl, [args[1], num(p, UInt64(trailing_zeros(c)))])
     end
+    if op === :b2i       # a Bool in memory is 0 or 1 already
+        a = p.n[args[1]]; a.op === :ne && isconst(p, a.args[2]) && cval(p, a.args[2]) == 0 && width(p, a.args[1]) <= 1 && return a.args[1]
+    end
     if op in (:band, :bor)
         one = op === :band; a, b = args
         isconst(p, a) && return (cval(p, a) == 1) == one ? b : a
@@ -86,7 +91,7 @@ end
 "How many low bits can be set."
 function width(p, i)
     x = p.n[i]
-    x.op === :const ? 64 - leading_zeros(x.imm) : x.op === :load ? 8 * x.imm[5] : x.op === :b2i ? 1 : x.op === :and ? min(width(p, x.args[1]), width(p, x.args[2])) :
+    x.op === :const ? 64 - leading_zeros(x.imm) : x.op === :load ? (p.u.arrs[x.imm[1]].T === Bool ? 1 : 8 * x.imm[5]) : x.op === :b2i ? 1 : x.op === :and ? min(width(p, x.args[1]), width(p, x.args[2])) :
         x.op === :lshr && isconst(p, x.args[2]) ? max(0, 64 - Int(min(cval(p, x.args[2]), 64))) : x.op in (:ctpop, :ctlz, :cttz) ? 7 : 64
 end
 
@@ -108,6 +113,7 @@ function lower(p::Prog, i::Int)
     haskey(p.map, i) && return p.map[i]
     n = p.u.nodes[i]; op = n.op; T = n.ty
     A = isempty(n.args) ? T : p.u.nodes[n.args[1]].ty
+    if op === :out && n.imm in p.never || op === :which && n.imm[1] in p.never; return p.map[i] = T === Bool ? bool(p, false) : num(p, UInt64(0)); end
     r = if op === :const; T === Bool ? bool(p, n.imm) : num(p, raw(n.imm))
     elseif op in (:input, :dim, :which); put(p, P(op, Int[], n.imm, T === Bool, n.scope))
     elseif op === :phi; put(p, P(:phi, Int[], n.imm, T === Bool, n.scope))
@@ -194,8 +200,9 @@ function guard(p, c::Cube)
     out
 end
 
-function program(u::Unit, top::Int, outs::Vector{Int})
+function program(u::Unit, top::Int, outs::Vector{Int}, assume=())
     p = Prog(u, P[], Dict{P,Int}(), Dict{Int,Int}(), Dict{Int,PLoop}(), top, Int[])
+    for (i, x) in assume; p.map[i] = bool(p, x); end
     lowerloop!(p, top)
     p.outs = [lower(p, o) for o in outs]
     p
@@ -206,7 +213,8 @@ function lowerloop!(p, id)
     p.loops[id] = x
     done = Set{Any}()
     for it in L.items
-        g = guard(p, it.guard); g === nothing && continue
+        g = guard(p, it.guard)
+        if g === nothing; it.kind === :loop && push!(p.never, it.what); continue; end
         if it.kind in (:fail, :giveup)
             # The same test a second time in a turn finds nothing new.
             g in done && continue; push!(done, g)
@@ -219,8 +227,41 @@ function lowerloop!(p, id)
         end
         push!(items, Item(it.kind, g, what, it.seq))
     end
+    merge!(p, items)
     x.next = Int[lower(p, i) for i in L.next]
     x
+end
+"Two stores to one place from the two sides of a branch are one store of a choice, if nothing between them can end the first side's turn."
+function merge!(p, items)
+    j = 1
+    while j <= length(items)
+        b = items[j]; hit = 0
+        b.kind === :store && for i in j-1:-1:1
+            a = items[i]
+            if a.kind === :store
+                a.what[1] == b.what[1] && a.what[2] == b.what[2] && a.what[4:5] == b.what[4:5] && [(v[1], v[3]) for v in a.what[3]] == [(v[1], v[3]) for v in b.what[3]] || break
+                d = setdiff(a.guard, b.guard); e = setdiff(b.guard, a.guard)
+                length(d) == 1 && length(e) == 1 && d[1] == (e[1][1], !e[1][2]) && all(k -> (d[1][1], !d[1][2]) in items[k].guard, i+1:j-1) || break
+                vs = [(x[1], mk(p, :select, [d[1][1], (d[1][2] ? x : y)[2], (d[1][2] ? y : x)[2]]), x[3]) for (x, y) in zip(a.what[3], b.what[3])]
+                items[j] = Item(:store, setdiff(a.guard, d), (a.what[1:2]..., vs, a.what[4:5]...), b.seq); hit = i; break
+            end
+        end
+        hit == 0 ? (j += 1) : deleteat!(items, hit)
+    end
+end
+"The conditions that a loop asks but doesn't change."
+function fixed(u::Unit, top::Int)
+    seen = Set{Int}(); found = Int[]
+    function go(i)
+        i in seen && return; push!(seen, i); n = u.nodes[i]
+        if n.scope == 0; n.ty === Bool && n.op !== :const && push!(found, i); return; end
+        foreach(go, n.args); if n.op === :phi; L = u.loops[n.imm[1]]; go(L.init[n.imm[2]]); go(L.next[n.imm[2]]); end
+    end
+    function visit(l)
+        L = u.loops[l]; foreach(go, L.init); foreach(go, L.next)
+        for it in L.items; foreach(q -> go(q[1]), it.guard); it.kind === :store && (go(it.what[2]); foreach(v -> go(v[2]), it.what[3])); it.kind === :loop && visit(it.what); end
+    end
+    visit(top); sort(found)
 end
 u_ty(p, v) = p.u.nodes[v].ty
 storable(p, v) = (x = lower(p, v); p.n[x].bool ? mk(p, :b2i, [x]) : x)

@@ -405,8 +405,44 @@ function codeof(mi)
         r = Base.code_typed_by_type(mi.specTypes; optimize=true)
         length(r) == 1 || giveup("no single code for $(mi.def.name)")
         r[1][1] isa Core.CodeInfo || giveup("no code for $(mi.def.name)")
-        (analyze(r[1][1]), r[1][2])
+        (analyze(tailcalls(r[1][1], mi)), r[1][2])
     end
+end
+
+"A function that calls itself only as its last act is a loop: each such call sets the arguments anew and starts over."
+function tailcalls(ci, mi)
+    code = ci.code; sites = [i for (i, st) in enumerate(code) if st isa Expr && st.head === :invoke && mitype(st) == mi && ci.ssavaluetypes[i] !== Union{}]
+    isempty(sites) && return ci
+    function last_(i)
+        v = Core.SSAValue(i); j = i + 1; from = i
+        for _ in 1:20
+            st = code[j]
+            if st isa Core.ReturnNode; return isdefined(st, :val) && st.val === v
+            elseif st isa Core.GotoNode; from = j; j = st.label
+            elseif st isa Core.PhiNode
+                k = findfirst(==(from), st.edges)
+                k !== nothing && isassigned(st.values, k) && st.values[k] === v && (v = Core.SSAValue(j)); j += 1
+            elseif st === nothing; from = j; j += 1
+            else return false; end
+        end
+        false
+    end
+    all(last_, sites) || return ci
+    na = Int(mi.def.nargs) - 1; mi.def.isva && return ci; up = na + 1
+    fix(x) = x isa Core.SSAValue ? Core.SSAValue(x.id + up) : x isa Core.Argument && x.n >= 2 ? Core.SSAValue(x.n) : x isa Core.SlotNumber && x.id >= 2 ? Core.SSAValue(x.id) : x
+    function redo(i, st)
+        i in sites && return Core.GotoNode(2)
+        if st isa Core.PhiNode
+            vs = Vector{Any}(undef, length(st.values)); for k in eachindex(vs); isassigned(st.values, k) && (vs[k] = fix(st.values[k])); end
+            return Core.PhiNode(Int32[e + up for e in st.edges], vs)
+        end
+        st isa Core.GotoNode ? Core.GotoNode(st.label + up) : st isa Core.GotoIfNot ? Core.GotoIfNot(fix(st.cond), st.dest + up) : st isa Core.ReturnNode ? (isdefined(st, :val) ? Core.ReturnNode(fix(st.val)) : st) :
+            st isa Core.PiNode ? Core.PiNode(fix(st.val), st.typ) : st isa Expr ? Expr(st.head, Any[fix(x) for x in st.args]...) : fix(st)
+    end
+    new = Any[Core.GotoNode(2)]
+    for n in 2:na+1; push!(new, Core.PhiNode(Int32[1; [i + up for i in sites]], Any[Core.Argument(n); [fix(code[i].args[n+1]) for i in sites]])); end
+    append!(new, Any[redo(i, st) for (i, st) in enumerate(code)])
+    c = copy(ci); c.code = new; c.ssavaluetypes = Any[Any; [CC.widenconst(ci.slottypes[n]) for n in 2:na+1]; ci.ssavaluetypes]; c.ssaflags = zeros(UInt32, length(new)); c
 end
 
 "The name of the exception that a call which never returns throws."
@@ -837,21 +873,22 @@ function loop!(u, fr, h, es, g; inits=nothing)
     # What this turn has stored so far is laid down before an inner loop starts.
     for a in unique([it.what[1] for it in u.items[end] if it.kind === :store]); u.memv[(curloop(u), a)] = get(u.memv, (curloop(u), a), 0) + 1; end
     # Read the body until nothing more is learned: which values never change, which are the same, what is written.
-    known = Dict{Int,Any}()          # phi => value outside the loop, or the number of an equal phi
+    known = Dict{Int,Any}()          # phi => value outside the loop
+    same_ = [something(findfirst(j -> eqval(inits[j], inits[k]), 1:k-1), k) for k in eachindex(inits)]    # first taken to be equal, until a pass shows otherwise
     writes = Set{Int}()
     saved = (length(u.items[end]), u.seq, copy(u.memv))
-    for pass in 1:12
+    for pass in 1:40
         id = length(u.loops) + 1
         L = Loop(id, curloop(u), g, DataType[], Int[], Int[], Int[], Item[], 0, copy(writes), false, Dict())
         push!(u.loops, L); push!(u.cur, id); push!(u.items, Item[]); fr.loopid[h] = id
         slots = Any[]
         for (k, i) in enumerate(phis)
-            if haskey(known, k)
-                fr.env[i] = known[k] isa Int ? fr.env[phis[known[k]]] : known[k]; push!(slots, nothing); continue
-            end
+            if haskey(known, k); fr.env[i] = known[k]; push!(slots, nothing); continue; end
+            if same_[k] != k; fr.env[i] = fr.env[phis[same_[k]]]; push!(slots, nothing); continue; end
             v = inits[k]
             T = v isa Sc || v isa Agg ? tyofval(u, v) : v isa Undef ? CC.widenconst(c.ci.ssavaluetypes[i]) : nothing
             if v isa Obj && sizeof(typeof(v.x)) == 0; fr.env[i] = v; push!(slots, nothing); continue; end
+            if v isa Arr; fr.env[i] = v; push!(slots, (:same,)); continue; end        # an array that stays the same one
             if v isa ARef                    # a place that moves along an array
                 n = newphi!(u, L, Int64, v.off); fr.env[i] = ARef(v.arr, n); push!(slots, (:ref, v.arr, length(L.phi))); continue
             end
@@ -873,7 +910,7 @@ function loop!(u, fr, h, es, g; inits=nothing)
         gb = isempty(back) ? Cube() : join(u, Cube[b[2] for b in back])
         nexts = Any[]
         for (k, i) in enumerate(phis)
-            slots[k] === nothing && (push!(nexts, nothing); continue)
+            slots[k] === nothing && same_[k] == k && (push!(nexts, nothing); continue)
             v = Undef()
             for (a, eg) in Iterators.reverse(back)
                 p = c.ci.code[i]; e = findfirst(x -> blockof(c, Int(x)) == a, p.edges)
@@ -881,12 +918,15 @@ function loop!(u, fr, h, es, g; inits=nothing)
                 w = arg(u, fr, p.values[e]); v = v isa Undef ? w : choose(u, cubenode(u, Cube(setdiff(eg, gb))), w, v)
             end
             push!(nexts, v)
-            if v isa Undef || eqval(v, fr.env[i]); known[k] = inits[k]; learned = true; end
+            if same_[k] == k && slots[k] != (:same,) && (v isa Undef || eqval(v, fr.env[i])); known[k] = inits[k]; learned = true; end
         end
-        if !learned
-            for k in 1:length(phis), j in 1:k-1
-                haskey(known, k) || haskey(known, j) || nexts[k] === nothing || nexts[j] === nothing || !(eqval(inits[k], inits[j]) && eqval(nexts[k], nexts[j])) || (known[k] = j; learned = true; break)
-            end
+        old = copy(same_)
+        for k in eachindex(phis)
+            j = old[k]; j == k && continue
+            haskey(known, k) && continue
+            eqval(nexts[k], haskey(known, j) ? known[j] : nexts[j]) && continue
+            m = findfirst(m -> old[m] == j && same_[m] == m && m != j && eqval(nexts[m], nexts[k]), 1:k-1)
+            same_[k] = something(m, k); learned = true
         end
         if L.writes != writes; union!(writes, L.writes); learned = true; end
         items = pop!(u.items); pop!(u.cur)
@@ -897,7 +937,8 @@ function loop!(u, fr, h, es, g; inits=nothing)
         end
         for (k, s) in enumerate(slots)
             s === nothing && continue
-            if s[1] === :ref
+            if s[1] === :same; eqval(nexts[k], inits[k]) || giveup("exchanges arrays between turns")
+            elseif s[1] === :ref
                 nexts[k] isa ARef && nexts[k].arr == s[2] || giveup("exchanges arrays between turns")
                 L.next[s[3]] = nexts[k].off
             else
@@ -913,7 +954,7 @@ function loop!(u, fr, h, es, g; inits=nothing)
         for (k, (a, t, eg, q)) in enumerate(out); push!(L.items, Item(:leave, eg, k, q)); end
         sort!(L.items; by=x -> x.seq)
         L.exits = length(out)
-        length(out) == 0 && giveup("a loop with no way out")
+        if length(out) == 0; k = findfirst(it -> it.kind === :giveup, items); giveup(k === nothing ? "a loop with no way out" : items[k].what); end
         for w in L.writes
             l = curloop(u); L.before[w] = get(u.memv, (l, w), 0); u.memv[(l, w)] = L.before[w] + 1
             for x in u.cur; push!(u.loops[x].writes, w); end

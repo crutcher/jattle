@@ -26,7 +26,7 @@ for M in S.ENTRIES
                 isequal(a, b) || push!(res, "$lab $sz: " * (b[1] == "gave up" ? "gave up, $(b[2])" : a[1] isa String || b[1] isa String ? "$(a[1] isa String ? a[1] : "value"), engine $(b[1] isa String ? b[1] : "value")" : isequal(a[1], b[1]) ? "arrays differ" : "values differ"))
             end
             print(isempty(res) ? "same bits  " : "DIFFERS    ")
-            print(join([d === nothing ? "-" : d.B == 0 ? "in order" : "lanes" for d in t.loops], " "), "  ")
+            print(join([d === nothing ? "-" : d.loop.lanes == 0 ? "in order" : "lanes" for d in t.loops], " "), "  ")
             isempty(res) || print(first(res, 3))
         else print("no         "); end
         println("  ", join([w for w in t.whys if w != ""], " | "))

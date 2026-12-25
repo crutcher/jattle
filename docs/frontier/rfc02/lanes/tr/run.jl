@@ -19,6 +19,8 @@ struct GaveUp <: Exception; why::String; end
 mutable struct Loop{NI,NA,D,O}
     m::Ptr{Cvoid}; first::Int; ins::Vector{UInt64}; arrs::Vector{UInt}; outs::Vector{UInt64}; regs::Vector{UInt32}; sites::Vector{Any}; written::Vector{Bool}
     piece::Any; prog::Any; lanes::Int
+    # Conditions that the loop asks but doesn't change are found out first, and each set of answers has its own program, made when first met.
+    dec::Any; key::UInt64; table::Dict{UInt64,Any}; special::Any
 end
 @inline raw(x::Bool) = UInt64(x)
 @inline raw(x::T) where T = UInt64(reinterpret(uty(T), x))
@@ -31,6 +33,7 @@ end
     for k in 1:NI; push!(b.args, :(@inbounds ins[$k] = raw(xs[$k]))); end
     for (k, (a, d)) in enumerate(D); push!(b.args, :(@inbounds ins[$(NI + k)] = $(fieldtype(xs, NI + a) <: Array ? :(size(xs[$(NI + a)], $d)) : :(length(xs[$(NI + a)]))) % UInt64)); end
     for k in 1:NA; push!(b.args, :(@inbounds arrs[$(2k + 1)] = UInt(pointer(xs[$(NI + k)])); @inbounds arrs[$(2k + 2)] = length(xs[$(NI + k)]) % UInt)); end
+    push!(b.args, :(l.dec === nothing || decide!(l, $(NI + length(D)))))
     call = :(@ccall LIB.lanes_run(l.m::Ptr{Cvoid}, ins::Ptr{UInt64}, l.first::Csize_t, $(NI + length(D))::Csize_t, arrs::Ptr{UInt}, outs::Ptr{UInt64}, l.regs::Ptr{UInt32}, $(fieldcount(O))::Csize_t)::Int64)
     push!(b.args, :(st = GC.@preserve xs $call), :(st == 0 || failed(l, st)))
     push!(b.args, Expr(:tuple, [:(@inbounds cooked($(T), outs[$k])) for (k, T) in enumerate(fieldtypes(O))]...))
@@ -41,14 +44,27 @@ for n in 0:48      # one method for each number of arguments, so that each is co
 end
 @noinline function failed(l, st); (k, w) = l.sites[st]; k === :fail ? throw(Failed(w)) : throw(GaveUp(w)); end
 
+struct Machine; m::Ptr{Cvoid}; first::Int; regs::Vector{UInt32}; sites::Vector{Any}; prog::Any; lanes::Int; outs::Vector{UInt64}; end
+function decide!(l, ni)
+    d = l.dec::Machine; ins = l.ins; arrs = l.arrs; outs = d.outs; regs = d.regs
+    GC.@preserve ins arrs outs regs @ccall LIB.lanes_run(d.m::Ptr{Cvoid}, ins::Ptr{UInt64}, d.first::Csize_t, ni::Csize_t, arrs::Ptr{UInt}, outs::Ptr{UInt64}, regs::Ptr{UInt32}, length(outs)::Csize_t)::Int64
+    key = UInt64(0); for k in eachindex(outs); @inbounds key |= (outs[k] & 1) << (k - 1); end
+    key == l.key || switch!(l, key)
+    nothing
+end
+@noinline function switch!(l, key)
+    x = get!(l.table, key) do; length(l.table) > 8 ? l.table[typemax(UInt64)] : Base.invokelatest(l.special, key); end
+    l.key = key; l.m = x.m; l.first = x.first; l.regs = x.regs; l.sites = x.sites; l.prog = x.prog; l.lanes = x.lanes
+end
+
 "The best program for a piece: every loop of the nest is tried as the one whose turns become lanes."
-function best(piece, outs; only=nothing, force=nothing)
-    u = piece.unit; p = Lower.program(u, piece.loop, outs); all_ = Any[]; whys = String[]
+function best(piece, outs; only=nothing, force=nothing, assume=(), inputs=())
+    u = piece.unit; p = Lower.program(u, piece.loop, outs, assume); all_ = Any[]; whys = String[]
     for B in [Gen.candidates(p); 0]
         force === nothing || B == force || continue
         only === :order && B != 0 && continue
         try
-            g, rs = Gen.generate(p, names(), B); push!(all_, (B, Encode.encode(g, rs, names())))
+            g, rs = Gen.generate(p, names(), B; inputs); push!(all_, (B, Encode.encode(g, rs, names())))
         catch e
             e isa GiveUp || rethrow(); push!(whys, "loop $B: $(e.why)")
         end
@@ -108,19 +124,36 @@ function make(ci, p, only, force)
     for k in arrs; push!(args, back[k]); end
     D = Tuple([(where_[prog.inputs[k][2][1]], prog.inputs[k][2][2]) for k in dims])
     # The program's inputs are renumbered: numbers, then sizes. Arrays: those from outside, then the constant tables.
-    perm = [nums; dims]; code_ = copy(prog.code); place = Dict(k => j for (j, k) in enumerate(perm))
-    ncode = reshape(code_, 8, :); renumber!(ncode, prog, place)
+    perm = [nums; dims]; place = Dict(k => j for (j, k) in enumerate(perm))
     tables = [k for (k, a) in enumerate(u.arrs) if a.val !== nothing]; na = length(u.arrs) + 1
     amap = Dict{Int,Int}(); for (j, k) in enumerate([arrs; tables]); amap[k] = j; end
-    remap!(ncode, amap)
-    consts = prog.consts
-    m = GC.@preserve ncode consts @ccall LIB.lanes_new(ncode::Ptr{UInt32}, prog.ncode::Csize_t, prog.ns::Csize_t, prog.nb::Csize_t, prog.nv::Csize_t, consts::Ptr{UInt64}, length(consts)::Csize_t, na::Csize_t)::Ptr{Cvoid}
+    function machine(prog, B)
+        ncode = reshape(copy(prog.code), 8, :); renumber!(ncode, prog, place); remap!(ncode, amap); consts = prog.consts
+        m = GC.@preserve ncode consts @ccall LIB.lanes_new(ncode::Ptr{UInt32}, prog.ncode::Csize_t, prog.ns::Csize_t, prog.nb::Csize_t, prog.nv::Csize_t, consts::Ptr{UInt64}, length(consts)::Csize_t, na::Csize_t)::Ptr{Cvoid}
+        Machine(m, prog.first, [prog.outs; UInt32(0)], prog.sites, prog, B, zeros(UInt64, length(prog.outs)))
+    end
     av = zeros(UInt, 2na); hold = Any[]
     for k in tables; t = u.arrs[k].val; t isa Tuple && (t = collect(t)); push!(hold, t); av[2amap[k]+1] = UInt(pointer(t)); av[2amap[k]+2] = length(t); end
     push!(TABLES, hold)
-    L = Loop{length(nums),length(arrs),D,Tuple{types...}}(m, prog.first, zeros(UInt64, max(1, length(perm))), av, zeros(UInt64, max(1, length(outs))), [prog.outs; UInt32(0)], prog.sites, Bool[], p, prog, B)
+    whole = machine(prog, B); dec, conds = decision(u, p.loop, prog.inputs, machine)
+    special(key) = try
+        b, q, _, _ = best(p, outs; only, force, assume=[(c, key >> (k - 1) & 1 == 1) for (k, c) in enumerate(conds)], inputs=prog.inputs)
+        length(q.inputs) == length(prog.inputs) ? machine(q, b) : whole
+    catch e; e isa GiveUp || rethrow(); whole; end
+    L = Loop{length(nums),length(arrs),D,Tuple{types...}}(whole.m, whole.first, zeros(UInt64, max(1, length(perm))), av, zeros(UInt64, max(1, length(outs))), whole.regs, whole.sites, Bool[], p, prog, B,
+        dec, typemax(UInt64), Dict{UInt64,Any}(typemax(UInt64) => whole), special)
     push!(TABLES, L)          # compiled code names it, and nothing else holds it
     Made(L, args, values, whichs, p.exits, types, B, prog, all_, whys)
+end
+"A small program that answers the loop's fixed conditions, as far as they follow from the loop's own inputs."
+function decision(u, loop, inputs, machine)
+    p = Lower.Prog(u, Lower.P[], Dict{Lower.P,Int}(), Dict{Int,Int}(), Dict{Int,Lower.PLoop}(), loop, Int[]); have = Set(inputs)
+    needs(i) = (x = p.n[i]; x.op in (:input, :dim) ? (x.op, x.imm) in have : x.op in (:phi, :out, :which) ? false : all(needs, x.args))
+    conds = [c for c in Lower.fixed(u, loop) if needs(Lower.lower(p, c))]
+    isempty(conds) && return nothing, conds
+    conds = conds[1:min(end, 60)]; p.outs = [Lower.lower(p, c) for c in conds]
+    g, rs = Gen.generate(p, names(), -1; inputs)
+    machine(Encode.encode(g, rs, names()), 0), conds
 end
 const TABLES = Any[]
 "Inputs sit in the numbers after the constants; which register is which argument is ours to choose."
