@@ -22,6 +22,7 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
   - `ffma`, `fmuladd`: `op a b c`, three operands; `ftwomul` (`fma(a, b, -(a * b))`, the product's
     rounding error, or `skip` when the product is a NaN, whose sign LLVM drops by folding the `-` into
     a `vfmsub`); `havefma` (`1`)
+  - `fpow` (float bits, and an `Int64` word): `x^n`, or `refused` where `fpow` doesn't cover `n`
   - `fshort` (`b` ignored): the shortest digits of the float with `a`'s bits and no sign, and its
     decimal exponent, in decimal: `d e`; `skip` for zero, an infinity or a NaN
   - `printi` (a word), `printb` (`a != 0`), `printn`, `printf` (float bits): the printed bytes, in hex

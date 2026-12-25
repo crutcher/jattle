@@ -215,12 +215,14 @@ describe("arguments", () => {
 
   test("defaults, abbreviations and --only's list", () => {
     const args = parseArgs(["nat", "--fu=20", "--only", "mul", "add", "--no-b", "--seed", "007"], crates);
-    expect(args).toMatchObject({ crate: "nat", fuzz: 20n, seed: 7n, only: ["mul", "add"], noBuild: true, timeout: 60, caseTimeout: 10 });
+    expect(args).toMatchObject({ crate: "nat", fuzz: 20n, seed: 7n, only: ["mul", "add"], noBuild: true, chunk: 200n, timeout: 60, caseTimeout: 10 });
+    expect(parseArgs(["nat", "--chunk", "20000"], crates)).toMatchObject({ chunk: 20000n });
   });
 
   test("errors as argparse words them", () => {
     expect(() => parseArgs(["rust"], crates)).toThrow("argument crate: invalid choice: 'rust' (choose from 'nat', 'types')");
     expect(() => parseArgs(["nat", "--fuzz", "x"], crates)).toThrow("argument --fuzz: invalid int value: 'x'");
+    expect(() => parseArgs(["nat", "--chunk", "1.5"], crates)).toThrow("argument --chunk: invalid int value: '1.5'");
     expect(() => parseArgs([], crates)).toThrow("the following arguments are required: crate");
   });
 });
