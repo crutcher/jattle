@@ -117,6 +117,8 @@ range. The model is `mp precision (specs.as_big class negative mantissa exponent
   taking the product's sign); a false `sum-swap` was refused too.
 - **Against a reference:** the differential test's driver, [`tests/drivers/bigfloat`](../../../tests/drivers/bigfloat),
   compares each operation with MPFR on generated and chosen cases; its README lists them.
+- **Speed:** [`bench`](bench) times `exp`, `log` and `const_log2` by precision, against a kept baseline
+  (#2152). Times are not tested.
 
 ## Pitfalls
 
