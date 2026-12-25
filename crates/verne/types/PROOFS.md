@@ -69,8 +69,11 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.union_cmp-julia` | `union_cmp` orders as Julia 1.14's `union_sort_cmp` | checked: `orders_as_julia` | `types.union_cmp` |
 | `types.union_cmp-instances` | `union_cmp` orders instances of applied types as Julia 1.14's `union_sort_cmp`: by the type name's module and name, then the parameters (#1377) | checked: `instances_order_as_julia` | `types.union_cmp` |
 | `types.order-num_cmp` | `order::num_cmp` is `Order.num_cmp` | proved: `num_cmp` | |
-| `types.order-is_dt` | `order::is_dt` is `Order.is_dt` | proved: `is_dt` | |
-| `types.order-is_typeof` | `order::is_typeof` is `Order.is_typeof` | proved: `is_typeof` | |
+| `types.nodes-is_dt` | `nodes::is_dt` is `Nodes.is_dt`, `jl_is_datatype` | proved: `is_dt` | |
+| `types.nodes-is_typeof` | `nodes::is_typeof` is `Nodes.is_typeof` | proved: `is_typeof` | |
+| `types.nodes-is_any_node` | `nodes::is_any_node` is `Nodes.is_any_node` (#1763: the one copy, for `specific`) | proved: `is_any_node` | |
+| `types.nodes-is_bottom_node` | `nodes::is_bottom_node` is `Nodes.is_bottom_node` (#1763: the one copy, for `specific`) | proved: `is_bottom_node` | |
+| `types.nodes-is_tuple_node` | `nodes::is_tuple_node` is `Nodes.is_tuple_node` (#1763: the one copy, for `normal` and `specific`) | proved: `is_tuple_node` | |
 | `types.order-dt_module` | `order::dt_module` is `Order.dt_module` | proved: `dt_module` | |
 | `types.order-dt_name` | `order::dt_name` is `Order.dt_name` | proved: `dt_name` | |
 | `types.order-dt_nparams` | `order::dt_nparams` is `Order.dt_nparams` | proved: `dt_nparams` | |
@@ -159,10 +162,10 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.gnodes-is_all` | `gnodes::is_all` is `GNodes.is_all`: whether a handle's node is a `UnionAll` (#1763: the one copy, for `GShow` and `GSearch`) | proved: `is_all` | |
 | `types.gnodes-free_id` | `gnodes::free_id` is `GNodes.free_id`: a handle's free variable identity, when its node is `Free` (#1763: the one copy, for `GShow` and `GUnion`) | proved: `free_id` | |
 | `types.gunion-closed_from` | `gunion::closed_from` is `GUnion.closed_from`: every handle's Stage A handle, when all are closed | proved: `closed_from` | `types.gnodes-closed_id` |
-| `types.instances-bottom_at` | `instances::bottom_at` is `Nodes.is_bottom` | proved: `bottom_at` | |
-| `types.instances-any_at` | `instances::any_at` is `Nodes.is_any` | proved: `any_at` | |
+| `types.nodes-is_bottom` | `nodes::is_bottom` is `Nodes.is_bottom`, at a handle (#1763: the one copy, for `instances`, `normal`, `specific` and `gsettle`) | proved: `is_bottom` | `types.nodes-is_bottom_node` |
+| `types.nodes-is_any` | `nodes::is_any` is `Nodes.is_any`, at a handle (#1763: the one copy, for `instances`, `gsettle` and eval's `ambiguity`) | proved: `is_any` | `types.nodes-is_any_node` |
 | `types.gsettle-tuple_g` | `gsettle::tuple_g` is `GSettle.tuple_g`, Julia's `jl_apply_tuple_type` over open elements (#1368 part 2): `Throws` for a `Union{}` element, Stage A's `tuple_of` when all are closed, else a `GTuple` or `GVararg` node (a `Vararg{Union{}}` dropped) | proved: `tuple_g` | `types.gunion-closed_from`, `types.tuple_of` |
-| `types.gsettle-app_g` | `gsettle::app_g` is `GSettle.app_g`, Julia's `jl_apply_type` of a builtin type name (#1368 part 2): arguments all at Stage A give `instantiate`'s instance at a `Closed` node (`Throws` for a misfit); else each Stage A argument is checked against its bounds (`Instances.fits`), an open one accepted, a closed `UnionAll` declined under nontrivial bounds (#1231), then an `App` node | proved: `app_g` | `types.instantiate`, `types.instances-bottom_at`, `types.instances-any_at`, `types.gnodes-closed_id` |
+| `types.gsettle-app_g` | `gsettle::app_g` is `GSettle.app_g`, Julia's `jl_apply_type` of a builtin type name (#1368 part 2): arguments all at Stage A give `instantiate`'s instance at a `Closed` node (`Throws` for a misfit); else each Stage A argument is checked against its bounds (`Instances.fits`), an open one accepted, a closed `UnionAll` declined under nontrivial bounds (#1231), then an `App` node | proved: `app_g` | `types.instantiate`, `types.nodes-is_bottom`, `types.nodes-is_any`, `types.gnodes-closed_id` |
 | `types.gsettle-julia` | `tuple_g` and `app_g` give Julia 1.14's types and errors for tuples and builtin type applications over `TypeVar`s, or decline | checked: `tuples_as_julia`, `applications_as_julia` | `types.gsettle-tuple_g`, `types.gsettle-app_g` |
 | `types.gstore-open_var` | `gstore::open_var` is `GStore.open_var`: the opened binder's variable becomes `u`, an outer index drops by one, an inner one stays | proved: `open_var` | |
 | `types.gsettle-subst_g` | `gsettle::subst_g` is `GSettle.subst_g`, Julia's `jl_instantiate_unionall` (#1368 part 3, #1369): an `All`'s body with its variable made a locally closed `u`, each node whose parts changed settled again (`app_n`, `union_g`, `tuple_n` with parameters normalized, Stage A's `Type{…}`, a new `All`), an unchanged node itself | proved: `subst_g` | `types.gsettle-app_g`, `types.gsettle-tuple_g`, `types.gunion-union_g`, `types.gstore-open_var`, `types.gsettle-normalize_g` |
