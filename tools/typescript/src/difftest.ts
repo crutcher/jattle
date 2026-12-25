@@ -157,6 +157,11 @@ export class Generators {
     return n > 0n ? this.ask([`fuzz ${n} ${seed}`]) : Promise.resolve([]);
   }
 
+  /** `ir_parity.ts`'s `n` generated programs from seed `seed` (#1967), each as its bytes in hex (the case's `line`). */
+  irPrograms(n: bigint, seed: bigint): Promise<Case[]> {
+    return n > 0n ? this.ask([`ir ${n} ${seed}`]) : Promise.resolve([]);
+  }
+
   /** The case each stream makes (as words of hex, or numbers). */
   make(streams: (bigint[] | string)[]): Promise<Case[]> {
     if (!streams.length) return Promise.resolve([]);
@@ -259,6 +264,11 @@ export async function runJulia(crate: string, lines: string[]): Promise<string[]
   } finally {
     clearInterval(watch);
   }
+}
+
+/** Closes the oracles' input, so that each process ends: at the end of a run. */
+export function closeServers(): void {
+  for (const julia of ORACLES.values()) julia.close();
 }
 
 // ---- Comparing
@@ -777,7 +787,7 @@ export async function main(argv: string[]): Promise<number> {
     return badOld.length || badNew.length || slowCases.length ? 1 : 0;
   } finally {
     gens.close();
-    for (const julia of ORACLES.values()) julia.close();
+    closeServers();
   }
 }
 

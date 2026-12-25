@@ -54,6 +54,16 @@ class ServeTest(unittest.TestCase):
         (case,) = difftest_cases.serve(spec, sorted(spec["ops"]), "make")
         self.assertEqual(case.split("\t")[0], "add 0 0")
 
+    def test_ir_gives_ir_paritys_programs(self):
+        # ir_parity.py's own loop, before its port (#1967).
+        rng, want = random.Random(7), []
+        for _ in range(40):
+            c = Choices(rng=rng)
+            t = difftest.GENERATORS["lowerrun"](c) if c.draw(3) else difftest.GENERATORS["typerun"](c)
+            want.append(t.to_bytes((t.bit_length() + 7) // 8, "big").hex())
+        got = difftest_cases.serve(CRATES["lower"], [], "ir 40 7")
+        self.assertEqual([a.split("\t")[0] for a in got], want)
+
     def test_a_bad_request_stops_the_server(self):
         with self.assertRaises(SystemExit):
             difftest_cases.serve(CRATES["nat"], ["add"], "mystery 1 2")

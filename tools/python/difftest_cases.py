@@ -13,6 +13,8 @@ until its input ends. It reads the whole batch first, so a large one can't fill 
 
     fuzz N SEED      N generated cases, drawn from one `random.Random(SEED)` as `difftest.py` draws them
     make HEX...      the case a stream of choices makes (`--replay`, and shrinking's candidates)
+    ir N SEED        N of `ir_parity.ts`'s generated programs (#1967): each a `lowerrun` or, one in
+                     four, a `typerun`, answered as its bytes in hex, for any crate
 
 Each case is answered as one line: its operation line (`line`), a tab, and the stream it used, in hex
 (`show_stream`). An operation line is all a case is to the engine: the driver and Julia read it, a
@@ -23,7 +25,7 @@ import json
 import random
 import sys
 
-from difftest import CRATES, Choices, line, make_case, show_stream
+from difftest import CRATES, GENERATORS, Choices, line, make_case, show_stream
 
 
 def crates():
@@ -45,6 +47,14 @@ def serve(spec, ops, request):
         for _ in range(int(words[1])):
             c = Choices(rng=rng)
             out.append(answer(make_case(spec, ops, c), c.made))
+        return out
+    if words[:1] == ["ir"] and len(words) == 3:
+        rng = random.Random(int(words[2]))
+        out = []
+        for _ in range(int(words[1])):
+            c = Choices(rng=rng)
+            t = (GENERATORS["lowerrun"] if c.draw(3) else GENERATORS["typerun"])(c)
+            out.append(f"{t.to_bytes((t.bit_length() + 7) // 8, 'big').hex()}\t{show_stream(c.made)}")
         return out
     if words[:1] == ["make"]:
         c = Choices(given=[int(w, 16) for w in words[1:]])
