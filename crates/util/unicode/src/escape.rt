@@ -1,0 +1,286 @@
+//! Julia's `repr` of a `Char` (`show(io, c::Char)`) and of a string with invalid characters in it
+//! (`escape_string` between quotes), on the character's bytes: `esc.repr_char`, `esc.repr_invalid` and
+//! `esc.escape_char`, one character as `escape_string` writes it. They were the parser's error-message
+//! helpers (`syntax::messages`) until `eval`, `cli` and `base` needed them too (#1770): a printable
+//! character is written as it is, a named control as `\n` and the like, any other valid character, a
+//! surrogate or a code point past U+10FFFF by its code point (`\u`, `\U`), and a malformed or overlong
+//! one as its bytes (`\x` each).
+
+use utf8::{decode, least, wanted};
+
+ghost { use Rattle.unicode.specs.Escape as esc };
+ghost { from Rattle.utf8.specs use decode as utf8_decode };
+ghost { from native.List use take, length, drop, get_or };
+
+/// A hexadecimal digit's byte (`esc.hex_digit`).
+fn hex_digit(d: u8) -> u8
+    requires { d < 16 }
+    ensures { result ≡ esc.hex_digit d }
+{
+    if d < 10 {
+        48 + d
+    } else {
+        87 + d
+    }
+}
+
+/// `b` as `\x` and two hexadecimal digits, after what `out` holds (`esc.hex_byte`).
+fn push_hex_byte(out: &mut Vec<u8>, b: u8)
+    ensures { out.new ≡ out.old ++ esc.hex_byte b }
+{
+    out.push(92);
+    out.push(120);
+    out.push(hex_digit(b / 16));
+    out.push(hex_digit(b % 16));
+}
+
+/// Each of `bytes` as `\x` and two digits, after what `out` holds (`esc.hex_escapes`).
+fn push_hex_escapes(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ esc.hex_escapes bytes.now }
+{
+    for &b in bytes {
+        push_hex_byte(out, b);
+    }
+}
+
+/// The hexadecimal digits of `u`, at least `d` of them (`esc.hex_of`).
+fn hex_of(d: u64, u: u32) -> Vec<u8>
+    ensures { result ≡ esc.hex_of d u }
+{
+    // The digits, the least significant first: `esc.hex_rev` builds them the other way round.
+    let mut ds: Vec<u8> = Vec::new();
+    let mut x = u;
+    let mut f: u64 = 8;
+    while (f > 0) & (x != 0) {
+        ds.push(hex_digit((x % 16) as u8));
+        x /= 16;
+        f -= 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let n = ds.len() as u64;
+    let mut z: u64 = 0;
+    while z + n < d {
+        out.push(48);
+        z += 1;
+    }
+    let mut k = ds.len();
+    while k > 0 {
+        k -= 1;
+        out.push(ds[k]);
+    }
+    out
+}
+
+/// Julia's `isprint` (`esc.is_print`), with an ASCII fast path.
+fn is_print(p: u32) -> bool
+    ensures { result ≡ esc.is_print p }
+{
+    if p < 128 {
+        (32 <= p) & (p < 127)
+    } else {
+        crate::print::is_print(p)
+    }
+}
+
+/// The letter `repr` writes after `\` for a character with one (`esc.named_escape`).
+fn named_escape(p: u32) -> Option<u8>
+    ensures { result ≡ esc.named_escape p }
+{
+    if p == 0 {
+        Some(48)
+    } else if p == 7 {
+        Some(97)
+    } else if p == 8 {
+        Some(98)
+    } else if p == 9 {
+        Some(116)
+    } else if p == 10 {
+        Some(110)
+    } else if p == 11 {
+        Some(118)
+    } else if p == 12 {
+        Some(102)
+    } else if p == 13 {
+        Some(114)
+    } else if p == 27 {
+        Some(101)
+    } else if p == 39 {
+        Some(39)
+    } else if p == 92 {
+        Some(92)
+    } else {
+        None
+    }
+}
+
+/// Whether the character that starts with `c` is invalid but complete and not overlong, which
+/// `repr` writes by its code point (`esc.shown_by_point`).
+fn shown_by_point(c: u8, rest: &[u8]) -> bool
+    ensures { result ≡ esc.shown_by_point c rest.now }
+{
+    let d = decode(c, rest);
+    let w = wanted(c);
+    !d.valid & (w >= 1) && (d.width - 1 == w) && (least(d.width - 1) <= d.point)
+}
+
+/// `\x`, `\u` or `\U` and a code point's digits, after what `out` holds (`esc.point_escape`).
+fn push_point_escape(out: &mut Vec<u8>, p: u32)
+    ensures { out.new ≡ out.old ++ esc.point_escape p }
+{
+    out.push(92);
+    out.push(if p <= 127 { 120 } else if p <= 65535 { 117 } else { 85 });
+    out.extend_from_bytes(&hex_of(2, p));
+}
+
+/// Julia's `repr` of the character whose bytes start `text` (`esc.repr_char`), or nothing for no bytes.
+pub fn repr_char(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ esc.repr_char text.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if text.len() == 0 {
+        return out;
+    }
+    let d = decode(text[0], &text[1..]);
+    out.push(39);
+    if !d.valid && !shown_by_point(text[0], &text[1..]) {
+        push_hex_escapes(&mut out, &text[..d.width]);
+    } else {
+        match named_escape(d.point) {
+            Some(c) => {
+                out.push(92);
+                out.push(c);
+            }
+            None => {
+                if is_print(d.point) {
+                    out.extend_from_bytes(&text[..d.width]);
+                } else {
+                    push_point_escape(&mut out, d.point);
+                }
+            }
+        }
+    }
+    out.push(39);
+    out
+}
+
+/// The bytes of `src` from `at` up to `e`, as the spec takes them.
+fn piece<'a>(src: &'a [u8], at: usize, e: usize) -> &'a [u8]
+    requires { (at ≤ e) × (e ≤ length src.now) }
+    ensures { result.now ≡ take (e - at) (drop at src.now) }
+{
+    &src[at..e]
+}
+
+/// The letter of a control character from `\a` (7) to `\r` (13) (`esc.control_letter`).
+fn control_letter(b: u8) -> u8
+    ensures { result ≡ esc.control_letter b }
+{
+    if b == 7 {
+        97
+    } else if b == 8 {
+        98
+    } else if b == 9 {
+        116
+    } else if b == 10 {
+        110
+    } else if b == 11 {
+        118
+    } else if b == 12 {
+        102
+    } else {
+        114
+    }
+}
+
+/// Whether `after` starts with a hexadecimal digit (`esc.full_hex`).
+fn full_hex(after: &[u8]) -> bool
+    ensures { result ≡ esc.full_hex after.now }
+{
+    if after.len() == 0 {
+        return false;
+    }
+    let c = after[0];
+    (48 <= c) & (c <= 57) | (97 <= c) & (c <= 102) | (65 <= c) & (c <= 70)
+}
+
+/// Whether `after` starts with an octal digit (`esc.octal_next`).
+fn octal_next(after: &[u8]) -> bool
+    ensures { result ≡ esc.octal_next after.now }
+{
+    if after.len() == 0 {
+        return false;
+    }
+    (48 <= after[0]) & (after[0] <= 55)
+}
+
+/// The character at `i` as `escape_string` writes it, after what `out` holds (`esc.escape_char`), and
+/// how many bytes it takes: cli's `StringIndexError` text writes one (#1581).
+pub fn push_escaped_char(out: &mut Vec<u8>, bytes: &[u8], i: usize) -> usize
+    requires { i < length bytes.now }
+    ensures text { out.new ≡ out.old ++ esc.escape_char (get_or bytes.now i 0) (drop (i + 1) bytes.now) }
+    ensures width { (result ≡ (utf8_decode (get_or bytes.now i 0) (drop (i + 1) bytes.now)).width) × (1 ≤ result) × (i + result ≤ length bytes.now) }
+{
+    let b = bytes[i];
+    let rest = piece(bytes, i + 1, bytes.len());
+    let d = decode(b, rest);
+    let after = piece(rest, d.width - 1, rest.len());
+    if b < 128 {
+        if (b == 34) | (b == 36) {
+            out.push(92);
+            out.push(b);
+        } else if b == 0 {
+            if octal_next(after) {
+                push_hex_byte(out, 0);
+            } else {
+                out.push(92);
+                out.push(48);
+            }
+        } else if b == 27 {
+            out.push(92);
+            out.push(101);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if (7 <= b) & (b <= 13) {
+            out.push(92);
+            out.push(control_letter(b));
+        } else if (32 <= b) & (b < 127) {
+            out.push(b);
+        } else {
+            push_hex_byte(out, b);
+        }
+    } else if d.valid || shown_by_point(b, rest) {
+        if is_print(d.point) {
+            out.extend_from_bytes(piece(bytes, i, i + d.width));
+        } else if d.point <= 65535 {
+            out.push(92);
+            out.push(117);
+            out.extend_from_bytes(&hex_of(if full_hex(after) { 4 } else { 2 }, d.point));
+        } else {
+            out.push(92);
+            out.push(85);
+            out.extend_from_bytes(&hex_of(if full_hex(after) { 8 } else { 4 }, d.point));
+        }
+    } else {
+        push_hex_escapes(out, piece(bytes, i, i + d.width));
+    }
+    d.width
+}
+
+/// Julia's `repr` of an ErrorInvalidUTF8 or ErrorBidiFormatting token's text (`esc.repr_invalid`): each
+/// character as `escape_string` writes it, between quotes.
+pub fn repr_invalid(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ esc.repr_invalid bytes.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.push(34);
+    let mut i = 0;
+    // The spec's fuel: at least what is left, and one less each character.
+    let mut fuel = bytes.len();
+    while i < bytes.len() {
+        i += push_escaped_char(&mut out, bytes, i);
+        fuel -= 1;
+    }
+    out.push(34);
+    out
+}

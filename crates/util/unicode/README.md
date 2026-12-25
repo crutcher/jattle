@@ -14,13 +14,16 @@ checks in string chunks and block comments. The fourth is the general category (
 `category_code`, with the classes Julia defines on it: `isspace`, `isletter`, `isnumeric`, `ispunct`
 and `isassigned`. The fifth is `textwidth` (#1453), the columns a character takes, which error
 underlines and `show`'s alignment need; the lexer's widths and `isspace` read it and `is_space` (#1758),
-in place of tables of their own.
+in place of tables of their own. The last is no property but what reads them: Julia's `repr` of a `Char`
+and `escape_string` (`escape`, #1770), moved out of `syntax`'s error messages so that `eval`, `cli` and
+`base` can write a character as Julia shows it without depending on the parser.
 
 **Use it when** you need one of Julia's Unicode properties of a code point (`is_print`, the general
 category, `isspace` and the classes on the category, `textwidth`, the grapheme properties), or Julia's grapheme cluster breaks (`grapheme::is_break`), as `graphemes`, `length` of
 them, `titlecase` and JuliaSyntax's `lex_identifier` use them. The lexer's identifiers go through
 clusters by it (`lexer::scan::identifier_rest`, #42). Or when you need to know whether a text's
-bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
+bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43). Or when you write a
+character or a string as Julia's `show` and `repr` do (`escape`).
 **Not for** the lexer's own classes (identifier and operator characters, widths), which are still
 `lexer`'s `unicode` module, nor for decoding UTF-8, which is [`utf8`](../utf8).
 
@@ -45,6 +48,9 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
 | `bidi::Nesting`, `bidi::start()` | Julia's bidi state: the counts of embeddings and isolates open, each a 64-bit word that wraps as Julia's `Int` (`specs.Bidi.start` is `(0, 0)`). |
 | `bidi::step(n, p)` | JuliaSyntax's `update_bidi_state(n, p)` (`specs.Bidi.step`): a line feed starts over; LRE, RLE, LRO, RLO (U+202A, B, D, E) count an embedding up and PDF (U+202C) down; LRI, RLI, FSI (U+2066 to U+2068) count an isolate up and PDI (U+2069) down. |
 | `bidi::balanced(n)` | Whether both counts are 0, Julia's `state == init_bidi_state` (`specs.Bidi.balanced`). `specs.Bidi.along` is the state after a list of code points. |
+| `escape::repr_char(text)` | Julia's `repr` of the `Char` whose bytes start `text` (`specs.Escape.repr_char`), quotes included, or nothing for no bytes: a printable one as it is, `\n` and the other named escapes, any other valid one, a surrogate or one past U+10FFFF as `\x`, `\u` or `\U` and its code point, and a malformed or overlong one as `\x` and each byte. |
+| `escape::repr_invalid(bytes)` | Julia's `repr` of a string with these bytes, valid or not (`specs.Escape.repr_invalid`): each character as `push_escaped_char` writes it, between `"`. |
+| `escape::push_escaped_char(out, bytes, i)` | One character at `i` as Julia's `escape_string(io, s, ('"', '$'))` writes it, onto `out` (`specs.Escape.escape_char`), and how many bytes it took (`utf8::decode`'s width). A NUL before an octal digit is `\x00`, and `\u`/`\U` write all their digits only before a hexadecimal one. |
 | `specs.Lemmas.Grapheme` | `breaks-are-rules`: on every text of code points, `run` from state 0 over the table's properties is `along`: the machine breaks exactly where the rules do. `run-is-along` is the same for any text whose properties `fit`. |
 | `specs.Lemmas.Width` | `textwidth-le`: every code point is at most 2 columns wide, from `table-le` (every value of the width table is, by computation) and `run_value-le` (a lookup gives the default or a value). The lexer's `char_width-le` and its tactic use it (#1758). |
 
@@ -54,6 +60,10 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
   values of rc1's `isprint` (ASCII, a letter and an arrow that print, an unassigned code point, a
   format character, a surrogate and U+10FFFF), and `lookup_finds_each_run` checks `lookup` at each
   start of a small table, the code point before it, and past the last.
+- **Tests, escape** (#1770): `escape_known_values` checks `repr_char` and `repr_invalid` on rc1's
+  answers: printable, named, a code point by `\x`, `\u` and `\U`, a surrogate, an overlong NUL, a bad
+  byte, a NUL before a digit, `$` and `"`, and the digits `\u` and `\U` write before a hexadecimal digit
+  and before another letter. Syntax's difftest (`reprchar`, `reprinvalid`) draws many more against Julia.
 - **Tests, category** (#1453): `category_known_values` checks `code` on one code point of each of the
   30 categories, and on U+0378 and U+10FFFF (Cn), U+110000, U+1FFFFF and 2^32 - 1 (30);
   `classes_known_values` checks `is_space` on ASCII's six, U+0085, U+00A0, U+2028 and U+2029 (new in
