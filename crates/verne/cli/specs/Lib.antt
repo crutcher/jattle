@@ -39,6 +39,7 @@ use Rattle.lower.specs.Run as rn
 use Rattle.lower.specs.Scopes as sc
 use Rattle.eval.specs.Builtins as Builtins
 use Rattle.eval.specs.Text as tx
+use Rattle.eval.specs.BaseMethods as bm
 from Rattle.eval.specs.Process use Process, Event, write, stdout, log, Log, soft_scope
 use Rattle.eval.specs.Process as Process
 
@@ -504,28 +505,23 @@ closest_block path src (c ∷ cs) =
   (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ candidate_lines (bytes "   @ Main ") path src (take 3 (c ∷ cs))
     ++ cond (ltb 3 (length (c ∷ cs))) (bytes "  ..." ++ (10 ∷ [])) [] ++ (10 ∷ [])
 
--- One of Base's constructors among the closest candidates (#1649): its signature, then its module and
--- file, as `show_method_candidates` writes them.
-abbrev pub base_candidate : List ℕ → List ℕ → List ℕ
-base_candidate sig at = bytes "  " ++ sig ++ (10 ∷ []) ++ bytes "   @ Base " ++ at ++ (10 ∷ [])
-
 -- The first three of Base's constructors of `Int64`, `Float64` or `Bool`, as Julia 1.14.0-rc1 lists them
 -- for a call no argument of which meets any of them (#1649, probed: `Builtins.conversion` makes only those
 -- calls): each with every parameter `!Matched`, in the method table's order, since all score alike.
 abbrev pub base_candidates : List ℕ → List ℕ
 base_candidates n =
   cond (lx.same n (bytes "Int64"))
-    (base_candidate (bytes "Int64(!Matched::Float64)") (bytes "float.jl:922")
-      ++ base_candidate (bytes "Int64(!Matched::Float32)") (bytes "float.jl:922")
-      ++ base_candidate (bytes "Int64(!Matched::Float16)") (bytes "float.jl:922")) (
+    (bm.line (bytes "Int64(!Matched::Float64)") (bytes "float.jl:922")
+      ++ bm.line (bytes "Int64(!Matched::Float32)") (bytes "float.jl:922")
+      ++ bm.line (bytes "Int64(!Matched::Float16)") (bytes "float.jl:922")) (
   cond (lx.same n (bytes "Float64"))
-    (base_candidate (bytes "Float64(!Matched::UInt16)") (bytes "float.jl:252")
-      ++ base_candidate (bytes "Float64(!Matched::UInt8)") (bytes "float.jl:252")
-      ++ base_candidate (bytes "Float64(!Matched::Bool)") (bytes "float.jl:252")) (
+    (bm.line (bytes "Float64(!Matched::UInt16)") (bytes "float.jl:252")
+      ++ bm.line (bytes "Float64(!Matched::UInt8)") (bytes "float.jl:252")
+      ++ bm.line (bytes "Float64(!Matched::Bool)") (bytes "float.jl:252")) (
   cond (lx.same n (bytes "Bool"))
-    (base_candidate (bytes "Bool(!Matched::BigFloat)") (bytes "mpfr.jl:486")
-      ++ base_candidate (bytes "Bool(!Matched::Float16)") (bytes "float.jl:352")
-      ++ base_candidate (bytes "Bool(!Matched::Rational)") (bytes "rational.jl:199")) []))
+    (bm.line (bytes "Bool(!Matched::BigFloat)") (bytes "mpfr.jl:486")
+      ++ bm.line (bytes "Bool(!Matched::Float16)") (bytes "float.jl:352")
+      ++ bm.line (bytes "Bool(!Matched::Rational)") (bytes "rational.jl:199")) []))
 
 -- A builtin type's `MethodError` after its first line (#1649): that the type exists, then Base's closest
 -- candidates, the first three of more.
@@ -534,6 +530,28 @@ construct_body n =
   bytes "The type `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types when trying to construct it." ++ (10 ∷ [])
     ++ (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ base_candidates n ++ bytes "  ..." ++ (10 ∷ []) ++ (10 ∷ [])
 
+-- Julia's hint after a `MethodError` of `+` whose arguments are all strings (`string_concatenation_hint_handler`,
+-- #1675). Under `foreign_call` of `+`, every argument is a string, nothing, a symbol or a tuple, so `all_texts` is
+-- that they are all strings.
+abbrev pub concat_hint : ℕ → List Value → List ℕ
+concat_hint o vs = cond (eqb o 1 && Builtins.all_texts vs)
+  (bytes "String concatenation is performed with * (See also: https://docs.julialang.org/en/v1/manual/strings/#man-concatenation)." ++ (10 ∷ [])) []
+
+-- A builtin's `MethodError` after the line that the function exists, when every argument is foreign to it
+-- (#1675): the hint, and Base's closest candidates, the first three of more (`BaseMethods`). Any other call's
+-- list needs Base's method tables (#1682), and is left out.
+abbrev pub base_closest : ℕ → List Value → List ℕ
+base_closest o vs = cond (bm.foreign_call o vs)
+  (concat_hint o vs ++ (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ bm.closest o (length vs) ++ bytes "  ..." ++ (10 ∷ []) ++ (10 ∷ []))
+  []
+
+-- A builtin's `MethodError` after its first line: that the function exists, then, when every argument is
+-- foreign to it, Base's closest candidates.
+abbrev pub method_error_body : List ℕ → List Value → List ℕ
+method_error_body n vs =
+  bytes "The function `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ [])
+    ++ base_closest (Builtins.op_of n) vs
+
 abbrev pub uncaught_body : List ℕ → List ℕ → Exception → List ℕ
 uncaught_body path src (method_ambiguity n vs cs t) =
   (10 ∷ []) ++ bytes "Candidates:" ++ (10 ∷ []) ++ candidate_lines (bytes "    @ Main ") path src cs ++ t ++ (10 ∷ [])
@@ -541,8 +559,7 @@ uncaught_body path src (domain_error v m) = m ++ (10 ∷ [])
 uncaught_body path src (undef_var_error n main_scope) = bytes "Suggestion: check for spelling errors or missing imports." ++ (10 ∷ [])
 uncaught_body path src (undef_var_error n local_scope) =
   bytes "Suggestion: check for an assignment to a local variable that shadows a global of the same name." ++ (10 ∷ [])
-uncaught_body path src (method_error n vs) =
-  bytes "The function `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ [])
+uncaught_body path src (method_error n vs) = method_error_body n vs
 uncaught_body path src (method_candidates n vs cs k) =
   cond k (bytes "The type `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types when trying to construct it." ++ (10 ∷ []))
     (bytes "The function `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ []))
