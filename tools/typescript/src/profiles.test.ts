@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -13,6 +13,7 @@ import {
   ProfileError,
   profileNamed,
   profiles,
+  record,
   referenceOf,
   tagOf,
 } from "./profiles.ts";
@@ -67,10 +68,10 @@ const finder = (env: Record<string, string>, identity: Record<string, { version:
   env,
 });
 
-function run(argv: string[], dir: string, f: Finder = finder({})): { status: number; out: string[]; err: string[] } {
+function run(argv: string[], dir: string, f: Finder = finder({}), stdin = ""): { status: number; out: string[]; err: string[] } {
   const out: string[] = [];
   const err: string[] = [];
-  const status = main(argv, { out: (l) => out.push(l), err: (l) => err.push(l) }, dir, f);
+  const status = main(argv, { out: (l) => out.push(l), err: (l) => err.push(l) }, dir, f, () => Buffer.from(stdin));
   return { status, out, err };
 }
 
@@ -185,6 +186,42 @@ test("check: the reference is the files the tools read, and a tagged file is a k
   ]);
   const none = fixture({ "profiles/ref.toml": REF.replace("reference = true\n", "") });
   expect(problems(none.dir, none.corpus, facts(none.root))).toEqual(["0 reference profiles (none): there is exactly one"]);
+});
+
+test("recording under a second profile writes only what differs, and deletes what has come to agree", () => {
+  const { root, dir, corpus } = fixture({ "run/a.out": "1\n", "run/b.out": "1\n", "run/c.out": "1\n", "run/c.out@fixed": "2\n", "run/d.out": "1\n", "run/d.out@fixed": "2\n" });
+  const all = profiles(dir);
+  const fixed = profileNamed(all, "fixed");
+  const at = (name: string) => join(root, "run", name);
+  const bytes = (s: string) => Buffer.from(s);
+  // The profile gives the reference's bytes: no file is written.
+  expect(record(at("a.out"), bytes("1\n"), fixed)).toBe("kept");
+  expect(existsSync(at("a.out@fixed"))).toBe(false);
+  // It gives something else: its own file, and the reference's is untouched.
+  expect(record(at("b.out"), bytes("3\n"), fixed)).toBe("written");
+  expect(readFileSync(at("b.out@fixed"), "utf8")).toBe("3\n");
+  expect(readFileSync(at("b.out"), "utf8")).toBe("1\n");
+  // Its own file has come to equal the reference's: deleted.
+  expect(record(at("c.out"), bytes("1\n"), fixed)).toBe("deleted");
+  expect(existsSync(at("c.out@fixed"))).toBe(false);
+  // Its own file is still right: kept; and changed: rewritten.
+  expect(record(at("d.out"), bytes("2\n"), fixed)).toBe("kept");
+  expect(record(at("d.out"), bytes("4\n"), fixed)).toBe("written");
+  expect(readFileSync(at("d.out@fixed"), "utf8")).toBe("4\n");
+  // After all that, the corpus holds a tagged file only where the profile differs.
+  expect(problems(dir, corpus, facts(root))).toEqual([]);
+  // No reference expectation to differ from: refused.
+  expect(() => record(at("new.out"), bytes("1\n"), fixed)).toThrow(/no reference expectation to compare `fixed`'s with/);
+  expect(() => record(at("b.out@fixed"), bytes("1\n"), fixed)).toThrow(/without its `@PROFILE` tag/);
+  // The reference's is the expectation itself.
+  expect(record(at("a.out"), bytes("1\n"), profileNamed(all))).toBe("kept");
+  expect(record(at("a.out"), bytes("5\n"), profileNamed(all))).toBe("written");
+  expect(readFileSync(at("a.out"), "utf8")).toBe("5\n");
+  // The command line, on stdin.
+  expect(run(["record", "--profile", "fixed", at("a.out")], dir, finder({}), "6\n").out).toEqual([`written: ${at("a.out@fixed")}`]);
+  expect(run(["record", "--profile", "fixed", at("a.out")], dir, finder({}), "5\n").out).toEqual([`deleted: ${at("a.out@fixed")}`]);
+  expect(run(["record", "--profile", "fixed", at("a.out")], dir, finder({}), "5\n").out).toEqual([]);
+  expect(run(["record", "--profile", "later", at("a.out"), at("b.out")], dir).status).toBe(2);
 });
 
 test("the repository's own profiles pass, and rc1 is the reference", () => {

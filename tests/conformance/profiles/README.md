@@ -39,9 +39,14 @@ version-tagged expectation (`X.out@1.15`) is the same thing: a profile named for
 3. **Point the harness at the binary:** `VERNE_JULIA_NAME=/path/to/julia` (the name in capitals, other
    characters as `_`). `profiles.ts command NAME` prints the command, and refuses a binary whose version
    or commit isn't the profile's.
-4. **Run `bun tools/typescript/src/profiles.ts check`.** Presubmit runs it: each tagged file names a
+4. **Record its expectations:** `tests/conformance/regenerate.sh --profile NAME`. It runs the profile's
+   Julia over the corpus and writes `X.out@NAME` only where the output differs from the reference's
+   `X.out`; a tagged file that has come to equal the reference's is deleted, and the reference's own
+   files are never touched. A `float` program that agrees with the reference by its relation gets no
+   file. (`profiles.ts record` is the rule; `regenerate.sh` pipes each expectation through it.)
+5. **Run `bun tools/typescript/src/profiles.ts check`.** Presubmit runs it: each tagged file names a
    profile here, sits beside its reference file, and differs from it.
-5. **Say why each tagged file exists,** in the ledger of version differences once #1542 adds it, and in
+6. **Say why each tagged file exists,** in the ledger of version differences once #1542 adds it, and in
    the pull request until then.
 
 `tools/reference_julia` and `tools/reference_julia_flags` stay the files the tools read for the
