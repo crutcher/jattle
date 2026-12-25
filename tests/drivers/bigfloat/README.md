@@ -22,8 +22,8 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
   - `mul a pa b pb p mode`
   - `ldexp a pa k p mode`
   - `sqrt a pa ka p mode`
-  - `exp a pa ka p mode` (#1449): `none` where the crate doesn't answer yet, past MPFR's exponent 89 or
-    a scale below -2^12. `bigfloat.jl` gives `none` there too, so `none` anywhere else is a difference.
+  - `exp a pa ka p mode` (#1449, #2175): `none` only for a scale below -2^12 with x not below
+    2^-(p+2). `bigfloat.jl` gives `none` there too, so `none` anywhere else is a difference.
   - `log a pa ka p mode` (#1449): `domain` below zero, where Julia throws (MPFR gives NaN).
   - `log2 p mode fuel` (#1449): log 2, as `mpfr_const_log2`, with `fuel` rounds.
   - `add`, `sub`, `div`: `a pa ka b pb kb p mode`

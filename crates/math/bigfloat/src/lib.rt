@@ -636,14 +636,13 @@ impl BigFloat {
         Some(BigFloat::from_exact(precision, mode, negative, &n, -((r + kk) as i128) - 1))
     }
 
-    /// The order of two finite magnitudes (`specs.abs_cmp`, `mag_cmp` at their last bits): by MPFR
-    /// exponent first, since a mantissa has exactly its precision's bits; at one exponent, by the
-    /// mantissas aligned.
     /// e^self, rounded to `precision` bits by `mode`, as MPFR's mpfr_exp (`specs.ExpValue`, #1449): NaN
     /// for NaN, +∞ for +∞, +0 for -∞ and exactly 1 for ±0. A finite value goes by Ziv's strategy: bounds on
     /// the spec's Taylor brackets at a working precision, which is doubled until they decide the rounding
-    /// (`exp_round`). `None` when `fuel` rounds don't decide it, and for now when |x| is past 2^88 or below
-    /// 2^-(2^12) (the next layer of #1449), never a wrong digit.
+    /// (`exp_round`). Far from 0 or very near it, the answer needs no series (`exp_far`): e^x overflows
+    /// or underflows for |x| ≥ 2^65, and is 1 ± less than an ulp for |x| < 2^-(precision + 2). `None` when
+    /// `fuel` rounds don't decide it, and for an x of more than 2^12 bits below 2^-(2^12), never a wrong
+    /// digit.
     pub fn exp(&self, precision: u64, mode: Mode, fuel: u64) -> Option<BigFloat>
         requires { (1 ≤ precision) × (precision < 2 ^ 62) }
         ensures sound {
@@ -665,6 +664,12 @@ impl BigFloat {
                 if precision >= (1u64 << 30) {
                     return None;
                 }
+                match BigFloat::exp_far(self.negative, &self.mantissa, self.exponent, self.precision, precision, mode) {
+                    Some(x) => {
+                        return Some(x);
+                    }
+                    None => {}
+                }
                 let mut w = precision + 32;
                 let mut left = fuel;
                 while left > 0 {
@@ -683,6 +688,42 @@ impl BigFloat {
                 None
             }
         }
+    }
+
+    /// e^x where it needs no series, `x = ± m × 2^(e - q)` (#2175). For |x| ≥ 2^65, e^|x| is past
+    /// 2^(2^63) (`exp-huge`), so e^x overflows (`ExpValue`'s `exp_over`) or underflows (`exp_under`). For
+    /// |x| < 2^-(precision + 2), e^x lies strictly inside (1, 1 + 2^-precision), or for x < 0 inside
+    /// (1 - 2^-(precision + 1), 1), by the first bracket alone (`exp_in`). `None` in between.
+    fn exp_far(negative: bool, m: &Nat, e: i64, q: u64, precision: u64, mode: Mode) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision) × specs.ExpValue mode precision q (specs.big_fin negative m.now e) (specs.value_of v)
+        }
+    {
+        let k = e as i128 - q as i128;
+        let wm = m.bit_length();
+        if (wm == 0) | (wm >= (1u128 << 64)) {
+            return None;
+        }
+        let top = wm as i128 + k;
+        let one = Nat::from_u64(1);
+        if top >= 66 {
+            if negative {
+                return Some(BigFloat::from_exact(precision, mode, false, &one, EMIN - 3));
+            }
+            return Some(BigFloat::from_exact(precision, mode, false, &one, EMAX));
+        }
+        if top + precision as i128 + 2 <= 0 {
+            let ee = -(precision as i128);
+            if negative {
+                let n = one.shl(precision + 1).sub(&one);
+                return Some(BigFloat::from_exact(precision, mode, false, &n.mul_small_add(2, 1), ee - 2));
+            }
+            let n = one.shl(precision);
+            return Some(BigFloat::from_exact(precision, mode, false, &n.mul_small_add(2, 1), ee - 1));
+        }
+        None
     }
 
     /// One round of Ziv's strategy for e^x, `x = ± m × 2^(e - q)` (#1449). With `y = |x| = a/d`, the
@@ -877,6 +918,9 @@ impl BigFloat {
         Some(BigFloat::from_exact(precision, mode, s, &n.mul_small_add(2, 1), ee - 1))
     }
 
+    /// The order of two finite magnitudes (`specs.abs_cmp`, `mag_cmp` at their last bits): by MPFR
+    /// exponent first, since a mantissa has exactly its precision's bits; at one exponent, by the
+    /// mantissas aligned.
     fn abs_cmp_fin(&self, other: &BigFloat) -> i8
         requires { (specs.is_finite (specs.value_of self.now) ≡ true) × (specs.is_finite (specs.value_of other.now) ≡ true) }
         ensures { result ≡ specs.abs_cmp (specs.precision_of self.now) (specs.value_of self.now) (specs.precision_of other.now) (specs.value_of other.now) }

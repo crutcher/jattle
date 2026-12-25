@@ -140,9 +140,9 @@ export function genStrExp(c: Choices): bigint {
 }
 
 /**
- * `exp`'s scale (#1449): mostly one that puts a·2^k between 2^-200 and the overflow near 2^62 (the
- * integer has up to a few hundred bits), sometimes near the crate's limits: an exponent of 89, or a
- * scale of -2^12.
+ * `exp`'s scale (#1449, #2175): mostly one that puts a·2^k between 2^-200 and the overflow near 2^62
+ * (the integer has up to a few hundred bits), sometimes far out: past 2^65, where e^x overflows or
+ * underflows, or below 2^-(2^12), where it is within an ulp of 1.
  */
 export function genExpscale(c: Choices): bigint {
   const negative = c.draw(1) === 1n;
@@ -150,7 +150,7 @@ export function genExpscale(c: Choices): bigint {
   if (k === 0n) return c.draw(16) - 8n;
   if (k === 1n) return -c.draw(400);
   if (k === 2n) return 60n - c.draw(40);
-  return negative ? -(1n << 12n) + c.draw(40) - 20n : 85n + c.draw(10);
+  return negative ? -(1n << 12n) - c.draw(1 << 20) : 60n + c.draw(1 << 20);
 }
 
 /**
