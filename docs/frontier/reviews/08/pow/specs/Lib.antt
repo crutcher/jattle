@@ -1,0 +1,117 @@
+-- RFC 08's spike (follow-up item 4): Julia 1.14.0-rc1's `x^n` for a `Float64` `x` and an `Int64` `n`
+-- in power-by-squaring range, as `base/special/pow.jl:58-70` and `:126-152` compute it at tag
+-- `v1.14.0-rc1`. The arithmetic is RattleIeee's, through verne's `Float64` layer (`fadd`, `fmul`,
+-- `fdiv`, `fneg`, `feq`: `crates/verne/base/specs/Float64.antt`), so NaN bits are Julia's on x86.
+--
+-- The three `muladd` sites follow the fusion map (`reviews/08/fusion-map.md`): the two that compute
+-- `err` (`:140` in the loop, `:149` after it) are fused, `ffma`; the final one (`:151`) is not, `fmul`
+-- then `fadd`. `two_mul` takes its `have_fma` branch (`base/floatfuncs.jl:376-380`).
+pub mod Allows
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌
+from RattleIeee.Float use Float, is_nan, binary64
+from RattleIeee.Arithmetic use mul_add
+from Rattle.core.specs.Numbers.F64 use to_bits, from_bits
+from Rattle.base.specs.Float64 use default_nan, quiet, fadd, fmul, fdiv, fneg, feq
+from RattleGenerated.Prelude use Option, Some, None
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+
+-- ---- Constants, by their bits
+
+abbrev pub fzero : Float
+fzero = from_bits 0
+
+abbrev pub fone : Float
+fone = from_bits 4607182418800017408
+
+abbrev pub ftwo : Float
+ftwo = from_bits 4611686018427387904
+
+abbrev pub fminus_one : Float
+fminus_one = from_bits 13830554455654793216
+
+-- ---- The intrinsics that verne's layer lacks
+
+-- `fma(a, b, c)`: IEEE's `mul_add`, rounded once. NaNs follow `Float64.antt`'s rule, extended to three
+-- operands: the first NaN operand, quieted; an invalid operation (`0 * Inf`, `Inf - Inf`) gives the
+-- default NaN. This is what x86's SSE gives for `-O0`'s and `-C x86-64`'s separate operations, and what
+-- `vfmadd` gives when the first operand in the instruction is the first in the source. Which operand an
+-- instruction puts first is the register allocator's choice, so a payload is class Any (RFC 08 §1); no
+-- result of `x^n` depends on it, since every NaN that reaches the end came from `x`.
+abbrev pub ffma : Float → Float → Float → Float
+ffma a b c = cond (is_nan a) (quiet a) (cond (is_nan b) (quiet b) (cond (is_nan c) (quiet c)
+    (cond (is_nan (mul_add binary64 a b c)) default_nan (mul_add binary64 a b c))))
+
+-- `isfinite(x)`: neither infinite nor NaN, by the pattern less its sign.
+abbrev pub is_finite : Float → Bool
+is_finite x = ltb (to_bits x % 2 ^ 63) 9218868437227405312
+
+-- ---- `n` as verne holds an `Int64`: its 64-bit word, two's complement
+
+abbrev pub negative : ℕ → Bool
+negative w = leb (2 ^ 63) w
+
+abbrev pub magnitude : ℕ → ℕ
+magnitude w = cond (negative w) (2 ^ 64 - w) w
+
+-- `use_power_by_squaring(n)`: `-2^12 <= n <= 3 * 2^13` (`pow.jl:1-3`). Outside it Julia calls
+-- `pow_large_int`, which this spike doesn't support.
+abbrev pub supported : ℕ → Bool
+supported w = cond (negative w) (leb (magnitude w) 4096) (leb w 24576)
+
+-- ---- The loop, `pow.jl:138-148`, as recursion on a bound
+
+-- One pass: `x` squared, with its low part (`:144-146`).
+abbrev pub sq_hi : Float → Float
+sq_hi x = fmul x x
+
+abbrev pub sq_lo : Float → Float → Float
+sq_lo x xnlo = fadd (ffma x x (fneg (fmul x x))) (fmul (fmul x ftwo) xnlo)
+
+-- And, when `n` is odd, `y` times `x` (`:139-143`), with `err` fused (site L, `:140`).
+abbrev pub odd_hi : ℕ → Float → Float → Float
+odd_hi n x y = cond (eqb (n % 2) 1) (fmul x y) y
+
+abbrev pub odd_lo : ℕ → Float → Float → Float → Float → Float
+odd_lo n x xnlo y ynlo =
+  cond (eqb (n % 2) 1) (fadd (ffma x y (fneg (fmul x y))) (ffma y xnlo (fmul x ynlo))) ynlo
+
+-- `while n > 1 … n >>>= 1 end`, with `fuel` passes at most; the state is `(x, xnlo, y, ynlo)`. The
+-- loop halves `n`, so fuel `n` is always enough: `loop-fuel` in `proofs/Lib.antt` shows that any fuel
+-- of at least `n` gives the same result.
+abbrev pub loop : ℕ → Float → Float → Float → Float → ℕ → Float × Float × Float × Float
+loop zero x xnlo y ynlo n = (x, xnlo, y, ynlo)
+loop (suc fuel) x xnlo y ynlo n =
+  cond (ltb 1 n)
+    (loop fuel (sq_hi x) (sq_lo x xnlo) (odd_hi n x y) (odd_lo n x xnlo y ynlo) (n / 2))
+    (x, xnlo, y, ynlo)
+
+-- After the loop (`:149-151`): `err` fused (site E), and the final `muladd` unfused (site F), kept
+-- only when `x` and `err` are finite and `err` isn't zero.
+abbrev pub finish : Float × Float × Float × Float → Float
+finish s =
+  let err = ffma s.2 s.1 (fmul s.0 s.3) in
+  cond (is_finite s.0 && is_finite err && not (feq err fzero)) (fadd (fmul s.0 s.2) err) (fmul s.0 s.2)
+
+-- `inv(x)`, and the low part of `1/x` when `x` is finite (`:132`, `:134`).
+abbrev pub inv : Float → Float
+inv x = fdiv fone x
+
+abbrev pub inv_lo : Float → Float
+inv_lo x = cond (is_finite x) (fmul (fneg (ffma x (inv x) fminus_one)) (inv x)) fzero
+
+-- `pow_body(x, n)` (`:126-152`).
+abbrev pub pow_body : Float → ℕ → Float
+pow_body x w =
+  cond (eqb w 3) (fmul (fmul x x) x)
+    (cond (negative w)
+      (cond (eqb (magnitude w) 2) (fmul (inv x) (inv x))
+        (finish (loop (magnitude w) (inv x) (inv_lo x) fone fzero (magnitude w))))
+      (finish (loop w x fzero fone fzero w)))
+
+-- `x^n` (`:58-70`): `None` where this spike doesn't follow Julia.
+abbrev pub pow : Float → ℕ → Option Float
+pow x w =
+  cond (supported w)
+    (Some (cond (eqb w 0) fone (cond (eqb w 1) x (cond (eqb w 2) (fmul x x) (pow_body x w)))))
+    None
