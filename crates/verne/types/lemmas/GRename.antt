@@ -1,0 +1,604 @@
+-- Both sides open: a right binder takes a left binder (#1231 layer 4a, #1386).
+--
+-- `rename` keeps the left run of binders as they are (`lrun`) and gives each right binder one of them
+-- (`rrun`); the bodies are then compared with each right binder read as its left one (`bcheck`).
+--   - `lrun-ok`: a value of the left run is one of its body, under some values `σ` of its binders, each
+--     between its closed bounds and a leaf where the binder must take leaves (`InfOk`).
+--   - `rrun-ok`: under those values, a value of the left body is one of the right run, each right
+--     binder given its left binder's value (`Maps`): that value is between the right binder's bounds,
+--     by `takes`' `is_sub`s.
+--   - `bcheck-sound`: under `Maps`, a value of `x` is one of `y` where `bcheck` says so; `eqc-iff`: and
+--     `x`, `y` have the same values where `eqc` says so, as invariant positions need.
+--   - `rename-ok`: where `rename` says yes, `a <: b`; `search_open-ok`: `search_open`'s verdict keeps
+--     its promise.
+from Prim.Native.Nat use ℕ, suc, zero
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr, ltb
+from native.Bool use eqb
+from native.List use get_elem?, length, replicate
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.types.types use Node, Decl, Param, Ty, Declared, IntValue, gstore-GNode, gstore-GArg,
+    Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym, gsets-Verdict, Yes, No, GaveUp
+from Rattle.types.specs.Sets use Value, Values, vnil, vcons, tuple, valid, valid_all, WellFormed
+from Rattle.types.specs.Atoms use is_sub, Declared as DeclaredIn
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+from Rattle.types.specs.Lemmas.Equal use is_sub-sound
+from Rattle.types.specs.GSets use memA, memG, memG_node, in_all, anyG, eachG, allG, each_thenG, sameG, param_eqG, params_eqG,
+    memOpen, diagonal, leaf_lb, diag_ok, is_leaf, UniqueInstances
+from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.Kinds use any_by
+from Rattle.types.specs.Lemmas.GSets use Iff
+from Rattle.types.specs.Lemmas.GUpper use Keeps_open, gave_up-open, close_search-ok
+use Rattle.types.specs.GSearch as sse
+use Rattle.types.specs.GMatch as sm
+
+-- ---- Lists of different lengths
+
+pub eq_args-len : (E : ℕ → ℕ → Bool) (xs ys : List gstore-GArg) → (length xs ≡ length ys → ⊥) → sse.eq_args E xs ys ≡ false
+eq_args-len E [] [] h = absurd (h refl)
+eq_args-len E [] (y ∷ ys) h = refl
+eq_args-len E (GTy x ∷ xs) [] h = refl
+eq_args-len E (GInt x ∷ xs) [] h = refl
+eq_args-len E (GBool x ∷ xs) [] h = refl
+eq_args-len E (GSym x ∷ xs) [] h = refl
+eq_args-len E (GTy x ∷ xs) (GTy y ∷ ys) h = grind (eq_args-len E xs ys (λ e. h (grind e)))
+eq_args-len E (GInt x ∷ xs) (GInt y ∷ ys) h = grind (eq_args-len E xs ys (λ e. h (grind e)))
+eq_args-len E (x ∷ xs) (y ∷ ys) h = refl
+
+-- ---- Lists, flipped
+
+pub all2-flip : (E : ℕ → ℕ → Bool) (xs ys : List ℕ) → sse.all2 E xs ys ≡ true → sse.all2 (λ y x. E x y) ys xs ≡ true
+all2-flip E [] [] e = refl
+all2-flip E (x ∷ xs) (y ∷ ys) e =
+  let a : E x y ≡ true = and-l (E x y) (sse.all2 E xs ys) e in
+  let b = all2-flip E xs ys (and-r (E x y) (sse.all2 E xs ys) e) in grind (a, b)
+all2-flip E [] (y ∷ ys) e = absurd (grind (e))
+all2-flip E (x ∷ xs) [] e = absurd (grind (e))
+
+pub eq_args-flip : (E : ℕ → ℕ → Bool) (xs ys : List gstore-GArg) → sse.eq_args E xs ys ≡ true → sse.eq_args (λ y x. E x y) ys xs ≡ true
+eq_args-flip E [] [] e = refl
+eq_args-flip E (GTy x ∷ xs) (GTy y ∷ ys) e =
+  let a : E x y ≡ true = and-l (E x y) (sse.eq_args E xs ys) e in
+  let b = eq_args-flip E xs ys (and-r (E x y) (sse.eq_args E xs ys) e) in grind (a, b)
+eq_args-flip E (GInt x ∷ xs) (GInt y ∷ ys) e =
+  let a : eqb x y ≡ true = and-l (eqb x y) (sse.eq_args E xs ys) e in
+  let b = eq_args-flip E xs ys (and-r (eqb x y) (sse.eq_args E xs ys) e) in grind (a, b)
+eq_args-flip E xs ys e = absurd (grind (e))
+
+-- ---- Lists, given a move for each pair of parts
+
+pub any-fwd : (P : ℕ → ℕ → Bool) (Ma Mb : List ℕ → Value → ℕ → Type 0) (σa σb : List ℕ) (w : Value)
+    → ((x y : ℕ) → P x y ≡ true → Ma σa w x → Mb σb w y)
+    → (xs ys : List ℕ) → sse.all2 P xs ys ≡ true → anyG Ma σa w xs → anyG Mb σb w ys
+any-fwd P Ma Mb σa σb w mv [] [] e m = m
+any-fwd P Ma Mb σa σb w mv (x ∷ xs) (y ∷ ys) e m = elim m [
+  | inl a ↦ inl (mv x y (and-l (P x y) (sse.all2 P xs ys) e) a)
+  | inr b ↦ inr (any-fwd P Ma Mb σa σb w mv xs ys (and-r (P x y) (sse.all2 P xs ys) e) b)
+]
+any-fwd P Ma Mb σa σb w mv [] (y ∷ ys) e m = absurd (grind (e))
+any-fwd P Ma Mb σa σb w mv (x ∷ xs) [] e m = absurd (grind (e))
+
+pub each-fwd : (ds : List Decl) (P : ℕ → ℕ → Bool) (Ma Mb : List ℕ → Value → ℕ → Type 0) (σa σb : List ℕ)
+    → ((x y : ℕ) → P x y ≡ true → (w : Value) → valid ds w ≡ true → Ma σa w x → Mb σb w y)
+    → (ws : Values) → valid_all ds ws ≡ true → (xs ys : List ℕ) → sse.all2 P xs ys ≡ true → eachG Ma σa ws xs → eachG Mb σb ws ys
+each-fwd ds P Ma Mb σa σb mv vnil vv [] [] e m = m
+each-fwd ds P Ma Mb σa σb mv vnil vv (x ∷ xs) (y ∷ ys) e m = absurd m
+each-fwd ds P Ma Mb σa σb mv (vcons w ws) vv [] [] e m = absurd m
+each-fwd ds P Ma Mb σa σb mv (vcons w ws) vv (x ∷ xs) (y ∷ ys) e m =
+  ( mv x y (and-l (P x y) (sse.all2 P xs ys) e) w (and-l (valid ds w) (valid_all ds ws) vv) m.0
+  , each-fwd ds P Ma Mb σa σb mv ws (and-r (valid ds w) (valid_all ds ws) vv) xs ys (and-r (P x y) (sse.all2 P xs ys) e) m.1 )
+each-fwd ds P Ma Mb σa σb mv ws vv [] (y ∷ ys) e m = absurd (grind (e))
+each-fwd ds P Ma Mb σa σb mv ws vv (x ∷ xs) [] e m = absurd (grind (e))
+
+pub all-fwd : (ds : List Decl) (Ma Mb : List ℕ → Value → ℕ → Type 0) (σa σb : List ℕ) (t r : ℕ)
+    → ((w : Value) → valid ds w ≡ true → Ma σa w t → Mb σb w r)
+    → (ws : Values) → valid_all ds ws ≡ true → allG Ma σa ws t → allG Mb σb ws r
+all-fwd ds Ma Mb σa σb t r mv vnil vv m = m
+all-fwd ds Ma Mb σa σb t r mv (vcons w ws) vv m =
+  ( mv w (and-l (valid ds w) (valid_all ds ws) vv) m.0
+  , all-fwd ds Ma Mb σa σb t r mv ws (and-r (valid ds w) (valid_all ds ws) vv) m.1 )
+
+pub then-fwd : (ds : List Decl) (P : ℕ → ℕ → Bool) (Ma Mb : List ℕ → Value → ℕ → Type 0) (σa σb : List ℕ)
+    → ((x y : ℕ) → P x y ≡ true → (w : Value) → valid ds w ≡ true → Ma σa w x → Mb σb w y)
+    → (t r : ℕ) → ((w : Value) → valid ds w ≡ true → Ma σa w t → Mb σb w r)
+    → (ws : Values) → valid_all ds ws ≡ true → (xs ys : List ℕ) → sse.all2 P xs ys ≡ true
+    → each_thenG Ma σa ws xs t → each_thenG Mb σb ws ys r
+then-fwd ds P Ma Mb σa σb mv t r mt ws vv [] [] e m = all-fwd ds Ma Mb σa σb t r mt ws vv m
+then-fwd ds P Ma Mb σa σb mv t r mt vnil vv (x ∷ xs) (y ∷ ys) e m = absurd m
+then-fwd ds P Ma Mb σa σb mv t r mt (vcons w ws) vv (x ∷ xs) (y ∷ ys) e m =
+  ( mv x y (and-l (P x y) (sse.all2 P xs ys) e) w (and-l (valid ds w) (valid_all ds ws) vv) m.0
+  , then-fwd ds P Ma Mb σa σb mv t r mt ws (and-r (valid ds w) (valid_all ds ws) vv) xs ys (and-r (P x y) (sse.all2 P xs ys) e) m.1 )
+then-fwd ds P Ma Mb σa σb mv t r mt ws vv [] (y ∷ ys) e m = absurd (grind (e))
+then-fwd ds P Ma Mb σa σb mv t r mt ws vv (x ∷ xs) [] e m = absurd (grind (e))
+
+-- Some member passes `P` and has the value.
+pub any_by-any : (P : ℕ → Bool) (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (v : Value)
+    → ((k : ℕ) → P k ≡ true → M σ v k) → (ys : List ℕ) → any_by P ys ≡ true → anyG M σ v ys
+any_by-any P M σ v h [] e = absurd (grind (e))
+any_by-any P M σ v h (y ∷ ys) e = elim (dec (P y)) [
+  | inl py ↦ inl (h y py)
+  | inr np ↦ inr (any_by-any P M σ v h ys (grind (e, np)))
+]
+
+-- Each member passes `P`, and one has the value.
+pub all_by-any : (P : ℕ → Bool) (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (v : Value) (G : Type 0)
+    → ((k : ℕ) → P k ≡ true → M σ v k → G) → (xs : List ℕ) → all_by P xs ≡ true → anyG M σ v xs → G
+all_by-any P M σ v G h [] e m = absurd m
+all_by-any P M σ v G h (x ∷ xs) e m = elim m [
+  | inl a ↦ h x (and-l (P x) (all_by P xs) e) a
+  | inr b ↦ all_by-any P M σ v G h xs (and-r (P x) (all_by P xs) e) b
+]
+
+-- ---- Parameters: the same values, given the same values of each pair
+
+-- A closed type and two open ones with the same values.
+pub same-fwd : (st : List Node) (ds : List Decl) (Ma Mb : List ℕ → Value → ℕ → Type 0) (σa σb : List ℕ) (u x y : ℕ)
+    → ((w : Value) → valid ds w ≡ true → Iff (Ma σa w x) (Mb σb w y)) → sameG Ma st ds σa u x → sameG Mb st ds σb u y
+same-fwd st ds Ma Mb σa σb u x y I s w vw = (λ ma. (I w vw).0 ((s w vw).0 ma), λ mb. (s w vw).1 ((I w vw).1 mb))
+
+pub param-ty : (st : List Node) (ds : List Decl) (Ma Mb : List ℕ → Value → ℕ → Type 0) (σa σb : List ℕ) (x y : ℕ)
+    → ((w : Value) → valid ds w ≡ true → Iff (Ma σa w x) (Mb σb w y))
+    → (p : Param) → param_eqG Ma st ds σa p (GTy x) → param_eqG Mb st ds σb p (GTy y)
+param-ty st ds Ma Mb σa σb x y I (Ty a) m = same-fwd st ds Ma Mb σa σb a x y I m
+param-ty st ds Ma Mb σa σb x y I (Declared d) m = λ w vw. (λ md. (I w vw).0 ((m w vw).0 md), λ mb. (m w vw).1 ((I w vw).1 mb))
+param-ty st ds Ma Mb σa σb x y I p m = absurd m
+
+pub param-int : (st : List Node) (ds : List Decl) (Ma Mb : List ℕ → Value → ℕ → Type 0) (σa σb : List ℕ) (a b : ℕ)
+    → a ≡ b → (p : Param) → param_eqG Ma st ds σa p (GInt a) → param_eqG Mb st ds σb p (GInt b)
+param-int st ds Ma Mb σa σb a b ab (IntValue c) m = m ∙ ab
+param-int st ds Ma Mb σa σb a b ab p m = absurd m
+
+pub params-fwd : (st : List Node) (ds : List Decl) (E : ℕ → ℕ → Bool) (Ma Mb : List ℕ → Value → ℕ → Type 0) (σa σb : List ℕ)
+    → ((x y : ℕ) → E x y ≡ true → (w : Value) → valid ds w ≡ true → Iff (Ma σa w x) (Mb σb w y))
+    → (ps : List Param) (xs ys : List gstore-GArg) → sse.eq_args E xs ys ≡ true
+    → params_eqG Ma st ds σa ps xs → params_eqG Mb st ds σb ps ys
+params-fwd st ds E Ma Mb σa σb I [] [] [] e m = m
+params-fwd st ds E Ma Mb σa σb I (p ∷ ps) [] [] e m = m
+params-fwd st ds E Ma Mb σa σb I [] (GTy x ∷ xs) (GTy y ∷ ys) e m = absurd m
+params-fwd st ds E Ma Mb σa σb I (p ∷ ps) (GTy x ∷ xs) (GTy y ∷ ys) e m =
+  ( param-ty st ds Ma Mb σa σb x y (I x y (and-l (E x y) (sse.eq_args E xs ys) e)) p m.0
+  , params-fwd st ds E Ma Mb σa σb I ps xs ys (and-r (E x y) (sse.eq_args E xs ys) e) m.1 )
+params-fwd st ds E Ma Mb σa σb I [] (GInt a ∷ xs) (GInt b ∷ ys) e m = absurd m
+params-fwd st ds E Ma Mb σa σb I (p ∷ ps) (GInt a ∷ xs) (GInt b ∷ ys) e m =
+  ( param-int st ds Ma Mb σa σb a b (grind (and-l (eqb a b) (sse.eq_args E xs ys) e)) p m.0
+  , params-fwd st ds E Ma Mb σa σb I ps xs ys (and-r (eqb a b) (sse.eq_args E xs ys) e) m.1 )
+params-fwd st ds E Ma Mb σa σb I ps xs ys e m = absurd (grind (e))
+
+-- ---- Binder values given by the map
+
+-- Each right binder `k` the map joins to left binder `i` has `i`'s value.
+abbrev pub Maps : List ℕ → List ℕ → List ℕ → Type 0
+Maps σa σb mp = (k i : ℕ) → get_elem? mp k ≡ some i → get_elem? σb k ≡ get_elem? σa i
+
+pub maps-nil : (σa : List ℕ) → Maps σa [] []
+maps-nil σa k i e = absurd (grind (e))
+
+pub maps-push : (σa σb mp : List ℕ) (i t : ℕ) → get_elem? σa i ≡ some t → Maps σa σb mp → Maps σa (t ∷ σb) (i ∷ mp)
+maps-push σa σb mp i t at mm zero j e = let ij : i ≡ j = grind (e) in sym (subst (λ x. get_elem? σa x ≡ some t) ij at)
+maps-push σa σb mp i t at mm (suc k) j e = mm k j e
+
+pub same-var : (mp : List ℕ) (i k : ℕ) → sse.same_var mp i k ≡ true → get_elem? mp k ≡ some i
+same-var mp i k e = elim (dec_opt (get_elem? mp k)) [
+  | inl y ↦ let yi : y.0 ≡ i = grind (e, y.1) in y.1 ∙ ap some yi
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+
+-- A binder's values, the same at `i` under `σa` and at `k` under `σb`.
+pub bvar-iff : (st : List Node) (ds : List Decl) (σa σb mp : List ℕ) → Maps σa σb mp → (i k : ℕ) → sse.same_var mp i k ≡ true
+    → (w : Value) → Iff (elim (get_elem? σa i) [ | some t ↦ memA st ds w t ≡ true | none ↦ ⊥ ])
+        (elim (get_elem? σb k) [ | some t ↦ memA st ds w t ≡ true | none ↦ ⊥ ])
+bvar-iff st ds σa σb mp mm i k e w =
+  let P : Option ℕ → Type 0 = λ o. elim o [ | some t ↦ memA st ds w t ≡ true | none ↦ ⊥ ] in
+  let q : get_elem? σb k ≡ get_elem? σa i = mm k i (same-var mp i k e) in
+  (λ m. subst P (sym q) m, λ m. subst P q m)
+
+pub maps-flip : (σa σb mp : List ℕ) → Maps σa σb mp → (i k : ℕ) → sse.same_var mp i k ≡ true → get_elem? σa i ≡ get_elem? σb k
+maps-flip σa σb mp mm i k e = sym (mm k i (same-var mp i k e))
+
+-- ---- Unfolding membership and closed bounds
+
+pub mem-unf : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (v : Value) (h : ℕ)
+    (n : gstore-GNode) → get_elem? g h ≡ some n
+    → memG (suc f) st ds g ρ σ v h ≡ memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v n
+mem-unf f st ds g ρ σ v h n e = ap (λ o. elim o [ | some m ↦ memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v m | none ↦ ⊥ ]) e
+
+pub mem-none : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (v : Value) (h : ℕ)
+    → get_elem? g h ≡ none → memG (suc f) st ds g ρ σ v h → ⊥
+mem-none f st ds g ρ σ v h e m =
+  subst (λ o. elim o [ | some n ↦ memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v n | none ↦ ⊥ ]) e m
+
+pub node-closed : (n : gstore-GNode) (c : ℕ) → sse.closed_node n ≡ some c → n ≡ Closed c
+node-closed (Closed d) c e = ap Closed (grind (e))
+node-closed n c e = absurd (grind (e))
+
+pub closed-at : (g : List gstore-GNode) (h c : ℕ) → sse.closed_of g h ≡ some c → get_elem? g h ≡ some (Closed c)
+closed-at g h c e = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let F : Option gstore-GNode → Option ℕ = λ o. elim o [ | some n ↦ sse.closed_node n | none ↦ none ] in
+    let cn : sse.closed_node y.0 ≡ some c = sym (ap F y.1) ∙ e in
+    y.1 ∙ ap some (node-closed y.0 c cn)
+  | inr n0 ↦
+    let F : Option gstore-GNode → Option ℕ = λ o. elim o [ | some n ↦ sse.closed_node n | none ↦ none ] in
+    absurd (grind (sym (ap F n0) ∙ e))
+]
+
+-- A closed bound's values, at a fuel above zero.
+pub mem-closed : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (w : Value)
+    (h c : ℕ) → sse.closed_of g h ≡ some c → memG (suc f) st ds g ρ σ w h ≡ (memA st ds w c ≡ true)
+mem-closed f st ds g ρ σ w h c e = mem-unf f st ds g ρ σ w h (Closed c) (closed-at g h c e)
+
+-- ---- `eqc`: the same values, under the map
+
+abbrev pub EqIff : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+EqIff st ds g ρ σa σb fa fb x y =
+  (w : Value) → valid ds w ≡ true → Iff (memG fa st ds g ρ σa w x) (memG fb st ds g ρ σb w y)
+
+pub eq-node-iff : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σa σb mp : List ℕ)
+    → Maps σa σb mp → (fa fb : ℕ)
+    → ((x y : ℕ) → sse.eqc fa fb g mp x y ≡ true → EqIff st ds g ρ σa σb fa fb x y)
+    → (nx ny : gstore-GNode) → sse.eq_node (λ x2 y2. sse.eqc fa fb g mp x2 y2) mp nx ny ≡ true
+    → (w : Value) → valid ds w ≡ true
+    → Iff (memG_node (λ s w2 k. memG fa st ds g ρ s w2 k) st ds g ρ σa w nx) (memG_node (λ s w2 k. memG fb st ds g ρ s w2 k) st ds g ρ σb w ny)
+eq-node-iff st ds g ρ σa σb mp mm fa fb ih (BVar i) (BVar k) e w vw = bvar-iff st ds σa σb mp mm i k e w
+eq-node-iff st ds g ρ σa σb mp mm fa fb ih (Closed c) (Closed d) e w vw =
+  let cd : c ≡ d = grind (e) in
+  (λ m. subst (λ z. memA st ds w z ≡ true) cd m, λ m. subst (λ z. memA st ds w z ≡ true) (sym cd) m)
+eq-node-iff st ds g ρ σa σb mp mm fa fb ih (App w1 xs) (App w2 ys) e w vw =
+  let E : ℕ → ℕ → Bool = λ x2 y2. sse.eqc fa fb g mp x2 y2 in
+  let Ma : List ℕ → Value → ℕ → Type 0 = λ s w3 k. memG fa st ds g ρ s w3 k in
+  let Mb : List ℕ → Value → ℕ → Type 0 = λ s w3 k. memG fb st ds g ρ s w3 k in
+  let ww : w1 ≡ w2 = grind (and-l (eqb w1 w2) (sse.eq_args E xs ys) e) in
+  let ea : sse.eq_args E xs ys ≡ true = and-r (eqb w1 w2) (sse.eq_args E xs ys) e in
+  let I : (x y : ℕ) → E x y ≡ true → (w3 : Value) → valid ds w3 ≡ true → Iff (Ma σa w3 x) (Mb σb w3 y) = λ x y exy. ih x y exy in
+  let J : (y x : ℕ) → E x y ≡ true → (w3 : Value) → valid ds w3 ≡ true → Iff (Mb σb w3 y) (Ma σa w3 x) =
+    λ y x exy w3 vw3. ((I x y exy w3 vw3).1, (I x y exy w3 vw3).0) in
+  ( λ m. (m.0, m.1, m.2, m.3 ∙ ww, params-fwd st ds E Ma Mb σa σb I _ xs ys ea m.4, m.5)
+  , λ m. (m.0, m.1, m.2, m.3 ∙ sym ww, params-fwd st ds (λ y2 x2. E x2 y2) Mb Ma σb σa J _ ys xs (eq_args-flip E xs ys ea) m.4, m.5) )
+eq-node-iff st ds g ρ σa σb mp mm fa fb ih (GUnion xs) (GUnion ys) e w vw =
+  let E : ℕ → ℕ → Bool = λ x2 y2. sse.eqc fa fb g mp x2 y2 in
+  let Ma : List ℕ → Value → ℕ → Type 0 = λ s w3 k. memG fa st ds g ρ s w3 k in
+  let Mb : List ℕ → Value → ℕ → Type 0 = λ s w3 k. memG fb st ds g ρ s w3 k in
+  ( any-fwd E Ma Mb σa σb w (λ x y exy. (ih x y exy w vw).0) xs ys e
+  , any-fwd (λ y2 x2. E x2 y2) Mb Ma σb σa w (λ y x exy. (ih x y exy w vw).1) ys xs (all2-flip E xs ys e) )
+eq-node-iff st ds g ρ σa σb mp mm fa fb ih (GTuple xs) (GTuple ys) e (tuple ws) vw =
+  let E : ℕ → ℕ → Bool = λ x2 y2. sse.eqc fa fb g mp x2 y2 in
+  let Ma : List ℕ → Value → ℕ → Type 0 = λ s w3 k. memG fa st ds g ρ s w3 k in
+  let Mb : List ℕ → Value → ℕ → Type 0 = λ s w3 k. memG fb st ds g ρ s w3 k in
+  ( each-fwd ds E Ma Mb σa σb (λ x y exy w3 vw3. (ih x y exy w3 vw3).0) ws vw xs ys e
+  , each-fwd ds (λ y2 x2. E x2 y2) Mb Ma σb σa (λ y x exy w3 vw3. (ih x y exy w3 vw3).1) ws vw ys xs (all2-flip E xs ys e) )
+eq-node-iff st ds g ρ σa σb mp mm fa fb ih (GTuple xs) (GTuple ys) e w vw = (λ m. m, λ m. m)
+eq-node-iff st ds g ρ σa σb mp mm fa fb ih (GVararg xs t) (GVararg ys r) e (tuple ws) vw =
+  let E : ℕ → ℕ → Bool = λ x2 y2. sse.eqc fa fb g mp x2 y2 in
+  let Ma : List ℕ → Value → ℕ → Type 0 = λ s w3 k. memG fa st ds g ρ s w3 k in
+  let Mb : List ℕ → Value → ℕ → Type 0 = λ s w3 k. memG fb st ds g ρ s w3 k in
+  let el : sse.all2 E xs ys ≡ true = and-l (sse.all2 E xs ys) (E t r) e in
+  let et : E t r ≡ true = and-r (sse.all2 E xs ys) (E t r) e in
+  ( then-fwd ds E Ma Mb σa σb (λ x y exy w3 vw3. (ih x y exy w3 vw3).0) t r (λ w3 vw3. (ih t r et w3 vw3).0) ws vw xs ys el
+  , then-fwd ds (λ y2 x2. E x2 y2) Mb Ma σb σa (λ y x exy w3 vw3. (ih x y exy w3 vw3).1) r t (λ w3 vw3. (ih t r et w3 vw3).1) ws vw ys xs
+      (all2-flip E xs ys el) )
+eq-node-iff st ds g ρ σa σb mp mm fa fb ih (GVararg xs t) (GVararg ys r) e w vw = (λ m. m, λ m. m)
+eq-node-iff st ds g ρ σa σb mp mm fa fb ih (GTypeOf a) (GTypeOf b) e w vw =
+  let Ma : List ℕ → Value → ℕ → Type 0 = λ s w3 k. memG fa st ds g ρ s w3 k in
+  let Mb : List ℕ → Value → ℕ → Type 0 = λ s w3 k. memG fb st ds g ρ s w3 k in
+  let I = ih a b e in
+  ( λ m. (m.0, m.1, same-fwd st ds Ma Mb σa σb m.0 a b I m.2, m.3)
+  , λ m. (m.0, m.1, same-fwd st ds Mb Ma σb σa m.0 b a (λ w3 vw3. ((I w3 vw3).1, (I w3 vw3).0)) m.2, m.3) )
+eq-node-iff st ds g ρ σa σb mp mm fa fb ih nx ny e w vw = absurd (grind (e))
+
+pub eqc-iff : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σa σb mp : List ℕ)
+    → Maps σa σb mp → (fa fb x y : ℕ) → sse.eqc fa fb g mp x y ≡ true → EqIff st ds g ρ σa σb fa fb x y
+eqc-iff st ds g ρ σa σb mp mm zero fb x y e w vw = absurd (grind (e))
+eqc-iff st ds g ρ σa σb mp mm (suc fa) zero x y e w vw = absurd (grind (e))
+eqc-iff st ds g ρ σa σb mp mm (suc fa) (suc fb) x y e w vw =
+  let S : gstore-GNode → gstore-GNode → Bool = λ nx ny. sse.eq_node (λ x2 y2. sse.eqc fa fb g mp x2 y2) mp nx ny in
+  elim (dec_opt (get_elem? g x)) [
+    | inl ax ↦ elim (dec_opt (get_elem? g y)) [
+        | inl ay ↦
+          let F1 : Option gstore-GNode → Bool = λ o. elim o [ | some nx ↦ elim (get_elem? g y) [ | some ny ↦ S nx ny | none ↦ false ] | none ↦ false ] in
+          let e1 : elim (get_elem? g y) [ | some ny ↦ S ax.0 ny | none ↦ false ] ≡ true = sym (ap F1 ax.1) ∙ e in
+          let F2 : Option gstore-GNode → Bool = λ o. elim o [ | some ny ↦ S ax.0 ny | none ↦ false ] in
+          let e2 : S ax.0 ay.0 ≡ true = sym (ap F2 ay.1) ∙ e1 in
+          let i = eq-node-iff st ds g ρ σa σb mp mm fa fb (eqc-iff st ds g ρ σa σb mp mm fa fb) ax.0 ay.0 e2 w vw in
+          let ua = mem-unf fa st ds g ρ σa w x ax.0 ax.1 in
+          let ub = mem-unf fb st ds g ρ σb w y ay.0 ay.1 in
+          ( λ m. subst (λ T. T) (sym ub) (i.0 (subst (λ T. T) ua m))
+          , λ m. subst (λ T. T) (sym ua) (i.1 (subst (λ T. T) ub m)) )
+        | inr n0 ↦
+          let F1 : Option gstore-GNode → Bool = λ o. elim o [ | some nx ↦ elim (get_elem? g y) [ | some ny ↦ S nx ny | none ↦ false ] | none ↦ false ] in
+          let e1 : elim (get_elem? g y) [ | some ny ↦ S ax.0 ny | none ↦ false ] ≡ true = sym (ap F1 ax.1) ∙ e in
+          let F2 : Option gstore-GNode → Bool = λ o. elim o [ | some ny ↦ S ax.0 ny | none ↦ false ] in
+          absurd (grind (sym (ap F2 n0) ∙ e1))
+      ]
+    | inr n0 ↦
+      let F1 : Option gstore-GNode → Bool = λ o. elim o [ | some nx ↦ elim (get_elem? g y) [ | some ny ↦ S nx ny | none ↦ false ] | none ↦ false ] in
+      absurd (grind (sym (ap F1 n0) ∙ e))
+  ]
+
+-- ---- `bcheck` is sound, under the map
+
+abbrev pub BSound : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → List ℕ → List ℕ → List ℕ → ℕ → Type 0
+BSound st ds g ρ σa σb mp n = (fa fb x y : ℕ) → sse.bcheck n fa fb st ds g mp x y ≡ true
+  → (v : Value) → valid ds v ≡ true → memG fa st ds g ρ σa v x → memG fb st ds g ρ σb v y
+
+-- Two nodes, neither a union.
+pub pair-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σa σb mp : List ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → Maps σa σb mp → (n fa fb : ℕ) → BSound st ds g ρ σa σb mp n
+    → (nx ny : gstore-GNode)
+    → sse.sub_pair (λ x2 y2. sse.bcheck n fa fb st ds g mp x2 y2) (λ x2 y2. sse.eqc fa fb g mp x2 y2) st ds mp nx ny ≡ true
+    → (v : Value) → valid ds v ≡ true
+    → memG_node (λ s w k. memG fa st ds g ρ s w k) st ds g ρ σa v nx → memG_node (λ s w k. memG fb st ds g ρ s w k) st ds g ρ σb v ny
+pair-sound st ds g ρ σa σb mp wf ok dc mm n fa fb ih (BVar i) (BVar k) e v vv m = (bvar-iff st ds σa σb mp mm i k e v).0 m
+pair-sound st ds g ρ σa σb mp wf ok dc mm n fa fb ih (Closed c) (Closed d) e v vv m = is_sub-sound st ds c d wf ok dc e v vv m
+pair-sound st ds g ρ σa σb mp wf ok dc mm n fa fb ih (App w1 xs) (App w2 ys) e v vv m =
+  let E : ℕ → ℕ → Bool = λ x2 y2. sse.eqc fa fb g mp x2 y2 in
+  let Ma : List ℕ → Value → ℕ → Type 0 = λ s w3 k. memG fa st ds g ρ s w3 k in
+  let Mb : List ℕ → Value → ℕ → Type 0 = λ s w3 k. memG fb st ds g ρ s w3 k in
+  let ww : w1 ≡ w2 = grind (and-l (eqb w1 w2) (sse.eq_args E xs ys) e) in
+  let ea : sse.eq_args E xs ys ≡ true = and-r (eqb w1 w2) (sse.eq_args E xs ys) e in
+  (m.0, m.1, m.2, m.3 ∙ ww, params-fwd st ds E Ma Mb σa σb (λ x y exy. eqc-iff st ds g ρ σa σb mp mm fa fb x y exy) _ xs ys ea m.4, m.5)
+pair-sound st ds g ρ σa σb mp wf ok dc mm n fa fb ih (GTuple xs) (GTuple ys) e (tuple ws) vv m =
+  each-fwd ds (λ x2 y2. sse.bcheck n fa fb st ds g mp x2 y2) (λ s w k. memG fa st ds g ρ s w k) (λ s w k. memG fb st ds g ρ s w k) σa σb
+    (λ x y bxy w vw mx. ih fa fb x y bxy w vw mx) ws vv xs ys e m
+pair-sound st ds g ρ σa σb mp wf ok dc mm n fa fb ih (GTuple xs) (GTuple ys) e v vv m = absurd m
+pair-sound st ds g ρ σa σb mp wf ok dc mm n fa fb ih (GVararg xs t) (GVararg ys r) e (tuple ws) vv m =
+  let B : ℕ → ℕ → Bool = λ x2 y2. sse.bcheck n fa fb st ds g mp x2 y2 in
+  let el : sse.all2 B xs ys ≡ true = and-l (sse.all2 B xs ys) (B t r) e in
+  let et : B t r ≡ true = and-r (sse.all2 B xs ys) (B t r) e in
+  then-fwd ds B (λ s w k. memG fa st ds g ρ s w k) (λ s w k. memG fb st ds g ρ s w k) σa σb
+    (λ x y bxy w vw mx. ih fa fb x y bxy w vw mx) t r (λ w vw mt. ih fa fb t r et w vw mt) ws vv xs ys el m
+pair-sound st ds g ρ σa σb mp wf ok dc mm n fa fb ih (GVararg xs t) (GVararg ys r) e v vv m = absurd m
+pair-sound st ds g ρ σa σb mp wf ok dc mm n fa fb ih (GTypeOf a) (GTypeOf b) e v vv m =
+  (m.0, m.1, same-fwd st ds (λ s w k. memG fa st ds g ρ s w k) (λ s w k. memG fb st ds g ρ s w k) σa σb m.0 a b
+    (eqc-iff st ds g ρ σa σb mp mm fa fb a b e) m.2, m.3)
+pair-sound st ds g ρ σa σb mp wf ok dc mm n fa fb ih nx ny e v vv m = absurd (grind (e))
+
+-- A non-union left node: a union on the right by some member, else `pair-sound`.
+pub right-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σa σb mp : List ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → Maps σa σb mp → (n fa fb x y : ℕ) → BSound st ds g ρ σa σb mp n
+    → (nx ny : gstore-GNode)
+    → sse.sub_right (λ fa2 fb2 x2 y2. sse.bcheck n fa2 fb2 st ds g mp x2 y2) (λ x2 y2. sse.eqc fa fb g mp x2 y2) st ds mp fa fb x y nx ny ≡ true
+    → (v : Value) → valid ds v ≡ true → memG (suc fa) st ds g ρ σa v x
+    → memG_node (λ s w k. memG fa st ds g ρ s w k) st ds g ρ σa v nx → memG_node (λ s w k. memG fb st ds g ρ s w k) st ds g ρ σb v ny
+right-sound st ds g ρ σa σb mp wf ok dc mm n fa fb x y ih nx (GUnion ys) e v vv mx mn =
+  any_by-any (λ k. sse.bcheck n (suc fa) fb st ds g mp x k) (λ s w k. memG fb st ds g ρ s w k) σb v
+    (λ k bk. ih (suc fa) fb x k bk v vv mx) ys e
+right-sound st ds g ρ σa σb mp wf ok dc mm n fa fb x y ih nx ny e v vv mx mn =
+  pair-sound st ds g ρ σa σb mp wf ok dc mm n fa fb ih nx ny e v vv mn
+
+-- A union on the left by each member, else `right-sound`.
+pub node-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σa σb mp : List ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → Maps σa σb mp → (n fa fb x y : ℕ) → BSound st ds g ρ σa σb mp n
+    → (nx ny : gstore-GNode) → get_elem? g y ≡ some ny
+    → sse.sub_node (λ fa2 fb2 x2 y2. sse.bcheck n fa2 fb2 st ds g mp x2 y2) (λ x2 y2. sse.eqc fa fb g mp x2 y2) st ds mp fa fb x y nx ny ≡ true
+    → (v : Value) → valid ds v ≡ true → memG (suc fa) st ds g ρ σa v x
+    → memG_node (λ s w k. memG fa st ds g ρ s w k) st ds g ρ σa v nx → memG (suc fb) st ds g ρ σb v y
+node-sound st ds g ρ σa σb mp wf ok dc mm n fa fb x y ih (GUnion xs) ny ay e v vv mx mn =
+  all_by-any (λ k. sse.bcheck n fa (suc fb) st ds g mp k y) (λ s w k. memG fa st ds g ρ s w k) σa v (memG (suc fb) st ds g ρ σb v y)
+    (λ k bk mk. ih fa (suc fb) k y bk v vv mk) xs e mn
+node-sound st ds g ρ σa σb mp wf ok dc mm n fa fb x y ih nx ny ay e v vv mx mn =
+  subst (λ T. T) (sym (mem-unf fb st ds g ρ σb v y ny ay)) (right-sound st ds g ρ σa σb mp wf ok dc mm n fa fb x y ih nx ny e v vv mx mn)
+
+pub bcheck-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σa σb mp : List ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → Maps σa σb mp → (n : ℕ) → BSound st ds g ρ σa σb mp n
+bcheck-sound st ds g ρ σa σb mp wf ok dc mm zero fa fb x y e v vv mx = absurd (grind (e))
+bcheck-sound st ds g ρ σa σb mp wf ok dc mm (suc n) zero fb x y e v vv mx = absurd (grind (e))
+bcheck-sound st ds g ρ σa σb mp wf ok dc mm (suc n) (suc fa) zero x y e v vv mx = absurd (grind (e))
+bcheck-sound st ds g ρ σa σb mp wf ok dc mm (suc n) (suc fa) (suc fb) x y e v vv mx =
+  let S : gstore-GNode → gstore-GNode → Bool = λ nx ny.
+    sse.sub_node (λ fa2 fb2 x2 y2. sse.bcheck n fa2 fb2 st ds g mp x2 y2) (λ x2 y2. sse.eqc fa fb g mp x2 y2) st ds mp fa fb x y nx ny in
+  let F1 : Option gstore-GNode → Bool = λ o. elim o [ | some nx ↦ elim (get_elem? g y) [ | some ny ↦ S nx ny | none ↦ false ] | none ↦ false ] in
+  elim (dec_opt (get_elem? g x)) [
+    | inl ax ↦
+      let e1 : elim (get_elem? g y) [ | some ny ↦ S ax.0 ny | none ↦ false ] ≡ true = sym (ap F1 ax.1) ∙ e in
+      let F2 : Option gstore-GNode → Bool = λ o. elim o [ | some ny ↦ S ax.0 ny | none ↦ false ] in
+      elim (dec_opt (get_elem? g y)) [
+        | inl ay ↦
+          let e2 : S ax.0 ay.0 ≡ true = sym (ap F2 ay.1) ∙ e1 in
+          node-sound st ds g ρ σa σb mp wf ok dc mm n fa fb x y (bcheck-sound st ds g ρ σa σb mp wf ok dc mm n) ax.0 ay.0 ay.1 e2 v vv mx
+            (subst (λ T. T) (mem-unf fa st ds g ρ σa v x ax.0 ax.1) mx)
+        | inr n0 ↦ absurd (grind (sym (ap F2 n0) ∙ e1))
+      ]
+    | inr n0 ↦ absurd (grind (sym (ap F1 n0) ∙ e))
+  ]
+
+-- ---- The left run: its binders' values, each between its closed bounds
+
+-- `t`, a left binder's value, holds its facts `q`: in the store, between its bounds, a leaf where it
+-- must take leaves.
+abbrev pub TOk : List Node → List Decl → ℕ → sse.LInfo → Type 0
+TOk st ds t q = (ltb t (length st) ≡ true)
+  × ((w : Value) → valid ds w ≡ true → memA st ds w q.0 ≡ true → memA st ds w t ≡ true)
+  × ((w : Value) → valid ds w ≡ true → memA st ds w t ≡ true → memA st ds w q.1 ≡ true)
+  × (q.2 ≡ true → is_leaf st ds t ≡ true)
+
+-- Each value of `σ` holds the facts at its position.
+abbrev pub InfOk : List Node → List Decl → List ℕ → List sse.LInfo → Type 0
+InfOk st ds [] [] = ⊤
+InfOk st ds [] (q ∷ inf) = ⊥
+InfOk st ds (t ∷ σ) [] = ⊥
+InfOk st ds (t ∷ σ) (q ∷ inf) = TOk st ds t q × InfOk st ds σ inf
+
+pub inf-at : (st : List Node) (ds : List Decl) (σ : List ℕ) (inf : List sse.LInfo) (i : ℕ) (q : sse.LInfo)
+    → InfOk st ds σ inf → get_elem? inf i ≡ some q → (t : ℕ) × (get_elem? σ i ≡ some t) × TOk st ds t q
+inf-at st ds [] [] i q ok e = absurd (grind (e))
+inf-at st ds [] (p ∷ inf) i q ok e = absurd ok
+inf-at st ds (t ∷ σ) [] i q ok e = absurd ok
+inf-at st ds (t ∷ σ) (p ∷ inf) zero q ok e = let pq : p ≡ q = grind (e) in (t, refl, subst (λ x. TOk st ds t x) pq ok.0)
+inf-at st ds (t ∷ σ) (p ∷ inf) (suc i) q ok e = inf-at st ds σ inf i q ok.1 e
+
+abbrev pub LRunOk : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → Type 0
+LRunOk st ds g ρ f = (inf : List sse.LInfo) (σ : List ℕ) (h : ℕ) (r : List sse.LInfo × ℕ × ℕ) (v : Value)
+  → sse.lrun f st ds g inf h ≡ some r → InfOk st ds σ inf → memG f st ds g ρ σ v h
+  → (σ2 : List ℕ) × InfOk st ds σ2 r.0 × memG r.2 st ds g ρ σ2 v r.1
+
+pub lrun-node-ok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (f : ℕ) → LRunOk st ds g ρ f
+    → (inf : List sse.LInfo) (σ : List ℕ) (h : ℕ) (r : List sse.LInfo × ℕ × ℕ) (v : Value) (n : gstore-GNode) → get_elem? g h ≡ some n
+    → sse.lrun_node (λ i2 h2. sse.lrun f st ds g i2 h2) st ds g f inf h n ≡ some r → InfOk st ds σ inf
+    → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v n
+    → (σ2 : List ℕ) × InfOk st ds σ2 r.0 × memG r.2 st ds g ρ σ2 v r.1
+lrun-node-ok st ds g ρ zero ih inf σ h r v (All x l u b) at e ok m = absurd (grind (e))
+lrun-node-ok st ds g ρ (suc f) ih inf σ h r v (All x l u b) at e ok m =
+  let F : Option sse.LInfo → Option (List sse.LInfo × ℕ × ℕ) = λ o. elim o [ | some q2 ↦ sse.lrun (suc f) st ds g (q2 ∷ inf) b | none ↦ none ] in
+  elim (dec_opt (sse.closed_of g l)) [
+    | inl cl ↦ elim (dec_opt (sse.closed_of g u)) [
+        | inl cu ↦
+          let q : sse.LInfo = (cl.0, cu.0, diagonal g b && leaf_lb st ds g l) in
+          let li : sse.linfo st ds g l u b ≡ some q = grind (cl.1, cu.1) in
+          let e2 : sse.lrun (suc f) st ds g (q ∷ inf) b ≡ some r = sym (ap F li) ∙ e in
+          let tok : TOk st ds m.0 q =
+            ( m.1
+            , λ w vw mc. m.2 w vw (subst (λ T. T) (sym (mem-closed f st ds g ρ σ w l cl.0 cl.1)) mc)
+            , λ w vw mt. subst (λ T. T) (mem-closed f st ds g ρ σ w u cu.0 cu.1) (m.3 w vw mt)
+            , λ lf. grind (m.4, lf) ) in
+          ih (q ∷ inf) (m.0 ∷ σ) b r v e2 (tok, ok) m.5
+        | inr n0 ↦
+          let li : sse.linfo st ds g l u b ≡ none = grind (cl.1, n0) in
+          absurd (grind (sym (ap F li) ∙ e))
+      ]
+    | inr n0 ↦
+      let li : sse.linfo st ds g l u b ≡ none = grind (n0) in
+      absurd (grind (sym (ap F li) ∙ e))
+  ]
+lrun-node-ok st ds g ρ f ih inf σ h r v n at e ok m =
+  let rr : r ≡ (inf, h, suc f) = grind (e) in
+  subst (λ r2. (σ2 : List ℕ) × InfOk st ds σ2 r2.0 × memG r2.2 st ds g ρ σ2 v r2.1) (sym rr)
+    (σ, ok, subst (λ T. T) (sym (mem-unf f st ds g ρ σ v h n at)) m)
+
+pub lrun-ok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (f : ℕ) → LRunOk st ds g ρ f
+lrun-ok st ds g ρ zero inf σ h r v e ok m = absurd m
+lrun-ok st ds g ρ (suc f) inf σ h r v e ok m =
+  let F : Option gstore-GNode → Option (List sse.LInfo × ℕ × ℕ) =
+    λ o. elim o [ | some n ↦ sse.lrun_node (λ i2 h2. sse.lrun f st ds g i2 h2) st ds g f inf h n | none ↦ none ] in
+  elim (dec_opt (get_elem? g h)) [
+    | inl y ↦
+      lrun-node-ok st ds g ρ f (lrun-ok st ds g ρ f) inf σ h r v y.0 y.1 (sym (ap F y.1) ∙ e) ok
+        (subst (λ T. T) (mem-unf f st ds g ρ σ v h y.0 y.1) m)
+    | inr n0 ↦ absurd (mem-none f st ds g ρ σ v h n0 m)
+  ]
+
+-- ---- The right run: each right binder given its left binder's value
+
+abbrev pub RRunOk : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → List sse.LInfo → List ℕ → ℕ → ℕ → ℕ → Type 0
+RRunOk st ds g ρ inf σa fa A f = (cs mp σb : List ℕ) (h : ℕ) → sse.rrun f fa st ds g inf cs A mp h ≡ true → Maps σa σb mp
+  → (v : Value) → valid ds v ≡ true → memG fa st ds g ρ σa v A → memG f st ds g ρ σb v h
+
+-- What `takes` checked.
+pub takes-parts : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (inf : List sse.LInfo) (i l u b : ℕ)
+    → sse.takes st ds g inf i l u b ≡ true
+    → (q : sse.LInfo) × (get_elem? inf i ≡ some q) × (cl : ℕ) × (sse.closed_of g l ≡ some cl) × (cu : ℕ) × (sse.closed_of g u ≡ some cu)
+      × (is_sub st ds cl q.0 ≡ true) × (is_sub st ds q.1 cu ≡ true) × ((not (diagonal g b && leaf_lb st ds g l) || q.2) ≡ true)
+takes-parts st ds g inf i l u b e = elim (dec_opt (get_elem? inf i)) [
+  | inl q ↦ elim (dec_opt (sse.closed_of g l)) [
+      | inl cl ↦ elim (dec_opt (sse.closed_of g u)) [
+          | inl cu ↦
+            let all : (is_sub st ds cl.0 q.0.0 && is_sub st ds q.0.1 cu.0 && (not (diagonal g b && leaf_lb st ds g l) || q.0.2)) ≡ true =
+              grind (e, q.1, cl.1, cu.1) in
+            (q.0, q.1, cl.0, cl.1, cu.0, cu.1, grind (all), grind (all), grind (all))
+          | inr n0 ↦ absurd (grind (e, q.1, cl.1, n0))
+        ]
+      | inr n0 ↦ absurd (grind (e, q.1, n0))
+    ]
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+
+pub rrun-node-ok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (inf : List sse.LInfo) (σa : List ℕ)
+    (fa A : ℕ) → WellFormed st → DeclsOk ds → DeclaredIn st ds → InfOk st ds σa inf → (f : ℕ) → RRunOk st ds g ρ inf σa fa A f
+    → (cs mp σb : List ℕ) (h : ℕ) (n : gstore-GNode) → get_elem? g h ≡ some n
+    → sse.rrun_node (λ mp2 h2. sse.rrun f fa st ds g inf (sse.tail0 cs) A mp2 h2) f fa st ds g inf (sse.head0 cs) A mp h n ≡ true
+    → Maps σa σb mp → (v : Value) → valid ds v ≡ true → memG fa st ds g ρ σa v A → memG (suc f) st ds g ρ σb v h
+rrun-node-ok st ds g ρ inf σa fa A wf ok dc iok zero ih cs mp σb h (All x l u b) at e mm v vv ma = absurd (grind (e))
+rrun-node-ok st ds g ρ inf σa fa A wf ok dc iok (suc f) ih cs mp σb h (All x l u b) at e mm v vv ma =
+  let i = sse.head0 cs in
+  let tk : sse.takes st ds g inf i l u b ≡ true =
+    and-l (sse.takes st ds g inf i l u b) (sse.rrun (suc f) fa st ds g inf (sse.tail0 cs) A (i ∷ mp) b) e in
+  let rest : sse.rrun (suc f) fa st ds g inf (sse.tail0 cs) A (i ∷ mp) b ≡ true =
+    and-r (sse.takes st ds g inf i l u b) (sse.rrun (suc f) fa st ds g inf (sse.tail0 cs) A (i ∷ mp) b) e in
+  let p = takes-parts st ds g inf i l u b tk in
+  let tv = inf-at st ds σa inf i p.0 iok p.1 in
+  let t = tv.0 in
+  let tok = tv.2 in
+  let dg : diag_ok st ds g b l t ≡ true = elim (dec p.0.2) [
+    | inl y ↦ let lf : is_leaf st ds t ≡ true = tok.3 y in grind (lf)
+    | inr n0 ↦ grind (p.8, n0)
+  ] in
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG (suc f) st ds g ρ s w k in
+  let ia : in_all M st ds g σb v l u b =
+    ( t, tok.0
+    , λ w vw ml. tok.1 w vw (is_sub-sound st ds p.2 p.0.0 wf ok dc p.6 w vw (subst (λ T. T) (mem-closed f st ds g ρ σb w l p.2 p.3) ml))
+    , λ w vw mt. subst (λ T. T) (sym (mem-closed f st ds g ρ σb w u p.4 p.5)) (is_sub-sound st ds p.0.1 p.4 wf ok dc p.7 w vw (tok.2 w vw mt))
+    , dg
+    , ih (sse.tail0 cs) (i ∷ mp) (t ∷ σb) b rest (maps-push σa σb mp i t tv.1 mm) v vv ma ) in
+  subst (λ T. T) (sym (mem-unf (suc f) st ds g ρ σb v h (All x l u b) at)) ia
+rrun-node-ok st ds g ρ inf σa fa A wf ok dc iok f ih cs mp σb h n at e mm v vv ma =
+  bcheck-sound st ds g ρ σa σb mp wf ok dc mm 4096 fa (suc f) A h e v vv ma
+
+pub rrun-ok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (inf : List sse.LInfo) (σa : List ℕ)
+    (fa A : ℕ) → WellFormed st → DeclsOk ds → DeclaredIn st ds → InfOk st ds σa inf → (f : ℕ) → RRunOk st ds g ρ inf σa fa A f
+rrun-ok st ds g ρ inf σa fa A wf ok dc iok zero cs mp σb h e mm v vv ma = absurd (grind (e))
+rrun-ok st ds g ρ inf σa fa A wf ok dc iok (suc f) cs mp σb h e mm v vv ma =
+  let F : Option gstore-GNode → Bool = λ o. elim o [
+    | some n ↦ sse.rrun_node (λ mp2 h2. sse.rrun f fa st ds g inf (sse.tail0 cs) A mp2 h2) f fa st ds g inf (sse.head0 cs) A mp h n
+    | none ↦ false ] in
+  elim (dec_opt (get_elem? g h)) [
+    | inl y ↦
+      rrun-node-ok st ds g ρ inf σa fa A wf ok dc iok f (rrun-ok st ds g ρ inf σa fa A wf ok dc iok f) cs mp σb h y.0 y.1
+        (sym (ap F y.1) ∙ e) mm v vv ma
+    | inr n0 ↦ absurd (grind (sym (ap F n0) ∙ e))
+  ]
+
+-- ---- `rename` is sound
+
+-- Some choices pass `rrun`.
+pub rename_at-found : (k : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (inf : List sse.LInfo) (fa A : ℕ) (ar : List ℕ)
+    (b : ℕ) (cs : List ℕ) → sse.rename_at k st ds g inf fa A ar b cs ≡ true
+    → (cs2 : List ℕ) × (sse.rrun (length g) fa st ds g inf cs2 A [] b ≡ true)
+rename_at-found zero st ds g inf fa A ar b cs e = absurd (grind (e))
+rename_at-found (suc k) st ds g inf fa A ar b cs e = elim (dec (sse.rrun (length g) fa st ds g inf cs A [] b)) [
+  | inl y ↦ (cs, y)
+  | inr n0 ↦
+    let F : Option (List ℕ) → Bool = λ o. elim o [ | some cs2 ↦ sse.rename_at k st ds g inf fa A ar b cs2 | none ↦ false ] in
+    let more : F (sse.next_at cs ar) ≡ true = grind (e, n0) in
+    elim (dec_opt (sse.next_at cs ar)) [
+      | inl c ↦ rename_at-found k st ds g inf fa A ar b c.0 (sym (ap F c.1) ∙ more)
+      | inr c ↦ absurd (grind (sym (ap F c) ∙ more))
+    ]
+]
+
+-- Where `rename` says yes, every value of `a` is one of `b`.
+pub rename-ok : (budget : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ)
+    → sse.rename budget st ds g a b ≡ true → WellFormed st → DeclsOk ds → DeclaredIn st ds → sse.subGo st ds g ρ a b
+rename-ok budget st ds g ρ a b e wf ok dc v vv ma =
+  let F : Option (List sse.LInfo × ℕ × ℕ) → Bool = λ o. elim o [
+    | some r ↦ sse.rename_at budget st ds g r.0 r.2 r.1 (replicate (length (sm.peel (length g) g b).0) (length r.0)) b []
+    | none ↦ false ] in
+  elim (dec_opt (sse.lrun (length g) st ds g [] a)) [
+    | inl y ↦
+      let found = rename_at-found budget st ds g y.0.0 y.0.2 y.0.1 (replicate (length (sm.peel (length g) g b).0) (length y.0.0)) b []
+        (sym (ap F y.1) ∙ e) in
+      let lr = lrun-ok st ds g ρ (length g) [] [] a y.0 v y.1 tt ma in
+      rrun-ok st ds g ρ y.0.0 lr.0 y.0.2 y.0.1 wf ok dc lr.1 (length g) found.0 [] [] b found.1 (maps-nil lr.0) v vv lr.2
+    | inr n0 ↦ absurd (grind (sym (ap F n0) ∙ e))
+  ]
+
+-- ---- `search_open` keeps its promise
+
+pub rename-step-ok : (budget : ℕ) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ) (v : gsets-Verdict) (s : List Node)
+    → Keeps_open ds g ρ a b (v, s)
+    → Keeps_open ds g ρ a b (sse.go_on v s (λ s2. (cond (sse.rename budget s2 ds g a b) (Yes []) GaveUp, s2)))
+rename-step-ok budget ds g ρ a b GaveUp s k = elim (dec (sse.rename budget s ds g a b)) [
+  | inl y ↦
+    subst (λ c. Keeps_open ds g ρ a b (cond c (Yes []) GaveUp, s)) (sym y) (λ wf ok dc ui. rename-ok budget s ds g ρ a b y wf ok dc)
+  | inr n0 ↦ subst (λ c. Keeps_open ds g ρ a b (cond c (Yes []) GaveUp, s)) (sym n0) (gave_up-open ds g ρ a b s)
+]
+rename-step-ok budget ds g ρ a b v s k = k
+
+-- `search_open`'s verdict keeps its promise for the open `a`, in the store it leaves.
+pub search_open-ok : (budget : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ)
+    → Keeps_open ds g ρ a b (sse.search_open budget st ds g a b)
+search_open-ok budget st ds g ρ a b =
+  let r = sse.close_search budget st ds g a b in
+  rename-step-ok budget ds g ρ a b r.0 r.1 (close_search-ok budget st ds g ρ a b)

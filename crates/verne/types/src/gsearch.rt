@@ -8,10 +8,15 @@
 //! across them. Within a try, each choice of the closed `a`'s unions is interned and matched on the
 //! constraints so far (`left_at`); then one guess, checked against the whole `a`. Layer 3 (#1385): an
 //! open `a`, its run of ∀ binders closed by their upper bounds (`upper_at`, Julia's `subtype_left_var`
-//! S:1148), where that loses none of its values, and the closed result searched (`search_open`).
+//! S:1148), where that loses none of its values, and the closed result searched (`close_search`). Layer
+//! 4a (#1386): both sides open, where the closing gives up, each right binder takes a left binder
+//! (`rename`, Julia's `var_lt`/`var_gt` S:3090), and the bodies are compared under that map (`bcheck`).
+//! `search_open` tries layer 3, then 4a.
 
 use crate::gmatch::{copy_param, fresh, match_at, peel, values};
-use crate::gsets::{close_at, diagonal, occurs, put_a, tcov, tfree, try_env, Put, Verdict};
+use crate::gsets::{close_at, diagonal, leaf_lb, occurs, put_a, tcov, tfree, try_env, Put, Verdict};
+use crate::gstore::GArg;
+use crate::subtype::is_subtype;
 use crate::gstore::{copy_store, put_g, GNode};
 use crate::meet::copy_node;
 use crate::{Decl, Node, Param};
@@ -19,6 +24,9 @@ use crate::{Decl, Node, Param};
 ghost { use Rattle.types.specs.GSearch as sse };
 ghost { use Rattle.types.specs.GStore as sgst };
 ghost { from Rattle.facts.specs.Lemmas.State use each };
+ghost { from Rattle.types.specs.Order use all_by };
+ghost { from Rattle.types.specs.Kinds use any_by };
+ghost { from native.List use replicate };
 
 /// The most tries a search makes before it gives up (`sse.search`'s budget).
 pub const SEARCH_BUDGET: usize = 256;
@@ -447,13 +455,13 @@ fn diag_run(f: usize, g: &[GNode], h: u32) -> bool
     }
 }
 
-/// Whether open `a` is below `b` (`sse.search_open`): `a`'s run of ∀ binders closed by their upper
-/// bounds (`upper_at`, interned), then `search`. A `Yes` keeps its promise for the open `a`
-/// (`lgup.search_open-ok`): closing loses none of `a`'s values. It gives up where the closing stops (a
+/// Whether open `a` is below `b` by its upper bounds (`sse.close_search`): `a`'s run of ∀ binders closed
+/// by their upper bounds (`upper_at`, interned), then `search`. A `Yes` keeps its promise for the open `a`
+/// (`lgup.close_search-ok`): closing loses none of `a`'s values. It gives up where the closing stops (a
 /// binder that occurs invariantly with bounds that differ, or a part with no Stage A type) and where
 /// the search does, and never says `No`.
-pub fn search_open(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
-    ensures { (result, store.new) ≡ sse.search_open 256 store.old ds.now g.now a b }
+fn close_search(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sse.close_search 256 store.old ds.now g.now a b }
 {
     if is_all(g, a) & diag_run(g.len(), g, b) {
         return Verdict::GaveUp;
@@ -465,6 +473,405 @@ pub fn search_open(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u
             confirm(ds, g, a, c, v, store)
         }
         None => Verdict::GaveUp,
+    }
+}
+
+// ---- Both sides open: a right binder takes a left binder (layer 4a, #1386)
+
+/// The handle of a closed node (`sse.closed_of`).
+fn closed_of(g: &[GNode], h: u32) -> Option<u32>
+    ensures { result ≡ sse.closed_of g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::Closed(c) => Some(*c),
+        _ => None,
+    }
+}
+
+/// A binder's facts from its bounds and body (`sse.linfo`): its closed bounds and whether it takes only
+/// leaves; None where a bound isn't closed.
+fn linfo(store: &[Node], ds: &[Decl], g: &[GNode], l: u32, u: u32, b: u32) -> Option<(u32, u32, bool)>
+    ensures { result ≡ sse.linfo store.now ds.now g.now l u b }
+{
+    match closed_of(g, l) {
+        Some(cl) => match closed_of(g, u) {
+            Some(cu) => Some((cl, cu, diagonal(g, b) & leaf_lb(store, ds, g, l))),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// The left run from `h`, at fuel `f`, its binders' facts pushed onto `inf` (`sse.lrun`): the facts, the
+/// body and its fuel. None where a bound isn't closed.
+fn lrun(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], inf: Vec<(u32, u32, bool)>, h: u32) -> Option<(Vec<(u32, u32, bool)>, u32, usize)>
+    ensures { result ≡ sse.lrun f store.now ds.now g.now inf h }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::All(_, l, u, b) => {
+            if k == 0 {
+                return None;
+            }
+            match linfo(store, ds, g, *l, *u, *b) {
+                Some(q) => {
+                    let mut inner = inf;
+                    inner.insert(0, q);
+                    lrun(k, store, ds, g, inner, *b)
+                }
+                None => None,
+            }
+        }
+        _ => Some((inf, h, f)),
+    }
+}
+
+/// A right binder `k` read as left binder `i` (`sse.same_var`).
+fn same_var(mp: &[usize], i: u32, k: u32) -> bool
+    ensures { result ≡ sse.same_var mp.now i k }
+{
+    let kk = k as usize;
+    if kk < mp.len() {
+        mp[kk] == i as usize
+    } else {
+        false
+    }
+}
+
+/// Parameters equal under the map (`sse.eq_args` with `eqc`).
+fn eq_args(fa: usize, fb: usize, g: &[GNode], mp: &[usize], xs: &[GArg], ys: &[GArg]) -> bool
+    ensures { result ≡ sse.eq_args (λ x y. sse.eqc fa fb g.now mp.now x y) xs.now ys.now }
+{
+    if xs.len() != ys.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < xs.len() {
+        let ok = match &xs[i] {
+            GArg::GTy(x) => match &ys[i] {
+                GArg::GTy(y) => eqc(fa, fb, g, mp, *x, *y),
+                _ => false,
+            },
+            GArg::GInt(a) => match &ys[i] {
+                GArg::GInt(b) => *a == *b,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Two lists equal pairwise under the map (`sse.all2` of `eqc`).
+fn eq_list(fa: usize, fb: usize, g: &[GNode], mp: &[usize], xs: &[u32], ys: &[u32]) -> bool
+    ensures { result ≡ sse.all2 (λ x y. sse.eqc fa fb g.now mp.now x y) xs.now ys.now }
+{
+    if xs.len() != ys.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if !eqc(fa, fb, g, mp, xs[i], ys[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `x` and `y` equal under the map, read at fuels `fa` and `fb` (`sse.eqc`).
+fn eqc(fa: usize, fb: usize, g: &[GNode], mp: &[usize], x: u32, y: u32) -> bool
+    ensures { result ≡ sse.eqc fa fb g.now mp.now x y }
+{
+    if fa == 0 {
+        return false;
+    }
+    if fb == 0 {
+        return false;
+    }
+    let (i, j) = (x as usize, y as usize);
+    if i >= g.len() {
+        return false;
+    }
+    if j >= g.len() {
+        return false;
+    }
+    let (pa, pb) = (fa - 1, fb - 1);
+    match &g[i] {
+        GNode::BVar(a) => match &g[j] {
+            GNode::BVar(b) => same_var(mp, *a, *b),
+            _ => false,
+        },
+        GNode::Closed(c) => match &g[j] {
+            GNode::Closed(d) => *c == *d,
+            _ => false,
+        },
+        GNode::App(w, xs) => match &g[j] {
+            GNode::App(w2, ys) => (*w == *w2) && eq_args(pa, pb, g, mp, xs, ys),
+            _ => false,
+        },
+        GNode::GUnion(xs) => match &g[j] {
+            GNode::GUnion(ys) => eq_list(pa, pb, g, mp, xs, ys),
+            _ => false,
+        },
+        GNode::GTuple(xs) => match &g[j] {
+            GNode::GTuple(ys) => eq_list(pa, pb, g, mp, xs, ys),
+            _ => false,
+        },
+        GNode::GVararg(xs, t) => match &g[j] {
+            GNode::GVararg(ys, r) => eq_list(pa, pb, g, mp, xs, ys) && eqc(pa, pb, g, mp, *t, *r),
+            _ => false,
+        },
+        GNode::GTypeOf(a) => match &g[j] {
+            GNode::GTypeOf(b) => eqc(pa, pb, g, mp, *a, *b),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Each of `xs` below `y` (`all_by` of `sse.bcheck`).
+fn all_left(n: usize, fa: usize, fb: usize, store: &[Node], ds: &[Decl], g: &[GNode], mp: &[usize], xs: &[u32], y: u32) -> bool
+    ensures { result ≡ all_by (λ k. sse.bcheck n fa fb store.now ds.now g.now mp.now k y) xs.now }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if !bcheck(n, fa, fb, store, ds, g, mp, xs[i], y) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `x` below some of `ys` (`any_by` of `sse.bcheck`).
+fn any_right(n: usize, fa: usize, fb: usize, store: &[Node], ds: &[Decl], g: &[GNode], mp: &[usize], x: u32, ys: &[u32]) -> bool
+    ensures { result ≡ any_by (λ k. sse.bcheck n fa fb store.now ds.now g.now mp.now x k) ys.now }
+{
+    let mut i: usize = 0;
+    while i < ys.len() {
+        if bcheck(n, fa, fb, store, ds, g, mp, x, ys[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Each of `xs` below its partner in `ys` (`sse.all2` of `sse.bcheck`).
+fn all2_sub(n: usize, fa: usize, fb: usize, store: &[Node], ds: &[Decl], g: &[GNode], mp: &[usize], xs: &[u32], ys: &[u32]) -> bool
+    ensures { result ≡ sse.all2 (λ x y. sse.bcheck n fa fb store.now ds.now g.now mp.now x y) xs.now ys.now }
+{
+    if xs.len() != ys.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if !bcheck(n, fa, fb, store, ds, g, mp, xs[i], ys[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Two nodes, neither a union, the left below the right under the map (`sse.sub_pair`), parts checked
+/// by `bcheck` in `n` steps at fuels `fa` and `fb`.
+fn sub_pair(n: usize, fa: usize, fb: usize, store: &[Node], ds: &[Decl], g: &[GNode], mp: &[usize], nx: &GNode, ny: &GNode) -> bool
+    ensures { result ≡ sse.sub_pair (λ x y. sse.bcheck n fa fb store.now ds.now g.now mp.now x y) (λ x y. sse.eqc fa fb g.now mp.now x y) store.now ds.now mp.now nx.now ny.now }
+{
+    match nx {
+        GNode::BVar(a) => match ny {
+            GNode::BVar(b) => same_var(mp, *a, *b),
+            _ => false,
+        },
+        GNode::Closed(c) => match ny {
+            GNode::Closed(d) => is_subtype(store, ds, *c, *d),
+            _ => false,
+        },
+        GNode::App(w, xs) => match ny {
+            GNode::App(w2, ys) => (*w == *w2) && eq_args(fa, fb, g, mp, xs, ys),
+            _ => false,
+        },
+        GNode::GTuple(xs) => match ny {
+            GNode::GTuple(ys) => all2_sub(n, fa, fb, store, ds, g, mp, xs, ys),
+            _ => false,
+        },
+        GNode::GVararg(xs, t) => match ny {
+            GNode::GVararg(ys, r) => all2_sub(n, fa, fb, store, ds, g, mp, xs, ys) && bcheck(n, fa, fb, store, ds, g, mp, *t, *r),
+            _ => false,
+        },
+        GNode::GTypeOf(a) => match ny {
+            GNode::GTypeOf(b) => eqc(fa, fb, g, mp, *a, *b),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `x` below `y` under the map, in at most `n` steps, read at fuels `fa` and `fb` (`sse.bcheck`): a union
+/// on the left by each member, then one on the right by some member, then `sub_pair`.
+fn bcheck(n: usize, fa: usize, fb: usize, store: &[Node], ds: &[Decl], g: &[GNode], mp: &[usize], x: u32, y: u32) -> bool
+    ensures { result ≡ sse.bcheck n fa fb store.now ds.now g.now mp.now x y }
+{
+    if n == 0 {
+        return false;
+    }
+    if fa == 0 {
+        return false;
+    }
+    if fb == 0 {
+        return false;
+    }
+    let (i, j) = (x as usize, y as usize);
+    if i >= g.len() {
+        return false;
+    }
+    if j >= g.len() {
+        return false;
+    }
+    let (k, pa, pb) = (n - 1, fa - 1, fb - 1);
+    let (nx, ny) = (&g[i], &g[j]);
+    match nx {
+        GNode::GUnion(xs) => all_left(k, pa, fb, store, ds, g, mp, xs, y),
+        _ => match ny {
+            GNode::GUnion(ys) => any_right(k, fa, pb, store, ds, g, mp, x, ys),
+            _ => sub_pair(k, pa, pb, store, ds, g, mp, nx, ny),
+        },
+    }
+}
+
+/// Whether a right binder with bounds `l`, `u` and body `b` may take left binder `c` (`sse.takes`).
+fn takes(store: &[Node], ds: &[Decl], g: &[GNode], inf: &[(u32, u32, bool)], c: usize, l: u32, u: u32, b: u32) -> bool
+    ensures { result ≡ sse.takes store.now ds.now g.now inf.now c l u b }
+{
+    if c >= inf.len() {
+        return false;
+    }
+    let q = inf[c];
+    match closed_of(g, l) {
+        Some(cl) => match closed_of(g, u) {
+            Some(cu) => is_subtype(store, ds, cl, q.0) & is_subtype(store, ds, q.1, cu) & (!(diagonal(g, b) & leaf_lb(store, ds, g, l)) | q.2),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// The right run from `h`, at fuel `f`, its binders given left binders by the choices `cs` in order
+/// (`sse.rrun`): each right binder takes its left binder (`takes`); then the right body holds the left
+/// body `a` (read at fuel `fa`) under the map `mp`.
+fn rrun(f: usize, fa: usize, store: &[Node], ds: &[Decl], g: &[GNode], inf: &[(u32, u32, bool)], cs: &[usize], a: u32, mp: &[usize], h: u32) -> bool
+    ensures { result ≡ sse.rrun f fa store.now ds.now g.now inf.now cs.now a mp.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let j = h as usize;
+    if j >= g.len() {
+        return false;
+    }
+    let k = f - 1;
+    let (c, more): (usize, &[usize]) = match cs.split_first() {
+        Some((c0, r)) => (*c0, r),
+        None => (0, cs),
+    };
+    match &g[j] {
+        GNode::All(_, l, u, b) => {
+            if k == 0 {
+                return false;
+            }
+            if !takes(store, ds, g, inf, c, *l, *u, *b) {
+                return false;
+            }
+            let mut inner: Vec<usize> = Vec::new();
+            inner.push(c);
+            inner.extend_from_slice(mp);
+            rrun(k, fa, store, ds, g, inf, more, a, &inner, *b)
+        }
+        _ => bcheck(4096, fa, f, store, ds, g, mp, a, h),
+    }
+}
+
+/// Tries from the choices `cs`, at most `k` (`sse.rename_at`): the first that `rrun` passes.
+fn rename_at(k: usize, store: &[Node], ds: &[Decl], g: &[GNode], inf: &[(u32, u32, bool)], fa: usize, a: u32, ar: &[usize], b: u32, cs: &[usize]) -> bool
+    ensures { result ≡ sse.rename_at k store.now ds.now g.now inf.now fa a ar.now b cs.now }
+{
+    if k == 0 {
+        return false;
+    }
+    let none: Vec<usize> = Vec::new();
+    if rrun(g.len(), fa, store, ds, g, inf, cs, a, &none, b) {
+        return true;
+    }
+    match next_at(cs, ar) {
+        Some(cs2) => rename_at(k - 1, store, ds, g, inf, fa, a, ar, b, &cs2),
+        None => false,
+    }
+}
+
+/// `m` copies of `x`.
+fn copies(m: usize, x: usize) -> Vec<usize>
+    ensures { result ≡ replicate m x }
+{
+    let mut out: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < m {
+        out.push(x);
+        i += 1;
+    }
+    out
+}
+
+/// Whether open `a` is below `b` by renaming (`sse.rename`): `a`'s run of ∀ binders kept, each of `b`'s
+/// binders given one of them, at most `SEARCH_BUDGET` tries. Where it says yes, `a <: b`
+/// (`lgre.rename-ok`).
+fn rename(store: &[Node], ds: &[Decl], g: &[GNode], a: u32, b: u32) -> bool
+    ensures { result ≡ sse.rename 256 store.now ds.now g.now a b }
+{
+    let none: Vec<(u32, u32, bool)> = Vec::new();
+    match lrun(g.len(), store, ds, g, none, a) {
+        Some((inf, body, fa)) => {
+            let mut ls: Vec<u32> = Vec::new();
+            let _ = peel(g.len(), g, b, &mut ls);
+            let ar = copies(ls.len(), inf.len());
+            let none2: Vec<usize> = Vec::new();
+            rename_at(SEARCH_BUDGET, store, ds, g, &inf, fa, body, &ar, b, &none2)
+        }
+        None => false,
+    }
+}
+
+/// Whether open `a` is below `b` (`sse.search_open`): by its upper bounds (`close_search`, layer 3),
+/// and where that gives up, by renaming (`rename`, layer 4a): a right binder takes a left one. A `Yes`
+/// keeps its promise for the open `a` (`lgre.search_open-ok`); it never says `No`.
+pub fn search_open(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sse.search_open 256 store.old ds.now g.now a b }
+{
+    match close_search(store, ds, g, a, b) {
+        Verdict::GaveUp => {
+            if rename(store, ds, g, a, b) {
+                Verdict::Yes(Vec::new())
+            } else {
+                Verdict::GaveUp
+            }
+        }
+        other => other,
     }
 }
 
