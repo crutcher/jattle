@@ -29,7 +29,7 @@ process. Then it does the same with each amount of fuel from 0 to 79, so that a 
 |---|---|---|
 | Changed lines in `crates/` | 200–300 | 199 added in three source files, 21 removed |
 | The driver | 250–400 lines | 469, and 55 for the stack's measurement |
-| Cases right on both evaluators | all | all 19: nine from the model's Julia programs, ten more |
+| Cases right on both evaluators | all | all 19: eight from the model's Julia programs, eleven more |
 | `tests/conformance`, on both | no change | 387 runs of the binary, 0 differ |
 | The recursion's stack for each call | under 2.6 KB | 1,553 bytes, from 1,344 without the change |
 | `fib(27)` | at most 1.03 | **not measured:** the machine was busy |
@@ -108,6 +108,6 @@ them every root. New ones: `catch_in`, `raised`, `rethrow` and the four statemen
   ([julia/world7.jl](julia/world7.jl)).
 - Random programs. The fuel sweep is over 19 programs written by hand.
 
-The Julia programs for the model's nine cases are on `claude/rfc02-handlers-cbc824`, in
+The Julia programs for the model's eight cases are on `claude/rfc02-handlers-cbc824`, in
 `docs/frontier/reviews/02-handlers/julia`. [julia/](julia) has four more, run on rc1. In `store`, a constant refuses
 the value and not a typed global, which Verne doesn't have. `world, caught` prints 7 and not `typeof(e)`.
