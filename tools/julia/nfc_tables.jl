@@ -2,7 +2,7 @@
 # utf8proc has it: combining classes, canonical decompositions (but the Hangul syllables, which
 # decompose by arithmetic), and the compositions. Each table is checked against utf8proc's `normalize`.
 #
-#   julia --startup-file=no tools/julia/nfc_tables.jl
+#   tools/shell/julia_probe.sh tools/julia/nfc_tables.jl
 #
 # Run it under the reference Julia (tools/reference_julia) only, and check the result in.
 

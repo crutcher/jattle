@@ -2,7 +2,7 @@
 # one line for each token, with its kind, its length in bytes, and its operator precedence when it
 # has one (Julia 1.14's `op_precedence`, as `PREC_COMPARISON`; #366). The end marker is left out.
 #
-#   julia --startup-file=no tools/tokens.jl FILE
+#   ../../tools/shell/julia_probe.sh tools/tokens.jl FILE      (from tests/conformance, as regenerate.sh runs it)
 
 const Tokenize = Base.JuliaSyntax.Tokenize
 

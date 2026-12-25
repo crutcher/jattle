@@ -15,7 +15,7 @@ The trees are compared as tools/green.jl writes them, and the diagnostics by kin
 """
 import glob, os, random, re, subprocess, sys, tempfile
 
-from toolkit import JULIA, AnttError, antt_nf, first_difference, rattle_variants, require_reference_julia
+from toolkit import AnttError, antt_nf, first_difference, julia_command, rattle_variants, require_reference_julia
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LEXER = ROOT + "/bazel-bin/tests/conformance/lexer/lex_unproved"
@@ -197,7 +197,7 @@ def julia_parse(sources):
             paths.append(f"{d}/{i}.jl")
             open(paths[-1], "wb").write(source)
         open(f"{d}/dump.jl", "w").write(JULIA_DUMP)
-        out = subprocess.run([JULIA, "--startup-file=no", f"{d}/dump.jl", *paths], capture_output=True, check=True).stdout.decode()
+        out = subprocess.run(julia_command(f"{d}/dump.jl", *paths), capture_output=True, check=True).stdout.decode()
     results = []
     for block in out.split("\x1d\n")[:len(sources)]:
         lines = block.split("\n")

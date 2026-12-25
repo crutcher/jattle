@@ -30,7 +30,7 @@ import threading
 import time
 
 from toolkit import ROOT
-from toolkit import JULIA
+from toolkit import julia_command
 from crate_dirs import crate_path
 from jtree import COMPARISON, PREFIX, Node, atom, source, template
 # How long one case may take in Julia, in seconds, before the run stops as hung (the first case includes
@@ -2356,7 +2356,7 @@ def run_julia(crate, lines):
     if crate not in ORACLES:
         oracle = ROOT / "tools/julia/difftest/oracle.jl"
         table = ROOT / f"tools/julia/difftest/{crate}.jl"
-        ORACLES[crate] = subprocess.Popen([JULIA, "--startup-file=no", str(oracle), str(table)],
+        ORACLES[crate] = subprocess.Popen(julia_command(str(oracle), str(table)),
                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     julia = ORACLES[crate]
 

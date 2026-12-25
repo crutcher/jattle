@@ -1,7 +1,7 @@
 # Writes crates/verne/types/src/builtins.rt: Julia's builtin nominal types for M6's Stage A (#25), as
 # Julia itself declares them: each one's name, supertype, flags and size.
 #
-#   julia --startup-file=no tools/julia/builtin_types.jl
+#   tools/shell/julia_probe.sh tools/julia/builtin_types.jl
 #
 # Run it under the reference Julia (tools/reference_julia) only, and check the result in.
 

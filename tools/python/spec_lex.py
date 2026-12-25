@@ -14,7 +14,7 @@ suits large fuzzing runs.
 """
 import random, re, subprocess, sys, os, tempfile
 
-from toolkit import JULIA, AnttError, antt_nf, first_difference, rattle_variants, require_reference_julia
+from toolkit import AnttError, antt_nf, first_difference, julia_command, rattle_variants, require_reference_julia
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT + "/tests/conformance/lexer")
@@ -79,7 +79,7 @@ def julia_tokens(texts):
         for i, text in enumerate(texts):
             paths.append(f"{d}/{i}.jl"); open(paths[-1], "wb").write(bytes(text))
         open(f"{d}/dump.jl", "w").write(DUMP)
-        out = subprocess.run([JULIA, "--startup-file=no", f"{d}/dump.jl", *paths], capture_output=True, text=True)
+        out = subprocess.run(julia_command(f"{d}/dump.jl", *paths), capture_output=True, text=True)
         if out.returncode != 0:
             sys.exit("Julia's lexer failed:\n" + "\n".join(out.stderr.splitlines()[:12]))
     return [None if line == "CRASH" else [(a.split("\t")[0], int(a.split("\t")[1])) for a in line.split("\x1e") if a]
@@ -152,7 +152,7 @@ def compare_utf8(texts):
         for i, text in enumerate(texts):
             paths.append(f"{d}/{i}.bin"); open(paths[-1], "wb").write(bytes(text))
         open(f"{d}/chars.jl", "w").write(CHARS)
-        out = subprocess.run([JULIA, "--startup-file=no", f"{d}/chars.jl", *paths], capture_output=True, text=True, check=True)
+        out = subprocess.run(julia_command(f"{d}/chars.jl", *paths), capture_output=True, text=True, check=True)
     theirs = [[tuple(int(x) for x in a.split()) for a in line.split("\x1e") if a.strip()] for line in out.stdout.split("\n")[:len(texts)]]
     bad = 0
     for i, text in enumerate(texts):

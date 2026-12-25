@@ -26,7 +26,7 @@ The reference is a binary on a machine, run with fixed flags, not a version numb
 | Word size | 64-bit. Verne is 64-bit Julia on every host |
 | Machine | x86-64 with FMA (the reference machine is a Zen 3) |
 | Threads | One |
-| Command line | `julia -O1 --startup-file=no`, for every program the harness runs |
+| Command line | `julia -O1 --startup-file=no`, for every program the harness runs (`tools/reference_julia_flags`, read by every caller) |
 
 **Why `-O1`.** At `-O1`, `sum`, `prod`, `mapreduce` and user `@simd` loops over floats run their leaves
 in source order: the pairwise algorithm of `base/reduce.jl` as written. The default command line
@@ -36,7 +36,10 @@ corpus and printed the default's element type on all 352 of RFC 06's cases. `--c
 draft's flag, changed one program and one element type, and is not used.
 
 **The proviso.** `-O1` is in order only while the system image holds no compiled float `+` or `*`
-reduction. The harness checks that at each version bump with a probe, kept with the drift run.
+reduction. The harness checks that with a probe, `tools/julia/reduction_proviso.jl`: `regenerate.sh` runs it
+before it writes an expectation, and the bump playbook reruns it. It also checks that `sum`, `prod`,
+`mapreduce` and a user's `@simd` loop equal an in-order copy of `base/reduce.jl` on data where the orders
+differ; under the default `-O2` those checks fail.
 
 **Portability checks** run `-C x86-64` (a machine without FMA). Their differences from the reference
 are a known list, not failures.

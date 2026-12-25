@@ -2,7 +2,7 @@
 # lexer uses, as sorted ranges of code points, taken from Julia's own functions. And crates/util/unicode's
 # tables (RFC 09): Julia's `isprint` as runs over every code point, which `syntax`'s `repr` uses.
 #
-#   julia --startup-file=no tools/julia/unicode_tables.jl
+#   tools/shell/julia_probe.sh tools/julia/unicode_tables.jl
 #
 # Run it under the reference Julia (tools/reference_julia) only, and check the result in.
 

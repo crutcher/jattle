@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 from jtree import Leaf, Node, one_line, source
-from toolkit import JULIA, ROOT, julia_version, reference_julia
+from toolkit import JULIA, ROOT, julia_command, julia_version, reference_julia
 
 NAMES = ["a", "b", "x", "y", "z"]
 BINARY = ["+", "-", "*", "/", "%", "^", "&", "|", "÷", "⊻", "<<", ">>", ">>>", "//", ":"]
@@ -207,7 +207,7 @@ def main(argv=None):
         tree = gen.program()
         cases.append((tree, source(tree, gen.draw)))
     feed = "".join(src.encode().hex() + "\n" for _, src in cases)
-    out = subprocess.run([JULIA, "--startup-file=no", str(ROOT / "tools" / "julia" / "jtree_parse.jl")], input=feed,
+    out = subprocess.run(julia_command(str(ROOT / "tools" / "julia" / "jtree_parse.jl")), input=feed,
                          capture_output=True, text=True, check=True).stdout.splitlines()
     bad = [(t, s, got) for (t, s), got in zip(cases, out) if one_line(t) != got]
     print(f"jtree: {len(cases)} programs (seed {args.seed}): {len(cases) - len(bad)} read back as printed, {len(bad)} differ")
