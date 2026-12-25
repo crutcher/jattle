@@ -145,6 +145,8 @@ step "The tools' own tests pass"
 python3 -m unittest discover -s tools/python -p '*_test.py' > /tmp/py_tools.$$ 2>&1 || { tail -40 /tmp/py_tools.$$; rm -f /tmp/py_tools.$$; fail "a test of tools/ fails"; }
 tail -3 /tmp/py_tools.$$
 rm -f /tmp/py_tools.$$
+tools/shell/handoff_test.sh > /tmp/handoff_test.$$ 2>&1 || { cat /tmp/handoff_test.$$; rm -f /tmp/handoff_test.$$; fail "tools/shell/handoff_test.sh fails"; }
+rm -f /tmp/handoff_test.$$
 for known in tests/mutants/*.txt; do
   name=$(basename "$known" .txt)
   tools/python/mutants.py "$name" --check-known > /dev/null || fail "$known lists a mutant that the source no longer makes"

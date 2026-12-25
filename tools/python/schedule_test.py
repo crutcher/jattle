@@ -917,6 +917,34 @@ class HandoffTest(unittest.TestCase):
             schedule.show_parked(work, schedule.datetime.datetime(2027, 1, 3, tzinfo=schedule.datetime.timezone.utc))
         self.assertIn("(not in the project)", out.getvalue())
 
+    def test_sync_gives_a_handoff_label_its_status(self):
+        # handoff.sh's label-only fallback (#1461): a contributor's account labels its PRs, and sync
+        # sets the Status the account couldn't, adding a PR the project lacks.
+        prs = [(60, "napes", None, ["handoff"], "main", "x"),        # in the project, no Status
+               (61, "napes", "Backlog", ["handoff"], "main", "y"),   # triaged: left alone
+               (62, "napes", "Handoff", ["handoff"], "main", "z")]   # in step
+        fake, proj = self.use([(1, 10, "OPEN")], prs=prs)
+        repo = [self.pr(n, "main", h, labels=["handoff"], issue=f"C{n}") for n, h in ((60, "x"), (61, "y"), (62, "z"))]
+        repo += [self.pr(63, "main", "w", labels=["handoff"], issue="C63"),   # not in the project
+                 self.pr(64, "main", "v", issue="C64")]                       # not handed off
+        writes = fake.writes
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            plan = schedule.sync_handoff(proj, repo_prs=repo)
+        self.assertEqual([(c["number"], c["item"]) for c in plan], [(60, "I60"), (63, None)])
+        self.assertEqual(fake.writes, writes)  # a dry run
+        self.assertIn("#63: add to the project; Status -> Handoff", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.sync_handoff(proj, apply=True, repo_prs=repo)
+        self.assertEqual((fake.prs[0]["status"], fake.prs[1]["status"], fake.item(63)["status"]),
+                         ("Handoff", "Backlog", "Handoff"))
+        # Without a Handoff option, nothing is written.
+        schedule.graphql = fake = FakeProject([(1, 10, "OPEN")], statuses=FakeProject.QUEUE, prs=prs)
+        proj = schedule.project()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            schedule.sync_handoff(proj, apply=True, repo_prs=repo)
+        self.assertEqual(fake.writes, 0)
+        self.assertIn("no Handoff option", out.getvalue())
+
     def test_audit_flags_float_and_unhanded_prs(self):
         now = schedule.datetime.datetime(2027, 1, 20, tzinfo=schedule.datetime.timezone.utc)
         old, recent, main = "2027-01-05T00:00:00Z", "2027-01-18T00:00:00Z", "2027-01-19T00:00:00Z"
@@ -1073,6 +1101,12 @@ class ClaimGrammarTest(unittest.TestCase):
                          (True, [1501], [103]))
         self.assertEqual(schedule.settle([a, off, rec("claimed", "crutcher/a469d9", 104, at(400))], at(401))
                          ["holder"]["agent"], "napes/7f3a21")
+        # handoff.sh run without an agent: the hand-off names none, and hands off whichever claim holds it.
+        body = schedule.claim_line("handed off", None, prs=[1501, 1502])
+        self.assertEqual(body, "**Handed off** #1501, #1502")
+        anon = schedule.parse_comment(body, "napes", 102, at(5))
+        self.assertEqual((anon["kind"], anon["agent"], anon["prs"]), ("handed off", None, [1501, 1502]))
+        self.assertEqual(schedule.settle([a, anon], at(500))["holder"]["prs"], [1501, 1502])
 
     def test_identities_and_the_agent_field(self):
         self.assertEqual(schedule.identity("a469d9"), "crutcher/a469d9")

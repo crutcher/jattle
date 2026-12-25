@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Tests of tools/shell/handoff.sh against a fake `gh` on the PATH, without the network: the label-only
+# fallback for an account that can't write the schedule project (#1461), the `**Handed off**` comments,
+# and a second run posting nothing new. The presubmit's static checks run it.
+#
+#   tools/shell/handoff_test.sh
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/bin" "$WORK/comments"
+
+# The fake gh: answers what handoff.sh asks, already filtered as its --jq would be, and logs each call.
+# PRs: 1470 closes #1460 and names it; 1471 closes #1461 and names #1459 (an open issue) and #1470 (a
+# PR); 1472 closes #1461 and names #1300 (closed). FAKE_GH_EDIT_FAILS=1: `gh project item-edit` fails.
+cat > "$WORK/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+echo "gh $*" >> "$FAKE_GH/log"
+case "$1 $2" in
+  "project view") echo PVT_1 ;;
+  "project field-list") echo "F_status OPT_handoff" ;;
+  "project item-add") echo PVTI_1 ;;
+  "project item-edit")
+    if [ "${FAKE_GH_EDIT_FAILS:-}" = 1 ]; then echo "GraphQL: Resource not accessible by user" >&2; exit 1; fi ;;
+  "pr view")
+    case "$3" in
+      1470) printf '1470 https://github.com/crutcher/verne/pull/1470\n1460\nschedule.py: claims (#1460)\n' ;;
+      1471) printf '1471 https://github.com/crutcher/verne/pull/1471\n1461\nhandoff.sh (#1459 layer 2, on #1470)\n' ;;
+      1472) printf '1472 https://github.com/crutcher/verne/pull/1472\n1461\nmore of it (#1300)\n' ;;
+      *) echo "no PR $3" >&2; exit 1 ;;
+    esac ;;
+  *)
+    [ "$1" = api ] || { echo "fake gh: unexpected: $*" >&2; exit 3; }
+    shift
+    if [ "$1" = -X ]; then  # a write: a label, or a comment (its body after "body=")
+      case "$3" in
+        */labels) ;;
+        */comments) n=$(cut -d/ -f5 <<< "$3"); body=${5#body=}; printf '%s\n' "$body" >> "$FAKE_GH/comments/$n" ;;
+        *) echo "fake gh: unexpected write: $*" >&2; exit 3 ;;
+      esac
+    elif [ "$1" = user ]; then echo napes
+    elif [ "$1" = --paginate ]; then cat "$FAKE_GH/comments/$(cut -d/ -f5 <<< "$2")" 2> /dev/null || true
+    else
+      case "$1" in
+        */1459|*/1460|*/1461) echo open ;;
+        */1470) echo pr ;;
+        */1300) echo closed ;;
+        *) echo "fake gh: unexpected read: $*" >&2; exit 3 ;;
+      esac
+    fi ;;
+esac
+EOF
+chmod +x "$WORK/bin/gh"
+
+FAILED=0
+fail() { echo "FAIL: $*" >&2; FAILED=1; }
+expect_eq() { [ "$2" = "$3" ] || fail "$1: expected [$3], got [$2]"; }
+run() {  # run handoff.sh with the fake gh; stdout and stderr go to $WORK/out and $WORK/err
+  : > "$WORK/log"
+  PATH="$WORK/bin:$PATH" FAKE_GH="$WORK" HANDOFF_PAUSE=0 "$ROOT/tools/shell/handoff.sh" "$@" > "$WORK/out" 2> "$WORK/err"
+}
+comments() { cat "$WORK/comments/$1" 2> /dev/null || true; }
+
+# 1. An account without project access: the label alone, one clear note, and the comments.
+HANDOFF_FAKE_NO_PROJECT=1 run --agent 7f3a21 1470 1471 1472 || fail "the fallback run exits $?"
+expect_eq "labels" "$(grep -c 'api -X POST repos/crutcher/verne/issues/147[012]/labels -f labels\[\]=handoff' "$WORK/log")" 3
+grep -q '^gh project' "$WORK/log" && fail "the fallback called gh project: $(grep '^gh project' "$WORK/log")"
+expect_eq "fallback notes" "$(grep -c "can't write the schedule project" "$WORK/err")" 1
+grep -q 'HANDOFF_FAKE_NO_PROJECT=1' "$WORK/err" || fail "the note doesn't give gh's error: $(cat "$WORK/err")"
+grep -q 'schedule.py sync' "$WORK/err" || fail "the note doesn't say sync sets the Status: $(cat "$WORK/err")"
+expect_eq "outputs" "$(grep -c '(label only)$' "$WORK/out")" 3
+expect_eq "#1460" "$(comments 1460)" '**Handed off** #1470 by `napes/7f3a21`'
+expect_eq "#1461" "$(comments 1461)" '**Handed off** #1471, #1472 by `napes/7f3a21`'
+expect_eq "#1459" "$(comments 1459)" '**Handed off** #1471 by `napes/7f3a21`'
+expect_eq "#1470 (a PR)" "$(comments 1470)" ""
+expect_eq "#1300 (closed)" "$(comments 1300)" ""
+# The comment is schedule.py's form: its parser reads the hand-off of the right PRs, by the right agent.
+python3 - "$ROOT/tools/python" "$(comments 1461)" <<'PY' || fail "schedule.py doesn't parse the comment as a hand-off"
+import sys
+sys.path.insert(0, sys.argv[1])
+import schedule
+r = schedule.parse_comment(sys.argv[2], "napes", 1, None)
+assert (r["kind"], r["agent"], r["prs"]) == ("handed off", "napes/7f3a21", [1471, 1472]), r
+PY
+
+# 2. Run again: the label again, but no comment twice.
+HANDOFF_FAKE_NO_PROJECT=1 run --agent 7f3a21 1470 1471 1472 || fail "the second run exits $?"
+expect_eq "#1461 again" "$(comments 1461)" '**Handed off** #1471, #1472 by `napes/7f3a21`'
+grep -q 'already says' "$WORK/out" || fail "the second run doesn't say the comments are there"
+
+# 3. With project access: the label and Status Handoff, no note; without an agent, the comment names none.
+rm -f "$WORK/comments/"*
+run 1470 || fail "the project run exits $?"
+expect_eq "item-add" "$(grep -c '^gh project item-add 4 --owner crutcher --url https://github.com/crutcher/verne/pull/1470' "$WORK/log")" 1
+grep -q '^gh project item-edit --id PVTI_1 --project-id PVT_1 --field-id F_status --single-select-option-id OPT_handoff' \
+  "$WORK/log" || fail "Status isn't set to Handoff: $(grep item-edit "$WORK/log")"
+expect_eq "no note" "$(cat "$WORK/err")" ""
+expect_eq "#1460, no agent" "$(comments 1460)" '**Handed off** #1470'
+
+# 4. The project reads, but the write is refused: the same fallback, from the first refusal on.
+rm -f "$WORK/comments/"*
+FAKE_GH_EDIT_FAILS=1 run --agent napes/7f3a21 1470 1471 || fail "the refused run exits $?"
+expect_eq "refused notes" "$(grep -c "can't write the schedule project" "$WORK/err")" 1
+grep -q 'Resource not accessible' "$WORK/err" || fail "the note doesn't give gh's error: $(cat "$WORK/err")"
+expect_eq "item-edit tries" "$(grep -c '^gh project item-edit' "$WORK/log")" 1
+expect_eq "#1461 after a refusal" "$(comments 1461)" '**Handed off** #1471 by `napes/7f3a21`'
+
+# 5. No PR: the usage, exit 2.
+code=0; run || code=$?
+expect_eq "usage exit" "$code" 2
+grep -q 'handoff.sh \[--agent REF\] PR' "$WORK/err" || fail "no usage: $(cat "$WORK/err")"
+
+[ $FAILED = 0 ] || exit 1
+echo "handoff_test.sh: ok"
