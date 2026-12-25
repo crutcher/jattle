@@ -4,9 +4,11 @@
 """
 
 import os
+import inspect
 import random
 import re
 import stat
+import sys
 import tempfile
 import time
 import unittest
@@ -14,6 +16,8 @@ import unittest
 from crate_dirs import crate_dir
 
 import difftest
+import difftest_gens
+import difftest_split
 from difftest import W, Choices, gen_nat, shrink
 from jtree import Leaf, Node, one_line
 
@@ -142,25 +146,43 @@ class TablesTest(unittest.TestCase):
         numbers."""
         source = (crate_dir("nat") / "testing/src/lib.rt").read_text()
         const = lambda name: int(re.search(rf"pub const {name}: \w+ = (\d+);", source).group(1))
-        gen = (difftest.ROOT / "tools/python/difftest.py").read_text()
-        body = gen[gen.index("def gen_nat"):gen.index("def gen_word")]
+        body = inspect.getsource(difftest.gen_nat)
         self.assertIn(f"average = {const('LONG_AVERAGE_LIMBS')} if c.draw({const('LONG_ONE_IN') - 1}) == {const('LONG_ONE_IN') - 1} else {const('AVERAGE_LIMBS')}", body)
         self.assertIn(f"while k < {const('MAX_LIMBS')} and more(c, average)", body)
 
+
+
+class LayoutTest(unittest.TestCase):
+    """difftest_gens' layout (#1768; tools/python/difftest_split.py): a crate's module uses its own
+    names and common's, and each table has one entry a line."""
+
+    def test_the_layout_holds(self):
+        self.assertEqual(difftest_split.check(difftest_split.Layout()), [])
+
+    def test_every_crate_is_a_module_and_every_operand_a_generator(self):
+        self.assertEqual(list(difftest.CRATES), difftest_gens.MODULES[1:])
+        for crate, spec in difftest.CRATES.items():
+            for op, operands in spec["ops"].items():
+                for name in operands:
+                    self.assertIn(name, difftest.GENERATORS, f"{crate}'s {op}")
 
 
 class ProgramsTest(unittest.TestCase):
     """What the generators that build trees (#746) promise of their programs, read off the trees."""
 
     def trees(self, name, count=1500):
+        # A generator prints through its own module's `source` (difftest_gens, #1768): each is patched.
         made, printer = [], difftest.source
-        difftest.source = lambda tree, *draw: (made.append(tree) if draw else None, printer(tree, *draw))[1]
+        modules = [m for m in (sys.modules[f"difftest_gens.{n}"] for n in difftest_gens.MODULES) if hasattr(m, "source")]
+        for module in modules:
+            module.source = lambda tree, *draw: (made.append(tree) if draw else None, printer(tree, *draw))[1]
         try:
             rng = random.Random(1)
             for _ in range(count):
                 difftest.GENERATORS[name](Choices(rng=rng))
         finally:
-            difftest.source = printer
+            for module in modules:
+                module.source = printer
         self.assertEqual(len(made), count)
         return made
 

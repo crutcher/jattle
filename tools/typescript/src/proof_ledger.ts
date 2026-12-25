@@ -25,7 +25,7 @@
  *   theorem in its `.antt` files;
  * - `proved: `NAME`, assuming: TEXT`: the same, under assumptions given in words;
  * - `checked: `NAME` …`: a test function (`fn NAME`) in the crate or `tests/`, `difftest CRATE OP`, an
- *   operation of `tools/python/difftest.py`, a script under `tools/` that presubmit runs, or the path of
+ *   operation in `tools/python/difftest_gens/CRATE.py`'s `CRATE`, a script under `tools/` that presubmit runs, or the path of
  *   a script that an `sh_test` beside it runs;
  * - `proved: `marks``: the crate's root is `#![total]` and `#![never_panics]`, so the build proves that
  *   every function ends and never panics, but those that state an exemption (ADR 0004). Every crate's
@@ -298,8 +298,11 @@ export function checkExists(repo: Repo, crate: string | null, name: string): boo
   }
   const m = new RegExp(`^difftest ([^${SPACE.slice(1, -1)}]+) ([^${SPACE.slice(1, -1)}]+)$`, "u").exec(name);
   if (m) {
-    const text = readText(join(repo.root, "tools", "python", "difftest.py"));
-    return new RegExp(`"${esc(m[1] ?? "")}": \\{.*?"${esc(m[2] ?? "")}":`, "su").test(text);
+    // The crate's module of difftest's operations (#1768): the operation is named in its CRATE.
+    const module = join(repo.root, "tools", "python", "difftest_gens", `${m[1] ?? ""}.py`);
+    const text = isFile(module) ? readText(module) : "";
+    const at = text.indexOf("\nCRATE = ");
+    return at >= 0 && text.slice(at).includes(`"${m[2] ?? ""}"`);
   }
   const fn = new RegExp(`${B}fn ${esc(name)}${B}`, "u");
   const places = crate !== null ? [...repo.crateFiles(crate, [".rt"])] : [];
