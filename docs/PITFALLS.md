@@ -227,7 +227,7 @@ belongs to.
   `parents[3]` broke when its crate moved a level down (#785, spill 048).
 - **A new crate exists for the tools only once `git add`ed:** `crate_dirs` (Python and TypeScript) lists crates by
   `git ls-files`, so crate_docs, group_check, spec_check and lemmas don't see an unstaged one (spill 047).
-- **Moving crates:** `tools/python/move_crates.py` rewrites paths and links, but not the tools' tests'
+- **Moving crates:** `tools/typescript/src/move_crates.ts` rewrites paths and links, but not the tools' tests'
   sample layouts (data), and not a path written by depth; tests read real files through `crate_dirs`
   (#785, spill 046).
 - **A spec that imports a new crate needs that crate in `tools/shell/spec_check.sh`'s project**
