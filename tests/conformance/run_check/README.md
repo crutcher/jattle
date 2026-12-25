@@ -32,6 +32,9 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret` 
     unfused). Verne follows compiled code everywhere. So `intrinsics` calls each inside a function, its
     arguments from the top level so that none folds at compile time, and has the NaN edges;
     `intrinsics_top_level` calls them at top level only on values where both profiles agree.
+    `intrinsic_values` (#1607) has them as values: their type, printing, `===` and dispatch, and calls
+    through them, which Julia's interpreter runs; Verne refuses such a call where the profiles differ
+    (`unsupported/intrinsic_value_profile.jl`, `unsupported/intrinsic_value_muladd.jl`).
 
   The folder's default comparison modes are `paths merged` ([`compare_defaults.txt`](../compare_defaults.txt),
   #1535): the file's path written `FILE`, and, for a program that writes to stderr before it ends (one
