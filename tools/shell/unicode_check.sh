@@ -12,8 +12,8 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 # Every function both sides answer. A table that joins the crate joins this list.
 names=(isprint category isspace isletter isnumeric ispunct isassigned textwidth)
-target=//tests/drivers/unicode:unicode_driver_unproved
-driver=bazel-bin/tests/drivers/unicode/unicode_driver_unproved
+target=//tests/drivers/unicode:unicode_driver
+driver=bazel-bin/tests/drivers/unicode/unicode_driver
 if [ "${1:-}" != "--no-build" ]; then
   bazel build "$target" > /dev/null 2>&1 || { bazel build "$target"; exit 1; }
 fi

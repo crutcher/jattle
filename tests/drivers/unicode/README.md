@@ -1,16 +1,17 @@
-# unicode_driver_unproved: unicode's functions on code points, one at a time or all of them
+# unicode_driver: unicode's functions on code points, one at a time or all of them
 
 Runs [`unicode`](../../../crates/util/unicode)'s functions on code points read from standard input, for
 the comparisons with Julia: [`tools/shell/unicode_check.sh`](../../../tools/shell/unicode_check.sh), on
 every code point (#1452), and [`tools/python/difftest.py`](../../../tools/python/difftest.py) `unicode`,
-on generated ones. `unicode` is proved; this driver is unproved because it only reads and writes,
-through [`driver`](../../driver)'s IO and hex.
+on generated ones. It is proved, by the pattern of [`nat_driver`](../nat) (#1049, #1883): its answer
+to its input is total and never panics, and each one-code-point answer is `unicode`'s spec. Its IO is
+[`driver`](../../driver)'s, which is std's.
 
 ## Running it
 
 ```sh
-bazel build //tests/drivers/unicode:unicode_driver_unproved
-printf 'isspace 3000\ncategory 41\nruns isspace\n' | bazel-bin/tests/drivers/unicode/unicode_driver_unproved
+bazel build //tests/drivers/unicode:unicode_driver
+printf 'isspace 3000\ncategory 41\nruns isspace\n' | bazel-bin/tests/drivers/unicode/unicode_driver
 # 1
 # 1
 # 0 0
@@ -26,20 +27,33 @@ printf 'isspace 3000\ncategory 41\nruns isspace\n' | bazel-bin/tests/drivers/uni
   [`tools/julia/difftest/unicode.jl`](../../../tools/julia/difftest/unicode.jl). Lines of fewer than two
   words are skipped.
 - **Output, `NAME p`:** one line, `1` or `0` for a test, the number in hex for `category` (utf8proc's
-  code) and `textwidth`, `error` for `p` past 0x1fffff (no `Char` that isn't malformed has it), and
-  `unknown` for a name it doesn't know.
+  code) and `textwidth`, `error` for `p` past 0x1fffff (no `Char` that isn't malformed has it),
+  `unknown` for a name it doesn't know, and `malformed` for a `p` that isn't hex. As before, `p` is
+  read as the lowest 64 bits of its number.
 - **Output, `runs NAME`:** every run of the function's answers over the code points 0 to 0x1fffff, a line
   each, `start value` in hex, the first from 0, then `end`; `unknown` alone for a name it doesn't know.
   The Julia side writes the same from the reference Julia, so the two are compared byte for byte.
-- **Exit code:** 1 if reading or writing fails, and 0 otherwise. An operand that isn't hex stops it.
+- **Exit code:** 1 if reading or writing fails, and 0 otherwise.
 
 ## How it is checked
 
-- **Tests** (`src/tests.rt`): `main` is a thin host over `respond`, the driver's answer to its whole
-  input, and the tests check `respond` on known answers of Julia 1.14.0-rc1, one code point at a time
-  (past U+10FFFF and past 0x1fffff too) and as runs (`isspace`'s first and last), and on a name it
-  doesn't know.
-- **Unproved:** beyond those tests, only the comparisons check it.
+- **Proofs** (#1883): two claims, listed in [`PROOFS.md`](PROOFS.md).
+  - `respond`, the driver's answer to its whole input, is total and never panics: every slice of a line
+    is in bounds (`testfiles`' `Spans`, as the loop invariants in `proofs/Invariants.antt`), and the
+    walk over every code point ends. Before the proof, a code point that wasn't hex stopped the driver
+    with a panic; now it gives `malformed`.
+  - Each one-code-point answer is the one [`specs/Answer.antt`](specs/Answer.antt) gives
+    (`point_answer`'s contract): the named function's spec at the code point, in hex, or `unknown`.
+    `auto` proves it.
+  - `main` is the thin host at the system's edge (ADR 0002), accepted by inspection.
+- **Not proved:** what `runs` writes. It is total, but no spec says its lines are the runs of the
+  function's answers; `unicode_check.sh` compares them with Julia's, every code point. Nor which line
+  and words an answer is for: `testfiles`' `lines` and `words` promise only `Spans`.
+- **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
+  crates under `crates/` today (#1096).
+- **Tests** (`src/tests.rt`): the tests check `respond` on known answers of Julia 1.14.0-rc1, one code
+  point at a time (past U+10FFFF and past 0x1fffff too) and as runs (`isspace`'s first and last), on a
+  name it doesn't know, and on the edges the proof made total.
 - **Every code point:** `tools/shell/unicode_check.sh` builds the driver, runs `runs NAME` for every
   function through it and through `unicode.jl` under the reference Julia (`tools/reference_julia`, by
   `julia_probe.sh`), and requires the two to be the same; a difference names the function and the first
@@ -49,5 +63,5 @@ printf 'isspace 3000\ncategory 41\nruns isspace\n' | bazel-bin/tests/drivers/uni
   through the driver and Julia's oracle, one at a time, for regressions and a quick look; the presubmit
   runs it with the other crates'.
 - **The operation tables:** `tools/python/difftest_test.py` checks that the names this driver knows
-  (`op == b"..."`) are those of `difftest.py` and of `unicode.jl`, but `runs`, which is
+  (`is(op, b"...")`) are those of `difftest.py` and of `unicode.jl`, but `runs`, which is
   `unicode_check.sh`'s.
