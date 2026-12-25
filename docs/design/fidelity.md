@@ -290,17 +290,17 @@ made it. From 1.15 (JuliaLang/julia#65077) the seed is the module's hash, and th
 
 Verne tracks one Julia version at a time. No proof carries a version parameter.
 
-1. **A drift run,** weekly and before any bump: every conformance program and the difftests, against
-   the pinned release, the next release and the nightly. Its output is a list by expectation, not a
+1. **A drift run** (`tools/shell/drift.sh`), weekly and before any bump: every conformance program and
+   the difftests, against the pinned release, the next release and the nightly. Its output is a list by expectation, not a
    rewrite. It also catches the harness's own tools breaking on a new JuliaSyntax.
-2. **A ledger,** `docs/julia-versions.md`: one row per difference, with the program, the old and new
+2. **A ledger,** [`docs/julia-versions.md`](../julia-versions.md): one row per difference, with the program, the old and new
    output, the upstream change, the Verne files affected, and a class: intended, upstream bug, build,
    history, or harness.
 3. **A greppable tag** (`julia>=1.14`) on each spec definition whose behaviour is specific to the
-   version.
+   version. `tools/typescript/src/version_tags.ts` lists them, and presubmit checks them.
 4. **Version-tagged expectations** only for cases known ahead of time (`X.out@1.15`), named as profile
    expectations are.
-5. **The bump playbook:** regenerate the tables (the builtins table's, RFC 06's version rows); run
+5. **The bump playbook** ([`docs/julia-bump.md`](../julia-bump.md)): regenerate the tables (the builtins table's, RFC 06's version rows); run
    drift; triage into the ledger; rerun the fusion map, the reduction proviso and the build-id table;
    change specs one branch per layer, bottom-up, as #366 did; flip `tools/reference_julia`; delete
    superseded tags.
