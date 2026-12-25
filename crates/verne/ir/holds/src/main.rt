@@ -1,0 +1,145 @@
+//! Reads the methods that docs/frontier/reviews/02/choices/ir.jl says `ir` can hold, builds each as a `CodeInfo`,
+//! and writes `ok` or `ill-formed` for it, as `ir::well_formed` decides, and its name.
+
+use base::values::Value;
+use driver::{hex_bytes, lines, read_all, words, write_all};
+use ir::{well_formed, CodeInfo, Module, Operand, Rhs, Stmt, Target};
+
+fn number(w: &[u8]) -> u64 {
+    let mut n: u64 = 0;
+    for &c in w {
+        n = n * 10 + (c - b'0') as u64;
+    }
+    n
+}
+
+fn name(w: &[u8]) -> Vec<u8> {
+    if w == b"-" {
+        return Vec::new();
+    }
+    match hex_bytes(w) {
+        Some(b) => b,
+        None => panic!("a name isn't hex"),
+    }
+}
+
+/// A literal; a type, a function, a tuple or a struct's instance stands without its parts, which `well_formed` never reads.
+fn literal(w: &[u8]) -> Value {
+    match w[0] {
+        b'i' => Value::Int(number(&w[1..])),
+        b'b' => Value::Bool(w[1] == b'1'),
+        b'n' => Value::Nothing,
+        b'f' => Value::Float(f64::from_bits(number(&w[1..]))),
+        b'q' => Value::Str(Box::new(name(&w[1..]))),
+        b's' => Value::Symbol(Box::new(name(&w[1..]))),
+        b'c' => Value::Char(number(&w[1..]) as u32),
+        b'u' => Value::Tuple(Vec::new()),
+        b't' => Value::Type(0, Vec::new()),
+        b'g' => Value::Function(0, Vec::new()),
+        b'o' => Value::Instance(0, Box::new(Vec::new()), Box::new(Value::Tuple(Vec::new()))),
+        _ => panic!("a literal of no kind"),
+    }
+}
+
+fn operand(w: &[u8]) -> Operand {
+    match w[0] {
+        b'_' => Operand::Slot(number(&w[1..]) as usize),
+        b'%' => Operand::Ssa(number(&w[1..]) as usize),
+        b'M' => Operand::Global(Module::Main, name(&w[1..])),
+        b'B' => Operand::Global(Module::Base, name(&w[1..])),
+        b'C' => Operand::Global(Module::Core, name(&w[1..])),
+        b'L' => Operand::Literal(literal(&w[1..])),
+        _ => panic!("an operand of no kind"),
+    }
+}
+
+fn operands(line: &[u8], ws: &[(usize, usize)], k: usize) -> Vec<Operand> {
+    let mut out: Vec<Operand> = Vec::new();
+    for j in k..ws.len() {
+        out.push(operand(&line[ws[j].0..ws[j].1]));
+    }
+    out
+}
+
+fn stmt(line: &[u8], ws: &[(usize, usize)]) -> Stmt {
+    let w = |j: usize| &line[ws[j].0..ws[j].1];
+    let op = w(1);
+    if op == b"call" {
+        Stmt::Call(operands(line, ws, 2))
+    } else if op == b"atom" {
+        Stmt::Atom(operand(w(2)))
+    } else if op == b"new" {
+        Stmt::NewStruct(operands(line, ws, 2))
+    } else if op == b"assign" {
+        let t = Target::ToSlot(number(w(2)) as usize);
+        if w(3) == b"call" {
+            Stmt::Assign(t, Rhs::Call(operands(line, ws, 4)))
+        } else {
+            Stmt::Assign(t, Rhs::Atom(operand(w(4))))
+        }
+    } else if op == b"goto" {
+        Stmt::Goto(number(w(2)) as usize)
+    } else if op == b"ifnot" {
+        Stmt::GotoIfNot(operand(w(2)), number(w(3)) as usize)
+    } else if op == b"ret" {
+        Stmt::Ret(operand(w(2)))
+    } else if op == b"unreachable" {
+        Stmt::Unreachable
+    } else if op == b"newvar" {
+        Stmt::Newvar(number(w(2)) as usize)
+    } else if op == b"isdefined" {
+        Stmt::Isdefined(number(w(2)) as usize)
+    } else if op == b"latestworld" {
+        Stmt::LatestWorld
+    } else {
+        panic!("a statement of no kind")
+    }
+}
+
+fn close(ci: &mut Option<CodeInfo>, title: &[u8], out: &mut Vec<u8>) {
+    if let Some(c) = ci.take() {
+        out.extend_from_slice(if well_formed(&c) { b"ok " as &[u8] } else { b"ill-formed " as &[u8] });
+        out.extend_from_slice(title);
+        out.push(10);
+    }
+}
+
+fn respond(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut ci: Option<CodeInfo> = None;
+    let mut title: Vec<u8> = Vec::new();
+    for (start, end) in lines(src) {
+        let line = &src[start..end];
+        if line.is_empty() {
+            continue;
+        }
+        let ws = words(line);
+        if line[0] == b'K' {
+            close(&mut ci, &title, &mut out);
+            title = line[2..].to_vec();
+        } else if line[0] == b'C' {
+            let mut names: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..number(&line[ws[1].0..ws[1].1]) {
+                names.push(Vec::new());
+            }
+            let nargs = number(&line[ws[2].0..ws[2].1]) as usize;
+            ci = Some(CodeInfo { code: Vec::new(), slotnames: names, nargs, isva: line[ws[3].0] == b'1', site: None });
+        } else if line[0] == b'S' {
+            if let Some(c) = &mut ci {
+                c.code.push(stmt(line, &ws));
+            }
+        }
+    }
+    close(&mut ci, &title, &mut out);
+    out
+}
+
+fn main() -> u8 {
+    let Some(src) = read_all() else {
+        return 1
+    };
+    if write_all(&respond(&src)) {
+        return 0;
+    }
+    1
+}

@@ -1,0 +1,725 @@
+//! Recorded method choices, asked of the shipped `types` and `dispatch` (RFC 02's "recorded questions").
+//! Reads what docs/frontier/reviews/02/choices/export.jl wrote. For each choice it builds small stores and asks:
+//! does each candidate apply (`fast::is_subtype_fast` for a closed signature, `gsearch::search` and then
+//! `search_open` for one with variables), does one candidate beat the others (`dispatch::beats` for two closed
+//! signatures, `search_open` otherwise), and what does `dispatch::dispatch` say where the whole table is closed.
+//! Every decision is one of those functions'; this file has none of its own, but for `frag`, which reads
+//! whether a signature is in the fragment of `GComplete2.antt`'s theorem.
+
+use base::print::push_decimal;
+use dispatch::{beats, dispatch, Dispatched, Entry};
+use driver::{hex_bytes, lines, put_hex_bytes, read_all, words, write_all};
+use std::collections::HashMap;
+use types::fast::is_subtype_fast;
+use types::flags::{is_concrete, is_kind};
+use types::gmatch::sub_env;
+use types::gsearch::{search, search_open};
+use types::gsets::Verdict;
+use types::gstore::{intern_g, GArg, GNode};
+use types::premises::{bottom_alone, declared, decls_ok, one_inst, params_ok, premises_ok, sup_abstract, unions_canon, unique_insts};
+use types::show::show_type;
+use types::subtype::bound;
+use types::{builtins, intern, well_formed, Decl, Node, Param};
+
+/// An item's or a parameter's argument: a type by its item, or a value.
+#[derive(Drop)]
+enum Arg {
+    T(u32),
+    I(u64),
+    B(bool),
+    S(Vec<u8>),
+}
+
+/// An item of the export.
+#[derive(Drop)]
+enum Item {
+    Builtin(u32),
+    Declared { wrapper: u32, sup: Option<u32>, flags: u32, name: Vec<u8>, params: Vec<Arg> },
+    Any,
+    Bot,
+    Nom(u32),
+    Uni(Vec<u32>),
+    Tup(Vec<u32>),
+    Va(u32, Vec<u32>),
+    Tof(u32),
+    Egal(u32, u32),
+    Cl(u32),
+    App(u32, Vec<Arg>),
+    Bv(u32),
+    All(Vec<u8>, u32, u32, u32),
+    GUni(Vec<u32>),
+    GTup(Vec<u32>),
+    GVa(u32, Vec<u32>),
+    GTof(u32),
+}
+
+/// A signature or a call's type: closed, open, or one that Verne can't hold.
+#[derive(Clone, Copy, PartialEq, Drop)]
+enum Sig {
+    Closed(u32),
+    Open(u32),
+    Not,
+}
+
+/// The stores that one question is asked in.
+#[derive(Drop)]
+struct Local {
+    map: Vec<u32>,
+    touched: Vec<usize>,
+    store: Vec<Node>,
+    ds: Vec<Decl>,
+    g: Vec<GNode>,
+    base: usize,
+    /// Whether every declaration read so far is put in the stores of every question (a line `W` asks for it).
+    wide: bool,
+}
+
+fn number(w: &[u8]) -> u64 {
+    let mut n: u64 = 0;
+    for &c in w {
+        n = n * 10 + (c - b'0') as u64;
+    }
+    n
+}
+
+fn name(w: &[u8]) -> Vec<u8> {
+    if w == b"-" {
+        return Vec::new();
+    }
+    match hex_bytes(w) {
+        Some(b) => b,
+        None => panic!("a name isn't hex"),
+    }
+}
+
+fn arg(w: &[u8]) -> Arg {
+    match w[0] {
+        b't' => Arg::T(number(&w[1..]) as u32),
+        b'i' => Arg::I(number(&w[1..])),
+        b'b' => Arg::B(w[1] == b'1'),
+        _ => Arg::S(name(&w[1..])),
+    }
+}
+
+/// The numbers of the words from `k` on.
+fn nums(line: &[u8], ws: &[(usize, usize)], k: usize) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for j in k..ws.len() {
+        out.push(number(&line[ws[j].0..ws[j].1]) as u32);
+    }
+    out
+}
+
+fn args(line: &[u8], ws: &[(usize, usize)], k: usize) -> Vec<Arg> {
+    let mut out: Vec<Arg> = Vec::new();
+    for j in k..ws.len() {
+        out.push(arg(&line[ws[j].0..ws[j].1]));
+    }
+    out
+}
+
+fn item(line: &[u8], ws: &[(usize, usize)]) -> Item {
+    let w = |j: usize| &line[ws[j].0..ws[j].1];
+    let n = |j: usize| number(&line[ws[j].0..ws[j].1]) as u32;
+    let kind = line[0];
+    if kind == b'B' {
+        return Item::Builtin(n(1));
+    }
+    if kind == b'D' {
+        let sup = if w(2)[0] == b'-' { None } else { Some(n(2)) };
+        return Item::Declared { wrapper: n(1), sup, flags: n(3), name: name(w(4)), params: args(line, ws, 5) };
+    }
+    let op = w(1);
+    if kind == b'N' {
+        if op == b"any" {
+            Item::Any
+        } else if op == b"bot" {
+            Item::Bot
+        } else if op == b"nom" {
+            Item::Nom(n(2))
+        } else if op == b"uni" {
+            Item::Uni(nums(line, ws, 2))
+        } else if op == b"tup" {
+            Item::Tup(nums(line, ws, 2))
+        } else if op == b"va" {
+            Item::Va(n(2), nums(line, ws, 3))
+        } else if op == b"tof" {
+            Item::Tof(n(2))
+        } else {
+            Item::Egal(n(2), n(3))
+        }
+    } else if op == b"cl" {
+        Item::Cl(n(2))
+    } else if op == b"app" {
+        Item::App(n(2), args(line, ws, 3))
+    } else if op == b"bv" {
+        Item::Bv(n(2))
+    } else if op == b"all" {
+        Item::All(name(w(2)), n(3), n(4), n(5))
+    } else if op == b"uni" {
+        Item::GUni(nums(line, ws, 2))
+    } else if op == b"tup" {
+        Item::GTup(nums(line, ws, 2))
+    } else if op == b"va" {
+        Item::GVa(n(2), nums(line, ws, 3))
+    } else {
+        Item::GTof(n(2))
+    }
+}
+
+/// Forgets everything but the builtin declarations, and with `wide` puts all the others back.
+fn reset(l: &mut Local, items: &[Item]) {
+    for &t in &l.touched {
+        l.map[t] = 0;
+    }
+    l.touched.clear();
+    l.store.clear();
+    l.g.clear();
+    l.ds.truncate(l.base);
+    if l.wide {
+        for k in 0..items.len() {
+            if let Item::Declared { .. } = &items[k] {
+                let _ = put(l, items, k as u32);
+            }
+        }
+    }
+}
+
+fn put_all(l: &mut Local, items: &[Item], xs: &[u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for &x in xs {
+        out.push(put(l, items, x));
+    }
+    out
+}
+
+/// Item `i` in the local stores, its parts first: a declaration's index, or a node's handle.
+fn put(l: &mut Local, items: &[Item], i: u32) -> u32 {
+    let k = i as usize;
+    if l.map[k] != 0 {
+        return l.map[k] - 1;
+    }
+    let h: u32 = match &items[k] {
+        Item::Builtin(d) => *d,
+        Item::Declared { wrapper, sup, flags, name, params } => {
+            let s = match sup {
+                Some(p) => put(l, items, *p),
+                None => builtins::NO_SUPER,
+            };
+            let mut ps: Vec<Param> = Vec::new();
+            for p in params {
+                ps.push(match p {
+                    Arg::T(t) => {
+                        let h = put(l, items, *t);
+                        match &l.store[h as usize] {
+                            Node::Nominal(d) => Param::Declared(*d),
+                            _ => Param::Ty(h),
+                        }
+                    }
+                    Arg::I(v) => Param::IntValue(*v),
+                    Arg::B(b) => Param::BoolValue(*b),
+                    Arg::S(s) => Param::SymValue(s.to_vec()),
+                });
+            }
+            l.ds.push(Decl {
+                name: name.to_vec(),
+                sup: s,
+                flags: *flags,
+                size: 0,
+                fields: Vec::new(),
+                ftypes: Vec::new(),
+                wrapper: *wrapper,
+                params: ps,
+                name_module: types::NO_MODULE,
+                name_init: false,
+            });
+            (l.ds.len() - 1) as u32
+        }
+        Item::Any => intern(&mut l.store, Node::Any) as u32,
+        Item::Bot => intern(&mut l.store, Node::Bottom) as u32,
+        Item::Nom(d) => {
+            let d2 = put(l, items, *d);
+            intern(&mut l.store, Node::Nominal(d2)) as u32
+        }
+        Item::Uni(xs) => {
+            let ys = put_all(l, items, xs);
+            intern(&mut l.store, Node::Union(ys)) as u32
+        }
+        Item::Tup(xs) => {
+            let ys = put_all(l, items, xs);
+            intern(&mut l.store, Node::Tuple(ys)) as u32
+        }
+        Item::Va(r, xs) => {
+            let ys = put_all(l, items, xs);
+            let r2 = put(l, items, *r);
+            intern(&mut l.store, Node::Vararg(ys, r2)) as u32
+        }
+        Item::Tof(t) => {
+            let t2 = put(l, items, *t);
+            intern(&mut l.store, Node::TypeOf(t2)) as u32
+        }
+        Item::Egal(kd, t) => {
+            let d = put(l, items, *kd);
+            let t2 = put(l, items, *t);
+            intern(&mut l.store, Node::TypeEgal(d, t2)) as u32
+        }
+        Item::Cl(n) => {
+            let c = put(l, items, *n);
+            intern_g(&mut l.g, GNode::Closed(c)) as u32
+        }
+        Item::App(w, xs) => {
+            let mut ys: Vec<GArg> = Vec::new();
+            for x in xs {
+                ys.push(match x {
+                    Arg::T(t) => GArg::GTy(put(l, items, *t)),
+                    Arg::I(v) => GArg::GInt(*v),
+                    Arg::B(b) => GArg::GBool(*b),
+                    Arg::S(s) => GArg::GSym(s.to_vec()),
+                });
+            }
+            intern_g(&mut l.g, GNode::App(*w, ys)) as u32
+        }
+        Item::Bv(j) => intern_g(&mut l.g, GNode::BVar(*j)) as u32,
+        Item::All(x, lb, ub, b) => {
+            let l2 = put(l, items, *lb);
+            let u2 = put(l, items, *ub);
+            let b2 = put(l, items, *b);
+            intern_g(&mut l.g, GNode::All(x.to_vec(), l2, u2, b2)) as u32
+        }
+        Item::GUni(xs) => {
+            let ys = put_all(l, items, xs);
+            intern_g(&mut l.g, GNode::GUnion(ys)) as u32
+        }
+        Item::GTup(xs) => {
+            let ys = put_all(l, items, xs);
+            intern_g(&mut l.g, GNode::GTuple(ys)) as u32
+        }
+        Item::GVa(r, xs) => {
+            let ys = put_all(l, items, xs);
+            let r2 = put(l, items, *r);
+            intern_g(&mut l.g, GNode::GVararg(ys, r2)) as u32
+        }
+        Item::GTof(t) => {
+            let t2 = put(l, items, *t);
+            intern_g(&mut l.g, GNode::GTypeOf(t2)) as u32
+        }
+    };
+    l.map[k] = h + 1;
+    l.touched.push(k);
+    h
+}
+
+/// `plain` of `lemmas/GPass.antt`: closed types, the run's binders, and tuples of them.
+fn plain(g: &[GNode], n: u32, h: u32) -> bool {
+    match &g[h as usize] {
+        GNode::Closed(_) => true,
+        GNode::BVar(k) => *k < n,
+        GNode::GTuple(xs) => {
+            let mut ok = true;
+            for &x in xs {
+                ok = ok & plain(g, n, x);
+            }
+            ok
+        }
+        GNode::GVararg(xs, t) => {
+            let mut ok = plain(g, n, *t);
+            for &x in xs {
+                ok = ok & plain(g, n, x);
+            }
+            ok
+        }
+        _ => false,
+    }
+}
+
+/// `fragv` of `lemmas/GApps.antt`: `plain`, and below the top type names over flat parameters.
+fn fragv(g: &[GNode], n: u32, h: u32, top: bool) -> bool {
+    match &g[h as usize] {
+        GNode::Closed(_) => true,
+        GNode::BVar(k) => *k < n,
+        GNode::GTuple(xs) => {
+            let mut ok = true;
+            for &x in xs {
+                ok = ok & fragv(g, n, x, false);
+            }
+            ok
+        }
+        GNode::GVararg(xs, t) => {
+            let mut ok = plain(g, n, *t);
+            for &x in xs {
+                ok = ok & fragv(g, n, x, false);
+            }
+            ok
+        }
+        GNode::App(_, xs) => {
+            let mut ok = !top;
+            for x in xs {
+                ok = ok & match x {
+                    GArg::GTy(k) => match &g[*k as usize] {
+                        GNode::Closed(_) => true,
+                        GNode::BVar(j) => *j < n,
+                        _ => false,
+                    },
+                    _ => true,
+                };
+            }
+            ok
+        }
+        _ => false,
+    }
+}
+
+/// `FragAtV` of `lemmas/GComplete2.antt`: a run of binders with closed bounds over a `fragv` body.
+fn frag(g: &[GNode], h: u32) -> bool {
+    let mut cur = h;
+    let mut n: u32 = 0;
+    loop {
+        match &g[cur as usize] {
+            GNode::All(_, l, u, b) => {
+                let ok = matches!(&g[*l as usize], GNode::Closed(_)) & matches!(&g[*u as usize], GNode::Closed(_));
+                if !ok {
+                    return false;
+                }
+                n += 1;
+                cur = *b;
+            }
+            _ => return fragv(g, n, cur, true),
+        }
+    }
+}
+
+/// Whether a call's parts hold plain values only: no type value among its arguments (`PlainCovs`).
+fn plain_call(store: &[Node], h: u32) -> bool {
+    match &store[h as usize] {
+        Node::Nominal(d) => !is_kind(*d),
+        Node::Tuple(xs) => {
+            let mut ok = true;
+            for &x in xs {
+                ok = ok & plain_call(store, x);
+            }
+            ok
+        }
+        _ => false,
+    }
+}
+
+/// Whether call `ct` is under `sig`: `Y`/`N` decided on closed types; `y` shown by `search`, `o` only by
+/// `search_open`; `f` a give-up that the completeness theorem reads as no; `g` any other give-up; `x` a
+/// signature Verne can't hold. A `y`'s binder values go to `env`.
+fn applies(l: &mut Local, items: &[Item], ct: Sig, sig: Sig, env: &mut Vec<u8>) -> u8 {
+    reset(l, items);
+    let c = match ct {
+        Sig::Closed(i) => {
+            let c = put(l, items, i);
+            match sig {
+                Sig::Not => return b'x',
+                Sig::Closed(s) => {
+                    let s2 = put(l, items, s);
+                    return if is_subtype_fast(&l.store, &l.ds, c, s2) { b'Y' } else { b'N' };
+                }
+                Sig::Open(s) => {
+                    let s2 = put(l, items, s);
+                    let can = is_concrete(&l.store, &l.ds, c) && plain_call(&l.store, c) && frag(&l.g, s2) && premises_ok(&l.store, &l.ds);
+                    match search(&mut l.store, &l.ds, &l.g, c, s2) {
+                        Verdict::Yes(vs) => {
+                            for &v in &vs {
+                                let mut shown: Vec<u8> = Vec::new();
+                                show_type(&l.store, &l.ds, v, &mut shown);
+                                put_hex_bytes(env, &shown);
+                                env.push(b'|');
+                            }
+                            return b'y';
+                        }
+                        Verdict::No => return b'n',
+                        Verdict::GaveUp => {}
+                    }
+                    if can {
+                        reset(l, items);
+                        let c = put(l, items, i);
+                        let s2 = put(l, items, s);
+                        if let Verdict::GaveUp = sub_env(&mut l.store, &l.ds, &l.g, c, s2) {
+                            return b'f';
+                        }
+                    }
+                    reset(l, items);
+                    let c = put(l, items, i);
+                    intern_g(&mut l.g, GNode::Closed(c)) as u32
+                }
+            }
+        }
+        Sig::Open(i) => put(l, items, i),
+        Sig::Not => return b'x',
+    };
+    let s = match sig {
+        Sig::Closed(s) => {
+            let s2 = put(l, items, s);
+            intern_g(&mut l.g, GNode::Closed(s2)) as u32
+        }
+        Sig::Open(s) => put(l, items, s),
+        Sig::Not => return b'x',
+    };
+    match search_open(&mut l.store, &l.ds, &l.g, c, s) {
+        Verdict::Yes(_) => b'o',
+        Verdict::No => b'n',
+        Verdict::GaveUp => b'g',
+    }
+}
+
+/// Whether signature `a` beats `b`: `1` yes, `0` no, `2` can't tell. Two closed ones ask `dispatch::beats`;
+/// otherwise `a <: b` shown by `search_open` is a yes, since a table never holds two equal signatures.
+fn wins(l: &mut Local, items: &[Item], a: Sig, b: Sig, wa: u64, wb: u64) -> u8 {
+    reset(l, items);
+    match (a, b) {
+        (Sig::Closed(x), Sig::Closed(y)) => {
+            let e = Entry { sig: put(l, items, x), method: 0, min: wa, max: None };
+            let f = Entry { sig: put(l, items, y), method: 1, min: wb, max: None };
+            let bd = bound(&l.store);
+            if beats(&l.store, &l.ds, &e, &f, bd) { 1 } else { 0 }
+        }
+        (Sig::Not, _) => 2,
+        (_, Sig::Not) => 2,
+        _ => {
+            let x = open_of(l, items, a);
+            let y = open_of(l, items, b);
+            match search_open(&mut l.store, &l.ds, &l.g, x, y) {
+                Verdict::Yes(_) => 1,
+                _ => 2,
+            }
+        }
+    }
+}
+
+fn open_of(l: &mut Local, items: &[Item], s: Sig) -> u32 {
+    match s {
+        Sig::Closed(i) => {
+            let c = put(l, items, i);
+            intern_g(&mut l.g, GNode::Closed(c)) as u32
+        }
+        Sig::Open(i) => put(l, items, i),
+        Sig::Not => 0,
+    }
+}
+
+/// Which of the store premises hold with every declaration read so far (a line `P` asks).
+fn premises(l: &mut Local, items: &[Item], out: &mut Vec<u8>) {
+    l.wide = true;
+    reset(l, items);
+    let checks = [
+        (b"decls_ok" as &[u8], decls_ok(&l.ds)),
+        (b"sup_abstract", sup_abstract(&l.ds)),
+        (b"one_inst", one_inst(&l.ds)),
+        (b"params_ok", params_ok(&l.store, &l.ds)),
+        (b"unions_canon", unions_canon(&l.store, &l.ds)),
+        (b"declared", declared(&l.store, &l.ds)),
+        (b"bottom_alone", bottom_alone(&l.ds)),
+        (b"unique_insts", unique_insts(&l.store, &l.ds)),
+    ];
+    for (what, ok) in checks {
+        out.extend_from_slice(what);
+        out.extend_from_slice(if ok { b" holds\n" as &[u8] } else { b" FAILS\n" as &[u8] });
+    }
+    l.wide = false;
+}
+
+fn sig_of(line: &[u8], ws: &[(usize, usize)], k: usize) -> Sig {
+    match line[ws[k].0] {
+        b'A' => Sig::Closed(number(&line[ws[k + 1].0..ws[k + 1].1]) as u32),
+        b'G' => Sig::Open(number(&line[ws[k + 1].0..ws[k + 1].1]) as u32),
+        _ => Sig::Not,
+    }
+}
+
+/// Answers every choice of an export. A line of the answer: the choice's number; a letter for each candidate
+/// (`applies`); what `dispatch::dispatch` says where every type is closed (`-` elsewhere); a digit
+/// (`wins`) for Julia's winner against each other method that Julia finds applicable, and a dot; the candidate that
+/// beats every other that was shown to apply (`-` none); how many candidates are undecided, and how many of those
+/// it wasn't shown to beat; its binders' values in hex.
+fn respond(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
+    let mut sigs: Vec<Sig> = Vec::new();
+    let mut worlds: Vec<u64> = Vec::new();
+    let mut memo: HashMap<u64, u8> = HashMap::new();
+    let mut l = Local { map: Vec::new(), touched: Vec::new(), store: Vec::new(), ds: builtins(), g: Vec::new(), base: 0, wide: false };
+    l.base = l.ds.len();
+    for (start, end) in lines(src) {
+        let line = &src[start..end];
+        if line.is_empty() {
+            continue;
+        }
+        let ws = words(line);
+        match line[0] {
+            b'B' | b'D' | b'N' | b'G' => {
+                items.push(item(line, &ws));
+                l.map.push(0);
+            }
+            b'M' => {
+                let s = sig_of(line, &ws, 1);
+                sigs.push(s);
+                worlds.push(if s == Sig::Not { 0 } else { number(&line[ws[3].0..ws[3].1]) });
+            }
+            b'W' => l.wide = true,
+            b'P' => premises(&mut l, &items, &mut out),
+            b'Q' => choice(line, &items, &sigs, &worlds, &mut memo, &mut l, &mut out),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// One choice's line.
+fn choice(line: &[u8], items: &[Item], sigs: &[Sig], worlds: &[u64], memo: &mut HashMap<u64, u8>, l: &mut Local, out: &mut Vec<u8>) {
+    // Its parts are cut by tabs: the head, then `METHOD:APPLIES` words.
+    let t1 = tab(line, 0);
+    let t2 = tab(line, t1 + 1);
+    let head = &line[0..t1];
+    let hs = words(head);
+    let ct = sig_of(head, &hs, 2);
+    let body = &line[t1 + 1..t2];
+    let mut ms: Vec<usize> = Vec::new();
+    let mut truly: Vec<bool> = Vec::new();
+    for (a, b) in words(body) {
+        let mut e = a;
+        while (e < b) && (body[e] != b':') {
+            e += 1;
+        }
+        ms.push(number(&body[a..e]) as usize);
+        truly.push(body[e + 1] == b'1');
+    }
+    out.extend_from_slice(&head[hs[1].0..hs[1].1]);
+    out.push(b' ');
+    let mut said: Vec<u8> = Vec::new();
+    let mut envs: Vec<Vec<u8>> = Vec::new();
+    let mut closed = matches!(ct, Sig::Closed(_));
+    for &m in &ms {
+        let mut env: Vec<u8> = Vec::new();
+        said.push(applies(l, items, ct, sigs[m], &mut env));
+        envs.push(env);
+        closed = closed & matches!(sigs[m], Sig::Closed(_));
+    }
+    out.extend_from_slice(&said);
+    out.push(b' ');
+    if closed {
+        whole(l, items, ct, sigs, worlds, &ms, out);
+    } else {
+        out.push(b'-');
+    }
+    out.push(b' ');
+    // Julia's winner against each other method that Julia finds applicable, in order.
+    let w = &head[hs[4].0..hs[4].1];
+    if w[0] != b'-' {
+        let win = number(w) as usize;
+        for j in 0..ms.len() {
+            if truly[j] & (ms[j] != win) {
+                out.push(b'0' + ask(l, items, sigs, worlds, memo, win, ms[j]));
+            }
+        }
+    }
+    out.extend_from_slice(b". ");
+    // The one that beats every other shown to apply.
+    let mut best: Option<usize> = None;
+    for i in 0..ms.len() {
+        if !shown(said[i]) {
+            continue;
+        }
+        let mut ok = true;
+        for j in 0..ms.len() {
+            if ok & (i != j) & shown(said[j]) {
+                ok = ask(l, items, sigs, worlds, memo, ms[i], ms[j]) == 1;
+            }
+        }
+        if ok {
+            best = Some(i);
+            break;
+        }
+    }
+    let Some(i) = best else {
+        out.extend_from_slice(b"- 0 0 -\n");
+        return
+    };
+    push_decimal(out, ms[i] as u64);
+    let mut unk: u64 = 0;
+    let mut left: u64 = 0;
+    for j in 0..ms.len() {
+        if !shown(said[j]) & (said[j] != b'N') & (said[j] != b'n') {
+            unk += 1;
+            if ask(l, items, sigs, worlds, memo, ms[i], ms[j]) != 1 {
+                left += 1;
+            }
+        }
+    }
+    out.push(b' ');
+    push_decimal(out, unk);
+    out.push(b' ');
+    push_decimal(out, left);
+    out.push(b' ');
+    if envs[i].is_empty() {
+        out.push(b'-');
+    } else {
+        out.extend_from_slice(&envs[i]);
+    }
+    out.push(10);
+}
+
+fn tab(line: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while (i < line.len()) && (line[i] != 9) {
+        i += 1;
+    }
+    i
+}
+
+fn shown(c: u8) -> bool {
+    (c == b'Y') | (c == b'y') | (c == b'o')
+}
+
+/// `wins`, remembered for each pair of methods.
+fn ask(l: &mut Local, items: &[Item], sigs: &[Sig], worlds: &[u64], memo: &mut HashMap<u64, u8>, a: usize, b: usize) -> u8 {
+    let key = (a as u64) * 4294967296 + b as u64;
+    if let Some(v) = memo.get(&key) {
+        return *v;
+    }
+    let v = wins(l, items, sigs[a], sigs[b], worlds[a], worlds[b]);
+    memo.insert(key, v);
+    v
+}
+
+/// `dispatch::dispatch` on the whole table, every type closed: `rMETHOD`, `none` or `amb`.
+fn whole(l: &mut Local, items: &[Item], ct: Sig, sigs: &[Sig], worlds: &[u64], ms: &[usize], out: &mut Vec<u8>) {
+    reset(l, items);
+    let c = open_closed(l, items, ct);
+    let mut table: Vec<Entry> = Vec::new();
+    for &m in ms {
+        let sig = open_closed(l, items, sigs[m]);
+        table.push(Entry { sig, method: m as u32, min: worlds[m], max: None });
+    }
+    if !well_formed(&l.store) {
+        out.extend_from_slice(b"ill");
+        return;
+    }
+    match dispatch(&l.store, &l.ds, &table, 18446744073709551615, c) {
+        Dispatched::Runs(k) => {
+            out.push(b'r');
+            push_decimal(out, table[k].method as u64);
+        }
+        Dispatched::NoMethod => out.extend_from_slice(b"none"),
+        Dispatched::Ambiguous(_) => out.extend_from_slice(b"amb"),
+    }
+}
+
+fn open_closed(l: &mut Local, items: &[Item], s: Sig) -> u32 {
+    match s {
+        Sig::Closed(i) => put(l, items, i),
+        _ => 0,
+    }
+}
+
+fn main() -> u8 {
+    let Some(src) = read_all() else {
+        return 1
+    };
+    if write_all(&respond(&src)) {
+        return 0;
+    }
+    1
+}
