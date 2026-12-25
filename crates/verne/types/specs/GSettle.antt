@@ -8,6 +8,10 @@
 -- binder, #1231; a type name it can't instantiate yet; a full store). Sub-actions that stop with `tt`
 -- (`put_g`, `put_a`, `typename_bounds`) are `Declined` (`declined`).
 --
+-- #1369 (#1228 layer 4) adds `normalize_unionalls` (J:2267) and runs it on each parameter of an
+-- application or tuple (`app_n`, `tuple_n`, J:2559–2575) and on a `Vararg`'s element, also inside a
+-- substitution, whose constructors normalize again: the knot is tied by levels (`norm_p`).
+--
 -- The state is the stores the code takes: Stage A's and the open one (`GUnion.USt`, its lenses); with
 -- the declarations between them (`TSt`) for an application, which may make an instance.
 -- facts' `St` and `Lens` (`zoom`) give the steps; `bind`'s laws (`left-id`, `assoc`) are what the
@@ -20,14 +24,16 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from std.Path use refl
-from Rattle.types.types use Node, Nominal, TypeOf, Decl, Param, Ty, IntValue, BoolValue, SymValue, gstore-GNode, gstore-GArg,
+from Rattle.types.types use Node, Nominal, TypeOf, Bottom, Union, Tuple, Vararg, TypeEgal, Decl, Param, Ty, IntValue, BoolValue, SymValue, gstore-GNode, gstore-GArg,
     Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym, templates-Instance, Found, Misfit, Unmade, gsettle-Settle, Throws,
     Declined, Intern, builtins-TYPENAME_PARAM_COUNTS
 from Rattle.types.specs.Nodes use is_bottom, is_any
 use Rattle.types.specs.Normal as sn
 use Rattle.types.specs.Instances as si
 use Rattle.types.specs.Templates as stp
-from Rattle.types.specs.GStore use put_g, scoped, no_free, open_var, same_gargs, same_handles
+from Rattle.types.specs.GStore use put_g, scoped, no_free, free_of, open_var, open_body, abstract_body, same_gargs, same_handles
+from Rattle.types.specs.GNormal use substitutable
+use Rattle.types.specs.Fast as sf
 from Rattle.types.specs.GShow use g_bottom
 from Rattle.types.specs.GSets use put_a
 from Rattle.types.specs.GUnion use USt, stage_lens, open_lens, closed_id, closed_from
@@ -212,40 +218,283 @@ abbrev pub subst_arg : (ℕ → St TSt gsettle-Settle ℕ) → gstore-GArg → S
 subst_arg r (GTy k) = bind (r k) (λ k2. ret (GTy k2))
 subst_arg r a = ret a
 
+-- ---- Parameters normalized when applied (#1369, `inst_datatype_inner` J:2559–2575, `jl_wrap_vararg`)
+--
+-- A parameter normalizer `nr` takes the free variables' bounds and a handle (`norm_p` below, at one
+-- level less): the knot that a substitution's settling constructors normalize their parameters again.
+
+-- The rest of a `Vararg` tuple, normalized.
+abbrev pub norm_rest : (List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ) → List (List ℕ × ℕ × ℕ) → Option ℕ
+    → St TSt gsettle-Settle (Option ℕ)
+norm_rest nr tv none = ret none
+norm_rest nr tv (some r) = bind (nr tv r) (λ r2. ret (some r2))
+
+-- `Tuple{xs…}` (and a `Vararg{r}` rest) with its elements and rest normalized by `nr`, then `tuple_g`.
+-- Julia throws for a `Union{}` element before normalizing; an element that normalizing made `Union{}`
+-- is declined, as Julia would build `Tuple{Union{}}` there.
+abbrev pub tuple_n : (List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ) → List (List ℕ × ℕ × ℕ) → List ℕ → Option ℕ
+    → St TSt gsettle-Settle ℕ
+tuple_n nr tv xs va s =
+  cond (sn.any_of (g_bottom s.0 s.2) xs) (stop Throws, s)
+    (bind (each (nr tv) xs) (λ ys. bind (norm_rest nr tv va) (λ vb s2.
+      cond (sn.any_of (g_bottom s2.0 s2.2) ys) (stop Declined, s2) (zoom two_lens (tuple_g ys vb) s2))) s)
+
+-- Builtin type name `w` applied to `xs` with each type argument normalized by `nr`, then `app_g`. Julia
+-- checks the bounds before normalizing; the check is `<:`, which normalizing keeps, so the verdicts
+-- agree (a normalization that declines declines the whole).
+abbrev pub app_n : (List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ) → ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → ℕ
+    → List gstore-GArg → St TSt gsettle-Settle ℕ
+app_n nr fi supers tv w xs = bind (each (subst_arg (nr tv)) xs) (λ ys. app_g fi supers w ys)
+
 -- Node `n` at handle `h`, `e` binders inside the body, with the body's variable made `u`: its parts by
 -- `r` (a handle and its depth); the variable by `open_var` (an outer binder's index drops by one, an
 -- inner one's stays); a node whose parts are unchanged is itself (Julia returns `t`); else the node is
--- settled again: `app_g` (instantiating with fuel `fi`), `union_t`, `tuple_g`, `typeof_g`, or a new
--- `All`.
-abbrev pub subst_node : (ℕ → ℕ → St TSt gsettle-Settle ℕ) → ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → ℕ
-    → gstore-GNode → ℕ → St TSt gsettle-Settle ℕ
-subst_node r fi supers tv u h (Closed a) e = ret h
-subst_node r fi supers tv u h (App w xs) e =
-  bind (each (subst_arg (λ k. r k e)) xs) (λ ys. cond (same_gargs ys xs) (ret h) (app_g fi supers w ys))
-subst_node r fi supers tv u h (BVar j) e = zoom topen_lens (declined (open_var u h e j))
-subst_node r fi supers tv u h (Free i) e = ret h
-subst_node r fi supers tv u h (All n l ub b) e =
+-- settled again: `app_n` (instantiating with fuel `fi`), `union_t`, `tuple_n` (each with parameters
+-- normalized by `nr`), `typeof_g`, or a new `All`.
+abbrev pub subst_node : (List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ) → (ℕ → ℕ → St TSt gsettle-Settle ℕ) → ℕ
+    → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → gstore-GNode → ℕ → St TSt gsettle-Settle ℕ
+subst_node nr r fi supers tv u h (Closed a) e = ret h
+subst_node nr r fi supers tv u h (App w xs) e =
+  bind (each (subst_arg (λ k. r k e)) xs) (λ ys. cond (same_gargs ys xs) (ret h) (app_n nr fi supers tv w ys))
+subst_node nr r fi supers tv u h (BVar j) e = zoom topen_lens (declined (open_var u h e j))
+subst_node nr r fi supers tv u h (Free i) e = ret h
+subst_node nr r fi supers tv u h (All n l ub b) e =
   bind (r l e) (λ l2. bind (r ub e) (λ u2. bind (r b (suc e)) (λ b2.
     cond (eqb l2 l && (eqb u2 ub && eqb b2 b)) (ret h) (zoom topen_lens (put_s (All n l2 u2 b2))))))
-subst_node r fi supers tv u h (GUnion xs) e =
+subst_node nr r fi supers tv u h (GUnion xs) e =
   bind (each (λ k. r k e) xs) (λ ys. cond (same_handles ys xs) (ret h) (union_t tv ys))
-subst_node r fi supers tv u h (GTuple xs) e =
-  bind (each (λ k. r k e) xs) (λ ys. cond (same_handles ys xs) (ret h) (zoom two_lens (tuple_g ys none)))
-subst_node r fi supers tv u h (GVararg xs t) e =
+subst_node nr r fi supers tv u h (GTuple xs) e =
+  bind (each (λ k. r k e) xs) (λ ys. cond (same_handles ys xs) (ret h) (tuple_n nr tv ys none))
+subst_node nr r fi supers tv u h (GVararg xs t) e =
   bind (each (λ k. r k e) xs) (λ ys. bind (r t e) (λ t2.
-    cond (same_handles ys xs && eqb t2 t) (ret h) (zoom two_lens (tuple_g ys (some t2)))))
-subst_node r fi supers tv u h (GTypeOf a) e = bind (r a e) (λ a2. cond (eqb a2 a) (ret h) (zoom two_lens (typeof_g a2)))
+    cond (same_handles ys xs && eqb t2 t) (ret h) (tuple_n nr tv ys (some t2))))
+subst_node nr r fi supers tv u h (GTypeOf a) e = bind (r a e) (λ a2. cond (eqb a2 a) (ret h) (zoom two_lens (typeof_g a2)))
 
 -- With fuel `f`; running out, or a handle past the store, is declined.
-abbrev pub subst_at : ℕ → ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → ℕ → St TSt gsettle-Settle ℕ
-subst_at zero fi supers tv u h e s = (stop Declined, s)
-subst_at (suc f) fi supers tv u h e s = elim (get_elem? s.2 h) [
-  | some n ↦ subst_node (λ k d. subst_at f fi supers tv u k d) fi supers tv u h n e s
+abbrev pub subst_at : (List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ) → ℕ → ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ)
+    → ℕ → ℕ → ℕ → St TSt gsettle-Settle ℕ
+subst_at nr zero fi supers tv u h e s = (stop Declined, s)
+subst_at nr (suc f) fi supers tv u h e s = elim (get_elem? s.2 h) [
+  | some n ↦ subst_node nr (λ k d. subst_at nr f fi supers tv u k d) fi supers tv u h n e s
   | none ↦ (stop Declined, s) ]
 
 -- `b`, the body of an `All`, with its variable made `u` (locally closed: a free variable, or a type with
--- no dangling bound one), each node rebuilt settled as Julia's `inst_type_w_` does; `tv` holds the free
--- variables' bounds for `union_g`. The store's length is fuel enough: a node's parts are older. An open
--- store of 2^32 nodes is declined.
+-- no dangling bound one), each node rebuilt settled as Julia's `inst_type_w_` does, parameters
+-- normalized by `nr`; `tv` holds the free variables' bounds for `union_g`. The store's length is fuel
+-- enough: a node's parts are older. An open store of 2^32 nodes is declined.
+abbrev pub subst_gn : (List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ) → ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ)
+    → ℕ → ℕ → St TSt gsettle-Settle ℕ
+subst_gn nr fi supers tv u b s = cond (ltb (length s.2) (2 ^ 32)) (subst_at nr (length s.2) fi supers tv u b 0 s) (stop Declined, s)
+
+-- ---- Normalization (`normalize_unionalls`, J:2267, #1369)
+--
+-- Through a union's members (rebuilt as they are, `jl_new_struct`, not `jl_type_union`); through
+-- `Type{T}` when the result keeps `T`'s kind; through a `UnionAll`'s body, inner binders first, then the
+-- `UnionAll` becomes its body at its upper bound when `GNormal.substitutable` allows, and stays as it is
+-- when that substitution throws (`JL_CATCH`). A binder's body is normalized with its variable opened
+-- as a fresh free variable (`Free (length tv)`, its bounds appended to `tv`), as Julia's `TypeVar`s
+-- are, and abstracted again after: so a union under it sees a variable `union_g` can compare, and an
+-- upper bound that names an outer binder is locally closed when substituted. A binder whose bounds
+-- aren't locally closed, or whose body already holds that free variable, is declined.
+
+-- A type's kind (`jl_typeof`), coded: 0 `DataType`, 1 `Union`, 2 `UnionAll`, 3 `TypeofBottom`,
+-- 4 `TypeEq`, 5 `TypeEgal`, 6 a variable or nothing.
+abbrev pub closed_kind : Node → ℕ
+closed_kind Bottom = 3
+closed_kind (Union xs) = 1
+closed_kind (TypeOf a) = 4
+closed_kind (TypeEgal a k) = 5
+closed_kind n = 0
+
+abbrev pub node_kind : List Node → gstore-GNode → ℕ
+node_kind st (Closed a) = elim (get_elem? st a) [ | some m ↦ closed_kind m | none ↦ 6 ]
+node_kind st (GUnion xs) = 1
+node_kind st (All x l u b) = 2
+node_kind st (GTypeOf a) = 4
+node_kind st (BVar j) = 6
+node_kind st (Free i) = 6
+node_kind st n = 0
+
+abbrev pub kind_g : List Node → List gstore-GNode → ℕ → ℕ
+kind_g st g h = elim (get_elem? g h) [ | some n ↦ node_kind st n | none ↦ 6 ]
+
+-- Whether handle `h` is a union.
+abbrev pub is_union_at : List Node → List gstore-GNode → ℕ → Bool
+is_union_at st g h = eqb (kind_g st g h) 1
+
+-- What a substitution gave, with a throw read as "unchanged" (`t`).
+abbrev pub unless_throws : ℕ → Step gsettle-Settle ℕ × TSt → Step gsettle-Settle ℕ × TSt
+unless_throws t (done x, s) = (done x, s)
+unless_throws t (stop Throws, s) = (done t, s)
+unless_throws t (stop Declined, s) = (stop Declined, s)
+
+-- `open_body` and `abstract_body` in a store of fewer than 2^32 nodes, else declined.
+abbrev pub opened : ℕ → ℕ → St (List gstore-GNode) gsettle-Settle ℕ
+opened b v g = cond (ltb (length g) (2 ^ 32)) (declined (λ g2. open_body g2 b v) g) (stop Declined, g)
+
+abbrev pub closed_again : ℕ → ℕ → St (List gstore-GNode) gsettle-Settle ℕ
+closed_again b id g = cond (ltb (length g) (2 ^ 32)) (declined (λ g2. abstract_body g2 b id) g) (stop Declined, g)
+
+-- The `UnionAll` `t` with body `b` and upper bound `u`: its body at `u` by `sg` when substitutable,
+-- itself when that throws; else itself.
+abbrev pub settle_all : (List (List ℕ × ℕ × ℕ) → ℕ → ℕ → St TSt gsettle-Settle ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → ℕ
+    → St TSt gsettle-Settle ℕ
+settle_all sg tv u b t s = cond (substitutable s.0 s.1 s.2 t) (unless_throws t (sg tv u b s)) (done t, s)
+
+-- A `UnionAll` at `h` (named `nm`, bounds `l` and `u`, body `b`): its body opened, normalized by `r`,
+-- abstracted again; a new `UnionAll` if the body changed; then `settle_all`.
+abbrev pub norm_all : (List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ) → (List (List ℕ × ℕ × ℕ) → ℕ → ℕ → St TSt gsettle-Settle ℕ)
+    → List (List ℕ × ℕ × ℕ) → ℕ → List ℕ → ℕ → ℕ → ℕ → St TSt gsettle-Settle ℕ
+norm_all r sg tv h nm l u b s =
+  cond (not (ltb (length s.2) (2 ^ 32) && ltb (length tv) (2 ^ 32))) (stop Declined, s)
+    (cond (not (scoped s.2 l 0 && (scoped s.2 u 0 && free_of s.2 b (length tv)))) (stop Declined, s)
+      (bind (zoom topen_lens (put_s (Free (length tv)))) (λ v.
+        bind (zoom topen_lens (opened b v)) (λ b1.
+        bind (r (tv ++ ((nm, l, u) ∷ [])) b1) (λ b2.
+        bind (zoom topen_lens (closed_again b2 (length tv))) (λ b3.
+        bind (cond (eqb b3 b) (ret h) (zoom topen_lens (put_s (All nm l u b3)))) (λ t.
+        settle_all sg tv u b3 t))))) s))
+
+-- Node `n` at handle `h` normalized: parts by `r` (with the variables' bounds), substitutions by `sg`.
+abbrev pub norm_node : (List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ) → (List (List ℕ × ℕ × ℕ) → ℕ → ℕ → St TSt gsettle-Settle ℕ)
+    → List (List ℕ × ℕ × ℕ) → ℕ → gstore-GNode → St TSt gsettle-Settle ℕ
+norm_node r sg tv h (GUnion xs) =
+  bind (each (r tv) xs) (λ ys s. cond (same_handles ys xs) (done h, s)
+    (cond (sn.any_of (is_union_at s.0 s.2) ys) (stop Declined, s) (zoom topen_lens (put_s (GUnion ys)) s)))
+norm_node r sg tv h (All nm l u b) = norm_all r sg tv h nm l u b
+norm_node r sg tv h (GTypeOf a) =
+  bind (r tv a) (λ a2 s. cond (eqb a2 a) (done h, s)
+    (cond (eqb (kind_g s.0 s.2 a2) (kind_g s.0 s.2 a)) (zoom two_lens (typeof_g a2) s) (done h, s)))
+norm_node r sg tv h n = ret h
+
+-- With fuel `f`; running out, or a handle past the store, is declined.
+abbrev pub norm_at : (List (List ℕ × ℕ × ℕ) → ℕ → ℕ → St TSt gsettle-Settle ℕ) → ℕ → List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ
+norm_at sg zero tv h s = (stop Declined, s)
+norm_at sg (suc f) tv h s = elim (get_elem? s.2 h) [
+  | some n ↦ norm_node (λ tv2 k. norm_at sg f tv2 k) sg tv h n s
+  | none ↦ (stop Declined, s) ]
+
+-- ---- The wrapper rule (J:2478, and in `jl_wrap_vararg`)
+--
+-- A parameter with no variable that isn't a datatype (a `UnionAll` or a union) and is `==` its first
+-- datatype's wrapper becomes the wrapper (`AbstractArray{T,N} where T where N` is `AbstractArray`).
+-- That `==` is decided here only where it is false for a reason read off the form; anything else is
+-- declined. Checked on the normalized parameter, which is `==` the one Julia checks.
+-- - A body (under the parameter's binders) applying a type name to a closed type or a value: the
+--   wrapper ranges over other values there (every builtin parameter takes at least two), and an
+--   invariant parameter tells them apart.
+-- - A body that is tuples, each with a fixed element: the wrapper is `Tuple`, which holds `Tuple{}`.
+-- - A union whose first member is a closed non-parametric type (its own wrapper), with a closed member
+--   not below it: the union is larger, or empty if its binders have no value.
+
+-- A handle with its run of binders taken off.
+abbrev pub unwrap_node : (ℕ → ℕ) → ℕ → gstore-GNode → ℕ
+unwrap_node r h (All x l u b) = r b
+unwrap_node r h n = h
+
+abbrev pub unwrap_at : ℕ → List gstore-GNode → ℕ → ℕ
+unwrap_at zero g h = h
+unwrap_at (suc f) g h = elim (get_elem? g h) [ | some n ↦ unwrap_node (λ k. unwrap_at f g k) h n | none ↦ h ]
+
+-- A Stage A tuple type with a fixed element.
+abbrev pub closed_tuple : Node → Bool
+closed_tuple (Tuple xs) = not (eqb (length xs) 0)
+closed_tuple (Vararg xs t) = not (eqb (length xs) 0)
+closed_tuple n = false
+
+-- A tuple with a fixed element.
+abbrev pub tuple_node : List Node → gstore-GNode → Bool
+tuple_node st (GTuple xs) = not (eqb (length xs) 0)
+tuple_node st (GVararg xs t) = not (eqb (length xs) 0)
+tuple_node st (Closed a) = elim (get_elem? st a) [ | some m ↦ closed_tuple m | none ↦ false ]
+tuple_node st n = false
+
+abbrev pub tuple_shaped : List Node → List gstore-GNode → ℕ → Bool
+tuple_shaped st g h = elim (get_elem? g (unwrap_at (length g) g h)) [ | some n ↦ tuple_node st n | none ↦ false ]
+
+abbrev pub all_tuples : List Node → List gstore-GNode → List ℕ → Bool
+all_tuples st g [] = true
+all_tuples st g (x ∷ xs) = tuple_shaped st g x && all_tuples st g xs
+
+-- An argument that is a closed type or a value.
+abbrev pub fixed_arg : List gstore-GNode → gstore-GArg → Bool
+fixed_arg g (GTy k) = elim (closed_id g k) [ | some a ↦ true | none ↦ false ]
+fixed_arg g a = true
+
+abbrev pub any_fixed : List gstore-GNode → List gstore-GArg → Bool
+any_fixed g [] = false
+any_fixed g (x ∷ xs) = fixed_arg g x || any_fixed g xs
+
+-- The Stage A type a union's first member is, when it is a non-parametric declared type.
+abbrev pub plain_node : List Decl → ℕ → Node → Option ℕ
+plain_node ds c (Nominal d) = elim (get_elem? ds d) [ | some x ↦ cond (eqb (length (Decl.params x)) 0) (some c) none | none ↦ none ]
+plain_node ds c m = none
+
+abbrev pub plain_nominal : List Node → List Decl → ℕ → Option ℕ
+plain_nominal st ds c = elim (get_elem? st c) [ | some m ↦ plain_node ds c m | none ↦ none ]
+
+abbrev pub first_plain : List Node → List Decl → List gstore-GNode → List ℕ → Option ℕ
+first_plain st ds g [] = none
+first_plain st ds g (x ∷ xs) = elim (closed_id g (unwrap_at (length g) g x)) [ | some c ↦ plain_nominal st ds c | none ↦ none ]
+
+-- A closed member not below `c`.
+abbrev pub any_above : List Node → List Decl → List gstore-GNode → ℕ → List ℕ → Bool
+any_above st ds g c [] = false
+any_above st ds g c (x ∷ xs) =
+  elim (closed_id g x) [ | some a ↦ not (sf.fast_sub (length st) st ds a c) | none ↦ false ] || any_above st ds g c xs
+
+-- Union members that can't be their first member's wrapper.
+abbrev pub union_safe : List Node → List Decl → List gstore-GNode → List ℕ → Bool
+union_safe st ds g xs = all_tuples st g xs || elim (first_plain st ds g xs) [ | some c ↦ any_above st ds g c xs | none ↦ false ]
+
+-- A body under the parameter's binders that can't be the wrapper.
+abbrev pub wrap_body : List Node → List Decl → List gstore-GNode → gstore-GNode → Bool
+wrap_body st ds g (App w xs) = any_fixed g xs
+wrap_body st ds g (GUnion xs) = union_safe st ds g xs
+wrap_body st ds g (GTypeOf a) = true
+wrap_body st ds g n = tuple_node st n
+
+-- Whether the wrapper rule leaves handle `h` as it is: a datatype, a type with a variable, or a form
+-- above. The store holds fewer than 2^32 nodes.
+abbrev pub wrap_node : List Node → List Decl → List gstore-GNode → ℕ → gstore-GNode → Bool
+wrap_node st ds g h (All x l u b) =
+  not (scoped g h 0 && no_free g h)
+    || elim (get_elem? g (unwrap_at (length g) g h)) [ | some n ↦ wrap_body st ds g n | none ↦ false ]
+wrap_node st ds g h (GUnion xs) = not (scoped g h 0 && no_free g h) || union_safe st ds g xs
+wrap_node st ds g h n = true
+
+abbrev pub wrap_safe : List Node → List Decl → List gstore-GNode → ℕ → Bool
+wrap_safe st ds g h = elim (get_elem? g h) [ | some n ↦ wrap_node st ds g h n | none ↦ false ]
+
+-- The wrapper rule on a normalized parameter: itself where it can't apply, else declined.
+abbrev pub wrap_g : ℕ → St TSt gsettle-Settle ℕ
+wrap_g h s = cond (ltb (length s.2) (2 ^ 32) && wrap_safe s.0 s.1 s.2 h) (done h, s) (stop Declined, s)
+
+-- ---- The knot: a parameter normalized, at level `n`
+--
+-- Level `suc n` normalizes with substitutions whose constructors normalize at level `n`; level zero
+-- declines. Each level substitutes away a binder, so the store's length is levels enough.
+abbrev pub norm_p : ℕ → ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ
+norm_p zero fi supers tv h s = (stop Declined, s)
+norm_p (suc n) fi supers tv h s =
+  cond (ltb (length s.2) (2 ^ 32))
+    (bind (norm_at (subst_gn (norm_p n fi supers) fi supers) (length s.2) tv h) wrap_g s)
+    (stop Declined, s)
+
+-- ---- Entry points, at the store's length in levels
+
+-- `subst_gn` with parameters normalized (Julia's `jl_instantiate_unionall`).
 abbrev pub subst_g : ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → ℕ → St TSt gsettle-Settle ℕ
-subst_g fi supers tv u b s = cond (ltb (length s.2) (2 ^ 32)) (subst_at (length s.2) fi supers tv u b 0 s) (stop Declined, s)
+subst_g fi supers tv u b s = subst_gn (norm_p (length s.2) fi supers) fi supers tv u b s
+
+-- `normalize_unionalls` with the wrapper rule, as a parameter of an applied type gets it.
+abbrev pub normalize_g : ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ
+normalize_g fi supers tv h s = norm_p (length s.2) fi supers tv h s
+
+-- `jl_apply_type` of a builtin type name, parameters normalized.
+abbrev pub apply_g : ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → List gstore-GArg → St TSt gsettle-Settle ℕ
+apply_g fi supers tv w xs s = app_n (norm_p (length s.2) fi supers) fi supers tv w xs s
+
+-- `jl_apply_tuple_type`, elements and rest normalized.
+abbrev pub apply_tuple_g : ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → List ℕ → Option ℕ → St TSt gsettle-Settle ℕ
+apply_tuple_g fi supers tv xs va s = tuple_n (norm_p (length s.2) fi supers) tv xs va s
