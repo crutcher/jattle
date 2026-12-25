@@ -1,0 +1,120 @@
+-- Range: text whose exponent is past every range (#1572). Digits read from fewer than 2^60 bytes have
+-- at most 2^63 bits (run-small, runs-width), an exponent past 2^66 puts the value past ±2^64 by its
+-- sign alone (exponent-above, exponent-below), and there every exponent of one sign gives the same
+-- overflow or underflow (bigfloat's `specs.Lemmas.Range`).
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, eqb, ltb, false, true, ◌⊎◌, inl, inr
+from RattleIntegers.Integer use ℤ, pos, neg_ℤ, ◌+ℤ◌, ◌-ℤ◌, ltb_ℤ
+from std.List use List, [], ◌∷◌
+from native.List use drop, length
+from native.Nat use pow-add, pow-suc, pow-zero, pow-le-pow_left, mul-le-mul_left, mul-le-mul_right
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.nat.specs use width
+from Rattle.bigfloat.specs use decimal_value, round_exact
+from Rattle.bigfloat.types use Mode
+from Rattle.bigfloat.specs.Lemmas.Range use pow-pow, width-le, decimal-over, decimal-under, round_exact-over, round_exact-under
+from Rattle.numtext.specs use Run, run, digit, signed
+
+-- ---- Digits
+
+-- A run of digits adds a digit's worth of `base` for each it counts: `acc + 1` grows by at most
+-- `base` times a digit.
+pub run-small : (base acc n : ℕ) (l : List ℕ)
+    → (n ≤ Run.count (run base acc n l)) × (Run.acc (run base acc n l) + 1 ≤ (acc + 1) * base ^ (Run.count (run base acc n l) - n))
+run-small base acc n [] = (omega, grind (pow-zero base))
+run-small base acc n (b ∷ rest) =
+    let dg = digit base b in
+    let c : (dg < base) ⊎ (base ≤ dg) = omega in
+    elim c [
+      | inl lt ↦
+          let next = run base (acc * base + dg) (n + 1) rest in
+          let t : ltb dg base ≡ true = grind (lt) in
+          let step : run base acc n (b ∷ rest) ≡ next = grind_qf (t) in
+          let ih = run-small base (acc * base + dg) (n + 1) rest in
+          let C = Run.count next in
+          let e : base ^ (C - n) ≡ base ^ (C - (n + 1)) * base = grind (pow-suc base (C - (n + 1)), ih.0) in
+          let m1 : (acc * base + dg + 1) * base ^ (C - (n + 1)) ≤ ((acc + 1) * base) * base ^ (C - (n + 1)) =
+            mul-le-mul_right (base ^ (C - (n + 1))) (grind (lt)) in
+          let fin : Run.acc next + 1 ≤ (acc + 1) * base ^ (C - n) = grind (ih.1, m1, e) in
+          subst (λ r. (n ≤ Run.count r) × (Run.acc r + 1 ≤ (acc + 1) * base ^ (Run.count r - n))) (sym step)
+            (omega only (ih.0), fin)
+      | inr ge ↦
+          let f : ltb dg base ≡ false = grind (ge) in
+          (grind_qf (f), grind_qf (f, pow-zero base))
+    ]
+
+-- Digits in a base of at most 16, two runs of at most `L < 2^60` each, have at most 2^63 bits.
+pub runs-width : (base : ℕ) (u v : List ℕ) (L : ℕ) → base ≤ 16
+    → Run.count (run base 0 0 u) ≤ L → Run.count (run base (Run.acc (run base 0 0 u)) 0 v) ≤ L → L < 2 ^ 60
+    → width (Run.acc (run base (Run.acc (run base 0 0 u)) 0 v)) ≤ 2 ^ 63
+runs-width base u v L b16 cu cv short =
+    let W = run base 0 0 u in
+    let F = run base (Run.acc W) 0 v in
+    let cw = Run.count W in
+    let cf = Run.count F in
+    let a = run-small base 0 0 u in
+    let b = run-small base (Run.acc W) 0 v in
+    let m : (Run.acc W + 1) * base ^ cf ≤ (1 * base ^ cw) * base ^ cf = mul-le-mul_right (base ^ cf) (grind (a.1)) in
+    let e : base ^ (cw + cf) ≡ base ^ cw * base ^ cf = pow-add base cw cf in
+    let up : base ^ (cw + cf) ≤ 16 ^ (cw + cf) = pow-le-pow_left {n = base} {m = 16} b16 (cw + cf) in
+    let sixteen : 2 ^ (4 * (cw + cf)) ≡ 16 ^ (cw + cf) = pow-pow 2 4 (cw + cf) in
+    let lt : Run.acc F < 2 ^ (4 * (cw + cf)) = grind (b.1, m, e, up, sixteen) in
+    let w = width-le (Run.acc F) (4 * (cw + cf)) lt in
+    omega only (w, cu, cv, short)
+
+-- The digits `number` reads, in base 2, 10 or 16 from fewer than 2^60 bytes, have at most 2^63 bits:
+-- runs-width with the code's facts about its two runs.
+pub digits-width : (base : ℕ) (s : List ℕ) (i j z w nw d nf : ℕ) → (base ≡ 2) ⊎ (base ≡ 10) ⊎ (base ≡ 16)
+    → length s < 2 ^ 60 → z ≡ 0
+    → w ≡ Run.acc (run base z 0 (drop i s)) → nw ≡ Run.count (run base z 0 (drop i s)) → nw ≤ length s
+    → d ≡ Run.acc (run base w 0 (drop j s)) → nf ≡ Run.count (run base w 0 (drop j s)) → nf ≤ length s
+    → width d ≤ 2 ^ 63
+digits-width base s i j z w nw d nf bases short z0 wv wc wb dv dc db =
+    let b16 : base ≤ 16 =
+      elim bases [
+        | inl two ↦ omega only (two)
+        | inr (inl ten) ↦ omega only (ten)
+        | inr (inr sixteen) ↦ omega only (sixteen)
+      ] in
+    let r = runs-width base (drop i s) (drop j s) (length s) b16 (grind (z0, wc, wb)) (grind (z0, wv, dc, db)) short in
+    grind (r, z0, wv, dv)
+
+-- ---- Exponents
+
+-- A negative exponent past 2^66, less a fraction's digits, is below -2^64.
+pub exponent-below : (ex m nf sc : ℕ) → 2 ^ 66 ≤ ex → 1 ≤ m
+    → ltb_ℤ (signed true (ex * m) -ℤ pos (nf * sc)) (neg_ℤ (pos (2 ^ 64))) ≡ true
+exponent-below ex m nf sc big one =
+    let p : ex * 1 ≤ ex * m = mul-le-mul_left ex one in
+    grind (p, big)
+
+-- A positive one, less fewer than 2^60 digits of at most 4 places each, is above 2^64.
+pub exponent-above : (ex m nf sc : ℕ) → 2 ^ 66 ≤ ex → 1 ≤ m → nf < 2 ^ 60 → sc ≤ 4
+    → ltb_ℤ (pos (2 ^ 64)) (signed false (ex * m) -ℤ pos (nf * sc)) ≡ true
+exponent-above ex m nf sc big one short s4 =
+    let p : ex * 1 ≤ ex * m = mul-le-mul_left ex one in
+    let q : nf * sc ≤ nf * 4 = mul-le-mul_left nf s4 in
+    grind (p, q, big, short)
+
+-- Both exponents past 2^64 on one side.
+abbrev pub FarAlike : ℤ → ℤ → Type 0
+FarAlike k1 k2 = ((ltb_ℤ (pos (2 ^ 64)) k1 ≡ true) × (ltb_ℤ (pos (2 ^ 64)) k2 ≡ true))
+    ⊎ ((ltb_ℤ k1 (neg_ℤ (pos (2 ^ 64))) ≡ true) × (ltb_ℤ k2 (neg_ℤ (pos (2 ^ 64))) ≡ true))
+
+-- Such exponents give a decimal one value: an overflow, or an underflow.
+pub decimal-far-same : (mode : Mode) (p : ℕ) (s : Bool) (d : ℕ) (k1 k2 : ℤ) → 1 ≤ p → 0 < d → width d ≤ 2 ^ 63
+    → FarAlike k1 k2 → decimal_value mode p s d k1 ≡ decimal_value mode p s d k2
+decimal-far-same mode p s d k1 k2 one nz wd far =
+    elim far [
+      | inl up ↦ decimal-over mode p s d k1 one nz (grind (up.0)) ∙ sym (decimal-over mode p s d k2 one nz (grind (up.1)))
+      | inr dn ↦ decimal-under mode p s d k1 nz wd (grind (dn.0)) ∙ sym (decimal-under mode p s d k2 nz wd (grind (dn.1)))
+    ]
+
+-- And a binary number too.
+pub binary-far-same : (mode : Mode) (p : ℕ) (s : Bool) (d : ℕ) (k1 k2 : ℤ) → 1 ≤ p → 0 < d → width d ≤ 2 ^ 63
+    → FarAlike k1 k2 → round_exact mode p s d k1 ≡ round_exact mode p s d k2
+binary-far-same mode p s d k1 k2 one nz wd far =
+    elim far [
+      | inl up ↦ round_exact-over mode p s d k1 one nz (grind (up.0)) ∙ sym (round_exact-over mode p s d k2 one nz (grind (up.1)))
+      | inr dn ↦ round_exact-under mode p s d k1 nz (grind (dn.0, wd)) ∙ sym (round_exact-under mode p s d k2 nz (grind (dn.1, wd)))
+    ]

@@ -19,8 +19,8 @@ pub const ZIV_FUEL: u64 = 8;
 pub const SCI_FUEL: u64 = 6;
 
 /// Why text isn't a BigFloat (`parse`): `Invalid` for text the grammar refuses, a 0 byte
-/// included, and `TooLarge` for a number this crate doesn't compute (#253): a binary exponent past
-/// 2^64, or a decimal past 30,000 when Ziv's strategy doesn't decide it (`specs.stopped_of`).
+/// included, and `TooLarge` for a decimal past 30,000 and inside 2^62 when Ziv's strategy doesn't decide
+/// it (#253, `specs.stopped_of`).
 #[derive(Clone, Copy)]
 pub enum ParseError {
     Invalid,
@@ -252,9 +252,18 @@ fn number(s: &[u8], i: usize, negative: bool, base: u64, precision: u64, mode: M
     if d.is_zero() {
         return Ok(BigFloat::zero(precision, negative));
     }
-    // |k| ≥ ex·m - 4·nf, and nf < 2^60: past 2^66 the exponent is past every limit.
     if !ex.less(&Nat::from_u128(1u128 << 66)) {
-        return Err(ParseError::TooLarge);
+        // An exponent was read, so there is a marker, and |k| ≥ ex - 4·nf with nf < 2^60: past an
+        // exponent of 2^66 every value is past MPFR's range, an overflow or an underflow by the sign
+        // alone, so the exponent is read as ±2^66 (#1572; bigfloat's `specs.Lemmas.Range`).
+        let far = if b1 == 45 { -(1i128 << 66) } else { 1i128 << 66 };
+        if base == 10 {
+            return match BigFloat::from_decimal_ziv(negative, &d, far, precision, mode, ZIV_FUEL) {
+                Some(x) => Ok(x),
+                None => Err(ParseError::TooLarge),
+            };
+        }
+        return Ok(BigFloat::from_binary(negative, &d, far, precision, mode));
     }
     let e = match ex.to_u128() {
         Some(e) => e as i128,
@@ -269,9 +278,6 @@ fn number(s: &[u8], i: usize, negative: bool, base: u64, precision: u64, mode: M
             None => Err(ParseError::TooLarge),
         };
     }
-    if (k < -18446744073709551616) | (k > 18446744073709551616) {
-        return Err(ParseError::TooLarge);
-    }
     Ok(BigFloat::from_binary(negative, &d, k, precision, mode))
 }
 
@@ -279,7 +285,8 @@ fn number(s: &[u8], i: usize, negative: bool, base: u64, precision: u64, mode: M
 /// `tryparse(BigFloat, text; precision, rounding)` (`specs.parse_result`): `Invalid` where Julia gives
 /// `nothing` (a 0 byte too, since Julia 1.14). A decimal past an exponent of 30,000 goes through Ziv's
 /// strategy (`BigFloat::from_decimal_ziv`, #253), which may stop with `TooLarge`
-/// (`specs.parse_stopped`), never with a wrong value; a binary exponent past 2^64 is `TooLarge`.
+/// (`specs.parse_stopped`), never with a wrong value. Past MPFR's range, at any exponent, an overflow
+/// or an underflow (#1572).
 pub fn parse(text: &[u8], precision: u64, mode: Mode) -> Result<BigFloat, ParseError>
     requires { (1 ≤ precision) × (precision < 2 ^ 62) }
     requires short { length text.now < 2 ^ 60 }

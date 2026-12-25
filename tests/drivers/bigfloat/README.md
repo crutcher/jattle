@@ -67,7 +67,9 @@ above the product, and at the range's ends: 16,225 cases, 890 of them exact zero
 which Julia never says. Exponents are drawn just past `DECIMAL_LIMIT`, up to a million, near where
 `10^e` leaves MPFR's range (about ±1.388·10^18), and anywhere up to 2^62: 42,000 cases (seeds 1 to
 3) agree, and none was `unsupported`. Past 2^62 (#1572), just past it and anywhere up to 2^63, every
-value is an overflow or an underflow: 30,000 cases (seeds 1 to 5, and 20,000 at seed 7) agree.
+value is an overflow or an underflow: 30,000 cases (seeds 1 to 5, and 20,000 at seed 7) agree. `parse`'s
+texts have exponents of up to 30 digits, past 2^62, 2^64 and 2^66 (#1572): 50,000 cases (seeds 1 to
+5, and 30,000 at seed 11) agree, with no `toolarge`.
 
 `str a pa k` is numtext's `to_text` of `a × 2^k`, against Julia's `string`. Past a binary exponent of
 2^17 its digits come from Ziv's strategy (#253): `unsupported` when its rounds don't decide, and
