@@ -136,15 +136,18 @@ def all_mutants(lines, only_fn=None):
 
 
 def read_known(path):
-    """{(operator, changed line): why} from a known-survivors file. A malformed line, or an operator
-    that this tool doesn't have, is an error that names the line."""
+    """{(operator, changed line): why} from a known-survivors file. The operator ends at the first ` | `
+    and the why starts after the last, so a changed line may hold ` | ` itself (Rattle's `a | b`) and a
+    why may not. A malformed line, or an operator that this tool doesn't have, is an error that names
+    the line."""
     known = {}
     names = {name for name, _, _ in OPERATORS} | {"delete-statement"}
     if path.exists():
         for n, line in enumerate(path.read_text().splitlines(), 1):
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
-            parts = [part.strip() for part in line.split(" | ", 2)]
+            head, _, rest = line.partition(" | ")
+            parts = [part.strip() for part in [head, *rest.rsplit(" | ", 1)]] if rest else [line]
             if len(parts) != 3 or not all(parts):
                 sys.exit(f"error: {path}:{n}: expected `operator | changed line | why`")
             name, new, why = parts
