@@ -10,21 +10,30 @@
 - **Likeliest failure.** Typed memory read through raw pointers of another type. Second: a primitive that calls back into Julia, which wants a continuation in the state.
 - **What the red team will find:** at least two programs that the state can't express. My guesses: finalizers and weak references, and memory that C gave us.
 
-## Where it stands (12:40 UTC)
+## Where it stands (13:40 UTC)
 
-The state, the step, subtyping, method choice, typed and raw memory, globals and about 60 rows of the table are written and check. Three real programs of `Base` compute on it in the checker, with rc1's answers and *our own* method choice: the summing loop (55, 919 moves), `push!` onto a full vector (43, 2,365 moves), a string's length (5, 992 moves). Commuting and collection are proved for every program over the verbs.
+The state, the step, subtyping, method choice, and about 260 of the 423 primitives are written and check from nothing in 3.4 s. Tasks, requests, exits, exceptions, floats, definitions at run time, imports, macros' quoted code, generated functions, finalizers, weak references, identity tables and windows onto memory are in. What C calls back into Julia is a prelude in Julia, compared with rc1's own C code in 12,039 cases.
 
-Not there yet: tasks and requests as rows, splatting anything but tuples, generated functions, floats, quoted code, struct and method definitions at run time; the pause theorem and the tree; the two theorems lifted from verbs to whole moves; the comparison of single rows with rc1.
+**The main test is `tools/compare.py`:** 290 small programs of `Base` (text, values, control), run by the checker on this definition with our own method choice, and compared with rc1. Two rounds so far; each found real errors, which are repaired. The count of the last round stands under "Checks".
+
+Red team 1 found 13 programs that the state couldn't express; what became of each is below. Red team 2, a cold reader, is reading.
+
+Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`.
 
 ## What is proved or measured, and where
 
 | | | |
 |---|---|---|
-| Three runs, by `refl` | proved | `src/Examples.antt` |
+| Four runs of real `Base` code, by `refl` or by `tools/compare.py` | proved, ran | `src/Examples.antt` |
 | The laws of maps, for every list | proved | `src/Maps.antt` |
-| `independent`: programs of two tasks that touch nothing in common can change places | proved | `src/Commute.antt` |
-| `nobody_sees`: an engine that threw objects away and still answers, answers right | proved | `src/Collect.antt` |
-| All of it from nothing: 2,717 declarations in 32 files, none with a hole, 2.4 s | ran, 12:35 | `./check.sh check --no-cache src` |
+| `independent`: programs of two tasks that touch nothing in common can change places; `moves`: the same for whole moves of two threads | proved | `src/Commute.antt`, `src/Moves.antt` |
+| `nobody_sees`: an engine that threw objects away and still answers, answers right; the same for whole moves | proved | `src/Collect.antt`, `src/Moves.antt` |
+| `paused`: a run that was stopped after any move goes on as if it hadn't been | proved | `src/Meaning.antt` |
+| For every engine with a `decode`: what it said is a beginning of what the run says; if it ended, the run ends so; if the run ends, so does the engine with room; two engines agree (one thread, a world that answers) | proved | `src/Driven.antt` |
+| All of it from nothing: 44 modules, 5,728 declarations, none with a hole, 3.4 s | ran, 13:36 | `./check.sh check --no-cache src` |
+| 6,228 random operations on bits and 9,479 on floats: none differs from rc1's compiled code | ran | `tools/fuzz_bits.jl`, `tools/fuzz_floats.jl` |
+| `objectid` of symbols and strings, 17 cases: as rc1 | ran | `src/Hash.antt` |
+| The prelude: 12,039 comparisons with rc1's C code, identity tables place by place | ran | `prelude/test.jl` |
 
 ## Decisions, with reasons
 
@@ -47,13 +56,49 @@ Not there yet: tasks and requests as rows, splatting anything but tuples, genera
 17. **New plain memory is zero bytes,** where rc1 has garbage. An empty Memory is a new object each time, where rc1 has one for each type: `===` can see that. To repair or to report.
 18. **Inference is no oracle:** `return_type` is Julia code of the image, and is run.
 19. **A makers' map apart from tasks,** so that a lane of a loop can be one.
+20. **Finalizers and weak references are the prelude's own data,** the newest first. That a collector ran one early is an input, `happens n`: the task runs the prelude's `on_event n` between two statements and goes on.
+21. **A task's first call is the prelude's `start_task(t)`,** which never comes back; so only the main task's stack may empty.
+22. **Five C functions of our own,** for the prelude: wait for an event, leave, run this code, note something about a task.
+23. **A program's `CodeInfo` is an ordinary object** and is read once, when it's used. rc1's recorded choices of methods are gone.
+24. **Floats are Rattle's own IEEE library,** with one NaN. `muladd` is fused, as rc1's compiler does and its interpreter doesn't. A float that doesn't fit an integer goes to the nearest end, and NaN to 0; rc1's answer there depends on the machine. `@simd` sums run in order.
+25. **A `Bool` is a byte to operations on integers,** and an answer keeps its lowest bit.
+26. **`objectid` hashes how a value is written,** so what is `===` has the same. For symbols and strings it's rc1's own number. For all else rc1's depends on when Julia was built, so ours differs, and so does the order of a `Dict` with types, functions or plain structs as keys.
+27. **Types made in steps** take events of their own (`sets_super`, `sets_types`).
+28. **Atomic orders are checked, and all behave as the strongest.**
+29. **A Memory over somebody else's bytes is a small object that holds a pointer and a count.** Rows look through it to the cell below where the types agree, and through bytes where they don't. *Lost:* a second kind of object in the state.
+30. **A copy of whole cells copies cells, not bytes,** so what has no bytes (references, pointers) goes along.
+31. **A number finds its object again** (`whose`), so pointers survive as bytes; it reads what every `make` writes, so it clashes with making.
+32. **A maker that runs out takes a new stretch** from a counter in the state (`room`); only two makers that both run out clash.
+33. **rc1's rule for overlapping signatures is copied case by case** (`Specific.antt`), with a third answer, "can't tell".
+
+## What became of red team 1's findings
+
+| | |
+|---|---|
+| 1 pointers as numbers, `Cstring`, bytes | repaired: 30, 31, and `Cstring` keeps its place |
+| 2 windows, 11 a Memory over a String | repaired: 29. A String that rc1 cuts short in place stays long here |
+| 3 a chain of 37 tasks has no addresses | repaired: 32 |
+| 4 nothing can happen to a running task but a throw | repaired: `happens`, 20 |
+| 5 generators run at every call | repaired: the prelude keeps the code |
+| 6 `@overlay` methods seen by all | repaired: `Method.table` |
+| 7 another task's exceptions | repaired: two hidden cells of the `Task`; as arrays with traces they aren't written yet |
+| 8 traces without types | repaired in the shape: `Spot` |
+| 9 no row knows its thread | repaired: `Thread.number`. A run still starts with one thread, rc1 with two |
+| 10 the floating-point mode | answered: `set_zero_subnormals` says that the processor can't, which Julia allows |
+| 12 the order of some `Dict`s | stays: 26 |
+| 13 padding bytes; the address of a boxed immutable | the second stops now; the first is still silent |
+| Clauses | repaired: finalizers that put themselves back, worlds of finalizers and generators, varargs of generators, the pair's type, elements of 16 bytes, a `Bool` of 3, `typemax` as a world, constants that are younger |
 
 ## What failed, and why
 
 - *An immutable struct is inline if `new` always fills it* was wrong: rc1 keeps one inline with fields left out, if it has no references. Found by printing rc1's flags for 60 types.
 - *A struct without references is `isbits`* was wrong too: one with a small union inside isn't.
+- *Floats and a `NaN`'s sign*: `0.0/0.0` has the sign bit set on x86. We have one NaN.
+- *A task's stretch of addresses halves with every child:* 37 levels, and it's gone.
+- A commit went out unchecked (8d0c6218, a reserved word). Since then everything is checked before a commit.
+- A comparison with rc1 ran on files that were being edited, and said nothing. It runs on a copy of a commit now.
 - Names that clash with library names (`native`, `text`), helper functions that aren't `abbrev` in the library (`xor`), and a `cat` without input that waited for two minutes.
 
 ## Next step
 
-Take in the exporter's last version (`boxed`), then the pause theorem and the tree, then the theorems for whole moves, then more programs through the exporter as a test of single rows against rc1.
+Read the third round of the 290 programs and repair; take in the exporter's questions about types with rc1's answers, the lanes, and the cold reader's findings; then the table's open cells, ten rows in full, a fresh attack on the main claim, and the report.

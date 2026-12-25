@@ -1,0 +1,283 @@
+# Asks rc1 questions about types, and writes them with its answers as a module, for a checker to compare its own.
+#
+#     JULIA="julia -O1 --startup-file=no --threads=1,0"      # 1.14.0-rc1, and no other version
+#     $JULIA tools/questions.jl 300 1 src/Questions.antt      # 300 to a list, drawn with the seed 1
+#
+#   subtypes : List (Ty × Ty × Bool)      is the first a subtype of the second?
+#   specific : List (Ty × Ty × Bool)      is the first signature more specific than the second? Both are of one function, and they overlap
+#   choices : List (List Ty × Choice)     which method runs for a function and arguments of these types, and with which static parameters?
+#
+# `defs` declares all types that occur, without their fields. Its events are the methods of the functions in `choices`, without their code.
+#
+# In here a type is mostly a value, so no closure may hold one: Julia would compile that closure anew for each type.
+module Questions
+
+import Random
+include("export.jl")
+using .Export: app, val, ty, text, home, whole
+
+# ---- What to ask about: the functions and constructors of Base and Core with 2 to 60 methods
+
+"Everything that can be called, by the names in these modules and in all modules inside them."
+function callables()
+    modules, found, seen = Module[Core, Base], Any[], Base.IdSet{Any}()
+    for m in modules, n in names(m; all = true)
+        isdefinedglobal(m, n) || continue
+        x = getglobal(m, n)
+        x isa Module && parentmodule(x) === m && !(x in modules) && push!(modules, x)
+        x isa Union{Function,DataType,UnionAll} && !(x isa Core.Builtin) && !(x in seen) && (push!(seen, x); push!(found, x))
+    end
+    found
+end
+const SIGNATURES = [(f, [m.sig for m in ms]) for (f, ms) in ((f, methods(f)) for f in callables()) if 2 <= length(ms) <= 60]
+
+"The types that a signature has for its arguments, each under its variables."
+function pieces(@nospecialize(sig))
+    found = Any[]
+    for p in Base.unwrap_unionall(sig).parameters[2:end]
+        push!(found, Base.rewrap_unionall(p isa Core.TypeofVararg ? p.T : p, sig))
+    end
+    found
+end
+closed(@nospecialize(T)) = T isa Type && isempty(Export.open_vars(T))
+
+const LEAVES = Any[Int64, Int32, Int8, UInt8, UInt32, UInt64, Int128, Bool, Float64, Float32, Float16, BigInt, BigFloat, Char, String, SubString{String}, Symbol,
+    Nothing, Missing, Vector{Int64}, Vector{Any}, Vector{UInt8}, Vector{Vector{Int64}}, Matrix{Float64}, Array{Bool,3}, BitVector, Memory{UInt8},
+    Memory{Any}, MemoryRef{Int64}, UnitRange{Int64}, StepRange{Int64,Int64}, Base.OneTo{Int64}, Tuple{}, Tuple{Int64}, Tuple{Int64,String},
+    Tuple{Int64,Int64}, NTuple{3,Float64}, Tuple{Symbol,Vector{Int64}}, Pair{Symbol,Int64}, Pair{Int64,Int64}, Dict{String,Int64}, Set{Int64},
+    @NamedTuple{a::Int64}, @NamedTuple{}, typeof(+), typeof(identity), Base.RefValue{Int64}, IOBuffer, Rational{Int64}, Complex{Float64}, Ptr{UInt8},
+    Ptr{Nothing}, CartesianIndex{2}, CartesianIndices{2,NTuple{2,Base.OneTo{Int64}}}, Colon, Module, Method, Expr, Task, GlobalRef, Core.SSAValue,
+    ErrorException, Base.Generator{UnitRange{Int64},typeof(identity)}, SubArray{Int64,1,Vector{Int64},Tuple{UnitRange{Int64}},true},
+    (Core.Typeof(T) for T in (Int64, Float64, String, Any, Integer, Vector, Vector{Int64}, Array, Tuple, Tuple{Int64}, Union{}, Union{Int64,String}, Type))...]
+
+"All types that stand in a signature for one argument, and some more."
+const PIECES = let found = Any[], seen = Set{Any}()
+    for T in [LEAVES; reduce(vcat, [pieces(s) for (_, sigs) in SIGNATURES for s in sigs])]
+        closed(T) && !(T in seen) && (push!(seen, T); push!(found, T))
+    end
+    found
+end
+const CONCRETE = filter(isconcretetype, PIECES)
+
+# ---- Drawing
+
+const RNG = Random.Xoshiro(0)
+draw(xs) = rand(RNG, xs)
+chance(p) = rand(RNG) < p
+
+"Those of `xs` that lie between these two types."
+function between(xs, @nospecialize(low), @nospecialize(high))
+    found = Any[]
+    for x in xs
+        low <: x && x <: high && push!(found, x)
+    end
+    found
+end
+
+"T with some type in place of each variable around it, or `nothing` if none was found."
+function filled(@nospecialize(T))
+    while T isa UnionAll
+        v, name = T.var, String(T.var.name)
+        fits = name in ("N", "M", "L", "n") ? Any[0, 1, 2, 3] : name in ("names", "an", "bn") ? Any[(), (:a,), (:b, :a)] : between(LEAVES, v.lb, v.ub)
+        T = try
+            T{isempty(fits) ? v.ub : draw(fits)}
+        catch
+            return nothing
+        end
+    end
+    T
+end
+
+"A type that a value can have, or by which a call looks up a type; one that `T` fits. `nothing` if none was found."
+function concrete(@nospecialize(T))
+    T = filled(T)
+    T isa Type || return nothing
+    T isa Core.TypeEq && return Core.Typeof(T.T)
+    isconcretetype(T) && !(T <: Type) && return T
+    fits = between(chance(0.8) ? LEAVES : CONCRETE, Union{}, T)
+    isempty(fits) ? nothing : draw(fits)
+end
+
+"The types of a call that fits this signature, the function's first. `nothing` if none was found."
+function call(@nospecialize(sig))
+    sig = filled(sig)
+    sig isa DataType || return nothing
+    types = Any[]
+    for p in sig.parameters
+        n = p isa Core.TypeofVararg ? (isdefined(p, :N) && p.N isa Int ? p.N : draw(0:3)) : 1
+        for _ in 1:n
+            T = concrete(p isa Core.TypeofVararg ? p.T : p)
+            T === nothing && return nothing
+            push!(types, T)
+        end
+    end
+    types
+end
+
+two_of(sigs) = (draw(sigs), draw(sigs))
+some_sigs() = last(draw(SIGNATURES))
+
+# ---- 1. Subtypes
+
+"Forms with variables, tuples and unions, each made from two other types and a number."
+const FORMS = Any[(A, B, n) -> NTuple{n,A}, (A, B, n) -> Tuple{Vararg{A}}, (A, B, n) -> NTuple{N,A} where N, (A, B, n) -> Tuple{A,Vararg{B}}, (A, B, n) -> Tuple{A,B},
+    (A, B, n) -> Tuple{A,A}, (A, B, n) -> Tuple{A,B,B}, (A, B, n) -> Tuple{T,T} where T, (A, B, n) -> Tuple{T,T} where T<:A, (A, B, n) -> Tuple{T,Vararg{T}} where T,
+    (A, B, n) -> Tuple{Vararg{T}} where T, (A, B, n) -> Tuple{Vararg{T}} where T<:A, (A, B, n) -> NTuple{N,T} where {N,T}, (A, B, n) -> NTuple{2,T} where T,
+    (A, B, n) -> Tuple{Vector{T},T} where T, (A, B, n) -> Tuple{T,Vector{T}} where T<:A, (A, B, n) -> Tuple{T,S} where {T,S<:T},
+    (A, B, n) -> Tuple{NTuple{N,A},NTuple{N,B}} where N, (A, B, n) -> Tuple{Array{T,N},Vararg{Int64,N}} where {T,N}, (A, B, n) -> Tuple{Vector{A},A},
+    (A, B, n) -> Tuple{A,Vector{B}}, (A, B, n) -> Union{A,B}, (A, B, n) -> Union{A,Nothing}, (A, B, n) -> Union{Vector{A},B}, (A, B, n) -> Tuple{Union{A,B}},
+    (A, B, n) -> Tuple{Union{A,B},Union{A,B}}, (A, B, n) -> Tuple{T,Union{T,B}} where T, (A, B, n) -> Type{A}, (A, B, n) -> Core.Typeof(A), (A, B, n) -> Type{T} where T<:A,
+    (A, B, n) -> Type{Union{A,B}}, (A, B, n) -> Type{Vector{T}} where T, (A, B, n) -> Tuple{Type{T},T} where T, (A, B, n) -> Tuple{Core.Typeof(A),A},
+    (A, B, n) -> Tuple{Type{A},Any}, (A, B, n) -> Vector{A}, (A, B, n) -> Vector{T} where T<:A, (A, B, n) -> Vector{Vector{T}} where T, (A, B, n) -> Vector{Vector{T} where T},
+    (A, B, n) -> Vector{<:Union{A,B}}, (A, B, n) -> Vector{Union{A,B}}, (A, B, n) -> AbstractArray{A}, (A, B, n) -> Pair{A,B}, (A, B, n) -> Pair{T,T} where T,
+    (A, B, n) -> Pair{<:A,<:B}, (A, B, n) -> Pair{T,S} where {T,S<:T}, (A, B, n) -> Ref{A}, (A, B, n) -> Dict{A}, (A, B, n) -> Dict{<:Any,B}]
+formed(@nospecialize(A), @nospecialize(B)) = draw(FORMS)(A, B, draw(0:3))
+small() = chance(0.7) ? draw(LEAVES) : draw(Any[Any, Integer, Real, Number, Signed, AbstractFloat, AbstractString, AbstractVector, AbstractArray, Type, DataType, Function, Tuple])
+
+above(@nospecialize(T)) = Base.unwrap_unionall(T) isa DataType ? supertype(T) : nothing
+
+const PAIRS = [
+    "two signatures of one function" => () -> two_of(some_sigs()),
+    "a call and a signature" => () -> (sigs = some_sigs(); ts = call(draw(sigs)); ts === nothing ? nothing : (Tuple{ts...}, draw(sigs))),
+    "a signature with its variables filled in, and one of the same function" => () -> (sigs = some_sigs(); (filled(draw(sigs)), draw(sigs))),
+    "where two signatures meet, and one of them" => () -> (sigs = two_of(some_sigs()); (typeintersect(sigs...), draw(sigs))),
+    "two types of arguments" => () -> (draw(PIECES), draw(PIECES)),
+    "a type and one above it" => () -> (A = draw(PIECES); B = above(A); (A, chance(0.5) ? B : above(B))),
+    "an argument's type and one that it fits" => () -> (B = draw(PIECES); B === Any ? nothing : (draw(between(PIECES, Union{}, B)), B)),
+    "a field's type and an argument's" => () -> (S = draw(CONCRETE); fieldcount(S) == 0 ? nothing : (fieldtype(S, draw(1:fieldcount(S))), draw(PIECES))),
+    "two forms" => () -> (A = small(); B = small(); (formed(A, B), formed(chance(0.7) ? A : small(), chance(0.7) ? B : small()))),
+    "a type and a form" => () -> (A = small(); B = small(); T = formed(A, B); (something(concrete(T), A), formed(A, B))),
+    "a form with its variables filled in, and the form" => () -> (T = formed(small(), small()); (filled(T), T)),
+]
+
+"Can this be written? Its variables, texts and declarations are numbered on the way."
+written(types...) = try
+    foreach(ty, types)
+    true
+catch e
+    e isa Export.NoPlace || rethrow()
+    false
+end
+
+"Up to `n` different questions, half of them with the answer yes. `draw_one` gives two types and a comment, and `answer` rc1's answer."
+function questions(n, draw_one, answer)
+    asked, found, left = Set{String}(), Tuple[], Dict(true => cld(n, 2), false => fld(n, 2))
+    for _ in 1:300n
+        a, b, about = draw_one()
+        closed(a) && closed(b) && string(a) != string(b) || continue
+        name, yes = string(a, " | ", b), answer(a, b)
+        (name in asked || left[yes] == 0 || !written(a, b)) && continue
+        push!(asked, name)
+        push!(found, (a, b, yes, about))
+        left[yes] -= 1
+        length(found) == n && break
+    end
+    found
+end
+
+subtypes(n) = questions(n, () -> ((about, pair) = draw(PAIRS); (something(pair(), (nothing, nothing))..., about)), (a, b) -> a <: b)
+
+# ---- 2. More specific
+
+more_specific(@nospecialize(a), @nospecialize(b)) = ccall(:jl_type_morespecific, Cint, (Any, Any), a, b) != 0
+
+"Pairs of signatures that meet, each both ways round. In two thirds neither is inside the other: then rc1's rule is all that decides."
+function specific(n)
+    found, asked = Tuple[], Set{Set{String}}()
+    all_sigs = [(s, sigs) for (_, sigs) in SIGNATURES for s in sigs]        # a function with more methods comes up more often
+    for _ in 1:1000n
+        a, sigs = draw(all_sigs)
+        b = draw(sigs)
+        names = Set((string(a), string(b)))
+        (length(names) == 1 || names in asked || typeintersect(a, b) === Union{}) && continue
+        inside = a <: b || b <: a
+        (inside ? length(found) % 6 >= 2 : length(found) % 6 < 2) && continue
+        written(a, b) || continue
+        push!(asked, names)
+        push!(found, (a, b, more_specific(a, b), inside ? "" : "neither is inside the other"))
+        push!(found, (b, a, more_specific(b, a), last(found[end])))
+        length(found) >= n && break
+    end
+    found
+end
+
+# ---- 3. Which method
+
+function choices(n, functions)
+    world = Base.get_world_counter()
+    picked, places, methods_ = Any[], IdDict{Method,Int}(), Method[]
+    for (f, sigs) in Random.shuffle(RNG, SIGNATURES)
+        length(picked) == functions && break
+        ms = filter(m -> !haskey(places, m), collect(Method, methods(f)))       # each module has an `include` of its own, all of one type
+        length(methods_) + length(ms) <= 400 && all(m -> written(m.sig), ms) || continue
+        push!(picked, sigs)
+        for m in ms
+            places[m] = length(push!(methods_, m)) - 1
+            home(m.module)
+        end
+    end
+    found, asked = Tuple[], Set{String}()
+    for _ in 1:100n
+        sigs = draw(picked)
+        types = call(draw(sigs))
+        types === nothing && continue
+        length(types) > 1 && chance(0.25) && (types[draw(2:length(types))] = draw(LEAVES))      # so that some fit nothing
+        string(types) in asked && continue
+        written(types...) || continue
+        fitting = Base._methods_by_ftype(Tuple{types...}, -1, world)
+        all(m -> haskey(places, m.method), fitting) || continue     # a method of another function, for all functions of some kind
+        best = Export.K.choose(Tuple{types...}, world)
+        push!(asked, string(types))
+        push!(found, (types, best === nothing ? app(isempty(fitting) ? "nobody" : "several") :
+            app("runs", places[best.method], Any[val(p) for p in best.sparams]), length(fitting), best))
+        length(found) == n && break
+    end
+    found, methods_
+end
+
+# ---- The module
+
+function main(n, seed, path)
+    n, seed = parse(Int, n), parse(Int, seed)
+    Random.seed!(RNG, seed)
+    for (name, from) in ("runs" => "julia.Rows", "nobody" => "julia.Rows", "several" => "julia.Rows", "Choice" => "julia.Rows", "Bool" => "std.Bool")
+        Export.MODULE_OF[name] = from
+        push!(Export.TAKEN, name)
+    end
+    foreach(name -> push!(Export.TAKEN, name), ("defs", "subtypes", "specific", "a_method"))
+    Export.begin_with_the_known()
+    below = subtypes(n)
+    more = specific(n)
+    calls, methods_ = choices(n, 40)
+    declarations = Export.declarations([]; with_fields = false)
+
+    said(x) = Export.plainly(x)
+    asked(qs, sign) = [(string("(", whole(ty(a)), ", ", whole(ty(b)), ", ", yes, ")"),
+        string(i - 1, " ", said(a), "  ", sign, "  ", said(b), about == "" ? "" : string("    (", about, ")"))) for (i, (a, b, yes, about)) in enumerate(qs)]
+    fits(k) = string(k, k == 1 ? " fits" : " fit")
+    Export.write_module(path, function (io)
+            println(io, "-- Questions about types and methods, with the answers of Julia 1.14.0-rc1. Written by tools/questions.jl ", n, " ", seed, ".")
+            println(io, "-- subtypes: is the first a subtype of the second? ", count(q -> q[3], below), " yes, ", count(q -> !q[3], below), " no.")
+            println(io, "-- specific: is the first signature more specific than the second? ", count(q -> q[3], more), " yes, ", count(q -> !q[3], more), " no.")
+            println(io, "-- choices: which method runs, by its place in `events`? ", length(calls), " calls: ", count(c -> c[4] !== nothing, calls), " run one, ",
+                count(c -> c[3] == 0, calls), " fit none, ", count(c -> c[4] === nothing && c[3] > 0, calls), " are ambiguous.")
+            println(io, "-- The types are declared without their fields, and the methods have no code.\n--")
+        end, function (io)
+            Export.write_declarations(io, declarations)
+            println(io, "\nabbrev a_method : Ty → Text → ℕ → ℕ → S.Event")
+            println(io, "a_method sig name home k = adds (record { sig = sig; name = name; home = home; body = none; generator = none; object = start k; table = none })")
+            Export.a_list(io, "events", "S.Event", [(string("a_method ", Export.part(ty(m.sig)), " ", whole(text(m.name)), " ", home(m.module), " ", 1_000_000 + i),
+                string(i - 1, " ", said(m))) for (i, m) in enumerate(methods_)])
+            println(io, "\nabbrev pub defs : S.Defs\ndefs = record { types = declarations; modules = modules; events = events }")
+            Export.a_list(io, "pub subtypes", "(Ty × Ty × Bool)", asked(below, "<:"))
+            Export.a_list(io, "pub specific", "(Ty × Ty × Bool)", asked(more, "before"))
+            Export.a_list(io, "pub choices", "(List Ty × Choice)", [(string("(", whole(Any[ty(T) for T in types]), ", ", whole(answer), ")"),
+                string(i - 1, " ", said(Tuple{types...}), "    ", fits(k), best === nothing ? "" : string(", ", said(best.method)))) for (i, (types, answer, k, best)) in enumerate(calls)])
+        end)
+    println(path, ": ", length(below), " subtypes, ", length(more), " specific, ", length(calls), " choices among ", length(methods_), " methods, ",
+        length(declarations), " declarations")
+end
+
+end
+
+Questions.main(ARGS...)

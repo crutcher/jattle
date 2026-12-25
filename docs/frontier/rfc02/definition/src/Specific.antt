@@ -11,6 +11,7 @@ from julia.State use Defs, Ref, Ty, Val, Vals, Var, bits, bottom, every, named, 
 from julia.Lists use len, upto
 from julia.Maps use same_ref
 from julia.Types use alike, any_free, given, lower, open_ty, pack, put_ty, same_ty, same_val, super_of, upper, var_ref
+from julia.Flags use concrete
 from julia.Rows use Verdict, fails, holds, unsure
 from julia.TypeRows use TYPE
 
@@ -150,6 +151,52 @@ mod _ (D : Defs) (below : Ty → Ty → Verdict) where
   abbrev pub equal : Around → Val → Val → Verdict
   equal e (typ s) (typ t) = cond (same_ty s t) holds (both (below (closed e s) (closed e t)) (below (closed e t) (closed e s)))
   equal e x y = says (same_val x y)
+
+  -- Have two types nothing in common? A quick look at their heads and parameters, which says no in doubt.
+  abbrev pub same_head : Ty → Ty → Bool
+  same_head (named n ps) (named m qs) = eqb n m
+  same_head (type x) (type y) = true
+  same_head (only x) (only y) = true
+  same_head s t = false
+
+  abbrev pub reaches : ℕ → Ty → Ty → Bool
+  reaches zero s t = false
+  reaches (suc k) s t = same_head s t || elim (super_of D s) [ some u ↦ reaches k u t | none ↦ false ]
+
+  abbrev pub unwrapped : Ty → Ty
+  unwrapped (every v t) = unwrapped t
+  unwrapped t = t
+
+  abbrev pub params_apart : (Ty → Ty → Bool) → List Val → List Val → Bool
+  params_apart f (typ (vararg s) ∷ xs) ys = false
+  params_apart f (typ (varargs s n) ∷ xs) ys = false
+  params_apart f xs (typ (vararg t) ∷ ys) = false
+  params_apart f xs (typ (varargs t n) ∷ ys) = false
+  params_apart f (typ (var v) ∷ xs) (y ∷ ys) = params_apart f xs ys
+  params_apart f (x ∷ xs) (typ (var w) ∷ ys) = params_apart f xs ys
+  params_apart f (typ s ∷ xs) (typ t ∷ ys) = f s t || params_apart f xs ys
+  params_apart f (typ s ∷ xs) (y ∷ ys) = not (is_any s) || params_apart f xs ys
+  params_apart f (x ∷ xs) (typ t ∷ ys) = not (is_any t) || params_apart f xs ys
+  params_apart f (x ∷ xs) (y ∷ ys) = not (same_val x y) || params_apart f xs ys
+  params_apart f xs ys = false
+
+  abbrev pub apart_by : (Ty → Ty → Bool) → Ty → Ty → Bool
+  apart_by f (union a a') b = f a b && f a' b
+  apart_by f a (union b b') = f a b && f a b'
+  apart_by f (var v) b = false
+  apart_by f a (var w) = false
+  apart_by f bottom b = true
+  apart_by f a bottom = true
+  apart_by f (type x) (type y) = params_apart f (x ∷ []) (y ∷ [])
+  apart_by f (only x) (only y) = params_apart f (x ∷ []) (y ∷ [])
+  apart_by f (named n ps) (named m qs) = cond (eqb n m) (params_apart f (given ps) (given qs))
+    (not (reaches 40 (named n ps) (named m qs)) && not (reaches 40 (named m qs) (named n ps)))
+  apart_by f a b = not (reaches 40 a b) && not (reaches 40 b a)
+
+  abbrev pub apart : ℕ → Ty → Ty → Bool
+  apart zero a b = false
+  apart (suc k) a b = not (same_ty a b || is_any a || is_any b || alike K.TypeofBottom a)
+    && ((concrete D a && concrete D b) || apart_by (apart k) (unwrapped a) (unwrapped b))
 
   -- the first in an invariant place? the variables around, and the two
   abbrev Rule : Type 0
@@ -364,8 +411,7 @@ mod _ (D : Defs) (below : Ty → Ty → Verdict) where
           (cond (same_ty (upper w) bottom) fails
             (cond (open_ty [] s)
               (decide (more false e (typ s) (typ (upper w))) holds (decide (equal e (typ s) (typ (upper w))) (says (ltb (times e w) 2)) fails))
-              (decide (inside e (typ s) (typ (upper w))) (decide (more false e (typ (upper w)) (typ s)) fails holds)
-                (unsure (bytes "whether a parameter and a variable's bound can meet")))))
+              (cond (apart 60 s (upper w)) fails (decide (more false e (typ (upper w)) (typ s)) fails holds))))
           (more false e (typ s) (typ (upper w)))
         two_named : ℕ → Vals → ℕ → Vals → Verdict
         two_named n ps m qs = cond (alike K.TypeofBottom (named n ps) && is_kind (named m qs)) holds (upwards 40 e n ps m qs false)

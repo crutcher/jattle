@@ -138,7 +138,7 @@ with ThreadPoolExecutor(NPROC) as pool:
     for r in results: total += r[1]
     print(f"{total} programs to run", flush=True)
     done = 0
-    waiting = {pool.submit(run, [ANTT, "nf", "--whole", f"src/Run{r[0]}.antt", t], project, LIMIT): (r, t) for r in results if r[2] for t in r[2]}
+    waiting = {pool.submit(run, [ANTT, "nf", "--whole", "--step-limit", "2000000000", f"src/Run{r[0]}.antt", t], project, LIMIT): (r, t) for r in results if r[2] for t in r[2]}
     for w in as_completed(waiting):
         (r, t), (code, out, err) = waiting[w], w.result()
         part, first = t.split("_"); done += 1

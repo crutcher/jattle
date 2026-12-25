@@ -313,7 +313,8 @@ struct Declaration
     note::String
 end
 
-function declare(tn::Core.TypeName)
+"The declaration of a type, with its fields or without."
+function declare(tn::Core.TypeName; with_fields = true)
     d = Base.unwrap_unionall(tn.wrapper)::DataType
     said = plainly(tn.wrapper)
     if d <: Function && isdefined(d, :instance) && isempty(d.parameters) && (d.super === Function || d.super === Core.Builtin)
@@ -321,8 +322,8 @@ function declare(tn::Core.TypeName)
         return Declaration(f isa Core.Builtin ? app("a_builtin", text(tn.name), home(tn.module), builtin_name(f)) :
             app("a_function", text(tn.name), home(tn.module)), said)
     end
-    n = length(tn.names)
-    given = n - tn.n_uninitialized
+    n = with_fields ? length(tn.names) : 0
+    given = max(0, n - tn.n_uninitialized)
     numbers(ok) = Any[i - 1 for i in 1:n if ok(d, i)]
     types, hidden = collect(Any, d.types)[1:n], Symbol[]
     if d in RUNTIMES_OWN
@@ -336,7 +337,7 @@ function declare(tn::Core.TypeName)
     Declaration([
         "name" => text(tn.name), "home" => home(tn.module),
         "params" => d === Tuple ? Any[] : Any[tyvar(v) for v in d.parameters], "super" => app("some", ty(d.super)),
-        "fields" => Any[text(x) for x in tn.names], "types" => Any[ty(T) for T in types],
+        "fields" => Any[text(x) for x in tn.names[1:n]], "types" => Any[ty(T) for T in types],
         "consts" => ismutabletype(d) ? numbers(isconst) : Any[], "atomics" => numbers(Base.isfieldatomic), "kind" => kind, "builtin" => "none",
     ], isempty(hidden) ? said : string(said, "; `Any` stands for the type of ", join(hidden, ", ")))
 end
@@ -665,11 +666,11 @@ function starts(xs)
 end
 
 "Every type that turned up in the run, and then all that the declarations themselves mention. So this comes last."
-function declarations(seen)
+function declarations(seen; with_fields = true)
     foreach(ty, sort!(collect(Any, seen); by = string))
     ds = Declaration[]
     while length(ds) < length(DECLARED)
-        push!(ds, declare(DECLARED[length(ds)+1]))
+        push!(ds, declare(DECLARED[length(ds)+1]; with_fields))
     end
     ds
 end
@@ -680,7 +681,7 @@ function gather(programs, others)
     methods = Ran[ran(m) for m in unique(m for p in programs for m in p.trace.methods)]
     known, left_out = meanings(names_in(programs))
     # programs that were tried and left out may have brought up objects
-    needed = starts([others..., (text(nameof(m)) for m in MODULES)..., (first(k) for k in known)..., (x for r in methods for x in (r.code, r.generator, app("start", r.object)))...])
+    needed = starts([others..., (first(k) for k in known)..., (x for r in methods for x in (r.code, r.generator, app("start", r.object)))...])
     filter!(o -> o.start in needed, OBJECTS)
     (; methods, meanings = known, left_out, declarations = declarations(all(:seen)), lent = foldl(union, (p.trace.lent for p in programs)))
 end
@@ -740,7 +741,7 @@ function write_method(io, r::Ran)
     println(io, "    lines = [\n", filled(r.lines, "      "), " ] }) }")
 end
 
-function write_image(io, g)
+function write_declarations(io, ds)
     println(io, "\n-- the declaration of a function's type: it has no field, and so one value")
     println(io, "abbrev a_function : Text → ℕ → S.Decl")
     println(io, "a_function name home = record {")
@@ -749,9 +750,13 @@ function write_image(io, g)
     println(io, "\nabbrev a_builtin : Text → ℕ → Builtin → S.Decl")
     println(io, "a_builtin name home b = record (a_function name home) { super = some ", whole(ty(Core.Builtin)), "; builtin = some b }")
     a_list(io, "declarations", "S.Decl",
-        [(d.term isa App ? whole(d.term) : record(d.term...), string(i - 1, " ", d.note)) for (i, d) in enumerate(g.declarations)])
+        [(d.term isa App ? whole(d.term) : record(d.term...), string(i - 1, " ", d.note)) for (i, d) in enumerate(ds)])
     a_list(io, "modules", "(Text × ℕ)",
         [(string("(", whole(text(nameof(m))), ", ", home(parentmodule(m)), ")"), string(i - 1, " ", m)) for (i, m) in enumerate(MODULES)])
+end
+
+function write_image(io, g)
+    write_declarations(io, g.declarations)
     a_list(io, "objects", "(S.Ref × S.Obj)",
         [(string("(start ", o.start, ", record { type = ", whole(o.type), "; at = some ", o.at, "; bytes = ", o.bytes, "; cells = ", whole(o.cells), " })"), o.note)
          for o in sort(OBJECTS; by = o -> o.start)])
@@ -776,7 +781,7 @@ function write_uses(io, written)
     words = Set(split(replace(written, r"(^|\s)--\s.*$"m => "", r"\S+ = " => ""), r"[\s(){};,]+"))
     foreach(T -> any(startswith(T * "."), words) && push!(words, T), ("Builtin", "Foreign"))
     println(io, "from Prim.Native.Nat use ℕ")
-    for from in ("std.Bool", "std.List", "std.Option", "julia.Names", "julia.State")
+    for from in sort!(unique(["std.List"; collect(values(MODULE_OF))]); by = m -> (startswith(m, "julia"), m))
         from == "julia.State" && println(io, "use julia.State as S")
         brought = from == "std.List" ? ["List", "[]", "◌∷◌"] : sort!([n for (n, place) in MODULE_OF if place == from && n in words])
         isempty(brought) && continue
@@ -796,13 +801,31 @@ end
 counts(g) = string(length(g.methods), " methods with ", sum(r -> length(r.code), g.methods; init = 0), " statements, ",
     length(g.declarations), " declarations, ", length(g.meanings), " bindings")
 
-"Writes the file: `about` says what it is, and `last` writes what stands after the image."
-function write_file(path, g, about, last)
-    both(io) = (write_image(io, g); last(io))
-    both(devnull)
+"Writes a module whose terms `body` writes, after what `about` says."
+function write_module(path, about, body)
+    body(devnull)
+    n = 0
+    while n < length(MODULES)       # the writing may have met modules after their list was written
+        n += 1
+        home(parentmodule(MODULES[n]))
+        whole(text(nameof(MODULES[n])))
+    end
     COUNTING[] = false
-    written = sprint(write_names) * sprint(both)
+    written = sprint(write_names) * sprint(body)
     open(path, "w") do io
+        about(io)
+        println(io, """
+            -- A text is written `'push!'`, a type as in Julia, and the number of a declaration with parameters `Ptr′`. `T#7` is the type variable T whose
+            -- name is `start 7`, and `Vector#7` is Vector{T} for that T. In a name, `·` is a dot, `‚` a comma, and ⟨ ⟩ are braces.""")
+        println(io, "-- Modules: ", join((string(i - 1, " ", m) for (i, m) in enumerate(MODULES)), ", "), ".")
+        write_uses(io, written)
+        println(io)
+        print(io, written)
+    end
+end
+
+"Writes an image: `about` says what it is, and `last` writes what stands after it."
+write_file(path, g, about, last) = write_module(path, function (io)
         about(io)
         println(io, "-- In here: ", counts(g), ".")
         foreach(((what, names),) -> println(io, "-- The run calls these ", what, ":\n", filled(names, "--     ")), lent(g))
@@ -811,15 +834,8 @@ function write_file(path, g, about, last)
         println(io, """
             --
             -- Statements, slots and static parameters count from 1; all else from 0, the numbers of fields too. In a list, the number after `--` is the
-            -- line's own. `'push!'` is a text, `Int64` a type, and `Ptr′` the number of a declaration with parameters. `T#7` is the type variable T whose
-            -- name is `start 7`, and `Vector#7` is Vector{T} for that T. `push!‹array·jl:9›` is the method that array.jl defines at line 9. In a name, `·`
-            -- is a dot, `‚` a comma, and ⟨ ⟩ are braces.""")
-        println(io, "-- Modules: ", join((string(i - 1, " ", m) for (i, m) in enumerate(MODULES)), ", "), ".")
-        write_uses(io, written)
-        println(io)
-        print(io, written)
-    end
-end
+            -- line's own. `push!‹array·jl:9›` is the method that array.jl defines at line 9.""")
+    end, io -> (write_image(io, g); last(io)))
 
 function report(name, g, more)
     println(name, ": ", counts(g), ", ", more)
@@ -908,4 +924,5 @@ end
 
 end
 
-Export.main(ARGS...)
+# tools/questions.jl brings this file in for its terms
+abspath(PROGRAM_FILE) == @__FILE__() && Export.main(ARGS...)
