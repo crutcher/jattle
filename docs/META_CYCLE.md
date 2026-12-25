@@ -60,7 +60,8 @@ The trajectory console (https://claude.ai/artifact/8M5YoTCGB9cj1wm864z7KA) shows
 Now, Next and Later, with each milestone's ETA and its margin from recent throughput, as of the last plan step. How the plan is
 kept, the work queue and plan steps: [PLANNING.md](PLANNING.md). The schedule project
 (https://github.com/users/crutcher/projects/4, read with `tools/python/schedule.py list`) holds the order
-to take it in, and the two-week iteration that order puts each issue in.
+to take it in, and the iteration that order puts each issue in, filled at the measured closing rate (one-day iterations
+once `schedule.py sync --reset-iterations --apply` has run).
 
 ### Decisions: before every cycle
 

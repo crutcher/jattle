@@ -22,11 +22,18 @@
                                  keeps the claim:* labels and the Claimable field in step (the label
                                  wins). Without --apply all of it is a dry run: nothing is written,
                                  and it prints what --apply would change (#1943)
+  schedule.py sync --reset-iterations [--apply]
+                                 rewrites the Iteration field to one-day iterations from today and
+                                 places every open issue in them; without --apply it prints the
+                                 measured rate, the issues per iteration and each milestone's last
+                                 iteration, before and after, and how many values would change
 
 The verbs on one item (add, kind, claim, review, release, move) read that item alone, in one query
 (`item_rows`); only `move` and `add` then read the whole project, once, to renumber. Rank and Iteration
 are written twenty values to a request (`set_values`).
-  --per-iteration N              (add, move, sync) open tasks per iteration; 8 by default
+  --per-iteration N              (add, move, sync) open tasks per iteration; by default measured
+                                 (`capacity`): the non-epic issues closed a day over the last 3 days,
+                                 clamped to 8..400, times the iteration's days
   schedule.py audit [--strict]   what keeps the schedule and the queue from showing the work
   schedule.py check              resolves the names this tool looks up (exit 1 if one is missing)
   schedule.py setup              creates what is missing of the Agent and Claimable fields and the
@@ -56,14 +63,19 @@ it, so that other views and tools can sort by it. Dragging doesn't change Rank: 
 into step, changing as few ranks as it can. `list` and `json` read the dragged order, so they are
 right even before a sync.
 
-The Iteration field (two-week iterations) is derived from the order too, by `derive`: rescheduling is
-dragging, and the iterations follow on the next sync. Tasks are walked in order, and each takes the
-earliest iteration that has room (`--per-iteration`) and is later than those of its open blockers. An
+The Iteration field (one-day iterations, GitHub's shortest, since `sync --reset-iterations`; two-week
+ones before) is derived from the order too, by `derive`: rescheduling is dragging, and the iterations
+follow on the next sync. Tasks are walked in order, and each takes the earliest iteration that has
+room and is later than those of its open blockers. The room is measured, not fixed (`capacity`): the
+project's non-epic issues closed over the last three days, a day, clamped, times the iteration's
+days, so the roadmap stretches as far as the work does at today's pace; `--per-iteration` overrides
+it. The Roadmap view draws by the date field its settings name, which has to be Iteration (set in the
+web UI). An
 epic (type Epic, or with no type, labelled `epic`) takes no room: it goes in the iteration of its
 milestone's last open task, or, if its milestone has none, the first one after its blockers. A
 blocker outside the project, or closed, is ignored; one later in the order can't push an issue back,
-so the issue lands before its blocker and `sync` names it. When the issues need more iterations than the field has, `sync` adds them, two
-weeks each, keeping the existing ones' ids. It writes an issue's iteration only when it changes.
+so the issue lands before its blocker and `sync` names it. When the issues need more iterations than
+the field has, `sync` adds them, as long as the last, keeping the existing ones' ids. It writes an issue's iteration only when it changes.
 
 The Kind field (a single select: Feature, Meta or Introspection) says which share of the
 introspection:meta:feature budget an issue's work counts in (docs/META_CYCLE.md). The audits read it, and
@@ -125,9 +137,19 @@ HANDOFF, FLOAT, MERGEABLE = "handoff", "float", "mergeable"
 FLOAT_STALE_DAYS = 7
 LEASE_HOURS = 48
 STEP = 10
+# Open tasks per iteration when no rate was measured (and the least a measured day gives).
 PER_ITERATION = 8
+# Capacity is measured (#2160's roadmap follow-up): the project's non-epic issues closed per day over
+# the trailing `RATE_DAYS` days, clamped to [`RATE_MIN`, `RATE_MAX`] a day, times the iteration's days.
+RATE_DAYS, RATE_MIN, RATE_MAX = 3, PER_ITERATION, 400
+# `sync --reset-iterations` rewrites the Iteration field to iterations of `RESET_DAYS` days from today,
+# at least `RESET_MIN` of them, titled `RESET_TITLE` and a number.
+RESET_DAYS, RESET_MIN, RESET_TITLE = 1, 14, "Day "
 # Seconds to wait after each write, under GitHub's secondary rate limit for mutations.
 PAUSE = 1.0
+# Seconds between the batched writes of one `set_values` (the rate limit is the account's, shared by
+# every agent).
+BULK_PAUSE = 3.0
 
 
 def graphql(query, **variables):
@@ -303,7 +325,7 @@ ITEM_FIELDS = """
   agent: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldTextValue { text } }
   claimable: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
 """ % (RANK, ITERATION, KIND, STATUS, AGENT, CLAIMABLE_FIELD)
-ISSUE_FIELDS = """id number title state url updatedAt issueType { name } milestone { title }
+ISSUE_FIELDS = """id number title state url updatedAt closedAt issueType { name } milestone { title }
   labels(first: 50) { nodes { name } }
   closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number state updatedAt } }
   subIssues(first: 50) { nodes { number state } }
@@ -331,7 +353,7 @@ def issue_row(node, issue):
             "status": status, "queue": queue_state(status),
             "agent": (node.get("agent") or {}).get("text") or None,
             "claimable": ((node.get("claimable") or {}).get("name") or "").strip().lower() or None,
-            "updated": issue.get("updatedAt"),
+            "updated": issue.get("updatedAt"), "closed": issue.get("closedAt"),
             "prs": [{"number": p["number"], "state": p["state"], "updated": p.get("updatedAt")}
                     for p in (issue.get("closedByPullRequestsReferences") or {}).get("nodes", [])],
             "subs": sorted(s["number"] for s in (issue.get("subIssues") or {}).get("nodes", [])
@@ -524,11 +546,35 @@ def stacks_of(prs, wanted):
 
 
 def scheduled(proj):
-    """The open issues in schedule order, each with its 1-based place in it."""
-    rows = [r for r in items(proj) if r["state"] == "OPEN"]
+    """The open issues in schedule order, each with its 1-based place in it. The same read measures
+    the closing rate (`closed_rate`), kept in `proj["closed"]` for `capacity`."""
+    every = items(proj)
+    proj["closed"] = closed_rate(every)
+    rows = [r for r in every if r["state"] == "OPEN"]
     for place, row in enumerate(rows, 1):
         row["place"] = place
     return rows
+
+
+def closed_rate(rows, now=None, days=RATE_DAYS):
+    """How many of `rows` (the project's issues) that aren't epics were closed in the `days` days up to
+    `now`: (that count, the count a day)."""
+    now = now or utcnow()
+    since = now - datetime.timedelta(days=days)
+    count = sum(1 for r in rows if not r["epic"] and r.get("closed") and since <= parse_time(r["closed"]) <= now)
+    return count, count / days
+
+
+def capacity(proj, per=None, duration=None):
+    """Open tasks per iteration: `per` if given; else the measured rate a day (`proj["closed"]`, from
+    `scheduled`), rounded and clamped to [`RATE_MIN`, `RATE_MAX`], times the iteration's days
+    (`duration`, by default the Iteration field's); `PER_ITERATION` if nothing was measured."""
+    if per:
+        return per
+    if not proj.get("closed"):
+        return PER_ITERATION
+    day = min(RATE_MAX, max(RATE_MIN, round(proj["closed"][1])))
+    return day * (duration or proj["iterations"]["duration"])
 
 
 def resequence(ranks):
@@ -609,6 +655,8 @@ def set_values(proj, values):
     value), the value as GraphQL text (`{number: 30}`, `{iterationId: "…"}`). One request per value,
     with a pause after each, made a re-rank of a hundred items take minutes (#1943)."""
     for k in range(0, len(values), BATCH):
+        if k:
+            time.sleep(max(0.0, BULK_PAUSE - PAUSE))
         graphql("mutation($p: ID!) { %s }" % " ".join(
             "m%d: updateProjectV2ItemFieldValue(input: {projectId: $p, itemId: %s, fieldId: %s, value: %s}) "
             "{ clientMutationId }" % (j, json.dumps(item), json.dumps(field), value)
@@ -742,7 +790,7 @@ def add_iterations(proj, count):
     return True
 
 
-def sync_iterations(proj, rows, per=PER_ITERATION, apply=True):
+def sync_iterations(proj, rows, per=None, apply=True):
     """Sets each open issue's Iteration to the one `derive` gives, adding iterations to the field if
     it needs more, or putting the overflow in the last one if GitHub won't add them. Writes only the
     issues whose iteration changes. Returns ({number: title} changed, the conflicts, the overflow).
@@ -750,7 +798,7 @@ def sync_iterations(proj, rows, per=PER_ITERATION, apply=True):
     iteration are then reported as in it, and as the overflow."""
     if not proj["iteration"]:
         sys.exit(f"schedule.py: the project has no {ITERATION!r} field")
-    place = derive(rows, per)
+    place = derive(rows, capacity(proj, per))
     needed = max(place.values(), default=-1) + 1
     overflow = []
     if needed > len(proj["iterations"]["active"]):
@@ -773,13 +821,85 @@ def sync_iterations(proj, rows, per=PER_ITERATION, apply=True):
     return changed, conflicts(rows, place), overflow
 
 
-def sync(proj, unset=(), per=PER_ITERATION, apply=True, rows=None):
+def sync(proj, unset=(), per=None, apply=True, rows=None):
     """Brings Rank into step with the dragged order (`sync_ranks`), then derives the iterations from
     it (`sync_iterations`). Returns the ranks changed, as {number: rank}, then what
     `sync_iterations` returns. Without `apply` it writes nothing, and the result is the plan. `rows`
     are the open issues in schedule order, if the caller has read them; they are brought up to date."""
     rows = scheduled(proj) if rows is None else rows
     return (sync_ranks(proj, rows, unset, apply), *sync_iterations(proj, rows, per, apply))
+
+
+def reset_plan(proj, rows, per=None, today=None):
+    """What `sync --reset-iterations` would make of the Iteration field: (the new iterations, each
+    issue's index among them, the capacity used). They are `RESET_DAYS` days each from `today`,
+    titled `RESET_TITLE` and a number, as many as `derive` needs and at least `RESET_MIN`; they
+    have no ids until GitHub makes them."""
+    today = today or local_today()
+    per = capacity(proj, per, RESET_DAYS)
+    place = derive(rows, per)
+    count = max(RESET_MIN, max(place.values(), default=-1) + 1)
+    its = [{"title": f"{RESET_TITLE}{k + 1}", "start": (today + datetime.timedelta(days=RESET_DAYS * k)).isoformat(),
+            "duration": RESET_DAYS} for k in range(count)]
+    return its, place, per
+
+
+def reset_iterations(proj, its):
+    """Replaces the Iteration field's configuration with `its` (sent without ids, so GitHub makes new
+    ones: every issue's old value goes, and the next `sync_iterations` writes them all). Returns
+    False, and changes nothing, if GitHub refuses."""
+    literal = lambda i: "{title: %s, startDate: %s, duration: %d}" % (
+        json.dumps(i["title"]), json.dumps(i["start"]), i["duration"])
+    try:
+        data = graphql("""mutation($f: ID!) { updateProjectV2Field(input: {fieldId: $f, iterationConfiguration: {
+          startDate: %s, duration: %d, iterations: [%s]}}) { projectV2Field {
+            ... on ProjectV2IterationField { configuration { duration %s } } } } }""" % (
+            json.dumps(its[0]["start"]), its[0]["duration"], ", ".join(literal(i) for i in its), ITERATIONS),
+                       f=proj["iteration"])
+    except SystemExit as e:
+        print(f"schedule.py: couldn't rewrite the iterations: {e}", file=sys.stderr)
+        return False
+    proj["iterations"] = iterations_of(data["updateProjectV2Field"]["projectV2Field"]["configuration"])
+    return True
+
+
+def milestone_ends(rows, at):
+    """Each milestone's last iteration over its open issues: {milestone: (start, title)}, where
+    `at(row)` is a row's (start, title), or None when it has none."""
+    out = {}
+    for r in rows:
+        if r["milestone"] and at(r):
+            out[r["milestone"]] = max(out.get(r["milestone"], at(r)), at(r))
+    return out
+
+
+def report_reset(proj, rows, its, place, per):
+    """Prints `sync --reset-iterations`'s plan: the measured rate, the open issues per iteration
+    before and after, each milestone's last iteration before and after, and how many item values
+    change."""
+    count, day = proj.get("closed") or (0, 0.0)
+    print(f"measured: {count} non-epic issues closed in the last {RATE_DAYS} days, {day:.1f} a day; "
+          f"capacity {per} open tasks per {RESET_DAYS}-day iteration")
+    before = {}
+    for r in rows:
+        key = (r["iteration_start"] or "", r["iteration"] or "(none)")
+        before[key] = before.get(key, 0) + 1
+    print(f"before: {len(rows)} open issues in {len([k for k in before if k[0]])} iterations")
+    for (start, title), n in sorted(before.items()):
+        print(f"  {title} ({start or '-'}): {n}")
+    after = {}
+    for r in rows:
+        after[place[r["number"]]] = after.get(place[r["number"]], 0) + 1
+    print(f"after: {len(its)} iterations of {RESET_DAYS} day(s), {its[0]['start']} to {its[-1]['start']}")
+    for k, it in enumerate(its):
+        print(f"  {it['title']} ({it['start']}): {after.get(k, 0)}")
+    old = milestone_ends(rows, lambda r: (r["iteration_start"], r["iteration"]) if r["iteration_start"] else None)
+    new = milestone_ends(rows, lambda r: (its[place[r["number"]]]["start"], its[place[r["number"]]]["title"]))
+    print("milestones' last iterations, before -> after:")
+    for m in sorted(new, key=lambda m: (new[m], m)):
+        was = f"{old[m][1]} ({old[m][0]})" if m in old else "-"
+        print(f"  {m}: {was} -> {new[m][1]} ({new[m][0]})")
+    print(f"{len(rows)} item values would change (every open issue: the old iterations' ids go)")
 
 
 def find(rows, number):
@@ -797,7 +917,7 @@ def last_item(proj):
     return nodes[0]["id"] if nodes else None
 
 
-def add(proj, number, per=PER_ITERATION, kind=None):
+def add(proj, number, per=None, kind=None):
     known = item_rows(proj, [number]).get(number)
     if known:
         print(f"#{number} is already in the project")
@@ -1153,6 +1273,11 @@ IDENTITY = re.compile(r"`([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9][A-Za-z0-9._-]*)
 LEASE_TEXT = re.compile(r"\blease until\s+(\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))")
 FIELD_LINE = re.compile(r"^\s*[-*]\s*(session|branch|layers|paths|env)\s*:\s*(.*?)\s*$", re.I)
 URL = re.compile(r"https?://[^\s)>]+")
+
+
+def local_today():
+    """Today's date where this runs (the maintainer's day, not UTC's). Tests replace this function."""
+    return datetime.date.today()
 
 
 def utcnow():
@@ -2019,7 +2144,7 @@ def migrate_status(proj, rows, plan, apply=False):
     return lines
 
 
-def move(proj, number, after, per=PER_ITERATION):
+def move(proj, number, after, per=None):
     """Moves issue `number`, or each of a list of them in the order given, to just after issue
     `after` (None: to the top), then brings the ranks and iterations into step once (`sync`). The
     items are read alone (`item_rows`); the one whole-project read is the sync's."""
@@ -2323,10 +2448,14 @@ def main(argv=None):
     where.add_argument("--after", type=int)
     where.add_argument("--first", action="store_true")
     for p in (s, a, m):
-        p.add_argument("--per-iteration", type=int, default=PER_ITERATION, metavar="N",
-                       help=f"open tasks per iteration (default {PER_ITERATION})")
+        p.add_argument("--per-iteration", type=int, default=None, metavar="N",
+                       help=f"open tasks per iteration (default: measured, the non-epic issues closed a day over "
+                            f"the last {RATE_DAYS} days, clamped to {RATE_MIN}..{RATE_MAX}, times the iteration's days)")
+    s.add_argument("--reset-iterations", action="store_true",
+                   help=f"rewrite the Iteration field to {RESET_DAYS}-day iterations from today, then place every "
+                        "open issue in them; without --apply, print the before and after")
     args = parser.parse_args(argv)
-    if getattr(args, "per_iteration", 1) < 1:
+    if (getattr(args, "per_iteration", 1) or 1) < 1:
         parser.error("--per-iteration must be at least 1")
     if args.command == "check":
         try:
@@ -2378,9 +2507,22 @@ def main(argv=None):
             print(f"{len(got):4}  {name}" + (f": {shown}" if got else ""))
         if args.strict and any(found.values()):
             return 1
+    elif args.command == "sync" and args.reset_iterations:
+        rows = scheduled(proj)
+        its, place, per = reset_plan(proj, rows, args.per_iteration)
+        report_reset(proj, rows, its, place, per)
+        if not args.apply:
+            print("a dry run: --apply rewrites the field and places every open issue")
+            return 0
+        if not reset_iterations(proj, its):
+            return 1
+        report(proj, sync(proj, per=per, apply=True, rows=rows), False)
     elif args.command == "sync":
         if not args.claims:
             rows = scheduled(proj)
+            count, day = proj["closed"]
+            print(f"measured: {count} non-epic issues closed in the last {RATE_DAYS} days, {day:.1f} a day; "
+                  f"capacity {capacity(proj, args.per_iteration)} open tasks per iteration")
             report(proj, sync(proj, per=args.per_iteration, apply=args.apply, rows=rows), True, rows)
             if not args.apply:
                 print("the ranks and iterations above are a dry run: --apply makes them")

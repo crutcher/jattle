@@ -14,6 +14,7 @@ import schedule
 # Claims settle at once here: no wait before the re-read, no pause between reads.
 schedule.CLAIM_WAIT = 0
 schedule.READ_PAUSE = 0
+schedule.BULK_PAUSE = 0
 
 
 def no_github(*args):
@@ -44,7 +45,7 @@ class FakeProject:
                                "kind": more.get("kind"), "status": more.get("status"), "agent": more.get("agent"),
                                "claimable": more.get("claimable"),
                                "labels": list(more.get("labels", [])), "updated": more.get("updated"),
-                               "prs": more.get("prs", []), "type": more.get("type")})
+                               "prs": more.get("prs", []), "type": more.get("type"), "closed": more.get("closed")})
         # prs: (number, author, status, labels, base, head) pull request items, kept apart from the issues.
         self.prs = [{"id": f"I{n}", "number": n, "author": a, "status": st, "agent": None, "labels": list(ls),
                      "base": b, "head": h, "state": "OPEN"} for n, a, st, ls, b, h in prs]
@@ -58,6 +59,7 @@ class FakeProject:
         self.iterations = [{"id": f"it{k}", "title": f"Iteration {k}", "startDate": f"2027-01-{7 * k:02d}",
                             "duration": 14} for k in range(1, iterations + 1)]
         self.refuse = refuse_new_iterations
+        self.duration = 14  # the field's duration, which new iterations take
         # `writes`: the values and other changes written; `requests`: the mutations sent (a batch of
         # values is one); `whole_reads`: the reads of every item of the project.
         self.writes = self.requests = self.whole_reads = 0
@@ -92,6 +94,7 @@ class FakeProject:
                               else None),
                 "content": {"id": f"C{i['number']}", "number": i["number"], "title": f"Issue {i['number']}",
                             "state": i["state"], "url": f"u/{i['number']}", "updatedAt": i["updated"],
+                            "closedAt": i.get("closed"),
                             "issueType": {"name": i["type"]} if i["type"] else None,
                             "milestone": {"title": i["milestone"]} if i["milestone"] else None,
                             "labels": {"nodes": [{"name": l} for l in
@@ -120,7 +123,7 @@ class FakeProject:
                 "labels": {"nodes": [{"name": l} for l in labels]}, "comments": {"nodes": list(self.thread.get(n, []))}}
 
     def config(self):
-        return {"duration": 14, "iterations": self.iterations, "completedIterations": []}
+        return {"duration": self.duration, "iterations": self.iterations, "completedIterations": []}
 
     def __call__(self, query, **v):
         if "projectsV2" in query:
@@ -257,6 +260,7 @@ class FakeProject:
                 raise SystemExit("refused")
             # GitHub replaces the whole configuration: an iteration sent without its id gets a new one.
             given = re.findall(r'\{(?:id: "([^"]*)", )?title: "([^"]*)", startDate: "([^"]*)", duration: (\d+)\}', query)
+            self.duration = int(re.search(r"duration: (\d+), iterations:", query).group(1))
             fresh = iter(range(100, 200))
             self.iterations = [{"id": i or f"it{next(fresh)}", "title": t, "startDate": d, "duration": int(n)}
                                for i, t, d, n in given]
@@ -501,10 +505,10 @@ class ScheduleTest(unittest.TestCase):
 
     def test_a_dry_sync_adds_no_iteration_and_reports_the_overflow(self):
         fake, proj = self.use([(n, 10 * n, "OPEN") for n in range(1, 31)], iterations=2)
-        said = self.run_main("sync")
+        said = self.run_main("sync", "--per-iteration", "8")
         self.assertEqual((fake.writes, fake.requests, len(fake.iterations)), (0, 0, 2))
         self.assertIn("no room in the field for #17", said)
-        self.run_main("sync", "--apply")
+        self.run_main("sync", "--apply", "--per-iteration", "8")
         self.assertEqual(len(fake.iterations), 4)
 
     # ---- Iterations, derived from the order
@@ -621,6 +625,62 @@ class ScheduleTest(unittest.TestCase):
         schedule.move(proj, 5, None, per=2)
         self.assertEqual(fake.placed(), {5: "Iteration 1", 1: "Iteration 1", 2: "Iteration 2", 3: "Iteration 2",
                                          4: "Iteration 3"})
+
+    # ---- Capacity, measured; one-day iterations
+
+    def closed_ago(self, hours):
+        return (schedule.utcnow() - schedule.datetime.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def test_capacity_is_the_closing_rate_clamped_times_the_iterations_days(self):
+        # 60 tasks closed in the last three days, one epic and one older close that don't count.
+        rows = [(n, None, "CLOSED", {"closed": self.closed_ago(n)}) for n in range(1, 61)]
+        rows += [(100, None, "CLOSED", {"closed": self.closed_ago(1), "epic": True}),
+                 (101, None, "CLOSED", {"closed": self.closed_ago(24 * 4)}), (102, 10, "OPEN")]
+        fake, proj = self.use(rows)
+        schedule.scheduled(proj)
+        self.assertEqual(proj["closed"], (60, 20.0))
+        self.assertEqual(schedule.capacity(proj, duration=1), 20)
+        self.assertEqual(schedule.capacity(proj), 20 * 14)
+        self.assertEqual(schedule.capacity(proj, per=3), 3)
+        # Clamped: a slow stretch still gives RATE_MIN a day, a burst no more than RATE_MAX.
+        self.assertEqual(schedule.capacity({"closed": (0, 0.0), "iterations": {"duration": 1}}), schedule.RATE_MIN)
+        self.assertEqual(schedule.capacity({"closed": (9000, 3000.0), "iterations": {"duration": 1}}),
+                         schedule.RATE_MAX)
+        # Nothing read yet: the old constant.
+        self.assertEqual(schedule.capacity({"iterations": {"duration": 14}}), schedule.PER_ITERATION)
+
+    def test_reset_iterations_dry_run_writes_nothing_and_shows_before_and_after(self):
+        closes = [(n, None, "CLOSED", {"closed": self.closed_ago(n - 99)}) for n in range(100, 130)]  # 10 a day
+        m = lambda name: {"milestone": name, "iteration": "it2"}
+        opens = [(n, 10 * n, "OPEN", m("M1") if n <= 12 else m("M2")) for n in range(1, 26)]
+        fake, proj = self.use(closes + opens)
+        saved = schedule.local_today
+        schedule.local_today = lambda: schedule.datetime.date(2026, 12, 25)
+        try:
+            said = self.run_main("sync", "--reset-iterations")
+            self.assertEqual((fake.writes, fake.requests, len(fake.iterations)), (0, 0, 3))
+            self.assertIn("30 non-epic issues closed in the last 3 days, 10.0 a day; capacity 10", said)
+            self.assertIn("  Iteration 2 (2027-01-14): 25", said)
+            self.assertIn("  Day 1 (2026-12-25): 10", said)
+            self.assertIn("  Day 3 (2026-12-27): 5", said)
+            self.assertIn("  Day 14 (2027-01-07): 0", said)
+            self.assertIn("  M1: Iteration 2 (2027-01-14) -> Day 2 (2026-12-26)", said)
+            self.assertIn("  M2: Iteration 2 (2027-01-14) -> Day 3 (2026-12-27)", said)
+            self.assertIn("25 item values would change", said)
+            self.assertIn("a dry run", said)
+            self.run_main("sync", "--reset-iterations", "--apply")
+        finally:
+            schedule.local_today = saved
+        # The field is RESET_MIN one-day iterations from today, with new ids, and every open issue is in one.
+        self.assertEqual(len(fake.iterations), schedule.RESET_MIN)
+        self.assertEqual({it["duration"] for it in fake.iterations}, {1})
+        self.assertEqual(fake.iterations[0]["startDate"], "2026-12-25")
+        self.assertNotIn("it2", {it["id"] for it in fake.iterations})
+        placed = fake.placed()
+        self.assertEqual([placed[n] for n in (1, 10, 11, 20, 21, 25)],
+                         ["Day 1", "Day 1", "Day 2", "Day 2", "Day 3", "Day 3"])
+        # A later sync measures the same rate a day and changes nothing.
+        self.assertNotRegex(self.run_main("sync"), r"(?m)^#\d+: Day")
 
     # ---- Kinds (the introspection:meta:feature budget)
 
