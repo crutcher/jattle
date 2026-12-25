@@ -1,7 +1,7 @@
 //! Runs base's builtins on lines of standard input, for tools/python/difftest.py `base`. See README.md.
 
 use base::float64;
-use base::hashing;
+use base::hashing::{self, ElemHash};
 use base::int64;
 use base::int_power;
 use base::ints;
@@ -11,6 +11,10 @@ use base::word::{self, Word};
 use base::values::{Exception, Outcome, Value};
 use driver::{hex_nat, hex_word, lines, put_hex_bytes, put_word, read_all, words, write_all};
 use nat::Nat;
+
+ghost { use Rattle.base.specs.Hashing as hs };
+ghost { from native.List use get_or };
+ghost { from native.Bool use eqb };
 
 /// An outcome: a word, or the exception's name.
 fn put_outcome(out: &mut Vec<u8>, o: Outcome) {
@@ -50,6 +54,69 @@ fn bytes_of(n: u64, v: &Nat) -> Vec<u8> {
         k += 1;
     }
     out
+}
+
+/// `n` words of `v`, the lowest first (`hashtup`, `hashset`, `hashdict`).
+fn limbs_of(n: u64, v: &Nat) -> Vec<u64> {
+    let bs = bytes_of(8 * n, v);
+    let mut out: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i + 8 <= bs.len() {
+        let mut w: u64 = 0;
+        let mut j: usize = 8;
+        while j > 0 {
+            j -= 1;
+            w = (w << 8) | (bs[i + j] as u64);
+        }
+        out.push(w);
+        i += 8;
+    }
+    out
+}
+
+/// The distinct words of `ws`, first seen first: a `Set`'s or `Dict`'s keys.
+fn distinct(ws: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for &w in ws {
+        let mut seen = false;
+        for &x in &out {
+            seen = seen | (x == w);
+        }
+        if !seen {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// A tuple of `Int64`s (`hashtup`), each hashed by its word.
+#[derive(Drop)]
+struct Ints<'a> {
+    ws: &'a [u64],
+}
+
+impl<'a> ElemHash for Ints<'a> {
+    ghost elem = { λ s i h. hs.hash_uint64 (get_or s.ws.now i 0) h };
+
+    fn hash_elem(&self, i: usize, h: u64) -> u64 {
+        let w = if i < self.ws.len() { self.ws[i] } else { 0 };
+        hashing::hash_uint64(w, h)
+    }
+}
+
+/// The pair `Int64 => Float64` (`hashpair`).
+#[derive(Drop)]
+struct IntFloat {
+    a: u64,
+    b: u64,
+}
+
+impl ElemHash for IntFloat {
+    ghost elem = { λ s i h. cond (eqb i 0) (hs.hash_uint64 s.a h) (hs.hash_float64 s.b h) };
+
+    fn hash_elem(&self, i: usize, h: u64) -> u64 {
+        if i == 0 { hashing::hash_uint64(self.a, h) } else { hashing::hash_float64(self.b, h) }
+    }
 }
 
 /// The name `hashsym` reads from `v`: its base-255 digits, lowest first, each plus one (never NUL).
@@ -372,6 +439,35 @@ fn respond(src: &[u8]) -> Vec<u8> {
             out.push(10);
             continue;
         }
+        if (op == b"hashstr") | (op == b"hashtup") | (op == b"hashset") | (op == b"hashdict") {
+            // `hash(String(bytes), h)` of `n` bytes of `v`; `hash` of the tuple, `Set` or `Dict(k => ~k)` of `n`
+            // `Int64` words of `v`, from `h`.
+            if w.len() < 4 {
+                continue;
+            }
+            let n = hex_word(&line[w[1].0..w[1].1]);
+            let v = hex_nat(&line[w[2].0..w[2].1]);
+            let h = hex_word(&line[w[3].0..w[3].1]);
+            if op == b"hashstr" {
+                put_word(&mut out, hashing::hash_string(&bytes_of(n, &v), h));
+            } else if op == b"hashtup" {
+                let ws = limbs_of(n, &v);
+                put_word(&mut out, hashing::hash_tuple(&Ints { ws: &ws }, ws.len(), h));
+            } else {
+                let keys = distinct(&limbs_of(n, &v));
+                let mut es: Vec<u64> = Vec::new();
+                for &k in &keys {
+                    if op == b"hashset" {
+                        es.push(hashing::hash_uint64(k, hashing::HASH_SEED));
+                    } else {
+                        es.push(hashing::hash_uint64(k, hashing::hash_uint64(!k, hashing::HASH_SEED)));
+                    }
+                }
+                put_word(&mut out, if op == b"hashset" { hashing::hash_set(&es, h) } else { hashing::hash_dict(&es, h) });
+            }
+            out.push(10);
+            continue;
+        }
         if op == b"hashsym" {
             // A symbol whose name is the base-255 digits of `v`, lowest first, each plus one: `objectid`, then
             // `hash(s, h)`.
@@ -435,6 +531,12 @@ fn respond(src: &[u8]) -> Vec<u8> {
                 print::print_nothing(&mut text);
             }
             put_hex_bytes(&mut out, &text);
+        } else if op == b"hashchar" {
+            // `hash` of the `Char` whose word is `a`'s low 32 bits, from `b`.
+            put_word(&mut out, hashing::hash_char((a % 4294967296) as u32, b));
+        } else if op == b"hashpair" {
+            // `hash(i64(a) => f64(b), c)`.
+            put_word(&mut out, hashing::hash_pair(&IntFloat { a, b }, c));
         } else if op == b"frem" {
             put_word(&mut out, float64::frem(f64::from_bits(a), f64::from_bits(b)).to_bits());
         } else if op == b"fround" {

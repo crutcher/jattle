@@ -46,6 +46,11 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
   - `hashsym v h` (#1609): the `Symbol` whose name is the base-255 digits of `v`, lowest first, each plus
     one (so never NUL, and a name can't end in byte 1): its `objectid` (also its one-argument `hash`), then
     `hash(s, h)`, as two words
+  - `hashchar c h` (#2040): `hash` of the `Char` whose word is `c`'s low 32 bits (any pattern, valid or
+    not); `hashstr n v h`: `hash` of the `String` of `n` bytes of `v`, the lowest first
+  - `hashtup n v h`: `hash` of the tuple of `n` `Int64` words of `v`, the lowest first; `hashset n v h` and
+    `hashdict n v h`: of the `Set` of those words and the `Dict(k => ~k)` over them (repeats collapse);
+    `hashpair a b h`: of `i64(a) => f64(b)`
 - **Output:** the result as a word in hex (a float's bits), `1` or `0` for `ilt`, `bpow`, `havefma` and the float
   comparisons, `skip` for `ftwomul` of a NaN product, two words for `hashsym`, or `DivideError`, `DomainError` or `InexactError`.
 - **A line of fewer than three words gives no output line,** so the answers no longer line up with

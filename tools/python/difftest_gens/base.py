@@ -187,6 +187,29 @@ def gen_hash_den(c):
     return gen_int(c)
 
 
+def gen_tuple_len(c):
+    """A tuple's length for `hashtup`, `hashset` and `hashdict` (#2040): empty, short, around 32 (where
+    Julia's tuple hash loops, tuple.jl:609), or up to 40."""
+    if c.draw(1):
+        return [0, 1, 2, 3, 31, 32, 33, 40][c.draw(7)]
+    return c.draw(40)
+
+
+def gen_limbs(c):
+    """Forty words, the lowest first, each an edge value about half the time (so keys repeat)."""
+    return sum(edgy_word(c) << (64 * k) for k in range(40))
+
+
+def gen_char_word(c):
+    """A `Char`'s word for `hashchar`: a valid UTF-8 encoding, left-aligned as Julia lays it out, or any
+    32 bits (an invalid one)."""
+    if c.draw(1):
+        return c.draw((1 << 32) - 1)
+    cp = [c.draw(0x7f), 0x80 + c.draw(0x77f), 0x800 + c.draw(0xd000), 0x10000 + c.draw(0xfffff)][c.draw(3)]
+    bs = chr(cp).encode("utf-8", "surrogatepass")
+    return int.from_bytes(bs + bytes(4 - len(bs)), "big")
+
+
 GENERATORS = {
     "f64round": gen_f64_round,
     "f64narrow": gen_f64_narrow,
@@ -204,6 +227,9 @@ GENERATORS = {
     "hpow": gen_hash_pow,
     "hden": gen_hash_den,
     "symname": gen_sym_name,
+    "tuplen": gen_tuple_len,
+    "limbs": gen_limbs,
+    "charword": gen_char_word,
     "intkind": gen_int_kind,
 }
 
@@ -275,6 +301,12 @@ CRATE = {
         "hashreal": ["int", "hpow", "hden", "hseed"],
         "hashbf": ["int", "hpow", "hseed"],
         "hashsym": ["symname", "hseed"],
+        "hashchar": ["charword", "hseed"],
+        "hashstr": ["hlen", "nat", "hseed"],
+        "hashtup": ["tuplen", "limbs", "hseed"],
+        "hashpair": ["intnear", "f64bits", "hseed"],
+        "hashset": ["tuplen", "limbs", "hseed"],
+        "hashdict": ["tuplen", "limbs", "hseed"],
         "ishl": ["word", "shiftcount"],
         "isshr": ["word", "shiftcount"],
         "iushr": ["word", "shiftcount"],

@@ -14,6 +14,9 @@ bits(x::Float64) = reinterpret(UInt64, x)
 
 fits64(x) = typemin(Int64) <= x <= typemax(Int64)
 
+# `n` `Int64` words of the natural `v`, the lowest first.
+limbs(n, v) = Int64[i64((v >> (64 * (i - 1))) & typemax(UInt64)) for i in 1:Int(n)]
+
 # A `Real` that is only its `decompose`, so that `hash` takes the generic method (hashing.jl:186) on any parts.
 struct Decomposed{T<:Integer} <: Real
     num::T
@@ -155,6 +158,14 @@ const OPS = Dict(
         @assert hash(s) == objectid(s)
         string(objectid(s), base = 16) * " " * string(hash(s, UInt64(h)), base = 16)
     end,
+    # The folds of collections (#2040): `hash` of a `Char` by its word, a `String` of `n` bytes of `v`, the
+    # tuple of `n` `Int64` words of `v`, `Int64 => Float64`, and the `Set` and `Dict(k => ~k)` of those words.
+    "hashchar" => (c, h) -> hash(reinterpret(Char, UInt32(c & 0xffffffff)), UInt64(h)),
+    "hashstr" => (n, v, h) -> hash(String(UInt8[(v >> (8 * (i - 1))) & 0xff for i in 1:Int(n)]), UInt64(h)),
+    "hashtup" => (n, v, h) -> hash(Tuple(limbs(n, v)), UInt64(h)),
+    "hashpair" => (a, b, h) -> hash(i64(a) => f64(b), UInt64(h)),
+    "hashset" => (n, v, h) -> hash(Set(limbs(n, v)), UInt64(h)),
+    "hashdict" => (n, v, h) -> hash(Dict(k => ~k for k in limbs(n, v)), UInt64(h)),
     "ilt" => (a, b) -> i64(a) < i64(b),
     "ishl" => (a, b) -> word(i64(a) << i64(b)),
     "isshr" => (a, b) -> word(i64(a) >> i64(b)),
