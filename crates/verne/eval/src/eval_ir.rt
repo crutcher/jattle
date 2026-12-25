@@ -995,10 +995,6 @@ pub fn run_from(ci: &CodeInfo, fuel: u64, start_at: usize, m: &mut Machine, dept
 
 // ---- The machine (docs/design/machine.md, `spec`'s "The machine"): the callers as data, one loop, one budget.
 
-/// How many callers may wait before `StackOverflowError` (`spec.room`, #663): 100,000. They wait in
-/// `State`, on the heap, not on the host's stack.
-pub const ROOM: usize = 100000;
-
 /// What a call gives its statement (`spec.Called`): a value now, or a method's body to enter, with its
 /// code (`b + 1` for body `b`) and the callee's first frame.
 #[derive(Drop)]
@@ -1065,11 +1061,12 @@ impl Model for SStepped {
     ghost Fail = { st.stop };
 }
 
-/// A caller waiting for its callee (`spec.Suspended`).
+/// A caller waiting for its callee (`spec.Suspended`), with the fuel it has left.
 #[derive(Drop)]
 pub struct Suspended {
     pub code: usize,
     pub pc: usize,
+    pub fuel: u64,
     pub frame: Frame,
     pub world: u64,
     pub dest: Dest,
@@ -1077,21 +1074,23 @@ pub struct Suspended {
 
 impl Model for Suspended {
     ghost Value = { spec.Suspended };
-    ghost Suspended = { λ code pc frame world dest. record { code = code; pc = pc; frame = frame; world = world; dest = dest } };
+    ghost Suspended = { λ code pc fuel frame world dest. record { code = code; pc = pc; fuel = fuel; frame = frame; world = world; dest = dest } };
 }
 
-/// The machine's state (`spec.State`): the running activation and the callers, the innermost last.
+/// The machine's state (`spec.State`): the running activation, with its fuel left, and the callers, the
+/// innermost last.
 #[derive(Drop)]
 pub struct State {
     pub code: usize,
     pub pc: usize,
+    pub fuel: u64,
     pub m: Machine,
     pub callers: Vec<Suspended>,
 }
 
 impl Model for State {
     ghost Value = { spec.State };
-    ghost State = { λ code pc m callers. record { code = code; pc = pc; m = m; callers = callers } };
+    ghost State = { λ code pc fuel m callers. record { code = code; pc = pc; fuel = fuel; m = m; callers = callers } };
 }
 
 /// A value's step as a call's (`map_step spec.ready`).
@@ -1173,6 +1172,9 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
                 None => &none,
             };
             let cs = closest(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &name, m.world, ct as u32);
+            if is_typ(fv) & lacks_ctors(&m.process.defs.store, &m.process.defs.decls, dl, cs.len() == 0) {
+                return SValued::Fail(Exception::Unsupported);
+            }
             SValued::Fail(Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(fv)))))
         }
         Dispatched::Ambiguous(app) => {
@@ -1344,12 +1346,18 @@ fn deliver(dest: Dest, v: Value, m: &mut Machine) -> Stepped
     }
 }
 
-/// One move (`spec.move`): a step of the running activation; a call pushes it, with room for `lim`
-/// callers, and a return pops into the caller on top. None while the run goes on; else how it ends,
-/// the machine left in `s`.
+/// One move (`spec.move`): with no fuel left, out of fuel; else a step of the running activation, which
+/// spends one unit. A call pushes it, with room for `lim` callers, and the callee starts with the fuel the
+/// caller has left; a return pops into the caller on top, which goes on with its own. None while the run
+/// goes on; else how it ends, the machine left in `s`.
 fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut State) -> Option<Run>
     ensures { spec.as_moved result s.new ≡ spec.move lim ci.now bodies.now s.old }
 {
+    if s.fuel == 0 {
+        return Some(Run::OutOfFuel);
+    }
+    let f = s.fuel - 1;
+    s.fuel = f;
     let c: &CodeInfo = if s.code == 0 {
         ci
     } else {
@@ -1382,13 +1390,14 @@ fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut S
         }
         SControl::Plain(Control::Returned(v)) => match s.callers.pop() {
             None => Some(Run::Finished(Outcome::Ok(v))),
-            Some(Suspended { code, pc, frame, world, dest }) => {
+            Some(Suspended { code, pc, fuel, frame, world, dest }) => {
                 s.m.frame = frame;
                 s.m.world = world;
                 match deliver(dest, v, &mut s.m) {
                     Stepped::Done(_) => {
                         s.code = code;
                         s.pc = pc;
+                        s.fuel = fuel;
                         None
                     }
                     Stepped::Fail(e) => Some(Run::Finished(Outcome::Thrown(e))),
@@ -1396,12 +1405,26 @@ fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut S
             }
         },
         SControl::Call(k, fr, dest) => {
+            // The callee's code is there (`spec.code_at`); it is read again when it runs.
+            let _callee: &CodeInfo = if k == 0 {
+                ci
+            } else {
+                match bodies {
+                    Some(bs) => {
+                        if k - 1 >= bs.len() {
+                            return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported)));
+                        }
+                        &bs[k - 1]
+                    }
+                    None => return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported))),
+                }
+            };
             if s.callers.len() >= lim {
                 return Some(Run::Finished(Outcome::Thrown(Exception::StackOverflowError)));
             }
             let mut fr = fr;
             core::mem::swap(&mut fr, &mut s.m.frame);
-            s.callers.push(Suspended { code: s.code, pc: i + 1, frame: fr, world: s.m.world, dest: dest });
+            s.callers.push(Suspended { code: s.code, pc: i + 1, fuel: f, frame: fr, world: s.m.world, dest: dest });
             s.code = k;
             s.pc = 1;
             None
@@ -1409,20 +1432,83 @@ fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut S
     }
 }
 
-/// The machine's run (`spec.s_run`): `fuel` moves at most, one budget for the whole run, callees
-/// included; how it ends, the machine left in `s`.
-pub fn s_run(fuel: u64, lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut State) -> Run
-    ensures { result ≡ (spec.s_run fuel lim ci.now bodies.now s.old).0 }
-    ensures { spec.State.m s.new ≡ (spec.s_run fuel lim ci.now bodies.now s.old).1 }
+/// The machine's run to its end (`spec.s_run`), with room for `lim` callers; each activation spends its
+/// own fuel, as the recursion's do. How it ends, the machine left in `s`. The loop ends because each move
+/// that goes on makes `spec.weight` smaller (`lemmas/Machine.antt`'s `move-weight`).
+pub fn s_run(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut State) -> Run
+    ensures { result ≡ (spec.s_run lim ci.now bodies.now s.old).0 }
+    ensures { spec.State.m s.new ≡ (spec.s_run lim ci.now bodies.now s.old).1 }
 {
-    let mut f = fuel;
-    while f > 0 {
-        f -= 1;
+    'run: loop {
         if let Some(r) = move_one(lim, ci, bodies, s) {
             return r;
         }
     }
-    Run::OutOfFuel
+}
+
+/// How many callers may wait in the machine before `StackOverflowError`: the profile's call depth, as the
+/// recursion's (`spec.depth`, #663). They wait on the heap, so the machine's path needs no deep stack.
+fn room() -> usize
+    ensures { result ≡ spec.depth }
+{
+    depth() as usize
+}
+
+/// A run's first state: its own code from statement 1, with `fuel`, no caller waiting (`spec.start_at`).
+fn start_state(fuel: u64, m: Machine) -> State
+    ensures { result ≡ spec.start_at 1 fuel m }
+{
+    State { code: 0, pc: 1, fuel: fuel, m: m, callers: Vec::new() }
+}
+
+/// `CodeInfo` run by the machine in a process (`spec.s_eval_ir`): `eval_ir`'s root on the machine.
+pub fn s_eval_ir(fuel: u64, ci: &CodeInfo, p: Process) -> (Run, Process)
+    ensures { result ≡ spec.s_eval_ir fuel ci.now p }
+{
+    let mut s = start_state(fuel, entry(ci, p));
+    let r = s_run(room(), ci, &None, &mut s);
+    (r, s.m.process)
+}
+
+/// A statement's code run by the machine with the program's bodies (`spec.s_eval_ir_in`): `eval_ir_in`'s
+/// root on the machine.
+pub fn s_eval_ir_in(fuel: u64, ci: &CodeInfo, p: Process) -> (Run, Process)
+    ensures { result ≡ spec.s_eval_ir_in fuel ci.now p }
+{
+    let mut p = p;
+    let mut bodies: Option<Vec<CodeInfo>> = None;
+    core::mem::swap(&mut bodies, &mut p.bodies);
+    let mut s = start_state(fuel, entry(ci, p));
+    let r = s_run(room(), ci, &bodies, &mut s);
+    let r = match r {
+        Run::Finished(Outcome::Thrown(Exception::Exhausted)) => Run::OutOfFuel,
+        other => other,
+    };
+    let mut q = s.m.process;
+    q.bodies = bodies;
+    (r, q)
+}
+
+/// A program with method bodies, run by the machine (`spec.s_run_program`): `run_program`'s root on the
+/// machine.
+pub fn s_run_program(fuel: u64, ci: &CodeInfo, bodies: Vec<CodeInfo>) -> (Run, Process)
+    ensures { result ≡ spec.s_run_program fuel ci.now bodies }
+{
+    let mut s = start_state(fuel, entry(ci, start()));
+    let prog = Some(bodies);
+    let r = s_run(room(), ci, &prog, &mut s);
+    let r = match r {
+        Run::Finished(Outcome::Thrown(Exception::Exhausted)) => Run::OutOfFuel,
+        other => other,
+    };
+    let mut p = s.m.process;
+    match r {
+        Run::Finished(Outcome::Thrown(e)) => {
+            p.trace.push(Event::Uncaught(e.clone()));
+            (Run::Finished(Outcome::Thrown(e)), p)
+        }
+        other => (other, p),
+    }
 }
 
 /// `CodeInfo` run in a process (`spec.eval_ir`).

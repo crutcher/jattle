@@ -4,8 +4,10 @@ How Verne runs a call: the caller becomes a value in a list, and the run is one 
 The definitions are in `crates/verne/eval/specs/EvalIr.antt`, under "The machine". The research behind
 them is RFC 02 (#921).
 
-**Where it stands:** lowering's theorem is stated over the machine, and its code is written and proved
-(`s_run` in `eval_ir.rt`). `eval_ir_in` still runs calls by recursion.
+**Where it stands:** both evaluators are kept (the maintainer's decision, 2026-12-25, reworking #1161 to
+#1167): the recursion and the machine are each a root that a host can run, and lowering's theorem is
+stated over the machine. **Recursion depth stays part of the semantics:** the machine's limits are the
+recursion's, so a program gets the same result from either (see "Two roots" below).
 
 ## Why
 
@@ -13,7 +15,8 @@ The plain way to run a call is by recursion: the step that meets the call runs t
 inside itself, on the host's stack. Three things follow.
 
 - **The budget can't be shared.** The callee starts with the fuel its caller has left, but nothing comes
-  back, so a loop of calls spends the same fuel again in each (#664).
+  back, so a loop of calls spends the same fuel again in each (#664). The machine keeps this rule for
+  now, so that the two agree; a budget for a whole run is a later choice, for both at once.
 - **Depth costs native stack,** about 3 KB a call, on a thread that has to reserve 1 GiB.
 - **Nobody can look at the callers.** A collector needs their frames as roots (M8), and `try` needs
   their handlers (M10). In the host's stack, neither the spec nor the code can read them.
@@ -22,8 +25,8 @@ inside itself, on the host's stack. Three things follow.
 
 ```
 Machine   = { frame, process, world }            the running activation; as before
-State     = { code, pc, m : Machine, callers }   it, its place in its code, and who waits for it
-Suspended = { code, pc, frame, world, dest }     a caller: where it goes on, and with what
+State     = { code, pc, fuel, m : Machine, callers }   it, its place in its code, its fuel, and who waits
+Suspended = { code, pc, fuel, frame, world, dest }     a caller: where it goes on, and with what
 Dest      = to_ssa i | to_place target           where the callee's value goes in it
 ```
 
@@ -38,17 +41,23 @@ which sees only the running activation and answers with what to do next:
 
 | The statement | The move |
 |---|---|
-| goes on, or jumps | the same callers, a new `pc` |
-| calls a method | push: the caller is suspended at the statement after, and the body starts in a new frame |
-| calls with no room left | the run ends with `StackOverflowError` |
-| returns, and a caller waits | pop: the caller's frame and world again, the value put at its `Dest` |
+| has no fuel left | the run ends out of fuel |
+| goes on, or jumps | the same callers, a new `pc`, one unit of fuel less |
+| calls a method | push: the caller is suspended at the statement after, with the fuel it has left, and the body starts in a new frame with that same fuel |
+| calls with `depth` callers waiting | the run ends with `StackOverflowError` |
+| returns, and a caller waits | pop: the caller's frame, world and fuel again, the value put at its `Dest` |
 | returns, and none waits | the run ends with the value |
 | throws | the run ends with the exception (M10 will look for a handler among the callers first) |
 
 A pop can throw: `x = f()` stores into the global `x` after `f` returns, and the store may be refused.
 
-`s_run` moves until the run ends or its fuel does. **Every move costs one unit, whichever activation
-makes it**, so one budget covers the whole run. A return is the callee's last move, not one more.
+**Each move costs one unit of the running activation's fuel**, and a callee starts with what its caller
+has left, as `runner` gives it: so the machine runs out of fuel exactly where the recursion does. A return
+is the callee's last move, not one more.
+
+`s_run` moves until the run ends. It is total by a measure, not by a budget: `weight` bounds the moves
+left (`cost f d` for an activation with `f` fuel and room for `d` more callers, summed over the callers),
+and every move that goes on lowers it (`move-weight`). The code's loop has the same measure.
 
 ## What stays
 
@@ -60,6 +69,20 @@ With no method bodies, nothing is ever pushed, and the machine is the evaluator 
 - `s_eval_ir-flat`: so `s_eval_ir` is `eval_ir`. Lowering's theorem, `lower-refines`, is stated over
   `s_eval_ir`.
 
+## Two roots
+
+The recursion (`eval_ir`, `eval_ir_in`, `run_program`) and the machine (`s_eval_ir`, `s_eval_ir_in`,
+`s_run_program`) take the same arguments and give the same `Result × Process`. They differ only in where
+a waiting caller lives: on the host's stack, or in `State`.
+
+Recursion depth is part of the semantics on both. The recursion counts its levels down from
+`Limits.call_depth` (`runner`); the machine counts its waiting callers up to the same number. Both raise
+`StackOverflowError` at the same call, with the same process, and both run out of fuel at the same move.
+
+`limits`' `fits` theorem (`call_depth · CALL_FRAME_BYTES` and the parser's levels within the stack) is
+about the recursion's path, where each level takes host stack. The machine's callers take heap (about 0.8
+KB each), so on its path `fits` is more than is needed; it stays while the recursive path exists.
+
 One more lemma is for later proofs about calls. `move-above`: a move with other callers `k` below its own
 is the same move, with `length k` more room. So what a body does can be proved once, on an empty list,
 and used under any callers.
@@ -68,9 +91,9 @@ and used under any callers.
 
 | Choice | Now | It changes if |
 |---|---|---|
-| Room | 100,000 callers, as before; about 0.8 KB each | Verne's depth limit is decided to be memory, or not to be Julia's `StackOverflowError` at all (RFC 01) |
+| Room | the profile's `call_depth`, as the recursion's; about 0.8 KB a caller | Verne's depth limit is decided to be memory, or not to be Julia's `StackOverflowError` at all (RFC 01) |
 | The limit's form | a call compares how many wait with the room | never: `move-above` rests on it |
-| Fuel | one unit a move | a faster engine wants to charge only jumps back and calls (RFC 10) |
+| Fuel | one unit a move, each activation its own, the caller's left at the call (as the recursion) | one budget for a whole run (#664) is chosen, for both evaluators at once; a faster engine wants to charge only jumps back and calls (RFC 10) |
 | Frames | copied into `Suspended` whole | M8 needs them in one place; `State` already is one |
 
 ## What it is for next
