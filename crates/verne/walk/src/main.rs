@@ -9,7 +9,7 @@ mod run;
 mod session;
 mod text;
 
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Write};
 
 use run::{Program, Walk};
 use session::Session;
@@ -19,7 +19,7 @@ usage: walk FILE                 walk through a run of FILE
        walk --paste LINE         go on from a saved run (`-` reads the line from the input)
        walk --page OUT FILE [INTRO]  write the whole walk as a web page
        walk --run FILE           run FILE by the walker, with no questions
-       walk --fuel N ...         give each top-level statement N steps
+       walk --fuel N ...         give each top-level statement N moves
        walk --laws SEED N FILE...  check the walker's laws at N random points a program
        walk --time FILE          how long going back takes";
 
@@ -46,12 +46,14 @@ fn talk(walk: Walk, name: &str) -> u8 {
     if s.walk.now.seen == run::Seen::Quiet {
         s.walk.enter();
     }
-    let n = s.walk.program.src.split(|b| *b == b'\n').count();
+    let n = s.walk.program.lines();
     put(&format!("{name}, {n} lines. `help` lists the commands.\n{}", s.show()));
     loop {
         put("(walk) ");
-        let mut line = String::new();
-        match std::io::stdin().read_line(&mut line) {
+        let mut bytes = Vec::new();
+        let read = std::io::stdin().lock().read_until(b'\n', &mut bytes);
+        let line = String::from_utf8_lossy(&bytes).into_owned();
+        match read {
             Ok(0) => {
                 put("\n");
                 return 0;
@@ -103,8 +105,8 @@ fn drive(args: Vec<String>) -> u8 {
     let mut fuel = limits::cli().fuel;
     if args.len() > 2 && args[0] == "--fuel" {
         match args[1].parse::<u64>() {
-            Ok(n) => fuel = n,
-            Err(_) => {
+            Ok(n) if n <= limits::cli().fuel => fuel = n,
+            _ => {
                 eprintln!("{USAGE}");
                 return 2;
             }
@@ -120,7 +122,12 @@ fn drive(args: Vec<String>) -> u8 {
         }
         ["--paste", line] => Walk::paste(line).map(pasted),
         ["--run", f] => open(f, fuel).map(run_file),
-        ["--page", out, f] | ["--page", out, f, _] => open(f, fuel).and_then(|w| page::page(&mut Session::new(w, false), words.get(3).unwrap_or(&""))).and_then(|p| match std::fs::write(out, p) {
+        ["--page", out, f] | ["--page", out, f, _] => open(f, fuel).and_then(|mut w| {
+            // It opens at the last line, since one walks back from the end.
+            w.end();
+            w.back_into();
+            page::page(&mut Session::new(w, false), words.get(3).unwrap_or(&""))
+        }).and_then(|p| match std::fs::write(out, p) {
             Ok(()) => Ok(0),
             Err(e) => Err(format!("can't write {out}: {e}")),
         }),

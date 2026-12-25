@@ -28,9 +28,9 @@ def program(r):
         return f"{f}({', '.join(num(names, d + 1) for _ in range(n))})"
 
     def body(names, boxes, depth, pad, loops):
-        names, boxes = list(names), list(boxes)
+        names, boxes = list(names) or ["x"], list(boxes)
         for _ in range(r.randrange(2, 5)):
-            k = r.randrange(13)
+            k = r.randrange(19)
             if k < 3:
                 x = r.choice("pqrs")
                 out.append(f"{pad}{x} = {num(names)}")
@@ -72,12 +72,36 @@ def program(r):
             elif k == 12:
                 out.append(f"{pad}h = z -> (t = z + 1; t * 2)")
                 out.append(f"{pad}println(h({num(names)}))")
+            elif k in (13, 14, 15):
+                # What the walker says of a name can be held against what the program prints: any name, seen or not.
+                x = r.choice(names * 3 + ["p", "q", "r", "s", "x", "g0"] if r.randrange(6) == 0 else names)
+                out.append(f'{pad}println("@", {x})')
+            elif k == 16:
+                # A value from a block of several lines, and the store after it.
+                x = r.choice("pqrs")
+                out.append(f"{pad}{x} = let {r.choice('pqz')} = {num(names)}")
+                out.append(f"{pad}    {num(names)}")
+                out.append(f"{pad}end")
+                names.append(x)
+            elif k == 17 and depth < 2:
+                # An inner function that shadows names of its own.
+                a, b = r.choice("xpz"), r.choice("xpq")
+                out.append(f"{pad}h = {a} -> begin")
+                out.append(f"{pad}    let {b} = {num([a])}")
+                out.append(f'{pad}        println("@", {b})')
+                out.append(f"{pad}    end")
+                out.append(f'{pad}    println("@", {a})')
+                out.append(f"{pad}    {a} * 2")
+                out.append(f"{pad}end")
+                out.append(f"{pad}println(h({num(names)}))")
         return names, boxes
 
     for f in ["f1", "f2", "f3"][: r.randrange(1, 4)]:
         n = r.randrange(1, 3)
         args = ["x", "y"][:n]
-        out.append(f"function {f}({', '.join(args)})")
+        # Now and then the last argument has a default that calls a function.
+        default = f" = {num([])}" if r.randrange(4) == 0 else ""
+        out.append(f"function {f}({', '.join(args)}{default})")
         names, boxes = body(args, [], 0, "    ", True)
         if r.randrange(12) == 0:
             out.append("    div(1, x - x)")
@@ -85,6 +109,8 @@ def program(r):
         out.append(f"    {num(args + (names if r.randrange(4) == 0 else []))}")
         out.append("end")
         funs.append((f, n))
+        if default:
+            funs.append((f, n - 1))
     out += ["function down(n)", "    n <= 0 && return 0", "    1 + down(n - 1)", "end", "function poke(b, k)", "    b.v = b.v + k", "    b", "end"]
     for _ in range(r.randrange(2, 5)):
         f, n = r.choice(funs)

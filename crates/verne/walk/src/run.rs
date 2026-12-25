@@ -38,6 +38,12 @@ pub struct Program {
 }
 
 impl Program {
+    /// How many lines the source has.
+    pub fn lines(&self) -> usize {
+        let n = self.src.split(|b| *b == b'\n').count();
+        if self.src.last() == Some(&b'\n') { n - 1 } else { n }
+    }
+
     pub fn new(src: Vec<u8>, full: Vec<u8>, shown: Vec<u8>, fuel: u64) -> Program {
         let (all, found) = parse_validated(limits::cli().parse_depth, &src);
         let broken = found.iter().any(|d| !d.warning);
@@ -101,8 +107,10 @@ pub struct Act {
     /// The clock at the start of its current line, and of the one before; `NEVER` if there was none.
     pub last: u64,
     pub prev: u64,
-    /// The current line, as a mark of its table, from 1.
+    /// The line that the code it is at belongs to, as a mark of its table, from 1; and the clock since when. After
+    /// a nested block that is the line around it, which had started before.
     pub mark: u32,
+    pub since: u64,
     /// The last line start of a call that came back into it, while it has no line itself.
     pub carried: u64,
 }
@@ -318,6 +326,11 @@ impl Moment {
         self.state.callers.len()
     }
 
+    /// Whether a throw or a limit ended the run.
+    pub fn cut_short(&self) -> bool {
+        matches!(self.ended, Some(Ending::Ran(Outcome::Thrown(_)) | Ending::RanOut))
+    }
+
     pub fn act(&self) -> &Act {
         &self.acts[self.acts.len() - 1]
     }
@@ -352,7 +365,7 @@ impl Walk {
             moves: 0,
             stops: 0,
             seen: Seen::Quiet,
-            acts: vec![Act { born: 0, last: NEVER, prev: NEVER, mark: 0, carried: NEVER }],
+            acts: vec![Act { born: 0, last: NEVER, prev: NEVER, mark: 0, since: 0, carried: NEVER }],
             pending: false,
             came_from: NEVER,
             this_stop: NEVER,
@@ -389,6 +402,9 @@ impl Walk {
                 self.now.bodies = bodies;
                 self.now.begun = i + 1;
                 self.take_output();
+                // Each statement at the top has names of its own.
+                self.now.acts[0].born = self.now.clock;
+                self.now.acts[0].carried = NEVER;
                 self.arrive();
             }
         }
@@ -414,7 +430,8 @@ impl Walk {
             Ok(ci) => ci,
             Err(_) => empty_code(),
         };
-        let (table, tables, quality) = lines::tables(&self.program.src, &e, known, others, naming, before, &ci, &fresh);
+        let how = lines::How { src: &self.program.src, known, others, naming, before };
+        let (table, tables, quality) = lines::tables(&how, &e, &ci, &fresh);
         self.all_bodies.truncate(before);
         self.tables.truncate(before);
         self.all_bodies.extend(fresh);
@@ -496,10 +513,8 @@ impl Walk {
     /// The machine has come to a new place: whether a line starts there.
     fn arrive(&mut self) {
         let mark = self.starts();
-        if mark == 0 {
-            return;
-        }
-        if self.now.state.code == 0 && self.now.state.pc == 1 && self.lowered[self.now.begun - 1].defines {
+        if mark == 0 || (self.now.state.code == 0 && self.now.state.pc == 1 && self.lowered[self.now.begun - 1].defines) {
+            self.settle();
             return;
         }
         let clock = self.now.clock;
@@ -508,9 +523,24 @@ impl Walk {
         a.prev = a.last;
         a.last = clock;
         a.mark = mark;
+        a.since = clock;
         self.now.prev_line = self.now.this_line;
         self.now.this_line = clock;
         self.stop(Seen::Line);
+    }
+
+    /// The line of the code that runs next, where no line starts.
+    fn settle(&mut self) {
+        let s = &self.now.state;
+        let t = self.table(s.code);
+        let mark = if s.pc < t.owner.len() { t.owner[s.pc] } else { 0 };
+        let clock = self.now.clock;
+        let n = self.now.acts.len();
+        let a = &mut self.now.acts[n - 1];
+        if a.mark != mark {
+            a.mark = mark;
+            a.since = clock;
+        }
     }
 
     /// What the process wrote is taken out and kept, as `cli`'s session takes it.
@@ -567,7 +597,7 @@ impl Walk {
         }
         let after = self.now.depth();
         if after > before {
-            self.now.acts.push(Act { born: self.now.clock, last: NEVER, prev: NEVER, mark: 0, carried: NEVER });
+            self.now.acts.push(Act { born: self.now.clock, last: NEVER, prev: NEVER, mark: 0, since: self.now.clock, carried: NEVER });
             self.arrive();
         } else if after < before {
             let mut from = NEVER;
@@ -584,7 +614,11 @@ impl Walk {
             let n = self.now.acts.len();
             if from != NEVER && self.now.acts[n - 1].last != NEVER {
                 self.now.came_from = from;
+                // If a line starts right here, that is the next step, and this is still the call's line.
                 self.now.pending = self.starts() != 0;
+                if !self.now.pending {
+                    self.settle();
+                }
                 self.stop(Seen::Back);
             } else {
                 if from != NEVER {
@@ -758,15 +792,15 @@ impl Walk {
 
     /// The stop that `back` goes to. From a line's start: the line before it in this call, or, at the call's first
     /// line, the line that made the call. From the middle of a line: into the call that has just come back. From
-    /// the end: the last line at the top, or, if a throw or a limit ended the run, the last line there was.
+    /// the end: the last line at the top, or, if a throw or a limit ended the run, the last stop before that.
     pub fn before(&self) -> Option<u64> {
         let m = &self.now;
         let at = match m.seen {
             Seen::Back => m.came_from,
             Seen::End => {
                 // A run that a throw or a limit ended is best looked at where that happened.
-                let thrown = matches!(m.ended, Some(Ending::Ran(Outcome::Thrown(_)) | Ending::RanOut));
-                if thrown || m.acts[0].last == NEVER { m.this_line } else { m.acts[0].last }
+                let thrown = m.cut_short();
+                if thrown || m.acts[0].last == NEVER { m.prev_stop } else { m.acts[0].last }
             }
             _ => {
                 let a = m.act();
@@ -794,7 +828,11 @@ impl Walk {
 
     /// The line that ran before this place, whatever call it is in.
     pub fn back_into(&mut self) -> bool {
-        let c = if self.now.seen == Seen::Line { self.now.prev_line } else { self.now.this_line };
+        let c = match self.now.seen {
+            Seen::Line => self.now.prev_line,
+            Seen::End if self.now.cut_short() => self.now.prev_stop,
+            _ => self.now.this_line,
+        };
         if c == NEVER {
             return false;
         }
@@ -802,13 +840,13 @@ impl Walk {
         true
     }
 
-    /// To the start of the line that called this activation.
+    /// To the line that called this activation.
     pub fn back_out(&mut self) -> bool {
         let mut i = self.now.acts.len() - 1;
         while i > 0 {
             i -= 1;
             if self.now.acts[i].last != NEVER {
-                let c = self.now.acts[i].last;
+                let c = self.now.acts[i].since;
                 self.go(c);
                 return true;
             }

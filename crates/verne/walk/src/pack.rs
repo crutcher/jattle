@@ -192,6 +192,10 @@ pub fn expand(packed: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
     }
+    // A bit costs at least a 2,900th of a bit, so a much longer length is a lie.
+    if len > packed.len() * 3000 + 4000 {
+        return None;
+    }
     let mut m = Model::new();
     let (mut lo, mut hi) = (0u32, u32::MAX);
     let mut x = 0u32;

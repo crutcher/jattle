@@ -12,5 +12,5 @@ say() { echo; echo "\$ $*"; }
   say "verne walk --paste walk1:...    # in another terminal: the ${#line} characters above"
   printf '%s\n' callers 'back into' next next end q | verne walk --paste "$line"
 } > session.txt
-verne walk --page week.html week.jl "This program reads a thermometer once a day, and prints the mean and the warmest day of the week. It says that the warmest day had 21 degrees, and the mean was 24. Why? Go to the end, and click the field \"degrees\"."
+verne walk --page week.html week.jl "This program reads a thermometer once a day, and prints the mean and the warmest day of the week. It says that the warmest day had 21 degrees. The mean was 24, so that can't be, and yet each line looks right. The run is stopped at its last line: click the field “degrees” to see who wrote it."
 wc -c week.html session.txt

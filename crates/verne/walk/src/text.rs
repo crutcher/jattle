@@ -344,7 +344,7 @@ impl Out {
         self.ago(m.clock, m.prev_line);
         self.size(m.acts.len());
         for a in &m.acts {
-            for c in [a.born, a.last, a.prev, a.carried] {
+            for c in [a.born, a.last, a.prev, a.carried, a.since] {
                 self.ago(m.clock, c);
             }
             self.n(a.mark as u64);
@@ -791,8 +791,8 @@ impl Walk {
         let (this_line, prev_line) = (i.ago(clock)?, i.ago(clock)?);
         let mut acts = Vec::new();
         for _ in 0..i.size()? {
-            let (born, last, prev, carried) = (i.ago(clock)?, i.ago(clock)?, i.ago(clock)?, i.ago(clock)?);
-            acts.push(Act { born, last, prev, carried, mark: i.small()? });
+            let (born, last, prev, carried, since) = (i.ago(clock)?, i.ago(clock)?, i.ago(clock)?, i.ago(clock)?, i.ago(clock)?);
+            acts.push(Act { born, last, prev, carried, since, mark: i.small()? });
         }
         let state = i.state(fuel)?;
         let mut log = Vec::new();

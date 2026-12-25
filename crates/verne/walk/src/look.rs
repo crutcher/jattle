@@ -8,8 +8,8 @@ use eval::process::{BindingKind, Cell, Global, Process};
 use lower::run::{begin_one, Begun};
 use syntax::validate::parse_validated;
 
-use crate::lines::from_source;
-use crate::run::{copy_process, Seen, Walk};
+use crate::lines::{from_source, unused};
+use crate::run::{copy_process, Walk};
 
 /// A name in a call, and its slot.
 pub struct Local {
@@ -139,48 +139,59 @@ impl Walk {
             return None;
         }
         match f.slots.first() {
-            Some(Some(Value::Function(_, n))) => Some(n.clone()),
+            Some(Some(Value::Function(_, n))) if !n.contains(&b'#') => Some(n.clone()),
             Some(Some(Value::Type(_, n))) => Some(n.clone()),
-            _ => Some(b"?".to_vec()),
+            // A closure: an instance of a type of its own, whose name nobody wrote.
+            _ => Some(b"an anonymous function".to_vec()),
         }
     }
 
-    /// The arguments' names of activation `i`, as slots from 1.
-    pub fn arguments(&self, i: usize) -> Vec<usize> {
-        match self.frame(i) {
-            Some((code, _)) if code > 0 => (2..=self.code(code).nargs).collect(),
-            _ => Vec::new(),
+    /// The arguments of activation `i`, as they are now, whatever hides them.
+    pub fn arguments(&self, i: usize) -> Vec<(String, Value)> {
+        let Some((code, f)) = self.frame(i) else { return Vec::new() };
+        if code == 0 {
+            return Vec::new();
         }
+        let ci = self.code(code);
+        (2..=ci.nargs)
+            .filter(|k| from_source(&ci.slotnames[*k - 1], &self.program.src))
+            .filter_map(|k| f.slots.get(k - 1).cloned().flatten().map(|v| (text(&ci.slotnames[k - 1]), v)))
+            .collect()
     }
 
     /// The names in scope in activation `i`, each once, with their values. A name without a value yet has none.
     pub fn locals(&self, i: usize) -> Vec<Local> {
+        if i < self.now.acts.len() { self.locals_at(i, self.now.acts[i].mark) } else { Vec::new() }
+    }
+
+    /// Whether activation `i` is at a line whose scope the tables don't know.
+    pub fn scope_unknown(&self, i: usize) -> bool {
+        let Some((code, _)) = self.frame(i) else { return false };
+        let m = self.now.acts[i].mark as usize;
+        let t = self.table(code);
+        m > 0 && m <= t.marks.len() && t.marks[m - 1].scope.is_none()
+    }
+
+    /// The names in scope at line `mark` of activation `i`.
+    pub fn locals_at(&self, i: usize, mark: u32) -> Vec<Local> {
         let mut out: Vec<Local> = Vec::new();
         let Some((code, f)) = self.frame(i) else { return out };
         let ci = self.code(code);
-        let m = self.now.acts[i].mark as usize;
+        let m = mark as usize;
         let t = self.table(code);
         let known = if m > 0 && m <= t.marks.len() { t.marks[m - 1].scope.as_ref() } else { None };
+        // With no known scope, only the names that the code has once: of the others, nobody can say which is meant.
         let slots: Vec<usize> = match known {
             Some(s) => s.clone(),
-            None => (1..=ci.slotnames.len()).collect(),
+            None => (1..=ci.slotnames.len()).filter(|k| ci.slotnames.iter().filter(|n| **n == ci.slotnames[*k - 1]).count() == 1).collect(),
         };
         for k in slots {
-            if k == 0 || k > ci.slotnames.len() || !from_source(&ci.slotnames[k - 1]) {
+            if k == 0 || k > ci.slotnames.len() || !from_source(&ci.slotnames[k - 1], &self.program.src) {
                 continue;
             }
             let name = ci.slotnames[k - 1].clone();
             let value = f.slots.get(k - 1).cloned().flatten();
-            // Without a known scope, an inner variable of the same name hides the outer one.
-            match out.iter_mut().find(|l| l.name == name) {
-                Some(l) => {
-                    if value.is_some() {
-                        l.slot = k;
-                        l.value = value;
-                    }
-                }
-                None => out.push(Local { name, slot: k, value }),
-            }
+            out.push(Local { name, slot: k, value });
         }
         out
     }
@@ -193,13 +204,21 @@ impl Walk {
     pub fn data(&self) -> Vec<(&[u8], &Value)> {
         self.globals()
             .iter()
-            .filter(|g| from_source(&g.name))
+            .filter(|g| from_source(&g.name, &self.program.src))
             .filter_map(|g| held(&g.kind).map(|v| (&g.name[..], v)))
             .filter(|(_, v)| !matches!(v, Value::Function(_, _) | Value::Type(_, _)))
             .collect()
     }
 
     // ---- Watches
+
+    /// Whether what a watch looks at is there: a call's name is, as long as the call.
+    pub fn there(&self, w: &Watch) -> bool {
+        match w {
+            Watch::Slot(born, _) => self.now.ended.is_none() && self.now.acts.iter().any(|a| a.born == *born),
+            _ => true,
+        }
+    }
 
     /// What a watch sees now: none if it isn't there, or has no value.
     pub fn seen(&self, w: &Watch) -> Option<&Value> {
@@ -214,8 +233,9 @@ impl Walk {
         }
     }
 
-    /// The watch for a path, `x` or `x.f.g`, as its names stand here; or why there is none.
-    pub fn watch(&self, path: &str) -> Result<Watch, String> {
+    /// The watch for a path, `x` or `x.f.g`, as its names stand here; or why there is none. What is inside an
+    /// immutable value changes only with the variable or field that holds the value, so that is watched, and named.
+    pub fn watch(&self, path: &str) -> Result<(Watch, String), String> {
         let mut parts = path.split('.');
         let first = parts.next().unwrap().trim();
         let i = self.now.acts.len() - 1;
@@ -226,24 +246,34 @@ impl Walk {
                 None => return Err(format!("there is no `{first}` here")),
             },
         };
+        let mut watched = first.to_string();
+        let mut read = first.to_string();
+        let mut now = self.seen(&w).cloned();
         for f in parts {
             let f = f.trim();
-            let v = match self.seen(&w) {
-                Some(v) => v.clone(),
+            read = format!("{read}.{f}");
+            let (d, n) = match &now {
+                Some(Value::Ref(d, _, n)) | Some(Value::Instance(d, n, _)) => (*d, text(n)),
+                Some(_) => return Err(format!("what is before `.{f}` has no fields")),
                 None => return Err(format!("nothing before `.{f}` has a value here")),
             };
-            match v {
-                Value::Ref(d, c, n) => {
-                    let decl = &self.now.state.m.process.defs.decls[d as usize];
-                    match decl.fields.iter().position(|x| x == f.as_bytes()) {
-                        Some(k) => w = Watch::Field(c as usize, k),
-                        None => return Err(format!("a {} has no field `{f}`", text(&n))),
-                    }
+            let Some(k) = self.now.state.m.process.defs.decls.get(d as usize).and_then(|d| d.fields.iter().position(|x| x == f.as_bytes())) else {
+                return Err(format!("a {n} has no field `{f}`"));
+            };
+            now = match &now {
+                Some(Value::Ref(_, c, _)) => {
+                    w = Watch::Field(*c as usize, k);
+                    watched = read.clone();
+                    self.seen(&w).cloned()
                 }
-                _ => return Err(format!("what is before `.{f}` can't change: it isn't a mutable struct")),
-            }
+                Some(Value::Instance(_, _, t)) => match &**t {
+                    Value::Tuple(xs) => xs.get(k).cloned(),
+                    _ => None,
+                },
+                _ => None,
+            };
         }
-        Ok(w)
+        Ok((w, watched))
     }
 
     /// The step that last changed what `w` sees, before now: the clock after it. It looks from the latest kept
@@ -258,9 +288,8 @@ impl Walk {
             let mut found = None;
             while self.now.clock < end {
                 self.step();
-                if !same(self.seen(w), was.as_ref()) {
+                if self.there(w) && !same(self.seen(w), was.as_ref()) {
                     let new = self.seen(w).cloned();
-                    // An activation that isn't there yet, or no more, isn't a change.
                     found = Some((self.now.clock, was, new.clone()));
                     was = new;
                 }
@@ -280,25 +309,33 @@ impl Walk {
     /// What `src` gives here, as text: Verne's own evaluator runs it on a copy, with this call's names. What it
     /// prints comes first. The run goes on as if nobody had asked.
     pub fn ask(&self, src: &str) -> Result<(Value, Process, Vec<u8>), String> {
+        self.ask_at(src, self.now.act().mark)
+    }
+
+    /// The same with the names of line `mark` of this call.
+    pub fn ask_at(&self, src: &str, mark: u32) -> Result<(Value, Process, Vec<u8>), String> {
         let (nodes, found) = parse_validated(limits::cli().parse_depth, src.as_bytes());
         if found.iter().any(|d| !d.warning) {
-            return Err("that isn't Julia".to_string());
+            return Err(NOT_JULIA.to_string());
         }
-        let Some(top) = ast::to_expr(src.as_bytes(), &nodes) else { return Err("that isn't Julia".to_string()) };
+        let Some(top) = ast::to_expr(src.as_bytes(), &nodes) else { return Err(NOT_JULIA.to_string()) };
         let (_, mut kids) = spine(top);
         if kids.len() != 1 {
-            return Err("give one expression".to_string());
+            return Err(NOT_ONE.to_string());
         }
         let mut p = copy_process(&self.now.state.m.process);
         p.bodies = self.now.bodies.clone().or(p.bodies);
         let mut names = Vec::new();
-        for l in self.locals(self.now.acts.len() - 1) {
+        // The call's own names become globals of the copy, under names that neither the program nor `src` has.
+        let mine = unused("local", &[&self.program.src, src.as_bytes()]);
+        for l in self.locals_at(self.now.acts.len() - 1, mark) {
             if let Some(v) = l.value {
-                p.globals.push(Global { name: here(&l.name), kind: BindingKind::Assigned(v) });
-                names.push(l.name);
+                p.globals.push(Global { name: joined(&mine, &l.name), kind: BindingKind::Assigned(v) });
             }
+            // A name with no value yet hides a global all the same.
+            names.push(l.name);
         }
-        let e = with_names(kids.pop().unwrap(), &names);
+        let e = with_names(kids.pop().unwrap(), &names, &mine);
         match begin_one(e, p) {
             Begun::Stops(_, _) => Err("that doesn't lower".to_string()),
             Begun::Runs(ci, bodies, p1) => {
@@ -313,7 +350,9 @@ impl Walk {
                         let x = uncaught(x, &mut p2, &bodies);
                         let mut why = Vec::new();
                         cli::render_uncaught(&x, &mut why);
-                        Err(text(&why).replace(HERE, ""))
+                        let why = text(&why);
+                        let mine = text(&mine);
+                        Err(if why.contains(&mine) { why.replace(&mine, "").replace("not defined in `Main`", "not defined in local scope") } else { why })
                     }
                     Run::OutOfFuel => Err("it ran too long".to_string()),
                 }
@@ -321,32 +360,53 @@ impl Walk {
         }
     }
 
-    /// Whether `src` is true here. An expression that throws, or whose names aren't here, isn't.
-    pub fn holds(&self, src: &str) -> bool {
-        matches!(self.ask(src), Ok((Value::Bool(true), _, _)))
-    }
-
-    pub fn at_a_line(&self) -> bool {
-        self.now.seen == Seen::Line
+    /// Whether `src` is true with the names of line `mark`: none if it has no value there, or isn't a `Bool`.
+    pub fn truth(&self, src: &str, mark: u32) -> Option<bool> {
+        match self.ask_at(src, mark) {
+            Ok((Value::Bool(b), _, _)) => Some(b),
+            _ => None,
+        }
     }
 }
 
-const ASK_FUEL: u64 = 10_000_000;
-const HERE: &str = "local ";
+pub const NOT_JULIA: &str = "that isn't Julia";
+pub const NOT_ONE: &str = "give one expression";
 
-fn here(n: &[u8]) -> Vec<u8> {
-    let mut out = HERE.as_bytes().to_vec();
+/// The names that an expression has in it.
+pub fn words(src: &str) -> Vec<Vec<u8>> {
+    fn go(e: &Expr, out: &mut Vec<Vec<u8>>) {
+        match e {
+            Expr::Sym(n, _) => out.push(n.clone()),
+            Expr::App(p) => {
+                go(&p.0, out);
+                go(&p.1, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let (nodes, _) = parse_validated(limits::cli().parse_depth, src.as_bytes());
+    if let Some(e) = ast::to_expr(src.as_bytes(), &nodes) {
+        go(&e, &mut out);
+    }
+    out
+}
+
+const ASK_FUEL: u64 = 10_000_000;
+
+fn joined(a: &[u8], n: &[u8]) -> Vec<u8> {
+    let mut out = a.to_vec();
     out.extend_from_slice(n);
     out
 }
 
 /// An expression whose names in `names` are the call's own: globals of the copy that no program can name.
-fn with_names(e: Expr, names: &[Vec<u8>]) -> Expr {
+fn with_names(e: Expr, names: &[Vec<u8>], mine: &[u8]) -> Expr {
     match e {
-        Expr::Sym(n, sp) if names.contains(&n) => Expr::Sym(here(&n), sp),
+        Expr::Sym(n, sp) if names.contains(&n) => Expr::Sym(joined(mine, &n), sp),
         Expr::App(p) => {
             let (f, a) = *p;
-            Expr::App(Box::new((with_names(f, names), with_names(a, names))))
+            Expr::App(Box::new((with_names(f, names, mine), with_names(a, names, mine))))
         }
         other => other,
     }

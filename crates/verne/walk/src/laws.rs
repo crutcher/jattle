@@ -9,6 +9,7 @@ use base::values::Outcome;
 use crate::lines::Quality;
 use crate::look::Watch;
 use crate::run::{Seen, Walk};
+use crate::session::{Break, Session};
 
 struct Dice(u64);
 
@@ -73,12 +74,12 @@ fn moment(w: &Walk) -> (Vec<u8>, Vec<u64>) {
         n.push(m.came_from);
     }
     for a in &m.acts {
-        n.extend([a.born, a.last, a.prev, a.mark as u64, a.carried]);
+        n.extend([a.born, a.last, a.prev, a.mark as u64, a.since, a.carried]);
     }
     (w.state_bytes(), n)
 }
 
-const LAWS: [&str; 13] = [
+const LAWS: [&str; 18] = [
     "the walker's run does what `verne --machine` does",
     "a run that was walked about in ends as one that wasn't",
     "back after next is where you were",
@@ -92,6 +93,11 @@ const LAWS: [&str; 13] = [
     "`when x changed` finds the last change",
     "what a run printed when a limit cut it is a beginning of what it prints without the limit",
     "a run that a limit cut, given more, goes on as one that had more from the start",
+    "`print x` before `println(\"@\", x)` gives what the program then prints, or it throws",
+    "the line that `when x changed` names has x in it, or is the call that made x an argument",
+    "`run back` finds the breaks that `run` found, the last first",
+    "any session of commands leaves the run as it was",
+    "a saved line with one letter changed is refused, or is the same moment",
 ];
 
 struct Tally {
@@ -112,6 +118,97 @@ impl Tally {
             }
         }
     }
+}
+
+/// The code that a moment runs.
+fn codes(w: &Walk) -> Vec<ir::CodeInfo> {
+    let n = w.now.bodies.as_ref().map_or(0, |b| b.len());
+    w.lowered[..w.now.begun].iter().map(|l| l.ci.clone()).chain(w.all_bodies[..n].iter().cloned()).collect()
+}
+
+fn same_codes(a: &[ir::CodeInfo], b: &[ir::CodeInfo]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.code == y.code && x.slotnames == y.slotnames && x.nargs == y.nargs && x.isva == y.isva && x.site == y.site
+        })
+}
+
+fn has_word(line: &str, x: &str) -> bool {
+    line.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '!')).any(|w| w == x)
+}
+
+/// 13 to 16: what a session says, against what the program does.
+fn talk(path: &str, name: &str, dice: &mut Dice, t: &mut Tally, end: &Done, fuel: u64) -> Result<(), String> {
+    let mut s = Session::new(crate::open(path, fuel)?, false);
+    // Every line that prints a name after an `@`, up to some hundreds.
+    let mut tried = 0;
+    while s.walk.now.ended.is_none() && tried < 300 {
+        if s.walk.now.seen == Seen::Line {
+            let l = s.source_line(s.walk.line(s.walk.now.acts.len() - 1).unwrap_or(1));
+            if let Some(x) = l.trim().strip_prefix("println(\"@\", ").and_then(|r| r.strip_suffix(')')) {
+                tried += 1;
+                let at = s.walk.now.clock;
+                let said = s.walk.ask(x).map(|(v, p, _)| crate::look::show(&v, &p.heap));
+                let before = s.walk.now.out_len;
+                s.walk.next();
+                let mut printed = Vec::new();
+                for (_, b) in &s.walk.log[before..s.walk.now.out_len] {
+                    printed.extend_from_slice(b);
+                }
+                let printed = String::from_utf8_lossy(&printed).into_owned();
+                let holds = match said {
+                    Ok(v) => printed == format!("@{v}\n"),
+                    Err(_) => printed.is_empty() && threw(&s.walk),
+                };
+                t.hold(13, name, at, holds);
+                // And who gave it that value.
+                s.walk.go(at);
+                if x.chars().all(|c| c.is_alphanumeric()) {
+                    if let Ok((w @ Watch::Slot(born, _), _)) = s.walk.watch(x) {
+                        if let Some((c, _, _)) = s.walk.last_change(&w) {
+                            let told = s.question(x);
+                            let line = s.walk.line(s.walk.now.acts.len() - 1).map(|n| s.source_line(n)).unwrap_or_default();
+                            t.hold(14, name, at, told.is_ok() && (c == born || has_word(&line, x)));
+                        }
+                    }
+                }
+                s.walk.go(at);
+            }
+        }
+        s.walk.enter();
+    }
+    // Two breaks, there and back.
+    s.breaks.push(Break::Line(1 + dice.below(s.walk.program.lines() as u64) as usize));
+    let x = ["p == 1", "x > 3", "n == 1", "b1.v > 2", "i == 2", "g9.w.v > 5"][dice.below(6) as usize];
+    s.breaks.push(Break::When(x.to_string()));
+    s.walk.end();
+    if s.walk.now.moves < 3000 {
+        s.walk.go(0);
+        let mut there = Vec::new();
+        while s.run_on() {
+            there.push(s.walk.now.clock);
+        }
+        let mut back = Vec::new();
+        while s.run_back() {
+            back.push(s.walk.now.clock);
+        }
+        // A break at the very start is met only on the way back.
+        back.retain(|c| *c > 0);
+        back.reverse();
+        t.hold(15, name, 0, there == back);
+    }
+    // Commands at random.
+    const SAY: [&str; 16] = [
+        "next", "into", "out", "back", "back into", "back out", "undo", "goto 3", "run", "run back", "when x changed", "who wrote b1.v", "print x = 4", "callers", "start", "locals",
+    ];
+    if s.walk.now.moves < 3000 {
+        for _ in 0..12 {
+            s.answer(SAY[dice.below(SAY.len() as u64) as usize]);
+        }
+        s.answer("end");
+        t.hold(16, name, 0, done(&s.walk) == *end);
+    }
+    Ok(())
 }
 
 fn threw(w: &Walk) -> bool {
@@ -200,7 +297,7 @@ fn one(path: &str, dice: &mut Dice, t: &mut Tally, quality: &mut [u64; 3], fuel:
                     let _ = w.ask(&x);
                     let _ = w.ask(&format!("{x} = ({x}, 1)"));
                     t.hold(6, name, at, moment(&w) == line);
-                    if let Ok(watch) = w.watch(&x) {
+                    if let Ok((watch, _)) = w.watch(&x) {
                         let found = w.last_change(&watch).map(|f| f.0);
                         t.hold(10, name, at, moment(&w) == line && found == plainly(&mut new()?, &watch, at));
                     }
@@ -230,13 +327,17 @@ fn one(path: &str, dice: &mut Dice, t: &mut Tally, quality: &mut [u64; 3], fuel:
         let short = w.save_short();
         t.lengths.push((src.len(), long.len(), short.len()));
         for line in [long, short] {
+            let i = dice.below(line.len() as u64) as usize;
+            let other = b"ABxyz019-_"[dice.below(10) as usize] as char;
+            let hurt: String = line.chars().enumerate().map(|(j, c)| if j == i { other } else { c }).collect();
+            t.hold(17, name, c, Walk::paste(&hurt).map_or(true, |p| moment(&p) == here));
             match Walk::paste(&line) {
                 Err(e) => {
                     println!("{name} at clock {c}: {e}");
                     t.hold(7, name, c, false);
                 }
                 Ok(mut p) => {
-                    t.hold(7, name, c, moment(&p) == here);
+                    t.hold(7, name, c, moment(&p) == here && p.log[..] == w.log[..w.now.out_len] && same_codes(&codes(&p), &codes(&w)));
                     let mut q = w.now.clock;
                     if p.back() {
                         w.back();
@@ -280,6 +381,7 @@ fn one(path: &str, dice: &mut Dice, t: &mut Tally, quality: &mut [u64; 3], fuel:
         had.end();
         t.hold(12, name, cut, done(&w) == done(&had) && moment(&w) == moment(&had));
     }
+    talk(path, name, dice, t, &end, fuel)?;
     // 1: a drunk walk, then on to the end.
     let mut w = new()?;
     for _ in 0..3 * points {
@@ -304,7 +406,7 @@ fn plainly(w: &mut Walk, watch: &Watch, at: u64) -> Option<u64> {
     let mut found = None;
     while w.now.clock < at {
         w.step();
-        if !crate::look::same(w.seen(watch), was.as_ref()) {
+        if w.there(watch) && !crate::look::same(w.seen(watch), was.as_ref()) {
             was = w.seen(watch).cloned();
             found = Some(w.now.clock);
         }

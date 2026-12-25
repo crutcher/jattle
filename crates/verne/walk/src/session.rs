@@ -18,7 +18,8 @@ Going on                          Going back
 
 Looking (nothing you ask changes the run)
   print E, p E       what an expression gives here
-  locals  callers  output  list  where
+  locals  output  list  where
+  callers            each call's line, and its arguments as they are now
 
 Asking the past
   when x changed     goes to the line that last changed a variable
@@ -26,7 +27,8 @@ Asking the past
   who wrote x.f      the same question
 
 Stopping
-  break N            stop at line N           break if E    stop when E becomes true
+  break N            stop at line N           break if E    stop when E becomes true, in one call;
+                                              it is asked where a line starts or ends
   run                on to the next break     run back      to the break before
   breaks             lists them               clear         forgets them
 
@@ -53,6 +55,10 @@ pub struct Session {
     /// The clocks where the person was.
     history: Vec<u64>,
     last: String,
+    /// What the breaks' conditions said at the last break, and its clock.
+    known: Option<(u64, Vec<(usize, u64, bool)>)>,
+    /// Why a break stopped, if where it stands doesn't say.
+    why: String,
     pub done: bool,
     /// What `page` wants written: a file's name and its text.
     pub to_write: Option<(String, String)>,
@@ -64,7 +70,7 @@ fn plural(n: usize, one: &str) -> String {
 
 impl Session {
     pub fn new(walk: Walk, color: bool) -> Session {
-        Session { walk, breaks: Vec::new(), color, history: Vec::new(), last: String::new(), done: false, to_write: None }
+        Session { walk, breaks: Vec::new(), color, history: Vec::new(), last: String::new(), known: None, why: String::new(), done: false, to_write: None }
     }
 
     fn paint(&self, code: &str, s: &str) -> String {
@@ -153,15 +159,17 @@ impl Session {
         let i = self.walk.now.acts.len() - 1;
         let mut have = Vec::new();
         let mut lack = Vec::new();
-        for l in self.walk.locals(i) {
+        let locals = self.walk.locals(i);
+        if self.walk.now.depth() == 0 {
+            for (n, v) in self.walk.data() {
+                let hidden = locals.iter().any(|l| l.name == n);
+                have.push((if hidden { format!("{} (the global)", text(n)) } else { text(n) }, v.clone()));
+            }
+        }
+        for l in locals {
             match l.value {
                 Some(v) => have.push((text(&l.name), v)),
                 None => lack.push(text(&l.name)),
-            }
-        }
-        if self.walk.now.depth() == 0 {
-            for (n, v) in self.walk.data() {
-                have.push((text(n), v.clone()));
             }
         }
         (have, lack)
@@ -183,6 +191,9 @@ impl Session {
             out.push_str(&self.paint("2", &format!("    no value yet: {}", lack.join(", "))));
             out.push('\n');
         }
+        if self.walk.scope_unknown(self.walk.now.acts.len() - 1) {
+            out.push_str("    (Which names are in scope here isn't known. These are the ones there is only one of.)\n");
+        }
     }
 
     pub fn show(&mut self) -> String {
@@ -198,6 +209,9 @@ impl Session {
         match chain.first() {
             None => out.push_str(", before the first line\n"),
             Some(i) => {
+                if self.walk.now.seen == Seen::Quiet {
+                    out.push_str(", in the middle of a step");
+                }
                 out.push_str(&format!(", {}", self.place(*i)));
                 if chain.len() > 1 {
                     out.push_str(&format!(", called from {}", self.place(chain[1])));
@@ -299,24 +313,23 @@ impl Session {
                 Err(e) => return format!("{e}\n"),
             },
             ("break", q) => {
-                self.breaks.push(match q.strip_prefix("if ") {
-                    Some(e) => Break::When(e.trim().to_string()),
-                    None => match q.parse::<usize>() {
-                        Ok(n) => Break::Line(n),
-                        Err(_) => return "break needs a line's number, or `if` and an expression\n".to_string(),
-                    },
-                });
-                return self.list_breaks();
+                return match self.new_break(q) {
+                    Ok(b) => {
+                        self.breaks.push(b);
+                        self.known = None;
+                        self.list_breaks()
+                    }
+                    Err(why) => format!("{why}\n"),
+                };
             }
             ("breaks", "") => return self.list_breaks(),
             ("clear", "") => {
                 self.breaks.clear();
+                self.known = None;
                 return "No breaks.\n".to_string();
             }
             ("run" | "r", "") => {
-                if !self.run_on() {
-                    told = "No break on the way.\n".to_string();
-                }
+                told = if self.run_on() { self.why.clone() } else { "No break on the way: the run went to its end.\n".to_string() };
             }
             ("run" | "r", "back") => {
                 if !self.run_back() {
@@ -414,10 +427,7 @@ impl Session {
     fn callers(&self) -> String {
         let mut out = String::new();
         for i in self.chain() {
-            let args: Vec<(String, Value)> = {
-                let locals = self.walk.locals(i);
-                self.walk.arguments(i).iter().filter_map(|k| locals.iter().find(|l| l.slot == *k)).filter_map(|l| l.value.clone().map(|v| (text(&l.name), v))).collect()
-            };
+            let args: Vec<(String, Value)> = self.walk.arguments(i);
             let args: Vec<String> = args.iter().map(|(n, v)| format!("{n} = {}", show(v, self.walk.heap()))).collect();
             let line = self.walk.line(i).unwrap();
             match self.walk.function(i) {
@@ -431,51 +441,57 @@ impl Session {
     // ---- The past
 
     /// `x changed`, `wrote x.f`, or just `x`.
-    fn question(&mut self, q: &str) -> Result<String, String> {
+    pub fn question(&mut self, q: &str) -> Result<String, String> {
         let q = q.strip_prefix("wrote ").or(q.strip_prefix("changed ")).unwrap_or(q);
         let q = q.strip_suffix(" changed").unwrap_or(q).trim();
         if q.is_empty() {
             return Err("when what changed? Give a variable, or a field: `when x.f changed`".to_string());
         }
+        let here = self.walk.now.clock;
         if self.walk.now.ended.is_some() {
-            // The end has no locals. The last line has.
+            // The end has no calls. The names are those of the last line, or of where it was cut; the change may be
+            // that line's own.
             self.walk.back_into();
         }
-        let w = self.walk.watch(q)?;
-        let what = match &w {
-            Watch::Field(c, _) => format!("`{q}` (a field of object {})", c + 1),
-            _ => format!("`{q}`"),
+        let found = self.walk.watch(q);
+        self.walk.go(here);
+        let (w, watched) = found?;
+        let mut what = match &w {
+            Watch::Field(c, _) => format!("`{watched}` (a field of object {})", c + 1),
+            _ => format!("`{watched}`"),
         };
+        if watched != q {
+            what = format!("What `{watched}` holds can't change inside, so `{q}` changes when it does. {what}");
+        }
         match self.walk.last_change(&w) {
             None => {
                 let v = self.walk.seen(&w).map(|v| show(v, self.walk.heap()));
                 Err(match v {
                     Some(v) => format!("{what} is {v}, and nothing changed it before this."),
-                    None => format!("{what} has no value here."),
+                    None => format!("{what} got no value before this."),
                 })
             }
             Some((at, old, new)) => {
-                self.walk.go(at - 1);
-                let heap_was = old.map(|v| show(&v, self.walk.heap()));
-                let place = match self.chain().first() {
-                    Some(i) => self.place(*i),
-                    None => "the program's start".to_string(),
-                };
-                let start = self.chain().first().map(|i| self.walk.now.acts[*i].last);
                 self.walk.go(at);
                 let now = new.map(|v| show(&v, self.walk.heap()));
-                if let Some(c) = start {
-                    if c != NEVER {
-                        self.walk.go(c);
-                    }
-                }
-                let how = match (heap_was, now) {
-                    (None, Some(n)) => format!("got its first value, {n}"),
+                let deep = self.walk.now.depth();
+                let over = self.walk.now.ended.is_some();
+                self.walk.go(at - 1);
+                let was = old.map(|v| show(&v, self.walk.heap()));
+                // A call that comes back stores its value in the caller's name.
+                let writer = self.chain().into_iter().find(|i| over || *i <= deep);
+                let how = match (was, now) {
+                    (None, Some(n)) => format!("got the value {n}"),
                     (Some(o), Some(n)) if o == n => format!("became another {n}"),
                     (Some(o), Some(n)) => format!("went from {o} to {n}"),
-                    (_, None) => "lost its value".to_string(),
+                    (_, None) => "lost its value, since its block began again".to_string(),
                 };
-                Ok(format!("{what} {how}, on {place}. Here is that line, about to run:\n"))
+                let Some(i) = writer else { return Ok(format!("{what} {how}, before the first line.\n")) };
+                let place = self.place(i);
+                let since = self.walk.now.acts[i].since;
+                self.walk.go(since);
+                let there = if self.walk.now.seen == Seen::Line { "Here is that line, about to run:" } else { "Here is the run at that line:" };
+                Ok(format!("{what} {how}, on {place}. {there}\n"))
             }
         }
     }
@@ -497,74 +513,129 @@ impl Session {
         format!("{}: {}. `run` goes on to the next, `run back` to the one before.\n", plural(list.len(), "break"), list.join("; "))
     }
 
-    /// What each break says here: a line's, whether it is this one; a condition's, whether it holds.
-    fn says(&self) -> Vec<bool> {
-        self.breaks
-            .iter()
-            .map(|b| match b {
-                Break::Line(n) => self.walk.now.seen == Seen::Line && self.walk.line(self.walk.now.acts.len() - 1) == Some(*n),
-                Break::When(e) => self.walk.holds(e),
-            })
-            .collect()
-    }
-
-    /// Whether a break stops here, after a stop where they said `before`: a condition stops when it becomes true.
-    fn hits(&self, before: &[bool], now: &[bool]) -> bool {
-        (0..self.breaks.len()).any(|i| {
-            now[i]
-                && match self.breaks[i] {
-                    Break::Line(_) => true,
-                    Break::When(_) => !before[i],
+    /// Asks each condition with the names of line `mark` of the current call. Whether one that was false in this
+    /// call, or not asked yet, is true now. Where it has no value, it is as it was.
+    fn ask_breaks(&self, mark: u32, known: &mut Vec<(usize, u64, bool)>) -> bool {
+        let mut hit = false;
+        for (i, b) in self.breaks.iter().enumerate() {
+            let Break::When(e) = b else { continue };
+            let Some(now) = self.walk.truth(e, mark) else { continue };
+            // A condition on globals alone is the same one in every call.
+            let locals = self.walk.locals_at(self.walk.now.acts.len() - 1, mark);
+            let own = crate::look::words(e).iter().any(|w| locals.iter().any(|l| l.name == *w));
+            let call = if own { self.walk.now.act().born } else { NEVER };
+            match known.iter_mut().find(|k| k.0 == i && k.1 == call) {
+                Some(k) => {
+                    hit = hit || (now && !k.2);
+                    k.2 = now;
                 }
-        })
-    }
-
-    fn run_on(&mut self) -> bool {
-        let mut was = self.says();
-        loop {
-            if self.walk.enter() == Seen::End {
-                return false;
+                None => {
+                    hit = hit || now;
+                    known.push((i, call, now));
+                }
             }
-            let now = self.says();
-            if self.hits(&was, &now) {
-                return true;
-            }
-            was = now;
         }
+        hit
     }
 
-    fn run_back(&mut self) -> bool {
+    /// One step with the breaks watched: a line where it starts, a condition where a line starts or ends. True if
+    /// the run stands at a break now.
+    fn watched_step(&mut self, known: &mut Vec<(usize, u64, bool)>) -> bool {
+        let was = *self.walk.now.act();
+        let begun = self.walk.now.begun;
+        let seen = self.walk.step();
+        let now = *self.walk.now.act();
+        let mut hit = false;
+        self.why.clear();
+        let conditions = self.breaks.iter().any(|b| matches!(b, Break::When(_)));
+        if conditions && seen != Seen::End {
+            let moved = now.mark != was.mark || now.last != was.last || now.since != was.since;
+            if now.born == was.born && begun == self.walk.now.begun && moved && was.mark > 0 {
+                // What the line that has just ended did, by its own names.
+                hit = self.ask_breaks(was.mark, known);
+                if hit {
+                    let i = self.walk.now.acts.len() - 1;
+                    let code = self.walk.now.state.code;
+                    let ended = self.walk.table(code).marks.get(was.mark as usize - 1).map_or(0, |m| m.line);
+                    if self.walk.line(i) != Some(ended) {
+                        self.why = format!("A condition became true as line {ended} ended.\n");
+                    }
+                }
+            }
+            if moved || now.born != was.born || seen != Seen::Quiet {
+                hit = self.ask_breaks(now.mark, known) || hit;
+            }
+            // And before a call's names go away.
+            if matches!(self.walk.next_statement(), Some(Stmt::Ret(_))) && !self.walk.now.pending {
+                hit = self.ask_breaks(now.mark, known) || hit;
+            }
+        } else if conditions {
+            hit = self.ask_breaks(0, known);
+        }
+        if seen == Seen::Line {
+            let line = self.walk.line(self.walk.now.acts.len() - 1);
+            hit = hit || self.breaks.iter().any(|b| matches!(b, Break::Line(n) if Some(*n) == line));
+        }
+        hit
+    }
+
+    /// Goes from the start to `clock` with the breaks watched. Gives the last break before it, and what the
+    /// conditions said.
+    fn replay_breaks(&mut self, clock: u64) -> (Option<u64>, Vec<(usize, u64, bool)>) {
+        let mut known = Vec::new();
+        let mut last = None;
+        self.walk.take_up(0);
+        let mut hit = self.ask_breaks(self.walk.now.act().mark, &mut known);
+        let line = self.walk.line(self.walk.now.acts.len() - 1);
+        hit = hit || self.walk.now.seen == Seen::Line && self.breaks.iter().any(|b| matches!(b, Break::Line(n) if Some(*n) == line));
+        while self.walk.now.clock < clock {
+            if hit {
+                last = Some(self.walk.now.clock);
+            }
+            hit = self.watched_step(&mut known);
+        }
+        (last, known)
+    }
+
+    pub fn run_on(&mut self) -> bool {
         let here = self.walk.now.clock;
-        let clocks: Vec<u64> = self.walk.kept_clocks().into_iter().filter(|c| *c < here).collect();
-        let mut end = here;
-        for i in (0..clocks.len()).rev() {
-            self.walk.take_up(i);
-            // From the stop before, since a condition is asked at stops.
-            if i > 0 && self.walk.now.this_stop != NEVER {
-                self.walk.go(self.walk.now.this_stop);
-            }
-            let mut was = self.says();
-            let mut found = if i == 0 && self.walk.now.seen == Seen::Line && self.hits(&vec![false; was.len()], &was) { Some(self.walk.now.clock) } else { None };
-            while self.walk.now.clock < end {
-                let seen = self.walk.step();
-                // A stop at the segment's end belongs to it, but for the place we started from.
-                if seen == Seen::Quiet || seen == Seen::End || self.walk.now.clock >= here {
-                    continue;
-                }
-                let now = self.says();
-                if self.hits(&was, &now) {
-                    found = Some(self.walk.now.clock);
-                }
-                was = now;
-            }
-            if let Some(c) = found {
-                self.walk.go(c);
+        let mut known = match self.known.take() {
+            Some((c, k)) if c == here => k,
+            // What the conditions said so far decides whether one becomes true, so the run is watched up to here.
+            _ if self.breaks.iter().any(|b| matches!(b, Break::When(_))) => self.replay_breaks(here).1,
+            _ => Vec::new(),
+        };
+        while self.walk.now.ended.is_none() {
+            if self.watched_step(&mut known) {
+                self.known = Some((self.walk.now.clock, known));
                 return true;
             }
-            end = clocks[i];
         }
-        self.walk.go(here);
         false
+    }
+
+    pub fn run_back(&mut self) -> bool {
+        let here = self.walk.now.clock;
+        let (last, _) = self.replay_breaks(here);
+        self.walk.go(last.unwrap_or(here));
+        last.is_some()
+    }
+
+    /// The line that `break N` or `break if E` asks for, or what is wrong with it.
+    fn new_break(&self, q: &str) -> Result<Break, String> {
+        if let Some(e) = q.strip_prefix("if ") {
+            return match self.walk.ask(e) {
+                Err(why) if why == crate::look::NOT_JULIA || why == crate::look::NOT_ONE => Err(why),
+                Ok((Value::Bool(_), _, _)) | Err(_) => Ok(Break::When(e.trim().to_string())),
+                Ok((v, _, _)) => Err(format!("that is {} here, and not true or false", show(&v, self.walk.heap()))),
+            };
+        }
+        let n = self.walk.program.lines();
+        match q.parse::<usize>() {
+            Ok(k) if k >= 1 && k <= n => Ok(Break::Line(k)),
+            Ok(_) => Err(format!("the program has lines 1 to {n}")),
+            Err(_) => Err("break needs a line's number, or `if` and an expression".to_string()),
+        }
     }
 }
 
