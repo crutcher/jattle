@@ -1248,6 +1248,35 @@ fn lambda_params(rev: Vec<Expr>) -> Core
     if has_default(&rev) { Core::Bad } else { params_from(Core::Head(Head::Tuple), rev) }
 }
 
+/// A call, its callee and arguments given the latest first (`ds.call_of`, #1659): a name called, as its
+/// spine; any other callee evaluated first and bound to `#callee`, which the call reads.
+fn call_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.call_of (ds.dsg n) hd (reverse rev) }
+{
+    let mut rest = rev;
+    let Some(g) = rest.pop() else {
+        return Core::Head(hd)
+    };
+    let callee = dsg(n, g);
+    if stands_as_callee(&callee) {
+        generic_from(n, app(Core::Head(hd), callee), rest)
+    } else {
+        Core::SsaLet(b"#callee".to_vec(), Box::new((callee, generic_from(n, app(Core::Head(hd), Core::SsaRef(b"#callee".to_vec())), rest))))
+    }
+}
+
+/// Whether a desugared callee stands in its call as it is (`ds.stands_as_callee`, #1659): a name, or a
+/// name of Core's.
+fn stands_as_callee(c: &Core) -> bool
+    ensures { result ≡ ds.stands_as_callee c.now }
+{
+    match c {
+        Core::Ref(_) => true,
+        Core::CoreRef(_) => true,
+        _ => false,
+    }
+}
+
 /// `x -> body` starting at byte `at`, its parameters (one alone, or a tuple) and body given the latest
 /// first (`ds.arrow_of`, #1578).
 fn arrow_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
@@ -2661,13 +2690,15 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     if same_head(hd, Head::Token(TokenKind::KwLet)) {
         return let_of(n, rev);
     }
-    // A call whose keyword names repeat is Julia's syntax error (#397).
+    // A call whose keyword names repeat is Julia's syntax error (#397); else `call_of`.
     if same_head(hd, Head::Call) {
         let mut names: Vec<Vec<u8>> = Vec::new();
         names_from(&rev, rev.len(), &mut names);
         if has_dup(&names) {
             return Core::App(Box::new((Core::KwRepeat, generic_from(n, Core::Head(hd), rev))));
         }
+        // A call, whose callee may be any expression (#1659).
+        return call_of(n, hd, rev);
     }
     // `&x` and `&(…)` are Julia's invalid syntax (#405).
     if same_head(hd, Head::Token(TokenKind::Amp)) {
