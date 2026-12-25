@@ -1216,6 +1216,81 @@ fn both_roots_agree() -> u8
     }).finish()
 }
 
+/// Whether a program run by evaluator `root` `n` moves at a time, its trace taken out at every pause, does
+/// what `run_program_at` does: the same ending, the same stopping child and the same events, in order; and
+/// on the machine, whether each pause gave at most one event, so each is written before the next move
+/// (#921). (A statement's lowering warnings, or its last event and the exception that ends it, can come
+/// together; none of these programs has either.)
+#[partial]
+fn same_in_pieces(root: eval::eval_ir::Root, fuel: u64, n: u64, src: &[u8]) -> bool {
+    use crate::run::{advance, begin_program, run_program_at, take_trace, Going};
+    if src.len() >= 0x1000000000000000 {
+        return false;
+    }
+    let (Some(whole), Some(again)) = (parse_top(src), parse_top(src)) else {
+        return false
+    };
+    let machine = match root {
+        eval::eval_ir::Root::Machine => true,
+        eval::eval_ir::Root::Recursion => false,
+    };
+    let (ended, p, k) = run_program_at(fuel, whole);
+    let mut events: Vec<Event> = Vec::new();
+    let mut now = begin_program(root, fuel, again);
+    let mut one_at_a_time = true;
+    loop {
+        let mut taken = take_trace(&mut now);
+        if machine & (taken.len() > 1) {
+            one_at_a_time = false;
+        }
+        events.append(&mut taken);
+        match advance(n, now) {
+            Going::More(r) => now = r,
+            Going::Over(x, q, j) => {
+                let mut last = q.trace;
+                if machine & (last.len() > 1) {
+                    one_at_a_time = false;
+                }
+                events.append(&mut last);
+                return (x == ended) & (j == k) & (events == p.trace) & one_at_a_time;
+            }
+        }
+    }
+}
+
+/// A run can stop and go on (#921), its trace taken out each time, by either evaluator (the machine
+/// between any two moves, the recursion between statements): in statements that print, define, call,
+/// warn, throw, don't lower and run out of fuel.
+#[test]
+#[partial]
+fn runs_the_same_in_pieces() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let programs: [&[u8]; 7] = [
+            b"",
+            b"println(1); println(2)\nx = 3\nprintln(x)\n",
+            b"f(n) = n < 2 ? n : f(n - 1) + f(n - 2)\nprintln(f(6))\nprintln(f(7))\n",
+            b"function g(n)\n  i = 0\n  while i < n\n    println(i)\n    i = i + 1\n  end\n  i\nend\ny = g(5)\nprintln(y)\n",
+            b"x = 1\nprintln(x)\nfor i in 1:2\n  x = i\nend\nprintln(x)\nz\nprintln(4)\n",
+            b"println(1)\nlet\n  local q\n  global q\nend\nprintln(2)\n",
+            b"println(1)\nwhile true\nend\nprintln(2)\n",
+        ];
+        let roots = [eval::eval_ir::Root::Machine, eval::eval_ir::Root::Recursion];
+        for src in &programs {
+            for root in &roots {
+                for n in &[1u64, 2, 7, 1000000] {
+                    if !expect_that_pure!(log, same_in_pieces(*root, 500, *n, src), eq(true)) {
+                        log.note(b"program", &quoted(src));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }).finish()
+}
+
 /// Definitions run (#656): a method called, a short form, recursion, `return`, a function's own
 /// locals, a definition after a call in an older world, a redefinition, and no method.
 #[test]
