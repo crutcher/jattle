@@ -66,12 +66,72 @@ fn an_instance_refutes_an_open_left_side() -> u8
         let vec_t = gput(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t), GArg::GInt(1)]))?;
         let a6 = all_g(&mut g, b"T", bottom, int, vec_t)?;
         expect_that_pure!(log, gave_up(sub_open(&mut s, &ds, &g, a6, vec_int)), eq(true));
-        // and (Tuple{T,T} where T) <: Tuple{Int64,Int64}, whose diagonal T can't take Any.
+        // A diagonal left side (rule 2, #2227): (Tuple{T,T} where T) <: Tuple{Int64,Int64} is false. Its T can't
+        // take Any, but a leaf instance, a concrete declaration other than Int64, refutes it.
         let tt = gput(&mut g, GNode::GTuple(vec![t, t]))?;
         let a7 = all_g(&mut g, b"T", bottom, any, tt)?;
-        expect_that_pure!(log, gave_up(sub_open(&mut s, &ds, &g, a7, t_int_int)), eq(true));
-        // An open right side isn't refuted: (Tuple{T} where T) <: (Tuple{S} where S<:Integer) gives up here.
-        expect_that_pure!(log, gave_up(refute(&mut s, &ds, &g, a1, a2)), eq(true));
+        expect_that_pure!(log, said_no(sub_open(&mut s, &ds, &g, a7, t_int_int)), eq(true));
+        // (Tuple{T,T} where T<:Integer) <: Tuple{Int64,Int64} is false too: the leaf is below Integer.
+        let a8 = all_g(&mut g, b"T", bottom, integer, tt)?;
+        expect_that_pure!(log, said_no(sub_open(&mut s, &ds, &g, a8, t_int_int)), eq(true));
+        // (Tuple{T,T} where T<:Int64) <: Tuple{Int64,Int64} is true: the only leaf below Int64 is Int64.
+        let a9 = all_g(&mut g, b"T", bottom, int, tt)?;
+        expect_that_pure!(log, gave_up(refute(&mut s, &ds, &g, a9, t_int_int)), eq(true));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn an_instance_of_a_covariant_right_side_refutes() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let t_integer_int_s = put(&mut s, Node::Tuple(vec![integer_s, int_s]))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = closed(&mut g, any_s)?;
+        let bottom = closed(&mut g, bottom_s)?;
+        let int = closed(&mut g, int_s)?;
+        let integer = closed(&mut g, integer_s)?;
+        let t_integer_int = closed(&mut g, t_integer_int_s)?;
+        let t = gput(&mut g, GNode::BVar(0))?;
+        let tup_t = gput(&mut g, GNode::GTuple(vec![t]))?;
+        let any_t = all_g(&mut g, b"T", bottom, any, tup_t)?;
+        let integer_t = all_g(&mut g, b"T", bottom, integer, tup_t)?;
+        let int_t = all_g(&mut g, b"T", bottom, int, tup_t)?;
+        // Rule 1 (#2227): (Tuple{T} where T) <: (Tuple{S} where S<:Integer) is false. The right side's values
+        // are among Tuple{Integer}'s, its instance at the upper bound, and Tuple{Any} isn't below that.
+        expect_that_pure!(log, said_no(refute(&mut s, &ds, &g, any_t, integer_t)), eq(true));
+        expect_that_pure!(log, said_no(sub_open(&mut s, &ds, &g, any_t, integer_t)), eq(true));
+        // (Tuple{T} where T<:Int64) <: (Tuple{S} where S<:Integer) is true: no refutation.
+        expect_that_pure!(log, gave_up(refute(&mut s, &ds, &g, int_t, integer_t)), eq(true));
+        // A closed left side: Tuple{Integer,Int64} <: (Tuple{Int64,T} where T) is false, against Tuple{Int64,Any}.
+        let int_tt = gput(&mut g, GNode::GTuple(vec![int, t]))?;
+        let int_tt_w = all_g(&mut g, b"T", bottom, any, int_tt)?;
+        expect_that_pure!(log, said_no(sub_open(&mut s, &ds, &g, t_integer_int, int_tt_w)), eq(true));
+        // A union of binders and closed types is covariant: Tuple{Integer,Int64} <: (Tuple{Union{T,Int64},T}
+        // where T<:Int64) is false, against Tuple{Int64,Int64}.
+        let u_t_int = gput(&mut g, GNode::GUnion(vec![t, int]))?;
+        let ut = gput(&mut g, GNode::GTuple(vec![u_t_int, t]))?;
+        let ut_w = all_g(&mut g, b"T", bottom, int, ut)?;
+        expect_that_pure!(log, said_no(refute(&mut s, &ds, &g, t_integer_int, ut_w)), eq(true));
+        // Julia says false, but the upper bounds don't show it, so the answer is GaveUp: Tuple{Integer,Int64} <:
+        // (Tuple{T,T} where T), whose instance at the upper bound is Tuple{Any,Any},
+        let tt = gput(&mut g, GNode::GTuple(vec![t, t]))?;
+        let tt_w = all_g(&mut g, b"T", bottom, any, tt)?;
+        expect_that_pure!(log, gave_up(refute(&mut s, &ds, &g, t_integer_int, tt_w)), eq(true));
+        // and (Tuple{T} where T) <: (AbstractVector{S} where S), whose S is a type name's parameter.
+        let vec_t = gput(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t), GArg::GInt(1)]))?;
+        let vec_t_w = all_g(&mut g, b"T", bottom, any, vec_t)?;
+        expect_that_pure!(log, gave_up(refute(&mut s, &ds, &g, any_t, vec_t_w)), eq(true));
         Ok(())
     }).finish()
 }
