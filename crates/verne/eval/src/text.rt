@@ -5,6 +5,8 @@ use lexer::scan::same;
 use base::print;
 use lexer::widths::text_width;
 use syntax::messages::push_escaped_char;
+use syntax::escapes::{hex_digits, oct_digits, c_escape};
+use crate::chars::{char_of_point, Coded};
 
 ghost { use Rattle.eval.specs.Text as tx };
 
@@ -353,4 +355,76 @@ pub fn escape_str(bytes: &[u8]) -> Vec<u8>
         fuel -= 1;
     }
     out
+}
+
+/// One step of `unescape_string(s)` at byte `i` (`tx.unesc_one`, #2120): the bytes written and where
+/// the next step starts, or none for Julia's `ArgumentError`.
+fn unesc_one(bs: &[u8], i: usize) -> Option<(Vec<u8>, usize)>
+    requires { i < length bs.now }
+    ensures { result ≡ tx.unesc_one bs.now i }
+{
+    let b = bs[i];
+    let mut w: Vec<u8> = Vec::new();
+    if (b != 92) | (bs.len() <= i + 1) {
+        w.push(b);
+        return Some((w, i + 1));
+    }
+    let c = bs[i + 1];
+    if (c == 120) | (c == 117) | (c == 85) {
+        let m: u64 = if c == 120 { 2 } else if c == 117 { 4 } else { 8 };
+        let (n, at, k) = hex_digits(bs, m, i + 1, bs.len());
+        if (k == 1) | (1114111 < n) {
+            return None;
+        }
+        if c == 120 {
+            w.push(n as u8);
+        } else {
+            match char_of_point(n) {
+                Coded::Word(x) => print::print_char(&mut w, x),
+                Coded::Threw(_) => {}
+            }
+        }
+        return Some((w, at + 1));
+    }
+    if (48 <= c) & (c <= 55) {
+        let (n, at) = oct_digits(bs, 2, i + 1, bs.len(), (c - 48) as u64);
+        if 255 < n {
+            return None;
+        }
+        w.push(n as u8);
+        return Some((w, at + 1));
+    }
+    if (c == 39) | (c == 36) | (c == 96) {
+        return None;
+    }
+    match c_escape(c) {
+        Some(v) => {
+            w.push(v);
+            Some((w, i + 2))
+        }
+        None => None,
+    }
+}
+
+/// Julia's `unescape_string(s)` (`tx.unescape`, #2120), or none for its `ArgumentError`.
+pub fn unescape(bs: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ tx.unescape bs.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let mut fuel = bs.len();
+    while fuel > 0 {
+        if bs.len() <= i {
+            return Some(out);
+        }
+        match unesc_one(bs, i) {
+            None => return None,
+            Some((w, j)) => {
+                out.extend_from_slice(&w);
+                i = j;
+            }
+        }
+        fuel -= 1;
+    }
+    Some(out)
 }
