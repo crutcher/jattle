@@ -27,6 +27,10 @@ check_types(Env::new(), |log: &mut Log, _rng: &mut Rng, s: &mut Vec<Node>, ds: &
 | `put(s, n)`, `tuple(s, xs)` | `n`, or the tuple of `xs`, interned as it is |
 | `tup(s, xs, va)`, `union(s, ds, xs)` | The normal tuple (`tuple_of`) or union (`union_of`) |
 | `shown(s, ds, h)` | Type `h`, as Julia prints it (`show_type`) |
+| `gput(g, n)`, `closed(g, h)` | For the open store (#1765): `n`, or Stage A type `h` as a `Closed` node, interned as it is (`intern_g`) |
+| `all_g(g, name, lb, ub, b)`, `wh(g, name, lb, ub, id, b)` | A `UnionAll` node over a body that names its binder by `BVar`; or `body where lb<:name<:ub` over the free variable `id` (`union_all`, which abstracts it) |
+| `shown_g(s, ds, g, tv, h)` | Open type `h`, as Julia prints it (`show_open`), with the free variables `tv` |
+| `yes_env(v)`, `gave_up(v)` | A verdict's values if it is `Yes`; whether it is `GaveUp` |
 | `check_types(env, body)`, `check_types_partial(env, body)` | Runs `body(log, rng, store, builtins)` as `Env::check` and `Env::check_partial` do, asking the same of the body. Free functions: a trait's generic method can't ask that of its closure (Rattle note #959). |
 
 ## How it is checked
