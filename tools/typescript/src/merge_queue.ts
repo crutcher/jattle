@@ -43,7 +43,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, appendFileSync, write
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { ghHub, git, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, removedButUsed, spawnRunner } from "../lib/merge_queue.ts";
+import { ghHub, git, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, removedButUsed, deletedButImported, spawnRunner } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 
 const REPO = "crutcher/verne";
@@ -102,6 +102,7 @@ function main(argv: string[]): number {
     const found = [
       ...quickChecks(run, ROOT, files, f => (existsSync(join(ROOT, f)) ? readFileSync(join(ROOT, f), "utf8") : null)),
       ...removedButUsed(run, ROOT, "origin/main"),
+      ...deletedButImported(run, ROOT, "origin/main"),
     ];
     for (const f of found) out(`  ${f.check}: ${f.detail}`);
     if (found.length > 0) { out("PRECHECK FAIL: quick checks"); return 1; }

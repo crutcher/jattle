@@ -338,6 +338,27 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
   return out;
 }
 
+/**
+ * Imports of a module the batch deleted, in the files left at HEAD (B36: #1822's mutants.py still read
+ * `from crate_size import crates` after #1792 had retired crate_size.py). A Python module is a deleted
+ * `tools/python/NAME.py`, imported as `import NAME` or `from NAME import`; a TypeScript one a deleted
+ * `.ts` file, imported by a relative path that ends in its name.
+ */
+export function deletedButImported(run: Runner, cwd: string, base: string): Finding[] {
+  const gone = run(["git", "diff", "--diff-filter=D", "--name-only", base, "HEAD", "--", "*.py", "*.ts"], cwd).stdout.split("\n").filter(Boolean);
+  const out: Finding[] = [];
+  for (const f of gone) {
+    const stem = f.split("/").pop()!.replace(/\.(py|ts)$/, "");
+    const esc = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const [pattern, glob] = f.endsWith(".py")
+      ? [`^\\s*(from\\s+${esc}\\s+import\\b|import\\s+${esc}\\b)`, "*.py"]
+      : [`\\bfrom\\s+["'][./]+(?:[\\w./-]*/)?${esc}(?:\\.ts)?["']`, "*.ts"];
+    const hits = run(["git", "grep", "-n", "-P", pattern, "--", glob], cwd).stdout.split("\n").filter(Boolean);
+    for (const h of hits.slice(0, 5)) out.push({ check: "deleted but imported", detail: `${f}: ${h.slice(0, 160)}` });
+  }
+  return out;
+}
+
 export interface Finding { check: string; detail: string }
 
 /**
