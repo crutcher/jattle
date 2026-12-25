@@ -242,6 +242,23 @@ def gen_decexp(c):
     return -n if negative else n
 
 
+def gen_bigdecexp(c):
+    """A decimal exponent at any size Ziv's strategy takes (#253): just past DECIMAL_LIMIT, up to a
+    million, near where 10^e leaves MPFR's range (about ±1.388·10^18, overflow above and underflow
+    below), or anywhere up to 2^62."""
+    negative = c.draw(1) == 1
+    k = c.draw(3)
+    if k == 0:
+        n = 30000 + c.draw(40)
+    elif k == 1:
+        n = c.draw(1000000)
+    elif k == 2:
+        n = 1388255822130839000 + c.draw(1000)
+    else:
+        n = c.draw((1 << 62) - 1)
+    return -n if negative else n
+
+
 def gen_float_text(c):
     """Text for parse(BigFloat, ...), as a number whose bytes are the text: spaces, a sign, then a word
     (inf, infinity, nan with a tail, @inf@, @nan@) in any case or a number (an optional 0x or 0b
@@ -2303,7 +2320,7 @@ def gen_program_text(c):
 
 
 GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base,
-              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
+              "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
               "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
@@ -2330,6 +2347,7 @@ CRATES = {
             "sqrt": ["int", "precision", "bfexp", "precision", "bfmode"],
             "fromf64": ["f64", "precision", "bfmode"],
             "dec": ["int", "decexp", "precision", "bfmode"],
+            "decz": ["int", "bigdecexp", "precision", "bfmode"],
             "parse": ["floattext", "precision", "bfmode"],
             "sci": ["int", "precision", "bfexp", "precision"],
             "str": ["int", "precision", "bfexp"],

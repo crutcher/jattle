@@ -85,6 +85,9 @@ OPS = Dict(
     # of 2^32, which no case here reaches.
     "toint" => (a, pa, k, m) -> pa < 1 ? :error : toint(scaled(a, pa, k), m),
     "tointf" => (w, pa, m) -> pa < 1 ? :error : toint(BigFloat(reinterpret(Float64, UInt64(w)); precision = Int(pa)), m),
+    # The same at any exponent: Ziv's strategy in the crate (#253).
+    "decz" => (a, e, p, m) -> p < 1 ? :error :
+        show_float(parse(BigFloat, string(a) * "e" * string(e); precision = Int(p), rounding = convert(Base.MPFR.MPFRRoundingMode, MODES[Int(m) + 1]))),
     "dec" => (a, e, p, m) -> p < 1 ? :error :
         show_float(parse(BigFloat, string(a) * "e" * string(e); precision = Int(p), rounding = convert(Base.MPFR.MPFRRoundingMode, MODES[Int(m) + 1]))),
     "fromf64" => (w, p, m) -> p < 1 ? :error : show_float(BigFloat(reinterpret(Float64, UInt64(w)), MODES[Int(m) + 1]; precision = Int(p))),

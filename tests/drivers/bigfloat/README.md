@@ -61,3 +61,9 @@ ratio of integers from -8 to 8 at precisions 1 to 4 in each mode, with quotients
 mode, with odd and even exponents and at the range's ends: 24,120 cases); `fma` (20,000 cases,
 and every `a·b + c` for small integers at precisions 1 to 3 in each mode, with `z` far below and far
 above the product, and at the range's ends: 16,225 cases, 890 of them exact zeros).
+
+`decz a e p mode` is `from_decimal_ziv`, the decimal `a × 10^e` at any exponent by Ziv's strategy
+(#253), against Julia's `parse(BigFloat, "<a>e<e>")`; `unsupported` when its rounds don't decide,
+which Julia never says. Exponents are drawn just past `DECIMAL_LIMIT`, up to a million, near where
+`10^e` leaves MPFR's range (about ±1.388·10^18), and anywhere up to 2^62: 42,000 cases (seeds 1 to
+3) agree, and none was `unsupported`.

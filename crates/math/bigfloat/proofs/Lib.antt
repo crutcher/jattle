@@ -1,8 +1,17 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
+from Rattle.bigfloat.crate.needs use pow10_bounds-overflow_mul-k-goal, pow10_bounds-overflow_mul-k-else-wh-w-goal
+from Rattle.bigfloat.crate.needs use pow10_bounds-cast-s-then-wh-w-goal, pow10_bounds-overflow_add-k-goal
+from Rattle.bigfloat.crate.needs use pow10_bounds-loop-i-preserved-goal, impl-BigFloat-ziv_decimal-returns-goal
+from native.Bits use two-pow-lt-two-pow
+from Rattle.bigfloat.crate.needs use impl-BigFloat-ziv_decimal-returns-then-e-ge0-goal
+from native.Nat use div-add-mod
+from std.Path use sym
 pub mod Floats
 
 pub mod Round
+
+pub mod Ziv
 
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
 from native.List use elements, lengths, get_elem?-eq-get_or, replicate-append-replicate
@@ -10,6 +19,9 @@ from std.List use append_assoc, append-nil
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.bigfloat.specs.Lemmas.Canonical use canonical-width
 
+from Rattle.bigfloat.crate.proofs.Ziv use
+    square-low, square-high, drop-low, drop-high, ceil-fits, pow-bit, width-below, square-fits, k-step, k-small,
+    div-strict, width-between, up-bounds, down-bounds, ziv-sticky
 from Rattle.bigfloat.crate.proofs.Round use full-of-shift, widened, power-lowest, narrow, far-sum, far-diff, gap-facts, gap-move, halves-even, halves-odd, sum-swap, ten-pow-bits, canonical-bounds, mag-above, mag-swap
 from Rattle.bigfloat.crate.needs use impl-BigFloat-div-returns-goal, impl-BigFloat-sqrt-returns-goal, impl-BigFloat-fma-returns-goal
 from Rattle.bigfloat.crate.needs use
@@ -425,3 +437,186 @@ impl-BigFloat-abs_cmp_fin-returns-then-exponent-exponent-2 known =
     let above = mag-above known.fields_of-other.mantissa known.fields_of-other.precision known.fields_of-other.exponent
       known.fields_of-self.mantissa known.fields_of-self.precision known.fields_of-self.exponent b.0 b.1 a.2 (grind) in
     grind (above, mag-swap)
+
+-- ---- pow10_bounds: each step keeps the bounds (proofs/Ziv.antt)
+
+-- Before a step the exponent is below 2^96, so doubling it and adding the dropped bits fits.
+pub pow10_bounds-overflow_mul-k {𝓁} : pow10_bounds-overflow_mul-k-goal {𝓁}
+pow10_bounds-overflow_mul-k known =
+    let inv = known.loop-i.invariant in
+    let ks = k-small known.loop-i.k (known.args.w + 6) (64 - known.loop-i.i) (omega only (known.loop-i-test.is)) (omega only (inv.6)) inv.3 in
+    omega only (ks)
+
+pub pow10_bounds-overflow_mul-k-else-wh-w {𝓁} : pow10_bounds-overflow_mul-k-else-wh-w-goal {𝓁}
+pow10_bounds-overflow_mul-k-else-wh-w known =
+    let inv = known.loop-i.invariant in
+    let ks = k-small known.loop-i.k (known.args.w + 6) (64 - known.loop-i.i) (omega only (known.loop-i-test.is)) (omega only (inv.6)) inv.3 in
+    omega only (ks)
+
+-- The squared upper bound is below 2^(2w + 6), so its width is at most that, and at most w + 6 bits
+-- are dropped.
+pub pow10_bounds-cast-s-then-wh-w {𝓁} : pow10_bounds-cast-s-then-wh-w-goal {𝓁}
+pow10_bounds-cast-s-then-wh-w known =
+    let inv = known.loop-i.invariant in
+    let w = known.args.w in
+    let f10 : known.if-e-eq1.f ≤ 10 =
+      elim known.if-e-eq1.branch [ | inl way ↦ omega only (way.f-is) | inr way ↦ omega only (way.f-is) ] in
+    let fits = square-fits known.loop-i.hi w known.if-e-eq1.f inv.2 f10 in
+    let h2is : known.mul_small_add-h2.result ≡ known.loop-i.hi * known.loop-i.hi * known.if-e-eq1.f =
+      grind (known.mul_small_add-h2.ensures.value, known.mul-2.ensures.value) in
+    let wh = known.bit_length-wh.result in
+    let wpos : 0 < wh = omega only (known.if-wh-w.is) in
+    let whb = width-below known.mul_small_add-h2.result wh (2 * w + 6) wpos (known.bit_length-wh.ensures.least wpos) (grind (fits, h2is)) in
+    omega only (whb, inv.6)
+
+pub pow10_bounds-overflow_add-k {𝓁} : pow10_bounds-overflow_add-k-goal {𝓁}
+pow10_bounds-overflow_add-k known =
+    let inv = known.loop-i.invariant in
+    let ks = k-small known.loop-i.k (known.args.w + 6) (64 - known.loop-i.i) (omega only (known.loop-i-test.is)) (omega only (inv.6)) inv.3 in
+    omega only (ks, known.s.range)
+
+-- Squaring and a factor give the bounds at the next bit (pow-bit); dropping bits keeps them, and
+-- the exponent's room doubles.
+pub pow10_bounds-loop-i-preserved {𝓁} : pow10_bounds-loop-i-preserved-goal {𝓁}
+pow10_bounds-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let e = known.args.e in
+    let w = known.args.w in
+    let i = known.i.result in
+    let lo = known.loop-i.lo in
+    let hi = known.loop-i.hi in
+    let k = known.loop-i.k in
+    let f = known.if-e-eq1.f in
+    let back : known.loop-i.i ≡ i + 1 = omega only (known.i.is, known.loop-i-test.is) in
+    let fis : f ≡ cond (eqb ((e / 2 ^ i) % 2) 1) 10 1 =
+      elim known.if-e-eq1.branch [
+        | inl way ↦ grind_qf (way.if-e-eq1.is, way.f-is)
+        | inr way ↦ grind_qf (way.if-e-eq1.is, way.f-is)
+      ] in
+    let f10 : f ≤ 10 =
+      elim known.if-e-eq1.branch [ | inl way ↦ omega only (way.f-is) | inr way ↦ omega only (way.f-is) ] in
+    let low0 : lo * 2 ^ k ≤ 10 ^ (e / 2 ^ (i + 1)) = grind (inv.0, back) in
+    let high0 : 10 ^ (e / 2 ^ (i + 1)) ≤ hi * 2 ^ k = grind (inv.1, back) in
+    let pb = pow-bit e i in
+    let sl = square-low lo k (10 ^ (e / 2 ^ (i + 1))) f low0 in
+    let sh = square-high hi k (10 ^ (e / 2 ^ (i + 1))) f high0 in
+    let X = 10 ^ (e / 2 ^ i) in
+    let low1 : lo * lo * f * 2 ^ (2 * k) ≤ X = grind (sl, pb, fis) in
+    let high1 : X ≤ hi * hi * f * 2 ^ (2 * k) = grind (sh, pb, fis) in
+    let l2 = known.mul_small_add-l2.result in
+    let h2 = known.mul_small_add-h2.result in
+    let l2is : l2 ≡ lo * lo * f = grind (known.mul_small_add-l2.ensures.value, known.mul.ensures.value) in
+    let h2is : h2 ≡ hi * hi * f = grind (known.mul_small_add-h2.ensures.value, known.mul-2.ensures.value) in
+    let c = w + 6 in
+    let fits = square-fits hi w f inv.2 f10 in
+    let wh = known.bit_length-wh.result in
+    let top : i + 1 ≤ 64 = omega only (inv.4, back) in
+    let room : k + c ≤ c * 2 ^ (64 - (i + 1)) = grind (inv.3, back) in
+    elim known.if-wh-w.branch [
+      | inl way ↦
+          let s = way.s.result in
+          let wpos : 0 < wh = omega only (way.if-wh-w.is) in
+          let whb = width-below h2 wh (2 * w + 6) wpos (known.bit_length-wh.ensures.least wpos) (grind (fits, h2is)) in
+          let sw : s ≤ c = omega only (way.s.is, whb) in
+          let nl = drop-low l2 (2 * k) X s (grind (low1, l2is)) in
+          let nh = drop-high h2 (2 * k) X s (grind (high1, h2is)) in
+          let ws : w + s ≡ wh = omega only (way.s.is, way.if-wh-w.is) in
+          let cf = ceil-fits h2 s w (grind (known.bit_length-wh.ensures.below, ws)) in
+          let ks = k-step k c i s top sw room in
+          let up = two-pow-lt-two-pow w (w + 1) (omega only) in
+          (grind (nl, way.lo-is, way.shr-lo.ensures.value, way.k-is, way.k.is),
+           grind (nh, way.hi-is, way.round_at-hi.ensures.value, way.k-is, way.k.is),
+           grind (cf, way.hi-is, way.round_at-hi.ensures.value, up),
+           grind (ks, way.k-is, way.k.is),
+           omega only (inv.4, back),
+           inv.5, inv.6)
+      | inr way ↦
+          let ks = k-step k c i 0 top (omega only) room in
+          let le = two-pow-le-two-pow wh w way.if-wh-w.is in
+          let up = two-pow-lt-two-pow w (w + 1) (omega only) in
+          (grind (low1, l2is, way.lo-is, way.k-is, way.k.is),
+           grind (high1, h2is, way.hi-is, way.k-is, way.k.is),
+           grind (known.bit_length-wh.ensures.below, le, up, way.hi-is),
+           grind (ks, way.k-is, way.k.is),
+           omega only (inv.4, back),
+           inv.5, inv.6)
+    ]
+
+-- ---- ziv_decimal: a decided round is the spec's (proofs/Ziv.antt)
+
+-- Above 1: the value lies strictly inside the unit of q at 2^(kk + s), so it rounds as 2q + 1
+-- (ziv-sticky).
+pub impl-BigFloat-ziv_decimal-returns-then-e-ge0 {𝓁} : impl-BigFloat-ziv_decimal-returns-then-e-ge0-goal {𝓁}
+impl-BigFloat-ziv_decimal-returns-then-e-ge0 known v some =
+    let d = known.args.d.now in
+    let p = known.args.precision in
+    let E = known.unsigned_abs.result in
+    let b = known.pow10_bounds-lo.ensures in
+    let lo = known.pow10_bounds-lo.result.0 in
+    let hi = known.pow10_bounds-lo.result.1 in
+    let kk = known.pow10_bounds-lo.result.2 in
+    let s = known.s.result in
+    let q = known.shr-q.result in
+    let qis : q ≡ (d * lo) / 2 ^ s = grind (known.shr-q.ensures.value, known.mul-ml.ensures.value) in
+    let rem : 0 < (d * lo) % 2 ^ s =
+      grind (known.is_zero.ensures.value, known.if-is_zero.is, known.low_bits.ensures.value, known.mul-ml.ensures.value) in
+    let parts = div-add-mod (d * lo) (2 ^ s) in
+    let below : q * 2 ^ s < d * lo = grind (parts, qis, rem) in
+    let above : d * hi < (q + 1) * 2 ^ s =
+      grind (known.less.ensures.value, known.if-not-less.is, known.shl.ensures.value, known.add.ensures.value,
+        known.mul-mh.ensures.value, known.from_u64-one.ensures.value) in
+    let ub = up-bounds d lo hi kk (10 ^ E) q s b.low b.high below above in
+    let wl = known.bit_length.result in
+    let wq : width q ≡ wl = width-of-bounds q wl known.bit_length.ensures.below known.bit_length.ensures.least in
+    let wide : p + 1 ≤ width q = omega only (wq, known.if-bit_length-precision.is) in
+    let room : p + 2 ≤ known.bit_length-wl.result = grind_qf (known.if-wl-wl.is) in
+    let spos : 1 ≤ s = omega only (known.s.is, room) in
+    let z = ziv-sticky known.args.mode p known.args.negative (d * 10 ^ E) q (kk + s) (pos 0) known.requires.unnamed-1.0
+      (omega only (spos)) wide (grind (ub.0)) (grind (ub.1)) in
+    let ex : pos 0 +ℤ pos (kk + s - 1) ≡ pos (kk + s) -ℤ pos 1 = grind (spos) in
+    let mag : magnitude known.args.e ≡ E = sym known.unsigned_abs.ensures.value in
+    let nz : eqb d 0 ≡ false = grind_qf (known.requires.sizes.0) in
+    let ge : ltb_ℤ known.args.e (pos 0) ≡ false = grind (known.if-e-ge0.is) in
+    let n : known.mul_small_add-n.result ≡ 2 * q + 1 = grind (known.mul_small_add-n.ensures.value) in
+    grind (some, known.from_exact.ensures.value, z, ex, mag, nz, ge, n)
+
+-- Below 1: 10^-e has lo's width plus kk (width-between), so K = r + kk, and the quotient of d·2^K is q
+-- with a remainder (div-strict): ratio_value's own quotient and sticky bit.
+pub impl-BigFloat-ziv_decimal-returns {𝓁} : impl-BigFloat-ziv_decimal-returns-goal {𝓁}
+impl-BigFloat-ziv_decimal-returns known v some =
+    let d = known.args.d.now in
+    let p = known.args.precision in
+    let E = known.unsigned_abs.result in
+    let b = known.pow10_bounds-lo.ensures in
+    let lo = known.pow10_bounds-lo.result.0 in
+    let hi = known.pow10_bounds-lo.result.1 in
+    let kk = known.pow10_bounds-lo.result.2 in
+    let r = known.r.result in
+    let q = known.divrem-q.result.0 in
+    let big = known.shl-big.result in
+    let bigis : big ≡ d * 2 ^ r = known.shl-big.ensures.value in
+    let lopos : 0 < lo = grind (known.is_zero-2.ensures.value, known.if-is_zero-2.is) in
+    let wlo = known.bit_length-wlo.result in
+    let same : eqb wlo known.bit_length-2.result ≡ true = grind_qf (known.if-wlo-wlo.is) in
+    let wl : width lo ≡ wlo = width-of-bounds lo wlo known.bit_length-wlo.ensures.below known.bit_length-wlo.ensures.least in
+    let wh : width hi ≡ wlo =
+      grind (same, width-of-bounds hi known.bit_length-2.result known.bit_length-2.ensures.below known.bit_length-2.ensures.least) in
+    let wx = width-between lo hi kk (10 ^ E) lopos b.low b.high (grind (wl, wh)) in
+    let hipos : 0 < hi = grind (lopos, b.fits.0) in
+    let qis : q ≡ big / hi = known.divrem-q.ensures.quotient in
+    let rem : 0 < big % hi = grind (known.is_zero-3.ensures.value, known.if-is_zero-3.is, known.divrem-q.ensures.remainder) in
+    let parts = div-add-mod big hi in
+    let below : q * hi < d * 2 ^ r = grind (parts, qis, rem, bigis) in
+    let above : d * 2 ^ r < (q + 1) * lo =
+      grind (known.less-2.ensures.value, known.if-not-less-2.is, known.mul.ensures.value, known.add-2.ensures.value,
+        known.from_u64-one.ensures.value, bigis) in
+    let db = down-bounds d r lo hi kk (10 ^ E) q b.low b.high below above in
+    let ds = div-strict (d * 2 ^ (r + kk)) (10 ^ E) q db.0 db.1 in
+    let K : p + 2 + width (10 ^ E) ≡ r + kk = omega only (wx, wl, known.r.is) in
+    let mag : magnitude known.args.e ≡ E = sym known.unsigned_abs.ensures.value in
+    let nz : eqb d 0 ≡ false = grind_qf (known.requires.sizes.0) in
+    let lt : ltb_ℤ known.args.e (pos 0) ≡ true = grind (known.if-e-ge0.is) in
+    let n : known.mul_small_add-n-2.result ≡ 2 * q + 1 = grind (known.mul_small_add-n-2.ensures.value) in
+    let ex : (pos 0 -ℤ pos (r + kk)) -ℤ pos 1 ≡ neg_ℤ (pos (r + kk)) -ℤ pos 1 = grind in
+    grind (some, known.from_exact-2.ensures.value, ds.0, ds.1, K, mag, nz, lt, n, ex)
+
