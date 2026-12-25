@@ -16,7 +16,7 @@ intrinsics = re.findall(r"(?:ADD_I|ALIAS|ADD_HIDDEN)\((\w+), *\w+\)", intr.split
 # What no program of ours called, and a kernel with tasks, atomics on locks and reflection needs all the same.
 more = """jl_set_next_task jl_switch jl_task_get_next jl_get_next_task jl_process_events jl_set_task_tid jl_get_task_tid
 jl_set_task_threadpoolid jl_get_task_threadpoolid jl_wakeup_thread jl_finalize_th jl_gc_collect jl_gc_enable jl_gc_live_bytes
-jl_exit jl_hrtime jl_module_import jl_module_using utf8proc_tolower utf8proc_totitle jl_get_field_offset jl_field_isdefined jl_new_structv jl_matching_methods
+jl_exit jl_hrtime jl_module_import jl_module_using utf8proc_tolower utf8proc_totitle utf8proc_islower utf8proc_isupper jl_get_field_offset jl_field_isdefined jl_new_structv jl_matching_methods
 jl_ptr_to_genericmemory jl_rethrow jl_rethrow_other jl_is_task_started jl_get_excstack jl_get_backtrace memrchr jl_cpu_suspend
 jl_set_zero_subnormals jl_get_zero_subnormals jl_eqtable_pop jl_eqtable_nextind jl_idset_pop jl_type_morespecific
 jl_new_method_table jl_gc_safepoint jl_enter_threaded_region jl_exit_threaded_region jl_in_threaded_region jl_throw

@@ -1,5 +1,5 @@
 -- Rows about types: `isa`, `<:`, `typeassert`, `apply_type`, `fieldtype`, `sizeof`, and those that only put values together.
-from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌/◌
 from Prim.Native.String use String
 from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -216,13 +216,31 @@ bad_param who which expected got = do
   s ← new K.String (len which + 9) (join (each (λ b. some (bits K.UInt8 b)) which) (some (bits K.UInt8 0) ∷ []))
   throw (struct K.TypeError (pack (sym who ∷ ref K.String s ∷ typ expected ∷ got ∷ [])))
 
--- one parameter after the other
-abbrev pub applied : Judge → Defs → Ty → List Val → Do Ty
-applied J D t [] = give t
-applied J D (every v t) (p ∷ ps) = cond (not (fit_param D p)) (type_error "Type" "parameter" TYPE p) (do
+abbrev pub digits : ℕ → ℕ → Text → Text
+digits zero n x = x
+digits (suc k) n x = cond (ltb n 10) ((48 + n) ∷ x) (digits k (n / 10) ((48 + n % 10) ∷ x))
+abbrev pub decimal : ℕ → Text
+decimal n = digits 40 n []
+
+abbrev pub unfit : Defs → List Val → Option Val
+unfit D [] = none
+unfit D (p ∷ ps) = cond (fit_param D p) (unfit D ps) (some p)
+
+abbrev pub only_name : Defs → Ty → Text
+only_name D (named n ps) = type_name D (named n ps)
+only_name D t = []
+
+-- One parameter after the other. `n`: how many there were at first, and `i`: how many are done.
+abbrev pub applied_from : Judge → Defs → ℕ → ℕ → Ty → List Val → Do Ty
+applied_from J D n i t [] = give t
+applied_from J D n i (every v t) (p ∷ ps) = do
   ok ← within J D v p
-  cond ok (applied J D (put_ty ((var_ref v, p) ∷ []) t) ps) (bad_param (type_name D t) (var_name v) (var v) p))
-applied J D t (p ∷ ps) = complain K.ErrorException (join (bytes "too many parameters for type `") (join (type_name D t) (bytes "`")))
+  cond ok (applied_from J D n (suc i) (put_ty ((var_ref v, p) ∷ []) t) ps) (bad_param (type_name D t) (var_name v) (var v) p)
+applied_from J D n i t (p ∷ ps) = complain K.ErrorException (join (bytes "too many parameters for type `") (join (only_name D t) (join (bytes "`: expected ")
+  (join (decimal i) (join (bytes ", got ") (decimal n))))))
+
+abbrev pub applied : Judge → Defs → Ty → List Val → Do Ty
+applied J D t ps = elim (unfit D ps) [ some p ↦ type_error "Type" "parameter" TYPE p | none ↦ applied_from J D (len ps) 0 t ps ]
 
 -- After variables were replaced, unions inside may need their order again.
 abbrev mutual
@@ -249,6 +267,15 @@ some_type_not (typ (varargs t n) ∷ vs) = some (typ (varargs t n))
 some_type_not (typ t ∷ vs) = some_type_not vs
 some_type_not (v ∷ vs) = some v
 
+-- `TypeEq{x}` is `Type{x}`; `TypeEgal{x}` is the type of the type x and of nothing else that's equal to it
+abbrev pub equal_type : Defs → List Val → Do Val
+equal_type D (v ∷ []) = cond (fit_param D v) (give (typ (type v))) (type_error "TypeEq" "parameter" TYPE v)
+equal_type D vs = not_yet "apply_type(TypeEq) without one parameter"
+
+abbrev pub egal_type : Defs → List Val → Do Val
+egal_type D (v ∷ []) = cond (is_type v && not (elim v [ typ t ↦ open_ty [] t | _ ↦ true ])) (give (typ (only v))) (type_error "TypeEgal" "parameter" TYPE v)
+egal_type D vs = not_yet "apply_type(TypeEgal) without one parameter"
+
 abbrev pub apply_type_row : Judge → List Val → Do Val
 apply_type_row J (typ (named n ps) ∷ vs) = do
   D ← definitions
@@ -256,7 +283,8 @@ apply_type_row J (typ (named n ps) ∷ vs) = do
     (do qs ← tuple_params D vs; give (typ (named K.Tuple′ (spread (pack qs)))))
     (cond (same_ty (named n ps) K.Union)
       (elim (some_type_not vs) [ some v ↦ type_error "Union" "" TYPE v | none ↦ do u ← united J D (each the_type vs); give (typ u) ])
-      (type_error "apply_type" "" K.UnionAll (typ (named n ps))))
+      (cond (same_ty (named n ps) K.TypeEq) (equal_type D vs) (cond (same_ty (named n ps) K.TypeEgal) (egal_type D vs)
+        (type_error "apply_type" "" K.UnionAll (typ (named n ps))))))
 apply_type_row J (typ (every v t) ∷ vs) = do
   D ← definitions
   u ← applied J D (every v t) vs

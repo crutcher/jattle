@@ -338,6 +338,65 @@ function eqtable_next(t::Memory{Any}, i::UInt)
     return j >= length(t) ? typemax(UInt) : j % UInt
 end
 
+# ---- Identity sets: `list` has the members in the order in which they came. C keeps their places in a second table, `places`, to find one
+# faster. Here that table stays as it was, and a member is looked for from the front. Only who reads `s.idxs` can tell.
+
+# jl_idset_peek_bp: where it stands, counted from 0, or -1
+function idset_find(list::Memory{Any}, places, key)
+    i = 1
+    while i <= length(list)
+        isassigned(list, i) && list[i] === key && return i - 1
+        i += 1
+    end
+    return -1
+end
+
+# jl_idset_put_key: `last` is the number of places that are used up; if the list is full, holes are closed, or it gets longer
+function idset_add(list::Memory{Any}, key, last::Ptr{Csize_t}, place::Ptr{Int})
+    l = length(list)
+    i = unsafe_load(last) % Int
+    unsafe_store!(place, i)
+    if i == l
+        i = 0
+        k = 1
+        moved = false
+        while k <= l
+            if isassigned(list, k)
+                i += 1
+                if i != k
+                    moved = true
+                    list[i] = list[k]
+                    Base._unsetindex!(list, k)
+                end
+            end
+            k += 1
+        end
+        moved && unsafe_store!(place, -i - 1)
+        if i >= div(l, 3) * 2
+            longer = Memory{Any}(undef, l < 4 ? 4 : (3l) >> 1)
+            k = 1
+            while k <= i
+                longer[k] = list[k]
+                k += 1
+            end
+            list = longer
+        end
+    end
+    list[i + 1] = key
+    unsafe_store!(last, (i + 1) % Csize_t)
+    return list
+end
+
+# jl_idset_put_idx
+idset_note(list::Memory{Any}, places, i::Int) = places
+
+# jl_idset_pop
+function idset_remove(list::Memory{Any}, places, key)
+    i = idset_find(list, places, key)
+    i == -1 || Base._unsetindex!(list, i + 1)
+    return i
+end
+
 # A Memory over somebody else's bytes (`unsafe_wrap`): the pointer, and how many elements. A program sees it as a `Memory{T}`, never as this.
 mutable struct Window
     const at::Any

@@ -68,6 +68,32 @@ for seed in 1:20
         same_table(a, b) || error("tables differ after ", step, " steps of ", seed)
     end
 end
+# identity sets: the same list, place by place, and the same places given out
+P(x) = Base.unsafe_convert(Ptr{eltype(x)}, x)
+for seed in 1:20
+    rng = Xoshiro(seed)
+    a = b = nothing
+    a = Memory{Any}(undef, 4); b = Memory{Any}(undef, 4); places = Memory{UInt8}(undef, 0); last = 0
+    keys = Any[nothing, :a, "b", 1:60..., (Ref(i) for i in 1:20)..., Int, 2.5]
+    for step in 1:400
+        k = rand(rng, keys)
+        global n += 1
+        i = ccall(:jl_idset_peek_bp, Int, (Any, Any, Any), a, places, k)
+        i == Prelude.idset_find(b, nothing, k) || error("find")
+        if i == -1 && rand(rng) < 0.7
+            m1 = Ref{Csize_t}(last); m2 = Ref{Csize_t}(last); i1 = Ref(0); i2 = Ref(0)
+            a = ccall(:jl_idset_put_key, Any, (Any, Any, Ptr{Csize_t}, Ptr{Int}), a, k, m1, i1)
+            b = GC.@preserve m2 i2 Prelude.idset_add(b, k, P(m2), P(i2))
+            (m1[], i1[]) == (m2[], i2[]) || error("add gives ", (m1[], i1[]), " ", (m2[], i2[]))
+            places = ccall(:jl_idset_put_idx, Any, (Any, Any, Int), a, places, i1[])
+            last = Int(m1[])
+        elseif i != -1 && rand(rng) < 0.6
+            ccall(:jl_idset_pop, Int, (Any, Any, Any), a, places, k) == Prelude.idset_remove(b, nothing, k) || error("remove")
+            while last > 0 && !isassigned(a, last); last -= 1; end
+        end
+        same_table(a, b) || error("lists differ after ", step, " steps of ", seed)
+    end
+end
 for x in (:(a + b * f(1, :c)), quote let y = 2; y end end)
     y = Prelude.copy_ast(x); x == y && x !== y || error("copy_ast"); global n += 1
 end

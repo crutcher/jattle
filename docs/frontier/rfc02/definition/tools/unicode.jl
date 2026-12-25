@@ -44,6 +44,11 @@ pairs_of("lowers", "lower case", moves(asked(:utf8proc_tolower)))
 pairs_of("titles", "title case", moves(asked(:utf8proc_totitle)))
 pairs_of("name_starts", "1 for a character that a name may begin with", runs(asked(:jl_id_start_char)))
 pairs_of("name_chars", "1 for one that may follow", runs(asked(:jl_id_char)))
+cased = asked(:utf8proc_islower) .+ 2 .* asked(:utf8proc_isupper)
+pairs_of("cased", "1 for a lower-case character, 2 for an upper-case one", runs(cased))
+# utf8proc keeps both in one word of a character's record: which kind of part of a whole it is, and what it does in Indic scripts
+record(c) = unsafe_load(Ptr{UInt32}(ccall(:utf8proc_get_property, Ptr{Cvoid}, (Int32,), c)) + 20)
+pairs_of("parts", "how a character joins its neighbours: its class, and 64 times its class in Indic scripts", runs([Int((record(c) >> 8) & 0xff) for c in ALL]))
 kinds = [unsafe_string(ccall(:utf8proc_category_string, Cstring, (UInt32,), findfirst(c -> ccall(:utf8proc_category, Cint, (UInt32,), c) == k, ALL) - 1)) for k in 0:29]
 println("\n-- the categories' names\nabbrev pub category_names : List (List ℕ)\ncategory_names = [\n", filled(string("[ ", join(codeunits(k), ", "), " ]") for k in kinds), "\n]")
 
