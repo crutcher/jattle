@@ -10,8 +10,8 @@ use julia.Known as K
 use julia.Names as N
 from julia.Names use Builtin, Foreign, Intrinsic, arity, builtin_name, operands
 from julia.State use
-    Body, Cell, Datum, Defs, Frame, Ref, Request, Task, Ty, Val, adds, bits, def, empty, every, gave_up, inside, letters, named, ptr, ref,
-    struct, sym, tvar, typ, var
+    Body, Cell, Datum, Defs, Frame, Ref, Request, Task, Text, Ty, Val, adds, bits, def, empty, every, gave_up, inside, letters, named, ptr,
+    ref, struct, sym, tvar, typ, var
 from julia.Lists use all_of, each, from, join, len, nth, or_else, same, upto
 from julia.Verbs use Do, definitions, give, new, stop, throw, ◌>>=◌, ◌>>◌
 from julia.Maps use same_ref
@@ -37,7 +37,7 @@ from julia.Intrinsics use intrinsic, intrinsic_of
 from julia.Swaps use
     memoryrefreplace_row, memoryrefsetonce_row, memoryrefswap_row, modifiable, replacefield_row, replaceglobal_row, setfieldonce_row,
     setglobalonce_row, swapfield_row, swapglobal_row
-from julia.Tasks use bind_row, exceptions_row, finalizing, note, started, task_number, task_row, thread_row
+from julia.Tasks use bind_row, exceptions_row, finalizing, generating, note, started, task_number, task_row, thread_row
 from julia.Runtime use bytes_at, text_at
 from julia.Outside use outside, says, wonders
 from julia.Orders use both, one_order, order_of
@@ -118,7 +118,16 @@ foreign N.memmove h t (ptr a p i ∷ ptr b q j ∷ (bits u n ∷ [])) = cond (eq
 foreign N.memcpy h t (ptr a p i ∷ ptr b q j ∷ (bits u n ∷ [])) = cond (eqb n 0) (give (gives (ptr t p i))) (do x ← move_bytes p i q j n; give (gives (ptr t p i)))
 foreign N.jl_get_current_task h t [] = give (gives (ref K.Task h.me))
 foreign N.jl_get_tls_world_age h t [] = give (gives (bits t h.world))
-foreign N.jl_get_world_counter h t [] = do D ← definitions; give (gives (bits t (len D.events)))
+-- While a generator runs, there's no newest world, and it can't switch to another task or evaluate code.
+foreign N.jl_is_in_pure_context h t [] = do n ← generating h.me; give (gives (bits t n))
+foreign N.jl_check_top_level_effect h t (m ∷ ptr u p o ∷ []) = do
+  who ← text_at p o
+  n ← generating h.me
+  cond (eqb n 0) (give (gives unit)) (complain K.ErrorException (join who (bytes " cannot be used in a generated function")))
+foreign N.jl_get_world_counter h t [] = do
+  D ← definitions
+  n ← generating h.me
+  give (gives (bits t (cond (eqb n 0) (len D.events) (2 ^ 64 - 1))))
 foreign N.jl_set_next_task h t (ref u r ∷ []) = give (chooses r)
 foreign N.jl_rethrow h t [] = elim h.task.caught [ [] ↦ complain K.ErrorException (bytes "rethrow() not allowed outside a catch block") | _ ↦ give (rethrows none) ]
 foreign N.jl_rethrow_other h t (e ∷ []) =
@@ -155,8 +164,10 @@ foreign N.jl_switch h t [] = elim h.chosen [
       D ← definitions
       state ← task_number D r (bytes "_state")
       busy ← finalizing h.me
-      cond (not (eqb state 0)) (complain K.ErrorException (bytes "attempt to switch to exited task"))
-        (cond (eqb busy 0) (give switches) (complain K.ErrorException (bytes "task switch not allowed from inside gc finalizer")))
+      pure ← generating h.me
+      cond (not (eqb busy 0)) (complain K.ErrorException (bytes "task switch not allowed from inside gc finalizer"))
+        (cond (not (eqb pure 0)) (complain K.ErrorException (bytes "task switch not allowed from inside staged nor pure functions"))
+        (cond (not (eqb state 0)) (complain K.ErrorException (bytes "attempt to switch to exited task")) (give switches)))
   ]
 foreign N.jl_task_get_next h t (try_pop ∷ queue ∷ (is_empty ∷ [])) = give (calls K.next_task (try_pop ∷ queue ∷ (is_empty ∷ [])) h.world)
 foreign N.jl_gensym h t [] = give (calls K.gensym [] h.world)
@@ -335,7 +346,7 @@ builtin N._typevar h (sym x ∷ lo ∷ (hi ∷ [])) = bound "lower bound" lo (λ
     bound which v go = type_error "TypeVar" which TYPE v
 builtin N.has_free_typevars h (typ t ∷ []) = give (gives (bool (open_ty [] t)))
 builtin N.has_free_typevars h (v ∷ []) = give (gives (bool false))
-builtin N.invokelatest h (f ∷ vs) = do D ← definitions; give (calls f vs (len D.events))
+builtin N.invokelatest h (f ∷ vs) = do D ← definitions; n ← generating h.me; give (calls f vs (cond (eqb n 0) (len D.events) h.world))
 builtin N._apply_iterate h (iterate ∷ f ∷ vs) = elim (all_parts vs) [
     some xs ↦ give (calls f xs h.world)
   | none ↦ give (calls K.splat (iterate ∷ (f ∷ vs)) h.world)
@@ -378,7 +389,7 @@ builtin N.invoke h (f ∷ v ∷ vs) = do
     is_code : Defs → Val → Bool
     is_code D (ref t r) = alike K.Method t || elim (decl D t) [ some d ↦ same d.name (bytes "CodeInstance") | none ↦ true ]
     is_code D v = false
-builtin N.invoke_in_world h (bits t w ∷ f ∷ vs) = do D ← definitions; give (calls f vs (min w (len D.events)))
+builtin N.invoke_in_world h (bits t w ∷ f ∷ vs) = do D ← definitions; n ← generating h.me; give (calls f vs (cond (eqb n 0) (min w (len D.events)) h.world))
 builtin b h vs = no_row (builtin_name b)
 
 -- ---- Methods
@@ -394,6 +405,17 @@ run_intrinsic N.atomic_pointermodify h (p ∷ op ∷ (v ∷ (order ∷ []))) = d
   pointer_fits "atomic_pointermodify" p true
   give (calls K.modify_pointer (p ∷ (op ∷ (v ∷ (order ∷ [])))) h.world)
 run_intrinsic i h vs = value (intrinsic i h.judge vs)
+
+-- The name that rc1's errors give a builtin. Some have another one there, and errors about types misspell one.
+abbrev pub in_errors : Builtin → Text
+in_errors N.isdefinedglobal = bytes "isdefined"
+in_errors N._expr = bytes "Expr"
+in_errors N._typevar = bytes "TypeVar"
+in_errors b = builtin_name b
+
+abbrev pub in_type_errors : Builtin → Text
+in_type_errors N.memoryrefoffset = bytes "memoryrefoffest"
+in_type_errors b = in_errors b
 
 -- Of some builtins rc1 checks the arguments' types before anything else, from the left. Where a type says too little here, the row checks.
 abbrev pub wants : Builtin → List Ty
@@ -412,7 +434,7 @@ wants N.task_result_type = K.Task ∷ []
 wants b = []
 
 abbrev pub well_typed : Builtin → List Ty → List Val → Do Next → Do Next
-well_typed b (t ∷ ts) (v ∷ vs) go = cond (alike t (typeof v)) (well_typed b ts vs go) (bad_param (builtin_name b) [] t v)
+well_typed b (t ∷ ts) (v ∷ vs) go = cond (alike t (typeof v)) (well_typed b ts vs go) (bad_param (in_type_errors b) [] t v)
 well_typed b ts vs go = go
 
 abbrev pub run_call : Here → Val → List Val → Do Next
@@ -421,7 +443,7 @@ run_call h f vs = do
   elim (intrinsic_of f) [
       some i ↦ let (lo, hi) = operands i in with_count (bytes "intrinsic_call") lo hi (len vs) (run_intrinsic i h vs)
     | none ↦ elim (builtin_of D f) [
-      some b ↦ let (lo, hi) = arity b in with_count (builtin_name b) lo hi (len vs) (well_typed b (wants b) vs (builtin b h vs))
+      some b ↦ let (lo, hi) = arity b in with_count (in_errors b) lo hi (len vs) (well_typed b (wants b) vs (builtin b h vs))
     | none ↦ dispatch h f vs
     ]
     ]

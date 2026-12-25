@@ -223,6 +223,27 @@ fields(@nospecialize(x)) =
 const BYTES = Dict{UInt8,Named}()
 byte(b) = get!(() -> Named(free_name(string("byte", Int(b))), "Cell", app("some", app("bits", ty(UInt8), Int(b))), true), BYTES, b)
 
+# A table that was filled when `Base` was built is laid out by rc1's `hash`. For what hashes by its identity, such as a type or a function, the
+# definition's own numbers differ (DECISIONS.md), and it would look in the wrong place.
+"Does this hash to the same number here as in rc1?"
+same_hash(@nospecialize(k)) = k isa Union{Symbol,String,SubString{String},Char,Bool,Base.BitInteger,Float16,Float32,Float64} ||
+    k isa Union{Tuple,Pair} && all(i -> same_hash(getfield(k, i)), 1:nfields(k))
+
+pairs_in(ht) = [i for i in 1:2:length(ht)-1 if isassigned(ht, i) && isassigned(ht, i + 1)]
+const FEW = 16      # so many pairs a search goes through, wherever it begins (Prelude.jl, `longest_probe`), if it meets no gap
+fits_any_hash(ht) = all(i -> same_hash(ht[i]), pairs_in(ht)) || length(pairs_in(ht)) <= FEW
+
+"The table of an `IdDict` as it's written: if the numbers differ, a small one without a gap. What isn't used looks like something deleted."
+function without_gaps(ht)
+    places = pairs_in(ht)
+    all(i -> same_hash(ht[i]), places) && return ht
+    t = Memory{Any}(undef, 2FEW)
+    for k in 1:FEW
+        k > length(places) ? (t[2k-1] = nothing) : (t[2k-1] = ht[places[k]]; t[2k] = ht[places[k]+1])
+    end
+    t
+end
+
 const HELD = Dict{Ptr{Cvoid},Tuple{Object,Any}}()       # by where they lie in this process, and kept, so that they stay there
 
 "The object for a String, a Memory, or another mutable thing. Each is made once. Two equal texts are two objects, if they are two in rc1."
@@ -238,7 +259,8 @@ function held(@nospecialize(x))
     elseif x isa GenericMemory
         foreach(i -> cell(isassigned, i, getindex), eachindex(x))
     else
-        foreach(i -> cell(isdefined, i, getfield), 1:nfields(x))
+        part(x, i) = x isa IdDict && fieldname(T, i) === :ht ? without_gaps(x.ht) : getfield(x, i)
+        foreach(i -> cell(isdefined, i, part), 1:nfields(x))
     end
     o
 end
@@ -272,7 +294,8 @@ numbers(@nospecialize(T)) = isbitstype(T) && (isprimitivetype(T) ? !(T <: Ptr) &
 
 """
 Is there a place for this value? It has to be asked first, since `val` makes objects and declarations on its way. There's none for a pointer into
-this process, for the runtime's own objects (a method, a task, a binding), and for what leads to over 10,000 objects or to a large one.
+this process, for the runtime's own objects (a method, a task, a binding), for what leads to over 10,000 objects or to a large one, and for a table that
+the definition couldn't search.
 """
 function writable(@nospecialize(x), seen = Base.IdSet{Any}())
     x isa Union{Type,TypeVar,Core.TypeofVararg,GlobalRef,Symbol,Module,Core.TypeName,String} && return true
@@ -286,6 +309,8 @@ function writable(@nospecialize(x), seen = Base.IdSet{Any}())
         length(push!(seen, x)) > 10_000 && return false
         x isa GenericMemory && return length(x) <= 10_000 && (numbers(eltype(x)) || all(i -> !isassigned(x, i) || writable(x[i], seen), eachindex(x)))
         T.name.module === Core && !(x isa Union{Array,Expr,Core.Box,Core.CodeInfo}) && return false
+        x isa IdDict && !fits_any_hash(x.ht) && return false
+        x isa Dict && !all(same_hash, keys(x)) && return false
     end
     all(i -> !isdefined(x, i) || writable(getfield(x, i), seen), 1:nfields(x))
 end
@@ -781,9 +806,26 @@ function giver(m::Module, n::Symbol)
     no_place("the module that gives ", m, " the name ", n)
 end
 
+"The module and the name that an `import A: x`, or a `using A: x`, gives this name to, and whether it was an `import`. Again only for the programs' own."
+function brought_in(m::Module, n::Symbol)
+    of_programs(m) || return nothing
+    p = Base.lookup_binding_partition(WORLD[], GlobalRef(m, n))
+    Base.binding_kind(p) in (Base.PARTITION_KIND_EXPLICIT, Base.PARTITION_KIND_IMPORTED) || return nothing
+    there = getfield(getfield(p, :restriction), :globalref)
+    there.mod, there.name, Base.binding_kind(p) == Base.PARTITION_KIND_IMPORTED
+end
+
 "What the names mean, and which have no place."
 function meanings(names)
     known, left_out = Tuple{App,String}[], String[]
+    names, todo = NAMES(), collect(names)
+    while !isempty(todo)
+        x = pop!(todo)
+        x in names && continue
+        push!(names, x)
+        from = brought_in(x...)
+        from === nothing || push!(todo, (from[1], from[2]))
+    end
     given = Dict((m, n) => giver(m, n) for (m, n) in names if giver(m, n) !== nothing)
     for (m, k) in sort!(unique((m, k) for ((m, _), k) in given); by = p -> map(home, p))
         push!(known, (app("uses", home(m), home(k)), string(plainly(m), " uses ", plainly(k))))
@@ -795,6 +837,9 @@ function meanings(names)
         elseif !has_value(m, n) && !is_declared(m, n)
             # in a module that isn't here whole, the image has to say so
             of_programs(m) || push!(known, (app("means", home(m), text(n), app("constant", app("none"))), said * " means nothing"))
+        elseif brought_in(m, n) !== nothing
+            k, there, by_import = brought_in(m, n)
+            push!(known, (app("means", home(m), text(n), app("imported", home(k), text(there), string(by_import))), string(said, " is ", plainly(k), ".", there)))
         elseif has_value(m, n) && !writable(value_of(m, n))
             push!(left_out, string(said, " is ", summary(value_of(m, n))))
         else

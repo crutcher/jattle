@@ -27,23 +27,41 @@ pub record Binder : Type 0 where
   pub contains : List Ty  -- what it has to contain: it stood where a subtype will do, as in `Tuple{T}`
   pub above : List Ty  -- and what a variable that it bounds has turned out to be
 
+-- An answer is all the ways in which it holds, the first one first, each with what the variables are then. A `Union` on the right has a way for each member
+-- that fits, and which of them is right may only show later. Unclear at the end: if none of the ways before it will do, nobody can tell.
 pub data Answer : Type 0 where
-  yes : List Binder → Answer
+  way : List Binder → Answer → Answer
   no : Answer
   unclear : Text → Answer
+
+abbrev pub yes : List Binder → Answer
+yes e = way e no
 
 abbrev pub can't_tell : String → Answer
 can't_tell s = unclear (bytes s)
 
+abbrev pub or_unclear : Text → Answer → Answer
+or_unclear why (way e others) = way e (or_unclear why others)
+or_unclear why no = unclear why
+or_unclear why (unclear w) = unclear w
+
+-- the ways of both
+abbrev pub or_try : Answer → Answer → Answer
+or_try (way e others) b = way e (or_try others b)
+or_try no b = b
+or_try (unclear why) b = or_unclear why b
+
+-- each way of the first, and then those of the second from there on
 abbrev pub and_then : Answer → (List Binder → Answer) → Answer
-and_then (yes e) f = f e
+and_then (way e others) f = or_try (f e) (and_then others f)
 and_then no f = no
 and_then (unclear why) f = unclear why
 
-abbrev pub or_try : Answer → Answer → Answer
-or_try (yes e) b = yes e
-or_try no b = b
-or_try (unclear why) b = elim b [ yes e ↦ yes e | _ ↦ unclear why ]
+-- the second, if the first holds in any way
+abbrev pub if_so : Answer → Answer → Answer
+if_so (way e others) b = b
+if_so no b = no
+if_so (unclear why) b = unclear why
 
 -- The two questions, each asked of smaller types or with less patience: is `a` a subtype of `b`; and are two parameters equal?
 pub record Ask : Type 0 where
@@ -74,7 +92,7 @@ mentions_val e v = any_free_val (is_bound e) [] v
 
 -- the same answer, but nothing new about `e`
 abbrev pub apart : List Binder → Answer → Answer
-apart e a = and_then a (λ _. yes e)
+apart e a = if_so a (yes e)
 
 abbrev pub is_any : Ty → Bool
 is_any t = alike K.Any t
@@ -86,7 +104,7 @@ is_bottom _ = false
 -- Two parameters without variables of ours: equal types are subtypes of each other.
 abbrev pub same_param : Ask → Val → Val → Answer
 same_param J p q = cond (same_val p q) (yes []) (elim p [
-    typ t ↦ elim q [ typ u ↦ and_then (J.below [] t u) (λ _. J.below [] u t) | _ ↦ no ]
+    typ t ↦ elim q [ typ u ↦ if_so (J.below [] t u) (J.below [] u t) | _ ↦ no ]
   | _ ↦ no
   ])
 
@@ -217,7 +235,7 @@ abbrev pub given_as : Defs → Binder → Option Val
 given_as D b = elim b.pin [ some v ↦ some v | none ↦ elim (meant D b) [ some v ↦ some (elim v [ typ t ↦ typ (as_kind t) | x ↦ x ]) | none ↦ none ] ]
 
 abbrev pub fits_pin : Ask → Option Val → List Ty → Answer
-fits_pin J (some (typ p)) (t ∷ ts) = and_then (J.below [] t p) (λ _. fits_pin J (some (typ p)) ts)
+fits_pin J (some (typ p)) (t ∷ ts) = if_so (J.below [] t p) (fits_pin J (some (typ p)) ts)
 fits_pin J (some v) (t ∷ ts) = no
 fits_pin J _ _ = yes []
 
@@ -243,7 +261,7 @@ in_bounds J e b x = cond (is_any (upper b.name)) (yes e) no
 
 abbrev pub closing : Ask → Defs → List Binder → Answer
 closing J D [] = no
-closing J D (b ∷ e) = and_then (fits_pin J b.pin (join b.contains b.above)) (λ _. cond (crooked D b)
+closing J D (b ∷ e) = if_so (fits_pin J b.pin (join b.contains b.above)) (cond (crooked D b)
   (cond (is_bottom (lower b.name)) no (can't_tell "the diagonal rule with a lower bound"))
   (elim (meant D b) [ none ↦ yes e | some v ↦ in_bounds J e b v ]))
 
@@ -276,10 +294,6 @@ abbrev pub split : List Binder → List Ty → List Ty × List Ty
 split e [] = ([], [])
 split e (t ∷ ts) = let (free, shut) = split e ts in cond (mentions e t) ((t ∷ free, shut)) ((free, t ∷ shut))
 
--- a member without variables of ours asks nothing of them, so it's tried first
-abbrev pub closed_first : List Ty × List Ty → List Ty
-closed_first (free, shut) = join shut free
-
 abbrev pub into : Ask → List Binder → Ty → List Ty → Answer
 into J e a [] = no
 into J e a (b ∷ bs) = or_try (J.below e a b) (into J e a bs)
@@ -291,8 +305,9 @@ below_named J D e n ps m qs = cond (eqb m K.Tuple′)
     (all_equal J e (given ps) (given qs))
     (elim (super_of D (named n ps)) [ some s ↦ cond (is_any s) no (J.below e s (named m qs)) | none ↦ no ]))
 
--- Each `where` on the left stands for a type of its own, also if the same one stands there twice, as in `Tuple{Vector, Vector}`. So its
--- variable gets a new name if a variable of ours has already been compared with it. No object is called so: a variable makes none.
+-- Each `where` on the left stands for a type of its own, also if the same one stands there twice, as in `Tuple{Vector, Vector}`, or on the right too,
+-- when one side was made from the other. So its variable gets a new name, one that no variable of ours has been compared with. No object is called
+-- so: a variable makes none.
 abbrev pub is_noted : List Binder → Ref → Bool
 is_noted [] r = false
 is_noted (b ∷ e) r = noted_in b.contains || noted_in b.above || in_pin b.pin || is_noted e r
@@ -304,22 +319,33 @@ is_noted (b ∷ e) r = noted_in b.contains || noted_in b.above || in_pin b.pin |
     in_pin none = false
     in_pin (some v) = any_free_val (same_ref r) [] v
 
-abbrev pub new_name : ℕ → List Binder → Ref → Option Ref
-new_name zero e r = none
-new_name (suc n) e r = cond (is_noted e r) (new_name n e (made r 0)) (some r)
+abbrev pub new_name : ℕ → (Ref → Bool) → Ref → Option Ref
+new_name zero taken r = none
+new_name (suc n) taken r = cond (taken r) (new_name n taken (made r 0)) (some r)
 
 abbrev pub called : Ref → Var → Var
 called r (tvar s x lo hi) = tvar r x lo hi
 
+-- `a where v` with a variable called `first`, or if that is taken with one of another name: the new variable, and `a` with it
+abbrev pub renamed : (Ref → Bool) → Ref → Var → Ty → Option (Var × Ty)
+renamed taken first v a = elim (new_name 1000 taken first) [
+    none ↦ none
+  | some r ↦ some (cond (same_ref r (var_ref v)) ((v, a)) ((called r v, put_ty ((var_ref v, typ (var (called r v))) ∷ []) a)))
+  ]
+
 abbrev pub below_every : Ask → List Binder → Var → Ty → Ty → Answer
-below_every J e v a b = elim (new_name 1000 e (var_ref v)) [
+below_every J e v a b = elim (renamed (λ r. is_noted e r || is_bound e r) (made (var_ref v) 0) v a) [
     none ↦ can't_tell "a tuple with so many members of one kind"
-  | some r ↦ J.below e (cond (same_ref r (var_ref v)) a (put_ty ((var_ref v, typ (var (called r v))) ∷ []) a)) b
+  | some (w, a') ↦ J.below e a' b
   ]
 
 -- a type against a `where` on the right: what can its variable be?
 abbrev pub below_open : Ask → Defs → List Binder → Ty → Var → Ty → Answer
-below_open J D e a v b = cond (is_type_type (every v b) && is_kind a) (yes e) (and_then (J.below (unknown v ∷ e) a b) (closing J D))
+below_open J D e a v b = cond (is_type_type (every v b) && is_kind a) (yes e)
+  (elim (renamed (λ r. is_noted e r || is_bound e r || any_free (same_ref r) [] a) (var_ref v) v b) [
+      none ↦ can't_tell "so many variables of one name"
+    | some (w, b') ↦ and_then (J.below (unknown w ∷ e) a b') (closing J D)
+    ])
 
 -- A rule of rc1's own: while nothing at all is known about T, `Type{Type{T}}` holds every `Type{X}`, so the kind of those is below it.
 abbrev pub open_still : List Binder → Val → Bool
@@ -388,11 +414,16 @@ below_by J D e (union a a') b = and_then (J.below e a b) (λ e'. J.below e' a' b
 below_by J D e (every v a) b = below_every J e v a b
 below_by J D e (var u) (every v b) = or_try (below_open J D e (var u) v b) (J.below e (upper u) (every v b))
 below_by J D e a (every v b) = below_open J D e a v b
-below_by J D e a (union b b') = or_try (into J e a (closed_first (split e (members (union b b') [])))) (elim a [
-    var v ↦ J.below e (upper v) (union b b')
-  | type x ↦ elim x [ typ t ↦ within_kinds e t (is_one_of (members (union b b') [])) | _ ↦ no ]
-  | _ ↦ no
-  ])
+below_by J D e a (union b b') = let (free, shut) = split e (members (union b b') []) in
+  -- a member without variables of ours asks nothing of them, so if it will do, no other is tried
+  elim (into J e a shut) [ way e' others ↦ yes e | no ↦ in_free free | unclear why ↦ or_unclear why (in_free free) ]
+  where
+    in_free : List Ty → Answer
+    in_free free = or_try (into J e a free) (elim a [
+        var v ↦ J.below e (upper v) (union b b')
+      | type x ↦ elim x [ typ t ↦ within_kinds e t (is_one_of (members (union b b') [])) | _ ↦ no ]
+      | _ ↦ no
+      ])
 below_by J D e (var v) b = J.below e (upper v) b
 below_by J D e (type x) (type y) = J.equal e x y
 below_by J D e (type (typ t)) b = within_kinds e t (is_one_of (b ∷ []))
@@ -410,7 +441,7 @@ below_by J D e a b = no
 abbrev pub without : Ask → Ty → List Ty → Option (List Ty)
 without J t [] = none
 without J t (p ∷ ps) = elim (same_param J (typ p) (typ t)) [
-    yes _ ↦ some ps
+    way _ _ ↦ some ps
   | _ ↦ elim (without J t ps) [ some qs ↦ some (p ∷ qs) | none ↦ none ]
   ]
 
@@ -464,7 +495,7 @@ ask (suc n) D = record {
 }
 
 abbrev pub verdict : Answer → Verdict
-verdict (yes e) = holds
+verdict (way e others) = holds
 verdict no = fails
 verdict (unclear why) = unsure why
 
@@ -476,22 +507,36 @@ is_below D a b = verdict ((ask PATIENCE D).below [] a b)
 
 -- ---- Which method
 
--- Does a call with this tuple of types fit this signature, and what are the variables of the signature then?
+-- Does a call with this tuple of types fit this signature, and what are the variables of the signature then? All the ways, as in an answer.
 pub data Fit : Type 0 where
-  fits : List Val → List Binder → Fit
+  fits : List Val → List Binder → Fit → Fit
   misses : Fit
   doubtful : Text → Fit
 
+abbrev pub or_doubtful : Text → Fit → Fit
+or_doubtful why (fits vs e others) = fits vs e (or_doubtful why others)
+or_doubtful why misses = doubtful why
+or_doubtful why (doubtful w) = doubtful w
+
+abbrev pub or_fit : Fit → Fit → Fit
+or_fit (fits vs e others) b = fits vs e (or_fit others b)
+or_fit misses b = b
+or_fit (doubtful why) b = or_doubtful why b
+
+abbrev pub fitting : List Val → Answer → Fit
+fitting vs (way e others) = fits vs e (fitting vs others)
+fitting vs no = misses
+fitting vs (unclear why) = doubtful why
+
 abbrev pub fit_closed : Ask → Defs → Var → Fit → Fit
-fit_closed J D v (fits vs (b ∷ e)) =
-  elim (closing J D (b ∷ e)) [ yes e' ↦ fits (or_else (given_as D b) (typ (var v)) ∷ vs) e' | no ↦ misses | unclear why ↦ doubtful why ]
-fit_closed J D v (fits vs []) = misses
+fit_closed J D v (fits vs (b ∷ e) others) = or_fit (fitting (or_else (given_as D b) (typ (var v)) ∷ vs) (closing J D (b ∷ e))) (fit_closed J D v others)
+fit_closed J D v (fits vs [] others) = misses
 fit_closed J D v misses = misses
 fit_closed J D v (doubtful why) = doubtful why
 
 abbrev pub fit : Ask → Defs → List Binder → Ty → Ty → Fit
 fit J D e a (every v s) = fit_closed J D v (fit J D (unknown v ∷ e) a s)
-fit J D e a s = elim (J.below e a s) [ yes e' ↦ fits [] e' | no ↦ misses | unclear why ↦ doubtful why ]
+fit J D e a s = fitting [] (J.below e a s)
 
 abbrev pub removed : List Event → List ℕ
 removed [] = []
@@ -530,7 +575,7 @@ abbrev pub candidates : Ask → Defs → Ty → List ℕ → List Event → ℕ 
 candidates J D a gone [] i = ([], none)
 candidates J D a gone (adds m ∷ es) i = let (rest, doubt) = candidates J D a gone es (suc i) in
   cond (another D a m.sig || among i gone || not (in_table none m.table)) ((rest, doubt)) (elim (fit J D [] a m.sig) [
-      fits vs _ ↦ (record { place = i; sig = m.sig; statics = vs } ∷ rest, doubt)
+      fits vs _ _ ↦ (record { place = i; sig = m.sig; statics = vs } ∷ rest, doubt)
     | misses ↦ (rest, doubt)
     | doubtful why ↦ (rest, some why)
     ])
@@ -570,7 +615,7 @@ choose D w ts =
 abbrev pub fit_one : Defs → ℕ → List Ty → Choice
 fit_one D i ts = elim (nth D.events i) [
     some (adds m) ↦ elim (fit (ask PATIENCE D) D [] (named K.Tuple′ (pack (each typ ts))) m.sig) [
-      fits vs _ ↦ runs i vs
+      fits vs _ _ ↦ runs i vs
     | misses ↦ nobody
     | doubtful why ↦ unsettled why
     ]

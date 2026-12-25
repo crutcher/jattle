@@ -171,9 +171,36 @@ module_name D m = elim (nth D.modules m) [ some p ↦ p.0 | none ↦ [] ]
 abbrev pub full_name : Defs → ℕ → Text → Text
 full_name D m x = join (module_name D m) (join (bytes ".") x)
 
-abbrev pub not_writable : {A : Type 0} → Defs → ℕ → Text → Found → Do A
-not_writable D m x (it_is a) = complain K.ErrorException (join (bytes "cannot assign a value to imported variable ") (full_name D m x))
-not_writable D m x f = complain K.ErrorException (join (bytes "Global ") (join (full_name D m x) (join (bytes
+-- The module and the name that a name of `m` stands for in the end, if it means anything.
+abbrev pub source_in : (ℕ → Text → Option (ℕ × Text)) → List Event → Text → List ℕ → Option (ℕ × Text)
+source_in f es x [] = none
+source_in f es x (k ∷ ks) = elim (cond (exported k x es) (f k x) none) [ some r ↦ some r | none ↦ source_in f es x ks ]
+
+abbrev pub source : ℕ → List Event → ℕ → Text → Option (ℕ × Text)
+source zero es m x = none
+source (suc n) es m x = elim (own m x es) [
+    some a ↦ elim a [ imported k y b ↦ source n es k y | _ ↦ some (m, x) ]
+  | none ↦ source_in (source n es) es x (used_by m es)
+  ]
+
+-- The module that `m` has a name from, as rc1 says it: for a constant that `using` brings in, the module that is used, though it may have it from another.
+abbrev pub had_from : List Event → ℕ → Text → ℕ
+had_from es m x = elim (own m x es) [ some a ↦ elim a [ imported k y b ↦ k | _ ↦ m ] | none ↦ first (used_by m es) ]
+  where
+    first : List ℕ → ℕ
+    first [] = m
+    first (k ∷ ks) = cond (exported k x es) (elim (resolve PASSED_ON es k x) [
+        it_is a ↦ elim a [ constant c ↦ k | _ ↦ elim (source PASSED_ON es k x) [ some s ↦ s.0 | none ↦ k ] ]
+      | _ ↦ first ks
+      ]) (first ks)
+
+abbrev pub is_imported : {A : Type 0} → ℕ → Defs → ℕ → Text → Do A
+is_imported w D m x = let k = had_from (upto w D.events) m x in complain K.ErrorException (join (bytes "cannot assign a value to imported variable ")
+  (join (full_name D k x) (cond (eqb k m) [] (join (bytes " from module ") (module_name D m)))))
+
+abbrev pub not_writable : {A : Type 0} → ℕ → Defs → ℕ → Text → Found → Do A
+not_writable w D m x (it_is a) = is_imported w D m x
+not_writable w D m x f = complain K.ErrorException (join (bytes "Global ") (join (full_name D m x) (join (bytes
   " does not exist and cannot be assigned.\nNote: Julia 1.9 and 1.10 inadvertently omitted this error check (#56933).\nHint: Declare it using `global ")
   (join x (join (bytes "` inside `") (join (module_name D m) (bytes "` before attempting assignment.")))))))
 
@@ -187,13 +214,13 @@ place_of_global who w m x fits = named_in who m x (λ n y. do
   fits
   D ← definitions
   elim (own n y (upto w D.events)) [
-      none ↦ do f ← meaning w n y; not_writable D n y f
+      none ↦ do f ← meaning w n y; not_writable w D n y f
     | some a ↦ elim a [
         variable r t ↦ give (r, t)
       | declared r ↦ give (r, K.Any)
       | constant c ↦ complain K.ErrorException (join (bytes "invalid assignment to constant ") (join (full_name D n y)
           (bytes ". This redefinition may be permitted using the `const` keyword.")))
-      | imported k z b ↦ complain K.ErrorException (join (bytes "cannot assign a value to imported variable ") (full_name D n y))
+      | imported k z b ↦ is_imported w D n y
       ]
     ])
 

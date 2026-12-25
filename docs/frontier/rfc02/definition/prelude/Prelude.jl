@@ -218,7 +218,15 @@ function generated(generator, world::UInt, born::UInt, method, statics, types, a
         g.method === method && g.types === types && g.code.min_world <= world <= g.code.max_world && return run_code(g.code, statics, args)
         g = g.next
     end
-    code = Core._apply_iterate(Base.iterate, Core.invoke_in_world, Core.svec(born, generator, world, method), statics, types)
+    # what a generator may not do, such as switching to another task, is refused while the mark is set
+    t = ccall(:jl_get_current_task, Ref{Core.Task}, ())
+    was = ccall(:jl_is_in_pure_context, Int8, ()) !== Int8(0)
+    note(t, 4, true)
+    code = try
+        Core._apply_iterate(Base.iterate, Core._call_in_world_total, Core.svec(born, generator, world, method), statics, types)
+    finally
+        note(t, 4, was)
+    end
     code isa Core.CodeInfo || error("As of Julia 1.12, generated functions must return `CodeInfo`. See `Base.generated_body_to_codeinfo`.")
     GENERATED.first = Generated(method, types, code, GENERATED.first)
     return run_code(code, statics, args)
@@ -446,7 +454,7 @@ end
 # Four things that Julia has no name for. The definition has a row for each, as for any other C function.
 wait_for_event() = ccall(:verne_event, Int, ())
 leave(code) = ccall(:verne_exit, Union{}, (Int32,), code)
-note(t, i, x) = ccall(:verne_note, Cvoid, (Any, Int, Any), t, i, x)       # in a task's object: 1, it has begun; 2, what it's handling now; 3, the collector has it run a finalizer
+note(t, i, x) = ccall(:verne_note, Cvoid, (Any, Int, Any), t, i, x)       # in a task's object: 1, it has begun; 2, what it's handling now; 3, the collector has it run a finalizer; 4, it runs a generator
 run_code(code, statics, args) = ccall(:verne_run_code, Any, (Any, Any, Any), code, statics, args)
 
 # jl_lower. `Base._defaultctors` writes the constructors of a struct that has none of its own, and has rc1's lowerer turn them into statements while
