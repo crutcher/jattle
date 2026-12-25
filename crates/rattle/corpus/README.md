@@ -1,7 +1,7 @@
 # corpus: one runner for conformance corpora
 
 A conformance corpus is a set of source files, each beside what it should give: `x.jl` and
-`x.tokens` for the lexer, `x.jl` and `x.green` for the parser. `corpus::run` checks every pair with a
+`x.tokens` for the lexer, `x.jl` and `x.tree` for the parser. `corpus::run` checks every pair with a
 `Checker`, treats a listed set of known differences as cases that must still differ, and prints a
 summary. The files come from [`rattle_files`](../testfiles/README.md), so a test is an ordinary
 `rattle_test`, and changing a corpus file reruns it.
@@ -32,7 +32,7 @@ with known differences): the corpus crate is made by
 ## Semantics
 
 - **Pairs.** Each file whose path ends `source_end` is a source, and its expected file is the same
-  path ending `expected_end` instead. A source with no expected file is a failure.
+  path ending `expected_end` instead. A source with no expected file is a failure. For a file that only some sources have, key the run by it: give its ending as `source_end`, and swap the arguments in the checker (`tests/conformance/parser/check`'s `.green` run, #755).
 - **Known differences.** `known` is a text of paths, one a line; what follows a `#` is a comment, and
   blank lines are skipped (`listed`). A listed source must differ, and fails if it agrees, so the list
   stays true; a listed path that is no file of the corpus fails too. Every other source must agree.
