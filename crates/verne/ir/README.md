@@ -72,6 +72,7 @@ What a producer of code proves of each statement, a part of `well_formed` at a t
 |---|---|
 | `stmt_args`, `stmts_args`, `all_is_arg` | The operands `stmt_ok` asks `arg_ok` of are arguments (`is_arg`: none a global of `Main`), and a call has a callee. Lowering proves it of all its code (`lower`'s `lower-args`). |
 | `stmt_slots`, `stmts_slots`, `op_slots`, `ops_slots`, `rhs_slots` | A statement's slots, operands, targets and `newvar`'s, are among `n` (`slot_ok`). Lowering proves it given its tree's slots in range (`lower`'s `lower-slots`). |
+| `ends_ok`, `ends-snoc` | The code has a statement and its last is a terminator; code that ends with one has it. Lowering proves it (`lower`'s `lower-ends`). |
 
 ## Basic blocks
 
