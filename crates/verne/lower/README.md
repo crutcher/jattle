@@ -428,6 +428,14 @@ programs of them for `difftest lower run`.
   (`proofs/Paused.antt`, with `lemmas/Pause.antt`). `run_one` is `begin_one`, then `run_code`, then
   `end_run`. The test `runs_the_same_in_pieces` runs seven programs on both roots, 1, 2, 7 and 10^6 moves
   at a time, and checks that the machine paused at each event.
+- **A program through a binding** (#921, the maintainer's decision: keep the recursion, give it the
+  environment binding): `run::advance_to(n, r, obs)` is `advance` with its events handed to `obs`, an
+  eval `Observer`, as they happen: on the machine at each pause, on the recursion as each step ends,
+  inside calls and loops too (`run_one_to`, `run_code_to`, by eval's `eval_ir_to`/`eval_ir_in_to`). Its
+  contract is `Taken` (`lemmas/Pause.antt`): the binding heard some events, and what the program had
+  left to do is those events before what it has left, so both evaluators hand on the same events, in
+  order (`proofs/Heard.antt`). The test `hands_each_event_on` runs seven programs on both roots and
+  checks that each event came by itself, the same as a whole run's, with the process left empty.
 - **Which statement stopped a run** (#360): `run::run_program_at` runs a program as `run_program`
   does and also gives the number of the top-level child whose statement stopped it (`a; b` on one
   line is one child), for `julia FILE`'s `in expression starting at FILE:LINE`; `lemmas/RunAt.antt`

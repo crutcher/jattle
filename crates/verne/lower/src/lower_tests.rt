@@ -7,7 +7,7 @@ use base::values::{Exception, Outcome, Value, VarScope};
 use check::{check_kept_pure, Choices, Config, Property};
 use lower_testing::{program, statement};
 use eval::eval_ir::{eval_ir, run_ir, Run};
-use eval::process::{start, BindingKind, Event, Global, Process, Stream};
+use eval::process::{start, BindingKind, Event, Global, Observer, Process, Stream};
 use expect::{eq, note, quoted, Text, verify_that_why, expect_that_pure, Env, Failure, Log, Rng};
 use ir::well_formed;
 
@@ -1282,6 +1282,94 @@ fn runs_the_same_in_pieces() -> u8
             for root in &roots {
                 for n in &[1u64, 2, 7, 1000000] {
                     if !expect_that_pure!(log, same_in_pieces(*root, 500, *n, src), eq(true)) {
+                        log.note(b"program", &quoted(src));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }).finish()
+}
+
+/// A binding that keeps each batch it is handed, to show when the events come.
+#[derive(Drop)]
+struct Batches {
+    events: Vec<Event>,
+    sizes: Vec<usize>,
+}
+
+impl Observer for Batches {
+    ghost Heard = { ⊤ };
+
+    ghost heard = { λ _. tt };
+
+    ghost hear_one = { λ _ _. tt };
+
+    fn hear(&mut self, events: Vec<Event>) {
+        let mut events = events;
+        if events.len() > 0 {
+            self.sizes.push(events.len());
+        }
+        self.events.append(&mut events);
+    }
+}
+
+/// Whether a program run by evaluator `root` through a binding (`advance_to`, #921), `n` moves at a time,
+/// hands the binding what `run_program_at` does: the same ending, the same stopping child and the same
+/// events, in order, each by itself (so each is written before the next step, on either evaluator), and
+/// leaves nothing in its process.
+#[partial]
+fn same_through_binding(root: eval::eval_ir::Root, fuel: u64, n: u64, src: &[u8]) -> bool {
+    use crate::run::{advance_to, begin_program, run_program_at, Going};
+    if src.len() >= 0x1000000000000000 {
+        return false;
+    }
+    let (Some(whole), Some(again)) = (parse_top(src), parse_top(src)) else {
+        return false
+    };
+    let (ended, p, k) = run_program_at(fuel, whole);
+    let mut obs = Batches { events: Vec::new(), sizes: Vec::new() };
+    let mut now = begin_program(root, fuel, again);
+    loop {
+        match advance_to(n, now, &mut obs) {
+            Going::More(r) => now = r,
+            Going::Over(x, q, j) => {
+                let mut one_at_a_time = true;
+                for s in &obs.sizes {
+                    if *s > 1 {
+                        one_at_a_time = false;
+                    }
+                }
+                return (x == ended) & (j == k) & (obs.events == p.trace) & (q.trace.len() == 0) & one_at_a_time;
+            }
+        }
+    }
+}
+
+/// Through a binding (#921), both evaluators hand each event on by itself, as it happens: the recursion
+/// as each step ends (inside calls and loops too), the machine at each pause; the same events as a whole
+/// run, in order.
+#[test]
+#[partial]
+fn hands_each_event_on() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let programs: [&[u8]; 7] = [
+            b"",
+            b"println(1); println(2)\nx = 3\nprintln(x)\n",
+            b"f(n) = n < 2 ? n : f(n - 1) + f(n - 2)\nprintln(f(6))\nprintln(f(7))\n",
+            b"function g(n)\n  i = 0\n  while i < n\n    println(i)\n    i = i + 1\n  end\n  i\nend\ny = g(5)\nprintln(y)\n",
+            b"x = 1\nprintln(x)\nfor i in 1:2\n  x = i\nend\nprintln(x)\nz\nprintln(4)\n",
+            b"println(1)\nlet\n  local q\n  global q\nend\nprintln(2)\n",
+            b"i = 0\nwhile true\n  println(i)\n  global i = i + 1\nend\n",
+        ];
+        let roots = [eval::eval_ir::Root::Machine, eval::eval_ir::Root::Recursion];
+        for src in &programs {
+            for root in &roots {
+                for n in &[1u64, 2, 7, 1000000] {
+                    if !expect_that_pure!(log, same_through_binding(*root, 500, *n, src), eq(true)) {
                         log.note(b"program", &quoted(src));
                     }
                 }
