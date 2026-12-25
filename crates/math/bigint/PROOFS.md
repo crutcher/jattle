@@ -8,4 +8,13 @@ What `bigint` claims, and how each claim stands (#369; the format is `tools/type
 | `bigint.mul` | `mul` is `*ℤ` | proved: `mul` | `nat.mul` |
 | `bigint.divide` | `div`, `rem`, `div_floor`, `div_ceil` and `rem_floor` round as truncated, floored and ceiling division | proved: `divide` | `nat.divrem` |
 | `bigint.to_text` | `to_text` and `from_text` are decimal text | proved: `to_text` | `nat.to_text` |
+| `bigint.sign` | `sign` is the sign, `-1`, `0` or `1` (`specs.sign_of`) (#2001) | proved: `sign` | |
+| `bigint.abs` | `abs` is the magnitude, as an integer | proved: `abs` | |
+| `bigint.is_even` | `is_even` is whether the magnitude is even | proved: `is_even` | |
+| `bigint.is_odd` | `is_odd` is whether the magnitude is odd | proved: `is_odd` | |
+| `bigint.is_pow2` | `is_pow2` is `true` just when the integer is `2^k` for some `k` (`specs.Pow2`, by core's `power_of_two_test`) | proved: `is_pow2` | `nat.sub` |
+| `bigint.count_ones` | `count_ones` is the ones of an integer that isn't negative, and `None` for a negative one, whose ones in two's complement don't end (`specs.ones_of`) | proved: `count_ones` | |
+| `bigint.count_zeros` | `count_zeros` is the zeros of a negative integer in two's complement, the ones of `magnitude x - 1`, and `None` for one that isn't negative (`specs.zeros_of`) | proved: `count_zeros` | `nat.sub` |
+| `bigint.trailing_zeros` | `trailing_zeros` is the place of the lowest one bit, the same in two's complement as in the magnitude, and `None` for 0 | proved: `trailing_zeros` | |
+| `bigint.trailing_ones` | `trailing_ones` is the ones below the lowest zero bit in two's complement, `~x`'s trailing zeros (`specs.not_magnitude`), and `None` for -1 | proved: `trailing_ones` | `nat.sub` |
 | `bigint.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |

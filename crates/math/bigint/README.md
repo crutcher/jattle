@@ -39,6 +39,11 @@ operation's contract is the mathematical function.
 | `floor_f64(x)`, `ceil_f64(x)` | `specs.floored x`, `specs.ceiled x`: the float's value rounded down and up, the truncation stepped by one when the value has a fraction (`specs.fractional`) on that side |
 | `from_f64(x)` | `specs.exact_int x`: the value if it is whole, and `None` otherwise |
 | `round_f64(x)` | `specs.nearest_int x`: to the nearest integer with a tie to the even one (`nat`'s `round_up NearestEven` on the value's quotient and remainder) |
+| `sign`, `abs` | `specs.sign_of self` (`-1`, `0` or `1`) and `pos (magnitude self)` (#2001) |
+| `is_even`, `is_odd` | `eqb (magnitude self % 2) 0` and `… 1` |
+| `is_pow2` | `specs.Pow2 self result`: `true` just when `self ≡ pos (2 ^ k)` for some `k` (core's `power_of_two_test`) |
+| `count_ones`, `count_zeros` | `specs.ones_of`, `specs.zeros_of`: the ones of a number that isn't negative, the zeros of a negative one in two's complement (those of `~self`, whose magnitude is one less); `None` for the other sign, whose count is infinite |
+| `trailing_zeros`, `trailing_ones` | `IsLowestOne result (magnitude self)` and `IsLowestOne result (specs.not_magnitude self)`: two's complement has the magnitude's trailing zeros, and its trailing ones are `~self`'s trailing zeros; `None` for 0 and for -1, which have no lowest one or zero |
 
 ## Representation
 
