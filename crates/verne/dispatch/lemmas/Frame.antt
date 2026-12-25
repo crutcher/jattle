@@ -1,0 +1,131 @@
+-- The world frame (#2111; docs/design/proofs-about-programs.md, candidate 1): an entry born after
+-- world `w` changes no dispatch in `w`. This is Juliette's context irrelevance (Belyakova et al.,
+-- *World Age in Julia*, OOPSLA 2020, Lemma 4.4) in the form a contract needs. A claim about a call,
+-- proved in world `w`, survives the definitions that come after it.
+--   - `world-frame`: one later entry, appended as `define` appends it.
+--   - `world-frame-all`: any number of them.
+-- The proof: such an entry isn't live in `w`, so it isn't applicable (`late-not-applicable`). The
+-- applicable indices are then the old table's (`apps-snoc`), and each is below its length
+-- (`apps-below`). `decide` reads the table only at those indices, where the longer table agrees with the
+-- old one (`decide-snoc`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌
+from native.Bool use eqb, leb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Option use Option, some, none
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Cases use dec
+from Rattle.types.types use Node, Decl
+from Rattle.dispatch.types use Entry, Dispatched
+from Rattle.dispatch.specs use live, applicable, beats_at, applicables, wins, first_winner, decide, dispatch
+
+-- ---- Lists
+
+pub get-snoc : {A : Type 0} (l : List A) (x : A) (i : ℕ) → i < length l → get_elem? (l ++ (x ∷ [])) i ≡ get_elem? l i
+get-snoc [] x i lt = absurd (omega (lt))
+get-snoc (y ∷ ys) x zero lt = refl
+get-snoc (y ∷ ys) x (suc i) lt = grind (get-snoc ys x i (grind (lt)))
+
+-- Every index of a list is below `n`.
+abbrev pub Below : ℕ → List ℕ → Type 0
+Below n [] = Unit {0}
+Below n (i ∷ is) = (i < n) × Below n is
+
+-- ---- The applicable entries
+
+-- An entry born after `w` isn't applicable in `w`.
+pub late-not-applicable : (store : List Node) (ds : List Decl) (w ct : ℕ) (e : Entry) → w < Entry.min e
+    → applicable store ds w ct e ≡ false
+late-not-applicable store ds w ct e lt =
+  let l : leb (Entry.min e) w ≡ false = grind (lt) in
+  grind (l)
+
+-- An entry that isn't applicable, appended, adds no index.
+pub apps-snoc : (store : List Node) (ds : List Decl) (w ct : ℕ) (e : Entry) → applicable store ds w ct e ≡ false
+    → (es : List Entry) (i : ℕ) → applicables store ds w ct (es ++ (e ∷ [])) i ≡ applicables store ds w ct es i
+apps-snoc store ds w ct e na [] i = grind (na)
+apps-snoc store ds w ct e na (x ∷ xs) i =
+  let r = apps-snoc store ds w ct e na xs (suc i) in
+  elim (dec (applicable store ds w ct x)) [
+    | inl t ↦ grind (t, r)
+    | inr f ↦ grind (f, r)
+  ]
+
+-- The indices, counted from `i`, are below `i` plus the table's length.
+pub apps-below : (store : List Node) (ds : List Decl) (w ct : ℕ) (es : List Entry) (i : ℕ)
+    → Below (i + length es) (applicables store ds w ct es i)
+apps-below store ds w ct [] i = tt
+apps-below store ds w ct (x ∷ xs) i =
+  let n : suc i + length xs ≡ i + length (x ∷ xs) = omega in
+  let r : Below (i + length (x ∷ xs)) (applicables store ds w ct xs (suc i)) =
+    subst (λ m. Below m (applicables store ds w ct xs (suc i))) n (apps-below store ds w ct xs (suc i)) in
+  let N = i + length (x ∷ xs) in
+  let A = i ∷ applicables store ds w ct xs (suc i) in
+  let B = applicables store ds w ct xs (suc i) in
+  elim (dec (applicable store ds w ct x)) [
+    | inl t ↦ subst (λ c. Below N (cond c A B)) (sym t) (omega, r)
+    | inr f ↦ subst (λ c. Below N (cond c A B)) (sym f) r
+  ]
+
+-- ---- What `decide` reads
+
+-- Below the old length, the longer table compares as the old one.
+pub beats-snoc : (store : List Node) (ds : List Decl) (t : List Entry) (e : Entry) (i j : ℕ) → i < length t → j < length t
+    → beats_at store ds (t ++ (e ∷ [])) i j ≡ beats_at store ds t i j
+beats-snoc store ds t e i j li lj =
+  let gi = get-snoc t e i li in
+  let gj = get-snoc t e j lj in
+  grind (gi, gj)
+
+pub wins-snoc : (store : List Node) (ds : List Decl) (t : List Entry) (e : Entry) (i : ℕ) → i < length t
+    → (app : List ℕ) → Below (length t) app → wins store ds (t ++ (e ∷ [])) app i ≡ wins store ds t app i
+wins-snoc store ds t e i li [] b = refl
+wins-snoc store ds t e i li (j ∷ js) b =
+  let h = beats-snoc store ds t e i j li b.0 in
+  let r = wins-snoc store ds t e i li js b.1 in
+  grind (h, r)
+
+pub fw-snoc : (store : List Node) (ds : List Decl) (t : List Entry) (e : Entry) (app : List ℕ) → Below (length t) app
+    → (is : List ℕ) → Below (length t) is → first_winner store ds (t ++ (e ∷ [])) app is ≡ first_winner store ds t app is
+fw-snoc store ds t e app ba [] bi = refl
+fw-snoc store ds t e app ba (i ∷ is) bi =
+  let h = wins-snoc store ds t e i bi.0 app ba in
+  let r = fw-snoc store ds t e app ba is bi.1 in
+  grind (h, r)
+
+pub decide-snoc : (store : List Node) (ds : List Decl) (t : List Entry) (e : Entry) (app : List ℕ) → Below (length t) app
+    → decide store ds (t ++ (e ∷ [])) app ≡ decide store ds t app
+decide-snoc store ds t e [] b = refl
+decide-snoc store ds t e (i ∷ is) b =
+  let f = fw-snoc store ds t e (i ∷ is) b (i ∷ is) b in
+  grind (f)
+
+-- ---- The frame
+
+-- **The world frame:** an entry whose first world is after `w`, appended to the table, changes no
+-- dispatch in `w`.
+pub world-frame : (store : List Node) (ds : List Decl) (table : List Entry) (e : Entry) (w ct : ℕ)
+    → w < Entry.min e
+    → dispatch store ds (table ++ (e ∷ [])) w ct ≡ dispatch store ds table w ct
+world-frame store ds table e w ct lt =
+  let a = apps-snoc store ds w ct e (late-not-applicable store ds w ct e lt) table 0 in
+  let z : 0 + length table ≡ length table = omega in
+  let b : Below (length table) (applicables store ds w ct table 0) =
+    subst (λ m. Below m (applicables store ds w ct table 0)) z (apps-below store ds w ct table 0) in
+  ap (decide store ds (table ++ (e ∷ []))) a ∙ decide-snoc store ds table e (applicables store ds w ct table 0) b
+
+-- Entries all born after `w`.
+abbrev pub AllLate : ℕ → List Entry → Type 0
+AllLate w [] = Unit {0}
+AllLate w (e ∷ es) = (w < Entry.min e) × AllLate w es
+
+-- Any number of them, appended one by one.
+pub world-frame-all : (store : List Node) (ds : List Decl) (w ct : ℕ) (new : List Entry) → AllLate w new
+    → (table : List Entry) → dispatch store ds (table ++ new) w ct ≡ dispatch store ds table w ct
+world-frame-all store ds w ct [] al table = ap (λ t. dispatch store ds t w ct) (append-nil table)
+world-frame-all store ds w ct (e ∷ es) al table =
+  let r = world-frame-all store ds w ct es al.1 (table ++ (e ∷ [])) in
+  let s : (table ++ (e ∷ [])) ++ es ≡ table ++ (e ∷ es) = append_assoc table (e ∷ []) es in
+  sym (ap (λ t. dispatch store ds t w ct) s) ∙ r ∙ world-frame store ds table e w ct al.0

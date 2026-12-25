@@ -15,6 +15,9 @@ A leaf cache of its answers (#352), keyed by the call's type and world, gives a 
 `dispatch` gives, for as long as the store, the declarations and the table it holds for stay the same
 (`lemmas/Cache.antt`).
 
+The world frame (#2111): an entry born after world `w`, appended as `define` appends it, changes no
+dispatch in `w` (`lemmas/Frame.antt`). So a claim about a call in world `w` survives later definitions.
+
 - **Done:** the spec, the code proved equal to it, and the three claims (#640, layer 3a); the
   difftest against Julia's method tables (layer 3b).
 - **Done:** the leaf cache, its spec as a `PSt`, and the claim that a call through it gets the search's
@@ -48,6 +51,7 @@ A leaf cache of its answers (#352), keyed by the call's type and world, gives a 
 | [`Lib.antt`](specs/Lib.antt), the cache | `hit`, `slot_of`, `empty_cache`, `answer`, `probe`, `remember`, `learn`; `through`, a call through the cache as a `PSt Cache (Option Dispatched)` (facts' `PlainState`); `CacheOk`, the cache holding for a store, declarations and table (opaque: its laws are below). |
 | [`Lemmas/Cache`](lemmas/Cache.antt) | The cache's claims: `through-search` (a call through a cache that holds gets `dispatch`'s answer), `keeps-through` (the cache holds after, in facts' `Keeps` form), `through-ok` (both); `empty-ok`, `probe-hit` (a hit is the search's answer, in a well-formed store), `remember-ok`, `learn-ok`. |
 | [`Lemmas/Dispatch`](lemmas/Dispatch.antt) | The claims: `dispatch-runs` (the entry run is applicable, and beats every other applicable entry), `dispatch-none` (none applicable), `dispatch-ambiguous` (the entries given are the applicable ones, at least one, none beating every other). With `app-below`, `app-at` (an index is among `applicables` exactly when its entry is applicable), `fw-some`, `fw-none`, `wins-at`, `decide-runs`, `decide-none`, `decide-amb`. |
+| [`Lemmas/Frame`](lemmas/Frame.antt) | The world frame (#2111, Juliette's Lemma 4.4): `world-frame` (an entry whose first world is after `w`, appended, changes no dispatch in `w`), `world-frame-all` (any number of them). With `late-not-applicable`, `apps-snoc`, `apps-below`, `beats-snoc`, `wins-snoc`, `fw-snoc`, `decide-snoc`, `get-snoc`. |
 
 ## How it is checked
 

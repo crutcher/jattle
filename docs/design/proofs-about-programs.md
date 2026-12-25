@@ -167,7 +167,7 @@ already sets Juliette beside Julia 1.14; this table sets it beside Verne.
 |---|---|---|---|
 | Thm 4.2: progress | As "no run ends in `unsupported`" for a named fragment | the fragment's predicate, and the aborts kept apart (R1) | that fragment |
 | Thm 4.3: determinism | **Free:** `eval_ir` and `run_program` are functions | – | all |
-| Lemma 4.4–4.5: context irrelevance | The useful analogue is a **world frame**: dispatch in world `w` is unchanged by entries whose first world is after `w` | land the RFC 11 review's `world-frame` (`WorldFrame.antt`, 72 lines, on `rfc/11`) in `dispatch/lemmas/` | every contract about a function, in a world |
+| Lemma 4.4–4.5: context irrelevance | The useful analogue is a **world frame**: dispatch in world `w` is unchanged by entries whose first world is after `w` | proved: `world-frame` (`dispatch/lemmas/Frame.antt`, #2111) | every contract about a function, in a world |
 | E-CallLocal as an invariant: a running call doesn't see later definitions | Statable: with no `latestworld` in the code, every step keeps `Machine.world` | an induction over `run_from_with`, callee frames included | programs that define methods between calls |
 | Lemma 4.6–4.9, Thm 4.10: table optimization (inlining, direct calls, specialization) is correct | No | `invoke`, the compile crate, an optimization relation. Juliette's inlining applies only to value arguments, so that effects aren't repeated (Fig. 16). That is the same condition as rewriting code that can't throw and can't observe reflection | – |
 
@@ -186,9 +186,9 @@ pub world-frame : (store : List Node) (ds : List Decl) (table : List Entry) (e :
     → dispatch store ds (table ++ e ∷ []) w ct ≡ dispatch store ds table w ct
 ```
 
-- **Cost:** the review proved it, in 72 lines, over the same `dispatch/specs`. The work is to move it
-  into `dispatch/lemmas/`, list it in the ledger, and check that the specs it opens haven't changed.
-  One or two builds.
+- **Proved** (#2111), fresh on `main` rather than moved from the review's branch, since RFC 11 isn't
+  adopted: `crates/verne/dispatch/lemmas/Frame.antt`, about 90 lines with `world-frame-all` for any
+  number of later entries.
 - **Use:** a contract for `f`, proved in world `w`, survives later definitions.
 - **Not covered:** the type store growing (`SameBelow`, #1553).
 
