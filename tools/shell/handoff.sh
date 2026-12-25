@@ -4,6 +4,10 @@
 # close or name in their titles, so that the claim's thread records where the work went. An agent runs
 # it on its own PRs before reporting its work done.
 #
+# Each PR's line says whether GitHub can merge it into its base, and a PR that conflicts gets a warning:
+# a PR handed off in conflict waits in Handoff until someone notices (#1845 did, on two table rows).
+# The hand-off goes ahead all the same, and the exit status is unchanged.
+#
 #   tools/shell/handoff.sh [--agent REF] PR [PR...]
 #
 # REF is the agent, `<login>/<ref>` or a ref alone (the account's), as for `schedule.py claim`; default
@@ -18,7 +22,7 @@
 # Test seams (tools/shell/handoff_test.sh): HANDOFF_FAKE_NO_PROJECT=1 makes every `gh project` call fail
 # as it does for an account without project access; HANDOFF_PAUSE is the seconds after each write (1).
 set -euo pipefail
-usage() { sed -n '7,7p' "$0" | sed 's/^#   //' >&2; exit 2; }
+usage() { sed -n '11,11p' "$0" | sed 's/^#   //' >&2; exit 2; }
 REPO=crutcher/verne OWNER=crutcher NUMBER=4
 SCHEDULE_DIR="$(cd "$(dirname "$0")/../python" && pwd)"
 PAUSE=${HANDOFF_PAUSE:-1}
@@ -65,7 +69,8 @@ else
   label_only
 fi
 
-# A PR's number, URL, closing issues and title, as three lines: "N URL", the issues, the title. A PR is
+# A PR's number, URL, mergeable state and base, closing issues and title, as three lines:
+# "N URL STATE BASE" (STATE is GitHub's MERGEABLE, CONFLICTING or UNKNOWN), the issues, the title. A PR is
 # given as gh takes it (a number, a URL or a branch); its closing issues come from the GraphQL API, which
 # every gh can ask (`gh pr view --json closingIssuesReferences` fails before gh 2.47 or so, #1526).
 pr_info() {
@@ -73,9 +78,9 @@ pr_info() {
   n=$(gh pr view "$1" -R $REPO --json number --jq .number)
   gh api graphql -F n="$n" -f owner="${REPO%/*}" -f name="${REPO#*/}" \
     -f query='query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) {
-      pullRequest(number: $n) { number url title closingIssuesReferences(first: 50) { nodes { number } } } } }' \
+      pullRequest(number: $n) { number url title mergeable baseRefName closingIssuesReferences(first: 50) { nodes { number } } } } }' \
     --jq '.data.repository.pullRequest
-      | "\(.number) \(.url)\n\([.closingIssuesReferences.nodes[].number] | map(tostring) | join(" "))\n\(.title)"'
+      | "\(.number) \(.url) \(.mergeable) \(.baseRefName)\n\([.closingIssuesReferences.nodes[].number] | map(tostring) | join(" "))\n\(.title)"'
 }
 
 # "issue pr" lines: each open issue a PR closes or names in its title, for the comments.
@@ -84,6 +89,16 @@ for PR in "$@"; do
   INFO=$(pr_info "$PR")
   N=$(sed -n 1p <<< "$INFO" | cut -d' ' -f1)
   URL=$(sed -n 1p <<< "$INFO" | cut -d' ' -f2)
+  STATE=$(sed -n 1p <<< "$INFO" | cut -d' ' -f3)
+  BASE=$(sed -n 1p <<< "$INFO" | cut -d' ' -f4)
+  case "$STATE" in
+    MERGEABLE) CAN="mergeable into $BASE" ;;
+    CONFLICTING)
+      CAN="CONFLICTING with $BASE"
+      echo "handoff.sh: warning: #$N conflicts with its base, $BASE. Rebase it and push, or it waits in" \
+           "Handoff until someone notices." >&2 ;;
+    *) CAN="mergeable state not known yet; check \`gh pr view $N --json mergeable\`" ;;
+  esac
   CLOSES=$(sed -n 2p <<< "$INFO")
   NAMED=$(sed -n '3,$p' <<< "$INFO" | grep -oE '#[0-9]+' | tr -d '#' || true)
   gh api -X POST "repos/$REPO/issues/$N/labels" -f 'labels[]=handoff' > /dev/null
@@ -104,7 +119,7 @@ for PR in "$@"; do
     [ "$(gh api "repos/$REPO/issues/$I" --jq 'if .pull_request then "pr" else .state end' 2> /dev/null)" = open ] \
       && TARGETS+="$I $N"$'\n'
   done
-  echo "handoff: $URL$([ $PROJECT_OK = yes ] || echo ' (label only)')"
+  echo "handoff: $URL: $CAN$([ $PROJECT_OK = yes ] || echo ' (label only)')"
 done
 
 # One `**Handed off**` comment per issue, naming its PRs, in layer 1's form (schedule.py's claim_line).
