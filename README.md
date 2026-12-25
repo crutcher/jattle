@@ -3,9 +3,14 @@
 Julia in [Rattle](https://github.com/anthropics/rattle): a new implementation of the core of the
 [Julia](https://julialang.org) language, written in Rattle and verified as it is built.
 
+- [Project overview](#project-overview): what Verne is, what runs, what's next, and the potential bugs
+  it has found in Julia and Rattle.
+- [Documentation](#documentation): every page in `docs/` and the other guides, by what you come for.
+- [Building and running](#building-and-running).
+
 ## Project overview
 
-*Last updated 2026-12-24 05:29 UTC. This section is refreshed at most every 8 hours.*
+*Last updated 2026-12-25 01:09 UTC. This section is refreshed at most every 8 hours.*
 
 ### What Verne is
 
@@ -19,44 +24,53 @@ Julia itself.
 
 `verne FILE.jl` takes a source file through the same stages Julia does:
 
-1. **Lexing and parsing** (`crates/verne/lexer`, `crates/verne/syntax`): source to a syntax tree, shaped like
-   the one Julia's own parser (JuliaSyntax) builds.
-2. **The AST** (`crates/verne/ast`): the tree as Julia's `Expr`.
+1. **Lexing and parsing** (`crates/verne/lexer`, `crates/verne/syntax`): source to a syntax tree,
+   shaped like the one Julia's own parser (JuliaSyntax) builds.
+2. **The AST** (`crates/verne/ast`): the tree as Julia's `Expr`. One table says how each kind of
+   node (each `Expr` head) is read.
 3. **Lowering** (`crates/verne/lower`): each statement to Julia's lowered form, a flat list of simple
    steps.
 4. **Running** (`crates/verne/eval`): the lowered code is interpreted, with Julia's types
    (`crates/verne/types`), its method tables and multiple dispatch (`crates/verne/dispatch`), and its
    builtins.
 
-Supporting libraries do exact arithmetic (`nat`, `bigint`, `bigfloat`) and testing (`check`,
-`expect`). [crates/README.md](crates/README.md) lists them all, by group.
+Supporting libraries do exact arithmetic (`nat`, `bigint`, `bigfloat`), testing (`check`, `expect`)
+and timing (`bench`). [crates/README.md](crates/README.md) lists them all, by group.
 
 ### How it's checked
 
 - **Proofs:** every function in the main crates is proved equal to its specification when it is
   built.
 - **What the code may do:** every library is proved to end and never to panic. Each also says what
-  its functions may do, and the build holds them to it: nothing beyond computing (`utf8`, `facts`), or
-  allocating memory and nothing else, with no IO, no system call and no thread. The few functions at
-  the edge that read files or start a thread are named, each with its reason.
-- **Tests:** every crate has tests of its own. Almost every test body (all but seven, which can't
-  by design) is itself proved to end and never to panic, and a test moves to a proof where one can be
-  made.
-- **Conformance programs:** 98 Julia programs whose output and error messages must match Julia's
-  byte for byte. The parser is checked against Julia's trees for 320 source files. The few
-  remaining differences are listed, each with its reason.
-- **Differential testing:** for each of ten parts, thousands of generated cases run through Verne
-  and through Julia, and must agree.
+  its functions may do, and the build holds them to it: nothing beyond computing (`utf8`, `facts`),
+  or allocating memory and nothing else, with no IO, no system call and no thread. The few functions
+  at the edge that read files, read the clock or start a thread are named, each with its reason.
+- **Tests:** every crate has tests of its own. Almost every test body is itself proved to end and
+  never to panic, and a test moves to a proof where one can be made.
+- **Conformance programs:** 140 Julia programs whose output must match Julia's byte for byte, and 32
+  more whose error messages must. The parser is checked against Julia's trees for 320 source files.
+  Programs that use what Verne lacks must be refused, not answered. The few remaining differences
+  are listed, each with its reason.
+- **Differential testing:** for each of ten parts (the three number libraries, the parser, the AST,
+  lowering, types, the interpreter, the command line and the core library), thousands of generated
+  cases run through Verne and through Julia, and must agree.
+- **Lowering against Julia's lowerer:** a new measurement pairs each statement Verne's lowering
+  writes with what Julia's own lowerer (JuliaLowering) writes for the same program. On generated
+  programs, 32% of statements match exactly so far. It informs the work, and fails nothing.
 
 ### What runs today
 
-Integers, floats, booleans and symbols with their arithmetic and comparisons; tuples and ranges;
-variables with Julia's scope rules; `if`, `while` and `for`; functions with typed parameters,
-default arguments, `Vararg` parameters (`f(xs...)`) and multiple dispatch, including `Union{…}`,
-`Tuple{…}` and `Type{T}` in signatures. `abstract type`, `struct` and `mutable struct`, with typed
-fields that `convert` what they are given, field access (`p.x`, `m.x = v`, `m.x += 1`), and `typeof`, `isa` and
-`<:` on values and types. Errors print as Julia prints them, down to a `MethodError`'s list of the
-closest candidates. For example, this program prints the same under Verne as under Julia:
+Integers, floats, booleans and symbols with their arithmetic and comparisons, including `^` on
+integers (wrapping as Julia's does); tuples and ranges; variables with Julia's scope rules; `if`,
+`while` and `for`; functions with typed parameters, default arguments, `Vararg` parameters
+(`f(xs...)`) and multiple dispatch, including `Union{…}`, `Tuple{…}` and `Type{T}` in signatures.
+Functions are values: they can be passed as arguments, kept in a variable and called through it.
+`abstract type`, `struct` and `mutable struct`, with typed fields that `convert` what they are
+given, field access (`p.x`, `m.x = v`, `m.x += 1`), `fieldtype`, and `typeof`, `isa` and `<:` on
+values and types. Errors print as Julia prints them, down to a `MethodError`'s list of the closest
+candidates.
+
+This program prints the same under Verne as under Julia 1.14:
 
 ```julia
 function collatz(n)
@@ -74,34 +88,71 @@ area(w::Int, h::Int = w) = w * h
 mutable struct Counter
     n::Int
 end
-tick!(c::Counter) = (c.n = c.n + 1; c)
+tick!(c::Counter) = (c.n += 1; c)
 
-println(collatz(27))   # 111
-println(area(2.0))     # 12.56636
-println(area(3, 4))    # 12
+twice(f, x) = f(f(x))
+square(x) = x^2
+
+kind(x::Tuple{DataType, Int}) = 1
+kind(x) = 2
+
+println(collatz(27))           # 111
+println(area(2.0))             # 12.56636
+println(area(3, 4))            # 12
 println(tick!(Counter(2.0)))   # Counter(3): the 2.0 is converted to an Int
+println(twice(square, 3))      # 81: a function passed as a value
+for op in (+, -, *, ^)
+    println(op(2, 10))         # 12, -8, 20, 1024
+end
+println(2^64)                  # 0: Int arithmetic wraps, as in Julia
+println(typeof((Int, 2)))      # Tuple{DataType, Int64}: a type inside a tuple has its kind
+println(kind((Int, 2)))        # 1
 ```
 
-**Not yet:** strings, arrays, parametric types (`struct P{T}`), exceptions (`try`/`catch`),
-keyword arguments in definitions, closures and modules. A program that uses them stops with "not
-supported by verne yet", by design, rather than guessing at an answer.
+### What doesn't run yet
+
+Strings, arrays, parametric types (`struct P{T}`, `where`), exceptions (`try`/`catch`), keyword
+arguments in definitions, closures, modules, and `^` on floats or with a literal negative power. A
+program that uses them stops with "not supported by verne yet", by design, rather than guessing at
+an answer.
 
 ### What's next
 
 In order:
-1. parametric types (`struct P{T}`);
-2. strings;
-3. then `try`/`catch`, with exceptions as values.
 
-The project's Python tooling is moving to TypeScript (milestone T6), and the test tooling's program
-generators onto syntax trees, from string building.
+1. **Parametric types** (`struct P{T}`, methods with `where`). The hard part, deciding `<:` when
+   types have variables, is being built first, as a transcription of Julia's own algorithm with
+   proofs; it now handles unions and tuples whose members hold variables. Then come `where` in
+   method signatures, lowering and running them, and parametric structs.
+2. **Strings.**
+3. **`try`/`catch`**, with exceptions as values.
+
+Beside the features: the project's Python tooling is moving to TypeScript, and the program
+generators that feed the differential tests now build syntax trees instead of strings.
+
+### Milestones
+
+Features:
 
 | Milestone | State |
 |---|---|
-| Lexer, parser, test matchers | done |
-| Expressions; lowering and control flow | nearly done |
-| Types; functions and multiple dispatch | in progress |
-| Heap and arrays; parametric types; exceptions and text; modules; metaprogramming | ahead |
+| M0 Foundations, M1 Lexer, M2 Parser, M3 Test matchers, M4 Expressions | done |
+| M5 Lowering and control flow | nearly done (26 of 32 issues closed) |
+| M6 Types | in progress (8 of 13) |
+| M7 Functions and dispatch | in progress (1 of 4) |
+| M9 Parametric types | in progress (14 of 37) |
+| M8 Heap and arrays, M10 Exceptions and text, M11 Modules and the CLI, M12 Metaprogramming | ahead |
+
+Tooling:
+
+| Milestone | State |
+|---|---|
+| T1 Generative and differential testing | in progress (5 of 9) |
+| T2 Proof engineering | in progress (29 of 49) |
+| T3 Conformance and compliance | in progress (4 of 9) |
+| T4 Performance | started (1 of 7): a benchmark library, first used on big-number arithmetic |
+| T5 Project infrastructure | in progress (7 of 10) |
+| T6 TypeScript tooling | started |
 
 The plan lives in [GitHub issues](https://github.com/crutcher/verne/issues) and
 [milestones](https://github.com/crutcher/verne/milestones).
@@ -109,52 +160,251 @@ The plan lives in [GitHub issues](https://github.com/crutcher/verne/issues) and
 ### Potential Julia bugs
 
 Writing a specification for each part of Julia, and comparing Verne with Julia on generated cases,
-turns up places where Julia 1.14 itself looks wrong. Each one is an issue labelled
+turns up places where Julia itself looks wrong. Each one is an issue labelled
 [`upstream-julia`](https://github.com/crutcher/verne/issues?q=label%3Aupstream-julia), with a small
-program that shows it. Where Verne behaves differently on purpose, rather than copying the bug, a
-case in [variants/](variants/README.md) says why; the same index lists the fixes in the maintainer's fork
-of Julia. Open now:
+program that shows it; most say which Julia versions have it. Where Verne behaves differently on
+purpose, rather than copying the bug, [ADR 0001](adr/0001-fix-proven-julia-bugs/README.md) allows it
+and a case in [variants/](variants/README.md) says why; the same index lists the fixes in the
+maintainer's fork of Julia. Reporting them upstream is
+[#245](https://github.com/crutcher/verne/issues/245). Open now, 54:
 
-- **Subtyping (`<:`):**
+- **Subtyping (`<:`)**
   - [#540](https://github.com/crutcher/verne/issues/540): unsound on tuples of unions, accepting a
-    value the union misses;
-  - [#579](https://github.com/crutcher/verne/issues/579): `Tuple{Vararg{Int}}` isn't split by length,
-    so a true `<:` is false;
+    value the union misses.
+  - [#579](https://github.com/crutcher/verne/issues/579): `Tuple{Vararg{Int}}` isn't split by
+    length, so a true `<:` is false.
   - [#598](https://github.com/crutcher/verne/issues/598): not transitive through `Type{T}`'s kind
     over tuples.
-- **Lexing and parsing:**
+  - [#915](https://github.com/crutcher/verne/issues/915): misses a subtype when a variable leaves
+    scope while a bound is met with it (new in 1.14).
+  - [#926](https://github.com/crutcher/verne/issues/926): ignores a bound between type variables
+    (`S<:T`), so dispatch calls a method whose `where` clause is false.
+  - [#1137](https://github.com/crutcher/verne/issues/1137): can forget that a type variable used
+    twice stands for one concrete type.
+  - [#1138](https://github.com/crutcher/verne/issues/1138): takes tuple lengths N+1 and N as equal
+    (upstream issue 39099).
+  - [#1139](https://github.com/crutcher/verne/issues/1139): writes down "a tuple of any length" as
+    the type `Any`.
+  - [#1141](https://github.com/crutcher/verne/issues/1141): compares some bounds by address, so two
+    equal types get different answers.
+  - [#1144](https://github.com/crutcher/verne/issues/1144): a failed branch of the search leaves a
+    mark, so adding a member to a union can turn true into false.
+  - [#1146](https://github.com/crutcher/verne/issues/1146): the answer depends on the order in which
+    a `where` clause declares its variables.
+  - [#1147](https://github.com/crutcher/verne/issues/1147): `Type{Int}` stops being under a union
+    with `DataType` and `UnionAll` once the union has more than 32 members (1.14).
+  - [#1148](https://github.com/crutcher/verne/issues/1148): throws a `TypeError` instead of
+    answering, when a variable's only value makes an impossible type (1.14).
+  - [#1149](https://github.com/crutcher/verne/issues/1149): writes outside its stack, and crashes,
+    for a tuple of 32,768 unions.
+  - [#1188](https://github.com/crutcher/verne/issues/1188): a type that appears in its own supertype
+    overflows the stack, in `<:`, in `Union` and when a method is defined.
+  - [#1198](https://github.com/crutcher/verne/issues/1198): `N{N{N{Int}}} <: A` is false though
+    `N{T} <: A`, when each supertype names a larger `N` (1.14.0-rc1).
+- **Methods and dispatch**
+  - [#930](https://github.com/crutcher/verne/issues/930): `S1(v[1])`'s type depends on whether the
+    call was compiled with inference (new in 1.14).
+  - [#944](https://github.com/crutcher/verne/issues/944): a method called with a type can run with
+    parameters that break its `where` clause (new in 1.14).
+  - [#979](https://github.com/crutcher/verne/issues/979): a parameter bounded by `Type{...}` is
+    reported outside its bound, and compiled code gives another answer.
+  - [#1140](https://github.com/crutcher/verne/issues/1140): `Type{X}` counts as concrete, so
+    `hasmethod` says yes to a call that throws.
+  - [#1142](https://github.com/crutcher/verne/issues/1142): whether a method is found can depend on
+    which of two equal types the session built first.
+  - [#1143](https://github.com/crutcher/verne/issues/1143): a method is found for a union of three
+    members, and not of four.
+  - [#1145](https://github.com/crutcher/verne/issues/1145): two unions that differ only in their
+    members' order aren't equal, and a method isn't found (since 1.13).
+  - [#1150](https://github.com/crutcher/verne/issues/1150): calling a method whose `where` bounds
+    nothing satisfies can crash with a segmentation fault.
+  - [#1151](https://github.com/crutcher/verne/issues/1151): a parameter a call doesn't determine can
+    keep the value from an earlier call.
+  - [#1174](https://github.com/crutcher/verne/issues/1174): a redefined method keeps the old one's
+    place in the method order, so calls turn ambiguous or the reverse (since 1.12).
+- **Type definitions and globals**
+  - [#971](https://github.com/crutcher/verne/issues/971): invalid definitions are accepted, such as
+    `new(a; b=1)` dropping `b` (new in 1.14).
+  - [#973](https://github.com/crutcher/verne/issues/973): a deleted global keeps its old value when
+    declared again with another type.
+  - [#974](https://github.com/crutcher/verne/issues/974): declaring the same `typegroup` again makes
+    new types when they refer to each other (1.14).
+  - [#1042](https://github.com/crutcher/verne/issues/1042): `fieldtype` cuts its index to 32 bits,
+    so `fieldtype(P, 2^32 + 1)` is the first field's type.
+- **Lowering: loops, closures and scope**
+  - [#936](https://github.com/crutcher/verne/issues/936): closures made in a loop no longer share a
+    variable from outside it, and return old values (1.14).
+  - [#937](https://github.com/crutcher/verne/issues/937): a labelled `break` that skips an
+    assignment is ignored when a closure captures the variable (1.14).
+  - [#939](https://github.com/crutcher/verne/issues/939): a macro that declares a global and assigns
+    to it is rejected inside a function (1.14).
+  - [#951](https://github.com/crutcher/verne/issues/951): code in the value of a labelled `break` is
+    skipped by lowering (1.14).
+  - [#961](https://github.com/crutcher/verne/issues/961): with the older lowerer, `continue` with a
+    label fails in a macro (1.14).
+  - [#968](https://github.com/crutcher/verne/issues/968): `continue` in a `while` loop's condition is
+    rejected, though it means the loop around it (1.14).
+  - [#970](https://github.com/crutcher/verne/issues/970): a top-level `catch` can't see what its
+    `try` defined, and calls old methods (since 1.12).
+  - [#972](https://github.com/crutcher/verne/issues/972): the last line number in a quoted loop is its
+    first line (1.14).
+- **Lexing and parsing**
   - [#47](https://github.com/crutcher/verne/issues/47): a `'` after a string starts a character,
-    swallowing the rest of the file;
+    swallowing the rest of the file.
   - [#370](https://github.com/crutcher/verne/issues/370): a `'` after a suffixed adjoint does the
-    same;
+    same (1.14).
   - [#537](https://github.com/crutcher/verne/issues/537): a file starting with `)` or `]` fails with
     an `AssertionError`, not a `ParseError`.
-- **Parsing numbers:** [#189](https://github.com/crutcher/verne/issues/189): `parse(BigInt, …)`
-  accepts a second sign and spaces that `parse(Int, …)` rejects.
-- **Error messages:**
+  - [#1013](https://github.com/crutcher/verne/issues/1013): the operator `..` is no longer parsed
+    like the others: `(.., 1)` is a `ParseError`, and `..x` is accepted (1.14).
+- **Numbers**
+  - [#189](https://github.com/crutcher/verne/issues/189): `parse(BigInt, …)` accepts a second sign
+    and spaces that `parse(Int, …)` rejects.
+  - [#917](https://github.com/crutcher/verne/issues/917): `x^n` on `Float64` rounds wrongly for about
+    a quarter of inputs on x86-64 (since 1.12).
+  - [#1010](https://github.com/crutcher/verne/issues/1010): `fourthroot(::Float16)` and
+    `sqrt(::ComplexF16)` are no longer correctly rounded (1.14).
+  - [#1012](https://github.com/crutcher/verne/issues/1012): `cmp(π, NaN)` is 1 though
+    `isless(π, NaN)` (1.14).
+- **Library and inference**
+  - [#918](https://github.com/crutcher/verne/issues/918): broadcasting with a type infers the wrong
+    element type: `S.(Int, [1,2])` throws (1.14).
+  - [#1009](https://github.com/crutcher/verne/issues/1009): `Int.(Any[])` is a `Vector{Any}`, so
+    `sum(Int.(v))` throws when `v` is empty (1.14).
+  - [#1011](https://github.com/crutcher/verne/issues/1011): `last(Iterators.flatten(...))` throws
+    when the inner collections can't be reversed (1.14).
+  - [#1014](https://github.com/crutcher/verne/issues/1014): `sizeof`, `lastindex`, `isascii` and
+    `Symbol` of an `AbstractString` are inferred as `Any` (1.14).
+- **Error messages**
   - [#773](https://github.com/crutcher/verne/issues/773): after a struct is redefined, a
-    `MethodError` lists the old type as `@world(Point, 44544:44548)`. Those are internal world-age
-    numbers, which vary with the Julia build, and the hint that explains them appears only sometimes;
-  - [#775](https://github.com/crutcher/verne/issues/775): calling a type that has no constructors,
-    such as an abstract type, says both "no constructors have been defined" and "no method is
-    defined for this combination of argument types";
+    `MethodError` prints the old type with raw world ages, `@world(Point, 44544:44548)`.
+  - [#775](https://github.com/crutcher/verne/issues/775): calling a type with no constructors says
+    "no method is defined for this combination of argument types" as well.
   - [#776](https://github.com/crutcher/verne/issues/776): a default constructor's failed conversion
-    names neither the struct nor the field, and its stack trace prints `Core.TypeEgal{Int64}` where
-    Julia means `Type{Int64}`.
+    names neither the struct nor the field.
+  - [#916](https://github.com/crutcher/verne/issues/916): `convert`'s `MethodError` shows the
+    internal `Core.TypeEgal{Float64}` where 1.13 said `Type{Float64}`.
 
-Reporting them upstream is [#245](https://github.com/crutcher/verne/issues/245).
+### Potential Rattle bugs
+
+Building Verne also turns up gaps in Rattle, the language and its prover. Rattle isn't changed from
+here: each gap is written up as an issue labelled
+[`upstream-rattle`](https://github.com/crutcher/verne/issues?q=label%3Aupstream-rattle), ready to
+send to Rattle's authors, under [ADR 0006](adr/0006-rattle-policy/README.md). These are reports and
+requests from one project's use, not confirmed bugs; Rattle's authors may well see some of them
+differently. Open now, 17:
+
+- **Limiting what code may do**
+  - [#556](https://github.com/crutcher/verne/issues/556): no stderr counterpart to the stdout
+    session, so a program can't claim what it writes to stderr.
+  - [#959](https://github.com/crutcher/verne/issues/959): no bound that asks a generic's closure to
+    be total.
+  - [#960](https://github.com/crutcher/verne/issues/960): no crate-wide mark that a crate has no
+    effects, beside `#![total]` and `#![never_panics]`.
+  - [#1041](https://github.com/crutcher/verne/issues/1041): the clock's `Instant::try_now` has no
+    contract, so a program can't claim its times are the clock's.
+  - [#1207](https://github.com/crutcher/verne/issues/1207): no way to limit what a test body may do.
+- **Contracts and macros**
+  - [#716](https://github.com/crutcher/verne/issues/716): asks for one answer to a function's
+    returns goal and its returns-clause state goal.
+  - [#897](https://github.com/crutcher/verne/issues/897): a ghost import can't rename a constructor.
+  - [#904](https://github.com/crutcher/verne/issues/904): notes on contracts and code shapes for
+    specs written as state monads.
+  - [#942](https://github.com/crutcher/verne/issues/942): a macro can't put a contract on a function
+    around its caller's code.
+- **The prover's facts and tactics**
+  - [#573](https://github.com/crutcher/verne/issues/573): a candidate, unconfirmed: a match arm that
+    falls through may record no fact.
+  - [#910](https://github.com/crutcher/verne/issues/910): the default tactic doesn't see through a
+    lens's or an instance's projections.
+  - [#911](https://github.com/crutcher/verne/issues/911): AnTT's `grind` hits its depth limit
+    computing through a record of monad operations.
+  - [#912](https://github.com/crutcher/verne/issues/912): in AnTT, a pattern abbreviation for a tuple
+    can't head an elimination case.
+  - [#913](https://github.com/crutcher/verne/issues/913): a catch-all match arm's fact is one case per
+    remaining variant, so its answer repeats.
+  - [#914](https://github.com/crutcher/verne/issues/914): generated fact names shift when an unrelated
+    pattern changes.
+- **Tools and libraries**
+  - [#136](https://github.com/crutcher/verne/issues/136): asks Rattle to export its lemmas about
+    number limbs.
+  - [#552](https://github.com/crutcher/verne/issues/552): an `--only PREFIX` that matches nothing
+    checks nothing, and doesn't say so.
 
 ### Where to start reading
 
-- [docs/SPEC.md](docs/SPEC.md): the design and the claims Verne makes.
-- [docs/design/](docs/design): one note per subsystem (types, dispatch, numbers, testing, the
-  program generators).
-- Each crate's README says what it offers and how it is tested.
-- [variants/](variants/README.md): every place Verne deliberately fixes a Julia bug instead of copying
-  it, and the fixes carried in the maintainer's fork of Julia.
-- To build Verne you need the Rattle compiler, built from source:
-  [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md). Then `bazel build //crates/verne/cli/verne` builds the
-  binary, `bazel-bin/crates/verne/cli/verne/verne FILE.jl` runs a program, and
-  `tools/shell/presubmit.sh` runs every check.
-- To work on it: [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md), [STYLE.md](STYLE.md) and
-  [docs/PITFALLS.md](docs/PITFALLS.md).
+- [docs/SPEC.md](docs/SPEC.md): what Verne is, how it is put together, and what is proved about each
+  part.
+- [docs/design/](docs/design): one note per subsystem, each a survey of what Julia does and the
+  design that follows.
+- Each crate's README says what it offers and how it is checked; [crates/README.md](crates/README.md)
+  is the map.
+- [variants/](variants/README.md): every place Verne deliberately fixes a Julia bug instead of
+  copying it.
+- [Documentation](#documentation), below, indexes the rest.
+
+## Documentation
+
+Every guide in the repository, grouped by what you come for. Each crate's own README is reached
+from [crates/README.md](crates/README.md).
+
+### Understanding the design
+
+| Page | What it says |
+|---|---|
+| [docs/SPEC.md](docs/SPEC.md) | The goals, what "verified" means here, the architecture, and the claims each part makes |
+| [docs/PROOFS.md](docs/PROOFS.md) | SPEC.md's claims layer by layer, each with its status and what it rests on |
+| [docs/design/types.md](docs/design/types.md) | Types without variables: Julia's subtyping, surveyed from its source, and the design |
+| [docs/design/parametric.md](docs/design/parametric.md) | Parametric types and `where`: the survey and the plan for M9 |
+| [docs/design/dispatch.md](docs/design/dispatch.md) | How Julia orders methods by specificity, picks one, and reports a call it can't resolve |
+| [docs/design/world-age.md](docs/design/world-age.md) | Which methods and globals a call can see, as definitions change |
+| [docs/design/numbers.md](docs/design/numbers.md) | Numbers of any size: every user surveyed, and the libraries' design |
+| [docs/design/testing.md](docs/design/testing.md) | The testing libraries: their users and the parts they share |
+| [docs/design/generators.md](docs/design/generators.md) | The program generators as syntax trees and templates, not strings |
+| [adr/](adr/README.md) | The decisions that shape how Verne is built, one folder each |
+| [variants/](variants/README.md) | Where Verne fixes a Julia bug instead of copying it, and the fixes in the fork of Julia |
+
+### The specifications and how they are checked
+
+| Page | What it says |
+|---|---|
+| [docs/SPEC.md](docs/SPEC.md#claims-by-part) | Each part's claims; a crate's `specs/` folder holds the definitions its contracts name |
+| [docs/CRATES.md](docs/CRATES.md) | What every crate's README and tests must have, and the stricter standard for foundation libraries |
+| [tests/conformance/unsupported/](tests/conformance/unsupported/README.md) | Programs Verne must refuse, not answer, until it supports them |
+| [tests/conformance/reports/](tests/conformance/reports/README.md) | Programs whose error output must match Julia's |
+| [tests/conformance/subtype/](tests/conformance/subtype/README.md) | `<:` cases with type variables, and Verne's answers today |
+| [tests/drivers/](tests/drivers/README.md) | The number libraries' drivers for the differential tests |
+
+### Contributing
+
+| Page | What it says |
+|---|---|
+| [AGENTS.md](AGENTS.md) | Where to begin before writing code: the layout, the loop, and the rules every layer meets |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How a change gets from an idea to `main` |
+| [STYLE.md](STYLE.md) | How code, proofs, tests, tools and prose are written |
+| [docs/PITFALLS.md](docs/PITFALLS.md) | Mistakes that have cost a rewrite or a build cycle, grouped by where they bite |
+| [strategies/](strategies/README.md) | Which proof move to make, given what a proof attempt reports |
+| [crates/README.md](crates/README.md) | Every crate, by group; look here before writing a utility |
+
+### The process
+
+| Page | What it says |
+|---|---|
+| [FLOW.md](FLOW.md) | Who does what, how work moves to `main`, and what each pull request label means |
+| [docs/PLANNING.md](docs/PLANNING.md) | Where the plan lives (GitHub issues and a project board) and how it is kept |
+| [docs/META_CYCLE.md](docs/META_CYCLE.md) | What is done each time something happens, and what is done every so often |
+
+### Tooling
+
+| Page | What it says |
+|---|---|
+| [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) | Building the Rattle compiler from source, and the pinned version |
+| [tools/README.md](tools/README.md) | The programs that build, check and track Verne, and when to reach for each |
+| [tools/typescript/README.md](tools/typescript/README.md) | The TypeScript tools, run by Bun, where the Python tools are moving |
+
+## Building and running
+
+To build Verne you need the Rattle compiler, built from source: [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md).
+Then `bazel build //crates/verne/cli/verne` builds the binary,
+`bazel-bin/crates/verne/cli/verne/verne FILE.jl` runs a program, and `tools/shell/presubmit.sh` runs
+every check.
