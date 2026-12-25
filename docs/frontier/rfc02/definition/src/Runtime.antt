@@ -9,23 +9,24 @@ use julia.Known as K
 use julia.Names as N
 from julia.Names use Foreign, name_of
 from julia.State use
-    Cell, Defs, Place, Ref, Text, Ty, Val, bits, constant, def, empty, entry, gap, inside, letters, more, mutable, nowhere, plain, ptr, ref,
-    struct, sym, typ, var, vararg, varargs
-from julia.Lists use all_of, each, from, len, nth, upto
+    Cell, Defs, Place, Ref, Text, Ty, Val, bits, constant, def, empty, entry, gap, inside, item, letters, more, mutable, nowhere, plain, ptr,
+    ref, struct, sym, typ, var, vararg, varargs
+from julia.Lists use all_of, each, from, join, len, nth, or_else, upto
 from julia.Maps use same_ref
 from julia.Verbs use Do, definitions, give, head, new, throw, ◌>>=◌, ◌>>◌
-from julia.Types use alike, any_free, any_free_val, decl, field_names, field_types, pack, place_of, same_ty, under_one, var_ref
+from julia.Types use
+    alike, any_free, any_free_val, decl, field_names, field_types, given, pack, params, place_of, same_ty, under_one, var_ref
 from julia.Layout use concrete, element, fields_placed, stride
 from julia.Bytes use byte_list, is_pointer
-from julia.Fields use Store, VOID, elements, memory_of, new_row, store_of, window
-from julia.Memory use cell_at, hides_more, move_elements, peek, poke, read_cells, read_text
+from julia.Fields use Store, VOID, elements, memory_of, new_row, ref_type, store_of, window
+from julia.Memory use TOO_LARGE, address_of, cell_at, hides_more, is_union, move_elements, peek, poke, read_cells, read_text
 from julia.Characters use category, category_name, in_name, is_lower, is_upper, lower_case, operator, sign_break, starts_name, title_case, upper_case, width
 from julia.Bindings use binding, module_of_row, partition_row, restriction_row
 from julia.Globals use it_is, meaning, module_name, read_global
 from julia.Hash use object_id
 from julia.Rows use
-    Judge, can't_happen, complain, equal_types, int, letter_cells, new_text, no_row, not_yet, out_of_bounds, svec, type_error,
-    undefined_behavior, unit
+    Judge, can't_happen, complain, decimal, equal_types, int, letter_cells, new_text, no_row, not_yet, out_of_bounds, svec, tuple_of,
+    type_error, undefined_behavior, unit
 from julia.TypeRows use TYPE
 
 -- ---- Texts behind a pointer
@@ -127,12 +128,65 @@ offset_of D t i = elim (fields_placed D t) [
 
 -- ---- The rows. The type is the one that the program expects back
 
+-- `unsafe_wrap`: a Memory of type `t` over `n` elements that begin at a pointer. rc1 looks at the elements' type, the pointer and the size, in this order.
+-- Its text about the pointer has the address, so ours is another number.
+abbrev pub hexadecimal : ℕ → ℕ → Text → Text
+hexadecimal zero n x = x
+hexadecimal (suc k) n x = let y = or_else (nth (bytes "0123456789abcdef") (n % 16)) 48 ∷ x in cond (ltb n 16) y (hexadecimal k (n / 16) y)
+
+abbrev pub wrapped : Ty → Place → ℕ → ℕ → Do Val
+wrapped t p o n = do
+  D ← definitions
+  elim (element D t) [
+      none ↦ not_yet "unsafe_wrap of such elements"
+    | some e ↦ do
+        a ← address_of p o
+        let k = cond e.1.inline e.1.align 8
+        cond (is_union e.0) (complain K.ArgumentError (bytes "unsafe_wrap: unspecified layout for union element type"))
+          (cond (not (eqb (a % cond (ltb 16 k) 16 k) 0))
+            (complain K.ArgumentError (join (bytes "unsafe_wrap: pointer 0x") (hexadecimal 16 a (join (bytes " is not properly aligned to ") (join (decimal k) (bytes " bytes"))))))
+            (cond (ltb (n * stride e.1) (2 ^ 63 - 1) && ltb n (2 ^ 63 - 1)) (new_window t p o n) (complain K.ArgumentError TOO_LARGE)))
+    ]
+
+abbrev pub sizes_in : List Val → List ℕ
+sizes_in (bits t n ∷ vs) = n ∷ sizes_in vs
+sizes_in vs = []
+
+abbrev pub how_many : List ℕ → ℕ
+how_many [] = 1
+how_many (n ∷ ns) = n * how_many ns
+
+abbrev pub wrapped_array : Ty → Place → ℕ → List ℕ → Do Val
+wrapped_array t p o ns = elim (params t) [
+    typ u ∷ (bits b k ∷ _) ↦ cond (not (eqb k (len ns))) (complain K.ArgumentError (bytes "invalid Array dimensions"))
+      (cond (not (ltb (how_many ns) (2 ^ 63))) (complain K.ArgumentError (bytes "invalid Array dimensions: too large for system address width")) (do
+        m ← wrapped (memory_of u) p o (how_many ns)
+        over t u m))
+  | _ ↦ can't_happen "an array type without parameters"
+  ]
+  where
+    over : Ty → Ty → Val → Do Val
+    over t u (ref s m) = do
+      a ← new t (16 + 8 * len ns) (some (item (ref_type s) m 0) ∷ (some (tuple_of (all_of (len ns) K.Int64) (each int ns)) ∷ []))
+      give (ref t a)
+    over t u v = can't_happen "a Memory that is no object"
+
+-- What `malloc` gives: a Memory of bytes that only pointers know, with some cells to begin with. In C the rest is garbage, and here it's zeros.
+-- `free` does nothing. A program that reads what it has freed finds it as it was, where C leaves that open.
+abbrev pub c_memory : Ty → ℕ → List Cell → Do Val
+c_memory t n old = cond (ltb n (2 ^ 47))
+  (do r ← new (memory_of K.UInt8) n (join old (all_of (n - len old) (some (bits K.UInt8 0)))); give (ptr t (inside r) 0))
+  (give (ptr t nowhere 0))
+
 abbrev pub runtime : Foreign → Judge → ℕ → Ty → List Val → Do Val
 runtime N.jl_alloc_string J w t (bits u n ∷ []) = do
   r ← new K.String (n + 9) (letter_cells (all_of (suc n) 0))
   give (ref K.String r)
 runtime N.jl_string_to_genericmemory J w t (ref u r ∷ []) = do n ← elements r; new_window (memory_of K.UInt8) (inside r) 0 n
-runtime N.jl_ptr_to_genericmemory J w t (typ u ∷ ptr a p o ∷ (bits b n ∷ (_ ∷ []))) = new_window u p o n
+runtime N.jl_ptr_to_genericmemory J w t (typ u ∷ ptr a p o ∷ (bits b n ∷ (_ ∷ []))) = wrapped u p o n
+runtime N.jl_ptr_to_array_1d J w t (typ u ∷ ptr a p o ∷ (bits b n ∷ (_ ∷ []))) = wrapped_array u p o (n ∷ [])
+runtime N.jl_ptr_to_array J w t (typ u ∷ ptr a p o ∷ (struct b ns ∷ (_ ∷ []))) = wrapped_array u p o (sizes_in (given ns))
+runtime N.jl_set_precompile_field_replace J w t vs = give unit  -- only matters while a system image is written
 runtime N.jl_genericmemory_owner J w t (v ∷ []) = owner_row v
 runtime N.jl_genericmemory_to_string J w t (ref u r ∷ bits v n ∷ []) = string_of_memory r n
 runtime N.jl_pchar_to_string J w t (ptr u p o ∷ bits v n ∷ []) = do x ← bytes_at p o n; new_text x
@@ -140,6 +194,15 @@ runtime N.jl_cstr_to_string J w t (ptr u p o ∷ []) = do x ← text_at p o; new
 runtime N.jl_symbol_n J w t (ptr u p o ∷ bits v n ∷ []) = do
   x ← bytes_at p o n
   elim (first_byte 0 x 0) [ some i ↦ complain K.ArgumentError (bytes "Symbol name may not contain \\0") | none ↦ give (sym x) ]
+runtime N.malloc J w t (bits u n ∷ []) = c_memory t n []
+runtime N.calloc J w t (bits u n ∷ (bits v k ∷ [])) = c_memory t (n * k) []
+runtime N.realloc J w t (ptr a p o ∷ (bits u n ∷ [])) = elim p [
+    nowhere ↦ c_memory t n []
+  | inside r ↦ do m ← elements r; old ← read_cells r 0 (cond (ltb n m) n m); c_memory t n old
+  | _ ↦ undefined_behavior "realloc of what malloc didn't give"
+  ]
+runtime N.strdup J w t (ptr a p o ∷ []) = do x ← text_at p o; c_memory t (len x + 1) (letter_cells x)
+runtime N.free J w t (p ∷ []) = give unit
 runtime N.strlen J w t (ptr u p o ∷ []) = do x ← text_at p o; give (bits t (len x))
 runtime N.strcmp J w t (ptr u p o ∷ ptr v q i ∷ []) = do x ← text_at p o; y ← text_at q i; give (bits t (compared x y))
 runtime N.memset J w t (ptr u p o ∷ bits v c ∷ (bits z n ∷ [])) =

@@ -528,8 +528,8 @@ function run(watch, @nospecialize(f), args::Vector{Any}, w::UInt)
         run.main.storage = storage
         forget_tasks()
         P.ENTRIES.first = P.GENERATED.first = nothing       # each run starts with the prelude as new
-        P.ENTRIES.count = 0
-        P.GENSYMS.n = 0
+        P.ENTRIES.count = P.GENSYMS.n = P.IN_LOOP.n = 0
+        P.COLLECTOR.on = true
     end
 end
 

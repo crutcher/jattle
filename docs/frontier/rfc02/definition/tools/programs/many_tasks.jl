@@ -140,3 +140,58 @@ t064() = (ts = [Threads.@spawn(i^2) for i in 1:4]; sum(fetch, ts))
 mutable struct Counter; @atomic n::Int; end
 t065() = (c = Counter(0); @sync(for _ in 1:3; Threads.@spawn @atomic c.n += 1; end); (@atomic c.n))
 t066() = (l = Threads.SpinLock(); lock(l); a = trylock(l); unlock(l); (a, trylock(l)))
+
+# ---- several of these at once
+t071() = (t = @task yieldto(p, :from_t); p = current_task(); a = yieldto(t); (a, istaskdone(t)))
+function t072()
+    c = Channel{Int}(0); t = @async (try; take!(c); catch e; e isa InvalidStateException ? :closed : :other; end)
+    yield(); close(c)
+    fetch(t)
+end
+function t073()
+    outer = @async (inner = @async error("deep"); wait(inner))
+    e = try wait(outer) catch e; e end
+    (e isa TaskFailedException, e.task === outer, outer.result isa TaskFailedException, outer.result.task.result isa ErrorException)
+end
+function t074()
+    e = try @sync begin; @async error("a"); @async 1; @async error("b"); end catch e; e end
+    (e isa CompositeException, length(e), all(x -> x isa TaskFailedException, e))
+end
+function t075()
+    a, b = Channel{Int}(0), Channel{Int}(0)
+    @async for x in a; put!(b, x + 1); end
+    r = 0
+    for i in 1:3; put!(a, i); r += take!(b); end
+    close(a)
+    r
+end
+function t076()
+    function primes(n)
+        all = Channel{Int}(0)
+        @async (foreach(i -> put!(all, i), 2:12); close(all))
+        c, found = all, Int[]
+        for _ in 1:n
+            p = take!(c); push!(found, p)
+            let from = c, to = Channel{Int}(0)
+                @async (for x in from; x % p == 0 || put!(to, x); end; close(to))
+                c = to
+            end
+        end
+        found
+    end
+    (primes(4)...,)
+end
+t077() = (l = ReentrantLock(); n = Ref(0); @sync(for _ in 1:4; @async lock(l) do; m = n[]; yield(); n[] = m + 1; end; end); n[])
+t078() = (c = Channel{Int}(2); t = @async (for i in 1:4; put!(c, i); end; close(c)); (collect(c)..., istaskdone(t)))
+t079() = (t = @async throw(ArgumentError("x")); e = try fetch(t) catch e; e end; e.task.exception isa ArgumentError)
+t080() = (o = OncePerProcess{Int}(() -> 3); (o(), o()))
+t081() = (o = OncePerTask{Int}(() -> 4); (o(), fetch(@async o())))
+t082() = (ts = map(i -> (@async (yield(); i)), 1:3); waitall(ts); sum(fetch, ts))
+t083() = (ts = [@async(1), @async(wait(Condition()))]; (done, rest) = waitany(ts); (length(done), length(rest), done[1] === ts[1]))
+t084() = fails(() -> wait(@async wait(current_task())), TaskFailedException)
+t085() = (r = Ref(0); t = Task(() -> (r[] = 1; yield(); r[] = 2)); schedule(t); yield(); a = r[]; wait(t); (a, r[]))
+t086() = (x = Base.ScopedValues.ScopedValue(1); a = Base.ScopedValues.with(() -> fetch(@async x[]), x => 5); (a, x[]))
+t087() = (e = Base.Event(true); notify(e); wait(e); t = @async (wait(e); 1); yield(); a = istaskdone(t); notify(e); (a, fetch(t)))
+t088() = (c = Channel{Int}(1); t = @async (sleepless = 0; while !isready(c); sleepless += 1; yield(); end; take!(c)); yield(); yield(); put!(c, 8); fetch(t))
+t089() = (t = @async 1; wait(t); (t.sticky, t.donenotify === nothing, Base.istaskfailed(t)))
+t090() = (n = Ref(0); ts = [@async((yield(); n[] += i)) for i in 1:20]; foreach(wait, ts); n[])

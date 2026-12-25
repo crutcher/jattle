@@ -43,3 +43,18 @@ t032() = E(() -> Vector{Int}(undef, -1)), E(() -> Memory{Int}(undef, -1)), E(() 
 t033() = E(() -> fieldtype(P{Int}, 3)), E(() -> fieldtype(Int, 1)), fieldtype(P, 1), E(() -> fieldtype(Union{P{Int}, Ref{Int}}, 1))
 t034() = (Core.Intrinsics.shl_int(1, 64), Core.Intrinsics.ashr_int(-1, 200), Core.Intrinsics.lshr_int(-1, 64), 1 << 64, -1 >> 200)
 t035() = E(() -> div(typemin(Int), -1)), E(() -> div(1, 0)), E(() -> rem(1, 0)), rem(typemin(Int), -1), E(() -> Core.checked_neg(typemin(Int)))
+# memory from C
+struct P36; x::Float64; y::Int32; end
+t036() = (p = Libc.malloc(16); q = Ptr{Int}(p); unsafe_store!(q, 5); unsafe_store!(q, 7, 2); r = (unsafe_load(q), unsafe_load(q, 2)); Libc.free(p); r)
+t037() = (p = Ptr{UInt8}(Libc.calloc(4, 2)); z = sum(unsafe_load(p, i) for i in 1:8); unsafe_store!(p, 0x41); p = Ptr{UInt8}(Libc.realloc(p, 16)); s = unsafe_string(p, 1); Libc.free(p); (z, s == "A"))
+t038() = (p = Ptr{Int32}(Libc.malloc(12)); a = unsafe_wrap(Array, p, 3); fill!(a, Int32(7)); a[2] = 9; s = (sum(a), unsafe_load(p, 2)); Libc.free(p); s)
+t039() = (p = Ptr{P36}(Libc.malloc(2 * sizeof(P36))); unsafe_store!(p, P36(1.5, 2), 2); v = unsafe_load(p, 2); w = unsafe_load(Ptr{Int32}(p), 7); Libc.free(p); (v.x, v.y, w, p == C_NULL, Libc.malloc(typemax(Int)) == C_NULL))
+t040() = (p = Ptr{Int}(Libc.malloc(48)); a = unsafe_wrap(Array, p, (2, 3)); for i in 1:6; a[i] = i * i; end; s = (size(a), a[2, 3], unsafe_load(p, 6), length(unsafe_wrap(Array, p, 0))); Libc.free(p); s)
+t041() = (p = Ptr{Int}(Libc.malloc(16)); (E(() -> unsafe_wrap(Array, p + 1, 1)), E(() -> unsafe_wrap(Array, p, -1)), E(() -> unsafe_wrap(Array, Ptr{Union{Int8,Float64}}(p), 1)), E(() -> unsafe_wrap(Array, p, (2, -1)))))
+# types that rc1 has rules of their own for
+K42(x) = Core.TypeEq <: x, DataType <: x, UnionAll <: x, Core.TypeofBottom <: x
+t042() = K42(Type{Type{T}} where T), K42(Type{Type{T}} where T<:Integer), K42(Type{Type{T}} where T>:Int), K42(Type{Type{Int}}), K42(Type{T} where T)
+t043() = Tuple{Core.TypeEq,Int} <: (Tuple{Type{Type{T}},T} where T), Tuple{Int,Core.TypeEq} <: (Tuple{T,Type{Type{T}}} where T), Tuple{Core.TypeEq,Core.TypeEq} <: (Tuple{Type{Type{T}},Type{Type{T}}} where T)
+f44(d, A::AbstractArray{T}...) where T = @isdefined(T)
+g44(d, A::AbstractArray{T}...) where T = T
+t044() = f44(1), f44(1, [1]), g44(1, [1]), E(() -> g44(1))
