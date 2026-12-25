@@ -1,0 +1,235 @@
+-- Two evaluators over one step, with a heap that is collected (#1638). The shapes are Verne's
+-- (`eval/specs/EvalIr.antt`, `Process.antt`), cut down: a value is a number or a handle, a cell has one
+-- field, a body is a list of instructions with no jumps, and the innermost caller is at the head.
+--
+-- The heap only grows, as the spec's does. What a collection has reclaimed is beside it: `gone h` says
+-- that cell `h` is no longer held. A step reads `gone` and never changes it. A read or write of a cell
+-- that is gone ends the run as `lost`, which stands for whatever a freed cell would do.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+
+pub data Val : Type 0 where
+  num : ℕ → Val
+  ref : ℕ → Val
+
+-- Slots, globals and cells: item `i`, and 0 past the end; item `i` replaced; one more item at the end.
+abbrev pub at : List Val → ℕ → Val
+at [] i = num 0
+at (x ∷ xs) zero = x
+at (x ∷ xs) (suc i) = at xs i
+
+abbrev pub upd : List Val → ℕ → Val → List Val
+upd [] i v = []
+upd (x ∷ xs) zero v = v ∷ xs
+upd (x ∷ xs) (suc i) v = x ∷ upd xs i v
+
+abbrev pub push : List Val → Val → List Val
+push [] v = v ∷ []
+push (x ∷ xs) v = x ∷ push xs v
+
+abbrev pub size : List Val → ℕ
+size [] = 0
+size (x ∷ xs) = suc (size xs)
+
+pub record Proc : Type 0 where
+  pub globals : List Val
+  pub heap : List Val
+
+pub data Instr : Type 0 where
+  new : ℕ → ℕ → Instr          -- slot d = a new cell holding slot a
+  load : ℕ → ℕ → Instr         -- slot d = the cell at slot a
+  store : ℕ → ℕ → Instr        -- the cell at slot a = slot b
+  gload : ℕ → ℕ → Instr        -- slot d = global a
+  gstore : ℕ → ℕ → Instr       -- global a = slot b
+  call : ℕ → ℕ → ℕ → Instr     -- slot d = body b called with slot a
+  ret : ℕ → Instr              -- return slot a
+
+abbrev pub Prog : Type 0
+Prog = List (List Instr)
+
+abbrev pub Gone : Type 0
+Gone = ℕ → Bool
+
+abbrev pub never : Gone
+never h = false
+
+-- How a run ends: a value; a mistake of the program's; or a cell that a collection took.
+pub data End : Type 0 where
+  value : Val → End
+  fault : End
+  lost : End
+
+-- Where control goes after a step: `enter b fr d` is a call of body `b` in frame `fr`, for slot `d`.
+pub data Ctl : Type 0 where
+  next : Ctl
+  enter : ℕ → List Val → ℕ → Ctl
+  ends : End → Ctl
+
+abbrev pub first : Val → List Val
+first v = v ∷ num 0 ∷ num 0 ∷ num 0 ∷ []
+
+-- ---- The step, which both evaluators share
+
+abbrev pub with_heap : List Val → Proc → Proc
+with_heap h p = record { globals = Proc.globals p; heap = h }
+
+abbrev pub loaded : Gone → ℕ → Val → List Val → Proc → Ctl × List Val × Proc
+loaded g d (num n) fr p = (ends fault, fr, p)
+loaded g d (ref h) fr p = cond (g h) (ends lost, fr, p) (next, upd fr d (at (Proc.heap p) h), p)
+
+abbrev pub stored : Gone → Val → Val → List Val → Proc → Ctl × List Val × Proc
+stored g (num n) v fr p = (ends fault, fr, p)
+stored g (ref h) v fr p = cond (g h) (ends lost, fr, p) (next, fr, with_heap (upd (Proc.heap p) h v) p)
+
+abbrev pub step : Gone → Instr → List Val → Proc → Ctl × List Val × Proc
+step g (new d a) fr p = (next, upd fr d (ref (size (Proc.heap p))), with_heap (push (Proc.heap p) (at fr a)) p)
+step g (load d a) fr p = loaded g d (at fr a) fr p
+step g (store a b) fr p = stored g (at fr a) (at fr b) fr p
+step g (gload d a) fr p = (next, upd fr d (at (Proc.globals p) a), p)
+step g (gstore a b) fr p = (next, fr, record { globals = upd (Proc.globals p) a (at fr b); heap = Proc.heap p })
+step g (call d b a) fr p = (enter b (first (at fr a)) d, fr, p)
+step g (ret a) fr p = (ends (value (at fr a)), fr, p)
+
+abbrev pub nth {ℓ} : {A : Type ℓ} → List A → ℕ → Option A
+nth [] i = none
+nth (x ∷ xs) zero = some x
+nth (x ∷ xs) (suc i) = nth xs i
+
+-- Instruction `i` of body `k`, run; code that isn't there is a mistake.
+abbrev pub run_at : Gone → Option Instr → List Val → Proc → Ctl × List Val × Proc
+run_at g none fr p = (ends fault, fr, p)
+run_at g (some ins) fr p = step g ins fr p
+
+abbrev pub code : Prog → ℕ → ℕ → Option Instr
+code prog k i = elim (nth prog k) [ | none ↦ none | some body ↦ nth body i ]
+
+-- ---- The recursion: a caller waits on the host's stack
+
+abbrev pub Out : Type 0
+Out = End × Proc
+
+-- A callee's end, in its caller: the value goes in slot `d` and the caller goes on (`c`); any other end is
+-- the caller's too.
+abbrev pub back : (List Val → Proc → Option Out) → End → Proc → ℕ → List Val → Option Out
+back c (value v) p d fr = c (upd fr d v) p
+back c fault p d fr = some (fault, p)
+back c lost p d fr = some (lost, p)
+
+abbrev pub back? : (List Val → Proc → Option Out) → Option Out → ℕ → List Val → Option Out
+back? c none d fr = none
+back? c (some x) d fr = back c x.0 x.1 d fr
+
+abbrev pub rec_ctl : (ℕ → ℕ → List Val → Proc → Option Out) → ℕ → ℕ → Ctl → List Val → Proc → Option Out
+rec_ctl r k i next fr p = r k (suc i) fr p
+rec_ctl r k i (enter b fr2 d) fr p = back? (r k (suc i)) (r b 0 fr2 p) d fr
+rec_ctl r k i (ends e) fr p = some (e, p)
+
+-- Body `k` from instruction `i`, with `f` fuel, a callee's as its caller's; none when it runs out. `gone`
+-- is the same through the whole run: the recursion doesn't collect inside a call.
+abbrev pub rec : Gone → Prog → ℕ → ℕ → ℕ → List Val → Proc → Option Out
+rec g prog zero k i fr p = none
+rec g prog (suc f) k i fr p =
+  let o = run_at g (code prog k i) fr p in rec_ctl (rec g prog f) k i o.0 o.1 o.2
+
+-- ---- The machine: a caller waits in a list
+
+pub record Susp : Type 0 where
+  pub body : ℕ
+  pub pc : ℕ
+  pub frame : List Val
+  pub dest : ℕ
+
+pub record State : Type 0 where
+  pub body : ℕ
+  pub pc : ℕ
+  pub frame : List Val
+  pub proc : Proc
+  pub callers : List Susp
+
+-- An activation's end, with `cs` waiting: a value goes to the caller at the head, if there is one.
+abbrev pub settle : End → Proc → List Susp → State ⊎ Out
+settle (value v) p [] = inr (value v, p)
+settle (value v) p (c ∷ cs) =
+  inl (record { body = Susp.body c; pc = Susp.pc c; frame = upd (Susp.frame c) (Susp.dest c) v; proc = p; callers = cs })
+settle fault p cs = inr (fault, p)
+settle lost p cs = inr (lost, p)
+
+abbrev pub move_ctl : ℕ → ℕ → List Susp → Ctl → List Val → Proc → State ⊎ Out
+move_ctl k i cs next fr p = inl (record { body = k; pc = suc i; frame = fr; proc = p; callers = cs })
+move_ctl k i cs (enter b fr2 d) fr p =
+  inl (record { body = b; pc = 0; frame = fr2; proc = p; callers = record { body = k; pc = suc i; frame = fr; dest = d } ∷ cs })
+move_ctl k i cs (ends e) fr p = settle e p cs
+
+abbrev pub move : Gone → Prog → State → State ⊎ Out
+move g prog s =
+  let o = run_at g (code prog (State.body s) (State.pc s)) (State.frame s) (State.proc s) in
+  move_ctl (State.body s) (State.pc s) (State.callers s) o.0 o.1 o.2
+
+abbrev pub on : (State → State ⊎ Out) → State ⊎ Out → State ⊎ Out
+on k (inl s) = k s
+on k (inr x) = inr x
+
+-- `n` moves with no collection, as the spec's machine: where it is, or how it ended.
+abbrev pub go : Gone → Prog → ℕ → State → State ⊎ Out
+go g prog zero s = inl s
+go g prog (suc n) s = on (go g prog n) (move g prog s)
+
+-- One move for each of `gs`, each the cells gone after the collection before that move: the safe point
+-- is the head of the loop. Where nothing is collected, a `g` is the one before it.
+abbrev pub go_gc : Prog → List Gone → State → State ⊎ Out
+go_gc prog [] s = inl s
+go_gc prog (g ∷ gs) s = on (go_gc prog gs) (move g prog s)
+
+-- ---- The roots, and what a collector promises
+
+abbrev pub row : List (List Val) → ℕ → List Val
+row [] i = []
+row (xs ∷ xss) zero = xs
+row (xs ∷ xss) (suc i) = row xss i
+
+abbrev pub frames : List Susp → List (List Val)
+frames [] = []
+frames (c ∷ cs) = Susp.frame c ∷ frames cs
+
+-- **The roots:** the running frame, the globals, and every caller's frame.
+abbrev pub roots : State → List (List Val)
+roots s = State.frame s ∷ Proc.globals (State.proc s) ∷ frames (State.callers s)
+
+-- The planted bug: the callers' frames left out.
+abbrev pub roots_bug : State → List (List Val)
+roots_bug s = State.frame s ∷ Proc.globals (State.proc s) ∷ []
+
+-- Cells reached from `rs`: one that a root holds, or that a reached cell holds.
+pub data Reach (heap : List Val) (rs : List (List Val)) : ℕ → Type 0 where
+  root : (k i h : ℕ) → at (row rs k) i ≡ ref h → Reach heap rs h
+  field : (j h : ℕ) → Reach heap rs j → at heap j ≡ ref h → Reach heap rs h
+
+-- A value whose cell, if it has one, is held.
+abbrev pub Held : Gone → Val → Type 0
+Held g (num n) = Unit {0}
+Held g (ref h) = g h ≡ false
+
+abbrev pub AllHeld : Gone → List Val → Type 0
+AllHeld g xs = (i : ℕ) → Held g (at xs i)
+
+-- What a collection from `rs` promises of `g`, the cells gone after it: every cell reached is held; what a
+-- held cell holds is held; and only cells that were made are gone.
+pub record Collects (heap : List Val) (rs : List (List Val)) (g : Gone) : Type 0 where
+  pub keeps : (h : ℕ) → Reach heap rs h → g h ≡ false
+  pub closed : (h : ℕ) → g h ≡ false → Held g (at heap h)
+  pub made : (h : ℕ) → g h ≡ true → h < size heap
+
+abbrev pub then_allowed : (State → Type 0) → State ⊎ Out → Type 0
+then_allowed k (inl s) = k s
+then_allowed k (inr x) = Unit {0}
+
+-- Before each move, either nothing is collected and what is gone stays as it was (`g0`), or there is a
+-- collection from the roots `R` of the state it finds.
+abbrev pub Allowed : (State → List (List Val)) → Prog → Gone → List Gone → State → Type 0
+Allowed R prog g0 [] s = Unit {0}
+Allowed R prog g0 (g ∷ gs) s =
+  ((g ≡ g0) ⊎ Collects (Proc.heap (State.proc s)) (R s) g) × then_allowed (Allowed R prog g gs) (move g prog s)

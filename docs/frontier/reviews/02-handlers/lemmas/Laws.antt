@@ -1,0 +1,202 @@
+-- What the agreement alone doesn't say (#1637): both evaluators share `catch_in`, so a bug in it would be in
+-- both, and they would still agree.
+--
+-- - `catch-limit`, `limit-ends`: no handler takes a limit. It ends the run where it is met, under any
+--   callers, and the process (the trace, the exception stack) is as it was.
+-- - `catch-closes`: the handler that takes a throw is closed, before its block runs.
+-- - `mono`, `any-fuel`: a run that ends within its fuel ends the same with more, on either evaluator. So
+--   the two may spend fuel differently and still agree whenever both end.
+-- - `unwind-weight`: the machine's measure falls when callers are popped, so its run stays total.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌
+from native.List use length, get_elem?
+from native.Nat use le_refl
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+from Rattle.handlers.specs use
+    Exc, err, stack_overflow, unsupported, exhausted, catchable, Catchable, Dest, Code, Handler, Frame, Process, Machine,
+    entered, next, jump, returned, s_call, Step, done, stop, s_step, catch_in, Result, ok, thrown, out_of_fuel,
+    Program, returned_from, run_call, full_step, go_on, run_with, runner, Suspended, State, going, stopped, resumed,
+    with_excs, unwind, raised, at_code, out_of_calls
+from Rattle.handlers.specs.Lemmas.Agree use Reach, sim
+
+-- ---- Limits
+
+pub catch-limit : (y : Exc) (m : Machine) → catchable y ≡ false → catch_in y m ≡ none
+catch-limit (err n) m e = absurd (cc (e))
+catch-limit stack_overflow m e = refl
+catch-limit unsupported m e = refl
+catch-limit exhausted m e = refl
+
+unwind-limit : (y : Exc) (cs : List Suspended) (m : Machine) → catchable y ≡ false
+    → (m2 : Machine) × (unwind y cs m ≡ stopped (thrown y) m2) × (Machine.process m2 ≡ Machine.process m)
+unwind-limit y [] m e = (m, refl, refl)
+unwind-limit y (c ∷ cs) m e =
+  let h = unwind-limit y cs (resumed c m) e in
+  (h.0, rw (catch-limit y (resumed c m) e) h.1, h.2)
+
+-- **A limit ends the run there:** on the machine, whatever handlers its callers hold.
+pub limit-ends : (y : Exc) (k f : ℕ) (cs : List Suspended) (m : Machine) → catchable y ≡ false
+    → (m2 : Machine) × (raised y k f cs m ≡ stopped (thrown y) m2) × (Machine.process m2 ≡ Machine.process m)
+limit-ends y k f cs m e =
+  let h = unwind-limit y cs m e in
+  (h.0, rw (catch-limit y m e) h.1, h.2)
+
+-- The recursion, in each activation it passes through.
+pub limit-ends-rec : (rest : ℕ → Machine → Result × Machine) (i : ℕ) (y : Exc) (m : Machine) → catchable y ≡ false
+    → go_on rest i (stop y, m) ≡ (thrown y, m)
+limit-ends-rec rest i y m e = rw (catch-limit y m e) refl
+
+-- ---- A handler runs once
+
+-- What a catch leaves: the innermost handler gone, those below it as they were; its block, in the world of
+-- its `enter`; and the exception, one of Julia's, on top of the stack. The trace and the global stay.
+abbrev pub Closed : Exc → Machine → ℕ → Machine → Type 0
+Closed y m l m2 = (h : Handler) × (c : Catchable)
+  × (Frame.handlers (Machine.frame m) ≡ h ∷ Frame.handlers (Machine.frame m2))
+  × (l ≡ Handler.target h) × (Machine.world m2 ≡ Handler.world h) × (c.0 ≡ y)
+  × (Process.excs (Machine.process m2) ≡ c ∷ Process.excs (Machine.process m))
+  × (Process.trace (Machine.process m2) ≡ Process.trace (Machine.process m))
+  × (Process.global (Machine.process m2) ≡ Process.global (Machine.process m))
+
+pub catch-closes : (y : Exc) (m : Machine) (l : ℕ) (m2 : Machine) → catch_in y m ≡ some (l, m2) → Closed y m l m2
+catch-closes (err n) m l m2 e =
+  elim (Frame.handlers (Machine.frame m)) as (λ x. Frame.handlers (Machine.frame m) ≡ x → Closed (err n) m l m2) [
+    | [] ↦ λ eh. absurd (grind (e, eh))
+    | h ∷ hs ↦ λ eh.
+        let took : ℕ × Machine = (Handler.target h,
+            record { frame = record { values = Frame.values (Machine.frame m); handlers = hs };
+                     process = with_excs ((err n, refl) ∷ Process.excs (Machine.process m)) (Machine.process m); world = Handler.world h }) in
+        let taken : catch_in (err n) m ≡ some took = rw (eh) refl in
+        let same : took ≡ (l, m2) = cc (taken, e) in
+        subst (λ x. Closed (err n) m x.0 x.1) same (h, (err n, refl), eh, refl, refl, refl, refl, refl, refl)
+  ] refl
+catch-closes stack_overflow m l m2 e = absurd (cc (e))
+catch-closes unsupported m l m2 e = absurd (cc (e))
+catch-closes exhausted m l m2 e = absurd (cc (e))
+
+-- ---- Fuel
+
+abbrev pub Out : Result → Type 0
+Out r = out_of_calls r ≡ out_of_fuel
+
+out-or : (r : Result) → Out r ⊎ (Out r → ⊥)
+out-or (ok v) = inr (λ e. absurd (cc (e)))
+out-or (thrown (err n)) = inr (λ e. absurd (cc (e)))
+out-or (thrown stack_overflow) = inr (λ e. absurd (cc (e)))
+out-or (thrown unsupported) = inr (λ e. absurd (cc (e)))
+out-or (thrown exhausted) = inl refl
+out-or out_of_fuel = inl refl
+
+-- A callee out of fuel ends its caller so too. This is where `exhausted` mustn't be catchable.
+out-up : (rest : ℕ → Machine → Result × Machine) (i : ℕ) (d : Dest) (r : Result) (m2 m1 : Machine)
+    → Out r → Out (go_on rest i (returned_from d (r, m2) m1)).0
+out-up rest i d (ok v) m2 m1 e = absurd (cc (e))
+out-up rest i d (thrown (err n)) m2 m1 e = absurd (cc (e))
+out-up rest i d (thrown stack_overflow) m2 m1 e = absurd (cc (e))
+out-up rest i d (thrown unsupported) m2 m1 e = absurd (cc (e))
+out-up rest i d (thrown exhausted) m2 m1 e = refl
+out-up rest i d out_of_fuel m2 m1 e = refl
+
+abbrev pub MonoAt : ℕ → ℕ → Program → Type 0
+MonoAt k f p = (c : Code) (i : ℕ) (m : Machine) → (Out (run_with (runner p k) p c f i m).0 → ⊥)
+  → run_with (runner p k) p c (suc f) i m ≡ run_with (runner p k) p c f i m
+
+go-mono : (k f : ℕ) (p : Program) (rest : MonoAt k f p) (c : Code) (i : ℕ) (s : Step) (m : Machine)
+    → (Out (go_on (run_with (runner p k) p c f) i (s, m)).0 → ⊥)
+    → go_on (run_with (runner p k) p c (suc f)) i (s, m) ≡ go_on (run_with (runner p k) p c f) i (s, m)
+go-mono k f p rest c i (done next) m h = rest c (suc i) m h
+go-mono k f p rest c i (done (jump l)) m h = rest c l m h
+go-mono k f p rest c i (done (returned v)) m h = refl
+go-mono k f p rest c i (done (s_call b d)) m h = refl
+go-mono k f p rest c i (stop y) m h =
+  elim (catch_in y m) as (λ x. catch_in y m ≡ x → go_on (run_with (runner p k) p c (suc f)) i (stop y, m) ≡ go_on (run_with (runner p k) p c f) i (stop y, m)) [
+    | none ↦ λ e. rw (e) refl
+    | some z ↦ λ e. rw (e) (rest c z.0 z.1 (λ o. h (rw (e) o)))
+  ] refl
+
+call-mono : (k f : ℕ) (p : Program) (ih : (k2 : ℕ) → k ≡ suc k2 → MonoAt k2 f p) (rest : MonoAt k f p) (c : Code) (i b : ℕ) (d : Dest) (m : Machine)
+    → (Out (go_on (run_with (runner p k) p c f) i (run_call (runner p k f) p b d m)).0 → ⊥)
+    → go_on (run_with (runner p k) p c (suc f)) i (run_call (runner p k (suc f)) p b d m) ≡ go_on (run_with (runner p k) p c f) i (run_call (runner p k f) p b d m)
+unfolding runner
+call-mono zero f p ih rest c i b d m h =
+  let s = run_call (runner p zero f) p b d m in go-mono zero f p rest c i s.0 s.1 h
+call-mono (suc k2) f p ih rest c i b d m h =
+  elim (get_elem? p b) as (λ x. get_elem? p b ≡ x → go_on (run_with (runner p (suc k2)) p c (suc f)) i (run_call (runner p (suc k2) (suc f)) p b d m)
+      ≡ go_on (run_with (runner p (suc k2)) p c f) i (run_call (runner p (suc k2) f) p b d m)) [
+    | none ↦ λ e. rw (e) (go-mono (suc k2) f p rest c i (stop unsupported) m (λ o. h (rw (e) o)))
+    | some c2 ↦ λ e.
+        let rc = run_with (runner p k2) p c2 f 0 (entered m) in
+        let h2 : Out (go_on (run_with (runner p (suc k2)) p c f) i (returned_from d rc m)).0 → ⊥ = λ o. h (rw (e) o) in
+        elim (out-or rc.0) [
+          | inl o ↦ absurd (h2 (out-up (run_with (runner p (suc k2)) p c f) i d rc.0 rc.1 m o))
+          | inr fine ↦ let same = ih k2 refl c2 0 (entered m) fine in
+              let s = returned_from d rc m in
+              rw (e, same) (go-mono (suc k2) f p rest c i s.0 s.1 h2)
+        ]
+  ] refl
+
+step-mono : (k f : ℕ) (p : Program) (ih : (k2 : ℕ) → k ≡ suc k2 → MonoAt k2 f p) (rest : MonoAt k f p) (c : Code) (i : ℕ) (s : Step) (m : Machine)
+    → (Out (go_on (run_with (runner p k) p c f) i (full_step (runner p k f) p (s, m))).0 → ⊥)
+    → go_on (run_with (runner p k) p c (suc f)) i (full_step (runner p k (suc f)) p (s, m)) ≡ go_on (run_with (runner p k) p c f) i (full_step (runner p k f) p (s, m))
+step-mono k f p ih rest c i (done next) m h = go-mono k f p rest c i (done next) m h
+step-mono k f p ih rest c i (done (jump l)) m h = go-mono k f p rest c i (done (jump l)) m h
+step-mono k f p ih rest c i (done (returned v)) m h = refl
+step-mono k f p ih rest c i (done (s_call b d)) m h = call-mono k f p ih rest c i b d m h
+step-mono k f p ih rest c i (stop y) m h = go-mono k f p rest c i (stop y) m h
+
+mono-fuel : (p : Program) (k : ℕ) (ih : (k2 : ℕ) → k ≡ suc k2 → (f : ℕ) → MonoAt k2 f p) (f : ℕ) → MonoAt k f p
+mono-fuel p k ih zero c i m h = absurd (h refl)
+mono-fuel p k ih (suc f) c i m h =
+  elim (get_elem? c i) as (λ x. get_elem? c i ≡ x → run_with (runner p k) p c (suc (suc f)) i m ≡ run_with (runner p k) p c (suc f) i m) [
+    | none ↦ λ e. rw (e) refl
+    | some st ↦ λ e. rw (e) (step-mono k f p (λ k2 q. ih k2 q f) (mono-fuel p k ih f) c i (s_step i st m).0 (s_step i st m).1 (λ o. h (rw (e) o)))
+  ] refl
+
+-- **One more unit of fuel changes nothing** in a run that ended.
+pub mono : (p : Program) (k f : ℕ) → MonoAt k f p
+mono p zero f = mono-fuel p zero (λ k2 e. absurd (omega (e))) f
+mono p (suc k) f = mono-fuel p (suc k) (λ k2 e f2. subst (λ x. MonoAt x f2 p) (omega (e)) (mono p k f2)) f
+
+pub mono-any : (p : Program) (k f n : ℕ) (c : Code) (i : ℕ) (m : Machine) → (Out (run_with (runner p k) p c f i m).0 → ⊥)
+    → run_with (runner p k) p c (n + f) i m ≡ run_with (runner p k) p c f i m
+mono-any p k f zero c i m h = let z : 0 + f ≡ f = omega in ap (λ x. run_with (runner p k) p c x i m) z
+mono-any p k f (suc n) c i m h =
+  let r = mono-any p k f n c i m h in
+  let up : run_with (runner p k) p c (suc (n + f)) i m ≡ run_with (runner p k) p c (n + f) i m = mono p k (n + f) c i m (λ o. h (subst (λ x. Out x.0) r o)) in
+  let z : suc n + f ≡ suc (n + f) = omega in
+  ap (λ x. run_with (runner p k) p c x i m) z ∙ up ∙ r
+
+-- **The two agree up to fuel:** where the recursion ends with `f`, the machine given any more ends the same.
+pub any-fuel : (p : Program) (k f n kc : ℕ) (c : Code) (i : ℕ) (m : Machine) → get_elem? p kc ≡ some c
+    → (Out (run_with (runner p k) p c f i m).0 → ⊥)
+    → Reach k p (going (at_code kc i (n + f) m)) (run_with (runner p k) p c f i m)
+any-fuel p k f n kc c i m hc h = subst (λ R. Reach k p (going (at_code kc i (n + f) m)) R) (mono-any p k f n c i m h) (sim p k (n + f) kc c i m hc)
+
+-- ---- The machine's measure (`cost`, `waiting` and `weight`, as in `EvalIr.antt`)
+
+unfoldable pub cost : ℕ → ℕ → ℕ
+cost zero d = 1
+cost (suc f) zero = suc (cost f zero)
+cost (suc f) (suc d) = suc (cost f d + cost f (suc d))
+
+abbrev pub waiting : ℕ → List Suspended → ℕ
+waiting lim [] = 0
+waiting lim (c ∷ cs) = cost (Suspended.fuel c) (lim - length cs) + waiting lim cs
+
+abbrev pub weight : ℕ → State → ℕ
+weight lim s = cost (State.fuel s) (lim - length (State.callers s)) + waiting lim (State.callers s)
+
+-- Popping to a handler leaves no more to do than the callers had: less than the thrower's state, whose own
+-- `cost` is one at least.
+pub unwind-weight : (lim : ℕ) (y : Exc) (cs : List Suspended) (m : Machine) (s : State) → unwind y cs m ≡ going s → weight lim s ≤ waiting lim cs
+unwind-weight lim y [] m s e = absurd (cc (e))
+unwind-weight lim y (c ∷ cs) m s e =
+  elim (catch_in y (resumed c m)) as (λ x. catch_in y (resumed c m) ≡ x → weight lim s ≤ waiting lim (c ∷ cs)) [
+    | none ↦ λ n. let h = unwind-weight lim y cs (resumed c m) s (grind (e, n)) in omega (h)
+    | some z ↦ λ n.
+        let same : record { code = Suspended.code c; pc = z.0; fuel = Suspended.fuel c; m = z.1; callers = cs } ≡ s = grind (e, n) in
+        subst (λ x. weight lim x ≤ waiting lim (c ∷ cs)) same (le_refl _)
+  ] refl
