@@ -364,16 +364,17 @@ A checker whose every accepted statement is `Stable` (design on #2127). Its firs
 builtin calls: a row names a builtin, its arguments' types over `Int64`, `Bool`, `Float64` and
 `Nothing`, and the call's type, as Julia 1.14.0-rc1's `Base.return_types` gives it. `RowOk` says
 `eval`'s builtin agrees: on values of those types the call throws (never `StackOverflowError`) or gives
-a value of the row's type, and leaves Main's globals as they were. `table-ok` proves all 1140 rows, each
-by computing the call on symbolic payloads (`row-0` to `row-3`, by arity); the divisions split on a zero
+a value of the row's type, and leaves Main's globals as they were. `table-ok` proves all 2022 rows, each
+by computing the call on symbolic payloads (`row-0` to `row-4`, by arity); the divisions split on a zero
 divisor and on `typemin ÷ -1` first, `^` on a negative power, and `Bool(x)` on `x` being 0 or 1. `optype-ok`
 gives the row `optype_in` finds. The rows are `Base.return_types` itself, wherever it is one checked type
-(585 of them `tnone`: no method), as `tools/julia/check_coverage.jl rows` lists them: the arithmetic,
+(1306 of them `tnone`: no method), as `tools/julia/check_coverage.jl rows` lists them: the arithmetic,
 bitwise, shift and comparison operators, `^`, `mod`, `fld` and `cld` of none, one or two arguments over
 `Int64`, `Bool`, `Float64` and `Nothing`; `+`, `*`, the bitwise operators and the divisions of three
-numbers; unary `- ! ~`; the conversions `Float64`, `Int64` and `Bool` of none or one (but `Int64(::Float64)`,
+of those, and `+` and `*` of four numbers; unary `- ! ~`; the conversions `Float64`, `Int64` and `Bool` of
+none to three (but `Int64(::Float64)`,
 whose builtin the kernel can't yet split on a symbolic float); and `println`/`print` of up to three. A script
-quoted in the PRs that added them (#2149, #2178) wrote them. On 5280 sample calls Verne's binary printed what
+quoted in the PRs that added them (#2149, #2178) wrote them. On 10082 sample calls Verne's binary printed what
 Julia printed, but for 15 powers with a float or a negative literal exponent, which Verne refuses (a throw,
 which a row allows; #793, #940).
 
