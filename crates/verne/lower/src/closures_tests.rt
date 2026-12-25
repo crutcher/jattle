@@ -69,6 +69,12 @@ fn text(t: &str) -> String {
     s
 }
 
+/// The `MethodError` of an instance called (#1661): its type's text, the arguments, the closest
+/// candidates, and its name if it is an anonymous function's.
+fn not_callable_as(t: &[u8], vs: Vec<Value>, cs: Vec<(Vec<u8>, usize)>, f: &[u8]) -> Exception {
+    Exception::MethodInstance(t.to_vec(), vs, Box::new((cs, f.to_vec())))
+}
+
 fn printed(t: &[u8]) -> Option<(Run, Vec<u8>)> {
     Some((Run::returned(Value::Nothing), t.to_vec()))
 }
@@ -93,8 +99,15 @@ fn runs_closures() -> u8
         expect_that_pure!(log, ended(b"f = x -> (g = y -> y + 1; g(x) * 2)\nprintln(f(3))\n"), eq(printed(b"8\n")));
         // Typed parameters dispatch: a closure has one method, so a call of another type has none.
         expect_that_pure!(log, ended(b"f = (x::Int) -> x + 1\nprintln(f(1))\n"), eq(printed(b"2\n")));
-        // A closure called with the wrong number of arguments: Julia's `MethodError`, not shown yet.
-        expect_that_pure!(log, ended(b"f = x -> x\nf(1, 2)\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        // A closure called with the wrong number of arguments: Julia's `MethodError` (#1661), its type
+        // `var"#1#2"`, the closest candidate `(::var"#1#2")(::Any)` (defined at byte 4), and its name `#1`.
+        expect_that_pure!(log, ended(b"f = x -> x\nf(1, 2)\n"), eq(Some((Run::threw(not_callable_as(b"var\"#1#2\"",
+            [Value::Int(1), Value::Int(2)].to_vec(), [(b"(::var\"#1#2\")(::Any)".to_vec(), 4)].to_vec(), b"#1")), Vec::new()))));
+        // A local function's isn't supported: one of more than one method gets a type per method (#1732).
+        expect_that_pure!(log, ended(b"let\n  sq(z) = z * z\n  sq(1, 2)\nend\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        // An instance of a struct with no methods: not callable.
+        expect_that_pure!(log, ended(b"struct P end\nP()(1)\n"), eq(Some((Run::threw(not_callable_as(b"P",
+            [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
         // A closure that uses a variable of an enclosing scope: captures come in a later layer.
         expect_that_pure!(log, ended(b"let\n  a = 1\n  f = x -> x + a\n  f(1)\nend\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
         Ok(())

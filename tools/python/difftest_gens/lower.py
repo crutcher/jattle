@@ -122,9 +122,11 @@ def gen_closure_run_program(c):
     then calls of them, printed; and calls whose callee is an expression (#1659): a closure where it
     stands, a tuple's element, a call's result, a branch's value. Each closure's type is named from Main's counter, so the order of
     statements matters to the names, which print now and then (`println(f)`, its type, in a tuple). No
-    closure reads a variable of an enclosing scope (captures aren't lowered yet), and none is called with
-    arguments it has no method for (verne doesn't show that `MethodError` yet): `run` doesn't take
-    refusals."""
+    closure reads a variable of an enclosing scope (captures aren't lowered yet). Now and then the program
+    ends in a call that has no method (#1661): an anonymous function called with too many arguments or
+    one its typed parameter doesn't take, or a struct's instance called; `run` compares the exception by
+    its name, `MethodError`. A local function is never called so: verne refuses its `MethodError` (#1732),
+    and `run` doesn't take refusals."""
     small = lambda: b"%d" % c.draw(9)
 
     def body(params):
@@ -186,6 +188,15 @@ def gen_closure_run_program(c):
                          + small() + b"))")
         else:
             stmts.append(b"nest() = () -> z -> " + body([b"z"]) + b"\nprintln(nest()()(" + small() + b"))")
+    # A call with no method (#1661), which ends the run.
+    if c.draw(3) == 0:
+        k = c.draw(2)
+        if k == 0:
+            stmts.append(b"bad = x -> " + body([b"x"]) + b"\nbad(" + small() + b", " + small() + b")")
+        elif k == 1:
+            stmts.append(b"bad = (x::Int) -> " + body([b"x"]) + b"\nbad(" + small() + b".5)")
+        else:
+            stmts.append(b"struct Bad end\nBad()(" + small() + b")")
     stmts.append(b"nothing")
     return int.from_bytes(b"\n".join(stmts) + b"\n", "big")
 
