@@ -177,6 +177,12 @@ RATE_DAYS, RATE_MIN, RATE_MAX = 3, PER_ITERATION, 400
 HOURS_RANGE, LAYERS_RANGE = (8, 5000), (8, 1000)
 # How far back `actuals` and `calibration` look by default.
 ACTUAL_DAYS = 7
+# The most one claim span counts, in agent-hours (#2263). A span starts at its first commit when that
+# is earlier than the claim, and a branch that sat a day before its claim (#957: 24.3 h) would count
+# the wait as work; one such span inflates the hours budget alone, since layers count PRs. On
+# 2026-12-25 it changed #957 alone: the next longest actuals were 8.2 h (#744, over several spans,
+# none of them past the cap), 4.6 h and 4 h.
+ACTUAL_SPAN_CAP = 8
 # `sync --reset-iterations` rewrites the Iteration field to iterations of `RESET_DAYS` days from today,
 # at least `RESET_MIN` of them, titled `RESET_TITLE` and a number.
 RESET_DAYS, RESET_MIN, RESET_TITLE = 1, 14, "Day "
@@ -1041,7 +1047,8 @@ def actuals(records, first_commit=None, created=None):
     A claim's span starts at the earlier of its comment and its first commit (agents often claim
     after much of the work): `first_commit(prs, branch)` gives that, the earliest authored commit of
     the PRs the claim handed off, else of the branch the claim names, or None. The start is clamped
-    to no earlier than `created` (when the issue was filed, a datetime) and than the last span's end."""
+    to no earlier than `created` (when the issue was filed, a datetime) and than the last span's end.
+    Each span counts at most `ACTUAL_SPAN_CAP` hours."""
     hours, prs = 0.0, set()
     holder, spans, floor = None, 0, created
 
@@ -1055,7 +1062,7 @@ def actuals(records, first_commit=None, created=None):
                     start = first
             if floor and start < floor:
                 start = floor
-            hours += max(0.0, (holder["last"] - start).total_seconds() / 3600)
+            hours += min(ACTUAL_SPAN_CAP, max(0.0, (holder["last"] - start).total_seconds() / 3600))
             spans += 1
             floor = max(floor, holder["last"]) if floor else holder["last"]
 

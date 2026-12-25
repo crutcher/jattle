@@ -763,6 +763,8 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(schedule.actuals(recs, lambda prs, b: None)["hours"], 1.0)
         # Never before the issue was filed.
         self.assertEqual(schedule.actuals(recs, lambda prs, b: at(-10), created=at(-1))["hours"], 2.0)
+        # A day-old first commit counts at most ACTUAL_SPAN_CAP hours for the span.
+        self.assertEqual(schedule.actuals(recs, lambda prs, b: at(-23.3))["hours"], schedule.ACTUAL_SPAN_CAP)
         # The branch is asked for when the PRs give nothing.
         finder, saved = schedule.first_commit_finder({}), schedule.gh_read
         schedule.gh_read = lambda *args: "2026-12-19T22:00:00Z\n" if args[1].endswith("...crutcher/aaaaaa/x") else ""
@@ -776,6 +778,8 @@ class ScheduleTest(unittest.TestCase):
         recs += [self.record(3, 2, schedule.claim_line("released", "crutcher/aaaaaa")), self.record(4, 3, b),
                  self.record(5, 4, schedule.claim_line("handed off", "crutcher/bbbbbb", prs=[11]))]
         self.assertEqual(schedule.actuals(recs, lambda prs, b: at(-2))["hours"], 3.0 + 3.0)
+        # The cap is per span: each of two long spans counts it.
+        self.assertEqual(schedule.actuals(recs, lambda prs, b: at(-30))["hours"], schedule.ACTUAL_SPAN_CAP + 3.0)
 
     def test_actuals_backfill_the_closed_issues_and_write_only_what_changes(self):
         recent = self.closed_ago(24)
