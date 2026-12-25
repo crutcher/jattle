@@ -566,7 +566,7 @@ unary o name a = cond (is_fixed a) (fixed_unary o name a) (
   cond (eqb o 2) (elim (as_int a) [ | some x ↦ ok (int (i.neg x)) | none ↦ elim a [ | float x ↦ ok (float (f.fneg x)) | other ↦ thrown (method_error name []) ] ]) (
   cond (eqb o 3) (elim (as_int a) [ | some x ↦ ok a | none ↦ cond (is_float a) (ok a) (thrown (method_error name [])) ]) (
   cond (eqb o 9 || eqb o 10 || eqb o 11) (elim (as_int a) [ | some x ↦ ok a | none ↦ thrown (method_error name []) ]) (
-  cond (eqb o 23) (elim a [ | bool b ↦ ok (bool (not b)) | other ↦ thrown (method_error name []) ]) (
+  cond (eqb o 23) (elim a [ | bool b ↦ ok (bool (not b)) | function d n ↦ thrown unsupported | other ↦ thrown (method_error name []) ]) (
   cond (eqb o 24) (elim a [ | bool b ↦ ok (bool (not b)) | int w ↦ ok (int (i.bnot w)) | other ↦ thrown (method_error name []) ]) (
   cond (leb 28 o && leb o 30) (convert o name a) (
   cond (leb 15 o && leb o 21) (thrown unsupported) (thrown (method_error name []))))))))))
@@ -768,7 +768,7 @@ rebound c ks o = o
 -- takes only `Int64` indices (another is Julia's `ArgumentError`, unsupported), the first in range;
 -- a number takes integers, each `1`, and none; a tuple or `nothing` takes exactly one.
 abbrev pub index_many : List ℕ → Value → List Value → Outcome
-index_many name (range a z) [] = thrown (bounds_error (range a z) [])
+index_many name (range a z) [] = cond (eqb a z) (ok (int a)) (thrown (bounds_error (range a z) []))
 index_many name (range a z) (int w ∷ rest) =
   cond (all_int rest) (cond (all_one rest) (rebound (range a z) (int w ∷ words rest) (range_at a z w)) (thrown (bounds_error (range a z) (int w ∷ words rest))))
     (thrown unsupported)
@@ -1358,12 +1358,95 @@ abbrev pub text_refusing : List ℕ → List Value → Bool
 text_refusing name vs = not (text_op (op_of name) || concat_call (op_of name) vs || text_shape (op_of name) vs || bm.foreign_call (op_of name) vs)
   && texts_in vs
 
--- What a call refuses before running (#740, #744).
+-- Whether a value is of a kind Base's methods for a number don't take (#2057): a function, a type, a
+-- struct's instance (mutable or not) or a symbol. A number is its own one element (`5[1]`, `first(5)`,
+-- `for x in 5`), and these operations answer so for whatever they don't know; Julia has no method for
+-- one of these kinds.
+abbrev pub unscalar : Value → Bool
+unscalar (function d n) = true
+unscalar (typ h s) = true
+unscalar (instance d n t) = true
+unscalar (symbol s) = true
+unscalar (ref d c n) = true
+unscalar other = false
+
+-- The operations that treat a value they don't know as a number (#2057): `length` (32), `getindex` (33),
+-- `indexed_iterate` (35), and `first`, `last`, `iterate`, `lastindex` and `firstindex` (37 to 41).
+abbrev pub scalar_op : ℕ → Bool
+scalar_op o = eqb o 32 || eqb o 33 || eqb o 35 || (leb 37 o && leb o 41)
+
+-- A call of one of them on such a value first (#2057): Julia has no method, and `fill` reports it as
+-- Julia does (`first(x)` as `iterate(x)`, …).
+-- Written operation first, so that a call of any other operation computes without its arguments.
+abbrev pub head_unscalar : List Value → Bool
+head_unscalar [] = false
+head_unscalar (v ∷ vs) = unscalar v
+
+abbrev pub no_scalar : ℕ → List Value → Bool
+no_scalar o vs = scalar_op o && head_unscalar vs
+
+-- A value's kind, for `kind_refusing` (#2057): a range 1, a function 2, a type 3, a symbol 4, an integer of
+-- another width than `Int64`'s 5, anything else 0. It never reads a number's value, so a call of a
+-- symbolic number still computes (`Claims.eval-is`).
+abbrev pub arg_kind : Value → ℕ
+arg_kind (range a z) = 1
+arg_kind (function d n) = 2
+arg_kind (typ h s) = 3
+arg_kind (symbol s) = 4
+arg_kind (fixed k w) = 5
+arg_kind other = 0
+
+-- The kinds of a call's first three arguments, 9 where there is none.
+abbrev pub kind0 : List Value → ℕ
+kind0 [] = 9
+kind0 (a ∷ vs) = arg_kind a
+
+abbrev pub kind1 : List Value → ℕ
+kind1 (a ∷ b ∷ vs) = arg_kind b
+kind1 other = 9
+
+abbrev pub kind2 : List Value → ℕ
+kind2 (a ∷ b ∷ c ∷ vs) = arg_kind c
+kind2 other = 9
+
+-- Whether no argument is a range.
+abbrev pub no_range : List Value → Bool
+no_range [] = true
+no_range (range a z ∷ vs) = false
+no_range (v ∷ vs) = no_range vs
+
+-- Whether a call's second argument is a negative `Int64`.
+abbrev pub negative_count : List Value → Bool
+negative_count (a ∷ int w ∷ vs) = i.less w 0
+negative_count other = false
+
+-- Calls Julia has a method for (or an error of its own) that the operations here would answer with a
+-- `MethodError`, or wrongly (#2057): refused, until each is built. Written operation first, so that a call
+-- of any other operation computes without its arguments.
+-- - an index, a count or a state that is an integer of another width (`x[0x01]`, `first(r, 0x01)`);
+-- - `T[…]`, a `Vector{T}` (#2061);
+-- - `first(x, n)` and `last(x, n)` of a negative `n`, an `ArgumentError`;
+-- - `rem(x, T)`, `x % T` and `mod(x, T)`, a conversion;
+-- - `-`, `/` and `mod` with a range (`r / 2`, `-r`, `mod(x, r)`), and `+` and `*` with one among any
+--   number of arguments (`r * 2`, `1 + 2 + r`);
+-- - `<`, `<=`, `>` and `>=` of two symbols.
+abbrev pub kind_refusing : ℕ → List Value → Bool
+kind_refusing o vs =
+  (scalar_op o && (eqb (kind1 vs) 5 || eqb (kind2 vs) 5))
+  || (eqb o 33 && eqb (kind0 vs) 3)
+  || ((eqb o 37 || eqb o 38) && negative_count vs)
+  || ((eqb o 5 || eqb o 6) && eqb (kind1 vs) 3)
+  || ((eqb o 2 || eqb o 6 || eqb o 27) && (eqb (kind0 vs) 1 || eqb (kind1 vs) 1))
+  || ((eqb o 1 || eqb o 3) && not (no_range vs))
+  || ((leb 17 o && leb o 20) && eqb (kind0 vs) 4 && eqb (kind1 vs) 4)
+
+-- What a call refuses before running (#740, #744, #2057).
 abbrev pub refusing : List ℕ → List Value → Bool
-refusing name vs = print_refusing name vs || text_refusing name vs
+refusing name vs = kind_refusing (op_of name) vs || print_refusing name vs || text_refusing name vs
 
 abbrev pub call_full : List ℕ → List Value → Outcome
-call_full name vs = cond (refusing name vs) (thrown unsupported) (fill (op_of name) vs (call name vs))
+call_full name vs = cond (refusing name vs) (thrown unsupported)
+  (fill (op_of name) vs (cond (no_scalar (op_of name) vs) (thrown (method_error name [])) (call name vs)))
 
 -- And the bytes it prints.
 unfoldable pub printed_raw : List ℕ → List Value → List ℕ

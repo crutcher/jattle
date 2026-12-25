@@ -23,7 +23,15 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
       `NAMES`, which the driver's `name` lists in the same order.
     - The call takes the first `n` values (at most three).
     - Each value is a tag and a word: `0` an `Int64` (the word), `1` a `Bool` (the word's low bit),
-      `2` `nothing`, `3` a `Float64` (the word's bits).
+      `2` `nothing`, `3` a `Float64` (the word's bits), `4` to `12` an integer of another width
+      (#1645: `UInt8`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32`, `UInt64`, `Int128`, `UInt128`, the
+      word cut or extended to it).
+    - Kinds that are no numbers (#2057): `13` the symbol `:s`, `14` the type `Int64`, `15` the tuple
+      `(w, isodd(w))`, `16` the range `1:(w % 4)`, `17` an instance of a struct without fields
+      (`DifftestS()`), `18` a function (`difftest_f`).
+  - `seq k n t1 v1 t2 v2 t3 v3` (#2057): a `call` line whose `k` is among `eval.jl`'s `SEQ_NAMES` (the
+    driver's `seq_name`): `length`, `getindex`, `first`, `last`, `iterate`, `lastindex`, `firstindex`,
+    which `call`'s names (the table's `fuzz` rows) leave out.
   - `str k n a1 a2 a3`, each word in hex (#2120): string builtin `k`, its index in `eval.jl`'s `STR_NAMES`
     (the driver's `str_name`), on the first `n` arguments. An argument's first hex digit is its kind and
     the rest its payload: `1` an `Int64` (16 digits), `2` a `String` (its bytes as hex pairs, so zero
