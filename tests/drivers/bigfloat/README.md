@@ -54,12 +54,14 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
   through it and through Julia's oracle ([`tools/julia/difftest/oracle.jl`](../../../tools/julia/difftest/oracle.jl),
   with [`tools/julia/difftest/bigfloat.jl`](../../../tools/julia/difftest/bigfloat.jl)), and reports each
   difference, shrunk. Exponents are drawn small, near a precision's width, and near MPFR's exponent
-  range. There is no regressions file yet; `--save` starts one in `tests/difftest/bigfloat/`.
+  range. Each run replays the regressions in
+  [`tests/difftest/bigfloat/regressions.txt`](../../difftest/bigfloat/regressions.txt) first; `--save` adds new ones.
 - **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
   `crates/math/bigfloat/`, `tools/typescript/src/difftest.ts` or its oracle (`tools/julia/difftest/`) changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`)
   isn't on the PATH ([PITFALLS.md](../../../docs/PITFALLS.md)).
-- **The operation tables:** `tools/python/difftest_test.py` checks that the operations this driver names
-  are those of `difftest.py` and of `bigfloat.jl`.
+- **The operation tables:** `tools/typescript/src/difftest_gens.test.ts` checks that the operations this
+  driver names are those of
+  [`tools/typescript/lib/difftest_gens/bigfloat.ts`](../../../tools/typescript/lib/difftest_gens/bigfloat.ts)'s `CRATE` and of `bigfloat.jl`.
 
 ## What the differential test covers
 
