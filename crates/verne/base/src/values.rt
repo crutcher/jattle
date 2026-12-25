@@ -35,6 +35,13 @@ pub enum Value {
     /// A mutable struct's instance (#740): its type's declaration, its cell in the process's heap, and
     /// its type's name, boxed (`specs.ref`). `===` by the cell.
     Ref(u32, u32, Box<Vec<u8>>),
+    /// A `String` (#744): its bytes, any bytes, boxed as `Symbol`'s name is (`specs.str`). Code outside
+    /// `base` makes one with `string` and reads it with `str_bytes`, so that M8 can move the bytes to its
+    /// heap (RFC 09). Immutable, so a copy is the same string: Julia doesn't tell them apart.
+    Str(Box<Vec<u8>>),
+    /// A `Char` (#744): its bytes left-aligned in 32 bits, cut at the width `utf8::decode` gives, invalid
+    /// and overlong ones kept: Julia's own layout (`specs.chr`), never a code point.
+    Char(u32),
 }
 
 impl Model for Value {
@@ -50,6 +57,8 @@ impl Model for Value {
     ghost Instance = { specs.instance };
     ghost Symbol = { specs.symbol };
     ghost Ref = { specs.ref };
+    ghost Str = { specs.str };
+    ghost Char = { specs.chr };
 }
 
 /// A copy (proved equal to the original). Written, since Rattle derives no `Clone` for a type that
@@ -71,6 +80,8 @@ impl Clone for Value {
             Value::Instance(d, n, t) => Value::Instance(*d, Box::new(n.as_ref().clone()), Box::new(t.as_ref().clone())),
             Value::Symbol(x) => Value::Symbol(Box::new(x.as_ref().clone())),
             Value::Ref(d, c, n) => Value::Ref(*d, *c, Box::new(n.as_ref().clone())),
+            Value::Str(x) => Value::Str(Box::new(x.as_ref().clone())),
+            Value::Char(c) => Value::Char(*c),
         }
     }
 }
@@ -360,6 +371,8 @@ pub fn type_of(v: &Value, out: &mut Vec<u8>)
         Value::Instance(_, n, _) => out.extend_from_slice(n),
         Value::Symbol(_) => out.extend_from_slice(b"Symbol"),
         Value::Ref(_, _, n) => out.extend_from_slice(n),
+        Value::Str(_) => out.extend_from_slice(b"String"),
+        Value::Char(_) => out.extend_from_slice(b"Char"),
         Value::Tuple(xs) => {
             out.extend_from_slice(b"Tuple{");
             let mut i = 0;
@@ -392,6 +405,24 @@ pub fn same_bytes(a: &[u8], b: &[u8]) -> bool
     true
 }
 
+/// A `String` of `bytes` (`specs.str`, #744). With `str_bytes`, the one way code outside `base` makes and
+/// reads a string, so that M8 can move the bytes to its heap.
+pub fn string(bytes: Vec<u8>) -> Value
+    ensures { result ≡ specs.str bytes }
+{
+    Value::Str(Box::new(bytes))
+}
+
+/// A string's bytes, or nothing for any other value (`specs.str_of`, #744).
+pub fn str_bytes(v: &Value) -> Option<&[u8]>
+    ensures { specs.str_of v.now ≡ elim result [ | None ↦ None | Some r ↦ Some r.now ] }
+{
+    match v {
+        Value::Str(x) => Some(x),
+        _ => None,
+    }
+}
+
 /// Whether two values are the same as Julia's `===` sees them: the same type, and the same word, the
 /// same bits for floats (so a NaN is itself, and `0.0` isn't `-0.0`), or the same `Bool`.
 pub fn same(a: &Value, b: &Value) -> bool
@@ -408,6 +439,9 @@ pub fn same(a: &Value, b: &Value) -> bool
         (Value::Instance(d, _, t), Value::Instance(e, _, u)) => (*d == *e) & same(t, u),
         (Value::Symbol(x), Value::Symbol(y)) => same_bytes(x, y),
         (Value::Ref(_, c, _), Value::Ref(_, k, _)) => *c == *k,
+        // A string by its bytes, as Julia's `===` compares two `String`s (#744).
+        (Value::Str(x), Value::Str(y)) => same_bytes(x, y),
+        (Value::Char(x), Value::Char(y)) => *x == *y,
         (Value::Tuple(xs), Value::Tuple(ys)) => {
             if xs.len() != ys.len() {
                 return false;
@@ -476,6 +510,16 @@ fn show_value(v: &Value, out: &mut Text) {
             out.push(n);
             out.push(b"@cell ");
             out.push_hex(*c as u64);
+        }
+        Value::Str(x) => {
+            out.push(b"String(");
+            out.push(x);
+            out.push_byte(b')');
+        }
+        Value::Char(c) => {
+            out.push(b"Char(0x");
+            out.push_hex(*c as u64);
+            out.push_byte(b')');
         }
         Value::Tuple(xs) => {
             out.push(b"Tuple(");

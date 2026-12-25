@@ -127,9 +127,10 @@ The whole cycle, with every per-event and periodic duty, is [docs/META_CYCLE.md]
   `tools/shell/presubmit.sh` on the top. `git fetch --prune` first if `submit` reports stale info.
 - **When a feature lands**, grep `tests/conformance/unsupported/` for programs that use it (spill
   022): one that Verne now runs fails the check until it moves to `run/` with Julia's output.
-- **What Verne can't run yet** (spill 026): string literals (M10), closures, and keyword methods. Probe
-  with numbers, tuples, ranges and `print`/`println` of those, or a probe stops at "not supported by
-  verne yet".
+- **What Verne can't run yet** (spill 026): closures, keyword methods, and strings past literals: a
+  string or `Char` prints, shows and meets `==` and `===` (#744), but any other operation on one
+  (`*`, interpolation, `length`, indexing) is refused. Probe with numbers, tuples, ranges, string
+  literals and `print`/`println` of those, or a probe stops at "not supported by verne yet".
 - To stop a runaway process, `tools/shell/stop.sh NAME` (or `-f PATTERN`), never `pkill -f`, which
   kills the shell that runs it.
 - Before committing, `tools/shell/presubmit.sh --static` (about ten seconds): the READMEs' baseline, ledgers,
