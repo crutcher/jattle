@@ -13,7 +13,7 @@ from native.List use length, get_elem?, get_or, set, replicate, take, drop
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
-from Rattle.base.specs use Value, ref, bool, function, typ, int, float, nothing, tuple, range, of_list, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, method_error, method_ambiguity, method_candidates, type_error_in
+from Rattle.base.specs use Value, ref, bool, function, typ, instance, int, float, nothing, tuple, range, of_list, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, method_error, method_ambiguity, method_candidates, type_error_in
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 use Rattle.limits.specs as lim
@@ -167,6 +167,9 @@ abbrev pub fn_of : Value → Option ℕ
 fn_of (function d n) = some d
 -- A type, called (#740): its handle; `apply` dispatches on `Tuple{Type{T}, …}` as on any callee's type.
 fn_of (typ h n) = some h
+-- An instance, called (#1578): a closure's, whose type has a method (`define_method` with no name); `apply`
+-- dispatches on `Tuple{T, …}`, `T` its type.
+fn_of (instance d n t) = some d
 fn_of other = none
 
 abbrev pub fn_name : Value → List ℕ
@@ -178,6 +181,12 @@ fn_name other = []
 abbrev pub is_typ : Value → Bool
 is_typ (typ h n) = true
 is_typ other = false
+
+-- Whether a callee is an instance (#1578): Julia's `MethodError` for one, `no method matching (::T)(…)`,
+-- isn't shown yet.
+abbrev pub is_inst : Value → Bool
+is_inst (instance d n t) = true
+is_inst other = false
 
 -- Whether Julia may have constructors that Verne lacks for a type with this node (#1052), so that finding
 -- none here says nothing of Julia's: a builtin's own (`Integer(1)`), but for `Any` and `Function`, which have
@@ -270,11 +279,11 @@ s_apply bs dl fv vs m =
             ]
           | NoMethod ↦
               let cs = cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct in
-              cond (is_typ fv && lacks_ctors ty.0 (pr.Defs.decls defs) dl (eqb (length cs) 0)) (stop unsupported, m2)
+              cond (is_inst fv || (is_typ fv && lacks_ctors ty.0 (pr.Defs.decls defs) dl (eqb (length cs) 0))) (stop unsupported, m2)
                 (stop (method_candidates (fn_name fv) vs cs (is_typ fv)), m2)
-          | Ambiguous a ↦
-              let r = am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) a in
-              (stop (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (pr.set_defs (d.with_store r.0 defs) p) m)
+          | Ambiguous a ↦ cond (is_inst fv) (stop unsupported, m2)
+              (let r = am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) a in
+               (stop (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (pr.set_defs (d.with_store r.0 defs) p) m))
         ])
         (stop unsupported, m2)
   ]
@@ -417,14 +426,25 @@ define_vals dl vs b va m = zoom machine_process (λ p.
 abbrev pub isva_at : Option (List CodeInfo) → ℕ → Bool
 isva_at bs b = elim (get_elem? (prog_bodies bs) b) [ | some ci ↦ CodeInfo.isva ci | none ↦ false ]
 
+-- A method whose callee's type is the first of the values (#1578): `Tuple{T, ts…}`, for a closure's type
+-- `T`, a declared type. Any other first value isn't supported.
+abbrev pub define_typed : List Value → ℕ → Bool → MS Machine Control
+define_typed (typ h n ∷ vs) b va m = elim (get_elem? (pr.Defs.store (Process.defs (Machine.process m))) h) [
+  | some (Nominal dl) ↦ define_vals (Nominal dl) vs b va m
+  | some other ↦ (stop unsupported, m)
+  | none ↦ (stop unsupported, m)
+]
+define_typed other b va m = (stop unsupported, m)
+
 -- `define_method f ts b`: a method of the function `f`, its arguments' types read from `ts`, the last
--- the rest's if the body is `isva`, `va`.
+-- the rest's if the body is `isva`, `va`. With no name (Julia's `nothing`, #1578), the first of `ts` is the
+-- callee's type, as JuliaLowering defines a closure's method.
 abbrev pub define_m : CodeInfo → List ℕ → List Operand → ℕ → Bool → MS Machine Control
-define_m ci f ts b va m =
-  elim (d.callee_node (pr.Defs.store (Process.defs (Machine.process m))) (find f (Process.globals (Machine.process m)))) [
+define_m ci f ts b va m = cond (eqb (length f) 0) (bind (traverse (read_m ci) ts) (λ vs. define_typed vs b va) m)
+  (elim (d.callee_node (pr.Defs.store (Process.defs (Machine.process m))) (find f (Process.globals (Machine.process m)))) [
     | some c ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals c vs b va) m
     | none ↦ (stop unsupported, m)
-  ]
+  ])
 
 -- A new type `t` (#740), declared by `dc`: its declaration added, its node interned, and the name bound
 -- to it as a constant. Past a 32-bit declaration index nothing changes; past a 32-bit handle the name
