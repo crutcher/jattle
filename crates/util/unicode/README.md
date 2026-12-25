@@ -5,7 +5,7 @@ Julia's character properties, generated from the reference Julia (1.14.0-rc1: ut
 from 0, and the run's value. `lookup` finds a code point's run by binary search, and is proved once, for
 any sorted table, to give what a linear scan of the runs gives (`specs.Runs.run_value`). Each table then
 proves that it is sorted by computation, at the call. It came out of RFC 09 (#924, draft PR #1065, by
-napes): the first table was `isprint`'s, moved out of `lexer` so that `syntax`'s `repr` and, later, `base`'s don't
+napes; [ADR 0009](../../../adr/0009-foreign-surface/README.md) makes this crate the home of every Unicode table): the first table was `isprint`'s, moved out of `lexer` so that `syntax`'s `repr` and, later, `base`'s don't
 depend on the lexer for it; since #1758 `is_print` reads the category table instead, as Julia defines it. A util crate may not depend on `verne/`, so it owns its linear spec. The
 second is the grapheme cluster break properties (#42), with Julia's `isgraphemebreak!` on top: utf8proc's
 stateful machine, step for step, proved to break where UAX #29's rules do. The third piece is no table:

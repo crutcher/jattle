@@ -595,7 +595,7 @@ two lowering gaps #2081 and #2082, which the Base inventory ranks high for their
 - **The stream's type is observable.** `typeof(stdout)` depends on where output goes (§1.3). The
   conformance harness pipes output, so the reference answer is `Base.PipeEndpoint`. That makes it a
   Profile output under `fidelity.md`'s classes, and X1 records it there.
-- **Strings on the heap.** RFC 09 (#924) settles `Char`'s layout and one Unicode crate. A `String`
+- **Strings on the heap.** RFC 09 (#924), adopted as [ADR 0009](../../adr/0009-foreign-surface/README.md), settles `Char`'s layout and one Unicode crate. A `String`
   value in Verne is immutable and compared by bytes (§3). `IOBuffer` (X2) is the first mutable byte
   container. Its heap cell and `Dict`'s (#1999's C8) face the same choice, a new cell kind or a
   `Value` variant, and the two should agree.
