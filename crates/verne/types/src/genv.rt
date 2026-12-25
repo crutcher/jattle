@@ -1,0 +1,381 @@
+//! The variables specificity opens (#1233 layer 3a, `specs/GEnv.antt`): the environment of Julia
+//! 1.14.0-rc1's `type_morespecific_`, after the RFC 05 model. `open_all` opens a binder, its variable
+//! made `Free id` for the next `id`, and keeps how often the body uses it, up to 2 (`count_occurs`);
+//! `wrapped` puts the binders back as Julia's `UnionAll` makes them; `sub_env` and `eq_env` ask `<:` of
+//! wrapped terms through `grefute::sub_open`, `None` where it gives up.
+
+use crate::gnodes::closed_id;
+use crate::grefute::sub_open;
+use crate::gsets::Verdict;
+use crate::gstore::{open_body, put_g, union_all, GArg, GNode};
+use crate::nodes::{is_any, is_bottom};
+use crate::{Decl, Node};
+
+ghost { use Rattle.types.specs.GEnv as se };
+ghost { use Rattle.types.specs.GStore as sgst };
+ghost { from Prim.Native.Nat use ◌^◌ };
+
+/// An opened variable: its name and bounds (open store handles), and how often its body uses it, up
+/// to 2. Its place in the environment is its `Free` id.
+#[derive(Drop)]
+pub struct Opened {
+    pub name: Vec<u8>,
+    pub lb: u32,
+    pub ub: u32,
+    pub count: usize,
+}
+
+/// The steps `count_occurs` takes at most (`se.count_fuel`).
+pub const COUNT_FUEL: usize = 65536;
+
+// ---- How often a variable occurs, up to 2
+
+/// `a + b`, up to 2 (`se.add2`).
+fn add2(a: usize, b: usize) -> usize
+    ensures { result ≡ se.add2 a b }
+{
+    if a >= 2 {
+        return 2;
+    }
+    if b >= 2 {
+        return 2;
+    }
+    if a + b < 2 { a + b } else { 2 }
+}
+
+/// The larger (`se.max2`).
+fn max2(a: usize, b: usize) -> usize
+    ensures { result ≡ se.max2 a b }
+{
+    if a < b { b } else { a }
+}
+
+/// How often `Free id` occurs in handle `h`, up to 2, in at most `f` steps (`se.count_occurs`).
+pub fn count_occurs(f: usize, g: &[GNode], id: u32, h: u32) -> usize
+    ensures { result ≡ se.count_occurs f g.now id h }
+{
+    if f == 0 {
+        return 0;
+    }
+    let i = h as usize;
+    if i < g.len() {
+        count_node(f - 1, g, id, &g[i])
+    } else {
+        0
+    }
+}
+
+/// How often `Free id` occurs in a node (`se.count_node`).
+fn count_node(f: usize, g: &[GNode], id: u32, n: &GNode) -> usize
+    ensures { result ≡ se.count_node f g.now id n.now }
+{
+    if f == 0 {
+        return 0;
+    }
+    let k = f - 1;
+    match n {
+        GNode::Free(i) => {
+            if *i == id { 1 } else { 0 }
+        }
+        GNode::GUnion(xs) => max_from(k, g, id, xs, 0),
+        GNode::All(_, _, _, b) => count_occurs(k, g, id, *b),
+        GNode::GVararg(xs, r) => {
+            let s = sum_from(k, g, id, xs, 0);
+            let c = count_occurs(k, g, id, *r);
+            add2(s, c)
+        }
+        GNode::GTuple(xs) => sum_from(k, g, id, xs, 0),
+        GNode::GTypeOf(t) => count_occurs(k, g, id, *t),
+        GNode::App(_, xs) => args_from(k, g, id, xs, 0),
+        _ => 0,
+    }
+}
+
+/// The sum over the handles from `i` on (`se.sum_from`).
+fn sum_from(f: usize, g: &[GNode], id: u32, xs: &[u32], i: usize) -> usize
+    ensures { result ≡ se.sum_from f g.now id xs.now i }
+{
+    if f == 0 {
+        return 0;
+    }
+    if i < xs.len() {
+        let c = count_occurs(f - 1, g, id, xs[i]);
+        let r = sum_from(f - 1, g, id, xs, i + 1);
+        add2(c, r)
+    } else {
+        0
+    }
+}
+
+/// The most over the handles from `i` on (`se.max_from`).
+fn max_from(f: usize, g: &[GNode], id: u32, xs: &[u32], i: usize) -> usize
+    ensures { result ≡ se.max_from f g.now id xs.now i }
+{
+    if f == 0 {
+        return 0;
+    }
+    if i < xs.len() {
+        let c = count_occurs(f - 1, g, id, xs[i]);
+        let r = max_from(f - 1, g, id, xs, i + 1);
+        max2(c, r)
+    } else {
+        0
+    }
+}
+
+/// The sum over the arguments from `i` on (`se.args_from`).
+fn args_from(f: usize, g: &[GNode], id: u32, xs: &[GArg], i: usize) -> usize
+    ensures { result ≡ se.args_from f g.now id xs.now i }
+{
+    if f == 0 {
+        return 0;
+    }
+    if i < xs.len() {
+        let c = arg_count(f - 1, g, id, &xs[i]);
+        let r = args_from(f - 1, g, id, xs, i + 1);
+        add2(c, r)
+    } else {
+        0
+    }
+}
+
+/// How often `Free id` occurs in an argument: a type's count, a value's none (`se.arg_count`).
+fn arg_count(f: usize, g: &[GNode], id: u32, a: &GArg) -> usize
+    ensures { result ≡ se.arg_count f g.now id a.now }
+{
+    if f == 0 {
+        return 0;
+    }
+    match a {
+        GArg::GTy(h) => count_occurs(f - 1, g, id, *h),
+        _ => 0,
+    }
+}
+
+/// How often the variable of entry `id` occurs in its body (`se.num_occurs`).
+pub fn num_occurs(env: &[Opened], id: u32) -> usize
+    ensures { result ≡ se.num_occurs env.now id }
+{
+    let i = id as usize;
+    if i < env.len() { env[i].count } else { 0 }
+}
+
+// ---- Opening a binder
+
+/// A binder opened (`se.open_all`): its body, its variable made `Free id` for the next `id`, which the
+/// environment gains. `None` for a handle that isn't a binder, or a store too big to grow.
+pub fn open_all(g: &mut Vec<GNode>, env: &mut Vec<Opened>, h: u32) -> Option<u32>
+    ensures { (result, g.new, env.new) ≡ se.open_all g.old env.old h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let (x, l, u, b) = match &g[i] {
+        GNode::All(x, l, u, b) => (x.to_vec(), *l, *u, *b),
+        _ => return None,
+    };
+    let n = env.len();
+    if n >= 4294967296 {
+        return None;
+    }
+    let id = n as u32;
+    let v = match put_g(g, GNode::Free(id)) {
+        Some(v) => v,
+        None => return None,
+    };
+    if g.len() >= 4294967296 {
+        return None;
+    }
+    match open_body(g, b, v) {
+        Some(body) => {
+            let c = count_occurs(COUNT_FUEL, g, id, body);
+            env.push(Opened { name: x, lb: l, ub: u, count: c });
+            Some(body)
+        }
+        None => None,
+    }
+}
+
+// ---- Putting the binders back
+
+/// The entries below `k` put back around `t`, the innermost first (`se.wrap_from`).
+fn wrap_from(k: usize, g: &mut Vec<GNode>, env: &[Opened], t: u32) -> Option<u32>
+    ensures { (sgst.as_step result, g.new) ≡ se.wrap_from k env.now t g.old }
+{
+    if k == 0 {
+        return Some(t);
+    }
+    let j = k - 1;
+    if j >= 4294967296 {
+        return None;
+    }
+    if j >= env.len() {
+        return None;
+    }
+    if g.len() >= 4294967296 {
+        return None;
+    }
+    match union_all(g, &env[j].name, env[j].lb, env[j].ub, j as u32, t) {
+        Some(t2) => wrap_from(j, g, env, t2),
+        None => None,
+    }
+}
+
+/// `t` with the opened variables put back (`se.wrapped`).
+pub fn wrapped(g: &mut Vec<GNode>, env: &[Opened], t: u32) -> Option<u32>
+    ensures { (sgst.as_step result, g.new) ≡ se.wrapped env.now t g.old }
+{
+    wrap_from(env.len(), g, env, t)
+}
+
+// ---- `<:` and equality under the environment
+
+/// A verdict as yes, no or don't know (`se.verdict3`).
+fn verdict3(v: Verdict) -> Option<bool>
+    ensures { result ≡ se.verdict3 v }
+{
+    match v {
+        Verdict::Yes(_) => Some(true),
+        Verdict::No => Some(false),
+        Verdict::GaveUp => None,
+    }
+}
+
+/// Whether a handle is a closed `Any` (`se.any_g`).
+fn any_g(store: &[Node], g: &[GNode], h: u32) -> bool
+    ensures { result ≡ se.any_g store.now g.now h }
+{
+    match closed_id(g, h) {
+        Some(c) => is_any(store, c),
+        None => false,
+    }
+}
+
+/// Whether a handle is a closed `Union{}` (`se.bot_g`).
+fn bot_g(store: &[Node], g: &[GNode], h: u32) -> bool
+    ensures { result ≡ se.bot_g store.now g.now h }
+{
+    match closed_id(g, h) {
+        Some(c) => is_bottom(store, c),
+        None => false,
+    }
+}
+
+/// `wx <: wy` asked (`se.ask`).
+fn ask(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], wx: u32, wy: u32) -> Option<bool>
+    ensures { (result, store.new) ≡ se.ask store.old ds.now g.now wx wy }
+{
+    let v = sub_open(store, ds, g, wx, wy);
+    verdict3(v)
+}
+
+/// After both are wrapped: `<:` asked of them (`se.sub_both`).
+fn sub_both(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], wx: u32, wy: Option<u32>) -> Option<bool>
+    ensures { (result, store.new, g.now) ≡ se.sub_both store.old ds.now wx (sgst.as_step wy, g.now) }
+{
+    match wy {
+        Some(w) => ask(store, ds, g, wx, w),
+        None => None,
+    }
+}
+
+/// After the left side is wrapped: the right side wrapped, then asked (`se.sub_wrapped`).
+fn sub_wrapped(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &[Opened], y: u32, wx: Option<u32>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ se.sub_wrapped store.old ds.now env.now y (sgst.as_step wx, g.old) }
+{
+    match wx {
+        Some(w) => {
+            let wy = wrapped(g, env, y);
+            sub_both(store, ds, g, w, wy)
+        }
+        None => None,
+    }
+}
+
+/// Whether `x <: y` under the environment (`se.sub_env`): yes for `Any` on the right, `Union{}` on the
+/// left, or one handle; else asked of the two wrapped.
+pub fn sub_env(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &[Opened], x: u32, y: u32) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ se.sub_env store.old ds.now g.old env.now x y }
+{
+    if any_g(store, g, y) || bot_g(store, g, x) || (x == y) {
+        return Some(true);
+    }
+    let wx = wrapped(g, env, x);
+    sub_wrapped(store, ds, g, env, y, wx)
+}
+
+/// `&&` on yes, no and don't know (`se.and3`): no wins.
+fn and3(x: Option<bool>, y: Option<bool>) -> Option<bool>
+    ensures { result ≡ se.and3 x y }
+{
+    match x {
+        Some(false) => Some(false),
+        Some(true) => y,
+        None => match y {
+            Some(false) => Some(false),
+            _ => None,
+        },
+    }
+}
+
+/// The second direction, once the first isn't no (`se.eq_second`).
+fn eq_second(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], known: bool, wa: u32, wb: u32, first: Option<bool>) -> Option<bool>
+    ensures { (result, store.new) ≡ se.eq_second ds.now g.now known wa wb (first, store.old) }
+{
+    match first {
+        Some(false) => Some(false),
+        _ => {
+            if known {
+                first
+            } else {
+                let second = ask(store, ds, g, wb, wa);
+                and3(first, second)
+            }
+        }
+    }
+}
+
+/// After both are wrapped: the two directions (`se.eq_both`).
+fn eq_both(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], ab: bool, ba: bool, wa: u32, wb: Option<u32>) -> Option<bool>
+    ensures { (result, store.new, g.now) ≡ se.eq_both store.old ds.now ab ba wa (sgst.as_step wb, g.now) }
+{
+    match wb {
+        Some(w) => {
+            let first = if ab { Some(true) } else { ask(store, ds, g, wa, w) };
+            eq_second(store, ds, g, ba, wa, w, first)
+        }
+        None => None,
+    }
+}
+
+/// After the left side is wrapped: the right side wrapped, then the two directions (`se.eq_wrapped`).
+fn eq_wrapped(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &[Opened], ab: bool, ba: bool, b: u32, wa: Option<u32>) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ se.eq_wrapped store.old ds.now env.now ab ba b (sgst.as_step wa, g.old) }
+{
+    match wa {
+        Some(w) => {
+            let wb = wrapped(g, env, b);
+            eq_both(store, ds, g, ab, ba, w, wb)
+        }
+        None => None,
+    }
+}
+
+/// Whether types `a` and `b` are equal under the environment (`se.eq_env`): yes for one handle; else
+/// each direction is yes for `Any` on the right or `Union{}` on the left, or asked of the two wrapped,
+/// the second only when the first isn't no.
+pub fn eq_env(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, env: &[Opened], a: u32, b: u32) -> Option<bool>
+    ensures { (result, store.new, g.new) ≡ se.eq_env store.old ds.now g.old env.now a b }
+{
+    if a == b {
+        return Some(true);
+    }
+    let ab = any_g(store, g, b) || bot_g(store, g, a);
+    let ba = any_g(store, g, a) || bot_g(store, g, b);
+    let wa = wrapped(g, env, a);
+    eq_wrapped(store, ds, g, env, ab, ba, b, wa)
+}
+
+#[cfg(test)]
+mod tests;
