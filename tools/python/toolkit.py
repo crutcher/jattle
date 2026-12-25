@@ -10,7 +10,7 @@ import subprocess
 # The repository's root.
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 
-# The Julia binary to run: `JULIA` in the environment, or `julia` on the path.
+# The Julia binary to try first: `JULIA` in the environment, or `julia` on the path.
 JULIA = os.environ.get("JULIA", "julia")
 
 
@@ -25,15 +25,37 @@ def reference_flags():
     return (ROOT / "tools" / "reference_julia_flags").read_text().split()
 
 
+_found = None
+
+
+def find_julia():
+    """The Julia binary the tools run. `JULIA` if it is the reference, or names something else on
+    purpose (`JULIA=…` in the environment is never overridden); else what the one finder,
+    `tools/shell/julia_probe.sh --bindir`, finds: `julia` through juliaup's launcher or in juliaup's
+    own directories, for a shell whose PATH has no reference `julia` (#1772). Asked once a process."""
+    global _found
+    if _found is None:
+        _found = JULIA
+        if "JULIA" not in os.environ and julia_version(JULIA) != reference_julia():
+            try:
+                out = subprocess.run([str(ROOT / "tools" / "shell" / "julia_probe.sh"), "--bindir"],
+                                     capture_output=True, text=True, timeout=300)
+                if out.returncode == 0 and out.stdout.strip():
+                    _found = str(pathlib.Path(out.stdout.strip()) / "julia")
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    return _found
+
+
 def julia_command(*args, julia=None):
     """The command that runs the reference Julia on `args`, with the profile's flags first."""
-    return [julia or JULIA, *reference_flags(), *args]
+    return [julia or find_julia(), *reference_flags(), *args]
 
 
 def julia_version(julia=None):
     """The version of the Julia that would run, or None if there is none."""
     try:
-        out = subprocess.run([julia or JULIA, "--startup-file=no", "-e", "print(VERSION)"],
+        out = subprocess.run([julia or find_julia(), "--startup-file=no", "-e", "print(VERSION)"],
                              capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -50,8 +72,9 @@ def require_reference_julia(julia=None):
     compares with Julia means the reference Julia's answers."""
     have = julia_version(julia)
     if have != reference_julia():
-        raise SystemExit(f"error: this needs Julia {reference_julia()} (tools/reference_julia), and `{julia or JULIA}` "
-                         + (f"is {have}" if have else "doesn't run") + ": put it on the path, or set JULIA")
+        raise SystemExit(f"error: this needs Julia {reference_julia()} (tools/reference_julia), and `{julia or find_julia()}` "
+                         + (f"is {have}" if have else "doesn't run")
+                         + ": tools/shell/julia_probe.sh --bindir says where it looked; or set JULIA")
 
 
 def rattle_enum(path, name):

@@ -69,12 +69,32 @@ fi
 step() { echo; echo "== $1"; }
 fail() { echo "error: $1" >&2; exit 1; }
 
+# The reference Julia, found once (#1772) by the one finder, tools/shell/julia_probe.sh: as `julia`
+# on the path, through juliaup's launcher, or in juliaup's own directories. Its binary's directory
+# then goes first on PATH, so that every stage below, and each tool it runs, gets the reference as
+# plain `julia`, from a shell whose PATH never had it too. Asked at the first stage that needs it,
+# so the static checks don't pay for a Julia start.
+julia_found=""
+have_julia() {
+  if [ -z "$julia_found" ]; then
+    local dir
+    if dir=$(tools/shell/julia_probe.sh --bindir 2> /dev/null); then
+      PATH="$dir:$PATH"
+      export PATH
+      julia_found=yes
+    else
+      julia_found=no
+    fi
+  fi
+  [ "$julia_found" = yes ]
+}
+
 # A full run needs the reference Julia: without it the Julia stages would be skipped, and a pass
 # that skipped them isn't a full check (the maintainer, #980). --no-build and --smoke may skip them.
 if [ $static = no ] && [ $smoke = no ] && [ $build = yes ]; then
-  step "Julia $reference_julia is on the path"
-  [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ] ||
-    fail "a full presubmit needs julia $reference_julia on the PATH, as juliaup installs it: PATH=\$HOME/.julia/juliaup/julia-$reference_julia+0.x64.linux.gnu/bin:\$PATH tools/shell/presubmit_snapshot.sh"
+  step "Julia $reference_julia is found"
+  have_julia ||
+    fail "a full presubmit needs Julia $reference_julia, and tools/shell/julia_probe.sh doesn't find it: $(tools/shell/julia_probe.sh --bindir 2>&1 | tr '\n' ' ')"
   echo "julia $reference_julia"
 fi
 
@@ -219,7 +239,7 @@ PY
     echo "no Bazel package changed"
   fi
 
-  if [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
+  if have_julia; then
     # The generators (difftest.py, over jtree.py), and what the drivers or the oracles share, test
     # every crate; an oracle's own table, its crate.
     shared='tools/python/(difftest|jtree)\.py|tools/julia/difftest/(oracle|programs|specificity)\.jl'
@@ -256,7 +276,7 @@ step "The binary writes what Julia does, on the conformance programs (#313)"
 python3 tools/python/binary_check.py || fail "verne's binary differs from Julia on a conformance program"
 
 step "The differential tests agree with Julia $reference_julia"
-if [ $build = yes ] && [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
+if [ $build = yes ] && have_julia; then
   # Side by side, but few at a time, since the machine is shared (#1264): PRESUBMIT_DIFFTESTS at once
   # (default 2), and never more than the Bazel gate's live slot count, which `bazel_slots.sh govern`
   # lowers when memory or the load is high; it is read again before each crate starts. Each comparison
@@ -292,7 +312,7 @@ if [ $build = yes ] && [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/
   rm -rf "$logs"
   [ -z "$differ" ] || fail "these differ from Julia, or didn't run:$differ"
 else
-  echo "warning: skipped, since julia $reference_julia isn't on the path or Bazel was skipped" >&2
+  echo "warning: skipped, since tools/shell/julia_probe.sh finds no Julia $reference_julia or Bazel was skipped" >&2
 fi
 
 step "unicode agrees with Julia $reference_julia on every code point (#1452)"
@@ -304,27 +324,27 @@ else
 fi
 
 step "jtree's printer: what it prints, JuliaSyntax reads back as the tree printed (#748)"
-if [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
+if have_julia; then
   python3 tools/python/jtree_check.py --count 5000 --seed 1 || fail "jtree's printer writes source Julia reads as another tree"
 else
-  echo "warning: skipped, since julia $reference_julia isn't on the path" >&2
+  echo "warning: skipped, since tools/shell/julia_probe.sh finds no Julia $reference_julia" >&2
 fi
 
 step "syntax_treeform's printer: it prints as jtree does, and Julia and Verne read back the tree printed (#755)"
-if [ $build = yes ] && [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
+if [ $build = yes ] && have_julia; then
   python3 tools/python/jtree_check.py --rattle --count 2000 --seed 1 || fail "syntax_treeform's printer differs from jtree's, or writes source read as another tree"
 else
-  echo "warning: skipped, since julia $reference_julia isn't on the path or Bazel was skipped" >&2
+  echo "warning: skipped, since tools/shell/julia_probe.sh finds no Julia $reference_julia or Bazel was skipped" >&2
 fi
 
 step "The conformance expectations are what Julia $reference_julia gives"
-if [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
+if have_julia; then
   tests/conformance/regenerate.sh
   [ -z "$(git status --porcelain tests/conformance)" ] ||
     fail "regenerating changed the expected output: $(git status --porcelain tests/conformance | head -5)"
   echo "unchanged"
 else
-  echo "warning: skipped, since julia $reference_julia isn't on the path" >&2
+  echo "warning: skipped, since tools/shell/julia_probe.sh finds no Julia $reference_julia" >&2
 fi
 
 step "A sample of the changed crates' mutants: no new survivor (#117)"

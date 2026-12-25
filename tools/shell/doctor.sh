@@ -104,25 +104,18 @@ fi
 
 # --- Optional ---------------------------------------------------------------------------------------
 
-# The reference Julia, as julia_probe.sh finds it: the binary itself, or juliaup's launcher given
-# `+VERSION`, which the binary would take for a file.
+# The reference Julia, as the one finder gives it (tools/shell/julia_probe.sh, #1772): what it runs
+# is what presubmit.sh and the Python and TypeScript tools run.
 want=$(cat "$root/tools/reference_julia")
-julia="${JULIA:-julia}"
-version() { "$@" --startup-file=no -e 'print(VERSION)' 2> /dev/null || true; }
 no_julia="no items whose acceptance compares with Julia (difftests, conformance)"
-if ! have "$julia"; then
-    add julia optional missing "no $julia on the path (Julia $want, tools/reference_julia)" "$no_julia"
-elif [[ "$(version "$julia")" == "$want" ]]; then
-    add julia optional ok "Julia $want as $julia, on the path as difftest.py and the full presubmit need it"
-elif [[ "$(version "$julia" "+$want")" == "$want" ]]; then
-    hint=""
-    for bin in "${JULIAUP_DEPOT_PATH:-$HOME/.julia}"/juliaup/julia-"$want"+*/bin; do
-        [[ -x "$bin/julia" ]] && hint="; difftest.py wants it first on the path: PATH=$(tilde "$bin"):\$PATH"
-    done
-    add julia optional ok "Julia $want as $julia +$want (juliaup), as julia_probe.sh runs it$hint"
+read -r -a julia_flags < "$root/tools/reference_julia_flags"
+if julia_words=$("$root/tools/shell/julia_probe.sh" --command 2> /dev/null); then
+    mapfile -t julia_run <<< "$julia_words"
+    julia_run=("${julia_run[@]:0:${#julia_run[@]}-${#julia_flags[@]}}")
+    add julia optional ok "Julia $want as $(tilde "${julia_run[*]}"), which tools/shell/julia_probe.sh finds for presubmit.sh and the tools"
 else
-    got=$(version "$julia")
-    add julia optional missing "$julia is Julia ${got:-?}, and $julia +$want isn't Julia $want either (tools/reference_julia)" "$no_julia"
+    tried=$("$root/tools/shell/julia_probe.sh" --command 2>&1 | tail -n +2 | sed 's/^ *//' | tr '\n' ';' | sed 's/;$//; s/;/; /g' || true)
+    add julia optional missing "no Julia $want (tools/reference_julia): tools/shell/julia_probe.sh tried ${tried:-nothing}" "$no_julia"
 fi
 
 # probe.sh's cap is a transient scope's MemoryMax in the user's systemd manager, which needs the
