@@ -968,6 +968,55 @@ class AuditTest(unittest.TestCase):
         # A closed issue is in none of the open issues' checks.
         self.assertNotIn(8, found["no_kind"] + [a for a, _ in found["conflicts"]])
 
+    def test_review_counts_hand_offs_stacked_layers_and_sub_issues(self):
+        """The shapes of the 2026-12-25 audit (#1897), with their real numbers: 27 listed, 3 real."""
+        none = []
+        rows = [
+            # A stacked layer: GitHub records no closing PR, as its base isn't main; its hand-off
+            # names the open PR (#1880, handed off #1887).
+            self.row(1880, queue="review", prs=none),
+            # A parent whose sub-issue's PR is up: #1785's PR #1787 closes it, not #1236.
+            self.row(1236, queue="review", prs=none, subs=[1722, 1785]),
+            self.row(1785, queue="review", prs=[{"number": 1787, "state": "OPEN", "updated": None}]),
+            self.row(1722, queue="backlog", prs=none),
+            # A grandparent, by a sub-issue whose hand-off names an open PR: #1237 > #1702 (#1863).
+            self.row(1237, queue="review", prs=none, subs=[1702, 1703]),
+            self.row(1702, queue="review", prs=none),
+            # A layer below the last says `Part of`, on another base: #1641 on rfc/base, for #1635.
+            self.row(1635, queue="review", prs=none),
+            # The real case: the hand-off's PR merged (#1688, handed off #1849), and the issue is open.
+            self.row(1688, queue="review", prs=[{"number": 1849, "state": "MERGED", "updated": None}]),
+            # And one with neither a hand-off nor a PR (#1231's sub-issues have no PRs either).
+            self.row(1231, queue="review", prs=none, subs=[1626]),
+            self.row(1626, queue="backlog", prs=none),
+        ]
+        handoffs = {1880: [1887], 1702: [1863], 1688: [1849], 1231: [1525]}
+        refs = schedule.pr_refs([{"number": 1641, "body": "Part of #1635. Stacked on rfc/base.\n\nRFC 13."},
+                                 {"number": 1887, "body": "Closes #1880."}])
+        found = schedule.audit(rows, [], self.NOW, handoffs=handoffs, refs=refs,
+                               open_numbers={1641, 1787, 1863, 1887})
+        self.assertEqual(found["review_no_pr"], [1231, 1688])
+        # Without the hand-offs and the bodies, as before #1897, every one of them was listed.
+        found = schedule.audit(rows, [], self.NOW, open_numbers={1641, 1787, 1863, 1887})
+        self.assertEqual(found["review_no_pr"], [1231, 1237, 1635, 1688, 1702, 1880])
+        self.assertIn("release the claim, or close the issue", schedule.AUDIT_NAMES["review_no_pr"])
+
+    def test_pr_refs_reads_closing_keywords_and_part_of(self):
+        prs = [{"number": 1907, "body": "Closes #1890. Stacked on #1898. It needs `lib/pyrepr.ts` (#1857)."},
+               {"number": 1882, "body": "Part of #1820. Stacked on #1857."},
+               {"number": 5, "body": "Fixes: #7, resolves #8 and part  of #9; mentions #10"},
+               {"number": 6, "body": None}]
+        self.assertEqual(schedule.pr_refs(prs), {1890: [1907], 1820: [1882], 7: [5], 8: [5], 9: [5]})
+
+    def test_last_handoffs_take_each_thread_last_one(self):
+        def c(i, body):
+            return {"id": i, "at": "2026-12-25T10:00:00Z", "author": "crutcher", "body": body}
+        threads = {1820: {"comments": [c(1, "**Handed off** #1882 by `crutcher/a469d9`"),
+                                       c(2, "**Handed off** #1882, #1886 by `crutcher/a469d9`"),
+                                       c(3, "Looks good.")]},
+                   1890: {"comments": [c(4, "**Claimed** by `crutcher/a469d9` · lease until 2026-12-27T05:00Z")]}}
+        self.assertEqual(schedule.last_handoffs(threads), {1820: [1882, 1886]})
+
 
 class MigrateTest(unittest.TestCase):
     """`migrate-status`: claims move from the `status:*` labels onto Status, and the top qualifying
