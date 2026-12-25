@@ -29,8 +29,8 @@ GENERATORS = {
 }
 
 CRATE = {
-    "driver": "//tests/drivers/unicode:unicode_driver_unproved",
-    "binary": "bazel-bin/tests/drivers/unicode/unicode_driver_unproved",
+    "driver": "//tests/drivers/unicode:unicode_driver",
+    "binary": "bazel-bin/tests/drivers/unicode/unicode_driver",
     "ops": {name: ["codepoint"] for name in
             ["isprint", "category", "isspace", "isletter", "isnumeric", "ispunct", "isassigned", "textwidth"]},
 }

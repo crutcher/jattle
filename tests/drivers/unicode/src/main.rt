@@ -2,35 +2,69 @@
 //! the function's answer, `1` or `0` for a test and a number in hex for `category` and `textwidth`, or
 //! `error` past 0x1fffff. `runs NAME` writes every run of the function's answers over the code points 0
 //! to 0x1fffff, a line each, `start value` in hex, then `end`. The names are those of
-//! `tools/julia/difftest/unicode.jl`.
+//! `tools/julia/difftest/unicode.jl`. A code point that isn't a number in hex gives `malformed`.
+//!
+//! Proved (#1883, by nat_driver's pattern, #1049): `respond`, the driver's answer to its whole input, is
+//! total and never panics, and each one-code-point answer is the one `specs/Answer.antt` gives
+//! (`point_answer`'s contract): the named function's spec at the code point, in hex. `main` is the thin
+//! host at the system's edge (ADR 0002): it reads standard input, and writes what `respond` gives.
 
-use driver::{hex_word, lines, put_word, read_all, words, write_all};
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+use driver::{lines, low_word, put_word, read_all, words, write_all};
+use nat::Nat;
 use unicode::{category, classes, print, width};
+
+ghost { use Rattle.unicode_driver.specs.Answer as ans };
+ghost { from Rattle.facts.specs.Lemmas.Bytes use same_bytes };
+
+/// Whether the request `op` is `name` (`ans.is`).
+fn is(op: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ same_bytes op.now name.now }
+{
+    if op.len() != name.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < op.len() {
+        if op[i] != name[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 /// The last code point of Julia's `Char`s that aren't malformed.
 const LAST: u32 = 0x1fffff;
 
-fn bit(b: bool) -> u64 {
+fn bit(b: bool) -> u64
+    ensures { result ≡ ans.bit b }
+{
     if b { 1 } else { 0 }
 }
 
 /// The answer of the function named `op` at the code point `p`, or `None` if there is no such function.
-fn answer(op: &[u8], p: u32) -> Option<u64> {
-    if op == b"isprint" {
+fn answer(op: &[u8], p: u32) -> Option<u64>
+    ensures { result ≡ ans.value op.now p }
+{
+    if is(op, b"isprint") {
         Some(bit(print::is_print(p)))
-    } else if op == b"category" {
+    } else if is(op, b"category") {
         Some(category::code(p) as u64)
-    } else if op == b"isspace" {
+    } else if is(op, b"isspace") {
         Some(bit(classes::is_space(p)))
-    } else if op == b"isletter" {
+    } else if is(op, b"isletter") {
         Some(bit(classes::is_letter(p)))
-    } else if op == b"isnumeric" {
+    } else if is(op, b"isnumeric") {
         Some(bit(classes::is_numeric(p)))
-    } else if op == b"ispunct" {
+    } else if is(op, b"ispunct") {
         Some(bit(classes::is_punct(p)))
-    } else if op == b"isassigned" {
+    } else if is(op, b"isassigned") {
         Some(bit(classes::is_assigned(p)))
-    } else if op == b"textwidth" {
+    } else if is(op, b"textwidth") {
         Some(width::textwidth(p) as u64)
     } else {
         None
@@ -66,34 +100,51 @@ fn put_runs(out: &mut Vec<u8>, name: &[u8]) {
     out.extend_from_slice(b"end\n");
 }
 
+/// The answer of the function named `op` at the code point `p`, in hex, or `unknown` (`ans.Answer`).
+fn point_answer(op: &[u8], p: u32) -> Vec<u8>
+    ensures { ans.Answer op.now p result }
+{
+    match answer(op, p) {
+        Some(v) => Nat::from_u64(v).to_text(16),
+        None => b"unknown".to_vec(),
+    }
+}
+
+/// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own).
 fn respond(src: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     for (start, end) in lines(src) {
         let line = &src[start..end];
         let w = words(line);
-        if w.len() < 2 {
-            continue;
-        }
-        let op = &line[w[0].0..w[0].1];
-        let arg = &line[w[1].0..w[1].1];
-        if op == b"runs" {
+        let Some((first, rest)) = w.split_first() else {
+            continue
+        };
+        let Some((second, _)) = rest.split_first() else {
+            continue
+        };
+        let op = &line[first.0..first.1];
+        let arg = &line[second.0..second.1];
+        if is(op, b"runs") {
             put_runs(&mut out, arg);
             continue;
         }
-        let p = hex_word(arg);
+        let Some(n) = Nat::from_text(arg, 16) else {
+            out.extend_from_slice(b"malformed\n");
+            continue
+        };
+        let p = low_word(&n);
         if p > LAST as u64 {
             out.extend_from_slice(b"error\n");
             continue;
         }
-        match answer(op, p as u32) {
-            Some(v) => put_word(&mut out, v),
-            None => out.extend_from_slice(b"unknown"),
-        }
+        out.extend_from_slice(&point_answer(op, p as u32));
         out.push(b'\n');
     }
     out
 }
 
+#[partial]
+#[unconfined]
 fn main() -> u8 {
     let Some(src) = read_all() else {
         return 1
