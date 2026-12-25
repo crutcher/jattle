@@ -313,7 +313,9 @@ export function definedName(line: string, file: string): string | null {
     return m ? m[1]! : null;
   }
   if (file.endsWith(".antt")) {
-    const m = line.match(/^(?:pub\s+|abbrev\s+pub\s+|abbrev\s+|data\s+|record\s+|pub\s+data\s+|pub\s+record\s+)*([A-Za-z_][\w'\-]*)\s*(?:\{[^}]*\}\s*)*:/);
+    // Any run of modifiers: `abbrev pub`, `unfoldable pub` (#1968 made IsOk unfoldable, and the check read
+    // that as IsOk removed), `pattern abbrev pub`, `instance`, `data`, `record`.
+    const m = line.match(/^(?:(?:pub|abbrev|unfoldable|pattern|instance|data|record)\s+)*([A-Za-z_][\w'\-]*)\s*(?:\{[^}]*\}\s*)*:/);
     return m ? m[1]! : null;
   }
   return null;
