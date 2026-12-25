@@ -383,7 +383,9 @@ and `and-refused` shows the checker refuses `n > 0 && n`.
 Where Julia's inference would conclude otherwise: a global's type is its declaration in `g`, as
 `global n::Int64` declares it (Julia infers `Any` for an undeclared global); `x = e` is accepted only for
 `e` of `x`'s type (Julia converts); `a && b` with a right side of type `T ≠ Bool` is refused (Julia gives
-`Union{Bool, T}`); only declared names are typed; a chain is checked only when every comparison is a `Bool`.
+`Union{Bool, T}`); a name is typed if declared, or if Base gives it a constant of a checked type (`nothing`, `Inf`, `NaN`,
+through `base_name`, as Julia infers a `const` global; `nothing-checks`); a chain is checked only when every
+comparison is a `Bool`.
 
 Comparison chains (`a < b <= c`) follow `eval`'s `chain`, `first`, `link` and `finish`. The checker's view of
 a chain's state (`CTy`) is a comparison done with its right operand's type, or an operator waiting for

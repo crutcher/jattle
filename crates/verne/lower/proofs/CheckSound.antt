@@ -15,7 +15,8 @@ mod CheckSound ⦃this_target : ThisTarget⦄ where
 --   - `x = e` is accepted only for `e` of `x`'s declared type; Julia converts to the declared type.
 --   - `a && b` wants `b : Bool`; Julia gives `Union{Bool, T}` for `b : T`, which the checker, having no
 --     unions, refuses.
---   - A name is typed only if declared (no `nothing`, `Inf`, or Base's functions as values).
+--   - A name is typed if declared, or if Base gives it a constant of a checked type (`nothing`, `Inf`,
+--     `NaN`); Base's functions as values are not typed.
 --   - A comparison chain is checked only when every comparison is the table's `Bool` row; Julia would type
 --     a chain whose last comparison isn't a `Bool` as a union with `Bool` (`1 < 2 < missing`).
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌^◌
@@ -617,12 +618,52 @@ node-sound g ck ev sd h x t s hc hs =
   res-cond g t (same_head h (HeadToken AmpAmp)) _ _ _ _ (λ h5. short-sound g ck ev sd true x t s h5 hs) (λ h5.
   res-cond g t (same_head h (HeadToken BarBar)) _ _ _ _ (λ h6. short-sound g ck ev sd false x t s h6 hs) (λ h6. absurd (none-some t h6)) h5) h4) h3) h2) h1) hc
 
+-- Names: a declared global's type; else, Base's constant's (`nothing`, `Inf`, `NaN`), as `base_name` gives
+-- it and Julia's inference gives a `const` global.
+abbrev pub val_ty : Value → Option Ty
+val_ty (int k) = some tint
+val_ty (bool x) = some tbool
+val_ty (float x) = some tfloat
+val_ty nothing = some tnothing
+val_ty other = none
+
+pub val-ty : (v : Value) (t : Ty) → val_ty v ≡ some t → has_ty t v ≡ true
+val-ty (int k) t h = subst (λ u. has_ty u (int k) ≡ true) (some-inj tint t h) refl
+val-ty (bool x) t h = subst (λ u. has_ty u (bool x) ≡ true) (some-inj tbool t h) refl
+val-ty (float x) t h = subst (λ u. has_ty u (float x) ≡ true) (some-inj tfloat t h) refl
+val-ty nothing t h = subst (λ u. has_ty u nothing ≡ true) (some-inj tnothing t h) refl
+val-ty other t h = absurd (none-some t h)
+
+abbrev pub base_ty : Outcome → Option Ty
+base_ty (done v) = val_ty v
+base_ty (stop y) = none
+
+abbrev pub name_ty : TyEnv → List ℕ → Option Ty
+name_ty g x = elim (ty_of g x) [ | some t ↦ some t | none ↦ base_ty (e.base_name x) ]
+
+pub base-sound : (g : TyEnv) (t : Ty) (s : e.State) (r : Outcome) → base_ty r ≡ some t → Typed g s → Res g t (r, s)
+base-sound g t s (done v) h hs = (val-ty v t h, hs)
+base-sound g t s (stop y) h hs = absurd (none-some t h)
+
+pub name-at : (g : TyEnv) (s : e.State) (x : List ℕ) (t : Ty) (o : Option Ty) → Typed g s → ty_of g x ≡ o
+    → elim o [ | some u ↦ some u | none ↦ base_ty (e.base_name x) ] ≡ some t → Res g t (e.read_var x s, s)
+name-at g s x t (some u) hs ho h =
+  let r = read-typed g s x t hs (ho ∙ h) in subst (λ o. Res g t (o, s)) (psym r.1) (r.2, hs)
+name-at g s x t none hs ho h =
+  let ln = lookup-none g (e.State.globals s) x hs.0 ho in
+  let rv : e.read_var x s ≡ e.base_name x =
+    subst (λ (o : Option Value). elim o [ | some w ↦ ok w | none ↦ e.base_name x ] ≡ e.base_name x) (psym ln) refl in
+  subst (λ o. Res g t (o, s)) (psym rv) (base-sound g t s (e.base_name x) h hs)
+
+pub name-sound : (g : TyEnv) (s : e.State) (x : List ℕ) (t : Ty) → Typed g s → name_ty g x ≡ some t → Res g t (e.read_var x s, s)
+name-sound g s x t hs h = name-at g s x t (ty_of g x) hs refl h
+
 -- ---- The checker, and its soundness
 
 abbrev pub chk : ℕ → TyEnv → Expr → Option Ty
 chk zero g x = none
 chk (suc n) g (lit l sp) = lit_ty l
-chk (suc n) g (sym x sp) = ty_of g x
+chk (suc n) g (sym x sp) = name_ty g x
 chk (suc n) g (head h sp) = chk_node g (chk n g) h (head h sp)
 chk (suc n) g (app f a) = elim (e.head_of f) [ | none ↦ none | some h ↦ chk_node g (chk n g) h (app f a) ]
 chk (suc n) g other = none
@@ -640,8 +681,7 @@ pub chk-sound : (g : TyEnv) (n f : ℕ) → n ≤ f → Sound g (chk n g) (e.eva
 chk-sound g zero f le x t s hc hs = absurd (none-some t hc)
 chk-sound g (suc n) zero le x t s hc hs = absurd (grind (le))
 chk-sound g (suc n) (suc f) le (lit l sp) t s hc hs = lit-sound g l t s hc hs
-chk-sound g (suc n) (suc f) le (sym x sp) t s hc hs =
-  let r = read-typed g s x t hs hc in subst (λ o. Res g t (o, s)) (psym r.1) (r.2, hs)
+chk-sound g (suc n) (suc f) le (sym x sp) t s hc hs = name-sound g s x t hs hc
 chk-sound g (suc n) (suc f) le (head h sp) t s hc hs =
   node-sound g (chk n g) (e.eval f) (chk-sound g n f (grind (le))) h (head h sp) t s hc hs
 chk-sound g (suc n) (suc f) le (app x a) t s hc hs =
@@ -713,3 +753,11 @@ chain_stmt = elim (flat (ast.spine (program_of (bytes "0 < n <= 10\n"))).1) [ | 
 pub chain-checks : chk 4 g_n chain_stmt ≡ some tbool
 unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand
 chain-checks = refl
+
+-- And Base's constant: `println(nothing)` checks as `Nothing`.
+abbrev pub nothing_stmt : Expr
+nothing_stmt = elim (flat (ast.spine (program_of (bytes "println(nothing)\n"))).1) [ | [] ↦ kw | x ∷ rest ↦ x ]
+
+pub nothing-checks : chk 4 g_n nothing_stmt ≡ some tnothing
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand
+nothing-checks = refl
