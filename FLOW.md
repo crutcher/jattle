@@ -8,18 +8,32 @@ The other process pages:
 - [CONTRIBUTING.md](CONTRIBUTING.md): the mechanics of one change, from branch and checks to merge.
 - [docs/PLANNING.md](docs/PLANNING.md): where the plan lives, and the work queue's rules.
 - [docs/META_CYCLE.md](docs/META_CYCLE.md): when each recurring duty happens.
+- [docs/AGENT_START.md](docs/AGENT_START.md): one page for an agent arriving cold, on any machine,
+  to claim, build and hand off one item.
 
 ## Who takes part
 
-| Who | Does | May merge |
-|---|---|---|
-| **The maintainer** (crutcher) | Sets direction, answers `decision` issues, hands work off, and redirects agents at any time | Anything |
-| **Contributors** (other people, such as napes) | Open issues, RFCs and pull requests, and hand their own work off | Their own work, as the maintainer allows |
-| **The coordinator** (one Claude session, in the main checkout) | Fields the maintainer's questions, ranks and schedules, starts agents, runs the full presubmit, assembles stacks and merges them | Its own and its agents' PRs, and PRs in Handoff |
-| **Agent sessions** (up to four, one per pool worktree) | Build one claimed item each on its own branch, run the checks below the full presubmit, open their PRs in Handoff, then report back | Nothing: they never push to `main` or merge |
+| Who | Does | May claim | May merge |
+|---|---|---|---|
+| **The maintainer** (crutcher) | Sets direction, answers `decision` issues, hands work off, and redirects agents at any time | Anything | Anything |
+| **Contributors** (other people, such as napes) | Open issues, RFCs and pull requests, and hand their own work off | Claimable binds agents, not people | Their own work, as the maintainer allows |
+| **The coordinator** (one Claude session, in the main checkout) | Fields the maintainer's questions, ranks and schedules, starts agents, runs the full presubmit, assembles stacks and merges them, and runs `schedule.py sync --apply` at plan steps | Items for its pool | Its own and its agents' PRs, and PRs in Handoff |
+| **Agent sessions** (up to 12, one per pool worktree on the maintainer's machine) | Build one claimed item each on its own branch, run the checks below the full presubmit, open their PRs in Handoff, then report back | Any Ready item: `claim:local`, `claim:maintainer` or `claim:any` | Nothing: they never push to `main` or merge |
+| **Remote agents** (the maintainer's agents on other machines: cloud sessions, another workstation) | The same as agent sessions, started without the coordinator: they pick from the queue, claim, build under [TOOLCHAIN.md's portable profile](docs/TOOLCHAIN.md#portable-profile), hand off, and watch their issue for redirects | Ready items labelled `claim:any` or `claim:maintainer` (the default), never `claim:local`, and only those `tools/shell/doctor.sh` allows | Nothing |
+| **Contributors' agents** (a contributor's own agents, such as napes's, under the contributor's account) | The same as remote agents, through claim comments alone: they have no access to the project's fields | Ready items labelled `claim:any`, and only those | Nothing. Their PRs are the contributor's work, which the maintainer's agents review under the duty of care for external PRs, and update or merge only in Handoff |
 
-Agents work in a fixed pool of worktrees under `.claude/worktrees/`, which are reused, not
-re-created, so their Bazel and kache state stays warm. Branches are `crutcher/<session ref>/<name>`.
+Who may claim an item is its **Claimable** value, a `claim:*` label mirrored by a project field
+([PLANNING.md](docs/PLANNING.md#claiming)). An agent off this machine starts at
+[docs/AGENT_START.md](docs/AGENT_START.md).
+
+The coordinator's agents work in a fixed pool of up to 12 worktrees under `.claude/worktrees/`,
+which are reused, not re-created, so their Bazel and kache state stays warm.
+
+**Branches.** `<login>/<session ref>/<name>` is the preferred style: `crutcher/a469d9/agent-start`
+for the maintainer's agents, `napes/7f3a21/union-vararg` for a contributor's. A ref that might
+collide across machines may carry a short machine tag (`crutcher/cloud-3fa9c1/...`). The style is
+**not enforced**: the claim comment names the branch, whatever it is, and that is what the tools
+read.
 
 ## The flow
 
@@ -39,8 +53,10 @@ re-created, so their Bazel and kache state stays warm. Branches are `crutcher/<s
    label when it is filed.
 2. **Ready.** At a plan step an agent moves an item that meets PLANNING.md's Ready bar to Ready, and
    gives it a Rank.
-3. **In Progress.** A session claims it with `tools/python/schedule.py claim`: Status, the Agent
-   field and a claim comment. A claim with no activity for 48 hours goes back to Ready.
+3. **In Progress.** A session claims it with a **claim comment** on the issue, which is the claim's
+   record: `tools/python/schedule.py claim` posts it, settles a race by comment order, and sets
+   Status and the Agent field where the account can. A claim whose lease ends with no activity for
+   48 hours goes back to Ready ([PLANNING.md](docs/PLANNING.md#claiming)).
 4. **In Review.** The work is up as a PR, or a stack of PRs, one per layer.
 5. **Done.** The PR merges and closes its issue. Done goes only on closed issues: the project's
    *Auto-close* workflow closes any issue that is set to Done.
@@ -155,10 +171,21 @@ it after it merges.
 ## How people redirect the work
 
 - **On an issue:** a comment on the item's issue. The claiming session reads it at its next step.
+- **By a redirect comment:** the coordinator (or the maintainer) posts one of two claim comments on
+  the claimed issue, which reach any agent, on any machine, whoever started it:
+  - `` **Redirect** to `<login>/<ref>`: <what to change> ``: change course, as said;
+  - `` **Revoked** `<login>/<ref>` (<reason>) ``: stop. The claim ends there.
+
+  Every agent rereads its claimed issue's comments **at each layer boundary**, beside META_CYCLE's
+  decisions check, and before it pushes. A Redirect or Revoked newer than its last read is acted on
+  first, and acknowledged with a comment on the issue. A revoked agent stops, and says on the issue
+  where it stopped and which branch holds what it had.
 - **On a decision:** answer on the `decision` issue. The coordinator checks those before each cycle.
-- **Directly:** a message to the coordinator session. It relays to the agents. An agent that is
-  redirected mid-layer finishes or abandons that layer cleanly, with no half-made commits.
-- **Taking an item off the queue:** set its Status back to Backlog, with a comment.
+- **Directly:** a message to the coordinator session. It relays to its own agents, by message, and to
+  any other agent by a redirect comment. An agent that is redirected mid-layer finishes or abandons
+  that layer cleanly, with no half-made commits.
+- **Taking an item off the queue:** set its Status back to Backlog, with a comment (and a `**Revoked**`
+  comment if an agent holds it).
 
 The coordinator never merges anything that carries `decision` or `float`. It never lets an agent
 change another author's PR unless that PR is in Handoff or Float.

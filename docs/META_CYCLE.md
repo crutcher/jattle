@@ -90,10 +90,16 @@ old, or there is none, run a pass (below) before picking feature work.
 - The iterations are derived from the order (`schedule.py sync`). An issue ranked above an issue it
   waits on can land in an earlier iteration than its blocker: `sync` names it, and the tracker's
   Schedule view draws its arrow in red. Its blocker still goes first.
-- Claim it ([PLANNING.md](PLANNING.md#the-work-queue)) with `tools/python/schedule.py claim N --agent
-  REF --branch B --layers TEXT`: Status, the Agent field and a claim comment. (The `status:*`
-  labels marked claims until 2026-12-24; they are no longer used.) When
-  its PR is up, `schedule.py review N`; to give it back, `schedule.py release N`.
+- Claim it ([PLANNING.md](PLANNING.md#claiming)) with `tools/python/schedule.py claim N --agent
+  REF --branch B --layers TEXT --paths P,...`: the claim comment, which is the record, then Status
+  and the Agent field. (The `status:*` labels marked claims until 2026-12-24; they are no longer
+  used.) When its PR is up, `schedule.py review N`; to give it back, `schedule.py release N`. An
+  agent off this machine starts at [AGENT_START.md](AGENT_START.md), and picks with `schedule.py
+  next --claimable any` (a contributor's) or `--claimable maintainer` (the maintainer's).
+- At each layer boundary, beside the decisions check, reread the claimed issue's comments: act first
+  on a `**Redirect**` or `**Revoked**` newer than the last read, and acknowledge it
+  ([FLOW.md](../FLOW.md#how-people-redirect-the-work)). An agent with no commit yet, near its lease's
+  end, posts a heartbeat (`schedule.py heartbeat N --agent REF`).
 - When its layers are planned, file each as a sub-issue of it ([PLANNING.md](PLANNING.md#layers-as-sub-issues)).
 - Keep the budget at **10:50:40, introspection:meta:feature** (the maintainer, 2026-12-22; it was
   60:40 and before that 40:60 meta:feature).
@@ -222,7 +228,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 
 | Activity | Cadence | Runs as | Evidence of the last run |
 |---|---|---|---|
-| Plan step ([PLANNING.md](PLANNING.md#plan-steps)) | at a re-rank or when an issue's layers are planned; when a batch of issues is filed from a design; when a milestone or epic opens or closes; when a `decision` is filed or answered; at the end of a feature-order review or a parsimony pass. Never between them: the console isn't refreshed on merges (the maintainer, 2026-12-24, #1327) | inline: `tools/python/schedule.py audit` (fix what it lists), triage Handoff (`schedule.py handoff`; [FLOW.md](../FLOW.md#handoff)), re-rank and `schedule.py sync`, one comment on #1340, then `tools/python/trajectory.py build/trajectory/trajectory.json` and a republish of the console with `index.html` and `trajectory.json` | #1340's latest step; the console's build time |
+| Plan step ([PLANNING.md](PLANNING.md#plan-steps)) | at a re-rank or when an issue's layers are planned; when a batch of issues is filed from a design; when a milestone or epic opens or closes; when a `decision` is filed or answered; at the end of a feature-order review or a parsimony pass. Never between them: the console isn't refreshed on merges (the maintainer, 2026-12-24, #1327) | inline: `tools/python/schedule.py audit` (fix what it lists), triage Handoff (`schedule.py handoff`; [FLOW.md](../FLOW.md#handoff)), re-rank, set Claimable on the items made Ready (a `claim:*` label: `any` when its scope and checks are self-contained, else `maintainer` or `local`; [PLANNING.md](PLANNING.md#claiming)), then `schedule.py sync --apply` (the iterations; the claim comments mirrored into Status and Agent, with expired leases released; Status Handoff for `handoff`-labelled PRs; the `claim:*` labels and the Claimable field in step), one comment on #1340, then `tools/python/trajectory.py build/trajectory/trajectory.json` and a republish of the console with `index.html` and `trajectory.json` | #1340's latest step; the console's build time |
 | Progress note on #39 | every few merges, and at natural checkpoints | inline | #39's comments |
 | Recheck of all open issues | every three to five merges, and at a session's start | inline | #39's "Recheck" comments |
 | Parsimony pass: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) over what changed since the last pass; lift duplication that recurs across crates' `testing/` subcrates into a core (a shared Verne testing crate, or `expect`/`testkit`; [CRATES.md](CRATES.md#a-testing-subcrate)); and review `scratch/spill/`: act on each candidate's index fix (PITFALLS, a skill note, a group's README, the symbol index, a `findability` issue), then delete the entries handled | **every 12 hours at most** (the maintainer, 2026-12-22: "every few merges" let 2.6 days go by), and at layer and milestone boundaries; checked in Decisions, before every cycle; and earlier when a pass clearly changes the default trajectory, as before a large layer whose order an audit or the spill backlog could change (the maintainer, 2026-12-23) | read-only background agents, which report only their conclusions; quick fixes in one PR, the rest filed as `parsimony` issues | #39's "Parsimony pass" comments: the window covered, the issues filed, the fixes made, and the spills reviewed, by kind |

@@ -38,8 +38,8 @@ The project is the queue agents take work from. Each item's **Status** moves:
 |---|---|---|
 | Backlog | Filed; not yet fit to start | The *Item added* workflow; a plan step |
 | Ready | Fit for an agent to start (below) | A plan step, or whoever files it if it meets the bar |
-| In Progress | Claimed by one session | The agent, when it claims |
-| In Review | The item's PR is up | The agent |
+| In Progress | Claimed by one agent ([below](#claiming)) | The agent, when it claims; or `sync`, from its claim comment |
+| In Review | The item's PR is up | The agent (`schedule.py review`); or `sync`, from a `**Handed off**` comment |
 | Done | Closed | The *Item closed* and *Pull request merged* workflows |
 
 **Handoff** and **Float** hold work by others outside the queue, by label and Status: see
@@ -56,24 +56,14 @@ one; *Item reopened* moves a reopened issue back out of Done.
   out, and names the crates and files.
 - **Acceptance:** stated as checks, such as a test, a probe table against the reference Julia, a
   lemma's statement, or a SPEC claim. Presubmit passes.
-- **Unblocked:** every blocker is closed; no open `decision` is on it; and no claimed item is
-  changing its files.
+- **Unblocked:** every blocker is closed; no open `decision` is on it; and no live claim's paths
+  overlap its files (`next` and `audit` check it: [below](#claiming)).
 - **Fields:** Kind, a milestone and a Rank place are set.
 
-**Claiming.** Every session runs as one account, so the assignee can't tell sessions apart. To
-claim, set Status to In Progress and the **Agent** field to the session's short ref, then post a
-claim comment: the session URL, the branch (`crutcher/<ref>/<name>`) and the planned layers.
-`tools/python/schedule.py claim N --agent REF --branch B --layers TEXT` does all three (the session URL
-from `--session URL` or `$CLAUDE_SESSION_URL`), and refuses an item another session holds unless
-given `--force`. When the item's PR is up, `schedule.py review N` moves it to In Review;
-`schedule.py release N` gives a claim back (Agent cleared, Status Ready). `schedule.py next` picks
-(below), and `schedule.py audit` lists idle claims and the other queue checks.
-
-**Leases.** A claim with no commit or PR activity for 48 hours goes back to Ready, and its Agent field
-is cleared.
-
 **Picking.** Take the first Ready item by Rank, of a kind under its share of the 10:50:40 budget
-(META_CYCLE's Pick).
+(META_CYCLE's Pick), that the picker may claim: `tools/python/schedule.py next [--kind K]
+[--claimable any|maintainer|local]`. It skips items whose files overlap a live claim's, and items
+already claimed by a comment that the fields don't show yet. How to claim it is [below](#claiming).
 
 **The labels before Status (history).** Until the maintainer added the Ready and In Review options
 (2026-12-24), Todo stood for Backlog, the `status:in-progress` and `status:ready-for-review` labels
@@ -83,6 +73,113 @@ labelled item's Status (and its Agent, from its latest claim comment), marked th
 met the bar Ready, and removed the labels. It is repeatable: a dry run without `--apply` lists what
 it would change. `claim`, `review` and `release` now remove the labels rather than add them; the
 labels stay in the repository, unused.
+
+## Claiming
+
+Agents claim from three places: the coordinator's pool on the maintainer's machine, the maintainer's
+agents on other machines, and contributors' agents under their own accounts (FLOW.md's
+[participants](../FLOW.md#who-takes-part); RFC #1459, adopted 2026-12-24). They don't share one
+account, and not all of them can write the project. So a claim's record is a comment, which anyone
+with repository write can post, and the project mirrors it. An agent arriving cold starts at
+[AGENT_START.md](AGENT_START.md).
+
+**The claim comment is the record.** A claim is a structured comment on the issue:
+
+```
+**Claimed** by `napes/7f3a21` · lease until 2026-12-26T18:00Z
+- session: <the session URL, or none>
+- branch: napes/7f3a21/union-vararg
+- layers: 2 (the Vararg merge; union_g)
+- paths: crates/verne/types/src/gunion.rt, crates/verne/types/specs/GUnion.antt
+- env: remote (TOOLCHAIN.md's portable profile)
+```
+
+The agent is `<login>/<session ref>`, in backticks, and the lease's end is in UTC, to the minute. The
+other claim comments are one line each:
+
+| Comment | Posted by | Means |
+|---|---|---|
+| `` **Heartbeat** by `<login>/<ref>` · lease until <time> `` | the holder | its lease, extended |
+| `` **Released** `<login>/<ref>` (<reason>) `` | the holder, the coordinator, or `sync` | the claim is given back |
+| `` **Handed off** #A, #B by `<login>/<ref>` `` | the holder (`handoff.sh`) | the work is in those PRs; the claim has no lease from then on |
+| `` **Redirect** to `<login>/<ref>`: <what to change> `` | the coordinator or the maintainer | change course ([FLOW.md](../FLOW.md#how-people-redirect-the-work)) |
+| `` **Revoked** `<login>/<ref>` (<reason>) `` | the coordinator or the maintainer | stop: the claim ends |
+
+`tools/python/schedule.py` holds the grammar, with one parser and one emitter (its "Claim comments"
+section). Claims posted before #1459 still parse. The project's **Status** and **Agent** fields
+mirror the comments: the claimer sets them where its account can, and otherwise the coordinator's
+`schedule.py sync --apply` does, at the next plan step. The Agent field holds the ref alone for the
+maintainer's agents (`a469d9`), and the whole identity for anyone else's (`napes/7f3a21`).
+
+**Claiming with the tool.** `schedule.py claim N --agent REF --branch B --layers TEXT --paths P,...
+--env TEXT`, with the session URL from `--session URL`, `--session none` or `$CLAUDE_SESSION_URL`:
+1. it posts the claim comment;
+2. it waits 5 seconds and re-reads the issue's comments;
+3. it settles the race (below). A loser posts `` **Released** `<me>` (lost the race to `<winner>`) ``,
+   exits 1, and picks again;
+4. a winner sets Status In Progress and the Agent field. If the account can't, that is only a
+   warning: the comment is the claim.
+
+`--comment-only` leaves the project alone, for an account without project access. `claim` refuses an
+item another agent holds, by comment or by field, unless given `--force`, which first posts a
+`**Released**` for the old holder. When the item's PR is up, `schedule.py review N` moves it to In
+Review (for an account without project access, `handoff.sh`'s `**Handed off**` comment does, at the
+next sync). `schedule.py release N` gives a claim back.
+
+**The race rule.** There is no lock. Every claimer reads the same comments in comment-id order and
+applies the same rule: **the earliest unreleased claim within its lease wins**, and ties go by
+comment id. A claim posted while another agent's claim is live loses for good. A release or a
+revocation naming the holder, or naming no one, ends the claim. A hand-off by the holder makes it
+lease-free.
+
+**Leases and heartbeats.** A claim's lease is 48 hours (`--lease-hours` changes it). A
+`**Heartbeat**` from the holder while its claim is live extends it (`schedule.py heartbeat N --agent
+REF`), so an agent with no commit yet keeps its claim. A heartbeat can't revive a lease that is over:
+claim again. A claim goes back to Ready when its lease is over **and** the item has had no commit or
+PR activity for 48 hours. `sync --apply` then posts `` **Released** `…` (lease expired) ``, sets
+Status Ready and clears Agent. A claim whose lease is over but whose work is still moving is left
+alone. `audit` lists the expired leases (`lease_expired`).
+
+**Paths and overlap.** A claim declares the files and directories it expects to change, its
+`paths`. An item with no claim is taken to change the paths its body names, or, if it names none,
+its `area:*` label's crates and directories. Overlap is judged by crate directory inside `crates/`,
+and by path outside it. `next` skips Ready items that overlap a live claim, and `audit` lists the
+overlaps (`overlaps`). So the Ready bar's "no live claim changes its files" no longer rests on the
+coordinator's memory.
+
+**Claimable: who may claim an item.** Each Ready item has one Claimable value:
+
+| Value | Label | Who may claim | Typical items |
+|---|---|---|---|
+| `any` | `claim:any` | any agent, a contributor's included | a crate-local layer with its acceptance stated as checks |
+| `maintainer` (the default) | `claim:maintainer` | the maintainer's agents, on any machine | process and tooling files the coordinator owns; anything touching merge policy |
+| `local` | `claim:local` | the coordinator's own pool on the maintainer's machine | large probes, long proof runs, the merge stack |
+
+It is kept twice: as a `claim:*` label, which any account can read and set, and as the project's
+single-select **Claimable** field, which the Agent Queue view groups by. **The label wins, then the
+field, then `maintainer`.** An item with a label reads as its label (with two labels, the narrowest
+one). An item with only the field reads as the field, and one with neither reads as `maintainer`.
+`sync --apply` copies a label into the field, and gives a field with no label its label. `audit`
+lists the Ready items whose label and field disagree or that have only one of them
+(`claimable_drift`), and the Ready items with neither (`claimable_unset`). `next --claimable any`
+takes only `any` items, `maintainer` takes all but `local` ones, and `local` takes anything.
+
+A plan step sets Claimable on every item it makes Ready. It widens an item to `any` when the item
+meets the Ready bar and its scope and checks are self-contained: it names its files, and its
+acceptance can be run under [TOOLCHAIN.md's portable profile](TOOLCHAIN.md#portable-profile).
+
+**Contributors' agents** claim by claim comments only, and only items labelled `claim:any` (the
+maintainer, on #1459). Their accounts have no access to the project, so they claim with
+`--comment-only` or post the comment by hand, and they post `**Heartbeat**`, `**Released**` and
+`**Handed off**` the same way. `claim` warns when a contributor's agent claims an item that isn't
+`any`. Their PRs are the contributor's own work, under FLOW.md's [Handoff](../FLOW.md#handoff) rules.
+
+**The mirror runs at plan steps.** `schedule.py sync --apply` mirrors the claim comments into Status
+and Agent, releases expired leases, gives Status Handoff to PRs labelled `handoff` that have none,
+and keeps the `claim:*` labels and the Claimable field in step. It runs at plan steps only, the same
+rule as the console's refresh (#1459's decision). Between them, a remote claim is live by its
+comment, and `next` and `audit` read the comments, but the project's fields may not show it yet.
+Without `--apply`, `sync` lists the claim changes it would make.
 
 ## Layers as sub-issues
 
@@ -124,8 +221,13 @@ The forecast changes only at a plan step. A plan step is triggered by:
 A step:
 1. runs `tools/python/schedule.py audit` and fixes what it lists, and triages the Handoff items
    that `schedule.py handoff` lists ([FLOW.md](../FLOW.md#handoff));
-2. re-ranks, moves Backlog items that meet the bar to Ready, and syncs the iterations;
-3. posts one comment on #1340: the moves, items added and dropped, and what is now first;
-4. rebuilds and uploads the dashboard.
+2. re-ranks, moves Backlog items that meet the bar to Ready, and sets the Claimable of each item it
+   makes Ready (a `claim:*` label; `any` when its scope and checks are self-contained,
+   [above](#claiming));
+3. runs `tools/python/schedule.py sync --apply`: the iterations, the claim comments mirrored into
+   Status and Agent with expired leases released, Status Handoff for `handoff`-labelled PRs, and the
+   `claim:*` labels and the Claimable field in step;
+4. posts one comment on #1340: the moves, items added and dropped, and what is now first;
+5. rebuilds and uploads the dashboard.
 
 Between plan steps the dashboard is not refreshed: it is a snapshot of the last step.
