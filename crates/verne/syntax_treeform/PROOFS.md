@@ -5,11 +5,12 @@ What `syntax_treeform` claims, and how each claim stands (#369; the format is `t
 | Id | Claim | Status | Rests on |
 |---|---|---|---|
 | `syntax_treeform.project` | `project` is `specs.project`: the tree that JuliaSyntax's `SyntaxNode` shows of nodes in postorder over a source, or none if they aren't one tree | proved: `project` | |
-| `syntax_treeform.passes` | `passes` is `specs.passes`: a parse test passes when the source's validated parse, projected, and the tree its `.tree` text reads to are both there, fit, and are written alike | proved: `passes` | `syntax_treeform.project` |
-| `syntax_treeform.pair_writes` | a passing parse test's two trees, the source's projected parse and the tree its `.tree` text reads to, are written alike, and both fit | proved: `passes-writes` | `syntax_treeform.passes` |
+| `syntax_treeform.passes` | `passes` is `specs.passes`: a parse test passes when the source's validated parse, projected, is there and well formed, the tree its `.tree` text reads to is there, both fit, and they are written alike | proved: `passes` | `syntax_treeform.project`, `treeform.well_formed` |
+| `syntax_treeform.pair_writes` | a passing parse test's two trees, the source's projected parse and the tree its `.tree` text reads to, are written alike, both fit, and the projected one is well formed | proved: `passes-writes` | `syntax_treeform.passes` |
 | `syntax_treeform.pair_parses` | a passing parse test's source parses to one tree | proved: `passes-parses` | `syntax_treeform.passes` |
 | `syntax_treeform.pair_reads` | a passing parse test's `.tree` text reads | proved: `passes-reads` | `syntax_treeform.passes` |
-| `syntax_treeform.pair_same` | a passing parse test's two trees are one tree when both are well formed | proved: `passes-same` | `syntax_treeform.pair_writes` |
+| `syntax_treeform.pair_same` | a passing parse test's two trees are one tree | proved: `passes-same` | `syntax_treeform.pair_writes`, `treeform.write-read`, `treeform.write-injective` |
+| `syntax_treeform.pair` | a passing parse test's source parses to the tree its `.tree` text reads to: `read false T ≡ Ok (u, rest)` gives `parsed d s ≡ some u` | proved: `passes-tree` | `syntax_treeform.pair_same`, `syntax_treeform.pair_parses` |
 | `syntax_treeform.head_text` | `head_text` is `specs.head_text`: a head with the suffixes of its flags, as `untokenize(head)` writes them | proved: `head_text` | |
 | `syntax_treeform.number_text` | `number_text` is `Number.number_text`: a number literal's leaf, `repr` of its value (integers, and `Float64` through base's `print_float`) | proved: `number_text` | |
 | `syntax_treeform.leaf_text` | a string's, a character's and a name's leaf are `string_text`, `char_text` and `name_text`: `repr` of `syntax`'s decoded value, or `✘` where it has none | proved: `leaf_text` | |

@@ -21,6 +21,7 @@ match read(text, true) {
 | `Tree` | A `Leaf` (its `text`, and its `kind` if that is known) or a `Node` (its `head` with JuliaSyntax's flags, as `call-i`, and its `children`). |
 | `write(tree)` | The tree's text, `specs.write`, or `None` if it nests deeper than `MAX_DEPTH`. |
 | `read(text, kinds)` | The tree at the start of `text` and where the text after it starts, or a `ReadError`. With `kinds`, a leaf that ends in `::Kind` has that kind; without, a leaf is its whole text. |
+| `well_formed(tree, kinds)` | Whether the form holds `tree`: `specs.well_formed kinds` and no deeper than `MAX_DEPTH` (`specs.fits`), the hypotheses of `read-write` and `write-injective`. |
 | `ReadError`, `Reason` | The line, counted from 1, and why. `Reason::text` is the reason in words. |
 | `MAX_DEPTH` | 2000: how many inner nodes may stand one in another. |
 
@@ -58,14 +59,14 @@ They are exported as `Rattle.treeform.specs.Lemmas.*`. The reader works a line a
 
 ## How it is checked
 
-- **Proofs:** each function is total and proved equal to its spec when the crate is built (`bazel build //crates/util/treeform`), and the theorems above are proved of the specs. The claims are listed in [`PROOFS.md`](PROOFS.md).
+- **Proofs:** each function is total and proved equal to its spec when the crate is built (`bazel build //crates/util/treeform`), `well_formed` to `fits MAX_DEPTH && well_formed`, and the theorems above are proved of the specs. The claims are listed in [`PROOFS.md`](PROOFS.md).
 - **Planted bugs:** each claim was checked by planting bugs in the code and in the specs and seeing the build refuse them.
-- **Tests** ([`src/tests.rt`](src/tests.rt)): the line and the reason of each kind of error, leaves that hold parentheses and spaces, and a tree of `MAX_DEPTH` levels read, written and dropped on a test thread's stack.
+- **Tests** ([`src/tests.rt`](src/tests.rt)): the line and the reason of each kind of error, leaves that hold parentheses and spaces, a tree of `MAX_DEPTH` levels read, written and dropped on a test thread's stack, and `well_formed` on each of its conditions.
 - **The corpus:** [`tests/conformance/treeform`](../../../tests/conformance/treeform/README.md) reads and rewrites each of JuliaSyntax's 320 trees byte for byte.
 - **Not proved:** the line that a `ReadError` names; that the end `read` gives is within the text where nothing follows the tree (its spec says only what is left from there, so a caller must check before it slices up to it); and that the native stack is deep enough for `MAX_DEPTH`. Tests check both. A `Tree` built by hand can be deeper than `MAX_DEPTH`: `write` refuses it, but dropping it recurses as deep as it goes.
 
 ## Pitfalls
 
-- **`Tree` has no `==`.** Compare two trees by what `write` gives: `write-injective` says that trees with one text are equal, if both are well formed for the same `kinds` and no deeper than `MAX_DEPTH`.
+- **`Tree` has no `==`.** Compare two trees by what `write` gives: `write-injective` says that trees with one text are equal, if both are well formed for the same `kinds` and no deeper than `MAX_DEPTH`, which `well_formed` checks. A tree that `read` gave always is (`write-read`).
 - **Pass `kinds: false` for `tree.jl`'s files.** They have no kinds, and a leaf such as `var"a::b"`'s would lose its end to a kind that isn't there.
-- **A leaf can fall outside the form.** `var"(a"` and `var" a"` give leaves that start with `(` and with a space, which no reader of this form can tell from a node and from indentation. `write` still writes them, but `read-write` doesn't cover them: check `specs.well_formed`'s conditions first.
+- **A leaf can fall outside the form.** `var"(a"` and `var" a"` give leaves that start with `(` and with a space, which no reader of this form can tell from a node and from indentation. `write` still writes them, but `read-write` doesn't cover them: check `well_formed` first.
