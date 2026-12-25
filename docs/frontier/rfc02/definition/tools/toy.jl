@@ -299,6 +299,12 @@ function c_type(fr, @nospecialize(t))
     ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), t, fr.code.method.sig, fr.code.sparams)
 end
 
+# C functions that are functions of the prelude's here, with the same arguments
+const CALLED_BACK = Dict{Symbol,Any}(:jl_eqtable_put => P.eqtable_put, :jl_eqtable_get => P.eqtable_get, :jl_eqtable_pop => P.eqtable_pop,
+    :jl_eqtable_nextind => P.eqtable_next, :jl_idset_peek_bp => P.idset_find, :jl_idset_put_key => P.idset_add, :jl_idset_put_idx => P.idset_note,
+    :jl_idset_pop => P.idset_remove, :jl_gc_enable => P.gc_enable, :jl_gc_is_enabled => P.gc_is_enabled,
+    :jl_enter_threaded_region => P.enter_loop, :jl_exit_threaded_region => P.exit_loop, :jl_in_threaded_region => P.in_loop)
+
 function foreign_call!(st, fr, s::Expr)
     name = c_name(fr, s.args[1])
     ret = c_type(fr, s.args[2])
@@ -317,9 +323,7 @@ function foreign_call!(st, fr, s::Expr)
     end
     # these count for the host, but each `try` of the host's sets the count back, and `step!` has one
     c in (:jl_sigatomic_begin, :jl_sigatomic_end) && return store!(fr, nothing)
-    own = c === :jl_eqtable_put ? P.eqtable_put : c === :jl_eqtable_get ? P.eqtable_get : c === :jl_eqtable_pop ? P.eqtable_pop :
-        c === :jl_eqtable_nextind ? P.eqtable_next : c === :jl_idset_peek_bp ? P.idset_find : c === :jl_idset_put_key ? P.idset_add :
-        c === :jl_idset_put_idx ? P.idset_note : c === :jl_idset_pop ? P.idset_remove : c === :jl_gc_enable ? P.gc_enable : nothing
+    own = get(CALLED_BACK, c, nothing)
     own === nothing || return call!(st, fr, own, args, fr.world)
     c === :jl_lower && return isdefined(P, :lower) ? call!(st, fr, P.lower, args, max(fr.world, SINCE)) : throw(Stop("the prelude has no lowerer"))
     c === :jl_gc_new_weakref_th && return call!(st, fr, P.add_weak, Any[WeakRef(args[2])], fr.world)

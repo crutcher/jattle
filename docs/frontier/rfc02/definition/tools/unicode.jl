@@ -56,7 +56,9 @@ println("\n-- the categories' names\nabbrev pub category_names : List (List ℕ)
 src = ARGS[1]
 scheme = read(joinpath(src, "julia-parser.scm"), String)
 lists = first(split(scheme[findfirst("(define prec-assignment", scheme)[1]:end], "(define (operator-precedence"))
-words = unique(replace(w, "|" => "") for w in split(replace(lists, r";[^\n]*" => ""), r"[\s()'`,]+"))
+# a symbol of Scheme's may stand between bars, with a backslash before a bar or a backslash in it: |\\|\\||
+plain(w) = startswith(w, "|") && endswith(w, "|") ? replace(w[2:end-1], r"\\(.)" => s"\1") : w
+words = unique(plain(m.match) for m in eachmatch(r"\|(?:\\.|[^|\\])*\||[^\s()'`,|;]+", replace(lists, r";[^\n]*" => "")))
 is_operator(s) = ccall(:jl_is_operator, Cint, (Cstring,), s) != 0
 precedence(s) = ccall(:jl_operator_precedence, Cint, (Cstring,), s)
 is_syntactic(s) = ccall(:jl_is_syntactic_operator, Cint, (Cstring,), s) != 0

@@ -9,12 +9,12 @@ use julia.Known as K
 use julia.Names as N
 from julia.Names use Foreign, name_of
 from julia.State use
-    Cell, Defs, Place, Ref, Text, Ty, Val, bits, constant, def, empty, gap, inside, letters, more, mutable, nowhere, plain, ptr, ref, struct,
-    sym, typ, var
+    Cell, Defs, Place, Ref, Text, Ty, Val, bits, constant, def, empty, entry, gap, inside, letters, more, mutable, nowhere, plain, ptr, ref,
+    struct, sym, typ, var, vararg, varargs
 from julia.Lists use all_of, each, from, len, nth, upto
 from julia.Maps use same_ref
 from julia.Verbs use Do, definitions, give, head, new, throw, ◌>>=◌, ◌>>◌
-from julia.Types use alike, any_free, decl, field_names, field_types, pack, place_of, same_ty, under_one, var_ref
+from julia.Types use alike, any_free, any_free_val, decl, field_names, field_types, pack, place_of, same_ty, under_one, var_ref
 from julia.Layout use concrete, element, fields_placed, stride
 from julia.Bytes use byte_list, is_pointer
 from julia.Fields use Store, VOID, elements, memory_of, new_row, store_of, window
@@ -26,6 +26,7 @@ from julia.Hash use object_id
 from julia.Rows use
     Judge, can't_happen, complain, equal_types, int, letter_cells, new_text, no_row, not_yet, out_of_bounds, svec, type_error,
     undefined_behavior, unit
+from julia.TypeRows use TYPE
 
 -- ---- Texts behind a pointer
 
@@ -103,7 +104,15 @@ all_there (none ∷ cs) = undefined_behavior "a value that isn't there"
 
 -- ---- Types
 
+-- `body where v`. Around a `Vararg{T, N}` it goes inside, to the T, or takes an N away.
 abbrev pub quantified : Ty → Ty → Do Val
+quantified (var v) (vararg t) = give (typ (vararg (under_one v t)))
+quantified (var v) (varargs t n) =
+  cond (any_free_val (same_ref (var_ref v)) [] n)
+    (cond (any_free (same_ref (var_ref v)) [] t)
+      (complain K.ErrorException (bytes "Wrapping `Vararg` directly in UnionAll is disallowed if the typevar occurs in both `T` and `N`"))
+      (give (typ (vararg t))))
+    (give (typ (varargs (under_one v t) n)))
 quantified (var v) t = give (typ (under_one v t))
 quantified v t = undefined_behavior "`where` without a variable"
 
@@ -189,7 +198,9 @@ runtime N.jl_operator_precedence J w t (ptr u p o ∷ []) = do x ← text_at p o
 runtime N.jl_is_syntactic_operator J w t (ptr u p o ∷ []) = do x ← text_at p o; give (bits t (elim (operator x) [ some r ↦ cond r.2 1 0 | none ↦ 0 ]))
 runtime N.jl_types_equal J w t (typ a ∷ typ b ∷ []) = do D ← definitions; same_ ← equal_types J D a b; give (bits t (cond same_ 1 0))
 runtime N.jl_type_unionall J w t (typ v ∷ typ a ∷ []) = quantified v a
+runtime N.jl_type_unionall J w t (typ v ∷ a ∷ []) = type_error "UnionAll" "" TYPE a
 runtime N.jl_has_typevar J w t (typ a ∷ typ (var v) ∷ []) = give (bits t (cond (any_free (same_ref (var_ref v)) [] a) 1 0))
+runtime N.jl_has_typevar J w t (a ∷ typ (var v) ∷ []) = give (bits t 0)
 runtime N.jl_get_fieldtypes J w t (typ a ∷ []) = do D ← definitions; give (svec (each typ (field_types D a)))
 runtime N.jl_get_field_offset J w t (typ a ∷ bits u i ∷ []) = do D ← definitions; o ← offset_of D a i; give (bits t o)
 runtime N.jl_object_id J w t (v ∷ []) = do h ← object_id v; give (bits t h)
@@ -210,7 +221,7 @@ runtime N.jl_gc_enable_finalizers_internal J w t [] = give unit
 runtime N.jl_gc_disable_finalizers_internal J w t [] = give unit
 runtime N.jl_gc_run_pending_finalizers J w t vs = give unit
 runtime N.jl_gc_collect J w t vs = give unit
-runtime N.jl_get_ptls_states J w t [] = give (ptr t nowhere 0)
+runtime N.jl_get_ptls_states J w t [] = give (ptr t (entry N.jl_get_ptls_states) 0)  -- C's own record of a thread
 runtime N.jl_cpu_wake J w t [] = give unit
 runtime N.jl_cpu_suspend J w t [] = give unit
 runtime N.jl_gc_safepoint J w t [] = give unit
@@ -233,4 +244,5 @@ runtime N.jl_wakeup_thread J w t vs = give unit
 -- pool 1 is the default one. The interactive one, 0, has no thread, and `Base` puts no task there
 runtime N.jl_set_task_threadpoolid J w t (_ ∷ bits u n ∷ []) = cond (eqb n 1) (give (bits t 1)) (cond (eqb n 0 || eqb n 255) (not_yet "a task in another pool") (give (bits t 0)))
 runtime N.jl_get_task_threadpoolid J w t vs = give (bits t 1)
+runtime N.jl_threadpoolid J w t vs = give (bits t 1)
 runtime f J w t vs = no_row (name_of f)

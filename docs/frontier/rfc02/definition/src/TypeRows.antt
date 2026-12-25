@@ -10,7 +10,7 @@ use julia.Known as K
 from julia.State use
     Defs, Text, Ty, Val, Vals, Var, abstract, bits, bottom, def, empty, every, gap, more, named, only, primitive, ptr, ref, start, struct,
     sym, tvar, typ, type, union, var, vararg, varargs
-from julia.Lists use each, join, len, nth, same
+from julia.Lists use all_of, each, join, len, nth, same, upto
 from julia.Verbs use Do, definitions, give, new, throw, ◌>>=◌, ◌>>◌
 from julia.Types use
     alike, decl, field_names, field_types, given, is_named, isa_type, kind_of, lower, members, open_ty, pack, place_of, put_ty, same_ty,
@@ -154,10 +154,52 @@ abbrev pub all_members : List Ty → List Ty
 all_members [] = []
 all_members (t ∷ ts) = members t (all_members ts)
 
+-- `Union{Tuple{}, Tuple{T}, Tuple{T, T, Vararg{T}}}` is `Tuple{Vararg{T}}`, as in rc1. The members are walked from the last one down, so the list is
+-- turned round here; one that went into another leaves `none` behind, and nothing is looked for beyond that.
+abbrev pub all_are : Ty → List Val → Bool
+all_are t [] = true
+all_are t (v ∷ vs) = same_val (typ t) v && all_are t vs
+
+abbrev pub of_tuple : Option Ty → Option (List Val)
+of_tuple (some (named n ps)) = cond (eqb n K.Tuple′) (some (given ps)) none
+of_tuple t = none
+
+-- `Tuple{T, ..., T, Vararg{T}}`: the T, and how many stand before the last
+abbrev pub repeats : Option Ty → Option (Ty × ℕ)
+repeats u = elim (of_tuple u) [
+    some ps ↦ elim (nth ps (len ps - 1)) [ some (typ (vararg t)) ↦ cond (leb 2 (len ps) && all_are t (upto (len ps - 1) ps)) (some (t, len ps - 1)) none | _ ↦ none ]
+  | none ↦ none
+  ]
+
+abbrev pub taken_in : Ty → ℕ → List (Option Ty) → ℕ × List (Option Ty)
+taken_in t m [] = (m, [])
+taken_in t m (u ∷ us) = elim (of_tuple u) [
+    none ↦ (m, u ∷ us)
+  | some ps ↦ cond (leb m (len ps)) (behind u (taken_in t m us))
+      (cond (not (eqb (suc (len ps)) m)) (m, u ∷ us) (cond (all_are t ps) (behind none (taken_in t (m - 1) us)) (behind u (taken_in t m us))))
+  ]
+  where
+    behind : Option Ty → ℕ × List (Option Ty) → ℕ × List (Option Ty)
+    behind u (k, us) = (k, u ∷ us)
+
+abbrev pub merged : ℕ → List (Option Ty) → List Ty
+merged zero us = []
+merged (suc n) [] = []
+merged (suc n) (u ∷ us) = elim (repeats u) [
+    none ↦ join (merged n us) (elim u [ some t ↦ t ∷ [] | none ↦ [] ])
+  | some r ↦ let (m, rest) = taken_in r.0 r.1 us in
+      join (merged n rest) (named K.Tuple′ (pack (join (all_of m (typ r.0)) (typ (vararg r.0) ∷ []))) ∷ [])
+  ]
+
+abbrev pub turned : List Ty → List (Option Ty) → List (Option Ty)
+turned [] us = us
+turned (t ∷ ts) us = turned ts (some t ∷ us)
+
 abbrev pub united : Judge → Defs → List Ty → Do Ty
 united J D ts = do
   us ← uncovered J D [] (all_members ts)
-  give (union_of (in_order D [] us))
+  let ts = in_order D [] us
+  give (union_of (merged (suc (len ts)) (turned ts [])))
 
 -- ---- apply_type
 
