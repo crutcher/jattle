@@ -8,8 +8,9 @@
 -- - a statement out of fuel (each statement has `fuel` steps).
 -- Its outcome is the last statement's value (`nothing` for none), or the exception. A line's statements
 -- separated by `;` are top-level statements each (`flat`).
-from Prim.Native.Nat use ℕ, ◌+◌
-from std.List use List, [], ◌∷◌, ◌++◌
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌<◌
+from std.Logic use ◌⊎◌
+from std.List use List, [], ◌∷◌, ◌++◌, reverse
 from std.Bool use Bool, cond, true, false
 from Rattle.syntax.types use tree-Head as Head, Toplevel
 from Rattle.syntax.specs.Classes use same_head
@@ -18,7 +19,9 @@ from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
 from Rattle.ir.specs use CodeInfo
 from Rattle.ir.specs.Linear use renumber
 from Rattle.eval.specs.Process use Process, Global, emit, uncaught, start, assigned, constant, declared, imported, Event, emit_all, log, soft_scope, with_bodies
-from Rattle.eval.specs.EvalIr use eval_ir, eval_ir_in, finished, out_of_fuel, Result as RunResult, prog_bodies
+from Rattle.eval.specs.EvalIr use eval_ir, eval_ir_in, finished, out_of_fuel, Result as RunResult, prog_bodies,
+    Machine, State as MState, s_run, depth, weight, out_of_calls
+from Rattle.eval.specs.Lemmas.Trace use after
 from Rattle.lower.specs.Desugar use desugar, has_def
 from Rattle.lower.specs.Scopes use resolve, State, Error
 from RattleGenerated.Prelude use Result, Ok, Err
@@ -189,3 +192,101 @@ run_at-cont fuel v k e es p = refl
 -- ending and process `run_program`'s).
 abbrev pub run_program_at : ℕ → a.Expr → Ended × Process × ℕ
 run_program_at fuel top = run_at fuel nothing 1 (a.spine top).1 start
+
+-- ---- A program part-way (#921, docs/design/machine.md; re-ported from #1166)
+--
+-- A run can pause, for whoever runs it to write what it did so far, and go on. What matters of a paused
+-- program is what it has left to do (`whole_of`): going on doesn't change it. Which evaluator runs it is the
+-- host's (the code's `Root`): the machine pauses at any move, the recursion between statements. The two
+-- agree, so `whole_of` doesn't say which.
+
+-- A statement lowered, its warnings logged, and the program's bodies taken out of its process: its code,
+-- ready to run with the bodies `bs` in process `q`; or stopped before it runs, by lowering.
+pub data Begun : Type 0 where
+  runs : CodeInfo → Option (List CodeInfo) → Process → Begun
+  stops : Ended → Process → Begun
+
+-- A statement begun, run to its end with `fuel` steps.
+abbrev pub begun_end : ℕ → Begun → Step
+begun_end fuel (runs ci bs q) = ended_of (run_code fuel ci bs q)
+begun_end fuel (stops x q) = stop x q
+
+-- A begun statement's process holds no bodies: they are in `runs`' own.
+abbrev pub Bare : Begun → Type 0
+Bare (runs ci bs q) = Process.bodies q ≡ none
+Bare (stops x q) = Unit {0}
+
+-- A statement's run in the machine: its code, the program's bodies, and the machine's state.
+pub record Inside : Type 0 where
+  pub ci : CodeInfo
+  pub bodies : Option (List CodeInfo)
+  pub state : MState
+
+-- How a statement's run ended, as `run_code` gives it: with the program's bodies, a callee's `exhausted`
+-- is out of fuel (`out_of_calls`, as `eval_ir_in`), and the bodies go back into the process.
+abbrev pub settled : Option (List CodeInfo) → RunResult → RunResult
+settled none r = r
+settled (some bs) r = out_of_calls r
+
+abbrev pub ended_in : Option (List CodeInfo) → RunResult → Process → Step
+ended_in bs r q = ended_of (settled bs r, with_bodies bs q)
+
+-- The statement run to its end by the machine.
+abbrev pub inside_end : Inside → Step
+inside_end i =
+  ended_in (Inside.bodies i) (s_run depth (Inside.ci i) (Inside.bodies i) (Inside.state i)).0
+    (Machine.process (s_run depth (Inside.ci i) (Inside.bodies i) (Inside.state i)).1)
+
+-- Between two statements, or inside one.
+pub data Now : Type 0 where
+  between : Process → Now
+  inside : Inside → Now
+
+-- A paused program: each statement's `fuel`, the last statement's value, the top-level child it is in (its
+-- number, from 1), that child's statements and the children still to come, each the latest first as the code
+-- holds them, and where it is.
+pub record Running : Type 0 where
+  pub fuel : ℕ
+  pub last : Value
+  pub k : ℕ
+  pub kids : List a.Expr
+  pub rest : List a.Expr
+  pub now : Now
+
+abbrev pub running : ℕ → Value → ℕ → List a.Expr → List a.Expr → Now → Running
+running f v k kids rest n = record { fuel = f; last = v; k = k; kids = kids; rest = rest; now = n }
+
+-- What it has left to do, done: how the program ends, its process, and the child that stopped it.
+abbrev pub whole_of : Running → Ended × Process × ℕ
+whole_of r = cont (Running.fuel r) (Running.k r) (reverse (Running.rest r)) (elim (Running.now r) [
+  | between p ↦ steps (Running.fuel r) (Running.last r) (reverse (Running.kids r)) p
+  | inside i ↦ bind_step (inside_end i) (λ w q. steps (Running.fuel r) w (reverse (Running.kids r)) q)
+])
+
+-- Paused again, or over.
+pub data Going : Type 0 where
+  more : Running → Going
+  over : Ended → Process → ℕ → Going
+
+abbrev pub left : Going → Ended × Process × ℕ
+left (more r) = whole_of r
+left (over x p k) = (x, p, k)
+
+-- How far a paused program is from its end, within its statement: the machine's measure (eval's `weight`,
+-- which every move that goes on lowers), and none between statements.
+abbrev pub moves_left : Now → ℕ
+moves_left (between p) = 0
+moves_left (inside i) = suc (weight depth (Inside.state i))
+
+-- `g` is over, or nearer its end than `r`: fewer children to come, or as many and fewer statements in this
+-- one, or as many and fewer moves left in the statement it is in. So a loop over `advance` ends.
+abbrev pub Nearer : Going → Running → Type 0
+Nearer (over x p k) r = Unit {0}
+Nearer (more s) r =
+  (length (Running.rest s) < length (Running.rest r))
+  ⊎ ((length (Running.rest s) ≡ length (Running.rest r)) × ((length (Running.kids s) < length (Running.kids r))
+    ⊎ ((length (Running.kids s) ≡ length (Running.kids r)) × (moves_left (Running.now s) < moves_left (Running.now r)))))
+
+-- How a run ends with the events `t` before its trace.
+abbrev pub whole_after : List Event → Ended × Process × ℕ → Ended × Process × ℕ
+whole_after t r = (r.0, after t r.1, r.2)

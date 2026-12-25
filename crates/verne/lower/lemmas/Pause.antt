@@ -1,0 +1,137 @@
+-- A paused program (#921, re-ported from #1166 onto the two evaluators): the statements' runs don't depend
+-- on the trace before them, so neither does what a paused program has left to do. `between-taken` and
+-- `inside-taken` are why its trace may be taken out and written; `run_code-closed`, why a statement's code
+-- may be run by the machine, a little at a time, whichever evaluator `run_code` stands for.
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.List use length
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil, reverse
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, ok, thrown
+from Rattle.facts.specs.Lemmas.State use done, stop as halt, bind_step
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.Process use Process, Event, emit, emit_all, uncaught, with_bodies
+from Rattle.eval.specs.EvalIr use eval_ir, eval_ir_in, s_eval_ir, s_eval_ir_in, s_run, depth, entry, start_at, Result, finished, out_of_fuel,
+    Machine, State as MState, prog_bodies
+from Rattle.eval.specs.Lemmas.Machine use s_eval_ir-flat
+from Rattle.eval.specs.Lemmas.Agree use s_eval_ir_in-agrees
+from Rattle.eval.specs.Lemmas.Trace use after, after_m, after_s, Blind, blind-step, s_run-after, left_after
+from RattleGenerated.Prelude use Result as RResult, Ok, Err
+use Rattle.ast.specs as a
+from Rattle.lower.specs.Run use
+    Ended, ran, lowering_error, ran_out, Step, go_on, stop, run_code, next_bodies, ended_of, after_lower, run_one, steps, parts, run_at, cont,
+    lower_stmt, stmt_bodies, stmt_warns, logs_of, names, settled, ended_in, Inside, inside_end, Now, between, inside, Running, running,
+    whole_of, whole_after
+from Rattle.lower.specs.Desugar use has_def, desugar
+from Rattle.lower.specs.Scopes use Error
+
+-- ---- A statement's code, run by the machine
+
+pub without-bodies : (p : Process) → Process.bodies p ≡ none → with_bodies none p ≡ p
+without-bodies p e = ap (λ b. record { globals = Process.globals p; trace = Process.trace p; defs = Process.defs p; bodies = b; heap = Process.heap p }) (sym e)
+
+-- **A statement's code is run by the machine**, with bodies or without: the run sees none in its process,
+-- and they come back after (eval's `s_eval_ir-flat` and `s_eval_ir_in-agrees`).
+pub run_code-closed : (fuel : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (p : Process) → (bs ≡ none → Process.bodies p ≡ none)
+    → run_code fuel ci bs p
+      ≡ (settled bs (s_run depth ci bs (start_at 1 fuel (entry ci (with_bodies none p)))).0,
+         with_bodies bs (Machine.process (s_run depth ci bs (start_at 1 fuel (entry ci (with_bodies none p)))).1))
+run_code-closed fuel ci (some bs) p h = sym (s_eval_ir_in-agrees fuel ci (with_bodies (some bs) p))
+run_code-closed fuel ci none p h =
+  ap (λ r. (r.0, with_bodies none r.1)) (sym (s_eval_ir-flat fuel ci p))
+  ∙ ap (λ q. ((s_run depth ci none (start_at 1 fuel (entry ci q))).0, with_bodies none (Machine.process (s_run depth ci none (start_at 1 fuel (entry ci q))).1)))
+      (sym (without-bodies p (h refl)))
+
+-- ---- What a statement does doesn't see the trace before it
+
+pub emit_all-after : (t es : List Event) (p : Process) → emit_all es (after t p) ≡ after t (emit_all es p)
+emit_all-after t es p =
+  ap (λ tr. record { globals = Process.globals p; trace = tr; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p })
+    (append_assoc t (Process.trace p) es)
+
+pub emit-after : (t : List Event) (e : Event) (p : Process) → emit e (after t p) ≡ after t (emit e p)
+emit-after t e p =
+  ap (λ tr. record { globals = Process.globals p; trace = tr; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p })
+    (append_assoc t (Process.trace p) (e ∷ []))
+
+pub ended_of-after : (t : List Event) (r : Result × Process) → ended_of (r.0, after t r.1) ≡ ((ended_of r).0, after t (ended_of r).1)
+ended_of-after t (out_of_fuel, p) = refl
+ended_of-after t (finished (done w), p) = refl
+ended_of-after t (finished (halt y), p) = ap (λ q. stop (ran (thrown y)) q) (emit-after t (uncaught y) p)
+
+pub ended_in-after : (t : List Event) (bs : Option (List CodeInfo)) (r : Result) (q : Process)
+    → ended_in bs r (after t q) ≡ ((ended_in bs r q).0, after t (ended_in bs r q).1)
+ended_in-after t bs r q = ended_of-after t (settled bs r, with_bodies bs q)
+
+-- A statement's run in the machine, with the events `t` before its state's trace.
+pub inside_end-after : (t : List Event) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : MState)
+    → inside_end (record { ci = ci; bodies = bs; state = after_s t s })
+      ≡ ((inside_end (record { ci = ci; bodies = bs; state = s })).0, after t (inside_end (record { ci = ci; bodies = bs; state = s })).1)
+inside_end-after t ci bs s =
+  ap (λ r. ended_in bs r.0 (Machine.process r.1)) (s_run-after t depth ci bs s)
+  ∙ ended_in-after t bs (s_run depth ci bs s).0 (Machine.process (s_run depth ci bs s).1)
+
+pub run_code-after : (t : List Event) (fuel : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (p : Process) → (bs ≡ none → Process.bodies p ≡ none)
+    → run_code fuel ci bs (after t p) ≡ ((run_code fuel ci bs p).0, after t (run_code fuel ci bs p).1)
+run_code-after t fuel ci bs p h =
+  let s = start_at 1 fuel (entry ci (with_bodies none p)) in
+  run_code-closed fuel ci bs (after t p) h
+  ∙ ap (λ r. (settled bs r.0, with_bodies bs (Machine.process r.1))) (s_run-after t depth ci bs s)
+  ∙ ap (λ r. (r.0, after t r.1)) (sym (run_code-closed fuel ci bs p h))
+
+-- No bodies after a statement: none before it.
+pub next-none : (old : Option (List CodeInfo)) (d : Bool) (xs : List CodeInfo) → next_bodies old d xs ≡ none → old ≡ none
+next-none none d xs e = refl
+next-none (some bs) d xs e = absurd (cc (e))
+
+pub after_lower-after : (t : List Event) (fuel : ℕ) (e : a.Expr) (p : Process) (lo : RResult CodeInfo Error)
+    → after_lower fuel e (after t p) lo ≡ ((after_lower fuel e p lo).0, after t (after_lower fuel e p lo).1)
+after_lower-after t fuel e p (Err x) = refl
+after_lower-after t fuel e p (Ok ci) =
+  let bs = next_bodies (Process.bodies p) (has_def (desugar e)) (stmt_bodies (names (Process.globals p)) (length (prog_bodies (Process.bodies p))) e) in
+  let es = logs_of (stmt_warns (names (Process.globals p)) e) in
+  ap (λ q. ended_of (run_code fuel ci bs q)) (emit_all-after t es p)
+  ∙ ap ended_of (run_code-after t fuel ci bs (emit_all es p) (next-none (Process.bodies p) _ _))
+  ∙ ended_of-after t (run_code fuel ci bs (emit_all es p))
+
+pub run_one-after : (t : List Event) (fuel : ℕ) (e : a.Expr) → Blind (after t) (run_one fuel e)
+run_one-after t fuel e p = after_lower-after t fuel e p (lower_stmt (names (Process.globals p)) (length (prog_bodies (Process.bodies p))) e)
+
+-- ---- The program
+
+pub steps-after : (t : List Event) (fuel : ℕ) (v : Value) (es : List a.Expr) → Blind (after t) (steps fuel v es)
+steps-after t fuel v [] p = refl
+steps-after t fuel v (e ∷ es) p = ap (λ r. bind_step r (λ w q. steps fuel w es q)) (run_one-after t fuel e p)
+  ∙ blind-step (after t) (run_one fuel e p) (λ w q. steps fuel w es q) (λ w. steps-after t fuel w es)
+
+-- After a child's statements, given that the children after it don't see the trace either.
+pub cont-via : (t : List Event) (fuel k : ℕ) (es : List a.Expr)
+    → ((w : Value) (q : Process) → run_at fuel w (k + 1) es (after t q) ≡ whole_after t (run_at fuel w (k + 1) es q))
+    → (r : Step) → cont fuel k es (r.0, after t r.1) ≡ whole_after t (cont fuel k es r)
+cont-via t fuel k es ih (done w, p) = ih w p
+cont-via t fuel k es ih (halt x, p) = refl
+
+pub run_at-after : (t : List Event) (fuel : ℕ) (v : Value) (k : ℕ) (es : List a.Expr) (p : Process)
+    → run_at fuel v k es (after t p) ≡ whole_after t (run_at fuel v k es p)
+run_at-after t fuel v k [] p = refl
+run_at-after t fuel v k (e ∷ es) p = ap (cont fuel k es) (steps-after t fuel v (parts e) p)
+  ∙ cont-via t fuel k es (λ w q. run_at-after t fuel w (k + 1) es q) (steps fuel v (parts e) p)
+
+pub cont-after : (t : List Event) (fuel k : ℕ) (es : List a.Expr) (r : Step) → cont fuel k es (r.0, after t r.1) ≡ whole_after t (cont fuel k es r)
+cont-after t fuel k es = cont-via t fuel k es (λ w q. run_at-after t fuel w (k + 1) es q)
+
+-- **What a paused program has left to do doesn't depend on its trace,** between statements and inside one.
+pub between-taken : (t : List Event) (fuel : ℕ) (v : Value) (k : ℕ) (kids rest : List a.Expr) (p : Process)
+    → whole_of (running fuel v k kids rest (between (after t p))) ≡ whole_after t (whole_of (running fuel v k kids rest (between p)))
+between-taken t fuel v k kids rest p =
+  ap (cont fuel k (reverse rest)) (steps-after t fuel v (reverse kids) p) ∙ cont-after t fuel k (reverse rest) (steps fuel v (reverse kids) p)
+
+pub inside-taken : (t : List Event) (fuel : ℕ) (v : Value) (k : ℕ) (kids rest : List a.Expr) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : MState)
+    → whole_of (running fuel v k kids rest (inside (record { ci = ci; bodies = bs; state = after_s t s })))
+      ≡ whole_after t (whole_of (running fuel v k kids rest (inside (record { ci = ci; bodies = bs; state = s }))))
+inside-taken t fuel v k kids rest ci bs s =
+  let i : Inside = record { ci = ci; bodies = bs; state = s } in
+  ap (λ x. cont fuel k (reverse rest) (bind_step x (λ w q. steps fuel w (reverse kids) q))) (inside_end-after t ci bs s)
+  ∙ ap (cont fuel k (reverse rest)) (blind-step (after t) (inside_end i) (λ w q. steps fuel w (reverse kids) q) (λ w. steps-after t fuel w (reverse kids)))
+  ∙ cont-after t fuel k (reverse rest) (bind_step (inside_end i) (λ w q. steps fuel w (reverse kids) q))

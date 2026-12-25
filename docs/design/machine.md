@@ -109,6 +109,32 @@ One more lemma is for later proofs about calls. `move-above`: a move with other 
 is the same move, with `length k` more room. So what a body does can be proved once, on an empty list,
 and used under any callers.
 
+## Stopping and going on
+
+A `State` is a value, so a run can stop after any number of moves and go on later (#921, re-ported from
+#1165 and #1166 onto the two roots):
+
+- `s_listen n` (`crates/verne/eval/specs/EvalIr.antt`) makes up to `n` moves and stops after the first that
+  makes an event. Where it stops, the run goes on to the same end (`s_listen-going`, `s_listen-stopped`),
+  and if `n` isn't 0 it has fewer moves left (`s_listen-weight`). `take_events` takes the events out of a
+  paused state. No move looks at the trace (`crates/verne/eval/lemmas/Trace.antt`, `s_run-after`), so
+  taking them out changes nothing else (`s_run-quiet`).
+- Lowering carries that up to a whole program (`crates/verne/lower/specs/Run.antt`, "A program
+  part-way"). `Running` is a paused program, and `whole_of` is what it has left to do, done: how it ends,
+  its process, and which top-level statement stopped it. `advance` takes it a little further: its contract
+  is that `whole_of` is the same before and after, and that the program is over or nearer its end
+  (`Nearer`), so a pause can't become a halt. `take_trace` takes out what the run did so far: `whole_of`
+  is the same, with those events in front (`crates/verne/lower/lemmas/Pause.antt`).
+- **Which root pauses where.** On the machine, `advance` pauses inside a statement, after each event: so
+  a host that writes what `take_trace` gives, then advances, writes each `println` before the program's
+  next move, in program order. That is the eager binding (#367, and the maintainer's answer on #921). The
+  recursion can't pause inside a statement, since a waiting caller lives on the host's stack; there
+  `advance` runs a whole top-level statement, and its events come out at the statement's end, still in
+  order. So the recursion is eager at statement boundaries only.
+- `whole_of` doesn't say which root runs it: the two agree exactly (`run_code-closed`, from
+  `s_eval_ir-flat` and `s_eval_ir_in-agrees`). Fuel is counted the same on both, so nothing here needs
+  agreement "up to fuel".
+
 ## Choices, and what would change them
 
 | Choice | Now | It changes if |
@@ -124,5 +150,5 @@ and used under any callers.
   frame, and the globals.
 - **M10, `try` and `catch`:** a handler is one more field of an activation, and a throw pops callers until
   one has a handler.
-- **Output as it happens:** a `State` is a value, so a run can stop after some moves, let the binary
-  write, and go on.
+- **Output as it happens:** done in the lowering layer (above); the binary's loop is the next layer of
+  #921.
