@@ -9,7 +9,7 @@ here=$(cd "$(dirname "$0")" && pwd); vars=$1; call=$2; shift 2
 s="${FROM:-calling $call []}"; all=0; for a in "$@"; do set -- $a; k=$1; n=$2; all=$((all+k)); [ "$n" = = ] && all=$((all+1)); shift 2; if [ "$n" = = ]; then s="gives_ ($*) (fast $k ($s))"; else s="set $n ($*) (fast $k ($s))"; fi; done
 ty=$(for v in $vars z_; do printf 'ℕ → '; done); 
 # a project of its own, in which the words that aren't opened are names without a meaning, so that they stay as they are
-[ -f "$here/antt-project.json" ] || "$here/run.sh" --version > /dev/null 2>&1; d=$here/.cache/look; mkdir -p "$d/src" "$d/.cache"; cd "$d"; OPEN="same_word band $OPEN"; cp "$here/run.sh" .; for f in Kernel Image Run Fast Look ${USE:-}; do cmp -s "$here/src/$f.antt" "src/$f.antt" || cp "$here/src/$f.antt" src/; done
+[ -f "$here/antt-project.json" ] || "$here/run.sh" --version > /dev/null 2>&1; d=$here/.cache/${LOOK:-look}; mkdir -p "$d/src" "$d/.cache"; cd "$d"; OPEN="same_word band $OPEN"; cp "$here/run.sh" .; for f in Kernel Image Run Fast Look ${USE:-}; do cmp -s "$here/src/$f.antt" "src/$f.antt" || cp "$here/src/$f.antt" src/; done
 printf 'pub mod Words\npub mod Kernel\npub mod Image\npub mod Run\npub mod Fast\npub mod Look\npub mod Looking\n%s' "${USE:+pub mod $USE
 }" > src/Lib.antt
 python3 - "$here/src/Words.antt" "$OPEN" "$here/antt-project.json" <<'P'

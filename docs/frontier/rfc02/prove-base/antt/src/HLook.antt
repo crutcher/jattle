@@ -1,0 +1,75 @@
+-- `Look.antt` for a run over a heap: the same names, on a heap and a state. `look.sh` takes this one if HEAP is set.
+from Prim.Native.Nat use suc, zero, ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from base.Heap use Heap, hsteps, hstep
+from base.MemImage use image
+from base.Kernel use Frame, Op, State, Stmt, Val, Vals, call, code_at, done, ifnot, int, item, join, atom, more, empty, new, new_of, put, raised, ret, run, start, stuck, tup, value, wrote
+-- 1 for each step while the machine runs, 2 done, 3 raised, 4 stuck. A step whose outcome waits for a test has no number
+abbrev known : ℕ → ℕ
+known zero = 1
+known (suc n) = 1
+abbrev tag : State → ℕ
+tag (run []) = 4
+tag (run (f ∷ fs)) = known f.pc
+tag (done v) = 2
+tag (raised v) = 3
+tag stuck = 4
+abbrev pub tags : ℕ → Heap × State → List ℕ
+tags zero s = []
+tags (suc k) s = tag s.1 ∷ tags k (hstep image s)
+abbrev pub fast : ℕ → Heap × State → Heap × State
+fast = hsteps image
+abbrev pub calling : List Val → List Frame → State
+calling vs fs = start image vs
+-- the heap to look at: a vector with n elements at 1, and at 2 its memory, whose cells have no value, so that a read of it waits
+axiom pub contents : Vals
+abbrev pub heap : ℕ → Heap
+heap n = [ record { type = 20; cells = more (item 7 2 1) (more (tup (more (int 0 n) empty)) empty) }, record { type = 8; cells = contents } ]
+-- put a test's answer in the place of the value that is waiting
+abbrev pub set : ℕ → Val → Heap × State → Heap × State
+set n v (h, run (f ∷ fs)) = (h, run (record f { vals = put f.vals n (some v) } ∷ fs))
+set n v s = s
+-- the waiting statement gives v, and the machine goes on after it
+abbrev has_value : Option Stmt → State → State
+has_value (some (call _ _)) s = s
+has_value (some (atom _ _)) s = s
+has_value _ s = stuck
+abbrev pub gives_ : Val → Heap × State → Heap × State
+gives_ v (h, run (f ∷ fs)) = (h, has_value (code_at image f.body f.pc) (run (wrote image f v ∷ fs)))
+gives_ v s = s
+abbrev each : Frame → List Op → List (Option Val)
+each f [] = []
+each f (o ∷ os) = value image f o ∷ each f os
+abbrev reads : Frame → Option Stmt → List (Option Val)
+reads f (some (call t os)) = each f os
+reads f (some (atom t o)) = each f [ o ]
+reads f (some (new t os)) = each f os
+reads f (some (new_of t os)) = each f os
+reads f (some (ifnot o n)) = each f [ o ]
+reads f (some (ret o)) = each f [ o ]
+reads f _ = []
+pub record Place : Type 0 where
+  pub depth : ℕ
+  pub body : ℕ
+  pub pc : ℕ
+  pub stmt : Option Stmt
+  pub operands : List (Option Val)
+abbrev count : List Frame → ℕ
+count [] = 0
+count (f ∷ fs) = suc (count fs)
+abbrev pub place : Heap × State → Option Place
+place (h, run (f ∷ fs)) = some (record { depth = suc (count fs); body = f.body; pc = f.pc; stmt = code_at image f.body f.pc; operands = reads f (code_at image f.body f.pc) })
+place s = none
+-- keep the slots `ls` and the values `lv` of the top frame
+abbrev kept : ℕ → List ℕ → Bool
+kept n [] = false
+kept n (m ∷ ms) = cond (eqb n m) true (kept n ms)
+abbrev only : ℕ → List ℕ → List (Option Val) → List (Option Val)
+only n ms [] = []
+only n ms (x ∷ xs) = cond (kept n ms) x none ∷ only (suc n) ms xs
+abbrev pub trim : List ℕ → List ℕ → Heap × State → Heap × State
+trim ls lv (h, run (f ∷ fs)) = (h, run (record f { slots = only 1 ls f.slots; vals = only 1 lv f.vals } ∷ fs))
+trim ls lv s = s

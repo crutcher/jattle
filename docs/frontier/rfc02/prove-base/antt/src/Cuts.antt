@@ -1,0 +1,59 @@
+-- The rules that go with `paths.py`: what a path gives, used on the way to the end of a run, and a loop whose end is only known by
+-- what holds of it. A cut keeps some places of every frame, and not only of the top one.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from base.Fast use fast, only
+from base.Forget use Wiped, and_, none_
+from base.Kernel use Frame, State, done, raised, run, stuck
+from base.Logic use End, Goes, ends_too, go, only-fewer, upto_refl
+from base.Run use at
+
+-- for each frame, the top one first: the slots and the values to keep. Frames past the end of the list stay whole
+abbrev pub prune_frames : List (List ℕ × List ℕ) → List Frame → List Frame
+prune_frames [] fs = fs
+prune_frames (c ∷ cs) [] = []
+prune_frames (c ∷ cs) (f ∷ fs) = record f { slots = only 1 c.0 f.slots; vals = only 1 c.1 f.vals } ∷ prune_frames cs fs
+abbrev pub prune : List (List ℕ × List ℕ) → State → State
+prune cs (run fs) = run (prune_frames cs fs)
+prune cs (done v) = done v
+prune cs (raised v) = raised v
+prune cs stuck = stuck
+
+frames-wiped : (cs : List (List ℕ × List ℕ)) (fs : List Frame) → Wiped (run (prune_frames cs fs)) (run fs)
+frames-wiped [] fs = upto_refl fs
+frames-wiped (c ∷ cs) [] = none_
+frames-wiped (c ∷ cs) (f ∷ fs) = and_ (only-fewer 1 c.0 f.slots) (only-fewer 1 c.1 f.vals) (frames-wiped cs fs)
+prune-wiped : (cs : List (List ℕ × List ℕ)) (s : State) → Wiped (prune cs s) s
+prune-wiped cs (run fs) = frames-wiped cs fs
+prune-wiped cs (done v) = refl
+prune-wiped cs (raised v) = refl
+prune-wiped cs stuck = tt
+
+-- **After a path**: from the start of the path, by way of the head m, to where m goes
+pub after : {s e : State} (k : ℕ) (cs : List (List ℕ × List ℕ)) (m : State) → End e → prune cs (fast k s) ≡ m → Goes m e → Goes s e
+after {s} {e} k cs m h p r = go k (r.0, ends_too r.0 (prune cs (fast k s)) (fast k s) e h (prune-wiped cs (fast k s)) (ap (at r.0) p ∙ r.1))
+
+-- **It ends well**: the run from s ends, in a state of which P holds
+abbrev pub Ends : (State → Type 0) → State → Type 0
+Ends P s = (e : State) × End e × Goes s e × P e
+pub ends_after : {s : State} {P Q : State → Type 0} (k : ℕ) (cs : List (List ℕ × List ℕ)) (m : State) → prune cs (fast k s) ≡ m → Ends P m → ((e : State) → P e → Q e) → Ends Q s
+ends_after k cs m p (e, h, g, q) w = (e, h, after k cs m h p g, w e q)
+
+-- **Loops**, one or several, in each other or not: i says at which head the run is and what the variables are there, with all that is
+-- known of them; `Good i` is what must hold of the end. A turn ends well, or comes to a head with a smaller i, whose good ends are good here
+abbrev pub Round : {I : Type 0} (head : I → State) (size : I → ℕ) (Good : I → State → Type 0) (i : I) → Type 0
+Round {I} head size Good i = Ends (Good i) (head i)
+  ⊎ ((k : ℕ) × (cs : List (List ℕ × List ℕ)) × (j : I) × (size j < size i) × (prune cs (fast k (head i)) ≡ head j) × ((e : State) → Good j e → Good i e))
+pub loops : {I : Type 0} (head : I → State) (size : I → ℕ) (Good : I → State → Type 0) → ((i : I) → Round head size Good i) → (i : I) → Ends (Good i) (head i)
+loops {I} head size Good turn i = rounds (suc (size i)) i omega
+  where
+    rounds : (n : ℕ) (i : I) → size i < n → Ends (Good i) (head i)
+    rounds zero i l = absurd omega
+    rounds (suc m) i l = once (rounds m) (turn i)
+      where
+        once : ((j : I) → size j < m → Ends (Good j) (head j)) → Round head size Good i → Ends (Good i) (head i)
+        once again (inl r) = r
+        once again (inr (k, cs, j, less, p, w)) = ends_after k cs (head j) p (again j (omega (l, less))) w
