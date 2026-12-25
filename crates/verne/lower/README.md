@@ -383,7 +383,13 @@ and `and-refused` shows the checker refuses `n > 0 && n`.
 Where Julia's inference would conclude otherwise: a global's type is its declaration in `g`, as
 `global n::Int64` declares it (Julia infers `Any` for an undeclared global); `x = e` is accepted only for
 `e` of `x`'s type (Julia converts); `a && b` with a right side of type `T ≠ Bool` is refused (Julia gives
-`Union{Bool, T}`); only declared names are typed; comparison chains aren't checked yet.
+`Union{Bool, T}`); only declared names are typed; a chain is checked only when every comparison is a `Bool`.
+
+Comparison chains (`a < b <= c`) follow `eval`'s `chain`, `first`, `link` and `finish`. The checker's view of
+a chain's state (`CTy`) is a comparison done with its right operand's type, or an operator waiting for
+its right side; `CRes` says what a step of `eval`'s `Chain` claims for it. A chain calls each comparison by
+name (`named_call`), not through the name's value as a call does, so `Check`'s comparisons are proved a
+second time that way (`NamedOk`, `ctable-ok`). `chain-sound` makes every accepted chain a `Bool`.
 
 ## Running programs
 
