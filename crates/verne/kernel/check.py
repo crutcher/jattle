@@ -2,12 +2,16 @@
 """Runs the conformance programs on the kernel, and compares each with rc1's own `include` by the toy's rules:
 standard output, and the first line of the exception that ended the program.
 
-    python3 check.py KERNEL IMAGE JULIA [--jobs N] [--limit STEPS] [--only TEXT] [--native FOLDER] FILE_OR_FOLDER...
+    python3 check.py KERNEL IMAGE JULIA [--jobs N] [--limit STEPS] [--only TEXT] [--ours | --mixed] [--table FILE] [--native FOLDER] FILE_OR_FOLDER...
 
 rc1 runs at -O1, once for each content of a program, and what it did is kept in the folder that --native names. A program that the
 kernel stopped counts as wrong if what it had printed by then isn't how rc1's output begins.
+--ours: the programs are lowered by Verne's own front end (`crates/verne/lower`), not by Julia's. --mixed: so too, but a
+statement that it refuses goes to Julia's, by itself. --table keeps one line for each program:
+its name, what came of it, how it ended, and how many statements each lowerer lowered (and how many of Julia's
+were refused by ours), and `nameless` if a keyword call lost its names on the way.
 """
-import argparse, collections, concurrent.futures, hashlib, pathlib, re, subprocess, sys, tempfile
+import argparse, collections, concurrent.futures, hashlib, json, pathlib, re, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -17,6 +21,9 @@ parser.add_argument("--jobs", type=int, default=6)
 parser.add_argument("--timeout", type=int, default=600)
 parser.add_argument("--limit", type=int, default=2_000_000_000)
 parser.add_argument("--only", default="")
+parser.add_argument("--ours", action="store_true")
+parser.add_argument("--mixed", action="store_true")
+parser.add_argument("--table", type=pathlib.Path)
 parser.add_argument("--native", type=pathlib.Path, required=True)
 parser.add_argument("programs", nargs="+", type=pathlib.Path)
 o = parser.parse_args()
@@ -45,9 +52,15 @@ def native(p):
 
 def ours(p, folder):
     out = folder / f"{p.parent.name}-{p.stem}"
+    program = p
+    if o.mixed:
+        # the call that reads the program goes through Julia's lowerer
+        program = pathlib.Path(f"{out}.mixed.jl")
+        name = json.dumps(str(p)).replace("$", "\\$")
+        program.write_text(f"ccall(:verne_include, Any, (Any, Any, Any), Main, read({name}, String), {name})\n")
     with open(f"{out}.stdout", "wb") as stdout, open(f"{out}.stderr", "wb") as stderr:
         try:
-            r = subprocess.run(["nice", "-n", "19", o.kernel, o.image, "run", str(p), "--out", str(out), "--limit", str(o.limit), "--stats"],
+            r = subprocess.run(["nice", "-n", "19", o.kernel, o.image, "run", str(program), "--out", str(out), "--limit", str(o.limit), "--stats"] + ["--ours"] * o.ours + ["--mixed"] * o.mixed,
                                stdout=stdout, stderr=stderr, timeout=o.timeout)
         except subprocess.TimeoutExpired:
             return "kernel: timeout", b"", ""
@@ -63,15 +76,18 @@ with tempfile.TemporaryDirectory() as t:
     t = pathlib.Path(t)
     with concurrent.futures.ThreadPoolExecutor(o.jobs) as pool:
         results = list(pool.map(lambda p: (p, native(p), ours(p, t)), programs))
-same, stopped, wrong, steps, reasons = 0, 0, 0, [], collections.defaultdict(list)
+same, stopped, wrong, steps, reasons, table = 0, 0, 0, [], collections.defaultdict(list), []
 for p, (want, printed), (got, ours_printed, err) in results:
     name = f"{p.parent.name}/{p.stem}"
     m = re.search(r"; (\d+) steps", err)
     if m:
         steps.append(int(m.group(1)))
-    if (want, printed) == (got, ours_printed):
+    how = "same" if (want, printed) == (got, ours_printed) else "stopped" if got.startswith("kernel: ") and printed.startswith(ours_printed) else "wrong"
+    by = re.search(r"(\d+) statements lowered by our front end, (\d+) by Julia's lowerer(?:, (\d+))?", err)
+    table.append("\t".join([name, how, got, by.group(1) if by else "?", by.group(2) if by else "?", (by.group(3) or "0") if by else "?", "nameless" if "our front end: a keyword call without its names" in err else "", str(len(ours_printed))]))
+    if how == "same":
         same += 1
-    elif got.startswith("kernel: ") and printed.startswith(ours_printed):
+    elif how == "stopped":
         stopped += 1
         reasons[got].append(name)
     else:
@@ -85,6 +101,8 @@ for p, (want, printed), (got, ours_printed, err) in results:
                 break
 for reason, names in sorted(reasons.items(), key=lambda r: -len(r[1])):
     print(f"{len(names):4} stopped: {reason[8:200]}\n        {' '.join(names[:8])}")
+if o.table:
+    o.table.write_text("\n".join(table) + "\n")
 steps.sort()
 print(f"{same} of {len(programs)} the same, {wrong} wrong, {stopped} stopped"
       + (f"; steps: median {steps[len(steps) // 2]:,}, most {steps[-1]:,}" if steps else ""))

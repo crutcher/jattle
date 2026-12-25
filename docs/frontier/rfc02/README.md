@@ -7,6 +7,7 @@ The research of RFC 02 (crutcher/verne#921), with RFC 01 and 12. This branch, `r
 |---|---|---|
 | [definition](definition/ARCHITECTURE.md) | Julia without `Base`: a state of plain data, one move for one statement, and a table of primitives | checks from nothing in 8 s; its programs agree with 1.14.0-rc1 as its `LOG.md` counts |
 | [kernel](kernel) | Julia's own `Base` on a kernel in Rattle | runs all 204 test programs; **nothing proved** |
+| [front-end](front-end) | Verne's own parser and lowerer before Julia's `Base`, on that kernel | measured: 541 of 1,008 examples refused, 380 agree; **nothing proved** |
 | [prove-base](prove-base) | 22 functions of `Base`, proved from the code that Julia lowers | proved, over a small machine of its own |
 | [walk](walk) | `verne walk`: backwards through a run, to the line that changed a value | tested; its crate stays on `rfc02/walk` until `main` has handlers |
 | [lanes](lanes) | Blocks on loops that we didn't write | measured: they don't pay as a general road |
