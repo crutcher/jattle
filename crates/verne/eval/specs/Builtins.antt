@@ -4,7 +4,7 @@
 -- them (`+ - * /`, the comparisons exactly); a name outside this table isn't supported.
 from Prim.Native.Nat use ℕ, zero, suc
 from native.Bool use eqb, leb, ltb
-from Rattle.types.types use Decl, NO_WRAPPER, builtins-COUNT, builtins-FUNCTION, builtins-FLOAT64, builtins-INT64, builtins-BOOL
+from Rattle.types.types use Decl, NO_WRAPPER, builtins-COUNT, builtins-FUNCTION, builtins-FLOAT64, builtins-INT64, builtins-BOOL, builtins-CHAR
 from Rattle.types.specs.Typeof use function_decl
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
@@ -115,6 +115,7 @@ table =
   entry (bytes "nextind") 54 false false 2 (some 3) ∷
   entry (bytes "isequal") 55 false false 2 (some 2) ∷
   entry (bytes "isless") 56 false false 2 (some 2) ∷
+  entry (bytes "Char") 57 false false 1 (some 1) ∷
   entry (bytes "add_float") 100 false false 2 (some 2) ∷
   entry (bytes "sub_float") 101 false false 2 (some 2) ∷
   entry (bytes "mul_float") 102 false false 2 (some 2) ∷
@@ -164,7 +165,7 @@ op_of n = lookup n table
 
 -- How many operations have a function value: the intrinsics after them (100 to 121) have none here.
 abbrev pub OPS : ℕ
-OPS = 56
+OPS = 57
 
 -- Each operation's name as Julia prints its function, from operation 1.
 abbrev pub fn_names : List (List ℕ)
@@ -225,6 +226,7 @@ fn_names =
   bytes "nextind" ∷
   bytes "isequal" ∷
   bytes "isless" ∷
+  bytes "Char" ∷
   []
 
 abbrev pub canon : ℕ → List ℕ
@@ -245,7 +247,7 @@ core_op k = eqb k 21 || eqb k 31 || eqb k 34 || (leb 42 k && leb k 44) || eqb k 
 
 -- Whether operation `k` is a function a program can read.
 abbrev pub fn_op : ℕ → Bool
-fn_op k = leb 1 k && leb k OPS && not (leb 28 k && leb k 30) && not (eqb k 35)
+fn_op k = leb 1 k && leb k OPS && not (leb 28 k && leb k 30) && not (eqb k 35) && not (eqb k 57)
 
 -- How operation `k`'s value prints: its name, but `Colon()` for `:`.
 abbrev pub shown : ℕ → List ℕ
@@ -277,7 +279,7 @@ op_decl d = leb builtins-COUNT d && ltb d (builtins-COUNT + OPS)
 -- value is a call of the operation by its name (`canon`).
 abbrev pub value_op : Value → ℕ
 value_op (function d n) = cond (op_decl d) (suc d - builtins-COUNT) 0
-value_op (typ h n) = cond (eqb h builtins-FLOAT64) 28 (cond (eqb h builtins-INT64) 29 (cond (eqb h builtins-BOOL) 30 0))
+value_op (typ h n) = cond (eqb h builtins-FLOAT64) 28 (cond (eqb h builtins-INT64) 29 (cond (eqb h builtins-BOOL) 30 (cond (eqb h builtins-CHAR) 57 0)))
 value_op other = 0
 
 -- The builtin a value runs, by its name, if any (#706): the one test the three evaluators share.
@@ -1119,6 +1121,17 @@ text_call2 o (int k) (chr c) = cond (eqb o 55) (ok (bool (identical (int k) (chr
 text_call2 o (bool k) (chr c) = cond (eqb o 55) (ok (bool (identical (bool k) (chr c)))) (char_shift_out false c (cond k 1 0))
 text_call2 o x y = ok (bool (identical x y))
 
+-- `Char(x)` (57, #1582): `Char(UInt32(n))` of an `Int64` (refused where Julia throws, as `char_shift_out`
+-- is), of a `Bool` its 0 or 1, a character itself. Of a float, refused: `UInt32(x)` of one throws an
+-- `InexactError` that names a `UInt32` unless it is whole. Of anything else, or with another number of
+-- arguments, refused too: Julia's `MethodError` there names `Char` as a type and lists Base's
+-- constructors, which Verne doesn't model.
+abbrev pub char_call : List Value → Outcome
+char_call (int n ∷ []) = elim (ch.char_of_int n) [ | some w ↦ ok (chr w) | none ↦ thrown unsupported ]
+char_call (bool k ∷ []) = ok (chr (cond k (2 ^ 24) 0))
+char_call (chr c ∷ []) = ok (chr c)
+char_call other = thrown unsupported
+
 abbrev pub text_call : ℕ → List Value → Outcome
 text_call o (str b ∷ []) = cond (eqb o 32) (ok (int (char_count b))) (cond (eqb o 39) (str_iterate b 1)
   (cond (eqb o 40) (ok (int (tx.last_index b))) (cond (eqb o 41) (ok (int 1)) (ok (int (length b))))))
@@ -1134,6 +1147,7 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 51) (repr_of name vs)
   (cond (concat_call (op_of name) vs) (ok (str (print_all vs)))
   (cond (text_shape (op_of name) vs) (text_call (op_of name) vs)
+  (cond (eqb (op_of name) 57) (char_call vs)
   (cond (leb 52 (op_of name) && leb (op_of name) 56) (thrown unsupported)
   (cond (eqb (op_of name) 31) (ok (tuple (of_list vs)))
   (cond (eqb (op_of name) 32) (length_of name vs)
@@ -1147,7 +1161,7 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 40) (index_end false name vs)
   (cond (eqb (op_of name) 41) (index_end true name vs)
   (cond (leb 100 (op_of name)) (intrinsic (op_of name) vs)
-  (apply (op_of name) name vs)))))))))))))))))))
+  (apply (op_of name) name vs))))))))))))))))))))
 
 -- A call's outcome, a `MethodError` naming the arguments (#367): what eval_ir and the tree evaluator call.
 -- `print` or `println` of a mutable instance (#740): not supported until printing reads the heap.
@@ -1161,10 +1175,10 @@ texts_in (v ∷ vs) = is_text v || texts_in vs
 
 -- Whether operation `k` reads a string or a character as Julia does (#744): `==` and `!=` (by its bytes,
 -- `identical`, as Julia's methods for them compare), `===`, `!==`, `print`, `println`, `tuple`, `string`
--- and `repr`.
+-- and `repr`; and `Char` (57, #1582), which takes a character.
 -- (`typeof`, `isa` and the other process operations are `Reflect`'s.)
 abbrev pub text_op : ℕ → Bool
-text_op k = eqb k 15 || eqb k 16 || eqb k 21 || eqb k 22 || eqb k 25 || eqb k 26 || eqb k 31 || eqb k 50 || eqb k 51
+text_op k = eqb k 15 || eqb k 16 || eqb k 21 || eqb k 22 || eqb k 25 || eqb k 26 || eqb k 31 || eqb k 50 || eqb k 51 || eqb k 57
 
 -- A call of another operation on a string or a character (#744): not supported yet, where Julia has
 -- methods (`'a' + 1`, `"a" * "b"`, `length`, indexing) that the operations here would answer wrongly.
