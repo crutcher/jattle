@@ -42,8 +42,8 @@ export function generators(): Generator[] {
       needs: null,
     },
     {
-      gen: "tools/python/classes.py",
-      command: ["python3", "tools/python/classes.py"],
+      gen: "tools/typescript/src/classes.ts",
+      command: ["bun", "tools/typescript/src/classes.ts"],
       outputs: [`${syntax}/specs/Classes.antt`, `${syntax}/src/classes.rt`, `${syntax}/lemmas/Classes.antt`],
       needs: "julia",
     },

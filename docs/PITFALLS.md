@@ -446,7 +446,7 @@ a sibling layer, so the rule is what to do before handing off.
 - **In Julia 1.14 a precedence lives on the token, not on the kind.** Most operators are one kind,
   `Operator`, and `is_prec_*` reads the token's numeric flags; a few kinds of their own are tested by
   kind, and `is_prec_colon(:)` is false. Ask 1.14 about a token of the operator's text
-  (`tools/python/classes.py`), not about a kind by name (#366).
+  (`tools/typescript/src/classes.ts`), not about a kind by name (#366).
 - **Julia has no fuel, so a generated program that never ends hangs the oracle.** A loop's bound
   joined to a test by `&&` lost it to the test's `||` (`k1 <= 3 && a || true`), and a 20,000-case
   run spun for two and a half hours before anyone looked (#335). Parenthesize what a generator
