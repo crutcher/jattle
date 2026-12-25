@@ -209,6 +209,10 @@ echo "all of them"
 step "ADR 0001's fixed cases are written up, tabled and cited (#142)"
 bun tools/typescript/src/adr_cases.ts --check || fail "tools/typescript/src/adr_cases.ts --check found a case out of step"
 
+step "The conformance profiles, and each profile's own expectations (#1536)"
+bun tools/typescript/src/profiles.ts check || fail "a conformance profile or an X@PROFILE expectation is out of step: tests/conformance/profiles/README.md"
+bun tools/typescript/src/profiles.ts list
+
 step "Each generated file matches its generator (#141)"
 bun tools/typescript/src/generated.ts --check || fail "a generated file differs from what its generator writes: rerun it (tools/typescript/src/generated.ts lists them)"
 
