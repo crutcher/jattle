@@ -60,8 +60,15 @@ pub fn command(args: &[String]) -> i32 {
     }));
     let r = if command == "light" { k.light() } else { k.program(&files[0]) };
     k.host.flush();
+    let (mut ending, mut status) = k.ending(r);
+    if status != STOPPED {
+        // what Julia does at the end of a program, however it ended
+        match k.at_exit(status) {
+            Ok(n) => status = n,
+            Err(e) => (ending, status) = k.ending(Err(e)),
+        }
+    }
     let took = start.elapsed().as_micros() as u64;
-    let ending = k.ending(r);
     k.host.flush();
     if o.out.len() > 0 {
         if let Ok(mut f) = std::fs::File::create(&o.out) {
@@ -84,8 +91,12 @@ pub fn command(args: &[String]) -> i32 {
     if o.profile {
         eprintln!("{}", k.profile(200));
     }
-    if ending == "ok" { 0 } else if ending.starts_with("kernel: ") { 3 } else { 1 }
+    status
 }
+
+/// The status when the kernel stops for a reason of its own (70 is EX_SOFTWARE). A program may end with the same number: the
+/// message tells them apart.
+const STOPPED: i32 = 70;
 
 impl K {
     fn base_global(&mut self, name: &str) -> R<Val> {
@@ -117,29 +128,46 @@ impl K {
         let path = self.string(path.as_bytes());
         let main = self.obj(self.roots.main);
         self.call_julia(include, &[main, source, path], self.world)?;
+        // `Base._start`: a `main` that is marked with `@main` runs once the file is through
+        let marked = self.base_global("should_use_main_entrypoint")?;
+        let marked = self.call_julia(marked, &[], self.world)?;
+        if marked.w & 1 == 1 {
+            let name = self.sym("main");
+            let main = self.get_global(main, name, self.world)?;
+            let args = self.base_global("ARGS")?;
+            let r = self.call_julia(main, &[args], self.world)?;
+            if r.t != self.known.nothing_t {
+                let int32 = self.obj(self.known.int32);
+                let n = self.call_julia(int32, &[r], self.world)?;
+                return Err(Stop::Exit(n.w as i32));
+            }
+        }
         Ok(())
     }
 
-    /// How a run ended, in one line: `ok`, the first line of Julia's own message, or the kernel's reason for stopping.
-    fn ending(&mut self, r: R<()>) -> String {
+    /// How a run ended, in one line, and the status: `ok`, the first line of Julia's own message, or the kernel's reason for stopping.
+    fn ending(&mut self, r: R<()>) -> (String, i32) {
         match r {
-            Ok(()) => "ok".to_string(),
-            Err(Stop::Not(what)) => format!("kernel: not supported: {}\n{}", what, self.backtrace(30)),
-            Err(Stop::GaveUp(what)) => format!("kernel: gave up: {}\n{}", what, self.backtrace(30)),
+            Ok(()) => ("ok".to_string(), 0),
+            Err(Stop::Exit(n)) => ("ok".to_string(), n),
+            Err(Stop::Not(what)) => (format!("kernel: not supported: {}\n{}", what, self.backtrace(30)), STOPPED),
+            Err(Stop::GaveUp(what)) => (format!("kernel: gave up: {}\n{}", what, self.backtrace(30)), STOPPED),
             Err(Stop::Throw(e)) => {
                 let mut e = e;
                 // LoadError(file, line, error): the error inside is the program's
                 while self.symbol_text(self.mem.ld(self.type_name(e.t))) == "LoadError" {
                     e = self.unbox(self.mem.ld(e.w + 16));
                 }
+                let shown = self.show(e.t);
                 match self.message(e) {
                     Ok(text) => match text.split('\n').next() {
-                        Some(line) => line.to_string(),
-                        None => text,
+                        Some(line) => (line.to_string(), 1),
+                        None => (text, 1),
                     },
-                    Err(Stop::Not(what)) => format!("kernel: not supported: {} (while showing a {})\n{}", what, self.show(e.t), self.backtrace(30)),
-                    Err(Stop::GaveUp(what)) => format!("kernel: gave up: {} (while showing a {})\n{}", what, self.show(e.t), self.backtrace(30)),
-                    Err(Stop::Throw(e2)) => format!("kernel: an error of type {} while showing one of type {}", self.show(e2.t), self.show(e.t)),
+                    Err(Stop::Exit(n)) => ("ok".to_string(), n),
+                    Err(Stop::Not(what)) => (format!("kernel: not supported: {} (while showing a {})\n{}", what, shown, self.backtrace(30)), STOPPED),
+                    Err(Stop::GaveUp(what)) => (format!("kernel: gave up: {} (while showing a {})\n{}", what, shown, self.backtrace(30)), STOPPED),
+                    Err(Stop::Throw(e2)) => (format!("kernel: an error of type {} while showing one of type {}", self.show(e2.t), shown), STOPPED),
                 }
             }
         }

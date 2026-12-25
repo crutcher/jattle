@@ -473,8 +473,16 @@ impl K {
     fn foreign_name(&mut self, x: u64) -> Option<String> {
         let mut x = x;
         if self.tag(x) == self.known.expr {
-            // `(tuple name library...)`
-            x = self.vector_items(self.mem.ld(x + 8))[0];
+            // `(tuple name library...)`, or in code that a program wrote `(call tuple name library)`
+            let items = self.vector_items(self.mem.ld(x + 8));
+            let first = if self.symbol_text(self.mem.ld(x)) == "call" { 1 } else { 0 };
+            if items.len() <= first {
+                return None;
+            }
+            if x >= self.image_end && items.len() > first + 1 && !self.is_known_library(items[first + 1]) {
+                return None;
+            }
+            x = items[first];
         }
         if self.tag(x) == self.known.quotenode {
             x = self.mem.ld(x);
@@ -487,11 +495,35 @@ impl K {
         }
         if self.is_tuple_type(self.tag(x)) {
             let first = self.mem.ld(x);
+            if x >= self.image_end && self.svec_len(self.type_params(self.tag(x))) > 1 && !self.is_known_library(self.mem.ld(x + 8)) {
+                return None;
+            }
             if self.tag(first) == self.known.symbol {
                 return Some(self.symbol_text(first));
             }
         }
         None
+    }
+
+    /// Whether a C function's library is one whose functions the kernel answers for. rc1 fails to open one that isn't there, and a
+    /// program can bring its own.
+    fn is_known_library(&mut self, x: u64) -> bool {
+        let mut x = x;
+        if self.tag(x) == self.known.quotenode {
+            x = self.mem.ld(x);
+        }
+        if self.tag(x) == self.known.globalref {
+            // a constant of Base's own that names it
+            return x < self.image_end;
+        }
+        let name = if self.tag(x) == self.known.symbol {
+            self.symbol_text(x)
+        } else if self.tag(x) == self.known.string {
+            self.text(x)
+        } else {
+            return false;
+        };
+        name == "libgmp" || name == "libjulia" || name == "libjulia-internal"
     }
 
     /// A type, or a list of them, written as a call of `svec` or `apply_type` on constants: its value. Anything else is left as it is.
@@ -533,7 +565,7 @@ impl K {
     fn foreign(&mut self, args: &[u64], nslots: u32) -> R<Ins> {
         let name = match self.foreign_name(args[0]) {
             Some(name) => name,
-            None => return Ok(self.lacks("a C call through a pointer".to_string())),
+            None => return Ok(self.lacks("a C call through a pointer, or into another library".to_string())),
         };
         let f = match crate::cfuncs::number_of(&name) {
             Some(f) => f,

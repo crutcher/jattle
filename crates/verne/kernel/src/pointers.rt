@@ -37,6 +37,29 @@ impl K {
         }
     }
 
+    pub fn is_ptr(&self, t: u64) -> bool {
+        self.is_datatype(t) && self.symbol_text(self.mem.ld(self.type_name(t))) == "Ptr"
+    }
+
+    /// Whether a conversion out of range is one whose value Base throws away. That is so in its comparisons of a float with an integer
+    /// (float.jl, "Exact Float (Tf) vs Integer (Ti) comparisons": `x == fy` or `fy < typemax` is false then, and it is `&`ed with the
+    /// value's comparison).
+    fn is_masked(&self, method: u64) -> bool {
+        let frame = match self.run.frames.last() {
+            Some(f) => *f,
+            None => return false,
+        };
+        let caller = self.run.code.codes[frame.code as usize].method;
+        if method == 0 || caller == 0 || self.symbol_text(self.mem.ld(method)) != "unsafe_trunc" || method >= self.image_end || caller >= self.image_end {
+            return false;
+        }
+        let file = self.symbol_text(self.mem.ld(caller + 16));
+        match self.symbol_text(self.mem.ld(caller)).as_str() {
+            "==" | "<" | "<=" => file.ends_with("float.jl"),
+            _ => false,
+        }
+    }
+
     /// An intrinsic for which rc1 has two answers: the one of compiled code, and the one of its C functions. A statement at top
     /// level that rc1 interprets asks C; so does inference, which works out a call whose operands it knows; and so does a call
     /// through an intrinsic's value. When the two differ and the code doesn't settle which it is, there is no answer here.
@@ -77,6 +100,11 @@ impl K {
                 if settled == n {
                     return c;
                 }
+            }
+        }
+        if let Prim::fptosi | Prim::fptoui = p {
+            if self.is_masked(code.method) {
+                return compiled;
             }
         }
         let place = if code.method == 0 { "top level".to_string() } else { self.symbol_text(self.mem.ld(code.method)) };

@@ -147,7 +147,21 @@ impl K {
                 }
                 word(1)
             }
-            C::InFinalizer => word(0),
+            C::Exit => Err(Stop::Exit(a[0].w as i32)),
+            C::FinalizeNow => {
+                let all = std::mem::take(&mut self.host.finalizers);
+                let mut now = Vec::new();
+                for f in all {
+                    if f.1.t == a[1].t && f.1.w == a[1].w {
+                        now.push(f);
+                    } else {
+                        self.host.finalizers.push(f);
+                    }
+                }
+                self.run_finalizers(now)?;
+                Ok(self.nothing())
+            }
+            C::InFinalizer => word(self.run.finalizing as u64),
             // the ones that weren't started yet are still among the newborn
             C::IsTaskStarted => word(!self.run.tasks.born.iter().any(|b| b.0 == a[0].w) as u64),
             C::GetTaskPool | C::ThreadPoolId => word(1),
@@ -180,6 +194,51 @@ impl K {
             self.run.frames.push(below);
         }
         r
+    }
+
+    /// `jl_gc_run_finalizers_in_list`: the ones that were added last run first, each in the newest world. An error of theirs ends nothing.
+    pub fn run_finalizers(&mut self, list: Vec<(Val, Val)>) -> R<()> {
+        let before = self.run.finalizing;
+        self.run.finalizing = true;
+        let mut i = list.len();
+        while i > 0 {
+            i -= 1;
+            match self.call_julia(list[i].0, &[list[i].1], self.world) {
+                Ok(_) => (),
+                Err(Stop::Throw(e)) => {
+                    self.host.flush();
+                    eprintln!("error in running finalizer: {}", self.show(e.t));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.run.finalizing = before;
+        Ok(())
+    }
+
+    /// The end of the program: `jl_atexit_hook`. Gives the status, which a hook may change by `exit(n)`.
+    pub fn at_exit(&mut self, status: i32) -> R<i32> {
+        let mut status = status;
+        loop {
+            // whatever ran is over, wherever it was
+            self.leave_all();
+            let hooks = self.sym("_atexit");
+            let base = self.obj(self.roots.base);
+            let hooks = self.get_global(base, hooks, self.world)?;
+            let code = Val { t: self.known.int32, w: status as u32 as u64 };
+            let r = match self.call_julia(hooks, &[code], self.world) {
+                Ok(_) => {
+                    let last = std::mem::take(&mut self.host.finalizers);
+                    self.run_finalizers(last)
+                }
+                Err(e) => Err(e),
+            };
+            match r {
+                Ok(()) => return Ok(status),
+                Err(Stop::Exit(n)) => status = n,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// The end of a task that a switch had started: `jl_finish_task`. Its hook in Base finds the next one and never comes back.

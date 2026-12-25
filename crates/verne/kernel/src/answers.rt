@@ -1,0 +1,223 @@
+//! The answers of type inference that rc1's image has, and when they stop to hold. rc1 keeps, with each answer, the calls that it
+//! rests on, and drops the answer when a new method could change one of them. The same is done here, when somebody next asks.
+
+use std::collections::HashMap;
+use crate::kernel::{K, R};
+use crate::mem::Val;
+
+/// Words of a record in the image's table (`inference_cache` in export/walk.jl).
+const WORDS: u64 = 10;
+
+#[derive(Drop)]
+pub struct Answers {
+    ready: bool,
+    /// By the method and the hash of the call's type: records.
+    by_type: HashMap<(u64, u32), Vec<u32>>,
+    /// Records that don't hold any more.
+    gone: Vec<bool>,
+    /// The `CodeInstance` made of a record, or 0.
+    made: Vec<u64>,
+    /// Who rests on a record. Made when the first one goes.
+    users: Vec<Vec<u32>>,
+    /// How many of the methods that were added have been looked at.
+    looked: usize,
+    pub used: u64,
+}
+
+impl Answers {
+    pub fn new() -> Answers {
+        Answers { ready: false, by_type: HashMap::new(), gone: Vec::new(), made: Vec::new(), users: Vec::new(), looked: 0, used: 0 }
+    }
+}
+
+impl K {
+    fn record(&self, i: u32) -> u64 {
+        self.roots.answers + 8 + 8 * WORDS * i as u64
+    }
+
+    fn index_answers(&mut self) {
+        let n = self.mem.ld(self.roots.answers);
+        let mut i = 0;
+        while i < n {
+            let at = self.record(i as u32);
+            let method = self.mem.ld(at);
+            if method != 0 {
+                let key = (method, self.mem.ld(at + 64) as u32);
+                match self.host.answers.by_type.get_mut(&key) {
+                    Some(l) => l.push(i as u32),
+                    None => {
+                        self.host.answers.by_type.insert(key, vec![i as u32]);
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.host.answers.gone = vec![false; n as usize];
+        self.host.answers.made = vec![0; n as usize];
+        self.host.answers.ready = true;
+    }
+
+    /// The instance of a method that the image has an answer for, with that answer.
+    pub fn answered_instance(&mut self, key: (u64, u32), types: u64) -> R<u64> {
+        if !self.host.answers.ready {
+            self.index_answers();
+        }
+        let list = match self.host.answers.by_type.get(&key) {
+            Some(l) => l.clone(),
+            None => return Ok(0),
+        };
+        for i in list {
+            let at = self.record(i);
+            let theirs = self.mem.ld(at + 8);
+            if theirs != types && !self.egal_types(theirs, types) {
+                continue;
+            }
+            let mi = self.mem.alloc(self.known.methodinstance, 48);
+            self.mem.st(mi, key.0);
+            self.mem.st(mi + 8, theirs);
+            self.mem.st(mi + 16, self.mem.ld(at + 16));
+            self.drop_answers()?;
+            if !self.host.answers.gone[i as usize] {
+                let ci = self.answer_instance(mi, at)?;
+                self.mem.st(mi + 32, ci);
+                self.host.answers.made[i as usize] = ci;
+                self.host.answers.used += 1;
+            }
+            return Ok(mi);
+        }
+        Ok(0)
+    }
+
+    fn answer_instance(&mut self, mi: u64, at: u64) -> R<u64> {
+        let nothing = self.roots.nothing;
+        let none = {
+            let compiler = self.sym("Compiler");
+            let core = self.obj(self.roots.core);
+            let compiler = self.get_global(core, compiler, self.image_world)?;
+            let name = self.sym("NULL_ANALYSIS_RESULTS");
+            let v = self.get_global(compiler, name, self.image_world)?;
+            self.boxed(v)
+        };
+        let ci = self.mem.alloc(self.known.codeinstance, 128);
+        let bits = self.mem.ld(at + 56);
+        self.mem.st(ci, mi);
+        self.mem.st(ci + 8, nothing);
+        self.mem.st(ci + 24, self.mem.ld(at + 48));
+        self.mem.st(ci + 32, u64::MAX);
+        self.mem.st(ci + 40, self.mem.ld(at + 24));
+        self.mem.st(ci + 48, self.mem.ld(at + 32));
+        self.mem.st(ci + 56, self.mem.ld(at + 40));
+        self.mem.st(ci + 64, nothing);
+        self.mem.st(ci + 80, self.roots.empty_svec);
+        self.mem.st(ci + 88, none);
+        self.mem.stn(ci + 96, 4, bits & 0xffff_ffff);
+        if bits >> 32 != 0 {
+            self.mem.st(ci + 112, 2);
+        }
+        Ok(ci)
+    }
+
+    /// Looks at the methods that were added since the last question, and ends every answer that one of them could change.
+    pub fn drop_answers(&mut self) -> R<()> {
+        if !self.host.answers.ready {
+            return Ok(());
+        }
+        while self.host.answers.looked < self.run.added.len() {
+            let (world, m) = self.run.added[self.host.answers.looked];
+            self.host.answers.looked += 1;
+            let sig = self.mem.ld(m + 48);
+            let inner = self.unwrap_unionall(sig);
+            let f = self.param(inner, 0);
+            if self.is_new(f) {
+                continue;
+            }
+            let mut ended = Vec::new();
+            let n = self.mem.ld(self.roots.answers) as u32;
+            let mut i = 0;
+            while i < n {
+                if !self.host.answers.gone[i as usize] && self.rests_on(i, sig, f)? {
+                    self.host.answers.gone[i as usize] = true;
+                    ended.push(i);
+                }
+                i += 1;
+            }
+            if ended.len() > 0 && self.host.answers.users.len() == 0 {
+                self.index_users(n);
+            }
+            while let Some(i) = ended.pop() {
+                let ci = self.host.answers.made[i as usize];
+                if ci != 0 {
+                    self.mem.st(ci + 32, world - 1);
+                }
+                for u in self.host.answers.users[i as usize].clone() {
+                    if !self.host.answers.gone[u as usize] {
+                        self.host.answers.gone[u as usize] = true;
+                        ended.push(u);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a call's first type belongs to the program alone: a new function, or the constructor of a new type.
+    fn is_new(&self, f: u64) -> bool {
+        if self.is_datatype(f) {
+            return f >= self.image_end;
+        }
+        let kind = self.tag(f);
+        if kind == self.known.typeeq || kind == self.known.typeegal {
+            let t = self.unwrap_unionall(self.mem.ld(f));
+            return self.is_datatype(t) && self.type_name(t) >= self.image_end;
+        }
+        false
+    }
+
+    /// Whether a record looked up calls that a method with this signature would now take part in.
+    fn rests_on(&mut self, i: u32, sig: u64, f: u64) -> R<bool> {
+        let edges = self.mem.ld(self.record(i) + 72);
+        let n = self.mem.ld(edges);
+        let mut j = 0;
+        while j < n {
+            j += 1;
+            let e = self.mem.ld(edges + 8 * j);
+            if e & 7 != 0 {
+                continue;
+            }
+            let g = self.param(self.unwrap_unionall(e), 0);
+            if g != f && self.is_datatype(g) && self.is_datatype(f) && self.is_concrete(g) && self.is_concrete(f) {
+                continue;
+            }
+            // in doubt, the answer is worked out again
+            match self.intersection(sig, e, false) {
+                Ok((t, _, _)) => {
+                    if t != self.bottom {
+                        return Ok(true);
+                    }
+                }
+                Err(crate::kernel::Stop::GaveUp(_)) => return Ok(true),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
+    }
+
+    fn index_users(&mut self, n: u32) {
+        let mut users = vec![Vec::new(); n as usize];
+        let mut i = 0;
+        while i < n {
+            let edges = self.mem.ld(self.record(i) + 72);
+            let m = self.mem.ld(edges);
+            let mut j = 0;
+            while j < m {
+                j += 1;
+                let e = self.mem.ld(edges + 8 * j);
+                if e & 7 == 1 {
+                    users[(e >> 3) as usize].push(i);
+                }
+            }
+            i += 1;
+        }
+        self.host.answers.users = users;
+    }
+}

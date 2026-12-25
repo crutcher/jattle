@@ -188,6 +188,13 @@ end
 function fill_fields!(p::UInt64, at::UInt64, @nospecialize(T))
     T isa DataType || return
     if T <: Ptr
+        if CURRENT[] isa BigInt
+            # a number's limbs: they come along
+            x = CURRENT[]
+            limbs = room(UInt64(0), max(1, Int(x.alloc)))
+            put_bytes!(limbs, UInt64(x.d), 8abs(Int(x.size)))
+            return put!(at, 0, limbs)
+        end
         unsafe_load(Ptr{UInt64}(p)) in (0, typemax(UInt64)) || store_word!(at, drop(string("a Ptr in a ", typeof(CURRENT[]))))
         return
     end
@@ -400,11 +407,86 @@ function inferred_types()
     Core.svec(out...)
 end
 
+# rc1's own answers of type inference, as its image keeps them: for each specialization of a method, the types of its result and of
+# its exceptions, its effects, and what the answer rests on. Without the inferred code. In words: how many, and then for each
+#   method, types of the call, static parameters, result, exception, constant or 0, first world, effects with flags, hash, edges
+# where edges are: how many, and then either the type of a call that was looked up, or 8i + 1 for the answer number i that was used.
+const ANSWER = 10
+# whether a type has one of the exporter's own in it: rc1 has answers about those too
+ours(@nospecialize x) = x isa DataType ? x.name.module === @__MODULE__() || any(ours, x.parameters) :
+    x isa UnionAll ? ours(x.body) || ours(x.var) : x isa Union ? ours(x.a) || ours(x.b) : x isa TypeVar ? ours(x.ub) :
+    x isa Core.TypeofVararg ? isdefined(x, :T) && ours(x.T) : x isa Core.TypeEq || x isa Core.TypeEgal ? ours(x.T) : false
+function inference_cache()
+    found = Core.CodeInstance[]
+    Base.visit(Core.methodtable) do m
+        haskey(place, address(m)) || return
+        for mi in Base.specializations(m)
+            (mi === nothing || !isdefined(mi, :cache) || ours(mi.specTypes)) && continue
+            ci = mi.cache
+            while true
+                if ci.owner === nothing && ci.max_world == typemax(UInt) && isdefined(ci, :rettype) && isdefined(ci, :exctype) && ci.min_world <= Base.get_world_counter()
+                    push!(found, ci)
+                    break
+                end
+                isdefined(ci, :next) || break
+                ci = ci.next
+            end
+        end
+    end
+    number = IdDict{Any,Int}(ci.def => i - 1 for (i, ci) in enumerate(found))
+    table = room(UInt64(0), 1 + ANSWER * length(found))
+    put!(table, 0, UInt64(length(found)))
+    total, kept, most = Ref(0), Ref(0), Ref(0)
+    see(@nospecialize x) = (push!(keep, x); visit(address(x)))
+    for (i, ci) in enumerate(found)
+        mi = ci.def; at = table + 8 + 8 * ANSWER * (i - 1)
+        const_ = isdefined(ci, :rettype_const) ? see(ci.rettype_const) : UInt64(0)
+        gone = isdefined(ci, :rettype_const) && const_ == 0
+        put!(at, 0, gone ? UInt64(0) : visit(address(mi.def))); put!(at, 1, see(mi.specTypes)); put!(at, 2, see(mi.sparam_vals))
+        put!(at, 3, see(ci.rettype)); put!(at, 4, see(ci.exctype)); put!(at, 5, const_); put!(at, 6, UInt64(ci.min_world))
+        put!(at, 7, UInt64(ci.ipo_purity_bits) | UInt64(ccall(:jl_invoke_api, Cint, (Any,), ci) == 2) << 32)
+        put!(at, 8, UInt64(ccall(:jl_type_hash, UInt, (Any,), mi.specTypes)))
+        edges = UInt64[]
+        used(@nospecialize e) = (e isa Core.CodeInstance && (e = e.def); e isa Core.MethodInstance && haskey(number, e) && push!(edges, UInt64(8number[e] + 1)))
+        list = ci.edges; k = 1
+        while k <= length(list)
+            e = list[k]
+            if e isa Int
+                push!(edges, see(list[k+1]))
+                for j in k+2:k+1+abs(e); used(list[j]); end
+                k += 2 + abs(e)
+            elseif e isa Core.MethodInstance || e isa Core.CodeInstance
+                d = e isa Core.CodeInstance ? e.def : e
+                d isa Core.MethodInstance && push!(edges, see(d.specTypes))
+                used(e); k += 1
+            elseif e isa Core.Binding || e isa Method || e isa Core.PossiblyAmbiguous
+                k += 1
+            elseif !(e isa Type)
+                error("an edge of an unknown kind, ", typeof(e))
+            else                                  # `invoke` with a type: the type, and what it found
+                push!(edges, see(e)); k < length(list) && used(list[k+1])
+                k += 2
+            end
+        end
+        total[] += length(edges); unique!(edges); kept[] += length(edges); most[] = max(most[], length(edges))
+        block = room(UInt64(0), 1 + length(edges))
+        put!(block, 0, UInt64(length(edges)))
+        for j in 1:length(edges); put!(block, j, edges[j]); end
+        put!(at, 9, block)
+    end
+    println(stderr, length(found), " answers in inference's cache; edges: ", (total[], kept[], most[]), " words so far ", length(words))
+    drain()
+    println(stderr, "after what they reach: ", length(words))
+    table
+end
+
 # `extra`: objects to carry along, such as questions with rc1's answers for a test.
 function write_image(path::String, extra::Vector{Any} = Any[])
     GC.enable(false)
     # tasks that Julia's start left in the queue get to where they wait for the outside
     while !isempty(Base.workqueue_for(1)); yield(); end
+    # Julia's own hook for the end that closes its profiler's channel to the outside, which no kernel has
+    filter!(f -> !startswith(string(nameof(typeof(f))), "#start_profile_listener"), Base.atexit_hooks)
     # the packages that are loaded: `using` finds them in the image, by a table that Base has for the purpose
     packages = Base.PkgId[id for id in keys(Base.loaded_modules) if !(id.name in ("Main", "Base", "Core"))]
     Base.PRERESOLVED[] = Base.PreresolvedTable([Base.PreresolvedPkg(Base.PkgId(Main), packages, nothing, nothing, UInt128(0), nothing)])
@@ -420,6 +502,9 @@ function write_image(path::String, extra::Vector{Any} = Any[])
     more = UInt64[visit(address(x)) for x in tables]
     push!(keep, tables)
     drain()
+    before = length(words)
+    cache = inference_cache()
+    println(stderr, "inference's cache: ", 8(length(words) - before) >> 20, " MB")
     # everything is reached now: the lists of all types with parameters, and of all symbols
     push!(keep, Core.svec(datatypes...)); push!(found, visit(address(keep[end]))); drain()
     symbols = Any[object(p) for p in keys(place) if p in symbol_places]
@@ -427,6 +512,7 @@ function write_image(path::String, extra::Vector{Any} = Any[])
     push!(found, UInt64(Base.get_world_counter()))
     append!(found, more)
     push!(keep, Core.svec(modules_seen...)); push!(found, visit(address(keep[end]))); drain()
+    push!(found, cache)
     open(path, "w") do io
         write(io, MAGIC, UInt64(length(words)), BASE, UInt64(length(found)), found, words)
     end
