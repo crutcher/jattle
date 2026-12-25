@@ -13,7 +13,7 @@ from native.List use length, get_elem?, take, drop
 from Prim.Native.Nat use ◌-◌, ◌+◌
 from text.TextBytes use bytes
 from Rattle.base.specs use
-    Value, Values, tuple, range, function, typ, instance, symbol, ref, str, chr, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical, string_index_error
+    Value, Values, tuple, range, function, typ, instance, symbol, ref, str, chr, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical, string_index_error, construct_error
 from Rattle.lexer.specs.Lex use same
 use Rattle.base.specs.Int64 as i
 use Rattle.base.specs.Float64 as f
@@ -522,6 +522,41 @@ convert o name v = elim (as_int v) [
       (cond (eqb o 29) (ok (int w)) (cond (eqb w 0) (ok (bool false)) (cond (eqb w 1) (ok (bool true)) (thrown (inexact_error (bytes "Bool") v)))))
   | none ↦ thrown (method_error name [])
 ]
+
+-- ---- A builtin type's constructor (#1649)
+
+-- Whether a value's type meets no parameter of any of Base's methods of `Float64`, `Int64` and `Bool`, at
+-- any position (each method's signature intersected with each kind of value Verne has, probed in Julia
+-- 1.14.0-rc1): all but the numbers, the characters, and instances, whose type may be under `Number` (then
+-- `(::Type{T})(x::T) where T<:Number` meets it), which a builtin's call doesn't see.
+abbrev pub foreign : Value → Bool
+foreign (int w) = false
+foreign (float x) = false
+foreign (bool b) = false
+foreign (chr c) = false
+foreign (instance d n t) = false
+foreign (ref d c n) = false
+foreign other = true
+
+abbrev pub all_foreign : List Value → Bool
+all_foreign [] = true
+all_foreign (v ∷ vs) = foreign v && all_foreign vs
+
+-- `Float64(x)`, `Int64(x)` or `Bool(x)` of one number: `convert`'s.
+abbrev pub convert_one : ℕ → List ℕ → List Value → Outcome
+convert_one o name (int w ∷ []) = convert o name (int w)
+convert_one o name (float x ∷ []) = convert o name (float x)
+convert_one o name (bool b ∷ []) = convert o name (bool b)
+convert_one o name other = thrown unsupported
+
+-- A call of `Float64` (28), `Int64` (29) or `Bool` (30), by its name. When no argument's type meets a
+-- parameter of the type's methods (`Int64(nothing)`, `Bool()`, `Float64("a", :b)`), every method's score
+-- among Julia's closest candidates is the same, so they are listed in the method table's order, the same
+-- first three for every such call: `construct_error`, whose text names them. Of one number, `convert`.
+-- Any other call is refused: the candidates then depend on which arguments meet which methods; `Bool(c)`
+-- of a character names a `UInt32`; and an instance's type may be under `Number`.
+abbrev pub conversion : ℕ → List ℕ → List Value → Outcome
+conversion o name vs = cond (all_foreign vs) (thrown (construct_error name vs)) (convert_one o name vs)
 
 -- An operation on one value: `+` and `-` give an Int64; `*`, `&`, `|` and `⊻` give the number back;
 -- `!` and `~` negate. A comparison of one argument is a function, which isn't supported, and `===`
@@ -1163,6 +1198,7 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (text_shape (op_of name) vs) (text_call (op_of name) vs)
   (cond (eqb (op_of name) 57) (char_call vs)
   (cond (leb 52 (op_of name) && leb (op_of name) 56) (thrown unsupported)
+  (cond (leb 28 (op_of name) && leb (op_of name) 30) (conversion (op_of name) name vs)
   (cond (eqb (op_of name) 31) (ok (tuple (of_list vs)))
   (cond (eqb (op_of name) 32) (length_of name vs)
   (cond (eqb (op_of name) 33) (index_of name vs)
@@ -1175,7 +1211,7 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 40) (index_end false name vs)
   (cond (eqb (op_of name) 41) (index_end true name vs)
   (cond (leb 100 (op_of name)) (intrinsic (op_of name) vs)
-  (apply (op_of name) name vs))))))))))))))))))))
+  (apply (op_of name) name vs)))))))))))))))))))))
 
 -- A call's outcome, a `MethodError` naming the arguments (#367): what eval_ir and the tree evaluator call.
 -- `print` or `println` of a mutable instance (#740): not supported until printing reads the heap.
@@ -1189,10 +1225,12 @@ texts_in (v ∷ vs) = is_text v || texts_in vs
 
 -- Whether operation `k` reads a string or a character as Julia does (#744): `==` and `!=` (by its bytes,
 -- `identical`, as Julia's methods for them compare), `===`, `!==`, `print`, `println`, `tuple`, `string`
--- and `repr`; and `Char` (57, #1582), which takes a character.
+-- and `repr`; `Char` (57, #1582), which takes a character; and `Float64`, `Int64` and `Bool` (28 to 30),
+-- whose `MethodError` names a string's type as it names any other's (`conversion`, #1649).
 -- (`typeof`, `isa` and the other process operations are `Reflect`'s.)
 abbrev pub text_op : ℕ → Bool
 text_op k = eqb k 15 || eqb k 16 || eqb k 21 || eqb k 22 || eqb k 25 || eqb k 26 || eqb k 31 || eqb k 50 || eqb k 51 || eqb k 57
+  || (leb 28 k && leb k 30)
 
 -- A call of another operation on a string or a character (#744): not supported yet, where Julia has
 -- methods (`'a' + 1`, `"a" * "b"`, `length`, indexing) that the operations here would answer wrongly.

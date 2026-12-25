@@ -21,7 +21,7 @@ from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from Rattle.base.specs use Outcome, ok, thrown, Exception, type_error_in, field_error, undef_var_error, main_scope, local_scope, divide_error, stack_overflow, exhausted, unsupported, type_name, error_exception,
     type_error, type_of, lookup_of, inexact_error, domain_error, bounds_error, Value, typ, range, method_error, method_ambiguity, method_candidates, str, str_of, string_index_error,
-    inexact_to, invalid_char_error, code_point_error
+    inexact_to, invalid_char_error, code_point_error, construct_error
 use Rattle.base.specs.Print as pr
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Error, ErrorInvalidEscapeSequence, ErrorNumericOverflow,
@@ -426,6 +426,10 @@ invalid_char_text c = bytes "Base.InvalidCharError{Char}(" ++ v.repr_char (pr.ch
 abbrev pub code_point_text : ℕ → List ℕ
 code_point_text u = bytes "Base.CodePointError{UInt32}(0x" ++ hex8 u ++ bytes ")"
 
+-- A `MethodError`'s first line: no method of the function or type for the arguments' types.
+abbrev pub no_method_line : List ℕ → List Value → List ℕ
+no_method_line n vs = bytes "MethodError: no method matching " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ")"
+
 -- What follows `ERROR: LoadError: ` in `julia FILE`'s report of an uncaught exception, for those
 -- that carry what Julia's text needs (a `TypeError` its value, whose type it names); the type's name for
 -- the rest (#367's R2 gives them payloads).
@@ -447,6 +451,7 @@ render_uncaught (field_error t x []) = bytes "FieldError: type " ++ t ++ bytes "
 render_uncaught (field_error t x (f ∷ fs)) = bytes "FieldError: type " ++ t ++ bytes " has no field `" ++ x ++ bytes "`, available fields: "
   ++ field_names (f ∷ fs)
 render_uncaught (method_error n vs) = bytes "MethodError: no method matching " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ")"
+render_uncaught (construct_error n vs) = no_method_line n vs
 -- A type with no methods at all, called (#740): Julia says no constructor exists (its next line, #775).
 render_uncaught (method_candidates n vs [] true) = bytes "MethodError: no constructors have been defined for " ++ n
 render_uncaught (method_candidates n vs cs k) = bytes "MethodError: no method matching " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ")"
@@ -499,6 +504,36 @@ closest_block path src (c ∷ cs) =
   (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ candidate_lines (bytes "   @ Main ") path src (take 3 (c ∷ cs))
     ++ cond (ltb 3 (length (c ∷ cs))) (bytes "  ..." ++ (10 ∷ [])) [] ++ (10 ∷ [])
 
+-- One of Base's constructors among the closest candidates (#1649): its signature, then its module and
+-- file, as `show_method_candidates` writes them.
+abbrev pub base_candidate : List ℕ → List ℕ → List ℕ
+base_candidate sig at = bytes "  " ++ sig ++ (10 ∷ []) ++ bytes "   @ Base " ++ at ++ (10 ∷ [])
+
+-- The first three of Base's constructors of `Int64`, `Float64` or `Bool`, as Julia 1.14.0-rc1 lists them
+-- for a call no argument of which meets any of them (#1649, probed: `Builtins.conversion` makes only those
+-- calls): each with every parameter `!Matched`, in the method table's order, since all score alike.
+abbrev pub base_candidates : List ℕ → List ℕ
+base_candidates n =
+  cond (lx.same n (bytes "Int64"))
+    (base_candidate (bytes "Int64(!Matched::Float64)") (bytes "float.jl:922")
+      ++ base_candidate (bytes "Int64(!Matched::Float32)") (bytes "float.jl:922")
+      ++ base_candidate (bytes "Int64(!Matched::Float16)") (bytes "float.jl:922")) (
+  cond (lx.same n (bytes "Float64"))
+    (base_candidate (bytes "Float64(!Matched::UInt16)") (bytes "float.jl:252")
+      ++ base_candidate (bytes "Float64(!Matched::UInt8)") (bytes "float.jl:252")
+      ++ base_candidate (bytes "Float64(!Matched::Bool)") (bytes "float.jl:252")) (
+  cond (lx.same n (bytes "Bool"))
+    (base_candidate (bytes "Bool(!Matched::BigFloat)") (bytes "mpfr.jl:486")
+      ++ base_candidate (bytes "Bool(!Matched::Float16)") (bytes "float.jl:352")
+      ++ base_candidate (bytes "Bool(!Matched::Rational)") (bytes "rational.jl:199")) []))
+
+-- A builtin type's `MethodError` after its first line (#1649): that the type exists, then Base's closest
+-- candidates, the first three of more.
+abbrev pub construct_body : List ℕ → List ℕ
+construct_body n =
+  bytes "The type `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types when trying to construct it." ++ (10 ∷ [])
+    ++ (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ base_candidates n ++ bytes "  ..." ++ (10 ∷ []) ++ (10 ∷ [])
+
 abbrev pub uncaught_body : List ℕ → List ℕ → Exception → List ℕ
 uncaught_body path src (method_ambiguity n vs cs t) =
   (10 ∷ []) ++ bytes "Candidates:" ++ (10 ∷ []) ++ candidate_lines (bytes "    @ Main ") path src cs ++ t ++ (10 ∷ [])
@@ -512,6 +547,7 @@ uncaught_body path src (method_candidates n vs cs k) =
   cond k (bytes "The type `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types when trying to construct it." ++ (10 ∷ []))
     (bytes "The function `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ []))
     ++ closest_block path src cs
+uncaught_body path src (construct_error n vs) = construct_body n
 uncaught_body path src other = []
 
 abbrev pub report_body : List ℕ → List ℕ → Ending → List ℕ
