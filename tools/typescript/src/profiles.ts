@@ -12,6 +12,11 @@
  *         file PROFILE reads, a line each: `FILE@PROFILE` if there is one, else FILE.
  *     bun tools/typescript/src/profiles.ts command PROFILE
  *         the command that runs PROFILE's Julia, one word a line. Exits 2 for a profile with no binary.
+ *     bun tools/typescript/src/profiles.ts record [--profile PROFILE] TARGET
+ *         stdin, what PROFILE's Julia gives for the expectation TARGET, recorded: for the reference,
+ *         written to TARGET; for another profile, written to `TARGET@PROFILE` only if it differs from
+ *         TARGET, and a `TARGET@PROFILE` that has come to equal TARGET is deleted. Prints what it did
+ *         when it changed a file. `tests/conformance/regenerate.sh --profile` records through this.
  *     bun tools/typescript/src/profiles.ts check
  *         checks the profiles and every `...@PROFILE` file under tests/conformance. Exits 1 with the
  *         problems on stderr.
@@ -33,7 +38,7 @@
  * **A profile with no binary** (`arm64` today) is a name held for later. It can be listed and shown; it
  * can't be run, and `command` says so rather than run some other Julia in its place.
  */
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { basename, join, relative } from "node:path";
 import { referenceFlags, referenceJulia, ROOT } from "../lib/toolkit.ts";
@@ -57,7 +62,8 @@ export type Profile = {
 export class ProfileError extends Error {}
 
 export const CONFORMANCE = join(ROOT, "tests", "conformance");
-export const PROFILES = join(CONFORMANCE, "profiles");
+/** The profiles' folder. `VERNE_PROFILES` names another, for a trial of a profile that isn't committed. */
+export const PROFILES = process.env.VERNE_PROFILES ?? join(CONFORMANCE, "profiles");
 
 /** A profile's name: lower-case letters, digits, `.`, `_` and `-`, so that it can follow `@` in a file's name. */
 const NAME = /^[a-z0-9][a-z0-9._-]*$/;
@@ -159,6 +165,37 @@ export function expectationFor(expectation: string, profile: Profile, exists: (p
   if (profile.reference) return expectation;
   const own = tagged(expectation, profile);
   return exists(own) ? own : expectation;
+}
+
+/** What `record` did to the profile's file: nothing is `kept`. */
+export type Recorded = "written" | "deleted" | "kept";
+
+/**
+ * Records what a profile's Julia gives for an expectation, `bytes`:
+ * - the reference's is the expectation itself, written if it changed;
+ * - another profile's is written to its own file only if it differs from the reference's, and its own
+ *   file is deleted once it equals the reference's. So regenerating under a profile leaves files only
+ *   where the profile differs.
+ * A profile's expectation with no reference beside it is refused: regenerate the reference first.
+ */
+export function record(expectation: string, bytes: Uint8Array, profile: Profile): Recorded {
+  if (tagOf(expectation) !== null) throw new ProfileError(`${expectation}: name the expectation without its \`@PROFILE\` tag`);
+  const same = (path: string) => existsSync(path) && readFileSync(path).equals(Buffer.from(bytes));
+  if (profile.reference) {
+    if (same(expectation)) return "kept";
+    writeFileSync(expectation, bytes);
+    return "written";
+  }
+  if (!existsSync(expectation)) throw new ProfileError(`${expectation}: no reference expectation to compare \`${profile.name}\`'s with; regenerate the reference first`);
+  const own = tagged(expectation, profile);
+  if (same(expectation)) {
+    if (!existsSync(own)) return "kept";
+    rmSync(own);
+    return "deleted";
+  }
+  if (same(own)) return "kept";
+  writeFileSync(own, bytes);
+  return "written";
 }
 
 /** The environment variable that names a profile's Julia binary: `VERNE_JULIA_PATCHED` for `patched`. */
@@ -267,13 +304,14 @@ const USAGE = `usage: bun tools/typescript/src/profiles.ts list
        bun tools/typescript/src/profiles.ts show PROFILE
        bun tools/typescript/src/profiles.ts expectation [--profile PROFILE] FILE...
        bun tools/typescript/src/profiles.ts command PROFILE
+       bun tools/typescript/src/profiles.ts record [--profile PROFILE] TARGET
        bun tools/typescript/src/profiles.ts check`;
 
 export type Io = { out: (line: string) => void; err: (line: string) => void };
 const IO: Io = { out: (line) => console.log(line), err: (line) => console.error(line) };
 
 /** The command line. `dir` and `finder` are the tests' to replace. */
-export function main(argv: string[], io: Io = IO, dir: string = PROFILES, finder: Finder = FINDER): number {
+export function main(argv: string[], io: Io = IO, dir: string = PROFILES, finder: Finder = FINDER, stdin: () => Buffer = () => readFileSync(0)): number {
   const [verb, ...rest] = argv;
   try {
     if (verb === "check" && rest.length === 0) {
@@ -294,7 +332,7 @@ export function main(argv: string[], io: Io = IO, dir: string = PROFILES, finder
       for (const word of commandOf(profileNamed(all, rest[0]), finder)) io.out(word);
       return 0;
     }
-    if (verb === "expectation") {
+    if (verb === "expectation" || verb === "record") {
       let name: string | undefined;
       if (rest[0] === "--profile") {
         name = rest[1];
@@ -303,7 +341,14 @@ export function main(argv: string[], io: Io = IO, dir: string = PROFILES, finder
       }
       if (rest.length === 0) throw new ProfileError("no expectation named");
       const profile = profileNamed(all, name);
-      for (const file of rest) io.out(expectationFor(file, profile));
+      if (verb === "expectation") {
+        for (const file of rest) io.out(expectationFor(file, profile));
+        return 0;
+      }
+      if (rest.length !== 1) throw new ProfileError("record takes one expectation");
+      const target = rest[0] as string;
+      const did = record(target, stdin(), profile);
+      if (did !== "kept") io.out(`${did}: ${profile.reference ? target : tagged(target, profile)}`);
       return 0;
     }
   } catch (e) {

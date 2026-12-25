@@ -2,22 +2,68 @@
 # Rewrites the expected output of the conformance tests from the reference Julia.
 # Run it from any folder, with the reference Julia installed (`julia`, or juliaup's `julia +VERSION`). The
 # tests themselves need no Julia.
+#
+#     tests/conformance/regenerate.sh                     the reference profile's expectations
+#     tests/conformance/regenerate.sh --profile PROFILE   another profile's (profiles/README.md, #1536)
+#
+# Under another profile it runs that profile's Julia (`profiles.ts command`, which refuses a profile with
+# no binary) and records each expectation through `profiles.ts record`: `X.out@PROFILE` is written only
+# where it differs from the reference's `X.out`, and deleted where it has come to equal it. The
+# reference's own files are never touched.
 
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# The reference Julia with the reference profile's command line, `julia -O1 --startup-file=no` (ADR 0008,
+profiles=(bun ../../tools/typescript/src/profiles.ts)
+profile=
+if [ "${1:-}" = "--profile" ]; then
+  [ $# -eq 2 ] || { echo "usage: regenerate.sh [--profile PROFILE]" >&2; exit 2; }
+  # The reference by its name is the reference: no tag, and the files themselves.
+  "${profiles[@]}" show "$2" > /dev/null || exit 2
+  [ "$("${profiles[@]}" list | awk -F '\t' -v p="$2" '$1 == p { print $2 }')" = reference ] || profile=$2
+elif [ $# -ne 0 ]; then
+  echo "usage: regenerate.sh [--profile PROFILE]" >&2; exit 2
+fi
+
+# The profile's Julia with its command line. The reference's is `julia -O1 --startup-file=no` (ADR 0008,
 # `tools/reference_julia_flags`), as tools/shell/julia_probe.sh finds it and checks its version.
 reference=$(cat ../../tools/reference_julia)
-mapfile -t julia < <(../../tools/shell/julia_probe.sh --command)
+if [ -n "$profile" ]; then
+  command=$("${profiles[@]}" command "$profile") || exit 2
+  mapfile -t julia <<< "$command"
+else
+  mapfile -t julia < <(../../tools/shell/julia_probe.sh --command)
+fi
 [ ${#julia[@]} -gt 0 ] || exit 1
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# `write TARGET`: stdin, what this profile's Julia gives for the expectation TARGET. The reference's is
+# TARGET; another profile's is `TARGET@PROFILE`, only where it differs.
+write() {
+  if [ -n "$profile" ]; then
+    "${profiles[@]}" record --profile "$profile" "$1"
+  else
+    cat > "$1"
+  fi
+}
+
+# `written TARGET COMMAND...`: COMMAND's output, written as TARGET's expectation once COMMAND has
+# succeeded. What a failed run printed is never recorded.
+written() {
+  local target=$1
+  shift
+  "$@" > "$work/written"
+  write "$target" < "$work/written"
+}
 
 # The reduction proviso (docs/design/fidelity.md): under `-O1`, float reductions add in source order only
 # while the system image compiles none of them. Every expectation below rests on it.
 proviso=$("${julia[@]}" ../../tools/julia/reduction_proviso.jl) || { echo "$proviso" >&2; echo "error: the reduction proviso fails" >&2; exit 1; }
 
 for source in lex/*.jl; do
-  "${julia[@]}" tools/tokens.jl "$source" > "${source%.jl}.tokens"
+  written "${source%.jl}.tokens" "${julia[@]}" tools/tokens.jl "$source"
 done
 
 # The expected tokens in fixed/ are written by hand: Julia gets them wrong (ADR 0001). Once Julia gives
@@ -31,9 +77,9 @@ done
 # A parse test is a source and its `.tree` (#755, parser/check/README.md). The lossless `.green` is
 # optional: rewritten where a test has one, and never added, so a test written as a pair stays one.
 find parse -name '*.jl' | LC_ALL=C sort | while read -r source; do
-  "${julia[@]}" tools/tree.jl "$source" > "${source%.jl}.tree"
+  written "${source%.jl}.tree" "${julia[@]}" tools/tree.jl "$source"
   if [ -f "${source%.jl}.green" ]; then
-    "${julia[@]}" tools/green.jl "$source" > "${source%.jl}.green"
+    written "${source%.jl}.green" "${julia[@]}" tools/green.jl "$source"
   fi
 done
 
@@ -42,8 +88,6 @@ done
 # tools/typescript/src/compare.ts applies them; binary_check.py applies them to verne's side. `normal
 # FILE [--merged]` is a run of FILE's output, normalised by FILE's modes.
 compare=(bun ../../tools/typescript/src/compare.ts)
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 "${compare[@]}" modes run/*.jl syntax_errors/*.jl reports/*.jl > "$work/modes"
 normal() { "${compare[@]}" normalize "$@"; }
 has_mode() { awk -F '\t' -v f="$1" -v m="$2" '$1 == f && (" " $2 " ") ~ (" " m " ") { y = 1 } END { exit !y }' "$work/modes"; }
@@ -52,26 +96,45 @@ merged() { has_mode "$1" merged; }
 # `record SOURCE TARGET`: stdin, a new expectation for SOURCE, written to TARGET. A `float` program's
 # (#1634) is kept as it was where the new one agrees with it by the float relation, so that a profile's
 # last-place wobble in a float doesn't rewrite it; any other change, and every `exact` program's,
-# rewrites it.
+# rewrites it. Under another profile the same holds against the reference's TARGET: a `float` program
+# that agrees with it by the relation has no file of the profile's, and anything else goes through
+# `write`.
 record() {
   local source=$1 target=$2
   cat > "$work/new"
   if [ -f "$target" ] && has_mode "$source" float && "${compare[@]}" agree "$source" "$target" "$work/new" 2> /dev/null; then
+    [ -z "$profile" ] || rm -f "$target@$profile"
     return
   fi
-  mv "$work/new" "$target"
+  if [ -n "$profile" ]; then
+    write "$target" < "$work/new"
+  else
+    mv "$work/new" "$target"
+  fi
 }
 
 # A `merged` program (#957): what one pipe that takes both streams gets, in order, up to the error that
 # ends the run, if one does, where that holds more than stdout alone. (Into a file Julia buffers stdout,
-# so the order differs there.) A stale `.merged` file is removed.
+# so the order differs there.) A stale `.merged` file is removed. Under another profile, a `.merged`
+# file is compared only where the reference has one: a tag can't say that the reference's file should
+# be absent, or stand in for one it lacks, so those two cases are reported and left.
 record_merged() {
-  local source=$1 stdout=$2
+  local source=$1 stdout=$2 target=${source%.jl}.merged
   { "${julia[@]}" "$source" 2>&1 || true; } | normal --merged "$source" > "$work/merged"
+  if [ -n "$profile" ]; then
+    if normal "$source" < "$stdout" | cmp -s - "$work/merged"; then
+      [ ! -f "$target" ] || echo "note: $source: on $profile the merged stream is stdout alone, and the reference has $target" >&2
+    elif [ -f "$target" ]; then
+      record "$source" "$target" < "$work/merged"
+    else
+      echo "note: $source: on $profile the merged stream holds more than stdout, and the reference has no $target" >&2
+    fi
+    return
+  fi
   if normal "$source" < "$stdout" | cmp -s - "$work/merged"; then
-    rm -f "${source%.jl}.merged"
+    rm -f "$target"
   else
-    record "$source" "${source%.jl}.merged" < "$work/merged"
+    record "$source" "$target" < "$work/merged"
   fi
 }
 
@@ -109,5 +172,6 @@ for source in unsupported/*.jl; do
 done
 
 # `<:` with type variables (subtype/README.md): Julia's answers to the cases, checked and recorded.
-timeout 300 "${julia[@]}" subtype/cases.jl > subtype/record.txt 2> /dev/null ||
+timeout 300 "${julia[@]}" subtype/cases.jl > "$work/subtype" 2> /dev/null ||
   { "${julia[@]}" subtype/cases.jl 2>&1 > /dev/null | grep -v '^Warning: detected a stack overflow' >&2; exit 1; }
+write subtype/record.txt < "$work/subtype"
