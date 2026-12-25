@@ -1,0 +1,913 @@
+//! Verne's own front end before the kernel: a program's text through `syntax`, `ast` and `lower`, and `ir`'s code translated to the
+//! `CodeInfo` that the kernel runs for everything else.
+//!
+//! The translation renames and wraps, and never repairs. Each statement of `ir` becomes the statements that rc1's lowerer writes for
+//! the same thing, with nothing of the program looked at again; where `ir` leaves out what the kernel has to be told (a global's
+//! declaration, a body's file), it is filled in from the statement itself. What our front end doesn't lower ends the program:
+//! "not supported: our front end: ...", with the smallest part of the statement that it is about.
+
+use crate::kernel::{Stop, K, R};
+use crate::mem::Val;
+use crate::not_supported;
+
+use ast::{copy_expr, fold, spine, Expr, Span};
+use base::values::Value;
+use eval::process::Gen;
+use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
+use lower::run::lower_stmt_warns;
+use syntax::parser::same_head;
+use syntax::tree::Head;
+use syntax::validate::parse_validated;
+
+pub struct Front {
+    /// `include_string` goes through our front end.
+    pub on: bool,
+    pub naming: Gen,
+    /// How many statements our front end lowered, and how many Julia's did while the program ran.
+    pub ours: u64,
+    pub julias: u64,
+    /// A statement that our front end refuses goes to Julia's `include_string`, by itself, and is counted here.
+    pub mixed: bool,
+    pub given: u64,
+    /// A keyword call was lowered: said once, as its names are lost.
+    pub nameless: bool,
+    /// Print the translated code.
+    pub show: bool,
+}
+
+impl Front {
+    pub fn new() -> Front {
+        Front { on: false, naming: eval::process::gen0(), ours: 0, julias: 0, mixed: false, given: 0, nameless: false, show: false }
+    }
+}
+
+/// The names that lowering is told: the globals that hold a value which isn't constant, and all.
+struct Names {
+    known: Vec<Vec<u8>>,
+    others: Vec<Vec<u8>>,
+}
+
+/// Code being written: the objects so far, and the jumps whose targets count `ir`'s statements.
+struct Writer {
+    out: Vec<u64>,
+    /// Where each statement of `ir` starts, and where its value is, both from 1.
+    starts: Vec<u64>,
+    values: Vec<u64>,
+    jumps: Vec<(usize, usize, u64)>,
+    slots: u64,
+    /// A slot of the translation's own, past `ir`'s: 0 while there is none.
+    tmp: u64,
+}
+
+/// What a statement's code is in: the file's name, and the program's text (for lines).
+struct Place<'a> {
+    file: u64,
+    text: &'a [u8],
+}
+
+impl K {
+    /// `include_string(Main, text, file)` by our front end.
+    pub fn front_include(&mut self, module: u64, text: Val, file: Val) -> R<Val> {
+        if module != self.roots.main {
+            not_supported!("our front end: code in a module other than Main");
+        }
+        if text.t != self.known.string || file.t != self.known.string {
+            not_supported!("our front end: a program that isn't a String");
+        }
+        let src = self.string_bytes(text.w);
+        let file = self.symbol(&self.string_bytes(file.w));
+        let depth = limits::runtime::reference().limits.parse_depth;
+        let (all, found) = parse_validated(depth, &src);
+        let mut errors = false;
+        for d in &found {
+            errors = errors || !d.warning;
+        }
+        let nodes = if errors { cli::before_error(&all) } else { Some(all) };
+        let mut last = self.nothing();
+        if let Some(nodes) = nodes {
+            let top = match ast::to_expr(&src, &nodes) {
+                Some(x) => x,
+                None => not_supported!("our front end: a tree that isn't an `Expr`"),
+            };
+            for e in top_stmts(top) {
+                last = self.front_statement(e, &Place { file, text: &src })?;
+            }
+        }
+        if errors {
+            return Err(self.error("ParseError:"));
+        }
+        Ok(last)
+    }
+
+    fn front_names(&self) -> Names {
+        let mut names = Names { known: Vec::new(), others: Vec::new() };
+        for b in self.svec_items(self.mem.ld(self.roots.main + 16)) {
+            if b == 0 || b == self.roots.nothing {
+                break;
+            }
+            let (p, _) = self.present(b, self.world);
+            if p == 0 {
+                continue;
+            }
+            let kind = self.partition_kind(p);
+            let name = self.symbol_bytes(self.binding_name(b));
+            if kind == crate::modules::GLOBAL && self.mem.ld(b + 8) != 0 {
+                names.known.push(name.clone());
+            }
+            if kind == crate::modules::GLOBAL || kind == crate::modules::CONST || kind == crate::modules::DECLARED {
+                names.others.push(name);
+            }
+        }
+        names
+    }
+
+    fn front_statement(&mut self, e: Expr, at: &Place) -> R<Val> {
+        let names = self.front_names();
+        let (code, bodies, _, _, naming) = lower_stmt_warns(&names.known, &names.others, &self.front.naming, 0, copy_expr(&e));
+        let ci = match code {
+            Ok(ci) => ci,
+            Err(x) => {
+                let mut text = Vec::new();
+                cli::report(&cli::Ending::LoweringError(x), &mut text);
+                return Err(self.error(&String::from_utf8_lossy(&text).to_string()));
+            }
+        };
+        if refused(&ci, &bodies) {
+            let why = blame(&e, &names, &self.front.naming, at.text);
+            if self.front.mixed {
+                eprintln!("our front end refuses: {}", why);
+                return self.front_give(&e, at);
+            }
+            not_supported!("our front end: {}", why);
+        }
+        self.front.naming = naming;
+        self.front.ours += 1;
+        if self.front.show {
+            let mut t = show::Text::new();
+            show_code(&ci, &mut t);
+            for b in &bodies {
+                show_code(b, &mut t);
+            }
+            eprintln!("{}", String::from_utf8_lossy(t.bytes()));
+        }
+        let info = self.front_code(&ci, &bodies, at)?;
+        self.run.modules.push(self.roots.main);
+        let r = self.run_thunk(info);
+        self.run.modules.pop();
+        r
+    }
+
+    /// A refused statement, by Julia's own front end: its source, on the line where it stands.
+    fn front_give(&mut self, e: &Expr, at: &Place) -> R<Val> {
+        let (h, _) = parts(e);
+        let s = span(&h);
+        if s.stop <= s.start || s.stop > at.text.len() {
+            not_supported!("our front end: a refused statement whose source isn't known");
+        }
+        let mut text = Vec::new();
+        for b in &at.text[..s.start] {
+            if *b == b'\n' {
+                text.push(b'\n');
+            }
+        }
+        text.extend_from_slice(&at.text[s.start..s.stop]);
+        self.front.given += 1;
+        if self.front.show {
+            eprintln!("-- given to Julia's\n{}\n", String::from_utf8_lossy(&at.text[s.start..s.stop]));
+        }
+        let f = self.base_global("include_string")?;
+        let text = self.string(&text);
+        let name = self.symbol_bytes(at.file);
+        let file = self.string(&name);
+        let main = self.obj(self.roots.main);
+        self.call_julia(f, &[main, text, file], self.world)
+    }
+
+    // ---- Objects
+
+    fn f_ref(&mut self, module: u64, name: &[u8]) -> u64 {
+        let s = self.symbol(name);
+        let b = self.module_binding(module, s);
+        self.mem.ld(b)
+    }
+
+    fn f_core(&mut self, name: &str) -> u64 {
+        self.f_ref(self.roots.core, name.as_bytes())
+    }
+
+    fn f_main(&mut self, name: &[u8]) -> u64 {
+        self.f_ref(self.roots.main, name)
+    }
+
+    fn f_int(&mut self, n: u64) -> u64 {
+        let v = self.int(n);
+        self.boxed(v)
+    }
+
+    fn f_bool(&mut self, b: bool) -> u64 {
+        let v = self.bool_(b);
+        self.boxed(v)
+    }
+
+    /// An object of one word: a slot's, a value's or a jump's number.
+    fn f_number(&mut self, t: u64, n: u64) -> u64 {
+        let x = self.mem.alloc(t, 8);
+        self.mem.st(x, n);
+        x
+    }
+
+    fn f_quoted(&mut self, x: u64) -> u64 {
+        self.f_number(self.known.quotenode, x)
+    }
+
+    fn f_symbol(&mut self, name: &[u8]) -> u64 {
+        let s = self.symbol(name);
+        self.f_quoted(s)
+    }
+
+    fn f_literal(&mut self, v: &Value) -> R<u64> {
+        let k = &self.known;
+        let small = match v {
+            Value::Int(n) => Val { t: k.int64, w: *n },
+            Value::Float(x) => Val { t: k.float64, w: x.to_bits() },
+            Value::Bool(b) => Val { t: k.bool_, w: *b as u64 },
+            Value::Nothing => return Ok(self.roots.nothing),
+            Value::Str(s) => return Ok(self.string(s).w),
+            Value::Symbol(s) => return Ok(self.f_symbol(s)),
+            Value::Char(c) => Val { t: k.char_, w: *c as u64 },
+            Value::UInt8(n) => Val { t: k.uint8, w: *n as u64 },
+            Value::Int8(n) => Val { t: k.int8, w: *n as u64 },
+            Value::UInt16(n) => Val { t: k.uint16, w: *n as u64 },
+            Value::Int16(n) => Val { t: k.int16, w: *n as u64 },
+            Value::UInt32(n) => Val { t: k.uint32, w: *n as u64 },
+            Value::Int32(n) => Val { t: k.int32, w: *n as u64 },
+            Value::UInt64(n) => Val { t: k.uint64, w: *n },
+            Value::Int128(high, low) => return Ok(self.f_wide(self.known.int128, *high, *low)),
+            Value::UInt128(high, low) => return Ok(self.f_wide(self.known.uint128, *high, *low)),
+            _ => not_supported!("our front end: a literal of a kind that the translation doesn't know"),
+        };
+        Ok(self.boxed(small))
+    }
+
+    fn f_wide(&mut self, t: u64, high: u64, low: u64) -> u64 {
+        let x = self.mem.alloc(t, 16);
+        self.mem.st(x, low);
+        self.mem.st(x + 8, high);
+        x
+    }
+
+    /// The module `Core.Intrinsics`.
+    fn f_intrinsics(&mut self) -> R<u64> {
+        let s = self.symbol(b"Intrinsics");
+        let b = self.module_binding(self.roots.core, s);
+        match self.binding_value(b, self.world)? {
+            Some(m) => Ok(m.w),
+            None => not_supported!("our front end: no Core.Intrinsics"),
+        }
+    }
+
+    /// A global: `ir` writes an intrinsic of a top-level statement by its path, and one of a body as `Core`'s.
+    fn f_global(&mut self, m: Module, name: &[u8]) -> R<u64> {
+        Ok(match m {
+            Module::Main => self.f_main(name),
+            Module::Base => self.f_ref(self.roots.base, name),
+            Module::Core => {
+                let path = b"Core.Intrinsics.";
+                let intrinsics = self.f_intrinsics()?;
+                if name.starts_with(path) {
+                    return Ok(self.f_ref(intrinsics, &name[path.len()..]));
+                }
+                let s = self.symbol(name);
+                if self.find_binding(self.roots.core, s).is_none() && self.find_binding(intrinsics, s).is_some() {
+                    return Ok(self.f_ref(intrinsics, name));
+                }
+                self.f_ref(self.roots.core, name)
+            }
+        })
+    }
+
+    // ---- Statements
+
+    fn w_add(&mut self, w: &mut Writer, x: u64) -> u64 {
+        w.out.push(x);
+        self.f_number(self.known.ssavalue, w.out.len() as u64)
+    }
+
+    fn w_expr(&mut self, w: &mut Writer, head: &str, args: &[u64]) -> R<u64> {
+        let x = self.new_expr(head, args)?;
+        Ok(self.w_add(w, x))
+    }
+
+    /// A call of a builtin or function of `Core`, by name.
+    fn w_core(&mut self, w: &mut Writer, f: &str, args: &[u64]) -> R<u64> {
+        let mut all = vec![self.f_core(f)];
+        all.extend_from_slice(args);
+        self.w_expr(w, "call", &all)
+    }
+
+    fn w_newest(&mut self, w: &mut Writer) -> R<()> {
+        self.w_expr(w, "latestworld", &[])?;
+        Ok(())
+    }
+
+    fn w_slot(&mut self, w: &mut Writer) -> u64 {
+        if w.tmp == 0 {
+            w.tmp = w.slots + 1;
+        }
+        self.f_number(self.known.slotnumber, w.tmp)
+    }
+
+    fn w_goto(&mut self, w: &mut Writer, to: u64) {
+        let x = self.f_number(self.known.gotonode, to);
+        self.w_add(w, x);
+    }
+
+    fn w_ifnot(&mut self, w: &mut Writer, cond: u64, to: u64) {
+        let x = self.mem.alloc(self.known.gotoifnot, 16);
+        self.mem.st(x, cond);
+        self.mem.st(x + 8, to);
+        self.w_add(w, x);
+    }
+
+    /// An operand as one of rc1's: a global of Main, which a call doesn't take there, is read by a statement of its own.
+    fn w_operand(&mut self, w: &mut Writer, x: &Operand) -> R<u64> {
+        Ok(match x {
+            Operand::Slot(n) => self.f_number(self.known.slotnumber, *n as u64),
+            Operand::Ssa(n) => self.f_number(self.known.ssavalue, w.values[*n]),
+            Operand::Global(Module::Main, name) => {
+                let g = self.f_main(name);
+                self.w_add(w, g)
+            }
+            Operand::Global(m, name) => self.f_global(*m, name)?,
+            Operand::Literal(v) => self.f_literal(v)?,
+        })
+    }
+
+    fn w_operands(&mut self, w: &mut Writer, xs: &[Operand]) -> R<Vec<u64>> {
+        let mut out = Vec::new();
+        for x in xs {
+            out.push(self.w_operand(w, x)?);
+        }
+        Ok(out)
+    }
+
+    /// `declare_global(Main, :x, strong)`, and the world advanced.
+    fn w_declare(&mut self, w: &mut Writer, name: &[u8], strong: bool) -> R<()> {
+        let (s, b, m) = (self.f_symbol(name), self.f_bool(strong), self.roots.main);
+        self.w_core(w, "declare_global", &[m, s, b])?;
+        self.w_newest(w)
+    }
+
+    /// `Main.x = v` as rc1 writes it: converted to the binding's type, then `setglobal!`.
+    fn w_set_global(&mut self, w: &mut Writer, name: &[u8], v: u64) -> R<()> {
+        let (s, m) = (self.f_symbol(name), self.roots.main);
+        let t = self.w_core(w, "get_binding_type", &[m, s])?;
+        let tmp = self.w_slot(w);
+        self.w_expr(w, "=", &[tmp, v])?;
+        let ok = self.w_core(w, "isa", &[tmp, t])?;
+        let here = w.out.len() as u64;
+        self.w_ifnot(w, ok, here + 3);
+        self.w_goto(w, here + 4);
+        let convert = self.f_ref(self.roots.base, b"convert");
+        let c = self.new_expr("call", &[convert, t, tmp])?;
+        self.w_expr(w, "=", &[tmp, c])?;
+        let last = self.w_add(w, tmp);
+        self.w_core(w, "setglobal!", &[m, s, last])?;
+        Ok(())
+    }
+
+    /// The methods' types, `svec(svec(callee, types...), svec(), line)`.
+    fn w_signature(&mut self, w: &mut Writer, callee: u64, types: &[u64], isva: bool, line: u64) -> R<u64> {
+        let mut all = vec![callee];
+        all.extend_from_slice(types);
+        if isva {
+            let (last, vararg) = (all[all.len() - 1], self.f_core("Vararg"));
+            let n = all.len();
+            all[n - 1] = self.w_core(w, "apply_type", &[vararg, last])?;
+        }
+        let types = self.w_core(w, "svec", &all)?;
+        let vars = self.w_core(w, "svec", &[])?;
+        self.w_core(w, "svec", &[types, vars, line])
+    }
+
+    fn w_method(&mut self, w: &mut Writer, f: &[u8], ts: &[Operand], body: &CodeInfo, at: &Place) -> R<()> {
+        // rc1 declares a body's globals where the method is defined, first weakly, then strongly
+        for s in &body.code {
+            if let Stmt::Assign(Target::ToGlobal(_, x), _) = s {
+                self.w_declare(w, x, false)?;
+                self.w_declare(w, x, true)?;
+            }
+        }
+        let mut types = Vec::new();
+        let callee = if f.len() == 0 {
+            self.w_operand(w, &ts[0])?
+        } else {
+            let g = self.f_main(f);
+            let g = self.w_add(w, g);
+            self.w_core(w, "TypeEqOf", &[g])?
+        };
+        let rest = if f.len() == 0 { &ts[1..] } else { ts };
+        for t in rest {
+            types.push(self.w_operand(w, t)?);
+        }
+        let mut line = 1;
+        if let Some(site) = body.site {
+            for c in &at.text[..site] {
+                if *c == b'\n' {
+                    line += 1;
+                }
+            }
+        }
+        let (line, file) = (self.int(line), self.obj(at.file));
+        let line = self.new_struct(self.known.linenumbernode, &[line, file])?;
+        let line = self.f_quoted(line.w);
+        let signature = self.w_signature(w, callee, &types, body.isva, line)?;
+        let code = self.front_code(body, &[], at)?;
+        let name = if f.len() == 0 { self.roots.nothing } else { self.f_main(f) };
+        self.w_core(w, "define_method", &[self.roots.main, name, signature, code])?;
+        Ok(())
+    }
+
+    /// An abstract type, as rc1 declares one.
+    fn w_abstract(&mut self, w: &mut Writer, name: &[u8], sup: &Operand) -> R<()> {
+        self.w_declare(w, name, false)?;
+        let (s, m) = (self.f_symbol(name), self.roots.main);
+        let none = self.w_core(w, "svec", &[])?;
+        let t = self.w_core(w, "_abstracttype", &[m, s, none])?;
+        let sup = self.w_operand(w, sup)?;
+        self.w_core(w, "_setsuper!", &[t, sup])?;
+        self.w_core(w, "_typebody!", &[t])?;
+        let no = self.f_bool(false);
+        let there = self.w_core(w, "isdefinedglobal", &[m, s, no])?;
+        let here = w.out.len() as u64;
+        self.w_ifnot(w, there, here + 6);
+        let g = self.f_main(name);
+        let old = self.w_add(w, g);
+        let same = self.w_core(w, "_equiv_typedef", &[old, t])?;
+        self.w_ifnot(w, same, here + 6);
+        self.w_goto(w, here + 8);
+        self.w_core(w, "declare_const", &[m, s, t])?;
+        self.w_newest(w)?;
+        // the next statement is `here + 8`
+        Ok(())
+    }
+
+    /// A struct, as rc1 declares one: `resolve_typegroup` on its description and the old type of that name. Its constructors are
+    /// methods of their own in `ir`.
+    fn w_struct(&mut self, w: &mut Writer, name: &[u8], sup: &Operand, mutable: bool, fields: &[Vec<u8>], types: &[Operand]) -> R<()> {
+        self.w_declare(w, name, false)?;
+        let (s, m) = (self.f_symbol(name), self.roots.main);
+        let var = self.w_core(w, "TypeVar", &[s])?;
+        let params = self.w_core(w, "svec", &[])?;
+        let mut names = Vec::new();
+        for f in fields {
+            names.push(self.f_symbol(f));
+        }
+        let names = self.w_core(w, "svec", &names)?;
+        let marks = self.w_core(w, "svec", &[])?;
+        let sup = self.w_operand(w, sup)?;
+        let types = self.w_operands(w, types)?;
+        let types = self.w_core(w, "svec", &types)?;
+        let (mutable, count) = (self.f_bool(mutable), self.f_int(fields.len() as u64));
+        let all = self.w_core(w, "svec", &[params, names, marks, mutable, count, sup, types])?;
+        let no = self.f_bool(false);
+        let there = self.w_core(w, "isdefinedglobal", &[m, s, no])?;
+        let tmp = self.w_slot(w);
+        let here = w.out.len() as u64;
+        self.w_ifnot(w, there, here + 5);
+        let g = self.f_main(name);
+        let old = self.w_add(w, g);
+        self.w_expr(w, "=", &[tmp, old])?;
+        self.w_goto(w, here + 6);
+        self.w_expr(w, "=", &[tmp, self.roots.nothing])?;
+        let old = self.w_add(w, tmp);
+        let vars = self.w_core(w, "svec", &[var])?;
+        let all = self.w_core(w, "svec", &[all])?;
+        let olds = self.w_core(w, "svec", &[old])?;
+        let made = self.w_core(w, "resolve_typegroup", &[m, vars, all, olds])?;
+        let one = self.f_int(1);
+        let t = self.w_core(w, "getfield", &[made, one])?;
+        self.w_core(w, "declare_const", &[m, s, t])?;
+        Ok(())
+    }
+
+    /// The type of a function without a name, as rc1 makes one.
+    fn w_closure_type(&mut self, w: &mut Writer, name: &[u8]) -> R<()> {
+        let (s, m) = (self.f_symbol(name), self.roots.main);
+        let none = self.w_core(w, "svec", &[])?;
+        let lowering = self.f_ref(self.roots.base, b"JuliaLowering");
+        let lowering = self.w_add(w, lowering);
+        let f = self.f_symbol(b"eval_closure_type");
+        let f = self.w_core(w, "getglobal", &[lowering, f])?;
+        self.w_expr(w, "call", &[f, m, s, none, none, none])?;
+        Ok(())
+    }
+
+    fn w_statement(&mut self, w: &mut Writer, s: &Stmt, bodies: &[CodeInfo], at: &Place) -> R<()> {
+        let mut value = 0;
+        match s {
+            Stmt::Call(xs) => {
+                if let Operand::Global(Module::Core, f) = &xs[0] {
+                    if *f == b"kwcall" && !self.front.nameless {
+                        // `ir` has the values of a keyword call and not their names (crutcher/verne#2046)
+                        self.front.nameless = true;
+                        eprintln!("our front end: a keyword call without its names");
+                    }
+                }
+                let xs = self.w_operands(w, xs)?;
+                self.w_expr(w, "call", &xs)?;
+                value = w.out.len() as u64;
+            }
+            Stmt::Atom(x) => {
+                let x = match x {
+                    Operand::Global(m, name) => self.f_global(*m, name)?,
+                    x => self.w_operand(w, x)?,
+                };
+                self.w_add(w, x);
+                value = w.out.len() as u64;
+            }
+            Stmt::Assign(Target::ToSlot(n), r) => {
+                let slot = self.f_number(self.known.slotnumber, *n as u64);
+                let r = match r {
+                    Rhs::Call(xs) => {
+                        let xs = self.w_operands(w, xs)?;
+                        self.new_expr("call", &xs)?
+                    }
+                    Rhs::Atom(x) => self.w_operand(w, x)?,
+                };
+                self.w_expr(w, "=", &[slot, r])?;
+            }
+            Stmt::Assign(Target::ToGlobal(_, x), r) => {
+                let v = match r {
+                    Rhs::Call(xs) => {
+                        let xs = self.w_operands(w, xs)?;
+                        self.w_expr(w, "call", &xs)?
+                    }
+                    Rhs::Atom(x) => self.w_operand(w, x)?,
+                };
+                if w.starts[0] == 1 {
+                    // a top-level statement declares its globals itself; a body's are declared with its method
+                    self.w_declare(w, x, true)?;
+                }
+                self.w_set_global(w, x, v)?;
+            }
+            Stmt::Goto(l) => {
+                w.jumps.push((w.out.len(), *l, 0));
+                self.w_goto(w, 0);
+            }
+            Stmt::GotoIfNot(c, l) => {
+                let c = self.w_operand(w, c)?;
+                w.jumps.push((w.out.len(), *l, 8));
+                self.w_ifnot(w, c, 0);
+            }
+            Stmt::Ret(x) => {
+                let x = self.w_operand(w, x)?;
+                let r = self.f_number(self.known.returnnode, x);
+                self.w_add(w, r);
+            }
+            Stmt::Newvar(n) => {
+                // the slot's number itself: Julia stores a `SlotNumber` in the node, not beside it
+                let x = self.f_number(self.known.newvarnode, *n as u64);
+                self.w_add(w, x);
+            }
+            Stmt::Isdefined(n) => {
+                let slot = self.f_number(self.known.slotnumber, *n as u64);
+                self.w_expr(w, "isdefined", &[slot])?;
+                value = w.out.len() as u64;
+            }
+            Stmt::DeclareFunction(f) => {
+                let s = self.f_symbol(f);
+                self.w_core(w, "define_method", &[self.roots.main, s])?;
+            }
+            Stmt::DefineMethod(f, ts, b) => self.w_method(w, f, ts, &bodies[*b], at)?,
+            Stmt::LatestWorld => self.w_newest(w)?,
+            Stmt::DeclareType(t, sup) => self.w_abstract(w, t, sup)?,
+            Stmt::DeclareStruct(t, sup, mutable, fields, types, params) => {
+                if params.len() > 0 {
+                    not_supported!("our front end: a struct with parameters, which the translation doesn't know");
+                }
+                if t[0] == b'#' {
+                    self.w_closure_type(w, t)?
+                } else {
+                    self.w_struct(w, t, sup, *mutable, fields, types)?
+                }
+            }
+            Stmt::NewStruct(xs) => {
+                let xs = self.w_operands(w, xs)?;
+                self.w_expr(w, "new", &xs)?;
+                value = w.out.len() as u64;
+            }
+            Stmt::Unreachable => not_supported!("our front end: a statement that doesn't lower"),
+        }
+        w.values.push(value);
+        Ok(())
+    }
+
+    /// `ir`'s code as a `CodeInfo` object. `starts[0]` says whether it is a top-level statement's.
+    fn front_code(&mut self, ci: &CodeInfo, bodies: &[CodeInfo], at: &Place) -> R<u64> {
+        let top = ci.site.is_none() as u64;
+        let slots = ci.slotnames.len() as u64;
+        let mut w = Writer { out: Vec::new(), starts: vec![top], values: vec![0], jumps: Vec::new(), slots, tmp: 0 };
+        for s in &ci.code {
+            w.starts.push(w.out.len() as u64 + 1);
+            self.w_statement(&mut w, s, bodies, at)?;
+        }
+        for (i, to, field) in &w.jumps {
+            self.mem.st(w.out[*i] + *field, w.starts[*to]);
+        }
+        let mut names = Vec::new();
+        for n in &ci.slotnames {
+            names.push(self.symbol(n));
+        }
+        let mut flags = slot_flags(ci);
+        if w.tmp != 0 {
+            names.push(self.symbol(b"tmp"));
+            flags.push(8);
+        }
+        let n = w.out.len() as u64;
+        let code = self.vector_any(&w.out)?;
+        let nothing = self.roots.nothing;
+        let uint32 = self.known.uint32;
+        let ssaflags = self.new_vector(uint32, n)?;
+        self.mem.fill(self.mem.ld(ssaflags), 0, 4 * n);
+        let slotnames = self.new_vector(self.known.symbol, names.len() as u64)?;
+        let data = self.mem.ld(slotnames);
+        for (i, s) in names.iter().enumerate() {
+            self.mem.st(data + 8 * i as u64, *s);
+        }
+        let slotflags = self.new_vector(self.known.uint8, flags.len() as u64)?;
+        let data = self.mem.ld(slotflags);
+        self.mem.put_bytes(data, &flags);
+        let debug = {
+            let (none, empty, svec) = (self.sym("none"), self.string(b""), self.roots.empty_svec);
+            let d = self.mem.alloc(self.known.debuginfo, 32);
+            self.mem.st(d, none);
+            self.mem.st(d + 8, nothing);
+            self.mem.st(d + 16, svec);
+            self.mem.st(d + 24, empty.w);
+            d
+        };
+        let count = self.f_int(n);
+        let x = self.mem.alloc(self.known.codeinfo, 128);
+        let words = [code, debug, count, ssaflags, slotnames, slotflags, nothing, self.known.any, nothing, nothing, 1, u64::MAX, nothing, ci.nargs as u64];
+        for (i, v) in words.iter().enumerate() {
+            self.mem.st(x + 8 * i as u64, *v);
+        }
+        self.mem.stn(x + 122, 2, 0xffff);
+        Ok(x)
+    }
+
+    /// The body that `include_string` gets when our front end is on: the kernel's own `verne_include` of its last three arguments.
+    pub fn front_body(&mut self) -> R<u64> {
+        let any = self.known.any;
+        let types = self.svec(&[any, any, any]);
+        let (name, convention, zero) = (self.f_symbol(b"verne_include"), self.f_symbol(b"ccall"), self.f_int(0));
+        let mut args = vec![name, any, types, zero, convention];
+        for n in 3..6 {
+            args.push(self.f_number(self.known.slotnumber, n));
+        }
+        let call = self.new_expr("foreigncall", &args)?;
+        let value = self.f_number(self.known.ssavalue, 1);
+        let ret = self.f_number(self.known.returnnode, value);
+        let mut ci = CodeInfo { code: Vec::new(), slotnames: Vec::new(), nargs: 5, isva: false, site: None };
+        for n in [b"#self#" as &[u8], b"mapexpr", b"mod", b"code", b"filename"] {
+            ci.slotnames.push(n.to_vec());
+        }
+        let x = self.front_code(&ci, &[], &Place { file: self.roots.nothing, text: b"" })?;
+        let code = self.vector_any(&[call, ret])?;
+        self.mem.st(x, code);
+        Ok(x)
+    }
+}
+
+/// The slots' flags as rc1's lowerer sets them: read (8), assigned once (16), called (64).
+fn slot_flags(ci: &CodeInfo) -> Vec<u8> {
+    let n = ci.slotnames.len();
+    let mut flags = vec![0u8; n];
+    let mut sets = vec![0u32; n];
+    let mut read = |x: &Operand, flags: &mut Vec<u8>, bit: u8| {
+        if let Operand::Slot(s) = x {
+            flags[*s - 1] |= bit;
+        }
+    };
+    for s in &ci.code {
+        let call = match s {
+            Stmt::Call(xs) | Stmt::Assign(_, Rhs::Call(xs)) => Some(xs),
+            _ => None,
+        };
+        if let Some(xs) = call {
+            for x in xs {
+                read(x, &mut flags, 8);
+            }
+            match &xs[0] {
+                Operand::Ssa(i) => {
+                    if let Stmt::Atom(x) = &ci.code[*i - 1] {
+                        read(x, &mut flags, 64);
+                    }
+                }
+                x => read(x, &mut flags, 64),
+            }
+        }
+        match s {
+            Stmt::Atom(x) | Stmt::Ret(x) | Stmt::GotoIfNot(x, _) | Stmt::Assign(_, Rhs::Atom(x)) => read(x, &mut flags, 8),
+            Stmt::NewStruct(xs) => {
+                for x in xs {
+                    read(x, &mut flags, 8);
+                }
+            }
+            _ => {}
+        }
+        if let Stmt::Assign(Target::ToSlot(s), _) = s {
+            sets[*s - 1] += 1;
+        }
+    }
+    for i in 0..n {
+        if sets[i] == 1 && i >= ci.nargs {
+            flags[i] |= 16;
+        }
+    }
+    flags
+}
+
+fn show_code(ci: &CodeInfo, t: &mut show::Text) {
+    use show::Show;
+    t.push(b"-- code\n");
+    for s in &ci.code {
+        s.show(t);
+        t.push_byte(10);
+    }
+}
+
+// ---- What our front end refuses, and why
+
+/// A program's top-level statements in order, as `lower::run::run_stmts` takes them.
+fn top_stmts(top: Expr) -> Vec<Expr> {
+    let (_, mut rest) = spine(top);
+    let mut out = Vec::new();
+    while let Some(e) = rest.pop() {
+        let (h, mut kids) = spine(e);
+        let is_top = if let Expr::Head(hd, _) = &h { same_head(*hd, Head::Toplevel) } else { false };
+        if is_top {
+            while let Some(c) = kids.pop() {
+                out.push(c);
+            }
+        } else {
+            out.push(fold(h, kids));
+        }
+    }
+    out
+}
+
+/// Lowering marks what it doesn't support by an `unreachable` statement, and writes none otherwise.
+fn refused(ci: &CodeInfo, bodies: &[CodeInfo]) -> bool {
+    let has = |c: &CodeInfo| c.code.iter().any(|s| if let Stmt::Unreachable = s { true } else { false });
+    has(ci) || bodies.iter().any(|b| has(b))
+}
+
+fn lowers(e: Expr, names: &Names, naming: &Gen) -> bool {
+    match lower_stmt_warns(&names.known, &names.others, naming, 0, e) {
+        (Ok(ci), bodies, _, _, _) => !refused(&ci, &bodies),
+        _ => false,
+    }
+}
+
+fn parts(e: &Expr) -> (Expr, Vec<Expr>) {
+    let (h, mut rev) = spine(copy_expr(e));
+    rev.reverse();
+    (h, rev)
+}
+
+fn whole(h: Expr, mut kids: Vec<Expr>) -> Expr {
+    kids.reverse();
+    fold(h, kids)
+}
+
+/// `e` with the part at `path` (child after child) replaced.
+fn replaced(e: &Expr, path: &[usize], by: Expr) -> Expr {
+    if path.len() == 0 {
+        return by;
+    }
+    let (h, kids) = parts(e);
+    let mut out = Vec::new();
+    let mut by = Some(by);
+    for (i, k) in kids.iter().enumerate() {
+        if i == path[0] {
+            if let Some(b) = by.take() {
+                out.push(replaced(k, &path[1..], b));
+            }
+        } else {
+            out.push(copy_expr(k));
+        }
+    }
+    whole(h, out)
+}
+
+fn nothing() -> Expr {
+    Expr::Sym(b"nothing".to_vec(), Span { start: 0, stop: 0 })
+}
+
+/// The smallest part of a refused statement without which the rest lowers (another refused part replaced first, if there are two).
+fn blame(e: &Expr, names: &Names, naming: &Gen, text: &[u8]) -> String {
+    let mut all = copy_expr(e);
+    let mut path: Vec<usize> = Vec::new();
+    let mut part = copy_expr(e);
+    let mut trail = String::new();
+    loop {
+        let (_, kids) = parts(&part);
+        let mut down = None;
+        // one part alone
+        for i in 0..kids.len() {
+            path.push(i);
+            if lowers(replaced(&all, &path, nothing()), names, naming) {
+                down = Some(i);
+            }
+            path.pop();
+            if down.is_some() {
+                break;
+            }
+        }
+        if down.is_none() {
+            // or the first of several: replaced from the last on, until the rest lowers
+            let mut now = copy_expr(&all);
+            for i in (0..kids.len()).rev() {
+                path.push(i);
+                let next = replaced(&now, &path, nothing());
+                path.pop();
+                if lowers(copy_expr(&next), names, naming) {
+                    down = Some(i);
+                    all = now;
+                    break;
+                }
+                now = next;
+            }
+        }
+        match down {
+            Some(i) => {
+                path.push(i);
+                let next = copy_expr(&kids[i]);
+                // a lone name or literal says little: the part around it is shown
+                let (_, below) = parts(&next);
+                trail = format!("{}{} > ", trail, word(&part));
+                if below.len() == 0 {
+                    return format!("{}{} | {}", trail, word(&next), source(&part, text));
+                }
+                part = next;
+            }
+            None => return format!("{}{} | {}", trail, word(&part), source(&part, text)),
+        }
+    }
+}
+
+/// What a part is, in a word.
+fn word(e: &Expr) -> String {
+    let (h, _) = parts(e);
+    match &h {
+        Expr::Lit(_, _) => "a literal".to_string(),
+        Expr::Sym(_, _) => "a name".to_string(),
+        Expr::Head(hd, _) => kind(*hd),
+        Expr::Named(n, _) => String::from_utf8_lossy(n).to_string(),
+        Expr::Kw => "a keyword".to_string(),
+        Expr::Quoted(_) => "a quoted part".to_string(),
+        Expr::GlobalRef(_, _, _) => "a name in a module".to_string(),
+        _ => "a part".to_string(),
+    }
+}
+
+/// The bytes of the program that a part was read from.
+fn span(h: &Expr) -> Span {
+    match h {
+        Expr::Lit(_, s) | Expr::Sym(_, s) | Expr::Head(_, s) | Expr::Named(_, s) | Expr::GlobalRef(_, _, s) => *s,
+        _ => Span { start: 0, stop: 0 },
+    }
+}
+
+/// A part's source, at most 100 characters of it.
+fn source(e: &Expr, text: &[u8]) -> String {
+    let (h, _) = parts(e);
+    let span = span(&h);
+    let stop = if span.stop <= text.len() { span.stop } else { text.len() };
+    let start = if span.start <= stop { span.start } else { stop };
+    String::from_utf8_lossy(&text[start..stop]).replace("\n", " ; ").chars().take(100).collect()
+}
+
+/// A head's own word, for the ones that come up.
+fn kind(h: Head) -> String {
+    if let Head::Token(k) = h {
+        let mut t = show::Text::new();
+        show::Show::show(&k, &mut t);
+        return String::from_utf8_lossy(t.bytes()).to_string();
+    }
+    for (x, name) in [
+        (Head::Block, "block"), (Head::Call, "call"), (Head::Dotcall, "dotcall"), (Head::Comparison, "comparison"), (Head::Curly, "curly"),
+        (Head::StringLit, "string"), (Head::Cmdstring, "cmdstring"), (Head::Macrocall, "macrocall"), (Head::Parameters, "parameters"),
+        (Head::Toplevel, "toplevel"), (Head::Tuple, "tuple"), (Head::Ref, "ref"), (Head::Vect, "vect"), (Head::Braces, "braces"),
+        (Head::Hcat, "hcat"), (Head::Vcat, "vcat"), (Head::Ncat, "ncat"), (Head::TypedHcat, "typed_hcat"), (Head::TypedVcat, "typed_vcat"),
+        (Head::Generator, "generator"), (Head::Comprehension, "comprehension"), (Head::TypedComprehension, "typed_comprehension"),
+        (Head::DotEq, ".="), (Head::DotOpEq, "dot op="), (Head::DotAndAnd, ".&&"), (Head::DotOrOr, ".||"),
+    ] {
+        if same_head(h, x) {
+            return name.to_string();
+        }
+    }
+    "form".to_string()
+}
