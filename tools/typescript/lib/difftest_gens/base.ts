@@ -215,6 +215,37 @@ export function genHashDen(c: Choices): bigint {
   return genInt(c);
 }
 
+/**
+ * A tuple's length for `hashtup`, `hashset` and `hashdict` (#2040): empty, short, around 32 (where
+ * Julia's tuple hash loops, tuple.jl:609), or up to 40.
+ */
+export function genTupleLen(c: Choices): bigint {
+  if (c.draw(1) !== 0n) return at([0n, 1n, 2n, 3n, 31n, 32n, 33n, 40n], c.draw(7));
+  return c.draw(40);
+}
+
+/** Forty words, the lowest first, each an edge value about half the time (so keys repeat). */
+export function genLimbs(c: Choices): bigint {
+  let sum = 0n;
+  for (let k = 0n; k < 40n; k++) sum += edgyWord(c) << (64n * k);
+  return sum;
+}
+
+/**
+ * A `Char`'s word for `hashchar`: a valid UTF-8 encoding, left-aligned as Julia lays it out, or any
+ * 32 bits (an invalid one).
+ */
+export function genCharWord(c: Choices): bigint {
+  if (c.draw(1) !== 0n) return c.draw((1n << 32n) - 1n);
+  const a = c.draw(0x7f);
+  const b = 0x80n + c.draw(0x77f);
+  const d = 0x800n + c.draw(0xd000);
+  const e = 0x10000n + c.draw(0xfffff);
+  const bs = utf8Pass(Number(at([a, b, d, e], c.draw(3))));
+  while (bs.length < 4) bs.push(0);
+  return bs.reduce((w, x) => (w << 8n) | BigInt(x), 0n);
+}
+
 /** base's own generators; `f64bits`, `intnear` and `f64print`, which eval's use too, are `common.ts`'s. */
 export const GENERATORS: Record<string, Generator> = {
   f64round: genF64Round,
@@ -230,6 +261,9 @@ export const GENERATORS: Record<string, Generator> = {
   hpow: genHashPow,
   hden: genHashDen,
   symname: genSymName,
+  tuplen: genTupleLen,
+  limbs: genLimbs,
+  charword: genCharWord,
   intkind: genIntKind,
 };
 
@@ -301,6 +335,12 @@ export const CRATE: Crate = {
     hashreal: ["int", "hpow", "hden", "hseed"],
     hashbf: ["int", "hpow", "hseed"],
     hashsym: ["symname", "hseed"],
+    hashchar: ["charword", "hseed"],
+    hashstr: ["hlen", "nat", "hseed"],
+    hashtup: ["tuplen", "limbs", "hseed"],
+    hashpair: ["intnear", "f64bits", "hseed"],
+    hashset: ["tuplen", "limbs", "hseed"],
+    hashdict: ["tuplen", "limbs", "hseed"],
     ishl: ["word", "shiftcount"],
     isshr: ["word", "shiftcount"],
     iushr: ["word", "shiftcount"],

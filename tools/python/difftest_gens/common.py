@@ -1289,6 +1289,11 @@ GENERATORS = {
     "exponent": gen_exponent,
     "base": gen_base,
     "f64any": gen_f64_any,
+    # eval.py's generators use these too; registered here since base.py went (#1981), so the case
+    # server's `gen` check keeps them equal to common.ts's.
+    "f64bits": gen_f64_bits,
+    "intnear": gen_int_near,
+    "f64print": gen_f64_print,
     "precision": gen_precision,
     "floatlit": gen_float_literal,
     "source": gen_source_text,

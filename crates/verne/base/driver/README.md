@@ -67,5 +67,6 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
   as `Int64` and applies Julia's own operators. It calls an intrinsic from a closure, so that the call is
   compiled: Julia's interpreter, which runs some top-level code, calls C for an intrinsic instead, and
   there `ceil_llvm` keeps a signalling NaN and `fptosi` of 1e300 is 0.
-- **The operation tables:** `tools/python/difftest_test.py` checks that this driver's operations are those
-  of `difftest.py` and of `base.jl`.
+- **The operation tables:** `tools/typescript/src/difftest_gens.test.ts` checks that this driver's operations
+  are those of [`tools/typescript/lib/difftest_gens/base.ts`](../../../../tools/typescript/lib/difftest_gens/base.ts)'s `CRATE`
+  and of `base.jl`.
