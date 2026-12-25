@@ -39,11 +39,11 @@ More from tonight:
 
 **The measurement favours data by its choice of facts.** All three are about calls that end and whose callees are known. RFC 02's promise is another one: whichever engine runs a body, no program sees a difference. With trees, that is one equation about one object: a body has a meaning, two bodies share it or not, and `call-is` carries this into every program. Over data, a body has no meaning of its own: there are only runs through it, one for each thing that a callee may do. And our programs ask nothing yet. Once they read input and wait for other tasks, a tree holds all answers at once, where data needs "for every host" in each statement.
 
-My answer: the tree is still there. `shown` grows it from the step in five lines, `tied` and `call-is` are proved for the real machine, and whoever replaces a body can use them. The reverse doesn't work: from a tree nobody gets a state to save, to show, or to run on a GPU.
+My answer: the two work together, and each does what it is good at. **Facts about a body are proved over data, and one theorem carries them into every program:** two bodies that were proved to end alike, from one process, may stand in for each other wherever they are called (`swap`, `StandIn.antt`, 181 lines, once). Its first use is `same(x) = x` for `same(x) = (y = x; y)`: other code, other frame, other number of steps, and no program can tell (`short-for-long`, *proved*). The tree is in the middle of that proof, and neither end mentions it. The reverse way doesn't work: from a tree nobody gets a state to save, to show, or to run on a GPU.
 
 ## What would change my mind
 
-- **If most of what we state next is about one body in any program:** inlining, compiled code, a `Base` function replaced by our own proved Rattle. Then statements should speak of trees, and the step is only how we grow them. The first such replacement, of a body that calls a function it doesn't know, is the test: do it both ways.
+- **If most of what we state next is about one body in any program:** inlining, compiled code, a `Base` function replaced by our own proved Rattle. Then statements should speak of trees, and the step is only how we grow them. The test for this is a body that calls a function it doesn't know, whatever that function does: `f(f(x))` for `y = f(x); f(y)`. `swap` doesn't cover it, since it wants both bodies to end.
 - **If programs with input or tasks** make "for every host" the longest part of each statement.
 
 The proofs that were measured are in [measured/](measured/): `Data`, `WholeRun` and `Bodies`, all three on `Common`. They aren't part of any build; to check one, put it and `Common.antt` into `crates/verne/eval/lemmas` as `Way.antt`, and name both in `specs/Lemmas.antt`.

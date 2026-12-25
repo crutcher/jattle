@@ -39,7 +39,7 @@ The verdict on trees or data is written: [TREES-OR-DATA.md](TREES-OR-DATA.md). T
 | `eval/lemmas/Hosts.antt`, `Limits.antt`, `Fit.antt` | RFC 12 for any code, and for any limit that a host asks about before a move: honest and monotone, once on plain data (`on-the-way`, `goes-on`) and once on the tree (`honest`, `monotone`); today's two limits are such a host (`today`); never more than `lim` callers wait (`fit`) |
 | `cli/proofs/Endings.antt` | RFC 01: the endings of a file as a type; it names a limit exactly where one stopped the run (`how-honest`), and larger limits change no answer (`how-grows`) |
 | `eval/lemmas/Bodies.antt` | **the two trees are one** (`tied`): the machine's tree is the bodies' trees, their calls as nodes, put together. An equation between trees. `call-is`: a call means what the callee means alone, then its caller. `node-is`: the same, seen from the caller's own tree |
-| `eval/lemmas/StandIn.antt` | at a call, any tree that shows what the callee's body shows may run in its place, however many silent steps it takes (`stand-in`, `other-engine`) |
+| `eval/lemmas/StandIn.antt` | at a call, any tree that shows what the callee's body shows, as far as a caller can see, may run in its place (`stand-in`, `other-engine`). What that needs can be proved over plain data (`swap`); two different bodies that no program can tell apart (`short-for-long`) |
 | `eval/lemmas/Engines.antt` | the same question without trees: an engine with states of its own, matched to the machine's by a relation, whose turn is one or more of the machine's moves, writes nothing else (`writes-no-more`), ends only where the machine ends (`on-its-way`), and ends where it does (`finishes`). The machine with shortcuts for some states is one (`jump-right`) |
 | `lower/proofs/Thrown.antt` | `program-lowers` with nothing left out (`program-lowers-all`): what this branch had lost against `main` |
 | `eval/lemmas/Endless.antt`, `lower/lemmas/Endless.antt` | two endless programs that print differently mean different things, for code and for whole files |
@@ -101,6 +101,8 @@ So of nine, output is clean and proved, three are single functions with nothing 
 8. **Limits are asked by a host that keeps its own notes** (`Limits.antt`). Today's fuel counts down inside the state, so a larger budget is another state and not another question. Counting up would make every limit a plain test on states, and `Fuel.antt` (220 lines) would go.
 
 ## What failed, and why
+
+- **`stand-in` was hollow for half an hour.** It asked that two bodies show the same end, and an end held the callee's whole machine, with its own frame. Two different bodies never end with the same frame, so the theorem fitted no real case. No check could see that: it was true, proved, and useless. I found it when I tried to use it. Now it compares how the callee ended and the process that it left, and it has a use in the file.
 
 - **Parsing a source text inside the checker:** the lexer's spec reads a private table of the Unicode crate, which can't be opened from outside. So theorems about a given program start from its `Expr`, not from its bytes.
 - **A commit before its check:** `mk.py lower theorem --only NAME` wants the name of a function, and with a lemma's name it stops at once with an error. I read "completed" as "passed" and committed `Thrown.antt` with two mistakes in it. The next commit fixes them.
