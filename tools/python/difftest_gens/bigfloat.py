@@ -133,8 +133,8 @@ GENERATORS = {
 }
 
 CRATE = {
-    "driver": "//tests/drivers/bigfloat:bigfloat_driver_unproved",
-    "binary": "bazel-bin/tests/drivers/bigfloat/bigfloat_driver_unproved",
+    "driver": "//tests/drivers/bigfloat:bigfloat_driver",
+    "binary": "bazel-bin/tests/drivers/bigfloat/bigfloat_driver",
     "ops": {
         "frombig": ["int", "precision", "bfmode"],
         "mul": ["int", "precision", "int", "precision", "precision", "bfmode"],
