@@ -30,8 +30,8 @@ export function generators(): Generator[] {
   const julia = (script: string) => juliaCommand(script);
   return [
     {
-      gen: "tools/python/kinds.py",
-      command: ["python3", "tools/python/kinds.py"],
+      gen: "tools/typescript/src/kinds.ts",
+      command: ["bun", "tools/typescript/src/kinds.ts"],
       outputs: [`${lexer}/src/kinds.rt`, `${lexer}/specs/Kinds.antt`, `${lexer}/lemmas/Kinds.antt`, `${lexer}/proofs/Kinds.antt`],
       needs: null,
     },
