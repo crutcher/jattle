@@ -20,7 +20,7 @@
  *   both sides added kept) and goes on, or stops with the conflict in place and says which blocks are left.
  *   Set `git config merge.conflictstyle diff3` first: the resolver needs the base.
  * - **precheck**: no uncommitted change; in the files changed against `origin/main`, no conflict marker,
- *   every Python file parses, and no `.rt` file imports one name twice (two layers adding one import merge
+ *   every Python file parses, and no `.rt` or `.ts` file imports one name twice (two layers adding one import merge
  *   into two lines, which Rattle refuses); then `tools/shell/presubmit.sh --static`, which checks every
  *   generated file against its generator; then `tests/conformance/regenerate.sh` under the reference
  *   Julia, which runs every unsupported program and must leave `tests/conformance` unchanged. `--quick`

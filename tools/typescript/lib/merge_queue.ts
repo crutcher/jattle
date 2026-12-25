@@ -29,7 +29,11 @@ export function git(run: Runner, cwd: string, ...args: string[]): string {
 }
 
 /** What a PR is, as the queue needs it. */
-export interface PrInfo { number: number; base: string; head: string; draft: boolean; state: string; merged: boolean; title: string }
+export interface PrInfo {
+  number: number; base: string; head: string; draft: boolean; state: string; merged: boolean; title: string;
+  /** GitHub's verdict on merging it into its base: null while GitHub is still computing it. */
+  mergeable?: boolean | null;
+}
 
 /** A linked GitHub stack: its number, base and PRs bottom first. */
 export interface Stack { number: number; base: string; prs: { number: number; state: string }[] }
@@ -56,7 +60,7 @@ export function ghHub(run: Runner, cwd: string, repo: string): Hub {
   return {
     pr(n) {
       const p = json(`repos/${repo}/pulls/${n}`);
-      return { number: n, base: p.base.ref, head: p.head.ref, draft: p.draft, state: p.state, merged: p.merged_at !== null, title: p.title };
+      return { number: n, base: p.base.ref, head: p.head.ref, draft: p.draft, state: p.state, merged: p.merged_at !== null, title: p.title, mergeable: p.mergeable };
     },
     stacks() {
       return (json(`repos/${repo}/stacks`) as any[]).filter(s => s.open).map(s => ({
@@ -201,11 +205,29 @@ function splitTop(s: string): string[] {
   return out;
 }
 
+/**
+ * The names a TypeScript file's `import { … } from "…"` lines bind twice. Batch B29 met it: two layers each
+ * added `import { join } from "node:path"` to one test, which merged cleanly and failed `tsc`.
+ */
+export function duplicateTsImports(text: string): string[] {
+  const seen = new Map<string, number>();
+  for (const m of text.matchAll(/^import\s+(?:type\s+)?\{([^}]*)\}\s+from\s+["'][^"']+["'];?/gm)) {
+    for (const item of m[1]!.split(",")) {
+      const it = item.trim().replace(/^type\s+/, "");
+      if (it === "") continue;
+      const as = it.match(/\sas\s+([\w$]+)$/);
+      const name = as ? as[1]! : it;
+      seen.set(name, (seen.get(name) ?? 0) + 1);
+    }
+  }
+  return [...seen].filter(([, k]) => k > 1).map(([n]) => n).sort();
+}
+
 export interface Finding { check: string; detail: string }
 
 /**
  * The checks that need nothing built, on the files a batch changed against main: no conflict marker;
- * each changed Python file parses; no `.rt` file imports one name twice. The slower ones (`--static`,
+ * each changed Python file parses; no `.rt` or `.ts` file imports one name twice. The slower ones (`--static`,
  * which runs `generated.ts --check`; `regenerate.sh`, which runs every unsupported program under the
  * reference Julia) are `src/merge_queue.ts precheck`'s.
  */
@@ -219,6 +241,7 @@ export function quickChecks(run: Runner, cwd: string, files: string[], read: (f:
       out.push({ check: "python parse", detail: f });
     }
     if (f.endsWith(".rt")) for (const n of duplicateImports(text)) out.push({ check: "imported twice", detail: `${f}: \`${n}\`` });
+    if (f.endsWith(".ts")) for (const n of duplicateTsImports(text)) out.push({ check: "imported twice", detail: `${f}: \`${n}\`` });
   }
   return out;
 }
@@ -351,7 +374,13 @@ export function land(env: LandEnv, tested: string, plan: [number, string[]][]): 
         if (info.draft) hub.ready(n);
         onto = rebuild(env, info.head, shas, onto);
       }
-      env.sleep(10000);
+      // GitHub recomputes each rebuilt layer's mergeability a while after the push; a stack merge asked
+      // before that refuses the stack as conflicting (batch B27's #1832). Wait until every layer is
+      // known mergeable, two minutes at most; past that the merge is tried anyway, and REST picks up.
+      for (let t = 0; t < 12; t++) {
+        env.sleep(10000);
+        if (g.items.every(([n]) => hub.pr(n).mergeable === true)) break;
+      }
       log("  " + hub.stackMerge(g.items[g.items.length - 1]![0]).split("\n").slice(-2).join("\n  "));
       env.sleep(5000);
       for (const [n, shas] of g.items) if (!hub.pr(n).merged) { log(`  #${n} left by the stack merge: REST`); ok = ok && rest(n, shas); }
