@@ -25,19 +25,21 @@ all builtins (none throws `exhausted` or `stack_overflow`): 150 to 250 lines. Se
 
 ## Where it stands
 
-12:16 UTC. Everything below is proved from two lemmas that are still open in `eval/lemmas/Fair.antt`: no step and no delivery throws one of the two exceptions that stand for a limit. A subagent works on them.
-Until they are closed, `eval`'s contracts have two holes, and the files above are checked in a copy where the two lemmas are parameters. There is no Bazel verdict yet.
+12:41 UTC. **The headline is proved, with no open lemma, and Bazel accepts it:** `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`, 234 actions, 168 s.
+Three subagents measure "trees or data", each in a copy of its own.
 
 | File | What it says |
 |---|---|
 | `eval/lemmas/Looks.antt`, `Phase.antt` | looks at a tree; a part of a run with its tree and four laws (blind, sound, full, grows), and one part after another |
+| `eval/lemmas/Fair.antt` | no statement and no delivery ends in a limit by itself: a walk over every builtin |
 | `eval/lemmas/Code.antt` | a statement's code is such a part, for every limit; the recursion is the machine at every limit (`rec-same`) |
 | `lower/lemmas/File.antt` | a whole file is one (`file`), and `run_program_at` is its run, told with today's words (`file-today`) |
 | `cli/proofs/Means.antt` | **the headline** (`session-means`): what `session` does is a finite look at the file's tree, then the last words. Both directions (`ours-right`); an engine that always gives up fails (`gives_up-wrong`) |
-| `eval/lemmas/Limits.antt` | RFC 12 for any code, and for any limit that a host asks about before a move: `honest`, `monotone`, `fit`; today's two limits are such a host (`today`) |
+| `eval/lemmas/Hosts.antt`, `Limits.antt`, `Fit.antt` | RFC 12 for any code, and for any limit that a host asks about before a move: honest and monotone, once on plain data (`on-the-way`, `goes-on`) and once on the tree (`honest`, `monotone`); today's two limits are such a host (`today`); never more than `lim` callers wait (`fit`) |
 | `cli/proofs/Endings.antt` | RFC 01: the endings of a file as a type; it names a limit exactly where one stopped the run (`how-honest`), and larger limits change no answer (`how-grows`) |
 | `eval/lemmas/Bodies.antt` | **the two trees are one** (`tied`): the machine's tree is the bodies' trees, their calls as nodes, put together. An equation between trees. `call-is`: a call means what the callee means alone, then its caller |
 | `eval/lemmas/Endless.antt`, `lower/lemmas/Endless.antt` | two endless programs that print differently mean different things, for code and for whole files |
+| `eval/lemmas/Counting.antt`, `lower/lemmas/Counting.antt`, `cli/proofs/Counting.antt` | `i = 1; while true; println(i); global i += 1; end` never ends (`up-never-ends`), its tree shows every number in order (`up-shows`), and the binary prints 1 to 512,409,557,603,043,101 and then says that it ran out of fuel (`session-counts`), if the parser gives the expected tree (the driver of `ast` shows that it does) |
 
 ## The root path, in ten lines (read)
 
@@ -79,6 +81,6 @@ Until they are closed, `eval`'s contracts have two holes, and the files above ar
 
 ## Next step
 
-1. Close `Fair.antt`, check without parameters, and build with Bazel.
-2. The measure: three facts by three ways, by three subagents that don't see each other.
-3. The endless program that prints every number; the verdict; `ARCHITECTURE.md`; the red team; the report.
+1. The verdict on trees or data, when the three measurements are in: `TREES-OR-DATA.md`.
+2. What `program-lowers` lost: the tree evaluator never throws a program's own value. The walk of `Fair.antt` shows how.
+3. The red team, then the report, then the clean-up of the scratch worktrees.
