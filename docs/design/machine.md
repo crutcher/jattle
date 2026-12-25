@@ -165,4 +165,7 @@ A `State` is a value, so a run can stop after any number of moves and go on late
 - **Output as it happens:** done (above). The cli's `session::step_to` tells a session's effects to the
   host's binding as they happen, and the binary's binding writes each as it comes, before the program's
   next step, on either evaluator: measured on a loop that prints for ever (`tools/shell/probe.sh --mem
-  1G`, 5 s), the recursion wrote 756,184 lines and the machine 741,039, each at a flat 1.6 MB.
+  1G`, 5 s, on main of 2026-12-25 with stack #1663), the recursion wrote 605,173 lines and the machine
+  612,622, each at a flat 1.7 MB. A write that fails (a closed pipe) ends the run with status 1 and
+  nothing on stderr; Julia raises a catchable `IOError` (EPIPE) there, which is the open question on
+  #921.
