@@ -175,6 +175,18 @@ if sys.argv[1] == "--utf8":
     texts = [[rng.choice(interesting) if rng.random() < 0.7 else rng.randrange(256) for _ in range(rng.randint(0, 16))]
              for _ in range(int(sys.argv[2]))]
     sys.exit(1 if compare_utf8(texts) else 0)
+# Pieces for `--fuzz N SEED bidi` (#43): the nine bidirectional controls that Julia's lexer counts (and the
+# code points beside them, which it doesn't), with what opens and ends a literal, a chunk or a block
+# comment: quotes of each kind, `raw`, `$(` and `)`, a `\` before a line break, LF, CR and CR LF.
+BIDI = ["\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069"]
+BIDI_PIECES = BIDI * 3 + ["\u2029", "\u202f", "\u2065", "\u206a", '"', '"""', "`", "```", "'", "raw", "#=", "=#",
+                          "#", "\\", "\n", "\r", "\r\n", "$", "$(", ")", "x", " ", "a"]
+
+if sys.argv[1:2] == ["--fuzz"] and sys.argv[4:5] == ["bidi"]:
+    rng = random.Random(int(sys.argv[3]))
+    texts = [list("".join(rng.choice(BIDI_PIECES) for _ in range(rng.randint(0, 16))).encode())
+             for _ in range(int(sys.argv[2]))]
+    sys.exit(1 if compare(texts) else 0)
 if sys.argv[1] == "--fuzz":
     rng = random.Random(int(sys.argv[3]))
     # An alphabet of `hex:` and hex digits gives raw bytes, such as ones that aren't valid UTF-8.

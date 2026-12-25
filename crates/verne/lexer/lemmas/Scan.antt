@@ -6,9 +6,11 @@ from Rattle.facts.specs.Lemmas.BytesLaws use same_bytes-step, same_bytes-end
 from Rattle.utf8.specs.Lemmas.Utf8 use decode-width
 from Rattle.lexer.specs.Lemmas.Lex use block_rest-le, line_rest-le
 from Rattle.lexer.specs.Lex use
-    checked, comment, comment_extent, is_comment, same, block_rest, char_at, close_block, extend, is_space_point, line_rest, longer, run, token, whitespace_kind, whitespace_rest,
-    cluster_run, grapheme_state, identifier_takes
-from Rattle.lexer.types use Comment, ErrorEofMultiComment, ErrorInvalidUTF8
+    bidi_balanced, checked, comment, comment_extent, is_comment, same, block_rest, char_at, close_block, extend, is_space_point, line_rest, longer, run, token, whitespace_kind, whitespace_rest,
+    cluster_run, grapheme_state, identifier_takes, nesting_run
+use Rattle.unicode.specs.Bidi as bidi
+from Rattle.unicode.types use bidi-Nesting as Nesting
+from Rattle.lexer.types use Comment, ErrorBidiFormatting, ErrorEofMultiComment, ErrorInvalidUTF8
 from std.Logic use inl, inr, ◌⊎◌
 from Rattle.utf8.specs use decode, valid_text
 from Rattle.lexer.types use token-Token as Token
@@ -195,6 +197,30 @@ cluster_run-stop s p text i c found stops =
 pub cluster_run-end : (s p : ℕ) (text : List ℕ) (i : ℕ) → length text ≤ i → cluster_run s p 0 (drop i text) ≡ 0
 cluster_run-end s p text i beyond = rw (drop_of_length-le text beyond) refl
 
+-- The same for Julia's bidi state along a text (#43), which moves on at each character.
+pub nesting_run-skip : (n : Nesting) (k : ℕ) (t : List ℕ) → k ≤ length t → nesting_run n k t ≡ nesting_run n 0 (drop k t)
+nesting_run-skip n zero t fits = refl
+nesting_run-skip n (suc k) [] fits = absurd omega
+nesting_run-skip n (suc k) (c ∷ rest) fits = nesting_run-skip n k rest omega
+
+pub nesting_run-step : (n : Nesting) (text : List ℕ) (i c : ℕ) → get_elem? text i ≡ some c
+    → nesting_run n 0 (drop i text)
+      ≡ nesting_run (bidi.step n (decode c (drop (suc i) text)).point) 0
+          (drop (i + (decode c (drop (suc i) text)).width) text)
+nesting_run-step n text i c found =
+    let rest = drop (suc i) text in
+    let w = (decode c rest).width in
+    let n2 = bidi.step n (decode c rest).point in
+    let fits = decode-width c rest in
+    let shape : drop i text ≡ c ∷ rest = drop_at text i found in
+    let joined : drop (w - 1) rest ≡ drop (i + w) text =
+      drop-drop (w - 1) (suc i) text ∙ ap (λ k. drop k text) (let e : suc i + (w - 1) ≡ i + w = omega (fits.0) in e) in
+    let skipped = nesting_run-skip n2 (w - 1) rest (omega (length-drop (suc i) text, fits.1)) in
+    ap (nesting_run n 0) shape ∙ skipped ∙ ap (nesting_run n2 0) joined
+
+pub nesting_run-end : (n : Nesting) (text : List ℕ) (i : ℕ) → length text ≤ i → nesting_run n 0 (drop i text) ≡ n
+nesting_run-end n text i beyond = rw (drop_of_length-le text beyond) refl
+
 pub extend-longer : (i : ℕ) (t : Token) → extend i (longer t) ≡ extend (i + 1) t
 extend-longer i t = ap (λ n. token t.kind n) (let e : i + suc t.length ≡ (i + 1) + t.length = omega in e)
 
@@ -228,7 +254,9 @@ pub comment-parts : (rest : List ℕ) (n : ℕ) (closed : Bool)
     → (comment_extent rest).length ≡ n → is_comment (comment_extent rest).kind ≡ closed
     → comment rest
       ≡ cond (not closed) (token ErrorEofMultiComment n)
-          (cond (valid_text (take n (35 ∷ rest))) (token Comment n) (token ErrorInvalidUTF8 n))
+          (cond (valid_text (take n (35 ∷ rest)))
+            (cond (starts_with 61 rest && not (bidi_balanced (take n (35 ∷ rest)))) (token ErrorBidiFormatting n) (token Comment n))
+            (token ErrorInvalidUTF8 n))
 unfolding checked
 comment-parts rest n closed length kind =
     elim (comment_extent-kind rest) [

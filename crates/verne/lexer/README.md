@@ -23,11 +23,11 @@ no value, only a span (reading literals is #69, #70).
 | `token` | `Kind`, Julia's raw token kinds, with each operator outside ASCII as `UnicodeOperator(u32)`; and `Token`, a kind and a length. `EndMarker` is the parser's: `tokenize` never gives it (`lex-no_end`). As in Julia 1.14, a compound assignment is its operator (`CompoundOp`) and then `=`, dots are single tokens, and a character's quotes (`CharQuote`) are apart from the adjoint (`Prime`). Julia 1.14 names most operators `Operator`, with a precedence; Verne's kinds keep their names, and `syntax_matchers::julia` projects them. |
 | `widths` | Over [`utf8`](../../util/utf8)'s decoding (#778): `char_width` and `text_width`, Julia's `textwidth`; `char_count`, Julia's `length`; `is_space_char`, Base's `isspace` (#533). |
 | `unicode` | Julia's classes of characters outside ASCII, as tables of ranges of code points. **Generated.** |
-| `scan` | Classes of characters, and runs of them: lines, whitespace, comments, words, and an identifier's run through grapheme clusters (`identifier_rest`, `identifier_takes`: Julia's `lex_identifier`, by [`unicode`](../../util/unicode)'s grapheme machine, #42); `is_identifier`, Julia's `Base.isidentifier` (one identifier, valid UTF-8, not `true` or `false`), which `types` uses to show a name. |
+| `scan` | Classes of characters, and runs of them: lines, whitespace, comments, words, and an identifier's run through grapheme clusters (`identifier_rest`, `identifier_takes`: Julia's `lex_identifier`, by [`unicode`](../../util/unicode)'s grapheme machine, #42); `bidi_balanced`, whether a text's bidirectional embeddings and isolates balance as Julia's lexer counts them (#43, by `unicode`'s `bidi`), which makes an unbalanced block comment `ErrorBidiFormatting`; `is_identifier`, Julia's `Base.isidentifier` (one identifier, valid UTF-8, not `true` or `false`), which `types` uses to show a name. |
 | `numbers` | Numeric literals, and the errors around them. |
 | `kinds` | `code(kind)` and `point(kind)`, a kind as numbers, and the tests on the token before (`after_value`, `after_name`, ...). **Generated.** |
 | `ops` | Operators and delimiters, and characters outside ASCII in code. |
-| `literals` | String, character and command literals, and the code they interpolate. |
+| `literals` | String, character and command literals, and the code they interpolate. A string's or command's chunk whose bidirectional formatting doesn't balance is `ErrorBidiFormatting` (`bidi_kind`, #43), unless Julia set its count back where the chunk ends, at a continuation (`resets_at_end`). |
 | `names` | Each kind's name in Verne and in Julia, for `Kind`'s `Show` and the conformance checks. **Generated** by `crates/verne/syntax/matchers/names.py`. |
 | `lexer` | `tokenize`, and the stack of open literals it keeps (`Change`, `apply`, `top`). |
 
@@ -57,8 +57,6 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
 
 ## Where it differs from Julia
 
-- **Left out (M10):** Julia gives `ErrorBidiFormatting` for unbalanced bidirectional embeddings in a
-  comment or string (#43); here it is the ordinary token.
 - **Fixed on purpose** ([ADR 0001](../../../adr/0001-fix-proven-julia-bugs/README.md)): a word followed
   directly by an overlong encoding gives `ErrorInvalidUTF8`, where Julia throws
   ([case 0001](../../../variants/0001-overlong-utf8-after-word.md), #45); and a
@@ -73,7 +71,8 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
   8 s (`bun tools/typescript/src/crate_size.ts --time lexer`).
 - **The spec against Julia:** [`tools/python/spec_lex.py`](../../../tools/python/spec_lex.py) evaluates `lex` with
   AnTT (after [`tools/shell/spec_check.sh`](../../../tools/shell/spec_check.sh)) and compares it with Julia's
-  lexer, on files or on random texts (`--fuzz`), and `--utf8` compares decoding. `--binary` runs the
+  lexer, on files or on random texts (`--fuzz`; `--fuzz N SEED bidi` draws quotes, comments, continuations,
+  line breaks and the nine bidirectional controls, #43), and `--utf8` compares decoding. `--binary` runs the
   compiled lexer instead, which is faster for long fuzzing runs. These are run by hand, not by
   presubmit.
 - **Conformance:** [`tests/conformance/lexer/check`](../../../tests/conformance/lexer/check) lexes each
