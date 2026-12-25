@@ -2,6 +2,10 @@
 //! prints the members an alias shows alone after the others (`union_order`, #1590).
 
 use crate::builtins::{ALIAS_LENS, ALIAS_NAMES, ALIAS_POSITIONS, ALIAS_STARTS, ALIAS_VALUES, ALIAS_WRAPPERS, NO_SUPER};
+use crate::builtins::{OPERATOR_COUNT, OPERATOR_LENS, OPERATOR_NAMES, OPERATOR_STARTS, OPERATOR_SUFFIXED};
+use crate::at;
+use lexer::ops::suffix_at;
+use syntax::messages::repr_invalid;
 use crate::{typename_name, Decl, Node, Param};
 use base::print::{print_int, push_decimal, push_escape_raw};
 use lexer::scan::{is_identifier, same};
@@ -450,6 +454,98 @@ pub fn show_type(store: &[Node], ds: &[Decl], h: u32, out: &mut Vec<u8>)
 
 // ---- An instance's name (#1225)
 
+// ---- A symbol, as Julia's `show_quoted_sym` writes it
+
+/// Entry `k` of a generated table of names (`ss.table_entry`).
+fn table_entry(names: &[u32], starts: &[u32], lens: &[u32], k: usize) -> Vec<u8>
+    ensures { result ≡ ss.table_entry names.now starts.now lens.now k }
+{
+    let start = at(starts, k, 0) as usize;
+    let len = at(lens, k, 0) as usize;
+    let mut name: Vec<u8> = Vec::new();
+    let mut j: usize = 0;
+    // At most `len` bytes, and none past the table's end, as `take` of `drop` gives them.
+    while (j < len) & (start + j < names.len()) {
+        name.push((names[start + j] % 256) as u8);
+        j += 1;
+    }
+    name
+}
+
+/// Operator `k` of Julia's (`ss.op_name`).
+fn op_name(k: usize) -> Vec<u8>
+    ensures { result ≡ ss.op_name k }
+{
+    table_entry(&OPERATOR_NAMES, &OPERATOR_STARTS, &OPERATOR_LENS, k)
+}
+
+/// Whether operator `k` takes a suffix (`ss.op_suffixed`).
+fn op_suffixed(k: usize) -> bool
+    ensures { result ≡ ss.op_suffixed k }
+{
+    at(&OPERATOR_SUFFIXED, k, 0) == 1
+}
+
+/// Whether `n` is operator `k`, or one that takes a suffix and then a suffix character (`ss.op_at`).
+fn op_at(n: &[u8], k: usize) -> bool
+    ensures { result ≡ ss.op_at n.now k }
+{
+    let t = op_name(k);
+    if same(n, &t) {
+        return true;
+    }
+    if !op_suffixed(k) || n.len() <= t.len() {
+        return false;
+    }
+    same(&n[..t.len()], &t) && suffix_at(n[t.len()], &n[t.len() + 1..])
+}
+
+/// Julia's `Base.Meta._isoperator` (`ss.is_operator_name`).
+pub fn is_operator_name(n: &[u8]) -> bool
+    ensures { result ≡ ss.is_operator_name n.now }
+{
+    let mut k = OPERATOR_COUNT;
+    while k > 0 {
+        k -= 1;
+        if op_at(n, k) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `n` is one of Julia's `quoted_syms` (`ss.quoted_sym`).
+fn quoted_sym(n: &[u8]) -> bool
+    ensures { result ≡ ss.quoted_sym n.now }
+{
+    same(n, b":") || same(n, b"::") || same(n, b":=") || same(n, b"=") || same(n, b"==") || same(n, b"===") || same(n, b"=>")
+}
+
+/// Whether `show` writes `n` bare after a `:` (`ss.plain_sym`): an identifier, or an operator but `'`.
+fn plain_sym(n: &[u8]) -> bool
+    ensures { result ≡ ss.plain_sym n.now }
+{
+    is_identifier(n) || (is_operator_name(n) && !same(n, b"'"))
+}
+
+/// A symbol as `show` writes it (`ss.sym_shown`): `:(==)`, `:x`, or `Symbol("a b")`.
+pub fn push_symbol(out: &mut Vec<u8>, n: &[u8])
+    ensures { out.new ≡ out.old ++ ss.sym_shown n.now }
+{
+    if quoted_sym(n) {
+        out.extend_from_slice(b":(");
+        out.extend_from_slice(n);
+        out.extend_from_slice(b")");
+    } else if plain_sym(n) {
+        out.extend_from_slice(b":");
+        out.extend_from_slice(n);
+    } else {
+        out.extend_from_slice(b"Symbol(");
+        out.extend_from_slice(&repr_invalid(n));
+        out.extend_from_slice(b")");
+    }
+}
+
 /// A parameter as Julia prints it inside braces (`ss.param_shown`).
 fn param_shown(store: &[Node], ds: &[Decl], p: &Param, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ ss.param_shown store.now ds.now p.now }
@@ -465,10 +561,7 @@ fn param_shown(store: &[Node], ds: &[Decl], p: &Param, out: &mut Vec<u8>)
                 out.extend_from_slice(b"false");
             }
         }
-        Param::SymValue(x) => {
-            out.extend_from_slice(b":");
-            out.extend_from_slice(x);
-        }
+        Param::SymValue(x) => push_symbol(out, x),
     }
 }
 

@@ -174,6 +174,62 @@ function alias_rows()
     rows
 end
 const ALIASES = alias_rows()
+
+# M9 (#1225): Julia's operators, for `show_quoted_sym`, which writes a `Symbol` that is one as `:+`. The
+# parser's `operator?` (`Base.Meta._isoperator`) holds a symbol to be one if it is in its list, or if
+# the part before its first suffix character (`jl_op_suffix_char`: primes, sub- and superscripts) is
+# one that takes a suffix. The list isn't reachable from Julia, so it is found here by asking
+# `_isoperator` about candidates: each character of a symbol or punctuation category, ASCII
+# punctuation runs of up to four, JuliaSyntax's own operator strings, a character with `=`, `%` or `%=`
+# after it, and each of these after a `.`. Each row is an operator with no suffix character, and
+# whether it takes one (`_isoperator` of it and a prime). The rule this table gives is checked against
+# `_isoperator` on every candidate, alone and with suffixes.
+opsuffix(c) = ccall(:jl_op_suffix_char, Cint, (UInt32,), UInt32(c)) != 0
+isop(s) = Base.Meta._isoperator(Symbol(s))
+ascii_strings(n, chars) = n == 0 ? [""] : [c * s for c in chars for s in ascii_strings(n - 1, chars)]
+function operator_rows()
+    U = Base.Unicode
+    cats = (U.UTF8PROC_CATEGORY_SM, U.UTF8PROC_CATEGORY_SO, U.UTF8PROC_CATEGORY_SK, U.UTF8PROC_CATEGORY_SC,
+        U.UTF8PROC_CATEGORY_PC, U.UTF8PROC_CATEGORY_PD, U.UTF8PROC_CATEGORY_PS, U.UTF8PROC_CATEGORY_PE,
+        U.UTF8PROC_CATEGORY_PI, U.UTF8PROC_CATEGORY_PF, U.UTF8PROC_CATEGORY_PO)
+    singles = String[]
+    for p in 1:0x10ffff
+        0xd800 <= p <= 0xdfff && continue
+        c = Char(p)
+        (isascii(c) || U.category_code(c) in cats) && isop(string(c)) && push!(singles, string(c))
+    end
+    cands = Set{String}(singles)
+    for n in 2:4, s in ascii_strings(n, [string(c) for c in "!\$%&*+-./:<=>?\\^|~'"])
+        push!(cands, s)
+    end
+    src = joinpath(Sys.BINDIR, "..", "share", "julia", "JuliaSyntax", "src", "julia")
+    for f in ("kinds.jl", "tokenize.jl"), m in eachmatch(r"\"((?:[^\"\\]|\\.)+)\"", read(joinpath(src, f), String))
+        t = try unescape_string(m.captures[1]) catch; continue end
+        isvalid(t) && 2 <= length(t) <= 5 && !occursin('\0', t) && push!(cands, t)
+    end
+    for u in singles, t in ("=", "%", "%=")
+        push!(cands, u * t)
+    end
+    for t in collect(cands)
+        push!(cands, "." * t)
+    end
+    ops = sort!([t for t in cands if isop(t) && !any(opsuffix, collect(t))])
+    rows = [(t, isop(t * "′")) for t in ops]
+    table = Dict(rows)
+    function rule(t)
+        haskey(table, t) && return true
+        k = findfirst(opsuffix, t)
+        k === nothing || k == 1 ? false : get(table, t[1:prevind(t, k)], false)
+    end
+    for t in cands, x in ("", "′", "₁x", "′′", "x", "²")
+        rule(t * x) == isop(t * x) || error("the operator rule and `_isoperator` differ on $(repr(t * x))")
+    end
+    rows
+end
+const OPERATORS = operator_rows()
+onames = [r[1] for r in OPERATORS]
+ostarts = cumsum([0; length.(codeunits.(onames))])[1:end-1]
+obytes = reduce(vcat, [collect(codeunits(n)) for n in onames])
 anames = [r[1] for r in ALIASES]
 astarts = cumsum([0; length.(codeunits.(anames))])[1:end-1]
 abytes = isempty(anames) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in anames])
@@ -221,6 +277,9 @@ table("TYPENAME_SUPER_KINDS", [a[1] for r in SUPER_ROWS for a in r[3]]); table("
 println(io, "/// How many aliases print builtin type names' instances (#1225): alias `a` is named by `ALIAS_NAMES`, and\n/// stands for type name `ALIAS_WRAPPERS[a]` with parameter `ALIAS_POSITIONS[a]` fixed to the `Int`\n/// `ALIAS_VALUES[a]`, its other parameters in order.\npub const ALIAS_COUNT: usize = $(length(ALIASES));\n")
 table("ALIAS_NAMES", abytes); table("ALIAS_STARTS", astarts); table("ALIAS_LENS", length.(codeunits.(anames)))
 table("ALIAS_WRAPPERS", [r[2] for r in ALIASES]); table("ALIAS_POSITIONS", [r[3] for r in ALIASES]); table("ALIAS_VALUES", [r[4] for r in ALIASES])
+println(io, "/// How many of Julia's operators there are (#1225, `show_quoted_sym`): operator `k` is `OPERATOR_LENS[k]` bytes of\n/// `OPERATOR_NAMES` from `OPERATOR_STARTS[k]`, with no suffix character; `OPERATOR_SUFFIXED[k]` is 1 when it\n/// takes one, so that it and a suffix character (and anything after) is an operator too.\npub const OPERATOR_COUNT: usize = $(length(OPERATORS));\n")
+table("OPERATOR_NAMES", obytes); table("OPERATOR_STARTS", ostarts); table("OPERATOR_LENS", length.(codeunits.(onames)))
+table("OPERATOR_SUFFIXED", [Int(r[2]) for r in OPERATORS])
 for (i, t) in enumerate(TYPENAMES)
     println(io, "/// The type name `$(t.name)`.\npub const TYPENAME_$(uppercase(string(t.name))): u32 = $(i - 1);\n")
 end
@@ -228,4 +287,4 @@ for (i, T) in enumerate(TYPES)
     println(io, "/// `$(name(T))`'s declaration.\npub const $(constname(T)): u32 = $(i - 1);\n")
 end
 write(joinpath(ROOT, crate_path("types"), "src", "builtins.rt"), take!(io))
-println("$(length(TYPES)) builtin types")
+println("$(length(TYPES)) builtin types, $(length(OPERATORS)) operators")
