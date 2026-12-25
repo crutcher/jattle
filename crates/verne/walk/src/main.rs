@@ -126,6 +126,27 @@ fn drive(args: Vec<String>) -> u8 {
         }),
         ["--time", f] => open(f, fuel).map(laws::time),
         ["--laws", seed, points, ref files @ ..] if !files.is_empty() => Ok(laws::laws(seed.parse().unwrap_or(1), points.parse().unwrap_or(6), files, fuel)),
+        // For `lines_against_julia.jl`: each file's lines that have a mark with a statement of its own, by statement.
+        ["--lines", ref files @ ..] => {
+            for f in files {
+                let Ok(mut w) = open(f, fuel) else { continue };
+                w.end();
+                for (i, l) in w.lowered.iter().enumerate() {
+                    let last = w.lowered.get(i + 1).map_or(w.tables.len(), |n| n.before);
+                    let mut lines: Vec<usize> = Vec::new();
+                    for t in std::iter::once(&l.table).chain(w.tables[l.before..last].iter()) {
+                        for k in t.starts.iter().filter(|k| **k > 0) {
+                            lines.push(t.marks[*k as usize - 1].line);
+                        }
+                    }
+                    lines.sort();
+                    lines.dedup();
+                    let lines: Vec<String> = lines.iter().map(|n| n.to_string()).collect();
+                    println!("{f}\t{}\t{}", i + 1, lines.join(","));
+                }
+            }
+            Ok(0)
+        }
         [f] if !f.starts_with("--") => open(f, fuel).map(|w| talk(w, f)),
         _ => Err(USAGE.to_string()),
     };
