@@ -18,7 +18,7 @@ use crate::process::{assign, assign_error, assignable, define_const, find, held,
 use dispatch::{dispatch_cached, new_cache, Dispatched};
 use types::show::{push_decl_name, valid_name};
 use types::type_of::{lookup_tuple, type_value};
-use types::builtins::{COUNT, FUNCTION, NUMBER};
+use types::builtins::{ABSTRACTARRAY_INT64_1, COUNT, FUNCTION, NUMBER};
 use types::flags::decl_abstract;
 use types::{intern, nominal_le, Decl, Node};
 
@@ -570,26 +570,51 @@ fn is_typ(fv: &Value) -> bool
     }
 }
 
-/// Whether a callee is an instance (`spec.is_inst`, #1578).
+/// Whether a callee is an object, not a function or a type (`spec.is_inst`, #1578, #1801).
 fn is_inst(fv: &Value) -> bool
     ensures { result ≡ spec.is_inst fv.now }
 {
     match fv {
-        Value::Instance(_, _, _) => true,
-        _ => false,
+        Value::Function(_, _) => false,
+        Value::Type(_, _) => false,
+        _ => true,
     }
 }
 
-/// The `MethodError` of a call of instance `fv` that dispatch finds no method for (`spec.inst_error`,
-/// #1661): its type as `show` writes it, the closest candidates after `(::T)`, and a closure's printed
-/// name; `Unsupported` for a type under `Number`, or under `Function` but not a closure's.
+/// The hint rc1 adds to an object's `MethodError` (`spec.hint_of`, #1801): 2 a number's, 1 an array's.
+fn hint_of(ds: &[Decl], d: u32) -> u8
+    ensures { result ≡ spec.hint_of ds.now d }
+{
+    if nominal_le(ds, d, NUMBER) {
+        2
+    } else if nominal_le(ds, d, ABSTRACTARRAY_INT64_1) {
+        1
+    } else {
+        0
+    }
+}
+
+/// The declaration of the type at handle `h`, if it is nominal (`spec.nominal_at`).
+fn nominal_at(store: &[Node], h: u32) -> Option<u32>
+    ensures { result ≡ spec.nominal_at store.now h }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::Nominal(d) => Some(*d),
+        _ => None,
+    }
+}
+
+/// The `MethodError` of a call of object `fv` that dispatch finds no method for (`spec.inst_error`,
+/// #1661, #1801): its type as `show` writes it, the closest candidates after `(::T)`, a closure's printed
+/// name, and rc1's hint; `Unsupported` for a type under `Function` but not a closure's.
 fn inst_error(store: &[Node], ds: &[Decl], table: &[dispatch::Entry], bodies: &[CodeInfo], w: u64, ct: u32, fv: &Value, vs: &[Value]) -> Exception
     requires wf { WellFormed store.now }
     ensures { result ≡ spec.inst_error store.now ds.now table.now bodies.now w ct fv.now vs.now }
 {
-    let Value::Instance(d, _, _) = fv else {
-        return Exception::Unsupported
-    };
     let Some((c0, _)) = crate::closest::split_tuple(store, ct) else {
         return Exception::Unsupported
     };
@@ -600,11 +625,11 @@ fn inst_error(store: &[Node], ds: &[Decl], table: &[dispatch::Entry], bodies: &[
     head.extend_from_slice(&ty);
     head.extend_from_slice(b")");
     let cs = closest(store, ds, table, bodies, &head, w, ct);
-    if nominal_le(ds, *d, NUMBER) {
-        return Exception::Unsupported;
-    }
-    if nominal_le(ds, *d, FUNCTION) {
-        let di = *d as usize;
+    let Some(d) = nominal_at(store, c0) else {
+        return Exception::MethodInstance(ty, vs.to_vec(), Box::new((cs, Vec::new(), 0)))
+    };
+    if nominal_le(ds, d, FUNCTION) {
+        let di = d as usize;
         if di >= ds.len() {
             return Exception::Unsupported;
         }
@@ -612,9 +637,10 @@ fn inst_error(store: &[Node], ds: &[Decl], table: &[dispatch::Entry], bodies: &[
         if same(&name, &ds[di].name) {
             return Exception::Unsupported;
         }
-        return Exception::MethodInstance(ty, vs.to_vec(), Box::new((cs, name)));
+        return Exception::MethodInstance(ty, vs.to_vec(), Box::new((cs, name, 0)));
     }
-    Exception::MethodInstance(ty, vs.to_vec(), Box::new((cs, Vec::new())))
+    let h = hint_of(ds, d);
+    Exception::MethodInstance(ty, vs.to_vec(), Box::new((cs, Vec::new(), h)))
 }
 
 /// A function value's name (`spec.fn_name`).
@@ -1246,7 +1272,8 @@ fn s_user_call(ci: &CodeInfo, g: &Operand, args: &[Operand], m: &mut Machine, bo
         Value::Type(TyRef::TyA(h), _) => *h,
         // An instance, called (#1578): a closure's; `apply` dispatches on `Tuple{T, …}`.
         Value::Instance(d, _, _) => *d,
-        _ => return SValued::Fail(Exception::Unsupported),
+        // Any other value (#1801): dispatched as any callee; its declaration isn't asked for.
+        _ => 0,
     };
     if bodies.is_none() {
         return SValued::Fail(Exception::Unsupported);

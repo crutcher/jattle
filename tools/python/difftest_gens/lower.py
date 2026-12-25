@@ -125,7 +125,7 @@ def gen_closure_run_program(c):
     closure reads a variable of an enclosing scope (captures aren't lowered yet). Now and then the program
     ends in a call that has no method (#1661): an anonymous function called with too many arguments or
     one its typed parameter doesn't take, a local function of one or two methods (#1732) with too many,
-    or a struct's instance called; `run` compares the exception by its name, `MethodError`. A local
+    a struct's instance called, or a value that isn't callable (#1801); `run` compares the exception by its name, `MethodError`. A local
     function in a `let` has a second method now and then, on the same closure type (#1732)."""
     small = lambda: b"%d" % c.draw(9)
 
@@ -192,8 +192,13 @@ def gen_closure_run_program(c):
             stmts.append(b"nest() = () -> z -> " + body([b"z"]) + b"\nprintln(nest()()(" + small() + b"))")
     # A call with no method (#1661), which ends the run.
     if c.draw(3) == 0:
-        k = c.draw(3)
-        if k == 0:
+        k = c.draw(4)
+        if k == 4:
+            # A value that isn't callable, called in a method (#1801): a number's and a range's hints.
+            v = pick(c, [small(), small() + b".5", b"true", b"nothing", b"(" + small() + b", 2.5)", b"1:" + small(), b":x",
+                         b"\"a\"", b"'c'"])
+            stmts.append(b"nc(f) = f(" + small() + b")\nnc(" + v + b")")
+        elif k == 0:
             stmts.append(b"bad = x -> " + body([b"x"]) + b"\nbad(" + small() + b", " + small() + b")")
         elif k == 3:
             # A local function of one or two methods (#1732), called with three arguments: the methods

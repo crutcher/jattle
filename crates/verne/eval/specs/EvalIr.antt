@@ -42,8 +42,9 @@ use Rattle.dispatch.specs as dp
 use Rattle.eval.specs.Ambiguity as am
 use Rattle.eval.specs.Closest as cl
 from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous
-from Rattle.types.types use Node, Any, TypeOf, Nominal, Decl, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER
+from Rattle.types.types use Node, Any, TypeOf, Nominal, Decl, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER, builtins-ABSTRACTARRAY_INT64_1
 use Rattle.types.specs.Flags as fl
+use Rattle.types.specs.Nodes as nd
 from Rattle.types.specs.Show use show_type, valid_name, decl_name_shown
 from Rattle.types.specs use intern, nominal_le
 
@@ -180,7 +181,9 @@ fn_of (typ (ty_a h) n) = some h
 -- An instance, called (#1578): a closure's, whose type has a method (`define_method` with no name); `apply`
 -- dispatches on `Tuple{T, …}`, `T` its type.
 fn_of (instance d n t) = some d
-fn_of other = none
+-- Any other value, called (#1801): dispatched as any callee (its declaration isn't asked for), so that
+-- with no method it is an object that isn't callable (`inst_error`).
+fn_of other = some 0
 
 abbrev pub fn_name : Value → List ℕ
 fn_name (function d n) = n
@@ -192,32 +195,45 @@ abbrev pub is_typ : Value → Bool
 is_typ (typ h n) = true
 is_typ other = false
 
--- Whether a callee is an instance (#1578): a closure, or a struct's instance.
+-- Whether a callee is an object, not a function or a type: an instance (#1578), a closure or a struct's,
+-- or any other value (#1801).
 abbrev pub is_inst : Value → Bool
-is_inst (instance d n t) = true
-is_inst other = false
+is_inst (function d n) = false
+is_inst (typ h n) = false
+is_inst other = true
 
--- The `MethodError` of a call of instance `fv` that dispatch finds no method for, of type `ct` (#1661), as
--- rc1's `showerror` gives it for a callee that isn't a function's singleton: the instance's type `T` as
--- `show` writes it, the closest candidates, each after `(::T)` (Julia's `show_signature_function`), and the
--- instance as `print` writes it when it is a closure (`#1`, `sq`, `rf.demangle` of its type's name; a
--- local function's methods are all on one type, #1732). Not supported: a type under `Number` (rc1 adds
--- "Maybe you forgot to use an operator…"), and one under `Function` that isn't a closure's (which prints
--- as `P()`).
+-- The declaration of the type at handle `h`, if it is nominal.
+abbrev pub nominal_at : List Node → ℕ → Option ℕ
+nominal_at store h = elim (get_elem? store h) [ | some n ↦ nd.nominal_of n | none ↦ none ]
+
+-- The hint rc1 adds to an object's `MethodError` (#1801), by its type's declaration: 2 for a number's
+-- (`noncallable_number_hint_handler`: "Maybe you forgot to use an operator…"), 1 for an array's (a range:
+-- "In case you're trying to index into the array…"), else 0.
+abbrev pub hint_of : List Decl → ℕ → ℕ
+hint_of ds d = cond (nominal_le ds d builtins-NUMBER) 2 (cond (nominal_le ds d builtins-ABSTRACTARRAY_INT64_1) 1 0)
+
+-- The `MethodError` of a call of object `fv` that dispatch finds no method for, of type `ct` (#1661,
+-- #1801), as rc1's `showerror` gives it for a callee that isn't a function's singleton: the object's type
+-- `T` as `show` writes it, the closest candidates, each after `(::T)` (Julia's `show_signature_function`),
+-- the object as `print` writes it when it is a closure (`#1`, `sq`, `rf.demangle` of its type's name; a
+-- local function's methods are all on one type, #1732), and the hint for its type (`hint_of`; none for a
+-- tuple's). Not supported: a type under `Function` that isn't a closure's (which prints as `P()`).
 abbrev pub inst_error : List Node → List Decl → List Entry → List CodeInfo → ℕ → ℕ → Value → List Value → Exception
-inst_error store ds table bodies w ct (instance d n t) vs = elim (cl.split_tuple (get_elem? store ct)) [
+inst_error store ds table bodies w ct fv vs = elim (cl.split_tuple (get_elem? store ct)) [
   | some cp ↦
       let ty = show_type store ds cp.0 in
       let cs = cl.closest store ds table bodies (bytes "(::" ++ ty ++ bytes ")") w ct in
-      cond (nominal_le ds d builtins-NUMBER) unsupported
-        (cond (nominal_le ds d builtins-FUNCTION) (elim (get_elem? ds d) [
-            | some x ↦ cond (same (rf.demangle (Decl.name x)) (Decl.name x)) unsupported (method_instance ty vs cs (rf.demangle (Decl.name x)))
-            | none ↦ unsupported
-          ])
-          (method_instance ty vs cs []))
+      elim (nominal_at store cp.0) [
+        | some d ↦ cond (nominal_le ds d builtins-FUNCTION) (elim (get_elem? ds d) [
+              | some x ↦ cond (same (rf.demangle (Decl.name x)) (Decl.name x)) unsupported
+                  (method_instance ty vs cs (rf.demangle (Decl.name x)) 0)
+              | none ↦ unsupported
+            ])
+            (method_instance ty vs cs [] (hint_of ds d))
+        | none ↦ method_instance ty vs cs [] 0
+      ]
   | none ↦ unsupported
 ]
-inst_error store ds table bodies w ct other vs = unsupported
 
 -- Whether Julia may have constructors that Verne lacks for a type with this node (#1052), so that finding
 -- none here says nothing of Julia's: a builtin's own (`Integer(1)`), but for `Any` and `Function`, which have
