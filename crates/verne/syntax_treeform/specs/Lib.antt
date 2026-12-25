@@ -9,22 +9,22 @@
 -- - `parens` around one child is that child (`keep_parens = false`);
 -- - an inner node is its head with the suffixes of its flags, as `untokenize(head)` writes them (`call-i`);
 -- - an error leaf is a node with no children, `(error)` (`untokenize(head)` in parentheses);
--- - another leaf is its text (`leaf_text`), a name's normalized as Julia's (`normalize::symbol_of`), and a
---   number's value as `repr` writes it (`Number.number_text`; a `Float32` keeps its text, #1523). The
---   values of strings and characters aren't read yet (#70): each is its source text in its quotes, with a
---   line break as `\n`. JuliaSyntax shows the value (`repr`), so `'\x41'` and strings with escapes other
---   than `\n` differ, and so do raw strings. The known cases are in tests/conformance/projection/known_differences.txt.
+-- - another leaf is what `leaf_string` shows of its value (`leaf_text`): a name's text normalized as Julia's
+--   (`normalize::symbol_of`), and a literal's value as `repr` writes it, a number's (`Number.number_text`;
+--   a `Float32` keeps its text, #1523), a string's or a character's from #70's decoded values. The known
+--   differences are in tests/conformance/projection/known_differences.txt.
 --
 -- `project` is none when the nodes aren't one tree: a node that claims more descendants than the
 -- trees before it hold, or what is left at the end isn't one tree.
 --
--- Bytes: 10 is a line break, 34 `"`, 39 `'`, 45 `-`, 48 `0`, 64 `@`, 92 `\`, 110 `n`.
+-- Bytes: 34 is `"`, 45 `-`, 48 `0`, 64 `@`.
 pub mod Allows
 pub mod Number
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
 from Rattle.lexer.specs.Kinds use code
 from Rattle.normalize.specs use symbol_of
+from Rattle.syntax.specs.Validate use char_value, repr_char, repr_invalid, string_value, unescape_range, unescape_raw_range, Unescaped
 from Rattle.syntax_treeform.specs.Number use number_text
 from Rattle.lexer.types use token-Kind as Kind, Char, CmdString, Identifier, KwFunction, KwModule, KwQuote, KwStruct, String, Subtype, Supertype
 from Rattle.syntax.specs.Classes use head_code, is_error, is_keyword, is_number, is_operator, kind_text
@@ -197,18 +197,6 @@ head_text h flags = head_name h ++ suffixes h flags
 
 -- ---- Leaves
 
--- A line break as `\n`.
-abbrev pub escape : Text → Text
-escape [] = []
-escape (c ∷ s) = cond (eqb c 10) (92 ∷ 110 ∷ escape s) (c ∷ escape s)
-
--- The quote that a literal's value is shown in: a string's (and a command's) or a character's.
-abbrev pub delimiter : Kind → Option ℕ
-delimiter String = some 34
-delimiter CmdString = some 34
-delimiter Char = some 39
-delimiter other = none
-
 -- The kinds whose leaf is the name JuliaSyntax makes of its text, `Symbol(normalize_identifier(text))`
 -- (`symbol_of`: NFC, and Julia's fold, so `·` is `⋅`): a name or an operator.
 abbrev pub named : Kind → Bool
@@ -221,27 +209,46 @@ cross = 226 ∷ 156 ∷ 152 ∷ []
 abbrev pub square : Text
 square = 226 ∷ 150 ∷ 161 ∷ []
 
--- A literal in its quotes, or `✘` for a token that isn't one.
-abbrev pub delimited : Option ℕ → Text → Text
-delimited (some q) text = q ∷ (escape text ++ (q ∷ []))
-delimited none text = cross
+-- A string's or a command's chunk: `repr` of its value (`print_quoted`: `escape_string(s, ('"', '$'))` in
+-- quotes, syntax's `repr_invalid`), its escapes decoded (`string_value`), or a raw one's backslashes
+-- (`unescape_raw_string`). An escape that is bad gives no value, `✘`.
+abbrev pub string_text : Bool → Bool → Text → Text
+string_text cmd raw text = elim (string_value text cmd raw) [ | none ↦ cross | some v ↦ repr_invalid v ]
 
--- A token's leaf: a name's or an operator's normalized text, a number's value as `repr` writes it
--- (`Number.number_text`), a keyword's text as it is (`Symbol(text)`), and a string's or a character's
--- text in quotes. Another token outside an error is a value that doesn't read, `✘`.
-abbrev pub token_text : Kind → Text → Text
-token_text k text =
-    cond (named k) (symbol_of text)
-      (cond (is_number k) (number_text k text) (cond (is_keyword k) text (delimited (delimiter k) text)))
+-- A character: `repr` of its value (`show(io, c::Char)`, syntax's `repr_char`), from its decoded bytes,
+-- or `✘` when they aren't one character (`char_value`).
+abbrev pub char_text : Text → Text
+char_text text =
+    elim (char_value text) [ | none ↦ cross | some c ↦ repr_char (Unescaped.out (unescape_range text 0 (length text))) ]
 
--- A leaf's text, as `leaf_string` gives it (a string's before its value is read: see the header). A macro name
--- is `lower_identifier_name`'s, and a syntax kind's value is `nothing`. Each name is normalized.
-abbrev pub leaf_text : Head → Text → Text
-leaf_text (HeadToken k) text = token_text k text
-leaf_text Placeholder text = square ++ symbol_of text
-leaf_text StrMacroName text = 64 ∷ (symbol_of text ++ bytes "_str")
-leaf_text CmdMacroName text = 64 ∷ (symbol_of text ++ bytes "_cmd")
-leaf_text other text = bytes "nothing"
+-- A name: `Symbol(normalize_identifier(text))`, a raw one's (`var"…"`) unescaped first.
+abbrev pub name_text : Bool → Text → Text
+name_text raw text = symbol_of (cond raw (unescape_raw_range text 34 0 (length text)) text)
+
+-- A literal that isn't a number: a string's or a command's chunk, or a character. Another token outside
+-- an error is a value that doesn't read, `✘`.
+abbrev pub literal_text : Kind → ℕ → Text → Text
+literal_text k flags text =
+    cond (eqb (code k) (code String) || eqb (code k) (code CmdString)) (string_text (eqb (code k) (code CmdString)) (bit flags 512) text)
+      (cond (eqb (code k) (code Char)) (char_text text) cross)
+
+-- A token's leaf, as `parse_julia_literal` reads it and `leaf_string` shows it: a name's or an
+-- operator's normalized text (a raw name's, flag bit 9, unescaped), a number's value as `repr` writes
+-- it (`Number.number_text`), a keyword's text as it is (`Symbol(text)`), and a string's or a character's
+-- value as `repr` writes it (`literal_text`).
+abbrev pub token_text : Kind → ℕ → Text → Text
+token_text k flags text =
+    cond (named k) (name_text (eqb (code k) (code Identifier) && bit flags 512) text)
+      (cond (is_number k) (number_text k text) (cond (is_keyword k) text (literal_text k flags text)))
+
+-- A leaf's text, as `leaf_string` gives it: a token's (`token_text`), from its flags and text. A macro
+-- name is `lower_identifier_name`'s, and a syntax kind's value is `nothing`. Each name is normalized.
+abbrev pub leaf_text : Head → ℕ → Text → Text
+leaf_text (HeadToken k) flags text = token_text k flags text
+leaf_text Placeholder flags text = square ++ symbol_of text
+leaf_text StrMacroName flags text = 64 ∷ (symbol_of text ++ bytes "_str")
+leaf_text CmdMacroName flags text = 64 ∷ (symbol_of text ++ bytes "_cmd")
+leaf_text other flags text = bytes "nothing"
 
 -- Whether a node goes, with all under it: trivia that isn't an error.
 abbrev pub dropped : Head → ℕ → Bool
@@ -249,7 +256,7 @@ dropped h flags = bit flags 1 && not (error_head h)
 
 -- A leaf as a tree: an error is a node with no children.
 abbrev pub shown : Head → ℕ → Text → Tree
-shown h flags text = cond (error_head h) (Node (head_text h flags) Tree-list-nil) (Leaf (leaf_text h text) none)
+shown h flags text = cond (error_head h) (Node (head_text h flags) Tree-list-nil) (Leaf (leaf_text h flags text) none)
 
 -- A leaf as a tree, if it stays. A tombstone that is a leaf is no node, and has nothing under it.
 abbrev pub leaf_tree : Head → ℕ → Text → Option Tree
