@@ -1,127 +1,174 @@
-//! What the proofs leave out: the lines and reasons of errors, and that the deepest trees don't run out
-//! of stack; and `well_formed` on each condition, as a check that it says what its spec does. The corpus is read and rewritten in tests/conformance/treeform.
+//! Known texts and trees, proved where the build can run them on the specs (`prove_true!`): the tree
+//! each text reads as, why each bad text is refused, and `well_formed` on each condition. What the
+//! contracts leave out is run instead: the line an error names, the end where nothing follows the tree,
+//! and that the deepest trees don't run out of stack. The corpus is read and rewritten in
+//! tests/conformance/treeform.
 
-use super::{read, well_formed, write, Reason, ReadError, Tree, MAX_DEPTH};
+use super::{read, well_formed, write, Reason, Tree, MAX_DEPTH};
+use expect::{eq, expect_that_pure, expect_true_pure, none, prove_true, some};
+use testkit::{Env, Failure, Log, Rng};
 
-/// Whether `text` is refused at `line` for `reason`, with kinds and without.
-#[partial]
-fn refused(text: &[u8], line: usize, reason: Reason) -> bool {
-    let expected = ReadError { line, reason };
-    let with = match read(text, true) {
-        Ok(_) => false,
-        Err(e) => e == expected,
-    };
-    let without = match read(text, false) {
-        Ok(_) => false,
-        Err(e) => e == expected,
-    };
-    with && without
-}
-
-/// Whether `text`, read with `kinds`, is `tree` and then `rest`, and `tree` writes back its part.
-#[partial]
-fn reads(text: &[u8], kinds: bool, tree: &Tree, rest: &[u8]) -> bool {
-    match read(text, kinds) {
-        Ok((found, end)) => {
-            let Some(back) = write(&found) else { return false; };
-            end <= text.len() && same(&found, tree) && &text[end..] == rest && back.as_slice() == &text[..end]
-        }
-        Err(_) => false,
+/// The line `read` names when it refuses `text`, the same with kinds and without, or `None`. Run, not
+/// proved: `read`'s contract says why it refuses a text, not on which line (`treeform.errors`).
+fn line_of(text: &[u8]) -> Option<usize> {
+    match (read(text, true), read(text, false)) {
+        (Err(with), Err(without)) => if with.line == without.line { Some(with.line) } else { None },
+        _ => None,
     }
 }
 
-/// Whether two trees are equal.
-#[partial]
-fn same(a: &Tree, b: &Tree) -> bool {
-    match (a, b) {
-        (Tree::Leaf { text, kind }, Tree::Leaf { text: other, kind: known }) => text == other && kind == known,
-        (Tree::Node { head, children }, Tree::Node { head: other, children: more }) => {
-            if head != other || children.len() != more.len() {
-                return false;
-            }
-            for i in 0..children.len() {
-                if i >= more.len() || !same(&children[i], &more[i]) {
-                    return false;
-                }
-            }
-            true
+/// `why!(text, kinds)`: why `text` is no tree, or `None` if it is one. A macro, so that a `prove_true!`
+/// sees `read`'s contract.
+macro_rules! why {
+    ($text:expr, $kinds:expr) => {
+        match read($text, $kinds) {
+            Ok(_) => None,
+            Err(e) => Some(e.reason),
         }
-        _ => false,
-    }
-}
-
-fn leaf(text: &[u8], kind: Option<&[u8]>) -> Tree {
-    let kind = match kind {
-        Some(k) => Some(k.to_vec()),
-        None => None,
     };
-    Tree::Leaf { text: text.to_vec(), kind }
 }
 
-fn node(head: &[u8], children: Vec<Tree>) -> Tree {
-    Tree::Node { head: head.to_vec(), children }
+/// `read_back!(text, kinds)`: the text of the tree `read` takes from the start of `text`, or `None`.
+macro_rules! read_back {
+    ($text:expr, $kinds:expr) => {
+        match read($text, $kinds) {
+            Ok((found, _)) => write(&found),
+            Err(_) => None,
+        }
+    };
+}
+
+/// `rest_of!(text, kinds)`: what follows the tree `read` takes from the start of `text`, or `None`.
+macro_rules! rest_of {
+    ($text:expr, $kinds:expr) => {
+        match read($text, $kinds) {
+            Ok((_, end)) => if end <= $text.len() { Some($text[end..].to_vec()) } else { None },
+            Err(_) => None,
+        }
+    };
+}
+
+/// `leaf!(text)` is a leaf with no kind, and `leaf!(text, kind)` one of a kind. Macros, not functions,
+/// so that a `prove_true!` sees the tree it builds.
+macro_rules! leaf {
+    ($text:expr) => {
+        Tree::Leaf { text: $text.to_vec(), kind: None }
+    };
+    ($text:expr, $kind:expr) => {
+        Tree::Leaf { text: $text.to_vec(), kind: Some($kind.to_vec()) }
+    };
+}
+
+/// `bare!(head)`: a node with no children.
+macro_rules! bare {
+    ($head:expr) => {
+        Tree::Node { head: $head.to_vec(), children: Vec::new() }
+    };
+}
+
+/// `under!(tree)`: `tree` as the last child of a `call-i` node, after the good leaf `x`.
+macro_rules! under {
+    ($tree:expr) => {
+        Tree::Node { head: b"call-i".to_vec(), children: vec![leaf!(b"x"), $tree] }
+    };
+}
+
+/// `node!(head; children...)`: a node.
+macro_rules! node {
+    ($head:expr; $($child:expr),* $(,)?) => {
+        Tree::Node { head: $head.to_vec(), children: vec![$($child),*] }
+    };
 }
 
 #[test]
 #[partial]
-fn reads_a_call()
-    panics_only_if { ⊤ }
+fn reads_a_call() -> u8
+    always io { ⊤ }
 {
-    let text = b"(call-i\n  x::Identifier\n  +::Identifier\n  1::Integer)\nerror\t1\t2\tnot the tree's\n";
-    let rest = b"error\t1\t2\tnot the tree's\n";
-    let mut kinds = Vec::new();
-    kinds.push(leaf(b"x", Some(b"Identifier")));
-    kinds.push(leaf(b"+", Some(b"Identifier")));
-    kinds.push(leaf(b"1", Some(b"Integer")));
-    assert!(reads(text, true, &node(b"call-i", kinds), rest));
-    // Without kinds a leaf is its whole text.
-    let mut whole = Vec::new();
-    whole.push(leaf(b"x::Identifier", None));
-    whole.push(leaf(b"+::Identifier", None));
-    whole.push(leaf(b"1::Integer", None));
-    assert!(reads(text, false, &node(b"call-i", whole), rest));
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // The tree `read` takes is the one expected: both are well formed and have one text, so they are
+        // one tree (`write-injective`; what `read` gives is well formed, `write-read`). Well formed with
+        // kinds is proved. The rest is run: the build's tactic stops before it has compared texts this
+        // long (a leaf `x::K` proves, `x::Identifie` doesn't), though the contracts state them.
+        let text = b"(call-i\n  x::Identifier\n  +::Identifier\n  1::Integer)\nerror\t1\t2\tnot the tree's\n";
+        let tree = b"(call-i\n  x::Identifier\n  +::Identifier\n  1::Integer)\n";
+        let rest = b"error\t1\t2\tnot the tree's\n";
+        prove_true!(well_formed(&node!(b"call-i"; leaf!(b"x", b"Identifier"), leaf!(b"+", b"Identifier"), leaf!(b"1", b"Integer")), true));
+        expect_true_pure!(log, write(&node!(b"call-i"; leaf!(b"x", b"Identifier"), leaf!(b"+", b"Identifier"), leaf!(b"1", b"Integer"))) == Some(tree.to_vec()));
+        expect_true_pure!(log, read_back!(text, true) == Some(tree.to_vec()));
+        expect_true_pure!(log, rest_of!(text, true) == Some(rest.to_vec()));
+        // Without kinds a leaf is its whole text.
+        expect_true_pure!(log, well_formed(&node!(b"call-i"; leaf!(b"x::Identifier"), leaf!(b"+::Identifier"), leaf!(b"1::Integer")), false));
+        expect_true_pure!(log, write(&node!(b"call-i"; leaf!(b"x::Identifier"), leaf!(b"+::Identifier"), leaf!(b"1::Integer"))) == Some(tree.to_vec()));
+        expect_true_pure!(log, read_back!(text, false) == Some(tree.to_vec()));
+        expect_true_pure!(log, rest_of!(text, false) == Some(rest.to_vec()));
+        Ok(())
+    }).finish()
 }
 
 /// Closers are counted from the indentation, so a leaf may hold `)`, `(` and spaces.
 #[test]
 #[partial]
-fn reads_ambiguous_leaves()
-    panics_only_if { ⊤ }
+fn reads_ambiguous_leaves() -> u8
+    always io { ⊤ }
 {
-    let mut inner = Vec::new();
-    inner.push(leaf(b"a) (b", None));
-    inner.push(leaf(b")", None));
-    let mut outer = Vec::new();
-    outer.push(node(b"var", inner));
-    outer.push(node(b"error", Vec::new()));
-    outer.push(leaf(b"", None));
-    outer.push(leaf(b"a:", Some(b"K_1")));
-    outer.push(leaf(b"x::1a", None));
-    assert!(reads(b"(::-i\n  (var\n    a) (b\n    ))\n  (error)\n  \n  a:::K_1\n  x::1a)\n", true, &node(b"::-i", outer), b""));
-    // A leaf may be the whole tree.
-    assert!(reads(b"x\n", true, &leaf(b"x", None), b""));
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // As above: well formed is proved, the texts are run.
+        let text = b"(::-i\n  (var\n    a) (b\n    ))\n  (error)\n  \n  a:::K_1\n  x::1a)\n";
+        prove_true!(well_formed(&node!(b"::-i"; node!(b"var"; leaf!(b"a) (b"), leaf!(b")")), bare!(b"error"), leaf!(b""), leaf!(b"a:", b"K_1"), leaf!(b"x::1a")), true));
+        expect_true_pure!(log, write(&node!(b"::-i"; node!(b"var"; leaf!(b"a) (b"), leaf!(b")")), bare!(b"error"), leaf!(b""), leaf!(b"a:", b"K_1"), leaf!(b"x::1a"))) == Some(text.to_vec()));
+        expect_true_pure!(log, read_back!(text, true) == Some(text.to_vec()));
+        // A leaf may be the whole tree.
+        prove_true!(read_back!(b"x\n", true) == Some(b"x\n".to_vec()));
+        // Where nothing follows the tree, `read`'s contract leaves the end at or past the text's, so that
+        // nothing is left is run, not proved.
+        expect_that_pure!(log, rest_of!(text, true), some(eq(Vec::new())));
+        expect_that_pure!(log, rest_of!(b"x\n", true), some(eq(Vec::new())));
+        Ok(())
+    }).finish()
 }
 
 #[test]
 #[partial]
-fn refuses_what_is_no_tree()
-    panics_only_if { ⊤ }
+fn refuses_what_is_no_tree() -> u8
+    always io { ⊤ }
 {
-    assert!(refused(b"", 1, Reason::CutShort));
-    assert!(refused(b"(a)", 1, Reason::CutShort));
-    assert!(refused(b"(a\n  b", 2, Reason::CutShort));
-    assert!(refused(b"  (a)\n", 1, Reason::Indented));
-    assert!(refused(b" (a)\n", 1, Reason::OddIndent));
-    assert!(refused(b"(a\n  b\n   c)\n", 3, Reason::OddIndent));
-    assert!(refused(b"(a\n    b)\n", 1, Reason::SkipsLevel));
-    assert!(refused(b"(a\n  b\n    c)\n", 2, Reason::SkipsLevel));
-    assert!(refused(b"(a\n  b\n", 2, Reason::MissingCloser));
-    assert!(refused(b"(a\n  (b\n    c)\n", 3, Reason::MissingCloser));
-    assert!(refused(b"(a\n", 1, Reason::MissingCloser));
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // Why each text is no tree, with kinds and without: proved.
+        prove_true!(why!(b"", true) == Some(Reason::CutShort) && why!(b"", false) == Some(Reason::CutShort));
+        prove_true!(why!(b"(a)", true) == Some(Reason::CutShort) && why!(b"(a)", false) == Some(Reason::CutShort));
+        prove_true!(why!(b"(a\n  b", true) == Some(Reason::CutShort) && why!(b"(a\n  b", false) == Some(Reason::CutShort));
+        prove_true!(why!(b"  (a)\n", true) == Some(Reason::Indented) && why!(b"  (a)\n", false) == Some(Reason::Indented));
+        prove_true!(why!(b" (a)\n", true) == Some(Reason::OddIndent) && why!(b" (a)\n", false) == Some(Reason::OddIndent));
+        prove_true!(why!(b"(a\n  b\n   c)\n", true) == Some(Reason::OddIndent) && why!(b"(a\n  b\n   c)\n", false) == Some(Reason::OddIndent));
+        prove_true!(why!(b"(a\n    b)\n", true) == Some(Reason::SkipsLevel) && why!(b"(a\n    b)\n", false) == Some(Reason::SkipsLevel));
+        prove_true!(why!(b"(a\n  b\n    c)\n", true) == Some(Reason::SkipsLevel) && why!(b"(a\n  b\n    c)\n", false) == Some(Reason::SkipsLevel));
+        prove_true!(why!(b"(a\n  b\n", true) == Some(Reason::MissingCloser) && why!(b"(a\n  b\n", false) == Some(Reason::MissingCloser));
+        prove_true!(why!(b"(a\n  (b\n    c)\n", true) == Some(Reason::MissingCloser) && why!(b"(a\n  (b\n    c)\n", false) == Some(Reason::MissingCloser));
+        prove_true!(why!(b"(a\n", true) == Some(Reason::MissingCloser) && why!(b"(a\n", false) == Some(Reason::MissingCloser));
+        // The line each names: run, since `read`'s contract doesn't say it.
+        expect_that_pure!(log, line_of(b""), some(eq(1)));
+        expect_that_pure!(log, line_of(b"(a)"), some(eq(1)));
+        expect_that_pure!(log, line_of(b"(a\n  b"), some(eq(2)));
+        expect_that_pure!(log, line_of(b"  (a)\n"), some(eq(1)));
+        expect_that_pure!(log, line_of(b" (a)\n"), some(eq(1)));
+        expect_that_pure!(log, line_of(b"(a\n  b\n   c)\n"), some(eq(3)));
+        expect_that_pure!(log, line_of(b"(a\n    b)\n"), some(eq(1)));
+        expect_that_pure!(log, line_of(b"(a\n  b\n    c)\n"), some(eq(2)));
+        expect_that_pure!(log, line_of(b"(a\n  b\n"), some(eq(2)));
+        expect_that_pure!(log, line_of(b"(a\n  (b\n    c)\n"), some(eq(3)));
+        expect_that_pure!(log, line_of(b"(a\n"), some(eq(1)));
+        Ok(())
+    }).finish()
 }
 
 /// `depth` nodes, one in another, as text.
-#[partial]
 fn tower(depth: usize) -> Vec<u8> {
     let mut out = Vec::new();
     for d in 0..depth {
@@ -144,66 +191,63 @@ fn tower(depth: usize) -> Vec<u8> {
 /// level is refused by both.
 #[test]
 #[partial]
-fn bounds_the_depth()
-    panics_only_if { ⊤ }
+fn bounds_the_depth() -> u8
+    always io { ⊤ }
 {
-    let deepest = tower(MAX_DEPTH);
-    match read(&deepest, true) {
-        Ok((tree, end)) => {
-            assert!(end == deepest.len());
-            match write(&tree) {
-                Some(back) => assert!(back.as_slice() == deepest.as_slice()),
-                None => assert!(false),
-            }
-            assert!(well_formed(&tree, true));
-            let mut around = Vec::new();
-            around.push(tree);
-            let deeper = node(b"a", around);
-            assert!(write(&deeper).is_none());
-            assert!(!well_formed(&deeper, true));
-        }
-        Err(_) => assert!(false),
-    }
-    assert!(refused(&tower(MAX_DEPTH + 1), MAX_DEPTH + 1, Reason::TooDeep));
-}
-
-/// `tree` alone, and as the last child of a node after a good leaf.
-#[partial]
-fn holds_both(tree: Tree, kinds: bool) -> bool {
-    let alone = well_formed(&tree, kinds);
-    let mut children = Vec::new();
-    children.push(leaf(b"x", None));
-    children.push(tree);
-    alone == well_formed(&node(b"call-i", children), kinds)
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let deepest = tower(MAX_DEPTH);
+        let Ok((tree, end)) = read(&deepest, true) else {
+            return Err(Failure::message(b"the deepest tree isn't read"))
+        };
+        expect_that_pure!(log, end, eq(deepest.len()));
+        expect_that_pure!(log, write(&tree), some(eq(deepest.clone())));
+        expect_true_pure!(log, well_formed(&tree, true));
+        let mut around = Vec::new();
+        around.push(tree);
+        let deeper = Tree::Node { head: b"a".to_vec(), children: around };
+        expect_that_pure!(log, write(&deeper), none());
+        expect_true_pure!(log, !well_formed(&deeper, true));
+        let deeper_text = tower(MAX_DEPTH + 1);
+        expect_true_pure!(log, why!(&deeper_text, true) == Some(Reason::TooDeep) && why!(&deeper_text, false) == Some(Reason::TooDeep));
+        expect_that_pure!(log, line_of(&deeper_text), some(eq(MAX_DEPTH + 1)));
+        Ok(())
+    }).finish()
 }
 
 /// Each condition of `specs.well_formed`, alone and under a node.
 #[test]
 #[partial]
-fn checks_well_formed()
-    panics_only_if { ⊤ }
+fn checks_well_formed() -> u8
+    always io { ⊤ }
 {
-    // Spaces and parentheses inside a leaf or a head are fine; at a leaf's start they aren't.
-    assert!(well_formed(&leaf(b"a) (b", None), true));
-    assert!(well_formed(&node(b"a b", Vec::new()), true));
-    assert!(well_formed(&leaf(b"", None), true));
-    assert!(!well_formed(&leaf(b" a", None), true));
-    assert!(!well_formed(&leaf(b"(a", None), false));
-    // No line break, in a leaf or a head.
-    assert!(!well_formed(&leaf(b"a\nb", None), false));
-    assert!(!well_formed(&node(b"call\n", Vec::new()), false));
-    // Kinds: a name when they are read, none when they aren't; a text without one doesn't end in one.
-    assert!(well_formed(&leaf(b"x", Some(b"Identifier")), true));
-    assert!(!well_formed(&leaf(b"x", Some(b"Identifier")), false));
-    assert!(!well_formed(&leaf(b"x", Some(b"1d")), true));
-    assert!(!well_formed(&leaf(b"x", Some(b"")), true));
-    assert!(!well_formed(&leaf(b"a::b", None), true));
-    assert!(well_formed(&leaf(b"a::b", None), false));
-    assert!(well_formed(&leaf(b"x::1a", None), true));
-    // Under a node, each child counts.
-    assert!(holds_both(leaf(b"y", None), true));
-    assert!(holds_both(leaf(b" y", None), true));
-    assert!(holds_both(leaf(b"a::b", None), true));
-    assert!(holds_both(leaf(b"y", Some(b"K")), false));
-    assert!(holds_both(node(b"a\nb", Vec::new()), false));
+    Env::new().check(|_log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // Spaces and parentheses inside a leaf or a head are fine; at a leaf's start they aren't.
+        prove_true!(well_formed(&leaf!(b"a) (b"), true));
+        prove_true!(well_formed(&bare!(b"a b"), true));
+        prove_true!(well_formed(&leaf!(b""), true));
+        prove_true!(!well_formed(&leaf!(b" a"), true));
+        prove_true!(!well_formed(&leaf!(b"(a"), false));
+        // No line break, in a leaf or a head.
+        prove_true!(!well_formed(&leaf!(b"a\nb"), false));
+        prove_true!(!well_formed(&bare!(b"call\n"), false));
+        // Kinds: a name when they are read, none when they aren't; a text without one doesn't end in one.
+        prove_true!(well_formed(&leaf!(b"x", b"Identifier"), true));
+        prove_true!(!well_formed(&leaf!(b"x", b"Identifier"), false));
+        prove_true!(!well_formed(&leaf!(b"x", b"1d"), true));
+        prove_true!(!well_formed(&leaf!(b"x", b""), true));
+        prove_true!(!well_formed(&leaf!(b"a::b"), true));
+        prove_true!(well_formed(&leaf!(b"a::b"), false));
+        prove_true!(well_formed(&leaf!(b"x::1a"), true));
+        // Under a node, each child counts: a tree is well formed alone just when it is as the last child.
+        prove_true!(well_formed(&leaf!(b"y"), true) && well_formed(&under!(leaf!(b"y")), true));
+        prove_true!(!well_formed(&leaf!(b" y"), true) && !well_formed(&under!(leaf!(b" y")), true));
+        prove_true!(!well_formed(&leaf!(b"a::b"), true) && !well_formed(&under!(leaf!(b"a::b")), true));
+        prove_true!(!well_formed(&leaf!(b"y", b"K"), false) && !well_formed(&under!(leaf!(b"y", b"K")), false));
+        prove_true!(!well_formed(&bare!(b"a\nb"), false) && !well_formed(&under!(bare!(b"a\nb")), false));
+        Ok(())
+    }).finish()
 }
