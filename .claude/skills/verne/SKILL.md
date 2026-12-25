@@ -26,7 +26,7 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
   of `specs/Lib.antt`).
 - **`×` is flat** (spill 030, 29 build cycles): `(a, b, c)` is one triple, projected `.0 .1 .2`,
   never nested pairs. A record of facts is the same.
-- **Look a library name up before importing it** (spill 003): `tools/python/lemmas.py --name NAME`.
+- **Look a library name up before importing it** (spill 003): `bun tools/typescript/src/lemmas.ts --name NAME`.
   `native.Nat` mixes `mul_assoc` with `mul-pos`; constructors are `Some`/`None` in code and
   `some`/`none` in specs; `◌×◌` and `tt` are built in, so importing them is an error.
 - **Generated names** (spill 027): a struct `Token` in module `token` is `token-Token` in
@@ -38,7 +38,7 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 
 | Need | Look in |
 |---|---|
-| A lemma about ℕ, bits, lists, ratios or binary64 | `tools/python/lemmas.py WORDS` (or `--name`), then `crates/rattle/facts` |
+| A lemma about ℕ, bits, lists, ratios or binary64 | `bun tools/typescript/src/lemmas.ts WORDS` (or `--name`), then `crates/rattle/facts` |
 | Widths, IEEE rounding of integers | `crates/math/nat/lemmas` (`Widths`, `Ieee`) |
 | Numbers of any size | `crates/math/nat`, `crates/math/bigint` (READMEs list each contract) |
 | New code that threads state through a recursion or loop, a spec that stops with an error, reads a context or appends output; a loop or fold in a monad | `crates/rattle/facts`' Haskell-style stack (`State`, `Lens`, `Reader`, `Writer`, `Control`, `Zoo`): plan the classes before writing the Rattle functions, define the spec as them and cite their laws ([strategies/reach-for-the-class-hierarchy.md](../../../strategies/reach-for-the-class-hierarchy.md)) |

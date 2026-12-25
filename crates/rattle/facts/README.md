@@ -8,7 +8,7 @@ no code: its lemmas are in `lemmas/`, which Rattle serves as `Rattle.facts.specs
 Its FP stack follows [ADR 0007](../../../adr/0007-fp-alignment-scope/README.md): standard structures, unified locally.
 
 **Use it when** a proof needs a fact about numbers, bits or lists that says nothing about your crate's
-own types, or a spec threads state, passes a context or appends output (see `State`, `Lens`, `Control`). Search first: `tools/python/lemmas.py` searches this library together with AnTT's and Rattle's, so a
+own types, or a spec threads state, passes a context or appends output (see `State`, `Lens`, `Control`). Search first: `bun tools/typescript/src/lemmas.ts` searches this library together with AnTT's and Rattle's, so a
 fact that AnTT already has isn't added here again.
 
 **Not for** facts about one crate's specs (limbs, tokens, trees): those stay in that crate, or in a domain

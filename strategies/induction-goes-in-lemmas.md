@@ -10,8 +10,8 @@ facts gives it.
 2. Prove it by cases and a recursive call, each case closed by `grind` with the recursive call as a
    fact.
 3. Give it to the goal's `grind`, or add it to `default_tactic` when many goals need it.
-4. Before proving, search for it (`tools/python/lemmas.py WORDS`, `crates/rattle/facts`). If it is general,
-   put it in a `lemmas/` file other crates can import.
+4. Before proving, search for it (`bun tools/typescript/src/lemmas.ts WORDS`, `crates/rattle/facts`).
+   If it is general, put it in a `lemmas/` file other crates can import.
 
 **Why it works:** tactics do no induction. A lemma proved once by recursion is, to `grind`, just
 another equation.
