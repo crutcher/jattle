@@ -1,0 +1,161 @@
+"""What compare.py and ../../yardstick share: the module that plays an image's programs in the checker, and how to read what comes back."""
+import re
+
+RUNNER = '''from Prim.Native.Nat use ℕ, suc, zero, ◌%%◌, ◌*◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from julia.State use
+    Cell, Datum, Ending, Request, State, Text, Ty, Val, Vals, answers, bytes, clock, empty, entropy, event, every, exits, gap, more, named, number, only, quiet, read,
+    ref, returned, struct, system, type, typ, uncaught, write
+from julia.Known use String
+from julia.Types use alike, given, same_ty, same_val
+from julia.Lists use all_of, join, len, nth, same
+from julia.Maps use get, same_ref
+from julia.Choice use ours
+from julia.Rows use Choice, Judge, nobody, unsettled
+from julia.Run use booted
+from julia.Step use move
+from julia.Meaning use view
+from julia.Driven use asked
+from many.%(name)sImage use calls, image, leavers, throws, without_method
+
+-- ---- The judge: ours. But where it finds no method, the image may only lack it. There is none if rc1 has said so, or if the image has one that is
+-- younger than the world that was asked about, for it has all that match.
+
+abbrev same_all : List Ty → List Val → Bool
+same_all [] [] = true
+same_all (t ∷ ts) (typ u ∷ us) = same_ty t u && same_all ts us
+same_all _ _ = false
+
+abbrev among : List Ty → List Ty → Bool
+among ts [] = false
+among ts (named n us ∷ l) = same_all ts (given us) || among ts l
+among ts (_ ∷ l) = among ts l
+
+-- something of a type that the program has made while it ran, or that type itself: all its methods are here
+abbrev is_made : Ty → Bool
+is_made (every v t) = is_made t
+is_made (named n ps) = leb (len image.defs.types) n
+is_made t = false
+
+abbrev made_here : List Ty → Bool
+made_here (type (typ t) ∷ ts) = is_made t
+made_here (only (typ t) ∷ ts) = is_made t
+made_here (t ∷ ts) = is_made t
+made_here [] = false
+
+abbrev found : Choice → Bool
+found nobody = false
+found (unsettled why) = false
+found c = true
+
+abbrev careful : Judge
+careful = record ours { choose = λ D w ts. elim (ours.choose D w ts) [
+    nobody ↦ cond (among ts without_method || made_here ts || leb (suc w) (len D.events) && found (ours.choose D (len D.events) ts)) nobody (unsettled MISSING)
+  | c ↦ c
+  ] }
+  where
+    MISSING : Text
+    MISSING = %(missing)s
+
+-- ---- The host: it takes what is written, has nothing to read, a clock that goes on by a second each time, and no other news.
+
+abbrev host : ℕ → Request → Datum
+host k (write fd bs) = number (len bs)
+host k (read fd n) = bytes []
+host k clock = number (1000000000 * suc k)
+host k (entropy n) = bytes (all_of n 7)
+host k event = number 0
+host k (system x ds) = number (cond (same x %(time)s) %(now)d 0)
+
+-- Moves of the one thread, till it's over: how many were left, how often it asked, what it wrote to the streams 1 and 2, the last word first, and the state
+abbrev play : ℕ → ℕ → List Text → List Text → State → ℕ × List Text × List Text × State
+play zero k out err s = (0, out, err, s)
+play (suc n) k out err s = elim s.over [
+    some e ↦ (suc n, out, err, s)
+  | none ↦ elim (asked (view s)) [
+      some q ↦ let after = move careful 0 (answers (host k q)) s in elim q [
+        write fd bs ↦ cond (leb fd 1) (play n (suc k) (bs ∷ out) err after) (play n (suc k) out (bs ∷ err) after)
+      | _ ↦ play n (suc k) out err after
+      ]
+    | none ↦ play n k out err (move careful 0 quiet s)
+    ]
+  ]
+
+abbrev all_said : List Text → Text → Text
+all_said [] x = x
+all_said (y ∷ ys) x = all_said ys (join y x)
+
+-- ---- Is it what rc1 says? Strings are compared by their letters, and an expected gap is what can't be compared.
+
+abbrev letters : List Cell → List Cell → Bool
+letters [] [] = true
+letters (some v ∷ a) (some w ∷ b) = same_val v w && letters a b
+letters _ _ = false
+
+abbrev same_string : State → Val → Val → Bool
+same_string s (ref t r) (ref u q) = same_ty t u && (same_ref r q || (alike String t && elim (get r s.heap) [
+    some a ↦ elim (get q s.heap) [ some b ↦ letters a.cells b.cells | none ↦ false ]
+  | none ↦ false
+  ]))
+same_string s v w = same_val v w
+
+abbrev mutual
+  as_expected : State → Val → Val → Bool
+  as_expected s (struct t vs) (struct u ws) = same_ty t u && all_expected s vs ws
+  as_expected s v w = same_string s v w
+
+  all_expected : State → Vals → Vals → Bool
+  all_expected s (more v vs) (more w ws) = as_expected s v w && all_expected s vs ws
+  all_expected s (more v vs) (gap ws) = all_expected s vs ws
+  all_expected s (gap vs) (gap ws) = all_expected s vs ws
+  all_expected s empty empty = true
+  all_expected s vs ws = false
+
+abbrev from_cells : List Cell → Vals
+from_cells [] = empty
+from_cells (some v ∷ cs) = more v (from_cells cs)
+from_cells (none ∷ cs) = gap (from_cells cs)
+
+abbrev right : State → Ending → Val → Bool
+right s (returned v) w = as_expected s v w
+right s _ w = false
+
+abbrev thrown : State → Ending → Val → Bool
+thrown s (uncaught (ref t r)) (struct u ws) = same_ty t u && elim (get r s.heap) [ some o ↦ all_expected s (from_cells o.cells) ws | none ↦ false ]
+thrown s (uncaught v) w = as_expected s v w
+thrown s _ w = false
+
+-- 1 as in rc1, 2 it ends otherwise, 3 it isn't over, 4 it writes otherwise, 0 there's no such program; how many moves were left; the ending; what it wrote
+abbrev Report : Type 0
+Report = ℕ × ℕ × Option Ending × Text × Text
+
+abbrev left : State → Ending → ℕ → Bool
+left s (exits n) m = eqb (n %% 256) m  -- the system keeps no more of it
+left s _ m = false
+
+abbrev report : {A : Type 0} → (State → Ending → A → Bool) → Option (Val × A × List ℕ × List ℕ) → Report
+report is none = (0, 0, none, [], [])
+report is (some (f, v, out, err)) = told (play %(moves)d 0 [] [] (booted image f []))
+  where
+    told : ℕ × List Text × List Text × State → Report
+    told (n, o, e, s) = elim s.over [
+        none ↦ (3, n, none, all_said o [], all_said e [])
+      | some x ↦ cond (is s x v)
+          (cond (same (all_said o []) out && same (all_said e []) err) (1, n, none, [], []) (4, n, some x, all_said o [], all_said e []))
+          (2, n, some x, all_said o [], all_said e [])
+      ]
+'''
+
+def readable(t):         # lists of byte numbers as text, the rest on one line
+    t = re.sub(r"\s+", " ", t)
+    def text(m):
+        ns = [int(x) for x in re.findall(r"\d+", m.group(0))]
+        return '"' + bytes(n % 256 for n in ns).decode("utf8", "replace") + '"' if ns and all(9 <= n < 256 for n in ns) else m.group(0)
+    return re.sub(r"\((?:\d+ ∷ )+\[\]\)", text, t)
+
+def listed(s, part):     # the notes of a list in the image: number -> program
+    i = s.index("\n%s = [" % part); t = s[i:]; t = t[:t.index("\n]")] if not t.startswith("\n%s = []" % part) else ""
+    return len(re.findall(r"\n  \(", t)), dict((int(a), b) for a, b in re.findall(r"--  ?(\d+) ([tx]\d+.*)", t))

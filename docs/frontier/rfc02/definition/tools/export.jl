@@ -942,9 +942,15 @@ function starts(xs)
     found
 end
 
+"In the order of how they are written, which is asked once for each: `sort!(xs; by = string)` asks at each comparison, and that was most of an export."
+function by_text(types)
+    xs = collect(Any, types)
+    xs[sortperm(String[string(x) for x in xs])]
+end
+
 "Every type that turned up in the run, and then all that the declarations themselves mention. So this comes last."
 function declarations(seen; with_fields = true)
-    foreach(ty, sort!(collect(Any, seen); by = string))
+    foreach(ty, by_text(seen))
     ds = Declaration[]
     while length(ds) < length(DECLARED)
         push!(ds, declare(DECLARED[length(ds)+1]; with_fields))
@@ -959,7 +965,7 @@ which it has none.
 function matching(calls, ran_ones)
     named, without = IdDict{Method,Ran}(), Any[]
     of_callee = IdDict{Any,Vector{Method}}()        # `_methods_by_ftype` leaves out what a better method covers, so it's asked for all calls at once
-    for tt in sort!(collect(Any, calls); by = string)
+    for tt in by_text(calls)
         is_new(tt) && continue
         tt isa DataType && !isempty(tt.parameters) || continue
         all_methods = get!(of_callee, tt.parameters[1]) do
