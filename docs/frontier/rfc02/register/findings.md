@@ -1,0 +1,29 @@
+# Findings
+
+Bugs, gaps and traps that we confirmed. Each goes to an issue as soon as it's confirmed; *suspected* ones wait here.
+
+## In Julia
+
+| Id | Status | Finding | Issue | Note |
+|---|---|---|---|---|
+| F1 | filed | `0.0 * min(0.0 - x, 1.0)` gives `-0.0` at `x = 0.0`. **New in 1.14** | crutcher/verne#2206 | LLVM adds `nsz` |
+| F2 | filed | Splatting a `const` array that was just filled gives its contents at compile time | crutcher/verne#2207 | in every version from 1.10 |
+| F3 | filed | `Core.compilerbarrier` with an unknown setting crashes compiled code | crutcher/verne#2208 | since 1.11 |
+| F4 | filed | `isdefinedglobal(m, name, false)` says `true` for an imported name when compiled | crutcher/verne#2209 | since 1.12 |
+| F5 | filed | A method that calls `invoke` on a builtin hangs the compiler | crutcher/verne#2210 | since 1.12 |
+| F6 | filed | `nextpow(2, x)` is negative above 2^62 | crutcher/verne#2211 | known upstream since 2022 |
+| F7 | filed | Whether a `muladd` rounds once depends on loops, on a plain product beside it, and on `-O1` or `-O2` | a comment on crutcher/verne#1541 | allowed by Julia's manual |
+| F8 | suspected | rc1 crashes when a closure made from changed code is called with its type known | – | seen once by `rfc02/lanes`; may be a misuse of internals |
+
+## In Verne
+
+| Id | Status | Finding | Issue | Note |
+|---|---|---|---|---|
+| F20 | filed | Reading a value copies all of it, so an immutable list is quadratic | crutcher/verne#1725 | |
+| F21 | filed | The recursion allocates a dispatch cache on each call only to throw it away | crutcher/verne#1726 | |
+| F22 | filed | The call and type depth are `cli`'s, whatever profile the host runs | crutcher/verne#1727 | |
+| F23 | filed | `copy`, `drop`, `===`, `print` and `typeof` recurse on a value's nesting | crutcher/verne#1728 | |
+| F24 | filed | Out of memory ends in a core dump, and the output so far is lost | crutcher/verne#1737 | |
+| F25 | filed | In `sub_env`'s spec a `where` variable can't stand for a value, so its completeness theorem's "no" can differ from Julia's | crutcher/verne#1823 | |
+| F26 | filed | A call's cost grows with the program, and with the types that it only asks about | a comment on crutcher/verne#1175 | |
+| F27 | filed | The ledger says that lowering's output is proved well formed; it wasn't | a comment on crutcher/verne#1616 | `main` is proving it now (crutcher/verne#2035) |

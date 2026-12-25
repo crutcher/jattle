@@ -1,0 +1,119 @@
+-- The calculated compiler with effects: a language that reads, prints, throws and catches, whose meaning is an interaction tree.
+-- Correctness is an EQUATION between trees, one induction, by the monad laws. No weak equivalence and no simulation.
+from Prim.Native.Nat use ℕ, ◌+◌
+from foundations.Bisim use io, read, write
+from foundations.Calc use Slot, handler, maybe, value
+from foundations.Itree use Ret, Tree, Vis, bind, bind_Ret, bind_Vis, bind_assoc
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, sym, ◌∙◌, ◌≡◌
+
+pub data Expr : Type 0 where
+  num : ℕ → Expr
+  plus : Expr → Expr → Expr
+  input : Expr
+  show : Expr → Expr
+  throw : Expr
+  catch : Expr → Expr → Expr
+
+abbrev pub Prog : Type 0
+Prog = Tree io (Option ℕ)
+
+pub eval : Expr → Prog
+eval (num n) = Ret (some n)
+eval (plus a b) =
+    bind (maybe (Ret none) λ x. bind (maybe (Ret none) λ y. Ret (some (x + y))) (eval b)) (eval a)
+eval input = Vis read λ n. Ret (some n)
+eval (show a) = bind (maybe (Ret none) λ x. Vis (write x) λ _. Ret (some x)) (eval a)
+eval throw = Ret none
+eval (catch a h) = bind (maybe (eval h) λ x. Ret (some x)) (eval a)
+
+abbrev pub Stack : List Slot → Type 0
+Stack [] = Unit {0}
+Stack (value ∷ t) = ℕ × Stack t
+Stack (handler ∷ t) = (Stack t → Prog) × Stack t
+
+pub data Code : List Slot → Type 0 where
+  HALT : Code [ value ]
+  PUSH : {t : List Slot} → ℕ → Code (value ∷ t) → Code t
+  ADD : {t : List Slot} → Code (value ∷ t) → Code (value ∷ value ∷ t)
+  READ : {t : List Slot} → Code (value ∷ t) → Code t
+  SHOW : {t : List Slot} → Code (value ∷ t) → Code (value ∷ t)
+  THROW : {t : List Slot} → Code t
+  MARK : {t : List Slot} → Code t → Code (handler ∷ t) → Code t
+  UNMARK : {t : List Slot} → Code (value ∷ t) → Code (value ∷ handler ∷ t)
+
+pub fail : (t : List Slot) → Stack t → Prog
+fail [] _ = Ret none
+fail (value ∷ t) s = fail t s.1
+fail (handler ∷ t) s = s.0 s.1
+
+pub exec : {t : List Slot} → Code t → Stack t → Prog
+exec HALT s = Ret (some s.0)
+exec (PUSH n c) s = exec c (n, s)
+exec (ADD c) s = exec c (s.1.0 + s.0, s.1.1)
+exec (READ c) s = Vis read λ n. exec c (n, s)
+exec (SHOW c) s = Vis (write s.0) λ _. exec c s
+exec {t} THROW s = fail t s
+exec (MARK h c) s = exec c (exec h, s)
+exec (UNMARK c) s = exec c (s.0, s.1.1)
+
+pub comp : {t : List Slot} → Expr → Code (value ∷ t) → Code t
+comp (num n) c = PUSH n c
+comp (plus a b) c = comp a (comp b (ADD c))
+comp input c = READ c
+comp (show a) c = comp a (SHOW c)
+comp throw c = THROW
+comp (catch a h) c = MARK (comp h c) (comp a (UNMARK c))
+
+-- what the code does with the outcome of the expression
+abbrev pub rest : {t : List Slot} → Code (value ∷ t) → Stack t → Option ℕ → Prog
+rest {t} c s = maybe (fail t s) λ n. exec c (n, s)
+
+-- two binds in a row, where the second is known on what the first gives
+chain : (k h g : Option ℕ → Prog)
+    → ((r : Option ℕ) → g r ≡ bind h (k r))
+    → (m : Prog) → bind g m ≡ bind h (bind k m)
+chain k h g e m = ap (λ g. bind g m) (fun_ext e) ∙ sym (bind_assoc k h m)
+
+pub correct : {t : List Slot} (e : Expr) (c : Code (value ∷ t)) (s : Stack t)
+    → exec (comp e c) s ≡ bind (rest c s) (eval e)
+unfolding eval exec comp fail
+correct (num n) c s = sym (bind_Ret _ (some n))
+correct throw c s = sym (bind_Ret _ none)
+correct input c s = sym (bind_Vis _ read _ ∙ ap (Vis read) (fun_ext λ n. bind_Ret _ (some n)))
+correct (show a) c s = correct a (SHOW c) s ∙ chain _ _ _ then (eval a)
+  where
+    then : (r : Option ℕ)
+        → rest (SHOW c) s r
+          ≡ bind (rest c s) (maybe (Ret none) (λ x. Vis (write x) λ _. Ret (some x)) r)
+    then none = sym (bind_Ret _ none)
+    then (some x) =
+        sym (bind_Vis _ (write x) _ ∙ ap (Vis (write x)) (fun_ext λ _. bind_Ret _ (some x)))
+correct {t} (plus a b) c s =
+    correct a (comp b (ADD c)) s ∙ chain _ _ _ (then_a λ x. correct b (ADD c) (x, s)) (eval a)
+  where
+    then_b : (x : ℕ) (r : Option ℕ)
+        → rest (ADD c) (x, s) r ≡ bind (rest c s) (maybe (Ret none) (λ y. Ret (some (x + y))) r)
+    then_b x none = sym (bind_Ret _ none)
+    then_b x (some y) = sym (bind_Ret _ (some (x + y)))
+
+    then_a :
+        ((x : ℕ) → exec (comp b (ADD c)) (x, s) ≡ bind (rest (ADD c) (x, s)) (eval b))
+        → (r : Option ℕ)
+        → rest (comp b (ADD c)) s r
+          ≡ bind
+              (rest c s)
+              (maybe (Ret none) (λ x. bind (maybe (Ret none) λ y. Ret (some (x + y))) (eval b)) r)
+    then_a ih none = sym (bind_Ret _ none)
+    then_a ih (some x) = ih x ∙ chain _ _ _ (then_b x) (eval b)
+correct (catch a h) c s =
+    correct a (UNMARK c) (exec (comp h c), s) ∙ chain _ _ _ (then (correct h c s)) (eval a)
+  where
+    then :
+        exec (comp h c) s ≡ bind (rest c s) (eval h)
+        → (r : Option ℕ)
+        → rest (UNMARK c) (exec (comp h c), s) r
+          ≡ bind (rest c s) (maybe (eval h) (λ x. Ret (some x)) r)
+    then ih none = ih
+    then ih (some x) = sym (bind_Ret _ (some x))

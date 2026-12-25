@@ -1,0 +1,110 @@
+-- The target: flat code with a program counter, one step function, and the waiting callers as data.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from foundations.Itree use Layer, ret, tau, vis
+from foundations.Loops use
+    Bin, End, Expr, apply, assign, bin, call, catch, enter, input, leave, local, num, read, seen,
+    seq, show, stuck, throw, uncaught, value, while, write
+from foundations.Sim use Sys
+from native.List use get_elem?
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+
+pub data Instr : Type 0 where
+  PUSH : ℕ → Instr
+  LOAD STORE POP READ SHOW THROW RET : Instr
+  OP : Bin → Instr
+  MARK UNMARK BRZ LOOP : ℕ → Instr  -- each with an address
+  CALL : ℕ → Instr
+
+pub data Slot : Type 0 where
+  val : ℕ → Slot
+  han : ℕ → Slot  -- a handler's address
+
+pub record Frame : Type 0 where
+  pub fn : ℕ
+  pub at : ℕ
+  pub loc : ℕ
+  pub items : List Slot
+
+pub data State : Type 0 where
+  on : (g p x : ℕ) → List Slot → List Frame → State
+  failing : (g x : ℕ) → List Slot → List Frame → State
+
+abbrev pub Next : Type 0
+Next = Layer seen End State
+
+abbrev pub goes : State → Next
+goes s = (tau, λ _. s)
+
+abbrev pub dies : Next
+dies = (ret stuck, λ x. absurd x)
+
+abbrev pub act : Option Instr → (g p x : ℕ) → List Slot → List Frame → Next
+act (some (PUSH n)) g p x s fs = goes (on g (suc p) x (val n ∷ s) fs)
+act (some LOAD) g p x s fs = goes (on g (suc p) x (val x ∷ s) fs)
+act (some STORE) g p x (val n ∷ s) fs = goes (on g (suc p) n (val n ∷ s) fs)
+act (some (OP o)) g p x (val n ∷ val m ∷ s) fs = goes (on g (suc p) x (val (apply o m n) ∷ s) fs)
+act (some POP) g p x (val _ ∷ s) fs = goes (on g (suc p) x s fs)
+act (some READ) g p x s fs = (vis read, λ n. on g (suc p) x (val n ∷ s) fs)
+act (some SHOW) g p x (val n ∷ s) fs = (vis (write n), λ _. on g (suc p) x (val n ∷ s) fs)
+act (some THROW) g p x s fs = goes (failing g x s fs)
+act (some (MARK h)) g p x s fs = goes (on g (suc p) x (han h ∷ s) fs)
+act (some (UNMARK q)) g p x (val n ∷ han _ ∷ s) fs = goes (on g q x (val n ∷ s) fs)
+act (some (BRZ q)) g p x (val zero ∷ s) fs = goes (on g q x (val 0 ∷ s) fs)
+act (some (BRZ q)) g p x (val (suc _) ∷ s) fs = goes (on g (suc p) x s fs)
+act (some (LOOP q)) g p x (val _ ∷ s) fs = goes (on g q x s fs)
+act (some (CALL f)) g p x (val n ∷ s) fs =
+    (vis enter, λ _. on f 0 n [] (record { fn = g; at = suc p; loc = x; items = s } ∷ fs))
+act (some RET) g p x (val n ∷ _) [] = (ret (value n), λ x. absurd x)
+act (some RET) g p x (val n ∷ _) (f ∷ fs) =
+    (vis leave, λ _. on f.fn f.at f.loc (val n ∷ f.items) fs)
+act _ g p x s fs = dies
+
+abbrev pub unwind : (g x : ℕ) → List Slot → List Frame → Next
+unwind g x (val _ ∷ s) fs = goes (failing g x s fs)
+unwind g x (han h ∷ s) fs = goes (on g h x s fs)
+unwind g x [] [] = (ret uncaught, λ x. absurd x)
+unwind g x [] (f ∷ fs) = (vis leave, λ _. failing f.fn f.loc f.items fs)
+
+abbrev pub Machine : (ℕ → List Instr) → Sys seen End
+Machine code = record {
+  S = State;
+  layer = elim [
+    | on g p x s fs ↦ act (get_elem? (code g) p) g p x s fs
+    | failing g x s fs ↦ unwind g x s fs
+  ];
+}
+
+-- ── the compiler: from an address, the code ─────────────────────────────
+abbrev pub size : Expr → ℕ
+size (num _) = 1
+size local = 1
+size (assign a) = size a + 1
+size (bin _ a b) = size a + (size b + 1)
+size (seq a b) = size a + (1 + size b)
+size input = 1
+size (show a) = size a + 1
+size throw = 1
+size (catch a h) = 1 + (size a + (1 + size h))
+size (while c b) = size c + (1 + (size b + 1))
+size (call _ a) = size a + 1
+
+abbrev pub comp : Expr → ℕ → List Instr
+comp (num n) p = [ PUSH n ]
+comp local p = [ LOAD ]
+comp (assign a) p = comp a p ++ [ STORE ]
+comp (bin o a b) p = comp a p ++ (comp b (p + size a) ++ [ OP o ])
+comp (seq a b) p = comp a p ++ POP ∷ comp b (suc (p + size a))
+comp input p = [ READ ]
+comp (show a) p = comp a p ++ [ SHOW ]
+comp throw p = [ THROW ]
+comp (catch a h) p =
+    let m : ℕ = suc p + size a in
+    MARK (suc m) ∷ comp a (suc p) ++ UNMARK (suc m + size h) ∷ comp h (suc m)
+comp (while c b) p =
+    let m : ℕ = p + size c in
+    comp c p ++ (BRZ (suc (suc m + size b)) ∷ (comp b (suc m) ++ [ LOOP p ]))
+comp (call f a) p = comp a p ++ [ CALL f ]
+
+abbrev pub compile : (ℕ → Expr) → ℕ → List Instr
+compile body f = comp (body f) 0 ++ [ RET ]

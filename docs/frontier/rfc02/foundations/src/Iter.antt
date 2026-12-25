@@ -1,0 +1,64 @@
+-- Loops and handlers: `iter` runs a body until it says stop, and `interp` gives each effect a meaning in another signature.
+from foundations.Itree use
+    Layer, Ret, Sig, Tau, Tree, Vis, bind, bind_Ret, bind_assoc, bind_layer, bind_unique, out,
+    out_Ret, out_Tau, out_Vis, out_unfold, over, ret, tau, unfold_tree, vis
+from std.Logic use inl, inr, ⊎_elim, ◌⊎◌
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {E : Sig} {C R : Type 0} (body : C → Tree E (C ⊎ R)) where
+  abbrev pub loop_layer : Layer E (C ⊎ R) (Tree E (C ⊎ R)) → Layer E R (Tree E (C ⊎ R))
+  loop_layer (ret (inl c), _) = (tau, λ _. body c)
+  loop_layer (ret (inr r), _) = (ret r, λ x. absurd x)
+  loop_layer (tau, k) = (tau, k)
+  loop_layer (vis e, k) = (vis e, k)
+
+  unfoldable pub going : Tree E (C ⊎ R) → Tree E R
+  going = unfold_tree λ t. loop_layer (out t)
+
+  unfoldable pub iter : C → Tree E R
+  iter c = going (body c)
+
+  -- after one turn: again, behind a silent step, or done
+  abbrev pub turn : C ⊎ R → Tree E R
+  turn (inl c) = Tau (iter c)
+  turn (inr r) = Ret r
+
+  pub iter_once : (c : C) → iter c ≡ bind turn (body c)
+  unfolding iter going
+  iter_once c =
+      bind_unique turn going (λ t. out_unfold (λ t. loop_layer (out t)) t ∙ on (out t)) (body c)
+    where
+      on : (l : Layer E (C ⊎ R) (Tree E (C ⊎ R)))
+          → over going (loop_layer l) ≡ over (⊎_elim going λ t. t) (bind_layer turn l)
+      on (ret (inl c), k) = sym (out_Tau (iter c))
+      on (ret (inr r), k) =
+          ap (λ (g : ⊥ → Tree E R). (ret r, g)) (fun_ext λ x. absurd x) ∙ sym (out_Ret r)
+      on (tau, k) = refl
+      on (vis e, k) = refl
+
+-- ── handlers ────────────────────────────────────────────────────────────
+mod _ {E F : Sig} (h : (e : E.Op) → Tree F (E.Reply e)) {R : Type 0} where
+  abbrev pub serve : Layer E R (Tree E R) → Tree F (Tree E R ⊎ R)
+  serve (ret r, _) = Ret (inr r)
+  serve (tau, k) = Ret (inl (k tt))
+  serve (vis e, k) = bind (λ a. Ret (inl (k a))) (h e)
+
+  abbrev pub turns : Tree E R → Tree F (Tree E R ⊎ R)
+  turns t = serve (out t)
+
+  unfoldable pub interp : Tree E R → Tree F R
+  interp = iter turns
+
+  pub interp_Ret : (r : R) → interp (Ret r) ≡ Ret r
+  unfolding interp
+  interp_Ret r =
+      iter_once _ (Ret r) ∙ ap (λ l. bind (turn turns) (serve l)) (out_Ret r) ∙ bind_Ret _ (inr r)
+
+  pub interp_Vis : (e : E.Op) (k : E.Reply e → Tree E R)
+      → interp (Vis e k) ≡ bind (λ a. Tau (interp (k a))) (h e)
+  unfolding interp
+  interp_Vis e k =
+      iter_once _ (Vis e k)
+      ∙ ap (λ l. bind (turn turns) (serve l)) (out_Vis e k)
+      ∙ bind_assoc _ _ (h e)
+      ∙ ap (λ g. bind g (h e)) (fun_ext λ a. bind_Ret _ (inl (k a)))

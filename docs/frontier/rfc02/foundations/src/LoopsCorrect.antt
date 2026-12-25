@@ -1,0 +1,495 @@
+-- The flat machine does what the meaning says, up to silent steps, loops and recursion included.
+-- The continuation of the source and the stack of the machine are one data type, `Kont`, read in two ways: `src` and `Fits`.
+-- No coinduction here: `Sim` has it. Each source layer is answered by finitely many machine steps, by induction on the code.
+from Prim.Native.Nat use suc, zero, ℕ
+from foundations.Flat use
+    BRZ, CALL, Frame, Instr, LOAD, LOOP, MARK, Machine, OP, POP, PUSH, READ, RET, SHOW, STORE, Slot,
+    State, THROW, UNMARK, act, failing, han, on, val
+from foundations.Iter use iter_once, turn
+from foundations.Itree use
+    Ret, Tau, Tree, Vis, bind, bind_Ret, bind_Tau, bind_Vis, bind_assoc, out, out_Ret, out_Tau,
+    out_Vis, ret, tau, vis
+from foundations.Loops use
+    Bin, Den, Expr, Out, Source, Src, again, apply, assign, bin, call, calls, catch, enter, ev,
+    eval, finish, input, leave, local, meaning, num, onward, open_calls, read, rescue, seq, show,
+    test, throw, tie, uncaught, value, while, write
+from foundations.Sim use Answer, Sim, behave, end, more, moves, quiet, shows, sound
+from foundations.Weak use ◌≈◌
+from native.List use get_elem?
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.WellFounded use Acc
+use std.WellFounded.Acc
+
+-- what waits for an expression's outcome
+pub data Kont : Type 0 where
+  top : Kont
+  inside : ℕ → Kont → Kont  -- a caller, with its local
+  assign1 show1 : Kont → Kont
+  bin1 : Bin → Expr → Kont → Kont
+  bin2 : Bin → ℕ → Kont → Kont
+  seq1 : Expr → Kont → Kont
+  catch1 : Expr → Kont → Kont
+  loop1 loop2 : Expr → Expr → Kont → Kont
+  call1 : ℕ → Kont → Kont
+
+abbrev pub pass : (Out → Src) → (ℕ → ℕ → Src) → Out → Src
+pass κ k (x, none) = κ (x, none)
+pass κ k (x, some n) = k x n
+
+abbrev pub after_test : (Out → Src) → (ℕ → Src) → Out → Src
+after_test κ k (x, none) = κ (x, none)
+after_test κ k (x, some zero) = κ (x, some 0)
+after_test κ k (x, some (suc _)) = k x
+
+abbrev pub after_try : (Out → Src) → (ℕ → Src) → Out → Src
+after_try κ k (x, none) = k x
+after_try κ k (x, some n) = κ (x, some n)
+
+-- first reading: what the source does next
+abbrev pub src : Kont → Out → Src
+src top = λ r. Ret (finish r.1)
+src (inside x K) = λ r. Vis (ev leave) λ _. src K (x, r.1)
+src (assign1 K) = pass (src K) λ _ n. src K (n, some n)
+src (show1 K) = pass (src K) λ x n. Vis (ev (write n)) λ _. src K (x, some n)
+src (bin2 o m K) = pass (src K) λ x n. src K (x, some (apply o m n))
+src (bin1 o b K) =
+    pass (src K) λ x m. bind (pass (src K) λ x n. src K (x, some (apply o m n))) (eval b x)
+src (seq1 b K) = pass (src K) λ x _. bind (src K) (eval b x)
+src (catch1 h K) = after_try (src K) λ x. bind (src K) (eval h x)
+src (loop2 c b K) = pass (src K) λ x _. Tau (bind (src K) (eval (while c b) x))
+src (loop1 c b K) =
+    after_test (src K)
+      λ x. bind (pass (src K) λ x _. Tau (bind (src K) (eval (while c b) x))) (eval b x)
+src (call1 f K) = pass (src K) λ x n. Vis (calls f n) λ r. src K (x, r)
+
+mod _ (code : ℕ → List Instr) where
+  abbrev pub At : (g p : ℕ) → Instr → Type 0
+  At g p i = get_elem? (code g) p ≡ some i
+
+  -- the code of an expression lies between two addresses
+  pub data Lies (g : ℕ) : Expr → ℕ → ℕ → Type 0 where
+    l_num : {n p : ℕ} → At g p (PUSH n) → Lies g (num n) p (suc p)
+    l_local : {p : ℕ} → At g p LOAD → Lies g local p (suc p)
+    l_assign : {a : Expr} {p q : ℕ} → Lies g a p q → At g q STORE → Lies g (assign a) p (suc q)
+    l_bin : {o : Bin} {a b : Expr} {p m q : ℕ}
+        → Lies g a p m
+        → Lies g b m q
+        → At g q (OP o)
+        → Lies g (bin o a b) p (suc q)
+    l_seq : {a b : Expr} {p m q : ℕ}
+        → Lies g a p m
+        → At g m POP
+        → Lies g b (suc m) q
+        → Lies g (seq a b) p q
+    l_input : {p : ℕ} → At g p READ → Lies g input p (suc p)
+    l_show : {a : Expr} {p q : ℕ} → Lies g a p q → At g q SHOW → Lies g (show a) p (suc q)
+    l_throw : {p : ℕ} → At g p THROW → Lies g throw p (suc p)
+    l_catch : {a b : Expr} {p m h q : ℕ}
+        → At g p (MARK h)
+        → Lies g a (suc p) m
+        → At g m (UNMARK q)
+        → Lies g b h q
+        → Lies g (catch a b) p q
+    l_while : {c b : Expr} {p m l q : ℕ}
+        → Lies g c p m
+        → At g m (BRZ q)
+        → Lies g b (suc m) l
+        → At g l (LOOP p)
+        → Lies g (while c b) p q
+    l_call :
+        {f : ℕ} {a : Expr} {p q : ℕ} → Lies g a p q → At g q (CALL f) → Lies g (call f a) p (suc q)
+
+  -- second reading: where the machine stands when the outcome is there
+  pub data Fits : Kont → (g p : ℕ) → List Slot → List Frame → Type 0 where
+    f_top : {g p : ℕ} → At g p RET → Fits top g p [] []
+    f_inside : {K : Kont} {g p g' p' x : ℕ} {s : List Slot} {fs : List Frame}
+        → At g p RET
+        → Fits K g' p' s fs
+        → Fits (inside x K) g p [] (record { fn = g'; at = p'; loc = x; items = s } ∷ fs)
+    f_assign : {K : Kont} {g p : ℕ} {s : List Slot} {fs : List Frame}
+        → At g p STORE
+        → Fits K g (suc p) s fs
+        → Fits (assign1 K) g p s fs
+    f_show : {K : Kont} {g p : ℕ} {s : List Slot} {fs : List Frame}
+        → At g p SHOW
+        → Fits K g (suc p) s fs
+        → Fits (show1 K) g p s fs
+    f_bin2 : {o : Bin} {n : ℕ} {K : Kont} {g p : ℕ} {s : List Slot} {fs : List Frame}
+        → At g p (OP o)
+        → Fits K g (suc p) s fs
+        → Fits (bin2 o n K) g p (val n ∷ s) fs
+    f_bin1 : {o : Bin} {b : Expr} {K : Kont} {g p q : ℕ} {s : List Slot} {fs : List Frame}
+        → Lies g b p q
+        → At g q (OP o)
+        → Fits K g (suc q) s fs
+        → Fits (bin1 o b K) g p s fs
+    f_seq : {b : Expr} {K : Kont} {g p q : ℕ} {s : List Slot} {fs : List Frame}
+        → At g p POP
+        → Lies g b (suc p) q
+        → Fits K g q s fs
+        → Fits (seq1 b K) g p s fs
+    f_catch : {b : Expr} {K : Kont} {g p h q : ℕ} {s : List Slot} {fs : List Frame}
+        → At g p (UNMARK q)
+        → Lies g b h q
+        → Fits K g q s fs
+        → Fits (catch1 b K) g p (han h ∷ s) fs
+    f_loop1 : {c b : Expr} {K : Kont} {g p m l q : ℕ} {s : List Slot} {fs : List Frame}
+        → Lies g c p m
+        → At g m (BRZ q)
+        → Lies g b (suc m) l
+        → At g l (LOOP p)
+        → Fits K g q s fs
+        → Fits (loop1 c b K) g m s fs
+    f_loop2 : {c b : Expr} {K : Kont} {g p m l q : ℕ} {s : List Slot} {fs : List Frame}
+        → Lies g c p m
+        → At g m (BRZ q)
+        → Lies g b (suc m) l
+        → At g l (LOOP p)
+        → Fits K g q s fs
+        → Fits (loop2 c b K) g l s fs
+    f_call : {f : ℕ} {K : Kont} {g p : ℕ} {s : List Slot} {fs : List Frame}
+        → At g p (CALL f)
+        → Fits K g (suc p) s fs
+        → Fits (call1 f K) g p s fs
+
+  mod _ (body : ℕ → Expr) (loaded : (f : ℕ) → (q : ℕ) × Lies f (body f) 0 q × At f q RET) where
+    abbrev land : (g p : ℕ) → List Slot → List Frame → Out → State
+    land g p s fs (x, some n) = on g p x (val n ∷ s) fs
+    land g p s fs (x, none) = failing g x s fs
+
+    -- the relation between a source program and a machine
+    data Rel (i : Unit {0}) (t : Src) (st : State) : Type 0 where
+      starts : (K : Kont) (e : Expr) (g p q x : ℕ) (s : List Slot) (fs : List Frame)
+          → Lies g e p q
+          → Fits K g q s fs
+          → t ≡ bind (src K) (eval e x)
+          → st ≡ on g p x s fs
+          → Rel i t st
+      lands : (K : Kont) (g p : ℕ) (s : List Slot) (fs : List Frame) (r : Out)
+          → Fits K g p s fs
+          → t ≡ src K r
+          → st ≡ land g p s fs r
+          → Rel i t st
+
+    abbrev No : Unit {0} → Unit {0} → Type 0
+    No _ _ = ⊥
+
+    abbrev Ans : Src → State → Type 0
+    Ans t st = Answer No (Machine code) Rel tt (tie body (out t)) st
+
+    -- a machine step before an answer
+    one : {t : Src} (st st' : State)
+        → (Machine code).layer st ≡ (tau, λ _. st')
+        → Ans t st'
+        → Ans t st
+    one st st' e (quiet _ _ _ z _) = absurd z
+    one st st' e (moves t' b i h (c, e', p) r) = moves t' b i h (st', e, more c e' p) r
+    one st st' e (shows s k l b lo h p e' r) = shows s k l b lo h (more st' e p) e' r
+
+    abbrev Good : (Out → Src) → (g p : ℕ) → List Slot → List Frame → Type 0
+    Good κ g p s fs = (r : Out) → Ans (κ r) (land g p s fs r)
+
+    -- what is to be shown of an expression: it answers if what waits for it does
+    abbrev Runs : Expr → Type 0
+    Runs e =
+        (K : Kont) (g p q : ℕ) (s : List Slot) (fs : List Frame)
+        → Lies g e p q
+        → Fits K g q s fs
+        → Good (src K) g q s fs
+        → (x : ℕ) → Ans (bind (src K) (eval e x)) (on g p x s fs)
+
+    -- to look at the first part of an expression
+    pub focus_by : {X : Type 0} (κ : Out → Src) (g : X → Den) (k : X → Src)
+        → ((r : X) → bind κ (g r) ≡ k r)
+        → (t : Tree open_calls X) → bind κ (bind g t) ≡ bind k t
+    focus_by κ g k h t = bind_assoc g κ t ∙ ap (λ f. bind f t) (fun_ext h)
+
+    pub focus : (κ : Out → Src) (k' : ℕ → ℕ → Den) (k : ℕ → ℕ → Src)
+        → ((x n : ℕ) → bind κ (k' x n) ≡ k x n)
+        → (t : Den) → bind κ (bind (onward k') t) ≡ bind (pass κ k) t
+    focus κ k' k h = focus_by κ (onward k') (pass κ k) at
+      where
+        at : (r : Out) → bind κ (onward k' r) ≡ pass κ k r
+        at (x, none) = bind_Ret κ (x, none)
+        at (x, some n) = h x n
+
+    -- the source shows a silent step, and the machine has made one or more
+    abbrev by : {t t' : Src} → t ≡ t' → (st : State) → Ans t' st → Ans t st
+    by e st a = subst (λ t. Ans t st) (sym e) a
+
+    said : (t : Src) (st st' : State)
+        → (Machine code).layer st ≡ (tau, λ _. st')
+        → Rel tt t st'
+        → Ans (Tau t) st
+    said t st st' e r = moves t st' tt (ap (tie body) (out_Tau t)) (st', e, end) r
+
+    -- ── each thing that may wait ──────────────────────────────────────────
+    good_assign : (K : Kont) (g p : ℕ) (s : List Slot) (fs : List Frame)
+        → At g p STORE
+        → Good (src K) g (suc p) s fs
+        → Good (src (assign1 K)) g p s fs
+    good_assign K g p s fs h good (x, none) = good (x, none)
+    good_assign K g p s fs h good (x, some n) =
+        one _ (on g (suc p) n (val n ∷ s) fs) (ap (λ i. act i g p x (val n ∷ s) fs) h)
+          (good (n, some n))
+
+    good_bin2 : (o : Bin) (m : ℕ) (K : Kont) (g p : ℕ) (s : List Slot) (fs : List Frame)
+        → At g p (OP o)
+        → Good (src K) g (suc p) s fs
+        → Good (src (bin2 o m K)) g p (val m ∷ s) fs
+    good_bin2 o m K g p s fs h good (x, none) = one _ (failing g x s fs) refl (good (x, none))
+    good_bin2 o m K g p s fs h good (x, some n) =
+        one _ (on g (suc p) x (val (apply o m n) ∷ s) fs)
+          (ap (λ i. act i g p x (val n ∷ val m ∷ s) fs) h) (good (x, some (apply o m n)))
+
+    good_show : (K : Kont) (g p : ℕ) (s : List Slot) (fs : List Frame)
+        → At g p SHOW
+        → Fits K g (suc p) s fs
+        → Good (src K) g (suc p) s fs
+        → Good (src (show1 K)) g p s fs
+    good_show K g p s fs h fit good (x, none) = good (x, none)
+    good_show K g p s fs h fit good (x, some n) =
+        shows (vis (write n)) _ _ _ tt (ap (tie body) (out_Vis (ev (write n)) _)) end
+          (ap (λ i. act i g p x (val n ∷ s) fs) h)
+          λ _. (tt, lands K g (suc p) s fs (x, some n) fit refl refl)
+
+    good_call : (f : ℕ) (K : Kont) (g p : ℕ) (s : List Slot) (fs : List Frame)
+        → At g p (CALL f)
+        → Fits K g (suc p) s fs
+        → Good (src K) g (suc p) s fs
+        → Good (src (call1 f K)) g p s fs
+    good_call f K g p s fs h fit good (x, none) = good (x, none)
+    good_call f K g p s fs h fit good (x, some n) =
+        shows (vis enter) _ _ _ tt (ap (tie body) (out_Vis (calls f n) _)) end
+          (ap (λ i. act i g p x (val n ∷ s) fs) h)
+          λ _. (tt,
+            starts (inside x K) (body f) f 0 (loaded f).0 n [] _ (loaded f).1
+              (f_inside (loaded f).2 fit) refl refl)
+
+    good_seq : (b : Expr)
+        → Runs b
+        → (K : Kont) (g p q : ℕ) (s : List Slot) (fs : List Frame) → At g p POP
+        → Lies g b (suc p) q
+        → Fits K g q s fs
+        → Good (src K) g q s fs
+        → Good (src (seq1 b K)) g p s fs
+    good_seq b run K g p q s fs h l fit good (x, none) = good (x, none)
+    good_seq b run K g p q s fs h l fit good (x, some n) =
+        one _ (on g (suc p) x s fs) (ap (λ i. act i g p x (val n ∷ s) fs) h)
+          (run K g (suc p) q s fs l fit good x)
+
+    good_bin1 : (o : Bin) (b : Expr)
+        → Runs b
+        → (K : Kont) (g p q : ℕ) (s : List Slot) (fs : List Frame) → Lies g b p q
+        → At g q (OP o)
+        → Fits K g (suc q) s fs
+        → Good (src K) g (suc q) s fs
+        → Good (src (bin1 o b K)) g p s fs
+    good_bin1 o b run K g p q s fs l h fit good (x, none) = good (x, none)
+    good_bin1 o b run K g p q s fs l h fit good (x, some m) =
+        run (bin2 o m K) g p q (val m ∷ s) fs l (f_bin2 h fit) (good_bin2 o m K g q s fs h good) x
+
+    good_catch : (b : Expr)
+        → Runs b
+        → (K : Kont) (g p h q : ℕ) (s : List Slot) (fs : List Frame) → At g p (UNMARK q)
+        → Lies g b h q
+        → Fits K g q s fs
+        → Good (src K) g q s fs
+        → Good (src (catch1 b K)) g p (han h ∷ s) fs
+    good_catch b run K g p h q s fs i l fit good (x, none) =
+        one _ (on g h x s fs) refl (run K g h q s fs l fit good x)
+    good_catch b run K g p h q s fs i l fit good (x, some n) =
+        one _ (on g q x (val n ∷ s) fs) (ap (λ i. act i g p x (val n ∷ han h ∷ s) fs) i)
+          (good (x, some n))
+
+    good_loop2 : (c b : Expr) (K : Kont) (g p m l q : ℕ) (s : List Slot) (fs : List Frame)
+        → Lies g c p m
+        → At g m (BRZ q)
+        → Lies g b (suc m) l
+        → At g l (LOOP p)
+        → Fits K g q s fs
+        → Good (src K) g q s fs
+        → Good (src (loop2 c b K)) g l s fs
+    good_loop2 c b K g p m l q s fs lc i lb j fit good (x, none) = good (x, none)
+    good_loop2 c b K g p m l q s fs lc i lb j fit good (x, some n) =
+        said _ _ (on g p x s fs) (ap (λ i. act i g l x (val n ∷ s) fs) j)
+          (starts K (while c b) g p q x s fs (l_while lc i lb j) fit refl refl)
+
+    good_loop1 : (c b : Expr)
+        → Runs b
+        → (K : Kont) (g p m l q : ℕ) (s : List Slot) (fs : List Frame) → Lies g c p m
+        → At g m (BRZ q)
+        → Lies g b (suc m) l
+        → At g l (LOOP p)
+        → Fits K g q s fs
+        → Good (src K) g q s fs
+        → Good (src (loop1 c b K)) g m s fs
+    good_loop1 c b run K g p m l q s fs lc i lb j fit good (x, none) = good (x, none)
+    good_loop1 c b run K g p m l q s fs lc i lb j fit good (x, some zero) =
+        one _ (on g q x (val 0 ∷ s) fs) (ap (λ i. act i g m x (val 0 ∷ s) fs) i) (good (x, some 0))
+    good_loop1 c b run K g p m l q s fs lc i lb j fit good (x, some (suc n)) =
+        one _ (on g (suc m) x s fs) (ap (λ i. act i g m x (val (suc n) ∷ s) fs) i) (
+          run (loop2 c b K) g (suc m) l s fs lb (f_loop2 lc i lb j fit)
+            (good_loop2 c b K g p m l q s fs lc i lb j fit good) x)
+
+    -- one turn of a loop, seen from what waits for the loop
+    pub unrolled : (c b : Expr) (K : Kont) (x : ℕ)
+        → bind (src K) (eval (while c b) x) ≡ bind (src (loop1 c b K)) (eval c x)
+    unfolding eval
+    unrolled c b K x =
+        ap (bind κ) (iter_once turns x ∙ bind_assoc tests (turn turns) (eval c x))
+        ∙ focus_by κ _ (src (loop1 c b K)) at_test (eval c x)
+      where
+        κ : Out → Src
+        κ = src K
+
+        tests : Out → Tree open_calls (ℕ ⊎ Out)
+        tests = test λ x. eval b x
+
+        turns : ℕ → Tree open_calls (ℕ ⊎ Out)
+        turns x = bind tests (eval c x)
+
+        leaves : (r : Out) → bind κ (bind (turn turns) (Ret (inr r))) ≡ κ r
+        leaves r = ap (bind κ) (bind_Ret _ (inr r)) ∙ bind_Ret κ r
+
+        at_again : (r : Out) → bind κ (bind (turn turns) (again r)) ≡ src (loop2 c b K) r
+        at_again (x, none) = leaves (x, none)
+        at_again (x, some n) = ap (bind κ) (bind_Ret _ (inl x)) ∙ bind_Tau κ _
+
+        at_test : (r : Out) → bind κ (bind (turn turns) (tests r)) ≡ src (loop1 c b K) r
+        at_test (x, none) = leaves (x, none)
+        at_test (x, some zero) = leaves (x, some 0)
+        at_test (x, some (suc _)) =
+            ap (bind κ) (bind_assoc again (turn turns) (eval b x))
+            ∙ focus_by κ _ (src (loop2 c b K)) at_again (eval b x)
+
+    pub rescued : (b : Expr) (K : Kont) (r : Out)
+        → bind (src K) (rescue (λ x. eval b x) r) ≡ src (catch1 b K) r
+    rescued b K (x, none) = refl
+    rescued b K (x, some n) = bind_Ret _ _
+
+    -- ── expressions, by induction on where their code lies ────────────────
+    runs : (e : Expr) (K : Kont) (g p q : ℕ) (s : List Slot) (fs : List Frame)
+        → Lies g e p q
+        → Fits K g q s fs
+        → Good (src K) g q s fs
+        → (x : ℕ) → Ans (bind (src K) (eval e x)) (on g p x s fs)
+    unfolding eval
+    runs (num n) K g p _ s fs (l_num i) fit good x =
+        by (bind_Ret _ _) _
+          (one _ (on g (suc p) x (val n ∷ s) fs) (ap (λ i. act i g p x s fs) i) (good (x, some n)))
+    runs local K g p _ s fs (l_local i) fit good x =
+        by (bind_Ret _ _) _
+          (one _ (on g (suc p) x (val x ∷ s) fs) (ap (λ i. act i g p x s fs) i) (good (x, some x)))
+    runs throw K g p _ s fs (l_throw i) fit good x =
+        by (bind_Ret _ _) _
+          (one _ (failing g x s fs) (ap (λ i. act i g p x s fs) i) (good (x, none)))
+    runs input K g p _ s fs (l_input i) fit good x =
+        by (bind_Vis _ _ _ ∙ ap (Vis (ev read)) (fun_ext λ n. bind_Ret _ _)) _ (
+          shows (vis read) _ _ _ tt (ap (tie body) (out_Vis (ev read) _)) end
+            (ap (λ i. act i g p x s fs) i)
+            λ n. (tt, lands K g (suc p) s fs (x, some n) fit refl refl))
+    runs (assign a) K g p _ s fs (l_assign {q = q} l i) fit good x =
+        by (focus (src K) _ _ (λ _ n. bind_Ret _ _) (eval a x)) _
+          (runs a (assign1 K) g p q s fs l (f_assign i fit) (good_assign K g q s fs i good) x)
+    runs (show a) K g p _ s fs (l_show {q = q} l i) fit good x =
+        by
+          (focus (src K) _ _
+            (λ x n. bind_Vis _ _ _ ∙ ap (Vis (ev (write n))) (fun_ext λ _. bind_Ret _ _))
+            (eval a x))
+          _ (runs a (show1 K) g p q s fs l (f_show i fit) (good_show K g q s fs i fit good) x)
+    runs (call f a) K g p _ s fs (l_call {q = q} l i) fit good x =
+        by
+          (focus (src K) _ _
+            (λ x n. bind_Vis _ _ _ ∙ ap (Vis (calls f n)) (fun_ext λ r. bind_Ret _ _)) (eval a x))
+          _ (runs a (call1 f K) g p q s fs l (f_call i fit) (good_call f K g q s fs i fit good) x)
+    runs (seq a b) K g p q s fs (l_seq {m = m} l i l') fit good x =
+        by (focus (src K) _ _ (λ x n. refl) (eval a x)) _ (
+          runs a (seq1 b K) g p m s fs l (f_seq i l' fit)
+            (good_seq b (runs b) K g m q s fs i l' fit good) x)
+    runs (bin o a b) K g p _ s fs (l_bin {m = m} {q = q} l l' i) fit good x =
+        by
+          (focus (src K) _ _ (λ x n. focus (src K) _ _ (λ x n. bind_Ret _ _) (eval b x)) (eval a x))
+          _
+          (runs a (bin1 o b K) g p m s fs l (f_bin1 l' i fit)
+            (good_bin1 o b (runs b) K g m q s fs l' i fit good) x)
+    runs (catch a b) K g p q s fs (l_catch {m = m} {h = h} i l j l') fit good x =
+        by (focus_by (src K) _ (src (catch1 b K)) (rescued b K) (eval a x)) _ (
+          one _ (on g (suc p) x (han h ∷ s) fs) (ap (λ i. act i g p x s fs) i) (
+            runs a (catch1 b K) g (suc p) m (han h ∷ s) fs l (f_catch j l' fit)
+              (good_catch b (runs b) K g m h q s fs j l' fit good) x))
+    runs (while c b) K g p q s fs (l_while {m = m} {l = l} lc i lb j) fit good x =
+        by (unrolled c b K x) _ (
+          runs c (loop1 c b K) g p m s fs lc (f_loop1 lc i lb j fit)
+            (good_loop1 c b (runs b) K g p m l q s fs lc i lb j fit good) x)
+
+    good_top : (g p : ℕ) → At g p RET → Good (src top) g p [] []
+    good_top g p i (x, none) =
+        shows (ret uncaught) _ _ _ tt (ap (tie body) (out_Ret _)) end refl λ z. absurd z
+    good_top g p i (x, some n) =
+        shows (ret (value n)) _ _ _ tt (ap (tie body) (out_Ret _)) end
+          (ap (λ i. act i g p x [ val n ] []) i) λ z. absurd z
+
+    good_inside : (x : ℕ) (K : Kont) (g p g' p' : ℕ) (s : List Slot) (fs : List Frame)
+        → At g p RET
+        → Fits K g' p' s fs
+        → Good (src (inside x K)) g p [] (record { fn = g'; at = p'; loc = x; items = s } ∷ fs)
+    good_inside y K g p g' p' s fs i fit (x, none) =
+        shows (vis leave) _ _ _ tt (ap (tie body) (out_Vis (ev leave) _)) end refl
+          λ _. (tt, lands K g' p' s fs (y, none) fit refl refl)
+    good_inside y K g p g' p' s fs i fit (x, some n) =
+        shows (vis leave) _ _ _ tt (ap (tie body) (out_Vis (ev leave) _)) end
+          (ap (λ i. act i g p x [ val n ] (record { fn = g'; at = p'; loc = y; items = s } ∷ fs)) i)
+          λ _. (tt, lands K g' p' s fs (y, some n) fit refl refl)
+
+    -- ── what waits, by induction on where it lies on the machine's stack ───
+    goods : (K : Kont) (g p : ℕ) (s : List Slot) (fs : List Frame)
+        → Fits K g p s fs
+        → Good (src K) g p s fs
+    goods _ g p _ _ (f_top i) = good_top g p i
+    goods _ g p _ _ (f_inside {K = K} {g' = g'} {p' = p'} {x = x} {s = s} {fs = fs} i fit) =
+        good_inside x K g p g' p' s fs i fit
+    goods _ g p s fs (f_assign {K = K} i fit) =
+        good_assign K g p s fs i (goods K g (suc p) s fs fit)
+    goods _ g p s fs (f_show {K = K} i fit) =
+        good_show K g p s fs i fit (goods K g (suc p) s fs fit)
+    goods _ g p _ fs (f_bin2 {o = o} {n = n} {K = K} {s = s} i fit) =
+        good_bin2 o n K g p s fs i (goods K g (suc p) s fs fit)
+    goods _ g p s fs (f_bin1 {o = o} {b = b} {K = K} {q = q} l i fit) =
+        good_bin1 o b (runs b) K g p q s fs l i fit (goods K g (suc q) s fs fit)
+    goods _ g p s fs (f_seq {b = b} {K = K} {q = q} i l fit) =
+        good_seq b (runs b) K g p q s fs i l fit (goods K g q s fs fit)
+    goods _ g p _ fs (f_catch {b = b} {K = K} {h = h} {q = q} {s = s} i l fit) =
+        good_catch b (runs b) K g p h q s fs i l fit (goods K g q s fs fit)
+    goods _ g m s fs (f_loop1 {c = c} {b = b} {K = K} {p = p} {l = l} {q = q} lc i lb j fit) =
+        good_loop1 c b (runs b) K g p m l q s fs lc i lb j fit (goods K g q s fs fit)
+    goods _ g l s fs (f_loop2 {c = c} {b = b} {K = K} {p = p} {m = m} {q = q} lc i lb j fit) =
+        good_loop2 c b K g p m l q s fs lc i lb j fit (goods K g q s fs fit)
+    goods _ g p s fs (f_call {f = f} {K = K} i fit) =
+        good_call f K g p s fs i fit (goods K g (suc p) s fs fit)
+
+    answers : (i : Unit {0}) (t : Src) (st : State) → Rel i t st → Ans t st
+    answers _ t st (starts K e g p q x s fs l fit e₁ e₂) =
+        subst (λ t. Ans t st) (sym e₁)
+          (subst (Ans _) (sym e₂) (runs e K g p q s fs l fit (goods K g q s fs fit) x))
+    answers _ t st (lands K g p s fs r fit e₁ e₂) =
+        subst (λ t. Ans t st) (sym e₁) (subst (Ans _) (sym e₂) (goods K g p s fs fit r))
+
+    pub simulation : Sim (Source body) (Machine code)
+    simulation = record {
+      Ix = Unit {0};
+      lt = No;
+      wf = record { apply = λ i. Acc.intro i λ _ z. absurd z };
+      rel = Rel;
+      answer = answers;
+    }
+
+    -- the theorem, for any code in which the functions' bodies lie as they should
+    pub correct_loaded : (f n : ℕ) → meaning body f n ≈ behave (Machine code) (on f 0 n [] [])
+    unfolding meaning simulation
+    correct_loaded f n =
+        sound simulation tt _ _
+          (starts top (body f) f 0 (loaded f).0 n [] [] (loaded f).1 (f_top (loaded f).2) refl refl)

@@ -1,0 +1,109 @@
+-- A compiler calculated from its semantics, after Bahr and Hutton: arithmetic with a throw and a handler.
+-- The code is indexed by the shape of the stack it expects, so `exec` is total and structural.
+from Prim.Native.Nat use ℕ, ◌+◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+pub data Expr : Type 0 where
+  num : ℕ → Expr
+  plus : Expr → Expr → Expr
+  throw : Expr
+  catch : Expr → Expr → Expr
+
+abbrev pub maybe : {X Y : Type 0} → Y → (X → Y) → Option X → Y
+maybe d f none = d
+maybe d f (some x) = f x
+
+unfoldable pub eval : Expr → Option ℕ
+eval (num n) = some n
+eval (plus a b) = maybe none (λ x. maybe none (λ y. some (x + y)) (eval b)) (eval a)
+eval throw = none
+eval (catch a h) = maybe (eval h) (λ x. some x) (eval a)
+
+-- what lies on the stack: values and handlers
+pub data Slot : Type 0 where
+  value : Slot
+  handler : Slot
+
+abbrev pub Answer : Type 0
+Answer = Option ℕ
+
+abbrev pub Stack : List Slot → Type 0
+Stack [] = Unit {0}
+Stack (value ∷ t) = ℕ × Stack t
+Stack (handler ∷ t) = (Stack t → Answer) × Stack t
+
+pub data Code : List Slot → Type 0 where
+  HALT : Code [ value ]
+  PUSH : {t : List Slot} → ℕ → Code (value ∷ t) → Code t
+  ADD : {t : List Slot} → Code (value ∷ t) → Code (value ∷ value ∷ t)
+  THROW : {t : List Slot} → Code t
+  MARK : {t : List Slot} → Code t → Code (handler ∷ t) → Code t
+  UNMARK : {t : List Slot} → Code (value ∷ t) → Code (value ∷ handler ∷ t)
+
+pub fail : (t : List Slot) → Stack t → Answer
+fail [] _ = none
+fail (value ∷ t) s = fail t s.1
+fail (handler ∷ t) s = s.0 s.1
+
+pub exec : {t : List Slot} → Code t → Stack t → Answer
+exec HALT s = some s.0
+exec (PUSH n c) s = exec c (n, s)
+exec (ADD c) s = exec c (s.1.0 + s.0, s.1.1)
+exec {t} THROW s = fail t s
+exec (MARK h c) s = exec c (exec h, s)
+exec (UNMARK c) s = exec c (s.0, s.1.1)
+
+pub comp : {t : List Slot} → Expr → Code (value ∷ t) → Code t
+comp (num n) c = PUSH n c
+comp (plus a b) c = comp a (comp b (ADD c))
+comp throw c = THROW
+comp (catch a h) c = MARK (comp h c) (comp a (UNMARK c))
+
+-- the whole specification: code for `e` does what `eval e` says, then goes on
+abbrev Spec : {t : List Slot} → Expr → Code (value ∷ t) → Stack t → Type 0
+Spec {t} e c s = exec (comp e c) s ≡ maybe (fail t s) (λ n. exec c (n, s)) (eval e)
+
+pub correct : {t : List Slot} (e : Expr) (c : Code (value ∷ t)) (s : Stack t) → Spec e c s
+unfolding eval exec comp fail
+correct (num n) c s = refl
+correct throw c s = refl
+correct {t} (plus a b) c s =
+    grind (correct a (comp b (ADD c)) s, λ (x : ℕ). correct b (ADD c) (x, s))
+correct {t} (catch a h) c s = grind (correct a (UNMARK c) (exec (comp h c), s), correct h c s)
+
+-- the same without `grind`, to see what it saves: two case splits, each a helper that carries its hypothesis
+pub correct' : {t : List Slot} (e : Expr) (c : Code (value ∷ t)) (s : Stack t) → Spec e c s
+unfolding eval exec comp fail
+correct' (num n) c s = refl
+correct' throw c s = refl
+correct' {t} (plus a b) c s =
+    correct' a (comp b (ADD c)) s ∙ on_a (eval a) λ x. correct' b (ADD c) (x, s)
+  where
+    on_b : (x : ℕ) (q : Option ℕ)
+        → maybe (fail t s) (λ y. exec c (x + y, s)) q
+          ≡ maybe (fail t s) (λ n. exec c (n, s)) (maybe none (λ y. some (x + y)) q)
+    on_b x none = refl
+    on_b x (some y) = refl
+
+    on_a : (r : Option ℕ)
+        → ((x : ℕ)
+            → exec (comp b (ADD c)) (x, s) ≡ maybe (fail t s) (λ y. exec c (x + y, s)) (eval b))
+        → maybe (fail t s) (λ x. exec (comp b (ADD c)) (x, s)) r
+          ≡ maybe
+              (fail t s)
+              (λ n. exec c (n, s))
+              (maybe none (λ x. maybe none (λ y. some (x + y)) (eval b)) r)
+    on_a none h = refl
+    on_a (some x) h = h x ∙ on_b x (eval b)
+correct' {t} (catch a h) c s =
+    correct' a (UNMARK c) (exec (comp h c), s) ∙ on (correct' h c s) (eval a)
+  where
+    on :
+        Spec h c s
+        → (r : Option ℕ)
+        → maybe (exec (comp h c) s) (λ n. exec c (n, s)) r
+          ≡ maybe (fail t s) (λ n. exec c (n, s)) (maybe (eval h) (λ x. some x) r)
+    on ih none = ih
+    on ih (some x) = refl

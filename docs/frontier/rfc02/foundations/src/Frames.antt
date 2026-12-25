@@ -1,0 +1,217 @@
+-- A stack of frames in two forms: a list of lists, and one array with the frames' lengths and a proof that they fit.
+-- The two are equivalent, so equal as types, and a law is carried from one to the other three ways.
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from native.List use
+    drop, drop_left, length, length-append, length-drop, length-take_of_le, take, take-append-drop,
+    take_left
+from native.Nat use ℕ_set
+from std.Equiv use Iso, iso_to_equiv, ◌≃◌
+from std.HLevel use prop→path_p
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use PathP, ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Univalence use ua
+
+-- what the machine does with its frames
+pub record Ops (A X : Type 0) : Type 0 where
+  pub enter : X → X
+  pub put : A → X → X
+  pub leave : X → X
+
+mod _ {A : Type 0} where
+  abbrev pub total : List ℕ → ℕ
+  total [] = 0
+  total (n ∷ ns) = n + total ns
+
+  pub record Flat : Type 0 where
+    pub items : List A
+    pub sizes : List ℕ
+    pub fits : total sizes ≡ length items
+
+  pub flat_eq : (f g : Flat) → f.items ≡ g.items → f.sizes ≡ g.sizes → f ≡ g
+  flat_eq f g p q = λ i. record {
+    items = p i;
+    sizes = q i;
+    fits = prop→path_p (λ i. total (q i) ≡ length (p i)) (ℕ_set _ _) f.fits g.fits i;
+  }
+
+  -- ── the equivalence ───────────────────────────────────────────────────
+  abbrev join : List (List A) → List A
+  join [] = []
+  join (f ∷ fs) = f ++ join fs
+
+  abbrev sizes_of : List (List A) → List ℕ
+  sizes_of [] = []
+  sizes_of (f ∷ fs) = length f ∷ sizes_of fs
+
+  pub joined : (fs : List (List A)) → total (sizes_of fs) ≡ length (join fs)
+  joined [] = refl
+  joined (f ∷ fs) = ap (λ n. length f + n) (joined fs) ∙ sym (length-append f (join fs))
+
+  abbrev pub flat : List (List A) → Flat
+  flat fs = record { items = join fs; sizes = sizes_of fs; fits = joined fs }
+
+  abbrev split : List ℕ → List A → List (List A)
+  split [] xs = []
+  split (n ∷ ns) xs = take n xs ∷ split ns (drop n xs)
+
+  abbrev pub nested : Flat → List (List A)
+  nested f = split f.sizes f.items
+
+  pub split_join : (fs : List (List A)) → split (sizes_of fs) (join fs) ≡ fs
+  split_join [] = refl
+  split_join (f ∷ fs) = rw (take_left f (join fs), drop_left f (join fs), split_join fs) refl
+
+  pub rest_fits :
+      (n : ℕ) (ns : List ℕ) (xs : List A) → n + total ns ≡ length xs → total ns ≡ length (drop n xs)
+  rest_fits n ns xs e = omega (length-drop n xs, e)
+
+  pub join_split : (ns : List ℕ) (xs : List A) → total ns ≡ length xs → join (split ns xs) ≡ xs
+  join_split [] [] e = refl
+  join_split [] (x ∷ xs) e = absurd omega
+  join_split (n ∷ ns) xs e =
+      rw (join_split ns (drop n xs) (rest_fits n ns xs e)) (take-append-drop n xs)
+
+  pub sizes_split : (ns : List ℕ) (xs : List A) → total ns ≡ length xs → sizes_of (split ns xs) ≡ ns
+  sizes_split [] xs e = refl
+  sizes_split (n ∷ ns) xs e =
+      rw (length-take_of_le n xs omega, sizes_split ns (drop n xs) (rest_fits n ns xs e)) refl
+
+  abbrev pub frames : Iso (List (List A)) Flat
+  frames = record {
+    fun = flat;
+    inv = nested;
+    rinv =
+        λ f. flat_eq _ _ (join_split f.sizes f.items f.fits) (sizes_split f.sizes f.items f.fits);
+    linv = split_join;
+  }
+
+  -- ── the operations, on each side as one would write them ──────────────
+  abbrev pub list_ops : Ops A (List (List A))
+  list_ops = record {
+    enter = λ fs. [] ∷ fs;
+    put = λ a. elim [ [] ↦ [] | f ∷ fs ↦ (a ∷ f) ∷ fs ];
+    leave = elim [ [] ↦ [] | _ ∷ fs ↦ fs ];
+  }
+
+  abbrev flat_put : A → Flat → Flat
+  flat_put a (record { items = xs; sizes = []; fits = e }) = record {
+    items = xs;
+    sizes = [];
+    fits = e;
+  }
+  flat_put a (record { items = xs; sizes = n ∷ ns; fits = e }) = record {
+    items = a ∷ xs;
+    sizes = suc n ∷ ns;
+    fits = omega e;
+  }
+
+  abbrev flat_leave : Flat → Flat
+  flat_leave (record { items = xs; sizes = []; fits = e }) = record {
+    items = xs;
+    sizes = [];
+    fits = e;
+  }
+  flat_leave (record { items = xs; sizes = n ∷ ns; fits = e }) = record {
+    items = drop n xs;
+    sizes = ns;
+    fits = rest_fits n ns xs e;
+  }
+
+  abbrev pub flat_ops : Ops A Flat
+  flat_ops = record {
+    enter = λ f. record { items = f.items; sizes = 0 ∷ f.sizes; fits = omega f.fits };
+    put = flat_put;
+    leave = flat_leave;
+  }
+
+  -- `flat` commutes with each: one square an operation
+  pub enter_flat : (fs : List (List A)) → flat (list_ops.enter fs) ≡ flat_ops.enter (flat fs)
+  enter_flat fs = flat_eq _ _ refl refl
+
+  pub put_flat : (a : A) (fs : List (List A)) → flat (list_ops.put a fs) ≡ flat_ops.put a (flat fs)
+  put_flat a [] = flat_eq _ _ refl refl
+  put_flat a (f ∷ fs) = flat_eq _ _ refl refl
+
+  pub leave_flat : (fs : List (List A)) → flat (list_ops.leave fs) ≡ flat_ops.leave (flat fs)
+  leave_flat [] = flat_eq _ _ refl refl
+  leave_flat (f ∷ fs) = flat_eq _ _ (sym (drop_left f (join fs))) refl
+
+-- ── a unary operation over `ua e`, which the library has for binary ones only ─
+unfoldable pub ua_op₁ : {X Y : Type 0} (e : X ≃ Y) {f : X → X} {g : Y → Y}
+    → ((x : X) → e.0 (f x) ≡ g (e.0 x))
+    → PathP (λ i. ua e i → ua e i) f g
+ua_op₁ e {f = f} {g = g} h =
+    λ i a. vin i (f a) (hcom 1 0 (g (vproj i a e)) [ i = 0 ↦ j. h a j | i = 1 ↦ _. g a ])
+
+mod _ {A : Type 0} where
+  abbrev e : List (List A) ≃ Flat {A = A}
+  e = iso_to_equiv frames
+
+  -- the two implementations are EQUAL, operations and all
+  unfoldable pub same_ops :
+      ◌≡◌ {A = (X : Type 0) × Ops A X} (List (List A), list_ops) (Flat {A = A}, flat_ops)
+  same_ops = λ i. (ua e i,
+      record {
+        enter = ua_op₁ e {f = list_ops.enter} {g = flat_ops.enter} enter_flat i;
+        put = λ a. ua_op₁ e {f = list_ops.put a} {g = flat_ops.put a} (put_flat a) i;
+        leave = ua_op₁ e {f = list_ops.leave} {g = flat_ops.leave} leave_flat i;
+      })
+
+  -- a law of the operations, of any implementation
+  abbrev pub Undo : (X : Type 0) × Ops A X → Type 0
+  Undo S = (a b : A) (s : S.0) → S.1.leave (S.1.put b (S.1.put a (S.1.enter s))) ≡ s
+
+  pub undo_list : Undo (List (List A), list_ops)
+  undo_list a b s = refl
+
+  -- 1. by the path: any law at all, in one line, with nothing to prove about it
+  pub undo_flat : Undo (Flat {A = A}, flat_ops)
+  undo_flat = subst Undo same_ops undo_list
+
+  -- 2. by hand on the array: what the path saves
+  pub undo_flat_direct : Undo (Flat {A = A}, flat_ops)
+  undo_flat_direct a b s = flat_eq _ _ refl refl
+
+  -- 3. by the squares alone, without univalence: go through the list and back
+  pub undo_flat_squares : Undo (Flat {A = A}, flat_ops)
+  undo_flat_squares a b s =
+      subst (λ s. flat_ops.leave (flat_ops.put b (flat_ops.put a (flat_ops.enter s))) ≡ s)
+        (frames.rinv s)
+        (ap (λ s. flat_ops.leave (flat_ops.put b (flat_ops.put a s))) (sym (enter_flat fs))
+          ∙ ap (λ s. flat_ops.leave (flat_ops.put b s)) (sym (put_flat a ([] ∷ fs)))
+          ∙ ap flat_ops.leave (sym (put_flat b ([ a ] ∷ fs)))
+          ∙ sym (leave_flat ([ b, a ] ∷ fs)))
+    where
+      fs : List (List A)
+      fs = nested s
+
+  -- a law with an induction in it, once for lists, and for the array by the same line as before
+  abbrev pub puts : (S : (X : Type 0) × Ops A X) → List A → S.0 → S.0
+  puts S [] s = s
+  puts S (a ∷ xs) s = puts S xs (S.1.put a s)
+
+  abbrev pub UndoAll : (X : Type 0) × Ops A X → Type 0
+  UndoAll S = (xs : List A) (s : S.0) → S.1.leave (puts S xs (S.1.enter s)) ≡ s
+
+  undo_all_from : (xs f : List A) (s : List (List A))
+      → list_ops.leave (puts (List (List A), list_ops) xs (f ∷ s)) ≡ s
+  undo_all_from [] f s = refl
+  undo_all_from (a ∷ xs) f s = undo_all_from xs (a ∷ f) s
+
+  pub undo_all_list : UndoAll (List (List A), list_ops)
+  undo_all_list xs s = undo_all_from xs [] s
+
+  pub undo_all_flat : UndoAll (Flat {A = A}, flat_ops)
+  undo_all_flat = subst UndoAll same_ops undo_all_list
+
+-- ── does it compute? ────────────────────────────────────────────────────
+abbrev sample : Flat {A = ℕ}
+sample = record { items = [ 7, 8, 9 ]; sizes = [ 2, 1 ]; fits = refl }
+
+-- the operation carried along the path, against the one written by hand
+abbrev pub carried : Ops ℕ (Flat {A = ℕ})
+carried = coe 0 1 (i. Ops ℕ (same_ops {A = ℕ} i).0) list_ops
+
+carried_items : (carried.put 6 sample).items ≡ [ 6, 7, 8, 9 ]
+unfolding same_ops ua_op₁
+carried_items = refl

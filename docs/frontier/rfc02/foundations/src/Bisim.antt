@@ -1,0 +1,142 @@
+-- Strong bisimilarity of trees, and that it is equality.
+from Prim.Native.Nat use ℕ
+from foundations.Itree use
+    Layer, Pos, Shape, Sig, Tree, out, out_unfold, over, unfold_tree, unfold_unique, vis
+from std.Bool use Bool, cond, false, true
+from std.HLevel use collapsible→set
+use std.M
+use std.M.Indexed
+from std.Path use ap, refl, subst, subst_refl, sym, ◌≡◌
+from std.Univalence use iso_to_path
+
+mod _ {E : Sig} {R : Type 0} where
+  -- two layers with one shape, and children that X relates at every position
+  abbrev pub Same :
+      (Tree E R → Tree E R → Type 0) → Layer E R (Tree E R) → Layer E R (Tree E R) → Type 0
+  Same X l m = (e : l.0 ≡ m.0) × ((p : Pos l.0) → X (l.1 p) (m.1 (subst Pos e p)))
+
+  pub same_shape : (X : Tree E R → Tree E R → Type 0) (s : Shape E R) (k l : Pos s → Tree E R)
+      → ((p : Pos s) → X (k p) (l p))
+      → Same X (s, k) (s, l)
+  same_shape X s k l h = (refl,
+      λ p. subst (λ q. X (k p) (l q)) (sym (subst_refl (Pos {E = E} {R = R}) {x = s} p)) (h p))
+
+  -- the way to use coinduction: a relation that is kept by one layer lies inside equality
+  pub bisim : (X : Tree E R → Tree E R → Type 0)
+      → ((a b : Tree E R) → X a b → Same X (out a) (out b))
+      → (a b : Tree E R) → X a b
+      → a ≡ b
+  bisim X step = std.M.coind (Shape E R) Pos X α (λ _. refl) square
+    where
+      Pair : Type 0
+      Pair = (a : Tree E R) × (b : Tree E R) × X a b
+
+      α : Pair → Layer E R Pair
+      α t =
+          let s = step t.0 t.1 t.2 in
+          ((out t.0).0, λ p. ((out t.0).1 p, (out t.1).1 (subst Pos s.0 p), s.1 p))
+
+      flat : (l : Layer E R (Tree E R)) (s : Shape E R) (e : s ≡ l.0)
+          → l ≡ (s, λ p. l.1 (subst Pos e p))
+      flat l s e = sym λ i. (e i, λ p. l.1 (coe i 1 (j. Pos (e j)) p))
+
+      square : (t : Pair) → out t.1 ≡ over (λ u. u.1) (α t)
+      square t = flat (out t.1) (out t.0).0 (step t.0 t.1 t.2).0
+
+  -- the largest such relation, as a type of its own
+  abbrev pub Bisim : Tree E R → Tree E R → Type 0
+  Bisim a b =
+      std.M.Indexed.M {I = Tree E R × Tree E R} (λ i. (out i.0).0 ≡ (out i.1).0)
+        (λ i _. Pos (out i.0).0) (λ i e p. ((out i.0).1 p, (out i.1).1 (subst Pos e p))) (a, b)
+
+  pub bisim_to_path : (a b : Tree E R) → Bisim a b → a ≡ b
+  bisim_to_path = bisim Bisim λ a b d. std.M.Indexed.out _ _ _ (a, b) d
+
+  pub path_to_bisim : (a b : Tree E R) → a ≡ b → Bisim a b
+  path_to_bisim a b =
+      std.M.Indexed.corec _ _ _ {C = λ i. i.0 ≡ i.1}
+        (λ i e. (ap (λ t. (out t).0) e, λ p j. (out (e j)).1 (coe 0 j (j. Pos (out (e j)).0) p)))
+        (a, b)
+
+  -- where shapes have no higher structure, bisimilarity is a proposition, trees are a set, and the two are one type
+  mod _ (shapes : IsSet (Shape E R)) where
+    pub Bisim_prop : (a b : Tree E R) → IsProp (Bisim a b)
+    Bisim_prop a b = std.M.Indexed.M-prop _ _ _ (λ i. shapes (out i.0).0 (out i.1).0) (a, b)
+
+    pub Tree_set : IsSet (Tree E R)
+    Tree_set =
+        collapsible→set (λ a b p. bisim_to_path a b (path_to_bisim a b p))
+          λ a b p q.
+            ap (bisim_to_path a b) (Bisim_prop a b (path_to_bisim a b p) (path_to_bisim a b q))
+
+    pub Bisim_is_path : (a b : Tree E R) → Bisim a b ≡ (a ≡ b)
+    Bisim_is_path a b = iso_to_path (record {
+      fun = bisim_to_path a b;
+      inv = path_to_bisim a b;
+      rinv = λ p. Tree_set a b _ _;
+      linv = λ d. Bisim_prop a b _ _;
+    })
+
+-- ── An infinite interaction, and one bisimulation by hand ───────────────
+pub data Io : Type 0 where
+  read : Io
+  write : ℕ → Io
+
+abbrev pub io : Sig
+io = record { Op = Io; Reply = elim [ read ↦ ℕ | write _ ↦ Unit {0} ] }
+
+-- `echo` reads and writes for ever. Its state is what it holds.
+pub data Echo : Type 0 where
+  waits : Echo
+  holds : ℕ → Echo
+
+abbrev pub echo_step : Echo → Layer io ⊥ Echo
+echo_step waits = (vis read, λ n. holds n)
+echo_step (holds n) = (vis (write n), λ _. waits)
+
+unfoldable pub echo : Tree io ⊥
+echo = unfold_tree echo_step waits
+
+-- the same, unrolled once: four states
+pub data Twice : Type 0 where
+  waits' : Bool → Twice
+  holds' : Bool → ℕ → Twice
+
+abbrev pub twice_step : Twice → Layer io ⊥ Twice
+twice_step (waits' b) = (vis read, λ n. holds' b n)
+twice_step (holds' b n) = (vis (write n), λ _. waits' (cond b false true))
+
+unfoldable pub twice : Tree io ⊥
+twice = unfold_tree twice_step (waits' false)
+
+-- by uniqueness: forgetting the bit is a map of coalgebras
+pub echo_twice : echo ≡ twice
+unfolding echo twice
+echo_twice = unfold_unique twice_step (λ s. unfold_tree echo_step (forget s)) kept (waits' false)
+  where
+    forget : Twice → Echo
+    forget (waits' _) = waits
+    forget (holds' _ n) = holds n
+
+    kept : (s : Twice)
+        → out (unfold_tree echo_step (forget s))
+          ≡ over (λ s. unfold_tree echo_step (forget s)) (twice_step s)
+    kept (waits' b) = out_unfold echo_step waits
+    kept (holds' b n) = out_unfold echo_step (holds n)
+
+-- by a relation: what a user of Coq would write
+pub data Alike : Tree io ⊥ → Tree io ⊥ → Type 0 where
+  at_wait : (b : Bool) → Alike (unfold_tree echo_step waits) (unfold_tree twice_step (waits' b))
+  at_hold : (b : Bool) (n : ℕ)
+      → Alike (unfold_tree echo_step (holds n)) (unfold_tree twice_step (holds' b n))
+
+pub echo_twice' : echo ≡ twice
+unfolding echo twice
+echo_twice' = bisim Alike step _ _ (at_wait false)
+  where
+    step : (a b : Tree io ⊥) → Alike a b → Same Alike (out a) (out b)
+    step _ _ (at_wait b) =
+        rw (out_unfold echo_step waits, out_unfold twice_step (waits' b)) (refl, λ n. at_hold b n)
+    step _ _ (at_hold b n) =
+        rw (out_unfold echo_step (holds n), out_unfold twice_step (holds' b n))
+          (refl, λ _. at_wait (cond b false true))

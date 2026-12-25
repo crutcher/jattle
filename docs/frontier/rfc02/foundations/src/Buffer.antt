@@ -1,0 +1,101 @@
+-- A stack in an array with unused room above the top. Not equivalent to a list: two arrays may differ in what lies above.
+-- Its quotient by the view is.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌≤◌
+from native.List use
+    drop, length, length-append, length-take_of_le, take, take-length, take-take, take_left
+from native.Nat use min-eq_left
+from std.Equiv use Iso
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Quot use Quot, Quot-set, ind, mk, sound
+from std.Quot.Lemmas use Kernel, kernel_lift, kernel_map, kernel_map-injective
+from std.Univalence use iso_to_path
+
+mod _ {A : Type 0} where
+  pub record Buffer : Type 0 where
+    pub store : List A
+    pub top : ℕ
+    pub fits : top ≤ length store
+
+  -- the stack that a buffer stands for, its top at the end
+  abbrev pub view : Buffer → List A
+  view b = take b.top b.store
+
+  view_length : (b : Buffer) → length (view b) ≡ b.top
+  view_length b = length-take_of_le b.top b.store b.fits
+
+  -- write above the top; what lay there is lost, what lies beyond stays
+  pub push : A → Buffer → Buffer
+  push a b = record {
+    store = view b ++ a ∷ drop (suc b.top) b.store;
+    top = suc b.top;
+    fits = omega (length-append (view b) (a ∷ drop (suc b.top) b.store), view_length b);
+  }
+
+  pub push_view : (a : A) (b : Buffer) → view (push a b) ≡ view b ++ [ a ]
+  unfolding push
+  push_view a b = go b.top (view b) (view_length b) (drop (suc b.top) b.store)
+    where
+      go : (n : ℕ) (xs : List A)
+          → length xs ≡ n
+          → (rest : List A) → take (suc n) (xs ++ a ∷ rest) ≡ xs ++ [ a ]
+      go zero [] e rest = refl
+      go zero (x ∷ xs) e rest = absurd omega
+      go (suc n) [] e rest = absurd omega
+      go (suc n) (x ∷ xs) e rest = ap (λ ys. x ∷ ys) (go n xs omega rest)
+
+  pub pop : Buffer → Buffer
+  pop b = record { store = b.store; top = b.top - 1; fits = omega b.fits }
+
+  -- the refinement style: one square an operation, and laws are read off through the view
+  pub pop_push : (a : A) (b : Buffer) → view (pop (push a b)) ≡ view b
+  unfolding pop push
+  pop_push a b =
+      ap (λ n. take n (view b ++ a ∷ drop (suc b.top) b.store)) (omega (view_length b))
+      ∙ take_left (view b) (a ∷ drop (suc b.top) b.store)
+
+  -- the quotient style: buffers that look alike are equal
+  abbrev pub Stack : Type 0
+  Stack = Quot (Kernel view)
+
+  mod _ (elements : IsSet (List A)) where
+    pub stack_is_list : Iso Stack (List A)
+    unfolding kernel_map
+    stack_is_list = record {
+      fun = kernel_map elements view;
+      inv = λ xs. mk (full xs);
+      rinv = λ xs. full_view xs;
+      linv = λ q. kernel_map-injective elements view _ _ (full_view _);
+    }
+      where
+        full : List A → Buffer
+        full xs = record { store = xs; top = length xs; fits = omega }
+
+        full_view : (xs : List A) → take (length xs) xs ≡ xs
+        full_view = take-length
+
+    -- a true equation between types, though no buffer is a list
+    pub stack_path : Stack ≡ List A
+    stack_path = iso_to_path stack_is_list
+
+  init : List A → List A
+  init xs = take (length xs - 1) xs
+
+  pop_view : (b : Buffer) → view (pop b) ≡ init (view b)
+  unfolding pop init
+  pop_view b = sym (
+      ap (λ n. take (n - 1) (view b)) (view_length b)
+      ∙ take-take (b.top - 1) b.top b.store
+      ∙ ap (λ n. take n b.store) (min-eq_left omega))
+
+  -- each operation comes down by the square that the refinement style needs too
+  pub pushed : A → Stack → Stack
+  pushed a = kernel_lift view view (push a) (λ xs. xs ++ [ a ]) (push_view a)
+
+  pub popped : Stack → Stack
+  popped = kernel_lift view view pop init pop_view
+
+  -- and the law is then an equation, to rewrite with under anything
+  pub popped_pushed : (a : A) (s : Stack) → popped (pushed a s) ≡ s
+  unfolding popped pushed kernel_lift Kernel
+  popped_pushed a = ind (λ s. Quot-set _ _) λ b. sound (pop_push a b)
