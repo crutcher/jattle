@@ -1,0 +1,90 @@
+//! `embed` and `erase` on hand-built code: the round trip gives the code back, and `embed`'s statements
+//! are each `Julia` of lowering's, in place. `xir/laws` runs the same round trip on lowered programs.
+
+use super::{embed, erase, XCode, XStmt};
+use base::values::Value;
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+use ir::{well_formed, CodeInfo, Module, Operand, Rhs, Stmt, Target};
+
+fn name(b: u8) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.push(b);
+    v
+}
+
+/// `x = 1; if x < 2; x = x + 1; end; return x`, as Julia lowers it (slot 1 is `x`): 8 statements.
+fn branchy() -> Vec<Stmt> {
+    let mut s = Vec::new();
+    s.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(Operand::Literal(Value::Int(1)))));
+    s.push(Stmt::Atom(Operand::Slot(1)));
+    let mut lt = Vec::new();
+    lt.push(Operand::Global(Module::Base, name(b'<')));
+    lt.push(Operand::Ssa(2));
+    lt.push(Operand::Literal(Value::Int(2)));
+    s.push(Stmt::Call(lt));
+    s.push(Stmt::GotoIfNot(Operand::Ssa(3), 7));
+    let mut plus = Vec::new();
+    plus.push(Operand::Global(Module::Base, name(b'+')));
+    plus.push(Operand::Slot(1));
+    plus.push(Operand::Literal(Value::Int(1)));
+    s.push(Stmt::Call(plus));
+    s.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(Operand::Ssa(5))));
+    s.push(Stmt::Atom(Operand::Slot(1)));
+    s.push(Stmt::Ret(Operand::Ssa(7)));
+    s
+}
+
+/// A method's code: two arguments, the last a vararg, defined at byte 12.
+fn method() -> CodeInfo {
+    let mut slots = Vec::new();
+    slots.push(name(b'f'));
+    slots.push(name(b'x'));
+    slots.push(name(b'y'));
+    CodeInfo { code: branchy(), slotnames: slots, nargs: 2, isva: true, site: Some(12) }
+}
+
+/// `embed` then `erase` gives the code back, field by field, and keeps `well_formed`'s verdict.
+#[test]
+#[partial]
+fn erase_undoes_embed() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ci = method();
+        let want = method();
+        let wf = well_formed(&ci);
+        let back = erase(embed(ci));
+        expect_that_pure!(log, back.code, eq(want.code));
+        expect_that_pure!(log, back.slotnames, eq(want.slotnames));
+        expect_that_pure!(log, back.nargs, eq(2));
+        expect_that_pure!(log, back.isva, eq(true));
+        expect_that_pure!(log, back.site, eq(Some(12)));
+        expect_that_pure!(log, well_formed(&erase(embed(method()))), eq(wf));
+        expect_that_pure!(log, wf, eq(true));
+        Ok(())
+    }).finish()
+}
+
+/// `embed` puts each statement in place as `Julia`, and an empty code stays empty.
+#[test]
+#[partial]
+fn embed_wraps_each_statement() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let x: XCode = embed(method());
+        expect_that_pure!(log, x.code.len(), eq(8));
+        let first = Stmt::Assign(Target::ToSlot(1), Rhs::Atom(Operand::Literal(Value::Int(1))));
+        expect_that_pure!(log, x.code.first().cloned(), eq(Some(XStmt::Julia(first))));
+        expect_that_pure!(log, x.code.last().cloned(), eq(Some(XStmt::Julia(Stmt::Ret(Operand::Ssa(7))))));
+        let empty = CodeInfo { code: Vec::new(), slotnames: Vec::new(), nargs: 0, isva: false, site: None };
+        let e = embed(empty);
+        expect_that_pure!(log, e.code.len(), eq(0));
+        expect_that_pure!(log, erase(e).code.len(), eq(0));
+        Ok(())
+    }).finish()
+}
