@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
- * The size of each Rattle crate, and the time an edit to it takes to reprove (#143; ported from
- * `tools/python/crate_size.py`, #829).
+ * The size of each Rattle crate, and the time an edit to it takes to reprove (#143; ported from Python,
+ * #829).
  *
  * A build reproves the whole of an edited crate, so a large crate makes every edit slow. AGENTS.md's
  * rule: split a crate when an edit's reproof passes about 30 seconds. Lines are the cheap proxy for

@@ -1,7 +1,7 @@
 /**
- * The Rattle crates and their sizes (#143; ported from `tools/python/crate_size.py`, #829): the library
- * half of `src/crate_size.ts`, shared with `crate_dirs.ts`. `tools/python/crate_size.py` keeps a copy of
- * `crates` and `lines` until its last Python importer is ported.
+ * The Rattle crates and their sizes (#143; ported from Python, #829): the library half of
+ * `src/crate_size.ts`, shared with `crate_dirs.ts`. The Python copy is retired (#1783); `crates` lives on
+ * in `tools/python/crate_dirs.py` for its Python importers.
  */
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";

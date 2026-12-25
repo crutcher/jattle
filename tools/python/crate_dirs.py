@@ -5,7 +5,7 @@ The module for the Python tools. Its command line, for shell and Julia, is
 same in TypeScript; this copy stays, as #829 decided, until its last Python importer is ported.
 
 A top-level crate is a package under `crates/` with a `rattle_library` or `rattle_binary` and a `src/`
-(`crate_size.crates`) that isn't inside another crate's package: `crates/math/nat`. Its name is its
+(`crates()`, as `tools/typescript/lib/crate_size.ts` finds them) that isn't inside another crate's package: `crates/math/nat`. Its name is its
 directory's last part, which is also its target's. Tools find crates through this module, never by
 writing `crates/NAME`, so that moving a crate between groups needs no tool to change
 (`crate_dirs_test.py` checks the tools for such paths).
@@ -13,8 +13,25 @@ writing `crates/NAME`, so that moving a crate between groups needs no tool to ch
 
 import functools
 import pathlib
+import re
+import subprocess
 
-from crate_size import ROOT, crates
+from toolkit import ROOT
+
+
+def crates():
+    """Each package with a rattle_library or rattle_binary and a src/: (package, target name), in
+    `git ls-files` order: `tools/typescript/lib/crate_size.ts`'s `crates`, kept here for the Python tools (#1783)."""
+    found = []
+    tracked = subprocess.run(["git", "ls-files", "*BUILD.bazel"], cwd=ROOT, capture_output=True, text=True).stdout.split()
+    for build in tracked:
+        package = pathlib.Path(build).parent
+        if not (ROOT / package / "src").is_dir():
+            continue
+        rule = re.search(r"rattle_(library|binary)\(\s*name\s*=\s*\"([^\"]+)\"", (ROOT / build).read_text())
+        if rule:
+            found.append((package, rule.group(2)))
+    return found
 
 
 def top_level(packages):
