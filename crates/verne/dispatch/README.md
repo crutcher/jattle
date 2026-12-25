@@ -65,6 +65,10 @@ A leaf cache of its answers (#352), keyed by the call's type and world, gives a 
   `p(nothing, nothing)`, and that nothing is live before the methods' world.
   `redefinition_wins_by_world`: the newer of two type-equal entries wins, and the older still runs
   in the world before. Each case is as Julia 1.14.0-rc1 answers it.
+- **Mutants:** `tools/python/mutants.py dispatch --all` (#1484): 50 of 50 killed. Each function is
+  proved equal to its spec, so a mutant that changes what it returns fails its proof; the rest fail
+  the tests. `tests/mutants/dispatch.txt` is empty of survivors and puts the crate in presubmit's
+  sample.
 - **Against Julia** (layer 3b): `tools/typescript/src/difftest.ts types`, op `dispatch`, through `types`' driver.
   - **Each case:** a table of 1 to 4 signatures and a call.
   - **The oracle** defines each signature, in order, as a method of a fresh function. It finds the
