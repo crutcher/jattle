@@ -6,7 +6,7 @@
 --   segment, to a label below `labels b`, and a jump after it, to an open node's own label or a loop's,
 --   never lands inside the segment.
 -- - Each use of a temporary in `ys` names one of the node's own (`Own`) or one the context holds
---   (`ctemp`: the `for` element, a let-bound operand). A use of one of the node's own is dominated
+--   (`ctemp`: the `for` element, a let-bound operand, an index's target). A use of one of the node's own is dominated
 --   (`Dom`): `ys` splits around the definition's item, with the use in a slice `B` whose labels are the
 --   node's, and no jump outside `B` is to one of them. ir's `slice-dominates` turns that into
 --   `dominates`, once the segment is placed in the whole code.
@@ -24,6 +24,7 @@ from std.Bool use Bool, true, false, ◌&&◌, ◌||◌, cond, not
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
 from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, none
 from Rattle.facts.specs.Lemmas.Cases use dec
 from Rattle.ir.specs.Lemmas.Region use ljump, jumps
 from Rattle.ir.specs.Linear use
@@ -342,9 +343,13 @@ abbrev pub ssas : (ℕ → Bool) → List (List ℕ × LOperand) → Bool
 ssas p [] = true
 ssas p (x ∷ xs) = luse p x.1 && ssas p xs
 
--- Each temporary the context holds has `p`.
+abbrev pub luse_o : (ℕ → Bool) → Option LOperand → Bool
+luse_o p (some x) = luse p x
+luse_o p none = true
+
+-- Each temporary the context holds has `p`: the element, the let-bound operands, and an index's target.
 abbrev pub cuses : (ℕ → Bool) → lw.Ctx → Bool
-cuses p c = luse p (lw.Ctx.elem c) && ssas p (lw.Ctx.ssa c)
+cuses p c = luse p (lw.Ctx.elem c) && ssas p (lw.Ctx.ssa c) && luse_o p (lw.Ctx.target c)
 
 -- Whether the context holds temporary `t`.
 abbrev pub ctemp : lw.Ctx → ℕ → Bool
@@ -362,11 +367,20 @@ ssas-of p t (x ∷ xs) h m =
   | inr e ↦ luse-of p t x.1 (and-left (luse p x.1) (ssas p xs) h) e
   ]
 
+pub luseo-of : (p : ℕ → Bool) (t : ℕ) (x : Option LOperand) → luse_o p x ≡ true → luse_o (λ k. not (eqb k t)) x ≡ false → p t ≡ true
+luseo-of p t (some x) h m = luse-of p t x h m
+luseo-of p t none h m = absurd (grind (m))
+
 pub ctemp-of : (p : ℕ → Bool) (c : lw.Ctx) (t : ℕ) → cuses p c ≡ true → ctemp c t ≡ true → p t ≡ true
 ctemp-of p c t h m =
-  elim (dec (luse (λ k. not (eqb k t)) (lw.Ctx.elem c))) [
-    inl e ↦ ssas-of p t (lw.Ctx.ssa c) (and-right (luse p (lw.Ctx.elem c)) (ssas p (lw.Ctx.ssa c)) h) (grind (m, e))
-  | inr e ↦ luse-of p t (lw.Ctx.elem c) (and-left (luse p (lw.Ctx.elem c)) (ssas p (lw.Ctx.ssa c)) h) e
+  let q : ℕ → Bool = λ k. not (eqb k t) in
+  let h1 = and-left (luse p (lw.Ctx.elem c) && ssas p (lw.Ctx.ssa c)) (luse_o p (lw.Ctx.target c)) h in
+  elim (dec (luse q (lw.Ctx.elem c))) [
+    inl e ↦ elim (dec (ssas q (lw.Ctx.ssa c))) [
+        inl f ↦ luseo-of p t (lw.Ctx.target c) (and-right (luse p (lw.Ctx.elem c) && ssas p (lw.Ctx.ssa c)) (luse_o p (lw.Ctx.target c)) h) (grind (m, e, f))
+      | inr f ↦ ssas-of p t (lw.Ctx.ssa c) (and-right (luse p (lw.Ctx.elem c)) (ssas p (lw.Ctx.ssa c)) h1) f
+      ]
+  | inr e ↦ luse-of p t (lw.Ctx.elem c) (and-left (luse p (lw.Ctx.elem c)) (ssas p (lw.Ctx.ssa c)) h1) e
   ]
 
 pub luse-mono : (p q : ℕ → Bool) → ((k : ℕ) → p k ≡ true → q k ≡ true) → (x : LOperand) → luse p x ≡ true → luse q x ≡ true
@@ -377,6 +391,19 @@ pub ssas-mono : (p q : ℕ → Bool) → ((k : ℕ) → p k ≡ true → q k ≡
 ssas-mono p q f [] h = refl
 ssas-mono p q f (x ∷ xs) h =
   and-both (luse q x.1) (ssas q xs) (luse-mono p q f x.1 (and-left (luse p x.1) (ssas p xs) h)) (ssas-mono p q f xs (and-right (luse p x.1) (ssas p xs) h))
+
+pub luseo-mono : (p q : ℕ → Bool) → ((k : ℕ) → p k ≡ true → q k ≡ true) → (x : Option LOperand) → luse_o p x ≡ true → luse_o q x ≡ true
+luseo-mono p q f (some x) h = luse-mono p q f x h
+luseo-mono p q f none h = refl
+
+pub cuses-mono : (p q : ℕ → Bool) → ((k : ℕ) → p k ≡ true → q k ≡ true) → (c : lw.Ctx) → cuses p c ≡ true → cuses q c ≡ true
+cuses-mono p q f c h =
+  let h1 = and-left (luse p (lw.Ctx.elem c) && ssas p (lw.Ctx.ssa c)) (luse_o p (lw.Ctx.target c)) h in
+  and-both (luse q (lw.Ctx.elem c) && ssas q (lw.Ctx.ssa c)) (luse_o q (lw.Ctx.target c))
+    (and-both (luse q (lw.Ctx.elem c)) (ssas q (lw.Ctx.ssa c))
+      (luse-mono p q f (lw.Ctx.elem c) (and-left (luse p (lw.Ctx.elem c)) (ssas p (lw.Ctx.ssa c)) h1))
+      (ssas-mono p q f (lw.Ctx.ssa c) (and-right (luse p (lw.Ctx.elem c)) (ssas p (lw.Ctx.ssa c)) h1)))
+    (luseo-mono p q f (lw.Ctx.target c) (and-right (luse p (lw.Ctx.elem c) && ssas p (lw.Ctx.ssa c)) (luse_o p (lw.Ctx.target c)) h))
 
 -- The context's temporaries are below the counter.
 abbrev pub CT : lw.Ctx → lw.Build → Type 0
@@ -472,10 +499,13 @@ for_node-dom go ih c later it body b el et hl ht =
       and-both (ltb ct.0 L3) (ltb br L3 && loops_below L3 (lw.Ctx.loops c)) (grind (lt1))
         (and-both (ltb br L3) (loops_below L3 (lw.Ctx.loops c)) (bb-on later (lw.Ctx.loops c) ex.0 L3 (grind (lt1)) lb) lb) in
   let htin : CT inner st.1 = λ lt1.
-      let hc = ht (grind (lt1, m0.2, m0.3)) in
-      and-both (ltb (lw.Build.temps b5) T8) (ssas (λ k. ltb k T8) (lw.Ctx.ssa c)) (grind (lt1))
-        (ssas-mono (λ k. ltb k (lw.Build.temps b)) (λ k. ltb k T8) (λ k h. grind (h, m0.2, m0.3, lt1)) (lw.Ctx.ssa c)
-          (and-right (luse (λ k. ltb k (lw.Build.temps b)) (lw.Ctx.elem c)) (ssas (λ k. ltb k (lw.Build.temps b)) (lw.Ctx.ssa c)) hc)) in
+      let p0 : ℕ → Bool = λ k. ltb k (lw.Build.temps b) in
+      let p8 : ℕ → Bool = λ k. ltb k T8 in
+      let hc = cuses-mono p0 p8 (λ k h. grind (h, m0.2, m0.3, lt1)) c (ht (grind (lt1, m0.2, m0.3))) in
+      and-both (luse p8 ee.0 && ssas p8 (lw.Ctx.ssa c)) (luse_o p8 (lw.Ctx.target c))
+        (and-both (luse p8 ee.0) (ssas p8 (lw.Ctx.ssa c)) (grind (lt1))
+          (and-right (luse p8 (lw.Ctx.elem c)) (ssas p8 (lw.Ctx.ssa c)) (and-left (luse p8 (lw.Ctx.elem c) && ssas p8 (lw.Ctx.ssa c)) (luse_o p8 (lw.Ctx.target c)) hc)))
+        (and-right (luse p8 (lw.Ctx.elem c) && ssas p8 (lw.Ctx.ssa c)) (luse_o p8 (lw.Ctx.target c)) hc) in
   let drb = ih inner body st.1 e3 t8 hin htin in
   let m1 = drb.0 in
   ((grind (m0.0, m0.1, m1.0), grind (m1.1), grind (m0.2, m0.3, m1.2, m1.3), grind (m1.3)),

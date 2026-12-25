@@ -1,0 +1,467 @@
+-- Building a form's `Dm` one step at a time (#2035, part 5): a form's new items so far (`Seg`), and
+-- what each step of lowering keeps of them.
+-- - Each step either emits a statement (`seg-emit`), takes a label (`seg-new`), places one
+--   (`seg-place`), or lowers a part (`seg-child`).
+-- - Labels taken but not yet placed are pending (`P`). Jumps go to pending labels, to back targets (`K`),
+--   or to the loops' labels. A back target is a placed label that a later jump may go to: `while`'s
+--   top. No dominated slice places one (`kfree`), so a later jump to it never enters a slice.
+-- - A value that a later step uses is tailed (`TailK`): the items after its definition are closed. A use
+--   of a tailed value is dominated, with the tail and the items up to the use as its slice
+--   (`tail-domk`).
+-- - `seg-done` gives a form's `Body` once no label is pending.
+from RattleGenerated.Prelude use ThisTarget
+mod DomSeg ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb, leb
+from std.Bool use Bool, true, false, ◌&&◌, ◌||◌, cond, not
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.facts.specs.Lemmas.Cases use dec
+from Rattle.ir.specs.Lemmas.Region use ljump, jumps
+from Rattle.ir.specs.Linear use LOperand, l_temp, LStmt, Item, item, label, has_label
+from Rattle.lower.crate.proofs.Args use and-left, and-right, and-both
+from Rattle.lower.crate.proofs.Refine use lmem
+from Rattle.lower.crate.proofs.Labels use jumps-mono, ljump-mono, has-append, loops_below, LB
+from Rattle.lower.crate.proofs.Dominate use
+    LU, LUs, SU, lu-map, su-map, su-zip, Each, each-append, each-map, each-zip, has_temp, temp-append, in_range, places_in,
+    in_loops, avoid, places-append, places-mono, placed-in, out-avoids, jumps-append, jumps-left, jumps-both, jumps-all,
+    loops-lt, Dom, assoc, nil-r, snoc-eq, Tail, avoid-append, ctemp, cuses, ctemp-of, CT, Own, Body, Mono, Dm, DGo
+use Rattle.lower.specs.Lower as lw
+
+-- ---- Back targets
+
+-- No label placed in the items is one of `K`.
+abbrev pub kfree : List ℕ → List Item → Bool
+kfree K [] = true
+kfree K (item t s ∷ xs) = kfree K xs
+kfree K (label l ∷ xs) = not (lmem l K) && kfree K xs
+
+pub kfree-append : (K : List ℕ) (xs ys : List Item) → kfree K xs ≡ true → kfree K ys ≡ true → kfree K (xs ++ ys) ≡ true
+kfree-append K [] ys h k = k
+kfree-append K (item t s ∷ xs) ys h k = kfree-append K xs ys h k
+kfree-append K (label l ∷ xs) ys h k =
+  and-both (not (lmem l K)) (kfree K (xs ++ ys)) (and-left (not (lmem l K)) (kfree K xs) h)
+    (kfree-append K xs ys (and-right (not (lmem l K)) (kfree K xs) h) k)
+
+pub kfree-not : (K : List ℕ) (l : ℕ) (xs : List Item) → kfree K xs ≡ true → lmem l K ≡ true → has_label l xs ≡ false
+kfree-not K l [] h m = refl
+kfree-not K l (item t s ∷ xs) h m = kfree-not K l xs h m
+kfree-not K l (label k ∷ xs) h m =
+  let r = kfree-not K l xs (and-right (not (lmem k K)) (kfree K xs) h) m in
+  elim (dec (eqb k l)) [
+    inl e ↦ absurd (grind (e, m, and-left (not (lmem k K)) (kfree K xs) h))
+  | inr e ↦ grind (e, r)
+  ]
+
+-- Items whose labels are in a range that has none of `K`.
+pub kfree-range : (K : List ℕ) (lo hi : ℕ) (xs : List Item) → places_in lo hi xs ≡ true
+    → ((l : ℕ) → lmem l K ≡ true → in_range lo hi l ≡ false) → kfree K xs ≡ true
+kfree-range K lo hi [] h f = refl
+kfree-range K lo hi (item t s ∷ xs) h f = kfree-range K lo hi xs h f
+kfree-range K lo hi (label l ∷ xs) h f =
+  and-both (not (lmem l K)) (kfree K xs)
+    (elim (dec (lmem l K)) [ inl m ↦ absurd (grind (f l m, and-left (in_range lo hi l) (places_in lo hi xs) h)) | inr m ↦ grind (m) ])
+    (kfree-range K lo hi xs (and-right (in_range lo hi l) (places_in lo hi xs) h) f)
+
+-- A label placed in a slice is placed in the items.
+pub in-mid : (l t : ℕ) (st : LStmt) (ys A B C : List Item) → ys ≡ A ++ (item t st ∷ (B ++ C)) → has_label l B ≡ true → has_label l ys ≡ true
+in-mid l t st ys A B C e h =
+  subst (λ w. has_label l w ≡ true) (sym e) (grind (has-append l A (item t st ∷ (B ++ C)), has-append l B C, h))
+
+-- ---- Dominated uses and tailed values that keep clear of the back targets
+
+abbrev pub DomK : ℕ → ℕ → List Item → List ℕ → ℕ → ℕ → Type 0
+DomK lo hi ys K t u = (A : List Item) × (B : List Item) × (C : List Item) × (st : LStmt)
+  × ((ys ≡ A ++ (item t st ∷ (B ++ C))) × (has_temp u B ≡ true) × (jumps (avoid B) A ≡ true) × (jumps (avoid B) C ≡ true)
+     × (places_in lo hi B ≡ true) × (kfree K B ≡ true))
+
+abbrev pub TailK : ℕ → ℕ → List Item → List ℕ → ℕ → Type 0
+TailK lo hi ys K t = (Y1 : List Item) × (Y2 : List Item) × (st : LStmt)
+  × ((ys ≡ Y1 ++ (item t st ∷ Y2)) × (jumps (avoid Y2) Y1 ≡ true) × (places_in lo hi Y2 ≡ true) × (kfree K Y2 ≡ true))
+
+pub domk-dom : (lo hi : ℕ) (ys : List Item) (K : List ℕ) (t u : ℕ) → DomK lo hi ys K t u → Dom lo hi ys t u
+domk-dom lo hi ys K t u d = (d.0, d.1, d.2, d.3, (d.4.0, d.4.1, d.4.2, d.4.3, d.4.4))
+
+pub tailk-tail : (lo hi : ℕ) (ys : List Item) (K : List ℕ) (t : ℕ) → TailK lo hi ys K t → Tail lo hi ys t
+tailk-tail lo hi ys K t d = (d.0, d.1, d.2, (d.3.0, d.3.1, d.3.2))
+
+pub domk-widen : (lo hi hi' : ℕ) (ys : List Item) (K : List ℕ) (t u : ℕ) → hi ≤ hi' → DomK lo hi ys K t u → DomK lo hi' ys K t u
+domk-widen lo hi hi' ys K t u le d = (d.0, d.1, d.2, d.3, (d.4.0, d.4.1, d.4.2, d.4.3, places-mono lo hi lo hi' d.1 (grind) le d.4.4, d.4.5))
+
+pub tailk-widen : (lo hi hi' : ℕ) (ys : List Item) (K : List ℕ) (t : ℕ) → hi ≤ hi' → TailK lo hi ys K t → TailK lo hi' ys K t
+tailk-widen lo hi hi' ys K t le d = (d.0, d.1, d.2, (d.3.0, d.3.1, places-mono lo hi lo hi' d.1 (grind) le d.3.2, d.3.3))
+
+-- A dominated use stays so when items are appended whose jumps miss the slice: to a label the items
+-- don't place, a back target, or one outside the range.
+abbrev pub misses : List Item → List ℕ → ℕ → ℕ → ℕ → Bool
+misses ys K lo hi l = not (has_label l ys) || lmem l K || not (in_range lo hi l)
+
+pub domk-extend : (lo hi : ℕ) (ys Z : List Item) (K : List ℕ) (t u : ℕ) → DomK lo hi ys K t u
+    → jumps (misses ys K lo hi) Z ≡ true → DomK lo hi (ys ++ Z) K t u
+domk-extend lo hi ys Z K t u d hz =
+  let A = d.0 in
+  let B = d.1 in
+  let C = d.2 in
+  let st = d.3 in
+  let h = d.4 in
+  let f : (l : ℕ) → misses ys K lo hi l ≡ true → avoid B l ≡ true = λ l k.
+    elim (dec (has_label l B)) [
+      inl m ↦
+        let inys = in-mid l t st ys A B C h.0 m in
+        let kn : lmem l K ≡ false = elim (dec (lmem l K)) [ inl q ↦ absurd (grind (kfree-not K l B h.5 q, m)) | inr q ↦ q ] in
+        let ir = placed-in lo hi l B h.4 m in
+        absurd (grind (k, inys, kn, ir))
+    | inr m ↦ grind (m)
+    ] in
+  (A, B, C ++ Z, st,
+   (ap (λ w. w ++ Z) h.0 ∙ assoc A (item t st ∷ (B ++ C)) Z ∙ ap (λ w. A ++ (item t st ∷ w)) (assoc B C Z),
+    h.1, h.2, jumps-append (avoid B) C Z h.3 (jumps-mono (misses ys K lo hi) (avoid B) f Z hz), h.4, h.5))
+
+-- A wider segment around a dominated use, whose items around it jump outside the use's range.
+pub domk-wrap : (lo hi lo' hi' : ℕ) (ys X Z : List Item) (K : List ℕ) (t u : ℕ) → DomK lo hi ys K t u
+    → jumps (λ l. not (in_range lo hi l)) X ≡ true → jumps (λ l. not (in_range lo hi l)) Z ≡ true → lo' ≤ lo → hi ≤ hi'
+    → DomK lo' hi' (X ++ (ys ++ Z)) K t u
+domk-wrap lo hi lo' hi' ys X Z K t u d hx hz a b =
+  let A = d.0 in
+  let B = d.1 in
+  let C = d.2 in
+  let st = d.3 in
+  let h = d.4 in
+  let out : (l : ℕ) → not (in_range lo hi l) ≡ true → avoid B l ≡ true = λ l o. out-avoids lo hi l B h.4 (grind (o)) in
+  (X ++ A, B, C ++ Z, st,
+   (ap (λ r. X ++ (r ++ Z)) h.0 ∙ ap (λ r. X ++ r) (assoc A (item t st ∷ (B ++ C)) Z ∙ ap (λ r. A ++ (item t st ∷ r)) (assoc B C Z))
+      ∙ sym (assoc X A (item t st ∷ (B ++ (C ++ Z)))),
+    h.1,
+    jumps-append (avoid B) X A (jumps-mono (λ l. not (in_range lo hi l)) (avoid B) out X hx) h.2,
+    jumps-append (avoid B) C Z h.3 (jumps-mono (λ l. not (in_range lo hi l)) (avoid B) out Z hz),
+    places-mono lo hi lo' hi' B a b h.4, h.5))
+
+-- A use of a tailed value: the slice is the tail and the items `Z` up to the use.
+pub tail-domk : (lo hi hi' : ℕ) (ys Z : List Item) (K : List ℕ) (t u : ℕ) → TailK lo hi ys K t → has_temp u Z ≡ true
+    → jumps (avoid Z) ys ≡ true → places_in lo hi' Z ≡ true → kfree K Z ≡ true → hi ≤ hi' → DomK lo hi' (ys ++ Z) K t u
+tail-domk lo hi hi' ys Z K t u tl m jz pz kz le =
+  let Y1 = tl.0 in
+  let Y2 = tl.1 in
+  let st = tl.2 in
+  let h = tl.3 in
+  let B = Y2 ++ Z in
+  let j1 : jumps (avoid Z) Y1 ≡ true = jumps-left (avoid Z) Y1 (item t st ∷ Y2) (subst (λ w. jumps (avoid Z) w ≡ true) h.0 jz) in
+  (Y1, B, [], st,
+   (ap (λ w. w ++ Z) h.0 ∙ assoc Y1 (item t st ∷ Y2) Z ∙ ap (λ w. Y1 ++ (item t st ∷ w)) (nil-r B),
+    grind (temp-append u Y2 Z, m),
+    jumps-mono (λ l. avoid Y2 l && avoid Z l) (avoid B) (λ l k. avoid-append Y2 Z l (and-left (avoid Y2 l) (avoid Z l) k) (and-right (avoid Y2 l) (avoid Z l) k)) Y1
+      (jumps-both (avoid Y2) (avoid Z) Y1 h.1 j1),
+    refl,
+    places-append lo hi' Y2 Z (places-mono lo hi lo hi' Y2 (grind) le h.2) pz,
+    kfree-append K Y2 Z h.3 kz))
+
+-- A tailed value stays tailed past items its definition's earlier items don't jump into.
+pub tail-app : (lo hi hi' : ℕ) (ys Z : List Item) (K : List ℕ) (t : ℕ) → TailK lo hi ys K t → jumps (avoid Z) ys ≡ true
+    → places_in lo hi' Z ≡ true → kfree K Z ≡ true → hi ≤ hi' → TailK lo hi' (ys ++ Z) K t
+tail-app lo hi hi' ys Z K t tl jz pz kz le =
+  let Y1 = tl.0 in
+  let Y2 = tl.1 in
+  let st = tl.2 in
+  let h = tl.3 in
+  let j1 : jumps (avoid Z) Y1 ≡ true = jumps-left (avoid Z) Y1 (item t st ∷ Y2) (subst (λ w. jumps (avoid Z) w ≡ true) h.0 jz) in
+  (Y1, Y2 ++ Z, st,
+   (ap (λ w. w ++ Z) h.0 ∙ assoc Y1 (item t st ∷ Y2) Z,
+    jumps-mono (λ l. avoid Y2 l && avoid Z l) (avoid (Y2 ++ Z)) (λ l k. avoid-append Y2 Z l (and-left (avoid Y2 l) (avoid Z l) k) (and-right (avoid Y2 l) (avoid Z l) k)) Y1
+      (jumps-both (avoid Y2) (avoid Z) Y1 h.1 j1),
+    places-append lo hi' Y2 Z (places-mono lo hi lo hi' Y2 (grind) le h.2) pz,
+    kfree-append K Y2 Z h.3 kz))
+
+-- A statement's own value is tailed.
+pub tail-own : (lo hi : ℕ) (ys : List Item) (K : List ℕ) (u : ℕ) (s : LStmt) → TailK lo hi (ys ++ (item u s ∷ [])) K u
+tail-own lo hi ys K u s = (ys, [], s, (refl, jumps-all (avoid []) (λ l. refl) ys, refl, refl))
+
+-- ---- A form's items so far
+
+abbrev pub Seg : lw.Ctx → lw.Build → lw.Build → List Item → List ℕ → List ℕ → Type 0
+Seg c b0 b ys P K =
+  (lw.Build.items b ≡ lw.Build.items b0 ++ ys)
+  × (places_in (lw.Build.labels b0) (lw.Build.labels b) ys ≡ true)
+  × (jumps (λ l. in_range (lw.Build.labels b0) (lw.Build.labels b) l || in_loops l (lw.Ctx.loops c)) ys ≡ true)
+  × Each (λ u s. SU (λ t. Own b0 b t ⊎ (ctemp c t ≡ true)) s) ys
+  × Each (λ u s. SU (λ t. lw.Build.temps b0 ≤ t → DomK (lw.Build.labels b0) (lw.Build.labels b) ys K t u) s) ys
+  × ((l : ℕ) → lmem l P ≡ true → (has_label l ys ≡ false) × (in_range (lw.Build.labels b0) (lw.Build.labels b) l ≡ true))
+  × ((l : ℕ) → lmem l K ≡ true → in_range (lw.Build.labels b0) (lw.Build.labels b) l ≡ true)
+  × (lw.Build.labels b0 ≤ lw.Build.labels b) × (lw.Build.temps b0 ≤ lw.Build.temps b)
+
+-- A value: the form's own temporary, tailed, or the context's.
+abbrev pub Val : lw.Ctx → lw.Build → lw.Build → List Item → List ℕ → LOperand → Type 0
+Val c b0 b ys K o =
+  LU (λ t. (Own b0 b t ⊎ (ctemp c t ≡ true)) × (lw.Build.temps b0 ≤ t → TailK (lw.Build.labels b0) (lw.Build.labels b) ys K t)) o
+
+pub seg-start : (c : lw.Ctx) (b : lw.Build) → Seg c b b [] [] []
+seg-start c b = (nil-r (lw.Build.items b), refl, refl, tt, tt, λ l m. absurd (grind (m)), λ l m. absurd (grind (m)), grind, grind)
+
+pub seg-done : (c : lw.Ctx) (b0 b : lw.Build) (ys : List Item) (K : List ℕ) (o : LOperand) → Seg c b0 b ys [] K → Val c b0 b ys K o
+    → Body c b0 o b ys
+seg-done c b0 b ys K o g v =
+  let lo = lw.Build.labels b0 in
+  let hi = lw.Build.labels b in
+  (g.0, g.1, g.2, g.3,
+   each-map (λ u s. SU (λ t. lw.Build.temps b0 ≤ t → DomK lo hi ys K t u) s) (λ u s. SU (λ t. lw.Build.temps b0 ≤ t → Dom lo hi ys t u) s) ys
+     (λ u s mem h. su-map (λ t. lw.Build.temps b0 ≤ t → DomK lo hi ys K t u) (λ t. lw.Build.temps b0 ≤ t → Dom lo hi ys t u)
+        (λ t q le. domk-dom lo hi ys K t u (q le)) s h) g.4,
+   lu-map (λ t. (Own b0 b t ⊎ (ctemp c t ≡ true)) × (lw.Build.temps b0 ≤ t → TailK lo hi ys K t))
+     (λ t. (Own b0 b t ⊎ (ctemp c t ≡ true)) × (lw.Build.temps b0 ≤ t → Tail lo hi ys t))
+     (λ t q. (q.0, λ le. tailk-tail lo hi ys K t (q.1 le))) o v)
+
+-- ---- Moving uses and values along
+
+pub dom-domk : (lo hi : ℕ) (ys : List Item) (K : List ℕ) (t u : ℕ) → Dom lo hi ys t u
+    → ((l : ℕ) → lmem l K ≡ true → in_range lo hi l ≡ false) → DomK lo hi ys K t u
+dom-domk lo hi ys K t u d f = (d.0, d.1, d.2, d.3, (d.4.0, d.4.1, d.4.2, d.4.3, d.4.4, kfree-range K lo hi d.1 d.4.4 f))
+
+pub domk-eq : (lo hi : ℕ) (ys zs : List Item) (K : List ℕ) (t u : ℕ) → ys ≡ zs → DomK lo hi ys K t u → DomK lo hi zs K t u
+domk-eq lo hi ys zs K t u e d = subst (λ w. DomK lo hi w K t u) e d
+
+pub kfree-sub : (K K' : List ℕ) (l : ℕ) (xs : List Item) → kfree K xs ≡ true → has_label l xs ≡ false
+    → ((k : ℕ) → lmem k K' ≡ true → (lmem k K || eqb k l) ≡ true) → kfree K' xs ≡ true
+kfree-sub K K' l [] h n f = refl
+kfree-sub K K' l (item t s ∷ xs) h n f = kfree-sub K K' l xs h n f
+kfree-sub K K' l (label k ∷ xs) h n f =
+  and-both (not (lmem k K')) (kfree K' xs)
+    (elim (dec (lmem k K')) [
+       inl m ↦ absurd (grind (f k m, and-left (not (lmem k K)) (kfree K xs) h, n))
+     | inr m ↦ grind (m)
+     ])
+    (kfree-sub K K' l xs (and-right (not (lmem k K)) (kfree K xs) h) (grind (n)) f)
+
+-- A use's slice, with a label the items don't place among the back targets.
+pub domk-rek : (lo hi : ℕ) (ys : List Item) (K K' : List ℕ) (l t u : ℕ) → DomK lo hi ys K t u → has_label l ys ≡ false
+    → ((k : ℕ) → lmem k K' ≡ true → (lmem k K || eqb k l) ≡ true) → DomK lo hi ys K' t u
+domk-rek lo hi ys K K' l t u d n f =
+  let nb : has_label l d.1 ≡ false = elim (dec (has_label l d.1)) [ inl m ↦ absurd (grind (in-mid l t d.3 ys d.0 d.1 d.2 d.4.0 m, n)) | inr m ↦ m ] in
+  (d.0, d.1, d.2, d.3, (d.4.0, d.4.1, d.4.2, d.4.3, d.4.4, kfree-sub K K' l d.1 d.4.5 nb f))
+
+pub val-app : (c : lw.Ctx) (b0 b b' : lw.Build) (ys Z : List Item) (K : List ℕ) (o : LOperand) → Val c b0 b ys K o
+    → lw.Build.temps b ≤ lw.Build.temps b' → lw.Build.labels b ≤ lw.Build.labels b' → jumps (avoid Z) ys ≡ true
+    → places_in (lw.Build.labels b0) (lw.Build.labels b') Z ≡ true → kfree K Z ≡ true → Val c b0 b' (ys ++ Z) K o
+val-app c b0 b b' ys Z K o v tl ll jz pz kz =
+  lu-map (λ t. (Own b0 b t ⊎ (ctemp c t ≡ true)) × (lw.Build.temps b0 ≤ t → TailK (lw.Build.labels b0) (lw.Build.labels b) ys K t))
+    (λ t. (Own b0 b' t ⊎ (ctemp c t ≡ true)) × (lw.Build.temps b0 ≤ t → TailK (lw.Build.labels b0) (lw.Build.labels b') (ys ++ Z) K t))
+    (λ t q. (elim q.0 [ inl w ↦ inl (w.0, grind (w.1, tl)) | inr k ↦ inr k ],
+             λ le. tail-app (lw.Build.labels b0) (lw.Build.labels b) (lw.Build.labels b') ys Z K t (q.1 le) jz pz kz ll)) o v
+
+-- ---- The steps
+
+-- A statement whose jump, if any, is to a pending label, a back target or a loop's, and whose uses are
+-- the form's own or the context's, the form's own tailed.
+pub seg-emit : (c : lw.Ctx) (b0 b : lw.Build) (ys : List Item) (P K : List ℕ) (s : LStmt) → Seg c b0 b ys P K → LB c b0
+    → lw.Build.labels b < lw.top → lw.Build.temps b < lw.top
+    → ljump (λ l. lmem l P || lmem l K || in_loops l (lw.Ctx.loops c)) s ≡ true
+    → SU (λ t. Own b0 b t ⊎ (ctemp c t ≡ true)) s
+    → SU (λ t. lw.Build.temps b0 ≤ t → TailK (lw.Build.labels b0) (lw.Build.labels b) ys K t) s
+    → Seg c b0 (lw.emit_ s b) (ys ++ (item (lw.Build.temps b) s ∷ [])) P K
+seg-emit c b0 b ys P K s g hl lt tt' hj hd hc =
+  let lo = lw.Build.labels b0 in
+  let hi = lw.Build.labels b in
+  let u = lw.Build.temps b in
+  let x = item u s in
+  let b' = lw.emit_ s b in
+  let Q : ℕ → Bool = λ l. lmem l P || lmem l K || in_loops l (lw.Ctx.loops c) in
+  let lbs : loops_below lo (lw.Ctx.loops c) ≡ true = hl (grind (lt, g.7)) in
+  let Pj : ℕ → Bool = λ l. in_range lo hi l || in_loops l (lw.Ctx.loops c) in
+  let fj : (l : ℕ) → Q l ≡ true → Pj l ≡ true = λ l k.
+    elim (dec (lmem l P)) [
+      inl m ↦ grind ((g.5 l m).1)
+    | inr m ↦ elim (dec (lmem l K)) [ inl n ↦ grind (g.6 l n) | inr n ↦ grind (k, m, n) ]
+    ] in
+  let fm : (l : ℕ) → Q l ≡ true → misses ys K lo hi l ≡ true = λ l k.
+    elim (dec (lmem l P)) [
+      inl m ↦ grind ((g.5 l m).0)
+    | inr m ↦ elim (dec (lmem l K)) [ inl n ↦ grind (n) | inr n ↦ grind (loops-lt lo l (lw.Ctx.loops c) lbs (grind (k, m, n))) ]
+    ] in
+  let jx : jumps (misses ys K lo hi) (x ∷ []) ≡ true = and-both (ljump (misses ys K lo hi) s) true (ljump-mono Q (misses ys K lo hi) fm s hj) refl in
+  (snoc-eq (lw.Build.items b0) ys (lw.Build.items b) x g.0,
+   places-append lo hi ys (x ∷ []) g.1 refl,
+   jumps-append Pj ys (x ∷ []) g.2 (and-both (ljump Pj s) true (ljump-mono Q Pj fj s hj) refl),
+   each-append (λ v r. SU (λ t. Own b0 b' t ⊎ (ctemp c t ≡ true)) r) ys (x ∷ [])
+     (each-map (λ v r. SU (λ t. Own b0 b t ⊎ (ctemp c t ≡ true)) r) (λ v r. SU (λ t. Own b0 b' t ⊎ (ctemp c t ≡ true)) r) ys
+        (λ v r mem h. su-map (λ t. Own b0 b t ⊎ (ctemp c t ≡ true)) (λ t. Own b0 b' t ⊎ (ctemp c t ≡ true))
+           (λ t q. elim q [ inl w ↦ inl (w.0, grind (w.1, tt')) | inr k ↦ inr k ]) r h) g.3)
+     (su-map (λ t. Own b0 b t ⊎ (ctemp c t ≡ true)) (λ t. Own b0 b' t ⊎ (ctemp c t ≡ true))
+        (λ t q. elim q [ inl w ↦ inl (w.0, grind (w.1, tt')) | inr k ↦ inr k ]) s hd, tt),
+   each-append (λ v r. SU (λ t. lw.Build.temps b0 ≤ t → DomK lo hi (ys ++ (x ∷ [])) K t v) r) ys (x ∷ [])
+     (each-map (λ v r. SU (λ t. lw.Build.temps b0 ≤ t → DomK lo hi ys K t v) r) (λ v r. SU (λ t. lw.Build.temps b0 ≤ t → DomK lo hi (ys ++ (x ∷ [])) K t v) r) ys
+        (λ v r mem h. su-map (λ t. lw.Build.temps b0 ≤ t → DomK lo hi ys K t v) (λ t. lw.Build.temps b0 ≤ t → DomK lo hi (ys ++ (x ∷ [])) K t v)
+           (λ t q le. domk-extend lo hi ys (x ∷ []) K t v (q le) jx) r h) g.4)
+     (su-map (λ t. lw.Build.temps b0 ≤ t → TailK lo hi ys K t) (λ t. lw.Build.temps b0 ≤ t → DomK lo hi (ys ++ (x ∷ [])) K t u)
+        (λ t q le. tail-domk lo hi hi ys (x ∷ []) K t u (q le) (grind) (jumps-all (avoid (x ∷ [])) (λ l. refl) ys) refl refl (grind)) s hc, tt),
+   λ l m. (grind (has-append l ys (x ∷ []), (g.5 l m).0), (g.5 l m).1),
+   g.6, g.7, grind (g.8, tt'))
+
+-- The value a statement gives, and earlier values, past it.
+pub val-emit : (c : lw.Ctx) (b0 b : lw.Build) (ys : List Item) (K : List ℕ) (s : LStmt) → lw.Build.temps b0 ≤ lw.Build.temps b
+    → lw.Build.temps b < lw.top → Val c b0 (lw.emit_ s b) (ys ++ (item (lw.Build.temps b) s ∷ [])) K (l_temp (lw.Build.temps b))
+val-emit c b0 b ys K s le lt = (inl (le, grind (lt)), λ h. tail-own (lw.Build.labels b0) (lw.Build.labels b) ys K (lw.Build.temps b) s)
+
+pub val-past : (c : lw.Ctx) (b0 b : lw.Build) (ys : List Item) (K : List ℕ) (s : LStmt) (o : LOperand) → Val c b0 b ys K o
+    → lw.Build.temps b < lw.top → Val c b0 (lw.emit_ s b) (ys ++ (item (lw.Build.temps b) s ∷ [])) K o
+val-past c b0 b ys K s o v lt =
+  val-app c b0 b (lw.emit_ s b) ys (item (lw.Build.temps b) s ∷ []) K o v (grind (lt)) (grind) (jumps-all (avoid (item (lw.Build.temps b) s ∷ [])) (λ l. refl) ys) refl refl
+
+-- Taking a label: it is pending.
+pub seg-new : (c : lw.Ctx) (b0 b : lw.Build) (ys : List Item) (P K : List ℕ) → Seg c b0 b ys P K → lw.Build.labels b < lw.top
+    → Seg c b0 (lw.new_label b).1 ys (lw.Build.labels b ∷ P) K
+seg-new c b0 b ys P K g lt =
+  let lo = lw.Build.labels b0 in
+  let hi = lw.Build.labels b in
+  let hi' = lw.Build.labels (lw.new_label b).1 in
+  let wide : hi ≤ hi' = grind (lt) in
+  (g.0,
+   places-mono lo hi lo hi' ys (grind) wide g.1,
+   jumps-mono (λ l. in_range lo hi l || in_loops l (lw.Ctx.loops c)) (λ l. in_range lo hi' l || in_loops l (lw.Ctx.loops c)) (λ l k. grind (k, wide)) ys g.2,
+   g.3,
+   each-map (λ v r. SU (λ t. lw.Build.temps b0 ≤ t → DomK lo hi ys K t v) r) (λ v r. SU (λ t. lw.Build.temps b0 ≤ t → DomK lo hi' ys K t v) r) ys
+     (λ v r mem h. su-map (λ t. lw.Build.temps b0 ≤ t → DomK lo hi ys K t v) (λ t. lw.Build.temps b0 ≤ t → DomK lo hi' ys K t v)
+        (λ t q le. domk-widen lo hi hi' ys K t v wide (q le)) r h) g.4,
+   λ l m. elim (dec (eqb l hi)) [
+       inl e ↦ (grind (e, out-avoids lo hi hi ys g.1 (grind)), grind (e, g.7, lt))
+     | inr e ↦ let r = g.5 l (grind (m, e)) in (r.0, grind (r.1, wide))
+     ],
+   λ l m. grind (g.6 l m, wide),
+   grind (g.7, lt), g.8)
+
+pub val-new : (c : lw.Ctx) (b0 b : lw.Build) (ys : List Item) (K : List ℕ) (o : LOperand) → Val c b0 b ys K o
+    → lw.Build.labels b < lw.top → Val c b0 (lw.new_label b).1 ys K o
+val-new c b0 b ys K o v lt =
+  lu-map (λ t. (Own b0 b t ⊎ (ctemp c t ≡ true)) × (lw.Build.temps b0 ≤ t → TailK (lw.Build.labels b0) (lw.Build.labels b) ys K t))
+    (λ t. (Own b0 b t ⊎ (ctemp c t ≡ true)) × (lw.Build.temps b0 ≤ t → TailK (lw.Build.labels b0) (lw.Build.labels (lw.new_label b).1) ys K t))
+    (λ t q. (q.0, λ le. tailk-widen (lw.Build.labels b0) (lw.Build.labels b) (lw.Build.labels (lw.new_label b).1) ys K t (grind (lt)) (q.1 le))) o v
+
+-- Placing a pending label: it is no longer pending, and may become a back target (`K'`).
+pub seg-place : (c : lw.Ctx) (b0 b : lw.Build) (ys : List Item) (P K P' K' : List ℕ) (l : ℕ) → Seg c b0 b ys P K → lmem l P ≡ true
+    → ((k : ℕ) → lmem k P' ≡ true → (lmem k P ≡ true) × (eqb k l ≡ false))
+    → ((k : ℕ) → lmem k K' ≡ true → (lmem k K || eqb k l) ≡ true)
+    → Seg c b0 (lw.place l b) (ys ++ (label l ∷ [])) P' K'
+seg-place c b0 b ys P K P' K' l g m fp fk =
+  let lo = lw.Build.labels b0 in
+  let hi = lw.Build.labels b in
+  let x = label l in
+  let un : has_label l ys ≡ false = (g.5 l m).0 in
+  (snoc-eq (lw.Build.items b0) ys (lw.Build.items b) x g.0,
+   places-append lo hi ys (x ∷ []) g.1 (and-both (in_range lo hi l) true (g.5 l m).1 refl),
+   jumps-append (λ k. in_range lo hi k || in_loops k (lw.Ctx.loops c)) ys (x ∷ []) g.2 refl,
+   each-append (λ v r. SU (λ t. Own b0 b t ⊎ (ctemp c t ≡ true)) r) ys (x ∷ []) g.3 tt,
+   each-append (λ v r. SU (λ t. lw.Build.temps b0 ≤ t → DomK lo hi (ys ++ (x ∷ [])) K' t v) r) ys (x ∷ [])
+     (each-map (λ v r. SU (λ t. lw.Build.temps b0 ≤ t → DomK lo hi ys K t v) r) (λ v r. SU (λ t. lw.Build.temps b0 ≤ t → DomK lo hi (ys ++ (x ∷ [])) K' t v) r) ys
+        (λ v r mem h. su-map (λ t. lw.Build.temps b0 ≤ t → DomK lo hi ys K t v) (λ t. lw.Build.temps b0 ≤ t → DomK lo hi (ys ++ (x ∷ [])) K' t v)
+           (λ t q le. domk-extend lo hi ys (x ∷ []) K' t v (domk-rek lo hi ys K K' l t v (q le) un fk) refl) r h) g.4)
+     tt,
+   λ k mk. let r = fp k mk in let s = g.5 k r.0 in (grind (has-append k ys (x ∷ []), s.0, r.1), s.1),
+   λ k mk. elim (dec (lmem k K)) [ inl n ↦ g.6 k n | inr n ↦ grind (fk k mk, n, (g.5 l m).1) ],
+   g.7, g.8)
+
+-- Lowering a part in context `c'`: its loops' labels are the form's loops', pending labels or back
+-- targets, and its context's temporaries the form's context's or the form's own tailed values. The part's
+-- new items follow the form's, and its value is the form's value too.
+pub seg-child : (c c' : lw.Ctx) (b0 b : lw.Build) (ys : List Item) (P K : List ℕ) (p : LOperand × lw.Build)
+    → Seg c b0 b ys P K → LB c b0 → CT c b0 → Dm c' b p → lw.Build.labels p.1 < lw.top → lw.Build.temps p.1 < lw.top
+    → ((l : ℕ) → in_loops l (lw.Ctx.loops c') ≡ true → (in_loops l (lw.Ctx.loops c) || lmem l P || lmem l K) ≡ true)
+    → ((t : ℕ) → ctemp c' t ≡ true → (ctemp c t ≡ true) ⊎ (Own b0 b t × TailK (lw.Build.labels b0) (lw.Build.labels b) ys K t))
+    → (Yc : List Item) × (Seg c b0 p.1 (ys ++ Yc) P K × Val c b0 p.1 (ys ++ Yc) K p.0 × (jumps (avoid Yc) ys ≡ true)
+        × (places_in (lw.Build.labels b0) (lw.Build.labels p.1) Yc ≡ true) × (kfree K Yc ≡ true))
+seg-child c c' b0 b ys P K p g hl ht dm lt tt' fl fc =
+  let lo = lw.Build.labels b0 in
+  let h0 = lw.Build.labels b in
+  let hi = lw.Build.labels p.1 in
+  let b' = p.1 in
+  let mo = dm.0 in
+  let rr = dm.1 lt tt' in
+  let Yc = rr.0 in
+  let hb = rr.1 in
+  let lbs : loops_below lo (lw.Ctx.loops c) ≡ true = hl (grind (lt, g.7, mo.0)) in
+  let lc : (l : ℕ) → in_loops l (lw.Ctx.loops c) ≡ true → l < lo = λ l k. loops-lt lo l (lw.Ctx.loops c) lbs k in
+  let ctb : (t : ℕ) → ctemp c t ≡ true → t < lw.Build.temps b0 = λ t k.
+    grind (ctemp-of (λ z. ltb z (lw.Build.temps b0)) c t (ht (grind (tt', g.8, mo.2))) k) in
+  let Pc : ℕ → Bool = λ l. in_range lo h0 l || in_loops l (lw.Ctx.loops c) in
+  let pc-lt : (l : ℕ) → Pc l ≡ true → l < h0 = λ l k.
+    elim (dec (in_range lo h0 l)) [ inl r ↦ grind (r) | inr r ↦ grind (lc l (grind (k, r)), g.7) ] in
+  let jx : jumps (λ l. not (in_range h0 hi l)) ys ≡ true = jumps-mono Pc (λ l. not (in_range h0 hi l)) (λ l k. grind (pc-lt l k)) ys g.2 in
+  let jy : jumps (avoid Yc) ys ≡ true = jumps-mono Pc (avoid Yc) (λ l k. out-avoids h0 hi l Yc hb.1 (grind (pc-lt l k))) ys g.2 in
+  let pY : places_in lo hi Yc ≡ true = places-mono h0 hi lo hi Yc g.7 (grind) hb.1 in
+  let kout : (l : ℕ) → lmem l K ≡ true → in_range h0 hi l ≡ false = λ l m. grind (g.6 l m) in
+  let kY : kfree K Yc ≡ true = kfree-range K h0 hi Yc hb.1 kout in
+  let Pb : ℕ → Bool = λ l. in_range h0 hi l || in_loops l (lw.Ctx.loops c') in
+  let lcases : (l : ℕ) → in_loops l (lw.Ctx.loops c') ≡ true
+        → (in_loops l (lw.Ctx.loops c) ≡ true) ⊎ ((lmem l P ≡ true) ⊎ (lmem l K ≡ true)) = λ l k.
+    elim (dec (in_loops l (lw.Ctx.loops c))) [
+      inl q ↦ inl q
+    | inr q ↦ elim (dec (lmem l P)) [ inl r ↦ inr (inl r) | inr r ↦ inr (inr (grind (fl l k, q, r))) ]
+    ] in
+  let jcm : jumps (misses ys K lo h0) Yc ≡ true = jumps-mono Pb (misses ys K lo h0) (λ l k.
+      elim (dec (in_range h0 hi l)) [
+        inl r ↦ grind (r)
+      | inr r ↦ elim (lcases l (grind (k, r))) [
+          inl q ↦ grind (lc l q)
+        | inr q ↦ elim q [ inl q1 ↦ grind ((g.5 l q1).0) | inr q2 ↦ grind (q2) ]
+        ]
+      ]) Yc hb.2 in
+  let Pf : ℕ → Bool = λ l. in_range lo hi l || in_loops l (lw.Ctx.loops c) in
+  let jcr : jumps Pf Yc ≡ true = jumps-mono Pb Pf (λ l k.
+      elim (dec (in_range h0 hi l)) [
+        inl r ↦ grind (r, g.7)
+      | inr r ↦ elim (lcases l (grind (k, r))) [
+          inl q ↦ grind (q)
+        | inr q ↦ elim q [ inl q1 ↦ grind ((g.5 l q1).1, mo.0) | inr q2 ↦ grind (g.6 l q2, mo.0) ]
+        ]
+      ]) Yc hb.2 in
+  let tlift : (t : ℕ) → Tail h0 hi Yc t → TailK lo hi (ys ++ Yc) K t = λ t tl.
+    let h = tl.3 in
+    (ys ++ tl.0, tl.1, tl.2,
+     (ap (λ w. ys ++ w) h.0 ∙ sym (assoc ys tl.0 (item t tl.2 ∷ tl.1)),
+      jumps-append (avoid tl.1) ys tl.0 (jumps-mono (λ l. not (in_range h0 hi l)) (avoid tl.1) (λ l o. out-avoids h0 hi l tl.1 h.2 (grind (o))) ys jx) h.1,
+      places-mono h0 hi lo hi tl.1 g.7 (grind) h.2,
+      kfree-range K h0 hi tl.1 h.2 kout)) in
+  let ownw : (t : ℕ) → Own b0 b t → Own b0 b' t = λ t w. (w.0, grind (w.1, mo.2)) in
+  let QD : ℕ → Type 0 = λ t. Own b0 b' t ⊎ (ctemp c t ≡ true) in
+  let QDc : ℕ → Type 0 = λ t. Own b b' t ⊎ (ctemp c' t ≡ true) in
+  let dc : (t : ℕ) → QDc t → QD t = λ t q.
+    elim q [
+      inl w ↦ inl (grind (w.0, g.8), w.1)
+    | inr k ↦ elim (fc t k) [ inl kc ↦ inr kc | inr ot ↦ inl (ownw t ot.0) ]
+    ] in
+  let seg : Seg c b0 b' (ys ++ Yc) P K =
+    (hb.0 ∙ ap (λ w. w ++ Yc) g.0 ∙ assoc (lw.Build.items b0) ys Yc,
+     places-append lo hi ys Yc (places-mono lo h0 lo hi ys (grind) mo.0 g.1) pY,
+     jumps-append Pf ys Yc (jumps-mono Pc Pf (λ l k. grind (k, mo.0)) ys g.2) jcr,
+     each-append (λ v r. SU QD r) ys Yc
+       (each-map (λ v r. SU (λ t. Own b0 b t ⊎ (ctemp c t ≡ true)) r) (λ v r. SU QD r) ys
+          (λ v r mem h. su-map (λ t. Own b0 b t ⊎ (ctemp c t ≡ true)) QD (λ t q. elim q [ inl w ↦ inl (ownw t w) | inr k ↦ inr k ]) r h) g.3)
+       (each-map (λ v r. SU QDc r) (λ v r. SU QD r) Yc (λ v r mem h. su-map QDc QD dc r h) hb.3),
+     each-append (λ v r. SU (λ t. lw.Build.temps b0 ≤ t → DomK lo hi (ys ++ Yc) K t v) r) ys Yc
+       (each-map (λ v r. SU (λ t. lw.Build.temps b0 ≤ t → DomK lo h0 ys K t v) r) (λ v r. SU (λ t. lw.Build.temps b0 ≤ t → DomK lo hi (ys ++ Yc) K t v) r) ys
+          (λ v r mem h. su-map (λ t. lw.Build.temps b0 ≤ t → DomK lo h0 ys K t v) (λ t. lw.Build.temps b0 ≤ t → DomK lo hi (ys ++ Yc) K t v)
+             (λ t q le. domk-widen lo h0 hi (ys ++ Yc) K t v mo.0 (domk-extend lo h0 ys Yc K t v (q le) jcm)) r h) g.4)
+       (each-map (λ v r. SU QDc r × SU (λ t. lw.Build.temps b ≤ t → Dom h0 hi Yc t v) r)
+          (λ v r. SU (λ t. lw.Build.temps b0 ≤ t → DomK lo hi (ys ++ Yc) K t v) r) Yc
+          (λ v r mem h. su-map (λ t. QDc t × (lw.Build.temps b ≤ t → Dom h0 hi Yc t v)) (λ t. lw.Build.temps b0 ≤ t → DomK lo hi (ys ++ Yc) K t v)
+             (λ t q le. elim q.0 [
+                 inl w ↦ domk-eq lo hi (ys ++ (Yc ++ [])) (ys ++ Yc) K t v (ap (λ z. ys ++ z) (sym (nil-r Yc)))
+                           (domk-wrap h0 hi lo hi Yc ys [] K t v (dom-domk h0 hi Yc K t v (q.1 w.0) kout) jx refl g.7 (grind))
+               | inr k ↦ elim (fc t k) [
+                   inl kc ↦ absurd (grind (ctb t kc, le))
+                 | inr ot ↦ tail-domk lo h0 hi ys Yc K t v ot.1 mem jy pY kY mo.0
+                 ]
+               ]) r (su-zip QDc (λ t. lw.Build.temps b ≤ t → Dom h0 hi Yc t v) r h.0 h.1))
+          (each-zip (λ v r. SU QDc r) (λ v r. SU (λ t. lw.Build.temps b ≤ t → Dom h0 hi Yc t v) r) Yc hb.3 hb.4)),
+     λ l m. let s = g.5 l m in (grind (has-append l ys Yc, s.0, out-avoids h0 hi l Yc hb.1 (grind (s.1))), grind (s.1, mo.0)),
+     λ l m. grind (g.6 l m, mo.0),
+     grind (g.7, mo.0), grind (g.8, mo.2)) in
+  let val : Val c b0 b' (ys ++ Yc) K p.0 =
+    lu-map (λ t. QDc t × (lw.Build.temps b ≤ t → Tail h0 hi Yc t))
+      (λ t. QD t × (lw.Build.temps b0 ≤ t → TailK lo hi (ys ++ Yc) K t))
+      (λ t q. elim q.0 [
+          inl w ↦ (inl (grind (w.0, g.8), w.1), λ le. tlift t (q.1 w.0))
+        | inr k ↦ elim (fc t k) [
+            inl kc ↦ (inr kc, λ le. absurd (grind (ctb t kc, le)))
+          | inr ot ↦ (inl (ownw t ot.0), λ le. tail-app lo h0 hi ys Yc K t ot.1 jy pY kY mo.0)
+          ]
+        ]) p.0 hb.5 in
+  (Yc, (seg, val, jy, pY, kY))
