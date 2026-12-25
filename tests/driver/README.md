@@ -43,7 +43,7 @@ drivers that evaluate depend on `eval` (#1098).
   reads back as it. Nothing panics but `hex_nat`, `hex_word` and `hex_text`, and those only on a text
   that isn't a number in hex (`panics_only_if`). `read_all` and `write_all` are `#[partial]`, since they do
   IO; the rest is total.
-- **Not proved:** what `read_all` gives, what `put_hex_bytes` writes, and what `hex_bytes` reads (it never panics). The drivers themselves are unproved.
+- **Not proved:** what `read_all` gives, what `put_hex_bytes` writes, and what `hex_bytes` reads (it never panics). The drivers themselves are unproved, but for [`nat_driver`](../drivers/nat), whose answer to its input is proved total and never to panic (#1049).
 - **Tests** (`src/tests.rt`, #1189, #130): `lines`, `words` and the hex functions on examples, and the round
   trips as properties, 500 cases each: a number through `put_nat` and `hex_nat`, from capitals too; a word
   through `put_word` and `hex_word`, and in decimal through `put_number`; a number's bytes through `hex_text`

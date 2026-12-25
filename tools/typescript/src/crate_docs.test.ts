@@ -12,7 +12,7 @@ test("kinds", () => {
   expect(kindOf(nat, "nat")).toBe("library");
   expect(kindOf(`${nat}/laws`, "laws")).toBe("test package");
   expect(kindOf("tests/conformance/parser/check", "parser_conformance")).toBe("test package");
-  expect(kindOf("tests/drivers/nat", "nat_driver_unproved")).toBe("binary");
+  expect(kindOf("tests/drivers/nat", "nat_driver")).toBe("binary");
 });
 
 const scratch = mkdtempSync(join(tmpdir(), "crate_docs-"));

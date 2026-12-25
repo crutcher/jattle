@@ -1,8 +1,16 @@
 //! Reads one operation a line, `op a b ...` with operands in hex, and writes each result on a line:
 //! a number in hex, `1` or `0` for a test, or a word such as `none`. The operations are those of
-//! `tools/julia/difftest/nat.jl`.
+//! `tools/julia/difftest/nat.jl`. An operand that isn't a number in hex gives the line `malformed`.
+//!
+//! Proved (#1049): `respond`, the driver's answer to its whole input, is total and never panics: each
+//! operation that has a `requires` is guarded by the check that writes `error` instead. `main` is the
+//! thin host at the system's edge (ADR 0002): it reads standard input, and writes what `respond` gives.
 
-use driver::{hex_nat, hex_word, lines, low_word, put_nat, read_all, words, write_all};
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+use driver::{lines, low_word, put_nat, read_all, words, write_all};
 use nat::{Nat, Rounding};
 
 fn put_bool(out: &mut Vec<u8>, b: bool) {
@@ -133,50 +141,72 @@ fn arg(args: &Vec<Nat>, i: usize) -> Nat {
     Nat::zero()
 }
 
-/// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own).
+/// The answer to one operation, `op` with operands `args`.
+fn answer(out: &mut Vec<u8>, op: &[u8], args: &Vec<Nat>) {
+    let a = arg(args, 0);
+    if op == b"round" {
+        // round n p mode: `m:e:exact`, with m and e in hex.
+        let p = low_word(&arg(args, 1));
+        let mode = low_word(&arg(args, 2));
+        if p == 0 || mode > 3 {
+            out.extend_from_slice(b"error");
+        } else {
+            let (r, e, exact) = a.round_to(p, mode_of(mode));
+            put_nat(out, &r);
+            out.push(b':');
+            put_wide(out, e);
+            out.push(b':');
+            put_bool(out, exact);
+        }
+    } else if op == b"mulsmall" {
+        // mulsmall n f t: n × f + t, with f and t the lowest 64 bits of their operands.
+        let f = low_word(&arg(args, 1));
+        let t = low_word(&arg(args, 2));
+        put_nat(out, &a.mul_small_add(f, t));
+    } else {
+        let second = arg(args, 1);
+        if !run(out, op, &a, &second, low_word(&second)) {
+            out.extend_from_slice(b"unknown");
+        }
+    }
+}
+
+/// Answers one line: false, writing nothing, if it is blank; else its answer, or `malformed` if an
+/// operand isn't a number in hex.
+fn answer_line(out: &mut Vec<u8>, line: &[u8]) -> bool {
+    let w = words(line);
+    let Some((first, rest)) = w.split_first() else {
+        return false
+    };
+    let op = &line[first.0..first.1];
+    let mut args: Vec<Nat> = Vec::new();
+    for &(start, end) in rest {
+        match Nat::from_text(&line[start..end], 16) {
+            Some(n) => args.push(n),
+            None => {
+                out.extend_from_slice(b"malformed");
+                return true;
+            }
+        }
+    }
+    answer(out, op, &args);
+    true
+}
+
+/// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own). One
+/// line for each line of input that isn't blank.
 fn respond(src: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     for (start, end) in lines(src) {
-        let line = &src[start..end];
-        let w = words(line);
-        if w.len() == 0 {
-            continue;
+        if answer_line(&mut out, &src[start..end]) {
+            out.push(b'\n');
         }
-        let op = &line[w[0].0..w[0].1];
-        let mut args: Vec<Nat> = Vec::new();
-        for i in 1..w.len() {
-            args.push(hex_nat(&line[w[i].0..w[i].1]));
-        }
-        let a = arg(&args, 0);
-        if op == b"round" {
-            // round n p mode: `m:e:exact`, with m and e in hex.
-            let p = low_word(&arg(&args, 1));
-            let mode = low_word(&arg(&args, 2));
-            if p == 0 || mode > 3 {
-                out.extend_from_slice(b"error");
-            } else {
-                let (r, e, exact) = a.round_to(p, mode_of(mode));
-                put_nat(&mut out, &r);
-                out.push(b':');
-                put_wide(&mut out, e);
-                out.push(b':');
-                put_bool(&mut out, exact);
-            }
-        } else if op == b"mulsmall" {
-            let f = hex_word(&line[w[2].0..w[2].1]);
-            let t = hex_word(&line[w[3].0..w[3].1]);
-            put_nat(&mut out, &a.mul_small_add(f, t));
-        } else {
-            let second = arg(&args, 1);
-            if !run(&mut out, op, &a, &second, low_word(&second)) {
-                out.extend_from_slice(b"unknown");
-            }
-        }
-        out.push(b'\n');
     }
     out
 }
 
+#[partial]
+#[unconfined]
 fn main() -> u8 {
     let Some(src) = read_all() else {
         return 1
