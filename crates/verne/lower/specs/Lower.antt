@@ -30,7 +30,7 @@ from Rattle.base.specs use Value, bool, int, nothing, ok, thrown, symbol
 from native.Bool use eqb
 from std.Bool use not, ◌&&◌
 from Rattle.ast.specs use Lit
-from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva
+from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, is_intrinsic
 from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Parameters, Curly, StringLit
 from text.TextBytes use bytes
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, Dot
@@ -120,6 +120,9 @@ pub record Ctx : Type 0 where
   pub count : ℕ
   -- The operands of the values bound to names (`r_ssa_let`, #1235), the innermost first.
   pub ssa : List (List ℕ × LOperand)
+  -- Whether the code is a top-level statement's, which Julia's interpreter runs, rather than a method
+  -- body's, which Julia compiles (#1648, `core_callee`).
+  pub toplevel : Bool
 
 -- The operand bound to a name, the innermost binding's (#1235).
 abbrev pub ssa_op : List ℕ → List (List ℕ × LOperand) → Option LOperand
@@ -129,7 +132,7 @@ ssa_op x (p ∷ ps) = cond (same p.0 x) (some p.1) (ssa_op x ps)
 -- The context with `x` bound to the operand `o` too.
 abbrev pub with_ssa : Ctx → List ℕ → LOperand → Ctx
 with_ssa c x o = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c; pos = Ctx.pos c;
-  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c }
+  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c; toplevel = Ctx.toplevel c }
 
 -- A slot where branches meet, past the bindings' slots.
 abbrev pub merge_slot : Ctx → Build → ℕ × Build
@@ -305,11 +308,20 @@ call_read go c f args b = cond (has_kw (classify args)) (kw_node go c f (classif
 abbrev pub core_callable : List ℕ → Bool
 core_callable f = not (same f (bytes "kwcall") || same f (bytes "apply_type"))
 
--- `Core.f(args…)` (#1235), a call that `desugar` makes (`where`'s `Core.TypeVar` and `Core.UnionAll`): the
--- arguments' values, then the builtin's call, its callee in the call itself, as 1.14 lowers one.
+-- The name a call of Core's global `f` runs by (#1648): at top level (`t`), an intrinsic's by its path,
+-- `Core.Intrinsics.f`, the name a call through its value runs by (#1607). Julia's interpreter runs a
+-- top-level call, and calls C for an intrinsic, whose answer differs from compiled code's on some
+-- arguments; eval refuses those arguments when the call is by the path (`b.intrinsic_named`). A method
+-- body's call keeps the bare name, and compiled code's answers.
+abbrev pub core_callee : Bool → List ℕ → List ℕ
+core_callee t f = cond (t && is_intrinsic f) (bytes "Core.Intrinsics." ++ f) f
+
+-- `Core.f(args…)` (#1235), a call that `desugar` makes (`where`'s `Core.TypeVar` and `Core.UnionAll`, and
+-- an intrinsic's path, #1595): the arguments' values, then the builtin's call, its callee in the call
+-- itself, as 1.14 lowers one; at top level an intrinsic by its path (`core_callee`, #1648).
 abbrev pub core_call : (Ctx → Res → Build → LOperand × Build) → Ctx → List ℕ → List Res → Build → LOperand × Build
 core_call go c f args b = cond (core_callable f)
-  (let r = values go c args b in emit (l_call (l_global core f ∷ r.0)) r.1) (unsupported b)
+  (let r = values go c args b in emit (l_call (l_global core (core_callee (Ctx.toplevel c) f) ∷ r.0)) r.1) (unsupported b)
 
 -- A call's callee: a global of Main, or a local that holds a function (#745), such as a method's own
 -- `#self#`, or a global of Core (#1235). Any other callee isn't supported yet.
@@ -361,7 +373,8 @@ curly_node go c args b = cond (has_assign args) (unsupported b)
 
 -- The context of index `k` of `m` into the value `t` (#417).
 abbrev pub at_index : Ctx → LOperand → ℕ → ℕ → Ctx
-at_index c t k m = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = some t; pos = k; count = m; ssa = Ctx.ssa c }
+at_index c t k m = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = some t; pos = k; count = m; ssa = Ctx.ssa c;
+  toplevel = Ctx.toplevel c }
 
 -- The indices' values, index `k` on of `m`, into the value `t`.
 abbrev pub indices : (Ctx → Res → Build → LOperand × Build) → Ctx → LOperand → ℕ → ℕ → List Res → Build → List LOperand × Build
@@ -474,7 +487,7 @@ while_node go c (k ∷ body ∷ []) b =
   let ex = new_label top.1 in
   let rk = go c k (place top.0 ex.1) in
   let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0) ∷ Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
-    pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c } in
+    pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c } in
   let rb = go inner body (emit_ (l_gotoifnot rk.0 ex.0) rk.1) in
   (nothing_op, place ex.0 (emit_ (l_goto top.0) rb.1))
 while_node go c other b = unsupported b
@@ -615,7 +628,7 @@ for_node go c later it body b =
   let e = field_op n.0 1 (emit_ (l_gotoifnot going.0 ex.0) going.1) in
   let st = field_op n.0 2 e.1 in
   let inner : Ctx = record { slots = Ctx.slots c; loops = (cont.0, break_of later c ex.0) ∷ Ctx.loops c; elem = e.0;
-    target = Ctx.target c; pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c } in
+    target = Ctx.target c; pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c } in
   let rb = go inner body st.1 in
   let s1 = call_of (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) (place cont.0 rb.1) in
   (nothing_op, place ex.0 (emit_ (l_goto top.0) (set_to m.0 s1.0 s1.1)))
@@ -862,11 +875,12 @@ cmp (suc n) c other b = unsupported b
 abbrev pub fuel : ℕ
 fuel = 1152921504606846976
 
--- A resolved top-level expression, with its bindings' names (slot `k + 1` is binding `k`), lowered after
--- `k` method bodies: its value returned at the end; and its methods' bodies (#656).
-abbrev pub lower_build : List (List ℕ) → ℕ → Res → Build
-lower_build names k r =
-  let c0 : Ctx = record { slots = length names; loops = []; elem = nothing_op; target = none; pos = 0; count = 0; ssa = [] } in
+-- A resolved top-level expression (`t` true) or method body, with its bindings' names (slot `k + 1` is
+-- binding `k`), lowered after `k` method bodies: its value returned at the end; and its methods' bodies
+-- (#656).
+abbrev pub lower_build : List (List ℕ) → ℕ → Bool → Res → Build
+lower_build names k t r =
+  let c0 : Ctx = record { slots = length names; loops = []; elem = nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t } in
   let res = cmp fuel c0 r (empty_at k) in
   emit_ (l_ret res.0) res.1
 
@@ -875,14 +889,14 @@ linear_of names nargs isva site b = record { items = Build.items b; temps = Buil
   slotnames = names ++ replicate (Build.extra b) []; nargs = nargs; isva = isva; site = site }
 
 abbrev pub lower_at : List (List ℕ) → ℕ → Res → Linear
-lower_at names k r = linear_of names 0 false none (lower_build names k r)
+lower_at names k r = linear_of names 0 false none (lower_build names k true r)
 
 abbrev pub defs_at : List (List ℕ) → ℕ → Res → List Def
-defs_at names k r = Build.defs (lower_build names k r)
+defs_at names k r = Build.defs (lower_build names k true r)
 
 -- A method's body lowered: its code, `#self#` and its parameters the arguments.
 abbrev pub body_of : Def → Linear
-body_of d = linear_of (Def.names d) (Def.nargs d) (Def.isva d) (some (Def.site d)) (lower_build (Def.names d) 0 (Def.body d))
+body_of d = linear_of (Def.names d) (Def.nargs d) (Def.isva d) (some (Def.site d)) (lower_build (Def.names d) 0 false (Def.body d))
 
 abbrev pub lower : List (List ℕ) → Res → Linear
 lower names r = lower_at names 0 r
