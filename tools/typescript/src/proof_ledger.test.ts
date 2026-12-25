@@ -11,7 +11,12 @@ let root = "";
 
 const write = (rel: string, text: string) => writeFileSync(join(root, rel), text);
 const repo = () => new Repo(root, new Map([["a", "crates/a"]]));
-const ledger = (rows: string[], where = "crates/a/PROOFS.md") => write(where, "# a\n\n" + LEDGER_HEAD + rows.join("\n") + "\n");
+// A crate's ledger claims its marks (#1096): `open` here, since the root has none, unless a test gives its own row.
+const MARKS = "| `a.marks` | every function ends and never panics | open: #1 | |";
+const ledger = (rows: string[], where = "crates/a/PROOFS.md") => {
+  const all = where.startsWith("crates/") && !rows.some((r) => r.startsWith("| `a.marks`")) ? [...rows, MARKS] : rows;
+  write(where, "# a\n\n" + LEDGER_HEAD + all.join("\n") + "\n");
+};
 const loaded = () => load(repo());
 
 beforeEach(() => {
@@ -151,6 +156,19 @@ test("a cycle is open", () => {
   expect(transitive(claims).get("a.p")).toBe("open");
 });
 
+test("a crate's ledger has its marks row, and the row claims the marks (#1096)", () => {
+  write("crates/a/PROOFS.md", "# a\n\n" + LEDGER_HEAD + "| `a.f` | f is its spec | proved: `f` | |\n");
+  expect(loaded().errors).toEqual(["crates/a/PROOFS.md: no `a.marks` row: a crate's ledger claims its marks, `proved: `marks`` (docs/CRATES.md, Marks)"]);
+  ledger(["| `a.f` | f is its spec | proved: `f` | |", "| `a.marks` | something else | proved: `f` | |"]);
+  expect(loaded().errors).toEqual(["crates/a/PROOFS.md, row 2: `a.marks` is the crate's marks: `proved: `marks``, or `open: #N` while its root lacks one, not `proved: `f``"]);
+  ledger(["| `a.marks` | marks | checked: `checks_f` | |"]);
+  expect(loaded().errors.length).toBe(1);
+  ledger(["| `a.marks` | marks, not yet | open: #7 | |"]);
+  expect(loaded().errors).toEqual([]);
+  ledger([], "docs/PROOFS.md");
+  expect(loaded().errors).toEqual([]); // the stack's ledger has no crate, so no marks
+});
+
 // What the port adds: the places where JavaScript's regular expressions and Python's differ.
 
 test("a name's word boundary knows Unicode letters, as Python's \\b does", () => {
@@ -160,10 +178,10 @@ test("a name's word boundary knows Unicode letters, as Python's \\b does", () =>
 });
 
 test("a ledger with CRLF line ends reads as with LF", () => {
-  write("crates/a/PROOFS.md", ("# a\n\n" + LEDGER_HEAD + "| `a.f` | f | proved: `f` | |\n").replace(/\n/g, "\r\n"));
+  write("crates/a/PROOFS.md", ("# a\n\n" + LEDGER_HEAD + "| `a.f` | f | proved: `f` | |\n" + MARKS + "\n").replace(/\n/g, "\r\n"));
   const { claims, errors } = loaded();
   expect(errors).toEqual([]);
-  expect([...claims.keys()]).toEqual(["a.f"]);
+  expect([...claims.keys()]).toEqual(["a.f", "a.marks"]);
 });
 
 test("a wrong header shows the columns as Python's list", () => {

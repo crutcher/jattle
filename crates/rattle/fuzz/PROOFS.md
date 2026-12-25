@@ -13,3 +13,4 @@ What `fuzz` claims, and how each claim stands (#369; the format is `tools/typesc
 | `fuzz.guided` | features lead a run to a combination that the same number of cases without them misses | checked: `features_guide_it_where_chance_does_not_reach` | |
 | `fuzz.stream-text` | `stream::read` gives back what `stream::write` wrote | checked: `stream_laws` | |
 | `fuzz.command-line` | `parse` reads the command line as the README says | checked: `reads_the_command_line` | |
+| `fuzz.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for the host's files and clock, in `host.rt`, and for `memory::run`, which goes on until its budget is spent); a caller's proof uses both | proved: `marks` | |

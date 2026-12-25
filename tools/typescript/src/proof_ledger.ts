@@ -28,7 +28,9 @@
  *   operation of `tools/python/difftest.py`, a script under `tools/` that presubmit runs, or the path of
  *   a script that an `sh_test` beside it runs;
  * - `proved: `marks``: the crate's root is `#![total]` and `#![never_panics]`, so the build proves that
- *   every function ends and never panics, but those that state an exemption (ADR 0004);
+ *   every function ends and never panics, but those that state an exemption (ADR 0004). Every crate's
+ *   ledger has this row, as `CRATE.marks` (or `open: #N` while its root lacks a mark): the tool
+ *   refuses a ledger without it (#1096);
  * - `composed`: only in `docs/PROOFS.md`, a claim that is its parts;
  * - `open: #N`: not yet shown, with its issue.
  *
@@ -305,6 +307,20 @@ export function checkExists(repo: Repo, crate: string | null, name: string): boo
   return places.some((p) => fn.test(repo.text(p)));
 }
 
+/**
+ * What a crate's ledger lacks of its marks' claim (#1096; docs/CRATES.md, "Marks"): a row `CRATE.marks`
+ * whose status is `proved: `marks``, checked against the root, or `open: #N` while the root lacks a
+ * mark. Without it the stack's claims can't rest on the crate's marks, and the id can't be taken by
+ * another claim (`syntax.marks` once named the parser's good marks).
+ */
+export function marksProblems(shown: string, crate: string, claims: Claim[]): string[] {
+  const id = `${crate}.marks`;
+  const row = claims.find((c) => c.id === id);
+  if (row === undefined) return [`${shown}: no \`${id}\` row: a crate's ledger claims its marks, \`proved: \`marks\`\` (docs/CRATES.md, Marks)`];
+  if (row.level === "open" || (row.level === "proved" && row.name === "marks")) return [];
+  return [`${row.where}: \`${id}\` is the crate's marks: \`proved: \`marks\`\`, or \`open: #N\` while its root lacks one, not \`${row.status}\``];
+}
+
 /** All claims, by id, and the errors found in reading and checking them. */
 export function load(repo: Repo, paths?: [string, string | null][]): { claims: Map<string, Claim>; errors: string[] } {
   const claims = new Map<string, Claim>();
@@ -328,6 +344,7 @@ export function load(repo: Repo, paths?: [string, string | null][]): { claims: M
       }
       claims.set(c.id, c);
     }
+    if (crate !== null && (found.claims.length > 0 || found.errors.length === 0)) errors.push(...marksProblems(repo.shown(path), crate, found.claims));
   }
   for (const c of claims.values()) {
     for (const r of c.rests) {
