@@ -1,0 +1,442 @@
+//! Julia's integer intrinsics and its methods on them, generic over a word's width
+//! (`specs/Intrinsics.antt`, #1645).
+//!
+//! `Word` is the class of the five unsigned words, `u8` to `u128`, that hold Julia's ten fixed-width
+//! integers. `UInt8` and `Int8` are both a `u8`, as in Julia, where both are primitive types of 8 bits
+//! and only the intrinsic that is called (`sdiv_int` or `udiv_int`) tells them apart. So the functions
+//! here take the signedness, `signed`, where it matters. Each instance gives the operations that the
+//! hardware has, proved at its own width by the default tactic; each states, in its contract, what
+//! generic code needs (`mag`'s `nonzero`), so that no proof here reasons about `2 ^ bits` itself. The
+//! functions below them are Julia's methods (base/int.jl), written once over any `Word` and proved once.
+
+ghost { use Rattle.base.specs.Intrinsics as n };
+ghost { from std.Option use map as omap };
+
+/// A word of `bits` bits, as a number below `2 ^ bits` (`word`).
+pub trait Word: Copy {
+    ghost bits: { ℕ };
+    ghost word: { Self → ℕ };
+
+    /// The width.
+    fn width() -> u32
+        ensures value { result ≡ bits }
+        ensures least { 8 ≤ result }
+        ensures most { result ≤ 128 };
+
+    /// The word as a number of 128 bits.
+    fn wide(self) -> u128
+        ensures value { result ≡ word self }
+        ensures fits { result < n.M bits };
+
+    /// The low `bits` bits of a number (`trunc_int`).
+    fn narrow(w: u128) -> Self
+        ensures { word result ≡ n.trunc_int bits w };
+
+    /// 1.
+    fn one() -> Self
+        ensures { word result ≡ 1 };
+
+    fn add_int(self, other: Self) -> Self
+        ensures { word result ≡ n.add_int bits (word self) (word other) };
+
+    fn sub_int(self, other: Self) -> Self
+        ensures { word result ≡ n.sub_int bits (word self) (word other) };
+
+    fn mul_int(self, other: Self) -> Self
+        ensures { word result ≡ n.mul_int bits (word self) (word other) };
+
+    fn neg_int(self) -> Self
+        ensures { word result ≡ n.neg_int bits (word self) };
+
+    fn udiv_int(self, other: Self) -> Self
+        requires { 0 < word other }
+        ensures { word result ≡ n.udiv_int bits (word self) (word other) };
+
+    fn urem_int(self, other: Self) -> Self
+        requires { 0 < word other }
+        ensures { word result ≡ n.urem_int bits (word self) (word other) };
+
+    fn eq_int(self, other: Self) -> bool
+        ensures { result ≡ eqb (word self) (word other) };
+
+    fn ult_int(self, other: Self) -> bool
+        ensures { result ≡ n.ult_int bits (word self) (word other) };
+
+    fn and_int(self, other: Self) -> Self
+        ensures { word result ≡ n.and_int bits (word self) (word other) };
+
+    fn or_int(self, other: Self) -> Self
+        ensures { word result ≡ n.or_int bits (word self) (word other) };
+
+    fn xor_int(self, other: Self) -> Self
+        ensures { word result ≡ n.xor_int bits (word self) (word other) };
+
+    fn not_int(self) -> Self
+        ensures { word result ≡ n.not_int bits (word self) };
+
+    /// `shl_int` by a count below the width.
+    fn shl_by(self, k: u32) -> Self
+        requires { k < bits }
+        ensures { word result ≡ n.shl_int bits (word self) k };
+
+    /// `lshr_int` by a count below the width.
+    fn lshr_by(self, k: u32) -> Self
+        requires { k < bits }
+        ensures { word result ≡ n.lshr_int bits (word self) k };
+
+    /// Whether the word is negative, read as signed.
+    fn is_neg(self) -> bool
+        ensures { result ≡ n.is_neg bits (word self) };
+
+    /// The magnitude of the word read as signed; `typemin`'s is `2 ^ (bits - 1)`, which an unsigned
+    /// word holds.
+    fn mag(self) -> Self
+        ensures value { word result ≡ n.mag bits (word self) }
+        ensures nonzero { 0 < word self → 0 < word result };
+
+    /// The word of a sign and a magnitude.
+    fn of_signed(neg: bool, m: Self) -> Self
+        ensures { word result ≡ n.of_signed bits neg (word m) };
+
+    /// Whether the word is signed `typemin`.
+    fn is_min(self) -> bool
+        ensures { result ≡ eqb (word self) (n.H bits) };
+
+    /// Whether every bit is set: signed -1.
+    fn is_ones(self) -> bool
+        ensures { result ≡ eqb (word self) (n.M bits - 1) };
+
+    /// Whether a magnitude is an unsigned word's.
+    fn fits_unsigned(m: u128) -> bool
+        ensures { result ≡ ltb m (n.M bits) };
+
+    /// Whether a sign and a magnitude are a signed word's.
+    fn fits_signed(neg: bool, m: u128) -> bool
+        ensures { result ≡ cond neg (leb m (n.H bits)) (ltb m (n.H bits)) };
+}
+
+/// Each instance: the type, its width, how it keeps the low bits of a `u128`, and whether a `u128`
+/// magnitude fits it, as `|parameter| body`.
+macro_rules! words {
+    ($($T:ident, $bits:literal, |$w:ident| $narrow:expr, |$m:ident| $fits:expr;)*) => {$(
+        impl Word for $T {
+            ghost bits = { $bits };
+            ghost word = { λ x. x };
+
+            fn width() -> u32 {
+                $bits
+            }
+
+            fn wide(self) -> u128 {
+                self as u128
+            }
+
+            fn narrow($w: u128) -> $T {
+                $narrow
+            }
+
+            fn one() -> $T {
+                1
+            }
+
+            fn add_int(self, other: $T) -> $T {
+                self.wrapping_add(other)
+            }
+
+            fn sub_int(self, other: $T) -> $T {
+                self.wrapping_sub(other)
+            }
+
+            fn mul_int(self, other: $T) -> $T {
+                self.wrapping_mul(other)
+            }
+
+            fn neg_int(self) -> $T {
+                self.wrapping_neg()
+            }
+
+            fn udiv_int(self, other: $T) -> $T {
+                self / other
+            }
+
+            fn urem_int(self, other: $T) -> $T {
+                self % other
+            }
+
+            fn eq_int(self, other: $T) -> bool {
+                self == other
+            }
+
+            fn ult_int(self, other: $T) -> bool {
+                self < other
+            }
+
+            fn and_int(self, other: $T) -> $T {
+                self & other
+            }
+
+            fn or_int(self, other: $T) -> $T {
+                self | other
+            }
+
+            fn xor_int(self, other: $T) -> $T {
+                self ^ other
+            }
+
+            fn not_int(self) -> $T {
+                !self
+            }
+
+            fn shl_by(self, k: u32) -> $T {
+                self.wrapping_shl(k)
+            }
+
+            fn lshr_by(self, k: u32) -> $T {
+                self >> k
+            }
+
+            fn is_neg(self) -> bool {
+                self >= 1 << ($bits - 1)
+            }
+
+            fn mag(self) -> $T {
+                if self.is_neg() { self.wrapping_neg() } else { self }
+            }
+
+            fn of_signed(neg: bool, m: $T) -> $T {
+                if neg { m.wrapping_neg() } else { m }
+            }
+
+            fn is_min(self) -> bool {
+                self == 1 << ($bits - 1)
+            }
+
+            fn is_ones(self) -> bool {
+                self == $T::MAX
+            }
+
+            fn fits_unsigned($m: u128) -> bool {
+                $fits
+            }
+
+            fn fits_signed(neg: bool, m: u128) -> bool {
+                if neg { m <= 1 << ($bits - 1) } else { m < 1 << ($bits - 1) }
+            }
+        }
+    )*};
+}
+
+words! {
+    u8, 8, |w| (w % (1 << 8)) as u8, |m| m < 1 << 8;
+    u16, 16, |w| (w % (1 << 16)) as u16, |m| m < 1 << 16;
+    u32, 32, |w| (w % (1 << 32)) as u32, |m| m < 1 << 32;
+    u64, 64, |w| (w % (1 << 64)) as u64, |m| m < 1 << 64;
+    u128, 128, |w| w, |m| m <= u128::MAX;
+}
+
+/// 0.
+pub fn zero<T: Word>() -> T
+    ensures { T-Word.word result ≡ 0 }
+{
+    T::narrow(0)
+}
+
+/// `shl_int` by a count of any size.
+pub fn shl_int<T: Word>(a: T, k: u128) -> T
+    ensures { T-Word.word result ≡ n.shl_int T-Word.bits (T-Word.word a) k }
+{
+    if k < T::width() as u128 { a.shl_by(k as u32) } else { zero() }
+}
+
+/// `lshr_int` by a count of any size.
+pub fn lshr_int<T: Word>(a: T, k: u128) -> T
+    ensures { T-Word.word result ≡ n.lshr_int T-Word.bits (T-Word.word a) k }
+{
+    if k < T::width() as u128 { a.lshr_by(k as u32) } else { zero() }
+}
+
+/// `ashr_int` by a count of any size: the sign comes in from the top.
+pub fn ashr_int<T: Word>(a: T, k: u128) -> T
+    ensures { T-Word.word result ≡ n.ashr_int T-Word.bits (T-Word.word a) k }
+{
+    if a.is_neg() { lshr_int(a.not_int(), k).not_int() } else { lshr_int(a, k) }
+}
+
+/// `sdiv_int` for a divisor that isn't zero: the quotient toward zero.
+pub fn sdiv_int<T: Word>(a: T, b: T) -> T
+    requires { 0 < T-Word.word b }
+    ensures { T-Word.word result ≡ n.sdiv_int T-Word.bits (T-Word.word a) (T-Word.word b) }
+{
+    T::of_signed(a.is_neg() != b.is_neg(), a.mag().udiv_int(b.mag()))
+}
+
+/// `srem_int` for a divisor that isn't zero: the remainder with the dividend's sign.
+pub fn srem_int<T: Word>(a: T, b: T) -> T
+    requires { 0 < T-Word.word b }
+    ensures { T-Word.word result ≡ n.srem_int T-Word.bits (T-Word.word a) (T-Word.word b) }
+{
+    T::of_signed(a.is_neg(), a.mag().urem_int(b.mag()))
+}
+
+/// Whether a signed division has no quotient: a zero divisor, or `typemin ÷ -1`.
+fn no_quotient<T: Word>(a: T, b: T) -> bool
+    ensures { result ≡ n.no_quotient T-Word.bits (T-Word.word a) (T-Word.word b) }
+{
+    b.eq_int(zero()) | (a.is_min() & b.is_ones())
+}
+
+/// Whether a signed division was rounded, for a divisor that isn't zero.
+fn rounded<T: Word>(a: T, b: T) -> bool
+    requires { 0 < T-Word.word b }
+    ensures { result ≡ n.rounded T-Word.bits (T-Word.word a) (T-Word.word b) }
+{
+    !a.mag().urem_int(b.mag()).eq_int(zero())
+}
+
+/// `div`, or `None` where it throws `DivideError`.
+pub fn div<T: Word>(signed: bool, a: T, b: T) -> Option<T>
+    ensures { omap T-Word.word result ≡ n.div T-Word.bits signed (T-Word.word a) (T-Word.word b) }
+{
+    if signed {
+        if no_quotient(a, b) { None } else { Some(sdiv_int(a, b)) }
+    } else if b.eq_int(zero()) {
+        None
+    } else {
+        Some(a.udiv_int(b))
+    }
+}
+
+/// `rem`, or `None` for a zero divisor.
+pub fn rem<T: Word>(signed: bool, a: T, b: T) -> Option<T>
+    ensures { omap T-Word.word result ≡ n.rem T-Word.bits signed (T-Word.word a) (T-Word.word b) }
+{
+    if b.eq_int(zero()) {
+        None
+    } else if signed {
+        Some(srem_int(a, b))
+    } else {
+        Some(a.urem_int(b))
+    }
+}
+
+/// `fld`, toward minus infinity, or `None` where it throws `DivideError`.
+pub fn fld<T: Word>(signed: bool, a: T, b: T) -> Option<T>
+    ensures { omap T-Word.word result ≡ n.fld T-Word.bits signed (T-Word.word a) (T-Word.word b) }
+{
+    if signed {
+        if no_quotient(a, b) {
+            return None;
+        }
+        let q = sdiv_int(a, b);
+        if rounded(a, b) & (a.is_neg() != b.is_neg()) { Some(q.sub_int(T::one())) } else { Some(q) }
+    } else if b.eq_int(zero()) {
+        None
+    } else {
+        Some(a.udiv_int(b))
+    }
+}
+
+/// `cld`, toward plus infinity, or `None` where it throws `DivideError`.
+pub fn cld<T: Word>(signed: bool, a: T, b: T) -> Option<T>
+    ensures { omap T-Word.word result ≡ n.cld T-Word.bits signed (T-Word.word a) (T-Word.word b) }
+{
+    if signed {
+        if no_quotient(a, b) {
+            return None;
+        }
+        let q = sdiv_int(a, b);
+        if rounded(a, b) & (a.is_neg() == b.is_neg()) { Some(q.add_int(T::one())) } else { Some(q) }
+    } else if b.eq_int(zero()) {
+        None
+    } else {
+        let q = a.udiv_int(b);
+        if a.urem_int(b).eq_int(zero()) { Some(q) } else { Some(q.add_int(T::one())) }
+    }
+}
+
+/// `mod`, with the divisor's sign, or `None` for a zero divisor.
+pub fn modulo<T: Word>(signed: bool, a: T, b: T) -> Option<T>
+    ensures { omap T-Word.word result ≡ n.modulo T-Word.bits signed (T-Word.word a) (T-Word.word b) }
+{
+    if b.eq_int(zero()) {
+        None
+    } else if signed {
+        let r = srem_int(a, b);
+        if rounded(a, b) & (a.is_neg() != b.is_neg()) { Some(r.add_int(b)) } else { Some(r) }
+    } else {
+        Some(a.urem_int(b))
+    }
+}
+
+/// `<`.
+pub fn less<T: Word>(signed: bool, a: T, b: T) -> bool
+    ensures { result ≡ n.less T-Word.bits signed (T-Word.word a) (T-Word.word b) }
+{
+    if signed {
+        if a.is_neg() == b.is_neg() { a.ult_int(b) } else { a.is_neg() }
+    } else {
+        a.ult_int(b)
+    }
+}
+
+/// `>>` by a count below the width or not: `ashr_int` when signed, `lshr_int` when not.
+fn right<T: Word>(signed: bool, a: T, k: u128) -> T
+    ensures { T-Word.word result ≡ n.right T-Word.bits signed (T-Word.word a) k }
+{
+    if signed { ashr_int(a, k) } else { lshr_int(a, k) }
+}
+
+/// `a << c` for a count `c` of any integer type, as its sign and magnitude.
+pub fn shl<T: Word>(signed: bool, a: T, neg: bool, k: u128) -> T
+    ensures { T-Word.word result ≡ n.shl T-Word.bits signed (T-Word.word a) neg k }
+{
+    if neg { right(signed, a, k) } else { shl_int(a, k) }
+}
+
+/// `a >> c`.
+pub fn shr<T: Word>(signed: bool, a: T, neg: bool, k: u128) -> T
+    ensures { T-Word.word result ≡ n.shr T-Word.bits signed (T-Word.word a) neg k }
+{
+    if neg { shl_int(a, k) } else { right(signed, a, k) }
+}
+
+/// `a >>> c`.
+pub fn ushr<T: Word>(a: T, neg: bool, k: u128) -> T
+    ensures { T-Word.word result ≡ n.ushr T-Word.bits (T-Word.word a) neg k }
+{
+    if neg { shl_int(a, k) } else { lshr_int(a, k) }
+}
+
+/// The integer a word stands for: its sign, negative only when signed, and its magnitude.
+pub fn value<T: Word>(signed: bool, a: T) -> (bool, u128)
+    ensures sign { result.0 ≡ n.sign T-Word.bits signed (T-Word.word a) }
+    ensures magnitude { result.1 ≡ n.magnitude T-Word.bits signed (T-Word.word a) }
+{
+    if signed & a.is_neg() { (true, a.mag().wide()) } else { (false, a.wide()) }
+}
+
+/// The word of an integer, as its sign and magnitude, modulo `2 ^ bits`: `rem(x, T)`, which Julia writes
+/// as `trunc_int`, `sext_int`, `zext_int` or `bitcast`.
+pub fn wrap<T: Word>(neg: bool, m: u128) -> T
+    ensures { T-Word.word result ≡ n.wrap T-Word.bits neg m }
+{
+    T::of_signed(neg, T::narrow(m))
+}
+
+/// Whether an integer is a value of the type of this width and signedness.
+pub fn fits<T: Word>(signed: bool, neg: bool, m: u128) -> bool
+    ensures { result ≡ n.fits T-Word.bits signed neg m }
+{
+    if signed { T::fits_signed(neg, m) } else { (!neg | (m == 0)) & T::fits_unsigned(m) }
+}
+
+/// `convert(T, x)`: the word of an integer that the type holds, or `None` where Julia throws
+/// `InexactError`.
+pub fn convert<T: Word>(signed: bool, neg: bool, m: u128) -> Option<T>
+    ensures { omap T-Word.word result ≡ n.convert T-Word.bits signed neg m }
+{
+    if fits::<T>(signed, neg, m) { Some(wrap(neg, m)) } else { None }
+}
+
+#[cfg(test)]
+mod tests;
