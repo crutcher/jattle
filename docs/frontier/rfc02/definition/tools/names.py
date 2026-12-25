@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Writes src/Names.antt: every builtin and intrinsic that rc1's C sources define, and the C functions that `Base` was seen to call.
+
+    tools/names.py RC1_SRC SURFACE > src/Names.antt
+
+RC1_SRC is the `src` folder of Julia 1.14.0-rc1. SURFACE has a line `c NAME programs tests` for each C function that ran.
+"""
+import re
+import sys
+
+src, surface = sys.argv[1:]
+proto = open(f"{src}/builtin_proto.h").read()
+builtins = re.findall(r'XX\((\w+), *"([^"]+)"\)', proto)
+intr = open(f"{src}/intrinsics.h").read()
+intrinsics = re.findall(r"(?:ADD_I|ALIAS|ADD_HIDDEN)\((\w+), *\w+\)", intr.split("enum intrinsic")[0])
+# What no program of ours called, and a kernel with tasks, atomics on locks and reflection needs all the same.
+more = """jl_set_next_task jl_switch jl_task_get_next jl_get_next_task jl_process_events jl_set_task_tid jl_get_task_tid
+jl_set_task_threadpoolid jl_get_task_threadpoolid jl_wakeup_thread jl_finalize_th jl_gc_collect jl_gc_enable jl_gc_live_bytes
+jl_exit jl_hrtime jl_module_import jl_module_using jl_get_field_offset jl_field_isdefined jl_new_structv jl_matching_methods""".split()
+ran = [l.split()[1] for l in open(surface) if l.startswith("c ")]
+seen, foreign = set(), []
+for n in ran + more:
+    n = n.replace("global:", "").replace(".", "_")
+    if n not in seen:
+        seen.add(n)
+        foreign.append(n)
+
+def data(name, what, names, extra=()):
+    print(f"-- {what}")
+    print(f"pub data {name} : Type 0 where")
+    line = []
+    for n in names:
+        print(f"  {n} : {name}")
+    for e in extra:
+        print(f"  {e}")
+    print()
+
+print("-- The names of the primitives, written by tools/names.py from the sources of Julia 1.14.0-rc1. Table.antt says what each may touch.")
+print("from Prim.Native.Nat use ℕ")
+print("from std.List use List, [], ◌∷◌\n")
+data("Builtin", "Functions that no program can extend. `egal` is `===`, and `subtype` is `<:`.",
+     [{"is": "egal", "issubtype": "subtype"}.get(c, c) for c, _ in builtins])
+data("Intrinsic", "The operations on bits, in the order of their numbers, which are their values in Julia.", intrinsics)
+print("-- An intrinsic is a value of a primitive type; its bits are its place in this list.")
+print("abbrev pub intrinsics : List Intrinsic")
+print("intrinsics = [")
+for i in range(0, len(intrinsics), 8):
+    print("  " + ", ".join(intrinsics[i:i + 8]) + ("," if i + 8 < len(intrinsics) else ""))
+print("]\n")
+data("Foreign", "The C functions and globals that `Base` calls by name.", foreign, ["other : List ℕ → Foreign  -- any other, by its name: not supported"])

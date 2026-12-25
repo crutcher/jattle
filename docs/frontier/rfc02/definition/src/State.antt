@@ -1,0 +1,252 @@
+-- A running Julia program, as plain data. Nothing in here is a function: a state can be written to a file, copied and compared.
+-- How it moves is in Step.antt. Why it looks like this is in SHAPES.md.
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool
+from std.List use List
+from std.Option use Option
+from julia.Names use Builtin, Foreign
+
+-- A name or a text: its bytes.
+abbrev pub Text : Type 0
+Text = List ℕ
+
+-- ---- Names
+
+-- An object's name: who made it, and how many objects that maker had made before. A task is an object, so a maker has a name too.
+-- No name is used twice, and no two tasks can choose the same one. `start 0` is the main task; the others were in the image.
+pub data Ref : Type 0 where
+  start : ℕ → Ref
+  made : Ref → ℕ → Ref
+
+-- ---- Types and values
+
+mutual
+  -- A type is a term. Building one, comparing two, or asking for a supertype changes nothing and makes nothing.
+  pub data Ty : Type 0 where
+    named : ℕ → Vals → Ty  -- a `DataType`: a declaration, by its number, and its parameters
+    union : Ty → Ty → Ty
+    bottom : Ty  -- `Union{}`
+    every : Var → Ty → Ty  -- `T where v`
+    var : Var → Ty
+    vararg : Ty → Ty  -- `Vararg{T}`
+    varargs : Ty → Val → Ty  -- `Vararg{T, N}`
+    type : Val → Ty  -- `Type{x}`
+    only : Val → Ty  -- `TypeEgal{x}`: the type by which a call looks up an argument that is itself a type
+
+  -- A type variable has an identity: two of one name are two. Its name and bounds never change, so they stand here.
+  pub data Var : Type 0 where
+    tvar : Ref → Text → Ty → Ty → Var
+
+  pub data Val : Type 0 where
+    bits : Ty → ℕ → Val  -- a primitive value: its type, and its bits read as a number
+    struct : Ty → Vals → Val  -- an immutable struct, a tuple or a function: its type and its fields
+    ref : Ty → Ref → Val  -- a mutable object: the type that it's seen at, and its name
+    item : Ty → Ref → ℕ → Val  -- a `MemoryRef`: its type, a Memory's name, and an element, counted from 0
+    ptr : Ty → Place → ℕ → Val  -- a `Ptr`: its type, what it points into, and how many bytes from there
+    sym : Text → Val
+    typ : Ty → Val  -- a type, as a value
+    def : Ty → ℕ → Val  -- something that a definition made, by its number: a module, a `TypeName`, a `Method`
+
+  -- What a pointer can point into.
+  pub data Place : Type 0 where
+    nowhere : Place  -- no object: then the offset is all there is. `C_NULL` is `nowhere`, 0
+    inside : Ref → Place  -- an object's own bytes: a String's, a Memory's, a mutable struct's
+    letters : Text → Place  -- a symbol's name, with a zero byte after it
+    layout : Ty → Place  -- the record that the runtime keeps of how a type is laid out
+    native : Foreign → Place  -- a C function or a C global: so calling one by name and calling a pointer are one thing
+
+  -- Fields, or a type's parameters. A `gap` is a field that `new` was given no value for.
+  pub data Vals : Type 0 where
+    empty : Vals
+    more : Val → Vals → Vals
+    gap : Vals → Vals
+
+-- A place that holds a value, or none yet.
+abbrev pub Cell : Type 0
+Cell = Option Val
+
+-- ---- Code, as Julia's lowering makes it (`CodeInfo`). Slots, statements and static parameters count from 1
+
+pub data Arg : Type 0 where
+  slot : ℕ → Arg
+  ssa : ℕ → Arg  -- the value of an earlier statement
+  lit : Val → Arg
+  global : ℕ → Text → Arg  -- a module, by its number, and a name
+  static : ℕ → Arg
+
+pub data Rhs : Type 0 where
+  arg : Arg → Rhs
+  call : List Arg → Rhs  -- the function first
+  new : List Arg → Rhs  -- the type first
+  splatnew : Arg → Arg → Rhs
+  ccall : Arg → Ty → List Ty → List Arg → Rhs  -- a pointer to a C function, its result's type, its arguments' types, the arguments
+  cfunction : List Arg → Rhs
+  closure : List Arg → Rhs  -- `new_opaque_closure`
+  isdefined : Arg → Rhs
+  the_exception : Rhs
+  copyast : Arg → Rhs
+  boundscheck : Rhs
+  preserve : List Arg → Rhs  -- `gc_preserve_begin`: its value holds the arguments, so that a collector finds them
+
+pub data Stmt : Type 0 where
+  eval : Rhs → Stmt
+  assign : ℕ → Rhs → Stmt  -- to a slot
+  goto : ℕ → Stmt
+  gotoifnot : Arg → ℕ → Stmt
+  return : Arg → Stmt
+  enter : ℕ → Option Arg → Stmt  -- `try`: where its catch block starts, and a new scope
+  leave : ℕ → Stmt  -- the end of so many `try`s
+  pop_exception : ℕ → Stmt  -- back to as many exceptions being handled as there were at that `enter`
+  newvar : ℕ → Stmt  -- the slot holds nothing again
+  latestworld : Stmt
+  skip : Stmt  -- `meta`, `inbounds`, `loopinfo`, `gc_preserve_end` and their like
+
+pub record Body : Type 0 where
+  pub name : Text  -- of its method, for stack traces
+  pub code : List Stmt
+  pub slots : List Text  -- the function itself first, then its arguments, then the other locals
+  pub nargs : ℕ  -- with the function itself
+  pub isva : Bool  -- the last argument takes the rest, as a tuple
+  pub statics : List Text
+  pub home : ℕ  -- the module it was written in
+  pub file : Text
+  pub lines : List ℕ
+
+-- ---- Definitions: one numbered list for the whole program
+
+-- What a type's name stands for.
+pub data Kind : Type 0 where
+  abstract : Kind
+  primitive : ℕ → Kind  -- its bits
+  plain : ℕ → Kind  -- an immutable struct, and how many of its fields `new` always gives
+  mutable : ℕ → Kind
+
+pub record Decl : Type 0 where
+  pub name : Text
+  pub home : ℕ  -- a module
+  pub params : List Var
+  pub super : Option Ty  -- none only while the declaration is being made
+  pub fields : List Text
+  pub types : List Ty  -- of the fields, in terms of `params`
+  pub consts : List ℕ  -- fields of a mutable struct that are never set again
+  pub atomics : List ℕ
+  pub kind : Kind
+  pub builtin : Option Builtin  -- its value is called by that row of the table, and by no method
+
+pub record Method : Type 0 where
+  pub sig : Ty  -- the tuple type of the function and its arguments, under its variables
+  pub name : Text
+  pub home : ℕ
+  pub body : Option Body  -- none: only its generator makes code
+  pub generator : Option Val
+  pub object : Ref  -- the `Method` that a program can look at
+
+-- What a name in a module means.
+pub data Meaning : Type 0 where
+  constant : Cell → Meaning
+  variable : Ref → Ty → Meaning  -- the object whose one cell holds its value, and the type of what it may hold
+  declared : Ref → Meaning  -- `global x`, and nothing more: a constant may still take its place
+  imported : ℕ → Text → Bool → Meaning  -- another module's name; with `import`, methods may be added to it
+
+pub data Event : Type 0 where
+  adds : Method → Event
+  removes : ℕ → Event  -- a method, by the number of its event
+  means : ℕ → Text → Meaning → Event  -- in this module, this name
+  uses : ℕ → ℕ → Event  -- `using`: a module, and the one whose exported names it sees
+  exports : ℕ → Text → Event
+
+-- **A world is a number of events.** Code in world `w` sees the first `w` of them, and no later one can change that.
+pub record Defs : Type 0 where
+  pub types : List Decl  -- `named n` is number `n`. They only grow, and belong to no world
+  pub modules : List (Text × ℕ)  -- a name, and the module around it
+  pub events : List Event
+
+-- ---- Objects
+
+pub data Held : Type 0 where
+  cells : List Cell → Held  -- a mutable struct's fields, a Memory's elements, or a String's bytes and the zero byte after them
+  code : Body → Held  -- a `CodeInfo`
+
+pub record Obj : Type 0 where
+  pub type : Ty  -- what it was made as
+  pub at : Option ℕ  -- its address, as a number; none if its maker had no room left to give it one
+  pub held : Held
+
+-- ---- Tasks
+
+pub record Handler : Type 0 where
+  pub target : ℕ  -- the catch block's first statement
+  pub scope : Val  -- as it was at `enter`; the world too
+  pub world : ℕ
+
+pub record Frame : Type 0 where
+  pub body : Body
+  pub pc : ℕ
+  pub slots : List Cell
+  pub vals : List Cell  -- each statement's value, once it has run
+  pub statics : List Val
+  pub handlers : List Handler  -- the innermost first
+  pub world : ℕ
+
+-- The addresses that a task has to give: to its objects from the low end, and to its children's stretches from the high end.
+pub record Stretch : Type 0 where
+  pub low : ℕ
+  pub high : ℕ
+  pub children : ℕ
+
+-- What the task waits for from outside. The world sees and answers with plain data, and never with an object.
+pub data Datum : Type 0 where
+  number : ℕ → Datum
+  bytes : List ℕ → Datum
+
+pub data Request : Type 0 where
+  write : ℕ → List ℕ → Request  -- to a stream
+  read : ℕ → ℕ → Request  -- from a stream, at most so many bytes
+  clock : Request
+  entropy : ℕ → Request
+  event : Request  -- nothing here can go on: what happened outside?
+  system : Text → List Datum → Request  -- any other C function that touches the outside, by its name
+
+-- An exception being handled, and where it was thrown: a function's name, a file and a line for each frame.
+pub record Caught : Type 0 where
+  pub value : Val
+  pub trace : List (Text × Text × ℕ)
+
+pub record Task : Type 0 where
+  pub stack : List Frame  -- the running one first. Its callers stand at the statement that waits for a value
+  pub caught : List Caught  -- the newest first
+  pub scope : Val
+  pub made : ℕ  -- how many objects it has made
+  pub room : Stretch
+  pub asks : Option Request
+  pub finalizers : List (Ref × Val)
+
+-- ---- How a run ends
+
+-- Where this definition says no more. **These aren't Julia's exceptions: no handler ever receives one, for they are no values.**
+pub data Stop : Type 0 where
+  unsupported : Text → Stop  -- we haven't defined it
+  gave_up : Text → Stop  -- a question about types that we couldn't settle: never read as "no"
+  undefined : Text → Stop  -- the program did what Julia leaves undefined, such as reading outside an object
+
+pub data Ending : Type 0 where
+  exits : ℕ → Ending
+  uncaught : Val → Ending
+  stops : Stop → Ending
+
+-- ---- The whole
+
+-- A map is a list of pairs in the order of the names, so that it doesn't show in which order things were made.
+abbrev pub Map : Type 0 → Type 0
+Map A = List (Ref × A)
+
+pub record Thread : Type 0 where
+  pub runs : Ref  -- a task
+  pub next : Option Ref  -- the one to switch to, once chosen
+
+pub record State : Type 0 where
+  pub heap : Map Obj
+  pub tasks : Map Task
+  pub defs : Defs
+  pub threads : List Thread  -- one, unless the host gives more
+  pub over : Option Ending
