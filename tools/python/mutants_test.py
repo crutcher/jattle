@@ -389,11 +389,13 @@ class SampleTest(unittest.TestCase):
 
 
 class SampleChangedTest(unittest.TestCase):
-    """`--changed` end to end, in a scratch root, with every build passing: so each mutant survives."""
+    """`--changed` end to end, in a scratch root, with every build passing: so each mutant survives.
+    Crate `one` may have one record for every file; `two` never does, so it is sampled for a kill rate."""
 
     CRATE = "pub fn inc(x: u64) -> u64\n{\n    let y = x + 1;\n    y\n}\n"
 
-    def run_sample(self, known):
+    def run_sample(self, known, records=None, rate_count=2, rate_budget=60, check=None):
+        """`records` is {path under tests/mutants/two/: text}; "STAMP" in it is a current stamp of two's lib.rt."""
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)
             for name in ["one", "two"]:
@@ -402,33 +404,68 @@ class SampleChangedTest(unittest.TestCase):
             (root / "tests/mutants").mkdir(parents=True)
             if known is not None:
                 (root / "tests/mutants/one.txt").write_text(known)
+            stamp = stamp_line("c" * 40, blob_of(root / "crates/g/two/src/lib.rt"),
+                               {"mutants": 2, "killed": 0, "survived": 2, "timeout": 0})
+            for rel, text in (records or {}).items():
+                (root / "tests/mutants/two" / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / "tests/mutants/two" / rel).write_text(text.replace("STAMP", stamp))
             dirs = {n: pathlib.PurePosixPath(f"crates/g/{n}") for n in ["one", "two"]}
-            args = argparse.Namespace(changed="main", seed=5, count=4, budget=60, timeout=10, no_tests=True, test=[])
+            args = argparse.Namespace(changed="main", seed=5, count=4, budget=60, timeout=10, no_tests=True, test=[],
+                                      rate_count=rate_count, rate_budget=rate_budget, no_log=False)
             out = io.StringIO()
             with mock.patch.multiple(mutants, ROOT=root, crate_dirs=lambda: dirs, crate_path=lambda n: str(dirs[n]),
+                                     library_dirs=lambda: dirs, head_commit=lambda: "ab" * 20,
                                      label=lambda n: f"//{dirs[n]}:{n}", build=lambda *a: "survived",
                                      changed_paths=lambda base: ["crates/g/one/src/lib.rt", "crates/g/two/README.md"]), \
                     contextlib.redirect_stdout(out):
                 code = mutants.sample_changed(args)
+                if check:
+                    check(root)
             self.assertEqual((root / "crates/g/one/src/lib.rt").read_text(), self.CRATE)
+            self.assertEqual((root / "crates/g/two/src/lib.rt").read_text(), self.CRATE)
             return code, out.getvalue()
 
     def test_an_unlisted_survivor_fails_and_says_how_to_record_it(self):
         code, out = self.run_sample("plus-to-minus | let y = x - 1; | the same here\n")
         self.assertEqual(code, 1)
         self.assertIn("equivalent crates/g/one/src/lib.rt:3: plus-to-minus", out)
-        self.assertIn("would be listed as: literal-plus-one | let y = x + 2; | WHY", out)
-        self.assertIn("two: skipped, since it has no recorded run", out)
+        self.assertIn("would be listed in tests/mutants/one.txt as: literal-plus-one | let y = x + 2; | WHY", out)
 
     def test_listed_survivors_pass(self):
         code, out = self.run_sample("plus-to-minus | let y = x - 1; | same\nliteral-plus-one | let y = x + 2; | same\n")
         self.assertEqual(code, 0, out)
-        self.assertIn("2 crate(s) changed since main, 1 sampled", out)
+        self.assertIn("2 crate(s) changed since main, 2 sampled", out)
+        self.assertIn("kill rate: one: 0 of 2 killed (0%)\n", out)
 
-    def test_a_crate_with_no_recorded_run_is_skipped(self):
+    def test_a_crate_with_no_record_gives_a_kill_rate_and_never_fails(self):
         code, out = self.run_sample(None)
         self.assertEqual(code, 0, out)
-        self.assertIn("0 sampled", out)
+        self.assertIn("two: 2 mutant(s) of the whole crate, for a kill rate", out)
+        self.assertIn("kill rate: two: 0 of 2 killed (0%), from the whole crate (no record yet)", out)
+        self.assertIn("two: survived in a file with no current record, so counted in the rate and not failed", out)
+
+    def test_a_current_records_survivor_fails_and_a_stale_ones_does_not(self):
+        code, out = self.run_sample(None, {"lib.txt": "STAMP\nplus-to-minus | let y = x - 1; | same\n"})
+        self.assertEqual(code, 1, out)
+        self.assertIn("equivalent crates/g/two/src/lib.rt:3: plus-to-minus", out)
+        self.assertIn("would be listed in tests/mutants/two/lib.txt as: literal-plus-one | let y = x + 2; | WHY", out)
+        self.assertIn("from the whole crate (per-file records)", out)
+        # A stamp of other text is stale: the file has changed since its run, so it doesn't fail.
+        stale = "# ran at " + "c" * 40 + " (file " + "d" * 40 + "): 2 mutants, 0 killed, 2 survived, 0 timed out"
+        code, out = self.run_sample(None, {"lib.txt": stale + "\n"})
+        self.assertEqual(code, 0, out)
+
+    def test_the_rate_has_its_own_budget_and_count(self):
+        code, out = self.run_sample(None, rate_budget=-1)
+        self.assertIn("two: skipped, since the budget is spent", out)
+        code, out = self.run_sample(None, rate_count=0)
+        self.assertIn("two: skipped, since it has no record for every file and --rate-count is 0", out)
+
+    def test_each_sample_is_logged(self):
+        def check(root):
+            rows = mutants.rates_summary(root / mutants.RATES)
+            self.assertEqual([r[:4] for r in rows], [("one", 1, 2, 0), ("two", 1, 2, 0)])
+        self.run_sample("plus-to-minus | let y = x - 1; | same\n", check=check)
 
 
 if __name__ == "__main__":

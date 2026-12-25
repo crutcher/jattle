@@ -381,10 +381,14 @@ step "A sample of the changed crates' mutants: no new survivor (#117)"
 # Last, since each mutant rebuilds its crate's outputs in bazel-bin, which the steps above run. A few
 # mutants of each crate changed since origin/main (PRESUBMIT_MUTANTS, default 4; 0 skips the step),
 # seeded from the commit, built one at a time, and none started past PRESUBMIT_MUTANTS_BUDGET seconds
-# (default 900). A crate with no tests/mutants/NAME.txt is skipped with a note; only a survivor that
-# its file doesn't list fails.
+# (default 900); only a survivor that its tests/mutants/NAME.txt doesn't list fails. A changed crate
+# with no such file (a big one recorded a file at a time, or none yet, #1710) gets a kill rate:
+# PRESUBMIT_MUTANTS_RATE mutants (default 2) of the whole crate, within PRESUBMIT_MUTANTS_RATE_BUDGET
+# seconds of their own (default 180), failing only on a survivor in a file whose current record
+# doesn't list it. The rates go to build/mutants/rates.tsv; `mutants.py --rates` sums them.
 if [ $build = yes ] && [ "${PRESUBMIT_MUTANTS:-4}" -gt 0 ] && git rev-parse --verify -q origin/main > /dev/null; then
-  tools/python/mutants.py --changed origin/main --count "${PRESUBMIT_MUTANTS:-4}" --budget "${PRESUBMIT_MUTANTS_BUDGET:-900}" ||
+  tools/python/mutants.py --changed origin/main --count "${PRESUBMIT_MUTANTS:-4}" --budget "${PRESUBMIT_MUTANTS_BUDGET:-900}" \
+    --rate-count "${PRESUBMIT_MUTANTS_RATE:-2}" --rate-budget "${PRESUBMIT_MUTANTS_RATE_BUDGET:-180}" ||
     fail "a mutant of a changed crate survived, and tests/mutants/ doesn't list it: see above for how to kill or record it"
   [ -z "$(git status --porcelain)" ] || fail "the mutants left the tree changed: bun tools/typescript/src/plant.ts --restore puts it back"
 else
