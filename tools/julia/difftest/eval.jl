@@ -121,7 +121,8 @@ intr(k, a, b, c) = show_value(INTRINSICS[k + 1](a, b, c))
 # String builtins (#2120), called on `String`, `Char` and `Int64` values, in the order of the driver's
 # `str_name`. Append only, so that two layers' additions merge.
 const STR_NAMES = ["length", "ncodeunits", "codeunit", "getindex", "iterate", "thisind", "nextind", "lastindex",
-    "firstindex", "*", "==", "isless", "<", "isequal", "string", "repr", "print", "println"]
+    "firstindex", "*", "==", "isless", "<", "isequal", "string", "repr", "print", "println",
+    "prevind", "isvalid"]
 
 # A string call's argument, as the driver's `str_arg` reads it: the first hex digit is its kind, and the rest
 # its payload: `1` an `Int64` (16 digits), `2` a `String` (hex pairs), `3` a `Char` (Julia's word, 8 digits).

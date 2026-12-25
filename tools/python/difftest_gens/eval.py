@@ -126,7 +126,7 @@ def gen_vword(c):
 
 # The string builtins (#2120): their count in tools/julia/difftest/eval.jl's STR_NAMES, and the driver's
 # `str_name`. To be ported to TypeScript with the other eval generators (#1989).
-STR_NAMES = 18
+STR_NAMES = 20
 
 
 def gen_str_name(c):

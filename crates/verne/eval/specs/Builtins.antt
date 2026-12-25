@@ -133,6 +133,8 @@ table =
   entry (bytes "UInt64") 66 false false 1 (some 1) ∷
   entry (bytes "Int128") 67 false false 1 (some 1) ∷
   entry (bytes "UInt128") 68 false false 1 (some 1) ∷
+  entry (bytes "prevind") 69 false false 2 (some 2) ∷
+  entry (bytes "isvalid") 70 false false 2 (some 2) ∷
   entry (bytes "add_float") 100 false false 2 (some 2) ∷
   entry (bytes "sub_float") 101 false false 2 (some 2) ∷
   entry (bytes "mul_float") 102 false false 2 (some 2) ∷
@@ -216,7 +218,7 @@ op_of n = lookup n table
 
 -- How many operations have a function value: the intrinsics after them (100 to 121) have none here.
 abbrev pub OPS : ℕ
-OPS = 68
+OPS = 70
 
 -- Each operation's name as Julia prints its function, from operation 1.
 abbrev pub fn_names : List (List ℕ)
@@ -289,6 +291,8 @@ fn_names =
   bytes "UInt64" ∷
   bytes "Int128" ∷
   bytes "UInt128" ∷
+  bytes "prevind" ∷
+  bytes "isvalid" ∷
   []
 
 -- Each intrinsic's name as Julia shows its value, from operation 100 (#1607).
@@ -344,7 +348,7 @@ core_op k = eqb k 21 || eqb k 31 || eqb k 34 || (leb 42 k && leb k 44) || eqb k 
 
 -- Whether operation `k` is a function a program can read.
 abbrev pub fn_op : ℕ → Bool
-fn_op k = leb 1 k && leb k OPS && not (leb 28 k && leb k 30) && not (eqb k 35) && not (eqb k 57) && not (leb 60 k)
+fn_op k = leb 1 k && leb k OPS && not (leb 28 k && leb k 30) && not (eqb k 35) && not (eqb k 57) && not (leb 60 k && leb k 68)
 
 -- How operation `k`'s value prints: its name, but `Colon()` for `:`.
 abbrev pub shown : ℕ → List ℕ
@@ -1394,7 +1398,7 @@ ordering o = (leb 17 o && leb o 20) || eqb o 56
 -- integer added (1) or subtracted (2), an integer and a character added, two characters subtracted
 -- (#1582); or `isequal` (55) of any two, one a string or a character.
 abbrev pub text_pair : ℕ → Value → Value → Bool
-text_pair o (str b) (int k) = eqb o 33 || eqb o 39 || eqb o 53 || eqb o 54 || eqb o 55
+text_pair o (str b) (int k) = eqb o 33 || eqb o 39 || eqb o 53 || eqb o 54 || eqb o 55 || eqb o 69 || eqb o 70
 text_pair o (str a) (str b) = ordering o || eqb o 55
 text_pair o (chr a) (chr b) = ordering o || eqb o 2 || eqb o 55
 text_pair o (chr c) (int k) = eqb o 1 || eqb o 2 || eqb o 55
@@ -1412,7 +1416,7 @@ text_args o other = false
 
 abbrev pub text_shape : ℕ → List Value → Bool
 text_shape o vs = (eqb o 1 || eqb o 2 || eqb o 28 || eqb o 29 || eqb o 32 || eqb o 33 || eqb o 39 || eqb o 40 || eqb o 41
-  || ordering o || (leb 52 o && leb o 56))
+  || ordering o || (leb 52 o && leb o 56) || eqb o 69 || eqb o 70)
   && text_args o vs
 
 -- Byte strings in order (#744), as Julia's `cmp(a::String, b::String)`: by the first byte that differs,
@@ -1448,6 +1452,12 @@ str_thisind b k = cond (eqb k 0) (ok (int 0)) (cond (eqb k (length b + 1)) (ok (
   (cond (tx.inbounds b k) (ok (int (tx.thisind_in b k))) (str_bounds b k)))
 
 -- `nextind(s, k)`: 1 after 0.
+-- `prevind(s, k)` (#2120), as `strings/basic.jl`'s `prevind(s, i, 1)`: a `BoundsError` unless
+-- `0 < k ≤ ncodeunits(s) + 1`; 0 for 1; else `thisind(s, k - 1)`, the start of the character before `k`.
+abbrev pub str_prevind : List ℕ → ℕ → Outcome
+str_prevind b k = cond (leb 1 k && leb k (length b + 1)) (cond (eqb k 1) (ok (int 0)) (ok (int (tx.thisind_in b (k - 1)))))
+  (str_bounds b k)
+
 abbrev pub str_nextind : List ℕ → ℕ → Outcome
 str_nextind b k = cond (eqb k 0) (ok (int 1)) (cond (tx.inbounds b k) (ok (int (tx.nextind_in b k))) (str_bounds b k))
 
@@ -1477,7 +1487,8 @@ char_number o c = elim (ch.codepoint c) [
 -- one is `===`).
 abbrev pub text_call2 : ℕ → Value → Value → Outcome
 text_call2 o (str b) (int k) = cond (eqb o 55) (ok (bool (identical (str b) (int k)))) (cond (eqb o 33) (str_index b k) (cond (eqb o 39) (str_iterate b k)
-  (cond (eqb o 53) (str_thisind b k) (str_nextind b k))))
+  (cond (eqb o 53) (str_thisind b k) (cond (eqb o 69) (str_prevind b k) (cond (eqb o 70) (ok (bool (tx.isvalid b k)))
+  (str_nextind b k))))))
 text_call2 o (str a) (str b) = cond (eqb o 55) (ok (bool (identical (str a) (str b))))
   (ok (bool (ordered_by o (bytes_less a b) (bytes_less b a))))
 text_call2 o (chr a) (chr b) = cond (eqb o 55) (ok (bool (identical (chr a) (chr b))))
@@ -1587,7 +1598,7 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (text_shape (op_of name) vs) (text_call (op_of name) vs)
   (cond (eqb (op_of name) 57) (char_call vs)
   (cond (leb 58 (op_of name) && leb (op_of name) 68) (widths_call (op_of name) vs)
-  (cond (leb 52 (op_of name) && leb (op_of name) 56) (thrown unsupported)
+  (cond ((leb 52 (op_of name) && leb (op_of name) 56) || eqb (op_of name) 69 || eqb (op_of name) 70) (thrown unsupported)
   (cond (leb 28 (op_of name) && leb (op_of name) 30) (conversion (op_of name) name vs)
   (cond (eqb (op_of name) 31) (ok (tuple (of_list vs)))
   (cond (eqb (op_of name) 32) (length_of name vs)
