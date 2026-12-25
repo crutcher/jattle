@@ -209,6 +209,46 @@ domain, issues are grouped by their `area:*` label.
 - **New domains** are added to the map, with their label, at a plan step. A new issue gets its
   domain and area when it is filed.
 
+## Feature order
+
+The feature-order review ([META_CYCLE.md](META_CYCLE.md)) re-ranks feature work from what the
+missing features force. Its conclusions live in the project's order and on #1340; this section keeps
+the rules it ranks by, and the order as last reviewed.
+
+**The rules it ranks by:**
+- **A measured gap goes before a proof that unblocks nothing.** The measure is the workaround
+  surface: the programs under `tests/conformance/unsupported/` by the issue each cites, the shapes a
+  difftest generator leaves out, and the refusals in code that name an issue. An issue that accounts
+  for refused programs ranks ahead of completeness and refinement proofs in the same milestone.
+- **The chain to running programs goes first inside a milestone.** Layers on the blocked-by path to
+  the first program that runs end to end rank ahead of layers beside the path.
+- **The folder must measure the gap.** A feature that is refused has a program in `unsupported/`
+  citing its open issue. A broad gap with no program there (2026-12-25: methods with `where`,
+  capturing closures, `do`, `try`) is invisible to the review, so the review files one.
+- **A crate past three times its line budget gets a window.** New claims in it stop, the claims in
+  flight land, one agent splits it, and claims resume. Every edit to a large crate reruns its whole
+  theorem check, and every layer in flight there is a merge repair
+  ([TOOLCHAIN.md](TOOLCHAIN.md#what-a-pool-day-costs)). When to hold a window is the maintainer's
+  to confirm, as a `decision` on the split's issue.
+- **A milestone's number is not its rank.** An issue with no milestone that accounts for refused
+  programs can rank ahead of a later milestone's work, and of the current one's refinements.
+
+**The order as reviewed on 2026-12-25 (#1721):**
+
+1. M9's chain to a method with `where` that runs: #1231 → #1233 → #1234 → #1236 → #1237 → #1238 →
+   #1239. #1233 and #1234 are the next claims in `types`.
+2. The measured gaps, which are outside `types`: #940 (integer `^` by a negative literal: 9 of the
+   33 refused programs, two generator carve-outs), then #1104 (built-in constructors, 5 programs,
+   after #1234), #836 and #793.
+3. The compiler stage's switch-over, #1692 and #1693, while `eval` is still small enough to move
+   cheaply. Its later layers (#1695 to #1699, #1711) follow M9's chain: they unblock no program,
+   and wait on #1688 and #1544.
+4. M9's refinements, after #1236: #1314, #1315, #1371, #1241, #1351.
+5. The `types` split (#795) in a window before #1237's declared-name layers (#1701 to #1706): see
+   the decision on #795.
+
+Nothing in M10, M11 or M12 accounts for a refused program today, so none of it moves ahead of M9.
+
 ## Plan steps
 
 The forecast changes only at a plan step. A plan step is triggered by:
