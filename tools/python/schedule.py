@@ -80,11 +80,13 @@ requests, the same days), each clamped, times the iteration's days. A task costs
 an iteration takes tasks while neither budget would be passed. Before any actuals are recorded, the
 room is the count of issues closed a day. `--per-iteration` overrides it.
 
-Estimates and actuals are four number fields: `Estimate (h)` and `Layers`, on the fixed scale 1, 2, 4,
-8, 16, 32, set by the issue's filer and reviewed at the planning pass, and `Actual (h)` and `Actual
-layers`, recorded at hand-off (`actuals`, which `tools/shell/handoff.sh` runs): the agent-hours from
-each claim comment to its last `**Handed off**`, summed over claims, and the PRs handed off, all of
-them. An epic carries none: it sums its sub-issues. A task with no estimate counts as the median
+Estimates and actuals are four number fields: `Estimate (h)` and `Layers`, on the fixed scale 0.25,
+0.5, 1, 2, 4, 8, 16, 32, set by the issue's filer and reviewed at the planning pass, and `Actual (h)`
+and `Actual layers`, recorded at hand-off (`actuals`, which `tools/shell/handoff.sh` runs): the
+agent-hours from each claim's start to its last `**Handed off**`, summed over claims, and the PRs
+handed off, all of them. A claim starts at the earlier of its comment and its first commit (the
+earliest authored commit of the PRs it handed off, which a rebase keeps, else of the branch it
+names), never before the issue was filed (#2262's calibration: claims were often posted late). An epic carries none: it sums its sub-issues. A task with no estimate counts as the median
 actuals until it has one. `calibration` tables the actuals, to estimate from. The Roadmap view draws by the date field its settings name, which has to be Iteration (set in the
 web UI). An
 epic (type Epic, or with no type, labelled `epic`) takes no room: it goes in the iteration of its
@@ -144,7 +146,7 @@ KINDS = ("Feature", "Meta", "Introspection")
 # hand-off (`actuals`). An epic carries none: it sums its sub-issues.
 ESTIMATE, EST_LAYERS, ACTUAL, ACTUAL_LAYERS = "Estimate (h)", "Layers", "Actual (h)", "Actual layers"
 NUMBER_FIELDS = (ESTIMATE, EST_LAYERS, ACTUAL, ACTUAL_LAYERS)
-SCALE = (1, 2, 4, 8, 16, 32)
+SCALE = (0.25, 0.5, 1, 2, 4, 8, 16, 32)
 # The work queue's states (docs/PLANNING.md), each with the Status option names that mean it, lower
 # case, the preferred first: Todo is Backlog until the maintainer renames it.
 QUEUE = {"backlog": ("backlog", "todo"), "ready": ("ready",), "progress": ("in progress",),
@@ -1013,20 +1015,33 @@ def report_reset(proj, rows, its, place, per):
 
 # ---- Actuals: what the work took, from the claim comments
 
-def actuals(records):
+def actuals(records, first_commit=None, created=None):
     """What an issue's work took, from its claim records (`parse_comment`, any order): {"hours": the
-    agent-hours from each claim to its last hand-off, summed over the claims that were handed off
-    (None if none was), "layers": how many pull requests its hand-offs named, all of them, once each
-    (None if none)}. Claims are followed by `settle`'s rule: a claim that loses a race counts nothing;
-    a release or revocation ends a claim, and a new claim begins a new span."""
+    agent-hours from each claim's start to its last hand-off, summed over the claims that were handed
+    off (None if none was), "layers": how many pull requests its hand-offs named, all of them, once
+    each (None if none)}. Claims are followed by `settle`'s rule: a claim that loses a race counts
+    nothing; a release or revocation ends a claim, and a new claim begins a new span.
+
+    A claim's span starts at the earlier of its comment and its first commit (agents often claim
+    after much of the work): `first_commit(prs, branch)` gives that, the earliest authored commit of
+    the PRs the claim handed off, else of the branch the claim names, or None. The start is clamped
+    to no earlier than `created` (when the issue was filed, a datetime) and than the last span's end."""
     hours, prs = 0.0, set()
-    holder, spans = None, 0
+    holder, spans, floor = None, 0, created
 
     def close():
-        nonlocal hours, spans
+        nonlocal hours, spans, floor
         if holder and holder["last"]:
-            hours += (holder["last"] - holder["at"]).total_seconds() / 3600
+            start = holder["at"]
+            if first_commit:
+                first = first_commit(sorted(holder["prs"]), holder["branch"])
+                if first and first < start:
+                    start = first
+            if floor and start < floor:
+                start = floor
+            hours += max(0.0, (holder["last"] - start).total_seconds() / 3600)
             spans += 1
+            floor = max(floor, holder["last"]) if floor else holder["last"]
 
     for r in sorted((r for r in records if r), key=lambda r: r["id"]):
         t, kind = r["at"], r["kind"]
@@ -1038,7 +1053,8 @@ def actuals(records):
                 holder["lease"] = max(holder["lease"], r["lease"])  # a renewal, the same span
                 continue
             close()
-            holder = {"agent": r["agent"], "at": t, "lease": r["lease"], "handed": False, "last": None}
+            holder = {"agent": r["agent"], "at": t, "lease": r["lease"], "handed": False, "last": None,
+                      "prs": set(), "branch": r.get("branch")}
         elif kind == "heartbeat":
             if live and not holder["handed"] and holder["agent"] == r["agent"]:
                 holder["lease"] = max(holder["lease"], r["lease"])
@@ -1050,16 +1066,71 @@ def actuals(records):
             prs.update(r["prs"])
             if live and r["agent"] in (None, holder["agent"]):
                 holder["handed"], holder["last"] = True, t
+                holder["prs"].update(r["prs"])
     close()
     return {"hours": round(hours, 1) if spans else None, "layers": len(prs) or None}
 
 
-def plan_actuals(rows, thread_of):
+def pr_first_commits(numbers, batch=20):
+    """Each pull request's earliest authored commit (a datetime), by number: its own commits, those
+    not in its base, so a rebase or a merge of main brings in none of main's; the authored date
+    survives a rebase. Batched, `READ_PAUSE` apart; a PR with no commits read is left out."""
+    out = {}
+    numbers = sorted(set(numbers))
+    for k in range(0, len(numbers), batch):
+        if k:
+            time.sleep(READ_PAUSE)
+        part = numbers[k:k + batch]
+        fields = " ".join(f"p{n}: pullRequest(number: {n}) {{ commits(first: 100) {{ nodes {{ commit {{ authoredDate }} }} }} }}"
+                          for n in part)
+        data = graphql("query($o: String!, $r: String!) { repository(owner: $o, name: $r) { %s } }" % fields,
+                       o=OWNER, r=REPO)["repository"]
+        for n in part:
+            dates = [parse_time(c["commit"]["authoredDate"])
+                     for c in ((data.get(f"p{n}") or {}).get("commits") or {}).get("nodes", [])
+                     if (c.get("commit") or {}).get("authoredDate")]
+            if dates:
+                out[n] = min(dates)
+    return out
+
+
+def branch_first_commit(branch):
+    """The earliest authored commit on `branch` that main doesn't have (GitHub's compare), or None if
+    the branch is gone or has none."""
+    try:
+        said = gh_read("api", f"repos/{OWNER}/{REPO}/compare/main...{branch}", "--jq",
+                       "[.commits[].commit.author.date] | min // empty")
+    except subprocess.CalledProcessError:
+        return None
+    time.sleep(READ_PAUSE)
+    return parse_time(said.strip()) if said.strip() else None
+
+
+def first_commit_finder(pr_first):
+    """`actuals`' `first_commit`: the earliest of the PRs' first commits (`pr_first`, by number), else,
+    for a claim whose PRs have none read, its branch's (`branch_first_commit`, asked once each)."""
+    branches = {}
+
+    def first(prs, branch):
+        dates = [pr_first[n] for n in prs if n in pr_first]
+        if dates:
+            return min(dates)
+        if not branch:
+            return None
+        if branch not in branches:
+            branches[branch] = branch_first_commit(branch)
+        return branches[branch]
+    return first
+
+
+def plan_actuals(rows, thread_of, first_commit=None):
     """The actuals to write: [(row, field name, value)] where `actuals` of a row's thread
-    (`thread_of[number]`) differs from its recorded value."""
+    (`thread_of[number]`, with the issue's creation time), with `first_commit`, differs from its
+    recorded value."""
     out = []
     for r in rows:
-        got = actuals(claim_records(thread_of.get(r["number"]) or {}))
+        thread = thread_of.get(r["number"]) or {}
+        got = actuals(claim_records(thread), first_commit, parse_time(thread.get("created")))
         for name, key, value in ((ACTUAL, "actual_h", got["hours"]), (ACTUAL_LAYERS, "actual_layers", got["layers"])):
             if value is not None and r.get(key) != value:
                 out.append((r, name, value))
@@ -1076,11 +1147,16 @@ def closed_within(rows, days, now=None):
 
 def record_actuals(proj, rows, apply=False):
     """Computes `Actual (h)` and `Actual layers` for `rows` from their threads (read `threads`' batch
-    at a time) and, with `apply`, writes those that change (`set_values`, paced). Returns the plan."""
+    at a time) and their PRs' first commits (`pr_first_commits`, a batch at a time; a claim's branch
+    by REST where its PRs give none) and, with `apply`, writes those that change (`set_values`,
+    paced). Returns the plan."""
     missing = [n for n in (ACTUAL, ACTUAL_LAYERS) if n not in proj["numbers"]]
     if missing:
         sys.exit(f"schedule.py: the project has no {' or '.join(map(repr, missing))} field (schedule.py setup)")
-    plan = plan_actuals(rows, threads([r["number"] for r in rows]) if rows else {})
+    thread_of = threads([r["number"] for r in rows]) if rows else {}
+    handed = {n for t in thread_of.values() for rec in claim_records(t) if rec["kind"] == "handed off"
+              for n in rec["prs"]}
+    plan = plan_actuals(rows, thread_of, first_commit_finder(pr_first_commits(handed) if handed else {}))
     if apply:
         set_values(proj, [(r["item"], proj["numbers"][name], "{number: %s}" % json.dumps(value))
                           for r, name, value in plan])
@@ -1919,7 +1995,7 @@ def sync_claimable(proj, apply=False, rows=None):
     return plan
 
 
-THREAD = ("id number state body labels(first: 50) { nodes { name } } "
+THREAD = ("id number state createdAt body labels(first: 50) { nodes { name } } "
           "comments(last: 100) { nodes { databaseId createdAt author { login } body } }")
 
 
@@ -1940,6 +2016,7 @@ def threads(numbers, batch=20):
         for n in part:
             node = data.get(f"i{n}") or {}
             out[n] = {"issue": node.get("id"), "number": n, "state": node.get("state"), "body": node.get("body") or "",
+                      "created": node.get("createdAt"),
                       "labels": [l["name"] for l in (node.get("labels") or {}).get("nodes", [])],
                       "comments": [{"id": c["databaseId"], "at": c["createdAt"],
                                     "author": (c.get("author") or {}).get("login"), "body": c["body"] or ""}

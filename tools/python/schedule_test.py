@@ -56,6 +56,9 @@ class FakeProject:
         self.statuses = {f"s{k}": name for k, name in enumerate(statuses)}
         # Whether the four number fields exist (`setup` makes them); when PRs were merged (mergedAt).
         self.number_fields, self.merged = number_fields, list(merged)
+        # Each PR's commits' authored dates, each branch's first commit not in main (compare), and
+        # when each issue was filed: `actuals`' first commits.
+        self.pr_commits, self.branch_first, self.created = {}, {}, {}
         self.agent_field = agent_field
         # The Claimable field's option names, or None without the field; the repository's labels by name
         # (the status:* ones are taken as there), as {"name", "color", "description"}.
@@ -128,6 +131,7 @@ class FakeProject:
         known = next((i for i in self.items + self.prs if i["number"] == n), None)
         labels = (known or {}).get("labels") or []
         return {"id": f"C{n}", "number": n, "state": (known or {}).get("state", "OPEN"), "body": self.bodies.get(n, ""),
+                "createdAt": self.created.get(n),
                 "labels": {"nodes": [{"name": l} for l in labels]}, "comments": {"nodes": list(self.thread.get(n, []))}}
 
     def config(self):
@@ -181,6 +185,10 @@ class FakeProject:
         if "search(" in query:
             return {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None},
                                "nodes": [{"number": n} for n in sorted(self.thread)]}}
+        if "pullRequest(number" in query:
+            return {"repository": {f"p{n}": {"commits": {"nodes": [
+                {"commit": {"authoredDate": d}} for d in self.pr_commits.get(int(n), [])]}}
+                for n in re.findall(r"\bp(\d+): pullRequest", query)}}
         if "issueOrPullRequest" in query:
             return {"repository": {f"i{n}": self.node(int(n)) for n in re.findall(r"\bi(\d+): issueOrPullRequest", query)}}
         if "label(name" in query:
@@ -301,6 +309,11 @@ class FakeProject:
                                 "labels": labels(i["labels"]), "updatedAt": i["updated"]}
                                for i in self.items
                                if (every or i["state"] == "OPEN") and (wanted is None or wanted in i["labels"])])
+        if args[0] == "api" and "/compare/main..." in args[1]:
+            branch = args[1].split("...", 1)[1]
+            if branch not in self.branch_first:
+                raise schedule.subprocess.CalledProcessError(1, ["gh", *args])
+            return (self.branch_first[branch] or "") + "\n"
         if args[0] == "api" and args[1].endswith("/commits/main"):
             return "2027-01-01T00:00:00Z\n"
         raise AssertionError(args)
@@ -736,6 +749,34 @@ class ScheduleTest(unittest.TestCase):
         # Never handed off: nothing known.
         self.assertEqual(schedule.actuals([self.record(1, 0, a)]), {"hours": None, "layers": None})
 
+    def test_a_claim_starts_at_its_first_commit_if_earlier_never_before_the_issue(self):
+        a = schedule.claimed_comment("crutcher/aaaaaa", schedule.datetime.datetime(
+            2026, 12, 30, tzinfo=schedule.datetime.timezone.utc), branch="crutcher/aaaaaa/x")
+        hand = lambda *prs: schedule.claim_line("handed off", "crutcher/aaaaaa", prs=prs)
+        at = lambda h: schedule.datetime.datetime(2026, 12, 20, tzinfo=schedule.datetime.timezone.utc) \
+            + schedule.datetime.timedelta(hours=h)
+        recs = [self.record(1, 0, a), self.record(2, 1, hand(10))]
+        # The PR's first commit, two hours before the claim: three hours in all.
+        self.assertEqual(schedule.actuals(recs, lambda prs, b: at(-2) if prs == [10] else None)["hours"], 3.0)
+        # A commit after the claim changes nothing; nor does none.
+        self.assertEqual(schedule.actuals(recs, lambda prs, b: at(0.5))["hours"], 1.0)
+        self.assertEqual(schedule.actuals(recs, lambda prs, b: None)["hours"], 1.0)
+        # Never before the issue was filed.
+        self.assertEqual(schedule.actuals(recs, lambda prs, b: at(-10), created=at(-1))["hours"], 2.0)
+        # The branch is asked for when the PRs give nothing.
+        finder, saved = schedule.first_commit_finder({}), schedule.gh_read
+        schedule.gh_read = lambda *args: "2026-12-19T22:00:00Z\n" if args[1].endswith("...crutcher/aaaaaa/x") else ""
+        try:
+            self.assertEqual(schedule.actuals(recs, finder)["hours"], 3.0)
+        finally:
+            schedule.gh_read = saved
+        # A second claim's span starts no earlier than the first one's end.
+        b = schedule.claimed_comment("crutcher/bbbbbb", schedule.datetime.datetime(
+            2026, 12, 30, tzinfo=schedule.datetime.timezone.utc))
+        recs += [self.record(3, 2, schedule.claim_line("released", "crutcher/aaaaaa")), self.record(4, 3, b),
+                 self.record(5, 4, schedule.claim_line("handed off", "crutcher/bbbbbb", prs=[11]))]
+        self.assertEqual(schedule.actuals(recs, lambda prs, b: at(-2))["hours"], 3.0 + 3.0)
+
     def test_actuals_backfill_the_closed_issues_and_write_only_what_changes(self):
         recent = self.closed_ago(24)
         rows = [(1, None, "CLOSED", {"closed": recent}), (2, None, "CLOSED", {"closed": self.closed_ago(24 * 9)}),
@@ -746,14 +787,20 @@ class ScheduleTest(unittest.TestCase):
             fake.post(n, self.claimed("aaaaaa"), at=start)
             fake.post(n, schedule.claim_line("handed off", "crutcher/aaaaaa", prs=[100 + n]),
                       at=start + schedule.datetime.timedelta(hours=2))
+        # #1's PR has a commit an hour before its claim, and one from main before #1 was filed, which a
+        # rebase can't bring in (a PR's commits are its own) but the clamp would stop anyway.
+        fake.created[1] = (start - schedule.datetime.timedelta(hours=1.5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fake.pr_commits[101] = [(start - schedule.datetime.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                                for h in (1, 5)]
         said = self.run_main("actuals")
         self.assertEqual((fake.writes, fake.requests), (0, 0))
-        # Only #1: #2 closed too long ago, #3 is an epic, #4 is open.
-        self.assertIn("#1: Actual (h) 2", said)
+        # Only #1: #2 closed too long ago, #3 is an epic, #4 is open. From the issue's filing, 1.5 h
+        # before the claim, to the hand-off 2 h after it.
+        self.assertIn("#1: Actual (h) 3.5", said)
         self.assertIn("#1: Actual layers 1", said)
         self.assertIn("2 values over 1 issues (a dry run", said)
         self.run_main("actuals", "--apply")
-        self.assertEqual((fake.item(1)["actual_h"], fake.item(1)["actual_layers"]), (2, 1))
+        self.assertEqual((fake.item(1)["actual_h"], fake.item(1)["actual_layers"]), (3.5, 1))
         self.assertEqual(fake.requests, 1)
         self.assertIn("0 values over 1 issues", self.run_main("actuals"))
         # Given issues, those alone, open or closed (handoff.sh's call).
