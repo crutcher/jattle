@@ -35,16 +35,23 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
 
 ## How it is checked
 
-- **Proofs** (#1883), listed in [`PROOFS.md`](PROOFS.md): `respond`, the driver's answer to its whole
+- **Proofs** (#1883, #1954), listed in [`PROOFS.md`](PROOFS.md): `respond`, the driver's answer to its whole
   input, is total and never panics. Every slice of a line is in bounds (`testfiles`' `Spans`), and every
   `requires` of `BigFloat` and `numtext` is met by a check that writes `error` or `toolarge`. Before the
   proof, a precision of 0 to `toint` or `cmp`, a malformed operand, or a shift past a word broke a
   contract or panicked; now each gives an answer line. `main` is the thin host at the system's edge (ADR
   0002), accepted by inspection.
-- **Not proved:** what each answer is. `BigFloat`'s parts (`class`, `is_negative`, `mantissa`,
-  `exponent`) have no contracts, so nothing can say what `float_text` writes. With contracts on them, an
-  Answer spec like `bigint_driver`'s would follow. Nor which line and words an answer is for (`Spans`
-  only).
+  - Each answer is [`specs/Answer.antt`](specs/Answer.antt)'s `Answer` for its operation (`answer`'s
+    contract), one branch for each operation of `bigfloat.jl`, each an operation's own function with
+    its own contract (`frombig_answer` … `arith_answer`). A float is written as `FloatText` of its
+    value, by `BigFloat`'s accessors (#1954): `nan`, `inf` or `0` with the sign, or `[-]M:E` reading
+    back as the mantissa in hex and the exponent in decimal. The values are `BigFloat`'s specs of the
+    operations (`mul_value`, `add_value`, `decimal_value`, …), and the texts `numtext`'s (`text_of`,
+    `parse_result`, `dec_exp`, `scale_round`). Where a call's contract allows two answers (`numtext`'s
+    `to_text` and `parse`, which may stop early, or `from_decimal_ziv`, whose rounds may not decide),
+    the spec allows both. A NaN's sign isn't read, since a value has none.
+- **Not proved:** which line and words an answer is for (`Spans` only); `bigint_driver` shows how,
+  with `testfiles`' `line_spans` and `word_spans` (#1944).
 - **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
   crates under `crates/` today (#1096).
 - **Tests** (`src/tests.rt`, #1189): the tests check `respond` on cases from the regression file,
