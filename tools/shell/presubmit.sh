@@ -302,6 +302,13 @@ else
   echo "warning: skipped, since julia $reference_julia isn't on the path" >&2
 fi
 
+step "syntax_treeform's printer: it prints as jtree does, and Julia and Verne read back the tree printed (#755)"
+if [ $build = yes ] && [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
+  python3 tools/python/jtree_check.py --rattle --count 2000 --seed 1 || fail "syntax_treeform's printer differs from jtree's, or writes source read as another tree"
+else
+  echo "warning: skipped, since julia $reference_julia isn't on the path or Bazel was skipped" >&2
+fi
+
 step "The conformance expectations are what Julia $reference_julia gives"
 if [ "$(julia --startup-file=no -e 'print(VERSION)' 2> /dev/null || true)" = "$reference_julia" ]; then
   tests/conformance/regenerate.sh

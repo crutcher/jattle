@@ -12,13 +12,21 @@ splats and `&x`; tuples; indexing; blocks in brackets; juxtaposition; and as sta
 destructuring, `op=`, `if`/`elseif`/`else`, `while`, `for` over several iterations, `outer` ones and
 patterns, `let`, `local`, `global`, `begin`, and function definitions, their parameters typed, with
 defaults and `...`; at the top level, on lines and after `;`. A mismatch prints the tree, the source and what Julia read, and the run fails.
+
+`--rattle` checks syntax_treeform's printer (`source`, #755 layer 4), proved equal to its spec, the same
+way: each tree, with no layout drawn, goes through its driver, which prints it and parses what it printed
+with Verne's parser (`passes`). The source must be jtree's (`source(tree)`), JuliaSyntax must read it back
+as the tree, and Verne's parser must agree.
+
+    tools/python/jtree_check.py --rattle --count 2000 --seed 1
 """
 import argparse
 import random
 import subprocess
 import sys
 
-from jtree import Leaf, Node, one_line, source
+from crate_dirs import crate_path
+from jtree import Leaf, Node, one_line, source, write
 from toolkit import JULIA, ROOT, julia_command, julia_version, reference_julia
 
 NAMES = ["a", "b", "x", "y", "z"]
@@ -193,22 +201,76 @@ class Gen:
         return Node("toplevel", tuple(x[0] if len(x) == 1 else Node("toplevel-;", tuple(x)) for x in lines))
 
 
+def julia_reads(sources):
+    """The tree JuliaSyntax reads from each source, on one line (`jtree_parse.jl`)."""
+    feed = "".join(src.encode().hex() + "\n" for src in sources)
+    return subprocess.run(julia_command(str(ROOT / "tools" / "julia" / "jtree_parse.jl")), input=feed,
+                          capture_output=True, text=True, check=True).stdout.splitlines()
+
+
+def rattle_prints(trees):
+    """The Rattle printer's answer for each tree: (its source or None, whether Verne's parser agrees)."""
+    label = f"//{crate_path('syntax_treeform')}/driver:syntax_treeform_driver_unproved"
+    built = subprocess.run(["bazel", "build", label], cwd=ROOT, capture_output=True, text=True)
+    if built.returncode != 0:
+        sys.exit(f"error: building {label} failed:\n{built.stderr[-3000:]}")
+    binary = ROOT / "bazel-bin" / crate_path("syntax_treeform") / "driver" / "syntax_treeform_driver_unproved"
+    feed = "".join(write(t).encode().hex() + "\n" for t in trees)
+    out = subprocess.run([str(binary)], input=feed.encode(), capture_output=True, check=True).stdout.decode()
+    answers = []
+    for row in out.splitlines():
+        words = row.split()
+        if words[0] in ("none", "notree"):
+            answers.append((None, False))
+        else:
+            answers.append((bytes.fromhex("" if words[0] == "-" else words[0]).decode(), words[1] == "pass"))
+    return answers
+
+
+def unindented(src):
+    """`src` without the spaces that begin its lines: jtree indents a block's lines from where it stands,
+    and the Rattle printer from the enclosing line (syntax_treeform's `specs/Source.antt`),
+    which Julia reads alike."""
+    return None if src is None else "\n".join(line.lstrip(" ") for line in src.split("\n"))
+
+
+def check_rattle(gen, count, seed):
+    trees = [gen.program() for _ in range(count)]
+    printed = rattle_prints(trees)
+    read = julia_reads([s or "" for s, _ in printed])
+    bad = []
+    for t, (s, ok), got in zip(trees, printed, read):
+        want = source(t)
+        if unindented(s) != unindented(want):
+            bad.append((t, s, f"jtree prints {want!r}"))
+        elif one_line(t) != got:
+            bad.append((t, s, f"julia reads {got}"))
+        elif not ok:
+            bad.append((t, s, "Verne's parser reads another tree"))
+    print(f"jtree --rattle: {count} programs (seed {seed}): {count - len(bad)} printed as jtree does (up to indentation), read back"
+          f" by Julia and Verne; {len(bad)} differ")
+    for t, s, why in sorted(bad, key=lambda b: len(b[1] or ""))[:5]:
+        print(f"  tree:   {one_line(t)}\n  source: {s!r}\n  {why}\n")
+    return 1 if bad else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--count", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--rattle", action="store_true", help="check syntax_treeform's printer, through its driver")
     args = ap.parse_args(argv)
     want = reference_julia()
     if julia_version() != want:
         sys.exit(f"error: the reference is Julia {want}, and `{JULIA}` is {julia_version()}")
     gen = Gen(random.Random(args.seed))
+    if args.rattle:
+        return check_rattle(gen, args.count, args.seed)
     cases = []
     for _ in range(args.count):
         tree = gen.program()
         cases.append((tree, source(tree, gen.draw)))
-    feed = "".join(src.encode().hex() + "\n" for _, src in cases)
-    out = subprocess.run(julia_command(str(ROOT / "tools" / "julia" / "jtree_parse.jl")), input=feed,
-                         capture_output=True, text=True, check=True).stdout.splitlines()
+    out = julia_reads([src for _, src in cases])
     bad = [(t, s, got) for (t, s), got in zip(cases, out) if one_line(t) != got]
     print(f"jtree: {len(cases)} programs (seed {args.seed}): {len(cases) - len(bad)} read back as printed, {len(bad)} differ")
     for t, s, got in sorted(bad, key=lambda b: len(b[1]))[:5]:  # the shortest say most

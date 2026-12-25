@@ -1,0 +1,769 @@
+-- Julia source from a tree in the `.tree` form (#755, layer 4): `source t` is source that JuliaSyntax
+-- parses back to `t`, as tools/python/jtree.py's `source` writes it with no layout drawn (#748): spaces
+-- around each infix operator, a statement on each line, and no parentheses that precedence doesn't need.
+-- tools/python/jtree_check.py --rattle checks the round trip against JuliaSyntax and Verne's parser, and
+-- the text against jtree.py's. A proof through the parser (`parse (source t)` projects to `t`) is to come.
+--
+-- A tree is printed bottom up. Each subtree's `Piece` holds what its parent needs of it: its form (the
+-- head, or the leaf's kind), the text it prints as, and its precedence. So each step looks at its
+-- children's pieces, never their trees. A form that only stands inside another (an `in` of a `for`, an
+-- `elseif`, a `block` as a body, a call's `parameters`) prints as its `part`, which only that parent
+-- takes, and has no text of its own. A tree the printer has no source for has no `text`: an unknown head,
+-- a node with the wrong number of children, a part out of its place, a bare tuple where it would need
+-- brackets (in them it would be `tuple-p`), or a prefix call on a tuple.
+--
+-- Where it differs from jtree.py:
+-- - it refuses some trees that jtree.py prints as source of another tree: `if` and `elseif` with more
+--   than three children, `char` with more than one, `comparison` with fewer than five, a binary call
+--   with fewer than three, a node in a string, `break` and `continue` with children, an empty `tuple`;
+-- - a block inside an expression is indented with the statement around it (jtree.py starts its lines
+--   at the margin), so the two agree line by line, less leading spaces;
+-- - in a quote of a text that it scans, a `\` takes the byte after it, and bracket depth stops at 0;
+-- - only ASCII letters count as letters, so a name that starts with another letter is bracketed where
+--   jtree.py may not bracket it (`-(π)`, `2(π)`).
+--
+-- Leaves need their kinds (`Integer`, `Float`, `Identifier`, `String`): `-1` of kind `Integer` is a
+-- literal and binds as a prefix call does, and a number after `-` is bracketed.
+--
+-- Bytes: 10 is a line break, 32 a space, 34 `"`, 36 `$`, 39 `'`, 40 `(`, 41 `)`, 45 `-`, 58 `:`, 92 `\`,
+-- 95 `_`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes
+from Rattle.syntax_treeform.types use
+    source-Form as Form, source-How as How, source-Piece as Piece,
+    LeafNumber, LeafName, LeafString, LeafOther, Toplevel, ToplevelSemi, Assign, OpAssign, ShortFunction, Ternary,
+    OrElse, AndAlso, Comparison, CallI, CallPre, Call, Parameters, TupleP, TupleComma, BareTuple, Juxtapose, Decl,
+    Curly, Ref, Return, Local, Global, Break, Continue, Splat, Amp, BlockP, StringNode, CharNode, Vect, If, Elseif,
+    While, For, Iteration, In, Outer, Function, Let, Block, Unknown,
+    AsText, AsArg, AsWrap, AsIndex, AsIn, AsLine, AsChunk
+from Rattle.treeform.specs use fits
+from Rattle.treeform.types use Leaf, MAX_DEPTH, Node, Tree, Tree-list, Tree-list-cons, Tree-list-nil
+from text.TextBytes use bytes
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub Text : Type 0
+Text = List ℕ
+
+-- ---- Texts that may be missing
+
+-- Two texts one after the other, if both are there.
+abbrev pub cat : Option Text → Option Text → Option Text
+cat none b = none
+cat (some a) none = none
+cat (some a) (some b) = some (a ++ b)
+
+-- A text in brackets.
+abbrev pub paren : Option Text → Option Text
+paren o = cat (some (40 ∷ [])) (cat o (some (41 ∷ [])))
+
+-- ---- Bytes and texts looked at
+
+abbrev pub is_letter : ℕ → Bool
+is_letter c = (leb 65 c && leb c 90) || (leb 97 c && leb c 122)
+
+abbrev pub is_digit : ℕ → Bool
+is_digit c = leb 48 c && leb c 57
+
+abbrev pub is_word : ℕ → Bool
+is_word c = is_letter c || is_digit c || eqb c 95
+
+abbrev pub is_empty : Text → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+-- Whether a text starts with a letter (Python's `isalpha` of its first character, for ASCII).
+abbrev pub starts_letter : Text → Bool
+starts_letter [] = false
+starts_letter (c ∷ _) = is_letter c
+
+-- Whether a text starts with the byte `b`.
+abbrev pub starts_with : ℕ → Text → Bool
+starts_with b [] = false
+starts_with b (c ∷ _) = eqb c b
+
+-- Whether a prefix operator can stand right before a text: a letter, or `_ ( " ' [ :`. Anything else
+-- could join the operator (`--x`, `-%(x)`).
+abbrev pub opens_operand : Text → Bool
+opens_operand [] = false
+opens_operand (c ∷ _) = is_letter c || eqb c 95 || eqb c 40 || eqb c 34 || eqb c 39 || eqb c 91 || eqb c 58
+
+-- After `0`, a text that would join it to a number: `x`, `X`, `o`, `b`, `O` or `B` (`0x1`), or, as
+-- jtree.py has it, an empty text.
+abbrev pub radix_start : Text → Bool
+radix_start [] = true
+radix_start (c ∷ _) = eqb c 120 || eqb c 88 || eqb c 111 || eqb c 98 || eqb c 79 || eqb c 66
+
+abbrev pub sign_or_digit : Text → Bool
+sign_or_digit [] = true
+sign_or_digit (d ∷ _) = eqb d 45 || eqb d 43 || is_digit d
+
+-- After a number, a text that would join it as an exponent: `e`, `E`, `f` or `F`, then a sign, a digit
+-- or nothing (`3e-1`, `3f0`).
+abbrev pub exponent_start : Text → Bool
+exponent_start [] = false
+exponent_start (c ∷ s) = (eqb c 101 || eqb c 69 || eqb c 102 || eqb c 70) && sign_or_digit s
+
+-- Whether a text that starts with `(` is one bracketed whole, its first `(` closing at its end. A quote
+-- runs to the same quote, and in one a `\` takes the byte after it. `d` is how many brackets are open.
+abbrev mutual
+  pub bracket_out : ℕ → Text → Bool
+  bracket_out d [] = false
+  bracket_out d (c ∷ s) =
+      cond (eqb c 34 || eqb c 39) (bracket_in c false d s)
+        (cond (eqb c 40) (bracket_out (suc d) s)
+          (cond (eqb c 41) (cond (eqb d 1) (is_empty s) (bracket_out (d - 1) s)) (bracket_out d s)))
+
+  pub bracket_in : ℕ → Bool → ℕ → Text → Bool
+  bracket_in q esc d [] = false
+  bracket_in q esc d (c ∷ s) =
+      cond esc (bracket_in q false d s)
+        (cond (eqb c 92) (bracket_in q true d s) (cond (eqb c q) (bracket_out d s) (bracket_in q false d s)))
+
+abbrev pub one_bracket : Text → Bool
+one_bracket s = bracket_out 0 s
+
+abbrev pub opener : ℕ → Bool
+opener c = eqb c 40 || eqb c 91 || eqb c 123
+
+abbrev pub closer : ℕ → Bool
+closer c = eqb c 41 || eqb c 93 || eqb c 125
+
+-- Whether a text has ` : ` outside brackets and quotes, after the byte `p`: in a `?`'s part, that `:`
+-- would read as the `?`'s own.
+abbrev mutual
+  pub colon_out : ℕ → ℕ → Text → Bool
+  colon_out p d [] = false
+  colon_out p d (c ∷ s) =
+      cond (eqb c 34 || eqb c 39) (colon_in c false d s)
+        (cond (opener c) (colon_out c (suc d) s)
+          (cond (closer c) (colon_out c (d - 1) s)
+            ((eqb c 58 && eqb d 0 && eqb p 32 && starts_with 32 s) || colon_out c d s)))
+
+  pub colon_in : ℕ → Bool → ℕ → Text → Bool
+  colon_in q esc d [] = false
+  colon_in q esc d (c ∷ s) =
+      cond esc (colon_in q false d s)
+        (cond (eqb c 92) (colon_in q true d s) (cond (eqb c q) (colon_out c d s) (colon_in q false d s)))
+
+abbrev pub open_colon : Text → Bool
+open_colon s = colon_out 0 0 s
+
+-- Whether a text starts with the word `begin`, not followed by a byte of a word.
+abbrev pub starts_word : Text → Bool
+starts_word [] = false
+starts_word (c ∷ _) = is_word c
+
+abbrev pub begins_begin : Text → Bool
+begins_begin s = same_bytes (take 5 s) (bytes "begin") && not (starts_word (drop 5 s))
+
+-- Whether a text has the word `begin` after the byte `p`: in an index, `begin` is the first index, in
+-- brackets too, so no source gives a block there.
+abbrev pub begin_after : ℕ → Text → Bool
+begin_after p [] = false
+begin_after p (c ∷ s) = (not (is_word p) && begins_begin (c ∷ s)) || begin_after c s
+
+abbrev pub has_begin : Text → Bool
+has_begin s = begin_after 32 s
+
+-- Four spaces after each line break: a statement moved one level in.
+abbrev pub shift : Text → Text
+shift [] = []
+shift (c ∷ s) = cond (eqb c 10) (10 ∷ 32 ∷ 32 ∷ 32 ∷ 32 ∷ shift s) (c ∷ shift s)
+
+-- A text less its first byte and its last (a string chunk's quotes).
+abbrev pub unquote : Text → Text
+unquote s = drop 1 (take (length s - 1) s)
+
+-- ---- Operators
+
+-- The comparison operators, which chain (`a < b < c`) and share one level.
+abbrev pub is_comparison : Text → Bool
+is_comparison op =
+    same_bytes op (bytes "==") || same_bytes op (bytes "!=") || same_bytes op (bytes "≠")
+    || same_bytes op (bytes "===") || same_bytes op (bytes "!==") || same_bytes op (bytes "<")
+    || same_bytes op (bytes "<=") || same_bytes op (bytes "≤") || same_bytes op (bytes ">")
+    || same_bytes op (bytes ">=") || same_bytes op (bytes "≥") || same_bytes op (bytes "<:")
+    || same_bytes op (bytes ">:") || same_bytes op (bytes "in") || same_bytes op (bytes "isa")
+
+-- A binary operator's precedence, as JuliaSyntax's PREC_* orders them (jtree.py's `PREC`); the
+-- comparisons share one level. None for an operator that this printer doesn't know.
+abbrev pub binary_prec : Text → Option ℕ
+binary_prec op =
+    cond (same_bytes op (bytes "=>")) (some 20)
+    (cond (same_bytes op (bytes "<|")) (some 22)
+    (cond (same_bytes op (bytes "|>")) (some 24)
+    (cond (same_bytes op (bytes ":")) (some 26)
+    (cond (same_bytes op (bytes "+") || same_bytes op (bytes "-") || same_bytes op (bytes "|")
+           || same_bytes op (bytes "⊻") || same_bytes op (bytes "++")) (some 28)
+    (cond (same_bytes op (bytes "*") || same_bytes op (bytes "/") || same_bytes op (bytes "÷")
+           || same_bytes op (bytes "%") || same_bytes op (bytes "&") || same_bytes op (92 ∷ [])) (some 30)
+    (cond (same_bytes op (bytes "//")) (some 32)
+    (cond (same_bytes op (bytes "<<") || same_bytes op (bytes ">>") || same_bytes op (bytes ">>>")) (some 34)
+    (cond (same_bytes op (bytes "^")) (some 36)
+    (cond (is_comparison op) (some 7) none)))))))))
+
+-- The right-associative operators.
+abbrev pub right_assoc : Text → Bool
+right_assoc op = same_bytes op (bytes "=>") || same_bytes op (bytes "<|") || same_bytes op (bytes "^")
+
+-- The operators whose calls chain into one (`(call-i a + b c)`).
+abbrev pub chains_into_one : Text → Bool
+chains_into_one op =
+    same_bytes op (bytes "+") || same_bytes op (bytes "*") || same_bytes op (bytes "++") || same_bytes op (bytes ":")
+
+-- The operators that are prefix ones too: `+(a)` is a prefix call, and only `+(a, b)` a call by name.
+abbrev pub prefix_op : Text → Bool
+prefix_op op =
+    same_bytes op (bytes "+") || same_bytes op (bytes "-") || same_bytes op (bytes "!") || same_bytes op (bytes "~")
+    || same_bytes op (bytes "√") || same_bytes op (bytes "&") || same_bytes op (bytes "::")
+    || same_bytes op (bytes "<:") || same_bytes op (bytes ">:")
+
+-- ---- Forms
+
+-- A head's form.
+abbrev pub form_of : Text → Form
+form_of h =
+    cond (same_bytes h (bytes "toplevel")) Toplevel
+    (cond (same_bytes h (bytes "toplevel-;")) ToplevelSemi
+    (cond (same_bytes h (bytes "=")) Assign
+    (cond (same_bytes h (bytes "op=")) OpAssign
+    (cond (same_bytes h (bytes "function-=")) ShortFunction
+    (cond (same_bytes h (bytes "?")) Ternary
+    (cond (same_bytes h (bytes "||")) OrElse
+    (cond (same_bytes h (bytes "&&")) AndAlso
+    (cond (same_bytes h (bytes "comparison")) Comparison
+    (cond (same_bytes h (bytes "call-i")) CallI
+    (cond (same_bytes h (bytes "call-pre")) CallPre
+    (cond (same_bytes h (bytes "call")) Call
+    (cond (same_bytes h (bytes "parameters")) Parameters
+    (cond (same_bytes h (bytes "tuple-p")) TupleP
+    (cond (same_bytes h (bytes "tuple-p-,")) TupleComma
+    (cond (same_bytes h (bytes "tuple")) BareTuple
+    (cond (same_bytes h (bytes "juxtapose")) Juxtapose
+    (cond (same_bytes h (bytes "::-i")) Decl
+    (cond (same_bytes h (bytes "curly")) Curly
+    (cond (same_bytes h (bytes "ref")) Ref
+    (cond (same_bytes h (bytes "return")) Return
+    (cond (same_bytes h (bytes "local")) Local
+    (cond (same_bytes h (bytes "global")) Global
+    (cond (same_bytes h (bytes "break")) Break
+    (cond (same_bytes h (bytes "continue")) Continue
+    (cond (same_bytes h (bytes "...")) Splat
+    (cond (same_bytes h (bytes "&")) Amp
+    (cond (same_bytes h (bytes "block-p")) BlockP
+    (cond (same_bytes h (bytes "string")) StringNode
+    (cond (same_bytes h (bytes "char")) CharNode
+    (cond (same_bytes h (bytes "vect")) Vect
+    (cond (same_bytes h (bytes "if")) If
+    (cond (same_bytes h (bytes "elseif")) Elseif
+    (cond (same_bytes h (bytes "while")) While
+    (cond (same_bytes h (bytes "for")) For
+    (cond (same_bytes h (bytes "iteration")) Iteration
+    (cond (same_bytes h (bytes "in")) In
+    (cond (same_bytes h (bytes "outer")) Outer
+    (cond (same_bytes h (bytes "function")) Function
+    (cond (same_bytes h (bytes "let")) Let
+    (cond (same_bytes h (bytes "block")) Block Unknown))))))))))))))))))))))))))))))))))))))))
+
+-- A leaf's form, from its kind.
+abbrev pub leaf_form : Option Text → Form
+leaf_form none = LeafOther
+leaf_form (some k) =
+    cond (same_bytes k (bytes "Integer") || same_bytes k (bytes "Float")) LeafNumber
+      (cond (same_bytes k (bytes "Identifier")) LeafName
+        (cond (same_bytes k (bytes "String")) LeafString LeafOther))
+
+abbrev pub is_leaf : Form → Bool
+is_leaf LeafNumber = true
+is_leaf LeafName = true
+is_leaf LeafString = true
+is_leaf LeafOther = true
+is_leaf other = false
+
+-- Each form's number, to tell two apart.
+abbrev pub form_code : Form → ℕ
+form_code LeafNumber = 0
+form_code LeafName = 1
+form_code LeafString = 2
+form_code LeafOther = 3
+form_code Toplevel = 4
+form_code ToplevelSemi = 5
+form_code Assign = 6
+form_code OpAssign = 7
+form_code ShortFunction = 8
+form_code Ternary = 9
+form_code OrElse = 10
+form_code AndAlso = 11
+form_code Comparison = 12
+form_code CallI = 13
+form_code CallPre = 14
+form_code Call = 15
+form_code Parameters = 16
+form_code TupleP = 17
+form_code TupleComma = 18
+form_code BareTuple = 19
+form_code Juxtapose = 20
+form_code Decl = 21
+form_code Curly = 22
+form_code Ref = 23
+form_code Return = 24
+form_code Local = 25
+form_code Global = 26
+form_code Break = 27
+form_code Continue = 28
+form_code Splat = 29
+form_code Amp = 30
+form_code BlockP = 31
+form_code StringNode = 32
+form_code CharNode = 33
+form_code Vect = 34
+form_code If = 35
+form_code Elseif = 36
+form_code While = 37
+form_code For = 38
+form_code Iteration = 39
+form_code In = 40
+form_code Outer = 41
+form_code Function = 42
+form_code Let = 43
+form_code Block = 44
+form_code Unknown = 45
+
+abbrev pub is_form : Form → Form → Bool
+is_form a b = eqb (form_code a) (form_code b)
+
+-- ---- Pieces
+
+-- An operand where the context needs precedence `need` (more than `need` if `strict`): in brackets if
+-- it binds looser. A bare tuple can't be bracketed, or it would be `tuple-p`.
+abbrev pub wrap : Piece → ℕ → Bool → Option Text
+wrap p need strict =
+    cond (ltb (Piece.prec p) need || (strict && eqb (Piece.prec p) need))
+      (cond (eqb (Piece.prec p) 0) none (paren (Piece.text p)))
+      (Piece.text p)
+
+-- An argument of a call or a tuple. `=` there is a keyword's value, or a parameter's default
+-- (`a::Int = 1`), its own part.
+abbrev pub arg : Piece → Option Text
+arg p = cond (is_form (Piece.form p) Assign) (Piece.part p) (wrap p 2 false)
+
+-- An index: never one with the word `begin`.
+abbrev pub index : Piece → Option Text
+index p = elim (Piece.text p) [ none ↦ none | some s ↦ cond (has_begin s) none (some s) ]
+
+-- A statement on a line of its own, one level in.
+abbrev pub line : Piece → Option Text
+line p = elim (Piece.text p) [ none ↦ none | some s ↦ some ((32 ∷ 32 ∷ 32 ∷ 32 ∷ shift s) ++ (10 ∷ [])) ]
+
+-- A chunk of a string: a string leaf less its quotes, or `$` and another leaf.
+abbrev pub chunk : Piece → Option Text
+chunk p =
+    cond (is_form (Piece.form p) LeafString)
+      (elim (Piece.leaf p) [ none ↦ none | some s ↦ some (unquote s) ])
+      (elim (Piece.leaf p) [ none ↦ none | some s ↦ some (36 ∷ s) ])
+
+-- A piece as its parent takes it.
+abbrev pub render : How → Piece → Option Text
+render AsText p = Piece.text p
+render AsArg p = arg p
+render (AsWrap need strict) p = wrap p need strict
+render AsIndex p = index p
+render AsIn p = cond (is_form (Piece.form p) In) (Piece.part p) none
+render AsLine p = line p
+render AsChunk p = chunk p
+
+-- Pieces with `sep` before each.
+abbrev pub after_each : How → Text → List Piece → Option Text
+after_each how sep [] = some []
+after_each how sep (p ∷ ps) = cat (some sep) (cat (render how p) (after_each how sep ps))
+
+-- Pieces with `sep` between each two.
+abbrev pub join : How → Text → List Piece → Option Text
+join how sep [] = some []
+join how sep (p ∷ ps) = cat (render how p) (after_each how sep ps)
+
+-- ---- Each form's text
+
+abbrev pub by1 : (Piece → Option Text) → List Piece → Option Text
+by1 f (a ∷ []) = f a
+by1 f other = none
+
+abbrev pub by2 : (Piece → Piece → Option Text) → List Piece → Option Text
+by2 f (a ∷ b ∷ []) = f a b
+by2 f other = none
+
+abbrev pub by3 : (Piece → Piece → Piece → Option Text) → List Piece → Option Text
+by3 f (a ∷ b ∷ c ∷ []) = f a b c
+by3 f other = none
+
+-- What an `if`, `elseif` or `while` tests: an assignment there is bracketed, or Julia refuses it.
+abbrev pub condition : Piece → Option Text
+condition p = wrap p 2 false
+
+-- A body: a block's statements, each on a line of its own, one level in.
+abbrev pub body : Piece → Option Text
+body p = cond (is_form (Piece.form p) Block) (Piece.part p) none
+
+-- A `?`'s part: a range in it is bracketed, or its `:` would read as the `?`'s own.
+abbrev pub cond_part : Piece → Bool → Option Text
+cond_part p strict =
+    elim (wrap p 3 strict) [ none ↦ none | some s ↦ cond (open_colon s) (paren (some s)) (some s) ]
+
+-- What follows an `if`'s or an `elseif`'s body: nothing, an `elseif`, or `else` and a body.
+abbrev pub tail : Piece → Option Text
+tail r =
+    cond (is_form (Piece.form r) Elseif) (Piece.part r)
+      (cond (is_form (Piece.form r) Block) (cat (some (bytes "else" ++ (10 ∷ []))) (body r)) none)
+
+abbrev pub branch : Text → Piece → Piece → Option Text
+branch word c b = cat (some word) (cat (condition c) (cat (some (10 ∷ [])) (body b)))
+
+abbrev pub if_text : List Piece → Option Text
+if_text (c ∷ b ∷ []) = cat (branch (bytes "if ") c b) (some (bytes "end"))
+if_text (c ∷ b ∷ r ∷ []) = cat (branch (bytes "if ") c b) (cat (tail r) (some (bytes "end")))
+if_text other = none
+
+abbrev pub elseif_part : List Piece → Option Text
+elseif_part (c ∷ b ∷ []) = branch (bytes "elseif ") c b
+elseif_part (c ∷ b ∷ r ∷ []) = cat (branch (bytes "elseif ") c b) (tail r)
+elseif_part other = none
+
+-- A compound form: its first line, its body, and `end`.
+abbrev pub compound : Option Text → Piece → Option Text
+compound first b = cat first (cat (some (10 ∷ [])) (cat (body b) (some (bytes "end"))))
+
+abbrev pub while_text : Piece → Piece → Option Text
+while_text c b = compound (cat (some (bytes "while ")) (condition c)) b
+
+abbrev pub for_text : Piece → Piece → Option Text
+for_text it b =
+    cond (is_form (Piece.form it) Iteration) (compound (cat (some (bytes "for ")) (Piece.part it)) b) none
+
+abbrev pub function_text : Piece → Piece → Option Text
+function_text s b = compound (cat (some (bytes "function ")) (Piece.text s)) b
+
+abbrev pub let_text : Piece → Piece → Option Text
+let_text bs b = cond (is_form (Piece.form bs) Block) (compound (cat (some (bytes "let ")) (Piece.items bs)) b) none
+
+-- One `x in xs` of a `for`: the name, `outer` and a name, or a pattern.
+abbrev pub in_part : Piece → Piece → Option Text
+in_part v o =
+    cat (cond (is_form (Piece.form v) Outer) (Piece.part v) (Piece.text v))
+      (cat (some (bytes " in ")) (wrap o 24 false))
+
+abbrev pub outer_part : Piece → Option Text
+outer_part x = cat (some (bytes "outer ")) (Piece.text x)
+
+abbrev pub iteration_part : List Piece → Option Text
+iteration_part [] = none
+iteration_part (p ∷ ps) = join AsIn (bytes ", ") (p ∷ ps)
+
+-- `lhs = rhs`. A bare tuple on the right stays bare: in brackets it would be a `tuple-p`.
+abbrev pub assign_text : Piece → Piece → Option Text
+assign_text l r =
+    cat (Piece.text l) (cat (some (bytes " = ")) (cond (eqb (Piece.prec r) 0) (Piece.text r) (wrap r 1 false)))
+
+-- `=` as an argument: a keyword's value, or a parameter's default, if it assigns to a name or a
+-- declaration; else the whole in brackets.
+abbrev pub assign_part : Piece → Piece → Option Text
+assign_part l r =
+    cond (is_leaf (Piece.form l) || is_form (Piece.form l) Decl)
+      (cat (Piece.text l) (cat (some (bytes " = ")) (wrap r 2 false)))
+      (paren (assign_text l r))
+
+abbrev pub op_assign_text : Piece → Piece → Piece → Option Text
+op_assign_text l op r =
+    cat (Piece.text l)
+      (cat (some (32 ∷ []))
+        (cat (Piece.leaf op) (cat (some (bytes "= ")) (wrap r 1 false))))
+
+abbrev pub short_function_text : Piece → Piece → Option Text
+short_function_text s r = cat (Piece.text s) (cat (some (bytes " = ")) (wrap r 1 false))
+
+abbrev pub logic_text : Text → ℕ → Piece → Piece → Option Text
+logic_text word p a b = cat (wrap a p true) (cat (some word) (wrap b p false))
+
+abbrev pub ternary_text : Piece → Piece → Piece → Option Text
+ternary_text c a b =
+    cat (cond_part c true)
+      (cat (some (bytes " ? ")) (cat (cond_part a true) (cat (some (bytes " : ")) (cond_part b false))))
+
+-- ` op `, an infix operator between spaces.
+abbrev pub spaced : Text → Text
+spaced op = (32 ∷ op) ++ (32 ∷ [])
+
+-- Whether a piece is a binary call of the operator `op`, which an operand of a chain of `op` can't be.
+abbrev pub same_chain : Piece → Text → Bool
+same_chain a op = is_form (Piece.form a) CallI && elim (Piece.op a) [ none ↦ false | some o ↦ same_bytes o op ]
+
+-- A binary call: its operands, an operator, and more operands for one that chains (`+`, `*`, `++`, `:`).
+abbrev pub call_i_text : List Piece → Option Text
+call_i_text (a ∷ o ∷ b ∷ rest) =
+    elim (Piece.leaf o) [
+      | none ↦ none
+      | some op ↦ elim (binary_prec op) [
+          | none ↦ none
+          | some p ↦ cond (chains_into_one op)
+              (cat (cond (same_chain a op) (paren (Piece.text a)) (wrap a p false))
+                (after_each (AsWrap p true) (spaced op) (b ∷ rest)))
+              (elim rest [
+                | [] ↦ cat (wrap a p (right_assoc op || eqb p 7))
+                    (cat (some (spaced op)) (wrap b p (not (right_assoc op) || eqb p 7)))
+                | _ ∷ _ ↦ none
+              ])
+        ]
+    ]
+call_i_text other = none
+
+-- The operators and operands after a comparison's first operand.
+abbrev pub compared : List Piece → Option Text
+compared [] = some []
+compared (o ∷ []) = none
+compared (o ∷ x ∷ ps) =
+    elim (Piece.leaf o) [
+      | none ↦ none
+      | some op ↦ cat (some (spaced op)) (cat (wrap x 7 true) (compared ps))
+    ]
+
+-- A chained comparison: two operators at least, as one gives a binary call.
+abbrev pub comparison_text : List Piece → Option Text
+comparison_text (a ∷ ps) = cond (ltb (length ps) 4) none (cat (wrap a 7 true) (compared ps))
+comparison_text [] = none
+
+-- A prefix call. `-1` would be a literal, and `--x` one operator: a number, and what starts with
+-- another operator, go in brackets; so does an operand in brackets that aren't one whole
+-- (`!(2,) ^ y`). No source gives a prefix call on a tuple: `-(a, b)` is a call.
+abbrev pub call_pre_text : Piece → Piece → Option Text
+call_pre_text op x =
+    cond (is_form (Piece.form x) TupleP || is_form (Piece.form x) TupleComma) none
+      (elim (wrap x 35 false) [
+        | none ↦ none
+        | some inner ↦ cat (Piece.leaf op)
+            (cond (is_form (Piece.form x) LeafNumber || not (opens_operand inner)) (paren (Piece.text x))
+              (cond (starts_with 40 inner && not (one_bracket inner)) (paren (some inner)) (some inner)))
+      ])
+
+-- Whether a call of a leaf has no source as a call: `&(x)`, and a prefix operator before one argument
+-- that isn't a splat, which is a prefix call.
+abbrev pub prefix_call : Piece → List Piece → Bool
+prefix_call f args =
+    elim (Piece.leaf f) [
+      | none ↦ false
+      | some name ↦ same_bytes name (bytes "&")
+          || (prefix_op name && eqb (length args) 1
+              && elim args [ [] ↦ false | a ∷ _ ↦ not (is_form (Piece.form a) Splat) ])
+    ]
+
+-- A call of `f` on `args`, then the keyword arguments `params` (`; k = 1`, or nothing).
+abbrev pub call_args : Piece → List Piece → Option Text → Option Text
+call_args f args params =
+    cond (prefix_call f args) none
+      (cat (cond (is_leaf (Piece.form f)) (Piece.text f) (paren (Piece.text f)))
+        (cat (some (40 ∷ [])) (cat (join AsArg (bytes ", ") args) (cat params (some (41 ∷ []))))))
+
+-- A call whose arguments are `args` and then `p`: the last argument is the keyword ones if it is
+-- `parameters`.
+abbrev pub call_last : Piece → List Piece → Piece → Option Text
+call_last f args p =
+    cond (is_form (Piece.form p) Parameters) (call_args f args (Piece.part p))
+      (call_args f (args ++ (p ∷ [])) (some []))
+
+-- A call: the function, in brackets unless it is a leaf, and its arguments, the keyword ones last.
+abbrev pub call_text : List Piece → Option Text
+call_text [] = none
+call_text (f ∷ ps) = elim (reverse ps) [ [] ↦ call_args f [] (some []) | p ∷ r ↦ call_last f (reverse r) p ]
+
+abbrev pub parameters_part : List Piece → Option Text
+parameters_part ps = cat (some (bytes "; ")) (join AsArg (bytes ", ") ps)
+
+-- A tuple in brackets, with `,` after one element or where the tree says (`tuple-p-,`).
+abbrev pub tuple_text : Bool → List Piece → Option Text
+tuple_text comma ps =
+    cat (some (40 ∷ []))
+      (cat (join AsArg (bytes ", ") ps)
+        (cat (cond (comma || eqb (length ps) 1) (some (bytes ",")) (some [])) (some (41 ∷ []))))
+
+abbrev pub bare_tuple_text : List Piece → Option Text
+bare_tuple_text [] = none
+bare_tuple_text (p ∷ ps) = join (AsWrap 2 false) (bytes ", ") (p ∷ ps)
+
+-- Juxtaposition: a number and what follows it. Only a name, or what starts with a bracket, can follow
+-- unbracketed, and not one that would join the number (`0x…`, `3e-1`, `3f0`).
+abbrev pub juxtapose_with : Text → Piece → Text → Text
+juxtapose_with left b right =
+    left ++
+      cond (starts_with 40 right
+              || (starts_letter right
+                  && not ((is_leaf (Piece.form b) && not (is_form (Piece.form b) LeafName))
+                          || is_form (Piece.form b) Block)
+                  && not ((same_bytes left (bytes "0") && radix_start right) || exponent_start right)))
+        right ((40 ∷ right) ++ (41 ∷ []))
+
+abbrev pub juxtapose_text : Piece → Piece → Option Text
+juxtapose_text a b =
+    elim (Piece.text a) [
+      | none ↦ none
+      | some left ↦ elim (wrap b 50 false) [ none ↦ none | some right ↦ some (juxtapose_with left b right) ]
+    ]
+
+abbrev pub decl_text : Piece → Piece → Option Text
+decl_text a b = cat (wrap a 45 true) (cat (some (bytes "::")) (wrap b 45 true))
+
+abbrev pub curly_text : List Piece → Option Text
+curly_text [] = none
+curly_text (f ∷ ps) =
+    cat (Piece.text f) (cat (some (bytes "{")) (cat (join AsText (bytes ", ") ps) (some (bytes "}"))))
+
+abbrev pub ref_text : List Piece → Option Text
+ref_text [] = none
+ref_text (a ∷ ps) =
+    cat (wrap a 50 false) (cat (some (bytes "[")) (cat (join AsIndex (bytes ", ") ps) (some (bytes "]"))))
+
+-- `return`, `local` or `global`, and what it takes.
+abbrev pub keyword_text : Text → List Piece → Option Text
+keyword_text word [] = some word
+keyword_text word (p ∷ ps) = cat (some (word ++ (32 ∷ []))) (join AsText (bytes ", ") (p ∷ ps))
+
+abbrev pub bare_word : Text → List Piece → Option Text
+bare_word word [] = some word
+bare_word word (_ ∷ _) = none
+
+abbrev pub splat_text : Piece → Option Text
+splat_text x = cat (wrap x 26 false) (some (bytes "..."))
+
+abbrev pub amp_text : Piece → Option Text
+amp_text x = cat (some (bytes "&")) (cond (is_leaf (Piece.form x)) (Piece.text x) (paren (Piece.text x)))
+
+-- `(a; b)`, and `(a;)` for one statement, since `(a)` is only `a`.
+abbrev pub block_p_text : List Piece → Option Text
+block_p_text [] = none
+block_p_text (p ∷ ps) =
+    cat (some (40 ∷ []))
+      (cat (join AsText (bytes "; ") (p ∷ ps)) (cat (cond (eqb (length ps) 0) (some (bytes ";")) (some [])) (some (41 ∷ []))))
+
+abbrev pub string_text : List Piece → Option Text
+string_text ps = cat (some (34 ∷ [])) (cat (join AsChunk [] ps) (some (34 ∷ [])))
+
+abbrev pub vect_text : List Piece → Option Text
+vect_text ps = cat (some (bytes "[")) (cat (join AsText (bytes ", ") ps) (some (bytes "]")))
+
+abbrev pub block_text : List Piece → Option Text
+block_text ps = cat (some (bytes "begin" ++ (10 ∷ []))) (cat (join AsLine [] ps) (some (bytes "end")))
+
+-- ---- A node's piece
+
+abbrev pub node_text : Form → List Piece → Option Text
+node_text Toplevel ps = cat (join AsText (10 ∷ []) ps) (some (10 ∷ []))
+node_text ToplevelSemi ps = join AsText (bytes "; ") ps
+node_text Assign ps = by2 assign_text ps
+node_text OpAssign ps = by3 op_assign_text ps
+node_text ShortFunction ps = by2 short_function_text ps
+node_text Ternary ps = by3 ternary_text ps
+node_text OrElse ps = by2 (logic_text (bytes " || ") 5) ps
+node_text AndAlso ps = by2 (logic_text (bytes " && ") 6) ps
+node_text Comparison ps = comparison_text ps
+node_text CallI ps = call_i_text ps
+node_text CallPre ps = by2 call_pre_text ps
+node_text Call ps = call_text ps
+node_text TupleP ps = tuple_text false ps
+node_text TupleComma ps = tuple_text true ps
+node_text BareTuple ps = bare_tuple_text ps
+node_text Juxtapose ps = by2 juxtapose_text ps
+node_text Decl ps = by2 decl_text ps
+node_text Curly ps = curly_text ps
+node_text Ref ps = ref_text ps
+node_text Return ps = keyword_text (bytes "return") ps
+node_text Local ps = keyword_text (bytes "local") ps
+node_text Global ps = keyword_text (bytes "global") ps
+node_text Break ps = bare_word (bytes "break") ps
+node_text Continue ps = bare_word (bytes "continue") ps
+node_text Splat ps = by1 splat_text ps
+node_text Amp ps = by1 amp_text ps
+node_text BlockP ps = block_p_text ps
+node_text StringNode ps = string_text ps
+node_text CharNode ps = by1 (λ p. Piece.leaf p) ps
+node_text Vect ps = vect_text ps
+node_text If ps = if_text ps
+node_text While ps = by2 while_text ps
+node_text For ps = by2 for_text ps
+node_text Function ps = by2 function_text ps
+node_text Let ps = by2 let_text ps
+node_text Block ps = block_text ps
+node_text other ps = none
+
+abbrev pub node_part : Form → List Piece → Option Text
+node_part Assign ps = by2 assign_part ps
+node_part Parameters ps = parameters_part ps
+node_part Elseif ps = elseif_part ps
+node_part Iteration ps = iteration_part ps
+node_part In ps = by2 in_part ps
+node_part Outer ps = by1 outer_part ps
+node_part Block ps = join AsLine [] ps
+node_part other ps = none
+
+-- A block's statements, as a `let`'s bindings.
+abbrev pub node_items : Form → List Piece → Option Text
+node_items Block ps = join AsText (bytes ", ") ps
+node_items other ps = none
+
+-- A binary call's operator.
+abbrev pub node_op : Form → List Piece → Option Text
+node_op CallI (a ∷ o ∷ _) = Piece.leaf o
+node_op other ps = none
+
+-- How tightly a form binds: an operand of looser precedence than its context needs goes in brackets.
+abbrev pub node_prec : Form → List Piece → ℕ
+node_prec Assign ps = 1
+node_prec OpAssign ps = 1
+node_prec Ternary ps = 3
+node_prec OrElse ps = 5
+node_prec AndAlso ps = 6
+node_prec Comparison ps = 7
+node_prec CallI ps = elim (node_op CallI ps) [ none ↦ 50 | some op ↦ elim (binary_prec op) [ none ↦ 50 | some p ↦ p ] ]
+node_prec Splat ps = 25
+node_prec CallPre ps = 35
+node_prec Juxtapose ps = 35
+node_prec Amp ps = 35
+node_prec Decl ps = 45
+node_prec BareTuple ps = 0
+node_prec other ps = 50
+
+abbrev pub node : Text → List Piece → Piece
+node head ps = record {
+  form = form_of head;
+  leaf = none;
+  op = node_op (form_of head) ps;
+  prec = node_prec (form_of head) ps;
+  text = node_text (form_of head) ps;
+  part = node_part (form_of head) ps;
+  items = node_items (form_of head) ps;
+}
+
+-- A leaf's piece: its text. A negative number binds as a prefix call does (`-1 ^ 2` is `-(1 ^ 2)`).
+abbrev pub leaf_piece : Text → Option Text → Piece
+leaf_piece s kind = record {
+  form = leaf_form kind;
+  leaf = some s;
+  op = none;
+  prec = cond (is_form (leaf_form kind) LeafNumber && starts_with 45 s) 35 50;
+  text = some s;
+  part = none;
+  items = none;
+}
+
+abbrev mutual
+  pub piece : Tree → Piece
+  piece (Leaf s kind) = leaf_piece s kind
+  piece (Node head children) = node head (pieces children)
+
+  pub pieces : Tree-list → List Piece
+  pieces Tree-list-nil = []
+  pieces (Tree-list-cons t ts) = piece t ∷ pieces ts
+
+-- The tree's source, if the printer has one for it and it nests at most `MAX_DEPTH` deep.
+abbrev pub source : Tree → Option Text
+source t = cond (fits MAX_DEPTH t) (Piece.text (piece t)) none
