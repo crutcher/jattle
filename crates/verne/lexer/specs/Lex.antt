@@ -5,9 +5,9 @@
 --
 -- Outside ASCII, the classes of characters come from Julia's own tables (`Unicode.antt`), and an
 -- identifier goes on through grapheme clusters as Julia's does (#42), by the unicode crate's grapheme
--- table and machine (`identifier_takes`). One thing is still left out (M10): Julia gives
--- `ErrorBidiFormatting` for a comment or string chunk whose bidirectional embeddings and isolates don't
--- balance (#43), and here it is the ordinary token.
+-- table and machine (`identifier_takes`). A block comment or a string's or command's chunk whose
+-- bidirectional embeddings and isolates don't balance on its last line is `ErrorBidiFormatting`, as
+-- Julia's (#43), by the unicode crate's `update_bidi_state` (`bidi_balanced`).
 --
 -- Deliberate differences from Julia (ADR 0001): a `'` right after a closing `"` or `` ` ``, or after a
 -- suffixed adjoint such as `'ᵀ`, is the adjoint operator, where Julia's lexer opens a character with
@@ -18,6 +18,8 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
 from Rattle.utf8.specs use continuations, decode, valid_text, wanted
 from Rattle.unicode.specs.Grapheme use step_break, step_state
 from Rattle.unicode.specs.GraphemeTable use property
+use Rattle.unicode.specs.Bidi as bidi
+from Rattle.unicode.types use bidi-Nesting as Nesting
 from Rattle.facts.specs.Lemmas.Bytes use same_bytes
 use Rattle.lexer.specs.Unicode as uni
 from Rattle.lexer.specs.Bytes use
@@ -42,7 +44,7 @@ from Rattle.lexer.types use
     Backtick, Char, CmdString, ErrorInvalidInterpolationTerminator, Prime, Quote, String, TripleBacktick,
     TripleQuote
 from Rattle.lexer.types use
-    ErrorIdentifierStart, ErrorInvalidUTF8, ErrorInvisibleChar, UnicodeOperator
+    ErrorBidiFormatting, ErrorIdentifierStart, ErrorInvalidUTF8, ErrorInvisibleChar, UnicodeOperator
 from native.Bool use eqb, leb, ltb
 from native.List use drop, length, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -152,16 +154,36 @@ block_rest paired outer previous (c ∷ rest) =
         (close_block outer (block_rest true (outer - 1) c rest))
         (longer (block_rest false outer c rest)))
 
+-- ---- Bidirectional formatting (#43)
+
+-- Julia's bidi state after the characters of a text, from `n`, once it has skipped `skip` bytes (the
+-- rest of a character it read): JuliaSyntax's `update_bidi_state` on each, as the unicode crate has it.
+-- A line feed sets it back to the start, so only the last line counts.
+abbrev pub nesting_run : Nesting → ℕ → List ℕ → Nesting
+nesting_run n skip [] = n
+nesting_run n (suc skip) (c ∷ rest) = nesting_run n skip rest
+nesting_run n zero (c ∷ rest) = nesting_run (bidi.step n (decode c rest).point) ((decode c rest).width - 1) rest
+
+-- Whether a text's bidirectional embeddings and isolates balance, as Julia's lexer counts them in a block
+-- comment or a chunk of a literal. Julia reads a malformed character as none of the nine; here an invalid
+-- one counts by its code point. The two differ only on text that isn't valid UTF-8, whose token is
+-- `ErrorInvalidUTF8` before this is asked.
+abbrev pub bidi_balanced : List ℕ → Bool
+bidi_balanced text = bidi.balanced (nesting_run bidi.start 0 text)
+
 -- ---- Characters outside ASCII
 
 abbrev pub is_comment : Kind → Bool
 is_comment Comment = true
 is_comment other = false
 
--- A comment whose text isn't valid UTF-8 is an error instead, of the same length. `text` starts
--- where the token does.
-unfoldable pub checked : Token → List ℕ → Token
-checked t text = cond (is_comment t.kind && not (valid_text (take t.length text))) (token ErrorInvalidUTF8 t.length) t
+-- A comment whose text isn't valid UTF-8 is an error instead, of the same length; so is a block comment
+-- (`block`) whose bidirectional formatting doesn't balance (`ErrorBidiFormatting`). A line comment is
+-- never checked for that. `text` starts where the token does.
+unfoldable pub checked : Bool → Token → List ℕ → Token
+checked block t text =
+    cond (is_comment t.kind && not (valid_text (take t.length text))) (token ErrorInvalidUTF8 t.length)
+      (cond (is_comment t.kind && block && not (bidi_balanced (take t.length text))) (token ErrorBidiFormatting t.length) t)
 
 -- ---- Comments, continued
 
@@ -175,7 +197,7 @@ comment_extent (c ∷ rest) =
 
 -- A comment, after its `#`.
 abbrev pub comment : List ℕ → Token
-comment rest = checked (comment_extent rest) (35 ∷ rest)
+comment rest = checked (starts_with 61 rest) (comment_extent rest) (35 ∷ rest)
 
 -- ---- Words
 
@@ -873,11 +895,27 @@ continues_line m c rest = not m.raw && eqb c 92 && (starts_with 13 rest || start
 unfoldable pub is_quoted_prime : Option Kind → Mode → List ℕ → Bool
 is_quoted_prime last m rest = eqb m.delimiter 39 && after_prime last && starts_with 39 rest
 
+-- Whether Julia sets the bidi state back to the start where a chunk of `n` bytes of `text` ends: at a `\`
+-- and a line feed, or a `\` and CR LF, that end a chunk with escapes (a `\` and a lone CR ends it too, but
+-- doesn't reset). A chunk of a triple-quoted literal that ends with its line break doesn't count, though a
+-- continuation follows it: Julia ends that chunk before it gets to the `\`.
+abbrev pub resets_at_end : Mode → ℕ → List ℕ → Bool
+resets_at_end m n text =
+    not m.raw && not (m.triple && (starts_with 10 (drop (n - 1) text) || starts_with 13 (drop (n - 1) text)))
+      && starts_with 92 (drop n text) && (starts_with 10 (drop (suc n) text) || starts_with_two 13 10 (drop (suc n) text))
+
+-- A chunk's kind, where its `n` bytes of `text` are valid UTF-8: a character's text is `Char`, whatever
+-- it holds; a string's or a command's is `ErrorBidiFormatting` where its bidirectional formatting doesn't
+-- balance (#43), unless Julia set the state back where it ends.
+unfoldable pub bidi_kind : Mode → ℕ → List ℕ → Kind
+bidi_kind m n text =
+    cond (eqb m.delimiter 39 || resets_at_end m n text || bidi_balanced (take n text)) (chunk_kind m) ErrorBidiFormatting
+
 -- A chunk of a literal's text. Text that isn't valid UTF-8 makes it an error of the same length.
 abbrev pub chunk_token : Mode → ℕ → List ℕ → Token
 chunk_token m c rest =
     let n = chunk m c rest in
-    token (cond (valid_text (take n (c ∷ rest))) (chunk_kind m) ErrorInvalidUTF8) n
+    token (cond (valid_text (take n (c ∷ rest))) (bidi_kind m n (c ∷ rest)) ErrorInvalidUTF8) n
 
 -- The first token of the text inside a literal `m`, which isn't in interpolated code.
 unfoldable pub inside : Option Kind → Mode → List Mode → ℕ → List ℕ → Step

@@ -255,6 +255,22 @@ pub fn is_identifier(text: &[u8]) -> bool
         & !same(text, b"false")
 }
 
+/// Whether the bidirectional embeddings and isolates in `text` balance, as Julia's lexer counts them
+/// along a block comment's or a literal chunk's characters (`spec.bidi_balanced`): JuliaSyntax's
+/// `update_bidi_state` on each, by the unicode crate's `bidi`, from the start (#43).
+pub fn bidi_balanced(text: &[u8]) -> bool
+    ensures { result ≡ spec.bidi_balanced text.now }
+{
+    let mut i = 0;
+    let mut n = ::unicode::bidi::start();
+    while i < text.len() {
+        let d = decode(text[i], &text[i + 1..]);
+        n = ::unicode::bidi::step(n, d.point);
+        i += d.width;
+    }
+    ::unicode::bidi::balanced(n)
+}
+
 /// A comment's extent, after its `#`.
 pub fn comment_extent(rest: &[u8]) -> Block
     ensures { result.length ≡ (spec.comment_extent rest.now).length }
@@ -269,7 +285,8 @@ pub fn comment_extent(rest: &[u8]) -> Block
 }
 
 /// A comment, where `text` starts at its `#`: a line comment, or a block comment that nests. One
-/// whose text isn't valid UTF-8 is `ErrorInvalidUTF8` instead, of the same length.
+/// whose text isn't valid UTF-8 is `ErrorInvalidUTF8` instead, of the same length, and a block comment
+/// whose bidirectional formatting doesn't balance is `ErrorBidiFormatting` (#43).
 pub fn comment(text: &[u8]) -> Token
     requires { get_elem? text.now 0 ≡ Some 35 }
     ensures { result ≡ spec.comment (drop 1 text.now) }
@@ -278,7 +295,11 @@ pub fn comment(text: &[u8]) -> Token
     if !extent.closed {
         Token { kind: Kind::ErrorEofMultiComment, length: extent.length }
     } else if utf8::valid_text(&text[..extent.length]) {
-        Token { kind: Kind::Comment, length: extent.length }
+        if bytes::starts_with(61, &text[1..]) & !bidi_balanced(&text[..extent.length]) {
+            Token { kind: Kind::ErrorBidiFormatting, length: extent.length }
+        } else {
+            Token { kind: Kind::Comment, length: extent.length }
+        }
     } else {
         Token { kind: Kind::ErrorInvalidUTF8, length: extent.length }
     }
