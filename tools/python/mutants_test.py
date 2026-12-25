@@ -7,14 +7,16 @@ import argparse
 import contextlib
 import io
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 import mutants
 
-from mutants import (all_mutants, changed_crates, library_dirs, library_of, classify, code_lines, commit_seed, crate_sources, mutants_of, pick,
-                     read_known, stale_known)
+from mutants import (UNREAD, Known, all_mutants, blob_of, changed_crates, library_dirs, library_of, classify, code_lines, commit_seed,
+                     crate_sources, mutants_of, pick, read_known, read_stamp, stale_known, stamp_line)
 
 SOURCE = """\
 //! A crate.
@@ -173,6 +175,156 @@ class KnownTest(unittest.TestCase):
 
 
 
+class RecordsTest(unittest.TestCase):
+    """Per-file records (#1710): tests/mutants/NAME/FILE.txt, each stamped with the commit it ran at."""
+
+    ONE = "pub fn inc(x: u64) -> u64\n{\n    let y = x + 1;\n    y\n}\n"
+    TWO = "pub fn dec(x: u64) -> u64\n{\n    let y = x - 1;\n    y\n}\n"
+
+    def scratch(self, d):
+        """A root with crate g/c (src/lib.rt and src/inner/two.rt), committed."""
+        root = pathlib.Path(d)
+        crate = root / "crates/g/c"
+        (crate / "src/inner").mkdir(parents=True)
+        (crate / "src/lib.rt").write_text(self.ONE)
+        (crate / "src/inner/two.rt").write_text(self.TWO)
+        (root / "tests/mutants").mkdir(parents=True)
+        for command in [["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]]:
+            subprocess.run(["git", *command], cwd=root, check=True, capture_output=True)
+        return root, crate
+
+    def patched(self, root, crate):
+        return mock.patch.multiple(mutants, ROOT=root, crate_path=lambda n: "crates/g/c",
+                                   library_dirs=lambda: {"c": pathlib.PurePosixPath("crates/g/c")},
+                                   label=lambda n: "//crates/g/c:c", crate_tests=lambda n: [])
+
+    def main(self, root, crate, argv, build="survived"):
+        """mutants.main() with each mutant's build giving `build`; the build as it is passes."""
+        out = io.StringIO()
+        builds = iter(["survived"])
+        with self.patched(root, crate), mock.patch.object(mutants, "build", lambda *a: next(builds, build)), \
+                mock.patch.object(sys, "argv", ["mutants.py", *argv]), contextlib.redirect_stdout(out):
+            code = mutants.main()
+        return code, out.getvalue()
+
+    def test_the_blob_is_gits(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, crate = self.scratch(d)
+            done = subprocess.run(["git", "hash-object", "crates/g/c/src/lib.rt"], cwd=root, capture_output=True, text=True)
+            self.assertEqual(blob_of(crate / "src/lib.rt"), done.stdout.strip())
+
+    def test_a_stamp_reads_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "x.txt"
+            counts = {"mutants": 9, "killed": 7, "survived": 1, "timeout": 1}
+            path.write_text("# a comment\n" + stamp_line("a" * 40, "b" * 40, counts) + "\n")
+            self.assertEqual(read_stamp(path), {"commit": "a" * 40, "blob": "b" * 40, **counts})
+            path.write_text("# no stamp\n")
+            self.assertIsNone(read_stamp(path))
+
+    def test_an_unread_why_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "x.txt"
+            path.write_text(f"lt-to-le | return a <= b; | {UNREAD}\n")
+            with self.assertRaises(SystemExit):
+                read_known(path)
+
+    def test_an_entry_matches_only_in_its_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, crate = self.scratch(d)
+            (root / "tests/mutants/c").mkdir()
+            (root / "tests/mutants/c/lib.txt").write_text("plus-to-minus | let y = x - 1; | why\n")
+            with self.patched(root, crate):
+                known = Known.load("c", crate)
+            self.assertTrue(known.lists(crate / "src/lib.rt", "plus-to-minus", "let y = x - 1;"))
+            self.assertFalse(known.lists(crate / "src/inner/two.rt", "plus-to-minus", "let y = x - 1;"))
+            self.assertEqual(known.path_for(crate / "src/lib.rt"), root / "tests/mutants/c/lib.txt")
+            # The crate's one record matches anywhere, as before.
+            whole = Known(root / "tests/mutants/c.txt", {("plus-to-minus", "let y = x - 1;"): "why"})
+            self.assertTrue(whole.lists(crate / "src/inner/two.rt", "plus-to-minus", "let y = x - 1;"))
+
+    def test_both_kinds_of_record_is_an_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, crate = self.scratch(d)
+            (root / "tests/mutants/c").mkdir()
+            (root / "tests/mutants/c.txt").write_text("")
+            with self.patched(root, crate), self.assertRaises(SystemExit):
+                Known.load("c", crate)
+
+    def test_record_stamps_each_file_and_writes_unread_survivors(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, crate = self.scratch(d)
+            # Every mutant survives: lib.rt's two are written UNREAD, and the run isn't done.
+            code, out = self.main(root, crate, ["c", "--file", "lib.rt", "--all", "--record"])
+            self.assertEqual(code, 1, out)
+            path = root / "tests/mutants/c/lib.txt"
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(read_stamp(path), {"commit": head, "blob": blob_of(crate / "src/lib.rt"),
+                                                "mutants": 2, "killed": 0, "survived": 2, "timeout": 0})
+            text = path.read_text()
+            self.assertIn(f"plus-to-minus | let y = x - 1; | {UNREAD}", text)
+            self.assertFalse((root / "tests/mutants/c/inner/two.txt").exists())
+            # --check-known (presubmit) refuses it until it is read.
+            code, out = self.main(root, crate, ["c", "--check-known"])
+            self.assertEqual(code, 1, out)
+            self.assertIn(f"a survivor still {UNREAD}", out)
+            path.write_text(text.replace(UNREAD, "the same here"))
+            code, out = self.main(root, crate, ["c", "--check-known"])
+            self.assertEqual(code, 0, out)
+
+    def test_a_rerun_keeps_whys_and_drops_killed_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, crate = self.scratch(d)
+            path = root / "tests/mutants/c/inner/two.txt"
+            path.parent.mkdir(parents=True)
+            path.write_text("# kept comment\n# ran at " + "0" * 40 + " (file " + "0" * 40 + "): 1 mutants, 0 killed, 1 survived, 0 timed out\n"
+                            "minus-to-plus | let y = x + 1; | a why\nliteral-plus-one | let y = x - 2; | killed now\n")
+            # Every mutant is killed now: both entries go, the comment stays, and the stamp is the new run's.
+            code, out = self.main(root, crate, ["c", "--file", "inner/two.rt", "--all", "--record"], build="killed")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(path.read_text().splitlines()[0], "# kept comment")
+            self.assertEqual(read_stamp(path)["killed"], 2)
+            self.assertNotIn("let y", path.read_text())
+            # Every mutant survives: the read entry keeps its why, the other is UNREAD.
+            path.write_text("# kept comment\nminus-to-plus | let y = x + 1; | a why\n")
+            code, out = self.main(root, crate, ["c", "--file", "inner/two.rt", "--all", "--record"])
+            self.assertEqual(code, 1, out)
+            lines = path.read_text().splitlines()
+            self.assertEqual(lines[2:], ["minus-to-plus | let y = x + 1; | a why", f"literal-plus-one | let y = x - 2; | {UNREAD}"])
+
+    def test_record_refuses_a_file_that_differs_from_the_commit(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, crate = self.scratch(d)
+            (crate / "src/lib.rt").write_text(self.ONE + "\n")
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.main(root, crate, ["c", "--file", "lib.rt", "--all", "--record"])
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.main(root, crate, ["c", "--file", "inner/two.rt", "--count", "3", "--record"])
+
+    def test_check_known_and_coverage_read_the_records(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, crate = self.scratch(d)
+            self.main(root, crate, ["c", "--all", "--record"], build="killed")
+            code, out = self.main(root, crate, ["c", "--check-known"])
+            self.assertEqual(code, 0, out)
+            code, out = self.main(root, crate, ["c", "--coverage"])
+            self.assertIn("crates/g/c/src/lib.rt: 2 mutants, current: ran at", out)
+            self.assertIn("current records cover 4 of 4 mutants; their runs: 4 killed, 0 survived, 0 timed out, 100.0% killed", out)
+            # The file changes: its record is stale, and no longer counted.
+            (crate / "src/lib.rt").write_text(self.ONE.replace("x + 1", "x + 2"))
+            code, out = self.main(root, crate, ["c", "--coverage"])
+            self.assertIn("crates/g/c/src/lib.rt: 2 mutants, stale: ran at", out)
+            self.assertIn("cover 2 of 4 mutants", out)
+            # A record with no stamp, a record of no file, and an entry that is no longer a mutant fail.
+            (root / "tests/mutants/c/lib.txt").write_text("literal-plus-one | let y = x + 2; | gone\n")
+            (root / "tests/mutants/c/gone.txt").write_text("")
+            code, out = self.main(root, crate, ["c", "--check-known"])
+            self.assertEqual(code, 1, out)
+            self.assertIn("tests/mutants/c/lib.txt: no stamp", out)
+            self.assertIn("tests/mutants/c/lib.txt: no longer a mutant of crates/g/c/src/lib.rt", out)
+            self.assertIn("tests/mutants/c/gone.txt: crates/g/c/src/gone.rt isn't one of c's files", out)
+
+
 class SampleTest(unittest.TestCase):
     """Presubmit's sample (#117): which crates, which mutants, and what fails."""
 
@@ -187,6 +339,7 @@ class SampleTest(unittest.TestCase):
 
     def test_a_known_survivors_file_changes_its_crate(self):
         self.assertEqual(changed_crates(["tests/mutants/bigint.txt"], self.DIRS), ["bigint"])
+        self.assertEqual(changed_crates(["tests/mutants/nat/inner/div.txt"], self.DIRS), ["nat"])
         self.assertEqual(changed_crates(["tests/mutants/gone.txt", "tests/mutants/README.md"], self.DIRS), [])
 
     def test_a_prefix_is_not_a_directory(self):

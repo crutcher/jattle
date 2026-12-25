@@ -83,7 +83,9 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
 7. A law in the crate's `laws` package: `check` and `expect`, with `note!` and `verify_that_why!`. Break
    it once to see it fail readably.
 8. Mutation runs: `tools/python/mutants.py CRATE --all`; list equivalent survivors, with why, in
-   `tests/mutants/CRATE.txt`.
+   `tests/mutants/CRATE.txt`. A big crate (syntax, types, lower, lexer, eval) is recorded a file at a
+   time: `mutants.py CRATE --file F.rt --all --record` writes `tests/mutants/CRATE/F.txt`, stamped with
+   the commit, and each new survivor with the why `UNREAD` to replace; `--coverage` shows what's left.
 
 ## Proof patterns that work here
 
