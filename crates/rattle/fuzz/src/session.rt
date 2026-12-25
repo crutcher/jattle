@@ -110,6 +110,8 @@ pub struct Session {
     /// Whether the run has a corpus, and whether each of its stream files holds a stream.
     has_corpus: bool,
     is_whole: bool,
+    /// Whether a reading of the clock failed (#1094): the run's time is unknown, and it ends with status 2.
+    clock_lost: bool,
 }
 
 /// Adds `bytes` to the effects, as something to say.
@@ -164,6 +166,7 @@ impl Session {
             failing: None,
             has_corpus: false,
             is_whole: true,
+            clock_lost: false,
         }
     }
 
@@ -334,9 +337,38 @@ impl Session {
         self.is_whole
     }
 
+    /// Notes that the clock couldn't be read (#1094). The host then passes `u64::MAX` as the time, so that a
+    /// budget in seconds still ends; the summary says so, and `status` is 2.
+    pub fn lose_clock(&mut self) {
+        self.clock_lost = true;
+    }
+
+    /// Whether no case ran: no generated case, and no stream of the corpus (#1094), as `--cases 0` gives
+    /// with no corpus or an empty one.
+    pub fn ran_nothing(&self) -> bool {
+        self.ran == 0 && self.replayed == 0
+    }
+
+    /// The exit status that the run asks for, `done` if every file it saved was written: 2 if a file
+    /// couldn't be written, a stream file of the corpus held no stream, the clock couldn't be read, or no
+    /// case ran (#1094); else 1 if the property failed, and 0 if it held.
+    pub fn status(&self, done: bool) -> u8 {
+        if !done || !self.is_whole || self.clock_lost || self.ran_nothing() {
+            2
+        } else if self.failed {
+            1
+        } else {
+            0
+        }
+    }
+
     /// What to say when the run is over, `millis` milliseconds after it began.
     pub fn summary(&self, millis: u64) -> Vec<Effect> {
         let mut message = Text::new();
+        if self.clock_lost {
+            message.push(&self.name);
+            message.push(b": can't read the clock\n");
+        }
         message.push(&self.name);
         if self.failed {
             message.push(b": FAILED, after ");
@@ -358,9 +390,13 @@ impl Session {
             message.push_decimal(self.added);
             message.push(b" that reached something new");
         }
-        message.push(b", in ");
-        message.push_decimal(millis);
-        message.push(b" ms\n");
+        if self.clock_lost {
+            message.push(b", in a time that isn't known\n");
+        } else {
+            message.push(b", in ");
+            message.push_decimal(millis);
+            message.push(b" ms\n");
+        }
         let mut effects: Vec<Effect> = Vec::new();
         say(&mut effects, &message);
         effects

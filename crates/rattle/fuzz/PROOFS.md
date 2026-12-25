@@ -6,6 +6,7 @@ What `fuzz` claims, and how each claim stands (#369; the format is `tools/typesc
 |---|---|---|---|
 | `fuzz.budget` | `Budget::is_spent` is `specs.spent`: the cases are run or the seconds are used | proved: `is_spent` | |
 | `fuzz.stops` | a session stops at its budget | checked: `stops_at_its_budget` | `fuzz.budget` |
+| `fuzz.status` | a run's exit status is 0 if the property held, 1 if it failed, and 2 if a file couldn't be written, a stream file held no stream, the clock couldn't be read (with its own message), or no case ran (#1094) | checked: `says_when_the_clock_cannot_be_read`, and `says_when_nothing_ran_or_was_replayed` | |
 | `fuzz.finds` | a session finds a false law, on the case that `check` finds it on | checked: `finds_what_check_finds` | `check.finds` |
 | `fuzz.shrinks` | a find is saved as `check`'s shrinker leaves it, and `check_kept_pure` replays it | checked: `saves_the_least_case`, and `nat_fuzz_tests` on a planted bug | `check.shrinks`, `check.replays` |
 | `fuzz.replays` | a failing stream is saved, and the next run replays it before any new case | checked: `keeps_a_find_and_replays_it_first`, and on disk `keeps_a_corpus_on_disk` | |

@@ -16,6 +16,8 @@ pub struct Memory {
     pub is_clean: bool,
     /// Whether every stream file of the corpus held a stream.
     pub is_whole: bool,
+    /// The exit status that the run asks for (`Session::status`).
+    pub status: u8,
 }
 
 impl Memory {
@@ -33,19 +35,46 @@ impl Memory {
 /// stand for a run without a corpus.
 #[partial]
 pub fn run<P: Property>(name: &[u8], p: &P, options: &Options, files: Vec<(Vec<u8>, Vec<u8>)>) -> Memory {
-    let mut memory = Memory { said: Vec::new(), saved: Vec::new(), is_clean: true, is_whole: true };
+    run_losing_clock(name, p, options, files, None)
+}
+
+/// `run`, with a clock that can't be read from the `lost`th reading on (from 0), as the host is told when
+/// `Instant::try_now` fails (#1094).
+#[partial]
+pub fn run_losing_clock<P: Property>(name: &[u8], p: &P, options: &Options, files: Vec<(Vec<u8>, Vec<u8>)>, lost: Option<u64>) -> Memory {
+    let mut memory = Memory { said: Vec::new(), saved: Vec::new(), is_clean: true, is_whole: true, status: 0 };
     let mut session = Session::new(name, options);
     if files.len() > 0 {
         memory.perform(session.load(files));
     }
     let mut millis: u64 = 0;
-    while let Some(case) = session.next(millis) {
+    let mut readings: u64 = 0;
+    loop {
+        let now = read_clock(&mut session, millis, readings, lost);
+        readings = readings.saturating_add(1);
+        let Some(case) = session.next(now) else {
+            break
+        };
         memory.perform(session.run(p, case));
         memory.perform(session.settle(p));
         millis = millis.saturating_add(1);
     }
-    memory.perform(session.summary(millis));
+    let now = read_clock(&mut session, millis, readings, lost);
+    memory.perform(session.summary(now));
     memory.is_clean = session.is_clean();
     memory.is_whole = session.is_whole();
+    memory.status = session.status(true);
     memory
+}
+
+/// The made-up clock's reading number `readings`: `millis`, or the end of time once it is lost, as the
+/// host reads a clock that fails.
+fn read_clock(session: &mut Session, millis: u64, readings: u64, lost: Option<u64>) -> u64 {
+    match lost {
+        Some(at) if at <= readings => {
+            session.lose_clock();
+            u64::MAX
+        }
+        _ => millis,
+    }
 }
