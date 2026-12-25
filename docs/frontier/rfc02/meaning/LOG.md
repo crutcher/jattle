@@ -25,8 +25,8 @@ all builtins (none throws `exhausted` or `stack_overflow`): 150 to 250 lines. Se
 
 ## Where it stands
 
-13:33 UTC. **Everything in this table is proved, with no open lemma,** and Bazel accepts it (13:30, commit `a523b214`): `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`.
-The verdict on trees or data is written: [TREES-OR-DATA.md](TREES-OR-DATA.md). Two tools that made the pace possible are in [tools/](tools/). The red team is at work.
+14:02 UTC. **Everything in this table is proved, with no open lemma,** and Bazel accepts it (commit `cac74e6d`): `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`.
+The verdict on trees or data is written: [TREES-OR-DATA.md](TREES-OR-DATA.md). Two tools that made the pace possible are in [tools/](tools/). The red team is done, and what it found is repaired or written down below.
 
 | File | What it says |
 |---|---|
@@ -36,18 +36,20 @@ The verdict on trees or data is written: [TREES-OR-DATA.md](TREES-OR-DATA.md). T
 | `eval/lemmas/Code.antt` | a statement's code is such a part, for every limit; the recursion is the machine at every limit (`rec-same`) |
 | `lower/lemmas/File.antt` | a whole file is one (`file`), and `run_program_at` is its run, told with today's words (`file-today`) |
 | `cli/proofs/Means.antt` | **the headline** (`session-means`): what `session` does is a finite look at the file's tree, then the last words. Both directions (`ours-right`); an engine that always gives up fails (`gives_up-wrong`) |
-| `eval/lemmas/Hosts.antt`, `Limits.antt`, `Fit.antt` | RFC 12 for any code, and for any limit that a host asks about before a move: honest and monotone, once on plain data (`on-the-way`, `goes-on`) and once on the tree (`honest`, `monotone`); today's two limits are such a host (`today`); never more than `lim` callers wait (`fit`) |
-| `cli/proofs/Endings.antt` | RFC 01: the endings of a file as a type; it names a limit exactly where one stopped the run (`how-honest`), and larger limits change no answer (`how-grows`) |
+| `eval/lemmas/Hosts.antt`, `Limits.antt`, `Fit.antt` | RFC 12 for any code, and for any limit that a host asks about between two moves: honest and monotone, once on plain data (`on-the-way`, `goes-on`) and once on the tree (`honest`, `monotone`); today's two limits are such a host (`today`); never more than `lim` callers wait (`fit`) |
+| `cli/proofs/Endings.antt` | RFC 01: the endings of a file as a type; it names the fuel or the limit on calls exactly where one of them stopped the run (`how-honest`), and larger limits change no answer (`how-grows`) |
 | `eval/lemmas/Bodies.antt` | **the two trees are one** (`tied`): the machine's tree is the bodies' trees, their calls as nodes, put together. An equation between trees. `call-is`: a call means what the callee means alone, then its caller. `node-is`: the same, seen from the caller's own tree |
 | `eval/lemmas/StandIn.antt` | at any one call, a tree that shows what the callee's body shows, as far as a caller can see, may run in its place, and no difference can be seen, either way round (`stand-in`, `other-engine`). What that needs can be proved over plain data (`swap`); two such bodies, as Verne lowers them (`short-for-long`) |
-| `eval/lemmas/Callees.antt` | the same for bodies that call what they don't know: if two bodies make the same call in the same process, and there is no difference after any answer, there is none, whatever the callee does (`same-call`). `f(f(x))` for `y = f(x); f(y)`, as Verne lowers them, at any call in any program (`nested-for-named`) |
 | `eval/lemmas/Respects.antt` | **bodies that mean the same make programs that mean the same** (`respects`, `programs`): P7's `tie_respects`, now for the machine's own trees. Open bodies are compared by their events and their calls, and not by what the callees do |
+| `eval/lemmas/Callees.antt` | what a call depends on: the process, the world, and nothing else of its caller's (`asks-is`) |
+| `eval/lemmas/Tables.antt` | one program run with two tables of bodies, the program's and an engine's, that agree on what a call and its error reports read of a body. Dispatch then chooses the same method or fails with the same words, and the same code means the same (`same-code`). **One method's body replaced at all its calls** (`replaced`) |
+| `eval/lemmas/Replaced.antt` | the example: `f(f(x))` for `y = f(x); f(y)`, as Verne lowers them, whatever `f` does: at every call of the program (`twice-replaced`), or at a single one (`nested-for-named`) |
 | `eval/lemmas/Engines.antt` | the same question without trees: an engine with states of its own, matched to the machine's by a relation, whose turn is one or more of the machine's moves, writes nothing else (`writes-no-more`), ends only where the machine ends (`on-its-way`), and ends where it does (`finishes`). The machine with shortcuts for some states is one (`jump-right`) |
-| `lower/proofs/Thrown.antt` | `program-lowers` with nothing left out (`program-lowers-all`): what this branch had lost against `main` |
+| `lower/proofs/Thrown.antt` | `program-lowers` without its exception for values that the program threw (`program-lowers-all`): what this branch had lost against `main` |
 | `eval/lemmas/Endless.antt`, `lower/lemmas/Endless.antt` | two endless programs that print differently mean different things, for code and for whole files |
-| `eval/lemmas/Counting.antt`, `lower/lemmas/Counting.antt`, `cli/proofs/Counting.antt` | `i = 1; while true; println(i); global i += 1; end` never ends (`up-never-ends`), its tree shows every number in order (`up-shows`), and the binary prints 1 to 512,409,557,603,043,101 and then says that it ran out of fuel (`session-counts`), if the parser gives the expected tree (the driver of `ast` shows that it does) |
+| `eval/lemmas/Counting.antt`, `lower/lemmas/Counting.antt`, `cli/proofs/Counting.antt` | `i = 1; while true; println(i); global i += 1; end` never ends (`up-never-ends`), its tree shows every number in order (`up-shows`), and `session` writes 1 to 512,409,557,603,043,101 and then says that it ran out of fuel (`session-counts`), from the parsed file on. From the file's bytes: [checked/FromBytes.antt](checked/FromBytes.antt), in no build |
 
-**Limits that are still inside the tree** (read): the parser's depth, told as a syntax error; the depth of a type in a signature, which is at least the parser's, so it is never met; tables of types, declarations and handles with 2^32 entries, and printing something nested 2^60 deep, both told as "not supported". So "any limits" in the headline means the fuel and the limit on calls.
+**Limits that are still inside the tree** (read): the parser's depth, told as a syntax error; the depth of a type in a signature, which is at least the parser's, so it is never met; tables of types, declarations, handles and objects with 2^32 entries, and printing something nested 2^60 deep, both told as "not supported". No object is ever freed, so a long loop can fill its table. So "any limits" in the headline means the fuel and the limit on calls. **Outside of `session`:** the computer's memory and the native stack. Without them the process dies, and says nothing.
 
 ## The root path, in ten lines (read)
 
@@ -72,6 +74,15 @@ The verdict on trees or data is written: [TREES-OR-DATA.md](TREES-OR-DATA.md). T
 | **By default an endless loop prints nothing:** `while true; println(1); end` writes nothing on the recursion, which gives a statement's effects at its end. `--machine` prints at once | ran, one second each | the contract of `session::step` allows both; crutcher measured the same on crutcher/verne#1671 |
 | **Trees or data:** three facts, three fresh agents, one way each. Plain data 108 lines, the whole run's tree 137, bodies' trees 197 | ran, one try each | [measured/](measured/), [TREES-OR-DATA.md](TREES-OR-DATA.md) |
 | **What a waiting caller costs** (`f(n) = n == 0 ? 0 : f(n - 1) + 1`, resident memory at depths 5,000 and 25,000): the machine 1.4 KB and about 141 bytes for each more local; the recursion 5.2 KB and about 141. With `x = n + i` for each local, about 250 bytes: 100 of them and 50,000 calls take 1.3 GB on the machine | ran, on the binary of `972d148d`, once each | so `call_depth` doesn't bound memory: at 200,000 calls, by the same slope, 0.3 GB for a small function and 11.5 GB for one with 400 locals |
+
+**What the red team found, run again by me** (on the binary of `972d148d`):
+
+| What | How sure |
+|---|---|
+| The counting file on the default evaluator: no byte in 8 seconds, 288 MB and growing. With `--machine`: 1,987,034 numbers, 8 MB | ran. `main` has the cure since 12:14 UTC of this night (crutcher/verne#1748 to #1750): there the recursion hands its events on as each step ends (*read*) |
+| `p = P(p, p)` forty times: both evaluators grow until they are killed; Julia needs 0.09 s | ran; known, crutcher/verne#1725 |
+| `try`, `1` in 14,900 parentheses, `catch`, `end`: told as "try without catch or finally". `validate` sorts errors by position, and the parser's own limit came second | ran; `Endings.antt` looked at the first error only, and is repaired |
+| Past the parser's depth: 25 shapes of programs with `1` in 15,000 parentheses. 14 ended within 2 seconds, each after a beginning of what Julia writes. Of the other 11, I let 5 run to their end: the same, after 20 to 48 seconds | ran, on a busy machine |
 
 ## Which requests does the real step make already? (D4; read in `EvalIr.antt` and `Reflect.antt`)
 
@@ -99,20 +110,23 @@ So of nine, output is clean and proved, three are single functions with nothing 
 4. **A body's tree is grown by `move` itself,** with no caller below. P7 wrote its own step by hand, and the red team rightly asked what tied it to Verne. Here a call is seen where `move` pushes a caller, and a caller goes on by the machine's own `lifted`.
 5. **A call's node is the callee's first silent step.** With that the two trees are equal, silent steps too, and no notion of "the same up to silent steps" is needed.
 6. **The step on plain data is the definition; trees are grown from it.** The reasons, the numbers and the strongest case against are on the verdict's page.
-7. **An engine is matched to the machine by a relation, not by a function.** With a function, an engine that drops a frame at a tail call, or forgets a value that nobody reads, wouldn't fit. That those two fit now is a guess: neither was tried.
-8. **Limits are asked by a host that keeps its own notes** (`Limits.antt`). Today's fuel counts down inside the state, so a larger budget is another state and not another question. Counting up would make every limit a plain test on states, and `Fuel.antt` (220 lines) would go.
+7. **A replaced body is an engine's, not another file's.** The machine reads the bodies from a table that it is given, and the process keeps the program's own list for lowering and for error reports. So the theorem speaks of one program and two tables. Two files differ in that list, and in the lines that their error texts name.
+8. **An engine is matched to the machine by a relation, not by a function.** With a function, an engine that drops a frame at a tail call, or forgets a value that nobody reads, wouldn't fit. That those two fit now is a guess: neither was tried.
+9. **Limits are asked by a host that keeps its own notes** (`Limits.antt`). Today's fuel counts down inside the state, so a larger budget is another state and not another question. Counting up would make every limit a plain test on states, and `Fuel.antt` (220 lines) would go.
 
 ## What failed, and why
 
 - **`stand-in` was hollow for half an hour.** It asked that two bodies show the same end, and an end held the callee's whole machine, with its own frame. Two different bodies never end with the same frame, so the theorem fitted no real case. No check could see that: it was true, proved, and useless. I found it when I tried to use it. Now it compares how the callee ended and the process that it left, and it has a use in the file.
 - **Then it was true one way only.** "Everything that this shows, that shows" holds for a silent endless loop and any program at all. "No difference can be seen" has to be asked both ways. I found this when I read my own comment against the statement. `unlike` (`Endless.antt`) now shows that the relation tells two programs apart.
 
-- **Parsing a source text inside the checker:** the lexer's spec reads a private table of the Unicode crate, which can't be opened from outside. So theorems about a given program start from its `Expr`, not from its bytes.
+- **"Parsing inside the checker is impossible" was wrong.** The lexer's spec reads a table of the Unicode crate, and `cli` doesn't depend on that crate. I took that for a wall. The red team gave the checker that crate too, and the counting file parses there in two seconds.
+- **I looked at the first error only** when I asked whether the parser had met its limit. Three lines above, my comment said "the first error", and I didn't ask what comes second.
+- **I called the last theorem one about two files,** until I looked up what a process holds. It holds the bodies.
 - **A commit before its check:** `mk.py lower theorem --only NAME` wants the name of a function, and with a lemma's name it stops at once with an error. I read "completed" as "passed" and committed `Thrown.antt` with two mistakes in it. The next commit fixes them.
 - **A scratch axiom for the open lemmas:** Rattle refuses a library whose logic differs. A copy with the lemmas as parameters works, and it checks the files for real (breaking `cut_by` there gave errors).
 
 ## Next step
 
-1. What the red team finds: fix it or report it.
-2. The report, then the clean-up of the scratch worktrees.
-3. For another day: **a method's body replaced at all its calls, in a real table of bodies.** The law is there (`Respects.antt`). It needs one more lemma: a move from the same code under two tables makes matching callees. That is a walk over `s_apply`, which reads a body's argument count, `isva`, names and site, so the two bodies must agree on those (*guess:* 100 to 150 lines). Then `NESTED` and `NAMED` (`Callees.antt`) are the first pair to try.
+1. **Bring the research branch up to `main`.** `main` got 64 commits during this night, and merging it into `rfc02/next` conflicts in 43 files. This branch adds three more, all of them lists of modules. `session`'s spec has kept its meaning (*read*), so I expect the headline to survive (*guess*).
+2. **Two files instead of two tables:** no move reads the process's own list of bodies. That is a walk like `Trace.antt` (*guess:* 150 lines). Then `twice-replaced` holds for files, but for lines in error texts.
+3. **An engine with calls of its own,** for example without a frame for a tail call (RFC 13), as an instance of `Engines.antt` (*guess:* it fits; not tried).
