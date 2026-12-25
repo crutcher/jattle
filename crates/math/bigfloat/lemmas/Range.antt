@@ -1,0 +1,166 @@
+-- Values past MPFR's range (#1572): a rounding whose exact value's exponent is past emax overflows, and
+-- one whose exact value lies far below 2^emin underflows, alike at every such exponent. bigfloat's
+-- `from_decimal_ziv` and `from_binary` give these past exponents of 2^62 and 2^64 without computing the
+-- value, and numtext's `parse` relies on them for exponents too large to compute with.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, eqb, false, true, ◌⊎◌, inl, inr
+from RattleIntegers.Integer use ℤ, pos, negsuc, neg_ℤ, ◌+ℤ◌, ◌-ℤ◌, ltb_ℤ, magnitude
+from Rattle.nat.specs use width, round_value, rounded
+from Rattle.nat.types use Rounding, ToZero, AwayFromZero, NearestEven, NearestAway
+from Rattle.nat.specs.Lemmas.Widths use round_value-wide, rounded-le, width-bounds
+from Rattle.bigfloat.specs use round_exact, overflow, underflow, magnitude_mode, emin, emax, decimal_value, ratio_value
+from Rattle.bigfloat.types use Mode
+from native.Bits use two-pow-pos, two-pow-le-two-pow
+from native.Nat use
+    pow-add, pow-zero, pow-suc, pow-le-pow_left, div-add-mod, div-mul-le_self, mul-le-mul_right, mul-le-mul_left,
+    mul-lt-mul_of_pos_right, lt_of_mul-lt-mul_right, mul-pos
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+
+-- ---- Powers and widths
+
+-- A power of a power.
+pub pow-pow : (b m n : ℕ) → b ^ (m * n) ≡ (b ^ m) ^ n
+pow-pow b m zero = grind (pow-zero b, pow-zero (b ^ m))
+pow-pow b m (suc n) = grind (pow-pow b m n, pow-suc (b ^ m) n, pow-add b (m * n) m)
+
+-- A number below 2^b is at most b bits wide.
+pub width-le : (x b : ℕ) → x < 2 ^ b → width x ≤ b
+width-le x b small =
+    let c : (x ≡ 0) ⊎ (0 < x) = omega in
+    elim c [
+      | inl z ↦ subst (λ y. width y ≤ b) (sym z) (omega)
+      | inr nz ↦
+          let wb = width-bounds x nz in
+          let d : (width x ≤ b) ⊎ (b + 1 ≤ width x) = omega in
+          elim d [
+            | inl le ↦ le
+            | inr gt ↦ absurd (grind (two-pow-le-two-pow b (width x - 1) (omega only (gt)), wb.0, small))
+          ]
+    ]
+
+-- A number at least 2^j is more than j bits wide.
+pub width-ge : (x j : ℕ) → 2 ^ j ≤ x → j + 1 ≤ width x
+width-ge x j big =
+    let nz : 0 < x = grind (two-pow-pos j, big) in
+    let wb = width-bounds x nz in
+    let d : (j + 1 ≤ width x) ⊎ (width x ≤ j) = omega in
+    elim d [
+      | inl ge ↦ ge
+      | inr le ↦ absurd (grind (two-pow-le-two-pow (width x) j le, wb.1, big))
+    ]
+
+-- 10^m is at least 8^m.
+pub ten-pow-ge : (m : ℕ) → 2 ^ (3 * m) ≤ 10 ^ m
+ten-pow-ge m =
+    let eight : 2 ^ (3 * m) ≡ 8 ^ m = pow-pow 2 3 m in
+    let le : 8 ^ m ≤ 10 ^ m = pow-le-pow_left {n = 8} {m = 10} (omega only) m in
+    grind (eight, le)
+
+-- Rounding adds at most one bit: a carry.
+pub round_value-narrow : (mode : Rounding) (n p : ℕ) → 0 < n → width (round_value mode n p) ≤ width n + 1
+round_value-narrow mode n p nz =
+    let w = width n in
+    let s = w - p in
+    let b = width-bounds n nz in
+    let rv : round_value mode n p ≡ rounded mode n s * 2 ^ s = refl in
+    let m : rounded mode n s * 2 ^ s ≤ (n / 2 ^ s + 1) * 2 ^ s = mul-le-mul_right (2 ^ s) (rounded-le mode n s) in
+    let dm : n / 2 ^ s * 2 ^ s ≤ n = div-mul-le_self n (2 ^ s) in
+    let ps : 2 ^ s ≤ 2 ^ w = two-pow-le-two-pow s w (omega only) in
+    let e : 2 ^ (w + 1) ≡ 2 ^ w * 2 ^ 1 = pow-add 2 w 1 in
+    width-le (round_value mode n p) (w + 1) (grind (rv, m, dm, ps, b.1, e))
+
+-- ---- Past the range
+
+-- Below emin - 1, underflow doesn't depend on how far below, nor on a tie.
+pub underflow-far : (rm : Rounding) (p : ℕ) (s : Bool) (e0 : ℤ) (power : Bool) → ltb_ℤ e0 (emin -ℤ pos 1) ≡ true
+    → underflow rm p s e0 power ≡ underflow rm p s (emin -ℤ pos 2) false
+underflow-far ToZero p s e0 power _ = refl
+underflow-far AwayFromZero p s e0 power _ = refl
+underflow-far NearestAway p s e0 power below = grind_qf (below)
+underflow-far NearestEven p s e0 power below = grind_qf (below)
+
+-- Past emax: the exact value's exponent already is, and rounding only widens it.
+pub round_exact-over : (mode : Mode) (p : ℕ) (s : Bool) (n : ℕ) (k : ℤ) → 1 ≤ p → 0 < n
+    → ltb_ℤ emax (pos (width n) +ℤ k) ≡ true
+    → round_exact mode p s n k ≡ overflow (magnitude_mode mode s) p s
+round_exact-over mode p s n k one nz past =
+    let rm = magnitude_mode mode s in
+    let wide = round_value-wide rm n p nz one in
+    let e : ltb_ℤ emax (pos (width (round_value rm n p)) +ℤ k) ≡ true = grind (wide, past) in
+    let z : eqb n 0 ≡ false = grind (nz) in
+    grind_qf (e, z)
+
+-- Far below emin: the exact value's exponent, and the rounded one's (one more at most), are below
+-- emin - 1, so the result is underflow's, whatever the tie.
+pub round_exact-under : (mode : Mode) (p : ℕ) (s : Bool) (n : ℕ) (k : ℤ) → 0 < n
+    → ltb_ℤ (pos (width n + 1) +ℤ k) (emin -ℤ pos 1) ≡ true
+    → round_exact mode p s n k ≡ underflow (magnitude_mode mode s) p s (emin -ℤ pos 2) false
+round_exact-under mode p s n k nz below =
+    let rm = magnitude_mode mode s in
+    let narrow = round_value-narrow rm n p nz in
+    let no : ltb_ℤ emax (pos (width (round_value rm n p)) +ℤ k) ≡ false = grind (narrow, below) in
+    let e0 : ltb_ℤ (pos (width n) +ℤ k) emin ≡ true = grind (below) in
+    let far = underflow-far rm p s (pos (width n) +ℤ k) (eqb n (2 ^ (width n - 1))) (grind (below)) in
+    let z : eqb n 0 ≡ false = grind (nz) in
+    grind_qf (no, e0, far, z)
+
+-- Past an exponent of 2^62 a decimal overflows: 10^e alone is past emax.
+pub decimal-over : (mode : Mode) (p : ℕ) (s : Bool) (d : ℕ) (e : ℤ) → 1 ≤ p → 0 < d → ltb_ℤ (pos (2 ^ 62)) e ≡ true
+    → decimal_value mode p s d e ≡ overflow (magnitude_mode mode s) p s
+decimal-over mode p s d (pos m) one nz past =
+    let X = 10 ^ m in
+    let g = ten-pow-ge m in
+    let big : 1 * X ≤ d * X = mul-le-mul_right X nz in
+    let w : 3 * m + 1 ≤ width (d * X) = width-ge (d * X) (3 * m) (grind (g, big)) in
+    let nzX : 0 < d * X = grind (big, g, two-pow-pos (3 * m)) in
+    let over = round_exact-over mode p s (d * X) (pos 0) one nzX (grind (w, past)) in
+    let z : eqb d 0 ≡ false = grind (nz) in
+    grind_qf (over, z)
+decimal-over mode p s d (negsuc m) one nz past = absurd (grind_qf (past))
+
+-- Past an exponent of -2^62 a decimal of fewer than 2^63 bits underflows: ratio_value's quotient has
+-- at most the digits' width and p + 4 bits, and 10^-e more than 3·2^62.
+pub decimal-under : (mode : Mode) (p : ℕ) (s : Bool) (d : ℕ) (e : ℤ) → 0 < d → width d ≤ 2 ^ 63
+    → ltb_ℤ e (neg_ℤ (pos (2 ^ 62))) ≡ true
+    → decimal_value mode p s d e ≡ underflow (magnitude_mode mode s) p s (emin -ℤ pos 2) false
+decimal-under mode p s d (pos m) nz wd below = absurd (grind_qf (below))
+decimal-under mode p s d (negsuc j) nz wd below =
+    let m = suc j in
+    let X = 10 ^ m in
+    let W = width X in
+    let K = p + 2 + W in
+    let A = d * 2 ^ K in
+    let q = A / X in
+    let r = A % X in
+    let n = 2 * q + cond (eqb r 0) 0 1 in
+    let g = ten-pow-ge m in
+    let xpos : 0 < X = grind (g, two-pow-pos (3 * m)) in
+    let wX : 3 * m + 1 ≤ W = width-ge X (3 * m) g in
+    let bX = width-bounds X xpos in
+    let bd = width-bounds d nz in
+    let parts : X * q + r ≡ A = div-add-mod A X in
+    let apos : 0 < A = mul-pos nz (two-pow-pos K) in
+    let npos : 0 < n =
+      let c : (r ≡ 0) ⊎ (0 < r) = omega in
+      elim c [
+        | inl z ↦
+            let qc : (q ≡ 0) ⊎ (0 < q) = omega in
+            elim qc [
+              | inl qz ↦ absurd (grind (parts, z, qz, apos))
+              | inr qp ↦ grind (qp)
+            ]
+        | inr rp ↦ grind (rp)
+      ] in
+    let wdv = width d in
+    let s1 : q * 2 ^ (W - 1) ≤ q * X = mul-le-mul_left q bX.0 in
+    let s2 : q * X ≤ A = grind (parts) in
+    let s3 : A < 2 ^ wdv * 2 ^ K = mul-lt-mul_of_pos_right bd.1 (two-pow-pos K) in
+    let same : wdv + K ≡ (wdv + p + 3) + (W - 1) = omega only (wX) in
+    let e1 : 2 ^ wdv * 2 ^ K ≡ 2 ^ (wdv + p + 3) * 2 ^ (W - 1) =
+      sym (pow-add 2 wdv K) ∙ ap (λ t. 2 ^ t) same ∙ pow-add 2 (wdv + p + 3) (W - 1) in
+    let qlt : q < 2 ^ (wdv + p + 3) = lt_of_mul-lt-mul_right (2 ^ (W - 1)) (grind (s1, s2, s3, e1)) in
+    let nlt : n < 2 ^ (wdv + p + 4) = grind (qlt, pow-add 2 (wdv + p + 3) 1) in
+    let wn : width n ≤ wdv + p + 4 = width-le n (wdv + p + 4) nlt in
+    let under = round_exact-under mode p s n ((pos 0 -ℤ pos K) -ℤ pos 1) npos (grind (wn, wX, wd, below)) in
+    let z : eqb d 0 ≡ false = grind (nz) in
+    grind_qf (under, z)

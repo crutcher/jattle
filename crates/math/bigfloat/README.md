@@ -18,9 +18,9 @@ the mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 | `from_bigint(x, p, mode)` | `mp p (round_exact mode p (x < 0) (magnitude x) 0)`: MPFR's `mpfr_set_z` |
 | `from_f64(x, p, mode)` | `specs.of_float_value`, MPFR's `mpfr_set_d`: RattleIeee's value of `x` (`fin s m e` is `± m × 2^e`) rounded to `p` bits; NaN and the infinities carry over, and a zero keeps its sign. |
 | `to_f64(mode)` | `specs.to_f64_bits`, MPFR's `mpfr_get_d`: the binary64 pattern. The last kept bit is at `max(e - 53, -1074)` (53 bits, or the unit 2^-1074 below the normal range), the digits there rounded by `nat`'s `rounded` (`Nat::round_at`), a carry moving up one place, and past the largest finite value an infinity or, toward zero, that value. NaN gives `0x7FF8000000000000`. |
-| `from_binary(negative, digits, e, p, mode)` | `specs.round_exact` of `± digits × 2^e`, rounded once (a hex or binary literal's value, #95); `from_bigint` then `ldexp` would round twice near the bottom of the range. `|e| ≤ 2^64`. |
+| `from_binary(negative, digits, e, p, mode)` | `specs.round_exact` of `± digits × 2^e`, rounded once (a hex or binary literal's value, #95); `from_bigint` then `ldexp` would round twice near the bottom of the range. At any exponent (#1572): past `2^64` an overflow, and below `-2^64` an underflow for digits of at most `2^63` bits (`specs.Lemmas.Range`), as MPFR reads such a literal. |
 | `from_decimal(negative, digits, e, p, mode)` | `specs.decimal_value`: the decimal `± digits × 10^e` rounded to `p` bits, an integer when `e ≥ 0` and otherwise the ratio `digits / 10^-e` (`ratio_value`, through the `ratio` that `div` uses too). What `parse` gives a decimal. `e` is bounded by `DECIMAL_LIMIT` (30,000), past which exact powers of ten are too large (#253). |
-| `from_decimal_ziv(negative, digits, e, p, mode, fuel)` | `Some` of `specs.decimal_value` at any exponent up to `2^62`, or `None`, never a wrong digit (#253): inside `DECIMAL_LIMIT` it is `from_decimal`, and always answers; past it, Ziv's strategy as MPFR's `mpfr_strtofr` uses it. Bounds `lo·2^k ≤ 10^|e| ≤ hi·2^k` at a working precision `w` (`pow10_bounds`, by squaring, rounding each bound outward) decide the rounding when they put the value strictly inside one unit of a quotient: above 1, a quotient `q` of `p + 1` bits, and the value rounds as `2q + 1` (`proofs/Ziv.antt`'s `ziv-sticky`); below 1, `ratio_value`'s own quotient and sticky bit. Otherwise `w` doubles, for `fuel` rounds. `None` past `2^62`, where every value has left MPFR's range (an exact power of ten past it is never needed). |
+| `from_decimal_ziv(negative, digits, e, p, mode, fuel)` | `Some` of `specs.decimal_value` at any exponent up to `2^62`, or `None`, never a wrong digit (#253): inside `DECIMAL_LIMIT` it is `from_decimal`, and always answers; past it, Ziv's strategy as MPFR's `mpfr_strtofr` uses it. Bounds `lo·2^k ≤ 10^|e| ≤ hi·2^k` at a working precision `w` (`pow10_bounds`, by squaring, rounding each bound outward) decide the rounding when they put the value strictly inside one unit of a quotient: above 1, a quotient `q` of `p + 1` bits, and the value rounds as `2q + 1` (`proofs/Ziv.antt`'s `ziv-sticky`); below 1, `ratio_value`'s own quotient and sticky bit. Otherwise `w` doubles, for `fuel` rounds. Past `2^62` every value has left MPFR's range (#1572): an overflow, or below `-2^62` an underflow for digits of at most `2^63` bits, proved directly (`specs.Lemmas.Range`'s `decimal-over`, `decimal-under`), with no round; `None` only for wider digits. |
 | `pow10_bounds(e, w)` | `(lo, hi, k)` with `lo·2^k ≤ 10^e ≤ hi·2^k` and `hi < 2^(w+1)`, by squaring with each bound rounded outward to `w` bits (#253). How close they are isn't claimed: a caller checks that they decide what it needs. |
 | `mul(other, p, mode)` | `specs.mul_value`, MPFR's `mpfr_mul`: NaN with a NaN or for `0 × ∞`; infinities and zeros take the signs' exclusive or; otherwise the exact product `m1·m2 × 2^(e1 - p1 + e2 - p2)` rounded. The result has the given precision, not the operands'. |
 | `add(other, p, mode)`, `sub(other, p, mode)` | `specs.add_value`, MPFR's `mpfr_add` (`sub` adds `neg_big` of `other`): NaN with a NaN or for `∞ - ∞`; an infinity with an infinity; a zero's partner rounded to `p`; zeros of one sign keep it. Otherwise `specs.sum_value`: both operands at the lower exponent, added or subtracted by sign, and rounded; an exact zero is `-0` under `Down` and `+0` otherwise. |
@@ -77,11 +77,18 @@ range. The model is `mp precision (specs.as_big class negative mantissa exponent
 - **Proofs:** `from_exact`, which every operation calls, is proved to be `round_exact`, part by part
   (`overflowed`, `underflowed`, `is_power`, `normalized`), with `proofs/Round.antt` and `nat`'s
   exported `round_value-wide`.
+- **Past the range** (`lemmas/Range.antt`, #1572, exported as `specs.Lemmas.Range`): `round_exact` is
+  `overflow` when the exact value's exponent is past `emax` (rounding only widens it), and `underflow`
+  of a value below `2^(emin - 2)` when the exact value is below `2^(emin - 2)` (rounding adds one bit at
+  most, `round_value-narrow`), the same at every such exponent (`underflow-far`). A decimal past `2^62`
+  overflows (`10^e ≥ 8^e`), and below `-2^62` underflows when its digits have at most `2^63` bits.
+  `from_decimal_ziv` and `from_binary` answer past their exponents by these, and a test checks them
+  against `from_exact` just past the range, in each mode and sign.
 - **Ziv's strategy** (`proofs/Ziv.antt`, #253): `pow10_bounds` is proved to bound `10^e` at every step
   (squaring, a factor of 10 for a one bit, bits dropped down from the lower bound and up from the upper);
   how close the bounds stay is not claimed, since `ziv_decimal` checks it before it answers. A test
   checks that it gives what `from_decimal` gives for the same number written with its exponent inside
-  the limit, in each mode, and the difftest's `decz` compares it with MPFR at exponents up to `2^62`.
+  the limit, in each mode, and the difftest's `decz` compares it with MPFR at exponents up to `2^63`.
   `pow10_bounds` is public, and the lemmas that carry its bounds over to a quotient (`div-strict`,
   `up-bounds`, `down-bounds`) are exported as `specs.Lemmas.Bounds`: numtext's `to_text` uses them
   past the exact scales.

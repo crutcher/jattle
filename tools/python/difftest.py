@@ -245,17 +245,22 @@ def gen_decexp(c):
 def gen_bigdecexp(c):
     """A decimal exponent at any size Ziv's strategy takes (#253): just past DECIMAL_LIMIT, up to a
     million, near where 10^e leaves MPFR's range (about ±1.388·10^18, overflow above and underflow
-    below), or anywhere up to 2^62."""
+    below), or anywhere up to 2^62; and past 2^62, where every value is an overflow or an underflow
+    (#1572): just past it, or anywhere up to 2^63."""
     negative = c.draw(1) == 1
-    k = c.draw(3)
+    k = c.draw(5)
     if k == 0:
         n = 30000 + c.draw(40)
     elif k == 1:
         n = c.draw(1000000)
     elif k == 2:
         n = 1388255822130839000 + c.draw(1000)
-    else:
+    elif k == 3:
         n = c.draw((1 << 62) - 1)
+    elif k == 4:
+        n = (1 << 62) - 8 + c.draw(16)
+    else:
+        n = c.draw((1 << 63) - 1)
     return -n if negative else n
 
 
