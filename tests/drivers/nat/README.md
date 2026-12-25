@@ -2,7 +2,8 @@
 
 Runs [`Nat`](../../../crates/math/nat)'s operations on lines of standard input, for the differential test against Julia
 ([`tools/python/difftest.py`](../../../tools/python/difftest.py) `nat`). It is the first difftest driver that is
-proved (#1049): its answer to its input, `respond`, is total and never panics. Its IO and hex are
+proved (#1049): its answer to its input, `respond`, is total and never panics, and each answer is the one
+`Nat`'s specs give for the operation. Its IO and hex are
 [`driver`](../../driver)'s, which are std's `io::write_all` and `Nat`'s own proved `from_text`, `to_text` and
 `to_digits`.
 
@@ -33,18 +34,30 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/tests/drivers/nat/nat_dri
 
 ## How it is checked
 
-- **Proofs** (#1049): `respond`, the driver's answer to its whole input, is total and never panics.
-  That covers every slice of a line (`testfiles`' `Spans`, as the loop invariants in
-  `proofs/Invariants.antt`) and every `requires` of `Nat` that it calls, each met by the check that
-  writes `error` instead. Before the proof, a malformed operand or a `mulsmall` with fewer than three
-  operands stopped the driver with a panic; now they give an answer line. `main` is the thin host at the
-  system's edge (ADR 0002): it reads standard input with `read_all`, and writes `respond`'s answer with
-  `write_all`. It is accepted by inspection.
-- **Not proved yet:** that each answer line is `Nat`'s answer to its operation. That is #1049's next
-  layer.
+- **Proofs** (#1049): two claims, listed in [`PROOFS.md`](PROOFS.md).
+  - `respond`, the driver's answer to its whole input, is total and never panics. That covers every
+    slice of a line (`testfiles`' `Spans`, as the loop invariants in `proofs/Invariants.antt`) and every
+    `requires` of `Nat` that it calls, each met by the check that writes `error` instead. Before the
+    proof, a malformed operand or a `mulsmall` with fewer than three operands stopped the driver with a
+    panic; now they give an answer line.
+  - Each answer is the one [`specs/Answer.antt`](specs/Answer.antt) gives (`answer`'s contract): a
+    number reads back, in hex, as `Nat`'s spec of the operation (`Hex`: `read 16 t ≡ Some n`), a test
+    is `1` or `0`, and an operation whose `requires` would fail is `error`. `Answer` has one branch for
+    each operation of `nat.jl`, so the spec is the operation table. `auto` proves every branch but
+    `round`'s three parts, which `proofs/Answer.antt` joins by hand.
+  - `main` is the thin host at the system's edge (ADR 0002): it reads standard input with `read_all`,
+    and writes `respond`'s answer with `write_all`. It is accepted by inspection.
+- **Not proved:** which line and which words an answer is for. `testfiles`' `lines` and `words` promise
+  only that their spans lie in the text (`Spans`), not that they are its lines and words. So the proof
+  says what each answer is for its operation and operands, but not that there is one answer line for
+  each line of input, with the operation its first word. Their tests and the differential test check
+  that.
+- **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
+  crates under `crates/` today. #1096 brings `tests/` crates in.
 - **Tests** (`src/tests.rt`, #1189): the tests check `respond` on cases from the regression file,
   against what the driver wrote for them when the difftest agreed with Julia. They also check the edges
-  the proof made total: blank lines, a malformed operand, missing operands and each guarded `requires`.
+  the proof made total: blank lines, a malformed operand, missing operands and each guarded `requires`,
+  and a few answers of each shape (`round`'s parts, `none`, a test, `fromtext`).
 - **The differential test:** `tools/python/difftest.py nat` builds the driver, runs the regressions in
   [`tests/difftest/nat/regressions.txt`](../../difftest/nat/regressions.txt) and 1000
   generated cases through it and through Julia's oracle
