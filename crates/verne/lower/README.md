@@ -340,6 +340,31 @@ first definition on, a method's or `function g end`'s (`next_bodies`), by `eval`
 dispatches a call even with no bodies (`g(1)` is a `MethodError`). The refinement theorem leaves definitions out (`Supp` is `⊥` for them), and the M4 theorem
 keeps its statements, which define nothing (`flat-no-def`), on the old path: its `MatchesP` now says
 the program has defined nothing (`bodies` none). The test `runs_definitions` runs nine programs.
+## Lowering's own names (`specs/Mangle.antt`, #1545)
+
+ADR 0008 makes closure names Exact: `f = x -> x; println(f)` prints `#1` on rc1, as a file and under
+`-e`, since Base's loading doesn't touch `Main`'s counter. They come from per-module state, as rc1's
+JuliaLowering derives them (`runtime.jl:319-365`, `closure_conversion.jl:319-328`, `desugaring.jl:2607`
+and `:2799`), and a module's naming state is a `Gen`: its counter (from 1) and the bindings lowering has
+reserved in it. Each derivation is a step of facts' `PSt Gen`:
+- `next`, `jl_module_next_counter`: the counter, then one more;
+- `reserve others b`, `reserve_module_binding_i`: the binding `b##i` for the `i` its search finds (`hi`
+  from 0 by `2hi + 1` while taken, then a binary search below it), now reserved. A name is taken when
+  `others` (the module's other bindings) or the reserved ones hold it. The search is Julia's, not the least
+  free index: with `hh##0`, `hh##1` and `hh##3` bound it gives `hh##4`, as rc1 does;
+- `unique others f`, `module_unique_name`: the counter for a name with a `#`, else `reserve others f`;
+- `closure_name others outer self`: a closure's type name, from the outermost function it is nested in and
+  its own name (`#->#` for `x -> …`, `#anon#` for `function (x) … end`): `#1#2` at top level, `#h##0#h##1`
+  inside `h`, `#g#g##0` for a local function `g` in a `let`;
+- `kw_body_name f`: `#f#kw_body#k`, from the counter, in desugaring, before any closure of its statement;
+- `generator_name others f`: `#f@generator##i`.
+
+`name_all` names a list of `Naming`s in turn (`Control`'s `mapM`). Closures aren't lowered yet (M7, #26):
+closure conversion will name each closure, in its order, from the module's `Gen`, which the run keeps
+across statements; until then nothing in lowering calls these. The tests in `src/mangle_tests.rt` name
+rc1's programs' closures in rc1's order and compare with the names rc1 made. `gensym()` is not this: its
+counter is the process's (`src/symbol.c:129`), compared up to renaming (M12, #1448).
+
 ## How it is checked
 
 - **Proofs:** `desugar` and `scopes::resolve` are proved equal to their specs. Its functions recurse mutually, measured
