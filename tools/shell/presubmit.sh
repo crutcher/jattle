@@ -11,6 +11,8 @@
 #   tools/shell/presubmit.sh --install-hook  make `git push` refuse to update main with a commit
 #                                      that hasn't passed
 #
+# Every run ends with a table of where its time went, a line a step (#2253).
+#
 # A pass writes the commit's hash to build/presubmit.ok, which the hook and ship.sh read. The hook lets
 # every branch but `main` through, and for `main` a commit that the passed commit stands on too.
 #
@@ -66,7 +68,31 @@ fi
 # presubmit_snapshot.sh had copied back, and ship.sh then refused the commit that had passed (#794).
 [ $static = no ] && [ $smoke = no ] && rm -f "$stamp"
 
-step() { echo; echo "== $1"; }
+# Each step is timed (#2253): when the next begins, or the script ends, the one before is closed, and at
+# the end, pass or fail, a table says where the time went, longest first. It is also written to
+# build/presubmit.times (seconds, a tab, the step), which presubmit_snapshot.sh copies back.
+step_names=()
+step_seconds=()
+step_started=
+step_close() {
+  [ -n "$step_started" ] || return 0
+  step_seconds+=("$(awk -v a="$step_started" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.1f", b - a }')")
+  step_started=
+}
+step() { step_close; echo; echo "== $1"; step_names+=("$1"); step_started=$EPOCHREALTIME; }
+times() {
+  step_close
+  [ ${#step_names[@]} -gt 0 ] || return 0
+  mkdir -p build
+  local i
+  for i in "${!step_names[@]}"; do printf '%s\t%s\n' "${step_seconds[$i]}" "${step_names[$i]}"; done > build/presubmit.times
+  echo
+  echo "== Where the time went (build/presubmit.times)"
+  sort -t "$(printf '\t')" -k1,1 -rn build/presubmit.times |
+    awk -F '\t' '{ total += $1; if ($1 >= 1) printf "%7.1f s  %s\n", $1, $2; else small += $1 }
+                  END { if (small > 0) printf "%7.1f s  the steps under a second\n", small; printf "%7.1f s  in all\n", total }'
+}
+trap times EXIT
 fail() { echo "error: $1" >&2; exit 1; }
 
 # The reference Julia, found once (#1772) by the one finder, tools/shell/julia_probe.sh: as `julia`
