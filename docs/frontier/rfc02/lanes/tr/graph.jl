@@ -235,11 +235,14 @@ function lift(u, x)
     end
     T = typeof(x)
     if isbitsagg(T) && fieldcount(T) > 0; return Agg(T, Val[lift(u, getfield(x, i)) for i in 1:fieldcount(T)]); end
-    if (x isa Memory || x isa Vector) && isbitstype(eltype(x)) && length(x) > 0; return table(u, x); end
+    x isa Union{Memory,Array} && giveup("a global array, which may change or be one of the arguments")
     Obj(x)
 end
+"A constant table by what it is: `(1, 2)` and `(1.0, 2.0)` are `isequal`, but not the same."
+struct Same; x::Any; end
+Base.:(==)(a::Same, b::Same) = a.x === b.x; Base.hash(a::Same, h::UInt) = hash(objectid(a.x), h)
 function table(u, x)
-    k = get!(u.arrof, x) do; push!(u.arrs, ArrInfo(typeof(x[1]), 1, x, "table")); length(u.arrs); end
+    k = get!(u.arrof, Same(x)) do; push!(u.arrs, ArrInfo(typeof(x[1]), 1, x, "table")); length(u.arrs); end
     Arr(k)
 end
 known(v::Obj) = v.x
@@ -448,26 +451,17 @@ function tailcalls(ci, mi)
     c = copy(ci); c.code = new; c.ssavaluetypes = Any[Any; [CC.widenconst(ci.slottypes[n]) for n in 2:na+1]; ci.ssavaluetypes]; c.ssaflags = zeros(UInt32, length(new)); c
 end
 
-"The name of the exception that a call which never returns throws."
-function throws(mi, depth=0)
-    n = mi.def.name
-    n in (:throw_boundserror, :_throw_boundserror_indices, :throw_checksize_error) && return "BoundsError"
-    s = string(n)
-    occursin("domain", s) && return "DomainError"
-    occursin("inexact", s) && return "InexactError"
-    occursin("overflow", s) && return "OverflowError"
-    depth > 3 && return "an error"
-    ci = try; codeof(mi)[1].ci; catch; return "an error"; end
-    for (i, st) in enumerate(ci.code)
-        st isa Expr || continue
-        if st.head === :call && resolve(st.args[1]) === Core.throw
-            T = argty(ci, st.args[2]); return T isa DataType ? string(nameof(T)) : "an error"
-        elseif st.head === :invoke && ci.ssavaluetypes[i] === Union{}
-            return throws(mitype(st), depth + 1)
-        end
+"The type of error that a function which only fails throws, or `nothing` if that isn't certain."
+function throws(mi)
+    if base(mi.def)
+        n = mi.def.name; s = string(n)
+        n in (:throw_boundserror, :_throw_boundserror_indices, :throw_checksize_error) && return "BoundsError"
+        for (part, kind) in ("domain" => "DomainError", "inexact" => "InexactError", "overflow" => "OverflowError"); occursin(part, s) && return kind; end
     end
-    "an error"
+    T = try Base.infer_exception_type(mi.specTypes) catch; Any end
+    T isa DataType && isconcretetype(T) ? string(nameof(T)) : nothing
 end
+failure!(u, g, kind) = kind === nothing ? item!(u, :giveup, g, "an error whose type isn't certain") : item!(u, :fail, g, kind)
 # rc1 names a global by the record of what it was bound to in this world.
 bound(x::Core.BindingPartition) = isdefined(x, :restriction) ? x.restriction : nothing
 resolve(x) = x isa Core.BindingPartition ? bound(x) : x isa GlobalRef ? (isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing) : x isa QuoteNode ? x.value : x
@@ -570,21 +564,24 @@ end
 
 "A block that can only end in an error."
 function deadend!(u, fr, b, g)
-    c = fr.code; name = "an error"
+    c = fr.code; name = nothing
     for _ in 1:20
         for i in c.blocks[b].stmts
             st = c.ci.code[i]
             st isa Expr || continue
             w = writes(c.ci, i, "the code before an error", Set{Any}()); w === nothing || (item!(u, :giveup, g, "an error after something is written: $w"); return)
+            # What comes before the error may fail in another way.
+            if st.head === :throw_undef_if_not || st.head === :call && resolve(st.args[1]) === Core.memoryrefnew && length(st.args) >= 4 && st.args[4] === true ||
+               st.head === :invoke && c.ci.ssavaluetypes[i] !== Union{} && !(base(mitype(st).def) && texts(mitype(st).def)); item!(u, :giveup, g, "several ways to an error"); return; end
             if st.head === :invoke && c.ci.ssavaluetypes[i] === Union{}; name = throws(mitype(st)); @goto found
-            elseif st.head === :call && resolve(st.args[1]) === Core.throw; T = argty(c.ci, st.args[2]); name = T isa DataType ? string(nameof(T)) : name; @goto found; end
+            elseif st.head === :call && resolve(st.args[1]) === Core.throw; T = argty(c.ci, st.args[2]); name = T isa DataType && isconcretetype(T) ? string(nameof(T)) : nothing; @goto found; end
         end
         s = unique(filter(x -> x > 0, c.blocks[b].succs)); isempty(s) && break
         length(s) == 1 || (item!(u, :giveup, g, "several ways to an error"); return)
         b = first(s)
     end
     @label found
-    item!(u, :fail, g, name)
+    failure!(u, g, name)
 end
 
 function block!(u, fr, b, g, edge!, gone)
@@ -647,8 +644,11 @@ function statement(u, fr, st, ty, g)
     elseif h === :loopinfo
         for a in st.args; a === Symbol("julia.simdloop") && curloop(u) != 0 && (u.loops[curloop(u)].simd = true); end
         return Obj(nothing)
-    elseif h in (:meta, :inbounds, :gc_preserve_begin, :gc_preserve_end, :aliasscope, :popaliasscope, :code_coverage_effect, :throw_undef_if_not)
+    elseif h in (:meta, :inbounds, :gc_preserve_begin, :gc_preserve_end, :aliasscope, :popaliasscope, :code_coverage_effect)
         return Obj(nothing)
+    elseif h === :throw_undef_if_not
+        n = st.args[1]; c = arg(u, fr, st.args[2]); c isa Obj && c.x === true && return Obj(nothing)
+        gb = c isa Obj ? g : with(u, g, c.id, false); gb === nothing || item!(u, n isa Symbol && n !== Symbol("##getfield##") && n !== :getfield ? :fail : :giveup, gb, "UndefVarError"); return Obj(nothing)
     elseif h === :static_parameter
         return lift(u, fr.sp[st.args[1]])
     elseif h === :foreigncall
@@ -805,7 +805,7 @@ end
 
 function call(u, mi, a::Vector{Val}, ty, g)
     if ty === Union{}
-        w = base(mi.def) ? nothing : writer(mi); w === nothing ? item!(u, :fail, g, throws(mi)) : item!(u, :giveup, g, "an error after something is written: $w"); return Undef()
+        w = base(mi.def) ? nothing : writer(mi); w === nothing ? failure!(u, g, throws(mi)) : item!(u, :giveup, g, "an error after something is written: $w"); return Undef()
     end
     haskey(u.recof, mi) && return reccall(u, u.recof[mi], a, g)
     if any(==(mi), u.stack); throw(Recursive(mi)); end

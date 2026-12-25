@@ -78,7 +78,7 @@ function best(piece, outs; only=nothing, force=nothing, assume=(), inputs=())
         try
             g, rs = Gen.generate(p, names(), B; inputs); push!(all_, (B, Encode.encode(g, rs, names())))
         catch e
-            e isa GiveUp || rethrow(); push!(whys, "loop $B: $(e.why)")
+            e isa GiveUp || haskey(ENV, "RETHROW") && rethrow(); push!(whys, "loop $B: $(e isa GiveUp ? e.why : "THE TRANSLATOR BROKE: $(first(sprint(showerror, e), 60))")")
         end
     end
     isempty(all_) && giveup(join(whys, "; "))
@@ -93,12 +93,13 @@ mutable struct Result; f::Any; loops::Vector{Any}; whys::Vector{Any}; end
 "`f` with its loops given to the engine. What isn't taken stays Julia's, with the reason."
 function translate(f, types; only=nothing, force=nothing, pick=(k -> true))
     ci, rt = code_typed(f, types)[1]; mi = Base.method_instance(f, types); sp = mi.sparam_vals
-    ps = Top.pieces(ci, sp); done = Any[]; whys = Any[]
+    any(st -> st isa Core.EnterNode, ci.code) && return Result(f, Any[nothing], Any["a function with `try`"])
+    ps = try Top.pieces(ci, sp) catch e; haskey(ENV, "RETHROW") && rethrow(); return Result(f, Any[nothing], Any["THE TRANSLATOR BROKE: $(first(sprint(showerror, e), 80))"]); end; done = Any[]; whys = Any[]
     for (k, p) in enumerate(ps)
         if p.why != ""; push!(whys, p.why); push!(done, nothing); continue; end
         try
             pick(k) || giveup("left out"); push!(done, make(ci, p, only, force)); push!(whys, "")
-        catch e; e isa GiveUp || rethrow(); push!(whys, e.why); push!(done, nothing); end
+        catch e; e isa GiveUp || haskey(ENV, "RETHROW") && rethrow(); push!(whys, e isa GiveUp ? e.why : "THE TRANSLATOR BROKE: $(first(sprint(showerror, e), 80))"); push!(done, nothing); end
     end
     all(isnothing, done) && return Result(f, done, whys)
     Result(rebuild(ci, rt, types, ps, done), done, whys)
@@ -142,7 +143,8 @@ function make(ci, p, only, force)
     function machine(prog, B)
         ncode = reshape(copy(prog.code), 8, :); renumber!(ncode, prog, place); remap!(ncode, amap); consts = prog.consts
         m = GC.@preserve ncode consts @ccall LIB.lanes_new(ncode::Ptr{UInt32}, prog.ncode::Csize_t, prog.ns::Csize_t, prog.nb::Csize_t, prog.nv::Csize_t, consts::Ptr{UInt64}, length(consts)::Csize_t, na::Csize_t)::Ptr{Cvoid}
-        Machine(m, prog.first, [prog.outs; UInt32(0)], prog.sites, prog, B, zeros(UInt64, length(prog.outs)))
+        lo = prog.first; outr = UInt32[lo <= r < lo + length(prog.inputs) ? lo + place[r-lo+1] - 1 : r for r in prog.outs]      # an input may be a result
+        Machine(m, prog.first, [outr; UInt32(0)], prog.sites, prog, B, zeros(UInt64, length(prog.outs)))
     end
     av = zeros(UInt, 2na); hold = Any[]
     for k in tables; t = u.arrs[k].val; t isa Tuple && (t = collect(t)); push!(hold, t); av[2amap[k]+1] = UInt(pointer(t)); av[2amap[k]+2] = length(t); end

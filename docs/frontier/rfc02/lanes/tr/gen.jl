@@ -50,8 +50,10 @@ mutable struct G
     base::Int                                # the scopes below serial code
     busy::Set{Int}                           # selects that are being made
     within::Vector{Set{Int}}                 # the operations of the branches that are being written
+    begun::Set{Int}                          # the stores and inner loops, by place, that are written out, at least in part
+    did::Set{Int}                            # and those that are written out in full
 end
-G(p, names, B) = G(p, names, [], B, Dict(), Dict(), Set(), [], Dict(), Set(), Set(), Dict(), [Dict()], [Dict()], [:uniform], [0], 0, Dict(), Dict(), [], [], [], Set(), Dict(), Dict(), Dict(), false, false, 0, Set(), [])
+G(p, names, B) = G(p, names, [], B, Dict(), Dict(), Set(), [], Dict(), Set(), Set(), Dict(), [Dict()], [Dict()], [:uniform], [0], 0, Dict(), Dict(), [], [], [], Set(), Dict(), Dict(), Dict(), false, false, 0, Set(), [], Set(), Set())
 
 node(g, i) = g.p.n[i]
 loop(g, l) = g.p.loops[l]
@@ -218,7 +220,7 @@ function conflicts!(g)
     all_ = [it for it in allitems(g, B) if it.kind === :store]
     ordered = Set{Int}()                                   # arrays whose stores go lane by lane
     for a in writesB(g)
-        ss = [it for it in all_ if it.what[1] == a]; isempty(ss) && continue
+        ss = [it for it in all_ if it.what[1] == a]; isempty(ss) && continue; ne, nc = length(edges), length(caps)
         ls = [i for i in g.live if node(g, i).op === :load && node(g, i).imm[1] == a && inside(g.p, node(g, i).scope, B)]
         early = any(it -> !(it in direct) || it.seq < lastloop, ss)
         if early
@@ -254,6 +256,10 @@ function conflicts!(g)
                 d !== nothing && c !== nothing ? push!(ordered, a) : push!(g.own, a)
             else push!(ordered, a); end
         end
+        # If one load and one store have to go in order, all loads and stores of the array do.
+        length(edges) > ne || continue
+        resize!(edges, ne); resize!(caps, nc); delete!(g.own, a); delete!(ordered, a)
+        for l in ls, it in ss; push!(edges, (l, it.seq)); end
     end
     caps, edges, ordered
 end
@@ -363,7 +369,7 @@ function sreg(g, i)
     end
     d = new(g, :s)
     if x.op === :load
-        a, off, esz, _, w = x.imm; out!(g, "LDS", d, a, sreg(g, x.args[1]), esz, off, w)
+        inplace(g, x); a, off, esz, _, w = x.imm; out!(g, "LDS", d, a, sreg(g, x.args[1]), esz, off, w)
     elseif x.op in (:phi, :out, :which); error("no register for $(x.op) $(x.imm) in $(g.mode)")
     else
         rs = [sreg(g, a) for a in x.args]; out!(g, get(SNAME, x.op, string(x.op)), d, rs...)
@@ -478,8 +484,10 @@ function col(g, i; into=nothing)
     if haskey(g.groupof, i); group!(g, g.groupof[i]); r = find(g, i); r === nothing && error("a serial value has no column: %$i $(x.op)"); return r; end
     op = x.op; haskey(ENV, "DUP") && push!(get!(DUP, i, []), (copy(g.mode), length(g.code), g.cur[end], x.scope))
     if op === :load
-        a, off, esz, _, w = x.imm; j = x.args[1]; kj = kindof(g, j); kj === :A && packed(g) && (kj = :V)
-        if kj === :V; c = col(g, j); d = new(g, :v); out!(g, "LDG", d, a, c, esz, off, w)
+        inplace(g, x); a, off, esz, _, w = x.imm; j = x.args[1]; kj = kindof(g, j); kj === :A && packed(g) && (kj = :V)
+        if kj === :V; c = col(g, j)
+            a in g.own && (kindof(g, j) === :V ? giveup("scattered loads from an array that a turn writes early") : out!(g, "OWN", a, sreg(g, j), kindof(g, j) === :A ? sreg(g, g.step[j]) : constreg(g, UInt64(0)), 0))
+            d = new(g, :v); out!(g, "LDG", d, a, c, esz, off, w)
         else
             base = sreg(g, j); st = kj === :A ? sreg(g, g.step[j]) : constreg(g, UInt64(0))
             a in g.own && out!(g, "OWN", a, base, st, 0)
@@ -644,6 +652,17 @@ function ready(g, i, seen=Set{Int}())
     all(a -> ready(g, a, seen), x.args)
 end
 
+"A load belongs after the stores and inner loops that come before it in its turn, and before all others. If the program would put it elsewhere, refuse."
+function inplace(g, x)
+    a = x.imm[1]; l, v = x.imm[4]; haskey(g.p.loops, l) || return
+    for it in loop(g, l).items
+        at = it.kind === :store && it.what[1] == a ? it.what[5] : it.kind === :loop && haskey(g.p.loops, it.what) ? get(loop(g, it.what).before, a, nothing) : nothing
+        at === nothing && continue; it.kind === :loop && !(it.what in g.loops_live) && continue
+        at < v && !(it.seq in g.did) && giveup("a load that waits for a store")
+        at >= v && it.seq in g.begun && giveup("a load that comes after a later store")
+    end
+end
+
 "Lays the stores down: at the end of a turn, or before an inner loop."
 function commit!(g, its)
     isempty(its) && return
@@ -651,7 +670,7 @@ function commit!(g, its)
     for it in its; foreach(v -> value(g, v[2]), it.what[3]); value(g, it.what[2]); foreach(q -> value(g, q[1]), it.guard); end
     mode === :serial || loadsbefore!(g, versions(its))
     for it in its
-        a, idx, vs, esz, _ = it.what
+        a, idx, vs, esz, _ = it.what; push!(g.begun, it.seq); push!(g.did, it.seq)
         if mode === :uniform || mode === :serial
             when(g, it.guard) do
                 for (b, v, w) in vs; mode === :uniform ? out!(g, "STS", sreg(g, v), a, sreg(g, idx), esz | w << 16, b) : out!(g, "SSTS", sreg(g, v), a, sreg(g, idx), esz | w << 16, b, 0, it.seq); end
@@ -742,6 +761,9 @@ outer!(g, l) = for i in needs(g, l)      # what the loop needs from outside is m
 end
 
 function loop!(g, l)
+    q = placeof(g, l); loop_!(g, l); push!(g.begun, q); push!(g.did, q)
+end
+function loop_!(g, l)
     L = loop(g, l)
     l == g.B && return block!(g, l)
     isrec(g, l) && return rec!(g, l)
@@ -753,8 +775,8 @@ function loop!(g, l)
     which = isempty(whichof(g, l)) ? 0 : new(g, :s)
     results = Dict{Int,R}()
     when(g, us) do
-        outer!(g, l); ks = phis!(g, l)
-        at = out!(g, "ULOOP", 0); mode = g.mode[end] === :uniform ? :uniform : :lanes
+        outer!(g, l); push!(g.begun, placeof(g, l)); ks = phis!(g, l)
+        at = out!(g, "ULOOP", 0, placeof(g, l)); mode = g.mode[end] === :uniform ? :uniform : :lanes
         push_!(g, mode, l)
         for k in ks; note!(g, L.phi[k], g.phireg[L.phi[k]]); end
         turn!(g, l, which)
@@ -815,6 +837,7 @@ function turn!(g, l, which; caps=nothing, whichbits=Dict(), captures=Dict())
                     patch!(g, at, 4, here(g))
                 end
             else
+                isempty(pending) || (commit!(g, pending); pending = Item[])
                 foreach(q -> value(g, q[1]), it.guard)
                 when(g, us) do
                     if length(vs) == 1 && mode === :lanes && affine(g, vs[1]) !== nothing; eva!(g, it, vs[1])
@@ -844,7 +867,7 @@ end
 
 function masked!(g, l, us, vs)
     L = loop(g, l)
-    foreach(q -> bit(g, q[1]), vs); outer!(g, l)
+    foreach(q -> bit(g, q[1]), vs); outer!(g, l); push!(g.begun, placeof(g, l))
     caps = Dict{Int,R}(); bits = Dict{Int,R}(); before = g.scopes[end]
     for i in outsof(g, l); d = new(g, node(g, i).bool ? :b : :v); caps[i] = d; push!(g.keep, (d, here(g))); node(g, i).bool && out!(g, "CLRB", d); end
     for i in whichof(g, l); d = get!(() -> new(g, :b), bits, node(g, i).imm[2]); out!(g, "CLRB", d); end
@@ -852,7 +875,8 @@ function masked!(g, l, us, vs)
         ks = phis!(g, l)
         (m, want) = isempty(vs) ? (0, true) : allbits(g, vs)
         live = new(g, :b); ids = new(g, :ids)
-        at = out!(g, "VLOOP", 0, 0, 0, m, want ? 1 : 0, live, ids)
+        seq = placeof(g, l)
+        at = out!(g, "VLOOP", 0, 0, 0, m, (want ? 1 : 0) | seq << 1, live, ids)
         push_!(g, :masked, l); used = [i for i in needs(g, l) if kindof(g, i) !== :U]
         for k in ks; note!(g, L.phi[k], g.phireg[L.phi[k]]); end
         # Columns from outside that this loop reads: a packed copy goes to a spare one.
@@ -924,6 +948,8 @@ function rec!(g, l)
     for (i, d) in dst; before[i] = d; push!(g.keep, (d, here(g))); end
 end
 node_parent(g, l) = g.p.u.loops[l].parent
+"The place of an inner loop in its turn."
+placeof(g, l) = (u = node_parent(g, l); u == 0 || !haskey(g.p.loops, u) ? 0 : (k = findfirst(it -> it.kind === :loop && it.what == l, loop(g, u).items); k === nothing ? 0 : loop(g, u).items[k].seq))
 
 # ---------------------------------------------------------------- the lanes
 function block!(g, l)
@@ -936,7 +962,9 @@ function block!(g, l)
         for k in ks; d = new(g, :s); out!(g, "mov", d, sreg(g, L.init[k])); g.phireg[L.phi[k]] = d; end
         caps, edges, ordered = conflicts!(g)
         groups!(g, edges)
-        at = out!(g, "BLOCK", 0, 0, 0, which, g.dirty ? 1 : 0)
+        at = out!(g, "BLOCK", 0, 0, 0, which, 0)
+        # May the block have to start again? Then its stores are written down, and none goes straight into the array.
+        again = !isempty(g.own) || any(m -> isrec(g, m), g.loops_live); g.dirty |= again && any(q -> q.mem, g.groups); g.code[at][6] = (g.dirty ? 1 : 0) + (g.dirty || again ? 2 : 0)
         push_!(g, :block, l)
         for k in ks; f = L.phi[k]; kindof(g, f) === :A && note!(g, f, g.phireg[f]); end
         # What the counter alone decides comes first: how long this block is.
@@ -952,12 +980,19 @@ function block!(g, l)
             else out!(g, "CAPU", sreg(g, c[2]), sreg(g, c[3]), sreg(g, c[4])); end
         end
         for a in g.own, it in items(g, l)      # stores and loads of this turn itself
-            it.kind === :store && it.what[1] == a && ready(g, it.what[2]) && kindof(g, it.what[2]) !== :V || continue
+            it.kind === :store && it.what[1] == a || continue
+            ready(g, it.what[2]) && kindof(g, it.what[2]) !== :V || giveup("a store whose place is known too late")
             k = it.what[2]; out!(g, "OWN", a, sreg(g, k), kindof(g, k) === :A ? sreg(g, g.step[k]) : constreg(g, UInt64(0)), 1)
         end
         for i in sort(collect(g.live)); x = node(g, i); x.op === :load && x.imm[1] in g.own && x.scope == l && ready(g, x.args[1]) || continue
             k = x.args[1]; out!(g, "OWN", x.imm[1], sreg(g, k), kindof(g, k) === :A ? sreg(g, g.step[k]) : constreg(g, UInt64(0)), 0); end
         pending = turn!(g, l, which; caps=pre)
+        # Stores in order that may end the block come before anything that counts on the block's length.
+        ends = [q for q in eachindex(g.groups) if any(it -> it.kind !== :store, g.groups[q].items)]
+        if !isempty(ends)
+            count(q -> q.mem, g.groups) == 1 && length(ends) == 1 || giveup("stores in order at two places, and one of them may end the loop")
+            group!(g, ends[1]; now=true)
+        end
         g.eventsdone = true
         # Everything that the end needs is made before anything is stored.
         final = Dict{Int,Any}()
@@ -975,7 +1010,7 @@ function block!(g, l)
         if length(pending) >= 1
             for it in pending     # the last operation may write into the array itself
                 a, idx, vs, esz, _ = it.what
-                isempty(it.guard) && !(a in ordered) && length(vs) == 1 && vs[1][3] == 8 && esz == 8 && kindof(g, idx) === :A && sconst(g, g.step[idx]) == 1 && count(x -> x.what[1] == a, pending) == 1 || continue
+                !g.dirty && isempty(it.guard) && !(a in ordered) && length(vs) == 1 && vs[1][3] == 8 && esz == 8 && kindof(g, idx) === :A && sconst(g, g.step[idx]) == 1 && count(x -> x.what[1] == a, pending) == 1 || continue
                 v = vs[1][2]; x = node(g, v)
                 kindof(g, v) === :V && !haskey(g.groupof, v) && get(g.uses[end], v, 0) == 1 && find(g, v) === nothing && !x.bool && !(x.op in (:load, :phi, :out, :which)) && x.scope == l || continue
                 direct[it.seq] = v
@@ -1022,9 +1057,9 @@ operand_(g, i) = node(g, i).bool ? (kindof(g, i) === :U ? sreg(g, i) : bit(g, i)
 const MO = Dict(:fadd => 0, :fsub => 1, :fmul => 2, :fdiv => 3, :fmin => 4, :fmax => 5)
 const FOLDS = Set([:fadd, :fsub, :fmul, :hadd, :hsub, :hmul, :add, :sub, :mul, :and, :or, :xor, :fmin, :fmax, :hmin, :hmax])
 "Runs a group of operations lane by lane, once in a block."
-function group!(g, q)
+function group!(g, q; now=false)
     gr = g.groups[q]; gr.done && return
-    gr.mem && !g.eventsdone && giveup("a store in order that an inner loop waits for")
+    gr.mem && !g.eventsdone && !now && giveup("a store in order that an inner loop waits for")
     gr.done = true; gr.late = g.eventsdone; L = loop(g, g.B)
     ing(i) = get(g.groupof, i, 0) == q
     outsideuse(i) = any(get(g.users, i, Set())) do u
@@ -1053,7 +1088,7 @@ function group!(g, q)
                 (p, u1), (q, u2) = operand.(Ref(g), node(g, v).args); out!(g, "FOLD", s, p, string(x.op), 0, 0, q, (MO[node(g, v).op] + 1) * 4 + (u1 ? 1 : 0) + (u2 ? 2 : 0)); return
             end
             c = col(g, v)
-            free = x.op === :add || L.simd && x.op in (:fadd, :hadd)
+            free = x.op === :add
             if !(a && b)
                 if !a && !b && free; out!(g, "VFOLD", s, c, string(x.op)); return; end
                 d = a || b ? new(g, :v) : 0; d == 0 || note!(g, a ? f : nx, d)

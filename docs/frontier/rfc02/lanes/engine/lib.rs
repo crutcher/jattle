@@ -18,7 +18,7 @@ pub struct Machine {
     /// Old contents of what a block has stored before its end.
     /// A branch: the lanes that take it, and whether they were moved to the front.
     amask: [u64; W], apacked: bool, aall: bool,
-    log: Vec<(*mut u8, u64, u32)>, logging: bool, clash: bool, ranges: Vec<Range>, site: u32, fr: Frames, halt: bool,
+    log: Vec<(*mut u8, u64, u32)>, logging: bool, clash: bool, ranges: Vec<Range>, site: u32, fr: Frames, halt: bool, ns: usize, wide: usize,
 }
 /// All places `base + step * lane` that a block has touched of one array: how far apart the bases lie.
 #[derive(Copy, Clone, Default)]
@@ -138,6 +138,8 @@ impl Machine {
             match std::mem::transmute::<u32, C>(op) {
                 C::ULOOP => {
                     let (n, inner, was) = (self.n, self.inner, (self.ev, self.ev_lane, self.ev_seq));
+                    // A lane whose event comes before this loop takes no part in it.
+                    if !inner && self.live == 0 && self.ev && n == self.ev_lane + 1 && i[2] > self.ev_seq { self.n = n - 1; if self.n == 0 { self.n = n; pc = i[1] as usize; continue; } }
                     self.inner = true;
                     let mut f;
                     loop { f = self.run(pc, i[1] as usize); if f != GO { break; } }
@@ -250,16 +252,16 @@ impl Machine {
                 C::STC | C::STG => self.store(i),
                 C::STS => { let a = self.arr[i[2] as usize]; let j = self.s(i[3]) as usize; let x = self.s(i[1]); self.put(a.p.add(j * (i[4] & 0xffff) as usize + i[5] as usize), i[4] >> 16, x); }
                 C::SSTS => if !(self.ev && self.lane == self.ev_lane && i[7] > self.ev_seq) {
-                    let a = self.arr[i[2] as usize]; let j = self.s(i[3]) as usize; let x = self.s(i[1]); write(a.p.add(j * (i[4] & 0xffff) as usize + i[5] as usize), i[4] >> 16, x);
+                    let a = self.arr[i[2] as usize]; let j = self.s(i[3]) as usize; let x = self.s(i[1]); self.put(a.p.add(j * (i[4] & 0xffff) as usize + i[5] as usize), i[4] >> 16, x);
                 }
                 C::OUT => {
                     // The next instruction may write its column straight into the array, if whole vectors fit.
                     let a = self.arr[i[2] as usize]; let x = i[1] as usize;
-                    self.r[x] = if self.n % L == 0 && !(self.ev && i[7] > self.ev_seq) { a.p.add(self.s(i[3]) as usize * 8) as *mut u64 } else { self.own[x] };
+                    self.r[x] = if self.n % L == 0 && !(self.ev && self.n == self.ev_lane + 1 && i[7] > self.ev_seq) { a.p.add(self.s(i[3]) as usize * 8) as *mut u64 } else { self.own[x] };
                 }
                 C::FLUSH => {
                     let a = self.arr[i[2] as usize]; let x = i[1] as usize;
-                    if self.r[x] == self.own[x] { let n = if self.ev && i[7] > self.ev_seq { self.n - 1 } else { self.n }; std::ptr::copy_nonoverlapping(self.own[x], a.p.add(self.s(i[3]) as usize * 8) as *mut u64, n); }
+                    if self.r[x] == self.own[x] { let n = if self.ev && self.n == self.ev_lane + 1 && i[7] > self.ev_seq { self.n - 1 } else { self.n }; std::ptr::copy_nonoverlapping(self.own[x], a.p.add(self.s(i[3]) as usize * 8) as *mut u64, n); }
                 }
                 C::OWN => { self.touch(i[1] as usize, self.s(i[2]) as i64, self.s(i[3]) as i64, i[4] != 0); if self.clash { return LEFT; } }
                 C::BAND => { let (a, b) = (*self.bits(i[2]), *self.bits(i[3])); let d = self.bits_mut(i[1]); for w in 0..W { d[w] = a[w] & b[w]; } }
@@ -378,7 +380,8 @@ impl Machine {
 
     /// Notes that the block touches `base + step * lane` of array group `g`, and whether two lanes could meet there.
     fn touch(&mut self, g: usize, base: i64, step: i64, store: bool) {
-        let n = self.n as i64; let r = &mut self.ranges[g];
+        // Among packed lanes the numbers go up to the last lane of the whole block.
+        let n = (if self.wide != 0 { self.wide } else { self.n }) as i64; let r = &mut self.ranges[g];
         if !r.any { *r = Range { any: true, stores: store, first: base, lo: base, hi: base, gcd: 0, step, mixed: false }; } else {
             r.stores |= store;
             if step != r.step { r.mixed = true; }
@@ -392,24 +395,27 @@ impl Machine {
         if n > 1 && r.stores && (r.mixed || s == 0 || !(far || near)) { self.clash = true; }
     }
 
-    /// Turns of a loop as lanes. i = [op, end, exits, latch, which, may store before the end]
+    /// Turns of a loop as lanes. i = [op, end, exits, latch, which, 1: may store before the end + 2: may have to start again]
     unsafe fn block(&mut self, i: &[u32; 8], pc: usize) -> u32 { unsafe {
         let (end, exits, latch) = (i[1] as usize, i[2] as usize, i[3] as usize);
         let mut cap = B; let mut limit = B; let around = (self.n, self.inner);
+        let mut before: Vec<u64> = if i[5] != 0 { Vec::with_capacity(self.ns) } else { Vec::new() };
         loop {
+            if i[5] != 0 { before.clear(); for k in 0..self.ns { before.push(*self.own[k]); } }
             self.n = cap; self.ev = false; self.inner = false; self.live = 0; self.bids = std::ptr::null(); self.cids = std::ptr::null(); self.clash = false;
-            self.logging = i[5] != 0 && cap > 1; self.log.clear(); for r in self.ranges.iter_mut() { r.any = false; }
+            self.logging = i[5] & 1 != 0 && cap > 1; self.log.clear(); for r in self.ranges.iter_mut() { r.any = false; }
             self.halt = false;
             if self.run(pc, exits) == STOP || self.halt {
                 // Something that the lanes can't do together: take back what was stored and go with half of them. If one lane alone can't, give up.
                 while let Some((p, x, w)) = self.log.pop() { write(p, w, x); }
-                self.halt = false; self.logging = false;
+                self.halt = false; self.logging = false; for k in 0..before.len() { *self.own[k] = before[k]; }
                 if cap == 1 { return STOP; }
                 cap = (self.n.min(cap) / 2).max(1); limit = cap; continue;
             }
             if self.clash || self.logging && self.ev && !self.log.is_empty() {
                 // Take back what was stored, and go only as far as nothing happens. One lane alone is always right.
                 while let Some((p, x, w)) = self.log.pop() { write(p, w, x); }
+                for k in 0..before.len() { *self.own[k] = before[k]; }
                 if self.clash { limit = (cap / 4).max(1); cap = limit; } else { cap = self.ev_lane.max(1); if self.ev_lane == 0 { limit = 1; } }
                 continue;
             }
@@ -421,18 +427,18 @@ impl Machine {
             }
             self.run(latch, end);
             cap = if cap < limit { 1 } else { limit };
-            if i[5] != 0 && cap == 1 && limit == B { limit = B; cap = if self.n < B && self.n > 1 { 1 } else { B }; }
+            if i[5] & 1 != 0 && cap == 1 && limit == B { limit = B; cap = if self.n < B && self.n > 1 { 1 } else { B }; }
         }
     } }
 
     /// A loop whose lanes leave at different turns, or a costly branch (one turn).
-    /// i = [op, end, latch, pack list, guard bits, want, live bits, ids]; `ids` and the two registers after it hold lane numbers.
+    /// i = [op, end, latch, pack list, guard bits, want + 2 * its place in the turn, live bits, ids]; `ids` and the two registers after it hold lane numbers.
     unsafe fn vloop(&mut self, i: &[u32; 8], pc: usize) { unsafe {
         let (n0, live0, bids0, cids0, inner0, left0, saved0) = (self.n, self.live, self.bids, self.cids, self.inner, self.leaving, self.saved.len());
-        let was = (self.ev, self.ev_lane, self.ev_seq);
-        let mut m = self.mask(0, 0); let mut count = 0;
-        for w in 0..W { if i[4] != 0 { let g = self.bits(i[4])[w]; m[w] &= if i[5] != 0 { g } else { !g }; } count += m[w].count_ones() as usize; }
-        if count == 0 { return; }
+        let was = (self.ev, self.ev_lane, self.ev_seq); let wide = self.wide; if wide == 0 { self.wide = n0; }
+        let mut m = self.mask(0, i[5] >> 1); let mut count = 0;
+        for w in 0..W { if i[4] != 0 { let g = self.bits(i[4])[w]; m[w] &= if i[5] & 1 != 0 { g } else { !g }; } count += m[w].count_ones() as usize; }
+        if count == 0 { self.wide = wide; return; }
         let live = i[6]; *self.bits_mut(live) = m; self.live = live as usize; self.inner = true; self.cids = std::ptr::null();
         let (latch, pack, end) = (i[2] as usize, i[3] as usize, i[1] as usize);
         loop {
@@ -443,7 +449,7 @@ impl Machine {
             self.run(latch, pack);
         }
         while self.saved.len() > saved0 { let (x, p) = self.saved.pop().unwrap(); self.r[x] = p; }
-        self.n = n0; self.live = live0; self.bids = bids0; self.cids = cids0; self.inner = inner0; self.leaving = left0;
+        self.wide = wide; self.n = n0; self.live = live0; self.bids = bids0; self.cids = cids0; self.inner = inner0; self.leaving = left0;
         if self.ev && was != (self.ev, self.ev_lane, self.ev_seq) {
             if live0 != 0 { // lanes from the event on are gone
                 for l in 0..n0 { let b = if bids0.is_null() { l } else { *bids0.add(l) as usize }; if b >= self.ev_lane { let k = self.bits_mut(live0 as u32); k[l / 64] &= !(1 << (l % 64)); } }
@@ -457,6 +463,7 @@ impl Machine {
         let (n, live, around) = (self.n, self.live, (self.amask, self.apacked, self.aall)); let mut m = [0; W]; let mut count = 0; let mut w = 0;
         while w * 64 < n { let g = self.bits(i[2])[w]; let mut x = below(n, w) & if i[3] != 0 { g } else { !g }; if live != 0 { x &= self.bits(live as u32)[w]; } m[w] = x; count += x.count_ones() as usize; w += 1; }
         if count == 0 { return; }
+        let wide = self.wide; if wide == 0 { self.wide = n; }
         let (pack, end) = (i[4] as usize, i[1] as usize);
         self.amask = m; self.aall = count == n;
         if count * 4 > n * 3 || n <= L || pack == end { self.apacked = false; self.run(pc, pack); } else {
@@ -474,6 +481,7 @@ impl Machine {
             while self.saved.len() > top { let (x, p) = self.saved.pop().unwrap(); self.r[x] = p; }
             (self.n, self.live) = (n, live);
         }
+        self.wide = wide;
         (self.amask, self.apacked, self.aall) = around;
     } }
 
@@ -482,7 +490,7 @@ impl Machine {
     unsafe fn rec(&mut self, i: &[u32; 8], pc: usize) -> u32 { unsafe {
         let (body, ret, end) = (i[2] as usize, i[3] as usize, i[1] as usize); let list = self.code[pc];
         let (n0, live0, inner0, around) = (self.n, self.live, self.inner, (self.amask, self.apacked, self.aall));
-        let mut m = self.mask(0, 0); if i[4] != 0 { for w in 0..W { let g = self.bits(i[4])[w]; m[w] &= if i[5] != 0 { g } else { !g }; } }
+        let mut m = self.mask(0, i[6]); if i[4] != 0 { for w in 0..W { let g = self.bits(i[4])[w]; m[w] &= if i[5] != 0 { g } else { !g }; } }
         let mut who = Vec::with_capacity(B); for w in 0..W { let mut x = m[w]; while x != 0 { who.push(w * 64 + x.trailing_zeros() as usize); x &= x - 1; } }
         if who.is_empty() { return GO; }
         if self.fr.regs.is_empty() || self.fr.body.0 != body {
@@ -591,7 +599,7 @@ pub unsafe extern "C" fn lanes_new(code: *const u32, len: usize, ns: usize, nb: 
     let at = at.add(nb * W); for k in 0..nv { r.push(at.add(k * gap)); }
     Box::into_raw(Box::new(Machine { code, t: ops::table().0, own: r.clone(), r, arr: vec![Arr { p: std::ptr::null_mut(), len: 0 }; na], _cells: cells, saved: Vec::new(),
         n: 1, live: 0, bids: std::ptr::null(), cids: std::ptr::null(), inner: false, leaving: [0; W], gone: Vec::with_capacity(B), ev: false, ev_lane: 0, ev_seq: 0, ev_fail: false, ev_k: 0, lane: 0, amask: [0; W], apacked: false, aall: false,
-        log: Vec::new(), logging: false, clash: false, ranges: vec![Range::default(); na], site: 0, fr: Frames::default(), halt: false }))
+        log: Vec::new(), logging: false, clash: false, ranges: vec![Range::default(); na], site: 0, fr: Frames::default(), halt: false, ns, wide: 0 }))
 } }
 /// Runs it. Numbers `first ..` are the inputs. Gives 0, or 1 + the place where it failed or gave up.
 #[unsafe(no_mangle)]

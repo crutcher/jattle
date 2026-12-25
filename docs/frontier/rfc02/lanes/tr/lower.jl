@@ -214,8 +214,8 @@ function lowerop(p, op, T, A, a, n)
         nan(x) = mk(p, fl(A, :ne), [x, x], true)
         return mk(p, :bor, [mk(p, :eq, a, true), mk(p, :band, [nan(a[1]), nan(a[2])], true)], true)
     elseif op === :muladd_float
-        # Julia leaves open whether this is one rounding or two. LLVM fuses it, unless the same code also wants the bare product.
-        bare = any(q -> haskey(p.u.seen, Graph.Node(:mul_float, q, nothing, T, Graph.deepest(p.u, q))), (n.args[1:2], n.args[[2, 1]]))
+        # Julia leaves open whether this is one rounding or two. LLVM fuses it, unless the same product, up to its sign, is also wanted elsewhere.
+        bare = products(p.u, n.args[1:2], T) > 1
         bare || return mk(p, fl(A, :ma), a)
         return mk(p, fl(A, :add), [mk(p, fl(A, :mul), a[1:2]), a[3]])
     elseif haskey(FLOATS, op); b = T === Bool; return mk(p, fl(A, FLOATS[op]), a, b)
@@ -248,6 +248,18 @@ function lowerop(p, op, T, A, a, n)
     end
     giveup("the operation $op on $T")
 end
+
+"How many operations of the unit want this product, up to its sign: as a number of its own, or in a `muladd`."
+function products(u, pair, T)
+    un(i) = (x = u.nodes[i]; x.op === :neg_float ? un(x.args[1]) : i); key = minmax(un(pair[1]), un(pair[2]))
+    table = get!(PRODUCTS, u) do; Dict{Any,Int}(); end
+    if get(table, :nodes, 0) != length(u.nodes)
+        empty!(table); table[:nodes] = length(u.nodes)
+        for n in u.nodes; n.op in (:mul_float, :muladd_float) && (k = (minmax(un(n.args[1]), un(n.args[2])), n.ty); table[k] = get(table, k, 0) + 1); end
+    end
+    get(table, (key, T), 0)
+end
+const PRODUCTS = IdDict{Any,Dict{Any,Int}}()
 
 cube(p, c::Cube) = Cube([(lower(p, l[1]), l[2]) for l in c])
 "A guard after lowering: constants are gone; `nothing` if it never holds."
@@ -306,6 +318,7 @@ function program(u::Unit, top::Int, outs::Vector{Int}, assume=())
 end
 function lowerloop!(p, id)
     L = p.u.loops[id]; items = Item[]
+    L.simd && any(i -> i != 0 && p.u.nodes[i].ty in (Float32, Float64), L.phi) && giveup("a sum of floats under `@simd`: Julia leaves its order open")
     x = PLoop(id, L.parent, Cube(), Int[lower(p, i) for i in L.init], Int[], Int[haskey(p.same, i) ? put(p, P(:phi, Int[], p.u.nodes[i].imm, p.u.nodes[i].ty === Bool, p.u.nodes[i].scope)) : lower(p, i) for i in L.phi], items, L.exits, L.writes, L.simd, L.before, Any[], Int[])
     p.loops[id] = x
     done = Set{Any}()
