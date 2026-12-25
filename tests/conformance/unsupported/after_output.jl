@@ -1,4 +1,5 @@
 # What a program printed before the construct Verne refuses is kept (#5). Its second line printed a
-# string literal until those ran (#744); now an `Unsigned` result (#836).
+# string literal until those ran (#744), then an `Unsigned` result until integers of every width ran
+# (#1645); now an array.
 println(1)
-println(convert(Unsigned, 2))
+println([2])

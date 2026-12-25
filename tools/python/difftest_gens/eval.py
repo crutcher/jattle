@@ -85,7 +85,7 @@ def gen_m4_program(c):
     return program(c, first + [statement() for _ in range(1 + c.draw(4))])
 
 
-EVAL_NAMES = 40
+EVAL_NAMES = 51
 
 
 def gen_builtin(c):

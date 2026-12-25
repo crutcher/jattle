@@ -1,7 +1,7 @@
 # Operations of eval's driver, for oracle.jl: Julia's builtins called by name on Int64, Bool, Float64,
 # integers of other widths and nothing, with what they print.
 
-const NAMES = ["+", "-", "*", "÷", "div", "%", "rem", "mod", "fld", "cld", "&", "|", "⊻", "xor", "<<", ">>", ">>>", "==", "!=", "≠", "<", "<=", "≤", ">", ">=", "≥", "===", "≡", "!==", "≢", "!", "~", "println", "print", "/", "Float64", "Int64", "Bool", "^", "Char"]
+const NAMES = ["+", "-", "*", "÷", "div", "%", "rem", "mod", "fld", "cld", "&", "|", "⊻", "xor", "<<", ">>", ">>>", "==", "!=", "≠", "<", "<=", "≤", ">", ">=", "≥", "===", "≡", "!==", "≢", "!", "~", "println", "print", "/", "Float64", "Int64", "Bool", "^", "Char", "codeunit", "codepoint", "UInt8", "Int8", "UInt16", "Int16", "UInt32", "Int32", "UInt64", "Int128", "UInt128"]
 
 # Tags 4 to 12 are integers of other widths (#1645), as the driver's `value` makes them.
 const WIDE = (UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64)
@@ -38,6 +38,12 @@ function unsupported_width(f, args)
     false
 end
 
+# `codeunit` and `codepoint` of anything but a string and an index, or a character, which the driver's
+# values never are; an integer type's constructor (#1645) of anything but one integer (a float isn't supported
+# yet, #1868, and Julia's `MethodError` for the rest lists Base's constructors, as `Char`'s does).
+unsupported_widths(f, args) = f === codeunit || f === codepoint ||
+    (any(t -> f === t, Base.uniontypes(OTHER_WIDTH)) && !(length(args) == 1 && args[1] isa Integer))
+
 # `Char` of anything but one `Int64`, `Bool` or `Float64` (#1643): Verne refuses it, since Julia's
 # `MethodError` lists Base's constructors, one of them at a path in Julia's installation.
 unsupported_char(f, args) = f === Char && !(length(args) == 1 && args[1] isa Union{Int64, Bool, Float64})
@@ -54,6 +60,7 @@ function call(k, n, t1, v1, t2, v2, t3, v3)
     unsupported_char(f, args) && return "Unsupported -"
     unsupported_conversion(f, args) && return "Unsupported -"
     unsupported_width(f, args) && return "Unsupported -"
+    unsupported_widths(f, args) && return "Unsupported -"
     io = IOBuffer()
     result = try
         f === println ? println(io, args...) : f === print ? print(io, args...) : f(args...)

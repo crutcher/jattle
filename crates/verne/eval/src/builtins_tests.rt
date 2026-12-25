@@ -805,6 +805,56 @@ fn character_arithmetic() -> u8
     }).finish()
 }
 
+#[test]
+#[partial]
+fn integers_of_every_width() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+    {
+        let int = |n: u64| Value::Int(n);
+        let ch = |w: u32| Value::Char(w);
+        let s = |b: &[u8]| base::values::string(b.to_vec());
+        let refused = || Outcome::Thrown(base::values::Exception::Unsupported);
+        // Two integers at their promoted type (#1645): `0xff + 0x01` wraps, `0xff + 1` is an `Int64`, a mixed
+        // division is exact and signed like the dividend (`div(-7, 0x02)` is -3), `mod` like the divisor.
+        expect_that_pure!(log, outcome(b"+", two(Value::UInt8(255), Value::UInt8(1))), eq(Outcome::Ok(Value::UInt8(0))));
+        expect_that_pure!(log, outcome(b"+", two(Value::UInt8(255), int(1))), eq(Outcome::Ok(int(256))));
+        expect_that_pure!(log, outcome(b"div", two(int(u64::MAX - 6), Value::UInt8(2))), eq(Outcome::Ok(int(u64::MAX - 2))));
+        expect_that_pure!(log, outcome(b"mod", two(int(u64::MAX - 6), Value::UInt8(3))), eq(Outcome::Ok(Value::UInt64(2))));
+        expect_that_pure!(log, outcome(b"<", two(int(u64::MAX), Value::UInt64(u64::MAX))), eq(Outcome::Ok(Value::Bool(true))));
+        expect_that_pure!(log, outcome(b"<<", two(Value::UInt8(1), int(8))), eq(Outcome::Ok(Value::UInt8(0))));
+        expect_that_pure!(log, outcome(b"-", one(Value::UInt8(1))), eq(Outcome::Ok(Value::UInt8(255))));
+        expect_that_pure!(log, outcome(b"/", two(Value::UInt8(7), Value::UInt8(2))), eq(Outcome::Ok(Value::Float(3.5))));
+        expect_that_pure!(log, outcome(b"+", two(Value::UInt8(2), Value::Float(0.5))), eq(Outcome::Ok(Value::Float(2.5))));
+        // One that no `Int64` holds, with a float or divided by `/`: refused (#1868).
+        expect_that_pure!(log, outcome(b"+", two(Value::UInt64(u64::MAX), Value::Float(0.5))), eq(refused()));
+        expect_that_pure!(log, outcome(b"/", two(int(u64::MAX), Value::UInt64(2))), eq(refused()));
+        // Conversions: `Int64(x)`, and the constructors, with Julia's `InexactError`: `convert` from a type
+        // of the same width, `trunc` from any other.
+        expect_that_pure!(log, outcome(b"Int64", one(Value::UInt64(u64::MAX))), eq(inexact_to(b"convert", b"Int64", Value::UInt64(u64::MAX))));
+        expect_that_pure!(log, outcome(b"UInt8", one(int(255))), eq(Outcome::Ok(Value::UInt8(255))));
+        expect_that_pure!(log, outcome(b"UInt8", one(int(256))), eq(inexact_to(b"trunc", b"UInt8", int(256))));
+        expect_that_pure!(log, outcome(b"Int8", one(Value::UInt8(128))), eq(inexact_to(b"convert", b"Int8", Value::UInt8(128))));
+        expect_that_pure!(log, outcome(b"UInt128", one(int(u64::MAX))), eq(inexact_to(b"trunc", b"UInt128", int(u64::MAX))));
+        expect_that_pure!(log, outcome(b"Int128", one(int(u64::MAX))), eq(Outcome::Ok(Value::Int128(u64::MAX, u64::MAX))));
+        expect_that_pure!(log, outcome(b"UInt16", one(Value::Bool(true))), eq(Outcome::Ok(Value::UInt16(1))));
+        // Of a character, `T(codepoint(c))`, its `InexactError` showing the code point as a `UInt32`.
+        expect_that_pure!(log, outcome(b"UInt8", one(ch(0x61000000))), eq(Outcome::Ok(Value::UInt8(97))));
+        expect_that_pure!(log, outcome(b"UInt8", one(ch(0xe282ac00))), eq(inexact_to(b"trunc", b"UInt8", Value::UInt32(8364))));
+        expect_that_pure!(log, outcome(b"UInt8", one(Value::Float(2.0))), eq(refused()));
+        expect_that_pure!(log, outcome(b"UInt8", two(int(1), int(2))), eq(refused()));
+        // `codeunit(s, i)` and `codepoint(c)` (#1582).
+        expect_that_pure!(log, outcome(b"codeunit", two(s(b"h\xc3\xa9"), int(2))), eq(Outcome::Ok(Value::UInt8(0xc3))));
+        expect_that_pure!(log, outcome(b"codeunit", two(s(b"abc"), int(4))), eq(bounds(s(b"abc"), &[4])));
+        expect_that_pure!(log, outcome(b"codeunit", two(s(b"abc"), int(0))), eq(bounds(s(b"abc"), &[0])));
+        expect_that_pure!(log, outcome(b"codepoint", one(ch(0xe282ac00))), eq(Outcome::Ok(Value::UInt32(8364))));
+        expect_that_pure!(log, outcome(b"codepoint", one(ch(0xff000000))), eq(Outcome::Thrown(Exception::InvalidCharError(0xff000000))));
+        expect_that_pure!(log, outcome(b"codepoint", one(int(1))), eq(refused()));
+        Ok(())
+    }).finish()
+}
+
 /// A builtin type's `MethodError`, naming it as constructed (#1649).
 fn no_constructor(name: &[u8], vs: Vec<Value>) -> Outcome {
     Outcome::Thrown(Exception::ConstructError(name.to_vec(), vs))
