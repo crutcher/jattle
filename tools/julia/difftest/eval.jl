@@ -171,7 +171,7 @@ intr(k, a, b, c) = show_value(INTRINSICS[k + 1](a, b, c))
 # `str_name`. Append only, so that two layers' additions merge.
 const STR_NAMES = ["length", "ncodeunits", "codeunit", "getindex", "iterate", "thisind", "nextind", "lastindex",
     "firstindex", "*", "==", "isless", "<", "isequal", "string", "repr", "print", "println",
-    "prevind", "isvalid"]
+    "prevind", "isvalid", "cmp", "startswith", "endswith", "occursin", "^"]
 
 # A string call's argument, as the driver's `str_arg` reads it: the first hex digit is its kind, and the rest
 # its payload: `1` an `Int64` (16 digits), `2` a `String` (hex pairs), `3` a `Char` (Julia's word, 8 digits).
@@ -188,7 +188,8 @@ end
 # `ArgumentError`, or a `MethodError` whose closest candidates list Base's methods, which Verne doesn't model
 # for strings.
 const STR_ERRORS = (StringIndexError = :StringIndexError, BoundsError = :BoundsError,
-    InvalidCharError = :InvalidCharError, InexactError = :InexactError, MethodError = :MethodError)
+    InvalidCharError = :InvalidCharError, InexactError = :InexactError, MethodError = :MethodError,
+    DomainError = :DomainError, DivideError = :DivideError)
 
 function str(k, n, a1, a2, a3)
     f = getfield(Base, Symbol(STR_NAMES[k + 1]))

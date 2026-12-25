@@ -183,7 +183,7 @@ def gen_call_vword(c):
 
 # The string builtins (#2120): their count in tools/julia/difftest/eval.jl's STR_NAMES, and the driver's
 # `str_name`. To be ported to TypeScript with the other eval generators (#1989).
-STR_NAMES = 20
+STR_NAMES = 25
 
 
 def gen_str_name(c):
@@ -205,9 +205,10 @@ STR_PIECES = [b"a", b"b", b"Z", b" ", b"\n", b"\t", b'"', b"\\", b"$", b"\x00", 
 
 
 def gen_str_bytes(c):
-    """A string's bytes: up to eight of `STR_PIECES`."""
+    """A string's bytes: up to eight of `STR_PIECES`, most often two or fewer, so that searches (`occursin`,
+    `startswith`) find a match often enough."""
     out = bytearray()
-    for _ in range(c.draw(8)):
+    for _ in range([0, 1, 1, 1, 2, 2, 3, 5, 8][c.draw(8)]):
         out += STR_PIECES[c.draw(len(STR_PIECES) - 1)]
     return bytes(out)
 

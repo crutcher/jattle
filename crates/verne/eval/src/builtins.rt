@@ -925,13 +925,15 @@ fn text_pair(o: u64, x: &Value, y: &Value) -> bool
 {
     match x {
         Value::Str(_) => match y {
-            Value::Int(_) => (o == 33) | (o == 39) | (o == 53) | (o == 54) | (o == 55) | (o == 69) | (o == 70),
-            Value::Str(_) => ordering(o) | (o == 55),
+            Value::Int(_) => (o == 33) | (o == 39) | (o == 53) | (o == 54) | (o == 55) | (o == 69) | (o == 70) | (o == 49),
+            Value::Str(_) => ordering(o) | (o == 55) | ((71 <= o) & (o <= 74)),
+            Value::Char(_) => (o == 55) | (o == 72) | (o == 73),
             _ => (o == 55) & (is_text(x) | is_text(y)),
         },
         Value::Char(_) => match y {
-            Value::Char(_) => ordering(o) | (o == 2) | (o == 55),
-            Value::Int(_) => (o == 1) | (o == 2) | (o == 55),
+            Value::Str(_) => (o == 55) | (o == 74),
+            Value::Char(_) => ordering(o) | (o == 2) | (o == 55) | (o == 71),
+            Value::Int(_) => (o == 1) | (o == 2) | (o == 55) | (o == 49),
             Value::Bool(_) => (o == 1) | (o == 2) | (o == 55),
             _ => (o == 55) & (is_text(x) | is_text(y)),
         },
@@ -955,7 +957,7 @@ fn text_shape(o: u64, vs: &[Value]) -> bool
     ensures { result ≡ b.text_shape o vs.now }
 {
     if !((o == 1) | (o == 2) | (o == 28) | (o == 29) | (o == 32) | (o == 33) | (o == 39) | (o == 40) | (o == 41) | ordering(o)
-        | ((52 <= o) & (o <= 56)) | (o == 69) | (o == 70))
+        | ((52 <= o) & (o <= 56)) | (o == 49) | ((69 <= o) & (o <= 74)))
     {
         return false;
     }
@@ -1016,6 +1018,9 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                 if o == 55 {
                     return Outcome::Ok(Value::Bool(identical(x, y)));
                 }
+                if o == 49 {
+                    return str_repeat(bs, *k);
+                }
                 if o == 33 {
                     return str_index(bs, *k);
                 }
@@ -1037,11 +1042,38 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                 if o == 55 {
                     return Outcome::Ok(Value::Bool(identical(x, y)));
                 }
+                if o == 71 {
+                    return Outcome::Ok(cmp_of(bytes_less(bs, cs), bytes_less(cs, bs)));
+                }
+                if o == 72 {
+                    return Outcome::Ok(Value::Bool(text::starts(bs, cs)));
+                }
+                if o == 73 {
+                    return Outcome::Ok(Value::Bool(text::ends(bs, cs)));
+                }
+                if o == 74 {
+                    return Outcome::Ok(Value::Bool(str_occurs(bs, cs)));
+                }
                 Outcome::Ok(Value::Bool(ordered_by(o, bytes_less(bs, cs), bytes_less(cs, bs))))
+            }
+            Value::Char(c) => {
+                if o == 72 {
+                    return Outcome::Ok(Value::Bool(starts_char(bs, *c)));
+                }
+                if o == 73 {
+                    return Outcome::Ok(Value::Bool(ends_char(bs, *c)));
+                }
+                Outcome::Ok(Value::Bool(identical(x, y)))
             }
             _ => Outcome::Ok(Value::Bool(identical(x, y))),
         },
         Value::Char(c) => match y {
+            Value::Str(bs) => {
+                if o == 74 {
+                    return Outcome::Ok(Value::Bool(text::has_char(bs, *c)));
+                }
+                Outcome::Ok(Value::Bool(identical(x, y)))
+            }
             Value::Char(d) => {
                 if o == 55 {
                     return Outcome::Ok(Value::Bool(identical(x, y)));
@@ -1049,11 +1081,19 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                 if o == 2 {
                     return char_diff(*c, *d);
                 }
+                if o == 71 {
+                    return Outcome::Ok(cmp_of(*c < *d, *d < *c));
+                }
                 Outcome::Ok(Value::Bool(ordered_by(o, *c < *d, *d < *c)))
             }
             Value::Int(k) => {
                 if o == 55 {
                     return Outcome::Ok(Value::Bool(identical(x, y)));
+                }
+                if o == 49 {
+                    let mut cb: Vec<u8> = Vec::new();
+                    print::print_char(&mut cb, *c);
+                    return str_repeat(&cb, *k);
                 }
                 char_shift_out(o == 2, false, *c, *k)
             }
@@ -1422,6 +1462,66 @@ fn str_nextind(bs: &[u8], k: u64) -> Outcome
         return str_bounds(bs, k);
     }
     Outcome::Ok(Value::Int(text::nextind_in(bs, k)))
+}
+
+/// `cmp`'s answer from `a < b` and `b < a` (`b.cmp_of`, #2120): -1, 1 or 0.
+fn cmp_of(l: bool, g: bool) -> Value
+    ensures { result ≡ b.cmp_of l g }
+{
+    if l {
+        return Value::Int(18446744073709551615);
+    }
+    if g {
+        return Value::Int(1);
+    }
+    Value::Int(0)
+}
+
+/// `s ^ r` (`b.str_repeat`, #2120): `repeat(s, r)`, refused for a negative `r` (Julia's `ArgumentError`)
+/// and past `b.REPEAT_MAX` bytes.
+fn str_repeat(bs: &[u8], k: u64) -> Outcome
+    ensures { result ≡ b.str_repeat bs.now k }
+{
+    if 9223372036854775808 <= k {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    if bs.is_empty() {
+        return Outcome::Ok(string(Vec::new()));
+    }
+    if 16777216 < (bs.len() as u128) * (k as u128) {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    Outcome::Ok(string(text::rep(bs, k)))
+}
+
+/// `occursin(t, h)` of two strings (`b.str_occurs`, #2120): by character when `t` is one.
+fn str_occurs(t: &[u8], h: &[u8]) -> bool
+    ensures { result ≡ b.str_occurs t.now h.now }
+{
+    if text::last_index(t) == 1 {
+        return text::has_char(h, text::iterate_in(t, 1).0);
+    }
+    text::occurs(t, h)
+}
+
+/// `startswith(s, c)` (`b.starts_char`, #2120): `first(s) == c`.
+fn starts_char(bs: &[u8], c: u32) -> bool
+    ensures { result ≡ b.starts_char bs.now c }
+{
+    if bs.is_empty() {
+        return false;
+    }
+    text::iterate_in(bs, 1).0 == c
+}
+
+/// `endswith(s, c)` (`b.ends_char`, #2120): `last(s) == c`.
+fn ends_char(bs: &[u8], c: u32) -> bool
+    ensures { result ≡ b.ends_char bs.now c }
+{
+    if bs.is_empty() {
+        return false;
+    }
+    text::iterate_in(bs, text::last_index(bs)).0 == c
 }
 
 /// `prevind(s, k)` (`b.str_prevind`, #2120): as `strings/basic.jl`'s `prevind(s, i, 1)`, a `BoundsError`
@@ -2808,7 +2908,7 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if (58 <= o) & (o <= 68) {
         return widths_call(o, vs);
     }
-    if ((52 <= o) & (o <= 56)) | (o == 69) | (o == 70) {
+    if ((52 <= o) & (o <= 56)) | ((69 <= o) & (o <= 74)) {
         return Outcome::Thrown(Exception::Unsupported);
     }
     if (28 <= o) & (o <= 30) {
