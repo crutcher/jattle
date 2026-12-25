@@ -21,3 +21,7 @@ cmp spike.txt rc1.txt
 
 It isn't proved (`proved = False`). The follow-up's run compared it with rc1 on all 10^6 inputs: the
 outputs are the same bytes (`../../out/pow_spike.txt`).
+
+Its pure core, `respond`, has a test of its own (`src/tests.rt`, `pow08_run_test_unproved`), as main's
+crates must (docs/CRATES.md, "Tests"): four inputs with rc1's results, one of them out of range.
+Standard input and output go through the test drivers' shared crate, `tests/driver`.
