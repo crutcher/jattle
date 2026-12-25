@@ -1,0 +1,178 @@
+//! What Julia's type inference asks of C when it runs here as data (gf.c, engine.cpp, julia_internal.h). Its answers are kept for the
+//! world that they were asked in, and for no later one: so none of the edges that C keeps to throw answers away are needed.
+
+use crate::cfuncs::C;
+use crate::kernel::{K, R};
+use crate::mem::Val;
+use crate::not_supported;
+
+impl K {
+    pub fn inference_function(&mut self, f: C, a: &[Val], ret: u64) -> R<Val> {
+        let word = |w: u64| Ok(Val { t: ret, w });
+        match f {
+            // 0 says that the time is already being taken
+            C::TimingBegin | C::GeneratingOutput | C::ImageDropsSource | C::PreserveIr | C::AssertsBuild => word(0),
+            C::TimingEnd | C::EngineFulfill | C::AddMiBackedge | C::AddTableBackedge | C::PushInferred | C::PromoteMi => Ok(self.nothing()),
+            C::AddBindingBackedge => word(1),
+            // the answer's last world stays the one that it was asked in
+            C::PromoteCi | C::PromoteCis => Ok(self.nothing()),
+            C::ModuleInfer => word((self.mem.ld(a[0].w + 80) >> 8) as u8 as i8 as i32 as u32 as u64),
+            C::ModuleMaxMethods => word((self.mem.ld(a[0].w + 80) >> 16) as u8 as i8 as i32 as u32 as u64),
+            C::EngineReserve | C::NewCodeinst => {
+                let owner = self.boxed(a[1]);
+                let ci = self.mem.alloc(self.known.codeinstance, 128);
+                self.mem.st(ci, a[0].w);
+                self.mem.st(ci + 8, owner);
+                self.mem.st(ci + 24, 1);
+                Ok(self.obj(ci))
+            }
+            C::RettypeInferred => {
+                let mut ci = self.mem.ld(a[1].w + 32);
+                while ci != 0 {
+                    if self.mem.ld(ci + 24) <= a[2].w && a[3].w <= self.mem.ld(ci + 32) && self.mem.ld(ci + 64) != 0 {
+                        let owner = self.unbox(self.mem.ld(ci + 8));
+                        if self.egal(owner, a[0])? {
+                            return Ok(self.obj(ci));
+                        }
+                    }
+                    ci = self.mem.ld(ci + 16);
+                }
+                Ok(self.nothing())
+            }
+            C::CacheInsert => {
+                // C orders the list by what is compiled; here nothing is, and the newest is first
+                if !self.in_cache(a[0].w, a[1].w) {
+                    let first = self.mem.ld(a[0].w + 32);
+                    self.mem.st(a[1].w + 16, first);
+                    self.mem.st(a[0].w + 32, a[1].w);
+                }
+                Ok(self.nothing())
+            }
+            C::CacheHas => word(self.in_cache(a[0].w, a[1].w) as u64),
+            C::CiEquiv | C::GlobalRoot => Ok(a[0]),
+            C::FillCodeinst => {
+                // ci, rettype, exctype, const, inferred, flags, min, max, effects, results, three times, debuginfo, edges
+                let ci = a[0].w;
+                let flags = a[5].w;
+                for (i, at) in [(1, 40), (2, 48), (4, 64), (9, 88), (13, 72), (14, 80)] {
+                    let o = self.boxed(a[i]);
+                    self.mem.st(ci + at, o);
+                }
+                if flags & 1 != 0 {
+                    self.mem.st(ci + 112, 2);
+                }
+                if flags & 2 != 0 {
+                    let o = self.boxed(a[3]);
+                    self.mem.st(ci + 56, o);
+                }
+                self.mem.stn(ci + 96, 4, a[8].w);
+                self.mem.st(ci + 24, a[6].w);
+                self.mem.st(ci + 32, a[7].w);
+                Ok(self.nothing())
+            }
+            C::PartitionHint => {
+                let p = self.partition(a[0].w, a[2].w)?;
+                Ok(self.obj(p))
+            }
+            C::ArgumentDatatype => {
+                let t = self.argument_datatype(a[0].w);
+                Ok(if t == 0 { self.nothing() } else { self.obj(t) })
+            }
+            C::ArgumentTypename => {
+                let t = self.argument_datatype(a[0].w);
+                Ok(if t == 0 { self.nothing() } else { self.obj(self.type_name(t)) })
+            }
+            // 2 is "gives a constant" (`jl_fptr_const_return`), which a `CodeInstance` here says by that number in place of a pointer
+            C::InvokeApi => word(self.mem.ld(a[0].w + 112)),
+            C::IstopMod => word(self.mem.ld(a[0].w + 80) >> 1 & 1),
+            C::HasConcreteSubtype => {
+                let mut t = self.unwrap_unionall(a[0].w);
+                if self.is_vararg(t) {
+                    t = crate::subtype::va_elem(self, t);
+                }
+                word(if t == self.bottom { 0 } else if !self.is_datatype(t) { 1 } else {
+                    (self.type_flags(t) & crate::kernel::HAS_CONCRETE_SUBTYPE != 0) as u64
+                })
+            }
+            C::ApplyTupleTypeV => {
+                let mut items = Vec::new();
+                let mut i = 0;
+                while i < a[1].w {
+                    items.push(self.mem.ld(a[0].w + 8 * i));
+                    i += 1;
+                }
+                let t = self.tuple_type(&items)?;
+                Ok(self.obj(t))
+            }
+            C::ScanSource => Ok(self.nothing()),
+            C::CodeForStaged => {
+                let mi = a[0].w;
+                let types = self.unwrap_unionall(self.mem.ld(mi + 8));
+                let call = self.svec_items(self.type_params(types));
+                let info = self.staged_code(self.mem.ld(mi), self.mem.ld(mi + 16), &call, a[1].w)?;
+                Ok(self.obj(info))
+            }
+            C::IrInlining | C::IrFcall | C::IrImageRef | C::IrSlots | C::IrSlotflag | C::IrCost if a[0].t == self.known.codeinfo => {
+                let c = a[0].w;
+                word(match f {
+                    C::IrInlining => self.mem.byte(c + 117) as u64,
+                    C::IrFcall => self.mem.byte(c + 113) as u64,
+                    C::IrImageRef => self.mem.byte(c + 114) as u64,
+                    C::IrSlots => self.mem.ld(self.mem.ld(c + 32) + 16),
+                    C::IrSlotflag => self.mem.byte(self.mem.ld(self.mem.ld(c + 40)) + a[1].w) as u64,
+                    _ => self.mem.ldn(c + 122, 2),
+                })
+            }
+            C::IrCost if a[0].t == self.known.uint8 => word(decode_cost(a[0].w as u8) as u64),
+            C::DecodeCost => word(decode_cost(a[0].w as u8) as u64),
+            C::EncodeCost => word(encode_cost(a[0].w as u16) as u64),
+            // which signature rc1 would compile for a call: the kernel compiles none. Inference asks only to infer that one too, ahead of
+            // time, and doesn't use what it finds for the call (`infercalls2`, abstractinterpretation.jl)
+            C::CompilableSig => Ok(self.nothing()),
+            C::IsCompilable => word(0),
+            C::CopyCodeInfo => {
+                let n = self.layout(self.known.codeinfo).map_or(0, |l| l.size);
+                let o = self.mem.alloc(self.known.codeinfo, n);
+                let mut i = 0;
+                while i < n {
+                    self.mem.st(o + i, self.mem.ld(a[0].w + i));
+                    i += 8;
+                }
+                Ok(self.obj(o))
+            }
+            // code stays as it is: whoever reads an inferred body takes a `CodeInfo` as well as its bytes
+            C::CompressIr => Ok(a[1]),
+            _ => not_supported!("a C function of type inference"),
+        }
+    }
+
+    fn in_cache(&self, mi: u64, ci: u64) -> bool {
+        let mut c = self.mem.ld(mi + 32);
+        while c != 0 && c != ci {
+            c = self.mem.ld(c + 16);
+        }
+        c != 0
+    }
+}
+
+/// `jl_encode_inlining_cost` (ircode.c): a cost in a byte, three bits of exponent and five of mantissa, rounded up.
+fn encode_cost(c: u16) -> u8 {
+    if c <= 0x1f {
+        return c as u8;
+    }
+    let mut shift = 0u32;
+    while shift < 11 && c >> 5 >> shift != 0 {
+        shift += 1;
+    }
+    let mut mantissa = (c as u32 >> (shift - 1)) & 0x1f;
+    if c as u32 & ((1u32 << (shift - 1)) - 1) != 0 {
+        mantissa += 1;
+    }
+    let r = (shift << 5) + mantissa;
+    if r > 0xff { 0xff } else { r as u8 }
+}
+
+fn decode_cost(c: u8) -> u16 {
+    let shift = c >> 5;
+    if c == 0xff { 0xffff } else if shift == 0 { c as u16 } else { ((0x20 | (c & 0x1f)) as u16) << (shift - 1) as u32 }
+}

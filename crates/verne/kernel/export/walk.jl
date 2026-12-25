@@ -166,7 +166,9 @@ function fill_module!(p::UInt64, at::UInt64, m::Module)
     end
     put!(at, 4, visit(raw(p, 4))); put!(at, 5, raw(p, 5) & 0xffffffff)
     for i in 0:3; put!(at, 6 + i, raw(p + IDS, i)); end
-    put!(at, 10, UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 50)) != 0) | UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 47)) != 0) << 1)
+    put!(at, 10, UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 50)) != 0) | UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 47)) != 0) << 1 |
+        # whether inference is off here (0), and how many methods it looks at: -1 for no answer
+        UInt64(ccall(:jl_get_module_infer, Cint, (Any,), m) % UInt8) << 8 | UInt64(ccall(:jl_get_module_max_methods, Cint, (Any,), m) % UInt8) << 16)
     put!(at, 11, m === Main ? raw(p + IDS, 4) >> 32 << 32 : raw(p + IDS, 4)); # the exporter counts in Main too put!(at, 12, UInt64(objectid(m)))
 end
 
@@ -399,7 +401,7 @@ end
 function write_image(path::String, extra::Vector{Any} = Any[])
     GC.enable(false)
     names = Core.svec((ccall(:jl_symbol, Any, (Cstring,), unsafe_string(ccall(:jl_intrinsic_name, Cstring, (Cint,), i)))
-                       for i in 0:reinterpret(Int32, Core.Intrinsics.llvmcall)+0)...)
+                       for i in 0:findfirst(i -> unsafe_string(ccall(:jl_intrinsic_name, Cstring, (Cint,), i)) == "invalid", 0:1000)-2)...)
     table = Core.svec(all_methods()...)
     questions = Core.svec(extra...)
     push!(keep, names, table, questions)

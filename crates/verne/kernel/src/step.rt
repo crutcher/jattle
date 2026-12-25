@@ -89,6 +89,9 @@ pub struct Run {
     pub pending: Vec<Pending>,
     /// Set while a pending question is worked out, when `return_type` is an ordinary function.
     pub asking: bool,
+    /// See `canonical_type`.
+    pub same: std::collections::HashMap<u64, u64>,
+    pub same_by_hash: std::collections::HashMap<u64, Vec<u64>>,
     /// Questions to type inference that the image has no answer to.
     pub asked: Vec<String>,
     /// The module of the code that is being decoded.
@@ -131,6 +134,8 @@ impl Run {
             prims: Vec::new(),
             pending: Vec::new(),
             asking: false,
+            same: std::collections::HashMap::new(),
+            same_by_hash: std::collections::HashMap::new(),
             asked: Vec::new(),
             decoding: 0,
             nest: 0,
@@ -448,6 +453,35 @@ impl K {
         true
     }
 
+    /// One address for all equal (`===`) unions and `where` types that calls are looked up with: a new one is made each time that
+    /// such a type is computed, and no program can tell them apart.
+    fn canonical_type(&mut self, v: Val) -> R<u64> {
+        if let Some(w) = self.run.same.get(&v.w) {
+            return Ok(*w);
+        }
+        let h = self.object_id(v)?;
+        let mut found = 0;
+        if let Some(list) = self.run.same_by_hash.get(&h) {
+            for w in list {
+                if self.tag(*w) == v.t && self.egal_types(*w, v.w) {
+                    found = *w;
+                    break;
+                }
+            }
+        }
+        if found == 0 {
+            found = v.w;
+            match self.run.same_by_hash.get_mut(&h) {
+                Some(list) => list.push(v.w),
+                None => {
+                    self.run.same_by_hash.insert(h, vec![v.w]);
+                }
+            }
+        }
+        self.run.same.insert(v.w, found);
+        Ok(found)
+    }
+
     /// The code for the call whose function and `n - 1` arguments are at `sp`.
     #[inline(always)]
     fn lookup(&mut self, sp: usize, n: usize, ver: u32, world: u64, site: usize) -> R<Found> {
@@ -465,6 +499,14 @@ impl K {
 
     #[inline(never)]
     fn lookup_table(&mut self, sp: usize, n: usize, ver: u32, world: u64, site: usize) -> R<Found> {
+        let mut i = 0;
+        while i < n {
+            let v = self.run.regs[sp + i];
+            if self.info(v.t) & INFO_KIND != 0 && !self.is_datatype(v.w) {
+                self.run.regs[sp + i].w = self.canonical_type(v)?;
+            }
+            i += 1;
+        }
         let mut h = mix(0, n as u64);
         let mut i = 0;
         while i < n {
@@ -561,10 +603,7 @@ impl K {
         let isva = self.mem.byte(method + 184) != 0;
         let generator = self.mem.ld(method + 112);
         if generator != 0 {
-            let info = match self.generated_body(method, call) {
-                Some(info) => info,
-                None => self.generate(method, generator, sparams, call, world, nargs, isva)?,
-            };
+            let info = self.staged_code(method, sparams, call, world)?;
             let code = self.decode(info, method, nargs, isva)?;
             return Ok((code, true));
         }
@@ -585,6 +624,16 @@ impl K {
         let code = self.decode(info, method, nargs, isva)?;
         self.run.bodies.add(method, code as u64);
         Ok((code, true))
+    }
+
+    /// The code of a generated function for these types: the image's, or a new one.
+    pub fn staged_code(&mut self, method: u64, sparams: u64, call: &[u64], world: u64) -> R<u64> {
+        if let Some(info) = self.generated_body(method, call) {
+            return Ok(info);
+        }
+        let nargs = self.mem.ld(method + 168) as u32;
+        let isva = self.mem.byte(method + 184) != 0;
+        self.generate(method, self.mem.ld(method + 112), sparams, call, world, nargs, isva)
     }
 
     /// The body that the image has for a generated function at exactly these types.

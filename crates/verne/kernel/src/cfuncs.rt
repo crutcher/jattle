@@ -59,7 +59,19 @@ functions! {
     FieldIndex "jl_field_index", CallInTypeinfWorld "jl_call_in_typeinf_world", MatchingMethods "jl_matching_methods",
     GfInvokeWorlds "jl_gf_invoke_lookup_worlds", MethtableLookup "jl_methtable_lookup", GetLinfo "jl_specializations_get_linfo",
     LinfoLookup "jl_specializations_lookup", StructEquiv "jl_types_struct_equiv", Memrchr "memrchr", GetBacktrace "jl_get_backtrace",
-    TypeMorespecific "jl_type_morespecific", MethodMorespecific "jl_method_morespecific", FillStructv "jl_new_structv",
+    TypeMorespecific "jl_type_morespecific",
+    TimingBegin "jl_typeinf_timing_begin", TimingEnd "jl_typeinf_timing_end", GeneratingOutput "jl_generating_output",
+    ImageDropsSource "jl_image_drops_source", PreserveIr "jl_get_type_infer_preserve_ir", AssertsBuild "jl_is_assertsbuild",
+    EngineReserve "jl_engine_reserve", EngineFulfill "jl_engine_fulfill", NewCodeinst "jl_new_codeinst_uninit",
+    AddMiBackedge "jl_method_instance_add_backedge", AddTableBackedge "jl_method_table_add_backedge", PushInferred "jl_push_newly_inferred",
+    PromoteMi "jl_promote_mi_to_current", PromoteCi "jl_promote_ci_to_current", PromoteCis "jl_promote_cis_to_current",
+    AddBindingBackedge "jl_maybe_add_binding_backedge", ModuleInfer "jl_get_module_infer", ModuleMaxMethods "jl_get_module_max_methods",
+    RettypeInferred "jl_rettype_inferred", CacheInsert "jl_mi_cache_insert", CacheHas "jl_mi_cache_has_ci", CiEquiv "jl_get_ci_equiv",
+    GlobalRoot "jl_as_global_root", FillCodeinst "jl_fill_codeinst", CopyCodeInfo "jl_copy_code_info", InvokeApi "jl_invoke_api", CompilableSig "jl_normalize_to_compilable_sig", IsCompilable "jl_isa_compileable_sig", IrInlining "jl_ir_flag_inlining", IrFcall "jl_ir_flag_has_fcall",
+    IrImageRef "jl_ir_flag_has_image_globalref", IrSlots "jl_ir_nslots", IrSlotflag "jl_ir_slotflag", IrCost "jl_ir_inlining_cost",
+    EncodeCost "jl_encode_inlining_cost", DecodeCost "jl_decode_inlining_cost", ApplyTupleTypeV "jl_apply_tuple_type_v", CodeForStaged "jl_code_for_staged",
+    ScanSource "jl_scan_method_source_now", PartitionHint "jl_get_binding_partition_with_hint",
+    ArgumentDatatype "jl_argument_datatype", ArgumentTypename "jl_argument_datatypename", IstopMod "jl_istopmod", HasConcreteSubtype "jl_has_concrete_subtype", CompressIr "jl_compress_ir", EvalGlobalref "jl_eval_globalref", Argnames "jl_uncompress_argnames", Homedir "uv_os_homedir", MethodMorespecific "jl_method_morespecific", FillStructv "jl_new_structv",
 }
 
 /// A stream that the program may write to: the address of its C state inside its `IOStream`, and what isn't yet written out.
@@ -78,6 +90,7 @@ pub struct Host {
     /// Modules being defined, and those that have ended but wait for `__init__`.
     pub open_modules: Vec<u64>,
     pub gensyms: u64,
+    pub started: std::time::Instant,
     /// `Method.specializations`, for those who ask: method, type, instance.
     pub instances: Vec<(u64, u64, u64)>,
     pub ended_modules: Vec<u64>,
@@ -87,7 +100,7 @@ pub struct Host {
 
 impl Host {
     pub fn new() -> Host {
-        Host { streams: Vec::new(), finalizers: Vec::new(), errno: 0, zero: 0, open_modules: Vec::new(), gensyms: 0, instances: Vec::new(), ended_modules: Vec::new(), used: vec![0; NAMES.len()] }
+        Host { streams: Vec::new(), finalizers: Vec::new(), errno: 0, zero: 0, open_modules: Vec::new(), gensyms: 0, started: std::time::Instant::now(), instances: Vec::new(), ended_modules: Vec::new(), used: vec![0; NAMES.len()] }
     }
 
     pub fn flush(&mut self) {
@@ -940,6 +953,51 @@ impl K {
                 let s = self.svec(&[bt, more]);
                 Ok(self.obj(s))
             }
+            C::EvalGlobalref => {
+                let name = self.mem.ld(a[0].w + 8);
+                let module = self.obj(self.mem.ld(a[0].w));
+                self.get_global(module, name, a[1].w)
+            }
+            C::Argnames => {
+                // names one after the other, each with a zero at its end
+                let n = self.mem.ld(a[0].w);
+                let bytes = self.mem.bytes(a[0].w + 8, n);
+                let mut names = Vec::new();
+                for part in bytes.split(|b| *b == 0) {
+                    names.push(self.symbol(part));
+                }
+                names.pop();
+                let v = self.new_vector(self.known.symbol, names.len() as u64)?;
+                let data = self.mem.ld(v);
+                let mut i = 0;
+                while i < names.len() {
+                    self.mem.st(data + 8 * i as u64, names[i]);
+                    i += 1;
+                }
+                Ok(self.obj(v))
+            }
+            C::Homedir => {
+                // libuv: HOME if it is set
+                let home = match std::env::var("HOME") {
+                    Ok(h) => h,
+                    Err(_) => not_supported!("a home directory without HOME"),
+                };
+                let n = home.len() as u64;
+                if n >= self.mem.ld(a[1].w) {
+                    self.mem.st(a[1].w, n + 1);
+                    // UV_ENOBUFS
+                    return word(-105i32 as u32 as u64);
+                }
+                let mut i = 0;
+                while i < n {
+                    self.mem.set_byte(a[0].w + i, home.as_bytes()[i as usize]);
+                    i += 1;
+                }
+                self.mem.st(a[1].w, n);
+                word(0)
+            }
+            f if f as u32 >= C::TimingBegin as u32 && f as u32 <= C::CompressIr as u32 => self.inference_function(f, a, ret),
+            C::Hrtime => word(self.host.started.elapsed().as_nanos() as u64 + 1),
             C::ObjectId => {
                 let h = self.object_id(a[0])?;
                 word(h)
@@ -1048,7 +1106,19 @@ impl K {
                     Err(_) => word(0),
                 }
             }
-            C::InstantiateEnv => not_supported!("the C function `jl_instantiate_type_in_env`"),
+            C::InstantiateEnv => {
+                let mut vals = Vec::new();
+                let mut u = a[1].w;
+                while self.is_unionall(u) {
+                    vals.push(self.mem.ld(a[2].w + 8 * vals.len() as u64));
+                    u = self.mem.ld(u + 8);
+                }
+                if self.held(a[0].t) || !self.is_type(a[0].w) && !self.is_typevar(a[0].w) && !self.is_vararg(a[0].w) {
+                    return Ok(a[0]);
+                }
+                let t = self.instantiate_in_env(a[0].w, a[1].w, &vals)?;
+                Ok(self.unbox(t))
+            }
             C::StringToMemory => {
                 let n = self.mem.ld(a[0].w);
                 let t = ret;
