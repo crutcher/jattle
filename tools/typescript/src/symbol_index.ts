@@ -30,6 +30,9 @@
  * and `proofs/` (`.antt` and `.rt` files; `src/` gives names only). The cache is `build/symbol_index/cache.json` (git-ignored). A file whose size and mtime are
  * unchanged is taken from it unread; one that changed is read and hashed, and parsed again only if its
  * hash differs. `RATTLE` names the Rattle checkout (by default the repository's sibling `rattle`).
+ * Without it, or with a checkout that lacks a library, AnTT's and Rattle's libraries can't be indexed:
+ * `leftOut()` names what is missing, and both this tool and `lemmas.ts` say it on standard error (#1046),
+ * so that a search that found nothing there isn't taken for complete.
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
@@ -283,6 +286,31 @@ export function sources(rattle: string = RATTLE, crates: Map<string, string> = v
   return out;
 }
 
+/**
+ * The libraries `sources(rattle)` can't index, as lines for standard error, the last saying how to point
+ * at them; none if every one is there. Verne's own crates are always indexed.
+ */
+export function leftOut(rattle: string = RATTLE): string[] {
+  const at = (p: string) => join(rattle, p);
+  const groups: [string, string][] = [
+    ["AnTT's native library", at("antt/lib/native/src")],
+    ["AnTT's std library", at("antt/lib/src")],
+    ["Rattle's libraries", at("rattle/library")],
+    ["Rattle's logic libraries", at("rattle/logic")],
+  ];
+  const out = isDir(rattle)
+    ? groups.filter(([, dir]) => !isDir(dir)).map(([what, dir]) => `${what} left out: ${dir} isn't there`)
+    : [`AnTT's native and std libraries, Rattle's libraries and its logic libraries left out: no Rattle checkout at ${rattle}`];
+  if (out.length) {
+    const searched = isDir(rattle) ? "the rest is searched" : "only Verne's crates are searched";
+    out.push(
+      `${searched}; set RATTLE to a full Rattle checkout (the commit docs/TOOLCHAIN.md pins) to search ` +
+        "what is left out: RATTLE=/path/to/rattle bun tools/typescript/src/lemmas.ts ...",
+    );
+  }
+  return out;
+}
+
 /** The module a file declares: its source's prefix, then its path, leaving out `Lib` directories. */
 export function moduleOf(source: Source, file: string): string {
   const parts = relative(source.root, file).replace(/\.(antt|rt)$/, "").split("/").filter((p) => p !== "Lib");
@@ -368,6 +396,7 @@ export function main(argv: string[]): number {
     return 2;
   }
   const t0 = performance.now();
+  for (const line of leftOut()) console.error(`warning: ${line}`);
   const { symbols, names, stats } = index(sources(), CACHE, argv.includes("--rebuild"));
   if (argv.includes("--json")) {
     for (const s of symbols) console.log(JSON.stringify(s));
