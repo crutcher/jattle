@@ -8,7 +8,7 @@ from std.Bool use Bool, cond, false, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
-from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list, ref, error_exception, of_list, inexact_error, bounds_error, Exception, identical
+from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, function, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list, ref, error_exception, of_list, inexact_error, bounds_error, Exception, identical
 use Rattle.base.specs.Float64 as f64
 from RattleIeee.Float use Float
 from RattleOwnership.References use RefValue
@@ -18,14 +18,14 @@ from Rattle.types.types use Nominal, Union, builtins-INT64, builtins-FLOAT64, bu
     Any, Bottom, Tuple, Vararg, TypeEgal, builtins-DATATYPE, builtins-UNIONALL, builtins-TYPEEQ, builtins-TYPEEGAL, builtins-UNITRANGE_INT64
 use Rattle.base.specs.Print as pt
 from Rattle.lexer.specs.Lex use same
-from native.List use get_elem?, get_or, length
+from native.List use get_elem?, get_or, length, take, drop
 from Rattle.eval.specs.Process use Process, Defs, printed, set_defs, set_dh, Cell, process_dh
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
 from Rattle.facts.specs.Lemmas.Reader use magnify
 from native.List use set
 from Rattle.types.specs.Show use show_type
 from Rattle.types.specs.Nodes use is_any, is_bottom
-from Rattle.types.types use Node, Decl, TypeOf, builtins-ANYTYPE, builtins-UNION, builtins-COUNT
+from Rattle.types.types use Node, Decl, TypeOf, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION
 from Rattle.types.specs use intern
 from std.List use ◌++◌
 use Rattle.types.specs.Normal as nm
@@ -450,10 +450,82 @@ abbrev mutual
 unfoldable pub print_fuel : ℕ
 print_fuel = 1152921504606846976
 
--- A builtin's arguments as it runs them: `print`'s and `println`'s, when one holds a mutable instance,
--- materialized from the heap (none: not supported); any other's as they are (`===` sees cells).
-abbrev pub heap_args : List Cell → List ℕ → List Value → Option (List Value)
-heap_args h n vs = cond ((eqb (b.op_of n) 25 || eqb (b.op_of n) 26) && b.refs_in vs) (materialize_all print_fuel h [] vs) (some vs)
+-- ---- A closure's name, as `print` writes it (#1578)
+
+-- The position of the first `#` (35) in a list, counting from `k`.
+abbrev pub hash_in : ℕ → List ℕ → Option ℕ
+hash_in k [] = none
+hash_in k (c ∷ cs) = cond (eqb c 35) (some k) (hash_in (suc k) cs)
+
+-- The position of the first `#` at or after `i` (C's `strchr(&n[i], '#')`).
+abbrev pub hash_from : List ℕ → ℕ → Option ℕ
+hash_from n i = hash_in i (drop i n)
+
+abbrev pub is_digit : ℕ → Bool
+is_digit c = leb 48 c && leb c 57
+
+-- Where the demangled name ends: the second `#`, or for `#f##…#…` the one after `##`.
+abbrev pub demangle_end : List ℕ → Option ℕ
+demangle_end n = elim (hash_from n 1) [
+  | some e ↦ cond (eqb (get_or n (suc e) 0) 35) (hash_from n (suc (suc e))) (some e)
+  | none ↦ none
+]
+
+abbrev pub demangle_len : List ℕ → ℕ
+demangle_len n = elim (demangle_end n) [ | some e ↦ cond (eqb e 1) (length n - 1) (e - 1) | none ↦ length n - 1 ]
+
+-- Julia's `is_canonicalized_anonfn_typename`: `#f##0#…`, a closure named after the function it is in.
+abbrev pub canonical : List ℕ → Bool
+canonical n = elim (hash_from n 1) [
+  | some e ↦ eqb (get_or n (suc e) 0) 35 && is_digit (get_or n (suc (suc e)) 0)
+  | none ↦ false
+]
+
+-- Julia's `jl_demangle_typename` (src/datatype.c), a type name's `singletonname`: a name without a
+-- leading `#` as it is; else the part before the second `#`, keeping the `#` for an anonymous function's
+-- (`#1#2` is `#1`, `#outer##0#outer##1` is `#outer##0`) and dropping it for a local function's (`#sq#sq##0`
+-- is `sq`).
+abbrev pub demangle : List ℕ → List ℕ
+demangle n = cond (eqb (get_or n 0 0) 35)
+  (cond (is_digit (get_or n 1 0) || canonical n) (take (suc (demangle_len n)) n) (take (demangle_len n) (drop 1 n)))
+  n
+
+-- A value as `print` writes it, Julia's `print(io, f::Function)` (`show_function`, compact): a function
+-- whose type's name isn't its `singletonname` (a closure's) prints as that name, so `print` gets it as a
+-- function of that name; any other value as it is. Julia asks whether the value is a `Function`; here a
+-- type whose name demangles is a closure's, under `Function` itself, and any other such type isn't
+-- supported.
+abbrev pub fn_view : List Decl → Value → Option Value
+fn_view ds (instance d n t) = elim (get_elem? ds d) [
+  | some x ↦ cond (same (demangle (Decl.name x)) (Decl.name x)) (some (instance d n t))
+      (cond (eqb (Decl.sup x) builtins-FUNCTION) (some (function d (demangle (Decl.name x)))) none)
+  | none ↦ some (instance d n t)
+]
+fn_view ds v = some v
+
+-- Values before what a step gives, if it gives any.
+abbrev pub after : List Value → Option (List Value) → Option (List Value)
+after vs r = elim r [ | some ws ↦ some (vs ++ ws) | none ↦ none ]
+
+abbrev pub fn_views : List Decl → List Value → Option (List Value)
+fn_views ds [] = some []
+fn_views ds (v ∷ vs) = elim (fn_view ds v) [
+  | some w ↦ elim (fn_views ds vs) [ | some ws ↦ some (w ∷ ws) | none ↦ none ]
+  | none ↦ none
+]
+
+-- `print`'s and `println`'s arguments as they print them: when one holds a mutable instance,
+-- materialized from the heap (none: not supported), then each by `fn_view`.
+abbrev pub print_args : List Decl → List Cell → List Value → Option (List Value)
+print_args ds h vs = elim (cond (b.refs_in vs) (materialize_all print_fuel h [] vs) (some vs)) [
+  | some ws ↦ fn_views ds ws
+  | none ↦ none
+]
+
+-- A builtin's arguments as it runs them: `print`'s and `println`'s by `print_args`; any other's as they
+-- are (`===` sees cells).
+abbrev pub heap_args : List Decl → List Cell → List ℕ → List Value → Option (List Value)
+heap_args ds h n vs = cond (eqb (b.op_of n) 25 || eqb (b.op_of n) 26) (print_args ds h vs) (some vs)
 
 -- A builtin in any state whose definitions and heap the lens `dh` sees (#864): a process operation
 -- zoomed onto them; any other a read of the heap through `magnify` (`print`'s arguments, `heap_args`),
@@ -462,7 +534,7 @@ heap_args h n vs = cond ((eqb (b.op_of n) 25 || eqb (b.op_of n) 26) && b.refs_in
 abbrev pub run_builtin_at : {S : Type 0} → Lens S (Defs × List Cell) → (List ℕ → S → S) → List ℕ → List Value → S → Outcome × S
 run_builtin_at dh pr n vs s = cond (b.proc_op (b.op_of n))
   (zoom dh (λ q. call_process n vs q.0 q.1) s)
-  (elim (magnify dh (λ q. heap_args q.1 n vs) s) [
+  (elim (magnify dh (λ q. heap_args (Defs.decls q.0) q.1 n vs) s) [
     | some ws ↦ (b.call_full n ws, pr (b.printed n ws) s)
     | none ↦ (thrown unsupported, s)
   ])
