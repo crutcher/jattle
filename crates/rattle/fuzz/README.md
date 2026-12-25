@@ -100,7 +100,9 @@ for token in tokenize(&source) {
 c.feature(b"depth", tree.depth());
 ```
 
-- **What is new** is a pair of label and value that no case of the run or of its corpus reached. The stream
+- **What is new** is a pair of label and value that no case of the run or of its corpus reached. A
+  target's last line says how many it saw in all (`, 103 features seen`), so a property that reports one
+  label (the lexer's token kinds, #1716) shows how many of its values a run reached. The stream
   of a case that passes and reaches one is kept, as `new-HASH` if there is a corpus.
 - **What is kept is built on.** Once there are kept streams, half the cases are made from them: one is cut
   short and goes on at random, has a choice changed, loses or repeats a block, or gets another's end.
