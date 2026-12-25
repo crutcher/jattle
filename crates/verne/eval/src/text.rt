@@ -1,0 +1,170 @@
+//! A string's bytes by index, as Julia 1.14's `base/strings/string.jl` reads a `String` (`specs/Text.antt`,
+//! #744): `thisind`, `nextind`, `iterate` and `getindex`, test for test. Indices are 1-based.
+
+ghost { use Rattle.eval.specs.Text as tx };
+
+/// Byte `i`, or 0 outside the bytes (`tx.at`).
+pub fn at(bs: &[u8], i: u64) -> u64
+    ensures { result ≡ tx.at bs.now i }
+    ensures byte { result < 256 }
+{
+    if i == 0 {
+        return 0;
+    }
+    if i <= bs.len() as u64 {
+        return bs[(i - 1) as usize] as u64;
+    }
+    0
+}
+
+/// A continuation byte (`tx.cont`).
+fn cont(b: u64) -> bool
+    ensures { result ≡ tx.cont b }
+{
+    (128 <= b) & (b < 192)
+}
+
+/// Julia's `between(x, lo, hi)` (`tx.between`).
+fn between(x: u64, lo: u64, hi: u64) -> bool
+    ensures { result ≡ tx.between x lo hi }
+{
+    (lo <= x) & (x <= hi)
+}
+
+/// `_thisind_continued` (`tx.thisind_back`).
+fn thisind_back(bs: &[u8], i: u64) -> u64
+    ensures { result ≡ tx.thisind_back bs.now i }
+{
+    let b1 = at(bs, i.saturating_sub(1));
+    if between(b1, 192, 247) {
+        return i.saturating_sub(1);
+    }
+    if !(cont(b1) & (2 < i)) {
+        return i;
+    }
+    let b2 = at(bs, i.saturating_sub(2));
+    if between(b2, 224, 247) {
+        return i.saturating_sub(2);
+    }
+    if !(cont(b2) & (3 < i)) {
+        return i;
+    }
+    let b3 = at(bs, i.saturating_sub(3));
+    if between(b3, 240, 247) {
+        return i.saturating_sub(3);
+    }
+    i
+}
+
+/// `thisind(s, i)` for `i` in bounds (`tx.thisind_in`).
+pub fn thisind_in(bs: &[u8], i: u64) -> u64
+    ensures { result ≡ tx.thisind_in bs.now i }
+{
+    if cont(at(bs, i)) & (1 < i) {
+        return thisind_back(bs, i);
+    }
+    i
+}
+
+/// `_nextind_continued`'s end, from a lead byte `l` at `i` (`tx.next_from`).
+fn next_from(bs: &[u8], i: u64, l: u64) -> u64
+    requires { i ≤ length bs.now }
+    ensures { result ≡ tx.next_from bs.now i l }
+{
+    let n = bs.len() as u64;
+    if n < i + 1 {
+        return i + 1;
+    }
+    if !cont(at(bs, i + 1)) {
+        return i + 1;
+    }
+    if (n < i + 2) | (l < 224) {
+        return i + 2;
+    }
+    if !cont(at(bs, i + 2)) {
+        return i + 2;
+    }
+    if (n < i + 3) | (l < 240) {
+        return i + 3;
+    }
+    if !cont(at(bs, i + 3)) {
+        return i + 3;
+    }
+    i + 4
+}
+
+/// `nextind(s, i)` for `i` in bounds (`tx.nextind_in`).
+pub fn nextind_in(bs: &[u8], i: u64) -> u64
+    requires { i ≤ length bs.now }
+    ensures { result ≡ tx.nextind_in bs.now i }
+{
+    let l = at(bs, i);
+    if !between(l, 128, 247) {
+        return i + 1;
+    }
+    if l < 192 {
+        let j = thisind_in(bs, i);
+        if i <= j {
+            return i + 1;
+        }
+        let l2 = at(bs, j);
+        if (l2 < 128) | (248 <= l2) {
+            return j + 1;
+        }
+        return next_from(bs, j, l2);
+    }
+    next_from(bs, i, l)
+}
+
+/// `iterate(s, i)` for `i` in bounds (`tx.iterate_in`): the character's word and the next index.
+pub fn iterate_in(bs: &[u8], i: u64) -> (u32, u64)
+    requires { i ≤ length bs.now }
+    ensures { result ≡ tx.iterate_in bs.now i }
+{
+    let n = bs.len() as u64;
+    let b = at(bs, i);
+    let u = b * 16777216;
+    if !between(b, 128, 247) | (b < 192) {
+        return (u as u32, i + 1);
+    }
+    if (n < i + 1) | !cont(at(bs, i + 1)) {
+        return (u as u32, i + 1);
+    }
+    let u1 = u + at(bs, i + 1) * 65536;
+    if (n < i + 2) | (b < 224) | !cont(at(bs, i + 2)) {
+        return (u1 as u32, i + 2);
+    }
+    let u2 = u1 + at(bs, i + 2) * 256;
+    if (n < i + 3) | (b < 240) | !cont(at(bs, i + 3)) {
+        return (u2 as u32, i + 3);
+    }
+    ((u2 + at(bs, i + 3)) as u32, i + 4)
+}
+
+/// `getindex(s, i)` for `i` in bounds (`tx.getindex_in`): none at a continuation byte that a lead owns.
+pub fn getindex_in(bs: &[u8], i: u64) -> Option<u32>
+    requires { i ≤ length bs.now }
+    ensures { result ≡ tx.getindex_in bs.now i }
+{
+    if cont(at(bs, i)) & (thisind_in(bs, i) != i) {
+        return None;
+    }
+    Some(iterate_in(bs, i).0)
+}
+
+/// Whether `i` is in bounds (`tx.inbounds`).
+pub fn inbounds(bs: &[u8], i: u64) -> bool
+    ensures { result ≡ tx.inbounds bs.now i }
+{
+    (1 <= i) & (i <= bs.len() as u64)
+}
+
+/// `lastindex(s)` (`tx.last_index`).
+pub fn last_index(bs: &[u8]) -> u64
+    ensures { result ≡ tx.last_index bs.now }
+{
+    if bs.is_empty() {
+        return 0;
+    }
+    thisind_in(bs, bs.len() as u64)
+}

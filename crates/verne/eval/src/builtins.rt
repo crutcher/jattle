@@ -8,6 +8,8 @@ use base::print;
 use base::values::{same as identical, string, Exception, Outcome, Value};
 use syntax::messages::{repr_char, repr_invalid};
 use lexer::scan::same;
+use lexer::widths::char_count;
+use crate::text;
 use types::builtins::{BOOL, COUNT, FLOAT64, FUNCTION, INT64};
 use types::type_of::declare_function;
 use types::{Decl, NO_WRAPPER};
@@ -19,7 +21,7 @@ ghost { from Rattle.facts.specs.Lemmas.State use done, stop };
 ghost { use Rattle.base.specs.Float64 as f64s };
 
 /// How many operations have a function value (`b.OPS`): the intrinsics after them (from 100) have none.
-pub const OPS: u64 = 51;
+pub const OPS: u64 = 54;
 
 /// Operation `k`'s name as Julia prints its function (`b.canon`, #667).
 pub fn canon(k: u64) -> &'static [u8]
@@ -177,6 +179,15 @@ pub fn canon(k: u64) -> &'static [u8]
     }
     if k == 51 {
         return b"repr";
+    }
+    if k == 52 {
+        return b"ncodeunits";
+    }
+    if k == 53 {
+        return b"thisind";
+    }
+    if k == 54 {
+        return b"nextind";
     }
     b""
 }
@@ -470,6 +481,15 @@ pub fn op_of(n: &[u8]) -> u64
     }
     if same(n, b"repr") {
         return 51;
+    }
+    if same(n, b"ncodeunits") {
+        return 52;
+    }
+    if same(n, b"thisind") {
+        return 53;
+    }
+    if same(n, b"nextind") {
+        return 54;
     }
     if same(n, b"add_float") {
         return 100;
@@ -983,7 +1003,150 @@ fn text_refusing(name: &[u8], vs: &[Value]) -> bool
 {
     let o = op_of(name);
     let reads = (o == 15) | (o == 16) | (o == 21) | (o == 22) | (o == 25) | (o == 26) | (o == 31) | (o == 50) | (o == 51);
-    !(reads | concat_call(o, vs)) & texts_in(vs)
+    !(reads | concat_call(o, vs) | text_shape(o, vs)) & texts_in(vs)
+}
+
+/// Whether a call reads a string by its bytes (`b.text_shape`, #744): `length`, `ncodeunits`, `iterate`,
+/// `lastindex` and `firstindex` of a `String`, `getindex`, `iterate`, `thisind` and `nextind` of one and an
+/// `Int64`, `length` and `ncodeunits` of a `Char`.
+fn text_shape(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ b.text_shape o vs.now }
+{
+    if vs.len() == 1 {
+        return match &vs[0] {
+            Value::Str(_) => (o == 32) | (o == 39) | (o == 40) | (o == 41) | (o == 52),
+            Value::Char(_) => (o == 32) | (o == 52),
+            _ => false,
+        };
+    }
+    if vs.len() == 2 {
+        return match &vs[0] {
+            Value::Str(_) => match &vs[1] {
+                Value::Int(_) => (o == 33) | (o == 39) | (o == 53) | (o == 54),
+                _ => false,
+            },
+            _ => false,
+        };
+    }
+    false
+}
+
+/// Index `k` of a string, out of bounds (`b.str_bounds`).
+fn str_bounds(bs: &[u8], k: u64) -> Outcome
+    ensures { result ≡ b.str_bounds bs.now k }
+{
+    Outcome::Thrown(Exception::BoundsError(string(bs.to_vec()), one_word(k)))
+}
+
+/// `s[k]` (`b.str_index`): at a continuation byte that a lead owns, not supported yet.
+fn str_index(bs: &[u8], k: u64) -> Outcome
+    ensures { result ≡ b.str_index bs.now k }
+{
+    if !text::inbounds(bs, k) {
+        return str_bounds(bs, k);
+    }
+    match text::getindex_in(bs, k) {
+        Some(u) => Outcome::Ok(Value::Char(u)),
+        None => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `iterate(s, k)` (`b.str_iterate`).
+fn str_iterate(bs: &[u8], k: u64) -> Outcome
+    ensures { result ≡ b.str_iterate bs.now k }
+{
+    if !text::inbounds(bs, k) {
+        return Outcome::Ok(Value::Nothing);
+    }
+    let (u, next) = text::iterate_in(bs, k);
+    let mut pair: Vec<Value> = Vec::new();
+    pair.push(Value::Char(u));
+    pair.push(Value::Int(next));
+    Outcome::Ok(Value::Tuple(pair))
+}
+
+/// `thisind(s, k)` (`b.str_thisind`).
+fn str_thisind(bs: &[u8], k: u64) -> Outcome
+    ensures { result ≡ b.str_thisind bs.now k }
+{
+    if k == 0 {
+        return Outcome::Ok(Value::Int(0));
+    }
+    if k == bs.len() as u64 + 1 {
+        return Outcome::Ok(Value::Int(k));
+    }
+    if !text::inbounds(bs, k) {
+        return str_bounds(bs, k);
+    }
+    Outcome::Ok(Value::Int(text::thisind_in(bs, k)))
+}
+
+/// `nextind(s, k)` (`b.str_nextind`).
+fn str_nextind(bs: &[u8], k: u64) -> Outcome
+    ensures { result ≡ b.str_nextind bs.now k }
+{
+    if k == 0 {
+        return Outcome::Ok(Value::Int(1));
+    }
+    if !text::inbounds(bs, k) {
+        return str_bounds(bs, k);
+    }
+    Outcome::Ok(Value::Int(text::nextind_in(bs, k)))
+}
+
+/// A call that reads a string by its bytes (`b.text_call`).
+fn text_call(o: u64, vs: &[Value]) -> Outcome
+    ensures { result ≡ b.text_call o vs.now }
+{
+    if vs.len() == 1 {
+        return match &vs[0] {
+            Value::Str(bs) => {
+                if o == 32 {
+                    return Outcome::Ok(Value::Int(char_count(bs) as u64));
+                }
+                if o == 39 {
+                    return str_iterate(bs, 1);
+                }
+                if o == 40 {
+                    return Outcome::Ok(Value::Int(text::last_index(bs)));
+                }
+                if o == 41 {
+                    return Outcome::Ok(Value::Int(1));
+                }
+                Outcome::Ok(Value::Int(bs.len() as u64))
+            }
+            Value::Char(c) => {
+                if o == 32 {
+                    return Outcome::Ok(Value::Int(1));
+                }
+                let mut bytes: Vec<u8> = Vec::new();
+                print::print_char(&mut bytes, *c);
+                Outcome::Ok(Value::Int(bytes.len() as u64))
+            }
+            _ => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
+    if vs.len() == 2 {
+        return match &vs[0] {
+            Value::Str(bs) => match &vs[1] {
+                Value::Int(k) => {
+                    if o == 33 {
+                        return str_index(bs, *k);
+                    }
+                    if o == 39 {
+                        return str_iterate(bs, *k);
+                    }
+                    if o == 53 {
+                        return str_thisind(bs, *k);
+                    }
+                    str_nextind(bs, *k)
+                }
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            _ => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
+    Outcome::Thrown(Exception::Unsupported)
 }
 
 /// `string(xs...)` (`b.string_of`, #744): what `print` writes of each, as a string; of a mutable
@@ -2027,6 +2190,12 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
         let mut out: Vec<u8> = Vec::new();
         print_all(&mut out, vs);
         return Outcome::Ok(string(out));
+    }
+    if text_shape(o, vs) {
+        return text_call(o, vs);
+    }
+    if (52 <= o) & (o <= 54) {
+        return Outcome::Thrown(Exception::Unsupported);
     }
     if o == 31 {
         return Outcome::Ok(Value::Tuple(vs.to_vec()));
