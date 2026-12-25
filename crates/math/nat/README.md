@@ -34,7 +34,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
   | `add`, `mul`, `pow(e)` | `self + other`, `self * other`, `self ^ e` |
   | `sub` | `self - other`, which requires `other ≤ self` |
   | `mul_small_add(f, t)` | `self * f + t`, for a word `f` and `t` |
-  | `divrem(d)`, `divrem_small(d)` | `(self / d, self % d)`, which requires `0 < d` |
+  | `divrem(d)`, `divrem_small(d)` | `(self / d, self % d)`, which requires `0 < d`. `divrem` is long division a word at a time, normalized as in Knuth's algorithm D (#122) |
   | `gcd` | `gcd self other` |
   | `isqrt` | `specs.root self`: the `r` with `r * r ≤ self < (r + 1) * (r + 1)` |
 
