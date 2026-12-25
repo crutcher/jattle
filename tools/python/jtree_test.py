@@ -101,6 +101,57 @@ class SourceTest(unittest.TestCase):
         rng = Node("call-i", (L("x"), L(":"), L("y")))
         self.assertEqual(self.src(Node("?", (L("a"), rng, L("b")))), "a ? (x : y) : b")
 
+    def test_pairs_bind_below_every_other_operator(self):
+        self.prints(("(call-i (call-i a => b) < c)", "(a => b) < c"), ("(call-i a => (|| b c))", "a => b || c"),
+                    ("(call-i (call-i a => b) => c)", "(a => b) => c"), ("(|| z (call-i a => b))", "z || (a => b)"),
+                    ("(? (call-i a => b) y z)", "(a => b) ? y : z"),
+                    # A `?` before `=>` would take the pair into its last branch.
+                    ("(call-i (? a b c) => d)", "(a ? b : c) => d"),
+                    ("(if (call-i a => b) (block))", "if (a => b)\nend"),
+                    ("(while (call-i a => b) (block))", "while (a => b)\nend"),
+                    ("(call f (call-i a => b))", "f(a => b)"))
+
+    def test_strings(self):
+        self.prints(('(string x " a")', '"$x a"'), ('(string x "a")', '"$(x)a"'), ('(string x "!")', '"$(x)!"'),
+                    ('(string x "é")', '"$(x)é"'), ('(string x y)', '"$x$y"'), ('(string (call-i a + b))', '"$(a + b)"'),
+                    ('(string (string "a"))', '"$("a")"'), ('(string (= a 1))', '"$(a = 1)"'), ('(string 1)', '"$(1)"'),
+                    # A string on the line before a statement would document it.
+                    ('(toplevel (string "s") q)', '"s"\n\nq\n'), ('(toplevel (toplevel-; a (string x)) q)', 'a; "$x"\n\nq\n'),
+                    ('(block (string "s") q)', 'begin\n    "s"\n\n    q\nend'))
+        # Two texts would be one, an unescaped `$` would interpolate, and a text alone isn't a tree.
+        self.refuses('(string "a" "b")', '(string x "")', '(string "$x")', '(call f "a")', "(string (tuple a b))")
+
+    def test_subtype_forms(self):
+        self.prints(("(<: a b)", "a <: b"), ("(>: a (<: b c))", "a >: (b <: c)"), ("(comparison a <: b <: c)", "a <: b <: c"),
+                    ("(<:-pre a)", "<:a"), ("(call-i (>:-pre a) + b)", ">:a + b"), ("(<:-pre (call-i a ^ b))", "<:a ^ b"),
+                    ("(curly A (<:-pre B))", "A{<:B}"))
+        # `a <: b` reads as `(<: a b)`, `<:a` as `<:-pre` and `&a` as `&`.
+        self.refuses("(call-i a <: b)", "(call-pre <: a)", "(call-pre & a)", "(call <: a b)")
+
+    def test_what_would_join_its_neighbour_is_bracketed(self):
+        self.prints(("(curly (call-i a + b) B)", "(a + b){B}"), ("(ref (if a (block)) 1)", "(if a\nend)[1]"),
+                    ("(call-i (return a) + z)", "(return a) + z"), ("(&& c (return x))", "c && (return x)"),
+                    ("(= x (return y))", "x = return y"), ("(vect (= a (return b)) c)", "[(a = return b), c]"),
+                    ("(call-i (break) + z)", "(break) + z"), ("(call-i (... a) => b)", "(a...) => b"),
+                    ("(call-i a => (... b))", "a => b..."), ("(juxtapose (call-i a + b) x)", "(a + b)x"),
+                    ("(call-i + * b)", "(+) * b"), ("(call f +)", "f(+)"), ("(call-i a => (= b c))", "a => (b = c)"))
+
+    def test_trees_with_no_source(self):
+        # A bare tuple among a list's commas would be more of its items.
+        self.refuses("(vect (tuple a b))", "(curly A (tuple a b))", "(ref a (tuple b c))", "(let (block (tuple a b)) (block))",
+                     "(call-i (= (tuple a b) c) + d)",
+                     # A child too many would be dropped, or read as something else.
+                     "(= a b c)", "(|| a b c)", "(return a b)", "(if a (block) (block) (block))", "(tuple-p a)", "(tuple a)",
+                     # `f() = a` reads as `function-=`, and `x = a` as `=`.
+                     "(= (call f) a)", "(function-= x a)", "(function x (block))",
+                     # `1(z)` and `(&a)b` aren't what they look like, and `for outer in in x` has no end of its name.
+                     "(call 1 z)", "(juxtapose x y)", "(juxtapose (& a) b)", "(for (iteration (in (outer in) x)) (block))",
+                     "(call-i a : b c d)", "(call-i a --> b)", "(op= a < b)", "(call-pre - (... a))")
+        for leaf in (Leaf("end", "Identifier"), Leaf("a b", "Identifier"), Leaf("µ", "Identifier"), Leaf("1.50", "Float"),
+                     Leaf("-0", "Integer"), Leaf("1.0e400", "Float"), Leaf("0x1", "HexInt"), Leaf("x")):
+            with self.subTest(leaf=leaf), self.assertRaises(PrintError):
+                source(leaf)
+
     def test_no_source_for_a_prefix_call_on_a_tuple(self):
         with self.assertRaises(PrintError):
             self.src(Node("call-pre", (self.L("-"), Node("tuple-p", (self.L("a"), self.L("b"))))))
@@ -145,6 +196,20 @@ class SourceTest(unittest.TestCase):
                      '"Doc."\nf(x) = 1\nprintln(f(1))\n'),
                     ('(block (doc (string "D") (= x 1)))', 'begin\n    "D"\n    x = 1\nend'))
         self.refuses('(doc (string "D"))')
+
+    def test_docstrings_and_macro_calls_in_other_places(self):
+        # Only a line of the top level or of a `begin` is documented.
+        self.refuses('(if a (block (doc (string "D") x)))', '(call f (doc (string "D") x))')
+        # A macro call takes all that follows it, and spaces part its arguments.
+        self.prints(("(call-i (macrocall (macro_name m) a) + b)", "(@m a) + b"),
+                    ("(vect (macrocall (macro_name m) a) b)", "[(@m a), b]"),
+                    ("(macrocall (macro_name m) a +)", "@m a (+)"),
+                    ("(macrocall (macro_name m) (macrocall (macro_name m)) b)", "@m (@m) b"),
+                    ("(macrocall (macro_name m) (call-i a + b) (::-pre T))", "@m (a + b) (::T)"))
+        # A bare tuple would take the next argument, only a call has a macro's name, and `outer ::T`
+        # is a declaration of `outer`.
+        self.refuses("(macrocall (macro_name m) (tuple a b) c)", "(macro_name m)", "(macrocall x a)",
+                     "(for (iteration (in (outer (::-pre T)) x)) (block))")
 
     def test_macro_calls(self):
         """Macro calls as JuliaSyntax reads them (#2077): arguments after spaces, or in brackets right after
