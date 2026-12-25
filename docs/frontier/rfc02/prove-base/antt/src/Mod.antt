@@ -1,0 +1,224 @@
+-- `mod(x, y)` for two `Int64`s, for all x and y: `r = rem(x, y); r + ifelse(signbit(r ⊻ y) & (r != 0), y, 0)`
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use bit_xor-div-two-pow
+use native.Int as Z
+from native.Nat use div-add-mod', mod-lt
+from Z use computes, linear, neg_of_nat, of_nat, ℤ
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from base.Image use image, mod_fn
+from base.Kernel use Frame, State, back, came, empty, gives, obj, raised, run, throws
+from base.Run use Returns, and_then, at, calling
+from base.Statements use Mod_right, W, Within, as_int, i64
+from base.Words use add, below_zero, bxor, mag, rem, same_word, slt, up, word
+
+-- ---- the machine
+
+-- the division's two ways out, in the state just before it
+abbrev pub divided : Bool → ℕ → State → State
+divided b r (run (f ∷ fs)) = came image (cond b (throws image.divide_error) (gives (i64 r))) f fs
+divided b r s = s
+-- and the two ways of `ifelse`
+abbrev pub picked : Bool → ℕ → ℕ → State → State
+picked b y z (run (f ∷ fs)) = came image (gives (cond b (i64 y) (i64 z))) f fs
+picked b y z s = s
+
+-- is the remainder corrected? If its sign isn't the divisor's, and it isn't 0
+abbrev pub pick : ℕ → ℕ → Bool
+pick r y = cond (slt 64 (bxor r y) 0) (not (same_word r 0)) false
+
+mod _ (x y : ℕ) (fs : List Frame) where
+  abbrev begin : State
+  begin = calling [ mod_fn, i64 x, i64 y ] fs
+  abbrev divides : ℕ → State
+  divides r = divided false r (at 3 begin)
+
+  splits : at 4 begin ≡ divided (same_word y 0) (rem 64 x y) (at 3 begin)
+  splits = refl
+  picks : (r : ℕ) → at 51 (divides r) ≡ picked (pick r y) y 0 (at 50 (divides r))
+  picks r = refl
+  ends : (r : ℕ) (b : Bool) → at 6 (picked b y 0 (at 50 (divides r))) ≡ back image (i64 (add 64 r (cond b y 0))) fs
+  ends r true = refl
+  ends r false = refl
+  fails : (r : ℕ) → divided true r (at 3 begin) ≡ raised (obj 17 empty)
+  fails r = refl
+
+  -- once the test's answer is known: 4 steps to the exception, 61 to the value
+  zero_throws : same_word y 0 ≡ true → at 4 begin ≡ raised (obj 17 empty)
+  zero_throws e = splits ∙ ap (λ b. divided b (rem 64 x y) (at 3 begin)) e ∙ fails (rem 64 x y)
+
+  runs : same_word y 0 ≡ false
+      → at 61 begin ≡ back image (i64 (add 64 (rem 64 x y) (cond (pick (rem 64 x y) y) y 0))) fs
+  runs e =
+    and_then 4 57 begin (divides (rem 64 x y)) _ (splits ∙ ap (λ b. divided b (rem 64 x y) (at 3 begin)) e)
+      (and_then 51 6 (divides (rem 64 x y)) (picked (pick (rem 64 x y) y) y 0 (at 50 (divides (rem 64 x y)))) _
+        (picks (rem 64 x y)) (ends (rem 64 x y) (pick (rem 64 x y) y)))
+
+-- ---- the arithmetic
+
+abbrev pub H : ℕ
+H = 2 ^ 63
+
+pub side : (a : ℕ) → (a < H) ⊎ (H ≤ a)
+side a = grind
+
+-- the sign of `r ⊻ y` is set if exactly one of the two signs is
+pub unset : (z : ℕ) → z / H ≡ 0 → slt 64 z 0 ≡ false
+unfolding slt up
+unset z e = grind
+pub set : (z : ℕ) → z / H ≡ 1 → slt 64 z 0 ≡ true
+unfolding slt up
+set z e = grind
+
+pub xor_top : (a b p q : ℕ) → a / H ≡ p → b / H ≡ q → bxor a b / H ≡ bit_xor p q
+unfolding bxor
+xor_top a b p q e f = bit_xor-div-two-pow 63 a b ∙ ap (λ m. bit_xor m (b / H)) e ∙ ap (bit_xor p) f
+
+pub pick_zero : (y : ℕ) → pick 0 y ≡ false
+unfolding same_word
+pick_zero y = go (slt 64 (bxor 0 y) 0)
+  where
+    go : (b : Bool) → cond b (not (same_word 0 0)) false ≡ false
+    go true = refl
+    go false = refl
+pub pick_same : (r y p : ℕ) → r / H ≡ p → y / H ≡ p → bit_xor p p ≡ 0 → pick r y ≡ false
+pick_same r y p e f g = ap (λ b. cond b (not (same_word r 0)) false) (unset _ (xor_top r y p p e f ∙ g))
+pub pick_other : (r y p q : ℕ) → r / H ≡ p → y / H ≡ q → bit_xor p q ≡ 1 → 0 < r → pick r y ≡ true
+unfolding same_word
+pick_other r y p q e f g pos =
+  ap (λ b. cond b (not (same_word r 0)) false) (set _ (xor_top r y p q e f ∙ g)) ∙ (grind)
+
+-- what the bits stand for
+pub mag_low : (a : ℕ) → a < H → mag 64 a ≡ a
+unfolding mag below_zero
+mag_low a h = grind
+pub mag_high : (a : ℕ) → H ≤ a → mag 64 a ≡ W - a
+unfolding mag below_zero
+mag_high a h = grind
+pub int_low : (a : ℕ) → a < H → as_int a ≡ of_nat a
+unfolding as_int mag below_zero
+int_low a h = grind
+pub int_high : (a n : ℕ) → 0 < n → n ≤ H → a + n ≡ W → as_int a ≡ neg_of_nat n
+unfolding as_int mag below_zero
+int_high a n p h e = grind
+
+pub sign_low : (a : ℕ) → a < H → below_zero 64 a ≡ false
+unfolding below_zero
+sign_low a h = grind
+pub sign_high : (a : ℕ) → H ≤ a → below_zero 64 a ≡ true
+unfolding below_zero
+sign_high a h = grind
+
+pub rem_low : (x y m : ℕ) → x < H → mag 64 x % mag 64 y ≡ m → m < W → rem 64 x y ≡ m
+unfolding rem word
+rem_low x y m h e lt = ap (λ b. word 64 b (mag 64 x % mag 64 y)) (sign_low x h) ∙ ap (λ n. n % W) e ∙ (grind)
+pub rem_high : (x y m : ℕ) → H ≤ x → mag 64 x % mag 64 y ≡ m → rem 64 x y ≡ (W - m % W) % W
+unfolding rem word
+rem_high x y m h e = ap (λ b. word 64 b (mag 64 x % mag 64 y)) (sign_high x h) ∙ ap (λ n. (W - n % W) % W) e
+
+-- what the code computes
+unfoldable pub result : ℕ → ℕ → ℕ
+result x y = add 64 (rem 64 x y) (cond (pick (rem 64 x y) y) y 0)
+
+pub plain : (x y r : ℕ) → rem 64 x y ≡ r → pick r y ≡ false → r < W → result x y ≡ r
+unfolding result add
+plain x y r e p h = ap (λ r'. add 64 r' (cond (pick r' y) y 0)) e ∙ ap (λ b. add 64 r (cond b y 0)) p ∙ (grind)
+pub corrected : (x y r c : ℕ) → rem 64 x y ≡ r → pick r y ≡ true → (r + y) % W ≡ c → result x y ≡ c
+unfolding result add
+corrected x y r c e p h = ap (λ r'. add 64 r' (cond (pick r' y) y 0)) e ∙ ap (λ b. add 64 r (cond b y 0)) p ∙ h
+
+abbrev pub Good : ℕ → ℕ → ℕ → Type 0
+Good x y c = (c < W) × (q : ℤ) × (as_int x ≡ q Z.* as_int y Z.+ as_int c) × Within (as_int c) (as_int y)
+
+-- the claim, once the three integers and the quotient are named
+pub good : (x y c : ℕ) (q xi yi ci : ℤ) → result x y ≡ c → c < W → as_int x ≡ xi → as_int y ≡ yi → as_int c ≡ ci
+    → xi ≡ q Z.* yi Z.+ ci → Within ci yi → Good x y (result x y)
+good x y c q xi yi ci e h ex ey ec eq w =
+  subst (Good x y) (sym e) (h, q, ex ∙ eq ∙ ap (λ t. q Z.* t Z.+ ci) (sym ey) ∙ ap (λ t. q Z.* as_int y Z.+ t) (sym ec),
+    subst (λ t. Within t (as_int y)) (sym ec) (subst (Within ci) (sym ey) w))
+
+-- |x| = k * |y| + m with m < |y|, by the signs of x and y, and by whether m is 0
+pub pos_pos : (x y k m : ℕ) → x < H → y < H → mag 64 x % mag 64 y ≡ m → x ≡ k * y + m → m < y → Good x y (result x y)
+unfolding computes
+pos_pos x y k m hx hy e d lt =
+  good x y m (of_nat k) (of_nat x) (of_nat y) (of_nat m)
+    (plain x y m (rem_low x y m hx e (omega)) (pick_same m y 0 (grind) (grind) refl) (omega)) (omega)
+    (int_low x hx) (int_low y hy) (int_low m (omega)) (omega linear) (inl (omega linear, omega linear))
+
+pub pos_neg : (x y k m n : ℕ) → x < H → 0 < n → n ≤ H → y + n ≡ W → mag 64 x % mag 64 y ≡ m → x ≡ k * n + m → m < n → Good x y (result x y)
+unfolding computes
+pos_neg x y k zero n hx pos hn hy e d lt =
+  good x y 0 (neg_of_nat k) (of_nat x) (neg_of_nat n) (of_nat 0)
+    (plain x y 0 (rem_low x y 0 hx e (omega)) (pick_zero y) (omega)) (omega)
+    (int_low x hx) (int_high y n pos hn hy) (int_low 0 (omega)) (omega linear) (inr (omega linear, omega linear))
+pos_neg x y k (suc m) n hx pos hn hy e d lt =
+  good x y (suc m + y) (neg_of_nat (suc k)) (of_nat x) (neg_of_nat n) (neg_of_nat (n - suc m))
+    (corrected x y (suc m) (suc m + y) (rem_low x y (suc m) hx e (omega)) (pick_other (suc m) y 0 1 (grind) (grind) refl (omega)) (grind)) (omega)
+    (int_low x hx) (int_high y n pos hn hy) (int_high (suc m + y) (n - suc m) (omega) (omega) (omega)) (omega linear) (inr (omega linear, omega linear))
+
+pub neg_pos : (x y k m n : ℕ) → 0 < n → n ≤ H → x + n ≡ W → y < H → mag 64 x % mag 64 y ≡ m → n ≡ k * y + m → m < y → Good x y (result x y)
+unfolding computes
+neg_pos x y k zero n pos hn hx hy e d lt =
+  good x y 0 (neg_of_nat k) (neg_of_nat n) (of_nat y) (of_nat 0)
+    (plain x y 0 (rem_high x y 0 (omega) e) (pick_zero y) (omega)) (omega)
+    (int_high x n pos hn hx) (int_low y hy) (int_low 0 (omega)) (omega linear) (inl (omega linear, omega linear))
+neg_pos x y k (suc m) n pos hn hx hy e d lt =
+  good x y (y - suc m) (neg_of_nat (suc k)) (neg_of_nat n) (of_nat y) (of_nat (y - suc m))
+    (corrected x y (W - suc m) (y - suc m) (rem_high x y (suc m) (omega) e ∙ (grind)) (pick_other (W - suc m) y 1 0 (grind) (grind) refl (omega)) (grind)) (omega)
+    (int_high x n pos hn hx) (int_low y hy) (int_low (y - suc m) (omega)) (omega linear) (inl (omega linear, omega linear))
+
+pub neg_neg : (x y k m n l : ℕ) → 0 < n → n ≤ H → x + n ≡ W → 0 < l → l ≤ H → y + l ≡ W
+    → mag 64 x % mag 64 y ≡ m → n ≡ k * l + m → m < l → Good x y (result x y)
+unfolding computes
+neg_neg x y k zero n l pos hn hx pol hl hy e d lt =
+  good x y 0 (of_nat k) (neg_of_nat n) (neg_of_nat l) (of_nat 0)
+    (plain x y 0 (rem_high x y 0 (omega) e) (pick_zero y) (omega)) (omega)
+    (int_high x n pos hn hx) (int_high y l pol hl hy) (int_low 0 (omega)) (omega linear) (inr (omega linear, omega linear))
+neg_neg x y k (suc m) n l pos hn hx pol hl hy e d lt =
+  good x y (W - suc m) (of_nat k) (neg_of_nat n) (neg_of_nat l) (neg_of_nat (suc m))
+    (plain x y (W - suc m) (rem_high x y (suc m) (omega) e ∙ (grind)) (pick_same (W - suc m) y 1 (grind) (grind) refl) (omega)) (omega)
+    (int_high x n pos hn hx) (int_high y l pol hl hy) (int_high (W - suc m) (suc m) (omega) (omega) (omega)) (omega linear) (inr (omega linear, omega linear))
+
+-- X = X / Y * Y + X % Y, for X and Y the numbers without their signs
+pub parted : (a b x' y' : ℕ) → a ≡ x' → b ≡ y' → 0 < y' → (x' ≡ a / b * y' + a % b) × (a % b < y')
+parted a b x' y' e f pos =
+  (sym e ∙ sym (div-add-mod' a b) ∙ ap (λ t. a / b * t + a % b) f,
+    subst (λ t. a % b < t) f (mod-lt a (subst (λ t. 0 < t) (sym f) pos)))
+
+pub correct : (x y : ℕ) → x < W → y < W → 0 < y → Good x y (result x y)
+correct x y hx hy pos = go (side x) (side y)
+  where
+    go : (x < H) ⊎ (H ≤ x) → (y < H) ⊎ (H ≤ y) → Good x y (result x y)
+    go (inl a) (inl b) =
+      let p = parted (mag 64 x) (mag 64 y) x y (mag_low x a) (mag_low y b) pos in
+      pos_pos x y (mag 64 x / mag 64 y) (mag 64 x % mag 64 y) a b refl p.0 p.1
+    go (inl a) (inr b) =
+      let p = parted (mag 64 x) (mag 64 y) x (W - y) (mag_low x a) (mag_high y b) (omega) in
+      pos_neg x y (mag 64 x / mag 64 y) (mag 64 x % mag 64 y) (W - y) a (omega) (omega) (omega) refl p.0 p.1
+    go (inr a) (inl b) =
+      let p = parted (mag 64 x) (mag 64 y) (W - x) y (mag_high x a) (mag_low y b) pos in
+      neg_pos x y (mag 64 x / mag 64 y) (mag 64 x % mag 64 y) (W - x) (omega) (omega) (omega) b refl p.0 p.1
+    go (inr a) (inr b) =
+      let p = parted (mag 64 x) (mag 64 y) (W - x) (W - y) (mag_high x a) (mag_high y b) (omega) in
+      neg_neg x y (mag 64 x / mag 64 y) (mag 64 x % mag 64 y) (W - x) (W - y) (omega) (omega) (omega) (omega) (omega) (omega) refl p.0 p.1
+
+-- ---- both parts
+
+pub is_zero : (y : ℕ) → y ≡ 0 → same_word y 0 ≡ true
+unfolding same_word
+is_zero y e = grind
+pub isn't_zero : (y : ℕ) → 0 < y → same_word y 0 ≡ false
+unfolding same_word
+isn't_zero y h = grind
+
+pub returns : (x y : ℕ) → 0 < y → Returns [ mod_fn, i64 x, i64 y ] (i64 (result x y))
+unfolding result
+returns x y h fs = (61, runs x y fs (isn't_zero y h))
+
+-- **For all x and y, Julia's own `mod` is right, and by 0 it throws a `DivideError`.**
+pub mod_right : Mod_right
+mod_right x y hx hy =
+  (λ e fs. (4, empty, zero_throws x y fs (is_zero y e)),
+    λ pos. let g = correct x y hx hy pos in (result x y, g.0, returns x y pos, g.1, g.2, g.3))

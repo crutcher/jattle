@@ -1,0 +1,510 @@
+-- `powermod(x, p, m)` of Julia's Base for p ≥ 0. Two loops of square and multiply, one with products of 128 bits, one (for |m| < 2^32 and
+-- p > 16) with a multiplier instead of a division, which a third loop finds first
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from base.Cuts use Ends, Round, after, ends_after, loops, prune
+from base.Fast use fast
+from base.Gcd use ashr_small, flip_self, mag_top, mag_zero, slt_small, slt_zero
+from base.Image use powermod_fn
+from base.Kernel use State, done, empty, obj, raised
+from base.Lcm use leb_no
+from base.Logic use Goes, here, throw_of, value_of, via
+from base.Magic use D, Enough, Half, Kept, Other, down1, down2, nc_is, nc_of, off_more, off_same, on_less, on_same, products_fit, q1_small, q2_small, up1, up2
+from base.MagicRest use rest_by, rest_is
+from base.Mod use H, correct, int_low, mag_high, mag_low, parted, result, side
+from base.Power use pow_one
+from base.PowermodNum use Rests, Right, start_base, base_is, even_turn, odd_turn, power_rests, reduced, right_minus, right_none, right_plus
+from base.PowermodSteps use S, asks, based, by_minus_one, by_one, down_down_less, down_down_more, down_down_rest, down_down_same, down_up_less, down_up_more, down_up_rest, down_up_same, few, half, legal, lowest, many, not_legal, quick_end_0, quick_end_minus, quick_end_plus, quick_even, quick_loop, quick_mid, quick_odd, quick_on, rests_0, rests_0_few, rests_0_many, seek, sized, sized_throws, to_based, to_seek, to_sized, up_down_less, up_down_more, up_down_rest, up_down_same, up_up_less, up_up_more, up_up_rest, up_up_same, wide_end_0, wide_end_minus, wide_end_plus, wide_even, wide_loop, wide_odd, zero_power, zero_throws
+from base.Run use Returns, Throws
+from base.Statements use W, Within, as_int, i64
+from base.Statements2 use Powermod_right, power
+from base.Words use add, ashr, bxor, cut, flipsign, lshr, mag, mul, neg, same_word, shl, sle, slt, sub, ult
+use native.Int as Z
+from Z use of_nat, ℤ
+from native.Bits use bit_and-two-pow-sub-one, bit_xor_self
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from native.Nat use mod-eq_of_lt, mod-lt, mul-le-mul, mul-one, one-mul, pow-add, pow-le-pow_right, pow-suc, pow-zero, mul-zero, zero-mod, two-pow-succ, mul-le-mul_right
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The words of a turn
+half_is : (p : ℕ) → p < H → half p ≡ p / 2
+half_is p h = ap (λ b. cond b (ashr 64 p 1) (shl 64 p (neg 64 1))) one_up ∙ ashr_small p 1 h omega
+  where
+    one_up : sle 64 0 1 ≡ true
+    one_up = unfold sle in refl
+no_zero : (n : ℕ) → (n ≡ 0 → ⊥) → eqb n 0 ≡ false
+no_zero n h = grind
+low_bit : (p : ℕ) → bit_and p 1 ≡ p % 2
+low_bit p = bit_and-two-pow-sub-one 1 p
+is_odd : (p : ℕ) → p % 2 ≡ 1 → not (eqb (bit_and p 1) 0) ≡ true
+is_odd p e = rw (low_bit p, e) refl
+is_even : (p : ℕ) → p % 2 ≡ 0 → not (eqb (bit_and p 1) 0) ≡ false
+is_even p e = rw (low_bit p, e) refl
+-- a product of 128 bits, modulo n, fits a word
+wide : (n a b : ℕ) → 0 < n → n ≤ H → a < n → b < n → (mul 128 a b % n ≡ a * b % n) × (cut 64 (a * b % n) ≡ a * b % n)
+unfolding mul cut
+wide n a b p h ha hb = (ap (λ z. z % n) (small_ (a * b) (omega (mul-le-mul (le a ha) (le b hb)))), small' (a * b % n) (mod-lt (a * b) p))
+  where
+    le : (a : ℕ) → a < n → a ≤ H
+    le a l = omega
+    small_ : (z : ℕ) → z ≤ H * H → z % 2 ^ 128 ≡ z
+    small_ z l = omega
+    small' : (z : ℕ) → z < n → z % 2 ^ 64 ≡ z
+    small' z l = omega
+no_sign : (r : ℕ) → r < H → slt 64 r (bxor r r) ≡ false
+unfolding bxor
+no_sign r h = rw (bit_xor_self r) (slt_zero r (omega h) ∙ leb_no r h)
+
+-- ---- What a run must end with, and the last tests: is the rest 0, and is m above 0?
+abbrev Good : ℕ → ℕ → ℕ → State → Type 0
+Good x p m e = (r : ℕ) × (e ≡ done (i64 r)) × Right x p m r
+-- the rest t of |m| that the loops come to
+abbrev Aim : ℕ → ℕ → ℕ → ℕ → Type 0
+Aim x p m t = (t < mag 64 m) × Rests (power (as_int x) p) (mag 64 m) t
+ended : {s : State} (x p m r k : ℕ) → fast k s ≡ done (i64 r) → Right x p m r → Ends (Good x p m) s
+ended x p m r k e g = (done (i64 r), tt, via k (done (i64 r)) e here, (r, refl, g))
+closing : (s : State) (x p m t j k l : ℕ) → 0 < m → m < W → Aim x p m t
+  → (eqb t 0 ≡ true → fast j s ≡ done (i64 t)) → (eqb t 0 ≡ false → slt 64 0 m ≡ true → fast k s ≡ done (i64 t))
+  → (eqb t 0 ≡ false → slt 64 0 m ≡ false → fast l s ≡ done (i64 (add 64 t m))) → Ends (Good x p m) s
+closing s x p m t j k l pm hm (lt, r) f g h = go (side m) (ℕ_discrete t 0)
+  where
+    go : (m < H) ⊎ (H ≤ m) → Dec (t ≡ 0) → Ends (Good x p m) s
+    go (inl a) d =
+      let R : Right x p m t = right_plus x p m t a (subst (λ n. t < n) (mag_low m a) lt) (subst (λ n. Rests (power (as_int x) p) n t) (mag_low m a) r) in
+      plus d R
+      where
+        plus : Dec (t ≡ 0) → Right x p m t → Ends (Good x p m) s
+        plus (yes z) R = ended x p m t j (f (ap (λ n. eqb n 0) z)) R
+        plus (no n) R = ended x p m t k (g (no_zero t n) (slt_small 0 m omega a ∙ grind)) R
+    go (inr a) (yes z) = ended x p m t j (f (ap (λ n. eqb n 0) z))
+      (subst (Right x p m) (sym z) (right_none x p m a hm (subst (λ n. Rests (power (as_int x) p) n 0) (mag_high m a) (subst (Rests (power (as_int x) p) (mag 64 m)) z r))))
+    go (inr a) (no n) = ended x p m (add 64 t m) l (h (no_zero t n) (unfold slt base.Words.up in grind))
+      (right_minus x p m t a hm (omega n) (subst (λ n. t < n) (mag_high m a) lt) (subst (λ n. Rests (power (as_int x) p) n t) (mag_high m a) r))
+
+-- ---- Square and multiply: r * b^e rests as t, modulo n
+record I (n t : ℕ) : Type 0 where
+  b : ℕ
+  r : ℕ
+  e : ℕ
+  hb : b < n
+  hr : r < n
+  pe : 0 < e
+  he : e < H
+  same : r * b ^ e % n ≡ t
+halves : (e : ℕ) → 0 < e → (e / 2 ≡ 0 → ⊥) → (0 < e / 2) × (e / 2 < e)
+halves e p h = (omega h, omega p)
+last_odd : (n r b e : ℕ) → e % 2 ≡ 1 → e / 2 ≡ 0 → r * b ^ e % n ≡ r * b % n
+last_odd n r b e o z = ap (λ k. r * b ^ k % n) (let k : e ≡ 1 = omega (o, z) in k) ∙ ap (λ k. r * k % n) (pow_one b)
+even_on : (e : ℕ) → 0 < e → e % 2 ≡ 0 → e / 2 ≡ 0 → ⊥
+even_on e p o z = omega (p, o, z)
+odd_from : (e : ℕ) → (e % 2 ≡ 0 → ⊥) → e % 2 ≡ 1
+odd_from e h = omega h
+
+in_reach : (i : ℕ) → i < 96 → slt 64 (add 64 i 1) (mul 64 2 64) ≡ true
+in_reach i h =
+  let a : add 64 i 1 ≡ suc i = unfold add in omega h in
+  let b : mul 64 2 64 ≡ 128 = unfold mul in refl in
+  rw (a, b) (slt_small (suc i) 128 (omega h) omega ∙ grind)
+
+mod _ (x p m t n : ℕ) (pm : 0 < m) (hm : m < W) (pn : 2 ≤ n) (hn : n ≤ H) (en : n ≡ mag 64 m) (aim : Aim x p m t) where
+  -- ---- with products of 128 bits
+  abbrev Fine : State → Type 0
+  Fine s = Ends (Good x p m) s
+  abbrev wide_head : I n t → State
+  wide_head i = wide_loop i.b i.r i.e m n
+  nz : eqb n 0 ≡ false
+  nz = no_zero n (λ z. omega (z, pn))
+  cuts : (a b : ℕ) → a < n → b < n → (cut 64 (mul 128 a b % n) ≡ a * b % n) × (eqb (mul 128 a b % n) (cut 64 (mul 128 a b % n)) ≡ true)
+  cuts a b ha hb =
+    let (e, f) = wide n a b (omega pn) hn ha hb in
+    (ap (cut 64) e ∙ f, rw (e, f) (same_eqb (a * b % n)))
+    where
+      same_eqb : (z : ℕ) → eqb z z ≡ true
+      same_eqb z = grind
+  wide_round : (i : I n t) → Round wide_head (λ i. i.e) (λ i. Good x p m) i
+  wide_round i = go (ℕ_discrete (i.e % 2) 0) (ℕ_discrete (i.e / 2) 0)
+    where
+      hh : half i.e ≡ i.e / 2
+      hh = half_is i.e i.he
+      sq : (cut 64 (mul 128 i.b i.b % n) ≡ i.b * i.b % n) × (eqb (mul 128 i.b i.b % n) (cut 64 (mul 128 i.b i.b % n)) ≡ true)
+      sq = cuts i.b i.b i.hb i.hb
+      pr : (cut 64 (mul 128 i.r i.b % n) ≡ i.r * i.b % n) × (eqb (mul 128 i.r i.b % n) (cut 64 (mul 128 i.r i.b % n)) ≡ true)
+      pr = cuts i.r i.b i.hr i.hb
+      more : (i.e / 2 ≡ 0 → ⊥) → eqb (half i.e) 0 ≡ false
+      more h = ap (λ z. eqb z 0) hh ∙ no_zero (i.e / 2) h
+      go : Dec (i.e % 2 ≡ 0) → Dec (i.e / 2 ≡ 0) → Round wide_head (λ i. i.e) (λ i. Good x p m) i
+      go (yes o) (yes z) = absurd (even_on i.e i.pe o z)
+      go (yes o) (no h) = inr (464, [ ([ 4, 8, 9, 10, 17 ], []) ],
+        record { b = i.b * i.b % n; r = i.r; e = i.e / 2; hb = mod-lt (i.b * i.b) (omega pn); hr = i.hr; pe = (halves i.e i.pe h).0; he = omega (i.he, (halves i.e i.pe h).1);
+          same = even_turn n i.r i.b i.e o ∙ i.same },
+        (halves i.e i.pe h).1,
+        wide_even i.b i.r i.e m n (is_even i.e o) (more h) nz sq.1 ∙ rw (sq.0, hh) refl, λ e g. g)
+      go (no o) (no h) = inr (669, [ ([ 4, 8, 9, 10, 17 ], []) ],
+        record { b = i.b * i.b % n; r = i.r * i.b % n; e = i.e / 2; hb = mod-lt (i.b * i.b) (omega pn); hr = mod-lt (i.r * i.b) (omega pn); pe = (halves i.e i.pe h).0; he = omega (i.he, (halves i.e i.pe h).1);
+          same = odd_turn n i.r i.b i.e (odd_from i.e o) ∙ i.same },
+        (halves i.e i.pe h).1,
+        wide_odd i.b i.r i.e m n (is_odd i.e (odd_from i.e o)) nz pr.1 (more h) sq.1 ∙ rw (sq.0, pr.0, hh) refl, λ e g. g)
+      go (no o) (yes z) =
+        let R = cut 64 (mul 128 i.r i.b % n) in
+        let u : R ≡ t = pr.0 ∙ sym (last_odd n i.r i.b i.e (odd_from i.e o) z) ∙ i.same in
+        let hR : R < H = subst (λ z. z < H) (sym u) (omega (aim.0, en, hn)) in
+        let h0 : eqb (half i.e) 0 ≡ true = ap (λ z. eqb z 0) (hh ∙ z) in
+        let od = is_odd i.e (odd_from i.e o) in
+        inl (closing (wide_head i) x p m R 549 557 562 pm hm (subst (Aim x p m) (sym u) aim)
+          (λ e. wide_end_0 i.b i.r i.e m n od nz pr.1 h0 (no_sign R hR) e)
+          (λ e g. wide_end_plus i.b i.r i.e m n od nz pr.1 h0 (no_sign R hR) e g)
+          (λ e g. wide_end_minus i.b i.r i.e m n od nz pr.1 h0 (no_sign R hR) e g))
+  wide_right : (i : I n t) → Fine (wide_head i)
+  wide_right = loops wide_head (λ i. i.e) (λ i. Good x p m) wide_round
+
+  -- ---- with a multiplier. In the middle of a turn r has had its factor, and b and e are still to be changed
+  mod _ (M s : ℕ) (f : Bool) (rests : (a b : ℕ) → a < n → b < n → rest_by n M f s (mul 64 a b) ≡ a * b % n) where
+    record Mid : Type 0 where
+      b : ℕ
+      r : ℕ
+      e : ℕ
+      hb : b < n
+      hr : r < n
+      pe : 0 < e
+      he : e < H
+      same : r * (b * b % n) ^ (e / 2) % n ≡ t
+    abbrev quick_head : I n t ⊎ Mid → State
+    quick_head (inl i) = quick_loop i.b i.r i.e m n M f s
+    quick_head (inr i) = quick_mid i.b i.r i.e m n M f s
+    abbrev quick_size : I n t ⊎ Mid → ℕ
+    quick_size (inl i) = suc (i.e + i.e)
+    quick_size (inr i) = i.e + i.e
+    quick_round : (i : I n t ⊎ Mid) → Round quick_head quick_size (λ i. Good x p m) i
+    quick_round (inl i) = go (ℕ_discrete (i.e % 2) 0)
+      where
+        go : Dec (i.e % 2 ≡ 0) → Round quick_head quick_size (λ i. Good x p m) (inl i)
+        go (yes o) = inr (21, [ ([ 4, 7, 8, 9, 17 ], []) ],
+          inr (record { b = i.b; r = i.r; e = i.e; hb = i.hb; hr = i.hr; pe = i.pe; he = i.he; same = even_turn n i.r i.b i.e o ∙ i.same }),
+          omega, quick_even i.b i.r i.e m n M f s (is_even i.e o), λ e g. g)
+        go (no o) = inr (884, [ ([ 4, 7, 8, 9, 17 ], []) ],
+          inr (record { b = i.b; r = i.r * i.b % n; e = i.e; hb = i.hb; hr = mod-lt (i.r * i.b) (omega pn); pe = i.pe; he = i.he; same = odd_turn n i.r i.b i.e (odd_from i.e o) ∙ i.same }),
+          omega, quick_odd i.b i.r i.e m n M f s (is_odd i.e (odd_from i.e o)) ∙ ap (λ z. quick_mid i.b z i.e m n M f s) (rests i.r i.b i.hr i.hb), λ e g. g)
+    quick_round (inr i) = go (ℕ_discrete (i.e / 2) 0)
+      where
+        hh : half i.e ≡ i.e / 2
+        hh = half_is i.e i.he
+        go : Dec (i.e / 2 ≡ 0) → Round quick_head quick_size (λ i. Good x p m) (inr i)
+        go (no h) = inr (1101, [ ([ 4, 7, 8, 9, 17 ], []) ],
+          inl (record { b = i.b * i.b % n; r = i.r; e = i.e / 2; hb = mod-lt (i.b * i.b) (omega pn); hr = i.hr; pe = (halves i.e i.pe h).0; he = omega (i.he, (halves i.e i.pe h).1); same = i.same }),
+          omega (i.pe),
+          quick_on i.b i.r i.e m n M f s (ap (λ z. eqb z 0) hh ∙ no_zero (i.e / 2) h) ∙ rw (rests i.b i.b i.hb i.hb, hh) refl, λ e g. g)
+        go (yes z) =
+          let u : i.r ≡ t = sym (mod-eq_of_lt i.hr) ∙ ap (λ k. k % n) (sym (mul-one i.r) ∙ ap (λ k. i.r * k) (sym (pow-zero (i.b * i.b % n)))) ∙ ap (λ k. i.r * (i.b * i.b % n) ^ k % n) (sym z) ∙ i.same in
+          let hR : i.r < H = omega (i.hr, hn) in
+          let h0 : eqb (half i.e) 0 ≡ true = ap (λ z. eqb z 0) (hh ∙ z) in
+          inl (closing (quick_mid i.b i.r i.e m n M f s) x p m i.r 324 332 337 pm hm (subst (Aim x p m) (sym u) aim)
+            (λ e. quick_end_0 i.b i.r i.e m n M f s h0 (no_sign i.r hR) e)
+            (λ e g. quick_end_plus i.b i.r i.e m n M f s h0 (no_sign i.r hR) e g)
+            (λ e g. quick_end_minus i.b i.r i.e m n M f s h0 (no_sign i.r hR) e g))
+    quick_right : (i : I n t) → Fine (quick_loop i.b i.r i.e m n M f s)
+    quick_right i = loops quick_head quick_size (λ i. Good x p m) quick_round (inl i)
+
+  -- ---- the search for the multiplier. P is 2^i; the numbers q2, q1 count n and nc in it
+  mod _ (b p' : ℕ) (hb : b < n) (hp : 0 < p') (hp' : p' < H) (small : n < D) (same : 1 * b ^ p' % n ≡ t) where
+    abbrev nc : ℕ
+    nc = nc_of n
+    record K : Type 0 where
+      r2 : ℕ
+      q2 : ℕ
+      r1 : ℕ
+      q1 : ℕ
+      i : ℕ
+      hi : 63 ≤ i
+      kept : Kept n nc (2 ^ i) q1 r1 q2 r2
+    abbrev seek_head : K → State
+    seek_head k = seek b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false
+    bounds : (nc < W) × (W ≤ nc + n)
+    bounds = nc_is n pn small
+    i_small : (i : ℕ) → 2 ^ i ≤ (n - 1) * W → i < 96
+    i_small i h = go (dec_lt i 96)
+      where
+        go : Dec (i < 96) → i < 96
+        go (yes l) = l
+        go (no g) = absurd (omega (pow-le-pow_right {n = 2} omega {i = 96} {j = i} (omega g), h, small))
+    -- the multiplier found
+    found : (i q r w q1 r1 : ℕ) (f : Bool) → 63 ≤ i → i < 96 → q * n + r + 1 ≡ 2 ^ i + 2 ^ i → r < n → w ≡ q % W → f ≡ leb W (q + 1) → 2 ^ i ≤ (n - 1) * W
+      → Enough n nc (2 ^ i + 2 ^ i) r
+      → Fine (quick_loop b 1 p' m n (add 64 w 1) f (cut 8 (sub 64 (sub 64 (add 64 i 1) 64) (cond f 1 0))))
+    found i q r w q1 r1 f hi hi' e l ew ef le en' =
+      quick_right (add 64 w 1) (cut 8 (sub 64 (sub 64 (add 64 i 1) 64) (cond f 1 0))) f rests
+        (record { b = b; r = 1; e = p'; hb = hb; hr = omega pn; pe = hp; he = hp'; same = same })
+      where
+        ex : ℕ
+        ex = i - 63
+        pe : 2 ^ i + 2 ^ i ≡ W * 2 ^ ex
+        pe = sym (two-pow-succ i) ∙ ap (λ k. 2 ^ k) (let z : suc i ≡ 64 + ex = omega hi in z) ∙ pow-add 2 64 ex
+        q_lt : q + 1 < W + W
+        q_lt = go (dec_lt (q + 1) (W + W))
+          where
+            go : Dec (q + 1 < W + W) → q + 1 < W + W
+            go (yes h) = h
+            go (no h) = absurd (omega (mul-le-mul_right n (big (omega h)), e, le, small, pn))
+              where
+                big : W + W ≤ q + 1 → W + W - 1 ≤ q
+                big h = omega h
+        up_later : f ≡ true → 0 < ex
+        up_later h = go ex refl
+          where
+            go : (z : ℕ) → ex ≡ z → 0 < z
+            go (suc z) _ = omega
+            go zero h0 = absurd (omega (mul-le-mul big pn, e, pe, ap (λ k. W * 2 ^ k) h0))
+              where
+                big : W - 1 ≤ q
+                big = grind (h, ef)
+        shift : (f : Bool) → (f ≡ true → 0 < ex) → cut 8 (sub 64 (sub 64 (add 64 i 1) 64) (cond f 1 0)) ≡ ex - cond f 1 0
+        shift true h = let p = h refl in unfold cut sub add in omega (p, hi, hi')
+        shift false h = unfold cut sub add in omega (hi, hi')
+        rests : (x y : ℕ) → x < n → y < n → rest_by n (add 64 w 1) f (cut 8 (sub 64 (sub 64 (add 64 i 1) 64) (cond f 1 0))) (mul 64 x y) ≡ x * y % n
+        rests x y hx hy =
+          let fit : x * y ≤ nc = products_fit n nc x y small bounds.1 hx hy in
+          let word : mul 64 x y ≡ x * y = unfold mul in mod-eq_of_lt (omega (fit, bounds.0)) in
+          ap (rest_by n (add 64 w 1) f (cut 8 (sub 64 (sub 64 (add 64 i 1) 64) (cond f 1 0)))) word
+          ∙ rest_is n nc ex q r (x * y) (add 64 w 1) (cut 8 (sub 64 (sub 64 (add 64 i 1) 64) (cond f 1 0))) f pn small fit bounds.0 q_lt
+              (ap (λ z. add 64 z 1) ew) ef (shift f up_later) (e ∙ pe, l, subst (λ P. Enough n nc P r) pe en', omega hi')
+
+    abbrev left_by : ℕ → ℕ
+    left_by r = sub 64 (sub 64 n 1) r
+    abbrev next_cut : List (List ℕ × List ℕ)
+    next_cut = [ ([ 1, 2, 7, 8, 9, 10, 11, 12, 14, 15, 16 ], []), ([], []), ([], []), ([ 4, 8, 9, 17 ], []) ]
+    abbrev Search : K → Type 0
+    Search k = Round seek_head (λ k. 200 - k.i) (λ _. Good x p m) k
+    -- both halves are done: on, or out by one of two ways
+    after_turn : (k : K) (r w r1 q1 : ℕ) (f : Bool) (k1 k2 k3 k4 : ℕ) → Half nc (2 ^ k.i + 2 ^ k.i) q1 r1 → Other n (2 ^ k.i + 2 ^ k.i) w r f
+      → (ult q1 (left_by r) ≡ true → prune next_cut (fast k1 (seek_head k)) ≡ seek b p' m n r w r1 q1 (add 64 k.i 1) nc (2 ^ 63 - 1) (2 ^ 63) f)
+      → (ult q1 (left_by r) ≡ false → eqb q1 (left_by r) ≡ true → cond (sle 64 0 0) (eqb r1 0) false ≡ true
+          → prune next_cut (fast k2 (seek_head k)) ≡ seek b p' m n r w r1 q1 (add 64 k.i 1) nc (2 ^ 63 - 1) (2 ^ 63) f)
+      → (ult q1 (left_by r) ≡ false → eqb q1 (left_by r) ≡ false
+          → prune [ ([ 4, 7, 8, 9, 17 ], []) ] (fast k3 (seek_head k)) ≡ quick_loop b 1 p' m n (add 64 w 1) f (cut 8 (sub 64 (sub 64 (add 64 k.i 1) 64) (cond f 1 0))))
+      → (ult q1 (left_by r) ≡ false → eqb q1 (left_by r) ≡ true → cond (sle 64 0 0) (eqb r1 0) false ≡ false
+          → prune [ ([ 4, 7, 8, 9, 17 ], []) ] (fast k4 (seek_head k)) ≡ quick_loop b 1 p' m n (add 64 w 1) f (cut 8 (sub 64 (sub 64 (add 64 k.i 1) 64) (cond f 1 0))))
+      → Search k
+    after_turn k r w r1 q1 f k1 k2 k3 k4 half1 (q, e, l, ew, ef) less same_ more_ rest = go (ult q1 (left_by r)) refl (eqb q1 (left_by r)) refl (eqb r1 0) refl
+      where
+        le : 2 ^ k.i ≤ (n - 1) * W
+        le = k.kept.4
+        i96 : k.i < 96
+        i96 = i_small k.i le
+        z_is : (c : Bool) → cond (sle 64 0 0) c false ≡ c
+        z_is c = ap (λ t. cond t c false) (let s : sle 64 0 0 ≡ true = unfold sle in refl in s)
+        on : (kk : ℕ) → 2 ^ k.i + 2 ^ k.i ≤ (n - 1) * W → prune next_cut (fast kk (seek_head k)) ≡ seek b p' m n r w r1 q1 (add 64 k.i 1) nc (2 ^ 63 - 1) (2 ^ 63) f → Search k
+        on kk le' path =
+          let qs = q2_small n (2 ^ k.i + 2 ^ k.i) q r (omega pn) small e le' in
+          let w0 : w ≡ q = ew ∙ mod-eq_of_lt (omega qs) in
+          let f0 : f ≡ false = ef ∙ no_top q qs in
+          let i0 : add 64 k.i 1 ≡ suc k.i = unfold add in omega i96 in
+          inr (kk, next_cut,
+            record { r2 = r; q2 = q; r1 = r1; q1 = q1; i = suc k.i; hi = omega k.hi;
+              kept = subst (λ P. Kept n nc P q1 r1 q r) (sym (two-pow-succ k.i)) (half1.0, half1.1, e, l, le') },
+            omega i96, path ∙ rw (w0, f0, i0) refl, λ e g. g)
+          where
+            no_top : (q : ℕ) → q + D < W + 1 → leb W (q + 1) ≡ false
+            no_top q h = grind
+        out : (kk : ℕ) → Enough n nc (2 ^ k.i + 2 ^ k.i) r
+          → prune [ ([ 4, 7, 8, 9, 17 ], []) ] (fast kk (seek_head k)) ≡ quick_loop b 1 p' m n (add 64 w 1) f (cut 8 (sub 64 (sub 64 (add 64 k.i 1) 64) (cond f 1 0))) → Search k
+        out kk en' path = inl (ends_after kk [ ([ 4, 7, 8, 9, 17 ], []) ] _ path (found k.i q r w q1 r1 f k.hi i96 e l ew ef le en') (λ e g. g))
+        go : (u : Bool) → ult q1 (left_by r) ≡ u → (v : Bool) → eqb q1 (left_by r) ≡ v → (z : Bool) → eqb r1 0 ≡ z → Search k
+        go true hu v hv z hz = on k1 (on_less n nc (2 ^ k.i + 2 ^ k.i) q1 r1 r bounds.0 small half1 l hu) (less hu)
+        go false hu false hv z hz = out k3 (off_more n nc (2 ^ k.i + 2 ^ k.i) q1 r1 r small half1 l hu hv) (more_ hu hv)
+        go false hu true hv true hz = on k2 (on_same n nc (2 ^ k.i + 2 ^ k.i) q1 r1 r bounds.0 small half1 l hv hz) (same_ hu hv (z_is (eqb r1 0) ∙ hz))
+        go false hu true hv false hz = out k4 (off_same n nc (2 ^ k.i + 2 ^ k.i) q1 r1 r small half1 l hv hz) (rest hu hv (z_is (eqb r1 0) ∙ hz))
+    search : (k : K) → Search k
+    search k = go (not (ult k.r1 (sub 64 nc k.r1))) refl (not (ult (add 64 k.r2 1) (sub 64 n k.r2))) refl
+      where
+        P : ℕ
+        P = 2 ^ k.i
+        lo : ℕ
+        lo = 2 ^ 63
+        hi : ℕ
+        hi = 2 ^ 63 - 1
+        i96 : k.i < 96
+        i96 = i_small k.i k.kept.4
+        short : slt 64 (add 64 k.i 1) (mul 64 2 64) ≡ true
+        short = in_reach k.i i96
+        q1s : k.q1 < 2 ^ 34
+        q1s = q1_small n nc (2 ^ k.i) k.q1 k.r1 bounds.1 small k.kept.0 k.kept.4
+        q2s : k.q2 < W
+        q2s = omega (q2_small n (2 ^ k.i) k.q2 k.r2 (omega pn) small k.kept.2 k.kept.4)
+        h1 : Half nc (2 ^ k.i) k.q1 k.r1
+        h1 = (k.kept.0, k.kept.1)
+        up1' : not (ult k.r1 (sub 64 nc k.r1)) ≡ true → Half nc (2 ^ k.i + 2 ^ k.i) (add 64 (add 64 k.q1 k.q1) 1) (sub 64 (add 64 k.r1 k.r1) nc)
+        up1' = up1 n nc (2 ^ k.i) k.q1 k.r1 bounds.0 q1s h1
+        down1' : not (ult k.r1 (sub 64 nc k.r1)) ≡ false → Half nc (2 ^ k.i + 2 ^ k.i) (add 64 k.q1 k.q1) (add 64 k.r1 k.r1)
+        down1' = down1 n nc (2 ^ k.i) k.q1 k.r1 bounds.0 q1s h1
+        up2' : not (ult (add 64 k.r2 1) (sub 64 n k.r2)) ≡ true → Other n (2 ^ k.i + 2 ^ k.i) (add 64 (add 64 k.q2 k.q2) 1) (sub 64 (add 64 (add 64 k.r2 k.r2) 1) n) (not (ult k.q2 (2 ^ 63 - 1)))
+        up2' = up2 n (2 ^ k.i) k.q2 k.r2 false small q2s k.kept.2 k.kept.3 refl
+        down2' : not (ult (add 64 k.r2 1) (sub 64 n k.r2)) ≡ false → Other n (2 ^ k.i + 2 ^ k.i) (add 64 k.q2 k.q2) (add 64 (add 64 k.r2 k.r2) 1) (not (ult k.q2 (2 ^ 63)))
+        down2' = down2 n (2 ^ k.i) k.q2 k.r2 false small q2s k.kept.2 k.kept.3 refl
+        go : (u : Bool) → not (ult k.r1 (sub 64 nc k.r1)) ≡ u → (v : Bool) → not (ult (add 64 k.r2 1) (sub 64 n k.r2)) ≡ v → Search k
+        go false hu false hv = after_turn k (add 64 (add 64 k.r2 k.r2) 1) (add 64 k.q2 k.q2) (add 64 k.r1 k.r1) (add 64 k.q1 k.q1) (not (ult k.q2 (2 ^ 63))) 265 418 438 585 (down1' hu) (down2' hv)
+          (down_down_less b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short) (down_down_same b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short) (down_down_more b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short) (down_down_rest b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short)
+        go false hu true hv = after_turn k (sub 64 (add 64 (add 64 k.r2 k.r2) 1) n) (add 64 (add 64 k.q2 k.q2) 1) (add 64 k.r1 k.r1) (add 64 k.q1 k.q1) (not (ult k.q2 (2 ^ 63 - 1))) 322 475 495 642 (down1' hu) (up2' hv)
+          (down_up_less b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short) (down_up_same b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short) (down_up_more b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short) (down_up_rest b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short)
+        go true hu false hv = after_turn k (add 64 (add 64 k.r2 k.r2) 1) (add 64 k.q2 k.q2) (sub 64 (add 64 k.r1 k.r1) nc) (add 64 (add 64 k.q1 k.q1) 1) (not (ult k.q2 (2 ^ 63))) 322 475 495 642 (up1' hu) (down2' hv)
+          (up_down_less b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short) (up_down_same b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short) (up_down_more b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short) (up_down_rest b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short)
+        go true hu true hv = after_turn k (sub 64 (add 64 (add 64 k.r2 k.r2) 1) n) (add 64 (add 64 k.q2 k.q2) 1) (sub 64 (add 64 k.r1 k.r1) nc) (add 64 (add 64 k.q1 k.q1) 1) (not (ult k.q2 (2 ^ 63 - 1))) 379 532 552 699 (up1' hu) (up2' hv)
+          (up_up_less b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short) (up_up_same b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short) (up_up_more b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short) (up_up_rest b p' m n k.r2 k.q2 k.r1 k.q1 k.i nc (2 ^ 63 - 1) (2 ^ 63) false hu hv short)
+    sought : (k : K) → Fine (seek_head k)
+    sought = loops seek_head (λ k. 200 - k.i) (λ _. Good x p m) search
+
+-- ---- From the start
+-- |m| is below 2^32, as the code asks it
+legal_is : (n : ℕ) → legal n ≡ not (ltb (2 ^ 32 - 1) n)
+unfolding ult sle shl ashr lshr neg
+legal_is n = refl
+is_legal : (n : ℕ) → legal n ≡ true → n < D
+is_legal n h = let e : not (ltb (2 ^ 32 - 1) n) ≡ true = sym (legal_is n) ∙ h in grind
+zero_is : (c : Bool) → cond (sle 64 0 0) c false ≡ c
+zero_is c = ap (λ t. cond t c false) (let s : sle 64 0 0 ≡ true = unfold sle in refl in s)
+no_power : (n p : ℕ) → 0 < p → 0 ^ p % n ≡ 0
+no_power n zero h = absurd omega
+no_power n (suc p) h = ap (λ z. z % n) (pow-suc 0 p) ∙ ap (λ z. z % n) (mul-zero (0 ^ p)) ∙ zero-mod n
+
+-- the base b and the size n of m are known, and p isn't 0
+from_based : (x p m b n : ℕ) → 0 < m → m < W → 2 ≤ n → n ≤ H → n ≡ mag 64 m → 0 < p → p < H → b < n → Aim x p m (b ^ p % n) → Ends (Good x p m) (based b p m n)
+unfolding nc_of
+from_based x p m b n pm hm pn hn en pp hp hb aim = go (ℕ_discrete b 0) (legal n) refl (slt 64 (mul 64 2 8) p) refl
+  where
+    t : ℕ
+    t = b ^ p % n
+    same : 1 * b ^ p % n ≡ t
+    same = ap (λ z. z % n) (one-mul (b ^ p))
+    i : I n t
+    i = record { b = b; r = 1; e = p; hb = hb; hr = omega pn; pe = pp; he = hp; same = same }
+    none_left : b ≡ 0 → t ≡ 0
+    none_left z = ap (λ z. z ^ p % n) z ∙ no_power n p pp
+    nought : (k : ℕ) → b ≡ 0 → fast k (based b p m n) ≡ done (i64 0) → Ends (Good x p m) (based b p m n)
+    nought k z e = closing (based b p m n) x p m 0 k k k pm hm (subst (Aim x p m) (none_left z) aim) (λ _. e) (λ h. absurd (clash h)) (λ h. absurd (clash h))
+      where
+        clash : eqb 0 0 ≡ false → ⊥
+        clash h = grind
+    is0 : b ≡ 0 → cond (sle 64 0 0) (eqb b 0) false ≡ true
+    is0 z = zero_is (eqb b 0) ∙ ap (λ z. eqb z 0) z
+    not0 : (b : ℕ) → (b ≡ 0 → ⊥) → cond (sle 64 0 0) (eqb b 0) false ≡ false
+    not0 b h = zero_is (eqb b 0) ∙ no_zero b h
+    widely : (k : ℕ) → prune [ ([ 4, 8, 9, 10, 17 ], []) ] (fast k (based b p m n)) ≡ wide_loop b 1 p m n → Ends (Good x p m) (based b p m n)
+    widely k e = ends_after k [ ([ 4, 8, 9, 10, 17 ], []) ] (wide_loop b 1 p m n) e (wide_right x p m t n pm hm pn hn en aim i) (λ e g. g)
+    seeking : (b ≡ 0 → ⊥) → n < D → legal n ≡ true → slt 64 (mul 64 2 8) p ≡ true → Ends (Good x p m) (based b p m n)
+    seeking h small l q =
+      let nn = nc_is n pn small in
+      let lw : lowest ≡ 2 ^ 63 = unfold sle shl lshr sub neg in refl in
+      let hg : sub 64 (2 ^ 63) 1 ≡ 2 ^ 63 - 1 = unfold sub in refl in
+      let c : sub 64 64 1 ≡ 63 = unfold sub in refl in
+      let u = parted (2 ^ 63) (nc_of n) (2 ^ 63) (nc_of n) refl refl (omega (nn, small)) in
+      let v = parted (2 ^ 63 - 1) n (2 ^ 63 - 1) n refl refl (omega pn) in
+      let k : K x p m t n pm hm pn hn en aim b p hb pp hp small same = record {
+        r2 = (2 ^ 63 - 1) % n; q2 = (2 ^ 63 - 1) / n; r1 = 2 ^ 63 % nc_of n; q1 = 2 ^ 63 / nc_of n; i = 63; hi = omega;
+        kept = (sym u.0, u.1, omega v, v.1, omega pn) } in
+      let r2 : sub 64 (2 ^ 63 - 1) (mul 64 ((2 ^ 63 - 1) / n) n) ≡ (2 ^ 63 - 1) % n = rest_word (2 ^ 63 - 1) ((2 ^ 63 - 1) / n) n ((2 ^ 63 - 1) % n) omega v.0 in
+      let r1 : sub 64 (2 ^ 63) (mul 64 (2 ^ 63 / nc_of n) (nc_of n)) ≡ 2 ^ 63 % nc_of n = rest_word (2 ^ 63) (2 ^ 63 / nc_of n) (nc_of n) (2 ^ 63 % nc_of n) omega u.0 in
+      ends_after 673 [ ([ 4, 8, 9, 10, 17 ], []) ] (asks b p m n) (many b p m n l q (not0 b h))
+        (ends_after 729 [ ([ 1, 2, 7, 8, 9, 10, 11, 12, 14, 15, 16 ], []), ([], []), ([], []), ([ 4, 8, 9, 17 ], []) ] (seek_head x p m t n pm hm pn hn en aim b p hb pp hp small same k)
+          (to_seek b p m n (not0 n (λ z. omega (z, pn))) (no_zero (nc_of n) (λ z. omega (z, nn, small))) (no_zero n (λ z. omega (z, pn))) ∙ rw (lw, hg, c, r2, r1) refl)
+          (sought x p m t n pm hm pn hn en aim b p hb pp hp small same k) (λ e g. g)) (λ e g. g)
+      where
+        rest_word : (a q d r : ℕ) → a < W → a ≡ q * d + r → sub 64 a (mul 64 q d) ≡ r
+        rest_word a q d r h e = unfold sub mul in go (q * d) e
+          where
+            go : (z : ℕ) → a ≡ z + r → (a + (W - z % W)) % W ≡ r
+            go z e = omega (h, e)
+    go : Dec (b ≡ 0) → (l : Bool) → legal n ≡ l → (q : Bool) → slt 64 (mul 64 2 8) p ≡ q → Ends (Good x p m) (based b p m n)
+    go (yes z) false l q e = nought 774 z (rests_0 b p m n l (is0 z))
+    go (yes z) true l false e = nought 799 z (rests_0_few b p m n l e (is0 z))
+    go (yes z) true l true e = nought 800 z (rests_0_many b p m n l e (is0 z))
+    go (no h) false l q e = widely 649 (not_legal b p m n l (not0 b h))
+    go (no h) true l false e = widely 674 (few b p m n l e (not0 b h))
+    go (no h) true l true e = seeking h (is_legal n l) l e
+
+by_unit : (x p m : ℕ) → mag 64 m ≡ 1 → Aim x p m 0
+by_unit x p m e = (omega e, subst (λ n. Rests (power (as_int x) p) n 0) (sym e) (all_of (power (as_int x) p)))
+  where
+    all_of : (X : ℤ) → Rests X 1 0
+    all_of X = (X, sym (Z.add-zero (X Z.* of_nat 1) ∙ Z.mul-one X))
+zero_right : (x m : ℕ) → m < W → 0 < m → Right x 0 m (result 1 m)
+zero_right x m hm pm =
+  let (l, q, e, w) = correct 1 m omega hm pm in
+  (l, q, sym (int_low 1 omega) ∙ e, w)
+
+-- p isn't 0, and m is none of 0, 1 and -1: by way of |m| and the base
+from_start : (x p m : ℕ) → x < W → 0 < m → m < W → 0 < p → p < H → eqb m 1 ≡ false → eqb m 18446744073709551615 ≡ false → Ends (Good x p m) (S x p m)
+from_start x p m hx pm hm pp hp h1 h2 =
+  ends_after 139 [ ([ 2, 4, 10, 17 ], []) ] (sized x p m n) (to_sized x p m not_minus not_0 h1 h2)
+    (ends_after 482 [ ([ 4, 8, 9, 10, 17 ], []) ] (based b p m n) (to_based x p m n (no_zero n (λ z. omega (z, two))))
+      (from_based x p m b n pm hm two small en pp hp (base_is x n hx (omega two) small).0
+        (subst (λ k. b ^ p % n < k) en (mod-lt (b ^ p) (omega two)),
+          subst (λ k. Rests (power (as_int x) p) k (b ^ p % n)) en
+            (reduced (power (as_int x) p) n (b ^ p) (omega two) (power_rests (as_int x) n b p (base_is x n hx (omega two) small).1)))) (λ e g. g)) (λ e g. g)
+  where
+    n : ℕ
+    n = flipsign 64 m m
+    b : ℕ
+    b = start_base x n
+    en : n ≡ mag 64 m
+    en = flip_self m hm
+    small : n ≤ H
+    small = omega (en, mag_top m hm)
+    not_minus : slt 64 p 0 ≡ false
+    not_minus = slt_zero p (omega hp) ∙ leb_no p hp
+    not_0 : eqb p 0 ≡ false
+    not_0 = no_zero p (λ z. omega (z, pp))
+    two : 2 ≤ n
+    two = go (side m)
+      where
+        a : m ≡ 1 → ⊥
+        a e = grind
+        c : m ≡ W - 1 → ⊥
+        c e = grind
+        go : (m < H) ⊎ (H ≤ m) → 2 ≤ n
+        go (inl l) = omega (en, mag_low m l, a, pm)
+        go (inr l) = omega (en, mag_high m l, c, hm)
+
+-- **powermod(x, p, m) for p ≥ 0 is x^p minus a multiple of m, with the sign of m and smaller than m; by 0 it throws**
+pub powermod_right : Powermod_right
+powermod_right x p m hx hp hm = (throws, λ pm. gives pm)
+  where
+    not_minus : slt 64 p 0 ≡ false
+    not_minus = slt_zero p (omega hp) ∙ leb_no p hp
+    is0 : (n : ℕ) → n ≡ 0 → eqb n 0 ≡ true
+    is0 n z = grind
+    throws : m ≡ 0 → Throws [ powermod_fn, i64 x, i64 p, i64 m ] 17
+    throws z = throw_of [ powermod_fn, i64 x, i64 p, i64 m ] 17 empty (go (ℕ_discrete p 0))
+      where
+        n0 : eqb (flipsign 64 m m) 0 ≡ true
+        n0 = is0 (flipsign 64 m m) (flip_self m hm ∙ ap (mag 64) z ∙ mag_zero)
+        isn't : (c : ℕ) → 0 < c → eqb m c ≡ false
+        isn't c h = grind
+        go : Dec (p ≡ 0) → Goes (S x p m) (raised (obj 17 empty))
+        go (yes e) = via 29 (raised (obj 17 empty)) (zero_throws x p m not_minus (is0 p e) (is0 m z)) here
+        go (no h) = after 139 [ ([ 2, 4, 10, 17 ], []) ] (sized x p m (flipsign 64 m m)) tt
+          (to_sized x p m not_minus (no_zero p h) (isn't 1 omega) (isn't 18446744073709551615 omega))
+          (via 156 (raised (obj 17 empty)) (sized_throws x p m (flipsign 64 m m) n0) here)
+    Claim : Type 0
+    Claim = (r : ℕ) × (r < W) × (Returns [ powermod_fn, i64 x, i64 p, i64 m ] (i64 r))
+      × (q : ℤ) × (power (as_int x) p ≡ q Z.* as_int m Z.+ as_int r) × Within (as_int r) (as_int m)
+    close : Ends (Good x p m) (S x p m) → Claim
+    close (e, _, g, (r, u, (l, q, f, w))) = (r, l, value_of [ powermod_fn, i64 x, i64 p, i64 m ] (i64 r) (subst (Goes (S x p m)) u g), q, f, w)
+    gives : 0 < m → Claim
+    gives pm = go (ℕ_discrete p 0) (eqb m 1) refl (eqb m 18446744073709551615) refl
+      where
+        nought : (k : ℕ) → mag 64 m ≡ 1 → fast k (S x p m) ≡ done (i64 0) → Claim
+        nought k u e = close (closing (S x p m) x p m 0 k k k pm hm (by_unit x p m u) (λ _. e) (λ h. absurd (clash h)) (λ h. absurd (clash h)))
+          where
+            clash : eqb 0 0 ≡ false → ⊥
+            clash h = grind
+        one_is : eqb m 1 ≡ true → mag 64 m ≡ 1
+        one_is h = let e : m ≡ 1 = grind in ap (mag 64) e ∙ mag_low 1 omega
+        minus_is : eqb m 18446744073709551615 ≡ true → mag 64 m ≡ 1
+        minus_is h = let e : m ≡ W - 1 = grind in ap (mag 64) e ∙ mag_high (W - 1) omega
+        go : Dec (p ≡ 0) → (u : Bool) → eqb m 1 ≡ u → (v : Bool) → eqb m 18446744073709551615 ≡ v → Claim
+        go (yes z) u hu v hv = close (ended x p m (result 1 m) 87 (zero_power x p m not_minus (is0 p z) (no_zero m (λ e. omega (e, pm))) ∙ (unfold result same_word in refl))
+          (subst (λ p. Right x p m (result 1 m)) (sym z) (zero_right x m hm pm)))
+        go (no h) true hu v hv = nought 38 (one_is hu) (by_one x p m not_minus (no_zero p h) hu)
+        go (no h) false hu true hv = nought 43 (minus_is hv) (by_minus_one x p m not_minus (no_zero p h) hu hv)
+        go (no h) false hu false hv = close (from_start x p m hx pm hm (omega h) hp hu hv)

@@ -1,0 +1,261 @@
+-- `gcdx(a, b)` of Julia's Base is right for all inputs. The loop's coefficients may wrap at the last turn: those that are returned don't
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from base.Cuts use Ends, Round, ends_after, loops, prune
+from base.Fast use fast
+from base.Gcd use fine, flip_self, gcd_comm, gcd_zero, same_gcd, mag_pos, mag_top, mag_zero, slt_zero, too_large
+from base.GcdxPaths use from_1, from_2, from_3, from_4, from_5, from_6, from_7, head_208_71, head_208_71_10, head_208_71_11, head_208_71_12, head_208_71_13
+from base.Image use gcdx_fn
+from base.Fld use leaves
+from base.Kernel use State, Val, Vals, bool, done, empty, int, more, nothing, obj, raised, str, tup, ty
+from base.Lcm use leb_no, leb_yes
+from base.Logic use Goes, here, throw_of, value_of, via
+from base.Mod use H, int_high, int_low, mag_high, mag_low, parted, side
+from base.Run use calling
+from base.Signed use Divided, Fits, Stands, divides, mul_lt, rest, stands_mul, stands_sub, sub_lt, value, wrapped
+from base.Statements use W, as_int, i64
+from base.Statements2 use Gcdx_right
+from base.Words use flipsign, mag, mul, neg, quot, quot_leaves, slt, sub
+use native.Int as Z
+from Z use computes, linear, nat_abs, nat_abs-add-le, nat_abs-mul, nat_abs-neg, of_nat, ring_laws, ℤ
+from native.Bool use eqb
+from native.Decide use dec_lt, ℕ_discrete
+from native.Gcd use gcd, gcd-dvd_right
+from native.Nat use dvd-mod_iff, eq-one_of_dvd-one, mod-lt, mul-le-mul_left, mul-le-mul_right
+from std.Bool use false, not, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The numbers. |s1| * |x| + |s0| * |y| never grows: it is |b| at the start. So where |x| is 2 or more, s1 is far inside a word
+size_step : (S0 Q S1 : ℤ) → nat_abs (S0 Z.- Q Z.* S1) ≤ nat_abs S0 + nat_abs Q * nat_abs S1
+size_step S0 Q S1 = subst (λ z. nat_abs (S0 Z.- Q Z.* S1) ≤ nat_abs S0 + z) (nat_abs-neg (Q Z.* S1) ∙ nat_abs-mul Q S1) (nat_abs-add-le S0 (Z.neg (Q Z.* S1)))
+keeps : (s2 s1 s0 q x y r n : ℕ) → s2 ≤ s0 + q * s1 → x ≡ q * y + r → s1 * x + s0 * y ≤ n → s2 * y + s1 * r ≤ n
+keeps s2 s1 s0 q x y r n h e l = omega (mul-le-mul_right y h, ap (λ z. s1 * z) e, l)
+bezout_step : (a b S0 T0 S1 T1 Q x y : ℤ) → S0 Z.* a Z.+ T0 Z.* b ≡ x → S1 Z.* a Z.+ T1 Z.* b ≡ y
+  → (S0 Z.- Q Z.* S1) Z.* a Z.+ (T0 Z.- Q Z.* T1) Z.* b ≡ x Z.- Q Z.* y
+bezout_step a b S0 T0 S1 T1 Q x y e f = rw (sym e, sym f) (simp ring_laws)
+gcd_mod : (x y : ℕ) → gcd y (x % y) ≡ gcd x y
+gcd_mod x y = same_gcd y (x % y) x y (λ k f h. ((dvd-mod_iff k f).0 h, f)) (λ k f h. (h, (dvd-mod_iff k h).1 f))
+under_half : (s y n : ℕ) → s * y ≤ n → n ≤ H → 2 ≤ y → s < H
+under_half s y n h l t = omega (mul-le-mul_left s t, h, l)
+fits_abs : (X : ℤ) → nat_abs X < H → Fits X × Fits (Z.neg X)
+unfolding computes
+fits_abs X h = ((omega linear, omega linear), (omega linear, omega linear))
+stands_neg : (x : ℕ) (X : ℤ) → x ≤ W → Stands x X → Stands (neg 64 x) (Z.neg X)
+unfolding neg computes
+stands_neg x X l (k, e) = wrapped (W - x) (Z.neg X) (of_nat 1 Z.- k, step (W - x) omega)
+  where
+    step : (c : ℕ) → c + x ≡ W → of_nat c ≡ Z.neg X Z.+ (of_nat 1 Z.- k) Z.* of_nat W
+    step c h = omega linear
+no_minus_one : (x y : ℕ) → (mag 64 x ≡ H → mag 64 y ≡ 1 → ⊥) → quot_leaves 64 x y ≡ false
+no_minus_one x y f = leaves x y (λ e h. f (ap (mag 64) h ∙ mag_high H omega) (ap (mag 64) e ∙ mag_high (W - 1) omega))
+zero_size : (y : ℕ) → y < W → mag 64 y ≡ 0 → y ≡ 0
+zero_size zero h e = refl
+zero_size (suc y) h e = absurd (omega (mag_pos (suc y) omega h, e))
+not_zero : (y : ℕ) → (y ≡ 0 → ⊥) → (eqb y 0 ≡ false) × (not (eqb y 0) ≡ true)
+not_zero zero f = absurd (f refl)
+not_zero (suc y) f = (grind, grind)
+
+neg_lt : (x : ℕ) → neg 64 x < W
+unfolding neg
+neg_lt x = mod-lt (W - x) omega
+minus_both : (S T a b x : ℤ) → S Z.* a Z.+ T Z.* b ≡ x → Z.neg S Z.* a Z.+ Z.neg T Z.* b ≡ Z.neg x
+minus_both S T a b x e = rw (sym e) (simp ring_laws)
+flipped_int : (x : ℕ) → H ≤ x → x < W → Z.neg (as_int x) ≡ of_nat (mag 64 x)
+flipped_int x l h = rw (int_high x (W - x) omega omega omega, mag_high x l) (Z.neg-neg (of_nat (W - x)))
+from_left : (a b : ℤ) → a Z.* a ≡ of_nat 1 → a Z.* a Z.+ as_int 0 Z.* b ≡ of_nat 1
+from_left a b e = rw (int_low 0 omega, e) (simp ring_laws)
+from_right : (a b : ℤ) → b Z.* b ≡ of_nat 1 → as_int 0 Z.* a Z.+ b Z.* b ≡ of_nat 1
+from_right a b e = rw (int_low 0 omega, e) (simp ring_laws)
+nothing_left : (a b : ℤ) → as_int 0 Z.* a Z.+ as_int 0 Z.* b ≡ of_nat 0
+nothing_left a b = rw (int_low 0 omega) (simp ring_laws)
+
+-- ---- At the loop's head: the words, the whole numbers that the coefficients stand for, and what the loop keeps
+record I (a b : ℕ) : Type 0 where
+  t1 : ℕ
+  t0 : ℕ
+  s1 : ℕ
+  s0 : ℕ
+  x : ℕ
+  y : ℕ
+  T1 : ℤ
+  T0 : ℤ
+  S1 : ℤ
+  S0 : ℤ
+  hx : x < W
+  hy : y < W
+  ht : t0 < W
+  hs : s0 < W
+  ht1 : t1 < W
+  hs1 : s1 < W
+  t1_is : Stands t1 T1
+  t0_is : Stands t0 T0
+  s1_is : Stands s1 S1
+  s0_is : Stands s0 S0
+  gives_x : S0 Z.* as_int a Z.+ T0 Z.* as_int b ≡ as_int x
+  gives_y : S1 Z.* as_int a Z.+ T1 Z.* as_int b ≡ as_int y
+  ss : nat_abs S1 * mag 64 x + nat_abs S0 * mag 64 y ≤ mag 64 b
+  ts : nat_abs T1 * mag 64 x + nat_abs T0 * mag 64 y ≤ mag 64 a
+  small0 : (nat_abs S0 < H) × (nat_abs T0 < H)
+  small1 : 0 < mag 64 y → (nat_abs S1 < H) × (nat_abs T1 < H)
+  one : mag 64 x ≡ 1 → mag 64 y ≡ 0
+  top : mag 64 x ≡ H → mag 64 y ≡ 1 → ⊥
+  same : gcd (mag 64 x) (mag 64 y) ≡ gcd (mag 64 a) (mag 64 b)
+
+abbrev at_head : {a b : ℕ} → I a b → State
+at_head i = head_208_71 i.t1 i.t0 i.s1 i.s0 i.x i.y
+abbrev triple : ℕ → ℕ → ℕ → Val
+triple g u v = tup (more (i64 g) (more (i64 u) (more (i64 v) empty)))
+abbrev held : ℕ → ℕ → Vals
+held x y = more (tup (more (int 0 x) (more (int 0 y) empty))) (more (obj 33 (more (tup (more (str 29) (more (ty 0) empty))) (more (bool false) (more nothing empty)))) empty)
+abbrev Good : ℕ → ℕ → State → Type 0
+Good a b e =
+  (gcd (mag 64 a) (mag 64 b) < 2 ^ 63 → (u v : ℕ) × (u < W) × (v < W) × (e ≡ done (triple (gcd (mag 64 a) (mag 64 b)) u v))
+      × (as_int u Z.* as_int a Z.+ as_int v Z.* as_int b ≡ of_nat (gcd (mag 64 a) (mag 64 b))))
+  × (2 ^ 63 ≤ gcd (mag 64 a) (mag 64 b) → (held : Vals) × (e ≡ raised (obj 18 held)))
+
+-- one turn
+abbrev next : {a b : ℕ} (i : I a b) → a < W → b < W → 0 < mag 64 i.y → Divided i.x i.y → I a b
+next {a} {b} i ha hb p (Q, sq, qs, v, rs) =
+  let q = quot 64 i.x i.y in
+  let X = mag 64 i.x in
+  let Y = mag 64 i.y in
+  let (d, l) = parted X Y X Y refl refl p in
+  let e : X ≡ nat_abs Q * Y + mag 64 (rest i.x i.y) = d ∙ rw (qs, rs) refl in
+  let lr : mag 64 (rest i.x i.y) < Y = omega (rs, l) in
+  let ss' = keeps (nat_abs (i.S0 Z.- Q Z.* i.S1)) (nat_abs i.S1) (nat_abs i.S0) (nat_abs Q) X Y (mag 64 (rest i.x i.y)) (mag 64 b) (size_step i.S0 Q i.S1) e i.ss in
+  let ts' = keeps (nat_abs (i.T0 Z.- Q Z.* i.T1)) (nat_abs i.T1) (nat_abs i.T0) (nat_abs Q) X Y (mag 64 (rest i.x i.y)) (mag 64 a) (size_step i.T0 Q i.T1) e i.ts in
+  record {
+    t1 = sub 64 i.t0 (mul 64 q i.t1); t0 = i.t1; s1 = sub 64 i.s0 (mul 64 q i.s1); s0 = i.s1; x = i.y; y = rest i.x i.y;
+    T1 = i.T0 Z.- Q Z.* i.T1; T0 = i.T1; S1 = i.S0 Z.- Q Z.* i.S1; S0 = i.S1;
+    hx = i.hy; hy = sub_lt i.x (mul 64 q i.y); ht = i.ht1; hs = i.hs1;
+    ht1 = sub_lt i.t0 (mul 64 q i.t1); hs1 = sub_lt i.s0 (mul 64 q i.s1);
+    t1_is = stands_sub i.t0 (mul 64 q i.t1) i.T0 (Q Z.* i.T1) (omega (mul_lt q i.t1)) i.t0_is (stands_mul q i.t1 Q i.T1 sq i.t1_is);
+    t0_is = i.t1_is;
+    s1_is = stands_sub i.s0 (mul 64 q i.s1) i.S0 (Q Z.* i.S1) (omega (mul_lt q i.s1)) i.s0_is (stands_mul q i.s1 Q i.S1 sq i.s1_is);
+    s0_is = i.s1_is;
+    gives_x = i.gives_y;
+    gives_y = bezout_step (as_int a) (as_int b) i.S0 i.T0 i.S1 i.T1 Q (as_int i.x) (as_int i.y) i.gives_x i.gives_y ∙ sym v;
+    ss = ss'; ts = ts'; small0 = i.small1 p;
+    small1 = λ h. (under_half (nat_abs (i.S0 Z.- Q Z.* i.S1)) Y (mag 64 b) (omega ss') (mag_top b hb) (omega (h, lr)),
+      under_half (nat_abs (i.T0 Z.- Q Z.* i.T1)) Y (mag 64 a) (omega ts') (mag_top a ha) (omega (h, lr)));
+    one = λ h. omega (h, lr);
+    top = λ h k. top_step (nat_abs Q) X Y (mag 64 (rest i.x i.y)) e h k (mag_top i.x i.hx) i.one;
+    same = ap (gcd Y) rs ∙ gcd_mod X Y ∙ i.same }
+  where
+    top_step : (q x y r : ℕ) → x ≡ q * y + r → y ≡ H → r ≡ 1 → x ≤ H → (x ≡ 1 → y ≡ 0) → ⊥
+    top_step zero x y r e h k l o = omega (h, o (omega (e, k)))
+    top_step (suc q) x y r e h k l o = omega (e, ap (λ z. suc q * z) h, k, l)
+
+-- the end: y is 0, and |x| is the divisor
+leave : {a b : ℕ} (i : I a b) → i.y ≡ 0 → Ends (Good a b) (at_head i)
+leave {a} {b} i z = go (side i.x) (dec_lt (mag 64 i.x) H)
+  where
+    G : ℕ
+    G = gcd (mag 64 a) (mag 64 b)
+    g : mag 64 i.x ≡ G
+    g = sym (ap (gcd (mag 64 i.x)) (ap (mag 64) z ∙ mag_zero) ∙ gcd_zero (mag 64 i.x)) ∙ i.same
+    out : not (eqb i.y 0) ≡ false
+    out = ap (λ n. not (eqb n 0)) z
+    go : (i.x < H) ⊎ (H ≤ i.x) → Dec (mag 64 i.x < H) → Ends (Good a b) (at_head i)
+    go (inl l) _ =
+      let e : i.x ≡ G = sym (mag_low i.x l) ∙ g in
+      let s : slt 64 i.x 0 ≡ false = slt_zero i.x i.hx ∙ leb_no i.x l in
+      let p = head_208_71_11 i.t1 i.t0 i.s1 i.s0 i.x i.y out s in
+      (done (triple i.x i.s0 i.t0), tt, via 52 (done (triple i.x i.s0 i.t0)) p here,
+        (λ _. (i.s0, i.t0, i.hs, i.ht, ap (λ n. done (triple n i.s0 i.t0)) e,
+          rw (value i.s0 i.S0 i.hs (fits_abs i.S0 i.small0.0).0 i.s0_is, value i.t0 i.T0 i.ht (fits_abs i.T0 i.small0.1).0 i.t0_is)
+            (i.gives_x ∙ int_low i.x l ∙ ap of_nat e)),
+         λ h. absurd (omega (h, e, l))))
+    go (inr l) (yes k) =
+      let n = flipsign 64 i.x i.x in
+      let e : n ≡ G = flip_self i.x i.hx ∙ g in
+      let s : slt 64 i.x 0 ≡ true = slt_zero i.x i.hx ∙ leb_yes i.x l in
+      let p = head_208_71_13 i.t1 i.t0 i.s1 i.s0 i.x i.y out s (ap (λ m. slt 64 m 0) (flip_self i.x i.hx) ∙ fine i.x i.hx k) in
+      let u = neg 64 i.s0 in
+      let v = neg 64 i.t0 in
+      (done (triple n u v), tt, via 88 (done (triple n u v)) p here,
+        (λ _. (u, v, neg_lt i.s0, neg_lt i.t0, ap (λ m. done (triple m u v)) e,
+          rw (value u (Z.neg i.S0) (neg_lt i.s0) (fits_abs i.S0 i.small0.0).1 (stands_neg i.s0 i.S0 (omega i.hs) i.s0_is),
+              value v (Z.neg i.T0) (neg_lt i.t0) (fits_abs i.T0 i.small0.1).1 (stands_neg i.t0 i.T0 (omega i.ht) i.t0_is))
+            (minus_both i.S0 i.T0 (as_int a) (as_int b) (as_int i.x) i.gives_x ∙ flipped_int i.x l i.hx ∙ ap of_nat g)),
+         λ h. absurd (omega (h, g, k))))
+    go (inr l) (no k) =
+      let s : slt 64 i.x 0 ≡ true = slt_zero i.x i.hx ∙ leb_yes i.x l in
+      let p = head_208_71_10 i.t1 i.t0 i.s1 i.s0 i.x i.y out s (ap (λ m. slt 64 m 0) (flip_self i.x i.hx) ∙ too_large i.x i.hx (omega k)) in
+      (raised (obj 18 (held i.x i.y)), tt, via 106 (raised (obj 18 (held i.x i.y))) p here, (λ h. absurd (omega (h, g, k)), λ _. (held i.x i.y, refl)))
+
+rounds : {a b : ℕ} → a < W → b < W → (i : I a b) → Round at_head (λ i. mag 64 i.y) (λ i. Good a b) i
+rounds {a} {b} ha hb i = go (ℕ_discrete i.y 0)
+  where
+    go : Dec (i.y ≡ 0) → Round at_head (λ i. mag 64 i.y) (λ i. Good a b) i
+    go (yes z) = inl (leave i z)
+    go (no n) =
+      let p = mag_pos i.y (omega n) i.hy in
+      let d = divides i.x i.y i.hx i.hy p in
+      let t = not_zero i.y n in
+      inr (128, [ ([ 4, 5, 6, 7, 11, 12 ], []) ], next i ha hb p d, omega (d.4, mod-lt (mag 64 i.x) p),
+        head_208_71_12 i.t1 i.t0 i.s1 i.s0 i.x i.y t.1 t.0 (no_minus_one i.x i.y i.top), λ e h. h)
+
+-- ---- From the start
+abbrev first : (a b : ℕ) → a < W → b < W → (mag 64 a ≡ 1 → ⊥) → (mag 64 b ≡ 1 → ⊥) → I a b
+unfolding computes
+first a b ha hb na nb = record {
+  t1 = 1; t0 = 0; s1 = 0; s0 = 1; x = a; y = b; T1 = of_nat 1; T0 = of_nat 0; S1 = of_nat 0; S0 = of_nat 1;
+  hx = ha; hy = hb; ht = omega; hs = omega; ht1 = omega; hs1 = omega;
+  t1_is = (of_nat 0, refl); t0_is = (of_nat 0, refl); s1_is = (of_nat 0, refl); s0_is = (of_nat 0, refl);
+  gives_x = omega linear; gives_y = omega linear; ss = omega; ts = omega; small0 = (omega, omega); small1 = λ _. (omega, omega);
+  one = λ h. absurd (na h); top = λ _ h. nb h; same = refl }
+gcd_one : (x : ℕ) → gcd x 1 ≡ 1
+gcd_one x = eq-one_of_dvd-one (gcd-dvd_right x 1)
+unit_square : (x : ℕ) → x < W → mag 64 x ≡ 1 → as_int x Z.* as_int x ≡ of_nat 1
+unfolding computes
+unit_square x h e = go (side x)
+  where
+    go : (x < H) ⊎ (H ≤ x) → as_int x Z.* as_int x ≡ of_nat 1
+    go (inl l) = rw (int_low x l, sym (mag_low x l) ∙ e) refl
+    go (inr l) = rw (int_high x 1 omega omega (omega (e, mag_high x l, h))) refl
+
+start : (a b : ℕ) → a < W → b < W → Ends (Good a b) (calling [ gcdx_fn, i64 a, i64 b ] [])
+unfolding first
+start a b ha hb = go (ℕ_discrete a 0) (ℕ_discrete b 0) (ℕ_discrete (mag 64 b) 1) (ℕ_discrete (mag 64 a) 1)
+  where
+    S : State
+    S = calling [ gcdx_fn, i64 a, i64 b ] []
+    isn't : (x : ℕ) → (x ≡ 1 → ⊥) → eqb x 1 ≡ false
+    isn't x h = grind
+    test : (x : ℕ) → x < W → (mag 64 x ≡ 1 → ⊥) → eqb (flipsign 64 x x) 1 ≡ false
+    test x h n = ap (λ m. eqb m 1) (flip_self x h) ∙ isn't (mag 64 x) n
+    passes : (x : ℕ) → x < W → mag 64 x ≡ 1 → eqb (flipsign 64 x x) 1 ≡ true
+    passes x h e = ap (λ m. eqb m 1) (flip_self x h ∙ e)
+    ends : (k u v : ℕ) → u < W → v < W → gcd (mag 64 a) (mag 64 b) ≡ 1 → as_int u Z.* as_int a Z.+ as_int v Z.* as_int b ≡ of_nat 1
+      → fast k S ≡ done (triple 1 u v) → Ends (Good a b) S
+    ends k u v hu hv g s p = (done (triple 1 u v), tt, via k (done (triple 1 u v)) p here,
+      (λ _. (u, v, hu, hv, ap (λ n. done (triple n u v)) (sym g), s ∙ ap of_nat (sym g)), λ h. absurd (omega (h, g))))
+    by_b : (k : ℕ) → mag 64 b ≡ 1 → fast k S ≡ done (triple 1 0 b) → Ends (Good a b) S
+    by_b k e = ends k 0 b omega hb (ap (gcd (mag 64 a)) e ∙ gcd_one (mag 64 a)) (from_right (as_int a) (as_int b) (unit_square b hb e))
+    by_a : (k : ℕ) → mag 64 a ≡ 1 → fast k S ≡ done (triple 1 a 0) → Ends (Good a b) S
+    by_a k e = ends k a 0 ha omega (gcd_comm (mag 64 a) (mag 64 b) ∙ ap (gcd (mag 64 b)) e ∙ gcd_one (mag 64 b)) (from_left (as_int a) (as_int b) (unit_square a ha e))
+    looped : (k : ℕ) → (na : mag 64 a ≡ 1 → ⊥) → (nb : mag 64 b ≡ 1 → ⊥) → prune [ ([ 4, 5, 6, 7, 11, 12 ], []) ] (fast k S) ≡ head_208_71 1 0 0 1 a b → Ends (Good a b) S
+    looped k na nb p = ends_after k [ ([ 4, 5, 6, 7, 11, 12 ], []) ] (head_208_71 1 0 0 1 a b) p
+      (loops at_head (λ i. mag 64 i.y) (λ i. Good a b) (rounds ha hb) (first a b ha hb na nb)) (λ e h. h)
+    go : Dec (a ≡ 0) → Dec (b ≡ 0) → Dec (mag 64 b ≡ 1) → Dec (mag 64 a ≡ 1) → Ends (Good a b) S
+    go (yes z) (yes w) _ _ =
+      let g : gcd (mag 64 a) (mag 64 b) ≡ 0 = rw (z, w, mag_zero) (gcd_zero 0) in
+      (done (triple 0 0 0), tt, via 80 (done (triple 0 0 0)) (from_1 a b (ap (λ n. eqb n 0) z) (ap (λ n. eqb n 0) w)) here,
+        (λ _. (0, 0, omega, omega, ap (λ n. done (triple n 0 0)) (sym g), nothing_left (as_int a) (as_int b) ∙ ap of_nat (sym g)), λ h. absurd (omega (h, g))))
+    go (yes z) (no w) (yes e) _ = by_b 102 e (from_3 a b (ap (λ n. eqb n 0) z) (not_zero b w).0 (passes b hb e))
+    go (yes z) (no w) (no nb) (yes e) = by_a 132 e (from_6 a b (ap (λ n. eqb n 0) z) (not_zero b w).0 (test b hb nb) (passes a ha e))
+    go (yes z) (no w) (no nb) (no na) = looped 148 na nb (from_7 a b (ap (λ n. eqb n 0) z) (not_zero b w).0 (test b hb nb) (test a ha na))
+    go (no z) _ (yes e) _ = by_b 80 e (from_2 a b (not_zero a z).0 (passes b hb e))
+    go (no z) _ (no nb) (yes e) = by_a 110 e (from_4 a b (not_zero a z).0 (test b hb nb) (passes a ha e))
+    go (no z) _ (no nb) (no na) = looped 126 na nb (from_5 a b (not_zero a z).0 (test b hb nb) (test a ha na))
+
+-- **gcdx(a, b) is (d, u, v) with d the greatest common divisor and u * a + v * b = d in whole numbers; it throws exactly if d is 2^63**
+pub gcdx_right : Gcdx_right
+gcdx_right a b ha hb =
+  let (e, _, r, (f, g)) = start a b ha hb in
+  let S = calling [ gcdx_fn, i64 a, i64 b ] [] in
+  (λ l. let (u, v, hu, hv, p, s) = f l in
+      (u, v, hu, hv, value_of [ gcdx_fn, i64 a, i64 b ] (triple (gcd (mag 64 a) (mag 64 b)) u v) (subst (Goes S) p r), s),
+   λ h. let (held, p) = g h in throw_of [ gcdx_fn, i64 a, i64 b ] 18 held (subst (Goes S) p r))

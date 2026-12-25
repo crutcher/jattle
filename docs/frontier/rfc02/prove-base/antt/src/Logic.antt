@@ -1,0 +1,92 @@
+-- How to put a proof about a run together: run a call by itself, use theorems about the calls that it makes, and go round loops.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from base.Fast use fast, fast-right, kept, only, trim
+from base.Forget use Fewer, Less, Upto, Wiped, and_, forget, forget_raised, none_
+from base.Image use image
+from base.Kernel use Frame, State, Val, Vals, back, done, obj, raised, run, stuck
+from base.Local use returns, throws_
+from base.Run use Returns, Throws, and_then, at, at-add, calling
+
+-- s comes to t
+abbrev pub Goes : State → State → Type 0
+Goes s t = (k : ℕ) × (at k s ≡ t)
+-- run k steps first. `go 25 _` leaves `Goes (fast 25 s) t`. `fast` is `at` with an `ifelse` that doesn't stop the run (`Fast.antt`)
+pub go : {s t : State} (k : ℕ) → Goes (fast k s) t → Goes s t
+go {s} {t} k r = (k + r.0, and_then k r.0 s (fast k s) t (fast-right k s) r.1)
+-- the same, when the state after k steps is known under another name (after a test was answered, or arithmetic done)
+pub via : {s t : State} (k : ℕ) (m : State) → fast k s ≡ m → Goes m t → Goes s t
+via {s} {t} k m e r = (k + r.0, and_then k r.0 s m t (fast-right k s ∙ e) r.1)
+pub here : {s : State} → Goes s s
+here = (0, refl)
+
+-- **Calls.** After k steps the machine calls something with a theorem: go on where it has returned
+pub call_ : {s t : State} (k : ℕ) (vs : List Val) (fs : List Frame) (v : Val) → fast k s ≡ calling vs fs → Returns vs v → Goes (back image v fs) t → Goes s t
+call_ {s} {t} k vs fs v e c r = via k (calling vs fs) e ((c fs).0 + r.0, and_then (c fs).0 r.0 (calling vs fs) (back image v fs) t (c fs).1 r.1)
+
+-- the same, if the theorem says that it throws: then the run ends there. What the exception holds comes with it
+pub call_throws : {s : State} (k : ℕ) (vs : List Val) (fs : List Frame) (t : ℕ) → fast k s ≡ calling vs fs → Throws vs t → (held : Vals) × Goes s (raised (obj t held))
+call_throws {s} k vs fs t e c = ((c fs).1, via k (calling vs fs) e ((c fs).0, (c fs).2))
+
+-- **Only what is read again.** Keep the slots `ls` and the values `lv` of the top frame, and wipe out the rest
+less-cond : (b : Bool) (x : Option Val) → Less (cond b x none) x
+less-cond true none = tt
+less-cond true (some v) = refl
+less-cond false x = tt
+pub only-fewer : (n : ℕ) (ms : List ℕ) (xs : List (Option Val)) → Fewer (only n ms xs) xs
+only-fewer n ms [] = tt
+only-fewer n ms (x ∷ xs) = (less-cond (kept n ms) x, only-fewer (suc n) ms xs)
+pub all-fewer : (xs : List (Option Val)) → Fewer xs xs
+all-fewer [] = tt
+all-fewer (none ∷ xs) = (tt, all-fewer xs)
+all-fewer (some v ∷ xs) = (refl, all-fewer xs)
+pub upto_refl : (fs : List Frame) → Upto fs fs
+upto_refl [] = none_
+upto_refl (f ∷ fs) = and_ (all-fewer f.slots) (all-fewer f.vals) (upto_refl fs)
+pub trim-wiped : (ls lv : List ℕ) (s : State) → Wiped (trim ls lv s) s
+trim-wiped ls lv (run []) = none_
+trim-wiped ls lv (run (f ∷ fs)) = and_ (only-fewer 1 ls f.slots) (only-fewer 1 lv f.vals) (upto_refl fs)
+trim-wiped ls lv (done v) = refl
+trim-wiped ls lv (raised v) = refl
+trim-wiped ls lv stuck = tt
+
+-- the end of a whole run
+abbrev pub End : State → Type 0
+End (run fs) = ⊥
+End (done v) = Unit
+End (raised v) = Unit
+End stuck = ⊥
+pub ends_too : (k : ℕ) (s t e : State) → End e → Wiped s t → at k s ≡ e → at k t ≡ e
+ends_too k s t (run fs) h w p = absurd h
+ends_too k s t (done v) h w p = forget k s t v w p
+ends_too k s t (raised v) h w p = forget_raised k s t v w p
+ends_too k s t stuck h w p = absurd h
+-- go on from the trimmed state m, to the end of the run
+pub trimmed : {s e : State} (k : ℕ) (ls lv : List ℕ) (m : State) → End e → trim ls lv (fast k s) ≡ m → Goes m e → Goes s e
+trimmed {s} {e} k ls lv m h p r = go k (r.0, ends_too r.0 (trim ls lv (fast k s)) (fast k s) e h (trim-wiped ls lv (fast k s)) (ap (at r.0) p ∙ r.1))
+
+-- **Loops.** `head i` is the state at the loop's head, i all that changes from turn to turn, with what is known of it.
+-- From there the run either ends, or comes back to the head with a smaller i. For a loop in a loop, let I say at which of the two heads it is.
+abbrev pub Turn : {I : Type 0} (head : I → State) (size : I → ℕ) (ls lv : List ℕ) (e : I → State) (i : I) → Type 0
+Turn {I} head size ls lv e i = Goes (head i) (e i) ⊎ ((k : ℕ) × (j : I) × (size j < size i) × (e j ≡ e i) × (trim ls lv (fast k (head i)) ≡ head j))
+pub loop : {I : Type 0} (head : I → State) (size : I → ℕ) (ls lv : List ℕ) (e : I → State) → ((i : I) → End (e i)) → ((i : I) → Turn head size ls lv e i) → (i : I) → Goes (head i) (e i)
+loop {I} head size ls lv e h turn i = rounds (suc (size i)) i omega
+  where
+    rounds : (n : ℕ) (i : I) → size i < n → Goes (head i) (e i)
+    rounds zero i l = absurd omega
+    rounds (suc n) i l = once (rounds n) (turn i)
+      where
+        once : ((j : I) → size j < n → Goes (head j) (e j)) → Turn head size ls lv e i → Goes (head i) (e i)
+        once again (inl r) = r
+        once again (inr (k, j, less, same, p)) = trimmed k ls lv (head j) (h i) p (subst (Goes (head j)) same (again j (omega (l, less))))
+
+-- **Whole calls**, run by themselves: `value_of vs v (go 25 …)`
+pub value_of : (vs : List Val) (v : Val) → Goes (calling vs []) (done v) → Returns vs v
+value_of = returns
+pub throw_of : (vs : List Val) (t : ℕ) (held : Vals) → Goes (calling vs []) (raised (obj t held)) → Throws vs t
+throw_of vs t held r = throws_ vs t (r.0, held, r.1)

@@ -1,0 +1,82 @@
+-- For looking at runs, and not for proofs: `look.sh` writes questions with these.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from base.Image use image
+from base.Fast use quick
+from base.Kernel use Frame, Op, Out, State, Stmt, Val, call, code_at, done, ifnot, join, atom, new, new_of, prim, put, raised, ret, run, step_by, stuck, value, wrote
+
+-- 1 for each step while the machine runs, 2 done, 3 raised, 4 stuck. A step whose outcome waits for a test has no number
+abbrev known : ℕ → ℕ
+known zero = 1
+known (suc n) = 1
+abbrev tag : State → ℕ
+tag (run []) = 4
+tag (run (f ∷ fs)) = known f.pc
+tag (done v) = 2
+tag (raised v) = 3
+tag stuck = 4
+abbrev pub tags : ℕ → State → List ℕ
+tags zero s = []
+tags (suc k) s = tag s ∷ tags k (step_by image quick s)
+-- put a test's answer in the place of the value that is waiting
+abbrev pub set : ℕ → Val → State → State
+set n v (run (f ∷ fs)) = run (record f { vals = put f.vals n (some v) } ∷ fs)
+set n v s = s
+-- the waiting statement gives v, and the machine goes on after it
+abbrev has_value : Option Stmt → State → State
+has_value (some (call _ _)) s = s
+has_value (some (atom _ _)) s = s
+has_value _ s = stuck
+abbrev pub gives_ : Val → State → State
+gives_ v (run (f ∷ fs)) = has_value (code_at image f.body f.pc) (run (wrote image f v ∷ fs))
+gives_ v s = s
+abbrev each : Frame → List Op → List (Option Val)
+each f [] = []
+each f (o ∷ os) = value image f o ∷ each f os
+abbrev reads : Frame → Option Stmt → List (Option Val)
+reads f (some (call t os)) = each f os
+reads f (some (atom t o)) = each f [ o ]
+reads f (some (new t os)) = each f os
+reads f (some (new_of t os)) = each f os
+reads f (some (ifnot o n)) = each f [ o ]
+reads f (some (ret o)) = each f [ o ]
+reads f _ = []
+pub record Place : Type 0 where
+  pub depth : ℕ
+  pub body : ℕ
+  pub pc : ℕ
+  pub stmt : Option Stmt
+  pub operands : List (Option Val)
+abbrev count : List Frame → ℕ
+count [] = 0
+count (f ∷ fs) = suc (count fs)
+abbrev pub place : State → Option Place
+place (run (f ∷ fs)) = some (record { depth = suc (count fs); body = f.body; pc = f.pc; stmt = code_at image f.body f.pc; operands = reads f (code_at image f.body f.pc) })
+place s = none
+
+-- for `paths.py`: 5 where the machine stands at one of these heads of loops, each written body * 1000 + place
+abbrev one_of : List ℕ → ℕ → Bool
+one_of [] n = false
+one_of (h ∷ hs) n = cond (eqb h n) true (one_of hs n)
+abbrev tag_at : List ℕ → State → ℕ
+tag_at hs (run (f ∷ fs)) = cond (one_of hs (f.body * 1000 + f.pc)) 5 (known f.pc)
+tag_at hs s = tag s
+abbrev pub tags_at : List ℕ → ℕ → State → List ℕ
+tags_at hs zero s = []
+tags_at hs (suc k) s = tag_at hs s ∷ tags_at hs k (step_by image quick s)
+abbrev pub set_slot : ℕ → Val → State → State
+set_slot n v (run (f ∷ fs)) = run (record f { slots = put f.slots n (some v) } ∷ fs)
+set_slot n v s = s
+-- what the primitive that waits makes of its operands: a choice between what it gives and what it throws
+abbrev whole : List (Option Val) → Option (List Val)
+whole [] = some []
+whole (x ∷ xs) = join x (λ v. join (whole xs) (λ vs. some (v ∷ vs)))
+abbrev prim_of : List Val → Option Out
+prim_of (prim p ∷ vs) = some (quick p vs)
+prim_of _ = none
+abbrev pub asked : State → Option Out
+asked (run (f ∷ fs)) = join (whole (reads f (code_at image f.body f.pc))) prim_of
+asked s = none

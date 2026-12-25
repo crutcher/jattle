@@ -1,0 +1,488 @@
+-- Julia's lowered code as data, and one step of running it. Types, functions, symbols, strings and modules are numbers; the image says which.
+-- A state is `run` with a stack of frames, `done` with a value, `raised` with an exception, or `stuck`: the kernel doesn't know what to do.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from base.Words use add, ashr, band, bor, bxor, below_zero, cut, differ, digits, flip, flipsign, from_whole, fsqrt, ftrunc, low_zeros, lshr, mag, mul, mul_leaves, nearest, neg, ones, quot, quot_leaves, rem, same_word, shl, sle, slt, sub, ult, unit, widen, word
+
+pub data Primitive : Type 0 where
+  add_int : Primitive
+  and_int : Primitive
+  applicable : Primitive
+  apply_iterate : Primitive
+  apply_type : Primitive
+  ashr_int : Primitive
+  bitcast : Primitive
+  bitsizeof : Primitive
+  checked_sdiv_int : Primitive
+  checked_smul_int : Primitive
+  checked_srem_int : Primitive
+  checked_udiv_int : Primitive
+  checked_urem_int : Primitive
+  ctlz_int : Primitive
+  ctpop_int : Primitive
+  cttz_int : Primitive
+  egal : Primitive
+  eq_float : Primitive
+  eq_int : Primitive
+  fieldtype : Primitive
+  flipsign_int : Primitive
+  fptosi : Primitive
+  getfield : Primitive
+  getglobal : Primitive
+  ifelse_ : Primitive
+  isa : Primitive
+  isdefined : Primitive
+  le_float : Primitive
+  lshr_int : Primitive
+  lt_float : Primitive
+  memorynew : Primitive
+  memoryrefget : Primitive
+  memoryrefnew : Primitive
+  memoryrefset : Primitive
+  mul_int : Primitive
+  neg_int : Primitive
+  nfields : Primitive
+  not_int : Primitive
+  or_int : Primitive
+  sdiv_int : Primitive
+  sext_int : Primitive
+  shl_int : Primitive
+  sitofp : Primitive
+  sizeof : Primitive
+  sle_int : Primitive
+  slt_int : Primitive
+  sqrt_llvm : Primitive
+  sub_float : Primitive
+  sub_int : Primitive
+  subtype : Primitive
+  throw_ : Primitive
+  trunc_int : Primitive
+  trunc_llvm : Primitive
+  tuple_ : Primitive
+  typeassert : Primitive
+  typeof : Primitive
+  ule_int : Primitive
+  ult_int : Primitive
+  xor_int : Primitive
+  zext_int : Primitive
+
+mutual
+  pub data Val : Type 0 where
+    int : ℕ → ℕ → Val            -- a word: its type and its bits
+    bool : Bool → Val
+    flt : Bool → ℕ → Val         -- a finite double: is it negative, and how many units of 2^-1074
+    nothing : Val
+    ty : ℕ → Val
+    sym : ℕ → Val
+    str : ℕ → Val
+    md : ℕ → Val
+    fn : ℕ → Val                 -- a function without captured values, by its type
+    prim : Primitive → Val
+    tup : Vals → Val
+    obj : ℕ → Vals → Val         -- a struct: its type and its fields
+    ref : ℕ → Vals → ℕ → Val     -- a place in a memory that nobody writes: element type, contents, place
+    own : ℕ → ℕ → Val            -- a mutable object: its type and its name in the heap (`Heap.antt`)
+    item : ℕ → ℕ → ℕ → Val       -- a place in a memory of the heap: the reference's type, the memory's name, the place
+    strange : Val                -- something that the kernel has no value for
+  pub data Vals : Type 0 where
+    empty : Vals
+    more : Val → Vals → Vals
+
+pub data Op : Type 0 where
+  slot : ℕ → Op
+  ssa : ℕ → Op
+  lit : Val → Op
+  sparam : ℕ → Op
+  defined : ℕ → Op      -- has this slot a value? Only `true` is known: an empty slot may be one that a proof has wiped out
+
+-- a statement, and the slot that its value also goes to
+pub data Stmt : Type 0 where
+  call : Option ℕ → List Op → Stmt
+  atom : Option ℕ → Op → Stmt
+  new : Option ℕ → List Op → Stmt
+  new_of : Option ℕ → List Op → Stmt
+  goto : ℕ → Stmt
+  ifnot : Op → ℕ → Stmt
+  ret : Op → Stmt
+  newvar : ℕ → Stmt
+
+-- a table with increasing keys: `fork k l r` has the keys below k on the left
+pub data Tree {ℓ} (A : Type ℓ) : Type ℓ where
+  tip : Tree A
+  leaf : ℕ → A → Tree A
+  fork : ℕ → Tree A → Tree A → Tree A
+abbrev pub look {ℓ} : {A : Type ℓ} → Tree A → ℕ → Option A
+look tip n = none
+look (leaf k x) n = cond (eqb k n) (some x) none
+look (fork k l r) n = cond (ltb n k) (look l n) (look r n)
+
+pub record Body : Type 0 where
+  pub args : ℕ          -- arguments, the function itself among them
+  pub va : Bool         -- does the last one take all the rest, as a tuple?
+  pub slots : ℕ
+  pub size : ℕ
+  pub code : Tree Stmt
+-- which body a call runs, by the types of its arguments, and with which static parameters
+pub record Entry : Type 0 where
+  pub key : List ℕ
+  pub body : ℕ
+  pub sparams : List Val
+pub record Fact : Type 0 where
+  pub asks : List ℕ
+  pub gives : Val
+-- what rc1 gives us
+pub record Image : Type 0 where
+  pub bodies : Tree Body
+  pub methods : Tree (List Entry)
+  pub facts : Primitive → List Fact
+  pub fields : List (List ℕ)
+  pub tuples : List Fact
+  pub divide_error : Val
+
+pub record Frame : Type 0 where
+  pub body : ℕ
+  pub pc : ℕ
+  pub slots : List (Option Val)
+  pub vals : List (Option Val)
+  pub sps : List Val
+
+pub data State : Type 0 where
+  run : List Frame → State
+  done : Val → State
+  raised : Val → State
+  stuck : State
+
+-- ---- lists, places counted from 1
+abbrev pub nth {ℓ} : {A : Type ℓ} → List A → ℕ → Option A
+nth [] n = none
+nth (x ∷ xs) zero = none
+nth (x ∷ xs) (suc zero) = some x
+nth (x ∷ xs) (suc (suc n)) = nth xs (suc n)
+abbrev pub put : List (Option Val) → ℕ → Option Val → List (Option Val)
+put [] n v = []
+put (x ∷ xs) zero v = x ∷ xs
+put (x ∷ xs) (suc zero) v = v ∷ xs
+put (x ∷ xs) (suc (suc n)) v = x ∷ put xs (suc n) v
+abbrev pub blank : ℕ → List (Option Val)
+blank zero = []
+blank (suc n) = none ∷ blank n
+abbrev pub join {ℓ ℓ'} : {A : Type ℓ} {B : Type ℓ'} → Option A → (A → Option B) → Option B
+join none k = none
+join (some x) k = k x
+abbrev pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same [] (y ∷ ys) = false
+same (x ∷ xs) [] = false
+same (x ∷ xs) (y ∷ ys) = cond (eqb x y) (same xs ys) false
+abbrev pub pack : List Val → Vals
+pack [] = empty
+pack (v ∷ vs) = more v (pack vs)
+abbrev pub before : Vals → List Val → List Val
+before empty vs = vs
+before (more x xs) vs = x ∷ before xs vs
+abbrev pub part : Vals → ℕ → Option Val
+part empty n = none
+part (more x xs) zero = none
+part (more x xs) (suc zero) = some x
+part (more x xs) (suc (suc n)) = part xs (suc n)
+
+-- ---- types: 0 Int64, 1 Bool, 2 Nothing, 3 DataType, 4 Symbol, 5 String, 6 Module, 7 Float64, 8 UInt64, 9 Int128, 10 UInt128,
+-- 11 Int32, 12 UInt32, 13 Int8, 14 UInt8, 15 Int16, 16 UInt16; the image names the rest
+abbrev pub width : ℕ → ℕ
+width t = cond (eqb t 0) 64 (cond (eqb t 8) 64 (cond (eqb t 9) 128 (cond (eqb t 10) 128 (cond (eqb t 11) 32 (cond (eqb t 12) 32
+  (cond (eqb t 13) 8 (cond (eqb t 14) 8 (cond (eqb t 15) 16 (cond (eqb t 16) 16 0)))))))))
+
+abbrev pub answer : List Fact → List ℕ → Option Val
+answer [] k = none
+answer (r ∷ rs) k = cond (same r.asks k) (some r.gives) (answer rs k)
+abbrev pub find : List Entry → List ℕ → Option Entry
+find [] k = none
+find (e ∷ es) k = cond (same e.key k) (some e) (find es k)
+abbrev pub place : List (List ℕ) → ℕ → ℕ → Option ℕ
+place [] t s = none
+place ((a ∷ b ∷ i ∷ []) ∷ rows) t s = cond (eqb a t) (cond (eqb b s) (some i) (place rows t s)) (place rows t s)
+place (_ ∷ rows) t s = place rows t s
+
+abbrev pub all_or_none : Option ℕ → Option (List ℕ) → Option (List ℕ)
+all_or_none (some n) (some ns) = some (n ∷ ns)
+all_or_none _ _ = none
+abbrev pub a_type : Option Val → Option ℕ
+a_type (some (ty t)) = some t
+a_type _ = none
+
+-- `===`, where we know it. Two structs with fields aren't compared: one of them could be mutable
+abbrev pub alike : Val → Val → Option Bool
+alike (int s a) (int t b) = some (cond (eqb s t) (same_word a b) false)
+alike (bool true) (bool b) = some b
+alike (bool false) (bool b) = some (not b)
+alike (ty a) (ty b) = some (eqb a b)
+alike (sym a) (sym b) = some (eqb a b)
+alike (fn a) (fn b) = some (eqb a b)
+alike nothing nothing = some true
+alike (obj s empty) (obj t empty) = some (eqb s t)
+alike (tup a) nothing = some false
+alike (obj t a) nothing = some false
+alike (int t a) nothing = some false
+alike (str a) nothing = some false
+alike (bool a) nothing = some false
+alike (own s a) (own t b) = some (cond (eqb s t) (eqb a b) false)
+alike (own t a) nothing = some false
+alike _ _ = none
+
+-- what a primitive gives: a value, an exception, or nothing that we know
+pub data Out : Type 0 where
+  gives : Val → Out
+  throws : Val → Out
+  fails : Out
+-- a parameter that the exporter couldn't write has no value
+abbrev pub real : Val → Option Val
+real strange = none
+real v = some v
+abbrev pub give : Option Val → Out
+give none = fails
+give (some v) = gives v
+
+mod _ (I : Image) where
+  -- a value's type, and what a call looks it up by: a type by itself
+  abbrev mutual
+    pub type_of : Val → Option ℕ
+    type_of (int t n) = some t
+    type_of (bool b) = some 1
+    type_of (flt s u) = some 7
+    type_of nothing = some 2
+    type_of (ty t) = a_type (answer (I.facts typeof) ((4096 + t) ∷ []))
+    type_of (sym s) = some 4
+    type_of (str s) = some 5
+    type_of (md m) = some 6
+    type_of (fn f) = some f
+    type_of (prim p) = none
+    type_of (tup vs) = join (types_of vs) (λ k. a_type (answer I.tuples k))
+    type_of (obj t vs) = some t
+    type_of (ref t vs i) = none
+    type_of (own t n) = some t
+    type_of (item t n i) = some t
+    type_of strange = none
+    pub types_of : Vals → Option (List ℕ)
+    types_of empty = some []
+    types_of (more v vs) = all_or_none (type_of v) (types_of vs)
+  abbrev pub key_of : Val → Option ℕ
+  key_of (ty t) = some (4096 + t)
+  key_of v = type_of v
+  abbrev pub keys_of : List Val → Option (List ℕ)
+  keys_of [] = some []
+  keys_of (v ∷ vs) = all_or_none (key_of v) (keys_of vs)
+
+  -- a value in a question about types
+  abbrev pub code_of : Val → Option ℕ
+  code_of (ty t) = some (4096 + t)
+  code_of (sym s) = some (8192 + s)
+  code_of (md m) = some (12288 + m)
+  code_of (int t n) = cond (eqb t 0) (cond (ltb n 4096) (some (16384 + n)) none) none
+  code_of (bool b) = some (cond b 20481 20480)
+  code_of (tup empty) = some 24576
+  code_of (tup (more (sym s) empty)) = some (28672 + s)
+  code_of (fn f) = some f
+  code_of _ = none
+  abbrev pub codes_of : List Val → Option (List ℕ)
+  codes_of [] = some []
+  codes_of (v ∷ vs) = all_or_none (code_of v) (codes_of vs)
+  abbrev pub ask : Primitive → List Val → Out
+  ask p vs = give (join (codes_of vs) (answer (I.facts p)))
+
+  -- two words of one type
+  abbrev pub both : ℕ → ℕ → (ℕ → Out) → Out
+  both s t k = cond (eqb s t) (k (width t)) fails
+
+  abbrev pub fails_if : Bool → Out → Out
+  fails_if b o = cond b fails o
+
+  abbrev pub do_prim : Primitive → List Val → Out
+  do_prim add_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (int t (add w a b)))
+  do_prim sub_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (int t (sub w a b)))
+  do_prim mul_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (int t (mul w a b)))
+  do_prim neg_int (int t a ∷ []) = gives (int t (neg (width t) a))
+  do_prim flipsign_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (int t (flipsign w a b)))
+  do_prim and_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (int t (band a b)))
+  do_prim and_int (bool a ∷ bool b ∷ []) = gives (bool (cond a b false))
+  do_prim or_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (int t (bor a b)))
+  do_prim or_int (bool a ∷ bool b ∷ []) = gives (bool (cond a true b))
+  do_prim xor_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (int t (bxor a b)))
+  do_prim xor_int (bool a ∷ bool b ∷ []) = gives (bool (differ a b))
+  do_prim not_int (int t a ∷ []) = gives (int t (flip (width t) a))
+  do_prim not_int (bool a ∷ []) = gives (bool (not a))
+  do_prim shl_int (int t a ∷ int s k ∷ []) = gives (int t (shl (width t) a k))
+  do_prim ashr_int (int t a ∷ int s k ∷ []) = gives (int t (ashr (width t) a k))
+  do_prim lshr_int (int t a ∷ int s k ∷ []) = gives (int t (lshr (width t) a k))
+  do_prim cttz_int (int t a ∷ []) = gives (int t (low_zeros (width t) a))
+  do_prim ctlz_int (int t a ∷ []) = gives (int t (width t - digits a))
+  do_prim ctpop_int (int t a ∷ []) = gives (int t (ones (width t) a))
+  do_prim slt_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (bool (slt w a b)))
+  do_prim sle_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (bool (sle w a b)))
+  do_prim ult_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (bool (ult a b)))
+  do_prim ule_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (bool (not (ult b a))))
+  do_prim eq_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (bool (same_word a b)))
+  -- `sdiv_int` has no defined answer for 0 and for the smallest word by -1; the checked one throws
+  do_prim sdiv_int (int s a ∷ int t b ∷ []) = both s t (λ w. fails_if (same_word b 0) (fails_if (quot_leaves w a b) (gives (int t (quot w a b)))))
+  do_prim checked_sdiv_int (int s a ∷ int t b ∷ []) =
+    both s t (λ w. cond (same_word b 0) (throws I.divide_error) (cond (quot_leaves w a b) (throws I.divide_error) (gives (int t (quot w a b)))))
+  do_prim checked_udiv_int (int s a ∷ int t b ∷ []) = both s t (λ w. cond (same_word b 0) (throws I.divide_error) (gives (int t (a / b))))
+  do_prim checked_urem_int (int s a ∷ int t b ∷ []) = both s t (λ w. cond (same_word b 0) (throws I.divide_error) (gives (int t (a % b))))
+  do_prim checked_srem_int (int s a ∷ int t b ∷ []) = both s t (λ w. cond (same_word b 0) (throws I.divide_error) (gives (int t (rem w a b))))
+  do_prim checked_smul_int (int s a ∷ int t b ∷ []) = both s t (λ w. gives (tup (more (int t (mul w a b)) (more (bool (mul_leaves w a b)) empty))))
+  do_prim sext_int (ty t ∷ int s a ∷ []) = fails_if (leb (width t) (width s)) (gives (int t (widen (width s) (width t) a)))
+  do_prim zext_int (ty t ∷ int s a ∷ []) = fails_if (leb (width t) (width s)) (gives (int t a))
+  do_prim zext_int (ty t ∷ bool b ∷ []) = fails_if (leb (width t) 8) (gives (int t (cond b 1 0)))
+  do_prim trunc_int (ty t ∷ int s a ∷ []) = fails_if (eqb (width t) 0) (fails_if (leb (width s) (width t)) (gives (int t (cut (width t) a))))
+  do_prim bitcast (ty t ∷ int s a ∷ []) = both (width t) (width s) (λ w. gives (int t a))
+  -- doubles, as far as a finite one that isn't too large goes
+  do_prim sitofp (ty t ∷ int s a ∷ []) = fails_if (not (eqb t 7)) (gives (flt (below_zero (width s) a) (from_whole (mag (width s) a))))
+  do_prim sqrt_llvm (flt false u ∷ []) = gives (flt false (fsqrt u))
+  do_prim trunc_llvm (flt s u ∷ []) = gives (flt s (ftrunc u))
+  do_prim lt_float (flt false u ∷ flt false v ∷ []) = gives (bool (ltb u v))
+  do_prim lt_float (flt true u ∷ flt true v ∷ []) = gives (bool (ltb v u))
+  do_prim lt_float (flt false u ∷ flt true v ∷ []) = gives (bool false)
+  do_prim lt_float (flt true u ∷ flt false v ∷ []) = gives (bool (ltb 0 (u + v)))
+  do_prim le_float (flt false u ∷ flt false v ∷ []) = gives (bool (leb u v))
+  do_prim le_float (flt true u ∷ flt true v ∷ []) = gives (bool (leb v u))
+  do_prim le_float (flt true u ∷ flt false v ∷ []) = gives (bool true)
+  do_prim le_float (flt false u ∷ flt true v ∷ []) = gives (bool (eqb (u + v) 0))
+  do_prim eq_float (flt false u ∷ flt false v ∷ []) = gives (bool (eqb u v))
+  do_prim eq_float (flt true u ∷ flt true v ∷ []) = gives (bool (eqb u v))
+  do_prim eq_float (flt _ u ∷ flt _ v ∷ []) = gives (bool (eqb (u + v) 0))
+  do_prim sub_float (flt false u ∷ flt false v ∷ []) = cond (leb v u) (gives (flt false (nearest (2 * (u - v))))) (gives (flt true (nearest (2 * (v - u)))))
+  do_prim fptosi (ty t ∷ flt s u ∷ []) = fails_if (eqb (width t) 0) (fails_if (leb (2 ^ (width t - 1)) (u / unit)) (gives (int t (word (width t) s (u / unit)))))
+  -- values and types
+  do_prim egal (a ∷ b ∷ []) = give (join (alike a b) (λ r. some (bool r)))
+  do_prim isa (v ∷ ty t ∷ []) = give (join (key_of v) (λ k. answer (I.facts isa) (k ∷ t ∷ [])))
+  do_prim typeassert (v ∷ ty t ∷ []) = elim (join (key_of v) (λ k. answer (I.facts isa) (k ∷ t ∷ []))) [ some (bool true) ↦ gives v | _ ↦ fails ]
+  do_prim typeof (v ∷ []) = give (join (type_of v) (λ t. some (ty t)))
+  do_prim bitsizeof (v ∷ []) = give (join (key_of v) (λ k. answer (I.facts bitsizeof) (k ∷ [])))
+  do_prim nfields (v ∷ []) = give (join (key_of v) (λ k. answer (I.facts nfields) (k ∷ [])))
+  do_prim sizeof (v ∷ []) = give (join (key_of v) (λ k. answer (I.facts sizeof) (k ∷ [])))
+  do_prim ifelse_ (bool b ∷ x ∷ y ∷ []) = gives (cond b x y)
+  do_prim tuple_ vs = gives (tup (pack vs))
+  do_prim throw_ (v ∷ []) = throws v
+  do_prim getfield (tup vs ∷ int t i ∷ []) = give (part vs i)
+  do_prim getfield (tup vs ∷ int t i ∷ bool _ ∷ []) = give (part vs i)
+  do_prim getfield (obj t vs ∷ int s i ∷ []) = give (part vs i)
+  do_prim getfield (obj t vs ∷ sym s ∷ []) = give (join (place I.fields t s) (part vs))
+  do_prim getfield (ty t ∷ s ∷ []) = ask getfield (ty t ∷ s ∷ [])
+  do_prim memoryrefnew (ref t vs i ∷ int s j ∷ bool _ ∷ []) = gives (ref t vs (i + j - 1))
+  do_prim memoryrefnew (item t n i ∷ int s j ∷ bool false ∷ []) = gives (item t n (i + j - 1))      -- unchecked, as `Base` asks for it after its own check
+  do_prim memoryrefget (ref t vs i ∷ sym _ ∷ bool _ ∷ []) = give (part vs i)
+  do_prim getglobal vs = ask getglobal vs
+  do_prim applicable vs = ask applicable vs
+  do_prim apply_type vs = ask apply_type vs
+  do_prim fieldtype vs = ask fieldtype vs
+  do_prim subtype vs = ask subtype vs
+  do_prim _ _ = fails
+
+  abbrev pub value : Frame → Op → Option Val
+  value f (slot n) = join (nth f.slots n) (λ v. v)
+  value f (ssa n) = join (nth f.vals n) (λ v. v)
+  value f (lit v) = some v
+  value f (sparam n) = join (nth f.sps n) real
+  value f (defined n) = join (join (nth f.slots n) (λ v. v)) (λ _. some (bool true))
+  abbrev pub values : Frame → List Op → Option (List Val)
+  values f [] = some []
+  values f (o ∷ os) = join (value f o) (λ v. join (values f os) (λ vs. some (v ∷ vs)))
+
+  abbrev pub code_at : ℕ → ℕ → Option Stmt
+  code_at b pc = join (look I.bodies b) (λ c. look c.code pc)
+
+  -- a statement's value goes to its place, and to its slot if it names one
+  abbrev pub into : Option ℕ → Frame → Val → Frame
+  into none f v = record f { pc = suc f.pc; vals = put f.vals f.pc (some v) }
+  into (some t) f v = record f { pc = suc f.pc; slots = put f.slots t (some v); vals = put f.vals f.pc (some v) }
+  abbrev pub target : Option Stmt → Option ℕ
+  target (some (call t _)) = t
+  target (some (atom t _)) = t
+  target (some (new t _)) = t
+  target (some (new_of t _)) = t
+  target _ = none
+  abbrev pub wrote : Frame → Val → Frame
+  wrote f v = into (target (code_at f.body f.pc)) f v
+
+  abbrev pub back : Val → List Frame → State
+  back v [] = done v
+  back v (g ∷ gs) = run (wrote g v ∷ gs)
+
+  -- n slots: the arguments, the last taking the rest if the method says so, and then empty ones
+  abbrev pub given : ℕ → ℕ → Bool → List Val → Option (List (Option Val))
+  given n zero va [] = some (blank n)
+  given n zero va (_ ∷ _) = none
+  given (suc n) (suc zero) true vs = some (some (tup (pack vs)) ∷ blank n)
+  given (suc n) (suc a) va (v ∷ vs) = join (given n a va vs) (λ r. some (some v ∷ r))
+  given _ _ _ _ = none
+
+  abbrev pub entered : ℕ → List Val → Option Body → List Val → List Frame → State
+  entered b sps none vs fs = stuck
+  entered b sps (some c) vs fs = elim (given c.slots c.args c.va vs) [ none ↦ stuck | some ss ↦ run (record { body = b; pc = 1; slots = ss; vals = blank c.size; sps = sps } ∷ fs) ]
+  abbrev pub enter : Option Entry → List Val → List Frame → State
+  enter none vs fs = stuck
+  enter (some e) vs fs = entered e.body e.sparams (look I.bodies e.body) vs fs
+  abbrev pub chosen : Option (List ℕ) → Option Entry
+  chosen (some (k ∷ ks)) = join (look I.methods k) (λ es. find es ks)
+  chosen _ = none
+
+  abbrev pub came : Out → Frame → List Frame → State
+  came (gives v) f fs = run (wrote f v ∷ fs)
+  came (throws v) f fs = raised v
+  came fails f fs = stuck
+
+  -- the machine for any table of primitives P; ours is `do_prim`. A theorem may run an equal table that is easier to follow
+  abbrev pub apply_by : (Primitive → List Val → Out) → List Val → Frame → List Frame → State
+  apply_by P (prim p ∷ vs) f fs = came (P p vs) f fs
+  apply_by P vs f fs = enter (chosen (keys_of vs)) vs (f ∷ fs)
+  -- tuples spread out as arguments
+  abbrev pub spread : List Val → Option (List Val)
+  spread [] = some []
+  spread (tup vs ∷ rest) = join (spread rest) (λ r. some (before vs r))
+  spread _ = none
+  abbrev pub apply_all_by : (Primitive → List Val → Out) → List Val → Frame → List Frame → State
+  apply_all_by P (prim apply_iterate ∷ it ∷ g ∷ vs) f fs = elim (spread vs) [ none ↦ stuck | some r ↦ apply_by P (g ∷ r) f fs ]
+  apply_all_by P vs f fs = apply_by P vs f fs
+
+  abbrev pub build : List Val → Frame → List Frame → State
+  build (ty t ∷ vs) f fs = run (wrote f (obj t (pack vs)) ∷ fs)
+  build _ f fs = stuck
+  abbrev pub build_of : List Val → Frame → List Frame → State
+  build_of (ty t ∷ tup vs ∷ []) f fs = run (wrote f (obj t vs) ∷ fs)
+  build_of _ f fs = stuck
+
+  abbrev pub exec_by : (Primitive → List Val → Out) → Stmt → Frame → List Frame → State
+  exec_by P (call t os) f fs = elim (values f os) [ none ↦ stuck | some vs ↦ apply_all_by P vs f fs ]
+  exec_by P (atom t o) f fs = elim (value f o) [ none ↦ stuck | some v ↦ run (wrote f v ∷ fs) ]
+  exec_by P (new t os) f fs = elim (values f os) [ none ↦ stuck | some vs ↦ build vs f fs ]
+  exec_by P (new_of t os) f fs = elim (values f os) [ none ↦ stuck | some vs ↦ build_of vs f fs ]
+  exec_by P (goto n) f fs = run (record f { pc = n } ∷ fs)
+  exec_by P (ifnot o n) f fs = elim (value f o) [ some (bool b) ↦ run (record f { pc = cond b (suc f.pc) n } ∷ fs) | _ ↦ stuck ]
+  exec_by P (ret o) f fs = elim (value f o) [ none ↦ stuck | some v ↦ back v fs ]
+  exec_by P (newvar n) f fs = run (record f { pc = suc f.pc; slots = put f.slots n none } ∷ fs)
+
+  abbrev pub step_by : (Primitive → List Val → Out) → State → State
+  step_by P (run (f ∷ fs)) = elim (code_at f.body f.pc) [ none ↦ stuck | some s ↦ exec_by P s f fs ]
+  step_by P (run []) = stuck
+  step_by P (done v) = done v
+  step_by P (raised v) = raised v
+  step_by P stuck = stuck
+  abbrev pub steps_by : (Primitive → List Val → Out) → ℕ → State → State
+  steps_by P zero s = s
+  steps_by P (suc n) s = steps_by P n (step_by P s)
+
+  abbrev pub apply : List Val → Frame → List Frame → State
+  apply = apply_by do_prim
+  abbrev pub apply_all : List Val → Frame → List Frame → State
+  apply_all = apply_all_by do_prim
+  abbrev pub exec : Stmt → Frame → List Frame → State
+  exec = exec_by do_prim
+  abbrev pub step : State → State
+  step = step_by do_prim
+  abbrev pub steps : ℕ → State → State
+  steps = steps_by do_prim
+
+  abbrev pub start : List Val → State
+  start vs = enter (chosen (keys_of vs)) vs []

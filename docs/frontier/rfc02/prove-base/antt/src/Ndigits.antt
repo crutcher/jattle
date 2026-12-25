@@ -1,0 +1,242 @@
+-- ndigits(x), base 10, for every Int64: rc1's code multiplies the number of binary digits by 1233/4096 and corrects by a table of powers of ten
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌, log2
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow
+from native.Nat use le_trans
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from native.Decide use dec_lt
+from std.Bool use false≢true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+from base.Image use image, ndigits_fn
+from base.Kernel use Frame, State, Val, Vals, back, bool, came, empty, give, int, more, part, put, run
+from base.Run use Returns, and_then, at, calling
+from base.Statements use Ndigits_right, W, i64
+from base.Words use add, ashr, band, below_zero, digits, flipsign, lshr, mag, mul, neg, same_word, sle, slt, sub, ult, up
+
+-- ---- The machine
+
+abbrev pub begin : ℕ → List Frame → State
+begin x fs = calling [ ndigits_fn, i64 x ] fs
+
+-- the top frame's %k becomes the truth value b
+abbrev pub over : State → ℕ → Bool → State
+over (run (f ∷ fs)) k b = run (record f { vals = put f.vals k (some (bool b)) } ∷ fs)
+over s k b = s
+-- the top frame gets what a primitive gave
+abbrev pub hand : State → Option Val → State
+hand (run (f ∷ fs)) o = came image (give o) f fs
+hand s o = s
+
+abbrev pub powers : Vals
+powers = more (int 8 1) (more (int 8 10) (more (int 8 100) (more (int 8 1000) (more (int 8 10000) (more (int 8 100000) (more (int 8 1000000)
+  (more (int 8 10000000) (more (int 8 100000000) (more (int 8 1000000000) (more (int 8 10000000000) (more (int 8 100000000000)
+  (more (int 8 1000000000000) (more (int 8 10000000000000) (more (int 8 100000000000000) (more (int 8 1000000000000000)
+  (more (int 8 10000000000000000) (more (int 8 100000000000000000) (more (int 8 1000000000000000000) (more (int 8 10000000000000000000) empty)))))))))))))))))))
+
+-- |x|, how many binary digits it has, and the first guess at the answer, as the code computes them
+abbrev pub size : ℕ → ℕ
+size x = flipsign 64 x x
+abbrev pub bits : ℕ → ℕ
+bits m = sub 64 64 (64 - digits m)
+abbrev pub guess : ℕ → ℕ
+guess t = add 64 (ashr 64 (mul 64 1233 t) 12) 1
+abbrev pub result : ℕ → ℕ → ℕ → ℕ
+result m n p = sub 64 n (cond (ult m p) 1 0)
+
+pub s0 : (x : ℕ) (fs : List Frame) → at 35 (begin x fs) ≡ over (at 35 (begin x fs)) 8 (same_word x 0)
+unfolding slt up
+s0 x fs = refl
+
+abbrev pub A : ℕ → List Frame → State
+A x fs = over (at 35 (begin x fs)) 8 false
+
+pub s1 : (x : ℕ) (fs : List Frame) → at 470 (A x fs) ≡ over (at 470 (A x fs)) 5 (ult (sub 64 (guess (bits (size x))) 1) 20)
+unfolding slt up same_word sle band mul
+s1 x fs = refl
+
+abbrev pub B : ℕ → List Frame → State
+B x fs = over (at 470 (A x fs)) 5 true
+
+pub s2 : (x : ℕ) (fs : List Frame) → at 10 (B x fs) ≡ hand (at 9 (B x fs)) (part powers (1 + guess (bits (size x)) - 1))
+unfolding slt up same_word sle band add ashr mul
+s2 x fs = refl
+
+pub s3 : (x p : ℕ) (fs : List Frame) → at 115 (hand (at 9 (B x fs)) (some (int 8 p)))
+  ≡ back image (cond (slt 64 1 (result (size x) (guess (bits (size x))) p)) (i64 (result (size x) (guess (bits (size x))) p)) (i64 1)) fs
+unfolding slt up same_word sle band add ashr mul
+s3 x p fs = refl
+
+pub zeros : (fs : List Frame) → at 71 (begin 0 fs) ≡ back image (i64 1) fs
+unfolding slt up same_word sle band flipsign
+zeros fs = refl
+
+-- The whole run for x ≠ 0, given what the two tests and the table answer
+pub runs : (x n p : ℕ) (fs : List Frame) → same_word x 0 ≡ false → guess (bits (size x)) ≡ n → ult (sub 64 n 1) 20 ≡ true
+  → part powers (1 + n - 1) ≡ some (int 8 p)
+  → at 630 (begin x fs) ≡ back image (cond (slt 64 1 (result (size x) n p)) (i64 (result (size x) n p)) (i64 1)) fs
+runs x n p fs nonzero is inside held =
+  and_then 515 115 (begin x fs) (hand (at 9 (B x fs)) (some (int 8 p))) _
+    (and_then 505 10 (begin x fs) (B x fs) _
+      (and_then 35 470 (begin x fs) (A x fs) _
+        (s0 x fs ∙ ap (over (at 35 (begin x fs)) 8) nonzero)
+        (s1 x fs ∙ ap (over (at 470 (A x fs)) 5) (ap (λ g. ult (sub 64 g 1) 20) is ∙ inside)))
+      (s2 x fs ∙ ap (hand (at 9 (B x fs))) (ap (λ g. part powers (1 + g - 1)) is ∙ held)))
+    (s3 x p fs ∙ ap (λ g. back image (cond (slt 64 1 (result (size x) g p)) (i64 (result (size x) g p)) (i64 1)) fs) is)
+
+-- ---- The numbers
+
+-- a test that holds below n, by trying them all
+unfoldable pub every : ℕ → (ℕ → Bool) → Bool
+every zero f = true
+every (suc n) f = cond (f n) (every n f) false
+
+pub both : (a b : Bool) → cond a b false ≡ true → (a ≡ true) × (b ≡ true)
+both true b h = (refl, h)
+both false b h = absurd (false≢true h)
+
+pub each : (n : ℕ) (f : ℕ → Bool) → every n f ≡ true → (k : ℕ) → k < n → f k ≡ true
+unfolding every
+each zero f h k lt = absurd omega
+each (suc n) f h k lt = at_or_below (each n f parts.1 k) (dec_lt k n)
+  where
+    parts : (f n ≡ true) × (every n f ≡ true)
+    parts = both (f n) (every n f) h
+    at_or_below : (k < n → f k ≡ true) → Dec (k < n) → f k ≡ true
+    at_or_below r (yes l) = r l
+    at_or_below r (no l) = ap f (omega (l, lt)) ∙ parts.0
+
+-- The guess from l + 1 binary digits, less 1
+abbrev pub low : ℕ → ℕ
+low l = 1233 * suc l / 4096
+
+pub fits_below : (l : ℕ) → l < 64 → leb (10 ^ (low l - 1)) (2 ^ l) ≡ true
+unfolding every
+fits_below = each 64 (λ l. leb (10 ^ (low l - 1)) (2 ^ l)) refl
+pub fits_above : (l : ℕ) → l < 64 → leb (2 ^ suc l) (10 ^ suc (low l)) ≡ true
+unfolding every
+fits_above = each 64 (λ l. leb (2 ^ suc l) (10 ^ suc (low l))) refl
+
+-- P at every number below n
+abbrev pub All : ℕ → (ℕ → Type 0) → Type 0
+All zero P = Unit {0}
+All (suc n) P = P n × All n P
+pub pick : (n : ℕ) (P : ℕ → Type 0) → All n P → (k : ℕ) → k < n → P k
+pick zero P h k lt = absurd omega
+pick (suc n) P h k lt = at_or_below (pick n P h.1 k) (dec_lt k n)
+  where
+    at_or_below : (k < n → P k) → Dec (k < n) → P k
+    at_or_below r (yes l) = r l
+    at_or_below r (no l) = subst P (omega (l, lt)) h.0
+
+pub table : (e : ℕ) → e < 20 → part powers (1 + suc e - 1) ≡ some (int 8 (10 ^ e))
+table = pick 20 (λ e. part powers (1 + suc e - 1) ≡ some (int 8 (10 ^ e))) (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, tt))))))))))))))))))))
+
+pub size_is : (x : ℕ) → 0 < x → x < W → size x ≡ mag 64 x
+unfolding flipsign mag neg below_zero
+size_is x pos lt = grind
+
+pub mag_range : (x : ℕ) → 0 < x → x < W → (0 < mag 64 x) × (mag 64 x ≤ 2 ^ 63)
+unfolding mag below_zero
+mag_range x pos lt = grind
+
+pub bits_is : (m : ℕ) → 0 < m → log2 m < 64 → bits m ≡ suc (log2 m)
+unfolding sub digits
+bits_is m pos lt = grind
+
+pub guess_is : (l : ℕ) → l < 64 → guess (suc l) ≡ suc (low l)
+unfolding add ashr mul below_zero lshr
+guess_is l lt = grind
+
+pub index_ok : (e : ℕ) → e < 20 → ult (sub 64 (suc e) 1) 20 ≡ true
+unfolding ult sub
+index_ok e lt = grind
+
+pub at_least_one : (d : ℕ) → d < 19 → cond (slt 64 1 (suc d)) (i64 (suc d)) (i64 1) ≡ i64 (suc d)
+unfolding slt up
+at_least_one zero lt = refl
+at_least_one (suc d) lt = grind
+
+-- What is claimed of the answer r for the number m
+abbrev pub Counts : ℕ → ℕ → Type 0
+Counts m r = (d : ℕ) × (d < 19) × (r ≡ suc d) × (m < 10 ^ suc d) × ((d ≡ 0) ⊎ (10 ^ d ≤ m))
+
+pub one_less : (e : ℕ) → e < 20 → sub 64 (suc e) 1 ≡ e
+unfolding sub
+one_less e lt = grind
+pub none_less : (e : ℕ) → e < 20 → sub 64 (suc e) 0 ≡ suc e
+unfolding sub
+none_less e lt = grind
+
+pub under_19 : (e m : ℕ) → e < 20 → 10 ^ e ≤ m → m ≤ 2 ^ 63 → e < 19
+under_19 e m lt a b = go (dec_lt e 19)
+  where
+    go : Dec (e < 19) → e < 19
+    go (yes l) = l
+    go (no l) = absurd (let h : 10 ^ 19 ≤ m = subst (λ k. 10 ^ k ≤ m) {y = 19} (omega (l, lt)) a in omega (h, b))
+
+pub is_less : (a b : ℕ) → ult a b ≡ true → a < b
+unfolding ult
+is_less a b t = grind
+pub isnt_less : (a b : ℕ) → ult a b ≡ false → b ≤ a
+unfolding ult
+isnt_less a b t = grind
+
+pub corrected : (e m : ℕ) → e < 20 → 0 < m → m ≤ 2 ^ 63 → 10 ^ (e - 1) ≤ m → m < 10 ^ suc e → Counts m (result m (suc e) (10 ^ e))
+corrected e m lt pos small a b = go e (ult m (10 ^ e)) refl lt a b
+  where
+    go : (e : ℕ) (t : Bool) → ult m (10 ^ e) ≡ t → e < 20 → 10 ^ (e - 1) ≤ m → m < 10 ^ suc e → Counts m (sub 64 (suc e) (cond t 1 0))
+    go zero true t lt a b = absurd (omega (is_less m 1 t, pos))
+    go (suc e) true t lt a b = (e, omega, one_less (suc e) lt, is_less m (10 ^ suc e) t, inr (subst (λ k. 10 ^ k ≤ m) {y = e} omega a))
+    go e false t lt a b = (e, under_19 e m lt (isnt_less m (10 ^ e) t) small, none_less e lt, b, inr (isnt_less m (10 ^ e) t))
+
+pub low_is : (l : ℕ) → l < 64 → low l < 20
+low_is l lt = grind
+
+pub log_small : (m : ℕ) → 0 < m → m ≤ 2 ^ 63 → log2 m < 64
+log_small m pos small = go (dec_lt (log2 m) 64)
+  where
+    go : Dec (log2 m < 64) → log2 m < 64
+    go (yes l) = l
+    go (no l) = absurd (let h : 2 ^ 64 ≤ m = le_trans (two-pow-le-two-pow 64 (log2 m) (omega (l))) (log2_self-le m pos) in omega (h, small))
+
+pub counts : (m : ℕ) → 0 < m → m ≤ 2 ^ 63 → Counts m (result m (suc (low (log2 m))) (10 ^ low (log2 m)))
+counts m pos small =
+  let l : log2 m < 64 = log_small m pos small in
+  let below : 10 ^ (low (log2 m) - 1) ≤ 2 ^ log2 m = grind only (fits_below (log2 m) l) in
+  let above : 2 ^ suc (log2 m) ≤ 10 ^ suc (low (log2 m)) = grind only (fits_above (log2 m) l) in
+  corrected (low (log2 m)) m (low_is (log2 m) l) pos small (le_trans below (log2_self-le m pos)) (le_trans (lt-log2_self m) above)
+
+pub guessed : (x : ℕ) → 0 < x → x < W → guess (bits (size x)) ≡ suc (low (log2 (mag 64 x)))
+guessed x pos lt =
+  let r : (0 < mag 64 x) × (mag 64 x ≤ 2 ^ 63) = mag_range x pos lt in
+  let l : log2 (mag 64 x) < 64 = log_small (mag 64 x) r.0 r.1 in
+  ap (λ m. guess (bits m)) (size_is x pos lt) ∙ ap guess (bits_is (mag 64 x) r.0 l) ∙ guess_is (log2 (mag 64 x)) l
+
+pub nonzero : (x : ℕ) → 0 < x → same_word x 0 ≡ false
+unfolding same_word
+nonzero x pos = grind
+
+-- **ndigits(x) is the number of decimal digits of |x|, and 1 for 0**
+pub ndigits_right : Ndigits_right
+unfolding mag below_zero
+ndigits_right zero lt = (0, omega, λ fs. (71, zeros fs), omega, inl refl)
+ndigits_right (suc x) lt = from_counts (counts (mag 64 (suc x)) r.0 r.1)
+  where
+    r : (0 < mag 64 (suc x)) × (mag 64 (suc x) ≤ 2 ^ 63)
+    r = mag_range (suc x) omega lt
+    e : ℕ
+    e = low (log2 (mag 64 (suc x)))
+    e_is : e < 20
+    e_is = low_is (log2 (mag 64 (suc x))) (log_small (mag 64 (suc x)) r.0 r.1)
+    from_counts : Counts (mag 64 (suc x)) (result (mag 64 (suc x)) (suc e) (10 ^ e))
+      → (d : ℕ) × (d < 19) × (Returns [ ndigits_fn, i64 (suc x) ] (i64 (suc d))) × (mag 64 (suc x) < 10 ^ suc d) × ((d ≡ 0) ⊎ (10 ^ d ≤ mag 64 (suc x)))
+    from_counts (d, lt19, is, under, over) =
+      (d, lt19,
+       (λ fs. (630, runs (suc x) (suc e) (10 ^ e) fs (nonzero (suc x) omega) (guessed (suc x) omega lt) (index_ok e e_is) (table e e_is)
+         ∙ ap (λ m. back image (cond (slt 64 1 (result m (suc e) (10 ^ e))) (i64 (result m (suc e) (10 ^ e))) (i64 1)) fs) (size_is (suc x) omega lt)
+         ∙ ap (λ r. back image (cond (slt 64 1 r) (i64 r) (i64 1)) fs) is
+         ∙ ap (λ v. back image v fs) (at_least_one d lt19))),
+       under, over)
