@@ -1,10 +1,10 @@
 // Tests of tools/typescript/lib/merge_queue.ts (#1741): import clashes, the landing plan, and picking,
 // a PR's own commits and landing on fixture repositories, with a fake GitHub.
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { duplicateImports, git, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Stack } from "../lib/merge_queue.ts";
+import { duplicateImports, duplicateTsImports, git, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Stack } from "../lib/merge_queue.ts";
 
 const run = spawnRunner;
 
@@ -20,6 +20,12 @@ test("a name imported twice after a merge (B19's builtin_supers, B20's Decl)", (
   expect(duplicateImports(text)).toEqual(["Decl", "builtin_supers"]);
   expect(duplicateImports("use a::b;\nuse c::{d, e as b2};\n")).toEqual([]);
   expect(duplicateImports("use a::{x as y};\nuse b::y;\n")).toEqual(["y"]);
+});
+
+test("a TypeScript name imported twice after a merge (B29's join)", () => {
+  const text = 'import { join } from "node:path";\nimport { spawnSync } from "node:child_process";\nimport { join } from "node:path";\nimport { a as b, type C } from "./x.ts";\n';
+  expect(duplicateTsImports(text)).toEqual(["join"]);
+  expect(duplicateTsImports('import { a as b } from "x";\nimport { a } from "y";\n')).toEqual([]);
 });
 
 const stack = (number: number, prs: [number, string][]): Stack => ({ number, base: "main", prs: prs.map(([n, s]) => ({ number: n, state: s })) });
@@ -78,6 +84,33 @@ test("a file main deleted and a layer changed stops the pick, never comes back",
   const r = pickAll(run, work, [edit]);
   expect(r.stoppedAt).toBe(edit);
   expect(r.notes.join("\n")).toContain("old.py: DU conflict");
+});
+
+test("a layer's change to the old single difftest.py is ported into the modules, not merged by lines", () => {
+  const { work, commit } = fixture();
+  const sh = (f: string, t: string) => { mkdirSync(join(work, f, ".."), { recursive: true }); writeFileSync(join(work, f), t); };
+  mkdirSync(join(work, "tools/python"), { recursive: true });
+  commit("tools/python/difftest.py", "OPS = [\n  'a',\n]\n", "old single file");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "checkout", "-q", "-b", "layer");
+  const edit = commit("tools/python/difftest.py", "OPS = [\n  'a',\n  'b',\n]\n", "adds b");
+  git(run, work, "checkout", "-q", "-b", "batch", "main");
+  // the split: an engine and a module; a fake port that writes the base-to-head diff's new lines to the module
+  sh("tools/python/difftest_split.py", [
+    "import sys, pathlib",
+    "if sys.argv[1] == 'check': sys.exit(0)",
+    "a = pathlib.Path(sys.argv[2]).read_text().splitlines(); b = pathlib.Path(sys.argv[3]).read_text().splitlines()",
+    "m = pathlib.Path('tools/python/difftest_gens/x.py'); m.write_text(m.read_text() + ''.join(l + '\\n' for l in b if l not in a))",
+    "print('changed x')",
+  ].join("\n") + "\n");
+  sh("tools/python/difftest_gens/x.py", "OPS = [\n  'a',\n");
+  git(run, work, "add", "tools/python");
+  commit("tools/python/difftest.py", "# the engine\n", "split");
+  const r = pickAll(run, work, [edit]);
+  expect(r.stoppedAt).toBeNull();
+  expect(readFileSync(join(work, "tools/python/difftest.py"), "utf8")).toBe("# the engine\n");
+  expect(readFileSync(join(work, "tools/python/difftest_gens/x.py"), "utf8")).toBe("OPS = [\n  'a',\n  'b',\n");
+  expect(r.notes.join("\n")).toContain("(port): changed x");
 });
 
 test("a PR's own commits skip what main has, by patch or by subject", () => {
@@ -148,4 +181,28 @@ test("landing: drafts readied, bases retargeted, main ends at the tested tree; a
   expect(land({ ...env, recorded: n => [pid(n === 1 ? c1 : c2)] }, tested, [[1, [c1]], [2, [c2]]])).toBe(true);
   expect(hub.calls).toEqual(["squash 1", "ready 2", "retarget 2", "squash 2"]);
   expect(lines.at(-1)).toContain("MERGE OK");
+});
+
+test("a stack merges once GitHub knows its rebuilt layers mergeable", () => {
+  const { origin, work, commit } = fixture();
+  git(run, work, "checkout", "-q", "-b", "s1", "origin/main");
+  const c1 = commit("x.txt", "x\n", "one");
+  git(run, work, "checkout", "-q", "-b", "s2");
+  const c2 = commit("y.txt", "y\n", "two");
+  git(run, work, "push", "-q", "origin", "s1", "s2");
+  const info = (number: number, head: string, base: string): PrInfo => ({ number, head, base, draft: false, state: "open", merged: false, title: `pr ${number}` });
+  const prs = new Map([[1, info(1, "s1", "main")], [2, info(2, "s2", "s1")]]);
+  const hub = fakeHub(origin, work, prs, [stack(10, [[1, "open"], [2, "open"]])]);
+  // GitHub answers null for a while after the push (the first four asks are the checks before it), then true
+  let asked = 0;
+  const pr = hub.pr;
+  hub.pr = n => ({ ...pr(n), mergeable: ++asked > 8 ? true : null });
+  const wt = join(work, "..", "wt");
+  git(run, work, "worktree", "add", "-q", "--detach", wt, "origin/main");
+  const pid = (c: string) => run(["git", "patch-id", "--stable"], work, run(["git", "show", c], work).stdout).stdout.split(" ")[0]!;
+  let sleeps = 0;
+  const env = { run, worktree: wt, hub, sleep: () => { sleeps++; }, log: () => {}, recorded: (n: number) => [pid(n === 1 ? c1 : c2)], currentPicks: (n: number) => [n === 1 ? c1 : c2] };
+  expect(land(env, c2, [[1, [c1]], [2, [c2]]])).toBe(true);
+  expect(hub.calls).toEqual(["stack 2"]);
+  expect(sleeps).toBeGreaterThanOrEqual(5);
 });

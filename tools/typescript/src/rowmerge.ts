@@ -35,9 +35,11 @@ export interface Conflict {
 /**
  * The lines that resolve a conflict in which both sides only added, or `null` when a side changed
  * or removed a base line. Lines all three sides share at the start and at the end are set aside
- * first; what is left of the base must be empty.
+ * first; what is left of the base must be empty. `dedupe` drops theirs' lines ours already has, right for
+ * rows and wrong for code, where two added functions share lines like `}` or `return x`: the merge queue
+ * (`lib/merge3.ts`) resolves code files too, and passes false.
  */
-export function bothAdded(c: Conflict): string[] | null {
+export function bothAdded(c: Conflict, dedupe = true): string[] | null {
     let { ours, base, theirs } = c;
     let head = 0;
     while (
@@ -70,7 +72,7 @@ export function bothAdded(c: Conflict): string[] | null {
     ours = ours.slice(0, ours.length - tail);
     theirs = theirs.slice(0, theirs.length - tail);
     const have = new Set(ours.filter((line) => line.trim() !== ""));
-    const added = theirs.filter((line) => !have.has(line));
+    const added = dedupe ? theirs.filter((line) => !have.has(line)) : [...theirs];
     // A blank line that only separated theirs' rows from what came before isn't doubled.
     while (added.length > 0 && added[0]!.trim() === "" && (ours.length === 0 || ours[ours.length - 1]!.trim() === "")) {
         added.shift();

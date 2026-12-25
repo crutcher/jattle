@@ -8,11 +8,14 @@
  * by similarity, in order). Then, per base line: changed on one side only, that side's line; changed on
  * both, a word-level three-way merge (`mergeWords`), accepted only when the two edits touch disjoint
  * stretches of the line; deleted on one side and changed on the other, unresolved. Lines a side added
- * stay in place. A block whose base is empty, where both sides only added, keeps ours, then theirs.
+ * stay in place. A block where both sides only added (past the lines all three share at its ends) is
+ * `rowmerge.ts`'s `bothAdded` (#1742), the one resolver of that case: ours, then theirs. Without its row
+ * files' dedupe, since this resolves code too, where two added functions share lines like `}`.
  *
  * An unresolved block is left as it was, markers and all, so it can't slip through: the caller checks
  * `unresolved`. Never a silent choice: a change on either side is kept or reported.
  */
+import { bothAdded } from "../src/rowmerge.ts";
 
 /** Edit operations between two sequences, as difflib's opcodes: `[tag, i1, i2, j1, j2]`. */
 export type Op = ["equal" | "replace" | "delete" | "insert", number, number, number, number];
@@ -118,7 +121,9 @@ export interface Resolution { text: string | null; notes: string[] }
 /** Resolve one block from its three sides, each a list of lines with their newlines. */
 export function resolveBlock(ours: string[], base: string[], theirs: string[]): Resolution {
   const notes: string[] = [];
-  if (base.length === 0) return { text: [...ours, ...theirs].join(""), notes: ["union (base empty)"] };
+  const strip = (ls: string[]) => ls.map(l => l.replace(/\n$/, ""));
+  const added = bothAdded({ ours: strip(ours), base: strip(base), theirs: strip(theirs) }, false);
+  if (added !== null) return { text: added.map(l => l + "\n").join(""), notes: ["both added (rowmerge)"] };
   const mo = pair(base, ours), mt = pair(base, theirs);
   const invO = new Map([...mo].map(([k, v]) => [v, k])), invT = new Map([...mt].map(([k, v]) => [v, k]));
   const res = new Map<number, string | null>();
