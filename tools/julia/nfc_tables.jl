@@ -104,7 +104,7 @@ table("COMP_FIRST", "The primary composites' first code points: $(length(comps))
 table("COMP_SECOND", "Their second code points.", [c[2] for c in comps])
 table("COMP_RESULT", "The composites.", [c[3] for c in comps])
 # A crate's directory, wherever its group puts it (#778).
-crate_path(name) = readchomp(`python3 $(joinpath(dirname(dirname(@__DIR__)), "tools", "python", "crate_dirs.py")) $name`)
+crate_path(name) = readchomp(`bun $(joinpath(dirname(dirname(@__DIR__)), "tools", "typescript", "src", "crate_dirs.ts")) $name`)
 write(joinpath(dirname(dirname(@__DIR__)), crate_path("normalize"), "src", "tables.rt"), take!(io))
 println("$(length(ranges)) class ranges, $(length(keys)) decompositions ($(length(data)) code points), $(length(comps)) compositions")
 

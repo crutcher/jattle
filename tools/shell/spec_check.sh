@@ -99,7 +99,7 @@ PY
 gone=""
 for crate in unicode utf8 lexer syntax; do
   printf 'pub mod types\npub mod specs\n' > "$project/src/$crate.antt"
-  cp -r "$root/$(python3 "$root/tools/python/crate_dirs.py" "$crate")/specs" "$project/src/$crate/specs"
+  cp -r "$root/$(bun "$root/tools/typescript/src/crate_dirs.ts" "$crate")/specs" "$project/src/$crate/specs"
   mv "$project/src/$crate/specs/Lib.antt" "$project/src/$crate/specs.antt"
   # `Impls.antt` holds a crate's trait impls' specs, which Rattle loads beside the module tree, not in it.
   rm -f "$project/src/$crate/specs/Impls.antt"
@@ -108,7 +108,7 @@ for crate in unicode utf8 lexer syntax; do
   rm -f "$project/src/$crate/specs/Allows.antt"
   sed -i '/^pub mod Allows$/d' "$project/src/$crate/specs.antt"
   # A crate without lemmas (`unicode`) has no `lemmas/` to copy.
-  lemmas="$root/$(python3 "$root/tools/python/crate_dirs.py" "$crate")/lemmas"
+  lemmas="$root/$(bun "$root/tools/typescript/src/crate_dirs.ts" "$crate")/lemmas"
   [ -d "$lemmas" ] && cp -r "$lemmas" "$project/src/$crate/specs/Lemmas"
   # A lemma that leans on Rattle's own library (`Rattle.core`) can't be checked by AnTT alone: leave it
   # out, and say so. The specs, which the spec tools evaluate, don't need the lemmas; Bazel checks them.
@@ -138,7 +138,7 @@ done
 mkdir -p "$project/src/facts/specs"
 printf 'pub mod specs\n' > "$project/src/facts.antt"
 printf 'pub mod Lemmas\n' > "$project/src/facts/specs.antt"
-facts="$root/$(python3 "$root/tools/python/crate_dirs.py" facts)"
+facts="$root/$(bun "$root/tools/typescript/src/crate_dirs.ts" facts)"
 cp -r "$facts/lemmas" "$project/src/facts/specs/Lemmas"
 cp "$facts/specs/Lemmas.antt" "$project/src/facts/specs/Lemmas.antt"
 for lemma in "$project/src/facts/specs/Lemmas"/*.antt; do

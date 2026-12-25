@@ -73,7 +73,7 @@ class NoWrittenPathsTest(unittest.TestCase):
             kind = "py" if path.suffix == ".py" else "other"
             for line, what in written_paths(path.read_text(), names, kind):
                 bad.append(f"{path.relative_to(ROOT)}:{line}: {what}")
-        self.assertEqual(bad, [], "use tools/python/crate_dirs.py, not a written crates/NAME path")
+        self.assertEqual(bad, [], "use crate_dirs (tools/python/crate_dirs.py, or tools/typescript/src/crate_dirs.ts in shell and Julia), not a written crates/NAME path")
 
     def test_the_check_sees_each_way_of_writing_one(self):
         names = {"nat", "eval"}
