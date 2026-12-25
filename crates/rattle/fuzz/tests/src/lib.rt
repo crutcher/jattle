@@ -6,12 +6,13 @@
 
 #[cfg(test)]
 mod tests {
-    use check::{any_word, bytes, check_all_pure, falsify, pick, vec_of, word, Choices, Config, Gen, Property};
-    use expect::{contains_substring, elements_are, eq, none, note, some, starts_with, verify_that_pure, verify_that_why};
+    use check::{any_word, bytes, case_seed, check_all_pure, falsify, pick, vec_of, word, Choices, Config, Gen, Property};
+    use expect::{contains_substring, elements_are, eq, ge, none, note, some, starts_with, verify_that_pure, verify_that_why};
     use fuzz::options::{decimal, parse, Budget, Options, DEFAULT_SECONDS};
     use fuzz::host;
     use fuzz::memory::run;
-    use fuzz::session::{Session};
+    use fuzz::mutate::mutate;
+    use fuzz::session::{Case, Session};
     use fuzz::stream;
     use std::env;
     use std::ffi::RefOsStr;
@@ -178,6 +179,12 @@ mod tests {
                 return Err(Failure::message(b"the generated case is missing"))
             };
             verify_that_pure!(fresh.describe(9), eq(b"--seed 9 --from 3 --cases 1\n".to_vec()))?;
+            let made = Case::Generated(2, vec![1, 16]);
+            let mut expected = Text::new();
+            expected.push(b"Choices::continuing(&[0x1, 0x10].to_vec(), ");
+            expected.push_decimal(case_seed(5, 2));
+            expected.push(b")\n");
+            verify_that_pure!(made.describe(5), eq(expected.bytes().to_vec()))?;
             Ok(())
         }).finish()
     }
@@ -354,6 +361,154 @@ mod tests {
                 1
             }
         }
+    }
+
+    /// Fails after five words in a row that one in 64 hits: one case in 10^9 by chance alone.
+    /// It reports how far each case gets, if `tells`.
+    #[derive(Drop)]
+    struct Combination {
+        tells: bool,
+    }
+
+    impl Property for Combination {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let wanted: [u64; 5] = [12, 34, 56, 7, 28];
+            let mut depth: u64 = 0;
+            for &one in &wanted {
+                if word(c, 0, 63) != one {
+                    return true;
+                }
+                depth = depth.saturating_add(1);
+                if self.tells {
+                    c.feature(b"depth", depth);
+                }
+            }
+            false
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn features_guide_it_where_chance_does_not_reach() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let silent = run(b"Combination", &Combination { tells: false }, &options(Some(200000), None, 1), Vec::new());
+            verify_that_pure!(silent.is_clean, eq(true))?;
+            verify_that_pure!(silent.saved.len(), eq(0))?;
+            let found = run(b"Combination", &Combination { tells: true }, &options(Some(200000), None, 1), Vec::new());
+            verify_that_pure!(found.is_clean, eq(false))?;
+            verify_that_pure!(found.said, contains_substring(b"4 that reached something new"))?;
+            // Four streams that got further, and the find, which is the combination itself.
+            verify_that_pure!(found.saved.len(), eq(5))?;
+            verify_that_pure!(stream::read(&found.saved[4].1), some(eq(vec![12u64, 34, 56, 7, 28])))?;
+            Ok(())
+        }).finish()
+    }
+
+    /// Whether `out` is `stream` up to `cut`, then `rest` from `from`.
+    fn joins(out: &[u64], stream: &[u64], cut: usize, rest: &[u64], from: usize) -> bool {
+        let mut expected: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        for &one in stream {
+            if i < cut {
+                expected.push(one);
+            }
+            i = i.saturating_add(1);
+        }
+        i = 0;
+        for &one in rest {
+            if from <= i {
+                expected.push(one);
+            }
+            i = i.saturating_add(1);
+        }
+        out == expected.as_slice()
+    }
+
+    #[test]
+    #[partial]
+    fn mutates_in_each_way() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, rng: &mut Rng| -> Result<(), Failure>
+        {
+            let stream: [u64; 4] = [1, 2, 3, 4];
+            let other: [u64; 3] = [7, 8, 9];
+            // How many results are: cut short, one choice changed, a block lost, a block repeated,
+            // and the start of one with the end of the other. `strange` counts any other.
+            let (mut cut, mut changed, mut lost, mut repeated, mut spliced, mut strange) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+            for _ in 0..2000 {
+                let out = mutate(&stream, &other, rng);
+                let mut found = false;
+                for at in 0..4usize {
+                    if !found && joins(&out, &stream, at, &[], 0) {
+                        cut = cut.saturating_add(1);
+                        found = true;
+                    }
+                    for end in 0..5usize {
+                        if !found && at < end && end < 4 && joins(&out, &stream, at, &stream, end) {
+                            lost = lost.saturating_add(1);
+                            found = true;
+                        }
+                        // Up to `end`, and again from `at`.
+                        if !found && at < end && joins(&out, &stream, end, &stream, at) {
+                            repeated = repeated.saturating_add(1);
+                            found = true;
+                        }
+                        if !found && end < 3 && joins(&out, &stream, at, &other, end) {
+                            spliced = spliced.saturating_add(1);
+                            found = true;
+                        }
+                    }
+                }
+                if !found {
+                    if out.len() == 4 {
+                        changed = changed.saturating_add(1);
+                    } else {
+                        strange = strange.saturating_add(1);
+                    }
+                }
+            }
+            // Each way is about one in five, and some of one read as another.
+            verify_that_pure!(strange, eq(0))?;
+            verify_that_pure!(cut, ge(200))?;
+            verify_that_pure!(changed, ge(200))?;
+            verify_that_pure!(lost, ge(100))?;
+            verify_that_pure!(repeated, ge(200))?;
+            verify_that_pure!(spliced, ge(200))?;
+            Ok(())
+        }).finish()
+    }
+
+    /// Always holds, and reaches the same one thing each time.
+    struct ReachesOne;
+
+    impl Property for ReachesOne {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            word(c, 0, 9);
+            c.feature(b"one", 1);
+            true
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn a_kept_stream_is_not_new_again() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let first = run(b"ReachesOne", &ReachesOne, &options(Some(50), None, 1), Vec::new());
+            verify_that_pure!(first.saved.len(), eq(1))?;
+            verify_that_pure!(first.said, contains_substring(b"held for 50 cases, 1 that reached something new"))?;
+            // The next run has the corpus, so none of its own cases reaches anything new.
+            let second = run(b"ReachesOne", &ReachesOne, &options(Some(50), None, 2), first.saved.clone());
+            verify_that_pure!(second.saved.len(), eq(0))?;
+            verify_that_pure!(second.said, contains_substring(b"held for 50 cases and 1 of the corpus, in"))?;
+            Ok(())
+        }).finish()
     }
 
     /// A stream is read back from its file, whatever is said about it.

@@ -35,7 +35,7 @@ bazel-bin/crates/math/nat/fuzz/nat_fuzz AddsBack --seconds 60 --seed 7
 | `TARGET...` | The properties to run, by their structs' names. With none, every one, in turn. |
 | `--seconds N`, `--cases N` | Each target's budget: it stops at whichever comes first. With neither, 10 seconds. |
 | `--seed N` | Where the cases are drawn from, 1 if it isn't given. |
-| `--from N` | The first case's number, 0 if it isn't given. `--seed S --from K --cases 1` runs one case again. |
+| `--from N` | The first case's number, 0 if it isn't given. `--seed S --from K --cases 1` runs one case again. Leave out `--corpus` then: with kept streams, the case may be made from one of them instead. |
 | `--corpus DIR` | Keeps each target's corpus in `DIR/TARGET/`, which is made if it isn't there. |
 | `--list` | Names the targets, and runs none. |
 
@@ -52,7 +52,7 @@ all of them before any new case, whatever the budget:
 |---|---|
 | `find-HASH` | A stream that failed, with the report as comments above it. |
 | `new-HASH` | A stream that reached something new. |
-| `running` | The case under way. It is removed at the end, so one that is there means that the last run was killed, or ran out of stack or memory. The next run reports it, and moves it to `stopped-HASH`. |
+| `running` | The case under way. It is removed at the end, so one that is there means that the last run was killed, or ran out of stack or memory. The next run reports it, and moves it to `stopped-HASH`. If it gives a command line, use that without `--corpus`. |
 | `stopped-HASH` | How to run a case that a run stopped in. It isn't replayed, since it would stop the next run too. |
 
 If a kept stream fails, the target ends after the corpus, and no new case runs. A find that passes again
@@ -81,12 +81,36 @@ To keep it as a regression, in the property's test:
 
 In a test on `testkit`'s runner, it is `check_kept_pure`, with the body's `log` for `&mut recorder`.
 
+## Guidance
+
+Random cases rarely line up several unlikely things. A property can say how far a case got, with
+`Choices::feature`, and the run then keeps what gets further:
+
+```rust
+for token in tokenize(&source) {
+    c.feature(b"kind", code(token.kind) as u64);
+}
+c.feature(b"depth", tree.depth());
+```
+
+- **What is new** is a pair of label and value that no case of the run or of its corpus reached. The stream
+  of a case that passes and reaches one is kept, as `new-HASH` if there is a corpus.
+- **What is kept is built on.** Once there are kept streams, half the cases are made from them: one is cut
+  short and goes on at random, has a choice changed, loses or repeats a block, or gets another's end.
+- **A property that reports nothing** runs on fresh cases only, unless its corpus has finds that pass now:
+  cases are made from those too.
+
+Report values that come in tens or hundreds (a kind, a depth, a length's number of bits), not a number
+that is new each time, or everything is kept. There is no coverage instrumentation: the property chooses
+what counts.
+
 ## Modules
 
 | Module | What it holds |
 |---|---|
 | the crate root | `fuzz_targets!`, a binary's whole `main`. |
 | `options` | The command line: `parse`, `Options`, and `Budget`, whose `is_spent` is proved to be `specs.spent`. |
+| `mutate` | New streams from kept ones, in one of five ways. |
 | `stream` | The text of a kept stream: `write`, `read` and its file `name`. |
 | `session` | One target's run, with no I/O: `next` gives a case, `run` runs it, and what to do about it comes back as `Effect`s. |
 | `host` | The I/O: it reads the arguments, the clock and the corpus, and performs the effects. |
@@ -95,7 +119,8 @@ In a test on `testkit`'s runner, it is `check_kept_pure`, with the body's `log` 
 ## Semantics
 
 - **A run is a `check` run, only longer.** Case K of seed S is `check`'s case K of seed S, so a test
-  with that seed and more than K cases draws it too.
+  with that seed and more than K cases draws it too. A case made from a kept stream is the exception, and
+  its report says so.
 - **A failure ends its target,** since a longer run would mostly find the same bug again. The other
   targets still run.
 - **The budget is checked between cases.** Every case ends, since a property is total, but a long one isn't

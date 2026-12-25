@@ -100,13 +100,16 @@ nothing more is known.
 
 - **The stream.** `Choices::draw(max)` gives a number from 0 to `max`. In a random case it is drawn
   from a seeded generator; when a stream is replayed it is the next given choice, lowered to `max`,
-  or 0 past the end. A case makes at most 8,192 choices, after which every draw is 0, which ends any
-  list that draws `more` before each item.
+  or 0 past the end (`Choices::continuing` goes on at random there instead). A case makes at most 8,192
+  choices, after which every draw is 0, which ends any list that draws `more` before each item.
 - **Shrinking.** In rounds (at most 100, while one finds something simpler), it deletes blocks of
   choices, the largest first, and then makes each choice as small as it can: 0 if that still fails,
   or else the least failing value, found by halving the gap between a passing and a failing one. A
   change is kept when the property still fails. "Simpler" is shorter, then smaller at the first
   difference.
+- **Features.** `c.feature(label, value)` says that a case reached something, such as a token's kind.
+  `check` ignores it; [`fuzz`](../fuzz#guidance) keeps and builds on a case that reaches a new one. It draws
+  nothing, so adding one changes no case.
 - **Determinism.** A run with the same `Config` (cases and seed) draws the same cases.
 
 ## How it is checked
