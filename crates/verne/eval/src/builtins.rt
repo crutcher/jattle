@@ -10,6 +10,7 @@ use syntax::messages::{repr_char, repr_invalid};
 use lexer::scan::same;
 use lexer::widths::char_count;
 use crate::text;
+use crate::chars;
 use types::builtins::{BOOL, COUNT, FLOAT64, FUNCTION, INT64};
 use types::type_of::declare_function;
 use types::{Decl, NO_WRAPPER};
@@ -1036,7 +1037,17 @@ fn text_pair(o: u64, x: &Value, y: &Value) -> bool
             _ => (o == 55) & (is_text(x) | is_text(y)),
         },
         Value::Char(_) => match y {
-            Value::Char(_) => ordering(o) | (o == 55),
+            Value::Char(_) => ordering(o) | (o == 2) | (o == 55),
+            Value::Int(_) => (o == 1) | (o == 2) | (o == 55),
+            Value::Bool(_) => (o == 1) | (o == 2) | (o == 55),
+            _ => (o == 55) & (is_text(x) | is_text(y)),
+        },
+        Value::Int(_) => match y {
+            Value::Char(_) => (o == 1) | (o == 55),
+            _ => (o == 55) & (is_text(x) | is_text(y)),
+        },
+        Value::Bool(_) => match y {
+            Value::Char(_) => (o == 1) | (o == 55),
             _ => (o == 55) & (is_text(x) | is_text(y)),
         },
         _ => (o == 55) & (is_text(x) | is_text(y)),
@@ -1050,13 +1061,15 @@ fn text_pair(o: u64, x: &Value, y: &Value) -> bool
 fn text_shape(o: u64, vs: &[Value]) -> bool
     ensures { result ≡ b.text_shape o vs.now }
 {
-    if !((o == 32) | (o == 33) | (o == 39) | (o == 40) | (o == 41) | ordering(o) | ((52 <= o) & (o <= 56))) {
+    if !((o == 1) | (o == 2) | (o == 28) | (o == 29) | (o == 32) | (o == 33) | (o == 39) | (o == 40) | (o == 41) | ordering(o)
+        | ((52 <= o) & (o <= 56)))
+    {
         return false;
     }
     if vs.len() == 1 {
         return match &vs[0] {
             Value::Str(_) => (o == 32) | (o == 39) | (o == 40) | (o == 41) | (o == 52),
-            Value::Char(_) => (o == 32) | (o == 52),
+            Value::Char(_) => (o == 32) | (o == 52) | (o == 28) | (o == 29),
             _ => false,
         };
     }
@@ -1134,11 +1147,83 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                 if o == 55 {
                     return Outcome::Ok(Value::Bool(identical(x, y)));
                 }
+                if o == 2 {
+                    return char_diff(*c, *d);
+                }
                 Outcome::Ok(Value::Bool(ordered_by(o, *c < *d, *d < *c)))
+            }
+            Value::Int(k) => {
+                if o == 55 {
+                    return Outcome::Ok(Value::Bool(identical(x, y)));
+                }
+                char_shift_out(o == 2, *c, *k)
+            }
+            Value::Bool(k) => {
+                if o == 55 {
+                    return Outcome::Ok(Value::Bool(identical(x, y)));
+                }
+                char_shift_out(o == 2, *c, if *k { 1 } else { 0 })
+            }
+            _ => Outcome::Ok(Value::Bool(identical(x, y))),
+        },
+        Value::Int(k) => match y {
+            Value::Char(c) => {
+                if o == 55 {
+                    return Outcome::Ok(Value::Bool(identical(x, y)));
+                }
+                char_shift_out(false, *c, *k)
+            }
+            _ => Outcome::Ok(Value::Bool(identical(x, y))),
+        },
+        Value::Bool(k) => match y {
+            Value::Char(c) => {
+                if o == 55 {
+                    return Outcome::Ok(Value::Bool(identical(x, y)));
+                }
+                char_shift_out(false, *c, if *k { 1 } else { 0 })
             }
             _ => Outcome::Ok(Value::Bool(identical(x, y))),
         },
         _ => Outcome::Ok(Value::Bool(identical(x, y))),
+    }
+}
+
+/// `c + y`, or `c - y` when `neg` (`b.char_shift_out`, #1582): a character, or refused where Julia throws.
+fn char_shift_out(neg: bool, c: u32, y: u64) -> Outcome
+    ensures { result ≡ b.char_shift_out neg c y }
+{
+    match chars::char_shift(neg, c, y) {
+        Some(w) => Outcome::Ok(Value::Char(w)),
+        None => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `c - d` (`b.char_diff`, #1582): the code points' difference.
+fn char_diff(c: u32, d: u32) -> Outcome
+    ensures { result ≡ b.char_diff c d }
+{
+    match chars::codepoint(c) {
+        None => Outcome::Thrown(Exception::Unsupported),
+        Some(p) => match chars::codepoint(d) {
+            None => Outcome::Thrown(Exception::Unsupported),
+            Some(q) => Outcome::Ok(Value::Int(int64::sub(p, q))),
+        },
+    }
+}
+
+/// `Int64(c)` (29) and `Float64(c)` (28) (`b.char_number`, #1582): of the code point.
+fn char_number(o: u64, c: u32) -> Outcome
+    ensures { result ≡ b.char_number o c }
+{
+    match chars::codepoint(c) {
+        None => Outcome::Thrown(Exception::Unsupported),
+        Some(p) => {
+            if o == 29 {
+                Outcome::Ok(Value::Int(p))
+            } else {
+                Outcome::Ok(Value::Float(float64::to_float(p)))
+            }
+        }
     }
 }
 
@@ -1229,6 +1314,9 @@ fn text_call(o: u64, vs: &[Value]) -> Outcome
             Value::Char(c) => {
                 if o == 32 {
                     return Outcome::Ok(Value::Int(1));
+                }
+                if (o == 28) | (o == 29) {
+                    return char_number(o, *c);
                 }
                 let mut bytes: Vec<u8> = Vec::new();
                 print::print_char(&mut bytes, *c);
