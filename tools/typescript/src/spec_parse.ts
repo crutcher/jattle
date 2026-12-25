@@ -21,7 +21,7 @@
  * tool's order, so a seed gives the texts it gave.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { AnttError, anttNf } from "../lib/antt.ts";
@@ -29,7 +29,7 @@ import { cratePath } from "../lib/crate_dirs.ts";
 import { juliaHeadName, juliaName, juliaTokenName } from "../lib/julia_names.ts";
 import { PyRandom } from "../lib/pyrandom.ts";
 import { type PyValue, pyRepr, pyValue, tuple } from "../lib/pyrepr.ts";
-import { Exit, juliaCommand, rattleVariants, requireReferenceJulia, ROOT, SPACE, WORD } from "../lib/toolkit.ts";
+import { Exit, juliaCommand, pyGlob, rattleVariants, requireReferenceJulia, ROOT, SPACE, WORD } from "../lib/toolkit.ts";
 
 const LEXER = join(ROOT, "bazel-bin/tests/conformance/lexer/lex_unproved");
 /** The nesting limit that the spec is evaluated with. */
@@ -357,32 +357,6 @@ function int(text: string | undefined): number {
   return Number.parseInt(text, 10);
 }
 
-/** Python's code-point order on strings. */
-const byCodePoint = (a: string, b: string) => {
-  const x = [...a];
-  const y = [...b];
-  for (let i = 0; i < Math.min(x.length, y.length); i++) {
-    const d = (x[i]?.codePointAt(0) ?? 0) - (y[i]?.codePointAt(0) ?? 0);
-    if (d) return d;
-  }
-  return x.length - y.length;
-};
-
-/** `glob.glob(DIR + "/**" + "/*.jl", recursive=True)`, sorted: the `.jl` files under DIR, hidden ones left out. */
-export function corpusFiles(dir: string): string[] {
-  const out: string[] = [];
-  const walk = (d: string) => {
-    for (const e of readdirSync(d, { withFileTypes: true })) {
-      if (e.name.startsWith(".")) continue;
-      const path = `${d}/${e.name}`;
-      if (e.isDirectory() || (e.isSymbolicLink() && existsSync(`${path}/.`))) walk(path);
-      else if (e.name.endsWith(".jl")) out.push(path);
-    }
-  };
-  if (existsSync(dir)) walk(dir);
-  return out.sort(byCodePoint);
-}
-
 const utf8 = (s: string) => new TextEncoder().encode(s);
 
 export function main(argv: string[]): number {
@@ -401,7 +375,7 @@ export function main(argv: string[]): number {
     }
     let paths: string[];
     if (args[0] === "--corpus") {
-      paths = corpusFiles(`${ROOT}/tests/conformance/parse`);
+      paths = pyGlob(`${ROOT}/tests/conformance/parse`, ".jl");
       const part = args[1];
       if (part !== undefined) paths = paths.filter((p) => p.includes(part));
     } else {

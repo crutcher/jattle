@@ -1,12 +1,12 @@
 /**
  * AnTT, standalone (#829; ported from `tools/python/toolkit.py`'s `spec_project`, `antt_binary` and
- * `antt_nf`, which stay for spec_tree.py): normal forms in `tools/shell/spec_check.sh`'s project.
+ * `antt_nf`, deleted with their last user, #1889): normal forms in `tools/shell/spec_check.sh`'s project.
  *
  * `anttNf` writes the project's `src/Try.antt` and runs `antt nf` on each name, with the project locked
  * meanwhile, so two tools running at once queue instead of overwriting each other's `Try.antt`. The lock
- * is `flock(2)` on the project's `Try.lock`, the one Python's `fcntl.flock` takes; Bun has no `flock`
- * of its own, so the critical section runs under `/usr/bin/flock` (util-linux), and Python and
- * TypeScript tools queue together.
+ * is `flock(2)` on the project's `Try.lock`, the one the Python tools took with `fcntl.flock`; Bun has no
+ * `flock` of its own, so the critical section runs under `/usr/bin/flock` (util-linux), and any tool
+ * that takes the same lock queues with these.
  */
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
