@@ -112,7 +112,7 @@ EOF
 echo "none"
 
 step "Every crate's README meets docs/CRATES.md's baseline"
-python3 tools/python/crate_docs.py > /tmp/crate_docs.$$ || { grep -v " ok$" /tmp/crate_docs.$$; rm -f /tmp/crate_docs.$$; fail "a crate's README is missing or lacks a section that docs/CRATES.md requires"; }
+bun tools/typescript/src/crate_docs.ts > /tmp/crate_docs.$$ || { grep -v " ok$" /tmp/crate_docs.$$; rm -f /tmp/crate_docs.$$; fail "a crate's README is missing or lacks a section that docs/CRATES.md requires"; }
 rm -f /tmp/crate_docs.$$
 echo "all of them"
 step "The crate groups' rules hold (#778)"
