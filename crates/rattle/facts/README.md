@@ -43,7 +43,7 @@ statement does.
 | `Bits` | Single bits, counting ones, and logic on bits. |
 | `Floats` | binary64 as RattleIeee defines it: what `odd` builds, a pattern's fields, `units`. |
 | `Fuel` | Fuel stability: a fuelled recursion whose step reads only handles below its own gives one answer at any fuel above the handle. |
-| `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation. |
+| `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation; `elim-some` and `elim-none`, an `elim` of an `Option` whose case is known. |
 | `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, and its law by length (AnTT alone checks it). |
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
 | `State` | State with a short circuit (`St S E A` is `S → Step E A × S`, Haskell's `ExceptT E (State S) A`: a stop keeps the state, as an imperative language keeps what ran before a throw; the file's header says why, and why the parameters come in this order): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). Loops over an `each`: `each_rest` with `-start`, `-step` (a stop ends the whole) and `-end`. |
@@ -56,7 +56,7 @@ statement does.
 | `Reader` | The Reader monad: `ask`, `asks`, `local`, its laws by computation; lens's `magnify` (a read of the part a `Lens` sees) and `zoom-read` (a read run through `zoom` leaves the state as it was); the shape of a context passed down (reval's `RCtx`, eval's code info, the parser's `Ctx`) (#864). |
 | `PlainState` | The State monad without failure (`PSt S A = S → A × S`, Haskell's `State s`): `pst-core` (its laws by computation), `get`, `gets`, `modify`; the shape of a builder threaded through a pass (#864). |
 | `PlainStateControl` | `PSt S` as a `Control` monad's invariant rules (#838): `keeps-pst-pure`, `keeps-pst-gets`, `keeps-pst-modify`, `keeps-pst-bind` (transitivity alone: nothing stops) and the loops `keeps-pst-mapM`, `keeps-pst-mapM_`, `keeps-pst-foldM` over `pst-core`, with State's `Keeps`. For "every step of a builder only appends": lowering's `newvars-extends` is one `keeps-pst-mapM_`. |
-| `Interning` | A store of distinct nodes as a `PSt` over it: `find_by eq`, `intern_by eq` (the first equal node's handle, or a new one at the end), `found_or_added`; `Prefix old new` (`prefix-refl`, `prefix-trans`), which every interning step keeps (`keeps-intern_by`), so old handles name the same nodes afterwards; `find_by-at` (what it finds is there, and equal); `find_by-step`, `-end` (a loop's walk), `-none`, `at-snoc`; `Distinct eq`, `distinct-snoc` and `keeps-distinct` (interning keeps a store distinct, for an `eq` that is reflexive and means equality). The shape of a hash-consed store of terms. |
+| `Interning` | A store of distinct nodes as a `PSt` over it: `find_by eq`, `intern_by eq` (the first equal node's handle, or a new one at the end), `found_or_added`; `Prefix old new` (`prefix-refl`, `prefix-trans`, `prefix-append`; read back by `prefix-at`, the same element at each old index, and `prefix-len`), which every interning step keeps (`keeps-intern_by`), so old handles name the same nodes afterwards; `find_by-at` (what it finds is there, and equal); `find_by-step`, `-end` (a loop's walk), `-none`, `at-snoc`; `Distinct eq`, `distinct-snoc` and `keeps-distinct` (interning keeps a store distinct, for an `eq` that is reflexive and means equality). The shape of a hash-consed store of terms. |
 | `Writer` | The Writer monad as a log kept in a state (mtl's `MonadWriter`), through a `Lens`: `tell_at` (any `Semigroup`; `tell_at-get`, `tell_at-tell_at`, `tell_at-list`), and for list logs `listen_at`, `censor_at` over any action `S → X × S`, with `told`, `listen_at-tell`, `censor_at-tell`; the shape of output that only grows (eval's trace) (#864). |
 
 ### `Lists`
@@ -131,6 +131,10 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
 - `dec b : (b ≡ true) ⊎ (b ≡ false)` and `dec_opt o : ((x : A) × (o ≡ some x)) ⊎ (o ≡ none)`, for
   `elim (dec …) [ | inl yes ↦ … | inr no ↦ … ]` with the case's equation in hand (#628). The `types`,
   `ir` and `syntax` crates had written them again, `dec_opt` once for each type it split.
+- `elim-some at : elim o [ | some y ↦ s y | none ↦ d ] ≡ s x`, for `at : o ≡ some x`, and `elim-none at`
+  (`≡ d`, for `at : o ≡ none`): one step of a function that looks something up and branches, such as
+  `types`' `atoms (suc f) L store h` at a handle that holds `n` (#712). `s` and `d` are read off the
+  goal, so there is no need to write the branches, or a step lemma for each function.
 
 ### `State`
 - **What it is:** a spec that threads a state by hand (`let r = f s in … r.1`), with a type of its own
