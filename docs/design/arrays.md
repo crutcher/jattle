@@ -433,7 +433,7 @@ This avoids evaluators that re-enter themselves from a builtin, which the machin
 3. **A reference into an object.** `MemoryRef` is an immutable value: a memory's cell and an offset. `getfield(ref, :ptr_or_offset)` is an address (class Any) and is refused; `memoryrefoffset` is exact.
 4. **Sharing.** Two arrays can hold refs into one memory, and `Dict`'s three memories (collections C12, #2052) are the same objects. Nothing in this survey's layers creates sharing between arrays, but the model allows it from the start.
 5. **Garbage, for the first time in quantity.** Each growth abandons a memory, and `[i, i + 1]` in a loop abandons an array and a memory per turn. #27's collector lines (the store's model, the roots, mark and sweep) are separate work and are not filed here; the edges a collector follows gain one case, a memory's assigned elements.
-6. **A size limit.** `Vector{Int}(undef, 10^12)` must not ask the host for the memory. `limits` gains a bound on one allocation, past which Verne refuses, as SPEC.md allows for `OutOfMemoryError`.
+6. **A size limit.** `Vector{Int}(undef, 10^12)` must not ask the host for the memory. `semantics` gains a bound on one allocation, past which Verne refuses, as SPEC.md allows for `OutOfMemoryError`.
 
 **One open choice shared by three designs:** how a host-backed object sits in a cell. A memory here, `Dict`'s host table (collections §8), and a string's bytes (RFC 09) each need a cell that isn't a list of fields. The first to land defines the cell kinds as one `data` with a case each, so the others add a case and no second mechanism.
 
@@ -483,7 +483,7 @@ Each layer is one stack. All are sub-issues of #27, in Backlog, with blocked-by 
    - *Blocked by* #1702; after #2041 (the same files).
 3. **eval: `Memory{T}` in the heap, and Core's memory builtins (#2059).**
    - §5's items 1 to 3 and 6; the six builtins of §1.1 with their errors; `Memory{T}(undef, n)`, `length`, `getindex`, `setindex!`, `isassigned` and `iterate` of a memory.
-   - Crates: `eval`, `base`, `limits`. Checks: a probe table of §1.1's errors; conformance programs over `Memory{Any}`.
+   - Crates: `eval`, `base`, `semantics`. Checks: a probe table of §1.1's errors; conformance programs over `Memory{Any}`.
    - *Blocked by* layer 2. Agrees the cell kinds with #2047 and RFC 09 (§5).
 4. **eval: `Vector{Any}` (#2060).**
    - `Vector{Any}()`, `Vector{Any}(undef, n)`, `Any[…]`, `[]`; `length`, `size`; scalar `getindex` and `setindex!` with §1.4's rules, `a[end]`, `a[i] = v` and `a[i] += 1` in lowering; `push!` and `pop!` over `_growend!` and `_deleteend!`; `iterate`, `for`, destructuring; `isassigned`; `===`; `getfield(a, :ref)` and `:size`.

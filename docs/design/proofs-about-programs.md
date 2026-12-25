@@ -65,7 +65,7 @@ invariant over `reval`.
 ### What the claim does not say
 
 - **That the binary's fuel is enough.** The claim holds for every fuel past some `k`, and `k` is
-  not bounded. The binary gives each statement `lim.cli`'s fuel (`2^62`, `limits/specs/Lib.antt:8`).
+  not bounded. The binary gives each statement `lim.cli`'s fuel (`2^62`, `semantics/specs/Lib.antt:8`).
   To reach the binary, the claim needs:
   - a visible bound on `k` (RFC 11 Proposal 1's `K`);
   - fuel monotonicity for `run_one`. `eval_ir-mono` (`eval/lemmas/Walk.antt:95`) covers code without
