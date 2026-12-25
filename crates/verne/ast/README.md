@@ -114,7 +114,7 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
 
 ## Pitfalls
 
-- **An interpolated string literal is joined into the text around it** (#70): `"a$("b")c"` is the
+- **An interpolated string literal is joined into the text around it** (#70, #1508): `"a$("b")c"` is the
   literal `"abc"`, where Julia's `Expr` is `(string "a" (string "b") "c")`. Parentheses give what
   they hold before the `string` rule sees them, so it can't tell `$("b")` from a chunk. The value is
   the same once `string` runs; only the `Expr` differs, and the differential test doesn't generate it.
