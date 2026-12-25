@@ -4,7 +4,8 @@ From the repository's root, after building //crates/verne/cli/verne:verne_unprov
 
     python3 docs/frontier/reviews/02/a2/measure.py roots        # the root programs, against rc1's output
     python3 docs/frontier/reviews/02/a2/measure.py memory       # peak memory and counts
-    python3 docs/frontier/reviews/02/a2/measure.py conformance  # every program, never against always"""
+    python3 docs/frontier/reviews/02/a2/measure.py conformance  # every program, never against always
+    python3 docs/frontier/reviews/02/a2/measure.py before       # every program, against B4's binary"""
 import concurrent.futures
 import os
 import pathlib
@@ -29,6 +30,23 @@ def run(binary, program, trigger, least=1024, evaluator="--machine", seconds=120
     counts = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", (re.search(r"^GC .*$", err, re.M) or [""])[0])}
     err = "".join(l for l in err.splitlines(True) if not l.startswith(("GC ", "PEAK ")))
     return r.returncode, r.stdout, err, peak, counts
+
+
+def build(name, out):
+    subprocess.run(["nice", "-n", "19", "bazel", "build", "//crates/verne/cli/verne:verne_unproved"], check=True, capture_output=True)
+    shutil.copy(BUILT, out / name)
+    (out / name).chmod(0o755)
+    return out / name
+
+
+def build_b4(out):
+    """The binary before this spike, from the branch it started from; then this branch's code is back."""
+    assert not subprocess.run(["git", "status", "--porcelain", "crates"], capture_output=True, text=True).stdout, "commit first"
+    try:
+        subprocess.run(["git", "checkout", "-q", "origin/spike/rfc02-b4", "--", "crates"], check=True)
+        return build("b4", out)
+    finally:
+        subprocess.run(["git", "checkout", "-q", "HEAD", "--", "crates"], check=True)
 
 
 def roots(binary, pool):
@@ -70,8 +88,18 @@ def conformance(binary, pool):
     return len(differ)
 
 
+def before(binary, pool):
+    """This branch against B4's binary, on both evaluators, nothing collected: the store alone changes nothing."""
+    b4 = build_b4(pathlib.Path(binary).parent)
+    programs = [p for f in FOLDERS for p in sorted(pathlib.Path("tests/conformance", f).rglob("*.jl"))]
+    jobs = {(p, e): (pool.submit(run, b4, p, "never", evaluator=e), pool.submit(run, binary, p, "never", evaluator=e)) for p in programs for e in ["--machine", "--recursion"]}
+    differ = [f"{p} {e}" for (p, e), (a, b) in jobs.items() if a.result()[:3] != b.result()[:3]]
+    print(f"against B4: {len(jobs)} runs, {len(differ)} differ {differ}")
+    return len(differ)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(8) as pool:
         binary = shutil.copy(BUILT, folder)
         os.chmod(binary, 0o755)
-        sys.exit(min(1, sum({"roots": roots, "memory": memory, "conformance": conformance}[w](binary, pool) for w in sys.argv[1:])))
+        sys.exit(min(1, sum({"roots": roots, "memory": memory, "conformance": conformance, "before": before}[w](binary, pool) for w in sys.argv[1:])))

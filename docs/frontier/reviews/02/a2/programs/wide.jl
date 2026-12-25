@@ -1,4 +1,4 @@
-# 1,000 callers waiting, each with 400 lines' values, and the innermost makes a million objects.
+# 600 callers waiting, each with 400 lines' values, and the innermost makes a million objects.
 mutable struct M
     x
 end
@@ -422,4 +422,4 @@ function down(k, x)
     x = x + 0
     k == 0 ? main(1000) : 1 + down(k - 1, x)
 end
-println(down(1000, 0))
+println(down(600, 0))

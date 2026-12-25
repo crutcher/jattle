@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Plants one bug at a time in A2's collector, builds without proofs, and shows which programs go wrong: the root
-programs collecting before every move, and B1's driver, which collects before every move too.
+programs collecting before every move, and B1's driver, which collects before every move too. Beside each bug, the
+collector passes over a handle whose cell is gone, so that a program goes wrong only by what it reads itself.
 `python3 docs/frontier/reviews/02/a2/plants.py [NAME]` from the repository's root, on a clean tree."""
 import concurrent.futures
 import pathlib
@@ -16,7 +17,9 @@ FRAME = "    reach_held(&fr.slots, todo) + reach_held(&fr.values, todo)\n"
 CALLERS = "        looked += reach_frame(&c.frame, &mut todo);\n"
 BACK = "                match deliver(dest, v, &mut s.m) {"
 ENDED = "    let r = s_run(room(), ci, &prog, &mut s);\n"
+STRICT = "None => lost(*h),"
 PLANTS = {
+    "no bug, no program is expected": [],
     "the callers' frames left out": [(EVAL, CALLERS, "")],
     "the callers' slots left out": [(EVAL, CALLERS, "        looked += reach_held(&c.frame.values, &mut todo);\n")],
     "the callers' statement values left out": [(EVAL, CALLERS, "        looked += reach_held(&c.frame.slots, &mut todo);\n")],
@@ -68,6 +71,8 @@ try:
         for f, old, new in edits:
             assert texts[f].count(old) == 1, (name, old, texts[f].count(old))
             texts[f] = texts[f].replace(old, new)
+        assert texts[STORE].count(STRICT) == 1
+        texts[STORE] = texts[STORE].replace(STRICT, "None => {}")
         for f, t in texts.items():
             if pathlib.Path(f).read_text() != t:
                 pathlib.Path(f).write_text(t)
@@ -77,7 +82,7 @@ try:
             missed += 1
             continue
         wrong = seen_by()
-        missed += not wrong
+        missed += (not wrong) != ("no program is expected" in name)
         print(f"{name}: {'; '.join(wrong) or 'NOT SEEN'}", flush=True)
 finally:
     for f, t in files.items():

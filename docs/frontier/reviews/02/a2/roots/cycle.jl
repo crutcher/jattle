@@ -9,9 +9,13 @@ function callee()
     a.x = b
     3
 end
-function caller()
+function make()
     a = M(1, 0)
     a.y = M(42, a)
+    a
+end
+function caller()
+    a = make()
     n = callee()
     a.y.y.y.x + n
 end
