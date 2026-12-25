@@ -24,10 +24,10 @@ Everywhere else a different answer is a mistake of ours. What we can't say yet e
 |---|---|---|
 | **Numbers** | `0.0/0.0` has a sign on x86, and not on an M2; a float that doesn't fit an integer gives what the processor or the interpreter does; `muladd` rounds once or twice; `@simd` may add in any order | One NaN, without a sign; the lowest bits of the number, as rc1's own C code; once; in order |
 | **Identity** | `objectid` of a type, a function or a struct depends on how Julia was built, and so does the order of a `Dict` or `Set` with such keys | Our own number, the same every time. For numbers, strings and symbols it's rc1's |
-| **Memory** | New plain memory is garbage; all empty `Memory{T}` are one object; addresses change from run to run | Zeros; each is an object of its own; the same in every run |
+| **Memory** | New plain memory is garbage, also what `malloc` gives; memory after `free` is anybody's; all empty `Memory{T}` are one object; addresses change from run to run | Zeros; freed memory stays as it was; each is an object of its own; the same in every run |
 | **Bounds** | `@inbounds` and `@boundscheck` leave checks out | Always checked |
 | **The machine** | What the processor supports; subnormal numbers can be switched off; as many threads as asked for | It supports nothing special and refuses the switch; one thread, as with `--threads=1,0` |
-| **rc1's compiler against its own runtime** | Three cases where compiled code answers otherwise than the same call at run time: `isdefinedglobal(m, x, false)`, splatting an array that was just changed, `strcmp`'s distance | The runtime's answer |
+| **rc1's compiler against its own runtime** | Cases where compiled code answers otherwise than the same call at run time: `isdefinedglobal(m, x, false)`, splatting an array that was just changed, `strcmp`'s distance, `compilerbarrier(:bad, x)`, dividing and counting zeros on `Bool`. And `invoke(tuple, Tuple{Int}, 1)`, which hangs the compiler | The runtime's answer |
 | **What inference says** | `Base.return_types` and its like about something that the program just made | `Any`, which is always true |
 | **Small** | `Vararg` and `Vararg{Any}` are two values; deprecations and some conflicts print a warning; code from `eval` has lines | One value; no deprecation warnings, and a conflict that would warn stops; line 0 in a stack trace |
 
