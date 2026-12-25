@@ -1,7 +1,7 @@
 -- What a type says, computed from its term and the declarations. No question here makes or changes anything.
-from Prim.Native.Nat use ℕ, suc
+from Prim.Native.Nat use ℕ, suc, zero
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from julia.State use
@@ -49,6 +49,10 @@ abbrev pub var_ref : Var → Ref
 var_ref (tvar r x lo hi) = r
 abbrev pub var_name : Var → Text
 var_name (tvar r x lo hi) = x
+abbrev pub lower : Var → Ty
+lower (tvar r x lo hi) = lo
+abbrev pub upper : Var → Ty
+upper (tvar r x lo hi) = hi
 
 abbrev pub bind : List Var → List Val → Map Val
 bind [] vs = []
@@ -64,7 +68,22 @@ abbrev pub stands_for : Map Val → Ty → Option Val
 stands_for e (var v) = get (var_ref v) e
 stands_for e _ = none
 
--- A union without repetitions, and without `Union{}`. The order of its members is as given: Julia has an order of its own (table: apply_type).
+abbrev pub drop : Ref → Map Val → Map Val
+drop r [] = []
+drop r (p ∷ ps) = cond (same_ref r p.0) (drop r ps) (p ∷ drop r ps)
+
+-- A tuple type's parameters, with a last `Vararg{T, 3}` written out as three.
+abbrev pub copies : ℕ → Val → Vals
+copies zero v = empty
+copies (suc n) v = more v (copies n v)
+
+abbrev pub spread : Vals → Vals
+spread (more (typ (varargs t (bits u n))) empty) = copies n (typ t)
+spread (more v vs) = more v (spread vs)
+spread (gap vs) = gap (spread vs)
+spread empty = empty
+
+-- A union without repetitions, and without `Union{}`. Its members keep the order given; TypeRows.antt puts them in rc1's.
 abbrev pub members : Ty → List Ty → List Ty
 members (union a b) rest = members a (members b rest)
 members bottom rest = rest
@@ -88,10 +107,10 @@ both a b = union_of (no_repeats (members a (members b [])))
 
 abbrev mutual
   pub put_ty : Map Val → Ty → Ty
-  put_ty e (named n ps) = named n (put_vals e ps)
+  put_ty e (named n ps) = named n (cond (eqb n Tuple′) (spread (put_vals e ps)) (put_vals e ps))
   put_ty e (union a b) = both (put_ty e a) (put_ty e b)
   put_ty e bottom = bottom
-  put_ty e (every v t) = every (put_var e v) (put_ty e t)
+  put_ty e (every v t) = every (put_var e v) (put_ty (drop (var_ref v) e) t)
   put_ty e (var v) = ty_of_val (put_var e v) (get (var_ref v) e)
   put_ty e (vararg t) = vararg (put_ty e t)
   put_ty e (varargs t n) = varargs (put_ty e t) (put_val e n)
@@ -114,27 +133,30 @@ abbrev pub unbound : Ref → List Ref → Bool
 unbound r [] = true
 unbound r (b ∷ bs) = cond (same_ref r b) false (unbound r bs)
 
--- Does a variable occur that no `where` around it binds?
+-- Does a variable that passes `p` occur free, where `bs` are the ones bound around here?
 abbrev mutual
-  pub open_ty : List Ref → Ty → Bool
-  open_ty bs (named n ps) = open_vals bs ps
-  open_ty bs (union a b) = open_ty bs a || open_ty bs b
-  open_ty bs bottom = false
-  open_ty bs (every (tvar r x lo hi) t) = open_ty bs lo || open_ty bs hi || open_ty (r ∷ bs) t
-  open_ty bs (var v) = unbound (var_ref v) bs
-  open_ty bs (vararg t) = open_ty bs t
-  open_ty bs (varargs t n) = open_ty bs t || open_val bs n
-  open_ty bs (type x) = open_val bs x
-  open_ty bs (only x) = open_val bs x
+  pub any_free : (Ref → Bool) → List Ref → Ty → Bool
+  any_free p bs (named n ps) = any_free_in p bs ps
+  any_free p bs (union a b) = any_free p bs a || any_free p bs b
+  any_free p bs bottom = false
+  any_free p bs (every (tvar r x lo hi) t) = any_free p bs lo || any_free p bs hi || any_free p (r ∷ bs) t
+  any_free p bs (var v) = unbound (var_ref v) bs && p (var_ref v)
+  any_free p bs (vararg t) = any_free p bs t
+  any_free p bs (varargs t n) = any_free p bs t || any_free_val p bs n
+  any_free p bs (type x) = any_free_val p bs x
+  any_free p bs (only x) = any_free_val p bs x
 
-  pub open_val : List Ref → Val → Bool
-  open_val bs (typ t) = open_ty bs t
-  open_val bs v = false
+  pub any_free_val : (Ref → Bool) → List Ref → Val → Bool
+  any_free_val p bs (typ t) = any_free p bs t
+  any_free_val p bs v = false
 
-  pub open_vals : List Ref → Vals → Bool
-  open_vals bs empty = false
-  open_vals bs (more v vs) = open_val bs v || open_vals bs vs
-  open_vals bs (gap vs) = open_vals bs vs
+  pub any_free_in : (Ref → Bool) → List Ref → Vals → Bool
+  any_free_in p bs empty = false
+  any_free_in p bs (more v vs) = any_free_val p bs v || any_free_in p bs vs
+  any_free_in p bs (gap vs) = any_free_in p bs vs
+
+abbrev pub open_ty : List Ref → Ty → Bool
+open_ty bs t = any_free (λ r. true) bs t
 
 -- ---- The type of a value
 

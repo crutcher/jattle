@@ -1,7 +1,7 @@
 -- Memory: arrays' elements, strings' bytes, and what raw pointers see of both. Also `===`, which looks into strings.
 from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, false, not, ◌&&◌
+from std.Bool use Bool, cond, not, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
@@ -12,8 +12,9 @@ from julia.State use
 from julia.Lists use all_of, if_some, join, len, same
 from julia.Verbs use Do, cell, definitions, give, head, new, write, ◌>>=◌, ◌>>◌
 from julia.Types use alike, field_types, is_named, looked_up, params
-from julia.Layout use Layout, element, fields_placed, layout_of, stride
+from julia.Layout use element, fields_placed, layout_of, stride
 from julia.Bytes use cut, fresh, of_byte_list, of_number, shifted, spliced, to_number
+from julia.Record use is_atomic, layout_record
 from julia.Written use written_place, written_val
 from julia.Rows use Judge, complain, int, nonsense, not_yet, out_of_bounds, settle, type_error, unit
 from julia.Fields use elements, filled, loaded, memory_type, ref_type
@@ -54,9 +55,6 @@ memoryrefoffset_row (item t r e) = give (int (e + 1))
 memoryrefoffset_row v = type_error "memoryrefoffset" "" (K.Any) v
 
 -- The order that an access asks for has to fit the Memory's kind.
-abbrev pub is_atomic : Ty → Bool
-is_atomic t = elim (params t) [ sym x ∷ _ ↦ same x (bytes "atomic") | _ ↦ false ]
-
 abbrev pub fits_order : Ty → Val → {A : Type 0} → Do A → Do A
 fits_order t (sym x) go = cond (is_atomic t)
   (cond (same x (bytes "not_atomic")) (complain K.ConcurrencyViolationError (bytes "memoryref: atomic memory cannot be accessed non-atomically")) go)
@@ -159,12 +157,6 @@ poke_object r o n x = do
   old ← gather g.0 r g.2 (o / g.2) many
   scatter g.0 g.1 r g.2 (o / g.2) many (spliced (o % g.2) n old x)
 
--- The record that the runtime keeps of a Memory's elements: size, fields, pointers, first pointer, alignment, and flags.
-abbrev pub memory_record : Ty → Layout → ℕ
-memory_record t l =
-  stride l + shifted 8 1 + shifted 12 (cond l.pointers 0 (2 ^ 32 - 1)) + shifted 16 l.align
-  + shifted 18 (1 + cond l.inline 0 8 + cond l.tagged 16 0 + cond (is_atomic t) 32 0)
-
 abbrev pub peek_bytes : List ℕ → ℕ → ℕ → Do ℕ
 peek_bytes bs o n = cond (leb (o + n) (len bs)) (give (cut o n (of_byte_list bs))) (nonsense "bytes past the end")
 
@@ -173,7 +165,10 @@ peek (inside r) o n = peek_object r o n
 peek (letters x) o n = peek_bytes (join x (0 ∷ [])) o n
 peek (layout t) o n = do
   D ← definitions
-  elim (element D t) [ some e ↦ give (cut o n (memory_record t e.1)) | none ↦ not_yet "the layout record of a struct" ]
+  elim (layout_record D t) [
+      some x ↦ cond (leb (o + n) x.1) (give (cut o n x.0)) (nonsense "a read past the end of a layout record")
+    | none ↦ nonsense "the layout record of a type that has none"
+    ]
 peek nowhere o n = nonsense "a read through a pointer to nothing"
 peek (entry f) o n = not_yet "the bytes of something in C"
 

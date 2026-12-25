@@ -11,11 +11,12 @@ use julia.Known as K
 from julia.State use
     Cell, Defs, Ref, Text, Ty, Val, Vals, bits, bottom, cells, def, empty, every, inside, item, layout, named, nowhere, only, plain, ptr, ref,
     struct, sym, tvar, typ, type, union, var, vararg, varargs
-from julia.Lists use each, join, len, nth, or_else
+from julia.Lists use each, join, len, nth, or_else, same
 from julia.Verbs use Do, cell, definitions, give, head, new, throw, write, ◌>>=◌, ◌>>◌
 from julia.Types use
     alike, decl, field_names, field_types, given, is_mutable, is_named, looked_up, pack, pack_cells, place_of, super_of, typeof, unpack, wrapper
 from julia.Layout use element, fields_placed, stride
+from julia.Flags use name_flags, type_flags
 from julia.Bytes use fresh
 from julia.Rows use Judge, bool, complain, int, not_yet, nonsense, out_of_bounds, pointer_to, settle, svec, type_error, undefined_reference
 
@@ -69,32 +70,41 @@ instance_field D t = elim (decl D t) [
   | some d ↦ elim d.kind [ plain _ ↦ cond (is_empty (field_types D t)) (give (struct t empty)) undefined_reference | _ ↦ undefined_reference ]
   ]
 
-abbrev pub datatype_field : Defs → ℕ → Vals → ℕ → Do Val
-datatype_field D n ps zero = give (def K.TypeName n)
-datatype_field D n ps (suc zero) = super_field D (named n ps)
-datatype_field D n ps (suc (suc zero)) = give (struct K.SimpleVector ps)
-datatype_field D n ps (suc (suc (suc zero))) = give (svec (each typ (field_types D (named n ps))))
-datatype_field D n ps (suc (suc (suc (suc zero)))) = instance_field D (named n ps)
-datatype_field D n ps (suc (suc (suc (suc (suc zero))))) = give (ptr VOID (layout (named n ps)) 0)
-datatype_field D n ps _ = not_yet "DataType's hash and flags"
+abbrev pub is : Text → String → Bool
+is x s = same x (bytes s)
 
-abbrev pub type_field : Defs → Ty → ℕ → Do Val
-type_field D (named n ps) i = datatype_field D n ps i
-type_field D (union a b) i = give (cond (eqb i 0) (typ a) (typ b))
-type_field D (every v t) i = give (cond (eqb i 0) (typ (var v)) (typ t))
-type_field D (var (tvar r x lo hi)) i = give (cond (eqb i 0) (sym x) (cond (eqb i 1) (typ lo) (typ hi)))
-type_field D (type x) i = give x
-type_field D (only x) i = give x
-type_field D (vararg t) i = cond (eqb i 0) (give (typ t)) undefined_reference
-type_field D (varargs t n) i = give (cond (eqb i 0) (typ t) n)
-type_field D bottom i = nonsense "a field of Union{}"
+abbrev pub datatype_field : Defs → ℕ → Vals → Text → Do Val
+datatype_field D n ps x =
+  cond (is x "name") (give (def K.TypeName n))
+  (cond (is x "super") (super_field D (named n ps))
+  (cond (is x "parameters") (give (struct K.SimpleVector ps))
+  (cond (is x "types") (give (svec (each typ (field_types D (named n ps)))))
+  (cond (is x "instance") (instance_field D (named n ps))
+  (cond (is x "layout") (give (ptr VOID (layout (named n ps)) 0))
+  (cond (is x "flags") (give (bits K.UInt16 (type_flags D (named n ps))))
+  (not_yet "this field of a DataType")))))))
 
--- a `TypeName`: its fields in rc1's order are name, module, singletonname, names, atomicfields, constfields, wrapper, ...
-abbrev pub typename_field : Defs → ℕ → ℕ → Do Val
-typename_field D n i = elim (nth D.types n) [
+abbrev pub type_field : Defs → Ty → Text → Do Val
+type_field D (named n ps) x = datatype_field D n ps x
+type_field D (union a b) x = give (cond (is x "a") (typ a) (typ b))
+type_field D (every v t) x = give (cond (is x "var") (typ (var v)) (typ t))
+type_field D (var (tvar r y lo hi)) x = give (cond (is x "name") (sym y) (cond (is x "lb") (typ lo) (typ hi)))
+type_field D (type y) x = give y
+type_field D (only y) x = give y
+type_field D (vararg t) x = cond (is x "T") (give (typ t)) undefined_reference
+type_field D (varargs t n) x = give (cond (is x "T") (typ t) n)
+type_field D bottom x = nonsense "a field of Union{}"
+
+abbrev pub typename_field : Defs → ℕ → Text → Do Val
+typename_field D n x = elim (nth D.types n) [
     none ↦ nonsense "a type that nobody declared"
-  | some d ↦ cond (eqb i 0) (give (sym d.name)) (cond (eqb i 1) (give (def K.Module d.home)) (cond (eqb i 3) (give (symbols d.fields))
-      (cond (eqb i 6) (elim (wrapper D n) [ some t ↦ give (typ t) | none ↦ undefined_reference ]) (not_yet "this field of a TypeName"))))
+  | some d ↦
+      cond (is x "name") (give (sym d.name))
+      (cond (is x "module") (give (def K.Module d.home))
+      (cond (is x "names") (give (symbols d.fields))
+      (cond (is x "wrapper") (elim (wrapper D n) [ some t ↦ give (typ t) | none ↦ undefined_reference ])
+      (cond (is x "flags") (give (bits K.UInt8 (name_flags d (named n empty))))
+      (not_yet "this field of a TypeName")))))
   ]
 
 -- ---- getfield
@@ -122,12 +132,16 @@ item_field D t r i zero = elim (element D (memory_type t)) [
   ]
 item_field D t r i n = give (ref (memory_type t) r)
 
+abbrev pub name_at : Defs → Ty → ℕ → Text
+name_at D t i = or_else (nth (field_names D t) i) []
+
 abbrev pub getfield_at : Defs → Val → Val → ℕ → Do Val
 getfield_at D (struct t vs) f i = part t (struct t vs) f (nth (unpack vs) i)
 getfield_at D (ref t r) f i = cond (is_memory t) (memory_field r i) (do c ← cell r i; loaded c)
 getfield_at D (item t r e) f i = item_field D t r e i
-getfield_at D (typ t) f i = type_field D t i
-getfield_at D (def t n) f i = cond (alike K.TypeName t) (typename_field D n i) (not_yet "a field of something that a definition made")
+getfield_at D (typ t) f i = type_field D t (name_at D (typeof (typ t)) i)
+getfield_at D (def t n) f i =
+  cond (alike K.TypeName t) (typename_field D n (name_at D t i)) (not_yet "a field of something that a definition made")
 getfield_at D v f i = no_field (looked_up v) v f
 
 abbrev pub getfield_row : Val → Val → Do Val

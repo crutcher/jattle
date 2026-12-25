@@ -1,0 +1,287 @@
+-- One move of a running program. A task does its next statement whole: it may read and write what others can reach, and then it says what
+-- is next. Nothing here waits, calls itself, or keeps a function: whatever is still to be done stands in the state.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.State use
+    Arg, Body, Caught, Cell, Datum, Doing, Ending, Frame, Handler, Input, Ref, Rhs, State, Stmt, Task, Text, Thread, Val, answers, arg, assign,
+    bits, boundscheck, call, calling, ccall, cfunction, closure, copyast, enter, entry, eval, exits, global, goto, gotoifnot, interrupts,
+    isdefined, latestworld, leave, lit, new, newvar, pop_exception, preserve, ptr, quiet, return, returned, skip, slot, splatnew, ssa, start,
+    statement, static, stops, sym, the_exception, typ, uncaught, undefined, unsupported, var, waiting
+from julia.Lists use all_of, at1, each, from, join, len, nth, set, set1, upto
+from julia.Maps use get, put
+from julia.Verbs use Do, Got, definitions, give, got, perform, stopped, threw, throw, ◌>>=◌
+from julia.Types use alike, var_name
+from julia.Rows use Judge, bool, nonsense, not_yet, svec, type_error, unit
+from julia.Fields use new_row, splatnew_row
+from julia.TypeRows use tuple_row
+from julia.Globals use is_defined, read_global, undefined_name
+from julia.Calls use Here, Next, asks, becomes, calls, chooses, ends, enters, foreign, gives, returns, run_call, switches, value
+
+-- ---- Operands
+
+abbrev pub slot_name : Frame → ℕ → Text
+slot_name fr n = elim (at1 fr.body.slots n) [ some x ↦ x | none ↦ [] ]
+
+abbrev pub static_name : Frame → ℕ → Text
+static_name fr n = elim (at1 fr.body.statics n) [ some v ↦ var_name v | none ↦ [] ]
+
+-- a static parameter that a call left open is still a variable
+abbrev pub settled_static : Frame → ℕ → Val → Do Val
+settled_static fr n (typ (var v)) = undefined_name fr.world (static_name fr n) (sym (bytes "static_parameter"))
+settled_static fr n v = give v
+
+abbrev pub operand : Frame → Arg → Do Val
+operand fr (slot n) = elim (at1 fr.slots n) [
+    some c ↦ elim c [ some v ↦ give v | none ↦ undefined_name fr.world (slot_name fr n) (sym (bytes "local")) ]
+  | none ↦ nonsense "a slot that the code doesn't have"
+  ]
+operand fr (ssa n) = elim (at1 fr.vals n) [
+    some c ↦ elim c [ some v ↦ give v | none ↦ nonsense "a statement's value before it has one" ]
+  | none ↦ nonsense "a statement that the code doesn't have"
+  ]
+operand fr (lit v) = give v
+operand fr (global m x) = read_global fr.world m x
+operand fr (static n) = elim (at1 fr.statics n) [ some v ↦ settled_static fr n v | none ↦ nonsense "a static parameter that the method doesn't have" ]
+
+abbrev pub operands : Frame → List Arg → Do (List Val)
+operands fr [] = give []
+operands fr (a ∷ more) = do
+  v ← operand fr a
+  vs ← operands fr more
+  give (v ∷ vs)
+
+abbrev pub is_there : Cell → Bool
+is_there (some v) = true
+is_there none = false
+
+abbrev pub is_open : Val → Bool
+is_open (typ (var v)) = true
+is_open v = false
+
+abbrev pub defined : Frame → Arg → Do Bool
+defined fr (slot n) = give (elim (at1 fr.slots n) [ some c ↦ is_there c | none ↦ false ])
+defined fr (global m x) = is_defined fr.world m x
+defined fr (static n) = give (elim (at1 fr.statics n) [ some v ↦ cond (is_open v) false true | none ↦ false ])
+defined fr a = give true
+
+-- ---- The right side of a statement
+
+abbrev pub called : Here → List Val → Do Next
+called h [] = nonsense "a call of nothing"
+called h (f ∷ vs) = run_call h f vs
+
+abbrev pub made_new : Judge → List Val → Do Next
+made_new J [] = nonsense "`new` of nothing"
+made_new J (t ∷ vs) = value (new_row J t vs)
+
+abbrev pub newest : List Caught → Do Next
+newest [] = nonsense "an exception outside of a catch block"
+newest (c ∷ cs) = give (gives c.value)
+
+abbrev pub evaluated : Here → Frame → Rhs → Do Next
+evaluated h fr (arg a) = value (operand fr a)
+evaluated h fr (call xs) = do vs ← operands fr xs; called h vs
+evaluated h fr (new xs) = do vs ← operands fr xs; made_new h.judge vs
+evaluated h fr (splatnew t a) = do u ← operand fr t; v ← operand fr a; value (splatnew_row h.judge u v)
+evaluated h fr (ccall f t ts xs) = do
+  p ← operand fr f
+  vs ← operands fr xs
+  elim p [ ptr u (entry g) n ↦ foreign g h t vs | _ ↦ not_yet "a C function that we don't know" ]
+evaluated h fr (cfunction xs) = not_yet "a pointer that C code could call"
+evaluated h fr (closure xs) = not_yet "an opaque closure"
+evaluated h fr (isdefined a) = do there ← defined fr a; give (gives (bool there))
+evaluated h fr the_exception = newest h.task.caught
+evaluated h fr (copyast a) = not_yet "a copy of quoted code"
+evaluated h fr boundscheck = give (gives (bool true))
+evaluated h fr (preserve xs) = do vs ← operands fr xs; give (gives (svec vs))
+
+-- ---- Statements that only steer
+
+abbrev pub next_of : Frame → Frame
+next_of fr = record fr { pc = suc fr.pc }
+
+-- the task with this frame on top, about to do its next statement
+abbrev pub with_top : Task → List Frame → Frame → Next
+with_top T below fr = becomes (record T { stack = fr ∷ below; doing = statement })
+
+abbrev pub branch : Task → List Frame → Frame → ℕ → Val → Do Next
+branch T below fr n (bits t b) =
+  cond (alike K.Bool t) (give (with_top T below (cond (eqb b 0) (record fr { pc = n }) (next_of fr)))) (type_error "if" "" K.Bool (bits t b))
+branch T below fr n v = type_error "if" "" K.Bool v
+
+-- A `try` remembers the scope and the world, and its own value is how many exceptions are being handled now.
+abbrev pub entered : Task → List Frame → Frame → ℕ → Val → Next
+entered T below fr n scope = with_top (record T { scope = scope }) below (record (next_of fr) {
+    handlers = record { target = n; scope = T.scope; world = fr.world } ∷ fr.handlers;
+    vals = set1 fr.vals fr.pc (some (bits K.UInt64 (len T.caught)));
+  })
+
+-- The end of `n` of them: the scope is again what it was when the outermost of these began.
+abbrev pub scope_of : List Handler → ℕ → Val → Val
+scope_of hs zero now = now
+scope_of [] (suc n) now = now
+scope_of (k ∷ ks) (suc n) now = scope_of ks n k.scope
+
+abbrev pub left_behind : Task → List Frame → Frame → ℕ → Next
+left_behind T below fr n =
+  with_top (record T { scope = scope_of fr.handlers n T.scope }) below (record (next_of fr) { handlers = from n fr.handlers })
+
+-- the oldest `n`
+abbrev pub oldest : ℕ → List Caught → List Caught
+oldest n cs = from (len cs - n) cs
+
+abbrev pub forgotten : Task → List Frame → Frame → Val → Do Next
+forgotten T below fr (bits t n) = give (with_top (record T { caught = oldest n T.caught }) below (next_of fr))
+forgotten T below fr v = nonsense "a `pop_exception` without its `try`"
+
+abbrev pub done : Here → List Frame → Frame → Stmt → Do Next
+done h below fr (eval r) = evaluated h fr r
+done h below fr (assign n r) = evaluated h fr r
+done h below fr (goto n) = give (with_top h.task below (record fr { pc = n }))
+done h below fr (gotoifnot a n) = do v ← operand fr a; branch h.task below fr n v
+done h below fr (return a) = do v ← operand fr a; give (returns v)
+done h below fr (enter n none) = give (entered h.task below fr n h.task.scope)
+done h below fr (enter n (some a)) = do v ← operand fr a; give (entered h.task below fr n v)
+done h below fr (leave n) = give (left_behind h.task below fr n)
+done h below fr (pop_exception n) = do v ← operand fr (ssa n); forgotten h.task below fr v
+done h below fr (newvar n) = give (with_top h.task below (record (next_of fr) { slots = set1 fr.slots n none }))
+done h below fr latestworld = do D ← definitions; give (with_top h.task below (record (next_of fr) { world = len D.events }))
+done h below fr skip = give (with_top h.task below (next_of fr))
+
+-- ---- What the running task does in this move
+
+abbrev pub answer_of : Input → Option Datum
+answer_of (answers d) = some d
+answer_of _ = none
+
+-- a statement, which may have asked for `d` when it ran last
+abbrev pub does_statement : Judge → Ref → Task → Option Datum → List Frame → Do Next
+does_statement J me T d [] = nonsense "a task without a frame"
+does_statement J me T d (fr ∷ below) = elim (at1 fr.body.code fr.pc) [
+    some s ↦ done (record { judge = J; me = me; task = T; world = fr.world; answer = d }) below fr s
+  | none ↦ nonsense "past the end of the code"
+  ]
+
+abbrev pub does : Judge → Ref → Task → Doing → Input → Do Next
+does J me T d (interrupts e) = throw e
+does J me T statement i = does_statement J me T none T.stack
+does J me T (calling f vs w) i = run_call (record { judge = J; me = me; task = T; world = w; answer = none }) f vs
+does J me T (waiting q) quiet = give (asks q)
+does J me T (waiting q) (answers d) = does_statement J me T (some d) T.stack
+
+-- ---- And what comes of it
+
+pub data Deed : Type 0 where
+  goes_on : Task → Deed
+  picks : Ref → Task → Deed  -- this thread is to run that task when this one gives way
+  gives_way : Task → Deed
+  finishes : Ending → Deed
+
+-- A value for the statement that a frame stands at.
+abbrev pub put_value : Val → Frame → Frame
+put_value v fr = elim (at1 fr.body.code fr.pc) [
+    some s ↦ elim s [
+      assign n r ↦ record (next_of fr) { slots = set1 fr.slots n (some v) }
+    | eval r ↦ record (next_of fr) { vals = set1 fr.vals fr.pc (some v) }
+    | _ ↦ next_of fr
+    ]
+  | none ↦ fr
+  ]
+
+-- The main task's end is the program's. Any other's needs Base's own `task_done_hook`.
+abbrev pub is_main : Ref → Bool
+is_main (start zero) = true
+is_main r = false
+
+abbrev pub task_ends : Ref → Ending → Deed
+task_ends me e = cond (is_main me) (finishes e) (finishes (stops (unsupported (bytes "the end of a task other than the main one"))))
+
+abbrev pub delivered : Ref → Val → Task → List Frame → Deed
+delivered me v T [] = task_ends me (returned v)
+delivered me v T (fr ∷ below) = goes_on (record T { stack = put_value v fr ∷ below; doing = statement })
+
+-- A frame for this code. The last argument of a `f(x, ys...)` takes the rest, as a tuple.
+abbrev pub arranged : Body → List Val → List Cell
+arranged b vs = cond b.isva (join (each some (upto (b.nargs - 1) vs)) (some (tuple_row (from (b.nargs - 1) vs)) ∷ [])) (each some vs)
+
+abbrev pub padded : ℕ → List Cell → List Cell
+padded zero cs = cs
+padded (suc n) [] = none ∷ padded n []
+padded (suc n) (c ∷ cs) = c ∷ padded n cs
+
+abbrev pub frame_of : Body → List Val → List Val → ℕ → Frame
+frame_of b vs statics w = record {
+  body = b;
+  pc = 1;
+  slots = padded (len b.slots) (arranged b vs);
+  vals = all_of (len b.code) none;
+  statics = statics;
+  handlers = [];
+  world = w;
+}
+
+abbrev pub after : Ref → Task → Next → Deed
+after me T (gives v) = delivered me v T T.stack
+after me T (calls f vs w) = goes_on (record T { doing = calling f vs w })
+after me T (enters b vs statics w) = goes_on (record T { stack = frame_of b vs statics w ∷ T.stack; doing = statement })
+after me T (returns v) = delivered me v T (from 1 T.stack)
+after me T (becomes T') = goes_on T'
+after me T (asks q) = goes_on (record T { doing = waiting q })
+after me T (chooses r) = elim (delivered me unit T T.stack) [ goes_on T' ↦ picks r T' | e ↦ e ]
+after me T switches = elim (delivered me unit T T.stack) [ goes_on T' ↦ gives_way T' | e ↦ e ]
+after me T (ends n) = finishes (exits n)
+
+-- An exception: up to the innermost `try`, wherever that is.
+abbrev pub where_thrown : List Frame → List (Text × Text × ℕ)
+where_thrown [] = []
+where_thrown (fr ∷ below) = (fr.body.name, fr.body.file, elim (at1 fr.body.lines fr.pc) [ some n ↦ n | none ↦ 0 ]) ∷ where_thrown below
+
+abbrev pub unwound : Ref → Caught → Task → List Frame → Deed
+unwound me c T [] = task_ends me (uncaught c.value)
+unwound me c T (fr ∷ below) = elim fr.handlers [
+    [] ↦ unwound me c T below
+  | k ∷ ks ↦ goes_on (record T {
+      stack = record fr { pc = k.target; handlers = ks; world = k.world } ∷ below;
+      doing = statement;
+      caught = c ∷ T.caught;
+      scope = k.scope;
+    })
+  ]
+
+abbrev pub outcome : Ref → Task → Got Next → Deed
+outcome me T (got n) = after me T n
+outcome me T (threw e) = unwound me (record { value = e; trace = where_thrown T.stack }) T T.stack
+outcome me T (stopped w) = finishes (stops w)
+
+-- ---- The whole
+
+abbrev pub with_record : Ref → Task → State → State
+with_record me T s = record s { tasks = put me T s.tasks }
+
+abbrev pub with_thread : ℕ → Thread → State → State
+with_thread i th s = record s { threads = set s.threads i th }
+
+abbrev pub settled : ℕ → Thread → Deed → State → State
+settled i th (goes_on T) s = with_record th.runs T s
+settled i th (picks r T) s = with_thread i (record th { next = some r }) (with_record th.runs T s)
+settled i th (gives_way T) s = elim th.next [
+    some r ↦ with_thread i (record { runs = r; next = none }) (with_record th.runs T s)
+  | none ↦ with_record th.runs T s
+  ]
+settled i th (finishes e) s = record s { over = some e }
+
+-- **Thread number `i` makes one move.** Once the program is over, nothing moves.
+abbrev pub move : Judge → ℕ → Input → State → State
+move J i u s = elim s.over [
+    some e ↦ s
+  | none ↦ elim (nth s.threads i) [
+    none ↦ s
+  | some th ↦ elim (get th.runs s.tasks) [
+    none ↦ record s { over = some (stops (undefined (bytes "a thread that runs no task"))) }
+  | some T ↦ let (g, s') = perform th.runs (does J th.runs T T.doing u) s in settled i th (outcome th.runs T g) s'
+  ] ] ]

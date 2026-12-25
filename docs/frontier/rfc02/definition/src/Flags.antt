@@ -1,0 +1,110 @@
+-- What the runtime notes about a type, and `Base` reads back as bits: `isconcretetype`, `isbitstype`, `ismutable` and their like.
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+use julia.Known as K
+from julia.State use Decl, Defs, Ty, Vals, abstract, bottom, boxed, empty, every, more, mutable, named, only, plain, primitive, typ, union
+from julia.Lists use len
+from julia.Types use decl, field_types, has_ty, is_named, open_ty
+from julia.Layout use DEEP, all_pass, element, is_bits, layout_of
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+-- ---- `isconcretetype`: some value has exactly this type
+
+abbrev mutual
+  pub concrete : Defs → Ty → Bool
+  concrete D (named n ps) = not (open_ty [] (named n ps)) && cond (eqb n K.Tuple′) (concretes D ps)
+    (elim (decl D (named n ps)) [ some d ↦ elim d.kind [ abstract ↦ false | _ ↦ true ] | none ↦ false ])
+  concrete D t = false
+
+  pub concretes : Defs → Vals → Bool
+  concretes D empty = true
+  concretes D (more (typ bottom) vs) = concretes D vs
+  concretes D (more (typ t) vs) = concrete D t && concretes D vs
+  concretes D vs = false
+
+-- `isdispatchtuple`: a tuple type that a call's arguments can have, seen as a call looks them up
+abbrev pub is_kind : Ty → Bool
+is_kind t = has_ty t (K.DataType ∷ K.UnionAll ∷ K.Union ∷ K.TypeEq ∷ K.TypeEgal ∷ [])
+
+abbrev pub dispatches : Defs → Vals → Bool
+dispatches D empty = true
+dispatches D (more (typ (only x)) vs) = dispatches D vs
+dispatches D (more (typ t) vs) = not (is_kind t) && concrete D t && dispatches D vs
+dispatches D vs = false
+
+-- ---- `ismutationfree` and `isidentityfree`: can nothing that a value of this type leads to be changed, or be told from its equal?
+
+pub data Freedom : Type 0 where
+  mutation : Freedom
+  identity : Freedom
+
+abbrev pub free_mutable : Freedom → Ty → Bool
+free_mutable mutation t = has_ty t (K.String ∷ K.Symbol ∷ K.TypeName ∷ K.DataType ∷ K.Module ∷ [])
+free_mutable identity t = has_ty t (K.String ∷ K.Symbol ∷ K.SimpleVector ∷ K.Module ∷ [])
+
+abbrev pub all_const : Decl → Freedom → Bool
+all_const d mutation = eqb (len d.consts) (len d.fields) && not (eqb (len d.fields) 0)
+all_const d identity = false
+
+abbrev pub free_kinds : Ty → Bool
+free_kinds t = has_ty t (K.Union ∷ K.UnionAll ∷ K.TypeEq ∷ K.TypeEgal ∷ K.TypeofVararg ∷ [])
+
+-- `seen` are the types that we are inside of: a type that contains itself counts as not free, as in rc1
+abbrev pub free_in : ℕ → Freedom → Defs → List Ty → Ty → Bool
+free_in zero f D seen t = false
+free_in (suc n) f D seen (every v t) = free_in n f D seen t
+free_in (suc n) f D seen (union a b) = free_in n f D seen a && free_in n f D seen b
+free_in (suc n) f D seen (named k ps) = cond (has_ty (named k ps) seen) false (elim (decl D (named k ps)) [
+    none ↦ false
+  | some d ↦
+      let fields = all_pass (λ u. free_in n f D (named k ps ∷ seen) u) (field_types D (named k ps)) in
+      elim d.kind [
+        abstract ↦ false
+      | primitive b ↦ true
+      | plain i ↦ fields
+      | boxed i ↦ (free_kinds (named k ps) && elim f [ mutation ↦ true | identity ↦ false ]) || fields
+      | mutable i ↦ free_mutable f (named k ps) || (all_const d f && fields)
+      ]
+  ])
+free_in (suc n) f D seen t = false
+
+abbrev pub is_free : Freedom → Defs → Ty → Bool
+is_free f D t = free_in DEEP f D [] t
+
+-- ---- Does fresh memory for it have to be zeroed: does it have a reference, or a union inside?
+
+abbrev pub zeroed_field : (Ty → Bool) → Defs → Ty → Bool
+zeroed_field f D t = elim (layout_of D t) [ some l ↦ not l.inline || l.tagged || f t | none ↦ true ]
+
+abbrev pub any_passes : (Ty → Bool) → List Ty → Bool
+any_passes f [] = false
+any_passes f (t ∷ ts) = f t || any_passes f ts
+
+abbrev pub zeroed_in : ℕ → Defs → Ty → Bool
+zeroed_in zero D t = false
+zeroed_in (suc n) D t = cond (is_named K.GenericMemory′ t)
+  (elim (element D t) [ some e ↦ zeroed_field (λ u. zeroed_in n D u) D e.0 | none ↦ false ])
+  (any_passes (zeroed_field (λ u. zeroed_in n D u) D) (field_types D t))
+
+-- ---- The numbers
+
+-- `DataType.flags`. Left out: bits 10 to 15, a small number that the runtime gives to some types of its own. `Base` never reads it.
+abbrev pub type_flags : Defs → Ty → ℕ
+type_flags D t =
+  let shut = not (open_ty [] t) in
+  bit (not shut) + 2 * bit (concrete D t) + 4 * bit (elim t [ named n ps ↦ eqb n K.Tuple′ && dispatches D ps | _ ↦ false ])
+  + 8 * bit (is_bits D t) + 16 * bit (concrete D t && zeroed_in DEEP D t) + 32 + 64
+  + 128 * bit (elim (decl D t) [ some d ↦ elim d.kind [ primitive b ↦ true | _ ↦ false ] | none ↦ false ])
+  + 256 * bit (concrete D t && is_free mutation D t) + 512 * bit (concrete D t && is_free identity D t)
+
+abbrev pub hides_fields : Ty → Bool
+hides_fields t = is_named K.GenericMemory′ t || has_ty t (K.Method ∷ K.Task ∷ K.UnionAll ∷ K.Module ∷ K.Symbol ∷ K.String ∷ K.SimpleVector ∷ [])
+
+-- `TypeName.flags`
+abbrev pub name_flags : Decl → Ty → ℕ
+name_flags d t = elim d.kind [ abstract ↦ 1 | mutable n ↦ 2 | boxed n ↦ 0 | _ ↦ 4 ] + 8 * bit (hides_fields t)

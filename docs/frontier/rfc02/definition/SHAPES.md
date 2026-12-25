@@ -1,6 +1,6 @@
 # The shapes: what a running Julia program is
 
-2026-12-25, session `definition`. The file is [src/State.antt](src/State.antt) (250 lines, it checks; `./check.sh`). This page says why it looks like that, and what lost. **Firm** means that I'd defend it; **open** may still change tonight, with a line on the board.
+2026-12-25, session `definition`. The file is [src/State.antt](src/State.antt) (280 lines), the moves are in [src/Step.antt](src/Step.antt), and `./check.sh` checks it all in seconds. Changed since the first version: see the end. This page says why it looks like that, and what lost. **Firm** means that I'd defend it; **open** may still change tonight, with a line on the board.
 
 **In one paragraph.** A state is plain data, with no function in it. It has *objects* by name, *tasks* by name, one numbered list of *definitions*, and the *threads* that run tasks. The step moves one thread by one statement. It reaches objects only through four verbs (read a cell, write a cell, look at what never changes, make an object), so what a primitive touches can be read off, and theorems about order and collection are proved once and not for each primitive. The outside is reached through one door: the task waits with a request, and the answer is an input.
 
@@ -18,9 +18,9 @@
 | **Global** | A name means a constant, or an object with one cell | A global is read and written with the same verbs as any object | firm |
 | **Frame** | body, place, slots, statement values, static parameters, handlers, world. The body stands in it whole | No store of code, no identity for code; a thunk from `eval` needs no home. An engine shares it. *Lost:* a number into a code store | firm |
 | **Return** | A caller stands at its statement; the callee's value goes where that statement puts it. No "what to do next" is stored | Six primitives call back into Julia in C (splatting an iterator, `modifyfield!`, a generator, a task's start, the wait for events, a callback). They become a dozen lines of *Julia* each, in a prelude of ours. *Lost:* a stack of continuations: a second kind of frame in every theorem | firm; the list is open |
-| **Task** | frames, exceptions being handled, scope, its counter and stretch, a request, finalizers. What `Base` sees of it (`result`, `_state`, random numbers) are cells of its object | `Base`'s own scheduler is Julia code over a switch, so no scheduler is defined here | firm |
+| **Task** | frames, what it does next (its statement, a pending call, or waiting for an answer), exceptions being handled, scope, finalizers. Its counter and stretch of addresses stand apart, as a *maker*, since a lane of a loop could be one too. What `Base` sees of it (`result`, `_state`, random numbers) are cells of its object | `Base`'s own scheduler is Julia code over a switch, so no scheduler is defined here | firm |
 | **Request** | Plain data out, plain data in. **The statement then runs again, with the answer in hand** | Nothing has to be remembered but the request. *Lost:* a stored continuation, which is a function | firm |
-| **Ending** | `exits`, `uncaught e`, or `stops why`: unsupported, gave up, undefined | `Stop` isn't a value and no function makes one of it, so no handler can receive it. **Limits aren't here:** the step doesn't know them; whoever drives it counts, and may stop | firm |
+| **Ending** | `returned v` (the first call came back), `exits n`, `uncaught e`, or `stops why`: unsupported, gave up, undefined | `Stop` isn't a value and no function makes one of it, so no handler can receive it. **Limits aren't here:** the step doesn't know them; whoever drives it counts, and may stop | firm |
 
 ## Two questions that this settles
 
@@ -35,4 +35,11 @@
 - `intrinsics` ([src/Names.antt](src/Names.antt)) is in rc1's order: an intrinsic's bits are its place there.
 - In doubt, stop with a `Stop`. Never return a plausible value.
 
-**May still change tonight:** the address numbers; the form of `Request`; `Def`'s flags (exports, deprecation); how a `CodeInfo` made by a generator gets in; what a `Binding` or `BindingPartition` looks like as a value.
+**May still change tonight:** the form of `Request`; exports and deprecation of a name; how a `CodeInfo` made by a generator gets in; what a `Binding` or `BindingPartition` looks like as a value.
+
+## Changed since the first version (12:40 UTC)
+
+- `State.makers`: counters and address stretches moved out of `Task` into a map of their own. `Task.doing` says what a task does next.
+- `Place.native` is now `entry`. `Ending.returned`. `Input` is what one move may get from outside: nothing, an answer, or an exception to throw.
+- `Kind.boxed`: an immutable struct that contains itself. rc1 always keeps it behind a pointer, and the layout of everything around it depends on that.
+- A symbol's letters, a layout record and a C function have a number too, if a program asks: made from what they are, in the upper half of the addresses, so it's the same everywhere and never an object's.

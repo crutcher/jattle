@@ -1,0 +1,157 @@
+-- The record that the runtime keeps of how a type lies in memory, byte for byte: `Base` reads it through `DataType.layout`, a pointer.
+-- Twenty bytes: size, fields, pointers, the first pointer's word, alignment, flags. Then each field's size and offset, and all pointers' words.
+from Prim.Native.Nat use ℕ, max, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.State use Defs, Ty, bottom, only, primitive, sym, typ, type, union
+from julia.Lists use each, if_some, join, len, same
+from julia.Types use alike, decl, field_types, has_ty, is_mutable, params
+from julia.Layout use DEEP, Layout, element, every_one, lay, layout_of, placed, stride, struct_layout
+from julia.Bytes use shifted
+from julia.Flags use bit
+
+-- is the kind of this Memory `:atomic`?
+abbrev pub is_atomic : Ty → Bool
+is_atomic t = elim (params t) [ sym x ∷ _ ↦ same x (bytes "atomic") | _ ↦ false ]
+
+pub record Field : Type 0 where
+  pub type : Ty
+  pub at : ℕ
+  pub lies : Layout
+
+abbrev pub zipped : List Ty → List (ℕ × Layout) → List Field
+zipped (t ∷ ts) (p ∷ ps) = record { type = t; at = p.0; lies = p.1 } ∷ zipped ts ps
+zipped _ _ = []
+
+abbrev pub fields_in : Defs → Ty → List Field
+fields_in D t = elim (every_one (lay DEEP D) (field_types D t)) [ some ls ↦ zipped (field_types D t) (placed ls 0).0 | none ↦ [] ]
+
+-- ---- Which 8-byte words hold references
+
+abbrev pub all_words : (Field → List ℕ) → List Field → List ℕ
+all_words f [] = []
+all_words f (x ∷ xs) = join (f x) (all_words f xs)
+
+abbrev pub words_in : ℕ → Defs → Ty → List ℕ
+words_in zero D t = []
+words_in (suc n) D t = all_words (λ x. cond x.lies.inline
+    (cond (x.lies.tagged || not x.lies.pointers) [] (each (λ w. x.at / 8 + w) (words_in n D x.type)))
+    (x.at / 8 ∷ []))
+  (fields_in D t)
+
+abbrev pub words : Defs → Ty → List ℕ
+words D t = words_in DEEP D t
+
+-- ---- Padding, and whether equal bits are all there is to `===`
+
+abbrev pub some_pads : (Ty → Bool) → List Field → ℕ → ℕ → Bool
+some_pads f [] at end = ltb at end
+some_pads f (x ∷ xs) at end = ltb at x.at || (x.lies.inline && not x.lies.tagged && f x.type) || some_pads f xs (x.at + x.lies.size + bit x.lies.tagged) end
+
+abbrev pub size_in : Defs → Ty → ℕ
+size_in D t = elim (every_one (lay DEEP D) (field_types D t)) [ some ls ↦ (struct_layout ls).size | none ↦ 0 ]
+
+abbrev pub pads_in : ℕ → Defs → Ty → Bool
+pads_in zero D t = false
+pads_in (suc n) D t = elim (decl D t) [
+    some d ↦ elim d.kind [
+      primitive b ↦ elim (layout_of D t) [ some l ↦ not (eqb (8 * l.size) b) && not (alike K.Bool t) | none ↦ false ]
+    | _ ↦ some_pads (λ u. pads_in n D u) (fields_in D t) 0 (size_in D t)
+    ]
+  | none ↦ false
+  ]
+
+abbrev pub is_kind : Ty → Bool
+is_kind t = has_ty t (K.DataType ∷ K.UnionAll ∷ K.Union ∷ K.TypeofBottom ∷ K.TypeEq ∷ K.TypeEgal ∷ [])
+
+-- a boxed field whose values are `===` only if they are one object
+abbrev pub by_pointer : Defs → Ty → Bool
+by_pointer D (union a b) = by_pointer D a && by_pointer D b
+by_pointer D (type (typ bottom)) = true
+by_pointer D (only x) = true
+by_pointer D t = alike K.Symbol t || (is_mutable D t && not (has_ty t (K.String ∷ K.SimpleVector ∷ [])) && not (is_kind t))
+
+abbrev pub all_bits_equal : (Ty → Bool) → Defs → List Field → Bool
+all_bits_equal f D [] = true
+all_bits_equal f D (x ∷ xs) = cond x.lies.inline (not x.lies.tagged && f x.type) (by_pointer D x.type) && all_bits_equal f D xs
+
+abbrev pub bits_equal_in : ℕ → Defs → Ty → Bool
+bits_equal_in zero D t = false
+bits_equal_in (suc n) D t = elim (decl D t) [
+    some d ↦ elim d.kind [ primitive b ↦ true | _ ↦ all_bits_equal (λ u. bits_equal_in n D u) D (fields_in D t) ]
+  | none ↦ false
+  ]
+
+-- ---- The record
+
+-- A record as a number, and its length in bytes.
+abbrev pub header : ℕ → ℕ → List ℕ → ℕ → ℕ → ℕ
+header size fields ptrs align flags = size + shifted 4 fields + shifted 8 (len ptrs)
+  + shifted 12 (elim ptrs [ [] ↦ 2 ^ 32 - 1 | w ∷ _ ↦ w ]) + shifted 16 align + shifted 18 flags
+
+-- how wide each entry of the two lists is: narrow, if all fits
+abbrev pub widest_size : List Field → ℕ
+widest_size [] = 0
+widest_size (x ∷ xs) = max (cond x.lies.inline (x.lies.size + bit x.lies.tagged) 8) (widest_size xs)
+
+abbrev pub last_of : List ℕ → ℕ
+last_of [] = 0
+last_of (n ∷ []) = n
+last_of (n ∷ ns) = last_of ns
+
+abbrev pub entry_kind : List Field → List ℕ → ℕ
+entry_kind xs ptrs =
+  let most = max (last_of (each (λ x. x.at) xs)) (last_of ptrs) in
+  cond (leb (widest_size xs) 127 && leb most 255) 0 (cond (leb (widest_size xs) 32767 && leb most 65535) 1 2)
+
+abbrev pub entries : ℕ → List Field → ℕ × ℕ
+entries k [] = (0, 0)
+entries k (x ∷ xs) =
+  let (rest, n) = entries k xs in
+  let size = cond x.lies.inline (x.lies.size + bit x.lies.tagged) 8 in
+  (bit (not x.lies.inline) + 2 * size + shifted (2 ^ k) x.at + shifted (2 * 2 ^ k) rest, 2 * 2 ^ k + n)
+
+abbrev pub pointer_words : ℕ → List ℕ → ℕ × ℕ
+pointer_words k [] = (0, 0)
+pointer_words k (w ∷ ws) = let (rest, n) = pointer_words k ws in (w + shifted (2 ^ k) rest, 2 ^ k + n)
+
+abbrev pub struct_record : Defs → Ty → List Layout → ℕ × ℕ
+struct_record D t ls =
+  let xs = zipped (field_types D t) (placed ls 0).0 in
+  let ptrs = words D t in
+  let k = entry_kind xs ptrs in
+  let (es, n) = entries k xs in
+  let (ps, m) = pointer_words k ptrs in
+  let l = struct_layout ls in
+  (header l.size (len xs) ptrs l.align (bit (pads_in DEEP D t) + 2 * k + 128 * bit (bits_equal_in DEEP D t))
+    + shifted 20 es + shifted (20 + n) ps, 20 + n + m)
+
+-- A Memory's says how its elements lie. One without references inside its elements counts one pointer all the same, at no place.
+abbrev pub memory_record : Defs → Ty → Ty → Layout → ℕ × ℕ
+memory_record D t u l =
+  let ptrs = cond (l.inline && l.pointers) (words D u) [] in
+  let k = cond (leb (last_of ptrs) 255) 0 1 in
+  let (ps, m) = pointer_words k ptrs in
+  let flags = 1 + 2 * elim ptrs [ [] ↦ 2 | _ ↦ k ] + 8 * bit (not l.inline) + 16 * bit l.tagged + 32 * bit (is_atomic t) in
+  (header (stride l) 0 ptrs l.align flags + elim ptrs [ [] ↦ shifted 8 1 | _ ↦ 0 ] + shifted 20 ps, 20 + m)
+
+abbrev pub opaque : ℕ → ℕ × ℕ
+opaque align = (header 0 0 [] align 128 + shifted 8 1, 20)
+
+abbrev pub layout_record : Defs → Ty → Option (ℕ × ℕ)
+layout_record D t = elim (element D t) [
+    some e ↦ some (memory_record D t e.0 e.1)
+  | none ↦ cond (has_ty t (K.String ∷ K.Symbol ∷ [])) (some (opaque 1)) (cond (has_ty t (K.SimpleVector ∷ K.Module ∷ [])) (some (opaque 8))
+      (elim (decl D t) [
+        none ↦ none
+      | some d ↦ elim d.kind [
+          primitive b ↦ if_some (layout_of D t) (λ l.
+            (header l.size 0 [] l.align (bit (pads_in DEEP D t) + 128 + 256 * cond (alike K.Bool t) 0 (8 * l.size - b)), 20))
+        | _ ↦ if_some (every_one (lay DEEP D) (field_types D t)) (struct_record D t)
+        ]
+      ]))
+  ]

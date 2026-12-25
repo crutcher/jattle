@@ -1,0 +1,214 @@
+-- When may the work of two tasks change places? These are theorems about the programs of Verbs.antt; nothing here defines Julia.
+-- The main one is `independent`, at the end. Before it stands what a program by one task leaves alone, and what it doesn't see.
+from Prim.Native.Nat use ℕ, suc
+from native.Bool use eqb
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use Cell, Decl, Defs, Event, Held, Ref, State, Task, Text, Ty
+from julia.Lists use len, nth, set
+from julia.Maps use get, get-put, get-put_other, put-put, put-put_same, same_ref, side_is, side_self
+from julia.Verbs use
+    Do, Got, Head, Touch, any_clash, begin, begins, clash, define, find_cell, find_head, give, got, known, knows, load, look, looks, make,
+    makes, next_name, perform, reads, redefines, stop, stopped, store, stored, threw, throw, touches, with_defs, with_new, with_task, writes
+
+-- ---- One verb at a time
+
+-- A verb of a program, without what the program does next.
+pub data Verb : Type 0 where
+  loading : Ref → ℕ → Verb
+  storing : Ref → ℕ → Cell → Verb
+  looking : Ref → Verb
+  making : Ty → ℕ → Held → Verb
+  beginning : Ref → Task → Verb
+  knowing : Verb
+  defining : List Decl → List (Text × ℕ) → List Event → Verb
+
+abbrev pub Reply : Verb → Type 0
+Reply (loading r i) = Option Cell
+Reply (looking r) = Option Head
+Reply (making T n h) = Ref
+Reply knowing = Defs
+Reply _ = Unit
+
+-- What it answers, the state after it, and what it touches.
+abbrev pub acts : Ref → (v : Verb) → State → Reply v × State × Touch
+acts me (loading r i) s = (find_cell r i s, s, reads r i)
+acts me (storing r i c) s = (tt, stored r i c s, writes r i)
+acts me (looking r) s = (find_head r s, s, looks r)
+acts me (making T n h) s = (next_name me s, with_new me T n h s, makes (next_name me s))
+acts me (beginning r T) s = (tt, with_task me r T s, begins r)
+acts me knowing s = (s.defs, s, knows)
+acts me (defining ts ms es) s = (tt, with_defs ts ms es s, redefines)
+
+-- **Induction over a program.** Here a program is two functions of the state in which it starts: how it ends, and what it touches.
+-- What holds of every end, and of a verb and then a program for which it holds, holds of every program.
+pub by_verbs : {A : Type 0} (me : Ref) (P : (State → Got A × State) → (State → List Touch) → State → Type 0)
+    → ((g : Got A) (s : State) → P (λ s. (g, s)) (λ _. []) s)
+    → ((v : Verb) (k : Reply v → Do A) (s : State)
+        → P (perform me (k (acts me v s).0)) (touches me (k (acts me v s).0)) (acts me v s).1
+        → P (λ s. perform me (k (acts me v s).0) (acts me v s).1) (λ s. (acts me v s).2 ∷ touches me (k (acts me v s).0) (acts me v s).1) s)
+    → (p : Do A) (s : State) → P (perform me p) (touches me p) s
+by_verbs me P e h (give a) s = e (got a) s
+by_verbs me P e h (throw x) s = e (threw x) s
+by_verbs me P e h (stop w) s = e (stopped w) s
+by_verbs me P e h (load r i k) s = h (loading r i) k s (by_verbs me P e h (k _) s)
+by_verbs me P e h (store r i c k) s = h (storing r i c) (λ _. k) s (by_verbs me P e h k _)
+by_verbs me P e h (look r k) s = h (looking r) k s (by_verbs me P e h (k _) s)
+by_verbs me P e h (make T n x k) s = h (making T n x) k s (by_verbs me P e h (k _) _)
+by_verbs me P e h (begin r T k) s = h (beginning r T) (λ _. k) s (by_verbs me P e h k _)
+by_verbs me P e h (known k) s = h knowing k s (by_verbs me P e h (k _) s)
+by_verbs me P e h (define ts ms es k) s = h (defining ts ms es) (λ _. k) s (by_verbs me P e h k _)
+
+-- What every verb keeps, a program keeps.
+pub invariant : {A : Type 0} (me : Ref) (P : State → Type 0)
+    → ((v : Verb) (s : State) → P s → P (acts me v s).1)
+    → (p : Do A) (s : State) → P s → P (perform me p s).1
+invariant me P h = by_verbs me (λ f _ s. P s → P (f s).1) (λ g s x. x) (λ v k s ih x. ih (h v s x))
+
+-- ---- What a program leaves alone
+
+-- That object is a task already.
+abbrev pub IsTask : Ref → State → Type 0
+IsTask r s = (T : Task) × (get r s.tasks ≡ some T)
+
+task_kept : (me r : Ref) (T : Task) (v : Verb) (s : State) → get r s.tasks ≡ some T → get r (acts me v s).1.tasks ≡ some T
+task_kept me r T v s e = grind (e, get-put_other)
+
+-- The record of a task stays as it is, whoever runs the program.
+pub tasks_stay : {A : Type 0} (me r : Ref) (p : Do A) (s : State) → IsTask r s → get r (perform me p s).1.tasks ≡ get r s.tasks
+tasks_stay me r p s (T, e) = invariant me (λ x. get r x.tasks ≡ some T) (task_kept me r T) p s e ∙ sym e
+
+-- What another task names its objects with stays as it is.
+pub makers_stay : {A : Type 0} (me you : Ref) (p : Do A) (s : State)
+    → me ≢ you
+    → IsTask you s
+    → get you (perform me p s).1.makers ≡ get you s.makers
+makers_stay me you p s n (T, e) =
+  (invariant me (λ x. (get you x.tasks ≡ some T) × (get you x.makers ≡ get you s.makers))
+    (λ v x (a, b). (task_kept me you T v x a, grind (n, a, b, get-put_other))) p s (e, refl)).1
+
+-- The threads, and whether the whole run is over, stay as they are.
+pub rest_stays : {A : Type 0} (me : Ref) (p : Do A) (s : State)
+    → ((perform me p s).1.threads ≡ s.threads) × ((perform me p s).1.over ≡ s.over)
+rest_stays me p s =
+  invariant me (λ x. (x.threads ≡ s.threads) × (x.over ≡ s.over)) (λ v x (a, b). (grind (a), grind (b))) p s (refl, refl)
+
+-- ---- What a program doesn't see
+
+-- A change that no verb sees, such as a new record for a task, can be made before a program or after it. `I` says when no verb sees it.
+pub unseen : {A : Type 0} (me : Ref) (change : State → State) (I : State → Type 0)
+    → ((v : Verb) (s : State) → I s
+        → I (acts me v s).1 × (acts me v (change s) ≡ ((acts me v s).0, change (acts me v s).1, (acts me v s).2)))
+    → (p : Do A) (s : State) → I s
+    → (perform me p (change s) ≡ ((perform me p s).0, change (perform me p s).1)) × (touches me p (change s) ≡ touches me p s)
+unseen me change I h = by_verbs me (λ f l s. I s → (f (change s) ≡ ((f s).0, change (f s).1)) × (l (change s) ≡ l s))
+  (λ g s i. (refl, refl))
+  (λ v k s ih i. let (kept, one) = h v s i in let (run, same) = ih kept in rw one (run, rw same))
+
+-- ---- Two verbs that don't clash
+
+mod _ {A : Type 0} where
+  pub len_set : (l : List A) (i : ℕ) (c : A) → len (set l i c) ≡ len l
+  len_set (x ∷ l) (suc i) c = ap suc (len_set l i c)
+  len_set l i c = refl
+
+  pub nth_set : (l : List A) (i j : ℕ) (c : A) → i ≢ j → nth (set l j c) i ≡ nth l i
+  nth_set (x ∷ l) (suc i) (suc j) c n = nth_set l i j c grind
+  nth_set l i j c n = grind
+
+  pub set_set : (l : List A) (i j : ℕ) (c d : A) → i ≢ j → set (set l j d) i c ≡ set (set l i c) j d
+  set_set (x ∷ l) (suc i) (suc j) c d n = ap (λ r. x ∷ r) (set_set l i j c d grind)
+  set_set l i j c d n = grind
+
+same_sym : (r s : Ref) → same_ref r s ≡ same_ref s r
+same_sym r s = grind (side_is r s, side_is s r, side_self)
+
+eqb_sym : (i j : ℕ) → eqb i j ≡ eqb j i
+eqb_sym i j = grind
+
+clash_sym : (a b : Touch) → clash a b ≡ clash b a
+clash_sym a b = grind (same_sym, eqb_sym)
+
+-- After the verb of `you` the verb of `me` answers and touches what it does before it, and the state is the same in both orders.
+pair : (me you : Ref) (s : State) (v w : Verb)
+    → me ≢ you
+    → IsTask me s × IsTask you s
+    → clash (acts me v s).2 (acts you w s).2 ≡ false
+    → acts me v (acts you w s).1 ≡ ((acts me v s).0, (acts you w (acts me v s).1).1, (acts me v s).2)
+pair me you s (loading r i) (storing r' j c) n t e = grind (e, side_self, side_is r r', get-put, get-put_other, nth_set)
+pair me you s (looking r) (storing r' j c) n t e = grind (side_self, side_is r r', get-put, get-put_other, len_set)
+pair me you s (storing r i c) (storing r' j d) n t e =
+  grind (e, side_self, side_is r r', get-put, get-put_other, set_set, put-put, put-put_same)
+pair me you s v w n t e = grind (e, n, t.0.1, t.1.1, side_self, get-put_other, put-put)
+
+-- ---- Two programs that don't clash
+
+-- no touch in the list clashes with `b`
+abbrev Free : List Touch → Touch → Type 0
+Free [] b = Unit
+Free (a ∷ l) b = (clash a b ≡ false) × Free l b
+
+free : (l m : List Touch) (b : Touch) → any_clash l (b ∷ m) ≡ false → Free l b × (any_clash l m ≡ false)
+free [] m b e = (tt, refl)
+free (a ∷ l) m b e = grind (e, free l m b)
+
+mod _ (me you : Ref) (n : me ≢ you) where
+  still : (r : Ref) (v : Verb) (s : State) → IsTask me s × IsTask you s → IsTask me (acts r v s).1 × IsTask you (acts r v s).1
+  still r v s ((T, a), (U, b)) = ((T, task_kept r me T v s a), (U, task_kept r you U v s b))
+
+  -- First one verb `w` of `you`, before a program of `me` or after it: neither changes what the other answers or touches.
+  abbrev Past : {A : Type 0} → Verb → (State → Got A × State) → (State → List Touch) → State → Type 0
+  Past w f l s = IsTask me s × IsTask you s → Free (l s) (acts you w s).2
+    → (f (acts you w s).1 ≡ ((f s).0, (acts you w (f s).1).1))
+      × (l (acts you w s).1 ≡ l s)
+      × ((acts you w (f s).1).0 ≡ (acts you w s).0)
+      × ((acts you w (f s).1).2 ≡ (acts you w s).2)
+
+  past : {A : Type 0} (w : Verb) (p : Do A) (s : State) → Past w (perform me p) (touches me p) s
+  past w = by_verbs me (Past w) (λ g s t e. (refl, refl, refl, refl))
+    (λ v k s ih t (c, d).
+      let mine = pair me you s v w n t c in
+      let yours = pair you me s w v (λ p. n (sym p)) (t.1, t.0) (clash_sym (acts you w s).2 (acts me v s).2 ∙ c) in
+      let (run, same, answer, touch) = ih (still me v s t) (rw yours d) in
+      rw mine (run, rw same, answer ∙ ap (λ r. r.0) yours, touch ∙ ap (λ r. r.2) yours))
+
+  -- Then a whole program `g`, `m` of `you`.
+  abbrev Either_way : {A B : Type 0} → Do A → (State → Got B × State) → (State → List Touch) → State → Type 0
+  Either_way p g m s = IsTask me s × IsTask you s → any_clash (touches me p s) (m s) ≡ false
+    → ((g (perform me p s).1).0 ≡ (g s).0)
+      × ((perform me p (g s).1).0 ≡ (perform me p s).0)
+      × ((g (perform me p s).1).1 ≡ (perform me p (g s).1).1)
+      × (m (perform me p s).1 ≡ m s)
+      × (touches me p (g s).1 ≡ touches me p s)
+
+  either_way : {A B : Type 0} (p : Do A) (q : Do B) (s : State) → Either_way p (perform you q) (touches you q) s
+  either_way p = by_verbs you (Either_way p) (λ g s t e. (refl, refl, refl, refl, refl))
+    (λ w k s ih t e.
+      let (c, d) = free (touches me p s) (touches you (k (acts you w s).0) (acts you w s).1) (acts you w s).2 e in
+      let (run, same, answer, touch) = past w p s t c in
+      let (yours, mine, state, your_touches, my_touches) = ih (still you w s t) (rw same d) in
+      rw (answer, touch, ← ap (λ r. r.1) run) (yours, mine ∙ ap (λ r. r.0) run, state, rw your_touches, my_touches ∙ same))
+
+-- **Two programs by two tasks can change places, if neither changes what the other touches:** each answers what it would answer alone,
+-- and the state at the end is the same.
+pub independent : {A B : Type 0} (me you : Ref) (p : Do A) (q : Do B) (s : State)
+    → me ≢ you
+    → IsTask me s
+    → IsTask you s
+    → any_clash (touches me p s) (touches you q s) ≡ false
+    → ((perform you q (perform me p s).1).0 ≡ (perform you q s).0)
+      × ((perform me p (perform you q s).1).0 ≡ (perform me p s).0)
+      × ((perform you q (perform me p s).1).1 ≡ (perform me p (perform you q s).1).1)
+independent me you p q s n t u e = let (a, b, c, _, _) = either_way me you n p q s (t, u) e in (a, b, c)
+
+-- And each touches what it would touch alone. So in a longer run one can go on and exchange the next two.
+pub same_touches : {A B : Type 0} (me you : Ref) (p : Do A) (q : Do B) (s : State)
+    → me ≢ you
+    → IsTask me s
+    → IsTask you s
+    → any_clash (touches me p s) (touches you q s) ≡ false
+    → (touches you q (perform me p s).1 ≡ touches you q s) × (touches me p (perform you q s).1 ≡ touches me p s)
+same_touches me you p q s n t u e = let (_, _, _, a, b) = either_way me you n p q s (t, u) e in (a, b)

@@ -1,0 +1,218 @@
+-- What a call does: a builtin, an operation on bits, a C function, or a method. Each is done whole, in one move, or it says what is next.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+use julia.Known as K
+use julia.Names as N
+from julia.Names use Builtin, Foreign, Intrinsic
+from julia.State use
+    Body, Datum, Defs, Ref, Request, Task, Ty, Val, adds, bits, cells, def, empty, gave_up, inside, letters, primitive, ptr, ref, struct, sym,
+    tvar, typ, var
+from julia.Lists use each, join, len, nth
+from julia.Verbs use Do, definitions, give, new, stop, throw, ◌>>=◌
+from julia.Types use alike, decl, given, is_named, looked_up, open_ty, pack
+from julia.Layout use layout_of
+from julia.Bits use checked_quotient, convert, fits_checked, fits_quotient, lossy, one, quotient, shift, test, two
+from julia.Rows use Judge, bool, nobody, nonsense, not_yet, runs, several, svec, tuple_of, unit, unsettled
+from julia.Fields use getfield_row, isdefined_row, nfields_row, setfield_row
+from julia.Memory use
+    bitcast_row, egal, isassigned_row, memorynew_row, memoryrefget_row, memoryrefnew_row, memoryrefoffset_row, memoryrefset_row,
+    memoryrefunset_row, peek, pointerref_row, pointerset_row, poke
+from julia.TypeRows use
+    apply_type_row, fieldtype_row, ifelse_row, isa_row, need_type, sizeof_row, subtype_row, svec_len_row, svec_ref_row, tuple_row,
+    typeassert_row, typeof_row
+from julia.Globals use binding_type_row, declare_const_row, declare_global_row, getglobal_row, isdefinedglobal_row, setglobal_row
+
+-- What the running task knows of itself.
+pub record Here : Type 0 where
+  pub judge : Judge
+  pub me : Ref
+  pub task : Task
+  pub world : ℕ
+  pub answer : Option Datum  -- the world's, if this statement asked for one
+
+-- What is next, when a statement's own move is done.
+pub data Next : Type 0 where
+  gives : Val → Next  -- the statement has its value
+  calls : Val → List Val → ℕ → Next  -- its value will be what this call gives, in that world
+  enters : Body → List Val → List Val → ℕ → Next  -- the same, for code: its arguments, the function first, and its static parameters
+  returns : Val → Next  -- the frame is done
+  becomes : Task → Next  -- only the task itself changes
+  asks : Request → Next
+  chooses : Ref → Next  -- the task that this thread is to go on with
+  switches : Next  -- to that one, now
+  ends : ℕ → Next  -- the program, with this exit code
+
+abbrev pub value : Do Val → Do Next
+value m = do v ← m; give (gives v)
+
+-- ---- Operations on bits
+
+-- how many bits an operation sees. A Bool takes a byte, but it has only one bit
+abbrev pub width : Defs → Ty → ℕ
+width D t = cond (alike K.Bool t) 1 (elim (decl D t) [ some d ↦ elim d.kind [ primitive n ↦ n | _ ↦ 0 ] | none ↦ 0 ])
+
+abbrev pub DIVIDE : {A : Type 0} → Do A
+DIVIDE = throw (struct K.DivideError empty)
+
+abbrev pub on_two : Defs → Intrinsic → Ty → ℕ → ℕ → Do Val
+on_two D i t a b = let w = width D t in elim (two i) [
+    some f ↦ give (bits t (f w a b))
+  | none ↦ elim (test i) [
+    some f ↦ give (bool (f w a b))
+  | none ↦ elim (lossy i) [
+    some f ↦ let (r, lost) = f w a b in give (tuple_of (t ∷ K.Bool ∷ []) (bits t r ∷ bool lost ∷ []))
+  | none ↦ elim (quotient i) [
+    some f ↦ cond (fits_quotient i w a b) (give (bits t (f w a b))) (nonsense "a division without an answer")
+  | none ↦ elim (checked_quotient i) [
+    some j ↦ cond (fits_checked j w a b) (elim (quotient j) [ some f ↦ give (bits t (f w a b)) | none ↦ DIVIDE ]) DIVIDE
+  | none ↦ elim (shift i) [
+    some f ↦ give (bits t (f w a b))
+  | none ↦ not_yet "this operation on two numbers"
+  ] ] ] ] ] ]
+
+abbrev pub intrinsic : Intrinsic → Judge → List Val → Do Val
+intrinsic N.bitcast J (t ∷ v ∷ []) = bitcast_row t v
+intrinsic N.add_ptr J (ptr t p o ∷ bits u n ∷ []) = give (ptr t p ((o + n) % 2 ^ 64))
+intrinsic N.sub_ptr J (ptr t p o ∷ bits u n ∷ []) = give (ptr t p ((o + (2 ^ 64 - n)) % 2 ^ 64))
+intrinsic N.pointerref J (p ∷ i ∷ (align ∷ [])) = pointerref_row p i
+intrinsic N.pointerset J (p ∷ v ∷ (i ∷ (align ∷ []))) = pointerset_row J p v i
+intrinsic N.atomic_fence J vs = give unit
+intrinsic i J (bits t a ∷ []) = do
+  D ← definitions
+  elim (one i) [ some f ↦ give (bits t (f (width D t) a)) | none ↦ not_yet "this operation on one number" ]
+intrinsic i J (typ t ∷ bits u a ∷ []) = do
+  D ← definitions
+  elim (convert i) [ some f ↦ give (bits t (f (width D t) (width D u) a)) | none ↦ not_yet "this conversion of a number" ]
+intrinsic i J (bits t a ∷ bits u b ∷ []) = do D ← definitions; on_two D i t a b
+intrinsic i J vs = not_yet "this operation on bits"
+
+-- ---- C functions
+
+abbrev pub in_c : Bool → Ty → Val  -- a C int
+in_c b t = bits t (cond b 1 0)
+
+abbrev pub stored_inline : Val → Ty → Do Val
+stored_inline (typ t) result = do
+  D ← definitions
+  give (in_c (elim (layout_of D t) [ some l ↦ l.inline | none ↦ false ]) result)
+stored_inline v result = give (in_c false result)
+
+abbrev pub foreign : Foreign → Here → Ty → List Val → Do Next
+foreign N.jl_string_ptr h t (ref u r ∷ []) = give (gives (ptr t (inside r) 0))
+foreign N.jl_symbol_name h t (sym x ∷ []) = give (gives (ptr t (letters x) 0))
+foreign N.jl_value_ptr h t (ref u r ∷ []) = give (gives (ptr t (inside r) 0))
+foreign N.jl_stored_inline h t (v ∷ []) = value (stored_inline v t)
+foreign N.memmove h t (ptr a p i ∷ ptr b q j ∷ (bits u n ∷ [])) =
+  cond (eqb n 0) (give (gives (ptr t p i))) (do x ← peek q j n; y ← poke p i n x; give (gives (ptr t p i)))
+foreign N.memcpy h t (ptr a p i ∷ ptr b q j ∷ (bits u n ∷ [])) =
+  cond (eqb n 0) (give (gives (ptr t p i))) (do x ← peek q j n; y ← poke p i n x; give (gives (ptr t p i)))
+foreign N.jl_get_current_task h t [] = give (gives (ref K.Task h.me))
+foreign N.jl_get_tls_world_age h t [] = give (gives (bits t h.world))
+foreign N.jl_get_world_counter h t [] = do D ← definitions; give (gives (bits t (len D.events)))
+foreign N.jl_set_next_task h t (ref u r ∷ []) = give (chooses r)
+foreign N.jl_switch h t [] = give switches
+foreign N.jl_exit h t (bits u n ∷ []) = give (ends n)
+foreign f h t vs = not_yet "this C function"
+
+-- ---- Builtins
+
+abbrev pub method_error : {A : Type 0} → Val → List Val → ℕ → Do A
+method_error f vs w = throw (struct K.MethodError (pack (f ∷ tuple_row vs ∷ (bits K.UInt64 w ∷ []))))
+
+-- the parts that a splatted value stands for; none: only `iterate` can tell
+abbrev pub parts : Val → Option (List Val)
+parts (struct t vs) = cond (is_named K.Tuple′ t) (some (given vs)) (cond (is_named K.NamedTuple′ t) (some (given vs)) (cond (alike K.SimpleVector t) (some (given vs)) none))
+parts v = none
+
+abbrev pub all_parts : List Val → Option (List Val)
+all_parts [] = some []
+all_parts (v ∷ vs) = elim (parts v) [ some a ↦ elim (all_parts vs) [ some b ↦ some (join a b) | none ↦ none ] | none ↦ none ]
+
+abbrev pub builtin : Builtin → Here → List Val → Do Next
+builtin N.egal h (a ∷ b ∷ []) = do same_one ← egal a b; give (gives (bool same_one))
+builtin N.typeof h (v ∷ []) = value (typeof_row v)
+builtin N.isa h (v ∷ t ∷ []) = value (isa_row h.judge v t)
+builtin N.typeassert h (v ∷ t ∷ []) = value (typeassert_row h.judge v t)
+builtin N.subtype h (a ∷ b ∷ []) = value (subtype_row h.judge a b)
+builtin N.ifelse h (c ∷ x ∷ (y ∷ [])) = value (ifelse_row c x y)
+builtin N.tuple h vs = give (gives (tuple_row vs))
+builtin N.svec h vs = give (gives (svec vs))
+builtin N._svec_len h (v ∷ []) = value (svec_len_row v)
+builtin N._svec_ref h (v ∷ i ∷ []) = value (svec_ref_row v i)
+builtin N.apply_type h vs = value (apply_type_row h.judge vs)
+builtin N.fieldtype h (t ∷ f ∷ _) = value (fieldtype_row t f)
+builtin N.sizeof h (v ∷ []) = value (sizeof_row v)
+builtin N.nfields h (v ∷ []) = value (nfields_row v)
+builtin N.getfield h (def t m ∷ f ∷ _) = value (cond (alike K.Module t) (getglobal_row h.world (def t m) f) (getfield_row (def t m) f))
+builtin N.getfield h (v ∷ f ∷ _) = value (getfield_row v f)
+builtin N.setfield h (v ∷ f ∷ (x ∷ _)) = value (setfield_row h.judge v f x)
+builtin N.isdefined h (def t m ∷ f ∷ _) = value (cond (alike K.Module t) (isdefinedglobal_row h.world (def t m) f) (isdefined_row (def t m) f))
+builtin N.isdefined h (v ∷ f ∷ _) = value (isdefined_row v f)
+builtin N.memorynew h (t ∷ n ∷ []) = value (memorynew_row t n)
+builtin N.memoryrefnew h vs = value (memoryrefnew_row vs)
+builtin N.memoryrefoffset h (m ∷ []) = value (memoryrefoffset_row m)
+builtin N.memoryrefget h (m ∷ order ∷ _) = value (memoryrefget_row m order)
+builtin N.memoryrefset h (m ∷ v ∷ (order ∷ _)) = value (memoryrefset_row h.judge m v order)
+builtin N.memoryrefunset h (m ∷ order ∷ _) = value (memoryrefunset_row m order)
+builtin N.memoryref_isassigned h (m ∷ order ∷ _) = value (isassigned_row m order)
+builtin N.getglobal h (m ∷ x ∷ _) = value (getglobal_row h.world m x)
+builtin N.setglobal h (m ∷ x ∷ (v ∷ _)) = value (setglobal_row h.judge h.world m x v)
+builtin N.isdefinedglobal h (m ∷ x ∷ _) = value (isdefinedglobal_row h.world m x)
+builtin N.get_binding_type h (m ∷ x ∷ []) = value (binding_type_row h.world m x)
+builtin N.declare_global h (m ∷ x ∷ (s ∷ [])) = value (declare_global_row m x s none)
+builtin N.declare_global h (m ∷ x ∷ (s ∷ (t ∷ []))) = need_type "declare_global" t (λ u. value (declare_global_row m x s (some u)))
+builtin N.declare_const h (m ∷ x ∷ []) = value (declare_const_row m x none)
+builtin N.declare_const h (m ∷ x ∷ (v ∷ [])) = value (declare_const_row m x (some v))
+builtin N.throw h (e ∷ []) = throw e
+builtin N.throw_methoderror h (f ∷ vs) = method_error f vs h.world
+builtin N.current_scope h [] = give (gives h.task.scope)
+builtin N.compilerbarrier h (k ∷ v ∷ []) = give (gives v)
+builtin N.donotdelete h vs = give (gives unit)
+builtin N._typevar h (sym x ∷ typ lo ∷ (typ hi ∷ [])) = do
+  r ← new K.TypeVar 24 (cells [])
+  give (gives (typ (var (tvar r x lo hi))))
+builtin N.has_free_typevars h (typ t ∷ []) = give (gives (bool (open_ty [] t)))
+builtin N.has_free_typevars h (v ∷ []) = give (gives (bool false))
+builtin N.invokelatest h (f ∷ vs) = do D ← definitions; give (calls f vs (len D.events))
+builtin N._apply_iterate h (iterate ∷ f ∷ vs) = elim (all_parts vs) [
+    some xs ↦ give (calls f xs h.world)
+  | none ↦ not_yet "splatting something else than a tuple"
+  ]
+builtin N._call_in_world_total h (bits t w ∷ f ∷ vs) = give (calls f vs w)
+builtin N.invoke_in_world h (bits t w ∷ f ∷ vs) = give (calls f vs w)
+builtin b h vs = not_yet "this builtin with these arguments"
+
+-- ---- Methods
+
+abbrev pub dispatch : Here → Val → List Val → Do Next
+dispatch h f vs = do
+  D ← definitions
+  elim (h.judge.choose D h.world (each looked_up (f ∷ vs))) [
+      runs i statics ↦ elim (nth D.events i) [
+        some (adds m) ↦ elim m.body [ some b ↦ give (enters b (f ∷ vs) statics h.world) | none ↦ not_yet "a generated function" ]
+      | _ ↦ nonsense "a method that nobody defined"
+      ]
+    | nobody ↦ method_error f vs h.world
+    | several ↦ method_error f vs h.world
+    | unsettled why ↦ stop (gave_up why)
+    ]
+
+abbrev pub builtin_of : Defs → Val → Option Builtin
+builtin_of D (struct t vs) = elim (decl D t) [ some d ↦ d.builtin | none ↦ none ]
+builtin_of D v = none
+
+-- an operation on bits is a value too: its number, in the order of Names.antt
+abbrev pub intrinsic_of : Val → Option Intrinsic
+intrinsic_of (bits t n) = cond (alike K.IntrinsicFunction t) (nth N.intrinsics n) none
+intrinsic_of v = none
+
+abbrev pub run_call : Here → Val → List Val → Do Next
+run_call h f vs = do
+  D ← definitions
+  elim (intrinsic_of f) [
+      some i ↦ value (intrinsic i h.judge vs)
+    | none ↦ elim (builtin_of D f) [ some b ↦ builtin b h vs | none ↦ dispatch h f vs ]
+    ]

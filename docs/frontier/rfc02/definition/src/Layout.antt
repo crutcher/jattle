@@ -1,11 +1,11 @@
 -- How the bytes of a type lie, as rc1 lays them out on x86-64. Only four things look at this: raw pointers, `sizeof`, the runtime's record
 -- of a type, and the addresses that objects get. A field that is read by its name never does.
-from Prim.Native.Nat use ℕ, max, suc, zero, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use ℕ, max, suc, zero, ◌*◌, ◌+◌, ◌/◌
 from native.Bool use eqb, leb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
-from julia.State use Decl, Defs, Kind, Ty, abstract, mutable, named, plain, primitive, typ, union
+from julia.State use Decl, Defs, Kind, Ty, abstract, boxed, mutable, named, plain, primitive, typ, union
 from julia.Lists use if_some, len, nth, then_some
 from julia.Types use decl, field_types, is_named, members, open_ty, params
 from julia.Known use GenericMemory′, NamedTuple′, Tuple′
@@ -64,13 +64,14 @@ all_plain (l ∷ ls) = l.inline && not l.pointers && all_plain ls
 abbrev pub union_layout : List Layout → Layout
 union_layout ls = cond (all_plain ls) (record { size = largest ls; align = widest ls; inline = true; pointers = false; tagged = true }) pointer
 
--- An immutable struct stands inline if `new` always fills it.
+-- An immutable struct stands inline, unless it has references and `new` may leave a field out.
 abbrev pub by_kind : Kind → ℕ → List Layout → Layout
 by_kind abstract n ls = pointer
 by_kind (primitive b) n ls =
   let bytes = (b + 7) / 8 in
   record { size = aligned (natural_align bytes) bytes; align = natural_align bytes; inline = true; pointers = false; tagged = false }
-by_kind (plain k) n ls = cond (eqb k n) (struct_layout ls) pointer
+by_kind (plain k) n ls = let l = struct_layout ls in cond (l.pointers && not (eqb k n)) pointer l
+by_kind (boxed k) n ls = pointer
 by_kind (mutable k) n ls = pointer
 
 abbrev pub every_one : (Ty → Option Layout) → List Ty → Option (List Layout)
@@ -98,6 +99,21 @@ DEEP = 1000
 
 abbrev pub layout_of : Defs → Ty → Option Layout
 layout_of D t = lay DEEP D t
+
+-- Is a value of this type only bits: a number, or a struct of nothing but such?
+abbrev pub all_pass : (Ty → Bool) → List Ty → Bool
+all_pass f [] = true
+all_pass f (t ∷ ts) = f t && all_pass f ts
+
+abbrev pub is_bits_in : ℕ → Defs → Ty → Bool
+is_bits_in zero D t = false
+is_bits_in (suc n) D t = not (open_ty [] t) && elim (decl D t) [
+    some d ↦ elim d.kind [ primitive b ↦ true | plain k ↦ all_pass (λ u. is_bits_in n D u) (field_types D t) | _ ↦ false ]
+  | none ↦ false
+  ]
+
+abbrev pub is_bits : Defs → Ty → Bool
+is_bits D t = is_bits_in DEEP D t
 
 -- The bytes of a mutable struct's own fields: laid out as an immutable one's.
 abbrev pub fields_placed : Defs → Ty → Option (List (ℕ × Layout) × ℕ)
