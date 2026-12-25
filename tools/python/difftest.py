@@ -2214,14 +2214,10 @@ WHERE_OF = 112
 GNORM_LEAVES = [INT64, INT8, INTEGER, REAL, ANY, BOOL, SIGNED, UNITRANGE]
 
 
-def gnorm_term(c, scope, fresh, depth, member=False):
+def gnorm_term(c, scope, fresh, depth):
     """A `gnorm` term over the variables in `scope`, as program bytes that push one type. `fresh` is the
-    list of variables made so far: a `where` makes the next (up to 3), and its body mentions it. A
-    union's `member` is never `AbstractVector{…}`: one known difference is left out, Julia's printing
-    of a union's members shown by an alias after the others (`show_unionaliases`, #1590)."""
+    list of variables made so far: a `where` makes the next (up to 3), and its body mentions it."""
     k = c.draw(11) if depth < 3 else c.draw(3)
-    if member and k == 7:
-        k = 6
     if k < 3 and scope:
         return bytes([BINDER + scope[c.draw(len(scope) - 1)]])
     if k < 4 or (k < 3 and not scope):
@@ -2233,7 +2229,7 @@ def gnorm_term(c, scope, fresh, depth, member=False):
         # The body mentions its variable: as an element beside others, or alone under a constructor.
         m = c.draw(2)
         shape = c.draw(4)
-        parts = [bytes([BINDER + v])] + [gnorm_term(c, inner, fresh, depth + 1, shape == 0) for _ in range(m)]
+        parts = [bytes([BINDER + v])] + [gnorm_term(c, inner, fresh, depth + 1) for _ in range(m)]
         if c.draw(1):
             parts = parts[::-1]
         if shape == 0 and m:
@@ -2241,7 +2237,7 @@ def gnorm_term(c, scope, fresh, depth, member=False):
         elif shape == 1 and m:
             body = b"".join(parts) + bytes([VARARG_OF + m])
         elif shape == 2:
-            body = parts[0] + bytes([TYPE_OF if member else [ABSTRACTVECTOR, TYPE_OF][c.draw(1)]])
+            body = parts[0] + bytes([[ABSTRACTVECTOR, TYPE_OF][c.draw(1)]])
         else:
             body = b"".join(parts) + bytes([TUPLE_OF + m + 1])
         return body + bytes([WHERE_OF + v])
@@ -2250,8 +2246,7 @@ def gnorm_term(c, scope, fresh, depth, member=False):
     if k == 7:
         return gnorm_term(c, scope, fresh, depth + 1) + bytes([ABSTRACTVECTOR])
     if k == 8:
-        return (gnorm_term(c, scope, fresh, depth + 1, True) + gnorm_term(c, scope, fresh, depth + 1, True)
-                + bytes([UNION_OF + 2]))
+        return gnorm_term(c, scope, fresh, depth + 1) + gnorm_term(c, scope, fresh, depth + 1) + bytes([UNION_OF + 2])
     m = c.draw(2)
     return b"".join(gnorm_term(c, scope, fresh, depth + 1) for _ in range(m + 1)) + bytes([VARARG_OF + m if k == 11 else TUPLE_OF + m + 1])
 
@@ -2264,7 +2259,7 @@ def gen_gnorm_program(c):
     `Union{p, leaf}`, `Type{p}`, or `p` itself."""
     fresh = []
     t = c.draw(8)
-    body = gnorm_term(c, [], fresh, 0, t == 6)
+    body = gnorm_term(c, [], fresh, 0)
     if not fresh:
         fresh.append(0)
         body = body + bytes([BINDER]) + bytes([TUPLE_OF + 2, WHERE_OF])

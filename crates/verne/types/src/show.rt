@@ -1,11 +1,14 @@
-//! How Julia 1.14 prints a type (#561, `specs/Show.antt`): `show_type`, as `repr` writes it.
+//! How Julia 1.14 prints a type (#561, `specs/Show.antt`): `show_type`, as `repr` writes it. A union
+//! prints the members an alias shows alone after the others (`union_order`, #1590).
 
-use crate::builtins::{ALIAS_LENS, ALIAS_NAMES, ALIAS_POSITIONS, ALIAS_STARTS, ALIAS_VALUES, ALIAS_WRAPPERS};
+use crate::builtins::{ALIAS_LENS, ALIAS_NAMES, ALIAS_POSITIONS, ALIAS_STARTS, ALIAS_VALUES, ALIAS_WRAPPERS, NO_SUPER};
 use crate::{typename_name, Decl, Node, Param};
 use base::print::{print_int, push_decimal};
 
 ghost { use Rattle.types.specs.Nodes as nd };
 ghost { use Rattle.types.specs.Show as ss };
+ghost { use Rattle.types.specs.Kinds as sk };
+ghost { from native.Bool use eqb };
 ghost { from native.List use length, drop, take, get_or };
 
 /// A declaration's name as Julia prints it, `Core.` first for one not visible from Main
@@ -131,8 +134,9 @@ pub fn show(f: usize, store: &[Node], ds: &[Decl], h: u32, out: &mut Vec<u8>)
         Node::Bottom => out.extend_from_slice(b"Union{}"),
         Node::Nominal(d) => decl_shown(ds, *d, out),
         Node::Union(xs) => {
+            let ys = union_order(store, ds, xs);
             out.extend_from_slice(b"Union{");
-            join(g, store, ds, xs, out);
+            join(g, store, ds, &ys, out);
             out.extend_from_slice(b"}");
         }
         Node::Tuple(xs) => show_tuple(g, store, ds, xs, out),
@@ -148,6 +152,152 @@ pub fn show(f: usize, store: &[Node], ds: &[Decl], h: u32, out: &mut Vec<u8>)
             out.extend_from_slice(b"}");
         }
     }
+}
+
+// ---- A union's members in print (#1590)
+
+/// Whether declaration `d`, or one of its supertypes, is an instance of alias `a`'s type name with the
+/// alias's fixed parameter (`ss.family`).
+pub fn family(ds: &[Decl], a: usize, d: u32) -> bool
+    ensures { result ≡ ss.family ds.now a d }
+{
+    let w = if a < ALIAS_WRAPPERS.len() { ALIAS_WRAPPERS[a] } else { 0 };
+    let pos = if a < ALIAS_POSITIONS.len() { ALIAS_POSITIONS[a] } else { 0 };
+    let v = if a < ALIAS_VALUES.len() { ALIAS_VALUES[a] } else { 0 };
+    let mut cur = d;
+    let mut fuel = ds.len();
+    loop {
+        if fuel == 0 {
+            return false;
+        }
+        let i = cur as usize;
+        if i >= ds.len() {
+            return false;
+        }
+        if (ds[i].wrapper == w) & fixed_at(&ds[i].params, pos as usize, v) {
+            return true;
+        }
+        let s = ds[i].sup;
+        if s == NO_SUPER {
+            return false;
+        }
+        cur = s;
+        fuel -= 1;
+    }
+}
+
+/// How the type at handle `h` stands to alias `a` (`ss.mark`): 2 when it prints by the alias, 1 when it
+/// otherwise meets the alias's family, 0 when not.
+pub fn mark(store: &[Node], ds: &[Decl], a: usize, h: u32) -> u32
+    ensures { result ≡ ss.mark store.now ds.now a h }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return 0;
+    }
+    match &store[i] {
+        Node::Nominal(d) => {
+            let k = *d as usize;
+            if k >= ds.len() {
+                return 0;
+            }
+            let by = match alias_of(ds[k].wrapper, &ds[k].params) {
+                Some(b) => a == b,
+                None => false,
+            };
+            if by {
+                2
+            } else if family(ds, a, *d) {
+                1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Whether alias `a` shows a member of `xs` alone (`ss.alone`).
+fn alone(store: &[Node], ds: &[Decl], xs: &[u32], a: usize) -> bool
+    ensures { result ≡ ss.alone (ss.mark store.now ds.now) xs.now a }
+{
+    let mut met: Vec<u32> = Vec::new();
+    for &x in xs {
+        if 0 < mark(store, ds, a, x) {
+            met.push(x);
+        }
+    }
+    met.len() == 1
+}
+
+/// The members of `xs` that print by alias `a`.
+fn hits(store: &[Node], ds: &[Decl], xs: &[u32], a: usize) -> Vec<u32>
+    ensures { result ≡ sk.keep (λ x. eqb (ss.mark store.now ds.now a x) 2) xs.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for &x in xs {
+        if mark(store, ds, a, x) == 2 {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// The members of `xs` that an alias shows alone, alias by alias (`ss.lates`).
+fn lates(store: &[Node], ds: &[Decl], xs: &[u32]) -> Vec<u32>
+    ensures { result ≡ ss.lates (ss.mark store.now ds.now) xs.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut a: usize = 0;
+    while a < ALIAS_WRAPPERS.len() {
+        if alone(store, ds, xs, a) {
+            let h = hits(store, ds, xs, a);
+            out.extend_from_slice(&h);
+        }
+        a += 1;
+    }
+    out
+}
+
+/// Whether `x` is one of `ys` (`ss.among_h`).
+pub fn among(x: u32, ys: &[u32]) -> bool
+    ensures { result ≡ ss.among_h x ys.now }
+{
+    for &y in ys {
+        if x == y {
+            return true;
+        }
+    }
+    false
+}
+
+/// Members `xs` in print, given those shown late (`ls`) and the bare variables (`vs`) (`ss.order_of`):
+/// the others, then `ls`, then `vs`; `xs` as they are when `ls` is empty.
+pub fn order_of(xs: &[u32], ls: &[u32], vs: &[u32]) -> Vec<u32>
+    ensures { result ≡ ss.order_of xs.now ls.now vs.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    if ls.len() == 0 {
+        out.extend_from_slice(xs);
+        return out;
+    }
+    for &x in xs {
+        if !(among(x, vs) | among(x, ls)) {
+            out.push(x);
+        }
+    }
+    out.extend_from_slice(ls);
+    out.extend_from_slice(vs);
+    out
+}
+
+/// A closed union's members `xs` in print (`ss.ordered`).
+fn union_order(store: &[Node], ds: &[Decl], xs: &[u32]) -> Vec<u32>
+    ensures { result ≡ ss.order_of xs.now (ss.lates (ss.mark store.now ds.now) xs.now) [] }
+{
+    let ls = lates(store, ds, xs);
+    let vs: Vec<u32> = Vec::new();
+    order_of(xs, &ls, &vs)
 }
 
 /// `nd.is_any_node`.

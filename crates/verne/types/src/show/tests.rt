@@ -1,7 +1,7 @@
 //! `show_type` against what Julia 1.14.0-rc1's `repr` prints.
 
 use super::instance_name;
-use crate::builtins::{ANYTYPE, BOOL, FLOAT64, INT64, INT8};
+use crate::builtins::{ABSTRACTARRAY_INT64_1, ANYTYPE, BOOL, FLOAT64, INT64, INT8, INTEGER, NO_SUPER, SIGNED, UNITRANGE_INT64};
 use crate::{builtins, intern, Decl, Node, Param, NO_WRAPPER};
 use crate::builtins::{TYPENAME_ABSTRACTARRAY, TYPENAME_UNITRANGE};
 use expect::{eq, expect_that_pure, prove_true, verify_true_pure};
@@ -85,6 +85,84 @@ fn instances_are_named_as_julia() -> u8
         expect_that_pure!(log, instance_name(&store, &ds, TYPENAME_UNITRANGE, &vec![int, Param::IntValue(7)]), eq(b"UnitRange{Int64, 7}".to_vec()));
         // An `Int` is its word: -3 prints with its sign, as rc1 prints `Val{-3}` (#1274).
         expect_that_pure!(log, instance_name(&store, &ds, TYPENAME_UNITRANGE, &vec![Param::IntValue(18446744073709551613)]), eq(b"UnitRange{-3}".to_vec()));
+        Ok(())
+    }).finish()
+}
+
+/// An abstract instance of `AbstractArray` with element type `e` and `n` dimensions, named `name`.
+fn array_decl(name: &[u8], e: u32, n: u64) -> Decl {
+    Decl {
+        name: name.to_vec(),
+        sup: NO_SUPER,
+        flags: 1,
+        size: 0,
+        fields: Vec::new(),
+        ftypes: Vec::new(),
+        wrapper: TYPENAME_ABSTRACTARRAY,
+        params: vec![Param::Declared(e), Param::IntValue(n)],
+    }
+}
+
+/// A union prints the members an alias shows alone after the others (#1590), as Julia 1.14.0-rc1's
+/// `show_unionaliases` does; each union is in the order Julia stores it (`Base.uniontypes`, probed on
+/// #1590), which `show` doesn't change otherwise.
+#[test]
+#[partial]
+fn unions_print_alias_members_last() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut ds = builtins();
+        let av8_d = ds.len() as u32;
+        ds.push(array_decl(b"AbstractVector{Int8}", INT8, 1));
+        let am8_d = ds.len() as u32;
+        ds.push(array_decl(b"AbstractMatrix{Int8}", INT8, 2));
+        let am64_d = ds.len() as u32;
+        ds.push(array_decl(b"AbstractMatrix{Int64}", INT64, 2));
+        let aa3_d = ds.len() as u32;
+        ds.push(array_decl(b"AbstractArray{Int64, 3}", INT64, 3));
+        let mut s: Vec<Node> = Vec::new();
+        let int = put(&mut s, Node::Nominal(INT64))?;
+        let i8 = put(&mut s, Node::Nominal(INT8))?;
+        let integer = put(&mut s, Node::Nominal(INTEGER))?;
+        let signed = put(&mut s, Node::Nominal(SIGNED))?;
+        let boolean = put(&mut s, Node::Nominal(BOOL))?;
+        let ur = put(&mut s, Node::Nominal(UNITRANGE_INT64))?;
+        let av64 = put(&mut s, Node::Nominal(ABSTRACTARRAY_INT64_1))?;
+        let av8 = put(&mut s, Node::Nominal(av8_d))?;
+        let am8 = put(&mut s, Node::Nominal(am8_d))?;
+        let am64 = put(&mut s, Node::Nominal(am64_d))?;
+        let aa3 = put(&mut s, Node::Nominal(aa3_d))?;
+        let t_int = put(&mut s, Node::Tuple(vec![int]))?;
+        let t_i8 = put(&mut s, Node::Tuple(vec![i8]))?;
+        let ty_int = put(&mut s, Node::TypeOf(int))?;
+        let cases: Vec<(Vec<u32>, Vec<u8>)> = vec![
+            (vec![av64, integer], b"Union{Integer, AbstractVector{Int64}}".to_vec()),
+            (vec![av64, t_int], b"Union{Tuple{Int64}, AbstractVector{Int64}}".to_vec()),
+            (vec![t_i8, av64, integer], b"Union{Tuple{Int8}, Integer, AbstractVector{Int64}}".to_vec()),
+            (vec![boolean, av64, signed], b"Union{Bool, Signed, AbstractVector{Int64}}".to_vec()),
+            (vec![av64, ty_int], b"Union{Type{Int64}, AbstractVector{Int64}}".to_vec()),
+            // Another dimension's instance doesn't meet the alias.
+            (vec![av64, aa3, integer], b"Union{AbstractArray{Int64, 3}, Integer, AbstractVector{Int64}}".to_vec()),
+            // Two members under the alias: it isn't used, and the stored order stands.
+            (vec![av64, av8, integer], b"Union{AbstractVector{Int64}, AbstractVector{Int8}, Integer}".to_vec()),
+            // `UnitRange{Int64}` is under `AbstractVector`, not `AbstractMatrix`.
+            (vec![ur, av8, integer], b"Union{UnitRange{Int64}, AbstractVector{Int8}, Integer}".to_vec()),
+            (vec![ur, am8, integer], b"Union{UnitRange{Int64}, Integer, AbstractMatrix{Int8}}".to_vec()),
+            // Two aliases: `AbstractMatrix` before `AbstractVector`, as Julia finds them.
+            (vec![av64, am8, integer], b"Union{Integer, AbstractMatrix{Int8}, AbstractVector{Int64}}".to_vec()),
+            (vec![av64, am64, av8, integer], b"Union{AbstractVector{Int64}, AbstractVector{Int8}, Integer, AbstractMatrix{Int64}}".to_vec()),
+        ];
+        for c in cases.iter() {
+            let u = put(&mut s, Node::Union(c.0.clone()))?;
+            expect_that_pure!(log, shown(&s, &ds, u), eq(c.1.clone()));
+        }
+        // Inside a tuple too.
+        let u = put(&mut s, Node::Union(vec![av64, integer]))?;
+        let tu = put(&mut s, Node::Tuple(vec![u]))?;
+        expect_that_pure!(log, shown(&s, &ds, tu), eq(b"Tuple{Union{Integer, AbstractVector{Int64}}}".to_vec()));
         Ok(())
     }).finish()
 }
