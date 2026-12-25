@@ -5,20 +5,31 @@
   schedule.py json               the same, as JSON
   schedule.py add N --kind K     adds issue N to the project, last in the order, of kind K
   schedule.py kind N K           sets issue N's kind: Feature, Meta or Introspection
-  schedule.py next [--kind K]    the first open issue in the order that can start (its blockers
-                                 closed; not an epic), of kind K if given
+  schedule.py next [--kind K] [--claimable any|maintainer|local]
+                                 the first Ready issue in the order that can start (its blockers
+                                 closed; not an epic; its files clear of every live claim's), of
+                                 kind K if given, that a claimer of that kind may take
   schedule.py move N --after M   moves issue N to just after issue M (--first: to the top)
-  schedule.py sync               renumbers Rank to follow the order dragged in the project, and
-                                 derives each open issue's Iteration from that order
+  schedule.py sync [--claims] [--apply]
+                                 renumbers Rank to follow the order dragged in the project, and
+                                 derives each open issue's Iteration from that order (not with
+                                 --claims); then mirrors the claim comments into Status and Agent and
+                                 releases expired leases: a dry run without --apply
   --per-iteration N              (add, move, sync) open tasks per iteration; 8 by default
   schedule.py audit [--strict]   what keeps the schedule and the queue from showing the work
   schedule.py check              resolves the names this tool looks up (exit 1 if one is missing)
   schedule.py setup              creates the Agent field if it is missing; names the Status options
-  schedule.py claim N --agent REF --branch B [--layers TEXT] [--session URL]
-                                 claims issue N for a session: Status In progress, Agent REF, and a
-                                 claim comment (the session URL, from --session or $CLAUDE_SESSION_URL)
+  schedule.py claim N --agent REF --branch B [--layers TEXT] [--paths P,...] [--env TEXT]
+                    [--session URL] [--lease-hours H] [--force] [--comment-only]
+                                 claims issue N for an agent (REF: <login>/<ref>, or a ref alone): posts
+                                 the claim comment (the session URL from --session or
+                                 $CLAUDE_SESSION_URL), waits, re-reads, and settles the race (a loser
+                                 posts a release and exits 1); the winner sets Status In progress and
+                                 Agent, unless --comment-only
+  schedule.py heartbeat N --agent REF [--lease-hours H]
+                                 extends the lease of REF's live claim on issue N
   schedule.py review N           the claim's PR is up: Status In review
-  schedule.py release N [--reason TEXT]
+  schedule.py release N [--reason TEXT] [--agent REF]
                                  gives a claim back: Agent cleared, Status Ready (Todo before it exists)
   schedule.py handoff [--add]    the Handoff and Float items, PRs by stack (base, mergeability, age):
                                  the triage input; --add adds their PRs that the project lacks
@@ -60,9 +71,18 @@ option that only a person sets: Handoff waits to be triaged into the queue at a 
 lists it); Float is kept up to date but never merged. `next` never takes either; `claim` takes
 another author's PR only in one of them.
 
+Claims are comments (RFC #1459): a structured `**Claimed**` comment on the issue, which anyone with
+repository write can post, is a claim's record, and the Status and Agent fields mirror it. Its
+siblings are `**Heartbeat**` (extends the lease), `**Released**`, `**Handed off**`, and the
+coordinator's `**Redirect**` and `**Revoked**`; the grammar is written out at "Claim comments" below,
+with one parser and one emitter. A race is settled by comment order: the earliest unreleased claim
+within its lease wins, ties broken by comment id (`settle`). A claim's `paths` (or, with none, the
+paths its issue's body names, else its `area:*` label's) are checked against the Ready items: `next`
+skips those that overlap a live claim, and `audit` lists the overlaps.
+
 The project, its fields and its items are looked up at run time by the project's title and owner.
 """
-import argparse, datetime, json, os, re, subprocess, sys, time
+import argparse, datetime, functools, json, os, re, subprocess, sys, time
 
 OWNER = "crutcher"
 REPO = "verne"
@@ -678,14 +698,18 @@ def floating(row):
     return row.get("queue") == "float" or (FLOAT in labels and HANDOFF not in labels and row.get("queue") != "handoff")
 
 
-def next_item(rows, kind=None, ready=False):
+def next_item(rows, kind=None, ready=False, skip=(), claimable=None):
     """The first open issue in schedule order that can start, of `kind` if given (META_CYCLE's Pick:
     a kind under its share takes its first item); or None. One that can start has its blockers closed,
     isn't an epic, isn't claimed, is work (`not_work`), and isn't in Handoff or Float (`parked`,
     `floating`). With `ready` (once the Status field has a
-    Ready option), it must also be Ready and carry no `decision`."""
+    Ready option), it must also be Ready and carry no `decision`. Issues in `skip` (those whose files
+    overlap a live claim's, `overlapping`) are passed over, and with `claimable`, those a claimer of
+    that kind may not take (`claimable_by`)."""
     for r in rows:
         if r["state"] != "OPEN" or r["epic"] or r["blockers"] or (kind is not None and r.get("kind") != kind):
+            continue
+        if r["number"] in skip or (claimable and not claimable_by(r, claimable)):
             continue
         if claim_state(r) or not_work(r) or parked(r) or floating(r):
             continue
@@ -752,8 +776,10 @@ def relabel(row, add=(), remove=()):
 
 
 def comment(row, body):
-    graphql("""mutation($s: ID!, $b: String!) { addComment(input: {subjectId: $s, body: $b}) { clientMutationId } }""",
-            s=row["issue"], b=body)
+    """Posts `body` on `row`'s issue or pull request (its node id, `issue`); returns the comment's id."""
+    data = graphql("""mutation($s: ID!, $b: String!) { addComment(input: {subjectId: $s, body: $b}) {
+      commentEdge { node { databaseId } } } }""", s=row["issue"], b=body)
+    return ((((data or {}).get("addComment") or {}).get("commentEdge") or {}).get("node") or {}).get("databaseId")
 
 
 def open_row(proj, number):
@@ -767,52 +793,115 @@ def open_row(proj, number):
     return row
 
 
-def claim(proj, number, agent, branch, layers=None, session=None, force=False):
-    """Claims issue `number` for the session whose short ref is `agent`: Status In progress, Agent
-    `agent`, the `status:in-progress` label while labels mark claims (once they don't, any claim label
-    is removed), and a claim comment naming the
-    session URL, the branch and the planned layers. Refuses an issue another session holds unless
-    `force`. Warns (on stderr) if it isn't Ready, is blocked, or carries a `decision`. Returns the
-    comment."""
+def claim(proj, number, agent, branch, layers=None, session=None, force=False, paths=(), env=None,
+          lease_hours=LEASE_HOURS, comment_only=False):
+    """Claims issue `number` for the agent `agent` (`<login>/<ref>`, or a ref alone, taken as the
+    account's), by the claim protocol (RFC #1459; docs/PLANNING.md "The work queue"):
+      1. posts the claim comment (`claimed_comment`: the agent, a lease of `lease_hours`, the session
+         URL, the branch, the planned layers, the `paths` it expects to change, the `env`);
+      2. waits `CLAIM_WAIT` seconds and re-reads the issue's comments;
+      3. settles the race (`settle`): if an earlier claim within its lease holds the issue, posts
+         `**Released** (lost the race to ...)` and exits nonzero;
+      4. having won, sets Status In progress and the Agent field, and removes the old claim labels
+         (adds `status:in-progress` while labels mark claims), as far as the account can write the
+         project: the claim comment is the record, and `sync` mirrors it.
+    With `comment_only` (`proj` may be None) it skips the project: an account without project access
+    claims by the comment alone. Refuses an issue another agent holds (by the comments, or by the
+    Agent field) unless `force`, which first posts a `**Released**` for the holder. Warns (on stderr)
+    if it isn't Ready, is blocked, or carries a `decision`. Returns the claim comment."""
     session = session or os.environ.get("CLAUDE_SESSION_URL")
     if not session:
-        sys.exit("schedule.py claim: give the session URL (--session URL, or $CLAUDE_SESSION_URL)")
-    if not proj.get("agent"):
-        sys.exit(f"schedule.py: the project has no {AGENT!r} field (schedule.py setup creates it)")
-    if "progress" not in proj["statuses"]:
-        sys.exit(f"schedule.py: the project's {STATUS!r} field has no 'In progress' option")
-    row = open_row(proj, number)
-    labels = row["labels"]
-    handed = row.get("queue") == "handoff" or HANDOFF in labels
-    if row.get("pr") and row.get("author") != OWNER and not (handed or floating(row)):
-        sys.exit(f"schedule.py claim: #{number} is {row.get('author')}'s pull request: an agent takes another "
-                 "author's PR only in Handoff or Float (FLOW.md)")
-    if floating(row) and not handed:
-        print(f"schedule.py claim: #{number} is in Float: keep it up to date (rebase, push), but never merge it, "
-              f"close it or add `{MERGEABLE}` (FLOW.md)", file=sys.stderr)
-    holder = row["agent"] or ("another session" if claim_state(row) else None)
-    if claim_state(row) and holder != agent and not force:
-        sys.exit(f"schedule.py claim: #{number} is claimed by {holder} ({row['status'] or CLAIMED}); "
-                 "--force to take it over")
-    if "ready" in proj["statuses"] and row["queue"] not in ("ready", "progress") and not (handed or floating(row)):
-        print(f"schedule.py claim: #{number} isn't Ready (it is {row['status'] or 'without a Status'})", file=sys.stderr)
-    if row["blockers"]:
-        print(f"schedule.py claim: #{number} is blocked by {' '.join(f'#{b}' for b in row['blockers'])}",
-              file=sys.stderr)
+        sys.exit("schedule.py claim: give the session URL (--session URL, --session none, or $CLAUDE_SESSION_URL)")
+    me = identity(agent, None if "/" in agent else viewer_login())
+    thread = threads([number])[number]
+    if comment_only:
+        row = thread
+        if me.split("/")[0] != OWNER and CLAIM_ANY not in row["labels"]:
+            print(f"schedule.py claim: #{number} isn't labelled `{CLAIM_ANY}`: contributors' agents claim only "
+                  "those (#1459)", file=sys.stderr)
+        handed, float_note = False, False
+    else:
+        if not proj.get("agent"):
+            sys.exit(f"schedule.py: the project has no {AGENT!r} field (schedule.py setup creates it)")
+        if "progress" not in proj["statuses"]:
+            sys.exit(f"schedule.py: the project's {STATUS!r} field has no 'In progress' option")
+        row = open_row(proj, number)
+        labels = row["labels"]
+        handed = row.get("queue") == "handoff" or HANDOFF in labels
+        if row.get("pr") and row.get("author") != OWNER and not (handed or floating(row)):
+            sys.exit(f"schedule.py claim: #{number} is {row.get('author')}'s pull request: an agent takes another "
+                     "author's PR only in Handoff or Float (FLOW.md)")
+        float_note = floating(row) and not handed
+        if float_note:
+            print(f"schedule.py claim: #{number} is in Float: keep it up to date (rebase, push), but never merge it, "
+                  f"close it or add `{MERGEABLE}` (FLOW.md)", file=sys.stderr)
+        holder = row["agent"] or ("another session" if claim_state(row) else None)
+        if claim_state(row) and not same_agent(row["agent"], me) and not force:
+            sys.exit(f"schedule.py claim: #{number} is claimed by {holder} ({row['status'] or CLAIMED}); "
+                     "--force to take it over")
+        if "ready" in proj["statuses"] and row["queue"] not in ("ready", "progress") and not (handed or floating(row)):
+            print(f"schedule.py claim: #{number} isn't Ready (it is {row['status'] or 'without a Status'})",
+                  file=sys.stderr)
+        if row["blockers"]:
+            print(f"schedule.py claim: #{number} is blocked by {' '.join(f'#{b}' for b in row['blockers'])}",
+                  file=sys.stderr)
+    if row.get("state", "OPEN") != "OPEN":
+        sys.exit(f"schedule.py: #{number} is closed")
     if "decision" in row["labels"]:
         print(f"schedule.py claim: #{number} has an open `decision`", file=sys.stderr)
-    set_status(proj, row["item"], "progress")
-    set_agent(proj, row["item"], agent)
-    if labels_mark_claims(proj):
-        relabel(row, add=[CLAIMED], remove=[IN_REVIEW])
-    else:
-        relabel(row, remove=[CLAIMED, IN_REVIEW])
-    body = "\n".join([f"**Claimed** by agent `{agent}`: {session}", f"- Branch: `{branch}`"]
-                     + ([f"- Layers: {layers}"] if layers else [])
-                     + (["- Float: kept up to date, not merged (FLOW.md)"] if floating(row) and not handed else [])
-                     + [f"\nA claim with no commit or PR activity for {LEASE_HOURS} hours goes back to the queue "
-                        "(docs/PLANNING.md)."])
-    comment(row, body)
+    before = settle(claim_records(thread), utcnow())["holder"]
+    if before and before["agent"] != me:
+        if not force:
+            sys.exit(f"schedule.py claim: #{number} is claimed by `{before['agent']}` (its claim comment, lease until "
+                     f"{'its hand-off' if before['handed'] else format_time(before['lease'])}); --force to take it over")
+        comment(row, claim_line("released", before["agent"], reason=f"taken over by `{me}`"))
+    now = utcnow()
+    notes = (["- Float: kept up to date, not merged (FLOW.md)"] if float_note else []) + [
+        f"A claim goes back to the queue when its lease ends with no commit or PR activity for {LEASE_HOURS} "
+        "hours; `schedule.py heartbeat N` extends it (docs/PLANNING.md)."]
+    body = claimed_comment(me, now + datetime.timedelta(hours=lease_hours), session, branch, layers, paths, env, notes)
+    mine = comment(row, body)
+    time.sleep(CLAIM_WAIT)
+    records = claim_records(threads([number])[number])
+    if mine is None or not any(r["id"] == mine for r in records):
+        records.append(parse_comment(body, me.split("/")[0], mine if mine is not None else float("inf"), now))
+    won = settle(records, utcnow())["holder"]
+    if not won or won["agent"] != me or (mine is not None and won["id"] != mine):
+        winner = won["agent"] if won else "an earlier claim"
+        comment(row, claim_line("released", me, reason=f"lost the race to `{winner}`"))
+        sys.exit(f"schedule.py claim: #{number}: lost the race to {winner}; pick again (schedule.py next)")
+    if not comment_only:
+        try:
+            set_status(proj, row["item"], "progress")
+            set_agent(proj, row["item"], agent_field(me))
+            if labels_mark_claims(proj):
+                relabel(row, add=[CLAIMED], remove=[IN_REVIEW])
+            else:
+                relabel(row, remove=[CLAIMED, IN_REVIEW])
+        except SystemExit as e:
+            print(f"schedule.py claim: claimed by comment, but couldn't set the project's fields ({e}); "
+                  "the coordinator's `schedule.py sync` mirrors the claim", file=sys.stderr)
+    return body
+
+
+def heartbeat(number, agent, lease_hours=LEASE_HOURS):
+    """Extends `agent`'s live claim on issue `number` by posting a `**Heartbeat**` with a lease of
+    `lease_hours` from now. Refuses if the agent doesn't hold the issue: its claim was released or
+    revoked, another agent's is earlier, or its lease is over (claim it again). Returns the comment."""
+    me = identity(agent, None if "/" in agent else viewer_login())
+    thread = threads([number])[number]
+    if thread["state"] != "OPEN":
+        sys.exit(f"schedule.py: #{number} is closed")
+    held = settle(claim_records(thread), utcnow())
+    holder = held["holder"]
+    if not holder or holder["agent"] != me:
+        why = (f"its lease ended {format_time(held['expired']['lease'])}" if held["expired"]
+               and held["expired"]["agent"] == me else f"held by `{holder['agent']}`" if holder else "not claimed")
+        sys.exit(f"schedule.py heartbeat: #{number} isn't held by `{me}` ({why}): claim it again")
+    if holder["handed"]:
+        sys.exit(f"schedule.py heartbeat: #{number} is handed off; its claim has no lease to extend")
+    body = claim_line("heartbeat", me, lease=utcnow() + datetime.timedelta(hours=lease_hours))
+    comment(thread, body)
     return body
 
 
@@ -829,10 +918,11 @@ def review(proj, number):
         relabel(row, remove=[CLAIMED, IN_REVIEW])
 
 
-def release(proj, number, reason=None):
+def release(proj, number, reason=None, agent=None):
     """Gives a claim back to the queue: Agent cleared, Status Ready (Backlog, today's Todo, before
     Ready exists; Float for an item in Float, so that it doesn't become Ready to merge), the claim
-    labels removed, and a comment saying so (with `reason` if given)."""
+    labels removed, and a `**Released**` comment naming the agent (`agent`, else the Agent field's),
+    with `reason` if given."""
     row = open_row(proj, number)
     back = "ready" if "ready" in proj["statuses"] else "backlog"
     if floating(row) and "float" in proj["statuses"]:
@@ -841,8 +931,506 @@ def release(proj, number, reason=None):
     if proj.get("agent") and row["agent"]:
         set_agent(proj, row["item"], None)
     relabel(row, remove=[CLAIMED, IN_REVIEW])
-    was = f" by agent `{row['agent']}`" if row["agent"] else ""
-    comment(row, f"**Released**: the claim{was} is given back to the queue." + (f" {reason}" if reason else ""))
+    who = agent or row["agent"]
+    comment(row, claim_line("released", identity(who) if who else None, reason=reason))
+
+
+# ---- Claim comments: the claim record every participant can write (RFC #1459; docs/PLANNING.md)
+#
+# A claim's truth is a structured comment on the issue, which anyone with repository write can post;
+# the project's Status and Agent fields mirror the comments (`sync`). The forms, one parser and one
+# emitter for each (`parse_comment`; `claimed_comment`, `claim_line`):
+#
+#   **Claimed** by `<login>/<ref>` · lease until 2026-12-26T18:00Z
+#   - session: <session URL, or none>
+#   - branch: <branch>
+#   - layers: <the planned layers>
+#   - paths: <files or directories it expects to change, comma-separated>
+#   - env: <where it runs>
+#   **Heartbeat** by `<login>/<ref>` · lease until <time>      the holder's lease, extended
+#   **Released** `<login>/<ref>` (<reason>)                    the claim is given back
+#   **Handed off** #A, #B by `<login>/<ref>`                   the work is in those PRs
+#   **Redirect** to `<login>/<ref>`: <what to change>          the coordinator's, read at layer boundaries
+#   **Revoked** `<login>/<ref>` (<reason>)                     the coordinator ends the claim
+#
+# The claims posted before #1459 still parse: "**Claimed** by agent `a469d9`: <URL>" (with "- Branch:"
+# and "- Layers:" lines), the hand-written "**Claimed by an agent** of session a469d9", and
+# "**Released**: the claim by agent `a469d9` ...". Their agent is the comment author's login and the
+# ref, and a claim with no lease line has the default, `LEASE_HOURS` from its posting.
+
+# Seconds `claim` waits after posting before it re-reads the comments to settle a race.
+CLAIM_WAIT = 5.0
+# Seconds between the batches of a bulk read (`threads`), under GitHub's rate limits.
+READ_PAUSE = 1.0
+# The label of items any agent may claim, a contributor's included (#1459, layer 3 makes the rest).
+CLAIM_ANY = "claim:any"
+CLAIMABLE = ("any", "maintainer", "local")
+CLAIM_HEAD = re.compile(r"^\s*\*\*(Claimed|Heartbeat|Released|Handed off|Redirect|Revoked)\b", re.I)
+# An agent's identity in backticks: `<login>/<ref>` (a branch, with two slashes, isn't one).
+IDENTITY = re.compile(r"`([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9][A-Za-z0-9._-]*)`")
+LEASE_TEXT = re.compile(r"\blease until\s+(\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))")
+FIELD_LINE = re.compile(r"^\s*[-*]\s*(session|branch|layers|paths|env)\s*:\s*(.*?)\s*$", re.I)
+URL = re.compile(r"https?://[^\s)>]+")
+
+
+def utcnow():
+    """The time now, in UTC. Tests replace this function."""
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def parse_time(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")) if text else None
+
+
+def format_time(t):
+    """A time as a claim comment writes it: UTC, to the minute."""
+    return t.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+
+
+VIEWER = {}
+
+
+def viewer_login():
+    """The login of the account `gh` runs as."""
+    if "login" not in VIEWER:
+        VIEWER["login"] = graphql("query { viewer { login } }")["viewer"]["login"]
+    return VIEWER["login"]
+
+
+def identity(agent, login=None):
+    """An agent's identity, `<login>/<ref>` in lower case, from a whole identity or a ref alone, which
+    is `login`'s (by default the project owner's: the Agent field holds the owner's agents' refs
+    alone)."""
+    agent = agent.strip().strip("`")
+    return (agent if "/" in agent else f"{login or OWNER}/{agent}").lower()
+
+
+def agent_field(ident):
+    """The Agent field's value for an identity: the ref alone for the owner's agents (as before #1459),
+    the whole identity for anyone else's."""
+    login, _, ref = ident.partition("/")
+    return ref if login == OWNER.lower() and ref else ident
+
+
+def same_agent(field, ident):
+    """Whether an Agent field's value names the agent `ident`."""
+    return bool(field) and bool(ident) and identity(field) == ident
+
+
+def unquote(text):
+    text = text.strip()
+    return text[1:-1].strip() if len(text) > 1 and text[0] == text[-1] == "`" and text.count("`") == 2 else text
+
+
+def flat(text):
+    return " ".join(str(text).split())
+
+
+def parse_comment(body, author=None, id=None, at=None):
+    """A claim comment as a record, or None for any other comment. `author` is the comment's author's
+    login, `id` its id (which orders comments) and `at` when it was posted (a datetime). The record:
+      kind     "claimed", "heartbeat", "released", "handed off", "redirect" or "revoked";
+      agent    the identity it is about (`identity`); for an old form, the author's login and the ref
+               it names; None for a release or revocation that names none (it ends whatever claim
+               holds the issue), the author alone for a claim that names none;
+      lease    a claim's or heartbeat's lease end (a datetime): the one written, or `LEASE_HOURS`
+               after `at`;
+      session, branch, layers, env   a claim's lines (session None for "none"); paths a list;
+      prs      a hand-off's PR numbers; reason a release's or revocation's; text a redirect's;
+      id, at, author                 as given."""
+    head = CLAIM_HEAD.match(body or "")
+    if not head:
+        return None
+    kind = head.group(1).lower()
+    lines = body.strip().splitlines()
+    first = lines[0]
+    found = IDENTITY.search(first)
+    if found:
+        agent, rest = f"{found.group(1)}/{found.group(2)}".lower(), first[found.end():]
+    else:
+        old = CLAIM_REF.search(first)
+        agent = identity(old.group(1), author) if old else (author.lower() if author and kind == "claimed" else None)
+        rest = first[head.end():]
+    lease = LEASE_TEXT.search(first)
+    rec = {"kind": kind, "agent": agent, "id": id, "at": at, "author": author,
+           "lease": parse_time(lease.group(1)) if lease else None, "session": None, "branch": None,
+           "layers": None, "paths": [], "env": None, "prs": [], "reason": None, "text": None}
+    if kind in ("claimed", "heartbeat") and rec["lease"] is None and at is not None:
+        rec["lease"] = at + datetime.timedelta(hours=LEASE_HOURS)
+    if kind == "claimed":
+        said_session = False
+        for line in lines[1:]:
+            field = FIELD_LINE.match(line)
+            if not field:
+                continue
+            key, value = field.group(1).lower(), unquote(field.group(2))
+            said_session |= key == "session"
+            if key == "paths":
+                rec["paths"] = [p for p in (unquote(q) for q in re.split(r"[,\s]+", value)) if p]
+            elif key == "session":
+                rec["session"] = None if value.lower() in ("", "none") else value
+            else:
+                rec[key] = value or None
+        if not said_session:  # an old claim: the URL is on its first line
+            url = URL.search(first)
+            rec["session"] = url.group(0).rstrip(".,;:") if url else None
+    elif kind in ("released", "revoked"):
+        reason = re.match(r"\s*\((.*)\)", rest) if found else None
+        rec["reason"] = reason.group(1) if reason else None
+    elif kind == "handed off":
+        rec["prs"] = [int(n) for n in re.findall(r"#(\d+)", first)]
+    elif kind == "redirect":
+        rec["text"] = "\n".join([rest.lstrip(" :")] + lines[1:]).strip() or None
+    return rec
+
+
+def claimed_comment(agent, lease, session=None, branch=None, layers=None, paths=(), env=None, notes=()):
+    """The `**Claimed**` comment of `agent` (an identity) with its lease end (a datetime) and lines;
+    `notes` are lines for people, after a blank line, which the parser ignores."""
+    lines = [f"**Claimed** by `{agent}` · lease until {format_time(lease)}", f"- session: {session or 'none'}"]
+    if branch:
+        lines.append(f"- branch: {branch}")
+    if layers:
+        lines.append(f"- layers: {flat(layers)}")
+    if paths:
+        lines.append(f"- paths: {', '.join(paths)}")
+    if env:
+        lines.append(f"- env: {flat(env)}")
+    return "\n".join(lines + ([""] + list(notes) if notes else []))
+
+
+def claim_line(kind, agent, lease=None, reason=None, prs=(), text=None):
+    """A one-line claim comment: "heartbeat" (with its `lease` end), "released" or "revoked" (with a
+    `reason`, if any; a release of no agent ends whatever claim holds the issue), "handed off" (its
+    `prs`) or "redirect" (its `text`, which may run on to more lines)."""
+    if kind == "heartbeat":
+        return f"**Heartbeat** by `{agent}` · lease until {format_time(lease)}"
+    if kind in ("released", "revoked"):
+        return (f"**{kind.capitalize()}**" + (f" `{agent}`" if agent else "")
+                + (f" ({flat(reason)})" if reason else ""))
+    if kind == "handed off":
+        return f"**Handed off** {', '.join(f'#{n}' for n in prs)} by `{agent}`"
+    if kind == "redirect":
+        return f"**Redirect** to `{agent}`: {text.strip()}"
+    raise ValueError(kind)
+
+
+def settle(records, now):
+    """Who holds an issue, from its claim records (`parse_comment`, any order), at `now`, by the race
+    rule: the earliest unreleased claim within its lease wins, ties broken by comment id. Read in id
+    order, a claim posted while another agent's is live (within its lease, or handed off) loses for
+    good; a claim by the holder itself renews it; a heartbeat by the holder while its claim is live
+    extends the lease; a release or revocation naming the holder (or naming no one) ends it; a hand-off
+    by the holder makes it lease-free until it is released. Every claimer runs the same rule on the
+    same comments, so no lock is needed. Returns:
+      holder     the live claim (its record, with `handed` and its `prs`), or None;
+      expired    the claim that would hold it but whose lease is over at `now`, or None;
+      ended      the release or revocation that ended the last claim (with `of`, the agent), or None;
+      losers     the claims that lost a race;
+      redirects  the redirects addressed to the holder since its claim."""
+    holder, ended, losers, redirects = None, None, [], []
+    for r in sorted((r for r in records if r), key=lambda r: r["id"]):
+        t, kind = r["at"], r["kind"]
+        live = holder is not None and (holder["handed"] or holder["lease"] >= t)
+        if kind == "claimed":
+            if live and holder["agent"] != r["agent"]:
+                losers.append(r)
+                continue
+            holder, ended, redirects = dict(r, handed=False, prs=[]), None, []
+        elif kind == "heartbeat":
+            if live and not holder["handed"] and holder["agent"] == r["agent"]:
+                holder["lease"] = max(holder["lease"], r["lease"])
+        elif kind in ("released", "revoked"):
+            if holder is not None and r["agent"] in (None, holder["agent"]):
+                holder, ended = None, dict(r, of=holder["agent"])
+        elif kind == "handed off":
+            if live and r["agent"] in (None, holder["agent"]):
+                holder["handed"], holder["prs"] = True, r["prs"]
+        elif kind == "redirect" and holder is not None and r["agent"] == holder["agent"]:
+            redirects.append(r)
+    if holder is not None and not holder["handed"] and holder["lease"] < now:
+        return {"holder": None, "expired": holder, "ended": None, "losers": losers, "redirects": redirects}
+    return {"holder": holder, "expired": None, "ended": ended, "losers": losers, "redirects": redirects}
+
+
+def claim_records(thread):
+    """The claim records of a thread's comments (`threads`)."""
+    out = []
+    for c in thread.get("comments") or ():
+        r = parse_comment(c["body"], c.get("author"), c["id"], parse_time(c["at"]))
+        if r:
+            out.append(r)
+    return out
+
+
+# Paths a claim or an issue names: under the repository's top-level directories, or its top-level
+# files. A path inside a URL isn't taken (it follows a slash).
+PATH_TEXT = re.compile(r"(?<![\w./-])((?:crates|tools|docs|tests|adr|strategies|variants|bazel|build)/[\w./*-]*[\w*]"
+                       r"|(?:AGENTS|CLAUDE|CONTRIBUTING|FLOW|README|STYLE)\.md|MODULE\.bazel(?:\.lock)?"
+                       r"|BUILD\.bazel)(?![\w/-])")
+# The files an `area:*` label stands for, for an issue that names none: broad, so that a guess errs
+# toward an overlap (docs/PLANNING.md#domains has the areas). Crates go by name (`crate_dirs` finds
+# them, #778), and the other paths as they are.
+AREA_CRATES = {
+    "area:syntax": ("lexer", "syntax", "ast"), "area:types": ("types",), "area:eval": ("eval", "dispatch"),
+    "area:heap": ("eval", "types"), "area:lower": ("lower", "ir"), "area:base": ("base",), "area:cli": ("cli",),
+    "area:testing": ("check", "expect", "testkit", "testfiles", "corpus", "bench"),
+    "area:math": ("nat", "bigint", "bigfloat"), "area:proofs": ("prove", "facts"),
+    "area:rattle-libs": ("facts", "check", "prove", "show", "expect", "testkit", "testfiles", "corpus", "bench",
+                         "normalize", "numtext", "utf8"),
+}
+AREA_DIRS = {
+    "area:testing": ("tests",), "area:proofs": ("tools/python", "tests/mutants"),
+    "area:tools": ("tools", "bazel", "build", "BUILD.bazel", "MODULE.bazel", "MODULE.bazel.lock"),
+    "area:docs": ("docs", "adr", "strategies", "AGENTS.md", "CONTRIBUTING.md", "FLOW.md", "README.md", "STYLE.md"),
+}
+
+
+@functools.lru_cache(maxsize=None)
+def crate_scopes():
+    """Every crate's directory, longest first."""
+    import crate_dirs
+    return tuple(sorted((str(p) for p in crate_dirs.crate_dirs().values()), key=len, reverse=True))
+
+
+def area_paths(label):
+    """The paths an `area:*` label stands for: its crates' directories and its other paths."""
+    import crate_dirs
+    return [str(crate_dirs.crate_path(n)) for n in AREA_CRATES.get(label, ())] + list(AREA_DIRS.get(label, ()))
+
+
+def scope_of(path):
+    """What a path stands for when overlaps are checked: the directory of the crate it is in, else the
+    path itself, cut before any glob."""
+    parts = [p for p in path.strip().strip("`").strip("/").split("/") if p]
+    for k, p in enumerate(parts):
+        if "*" in p:
+            parts = parts[:k]
+            break
+    path = "/".join(parts)
+    return next((d for d in crate_scopes() if path == d or path.startswith(d + "/")), path)
+
+
+def footprint(paths):
+    """The scopes (`scope_of`) of some paths, as a set."""
+    return {s for s in map(scope_of, paths) if s}
+
+
+def item_footprint(body, labels):
+    """An issue's footprint: the paths its body names, or if it names none, those of its `area:*`
+    labels (`area_paths`); empty if it has neither, and then it overlaps nothing."""
+    paths = PATH_TEXT.findall(body or "")
+    return footprint(paths or [p for label in labels or () for p in area_paths(label)])
+
+
+def overlap(a, b):
+    """Whether two footprints share a scope, or one holds the other's."""
+    return any(x == y or x.startswith(y + "/") or y.startswith(x + "/") for x in a for y in b)
+
+
+def live_claims(threads_by_number, now):
+    """Each thread's settled claims (`settle`), by number, for the threads with a claim comment, with
+    `scope`: the footprint of its live (or expired) claim, from the claim's `paths`, or if it gives
+    none, the issue's own (`item_footprint`)."""
+    out = {}
+    for n, thread in threads_by_number.items():
+        records = claim_records(thread)
+        if not records:
+            continue
+        s = settle(records, now)
+        held = s["holder"] or s["expired"]
+        s["scope"] = ((footprint(held["paths"]) if held else set())
+                      or item_footprint(thread.get("body"), thread.get("labels")))
+        out[n] = s
+    return out
+
+
+def overlapping(scopes, claims):
+    """For each issue of `scopes` ({number: footprint}), the other issues whose live claim (`claims`,
+    from `live_claims`) overlaps it: {number: [claimed numbers]}, for the issues with any."""
+    held = {n: s["scope"] for n, s in claims.items() if s["holder"]}
+    out = {}
+    for n, scope in scopes.items():
+        hits = sorted(m for m, other in held.items() if m != n and overlap(scope, other))
+        if hits:
+            out[n] = hits
+    return out
+
+
+def overlap_pairs(scopes, claims):
+    """The pairs (a, b) for `audit`: a Ready issue of `scopes` and a live claim on another issue that
+    overlaps it, or two live claims that overlap each other (a < b)."""
+    pairs = {(n, m) for n, ms in overlapping(scopes, claims).items() for m in ms}
+    held = sorted((n, s["scope"]) for n, s in claims.items() if s["holder"])
+    pairs |= {(a, b) for i, (a, sa) in enumerate(held) for b, sb in held[i + 1:] if overlap(sa, sb)}
+    return sorted(pairs)
+
+
+def claimable_by(row, who):
+    """Whether an item may be taken by a claimer of kind `who` (`CLAIMABLE`; #1459): "any" (anyone's
+    agent, a contributor's included) takes only items labelled `claim:any`; "maintainer" (the
+    maintainer's agents, on any machine) anything not labelled `claim:local`; "local" (the
+    coordinator's pool) anything."""
+    labels = row.get("labels") or ()
+    if who == "any":
+        return CLAIM_ANY in labels
+    if who == "maintainer":
+        return "claim:local" not in labels
+    return True
+
+
+THREAD = ("id number state body labels(first: 50) { nodes { name } } "
+          "comments(last: 100) { nodes { databaseId createdAt author { login } body } }")
+
+
+def threads(numbers, batch=20):
+    """Each issue's or pull request's thread, by number: {"issue" (node id), "number", "state",
+    "body", "labels", "comments": [{"id", "at", "author", "body"}], oldest first, the last 100}.
+    Batched, `READ_PAUSE` apart."""
+    out = {}
+    numbers = sorted(set(numbers))
+    for k in range(0, len(numbers), batch):
+        if k:
+            time.sleep(READ_PAUSE)
+        part = numbers[k:k + batch]
+        fields = " ".join(f"i{n}: issueOrPullRequest(number: {n}) {{ ... on Issue {{ {THREAD} }} "
+                          f"... on PullRequest {{ {THREAD} }} }}" for n in part)
+        data = graphql("query($o: String!, $r: String!) { repository(owner: $o, name: $r) { %s } }" % fields,
+                       o=OWNER, r=REPO)["repository"]
+        for n in part:
+            node = data.get(f"i{n}") or {}
+            out[n] = {"issue": node.get("id"), "number": n, "state": node.get("state"), "body": node.get("body") or "",
+                      "labels": [l["name"] for l in (node.get("labels") or {}).get("nodes", [])],
+                      "comments": [{"id": c["databaseId"], "at": c["createdAt"],
+                                    "author": (c.get("author") or {}).get("login"), "body": c["body"] or ""}
+                                   for c in (node.get("comments") or {}).get("nodes", [])]}
+    return out
+
+
+def search_claimed():
+    """The open issues and pull requests with "Claimed" in a comment, by GitHub's search: where a
+    claim comment may be that the project's fields don't show yet."""
+    out, after = set(), None
+    while True:
+        data = graphql("""query($q: String!, $after: String) { search(query: $q, type: ISSUE, first: 100, after: $after) {
+          pageInfo { hasNextPage endCursor } nodes { ... on Issue { number } ... on PullRequest { number } } } }""",
+                       q=f"repo:{OWNER}/{REPO} is:open Claimed in:comments", **({"after": after} if after else {}))
+        page = data["search"]
+        out |= {n["number"] for n in page["nodes"] if n and "number" in n}
+        if not page["pageInfo"]["hasNextPage"]:
+            return out
+        after = page["pageInfo"]["endCursor"]
+
+
+def claim_threads(rows, extra=()):
+    """The threads (`threads`) of the open items of `rows` that may hold a claim (In progress or In
+    review, or with an Agent), of those GitHub's search finds a claim comment on (`search_claimed`),
+    and of `extra`."""
+    numbers = {r["number"] for r in rows if r.get("state", "OPEN") == "OPEN"
+               and (r.get("queue") in ("progress", "review") or r.get("agent"))}
+    return threads(numbers | search_claimed() | set(extra))
+
+
+def idle(row, now, hours=LEASE_HOURS):
+    """Whether an item has had no activity, on it or on a PR that closes it, for `hours`."""
+    times = [parse_time(t) for t in [row.get("updated")] + [p.get("updated") for p in row.get("prs") or []] if t]
+    return bool(times) and max(times) < now - datetime.timedelta(hours=hours)
+
+
+def plan_claim_sync(rows, claims, now):
+    """What `sync` changes to mirror the claim comments into Status and Agent, without changing it.
+
+    `rows` are the project's open items (`items`, `project_prs`); `claims` their settled claims
+    (`live_claims`). Returns {"changes", "active", "outside"}:
+      changes  [{number, item, issue, status, agent, comment, why}]: the queue state to set (or None),
+               the Agent value to set ("" clears it; None leaves it), a comment to post (or None);
+               - a live claim: Agent its agent; Status In progress from Backlog or Ready, or for a
+                 handed-off claim In review from those or In progress;
+               - a claim past its lease that the fields still show (In progress, or an Agent), on an
+                 item idle for `LEASE_HOURS` (`idle`): `**Released** (lease expired)`, Status Ready
+                 (Float for a Float item) from In progress, Agent cleared;
+               - a claim ended by a comment while the Agent field still names its agent: Status
+                 Ready from In progress, Agent cleared;
+      active   items whose claim is past its lease but that are active, left alone;
+      outside  claimed items the project doesn't hold."""
+    changes, active = [], []
+    by_number = {r["number"]: r for r in rows}
+    for r in rows:
+        s = claims.get(r["number"])
+        if not s or not r.get("item") or r.get("state", "OPEN") != "OPEN":
+            continue
+        q, status, agent, note, why = r.get("queue"), None, None, None, ""
+        back = "float" if floating(r) else "ready"
+        if s["holder"]:
+            h = s["holder"]
+            if "/" in h["agent"] and not same_agent(r.get("agent"), h["agent"]):
+                agent = agent_field(h["agent"])
+            if h["handed"]:
+                status = "review" if q in (None, "backlog", "ready", "progress") else None
+                why = f"handed off by `{h['agent']}`"
+            else:
+                status = "progress" if q in (None, "backlog", "ready") else None
+                why = f"claimed by `{h['agent']}`, lease until {format_time(h['lease'])}"
+        elif s["expired"]:
+            e = s["expired"]
+            if q in ("review", "handoff", "float", "done") or not (q == "progress" or r.get("agent")):
+                continue
+            if not idle(r, now):
+                active.append(r["number"])
+                continue
+            status = back if q == "progress" else None
+            agent = "" if r.get("agent") else None
+            note = claim_line("released", e["agent"], reason="lease expired")
+            why = f"`{e['agent']}`'s lease ended {format_time(e['lease'])}"
+        elif s["ended"] and r.get("agent") and same_agent(r["agent"], s["ended"]["of"]):
+            status = back if q == "progress" else None
+            agent = ""
+            why = f"`{s['ended']['of']}`'s claim was {s['ended']['kind']}"
+        if status or agent is not None or note:
+            changes.append({"number": r["number"], "item": r["item"], "issue": r.get("issue"), "status": status,
+                            "agent": agent, "comment": note, "why": why})
+    outside = sorted(n for n, s in claims.items() if s["holder"] and n not in by_number)
+    return {"changes": changes, "active": active, "outside": outside}
+
+
+def describe_claim_change(change, rows_by_number):
+    """One line saying what a claim-sync change does."""
+    row = rows_by_number.get(change["number"]) or {}
+    parts = []
+    if change["comment"]:
+        parts.append(f"post {change['comment']!r}")
+    if change["status"]:
+        parts.append(f"Status {row.get('status') or '(none)'} -> {STATE_NAMES[change['status']]}")
+    if change["agent"] is not None:
+        parts.append(f"Agent {row.get('agent') or '(none)'} -> {change['agent'] or '(cleared)'}")
+    return f"#{change['number']}: " + "; ".join(parts) + f"  ({change['why']})"
+
+
+def sync_claims(proj, apply=False, now=None):
+    """Mirrors the claim comments into Status and Agent (`plan_claim_sync`): prints the changes, and
+    with `apply` makes them, one write a second. Returns the plan."""
+    now = now or utcnow()
+    rows = [r for r in items(proj) + project_prs(proj) if r["state"] == "OPEN"]
+    plan = plan_claim_sync(rows, live_claims(claim_threads(rows), now), now)
+    by_number = {r["number"]: r for r in rows}
+    for c in plan["changes"]:
+        print(describe_claim_change(c, by_number))
+    for key, name in (("active", "past their lease, but active: left claimed"),
+                      ("outside", "claimed, but not in the project (schedule.py add N)")):
+        print(f"{len(plan[key]):4}  {name}" + (": " + " ".join(f"#{n}" for n in plan[key]) if plan[key] else ""))
+    print(f"{len(plan['changes']):4}  claim changes" + ("" if apply else " (a dry run: --apply makes them)"))
+    if apply:
+        for c in plan["changes"]:
+            if c["comment"]:
+                comment(c, c["comment"])
+            if c["status"]:
+                state = c["status"]
+                if state == "ready" and "ready" not in proj["statuses"]:
+                    state = "backlog"
+                set_status(proj, c["item"], state)
+            if c["agent"] is not None:
+                set_agent(proj, c["item"], c["agent"] or None)
+    return plan
 
 
 def setup(found=None):
@@ -1122,7 +1710,7 @@ def parked_work(issues, prs, every_open_pr):
             "prs": waiting, "stacks": stacks_of(merged, {p["number"] for p in waiting})}
 
 
-def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None):
+def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None, claims=None, scopes=None):
     """What keeps the schedule and the queue from showing the work: a read-only check, for a plan step.
 
     `rows` are the project's issues in schedule order (`items`; `scheduled` gives only the open ones,
@@ -1146,8 +1734,14 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None):
                        claimed (In Progress or In Review) but neither in Handoff nor Float (FLOW.md);
       float_mergeable  Float PRs labelled `mergeable`: a Float PR is never merged;
       float_stale      Float PRs whose head commit is older than `FLOAT_STALE_DAYS` while main has
-                       moved since (`main_at`, when main's head commit was made): due a rebase.
+                       moved since (`main_at`, when main's head commit was made): due a rebase;
+      overlaps         (a, b) pairs: a Ready issue whose files overlap a live claim on b, or two live
+                       claims that overlap (`overlap_pairs`; `claims` from `live_claims`, `scopes` the
+                       Ready issues' footprints by number);
+      lease_expired    issues In progress (or with an Agent) whose claim comment's lease is over
+                       (`claims`): `sync --apply` releases those idle for `LEASE_HOURS`.
     """
+    claims, scopes = claims or {}, scopes or {}
     open_rows = [r for r in rows if r.get("state", "OPEN") == "OPEN"]
     open_prs = [p for p in prs if p.get("state", "OPEN") == "OPEN"]
     closed_rows = [r for r in rows if r.get("state", "OPEN") != "OPEN"]
@@ -1192,6 +1786,9 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None):
         "float_stale": sorted(p["number"] for p in open_prs if floating(p) and p.get("head_at") and main_at
                               and at(p["head_at"]) < now - datetime.timedelta(days=FLOAT_STALE_DAYS)
                               and at(main_at) > at(p["head_at"])),
+        "overlaps": overlap_pairs(scopes, claims),
+        "lease_expired": sorted(n for n, s in claims.items() if s["expired"] and n in by_row
+                                and (by_row[n].get("queue") == "progress" or by_row[n].get("agent"))),
     }
 
 
@@ -1233,7 +1830,13 @@ AUDIT_NAMES = {"missing": "open issues not in the project", "no_kind": "project 
                "open_done": "open, but Status is Done, which closes the issue (Auto-close issue)",
                "pr_no_handoff": "another author's PR claimed outside Handoff or Float",
                "float_mergeable": "Float PRs labelled mergeable (a Float PR is never merged)",
-               "float_stale": f"Float PRs not rebased for {FLOAT_STALE_DAYS} days while main moved"}
+               "float_stale": f"Float PRs not rebased for {FLOAT_STALE_DAYS} days while main moved",
+               "overlaps": "Ready or claimed items whose files overlap a live claim's paths",
+               "lease_expired": "claim comments past their lease (sync --apply releases the idle ones)"}
+
+
+def split_paths(text):
+    return [p for p in re.split(r"[,\s]+", text or "") if p]
 
 
 def main(argv=None):
@@ -1243,7 +1846,10 @@ def main(argv=None):
     sub.add_parser("json")
     sub.add_parser("check", help="resolve the repository, project and fields this tool names: exit 1 if one "
                                  "is missing, 2 if GitHub can't be asked")
-    s = sub.add_parser("sync")
+    s = sub.add_parser("sync", help="renumber Rank and derive Iteration; mirror the claim comments into Status and "
+                                     "Agent, and release expired leases (a dry run without --apply)")
+    s.add_argument("--apply", action="store_true", help="make the claim changes (one write a second)")
+    s.add_argument("--claims", action="store_true", help="only the claim mirror: leave Rank and Iteration alone")
     a = sub.add_parser("add")
     a.add_argument("number", type=int)
     a.add_argument("--kind", choices=KINDS, help="the share of the budget its work counts in")
@@ -1254,19 +1860,36 @@ def main(argv=None):
     au.add_argument("--strict", action="store_true", help="exit 1 if anything is listed")
     nx = sub.add_parser("next", help="the first item that can start: the first Ready one once Status has Ready")
     nx.add_argument("--kind", choices=KINDS)
+    nx.add_argument("--claimable", choices=CLAIMABLE,
+                    help="who is picking: any (anyone's agent: claim:any items only), maintainer, or local")
     sub.add_parser("setup", help=f"create the {AGENT!r} field if it is missing, and name the Status options")
-    cl = sub.add_parser("claim", help="claim an issue for a session: Status In progress, Agent, a claim comment")
+    cl = sub.add_parser("claim", help="claim an issue: the claim comment, the race rule, then Status In progress "
+                                      "and Agent")
     cl.add_argument("number", type=int)
-    cl.add_argument("--agent", required=True, metavar="REF", help="the session's short ref")
-    cl.add_argument("--branch", required=True, help="the branch, crutcher/<ref>/<name>")
+    cl.add_argument("--agent", required=True, metavar="REF",
+                    help="the agent: <login>/<ref>, or the session's short ref alone (the account's login)")
+    cl.add_argument("--branch", required=True, help="the branch; <login>/<ref>/<name> is preferred")
     cl.add_argument("--layers", metavar="TEXT", help="the planned layers")
-    cl.add_argument("--session", metavar="URL", help="the session URL (default: $CLAUDE_SESSION_URL)")
-    cl.add_argument("--force", action="store_true", help="take over a claim another session holds")
+    cl.add_argument("--paths", metavar="P,...", default="",
+                    help="the files or directories it expects to change, comma-separated")
+    cl.add_argument("--env", metavar="TEXT", help="where it runs (a TOOLCHAIN.md profile)")
+    cl.add_argument("--lease-hours", type=float, default=LEASE_HOURS, metavar="H",
+                    help=f"the lease (default {LEASE_HOURS}); heartbeat extends it")
+    cl.add_argument("--session", metavar="URL", help="the session URL, or none (default: $CLAUDE_SESSION_URL)")
+    cl.add_argument("--force", action="store_true", help="take over a claim another agent holds")
+    cl.add_argument("--comment-only", action="store_true",
+                    help="claim by the comment alone: don't read or write the project")
+    hb = sub.add_parser("heartbeat", help="extend the lease of your live claim on an issue")
+    hb.add_argument("number", type=int)
+    hb.add_argument("--agent", required=True, metavar="REF", help="as for claim")
+    hb.add_argument("--lease-hours", type=float, default=LEASE_HOURS, metavar="H",
+                    help=f"the new lease, from now (default {LEASE_HOURS})")
     rv = sub.add_parser("review", help="the claim's PR is up: Status In review")
     rv.add_argument("number", type=int)
     rl = sub.add_parser("release", help="give a claim back: Agent cleared, Status Ready (or Todo)")
     rl.add_argument("number", type=int)
     rl.add_argument("--reason", metavar="TEXT", help="said in the release comment")
+    rl.add_argument("--agent", metavar="REF", help="the agent whose claim it is (default: the Agent field's)")
     ho = sub.add_parser("handoff", help="list the Handoff and Float items, PRs by stack: the plan step's triage input")
     ho.add_argument("--add", action="store_true", help="add their PRs that the project lacks to it")
     mg = sub.add_parser("migrate-status", help="move claims from the status:* labels onto Status, and mark "
@@ -1298,6 +1921,13 @@ def main(argv=None):
         for line in setup():
             print(line)
         return 0
+    if args.command == "heartbeat":
+        print(heartbeat(args.number, args.agent, args.lease_hours))
+        return 0
+    if args.command == "claim" and args.comment_only:
+        print(claim(None, args.number, args.agent, args.branch, args.layers, args.session, args.force,
+                    split_paths(args.paths), args.env, args.lease_hours, comment_only=True))
+        return 0
     proj = project()
     if args.command == "list":
         show(scheduled(proj))
@@ -1307,22 +1937,40 @@ def main(argv=None):
                    for r in scheduled(proj)], sys.stdout, indent=1)
         print()
     elif args.command == "audit":
-        found = audit(items(proj), repo_open_issues(), datetime.datetime.now(datetime.timezone.utc),
-                      prs=project_prs(proj), main_at=main_moved_at())
+        now = utcnow()
+        rows, prs = items(proj), project_prs(proj)
+        ready = [r["number"] for r in rows if r["state"] == "OPEN" and r.get("queue") == "ready"]
+        claimed = claim_threads(rows + prs, ready)
+        found = audit(rows, repo_open_issues(), now, prs=prs, main_at=main_moved_at(),
+                      claims=live_claims(claimed, now),
+                      scopes={n: item_footprint(claimed[n]["body"], claimed[n]["labels"]) for n in ready})
         for key, name in AUDIT_NAMES.items():
             got = found[key]
             shown = (", ".join(f"#{a} before #{b}" for a, b in got) if key == "conflicts"
+                     else ", ".join(f"#{a} with #{b}" for a, b in got) if key == "overlaps"
                      else " ".join(f"#{a}" for a in got))
             print(f"{len(got):4}  {name}" + (f": {shown}" if got else ""))
         if args.strict and any(found.values()):
             return 1
     elif args.command == "sync":
-        report(proj, sync(proj, per=args.per_iteration), True)
+        if not args.claims:
+            report(proj, sync(proj, per=args.per_iteration), True)
+        sync_claims(proj, args.apply)
     elif args.command == "kind":
         set_kind(proj, find(items(proj), args.number)["item"], args.kind)
         show([r for r in scheduled(proj) if r["number"] == args.number])
     elif args.command == "next":
-        row = next_item(scheduled(proj), args.kind, ready="ready" in proj["statuses"])
+        rows, ready = scheduled(proj), "ready" in proj["statuses"]
+        candidates = [r["number"] for r in rows if ready and r.get("queue") == "ready"]
+        claimed = claim_threads(rows, candidates)
+        claims = live_claims(claimed, utcnow())
+        busy = overlapping({n: item_footprint(claimed[n]["body"], claimed[n]["labels"]) for n in candidates}, claims)
+        held = {n for n, s in claims.items() if s["holder"]}  # claimed by comment, not yet mirrored
+        row = next_item(rows, args.kind, ready=ready, skip=set(busy) | held, claimable=args.claimable)
+        for n, held in busy.items():
+            if row is None or rows.index(next(r for r in rows if r["number"] == n)) < rows.index(row):
+                print(f"skipped #{n}: its files overlap the live claim on {' '.join(f'#{m}' for m in held)}",
+                      file=sys.stderr)
         if row is None:
             print("nothing can start" + (f" of kind {args.kind}" if args.kind else ""))
             return 1
@@ -1333,12 +1981,13 @@ def main(argv=None):
             report(proj, result, False)
         show([r for r in scheduled(proj) if r["number"] == args.number])
     elif args.command == "claim":
-        print(claim(proj, args.number, args.agent, args.branch, args.layers, args.session, args.force))
+        print(claim(proj, args.number, args.agent, args.branch, args.layers, args.session, args.force,
+                    split_paths(args.paths), args.env, args.lease_hours))
     elif args.command == "review":
         review(proj, args.number)
         show([r for r in scheduled(proj) if r["number"] == args.number])
     elif args.command == "release":
-        release(proj, args.number, args.reason)
+        release(proj, args.number, args.reason, args.agent)
         show([r for r in scheduled(proj) if r["number"] == args.number])
     elif args.command == "handoff":
         now = datetime.datetime.now(datetime.timezone.utc)
