@@ -10,6 +10,7 @@
  *     bun tools/typescript/src/lemmas.ts --name take         lemmas whose name has `take`
  *     bun tools/typescript/src/lemmas.ts --rulesets          the named rule sets, with what each holds
  *     bun tools/typescript/src/lemmas.ts drop --limit 5
+ *     bun tools/typescript/src/lemmas.ts --symbols lower first_err   the names crate `lower` declares that have `first_err`
  *
  * Each hit prints the module to import from (`from MODULE use NAME`) and the full statement. A word in
  * the query matches a whole symbol of the statement (`drop` doesn't match `drop_next`'s name unless
@@ -24,9 +25,17 @@
  * crates) and `proofs/` (only from the crate itself), marked as such. Rattle's own `proofs/`
  * directories aren't listed, since no other crate can import them. The index is cached, so a search
  * reads only the sources that changed since the last one.
+ *
+ * `--symbols CRATE` lists what one of Verne's crates declares, private names and Rattle's items included:
+ * run it before naming a helper, since the name may be taken (#794, from napes's #995). The words match
+ * parts of names, and with none it lists them all. Each line has a name, how it is declared and where, an
+ * exact match first. It reads the crate's `src/`, `specs/`, `lemmas/` and `proofs/`, and leaves out the
+ * names Rattle generates (`m-f-returns-goal`), record fields, enum variants, and the functions of a
+ * trait's `impl`. `--limit` is 15 for a search and none for `--symbols`.
  */
 import { readFileSync } from "node:fs";
-import { index, type Sym } from "./symbol_index.ts";
+import { relative } from "node:path";
+import { index, ROOT, verneCrates, type Named, type Sym } from "./symbol_index.ts";
 
 const TOKEN = /[\p{L}\p{N}_?'-]+|[^\s\p{L}\p{N}_()]+/gu;
 /** Python's `len`, which counts code points. */
@@ -73,6 +82,7 @@ export function search(symbols: Sym[], query: string[], byName: boolean, ruleset
   const hits: Hit[] = [];
   for (const sym of symbols) {
     if (sym.kind !== "lemma" && sym.kind !== "definition" && sym.kind !== "ruleset") continue;
+    if (sym.part === "src") continue;
     if (rulesets !== (sym.kind === "ruleset")) continue;
     const s = query.length ? score(query, sym.name, sym.signature, byName) : 1.0;
     if (s !== null) hits.push({ score: s + sym.reach, sym });
@@ -81,13 +91,44 @@ export function search(symbols: Sym[], query: string[], byName: boolean, ruleset
   return hits.sort((a, b) => b.score - a.score || (size.get(a) ?? 0) - (size.get(b) ?? 0));
 }
 
-const USAGE = "usage: lemmas.ts [-h] [--name] [--rulesets] [--limit LIMIT] [query ...]";
+/** Python's string order, by code point (JavaScript's `<` compares UTF-16 units). */
+function byCodePoint(a: string, b: string): number {
+  const x = [...a];
+  const y = [...b];
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const p = x[i]?.codePointAt(0) ?? 0;
+    const q = y[i]?.codePointAt(0) ?? 0;
+    if (p !== q) return p - q;
+  }
+  return x.length - y.length;
+}
+
+/**
+ * The names crate `crate` declares that have every word of the query, those that are one of its words
+ * first, then by name; printed as a table, with the count. 0 if any, else 1.
+ */
+export function printSymbols(names: Named[], crate: string, query: string[], limit: number | undefined, root = ROOT): number {
+  const hits = names.filter((n) => n.library === crate && n.part && query.every((q) => n.name.includes(q)));
+  const exact = (n: Named) => (query.includes(n.name) ? 0 : 1);
+  hits.sort((a, b) => exact(a) - exact(b) || byCodePoint(a.name, b.name));
+  const shown = limit === undefined ? hits : hits.slice(0, Math.max(0, limit < 0 ? hits.length + limit : limit));
+  const wide = (f: (n: Named) => string) => Math.max(0, ...shown.map((n) => len(f(n))));
+  const [w0, w1] = [wide((n) => n.name), wide((n) => n.how)];
+  const pad = (s: string, w: number) => s + " ".repeat(Math.max(0, w - len(s)));
+  for (const n of shown) console.log(`${pad(n.name, w0)}  ${pad(n.how, w1)}  ${relative(root, n.file)}:${n.line}`);
+  const more = hits.length > shown.length ? " (more with --limit)" : "";
+  console.log(`${shown.length} of ${hits.length} name${hits.length === 1 ? "" : "s"}${more}`);
+  return hits.length ? 0 : 1;
+}
+
+const USAGE = "usage: lemmas.ts [-h] [--name] [--rulesets] [--symbols CRATE] [--limit LIMIT] [query ...]";
 
 export function main(argv: string[]): number {
   const query: string[] = [];
   let byName = false;
   let rulesets = false;
-  let limit = 15;
+  let limit: number | undefined;
+  let crate: string | undefined;
   const fail = (msg: string) => {
     console.error(`${USAGE}\nlemmas.ts: error: ${msg}`);
     return 2;
@@ -103,6 +144,10 @@ export function main(argv: string[]): number {
       return 0;
     } else if (a === "--name") byName = true;
     else if (a === "--rulesets") rulesets = true;
+    else if (a === "--symbols" || a.startsWith("--symbols=")) {
+      crate = a === "--symbols" ? argv[++i] : a.slice("--symbols=".length);
+      if (crate === undefined) return fail("argument --symbols: expected one argument");
+    }
     else if (a === "--limit" || a.startsWith("--limit=")) {
       const v = a === "--limit" ? argv[++i] : a.slice("--limit=".length);
       if (v === undefined || !/^\s*[-+]?\d+\s*$/.test(v)) return fail(`argument --limit: invalid int value: '${v ?? ""}'`);
@@ -110,6 +155,13 @@ export function main(argv: string[]): number {
     } else if (/^--?[A-Za-z]/.test(a)) return fail(`unrecognized arguments: ${a}`);
     else query.push(a);
   }
+  if (crate !== undefined) {
+    if (byName || rulesets) return fail("--symbols goes with words and --limit only");
+    const crates = verneCrates();
+    if (!crates.has(crate)) return fail(`no crate named ${crate}: one of ${[...crates.keys()].sort().join(", ")}`);
+    return printSymbols(index().names, crate, query, limit);
+  }
+  limit ??= 15;
   if (!query.length && !rulesets) return fail("give a query, or --rulesets");
 
   const hits = search(index().symbols, query, byName, rulesets);
