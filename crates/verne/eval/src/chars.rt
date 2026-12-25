@@ -1,10 +1,26 @@
 //! A `Char`'s code point and arithmetic, as Julia 1.14's `base/char.jl` computes them on the character's
 //! word (`specs/Chars.antt`, #1582): `codepoint`, `Char(u::UInt32)`, and `+%` and `-%` with an integer.
-//! None where Julia throws.
+//! Where Julia throws, the exception it throws (#1643).
 
 ghost { use Rattle.eval.specs.Chars as ch };
+ghost { use Rattle.base.specs as bs };
 
 use base::int64;
+use base::values::{Exception, Value};
+use core::marker::Model;
+
+/// A word, or the exception Julia throws instead of giving one (`ch.Coded`).
+#[derive(Drop)]
+pub enum Coded {
+    Word(u32),
+    Threw(Exception),
+}
+
+impl Model for Coded {
+    ghost Value = { ch.Coded };
+    ghost Word = { bs.ok };
+    ghost Threw = { bs.thrown };
+}
 
 /// `leading_ones` of a word whose top byte is `b`, as far as 8 (`ch.lead_ones`).
 fn lead_ones(b: u64) -> u64
@@ -85,22 +101,23 @@ fn payload(u: u64) -> u64
 fn groups(v: u64) -> u64
     requires { v < 2 ^ 32 }
     ensures { result ≡ ch.groups v }
+    ensures bound { result < 2 ^ 32 }
 {
     v % 128 + v / 256 % 128 * 64 + v / 65536 % 128 * 4096 + v / 16777216 % 128 * 262144
 }
 
-/// `codepoint(c)` of the word `u` (`ch.codepoint`): none for a malformed character.
-pub fn codepoint(u: u32) -> Option<u64>
+/// `codepoint(c)` of the word `u` (`ch.codepoint`): `InvalidCharError` for a malformed character.
+pub fn codepoint(u: u32) -> Coded
     ensures { result ≡ ch.codepoint u }
 {
     let w = u as u64;
     if w < 2147483648 {
-        return Some(w / 16777216);
+        return Coded::Word((w / 16777216) as u32);
     }
     if malformed(w) {
-        return None;
+        return Coded::Threw(Exception::InvalidCharError(u));
     }
-    Some(groups(payload(w)))
+    Coded::Word(groups(payload(w)) as u32)
 }
 
 /// The six-bit groups of `u`, a byte apart (`ch.spread`).
@@ -111,65 +128,72 @@ fn spread(u: u64) -> u64
     u % 64 + u / 64 % 64 * 256 + u / 4096 % 64 * 65536 + u / 262144 % 64 * 16777216
 }
 
-/// `Char(u::UInt32)` (`ch.char_of_point`): none from `0x200000`.
-pub fn char_of_point(u: u64) -> Option<u32>
+/// `Char(u::UInt32)` (`ch.char_of_point`): `CodePointError` from `0x200000`.
+pub fn char_of_point(u: u64) -> Coded
     requires { u < 2 ^ 32 }
     ensures { result ≡ ch.char_of_point u }
 {
     if u < 128 {
-        return Some((u * 16777216) as u32);
+        return Coded::Word((u * 16777216) as u32);
     }
     if 2097152 <= u {
-        return None;
+        return Coded::Threw(Exception::CodePointError(u as u32));
     }
     if u < 2048 {
-        return Some((spread(u) * 65536 + 3229614080) as u32);
+        return Coded::Word((spread(u) * 65536 + 3229614080) as u32);
     }
     if u < 65536 {
-        return Some((spread(u) * 256 + 3766517760) as u32);
+        return Coded::Word((spread(u) * 256 + 3766517760) as u32);
     }
-    Some((spread(u) + 4034953344) as u32)
+    Coded::Word((spread(u) + 4034953344) as u32)
 }
 
-/// `Char(UInt32(z))` of an `Int64` word (`ch.char_of_int`).
-pub fn char_of_int(z: u64) -> Option<u32>
+/// `Char(UInt32(z))` of an `Int64` word (`ch.char_of_int`): `InexactError: trunc(UInt32, z)` out of `UInt32`.
+pub fn char_of_int(z: u64) -> Coded
     ensures { result ≡ ch.char_of_int z }
 {
     if z < 4294967296 {
         return char_of_point(z);
     }
-    None
+    Coded::Threw(Exception::InexactTo(Box::new(b"trunc".to_vec()), Box::new(b"UInt32".to_vec()), Value::Int(z)))
 }
 
-/// `Char(UInt32(s))` of an `Int32`'s bits (`ch.char_of_s32`).
-fn char_of_s32(s: u64) -> Option<u32>
+/// `Char(UInt32(s))` of an `Int32`'s bits (`ch.char_of_s32`): `InexactError: convert(UInt32, s)` for a
+/// negative one, its value as an `Int64`.
+fn char_of_s32(s: u64) -> Coded
     requires { s < 2 ^ 32 }
     ensures { result ≡ ch.char_of_s32 s }
 {
     if s < 2147483648 {
         return char_of_point(s);
     }
-    None
+    Coded::Threw(Exception::InexactTo(Box::new(b"convert".to_vec()), Box::new(b"UInt32".to_vec()), Value::Int(s + 18446744069414584320)))
 }
 
-/// `c +% y`, or `c -% y` when `neg` (`ch.char_shift`), for an `Int64` word `y`.
-pub fn char_shift(neg: bool, c: u32, y: u64) -> Option<u32>
-    ensures { result ≡ ch.char_shift neg c y }
+/// `c +% y`, or `c -% y` when `neg` (`ch.char_shift`), for an `Int64` word `y`, or a `Bool`'s 0 or 1 when
+/// `narrow`.
+pub fn char_shift(neg: bool, narrow: bool, c: u32, y: u64) -> Coded
+    requires { narrow ≡ true → y ≤ 1 }
+    ensures { result ≡ ch.char_shift neg narrow c y }
 {
     let w = c as u64;
     if w < 2147483648 {
         let u = w / 16777216;
+        if narrow {
+            return char_of_s32(if neg { (u + (4294967296 - y)) % 4294967296 } else { u + y });
+        }
         return char_of_int(if neg { int64::sub(u, y) } else { int64::add(u, y) });
     }
     match codepoint(c) {
-        None => None,
-        Some(p) => {
+        Coded::Threw(e) => Coded::Threw(e),
+        Coded::Word(q) => {
+            let p = q as u64;
             if (y < 2147483648) | (18446744071562067968 <= y) {
                 let y32 = y % 4294967296;
                 let s = if neg { (p + (4294967296 - y32)) % 4294967296 } else { (p + y32) % 4294967296 };
                 char_of_s32(s)
             } else {
-                None
+                Coded::Threw(Exception::InexactTo(Box::new(b"trunc".to_vec()), Box::new(b"Int32".to_vec()), Value::Int(y)))
             }
         }
     }

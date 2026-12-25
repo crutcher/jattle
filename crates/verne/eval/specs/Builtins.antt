@@ -29,6 +29,7 @@ from Rattle.syntax.specs.Validate use repr_invalid, repr_char
 use Rattle.eval.specs.Text as tx
 use Rattle.eval.specs.Chars as ch
 from Rattle.lexer.specs.Widths use char_count
+from Rattle.facts.specs.Lemmas.State use map_step
 
 -- ---- The builtins, one table (#350)
 --
@@ -1085,25 +1086,26 @@ str_thisind b k = cond (eqb k 0) (ok (int 0)) (cond (eqb k (length b + 1)) (ok (
 abbrev pub str_nextind : List ℕ → ℕ → Outcome
 str_nextind b k = cond (eqb k 0) (ok (int 1)) (cond (tx.inbounds b k) (ok (int (tx.nextind_in b k))) (str_bounds b k))
 
--- ---- A character's arithmetic (#1582), as `base/char.jl` has it (`Chars`). Where Julia throws, refused:
--- its `InvalidCharError`, `CodePointError` and `InexactError`s name unsigned values, which Verne hasn't yet.
+-- ---- A character's arithmetic (#1582), as `base/char.jl` has it (`Chars`), with the exceptions Julia
+-- throws (#1643).
 
--- `c + y` (`neg` false) or `c - y` (`neg` true) of an integer `y`: a character.
-abbrev pub char_shift_out : Bool → ℕ → ℕ → Outcome
-char_shift_out neg c y = elim (ch.char_shift neg c y) [ | some w ↦ ok (chr w) | none ↦ thrown unsupported ]
+-- `c + y` (`neg` false) or `c - y` (`neg` true) of an integer `y`, an `Int64`'s word or (`narrow`) a
+-- `Bool`'s 0 or 1: a character.
+abbrev pub char_shift_out : Bool → Bool → ℕ → ℕ → Outcome
+char_shift_out neg narrow c y = map_step chr (ch.char_shift neg narrow c y)
 
--- `c - d`: `Int(c) - Int(d)`, the code points' difference, an `Int64`.
+-- `c - d`: `Int(c) - Int(d)`, the code points' difference, an `Int64`; `c`'s error first.
 abbrev pub char_diff : ℕ → ℕ → Outcome
 char_diff c d = elim (ch.codepoint c) [
-  | none ↦ thrown unsupported
-  | some p ↦ elim (ch.codepoint d) [ | none ↦ thrown unsupported | some q ↦ ok (int (i.sub p q)) ]
+  | thrown e ↦ thrown e
+  | ok p ↦ elim (ch.codepoint d) [ | thrown e ↦ thrown e | ok q ↦ ok (int (i.sub p q)) ]
   ]
 
 -- `Int64(c)` (29) and `Float64(c)` (28): `T(codepoint(c))`.
 abbrev pub char_number : ℕ → ℕ → Outcome
 char_number o c = elim (ch.codepoint c) [
-  | none ↦ thrown unsupported
-  | some p ↦ cond (eqb o 29) (ok (int p)) (ok (float (f.to_float p)))
+  | thrown e ↦ thrown e
+  | ok p ↦ cond (eqb o 29) (ok (int p)) (ok (float (f.to_float p)))
   ]
 
 -- Two arguments: `isequal` (55) of a string or a character is `===` (`isequal(x, y) = x == y`, and `==` of
@@ -1115,19 +1117,31 @@ text_call2 o (str a) (str b) = cond (eqb o 55) (ok (bool (identical (str a) (str
   (ok (bool (ordered_by o (bytes_less a b) (bytes_less b a))))
 text_call2 o (chr a) (chr b) = cond (eqb o 55) (ok (bool (identical (chr a) (chr b))))
   (cond (eqb o 2) (char_diff a b) (ok (bool (ordered_by o (ltb a b) (ltb b a)))))
-text_call2 o (chr c) (int k) = cond (eqb o 55) (ok (bool (identical (chr c) (int k)))) (char_shift_out (eqb o 2) c k)
-text_call2 o (chr c) (bool k) = cond (eqb o 55) (ok (bool (identical (chr c) (bool k)))) (char_shift_out (eqb o 2) c (cond k 1 0))
-text_call2 o (int k) (chr c) = cond (eqb o 55) (ok (bool (identical (int k) (chr c)))) (char_shift_out false c k)
-text_call2 o (bool k) (chr c) = cond (eqb o 55) (ok (bool (identical (bool k) (chr c)))) (char_shift_out false c (cond k 1 0))
+text_call2 o (chr c) (int k) = cond (eqb o 55) (ok (bool (identical (chr c) (int k)))) (char_shift_out (eqb o 2) false c k)
+text_call2 o (chr c) (bool k) = cond (eqb o 55) (ok (bool (identical (chr c) (bool k)))) (char_shift_out (eqb o 2) true c (cond k 1 0))
+text_call2 o (int k) (chr c) = cond (eqb o 55) (ok (bool (identical (int k) (chr c)))) (char_shift_out false false c k)
+text_call2 o (bool k) (chr c) = cond (eqb o 55) (ok (bool (identical (bool k) (chr c)))) (char_shift_out false true c (cond k 1 0))
 text_call2 o x y = ok (bool (identical x y))
 
--- `Char(x)` (57, #1582): `Char(UInt32(n))` of an `Int64` (refused where Julia throws, as `char_shift_out`
--- is), of a `Bool` its 0 or 1, a character itself. Of a float, refused: `UInt32(x)` of one throws an
--- `InexactError` that names a `UInt32` unless it is whole. Of anything else, or with another number of
--- arguments, refused too: Julia's `MethodError` there names `Char` as a type and lists Base's
--- constructors, which Verne doesn't model.
+-- `Char(UInt32(x))` of a `Float64`: `UInt32(x)` is exact for a whole `x` from 0 (`-0.0` too) below 2^32,
+-- which is just where `Int64(x)` is exact and its word is below 2^32, else `InexactError: UInt32(x)`
+-- (Julia 1.14's `UInt32(x::Float64)` tests `(0 <= x) & (x < 2^32) & (trunc(x) == x)`).
+abbrev pub char_of_float : Float → Outcome
+char_of_float x = elim (f.to_int x) [
+  | ok v ↦ elim v [
+      | int w ↦ cond (ltb w (2 ^ 32)) (map_step chr (ch.char_of_point w)) (thrown (inexact_error (bytes "UInt32") (float x)))
+      | other ↦ thrown (inexact_error (bytes "UInt32") (float x))
+    ]
+  | thrown e ↦ thrown (inexact_error (bytes "UInt32") (float x))
+  ]
+
+-- `Char(x)` (57, #1582): `Char(UInt32(n))` of an `Int64` or a `Float64`, with Julia's exceptions (#1643);
+-- of a `Bool` its 0 or 1, a character itself. Of anything else, or with another number of arguments,
+-- refused: Julia's `MethodError` there names `Char` as a type and lists Base's constructors, the first of
+-- them from `LinearAlgebra`, at a path in Julia's own installation, which a program's report can't match.
 abbrev pub char_call : List Value → Outcome
-char_call (int n ∷ []) = elim (ch.char_of_int n) [ | some w ↦ ok (chr w) | none ↦ thrown unsupported ]
+char_call (int n ∷ []) = map_step chr (ch.char_of_int n)
+char_call (float x ∷ []) = char_of_float x
 char_call (bool k ∷ []) = ok (chr (cond k (2 ^ 24) 0))
 char_call (chr c ∷ []) = ok (chr c)
 char_call other = thrown unsupported

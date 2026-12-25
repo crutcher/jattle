@@ -1960,7 +1960,7 @@ def gen_int(c):
     return -n if negative else n
 
 
-EVAL_NAMES = 39
+EVAL_NAMES = 40
 
 
 def gen_builtin(c):
