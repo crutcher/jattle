@@ -63,6 +63,15 @@ For lowering's proofs, which read a node's meaning off the numbered code that `e
 | `ordered-temp`, `ordered-count` | In ordered code, an item after `xs` has temporary `count xs`, and the counter is the statements' count. |
 | `scan-append`, `scan-unplaced`, `scan-labels-length`, `ordered-once`, `scan-temps` | Their steps: the tables over two segments; an unplaced label's entry; the table's length; a label placed once; the temporaries' table from statement `k` on. |
 
+### `well_formed` in parts (`lemmas/WellFormed.antt`, #2035)
+
+What a producer of code proves of each statement, a part of `well_formed` at a time:
+`Rattle.ir.specs.Lemmas.WellFormed`.
+
+| Definition | Says |
+|---|---|
+| `stmt_args`, `stmts_args`, `all_is_arg` | The operands `stmt_ok` asks `arg_ok` of are arguments (`is_arg`: none a global of `Main`), and a call has a callee. Lowering proves it of all its code (`lower`'s `lower-args`). |
+
 ## Basic blocks
 
 `blocks` cuts the statements into basic blocks as Julia 1.14's `Compiler.compute_basic_blocks`
