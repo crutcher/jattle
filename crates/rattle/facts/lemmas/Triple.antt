@@ -1,77 +1,230 @@
--- Total-correctness triples for `St` (#1230): `Triple P m Q` says that from any start state where `P`
--- holds, `m` ends `done`, with a result `a` and an end state where `Q a` holds. A stop is ruled out:
--- the triple proves that the action succeeds, not only what holds if it does.
+-- Triples for `St` (#1230, #1394). One triple, `HTriple P m Post`, whose postcondition reads the whole
+-- outcome: from any start state where `P` holds, `m`'s step and end state are in `Post`. Its rules are
+-- proved once, and the three triples the crates use are it with a postcondition of a given shape:
+--
+-- - `Triple P m Q` (total correctness): `m` ends done, with a result `a` and an end state in `Q a`
+--   (`DoneIn Q`). A stop is ruled out: the triple proves that the action succeeds.
+-- - `TripleE X P m Q`: done in `Q`, or in a state `X` calls exceptional (`DoneOr X Q`).
+-- - `PTriple P I m Q` (partial, with an end invariant): `I` holds at the end whether `m` is done or
+--   stopped, and `Q a` too when it is done with `a` (`EndIn I Q`).
+--
+-- The structure (ADR 0007): Hoare logic for a monad with exceptions, with the postcondition indexed by
+-- the outcome, as in Dijkstra monads (F*'s `ST`, Swierstra and Baanen's predicate transformers):
+-- `HTriple P m Post` is `P ⊆ wp m Post`, where `wp` is the predicate transformer of `St S E`, Haskell's
+-- `ExceptT E (State S)`. `ht-bind`'s two premises are `wp`'s two cases: the rest from the done
+-- results, and a stop's postcondition carried through. Each old rule is its `ht-` rule at the old
+-- shape, adjusted by `ht-conseq`.
 --
 -- Where `Keeps` (State) is a relation between start and end that holds on every path, a triple is a
--- precondition and a postcondition on the path that returns. Use a triple to prove that a search,
--- match or check *never gives up* under some precondition (a completeness proof), and `Keeps` for what
--- holds whether or not it stops. `triple-frame` combines them: a `Keeps` relation to a fixed state
--- rides along any triple.
---
--- The rules are Hoare logic's, for a monad with failure: `triple-ret` and `triple-bind` from the parts,
--- `triple-conseq` to strengthen a precondition and weaken a postcondition, `triple-each` with an
--- invariant over a list, and `triple-throw` only from an impossible precondition.
+-- precondition and a postcondition on the outcome. Use `Triple` to prove that a search, match or check
+-- *never gives up* under some precondition (a completeness proof), and `Keeps` for what holds whether or
+-- not it stops. `ht-carry` combines them: a property that a `Keeps` relation preserves rides along.
 from std.List use List, [], ◌∷◌
 from std.Logic use ◌⊎◌, inl, inr
 from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
-from Rattle.facts.specs.Lemmas.State use Step, done, stop, St, ret, throw, bind, bind_step, each, Keeps, keeps-each
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, St, ret, throw, bind, bind_step, each, Keeps, keeps-each,
+    keeps-bind, keeps-ret, Pre
 
--- ---- Triples
+-- ---- The outcome-indexed triple
 
--- From a start state in `P`, `m` ends done with a result `a`, in an end state in `Q a`.
-abbrev pub Triple : {S E A : Type 0} → (S → Type 0) → St S E A → (A → S → Type 0) → Type 0
-Triple {S = S} {A = A} P m Q = (s : S) → P s → (a : A) × ((m s).0 ≡ done a) × Q a (m s).1
+-- From a start state in `P`, `m`'s step and end state are in `Post`.
+abbrev pub HTriple : {S E A : Type 0} → (S → Type 0) → St S E A → (Step E A → S → Type 0) → Type 0
+HTriple {S = S} P m Post = (s : S) → P s → Post (m s).0 (m s).1
+
+-- On a done step, `D` of its result; on a stop, `T` of its exception.
+abbrev pub Ends : {S E A : Type 0} → (A → S → Type 0) → (E → S → Type 0) → Step E A → S → Type 0
+Ends D T (done a) t = D a t
+Ends D T (stop e) t = T e t
+
+-- `Ends D T`, or an end state in `X`.
+abbrev pub Outs : {S E A : Type 0} → (A → S → Type 0) → (E → S → Type 0) → (S → Type 0) → Step E A → S → Type 0
+Outs D T X x t = Ends D T x t ⊎ X t
+
+-- Done with a result `a` and an end state in `Q a`.
+abbrev pub DoneIn : {S E A : Type 0} → (A → S → Type 0) → Step E A → S → Type 0
+DoneIn {A = A} Q x t = (a : A) × (x ≡ done a) × Q a t
+
+-- `DoneIn Q`, or an end state in `X`.
+abbrev pub DoneOr : {S E A : Type 0} → (S → Type 0) → (A → S → Type 0) → Step E A → S → Type 0
+DoneOr X Q x t = DoneIn Q x t ⊎ X t
+
+-- An end state in `I`, and in `Q a` when done with `a`.
+abbrev pub EndIn : {S E A : Type 0} → (S → Type 0) → (A → S → Type 0) → Step E A → S → Type 0
+EndIn {A = A} I Q x t = I t × ((a : A) → x ≡ done a → Q a t)
+
+-- Each of a list's results is in `U`, at state `t`.
+abbrev pub AllAt : {S B : Type 0} → (B → S → Type 0) → List B → S → Type 0
+AllAt U [] t = Unit {0}
+AllAt U (b ∷ bs) t = U b t × AllAt U bs t
+
+-- Each element of a list is in `C`.
+abbrev pub Every : {A : Type 0} → (A → Type 0) → List A → Type 0
+Every C [] = Unit {0}
+Every C (x ∷ xs) = C x × Every C xs
+
+pub every-unit : {A : Type 0} (xs : List A) → Every (λ x. Unit {0}) xs
+every-unit [] = tt
+every-unit (x ∷ xs) = (tt, every-unit xs)
+
+-- `DoneIn` at a done step is its result's `Q`; at a stop it can't hold.
+pub done-in-done : {S E A : Type 0} (Q : A → S → Type 0) (a : A) (t : S) → DoneIn {E = E} Q (done a) t → Q a t
+done-in-done Q a t r =
+  let aa : a ≡ r.0 = ap (λ y. elim y [ | done b ↦ b | stop e ↦ a ]) r.1 in
+  subst (λ c. Q c t) (sym aa) r.2
+
+pub done-in-stop : {S E A : Type 0} (Q : A → S → Type 0) (e : E) (t : S) → DoneIn Q (stop e) t → ⊥
+done-in-stop Q e t r = grind (r.1)
+
+pub done-in-ends : {S E A : Type 0} (D : A → S → Type 0) (T : E → S → Type 0) (x : Step E A) (t : S)
+    → DoneIn D x t → Ends D T x t
+done-in-ends D T (done a) t r = done-in-done D a t r
+done-in-ends D T (stop e) t r = absurd (done-in-stop D e t r)
+
+pub ends-done-in : {S E A : Type 0} (D : A → S → Type 0) (x : Step E A) (t : S) → Ends D (λ e u. ⊥) x t → DoneIn D x t
+ends-done-in D (done a) t r = (a, refl, r)
+ends-done-in D (stop e) t r = absurd r
 
 -- A step that is done binds to its continuation at its state.
 pub bind_step-done : {S E A B : Type 0} (x : Step E A × S) (a : A) (k : A → St S E B) → x.0 ≡ done a
     → bind_step x k ≡ k a x.1
 bind_step-done x a k e = ap (λ y. bind_step (y, x.1) k) e
 
--- ---- The rules
+-- ---- Its rules, proved once
 
 -- `ret a` ends done with `a`, where it started.
+pub ht-ret : {S E A : Type 0} (P : S → Type 0) (Post : Step E A → S → Type 0) (a : A) → ((s : S) → P s → Post (done a) s)
+    → HTriple P (ret {S = S} {E = E} a) Post
+ht-ret P Post a pq s p = pq s p
+
+-- `throw e` ends stopped with `e`, where it started.
+pub ht-throw : {S E A : Type 0} (P : S → Type 0) (Post : Step E A → S → Type 0) (e : E) → ((s : S) → P s → Post (stop e) s)
+    → HTriple P (throw {S = S} {E = E} {A = A} e) Post
+ht-throw P Post e pq s p = pq s p
+
+-- The rule of consequence: a stronger precondition, a weaker postcondition.
+pub ht-conseq : {S E A : Type 0} (P P' : S → Type 0) (Post Post' : Step E A → S → Type 0) (m : St S E A)
+    → ((s : S) → P' s → P s) → ((x : Step E A) (t : S) → Post x t → Post' x t) → HTriple P m Post → HTriple P' m Post'
+ht-conseq P P' Post Post' m pre post t s p = post (m s).0 (m s).1 (t s (pre s p))
+
+-- Sequencing, at one step: a done step runs the rest from its result's precondition, and a stop's
+-- postcondition carries over.
+pub ht-bind-step : {S E A B : Type 0} (Mid : Step E A → S → Type 0) (Post : Step E B → S → Type 0) (k : A → St S E B)
+    → ((a : A) → HTriple (Mid (done a)) (k a) Post) → ((e : E) (t : S) → Mid (stop e) t → Post (stop e) t)
+    → (x : Step E A) (t : S) → Mid x t → Post (bind_step (x, t) k).0 (bind_step (x, t) k).1
+ht-bind-step Mid Post k tk ts (done a) t h = tk a t h
+ht-bind-step Mid Post k tk ts (stop e) t h = ts e t h
+
+-- Sequencing: `m` from `P` ends in `Mid`; from a done step's `Mid`, `k a` ends in `Post`, and a stop's
+-- `Mid` is in `Post` (`wp`'s two cases).
+pub ht-bind : {S E A B : Type 0} (P : S → Type 0) (Mid : Step E A → S → Type 0) (Post : Step E B → S → Type 0)
+    (m : St S E A) (k : A → St S E B) → HTriple P m Mid → ((a : A) → HTriple (Mid (done a)) (k a) Post)
+    → ((e : E) (t : S) → Mid (stop e) t → Post (stop e) t) → HTriple P (bind m k) Post
+ht-bind P Mid Post m k tm tk ts s p = ht-bind-step Mid Post k tk ts (m s).0 (m s).1 (tm s p)
+
+-- A precondition that is `P` or `X`: the triple from `P`, and from `X` the outcome directly.
+pub ht-or-pre : {S E A : Type 0} (P X : S → Type 0) (m : St S E A) (Post : Step E A → S → Type 0)
+    → HTriple P m Post → ((s : S) → X s → Post (m s).0 (m s).1) → HTriple (λ s. P s ⊎ X s) m Post
+ht-or-pre P X m Post t esc s q = elim q [
+  | inl p ↦ t s p
+  | inr x ↦ esc s x
+]
+
+-- The frame rule: what holds of the start state and stays true along a relation `m` keeps (`U` closed
+-- upward under `R`) holds of the end state too, whatever the outcome.
+pub ht-carry : {S E A : Type 0} (R : S → S → Type 0) (U : S → Type 0) → ((s t : S) → U s → R s t → U t)
+    → (P : S → Type 0) (Post : Step E A → S → Type 0) (m : St S E A) → Keeps R m → HTriple P m Post
+    → HTriple (λ s. P s × U s) m (λ x t. Post x t × U t)
+ht-carry R U up P Post m km t s p = (t s p.0, up s (m s).1 p.1 (km s))
+
+-- A loop over a list: each element in `C` runs from the invariant `I` and is done in `I` with a result
+-- in `U`, stops in `T`, or ends in `X`. Then the loop is done in `I` with every result in `U`, stops in
+-- `T`, or ends in `X`: a result already in `U`, and a state in `X`, stay there along what the later
+-- actions keep (`R`, a preorder).
+pub ht-each : {S E A B : Type 0} (I : S → Type 0) (U : B → S → Type 0) (T : E → S → Type 0) (X : S → Type 0)
+    (R : S → S → Type 0) → Pre R → ((b : B) (s t : S) → U b s → R s t → U b t) → ((s t : S) → X s → R s t → X t)
+    → (C : A → Type 0) (f : A → St S E B) → ((x : A) → Keeps R (f x))
+    → ((x : A) → C x → HTriple I (f x) (Outs (λ b t. I t × U b t) T X))
+    → (xs : List A) → Every C xs → HTriple I (each f xs) (Outs (λ bs t. I t × AllAt U bs t) T X)
+ht-each I U T X R pr uup xup C f kf tf [] cs = λ s p. inl (p, tt)
+ht-each {E = E} {B = B} I U T X R pr uup xup C f kf tf (x ∷ xs) cs =
+  let Post = Outs (λ bs t. I t × AllAt U bs t) T X in
+  let ke : Keeps R (each f xs) = keeps-each R pr.0 pr.1 f kf xs in
+  let K : B → St _ E (List B) = λ b. bind (each f xs) (λ bs. ret (b ∷ bs)) in
+  let kK : (b : B) → Keeps R (K b) =
+    λ b. keeps-bind R pr.0 pr.1 (each f xs) (λ bs. ret (b ∷ bs)) ke (λ bs. keeps-ret {E = E} R pr.0 (b ∷ bs)) in
+  let rest = ht-each I U T X R pr uup xup C f kf tf xs cs.1 in
+  let tk : (b : B) → HTriple (λ t. (I t × U b t) ⊎ X t) (K b) Post = λ b.
+    ht-or-pre (λ t. I t × U b t) X (K b) Post
+      (ht-bind (λ t. I t × U b t) (λ y t. Post y t × U b t) Post (each f xs) (λ bs. ret (b ∷ bs))
+        (ht-carry R (U b) (λ s t q r. uup b s t q r) I Post (each f xs) ke rest)
+        (λ bs. ht-ret {E = E} (λ t. Post (done bs) t × U b t) Post (b ∷ bs) (λ t q. elim q.0 [
+          | inl r ↦ inl (r.0, (q.1, r.1))
+          | inr z ↦ inr z
+        ]))
+        (λ e t q. q.0))
+      (λ s z. inr (xup s (K b s).1 z (kK b s))) in
+  ht-bind I (Outs (λ b t. I t × U b t) T X) Post (f x) K (tf x cs.0) tk (λ e t q. q)
+
+-- ---- Triples: done, a stop ruled out
+
+-- From a start state in `P`, `m` ends done with a result `a`, in an end state in `Q a`.
+abbrev pub Triple : {S E A : Type 0} → (S → Type 0) → St S E A → (A → S → Type 0) → Type 0
+Triple P m Q = HTriple P m (DoneIn Q)
+
 pub triple-ret : {S E A : Type 0} (P : S → Type 0) (Q : A → S → Type 0) (a : A) → ((s : S) → P s → Q a s)
     → Triple P (ret {S = S} {E = E} a) Q
-triple-ret P Q a pq s p = (a, refl, pq s p)
+triple-ret P Q a pq = ht-ret P (DoneIn Q) a (λ s p. (a, refl, pq s p))
 
 -- `throw e` never ends done, so only an impossible precondition has a triple.
 pub triple-throw : {S E A : Type 0} (P : S → Type 0) (Q : A → S → Type 0) (e : E) → ((s : S) → P s → ⊥)
     → Triple P (throw {S = S} {E = E} {A = A} e) Q
-triple-throw P Q e never s p = absurd (never s p)
+triple-throw P Q e never = ht-throw P (DoneIn Q) e (λ s p. absurd (never s p))
 
 -- Sequencing: `m` from `P` ends in `Q a`, and `k a` from `Q a` ends in `R`.
 pub triple-bind : {S E A B : Type 0} (P : S → Type 0) (Q : A → S → Type 0) (R : B → S → Type 0) (m : St S E A)
     (k : A → St S E B) → Triple P m Q → ((a : A) → Triple (Q a) (k a) R) → Triple P (bind m k) R
-triple-bind P Q R m k tm tk s p =
-  let r = tm s p in
-  let bs : bind m k s ≡ k r.0 (m s).1 = bind_step-done (m s) r.0 k r.1 in
-  let r2 = tk r.0 (m s).1 r.2 in
-  (r2.0, ap (λ x. x.0) bs ∙ r2.1, subst (λ x. R r2.0 x.1) (sym bs) r2.2)
+triple-bind {E = E} P Q R m k tm tk = ht-bind P (DoneIn Q) (DoneIn R) m k tm
+  (λ a. ht-conseq (Q a) (DoneIn {E = E} Q (done a)) (DoneIn R) (DoneIn R) (k a) (λ s r. done-in-done Q a s r) (λ x t r. r) (tk a))
+  (λ e t r. absurd (done-in-stop Q e t r))
 
 -- The rule of consequence: a stronger precondition, a weaker postcondition.
 pub triple-conseq : {S E A : Type 0} (P P' : S → Type 0) (Q Q' : A → S → Type 0) (m : St S E A)
     → ((s : S) → P' s → P s) → ((a : A) (s : S) → Q a s → Q' a s) → Triple P m Q → Triple P' m Q'
-triple-conseq P P' Q Q' m pre post t s p =
-  let r = t s (pre s p) in
-  (r.0, r.1, post r.0 (m s).1 r.2)
+triple-conseq P P' Q Q' m pre post = ht-conseq P P' (DoneIn Q) (DoneIn Q') m pre (λ x t r. (r.0, r.1, post r.0 t r.2))
+
+-- What holds of the start state and stays true along a relation `m` keeps (`U` closed upward under `R`)
+-- holds of the end state too: facts proved earlier ride along a later action.
+pub triple-carry : {S E A : Type 0} (R : S → S → Type 0) (U : S → Type 0) → ((s t : S) → U s → R s t → U t)
+    → (P : S → Type 0) (Q : A → S → Type 0) (m : St S E A) → Keeps R m → Triple P m Q
+    → Triple (λ s. P s × U s) m (λ a t. Q a t × U t)
+triple-carry R U up P Q m km t =
+  ht-conseq (λ s. P s × U s) (λ s. P s × U s) (λ x u. DoneIn Q x u × U u) (DoneIn (λ a u. Q a u × U u)) m (λ s p. p)
+    (λ x u r. (r.0.0, r.0.1, (r.0.2, r.1))) (ht-carry R U up P (DoneIn Q) m km t)
 
 -- A relation that `m` keeps, to a fixed state `s0`, rides along: with `R` transitive, `R s0` before
--- gives `R s0` after.
+-- gives `R s0` after (`triple-carry` with `U = R s0`).
 pub triple-frame : {S E A : Type 0} (R : S → S → Type 0) → ((a b c : S) → R a b → R b c → R a c)
     → (P : S → Type 0) (Q : A → S → Type 0) (m : St S E A) (s0 : S) → Keeps R m → Triple P m Q
     → Triple (λ s. P s × R s0 s) m (λ a t. Q a t × R s0 t)
-triple-frame R tr P Q m s0 km t s p =
-  let r = t s p.0 in
-  (r.0, r.1, (r.2, tr s0 s (m s).1 p.1 (km s)))
+triple-frame R tr P Q m s0 km t = triple-carry R (R s0) (λ s u r e. tr s0 s u r e) P Q m km t
 
--- A loop over a list keeps an invariant `I` when each element's action does.
+-- A loop over a list keeps an invariant `I` when each element's action does (`ht-each`, with nothing
+-- to say of the results, no stop and no escape).
 pub triple-each : {S E A B : Type 0} (I : S → Type 0) (f : A → St S E B) → ((x : A) → Triple I (f x) (λ b. I))
     → (xs : List A) → Triple I (each f xs) (λ bs. I)
-triple-each {E = E} I f tf [] s p = ([], refl, p)
-triple-each {E = E} {B = B} I f tf (x ∷ xs) s p =
-  triple-bind I (λ b. I) (λ bs. I) (f x) (λ b. bind (each f xs) (λ bs. ret (b ∷ bs))) (tf x)
-    (λ b. triple-bind I (λ bs. I) (λ bs. I) (each f xs) (λ bs. ret (b ∷ bs)) (triple-each I f tf xs)
-      (λ bs. triple-ret {E = E} I (λ c. I) (b ∷ bs) (λ t q. q))) s p
+triple-each {S = S} {E = E} {B = B} I f tf xs =
+  let D1 : B → S → Type 0 = λ b t. I t × Unit {0} in
+  let te : (x : _) → Unit {0} → HTriple I (f x) (Outs D1 (λ e u. ⊥) (λ u. ⊥)) = λ x c.
+    ht-conseq I I (DoneIn (λ b. I)) (Outs D1 (λ e u. ⊥) (λ u. ⊥)) (f x) (λ s p. p)
+      (λ y t r. inl (done-in-ends D1 (λ e u. ⊥) y t (r.0, r.1, (r.2, tt)))) (tf x) in
+  ht-conseq I I (Outs (λ bs t. I t × AllAt (λ b u. Unit {0}) bs t) (λ e u. ⊥) (λ u. ⊥)) (DoneIn (λ bs. I)) (each f xs)
+    (λ s p. p)
+    (λ y t r. elim r [
+      | inl q ↦ let d = ends-done-in (λ bs u. I u × AllAt (λ b w. Unit {0}) bs u) y t q in (d.0, d.1, d.2.0)
+      | inr z ↦ absurd z
+    ])
+    (ht-each I (λ b u. Unit {0}) (λ e u. ⊥) (λ u. ⊥) (λ s u. Unit {0}) ((λ s. tt), (λ a b c r q. tt)) (λ b s u q r. tt)
+      (λ s u z r. z) (λ x. Unit {0}) f (λ x s. tt) te xs (every-unit xs))
 
 -- What a triple gives at one state: the action's whole outcome.
 pub triple-at : {S E A : Type 0} (P : S → Type 0) (Q : A → S → Type 0) (m : St S E A) → Triple P m Q
@@ -80,33 +233,24 @@ triple-at P Q m t s p =
   let r = t s p in
   (r.0, ap (λ y. (y, (m s).1)) r.1, r.2)
 
--- What holds of the start state and stays true along a relation `m` keeps (`U` closed upward under `R`)
--- holds of the end state too: facts proved earlier ride along a later action.
-pub triple-carry : {S E A : Type 0} (R : S → S → Type 0) (U : S → Type 0) → ((s t : S) → U s → R s t → U t)
-    → (P : S → Type 0) (Q : A → S → Type 0) (m : St S E A) → Keeps R m → Triple P m Q
-    → Triple (λ s. P s × U s) m (λ a t. Q a t × U t)
-triple-carry R U up P Q m km t s p =
-  let r = t s p.0 in
-  (r.0, r.1, (r.2, up s (m s).1 p.1 (km s)))
-
 -- ---- Triples with an escape
 
 -- `TripleE X P m Q`: from a start state in `P`, `m` ends done in `Q`, or ends in a state that `X` says
 -- is exceptional. For a step that may stop only where some outside bound is broken (a store past its
 -- handle space), with `X` that bound's failure, kept by every later step (`EscapeKept`).
 abbrev pub TripleE : {S E A : Type 0} → (S → Type 0) → (S → Type 0) → St S E A → (A → S → Type 0) → Type 0
-TripleE {S = S} {A = A} X P m Q = (s : S) → P s → ((a : A) × ((m s).0 ≡ done a) × Q a (m s).1) ⊎ X (m s).1
+TripleE X P m Q = HTriple P m (DoneOr X Q)
 
 -- Once exceptional, a state stays so through `m`.
 abbrev pub EscapeKept : {S E A : Type 0} → (S → Type 0) → St S E A → Type 0
 EscapeKept X m = Keeps (λ s t. X s → X t) m
 
 pub triplee-of : {S E A : Type 0} (X P : S → Type 0) (Q : A → S → Type 0) (m : St S E A) → Triple P m Q → TripleE X P m Q
-triplee-of X P Q m t s p = inl (t s p)
+triplee-of X P Q m t = ht-conseq P P (DoneIn Q) (DoneOr X Q) m (λ s p. p) (λ x u r. inl r) t
 
 pub triplee-ret : {S E A : Type 0} (X P : S → Type 0) (Q : A → S → Type 0) (a : A) → ((s : S) → P s → Q a s)
     → TripleE X P (ret {S = S} {E = E} a) Q
-triplee-ret X P Q a pq s p = inl (a, refl, pq s p)
+triplee-ret X P Q a pq = ht-ret P (DoneOr X Q) a (λ s p. inl (a, refl, pq s p))
 
 -- A step that, from `P`, always escapes.
 pub triplee-escape : {S E A : Type 0} (X P : S → Type 0) (Q : A → S → Type 0) (m : St S E A) → ((s : S) → P s → X (m s).1)
@@ -115,37 +259,76 @@ triplee-escape X P Q m esc s p = inr (esc s p)
 
 pub triplee-conseq : {S E A : Type 0} (X P P' : S → Type 0) (Q Q' : A → S → Type 0) (m : St S E A)
     → ((s : S) → P' s → P s) → ((a : A) (s : S) → Q a s → Q' a s) → TripleE X P m Q → TripleE X P' m Q'
-triplee-conseq X P P' Q Q' m pre post t s p = elim (t s (pre s p)) [
-  | inl r ↦ inl (r.0, r.1, post r.0 (m s).1 r.2)
-  | inr x ↦ inr x
+triplee-conseq X P P' Q Q' m pre post = ht-conseq P P' (DoneOr X Q) (DoneOr X Q') m pre (λ x u r. elim r [
+  | inl q ↦ inl (q.0, q.1, post q.0 u q.2)
+  | inr z ↦ inr z
+])
+
+-- From a done step's `DoneOr`, the rest: from its result's `Q`, or an escape the rest keeps.
+pub triplee-rest : {S E A B : Type 0} (X : S → Type 0) (Q : A → S → Type 0) (R : B → S → Type 0) (k : A → St S E B)
+    → ((a : A) → EscapeKept X (k a)) → ((a : A) → TripleE X (Q a) (k a) R) → (a : A) → HTriple (DoneOr {E = E} X Q (done a)) (k a) (DoneOr X R)
+triplee-rest {E = E} X Q R k ek tk a =
+  ht-conseq (λ t. DoneIn {E = E} Q (done a) t ⊎ X t) (DoneOr X Q (done a)) (DoneOr X R) (DoneOr X R) (k a) (λ s q. q) (λ x u r. r)
+    (ht-or-pre (DoneIn Q (done a)) X (k a) (DoneOr X R)
+      (ht-conseq (Q a) (DoneIn Q (done a)) (DoneOr X R) (DoneOr X R) (k a) (λ s r. done-in-done Q a s r) (λ x u r. r) (tk a))
+      (λ s z. inr (ek a s z)))
+
+-- A stop's `DoneOr` is its escape.
+pub triplee-stop : {S E A B : Type 0} (X : S → Type 0) (Q : A → S → Type 0) (R : B → S → Type 0) (e : E) (t : S)
+    → DoneOr X Q (stop e) t → DoneOr X R (stop e) t
+triplee-stop X Q R e t r = elim r [
+  | inl q ↦ absurd (done-in-stop Q e t q)
+  | inr z ↦ inr z
 ]
 
 pub triplee-bind-step : {S E A B : Type 0} (X : S → Type 0) (Q : A → S → Type 0) (R : B → S → Type 0) (k : A → St S E B)
     → ((a : A) → EscapeKept X (k a)) → ((a : A) → TripleE X (Q a) (k a) R)
     → (x : Step E A) (t : S) → (((a : A) × (x ≡ done a) × Q a t) ⊎ X t)
     → ((b : B) × ((bind_step (x, t) k).0 ≡ done b) × R b (bind_step (x, t) k).1) ⊎ X (bind_step (x, t) k).1
-triplee-bind-step X Q R k ek tk (done a) t (inl r) =
-  let aa : a ≡ r.0 = ap (λ y. elim y [ | done b ↦ b | stop e ↦ a ]) r.1 in
-  tk a t (subst (λ c. Q c t) (sym aa) r.2)
-triplee-bind-step X Q R k ek tk (done a) t (inr x) = inr (ek a t x)
-triplee-bind-step X Q R k ek tk (stop e) t (inl r) = absurd (grind (r.1))
-triplee-bind-step X Q R k ek tk (stop e) t (inr x) = inr x
+triplee-bind-step X Q R k ek tk x t h =
+  ht-bind-step (DoneOr X Q) (DoneOr X R) k (triplee-rest X Q R k ek tk) (triplee-stop X Q R) x t h
 
 -- Sequencing, given that the rest keeps an escape.
 pub triplee-bind : {S E A B : Type 0} (X P : S → Type 0) (Q : A → S → Type 0) (R : B → S → Type 0) (m : St S E A)
     (k : A → St S E B) → ((a : A) → EscapeKept X (k a)) → TripleE X P m Q → ((a : A) → TripleE X (Q a) (k a) R)
     → TripleE X P (bind m k) R
-triplee-bind X P Q R m k ek tm tk s p = triplee-bind-step X Q R k ek tk (m s).0 (m s).1 (tm s p)
+triplee-bind X P Q R m k ek tm tk = ht-bind P (DoneOr X Q) (DoneOr X R) m k tm (triplee-rest X Q R k ek tk) (triplee-stop X Q R)
 
 -- What holds of the start state and stays true along a relation `m` keeps holds of the end state too,
 -- or `m` escapes (the frame rule, as `triple-carry`).
 pub triplee-carry : {S E A : Type 0} (X : S → Type 0) (R : S → S → Type 0) (U : S → Type 0) → ((s t : S) → U s → R s t → U t)
     → (P : S → Type 0) (Q : A → S → Type 0) (m : St S E A) → Keeps R m → TripleE X P m Q
     → TripleE X (λ s. P s × U s) m (λ a t. Q a t × U t)
-triplee-carry X R U up P Q m km t s p = elim (t s p.0) [
-  | inl r ↦ inl (r.0, r.1, (r.2, up s (m s).1 p.1 (km s)))
-  | inr x ↦ inr x
-]
+triplee-carry X R U up P Q m km t =
+  ht-conseq (λ s. P s × U s) (λ s. P s × U s) (λ x u. DoneOr X Q x u × U u) (DoneOr X (λ a u. Q a u × U u)) m (λ s p. p)
+    (λ x u r. elim r.0 [
+      | inl q ↦ inl (q.0, q.1, (q.2, r.1))
+      | inr z ↦ inr z
+    ]) (ht-carry R U up P (DoneOr X Q) m km t)
+
+-- A loop over a list whose elements are each in `C`: each element's action, from `P`, is done in `U`
+-- or escapes. Then the loop is done in `P` with every result in `U`, or escapes; `P`, `U` and `X`
+-- each stay true along what the actions keep (`R`, a preorder).
+pub triplee-each : {S E A B : Type 0} (X P : S → Type 0) (U : B → S → Type 0) (R : S → S → Type 0) → Pre R
+    → ((s t : S) → P s → R s t → P t) → ((b : B) (s t : S) → U b s → R s t → U b t) → ((s t : S) → X s → R s t → X t)
+    → (C : A → Type 0) (f : A → St S E B) → ((x : A) → Keeps R (f x)) → ((x : A) → C x → TripleE X P (f x) U)
+    → (xs : List A) → Every C xs → TripleE X P (each f xs) (λ bs t. P t × AllAt U bs t)
+triplee-each {S = S} {E = E} {B = B} X P U R pr pup uup xup C f kf tf xs cs =
+  let D1 : B → S → Type 0 = λ b t. P t × U b t in
+  let te : (x : _) → C x → HTriple P (f x) (Outs D1 (λ e u. ⊥) X) = λ x c.
+    ht-conseq (λ s. P s × P s) P (λ y u. DoneOr X U y u × P u) (Outs D1 (λ e u. ⊥) X) (f x) (λ s p. (p, p))
+      (λ y u r. elim r.0 [
+        | inl q ↦ inl (done-in-ends D1 (λ e w. ⊥) y u (q.0, q.1, (r.1, q.2)))
+        | inr z ↦ inr z
+      ])
+      (ht-carry R P pup P (DoneOr X U) (f x) (kf x) (tf x c)) in
+  ht-conseq P P (Outs (λ bs t. P t × AllAt U bs t) (λ e u. ⊥) X) (DoneOr X (λ bs t. P t × AllAt U bs t)) (each f xs)
+    (λ s p. p)
+    (λ y u r. elim r [
+      | inl q ↦ inl (ends-done-in (λ bs w. P w × AllAt U bs w) y u q)
+      | inr z ↦ inr z
+    ])
+    (ht-each P U (λ e u. ⊥) X R pr uup xup C f kf te xs cs)
 
 -- ---- Partial triples with an end invariant
 
@@ -154,25 +337,27 @@ triplee-carry X R U up P Q m km t s p = elim (t s p.0) [
 -- on every path, with the result's facts when there is one: a store kept well-formed by closings
 -- whose handles are in range, where a closing that stops still leaves its store behind (#1302).
 abbrev pub PTriple : {S E A : Type 0} → (S → Type 0) → (S → Type 0) → St S E A → (A → S → Type 0) → Type 0
-PTriple {S = S} {A = A} P I m Q = (s : S) → P s → I (m s).1 × ((a : A) → (m s).0 ≡ done a → Q a (m s).1)
+PTriple P I m Q = HTriple P m (EndIn I Q)
 
 -- `ret a` ends done with `a`, where it started.
 pub ptriple-ret : {S E A : Type 0} (P I : S → Type 0) (Q : A → S → Type 0) (a : A) → ((s : S) → P s → I s × Q a s)
     → PTriple P I (ret {S = S} {E = E} a) Q
-ptriple-ret P I Q a pq s p =
+ptriple-ret P I Q a pq = ht-ret P (EndIn I Q) a (λ s p.
   let r = pq s p in
-  (r.0, λ b e. let ab : a ≡ b = grind (e) in subst (λ c. Q c s) ab r.1)
+  (r.0, λ b e. let ab : a ≡ b = grind (e) in subst (λ c. Q c s) ab r.1))
 
 -- `throw e` ends stopped, where it started.
 pub ptriple-throw : {S E A : Type 0} (P I : S → Type 0) (Q : A → S → Type 0) (e : E) → ((s : S) → P s → I s)
     → PTriple P I (throw {S = S} {E = E} {A = A} e) Q
-ptriple-throw P I Q e pi s p = (pi s p, λ b d. absurd (grind (d)))
+ptriple-throw P I Q e pi = ht-throw P (EndIn I Q) e (λ s p. (pi s p, λ b d. absurd (grind (d))))
 
 pub ptriple-bind-step : {S E A B : Type 0} (I : S → Type 0) (Q : A → S → Type 0) (R : B → S → Type 0) (k : A → St S E B)
     → ((a : A) → PTriple (λ t. I t × Q a t) I (k a) R) → (x : Step E A) (t : S) → I t × ((a : A) → x ≡ done a → Q a t)
     → I (bind_step (x, t) k).1 × ((b : B) → (bind_step (x, t) k).0 ≡ done b → R b (bind_step (x, t) k).1)
-ptriple-bind-step I Q R k tk (done a) t h = tk a t (h.0, h.1 a refl)
-ptriple-bind-step I Q R k tk (stop e) t h = (h.0, λ b d. absurd (grind (d)))
+ptriple-bind-step {E = E} I Q R k tk x t h =
+  ht-bind-step (EndIn I Q) (EndIn I R) k
+    (λ a. ht-conseq (λ u. I u × Q a u) (EndIn {E = E} I Q (done a)) (EndIn I R) (EndIn I R) (k a) (λ s q. (q.0, q.1 a refl)) (λ y u r. r) (tk a))
+    (λ e u q. (q.0, λ b d. absurd (grind (d)))) x t h
 
 -- Sequencing: `m` from `P` ends in `I`, and in `Q a` when done with `a`; `k a` from there ends in `I`,
 -- and in `R` when done.
@@ -183,23 +368,28 @@ ptriple-bind P I Q R m k tm tk s p = ptriple-bind-step I Q R k tk (m s).0 (m s).
 -- The rule of consequence.
 pub ptriple-conseq : {S E A : Type 0} (P P' I I' : S → Type 0) (Q Q' : A → S → Type 0) (m : St S E A)
     → ((s : S) → P' s → P s) → ((s : S) → I s → I' s) → ((a : A) (s : S) → Q a s → Q' a s) → PTriple P I m Q → PTriple P' I' m Q'
-ptriple-conseq P P' I I' Q Q' m pre inv post t s p =
-  let r = t s (pre s p) in
-  (inv (m s).1 r.0, λ a d. post a (m s).1 (r.1 a d))
+ptriple-conseq P P' I I' Q Q' m pre inv post =
+  ht-conseq P P' (EndIn I Q) (EndIn I' Q') m pre (λ x u r. (inv u r.0, λ a d. post a u (r.1 a d)))
 
 -- What holds of the start state and stays true along a relation `m` keeps holds of the end state too,
 -- when `m` is done (the frame rule, as `triple-carry`).
 pub ptriple-carry : {S E A : Type 0} (R : S → S → Type 0) (U : S → Type 0) → ((s t : S) → U s → R s t → U t)
     → (P I : S → Type 0) (Q : A → S → Type 0) (m : St S E A) → Keeps R m → PTriple P I m Q
     → PTriple (λ s. P s × U s) I m (λ a t. Q a t × U t)
-ptriple-carry R U up P I Q m km t s p =
-  let r = t s p.0 in
-  (r.0, λ a d. (r.1 a d, up s (m s).1 p.1 (km s)))
+ptriple-carry R U up P I Q m km t =
+  ht-conseq (λ s. P s × U s) (λ s. P s × U s) (λ x u. EndIn I Q x u × U u) (EndIn I (λ a u. Q a u × U u)) m (λ s p. p)
+    (λ x u r. (r.0.0, λ a d. (r.0.1 a d, r.1))) (ht-carry R U up P (EndIn I Q) m km t)
 
--- Each of a list's results is in `U`, at state `t`.
-abbrev pub AllAt : {S B : Type 0} → (B → S → Type 0) → List B → S → Type 0
-AllAt U [] t = Unit {0}
-AllAt U (b ∷ bs) t = U b t × AllAt U bs t
+-- On a done step, `EndIn I U` is `I` and its result's `U`; on a stop, `I`.
+pub end-in-ends : {S E A : Type 0} (I : S → Type 0) (U : A → S → Type 0) (x : Step E A) (t : S)
+    → EndIn I U x t → Ends (λ b u. I u × U b u) (λ e u. I u) x t
+end-in-ends I U (done a) t r = (r.0, r.1 a refl)
+end-in-ends I U (stop e) t r = r.0
+
+pub ends-end-in : {S E A : Type 0} (I : S → Type 0) (U : A → S → Type 0) (x : Step E A) (t : S)
+    → Ends (λ b u. I u × U b u) (λ e u. I u) x t → EndIn I U x t
+ends-end-in I U (done a) t r = (r.0, λ b e. let ab : a ≡ b = grind (e) in subst (λ c. U c t) ab r.1)
+ends-end-in I U (stop e) t r = (r, λ b d. absurd (grind (d)))
 
 -- A loop over a list keeps the invariant `I` when each element's action does, and gives results in
 -- `U` when each one's result is: a result already in `U` stays there along what the later actions
@@ -208,10 +398,13 @@ pub ptriple-each : {S E A B : Type 0} (I : S → Type 0) (U : B → S → Type 0
     → ((s : S) → R s s) → ((a b c : S) → R a b → R b c → R a c) → ((b : B) (s t : S) → U b s → R s t → U b t)
     → (f : A → St S E B) → ((x : A) → Keeps R (f x)) → ((x : A) → PTriple I I (f x) U)
     → (xs : List A) → PTriple I I (each f xs) (AllAt U)
-ptriple-each {E = E} I U R rf tr up f kf tf [] s p = (p, λ bs d. let e : [] ≡ bs = grind (d) in subst (λ c. AllAt U c s) e tt)
-ptriple-each {E = E} {B = B} I U R rf tr up f kf tf (x ∷ xs) s p =
-  ptriple-bind I I U (AllAt U) (f x) (λ b. bind (each f xs) (λ bs. ret (b ∷ bs))) (tf x)
-    (λ b. ptriple-bind (λ t. I t × U b t) I (λ bs t. AllAt U bs t × U b t) (AllAt U) (each f xs) (λ bs. ret (b ∷ bs))
-      (ptriple-carry R (U b) (λ s t q r. up b s t q r) I I (AllAt U) (each f xs) (keeps-each R rf tr f kf xs)
-        (ptriple-each I U R rf tr up f kf tf xs))
-      (λ bs. ptriple-ret {E = E} (λ t. I t × (AllAt U bs t × U b t)) I (AllAt U) (b ∷ bs) (λ t q. (q.0, (q.1.1, q.1.0))))) s p
+ptriple-each I U R rf tr up f kf tf xs =
+  ht-conseq I I (Outs (λ bs t. I t × AllAt U bs t) (λ e u. I u) (λ u. ⊥)) (EndIn I (AllAt U)) (each f xs) (λ s p. p)
+    (λ y u r. elim r [
+      | inl q ↦ ends-end-in I (AllAt U) y u q
+      | inr z ↦ absurd z
+    ])
+    (ht-each I U (λ e u. I u) (λ u. ⊥) R (rf, tr) up (λ s u z r. z) (λ x. Unit {0}) f kf
+      (λ x c. ht-conseq I I (EndIn I U) (Outs (λ b t. I t × U b t) (λ e u. I u) (λ u. ⊥)) (f x) (λ s p. p)
+        (λ y u r. inl (end-in-ends I U y u r)) (tf x))
+      xs (every-unit xs))

@@ -52,7 +52,7 @@ statement does.
 | `Sequence` | Sequences by their laws: a functor naturally the same as `List`; `Traversable`, `Foldable`, length, an optional part per index and `cons`/`uncons` derived; `List`, `Rev` and `CList` (#838). |
 | `Control` | Haskell's `Control.Monad` over any `MonadCore`: `join`, `void`, `liftM2`, `when`/`unless`, `kcomp` (`>=>`), `sequence`, `mapM`/`forM`, `foldM`, `zipWithM`, `replicateM`, `filterM`, with their laws (#864). |
 | `StateControl` | `St S E` as a `Control` monad (`st-core`), the bridges from State's `each`/`each_` to `mapM`/`mapM_`, and `Keeps` rules for `foldM`, `zipWithM`, `when` (#864). |
-| `Triple` | Total-correctness triples for `St`: `Triple P m Q`, from a start state in `P`, `m` ends done with a result and an end state in `Q` (a stop is ruled out). Hoare logic's rules: `triple-ret`, `triple-bind`, `triple-conseq`, `triple-each` (an invariant over a list), `triple-throw` (only from an impossible precondition), `triple-frame` (a `Keeps` relation to a fixed state rides along), `triple-carry` (a property that a `Keeps` relation preserves rides along), `triple-at`, `bind_step-done`; with an escape, `TripleE` (`triplee-bind`, `triplee-conseq`, `triplee-carry`, …). Partial, with an end invariant: `PTriple P I m Q` (`ptriple-ret`, `ptriple-throw`, `ptriple-bind`, `ptriple-conseq`, `ptriple-carry`, `ptriple-each` over `AllAt`). For proving that a search never gives up (#1230), and what a closing keeps of its store on every path (#1302). |
+| `Triple` | Triples for `St` (#1394): one, `HTriple P m Post`, whose postcondition reads the whole outcome (the step and the end state), with its rules proved once: `ht-ret`, `ht-throw`, `ht-conseq`, `ht-bind` (with `ht-bind-step`), `ht-or-pre`, `ht-carry` (the frame rule) and `ht-each` (an invariant, every result in `U`, stops in `T`, escapes in `X`). The structure is Hoare logic for exceptions with an outcome-indexed postcondition, as in Dijkstra monads (`P ⊆ wp m Post`). Postconditions: `Ends`, `Outs`, `DoneIn`, `DoneOr`, `EndIn`; `AllAt`, `Every`. Three triples are it at a shape, their rules its rules: `Triple P m Q` (done in `Q`, a stop ruled out; `triple-ret`, `triple-bind`, `triple-conseq`, `triple-each`, `triple-throw`, `triple-frame`, `triple-carry`, `triple-at`, `bind_step-done`); `TripleE X P m Q` (done in `Q` or escaped to `X`; `triplee-of`, `triplee-ret`, `triplee-escape`, `triplee-conseq`, `triplee-bind`, `triplee-carry`, `triplee-each`, …); `PTriple P I m Q` (`I` at the end either way, `Q` when done; `ptriple-ret`, `ptriple-throw`, `ptriple-bind`, `ptriple-conseq`, `ptriple-carry`, `ptriple-each` over `AllAt`). For proving that a search never gives up (#1230), and what a closing keeps of its store on every path (#1302). |
 | `Reader` | The Reader monad: `ask`, `asks`, `local`, its laws by computation; lens's `magnify` (a read of the part a `Lens` sees) and `zoom-read` (a read run through `zoom` leaves the state as it was); the shape of a context passed down (reval's `RCtx`, eval's code info, the parser's `Ctx`) (#864). |
 | `PlainState` | The State monad without failure (`PSt S A = S → A × S`, Haskell's `State s`): `pst-core` (its laws by computation), `get`, `gets`, `modify`; the shape of a builder threaded through a pass (#864). |
 | `PlainStateControl` | `PSt S` as a `Control` monad's invariant rules (#838): `keeps-pst-pure`, `keeps-pst-gets`, `keeps-pst-modify`, `keeps-pst-bind` (transitivity alone: nothing stops) and the loops `keeps-pst-mapM`, `keeps-pst-mapM_`, `keeps-pst-foldM` over `pst-core`, with State's `Keeps`. For "every step of a builder only appends": lowering's `newvars-extends` is one `keeps-pst-mapM_`. |
@@ -152,7 +152,9 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   `-step` forms for an outcome already reached.
 - **Invariants:** `Keeps R m`, for any step `m : S → X × S`: the end state is `R`-related to the start state. For `R` reflexive and
   transitive, `keeps-ret`, `keeps-throw`, `keeps-bind` and `keeps-each` prove it from the parts, so a
-  spec built from these needs no invariant lemma of its own. `Same N` (a measure unchanged) is the
+  spec built from these needs no invariant lemma of its own. `Pre R` bundles the two (reflexivity,
+  transitivity), and `keeps-ret-pre`, `keeps-throw-pre`, `keeps-bind-pre` and `keeps-each-pre` take it
+  whole (#1394). `Same N` (a measure unchanged) is the
   commonest `R`, with `same-refl` and `same-trans`. A relation that changes between a `bind`'s halves: `keeps-bind-het`
   (`R1` then `R2` gives `R3`, given `R1 ⊆ R3` for a stop and `R1 ; R2 ⊆ R3`), with `keeps-bind-het-step`.
 - **Through a view:** a spec whose outcome type is its own (reval's `Flow`) binds through a view
@@ -169,6 +171,19 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   live in that crate. #838 has the design.
 
 ### `Triple`
+- **One triple underneath (#1394):** `HTriple P m Post`, from any start state in `P`, `m`'s outcome
+  (its step, done or stopped, and its end state) is in `Post`. This is Hoare logic for a monad with
+  exceptions, with the postcondition indexed by the outcome, as in Dijkstra monads: `P ⊆ wp m Post`,
+  `wp` the predicate transformer of `ExceptT E (State S)` (ADR 0007). Its rules are proved once:
+  `ht-ret`, `ht-throw`, `ht-conseq`, `ht-bind` (from a done step's `Mid` the rest, and a stop's `Mid`
+  carried into `Post`; `ht-bind-step` at one step), `ht-or-pre` (a precondition `P ⊎ X`), `ht-carry`
+  (the frame rule) and `ht-each` (a loop: an invariant `I`, every result in `U`, a stop in `T`, an
+  escape in `X`, with `U` and `X` kept along a preorder, `Pre R`; each element may need `C`, `Every C
+  xs`). The shapes of postcondition: `Ends D T` (by the step), `Outs D T X` (or an escape), `DoneIn Q`,
+  `DoneOr X Q` and `EndIn I Q`, with conversions (`done-in-done`, `done-in-stop`, `done-in-ends`,
+  `ends-done-in`, `end-in-ends`, `ends-end-in`). The three triples below are `HTriple` at a shape, and
+  each of their rules is the `ht-` rule with `ht-conseq` around it; write a new rule for the general
+  triple, not for one shape.
 - **What it is:** `Triple P m Q` says that from any start state where `P` holds, `m` ends `done`, with
   a result `a` and an end state where `Q a` holds. It is total correctness: the triple proves the
   action succeeds. `Keeps` is the other half: a relation that holds on every path, a stop's included.
@@ -185,7 +200,9 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
 - **With an escape:** `TripleE X P m Q`, from `P`, `m` ends done in `Q` or in a state `X` calls
   exceptional (a store past its handle space). Rules: `triplee-of` (from a `Triple`), `triplee-ret`,
   `triplee-escape`, `triplee-conseq`, and `triplee-bind`, which needs the rest to keep `X`
-  (`EscapeKept`), with `triplee-bind-step`. `triplee-carry` is `triple-carry` with an escape.
+  (`EscapeKept`), with `triplee-bind-step` (and its parts `triplee-rest`, `triplee-stop`).
+  `triplee-carry` is `triple-carry` with an escape, and `triplee-each` a loop over a list whose elements
+  are each in `C`, with `P`, the results' `U` and `X` kept along a preorder.
 - **Partial, with an end invariant:** `PTriple P I m Q`, from `P`, `m` ends in `I` whether it is done
   or stopped, and in `Q a` too when it is done with `a`. For what an action keeps of its state on every
   path together with facts of its result (types' closings keep their store well-formed and declared
