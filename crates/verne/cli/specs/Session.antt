@@ -1,8 +1,8 @@
 -- The pseudo-main (#313): everything `verne FILE` does, as a list of effects at the OS boundary,
 -- from its arguments and what reading the file gave. `session` does no IO, so its effects are all that
 -- it does; the binary's `main` only reads the arguments and the file, and performs the effects in
--- order. The run's effects render #367's trace of events: stdout's bytes, then stderr's (the log
--- records and the ending's report), then the exit status.
+-- order. The run's effects are #367's trace of events in the order they happened, a write to stdout or a
+-- log record rendered to stderr, then the ending's report, then the exit status (#957).
 from Prim.Native.Nat use ℕ
 from native.Bool use ltb
 from native.List use length, get_or
@@ -13,20 +13,32 @@ from text.TextBytes use bytes
 from Rattle.cli.types use session-Effect as Effect, Write, Exit
 from Rattle.utf8.specs use valid_text
 from Rattle.cli.specs.Paths use resolve, shown
-from Rattle.cli.specs use interpret, run_line, run_logs, stderr_of, exit_code
+from Rattle.cli.specs use interpret, run_line, run_trace, render_log, stderr_report, exit_code
+from Rattle.eval.specs.Process use Event, write, uncaught, log, stdout, stderr
 
 -- verne's own error line, and status 1.
 abbrev pub fail : List ℕ → List Effect
 fail msg = Write 2 (bytes "ERROR: " ++ msg ++ (10 ∷ [])) ∷ Exit 1 ∷ []
 
--- A file run: what it printed, then the log records and the ending's report, then the status. The
--- file is `full` where Julia writes its whole path, and `sh` where it writes the home directory as `~`
--- (the warning's location and the stack frame, #487).
+-- What an event does outside: one `write` for each of the program's, as Julia's; a log record is rendered
+-- to stderr. An uncaught exception is the ending's, which the report writes.
+abbrev pub effect_of : List ℕ → List ℕ → Event → List Effect
+effect_of sh src (write stdout bs) = Write 1 bs ∷ []
+effect_of sh src (write stderr bs) = Write 2 bs ∷ []
+effect_of sh src (log l) = Write 2 (render_log sh src l) ∷ []
+effect_of sh src (uncaught x) = []
+
+abbrev pub effects_of : List ℕ → List ℕ → List Event → List Effect
+effects_of sh src [] = []
+effects_of sh src (e ∷ es) = effect_of sh src e ++ effects_of sh src es
+
+-- A file run: what it did, in order, then the ending's report, then the status. The file is `full` where
+-- Julia writes its whole path, and `sh` where it writes the home directory as `~` (the warning's location
+-- and the stack frame, #487).
 abbrev pub ran : List ℕ → List ℕ → List ℕ → List Effect
 ran full sh src =
-    Write 1 (interpret src).1
-      ∷ Write 2 (stderr_of full sh src (interpret src).0 (run_line src) (run_logs src))
-      ∷ Exit (exit_code (interpret src).0) ∷ []
+    effects_of sh src (run_trace src)
+      ++ (Write 2 (stderr_report full sh src (interpret src).0 (run_line src)) ∷ Exit (exit_code (interpret src).0) ∷ [])
 
 -- The file the arguments name: the first after the program's, if it is UTF-8, as Julia opens it:
 -- resolved against the working directory `cwd` (#487, `Paths.resolve`).

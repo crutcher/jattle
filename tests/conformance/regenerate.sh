@@ -40,6 +40,12 @@ for source in run/*.jl; do
   # and Julia name it by its absolute path, #487): between the status and the output.
   warnings=$(sed -n -e '/^┌ Warning: /p' -e 's/^└ @ .*:\([0-9]*\)$/└ @ FILE:\1/p' "$err")
   { echo "$status"; [ -z "$warnings" ] || echo "$warnings"; cat "$out"; } > "${source%.jl}.out"
+  # A program that warns writes to both streams: also what a pipe that takes both gets, in order (#957),
+  # up to the error that ends it, if one does. (Into a file Julia buffers stdout, so the order differs.)
+  if [ -n "$warnings" ]; then
+    { julia --startup-file=no "$source" 2>&1 || true; } | cat | sed -e '/^ERROR: /,$d' -e 's/^└ @ .*:\([0-9]*\)$/└ @ FILE:\1/' \
+      > "${source%.jl}.merged"
+  fi
   rm -f "$out" "$err"
 done
 
