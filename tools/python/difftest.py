@@ -10,6 +10,8 @@ and through Julia, and the results must agree.
     tools/python/difftest.py types --case-timeout 5    report a case the driver takes over 5 s on as too slow
     tools/python/difftest.py types --only subinner --tally    count the answers by operation, and what
                                                        Julia said where the driver refused
+    tools/python/difftest.py types --only subarm --refusals yes    also list the refusals where Julia
+                                                       said yes, each case decoded where a decoder is known
 
 Each crate has a driver (a Rattle binary that reads `op a b ...` lines with operands in hex), and an
 operation table for Julia, `tools/julia/difftest/CRATE.jl`. The regressions in tests/difftest/CRATE/regressions.txt
@@ -3235,8 +3237,10 @@ def compare(crate, cases):
     REFUSED[0] += sum(no)
     verdicts = [None if g == w or n or w == "open" else (g, w) for g, w, n in zip(got, want, no)]
     if TALLY[0] is not None:
-        for (op, _), w, n, v in zip(cases, want, no, verdicts):
+        for (op, args), w, n, v in zip(cases, want, no, verdicts):
             tally_case(TALLY[0], op, w, n, v)
+            if n:
+                TALLY[0][op].setdefault("cases", []).append((w, args))
     return verdicts
 
 
@@ -3271,6 +3275,105 @@ def show_tally(tally):
                    + (f", {c['slow']} too slow" if c["slow"] else "")
                    + f", {refused} refused" + (f" (Julia: {julia})" if julia else ""))
     return out
+
+
+def show_refusals(tally, word):
+    """`--refusals`' lines: each refused case whose Julia answer starts with `word` (`all` for any), by
+    operation, decoded by `DECODERS` where the operation has one, else as its operation line."""
+    out = []
+    for op in sorted(tally):
+        for want, args in tally[op].get("cases", []):
+            first = (want.split() or [""])[0]
+            if word != "all" and first != word:
+                continue
+            decode = DECODERS.get(op)
+            out.append(f"  {op} (Julia: {want[:40]}): " + (decode(args) if decode else line(op, args)))
+    return out
+
+
+# ---- Decoders, for `--refusals`: a case's operands as the oracle reads them, written in Julia's syntax
+# without its normalization, so a refusal's shape shows (#1788).
+
+# `types.jl`'s leaves and bound codes, by the same numbers.
+OPEN_LEAVES = ["Int64", "Int8", "Float64", "Bool", "Nothing", "Real", "Integer", "Signed", "Any", "Union{}",
+               "Number", "DataType", "Union", "UnionAll", "Core.TypeEq", "Core.TypeofBottom"]
+OPEN_BOUNDS = {1: "<:Integer", 2: ">:Integer", 3: "==Int64", 4: "<:Union{Int64, Float64}",
+               5: "<:Union{DataType, UnionAll}", 6: "<:Union{Int64, Bool, Float64}"}
+
+
+def oracle_bytes(args):
+    """The operand's bytes as `types.jl`'s `prog_bytes` reads its hex: an odd count read as if led by 0."""
+    h = line("", args).split()[0] if args else ""
+    return bytes.fromhex("0" + h if len(h) % 2 else h)
+
+
+def show_open_body(bs, names):
+    """`types.jl`'s `open_body`, writing what it builds: `names` for the run's binders; None where the
+    oracle reads no type."""
+    os_, inner = [], []
+    for b in bs:
+        kind, m = b // 16, b % 16
+        if b < 16:
+            os_.append(OPEN_LEAVES[b])
+        elif b == 66:
+            os_.append("UnitRange{Int64}")
+        elif 80 <= b < 80 + len(names):
+            os_.append(names[b - 80])
+        elif 112 <= b <= 118:
+            inner.append((f"U{len(inner) + 1}", OPEN_BOUNDS.get(b - 112, "")))
+        elif b == 79:
+            if inner:
+                os_.append(inner[-1][0])
+        elif b == 127:
+            if inner and os_:
+                v, bound = inner.pop()
+                os_.append(f"({os_.pop()} where {v}{bound})")
+        elif b in (96, 64):
+            if not os_:
+                return None
+            os_.append(("AbstractVector{%s}" if b == 96 else "Type{%s}") % os_.pop())
+        elif kind == 1 and 2 <= m <= 4:
+            if len(os_) >= m:
+                xs = os_[-m:]
+                del os_[-m:]
+                os_.append("Union{" + ", ".join(xs) + "}")
+        elif kind == 2 and m <= 4:
+            if len(os_) >= m:
+                xs = os_[len(os_) - m:]
+                del os_[len(os_) - m:]
+                os_.append("Tuple{" + ", ".join(xs) + "}")
+        elif kind == 3 and m <= 3:
+            if len(os_) >= m + 1:
+                xs = os_[len(os_) - m - 1:]
+                del os_[len(os_) - m - 1:]
+                os_.append("Tuple{" + ", ".join(xs[:m] + [f"Vararg{{{xs[-1]}}}"]) + "}")
+    return None if not os_ or inner else os_[-1]
+
+
+def show_open_side(bs, lo):
+    """`types.jl`'s `open_side`: a count of binders (`lo` to 2), their bound codes, and a body."""
+    if not bs or not lo <= bs[0] <= 2 or len(bs) < 1 + bs[0]:
+        return None
+    n = bs[0]
+    names = [f"T{k + 1}" for k in range(n)]
+    body = show_open_body(bs[1 + n:], names)
+    if body is None:
+        return None
+    wheres = "".join(f" where {names[k]}{OPEN_BOUNDS.get(bs[1 + k], '')}" for k in reversed(range(n)))
+    return body + wheres
+
+
+def show_subopen(args):
+    """A `subopen`, `subinner` or `subarm` case: `left <: right`, as `types.jl`'s `subopen_of` reads it."""
+    bs = oracle_bytes(args)
+    if 0xff not in bs:
+        return "error: no 255 between the sides"
+    sep = bs.index(0xff)
+    a, b = show_open_side(bs[:sep], 1), show_open_side(bs[sep + 1:], 0)
+    return f"{a or 'error'}  <:  {b or 'error'}"
+
+
+DECODERS = {"subopen": show_subopen, "subinner": show_subopen, "subarm": show_subopen}
 
 
 # The operations whose programs may use what verne doesn't support: `types`, which calls types (#1052).
@@ -3348,6 +3451,8 @@ def main():
                     help="seconds for the driver on one case, past which it is reported too slow")
     ap.add_argument("--tally", action="store_true",
                     help="count the generated cases' answers by operation, refusals by Julia's answer")
+    ap.add_argument("--refusals", metavar="WORD",
+                    help="with the tally, list the refused cases where Julia's answer starts with WORD (all: any)")
     args = ap.parse_args()
     CHUNK_PATIENCE[0], CASE_PATIENCE[0] = args.timeout, args.case_timeout
     spec = CRATES[args.crate]
@@ -3392,7 +3497,7 @@ def main():
         new.append((make_case(spec, ops, c), c.made))
 
     verdicts = compare(args.crate, old)
-    if args.tally:
+    if args.tally or args.refusals:
         TALLY[0] = {}
     verdicts += compare(args.crate, [case for case, _ in new])
     tally, TALLY[0] = TALLY[0], None
@@ -3408,6 +3513,9 @@ def main():
     if tally is not None:
         print("tally of the generated cases, by operation:")
         print("\n".join(show_tally(tally)))
+        if args.refusals:
+            print(f"refused cases, Julia: {args.refusals}:")
+            print("\n".join(show_refusals(tally, args.refusals)))
     # A slow case is reported as it is: shrinking it would run many more slow candidates (#622).
     for case, stream in slow_cases[:5]:
         print(f"  too slow: {line(*case)}" + (f"\n    stream: {show_stream(stream)}" if stream else ""))

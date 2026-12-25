@@ -411,5 +411,40 @@ class TallyTest(unittest.TestCase):
         self.assertIsNone(difftest.TALLY[0])
 
 
+class RefusalsTest(unittest.TestCase):
+    def test_lists_refusals_by_julia_answer(self):
+        """`--refusals` (#1788): the refused cases whose Julia answer is the word, decoded where it can be."""
+        sub = bytes([1, 0, 80, 0xff, 0, 8])  # (T1 where T1) <: Any
+        cases = [("subopen", (sub,)), ("sub", (2,)), ("sub", (3,))]
+        got = ["refused", "refused", "refused"]
+        want = ["yes", "yes", "no"]
+        saved = difftest.run_driver, difftest.run_julia
+        difftest.run_driver, difftest.run_julia = (lambda crate, lines: got), (lambda crate, lines: want)
+        difftest.TALLY[0] = {}
+        try:
+            difftest.compare("types", cases)
+            yes = difftest.show_refusals(difftest.TALLY[0], "yes")
+            every = difftest.show_refusals(difftest.TALLY[0], "all")
+        finally:
+            difftest.run_driver, difftest.run_julia = saved
+            difftest.TALLY[0] = None
+        self.assertEqual(yes, ["  sub (Julia: yes): sub 2", "  subopen (Julia: yes): T1 where T1  <:  Any"])
+        self.assertEqual(len(every), 3)
+
+    def test_decodes_open_sides_as_the_oracle_reads_them(self):
+        """`show_subopen` follows `types.jl`'s `open_side`: bounds, inner ∀s, tuples, `Vararg`, an odd hex."""
+        # (Tuple{T1, AbstractVector{U1} where U1==Int64} where T1<:Integer) <: (Tuple{Vararg{Any}})
+        a = [1, 1, 80, 115, 79, 96, 127, 0x22]
+        b = [0, 8, 0x30]
+        self.assertEqual(difftest.show_subopen([bytes(a + [0xff] + b)]),
+                         "Tuple{T1, (AbstractVector{U1} where U1==Int64)} where T1<:Integer  <:  Tuple{Vararg{Any}}")
+        # A leading zero nibble dropped from the hex reads back: 0x0102... as an int.
+        self.assertEqual(difftest.show_subopen([int.from_bytes(bytes([1, 0, 80, 0xff, 0, 8]), "big")]),
+                         "T1 where T1  <:  Any")
+        self.assertEqual(difftest.show_subopen([bytes([1, 0, 80])]), "error: no 255 between the sides")
+        # A side the oracle can't read.
+        self.assertEqual(difftest.show_subopen([bytes([3, 0xff, 0, 8])]), "error  <:  Any")
+
+
 if __name__ == "__main__":
     unittest.main()
