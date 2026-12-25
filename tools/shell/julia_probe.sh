@@ -19,9 +19,13 @@
 # tries, in order: `$JULIA`; `julia` on the path; either as juliaup's launcher, given `+VERSION`;
 # juliaup's launcher where juliaup puts it (`~/.juliaup/bin`), for a shell whose PATH lacks it; and
 # juliaup's own copy of the version (`$JULIAUP_DEPOT_PATH` or `~/.julia`, under `juliaup/`).
+#
+# `VERNE_REFERENCE_JULIA=VERSION` stands in for `tools/reference_julia`'s version, for one command:
+# tools/shell/drift.sh sets it, with `JULIA` naming that version's binary, to run the conformance
+# tools under the next Julia on purpose (#1542). Nothing else should set it.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-want=$(cat "$root/tools/reference_julia")
+want=${VERNE_REFERENCE_JULIA:-$(cat "$root/tools/reference_julia")}
 read -r -a flags < "$root/tools/reference_julia_flags"
 # `+VERSION` is for juliaup's launcher only. The reference's own binary, first on the path, takes it for a file.
 version() { "$@" --startup-file=no -e 'print(VERSION)' 2> /dev/null || true; }
