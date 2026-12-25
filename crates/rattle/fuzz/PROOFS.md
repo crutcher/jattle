@@ -7,6 +7,7 @@ What `fuzz` claims, and how each claim stands (#369; the format is `tools/python
 | `fuzz.budget` | `Budget::is_spent` is `specs.spent`: the cases are run or the seconds are used | proved: `is_spent` | |
 | `fuzz.stops` | a session stops at its budget | checked: `stops_at_its_budget` | `fuzz.budget` |
 | `fuzz.finds` | a session finds a false law, on the case that `check` finds it on | checked: `finds_what_check_finds` | `check.finds` |
+| `fuzz.shrinks` | a find is saved as `check`'s shrinker leaves it, and `check_kept_pure` replays it | checked: `saves_the_least_case`, and `nat_fuzz_tests` on a planted bug | `check.shrinks`, `check.replays` |
 | `fuzz.replays` | a failing stream is saved, and the next run replays it before any new case | checked: `keeps_a_find_and_replays_it_first`, and on disk `keeps_a_corpus_on_disk` | |
 | `fuzz.stopped` | the case that a run stopped in is kept by the next run, and a later one doesn't replace it | checked: `keeps_every_stopped_case`, and on disk `keeps_a_corpus_on_disk` | |
 | `fuzz.stream-text` | `stream::read` gives back what `stream::write` wrote | checked: `stream_laws` | |

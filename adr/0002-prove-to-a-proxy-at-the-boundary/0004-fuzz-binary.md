@@ -8,7 +8,7 @@
   row `fuzz.budget`). The rest of what a session does is tested, not proved.
 - **Host:** `fuzz::host`. `start` reads the arguments, and writes the targets' names or what is wrong with
   the command line. `run` reads the corpus, asks the session for a case, gives it the time, has it run the
-  case, and performs the effects, until there is no next case. Accepted by inspection.
+  case and shrink it if it failed, and performs the effects, until there is no next case. Accepted by inspection.
 - **What the host does outside the proxy:** it makes the corpus's directory, says itself what it can't
   read or write (exit status 2), and keeps the file `running`. Before each case it writes there how to
   run the case again (`Case::describe`), in place and padded, and it removes the file at the end. This is

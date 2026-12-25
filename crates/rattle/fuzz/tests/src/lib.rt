@@ -11,6 +11,7 @@ mod tests {
     use fuzz::options::{decimal, parse, Budget, Options, DEFAULT_SECONDS};
     use fuzz::host;
     use fuzz::memory::run;
+    use fuzz::session::{Session};
     use fuzz::stream;
     use std::env;
     use std::ffi::RefOsStr;
@@ -103,6 +104,97 @@ mod tests {
             let fixed = run(b"Holds", &Holds, &options(Some(5), None, 8), found.saved.clone());
             verify_that_pure!(fixed.is_clean, eq(true))?;
             verify_that_pure!(fixed.said, contains_substring(b"held for 5 cases and 1 of the corpus"))?;
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn saves_the_least_case() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let found = run(b"RarelyFails", &RarelyFails, &options(Some(100000), None, 7), Vec::new());
+            verify_that_pure!(found.saved.len(), eq(1))?;
+            verify_that_pure!(stream::read(&found.saved[0].1), some(eq(vec![999000u64])))?;
+            verify_that_pure!(found.said, contains_substring(b"x = 999000\n"))?;
+            let call: &[u8] = b"check_kept(b\"RarelyFails\", &RarelyFails, &[&[0xf3e58]], &mut recorder);";
+            verify_that_pure!(found.said, contains_substring(call))?;
+            verify_that_pure!(found.saved[0].1, contains_substring(call))?;
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn says_exactly_this() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let found = run(b"RarelyFails", &RarelyFails, &options(Some(100000), None, 7), Vec::new());
+            let report: &[u8] = b"RarelyFails fails (seed 7, case 318): shrinking its 1 choices\nRarelyFails fails (seed 7, case 318), shrunk from 1 choices to 1:\nx = 999000\nTo keep it as a regression, in the property's test:\n  check_kept(b\"RarelyFails\", &RarelyFails, &[&[0xf3e58]], &mut recorder);\n";
+            let mut expected = report.to_vec();
+            expected.extend_from_slice(b"RarelyFails: FAILED, after 319 cases, in 319 ms\n");
+            verify_that_pure!(found.said, eq(expected))?;
+            // The file is the report as comments, and the stream.
+            verify_that_pure!(found.saved.len(), eq(1))?;
+            verify_that_pure!(found.saved[0].1, contains_substring(b"// x = 999000\n// To keep it"))?;
+            verify_that_pure!(found.saved[0].1, contains_substring(b"\n&[0xf3e58]\n"))?;
+            // A corpus of one stream that passes and one file that holds none.
+            let mut files: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            files.push((b"find-1".to_vec(), b"&[0x2]".to_vec()));
+            files.push((b"new-1".to_vec(), b"?".to_vec()));
+            files.push((b"running".to_vec(), b"--cases 1\n".to_vec()));
+            let held = run(b"Holds", &Holds, &options(Some(2), None, 1), files);
+            verify_that_pure!(held.saved.len(), eq(1))?;
+            let mut said = Text::new();
+            said.push(b"Holds: skipped the corpus file new-1, which isn't a stream\nHolds: the last run stopped in the middle of a case (kept in the file ");
+            said.push(&held.saved[0].0);
+            said.push(b"):\n  --cases 1\nHolds: held for 2 cases and 1 of the corpus, in 3 ms\n");
+            verify_that_pure!(held.said, eq(said.bytes().to_vec()))?;
+            Ok(())
+        }).finish()
+    }
+
+    /// The text that the host keeps in `running`: how to run the case again.
+    #[test]
+    #[partial]
+    fn describes_a_case() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let mut asked = options(Some(1), None, 9);
+            asked.from = 3;
+            let mut session = Session::new(b"Holds", &asked);
+            session.load(vec![(b"find-1".to_vec(), b"&[0x2]".to_vec())]);
+            let Some(kept) = session.next(0) else {
+                return Err(Failure::message(b"the kept case is missing"))
+            };
+            verify_that_pure!(kept.describe(9), eq(b"corpus file find-1\n".to_vec()))?;
+            let Some(fresh) = session.next(0) else {
+                return Err(Failure::message(b"the generated case is missing"))
+            };
+            verify_that_pure!(fresh.describe(9), eq(b"--seed 9 --from 3 --cases 1\n".to_vec()))?;
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn names_a_stream_by_what_it_holds() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            let one = stream::name(b"find", &[1, 2]);
+            verify_that_pure!(one, starts_with(b"find-"))?;
+            verify_that_pure!(one, eq(stream::name(b"find", &[1, 2])))?;
+            verify_that_pure!(one == stream::name(b"find", &[2, 1]), eq(false))?;
+            verify_that_pure!(one == stream::name(b"find", &[1, 2, 0]), eq(false))?;
             Ok(())
         }).finish()
     }

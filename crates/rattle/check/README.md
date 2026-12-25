@@ -55,6 +55,9 @@ check_kept(b"adds_back", &AddsBack, &[&[0x0, 0x1, 0x1, 0x0]], &mut recorder);
 check(b"adds_back", &AddsBack, Config::new(), &mut recorder);
 ```
 
+A long run with a budget and a corpus is [`fuzz`](../fuzz)'s, which runs the same properties, and whose
+finds end in a `check_kept` call like that one. It is built on `case_seed`, `shrink` and `push_stream`.
+
 `check_kept` replays each kept case first, and every one must now pass. They live in the test's
 source, so they are reviewed with it, and need no file to read.
 
@@ -63,7 +66,7 @@ source, so they are reviewed with it, and need no file to read.
 | Module | What it holds |
 |---|---|
 | `gens` | `Gen<T>`, generators as values, and the combinators. |
-| the crate root | `Choices` (the stream), the generator functions `word`, `boolean`, `more`, `edgy_u64` and `bytes`, `Property`, `Config`, and the runners: `check` and `check_kept`, which print through a `Recorder`; `check_pure` and `check_kept_pure`, which write a failing case into a runner's `Log` and print nothing (#1016); the pure messages `falsified` and `kept_failure` they share; `falsify`; and the macros `check_all_pure!(log, config; …)`, for a runner's body, and `check_all_io!(config; …)`, through a `Recorder`. |
+| the crate root | `Choices` (the stream), the generator functions `word`, `boolean`, `more`, `edgy_u64` and `bytes`, `Property`, `Config`, and the runners: `check` and `check_kept`, which print through a `Recorder`; `check_pure` and `check_kept_pure`, which write a failing case into a runner's `Log` and print nothing (#1016); the pure messages `falsified` and `kept_failure` they share; `falsify` and `shrink`; and the macros `check_all_pure!(log, config; …)`, for a runner's body, and `check_all_io!(config; …)`, through a `Recorder`. |
 
 `check_all_io!` has no users yet: every property now runs in a runner's body (`check_all_pure!`). It
 stays as the `_io` rung, which ADR 0005 keeps for checks that need to print as they go (#1120).
