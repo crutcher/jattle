@@ -1,0 +1,66 @@
+# Speed: where the time goes
+
+How fast `verne` runs a program, what the time is spent on, and how to measure both again. Speed isn't
+a goal that competes with being right (`docs/SPEC.md`), so what is here changes no contract. The plan
+for later is frontier RFC 10 (#920); this page is its first stage (#1173).
+
+## How fast it is
+
+CPU seconds on the programs in [`tests/bench`](../../tests/bench/README.md), each the median of 11 runs
+that took turns, on 25 December 2026, for `main` at `cbaa0884`. Julia is `julia --compile=min`, its own
+interpreter, and 0.02 s of each of its times is its start.
+
+| Program | What it does | `verne` | Julia |
+|---|---|---|---|
+| `nested` | 400,000 turns of integer arithmetic | 3.53 | 0.17 |
+| `collatz` | 388,000 turns with a branch | 3.70 | 0.29 |
+| `fib` | 243,000 calls of one method | 1.31 | 0.08 |
+| `dispatch` | 90,000 calls among four methods | 0.39 | 0.05 |
+| `fields` | 50,000 turns that set a mutable struct's fields | 0.55 | 0.14 |
+| `many_functions` | 2,000 calls, with 500 other functions defined | 0.79 | 0.06 |
+
+`cbaa0884` doesn't have #1092. On `main` at `bbcc5259`, which does, `many_functions` takes 0.07 s, and the
+other programs take about the same as above.
+
+## Where the time goes
+
+What the processor was running when sampled about a thousand times a second, by the function it was in.
+
+| | `nested` | `fib` | `dispatch` |
+|---|---|---|---|
+| Looking for a name among the builtin types | 50% | 43% | 35% |
+| Copies, and memory taken and given back | 34% | 33% | 30% |
+| The evaluator: statements, operands, calls | 6% | 7% | 6% |
+| Dispatch: a call's type, `<:`, the method table | 0% | 8% | 23% |
+| Other names: globals, a builtin by its name | 4% | 5% | 3% |
+| The builtins' own work | 5% | 4% | 3% |
+
+Three things stand out, and none of them is the evaluator's own work.
+
+- **`+` is looked up as a type.** Lowering writes `a + b` as a call of the global `Main.+`. Main has none,
+  so `base_name` asks what Base gives, and it asks `type_value` first. That builds the declaration of each
+  of the 36 builtin types, name and all, to compare it with `+`. Every operator pays this on every turn.
+- **Arguments are copied in case of an error.** A `MethodError` lists the call's arguments, so
+  `builtins::call` copies them before it knows whether there is an error. A sum or a comparison does it
+  twice, once for the call and once for its step of the fold.
+- **`verne` is a dev build.** Rattle's O3 is proved by the same theorem.
+
+`many_functions` is another matter. Each call there looks at every method of the program, which #1175 is
+about. Until #1092 it also read the whole type store for each method, which was most of its time.
+
+## How to measure it again
+
+```sh
+bazel build //crates/verne/cli/verne && cp bazel-bin/crates/verne/cli/verne/verne /var/tmp/before
+# make the change, and build again
+bun tools/typescript/src/bench.ts --julia /var/tmp/before bazel-bin/crates/verne/cli/verne/verne
+```
+
+The binaries take turns, so a busy machine slows them all alike. Say a change is faster only with such a
+before and after. The slowest run of a program here was up to a quarter over its fastest, at load averages
+from 1 to 10 on 32 CPUs. `bench.ts` times whole programs from outside; to time a Rattle function from
+inside, use `crates/rattle/bench` (#1063).
+
+The profile above was taken by stopping a dev build about a thousand times a second and noting the function
+it was in. Where the machine allows it, `perf record` and `perf report` do the same. The binary names its
+functions but has no unwind tables, so trust a function's own time, not the time under it.
