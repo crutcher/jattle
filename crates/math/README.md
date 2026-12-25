@@ -2,8 +2,8 @@
 
 Numbers of any size, each with its mathematical model: `Nat` as ℕ, `BigInt` as ℤ, `BigFloat` as
 MPFR's arbitrary-precision floats. The group's rule (#770): no Julia or Verne specifics, and no
-dependency on a later group (util, verne); `rattle/` it may use. `tools/python/group_check.py` checks
-both, and the breaks still listed in `tools/python/group_check_exceptions.txt` name the layer of #778
+dependency on a later group (util, verne); `rattle/` it may use. `tools/typescript/src/group_check.ts` checks
+both, and the breaks still listed in `tools/typescript/src/group_check_exceptions.txt` name the layer of #778
 that removes each; none is left (#778).
 
 | Crate | What it gives |

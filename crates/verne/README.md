@@ -3,7 +3,7 @@
 Verne's own layers: Julia source through lexing, parsing, the AST and lowering to IR, then types,
 dispatch and the interpreter, and `verne FILE` on top. A verne crate may depend on any group. Their
 order of dependence isn't the pipeline's (`lower` runs code through `eval`), so the directory stays
-flat; `tools/python/group_check.py` checks only that no other group depends on it.
+flat; `tools/typescript/src/group_check.ts` checks only that no other group depends on it.
 
 | Crate | What it gives |
 |---|---|

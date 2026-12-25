@@ -25,7 +25,7 @@ from crate_size import ROOT
 
 GROUPS = ["rattle", "math", "util", "verne"]
 GENERIC = {"rattle", "math"}
-EXCEPTIONS = pathlib.Path(__file__).with_name("group_check_exceptions.txt")
+EXCEPTIONS = ROOT / "tools/typescript/src/group_check_exceptions.txt"  # moved beside the port (#1712)
 WORD = re.compile(r"\b(Julia|Verne|verne)\b")
 SUFFIXES = {".rt", ".antt", ".md", ".py"}
 
