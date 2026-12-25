@@ -1,0 +1,291 @@
+-- Limits (RFC 12), for any code that the machine runs: a limit is a question, asked by the host before a move.
+--
+-- A host keeps notes of its own. Before each move it sees the notes and the state, and it says which limit stops the run, or makes its next
+-- notes. The moves are the tree's own (`free_move`, `Meaning.antt`): they know no host. So all limits, those of today and any later one (memory, time,
+-- the size of the output, a user who presses Ctrl-C), have these for free:
+--
+-- - `honest`: what a run wrote is what the tree shows, up to the program's own end, which is no limit's, or up to where the host stopped it. So no code
+--   can catch a limit, or do anything that depends on one.
+-- - `monotone`: a host that lets a run go on wherever another does gives the same answers, and goes on from where the other stopped.
+-- - `today`: today's two limits, `lim` callers and each activation's fuel, are such a host.
+-- - `fit`: under `lim`, never more than `lim` callers wait.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use ltb
+from native.List use length, get_elem?, take, length-append, length-map, length-take_of_le
+from std.Bool use cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, ok, thrown, unsupported, stack_overflow
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.Process use Process, Event
+from Rattle.eval.specs.EvalIr use
+    Machine, Result, finished, out_of_fuel, plain, s_call, next, jump, returned, SControl, deliver, s_step, code_at, stmt_at, body_at, catch_in,
+    Suspended, State, Moved, going, stopped, resumed, under, unwind, raise, returned_to, moved, move, s_go, quiet, suspend
+from Rattle.eval.specs.Meaning use meaning, trace_of, hushed, bare, free_move, with_fuel, refuel_caller
+from Rattle.eval.specs.Lemmas.Trace use after_m, after_s, after_moved, move-after, quiet-after
+from Rattle.eval.specs.Lemmas.Fuel use refuel_moved, move-refuel
+from Rattle.eval.specs.Lemmas.Meaning use past
+from Rattle.eval.specs.Lemmas.Fair use Limit, steps, calls
+from Rattle.eval.specs.Lemmas.Looks use Ends, So_far, then_see
+from Rattle.eval.specs.Lemmas.Code use Fair_end, Fair_moved, fair-move, over-move, room, room-true, seen-going, seen-stopped
+
+-- Where a run under a host stands: at the program's own end, stopped by a limit, or still going when its moves were spent.
+pub data Stands (L : Type 0) : Type 0 where
+  over : Result → Stands L
+  held : L → Stands L
+  still : Stands L
+
+-- ---- Fit: how many callers wait
+
+abbrev pub Within : ℕ → Moved → Type 0
+Within n (going s) = length (State.callers s) ≤ n
+Within n (stopped r m) = Unit {0}
+
+within-more : (n k : ℕ) (x : Moved) → n ≤ k → Within n x → Within k x
+within-more n k (going s) le h = omega
+within-more n k (stopped r m) le h = tt
+
+within-under : (n : ℕ) (c : Suspended) (x : Moved) → Within n x → Within (suc n) (under c x)
+within-under n c (going s) h = omega
+within-under n c (stopped (finished (thrown y)) m) h =
+  elim (catch_in y (resumed c m)).0 as (λ x. (catch_in y (resumed c m)).0 ≡ x → Within (suc n) (under c (stopped (finished (thrown y)) m))) [
+    | done l ↦ λ e. rw (e) omega
+    | stop z ↦ λ e. rw (e) tt
+  ] refl
+within-under n c (stopped (finished (ok v)) m) h = tt
+within-under n c (stopped out_of_fuel m) h = tt
+
+within-unwind : (y : Exception) (cs : List Suspended) (m : Machine) → Within (length cs) (unwind y cs m)
+within-unwind y [] m = tt
+within-unwind y (c ∷ cs) m = within-under (length cs) c (unwind y cs m) (within-unwind y cs m)
+
+within-raise : (k f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine) → Within (length cs) (raise k f cs y m)
+within-raise k f cs y m =
+  elim (catch_in y m).0 as (λ x. (catch_in y m).0 ≡ x → Within (length cs) (raise k f cs y m)) [
+    | done l ↦ λ e. rw (e) omega
+    | stop z ↦ λ e. rw (e) (within-unwind z cs (catch_in y m).1)
+  ] refl
+
+within-returned : (c : Suspended) (cs : List Suspended) (v : Value) (m : Machine) → Within (length cs) (returned_to c cs v m)
+within-returned c cs v m =
+  elim (deliver (Suspended.dest c) v (resumed c m)).0 as (λ x. (deliver (Suspended.dest c) v (resumed c m)).0 ≡ x → Within (length cs) (returned_to c cs v m)) [
+    | done k ↦ λ e. rw (e) omega
+    | stop y ↦ λ e. rw (e) (within-raise (Suspended.code c) (Suspended.fuel c) cs y (deliver (Suspended.dest c) v (resumed c m)).1)
+  ] refl
+
+roomy : {lim : ℕ} (n : ℕ) → ltb n lim ≡ true → n < lim
+roomy n h = grind
+
+within-moved : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k i f : ℕ) (cs : List Suspended) (c : SControl) (m : Machine)
+    → length cs ≤ lim → Within lim (moved lim ci bs k i f cs c m)
+within-moved lim ci bs k i f cs (plain next) m le = le
+within-moved lim ci bs k i f cs (plain (jump l)) m le = le
+within-moved lim ci bs k i f cs (plain (returned v)) m le =
+  elim (get_elem? cs (length cs - 1)) as (λ o. get_elem? cs (length cs - 1) ≡ o → Within lim (moved lim ci bs k i f cs (plain (returned v)) m)) [
+    | none ↦ λ e. rw (e) tt
+    | some c ↦ λ e. rw (e) (within-more (length (take (length cs - 1) cs)) lim (returned_to c (take (length cs - 1) cs) v m) (omega (length-take_of_le (length cs - 1) cs omega))
+        (within-returned c (take (length cs - 1) cs) v m))
+  ] refl
+within-moved lim ci bs k i f cs (s_call b fr dst) m le =
+  elim (body_at bs b) as (λ o. body_at bs b ≡ o → Within lim (moved lim ci bs k i f cs (s_call b fr dst) m)) [
+    | none ↦ λ e. rw (e) (within-more (length cs) lim (raise k f cs unsupported m) le (within-raise k f cs unsupported m))
+    | some c2 ↦ λ e. elim (ltb (length cs) lim) as (λ o. ltb (length cs) lim ≡ o → Within lim (moved lim ci bs k i f cs (s_call b fr dst) m)) [
+        | true ↦ λ h. rw (e, h) (omega (length-append cs (suspend k i f m dst ∷ []), roomy (length cs) h))
+        | false ↦ λ h. rw (e, h) (within-more (length cs) lim (raise k f cs stack_overflow m) le (within-raise k f cs stack_overflow m))
+      ] refl
+  ] refl
+
+-- **Never more than `lim` callers wait.** What a call costs is a caller that waits: its frame, whose size is its code's. So a target fits a profile if it has
+-- memory for `lim` of them. No native stack is in it.
+pub fit : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) → length (State.callers s) ≤ lim → Within lim (move lim ci bs s)
+fit lim ci bs s le =
+  let G : Type 0 = Within lim (move lim ci bs s) in
+  let raised : (f : ℕ) (y : Exception) (m : Machine) → Within lim (raise (State.code s) f (State.callers s) y m) = λ f y m.
+    within-more (length (State.callers s)) lim (raise (State.code s) f (State.callers s) y m) le (within-raise (State.code s) f (State.callers s) y m) in
+  elim (State.fuel s) as (λ x. State.fuel s ≡ x → G) [
+    | zero ↦ λ ef. rw (ef) tt
+    | suc f ↦ λ ef. elim (code_at ci bs (State.code s)) as (λ x. code_at ci bs (State.code s) ≡ x → G) [
+        | none ↦ λ ec. rw (ef, ec) (raised f unsupported (State.m s))
+        | some c ↦ λ ec. elim (stmt_at c (State.pc s)) as (λ x. stmt_at c (State.pc s) ≡ x → G) [
+            | none ↦ λ e. rw (ef, ec, e) (raised f unsupported (State.m s))
+            | some st ↦ λ e. elim (s_step bs c (State.pc s) st (State.m s)).0 as (λ x. (s_step bs c (State.pc s) st (State.m s)).0 ≡ x → G) [
+                | done sc ↦ λ d. rw (ef, ec, e, d) (within-moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (s_step bs c (State.pc s) st (State.m s)).1 le)
+                | stop y ↦ λ d. rw (ef, ec, e, d) (raised f y (s_step bs c (State.pc s) st (State.m s)).1)
+              ] refl
+          ] refl
+      ] refl
+  ] refl
+
+-- ---- Any host
+
+mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
+  -- `n` moves at most from `s`, under a host with notes `g`: `ask` says which limit stops the run here, or gives the next notes.
+  abbrev pub hosted : {L G : Type 0} → (G → State → L ⊎ G) → ℕ → G → State → Stands L × Machine
+  hosted ask zero g s = elim (ask g s) [ | inl l ↦ (held l, State.m s) | inr h ↦ (still, State.m s) ]
+  hosted ask (suc n) g s = elim (ask g s) [
+    | inl l ↦ (held l, State.m s)
+    | inr h ↦ elim (free_move ci bs s) [ | going u ↦ hosted ask n h u | stopped r m ↦ (over r, m) ]
+  ]
+
+  -- What `es`, written since `s`, are to the tree: all that it shows, up to the end that the run has, which is no limit's; or a beginning.
+  abbrev pub Honest : {L : Type 0} → State → List Event → Stands L × Machine → Type 0
+  Honest s es (over r, m) = Fair_end r × Ends (meaning ci bs (quiet s)) es (r, hushed m)
+  Honest s es (held l, m) = So_far (meaning ci bs (quiet s)) es
+  Honest s es (still, m) = So_far (meaning ci bs (quiet s)) es
+
+  -- A move that no limit stops, from a state with events: the quiet state's move, and the events before it.
+  free-after : (s : State) → let q = with_fuel 1 (quiet s) in free_move ci bs s ≡ after_moved (trace_of (State.m s)) (move (room q) ci bs q)
+  free-after s =
+    let q = with_fuel 1 (quiet s) in
+    ap (move (room q) ci bs) (sym (quiet-after (with_fuel 1 s))) ∙ move-after (trace_of (State.m s)) (room q) ci bs q
+
+  -- What is honest after a move is so from before it, with the move's events in front.
+  onward : {L : Type 0} (s u : State) → let q = with_fuel 1 (quiet s) in move (room q) ci bs q ≡ going u → (x : Stands L × Machine) (es : List Event)
+      → Honest (after_s (trace_of (State.m s)) u) es x → Honest s (trace_of (State.m u) ++ es) x
+  onward s u d (over r, m) es h =
+    let us = trace_of (State.m u) in
+    (h.0, (suc (past us h.1.0), seen-going ci bs (with_fuel 1 (quiet s)) u 0 h.1.0 refl d ∙ ap (then_see us) h.1.1))
+  onward s u d (held l, m) es h =
+    let us = trace_of (State.m u) in (suc (past us h.0), seen-going ci bs (with_fuel 1 (quiet s)) u 0 h.0 refl d ∙ ap (then_see us) h.1)
+  onward s u d (still, m) es h =
+    let us = trace_of (State.m u) in (suc (past us h.0), seen-going ci bs (with_fuel 1 (quiet s)) u 0 h.0 refl d ∙ ap (then_see us) h.1)
+
+  -- **Honest: under any host a run is a look at the tree.**
+  pub honest : {L G : Type 0} (ask : G → State → L ⊎ G) (n : ℕ) (g : G) (s : State)
+      → (es : List Event) × (trace_of (hosted ask n g s).1 ≡ trace_of (State.m s) ++ es) × Honest s es (hosted ask n g s)
+  honest {L} {G} ask zero g s = elim (ask g s) as (λ o. ask g s ≡ o → (es : List Event) × (trace_of (hosted ask zero g s).1 ≡ trace_of (State.m s) ++ es) × Honest s es (hosted ask zero g s)) [
+    | inl l ↦ λ e. rw (e) ([], sym (append-nil (trace_of (State.m s))), (0, refl))
+    | inr h ↦ λ e. rw (e) ([], sym (append-nil (trace_of (State.m s))), (0, refl))
+  ] refl
+  honest {L} {G} ask (suc n) g s =
+    let t = trace_of (State.m s) in
+    let q = with_fuel 1 (quiet s) in
+    let Good : Stands L × Machine → Type 0 = λ x. (es : List Event) × (trace_of x.1 ≡ t ++ es) × Honest s es x in
+    let next : G → Moved → Stands L × Machine = λ h x. elim x [ | going u ↦ hosted ask n h u | stopped r m ↦ (over r, m) ] in
+    elim (ask g s) as (λ o. ask g s ≡ o → Good (hosted ask (suc n) g s)) [
+      | inl l ↦ λ e. rw (e) ([], sym (append-nil t), (0, refl))
+      | inr h ↦ λ e. elim (move (room q) ci bs q) as (λ x. move (room q) ci bs q ≡ x → Good (hosted ask (suc n) g s)) [
+          | stopped r m ↦ λ d.
+              let at : hosted ask (suc n) g s ≡ (over r, after_m t m) = rw (e) (ap (next h) (free-after s ∙ ap (after_moved t) d)) in
+              subst Good (sym at) (trace_of m, refl, (subst Fair_moved d (fair-move (room q) ci bs q 0 refl (room-true ci bs q)), (suc (past (trace_of m) 1), seen-stopped ci bs q 0 r m refl d)))
+          | going u ↦ λ d.
+              let at : hosted ask (suc n) g s ≡ hosted ask n h (after_s t u) = rw (e) (ap (next h) (free-after s ∙ ap (after_moved t) d)) in
+              let ih = honest ask n h (after_s t u) in
+              subst Good (sym at) (trace_of (State.m u) ++ ih.0, ih.1 ∙ append_assoc t (trace_of (State.m u)) ih.0, onward s u d (hosted ask n h (after_s t u)) ih.0 ih.2)
+        ] refl
+    ] refl
+
+  -- ---- Two hosts
+
+  -- `y` is where `x` ended; or a host stopped `x`, and `y` goes on from there.
+  abbrev pub Goes_on : {L L2 : Type 0} → Stands L × Machine → Stands L2 × Machine → Type 0
+  Goes_on (over r, m) y = y ≡ (over r, m)
+  Goes_on (held l, m) y = (rest : List Event) × (trace_of y.1 ≡ trace_of m ++ rest)
+  Goes_on (still, m) y = (rest : List Event) × (trace_of y.1 ≡ trace_of m ++ rest)
+
+  mod _ {L L2 G G2 : Type 0} (ask : G → State → L ⊎ G) (ask2 : G2 → State → L2 ⊎ G2) (R : G → G2 → Type 0)
+      (kinder : (g h : G) (g2 : G2) (s : State) → R g g2 → ask g s ≡ inr h → (h2 : G2) × (ask2 g2 s ≡ inr h2) × R h h2) where
+    -- **Monotone: a kinder host changes no answer, and goes on from where the other stopped.**
+    pub monotone : (n n2 : ℕ) → n ≤ n2 → (g : G) (g2 : G2) → R g g2 → (s : State) → Goes_on (hosted ask n g s) (hosted ask2 n2 g2 s)
+    monotone zero n2 le g g2 r s =
+      let rest = honest ask2 n2 g2 s in
+      elim (ask g s) as (λ o. ask g s ≡ o → Goes_on (hosted ask zero g s) (hosted ask2 n2 g2 s)) [
+        | inl l ↦ λ e. rw (e) (rest.0, rest.1)
+        | inr h ↦ λ e. rw (e) (rest.0, rest.1)
+      ] refl
+    monotone (suc n) zero le g g2 r s = absurd omega
+    monotone (suc n) (suc n2) le g g2 r s =
+      let rest = honest ask2 (suc n2) g2 s in
+      elim (ask g s) as (λ o. ask g s ≡ o → Goes_on (hosted ask (suc n) g s) (hosted ask2 (suc n2) g2 s)) [
+        | inl l ↦ λ e. rw (e) (rest.0, rest.1)
+        | inr h ↦ λ e.
+            let k = kinder g h g2 s r e in
+            elim (free_move ci bs s) as (λ x. free_move ci bs s ≡ x → Goes_on (hosted ask (suc n) g s) (hosted ask2 (suc n2) g2 s)) [
+              | going u ↦ λ d. rw (e, k.1, d) (monotone n n2 omega h k.0 k.2 u)
+              | stopped a m ↦ λ d. rw (e, k.1, d) refl
+            ] refl
+      ] refl
+
+  -- ---- Today's limits, as a host
+
+  -- Its notes are the state as `move` has it, with the fuel that each activation has left.
+  abbrev pub noted : State → Moved → State
+  noted g (going u) = u
+  noted g (stopped r m) = g
+
+  abbrev pub todays : ℕ → State → State → Limit ⊎ State
+  todays lim g s = cond (ltb lim (length (State.callers s))) (inl calls) (elim (State.fuel g) [ | zero ↦ inl steps | suc f ↦ inr (noted g (move (room g) ci bs g)) ])
+
+  -- How today's machine tells where a run stands: both limits, and its host's own pause, as results.
+  abbrev pub as_result : Stands Limit → Result
+  as_result (over r) = r
+  as_result (held steps) = out_of_fuel
+  as_result (held calls) = finished (thrown stack_overflow)
+  as_result still = out_of_fuel
+
+  bare-room : (s : State) → room (bare s) ≡ room s
+  bare-room s = ap suc (length-map (State.callers s) (refuel_caller (λ f. 0)))
+
+  free-is : (s : State) (f : ℕ) → State.fuel s ≡ suc f → free_move ci bs (bare s) ≡ refuel_moved (λ f. 0) (move (room s) ci bs s)
+  free-is s f ef = ap (λ r. move r ci bs (with_fuel 1 (bare s))) (bare-room s) ∙ move-refuel (λ f. 0) (room s) ci bs s f ef
+
+  not-over : (lim : ℕ) (s : State) → length (State.callers s) ≤ lim → ltb lim (length (State.callers (bare s))) ≡ false
+  not-over lim s le = let e = length-map (State.callers s) (refuel_caller (λ f. 0)) in grind (e, le)
+
+  is-over : (lim : ℕ) (s : State) → lim < length (State.callers s) → ltb lim (length (State.callers (bare s))) ≡ true
+  is-over lim s lt = let e = length-map (State.callers s) (refuel_caller (λ f. 0)) in grind (e, lt)
+
+  abbrev Same_as : Stands Limit × Machine → Result × Machine → Type 0
+  Same_as x y = (as_result x.0 ≡ y.0) × (Machine.process x.1 ≡ Machine.process y.1)
+
+  -- One caller too many: the host stops the run at once.
+  over-held : (lim n : ℕ) (g : State) → lim < length (State.callers g) → hosted (todays lim) n g (bare g) ≡ (held calls, State.m g)
+  over-held lim zero g lt = rw (is-over lim g lt) refl
+  over-held lim (suc n) g lt = rw (is-over lim g lt) refl
+
+  -- What a move by the machine comes to under this host.
+  abbrev after_move : ℕ → ℕ → State → Moved → Stands Limit × Machine
+  after_move lim n g (going u) = hosted (todays lim) n u (bare u)
+  after_move lim n g (stopped r m) = (over r, m)
+
+  moves-on : (lim n : ℕ) (g : State) (f : ℕ) → length (State.callers g) ≤ lim → State.fuel g ≡ suc f
+      → (x : Moved) → move (room g) ci bs g ≡ x → hosted (todays lim) (suc n) g (bare g) ≡ after_move lim n g x
+  moves-on lim n g f le ef x d =
+    let k : Moved → Moved → Stands Limit × Machine = λ y z. elim z [ | going u ↦ hosted (todays lim) n (noted g y) u | stopped r m ↦ (over r, m) ] in
+    let asked : todays lim g (bare g) ≡ inr (noted g (move (room g) ci bs g)) = rw (not-over lim g le, ef) refl in
+    let first : hosted (todays lim) (suc n) g (bare g) ≡ k (move (room g) ci bs g) (free_move ci bs (bare g)) =
+      ap (λ o. elim o [ | inl l ↦ (held l, State.m g)
+        | inr h ↦ elim (free_move ci bs (bare g)) [ | going u ↦ hosted (todays lim) n h u | stopped r m ↦ (over r, m) ] ]) asked in
+    let last : (x : Moved) → k x (refuel_moved (λ f. 0) x) ≡ after_move lim n g x = elim [ | going u ↦ refl | stopped r m ↦ refl ] in
+    first ∙ ap (k (move (room g) ci bs g)) (free-is g f ef) ∙ ap (λ y. k y (refuel_moved (λ f. 0) y)) d ∙ last x
+
+  -- **The machine under its two limits is a run under this host.**
+  pub today : (lim n : ℕ) (g : State) → length (State.callers g) ≤ lim → Same_as (hosted (todays lim) n g (bare g)) (s_go n lim ci bs g)
+  today lim zero g le = elim (State.fuel g) as (λ x. State.fuel g ≡ x → Same_as (hosted (todays lim) zero g (bare g)) (out_of_fuel, State.m g)) [
+    | zero ↦ λ ef. rw (not-over lim g le, ef) (refl, refl)
+    | suc f ↦ λ ef. rw (not-over lim g le, ef) (refl, refl)
+  ] refl
+  today lim (suc n) g le =
+    let next : Moved → Result × Machine = λ x. elim x [ | going s2 ↦ s_go n lim ci bs s2 | stopped r m ↦ (r, m) ] in
+    let G : Type 0 = Same_as (hosted (todays lim) (suc n) g (bare g)) (s_go (suc n) lim ci bs g) in
+    elim (State.fuel g) as (λ x. State.fuel g ≡ x → G) [
+      | zero ↦ λ ef. rw (not-over lim g le, ef) (refl, refl)
+      | suc f ↦ λ ef. elim (over-move lim (room g) ci bs g (λ h. room-true ci bs g)) [
+          | inr o ↦
+              let at = moves-on lim n g f le ef (going o.1) o.3 ∙ over-held lim n o.1 o.5 in
+              subst (λ x. Same_as x (s_go (suc n) lim ci bs g)) (sym at)
+                (subst (Same_as (held calls, State.m o.1)) (sym (ap next o.2)) (refl, o.4))
+          | inl same ↦ elim (move lim ci bs g) as (λ x. move lim ci bs g ≡ x → G) [
+              | going u ↦ λ d.
+                  let ih = today lim n u (subst (Within lim) d (fit lim ci bs g le)) in
+                  subst (λ x. Same_as x (s_go (suc n) lim ci bs g)) (sym (moves-on lim n g f le ef (going u) (sym same ∙ d)))
+                    (subst (Same_as (hosted (todays lim) n u (bare u))) (sym (ap next d)) ih)
+              | stopped r m ↦ λ d.
+                  subst (λ x. Same_as x (s_go (suc n) lim ci bs g)) (sym (moves-on lim n g f le ef (stopped r m) (sym same ∙ d)))
+                    (subst (Same_as (over r, m)) (sym (ap next d)) (refl, refl))
+            ] refl
+        ]
+    ] refl
