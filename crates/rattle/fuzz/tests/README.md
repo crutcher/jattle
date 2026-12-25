@@ -6,10 +6,15 @@ use `check`, which `fuzz` is built on ([PITFALLS](../../../../docs/PITFALLS.md))
 
 ## What it checks
 
-`fuzz`'s sessions, on small properties, against a host in memory that collects their effects:
+`fuzz`'s sessions, on small properties, against `fuzz::memory`, a host that collects their effects:
 
 - **Finding:** a law that fails one time in a thousand is found, on the case that `check` finds it on.
 - **The budget:** a run stops at its cases or its seconds, whichever comes first.
+- **The corpus:** a find is saved, the next run replays it first, and it passes once the property holds;
+  a file that isn't a stream is reported; so is a case that the last run stopped in.
+- **The real host:** `keeps_a_corpus_on_disk` runs it on the test's temporary directory: finds, `running`
+  files that killed runs would have left, a damaged find, and a corpus that can't be made.
+- **Stream files:** what `write` gives, `read` reads back (`stream_laws`), and edge cases by hand.
 - **The command line:** `parse` and `decimal`, with what they refuse.
 
 ## Running it
@@ -19,6 +24,8 @@ bazel test //crates/rattle/fuzz/tests:fuzz_tests_test
 ```
 
 The tests run on `testkit`'s runner, so a failure prints the line, what was expected and what was found.
+`keeps_a_corpus_on_disk` touches files, which a runner's body can't, so it prints its own failure. The
+reports of `RarelyFails` that it prints in a passing run are expected.
 
 ## How it is checked
 

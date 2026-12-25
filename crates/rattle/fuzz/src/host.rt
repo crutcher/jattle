@@ -1,13 +1,18 @@
-//! The host of a fuzz binary: it reads the arguments and the clock, runs a session's loop, and performs
-//! its effects (ADR 0002, case 0004).
+//! The host of a fuzz binary: it reads the arguments, the clock and the corpus, runs a session's loop,
+//! performs its effects, and keeps the `running` file, which is no effect (ADR 0002, case 0004).
 //! What to run and what to say is `options`' and `session`'s, which do no I/O.
 
 use crate::options::{parse, Options, USAGE};
-use crate::session::{Effect, Session};
+use crate::session::{Effect, Session, RUNNING};
 use check::Property;
 use std::env;
+use std::ffi::RefOsStr;
+use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::RefPath;
 use std::time::Instant;
+use testkit::Text;
 
 /// Writes all of `bytes` to `file`. False if a write fails, or takes nothing.
 #[partial]
@@ -26,16 +31,131 @@ fn write_all(file: u32, bytes: &[u8]) -> bool {
     true
 }
 
-/// Performs `effects` in order.
+/// `folder/name`.
+fn within(folder: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = folder.to_vec();
+    path.push(b'/');
+    path.extend_from_slice(name);
+    path
+}
+
+/// Says on standard error that `what` went wrong with the file at `path`.
 #[partial]
 #[unconfined]
-fn perform(effects: Vec<Effect>) {
+fn complain(what: &[u8], path: &[u8]) {
+    let mut message = Text::new();
+    message.push(b"can't ");
+    message.push(what);
+    message.push_byte(b' ');
+    message.push(path);
+    message.push_byte(b'\n');
+    write_all(2, message.bytes());
+}
+
+/// Performs `effects` in order, with `folder` as the target's corpus. False if a file can't be written.
+#[partial]
+#[unconfined]
+fn perform(effects: Vec<Effect>, folder: &Option<Vec<u8>>) -> bool {
+    let mut done = true;
     for effect in effects {
         match effect {
             Effect::Say(bytes) => {
                 write_all(2, &bytes);
             }
+            Effect::Save(name, bytes) => {
+                if let Some(folder) = folder {
+                    let path = within(folder, &name);
+                    if let Err(_) = fs::write(RefPath::new(RefOsStr::from_bytes(&path)), bytes.as_slice()) {
+                        complain(b"write", &path);
+                        done = false;
+                    }
+                }
+            }
         }
+    }
+    done
+}
+
+/// The files of `folder`, which is made if it isn't there, in the order of their names. `None` if it
+/// can't be made or read.
+#[partial]
+#[unconfined]
+fn read_corpus(folder: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let path = RefPath::new(RefOsStr::from_bytes(folder));
+    if let Err(_) = fs::create_dir_all(path) {
+        complain(b"make the directory", folder);
+        return None;
+    }
+    let Ok(mut entries) = fs::read_dir(path) else {
+        complain(b"read the directory", folder);
+        return None
+    };
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    while let Some(entry) = entries.next() {
+        let Ok(entry) = entry else {
+            complain(b"read the directory", folder);
+            return None
+        };
+        names.push(entry.file_name().into_vec());
+    }
+    names.sort();
+    let mut files: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for name in names {
+        let path = within(folder, &name);
+        match fs::read(RefPath::new(RefOsStr::from_bytes(&path))) {
+            Ok(text) => files.push((name, text)),
+            Err(_) => {
+                complain(b"read", &path);
+                return None;
+            }
+        }
+    }
+    Some(files)
+}
+
+/// The `running` file: it holds the case under way. It is written in place, and padded with spaces
+/// over a longer case before it, since making it anew for each case would cost more than the case. It
+/// can't be dropped, so a run can't forget to `end` it.
+struct Running {
+    path: Vec<u8>,
+    file: File,
+    longest: usize,
+}
+
+impl Running {
+    #[partial]
+    #[unconfined]
+    fn new(folder: &[u8]) -> Option<Running> {
+        let path = within(folder, RUNNING);
+        match OpenOptions::new().write(true).create(true).truncate(true).open(RefPath::new(RefOsStr::from_bytes(&path))) {
+            Ok(file) => Some(Running { path, file, longest: 0 }),
+            Err(_) => {
+                complain(b"write", &path);
+                None
+            }
+        }
+    }
+
+    /// Notes that the case that `text` describes is about to run.
+    #[partial]
+    #[unconfined]
+    fn note(&mut self, text: Vec<u8>) {
+        let mut text = text;
+        while text.len() < self.longest {
+            text.push(b' ');
+        }
+        self.longest = text.len();
+        // A case that can't be noted still runs: the note only helps when the run dies.
+        let _ = self.file.write_all_at(&text, 0);
+    }
+
+    /// Removes the file, since no case is under way.
+    #[partial]
+    #[unconfined]
+    fn end(self) {
+        let Running { path, file, longest: _ } = self;
+        drop(file);
+        let _ = fs::remove_file(RefPath::new(RefOsStr::from_bytes(&path)));
     }
 }
 
@@ -87,19 +207,50 @@ pub fn start(names: &[&[u8]]) -> Result<Options, u8> {
     }
 }
 
-/// Runs the target `name`, whose property is `p`, until its budget is spent or it fails. Whether it
-/// held.
+/// Runs the target `name`, whose property is `p`: its corpus, and then new cases until the budget is
+/// spent or one fails. The exit status that it asks for: 0 if the property held, 1 if it failed, and
+/// 2 if the corpus can't be read or written, or one of its stream files holds no stream.
 #[partial]
 #[unconfined]
-pub fn run<P: Property>(name: &[u8], p: &P, options: &Options) -> bool {
+pub fn run<P: Property>(name: &[u8], p: &P, options: &Options) -> u8 {
+    let folder: Option<Vec<u8>> = match &options.corpus {
+        Some(corpus) => Some(within(corpus, name)),
+        None => None,
+    };
+    let mut session = Session::new(name, options);
+    let mut done = true;
+    let mut running: Option<Running> = match &folder {
+        Some(path) => {
+            let Some(files) = read_corpus(path) else {
+                return 2
+            };
+            // `running` is about to be written over, so what it held has to be safe.
+            if !perform(session.load(files), &folder) {
+                return 2;
+            }
+            let Some(running) = Running::new(path) else {
+                return 2
+            };
+            Some(running)
+        }
+        None => None,
+    };
     let start = match Instant::try_now() {
         Ok(now) => Some(now),
         Err(_) => None,
     };
-    let mut session = Session::new(name, options.budget, options.seed);
     while let Some(case) = session.next(millis_since(&start)) {
-        perform(session.run(p, case));
+        if let Some(running) = &mut running {
+            running.note(case.describe(options.seed));
+        }
+        done &= perform(session.run(p, case), &folder);
     }
-    perform(session.summary(millis_since(&start)));
-    session.is_clean()
+    if let Some(running) = running {
+        running.end();
+    }
+    done &= perform(session.summary(millis_since(&start)), &folder);
+    if !done || !session.is_whole() {
+        return 2;
+    }
+    if session.is_clean() { 0 } else { 1 }
 }
