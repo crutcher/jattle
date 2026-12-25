@@ -32,7 +32,7 @@ lists every head with what Julia does with it; the heads with no row yet come ou
 head over their arguments.
 
 The stack machine: each subtree leaves an entry (its `Expr`, or
-none for trivia, and its size in green nodes), and an inner node takes the entries its `descendants`
+none for trivia, its size in green nodes, and its root), and an inner node takes the entries its `descendants`
 cover. The rules for M4: an infix call puts its operator first; parentheses give what they hold; a
 number's leaf may start with its sign, which JuliaSyntax glues on (`-1`); hex, octal and binary
 integers are literals with their base; `true` and `false` are `Bool` literals; a string chunk is a `Str` literal of its
@@ -82,9 +82,10 @@ Names and definitions (#296 layer 4): a macro's name is `@` and its name, `@.` i
 a `module` holds whether it isn't bare first (`module_expr`); `local const x = 1` is
 `(const (local (= x 1)))` and `global (x, y)` is `(global x y)` (`scope_decl`, `rehead`); an
 `import`'s path is `.` over its names, a quoted one unquoted (`unquote_all`); and `where` over braces
-splices them, their `parameters` second (`where_expr`). `->`, the anonymous `function (xs...)` and
-`try` need the first child's flags and kind, which `_node_to_expr` reads (`firstchildhead`), and come
-next.
+splices them, their `parameters` second (`where_expr`). Some rules read the node's first child's
+kind and flags, as `_node_to_expr` does (`parseargs!`'s `firstchildhead`): each entry on the stack
+keeps its root, `take_args` gives the first argument's (`first_of`), and `rewrite` takes it, or the
+node itself if it has no argument (`or_self`).
 
 The rules for M5's heads (#332), from `_node_to_expr`: `a ? b : c` is `(if a b c)`; `x += y`, whose
 green node is `op=` over `x`, `+` and `y`, is `(+= x y)`, a `Named` head, and an `op=` over its
