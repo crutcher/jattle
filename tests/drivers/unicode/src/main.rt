@@ -1,0 +1,108 @@
+//! Reads one request a line and answers it. `NAME p`, with the code point `p` in hex, writes one line:
+//! the function's answer, `1` or `0` for a test and a number in hex for `category` and `textwidth`, or
+//! `error` past 0x1fffff. `runs NAME` writes every run of the function's answers over the code points 0
+//! to 0x1fffff, a line each, `start value` in hex, then `end`. The names are those of
+//! `tools/julia/difftest/unicode.jl`.
+
+use driver::{hex_word, lines, put_word, read_all, words, write_all};
+use unicode::{category, classes, print, width};
+
+/// The last code point of Julia's `Char`s that aren't malformed.
+const LAST: u32 = 0x1fffff;
+
+fn bit(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+/// The answer of the function named `op` at the code point `p`, or `None` if there is no such function.
+fn answer(op: &[u8], p: u32) -> Option<u64> {
+    if op == b"isprint" {
+        Some(bit(print::is_print(p)))
+    } else if op == b"category" {
+        Some(category::code(p) as u64)
+    } else if op == b"isspace" {
+        Some(bit(classes::is_space(p)))
+    } else if op == b"isletter" {
+        Some(bit(classes::is_letter(p)))
+    } else if op == b"isnumeric" {
+        Some(bit(classes::is_numeric(p)))
+    } else if op == b"ispunct" {
+        Some(bit(classes::is_punct(p)))
+    } else if op == b"isassigned" {
+        Some(bit(classes::is_assigned(p)))
+    } else if op == b"textwidth" {
+        Some(width::textwidth(p) as u64)
+    } else {
+        None
+    }
+}
+
+/// Every run of `name`'s answers from 0 to `LAST`, `start value` a line, then `end`; `unknown` if there is
+/// no such function.
+fn put_runs(out: &mut Vec<u8>, name: &[u8]) {
+    let Some(first) = answer(name, 0) else {
+        out.extend_from_slice(b"unknown\n");
+        return
+    };
+    let mut value = first;
+    out.extend_from_slice(b"0 ");
+    put_word(out, value);
+    out.push(b'\n');
+    let mut p: u32 = 1;
+    while p <= LAST {
+        let v = match answer(name, p) {
+            Some(v) => v,
+            None => value,
+        };
+        if v != value {
+            value = v;
+            put_word(out, p as u64);
+            out.push(b' ');
+            put_word(out, value);
+            out.push(b'\n');
+        }
+        p += 1;
+    }
+    out.extend_from_slice(b"end\n");
+}
+
+fn respond(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for (start, end) in lines(src) {
+        let line = &src[start..end];
+        let w = words(line);
+        if w.len() < 2 {
+            continue;
+        }
+        let op = &line[w[0].0..w[0].1];
+        let arg = &line[w[1].0..w[1].1];
+        if op == b"runs" {
+            put_runs(&mut out, arg);
+            continue;
+        }
+        let p = hex_word(arg);
+        if p > LAST as u64 {
+            out.extend_from_slice(b"error\n");
+            continue;
+        }
+        match answer(op, p as u32) {
+            Some(v) => put_word(&mut out, v),
+            None => out.extend_from_slice(b"unknown"),
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+fn main() -> u8 {
+    let Some(src) = read_all() else {
+        return 1
+    };
+    if write_all(&respond(&src)) {
+        return 0;
+    }
+    1
+}
+
+#[cfg(test)]
+mod tests;
