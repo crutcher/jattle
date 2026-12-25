@@ -164,6 +164,26 @@ def gen_word(c):
     return edgy_word(c)
 
 
+def gen_codepoint(c):
+    """A code point of a `Char` that isn't malformed, 0 to 0x1fffff (#1452): ASCII, Latin-1, the BMP, the
+    planes above it, an edge (the surrogates, the last code point and past it), or above 0x1fffff, an
+    error to both sides. unicode_check.sh checks every one; this is for regressions and a quick look."""
+    k = c.draw(6)
+    if k == 0:
+        return c.draw(0x7f)
+    if k == 1:
+        return 0x80 + c.draw(0x7f)
+    if k == 2:
+        return c.draw(0xffff)
+    if k == 3:
+        return 0x10000 + c.draw(0xfffff)
+    if k == 4:
+        return [0xd7ff, 0xd800, 0xdfff, 0xe000, 0xfffd, 0xffff, 0x10ffff, 0x110000, 0x1fffff][c.draw(8)]
+    if k == 5:
+        return c.draw(0x1fffff)
+    return 0x200000 + c.draw(0xff)
+
+
 def gen_shift(c):
     """A shift or a bit index: small, or near the edge of a limb."""
     if c.draw(1) == 0:
@@ -2782,7 +2802,7 @@ def gen_program_text(c):
     return int.from_bytes(bytes(out), "big")
 
 
-GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base, "f64any": gen_f64_any, "f64round": gen_f64_round, "f64narrow": gen_f64_narrow, "f64fma": gen_f64_fma, "intrinsic": gen_intrinsic,
+GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "nat": gen_nat, "word": gen_word, "codepoint": gen_codepoint, "shift": gen_shift, "exponent": gen_exponent, "base": gen_base, "f64any": gen_f64_any, "f64round": gen_f64_round, "f64narrow": gen_f64_narrow, "f64fma": gen_f64_fma, "intrinsic": gen_intrinsic,
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "strint": gen_str_int, "strprecision": gen_str_precision, "strexp": gen_str_exp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
@@ -3070,6 +3090,14 @@ CRATES = {
         },
         # Operations whose second operand is worth making equal to the first now and then.
         "same": {"sub", "lt", "eq", "and", "or", "xor", "andnot", "div", "rem", "gcd"},
+    },
+    # Each of unicode's functions on one code point (#1452). tools/shell/unicode_check.sh compares them on
+    # every code point, by the driver's `runs`.
+    "unicode": {
+        "driver": "//tests/drivers/unicode:unicode_driver_unproved",
+        "binary": "bazel-bin/tests/drivers/unicode/unicode_driver_unproved",
+        "ops": {name: ["codepoint"] for name in
+                ["isprint", "category", "isspace", "isletter", "isnumeric", "ispunct", "isassigned", "textwidth"]},
     },
 }
 
