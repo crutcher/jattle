@@ -6,5 +6,12 @@ that Verne doesn't support yet. `X.refused` is what Verne must give for it: the 
 error fails the test (`run_check`'s `refuses_what_it_cannot_run`), so a gap shows as a refusal,
 never as a result.
 
-`regenerate.sh` checks that Julia runs each program without error. When Verne comes to support one,
-move it to `run/`, where Julia's output is expected.
+Each program's header names the open issue whose work would lift it, on a line of its own,
+`# Lifted by: #N` (several, or an epic, may be named). The folder measures the gaps (#1784): when an
+issue is filed for a refused feature, a small program for it goes here. `bun
+tools/typescript/src/unsupported.ts` prints the tally by issue, which the feature-order review reads.
+Its `--check`, a static presubmit step, fails when a program cites no issue, or when every issue it
+cites has closed: a program whose gap closed runs, and moves to `run/`, where Julia's output is
+expected.
+
+`regenerate.sh` checks that Julia runs each program without error.

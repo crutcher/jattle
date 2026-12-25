@@ -418,9 +418,12 @@ a sibling layer, so the rule is what to do before handing off.
   repo's `julia` the reference 1.14.0-rc1; anywhere else (`/tmp`, the scratchpad) it is the default,
   1.13. Probes run there gave 1.13's answers: `a, b = (1,)` a `BoundsError` where 1.14 has a `syntax`
   error (#340), and `function argument name not unique: "x" around FILE:1` where 1.14 has no location
-  (#656); both entries were written, and the second miss came anyway (spill 009). Run every probe with
-  `tools/shell/julia_probe.sh`, which runs the reference wherever it is called from and checks its
-  version.
+  (#656); both entries were written, and the second miss came anyway (spill 009). A third: rc1 seemed
+  to name a program's first closure `#2#3` when run from the scratchpad, against `#1#2` in the repo;
+  it was 1.13 naming it (#1784). Run every probe with `tools/shell/julia_probe.sh`, which runs the
+  reference wherever it is called from and checks its version. Its `--command` gives the reference's
+  binary by absolute path, so a script can run it from any folder; plain `julia`, or `Base.julia_cmd()`
+  under a `julia` started outside the repo, can't be trusted there.
 
 - **Julia 1.14 reads code as edition 1.13 in two places, without a warning (checked on 1.14.0-rc1).**
   `Meta.parse` and `Meta.parseall` without `mod`, and code run in a module made by `Module()`

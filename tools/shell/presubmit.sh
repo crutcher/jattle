@@ -188,6 +188,15 @@ case $code in
   *) fail "tools/python/schedule.py names something GitHub doesn't have: rename it on both sides" ;;
 esac
 
+step "Every refused conformance program waits on an open issue (#1784)"
+# A program in tests/conformance/unsupported/ whose issues all closed should run now: move it to run/.
+code=0; bun tools/typescript/src/unsupported.ts --check || code=$?
+case $code in
+  0) ;;
+  2) echo "warning: their issues' states skipped, since GitHub can't be asked" >&2 ;;
+  *) fail "an unsupported/ program cites no issue, or only closed ones: see tools/typescript/src/unsupported.ts" ;;
+esac
+
 step "The lexer's and parser's specs check with AnTT alone (#610)"
 tools/shell/spec_check.sh > /tmp/spec_check.$$ 2>&1 || { tail -20 /tmp/spec_check.$$; rm -f /tmp/spec_check.$$; fail "tools/shell/spec_check.sh fails: the spec tools' standalone project can't be built"; }
 tail -1 /tmp/spec_check.$$
