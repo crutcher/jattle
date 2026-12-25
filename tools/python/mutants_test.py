@@ -13,7 +13,7 @@ from unittest import mock
 
 import mutants
 
-from mutants import (all_mutants, changed_crates, classify, code_lines, commit_seed, crate_sources, mutants_of, pick,
+from mutants import (all_mutants, changed_crates, library_dirs, library_of, classify, code_lines, commit_seed, crate_sources, mutants_of, pick,
                      read_known, stale_known)
 
 SOURCE = """\
@@ -134,6 +134,25 @@ class SampleTest(unittest.TestCase):
 
     def test_a_prefix_is_not_a_directory(self):
         self.assertEqual(changed_crates(["crates/math/natural/src/lib.rt", "crates/math/nat"], self.DIRS), [])
+
+    def test_a_nested_library_takes_its_own_files(self):
+        # #1709: a change under crates/verne/syntax/matchers is syntax_matchers', not syntax's, once the
+        # nested library is in the map; the rest of syntax is still syntax's.
+        dirs = {"syntax": pathlib.PurePosixPath("crates/verne/syntax"),
+                "syntax_matchers": pathlib.PurePosixPath("crates/verne/syntax/matchers")}
+        self.assertEqual(changed_crates(["crates/verne/syntax/matchers/src/lib.rt"], dirs), ["syntax_matchers"])
+        self.assertEqual(changed_crates(["crates/verne/syntax/src/lib.rt"], dirs), ["syntax"])
+        self.assertEqual(changed_crates(["tests/mutants/syntax_matchers.txt"], dirs), ["syntax_matchers"])
+        # Without it (no recorded run yet), the crate around it takes the change.
+        self.assertEqual(changed_crates(["crates/verne/syntax/matchers/src/lib.rt"], {"syntax": dirs["syntax"]}), ["syntax"])
+
+    def test_a_nested_library_is_found_by_name_or_path(self):
+        dirs = library_dirs()
+        self.assertEqual(str(dirs["syntax_matchers"]), "crates/verne/syntax/matchers")
+        self.assertEqual(library_of("crates/verne/syntax/matchers/", dirs), "syntax_matchers")
+        self.assertEqual(library_of("nat", dirs), "nat")
+        # A name that several packages share (`laws`) names none of them.
+        self.assertNotIn("laws", dirs)
 
     def test_the_seed_is_the_commits(self):
         self.assertEqual(commit_seed("cba0d8e8" + "0" * 32), 0xcba0d8e8)
