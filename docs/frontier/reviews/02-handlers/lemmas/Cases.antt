@@ -1,0 +1,93 @@
+-- Programs in the shape 1.14.0-rc1 lowers `try` to, run by both evaluators (#1637). Each is a file of
+-- `../julia`, whose README has what Julia prints: a number said here stands for a line there.
+from Prim.Native.Nat use ℕ, suc
+from std.List use List, [], ◌∷◌, reverse
+from std.Path use refl, ◌≡◌
+from Rattle.handlers.specs use
+    err, stack_overflow, unsupported, say, say_ssa, latestworld, goto, call, ret, throw, enter, leave,
+    pop_exception, the_exception, rethrow, to_ssa, to_global, Machine, Process, Catchable, Result, ok, thrown, out_of_fuel,
+    Program, Code, runner, run_with, going, stopped, s_go, at_code, start, out_of_calls
+
+-- How a run ends, what it said, how many exceptions are left on the stack, and its world.
+abbrev pub Seen : Type 0
+Seen = Result × List ℕ × ℕ × ℕ
+
+pub depth_of : List Catchable → ℕ
+depth_of [] = 0
+depth_of (e ∷ es) = suc (depth_of es)
+
+abbrev pub seen : Result → Machine → Seen
+seen r m = (out_of_calls r, reverse (Process.trace (Machine.process m)), depth_of (Process.excs (Machine.process m)), Machine.world m)
+
+abbrev pub recursion : Program → Code → Seen
+recursion p c = let r = run_with (runner p 5) p c 40 0 start in seen r.0 r.1
+
+abbrev pub machine : Program → Seen
+machine p = elim (s_go 400 5 p (at_code 0 0 40 start)) [
+  | going s ↦ (out_of_fuel, [], 99, 99)
+  | stopped r m ↦ seen r m
+]
+
+abbrev pub Both : Code → List Code → Seen → Type 0
+Both c bs s = (recursion (c ∷ bs) c ≡ s) × (machine (c ∷ bs) ≡ s)
+
+-- `deep.jl`: thrown two calls down, caught at the top, which goes on.
+pub deep : Both
+  [ enter 4, call 1 (to_ssa 1), leave 1, goto 6, say 1, pop_exception 0, say 2, ret 0 ]
+  [ [ call 2 (to_ssa 0), ret 8 ], [ throw (err 1) ] ]
+  (ok 0, [ 1, 2 ], 0, 0)
+unfolding runner depth_of
+deep = (refl, refl)
+
+-- `finally.jl`: `finally` is a catch block that ends in `rethrow()`, and a second copy for the way out.
+pub finally_order : Both
+  [ enter 4, call 1 (to_ssa 1), leave 1, goto 6, say 3, pop_exception 0, ret 0 ]
+  [ [ enter 5, say 1, throw (err 1), leave 1, goto 8, say 2, rethrow, pop_exception 0, say 2, ret 0 ] ]
+  (ok 0, [ 1, 2, 3 ], 0, 0)
+unfolding runner depth_of
+finally_order = (refl, refl)
+
+-- `caused_by.jl`: a throw in a catch block leaves the `try`; the first exception is still on the stack.
+pub caused_by : Both
+  [ enter 4, throw (err 1), leave 1, goto 7, say 5, throw (err 2), pop_exception 0, ret 0 ] []
+  (thrown (err 2), [ 5 ], 1, 0)
+unfolding runner depth_of
+caused_by = (refl, refl)
+
+-- `rethrow.jl`: the same exception again, not a second one: nothing is "caused by".
+pub rethrown : Both [ enter 4, throw (err 1), leave 1, goto 6, rethrow, pop_exception 0, ret 0 ] [] (thrown (err 1), [], 0, 0)
+unfolding runner depth_of
+rethrown = (refl, refl)
+
+-- `store.jl`: the callee returned, and the store of its value throws in the caller, inside its `try`.
+pub store_throws : Both
+  [ enter 4, call 1 to_global, leave 1, goto 6, say 1, pop_exception 0, ret 0 ] [ [ ret 0 ] ] (ok 0, [ 1 ], 0, 0)
+unfolding runner depth_of
+store_throws = (refl, refl)
+
+-- `world.jl`: a catch goes back to the world of its `enter`; `:leave` keeps the world.
+pub world_caught : Both [ enter 5, latestworld, throw (err 1), leave 1, ret 0, pop_exception 0, ret 0 ] [] (ok 0, [], 0, 0)
+unfolding runner depth_of
+world_caught = (refl, refl)
+
+pub world_left : Both [ enter 4, latestworld, leave 1, ret 0, pop_exception 0, ret 0 ] [] (ok 0, [], 0, 1)
+unfolding runner depth_of
+world_left = (refl, refl)
+
+-- `leave_two.jl`: `break` out of two `try`s closes both, so a later throw meets neither.
+pub leave_two : Both [ enter 6, enter 5, leave 2, throw (err 3), ret 0, say 1, say 2, ret 0 ] [] (thrown (err 3), [], 0, 0)
+unfolding runner depth_of
+leave_two = (refl, refl)
+
+-- The limits, each met inside a `try` whose catch would say 5.
+pub unsupported_uncaught : Both [ enter 2, throw unsupported, say 5, ret 0 ] [] (thrown unsupported, [], 0, 0)
+unfolding runner depth_of
+unsupported_uncaught = (refl, refl)
+
+pub depth_uncaught : Both [ enter 3, call 1 (to_ssa 1), ret 0, say 5, ret 0 ] [ [ call 1 (to_ssa 0), ret 0 ] ] (thrown stack_overflow, [], 0, 0)
+unfolding runner depth_of
+depth_uncaught = (refl, refl)
+
+pub fuel_uncaught : Both [ enter 3, call 1 (to_ssa 1), ret 0, say 5, ret 0 ] [ [ goto 0 ] ] (out_of_fuel, [], 0, 0)
+unfolding runner depth_of
+fuel_uncaught = (refl, refl)

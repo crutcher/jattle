@@ -1,0 +1,332 @@
+-- A small model of `try`/`catch` on two evaluators over one step (#1637, RFC 02). It keeps the shape of
+-- `crates/verne/eval/specs/EvalIr.antt` and its names; the page is docs/frontier/rfcs/02-handlers.md.
+--
+-- - `s_step`: one statement of the running activation. Handlers and the exception stack are data in it.
+-- - `catch_in`: what an activation does with a throw. The only place that asks `catchable`.
+-- - `run_with`, `runner`: the recursion. A throw is looked at once in each level it passes through.
+-- - `move`: the machine. `unwind` pops callers until `catch_in` takes the throw.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?, drop
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub mod Lemmas
+
+-- ---- Exceptions
+
+-- `err n` stands for every exception of Julia's. The other three are Verne's limits.
+pub data Exc : Type 0 where
+  err : ℕ → Exc
+  stack_overflow : Exc
+  unsupported : Exc
+  exhausted : Exc
+
+abbrev pub catchable : Exc → Bool
+catchable (err n) = true
+catchable stack_overflow = false
+catchable unsupported = false
+catchable exhausted = false
+
+-- What the exception stack holds: a limit can't be put there.
+abbrev pub Catchable : Type 0
+Catchable = (e : Exc) × (catchable e ≡ true)
+
+abbrev pub as_catchable : Exc → Option Catchable
+as_catchable (err n) = some (err n, refl)
+as_catchable stack_overflow = none
+as_catchable unsupported = none
+as_catchable exhausted = none
+
+-- ---- Code: what 1.14 lowers `try` to, and enough besides to see it work
+
+-- Where a callee's value goes: statement `i`'s value, or a global, whose store may throw in the caller.
+pub data Dest : Type 0 where
+  to_ssa : ℕ → Dest
+  to_global : Dest
+
+pub data Stmt : Type 0 where
+  say : ℕ → Stmt            -- an effect: a number in the trace
+  say_ssa : ℕ → Stmt        -- the same, of statement `i`'s value
+  latestworld : Stmt
+  goto : ℕ → Stmt
+  call : ℕ → Dest → Stmt    -- method body `b`
+  ret : ℕ → Stmt
+  throw : Exc → Stmt
+  enter : ℕ → Stmt          -- `EnterNode(l)`; its value is the exception stack's depth
+  leave : ℕ → Stmt          -- `:leave` of `n` enter statements
+  pop_exception : ℕ → Stmt  -- `:pop_exception(%i)`
+  the_exception : Stmt
+  rethrow : Stmt            -- Base's function, a builtin here
+
+abbrev pub Code : Type 0
+Code = List Stmt
+
+-- ---- The running activation
+
+-- An open `try`: its catch block, and the world to go back to there.
+pub record Handler : Type 0 where
+  pub target : ℕ
+  pub world : ℕ
+
+-- A frame: each statement's value, and its open handlers, the innermost first.
+pub record Frame : Type 0 where
+  pub values : ℕ → ℕ
+  pub handlers : List Handler
+
+-- What a callee hands back however it ends: the trace (newest first), the exception stack (top first), a
+-- global's value and the newest world.
+pub record Process : Type 0 where
+  pub trace : List ℕ
+  pub excs : List Catchable
+  pub global : ℕ
+  pub newest : ℕ
+
+pub record Machine : Type 0 where
+  pub frame : Frame
+  pub process : Process
+  pub world : ℕ
+
+abbrev pub put_value : ℕ → ℕ → Machine → Machine
+put_value i v m = record m { frame = record { values = λ j. cond (eqb i j) v (Frame.values (Machine.frame m) j); handlers = Frame.handlers (Machine.frame m) } }
+
+abbrev pub with_handlers : List Handler → Machine → Machine
+with_handlers hs m = record m { frame = record { values = Frame.values (Machine.frame m); handlers = hs } }
+
+abbrev pub with_process : Process → Machine → Machine
+with_process p m = record { frame = Machine.frame m; process = p; world = Machine.world m }
+
+abbrev pub with_excs : List Catchable → Process → Process
+with_excs es p = record { trace = Process.trace p; excs = es; global = Process.global p; newest = Process.newest p }
+
+abbrev pub emit : ℕ → Machine → Machine
+emit n m = let p = Machine.process m in
+  with_process (record { trace = n ∷ Process.trace p; excs = Process.excs p; global = Process.global p; newest = Process.newest p }) m
+
+-- A callee's first machine: a new frame with no handler, in its caller's process and world.
+abbrev pub entered : Machine → Machine
+entered m = record { frame = record { values = λ j. 0; handlers = [] }; process = Machine.process m; world = Machine.world m }
+
+-- ---- One step, shared by the two
+
+pub data Control : Type 0 where
+  next : Control
+  jump : ℕ → Control
+  returned : ℕ → Control
+  s_call : ℕ → Dest → Control
+
+pub data Step : Type 0 where
+  done : Control → Step
+  stop : Exc → Step
+
+abbrev pub code_of : Exc → ℕ
+code_of (err n) = n
+code_of other = 0
+
+-- A value put where it goes. The global takes no 0: that store throws, as one refused by its type.
+abbrev pub deliver : Dest → ℕ → Machine → Step × Machine
+deliver (to_ssa i) v m = (done next, put_value i v m)
+deliver to_global zero m = (stop (err 99), m)
+deliver to_global (suc v) m = let p = Machine.process m in
+  (done next, with_process (record { trace = Process.trace p; excs = Process.excs p; global = suc v; newest = Process.newest p }) m)
+
+-- Statement `i`, `st`.
+abbrev pub s_step : ℕ → Stmt → Machine → Step × Machine
+s_step i (say n) m = (done next, emit n m)
+s_step i (say_ssa j) m = (done next, emit (Frame.values (Machine.frame m) j) m)
+s_step i latestworld m = let p = Machine.process m in
+  (done next, record { frame = Machine.frame m; world = suc (Process.newest p);
+    process = record { trace = Process.trace p; excs = Process.excs p; global = Process.global p; newest = suc (Process.newest p) } })
+s_step i (goto l) m = (done (jump l), m)
+s_step i (call b d) m = (done (s_call b d), m)
+s_step i (ret v) m = (done (returned v), m)
+s_step i (throw y) m = (stop y, m)
+s_step i (enter l) m =
+  (done next, put_value i (length (Process.excs (Machine.process m)))
+    (with_handlers (record { target = l; world = Machine.world m } ∷ Frame.handlers (Machine.frame m)) m))
+s_step i (leave n) m = (done next, with_handlers (drop n (Frame.handlers (Machine.frame m))) m)
+s_step i (pop_exception j) m = let es = Process.excs (Machine.process m) in
+  (done next, with_process (with_excs (drop (length es - Frame.values (Machine.frame m) j) es) (Machine.process m)) m)
+s_step i the_exception m = elim (Process.excs (Machine.process m)) [
+  | [] ↦ (stop unsupported, m)
+  | e ∷ es ↦ (done next, put_value i (code_of e.0) m)
+]
+-- The exception in flight isn't on the stack: `rethrow` takes it off, and the catch puts it back.
+s_step i rethrow m = elim (Process.excs (Machine.process m)) [
+  | [] ↦ (stop (err 98), m)
+  | e ∷ es ↦ (stop e.0, with_process (with_excs es (Machine.process m)) m)
+]
+
+-- **What an activation does with a throw:** its innermost handler takes it, if it is one of Julia's. The
+-- handler is closed, the exception is on the stack, the world is the `enter`'s, and it goes on at the
+-- catch block. None: the throw leaves the activation.
+abbrev pub catch_in : Exc → Machine → Option (ℕ × Machine)
+catch_in y m = elim (as_catchable y) [
+  | none ↦ none
+  | some c ↦ elim (Frame.handlers (Machine.frame m)) [
+      | [] ↦ none
+      | h ∷ hs ↦ some (Handler.target h,
+          record { frame = record { values = Frame.values (Machine.frame m); handlers = hs };
+                   process = with_excs (c ∷ Process.excs (Machine.process m)) (Machine.process m);
+                   world = Handler.world h })
+    ]
+]
+
+pub data Result : Type 0 where
+  ok : ℕ → Result
+  thrown : Exc → Result
+  out_of_fuel : Result
+
+-- A program: `b`'s body is the `b`th, and it starts at statement 0 of body 0.
+abbrev pub Program : Type 0
+Program = List Code
+
+-- ---- The recursion
+
+-- A callee's end, in its caller: its value delivered, or its exception, thrown there again.
+abbrev pub returned_from : Dest → Result × Machine → Machine → Step × Machine
+returned_from d r m = elim r.0 [
+  | ok v ↦ deliver d v (with_process (Machine.process r.1) m)
+  | thrown y ↦ (stop y, with_process (Machine.process r.1) m)
+  | out_of_fuel ↦ (stop exhausted, with_process (Machine.process r.1) m)
+]
+
+abbrev pub run_call : (Code → Machine → Result × Machine) → Program → ℕ → Dest → Machine → Step × Machine
+run_call r p b d m = elim (get_elem? p b) [
+  | none ↦ (stop unsupported, m)
+  | some c ↦ returned_from d (r c (entered m)) m
+]
+
+-- A step, with a call run to its end by `r`.
+abbrev pub full_step : (Code → Machine → Result × Machine) → Program → Step × Machine → Step × Machine
+full_step r p s = elim s.0 [
+  | stop y ↦ (stop y, s.1)
+  | done k ↦ elim k [
+      | next ↦ (done next, s.1)
+      | jump l ↦ (done (jump l), s.1)
+      | returned v ↦ (done (returned v), s.1)
+      | s_call b d ↦ run_call r p b d s.1
+    ]
+]
+
+-- A step's control, followed by `rest` in the same activation. A throw is caught here or leaves.
+abbrev pub go_on : (ℕ → Machine → Result × Machine) → ℕ → Step × Machine → Result × Machine
+go_on rest i s = elim s.0 [
+  | done k ↦ elim k [
+      | next ↦ rest (suc i) s.1
+      | jump l ↦ rest l s.1
+      | returned v ↦ (ok v, s.1)
+      | s_call b d ↦ (thrown unsupported, s.1)
+    ]
+  | stop y ↦ elim (catch_in y s.1) [ | none ↦ (thrown y, s.1) | some h ↦ rest h.0 h.1 ]
+]
+
+abbrev pub run_with : (ℕ → Code → Machine → Result × Machine) → Program → Code → ℕ → ℕ → Machine → Result × Machine
+run_with r p c zero i m = (out_of_fuel, m)
+run_with r p c (suc f) i m = elim (get_elem? c i) [
+  | none ↦ go_on (run_with r p c f) i (stop unsupported, m)
+  | some st ↦ go_on (run_with r p c f) i (full_step (r f) p (s_step i st m))
+]
+
+-- A body, `k` calls deep at most.
+unfoldable pub runner : Program → ℕ → ℕ → Code → Machine → Result × Machine
+runner p zero f c m = (thrown stack_overflow, m)
+runner p (suc k) f c m = run_with (runner p k) p c f 0 m
+
+-- ---- The machine
+
+pub record Suspended : Type 0 where
+  pub code : ℕ
+  pub pc : ℕ
+  pub fuel : ℕ
+  pub frame : Frame
+  pub world : ℕ
+  pub dest : Dest
+
+-- The callers wait innermost first here (last on `main`).
+pub record State : Type 0 where
+  pub code : ℕ
+  pub pc : ℕ
+  pub fuel : ℕ
+  pub m : Machine
+  pub callers : List Suspended
+
+pub data Moved : Type 0 where
+  going : State → Moved
+  stopped : Result → Machine → Moved
+
+abbrev pub resumed : Suspended → Machine → Machine
+resumed c m = record { frame = Suspended.frame c; process = Machine.process m; world = Suspended.world c }
+
+-- **The unwinding:** callers popped until one catches. No fuel is spent.
+abbrev pub unwind : Exc → List Suspended → Machine → Moved
+unwind y [] m = stopped (thrown y) m
+unwind y (c ∷ cs) m = elim (catch_in y (resumed c m)) [
+  | none ↦ unwind y cs (resumed c m)
+  | some h ↦ going (record { code = Suspended.code c; pc = h.0; fuel = Suspended.fuel c; m = h.1; callers = cs })
+]
+
+-- A throw in the running activation (code `k`, `f` fuel left). Every exception goes this way, limits too:
+-- so a move above other callers is the same move (`move-above`).
+abbrev pub raised : Exc → ℕ → ℕ → List Suspended → Machine → Moved
+raised y k f cs m = elim (catch_in y m) [
+  | none ↦ unwind y cs m
+  | some h ↦ going (record { code = k; pc = h.0; fuel = f; m = h.1; callers = cs })
+]
+
+abbrev pub returned_to : ℕ → List Suspended → Machine → Moved
+returned_to v [] m = stopped (ok v) m
+returned_to v (c ∷ cs) m = let d = deliver (Suspended.dest c) v (resumed c m) in elim d.0 [
+  | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; fuel = Suspended.fuel c; m = d.1; callers = cs })
+  | stop y ↦ raised y (Suspended.code c) (Suspended.fuel c) cs d.1
+]
+
+abbrev pub suspend : ℕ → ℕ → ℕ → Machine → Dest → Suspended
+suspend k i f m d = record { code = k; pc = suc i; fuel = f; frame = Machine.frame m; world = Machine.world m; dest = d }
+
+abbrev pub moved : ℕ → Program → ℕ → ℕ → ℕ → List Suspended → Control → Machine → Moved
+moved lim p k i f cs next m = going (record { code = k; pc = suc i; fuel = f; m = m; callers = cs })
+moved lim p k i f cs (jump l) m = going (record { code = k; pc = l; fuel = f; m = m; callers = cs })
+moved lim p k i f cs (returned v) m = returned_to v cs m
+moved lim p k i f cs (s_call b d) m = elim (get_elem? p b) [
+  | none ↦ raised unsupported k f cs m
+  | some c ↦ cond (ltb (length cs) lim)
+      (going (record { code = b; pc = 0; fuel = f; m = entered m; callers = suspend k i f m d ∷ cs }))
+      (raised stack_overflow k f cs m)
+]
+
+abbrev pub move : ℕ → Program → State → Moved
+move lim p s = elim (State.fuel s) [
+  | zero ↦ stopped out_of_fuel (State.m s)
+  | suc f ↦ elim (get_elem? p (State.code s)) [
+      | none ↦ raised unsupported (State.code s) f (State.callers s) (State.m s)
+      | some c ↦ elim (get_elem? c (State.pc s)) [
+          | none ↦ raised unsupported (State.code s) f (State.callers s) (State.m s)
+          | some st ↦ let r = s_step (State.pc s) st (State.m s) in elim r.0 [
+              | done k ↦ moved lim p (State.code s) (State.pc s) f (State.callers s) k r.1
+              | stop y ↦ raised y (State.code s) f (State.callers s) r.1
+            ]
+        ]
+    ]
+]
+
+-- `n` moves at most.
+abbrev pub s_go : ℕ → ℕ → Program → State → Moved
+s_go zero lim p s = going s
+s_go (suc n) lim p s = elim (move lim p s) [ | going s2 ↦ s_go n lim p s2 | stopped r m ↦ stopped r m ]
+
+-- ---- Roots
+
+abbrev pub start : Machine
+start = record { frame = record { values = λ j. 0; handlers = [] };
+                 process = record { trace = []; excs = []; global = 0; newest = 0 }; world = 0 }
+
+abbrev pub at_code : ℕ → ℕ → ℕ → Machine → State
+at_code k i f m = record { code = k; pc = i; fuel = f; m = m; callers = [] }
+
+-- An `exhausted` that came up through callers is the run's end, out of fuel (as on `main`).
+abbrev pub out_of_calls : Result → Result
+out_of_calls (thrown exhausted) = out_of_fuel
+out_of_calls other = other

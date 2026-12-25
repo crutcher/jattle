@@ -1,0 +1,256 @@
+-- The two evaluators of `specs/Lib.antt` agree, with handlers (#1637).
+--
+-- `sim`: a run by the machine ends as the recursion's does, with the same process. The shape is
+-- `crates/verne/eval/lemmas/Agree.antt`'s. New: `raise-reach` (a throw, caught here or not), and `lifted`
+-- unwinds the callers below when a throw leaves a callee.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from native.Bool use ltb
+from native.List use length, get_elem?, lengths
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.handlers.specs use
+    Exc, err, stack_overflow, unsupported, exhausted, Dest, to_ssa, to_global, Code,
+    Machine, with_process, entered, Control, next, jump, returned, s_call, done, stop, deliver, s_step,
+    catch_in, Result, ok, thrown, out_of_fuel, Program, returned_from, run_call, full_step, go_on, run_with, runner, Suspended, State,
+    Moved, going, stopped, resumed, unwind, raised, returned_to, suspend, moved, move, s_go, at_code, out_of_calls
+
+-- ---- Above any stack
+
+abbrev pub above : List Suspended → State → State
+above k s = record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = State.m s; callers = State.callers s ++ k }
+
+-- What a move becomes above `k`. New with handlers: a throw that leaves the bottom activation unwinds `k`.
+abbrev pub lifted : List Suspended → Moved → Moved
+lifted k (going s) = going (above k s)
+lifted k (stopped (ok v) m) = returned_to v k m
+lifted k (stopped (thrown y) m) = unwind y k m
+lifted k (stopped out_of_fuel m) = stopped out_of_fuel m
+
+pub unwind-above : (y : Exc) (cs k : List Suspended) (m : Machine) → unwind y (cs ++ k) m ≡ lifted k (unwind y cs m)
+unwind-above y [] k m = refl
+unwind-above y (c ∷ cs) k m =
+  elim (catch_in y (resumed c m)) as (λ x. catch_in y (resumed c m) ≡ x → unwind y ((c ∷ cs) ++ k) m ≡ lifted k (unwind y (c ∷ cs) m)) [
+    | none ↦ λ e. rw (e) (unwind-above y cs k (resumed c m))
+    | some h ↦ λ e. rw (e) refl
+  ] refl
+
+pub raised-above : (y : Exc) (kc f : ℕ) (cs k : List Suspended) (m : Machine) → raised y kc f (cs ++ k) m ≡ lifted k (raised y kc f cs m)
+raised-above y kc f cs k m =
+  elim (catch_in y m) as (λ x. catch_in y m ≡ x → raised y kc f (cs ++ k) m ≡ lifted k (raised y kc f cs m)) [
+    | none ↦ λ e. rw (e) (unwind-above y cs k m)
+    | some h ↦ λ e. rw (e) refl
+  ] refl
+
+pub returned_to-above : (v : ℕ) (cs k : List Suspended) (m : Machine) → returned_to v (cs ++ k) m ≡ lifted k (returned_to v cs m)
+returned_to-above v [] k m = refl
+returned_to-above v (c ∷ cs) k m =
+  let d = deliver (Suspended.dest c) v (resumed c m) in
+  elim d.0 as (λ x. d.0 ≡ x → returned_to v ((c ∷ cs) ++ k) m ≡ lifted k (returned_to v (c ∷ cs) m)) [
+    | done z ↦ λ e. rw (e) refl
+    | stop y ↦ λ e. rw (e) (raised-above y (Suspended.code c) (Suspended.fuel c) cs k d.1)
+  ] refl
+
+pub moved-above : (lim : ℕ) (p : Program) (kc i f : ℕ) (cs k : List Suspended) (c : Control) (m : Machine)
+    → moved (lim + length k) p kc i f (cs ++ k) c m ≡ lifted k (moved lim p kc i f cs c m)
+moved-above lim p kc i f cs k next m = refl
+moved-above lim p kc i f cs k (jump l) m = refl
+moved-above lim p kc i f cs k (returned v) m = returned_to-above v cs k m
+moved-above lim p kc i f cs k (s_call b d) m =
+  let room : ltb (length (cs ++ k)) (lim + length k) ≡ ltb (length cs) lim = grind (lengths) in
+  elim (get_elem? p b) as (λ o. get_elem? p b ≡ o → moved (lim + length k) p kc i f (cs ++ k) (s_call b d) m ≡ lifted k (moved lim p kc i f cs (s_call b d) m)) [
+    | none ↦ λ e. rw (e) (raised-above unsupported kc f cs k m)
+    | some c2 ↦ λ e. elim (ltb (length cs) lim) as (λ x. ltb (length cs) lim ≡ x → moved (lim + length k) p kc i f (cs ++ k) (s_call b d) m ≡ lifted k (moved lim p kc i f cs (s_call b d) m)) [
+        | true ↦ λ t. rw (e, room, t) refl
+        | false ↦ λ t. rw (e, room, t) (raised-above stack_overflow kc f cs k m)
+      ] refl
+  ] refl
+
+-- **One move above any stack** is the same move, with `length k` more room, its end `lifted`.
+pub move-above : (lim : ℕ) (p : Program) (k : List Suspended) (s : State) → move (lim + length k) p (above k s) ≡ lifted k (move lim p s)
+move-above lim p k s =
+  elim (State.fuel s) as (λ x. State.fuel s ≡ x → move (lim + length k) p (above k s) ≡ lifted k (move lim p s)) [
+    | zero ↦ λ ef. rw (ef) refl
+    | suc f ↦ λ ef. elim (get_elem? p (State.code s)) as (λ x. get_elem? p (State.code s) ≡ x → move (lim + length k) p (above k s) ≡ lifted k (move lim p s)) [
+        | none ↦ λ ec. rw (ef, ec) (raised-above unsupported (State.code s) f (State.callers s) k (State.m s))
+        | some c ↦ λ ec. elim (get_elem? c (State.pc s)) as (λ x. get_elem? c (State.pc s) ≡ x → move (lim + length k) p (above k s) ≡ lifted k (move lim p s)) [
+            | none ↦ λ es. rw (ef, ec, es) (raised-above unsupported (State.code s) f (State.callers s) k (State.m s))
+            | some st ↦ λ es.
+                let r = s_step (State.pc s) st (State.m s) in
+                elim r.0 as (λ x. r.0 ≡ x → move (lim + length k) p (above k s) ≡ lifted k (move lim p s)) [
+                  | done z ↦ λ er. rw (ef, ec, es, er) (moved-above lim p (State.code s) (State.pc s) f (State.callers s) k z r.1)
+                  | stop y ↦ λ er. rw (ef, ec, es, er) (raised-above y (State.code s) f (State.callers s) k r.1)
+                ] refl
+          ] refl
+      ] refl
+  ] refl
+
+pub s_go-above : (n lim : ℕ) (p : Program) (k : List Suspended) (s s2 : State)
+    → s_go n lim p s ≡ going s2 → s_go n (lim + length k) p (above k s) ≡ going (above k s2)
+s_go-above zero lim p k s s2 h = let same : s ≡ s2 = cc (h) in ap (λ x. going (above k x)) same
+s_go-above (suc n) lim p k s s2 h =
+  elim (move lim p s) as (λ x. move lim p s ≡ x → s_go (suc n) (lim + length k) p (above k s) ≡ going (above k s2)) [
+    | going s3 ↦ λ e. rw (move-above lim p k s, e) (s_go-above n lim p k s3 s2 (grind (e, h)))
+    | stopped r m ↦ λ e. absurd (cc (e, h))
+  ] refl
+
+-- ---- Runs to an end
+
+abbrev pub Ends : ℕ → Program → State → Result → Machine → Type 0
+Ends lim p s r m = (n : ℕ) × (s2 : State) × (s_go n lim p s ≡ going s2) × (move lim p s2 ≡ stopped r m)
+
+ends-step : (lim : ℕ) (p : Program) (s s2 : State) (r : Result) (m : Machine) → move lim p s ≡ going s2 → Ends lim p s2 r m → Ends lim p s r m
+ends-step lim p s s2 r m e h = (suc h.0, h.1, rw (e) h.2, h.3)
+
+ends-walk : (n lim : ℕ) (p : Program) (s s2 : State) (r : Result) (m : Machine) → s_go n lim p s ≡ going s2 → Ends lim p s2 r m → Ends lim p s r m
+ends-walk zero lim p s s2 r m w h = let same : s ≡ s2 = cc (w) in subst (λ x. Ends lim p x r m) (sym same) h
+ends-walk (suc n) lim p s s2 r m w h =
+  elim (move lim p s) as (λ x. move lim p s ≡ x → Ends lim p s r m) [
+    | going s3 ↦ λ e. ends-step lim p s s3 r m e (ends-walk n lim p s3 s2 r m (grind (e, w)) h)
+    | stopped r2 m2 ↦ λ e. absurd (cc (e, w))
+  ] refl
+
+-- ---- The simulation
+
+-- How the machine's end agrees with the recursion's: the result up to `out_of_calls`, the same process.
+abbrev pub Agrees : Result × Machine → Result → Machine → Type 0
+Agrees R r m = (out_of_calls r ≡ out_of_calls R.0) × (Machine.process m ≡ Machine.process R.1)
+
+-- `x`, run on, ends as `R` does.
+abbrev pub Reach : ℕ → Program → Moved → Result × Machine → Type 0
+Reach k p (stopped r m) R = Agrees R r m
+Reach k p (going s) R = (r : Result) × (m2 : Machine) × Ends k p s r m2 × Agrees R r m2
+
+reach-move : (k : ℕ) (p : Program) (s : State) (x : Moved) (R : Result × Machine) → move k p s ≡ x → Reach k p x R → Reach k p (going s) R
+reach-move k p s (stopped r m) R e h = (r, m, (0, s, refl, e), h)
+reach-move k p s (going s2) R e h = (h.0, h.1, ends-step k p s s2 h.0 h.1 e h.2, h.3)
+
+reach-walk : (n k : ℕ) (p : Program) (s s2 : State) (R : Result × Machine) → s_go n k p s ≡ going s2 → Reach k p (going s2) R → Reach k p (going s) R
+reach-walk n k p s s2 R w h = (h.0, h.1, ends-walk n k p s s2 h.0 h.1 w h.2, h.3)
+
+-- Code `kc` (`c`) from `i` with `f` fuel: the machine with room for `k` ends as the recursion at `k` levels.
+abbrev pub SimAt : ℕ → ℕ → Program → Type 0
+SimAt k f p = (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) → get_elem? p kc ≡ some c
+  → Reach k p (going (at_code kc i f m)) (run_with (runner p k) p c f i m)
+
+-- **A throw, the same on both:** caught here, both go on at the catch block; else both end with it.
+raise-reach : (k f : ℕ) (p : Program) (kc : ℕ) (c : Code) (i : ℕ) (rest : SimAt k f p) (hc : get_elem? p kc ≡ some c) (y : Exc) (m : Machine)
+    → Reach k p (raised y kc f [] m) (go_on (run_with (runner p k) p c f) i (stop y, m))
+raise-reach k f p kc c i rest hc y m =
+  elim (catch_in y m) as (λ x. catch_in y m ≡ x → Reach k p (raised y kc f [] m) (go_on (run_with (runner p k) p c f) i (stop y, m))) [
+    | none ↦ λ e. rw (e) (refl, refl)
+    | some h ↦ λ e. rw (e) (rest kc c h.0 h.1 hc)
+  ] refl
+
+deliver-next : (d : Dest) (v : ℕ) (m : Machine) (z : Control) → (deliver d v m).0 ≡ done z → z ≡ next
+deliver-next (to_ssa i) v m z e = cc (e)
+deliver-next to_global zero m z e = absurd (cc (e))
+deliver-next to_global (suc v) m z e = cc (e)
+
+-- A callee's value, delivered in its caller: it goes on, or the store throws there.
+value-reach : (k f : ℕ) (p : Program) (kc : ℕ) (c : Code) (i : ℕ) (rest : SimAt k f p) (hc : get_elem? p kc ≡ some c) (d : Dest) (m1 : Machine)
+    (v : ℕ) (m2 : Machine)
+    → Reach k p (returned_to v (suspend kc i f m1 d ∷ []) m2) (go_on (run_with (runner p k) p c f) i (deliver d v (with_process (Machine.process m2) m1)))
+value-reach k f p kc c i rest hc d m1 v m2 =
+  let s = deliver d v (with_process (Machine.process m2) m1) in
+  elim s.0 as (λ x. s.0 ≡ x → Reach k p (returned_to v (suspend kc i f m1 d ∷ []) m2) (go_on (run_with (runner p k) p c f) i s)) [
+    | done z ↦ λ e. let nx : s.0 ≡ done next = e ∙ ap (λ x. done x) (deliver-next d v (with_process (Machine.process m2) m1) z e) in
+        rw (nx) (rest kc c (suc i) s.1 hc)
+    | stop y ↦ λ e. rw (e) (raise-reach k f p kc c i rest hc y s.1)
+  ] refl
+
+thrown-ok : (y : Exc) (v : ℕ) → out_of_calls (thrown y) ≡ ok v → ⊥
+thrown-ok (err a) v e = absurd (cc (e))
+thrown-ok stack_overflow v e = absurd (cc (e))
+thrown-ok unsupported v e = absurd (cc (e))
+thrown-ok exhausted v e = absurd (cc (e))
+
+-- A callee's end, in its caller: what the machine does is what the recursion does.
+end-same : (k f : ℕ) (p : Program) (kc : ℕ) (c : Code) (i : ℕ) (rest : SimAt k f p) (hc : get_elem? p kc ≡ some c) (d : Dest) (m1 : Machine)
+    (R r : Result) (m2 : Machine) → out_of_calls r ≡ out_of_calls R
+    → Reach k p (lifted (suspend kc i f m1 d ∷ []) (stopped r m2)) (go_on (run_with (runner p k) p c f) i (returned_from d (R, m2) m1))
+end-same k f p kc c i rest hc d m1 (ok v) (ok w) m2 e =
+  let vw : w ≡ v = cc (e) in
+  subst (λ x. Reach k p (returned_to x (suspend kc i f m1 d ∷ []) m2) (go_on (run_with (runner p k) p c f) i (deliver d v (with_process (Machine.process m2) m1)))) (sym vw)
+    (value-reach k f p kc c i rest hc d m1 v m2)
+end-same k f p kc c i rest hc d m1 (thrown (err a)) (thrown (err b)) m2 e =
+  let ab : b ≡ a = cc (e) in
+  subst (λ x. Reach k p (raised (err x) kc f [] (with_process (Machine.process m2) m1)) (go_on (run_with (runner p k) p c f) i (stop (err a), with_process (Machine.process m2) m1))) (sym ab)
+    (raise-reach k f p kc c i rest hc (err a) (with_process (Machine.process m2) m1))
+end-same k f p kc c i rest hc d m1 (thrown stack_overflow) (thrown stack_overflow) m2 e = raise-reach k f p kc c i rest hc stack_overflow (with_process (Machine.process m2) m1)
+end-same k f p kc c i rest hc d m1 (thrown unsupported) (thrown unsupported) m2 e = raise-reach k f p kc c i rest hc unsupported (with_process (Machine.process m2) m1)
+end-same k f p kc c i rest hc d m1 (thrown exhausted) (thrown exhausted) m2 e = (refl, refl)
+end-same k f p kc c i rest hc d m1 (thrown exhausted) out_of_fuel m2 e = (refl, refl)
+end-same k f p kc c i rest hc d m1 out_of_fuel (thrown exhausted) m2 e = (refl, refl)
+end-same k f p kc c i rest hc d m1 out_of_fuel out_of_fuel m2 e = (refl, refl)
+end-same k f p kc c i rest hc d m1 (ok v) (thrown y) m2 e = absurd (thrown-ok y v e)
+end-same k f p kc c i rest hc d m1 (thrown y) (ok w) m2 e = absurd (thrown-ok y w (sym e))
+end-same k f p kc c i rest hc d m1 R r m2 e = absurd (cc (e))
+
+end-reach : (k f : ℕ) (p : Program) (kc : ℕ) (c : Code) (i : ℕ) (rest : SimAt k f p) (hc : get_elem? p kc ≡ some c) (d : Dest) (m1 : Machine)
+    (R : Result × Machine) (r : Result) (m2 : Machine) → Agrees R r m2
+    → Reach k p (lifted (suspend kc i f m1 d ∷ []) (stopped r m2)) (go_on (run_with (runner p k) p c f) i (returned_from d R m1))
+end-reach k f p kc c i rest hc d m1 R r m2 a =
+  subst (λ q. Reach k p (lifted (suspend kc i f m1 d ∷ []) (stopped r m2))
+      (go_on (run_with (runner p k) p c f) i (returned_from d (R.0, record { frame = Machine.frame R.1; process = q; world = Machine.world R.1 }) m1)))
+    a.1 (end-same k f p kc c i rest hc d m1 R.0 r m2 a.0)
+
+call-reach : (k f : ℕ) (p : Program) (ih : (k2 : ℕ) → k ≡ suc k2 → SimAt k2 f p) (rest : SimAt k f p) (kc : ℕ) (c : Code) (i : ℕ) (hc : get_elem? p kc ≡ some c)
+    (b : ℕ) (d : Dest) (m1 : Machine)
+    → Reach k p (moved k p kc i f [] (s_call b d) m1) (go_on (run_with (runner p k) p c f) i (run_call (runner p k f) p b d m1))
+unfolding runner
+call-reach zero f p ih rest kc c i hc b d m1 =
+  elim (get_elem? p b) as (λ x. get_elem? p b ≡ x → Reach zero p (moved zero p kc i f [] (s_call b d) m1) (go_on (run_with (runner p zero) p c f) i (run_call (runner p zero f) p b d m1))) [
+    | none ↦ λ e. rw (e) (raise-reach zero f p kc c i rest hc unsupported m1)
+    | some c2 ↦ λ e. rw (e) (raise-reach zero f p kc c i rest hc stack_overflow m1)
+  ] refl
+call-reach (suc k2) f p ih rest kc c i hc b d m1 =
+  elim (get_elem? p b) as (λ x. get_elem? p b ≡ x → Reach (suc k2) p (moved (suc k2) p kc i f [] (s_call b d) m1) (go_on (run_with (runner p (suc k2)) p c f) i (run_call (runner p (suc k2) f) p b d m1))) [
+    | none ↦ λ e. rw (e) (raise-reach (suc k2) f p kc c i rest hc unsupported m1)
+    | some c2 ↦ λ e.
+        let sus = suspend kc i f m1 d in
+        let s0 = at_code b 0 f (entered m1) in
+        let rc = run_with (runner p k2) p c2 f 0 (entered m1) in
+        let R = go_on (run_with (runner p (suc k2)) p c f) i (returned_from d rc m1) in
+        let callee = ih k2 refl b c2 0 (entered m1) e in
+        let en = callee.2 in
+        let lk : k2 + length (sus ∷ []) ≡ suc k2 = grind (lengths) in
+        let walk : s_go en.0 (suc k2) p (above (sus ∷ []) s0) ≡ going (above (sus ∷ []) en.1) =
+          subst (λ l. s_go en.0 l p (above (sus ∷ []) s0) ≡ going (above (sus ∷ []) en.1)) lk (s_go-above en.0 k2 p (sus ∷ []) s0 en.1 en.2) in
+        let last : move (suc k2) p (above (sus ∷ []) en.1) ≡ lifted (sus ∷ []) (stopped callee.0 callee.1) =
+          subst (λ l. move l p (above (sus ∷ []) en.1) ≡ lifted (sus ∷ []) (stopped callee.0 callee.1)) lk
+            (move-above k2 p (sus ∷ []) en.1 ∙ ap (λ x. lifted (sus ∷ []) x) en.3) in
+        let room : ltb 0 (suc k2) ≡ true = grind in
+        rw (e, room) (reach-walk en.0 (suc k2) p (above (sus ∷ []) s0) (above (sus ∷ []) en.1) R walk
+          (reach-move (suc k2) p (above (sus ∷ []) en.1) (lifted (sus ∷ []) (stopped callee.0 callee.1)) R last
+            (end-reach (suc k2) f p kc c i rest hc d m1 rc callee.0 callee.1 callee.3)))
+  ] refl
+
+step-reach : (k f : ℕ) (p : Program) (ih : (k2 : ℕ) → k ≡ suc k2 → SimAt k2 f p) (rest : SimAt k f p) → SimAt k (suc f) p
+step-reach k f p ih rest kc c i m hc =
+  elim (get_elem? c i) as (λ x. get_elem? c i ≡ x → Reach k p (going (at_code kc i (suc f) m)) (run_with (runner p k) p c (suc f) i m)) [
+    | none ↦ λ e. reach-move k p (at_code kc i (suc f) m) (raised unsupported kc f [] m) (run_with (runner p k) p c (suc f) i m) (rw (hc, e) refl) (rw (e) (raise-reach k f p kc c i rest hc unsupported m))
+    | some st ↦ λ e.
+        let r = s_step i st m in
+        elim r.0 as (λ x. r.0 ≡ x → Reach k p (going (at_code kc i (suc f) m)) (run_with (runner p k) p c (suc f) i m)) [
+          | stop y ↦ λ er. reach-move k p (at_code kc i (suc f) m) (raised y kc f [] r.1) (run_with (runner p k) p c (suc f) i m) (rw (hc, e, er) refl) (rw (e, er) (raise-reach k f p kc c i rest hc y r.1))
+          | done z ↦ λ er. reach-move k p (at_code kc i (suc f) m) (moved k p kc i f [] z r.1) (run_with (runner p k) p c (suc f) i m) (rw (hc, e, er) refl)
+              (rw (e, er) (ctl z r.1))
+        ] refl
+  ] refl
+  where
+    ctl : (z : Control) (m1 : Machine) → Reach k p (moved k p kc i f [] z m1) (go_on (run_with (runner p k) p c f) i (full_step (runner p k f) p (done z, m1)))
+    ctl next m1 = rest kc c (suc i) m1 hc
+    ctl (jump l) m1 = rest kc c l m1 hc
+    ctl (returned v) m1 = (refl, refl)
+    ctl (s_call b d) m1 = call-reach k f p ih rest kc c i hc b d m1
+
+sim-fuel : (p : Program) (k : ℕ) (ih : (k2 : ℕ) → k ≡ suc k2 → (f : ℕ) → SimAt k2 f p) (f : ℕ) → SimAt k f p
+sim-fuel p k ih zero kc c i m hc = reach-move k p (at_code kc i zero m) (stopped out_of_fuel m) (out_of_fuel, m) refl (refl, refl)
+sim-fuel p k ih (suc f) kc c i m hc = step-reach k f p (λ k2 e. ih k2 e f) (sim-fuel p k ih f) kc c i m hc
+
+-- **The simulation:** at every depth and fuel.
+pub sim : (p : Program) (k f : ℕ) → SimAt k f p
+sim p zero f = sim-fuel p zero (λ k2 e. absurd (omega (e))) f
+sim p (suc k) f = sim-fuel p (suc k) (λ k2 e f2. subst (λ x. SimAt x f2 p) (omega (e)) (sim p k f2)) f
