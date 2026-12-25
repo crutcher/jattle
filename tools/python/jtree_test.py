@@ -1,10 +1,9 @@
 """Tests of jtree.py (#747): every conformance `.tree` file reads and writes back byte for byte, and
 the leaf kinds, the one-line form and the errors; the printer's rules (#748); and templates (#749)."""
-import random
 import re
+import subprocess
 import unittest
 
-import jtree_check
 from jtree import Leaf, Node, PrintError, TemplateError, TreeError, atom, one_line, read, source, template, tree_lines, write
 from toolkit import ROOT
 
@@ -61,7 +60,7 @@ class FormTest(unittest.TestCase):
 
 
 class SourceTest(unittest.TestCase):
-    """The printer's choices that the round trip against Julia (jtree_check.py) found, one each."""
+    """The printer's choices that the round trip against Julia (jtree_check.ts) found, one each."""
 
     @staticmethod
     def L(t, k="Identifier"):
@@ -163,13 +162,17 @@ class TemplateTest(unittest.TestCase):
         self.assertEqual(t.children[2], Node("call", (Leaf("f", "Identifier"),) + tuple(Leaf(*x) for x in leaves)))
 
     def test_random_trees_read_back(self):
-        """JuliaSyntax's one-line form, kinds and all, is a template with no holes."""
-        gen = jtree_check.Gen(random.Random(1))
-        for _ in range(300):
-            t = gen.program()
-            self.assertEqual(template(one_line(t)).fill(), t)
+        """JuliaSyntax's one-line form, kinds and all, is a template with no holes. The trees are
+        jtree_check.ts's (`--emit`: its generator, seed 1)."""
+        out = subprocess.run(["bun", str(ROOT / "tools" / "typescript" / "src" / "jtree_check.ts"), "--emit", "--count", "300",
+                              "--seed", "1"], capture_output=True, text=True, check=True).stdout
+        trees = out.splitlines()
+        self.assertEqual(len(trees), 300)
+        for line in trees:
+            t = template(line).fill()
+            self.assertEqual(one_line(t), line)
             # And with the kinds left out, which the spelling gives.
-            bare = re.sub(r"::(Identifier|Integer|Float|Bool)(?=[ )])", "", one_line(t))
+            bare = re.sub(r"::(Identifier|Integer|Float|Bool)(?=[ )])", "", line)
             self.assertEqual(template(bare).fill(), t)
 
     def test_holes_by_name(self):
