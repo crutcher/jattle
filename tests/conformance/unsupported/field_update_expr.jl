@@ -1,5 +1,6 @@
-# Updating the field of an object that isn't a name (#740): Julia reads `ms[1]` once, which isn't
+# Updating the field of an object that isn't a name (#740, left to #836): Julia reads `ms[1]` once, which isn't
 # modelled yet.
+# Lifted by: #836
 mutable struct M
     x
 end

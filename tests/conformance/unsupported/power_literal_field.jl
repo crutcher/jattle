@@ -1,4 +1,5 @@
 # And of a field (#940).
+# Lifted by: #940
 mutable struct S
     a
 end

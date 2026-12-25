@@ -8,7 +8,8 @@
 #     tools/shell/julia_probe.sh -e 'println(VERSION)'
 #     tools/shell/julia_probe.sh /tmp/probe.jl
 #     tools/shell/julia_probe.sh --command      the command it would run, one word a line (for scripts
-#                                               that run Julia many times, as regenerate.sh does)
+#                                               that run Julia many times, as regenerate.sh does); its
+#                                               binary by absolute path, the same from any folder
 #     tools/shell/julia_probe.sh --bindir       the directory of the reference's own binary, for a
 #                                               script that must have plain `julia` be the reference:
 #                                               PATH=$(tools/shell/julia_probe.sh --bindir):$PATH
@@ -47,6 +48,11 @@ for own in "${JULIAUP_DEPOT_PATH:-$HOME/.julia}"/juliaup/julia-"$want"+*/bin/jul
   [ -x "$own" ] && try "$own"
 done
 [ ${#run[@]} -gt 0 ] || { echo "error: the reference is Julia $want (tools/reference_julia), and none of these is it:$tried" >&2; exit 1; }
+# The reference's own binary, by its absolute path: `julia` names the reference only inside this
+# repository (juliaup's directory override), so a command printed here and run from elsewhere would be
+# another version (#1784: closure names from the scratchpad were 1.13's).
+bindir=$("${run[@]}" --startup-file=no -e 'print(Sys.BINDIR)' 2> /dev/null || true)
+[ -n "$bindir" ] && [ -x "$bindir/julia" ] && run=("$bindir/julia")
 if [ "${1:-}" = "--command" ]; then
   printf '%s\n' "${run[@]}" "${flags[@]}"
   exit 0
