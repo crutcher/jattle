@@ -170,3 +170,98 @@ fits n t neg m = cond t (cond neg (leb m (H n)) (ltb m (H n))) ((not neg || eqb 
 
 abbrev pub convert : ℕ → Bool → Bool → ℕ → Option ℕ
 convert n t neg m = cond (fits n t neg m) (some (wrap n neg m)) none
+
+-- ---- Julia's methods across the integer types (#1645, layer 3)
+-- An operand is a type, `n` bits wide and signed or not (`s`), and a word of it. `n = 1` is `Bool`,
+-- which Julia makes neither `Signed` nor `Unsigned`, the word 0 or 1. The widths are these.
+abbrev pub width : ℕ → Bool
+width n = eqb n 1 || eqb n 8 || eqb n 16 || eqb n 32 || eqb n 64 || eqb n 128
+
+-- An operand: a width, a signedness (a `Bool` isn't signed) and a word of that width.
+abbrev pub operand : ℕ → Bool → ℕ → Bool
+operand n s a = width n && (not (eqb n 1) || not s) && ltb a (M n)
+
+-- `promote_type` (base/int.jl's `promote_rule`s): the wider type, and at one width the unsigned one.
+abbrev pub wider : ℕ → ℕ → ℕ
+wider n m = cond (ltb n m) m n
+
+abbrev pub promoted : ℕ → Bool → ℕ → Bool → Bool
+promoted n s m t = cond (ltb m n) s (cond (ltb n m) t (s && t))
+
+-- Whether one operand is `Signed` and the other `Unsigned`, neither a `Bool`.
+abbrev pub mixed : ℕ → Bool → ℕ → Bool → Bool
+mixed n s m t = ltb 1 n && ltb 1 m && cond s (not t) t
+
+-- An operand's word at a width `w`: `x % T`.
+abbrev pub at : ℕ → ℕ → Bool → ℕ → ℕ
+at w n s a = wrap w (sign n s a) (magnitude n s a)
+
+-- `+`, `-`, `*`, `&`, `|` and `⊻` (`o` from 0 to 5) on words of one width.
+abbrev pub arith_int : ℕ → ℕ → ℕ → ℕ → ℕ
+arith_int o w a b =
+  cond (eqb o 0) (add_int w a b) (cond (eqb o 1) (sub_int w a b) (cond (eqb o 2) (mul_int w a b) (
+  cond (eqb o 3) (and_int w a b) (cond (eqb o 4) (or_int w a b) (xor_int w a b)))))
+
+-- Those on two integers: both at the promoted type, wrapped (`$op(a::Integer, b::Integer)`, which
+-- takes `a % T` and `b % T`). The result is of the promoted type.
+abbrev pub arith : ℕ → ℕ → Bool → ℕ → ℕ → Bool → ℕ → ℕ
+arith o n s a m t b = arith_int o (wider n m) (at (wider n m) n s a) (at (wider n m) m t b)
+
+-- `div`, `rem`, `fld`, `cld` and `mod` (`o` from 0 to 4) on words of one type.
+abbrev pub divs_int : ℕ → ℕ → Bool → ℕ → ℕ → Option ℕ
+divs_int o w s a b =
+  cond (eqb o 0) (div w s a b) (cond (eqb o 1) (rem w s a b) (cond (eqb o 2) (fld w s a b) (
+  cond (eqb o 3) (cld w s a b) (modulo w s a b))))
+
+-- Those for a `Signed` and an `Unsigned` operand, given as signs and magnitudes, at the wider width
+-- `w`: Julia's own methods (base/int.jl's `div(x::BitSigned, y::Unsigned)` and `div(x::Unsigned,
+-- y::BitSigned)`, `rem` likewise, and base/div.jl's `fld`, `cld` and `mod` from `divrem`) are each the
+-- exact quotient or remainder, `rem(x, T)` of it: toward zero for `div` and `rem`, the remainder with the
+-- dividend's sign; down for `fld`, up for `cld`; for `mod` the remainder with the divisor's sign.
+abbrev pub mixed_divs : ℕ → ℕ → Bool → ℕ → Bool → ℕ → Option ℕ
+mixed_divs o w na ma nb mb = cond (eqb mb 0) none (some (
+  cond (eqb o 0) (wrap w (cond na (not nb) nb) (ma / mb)) (
+  cond (eqb o 1) (wrap w na (ma % mb)) (
+  cond (eqb o 2) (cond (cond na (not nb) nb) (wrap w true (ma / mb + cond (eqb (ma % mb) 0) 0 1)) (wrap w false (ma / mb))) (
+  cond (eqb o 3) (cond (cond na (not nb) nb) (wrap w true (ma / mb)) (wrap w false (ma / mb + cond (eqb (ma % mb) 0) 0 1))) (
+  wrap w nb (cond (cond na (not nb) nb && not (eqb (ma % mb) 0)) (mb - ma % mb) (ma % mb))))))))
+
+-- The type of a division's result: the promoted type; for a `Signed` and an `Unsigned` operand the wider
+-- width, signed as the dividend is, or for `mod` as the divisor is.
+abbrev pub divs_signed : ℕ → ℕ → Bool → ℕ → Bool → Bool
+divs_signed o n s m t = cond (mixed n s m t) (cond (eqb o 4) t s) (promoted n s m t)
+
+-- A division of two integers, `none` where it throws `DivideError`: Julia's mixed methods, or else at the
+-- promoted type, which holds both operands exactly (`div(promote(x, y)...)`).
+abbrev pub divs : ℕ → ℕ → Bool → ℕ → ℕ → Bool → ℕ → Option ℕ
+divs o n s a m t b = cond (mixed n s m t)
+  (mixed_divs o (wider n m) (sign n s a) (magnitude n s a) (sign m t b) (magnitude m t b))
+  (divs_int o (wider n m) (promoted n s m t) (at (wider n m) n s a) (at (wider n m) m t b))
+
+-- Integers by their values, given as signs and magnitudes (a negative one's magnitude isn't 0): Julia
+-- compares a `Signed` with an `Unsigned` exactly (`<(x::BitSigned, y::BitUnsigned)` and the methods
+-- generated beside it), and others at the promoted type, which holds both.
+abbrev pub below : Bool → ℕ → Bool → ℕ → Bool
+below na ma nb mb = cond na (cond nb (ltb mb ma) true) (cond nb false (ltb ma mb))
+
+abbrev pub same : Bool → ℕ → Bool → ℕ → Bool
+same na ma nb mb = cond na nb (not nb) && eqb ma mb
+
+-- `<` and `==` of two integers.
+abbrev pub lt : ℕ → Bool → ℕ → ℕ → Bool → ℕ → Bool
+lt n s a m t b = below (sign n s a) (magnitude n s a) (sign m t b) (magnitude m t b)
+
+abbrev pub eq : ℕ → Bool → ℕ → ℕ → Bool → ℕ → Bool
+eq n s a m t b = same (sign n s a) (magnitude n s a) (sign m t b) (magnitude m t b)
+
+-- `<<`, `>>` and `>>>` (`o` from 0 to 2) by a count's sign and magnitude.
+abbrev pub shift_int : ℕ → ℕ → Bool → ℕ → Bool → ℕ → ℕ
+shift_int o n s a neg k = cond (eqb o 0) (shl n s a neg k) (cond (eqb o 1) (shr n s a neg k) (ushr n a neg k))
+
+-- Those by a count of any integer type: of the shifted word's type.
+abbrev pub shift : ℕ → ℕ → Bool → ℕ → ℕ → Bool → ℕ → ℕ
+shift o n s a m t c = shift_int o n s a (sign m t c) (magnitude m t c)
+
+-- `-x` (`o` 0) and `~x` (1), of `x`'s type.
+abbrev pub unary : ℕ → ℕ → ℕ → ℕ
+unary o n a = cond (eqb o 0) (neg_int n a) (not_int n a)

@@ -1,0 +1,299 @@
+//! Julia's methods on two integers of any of its ten fixed-width types or `Bool`
+//! (`specs/Intrinsics.antt`'s last part, #1645, layer 3).
+//!
+//! An operand is its type, a width (1 for `Bool`) and a signedness, and its word as a `u128`. Each
+//! function here finds the width its result has, then runs `word`'s generic method at the `Word` of that
+//! width (`u8` to `u128`): the dispatch is the only code that knows the five widths.
+
+use crate::word::{self, Word};
+
+ghost { use Rattle.base.specs.Intrinsics as n };
+ghost { from std.Option use map as omap };
+
+/// An operand's sign and magnitude: negative only when signed.
+pub fn value_of(w: u32, s: bool, a: u128) -> (bool, u128)
+    requires { n.operand w s a ≡ true }
+    ensures sign { result.0 ≡ n.sign w s a }
+    ensures magnitude { result.1 ≡ n.magnitude w s a }
+{
+    if w == 8 {
+        word::value::<u8>(s, u8::narrow(a))
+    } else if w == 16 {
+        word::value::<u16>(s, u16::narrow(a))
+    } else if w == 32 {
+        word::value::<u32>(s, u32::narrow(a))
+    } else if w == 64 {
+        word::value::<u64>(s, u64::narrow(a))
+    } else if w == 128 {
+        word::value::<u128>(s, u128::narrow(a))
+    } else {
+        (false, a)
+    }
+}
+
+/// The word of an integer, as its sign and magnitude, at a width of 8 bits or more: `rem(x, T)`.
+pub fn wrap_at(w: u32, neg: bool, m: u128) -> u128
+    requires { n.width w ≡ true }
+    requires { 1 < w }
+    ensures { result ≡ n.wrap w neg m }
+{
+    if w == 8 {
+        word::wrap::<u8>(neg, m).wide()
+    } else if w == 16 {
+        word::wrap::<u16>(neg, m).wide()
+    } else if w == 32 {
+        word::wrap::<u32>(neg, m).wide()
+    } else if w == 64 {
+        word::wrap::<u64>(neg, m).wide()
+    } else {
+        word::wrap::<u128>(neg, m).wide()
+    }
+}
+
+/// `+`, `-`, `*`, `&`, `|` or `⊻` (`o` from 0 to 5) of two integers at one `Word`.
+fn arith_at<T: Word>(o: u32, na: bool, ma: u128, nb: bool, mb: u128) -> u128
+    ensures { result ≡ n.arith_int o T-Word.bits (n.wrap T-Word.bits na ma) (n.wrap T-Word.bits nb mb) }
+{
+    let x: T = word::wrap(na, ma);
+    let y: T = word::wrap(nb, mb);
+    let r = if o == 0 {
+        x.add_int(y)
+    } else if o == 1 {
+        x.sub_int(y)
+    } else if o == 2 {
+        x.mul_int(y)
+    } else if o == 3 {
+        x.and_int(y)
+    } else if o == 4 {
+        x.or_int(y)
+    } else {
+        x.xor_int(y)
+    };
+    r.wide()
+}
+
+/// `+`, `-`, `*`, `&`, `|` or `⊻` (`o` from 0 to 5) of two integers, not both `Bool`s: at the promoted
+/// type, whose width is `n.wider` and signedness `n.promoted`.
+pub fn arith(o: u32, wa: u32, sa: bool, a: u128, wb: u32, sb: bool, b: u128) -> u128
+    requires { n.operand wa sa a ≡ true }
+    requires { n.operand wb sb b ≡ true }
+    requires { 1 < n.wider wa wb }
+    ensures { result ≡ n.arith o wa sa a wb sb b }
+{
+    let (na, ma) = value_of(wa, sa, a);
+    let (nb, mb) = value_of(wb, sb, b);
+    let w = if wa < wb { wb } else { wa };
+    if w == 8 {
+        arith_at::<u8>(o, na, ma, nb, mb)
+    } else if w == 16 {
+        arith_at::<u16>(o, na, ma, nb, mb)
+    } else if w == 32 {
+        arith_at::<u32>(o, na, ma, nb, mb)
+    } else if w == 64 {
+        arith_at::<u64>(o, na, ma, nb, mb)
+    } else {
+        arith_at::<u128>(o, na, ma, nb, mb)
+    }
+}
+
+/// `div`, `rem`, `fld`, `cld` or `mod` (`o` from 0 to 4) of two integers at one `Word` and signedness.
+fn divs_at<T: Word>(o: u32, signed: bool, na: bool, ma: u128, nb: bool, mb: u128) -> Option<u128>
+    ensures { result ≡ n.divs_int o T-Word.bits signed (n.wrap T-Word.bits na ma) (n.wrap T-Word.bits nb mb) }
+{
+    let x: T = word::wrap(na, ma);
+    let y: T = word::wrap(nb, mb);
+    let r = if o == 0 {
+        word::div(signed, x, y)
+    } else if o == 1 {
+        word::rem(signed, x, y)
+    } else if o == 2 {
+        word::fld(signed, x, y)
+    } else if o == 3 {
+        word::cld(signed, x, y)
+    } else {
+        word::modulo(signed, x, y)
+    };
+    match r {
+        Some(q) => Some(q.wide()),
+        None => None,
+    }
+}
+
+/// Those for a `Signed` and an `Unsigned` operand, by their signs and magnitudes (`n.mixed_divs`).
+fn mixed_divs(o: u32, w: u32, na: bool, ma: u128, nb: bool, mb: u128) -> Option<u128>
+    requires { n.width w ≡ true }
+    requires { 1 < w }
+    ensures { result ≡ n.mixed_divs o w na ma nb mb }
+{
+    if mb == 0 {
+        return None;
+    }
+    let q = ma / mb;
+    let r = ma % mb;
+    let differ = na != nb;
+    // `q + 1` only where there is a remainder, so `mb ≥ 2` and `q` is at most half of `ma`.
+    let up = if r == 0 { q } else { q + 1 };
+    if o == 0 {
+        Some(wrap_at(w, differ, q))
+    } else if o == 1 {
+        Some(wrap_at(w, na, r))
+    } else if o == 2 {
+        if differ { Some(wrap_at(w, true, up)) } else { Some(wrap_at(w, false, q)) }
+    } else if o == 3 {
+        if differ { Some(wrap_at(w, true, q)) } else { Some(wrap_at(w, false, up)) }
+    } else if differ & (r != 0) {
+        Some(wrap_at(w, nb, mb - r))
+    } else {
+        Some(wrap_at(w, nb, r))
+    }
+}
+
+/// `div`, `rem`, `fld`, `cld` or `mod` (`o` from 0 to 4) of two integers, not both `Bool`s, or `None` where
+/// Julia throws `DivideError`. The result's width is `n.wider`, and its signedness `n.divs_signed`.
+pub fn divs(o: u32, wa: u32, sa: bool, a: u128, wb: u32, sb: bool, b: u128) -> Option<u128>
+    requires { n.operand wa sa a ≡ true }
+    requires { n.operand wb sb b ≡ true }
+    requires { 1 < n.wider wa wb }
+    ensures { result ≡ n.divs o wa sa a wb sb b }
+{
+    let (na, ma) = value_of(wa, sa, a);
+    let (nb, mb) = value_of(wb, sb, b);
+    let w = if wa < wb { wb } else { wa };
+    if (1 < wa) & (1 < wb) & (sa != sb) {
+        return mixed_divs(o, w, na, ma, nb, mb);
+    }
+    let signed = if wb < wa { sa } else if wa < wb { sb } else { sa & sb };
+    if w == 8 {
+        divs_at::<u8>(o, signed, na, ma, nb, mb)
+    } else if w == 16 {
+        divs_at::<u16>(o, signed, na, ma, nb, mb)
+    } else if w == 32 {
+        divs_at::<u32>(o, signed, na, ma, nb, mb)
+    } else if w == 64 {
+        divs_at::<u64>(o, signed, na, ma, nb, mb)
+    } else {
+        divs_at::<u128>(o, signed, na, ma, nb, mb)
+    }
+}
+
+/// `<` of two integers, by their values.
+pub fn lt(wa: u32, sa: bool, a: u128, wb: u32, sb: bool, b: u128) -> bool
+    requires { n.operand wa sa a ≡ true }
+    requires { n.operand wb sb b ≡ true }
+    ensures { result ≡ n.lt wa sa a wb sb b }
+{
+    let (na, ma) = value_of(wa, sa, a);
+    let (nb, mb) = value_of(wb, sb, b);
+    if na {
+        if nb { mb < ma } else { true }
+    } else if nb {
+        false
+    } else {
+        ma < mb
+    }
+}
+
+/// `==` of two integers, by their values.
+pub fn eq(wa: u32, sa: bool, a: u128, wb: u32, sb: bool, b: u128) -> bool
+    requires { n.operand wa sa a ≡ true }
+    requires { n.operand wb sb b ≡ true }
+    ensures { result ≡ n.eq wa sa a wb sb b }
+{
+    let (na, ma) = value_of(wa, sa, a);
+    let (nb, mb) = value_of(wb, sb, b);
+    (na == nb) & (ma == mb)
+}
+
+/// `<<`, `>>` or `>>>` (`o` from 0 to 2) of a word at one `Word`, by a count's sign and magnitude.
+fn shift_at<T: Word>(o: u32, s: bool, a: u128, neg: bool, k: u128) -> u128
+    ensures { result ≡ n.shift_int o T-Word.bits s (n.trunc_int T-Word.bits a) neg k }
+{
+    let x = T::narrow(a);
+    let r = if o == 0 {
+        word::shl(s, x, neg, k)
+    } else if o == 1 {
+        word::shr(s, x, neg, k)
+    } else {
+        word::ushr(x, neg, k)
+    };
+    r.wide()
+}
+
+/// `<<`, `>>` or `>>>` (`o` from 0 to 2) of a word that isn't a `Bool`, by a count of any integer type:
+/// of the word's type.
+pub fn shift(o: u32, wa: u32, sa: bool, a: u128, wb: u32, sb: bool, c: u128) -> u128
+    requires { n.operand wa sa a ≡ true }
+    requires { n.operand wb sb c ≡ true }
+    requires { 1 < wa }
+    ensures { result ≡ n.shift o wa sa a wb sb c }
+{
+    let (neg, k) = value_of(wb, sb, c);
+    if wa == 8 {
+        shift_at::<u8>(o, sa, a, neg, k)
+    } else if wa == 16 {
+        shift_at::<u16>(o, sa, a, neg, k)
+    } else if wa == 32 {
+        shift_at::<u32>(o, sa, a, neg, k)
+    } else if wa == 64 {
+        shift_at::<u64>(o, sa, a, neg, k)
+    } else {
+        shift_at::<u128>(o, sa, a, neg, k)
+    }
+}
+
+/// `-x` (`o` 0) or `~x` (`o` 1) of a word of 8 bits or more, of its type.
+pub fn unary(o: u32, w: u32, a: u128) -> u128
+    requires { n.width w ≡ true }
+    requires { 1 < w }
+    ensures { result ≡ n.unary o w (n.trunc_int w a) }
+{
+    if w == 8 {
+        let x = u8::narrow(a);
+        if o == 0 { x.neg_int().wide() } else { x.not_int().wide() }
+    } else if w == 16 {
+        let x = u16::narrow(a);
+        if o == 0 { x.neg_int().wide() } else { x.not_int().wide() }
+    } else if w == 32 {
+        let x = u32::narrow(a);
+        if o == 0 { x.neg_int().wide() } else { x.not_int().wide() }
+    } else if w == 64 {
+        let x = u64::narrow(a);
+        if o == 0 { x.neg_int().wide() } else { x.not_int().wide() }
+    } else {
+        let x = u128::narrow(a);
+        if o == 0 { x.neg_int().wide() } else { x.not_int().wide() }
+    }
+}
+
+/// `convert(T, x)` at one `Word`.
+fn convert_wide<T: Word>(t: bool, neg: bool, m: u128) -> Option<u128>
+    ensures { result ≡ n.convert T-Word.bits t neg m }
+{
+    match word::convert::<T>(t, neg, m) {
+        Some(x) => Some(x.wide()),
+        None => None,
+    }
+}
+
+/// `convert(T, x)` of an integer, as its sign and magnitude, to a type of 8 bits or more: its word, or
+/// `None` where Julia throws `InexactError`.
+pub fn convert_at(w: u32, t: bool, neg: bool, m: u128) -> Option<u128>
+    requires { n.width w ≡ true }
+    requires { 1 < w }
+    ensures { result ≡ n.convert w t neg m }
+{
+    if w == 8 {
+        convert_wide::<u8>(t, neg, m)
+    } else if w == 16 {
+        convert_wide::<u16>(t, neg, m)
+    } else if w == 32 {
+        convert_wide::<u32>(t, neg, m)
+    } else if w == 64 {
+        convert_wide::<u64>(t, neg, m)
+    } else {
+        convert_wide::<u128>(t, neg, m)
+    }
+}
+
+#[cfg(test)]
+mod tests;
