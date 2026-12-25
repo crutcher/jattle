@@ -9,7 +9,7 @@ from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use
-    Defs, ELSEWHERE, Event, Meaning, Ref, Text, Ty, Val, bits, constant, declared, def, empty, exports, gap, gave_up, imported, means, more,
+    Defs, ELSEWHERE, Event, Meaning, NOWHERE, Ref, Text, Ty, Val, bits, constant, declared, def, empty, exports, gap, gave_up, imported, means, more,
     struct, sym, typ, unsupported, uses, variable
 from julia.Lists use from, join, nth, or_else, same, upto
 from julia.Maps use same_ref
@@ -28,10 +28,20 @@ pub data Found : Type 0 where
 
 -- ---- In one world
 
+abbrev pub a_meaning : Meaning → Option Meaning
+a_meaning (imported k y b) = cond (eqb k NOWHERE) none (some (imported k y b))
+a_meaning a = some a
+
 abbrev pub own : ℕ → Text → List Event → Option Meaning
 own m x [] = none
-own m x (means n y a ∷ es) = elim (own m x es) [ some b ↦ some b | none ↦ cond (eqb m n && same x y) (some a) none ]
+own m x (means n y a ∷ es) = elim (own m x es) [ some b ↦ some b | none ↦ cond (eqb m n && same x y) (a_meaning a) none ]
 own m x (_ ∷ es) = own m x es
+
+-- Does the image say that this name means nothing?
+abbrev pub is_nowhere : ℕ → Text → List Event → Bool
+is_nowhere m x [] = false
+is_nowhere m x (means n y (imported k z b) ∷ es) = cond (eqb k NOWHERE && eqb m n && same x y) true (is_nowhere m x es)
+is_nowhere m x (_ ∷ es) = is_nowhere m x es
 
 abbrev pub exported : ℕ → Text → List Event → Bool
 exported m x [] = false
@@ -64,12 +74,29 @@ abbrev pub from_used : (ℕ → Found) → List Event → Text → List ℕ → 
 from_used f es x [] = nothing_known
 from_used f es x (k ∷ ks) = agreed (cond (eqb k ELSEWHERE) not_here (cond (exported k x es) (f k) nothing_known)) (from_used f es x ks)
 
+-- Nobody seems to have the name. If a module that `m` uses isn't here whole, it may have it, unless the image says otherwise.
+abbrev pub is_partial : List Event → ℕ → Bool
+is_partial es k = any_is ELSEWHERE (used_by k es)
+  where
+    any_is : ℕ → List ℕ → Bool
+    any_is n [] = false
+    any_is n (k ∷ ks) = eqb n k || any_is n ks
+
+abbrev pub any_partial : List Event → List ℕ → Bool
+any_partial es [] = false
+any_partial es (k ∷ ks) = is_partial es k || any_partial es ks
+
+abbrev pub if_unknown : List Event → ℕ → Text → Found → Found
+if_unknown es m x nothing_known = cond (any_partial es (used_by m es) && not (is_nowhere m x es)) not_here nothing_known
+if_unknown es m x not_here = cond (is_nowhere m x es) nothing_known not_here
+if_unknown es m x f = f
+
 -- The number bounds how many modules a name is passed on through.
 abbrev pub resolve : ℕ → List Event → ℕ → Text → Found
 resolve zero es m x = too_deep
 resolve (suc n) es m x = elim (own m x es) [
     some a ↦ elim a [ imported k y b ↦ resolve n es k y | constant c ↦ it_is (constant c) | variable r t ↦ it_is (variable r t) | declared r ↦ it_is (declared r) ]
-  | none ↦ from_used (λ k. resolve n es k x) es x (used_by m es)
+  | none ↦ if_unknown es m x (from_used (λ k. resolve n es k x) es x (used_by m es))
   ]
 
 abbrev pub PASSED_ON : ℕ

@@ -10,8 +10,8 @@ use julia.Known as K
 use julia.Names as N
 from julia.Names use Builtin, Foreign, Intrinsic, arity, builtin_name, operands
 from julia.State use
-    Body, Cell, Datum, Defs, Frame, Ref, Request, Task, Text, Ty, Val, adds, bits, def, empty, every, gave_up, inside, letters, named, ptr,
-    ref, struct, sym, tvar, typ, var
+    Body, Cell, Datum, Defs, Frame, Ref, Request, Task, Text, Ty, Val, adds, bits, def, empty, every, gave_up, inside, letters, named,
+    nowhere, ptr, ref, struct, sym, tvar, typ, var
 from julia.Lists use all_of, each, from, join, len, nth, or_else, same, upto
 from julia.Verbs use Do, definitions, give, new, stop, throw, ◌>>=◌, ◌>>◌
 from julia.Maps use same_ref
@@ -29,7 +29,8 @@ from julia.TypeRows use
 from julia.Globals use
     binding_type_row, declare_const_row, declare_global_row, getglobal_row, is_defined, isdefinedglobal_row, of_binding, place_of_global,
     read_global, setglobal_row
-from julia.Code use body_of
+from julia.Bytes use is_pointer
+from julia.Code use body_of, c_call
 from julia.Define use
     abstracttype_row, ends_open, equiv_row, expr_row, generic_row, import_module_row, import_row, method_row, own_table, primitivetype_row,
     setsuper_row, structtype_row, typebody_row, typegroup_row, using_row
@@ -109,6 +110,11 @@ method_or_nothing D (runs i statics) = give (elim (nth D.events i) [ some (adds 
 method_or_nothing D (unsettled why) = stop (gave_up why)
 method_or_nothing D c = give unit
 
+-- A number that a C function gives where the call says that it gives a pointer: a pointer to no object.
+abbrev pub as_declared : Val → Val
+as_declared (bits t n) = cond (is_pointer t) (ptr t nowhere n) (bits t n)
+as_declared v = v
+
 abbrev pub foreign : Foreign → Here → Ty → List Val → Do Next
 foreign N.jl_string_ptr h t (ref u r ∷ []) = give (gives (ptr t (inside r) 0))
 foreign N.jl_symbol_name h t (sym x ∷ []) = give (gives (ptr t (letters x) 0))
@@ -184,8 +190,8 @@ foreign N.jl_set_task_tid h t (ref u r ∷ bits b n ∷ []) = value (bind_row r 
 foreign N.jl_finalize_th h t (_ ∷ x ∷ []) = give (calls K.finalize_object (x ∷ []) h.world)
 foreign N.jl_exit h t (bits u n ∷ []) = give (calls K.exit_program (bits K.Int32 n ∷ []) h.world)
 foreign (N.other x) h t (bits u n ∷ []) = cond (same x (bytes "verne_exit")) (give (ends n)) (no_row x)
-foreign (N.other x) h t (ref u r ∷ struct a statics ∷ (struct b vs ∷ [])) = cond (same x (bytes "verne_run_code") && alike K.CodeInfo u)
-  (do b ← body_of r (bytes "generated") 0 [] (bytes "none"); give (enters (frame_of none b (given vs) (given statics) h.world)))
+foreign (N.other x) h t (ref u r ∷ struct a statics ∷ (struct b vs ∷ (bits v w ∷ []))) = cond (same x (bytes "verne_run_code") && alike K.CodeInfo u)
+  (do b ← body_of (c_call h.judge w (given statics)) r (bytes "generated") 0 [] (bytes "none"); give (enters (frame_of none b (given vs) (given statics) h.world)))
   (no_row x)
 foreign (N.other x) h t (ref u r ∷ bits b n ∷ (v ∷ [])) = cond (same x (bytes "verne_note")) (value (note h.task.caught r n v)) (no_row x)
 -- which method a call with these types would run, or `nothing`
@@ -194,13 +200,13 @@ foreign N.jl_gf_invoke_lookup h t (typ a ∷ table ∷ (bits u w ∷ [])) = do
   value (method_or_nothing D (h.judge.choose D (min w (len D.events)) (tys_of (params a))))
 foreign N.jl_eval_thunk h t (def a m ∷ ref u r ∷ _) = do
   D ← definitions
-  b ← body_of r (bytes "top-level scope") m [] (bytes "none")
+  b ← body_of (c_call h.judge (len D.events) []) r (bytes "top-level scope") m [] (bytes "none")
   give (enters (frame_of none b [] [] (len D.events)))
 -- Julia's lowerer is Julia code too, but C has its own. It's asked here only for the constructors that `Base._defaultctors` writes.
 foreign N.jl_lower h t vs = give (calls K.lower vs h.world)
-foreign N.jl_method_def h t (about ∷ table ∷ (code ∷ (def a m ∷ []))) = value (method_row h.judge m (own_table table) about code)
+foreign N.jl_method_def h t (about ∷ table ∷ (code ∷ (def a m ∷ []))) = value (method_row h.judge h.world m (own_table table) about code)
 foreign N.jl_resolve_typegroup h t (def a m ∷ vars ∷ (infos ∷ (olds ∷ []))) = value (typegroup_row h.judge m vars infos olds)
-foreign f h t vs = do a ← outside f h.judge h.world h.answer t vs; give (elim a [ says v ↦ gives v | wonders q ↦ asks q ])
+foreign f h t vs = do a ← outside f h.judge h.world h.answer t vs; give (elim a [ says v ↦ gives (as_declared v) | wonders q ↦ asks q ])
 
 -- ---- Builtins
 
@@ -328,7 +334,7 @@ builtin N._import h (m ∷ k ∷ (x ∷ (y ∷ (bits t b ∷ [])))) = value (imp
 builtin N._expr h vs = value (expr_row vs)
 builtin N.define_method h (def t m ∷ sym x ∷ []) = value (generic_row m x)
 builtin N.define_method h (def t m ∷ x ∷ []) = type_error "define_method" "" K.Symbol x
-builtin N.define_method h (def t m ∷ f ∷ (about ∷ (code ∷ []))) = cond (alike K.SimpleVector (typeof about)) (value (method_row h.judge m (own_table f) about code))
+builtin N.define_method h (def t m ∷ f ∷ (about ∷ (code ∷ []))) = cond (alike K.SimpleVector (typeof about)) (value (method_row h.judge h.world m (own_table f) about code))
   (type_error "define_method" "" K.SimpleVector about)
 builtin N.define_method h (v ∷ vs) = cond (alike K.Module (typeof v)) (complain K.ErrorException (bytes "define_method requires 2 or 4 arguments")) (type_error "define_method" "" K.Module v)
 builtin N.throw h (e ∷ []) = throw e

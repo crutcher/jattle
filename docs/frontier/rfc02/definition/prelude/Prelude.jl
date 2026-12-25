@@ -215,7 +215,7 @@ const GENERATED = AllGenerated(nothing)
 function generated(generator, world::UInt, born::UInt, method, statics, types, args)
     g = GENERATED.first
     while g !== nothing
-        g.method === method && g.types === types && g.code.min_world <= world <= g.code.max_world && return run_code(g.code, statics, args)
+        g.method === method && g.types === types && g.code.min_world <= world <= g.code.max_world && return run_code(g.code, statics, args, born)
         g = g.next
     end
     # what a generator may not do, such as switching to another task, is refused while the mark is set
@@ -229,7 +229,7 @@ function generated(generator, world::UInt, born::UInt, method, statics, types, a
     end
     code isa Core.CodeInfo || error("As of Julia 1.12, generated functions must return `CodeInfo`. See `Base.generated_body_to_codeinfo`.")
     GENERATED.first = Generated(method, types, code, GENERATED.first)
-    return run_code(code, statics, args)
+    return run_code(code, statics, args, born)
 end
 
 # `quote ... end` without a `\$`: each time it runs, a copy that nobody else has
@@ -455,7 +455,8 @@ end
 wait_for_event() = ccall(:verne_event, Int, ())
 leave(code) = ccall(:verne_exit, Union{}, (Int32,), code)
 note(t, i, x) = ccall(:verne_note, Cvoid, (Any, Int, Any), t, i, x)       # in a task's object: 1, it has begun; 2, what it's handling now; 3, the collector has it run a finalizer; 4, it runs a generator
-run_code(code, statics, args) = ccall(:verne_run_code, Any, (Any, Any, Any), code, statics, args)
+# `born` is the world in which the code's C calls have their types
+run_code(code, statics, args, born::UInt) = ccall(:verne_run_code, Any, (Any, Any, Any, UInt), code, statics, args, born)
 
 # jl_lower. `Base._defaultctors` writes the constructors of a struct that has none of its own, and has rc1's lowerer turn them into statements while
 # the program runs. That lowerer is too large for this. All that it's asked for there has one of two shapes, and these are written here as it does:

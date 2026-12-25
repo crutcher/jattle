@@ -1,9 +1,9 @@
 -- Code that a running program made. `eval`, method definitions and generated functions hand over a `CodeInfo`: an object like any other,
 -- with `Expr`s in it. Here it's read, once, and becomes a body that can run. Changing the object later changes nothing.
-from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
 from Prim.Native.String use String
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
@@ -11,15 +11,19 @@ use julia.Known as K
 from julia.Names use Foreign, foreigns
 use julia.Names as N
 from julia.State use
-    Arg, Body, Cell, Ref, Rhs, Stmt, Text, Ty, Val, Vals, Var, arg, assign, bits, boundscheck, call, ccall, cfunction, closure, copyast,
-    def, enter, entry, eval, global, goto, gotoifnot, isdefined, item, latestworld, leave, lit, more, new, newvar, pop_exception,
-    preserve, ptr, ref, return, skip, slot, splatnew, ssa, static, struct, sym, the_exception, typ
-from julia.Lists use len, or_else, same, upto
-from julia.Verbs use Do, cell, definitions, give, ◌>>=◌
-from julia.Types use alike, field_names, given, place_of, tys_of
-from julia.Rows use not_yet, undefined_behavior
+    Arg, Body, Cell, Defs, Ref, Rhs, Stmt, Text, Ty, Val, Vals, Var, abstract, arg, assign, bits, bottom, boundscheck, call, ccall,
+    cfunction, closure, copyast, def, enter, entry, eval, global, goto, gotoifnot, isdefined, item, latestworld, leave, lit, more, named,
+    new, newvar, pop_exception, preserve, primitive, ptr, ref, return, skip, slot, splatnew, ssa, static, struct, sym, the_exception
+from julia.Lists use join, len, nth, or_else, same, upto
+from julia.Verbs use
+    Do, begin, cell, define, definitions, give, known, load, locate, look, make, stop, store, throw, ◌>>=◌
+from julia.Types use alike, decl, field_names, field_types, given, open_ty, place_of, typeof
+from julia.Layout use all_pass, concrete
+from julia.Rows use Judge, can't_happen, complain, decimal, not_yet, svec, type_error, undefined_behavior
 from julia.Memory use read_cells, read_text
-from julia.Fields use VOID
+from julia.Fields use VOID, is_empty
+from julia.TypeRows use TYPE, apply_type_row, is_type, is_vararg, the_type
+from julia.Globals use read_global
 
 abbrev pub is : Text → String → Bool
 is x s = same x (bytes s)
@@ -132,20 +136,137 @@ c_function (ref t r) = cond (alike K.Expr t)
     c_named v = undefined_behavior "a C function without a name"
 c_function v = arg_of v
 
-abbrev pub type_of : Val → Ty
-type_of (typ t) = t
-type_of v = K.Any
+-- ---- The types of a C call
+-- In code that was made while the program runs they are small expressions: globals, static parameters, and `svec` and `apply_type` of such.
+-- rc1 works them out when it takes the code in, in the world of that moment, and refuses what C has no type for.
 
-abbrev pub types_of : Val → List Ty
-types_of (struct t vs) = tys_of (given vs)
-types_of v = []
+abbrev pub caught : {A : Type 0} → Do A → (Val → Do A) → Do A
+caught (give a) f = give a
+caught (throw e) f = f e
+caught (stop w) f = stop w
+caught (load r i k) f = load r i (λ c. caught (k c) f)
+caught (store r i c k) f = store r i c (caught k f)
+caught (look r k) f = look r (λ h. caught (k h) f)
+caught (locate n k) f = locate n (λ x. caught (k x) f)
+caught (make T n h k) f = make T n h (λ r. caught (k r) f)
+caught (begin r T k) f = begin r T (caught k f)
+caught (known k) f = known (λ D. caught (k D) f)
+caught (define ts ms es k) f = define ts ms es (caught k f)
 
-abbrev pub c_call : List Val → Do Rhs
-c_call (f ∷ (t ∷ (ts ∷ (n ∷ (how ∷ vs))))) = do
+-- `Base.Cint` in such a place is `getproperty(Base, :Cint)`
+abbrev pub in_module : ℕ → List Val → Do Val
+in_module w (def t m ∷ (sym x ∷ [])) = cond (alike K.Module t) (read_global w m x) (not_yet "a C call whose types need a computation")
+in_module w vs = not_yet "a C call whose types need a computation"
+
+abbrev pub made_type : Judge → ℕ → List Val → Do Val
+made_type J w (f ∷ vs) = do
+  D ← definitions
+  elim (decl D (typeof f)) [
+      some d ↦ elim d.builtin [
+        some N.apply_type ↦ apply_type_row J vs
+      | some N.svec ↦ give (svec vs)
+      | _ ↦ cond (same d.name (bytes "#getproperty")) (in_module w vs) (not_yet "a C call whose types need a computation")
+      ]
+    | none ↦ not_yet "a C call whose types need a computation"
+    ]
+made_type J w [] = undefined_behavior "a call of nothing"
+
+abbrev pub static_value : List Val → List Val → Do Val
+static_value statics (bits t (suc n) ∷ _) = elim (nth statics n) [ some v ↦ give v | none ↦ undefined_behavior "a static parameter that isn't there" ]
+static_value statics _ = undefined_behavior "a static parameter without a number"
+
+abbrev pub global_value : ℕ → Vals → Do Val
+global_value w (more (def t m) (more (sym x) vs)) = read_global w m x
+global_value w vs = undefined_behavior "a `GlobalRef` to nothing"
+
+abbrev pub first_of : Vals → Do Val
+first_of (more v vs) = give v
+first_of vs = undefined_behavior "an empty `QuoteNode`"
+
+-- The number bounds how many parts there are inside and beside each other.
+abbrev pub worked_out : Judge → ℕ → List Val → ℕ → List Val → Do (List Val)
+worked_out J w statics n [] = give []
+worked_out J w statics zero (v ∷ vs) = not_yet "a C call with types as large as this"
+worked_out J w statics (suc n) (struct t xs ∷ vs) = do
+  u ← cond (alike K.GlobalRef t) (global_value w xs) (cond (alike K.QuoteNode t) (first_of xs)
+    (cond (alike K.SSAValue t || alike K.SlotNumber t) (complain K.ErrorException (bytes "access to a local variable")) (give (struct t xs))))
+  rest ← worked_out J w statics n vs
+  give (u ∷ rest)
+worked_out J w statics (suc n) (ref t r ∷ vs) = do
+  u ← cond (alike K.Expr t) (do
+      e ← expression r
+      as_ ← worked_out J w statics n e.args
+      cond (is e.head "call") (made_type J w as_) (cond (is e.head "static_parameter") (static_value statics as_) (not_yet "a C call whose types need a computation")))
+    (give (ref t r))
+  rest ← worked_out J w statics n vs
+  give (u ∷ rest)
+worked_out J w statics (suc n) (v ∷ vs) = do rest ← worked_out J w statics n vs; give (v ∷ rest)
+
+abbrev pub or_local : {A : Type 0} → String → Val → Do A
+or_local what (struct t vs) = cond (alike K.ErrorException t)
+  (complain K.ErrorException (join (bytes "could not evaluate ccall ") (join (bytes what) (bytes " type (it might depend on a local variable)")))) (throw (struct t vs))
+or_local what e = throw e
+
+abbrev pub the_one : List Val → Do Val
+the_one (v ∷ []) = give v
+the_one vs = can't_happen "one part became several"
+
+abbrev pub CORE : ℕ
+CORE = 0
+
+-- Can C have a value of this type? A boxed one if need be, but no `Union`, no `UnionAll`, and nothing abstract but `Any` and `Ref{T}`.
+abbrev pub in_c : Defs → Ty → Bool
+in_c D bottom = true
+in_c D (named n ps) = eqb n K.Array′ || eqb n K.GenericMemory′ || elim (decl D (named n ps)) [
+    some d ↦ elim d.kind [
+      primitive b ↦ true
+    | abstract ↦ alike K.Any (named n ps) || eqb d.home CORE && same d.name (bytes "Ref")
+    | _ ↦ is_empty d.atomics && (concrete D (named n ps) || not (eqb n K.Tuple′) && all_pass (λ t. not (open_ty [] t)) (field_types D (named n ps)))
+    ]
+  | none ↦ false
+  ]
+in_c D t = false
+
+abbrev pub WHERE : Text
+WHERE = bytes "ccall method definition: "
+
+abbrev pub return_type : Defs → Val → Do Ty
+return_type D v = cond (alike K.SimpleVector (typeof v)) (complain K.ErrorException (join WHERE (bytes "missing return type")))
+  (cond (not (is_type v)) (type_error "ccall method definition" "" TYPE v)
+  (cond (in_c D (the_type v)) (give (the_type v)) (complain K.ErrorException (join WHERE (bytes "return type doesn't correspond to a C type")))))
+
+abbrev pub argument_types : Defs → ℕ → List Val → Do (List Ty)
+argument_types D i [] = give []
+argument_types D i (v ∷ vs) = do
+  t ← cond (is_vararg v) (complain K.ErrorException (join WHERE (bytes "Vararg not allowed for argument list")))
+    (cond (not (is_type v)) (type_error "ccall method definition" "" TYPE v)
+    (cond (in_c D (the_type v)) (give (the_type v))
+    (complain K.ErrorException (join WHERE (join (bytes "argument ") (join (decimal i) (bytes " type doesn't correspond to a C type")))))))
+  ts ← argument_types D (suc i) vs
+  give (t ∷ ts)
+
+abbrev pub listed : Val → Do (List Val)
+listed (struct t vs) = cond (alike K.SimpleVector t) (give (given vs)) (type_error "ccall method definition" "" K.SimpleVector (struct t vs))
+listed v = type_error "ccall method definition" "" K.SimpleVector v
+
+abbrev pub LARGE : ℕ
+LARGE = 1000
+
+-- `statics` are the static parameters' values, or the variables themselves if this is a method's code.
+abbrev pub c_call : Judge → ℕ → List Val → List Val → Do Rhs
+c_call J w statics (f ∷ (t ∷ (ts ∷ (n ∷ (how ∷ vs))))) = do
   g ← c_function f
-  as_ ← args_of (upto (len (types_of ts)) vs)
-  give (ccall g (type_of t) (types_of ts) as_)
-c_call vs = undefined_behavior "a `foreigncall` without its parts"
+  a ← caught (worked_out J w statics LARGE (t ∷ [])) (or_local "return")
+  b ← caught (worked_out J w statics LARGE (ts ∷ [])) (or_local "argument")
+  D ← definitions
+  u ← the_one a
+  U ← return_type D u
+  us ← the_one b
+  l ← listed us
+  Us ← argument_types D 1 l
+  as_ ← args_of (upto (len Us) vs)
+  give (ccall g U Us as_)
+c_call J w statics vs = undefined_behavior "a `foreigncall` without its parts"
 
 abbrev pub one_arg : List Val → (Arg → Rhs) → Do Rhs
 one_arg (v ∷ vs) f = do a ← arg_of v; give (f a)
@@ -158,12 +279,13 @@ two_args vs = undefined_behavior "`splatnew` without two arguments"
 abbrev pub all_args : List Val → (List Arg → Rhs) → Do Rhs
 all_args vs f = do as_ ← args_of vs; give (f as_)
 
-abbrev pub expression_rhs : Expression → Do Rhs
-expression_rhs e =
+-- `c` reads a C call's parts.
+abbrev pub expression_rhs : (List Val → Do Rhs) → Expression → Do Rhs
+expression_rhs c e =
   cond (is e.head "call") (all_args e.args call)
   (cond (is e.head "new") (all_args e.args new)
   (cond (is e.head "splatnew") (two_args e.args)
-  (cond (is e.head "foreigncall") (c_call e.args)
+  (cond (is e.head "foreigncall") (c e.args)
   (cond (is e.head "isdefined") (one_arg e.args isdefined)
   (cond (is e.head "the_exception") (give the_exception)
   (cond (is e.head "copyast") (one_arg e.args copyast)
@@ -174,9 +296,9 @@ expression_rhs e =
   (cond (is e.head "new_opaque_closure") (all_args e.args closure)
   (not_yet "this kind of expression in code"))))))))))))
 
-abbrev pub rhs_of : Val → Do Rhs
-rhs_of (ref t r) = cond (alike K.Expr t) (do e ← expression r; expression_rhs e) (give (arg (lit (ref t r))))
-rhs_of v = do a ← arg_of v; give (arg a)
+abbrev pub rhs_of : (List Val → Do Rhs) → Val → Do Rhs
+rhs_of c (ref t r) = cond (alike K.Expr t) (do e ← expression r; expression_rhs c e) (give (arg (lit (ref t r))))
+rhs_of c v = do a ← arg_of v; give (arg a)
 
 -- ---- Statements
 
@@ -188,17 +310,17 @@ not_nothing (v ∷ rest) = 1 + not_nothing rest
 abbrev pub no_meaning : Text → Bool
 no_meaning x = is x "meta" || is x "inbounds" || is x "loopinfo" || is x "gc_preserve_end" || is x "code_coverage_effect" || is x "aliasscope" || is x "popaliasscope"
 
-abbrev pub expression_stmt : Val → Expression → Do Stmt
-expression_stmt v e =
+abbrev pub expression_stmt : (List Val → Do Rhs) → Val → Expression → Do Stmt
+expression_stmt c v e =
   cond (is e.head "=") (elim e.args [
-      struct t vs ∷ (w ∷ _) ↦ do r ← rhs_of w; give (assign (first_number vs) r)
+      struct t vs ∷ (w ∷ _) ↦ do r ← rhs_of c w; give (assign (first_number vs) r)
     | _ ↦ undefined_behavior "an assignment to no slot"
     ])
   (cond (is e.head "leave") (give (leave (not_nothing e.args)))
   (cond (is e.head "pop_exception") (elim e.args [ struct t vs ∷ _ ↦ give (pop_exception (first_number vs)) | _ ↦ undefined_behavior "`pop_exception` of nothing" ])
   (cond (is e.head "latestworld") (give latestworld)
   (cond (no_meaning e.head) (give skip)
-  (do r ← expression_rhs e; give (eval r))))))
+  (do r ← expression_rhs c e; give (eval r))))))
 
 abbrev pub branch_of : Vals → Do Stmt
 branch_of (more c (more (bits t n) vs)) = do a ← arg_of c; give (gotoifnot a n)
@@ -216,21 +338,21 @@ abbrev pub newvar_of : Vals → Do Stmt
 newvar_of (more (struct t vs) rest) = give (newvar (first_number vs))
 newvar_of vs = undefined_behavior "a `NewvarNode` of no slot"
 
-abbrev pub stmt_of : Val → Do Stmt
-stmt_of (struct t vs) =
+abbrev pub stmt_of : (List Val → Do Rhs) → Val → Do Stmt
+stmt_of c (struct t vs) =
   cond (alike K.GotoNode t) (give (goto (first_number vs)))
   (cond (alike K.GotoIfNot t) (branch_of vs)
   (cond (alike K.ReturnNode t) (return_of vs)
   (cond (alike K.EnterNode t) (enter_of vs)
   (cond (alike K.NewvarNode t) (newvar_of vs)
   (cond (alike K.Nothing t || alike K.LineNumberNode t) (give skip)
-  (do r ← rhs_of (struct t vs); give (eval r)))))))
-stmt_of (ref t r) = cond (alike K.Expr t) (do e ← expression r; expression_stmt (ref t r) e) (give (eval (arg (lit (ref t r)))))
-stmt_of v = do r ← rhs_of v; give (eval r)
+  (do r ← rhs_of c (struct t vs); give (eval r)))))))
+stmt_of c (ref t r) = cond (alike K.Expr t) (do e ← expression r; expression_stmt c (ref t r) e) (give (eval (arg (lit (ref t r)))))
+stmt_of c v = do r ← rhs_of c v; give (eval r)
 
-abbrev pub stmts_of : List Val → Do (List Stmt)
-stmts_of [] = give []
-stmts_of (v ∷ vs) = do s ← stmt_of v; rest ← stmts_of vs; give (s ∷ rest)
+abbrev pub stmts_of : (List Val → Do Rhs) → List Val → Do (List Stmt)
+stmts_of c [] = give []
+stmts_of c (v ∷ vs) = do s ← stmt_of c v; rest ← stmts_of c vs; give (s ∷ rest)
 
 -- ---- A whole `CodeInfo`
 
@@ -250,12 +372,12 @@ number_of (bits t n) = n
 number_of v = 0
 
 -- `name`, `home` and `statics` are its method's.
-abbrev pub body_of : Ref → Text → ℕ → List Var → Text → Do Body
-body_of r name home statics file = do
+abbrev pub body_of : (List Val → Do Rhs) → Ref → Text → ℕ → List Var → Text → Do Body
+body_of c r name home statics file = do
   code ← field_of r (bytes "code")
   cs ← items code
   vs ← values cs
-  stmts ← stmts_of vs
+  stmts ← stmts_of c vs
   slots ← field_of r (bytes "slotnames")
   ss ← items slots
   ns ← values ss

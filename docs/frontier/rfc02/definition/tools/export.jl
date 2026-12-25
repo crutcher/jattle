@@ -901,7 +901,7 @@ function meanings(names)
             push!(known, (app("exports", home(given[(m, n)]), text(n)), string(plainly(given[(m, n)]), " exports ", n)))
         elseif !has_value(m, n) && !is_declared(m, n)
             # in a module that isn't here whole, the image has to say so
-            of_programs(m) || push!(known, (app("means", home(m), text(n), app("constant", app("none"))), said * " means nothing"))
+            push!(known, (app("means", home(m), text(n), of_programs(m) ? app("imported", NOWHERE, text(n), "false") : app("constant", app("none"))), said * " means nothing"))
         elseif brought_in(m, n) !== nothing
             k, there, by_import = brought_in(m, n)
             push!(known, (app("means", home(m), text(n), app("imported", home(k), text(there), string(by_import))), string(said, " is ", plainly(k), ".", there)))
@@ -917,7 +917,7 @@ function meanings(names)
     end
     known, left_out
 end
-const ELSEWHERE = 1_000_000      # the number of no module
+const ELSEWHERE, NOWHERE = 1_000_000, 1_000_001      # the numbers of no modules
 
 "The names of all objects and variables in these terms, and in the objects that they lead to."
 function starts(xs)

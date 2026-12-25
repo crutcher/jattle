@@ -124,3 +124,9 @@ t075() = W73(() -> ccall(:jl_get_excstack, Any, (Any, Cint, Cint), Task(() -> 1)
 const I77 = IdDict{Any,Int}(Int => 1, sin => 2, :a => 3, nothing => 4)
 t076() = (I77[Int], I77[sin], I77[:a], I77[nothing], haskey(I77, Float64), get(I77, cos, 0), length(I77))
 t077() = (d = copy(I77); d[Float64] = 5; delete!(d, sin); (d[Float64], haskey(d, sin), d[Int], length(d), length(I77)))
+
+# ---- a C call whose type names a static parameter
+c78(x::T) where T = ccall(:jl_value_ptr, Ptr{T}, (Any,), x)
+t078() = (r = Ref(1); GC.@preserve r (p = c78(r); (typeof(p), p == Ptr{Base.RefValue{Int}}(pointer_from_objref(r)))))
+c79(::Type{T}, s) where T = ccall(:strlen, Ptr{T}, (Cstring,), s)
+t079() = c79(Union{}, "a") === Ptr{Union{}}(1), c79(Int, "ab") === Ptr{Int}(2), typeof(c79(Vector{Any}, "abc"))

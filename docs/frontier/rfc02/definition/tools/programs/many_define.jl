@@ -271,7 +271,8 @@ function t075()
 end
 
 # ---- generated functions: the generator hands over a `CodeInfo` that was made beforehand. It runs once, since inference writes into what it gave
-const CODE76 = only(a for s in Meta.lower(Main, :(f76(x) = (x, 76))).args[1].code if s isa Expr for a in s.args if a isa Core.CodeInfo)
+code76() = only(a for s in Meta.lower(Main, :(f76(x) = (x, 76))).args[1].code if s isa Expr for a in s.args if a isa Core.CodeInfo)
+const CODE76 = code76()
 function t076()
     @top begin
         gen76(world::UInt, source, self, x) = CODE76
@@ -452,4 +453,96 @@ function t133()
 end
 function t134()
     @top begin let a = 1; global f134() = (a += 1); end; f134(); f134() end
+end
+
+# ---- what a generator sees, and what's refused while it runs. It notes that in a list that the program makes
+macro generated_by(gen, f)
+    esc(Expr(:function, :($f(x)), Expr(:block, Expr(:meta, :generated, gen), Expr(:meta, :generated_only), nothing)))
+end
+const CODE141, CODE142, CODE144, CODE145 = code76(), code76(), code76(), code76()       # one for each, since inference writes into them
+in_pure() = ccall(:jl_is_in_pure_context, Int8, ())
+no_newest() = Base.get_world_counter() == typemax(UInt)
+function t141()
+    @top begin
+        seen141 = Any[]
+        gen141(world::UInt, source, self, x) = (push!(seen141, (in_pure(), no_newest())); CODE141)
+        @generated_by gen141 f141
+        (f141(5), seen141[1], in_pure(), no_newest())
+    end
+end
+function t142()
+    @top begin
+        seen142 = Any[]
+        gen142(world::UInt, source, self, x) = (push!(seen142, reason(yield)); CODE142)
+        @generated_by gen142 f142
+        (f142(5), seen142[1] == "task switch not allowed from inside staged nor pure functions", reason(yield) == "none")
+    end
+end
+function t143()
+    @top begin
+        gen143(world::UInt, source, self, x) = error("no code")
+        @generated_by gen143 f143
+        (fails(() -> f143(5), ErrorException), in_pure())
+    end
+end
+function t144()
+    @top begin
+        seen144 = Any[]
+        checked() = ccall(:jl_check_top_level_effect, Cvoid, (Any, Cstring), Main, "eval")
+        gen144(world::UInt, source, self, x) = (push!(seen144, reason(checked)); CODE144)
+        @generated_by gen144 f144
+        (f144(5), seen144[1] == "eval cannot be used in a generated function", reason(checked) == "none")
+    end
+end
+function t145()
+    @top begin
+        seen145 = Any[]
+        age() = ccall(:jl_get_tls_world_age, UInt, ())
+        gen145(world::UInt, source, self, x) = (push!(seen145, Base.invokelatest(age) == age()); CODE145)
+        @generated_by gen145 f145
+        later145() = 1
+        (f145(5), seen145[1])
+    end
+end
+
+# ---- C calls in code that's made while running: their types are worked out when the method is defined
+function t151()
+    @top begin f151(s) = ccall(:strlen, Csize_t, (Cstring,), s); f151("four") end
+end
+function t152()
+    @top begin f152(s::String) = ccall(:jl_cstr_to_string, Any, (Ptr{UInt8},), s); f152("as it is") end
+end
+function t153()
+    @top begin f153(x::T) where T = ccall(:jl_value_ptr, Ptr{T}, (Any,), x); f153(Ref(1)) isa Ptr{Base.RefValue{Int}} end
+end
+function t154()
+    @top begin f154(s) = ccall(:strlen, Base.Cint, (Cstring,), s); f154("abcd") end
+end
+function t155()
+    @top begin const W155 = UInt16; f155(s) = ccall(:strlen, W155, (Cstring,), s); f155("abc") end
+end
+wrong(f) = try f(); "none" catch e; e isa ErrorException ? e.msg : e isa TypeError ? (e.func, e.context, e.expected, e.got) : e isa UndefVarError ? e.var : typeof(e) end
+function t156()
+    wrong(() -> @top f156() = ccall(:strlen, Union{Int,Nothing}, (Cstring,), "abc")) == "ccall method definition: return type doesn't correspond to a C type"
+end
+function t157()
+    wrong(() -> @top f157() = ccall(:strlen, Int, (Cstring, Integer), "abc", 1)) == "ccall method definition: argument 2 type doesn't correspond to a C type"
+end
+function t158()
+    wrong(() -> @top f158(x::T) where T = ccall(:strlen, T, (Cstring,), "abc"))[1:3]
+end
+function t159()
+    wrong(() -> @top f159() = ccall(:strlen, Ptr{Int,Int}, (Cstring,), "abc")) == "could not evaluate ccall return type (it might depend on a local variable)"
+end
+function t160()
+    wrong(() -> @top f160() = ccall(:strlen, Int, (Nope,), "abc"))
+end
+function t161()
+    [wrong(() -> @top f161a() = ccall(:strlen, Tuple{Int}, (Cstring,), "abc")), wrong(() -> @top f161b() = ccall(:strlen, Vector, (Cstring,), "abc")),
+     wrong(() -> @top f161c() = ccall(:strlen, Ref{Int}, (Cstring,), "abc")), wrong(() -> @top f161d() = ccall(:strlen, String, (Vararg{Int},), "abc")),
+     wrong(() -> @top f161e() = ccall(:strlen, DataType, (Cstring,), "abc"))] == ["none", "ccall method definition: return type doesn't correspond to a C type",
+     "none", "ccall method definition: Vararg not allowed for argument list", "ccall method definition: return type doesn't correspond to a C type"]
+end
+function t162()
+    @top begin f162(::Type{T}, s) where T = ccall(:strlen, Ptr{T}, (Cstring,), s); (typeof(f162(Int, "ab")), typeof(f162(String, "ab"))) end
 end

@@ -65,6 +65,7 @@ struct Left <: Exception
 end
 Base.showerror(io::IO, e::Left) = print(io, "the program exits")
 const MAY_LEAVE = Ref(false)
+const IN_GENERATOR = Ref(false)     # the prelude's mark 4: a generator runs
 
 "What all tasks of a run share."
 mutable struct Run
@@ -212,10 +213,11 @@ function call!(st, fr, @nospecialize(f), args::Vector{Any}, w::UInt)
             return store!(fr, new_task(st, w, args...))
         elseif f === Core._call_latest || f === Core.invokelatest
             loan(:builtin, f)
-            f, args, w = args[1], args[2:end], Base.get_world_counter()
+            f, args, w = args[1], args[2:end], IN_GENERATOR[] ? w : Base.get_world_counter()
         elseif is_in_world(f) && length(args) > 1 && args[1] isa UInt
             loan(:builtin, :call_in_world)
-            w, f, args = UInt(args[1]), args[2], args[3:end]
+            w = IN_GENERATOR[] && f !== Core._call_in_world_total ? w : args[1]
+            f, args = args[2], args[3:end]
         elseif f === Core.current_scope
             loan(:builtin, f)
             return store!(fr, st.scope)
@@ -251,7 +253,26 @@ function call!(st, fr, @nospecialize(f), args::Vector{Any}, w::UInt)
     end
 end
 
-names_asked(args) = length(args) > 1 && args[1] isa Module && args[2] isa Symbol && push!(ASKED, (args[1], args[2]))
+function names_asked(args)
+    length(args) > 1 && args[1] isa Module && args[2] isa Symbol && push!(ASKED, (args[1], args[2]))
+    foreach(a -> a isa Core.CodeInfo && types_asked(a), args)
+end
+"The names in the types of its C calls: rc1 looks them up when it takes the code in, and writes the types in their place."
+function types_asked(code::Core.CodeInfo)
+    function mention(@nospecialize(x))
+        x isa GlobalRef && push!(ASKED, (x.mod, x.name))
+        x isa Expr || return
+        foreach(mention, x.args)
+        if x.head === :call && length(x.args) == 3 && x.args[2] isa GlobalRef && x.args[3] isa QuoteNode      # `Base.Cint` is `getproperty(Base, :Cint)`
+            m = x.args[2]
+            invokelatest(isdefinedglobal, m.mod, m.name) && names_asked(Any[invokelatest(getglobal, m.mod, m.name), x.args[3].value])
+        end
+    end
+    for s in code.code
+        s isa Expr && s.head === :(=) && (s = s.args[2])
+        s isa Expr && s.head === :foreigncall && foreach(mention, s.args[2:3])
+    end
+end
 
 function invoke!(st, fr, @nospecialize(f), @nospecialize(which), args::Vector{Any}, w::UInt)
     if !(which isa Method)
@@ -372,9 +393,15 @@ function foreign_call!(st, fr, s::Expr)
     end
     c === :jl_rethrow && (isempty(st.exceptions) ? error("rethrow() not allowed outside a catch block") : throw(pop!(st.exceptions)))
     c === :jl_rethrow_other && (pop!(st.exceptions); throw(args[1]))
-    c === :verne_note && return store!(fr, nothing)
+    c === :verne_note && return (args[2] == 4 && (IN_GENERATOR[] = args[3] === true); store!(fr, nothing))
+    if IN_GENERATOR[]
+        c === :jl_is_in_pure_context && return store!(fr, value(fr, s.args[2]) === Bool ? true : Int8(1))
+        c === :jl_get_world_counter && return store!(fr, typemax(UInt))
+        c === :jl_check_top_level_effect && error(unsafe_string(Ptr{UInt8}(args[2])), " cannot be used in a generated function")
+        c === :jl_switch && error("task switch not allowed from inside staged nor pure functions")
+    end
     if c === :verne_run_code
-        info, sparams, all = args
+        info, sparams, all, _ = args
         return (push!(st.frames, frame(Code(info, Int(info.nargs), info.isva, sparams, nothing), all[1], collect(Any, all)[2:end], fr.world)); nothing)
     end
     c === :verne_no_lowerer && throw(Stop("rc1's lowerer, for more than the constructors of a struct"))
@@ -561,6 +588,7 @@ end
 "Runs a call to its end, which ends the program: other tasks go no further. Gives the number of steps, whether it threw, and what it answered or threw."
 function run(watch, @nospecialize(f), args::Vector{Any}, w::UInt)
     yield()     # the host's own tasks go as far as they can, so that its queue is the program's
+    IN_GENERATOR[] = false
     run = Run(watch, current_task(), 0, nothing)
     storage, run.main.storage = run.main.storage, nothing       # the program's task has none yet
     try

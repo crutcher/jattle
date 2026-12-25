@@ -119,7 +119,7 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 - *A task's stretch of addresses halves with every child:* 37 levels, and it's gone.
 - A commit went out unchecked (8d0c6218, a reserved word). Since then everything is checked before a commit.
 - A comparison with rc1 ran on files that were being edited, and said nothing. It runs on a copy of a commit now.
-- **The comparison of programs passed programs that never ended.** It looked for `none` where the checker prints `std.Option.none`, and counted what it couldn't find as right. All counts of programs before 15:10 UTC were withdrawn and done again. The mistake was mine to see: a check that can only say "no difference" says nothing when it's broken. A fresh attacker found it in an hour, after a day of rounds.
+- **The comparison of programs passed programs that never ended.** It looked for `none` where the checker prints `std.Option.none`, and counted what it couldn't find as right. All counts of programs before 15:10 UTC were withdrawn and done again. The mistake was mine to see: a check that can only say "no difference" says nothing when it's broken. A fresh attacker found it in 40 minutes, after hours of rounds that had all said "none otherwise".
 - Two repairs of the same day were wrong, and only programs with tasks showed it: `finalize` counted as the collector, and a task's thread number was set nowhere.
 - A slow first run looked like the fault of the checker's threads. Repeated in turn, all settings took the same time.
 - Names that clash with library names (`native`, `text`), helper functions that aren't `abbrev` in the library (`xor`), and a `cat` without input that waited for two minutes.
