@@ -10,10 +10,12 @@ depend on the lexer for it. A util crate may not depend on `verne/`, so it owns 
 second is the grapheme cluster break properties (#42), with Julia's `isgraphemebreak!` on top: utf8proc's
 stateful machine, step for step, proved to break where UAX #29's rules do. The third piece is no table:
 JuliaSyntax's `update_bidi_state` (#43), the count of bidirectional embeddings and isolates that the lexer
-checks in string chunks and block comments.
+checks in string chunks and block comments. The fourth is the general category (#1453), as Julia's
+`category_code`, with the classes Julia defines on it: `isspace`, `isletter`, `isnumeric`, `ispunct`
+and `isassigned`.
 
-**Use it when** you need one of Julia's Unicode properties of a code point (`is_print`, the grapheme
-properties), or Julia's grapheme cluster breaks (`grapheme::is_break`), as `graphemes`, `length` of
+**Use it when** you need one of Julia's Unicode properties of a code point (`is_print`, the general
+category, `isspace` and the classes on the category, the grapheme properties), or Julia's grapheme cluster breaks (`grapheme::is_break`), as `graphemes`, `length` of
 them, `titlecase` and JuliaSyntax's `lex_identifier` use them. The lexer's identifiers go through
 clusters by it (`lexer::scan::identifier_rest`, #42). Or when you need to know whether a text's
 bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
@@ -27,6 +29,10 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
 | `lookup(p, starts, values)` | Requires `starts` rising (`runs.sorted`), starting at 0, and a value for each; gives the value of the last run whose start is at most `p` (`runs.run_value p 0 starts values`). |
 | `print::STARTS`, `print::VALUES` (generated) | `isprint` as runs: 1,481 of them, value 1 where printable. |
 | `print::is_print(p)` | Julia's `isprint` of code point `p` (`specs.Print.is_print`), on every code point, ASCII and surrogates included. |
+| `category::STARTS`, `VALUES` (generated) | The general category as runs: 4,203 of them over 0 to 0x1fffff, the code points of Julia's `Char`s that aren't malformed, each value utf8proc's `UTF8PROC_CATEGORY_*` (Cn 0 to Co 29, the list in the file's header), and 30 past U+10FFFF. |
+| `category::code(p)` | Julia's `category_code` of the code point `p` (`specs.Category.code`), on every `u32`: 30 past U+10FFFF, as Julia's `category_code` on an integer. |
+| `classes::is_space(p)` | Julia's `isspace` (`specs.Classes.is_space`): ' ', '\t' to '\r', U+0085, and from U+00A0 the categories Zs, Zl and Zp (Zl and Zp new in 1.14), which is Unicode's `White_Space`. |
+| `classes::is_letter`, `is_numeric`, `is_punct`, `is_assigned` | Julia's `isletter` (Lu to Lo), `isnumeric` (Nd to No), `ispunct` (Pc to Po) and `Base.Unicode.isassigned` (Cn excluded, to Co), each `specs.Classes`' transcription of Julia's definition on `category_code`. |
 | `grapheme_table::STARTS`, `VALUES` (generated) | The grapheme cluster break properties as runs: 2,168 of them, each value a byte, utf8proc's boundclass below 64 and Indic_Conjunct_Break times 64 (the list is in the file's header). |
 | `grapheme_table::property(p)` | Code point `p`'s properties byte (`specs.GraphemeTable.property`); past U+10FFFF, Other, as utf8proc has it. |
 | `grapheme::is_break(state, c1, c2)` | Julia's `isgraphemebreak!(state, c1, c2)` on code points: whether a cluster breaks between `c1` and `c2`, with `state` moved on (`specs.Grapheme.step_break`, `step_state` of the two properties). Start a text at state 0 and call it on each pair in order; the state is utf8proc's own, so a state Julia gives works here. |
@@ -44,6 +50,11 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
   values of rc1's `isprint` (ASCII, a letter and an arrow that print, an unassigned code point, a
   format character, a surrogate and U+10FFFF), and `lookup_finds_each_run` checks `lookup` at each
   start of a small table, the code point before it, and past the last.
+- **Tests, category** (#1453): `category_known_values` checks `code` on one code point of each of the
+  30 categories, and on U+0378 and U+10FFFF (Cn), U+110000, U+1FFFFF and 2^32 - 1 (30);
+  `classes_known_values` checks `is_space` on ASCII's six, U+0085, U+00A0, U+2028 and U+2029 (new in
+  1.14), U+1680, U+202F and U+3000, and not on U+000E, U+001F, U+180E, U+200B, U+FEFF and `a`; and the
+  other classes on a few each. The values are rc1's.
 - **Tests, graphemes** (#42): `grapheme_known_values` checks the properties and breaks on known
   values (CR LF, a combining accent, an emoji modifier, three Regional_Indicators, a ZWJ family and a
   ZWJ after a letter, KA virama SSA and a virama with no consonant before it, Hangul L, LV and T);
@@ -59,7 +70,8 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
   (`src/bidi_samples.rt`).
 - **Proofs:** `bazel build //crates/util/unicode` proves `lookup` against `run_value` for any sorted table
   (`proofs/Search.antt`'s `run_value-at`, with the loop's invariant in `proofs/Invariants.antt`), and
-  each table's sortedness by computation where its lookup calls `lookup`. Each table's answer is
+  each table's sortedness by computation where its lookup calls `lookup`. `classes`' functions are
+  proved against `specs.Classes`, Julia's definitions on `category_code`, by the prover alone. Each table's answer is
   generated with it (`proofs/Tables.antt`). The root is `#![total]` and `#![never_panics]`, and its
   limit (`specs/Allows.antt`, #950) is `no_more`: no allocation, system call, IO or thread.
 - **Proofs, bidi:** `start`, `step` and `balanced` are proved against `specs.Bidi`, a transcription of
@@ -79,12 +91,15 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
   written; `unicode_test` checks known values of the lookup. The built lookup was compared with rc1's
   `isprint` on all 1,114,112 code points by hand, with #1065's `compare.jl` and its driver (none
   differ); that check is not in the repository.
+  The category table is Julia's `category_code` on every code point from 0 to 0x1fffff, read the same
+  way; the generator first checks that `category_code` of each `Char` is that of its code point.
   The grapheme table is read from Julia's behaviour, not from utf8proc's struct: after `a` (Other, no
   InCB), from state 0, `isgraphemebreak!`'s state is the next code point's own boundclass and InCB, on
   every code point.
 - **Up to date:** presubmit's generated-files check (`tools/typescript/src/generated.ts`) reruns the generator
   under the reference Julia and compares `src/print.rt`, `specs/Print.antt`, `src/grapheme_table.rt`,
-  `specs/GraphemeTable.antt`, `src/grapheme_samples.rt`, `src/bidi_samples.rt` and `proofs/Tables.antt`,
+  `specs/GraphemeTable.antt`, `src/grapheme_samples.rt`, `src/bidi_samples.rt`, `src/category.rt`,
+  `specs/Category.antt` and `proofs/Tables.antt`,
   headers included, so a table from another utf8proc or Unicode version fails it. Without the reference
   Julia the check is skipped.
 
