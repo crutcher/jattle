@@ -1,6 +1,7 @@
--- Ten rows of the table, two or three of each kind, each with one equation that says all it does: what it gives, and the state after it, whatever
--- state it finds. That is what "specified in full" means here. Nothing else in the folder rests on these; they show that the rows can be
--- reasoned about as they stand.
+-- Ten rows of the table, from each kind at least one, with equations that say all they do: what a row gives or throws, and the state after it,
+-- whatever state it finds. Nothing else in the folder rests on these; they show that the rows can be reasoned about as they stand.
+-- Left out, and to be read in the rows themselves: arguments of the wrong type or number but where an equation has them, atomic elements, windows onto
+-- another object's bytes, a Memory without cells, and constants that exist already.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bool use eqb, leb
 from std.Bool use false, true, ◌&&◌
@@ -14,13 +15,13 @@ from julia.State use
     Cell, Obj, Ref, State, Text, Ty, Val, bits, clock, constant, def, empty, gave_up, item, means, more, number, ref, struct, sym, typ
 from julia.Lists use len, nth, set
 from julia.Maps use get, get-put, put
-from julia.Types use alike, is_named, isa_type, typeof
-from julia.Rows use Judge, Verdict, bool, fails, holds, settle, unsure
+from julia.Types use alike, is_named, isa_type, same_ty, typeof
+from julia.Rows use Judge, Verdict, bool, fails, holds, settle, type_error, unsure
 from julia.Verbs use Got, give, got, obj_set, perform, stopped, stored, threw, with_defs, ◌>>=◌
-from julia.TypeRows use is_type, isa_row, typeof_row
+from julia.TypeRows use TYPE, is_type, isa_row, typeof_row
 from julia.Memory use element_type, memoryrefget_row, memoryrefnew_row, memoryrefset_row
 from julia.Globals use declare_const_row, own
-from julia.Intrinsics use bits_of, intrinsic
+from julia.Intrinsics use as_bits, bits_of, intrinsic
 from julia.Outside use outside, says, wonders
 from julia.Record use is_atomic
 from julia.Calls use Here, builtin
@@ -28,20 +29,21 @@ from julia.Fields use ref_type
 
 mod _ (J : Judge) (me : Ref) (s : State) where
 
-  -- ---- Operations on bits. They read one thing of the state: how wide the type is, here an Int64.
+  -- ---- Operations on bits. They read one thing of the state: that the type is primitive, and how wide it is. `T` may be any such type; that it's
+  -- the same as itself computes for each.
 
-  add_int_gives : (a b : ℕ) → bits_of s.defs K.Int64 ≡ some 64
-      → perform me (intrinsic N.add_int J (bits K.Int64 a ∷ (bits K.Int64 b ∷ []))) s ≡ (got (bits K.Int64 ((a + b) % 2 ^ 64)), s)
-  add_int_gives a b w = rw w refl
+  mod _ (T : Ty) (w : ℕ) (wide : bits_of s.defs T ≡ some w) (itself : same_ty T T ≡ true) where
 
-  -- An unsigned division throws Julia's DivideError if it's by zero, and nothing else can go wrong.
-  udiv_int_gives : (a b : ℕ) → bits_of s.defs K.Int64 ≡ some 64 → eqb b 0 ≡ false
-      → perform me (intrinsic N.udiv_int J (bits K.Int64 a ∷ (bits K.Int64 b ∷ []))) s ≡ (got (bits K.Int64 (a / b)), s)
-  udiv_int_gives a b w z = rw (w, z) refl
+    add_int_gives : (a b : ℕ) → perform me (intrinsic N.add_int J (bits T a ∷ (bits T b ∷ []))) s ≡ (got (as_bits T ((a + b) % 2 ^ w)), s)
+    add_int_gives a b = rw (itself, wide) refl
 
-  udiv_int_throws : (a : ℕ) → bits_of s.defs K.Int64 ≡ some 64
-      → perform me (intrinsic N.udiv_int J (bits K.Int64 a ∷ (bits K.Int64 0 ∷ []))) s ≡ (threw (struct K.DivideError empty), s)
-  udiv_int_throws a w = rw w refl
+    -- An unsigned division throws Julia's DivideError if it's by zero, and nothing else can go wrong.
+    udiv_int_gives : (a b : ℕ) → eqb b 0 ≡ false
+        → perform me (intrinsic N.udiv_int J (bits T a ∷ (bits T b ∷ []))) s ≡ (got (as_bits T (a / b)), s)
+    udiv_int_gives a b z = rw (itself, wide, z) refl
+
+    udiv_int_throws : (a : ℕ) → perform me (intrinsic N.udiv_int J (bits T a ∷ (bits T 0 ∷ []))) s ≡ (threw (struct K.DivideError empty), s)
+    udiv_int_throws a = rw (itself, wide) refl
 
   -- ---- Types. They read the definitions and change nothing.
 
@@ -53,6 +55,9 @@ mod _ (J : Judge) (me : Ref) (s : State) where
   as_said holds = got (bool true)
   as_said fails = got (bool false)
   as_said (unsure why) = stopped (gave_up why)
+
+  isa_refuses : (x T : Val) → is_type T ≡ false → perform me (isa_row J x T) s ≡ perform me (type_error "isa" "" TYPE T) s
+  isa_refuses x T n = rw n refl
 
   isa_gives : (x : Val) (t : Ty) → is_type (typ t) ≡ true → perform me (isa_row J x (typ t)) s ≡ (as_said (J.sub s.defs (isa_type x) t), s)
   isa_gives x t y = rw y (by_verdict (J.sub s.defs (isa_type x) t))
@@ -75,6 +80,14 @@ mod _ (J : Judge) (me : Ref) (s : State) where
       → perform me (memoryrefget_row (item t r e) PLAIN (bits K.Bool b)) s ≡ (got v, s)
   memoryrefget_gives t r e o v b there no_window no_string some_cells plain here = rw (plain, there, no_window, no_string, some_cells, there, here) refl
 
+  -- an element that was never given a value
+  memoryrefget_throws : (t : Ty) (r : Ref) (e : ℕ) (o : Obj) (b : ℕ)
+      → get r s.heap ≡ some o → alike K.Window o.type ≡ false → alike K.String o.type ≡ false → eqb (len o.cells) 0 ≡ false
+      → is_atomic t ≡ false
+      → nth o.cells e ≡ some none
+      → perform me (memoryrefget_row (item t r e) PLAIN (bits K.Bool b)) s ≡ (threw (struct K.UndefRefError empty), s)
+  memoryrefget_throws t r e o b there no_window no_string some_cells plain here = rw (plain, there, no_window, no_string, some_cells, there, here) refl
+
   stored_there : (r : Ref) (e : ℕ) (c : Cell) (o : Obj) → get r s.heap ≡ some o → stored r e c s ≡ record s { heap = put r (obj_set e c o) s.heap }
   stored_there r e c o there = rw there refl
 
@@ -86,6 +99,14 @@ mod _ (J : Judge) (me : Ref) (s : State) where
       → perform me (memoryrefset_row J (item t r e) v PLAIN (bits K.Bool b)) s ≡ (got v, stored r e (some v) s)
   memoryrefset_gives t r e o old v b there no_window no_string some_cells plain here fits =
     rw (plain, there, no_window, no_string, some_cells, fits, there, here) (ap (λ u. (got v, u)) (stored_there r e (some v) o there))
+
+  -- a value that the elements' type doesn't take
+  memoryrefset_refuses : (t : Ty) (r : Ref) (e : ℕ) (o : Obj) (v : Val) (b : ℕ)
+      → get r s.heap ≡ some o → alike K.Window o.type ≡ false → alike K.String o.type ≡ false → eqb (len o.cells) 0 ≡ false
+      → is_atomic t ≡ false
+      → J.sub s.defs (isa_type v) (element_type t) ≡ fails
+      → perform me (memoryrefset_row J (item t r e) v PLAIN (bits K.Bool b)) s ≡ perform me (type_error "memoryrefset!" "" (element_type t) v) s
+  memoryrefset_refuses t r e o v b there no_window no_string some_cells plain fits = rw (plain, there, no_window, no_string, some_cells, fits) refl
 
   -- `memoryref(m, i)`, for a Memory with cells: a reference to its i-th element, or a BoundsError. No order is asked and no element read.
   memoryrefnew_gives : (t : Ty) (r : Ref) (o : Obj) (i b : ℕ)
