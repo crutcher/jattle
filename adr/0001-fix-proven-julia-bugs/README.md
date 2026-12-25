@@ -46,4 +46,4 @@ A case qualifies only when all of these hold:
 ## Cases
 
 The cases, their write-ups and the fork's patches are indexed in [variants/](../../variants/README.md);
-`tools/python/adr_cases.py` is the list, and presubmit checks the index against it.
+`tools/typescript/src/adr_cases.ts` is the list, and presubmit checks the index against it.

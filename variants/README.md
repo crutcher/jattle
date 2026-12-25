@@ -11,7 +11,7 @@ each program whose output differs, with its reason.
 
 ## Fixes in Verne: the cases
 
-`tools/python/adr_cases.py` is the list, with where each case is encoded (a spec, a test, a
+`tools/typescript/src/adr_cases.ts` is the list, with where each case is encoded (a spec, a test, a
 conformance file); presubmit checks that this table, the write-ups and those places agree with it.
 Add a case there first, then its write-up here.
 
