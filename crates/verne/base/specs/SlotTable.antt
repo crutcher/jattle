@@ -1,0 +1,304 @@
+-- `Dict`'s open-addressing table (#2042, docs/design/collections.md §5.2), transcribed from base/dict.jl
+-- (and `_tablesz`, base/abstractdict.jl:587) at v1.14.0-rc1, apart from the keys and values: a slot
+-- holds its metadata byte (`slots`) and its entry's handle (`ents`), which the caller maps to a key and
+-- a value. A key enters as its hash word, and is compared by the caller's test. Indices are Julia's,
+-- 1-based: slot `j` is list place `j - 1`; 0 is "none" where Julia returns -1 or 0.
+--
+-- Where dict.jl writes `(i & (sz-1)) + 1` this writes `i % sz + 1`: a table's size is always a power
+-- of two (`tablesz`), or 0 before the first insert, so the two agree. Reads past the end give 0 and
+-- writes past it do nothing, so no definition needs the table's invariant; dict.jl's never go there.
+-- Each definition names the lines it transcribes.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, replicate, set
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from Rattle.base.types use slot_table-Probe, Found, Free, Full, slot_table-Placed, Existing, Added
+
+-- The metadata bytes (dict.jl:66): empty, removed (a tombstone), and full (`0x80` and up).
+abbrev pub deleted : ℕ
+deleted = 127
+
+abbrev pub filled : ℕ → Bool
+filled b = leb 128 b
+
+-- `age` is a `UInt`: it wraps.
+abbrev pub inc : ℕ → ℕ
+inc a = (a + 1) % 2 ^ 64
+
+-- `count + 1` and `ndel + 1`, stopping at the top word (no table gets there).
+abbrev pub succ_w : ℕ → ℕ
+succ_w c = cond (ltb c (2 ^ 64 - 1)) (c + 1) c
+
+
+-- Slot `j`'s byte, or entry; 0 past the end.
+abbrev pub at : List ℕ → ℕ → ℕ
+at xs j = get_or xs (j - 1) 0
+
+-- The next slot round the table, and the one before (dict.jl:259, :641).
+abbrev pub nxt : ℕ → ℕ → ℕ
+nxt sz j = cond (eqb sz 0) j (j % sz + 1)
+
+abbrev pub prv : ℕ → ℕ → ℕ
+prv sz j = cond (eqb j 1) sz (j - 1)
+
+-- `hashindex` (dict.jl:128-133): the home slot of a key whose `hash` is `hk`; `_shorthash7` (dict.jl:123):
+-- its top 7 bits, with the high bit set.
+abbrev pub hashindex : ℕ → ℕ → ℕ
+hashindex hk sz = cond (eqb sz 0) 1 (hk % sz + 1)
+
+abbrev pub shorthash7 : ℕ → ℕ
+shorthash7 hk = hk / 2 ^ 57 + 128
+
+-- `_tablesz` (abstractdict.jl:587): 16, or the least power of two at least `x`, which is
+-- `one << top_set_bit(x - 1)`. Doubling 64 times passes every word.
+abbrev pub grow : ℕ → ℕ → ℕ → ℕ
+grow p x zero = p
+grow p x (suc k) = cond (ltb p x) (grow (p * 2) x k) p
+
+abbrev pub tablesz : ℕ → ℕ
+tablesz x = cond (ltb x 16) 16 (grow 16 x 64)
+
+-- The largest table modelled: a bigger one is out of memory, where Julia would throw.
+abbrev pub max_slots : ℕ
+max_slots = 2 ^ 40
+
+-- `maxallowedprobe` and `maxprobeshift` (dict.jl:28-29): an insert probes past `maxprobe` up to
+-- `max(16, sz >> 6)` steps before it grows the table.
+abbrev pub maxallowed : ℕ → ℕ
+maxallowed sz = cond (ltb (sz / 64) 16) 16 (sz / 64)
+
+-- A table: `Dict`'s fields (dict.jl:65-75), with `ents` for `keys` and `vals`.
+pub record Tab : Type 0 where
+  pub slots : List ℕ
+  pub ents : List ℕ
+  pub ndel : ℕ
+  pub count : ℕ
+  pub age : ℕ
+  pub idxfloor : ℕ
+  pub maxprobe : ℕ
+  pub popcursor : ℕ
+
+-- `Dict{K,V}()` (dict.jl:77-82): no slots, `idxfloor = max(1, 0)`, `popcursor = 1`.
+abbrev pub fresh : Tab
+fresh = record { slots = []; ents = []; ndel = 0; count = 0; age = 0; idxfloor = 1; maxprobe = 0; popcursor = 1 }
+
+-- A fallible step's table, or none; an insert's or `pop!`'s answer with the table after it.
+abbrev pub kept : Bool → Tab → Option Tab
+kept true t = some t
+kept false t = none
+
+abbrev pub pack : Option slot_table-Placed → Tab → Option (slot_table-Placed × Tab)
+pack none t = none
+pack (some p) t = some (p, t)
+
+abbrev pub pack_pop : Option ℕ → Tab → Option (ℕ × Tab)
+pack_pop none t = none
+pack_pop (some e) t = some (e, t)
+
+-- `ht_keyindex` (dict.jl:241-263): from slot `j`, `k` more steps; a hit is an equal short hash whose entry
+-- the caller's test `m` accepts (`key === k || isequal(key, k)`).
+abbrev pub find_from : (ℕ → Bool) → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+find_from m ss es sz sh j zero =
+  cond (eqb (at ss j) 0) 0 (cond (eqb (at ss j) sh && m (at es j)) j 0)
+find_from m ss es sz sh j (suc k) =
+  cond (eqb (at ss j) 0) 0 (cond (eqb (at ss j) sh && m (at es j)) j (find_from m ss es sz sh (nxt sz j) k))
+
+abbrev pub find : (ℕ → Bool) → Tab → ℕ → ℕ
+find m t hk =
+  cond (eqb (Tab.count t) 0) 0
+    (find_from m (Tab.slots t) (Tab.ents t) (length (Tab.slots t)) (shorthash7 hk)
+      (hashindex hk (length (Tab.slots t))) (Tab.maxprobe t))
+
+-- `ht_keyindex2_shorthash!`'s second loop (dict.jl:304-316): past `maxprobe`, the first slot not full, at
+-- step `iter` (the new `maxprobe`), while `r` steps remain below `maxallowed`.
+abbrev pub probe2 : List ℕ → ℕ → ℕ → ℕ → ℕ → slot_table-Probe
+probe2 ss sz j iter zero = Full
+probe2 ss sz j iter (suc r) = cond (filled (at ss j)) (probe2 ss sz (nxt sz j) (iter + 1) r) (Free j iter)
+
+-- Its first loop (dict.jl:282-300): from slot `j`, `k` more steps, `avail` the first tombstone seen (0 for
+-- none). An empty slot ends it, at the tombstone if there was one; past `maxprobe` steps the second loop
+-- goes on, unless there was a tombstone.
+abbrev pub probe1 : (ℕ → Bool) → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → slot_table-Probe
+probe1 m ss es sz sh mp j zero avail =
+  cond (eqb (at ss j) 0) (Free (cond (eqb avail 0) j avail) mp)
+    (cond (eqb (at ss j) sh && m (at es j)) (Found j)
+      (cond (eqb (cond (eqb (at ss j) deleted && eqb avail 0) j avail) 0)
+        (probe2 ss sz (nxt sz j) (mp + 1) (maxallowed sz - (mp + 1)))
+        (Free (cond (eqb (at ss j) deleted && eqb avail 0) j avail) mp)))
+probe1 m ss es sz sh mp j (suc k) avail =
+  cond (eqb (at ss j) 0) (Free (cond (eqb avail 0) j avail) mp)
+    (cond (eqb (at ss j) sh && m (at es j)) (Found j)
+      (probe1 m ss es sz sh mp (nxt sz j) k (cond (eqb (at ss j) deleted && eqb avail 0) j avail)))
+
+abbrev pub probe : (ℕ → Bool) → Tab → ℕ → slot_table-Probe
+probe m t hk =
+  probe1 m (Tab.slots t) (Tab.ents t) (length (Tab.slots t)) (shorthash7 hk) (Tab.maxprobe t)
+    (hashindex hk (length (Tab.slots t))) (Tab.maxprobe t) 0
+
+-- `rehash!`'s placing of one entry (dict.jl:167-170): the first empty slot from `j`, `k` steps at most.
+abbrev pub place : List ℕ → ℕ → ℕ → ℕ → ℕ
+place ss sz j zero = j
+place ss sz j (suc k) = cond (eqb (at ss j) 0) j (place ss sz (nxt sz j) k)
+
+-- Old slot `i` moved into the new table `st` (dict.jl:163-176): its byte kept, its probe distance into
+-- `maxprobe`, `count` one more.
+abbrev pub move : (ℕ → ℕ) → List ℕ → List ℕ → ℕ → ℕ → Tab → Tab
+move hs olds oldes nsz i st =
+  cond (filled (at olds i))
+    (record st {
+      slots = set (Tab.slots st) (place (Tab.slots st) nsz (hashindex (hs (at oldes i)) nsz) nsz - 1) (at olds i);
+      ents = set (Tab.ents st) (place (Tab.slots st) nsz (hashindex (hs (at oldes i)) nsz) nsz - 1) (at oldes i);
+      count = succ_w (Tab.count st);
+      maxprobe = cond (ltb (Tab.maxprobe st)
+          ((place (Tab.slots st) nsz (hashindex (hs (at oldes i)) nsz) nsz + nsz - hashindex (hs (at oldes i)) nsz) % nsz))
+        ((place (Tab.slots st) nsz (hashindex (hs (at oldes i)) nsz) nsz + nsz - hashindex (hs (at oldes i)) nsz) % nsz)
+        (Tab.maxprobe st) })
+    st
+
+-- Old slots `i` to `i + k - 1`, in order.
+abbrev pub moves : (ℕ → ℕ) → List ℕ → List ℕ → ℕ → ℕ → ℕ → Tab → Tab
+moves hs olds oldes nsz i zero st = st
+moves hs olds oldes nsz i (suc k) st = moves hs olds oldes nsz (i + 1) k (move hs olds oldes nsz i st)
+
+-- An empty table of `nsz` slots, to move into.
+abbrev pub blank : ℕ → Tab
+blank nsz = record { slots = replicate nsz 0; ents = replicate nsz 0; ndel = 0; count = 0; age = 0; idxfloor = 0;
+  maxprobe = 0; popcursor = 0 }
+
+-- `rehash!(h, newsz)` (dict.jl:139-194), `hs` the entries' hashes: the full slots moved, in slot order,
+-- into `tablesz newsz` slots; none past `max_slots`.
+abbrev pub rehash : (ℕ → ℕ) → Tab → ℕ → Option Tab
+rehash hs t newsz =
+  cond (ltb max_slots (tablesz newsz)) none
+    (cond (eqb (Tab.count t) 0)
+      (some (record t { slots = replicate (tablesz newsz) 0; ents = replicate (tablesz newsz) 0; ndel = 0;
+        maxprobe = 0; age = inc (Tab.age t); idxfloor = 1; popcursor = 1 }))
+      (some (record t {
+        slots = Tab.slots (moves hs (Tab.slots t) (Tab.ents t) (tablesz newsz) 1 (length (Tab.slots t)) (blank (tablesz newsz)));
+        ents = Tab.ents (moves hs (Tab.slots t) (Tab.ents t) (tablesz newsz) 1 (length (Tab.slots t)) (blank (tablesz newsz)));
+        count = Tab.count (moves hs (Tab.slots t) (Tab.ents t) (tablesz newsz) 1 (length (Tab.slots t)) (blank (tablesz newsz)));
+        maxprobe = Tab.maxprobe (moves hs (Tab.slots t) (Tab.ents t) (tablesz newsz) 1 (length (Tab.slots t)) (blank (tablesz newsz)));
+        ndel = 0; age = inc (inc (Tab.age t)); idxfloor = 1; popcursor = 1 })))
+
+-- `_setindex!`'s writes (dict.jl:327-337): entry `e` into the free slot `j` with byte `sh`.
+abbrev pub put : Tab → ℕ → ℕ → ℕ → Tab
+put t j sh e = record t {
+  ndel = Tab.ndel t - cond (eqb (at (Tab.slots t) j) deleted) 1 0;
+  slots = set (Tab.slots t) (j - 1) sh;
+  ents = set (Tab.ents t) (j - 1) e;
+  count = succ_w (Tab.count t);
+  age = inc (Tab.age t);
+  idxfloor = cond (ltb j (Tab.idxfloor t)) j (Tab.idxfloor t) }
+
+-- Then the growth check (dict.jl:339-344): more than 2/3 full, counting tombstones.
+abbrev pub settle : (ℕ → ℕ) → Tab → Option Tab
+settle hs t =
+  cond (ltb (length (Tab.slots t) * 2) ((Tab.count t + Tab.ndel t) * 3))
+    (rehash hs t (cond (ltb 64000 (Tab.count t)) (Tab.count t * 2) (cond (ltb (Tab.count t * 4) 4) 4 (Tab.count t * 4))))
+    (some t)
+
+abbrev pub added : Option Tab → Option (slot_table-Placed × Tab)
+added none = none
+added (some t) = some (Added, t)
+
+-- After the first insert's `rehash!(h, 4)` (dict.jl:272-275), entry `e` at its home slot.
+abbrev pub first_put : (ℕ → ℕ) → ℕ → ℕ → Option Tab → Option (slot_table-Placed × Tab)
+first_put hs hk e none = none
+first_put hs hk e (some t) = added (settle hs (put t (hashindex hk (length (Tab.slots t))) (shorthash7 hk) e))
+
+abbrev pub regrow : (Tab → Option (slot_table-Placed × Tab)) → Option Tab → Option (slot_table-Placed × Tab)
+regrow again none = none
+regrow again (some t) = again t
+
+-- What a probe's answer does (dict.jl:362-369, :319-321): an equal key's entry is `Existing` (the caller
+-- writes the new key and value into it, and `age` goes up); a free slot takes `e`, `Added`; a full probe
+-- grows the table by 4 (2 past 64000 entries) and tries `again`.
+abbrev pub insert_at : (ℕ → ℕ) → ℕ → ℕ → (Tab → Option (slot_table-Placed × Tab)) → Tab → slot_table-Probe
+  → Option (slot_table-Placed × Tab)
+insert_at hs hk e again t (Found j) = some (Existing (at (Tab.ents t) j), record t { age = inc (Tab.age t) })
+insert_at hs hk e again t (Free j mp) = added (settle hs (put (record t { maxprobe = mp }) j (shorthash7 hk) e))
+insert_at hs hk e again t Full =
+  regrow again (rehash hs t (cond (ltb 64000 (Tab.count t)) (length (Tab.slots t) * 2) (length (Tab.slots t) * 4)))
+
+-- `setindex!(h, v, key)` (dict.jl:358-370) through `ht_keyindex2_shorthash!` (dict.jl:270-322): a key
+-- whose hash is `hk`, tested by `m`, entered as `e`; at most `f` tries (each failed try grew the table).
+abbrev pub insert_f : (ℕ → ℕ) → (ℕ → Bool) → ℕ → ℕ → ℕ → Tab → Option (slot_table-Placed × Tab)
+insert_f hs m hk e zero t = none
+insert_f hs m hk e (suc f) t =
+  cond (eqb (length (Tab.slots t)) 0)
+    (first_put hs hk e (rehash hs t 4))
+    (insert_at hs hk e (insert_f hs m hk e f) t (probe m t hk))
+
+-- Tries enough for any table: each multiplies the size by 2 or more, up to `max_slots`.
+abbrev pub tries : ℕ
+tries = 64
+
+abbrev pub insert : (ℕ → ℕ) → (ℕ → Bool) → ℕ → ℕ → Tab → Option (slot_table-Placed × Tab)
+insert hs m hk e t = insert_f hs m hk e tries t
+
+-- `_delete!`'s cleanup (dict.jl:640-646): slot `j` emptied, then each tombstone just before it, `k` steps at
+-- most; with the number emptied, from `c`.
+abbrev pub clear_back : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ × ℕ
+clear_back ss sz j c zero = (ss, c)
+clear_back ss sz j c (suc k) =
+  cond (eqb (at (set ss (j - 1) 0) (prv sz j)) deleted)
+    (clear_back (set ss (j - 1) 0) sz (prv sz j) (c + 1) k)
+    (set ss (j - 1) 0, c + 1)
+
+-- `_delete!(h, j)` (dict.jl:631-656): no tombstone when the next slot is empty, and the tombstones before
+-- go too; else a tombstone.
+abbrev pub delete_at : Tab → ℕ → Tab
+delete_at t j =
+  cond (eqb (at (Tab.slots t) (nxt (length (Tab.slots t)) j)) 0)
+    (record t {
+      slots = (clear_back (Tab.slots t) (length (Tab.slots t)) j 0 (length (Tab.slots t))).0;
+      ndel = succ_w (Tab.ndel t) - (clear_back (Tab.slots t) (length (Tab.slots t)) j 0 (length (Tab.slots t))).1;
+      count = Tab.count t - 1;
+      age = inc (Tab.age t) })
+    (record t { slots = set (Tab.slots t) (j - 1) deleted; ndel = succ_w (Tab.ndel t); count = Tab.count t - 1;
+      age = inc (Tab.age t) })
+
+-- `delete!(h, key)` (dict.jl:681-687).
+abbrev pub delete : (ℕ → Bool) → Tab → ℕ → Tab
+delete m t hk = cond (eqb (find m t hk) 0) t (delete_at t (find m t hk))
+
+-- `skip_deleted(h, i)` (dict.jl:689-697): the first full slot from `i` (from 1 for 0), or 0.
+abbrev pub skip_from : List ℕ → ℕ → ℕ → ℕ
+skip_from ss j zero = 0
+skip_from ss j (suc k) = cond (filled (at ss j)) j (skip_from ss (j + 1) k)
+
+abbrev pub skip : List ℕ → ℕ → ℕ
+skip ss i = skip_from ss (cond (eqb i 0) 1 i) (length ss + 1 - cond (eqb i 0) 1 i)
+
+-- `pop!(h)` (dict.jl:620-629): the first full slot from `popcursor`, else from `idxfloor` (which moves up
+-- to it, `skip_deleted_floor!`, dict.jl:698-704); its entry, and the table without it. None when empty.
+abbrev pub pop_at : Tab → ℕ → Option (ℕ × Tab)
+pop_at t idx = cond (eqb idx 0) none (some (at (Tab.ents t) idx, delete_at (record t { popcursor = idx + 1 }) idx))
+
+abbrev pub pop : Tab → Option (ℕ × Tab)
+pop t =
+  cond (eqb (Tab.count t) 0) none
+    (cond (eqb (skip (Tab.slots t) (Tab.popcursor t)) 0)
+      (pop_at (cond (eqb (skip (Tab.slots t) (Tab.idxfloor t)) 0) t
+          (record t { idxfloor = skip (Tab.slots t) (Tab.idxfloor t) }))
+        (skip (Tab.slots t) (Tab.idxfloor t)))
+      (pop_at t (skip (Tab.slots t) (Tab.popcursor t))))
+
+-- `empty!(h)` (dict.jl:224-238): every slot empty, the size kept.
+abbrev pub empty : Tab → Tab
+empty t = record t { slots = replicate (length (Tab.slots t)) 0; ndel = 0; count = 0; maxprobe = 0;
+  age = inc (Tab.age t); idxfloor = cond (eqb (length (Tab.slots t)) 0) 1 (length (Tab.slots t)); popcursor = 1 }
+
+-- `sizehint!(d, n; shrink)` (dict.jl:196-204), `maxv` the key type's `max_values` (abstractset.jl:96-107):
+-- room for 1.5 times `n` (at least `length(d)`, at most `maxv`); rehashed when that size differs (with
+-- `shrink`) or is larger (without).
+abbrev pub hint_size : Tab → ℕ → ℕ → ℕ
+hint_size t n maxv =
+  tablesz ((3 * cond (ltb maxv (cond (ltb n (Tab.count t)) (Tab.count t) n)) maxv (cond (ltb n (Tab.count t)) (Tab.count t) n) + 1) / 2)
+
+abbrev pub sizehint : (ℕ → ℕ) → Tab → ℕ → ℕ → Bool → Option Tab
+sizehint hs t n maxv shrink =
+  cond (cond shrink (eqb (hint_size t n maxv) (length (Tab.slots t))) (leb (hint_size t n maxv) (length (Tab.slots t))))
+    (some t) (rehash hs t (hint_size t n maxv))

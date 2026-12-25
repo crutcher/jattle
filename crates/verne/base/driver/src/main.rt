@@ -7,6 +7,7 @@ use base::int_power;
 use base::ints;
 use base::print;
 use base::shortest;
+use base::slot_table::{self, EntryHash, EntryMatch, Placed, Table};
 use base::word::{self, Word};
 use base::values::{Exception, Outcome, Value};
 use driver::{hex_nat, hex_word, lines, put_hex_bytes, put_word, read_all, words, write_all};
@@ -116,6 +117,122 @@ impl ElemHash for IntFloat {
 
     fn hash_elem(&self, i: usize, h: u64) -> u64 {
         if i == 0 { hashing::hash_uint64(self.a, h) } else { hashing::hash_float64(self.b, h) }
+    }
+}
+
+/// The hashes of a table's entries, by handle (`dict`); 0 past the end.
+#[derive(Drop)]
+struct Hashes<'a> {
+    hs: &'a [u64],
+}
+
+impl<'a> EntryHash for Hashes<'a> {
+    ghost hash_of = { λ s e. get_or s.hs.now e 0 };
+
+    fn entry_hash(&self, e: u32) -> u64 {
+        let i = e as usize;
+        if i < self.hs.len() { self.hs[i] } else { 0 }
+    }
+}
+
+/// Whether an entry's key is `k` (`dict`): keys by handle, 0 past the end.
+#[derive(Drop)]
+struct Hit<'a> {
+    ks: &'a [u64],
+    k: u64,
+}
+
+impl<'a> EntryMatch for Hit<'a> {
+    ghost hit = { λ s e. eqb (get_or s.ks.now e 0) s.k };
+
+    fn entry_hit(&self, e: u32) -> bool {
+        let i = e as usize;
+        (if i < self.ks.len() { self.ks[i] } else { 0 }) == self.k
+    }
+}
+
+/// The `String` key numbered `k` (`dict`): its bytes, the lowest first, up to the highest that isn't 0.
+fn key_bytes(k: u64) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut x = k;
+    while x > 0 {
+        out.push((x % 256) as u8);
+        x = x / 256;
+    }
+    out
+}
+
+/// `dict strs n v`: a `Dict` with `Int64` keys (`String` keys, for `strs`) after the `n` operations that
+/// `n` words of `v` name, as the oracle reads them; then its slot bytes, the keys of its full slots in slot
+/// order, and its `count`, `ndel`, `maxprobe`, `age` and `idxfloor`.
+fn dict_run(out: &mut Vec<u8>, strs: bool, n: u64, v: &Nat) {
+    let mut t = slot_table::fresh();
+    let mut ks: Vec<u64> = Vec::new();
+    let mut hs: Vec<u64> = Vec::new();
+    for &w in &limbs_of(n, v) {
+        let b = w % 256;
+        let c = b % 16;
+        let k = if b >= 192 { w >> 8 } else { (w >> 8) % 48 };
+        let hk = if strs {
+            hashing::hash_string(&key_bytes(k), hashing::HASH_SEED)
+        } else {
+            hashing::hash_uint64(k, hashing::HASH_SEED)
+        };
+        let emptying = (c == 14) & ((w >> 8) % 8 == 0);
+        if (c <= 8) | (c == 15) | ((c == 14) & !emptying) {
+            if ks.len() >= 4294967295 {
+                break;
+            }
+            // The new entry's hash is there before the insertion, which may rehash with it.
+            let e = ks.len() as u32;
+            ks.push(k);
+            hs.push(hk);
+            let placed = slot_table::insert(&mut t, hk, e, &Hit { ks: &ks, k: k }, &Hashes { hs: &hs });
+            match placed {
+                Some(Placed::Added) => {}
+                Some(Placed::Existing(_)) => {
+                    let _ = ks.pop();
+                    let _ = hs.pop();
+                }
+                None => break,
+            }
+        } else if c <= 11 {
+            slot_table::delete(&mut t, hk, &Hit { ks: &ks, k: k });
+        } else if c == 12 {
+            if !slot_table::sizehint(&mut t, (w >> 8) % 100, 9223372036854775807, (w >> 16) % 2 == 1, &Hashes { hs: &hs }) {
+                break;
+            }
+        } else if c == 13 {
+            let _ = slot_table::pop(&mut t);
+        } else {
+            slot_table::empty(&mut t);
+        }
+    }
+    if t.slots.len() == 0 {
+        out.push(45);
+    } else {
+        put_hex_bytes(out, &t.slots);
+    }
+    out.push(32);
+    let mut any = false;
+    let mut j: usize = 0;
+    while j < t.slots.len() {
+        if t.slots[j] >= 128 {
+            if any {
+                out.push(44);
+            }
+            any = true;
+            let e = if j < t.ents.len() { t.ents[j] as usize } else { 0 };
+            put_word(out, if e < ks.len() { ks[e] } else { 0 });
+        }
+        j += 1;
+    }
+    if !any {
+        out.push(45);
+    }
+    for x in [t.count, t.ndel, t.maxprobe, t.age, t.idxfloor] {
+        out.push(32);
+        put_word(out, x);
     }
 }
 
@@ -465,6 +582,18 @@ fn respond(src: &[u8]) -> Vec<u8> {
                 }
                 put_word(&mut out, if op == b"hashset" { hashing::hash_set(&es, h) } else { hashing::hash_dict(&es, h) });
             }
+            out.push(10);
+            continue;
+        }
+        if op == b"dict" {
+            // `dict strs n v`: the slot table after `n` operations (#2042), with `String` keys for `strs`.
+            if w.len() < 4 {
+                continue;
+            }
+            let strs = hex_word(&line[w[1].0..w[1].1]) != 0;
+            let n = hex_word(&line[w[2].0..w[2].1]);
+            let v = hex_nat(&line[w[3].0..w[3].1]);
+            dict_run(&mut out, strs, n, &v);
             out.push(10);
             continue;
         }

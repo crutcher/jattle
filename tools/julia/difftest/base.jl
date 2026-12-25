@@ -25,6 +25,40 @@ struct Decomposed{T<:Integer} <: Real
 end
 Base.decompose(x::Decomposed) = (x.num, x.pow, x.den)
 
+# The `String` key numbered `k`: its bytes, the lowest first, up to the highest that isn't 0.
+key_string(k::UInt64) = String(UInt8[(k >> (8 * i)) & 0xff for i in 0:(cld(64 - leading_zeros(k), 8) - 1)])
+key_number(s::String) = sum(UInt64(b) << (8 * (i - 1)) for (i, b) in enumerate(codeunits(s)); init = UInt64(0))
+
+# Each word names an operation by its low byte `b`: an insertion, a deletion, a `sizehint!`, a `pop!` or an
+# `empty!`, of the key `w >> 8` (when `b ≥ 192`) or `(w >> 8) % 48`.
+function dict_run(strs, n, v)
+    d = strs ? Dict{String, Int}() : Dict{Int64, Int}()
+    key(k) = strs ? key_string(k) : reinterpret(Int64, k)
+    for w in reinterpret.(UInt64, limbs(n, v))
+        b = w % 256
+        c = b % 16
+        k = b >= 192 ? w >> 8 : (w >> 8) % 48
+        emptying = c == 14 && (w >> 8) % 8 == 0
+        if c <= 8 || c == 15 || (c == 14 && !emptying)
+            d[key(k)] = 0
+        elseif c <= 11
+            delete!(d, key(k))
+        elseif c == 12
+            sizehint!(d, Int((w >> 8) % 100); shrink = (w >> 16) % 2 == 1)
+        elseif c == 13
+            isempty(d) || pop!(d)
+        else
+            empty!(d)
+        end
+    end
+    s = d.slots
+    hex = isempty(s) ? "-" : bytes2hex(collect(s))
+    num(x) = strs ? key_number(x) : reinterpret(UInt64, x)
+    ks = [string(num(d.keys[i]), base = 16) for i in eachindex(s) if s[i] >= 0x80]
+    join([hex, isempty(ks) ? "-" : join(ks, ","),
+          (string(x, base = 16) for x in (d.count, d.ndel, d.maxprobe, d.age, d.idxfloor))...], " ")
+end
+
 # The fixed-width integers (#1645), by their code in the `x…` operations: a word cut to the type's width,
 # read as the type; a result written back as its word.
 const FIXED = (UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int64, UInt128, Int128)
@@ -166,6 +200,9 @@ const OPS = Dict(
     "hashpair" => (a, b, h) -> hash(i64(a) => f64(b), UInt64(h)),
     "hashset" => (n, v, h) -> hash(Set(limbs(n, v)), UInt64(h)),
     "hashdict" => (n, v, h) -> hash(Dict(k => ~k for k in limbs(n, v)), UInt64(h)),
+    # The slot table (#2042): a `Dict` with `Int64` keys (`String` keys, for `strs`) after the operations that
+    # `n` words of `v` name, then its slots, its full slots' keys in slot order, and its counters.
+    "dict" => (strs, n, v) -> dict_run(strs != 0, n, v),
     "ilt" => (a, b) -> i64(a) < i64(b),
     "ishl" => (a, b) -> word(i64(a) << i64(b)),
     "isshr" => (a, b) -> word(i64(a) >> i64(b)),
