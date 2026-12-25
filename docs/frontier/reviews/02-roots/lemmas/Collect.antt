@@ -1,0 +1,280 @@
+-- A collection between two moves changes nothing (#1638).
+--
+-- - `step-sound`: the shared step, where every root is held: it is the step of a heap that is never
+--   collected, it ends no run as `lost`, and it leaves every root held. It says nothing of callers.
+-- - `gc-same`: so a run of the machine with a collection before any of its moves is the run with none,
+--   move for move, if each collection is from `roots`.
+-- - `rec-same`: and the recursion over a heap collected before it starts is the recursion over one that
+--   never was. Its callers need no roots, as nothing is collected while they wait.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌
+from Rattle.roots.specs.Model use
+    Val, at, upd, push, size, Proc, Instr, Prog, Gone, never, End, Ctl, first, with_heap, loaded, stored, step, run_at, code, Out, back, back?, rec_ctl, rec, Susp, State, settle, move_ctl, move, on, go, go_gc, row, frames, roots, Reach, Held, AllHeld, Collects, then_allowed, Allowed, num, ref, new, load, store, gload, gstore, call, ret, value, fault, lost, next, enter, ends, root, field
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+from native.List use length
+
+-- ---- Reading what was written
+
+pub at-upd : (xs : List Val) (i : ℕ) (v : Val) (j : ℕ) → (at (upd xs i v) j ≡ at xs j) ⊎ (at (upd xs i v) j ≡ v)
+at-upd [] i v j = inl refl
+at-upd (x ∷ xs) zero v zero = inr refl
+at-upd (x ∷ xs) zero v (suc j) = inl refl
+at-upd (x ∷ xs) (suc i) v zero = inl refl
+at-upd (x ∷ xs) (suc i) v (suc j) = at-upd xs i v j
+
+pub at-push : (xs : List Val) (v : Val) (j : ℕ) → (at (push xs v) j ≡ at xs j) ⊎ (at (push xs v) j ≡ v)
+at-push [] v zero = inr refl
+at-push [] v (suc j) = inl refl
+at-push (x ∷ xs) v zero = inl refl
+at-push (x ∷ xs) v (suc j) = at-push xs v j
+
+pub size-upd : (xs : List Val) (i : ℕ) (v : Val) → size (upd xs i v) ≡ size xs
+size-upd [] i v = refl
+size-upd (x ∷ xs) zero v = refl
+size-upd (x ∷ xs) (suc i) v = ap suc (size-upd xs i v)
+
+pub size-push : (xs : List Val) (v : Val) → size (push xs v) ≡ suc (size xs)
+size-push [] v = refl
+size-push (x ∷ xs) v = ap suc (size-push xs v)
+
+-- ---- What holds between moves
+
+-- The process's part: its globals and what its held cells hold are held, and what is gone was made.
+pub record Sound (g : Gone) (p : Proc) : Type 0 where
+  pub globals : AllHeld g (Proc.globals p)
+  pub closed : (h : ℕ) → g h ≡ false → Held g (at (Proc.heap p) h)
+  pub made : (h : ℕ) → g h ≡ true → h < size (Proc.heap p)
+
+abbrev pub EndHeld : Gone → End → Type 0
+EndHeld g (value v) = Held g v
+EndHeld g fault = Unit {0}
+EndHeld g lost = ⊥
+
+abbrev pub CtlHeld : Gone → Ctl → Type 0
+CtlHeld g next = Unit {0}
+CtlHeld g (enter b fr d) = AllHeld g fr
+CtlHeld g (ends e) = EndHeld g e
+
+pub upd-held : (g : Gone) (xs : List Val) (i : ℕ) (v : Val) → AllHeld g xs → Held g v → AllHeld g (upd xs i v)
+upd-held g xs i v hx hv j = elim (at-upd xs i v j) [
+  | inl e ↦ subst (Held g) (sym e) (hx j)
+  | inr e ↦ subst (Held g) (sym e) hv
+]
+
+pub first-held : (g : Gone) (v : Val) → Held g v → AllHeld g (first v)
+first-held g v h zero = h
+first-held g v h (suc zero) = tt
+first-held g v h (suc (suc zero)) = tt
+first-held g v h (suc (suc (suc zero))) = tt
+first-held g v h (suc (suc (suc (suc i)))) = tt
+
+-- A cell just made is held: only cells that were made are gone.
+pub fresh : (g : Gone) (p : Proc) → Sound g p → g (size (Proc.heap p)) ≡ false
+fresh g p s = go (g (size (Proc.heap p))) refl
+  where
+    go : (b : Bool) → g (size (Proc.heap p)) ≡ b → g (size (Proc.heap p)) ≡ false
+    go false e = e
+    go true e = absurd (omega (Sound.made s (size (Proc.heap p)) e))
+
+-- ---- The step
+
+-- The step's answer: that of a heap never collected, and every value in it held.
+abbrev pub StepOk : Gone → (Ctl × List Val × Proc) → (Ctl × List Val × Proc) → Type 0
+StepOk g o o2 = (o ≡ o2) × CtlHeld g o.0 × AllHeld g o.1 × Sound g o.2
+
+pub loaded-sound : (g : Gone) (d : ℕ) (v : Val) (fr : List Val) (p : Proc)
+    → Held g v → AllHeld g fr → Sound g p → StepOk g (loaded g d v fr p) (loaded never d v fr p)
+loaded-sound g d (num n) fr p hv hf s = (refl, tt, hf, s)
+loaded-sound g d (ref h) fr p hv hf s =
+  subst (λ b. StepOk g (cond b (ends lost, fr, p) (next, upd fr d (at (Proc.heap p) h), p)) (loaded never d (ref h) fr p)) (sym hv)
+    (refl, tt, upd-held g fr d (at (Proc.heap p) h) hf (Sound.closed s h hv), s)
+
+pub stored-sound : (g : Gone) (w v : Val) (fr : List Val) (p : Proc)
+    → Held g w → Held g v → AllHeld g fr → Sound g p → StepOk g (stored g w v fr p) (stored never w v fr p)
+stored-sound g (num n) v fr p hw hv hf s = (refl, tt, hf, s)
+stored-sound g (ref h) v fr p hw hv hf s =
+  subst (λ b. StepOk g (cond b (ends lost, fr, p) (next, fr, with_heap (upd (Proc.heap p) h v) p)) (stored never (ref h) v fr p)) (sym hw)
+    (refl, tt, hf, record {
+      globals = Sound.globals s;
+      closed = λ j e. elim (at-upd (Proc.heap p) h v j) [
+        | inl q ↦ subst (Held g) (sym q) (Sound.closed s j e)
+        | inr q ↦ subst (Held g) (sym q) hv
+      ];
+      made = λ j e. subst (λ n. j < n) (sym (size-upd (Proc.heap p) h v)) (Sound.made s j e);
+    })
+
+pub step-sound : (g : Gone) (ins : Instr) (fr : List Val) (p : Proc)
+    → AllHeld g fr → Sound g p → StepOk g (step g ins fr p) (step never ins fr p)
+step-sound g (new d a) fr p hf s =
+  (refl, tt, upd-held g fr d (ref (size (Proc.heap p))) hf (fresh g p s), record {
+    globals = Sound.globals s;
+    closed = λ j e. elim (at-push (Proc.heap p) (at fr a) j) [
+      | inl q ↦ subst (Held g) (sym q) (Sound.closed s j e)
+      | inr q ↦ subst (Held g) (sym q) (hf a)
+    ];
+    made = λ j e. let old = Sound.made s j e in omega (old, size-push (Proc.heap p) (at fr a));
+  })
+step-sound g (load d a) fr p hf s = loaded-sound g d (at fr a) fr p (hf a) hf s
+step-sound g (store a b) fr p hf s = stored-sound g (at fr a) (at fr b) fr p (hf a) (hf b) hf s
+step-sound g (gload d a) fr p hf s = (refl, tt, upd-held g fr d (at (Proc.globals p) a) hf (Sound.globals s a), s)
+step-sound g (gstore a b) fr p hf s =
+  (refl, tt, hf, record {
+    globals = upd-held g (Proc.globals p) a (at fr b) (Sound.globals s) (hf b);
+    closed = Sound.closed s;
+    made = Sound.made s;
+  })
+step-sound g (call d b a) fr p hf s = (refl, first-held g (at fr a) (hf a), hf, s)
+step-sound g (ret a) fr p hf s = (refl, hf a, hf, s)
+
+pub run_at-sound : (g : Gone) (o : Option Instr) (fr : List Val) (p : Proc)
+    → AllHeld g fr → Sound g p → StepOk g (run_at g o fr p) (run_at never o fr p)
+run_at-sound g none fr p hf s = (refl, tt, hf, s)
+run_at-sound g (some ins) fr p hf s = step-sound g ins fr p hf s
+
+-- ---- The machine
+
+-- Every caller's frame is held.
+abbrev pub Waiting : Gone → List Susp → Type 0
+Waiting g [] = Unit {0}
+Waiting g (c ∷ cs) = AllHeld g (Susp.frame c) × Waiting g cs
+
+abbrev pub StateOk : Gone → State → Type 0
+StateOk g s = AllHeld g (State.frame s) × Sound g (State.proc s) × Waiting g (State.callers s)
+
+abbrev pub MovedOk : Gone → State ⊎ Out → Type 0
+MovedOk g (inl s) = StateOk g s
+MovedOk g (inr x) = EndHeld g x.0 × Sound g x.1
+
+pub settle-sound : (g : Gone) (e : End) (p : Proc) (cs : List Susp) → EndHeld g e → Sound g p → Waiting g cs → MovedOk g (settle e p cs)
+settle-sound g (value v) p [] he s w = (he, s)
+settle-sound g (value v) p (c ∷ cs) he s w = (upd-held g (Susp.frame c) (Susp.dest c) v w.0 he, s, w.1)
+settle-sound g fault p cs he s w = (tt, s)
+settle-sound g lost p cs he s w = absurd he
+
+pub ctl-sound : (g : Gone) (k i : ℕ) (cs : List Susp) (c : Ctl) (fr : List Val) (p : Proc)
+    → CtlHeld g c → AllHeld g fr → Sound g p → Waiting g cs → MovedOk g (move_ctl k i cs c fr p)
+ctl-sound g k i cs next fr p hc hf s w = (hf, s, w)
+ctl-sound g k i cs (enter b fr2 d) fr p hc hf s w = (hc, s, (hf, w))
+ctl-sound g k i cs (ends e) fr p hc hf s w = settle-sound g e p cs hc s w
+
+-- **A move** where every root is held is the move of a heap never collected, and leaves them held.
+pub move-sound : (g : Gone) (prog : Prog) (s : State) → StateOk g s → (move g prog s ≡ move never prog s) × MovedOk g (move g prog s)
+move-sound g prog s h =
+  let o = code prog (State.body s) (State.pc s) in
+  let r = run_at-sound g o (State.frame s) (State.proc s) h.0 h.1 in
+  (ap (λ x. move_ctl (State.body s) (State.pc s) (State.callers s) x.0 x.1 x.2) r.0,
+    ctl-sound g (State.body s) (State.pc s) (State.callers s) (run_at g o (State.frame s) (State.proc s)).0
+      (run_at g o (State.frame s) (State.proc s)).1 (run_at g o (State.frame s) (State.proc s)).2 r.1 r.2 r.3 h.2)
+
+-- ---- A collection
+
+-- A row of the roots is held after a collection from them.
+pub row-held : (heap : List Val) (rs : List (List Val)) (g : Gone) → Collects heap rs g → (k : ℕ) → AllHeld g (row rs k)
+row-held heap rs g c k i = go (at (row rs k) i) refl
+  where
+    go : (v : Val) → at (row rs k) i ≡ v → Held g v
+    go (num n) e = tt
+    go (ref h) e = Collects.keeps c h (root k i h e)
+
+pub frames-held : (g : Gone) (cs : List Susp) → ((k : ℕ) → AllHeld g (row (frames cs) k)) → Waiting g cs
+frames-held g [] h = tt
+frames-held g (c ∷ cs) h = (h 0, frames-held g cs (λ k. h (suc k)))
+
+-- **After a collection from `roots`, every root is held**, whatever was before. This is where a frame left
+-- out of the roots is refused: `frames-held` needs a row for each caller.
+pub collected : (g : Gone) (s : State) → Collects (Proc.heap (State.proc s)) (roots s) g → StateOk g s
+collected g s c =
+  let held = row-held (Proc.heap (State.proc s)) (roots s) g c in
+  (held 0, record { globals = held 1; closed = Collects.closed c; made = Collects.made c },
+    frames-held g (State.callers s) (λ k. held (suc (suc k))))
+
+-- What holds after the collector had its turn: it did nothing, or it collected.
+pub turn : (g0 g : Gone) (s : State) → StateOk g0 s → (g ≡ g0) ⊎ Collects (Proc.heap (State.proc s)) (roots s) g → StateOk g s
+turn g0 g s h (inl e) = subst (λ x. StateOk x s) (sym e) h
+turn g0 g s h (inr c) = collected g s c
+
+-- **A collection between two moves leaves the run alone:** with one before any of the moves, each from
+-- `roots`, the machine is after as many moves in the same state, or has ended with the same result and
+-- process. `g0` is what was gone before the run.
+pub gc-same : (prog : Prog) (gs : List Gone) (g0 : Gone) (s : State) → StateOk g0 s → Allowed roots prog g0 gs s
+    → go_gc prog gs s ≡ go never prog (length gs) s
+gc-same prog [] g0 s h a = refl
+gc-same prog (g ∷ gs) g0 s h a =
+  let m = move-sound g prog s (turn g0 g s h a.0) in
+  rest (gc-same prog gs g) (move g prog s) m.1 a.1 ∙ ap (on (go never prog (length gs))) m.0
+  where
+    rest : ((s2 : State) → StateOk g s2 → Allowed roots prog g gs s2 → go_gc prog gs s2 ≡ go never prog (length gs) s2)
+      → (x : State ⊎ Out) → MovedOk g x → then_allowed (Allowed roots prog g gs) x → on (go_gc prog gs) x ≡ on (go never prog (length gs)) x
+    rest ih (inl s2) h2 a2 = ih s2 h2 a2
+    rest ih (inr x) h2 a2 = refl
+
+-- ---- RFC 03's two claims about a collection
+
+-- What is reached from roots that are held is held.
+pub reach-held : (heap : List Val) (rs : List (List Val)) (g : Gone) → ((k : ℕ) → AllHeld g (row rs k))
+    → ((h : ℕ) → g h ≡ false → Held g (at heap h)) → (h : ℕ) → Reach heap rs h → g h ≡ false
+reach-held heap rs g hr hc h (root k i h2 e) = subst (Held g) e (hr k i)
+reach-held heap rs g hr hc h (field j h2 r e) = subst (Held g) e (hc j (reach-held heap rs g hr hc j r))
+
+-- A collector that takes exactly what isn't reached keeps the promise: what a reached cell holds is reached.
+pub exact-collects : (heap : List Val) (rs : List (List Val)) (g : Gone)
+    → ((h : ℕ) → Reach heap rs h → g h ≡ false) → ((h : ℕ) → g h ≡ false → Reach heap rs h) → ((h : ℕ) → g h ≡ true → h < size heap)
+    → Collects heap rs g
+exact-collects heap rs g keeps only made = record {
+  keeps = keeps;
+  closed = λ h e. go h e (at heap h) refl;
+  made = made;
+}
+  where
+    go : (h : ℕ) → g h ≡ false → (v : Val) → at heap h ≡ v → Held g v
+    go h e (num n) q = tt
+    go h e (ref j) q = keeps j (field h j (only h e) q)
+
+-- ---- The recursion
+
+abbrev pub OutOk : Gone → Option Out → Type 0
+OutOk g none = Unit {0}
+OutOk g (some x) = EndHeld g x.0 × Sound g x.1
+
+-- What the recursion with `f` fuel does over a heap where its own frame and the process are held.
+abbrev pub RecOk : Gone → Prog → ℕ → Type 0
+RecOk g prog f = (k i : ℕ) (fr : List Val) (p : Proc) → AllHeld g fr → Sound g p
+  → (rec g prog f k i fr p ≡ rec never prog f k i fr p) × OutOk g (rec g prog f k i fr p)
+
+-- A callee's end, in its caller. The caller's frame `fr` is held as it was before the call: `gone` is the
+-- same, and `AllHeld` doesn't speak of the heap, which the callee may have changed.
+pub back-ok : (g : Gone) (prog : Prog) (f : ℕ) → RecOk g prog f → (k i d : ℕ) (fr : List Val) (x : Option Out)
+    → AllHeld g fr → OutOk g x
+    → (back? (rec g prog f k i) x d fr ≡ back? (rec never prog f k i) x d fr) × OutOk g (back? (rec g prog f k i) x d fr)
+back-ok g prog f ih k i d fr none hf hx = (refl, tt)
+back-ok g prog f ih k i d fr (some x) hf hx = go x.0 hx.0
+  where
+    go : (e : End) → EndHeld g e
+      → (back (rec g prog f k i) e x.1 d fr ≡ back (rec never prog f k i) e x.1 d fr) × OutOk g (back (rec g prog f k i) e x.1 d fr)
+    go (value v) he = ih k i (upd fr d v) x.1 (upd-held g fr d v hf he) hx.1
+    go fault he = (refl, (tt, hx.1))
+    go lost he = absurd he
+
+pub rec_ctl-ok : (g : Gone) (prog : Prog) (f : ℕ) → RecOk g prog f → (k i : ℕ) (c : Ctl) (fr : List Val) (p : Proc)
+    → CtlHeld g c → AllHeld g fr → Sound g p
+    → (rec_ctl (rec g prog f) k i c fr p ≡ rec_ctl (rec never prog f) k i c fr p) × OutOk g (rec_ctl (rec g prog f) k i c fr p)
+rec_ctl-ok g prog f ih k i next fr p hc hf s = ih k (suc i) fr p hf s
+rec_ctl-ok g prog f ih k i (enter b fr2 d) fr p hc hf s =
+  let callee = ih b 0 fr2 p hc s in
+  let b2 = back-ok g prog f ih k (suc i) d fr (rec g prog f b 0 fr2 p) hf callee.1 in
+  (b2.0 ∙ ap (λ x. back? (rec never prog f k (suc i)) x d fr) callee.0, b2.1)
+rec_ctl-ok g prog f ih k i (ends e) fr p hc hf s = (refl, (hc, s))
+
+-- **The recursion**, over a heap collected before the run and not during it, is the recursion over a heap
+-- never collected, with the same fuel. It asks that the run's own frame and the process are held, and
+-- nothing about who waits.
+pub rec-same : (g : Gone) (prog : Prog) (f : ℕ) → RecOk g prog f
+rec-same g prog zero k i fr p hf s = (refl, tt)
+rec-same g prog (suc f) k i fr p hf s =
+  let o = code prog k i in
+  let r = run_at-sound g o fr p hf s in
+  let c = rec_ctl-ok g prog f (rec-same g prog f) k i (run_at g o fr p).0 (run_at g o fr p).1 (run_at g o fr p).2 r.1 r.2 r.3 in
+  (c.0 ∙ ap (λ x. rec_ctl (rec never prog f) k i x.0 x.1 x.2) r.0, c.1)

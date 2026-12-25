@@ -1,0 +1,89 @@
+-- The two evaluators agree, and a collection doesn't enter into it (#1638).
+--
+-- - `sim`: a run of the recursion that ends is a run of the machine, above any callers. It holds for any
+--   `gone`, the same through the run, and nothing in it speaks of roots: both evaluators take the shared
+--   step.
+-- - `agree-gc`: so where the recursion ends, never collecting inside a call, the machine ends with the
+--   same result and process whatever it collects from its `roots`, and whenever.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from Rattle.roots.specs.Model use Val, AllHeld, Proc, Prog, Gone, never, End, value, fault, lost, Ctl, next, enter, ends, run_at, code, Out, back,
+    back?, rec_ctl, rec, State, settle, move_ctl, go, go_gc, on, roots, Allowed, upd, Susp
+from Rattle.roots.specs.Lemmas.Collect use Sound, rec-same, gc-same
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+from native.Nat use add_assoc
+
+abbrev pub active : ℕ → ℕ → List Val → Proc → List Susp → State
+active k i fr p cs = record { body = k; pc = i; frame = fr; proc = p; callers = cs }
+
+-- After a bounded number of moves `y` has come to `x`'s end, and `m` more go on from there.
+abbrev pub Comes : Gone → Prog → (List Susp → State ⊎ Out) → Out → Type 0
+Comes g prog y x = (n : ℕ) × ((cs : List Susp) (m : ℕ) → on (go g prog (m + n)) (y cs) ≡ on (go g prog m) (settle x.0 x.1 cs))
+
+abbrev pub Sim : Gone → Prog → ℕ → Type 0
+Sim g prog f = (k i : ℕ) (fr : List Val) (p : Proc) (x : Out) → rec g prog f k i fr p ≡ some x
+  → Comes g prog (λ cs. inl (active k i fr p cs)) x
+
+-- A run that has ended has come to its end.
+pub comes-end : (g : Gone) (prog : Prog) (e : End) (p : Proc) (x : Out) → some (e, p) ≡ some x → Comes g prog (λ cs. settle e p cs) x
+comes-end g prog e p x h =
+  let q : (e, p) ≡ x = cc (h) in
+  subst (Comes g prog (λ cs. settle e p cs)) q
+    (0, λ cs m. ap (λ n. on (go g prog n) (settle e p cs)) (let z : m + 0 ≡ m = omega in z))
+
+-- A callee's end `e`, then its caller's run.
+pub sim-back : (g : Gone) (prog : Prog) (f : ℕ) → Sim g prog f → (k i d : ℕ) (fr : List Val) (e : End) (p : Proc) (x : Out)
+    → back (rec g prog f k i) e p d fr ≡ some x
+    → Comes g prog (λ cs. settle e p (record { body = k; pc = i; frame = fr; dest = d } ∷ cs)) x
+sim-back g prog f ih k i d fr (value v) p x h = ih k i (upd fr d v) p x h
+sim-back g prog f ih k i d fr fault p x h = comes-end g prog fault p x h
+sim-back g prog f ih k i d fr lost p x h = comes-end g prog lost p x h
+
+pub sim-ctl : (g : Gone) (prog : Prog) (f : ℕ) → Sim g prog f → (k i : ℕ) (c : Ctl) (fr : List Val) (p : Proc) (x : Out)
+    → rec_ctl (rec g prog f) k i c fr p ≡ some x → Comes g prog (λ cs. move_ctl k i cs c fr p) x
+sim-ctl g prog f ih k i next fr p x h = ih k (suc i) fr p x h
+sim-ctl g prog f ih k i (ends e) fr p x h = comes-end g prog e p x h
+sim-ctl g prog f ih k i (enter b fr2 d) fr p x h = callee (rec g prog f b 0 fr2 p) refl h
+  where
+    callee : (y : Option Out) → rec g prog f b 0 fr2 p ≡ y → back? (rec g prog f k (suc i)) y d fr ≡ some x
+      → Comes g prog (λ cs. move_ctl k i cs (enter b fr2 d) fr p) x
+    callee none e h2 = absurd (cc (h2))
+    callee (some y) e h2 =
+      let a = ih b 0 fr2 p y e in
+      let z = sim-back g prog f ih k (suc i) d fr y.0 y.1 x h2 in
+      (z.0 + a.0, λ cs m.
+        ap (λ n. go g prog n (active b 0 fr2 p (record { body = k; pc = suc i; frame = fr; dest = d } ∷ cs))) (sym (add_assoc m z.0 a.0))
+          ∙ a.1 (record { body = k; pc = suc i; frame = fr; dest = d } ∷ cs) (m + z.0)
+          ∙ z.1 cs m)
+
+-- **A run of the recursion that ends is the machine's**, for any `gone`.
+pub sim : (g : Gone) (prog : Prog) (f : ℕ) → Sim g prog f
+sim g prog zero k i fr p x h = absurd (cc (h))
+sim g prog (suc f) k i fr p x h =
+  let o = run_at g (code prog k i) fr p in
+  let r = sim-ctl g prog f (sim g prog f) k i o.0 o.1 o.2 x h in
+  (suc r.0, λ cs m.
+    ap (λ n. go g prog n (active k i fr p cs)) (let q : m + suc r.0 ≡ suc (m + r.0) = omega in q) ∙ r.1 cs m)
+
+-- **They agree, whatever the machine collects.** The recursion runs over a heap collected before the run
+-- (`g`: between two statements, say), and ends with `x`. Then there is a number of moves by which the
+-- machine has ended with `x` too, with a collection from its roots before any of them.
+pub agree-gc : (g : Gone) (prog : Prog) (f k i : ℕ) (fr : List Val) (p : Proc) (x : Out) → AllHeld g fr → Sound g p
+    → rec g prog f k i fr p ≡ some x
+    → (n : ℕ) × ((m : ℕ) (gs : List Gone) → length gs ≡ m + n → Allowed roots prog g gs (active k i fr p [])
+        → go_gc prog gs (active k i fr p []) ≡ inr x)
+agree-gc g prog f k i fr p x hf s h =
+  let r = sim never prog f k i fr p x (sym (rec-same g prog f k i fr p hf s).0 ∙ h) in
+  (r.0, λ m gs l a.
+    gc-same prog gs g (active k i fr p []) (hf, s, tt) a
+      ∙ ap (λ n. go never prog n (active k i fr p [])) l
+      ∙ r.1 [] m
+      ∙ last x.0 m)
+  where
+    last : (e : End) (m : ℕ) → on (go never prog m) (settle e x.1 []) ≡ inr (e, x.1)
+    last (value v) m = refl
+    last fault m = refl
+    last lost m = refl

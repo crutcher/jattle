@@ -1,0 +1,91 @@
+-- The planted bug: the callers' frames left out of the roots (#1638). `gc-same` is false with
+-- `roots_bug` for `roots`, and the run that shows it is one that a program can meet: the caller holds
+-- the only handle of a cell while its callee runs.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌
+from Rattle.roots.specs.Model use Val, num, ref, at, row, first, Prog, Gone, never, value, lost, new, load, call, ret, State, go,
+    go_gc, roots, roots_bug, Allowed, Collects, Reach, root, field, Held
+from Rattle.roots.specs.Lemmas.Collect use StateOk, first-held, gc-same
+from native.List use length
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ◌≡◌, refl, sym, ◌∙◌
+
+-- f(x) = (c = Cell(x); g(x); c.x)        g(x) = x
+abbrev pub prog : Prog
+prog = (new 1 0 ∷ call 2 1 0 ∷ load 3 1 ∷ ret 3 ∷ []) ∷ (ret 0 ∷ []) ∷ []
+
+abbrev pub start : State
+start = record { body = 0; pc = 0; frame = num 7 ∷ num 0 ∷ num 0 ∷ num 0 ∷ []; proc = record { globals = []; heap = [] }; callers = [] }
+
+abbrev pub took0 : Gone
+took0 zero = true
+took0 (suc h) = false
+
+-- Before each of five moves: `new`; `call`; a collection inside `g`, and its `ret`; `load`, which ends the
+-- run as `lost`; and one that isn't reached.
+abbrev pub gs : List Gone
+gs = never ∷ never ∷ took0 ∷ took0 ∷ took0 ∷ []
+
+-- With no collection, `f(7)` is 7.
+pub without : go never prog 5 start ≡ inr (value (num 7), record { globals = []; heap = num 7 ∷ [] })
+without = refl
+
+-- With this one, the cell is lost.
+pub with-bug : go_gc prog gs start ≡ inr (lost, record { globals = []; heap = num 7 ∷ [] })
+with-bug = refl
+
+-- The process and the running frame when `g` is entered.
+abbrev pub heap1 : List Val
+heap1 = num 7 ∷ []
+
+abbrev pub short : List (List Val)
+short = first (num 7) ∷ [] ∷ []
+
+-- The short roots hold no handle, so nothing is reached from them.
+pub none-in : (k i h : ℕ) → at (row short k) i ≡ ref h → ⊥
+none-in zero zero h e = cc (e)
+none-in zero (suc zero) h e = cc (e)
+none-in zero (suc (suc zero)) h e = cc (e)
+none-in zero (suc (suc (suc zero))) h e = cc (e)
+none-in zero (suc (suc (suc (suc i)))) h e = cc (e)
+none-in (suc zero) i h e = cc (e)
+none-in (suc (suc k)) i h e = cc (e)
+
+pub unreached : (h : ℕ) → Reach heap1 short h → ⊥
+unreached h (root k i h2 e) = none-in k i h e
+unreached h (field j h2 r e) = unreached j r
+
+pub num-cells : (h : ℕ) → Held took0 (at heap1 h)
+num-cells zero = tt
+num-cells (suc h) = tt
+
+pub made0 : (h : ℕ) → took0 h ≡ true → h < 1
+made0 zero e = omega
+made0 (suc h) e = absurd (cc (e))
+
+-- A collector that is right in all but its roots takes the cell.
+pub bug-collects : Collects heap1 short took0
+bug-collects = record {
+  keeps = λ h r. absurd (unreached h r);
+  closed = λ h e. num-cells h;
+  made = made0;
+}
+
+pub bug-allowed : Allowed roots_bug prog never gs start
+bug-allowed = (inl refl, (inl refl, (inr bug-collects, (inl refl, tt))))
+
+-- What is claimed of the machine, for the roots `R`.
+abbrev pub Same : (State → List (List Val)) → Type 0
+Same R = (prog : Prog) (gs : List Gone) (g0 : Gone) (s : State) → StateOk g0 s → Allowed R prog g0 gs s
+  → go_gc prog gs s ≡ go never prog (length gs) s
+
+pub start-ok : StateOk never start
+start-ok = (first-held never (num 7) tt, record { globals = λ i. tt; closed = λ h e. tt; made = λ h e. absurd (cc (e)) }, tt)
+
+-- **The roots are right, and without the callers' frames they are not.**
+pub roots-right : Same roots
+roots-right = gc-same
+
+pub bug-refused : Same roots_bug → ⊥
+bug-refused h = let e = sym with-bug ∙ h prog gs never start start-ok bug-allowed ∙ without in cc (e)
