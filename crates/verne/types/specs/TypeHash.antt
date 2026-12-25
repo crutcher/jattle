@@ -1,0 +1,150 @@
+-- The type-hash rule on Stage A's types (#1610, RFC 08 §1, ADR 0008): `jl_type_hash` (`type_hash`,
+-- src/jltypes.c:1975-2020, which `hash(T, h)` hashes, base/hashing.jl:45) and `objectid` (src/builtins.c's
+-- `jl_object_id_`) of a type in the store, from base's word-level recipe (`specs/ObjectId.antt`).
+-- A type name's hash reads its module's build id (`name_lo`): 0 for a name `jl_init_types` made (Exact
+-- within 1.14), the reference profile's table for a module of the system image (Profile), and the
+-- parameter `rt` for any other (Any: a module made at run time, or a function's type, not modelled yet).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use bit_xor
+from native.Bool use eqb, ltb
+from native.List use length, get_elem?, get_or
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl,
+    Param, Declared, Ty, IntValue, BoolValue, SymValue, NO_WRAPPER,
+    builtins-INT64, builtins-BOOL, builtins-TYPEOFBOTTOM, builtins-UNION, builtins-TYPEEQ, builtins-TYPEEGAL,
+    build_ids-BUILD_ID_LO
+from Rattle.types.specs use typename_name
+from Rattle.types.specs.Flags use isconcretetype
+from Rattle.types.specs.Nodes use is_bottom
+use Rattle.base.specs.ObjectId as oi
+use Rattle.base.specs.Hashing as hs
+from Rattle.base.specs.Int64 use W
+
+-- The build id's low word a declaration's type name reads (datatype.c:85): 0 when `jl_init_types` made
+-- it, the table's for a module of the system image, `rt` for any other.
+abbrev pub name_lo : ℕ → Decl → ℕ
+name_lo rt x =
+  cond (Decl.name_init x) 0
+    (cond (ltb (Decl.name_module x) (length build_ids-BUILD_ID_LO)) (get_or build_ids-BUILD_ID_LO (Decl.name_module x) 0) rt)
+
+-- A declaration's type name: an instance's wrapper's, any other's its own name.
+abbrev pub tn_bytes : Decl → List ℕ
+tn_bytes x = cond (eqb (Decl.wrapper x) NO_WRAPPER) (Decl.name x) (typename_name (Decl.wrapper x))
+
+-- Declaration `d`'s type name's hash; 0 past the declarations.
+abbrev pub decl_tn : ℕ → List Decl → ℕ → ℕ
+decl_tn rt ds d = elim (get_elem? ds d) [ | some x ↦ oi.typename_hash (name_lo rt x) (tn_bytes x) | none ↦ 0 ]
+
+-- The type names `jl_init_types` makes that no declaration stands for: `Any`, `Tuple`, `TypeofVararg`.
+abbrev pub any_tn : ℕ
+any_tn = oi.typename_hash 0 (65 ∷ 110 ∷ 121 ∷ [])
+
+abbrev pub tuple_tn : ℕ
+tuple_tn = oi.typename_hash 0 (84 ∷ 117 ∷ 112 ∷ 108 ∷ 101 ∷ [])
+
+abbrev pub vararg_tn : ℕ
+vararg_tn = oi.typename_hash 0 (84 ∷ 121 ∷ 112 ∷ 101 ∷ 111 ∷ 102 ∷ 86 ∷ 97 ∷ 114 ∷ 97 ∷ 114 ∷ 103 ∷ [])
+
+-- Whether a hash in the list is 0, which a `type_hash` with `nofail` false gives where no hash is stable.
+abbrev pub any_zero : List ℕ → Bool
+any_zero [] = false
+any_zero (x ∷ xs) = eqb x 0 || any_zero xs
+
+-- `type_hash` of an instance's parameter, from `q k i`, the parts' (`k` 1 a type with `nofail`, 2 a
+-- declared type): an `Int` or a `Bool` is a value, hashed by its `objectid` (`immut_id_` of its bytes from
+-- its type's hash), and a symbol by its own.
+abbrev pub param_key : (ℕ → ℕ → ℕ) → Param → ℕ
+param_key q (Declared d) = q 2 d
+param_key q (Ty h) = q 1 h
+param_key q (IntValue w) = oi.value_key (bit_xor (hs.int64hash w) (q 2 builtins-INT64))
+param_key q (BoolValue b) = oi.value_key (bit_xor (oi.int32hash (cond b 1 0)) (q 2 builtins-BOOL))
+param_key q (SymValue s) = oi.value_key (hs.symbol_id s)
+
+-- Julia nests a union to the right: `Union{a, b, c}` is `Union(a, Union(b, c))`, its parts' hashes (or
+-- `objectid`s) folded from the right by `m`.
+abbrev pub fold_right : (ℕ → ℕ → ℕ) → List ℕ → ℕ
+fold_right m [] = 0
+fold_right m (x ∷ []) = x
+fold_right m (x ∷ y ∷ r) = m x (fold_right m (y ∷ r))
+
+-- `type_hash` of a node, from the parts' (`q`), as jltypes.c:1975-2053 computes it:
+-- - a declared type's cached `hash` (jltypes.c:2162): `typekey_hash` of its type name and its parameters,
+--   each stable (`nofail`), as an instance's are cacheable;
+-- - a `Union`'s with `nofail`, its sides' added (jltypes.c:1996-2006), else 0;
+-- - a tuple's cached `hash`, cacheable `c` when its elements are concrete (jltypes.c:2444), and when that is
+--   0 and `nofail` is set, the second try (jltypes.c:1979-1990); a `Vararg` tuple's, never cacheable, mixes
+--   in the unbounded `Vararg`'s constant and its element type's hash (jltypes.c:2066-2081);
+-- - `TypeEq{T}` (`Type{T}`) is `typeeq_hash`, and `TypeofBottom`'s for `Type{Union{}}` (jltypes.c:2008-2011,
+--   2023-2039); `TypeEgal{T}` is `typeegal_hash`; `Union{}`, no type, by its `objectid`.
+abbrev pub node_key : (ℕ → ℕ → ℕ) → List Node → List Decl → ℕ → Bool → ℕ → Node → ℕ
+node_key q st ds rt nf i Any = oi.typekey_hash any_tn []
+node_key q st ds rt nf i Bottom = oi.value_key (oi.immut_empty (q 2 builtins-TYPEOFBOTTOM))
+node_key q st ds rt nf i (Nominal d) = q 2 d
+node_key q st ds rt nf i (Union xs) = cond nf (fold_right oi.union_key (map (q 1) xs)) 0
+node_key q st ds rt nf i (Tuple xs) =
+  cond (not (any_zero (map (q (cond (isconcretetype st ds i) 1 0)) xs)))
+    (oi.typekey_hash tuple_tn (map (q (cond (isconcretetype st ds i) 1 0)) xs))
+    (cond nf (oi.typekey_hash tuple_tn (map (q 1) xs)) 0)
+node_key q st ds rt nf i (Vararg xs t) =
+  cond (not (any_zero (map (q 0) xs) || eqb (q 0 t) 0))
+    (oi.typekey_hash tuple_tn (map (q 0) xs ++ (oi.vararg_key ∷ q 0 t ∷ [])))
+    (cond nf (oi.typekey_hash tuple_tn (map (q 1) xs ++ (oi.vararg_key ∷ q 1 t ∷ []))) 0)
+node_key q st ds rt nf i (TypeOf t) =
+  cond (is_bottom st t) (q 2 builtins-TYPEOFBOTTOM)
+    (cond (eqb (q (cond nf 1 0) t) 0) 0 (oi.typekey_hash (decl_tn rt ds builtins-TYPEEQ) (q (cond nf 1 0) t ∷ [])))
+node_key q st ds rt nf i (TypeEgal k t) = oi.typeegal_key (decl_tn rt ds builtins-TYPEEGAL) (q 1 t)
+
+-- `type_hash` with fuel `f` (each step goes to a part): `k` 0, type `i` with `nofail` false; 1, with
+-- `nofail`; 2, declaration `i`'s type. 0 when the fuel runs out or `i` is past the store.
+abbrev pub key : ℕ → List Node → List Decl → ℕ → ℕ → ℕ → ℕ
+key zero st ds rt k i = 0
+key (suc f) st ds rt k i =
+  cond (eqb k 2)
+    (elim (get_elem? ds i) [
+      | some x ↦ oi.typekey_hash (oi.typename_hash (name_lo rt x) (tn_bytes x)) (map (param_key (key f st ds rt)) (Decl.params x))
+      | none ↦ 0 ])
+    (elim (get_elem? st i) [ | some n ↦ node_key (key f st ds rt) st ds rt (eqb k 1) i n | none ↦ 0 ])
+
+-- As much fuel as the store has types and declarations, and one more, at most the largest word.
+abbrev pub fuel : List Node → List Decl → ℕ
+fuel st ds = cond (ltb (length st + length ds) (W - 1)) (length st + length ds + 1) (W - 1)
+
+-- `jl_type_hash(T)` (jltypes.c:2056-2059): `type_hash` with `nofail` false.
+abbrev pub type_key : List Node → List Decl → ℕ → ℕ → ℕ
+type_key st ds rt h = key (fuel st ds) st ds rt 0 h
+
+-- `hash(T, h) = hash(jl_type_hash(T), h)` (base/hashing.jl:45).
+abbrev pub hash_type : List Node → List Decl → ℕ → ℕ → ℕ → ℕ
+hash_type st ds rt h seed = hs.hash_uint64 (type_key st ds rt h) seed
+
+-- The `objectid` of an unbounded `Vararg{T}` (builtins.c's `immut_id_`): its fields `T` and `N`, `N`
+-- undefined (0), mixed into `TypeofVararg`'s hash.
+abbrev pub vararg_oid : ℕ → ℕ
+vararg_oid o = oi.immut_fields (oi.typekey_hash vararg_tn []) (o ∷ 0 ∷ [])
+
+-- `objectid` of a node (builtins.c:577-590, 561-565, 493-545), given the parts' (`o`) and `type_hash`
+-- (`q`): a datatype's cached `hash`, or for a tuple whose hash is 0, `bitmix(~name->hash,
+-- hash_svec(parameters))`, a `Vararg` among them by its fields; `Union`, `TypeEq` and `TypeEgal` values by
+-- their fields (a union nested to the right); `Union{}` by `~TypeofBottom.hash`.
+abbrev pub node_oid : (ℕ → ℕ) → (ℕ → ℕ → ℕ) → Node → ℕ → ℕ
+node_oid o q Any i = oi.typekey_hash any_tn []
+node_oid o q Bottom i = oi.immut_empty (q 2 builtins-TYPEOFBOTTOM)
+node_oid o q (Nominal d) i = q 2 d
+node_oid o q (Union xs) i = fold_right (λ a b. oi.bitmix (oi.bitmix (q 2 builtins-UNION) a) b) (map o xs)
+node_oid o q (Tuple xs) i = cond (eqb (q 0 i) 0) (oi.datatype_oid tuple_tn (map o xs)) (q 0 i)
+node_oid o q (Vararg xs t) i =
+  cond (eqb (q 0 i) 0) (oi.datatype_oid tuple_tn (map o xs ++ (vararg_oid (o t) ∷ []))) (q 0 i)
+node_oid o q (TypeOf t) i = oi.immut_fields (q 2 builtins-TYPEEQ) (o t ∷ [])
+node_oid o q (TypeEgal k t) i = oi.immut_fields (q 2 builtins-TYPEEGAL) (o t ∷ [])
+
+-- `objectid` with fuel `f`, `type_hash` with fuel `g`.
+abbrev pub oid : ℕ → ℕ → List Node → List Decl → ℕ → ℕ → ℕ
+oid zero g st ds rt i = 0
+oid (suc f) g st ds rt i =
+  elim (get_elem? st i) [ | some n ↦ node_oid (oid f g st ds rt) (key g st ds rt) n i | none ↦ 0 ]
+
+-- `objectid(T)`.
+abbrev pub type_oid : List Node → List Decl → ℕ → ℕ → ℕ
+type_oid st ds rt h = oid (fuel st ds) (fuel st ds) st ds rt h

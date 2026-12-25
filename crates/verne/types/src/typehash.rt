@@ -1,0 +1,331 @@
+//! The type-hash rule on Stage A's types (#1610, RFC 08 §1, ADR 0008; `specs/TypeHash.antt`):
+//! `jl_type_hash` (`type_key`), which `hash(T, h)` hashes (`hash_type`), and `objectid` (`type_oid`) of a
+//! type in the store, folded from base's word-level recipe (`base::objectid`) as rc1's C runtime folds
+//! it. A type name's hash reads its declaration's `name_module` and `name_init`: build id 0 for a name
+//! `jl_init_types` made (Exact within 1.14), `build_ids`' table for a module of the system image
+//! (Profile), and the parameter `rt` for any other (Any).
+
+use base::hashing::{hash_uint64, int64hash, symbol_id};
+use base::objectid::{
+    bitmix, datatype_oid, immut_empty, immut_fields, int32hash, typeegal_key, typekey_hash, typename_hash,
+    union_key, value_key, VARARG_KEY,
+};
+use crate::build_ids::BUILD_ID_LO;
+use crate::builtins::{BOOL, INT64, TYPEEGAL, TYPEEQ, TYPEOFBOTTOM, UNION};
+use crate::flags::is_concrete;
+use crate::{typename_name, Decl, Node, Param, NO_WRAPPER};
+
+ghost { use Rattle.types.specs.TypeHash as sth };
+ghost { use Rattle.types.specs.Nodes as sn };
+ghost { use Rattle.base.specs.ObjectId as oi };
+ghost { from native.List use length, drop, get_elem? };
+ghost { from std.List use map };
+
+/// The build id's low word a declaration's type name reads (`sth.name_lo`): 0 when `jl_init_types` made it,
+/// the table's for a module of the system image, `rt` for any other.
+pub fn name_lo(x: &Decl, rt: u64) -> u64
+    ensures { result ≡ sth.name_lo rt x.now }
+{
+    if x.name_init {
+        return 0;
+    }
+    let m = x.name_module as usize;
+    if m < BUILD_ID_LO.len() { BUILD_ID_LO[m] } else { rt }
+}
+
+/// A declaration's type name's bytes (`sth.tn_bytes`): an instance's wrapper's name, any other's own.
+fn tn_bytes(x: &Decl) -> Vec<u8>
+    ensures { result ≡ sth.tn_bytes x.now }
+{
+    if x.wrapper == NO_WRAPPER { x.name.to_vec() } else { typename_name(x.wrapper as usize) }
+}
+
+/// Declaration `d`'s type name's hash (`sth.decl_tn`, datatype.c:85); 0 past the declarations.
+pub fn decl_tn(ds: &[Decl], d: u32, rt: u64) -> u64
+    ensures { result ≡ sth.decl_tn rt ds.now d }
+{
+    let i = d as usize;
+    if i >= ds.len() {
+        return 0;
+    }
+    typename_hash(name_lo(&ds[i], rt), &tn_bytes(&ds[i]))
+}
+
+/// `Any`'s, `Tuple`'s and `TypeofVararg`'s type names' hashes: `jl_init_types` makes them, so build id 0.
+fn any_tn() -> u64
+    ensures { result ≡ sth.any_tn }
+{
+    typename_hash(0, b"Any")
+}
+
+fn tuple_tn() -> u64
+    ensures { result ≡ sth.tuple_tn }
+{
+    typename_hash(0, b"Tuple")
+}
+
+fn vararg_tn() -> u64
+    ensures { result ≡ sth.vararg_tn }
+{
+    typename_hash(0, b"TypeofVararg")
+}
+
+/// Whether type `h` is `Union{}` (`sn.is_bottom`).
+fn bottom_at(st: &[Node], h: u32) -> bool
+    ensures { result ≡ sn.is_bottom st.now h }
+{
+    let i = h as usize;
+    if i >= st.len() {
+        return false;
+    }
+    match &st[i] {
+        Node::Bottom => true,
+        _ => false,
+    }
+}
+
+/// Whether a hash in the list is 0 (`sth.any_zero`): a `type_hash` with `nofail` false gives 0 where no
+/// hash is stable.
+fn has_zero(ks: &[u32]) -> bool
+    ensures { result ≡ sth.any_zero ks.now }
+{
+    for &z in ks {
+        if z == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// A union's `type_hash` from its members' (`sth.fold_right oi.union_key`): Julia nests a union to the
+/// right, so the last two are added first.
+fn fold_union_keys(ks: &[u32]) -> u32
+    ensures { result ≡ sth.fold_right oi.union_key ks.now }
+{
+    let n = ks.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut acc = ks[n - 1];
+    let mut j = n - 1;
+    while j > 0 {
+        j -= 1;
+        acc = union_key(ks[j], acc);
+    }
+    acc
+}
+
+/// A union's `objectid` from its members' (`immut_id_` of `Union(a, b)`, nested to the right): each pair's
+/// ids mixed into `Union`'s hash `u`.
+fn fold_union_oids(u: u64, us: &[u64]) -> u64
+    ensures { result ≡ sth.fold_right (λ a b. oi.bitmix (oi.bitmix u a) b) us.now }
+{
+    let n = us.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut acc = us[n - 1];
+    let mut j = n - 1;
+    while j > 0 {
+        j -= 1;
+        acc = bitmix(bitmix(u, us[j]), acc);
+    }
+    acc
+}
+
+/// `type_hash` with fuel `f` (`sth.key`): `k` 0, type `i` with `nofail` false; 1, with `nofail`; 2,
+/// declaration `i`'s type. 0 when the fuel runs out or `i` is past the store.
+pub fn key(f: usize, st: &[Node], ds: &[Decl], rt: u64, k: u32, i: u32) -> u32
+    ensures { result ≡ sth.key f st.now ds.now rt k i }
+{
+    if f == 0 {
+        return 0;
+    }
+    if k == 2 {
+        // A declared type's cached `hash`: its type name and its parameters, each stable.
+        let d = i as usize;
+        if d >= ds.len() {
+            return 0;
+        }
+        let x = &ds[d];
+        let mut pks: Vec<u32> = Vec::new();
+        for p in &x.params {
+            pks.push(match p {
+                Param::Declared(e) => key(f - 1, st, ds, rt, 2, *e),
+                Param::Ty(t) => key(f - 1, st, ds, rt, 1, *t),
+                Param::IntValue(w) => value_key(int64hash(*w) ^ (key(f - 1, st, ds, rt, 2, INT64) as u64)),
+                Param::BoolValue(b) => {
+                    value_key((int32hash(if *b { 1 } else { 0 }) as u64) ^ (key(f - 1, st, ds, rt, 2, BOOL) as u64))
+                }
+                Param::SymValue(s) => value_key(symbol_id(s)),
+            });
+        }
+        return typekey_hash(typename_hash(name_lo(x, rt), &tn_bytes(x)), &pks);
+    }
+    let n = i as usize;
+    if n >= st.len() {
+        return 0;
+    }
+    let nf = k == 1;
+    match &st[n] {
+        Node::Any => typekey_hash(any_tn(), &[]),
+        Node::Bottom => value_key(immut_empty(key(f - 1, st, ds, rt, 2, TYPEOFBOTTOM) as u64)),
+        Node::Nominal(d) => key(f - 1, st, ds, rt, 2, *d),
+        Node::Union(xs) => {
+            if !nf {
+                return 0;
+            }
+            let mut uks: Vec<u32> = Vec::new();
+            for &y in xs {
+                uks.push(key(f - 1, st, ds, rt, 1, y));
+            }
+            fold_union_keys(&uks)
+        }
+        Node::Tuple(xs) => {
+            // Cacheable when every element is concrete; else a hash of 0 is possible, and `nofail` retries.
+            let kc: u32 = if is_concrete(st, ds, i) { 1 } else { 0 };
+            let mut tks: Vec<u32> = Vec::new();
+            for &y in xs {
+                tks.push(key(f - 1, st, ds, rt, kc, y));
+            }
+            if !has_zero(&tks) {
+                return typekey_hash(tuple_tn(), &tks);
+            }
+            if !nf {
+                return 0;
+            }
+            let mut rks: Vec<u32> = Vec::new();
+            for &z in xs {
+                rks.push(key(f - 1, st, ds, rt, 1, z));
+            }
+            typekey_hash(tuple_tn(), &rks)
+        }
+        Node::Vararg(xs, t) => {
+            // Never cacheable: the fixed elements, then the unbounded `Vararg`'s constant and its type.
+            let mut vks: Vec<u32> = Vec::new();
+            for &y in xs {
+                vks.push(key(f - 1, st, ds, rt, 0, y));
+            }
+            let pt = key(f - 1, st, ds, rt, 0, *t);
+            if !(has_zero(&vks) | (pt == 0)) {
+                vks.push(VARARG_KEY);
+                vks.push(pt);
+                return typekey_hash(tuple_tn(), &vks);
+            }
+            if !nf {
+                return 0;
+            }
+            let mut wks: Vec<u32> = Vec::new();
+            for &z in xs {
+                wks.push(key(f - 1, st, ds, rt, 1, z));
+            }
+            wks.push(VARARG_KEY);
+            wks.push(key(f - 1, st, ds, rt, 1, *t));
+            typekey_hash(tuple_tn(), &wks)
+        }
+        Node::TypeOf(t) => {
+            if bottom_at(st, *t) {
+                return key(f - 1, st, ds, rt, 2, TYPEOFBOTTOM);
+            }
+            let pt = key(f - 1, st, ds, rt, if nf { 1 } else { 0 }, *t);
+            if pt == 0 {
+                return 0;
+            }
+            typekey_hash(decl_tn(ds, TYPEEQ, rt), &[pt])
+        }
+        Node::TypeEgal(_, t) => typeegal_key(decl_tn(ds, TYPEEGAL, rt), key(f - 1, st, ds, rt, 1, *t)),
+    }
+}
+
+/// As much fuel as the store has types and declarations, and one more (`sth.fuel`): each step goes to a
+/// part, and no chain of parts is longer.
+fn fuel(st: &[Node], ds: &[Decl]) -> usize
+    ensures { result ≡ sth.fuel st.now ds.now }
+{
+    let a = st.len();
+    let b = ds.len();
+    if a < usize::MAX - b { a + b + 1 } else { usize::MAX }
+}
+
+/// `jl_type_hash(T)` (jltypes.c:2056-2059): `type_hash` of type `h` with `nofail` false; 0 where its `==`
+/// class has no stable hash (a union, or a tuple with one).
+pub fn type_key(st: &[Node], ds: &[Decl], rt: u64, h: u32) -> u32
+    ensures { result ≡ sth.type_key st.now ds.now rt h }
+{
+    key(fuel(st, ds), st, ds, rt, 0, h)
+}
+
+/// `hash(T, seed) = hash(jl_type_hash(T), seed)` (base/hashing.jl:45).
+pub fn hash_type(st: &[Node], ds: &[Decl], rt: u64, h: u32, seed: u64) -> u64
+    ensures { result ≡ sth.hash_type st.now ds.now rt h seed }
+{
+    hash_uint64(type_key(st, ds, rt, h) as u64, seed)
+}
+
+/// The `objectid` of an unbounded `Vararg{T}` (`sth.vararg_oid`): its fields `T` and `N`, `N` undefined.
+fn vararg_oid(o: u64) -> u64
+    ensures { result ≡ sth.vararg_oid o }
+{
+    immut_fields(typekey_hash(vararg_tn(), &[]) as u64, &[o, 0])
+}
+
+/// `objectid` with fuel `f`, `type_hash` with fuel `g` (`sth.oid`).
+pub fn oid(f: usize, g: usize, st: &[Node], ds: &[Decl], rt: u64, i: u32) -> u64
+    ensures { result ≡ sth.oid f g st.now ds.now rt i }
+{
+    if f == 0 {
+        return 0;
+    }
+    let n = i as usize;
+    if n >= st.len() {
+        return 0;
+    }
+    match &st[n] {
+        Node::Any => typekey_hash(any_tn(), &[]) as u64,
+        Node::Bottom => immut_empty(key(g, st, ds, rt, 2, TYPEOFBOTTOM) as u64),
+        Node::Nominal(d) => key(g, st, ds, rt, 2, *d) as u64,
+        Node::Union(xs) => {
+            let mut uos: Vec<u64> = Vec::new();
+            for &y in xs {
+                uos.push(oid(f - 1, g, st, ds, rt, y));
+            }
+            fold_union_oids(key(g, st, ds, rt, 2, UNION) as u64, &uos)
+        }
+        Node::Tuple(xs) => {
+            let h = key(g, st, ds, rt, 0, i);
+            if h != 0 {
+                return h as u64;
+            }
+            let mut tos: Vec<u64> = Vec::new();
+            for &y in xs {
+                tos.push(oid(f - 1, g, st, ds, rt, y));
+            }
+            datatype_oid(tuple_tn(), &tos)
+        }
+        Node::Vararg(xs, t) => {
+            let h = key(g, st, ds, rt, 0, i);
+            if h != 0 {
+                return h as u64;
+            }
+            let mut vos: Vec<u64> = Vec::new();
+            for &y in xs {
+                vos.push(oid(f - 1, g, st, ds, rt, y));
+            }
+            vos.push(vararg_oid(oid(f - 1, g, st, ds, rt, *t)));
+            datatype_oid(tuple_tn(), &vos)
+        }
+        Node::TypeOf(t) => immut_fields(key(g, st, ds, rt, 2, TYPEEQ) as u64, &[oid(f - 1, g, st, ds, rt, *t)]),
+        Node::TypeEgal(_, t) => immut_fields(key(g, st, ds, rt, 2, TYPEEGAL) as u64, &[oid(f - 1, g, st, ds, rt, *t)]),
+    }
+}
+
+/// `objectid(T)` of type `h`.
+pub fn type_oid(st: &[Node], ds: &[Decl], rt: u64, h: u32) -> u64
+    ensures { result ≡ sth.type_oid st.now ds.now rt h }
+{
+    let f = fuel(st, ds);
+    oid(f, f, st, ds, rt, h)
+}
+
+#[cfg(test)]
+mod tests;
