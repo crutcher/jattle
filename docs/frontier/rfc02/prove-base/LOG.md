@@ -1,6 +1,6 @@
 # Log of `prove-base`
 
-## Forecast (written 2026-12-25 11:40 UTC, before any proof; left as it is)
+## Forecast (written 2026-12-25 11:27 UTC, before any proof; left as it is)
 
 - **Proved:** 6 of 10. Sure: `mod`, `fld`, `invmod`. Likely: `ispow2`, `ndigits`, `lcm` once `gcd` is there. Even odds: `power_by_squaring`, `gcd`. Unlikely in an hour: `isqrt`, `binomial`.
 - **Size:** median 200 lines; `gcd` and `binomial` over 400. **Minutes:** median 40.
