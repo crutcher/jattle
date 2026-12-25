@@ -471,9 +471,9 @@ built-in transcribes the 1.14 method, so its outputs and error texts are rc1's.
 | `^` | — | built in, X8 | — | — |
 | `==`, `isless`, `cmp` | `cmp` missing | `cmp` in X8 | bytes order | — |
 | `startswith`, `endswith`, `occursin`, `findfirst`, `findnext` | — | built in, X8 | byte search | `findfirst`'s `UnitRange` (have) |
-| `SubString` | — | a view value, after X8 | — | #1702, to be `SubString{String}` properly |
+| `SubString` | — | a view value, `SubString{String}` a declaration of its own, #2199 | — | #1702 for `SubString{T}` |
 | `split`, `join` | — | built in, after X8 | — | #1996's `Vector`; #1851 (keywords) |
-| `strip`, `lstrip`, `rstrip`, `chop`, `chomp` | — | built in, X8 | `unicode::classes` (`isspace`) | #1851 for `chars` |
+| `strip`, `lstrip`, `rstrip`, `chop`, `chomp` | — | built in, #2199, each a `SubString{String}` | `unicode::classes` (`isspace`) | the `SubString` value; #1851 for `chars` |
 | `replace` | — | built in, after X8 | byte search | #2043 (`=>`) |
 | `uppercase`, `lowercase`, `titlecase` | — | built in | `unicode`, case tables | #2000 |
 | `lpad`, `rpad`, `reverse` | — | built in, X8 | `unicode::width` for `lpad` | — |
@@ -489,7 +489,9 @@ Two notes:
 - **`SubString`** is the first view type. Julia's `split` returns `Vector{SubString{String}}`, and
   rc1 prints that element type (§1.4). A layer that makes `split` return `Vector{String}` would print
   the wrong type. So `split` waits for `SubString` and `Vector`, and only the scalar functions come
-  first.
+  first. `strip`, `lstrip`, `rstrip`, `chop` and `chomp` are views too: `typeof(strip(" a "))` is
+  `SubString{String}`, and `strip("a") === "a"` is `false`. A `String` result would answer `===` and
+  `typeof` wrongly, so they come with the value (#2199), not in X8.
 - **Case mapping** has no table in any crate. #2000 makes one from rc1's `utf8proc` data, by
   `unicode`'s generated run tables.
 
@@ -562,8 +564,10 @@ links. Exceptions are not this page's (§8).
 8. **X8 (#2120). eval: the string functions of §6 that are missing, as built-ins over util's
    proved cores.**
    - Per §6's table, the scalar ones: `prevind`, `isvalid(s, i)`, `s[r]`, `^`, `cmp`,
-     `startswith`, `endswith`, `occursin`, `findfirst`/`findnext`, `strip`/`lstrip`/`rstrip`,
-     `chop`/`chomp`, `lpad`/`rpad`, `reverse`, `escape_string`/`unescape_string`, `Symbol(s)`.
+     `startswith`, `endswith`, `occursin`, `findfirst`/`findnext`, `lpad`/`rpad`, `reverse`,
+     `escape_string`/`unescape_string`, `Symbol(s)`. (This list first had `strip`/`lstrip`/`rstrip`
+     and `chop`/`chomp` too, but rc1 returns a `SubString{String}` from each, so they moved to
+     #2199, after that value.)
    - The first eval-level difftest generator of strings (`common.py` has none), invalid UTF-8
      included.
    - Crates: `eval`, `utf8`, `unicode`, `tools/python/difftest_gens`.

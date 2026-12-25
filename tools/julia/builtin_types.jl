@@ -21,7 +21,9 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # M7 (#740): a symbol value's type.
     Symbol,
     # #744: strings and characters as values, each after its supertype.
-    AbstractString, String, AbstractChar, Char]
+    AbstractString, String, AbstractChar, Char,
+    # #2199: `strip`'s and `chop`'s result, a view of a `String`.
+    SubString{String}]
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
