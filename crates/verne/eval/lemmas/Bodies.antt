@@ -1,0 +1,105 @@
+-- What one method body means, alone: a tree whose calls are nodes; and the machine's tree, put together from the bodies' (RFC 02).
+--
+-- - `body`: one activation's tree, grown by the machine's own `move` with no caller below it. It writes, and it calls: a call's node holds the
+--   callee's first state, and its answer is how the callee ended and the machine that it left.
+-- - `close`: each call's node replaced by the tree of the body that it calls.
+-- - **`tied`: `meaning` (`Meaning.antt`) is the closed tree of the running body and then of its callers,** an equation between trees: the same events,
+--   the same end, and the same silent steps.
+-- - `close-bind`, **`call-is`**: what runs above some callers means what it means alone, and then those callers with its end.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌≤◌
+from native.List use length, get_elem?, take
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Logic use inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, fun_ext, refl, sym, subst, ◌≡◌, ◌∙◌
+from RattleTrees.Node use Node, Signature, choose, fault, fin, graft, map_children, op, ret, ◌⊕◌
+from RattleTrees.Tree use Tree, generate, node, pure, root, step, ◌>>=◌
+from RattleTrees.Proofs.Tree use bind-pure, bind_assoc, follows_unique, generate_unique, node-bind, pure-bind, root-bind, root-generate, root-node, root_injective, step-bind
+from Rattle.base.specs use ok, thrown
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.Process use Process, Event
+from Rattle.eval.specs.EvalIr use Machine, Result, finished, out_of_fuel, Suspended, State, Moved, going, stopped, resumed, under, unwind, returned_to, move, quiet, catch_in, deliver
+from Rattle.eval.specs.Meaning use Writes, Seed, told, grow, shown, meaning, bare, free_move, with_fuel, trace_of, hushed
+from Rattle.eval.specs.Lemmas.Machine use above, lifted, move-above, unwind-above, returned_to-above
+from Rattle.eval.specs.Lemmas.Trace use after_moved, after_m, after_s
+
+-- A call, seen from its caller: the callee's first state, with no callers; answered by how the callee ended, and the machine that it left.
+abbrev pub Calls : Signature
+Calls = record { Operation = State; Answer = λ s. Result × Machine }
+
+abbrev pub Ended : Type 0
+Ended = Result × Machine
+
+abbrev pub Open : Type 0 → Type 0
+Open A = Tree (Calls ⊕ Writes) A
+
+-- The activation that runs, alone.
+abbrev pub alone : State → State
+alone s = record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = State.m s; callers = [] }
+
+-- A caller, once its callee has ended: it goes on, or it ends too.
+abbrev pub back : Suspended → Ended → Seed
+back c x = told (lifted (c ∷ []) (stopped x.0 x.1))
+
+mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
+  -- As `grow`, but a state that has just called waits at a call's node.
+  abbrev pub open_grow : Seed → Node (Calls ⊕ Writes) Ended Seed
+  open_grow (e ∷ es, x) = op (inr e) λ _. (es, x)
+  open_grow ([], stopped r m) = ret (r, m)
+  open_grow ([], going s) = elim (State.callers s) [ | [] ↦ choose (fin 0) λ _. told (free_move ci bs s) | c ∷ cs ↦ op (inl (alone s)) (back c) ]
+
+  unfoldable pub opened : Seed → Open Ended
+  opened = generate open_grow
+
+  -- **What one body means, its calls left open.**
+  abbrev pub body : State → Open Ended
+  body s = opened ([], going (alone s))
+
+  -- After its first silent step.
+  abbrev pub begun : State → Open Ended
+  begun s = opened (told (free_move ci bs s))
+
+  -- ---- Closed
+
+  mod _ {A : Type 0} where
+    -- A call's node becomes the callee's body: the first silent step is the node's own.
+    abbrev close_node : Node (Calls ⊕ Writes) A (Open A) → Node Writes A (Open A)
+    close_node (ret a) = ret a
+    close_node fault = fault
+    close_node (choose n k) = choose n k
+    close_node (op (inl s) k) = choose (fin 0) λ _. begun s >>= k
+    close_node (op (inr e) k) = op e k
+
+    unfoldable pub close : Open A → Tree Writes A
+    close = generate λ t. close_node (root t)
+
+    pub root-close : (t : Open A) → root (close t) ≡ map_children close (close_node (root t))
+    unfolding close
+    root-close t = root-generate (λ t. close_node (root t)) t
+
+    pub close-of : (n : Node (Calls ⊕ Writes) A (Open A)) → close (node n) ≡ node (map_children close (close_node n))
+    close-of n = root_injective (root-close (node n) ∙ ap (λ n. map_children close (close_node n)) (root-node n) ∙ sym (root-node (map_children close (close_node n))))
+
+  -- **Closing one thing after another is closing the one and then the other.**
+  pub close-bind : {A B : Type 0} (t : Open A) (next : A → Open B) → close (t >>= next) ≡ (close t >>= λ a. close (next a))
+  close-bind {A} {B} t next =
+    follows_unique (λ t. close_node (root t)) (λ a. close (next a)) (λ t. close (t >>= next)) (λ t. close t >>= λ a. close (next a))
+      (λ t. root-close (t >>= next) ∙ ap (λ n. map_children close (close_node n)) (root-bind t next) ∙ first (root t))
+      (λ t. root-bind (close t) (λ a. close (next a)) ∙ ap (graft (λ a. root (close (next a))) λ u. u >>= λ a. close (next a)) (root-close t) ∙ second (root t))
+      t
+    where
+      first : (n : Node (Calls ⊕ Writes) A (Open A))
+          → map_children close (close_node (graft (λ a. root (next a)) (λ u. u >>= next) n)) ≡ graft (λ a. root (close (next a))) (λ t. close (t >>= next)) (close_node n)
+      first (ret a) = sym (root-close (next a))
+      first fault = refl
+      first (choose n k) = refl
+      first (op (inl s) k) = ap (λ t. choose (fin 0) λ _. close t) (sym (bind_assoc (begun s) k next))
+      first (op (inr e) k) = refl
+      second : (n : Node (Calls ⊕ Writes) A (Open A))
+          → graft (λ a. root (close (next a))) (λ u. u >>= λ a. close (next a)) (map_children close (close_node n))
+            ≡ graft (λ a. root (close (next a))) (λ t. close t >>= λ a. close (next a)) (close_node n)
+      second (ret a) = refl
+      second fault = refl
+      second (choose n k) = refl
+      second (op (inl s) k) = refl
+      second (op (inr e) k) = refl
