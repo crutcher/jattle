@@ -2,7 +2,8 @@
 # lexer uses, as sorted ranges of code points, taken from Julia's own functions. And crates/util/unicode's
 # tables (RFC 09): Julia's `isprint` as runs over every code point, which `syntax`'s `repr` uses, and the
 # grapheme cluster break properties that `isgraphemebreak!` reads (#42), with samples of its answers for the
-# tests; and the general category, as `category_code` (#1453), which `isspace` and the other classes read. And samples of JuliaSyntax's `update_bidi_state` (#43), for the tests of unicode's `bidi`.
+# tests; and the general category, as `category_code` (#1453), which `isspace` and the other classes read,
+# and `textwidth` (#1453). And samples of JuliaSyntax's `update_bidi_state` (#43), for the tests of unicode's `bidi`.
 #
 #   tools/shell/julia_probe.sh tools/julia/unicode_tables.jl
 #
@@ -268,6 +269,12 @@ plain_table("category", "Category", "code", category_code;
         "Sk 21, So 22, Zs 23, Zl 24, Zp 25, Cc 26, Cf 27, Cs 28, Co 29), and 30 past U+10FFFF",
     doc = "Julia's `category_code` of the code point `p`")
 
+# `textwidth` on a `Char` (#1453), which error underlines and `show`'s alignment read: 0, 1 or 2 columns.
+plain_table("width", "Width", "textwidth", u -> textwidth(Char(u));
+    about = "`textwidth` of a `Char`",
+    values = "the run's width in columns: 0, 1 or 2",
+    doc = "Julia's `textwidth` of the `Char` whose code point is `p`")
+
 # The grapheme cluster break properties (#42), as Julia's `isgraphemebreak!` (utf8proc's
 # `utf8proc_grapheme_break_stateful`) sees them. Its state holds the last character's boundclass in its
 # low byte and its Indic_Conjunct_Break above that. After `a` (boundclass Other, InCB None), from state
@@ -333,10 +340,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod Tables ⦃this_target : ThisTarget⦄ where
 
 from Rattle.unicode.crate.needs use
-    category-code-returns-goal, grapheme_table-property-returns-goal, print-is_print-returns-goal
+    category-code-returns-goal, grapheme_table-property-returns-goal, print-is_print-returns-goal,
+    width-textwidth-returns-goal
 from Rattle.unicode.specs.Category use code
 from Rattle.unicode.specs.GraphemeTable use property
 from Rattle.unicode.specs.Print use is_print
+from Rattle.unicode.specs.Width use textwidth
 from native.Bool use eqb
 from std.Path use ap
 
@@ -350,7 +359,11 @@ grapheme_table-property-returns known = known.lookup.ensures.value
 
 pub category-code-returns {𝓁} : category-code-returns-goal {𝓁}
 unfolding code
-category-code-returns known = known.lookup.ensures.value""")
+category-code-returns known = known.lookup.ensures.value
+
+pub width-textwidth-returns {𝓁} : width-textwidth-returns-goal {𝓁}
+unfolding textwidth
+width-textwidth-returns known = known.lookup.ensures.value""")
 write(joinpath(unicode, "proofs", "Tables.antt"), take!(proofs))
 
 # Samples for the tests, with Julia's answers. One code point for each value in the table, the lowest.

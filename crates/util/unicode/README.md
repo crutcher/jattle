@@ -12,10 +12,11 @@ stateful machine, step for step, proved to break where UAX #29's rules do. The t
 JuliaSyntax's `update_bidi_state` (#43), the count of bidirectional embeddings and isolates that the lexer
 checks in string chunks and block comments. The fourth is the general category (#1453), as Julia's
 `category_code`, with the classes Julia defines on it: `isspace`, `isletter`, `isnumeric`, `ispunct`
-and `isassigned`.
+and `isassigned`. The fifth is `textwidth` (#1453), the columns a character takes, which error
+underlines and `show`'s alignment need.
 
 **Use it when** you need one of Julia's Unicode properties of a code point (`is_print`, the general
-category, `isspace` and the classes on the category, the grapheme properties), or Julia's grapheme cluster breaks (`grapheme::is_break`), as `graphemes`, `length` of
+category, `isspace` and the classes on the category, `textwidth`, the grapheme properties), or Julia's grapheme cluster breaks (`grapheme::is_break`), as `graphemes`, `length` of
 them, `titlecase` and JuliaSyntax's `lex_identifier` use them. The lexer's identifiers go through
 clusters by it (`lexer::scan::identifier_rest`, #42). Or when you need to know whether a text's
 bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
@@ -33,6 +34,8 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
 | `category::code(p)` | Julia's `category_code` of the code point `p` (`specs.Category.code`), on every `u32`: 30 past U+10FFFF, as Julia's `category_code` on an integer. |
 | `classes::is_space(p)` | Julia's `isspace` (`specs.Classes.is_space`): ' ', '\t' to '\r', U+0085, and from U+00A0 the categories Zs, Zl and Zp (Zl and Zp new in 1.14), which is Unicode's `White_Space`. |
 | `classes::is_letter`, `is_numeric`, `is_punct`, `is_assigned` | Julia's `isletter` (Lu to Lo), `isnumeric` (Nd to No), `ispunct` (Pc to Po) and `Base.Unicode.isassigned` (Cn excluded, to Co), each `specs.Classes`' transcription of Julia's definition on `category_code`. |
+| `width::STARTS`, `VALUES` (generated) | `textwidth` as runs: 958 of them over 0 to 0x1fffff, each value 0, 1 or 2 columns. |
+| `width::textwidth(p)` | Julia's `textwidth` of the `Char` whose code point is `p` (`specs.Width.textwidth`), ASCII's fast path included (a control character 0, the rest 1); 1 past U+10FFFF, as Julia has it to 0x1fffff, and on to every `u32`. A string's width is the sum over its characters, as Julia's `textwidth(s)`; a malformed `Char` is 1 wide in Julia, and has no code point here. |
 | `grapheme_table::STARTS`, `VALUES` (generated) | The grapheme cluster break properties as runs: 2,168 of them, each value a byte, utf8proc's boundclass below 64 and Indic_Conjunct_Break times 64 (the list is in the file's header). |
 | `grapheme_table::property(p)` | Code point `p`'s properties byte (`specs.GraphemeTable.property`); past U+10FFFF, Other, as utf8proc has it. |
 | `grapheme::is_break(state, c1, c2)` | Julia's `isgraphemebreak!(state, c1, c2)` on code points: whether a cluster breaks between `c1` and `c2`, with `state` moved on (`specs.Grapheme.step_break`, `step_state` of the two properties). Start a text at state 0 and call it on each pair in order; the state is utf8proc's own, so a state Julia gives works here. |
@@ -55,6 +58,9 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
   `classes_known_values` checks `is_space` on ASCII's six, U+0085, U+00A0, U+2028 and U+2029 (new in
   1.14), U+1680, U+202F and U+3000, and not on U+000E, U+001F, U+180E, U+200B, U+FEFF and `a`; and the
   other classes on a few each. The values are rc1's.
+- **Tests, width** (#1453): `width_known_values` checks `textwidth` on ASCII (a tab, a line feed and DEL
+  0, the rest 1), zero-width marks, format characters, U+2028 and a surrogate, two-wide Hangul, kana,
+  U+3000, a fullwidth letter and an emoji, and U+00AD, private use, unassigned, U+10FFFF and past it (1).
 - **Tests, graphemes** (#42): `grapheme_known_values` checks the properties and breaks on known
   values (CR LF, a combining accent, an emoji modifier, three Regional_Indicators, a ZWJ family and a
   ZWJ after a letter, KA virama SSA and a virama with no consonant before it, Hangul L, LV and T);
@@ -92,14 +98,15 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43).
   `isprint` on all 1,114,112 code points by hand, with #1065's `compare.jl` and its driver (none
   differ); that check is not in the repository.
   The category table is Julia's `category_code` on every code point from 0 to 0x1fffff, read the same
-  way; the generator first checks that `category_code` of each `Char` is that of its code point.
+  way; the generator first checks that `category_code` of each `Char` is that of its code point. The
+  width table is Julia's `textwidth` of each `Char` from 0 to 0x1fffff.
   The grapheme table is read from Julia's behaviour, not from utf8proc's struct: after `a` (Other, no
   InCB), from state 0, `isgraphemebreak!`'s state is the next code point's own boundclass and InCB, on
   every code point.
 - **Up to date:** presubmit's generated-files check (`tools/typescript/src/generated.ts`) reruns the generator
   under the reference Julia and compares `src/print.rt`, `specs/Print.antt`, `src/grapheme_table.rt`,
   `specs/GraphemeTable.antt`, `src/grapheme_samples.rt`, `src/bidi_samples.rt`, `src/category.rt`,
-  `specs/Category.antt` and `proofs/Tables.antt`,
+  `specs/Category.antt`, `src/width.rt`, `specs/Width.antt` and `proofs/Tables.antt`,
   headers included, so a table from another utf8proc or Unicode version fails it. Without the reference
   Julia the check is skipped.
 
