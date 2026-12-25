@@ -361,6 +361,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/numbers.md](docs/design/numbers.md) | Numbers of any size: every user surveyed, and the libraries' design |
 | [docs/design/testing.md](docs/design/testing.md) | The testing libraries: their users and the parts they share |
 | [docs/design/generators.md](docs/design/generators.md) | The program generators as syntax trees and templates, not strings |
+| [docs/design/fidelity.md](docs/design/fidelity.md) | What "the same as Julia" means: the reference profile, the classes of output, numerics and version as data |
 | [adr/](adr/README.md) | The decisions that shape how Verne is built, one folder each |
 | [variants/](variants/README.md) | Where Verne fixes a Julia bug instead of copying it, and the fixes in the fork of Julia |
 

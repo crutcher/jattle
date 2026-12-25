@@ -11,8 +11,16 @@ Verne is, how it is put together, and what is proved about each part.
   with a garbage-collected heap, and a core slice of `Base`.
 - **Verified as it is built.** Each layer lands with a specification and proofs. A layer is not done
   while any of its proofs is skipped.
-- **Observably the same as Julia.** For programs in the supported subset, Verne prints what the
-  reference implementation prints. The reference is Julia 1.14 (`tools/reference_julia`: 1.14.0-rc1 until 1.14.0 is out, #366).
+- **Observably the same as Julia.** For programs in the supported subset, Verne's output is one that
+  the reference Julia could print. Julia doesn't print one thing: a float `sum` depends on the vector
+  width it was compiled for, a `muladd` is fused or not as the optimiser chooses, and some names and
+  hashes depend on the process. So the claim is a refinement, checked against one reference profile:
+  the official Julia 1.14 build for 64-bit Linux on x86-64 with FMA (`tools/reference_julia`:
+  1.14.0-rc1 until 1.14.0 is out, #366), run as `julia -O1 --startup-file=no`. Each observable is
+  compared by its class: exactly, exactly given that profile, up to a named normalisation (such as
+  world numbers or file paths), not at all where Julia allows many outputs, or refused as not
+  supported. [ADR 0008](../adr/0008-fidelity-contract/README.md) decides it, and
+  [design/fidelity.md](design/fidelity.md) gives the classes and rules.
 - **Portable.** Verne runs wherever Rattle can compile to. So it has no foreign library that can't
   be replaced: `BigInt` and `BigFloat` are Rattle crates, not GMP and MPFR. A foreign library is
   allowed only behind an interface that a Rattle version also fills.
@@ -277,7 +285,8 @@ Each milestone is one stack of pull requests. Its issues say what is proved and 
 ## Conformance
 
 `tests/conformance` holds small Julia programs, each with the standard output and exit status that
-the reference Julia gives. A test passes when Verne gives the same. The expected output is checked in, so
+the reference Julia gives. A test passes when Verne gives the same, compared as the program's class
+says ([design/fidelity.md](design/fidelity.md#comparing-output)). The expected output is checked in, so
 the tests need no Julia. A script regenerates it from a Julia install.
 
 Programs outside the supported subset must fail with a clear "not supported" error, and never with

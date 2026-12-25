@@ -22,3 +22,4 @@ checks that every path an ADR names exists.
 | [0005](0005-test-environments/README.md) | Tests run in named environments, and climb toward proof | Accepted |
 | [0006](0006-rattle-policy/README.md) | Rattle is read-only for now; its gaps are filed as ready-to-file reports | Accepted |
 | [0007](0007-fp-alignment-scope/README.md) | Specs align with standard functional-programming structures, locally | Accepted |
+| [0008](0008-fidelity-contract/README.md) | Verne refines one reference Julia profile, and every observable has a class: the fidelity contract | Accepted |
