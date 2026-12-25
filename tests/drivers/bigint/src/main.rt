@@ -1,141 +1,238 @@
 //! Reads one operation a line, `op a b`, with signed operands in hex (`-1f`), and writes each result on
-//! a line: an integer in hex, or `1` or `0` for a test. The operations are those of
-//! `tools/julia/difftest/bigint.jl`.
+//! a line: an integer in hex, `1` or `0` for a test, or a word such as `none`. The operations are those
+//! of `tools/julia/difftest/bigint.jl`. An operand that isn't a signed number in hex gives the line
+//! `malformed`; a missing one reads as 0.
+//!
+//! Proved (#1883, by nat_driver's pattern, #1049): `respond`, the driver's answer to its whole input, is
+//! total and never panics, and each answer is the one `specs/Answer.antt` gives (`answer`'s contract):
+//! an integer reads back, as signed hex, as `BigInt`'s spec of the operation. `main` is the thin host at
+//! the system's edge (ADR 0002): it reads standard input, and writes what `respond` gives.
+
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
 
 use bigint::BigInt;
-use driver::{hex_nat, hex_word, lines, read_all, words, write_all};
+use driver::{lines, low_word, read_all, words, write_all};
 
-/// A signed hex integer: an optional `-`, then hex digits.
-fn parse(text: &[u8]) -> BigInt {
-    if text.len() > 0 && text[0] == b'-' {
-        return BigInt::from_negated_nat(hex_nat(&text[1..]));
+ghost { use Rattle.bigint_driver.specs.Answer as ans };
+ghost { use Rattle.bigint.specs as specs_int };
+ghost { use Rattle.nat.specs as specs_nat };
+ghost { from Rattle.facts.specs.Lemmas.Bytes use same_bytes };
+ghost { from RattleIntegers.Integer use magnitude };
+
+/// Whether the operation `op` is `name` (`ans.is`).
+fn is(op: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ same_bytes op.now name.now }
+{
+    if op.len() != name.len() {
+        return false;
     }
-    BigInt::from_nat(hex_nat(text))
+    let mut i = 0;
+    while i < op.len() {
+        if op[i] != name[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
-fn put_int(out: &mut Vec<u8>, n: &BigInt) {
-    out.extend_from_slice(&n.to_text(16));
+/// `1` for true and `0` for false (`ans.Flag`).
+fn flag(b: bool) -> Vec<u8>
+    ensures { result ≡ cond b 49 48 ∷ [] }
+{
+    vec![if b { b'1' } else { b'0' }]
 }
 
-fn put_bool(out: &mut Vec<u8>, b: bool) {
-    out.push(if b { b'1' } else { b'0' });
+/// `z` in signed hex (`ans.Hex`).
+fn hex(z: &BigInt) -> Vec<u8>
+    ensures { ans.Hex result z.now }
+{
+    z.to_text(16)
 }
 
-/// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own).
+/// The word `w`, as an answer.
+fn word(w: &[u8]) -> Vec<u8>
+    ensures { result ≡ w.now }
+{
+    w.to_vec()
+}
+
+/// A conversion's answer: the integer in hex, or `none` (`ans.HexOrNone`).
+fn hex_or_none(z: Option<BigInt>) -> Vec<u8>
+    ensures { ans.HexOrNone result z }
+{
+    match z {
+        Some(n) => hex(&n),
+        None => word(b"none"),
+    }
+}
+
+/// The integer that the float conversion `op` gives for the float whose bits are `w` (`ans.from_float`).
+fn from_float(op: &[u8], w: u64) -> Option<BigInt>
+    ensures { result ≡ ans.from_float op.now w }
+{
+    let x = f64::from_bits(w);
+    if is(op, b"truncf64") {
+        BigInt::trunc_f64(x)
+    } else if is(op, b"floorf64") {
+        BigInt::floor_f64(x)
+    } else if is(op, b"ceilf64") {
+        BigInt::ceil_f64(x)
+    } else if is(op, b"roundf64") {
+        BigInt::round_f64(x)
+    } else {
+        BigInt::from_f64(x)
+    }
+}
+
+/// `fromtext`: the integer that `a`'s magnitude's bytes, the most significant first, write in base `k`,
+/// or `none`.
+fn from_text(a: &BigInt, k: u64) -> Vec<u8>
+    ensures { (d : List ℕ) × (specs_nat.of_digits 256 d ≡ magnitude a.now) × ans.HexOrNone result (specs_int.read_signed k d) }
+{
+    hex_or_none(BigInt::from_text(&a.magnitude().to_digits(256), k))
+}
+
+/// A word conversion's answer, converted back so that the way in is checked too.
+fn round_trip(op: &[u8], a: &BigInt) -> Vec<u8>
+    ensures { ans.Trips op.now a.now result }
+{
+    if is(op, b"toi64") {
+        match a.to_i64() {
+            Some(x) => hex(&BigInt::from_i64(x)),
+            None => word(b"none"),
+        }
+    } else if is(op, b"tou64") {
+        match a.to_u64() {
+            Some(x) => hex(&BigInt::from_u64(x)),
+            None => word(b"none"),
+        }
+    } else if is(op, b"toi128") {
+        match a.to_i128() {
+            Some(x) => hex(&BigInt::from_i128(x)),
+            None => word(b"none"),
+        }
+    } else {
+        match a.to_u128() {
+            Some(x) => hex(&BigInt::from_u128(x)),
+            None => word(b"none"),
+        }
+    }
+}
+
+/// The answer to an operation `op` on integers `a` and `b` (`ans.Answer`).
+fn answer(op: &[u8], a: &BigInt, b: &BigInt) -> Vec<u8>
+    ensures { ans.Answer op.now a.now b.now result }
+{
+    let k = low_word(&b.magnitude());
+    if is(op, b"add") {
+        hex(&a.add(b))
+    } else if is(op, b"sub") {
+        hex(&a.sub(b))
+    } else if is(op, b"mul") {
+        hex(&a.mul(b))
+    } else if is(op, b"div") || is(op, b"rem") || is(op, b"fld") || is(op, b"mod") || is(op, b"cld") {
+        if b.is_zero() {
+            word(b"error")
+        } else if is(op, b"div") {
+            hex(&a.div(b))
+        } else if is(op, b"rem") {
+            hex(&a.rem(b))
+        } else if is(op, b"fld") {
+            hex(&a.div_floor(b))
+        } else if is(op, b"mod") {
+            hex(&a.rem_floor(b))
+        } else {
+            hex(&a.div_ceil(b))
+        }
+    } else if is(op, b"pow") {
+        hex(&a.pow(k))
+    } else if is(op, b"shl") {
+        hex(&a.shl(k))
+    } else if is(op, b"shr") {
+        hex(&a.shr(k))
+    } else if is(op, b"gcd") {
+        hex(&a.gcd(b))
+    } else if is(op, b"and") {
+        hex(&a.and(b))
+    } else if is(op, b"or") {
+        hex(&a.or(b))
+    } else if is(op, b"xor") {
+        hex(&a.xor(b))
+    } else if is(op, b"not") {
+        hex(&a.not())
+    } else if is(op, b"truncf64") || is(op, b"floorf64") || is(op, b"ceilf64") || is(op, b"exactf64") || is(op, b"roundf64") {
+        // The operand is the float's bit pattern.
+        match a.magnitude().to_u64() {
+            Some(w) => hex_or_none(from_float(op, w)),
+            None => word(b"error"),
+        }
+    } else if is(op, b"tof64") {
+        hex(&BigInt::from_u64(a.to_f64().to_bits()))
+    } else if is(op, b"totext") || is(op, b"fromtext") {
+        if k < 2 || k > 62 {
+            word(b"error")
+        } else if is(op, b"totext") {
+            a.to_text(k)
+        } else {
+            from_text(a, k)
+        }
+    } else if is(op, b"toi64") || is(op, b"tou64") || is(op, b"toi128") || is(op, b"tou128") {
+        round_trip(op, a)
+    } else if is(op, b"neg") {
+        hex(&a.negate())
+    } else if is(op, b"lt") {
+        flag(a.less(b))
+    } else if is(op, b"eq") {
+        flag(a.equal(b))
+    } else {
+        word(b"unknown")
+    }
+}
+
+/// Argument `i`, or 0 if there are fewer.
+fn arg(args: &Vec<BigInt>, i: usize) -> BigInt {
+    if i < args.len() {
+        return args[i].clone();
+    }
+    BigInt::zero()
+}
+
+/// The answer to one line: none if it is blank; else its operation's answer, or `malformed` if an
+/// operand isn't a signed number in hex.
+fn answer_line(line: &[u8]) -> Option<Vec<u8>> {
+    let w = words(line);
+    let Some((first, rest)) = w.split_first() else {
+        return None
+    };
+    let op = &line[first.0..first.1];
+    let mut args: Vec<BigInt> = Vec::new();
+    for &(start, end) in rest {
+        match BigInt::from_text(&line[start..end], 16) {
+            Some(n) => args.push(n),
+            None => return Some(word(b"malformed")),
+        }
+    }
+    Some(answer(op, &arg(&args, 0), &arg(&args, 1)))
+}
+
+/// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own). One
+/// line for each line of input that isn't blank.
 fn respond(src: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     for (start, end) in lines(src) {
-        let line = &src[start..end];
-        let w = words(line);
-        if w.len() == 0 {
-            continue;
+        if let Some(text) = answer_line(&src[start..end]) {
+            out.extend_from_slice(&text);
+            out.push(b'\n');
         }
-        let op = &line[w[0].0..w[0].1];
-        let a = parse(&line[w[1].0..w[1].1]);
-        let b = if w.len() > 2 { parse(&line[w[2].0..w[2].1]) } else { BigInt::zero() };
-        if op == b"add" {
-            put_int(&mut out, &a.add(&b));
-        } else if op == b"sub" {
-            put_int(&mut out, &a.sub(&b));
-        } else if op == b"mul" {
-            put_int(&mut out, &a.mul(&b));
-        } else if op == b"div" || op == b"rem" || op == b"fld" || op == b"mod" || op == b"cld" {
-            if b.is_zero() {
-                out.extend_from_slice(b"error");
-            } else if op == b"div" {
-                put_int(&mut out, &a.div(&b));
-            } else if op == b"rem" {
-                put_int(&mut out, &a.rem(&b));
-            } else if op == b"fld" {
-                put_int(&mut out, &a.div_floor(&b));
-            } else if op == b"mod" {
-                put_int(&mut out, &a.rem_floor(&b));
-            } else {
-                put_int(&mut out, &a.div_ceil(&b));
-            }
-        } else if op == b"pow" || op == b"shl" || op == b"shr" {
-            let k = hex_word(&line[w[2].0..w[2].1]);
-            if op == b"pow" {
-                put_int(&mut out, &a.pow(k));
-            } else if op == b"shl" {
-                put_int(&mut out, &a.shl(k));
-            } else {
-                put_int(&mut out, &a.shr(k));
-            }
-        } else if op == b"gcd" {
-            put_int(&mut out, &a.gcd(&b));
-        } else if op == b"and" {
-            put_int(&mut out, &a.and(&b));
-        } else if op == b"or" {
-            put_int(&mut out, &a.or(&b));
-        } else if op == b"xor" {
-            put_int(&mut out, &a.xor(&b));
-        } else if op == b"not" {
-            put_int(&mut out, &a.not());
-        } else if op == b"truncf64" || op == b"floorf64" || op == b"ceilf64" || op == b"exactf64" || op == b"roundf64" {
-            // The operand is the float's bit pattern.
-            let bits = a.magnitude().to_u64();
-            match bits {
-                Some(w) => match (if op == b"truncf64" {
-                    BigInt::trunc_f64(f64::from_bits(w))
-                } else if op == b"floorf64" {
-                    BigInt::floor_f64(f64::from_bits(w))
-                } else if op == b"ceilf64" {
-                    BigInt::ceil_f64(f64::from_bits(w))
-                } else if op == b"roundf64" {
-                    BigInt::round_f64(f64::from_bits(w))
-                } else {
-                    BigInt::from_f64(f64::from_bits(w))
-                }) {
-                    Some(n) => put_int(&mut out, &n),
-                    None => out.extend_from_slice(b"none"),
-                },
-                None => out.extend_from_slice(b"error"),
-            }
-        } else if op == b"tof64" {
-            put_int(&mut out, &BigInt::from_u64(a.to_f64().to_bits()));
-        } else if op == b"totext" || op == b"fromtext" {
-            let k = hex_word(&line[w[2].0..w[2].1]);
-            if k < 2 || k > 62 {
-                out.extend_from_slice(b"error");
-            } else if op == b"totext" {
-                out.extend_from_slice(&a.to_text(k));
-            } else {
-                // `a`'s magnitude in base 256, the most significant first, is the text.
-                match BigInt::from_text(&a.magnitude().to_digits(256), k) {
-                    Some(n) => put_int(&mut out, &n),
-                    None => out.extend_from_slice(b"none"),
-                }
-            }
-        } else if op == b"toi64" || op == b"tou64" || op == b"toi128" || op == b"tou128" {
-            // Each converts, then converts back, so that the way in is checked too.
-            let back = if op == b"toi64" {
-                a.to_i64().map(BigInt::from_i64)
-            } else if op == b"tou64" {
-                a.to_u64().map(BigInt::from_u64)
-            } else if op == b"toi128" {
-                a.to_i128().map(BigInt::from_i128)
-            } else {
-                a.to_u128().map(BigInt::from_u128)
-            };
-            match back {
-                Some(n) => put_int(&mut out, &n),
-                None => out.extend_from_slice(b"none"),
-            }
-        } else if op == b"neg" {
-            put_int(&mut out, &a.negate());
-        } else if op == b"lt" {
-            put_bool(&mut out, a.less(&b));
-        } else if op == b"eq" {
-            put_bool(&mut out, a.equal(&b));
-        } else {
-            out.extend_from_slice(b"unknown");
-        }
-        out.push(b'\n');
     }
     out
 }
 
+#[partial]
+#[unconfined]
 fn main() -> u8 {
     let Some(src) = read_all() else {
         return 1
