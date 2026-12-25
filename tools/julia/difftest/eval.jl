@@ -118,9 +118,49 @@ const INTRINSICS = [
 ]
 intr(k, a, b, c) = show_value(INTRINSICS[k + 1](a, b, c))
 
+# String builtins (#2120), called on `String`, `Char` and `Int64` values, in the order of the driver's
+# `str_name`. Append only, so that two layers' additions merge.
+const STR_NAMES = ["length", "ncodeunits", "codeunit", "getindex", "iterate", "thisind", "nextind", "lastindex",
+    "firstindex", "*", "==", "isless", "<", "isequal", "string", "repr", "print", "println"]
+
+# A string call's argument, as the driver's `str_arg` reads it: the first hex digit is its kind, and the rest
+# its payload: `1` an `Int64` (16 digits), `2` a `String` (hex pairs), `3` a `Char` (Julia's word, 8 digits).
+function str_arg(a)
+    h = string(a, base = 16)
+    t, p = h[1], h[2:end]
+    t == '1' && return reinterpret(Int64, parse(UInt64, p, base = 16))
+    t == '2' && return String(hex2bytes(isodd(length(p)) ? p[1:end-1] : p))
+    t == '3' && return reinterpret(Char, parse(UInt32, p, base = 16))
+    nothing
+end
+
+# Julia's exceptions that Verne's string builtins name; any other is refused there (`Unsupported`): an
+# `ArgumentError`, or a `MethodError` whose closest candidates list Base's methods, which Verne doesn't model
+# for strings.
+const STR_ERRORS = (StringIndexError = :StringIndexError, BoundsError = :BoundsError,
+    InvalidCharError = :InvalidCharError, InexactError = :InexactError, MethodError = :MethodError)
+
+function str(k, n, a1, a2, a3)
+    f = getfield(Base, Symbol(STR_NAMES[k + 1]))
+    args = (str_arg(a1), str_arg(a2), str_arg(a3))[1:min(n, 3)]
+    io = IOBuffer()
+    threw = false
+    result = try
+        f === println ? println(io, args...) : f === print ? print(io, args...) : f(args...)
+    catch e
+        threw = true
+        name = nameof(typeof(e))
+        haskey(STR_ERRORS, name) ? STR_ERRORS[name] : :Unsupported
+    end
+    printed = take!(io)
+    shown = threw ? string(result) : show_value(result)
+    shown * " " * (isempty(printed) ? "-" : bytes2hex(printed))
+end
+
 const OPS = Dict(
     "intr" => intr,
     "call" => call,
+    "str" => str,
     "floatlit" => floatlit,
     "run" => run,
 )

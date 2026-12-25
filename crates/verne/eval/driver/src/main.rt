@@ -1,7 +1,7 @@
 //! Runs M4 programs and calls eval's builtins on lines of standard input, for tools/python/difftest.py `eval`. See
 //! README.md.
 
-use base::values::{Exception, Outcome, Value};
+use base::values::{string, Exception, Outcome, Value};
 use driver_outcome::{put_outcome, put_printed};
 use driver::{hex_text, hex_word, lines, put_word, read_all, words, write_all};
 use eval::builtins;
@@ -157,6 +157,84 @@ fn value(tag: u64, w: u64) -> Value {
     }
 }
 
+/// The string builtins' names (#2120), in the order of `tools/julia/difftest/eval.jl`'s `STR_NAMES`.
+fn str_name(k: u64) -> &'static [u8] {
+    match k {
+        0 => b"length",
+        1 => b"ncodeunits",
+        2 => b"codeunit",
+        3 => b"getindex",
+        4 => b"iterate",
+        5 => b"thisind",
+        6 => b"nextind",
+        7 => b"lastindex",
+        8 => b"firstindex",
+        9 => b"*",
+        10 => b"==",
+        11 => b"isless",
+        12 => b"<",
+        13 => b"isequal",
+        14 => b"string",
+        15 => b"repr",
+        16 => b"print",
+        17 => b"println",
+        _ => b"?",
+    }
+}
+
+/// A hex digit's value, or 16 for a byte that isn't one.
+fn hex_digit(c: u8) -> u64 {
+    if (b'0' <= c) & (c <= b'9') {
+        (c - b'0') as u64
+    } else if (b'a' <= c) & (c <= b'f') {
+        (c - b'a' + 10) as u64
+    } else if (b'A' <= c) & (c <= b'F') {
+        (c - b'A' + 10) as u64
+    } else {
+        16
+    }
+}
+
+/// The bytes that hex pairs spell, the first pair first; leading zero bytes are kept, and a digit left
+/// over at the end is dropped.
+fn hex_pairs(h: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i + 1 < h.len() {
+        out.push(((hex_digit(h[i]) % 16) * 16 + hex_digit(h[i + 1]) % 16) as u8);
+        i += 2;
+    }
+    out
+}
+
+/// A string call's argument (#2120): its first hex digit is its kind, and the rest its payload: `1` an
+/// `Int64` (16 digits, the word), `2` a `String` (its bytes as hex pairs, so a zero byte anywhere
+/// survives), `3` a `Char` (8 digits, Julia's word). Anything else is `nothing`.
+fn str_arg(h: &[u8]) -> Value {
+    if h.len() == 0 {
+        return Value::Nothing;
+    }
+    let t = h[0];
+    let p = &h[1..];
+    if t == b'1' {
+        let mut w: u64 = 0;
+        for c in p {
+            w = (w % 1152921504606846976) * 16 + hex_digit(*c) % 16;
+        }
+        Value::Int(w)
+    } else if t == b'2' {
+        string(hex_pairs(p))
+    } else if t == b'3' {
+        let mut w: u64 = 0;
+        for c in p {
+            w = (w * 16 + hex_digit(*c) % 16) % 4294967296;
+        }
+        Value::Char(w as u32)
+    } else {
+        Value::Nothing
+    }
+}
+
 /// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own).
 fn respond(src: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
@@ -234,6 +312,21 @@ fn respond(src: &[u8]) -> Vec<u8> {
                 Outcome::Ok(Value::Float(f)) if (vs.len() >= 3) & f.is_nan() => out.extend_from_slice(b"fnan"),
                 other => put_outcome(&mut out, other),
             }
+            put_printed(&mut out, &printed);
+        } else if (op == b"str") & (w.len() >= 6) {
+            // `str k n a1 a2 a3` (#2120): string builtin `k` on the first `n` of `str_arg`'s values; its
+            // outcome, then the printed bytes in hex, or `-`.
+            let k = hex_word(&line[w[1].0..w[1].1]);
+            let n = hex_word(&line[w[2].0..w[2].1]);
+            let mut vs: Vec<Value> = Vec::new();
+            let mut i: u64 = 0;
+            while (i < n) & (i < 3) {
+                let j = 3 + i as usize;
+                vs.push(str_arg(&line[w[j].0..w[j].1]));
+                i += 1;
+            }
+            let mut printed: Vec<u8> = Vec::new();
+            put_outcome(&mut out, builtins::call(str_name(k), &vs, &mut printed));
             put_printed(&mut out, &printed);
         } else if (op == b"intr") & (w.len() >= 5) {
             // `intr k a b c`: float intrinsic `k`, called by its name through the builtins' table, on
