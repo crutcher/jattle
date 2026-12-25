@@ -89,13 +89,13 @@ OPS = Dict(
         x, y, z = scaled(a, pa, ka), scaled(b, pb, kb), scaled(c, pc, kc)
         show_float(under(() -> fma(x, y, z), p, m))
     end,
-    # The crate's exp doesn't answer yet past MPFR's exponent 89 or a scale (exponent less precision)
-    # below -2^12 (#1449's next layer): `none` there.
+    # The crate's exp gives `none` only for an x below 2^-(2^12) by its scale (exponent less precision)
+    # that isn't below 2^-(p+2), where its answer would need a long series (#2175).
     "exp" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
         x = scaled(a, pa, k)
         if isfinite(x) && !iszero(x)
             e = exponent(x) + 1
-            (e > 89 || e - precision(x) < -(1 << 12)) && return :none
+            (e + p + 2 > 0 && e - precision(x) < -(1 << 12)) && return :none
         end
         show_float(under(() -> exp(x), p, m))
     end,

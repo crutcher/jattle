@@ -1,0 +1,326 @@
+from RattleGenerated.Prelude use ThisTarget
+mod ExpFar ⦃this_target : ThisTarget⦄ where
+
+-- e^x far from 0 and very near it (#2175). Past 2^65, the first bracket raised to 2^j is past 2^(2^63),
+-- so e^x overflows (`exp_over`) or underflows (`exp_under`). Below 2^-(p+2), the first bracket alone puts
+-- e^x within an ulp of 1 (`exp_in`).
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, false, true, ◌⊎◌, inl, inr
+from RattleIntegers.Integer use ℤ, pos, ◌-ℤ◌, positive_part, negative_part
+from Rattle.nat.specs use width
+from Rattle.nat.specs.Lemmas.Widths use width-of-bounds, width-shift, width-pow
+from Rattle.bigfloat.specs use Big, Mp, precision_of, value_of, exp_num, exp_den, exp_level, exp_scale, dy_num, dy_den, ExpAbove, ExpBelow, ExpValue, above_pos, above_neg, below_pos, below_neg, exp_in, exp_over, exp_under, round_exact, big_fin, mp, emax, emin
+from Rattle.bigfloat.specs.Lemmas.Exp use mul-pow
+from Rattle.bigfloat.specs.Lemmas.Range use pow-pow
+from Rattle.bigfloat.crate.needs use impl-BigFloat-exp_far-returns-then-negative-goal, impl-BigFloat-exp_far-returns-then-top-ge66-goal, impl-BigFloat-exp_far-returns-then-negative-2-goal, impl-BigFloat-exp_far-returns-then-top-le0-goal
+from native.Bits use two-pow-pos, two-pow-le-two-pow
+from native.Nat use one-le-pow, mul-le-mul_right, pow-add, pow-suc, mul-lt-mul_of_pos_right, lt_of_mul-lt-mul_right, pow-le-pow_left, mul-pos
+from std.Path use ap, refl, sym, subst, ◌≡◌
+from Rattle.bigfloat.types use Mode
+
+-- ---- Powers
+
+-- `≤` chains; a lemma, so that `omega` never sees 2^(2^63) as a number.
+pub le-trans : (x y z : ℕ) → x ≤ y → y ≤ z → x ≤ z
+le-trans x y z h1 h2 = omega only (h1, h2)
+
+-- Bernoulli's inequality, scaled to stay in ℕ: S^k·(S + k·a) ≤ S·(S + a)^k.
+pub bern : (S a k : ℕ) → S ^ k * (S + k * a) ≤ S * (S + a) ^ k
+bern S a zero = grind
+bern S a (suc k) =
+    let ih = bern S a k in
+    let s1 : S ^ k * (S + k * a) * (S + a) ≤ S * (S + a) ^ k * (S + a) = mul-le-mul_right (S + a) ih in
+    let e1 : S ^ k * (S + k * a) * (S + a) ≡ S ^ suc k * (S + suc k * a) + S ^ k * (k * a * a) = grind (pow-suc S k) in
+    let e2 : S * (S + a) ^ k * (S + a) ≡ S * (S + a) ^ suc k = grind (pow-suc (S + a) k) in
+    omega only (s1, e1, e2)
+
+-- (S + a)^8 > 2·S^8 when S < 8a: (9/8)^8 > 2.
+pub eighth : (S a : ℕ) → 0 < S → S < 8 * a → 2 * S ^ 8 < (S + a) ^ 8
+eighth S a sp h =
+    let b = bern S a 8 in
+    let p8 : 0 < S ^ 8 = one-le-pow 8 S sp in
+    let s : 2 * S * S ^ 8 < (S + 8 * a) * S ^ 8 = mul-lt-mul_of_pos_right (omega only (h)) p8 in
+    let e1 : 2 * S ^ 8 * S ≡ 2 * S * S ^ 8 = grind in
+    let e2 : (S + 8 * a) * S ^ 8 ≡ S ^ 8 * (S + 8 * a) = grind in
+    let e3 : S * (S + a) ^ 8 ≡ (S + a) ^ 8 * S = grind in
+    lt_of_mul-lt-mul_right S (omega only (s, b, e1, e2, e3))
+
+-- x < y raises to x^M < y^M for M ≥ 1.
+pub pow-lt-pow : (x y M : ℕ) → x < y → 0 < M → x ^ M < y ^ M
+pow-lt-pow x y zero h m = absurd (omega only (m))
+pow-lt-pow x y (suc M) h m =
+    let le : x ^ M ≤ y ^ M = pow-le-pow_left (omega only (h)) M in
+    let yp : 0 < y ^ M = one-le-pow M y (omega only (h)) in
+    let s1 : x ^ M * x ≤ y ^ M * x = mul-le-mul_right x le in
+    let s2 : x * y ^ M < y * y ^ M = mul-lt-mul_of_pos_right h yp in
+    let e1 : x ^ suc M ≡ x ^ M * x = pow-suc x M in
+    let e2 : y ^ suc M ≡ y * y ^ M = grind (pow-suc y M) in
+    let e3 : y ^ M * x ≡ x * y ^ M = grind in
+    omega only (s1, s2, e1, e2, e3)
+
+-- c·S^(2^L) < (S + a)^(2^L) when S < 8a, 3 ≤ L and c ≤ 2^(2^(L-3)): (S + a)^8 > 2·S^8, raised to 2^(L-3).
+pub huge-pow : (S a L c : ℕ) → 0 < S → S < 8 * a → 3 ≤ L → c ≤ 2 ^ (2 ^ (L - 3)) → c * S ^ (2 ^ L) < (S + a) ^ (2 ^ L)
+huge-pow S a L c sp h l3 hc =
+    let M = 2 ^ (L - 3) in
+    let mp0 : 0 < M = two-pow-pos (L - 3) in
+    let eL : 2 ^ L ≡ 8 * M = grind (pow-add 2 3 (L - 3), l3) in
+    let ea : (S + a) ^ (2 ^ L) ≡ ((S + a) ^ 8) ^ M = grind (eL, pow-pow (S + a) 8 M) in
+    let eS : S ^ (2 ^ L) ≡ (S ^ 8) ^ M = grind (eL, pow-pow S 8 M) in
+    let lt : (2 * S ^ 8) ^ M < ((S + a) ^ 8) ^ M = pow-lt-pow (2 * S ^ 8) ((S + a) ^ 8) M (eighth S a sp h) mp0 in
+    let em : (2 * S ^ 8) ^ M ≡ 2 ^ M * (S ^ 8) ^ M = mul-pow 2 (S ^ 8) M in
+    let le : c * (S ^ 8) ^ M ≤ 2 ^ M * (S ^ 8) ^ M = mul-le-mul_right ((S ^ 8) ^ M) hc in
+    let g1 : c * S ^ (2 ^ L) ≡ c * (S ^ 8) ^ M = ap (λ t. c * t) eS in
+    omega only (lt, em, le, ea, g1)
+
+-- The first bracket of e^(a/d) raised to the spec's 2^j beats any c ≤ 2^(2^63) when a has at least 64
+-- more bits than d: then j ≥ 66, and z = a/(d·2^j) is above 1/8.
+pub exp-huge : (a d c : ℕ) → 0 < a → 0 < d → width d + 64 ≤ width a → c ≤ 2 ^ (2 ^ 63)
+    → c * exp_den a (exp_scale a d) 1 ^ (2 ^ exp_level a d) < exp_num a (exp_scale a d) 1 ^ (2 ^ exp_level a d)
+exp-huge a d c ap dp w hc =
+    let L = exp_level a d in
+    let S = exp_scale a d in
+    let wa = known-width a ap in
+    let wd = known-width d dp in
+    let Lv : L ≡ width a + 2 - width d = refl in
+    let s1 : d * 2 ^ L < 2 ^ width d * 2 ^ L = mul-lt-mul_of_pos_right wd.1 (two-pow-pos L) in
+    let e1 : 2 ^ width d * 2 ^ L ≡ 2 ^ (width a + 2) = grind (pow-add 2 (width d) L, Lv, w) in
+    let e2 : 2 ^ (width a + 2) ≡ 8 * 2 ^ (width a - 1) = grind (pow-add 2 3 (width a - 1), w) in
+    let s8 : S < 8 * a = omega only (s1, e1, e2, wa.0) in
+    let Sp : 0 < S = mul-pos dp (two-pow-pos L) in
+    let l63 : 63 ≤ L - 3 = omega only (Lv, w) in
+    let hc' : c ≤ 2 ^ (2 ^ (L - 3)) = le-trans c (2 ^ (2 ^ 63)) (2 ^ (2 ^ (L - 3))) hc (two-pow-le-two-pow (2 ^ 63) (2 ^ (L - 3)) (two-pow-le-two-pow 63 (L - 3) l63)) in
+    let core = huge-pow S a L c Sp s8 (omega only (Lv, w)) hc' in
+    grind (core)
+  where
+    known-width : (n : ℕ) → 0 < n → (2 ^ (width n - 1) ≤ n) × (n < 2 ^ width n)
+    known-width n np = Rattle.nat.specs.Lemmas.Widths.width-bounds n np
+
+-- e^x above 2^Z for x = a/d with 64 more bits in a than in d, and Z up to 2^63: `ExpAbove` at n = 1.
+-- Stated over Z, so that no tactic meets 2^emax as a number.
+pub over-above : (a d : ℕ) (Z : ℤ) → 0 < a → 0 < d → width d + 64 ≤ width a → negative_part Z ≡ 0 → positive_part Z ≤ 2 ^ 63
+    → ExpAbove a d (dy_num 1 Z) (dy_den Z) false
+over-above a d Z ap dp w nz pz =
+    let core = exp-huge a d (2 ^ positive_part Z) ap dp w (two-pow-le-two-pow (positive_part Z) (2 ^ 63) pz) in
+    above_pos 1 (grind (core, nz))
+
+-- e^-x below 2^-|Z| likewise: `ExpBelow` at n = 1.
+pub under-below : (a d : ℕ) (Z : ℤ) → 0 < a → 0 < d → width d + 64 ≤ width a → positive_part Z ≡ 0 → negative_part Z ≤ 2 ^ 63
+    → ExpBelow a d (dy_num 1 Z) (dy_den Z) true
+under-below a d Z ap dp w pz nz =
+    let core = exp-huge a d (2 ^ negative_part Z) ap dp w (two-pow-le-two-pow (negative_part Z) (2 ^ 63) nz) in
+    below_neg 1 (grind (core, pz))
+
+-- The first bracket at level 0: 1 + z below, 1 + 2z above, over d.
+pub first-bracket : (a d : ℕ) → exp_level a d ≡ 0
+    → (exp_den a (exp_scale a d) 1 ^ (2 ^ exp_level a d) ≡ d) × (exp_num a (exp_scale a d) 1 ^ (2 ^ exp_level a d) ≡ d + a)
+      × ((exp_num a (exp_scale a d) 1 + a ^ 1) ^ (2 ^ exp_level a d) ≡ d + a + a)
+first-bracket a d l0 =
+    let S = exp_scale a d in
+    let s0 : S ≡ d = grind (l0) in
+    let k1 : 2 ^ exp_level a d ≡ 1 = grind (l0) in
+    let r0 : exp_den a S 1 ≡ 1 * (S * 1) = refl in
+    let r1 : exp_num a S 1 ≡ 1 * (S * 1) + a ^ 1 = refl in
+    let d1 : exp_den a S 1 ^ (2 ^ exp_level a d) ≡ exp_den a S 1 ^ 1 = ap (λ t. exp_den a S 1 ^ t) k1 in
+    let n1 : exp_num a S 1 ^ (2 ^ exp_level a d) ≡ exp_num a S 1 ^ 1 = ap (λ t. exp_num a S 1 ^ t) k1 in
+    let u1 : (exp_num a S 1 + a ^ 1) ^ (2 ^ exp_level a d) ≡ (exp_num a S 1 + a ^ 1) ^ 1 = ap (λ t. (exp_num a S 1 + a ^ 1) ^ t) k1 in
+    (grind (d1, r0, s0), grind (n1, r1, s0), grind (u1, r1, s0))
+
+-- ---- The first bracket near 0
+
+-- e^z > 1: T/T below 1 + z.
+pub tiny-gap : (T S a : ℕ) → 0 < T → 0 < a → T * S < T * (S + a)
+tiny-gap T S a tp ap =
+    let s : S * T < (S + a) * T = mul-lt-mul_of_pos_right (omega only (ap)) tp in
+    grind (s)
+
+-- 1 + 2z < (T + 1)/T when 2Tz < 1, with z = a/S.
+pub tiny-up : (T S a : ℕ) → 2 * T * a < S → T * (S + a + a) < (T + 1) * S
+tiny-up T S a h =
+    let e1 : T * (S + a + a) ≡ T * S + 2 * T * a = grind in
+    let e2 : (T + 1) * S ≡ T * S + S = grind in
+    omega only (h, e1, e2)
+
+-- (T - 1)/T below 1/(1 + 2z) when 2Tz < 1, with n = T - 1.
+pub tiny-down : (T n S a : ℕ) → n + 1 ≡ T → 2 * T * a < S → n * (S + a + a) < T * S
+tiny-down T n S a nt h =
+    let e1 : n * (S + a + a) + (S + a + a) ≡ T * S + 2 * T * a = grind (nt) in
+    omega only (h, e1)
+
+-- ---- The four answers
+
+-- An answer `v ≡ mp p R` with R certified, put as the contract states it.
+pub answer : (mode : Mode) (p q : ℕ) (x R : Big) (v : Mp) → v ≡ mp p R → ExpValue mode p q x R
+    → (precision_of v ≡ p) × ExpValue mode p q x (value_of v)
+answer mode p q x R v vv cert = subst (λ w. (precision_of w ≡ p) × ExpValue mode p q x (value_of w)) (sym vv) (refl, cert)
+
+-- The facts every answer starts from: x = A/D with A = m·2^(k+) and D = 2^(k-).
+pub far-widths : (m wm : ℕ) (K : ℤ) → 0 < m → width m ≡ wm
+    → (0 < dy_num m K) × (0 < dy_den K) × (width (dy_num m K) ≡ wm + positive_part K) × (width (dy_den K) ≡ negative_part K + 1)
+far-widths m wm K m0 wmw =
+    (grind (mul-pos m0 (two-pow-pos (positive_part K))), grind (two-pow-pos (negative_part K)),
+     grind (width-shift m (positive_part K) m0, wmw), grind (width-pow (negative_part K)))
+
+-- e^x for x ≥ 2^65 is past 2^emax.
+pub impl-BigFloat-exp_far-returns-then-top-ge66 {𝓁} : impl-BigFloat-exp_far-returns-then-top-ge66-goal {𝓁}
+impl-BigFloat-exp_far-returns-then-top-ge66 known v some =
+    let m = known.args.m.now in
+    let e = known.args.e in
+    let q = known.args.q in
+    let p = known.args.precision in
+    let mode = known.args.mode in
+    let K = known.k.result in
+    let kis : K ≡ e -ℤ pos q = grind (known.k.is) in
+    let wm = known.bit_length-wm.result in
+    let wm1 : 1 ≤ wm = grind (known.if-wm-wm.is) in
+    let wmw : width m ≡ wm = width-of-bounds m wm known.bit_length-wm.ensures.below known.bit_length-wm.ensures.least in
+    let mpos : 0 < m = omega only (known.bit_length-wm.ensures.least wm1, two-pow-pos (wm - 1)) in
+    let big : 66 + negative_part K ≤ wm + positive_part K = grind (known.if-top-ge66.is, known.top.is) in
+    let f = far-widths m wm K mpos wmw in
+    let A = dy_num m (e -ℤ pos q) in
+    let D = dy_den (e -ℤ pos q) in
+    let wbig : width D + 64 ≤ width A = grind (kis, f.2, f.3, big) in
+    let nz : negative_part emax ≡ 0 = grind in
+    let pz : positive_part emax ≤ 2 ^ 63 = grind (two-pow-le-two-pow 62 63 (omega)) in
+    let above : ExpAbove A D (dy_num 1 emax) (dy_den emax) false = over-above A D emax (grind (kis, f.0)) (grind (kis, f.1)) wbig nz pz in
+    let ni : known.args.negative ≡ false = known.if-negative.is in
+    let cert = subst (λ s. ExpValue mode p q (big_fin s m e) (round_exact mode p false 1 emax)) (sym ni) (exp_over false m e above) in
+    let vv : v ≡ mp p (round_exact mode p false 1 emax) =
+      grind (some, known.from_exact-then-top-ge66.ensures.value, known.from_u64-one.ensures.value) in
+    answer mode p q (big_fin known.args.negative m e) (round_exact mode p false 1 emax) v vv cert
+
+-- e^x for x ≤ -2^65 is below 2^(emin - 2).
+pub impl-BigFloat-exp_far-returns-then-negative {𝓁} : impl-BigFloat-exp_far-returns-then-negative-goal {𝓁}
+impl-BigFloat-exp_far-returns-then-negative known v some =
+    let m = known.args.m.now in
+    let e = known.args.e in
+    let q = known.args.q in
+    let p = known.args.precision in
+    let mode = known.args.mode in
+    let K = known.k.result in
+    let kis : K ≡ e -ℤ pos q = grind (known.k.is) in
+    let wm = known.bit_length-wm.result in
+    let wm1 : 1 ≤ wm = grind (known.if-wm-wm.is) in
+    let wmw : width m ≡ wm = width-of-bounds m wm known.bit_length-wm.ensures.below known.bit_length-wm.ensures.least in
+    let mpos : 0 < m = omega only (known.bit_length-wm.ensures.least wm1, two-pow-pos (wm - 1)) in
+    let big : 66 + negative_part K ≤ wm + positive_part K = grind (known.if-top-ge66.is, known.top.is) in
+    let f = far-widths m wm K mpos wmw in
+    let A = dy_num m (e -ℤ pos q) in
+    let D = dy_den (e -ℤ pos q) in
+    let wbig : width D + 64 ≤ width A = grind (kis, f.2, f.3, big) in
+    let pz : positive_part (emin -ℤ pos 2) ≡ 0 = grind in
+    let nz : negative_part (emin -ℤ pos 2) ≤ 2 ^ 63 = grind (pow-suc 2 62, two-pow-pos 62) in
+    let below : ExpBelow A D (dy_num 1 (emin -ℤ pos 2)) (dy_den (emin -ℤ pos 2)) true = under-below A D (emin -ℤ pos 2) (grind (kis, f.0)) (grind (kis, f.1)) wbig pz nz in
+    let ni : known.args.negative ≡ true = known.if-negative.is in
+    let cert = subst (λ s. ExpValue mode p q (big_fin s m e) (round_exact mode p false 1 (emin -ℤ pos 3))) (sym ni) (exp_under true m e below) in
+    let vv : v ≡ mp p (round_exact mode p false 1 (emin -ℤ pos 3)) =
+      grind (some, known.from_exact.ensures.value, known.from_u64-one.ensures.value) in
+    answer mode p q (big_fin known.args.negative m e) (round_exact mode p false 1 (emin -ℤ pos 3)) v vv cert
+
+-- Near 0: x = m / 2^(k-) with 2·2^(p+1)·m < 2^(k-), so the spec's level is 0 and z = x.
+pub tiny-facts : (m wm p : ℕ) (K : ℤ) → 0 < m → width m ≡ wm → m < 2 ^ wm → wm + positive_part K + p + 2 ≤ negative_part K
+    → (exp_level (dy_num m K) (dy_den K) ≡ 0) × (exp_scale (dy_num m K) (dy_den K) ≡ dy_den K) × (dy_num m K ≡ m)
+      × (2 * 2 ^ (p + 1) * m < dy_den K)
+tiny-facts m wm p K m0 wmw below t =
+    let f = far-widths m wm K m0 wmw in
+    let pp : positive_part K ≡ 0 = omega only (t, positive-or-negative K) in
+    let A0 : dy_num m K ≡ m = grind (pp) in
+    let L0 : exp_level (dy_num m K) (dy_den K) ≡ 0 = grind (f.2, f.3, pp, t) in
+    let S0 : exp_scale (dy_num m K) (dy_den K) ≡ dy_den K = grind (L0) in
+    let s1 : m * (2 * 2 ^ (p + 1)) < 2 ^ wm * (2 * 2 ^ (p + 1)) = mul-lt-mul_of_pos_right below (grind (two-pow-pos (p + 1))) in
+    let e1 : 2 ^ wm * (2 * 2 ^ (p + 1)) ≡ 2 ^ (wm + p + 2) = grind (pow-add 2 wm (p + 2), pow-suc 2 (p + 1)) in
+    let le : 2 ^ (wm + p + 2) ≤ dy_den K = grind (two-pow-le-two-pow (wm + p + 2) (negative_part K) (omega only (t, pp))) in
+    let e2 : 2 * 2 ^ (p + 1) * m ≡ m * (2 * 2 ^ (p + 1)) = grind in
+    (L0, S0, A0, omega only (s1, e1, le, e2))
+  where
+    positive-or-negative : (K : ℤ) → (positive_part K ≡ 0) ⊎ (negative_part K ≡ 0)
+    positive-or-negative K = grind
+
+-- e^x for 0 < x < 2^-(p+2): strictly inside (1, 1 + 2^-p).
+pub impl-BigFloat-exp_far-returns-then-top-le0 {𝓁} : impl-BigFloat-exp_far-returns-then-top-le0-goal {𝓁}
+impl-BigFloat-exp_far-returns-then-top-le0 known v some =
+    let m = known.args.m.now in
+    let e = known.args.e in
+    let q = known.args.q in
+    let p = known.args.precision in
+    let mode = known.args.mode in
+    let K = known.k.result in
+    let kis : K ≡ e -ℤ pos q = grind (known.k.is) in
+    let wm = known.bit_length-wm.result in
+    let wm1 : 1 ≤ wm = grind (known.if-wm-wm.is) in
+    let wmw : width m ≡ wm = width-of-bounds m wm known.bit_length-wm.ensures.below known.bit_length-wm.ensures.least in
+    let mpos : 0 < m = omega only (known.bit_length-wm.ensures.least wm1, two-pow-pos (wm - 1)) in
+    let t : wm + positive_part K + p + 2 ≤ negative_part K = grind (known.if-top-le0.is, known.top.is) in
+    let tf = tiny-facts m wm p K mpos wmw known.bit_length-wm.ensures.below t in
+    let A = dy_num m (e -ℤ pos q) in
+    let D = dy_den (e -ℤ pos q) in
+    let S = exp_scale A D in
+    let L0 : exp_level A D ≡ 0 = grind (kis, tf.0) in
+    let S0 : S ≡ D = grind (kis, tf.1) in
+    let A0 : A ≡ m = grind (kis, tf.2) in
+    let T = 2 ^ p in
+    let k2 : 2 * 2 ^ (p + 1) * m < D = grind (kis, tf.3) in
+    let tt : 2 * T ≤ 2 * 2 ^ (p + 1) = omega only (two-pow-le-two-pow p (p + 1) (omega)) in
+    let key : 2 * T * m < D = omega only (k2, mul-le-mul_right m tt) in
+    let n = known.shl-n.result in
+    let nv : n ≡ T = grind (known.shl-n.ensures.value, known.from_u64-one.ensures.value) in
+    let E = known.ee.result in
+    let en : dy_num n E ≡ T = grind (known.ee.is, nv) in
+    let ed : dy_den E ≡ T = grind (known.ee.is) in
+    let en1 : dy_num (n + 1) E ≡ T + 1 = grind (known.ee.is, nv) in
+    let wide : p + 1 ≤ width n = grind (nv, width-pow p) in
+    let fb = first-bracket A D L0 in
+    let gap = tiny-gap T D m (two-pow-pos p) mpos in
+    let up = tiny-up T D m key in
+    let above : ExpAbove A D (dy_num n E) (dy_den E) false = above_pos 1 (grind only (fb.0, fb.1, A0, en, ed, gap)) in
+    let valid : 2 * A ≤ (1 + 1) * S = grind only (S0, A0, key) in
+    let below : ExpBelow A D (dy_num (n + 1) E) (dy_den E) false = below_pos 1 valid (grind only (fb.0, fb.2, A0, ed, en1, up)) in
+    let ni : known.args.negative ≡ false = known.if-negative-then-top-le0.is in
+    let R = round_exact mode p false (2 * n + 1) (E -ℤ pos 1) in
+    let cert = subst (λ s. ExpValue mode p q (big_fin s m e) R) (sym ni) (exp_in false m e n E wide above below) in
+    let vv : v ≡ mp p R = grind (some, known.from_exact-then-top-le0.ensures.value, known.mul_small_add-then-top-le0.ensures.value) in
+    answer mode p q (big_fin known.args.negative m e) R v vv cert
+
+-- e^x for -2^-(p+2) < x < 0: strictly inside (1 - 2^-(p+1), 1).
+pub impl-BigFloat-exp_far-returns-then-negative-2 {𝓁} : impl-BigFloat-exp_far-returns-then-negative-2-goal {𝓁}
+impl-BigFloat-exp_far-returns-then-negative-2 known v some =
+    let m = known.args.m.now in
+    let e = known.args.e in
+    let q = known.args.q in
+    let p = known.args.precision in
+    let mode = known.args.mode in
+    let K = known.k.result in
+    let kis : K ≡ e -ℤ pos q = grind (known.k.is) in
+    let wm = known.bit_length-wm.result in
+    let wm1 : 1 ≤ wm = grind (known.if-wm-wm.is) in
+    let wmw : width m ≡ wm = width-of-bounds m wm known.bit_length-wm.ensures.below known.bit_length-wm.ensures.least in
+    let mpos : 0 < m = omega only (known.bit_length-wm.ensures.least wm1, two-pow-pos (wm - 1)) in
+    let t : wm + positive_part K + p + 2 ≤ negative_part K = grind (known.if-top-le0.is, known.top.is) in
+    let tf = tiny-facts m wm p K mpos wmw known.bit_length-wm.ensures.below t in
+    let A = dy_num m (e -ℤ pos q) in
+    let D = dy_den (e -ℤ pos q) in
+    let S = exp_scale A D in
+    let L0 : exp_level A D ≡ 0 = grind (kis, tf.0) in
+    let S0 : S ≡ D = grind (kis, tf.1) in
+    let A0 : A ≡ m = grind (kis, tf.2) in
+    let T = 2 ^ (p + 1) in
+    let key : 2 * T * m < D = grind (kis, tf.3) in
+    let tp : 0 < T = two-pow-pos (p + 1) in
+    let n = known.sub-n.result in
+    let nv : n + 1 ≡ T = grind (known.sub-n.ensures.value, known.shl.ensures.value, known.from_u64-one.ensures.value, tp) in
+    let E = known.ee.result -ℤ pos 1 in
+    let en : dy_num n E ≡ n = grind (known.ee.is) in
+    let ed : dy_den E ≡ T = grind (known.ee.is) in
+    let en1 : dy_num (n + 1) E ≡ T = grind (known.ee.is, nv) in
+    let half : 2 ^ p ≤ n = omega only (nv, pow-suc 2 p, two-pow-pos p) in
+    let wide : p + 1 ≤ width n = grind (width-of-bounds n (p + 1) (omega only (nv)) (λ _. grind (half))) in
+    let fb = first-bracket A D L0 in
+    let down = tiny-down T n D m nv key in
+    let gap = tiny-gap T D m tp mpos in
+    let valid : 2 * A ≤ (1 + 1) * S = grind only (S0, A0, key) in
+    let above : ExpAbove A D (dy_num n E) (dy_den E) true = above_neg 1 valid (grind only (fb.0, fb.2, A0, en, ed, down)) in
+    let below : ExpBelow A D (dy_num (n + 1) E) (dy_den E) true = below_neg 1 (grind only (fb.0, fb.1, A0, ed, en1, gap)) in
+    let ni : known.args.negative ≡ true = known.if-negative-then-top-le0.is in
+    let R = round_exact mode p false (2 * n + 1) (E -ℤ pos 1) in
+    let cert = subst (λ s. ExpValue mode p q (big_fin s m e) R) (sym ni) (exp_in true m e n E wide above below) in
+    let vv : v ≡ mp p R = grind (some, known.from_exact-then-negative.ensures.value, known.mul_small_add.ensures.value) in
+    answer mode p q (big_fin known.args.negative m e) R v vv cert
