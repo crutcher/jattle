@@ -136,6 +136,7 @@ small() = chance(0.7) ? draw(LEAVES) : draw(Any[Any, Integer, Real, Number, Sign
 
 above(@nospecialize(T)) = Base.unwrap_unionall(T) isa DataType ? supertype(T) : nothing
 
+const KINDS = Any[DataType, UnionAll, Union, Core.TypeofBottom, Core.TypeEq, Core.TypeEgal]
 const PAIRS = [
     "two signatures of one function" => () -> two_of(some_sigs()),
     "a call and a signature" => () -> (sigs = some_sigs(); ts = call(draw(sigs)); ts === nothing ? nothing : (Tuple{ts...}, draw(sigs))),
@@ -148,6 +149,7 @@ const PAIRS = [
     "two forms" => () -> (A = small(); B = small(); (formed(A, B), formed(chance(0.7) ? A : small(), chance(0.7) ? B : small()))),
     "a type and a form" => () -> (A = small(); B = small(); T = formed(A, B); (something(concrete(T), A), formed(A, B))),
     "a form with its variables filled in, and the form" => () -> (T = formed(small(), small()); (filled(T), T)),
+    "the type of one type, and kinds of types" => () -> (A = draw(PIECES); (Type{chance(0.5) ? A : formed(A, small())}, Union{draw(KINDS),draw(KINDS)})),
 ]
 
 "Can this be written? Its variables, texts and declarations are numbered on the way."

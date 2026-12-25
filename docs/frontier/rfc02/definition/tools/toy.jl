@@ -316,7 +316,7 @@ function foreign_call!(st, fr, s::Expr)
     loan(:c_function, c)
     c === :jl_finalize_th && return call!(st, fr, P.finalize_object, args[2:2], fr.world)
     c === :jl_task_get_next && return call!(st, fr, P.next_task, args, fr.world)
-    c === :jl_gensym && return call!(st, fr, P.gensym, Any[""], fr.world)
+    c === :jl_gensym && return call!(st, fr, P.gensym, Any[], fr.world)
     if c === :jl_tagged_gensym
         said = GC.@preserve roots args args[2] == typemax(Csize_t) ? unsafe_string(args[1]) : unsafe_string(args...)
         return call!(st, fr, P.gensym, Any[said], fr.world)
@@ -382,18 +382,23 @@ function value(fr::Frame, @nospecialize(x))
     x
 end
 
+# A static parameter that the arguments don't determine is noted as `svec(T, constrained)`. It's undefined, unless `T` can be only one type.
+parameter(@nospecialize(noted)) = !(noted isa Core.SimpleVector) ? noted :
+    noted[2] === true && noted[1].lb === noted[1].ub ? noted[1].lb : UNSET
+
 function value_of_expr(fr, x::Expr)
     h = x.head
     h === :boundscheck && return true
     if h === :static_parameter
-        v = fr.code.sparams[x.args[1]]
-        v isa TypeVar && throw(UndefVarError(v.name, :static_parameter))
+        noted = fr.code.sparams[x.args[1]]
+        v = parameter(noted)
+        v === UNSET && throw(UndefVarError(noted[1].name, :static_parameter))
         return v
     elseif h === :isdefined
         y = x.args[1]
         y isa Core.SlotNumber && return fr.slots[y.id] !== UNSET
         y isa GlobalRef && return in_world(fr.world, isdefinedglobal, y.mod, y.name)
-        y isa Expr && return !(fr.code.sparams[y.args[1]] isa TypeVar)
+        y isa Expr && return parameter(fr.code.sparams[y.args[1]]) !== UNSET
         return isdefined(Main, y)
     end
     if h === :call      # a type, or the list of types, written in place in a C call

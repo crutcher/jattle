@@ -767,7 +767,7 @@ function gather(programs, others)
     # programs that were tried and left out may have brought up objects
     needed = starts([others..., (first(k) for k in known)..., (x for r in methods for x in (r.code, r.generator, app("start", r.object)))...])
     filter!(o -> o.start in needed, OBJECTS)
-    (; methods, meanings = known, left_out, declarations = declarations(all(:seen)), lent = foldl(union, (p.trace.lent for p in programs)))
+    (; methods, meanings = known, left_out, declarations = declarations(all(:seen)), lent = foldl(union, (p.trace.lent for p in programs); init = Set{Tuple{Symbol,Any}}()))
 end
 
 function meaning(m::Module, n::Symbol)
