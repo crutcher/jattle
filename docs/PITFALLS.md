@@ -117,6 +117,13 @@ belongs to.
   `Vec` clone's `ensures` needs `auto` in `grind`.
 - **Other crates can't see a crate's `proofs/`.** A lemma another crate needs goes in `specs/` or
   `lemmas/` (#203).
+- **A clause that matches on an earlier argument first splits every later case on it** (#1625).
+  `smem_node R zero … (All …) = A` above `smem_node R f … (Closed c) = B` makes the case tree split on
+  the fuel before the node, so `smem_node R 0 … (Closed c)` is stuck at a variable fuel. Move the
+  split into a helper (`smem_bind R f … l u b`, matched on `f` alone) that the `All` clause calls, and
+  prove its two directions by `subst` on `linfo` (`bind-some`, `bind-none` in `lemmas/GInner.antt`).
+- **A `Vec` of tuples joined by `extend_from_slice`** leaves an `Appends T-Clone.is_clone` that no
+  lemma turns into `++` for tuples; `append(&mut rest)` ensures `self.new ≡ self.old ++ other.old`.
 - **Proofs through `&mut [bool]`** are easier than through a `Vec`'s deref, since writes are plain
   `set` facts.
 - **A quantified clause on every function weighs on the tactic.** `keeps` (#21) is `(k : Mark) → … →

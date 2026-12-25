@@ -646,13 +646,13 @@ fn lrun(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], inf: Vec<(u32, u32, 
     }
 }
 
-/// A right binder `k` read as left binder `i` (`sse.same_var`).
+/// A right binder `k` read as left binder `i` (`sse.same_var`): the map holds `i + 1`, and 0 for none.
 fn same_var(mp: &[usize], i: u32, k: u32) -> bool
     ensures { result ≡ sse.same_var mp.now i k }
 {
     let kk = k as usize;
     if kk < mp.len() {
-        mp[kk] == i as usize
+        mp[kk] == (i as usize) + 1
     } else {
         false
     }
@@ -882,11 +882,182 @@ fn takes(store: &[Node], ds: &[Decl], g: &[GNode], inf: &[(u32, u32, bool)], c: 
     }
 }
 
+// ---- Inner ∀s along the left body's spine (#1625)
+
+/// The facts of the spine binders under `h`, read at fuel `f` (`sse.spine`): an inner ∀ with closed
+/// bounds, then those under its body; a tuple's elements' in turn.
+fn spine(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Vec<(u32, u32, bool)>
+    ensures { result ≡ sse.spine f store.now ds.now g.now h }
+{
+    let none: Vec<(u32, u32, bool)> = Vec::new();
+    if f == 0 {
+        return none;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return none;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::All(_, l, u, b) => {
+            if k == 0 {
+                return none;
+            }
+            match linfo(store, ds, g, *l, *u, *b) {
+                Some(q) => {
+                    let mut out: Vec<(u32, u32, bool)> = Vec::new();
+                    out.push(q);
+                    let mut rest = spine(k, store, ds, g, *b);
+                    out.append(&mut rest);
+                    out
+                }
+                None => none,
+            }
+        }
+        GNode::GTuple(xs) => spine_list(k, store, ds, g, xs),
+        _ => none,
+    }
+}
+
+/// The spine binders under each of `xs` in turn (`sse.cat_map` of `sse.spine`).
+fn spine_list(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32]) -> Vec<(u32, u32, bool)>
+    ensures { result ≡ sse.cat_map (λ k. sse.spine f store.now ds.now g.now k) xs.now }
+{
+    let mut out: Vec<(u32, u32, bool)> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        let mut more = spine(f, store, ds, g, xs[i]);
+        out.append(&mut more);
+        i += 1;
+    }
+    out
+}
+
+/// The map at the start of the body (`sse.local_map`): a choice of the run's binder `m` maps to `m + 1`,
+/// a spine binder's to none (0).
+fn local_map(nin: usize, mg: &[usize]) -> Vec<usize>
+    ensures { result ≡ sse.local_map nin mg.now }
+{
+    match mg.split_first() {
+        None => Vec::new(),
+        Some((m, rest)) => {
+            let mut out: Vec<usize> = Vec::new();
+            if *m < nin {
+                out.push(*m + 1);
+            } else {
+                out.push(0);
+            }
+            let more = local_map(nin, rest);
+            out.extend_from_slice(&more);
+            out
+        }
+    }
+}
+
+/// The map under the spine binder at position `c` of the choices (`sse.shift_map`): a right binder that
+/// chose it maps to it (1), the others' left indices move up by one (below `tot`), none stays none.
+fn shift_map(tot: usize, c: usize, mg: &[usize], mp: &[usize]) -> Vec<usize>
+    ensures { result ≡ sse.shift_map tot c mg.now mp.now }
+{
+    match mg.split_first() {
+        None => Vec::new(),
+        Some((m, rest)) => match mp.split_first() {
+            None => Vec::new(),
+            Some((p, more)) => {
+                let mut out: Vec<usize> = Vec::new();
+                if *m == c {
+                    out.push(1);
+                } else if (0 < *p) & (*p < tot) {
+                    out.push(*p + 1);
+                } else {
+                    out.push(0);
+                }
+                let after = shift_map(tot, c, rest, more);
+                out.extend_from_slice(&after);
+                out
+            }
+        },
+    }
+}
+
+/// The elements of the tuple at `h` (`sse.tuple_at`).
+fn tuple_at(g: &[GNode], h: u32) -> Option<Vec<u32>>
+    ensures { result ≡ sse.tuple_at g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::GTuple(ys) => Some(ys.to_vec()),
+        _ => None,
+    }
+}
+
+/// Tuple elements pairwise by `sbcheck`, `r` counting down by each element's spine binders
+/// (`sse.sb_list`).
+fn sb_list(fa: usize, fb: usize, store: &[Node], ds: &[Decl], g: &[GNode], tot: usize, mg: &[usize], mp: &[usize], r: usize, xs: &[u32], ys: &[u32]) -> bool
+    ensures { result ≡ sse.sb_list (λ mp2 r2 x y. sse.sbcheck fa fb store.now ds.now g.now tot mg.now mp2 r2 x y) (λ k. length (sse.spine fa store.now ds.now g.now k)) mp.now r xs.now ys.now }
+{
+    if xs.len() != ys.len() {
+        return false;
+    }
+    let mut left = r;
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if !sbcheck(fa, fb, store, ds, g, tot, mg, mp, left, xs[i], ys[i]) {
+            return false;
+        }
+        let c = spine(fa, store, ds, g, xs[i]).len();
+        left = left.saturating_sub(c);
+        i += 1;
+    }
+    true
+}
+
+/// `x` below `y` with the spine binders under `x` opened as they are met (`sse.sbcheck`): `tot` counts
+/// the run's and the spine's binders, `mg` holds each right binder's choice, `mp` is the map here, and
+/// `r` counts the spine binders from `x`'s first, so the next is at `tot - r`. Where `x` has none,
+/// `bcheck`.
+fn sbcheck(fa: usize, fb: usize, store: &[Node], ds: &[Decl], g: &[GNode], tot: usize, mg: &[usize], mp: &[usize], r: usize, x: u32, y: u32) -> bool
+    ensures { result ≡ sse.sbcheck fa fb store.now ds.now g.now tot mg.now mp.now r x y }
+{
+    if fa == 0 {
+        return false;
+    }
+    if fb == 0 {
+        return false;
+    }
+    if spine(fa, store, ds, g, x).len() == 0 {
+        return bcheck(4096, fa, fb, store, ds, g, mp, x, y);
+    }
+    let i = x as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let (pa, pb) = (fa - 1, fb - 1);
+    match &g[i] {
+        GNode::All(_, l, u, b) => match linfo(store, ds, g, *l, *u, *b) {
+            Some(_) => {
+                let inner = shift_map(tot, tot.saturating_sub(r), mg, mp);
+                sbcheck(pa, fb, store, ds, g, tot, mg, &inner, r.saturating_sub(1), *b, y)
+            }
+            None => false,
+        },
+        GNode::GTuple(xs) => match tuple_at(g, y) {
+            Some(ys) => sb_list(pa, pb, store, ds, g, tot, mg, mp, r, xs, &ys),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 /// The right run from `h`, at fuel `f`, its binders given left binders by the choices `cs` in order
-/// (`sse.rrun`): each right binder takes its left binder (`takes`); then the right body holds the left
-/// body `a` (read at fuel `fa`) under the map `mp`.
-fn rrun(f: usize, fa: usize, store: &[Node], ds: &[Decl], g: &[GNode], inf: &[(u32, u32, bool)], cs: &[usize], a: u32, mp: &[usize], h: u32) -> bool
-    ensures { result ≡ sse.rrun f fa store.now ds.now g.now inf.now cs.now a mp.now h }
+/// (`sse.rrun`): each right binder takes its left binder or spine binder (`takes`, `inf` the run's facts
+/// then the spine's, `nin` the run's count); then the right body holds the left body `a` (read at fuel
+/// `fa`) by `sbcheck`, given the choices `mp`.
+fn rrun(f: usize, fa: usize, store: &[Node], ds: &[Decl], g: &[GNode], inf: &[(u32, u32, bool)], nin: usize, cs: &[usize], a: u32, mp: &[usize], h: u32) -> bool
+    ensures { result ≡ sse.rrun f fa store.now ds.now g.now inf.now nin cs.now a mp.now h }
 {
     if f == 0 {
         return false;
@@ -911,25 +1082,28 @@ fn rrun(f: usize, fa: usize, store: &[Node], ds: &[Decl], g: &[GNode], inf: &[(u
             let mut inner: Vec<usize> = Vec::new();
             inner.push(c);
             inner.extend_from_slice(mp);
-            rrun(k, fa, store, ds, g, inf, more, a, &inner, *b)
+            rrun(k, fa, store, ds, g, inf, nin, more, a, &inner, *b)
         }
-        _ => bcheck(4096, fa, f, store, ds, g, mp, a, h),
+        _ => {
+            let start = local_map(nin, mp);
+            sbcheck(fa, f, store, ds, g, inf.len(), mp, &start, inf.len().saturating_sub(nin), a, h)
+        }
     }
 }
 
 /// Tries from the choices `cs`, at most `k` (`sse.rename_at`): the first that `rrun` passes.
-fn rename_at(k: usize, store: &[Node], ds: &[Decl], g: &[GNode], inf: &[(u32, u32, bool)], fa: usize, a: u32, ar: &[usize], b: u32, cs: &[usize]) -> bool
-    ensures { result ≡ sse.rename_at k store.now ds.now g.now inf.now fa a ar.now b cs.now }
+fn rename_at(k: usize, store: &[Node], ds: &[Decl], g: &[GNode], inf: &[(u32, u32, bool)], nin: usize, fa: usize, a: u32, ar: &[usize], b: u32, cs: &[usize]) -> bool
+    ensures { result ≡ sse.rename_at k store.now ds.now g.now inf.now nin fa a ar.now b cs.now }
 {
     if k == 0 {
         return false;
     }
     let none: Vec<usize> = Vec::new();
-    if rrun(g.len(), fa, store, ds, g, inf, cs, a, &none, b) {
+    if rrun(g.len(), fa, store, ds, g, inf, nin, cs, a, &none, b) {
         return true;
     }
     match next_at(cs, ar) {
-        Some(cs2) => rename_at(k - 1, store, ds, g, inf, fa, a, ar, b, &cs2),
+        Some(cs2) => rename_at(k - 1, store, ds, g, inf, nin, fa, a, ar, b, &cs2),
         None => false,
     }
 }
@@ -948,19 +1122,23 @@ fn copies(m: usize, x: usize) -> Vec<usize>
 }
 
 /// Whether open `a` is below `b` by renaming (`sse.rename`): `a`'s run of ∀ binders kept, each of `b`'s
-/// binders given one of them, at most `SEARCH_BUDGET` tries. Where it says yes, `a <: b`
-/// (`lgre.rename-ok`).
+/// binders given one of them or one of the inner ∀s along `a`'s body's spine (#1625), at most
+/// `SEARCH_BUDGET` tries. Where it says yes, `a <: b` (`lgin.rename-ok`).
 fn rename(store: &[Node], ds: &[Decl], g: &[GNode], a: u32, b: u32) -> bool
     ensures { result ≡ sse.rename 256 store.now ds.now g.now a b }
 {
     let none: Vec<(u32, u32, bool)> = Vec::new();
     match lrun(g.len(), store, ds, g, none, a) {
-        Some((inf, body, fa)) => {
+        Some((run, body, fa)) => {
+            let nin = run.len();
+            let mut inf = run;
+            let mut sp = spine(fa, store, ds, g, body);
+            inf.append(&mut sp);
             let mut ls: Vec<u32> = Vec::new();
             let _ = peel(g.len(), g, b, &mut ls);
             let ar = copies(ls.len(), inf.len());
             let none2: Vec<usize> = Vec::new();
-            rename_at(SEARCH_BUDGET, store, ds, g, &inf, fa, body, &ar, b, &none2)
+            rename_at(SEARCH_BUDGET, store, ds, g, &inf, nin, fa, body, &ar, b, &none2)
         }
         None => false,
     }

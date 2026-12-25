@@ -1,0 +1,679 @@
+-- Inner ∀s along the left body's spine (#1625), the right run, and `rename` sound (#1386).
+--
+-- `rename` gives each right binder a binder of the left run or one of the spine's: an inner `UnionAll`
+-- with closed bounds reached from the left body through tuple elements and such binders' bodies
+-- (`sse.spine`). Then `sbcheck` compares the bodies, opening each spine binder as it meets it.
+--   - `spine-open`: a value of the left body has values `τ` for the spine's binders, in order, each
+--     between its closed bounds (`InfOk`), and is a value of the body with those values (`SpineMem`).
+--   - `rrun-ok`: under the run's values and the spine's (`σall`, `InfOk`), each right binder given its
+--     choice's value (`Maps`), the right run holds `v` where its body does (`BodyOk`).
+--   - `sbcheck-sound`: the right body holds `v` where `sbcheck` says so. A spine binder's value is the
+--     next of `τ`, at `tot - r` in `σall`; under it the map's indices move up and each right binder that
+--     chose it maps to it (`shift-maps`), and where no spine binder is left, `bcheck-sound`.
+--   - `rename-ok`: where `rename` says yes, `a <: b`; `rename-step-ok` (used by `lemmas/GArms.antt`'s
+--     `search_open-ok`): `search_open`'s verdict keeps its promise.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr, ltb
+from native.Bool use eqb
+from native.List use get_elem?, length, replicate
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length-append
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.types.types use Node, Decl, gstore-GNode, All, GTuple, gsets-Verdict, Yes, GaveUp
+from Rattle.types.specs.Sets use Value, Values, vnil, vcons, tuple, valid, valid_all, WellFormed
+from Rattle.types.specs.Atoms use Declared as DeclaredIn
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+from Rattle.types.specs.Lemmas.Equal use is_sub-sound
+from Rattle.types.specs.GSets use memA, memG, memG_node, in_all, eachG, diagonal, leaf_lb, diag_ok, is_leaf
+from Rattle.types.specs.Lemmas.GUpper use Keeps_open, gave_up-open
+from Rattle.types.specs.Lemmas.GRename use Maps, MapsE, maps-nil, maps-push, TOk, InfOk, inf-at, lrun-ok, bcheck-sound, mem-unf, mem-none,
+    mem-closed
+from Rattle.types.specs.Atoms use is_sub
+use Rattle.types.specs.GSearch as sse
+use Rattle.types.specs.GMatch as sm
+
+-- ---- Lists
+
+pub app-assoc : (a b c : List ℕ) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+app-assoc [] b c = refl
+app-assoc (x ∷ a) b c = ap (λ l. x ∷ l) (app-assoc a b c)
+
+pub app-nil-r : (a : List ℕ) → a ++ [] ≡ a
+app-nil-r [] = refl
+app-nil-r (x ∷ a) = ap (λ l. x ∷ l) (app-nil-r a)
+
+pub app-nil-l : (a b : List ℕ) → a ++ b ≡ [] → a ≡ []
+app-nil-l [] b e = refl
+app-nil-l (x ∷ a) b e = absurd (grind (e))
+
+pub app-nil-2 : (a b : List ℕ) → a ++ b ≡ [] → b ≡ []
+app-nil-2 [] b e = e
+app-nil-2 (x ∷ a) b e = absurd (grind (e))
+
+pub len0 : (a : List ℕ) → length a ≡ 0 → a ≡ []
+len0 [] e = refl
+len0 (x ∷ a) e = absurd (grind (e))
+
+pub getq-app-lt : (xs ys : List ℕ) (i : ℕ) → ltb i (length xs) ≡ true → get_elem? (xs ++ ys) i ≡ get_elem? xs i
+getq-app-lt [] ys i e = absurd (grind (e))
+getq-app-lt (x ∷ xs) ys zero e = refl
+getq-app-lt (x ∷ xs) ys (suc i) e = getq-app-lt xs ys i (grind (e))
+
+-- The element after `xs`.
+pub getq-app-at : (xs ys : List ℕ) (t j : ℕ) → j ≡ length xs → get_elem? (xs ++ (t ∷ ys)) j ≡ some t
+getq-app-at [] ys t j e = subst (λ k. get_elem? (t ∷ ys) k ≡ some t) (sym e) refl
+getq-app-at (x ∷ xs) ys t zero e = absurd (grind (e))
+getq-app-at (x ∷ xs) ys t (suc j) e = getq-app-at xs ys t j (grind (e))
+
+-- Each value holds the facts at its position, for two lists joined.
+pub infok-app : (st : List Node) (ds : List Decl) (σ1 σ2 : List ℕ) (i1 i2 : List sse.LInfo)
+    → InfOk st ds σ1 i1 → InfOk st ds σ2 i2 → InfOk st ds (σ1 ++ σ2) (i1 ++ i2)
+infok-app st ds [] σ2 [] i2 a b = b
+infok-app st ds [] σ2 (q ∷ i1) i2 a b = absurd a
+infok-app st ds (t ∷ σ1) σ2 [] i2 a b = absurd a
+infok-app st ds (t ∷ σ1) σ2 (q ∷ i1) i2 a b = (a.0, infok-app st ds σ1 σ2 i1 i2 a.1 b)
+
+pub infok-len : (st : List Node) (ds : List Decl) (σ : List ℕ) (inf : List sse.LInfo) → InfOk st ds σ inf → length σ ≡ length inf
+infok-len st ds [] [] a = refl
+infok-len st ds [] (q ∷ inf) a = absurd a
+infok-len st ds (t ∷ σ) [] a = absurd a
+infok-len st ds (t ∷ σ) (q ∷ inf) a = ap suc (infok-len st ds σ inf a.1)
+
+-- Tuples of different lengths don't pass.
+pub sb_list-len : (R : List ℕ → ℕ → ℕ → ℕ → Bool) (C : ℕ → ℕ) (mp : List ℕ) (r : ℕ) (xs ys : List ℕ) → (length xs ≡ length ys → ⊥)
+    → sse.sb_list R C mp r xs ys ≡ false
+sb_list-len R C mp r [] [] h = absurd (h refl)
+sb_list-len R C mp r [] (y ∷ ys) h = refl
+sb_list-len R C mp r (x ∷ xs) [] h = refl
+sb_list-len R C mp r (x ∷ xs) (y ∷ ys) h =
+  let e : sse.sb_list R C mp (r - C x) xs ys ≡ false = sb_list-len R C mp (r - C x) xs ys (λ e. h (grind (e))) in grind (e)
+
+-- ---- The maps
+
+pub lmap-at : (nin : ℕ) (mg : List ℕ) (k e : ℕ) → get_elem? (sse.local_map nin mg) k ≡ some e
+    → (m : ℕ) × (get_elem? mg k ≡ some m) × (e ≡ cond (ltb m nin) (suc m) 0)
+lmap-at nin [] k e h = absurd (grind (h))
+lmap-at nin (m ∷ mg) zero e h = (m, refl, sym (grind (h)))
+lmap-at nin (m ∷ mg) (suc k) e h = lmap-at nin mg k e h
+
+-- At the body's start, a right binder that chose a binder of the run has its value.
+pub lmap-maps : (nin : ℕ) (σo τ σb mg : List ℕ) → length σo ≡ nin → Maps (σo ++ τ) σb mg → MapsE σo σb (sse.local_map nin mg)
+lmap-maps nin σo τ σb mg ln mm k i h =
+  let s = lmap-at nin mg k (suc i) h in
+  elim (dec (ltb s.0 nin)) [
+    | inl y ↦
+      let mi : s.0 ≡ i = grind (s.2, y) in
+      mm k s.0 s.1 ∙ getq-app-lt σo τ s.0 (grind (y, ln)) ∙ ap (λ j. get_elem? σo j) mi
+    | inr n0 ↦ absurd (grind (s.2, n0))
+  ]
+
+pub shift-at : (tot c : ℕ) (mg mp : List ℕ) (k e : ℕ) → get_elem? (sse.shift_map tot c mg mp) k ≡ some e
+    → (m : ℕ) × (p : ℕ) × (get_elem? mg k ≡ some m) × (get_elem? mp k ≡ some p)
+      × (e ≡ cond (eqb m c) 1 (cond (ltb 0 p && ltb p tot) (suc p) 0))
+shift-at tot c (m ∷ mg) (p ∷ mp) zero e h = (m, p, refl, refl, sym (grind (h)))
+shift-at tot c (m ∷ mg) (p ∷ mp) (suc k) e h = shift-at tot c mg mp k e h
+shift-at tot c [] mp k e h = absurd (grind (h))
+shift-at tot c (m ∷ mg) [] k e h = absurd (grind (h))
+
+-- A left index moved up by one, under the new binder.
+pub shift-up : (σa σb mp : List ℕ) (t k i p : ℕ) → MapsE σa σb mp → get_elem? mp k ≡ some p → i ≡ p → ltb 0 p ≡ true
+    → get_elem? σb k ≡ get_elem? (t ∷ σa) i
+shift-up σa σb mp t k i zero mm e ip lp = absurd (grind (lp))
+shift-up σa σb mp t k i (suc p) mm e ip lp = subst (λ j. get_elem? σb k ≡ get_elem? (t ∷ σa) j) (sym ip) (mm k p e)
+
+-- Under the spine binder at `c`, whose value is `t`: a right binder that chose it has `t`, the others
+-- keep their left binders' values.
+pub shift-maps : (tot c : ℕ) (σall σa σb mg mp : List ℕ) (t : ℕ) → get_elem? σall c ≡ some t → Maps σall σb mg → MapsE σa σb mp
+    → MapsE (t ∷ σa) σb (sse.shift_map tot c mg mp)
+shift-maps tot c σall σa σb mg mp t gt mg-ok mm k i h =
+  let s = shift-at tot c mg mp k (suc i) h in
+  elim (dec (eqb s.0 c)) [
+    | inl y ↦
+      let i0 : i ≡ 0 = grind (s.4, y) in
+      let mc : s.0 ≡ c = grind (y) in
+      let q : get_elem? σb k ≡ some t = mg-ok k s.0 s.2 ∙ ap (λ j. get_elem? σall j) mc ∙ gt in
+      subst (λ j. get_elem? σb k ≡ get_elem? (t ∷ σa) j) (sym i0) q
+    | inr n0 ↦ elim (dec (ltb 0 s.1 && ltb s.1 tot)) [
+        | inl y ↦
+          let ip : i ≡ s.1 = grind (s.4, n0, y) in
+          shift-up σa σb mp t k i s.1 mm s.3 ip (and-l (ltb 0 s.1) (ltb s.1 tot) y)
+        | inr n1 ↦ absurd (grind (s.4, n0, n1))
+      ]
+  ]
+
+-- ---- The spine
+
+pub spine-unf : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (h : ℕ) (n : gstore-GNode) → get_elem? g h ≡ some n
+    → sse.spine (suc f) st ds g h ≡ sse.spine_node (λ k. sse.spine f st ds g k) f st ds g n
+spine-unf f st ds g h n e = ap (λ o. elim o [ | some m ↦ sse.spine_node (λ k. sse.spine f st ds g k) f st ds g m | none ↦ [] ]) e
+
+-- What `linfo` read.
+pub linfo-parts : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (l u b : ℕ) (q : sse.LInfo) → sse.linfo st ds g l u b ≡ some q
+    → (sse.closed_of g l ≡ some q.0) × (sse.closed_of g u ≡ some q.1) × (q.2 ≡ (diagonal g b && leaf_lb st ds g l))
+linfo-parts st ds g l u b q e = elim (dec_opt (sse.closed_of g l)) [
+  | inl cl ↦ elim (dec_opt (sse.closed_of g u)) [
+      | inl cu ↦
+        let qq : q ≡ (cl.0, cu.0, diagonal g b && leaf_lb st ds g l) = sym (grind (e, cl.1, cu.1)) in
+        let P : sse.LInfo → Type 0 = λ r. (sse.closed_of g l ≡ some r.0) × (sse.closed_of g u ≡ some r.1) × (r.2 ≡ (diagonal g b && leaf_lb st ds g l)) in
+        subst P (sym qq) (cl.1, cu.1, refl)
+      | inr n0 ↦ absurd (grind (e, cl.1, n0))
+    ]
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+
+-- `v` in the left body under binder values `σ`, the spine binders' values `τ` given out in order: a
+-- spine binder's value is the next of `τ`; a tuple's elements share `τ` out in turn; elsewhere `τ` is
+-- empty and `v` a value as `memG` has it.
+abbrev pub smem_all : (List ℕ → List ℕ → Value → ℕ → Type 0) → List ℕ → List ℕ → Value → ℕ → Type 0
+smem_all R σ [] v b = ⊥
+smem_all R σ (t ∷ τ) v b = R (t ∷ σ) τ v b
+
+abbrev pub smem_list : (List ℕ → List ℕ → Value → ℕ → Type 0) → List ℕ → List ℕ → Values → List ℕ → Type 0
+smem_list R σ τ vnil [] = τ ≡ []
+smem_list R σ τ vnil (x ∷ xs) = ⊥
+smem_list R σ τ (vcons w ws) [] = ⊥
+smem_list R σ τ (vcons w ws) (x ∷ xs) = (τ1 : List ℕ) × (τ2 : List ℕ) × (τ ≡ τ1 ++ τ2) × R σ τ1 w x × smem_list R σ τ2 ws xs
+
+-- A binder, read at fuel `f`: a spine binder (at a fuel above zero, with closed bounds) takes the next
+-- of `τ`; any other has `τ` empty and its values as `memG` has them.
+abbrev pub smem_bind : (List ℕ → List ℕ → Value → ℕ → Type 0) → ℕ → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ)
+    → List ℕ → List ℕ → Value → ℕ → ℕ → ℕ → Type 0
+smem_bind R zero st ds g ρ σ τ v l u b = (τ ≡ []) × in_all (λ s w k. memG zero st ds g ρ s w k) st ds g σ v l u b
+smem_bind R (suc f) st ds g ρ σ τ v l u b = elim (sse.linfo st ds g l u b) [
+  | some q ↦ smem_all R σ τ v b
+  | none ↦ (τ ≡ []) × in_all (λ s w k. memG (suc f) st ds g ρ s w k) st ds g σ v l u b
+]
+
+abbrev pub smem_node : (List ℕ → List ℕ → Value → ℕ → Type 0) → ℕ → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ)
+    → List ℕ → List ℕ → Value → gstore-GNode → Type 0
+smem_node R f st ds g ρ σ τ v (All x l u b) = smem_bind R f st ds g ρ σ τ v l u b
+smem_node R f st ds g ρ σ τ (tuple ws) (GTuple xs) = smem_list R σ τ ws xs
+smem_node R f st ds g ρ σ τ v n = (τ ≡ []) × memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v n
+
+-- A binder at a fuel above zero, by what `linfo` says, both ways.
+pub bind-some : (R : List ℕ → List ℕ → Value → ℕ → Type 0) (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode)
+    (ρ : ℕ → Option ℕ) (σ τ : List ℕ) (v : Value) (l u b : ℕ) (q : sse.LInfo) → sse.linfo st ds g l u b ≡ some q
+    → smem_bind R (suc f) st ds g ρ σ τ v l u b → smem_all R σ τ v b
+bind-some R f st ds g ρ σ τ v l u b q e m = subst (λ o. elim o [
+    | some q2 ↦ smem_all R σ τ v b
+    | none ↦ (τ ≡ []) × in_all (λ s w k. memG (suc f) st ds g ρ s w k) st ds g σ v l u b ]) e m
+
+pub bind-some-r : (R : List ℕ → List ℕ → Value → ℕ → Type 0) (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode)
+    (ρ : ℕ → Option ℕ) (σ τ : List ℕ) (v : Value) (l u b : ℕ) (q : sse.LInfo) → sse.linfo st ds g l u b ≡ some q
+    → smem_all R σ τ v b → smem_bind R (suc f) st ds g ρ σ τ v l u b
+bind-some-r R f st ds g ρ σ τ v l u b q e m = subst (λ o. elim o [
+    | some q2 ↦ smem_all R σ τ v b
+    | none ↦ (τ ≡ []) × in_all (λ s w k. memG (suc f) st ds g ρ s w k) st ds g σ v l u b ]) (sym e) m
+
+pub bind-none : (R : List ℕ → List ℕ → Value → ℕ → Type 0) (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode)
+    (ρ : ℕ → Option ℕ) (σ τ : List ℕ) (v : Value) (l u b : ℕ) → sse.linfo st ds g l u b ≡ none
+    → smem_bind R (suc f) st ds g ρ σ τ v l u b → (τ ≡ []) × in_all (λ s w k. memG (suc f) st ds g ρ s w k) st ds g σ v l u b
+bind-none R f st ds g ρ σ τ v l u b e m = subst (λ o. elim o [
+    | some q2 ↦ smem_all R σ τ v b
+    | none ↦ (τ ≡ []) × in_all (λ s w k. memG (suc f) st ds g ρ s w k) st ds g σ v l u b ]) e m
+
+pub bind-none-r : (R : List ℕ → List ℕ → Value → ℕ → Type 0) (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode)
+    (ρ : ℕ → Option ℕ) (σ τ : List ℕ) (v : Value) (l u b : ℕ) → sse.linfo st ds g l u b ≡ none
+    → (τ ≡ []) × in_all (λ s w k. memG (suc f) st ds g ρ s w k) st ds g σ v l u b → smem_bind R (suc f) st ds g ρ σ τ v l u b
+bind-none-r R f st ds g ρ σ τ v l u b e m = subst (λ o. elim o [
+    | some q2 ↦ smem_all R σ τ v b
+    | none ↦ (τ ≡ []) × in_all (λ s w k. memG (suc f) st ds g ρ s w k) st ds g σ v l u b ]) (sym e) m
+
+-- The spine of a binder at a fuel above zero, by what `linfo` says.
+pub spine-some : (R : ℕ → List sse.LInfo) (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (x : List ℕ) (l u b : ℕ) (q : sse.LInfo)
+    → sse.linfo st ds g l u b ≡ some q → sse.spine_node R (suc f) st ds g (All x l u b) ≡ q ∷ R b
+spine-some R f st ds g x l u b q e = ap (λ o. elim o [ | some q2 ↦ q2 ∷ R b | none ↦ [] ]) e
+
+pub spine-none : (R : ℕ → List sse.LInfo) (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (x : List ℕ) (l u b : ℕ)
+    → sse.linfo st ds g l u b ≡ none → sse.spine_node R (suc f) st ds g (All x l u b) ≡ []
+spine-none R f st ds g x l u b e = ap (λ o. elim o [ | some q2 ↦ q2 ∷ R b | none ↦ [] ]) e
+
+abbrev pub SpineMem : ℕ → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → List ℕ → List ℕ → Value → ℕ → Type 0
+SpineMem zero st ds g ρ σ τ v h = ⊥
+SpineMem (suc f) st ds g ρ σ τ v h = elim (get_elem? g h) [
+  | some n ↦ smem_node (λ s t w k. SpineMem f st ds g ρ s t w k) f st ds g ρ σ τ v n
+  | none ↦ ⊥
+]
+
+pub smem-unf : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ τ : List ℕ) (v : Value) (h : ℕ)
+    (n : gstore-GNode) → get_elem? g h ≡ some n
+    → SpineMem (suc f) st ds g ρ σ τ v h ≡ smem_node (λ s t w k. SpineMem f st ds g ρ s t w k) f st ds g ρ σ τ v n
+smem-unf f st ds g ρ σ τ v h n e =
+  ap (λ o. elim o [ | some m ↦ smem_node (λ s t w k. SpineMem f st ds g ρ s t w k) f st ds g ρ σ τ v m | none ↦ ⊥ ]) e
+
+pub smem-none : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ τ : List ℕ) (v : Value) (h : ℕ)
+    → get_elem? g h ≡ none → SpineMem (suc f) st ds g ρ σ τ v h → ⊥
+smem-none f st ds g ρ σ τ v h e m =
+  subst (λ o. elim o [ | some n ↦ smem_node (λ s t w k. SpineMem f st ds g ρ s t w k) f st ds g ρ σ τ v n | none ↦ ⊥ ]) e m
+
+-- ---- `τ` has one value per spine binder
+
+abbrev pub LenOk : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → Type 0
+LenOk st ds g ρ f = (σ τ : List ℕ) (v : Value) (h : ℕ) → SpineMem f st ds g ρ σ τ v h → length τ ≡ length (sse.spine f st ds g h)
+
+pub smem-len-list : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (f : ℕ) → LenOk st ds g ρ f
+    → (σ τ : List ℕ) (ws : Values) (xs : List ℕ) → smem_list (λ s t w k. SpineMem f st ds g ρ s t w k) σ τ ws xs
+    → length τ ≡ length (sse.cat_map (λ k. sse.spine f st ds g k) xs)
+smem-len-list st ds g ρ f ih σ τ vnil [] m = ap length m
+smem-len-list st ds g ρ f ih σ τ vnil (x ∷ xs) m = absurd m
+smem-len-list st ds g ρ f ih σ τ (vcons w ws) [] m = absurd m
+smem-len-list st ds g ρ f ih σ τ (vcons w ws) (x ∷ xs) m =
+  let a : length m.0 ≡ length (sse.spine f st ds g x) = ih σ m.0 w x m.3 in
+  let b : length m.1 ≡ length (sse.cat_map (λ k. sse.spine f st ds g k) xs) = smem-len-list st ds g ρ f ih σ m.1 ws xs m.4 in
+  let c : length τ ≡ length m.0 + length m.1 = ap length m.2 ∙ length-append m.0 m.1 in
+  let d : length (sse.spine f st ds g x ++ sse.cat_map (λ k. sse.spine f st ds g k) xs)
+      ≡ length (sse.spine f st ds g x) + length (sse.cat_map (λ k. sse.spine f st ds g k) xs) =
+    length-append (sse.spine f st ds g x) (sse.cat_map (λ k. sse.spine f st ds g k) xs) in
+  grind (a, b, c, d)
+
+-- A spine binder's value, then its body's.
+pub smem-len-all : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (f : ℕ) → LenOk st ds g ρ f
+    → (σ τ : List ℕ) (v : Value) (b : ℕ) (q : sse.LInfo) → smem_all (λ s t w k. SpineMem f st ds g ρ s t w k) σ τ v b
+    → length τ ≡ length (q ∷ sse.spine f st ds g b)
+smem-len-all st ds g ρ f ih σ [] v b q m = absurd m
+smem-len-all st ds g ρ f ih σ (t ∷ τ) v b q m = ap suc (ih (t ∷ σ) τ v b m)
+
+pub smem-len-node : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (f : ℕ) → LenOk st ds g ρ f
+    → (σ τ : List ℕ) (v : Value) (n : gstore-GNode) → smem_node (λ s t w k. SpineMem f st ds g ρ s t w k) f st ds g ρ σ τ v n
+    → length τ ≡ length (sse.spine_node (λ k. sse.spine f st ds g k) f st ds g n)
+smem-len-node st ds g ρ zero ih σ τ v (All x l u b) m = ap length m.0
+smem-len-node st ds g ρ (suc f) ih σ τ v (All x l u b) m =
+  let R : List ℕ → List ℕ → Value → ℕ → Type 0 = λ s t w k. SpineMem (suc f) st ds g ρ s t w k in
+  let S : ℕ → List sse.LInfo = λ k. sse.spine (suc f) st ds g k in
+  elim (dec_opt (sse.linfo st ds g l u b)) [
+    | inl q ↦
+      smem-len-all st ds g ρ (suc f) ih σ τ v b q.0 (bind-some R f st ds g ρ σ τ v l u b q.0 q.1 m)
+        ∙ sym (ap length (spine-some S f st ds g x l u b q.0 q.1))
+    | inr n0 ↦ ap length (bind-none R f st ds g ρ σ τ v l u b n0 m).0 ∙ sym (ap length (spine-none S f st ds g x l u b n0))
+  ]
+smem-len-node st ds g ρ f ih σ τ (tuple ws) (GTuple xs) m = smem-len-list st ds g ρ f ih σ τ ws xs m
+smem-len-node st ds g ρ f ih σ τ v (GTuple xs) m = absurd m.1
+smem-len-node st ds g ρ f ih σ τ v n m = ap length m.0
+
+pub smem-len : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (f : ℕ) → LenOk st ds g ρ f
+smem-len st ds g ρ zero σ τ v h m = absurd m
+smem-len st ds g ρ (suc f) σ τ v h m = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let a = smem-len-node st ds g ρ f (smem-len st ds g ρ f) σ τ v y.0 (subst (λ T. T) (smem-unf f st ds g ρ σ τ v h y.0 y.1) m) in
+    a ∙ sym (ap length (spine-unf f st ds g h y.0 y.1))
+  | inr n0 ↦ absurd (smem-none f st ds g ρ σ τ v h n0 m)
+]
+
+-- ---- With no spine values, `v` is a value as `memG` has it
+
+abbrev pub NilOk : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → Type 0
+NilOk st ds g ρ f = (σ : List ℕ) (v : Value) (h : ℕ) → SpineMem f st ds g ρ σ [] v h → memG f st ds g ρ σ v h
+
+pub smem-nil-list : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (f : ℕ) → NilOk st ds g ρ f
+    → (σ τ : List ℕ) → τ ≡ [] → (ws : Values) (xs : List ℕ) → smem_list (λ s t w k. SpineMem f st ds g ρ s t w k) σ τ ws xs
+    → eachG (λ s w k. memG f st ds g ρ s w k) σ ws xs
+smem-nil-list st ds g ρ f ih σ τ tz vnil [] m = tt
+smem-nil-list st ds g ρ f ih σ τ tz vnil (x ∷ xs) m = absurd m
+smem-nil-list st ds g ρ f ih σ τ tz (vcons w ws) [] m = absurd m
+smem-nil-list st ds g ρ f ih σ τ tz (vcons w ws) (x ∷ xs) m =
+  let e : m.0 ++ m.1 ≡ [] = sym m.2 ∙ tz in
+  let a : SpineMem f st ds g ρ σ [] w x = subst (λ t. SpineMem f st ds g ρ σ t w x) (app-nil-l m.0 m.1 e) m.3 in
+  (ih σ w x a, smem-nil-list st ds g ρ f ih σ m.1 (app-nil-2 m.0 m.1 e) ws xs m.4)
+
+pub smem-nil-node : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (f : ℕ) → NilOk st ds g ρ f
+    → (σ : List ℕ) (v : Value) (n : gstore-GNode) → smem_node (λ s t w k. SpineMem f st ds g ρ s t w k) f st ds g ρ σ [] v n
+    → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v n
+smem-nil-node st ds g ρ zero ih σ v (All x l u b) m = m.1
+smem-nil-node st ds g ρ (suc f) ih σ v (All x l u b) m =
+  let R : List ℕ → List ℕ → Value → ℕ → Type 0 = λ s t w k. SpineMem (suc f) st ds g ρ s t w k in
+  elim (dec_opt (sse.linfo st ds g l u b)) [
+    | inl q ↦ absurd (bind-some R f st ds g ρ σ [] v l u b q.0 q.1 m)
+    | inr n0 ↦ (bind-none R f st ds g ρ σ [] v l u b n0 m).1
+  ]
+smem-nil-node st ds g ρ f ih σ (tuple ws) (GTuple xs) m = smem-nil-list st ds g ρ f ih σ [] refl ws xs m
+smem-nil-node st ds g ρ f ih σ v n m = m.1
+
+pub smem-nil : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (f : ℕ) → NilOk st ds g ρ f
+smem-nil st ds g ρ zero σ v h m = absurd m
+smem-nil st ds g ρ (suc f) σ v h m = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let a = smem-nil-node st ds g ρ f (smem-nil st ds g ρ f) σ v y.0 (subst (λ T. T) (smem-unf f st ds g ρ σ [] v h y.0 y.1) m) in
+    subst (λ T. T) (sym (mem-unf f st ds g ρ σ v h y.0 y.1)) a
+  | inr n0 ↦ absurd (smem-none f st ds g ρ σ [] v h n0 m)
+]
+
+-- ---- A value of the left body has values for the spine's binders
+
+abbrev pub OpenOk : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → ℕ → Type 0
+OpenOk st ds g ρ f = (σ : List ℕ) (v : Value) (h : ℕ) → memG f st ds g ρ σ v h
+  → (τ : List ℕ) × InfOk st ds τ (sse.spine f st ds g h) × SpineMem f st ds g ρ σ τ v h
+
+pub open-list : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (f : ℕ) → OpenOk st ds g ρ f
+    → (σ : List ℕ) (ws : Values) (xs : List ℕ) → eachG (λ s w k. memG f st ds g ρ s w k) σ ws xs
+    → (τ : List ℕ) × InfOk st ds τ (sse.cat_map (λ k. sse.spine f st ds g k) xs) × smem_list (λ s t w k. SpineMem f st ds g ρ s t w k) σ τ ws xs
+open-list st ds g ρ f ih σ vnil [] m = ([], tt, refl)
+open-list st ds g ρ f ih σ vnil (x ∷ xs) m = absurd m
+open-list st ds g ρ f ih σ (vcons w ws) [] m = absurd m
+open-list st ds g ρ f ih σ (vcons w ws) (x ∷ xs) m =
+  let a = ih σ w x m.0 in
+  let b = open-list st ds g ρ f ih σ ws xs m.1 in
+  (a.0 ++ b.0, infok-app st ds a.0 b.0 (sse.spine f st ds g x) (sse.cat_map (λ k. sse.spine f st ds g k) xs) a.1 b.1, (a.0, b.0, refl, a.2, b.2))
+
+-- The value `t` of a spine binder with facts `q`: between its closed bounds, a leaf where it must be.
+pub open-tok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (f : ℕ) (σ : List ℕ) (v : Value)
+    (l u b : ℕ) (q : sse.LInfo) → sse.linfo st ds g l u b ≡ some q
+    → (m : in_all (λ s w k. memG (suc f) st ds g ρ s w k) st ds g σ v l u b) → TOk st ds m.0 q
+open-tok st ds g ρ f σ v l u b q li m =
+  let p = linfo-parts st ds g l u b q li in
+  ( m.1
+  , λ w vw mc. m.2 w vw (subst (λ T. T) (sym (mem-closed f st ds g ρ σ w l q.0 p.0)) mc)
+  , λ w vw mt. subst (λ T. T) (mem-closed f st ds g ρ σ w u q.1 p.1) (m.3 w vw mt)
+  , λ lf. grind (m.4, lf, p.2) )
+
+pub open-node : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (f : ℕ) → OpenOk st ds g ρ f
+    → (σ : List ℕ) (v : Value) (n : gstore-GNode) → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v n
+    → (τ : List ℕ) × InfOk st ds τ (sse.spine_node (λ k. sse.spine f st ds g k) f st ds g n)
+      × smem_node (λ s t w k. SpineMem f st ds g ρ s t w k) f st ds g ρ σ τ v n
+open-node st ds g ρ zero ih σ v (All x l u b) m = ([], tt, (refl, m))
+open-node st ds g ρ (suc f) ih σ v (All x l u b) m =
+  let R : List ℕ → List ℕ → Value → ℕ → Type 0 = λ s t w k. SpineMem (suc f) st ds g ρ s t w k in
+  let S : ℕ → List sse.LInfo = λ k. sse.spine (suc f) st ds g k in
+  elim (dec_opt (sse.linfo st ds g l u b)) [
+    | inl q ↦
+      let a = ih (m.0 ∷ σ) v b m.5 in
+      ( m.0 ∷ a.0
+      , subst (λ L. InfOk st ds (m.0 ∷ a.0) L) (sym (spine-some S f st ds g x l u b q.0 q.1)) (open-tok st ds g ρ f σ v l u b q.0 q.1 m, a.1)
+      , bind-some-r R f st ds g ρ σ (m.0 ∷ a.0) v l u b q.0 q.1 a.2 )
+    | inr n0 ↦
+      ( []
+      , subst (λ L. InfOk st ds [] L) (sym (spine-none S f st ds g x l u b n0)) tt
+      , bind-none-r R f st ds g ρ σ [] v l u b n0 (refl, m) )
+  ]
+open-node st ds g ρ f ih σ (tuple ws) (GTuple xs) m = open-list st ds g ρ f ih σ ws xs m
+open-node st ds g ρ f ih σ v (GTuple xs) m = absurd m
+open-node st ds g ρ f ih σ v n m = ([], tt, (refl, m))
+
+pub spine-open : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (f : ℕ) → OpenOk st ds g ρ f
+spine-open st ds g ρ zero σ v h m = absurd m
+spine-open st ds g ρ (suc f) σ v h m = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let a = open-node st ds g ρ f (spine-open st ds g ρ f) σ v y.0 (subst (λ T. T) (mem-unf f st ds g ρ σ v h y.0 y.1) m) in
+    ( a.0
+    , subst (λ L. InfOk st ds a.0 L) (sym (spine-unf f st ds g h y.0 y.1)) a.1
+    , subst (λ T. T) (sym (smem-unf f st ds g ρ σ a.0 v h y.0 y.1)) a.2 )
+  | inr n0 ↦ absurd (mem-none f st ds g ρ σ v h n0 m)
+]
+
+-- ---- `sbcheck` is sound
+
+pub tuple-node-at : (g : List gstore-GNode) (h : ℕ) (ys : List ℕ) (n : gstore-GNode) → get_elem? g h ≡ some n → sse.tuple_node n ≡ some ys
+    → get_elem? g h ≡ some (GTuple ys)
+tuple-node-at g h ys (GTuple zs) a e = a ∙ ap (λ z. some (GTuple z)) (grind (e))
+tuple-node-at g h ys n a e = absurd (grind (e))
+
+-- A tuple's elements.
+pub tuple-at : (g : List gstore-GNode) (h : ℕ) (ys : List ℕ) → sse.tuple_at g h ≡ some ys → get_elem? g h ≡ some (GTuple ys)
+tuple-at g h ys e = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦ tuple-node-at g h ys y.0 y.1 (sym (ap (λ o. elim o [ | some n ↦ sse.tuple_node n | none ↦ none ]) y.1) ∙ e)
+  | inr n0 ↦ absurd (grind (sym (ap (λ o. elim o [ | some n ↦ sse.tuple_node n | none ↦ none ]) n0) ∙ e))
+]
+
+-- Fixed throughout: the right binders' values `σb`, given by their choices `mg` from `σall`, the run's
+-- values and then the spine's, of which there are `tot`. `σall` is `P`, then `τ`, the values of the
+-- spine binders under `x`, then `post`, and `r` counts `τ` and `post`, so the next spine binder is at
+-- `tot - r`.
+abbrev pub SBSound : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → List ℕ → ℕ → List ℕ → List ℕ → ℕ → Type 0
+SBSound st ds g ρ σb tot mg σall fa = (fb : ℕ) (σa mp τ P post : List ℕ) (r x y : ℕ) (v : Value)
+  → sse.sbcheck fa fb st ds g tot mg mp r x y ≡ true → MapsE σa σb mp → σall ≡ P ++ (τ ++ post) → r ≡ length (τ ++ post)
+  → valid ds v ≡ true → SpineMem fa st ds g ρ σa τ v x → memG fb st ds g ρ σb v y
+
+-- Tuple elements pairwise.
+pub sb-list-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σb : List ℕ) (tot : ℕ) (mg σall : List ℕ)
+    (fa fb : ℕ) → SBSound st ds g ρ σb tot mg σall fa → (σa : List ℕ)
+    → (xs ys : List ℕ) (ws : Values) (mp τ P post : List ℕ) (r : ℕ)
+    → sse.sb_list (λ mp2 r2 x2 y2. sse.sbcheck fa fb st ds g tot mg mp2 r2 x2 y2) (λ k. length (sse.spine fa st ds g k)) mp r xs ys ≡ true
+    → MapsE σa σb mp → σall ≡ P ++ (τ ++ post) → r ≡ length (τ ++ post) → valid_all ds ws ≡ true
+    → smem_list (λ s t w k. SpineMem fa st ds g ρ s t w k) σa τ ws xs → eachG (λ s w k. memG fb st ds g ρ s w k) σb ws ys
+sb-list-sound st ds g ρ σb tot mg σall fa fb ih σa [] [] vnil mp τ P post r e mm eq er vv m = tt
+sb-list-sound st ds g ρ σb tot mg σall fa fb ih σa (x ∷ xs) (y ∷ ys) (vcons w ws) mp τ P post r e mm eq er vv m =
+  let B : List ℕ → ℕ → ℕ → ℕ → Bool = λ mp2 r2 x2 y2. sse.sbcheck fa fb st ds g tot mg mp2 r2 x2 y2 in
+  let C : ℕ → ℕ = λ k. length (sse.spine fa st ds g k) in
+  let e1 : B mp r x y ≡ true = and-l (B mp r x y) (sse.sb_list B C mp (r - C x) xs ys) e in
+  let e2 : sse.sb_list B C mp (r - C x) xs ys ≡ true = and-r (B mp r x y) (sse.sb_list B C mp (r - C x) xs ys) e in
+  let τ1 = m.0 in
+  let τ2 = m.1 in
+  let eq1 : σall ≡ P ++ (τ1 ++ (τ2 ++ post)) = eq ∙ ap (λ t. P ++ (t ++ post)) m.2 ∙ ap (λ t. P ++ t) (app-assoc τ1 τ2 post) in
+  let la : length (τ ++ post) ≡ length τ1 + length (τ2 ++ post) =
+    ap (λ t. length (t ++ post)) m.2 ∙ ap length (app-assoc τ1 τ2 post) ∙ length-append τ1 (τ2 ++ post) in
+  let er1 : r ≡ length (τ1 ++ (τ2 ++ post)) = er ∙ la ∙ sym (length-append τ1 (τ2 ++ post)) in
+  let hd = ih fb σa mp τ1 P (τ2 ++ post) r x y w e1 mm eq1 er1 (and-l (valid ds w) (valid_all ds ws) vv) m.3 in
+  let lc : length τ1 ≡ C x = smem-len st ds g ρ fa σa τ1 w x m.3 in
+  let eq2 : σall ≡ (P ++ τ1) ++ (τ2 ++ post) = eq1 ∙ sym (app-assoc P τ1 (τ2 ++ post)) in
+  let er2 : r - C x ≡ length (τ2 ++ post) = grind (er, la, lc) in
+  ( hd
+  , sb-list-sound st ds g ρ σb tot mg σall fa fb ih σa xs ys ws mp τ2 (P ++ τ1) post (r - C x) e2 mm eq2 er2
+      (and-r (valid ds w) (valid_all ds ws) vv) m.4 )
+sb-list-sound st ds g ρ σb tot mg σall fa fb ih σa [] (y ∷ ys) ws mp τ P post r e mm eq er vv m = absurd (grind (e))
+sb-list-sound st ds g ρ σb tot mg σall fa fb ih σa (x ∷ xs) [] ws mp τ P post r e mm eq er vv m = absurd (grind (e))
+sb-list-sound st ds g ρ σb tot mg σall fa fb ih σa [] [] (vcons w ws) mp τ P post r e mm eq er vv m = absurd m
+sb-list-sound st ds g ρ σb tot mg σall fa fb ih σa (x ∷ xs) (y ∷ ys) vnil mp τ P post r e mm eq er vv m = absurd m
+
+-- A spine binder opened: its value is the next of `τ`.
+pub sb-all-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σb : List ℕ) (tot : ℕ) (mg σall : List ℕ)
+    → tot ≡ length σall → Maps σall σb mg → (fa fb : ℕ) → SBSound st ds g ρ σb tot mg σall fa
+    → (σa mp τ P post : List ℕ) (r b y : ℕ) (v : Value)
+    → sse.sbcheck fa (suc fb) st ds g tot mg (sse.shift_map tot (tot - r) mg mp) (r - 1) b y ≡ true
+    → MapsE σa σb mp → σall ≡ P ++ (τ ++ post) → r ≡ length (τ ++ post) → valid ds v ≡ true
+    → smem_all (λ s t w k. SpineMem fa st ds g ρ s t w k) σa τ v b → memG (suc fb) st ds g ρ σb v y
+sb-all-sound st ds g ρ σb tot mg σall lt mg-ok fa fb ih σa mp [] P post r b y v e mm eq er vv m = absurd m
+sb-all-sound st ds g ρ σb tot mg σall lt mg-ok fa fb ih σa mp (t ∷ τ) P post r b y v e mm eq er vv m =
+  let X = τ ++ post in
+  let la : tot ≡ length P + suc (length X) = lt ∙ ap length eq ∙ length-append P (t ∷ X) in
+  let c : tot - r ≡ length P = grind (la, er) in
+  let gt : get_elem? σall (tot - r) ≡ some t = ap (λ s. get_elem? s (tot - r)) eq ∙ getq-app-at P X t (tot - r) c in
+  let mm2 = shift-maps tot (tot - r) σall σa σb mg mp t gt mg-ok mm in
+  let eq2 : σall ≡ (P ++ (t ∷ [])) ++ (τ ++ post) = eq ∙ sym (app-assoc P (t ∷ []) X) in
+  let er2 : r - 1 ≡ length (τ ++ post) = grind (er) in
+  ih (suc fb) (t ∷ σa) (sse.shift_map tot (tot - r) mg mp) τ (P ++ (t ∷ [])) post (r - 1) b y v e mm2 eq2 er2 vv m
+
+pub sb-node-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σb : List ℕ) (tot : ℕ) (mg σall : List ℕ)
+    → tot ≡ length σall → Maps σall σb mg → (fa fb : ℕ) → SBSound st ds g ρ σb tot mg σall fa
+    → (σa mp τ P post : List ℕ) (r y : ℕ) (v : Value) (n : gstore-GNode)
+    → sse.sb_node (λ mp2 r2 fb2 x2 y2. sse.sbcheck fa fb2 st ds g tot mg mp2 r2 x2 y2) (λ k. length (sse.spine fa st ds g k)) st ds g tot mg mp r fb y n ≡ true
+    → eqb (length (sse.spine_node (λ k. sse.spine fa st ds g k) fa st ds g n)) 0 ≡ false
+    → MapsE σa σb mp → σall ≡ P ++ (τ ++ post) → r ≡ length (τ ++ post) → valid ds v ≡ true
+    → smem_node (λ s t w k. SpineMem fa st ds g ρ s t w k) fa st ds g ρ σa τ v n → memG (suc fb) st ds g ρ σb v y
+sb-node-sound st ds g ρ σb tot mg σall lt mg-ok zero fb ih σa mp τ P post r y v (All x l u b) e nz mm eq er vv m = absurd (grind (nz))
+sb-node-sound st ds g ρ σb tot mg σall lt mg-ok (suc fa) fb ih σa mp τ P post r y v (All x l u b) e nz mm eq er vv m =
+  let R : List ℕ → List ℕ → Value → ℕ → Type 0 = λ s t w k. SpineMem (suc fa) st ds g ρ s t w k in
+  let E : Bool = sse.sbcheck (suc fa) (suc fb) st ds g tot mg (sse.shift_map tot (tot - r) mg mp) (r - 1) b y in
+  elim (dec_opt (sse.linfo st ds g l u b)) [
+    | inl q ↦
+      let e2 : E ≡ true = subst (λ o. elim o [ | some q2 ↦ E | none ↦ false ] ≡ true) q.1 e in
+      sb-all-sound st ds g ρ σb tot mg σall lt mg-ok (suc fa) fb ih σa mp τ P post r b y v e2 mm eq er vv
+        (bind-some R fa st ds g ρ σa τ v l u b q.0 q.1 m)
+    | inr n0 ↦ absurd (grind (subst (λ o. elim o [ | some q2 ↦ E | none ↦ false ] ≡ true) n0 e))
+  ]
+sb-node-sound st ds g ρ σb tot mg σall lt mg-ok fa fb ih σa mp τ P post r y (tuple ws) (GTuple xs) e nz mm eq er vv m =
+  let B : List ℕ → ℕ → ℕ → ℕ → Bool = λ mp2 r2 x2 y2. sse.sbcheck fa fb st ds g tot mg mp2 r2 x2 y2 in
+  let C : ℕ → ℕ = λ k. length (sse.spine fa st ds g k) in
+  elim (dec_opt (sse.tuple_at g y)) [
+    | inl ys ↦
+      let e2 : sse.sb_list B C mp r xs ys.0 ≡ true = subst (λ o. elim o [ | some zs ↦ sse.sb_list B C mp r xs zs | none ↦ false ] ≡ true) ys.1 e in
+      let each = sb-list-sound st ds g ρ σb tot mg σall fa fb ih σa xs ys.0 ws mp τ P post r e2 mm eq er vv m in
+      subst (λ T. T) (sym (mem-unf fb st ds g ρ σb (tuple ws) y (GTuple ys.0) (tuple-at g y ys.0 ys.1))) each
+    | inr n0 ↦ absurd (grind (subst (λ o. elim o [ | some zs ↦ sse.sb_list B C mp r xs zs | none ↦ false ] ≡ true) n0 e))
+  ]
+sb-node-sound st ds g ρ σb tot mg σall lt mg-ok fa fb ih σa mp τ P post r y v (GTuple xs) e nz mm eq er vv m = absurd m.1
+sb-node-sound st ds g ρ σb tot mg σall lt mg-ok fa fb ih σa mp τ P post r y v n e nz mm eq er vv m = absurd (grind (e))
+
+pub sbcheck-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σb : List ℕ) (tot : ℕ) (mg σall : List ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → tot ≡ length σall → Maps σall σb mg → (fa : ℕ) → SBSound st ds g ρ σb tot mg σall fa
+sbcheck-sound st ds g ρ σb tot mg σall wf ok dc lt mg-ok zero fb σa mp τ P post r x y v e mm eq er vv m = absurd (grind (e))
+sbcheck-sound st ds g ρ σb tot mg σall wf ok dc lt mg-ok (suc fa) zero σa mp τ P post r x y v e mm eq er vv m = absurd (grind (e))
+sbcheck-sound st ds g ρ σb tot mg σall wf ok dc lt mg-ok (suc fa) (suc fb) σa mp τ P post r x y v e mm eq er vv m =
+  let L : ℕ = length (sse.spine (suc fa) st ds g x) in
+  let B : Bool = sse.bcheck 4096 (suc fa) (suc fb) st ds g mp x y in
+  let K : gstore-GNode → Bool = λ n.
+    sse.sb_node (λ mp2 r2 fb2 x2 y2. sse.sbcheck fa fb2 st ds g tot mg mp2 r2 x2 y2) (λ k. length (sse.spine fa st ds g k)) st ds g tot mg mp r fb y n in
+  let F : Option gstore-GNode → Bool = λ o. elim o [ | some n ↦ K n | none ↦ false ] in
+  let e0 : cond (eqb L 0) B (F (get_elem? g x)) ≡ true = e in
+  elim (dec (eqb L 0)) [
+    | inl z ↦
+      let eb : B ≡ true = subst (λ c. cond c B (F (get_elem? g x)) ≡ true) z e0 in
+      let tl : length τ ≡ L = smem-len st ds g ρ (suc fa) σa τ v x m in
+      let tz : τ ≡ [] = len0 τ (grind (tl, z)) in
+      let m0 : SpineMem (suc fa) st ds g ρ σa [] v x = subst (λ t. SpineMem (suc fa) st ds g ρ σa t v x) tz m in
+      bcheck-sound st ds g ρ σa σb mp wf ok dc mm 4096 (suc fa) (suc fb) x y eb v vv (smem-nil st ds g ρ (suc fa) σa v x m0)
+    | inr nz ↦
+      let e1 : F (get_elem? g x) ≡ true = subst (λ c. cond c B (F (get_elem? g x)) ≡ true) nz e0 in
+      elim (dec_opt (get_elem? g x)) [
+        | inl ax ↦
+          let e2 : K ax.0 ≡ true = sym (ap F ax.1) ∙ e1 in
+          let nz2 : eqb (length (sse.spine_node (λ k. sse.spine fa st ds g k) fa st ds g ax.0)) 0 ≡ false =
+            subst (λ s. eqb (length s) 0 ≡ false) (spine-unf fa st ds g x ax.0 ax.1) nz in
+          sb-node-sound st ds g ρ σb tot mg σall lt mg-ok fa fb (sbcheck-sound st ds g ρ σb tot mg σall wf ok dc lt mg-ok fa)
+            σa mp τ P post r y v ax.0 e2 nz2 mm eq er vv (subst (λ T. T) (smem-unf fa st ds g ρ σa τ v x ax.0 ax.1) m)
+        | inr n0 ↦ absurd (grind (sym (ap F n0) ∙ e1))
+      ]
+  ]
+
+-- ---- The right run: each right binder given its choice's value
+
+-- The right body holds `v`, given the choices `mp` and the right binders' values `σb`.
+abbrev pub BodyOk : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → List sse.LInfo → ℕ → List ℕ → ℕ → ℕ → Value → Type 0
+BodyOk st ds g ρ inf nin σall fa A v = (fb : ℕ) (mp σb : List ℕ) (h : ℕ)
+  → sse.sbcheck fa fb st ds g (length inf) mp (sse.local_map nin mp) (length inf - nin) A h ≡ true → Maps σall σb mp
+  → memG fb st ds g ρ σb v h
+
+abbrev pub RRunOk : List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → List sse.LInfo → ℕ → List ℕ → ℕ → ℕ → Value → ℕ → Type 0
+RRunOk st ds g ρ inf nin σall fa A v f = (cs mp σb : List ℕ) (h : ℕ) → sse.rrun f fa st ds g inf nin cs A mp h ≡ true
+  → Maps σall σb mp → memG f st ds g ρ σb v h
+
+-- What `takes` checked.
+pub takes-parts : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (inf : List sse.LInfo) (i l u b : ℕ)
+    → sse.takes st ds g inf i l u b ≡ true
+    → (q : sse.LInfo) × (get_elem? inf i ≡ some q) × (cl : ℕ) × (sse.closed_of g l ≡ some cl) × (cu : ℕ) × (sse.closed_of g u ≡ some cu)
+      × (is_sub st ds cl q.0 ≡ true) × (is_sub st ds q.1 cu ≡ true) × ((not (diagonal g b && leaf_lb st ds g l) || q.2) ≡ true)
+takes-parts st ds g inf i l u b e = elim (dec_opt (get_elem? inf i)) [
+  | inl q ↦ elim (dec_opt (sse.closed_of g l)) [
+      | inl cl ↦ elim (dec_opt (sse.closed_of g u)) [
+          | inl cu ↦
+            let all : (is_sub st ds cl.0 q.0.0 && is_sub st ds q.0.1 cu.0 && (not (diagonal g b && leaf_lb st ds g l) || q.0.2)) ≡ true =
+              grind (e, q.1, cl.1, cu.1) in
+            (q.0, q.1, cl.0, cl.1, cu.0, cu.1, grind (all), grind (all), grind (all))
+          | inr n0 ↦ absurd (grind (e, q.1, cl.1, n0))
+        ]
+      | inr n0 ↦ absurd (grind (e, q.1, n0))
+    ]
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+
+pub rrun-node-ok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (inf : List sse.LInfo) (nin : ℕ)
+    (σall : List ℕ) (fa A : ℕ) (v : Value) → WellFormed st → DeclsOk ds → DeclaredIn st ds → InfOk st ds σall inf
+    → BodyOk st ds g ρ inf nin σall fa A v → (f : ℕ) → RRunOk st ds g ρ inf nin σall fa A v f
+    → (cs mp σb : List ℕ) (h : ℕ) (n : gstore-GNode) → get_elem? g h ≡ some n
+    → sse.rrun_node (λ mp2 h2. sse.rrun f fa st ds g inf nin (sse.tail0 cs) A mp2 h2) f fa st ds g inf nin (sse.head0 cs) A mp h n ≡ true
+    → Maps σall σb mp → memG (suc f) st ds g ρ σb v h
+rrun-node-ok st ds g ρ inf nin σall fa A v wf ok dc iok body zero ih cs mp σb h (All x l u b) at e mm = absurd (grind (e))
+rrun-node-ok st ds g ρ inf nin σall fa A v wf ok dc iok body (suc f) ih cs mp σb h (All x l u b) at e mm =
+  let i = sse.head0 cs in
+  let tk : sse.takes st ds g inf i l u b ≡ true =
+    and-l (sse.takes st ds g inf i l u b) (sse.rrun (suc f) fa st ds g inf nin (sse.tail0 cs) A (i ∷ mp) b) e in
+  let rest : sse.rrun (suc f) fa st ds g inf nin (sse.tail0 cs) A (i ∷ mp) b ≡ true =
+    and-r (sse.takes st ds g inf i l u b) (sse.rrun (suc f) fa st ds g inf nin (sse.tail0 cs) A (i ∷ mp) b) e in
+  let p = takes-parts st ds g inf i l u b tk in
+  let tv = inf-at st ds σall inf i p.0 iok p.1 in
+  let t = tv.0 in
+  let tok = tv.2 in
+  let dg : diag_ok st ds g b l t ≡ true = elim (dec p.0.2) [
+    | inl y ↦ let lf : is_leaf st ds t ≡ true = tok.3 y in grind (lf)
+    | inr n0 ↦ grind (p.8, n0)
+  ] in
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG (suc f) st ds g ρ s w k in
+  let ia : in_all M st ds g σb v l u b =
+    ( t, tok.0
+    , λ w vw ml. tok.1 w vw (is_sub-sound st ds p.2 p.0.0 wf ok dc p.6 w vw (subst (λ T. T) (mem-closed f st ds g ρ σb w l p.2 p.3) ml))
+    , λ w vw mt. subst (λ T. T) (sym (mem-closed f st ds g ρ σb w u p.4 p.5)) (is_sub-sound st ds p.0.1 p.4 wf ok dc p.7 w vw (tok.2 w vw mt))
+    , dg
+    , ih (sse.tail0 cs) (i ∷ mp) (t ∷ σb) b rest (maps-push σall σb mp i t tv.1 mm) ) in
+  subst (λ T. T) (sym (mem-unf (suc f) st ds g ρ σb v h (All x l u b) at)) ia
+rrun-node-ok st ds g ρ inf nin σall fa A v wf ok dc iok body f ih cs mp σb h n at e mm = body (suc f) mp σb h e mm
+
+pub rrun-ok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (inf : List sse.LInfo) (nin : ℕ)
+    (σall : List ℕ) (fa A : ℕ) (v : Value) → WellFormed st → DeclsOk ds → DeclaredIn st ds → InfOk st ds σall inf
+    → BodyOk st ds g ρ inf nin σall fa A v → (f : ℕ) → RRunOk st ds g ρ inf nin σall fa A v f
+rrun-ok st ds g ρ inf nin σall fa A v wf ok dc iok body zero cs mp σb h e mm = absurd (grind (e))
+rrun-ok st ds g ρ inf nin σall fa A v wf ok dc iok body (suc f) cs mp σb h e mm =
+  let F : Option gstore-GNode → Bool = λ o. elim o [
+    | some n ↦ sse.rrun_node (λ mp2 h2. sse.rrun f fa st ds g inf nin (sse.tail0 cs) A mp2 h2) f fa st ds g inf nin (sse.head0 cs) A mp h n
+    | none ↦ false ] in
+  elim (dec_opt (get_elem? g h)) [
+    | inl y ↦
+      rrun-node-ok st ds g ρ inf nin σall fa A v wf ok dc iok body f (rrun-ok st ds g ρ inf nin σall fa A v wf ok dc iok body f) cs mp σb h y.0 y.1
+        (sym (ap F y.1) ∙ e) mm
+    | inr n0 ↦ absurd (grind (sym (ap F n0) ∙ e))
+  ]
+
+-- ---- `rename` is sound
+
+-- Some choices pass `rrun`.
+pub rename_at-found : (k : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (inf : List sse.LInfo) (nin fa A : ℕ) (ar : List ℕ)
+    (b : ℕ) (cs : List ℕ) → sse.rename_at k st ds g inf nin fa A ar b cs ≡ true
+    → (cs2 : List ℕ) × (sse.rrun (length g) fa st ds g inf nin cs2 A [] b ≡ true)
+rename_at-found zero st ds g inf nin fa A ar b cs e = absurd (grind (e))
+rename_at-found (suc k) st ds g inf nin fa A ar b cs e = elim (dec (sse.rrun (length g) fa st ds g inf nin cs A [] b)) [
+  | inl y ↦ (cs, y)
+  | inr n0 ↦
+    let F : Option (List ℕ) → Bool = λ o. elim o [ | some cs2 ↦ sse.rename_at k st ds g inf nin fa A ar b cs2 | none ↦ false ] in
+    let more : F (sse.next_at cs ar) ≡ true = grind (e, n0) in
+    elim (dec_opt (sse.next_at cs ar)) [
+      | inl c ↦ rename_at-found k st ds g inf nin fa A ar b c.0 (sym (ap F c.1) ∙ more)
+      | inr c ↦ absurd (grind (sym (ap F c) ∙ more))
+    ]
+]
+
+-- Where `rename` says yes, every value of `a` is one of `b`: `v` has values for the run's binders
+-- (`lrun-ok`) and the spine's (`spine-open`), and the right run holds it under them (`rrun-ok`, with
+-- `sbcheck-sound` for the body).
+pub rename-ok : (budget : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ)
+    → sse.rename budget st ds g a b ≡ true → WellFormed st → DeclsOk ds → DeclaredIn st ds → sse.subGo st ds g ρ a b
+rename-ok budget st ds g ρ a b e wf ok dc v vv ma =
+  let nb : ℕ = length (sm.peel (length g) g b).0 in
+  let F : Option (List sse.LInfo × ℕ × ℕ) → Bool = λ o. elim o [
+    | some r ↦ sse.rename_at budget st ds g (r.0 ++ sse.spine r.2 st ds g r.1) (length r.0) r.2 r.1
+        (replicate nb (length (r.0 ++ sse.spine r.2 st ds g r.1))) b []
+    | none ↦ false ] in
+  elim (dec_opt (sse.lrun (length g) st ds g [] a)) [
+    | inl y ↦
+      let r = y.0 in
+      let sp = sse.spine r.2 st ds g r.1 in
+      let inf = r.0 ++ sp in
+      let nin = length r.0 in
+      let found = rename_at-found budget st ds g inf nin r.2 r.1 (replicate nb (length inf)) b [] (sym (ap F y.1) ∙ e) in
+      let lr = lrun-ok st ds g ρ (length g) [] [] a r v y.1 tt ma in
+      let so = spine-open st ds g ρ r.2 lr.0 v r.1 lr.2 in
+      let σall = lr.0 ++ so.0 in
+      let iok : InfOk st ds σall inf = infok-app st ds lr.0 so.0 r.0 sp lr.1 so.1 in
+      let ln : length lr.0 ≡ nin = infok-len st ds lr.0 r.0 lr.1 in
+      let ls : length so.0 ≡ length sp = infok-len st ds so.0 sp so.1 in
+      let lt : length inf ≡ length σall = length-append r.0 sp ∙ grind (ln, ls) ∙ sym (length-append lr.0 so.0) in
+      let eq : σall ≡ lr.0 ++ (so.0 ++ []) = ap (λ t. lr.0 ++ t) (sym (app-nil-r so.0)) in
+      let er : length inf - nin ≡ length (so.0 ++ []) = grind (length-append r.0 sp, ls) ∙ ap length (sym (app-nil-r so.0)) in
+      let body : BodyOk st ds g ρ inf nin σall r.2 r.1 v = λ fb mp σb h eb mm.
+        sbcheck-sound st ds g ρ σb (length inf) mp σall wf ok dc lt mm r.2 fb lr.0 (sse.local_map nin mp) so.0 lr.0 [] (length inf - nin) r.1 h v
+          eb (lmap-maps nin lr.0 so.0 σb mp ln mm) eq er vv so.2 in
+      rrun-ok st ds g ρ inf nin σall r.2 r.1 v wf ok dc iok body (length g) found.0 [] [] b found.1 (maps-nil σall)
+    | inr n0 ↦ absurd (grind (sym (ap F n0) ∙ e))
+  ]
+
+-- ---- `search_open` keeps its promise
+
+pub rename-step-ok : (budget : ℕ) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ) (v : gsets-Verdict) (s : List Node)
+    → Keeps_open ds g ρ a b (v, s)
+    → Keeps_open ds g ρ a b (sse.go_on v s (λ s2. (cond (sse.rename budget s2 ds g a b) (Yes []) GaveUp, s2)))
+rename-step-ok budget ds g ρ a b GaveUp s k = elim (dec (sse.rename budget s ds g a b)) [
+  | inl y ↦
+    subst (λ c. Keeps_open ds g ρ a b (cond c (Yes []) GaveUp, s)) (sym y) (λ wf ok dc ui. rename-ok budget s ds g ρ a b y wf ok dc)
+  | inr n0 ↦ subst (λ c. Keeps_open ds g ρ a b (cond c (Yes []) GaveUp, s)) (sym n0) (gave_up-open ds g ρ a b s)
+]
+rename-step-ok budget ds g ρ a b v s k = k

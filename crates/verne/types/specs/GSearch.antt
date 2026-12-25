@@ -22,7 +22,7 @@
 -- The classes (strategies/reach-for-the-class-hierarchy.md): the choice vector is a context read
 -- only (a Reader, passed down); a try's state is `CSt`, the trail and the scratch store, a facts `St`
 -- whose lists go by `each`; a new node is put into the store part alone (`zoom` through `store_lens`).
-from Prim.Native.Nat use ℕ, suc, zero
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
 from RattleGenerated.Prelude use ⊤
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length, replicate
@@ -303,9 +303,10 @@ verdict_open st ds g ρ a b GaveUp = ⊤
 -- binder's value is the ∀ binder. The left run's binders, with closed bounds, are kept as they are
 -- (`lrun`, their facts innermost first); each right binder takes one of them, by a choice vector
 -- (`rrun`), whose bounds hold the left one's; and the right body holds the left body with each right
--- binder read as its left one (`bcheck`, `mp`: right `BVar k` ↦ left `BVar mp[k]`). An `App`'s
--- parameters must be equal (`eqc`), as invariance needs. An inner `UnionAll`, or a closed part against
--- an open one, gives up.
+-- binder read as its left one (`bcheck`, `mp`: right `BVar k` ↦ left `BVar i` where `mp[k]` is `suc i`; 0
+-- maps it to none). An `App`'s parameters must be equal (`eqc`), as invariance needs. A closed part
+-- against an open one gives up, and so does an inner `UnionAll`, except along the left body's spine
+-- (#1625, below).
 
 -- A closed node's handle.
 abbrev pub closed_node : gstore-GNode → Option ℕ
@@ -352,9 +353,9 @@ all2 E [] [] = true
 all2 E (x ∷ xs) (y ∷ ys) = E x y && all2 E xs ys
 all2 E xs ys = false
 
--- A right binder read as its left one.
+-- A right binder read as its left one: the map holds `suc i` for left binder `i`, and 0 for none.
 abbrev pub same_var : List ℕ → ℕ → ℕ → Bool
-same_var mp i k = elim (get_elem? mp k) [ | some j ↦ eqb j i | none ↦ false ]
+same_var mp i k = elim (get_elem? mp k) [ | some j ↦ eqb j (suc i) | none ↦ false ]
 
 -- Two nodes equal under the map, their parts by `E`: the same values whatever the left binders are.
 abbrev pub eq_node : (ℕ → ℕ → Bool) → List ℕ → gstore-GNode → gstore-GNode → Bool
@@ -429,34 +430,126 @@ takes st ds g inf i l u b = elim (get_elem? inf i) [
   | none ↦ false
 ]
 
--- The right run from node `n` at `h`, its next binder given the left binder `i` (`takes`); `R` for the
--- rest, given the map. At the body, `bcheck` against the left body `A` at fuel `fa`, in at most 4096
--- steps.
-abbrev pub rrun_node : (List ℕ → ℕ → Bool) → ℕ → ℕ → List Node → List Decl → List gstore-GNode → List LInfo → ℕ → ℕ
+-- ---- Inner ∀s along the left body's spine (#1625)
+
+-- Julia's `depth0` rule (subtype.c S:3090–3118) pushes, at each invariant depth, every ∀ before every
+-- ∃: an inner ∀ on the left that no invariant constructor encloses (its `depth0` is the ∃ binders') may
+-- be taken by a right binder, as a binder of the left run is (`(Tuple{AbstractVector{U} where U>:Integer}
+-- where T1) <: (Tuple{AbstractVector{S}} where S)`). Here the spine is the inner `UnionAll`s with closed
+-- bounds reached from the left body through tuple elements and such binders' bodies; a value of the
+-- tuple has a value of each binder of its own, so each right binder taking one is given that value. The
+-- spine's binders follow the left run's in the choices (`spine`, in order: a binder, then its body's,
+-- then a tuple's elements' in turn), and the bodies are compared by `sbcheck`, which opens each spine
+-- binder as it meets it: the map's left indices move up by one, and each right binder that chose it
+-- maps to it (`shift_map`).
+
+-- Each member's list, in turn.
+abbrev pub cat_map : {X : Type 0} → (ℕ → List X) → List ℕ → List X
+cat_map R [] = []
+cat_map R (x ∷ xs) = R x ++ cat_map R xs
+
+-- The spine binders' facts under node `n`, read at fuel `suc f`, those under its parts by `R`. A binder
+-- needs `f` above zero, for its bounds' values to be the closed types'.
+abbrev pub spine_node : (ℕ → List LInfo) → ℕ → List Node → List Decl → List gstore-GNode → gstore-GNode → List LInfo
+spine_node R (suc f) st ds g (All x l u b) = elim (linfo st ds g l u b) [ | some q ↦ q ∷ R b | none ↦ [] ]
+spine_node R f st ds g (GTuple xs) = cat_map R xs
+spine_node R f st ds g n = []
+
+-- The spine binders' facts under `h`, read at fuel `f`.
+abbrev pub spine : ℕ → List Node → List Decl → List gstore-GNode → ℕ → List LInfo
+spine zero st ds g h = []
+spine (suc f) st ds g h = elim (get_elem? g h) [ | some n ↦ spine_node (λ k. spine f st ds g k) f st ds g n | none ↦ [] ]
+
+-- The map at the start of the body: a right binder that chose left binder `m` of the run (`m < nin`) maps
+-- to it, one that chose a spine binder to none, until that binder is met.
+abbrev pub local_map : ℕ → List ℕ → List ℕ
+local_map nin [] = []
+local_map nin (m ∷ mg) = cond (ltb m nin) (suc m) 0 ∷ local_map nin mg
+
+-- The map under the spine binder at position `c` of the choices: a right binder that chose it maps to it
+-- (left index 0), the others' left indices move up by one (below `tot`, the choices' count, which no
+-- index reaches), and those with none keep none.
+abbrev pub shift_map : ℕ → ℕ → List ℕ → List ℕ → List ℕ
+shift_map tot c (m ∷ mg) (p ∷ mp) = cond (eqb m c) 1 (cond (ltb 0 p && ltb p tot) (suc p) 0) ∷ shift_map tot c mg mp
+shift_map tot c mg mp = []
+
+-- A tuple's elements.
+abbrev pub tuple_node : gstore-GNode → Option (List ℕ)
+tuple_node (GTuple ys) = some ys
+tuple_node n = none
+
+abbrev pub tuple_at : List gstore-GNode → ℕ → Option (List ℕ)
+tuple_at g h = elim (get_elem? g h) [ | some n ↦ tuple_node n | none ↦ none ]
+
+-- Tuple elements pairwise, by `R` given the map and how many spine binders are left from the element's
+-- first; `C` counts an element's.
+abbrev pub sb_list : (List ℕ → ℕ → ℕ → ℕ → Bool) → (ℕ → ℕ) → List ℕ → ℕ → List ℕ → List ℕ → Bool
+sb_list R C mp r [] [] = true
+sb_list R C mp r (x ∷ xs) (y ∷ ys) = R mp r x y && sb_list R C mp (r - C x) xs ys
+sb_list R C mp r xs ys = false
+
+-- Node `n` of the left side, with spine binders under it, below `y`: a spine binder opened (its body
+-- against `y`, the right side read at `suc fb` still), or a tuple against a tuple element by element; `R`
+-- for the parts, given the map, the spine binders left, the right fuel, and the handles.
+abbrev pub sb_node : (List ℕ → ℕ → ℕ → ℕ → ℕ → Bool) → (ℕ → ℕ) → List Node → List Decl → List gstore-GNode → ℕ → List ℕ
+    → List ℕ → ℕ → ℕ → ℕ → gstore-GNode → Bool
+sb_node R C st ds g tot mg mp r fb y (All x l u b) = elim (linfo st ds g l u b) [
+  | some q ↦ R (shift_map tot (tot - r) mg mp) (r - 1) (suc fb) b y
+  | none ↦ false
+]
+sb_node R C st ds g tot mg mp r fb y (GTuple xs) = elim (tuple_at g y) [
+  | some ys ↦ sb_list (λ mp2 r2 x2 y2. R mp2 r2 fb x2 y2) C mp r xs ys
+  | none ↦ false
+]
+sb_node R C st ds g tot mg mp r fb y n = false
+
+-- `x` below `y` with the spine binders under `x` opened, the left read at fuel `fa` and the right at
+-- `fb`: `tot` is the count of the run's and the spine's binders, `mg` each right binder's choice, `mp`
+-- the map here, and `r` how many spine binders are left from `x`'s first, so the next is at `tot - r`.
+-- Where `x` has none, `bcheck`.
+abbrev pub sbcheck : ℕ → ℕ → List Node → List Decl → List gstore-GNode → ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → Bool
+sbcheck zero fb st ds g tot mg mp r x y = false
+sbcheck (suc fa) zero st ds g tot mg mp r x y = false
+sbcheck (suc fa) (suc fb) st ds g tot mg mp r x y =
+  cond (eqb (length (spine (suc fa) st ds g x)) 0) (bcheck 4096 (suc fa) (suc fb) st ds g mp x y) (
+    elim (get_elem? g x) [
+      | some n ↦ sb_node (λ mp2 r2 fb2 x2 y2. sbcheck fa fb2 st ds g tot mg mp2 r2 x2 y2) (λ k. length (spine fa st ds g k)) st ds g tot mg mp r fb y n
+      | none ↦ false
+    ])
+
+-- ---- The right run
+
+-- The right run from node `n` at `h`, its next binder given the left binder or spine binder `i`
+-- (`takes`, `inf` the run's facts then the spine's, `nin` the run's count); `R` for the rest, given the
+-- choices so far. At the body, `sbcheck` against the left body `A` at fuel `fa`.
+abbrev pub rrun_node : (List ℕ → ℕ → Bool) → ℕ → ℕ → List Node → List Decl → List gstore-GNode → List LInfo → ℕ → ℕ → ℕ
     → List ℕ → ℕ → gstore-GNode → Bool
-rrun_node R zero fa st ds g inf i A mp h (All x l u b) = false
-rrun_node R (suc f) fa st ds g inf i A mp h (All x l u b) = takes st ds g inf i l u b && R (i ∷ mp) b
-rrun_node R f fa st ds g inf i A mp h n = bcheck 4096 fa (suc f) st ds g mp A h
+rrun_node R zero fa st ds g inf nin i A mp h (All x l u b) = false
+rrun_node R (suc f) fa st ds g inf nin i A mp h (All x l u b) = takes st ds g inf i l u b && R (i ∷ mp) b
+rrun_node R f fa st ds g inf nin i A mp h n = sbcheck fa (suc f) st ds g (length inf) mp (local_map nin mp) (length inf - nin) A h
 
 -- The right run from `h`, at fuel `f`, its binders given left binders by the choices `cs`, in order.
-abbrev pub rrun : ℕ → ℕ → List Node → List Decl → List gstore-GNode → List LInfo → List ℕ → ℕ → List ℕ → ℕ → Bool
-rrun zero fa st ds g inf cs A mp h = false
-rrun (suc f) fa st ds g inf cs A mp h = elim (get_elem? g h) [
-  | some n ↦ rrun_node (λ mp2 h2. rrun f fa st ds g inf (tail0 cs) A mp2 h2) f fa st ds g inf (head0 cs) A mp h n
+abbrev pub rrun : ℕ → ℕ → List Node → List Decl → List gstore-GNode → List LInfo → ℕ → List ℕ → ℕ → List ℕ → ℕ → Bool
+rrun zero fa st ds g inf nin cs A mp h = false
+rrun (suc f) fa st ds g inf nin cs A mp h = elim (get_elem? g h) [
+  | some n ↦ rrun_node (λ mp2 h2. rrun f fa st ds g inf nin (tail0 cs) A mp2 h2) f fa st ds g inf nin (head0 cs) A mp h n
   | none ↦ false
 ]
 
 -- Tries from the choices `cs`, at most `k`: each right binder takes one of the left ones, the choices
--- walked as `next_at` walks them over the arities `ar` (one per right binder, each the left run's length).
-abbrev pub rename_at : ℕ → List Node → List Decl → List gstore-GNode → List LInfo → ℕ → ℕ → List ℕ → ℕ → List ℕ → Bool
-rename_at zero st ds g inf fa A ar b cs = false
-rename_at (suc k) st ds g inf fa A ar b cs = rrun (length g) fa st ds g inf cs A [] b
-  || elim (next_at cs ar) [ | some cs2 ↦ rename_at k st ds g inf fa A ar b cs2 | none ↦ false ]
+-- walked as `next_at` walks them over the arities `ar` (one per right binder, each the length of `inf`).
+abbrev pub rename_at : ℕ → List Node → List Decl → List gstore-GNode → List LInfo → ℕ → ℕ → ℕ → List ℕ → ℕ → List ℕ → Bool
+rename_at zero st ds g inf nin fa A ar b cs = false
+rename_at (suc k) st ds g inf nin fa A ar b cs = rrun (length g) fa st ds g inf nin cs A [] b
+  || elim (next_at cs ar) [ | some cs2 ↦ rename_at k st ds g inf nin fa A ar b cs2 | none ↦ false ]
 
--- `a <: b` by renaming: the left run kept, each right binder given a left one, at most `budget` tries.
+-- `a <: b` by renaming: the left run kept, each right binder given one of its binders or one of the
+-- spine's, at most `budget` tries.
 abbrev pub rename : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → Bool
 rename budget st ds g a b = elim (lrun (length g) st ds g [] a) [
-  | some r ↦ rename_at budget st ds g r.0 r.2 r.1 (replicate (length (sm.peel (length g) g b).0) (length r.0)) b []
+  | some r ↦
+    let inf = r.0 ++ spine r.2 st ds g r.1 in
+    rename_at budget st ds g inf (length r.0) r.2 r.1 (replicate (length (sm.peel (length g) g b).0) (length inf)) b []
   | none ↦ false
 ]
 
