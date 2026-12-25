@@ -1,0 +1,255 @@
+diff --git a/crates/verne/lower/driver/src/main.rt b/crates/verne/lower/driver/src/main.rt
+index 2c519319..56106e83 100644
+--- a/crates/verne/lower/driver/src/main.rt
++++ b/crates/verne/lower/driver/src/main.rt
+@@ -3,7 +3,7 @@
+ 
+ use driver_outcome::{put_outcome, put_printed};
+ use driver::{hex_text, hex_word, lines, put_hex_bytes, read_all, words, write_all};
+-use base::values::Outcome;
++use base::values::{Outcome, Value};
+ use eval::process::{Event, Stream};
+ use lower::run::{run_program, run_program_by, Ended};
+ use eval::eval_ir::Root;
+@@ -12,7 +12,7 @@ use lower::scopes::{resolve, Error};
+ use lower::{desugar_first, Core};
+ use lower::run::{all_names, lower_stmt_warns, names, run_one, Step};
+ use ast::{copy_expr, fold, spine, Expr};
+-use ir::CodeInfo;
++use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
+ use show::{Show, Text};
+ use syntax::parser::same_head;
+ use syntax::tree::Head;
+@@ -144,6 +144,18 @@ fn respond(src: &[u8]) -> Vec<u8> {
+                     None => out.extend_from_slice(b"none"),
+                 }
+             }
++        } else if op == b"antt" {
++            // `antt t`: `ir t`, with each method's body as an AnTT term, a `CodeInfo` of `Rattle.ir.specs`; in hex.
++            let text = hex_text(&line[w[1].0..w[1].1]);
++            let (all, _) = parse_validated(limits::difftest().parse_depth, &text);
++            match ast::to_expr(&text, &all) {
++                Some(x) => {
++                    let mut t = Text::new();
++                    put_antt(x, &mut t);
++                    put_hex_bytes(&mut out, t.bytes());
++                }
++                None => out.extend_from_slice(b"none"),
++            }
+         } else if op == b"premises" {
+             // `premises t`: the program `t` (in hex) run as `run` runs it, then the load checks of
+             // `sub_env`'s store premises on the store and declarations it leaves (#1313): `ok`, or the
+@@ -306,6 +318,213 @@ fn put_ir(top: Expr, t: &mut Text) {
+     }
+ }
+ 
++/// Bytes, as AnTT writes them.
++fn antt_bytes(n: &[u8], t: &mut Text) {
++    t.push(b"bytes \"");
++    t.push(n);
++    t.push(b"\"");
++}
++
++fn antt_module(m: &Module, t: &mut Text) {
++    match m {
++        Module::Main => t.push(b"main"),
++        Module::Base => t.push(b"base"),
++        Module::Core => t.push(b"core"),
++    }
++}
++
++/// An operand, as an AnTT term.
++fn antt_operand(x: &Operand, t: &mut Text) {
++    match x {
++        Operand::Slot(s) => {
++            t.push(b"slot ");
++            t.push_decimal(*s as u64);
++        }
++        Operand::Ssa(j) => {
++            t.push(b"ssa ");
++            t.push_decimal(*j as u64);
++        }
++        Operand::Global(m, n) => {
++            t.push(b"global ");
++            antt_module(m, t);
++            t.push(b" (");
++            antt_bytes(n, t);
++            t.push(b")");
++        }
++        Operand::Literal(v) => match v {
++            Value::Int(w) => {
++                t.push(b"literal (int ");
++                t.push_decimal(*w);
++                t.push(b")");
++            }
++            Value::Nothing => t.push(b"literal nothing"),
++            other => {
++                t.push(b"literal OTHER ");
++                other.show(t);
++            }
++        },
++    }
++}
++
++fn antt_operands(xs: &[Operand], t: &mut Text) {
++    t.push(b"[ ");
++    let mut first = true;
++    for x in xs {
++        if !first {
++            t.push(b", ");
++        }
++        first = false;
++        antt_operand(x, t);
++    }
++    t.push(b" ]");
++}
++
++/// A statement, as an AnTT term.
++fn antt_stmt(s: &Stmt, t: &mut Text) {
++    match s {
++        Stmt::Call(xs) => {
++            t.push(b"call ");
++            antt_operands(xs, t);
++        }
++        Stmt::Atom(x) => {
++            t.push(b"atom (");
++            antt_operand(x, t);
++            t.push(b")");
++        }
++        Stmt::Assign(to, r) => {
++            t.push(b"assign (");
++            match to {
++                Target::ToSlot(k) => {
++                    t.push(b"to_slot ");
++                    t.push_decimal(*k as u64);
++                }
++                Target::ToGlobal(m, n) => {
++                    t.push(b"to_global ");
++                    antt_module(m, t);
++                    t.push(b" (");
++                    antt_bytes(n, t);
++                    t.push(b")");
++                }
++            }
++            t.push(b") (");
++            match r {
++                Rhs::Call(xs) => {
++                    t.push(b"rhs_call ");
++                    antt_operands(xs, t);
++                }
++                Rhs::Atom(x) => {
++                    t.push(b"rhs_atom (");
++                    antt_operand(x, t);
++                    t.push(b")");
++                }
++            }
++            t.push(b")");
++        }
++        Stmt::Goto(l) => {
++            t.push(b"goto ");
++            t.push_decimal(*l as u64);
++        }
++        Stmt::GotoIfNot(c, l) => {
++            t.push(b"gotoifnot (");
++            antt_operand(c, t);
++            t.push(b") ");
++            t.push_decimal(*l as u64);
++        }
++        Stmt::Ret(x) => {
++            t.push(b"ret (");
++            antt_operand(x, t);
++            t.push(b")");
++        }
++        Stmt::Unreachable => t.push(b"unreachable"),
++        Stmt::Newvar(k) => {
++            t.push(b"newvar ");
++            t.push_decimal(*k as u64);
++        }
++        Stmt::Isdefined(k) => {
++            t.push(b"isdefined ");
++            t.push_decimal(*k as u64);
++        }
++        other => {
++            t.push(b"OTHER ");
++            other.show(t);
++        }
++    }
++}
++
++/// Lowered code, as an AnTT term: a `CodeInfo` of `Rattle.ir.specs`.
++fn antt_code(ci: &CodeInfo, t: &mut Text) {
++    t.push(b"record { code = [\n");
++    for s in &ci.code {
++        t.push(b"    ");
++        antt_stmt(s, t);
++        t.push(b",\n");
++    }
++    t.push(b"  ]; slotnames = [ ");
++    let mut first = true;
++    for n in &ci.slotnames {
++        if !first {
++            t.push(b", ");
++        }
++        first = false;
++        antt_bytes(n, t);
++    }
++    t.push(b" ]; nargs = ");
++    t.push_decimal(ci.nargs as u64);
++    t.push(if ci.isva { b"; isva = true; site = " as &[u8] } else { b"; isva = false; site = " as &[u8] });
++    match &ci.site {
++        Some(k) => {
++            t.push(b"some ");
++            t.push_decimal(*k as u64);
++        }
++        None => t.push(b"none"),
++    }
++    t.push(b" }\n");
++}
++
++/// `put_ir`, with the bodies as AnTT terms: each top-level statement lowered as `run_one` lowers it, then run.
++fn put_antt(top: Expr, t: &mut Text) {
++    let mut p = eval::process::start();
++    for e in top_stmts(top) {
++        let known = names(&p.globals);
++        let others = all_names(&p.globals);
++        let k = match &p.bodies {
++            Some(b) => b.len(),
++            None => 0,
++        };
++        let (res, fresh, _, _, _) = lower_stmt_warns(&known, &others, &p.naming, k, copy_expr(&e));
++        match res {
++            Ok(ci) => {
++                t.push(b"-- top\n");
++                antt_code(&ci, t);
++                let mut j = k;
++                for b in &fresh {
++                    t.push(b"-- body ");
++                    t.push_decimal(j as u64);
++                    t.push(b"\n");
++                    antt_code(b, t);
++                    j += 1;
++                }
++            }
++            Err(_) => {
++                t.push(b"error\n");
++                return;
++            }
++        }
++        match run_one(Root::Recursion, limits::difftest().fuel, e, p) {
++            Step::GoOn(v, q) => {
++                t.push(b"-- value ");
++                v.show(t);
++                t.push(b"\n");
++                p = q;
++            }
++            Step::Stop(_, _) => {
++                t.push(b"-- stopped\n");
++                return;
++            }
++        }
++    }
++}
++
+ fn drive() -> u8 {
+     let Some(src) = read_all() else {
+         return 1

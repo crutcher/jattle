@@ -25,8 +25,8 @@ all builtins (none throws `exhausted` or `stack_overflow`): 150 to 250 lines. Se
 
 ## Where it stands
 
-13:24 UTC. **Everything in this table is proved, with no open lemma,** and Bazel accepts it (13:14: `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`; since then `Callees` is new, and `StandIn` holds both ways: checked without Bazel, whose verdict is running).
-The verdict on trees or data is written: [TREES-OR-DATA.md](TREES-OR-DATA.md). The red team is at work.
+13:33 UTC. **Everything in this table is proved, with no open lemma,** and Bazel accepts it (13:30, commit `a523b214`): `bazel build //crates/verne/eval //crates/verne/lower //crates/verne/cli //crates/verne/cli/verne`.
+The verdict on trees or data is written: [TREES-OR-DATA.md](TREES-OR-DATA.md). Two tools that made the pace possible are in [tools/](tools/). The red team is at work.
 
 | File | What it says |
 |---|---|
