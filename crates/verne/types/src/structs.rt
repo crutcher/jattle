@@ -1,0 +1,291 @@
+//! Declared type names and their instances (#1237, layer 1): what `struct P{T<:B} <: S … end` declares,
+//! and `P{X…}` made as Julia's `jl_apply_type` makes it for a concrete type name (`inst_datatype_inner`,
+//! jltypes.c): the instance that exists, so the first spelling wins; else the first parameter outside its
+//! bounds (Julia's `TypeError`); else a new declaration, whose supertype and field types are the type
+//! name's templates with the parameters put in (`inst_type_w_`, which is `gsettle::subst_g`).
+//!
+//! A type name's templates live in the open store, over its parameters as its wrapper binds them:
+//! parameter `i` of `n` is `BVar(n - 1 - i)`, the last innermost, as `templates`' builtin ones are. So
+//! putting the parameters in is `subst_g` once for each, the last first. A declared type name `k` is the
+//! wrapper `TYPENAME_COUNT + k`, after the builtin type names, in the instance's declaration.
+
+use crate::builtins::{NO_SUPER, TYPENAME_COUNT, TYPEOFBOTTOM};
+use crate::build_ids::MODULE_MAIN;
+use crate::flags::decl_abstract;
+use crate::gsettle::subst_g;
+use crate::gstore::{put_g, GNode};
+use crate::instances::{first_misfit, instance_of};
+use crate::premises::{params_all, wrap_free};
+use crate::show::braced;
+use crate::templates::{canonical, Instance};
+use crate::{intern, nominal_le, Decl, Node, Param, NO_WRAPPER};
+
+ghost { use Rattle.types.specs.Structs as ssr };
+ghost { use Rattle.types.specs.Templates as stp };
+ghost { use Rattle.types.specs.GStore as sgst };
+ghost { from native.List use drop };
+
+/// A declared type name (#1237): its name; its parameters' names and closed bounds (lower, upper, as
+/// Stage A handles); its supertype's template and each field's, as open-store handles over the
+/// parameters; its fields' names; and whether it is mutable.
+#[derive(Drop)]
+pub struct TypeName {
+    pub name: Vec<u8>,
+    pub vars: Vec<Vec<u8>>,
+    pub bounds: Vec<(u32, u32)>,
+    pub sup: u32,
+    pub mutable: bool,
+    pub fields: Vec<Vec<u8>>,
+    pub ftypes: Vec<u32>,
+}
+
+/// Declared type name `k`'s wrapper, `TYPENAME_COUNT + k` (`ssr.wrapper_of`); none from `NO_WRAPPER` on.
+pub fn wrapper_of(k: usize) -> Option<u32>
+    ensures { result ≡ ssr.wrapper_of k }
+{
+    if k < NO_WRAPPER as usize - TYPENAME_COUNT {
+        Some((TYPENAME_COUNT + k) as u32)
+    } else {
+        None
+    }
+}
+
+/// The parameters made canonical (`stp.canon_from store [] ps`): a type a `Nominal` holds is its
+/// declaration; any other type is refused (#1350).
+fn canon_all(store: &[Node], ps: &[Param]) -> Option<Vec<Param>>
+    ensures { result ≡ stp.canon_from store.now [] ps.now }
+{
+    let mut cs: Vec<Param> = Vec::new();
+    let mut i: usize = 0;
+    while i < ps.len() {
+        match canonical(store, &ps[i]) {
+            Some(p) => cs.push(p),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(cs)
+}
+
+/// A canonical parameter as the value `subst_g` puts in (`ssr.hole`): a declared type, at a `Closed` node
+/// of its `Nominal`; a value is refused for now.
+fn hole(store: &mut Vec<Node>, g: &mut Vec<GNode>, p: &Param) -> Option<u32>
+    ensures { (sgst.as_step result, (store.new, g.new)) ≡ ssr.hole p.now (store.old, g.old) }
+{
+    match p {
+        Param::Declared(d) => {
+            let a = intern(store, Node::Nominal(*d));
+            if a < 4294967296 {
+                put_g(g, GNode::Closed(a as u32))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Each parameter's hole, in order (`ssr.holes_from [] cs`).
+fn holes(store: &mut Vec<Node>, g: &mut Vec<GNode>, cs: &[Param]) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, (store.new, g.new)) ≡ ssr.holes_from [] cs.now (store.old, g.old) }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < cs.len() {
+        match hole(store, g, &cs[i]) {
+            Some(u) => out.push(u),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// The Stage A handle a `Closed` node holds (`ssr.closed_at`).
+fn closed_at(g: &[GNode], h: u32) -> Option<u32>
+    ensures { sgst.as_step result ≡ ssr.closed_at g.now h }
+{
+    let i = h as usize;
+    if i < g.len() {
+        match &g[i] {
+            GNode::Closed(a) => Some(*a),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Template `h` with holes `j - 1` down to 0 put in for its variables, one `subst_g` each, the innermost
+/// first; then the Stage A type it closed to (`ssr.close_from`). Refused when a substitution doesn't
+/// settle or the result isn't closed.
+fn close_from(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], us: &[u32], j: usize, h: u32)
+    -> Option<u32>
+    ensures { (sgst.as_step result, (store.new, ds.new, g.new)) ≡ ssr.close_from fi supers.now us.now j h (store.old, ds.old, g.old) }
+{
+    if j == 0 {
+        return closed_at(g, h);
+    }
+    let u = if j - 1 < us.len() { us[j - 1] } else { 0 };
+    let tv: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    match subst_g(fi, store, ds, g, supers, &tv, u, h) {
+        Ok(h2) => close_from(fi, store, ds, g, supers, us, j - 1, h2),
+        Err(_) => None,
+    }
+}
+
+/// Each field's template closed at the holes (`ssr.close_each … [] ts`).
+fn close_each(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], us: &[u32], ts: &[u32])
+    -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, (store.new, ds.new, g.new)) ≡ ssr.close_each fi supers.now us.now [] ts.now (store.old, ds.old, g.old) }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < ts.len() {
+        match close_from(fi, store, ds, g, supers, us, us.len(), ts[i]) {
+            Some(a) => out.push(a),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// The supertype a closed handle names (`ssr.sup_decl`): `NO_SUPER` for `Any`, a declaration's index for
+/// a `Nominal`; none for anything else.
+fn sup_decl(store: &[Node], a: u32) -> Option<u32>
+    ensures { result ≡ ssr.sup_decl store.now a }
+{
+    let i = a as usize;
+    if i < store.len() {
+        match &store[i] {
+            Node::Any => Some(NO_SUPER),
+            Node::Nominal(d) => Some(*d),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// What the store premises ask of a supertype `sup` for wrapper `w` (`stp.sup_ok`): none, or a declared
+/// abstract type off `TypeofBottom` with no instance of `w` above it.
+fn sup_fits(ds: &[Decl], w: u32, sup: u32) -> bool
+    ensures { result ≡ stp.sup_ok ds.now w sup }
+{
+    if sup == NO_SUPER {
+        return true;
+    }
+    if sup as usize >= ds.len() {
+        return false;
+    }
+    decl_abstract(ds, sup) & !nominal_le(ds, sup, TYPEOFBOTTOM) & wrap_free(ds.len(), ds, w, sup)
+}
+
+/// Names, copied (the fields').
+fn copy_names(fs: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ fs.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for f in fs {
+        out.push(f.clone());
+    }
+    out
+}
+
+/// The new instance's declaration (`ssr.struct_decl`): named as Julia prints it, `P{Int64}`.
+fn struct_decl(store: &[Node], ds: &[Decl], tn: &TypeName, w: u32, cs: Vec<Param>, sup: u32, fts: Vec<u32>) -> Decl
+    ensures { result ≡ ssr.struct_decl store.now ds.now tn.now w cs sup fts }
+{
+    let mut name = tn.name.clone();
+    braced(store, ds, &cs, cs.len(), &mut name);
+    Decl { name, sup, flags: if tn.mutable { 4 } else { 0 }, size: 0, fields: copy_names(&tn.fields), ftypes: fts, wrapper: w, params: cs, name_module: MODULE_MAIN, name_init: false }
+}
+
+/// The new declaration appended, when the premises allow it (`ssr.push_struct`), as `templates`'
+/// `push_inst` checks them: no twin, canonical parameters, a type name, a fitting supertype, a 32-bit
+/// number.
+fn push_struct(store: &[Node], ds: &mut Vec<Decl>, tn: &TypeName, w: u32, cs: Vec<Param>, sup: u32, fts: Vec<u32>) -> Instance
+    ensures { (result, ds.new) ≡ ssr.push_struct store.now ds.old tn.now w cs sup fts }
+{
+    let d = ds.len();
+    if d >= 4294967296 {
+        return Instance::Unmade;
+    }
+    if instance_of(store, ds, w, &cs).is_some() {
+        return Instance::Unmade;
+    }
+    if !params_all(store, ds, &cs) {
+        return Instance::Unmade;
+    }
+    if w == NO_WRAPPER {
+        return Instance::Unmade;
+    }
+    if !sup_fits(ds, w, sup) {
+        return Instance::Unmade;
+    }
+    let dc = struct_decl(store, ds, tn, w, cs, sup, fts);
+    ds.push(dc);
+    Instance::Found(d as u32)
+}
+
+/// No instance yet, and the parameters fit (`ssr.make_struct`): the holes, the supertype, the field
+/// types, then the new declaration.
+fn make_struct(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], tn: &TypeName, w: u32,
+    cs: Vec<Param>) -> Instance
+    ensures { (result, (store.new, ds.new, g.new)) ≡ ssr.make_struct fi supers.now tn.now w cs (store.old, ds.old, g.old) }
+{
+    let Some(us) = holes(store, g, &cs) else {
+        return Instance::Unmade;
+    };
+    let Some(a) = close_from(fi, store, ds, g, supers, &us, us.len(), tn.sup) else {
+        return Instance::Unmade;
+    };
+    let Some(sup) = sup_decl(store, a) else {
+        return Instance::Unmade;
+    };
+    let Some(fts) = close_each(fi, store, ds, g, supers, &us, &tn.ftypes) else {
+        return Instance::Unmade;
+    };
+    push_struct(store, ds, tn, w, cs, sup, fts)
+}
+
+/// Declared type name `k`'s instance with parameters `ps`, as Julia's `apply_type` makes it
+/// (`ssr.instantiate_struct`): the one that exists (`instance_of`, so the first spelling wins); else the
+/// first parameter outside its bounds (`Misfit`, Julia's `TypeError: in P, in T, expected T<:B, got …`);
+/// else a new declaration (`make_struct`). `Unmade` for what it can't make yet: another number of
+/// parameters than the type name's (Julia's partial application, or its "too many parameters" error), a
+/// parameter that isn't canonical or is a value, a template that doesn't close (one that names a declared
+/// type name, itself included, as `app_g` declines those), a supertype that isn't an abstract type.
+/// `fi` is `subst_g`'s fuel for `templates::instantiate`, and `supers` `builtin_supers`' result.
+pub fn instantiate_struct(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], names: &[TypeName],
+    k: usize, ps: &[Param]) -> Instance
+    ensures { (result, (store.new, ds.new, g.new)) ≡ ssr.instantiate_struct fi supers.now names.now k ps.now (store.old, ds.old, g.old) }
+{
+    if k >= names.len() {
+        return Instance::Unmade;
+    }
+    let Some(w) = wrapper_of(k) else {
+        return Instance::Unmade;
+    };
+    let tn = &names[k];
+    if (ps.len() != tn.vars.len()) | (ps.len() != tn.bounds.len()) {
+        return Instance::Unmade;
+    }
+    let Some(cs) = canon_all(store, ps) else {
+        return Instance::Unmade;
+    };
+    if let Some(d) = instance_of(store, ds, w, &cs) {
+        if d < 4294967296 {
+            return Instance::Found(d as u32);
+        }
+        return Instance::Unmade;
+    }
+    if let Some(i) = first_misfit(store, ds, &tn.bounds, &cs) {
+        return Instance::Misfit(i);
+    }
+    make_struct(fi, store, ds, g, supers, tn, w, cs)
+}
+
+#[cfg(test)]
+mod tests;
