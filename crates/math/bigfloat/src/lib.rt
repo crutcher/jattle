@@ -474,6 +474,115 @@ impl BigFloat {
         BigFloat::ratio(precision, mode, negative, digits, &power, width, 0)
     }
 
+    /// The decimal `± digits × 10^exponent`, rounded to `precision` bits by `mode`
+    /// (`specs.decimal_value`), at any exponent up to 2^62 (#253): exactly up to `DECIMAL_LIMIT`, as
+    /// `from_decimal`, and past it by Ziv's strategy, MPFR's way: bounds on the power of ten at a
+    /// working precision, which is doubled until they decide the rounding (`ziv_decimal`). `None` when
+    /// `fuel` rounds don't decide it, or past an exponent of 2^62 (where every value has left MPFR's
+    /// range), never a wrong digit.
+    pub fn from_decimal_ziv(negative: bool, digits: &Nat, exponent: i128, precision: u64, mode: Mode, fuel: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures sound { (v : specs.Mp) → result ≡ Some v → v ≡ mp precision (specs.decimal_value mode precision negative digits.now exponent) }
+        ensures exact {
+            (ltb_ℤ exponent (neg_ℤ types.DECIMAL_LIMIT) ≡ false) × (ltb_ℤ types.DECIMAL_LIMIT exponent ≡ false)
+              → result ≡ Some (mp precision (specs.decimal_value mode precision negative digits.now exponent))
+        }
+    {
+        if digits.is_zero() {
+            return Some(BigFloat::zero(precision, negative));
+        }
+        if (-(DECIMAL_LIMIT as i128) <= exponent) & (exponent <= DECIMAL_LIMIT as i128) {
+            return Some(BigFloat::from_decimal(negative, digits, exponent as i64, precision, mode));
+        }
+        if (exponent < -(1i128 << 62)) | (exponent > (1i128 << 62)) {
+            return None;
+        }
+        // The bounds on 10^|e| lose about one bit a squaring, and below 1 the quotient has the digits'
+        // width and `precision` bits more: start past both.
+        let length = digits.bit_length();
+        if length >= (1u128 << 64) {
+            return None;
+        }
+        let start = precision as u128 + length + 96;
+        if start >= (1u128 << 31) {
+            return None;
+        }
+        let mut w = start as u64;
+        let mut left = fuel;
+        while left > 0 {
+            left -= 1;
+            match BigFloat::ziv_decimal(negative, digits, exponent, precision, mode, w) {
+                Some(x) => {
+                    return Some(x);
+                }
+                None => {}
+            }
+            if w >= (1u64 << 31) {
+                return None;
+            }
+            w = 2 * w;
+        }
+        None
+    }
+
+    /// One round of Ziv's strategy for `± d × 10^e`, `d > 0`, at the working precision `w`
+    /// (`proofs/Ziv.antt`): `None` when the bounds on `10^|e|` don't decide the rounding.
+    /// - Above 1, `d × 10^e` lies between `d·lo` and `d·hi` at 2^kk. When the quotient `q` of `d·lo`
+    ///   at 2^s, `precision + 1` bits, has a remainder and `d·hi` stays below `q + 1`, the value lies
+    ///   strictly inside `q`'s unit, and rounds as `2q + 1` at 2^(kk + s - 1) (`ziv-sticky`).
+    /// - Below 1, the spec is `ratio_value`'s quotient of `d·2^K` by `10^-e`, `K = precision + 2 +
+    ///   width 10^-e`, with a sticky bit. When `lo` and `hi` have one width, `10^-e` has it plus `kk`
+    ///   (`width-between`); when the quotient by `hi` has a remainder and stays below `lo`'s, it is the
+    ///   spec's, with a remainder (`div-strict`).
+    fn ziv_decimal(negative: bool, d: &Nat, e: i128, precision: u64, mode: Mode, w: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        requires sizes { (0 < d.now) × (1 ≤ w) × (w < 2 ^ 32) }
+        requires bounded { (ltb_ℤ e (neg_ℤ (pos (2 ^ 62))) ≡ false) × (ltb_ℤ (pos (2 ^ 62)) e ≡ false) }
+        ensures { (v : specs.Mp) → result ≡ Some v → v ≡ mp precision (specs.decimal_value mode precision negative d.now e) }
+    {
+        let (lo, hi, kk) = pow10_bounds(e.unsigned_abs() as u64, w);
+        let one = Nat::from_u64(1);
+        if e >= 0 {
+            let ml = d.mul(&lo);
+            let mh = d.mul(&hi);
+            let wl = ml.bit_length();
+            if (wl < precision as u128 + 2) | (wl >= (1u128 << 64)) {
+                return None;
+            }
+            let s = (wl - precision as u128 - 1) as u64;
+            let q = ml.shr(s);
+            if ml.low_bits(s).is_zero() {
+                return None;
+            }
+            if !mh.less(&q.add(&one).shl(s)) {
+                return None;
+            }
+            if q.bit_length() < precision as u128 + 1 {
+                return None;
+            }
+            let n = q.mul_small_add(2, 1);
+            return Some(BigFloat::from_exact(precision, mode, negative, &n, (kk + s as u128) as i128 - 1));
+        }
+        if lo.is_zero() {
+            return None;
+        }
+        let wlo = lo.bit_length();
+        if (wlo != hi.bit_length()) | (wlo >= (1u128 << 40)) {
+            return None;
+        }
+        let r = precision as u128 + 2 + wlo;
+        let big = d.shl(r as u64);
+        let (q, rem) = big.divrem(&hi);
+        if rem.is_zero() {
+            return None;
+        }
+        if !big.less(&q.add(&one).mul(&lo)) {
+            return None;
+        }
+        let n = q.mul_small_add(2, 1);
+        Some(BigFloat::from_exact(precision, mode, negative, &n, -((r + kk) as i128) - 1))
+    }
+
     /// The order of two finite magnitudes (`specs.abs_cmp`, `mag_cmp` at their last bits): by MPFR
     /// exponent first, since a mantissa has exactly its precision's bits; at one exponent, by the
     /// mantissas aligned.
@@ -747,6 +856,40 @@ impl BigFloat {
         let least = Nat::from_u64(1).shl(precision - 1);
         BigFloat { precision, class: Class::Finite, negative, mantissa: least, exponent: EMIN as i64 }
     }
+}
+
+/// Bounds on `10^e` kept to about `w` bits, for Ziv's strategy (#253): `(lo, hi, k)` with
+/// `lo·2^k ≤ 10^e ≤ hi·2^k`. By squaring from the top bit of `e` (times 10 for a one), the lower
+/// bound rounded down and the upper rounded up to `w` bits after each step (`proofs/Ziv.antt`). How
+/// close they stay isn't claimed: `ziv_decimal` checks it.
+fn pow10_bounds(e: u64, w: u64) -> (Nat, Nat, u128)
+    requires { (1 ≤ w) × (w < 2 ^ 32) }
+    ensures low { result.0 * 2 ^ result.2 ≤ 10 ^ e }
+    ensures high { 10 ^ e ≤ result.1 * 2 ^ result.2 }
+    ensures fits { (result.0 ≤ result.1) × (result.1 < 2 ^ (w + 1)) × (result.2 < 2 ^ 97) }
+{
+    let mut lo = Nat::from_u64(1);
+    let mut hi = Nat::from_u64(1);
+    let mut k: u128 = 0;
+    let mut i: u64 = 64;
+    while i > 0 {
+        i -= 1;
+        let f = if (e >> (i as u32)) % 2 == 1 { 10 } else { 1 };
+        let l2 = lo.mul(&lo).mul_small_add(f, 0);
+        let h2 = hi.mul(&hi).mul_small_add(f, 0);
+        let wh = h2.bit_length();
+        if wh > w as u128 {
+            let s = (wh - w as u128) as u64;
+            lo = l2.shr(s);
+            hi = h2.round_at(s, Rounding::AwayFromZero);
+            k = 2 * k + s as u128;
+        } else {
+            lo = l2;
+            hi = h2;
+            k = 2 * k;
+        }
+    }
+    (lo, hi, k)
 }
 
 /// Whether `n` is a power of two: its lowest one is its top bit.

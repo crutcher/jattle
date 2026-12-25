@@ -1,7 +1,7 @@
 //! bigfloat's tests (#1189): arithmetic that is exact, rounding in each mode, and the special values,
 //! as MPFR gives them.
 
-use super::{BigFloat, Mode};
+use super::{BigFloat, Class, Mode};
 use bigint::BigInt;
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use nat::Nat;
@@ -17,6 +17,22 @@ fn dec(negative: bool, digits: u64, exponent: i64) -> BigFloat {
         return BigFloat::nan(53);
     }
     BigFloat::from_decimal(negative, &Nat::from_u64(digits), exponent, 53, Mode::Nearest)
+}
+
+/// `digits · 10^exponent` at 53 bits by Ziv's strategy (#253), NaN for `None`.
+fn ziv(digits: &Nat, exponent: i128, mode: Mode) -> BigFloat {
+    match BigFloat::from_decimal_ziv(false, digits, exponent, 53, mode, 8) {
+        Some(x) => x,
+        None => BigFloat::nan(53),
+    }
+}
+
+/// `digits · 10^exponent` at 53 bits, exactly (`from_decimal`, inside `DECIMAL_LIMIT`).
+fn exact(digits: &Nat, exponent: i64, mode: Mode) -> BigFloat {
+    if exponent < -super::DECIMAL_LIMIT || exponent > super::DECIMAL_LIMIT {
+        return BigFloat::nan(53);
+    }
+    BigFloat::from_decimal(false, digits, exponent, 53, mode)
 }
 
 /// `x` rounded to an integer in `mode`, if it is finite.
@@ -97,6 +113,37 @@ fn special_values() -> u8
         let (z, nz) = (BigFloat::zero(53, false), BigFloat::zero(53, true));
         expect_that_pure!(log, nz.eq(&z), eq(true));
         expect_that_pure!(log, nz.total_cmp(&z), eq(-1));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn decimals_past_the_limit() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // Past DECIMAL_LIMIT, Ziv's strategy gives what the exact path gives for the same number written
+        // with its exponent inside the limit, in each mode.
+        let ten = Nat::from_u64(10);
+        let d = Nat::from_u64(123456789);
+        let modes = [Mode::Nearest, Mode::ToZero, Mode::FromZero, Mode::Up, Mode::Down];
+        for &m in &modes {
+            expect_that_pure!(log, ziv(&Nat::from_u64(1), 30001, m).eq(&exact(&ten, 30000, m)), eq(true));
+            expect_that_pure!(log, ziv(&ten, -30001, m).eq(&exact(&Nat::from_u64(1), -30000, m)), eq(true));
+            expect_that_pure!(log, ziv(&d, 31234, m).eq(&exact(&d.mul(&ten.pow(1234)), 30000, m)), eq(true));
+            expect_that_pure!(log, ziv(&d.mul(&ten.pow(77)), -30077, m).eq(&exact(&d, -30000, m)), eq(true));
+        }
+        // Past MPFR's range: an infinity, or zero to nearest; and inside it, a finite value.
+        let one = Nat::from_u64(1);
+        expect_that_pure!(log, ziv(&one, 2000000000000000000, Mode::Nearest).eq(&BigFloat::inf(53, false)), eq(true));
+        expect_that_pure!(log, matches!(ziv(&one, -2000000000000000000, Mode::Nearest).class(), Class::Zero), eq(true));
+        expect_that_pure!(log, matches!(ziv(&d, 1000000000000000000, Mode::Nearest).class(), Class::Finite), eq(true));
+        // Inside the limit it always answers; past it, no fuel is no answer.
+        expect_that_pure!(log, BigFloat::from_decimal_ziv(false, &d, 30001, 53, Mode::Nearest, 0).is_none(), eq(true));
+        expect_that_pure!(log, BigFloat::from_decimal_ziv(false, &d, 30000, 53, Mode::Nearest, 0).is_some(), eq(true));
         Ok(())
     }).finish()
 }
