@@ -102,7 +102,30 @@ table =
   entry (bytes "setproperty!") 46 false false 3 (some 3) ∷
   entry (bytes "fieldtype") 47 false false 2 (some 2) ∷
   entry (bytes "convert") 48 false false 2 (some 2) ∷
-  entry (bytes "^") 49 false false 2 (some 2) ∷ []
+  entry (bytes "^") 49 false false 2 (some 2) ∷
+  entry (bytes "add_float") 50 false false 2 (some 2) ∷
+  entry (bytes "sub_float") 51 false false 2 (some 2) ∷
+  entry (bytes "mul_float") 52 false false 2 (some 2) ∷
+  entry (bytes "div_float") 53 false false 2 (some 2) ∷
+  entry (bytes "neg_float") 54 false false 1 (some 1) ∷
+  entry (bytes "abs_float") 55 false false 1 (some 1) ∷
+  entry (bytes "copysign_float") 56 false false 2 (some 2) ∷
+  entry (bytes "sqrt_llvm") 57 false false 1 (some 1) ∷
+  entry (bytes "ceil_llvm") 58 false false 1 (some 1) ∷
+  entry (bytes "floor_llvm") 59 false false 1 (some 1) ∷
+  entry (bytes "trunc_llvm") 60 false false 1 (some 1) ∷
+  entry (bytes "rint_llvm") 61 false false 1 (some 1) ∷
+  entry (bytes "fma_float") 62 false false 3 (some 3) ∷
+  entry (bytes "muladd_float") 63 false false 3 (some 3) ∷
+  entry (bytes "fptosi") 64 false false 2 (some 2) ∷
+  entry (bytes "sitofp") 65 false false 2 (some 2) ∷
+  entry (bytes "bitcast") 66 false false 2 (some 2) ∷
+  entry (bytes "have_fma") 67 false false 1 (some 1) ∷
+  entry (bytes "eq_float") 68 false false 2 (some 2) ∷
+  entry (bytes "ne_float") 69 false false 2 (some 2) ∷
+  entry (bytes "lt_float") 70 false false 2 (some 2) ∷
+  entry (bytes "le_float") 71 false false 2 (some 2) ∷
+  []
 
 -- A name's entry's operation: 0 for a name that isn't a builtin's.
 abbrev pub lookup : List ℕ → List Builtin → ℕ
@@ -123,7 +146,7 @@ op_of n = lookup n table
 -- `value_op`, and Main can't see `indexed_iterate` (35): those aren't function values here, though each
 -- has a declaration so that operation `k`'s is at `k - 1`.
 
--- How many operations there are.
+-- How many operations have a function value: the intrinsics after them (50 to 71) have none here.
 abbrev pub OPS : ℕ
 OPS = 49
 
@@ -852,6 +875,65 @@ iterate_of name (v ∷ i ∷ []) = iterate_at name v i none
 iterate_of name (v ∷ i ∷ s ∷ []) = iterate_at name v i (some s)
 iterate_of name other = thrown (method_error name [])
 
+-- ---- The float intrinsics (#1539; RFC 08, ADR 0008 decision 4)
+--
+-- `Core.Intrinsics`' float functions, operations 50 to 71, each `base/specs/Float64.antt`'s spec on bits:
+-- `add_float` (50), `sub_float`, `mul_float`, `div_float`, `neg_float`, `abs_float`, `copysign_float`,
+-- `sqrt_llvm`, `ceil_llvm`, `floor_llvm`, `trunc_llvm`, `rint_llvm` (61), `fma_float`, `muladd_float`,
+-- `fptosi` (64, of `Int64` and a float), `sitofp` (of `Float64` and an `Int64`), `bitcast` (66, either
+-- way), `have_fma` (of `Float64`), and the comparisons `eq_float`, `ne_float`, `lt_float`, `le_float` (71).
+-- No program reaches them yet: Main can't see them (`Base.add_float` isn't exported, and Verne has no
+-- `Core.Intrinsics` module), and they have no function value (`fn_op`). Copied Base code will call them
+-- by name (RFC 08's numerics). Another number of arguments, or operands of other types, is unsupported
+-- (Julia's is an `ErrorException`, or for an intrinsic given another bits type, its own answer).
+
+-- How many arguments intrinsic `o` takes.
+abbrev pub intrinsic_arity : ℕ → ℕ
+intrinsic_arity o =
+  cond (eqb o 54 || eqb o 55 || (leb 57 o && leb o 61) || eqb o 67) 1 (cond (eqb o 62 || eqb o 63) 3 2)
+
+-- A one-float intrinsic's result: 54 to 61.
+abbrev pub float1 : ℕ → Float → Float
+float1 o a =
+  cond (eqb o 54) (f.fneg a) (cond (eqb o 55) (f.fabs a) (cond (eqb o 57) (f.fsqrt a) (cond (eqb o 58) (f.fceil a)
+    (cond (eqb o 59) (f.ffloor a) (cond (eqb o 60) (f.ftrunc a) (f.fround a))))))
+
+-- A two-float intrinsic's result: 50 to 53, 56, and the comparisons, 68 to 71.
+abbrev pub float2 : ℕ → Float → Float → Value
+float2 o a b =
+  cond (eqb o 50) (float (f.fadd a b)) (cond (eqb o 51) (float (f.fsub a b)) (cond (eqb o 52) (float (f.fmul a b))
+    (cond (eqb o 53) (float (f.fdiv a b)) (cond (eqb o 56) (float (f.copysign a b)) (cond (eqb o 68) (bool (f.feq a b))
+    (cond (eqb o 69) (bool (not (f.feq a b))) (cond (eqb o 70) (bool (f.flt a b)) (bool (f.fle a b)))))))))
+
+abbrev pub intrinsic_one : ℕ → Value → Outcome
+intrinsic_one o (float a) = cond (eqb o 67) (thrown unsupported) (ok (float (float1 o a)))
+intrinsic_one o (typ h n) = cond (eqb o 67 && eqb h builtins-FLOAT64) (ok (bool f.have_fma)) (thrown unsupported)
+intrinsic_one o other = thrown unsupported
+
+abbrev pub intrinsic_two : ℕ → Value → Value → Outcome
+intrinsic_two o (float a) (float b) = cond (leb 64 o && leb o 66) (thrown unsupported) (ok (float2 o a b))
+intrinsic_two o (typ h n) (float a) =
+  cond (eqb h builtins-INT64 && eqb o 64) (ok (int (f.fptosi a)))
+    (cond (eqb h builtins-INT64 && eqb o 66) (ok (int (f.to_word a))) (thrown unsupported))
+intrinsic_two o (typ h n) (int w) =
+  cond (eqb h builtins-FLOAT64 && eqb o 65) (ok (float (f.to_float w)))
+    (cond (eqb h builtins-FLOAT64 && eqb o 66) (ok (float (f.of_word w))) (thrown unsupported))
+intrinsic_two o a b = thrown unsupported
+
+abbrev pub intrinsic_three : ℕ → Value → Value → Value → Outcome
+intrinsic_three o (float a) (float b) (float c) = ok (float (cond (eqb o 62) (f.ffma a b c) (f.fmuladd a b c)))
+intrinsic_three o a b c = thrown unsupported
+
+abbrev pub intrinsic_args : ℕ → List Value → Outcome
+intrinsic_args o (a ∷ []) = intrinsic_one o a
+intrinsic_args o (a ∷ b ∷ []) = intrinsic_two o a b
+intrinsic_args o (a ∷ b ∷ c ∷ []) = intrinsic_three o a b c
+intrinsic_args o other = thrown unsupported
+
+-- Intrinsic `o` on `vs`: its arguments, if it takes as many.
+abbrev pub intrinsic : ℕ → List Value → Outcome
+intrinsic o vs = cond (eqb (length vs) (intrinsic_arity o)) (intrinsic_args o vs) (thrown unsupported)
+
 -- A call of a builtin: its outcome.
 unfoldable pub call : List ℕ → List Value → Outcome
 call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
@@ -867,7 +949,8 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 39) (iterate_call name vs)
   (cond (eqb (op_of name) 40) (index_end false name vs)
   (cond (eqb (op_of name) 41) (index_end true name vs)
-  (apply (op_of name) name vs)))))))))))))
+  (cond (leb 50 (op_of name)) (intrinsic (op_of name) vs)
+  (apply (op_of name) name vs))))))))))))))
 
 -- A call's outcome, a `MethodError` naming the arguments (#367): what eval_ir and the tree evaluator call.
 -- Whether a value holds a mutable instance (#740), whose fields are in the heap.

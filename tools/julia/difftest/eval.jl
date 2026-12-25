@@ -39,7 +39,38 @@ function floatlit(t)
     v isa Float64 ? "f" * string(reinterpret(UInt64, v), base = 16) : show_value(v)
 end
 
+# The float intrinsics (#1539), each called compiled from a closure (Julia's interpreter calls C for an
+# intrinsic instead, with other NaNs), in the order of the driver's `intrinsic_name`.
+f64(w) = reinterpret(Float64, UInt64(w))
+const INTRINSICS = [
+    (a, b, c) -> Core.Intrinsics.add_float(f64(a), f64(b)),
+    (a, b, c) -> Core.Intrinsics.sub_float(f64(a), f64(b)),
+    (a, b, c) -> Core.Intrinsics.mul_float(f64(a), f64(b)),
+    (a, b, c) -> Core.Intrinsics.div_float(f64(a), f64(b)),
+    (a, b, c) -> Core.Intrinsics.neg_float(f64(a)),
+    (a, b, c) -> Core.Intrinsics.abs_float(f64(a)),
+    (a, b, c) -> Core.Intrinsics.copysign_float(f64(a), f64(b)),
+    (a, b, c) -> Core.Intrinsics.sqrt_llvm(f64(a)),
+    (a, b, c) -> Core.Intrinsics.ceil_llvm(f64(a)),
+    (a, b, c) -> Core.Intrinsics.floor_llvm(f64(a)),
+    (a, b, c) -> Core.Intrinsics.trunc_llvm(f64(a)),
+    (a, b, c) -> Core.Intrinsics.rint_llvm(f64(a)),
+    (a, b, c) -> Core.Intrinsics.fma_float(f64(a), f64(b), f64(c)),
+    (a, b, c) -> Core.Intrinsics.muladd_float(f64(a), f64(b), f64(c)),
+    (a, b, c) -> Core.Intrinsics.fptosi(Int64, f64(a)),
+    (a, b, c) -> Core.Intrinsics.sitofp(Float64, reinterpret(Int64, UInt64(a))),
+    (a, b, c) -> Core.Intrinsics.bitcast(Int64, f64(a)),
+    (a, b, c) -> Core.Intrinsics.bitcast(Float64, reinterpret(Int64, UInt64(a))),
+    (a, b, c) -> Core.Intrinsics.have_fma(Float64),
+    (a, b, c) -> Core.Intrinsics.eq_float(f64(a), f64(b)),
+    (a, b, c) -> Core.Intrinsics.ne_float(f64(a), f64(b)),
+    (a, b, c) -> Core.Intrinsics.lt_float(f64(a), f64(b)),
+    (a, b, c) -> Core.Intrinsics.le_float(f64(a), f64(b)),
+]
+intr(k, a, b, c) = show_value(INTRINSICS[k + 1](a, b, c))
+
 const OPS = Dict(
+    "intr" => intr,
     "call" => call,
     "floatlit" => floatlit,
     "run" => run,
