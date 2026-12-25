@@ -1,6 +1,7 @@
 //! What to time next: a run of benchmarks as a machine with no clock in it. `ask` says what to run and
 //! for how many iterations, and `tell` takes how long that took. First each benchmark in turn is run for
-//! twice as many iterations each time, until it takes `ENOUGH`. Then all of them are timed in turn,
+//! twice as many iterations each time, until two timings running of one size take `ENOUGH` (one that the
+//! machine interrupted can't settle it alone, #1044). Then all of them are timed in turn,
 //! `SAMPLES` times over, so what slows the machine for a while falls on every benchmark alike.
 
 use super::stats::{summarize, Summary, SAMPLES};
@@ -26,6 +27,8 @@ pub struct Session {
     count: u32,
     /// The doublings of the benchmark that is being settled, which is the first that `settled` lacks.
     trying: u32,
+    /// Whether the last timing, of `2^trying` iterations, took `ENOUGH`: one more that does settles it.
+    confirming: bool,
     /// The doublings of each benchmark, once they are enough.
     settled: Vec<u32>,
     /// The nanoseconds of each timing since all were settled: the first of each benchmark, the second of each, ..
@@ -42,7 +45,7 @@ impl Session {
     pub fn new(count: u32) -> Session
         ensures { result ≡ specs.start count }
     {
-        Session { count, trying: 0, settled: Vec::new(), samples: Vec::new() }
+        Session { count, trying: 0, confirming: false, settled: Vec::new(), samples: Vec::new() }
     }
 
     /// How many benchmarks there are.
@@ -70,17 +73,24 @@ impl Session {
         None
     }
 
-    /// What `ask` named took `elapsed` nanoseconds. Each answer brings the end nearer.
+    /// What `ask` named took `elapsed` nanoseconds. While settling, a timing that takes `ENOUGH` settles the
+    /// benchmark only if the one before it, of the same size, did too; else it is timed again. Each answer
+    /// brings the end nearer.
     pub fn tell(&mut self, elapsed: u128)
         ensures state { self.new ≡ specs.tell self.old elapsed }
         ensures nearer { specs.ask self.old ≢ None → specs.left self.new < specs.left self.old }
     {
         if self.settled.len() < self.count as usize {
-            if elapsed >= ENOUGH || self.trying >= MOST_DOUBLINGS {
+            let enough = elapsed >= ENOUGH;
+            if (self.trying >= MOST_DOUBLINGS) | (enough & self.confirming) {
                 self.settled.push(self.trying);
                 self.trying = 0;
+                self.confirming = false;
+            } else if enough {
+                self.confirming = true;
             } else {
                 self.trying += 1;
+                self.confirming = false;
             }
         } else if self.samples.len() < self.count as usize * SAMPLES {
             self.samples.push(if elapsed < 1 << 64 { elapsed as u64 } else { u64::MAX });

@@ -59,8 +59,10 @@ is not an error.
 
 ## What it measures
 
-- **Iterations.** Each benchmark is first run once, then twice, then 4 times, until a timing takes 1 ms or it has
-  doubled 40 times. That many iterations are one timing from then on. The first runs also warm up caches.
+- **Iterations.** Each benchmark is first run once, then twice, then 4 times, until two timings running of one
+  size take 1 ms each, or it has doubled 40 times. That many iterations are one timing from then on. A timing
+  that takes 1 ms is repeated at its size, so one that the machine interrupted can't end the doubling early
+  (#1044): if the repeat is short, the doubling goes on. The first runs also warm up caches.
 - **Taking turns.** Then every benchmark is timed once, in order, and that is repeated 41 times. If the
   machine is slow for a while, that falls on all the benchmarks and not on one.
 - **The median and its interval.** Times are picoseconds for one iteration. The interval goes from the 12th to
@@ -92,7 +94,8 @@ the machine in it (#121). Anything else that isn't a report is refused, never re
   - `estimate` gives the numbers at three places of the sorted times, stated by counting how many are below
     and at most each (`specs.IsAt`), and `summarize` and `judge` are their specs.
   - A `Session` asks and answers as `specs.ask` and `specs.tell` say, and each answer brings its end nearer, so a
-    run ends however long the timings take.
+    run ends however long the timings take. `proofs/Sessions.antt`'s `one-timing-settles-nothing`: one timing alone
+    never settles a benchmark below 40 doublings, so an interrupted one can't end the doubling early (#1044).
   - `proofs/Laws.antt`: when an interval misses the true median, and how often, that `low ≤ median ≤ high`, that swapping two
     runs swaps the verdict, and that a steady run is no change from itself.
 - **Tests:** [`tests`](tests) runs the statistics on fixed times and a session on a made-up clock, and
