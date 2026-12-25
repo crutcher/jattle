@@ -1,20 +1,24 @@
-//! Refuting `a <: b` for an open `a` and a closed `b`, by one instance of `a` (#1233 layer 1,
+//! Refuting `a <: b` for an open `a`, by an instance of each side (#1233 layer 1; rules 1 and 2, #2227;
 //! `specs/GRefute.antt`). Each binder of `a`'s run takes its upper bound, closed under the values before
 //! it (`upper_env`); the values are checked as `gsets::check_find` checks them, and the body, closed under
-//! them, is not below `b`. The instance's values are `a`'s, so `a` isn't below `b` either (`lgr.refute-ok`).
-//! `sub_open` is the `<:` specificity asks: `gsearch::search_open`, then this where that gives up.
+//! them, is not below `b`'s instance at its upper bounds (`up_find`), which holds `b`'s values where its
+//! binders occur only covariantly (`cov_run`; a closed `b` is its own). Where `a` has a diagonal binder,
+//! which can't take `Any`, up to `LEAF_TRIES` more instances give it a leaf (`pick`). The instance's
+//! values are `a`'s, so `a` isn't below `b` either (`lgr.refute-ok`). `sub_open` is the `<:` specificity
+//! asks: `gsearch::search_open`, then this where that gives up.
 
-use crate::gsets::{close_at, diag_ok, found_at, intern_pass, lb_ok, reads_ok, ub_ok, Put, Verdict};
+use crate::gsets::{close_at, diag_ok, diagonal, found_at, intern_pass, lb_ok, put_a, reads_ok, ub_ok, Put, Verdict};
 use crate::gsearch::search_open;
 use crate::gstore::GNode;
-use crate::gnodes::closed_id;
 use crate::subtype::is_subtype;
-use crate::{Decl, Node};
+use crate::{nominal_le, Decl, Node};
 
 ghost { use Rattle.types.specs.GRefute as sr };
 ghost { use Rattle.types.specs.GStore as sgst };
 ghost { use Rattle.types.specs.GSets as sg };
 ghost { use Rattle.types.specs.Atoms as sa };
+ghost { use Rattle.types.specs.Order as so };
+ghost { from native.List use length };
 
 /// The values of `h`'s run of binders under `sigma`, outermost first (`sr.upper_env`): each binder's
 /// upper bound closed under the values before it, interned. `None` where a bound doesn't close.
@@ -103,36 +107,299 @@ pub fn refute_find(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], si
     }
 }
 
-/// `a <: b` refuted for a closed `cb` (`sr.refute_with`): the instance's values, what the refutation
-/// looks up interned, then the refutation. `No` where it holds, else `GaveUp`.
-fn refute_with(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, cb: u32) -> Verdict
-    ensures { (result, store.new) ≡ sr.refute_with store.old ds.now g.now a cb }
+/// Whether each handle of `xs` passes `cov_ok` in `f` steps down (`all_by` of `sr.cov_ok`).
+fn cov_list(f: usize, g: &[GNode], xs: &[u32]) -> bool
+    ensures { result ≡ so.all_by (λ k. sr.cov_ok f g.now k) xs.now }
+{
+    let mut acc = true;
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        acc = cov_ok(f, g, xs[i]) & acc;
+    }
+    acc
+}
+
+/// Whether the term at `h`'s values only grow with the binders' values, in `f` steps down (`sr.cov_ok`):
+/// closed types, binders, free variables, and unions, tuples and `Vararg` tuples of such parts.
+pub fn cov_ok(f: usize, g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sr.cov_ok f g.now h }
+{
+    if f == 0 {
+        return true;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return true;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::Closed(_) => true,
+        GNode::BVar(_) => true,
+        GNode::Free(_) => true,
+        GNode::GUnion(xs) => cov_list(k, g, xs),
+        GNode::GTuple(xs) => cov_list(k, g, xs),
+        GNode::GVararg(xs, t) => cov_list(k, g, xs) & cov_ok(k, g, *t),
+        _ => false,
+    }
+}
+
+/// Whether `h`'s run of binders is covariant (`sr.cov_run`): each upper bound and the body `cov_ok`.
+pub fn cov_run(f: usize, g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sr.cov_run f g.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::All(_, _, u, b) => cov_ok(k, g, *u) & cov_run(k, g, *b),
+        _ => cov_ok(f, g, h),
+    }
+}
+
+/// `h`'s run's instance at its upper bounds under `tau`, by `Find` (`sr.up_find`): each upper bound
+/// closed under the values before it, then the body under all of them.
+pub fn up_find(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: &[u32], h: u32) -> Option<u32>
+    ensures { result ≡ sr.up_find f store.old ds.now g.now tau.now h }
+    ensures { store.new ≡ store.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::All(_, _, u, b) => match found_at(k, store, ds, g, tau, *u) {
+            Some(c) => {
+                let mut inner: Vec<u32> = Vec::new();
+                inner.push(c);
+                inner.extend_from_slice(tau);
+                up_find(k, store, ds, g, &inner, *b)
+            }
+            None => None,
+        },
+        _ => found_at(f, store, ds, g, tau, h),
+    }
+}
+
+/// What `up_find` reads of `b`, interned (`sr.prep_b`): its run's upper bounds, then its closings.
+/// `false` where a bound doesn't close.
+fn prep_b(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32) -> bool
+    ensures { (result, store.new) ≡ sr.prep_b store.old ds.now g.now b }
 {
     let f = g.len();
     let none: Vec<u32> = Vec::new();
-    match upper_env(f, store, ds, g, &none, a) {
+    match upper_env(f, store, ds, g, &none, b) {
         Some(env) => {
-            intern_pass(f, store, ds, g, &none, &env, a);
-            let ok = reads_ok(f, g, &env, a);
-            if ok & refute_find(f, store, ds, g, &none, &env, cb, a) {
-                Verdict::No
-            } else {
-                Verdict::GaveUp
+            intern_pass(f, store, ds, g, &none, &env, b);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The refutation of one instance, given its values (`sr.refute_step`): what it looks up interned, then
+/// `refute_find` against `b`'s instance at its upper bounds. `No` where it holds, else `GaveUp`.
+fn refute_step(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, env: Option<Vec<u32>>) -> Verdict
+    ensures { (result, store.new) ≡ sr.refute_step ds.now g.now a b (sgst.as_step env, store.old) }
+{
+    match env {
+        Some(e) => {
+            let f = g.len();
+            let none: Vec<u32> = Vec::new();
+            intern_pass(f, store, ds, g, &none, &e, a);
+            match up_find(f, store, ds, g, &none, b) {
+                Some(cb) => {
+                    let ok = reads_ok(f, g, &e, a);
+                    if ok & refute_find(f, store, ds, g, &none, &e, cb, a) {
+                        Verdict::No
+                    } else {
+                        Verdict::GaveUp
+                    }
+                }
+                None => Verdict::GaveUp,
             }
         }
         None => Verdict::GaveUp,
     }
 }
 
-/// `a <: b` refuted by one instance of `a`, for a closed `b` (`sr.refute`): `No` where the instance isn't
-/// below `b`, else `GaveUp`. A `No` keeps its promise in the store it leaves (`lgr.refute-ok`).
+/// Whether declaration `d` is a leaf candidate below the closed `u` (`sr.leaf_cand`): no parameters, not
+/// abstract, a `u32`, and `u` is `Any` or a declaration `d` is under.
+fn leaf_cand(store: &[Node], ds: &[Decl], u: u32, d: usize) -> bool
+    ensures { result ≡ sr.leaf_cand store.now ds.now u d }
+{
+    if d >= ds.len() {
+        return false;
+    }
+    if d >= 4294967296 {
+        return false;
+    }
+    let x = &ds[d];
+    let plain = (x.flags % 2 != 1) & (x.params.len() == 0);
+    if !plain {
+        return false;
+    }
+    let ui = u as usize;
+    if ui >= store.len() {
+        return false;
+    }
+    match &store[ui] {
+        Node::Any => true,
+        Node::Nominal(e) => nominal_le(ds, d as u32, *e),
+        _ => false,
+    }
+}
+
+/// The `i`th leaf candidate (from 0) below `u` among the last `f` declarations (`sr.leaf_from`).
+fn leaf_from(f: usize, store: &[Node], ds: &[Decl], u: u32, i: usize) -> Option<usize>
+    requires { f ≤ length ds.now }
+    ensures { result ≡ sr.leaf_from f store.now ds.now u i }
+{
+    if f == 0 {
+        return None;
+    }
+    let k = f - 1;
+    let d = ds.len() - f;
+    if leaf_cand(store, ds, u, d) {
+        if i == 0 {
+            return Some(d);
+        }
+        return leaf_from(k, store, ds, u, i - 1);
+    }
+    leaf_from(k, store, ds, u, i)
+}
+
+/// A binder's value in try `i` (`sr.pick`): for a diagonal one, the `i`th leaf candidate below its
+/// closed upper bound `t`, interned; else `t`.
+fn pick(i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32, t: u32) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sr.pick i ds.now g.now b t store.old }
+{
+    if !diagonal(g, b) {
+        return Some(t);
+    }
+    match leaf_from(ds.len(), store, ds, t, i) {
+        Some(d) => {
+            if d < 4294967296 {
+                put_a(&Put::Intern, store, Node::Nominal(d as u32))
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// `upper_env` with `pick`'s values (`sr.leaf_env`).
+fn leaf_env(f: usize, i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], h: u32) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, store.new) ≡ sr.leaf_env f i ds.now g.now sigma.now h store.old }
+{
+    if f == 0 {
+        return Some(Vec::new());
+    }
+    let j = h as usize;
+    if j >= g.len() {
+        return Some(Vec::new());
+    }
+    let k = f - 1;
+    match &g[j] {
+        GNode::All(_, _, u, b) => {
+            let t = close_at(&Put::Intern, k, store, ds, g, sigma, *u)?;
+            let c = pick(i, store, ds, g, *b, t)?;
+            let mut inner: Vec<u32> = Vec::new();
+            inner.push(c);
+            inner.extend_from_slice(sigma);
+            let rest = leaf_env(k, i, store, ds, g, &inner, *b)?;
+            let mut env: Vec<u32> = Vec::new();
+            env.push(c);
+            env.extend_from_slice(&rest);
+            Some(env)
+        }
+        _ => Some(Vec::new()),
+    }
+}
+
+/// Whether `h`'s run has a diagonal binder (`sr.has_diag`).
+fn has_diag(f: usize, g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sr.has_diag f g.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::All(_, _, _, b) => diagonal(g, *b) | has_diag(k, g, *b),
+        _ => false,
+    }
+}
+
+/// Tries `i`, `i + 1`, … of the leaf instances, `n` of them (`sr.refute_leaf`); the first `No` stands.
+fn refute_leaf(n: usize, i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    requires { i + n < 4294967296 }
+    ensures { (result, store.new) ≡ sr.refute_leaf n i ds.now g.now a b store.old }
+{
+    if n == 0 {
+        return Verdict::GaveUp;
+    }
+    let none: Vec<u32> = Vec::new();
+    let env = leaf_env(g.len(), i, store, ds, g, &none, a);
+    match refute_step(store, ds, g, a, b, env) {
+        Verdict::No => Verdict::No,
+        _ => refute_leaf(n - 1, i + 1, store, ds, g, a, b),
+    }
+}
+
+/// The number of leaf instances tried (`sr.leaf_tries`).
+pub const LEAF_TRIES: usize = 3;
+
+/// The leaf instances, where `a` has a diagonal binder (`sr.leaf_or`).
+fn leaf_or(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.leaf_or ds.now g.now a b store.old }
+{
+    if has_diag(g.len(), g, a) {
+        refute_leaf(LEAF_TRIES, 0, store, ds, g, a, b)
+    } else {
+        Verdict::GaveUp
+    }
+}
+
+/// `a <: b` refuted by `a`'s instance at its upper bounds, then by its leaf instances (`sr.refute_go`).
+fn refute_go(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.refute_go ds.now g.now a b store.old }
+{
+    let none: Vec<u32> = Vec::new();
+    let env = upper_env(g.len(), store, ds, g, &none, a);
+    match refute_step(store, ds, g, a, b, env) {
+        Verdict::No => Verdict::No,
+        _ => leaf_or(store, ds, g, a, b),
+    }
+}
+
+/// `a <: b` refuted by an instance of `a` against `b`'s instance at its upper bounds, where `b`'s binders
+/// occur only covariantly (a closed `b` is its own instance) (`sr.refute`): `No` where it holds, else
+/// `GaveUp`. A `No` keeps its promise in the store it leaves (`lgr.refute-ok`).
 pub fn refute(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
     ensures { (result, store.new) ≡ sr.refute store.old ds.now g.now a b }
 {
-    match closed_id(g, b) {
-        Some(cb) => refute_with(store, ds, g, a, cb),
-        None => Verdict::GaveUp,
+    if !cov_run(g.len(), g, b) {
+        return Verdict::GaveUp;
     }
+    if !prep_b(store, ds, g, b) {
+        return Verdict::GaveUp;
+    }
+    refute_go(store, ds, g, a, b)
 }
 
 /// `a <: b` with both sides open, as specificity asks it (`sr.sub_open`): `search_open`'s verdict, and

@@ -1,29 +1,37 @@
--- Refuting `a <: b` for an open `a` and a closed `b`, by one instance of `a` (#1233 layer 1).
+-- Refuting `a <: b` for an open `a` by one instance of each side (#1233 layer 1; rules 1 and 2, #2227).
 --
 -- Specificity with variables asks `<:` questions whose answer is no (`(Tuple{T} where T) <: Tuple{Int64}`
 -- for a method on `Int64` against a `where` method), and `search_open` never says no. One instance of
 -- `a` settles them: each binder of `a`'s run takes a value between its bounds (here its upper bound,
 -- closed under the values before it, by `upper_env`), and the body closes to a Stage A type `c`. The
--- instance's values are `a`'s, so if `c` isn't below the closed `b` (`is_sub`, which is complete), `a`
--- isn't either (`lemmas/GRefute.antt`'s `refute-ok`).
+-- instance's values are `a`'s, so if `c` isn't below `b`'s instance `cb` (`is_sub`, which is complete),
+-- `a` isn't below `b` either (`lemmas/GRefute.antt`'s `refute-ok`).
 --
--- The checks on the values are `check_find`'s: each value a handle of the store, above the closed lower
+-- Rule 1, the right side: where `b`'s binders occur only covariantly (`cov_run`: in the upper bounds and
+-- the body, only closed types, binders, unions, tuples and `Vararg`), `b`'s values are among those of
+-- its instance at the upper bounds, `cb` (`up_find`); a closed `b` is its own. Rule 2, the left side: a
+-- diagonal binder above a leaf lower bound can't take `Any`, so where `a` has one, up to `leaf_tries`
+-- more instances give each diagonal binder a leaf: a concrete declaration with no parameters below its
+-- upper bound (`pick`).
+--
+-- The checks on `a`'s values are `check_find`'s: each value a handle of the store, above the closed lower
 -- bound and below the closed upper one, a leaf if the binder is diagonal (`diag_ok`), and each closing
--- read where its meaning is proved (`reads_ok`). A diagonal binder above a leaf lower bound can't take
--- `Any`, so there the refutation fails and the caller gives up.
+-- read where its meaning is proved (`reads_ok`). Any instance that passes them refutes soundly.
 --
 -- `sub_open` is the `<:` that specificity asks: `search_open`, and where that gives up, `refute`.
-from Prim.Native.Nat use ℕ, suc, zero
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌%◌
 from RattleGenerated.Prelude use ⊤
-from native.Bool use ltb
+from native.Bool use eqb, ltb
 from native.List use get_elem?, length
-from std.Bool use Bool, cond, false, true, not, ◌&&◌
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind
-from Rattle.types.types use Node, Decl, gstore-GNode, All, Intern, gsets-Verdict, Yes, No, GaveUp
-from Rattle.types.specs.GNodes use closed_id
-from Rattle.types.specs.GSets use close_at, found_at, lb_ok, ub_ok, diag_ok, intern_pass, reads_ok
+from Rattle.types.types use Node, Any, Nominal, Decl, gstore-GNode, Closed, BVar, Free, All, GUnion, GTuple, GVararg, Intern,
+    gsets-Verdict, Yes, No, GaveUp
+from Rattle.types.specs use nominal_le
+from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.GSets use close_at, found_at, lb_ok, ub_ok, diag_ok, diagonal, put_a, intern_pass, reads_ok
 from Rattle.types.specs.Atoms use is_sub
 use Rattle.types.specs.GSearch as sse
 
@@ -62,25 +70,160 @@ refute_find (suc f) st ds g σ env cb h = elim (get_elem? g h) [
   | none ↦ false
 ]
 
--- `a <: b` refuted, for a closed `cb`, given the instance's values (`upper_env`'s answer): what the
--- refutation looks up interned (`intern_pass`, as `check` does), then the refutation in the store that
--- made. `No` where it holds, else `GaveUp`.
+-- ---- The right side (rule 1): its upper-bound instance, where its binders occur only covariantly
+
+-- A part whose values only grow as the binders' values grow: a closed type, a binder, a free variable,
+-- and unions, tuples and `Vararg` tuples of such parts. A type name's parameters (invariant), an inner
+-- binder and `Type{…}` are not.
+abbrev pub cov_node : (ℕ → Bool) → gstore-GNode → Bool
+cov_node p (Closed a) = true
+cov_node p (BVar k) = true
+cov_node p (Free i) = true
+cov_node p (GUnion xs) = all_by p xs
+cov_node p (GTuple xs) = all_by p xs
+cov_node p (GVararg xs t) = all_by p xs && p t
+cov_node p n = false
+
+abbrev pub cov_ok : ℕ → List gstore-GNode → ℕ → Bool
+cov_ok zero g h = true
+cov_ok (suc f) g h = elim (get_elem? g h) [ | some n ↦ cov_node (cov_ok f g) n | none ↦ true ]
+
+-- `h`'s run of binders: each upper bound, and the body, `cov_ok`. Lower bounds don't matter.
+abbrev pub cov_run_node : (ℕ → Bool) → ℕ → List gstore-GNode → ℕ → gstore-GNode → Bool
+cov_run_node R f g h (All x l u b) = cov_ok f g u && R b
+cov_run_node R f g h n = cov_ok (suc f) g h
+
+abbrev pub cov_run : ℕ → List gstore-GNode → ℕ → Bool
+cov_run zero g h = false
+cov_run (suc f) g h = elim (get_elem? g h) [ | some n ↦ cov_run_node (cov_run f g) f g h n | none ↦ false ]
+
+-- `h`'s run's upper-bound instance under `τ`, by `Find`: each binder's value its upper bound closed under
+-- the values before it, then the body closed under all of them.
+abbrev pub up_node : (List ℕ → ℕ → Option ℕ) → ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ
+    → gstore-GNode → Option ℕ
+up_node R f st ds g τ h (All x l u b) = elim (found_at f ds g τ u st) [ | some c ↦ R (c ∷ τ) b | none ↦ none ]
+up_node R f st ds g τ h n = found_at (suc f) ds g τ h st
+
+abbrev pub up_find : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → Option ℕ
+up_find zero st ds g τ h = none
+up_find (suc f) st ds g τ h = elim (get_elem? g h) [
+  | some n ↦ up_node (λ τ2 h2. up_find f st ds g τ2 h2) f st ds g τ h n
+  | none ↦ none
+]
+
+-- What `up_find` reads of `b`, interned: its run's upper bounds (`upper_env`), then its closings
+-- (`intern_pass`). `false` where a bound doesn't close.
+abbrev pub prep_step : List Decl → List gstore-GNode → ℕ → Step ⊤ (List ℕ) × List Node → Bool × List Node
+prep_step ds g b (done env, s) = (true, (intern_pass (length g) ds g [] env b s).1)
+prep_step ds g b (stop e, s) = (false, s)
+
+abbrev pub prep_b : List Node → List Decl → List gstore-GNode → ℕ → Bool × List Node
+prep_b st ds g b = prep_step ds g b (upper_env (length g) ds g [] b st)
+
+-- ---- The refutation of one instance
+
+-- Given the instance's values `env`, against `b`'s upper-bound instance, if found.
+abbrev pub refute_in : List Node → List Decl → List gstore-GNode → List ℕ → ℕ → Option ℕ → gsets-Verdict
+refute_in st ds g env a (some cb) = cond (reads_ok (length g) g env a && refute_find (length g) st ds g [] env cb a) No GaveUp
+refute_in st ds g env a none = GaveUp
+
+-- `a <: b` refuted, given the instance's values (an env builder's answer): what the refutation looks up
+-- interned (`intern_pass`, as `check` does), then the refutation in the store that made, against `b`'s
+-- upper-bound instance found there. `No` where it holds, else `GaveUp`.
 abbrev pub refute_step : List Decl → List gstore-GNode → ℕ → ℕ → Step ⊤ (List ℕ) × List Node → gsets-Verdict × List Node
-refute_step ds g a cb (done env, s) =
+refute_step ds g a b (done env, s) =
   let st2 = (intern_pass (length g) ds g [] env a s).1 in
-  (cond (reads_ok (length g) g env a && refute_find (length g) st2 ds g [] env cb a) No GaveUp, st2)
-refute_step ds g a cb (stop e, s) = (GaveUp, s)
+  (refute_in st2 ds g env a (up_find (length g) st2 ds g [] b), st2)
+refute_step ds g a b (stop e, s) = (GaveUp, s)
 
-abbrev pub refute_with : List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
-refute_with st ds g a cb = refute_step ds g a cb (upper_env (length g) ds g [] a st)
+-- ---- The left side (rule 2): leaf instances for its diagonal binders
 
--- `a <: b` refuted where `b` is closed; else `GaveUp`.
-abbrev pub refute_at : List Node → List Decl → List gstore-GNode → ℕ → Option ℕ → gsets-Verdict × List Node
-refute_at st ds g a (some cb) = refute_with st ds g a cb
-refute_at st ds g a none = (GaveUp, st)
+-- A declaration with no parameters that isn't abstract, so `Nominal d` is a leaf, a `u32`, below the closed `u`:
+-- `u` is `Any`, or a declaration that `d` is or has among its supertypes.
+abbrev pub leaf_under : List Decl → ℕ → Node → Bool
+leaf_under ds d Any = true
+leaf_under ds d (Nominal e) = nominal_le ds d e
+leaf_under ds d n = false
 
+abbrev pub plain_decl : Decl → Bool
+plain_decl x = not (eqb (Decl.flags x % 2) 1) && eqb (length (Decl.params x)) 0
+
+abbrev pub leaf_cand : List Node → List Decl → ℕ → ℕ → Bool
+leaf_cand st ds u d = elim (get_elem? ds d) [
+  | some x ↦ ltb d 4294967296 && plain_decl x && elim (get_elem? st u) [ | some n ↦ leaf_under ds d n | none ↦ false ]
+  | none ↦ false
+]
+
+-- The `i`th candidate (from 0) among the last `f` declarations, in order.
+abbrev pub leaf_from : ℕ → List Node → List Decl → ℕ → ℕ → Option ℕ
+leaf_from zero st ds u i = none
+leaf_from (suc f) st ds u i = cond (leaf_cand st ds u (length ds - suc f))
+  (cond (eqb i 0) (some (length ds - suc f)) (leaf_from f st ds u (i - 1)))
+  (leaf_from f st ds u i)
+
+abbrev pub pick_leaf : Option ℕ → St (List Node) ⊤ ℕ
+pick_leaf (some d) s = cond (ltb d 4294967296) (put_a Intern (Nominal d) s) (stop tt, s)
+pick_leaf none s = (stop tt, s)
+
+-- A binder's value in try `i`: for a diagonal one, the `i`th candidate below its closed upper bound `t`,
+-- interned; else `t`.
+abbrev pub pick : ℕ → List Decl → List gstore-GNode → ℕ → ℕ → St (List Node) ⊤ ℕ
+pick i ds g b t s = cond (diagonal g b) (pick_leaf (leaf_from (length ds) s ds t i) s) (done t, s)
+
+-- `upper_env`, with `pick`'s values.
+abbrev pub leaf_env_node : (List ℕ → ℕ → St (List Node) ⊤ (List ℕ)) → ℕ → ℕ → List Decl → List gstore-GNode → List ℕ
+    → gstore-GNode → St (List Node) ⊤ (List ℕ)
+leaf_env_node R i f ds g σ (All x l u b) =
+  bind (close_at Intern f ds g σ u) (λ t. bind (pick i ds g b t) (λ c. bind (R (c ∷ σ) b) (λ env. ret (c ∷ env))))
+leaf_env_node R i f ds g σ n = ret []
+
+abbrev pub leaf_env : ℕ → ℕ → List Decl → List gstore-GNode → List ℕ → ℕ → St (List Node) ⊤ (List ℕ)
+leaf_env zero i ds g σ h s = (done [], s)
+leaf_env (suc f) i ds g σ h s = elim (get_elem? g h) [
+  | some n ↦ leaf_env_node (λ σ2 h2. leaf_env f i ds g σ2 h2) i f ds g σ n s
+  | none ↦ (done [], s)
+]
+
+-- Whether `h`'s run has a diagonal binder.
+abbrev pub diag_node : (ℕ → Bool) → List gstore-GNode → gstore-GNode → Bool
+diag_node R g (All x l u b) = diagonal g b || R b
+diag_node R g n = false
+
+abbrev pub has_diag : ℕ → List gstore-GNode → ℕ → Bool
+has_diag zero g h = false
+has_diag (suc f) g h = elim (get_elem? g h) [ | some n ↦ diag_node (has_diag f g) g n | none ↦ false ]
+
+-- ---- The refutation
+
+-- A `No` stands; else the next try, in the store left.
+abbrev pub or_next : gsets-Verdict × List Node → (List Node → gsets-Verdict × List Node) → gsets-Verdict × List Node
+or_next (No, s) k = (No, s)
+or_next (Yes env, s) k = k s
+or_next (GaveUp, s) k = k s
+
+-- Tries `i`, `i + 1`, … of the leaf instances, `n` of them.
+abbrev pub refute_leaf : ℕ → ℕ → List Decl → List gstore-GNode → ℕ → ℕ → List Node → gsets-Verdict × List Node
+refute_leaf zero i ds g a b s = (GaveUp, s)
+refute_leaf (suc n) i ds g a b s =
+  or_next (refute_step ds g a b (leaf_env (length g) i ds g [] a s)) (λ s2. refute_leaf n (suc i) ds g a b s2)
+
+abbrev pub leaf_tries : ℕ
+leaf_tries = 3
+
+abbrev pub leaf_or : List Decl → List gstore-GNode → ℕ → ℕ → List Node → gsets-Verdict × List Node
+leaf_or ds g a b s = cond (has_diag (length g) g a) (refute_leaf leaf_tries 0 ds g a b s) (GaveUp, s)
+
+-- The instance at the upper bounds, then, where `a` has a diagonal binder, the leaf instances.
+abbrev pub refute_go : List Decl → List gstore-GNode → ℕ → ℕ → List Node → gsets-Verdict × List Node
+refute_go ds g a b s = or_next (refute_step ds g a b (upper_env (length g) ds g [] a s)) (λ s2. leaf_or ds g a b s2)
+
+abbrev pub refute_prepped : List Decl → List gstore-GNode → ℕ → ℕ → Bool × List Node → gsets-Verdict × List Node
+refute_prepped ds g a b (true, s) = refute_go ds g a b s
+refute_prepped ds g a b (false, s) = (GaveUp, s)
+
+-- `a <: b` refuted where `b`'s run is covariant (a closed `b` is); else `GaveUp`.
 abbrev pub refute : List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
-refute st ds g a b = refute_at st ds g a (closed_id g b)
+refute st ds g a b = cond (cov_run (length g) g b) (refute_prepped ds g a b (prep_b st ds g b)) (GaveUp, st)
 
 -- ---- `<:` for specificity
 
