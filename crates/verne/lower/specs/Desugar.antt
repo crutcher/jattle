@@ -380,19 +380,21 @@ opt_param x = param x.0 x.1
 abbrev pub signature : List (List ℕ × Option PType) → List (List ℕ × Option PType × Expr) → Core
 signature req pre = capply (head Tuple) (map req_param req ++ map opt_param pre)
 
--- The function `f` called with every parameter. 1.14 calls `#self#`, slot 1 (JuliaLowering marks the
--- slot `called`), and so will verne once a local callee lowers (#745): `#self#` is a written contract
--- that the method is recursive, which analysis would otherwise have to prove (dispatch, the binding's
--- stability) and which lets an optimizer consider recursion's rewrites. Until then `f`, a constant
--- bound to the same function, behaves the same.
-abbrev pub self_call : List ℕ → List (List ℕ × Option PType) → List (List ℕ × Option PType × Expr) → Core
-self_call f req opt = capply (head Call) (ref f ∷ (map (λ x. ref x.0) req ++ map (λ x. ref x.0) opt))
+-- The method's own function called with its parameters: `#self#`, slot 1 of its body's code (#745), as
+-- 1.14 calls it (JuliaLowering marks the slot `called`). It is a written contract that the method is
+-- recursive, which analysis would otherwise have to prove (dispatch, the binding's stability) and which
+-- lets an optimizer consider recursion's rewrites; and a parameter may have the function's name.
+abbrev pub self_call : List (List ℕ × Option PType) → List (List ℕ × Option PType × Expr) → Core
+self_call req opt = capply (head Call) (ref (bytes "#self#") ∷ (map (λ x. ref x.0) req ++ map (λ x. ref x.0) opt))
 
--- The defaults a method doesn't take, each assigned to its parameter's name in order (a later default
--- sees an earlier one), then `c`.
-abbrev pub fill : (Expr → Core) → ℕ → List (List ℕ × Option PType × Expr) → Core → Core
-fill d at [] c = c
-fill d at (x ∷ xs) c = seq (assign x.0 (record { start = at; stop = at }) (d x.2)) (fill d at xs c)
+-- The call `g`, given the defaults a method doesn't take, as 1.14's `optional_positional_defs` gives them:
+-- each but the last is a `let`'s variable around the rest, so a later default sees it, and its own value
+-- doesn't (`f(a, b = b)` reads the `b` outside); the last is the call's last argument, so the ones before
+-- it are read before it runs.
+abbrev pub fill : (Expr → Core) → Core → List (List ℕ × Option PType × Expr) → Core
+fill d g [] = g
+fill d g (x ∷ []) = app g (d x.2)
+fill d g (x ∷ y ∷ ys) = let_in hard x.0 (d x.2) (fill d (app g (ref x.0)) (y ∷ ys))
 
 -- The methods that take `pre`'s defaults, each with one more of `post`'s, then the one that takes them
 -- all, whose body is the definition's: `f(a, b = 1, c = 2)` is `f(a)`, `f(a, b)` and `f(a, b, c)`.
@@ -400,7 +402,7 @@ abbrev pub methods_split : (Expr → Core) → List ℕ → ℕ → List (List �
   → List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType × Expr) → Core → Core
 methods_split d f at req opt pre [] body = method f at (signature req pre) body
 methods_split d f at req opt pre (x ∷ post) body =
-  seq (method f at (signature req pre) (fill d at (x ∷ post) (self_call f req opt)))
+  seq (method f at (signature req pre) (fill d (self_call req pre) (x ∷ post)))
     (methods_split d f at req opt (pre ++ (x ∷ [])) post body)
 
 -- A definition with defaults: its methods, or unsupported if a parameter isn't a name or a typed name

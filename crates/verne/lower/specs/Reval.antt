@@ -208,6 +208,20 @@ value_call_r v vs s = elim (b.builtin_of v) [ | some n ↦ invoke_r n vs s | non
 abbrev pub value_vals : Value → Vals × RState → Flow × RState
 value_vals v r = then_vals r (λ vs s. value_call_r v vs s)
 
+-- A local's value; undefined, its `UndefVarError`, by its binding's name.
+abbrev pub local_r : RCtx → ℕ → RState → Outcome
+local_r c k s = elim (get_or (RState.locals s) k none) [
+  | some v ↦ ok v
+  | none ↦ thrown (undef_var_error (get_or (RCtx.names c) k []) local_scope)
+]
+
+-- What a call calls: a global of Main's value (Base's if Main doesn't bind the name or imports it), or a
+-- local's (#745). Any other callee isn't supported yet (`call_r` doesn't read one).
+abbrev pub callee_r : RCtx → Res → RState → Outcome
+callee_r c (global f) s = read_global f (RState.process s)
+callee_r c (slot k) s = local_r c k s
+callee_r c other s = thrown unsupported
+
 -- ---- Keyword arguments (#379, #436), in `lower`'s order (`kw_node`)
 
 -- An argument after Julia's first pass: its value, or a simple one (a name or a literal) to be read
@@ -263,31 +277,37 @@ args_r go c (rlater a ∷ xs) s = cons_r (go c a s) (args_r go c xs)
 -- (`kw_prep`); the keyword values, the inline keywords' (`kw_key`) then the blocks' (`kw_blk`), and
 -- their tuple; the positional arguments (`kw_tup`); then `Core.kwcall`, which reads the callee last and
 -- throws (`kw_fin`): no builtin takes keywords. A stage given a flow that isn't a value passes it on.
-abbrev pub kw_fin : List ℕ → Vals → RState → Flow × RState
-kw_fin f vv s = then_vals (vv, s) (λ pv s1. (threw (kw_read_error (read_global f (RState.process s1))), s1))
+abbrev pub kw_fin : RCtx → Res → Vals → RState → Flow × RState
+kw_fin c f vv s = then_vals (vv, s) (λ pv s1. (threw (kw_read_error (callee_r c f s1)), s1))
 
-abbrev pub kw_tup : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List RArg → Flow → RState → Flow × RState
-kw_tup go c f ps fl s = then_r (fl, s) (λ t s1. let rp = args_r go c ps s1 in kw_fin f rp.0 rp.1)
+abbrev pub kw_tup : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List RArg → Flow → RState → Flow × RState
+kw_tup go c f ps fl s = then_r (fl, s) (λ t s1. let rp = args_r go c ps s1 in kw_fin c f rp.0 rp.1)
 
-abbrev pub kw_blk : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List RArg → List Value → Vals → RState → Flow × RState
+abbrev pub kw_blk : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List RArg → List Value → Vals → RState → Flow × RState
 kw_blk go c f ps kv vv s = then_vals (vv, s) (λ bv s1. let nt = invoke_r (bytes "tuple") (kv ++ bv) s1 in kw_tup go c f ps nt.0 nt.1)
 
-abbrev pub kw_key : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List CallArg → List RArg → Vals → RState → Flow × RState
+abbrev pub kw_key : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List CallArg → List RArg → Vals → RState → Flow × RState
 kw_key go c f items ps vv s = then_vals (vv, s) (λ kv s1. let kb = values_r go c (blocks_of items) s1 in kw_blk go c f ps kv kb.0 kb.1)
 
-abbrev pub kw_prep : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List CallArg → Prep → RState → Flow × RState
+abbrev pub kw_prep : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List CallArg → Prep → RState → Flow × RState
 kw_prep go c f items q s = bind_split flow_split (q, s) (λ kp s1. let ki = args_r go c kp.0 s1 in kw_key go c f items kp.1 ki.0 ki.1)
 
-abbrev pub kw_r : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List CallArg → RState → Flow × RState
+abbrev pub kw_r : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List CallArg → RState → Flow × RState
 kw_r go c f items s = let p = prep_r go c items s in kw_prep go c f items p.0 p.1
 
--- `f(args...)` of a global of Main (`main_vals`); with keyword values, `kw_r`.
-abbrev pub call_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
-call_r go c (global f ∷ args) s = cond (has_kw (classify args)) (kw_r go c f (classify args) s)
-  (elim (read_global f (RState.process s)) [
+-- `f(args...)`, in `call_read`'s order: the callee's value (`callee_r`), then the arguments', then the
+-- value called; with keyword values, `kw_r`.
+abbrev pub read_call_r : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List Res → RState → Flow × RState
+read_call_r go c f args s = cond (has_kw (classify args)) (kw_r go c f (classify args) s)
+  (elim (callee_r c f s) [
     | ok v ↦ value_vals v (values_r go c (pos_of (classify args)) s)
     | thrown y ↦ (threw y, s)
   ])
+
+-- A call of a global of Main, or of a local (#745).
+abbrev pub call_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+call_r go c (global f ∷ args) s = read_call_r go c (global f) args s
+call_r go c (slot k ∷ args) s = read_call_r go c (slot k) args s
 call_r go c other s = (threw unsupported, s)
 
 -- `(a, b, ...)`: `Core.tuple` of the values; with an assignment among them, unsupported.
@@ -547,10 +567,7 @@ abbrev pub reval : ℕ → RCtx → Res → RState → Flow × RState
 reval zero c r s = (starved, s)
 reval (suc f) c (r_lit l) s = (elim (e.lit_value l) [ | ok v ↦ value v | thrown y ↦ threw unsupported ], s)
 reval (suc f) c (r_quoted x) s = (value (symbol x), s)
-reval (suc f) c (slot k) s = (elim (get_or (RState.locals s) k none) [
-    | some v ↦ value v
-    | none ↦ threw (undef_var_error (get_or (RCtx.names c) k []) local_scope)
-  ], s)
+reval (suc f) c (slot k) s = (flow_of (local_r c k s), s)
 reval (suc f) c (global x) s = global_r x c s
 reval (suc f) c (set_slot k v) s = then_r (reval f c v s) (λ w s1. (value w, set_local k w s1))
 reval (suc f) c (set_global x v) s = then_r (reval f c v s) (λ w s1. store_global x w s1)

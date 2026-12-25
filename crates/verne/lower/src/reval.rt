@@ -245,29 +245,60 @@ fn value_vals(v: Value, vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
     }
 }
 
-/// A call of a global of Main: its value first, then the arguments, then the value called (`rv.call_r`).
+/// A local's value, or its `UndefVarError` (`rv.local_r`).
+fn local_r(c: &RCtx, k: usize, s: &RState) -> Outcome
+    ensures { result ≡ rv.local_r c.now k s.now }
+{
+    let held = if k < s.locals.len() { s.locals[k].clone() } else { None };
+    match held {
+        Some(v) => Outcome::Ok(v),
+        None => Outcome::Thrown(Exception::UndefVarError(if k < c.names.len() { copy(&c.names[k]) } else { Vec::new() }, VarScope::Local)),
+    }
+}
+
+/// What a call calls (`rv.callee_r`): a global of Main's value, or a local's (#745).
+fn callee_r(c: &RCtx, g: &Res, s: &RState) -> Outcome
+    ensures { result ≡ rv.callee_r c.now g.now s.now }
+{
+    match g {
+        Res::Global(x) => eval::eval_ir::read_global(x, &s.process),
+        Res::Slot(k) => local_r(c, *k, s),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// A call, its arguments the latest first (`rv.read_call_r`): the callee's value first, then the
+/// arguments, then the value called; with keyword values, `kw_r`.
+fn read_call_r(f: u64, c: &RCtx, g: &Res, rest: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.read_call_r (rv.reval f) c.now g.now (reverse rest) s.old).0 }
+    ensures state { s.new ≡ (rv.read_call_r (rv.reval f) c.now g.now (reverse rest) s.old).1 }
+{
+    let mut items: Vec<CallArg> = Vec::new();
+    classify(rest, &mut items);
+    if any_kw(&items) {
+        return kw_r(f, c, g, items, s);
+    }
+    let mut ps: Vec<Res> = Vec::new();
+    pos_of(items, &mut ps);
+    // The callee's value first, as Julia 1.14 reads it (#667, 667c-2).
+    match callee_r(c, g, s) {
+        Outcome::Ok(v) => {
+            let vals = values_r(f, c, ps, s);
+            value_vals(v, vals, s)
+        }
+        Outcome::Thrown(y) => Flow::Stop(Stop::Threw(y)),
+    }
+}
+
+/// A call of a global of Main, or of a local (`rv.call_r`, #745).
 fn call_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.call_r (rv.reval f) c.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.call_r (rv.reval f) c.now (reverse rev) s.old).1 }
 {
     let mut rest = rev;
     match rest.pop() {
-        Some(Res::Global(g)) => {
-            let mut items: Vec<CallArg> = Vec::new();
-            classify(rest, &mut items);
-            if any_kw(&items) {
-                return kw_r(f, c, &g, items, s);
-            }
-            let mut ps: Vec<Res> = Vec::new();
-            pos_of(items, &mut ps);
-            // The callee's value first, as Julia 1.14 reads it (#667, 667c-2).
-            let v = match eval::eval_ir::read_global(&g, &s.process) {
-                Outcome::Ok(v) => v,
-                Outcome::Thrown(y) => return Flow::Stop(Stop::Threw(y)),
-            };
-            let vals = values_r(f, c, ps, s);
-            value_vals(v, vals, s)
-        }
+        Some(Res::Global(g)) => read_call_r(f, c, &Res::Global(g), rest, s),
+        Some(Res::Slot(k)) => read_call_r(f, c, &Res::Slot(k), rest, s),
         _ => Flow::Stop(Stop::Threw(Exception::Unsupported)),
     }
 }
@@ -433,7 +464,7 @@ fn append_vals(a: Vec<Value>, b: Vec<Value>) -> Vec<Value>
 
 /// A call with keyword values (`rv.kw_r`): the first pass, the keyword values and their tuple, the
 /// positional arguments, then `Core.kwcall`'s error.
-fn kw_r(f: u64, c: &RCtx, g: &[u8], rev: Vec<CallArg>, s: &mut RState) -> Flow<Value>
+fn kw_r(f: u64, c: &RCtx, g: &Res, rev: Vec<CallArg>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.kw_r (rv.reval f) c.now g.now (reverse rev) s.old).0 }
     ensures state { s.new ≡ (rv.kw_r (rv.reval f) c.now g.now (reverse rev) s.old).1 }
 {
@@ -443,7 +474,7 @@ fn kw_r(f: u64, c: &RCtx, g: &[u8], rev: Vec<CallArg>, s: &mut RState) -> Flow<V
             Flow::Val(kv) => match values_r(f, c, blks, s) {
                 Flow::Val(bv) => match invoke_r(b"tuple", append_vals(kv, bv), s) {
                     Flow::Val(_) => match args_r(f, c, ps, s) {
-                        Flow::Val(_) => Flow::Stop(Stop::Threw(eval::eval_ir::kw_read_error(&eval::eval_ir::read_global(g, &s.process)))),
+                        Flow::Val(_) => Flow::Stop(Stop::Threw(eval::eval_ir::kw_read_error(&callee_r(c, g, s)))),
                         Flow::Stop(sx) => Flow::Stop(sx),
                     },
                     other => other,
@@ -1113,13 +1144,7 @@ pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow<Value>
             Outcome::Thrown(_) => Flow::Stop(Stop::Threw(Exception::Unsupported)),
         },
         Res::Quoted(x) => Flow::Val(Value::Symbol(Box::new(x))),
-        Res::Slot(k) => {
-            let held = if k < s.locals.len() { s.locals[k].clone() } else { None };
-            match held {
-                Some(v) => Flow::Val(v),
-                None => Flow::Stop(Stop::Threw(Exception::UndefVarError(if k < c.names.len() { copy(&c.names[k]) } else { Vec::new() }, VarScope::Local))),
-            }
-        }
+        Res::Slot(k) => flow_of(local_r(c, k, s)),
         Res::Global(x) => global_r(&x, c, s),
         Res::SetSlot(k, v) => match reval(g, c, *v, s) {
             Flow::Val(w) => {
