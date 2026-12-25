@@ -125,6 +125,12 @@ export function resolveBlock(ours: string[], base: string[], theirs: string[]): 
   const added = bothAdded({ ours: strip(ours), base: strip(base), theirs: strip(theirs) }, false);
   if (added !== null) return { text: added.map(l => l + "\n").join(""), notes: ["both added (rowmerge)"] };
   const mo = pair(base, ours), mt = pair(base, theirs);
+  // Names with a digit that one side took out of the whole block, such as a renumbering's `d-eq108` to
+  // `d-eq110` (B42: #2140 renumbered, #1723 had added a term to one of those lines with the old number,
+  // and the word merge kept it, which Rattle then refused). A merged line still holding one is left.
+  const numbered = (ls: string[]) => new Set(ls.join("").match(/[A-Za-z_]*\d[A-Za-z0-9_]*/g) ?? []);
+  const nb = numbered(base), no = numbered(ours), nt = numbered(theirs);
+  const gone = new Set([...nb].filter(x => !nt.has(x) || !no.has(x)));
   const invO = new Map([...mo].map(([k, v]) => [v, k])), invT = new Map([...mt].map(([k, v]) => [v, k]));
   const res = new Map<number, string | null>();
   let ok = true;
@@ -137,7 +143,11 @@ export function resolveBlock(ours: string[], base: string[], theirs: string[]): 
     else {
       const w = mergeWords(b, o, t);
       if (w === null) { ok = false; notes.push(`both changed, overlapping: ${b.slice(0, 40)}`); }
-      else { res.set(i, w); notes.push(`word-merged: ${b.slice(0, 40)}`); }
+      else {
+        const stale = [...numbered([w])].filter(x => gone.has(x));
+        if (stale.length > 0) { ok = false; notes.push(`word-merged, but keeps ${stale.map(x => `\`${x}\``).join(", ")}, which one side renamed away: ${b.slice(0, 40)}`); }
+        else { res.set(i, w); notes.push(`word-merged: ${b.slice(0, 40)}`); }
+      }
     }
   });
   if (!ok) return { text: null, notes };
