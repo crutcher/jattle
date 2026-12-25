@@ -641,7 +641,7 @@ programs of them for `difftest lower run`.
   bindings' (`slots_in`), which `resolve` gives but no proof states yet. `proofs/Ends.antt` proves the code ends with a
   terminator (`lower-ends`, `body-ends`): the `return` `lower_build` ends it with. `proofs/Labels.antt` proves every
   jump is to one of its statements (`lower-labels`, `body-labels`; by induction in `cmp-labels`): every
-  form places each label it takes, and jumps only to labels already taken, with fewer than `top` labels. `lowering_m5_gives_well_formed_code` checks whole codes, bodies included, on 1,000
+  form places each label it takes, and jumps only to labels already taken, with fewer than `top` labels. `proofs/Dominate.antt` holds part 5's invariant, that every use of a temporary is dominated by its definition (`Dm`). Each node's new items are a closed segment: the labels they place are the node's own, and they jump only to those or to the enclosing loops' labels. Each use names one of the node's temporaries, which `ys` splits around (`Dom`, which ir's `slice-dominates` turns into `dominates`), or one the context holds. A value's tail lets the parent extend the slice. `for_node-dom` proves `Dm` for `for`, given it for its parts (`DGo`), as the pilot; the other forms and the induction are still to come (#2035). `lowering_m5_gives_well_formed_code` checks whole codes, bodies included, on 1,000
   generated definitions (`lower_testing`'s `definition`), and `tools/typescript/src/ir_parity.ts` counts the
   codes `well_formed` refuses (0; 519 before).
 - **Destructuring** (#378): desugaring (`pat`, `tup`, `pnames`, `decl_all`, and `eq_of`'s and
