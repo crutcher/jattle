@@ -5,9 +5,9 @@
     python3 docs/frontier/reviews/02/a1/timing.py julia JULIA                  # the yardstick
     python3 docs/frontier/reviews/02/a1/timing.py table                        # the tables, from results/*.txt
 
-A batch is one program. Each round of it runs every arm once, in a new order, pinned to one core. A batch with a
-load over 4 at either end is spoiled: its runs are set aside in results/spoiled.txt and it runs again later; after
-two spoiled batches the script stops."""
+A batch is one program. Each round of it runs every arm once, in a new order, pinned to one core. A batch counts
+(results/raw.txt) if the two identical runs of the recursion agree within 3% in median user time; else it goes to
+results/spoiled.txt. The load is written beside each batch and throws nothing away."""
 import hashlib
 import math
 import os
@@ -23,7 +23,7 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent
 RESULTS = HERE / "results"
 CPU = "31"
-LOAD = 4.0
+APART = 0.03
 # batch: rounds
 BATCHES = {"fib": 21, "deep": 21, "prints": 21, "conformance": 21, "first_byte": 15, "loop": 15}
 ARMS = ["machine", "recursion", "again", "main"]
@@ -59,7 +59,6 @@ def batch(name, commands, runner, folder, log):
     """commands: arm -> argv before the program."""
     rng = random.Random(name)
     log.append(f"# batch {name} start {time.strftime('%FT%T')} uptime: {uptime()}")
-    start = os.getloadavg()[0]
     programs = sorted(pathlib.Path("tests/conformance/run").glob("*.jl")) if name == "conformance" else [HERE / "programs" / f"{name}.jl"]
     programs = [os.path.relpath(p) for p in programs]
     differ = set()
@@ -86,28 +85,18 @@ def batch(name, commands, runner, folder, log):
         for arm in commands:
             wall, user, sys_, rss, code, said = sums[arm]
             log.append(f"{name} {n} {arm} wall={wall:.4f} user={user:.6f} sys={sys_:.6f} rss_kb={rss} exit={code} out={said.hexdigest()[:12]}")
-    end = os.getloadavg()[0]
     log.append(f"# batch {name} end {time.strftime('%FT%T')} programs={len(programs)} differ={sorted(differ)} uptime: {uptime()}")
-    return start <= LOAD and end <= LOAD
 
 
-def run_batches(names, arms_of, file, runner, folder):
-    queue, spoiled = list(names), 0
-    while queue:
-        name = queue.pop(0)
-        while os.getloadavg()[0] > LOAD:
-            print(f"load {os.getloadavg()[0]:.1f}: waiting", flush=True)
-            time.sleep(60)
-        log = []
-        good = batch(name, arms_of(name), runner, folder, log)
-        with open(RESULTS / (file if good else "spoiled.txt"), "a") as f:
-            f.write("\n".join(log) + "\n")
-        print(f"{name}: {'kept' if good else 'spoiled'}; {uptime()}", flush=True)
-        if not good:
-            spoiled += 1
-            if spoiled >= 2:
-                sys.exit("two spoiled batches: stopping")
-            queue.append(name)
+def noise(name, log):
+    """How far the two runs of the recursion differ, as a share."""
+    key = "total_s" if name == "first_byte" else "user"
+    runs = {}
+    for line in log:
+        if not line.startswith("#"):
+            _, _, arm, *fields = line.split()
+            runs.setdefault(arm, []).append(float(dict(f.split("=") for f in fields)[key]))
+    return abs(statistics.median(runs["again"]) / statistics.median(runs["recursion"]) - 1)
 
 
 def with_tools(go):
@@ -125,7 +114,14 @@ def run(main, stream, names):
             shutil.copy(source, folder / arm)
         commands = {arm: [str(folder / arm)] for arm in ARMS}
         commands["machine"].append("--machine")
-        run_batches(names or list(BATCHES), lambda _: commands, "raw.txt", runner, folder)
+        for name in names or list(BATCHES):
+            log = []
+            batch(name, commands, runner, folder, log)
+            apart = noise(name, log)
+            log.append(f"# batch {name} recursion runs differ by {apart:.1%}: {'kept' if apart <= APART else 'spoiled'}")
+            with open(RESULTS / ("raw.txt" if apart <= APART else "spoiled.txt"), "a") as f:
+                f.write("\n".join(log) + "\n")
+            print(log[-1], uptime(), flush=True)
     with_tools(go)
 
 
@@ -133,8 +129,12 @@ def julia(binary):
     def go(runner, folder):
         commands = {"min": [binary, "--startup-file=no", "--compile=min"], "default": [binary, "--startup-file=no"]}
         for name in ["empty", "fib", "loop"]:
-            BATCHES.setdefault(name, 15)
-        run_batches(["empty", "fib", "loop"], lambda _: commands, "julia.txt", runner, folder)
+            BATCHES[name] = 7
+            log = []
+            batch(name, commands, runner, folder, log)
+            with open(RESULTS / "julia.txt", "a") as f:
+                f.write("\n".join(log) + "\n")
+            print(f"julia {name}: done; {uptime()}", flush=True)
     with_tools(go)
 
 
@@ -158,7 +158,8 @@ def table():
     median = lambda name, arm, key="user": statistics.median(float(r[key]) for r in rows[name][arm])
     print("| Program | Arm | Runs | User s, median | min | middle half | sys s, median | wall s, median | Peak MB |")
     print("|---|---|---|---|---|---|---|---|---|")
-    for name in RATIOS:
+    present = [name for name in RATIOS if name in rows]
+    for name in present:
         for arm in ARMS:
             r = rows[name][arm]
             print(f"| {name} | {arm} | {len(r)} | {spread([float(x['user']) for x in r])} | {median(name, arm, 'sys'):.3f} "
@@ -167,7 +168,7 @@ def table():
     print("| Program | Forecast | machine / recursion | recursion again / recursion (noise) | recursion / main (streaming) | peak memory, machine / recursion |")
     print("|---|---|---|---|---|---|")
     ratios = {}
-    for name in RATIOS:
+    for name in present:
         ratios[name] = [median(name, "machine") / median(name, "recursion"), median(name, "again") / median(name, "recursion"),
                         median(name, "recursion") / median(name, "main")]
         memory = max(int(x["rss_kb"]) for x in rows[name]["machine"]) / max(int(x["rss_kb"]) for x in rows[name]["recursion"])
