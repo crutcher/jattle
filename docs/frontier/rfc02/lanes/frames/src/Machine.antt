@@ -1,0 +1,153 @@
+-- One stack of frames. A frame holds many activations, and an activation may have several calls out at once.
+from Prim.Native.Nat use suc, zero, ℕ
+from frames.Code use
+    Code, Ins, Later, Mem, Out, Regs, asked, bad, branch, call, early, enter, exec, gives, good,
+    julia_all, known, put, put_off, ret, set, store
+from native.Bool use eqb
+from native.List use drop, length, take
+from std.Bool use cond
+from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- One activation
+
+-- It walks through its code: it does what it can, puts off what needs an answer that isn't here, and gathers calls.
+-- It stops where it can't go on: at a call, a branch or a store that needs an answer, or at its end with calls still out.
+pub data Walked : Type 0 where
+  fell : Mem → Walked
+  over : ℕ → Mem → Walked
+  stops : Regs → List Later → Code → Mem → Walked
+
+abbrev pub try_now : {A : Type 0} → Mem → Regs → Ins → A → (ℕ → A) → A
+try_now m e i failed go = elim (exec m e i) [ good v ↦ go v | bad _ ↦ failed ]
+
+abbrev pub walk : Mem → Code → Regs → List Later → Walked
+walk m (ret r) e [] = over (e r) m
+walk m (ret r) e (x ∷ l) = stops e (x ∷ l) (ret r) m
+walk m (set d i k) e l =
+    cond (early d i l) (try_now m e i (fell m) λ v. walk m k (put e d v) l)
+      (walk m k e (put_off d i ∷ l))
+walk m (call d rs k) e l =
+    cond (known rs l) (walk m k e (asked d (map e rs) ∷ l)) (stops e l (call d rs k) m)
+walk m (store a v k) e l =
+    cond (known (a ∷ v ∷ []) l) (walk (put m (e a) (e v)) k e l) (stops e l (store a v k) m)
+walk m (branch c t u) e l =
+    cond (known (c ∷ []) l) (cond (eqb (e c) 0) (walk m u e l) (walk m t e l))
+      (stops e l (branch c t u) m)
+
+abbrev pub asks : List Later → List (List ℕ)
+asks [] = []
+asks (asked _ rs ∷ l) = rs ∷ asks l
+asks (put_off _ _ ∷ l) = asks l
+
+-- When the answers are here (newest first), what was put off is done in the order of the code.
+abbrev pub finish : Mem → List Later → List ℕ → Regs → Option Regs
+finish m [] vs e = some e
+finish m (asked d _ ∷ l) [] e = none
+finish m (asked d _ ∷ l) (v ∷ vs) e =
+    elim (finish m l vs e) [ none ↦ none | some e' ↦ some (put e' d v) ]
+finish m (put_off d i ∷ l) vs e =
+    elim (finish m l vs e) [ none ↦ none | some e' ↦ try_now m e' i none λ v. some (put e' d v) ]
+
+-- ---- A piece: up to `b` activations that run together
+
+pub data Act : Type 0 where
+  answered : ℕ → Act
+  waiting : Regs → List Later → Code → Act
+
+pub data Piece : Type 0 where
+  broke : Mem → Piece
+  piece : List Act → Mem → Piece
+
+abbrev pub add : Act → Piece → Piece
+add a (broke m) = broke m
+add a (piece ps m) = piece (a ∷ ps) m
+
+abbrev pub next : Walked → (Mem → Piece) → Piece
+next (fell m) f = broke m
+next (over v m) f = add (answered v) (f m)
+next (stops e l k m) f = add (waiting e l k) (f m)
+
+abbrev pub start : Code → Mem → List (List ℕ) → Piece
+start body m [] = piece [] m
+start body m (x ∷ xs) = next (walk m body (enter x) []) λ m'. start body m' xs
+
+abbrev pub calls : Act → List (List ℕ)
+calls (answered _) = []
+calls (waiting _ l _) = reverse (asks l)
+
+abbrev pub all_calls : List Act → List (List ℕ)
+all_calls [] = []
+all_calls (a ∷ ps) = calls a ++ all_calls ps
+
+abbrev pub resume : Mem → Act → List ℕ → Walked
+resume m (answered v) vs = over v m
+resume m (waiting e l k) vs =
+    elim (finish m l (reverse vs) e) [ none ↦ fell m | some e' ↦ walk m k e' [] ]
+
+abbrev pub join : Mem → List Act → List ℕ → Piece
+join m [] vs = piece [] m
+join m (a ∷ ps) vs =
+    next (resume m a (take (length (calls a)) vs)) λ m'. join m' ps (drop (length (calls a)) vs)
+
+abbrev pub all_over : List Act → Option (List ℕ)
+all_over [] = some []
+all_over (answered v ∷ ps) = elim (all_over ps) [ none ↦ none | some vs ↦ some (v ∷ vs) ]
+all_over (waiting _ _ _ ∷ ps) = none
+
+-- ---- The stack
+
+-- In which order the calls of a piece stand in the new frame is free: each activation's side by side, or all first calls before all second ones.
+pub record Layout : Type 0 where
+  pub lay : List (List ℕ) → List (List ℕ)
+  pub back : List ℕ → List ℕ
+
+-- A frame whose piece waits: the piece, the activations that haven't started, and the answers of those before the piece.
+pub data Frame : Type 0 where
+  frame : List Act → List (List ℕ) → List ℕ → Frame
+
+pub data Machine : Type 0 where
+  running : List (List ℕ) → List ℕ → List Frame → Mem → Machine  -- the top frame: not started, answers; and its callers
+  answers : List ℕ → Mem → Machine
+  fallback : Mem → Machine
+
+mod _ (body : Code) (b : ℕ) (L : Layout) where
+  -- After a piece has run: its answers, or ALL its calls into one new frame.
+  abbrev pub settle : Piece → List (List ℕ) → List ℕ → List Frame → Machine
+  settle (broke m) todo done up = fallback m
+  settle (piece ps m) todo done up =
+      elim (all_over ps) [
+      | some vs ↦ running todo (done ++ vs) up m
+      | none ↦ running (L.lay (all_calls ps)) [] (frame ps todo done ∷ up) m
+      ]
+
+  abbrev pub step : Machine → Machine
+  step (running [] done [] m) = answers done m
+  step (running [] done (frame ps todo done' ∷ up) m) =
+      settle (join m ps (L.back done)) todo done' up
+  step (running (x ∷ xs) done up m) =
+      settle (start body m (take b (x ∷ xs))) (drop b (x ∷ xs)) done up
+  step (answers vs m) = answers vs m
+  step (fallback m) = fallback m
+
+  abbrev pub moves : ℕ → Machine → Machine
+  moves zero s = s
+  moves (suc n) s = moves n (step s)
+
+  abbrev pub stopped : Machine → Machine
+  stopped (running _ _ _ m) = fallback m
+  stopped (answers vs m) = answers vs m
+  stopped (fallback m) = fallback m
+
+  -- The frame machine with a budget of moves.
+  abbrev pub by_frames : ℕ → List (List ℕ) → Mem → Machine
+  by_frames budget xs m = stopped (moves budget (running xs [] [] m))
+
+  -- The engine: the frame machine, and Julia's order if that falls back, on the memory that it left behind.
+  abbrev pub otherwise : (Mem → Out (List ℕ)) → Machine → Out (List ℕ)
+  otherwise f (running _ _ _ m) = f m
+  otherwise f (answers vs m) = gives vs m
+  otherwise f (fallback m) = f m
+
+  abbrev pub engine : ℕ → ℕ → List (List ℕ) → Mem → Out (List ℕ)
+  engine budget n xs m = otherwise (julia_all body n xs) (by_frames budget xs m)

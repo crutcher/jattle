@@ -1,0 +1,298 @@
+-- The fast path isn't empty: if every element finishes without an error in Julia's order, some budget is enough for the frame machine.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from frames.Ahead use Ans, Future, Goes, Tame, gives_inj, size, then_gives, walk_first, walk_goes
+from frames.Code use
+    Code, Later, Mem, Out, Regs, branch, call, enter, gives, julia, julia_all, out, quiet, ret,
+    run, set, store, throws
+from frames.Fuel use julia_tame
+from frames.Machine use
+    Act, Frame, Layout, Machine, Piece, Walked, all_calls, all_over, answered, answers, asks,
+    by_frames, calls, fell, finish, frame, join, moves, next, over, piece, resume, running,
+    settle, start, step, stopped, stops, waiting, walk
+from frames.Pieces use Gives, Met, Met₁, Quiets
+from frames.PutOff use All2
+from frames.Sides use Fair, all2_append, all2_length, all2_reverse
+from native.List use drop, drop_left, length, length-drop, take, take-append-drop, take_left
+from native.Nat use le_refl
+from std.Bool use true
+from std.List use List, [], append-nil, append_assoc, reverse, reverse-reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+all2_take : {A B : Type 0} (R : A → B → Type 0) (n : ℕ) (xs : List A) (ys : List B)
+    → All2 R xs ys
+    → All2 R (take n xs) (take n ys) × All2 R (drop n xs) (drop n ys)
+all2_take R zero xs ys a = (tt, a)
+all2_take R (suc n) [] [] a = (tt, tt)
+all2_take R (suc n) [] (_ ∷ _) a = absurd a
+all2_take R (suc n) (_ ∷ _) [] a = absurd a
+all2_take R (suc n) (x ∷ xs) (y ∷ ys) (r, a) =
+    let (b, c) = all2_take R n xs ys a in ((r, b), c)
+
+-- No activation has more than `s` of its code left.
+abbrev pub Small : ℕ → List Act → Type 0
+Small s [] = Unit {0}
+Small s (answered _ ∷ ps) = Small s ps
+Small s (waiting _ _ k ∷ ps) = (size k ≤ s) × Small s ps
+
+mod _ (body : Code) (m : Mem) (h : quiet body ≡ true) where
+  -- The piece didn't break, and it is on the way to `us`.
+  abbrev Runs : ℕ → ℕ → List ℕ → Piece → Type 0
+  Runs n s us p =
+      (ps : List Act) × (p ≡ piece ps m) × Quiets ps × All2 (Gives body m n) ps us × Small s ps
+
+  tame : (n : ℕ) → Tame (julia body n) m
+  tame n x v m' z = julia_tame body h n x m m' v z
+
+  next_goes : (n s v : ℕ) (us : List ℕ) (f : Mem → Piece)
+      → Runs n s us (f m)
+      → (r : Walked) → Goes (julia body n) m v s r
+      → Runs n s (v ∷ us) (next r f)
+  next_goes n s v us f t (fell m') g = absurd g
+  next_goes n s v us f (ps, p, q, a, z) (over w m') (x, y) =
+      (answered w ∷ ps, rw (x, p) refl, q, (y, a), z)
+  next_goes n s v us f (ps, p, q, a, z) (stops e l k m') (x, y, w, u) =
+      (waiting e l k ∷ ps, rw (x, p) refl, (y, q), (w, a), (u, z))
+
+  start_goes : (n : ℕ) (xs : List (List ℕ)) (us : List ℕ)
+      → All2 (Ans (julia body (suc n)) m) xs us
+      → Runs n (size body) us (start body m xs)
+  start_goes n [] [] a = ([], refl, tt, tt, tt)
+  start_goes n [] (_ ∷ _) a = absurd a
+  start_goes n (_ ∷ _) [] a = absurd a
+  start_goes n (x ∷ xs) (u ∷ us) (r, a) =
+      next_goes n (size body) u us (λ m'. start body m' xs) (start_goes n xs us a) _
+        (walk_goes (julia body n) m (tame n) body h (enter x) [] u ([], tt, enter x, refl, r))
+
+  join_goes : (n s : ℕ) (ps : List Act) (vs us : List ℕ)
+      → Quiets ps
+      → Small (suc s) ps
+      → Met body m n ps vs us
+      → Runs n s us (join m ps vs)
+  join_goes n s [] vs [] q z t = ([], refl, tt, tt, tt)
+  join_goes n s [] vs (_ ∷ _) q z t = absurd t
+  join_goes n s (_ ∷ _) vs [] q z t = absurd t
+  join_goes n s (answered w ∷ ps) vs (u ∷ us) q z (t, t') =
+      next_goes n s u us (λ m'. join m' ps vs) (join_goes n s ps vs us q z t') (over w m) (refl, t)
+  join_goes n s (waiting e l k ∷ ps) vs (u ∷ us) (q, q') (z, z') ((e₁, p, r), t') =
+      let j = length (reverse (asks l)) in
+      next_goes n s u us (λ m'. join m' ps (drop j vs)) (join_goes n s ps (drop j vs) us q' z' t')
+        (resume m (waiting e l k) (take j vs))
+        (rw p (walk_first (julia body n) m (tame n) k q e₁ u s ([], tt, e₁, refl, r) z))
+
+  -- The calls have answers, and with them the piece gives `us`.
+  gives_met : (n : ℕ) (ps : List Act) (us : List ℕ)
+      → All2 (Gives body m n) ps us
+      → (vs : List ℕ) × All2 (Ans (julia body n) m) (all_calls ps) vs × Met body m n ps vs us
+  gives_met n [] [] a = ([], tt, tt)
+  gives_met n [] (_ ∷ _) a = absurd a
+  gives_met n (_ ∷ _) [] a = absurd a
+  gives_met n (p ∷ ps) (u ∷ us) (g, a) =
+      let (ws, b, t) = one p g in
+      let (vs, b', t') = gives_met n ps us a in
+      let same = all2_length _ (calls p) ws b in
+      (ws ++ vs, all2_append _ (calls p) (all_calls ps) ws vs b b',
+        (subst (λ y. Met₁ body m n p y u) (sym (ap (λ j. take j (ws ++ vs)) same ∙ take_left ws vs))
+            t,
+          subst (λ y. Met body m n ps y us)
+            (sym (ap (λ j. drop j (ws ++ vs)) same ∙ drop_left ws vs)) t'))
+    where
+      one : (p : Act)
+          → Gives body m n p u
+          → (ws : List ℕ) × All2 (Ans (julia body n) m) (calls p) ws × Met₁ body m n p ws u
+      one (answered w) g = ([], tt, g)
+      one (waiting e l k) (vs, b, e₁, x, y) =
+          (reverse vs, all2_reverse _ (asks l) vs b,
+            (e₁, ap (λ z. finish m l z e) (reverse-reverse vs) ∙ x, y))
+
+  over_is : (n : ℕ) (ps : List Act) (us vs : List ℕ)
+      → All2 (Gives body m n) ps us
+      → all_over ps ≡ some vs
+      → vs ≡ us
+  over_is n [] [] vs a p = cc
+  over_is n [] (_ ∷ _) vs a p = absurd a
+  over_is n (_ ∷ _) [] vs a p = absurd a
+  over_is n (waiting _ _ _ ∷ ps) (u ∷ us) vs a p = absurd cc
+  over_is n (answered w ∷ ps) (u ∷ us) vs (g, a) p =
+      go (λ ws. over_is n ps us ws a) (all_over ps) refl p
+    where
+      go : ((ws : List ℕ) → all_over ps ≡ some ws → ws ≡ us)
+          → (o : Option (List ℕ)) → all_over ps ≡ o
+          → elim o [ none ↦ none | some ws ↦ some (w ∷ ws) ] ≡ some vs
+          → vs ≡ u ∷ us
+      go ih none q p = absurd cc
+      go ih (some ws) q p = let r : ws ≡ us = ih ws q in cc
+
+  -- An activation that waits has some code left.
+  some_left : (ps : List Act) → Small 0 ps → all_over ps ≡ none → ⊥
+  some_left [] z p = absurd cc
+  some_left (waiting _ _ k ∷ ps) (z, _) p = positive k z
+    where
+      positive : (k : Code) → size k ≤ 0 → ⊥
+      positive (ret _) z = absurd omega
+      positive (set _ _ _) z = absurd omega
+      positive (call _ _ _) z = absurd omega
+      positive (store _ _ _) z = absurd omega
+      positive (branch _ _ _) z = absurd omega
+  some_left (answered w ∷ ps) z p = go (some_left ps z) (all_over ps) refl p
+    where
+      go : (all_over ps ≡ none → ⊥)
+          → (o : Option (List ℕ)) → all_over ps ≡ o
+          → elim o [ none ↦ none | some ws ↦ some (w ∷ ws) ] ≡ none
+          → ⊥
+      go ih none q p = ih q
+      go ih (some ws) q p = absurd cc
+
+  mod _ (b : ℕ) (L : Layout) (fair : Fair L) where
+    abbrev go_on : ℕ → Machine → Machine
+    go_on = moves body (suc b) L
+
+    abbrev Leads : Machine → Machine → Type 0
+    Leads s s' = (k : ℕ) × (go_on k s ≡ s')
+
+    moves_add : (k k' : ℕ) (s : Machine) → go_on (k + k') s ≡ go_on k' (go_on k s)
+    moves_add zero k' s = ap (λ j. go_on j s) {x = zero + k'} {y = k'} omega
+    moves_add (suc k) k' s =
+        ap (λ j. go_on j s) {x = suc k + k'} {y = suc (k + k')} omega
+        ∙ moves_add k k' (step body (suc b) L s)
+
+    leads_on : (s s' s'' : Machine) → Leads s s' → Leads s' s'' → Leads s s''
+    leads_on s s' s'' (k, p) (k', p') = (k + k', moves_add k k' s ∙ ap (go_on k') p ∙ p')
+
+    -- A frame above any others: all its activations get their answers.
+    abbrev Works : ℕ → Type 0
+    Works n = (todo : List (List ℕ)) (ws : List ℕ)
+        → All2 (Ans (julia body n) m) todo ws
+        → (done : List ℕ) (up : List Frame)
+        → Leads (running todo done up m) (running [] (done ++ ws) up m)
+
+    -- A piece has run and has at most `s` code left: induction on that.
+    settles : (n : ℕ)
+        → Works n
+        → (s : ℕ) (ps : List Act) (us : List ℕ) → Quiets ps
+        → All2 (Gives body m n) ps us
+        → Small s ps
+        → (todo : List (List ℕ)) (done : List ℕ) (up : List Frame)
+        → Leads (settle body (suc b) L (piece ps m) todo done up) (running todo (done ++ us) up m)
+    settles n works zero ps us q a z todo done up = go (all_over ps) refl
+      where
+        go : (o : Option (List ℕ))
+            → all_over ps ≡ o
+            → Leads
+                (elim o [
+                | some vs ↦ running todo (done ++ vs) up m
+                | none ↦ running (L.lay (all_calls ps)) [] (frame ps todo done ∷ up) m
+                ])
+                (running todo (done ++ us) up m)
+        go (some vs) p = (0, ap (λ y. running todo (done ++ y) up m) (over_is n ps us vs a p))
+        go none p = absurd (some_left ps z p)
+    settles n works (suc s) ps us q a z todo done up =
+        go (λ ps. settles n works s ps us) (all_over ps) refl
+      where
+        go : ((ps : List Act)
+              → Quiets ps
+              → All2 (Gives body m n) ps us
+              → Small s ps
+              → (todo : List (List ℕ)) (done : List ℕ) (up : List Frame)
+              → Leads (settle body (suc b) L (piece ps m) todo done up)
+                  (running todo (done ++ us) up m))
+            → (o : Option (List ℕ)) → all_over ps ≡ o
+            → Leads
+                (elim o [
+                | some vs ↦ running todo (done ++ vs) up m
+                | none ↦ running (L.lay (all_calls ps)) [] (frame ps todo done ∷ up) m
+                ])
+                (running todo (done ++ us) up m)
+        go ih (some vs) p =
+            (0, ap (λ y. running todo (done ++ y) up m) (over_is n ps us vs a p))
+        go ih none p =
+            let (vs, c, t) = gives_met n ps us a in
+            let (ws, c', back) = fair.away _ (all_calls ps) vs c in
+            let (qs, r, q', a', z') =
+              join_goes n s ps (L.back ws) us q z
+                (subst (λ y. Met body m n ps y us) (sym back) t) in
+            leads_on _ _ _ (works (L.lay (all_calls ps)) ws c' [] (frame ps todo done ∷ up))
+              (leads_on _ (settle body (suc b) L (join m ps (L.back ws)) todo done up) _ (1, refl)
+                (subst
+                  (λ y.
+                    Leads (settle body (suc b) L y todo done up) (running todo (done ++ us) up m))
+                  (sym r) (ih qs q' a' z' todo done up)))
+
+    done_already : (done : List ℕ) (up : List Frame)
+        → Leads (running [] done up m) (running [] (done ++ []) up m)
+    done_already done up = (0, ap (λ y. running [] y up m) (sym (append-nil done)))
+
+    -- `len` bounds how many activations haven't started.
+    level : (n : ℕ)
+        → Works n
+        → (len : ℕ) (todo : List (List ℕ)) → length todo ≤ len
+        → (ws : List ℕ) → All2 (Ans (julia body (suc n)) m) todo ws
+        → (done : List ℕ) (up : List Frame)
+        → Leads (running todo done up m) (running [] (done ++ ws) up m)
+    level n works len [] short [] a done up = done_already done up
+    level n works len [] short (_ ∷ _) a done up = absurd a
+    level n works zero (x ∷ xs) short ws a done up = absurd omega
+    level n works (suc len) (x ∷ xs) short ws a done up =
+        let now = take (suc b) (x ∷ xs) in
+        let later = drop (suc b) (x ∷ xs) in
+        let us = take (suc b) ws in
+        let vs = drop (suc b) ws in
+        let (a₁, a₂) = all2_take _ (suc b) (x ∷ xs) ws a in
+        let (ps, p, q, g, z) = start_goes n now us a₁ in
+        let shorter : length later ≤ len = omega (length-drop (suc b) (x ∷ xs), short) in
+        leads_on _ (settle body (suc b) L (start body m now) later done up) _ (1, refl)
+          (leads_on _ (running later (done ++ us) up m) _
+            (subst
+              (λ y.
+                Leads (settle body (suc b) L y later done up) (running later (done ++ us) up m))
+              (sym p) (settles n works (size body) ps us q g z later done up))
+            (subst (λ y. Leads (running later (done ++ us) up m) (running [] y up m))
+              (append_assoc done us vs ∙ ap (λ y. done ++ y) (take-append-drop (suc b) ws))
+              (level n works len later shorter vs a₂ (done ++ us) up)))
+
+    works : (n : ℕ) → Works n
+    works zero [] [] a done up = done_already done up
+    works zero [] (_ ∷ _) a done up = absurd a
+    works zero (_ ∷ _) [] a done up = absurd a
+    works zero (_ ∷ _) (_ ∷ _) (r, _) done up = absurd cc
+    works (suc n) todo ws a done up = level n (works n) (length todo) todo (le_refl _) ws a done up
+
+    stays : (k : ℕ) (vs : List ℕ) → go_on k (answers vs m) ≡ answers vs m
+    stays zero vs = refl
+    stays (suc k) vs = stays k vs
+
+    enough : (n : ℕ) (xs : List (List ℕ)) (vs : List ℕ)
+        → All2 (Ans (julia body n) m) xs vs
+        → (k : ℕ)
+          × ((budget : ℕ) → k ≤ budget → by_frames body (suc b) L budget xs m ≡ answers vs m)
+    enough n xs vs a =
+        let (k, p) = works n xs vs a [] [] in
+        (suc k, λ budget more.
+          let r = budget - suc k in
+          ap (λ j. stopped body (suc b) L (go_on j (running xs [] [] m))) {x = budget}
+            {y = k + suc r} omega
+          ∙ ap (stopped body (suc b) L) (moves_add k (suc r) _ ∙ ap (go_on (suc r)) p ∙ stays r vs))
+
+  each : (n : ℕ) (xs : List (List ℕ)) (vs : List ℕ) (m' : Mem)
+      → julia_all body n xs m ≡ gives vs m'
+      → All2 (Ans (julia body n) m) xs vs
+  each n [] vs m' p = subst (All2 (Ans (julia body n) m) []) (gives_inj p).0 tt
+  each n (x ∷ xs) vs m' p =
+      let (v, m₁, r, p') = then_gives _ _ vs m' p in
+      let same : m₁ ≡ m = tame n x v m₁ r in
+      let (vs', m₂, r', p'') =
+        then_gives (julia_all body n xs m₁) (λ vs m''. gives (v ∷ vs) m'') vs m' p' in
+      subst (All2 (Ans (julia body n) m) (x ∷ xs)) (gives_inj p'').0
+        (r ∙ ap (gives v) same, each n xs vs' m₂ (ap (julia_all body n xs) (sym same) ∙ r'))
+
+-- ---- The theorem
+
+-- If every element answers in Julia's order, there is a budget from which on the frame machine gives the same answers, with any block of 1 or more and any fair layout.
+pub frames_answer : (body : Code) (b : ℕ) (L : Layout)
+    → Fair L
+    → quiet body ≡ true
+    → (n : ℕ) (xs : List (List ℕ)) (m m' : Mem) (vs : List ℕ) → julia_all body n xs m ≡ gives vs m'
+    → (k : ℕ)
+      × ((budget : ℕ) → k ≤ budget → by_frames body (suc b) L budget xs m ≡ answers vs m)
+frames_answer body b L fair h n xs m m' vs p =
+    enough body m h b L fair n xs vs (each body m h n xs vs m' p)

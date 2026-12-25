@@ -1,0 +1,135 @@
+-- Fuel is only a bound: with more of it, an outcome that was there stays the same. And a body that doesn't write leaves memory as it was.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from frames.Ahead use gives_inj, got_gives, then_gives
+from frames.Code use
+    Code, Got, Mem, Out, Regs, bad, branch, call, enter, exec, gives, good, got, julia, julia_all,
+    out, put, quiet, ret, run, set, store, then, throws
+from frames.PutOff use and_left, and_right
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `o` is no outcome yet, or `o'` is the same outcome.
+abbrev pub Below : {A : Type 0} → Out A → Out A → Type 0
+Below out o' = Unit {0}
+Below (throws x m) o' = throws x m ≡ o'
+Below (gives v m) o' = gives v m ≡ o'
+
+below_refl : {A : Type 0} (o : Out A) → Below o o
+below_refl out = tt
+below_refl (throws x m) = refl
+below_refl (gives v m) = refl
+
+then_below : {A B : Type 0} (o o' : Out A) (g g' : A → Mem → Out B)
+    → Below o o'
+    → ((v : A) (m : Mem) → Below (g v m) (g' v m))
+    → Below (then o g) (then o' g')
+then_below out o' g g' h k = tt
+then_below (throws x m) o' g g' h k = subst (λ o. Below (throws x m) (then o g')) h refl
+then_below (gives v m) o' g g' h k = subst (λ o. Below (g v m) (then o g')) h (k v m)
+
+run_below : (f g : List ℕ → Mem → Out ℕ)
+    → ((x : List ℕ) (m : Mem) → Below (f x m) (g x m))
+    → (c : Code) (e : Regs) (m : Mem) → Below (run f c e m) (run g c e m)
+run_below f g h (ret r) e m = refl
+run_below f g h (set d i k) e m = go (exec m e i) λ w. run_below f g h k (put e d w) m
+  where
+    go : (x : Got)
+        → ((w : ℕ) → Below (run f k (put e d w) m) (run g k (put e d w) m))
+        → Below (got x m λ v. run f k (put e d v) m) (got x m λ v. run g k (put e d v) m)
+    go (good w) ih = ih w
+    go (bad x) ih = refl
+run_below f g h (call d rs k) e m =
+    then_below _ _ _ _ (h (map e rs) m) λ v m'. run_below f g h k (put e d v) m'
+run_below f g h (store a v k) e m = run_below f g h k e (put m (e a) (e v))
+run_below f g h (branch c t u) e m =
+    go (eqb (e c) 0) (run_below f g h t e m) (run_below f g h u e m)
+  where
+    go : (b : Bool)
+        → Below (run f t e m) (run g t e m)
+        → Below (run f u e m) (run g u e m)
+        → Below (cond b (run f u e m) (run f t e m)) (cond b (run g u e m) (run g t e m))
+    go true x y = y
+    go false x y = x
+
+mod _ (body : Code) where
+  one_more : (n : ℕ) (x : List ℕ) (m : Mem) → Below (julia body n x m) (julia body (suc n) x m)
+  one_more zero x m = tt
+  one_more (suc n) x m =
+      run_below (julia body n) (julia body (suc n)) (one_more n) body (enter x) m
+
+  below_trans : {A : Type 0} (o o' o'' : Out A) → Below o o' → Below o' o'' → Below o o''
+  below_trans out o' o'' h k = tt
+  below_trans (throws x m) o' o'' h k = subst (λ o. Below o o'') (sym h) k
+  below_trans (gives v m) o' o'' h k = subst (λ o. Below o o'') (sym h) k
+
+  more : (n k : ℕ) (x : List ℕ) (m : Mem) → Below (julia body n x m) (julia body (k + n) x m)
+  more n zero x m = subst (λ j. Below (julia body n x m) (julia body j x m)) omega (below_refl _)
+  more n (suc k) x m =
+      subst (λ j. Below (julia body n x m) (julia body j x m)) {x = suc (k + n)} omega
+        (below_trans _ _ _ (more n k x m) (one_more (k + n) x m))
+
+  all_more : (n n' : ℕ)
+      → n ≤ n'
+      → (xs : List (List ℕ)) (m : Mem) → Below (julia_all body n xs m) (julia_all body n' xs m)
+  all_more n n' h [] m = refl
+  all_more n n' h (x ∷ xs) m =
+      then_below _ _ _ _
+        (subst (λ j. Below (julia body n x m) (julia body j x m)) {x = n' - n + n} omega (more n (n' - n) x m))
+        λ v m'. then_below _ _ _ _ (all_more n n' h xs m') λ vs m''. refl
+
+  -- An outcome stays the same with more fuel.
+  pub fuel_only_adds : (n n' : ℕ)
+      → n ≤ n'
+      → (xs : List (List ℕ)) (m : Mem) → Below (julia_all body n xs m) (julia_all body n' xs m)
+  fuel_only_adds = all_more
+
+  pub one_more_gives : (n : ℕ) (x : List ℕ) (m m' : Mem) (v : ℕ)
+      → julia body n x m ≡ gives v m'
+      → julia body (suc n) x m ≡ gives v m'
+  one_more_gives n x m m' v h =
+      sym (subst (λ o. Below o (julia body (suc n) x m)) h (one_more n x m))
+
+  -- The same for the rest of a body.
+  pub rest_more : (n : ℕ) (c : Code) (e : Regs) (m m' : Mem) (v : ℕ)
+      → run (julia body n) c e m ≡ gives v m'
+      → run (julia body (suc n)) c e m ≡ gives v m'
+  rest_more n c e m m' v h =
+      sym (subst (λ o. Below o (run (julia body (suc n)) c e m)) h
+        (run_below (julia body n) (julia body (suc n)) (one_more n) c e m))
+
+  -- ---- Nobody writes
+
+  run_tame : (f : List ℕ → Mem → Out ℕ)
+      → ((x : List ℕ) (m m' : Mem) (v : ℕ) → f x m ≡ gives v m' → m' ≡ m)
+      → (c : Code)
+      → quiet c ≡ true
+      → (e : Regs) (m m' : Mem) (v : ℕ) → run f c e m ≡ gives v m'
+      → m' ≡ m
+  run_tame f t (ret r) h e m m' v z = sym (gives_inj z).1
+  run_tame f t (set d i k) h e m m' v z =
+      let (w, _, z') = got_gives (exec m e i) m (λ w. run f k (put e d w) m) v m' z in
+      run_tame f t k h (put e d w) m m' v z'
+  run_tame f t (call d rs k) h e m m' v z =
+      let (w, m₁, y, z') = then_gives _ _ v m' z in
+      run_tame f t k h (put e d w) m₁ m' v z' ∙ t (map e rs) m m₁ w y
+  run_tame f t (store a w k) h e m m' v z = absurd cc
+  run_tame f t (branch c t₁ u) h e m m' v z =
+      go (eqb (e c) 0) (run_tame f t t₁ (and_left _ _ h) e m m' v)
+        (run_tame f t u (and_right (quiet t₁) _ h) e m m' v) z
+    where
+      go : (b : Bool)
+          → (run f t₁ e m ≡ gives v m' → m' ≡ m)
+          → (run f u e m ≡ gives v m' → m' ≡ m)
+          → cond b (run f u e m) (run f t₁ e m) ≡ gives v m'
+          → m' ≡ m
+      go true x y z = y z
+      go false x y z = x z
+
+  pub julia_tame : quiet body ≡ true
+      → (n : ℕ) (x : List ℕ) (m m' : Mem) (v : ℕ) → julia body n x m ≡ gives v m'
+      → m' ≡ m
+  julia_tame h zero x m m' v z = absurd cc
+  julia_tame h (suc n) x m m' v z =
+      run_tame (julia body n) (julia_tame h n) body h (enter x) m m' v z

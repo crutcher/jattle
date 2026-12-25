@@ -1,0 +1,306 @@
+-- One activation: walking ahead and finishing later is running in Julia's order, both ways.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from frames.Code use
+    Code, Got, Ins, Later, Mem, Out, Reg, Regs, asked, bad, branch, call, early, exec, gives, good,
+    got, known, out, put, put_off, quiet, ret, run, set, store, then, throws, uses, waits, wanted
+from frames.Machine use Walked, asks, fell, finish, over, stops, try_now, walk
+from frames.PutOff use
+    All2, after, agree, agree_all, agree_exec, and_left, and_right, not_yes, on, passes, some_inj,
+    undo_asked, undo_off
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- How much code is left.
+abbrev pub size : Code → ℕ
+size (ret r) = 1
+size (set d i k) = suc (size k)
+size (call d rs k) = suc (size k)
+size (store a v k) = suc (size k)
+size (branch c t u) = suc (size t + size u)
+
+pub gives_inj : {A : Type 0} {v w : A} {m m' : Mem} → gives v m ≡ gives w m' → (v ≡ w) × (m ≡ m')
+gives_inj p = (cc, cc)
+
+pub got_gives : (x : Got) (m : Mem) (g : ℕ → Out ℕ) (v : ℕ) (m' : Mem)
+    → got x m g ≡ gives v m'
+    → (w : ℕ) × (x ≡ good w) × (g w ≡ gives v m')
+got_gives (good w) m g v m' h = (w, refl, h)
+got_gives (bad _) m g v m' h = absurd cc
+
+pub then_gives : {A B : Type 0} (o : Out A) (g : A → Mem → Out B) (v : B) (m' : Mem)
+    → then o g ≡ gives v m'
+    → (w : A) × (m₁ : Mem) × (o ≡ gives w m₁) × (g w m₁ ≡ gives v m')
+then_gives out g v m' h = absurd cc
+then_gives (throws _ _) g v m' h = absurd cc
+then_gives (gives w m₁) g v m' h = (w, m₁, refl, h)
+
+mod _ (f : List ℕ → Mem → Out ℕ) (m : Mem) where
+  -- What a call answers, on this memory and leaving it as it is.
+  abbrev pub Ans : List ℕ → ℕ → Type 0
+  Ans x v = f x m ≡ gives v m
+
+  -- An activation with registers `e'` stands at `c` and has put off `l`. In Julia's order it answers `v`:
+  -- its calls have answers, what was put off can be finished, and running on from there gives `v`.
+  abbrev pub Future : List Later → Regs → Code → ℕ → Type 0
+  Future l e' c v =
+      (vs : List ℕ) × All2 Ans (asks l) vs × (e : Regs) × (finish m l vs e' ≡ some e)
+      × (run f c e m ≡ gives v m)
+
+  -- ---- From the walk to Julia's order
+
+  -- What a walk's result says is true.
+  abbrev pub Right : List Later → Regs → Code → Walked → Type 0
+  Right l e c (fell m') = m' ≡ m
+  Right l e c (over v m') = (m' ≡ m) × Future l e c v
+  Right l e c (stops e' l' k m') =
+      (m' ≡ m) × (quiet k ≡ true) × ((v : ℕ) → Future l' e' k v → Future l e c v)
+
+  back_to : (l l₁ : List Later) (e e₁ : Regs) (c c₁ : Code)
+      → ((v : ℕ) → Future l₁ e₁ c₁ v → Future l e c v)
+      → (r : Walked) → Right l₁ e₁ c₁ r
+      → Right l e c r
+  back_to l l₁ e e₁ c c₁ g (fell m') h = h
+  back_to l l₁ e e₁ c c₁ g (over v m') (p, h) = (p, g v h)
+  back_to l l₁ e e₁ c c₁ g (stops e' l' k m') (p, q, h) = (p, q, λ v x. g v (h v x))
+
+  early_parts : (d : Reg) (i : Ins) (l : List Later)
+      → early d i l ≡ true
+      → (known (uses i) l ≡ true) × (waits d l ≡ false) × (wanted d l ≡ false)
+  early_parts d i l h =
+      let r = and_right (known (uses i) l) _ h in
+      (and_left _ _ h, not_yes _ (and_left _ _ r), not_yes _ (and_right (not (waits d l)) _ r))
+
+  -- Doing an operation early.
+  now_ok : (l : List Later) (e' : Regs) (d : Reg) (i : Ins) (k : Code) (w v : ℕ)
+      → early d i l ≡ true
+      → exec m e' i ≡ good w
+      → Future l (put e' d w) k v
+      → Future l e' (set d i k) v
+  now_ok l e' d i k w v h x (vs, a, e₁, p, r) =
+      let (h₁, h₂, h₃) = early_parts d i l h in
+      go (finish m l vs e') refl h₁ (sym (passes m l vs e' d w h₂ h₃) ∙ p)
+    where
+      go : (o : Option Regs)
+          → finish m l vs e' ≡ o
+          → known (uses i) l ≡ true
+          → after m d w o ≡ some e₁
+          → Future l e' (set d i k) v
+      go none q h₁ p' = absurd cc
+      go (some e) q h₁ p' =
+          (vs, a, e, q,
+            rw (agree_exec m l vs e' e q i h₁ ∙ x)
+              (subst (λ y. run f k y m ≡ gives v m) (sym (some_inj m p')) r))
+
+  -- Putting it off.
+  off_ok : (l : List Later) (e' : Regs) (d : Reg) (i : Ins) (k : Code) (v : ℕ)
+      → Future (put_off d i ∷ l) e' k v
+      → Future l e' (set d i k) v
+  off_ok l e' d i k v (vs, a, e, p, r) =
+      let (e₁, q, w, x, y) = undo_off m d i l vs e' e p in
+      (vs, a, e₁, q, rw x (subst (λ z. run f k z m ≡ gives v m) (sym y) r))
+
+  -- Letting a call join those that are out.
+  call_ok : (l : List Later) (e' : Regs) (d : Reg) (rs : List Reg) (k : Code) (v : ℕ)
+      → known rs l ≡ true
+      → Future (asked d (map e' rs) ∷ l) e' k v
+      → Future l e' (call d rs k) v
+  call_ok l e' d rs k v h ([], a, e, p, r) = absurd a
+  call_ok l e' d rs k v h (w ∷ vs, (a, as'), e, p, r) =
+      let (e₁, q, y) = undo_asked m d (map e' rs) l w vs e' e p in
+      (vs, as', e₁, q,
+        rw (agree_all m l vs e' e₁ q rs h, a) (subst (λ z. run f k z m ≡ gives v m) (sym y) r))
+
+  branch_ok : (l : List Later) (e' : Regs) (c : Reg) (t u : Code) (v : ℕ) (b : Bool)
+      → known (c ∷ []) l ≡ true
+      → eqb (e' c) 0 ≡ b
+      → Future l e' (cond b u t) v
+      → Future l e' (branch c t u) v
+  branch_ok l e' c t u v b h z (vs, a, e, p, r) =
+      (vs, a, e, p, rw (at ∙ z) (pick b r))
+    where
+      at : eqb (e c) 0 ≡ eqb (e' c) 0
+      at = ap (λ x. eqb x 0) (agree m l vs e' e p c (not_yes _ (and_left _ _ h)))
+
+      pick : (b : Bool)
+          → run f (cond b u t) e m ≡ gives v m
+          → cond b (run f u e m) (run f t e m) ≡ gives v m
+      pick true r = r
+      pick false r = r
+
+  pub walk_right : (c : Code)
+      → quiet c ≡ true
+      → (e : Regs) (l : List Later) → Right l e c (walk m c e l)
+  walk_right (ret r) h e [] = (refl, ([], tt, e, refl, refl))
+  walk_right (ret r) h e (x ∷ l) = (refl, refl, λ v z. z)
+  walk_right (set d i k) h e l =
+      on (Right l e (set d i k)) (early d i l)
+        (λ q. go (λ w. walk_right k h (put e d w) l) q (exec m e i) refl)
+        λ _.
+        back_to l (put_off d i ∷ l) e e (set d i k) k (off_ok l e d i k) _
+          (walk_right k h e (put_off d i ∷ l))
+    where
+      go : ((w : ℕ) → Right l (put e d w) k (walk m k (put e d w) l))
+          → early d i l ≡ true
+          → (x : Got) → exec m e i ≡ x
+          → Right l e (set d i k) (elim x [ good v ↦ walk m k (put e d v) l | bad _ ↦ fell m ])
+      go ih q (good w) x =
+          back_to l l e (put e d w) (set d i k) k (λ v. now_ok l e d i k w v q x) _ (ih w)
+      go ih q (bad _) x = refl
+  walk_right (call d rs k) h e l =
+      on (Right l e (call d rs k)) (known rs l)
+        (λ q.
+          back_to l (asked d (map e rs) ∷ l) e e (call d rs k) k (λ v. call_ok l e d rs k v q) _
+            (walk_right k h e (asked d (map e rs) ∷ l)))
+        λ _. (refl, h, λ v z. z)
+  walk_right (store a v k) h e l = absurd cc
+  walk_right (branch c t u) h e l =
+      on (Right l e (branch c t u)) (known (c ∷ []) l)
+        (λ q.
+          go (walk_right t (and_left _ _ h) e l) (walk_right u (and_right (quiet t) _ h) e l) q
+            (eqb (e c) 0) refl)
+        λ _. (refl, h, λ v z. z)
+    where
+      go : Right l e t (walk m t e l)
+          → Right l e u (walk m u e l)
+          → known (c ∷ []) l ≡ true
+          → (b : Bool) → eqb (e c) 0 ≡ b
+          → Right l e (branch c t u) (cond b (walk m u e l) (walk m t e l))
+      go it iu q true z =
+          back_to l l e e (branch c t u) u (λ v. branch_ok l e c t u v true q z) _ iu
+      go it iu q false z =
+          back_to l l e e (branch c t u) t (λ v. branch_ok l e c t u v false q z) _ it
+
+  -- ---- From Julia's order to the walk
+
+  -- Calls leave the memory as it is.
+  abbrev pub Tame : Type 0
+  Tame = (x : List ℕ) (v : ℕ) (m' : Mem) → f x m ≡ gives v m' → m' ≡ m
+
+  ends_with : (e : Regs) (r : Reg) (v : ℕ) → Future [] e (ret r) v → e r ≡ v
+  ends_with e r v (vs, a, e₁, p, q) = ap (λ x. x r) (some_inj m p) ∙ (gives_inj q).0
+
+  -- The walk doesn't fail, it is on the way to `v`, and it leaves at most `s` of the code.
+  abbrev pub Goes : ℕ → ℕ → Walked → Type 0
+  Goes v s (fell m') = ⊥
+  Goes v s (over w m') = (m' ≡ m) × (w ≡ v)
+  Goes v s (stops e l k m') = (m' ≡ m) × (quiet k ≡ true) × Future l e k v × (size k ≤ s)
+
+  longer : (v s s' : ℕ) → s ≤ s' → (r : Walked) → Goes v s r → Goes v s' r
+  longer v s s' h (fell m') g = g
+  longer v s s' h (over w m') g = g
+  longer v s s' h (stops e l k m') (p, q, x, y) = (p, q, x, omega (h, y))
+
+  now_goes : (l : List Later) (e' : Regs) (d : Reg) (i : Ins) (k : Code) (v : ℕ)
+      → early d i l ≡ true
+      → Future l e' (set d i k) v
+      → (w : ℕ) × (exec m e' i ≡ good w) × Future l (put e' d w) k v
+  now_goes l e' d i k v h (vs, a, e, p, r) =
+      let (h₁, h₂, h₃) = early_parts d i l h in
+      let (w, x, r') = got_gives (exec m e i) m (λ w. run f k (put e d w) m) v m r in
+      (w, sym (agree_exec m l vs e' e p i h₁) ∙ x, (vs, a, put e d w,
+        passes m l vs e' d w h₂ h₃ ∙ ap (after m d w) p, r'))
+
+  off_goes : (l : List Later) (e' : Regs) (d : Reg) (i : Ins) (k : Code) (v : ℕ)
+      → Future l e' (set d i k) v
+      → Future (put_off d i ∷ l) e' k v
+  off_goes l e' d i k v (vs, a, e, p, r) =
+      let (w, x, r') = got_gives (exec m e i) m (λ w. run f k (put e d w) m) v m r in (vs, a, put e d w, rw (p, x) refl, r')
+
+  call_goes : Tame
+      → (l : List Later) (e' : Regs) (d : Reg) (rs : List Reg) (k : Code) (v : ℕ)
+      → known rs l ≡ true
+      → Future l e' (call d rs k) v
+      → Future (asked d (map e' rs) ∷ l) e' k v
+  call_goes tame l e' d rs k v h (vs, a, e, p, r) =
+      let (w, m', x, r') = then_gives _ _ v m r in
+      let same : m' ≡ m = tame _ w m' x in
+      (w ∷ vs,
+        (ap (λ y. f y m) (sym (agree_all m l vs e' e p rs h)) ∙ x ∙ ap (gives w) same, a), put e d w,
+        rw p refl, subst (λ y. run f k (put e d w) y ≡ gives v m) same r')
+
+  branch_goes : (l : List Later) (e' : Regs) (c : Reg) (t u : Code) (v : ℕ) (b : Bool)
+      → known (c ∷ []) l ≡ true
+      → eqb (e' c) 0 ≡ b
+      → Future l e' (branch c t u) v
+      → Future l e' (cond b u t) v
+  branch_goes l e' c t u v b h z (vs, a, e, p, r) =
+      (vs, a, e, p, pick b (rw (at ∙ z) at r))
+    where
+      at : eqb (e c) 0 ≡ eqb (e' c) 0
+      at = ap (λ x. eqb x 0) (agree m l vs e' e p c (not_yes _ (and_left _ _ h)))
+
+      pick : (b : Bool)
+          → cond b (run f u e m) (run f t e m) ≡ gives v m
+          → run f (cond b u t) e m ≡ gives v m
+      pick true r = r
+      pick false r = r
+
+  pub walk_goes : Tame
+      → (c : Code)
+      → quiet c ≡ true
+      → (e : Regs) (l : List Later) (v : ℕ) → Future l e c v
+      → Goes v (size c) (walk m c e l)
+  walk_goes tame (ret r) h e [] v z = (refl, ends_with e r v z)
+  walk_goes tame (ret r) h e (x ∷ l) v z = (refl, refl, z, omega)
+  walk_goes tame (set d i k) h e l v z =
+      on (Goes v (suc (size k))) (early d i l)
+        (λ q.
+          let (w, x, z') = now_goes l e d i k v q z in
+          rw x (longer v (size k) _ omega _ (walk_goes tame k h (put e d w) l v z')))
+        λ _.
+        longer v (size k) _ omega _
+          (walk_goes tame k h e (put_off d i ∷ l) v (off_goes l e d i k v z))
+  walk_goes tame (call d rs k) h e l v z =
+      on (Goes v (suc (size k))) (known rs l)
+        (λ q.
+          longer v (size k) _ omega _
+            (walk_goes tame k h e (asked d (map e rs) ∷ l) v (call_goes tame l e d rs k v q z)))
+        λ _. (refl, h, z, omega)
+  walk_goes tame (store a w k) h e l v z = absurd cc
+  walk_goes tame (branch c t u) h e l v z =
+      on (Goes v (suc (size t + size u))) (known (c ∷ []) l)
+        (λ q.
+          on (Goes v _) (eqb (e c) 0)
+            (λ y.
+              longer v (size u) _ omega _
+                (walk_goes tame u (and_right (quiet t) _ h) e l v
+                  (branch_goes l e c t u v true q y z)))
+            λ y.
+            longer v (size t) _ omega _
+              (walk_goes tame t (and_left _ _ h) e l v (branch_goes l e c t u v false q y z)))
+        λ _. (refl, h, z, omega)
+
+  known_all : (rs : List Reg) → known rs [] ≡ true
+  known_all [] = refl
+  known_all (r ∷ rs) = known_all rs
+
+  -- With nothing put off a walk gets past the first instruction, so a stop leaves less code than there was.
+  pub walk_first : Tame
+      → (c : Code)
+      → quiet c ≡ true
+      → (e : Regs) (v s : ℕ) → Future [] e c v
+      → size c ≤ suc s
+      → Goes v s (walk m c e [])
+  walk_first tame (ret r) h e v s z y = (refl, ends_with e r v z)
+  walk_first tame (set d i k) h e v s z y =
+      let q : early d i [] ≡ true = rw (known_all (uses i)) refl in
+      let (w, x, z') = now_goes [] e d i k v q z in
+      rw (q, x) (longer v (size k) s (omega y) _ (walk_goes tame k h (put e d w) [] v z'))
+  walk_first tame (call d rs k) h e v s z y =
+      let q = known_all rs in
+      rw q
+        (longer v (size k) s (omega y) _
+          (walk_goes tame k h e (asked d (map e rs) ∷ []) v (call_goes tame [] e d rs k v q z)))
+  walk_first tame (store a w k) h e v s z y = absurd cc
+  walk_first tame (branch c t u) h e v s z y =
+      on (Goes v s) (eqb (e c) 0)
+        (λ q.
+          longer v (size u) s (omega y) _
+            (walk_goes tame u (and_right (quiet t) _ h) e [] v
+              (branch_goes [] e c t u v true refl q z)))
+        λ q.
+        longer v (size t) s (omega y) _
+          (walk_goes tame t (and_left _ _ h) e [] v (branch_goes [] e c t u v false refl q z))

@@ -1,0 +1,197 @@
+-- One piece of a frame: what it says after running or joining is true in Julia's order.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from frames.Ahead use Ans, Future, Right, gives_inj, then_gives, walk_right
+from frames.Code use
+    Code, Later, Mem, Out, Regs, enter, gives, julia, julia_all, out, quiet, run, throws
+from frames.Fuel use fuel_only_adds, one_more_gives, rest_more
+from frames.Machine use
+    Act, Frame, Layout, Machine, Piece, Walked, add, all_calls, all_over, answered, answers, asks,
+    broke, by_frames, calls, engine, fallback, fell, finish, frame, join, moves, next, over, piece,
+    resume, running, settle, start, step, stops, waiting, walk
+from frames.PutOff use All2, some_inj
+from frames.Sides use Fair, all2_append, all2_map, all2_reverse, all2_split
+from native.List use drop, length, take, take-append-drop
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, reverse, reverse-reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- No code that is left writes.
+abbrev pub Quiets : List Act → Type 0
+Quiets [] = Unit {0}
+Quiets (answered _ ∷ ps) = Quiets ps
+Quiets (waiting _ _ k ∷ ps) = (quiet k ≡ true) × Quiets ps
+
+mod _ (body : Code) (m : Mem) where
+  abbrev J : ℕ → List ℕ → Mem → Out ℕ
+  J n = julia body n
+
+  -- The activation gives `v`, with `n` fuel for its calls.
+  abbrev pub Gives : ℕ → Act → ℕ → Type 0
+  Gives n (answered w) v = w ≡ v
+  Gives n (waiting e l k) v = Future (julia body n) m l e k v
+
+  -- With these answers it gives `u`.
+  abbrev pub Met₁ : ℕ → Act → List ℕ → ℕ → Type 0
+  Met₁ n (answered w) vs u = w ≡ u
+  Met₁ n (waiting e l k) vs u =
+      (e₁ : Regs) × (finish m l (reverse vs) e ≡ some e₁) × (run (julia body n) k e₁ m ≡ gives u m)
+
+  abbrev pub Met : ℕ → List Act → List ℕ → List ℕ → Type 0
+  Met n [] vs [] = Unit {0}
+  Met n [] vs (_ ∷ _) = ⊥
+  Met n (_ ∷ _) vs [] = ⊥
+  Met n (a ∷ ps) vs (u ∷ us) =
+      Met₁ n a (take (length (calls a)) vs) u × Met n ps (drop (length (calls a)) vs) us
+
+  pub met_gives : (n : ℕ) (ps : List Act) (vs us : List ℕ)
+      → All2 (Ans (julia body n) m) (all_calls ps) vs
+      → Met n ps vs us
+      → All2 (Gives n) ps us
+  met_gives n [] vs [] a h = tt
+  met_gives n [] vs (_ ∷ _) a h = absurd h
+  met_gives n (_ ∷ _) vs [] a h = absurd h
+  met_gives n (p ∷ ps) vs (u ∷ us) a (h, h') =
+      let (b, c) = all2_split _ (calls p) (all_calls ps) vs a in
+      (one p (take (length (calls p)) vs) b h, met_gives n ps _ us c h')
+    where
+      one : (p : Act) (ws : List ℕ)
+          → All2 (Ans (julia body n) m) (calls p) ws
+          → Met₁ n p ws u
+          → Gives n p u
+      one (answered w) ws b h = h
+      one (waiting e l k) ws b (e₁, x, y) =
+          (reverse ws,
+            subst (λ xs. All2 (Ans (julia body n) m) xs (reverse ws)) (reverse-reverse (asks l))
+              (all2_reverse _ (reverse (asks l)) ws b), e₁, x, y)
+
+  -- ---- One piece
+
+  -- What a walk or a piece says is true: memory is as it was, no code that is left writes, and what the activations give now is what they gave before.
+  abbrev pub Says : ℕ → (ℕ → Type 0) → Walked → Type 0
+  Says n P (fell m') = m' ≡ m
+  Says n P (over v m') = (m' ≡ m) × P v
+  Says n P (stops e l k m') =
+      (m' ≡ m) × (quiet k ≡ true) × ((v : ℕ) → Future (julia body n) m l e k v → P v)
+
+  abbrev pub Tells : ℕ → (List ℕ → Type 0) → Piece → Type 0
+  Tells n P (broke m') = m' ≡ m
+  Tells n P (piece qs m') = (m' ≡ m) × Quiets qs × ((us : List ℕ) → All2 (Gives n) qs us → P us)
+
+  abbrev Head : (ℕ → Type 0) → (List ℕ → Type 0) → List ℕ → Type 0
+  Head P Q [] = ⊥
+  Head P Q (u ∷ us) = P u × Q us
+
+  tells_map : (n : ℕ) (P Q : List ℕ → Type 0)
+      → ((us : List ℕ) → P us → Q us)
+      → (p : Piece) → Tells n P p
+      → Tells n Q p
+  tells_map n P Q f (broke m') h = h
+  tells_map n P Q f (piece qs m') (p, q, h) = (p, q, λ us a. f us (h us a))
+
+  next_right : (n : ℕ) (P : ℕ → Type 0) (Q : List ℕ → Type 0) (f : Mem → Piece)
+      → Tells n Q (f m)
+      → (r : Walked) → Says n P r
+      → Tells n (Head P Q) (next r f)
+  next_right n P Q f t (fell m') h = h
+  next_right n P Q f t (over v m') (p, h) =
+      go (f m') (subst (λ y. Tells n Q (f y)) (sym p) t)
+    where
+      go : (p : Piece) → Tells n Q p → Tells n (Head P Q) (add (answered v) p)
+      go (broke _) t = t
+      go (piece qs m₁) (x, y, z) = (x, y, λ us. at us)
+        where
+          at : (us : List ℕ) → All2 (Gives n) (answered v ∷ qs) us → Head P Q us
+          at [] a = absurd a
+          at (u ∷ us) (b, a) = (subst P b h, z us a)
+  next_right n P Q f t (stops e l k m') (p, q, h) =
+      go (f m') (subst (λ y. Tells n Q (f y)) (sym p) t)
+    where
+      go : (p : Piece) → Tells n Q p → Tells n (Head P Q) (add (waiting e l k) p)
+      go (broke _) t = t
+      go (piece qs m₁) (x, y, z) = (x, (q, y), λ us. at us)
+        where
+          at : (us : List ℕ) → All2 (Gives n) (waiting e l k ∷ qs) us → Head P Q us
+          at [] a = absurd a
+          at (u ∷ us) (b, a) = (h u b, z us a)
+
+  -- A walk with nothing put off is the rest of the body.
+  walk_says : (n : ℕ) (c : Code) (e : Regs)
+      → quiet c ≡ true
+      → Says n (λ v. run (julia body n) c e m ≡ gives v m) (walk m c e [])
+  walk_says n c e h = go (walk m c e []) (walk_right (julia body n) m c h e [])
+    where
+      plain : (v : ℕ) → Future (julia body n) m [] e c v → run (julia body n) c e m ≡ gives v m
+      plain v (_, _, e₁, p, r) =
+          subst (λ y. run (julia body n) c y m ≡ gives v m) (sym (some_inj m p)) r
+
+      go : (r : Walked)
+          → Right (julia body n) m [] e c r
+          → Says n (λ v. run (julia body n) c e m ≡ gives v m) r
+      go (fell m') h = h
+      go (over v m') (p, h) = (p, plain v h)
+      go (stops e' l k m') (p, q, h) = (p, q, λ v x. plain v (h v x))
+
+  pub start_right : quiet body ≡ true
+      → (n : ℕ) (xs : List (List ℕ))
+      → Tells n (All2 (Ans (julia body (suc n)) m) xs) (start body m xs)
+  start_right h n [] = (refl, tt, λ us a. none_left us a)
+    where
+      none_left : (us : List ℕ)
+          → All2 (Gives n) [] us
+          → All2 (Ans (julia body (suc n)) m) [] us
+      none_left [] a = tt
+      none_left (_ ∷ _) a = absurd a
+  start_right h n (x ∷ xs) =
+      tells_map n _ _ (λ us. at us) _
+        (next_right n (Ans (julia body (suc n)) m x) (All2 (Ans (julia body (suc n)) m) xs)
+          (λ m'. start body m' xs) (start_right h n xs) _ (walk_says n body (enter x) h))
+    where
+      at : (us : List ℕ)
+          → Head (Ans (julia body (suc n)) m x) (All2 (Ans (julia body (suc n)) m) xs) us
+          → All2 (Ans (julia body (suc n)) m) (x ∷ xs) us
+      at [] a = absurd a
+      at (u ∷ us) a = a
+
+  resume_says : (n : ℕ) (a : Act) (vs : List ℕ)
+      → Quiets (a ∷ [])
+      → Says n (Met₁ n a vs) (resume m a vs)
+  resume_says n (answered w) vs q = (refl, refl)
+  resume_says n (waiting e l k) vs (q, _) = go (finish m l (reverse vs) e) refl
+    where
+      go : (o : Option Regs)
+          → finish m l (reverse vs) e ≡ o
+          → Says n (Met₁ n (waiting e l k) vs) (elim o [ none ↦ fell m | some e' ↦ walk m k e' [] ])
+      go none p = refl
+      go (some e₁) p = weaken (walk m k e₁ []) (walk_says n k e₁ q)
+        where
+          weaken : (r : Walked)
+              → Says n (λ v. run (julia body n) k e₁ m ≡ gives v m) r
+              → Says n (Met₁ n (waiting e l k) vs) r
+          weaken (fell m') h = h
+          weaken (over v m') (x, h) = (x, (e₁, p, h))
+          weaken (stops e' l' k' m') (x, y, h) = (x, y, λ v z. (e₁, p, h v z))
+
+  quiets_parts : (a : Act) (ps : List Act) → Quiets (a ∷ ps) → Quiets (a ∷ []) × Quiets ps
+  quiets_parts (answered _) ps q = (tt, q)
+  quiets_parts (waiting _ _ _) ps (q, q') = ((q, tt), q')
+
+  pub join_right : (n : ℕ) (ps : List Act) → Quiets ps → (vs : List ℕ) → Tells n (Met n ps vs) (join m ps vs)
+  join_right n [] q vs = (refl, tt, λ us a. none_left us a)
+    where
+      none_left : (us : List ℕ) → All2 (Gives n) [] us → Met n [] vs us
+      none_left [] a = tt
+      none_left (_ ∷ _) a = absurd a
+  join_right n (a ∷ ps) q vs =
+      let (q₁, q₂) = quiets_parts a ps q in
+      let some_vs = take (length (calls a)) vs in
+      let others = drop (length (calls a)) vs in
+      tells_map n _ _ (λ us. at us) _
+        (next_right n (Met₁ n a some_vs) (Met n ps others) (λ m'. join m' ps others)
+          (join_right n ps q₂ others) _ (resume_says n a some_vs q₁))
+    where
+      at : (us : List ℕ)
+          → Head (Met₁ n a (take (length (calls a)) vs)) (Met n ps (drop (length (calls a)) vs)) us
+          → Met n (a ∷ ps) vs us
+      at [] h = absurd h
+      at (u ∷ us) h = h
