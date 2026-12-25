@@ -222,5 +222,5 @@ describe.skipIf(!existsSync(anttBinary()))("facts' fixtures, with AnTT", () => {
     } finally {
       rmSync(copy, { recursive: true, force: true });
     }
-  });
+  }, 120_000); // AnTT checks every fixture: past bun's 5 s default on a loaded machine (B52's precheck)
 });
