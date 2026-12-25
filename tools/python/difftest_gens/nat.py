@@ -34,8 +34,8 @@ GENERATORS = {
 }
 
 CRATE = {
-    "driver": "//tests/drivers/nat:nat_driver_unproved",
-    "binary": "bazel-bin/tests/drivers/nat/nat_driver_unproved",
+    "driver": "//tests/drivers/nat:nat_driver",
+    "binary": "bazel-bin/tests/drivers/nat/nat_driver",
     "ops": {
         "add": ["nat", "nat"],
         "sub": ["nat", "nat"],

@@ -1,15 +1,16 @@
-# nat_driver_unproved: Nat's operations, a line at a time
+# nat_driver: Nat's operations, a line at a time
 
 Runs [`Nat`](../../../crates/math/nat)'s operations on lines of standard input, for the differential test against Julia
-([`tools/python/difftest.py`](../../../tools/python/difftest.py) `nat`). `Nat` is proved; this driver is unproved
-because it only reads and writes, through [`driver`](../../driver)'s IO and
-hex, which are std's `io::write_all` and `Nat`'s own proved `from_text`, `to_text` and `to_digits`.
+([`tools/python/difftest.py`](../../../tools/python/difftest.py) `nat`). It is the first difftest driver that is
+proved (#1049): its answer to its input, `respond`, is total and never panics. Its IO and hex are
+[`driver`](../../driver)'s, which are std's `io::write_all` and `Nat`'s own proved `from_text`, `to_text` and
+`to_digits`.
 
 ## Running it
 
 ```sh
-bazel build //tests/drivers/nat:nat_driver_unproved
-printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/tests/drivers/nat/nat_driver_unproved
+bazel build //tests/drivers/nat:nat_driver
+printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/tests/drivers/nat/nat_driver
 # 100
 # error
 # 8:5:0
@@ -20,10 +21,11 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/tests/drivers/nat/nat_dri
   [`tools/julia/difftest/nat.jl`](../../../tools/julia/difftest/nat.jl).
 - **Output:** one line for each operation: a number in lowercase hex with no leading 0, `1` or `0` for
   a test (`lt`, `eq`, `testbit`), `none` where `Nat` gives `None` (`tz` of 0, `fromtext` of bad text),
-  or `unknown` for an operation it doesn't know.
+  `unknown` for an operation it doesn't know, or `malformed` when an operand isn't a number in hex.
+  A missing operand reads as 0.
 - **`error`** where an operation's `requires` would fail: `sub` with `b > a`, `div` or `rem` by 0,
   `divsmall` or `remsmall` by 0, `round` with `p` = 0 or a mode above 3, and a base outside 2 to 62.
-  The driver checks these itself, since nothing proves its calls meet the contracts.
+  The driver checks these itself, and its proof shows that each call then meets its contract.
 - **Odd operands:** `fromtext` and `fromdigits` take `a`'s bytes, the most significant first, as the
   text or digits. `todigits k` writes `to_text(k)`. `round n p mode` writes `m:e:exact`, for `m × 2^e`
   (mode 0 `ToZero`, 1 `AwayFromZero`, 2 `NearestEven`, 3 `NearestAway`).
@@ -31,10 +33,18 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/tests/drivers/nat/nat_dri
 
 ## How it is checked
 
-- **Tests** (`src/tests.rt`, #1189): `main` is a thin host over `respond`, the driver's answer to its
-  whole input, and the tests check `respond` on cases from the regression file, against what the driver
-  wrote for them when the difftest agreed with Julia.
-- **Unproved:** beyond those tests, only the differential test checks it.
+- **Proofs** (#1049): `respond`, the driver's answer to its whole input, is total and never panics.
+  That covers every slice of a line (`testfiles`' `Spans`, as the loop invariants in
+  `proofs/Invariants.antt`) and every `requires` of `Nat` that it calls, each met by the check that
+  writes `error` instead. Before the proof, a malformed operand or a `mulsmall` with fewer than three
+  operands stopped the driver with a panic; now they give an answer line. `main` is the thin host at the
+  system's edge (ADR 0002): it reads standard input with `read_all`, and writes `respond`'s answer with
+  `write_all`. It is accepted by inspection.
+- **Not proved yet:** that each answer line is `Nat`'s answer to its operation. That is #1049's next
+  layer.
+- **Tests** (`src/tests.rt`, #1189): the tests check `respond` on cases from the regression file,
+  against what the driver wrote for them when the difftest agreed with Julia. They also check the edges
+  the proof made total: blank lines, a malformed operand, missing operands and each guarded `requires`.
 - **The differential test:** `tools/python/difftest.py nat` builds the driver, runs the regressions in
   [`tests/difftest/nat/regressions.txt`](../../difftest/nat/regressions.txt) and 1000
   generated cases through it and through Julia's oracle
