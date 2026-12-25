@@ -205,7 +205,11 @@ Closest candidates are:
   (`tests/conformance/reports/function_closest_tie.jl`).
 - **What verne leaves out, for now:** keywords (`; k`), which verne can't define yet; `convert`, `getindex` and `setindex!`'s special case, and the constructor hint, for
   functions verne's programs can't add methods to; and a builtin's candidates, since Base's method
-  tables aren't modelled (a builtin's `MethodError` prints no block). A call of a type that Base may have a
+  tables aren't modelled (a builtin's `MethodError` prints no block), but when every argument is foreign to
+  the operator, of a kind whose type meets no parameter of its methods but `Any` (`"a" - "b"`,
+  `nothing + nothing`): then every method scores alike and the list is the table's first three, whatever the
+  types, which `tools/julia/base_methods.jl` records (#1675; the scored lists need a model of the tables,
+  #1682). A call of a type that Base may have a
   constructor for, and Verne lacks, isn't supported when dispatch finds no method (#1052).
 - **Scoring per position:** Julia intersects the prefixes of the signature and the call's types up to
   each position. verne's signatures have no type variables and an argument's type is concrete, so

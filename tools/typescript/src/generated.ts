@@ -71,6 +71,12 @@ export function generators(): Generator[] {
       needs: "julia",
     },
     {
+      gen: "tools/julia/base_methods.jl",
+      command: julia("tools/julia/base_methods.jl"),
+      outputs: [`${cratePath("eval")}/src/base_methods.rt`, `${cratePath("eval")}/specs/BaseMethods.antt`],
+      needs: "julia",
+    },
+    {
       gen: "tools/julia/builtin_types.jl",
       command: julia("tools/julia/builtin_types.jl"),
       outputs: [`${cratePath("types")}/src/builtins.rt`],
