@@ -4,6 +4,15 @@
 committed. The argument is in [the RFC](../../rfcs/09-foreign-surface-and-text.md), the evidence in
 [README.md](README.md). This page is what is needed to check it, push it and go on.
 
+*2026-12-25, the rework of #1065 on `crutcher/a469d9/rfc09-after-unicode`.* The real code below landed
+on `main` by itself, as #1437 (napes's, split out by the maintainer's choice, #924, #1392), with what
+`main` then asked of a crate: limits (`specs/Allows.antt`, #950), runner tests (#1189) and a `marks`
+row. `tools/python/generated.py` has since become `tools/typescript/src/generated.ts` (#1431). So this
+branch carries `main`'s `crates/util/unicode`, lexer, `syntax` and generator, and the draft's own
+changes to them are dropped. The scratch crates meet the same rules: `table`, `char` and `regex/spec`
+declare their limits, and `table` and both dump drivers have tests. The third decision below is
+settled: the crate landed first.
+
 ## State
 
 - **Branch:** `rfc/09`, cut from `rfc/base` at `730fdc7`. The code is at `ad3941f`; the commit after it
