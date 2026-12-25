@@ -46,6 +46,7 @@ operation's contract is the mathematical function.
 | `trailing_zeros`, `trailing_ones` | `IsLowestOne result (magnitude self)` and `IsLowestOne result (specs.not_magnitude self)`: two's complement has the magnitude's trailing zeros, and its trailing ones are `~self`'s trailing zeros; `None` for 0 and for -1, which have no lowest one or zero |
 | `isqrt` | `specs.isqrt_of self`: `Some (pos (root (magnitude self)))`, `⌊√self⌋` by `Nat::isqrt`, and `None` for a negative integer (#2001) |
 | `lcm` | `pos (specs.lcm_of (magnitude self) (magnitude other))`: `a / gcd a b * b` on the magnitudes, never negative, and 0 when either is 0 |
+| `gcdx` | `specs.Gcdx self other g s t`: `g` the gcd, `s·self + t·other = g`, and the least pair: `self`'s sign and 0 when `other` is 0, otherwise the `s` whose `2·s`, its sign taken off, lies in `(-B', B']` for `B'` the magnitude of `other` over `g` (by Euclid's extended algorithm, then moved by multiples of `B'`) |
 
 ## Representation
 
