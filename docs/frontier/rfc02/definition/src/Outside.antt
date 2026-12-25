@@ -1,8 +1,8 @@
--- C functions that touch the outside. Each asks one question of the world, in plain data, and its statement runs again with the answer.
+-- C functions that touch the outside. Each asks one question of the host, in plain data, and its statement runs again with the answer.
 from Prim.Native.Nat use ℕ
 from Prim.Native.String use String
-from native.Bool use eqb, leb
-from std.Bool use Bool, cond
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
@@ -15,7 +15,7 @@ from julia.Lists use len, same
 from julia.Verbs use Do, give, ◌>>=◌
 from julia.Bytes use byte_list, of_byte_list
 from julia.Memory use peek, poke
-from julia.Rows use Judge, can't_happen, no_row, not_yet, unit
+from julia.Rows use Judge, can't_happen, no_row, not_yet, undefined_behavior, unit
 from julia.Runtime use runtime, text_at
 
 -- What such a row has at the end: a value, or a question.
@@ -23,16 +23,37 @@ pub data Asked : Type 0 where
   says : Val → Asked
   wonders : Request → Asked
 
-abbrev pub asking : Option Datum → Request → (Datum → Do Asked) → Do Asked
-asking (some d) q k = k d
+abbrev pub same_datum : Datum → Datum → Bool
+same_datum (number n) (number m) = eqb n m
+same_datum (S.bytes x) (S.bytes y) = same x y
+same_datum a b = false
+
+abbrev pub same_data : List Datum → List Datum → Bool
+same_data [] [] = true
+same_data (a ∷ l) (b ∷ m) = same_datum a b && same_data l m
+same_data l m = false
+
+abbrev pub same_request : Request → Request → Bool
+same_request (write a x) (write b y) = eqb a b && same x y
+same_request (read a n) (read b m) = eqb a b && eqb n m
+same_request clock clock = true
+same_request (entropy n) (entropy m) = eqb n m
+same_request event event = true
+same_request (system f l) (system g m) = same f g && same_data l m
+same_request p q = false
+
+-- When the statement runs again, it asks once more, and here is the answer. It asks the same unless another thread has changed what it reads,
+-- such as the text that it writes out: Julia leaves that undefined.
+abbrev pub asking : Option (Request × Datum) → Request → (Datum → Do Asked) → Do Asked
+asking (some (p, d)) q k = cond (same_request p q) (k d) (undefined_behavior "another thread changed what a C function reads while it ran")
 asking none q k = give (wonders q)
 
--- a number that the world answered, as a value of type `t`
+-- a number that the host answered, as a value of type `t`
 abbrev pub answer_number : Ty → Datum → Do Asked
 answer_number t (number n) = give (says (bits t n))
 answer_number t (S.bytes bs) = can't_happen "the world answered with a text where a number was asked for"
 
--- The streams that C itself opens: input, output, errors. Any other `ios_t` is memory whose first 8 bytes hold the world's number for it.
+-- The streams that C itself opens: input, output, errors. Any other `ios_t` is memory whose first 8 bytes hold the host's number for it.
 abbrev pub is : Text → String → Bool
 is x s = same x (bytes s)
 
@@ -40,7 +61,7 @@ abbrev pub stream : Place → ℕ → Do ℕ
 stream (entry (N.other x)) o = cond (is x "ios_stdin") (give 0) (cond (is x "ios_stdout") (give 1) (cond (is x "ios_stderr") (give 2) (not_yet "this stream")))
 stream p o = peek p o 8
 
-abbrev pub outside : Foreign → Judge → ℕ → Option Datum → Ty → List Val → Do Asked
+abbrev pub outside : Foreign → Judge → ℕ → Option (Request × Datum) → Ty → List Val → Do Asked
 outside N.jl_hrtime J w d t [] = asking d clock (answer_number t)
 outside N.jl_clock_now J w d t [] = asking d (system (bytes "time") []) (answer_number t)
 outside N.jl_rand J w d t [] = asking d (entropy 8) (λ a. elim a [ number n ↦ give (says (bits t n)) | S.bytes bs ↦ give (says (bits t (of_byte_list bs))) ])
@@ -74,7 +95,8 @@ outside N.jl_fs_unlink J w d t (ptr a p o ∷ []) = do
 outside N.jl_fs_read J w d t (bits u fd ∷ ptr a p o ∷ (bits v n ∷ [])) = asking d (read fd n) (λ a. elim a [
     number e ↦ give (says (bits t e))
   | S.bytes [] ↦ give (says (bits t 0))
-  | S.bytes (b ∷ bs) ↦ do y ← poke p o (len (b ∷ bs)) (of_byte_list (b ∷ bs)); give (says (bits t (len (b ∷ bs))))
+  | S.bytes (b ∷ bs) ↦ cond (ltb n (len (b ∷ bs))) (can't_happen "the host gave more than it was asked for")
+      (do y ← poke p o (len (b ∷ bs)) (of_byte_list (b ∷ bs)); give (says (bits t (len (b ∷ bs)))))
   ])
 outside (N.other x) J w d t [] = cond (is x "verne_event") (asking d event (answer_number t)) (no_row x)
 outside f J w d t vs = do v ← runtime f J w t vs; give (says v)

@@ -344,13 +344,18 @@ end
 
 # ---- Code
 
-"A C function or a C global, as a pointer. Its library isn't written: rc1's names are enough to tell them apart."
+"Does a library come with rc1? The names in those are enough to tell them apart, so ours need no library."
+from_rc1(l) = (l isa QuoteNode && (l = l.value); !(l isa Union{Symbol,String}) ||
+    any(p -> startswith(String(l), p), ("libjulia", "libgmp", "libmpfr", "libpcre2", "libopenlibm", "libutf8proc", "libc", "libm")))
+
+"A C function or a C global, as a pointer."
 function c_pointer(@nospecialize(x))
+    foreign = x isa Expr && x.head === :tuple && length(x.args) == 2 && !from_rc1(x.args[2]) ? string(" of ", x.args[2]) : ""
     x isa Expr && x.head === :tuple && (x = x.args[1])
     x isa QuoteNode && (x = x.value)
     x isa Union{Symbol,String} || return arg(x)
-    name = replace(String(x), '.' => '_')
-    app("lit", app("ptr", ty(Ptr{Nothing}), app("entry", name in FOREIGN ? "Foreign." * name : app("Foreign.other", text(String(x)))), 0))
+    name = replace(String(x), '.' => '_') * foreign
+    app("lit", app("ptr", ty(Ptr{Nothing}), app("entry", name in FOREIGN ? "Foreign." * name : app("Foreign.other", text(String(x) * foreign))), 0))
 end
 
 function arg(@nospecialize(x))

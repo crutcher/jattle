@@ -1,5 +1,15 @@
 -- One move of a running program. A task does its next statement whole: it may read and write what others can reach, and then it says what
 -- is next. Nothing here waits, calls itself, or keeps a function: whatever is still to be done stands in the state.
+--
+-- Only a statement that calls a method takes more than one move: one to go in, and the callee's own. With `f(a) = a + 1`, and `+` a method
+-- with a builtin in it, `x = f(1)` goes like this:
+--   move 1   the caller stands at `x = f(1)`. Its operands are read, `f`'s method is chosen, and a frame of it goes on top of the stack
+--   move 2   the frame stands at `%1 = a + 1`: the same again, and there are three frames
+--   move 3   `%1 = add_int(a, b)` is a builtin: done in this move, its value goes into place 1 of the frame's `vals`
+--   move 4   `return %1`: the frame goes away. The value goes where the statement of the frame below puts it, `%1` of `f`, and `f` moves on
+--   move 5   `return %1`, once more: the caller's `x` is 2, and the caller stands at its next statement
+-- A move goes through these, one after the other: `does` runs the statement and says what comes `Next`; `after` makes of that what the task
+-- does, a `Deed`; and `settled` puts it into the state.
 from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, true
@@ -8,10 +18,10 @@ from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use
-    Arg, Caught, Cell, Datum, Doing, Ending, Frame, Handler, Input, Ref, Rhs, Spot, State, Stmt, Task, Text, Thread, Val, answers, arg, assign,
-    bits, boundscheck, call, calling, ccall, cfunction, closure, copyast, enter, entry, eval, exits, global, goto, gotoifnot, happens, interrupts,
-    isdefined, latestworld, leave, lit, new, newvar, pop_exception, preserve, ptr, quiet, return, returned, skip, slot, splatnew, ssa, start,
-    statement, static, stops, sym, the_exception, typ, uncaught, undefined, var, waiting
+    Arg, Caught, Cell, Datum, Doing, Ending, Frame, Handler, Input, Ref, Request, Rhs, Spot, State, Stmt, Task, Text, Thread, Val, answers,
+    arg, assign, bits, boundscheck, call, calling, ccall, cfunction, closure, copyast, enter, entry, eval, exits, global, goto, gotoifnot,
+    happens, impossible, interrupts, isdefined, latestworld, leave, lit, new, newvar, pop_exception, preserve, ptr, quiet, return, returned,
+    skip, slot, splatnew, ssa, start, statement, static, stops, sym, the_exception, typ, uncaught, var, waiting
 from julia.Lists use at1, each, from, len, nth, or_else, set, set1
 from julia.Maps use get, put
 from julia.Verbs use Do, Got, definitions, give, got, perform, stopped, threw, throw, ◌>>=◌
@@ -154,15 +164,11 @@ done h below fr skip = give (with_top h.task below (next_of fr))
 
 -- ---- What the running task does in this move
 
-abbrev pub answer_of : Input → Option Datum
-answer_of (answers d) = some d
-answer_of _ = none
-
 -- a statement, which may have asked for `d` when it ran last
-abbrev pub here : Judge → Thread → Task → ℕ → Option Datum → Here
+abbrev pub here : Judge → Thread → Task → ℕ → Option (Request × Datum) → Here
 here J th T w d = record { judge = J; thread = th.number; me = th.runs; task = T; world = w; answer = d; chosen = th.next }
 
-abbrev pub does_statement : Judge → Thread → Task → Option Datum → List Frame → Do Next
+abbrev pub does_statement : Judge → Thread → Task → Option (Request × Datum) → List Frame → Do Next
 does_statement J th T d [] = can't_happen "a task without a frame"
 does_statement J th T d (fr ∷ below) = elim (at1 fr.body.code fr.pc) [
     some s ↦ done (here J th T fr.world d) below fr s
@@ -171,7 +177,7 @@ does_statement J th T d (fr ∷ below) = elim (at1 fr.body.code fr.pc) [
 
 -- a call that comes in between: afterwards the task does `d`
 abbrev pub in_between : Doing → Next → Do Next
-in_between d (enters fr) = give (enters (record fr { instead = some d }))
+in_between d (enters fr) = give (enters (record fr { afterwards = some d }))
 in_between d n = can't_happen "an event that the prelude doesn't handle with a method"
 
 abbrev pub does : Judge → Thread → Task → Doing → Input → Do Next
@@ -180,7 +186,7 @@ does J th T d (happens n) = do D ← definitions; next ← run_call (here J th T
 does J th T statement i = does_statement J th T none T.stack
 does J th T (calling f vs w) i = run_call (here J th T w none) f vs
 does J th T (waiting q) quiet = give (asks q)
-does J th T (waiting q) (answers d) = does_statement J th T (some d) T.stack
+does J th T (waiting q) (answers d) = does_statement J th T (some (q, d)) T.stack
 
 -- ---- And what comes of it
 
@@ -207,7 +213,7 @@ is_main (start zero) = true
 is_main r = false
 
 abbrev pub task_ends : Ref → Ending → Deed
-task_ends me e = finishes (cond (is_main me) e (stops (undefined (bytes "a task that came back from its first call"))))
+task_ends me e = finishes (cond (is_main me) e (stops (impossible (bytes "a task that came back from its first call"))))
 
 abbrev pub delivered : Ref → Val → Task → List Frame → Deed
 delivered me v T [] = task_ends me (returned v)
@@ -216,7 +222,7 @@ delivered me v T (fr ∷ below) = goes_on (record T { stack = put_value v fr ∷
 -- A frame is done. What came in between leaves no value, and the task does what it was about to do.
 abbrev pub left_frame : Ref → Val → Task → List Frame → Deed
 left_frame me v T [] = task_ends me (returned v)
-left_frame me v T (fr ∷ below) = elim fr.instead [
+left_frame me v T (fr ∷ below) = elim fr.afterwards [
     none ↦ delivered me v T below
   | some d ↦ goes_on (record T { stack = below; doing = d })
   ]
@@ -246,7 +252,7 @@ unwound me c T (fr ∷ below) = elim fr.handlers [
 
 -- the exception being handled is thrown again, where it stood in the list
 abbrev pub again : Ref → Task → Option Val → List Caught → Deed
-again me T e [] = finishes (stops (undefined (bytes "rethrow() not allowed outside a catch block")))
+again me T e [] = finishes (stops (impossible (bytes "a rethrow outside a catch block")))
 again me T e (c ∷ cs) = unwound me (record c { value = or_else e c.value }) (record T { caught = cs }) T.stack
 
 abbrev pub after : Ref → Task → Next → Deed
@@ -288,8 +294,8 @@ abbrev pub move : Judge → ℕ → Input → State → State
 move J i u s = elim s.over [
     some e ↦ s
   | none ↦ elim (nth s.threads i) [
-    none ↦ s
+    none ↦ s  -- there's no such thread
   | some th ↦ elim (get th.runs s.tasks) [
-    none ↦ record s { over = some (stops (undefined (bytes "a thread that runs no task"))) }
+    none ↦ record s { over = some (stops (impossible (bytes "a thread that runs no task"))) }
   | some T ↦ let (g, s') = perform th.runs (does J th T T.doing u) s in settled i th (outcome th.runs T g) s'
   ] ] ]

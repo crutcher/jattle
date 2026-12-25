@@ -2,7 +2,7 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, not, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
@@ -11,7 +11,7 @@ use julia.Names as N
 from julia.Names use name_of
 from julia.State use
     Cell, Defs, Map, Place, Ref, Text, Ty, Val, Vals, bits, empty, entry, gap, inside, item, layout, letters, more, nowhere, primitive, ptr,
-    ref, struct, sym, typ
+    ref, struct, sym, typ, union
 from julia.Lists use all_of, if_some, join, len, same
 from julia.Verbs use Do, cell, definitions, give, head, new, whose, write, ◌>>=◌, ◌>>◌
 from julia.Types use alike, decl, field_types, looked_up, params, same_ty, typeof
@@ -167,13 +167,14 @@ made_of D t = cond (alike K.String t) (some (evenly K.UInt8 1)) (elim (element D
   | none ↦ if_some (fields_placed D t) (λ p. fields (with_types p.0 (field_types D t)))
   ])
 
-abbrev pub grain : Ref → Do (Defs × Made)
+-- with the definitions, and how many cells there are
+abbrev pub grain : Ref → Do (Defs × Made × ℕ)
 grain r = do
   D ← definitions
   h ← head r
   elim h [
       none ↦ can't_happen "a pointer into no object"
-    | some o ↦ elim (made_of D o.type) [ some g ↦ give (D, g) | none ↦ not_yet "a pointer into an object whose type has no layout" ]
+    | some o ↦ elim (made_of D o.type) [ some g ↦ give (D, g, o.size) | none ↦ not_yet "a pointer into an object whose type has no layout" ]
   ]
 
 -- the fields that `n` bytes from byte `o` touch, as one number, each at its place
@@ -192,12 +193,19 @@ scatter_fields D r (f ∷ fs) i o n x = do
   rest ← scatter_fields D r fs (suc i) o n x
   cond (touched o n f) (scatter D f.2 r f.1 i 1 (cut f.0 f.1 x)) (give unit)
 
+-- after the elements of a Memory of unions stand their selectors, one byte each
+abbrev pub is_union : Ty → Bool
+is_union (union a b) = true
+is_union t = false
+abbrev pub MEMBERS : {A : Type 0} → Do A
+MEMBERS = not_yet "the bytes that say which member of a union an element holds"
+
 -- `n` bytes of an object, from byte `o`
 abbrev pub peek_object : Ref → ℕ → ℕ → Do ℕ
 peek_object r o n = do
   g ← grain r
   elim g.1 [
-      evenly u k ↦ do x ← gather g.0 r k (o / k) ((o % k + n + k - 1) / k); give (cut (o % k) n x)
+      evenly u k ↦ cond (is_union u && ltb (g.2 * k) (o + n)) MEMBERS (do x ← gather g.0 r k (o / k) ((o % k + n + k - 1) / k); give (cut (o % k) n x))
     | fields fs ↦ do x ← gather_fields g.0 r fs 0 o n; give (cut o n x)
   ]
 
@@ -205,10 +213,10 @@ abbrev pub poke_object : Ref → ℕ → ℕ → ℕ → Do Val
 poke_object r o n x = do
   g ← grain r
   elim g.1 [
-      evenly u k ↦ do
+      evenly u k ↦ cond (is_union u && ltb (g.2 * k) (o + n)) MEMBERS (do
         let many = (o % k + n + k - 1) / k
         old ← gather g.0 r k (o / k) many
-        scatter g.0 u r k (o / k) many (spliced (o % k) n old x)
+        scatter g.0 u r k (o / k) many (spliced (o % k) n old x))
     | fields fs ↦ do old ← gather_fields g.0 r fs 0 o n; scatter_fields g.0 r fs 0 o n (spliced o n old x)
   ]
 
