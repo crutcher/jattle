@@ -1,0 +1,232 @@
+-- The machine's lemmas (docs/design/machine.md; the machine is `EvalIr.antt`'s "The machine" section).
+--
+-- - `s_step-none`: with no method bodies (every run lowering's theorem covers), the frame-local step is
+--   `step`.
+-- - `s_run-flat`, `s_eval_ir-flat`: so the machine's run with no bodies is `run_from`, and `eval_ir`;
+--   `walk`, `Sim` and the rest of `Refine.antt` are about the machine as they stand.
+-- - `move-above`, `s_walk-above`: a run above any stack `k` is the same run with `length k` more room,
+--   until it returns from its bottom activation (the stack-generic lemma a proof of calls needs).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, lengths, take, take-length, take_left, elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next, at_back
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, ok, thrown, unsupported, stack_overflow
+from Rattle.ir.specs use CodeInfo, Operand, Stmt, call, assign, Target, Rhs, rhs_call, rhs_atom
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, Result, finished, out_of_fuel, Control, next, jump, returned, step, step_with, runner, depth, room,
+    run_from, stmt_at, read_m, entry, with_process, call_with, user_call, rhs_with, is_kwcall, by_name, fn_of, has_bodies,
+    Called, ready, enter, ready_m, s_user_call, s_call_with, s_rhs_with, Dest, to_ssa, to_place, SControl, plain,
+    s_call, plain_m, deliver, on_called, s_step, code_at, Suspended, State, Moved, going, stopped, returned_to, resumed,
+    moved, move, s_run, start_at, s_eval_ir, eval_ir
+from Rattle.eval.specs.Monad use Step, MS, pure, bind, throw, traverse
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.eval.specs.Process use Process
+use Rattle.eval.specs.Builtins as b
+
+-- ---- Lists, the top at the end
+
+-- A list is its last element after the rest.
+pub split-last : {A : Type 0} (l : List A) {x : A} → get_elem? l (length l - 1) ≡ some x → l ≡ take (length l - 1) l ++ (x ∷ [])
+split-last l {x} at =
+  let pos : length l - 1 + 1 ≡ length l = grind (at) in
+  sym (take-length l) ∙ ap (λ j. take j l) (sym pos) ∙ take_next l (length l - 1) at
+
+-- The last of a list with one more at the end, and the rest.
+pub last-snoc : {A : Type 0} (xs : List A) (x : A) → get_elem? (xs ++ (x ∷ [])) (length (xs ++ (x ∷ [])) - 1) ≡ some x
+last-snoc xs x =
+  let at : length (xs ++ (x ∷ [])) - 1 ≡ length xs + 0 = grind (lengths) in
+  at_back xs (x ∷ []) (length (xs ++ (x ∷ [])) - 1) 0 at
+
+pub init-snoc : {A : Type 0} (xs : List A) (x : A) → take (length (xs ++ (x ∷ [])) - 1) (xs ++ (x ∷ [])) ≡ xs
+init-snoc xs x =
+  let n : length (xs ++ (x ∷ [])) - 1 ≡ length xs = grind (lengths) in
+  ap (λ j. take j (xs ++ (x ∷ []))) n ∙ take_left xs (x ∷ [])
+
+-- A non-empty list has an element at its length less one.
+none-last-cons : {A : Type 0} (x : A) (xs : List A) → get_elem? (x ∷ xs) (length xs) ≡ none → ⊥
+none-last-cons x [] e = absurd (cc (e))
+none-last-cons x (y ∷ ys) e = none-last-cons y ys (grind (e))
+
+-- No last element: the list is empty.
+pub none-last : {A : Type 0} (l : List A) → get_elem? l (length l - 1) ≡ none → l ≡ []
+none-last [] e = refl
+none-last (x ∷ xs) e =
+  let ix : length (x ∷ xs) - 1 ≡ 0 + length xs = grind (lengths) in
+  let last : get_elem? (x ∷ xs) (length (x ∷ xs) - 1) ≡ get_elem? (x ∷ xs) (length xs) = grind (ix) in
+  absurd (none-last-cons x xs (sym last ∙ e))
+
+-- ---- With no bodies, the machine is `run_from`
+
+-- `bind` at one state, from its first step's value there.
+pub bind-at : {A B : Type 0} (k k2 : MS Machine A) (g : A → MS Machine B) (m : Machine) → k m ≡ k2 m → bind k g m ≡ bind k2 g m
+bind-at k k2 g m e = ap (λ r. bind_step r g) e
+
+-- With no bodies, a user call is the step's: a builtin's value, or `Unsupported`.
+pub s_user_call-none : (ci : CodeInfo) (g : Operand) (args : List Operand) (m : Machine)
+    → s_user_call none ci g args m ≡ ready_m (user_call (runner none depth 0) none ci g args) m
+s_user_call-none ci g args m =
+  elim (read_m ci g m).0 as (λ x. (read_m ci g m).0 ≡ x → s_user_call none ci g args m ≡ ready_m (user_call (runner none depth 0) none ci g args) m) [
+    | done fv ↦ λ e.
+        elim (b.builtin_of fv) as (λ o. b.builtin_of fv ≡ o → s_user_call none ci g args m ≡ ready_m (user_call (runner none depth 0) none ci g args) m) [
+          | some n ↦ λ h. grind (e, h)
+          | none ↦ λ h. elim (fn_of fv) as (λ o2. fn_of fv ≡ o2 → s_user_call none ci g args m ≡ ready_m (user_call (runner none depth 0) none ci g args) m) [
+              | some dl ↦ λ h2. grind (e, h, h2)
+              | none ↦ λ h2. grind (e, h, h2)
+            ] refl
+        ] refl
+    | stop y ↦ λ e. grind (e)
+  ] refl
+
+pub s_call_with-none : (ci : CodeInfo) (xs : List Operand) (m : Machine)
+    → s_call_with none ci xs m ≡ ready_m (call_with (runner none depth 0) none ci xs) m
+s_call_with-none ci [] m = refl
+s_call_with-none ci (f ∷ args) m =
+  elim (is_kwcall f) as (λ x. is_kwcall f ≡ x → s_call_with none ci (f ∷ args) m ≡ ready_m (call_with (runner none depth 0) none ci (f ∷ args)) m) [
+    | true ↦ λ e. grind (e)
+    | false ↦ λ e. elim (by_name f) as (λ y. by_name f ≡ y → s_call_with none ci (f ∷ args) m ≡ ready_m (call_with (runner none depth 0) none ci (f ∷ args)) m) [
+        | true ↦ λ e2. grind (e, e2)
+        | false ↦ λ e2. grind (e, e2, s_user_call-none ci f args m)
+      ] refl
+  ] refl
+
+pub s_rhs_with-none : (ci : CodeInfo) (x : Rhs) (m : Machine)
+    → s_rhs_with none ci x m ≡ ready_m (rhs_with (runner none depth 0) none ci x) m
+s_rhs_with-none ci (rhs_call xs) m = s_call_with-none ci xs m
+s_rhs_with-none ci (rhs_atom x) m = refl
+
+-- A call's value, delivered now, is the statement's store.
+pub on_called-now : (dst : Dest) (k : MS Machine Value) (m : Machine)
+    → bind (ready_m k) (on_called dst) m ≡ plain_m (bind k (deliver dst)) m
+on_called-now dst k m = elim (k m).0 as (λ x. (k m).0 ≡ x → bind (ready_m k) (on_called dst) m ≡ plain_m (bind k (deliver dst)) m) [
+    | done v ↦ λ e. grind (e)
+    | stop y ↦ λ e. grind (e)
+  ] refl
+
+-- **Frame-local, as before:** with no bodies, the machine's step is `step`.
+pub s_step-none : (ci : CodeInfo) (i : ℕ) (st : Stmt) (m : Machine) → s_step none ci i st m ≡ plain_m (step ci i st) m
+s_step-none ci i (call xs) m =
+  bind-at (s_call_with none ci xs) (ready_m (call_with (runner none depth 0) none ci xs)) (on_called (to_ssa i)) m (s_call_with-none ci xs m)
+  ∙ on_called-now (to_ssa i) (call_with (runner none depth 0) none ci xs) m
+s_step-none ci i (assign t x) m =
+  bind-at (s_rhs_with none ci x) (ready_m (rhs_with (runner none depth 0) none ci x)) (on_called (to_place t)) m (s_rhs_with-none ci x m)
+  ∙ on_called-now (to_place t) (rhs_with (runner none depth 0) none ci x) m
+s_step-none ci i st m = refl
+
+-- **The run is `run_from`:** with no bodies and nothing below it, the machine runs as `run_from`,
+-- whatever its room.
+pub s_run-flat : (f : ℕ) (lim : ℕ) (ci : CodeInfo) (i : ℕ) (m : Machine) → s_run f lim ci none (start_at i m) ≡ run_from ci f i m
+s_run-flat zero lim ci i m = refl
+s_run-flat (suc f) lim ci i m =
+  elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → s_run (suc f) lim ci none (start_at i m) ≡ run_from ci (suc f) i m) [
+    | none ↦ λ e. grind (e)
+    | some st ↦ λ e.
+        let sn = s_step-none ci i st m in
+        elim (step ci i st m).0 as (λ x. (step ci i st m).0 ≡ x → s_run (suc f) lim ci none (start_at i m) ≡ run_from ci (suc f) i m) [
+          | done c ↦ λ dd. elim c as (λ y. c ≡ y → s_run (suc f) lim ci none (start_at i m) ≡ run_from ci (suc f) i m) [
+              | next ↦ λ q. grind (e, sn, dd, q, s_run-flat f lim ci (suc i) (step ci i st m).1)
+              | jump l ↦ λ q. grind (e, sn, dd, q, s_run-flat f lim ci l (step ci i st m).1)
+              | returned v ↦ λ q. grind (e, sn, dd, q)
+            ] refl
+          | stop y ↦ λ dd. grind (e, sn, dd)
+        ] refl
+  ] refl
+
+-- It is `eval_ir`.
+pub s_eval_ir-flat : (fuel : ℕ) (ci : CodeInfo) (p : Process) → s_eval_ir fuel ci p ≡ eval_ir fuel ci p
+s_eval_ir-flat fuel ci p = ap (λ r. (r.0, Machine.process r.1)) (s_run-flat fuel room ci 1 (entry ci p))
+
+-- ---- Above any stack
+
+-- A state with `k` below its callers.
+abbrev pub above : List Suspended → State → State
+above k s = record { code = State.code s; pc = State.pc s; m = State.m s; callers = k ++ State.callers s }
+
+-- What a move becomes above `k`: the same, except that a return from the bottom activation returns to
+-- `k`'s top.
+abbrev pub lifted : List Suspended → Moved → Moved
+lifted k (going s) = going (above k s)
+lifted k (stopped r m) = elim r [
+  | finished o ↦ elim o [
+      | ok v ↦ elim (get_elem? k (length k - 1)) [ | none ↦ stopped (finished (ok v)) m | some c ↦ returned_to c (take (length k - 1) k) v m ]
+      | thrown y ↦ stopped (finished (thrown y)) m
+    ]
+  | out_of_fuel ↦ stopped out_of_fuel m
+]
+
+-- A return into a caller, above `k`.
+pub returned_to-above : (c : Suspended) (cs k : List Suspended) (v : Value) (m : Machine)
+    → returned_to c (k ++ cs) v m ≡ lifted k (returned_to c cs v m)
+returned_to-above c cs k v m =
+  elim (deliver (Suspended.dest c) v (resumed c m)).0
+    as (λ x. (deliver (Suspended.dest c) v (resumed c m)).0 ≡ x → returned_to c (k ++ cs) v m ≡ lifted k (returned_to c cs v m)) [
+    | done k2 ↦ λ e. grind (e)
+    | stop y ↦ λ e. grind (e)
+  ] refl
+
+-- A control step above `k`, with `length k` more room.
+pub moved-above : (lim : ℕ) (kc i : ℕ) (cs k : List Suspended) (c : SControl) (m : Machine)
+    → moved (lim + length k) kc i (k ++ cs) c m ≡ lifted k (moved lim kc i cs c m)
+moved-above lim kc i cs k (plain next) m = refl
+moved-above lim kc i cs k (plain (jump l)) m = refl
+moved-above lim kc i cs k (plain (returned v)) m =
+  elim (get_elem? cs (length cs - 1)) as (λ x. get_elem? cs (length cs - 1) ≡ x → moved (lim + length k) kc i (k ++ cs) (plain (returned v)) m ≡ lifted k (moved lim kc i cs (plain (returned v)) m)) [
+    | none ↦ λ e.
+        let empty : cs ≡ [] = none-last cs e in
+        subst (λ l. moved (lim + length k) kc i (k ++ l) (plain (returned v)) m ≡ lifted k (moved lim kc i l (plain (returned v)) m)) (sym empty)
+          (grind (append-nil))
+    | some c0 ↦ λ e.
+        let sp : cs ≡ take (length cs - 1) cs ++ (c0 ∷ []) = split-last cs e in
+        let whole : k ++ cs ≡ (k ++ take (length cs - 1) cs) ++ (c0 ∷ []) = grind (sp, append_assoc) in
+        let top = last-snoc (k ++ take (length cs - 1) cs) c0 in
+        let rest = init-snoc (k ++ take (length cs - 1) cs) c0 in
+        grind (e, whole, top, rest, returned_to-above c0 (take (length cs - 1) cs) k v m)
+  ] refl
+moved-above lim kc i cs k (s_call b fr dst) m =
+  let room : ltb (length (k ++ cs)) (lim + length k) ≡ ltb (length cs) lim = grind (lengths) in
+  elim (ltb (length cs) lim) as (λ x. ltb (length cs) lim ≡ x → moved (lim + length k) kc i (k ++ cs) (s_call b fr dst) m ≡ lifted k (moved lim kc i cs (s_call b fr dst) m)) [
+    | true ↦ λ e. grind (e, room, append_assoc)
+    | false ↦ λ e. grind (e, room)
+  ] refl
+
+-- **The stack-generic lemma, one move:** a move above any stack `k` is the same move with `length k`
+-- more room.
+pub move-above : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k : List Suspended) (s : State)
+    → move (lim + length k) ci bs (above k s) ≡ lifted k (move lim ci bs s)
+move-above lim ci bs k s =
+  elim (code_at ci bs (State.code s)) as (λ oc. code_at ci bs (State.code s) ≡ oc → move (lim + length k) ci bs (above k s) ≡ lifted k (move lim ci bs s)) [
+    | none ↦ λ ec. grind (ec)
+    | some c ↦ λ ec.
+        elim (stmt_at c (State.pc s)) as (λ o. stmt_at c (State.pc s) ≡ o → move (lim + length k) ci bs (above k s) ≡ lifted k (move lim ci bs s)) [
+          | none ↦ λ e. grind (ec, e)
+          | some st ↦ λ e.
+              elim (s_step bs c (State.pc s) st (State.m s)).0
+                as (λ x. (s_step bs c (State.pc s) st (State.m s)).0 ≡ x → move (lim + length k) ci bs (above k s) ≡ lifted k (move lim ci bs s)) [
+                | done sc ↦ λ dd. grind (ec, e, dd, moved-above lim (State.code s) (State.pc s) (State.callers s) k sc (s_step bs c (State.pc s) st (State.m s)).1)
+                | stop y ↦ λ dd. grind (ec, e, dd)
+              ] refl
+        ] refl
+  ] refl
+
+-- `n` moves, stopping where the run stops.
+abbrev pub s_walk : ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → Moved
+s_walk zero lim ci bs s = going s
+s_walk (suc n) lim ci bs s = elim (move lim ci bs s) [ | going s2 ↦ s_walk n lim ci bs s2 | stopped r m ↦ stopped r m ]
+
+-- **The stack-generic lemma:** a walk that is still running is the same walk above any stack `k`, with
+-- `length k` more room.
+pub s_walk-above : (n lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k : List Suspended) (s s2 : State)
+    → s_walk n lim ci bs s ≡ going s2 → s_walk n (lim + length k) ci bs (above k s) ≡ going (above k s2)
+s_walk-above zero lim ci bs k s s2 h =
+  let same : s ≡ s2 = cc (h) in
+  ap (λ x. going (above k x)) same
+s_walk-above (suc n) lim ci bs k s s2 h =
+  elim (move lim ci bs s) as (λ x. move lim ci bs s ≡ x → s_walk (suc n) (lim + length k) ci bs (above k s) ≡ going (above k s2)) [
+    | going s3 ↦ λ e.
+        let h3 : s_walk n lim ci bs s3 ≡ going s2 = grind (e, h) in
+        grind (e, move-above lim ci bs k s, s_walk-above n lim ci bs k s3 s2 h3)
+    | stopped r m ↦ λ e. absurd (cc (e, h))
+  ] refl
