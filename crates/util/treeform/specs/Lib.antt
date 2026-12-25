@@ -1,0 +1,246 @@
+-- The `.tree` form of a syntax tree: its writer, its reader, and which trees they are inverse on.
+-- Lemmas that other crates import are in ../lemmas, listed in Lemmas.antt.
+pub mod Allows
+pub mod Lemmas
+--
+-- A text is its bytes. 10 is a line break, 32 a space, 40 `(`, 41 `)` and 58 `:`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.treeform.types use
+    CutShort, Done, Indented, Leaf, MAX_DEPTH, MissingCloser, Next, Node, OddIndent, On, Open, ReadError, Reason,
+    SkipsLevel, Stop, TooDeep, Tree, Tree-list, Tree-list-back, Tree-list-cons, Tree-list-nil
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub Text : Type 0
+Text = List ℕ
+
+-- ---- Writing
+
+-- Two spaces for each level.
+abbrev pub indent : ℕ → Text
+indent zero = []
+indent (suc d) = 32 ∷ 32 ∷ indent d
+
+-- A leaf's text, then `::Kind` if its kind is known.
+abbrev pub leaf_text : Text → Option Text → Text
+leaf_text text none = text
+leaf_text text (some kind) = text ++ (58 ∷ 58 ∷ kind)
+
+-- A tree whose first line is `d` levels in. Each child starts a line, one level further in, and `)`
+-- follows the last.
+abbrev mutual
+  pub show : ℕ → Tree → Text
+  show d (Leaf text kind) = indent d ++ leaf_text text kind
+  show d (Node head children) = indent d ++ (40 ∷ (head ++ (show_all (suc d) children ++ (41 ∷ []))))
+
+  pub show_all : ℕ → Tree-list → Text
+  show_all d Tree-list-nil = []
+  show_all d (Tree-list-cons t ts) = 10 ∷ (show d t ++ show_all d ts)
+
+-- The whole text: the tree at the margin, and a line break.
+abbrev pub write : Tree → Text
+write t = show 0 t ++ (10 ∷ [])
+
+-- Whether inner nodes stand at most `n` deep in one another.
+abbrev mutual
+  pub fits : ℕ → Tree → Bool
+  fits n (Leaf _ _) = true
+  fits zero (Node _ _) = false
+  fits (suc n) (Node _ children) = fits_all n children
+
+  pub fits_all : ℕ → Tree-list → Bool
+  fits_all n Tree-list-nil = true
+  fits_all n (Tree-list-cons t ts) = fits n t && fits_all n ts
+
+-- ---- Reading a leaf
+
+abbrev pub is_letter : ℕ → Bool
+is_letter c = (leb 65 c && leb c 90) || (leb 97 c && leb c 122)
+
+abbrev pub is_word : ℕ → Bool
+is_word c = is_letter c || (leb 48 c && leb c 57) || eqb c 95
+
+abbrev pub all_word : Text → Bool
+all_word [] = true
+all_word (c ∷ s) = is_word c && all_word s
+
+-- A kind's name: a letter, then letters, digits and `_`.
+abbrev pub is_kind : Text → Bool
+is_kind [] = false
+is_kind (c ∷ s) = is_letter c && all_word s
+
+-- Whether a text is `::` and a kind's name.
+abbrev pub is_tag : Text → Bool
+is_tag [] = false
+is_tag (_ ∷ []) = false
+is_tag (a ∷ b ∷ s) = eqb a 58 && eqb b 58 && is_kind s
+
+abbrev pub later : Option ℕ → Option ℕ
+later none = none
+later (some i) = some (suc i)
+
+-- Where the `::Kind` that ends a text starts.
+abbrev pub kind_at : Text → Option ℕ
+kind_at [] = none
+kind_at (c ∷ s) = cond (is_tag (c ∷ s)) (some 0) (later (kind_at s))
+
+abbrev pub leaf_at : Text → Option ℕ → Tree
+leaf_at s none = Leaf s none
+leaf_at s (some i) = Leaf (take i s) (some (drop (i + 2) s))
+
+-- A leaf from its text: with `kinds`, a `::Kind` at its end is its kind.
+abbrev pub leaf_of : Bool → Text → Tree
+leaf_of false s = Leaf s none
+leaf_of true s = leaf_at s (kind_at s)
+
+-- ---- Reading lines
+
+abbrev pub spaces : Text → ℕ
+spaces [] = 0
+spaces (c ∷ s) = cond (eqb c 32) (suc (spaces s)) 0
+
+-- How many levels a line is indented, or none for an odd number of spaces.
+abbrev pub level : Text → Option ℕ
+level s = cond (eqb (spaces s % 2) 0) (some (spaces s / 2)) none
+
+abbrev pub all_closers : Text → Bool
+all_closers [] = true
+all_closers (c ∷ s) = eqb c 41 && all_closers s
+
+-- Whether a text ends in `n` `)`s.
+abbrev pub closes : ℕ → Text → Bool
+closes n s = leb n (length s) && all_closers (drop (length s - n) s)
+
+-- What a line leaves: why the text is no tree, the whole tree, or the nodes still open, the
+-- innermost first.
+pub data Step : Type 0 where
+  stop : Reason → Step
+  done : Tree → Step
+  on : List Open → Step
+
+-- The code's `Next`, whose stack has the innermost node last.
+abbrev pub view : Next → Step
+view (Stop r) = stop r
+view (Done t) = done t
+view (On stack) = on (reverse stack)
+
+abbrev pub opened : Text → List Tree → Open
+opened head children = record { head = head; children = children }
+
+abbrev pub add : Open → Tree → Open
+add o t = opened (Open.head o) (Open.children o ++ (t ∷ []))
+
+abbrev pub close : Open → Tree
+close o = Node (Open.head o) (Tree-list-back (Open.children o))
+
+-- A finished tree goes to the innermost open node, after `n` nodes around it are closed. With no node
+-- around it, it is the whole tree.
+abbrev pub finish : ℕ → Tree → List Open → Step
+finish _ t [] = done t
+finish zero t (o ∷ stack) = on (add o t ∷ stack)
+finish (suc n) t (o ∷ stack) = finish n (close (add o t)) stack
+
+-- A node's first line, less its `(`, with `n` closers: the node stays open if there are none.
+abbrev pub open_node : ℕ → Text → List Open → Step
+open_node zero head stack = on (opened head [] ∷ stack)
+open_node (suc n) head stack = finish n (Node head Tree-list-nil) stack
+
+abbrev pub row_node : List Open → Text → ℕ → Step
+row_node stack s next =
+    cond (leb MAX_DEPTH (length stack)) (stop TooDeep)
+      (cond (ltb (suc (length stack)) next) (stop SkipsLevel)
+        (cond (closes (suc (length stack) - next) s)
+          (open_node (suc (length stack) - next) (take (length s - (suc (length stack) - next)) s) stack)
+          (stop MissingCloser)))
+
+abbrev pub row_leaf : Bool → List Open → Text → ℕ → Step
+row_leaf kinds stack s next =
+    cond (ltb (length stack) next) (stop SkipsLevel)
+      (cond (closes (length stack - next) s)
+        (finish (length stack - next) (leaf_of kinds (take (length s - (length stack - next)) s)) stack)
+        (stop MissingCloser))
+
+-- One line, less its indentation and its line break, when the next is `next` levels in. A line is as
+-- many levels in as there are open nodes around it, so the drop in indentation says how many `)`s
+-- end it. What is left is a head or a leaf, whatever `(`, `)` and spaces it holds.
+abbrev pub row : Bool → List Open → Text → ℕ → Step
+row kinds stack [] next = row_leaf kinds stack [] next
+row kinds stack (c ∷ s) next = cond (eqb c 40) (row_node stack s next) (row_leaf kinds stack (c ∷ s) next)
+
+abbrev pub row_before : Bool → List Open → Text → Option ℕ → Step
+row_before kinds stack s none = stop OddIndent
+row_before kinds stack s (some next) = row kinds stack s next
+
+-- One more byte of a line, whose leading spaces are left out.
+abbrev pub grow : Text → ℕ → Text
+grow [] c = cond (eqb c 32) [] (c ∷ [])
+grow (a ∷ s) c = (a ∷ s) ++ (c ∷ [])
+
+-- Reads on, a byte at a time, with the open nodes and the line so far. A tree comes with the text
+-- after its last line.
+abbrev pub run : Bool → List Open → Text → Text → Result (Tree × Text) Reason
+run kinds stack line [] = Err CutShort
+run kinds stack line (c ∷ s) =
+    cond (eqb c 10)
+      (elim (row_before kinds stack line (level s)) [
+        | stop r ↦ Err r
+        | done t ↦ Ok (t, s)
+        | on stack' ↦ run kinds stack' [] s
+      ])
+      (run kinds stack (grow line c) s)
+
+abbrev pub read_from : Bool → Text → Option ℕ → Result (Tree × Text) Reason
+read_from kinds s none = Err OddIndent
+read_from kinds s (some zero) = run kinds [] [] s
+read_from kinds s (some (suc _)) = Err Indented
+
+-- The tree at the start of a text, and the text after it.
+abbrev pub read : Bool → Text → Result (Tree × Text) Reason
+read kinds s = read_from kinds s (level s)
+
+-- What the code gives, as `read` has it: where the rest starts becomes the rest.
+abbrev pub outcome : Text → Result (Tree × ℕ) ReadError → Result (Tree × Text) Reason
+outcome text (Ok p) = Ok (p.0, drop p.1 text)
+outcome text (Err e) = Err (ReadError.reason e)
+
+-- ---- Which trees the form can hold
+
+abbrev pub no_break : Text → Bool
+no_break [] = true
+no_break (c ∷ s) = not (eqb c 10) && no_break s
+
+-- Whether a line can start a leaf: a space would read as indentation, and `(` as a node.
+abbrev pub starts_leaf : Text → Bool
+starts_leaf [] = true
+starts_leaf (c ∷ _) = not (eqb c 32) && not (eqb c 40)
+
+abbrev pub is_none : Option ℕ → Bool
+is_none none = true
+is_none (some _) = false
+
+-- Whether a leaf's kind reads back: when kinds are read, a kind is a name, and a text with no kind
+-- doesn't end in what would read as one. When they aren't, no leaf has a kind.
+abbrev pub kind_ok : Bool → Text → Option Text → Bool
+kind_ok true text none = is_none (kind_at text)
+kind_ok true text (some kind) = is_kind kind
+kind_ok false text none = true
+kind_ok false text (some _) = false
+
+-- A well-formed tree: no text or head holds a line break, and each leaf reads back as itself.
+abbrev mutual
+  pub well_formed : Bool → Tree → Bool
+  well_formed kinds (Leaf text kind) = no_break text && starts_leaf text && kind_ok kinds text kind
+  well_formed kinds (Node head children) = no_break head && all_well_formed kinds children
+
+  pub all_well_formed : Bool → Tree-list → Bool
+  all_well_formed kinds Tree-list-nil = true
+  all_well_formed kinds (Tree-list-cons t ts) = well_formed kinds t && all_well_formed kinds ts
+
+-- Whether a text can follow a tree's: it isn't indented.
+abbrev pub at_margin : Text → Bool
+at_margin [] = true
+at_margin (c ∷ _) = not (eqb c 32)

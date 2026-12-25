@@ -1,0 +1,444 @@
+-- What the reader accepts writes back the same bytes (`write-read`): the reader takes nothing but
+-- texts that the writer gives, each for a well-formed tree. `before` is the text that open nodes were
+-- read from, and each line keeps it (`row-sound`).
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌, ◌<◌
+from Rattle.treeform.specs use
+    Step, Text, add, all_closers, all_well_formed, at_margin, close, closes, done, finish, fits, fits_all, grow, indent,
+    is_kind, is_tag, kind_at, later, leaf_at, leaf_of, level, no_break, on, open_node, read, read_from,
+    row, row_before, row_leaf, row_node, run, show, show_all, spaces, starts_leaf, stop, well_formed, write
+from Rattle.treeform.specs.Lemmas.Reading use after, closers, no_break-append, read-write, run-break
+from Rattle.treeform.types use
+    CutShort, MAX_DEPTH, MissingCloser, Node, Open, Reason, SkipsLevel, Tree, Tree-list, Tree-list-back, Tree-list-nil
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, length-drop, take, take-append-drop
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The text of open nodes
+
+-- Children as an open node holds them, in the order read.
+abbrev pub show_list : ℕ → List Tree → Text
+show_list d [] = []
+show_list d (t ∷ ts) = 10 ∷ (show d t ++ show_list d ts)
+
+-- What was read when the nodes `stack` are open and a line has ended.
+abbrev pub before : List Open → Text
+before [] = []
+before (o ∷ stack) =
+    before stack ++ (indent (length stack) ++ (40 ∷ (Open.head o ++ (show_list (suc (length stack)) (Open.children o) ++ (10 ∷ [])))))
+
+show_list-back : (d : ℕ) (ts : List Tree) → show_list d ts ≡ show_all d (Tree-list-back ts)
+show_list-back d [] = refl
+show_list-back d (t ∷ ts) = ap (λ x. 10 ∷ (show d t ++ x)) (show_list-back d ts)
+
+show_list-snoc : (d : ℕ) (ts : List Tree) (t : Tree) (s : Text)
+    → show_list d (ts ++ (t ∷ [])) ++ s ≡ show_list d ts ++ (10 ∷ (show d t ++ s))
+show_list-snoc d [] t s = ap (λ x. 10 ∷ x) (append_assoc (show d t) [] s)
+show_list-snoc d (u ∷ ts) t s =
+    ap (λ x. 10 ∷ x) (append_assoc (show d u) (show_list d (ts ++ (t ∷ []))) s
+      ∙ ap (λ x. show d u ++ x) (show_list-snoc d ts t s)
+      ∙ sym (append_assoc (show d u) (show_list d ts) (10 ∷ (show d t ++ s))))
+
+-- `before` of a stack with one more child read, and more text after it.
+before-add : (o : Open) (t : Tree) (stack : List Open)
+    → before (add o t ∷ stack) ≡ before (o ∷ stack) ++ (show (suc (length stack)) t ++ (10 ∷ []))
+before-add o t stack =
+    let d = length stack in
+    let tail = show (suc d) t ++ (10 ∷ []) in
+    let kids = show_list (suc d) (Open.children o) in
+    let one : show_list (suc d) (Open.children o ++ (t ∷ [])) ++ (10 ∷ []) ≡ (kids ++ (10 ∷ [])) ++ tail =
+      show_list-snoc (suc d) (Open.children o) t (10 ∷ []) ∙ sym (append_assoc kids (10 ∷ []) tail) in
+    ap (λ x. before stack ++ (indent d ++ (40 ∷ (Open.head o ++ x)))) one
+      ∙ ap (λ x. before stack ++ (indent d ++ (40 ∷ x))) (sym (append_assoc (Open.head o) (kids ++ (10 ∷ [])) tail))
+      ∙ ap (λ x. before stack ++ x) (sym (append_assoc (indent d) (40 ∷ (Open.head o ++ (kids ++ (10 ∷ [])))) tail))
+      ∙ sym (append_assoc (before stack) (indent d ++ (40 ∷ (Open.head o ++ (kids ++ (10 ∷ []))))) tail)
+
+-- Closing a node writes its `)` after what was read of it.
+close-text : (o : Open) (t : Tree) (stack : List Open) (s : Text)
+    → before (o ∷ stack) ++ (show (suc (length stack)) t ++ (41 ∷ s))
+      ≡ before stack ++ (show (length stack) (close (add o t)) ++ s)
+close-text o t stack s =
+    let d = length stack in
+    let kids = show_list (suc d) (Open.children o) in
+    let rest = show (suc d) t ++ (41 ∷ s) in
+    let all = show_all (suc d) (Tree-list-back (Open.children o ++ (t ∷ []))) in
+    let kids-ok : (kids ++ (10 ∷ [])) ++ rest ≡ (all ++ (41 ∷ [])) ++ s =
+      append_assoc kids (10 ∷ []) rest
+        ∙ sym (show_list-snoc (suc d) (Open.children o) t (41 ∷ s))
+        ∙ ap (λ x. x ++ (41 ∷ s)) (show_list-back (suc d) (Open.children o ++ (t ∷ [])))
+        ∙ sym (append_assoc all (41 ∷ []) s) in
+    append_assoc (before stack) _ rest
+      ∙ ap (λ x. before stack ++ x)
+          (append_assoc (indent d) _ rest
+            ∙ ap (λ x. indent d ++ (40 ∷ x))
+                (append_assoc (Open.head o) _ rest ∙ ap (λ x. Open.head o ++ x) kids-ok ∙ sym (append_assoc (Open.head o) _ s))
+            ∙ sym (append_assoc (indent d) _ s))
+
+-- ---- What stays true of open nodes
+
+-- Each open node is well formed so far, and leaves room for what it may hold.
+abbrev pub Sound : Bool → List Open → Type 0
+Sound kinds [] = ⊤
+Sound kinds (o ∷ stack) =
+    (no_break (Open.head o) ≡ true)
+      × (all_well_formed kinds (Tree-list-back (Open.children o)) ≡ true)
+      × (fits_all (MAX_DEPTH - suc (length stack)) (Tree-list-back (Open.children o)) ≡ true)
+      × (length stack < MAX_DEPTH)
+      × Sound kinds stack
+
+all-snoc : (kinds : Bool) (ts : List Tree) (t : Tree) → all_well_formed kinds (Tree-list-back ts) ≡ true
+    → well_formed kinds t ≡ true → all_well_formed kinds (Tree-list-back (ts ++ (t ∷ []))) ≡ true
+all-snoc kinds [] t _ ok = grind only (ok)
+all-snoc kinds (u ∷ ts) t oks ok =
+    let ih = all-snoc kinds ts t (grind only (oks)) ok in grind only (oks, ih)
+
+fits-snoc : (n : ℕ) (ts : List Tree) (t : Tree) → fits_all n (Tree-list-back ts) ≡ true
+    → fits n t ≡ true → fits_all n (Tree-list-back (ts ++ (t ∷ []))) ≡ true
+fits-snoc n [] t _ ok = grind only (ok)
+fits-snoc n (u ∷ ts) t oks ok =
+    let ih = fits-snoc n ts t (grind only (oks)) ok in grind only (oks, ih)
+
+-- What a step may leave after the text `w` was read, line break included, when the next line is
+-- `next` levels in.
+abbrev pub Fine : Bool → Text → ℕ → Step → Type 0
+Fine kinds w next (stop r) = ⊤
+Fine kinds w next (done t) =
+    (w ≡ write t) × (well_formed kinds t ≡ true) × (fits MAX_DEPTH t ≡ true) × (next ≡ 0)
+Fine kinds w next (on stack) = (w ≡ before stack) × (length stack ≡ next) × Sound kinds stack
+
+fits-node : (d : ℕ) (head : Text) (ts : Tree-list) → d < MAX_DEPTH → fits_all (MAX_DEPTH - suc d) ts ≡ true
+    → fits (MAX_DEPTH - d) (Node head ts) ≡ true
+fits-node d head ts room ok = let e : MAX_DEPTH - d ≡ suc (MAX_DEPTH - suc d) = omega in rw e ok
+
+finish-sound : (kinds : Bool) (c next : ℕ) (t : Tree) (stack : List Open)
+    → c + next ≡ length stack → well_formed kinds t ≡ true → fits (MAX_DEPTH - length stack) t ≡ true → Sound kinds stack
+    → Fine kinds (before stack ++ (show (length stack) t ++ (closers c ++ (10 ∷ [])))) next (finish c t stack)
+finish-sound kinds zero next t [] depth wf fit _ = (refl, wf, fit, omega)
+finish-sound kinds (suc c) next t [] depth wf fit _ = absurd omega
+finish-sound kinds zero next t (o ∷ stack) depth wf fit ok =
+    (sym (before-add o t stack), omega,
+     (ok.0, all-snoc kinds (Open.children o) t ok.1 wf, fits-snoc _ (Open.children o) t ok.2 fit, ok.3, ok.4))
+finish-sound kinds (suc c) next t (o ∷ stack) depth wf fit ok =
+    let kids-wf = all-snoc kinds (Open.children o) t ok.1 wf in
+    let kids-fit = fits-snoc _ (Open.children o) t ok.2 fit in
+    let node-wf : well_formed kinds (close (add o t)) ≡ true = grind only (ok.0, kids-wf) in
+    subst (λ w. Fine kinds w next (finish c (close (add o t)) stack))
+      (sym (close-text o t stack (closers c ++ (10 ∷ []))))
+      (finish-sound kinds c next (close (add o t)) stack omega node-wf (fits-node (length stack) (Open.head o) (Tree-list-back (Open.children o ++ (t ∷ []))) ok.3 kids-fit) ok.4)
+
+-- ---- Leaves and heads
+
+closers-all : (s : Text) → all_closers s ≡ true → s ≡ closers (length s)
+closers-all [] _ = refl
+closers-all (c ∷ s) ok =
+    let ih = closers-all s (grind only (ok)) in
+    let e : c ≡ 41 = grind only (ok) in
+    rw e (ap (λ x. 41 ∷ x) ih)
+
+-- A line with `n` closers is what is before them, and them.
+closes-split : (n : ℕ) (s : Text) → closes n s ≡ true → s ≡ take (length s - n) s ++ closers n
+closes-split n s ok =
+    let few : n ≤ length s = grind only (ok) in
+    let all : all_closers (drop (length s - n) s) ≡ true = grind only (ok) in
+    let count : length (drop (length s - n) s) ≡ n = length-drop (length s - n) s ∙ (let e : length s - (length s - n) ≡ n = omega in e) in
+    sym (take-append-drop (length s - n) s) ∙ ap (λ x. take (length s - n) s ++ x) (closers-all _ all ∙ ap closers count)
+
+take-break : (n : ℕ) (s : Text) → no_break s ≡ true → no_break (take n s) ≡ true
+take-break zero s _ = refl
+take-break (suc n) [] _ = refl
+take-break (suc n) (c ∷ s) ok = let ih = take-break n s (grind only (ok)) in grind only (ok, ih)
+
+take-starts : (n : ℕ) (s : Text) → starts_leaf s ≡ true → starts_leaf (take n s) ≡ true
+take-starts zero s _ = refl
+take-starts (suc n) [] _ = refl
+take-starts (suc n) (c ∷ s) ok = ok
+
+-- Where a `::Kind` starts, one is.
+kind_at-is : (s : Text) (i : ℕ) → kind_at s ≡ some i
+    → (is_kind (drop (i + 2) s) ≡ true) × (take i s ++ (58 ∷ 58 ∷ drop (i + 2) s) ≡ s)
+kind_at-is [] i bad = absurd (grind only (bad))
+kind_at-is (c ∷ s) i found = go (λ j at. kind_at-is s j at) (is_tag (c ∷ s)) refl
+  where
+    tagged : (c : ℕ) (s : Text) → is_tag (c ∷ s) ≡ true → (is_kind (drop 2 (c ∷ s)) ≡ true) × (58 ∷ 58 ∷ drop 2 (c ∷ s) ≡ c ∷ s)
+    tagged c [] bad = absurd (grind only (bad))
+    tagged c (b ∷ s) ok =
+        let ca : c ≡ 58 = grind only (ok) in
+        let ba : b ≡ 58 = grind only (ok) in
+        (grind only (ok), rw (ca, ba) refl)
+    Rest : Type 0
+    Rest = (j : ℕ) → kind_at s ≡ some j → (is_kind (drop (j + 2) s) ≡ true) × (take j s ++ (58 ∷ 58 ∷ drop (j + 2) s) ≡ s)
+    inner : Rest → (x : Option ℕ) → kind_at s ≡ x → later x ≡ some i
+        → (is_kind (drop (i + 2) (c ∷ s)) ≡ true) × (take i (c ∷ s) ++ (58 ∷ 58 ∷ drop (i + 2) (c ∷ s)) ≡ c ∷ s)
+    inner rest none _ bad = absurd (grind only (bad))
+    inner rest (some j) at e =
+        let ih = rest j at in
+        let i-is : i ≡ suc j = grind only (e) in
+        let next : suc j + 2 ≡ suc (j + 2) = omega in
+        rw (i-is, next) (ih.0, ap (λ x. c ∷ x) ih.1)
+    go : Rest → (b : Bool) → is_tag (c ∷ s) ≡ b
+        → (is_kind (drop (i + 2) (c ∷ s)) ≡ true) × (take i (c ∷ s) ++ (58 ∷ 58 ∷ drop (i + 2) (c ∷ s)) ≡ c ∷ s)
+    go rest true tag =
+        let i-is : i ≡ 0 = grind only (found, tag) in
+        rw i-is (tagged c s tag)
+    go rest false tag = inner rest (kind_at s) refl (grind only (found, tag))
+
+-- A leaf writes back its text, and is well formed.
+leaf-sound : (kinds : Bool) (s : Text) → no_break s ≡ true → starts_leaf s ≡ true
+    → (well_formed kinds (leaf_of kinds s) ≡ true) × ((d : ℕ) → show d (leaf_of kinds s) ≡ indent d ++ s) × ((n : ℕ) → fits n (leaf_of kinds s) ≡ true)
+leaf-sound false s nb starts = (grind only (nb, starts), λ d. refl, λ n. refl)
+leaf-sound true s nb starts = go (kind_at s) refl
+  where
+    go : (x : Option ℕ) → kind_at s ≡ x
+        → (well_formed true (leaf_at s x) ≡ true) × ((d : ℕ) → show d (leaf_at s x) ≡ indent d ++ s) × ((n : ℕ) → fits n (leaf_at s x) ≡ true)
+    go none at = (rw (nb, starts, at) refl, λ d. refl, λ n. refl)
+    go (some i) at =
+        let is = kind_at-is s i at in
+        (rw (take-break i s nb, take-starts i s starts, is.0) refl, λ d. ap (λ x. indent d ++ x) is.1, λ n. refl)
+
+-- ---- Lines
+
+leaf-line : (kinds : Bool) (stack : List Open) (s : Text) (next : ℕ)
+    → Sound kinds stack → no_break s ≡ true → starts_leaf s ≡ true
+    → Fine kinds (before stack ++ (indent (length stack) ++ (s ++ (10 ∷ [])))) next (row_leaf kinds stack s next)
+leaf-line kinds stack s next ok nb starts = go (ltb (length stack) next) refl
+  where
+    closed : (b : Bool) → closes (length stack - next) s ≡ b → next ≤ length stack
+        → Fine kinds (before stack ++ (indent (length stack) ++ (s ++ (10 ∷ [])))) next
+            (cond b (finish (length stack - next) (leaf_of kinds (take (length s - (length stack - next)) s)) stack) (stop MissingCloser))
+    closed false _ _ = tt
+    closed true c le =
+        let k = length stack - next in
+        let x = take (length s - k) s in
+        let good = leaf-sound kinds x (take-break _ s nb) (take-starts _ s starts) in
+        let line : show (length stack) (leaf_of kinds x) ++ (closers k ++ (10 ∷ [])) ≡ indent (length stack) ++ (s ++ (10 ∷ [])) =
+          ap (λ w. w ++ (closers k ++ (10 ∷ []))) (good.1 (length stack))
+            ∙ append_assoc (indent (length stack)) x (closers k ++ (10 ∷ []))
+            ∙ ap (λ w. indent (length stack) ++ w) (sym (append_assoc x (closers k) (10 ∷ [])) ∙ ap (λ w. w ++ (10 ∷ [])) (sym (closes-split k s c))) in
+        subst (λ w. Fine kinds (before stack ++ w) next (finish k (leaf_of kinds x) stack)) line
+          (finish-sound kinds k next (leaf_of kinds x) stack omega good.0 (good.2 _) ok)
+    go : (b : Bool) → ltb (length stack) next ≡ b
+        → Fine kinds (before stack ++ (indent (length stack) ++ (s ++ (10 ∷ [])))) next (row_leaf kinds stack s next)
+    go true far = rw far tt
+    go false near = rw near (closed (closes (length stack - next) s) refl (grind only (near)))
+
+-- A node opened by a line, with `n` closers.
+open-sound : (kinds : Bool) (n next : ℕ) (head : Text) (stack : List Open)
+    → n + next ≡ suc (length stack) → length stack < MAX_DEPTH → no_break head ≡ true → Sound kinds stack
+    → Fine kinds (before stack ++ (indent (length stack) ++ (40 ∷ (head ++ (closers n ++ (10 ∷ [])))))) next (open_node n head stack)
+open-sound kinds zero next head stack depth room nb ok = (refl, omega, (nb, refl, refl, room, ok))
+open-sound kinds (suc n) next head stack depth room nb ok =
+    let d = length stack in
+    let end = closers n ++ (10 ∷ []) in
+    let node = Node head Tree-list-nil in
+    let wf : well_formed kinds node ≡ true = grind only (nb) in
+    let line : show d node ++ end ≡ indent d ++ (40 ∷ (head ++ (41 ∷ end))) =
+      append_assoc (indent d) (40 ∷ (head ++ (41 ∷ []))) end ∙ ap (λ w. indent d ++ (40 ∷ w)) (append_assoc head (41 ∷ []) end) in
+    subst (λ w. Fine kinds (before stack ++ w) next (finish n node stack)) line
+      (finish-sound kinds n next node stack omega wf (fits-node d head Tree-list-nil room refl) ok)
+
+node-line : (kinds : Bool) (stack : List Open) (s : Text) (next : ℕ)
+    → Sound kinds stack → no_break s ≡ true
+    → Fine kinds (before stack ++ (indent (length stack) ++ ((40 ∷ s) ++ (10 ∷ [])))) next (row_node stack s next)
+node-line kinds stack s next ok nb = deep (leb MAX_DEPTH (length stack)) refl
+  where
+    Goal : Step → Type 0
+    Goal x = Fine kinds (before stack ++ (indent (length stack) ++ ((40 ∷ s) ++ (10 ∷ [])))) next x
+    closed : (b : Bool) → closes (suc (length stack) - next) s ≡ b → next ≤ suc (length stack) → length stack < MAX_DEPTH
+        → Goal (cond b (open_node (suc (length stack) - next) (take (length s - (suc (length stack) - next)) s) stack) (stop MissingCloser))
+    closed false _ _ _ = tt
+    closed true c le room =
+        let n = suc (length stack) - next in
+        let head = take (length s - n) s in
+        let line : head ++ (closers n ++ (10 ∷ [])) ≡ s ++ (10 ∷ []) =
+          sym (append_assoc head (closers n) (10 ∷ [])) ∙ ap (λ w. w ++ (10 ∷ [])) (sym (closes-split n s c)) in
+        subst (λ w. Fine kinds (before stack ++ (indent (length stack) ++ (40 ∷ w))) next (open_node n head stack)) line
+          (open-sound kinds n next head stack omega room (take-break _ s nb) ok)
+    far : (b : Bool) → ltb (suc (length stack)) next ≡ b → length stack < MAX_DEPTH
+        → Goal (cond b (stop SkipsLevel) (cond (closes (suc (length stack) - next) s) (open_node (suc (length stack) - next) (take (length s - (suc (length stack) - next)) s) stack) (stop MissingCloser)))
+    far true _ _ = tt
+    far false near room = closed (closes (suc (length stack) - next) s) refl (grind only (near)) room
+    deep : (b : Bool) → leb MAX_DEPTH (length stack) ≡ b → Goal (row_node stack s next)
+    deep true e = rw e tt
+    deep false e = rw e (far (ltb (suc (length stack)) next) refl (grind only (e)))
+
+row-sound : (kinds : Bool) (stack : List Open) (s : Text) (next : ℕ)
+    → Sound kinds stack → no_break s ≡ true → at_margin s ≡ true
+    → Fine kinds (before stack ++ (indent (length stack) ++ (s ++ (10 ∷ [])))) next (row kinds stack s next)
+row-sound kinds stack [] next ok nb starts = leaf-line kinds stack [] next ok refl refl
+row-sound kinds stack (c ∷ s) next ok nb starts = go (eqb c 40) refl
+  where
+    go : (b : Bool) → eqb c 40 ≡ b
+        → Fine kinds (before stack ++ (indent (length stack) ++ ((c ∷ s) ++ (10 ∷ [])))) next
+            (cond b (row_node stack s next) (row_leaf kinds stack (c ∷ s) next))
+    go false e = leaf-line kinds stack (c ∷ s) next ok nb (grind only (starts, e))
+    go true e =
+        let c-is : 40 ≡ c = grind only (e) in
+        subst (λ a. Fine kinds (before stack ++ (indent (length stack) ++ ((a ∷ s) ++ (10 ∷ [])))) next (row_node stack s next)) c-is
+          (node-line kinds stack s next ok (grind only (nb)))
+
+-- ---- The whole reader
+
+-- `n` spaces: the indentation of a line read in part.
+abbrev blanks : ℕ → Text
+blanks zero = []
+blanks (suc n) = 32 ∷ blanks n
+
+blanks-snoc : (n : ℕ) (s : Text) → blanks (suc n) ++ s ≡ blanks n ++ (32 ∷ s)
+blanks-snoc zero s = refl
+blanks-snoc (suc n) s = ap (λ x. 32 ∷ x) (blanks-snoc n s)
+
+blanks-indent : (d : ℕ) → blanks (d + d) ≡ indent d
+blanks-indent zero = refl
+blanks-indent (suc d) =
+    ap blanks (let e : suc d + suc d ≡ suc (suc (d + d)) = omega in e) ∙ ap (λ x. 32 ∷ 32 ∷ x) (blanks-indent d)
+
+level-is : (s : Text) (n : ℕ) → level s ≡ some n → spaces s ≡ n + n
+level-is s n e = go (eqb (spaces s % 2) 0) refl e
+  where
+    go : (b : Bool) → eqb (spaces s % 2) 0 ≡ b → cond b (some (spaces s / 2)) none ≡ some n → spaces s ≡ n + n
+    go true even e = let half : spaces s / 2 ≡ n = grind only (e) in let two : spaces s % 2 ≡ 0 = grind only (even) in omega
+    go false _ bad = absurd (grind only (bad))
+
+margin-is : (s : Text) → spaces s ≡ 0 → at_margin s ≡ true
+margin-is [] _ = refl
+margin-is (c ∷ s) e = go (eqb c 32) refl e
+  where
+    go : (b : Bool) → eqb c 32 ≡ b → cond b (suc (spaces s)) 0 ≡ 0 → not (eqb c 32) ≡ true
+    go true _ bad = absurd omega
+    go false c-ok _ = rw c-ok refl
+
+-- How many spaces were read of a line that stands `d` levels in, `j`: all, or those that aren't left.
+abbrev Read-in : Text → Text → ℕ → ℕ → Type 0
+Read-in [] s j d = j + spaces s ≡ d + d
+Read-in (_ ∷ _) s j d = j ≡ d + d
+
+-- What reading on from `s` keeps, when it gives `t` and leaves `rest`.
+abbrev Keeps : Bool → Text → Tree → Text → Type 0
+Keeps kinds s t rest =
+    (stack : List Open) (j : ℕ) (line : Text)
+      → Sound kinds stack → no_break line ≡ true → at_margin line ≡ true → Read-in line s j (length stack)
+      → run kinds stack line s ≡ Ok (t, rest)
+      → (before stack ++ (blanks j ++ (line ++ s)) ≡ write t ++ rest)
+        × (well_formed kinds t ≡ true) × (fits MAX_DEPTH t ≡ true) × (at_margin rest ≡ true)
+
+-- The text read when a line ends.
+line-text : (stack : List Open) (j : ℕ) (line s : Text) → j ≡ length stack + length stack
+    → before stack ++ (blanks j ++ (line ++ (10 ∷ s))) ≡ (before stack ++ (indent (length stack) ++ (line ++ (10 ∷ [])))) ++ s
+line-text stack j line s all =
+    let d = length stack in
+    ap (λ x. before stack ++ (x ++ (line ++ (10 ∷ s)))) (ap blanks all ∙ blanks-indent d)
+      ∙ ap (λ x. before stack ++ (indent d ++ x)) (sym (append_assoc line (10 ∷ []) s))
+      ∙ ap (λ x. before stack ++ x) (sym (append_assoc (indent d) (line ++ (10 ∷ [])) s))
+      ∙ sym (append_assoc (before stack) (indent d ++ (line ++ (10 ∷ []))) s)
+
+ok-is : (u t : Tree) (s rest : Text) → ◌≡◌ {A = Result (Tree × Text) Reason} (Ok (u, s)) (Ok (t, rest)) → (u ≡ t) × (s ≡ rest)
+ok-is u t s rest e = (ap (tree-of u) e, ap (rest-of s) e)
+  where
+    tree-of : Tree → Result (Tree × Text) Reason → Tree
+    tree-of u (Ok p) = p.0
+    tree-of u (Err _) = u
+    rest-of : Text → Result (Tree × Text) Reason → Text
+    rest-of s (Ok p) = p.1
+    rest-of s (Err _) = s
+
+-- A line's end, given what reading on keeps.
+break-sound : (kinds : Bool) (s : Text) (t : Tree) (rest : Text) → Keeps kinds s t rest
+    → (stack : List Open) (j : ℕ) (line : Text)
+    → Sound kinds stack → no_break line ≡ true → at_margin line ≡ true → j ≡ length stack + length stack
+    → after kinds s (row_before kinds stack line (level s)) ≡ Ok (t, rest)
+    → (before stack ++ (blanks j ++ (line ++ (10 ∷ s))) ≡ write t ++ rest)
+      × (well_formed kinds t ≡ true) × (fits MAX_DEPTH t ≡ true) × (at_margin rest ≡ true)
+break-sound kinds s t rest ih stack j line ok nb edge all = by-level (level s) refl
+  where
+    W : Text
+    W = before stack ++ (indent (length stack) ++ (line ++ (10 ∷ [])))
+    Goal : Type 0
+    Goal = (before stack ++ (blanks j ++ (line ++ (10 ∷ s))) ≡ write t ++ rest)
+      × (well_formed kinds t ≡ true) × (fits MAX_DEPTH t ≡ true) × (at_margin rest ≡ true)
+    by-step : (next : ℕ) → level s ≡ some next → (x : Step) → Fine kinds W next x → after kinds s x ≡ Ok (t, rest) → Goal
+    by-step next lev (stop r) _ bad = absurd (grind only (bad))
+    by-step next lev (done u) fine e =
+        let got = ok-is u t s rest e in
+        let t-is = got.0 in
+        let rest-is = got.1 in
+        let n0 : spaces s ≡ 0 = (let two = level-is s next lev in omega (two, fine.3)) in
+        (line-text stack j line s all ∙ ap (λ w. w ++ s) fine.0 ∙ ap (λ u. write u ++ s) t-is ∙ ap (λ x. write t ++ x) rest-is,
+         subst (λ u. well_formed kinds u ≡ true) t-is fine.1,
+         subst (λ u. fits MAX_DEPTH u ≡ true) t-is fine.2,
+         subst (λ x. at_margin x ≡ true) rest-is (margin-is s n0))
+    by-step next lev (on stack') fine e =
+        let two = level-is s next lev in
+        let got = ih stack' 0 [] fine.2 refl refl (omega (two, fine.1)) e in
+        (line-text stack j line s all ∙ ap (λ w. w ++ s) fine.0 ∙ got.0, got.1, got.2, got.3)
+    by-level : (x : Option ℕ) → level s ≡ x → after kinds s (row_before kinds stack line x) ≡ Ok (t, rest) → Goal
+    by-level none _ bad = absurd (grind only (bad))
+    by-level (some next) lev e = by-step next lev (row kinds stack line next) (row-sound kinds stack line next ok nb edge) e
+
+run-sound : (kinds : Bool) (s : Text) (t : Tree) (rest : Text) → Keeps kinds s t rest
+run-sound kinds [] t rest = λ stack j line _ _ _ _ bad. absurd (cut-short bad)
+  where
+    cut-short : ◌≡◌ {A = Result (Tree × Text) Reason} (Err CutShort) (Ok (t, rest)) → ⊥
+    cut-short bad = grind only (bad)
+run-sound kinds (c ∷ s) t rest = step (run-sound kinds s t rest)
+  where
+    Goal : List Open → ℕ → Text → Type 0
+    Goal stack j line = (before stack ++ (blanks j ++ (line ++ (c ∷ s))) ≡ write t ++ rest)
+        × (well_formed kinds t ≡ true) × (fits MAX_DEPTH t ≡ true) × (at_margin rest ≡ true)
+    -- One more byte that isn't a line break.
+    more : Keeps kinds s t rest → (stack : List Open) (j : ℕ) (line : Text) → eqb c 10 ≡ false
+        → Sound kinds stack → no_break line ≡ true → at_margin line ≡ true → Read-in line (c ∷ s) j (length stack)
+        → run kinds stack (grow line c) s ≡ Ok (t, rest) → Goal stack j line
+    more ih stack j [] c-ok ok nb edge in' e = go (eqb c 32) refl e
+      where
+        go : (b : Bool) → eqb c 32 ≡ b → run kinds stack (cond b [] (c ∷ [])) s ≡ Ok (t, rest) → Goal stack j []
+        go true sp e =
+            let c-is : 32 ≡ c = grind only (sp) in
+            let left : j + suc (spaces s) ≡ length stack + length stack = subst (λ b. j + cond b (suc (spaces s)) 0 ≡ length stack + length stack) sp in' in
+            let got = ih stack (suc j) [] ok refl refl omega e in
+            (ap (λ x. before stack ++ x) (sym (blanks-snoc j s ∙ ap (λ a. blanks j ++ (a ∷ s)) c-is)) ∙ got.0, got.1, got.2, got.3)
+        go false sp e =
+            let left : j + 0 ≡ length stack + length stack = subst (λ b. j + cond b (suc (spaces s)) 0 ≡ length stack + length stack) sp in' in
+            ih stack j (c ∷ []) ok (grind only (c-ok)) (grind only (sp)) omega e
+    more ih stack j (a ∷ line) c-ok ok nb edge in' e =
+        let one : no_break (c ∷ []) ≡ true = grind only (c-ok) in
+        let got = ih stack j ((a ∷ line) ++ (c ∷ [])) ok (no_break-append (a ∷ line) (c ∷ []) nb one) edge in' e in
+        (ap (λ x. before stack ++ (blanks j ++ x)) (sym (append_assoc (a ∷ line) (c ∷ []) s)) ∙ got.0, got.1, got.2, got.3)
+    at-break : (line : Text) (j d : ℕ) → eqb c 10 ≡ true → Read-in line (c ∷ s) j d → j ≡ d + d
+    at-break [] j d e in' =
+        let sp : eqb c 32 ≡ false = grind only (e) in
+        let left : j + 0 ≡ d + d = subst (λ b. j + cond b (suc (spaces s)) 0 ≡ d + d) sp in' in
+        omega
+    at-break (_ ∷ _) j d e in' = in'
+    step : Keeps kinds s t rest → Keeps kinds (c ∷ s) t rest
+    step ih stack j line ok nb edge in' = go (eqb c 10) refl
+      where
+        go : (b : Bool) → eqb c 10 ≡ b → run kinds stack line (c ∷ s) ≡ Ok (t, rest) → Goal stack j line
+        go true br e =
+            let c-is : c ≡ 10 = grind only (br) in
+            let e' : run kinds stack line (10 ∷ s) ≡ Ok (t, rest) = subst (λ a. run kinds stack line (a ∷ s) ≡ Ok (t, rest)) c-is e in
+            let got = break-sound kinds s t rest ih stack j line ok nb edge (at-break line j (length stack) br in')
+              (sym (run-break kinds stack line s) ∙ e') in
+            (ap (λ a. before stack ++ (blanks j ++ (line ++ (a ∷ s)))) c-is ∙ got.0, got.1, got.2, got.3)
+        go false br e = more ih stack j line br ok nb edge in' (sym (rw br refl) ∙ e)
+
+-- The reader takes nothing but what the writer gives: the text is the tree's, then the rest, and the
+-- tree is well formed.
+pub write-read : (kinds : Bool) (s : Text) (t : Tree) (rest : Text) → read kinds s ≡ Ok (t, rest)
+    → (s ≡ write t ++ rest) × (well_formed kinds t ≡ true) × (fits MAX_DEPTH t ≡ true) × (at_margin rest ≡ true)
+write-read kinds s t rest = go (level s) refl
+  where
+    go : (x : Option ℕ) → level s ≡ x → read_from kinds s x ≡ Ok (t, rest)
+        → (s ≡ write t ++ rest) × (well_formed kinds t ≡ true) × (fits MAX_DEPTH t ≡ true) × (at_margin rest ≡ true)
+    go none _ bad = absurd (grind only (bad))
+    go (some zero) lev e = run-sound kinds s t rest [] 0 [] tt refl refl (let two = level-is s 0 lev in omega) e
+    go (some (suc n)) _ bad = absurd (grind only (bad))
+
+-- Two trees with one text are one tree, if both are well formed for the same `kinds` and within the depth.
+pub write-injective : (kinds : Bool) (t u : Tree)
+    → well_formed kinds t ≡ true → fits MAX_DEPTH t ≡ true → well_formed kinds u ≡ true → fits MAX_DEPTH u ≡ true
+    → write t ≡ write u → t ≡ u
+write-injective kinds t u wt ft wu fu same =
+    (ok-is t u [] [] (sym (read-write kinds t [] wt ft refl) ∙ ap (λ s. read kinds (s ++ [])) same ∙ read-write kinds u [] wu fu refl)).0

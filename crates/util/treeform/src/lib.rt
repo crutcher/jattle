@@ -1,0 +1,349 @@
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+//! The `.tree` form of a syntax tree (#755): the S-expression that JuliaSyntax shows, one node on
+//! each line, as `tests/conformance/tools/tree.jl` writes it and `tools/python/jtree.py` reads it.
+//! `write` gives a tree's text, and `read` the tree at the start of a text. They are proved inverse
+//! (`lemmas/`). See README.md.
+//!
+//! ```text
+//! (call-i
+//!   x::Identifier
+//!   +::Identifier
+//!   1::Integer)
+//! ```
+
+ghost { from std.List use reverse };
+ghost { from native.List use drop, take };
+
+/// How deep a tree may nest: how many inner nodes may stand one in another. `read` refuses a deeper
+/// text and `write` a deeper tree, so neither they nor dropping a tree that `read` gave can run out
+/// of stack.
+pub const MAX_DEPTH: usize = 2000;
+
+/// A syntax tree. It has no `==`: a derived one can't be total, since a `Vec`'s asks that comparing any
+/// two items ends. Two trees are equal when `write` gives them one text, if both are well formed for
+/// the same `kinds` (`lemmas/Writing.antt`'s `write-injective`).
+#[derive(Drop)]
+pub enum Tree {
+    /// A leaf: its text, and its kind when that is known (`x::Identifier`).
+    Leaf { text: Vec<u8>, kind: Option<Vec<u8>> },
+    /// An inner node: its head with its flags as JuliaSyntax writes them (`call-i`), and its children.
+    Node { head: Vec<u8>, children: Vec<Tree> },
+}
+
+/// Why a text isn't a tree in this form.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Reason {
+    /// The tree's first line is indented.
+    Indented,
+    /// A line is indented by an odd number of spaces.
+    OddIndent,
+    /// A line is indented more than a child of the node above it would be.
+    SkipsLevel,
+    /// A line doesn't end in the `)`s that the next line's indentation asks for.
+    MissingCloser,
+    /// Nodes nest deeper than `MAX_DEPTH`.
+    TooDeep,
+    /// The text ends inside a line: each line of a tree ends in a line break.
+    CutShort,
+}
+
+impl Reason {
+    /// The reason in words, for a message.
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            Reason::Indented => b"the tree's first line is indented",
+            Reason::OddIndent => b"indented by an odd number of spaces",
+            Reason::SkipsLevel => b"the next line is indented more than a child would be",
+            Reason::MissingCloser => b"fewer closing `)` than the next line's indentation asks for",
+            Reason::TooDeep => b"nested too deep",
+            Reason::CutShort => b"the text ends before the tree does",
+        }
+    }
+}
+
+/// Where and why a text isn't a tree.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct ReadError {
+    /// The line, counted from 1.
+    pub line: usize,
+    pub reason: Reason,
+}
+
+// ---- Writing
+
+/// `depth` levels of indentation, two spaces each, after `out`.
+fn indent(depth: usize, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.indent depth }
+{
+    let mut left = depth;
+    while left > 0 {
+        out.push(b' ');
+        out.push(b' ');
+        left -= 1;
+    }
+}
+
+/// Writes `tree` after `out`, its first line `depth` levels in, and says whether it nests at most
+/// `left` deep. If it doesn't, what `out` has gained means nothing.
+fn show(tree: &Tree, depth: usize, left: usize, out: &mut Vec<u8>) -> bool
+    requires { depth + left ≤ types.MAX_DEPTH }
+    ensures bounded { result ≡ specs.fits left tree.now }
+    ensures shown { result ≡ true → out.new ≡ out.old ++ specs.show depth tree.now }
+{
+    indent(depth, out);
+    match tree {
+        Tree::Leaf { text, kind } => {
+            out.extend_from_slice(text);
+            match kind {
+                Some(k) => {
+                    out.push(b':');
+                    out.push(b':');
+                    out.extend_from_slice(k);
+                }
+                None => {}
+            }
+            true
+        }
+        Tree::Node { head, children } => {
+            if left == 0 {
+                return false;
+            }
+            out.push(b'(');
+            out.extend_from_slice(head);
+            for child in children {
+                out.push(b'\n');
+                if !show(child, depth + 1, left - 1, out) {
+                    return false;
+                }
+            }
+            out.push(b')');
+            true
+        }
+    }
+}
+
+/// The tree's text, one node on each line, ending in a line break (`specs.write`); none if it nests
+/// deeper than `MAX_DEPTH`.
+pub fn write(tree: &Tree) -> Option<Vec<u8>>
+    ensures { result ≡ cond (specs.fits types.MAX_DEPTH tree.now) (Some (specs.write tree.now)) None }
+{
+    let mut out = Vec::new();
+    if !show(tree, 0, MAX_DEPTH, &mut out) {
+        return None;
+    }
+    out.push(b'\n');
+    Some(out)
+}
+
+// ---- Reading
+
+/// Whether `c` can start a kind's name: an ASCII letter.
+fn is_letter(c: u8) -> bool
+    ensures { result ≡ specs.is_letter c }
+{
+    ((c >= b'A') & (c <= b'Z')) | ((c >= b'a') & (c <= b'z'))
+}
+
+/// Whether `c` can follow in a kind's name: a letter, a digit or `_`.
+fn is_word(c: u8) -> bool
+    ensures { result ≡ specs.is_word c }
+{
+    is_letter(c) | ((c >= b'0') & (c <= b'9')) | (c == b'_')
+}
+
+/// Whether the text from `from` on is a kind's name (`specs.is_kind`): a letter, then letters, digits
+/// and `_`.
+fn is_kind(text: &[u8], from: usize) -> bool
+    requires { from ≤ length text.now }
+    ensures { result ≡ specs.is_kind (drop from text.now) }
+{
+    if from == text.len() || !is_letter(text[from]) {
+        return false;
+    }
+    let mut i = from + 1;
+    while i < text.len() {
+        if !is_word(text[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Where the text's `::Kind` starts, if it ends in one (`specs.kind_at`). A name holds no `:`, so each
+/// byte is looked at a few times at most.
+fn kind_at(text: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.kind_at text.now }
+{
+    let mut i = 0;
+    while i < text.len() {
+        if text.len() - i >= 2 && text[i] == b':' && text[i + 1] == b':' && is_kind(text, i + 2) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A leaf from its text: with `kinds`, a `::Kind` at its end is its kind (`specs.leaf_of`).
+fn leaf_of(kinds: bool, text: &[u8]) -> Tree
+    ensures { result ≡ specs.leaf_of kinds text.now }
+{
+    if kinds {
+        if let Some(i) = kind_at(text) {
+            return Tree::Leaf { text: text[..i].to_vec(), kind: Some(text[i + 2..].to_vec()) };
+        }
+    }
+    Tree::Leaf { text: text.to_vec(), kind: None }
+}
+
+/// How many levels the line that starts at `from` is indented, or none for an odd number of spaces
+/// (`specs.level`).
+fn level(text: &[u8], from: usize) -> Option<usize>
+    requires { from ≤ length text.now }
+    ensures { result ≡ specs.level (drop from text.now) }
+{
+    let mut i = from;
+    while i < text.len() && text[i] == b' ' {
+        i += 1;
+    }
+    let spaces = i - from;
+    if spaces % 2 == 0 { Some(spaces / 2) } else { None }
+}
+
+/// Whether the text ends in `count` `)`s (`specs.closes`).
+fn closes(count: usize, text: &[u8]) -> bool
+    ensures { result ≡ specs.closes count text.now }
+{
+    if count > text.len() {
+        return false;
+    }
+    let mut i = text.len() - count;
+    while i < text.len() {
+        if text[i] != b')' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A node that is still open: its head, and the children read so far.
+#[derive(Drop)]
+pub struct Open {
+    pub head: Vec<u8>,
+    pub children: Vec<Tree>,
+}
+
+/// What a line leaves: an error, the whole tree, or the nodes still open.
+#[derive(Drop)]
+pub enum Next {
+    Stop(Reason),
+    Done(Tree),
+    On(Vec<Open>),
+}
+
+/// Gives a finished tree to the innermost open node, after closing `closers` nodes around it
+/// (`specs.finish`; the stack's top is its end, and the spec's list's head).
+fn finish(closers: usize, tree: Tree, stack: Vec<Open>) -> Next
+    ensures { specs.view result ≡ specs.finish closers tree (reverse stack) }
+{
+    let mut open = stack;
+    let mut done = tree;
+    let mut left = closers;
+    while let Some(top) = open.pop() {
+        let Open { head, mut children } = top;
+        children.push(done);
+        if left == 0 {
+            open.push(Open { head, children });
+            return Next::On(open);
+        }
+        done = Tree::Node { head, children };
+        left -= 1;
+    }
+    Next::Done(done)
+}
+
+/// One line, less its indentation and its line break, when the next is `next` levels in
+/// (`specs.row`). As many `)`s end it as the indentation drops by, and the rest is a head or a leaf.
+fn row(kinds: bool, stack: Vec<Open>, body: &[u8], next: usize) -> Next
+    ensures { specs.view result ≡ specs.row kinds (reverse stack) body.now next }
+{
+    let height = stack.len();
+    if body.len() > 0 && body[0] == b'(' {
+        if height >= MAX_DEPTH {
+            return Next::Stop(Reason::TooDeep);
+        }
+        if next > height + 1 {
+            return Next::Stop(Reason::SkipsLevel);
+        }
+        let closers = height + 1 - next;
+        let line = &body[1..];
+        if !closes(closers, line) {
+            return Next::Stop(Reason::MissingCloser);
+        }
+        let head = line[..line.len() - closers].to_vec();
+        if closers == 0 {
+            let mut open = stack;
+            open.push(Open { head, children: Vec::new() });
+            return Next::On(open);
+        }
+        return finish(closers - 1, Tree::Node { head, children: Vec::new() }, stack);
+    }
+    if next > height {
+        return Next::Stop(Reason::SkipsLevel);
+    }
+    let closers = height - next;
+    if !closes(closers, body) {
+        return Next::Stop(Reason::MissingCloser);
+    }
+    finish(closers, leaf_of(kinds, &body[..body.len() - closers]), stack)
+}
+
+/// The tree at the start of `text`, and where the text after it starts. The tree ends at the first
+/// line that isn't indented, so what follows (`tree.jl`'s diagnostics) is left alone. With `kinds`, a
+/// leaf that ends in `::Kind` has that kind; without, a leaf is its whole text.
+///
+/// It is the spec's reader, `specs.read`, of which `lemmas/` proves two things. It reads each
+/// well-formed tree's text back as that tree, whatever unindented text follows (`read-write`). And it
+/// takes nothing else: a tree that it gives is well formed, and writes back the same bytes
+/// (`write-read`).
+pub fn read(text: &[u8], kinds: bool) -> Result<(Tree, usize), ReadError>
+    ensures { specs.outcome text.now result ≡ specs.read kinds text.now }
+{
+    match level(text, 0) {
+        Some(0) => {}
+        Some(_) => return Err(ReadError { line: 1, reason: Reason::Indented }),
+        None => return Err(ReadError { line: 1, reason: Reason::OddIndent }),
+    }
+    let mut stack: Vec<Open> = Vec::new();
+    let mut line = 1;
+    // Where the line's text starts, after its indentation.
+    let mut start = 0;
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == b'\n' {
+            let next = match level(text, i + 1) {
+                Some(n) => n,
+                None => return Err(ReadError { line: line + 1, reason: Reason::OddIndent }),
+            };
+            match row(kinds, stack, &text[start..i], next) {
+                Next::Stop(reason) => return Err(ReadError { line, reason }),
+                Next::Done(tree) => return Ok((tree, i + 1)),
+                Next::On(open) => stack = open,
+            }
+            line += 1;
+            start = i + 1;
+        } else if text[i] == b' ' && start == i {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    Err(ReadError { line, reason: Reason::CutShort })
+}
+
+#[cfg(test)]
+mod tests;
