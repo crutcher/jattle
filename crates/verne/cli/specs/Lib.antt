@@ -15,12 +15,12 @@ use Rattle.limits.specs as lim
 from Rattle.limits.types use Limits
 from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌+◌, ◌-◌
 from native.Bool use leb, ltb, eqb
-from native.List use length, take, drop, get_elem?
+from native.List use length, take, drop, get_elem?, get_or
 from std.Bool use Bool, cond, true, false, not, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from Rattle.base.specs use Outcome, ok, thrown, Exception, type_error_in, field_error, undef_var_error, main_scope, local_scope, divide_error, stack_overflow, exhausted, unsupported, type_name, error_exception,
-    type_error, type_of, lookup_of, inexact_error, domain_error, bounds_error, Value, typ, range, method_error, method_ambiguity, method_candidates, str
+    type_error, type_of, lookup_of, inexact_error, domain_error, bounds_error, Value, typ, range, method_error, method_ambiguity, method_candidates, str, str_of, string_index_error
 use Rattle.base.specs.Print as pr
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Error, ErrorInvalidEscapeSequence, ErrorNumericOverflow,
@@ -37,6 +37,7 @@ use Rattle.ast.specs as a
 use Rattle.lower.specs.Run as rn
 use Rattle.lower.specs.Scopes as sc
 use Rattle.eval.specs.Builtins as Builtins
+use Rattle.eval.specs.Text as tx
 from Rattle.eval.specs.Process use Process, Event, write, stdout, log, Log, soft_scope
 use Rattle.eval.specs.Process as Process
 
@@ -370,6 +371,37 @@ abbrev pub got : Value → List ℕ
 got (typ h n) = bytes "Type{" ++ n ++ bytes "}"
 got other = bytes "a value of type " ++ type_of other
 
+-- ---- `StringIndexError`'s text (#1581), as Julia 1.14's `showerror` writes it (base/strings/string.jl)
+
+-- `escape_string` of a one-character string, from the character's bytes: `print_quoted`'s escapes
+-- (`v.escape_char`), but `escape_string`'s only delimiter is `"`, so `$` is written as it is.
+abbrev pub escape_alone : List ℕ → List ℕ
+escape_alone [] = []
+escape_alone (b ∷ rest) = cond (eqb b 36) (36 ∷ []) (v.escape_char b rest)
+
+-- `[i]=>'c'`, for a character's start `i`: `s[i:i]` is that character, as `iterate` reads it, so its
+-- bytes are its word's (`pr.char_bytes`), escaped.
+abbrev pub nearby_at : List ℕ → ℕ → List ℕ
+nearby_at bs i = bytes "[" ++ pr.print_int i ++ bytes "]=>'" ++ escape_alone (pr.char_bytes (tx.iterate_in bs i).0) ++ bytes "'"
+
+-- What follows an index in bounds: the start of the character that holds it, `iprev`, if that is
+-- valid; then the next character's start, `inext`, if it is valid too.
+abbrev pub nearby : List ℕ → ℕ → List ℕ
+nearby bs i =
+  let p = tx.thisind_in bs i in
+  let n = tx.nextind_in bs p in
+  cond (tx.inbounds bs i && tx.isvalid bs p)
+    (cond (leb n (length bs) && tx.isvalid bs n)
+      (bytes ", valid nearby indices " ++ nearby_at bs p ++ bytes ", " ++ nearby_at bs n)
+      (bytes ", valid nearby index " ++ nearby_at bs p))
+    []
+
+-- The whole line: the index, then, for a string, what is near it. (Julia's field is an `AbstractString`;
+-- Verne makes this exception only of a `String`.)
+abbrev pub string_index_text : Value → ℕ → List ℕ
+string_index_text v i = bytes "StringIndexError: invalid index [" ++ pr.print_int i ++ bytes "]"
+  ++ elim (str_of v) [ | some b ↦ nearby b i | none ↦ [] ]
+
 -- What follows `ERROR: LoadError: ` in `julia FILE`'s report of an uncaught exception, for those
 -- that carry what Julia's text needs (a `TypeError` its value, whose type it names); the type's name for
 -- the rest (#367's R2 gives them payloads).
@@ -399,6 +431,8 @@ render_uncaught (bounds_error c ks) = bytes "BoundsError: attempt to access " ++
 render_uncaught (inexact_error n v) = bytes "InexactError: " ++ n ++ bytes "(" ++ Builtins.print_value v ++ bytes ")"
 -- Julia's `DomainError` (#940): the value; its message is on the lines after (`uncaught_body`).
 render_uncaught (domain_error v m) = bytes "DomainError with " ++ Builtins.print_value v ++ bytes ":"
+-- Julia's `StringIndexError` (#1581): the index, and the valid ones near it.
+render_uncaught (string_index_error v i) = string_index_text v i
 
 -- A lowering error's text, as Julia 1.14's (#418), after `syntax: `.
 abbrev pub lowering_text : sc.Error → List ℕ

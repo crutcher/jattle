@@ -647,6 +647,74 @@ fn indices(ks: &[Value], out: &mut Vec<u8>)
     }
 }
 
+/// `escape_string` of a one-character string, from the character's bytes (`specs.escape_alone`, #1581):
+/// `print_quoted`'s escapes, but `$` as it is.
+fn escape_alone(cb: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.escape_alone cb.now }
+{
+    if cb.len() == 0 {
+        return;
+    }
+    if cb[0] == 36 {
+        out.push(36);
+        return;
+    }
+    syntax::messages::push_escaped_char(out, cb, 0);
+}
+
+/// `[i]=>'c'` for a character's start `i` (`specs.nearby_at`, #1581).
+fn nearby_at(bs: &[u8], i: u64, out: &mut Vec<u8>)
+    requires { i ≤ length bs.now }
+    ensures { out.new ≡ out.old ++ specs.nearby_at bs.now i }
+{
+    out.push(b'[');
+    base::print::print_int(out, i);
+    out.extend_from_slice(b"]=>'");
+    let (w, _) = eval::text::iterate_in(bs, i);
+    let mut cb: Vec<u8> = Vec::new();
+    base::print::print_char(&mut cb, w);
+    escape_alone(&cb, out);
+    out.push(b'\'');
+}
+
+/// The valid indices near index `i` of a string (`specs.nearby`, #1581), as Julia's `showerror` offers
+/// them.
+fn nearby(bs: &[u8], i: u64, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.nearby bs.now i }
+{
+    if !eval::text::inbounds(bs, i) {
+        return;
+    }
+    let p = eval::text::thisind_in(bs, i);
+    if !eval::text::isvalid(bs, p) {
+        return;
+    }
+    let n = eval::text::nextind_in(bs, p);
+    if (n <= bs.len() as u64) & eval::text::isvalid(bs, n) {
+        out.extend_from_slice(b", valid nearby indices ");
+        nearby_at(bs, p, out);
+        out.extend_from_slice(b", ");
+        nearby_at(bs, n, out);
+    } else {
+        out.extend_from_slice(b", valid nearby index ");
+        nearby_at(bs, p, out);
+    }
+}
+
+/// A `StringIndexError`'s line (`specs.string_index_text`, #1581): the index, and for a string the valid
+/// indices near it.
+fn string_index_text(v: &Value, i: u64, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.string_index_text v.now i }
+{
+    out.extend_from_slice(b"StringIndexError: invalid index [");
+    base::print::print_int(out, i);
+    out.push(b']');
+    match base::values::str_bytes(v) {
+        Some(bs) => nearby(bs, i, out),
+        None => {}
+    }
+}
+
 /// What follows `ERROR: LoadError: ` in `julia FILE`'s report of an uncaught exception, appended
 /// (`specs.render_uncaught`, #367).
 pub fn render_uncaught(e: &Exception, out: &mut Vec<u8>)
@@ -734,6 +802,8 @@ pub fn render_uncaught(e: &Exception, out: &mut Vec<u8>)
             eval::builtins::print_value(out, v);
             out.push(b':');
         }
+        // Julia's `StringIndexError` (#1581): the index, and the valid ones near it.
+        Exception::StringIndexError(v, i) => string_index_text(v, *i, out),
         other => out.extend_from_slice(other.type_name()),
     }
 }
