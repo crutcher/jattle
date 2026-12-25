@@ -16,7 +16,7 @@
 | Q1 | open | Are values as trees fast enough for an engine, or does an engine need flat words and a `decode`? | the interpreter's first hours | `kernel` has flat words in Julia's layout, and most of its mistakes were where values become objects |
 | Q2 | open | Which method wins, said in one sentence? rc1's rule takes 1,390 lines, and nobody who read them could say what they mean | the three implementations on the same questions | rc1 contradicts itself in places |
 | Q3 | answered | How much of `Base`'s method choice does `main`'s proved code settle now that it has three-valued specificity? | the 5,588 recorded choices again | **Still 31%, none wrong** (`main` at f0584229, 2026-12-25). What's undecided is whether a method with a `where` applies to a call; the new `refute` needs a closed right side, which is the other direction |
-| Q4 | open | May a limit refuse a move before it's made, by counting the verbs and cells of a primitive? | a theorem over `Verbs.antt` | pure work inside a primitive stays uncounted |
+| Q4 | answered | May a limit refuse a move before it's made, by counting the verbs and cells of a primitive? | a theorem over `Verbs.antt` | **Yes, proved for every primitive at once** ([readings](../readings/README.md), C17). Pure work inside a primitive stays uncounted |
 | Q5 | open | What may type inference answer, where a program sees the answer (`typeof([f(x) for x in Int[]])`)? | a rule: any type that holds all results | `kernel` runs Julia's own inference to know what rc1 says |
 | Q6 | open | Do loops beat compiled Julia if their graphs are printed as code, and not interpreted? | 42 loops, one session | 6 of 30 win interpreted |
 | Q7 | open | Can the compiler stage run on an engine, so that the definition never learns of its code? | step 0 of crutcher/verne#2191, both ways | the contract fits tail calls on paper only |
@@ -24,6 +24,9 @@
 | Q9 | open | Does an unlogged input get in anywhere: a hash order, an address, a clock? | run a corpus twice and compare whole states | it would break replay without a word |
 | Q10 | open | What does a prefix of thousands of methods cost at start-up? | load a method when it's first called; measure | crutcher/verne#1175 |
 | Q11 | open | Which C functions become requests to the host, and which code of ours? `Base`'s sources name 656, and our table has 263 | library by library | GMP and MPFR: `main`'s proved numbers |
+| Q12 | open | Do interaction trees make the *second* proof about a program that talks cheaper than the first: a second effect, a second host? | one method that asks and answers, two hosts, then one more kind of question; over trees and over data | our measurement that favoured data used programs that ask nothing |
+| Q13 | open | Can the binary itself promise that every byte it writes is what the program means, for programs that never end too? | the contract of our toy, on `verne`'s own loop | today its contract says nothing (`ghost told = ⊤` in `main.rt`) |
+| Q14 | open | Could a primitive's program be *data*, so that one proved evaluator of verbs runs them all, and they can be printed as code? | write ten of them in a small first-order language, and prove that it means the same | `Do` holds functions today |
 
 ## Assumptions
 
