@@ -5,6 +5,7 @@ use cli::Ending;
 use eval::eval_ir::read;
 use ir::Stmt;
 
+use crate::lines::Quality;
 use crate::look::{object, show, text, Watch};
 use crate::run::{Seen, Walk, NEVER};
 
@@ -228,6 +229,11 @@ impl Session {
                 }
                 let line = self.walk.line(*i).unwrap();
                 self.put_source(line, 1, &mut out);
+                match self.walk.frame(*i).map_or(Quality::Full, |(c, _)| self.walk.quality(c)) {
+                    Quality::Full => {}
+                    Quality::Lines => out.push_str("    (Not known here: where every block ends, or every name's scope. In the middle of a step, the line may be a neighbour.)\n"),
+                    Quality::Coarse => out.push_str("    (Which line of this statement runs isn't known. This is the one it begins on.)\n"),
+                }
             }
         }
         self.put_names(&mut out);

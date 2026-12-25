@@ -492,6 +492,14 @@ impl Walk {
         if k == 0 { &self.lowered[self.now.begun - 1].ci } else { &self.all_bodies[k - 1] }
     }
 
+    /// How much the tables of code `k` know: those of one top-level statement are made together.
+    pub fn quality(&self, k: usize) -> Quality {
+        if k == 0 {
+            return self.lowered[self.now.begun - 1].quality;
+        }
+        self.lowered.iter().rev().find(|l| l.before < k).map_or(Quality::Coarse, |l| l.quality)
+    }
+
     pub fn table(&self, k: usize) -> &Table {
         if k == 0 { &self.lowered[self.now.begun - 1].table } else { &self.tables[k - 1] }
     }

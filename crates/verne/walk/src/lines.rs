@@ -72,7 +72,7 @@ struct Marks<'a> {
     reads: &'a dyn Fn(usize, bool) -> Vec<Vec<u8>>,
     counts: Vec<usize>,
     /// The place whose statement `nothing` stands for.
-    cut: Option<usize>,
+    cut: Option<(usize, bool)>,
     around: usize,
     local: bool,
     closure: bool,
@@ -107,7 +107,7 @@ fn is_call(e: &Expr) -> bool {
 const NOWHERE: Span = Span { start: 0, stop: 0 };
 
 impl<'a> Marks<'a> {
-    fn new(prefix: &'a [u8], top: usize, reads: &'a dyn Fn(usize, bool) -> Vec<Vec<u8>>, cut: Option<usize>) -> Marks<'a> {
+    fn new(prefix: &'a [u8], top: usize, reads: &'a dyn Fn(usize, bool) -> Vec<Vec<u8>>, cut: Option<(usize, bool)>) -> Marks<'a> {
         let whole = Place { at: top, parent: 0, next: None, last: false, jumps: false, closure: false };
         Marks { prefix, places: vec![whole], reads, counts: vec![0], cut, around: 0, local: false, closure: false }
     }
@@ -115,6 +115,9 @@ impl<'a> Marks<'a> {
     /// A mark and its reads, then the statement `e`.
     fn put(&mut self, e: Expr, at: usize, last: bool, out: &mut Vec<Expr>) -> usize {
         let k = self.places.len();
+        if self.cut == Some((k, true)) {
+            out.push(copy_expr(&e));
+        }
         let mut name = self.prefix.to_vec();
         name.extend_from_slice(format!("{k}").as_bytes());
         out.push(Expr::Sym(name, NOWHERE));
@@ -125,7 +128,7 @@ impl<'a> Marks<'a> {
         }
         let jumps = matches!(head_of(&e), Some(Head::Token(Kind::KwReturn | Kind::KwBreak | Kind::KwContinue)));
         self.places.push(Place { at, parent: self.around, next: None, last, jumps, closure: self.closure });
-        if self.cut == Some(k) {
+        if self.cut.map_or(false, |(c, _)| c == k) {
             out.push(Expr::Lit(Lit::Nothing, NOWHERE));
         } else {
             let was = self.around;
@@ -354,7 +357,7 @@ struct Ask<'a> {
 
 impl<'a> Ask<'a> {
     /// The code with marks, stripped, unit by unit; or none if it doesn't lower to as many units.
-    fn lower(&mut self, reads: &dyn Fn(usize, bool) -> Vec<Vec<u8>>, cut: Option<usize>) -> Option<(Vec<(Vec<Stmt>, Vec<Found>)>, Vec<Place>)> {
+    fn lower(&mut self, reads: &dyn Fn(usize, bool) -> Vec<Vec<u8>>, cut: Option<(usize, bool)>) -> Option<(Vec<(Vec<Stmt>, Vec<Found>)>, Vec<Place>)> {
         self.tries += 1;
         let prefix = self.prefix.clone();
         let mut m = Marks::new(&prefix, start_of(self.e), reads, cut);
@@ -499,15 +502,18 @@ pub fn tables(how: &How, e: &Expr, ci: &CodeInfo, fresh: &[CodeInfo]) -> (Table,
             end[k] = jump.map_or(around, |i| i + 1).min(around);
         } else if places[k].last {
             let mut known = false;
-            if ask.tries < TRIES {
-                if let Some((u, _)) = ask.lower(&nothing, Some(k)) {
-                    // An inner function in the statement cut out is a body less, so its unit may have another number.
-                    if let Some((c, f)) = u.iter().find_map(|(c, found)| found.iter().find(|f| f.k == k).map(|f| (c, f))) {
-                        let tail = &c[f.pc - 1..];
-                        if tail.len() <= code.len() && code.len() - tail.len() + 1 >= pc && tail.iter().zip(code[code.len() - tail.len()..].iter()).all(|(a, b)| alike(a, b)) {
-                            end[k] = (code.len() - tail.len() + 1).min(around);
-                            known = true;
-                        }
+            // `nothing` after the statement, which keeps the names that it assigns; or, if nothing gets past it, in its place.
+            for keep in [true, false] {
+                if known || ask.tries >= TRIES {
+                    break;
+                }
+                let Some((u, _)) = ask.lower(&nothing, Some((k, keep))) else { continue };
+                // An inner function in a statement cut out is a body less, so its unit may have another number.
+                if let Some((c, f)) = u.iter().find_map(|(c, found)| found.iter().find(|f| f.k == k).map(|f| (c, f))) {
+                    let tail = &c[f.pc - 1..];
+                    if tail.len() <= code.len() && code.len() - tail.len() + 1 >= pc && tail.iter().zip(code[code.len() - tail.len()..].iter()).all(|(a, b)| alike(a, b)) {
+                        end[k] = (code.len() - tail.len() + 1).min(around);
+                        known = true;
                     }
                 }
             }

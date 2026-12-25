@@ -107,7 +107,7 @@ fn drive(args: Vec<String>) -> u8 {
         match args[1].parse::<u64>() {
             Ok(n) if n <= limits::cli().fuel => fuel = n,
             _ => {
-                eprintln!("{USAGE}");
+                eprintln!("--fuel takes a number of moves, at most {}", limits::cli().fuel);
                 return 2;
             }
         }
