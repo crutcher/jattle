@@ -36,6 +36,8 @@ test("definitions in Rattle and AnTT, and the ones a diff removes for good", () 
   expect(removedDefinitions("+++ b/t.rt\n-fn ziv(n: &Nat) -> BigFloat {\n+macro_rules! ziv {\n")).toEqual([]);
   expect(definedName("abbrev pub closed_of : List GNode → ℕ → Option ℕ", "a.antt")).toBe("closed_of");
   expect(definedName("pub found-of : (m : St) → ⊤", "a.antt")).toBe("found-of");
+  expect(definedName("unfoldable pub IsOk : Outcome → Type 0", "a.antt")).toBe("IsOk");
+  expect(definedName("pattern abbrev pub zero-of : ℕ", "a.antt")).toBe("zero-of");
   expect(definedName("  let x : ℕ = 1", "a.antt")).toBeNull();
   const diff = "+++ b/a.rt\n-pub fn gone(x: u64) -> u64\n-fn moved() {}\n+++ b/b.rt\n+fn moved() {}\n";
   expect(removedDefinitions(diff)).toEqual(["gone"]);
