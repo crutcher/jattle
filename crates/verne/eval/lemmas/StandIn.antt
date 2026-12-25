@@ -20,7 +20,7 @@ from RattleTrees.Tree use Tree, node, pure, root, ◌>>=◌
 from RattleTrees.Proofs.Tree use root-node
 from text.TextBytes use bytes
 from Rattle.base.specs use Value, ok, thrown
-from Rattle.ir.specs use CodeInfo, ret, slot, ssa, assign, atom, to_slot, rhs_atom
+from Rattle.ir.specs use CodeInfo, ret, slot, ssa, assign, atom, newvar, to_slot, rhs_atom
 from Rattle.eval.specs.Process use Process, Event
 from Rattle.eval.specs.EvalIr use Machine, Result, finished, out_of_fuel, Suspended, State, Moved, going, stopped, quiet, code_at, entry_frame
 from Rattle.eval.specs.Meaning use Writes, Sight, look, watch, meaning, bare, refuel_caller, trace_of, hushed, hushed_process, free_move
@@ -49,13 +49,13 @@ shows-refl {A} R r t k = (k, same (watch k t))
     same (es, some a) = (refl, r a)
     same (es, none) = refl
 
-matches-then : {A B : Type 0} (R : A → B → Type 0) (es : List Event) (w : Sight A) (v : Sight B) → Matches R w v → Matches R (then_see es w) (then_see es v)
+pub matches-then : {A B : Type 0} (R : A → B → Type 0) (es : List Event) (w : Sight A) (v : Sight B) → Matches R w v → Matches R (then_see es w) (then_see es v)
 matches-then R es (fs, some a) (gs, some b) m = (ap (λ l. es ++ l) m.0, m.1)
 matches-then R es (fs, none) (gs, none) m = ap (λ l. es ++ l) m
 matches-then R es (fs, some a) (gs, none) m = absurd m
 matches-then R es (fs, none) (gs, some b) m = absurd m
 
-no-end : {A B : Type 0} (R : A → B → Type 0) (w : Sight A) (v : Sight B) → w.1 ≡ none → Matches R w v → v ≡ (w.0, none)
+pub no-end : {A B : Type 0} (R : A → B → Type 0) (w : Sight A) (v : Sight B) → w.1 ≡ none → Matches R w v → v ≡ (w.0, none)
 no-end R (fs, none) (gs, none) e m = ap (λ l. (l, none)) (sym m)
 no-end R (fs, none) (gs, some b) e m = absurd m
 no-end R (fs, some a) v e m = absurd (cc e)
@@ -86,7 +86,7 @@ bind-like R S t u next next2 h h2 k = elim (split next k t) [
         (subst (λ v. Matches S (then_see w.2 (watch w.1 (next w.3))) v) (sym r.1) (matches-then S w.2 (watch w.1 (next w.3)) (watch d.0 (next2 g.0)) d.1)))
 ]
 
-event-like : {A B : Type 0} (R : A → B → Type 0) (e : Event) (t : Tree Writes A) (u : Tree Writes B) → Shows_like R t u
+pub event-like : {A B : Type 0} (R : A → B → Type 0) (e : Event) (t : Tree Writes A) (u : Tree Writes B) → Shows_like R t u
     → Shows_like R (node (op e λ _. t)) (node (op e λ _. u))
 event-like R e t u h zero = (0, refl)
 event-like R e t u h (suc k) =
@@ -134,9 +134,14 @@ cancel (x ∷ t) a b h = cancel t a b (cc (h))
 abbrev pub Alike : Ended → Ended → Type 0
 Alike x y = (x.0 ≡ y.0) × (Machine.process x.1 ≡ Machine.process y.1)
 
+-- **No difference can be seen:** every look at the one has a look at the other that shows the same, and the other way round. (One way alone would say too
+-- little: an endless loop that writes nothing shows only what anything shows.)
+abbrev pub No_difference : Tree Writes Ended → Tree Writes Ended → Type 0
+No_difference t u = Shows_like Alike t u × Shows_like Alike u t
+
 mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
   -- An end, seen.
-  pure-like : (x y : Ended) → Alike x y → Shows_like Alike (close ci bs (pure x)) (close ci bs (pure y))
+  pub pure-like : (x y : Ended) → Alike x y → Shows_like Alike (close ci bs (pure x)) (close ci bs (pure y))
   pure-like x y a zero = (0, refl)
   pure-like x y a (suc k) = (1, subst (λ v. Matches Alike v (watch 1 (close ci bs (pure y)))) (sym (seen k x)) (subst (λ v. Matches Alike ([], some x) v) (sym (seen 0 y)) (refl, a)))
     where
@@ -181,14 +186,18 @@ mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
   below cs x = close ci bs (rest ci bs (map (refuel_caller (λ f. 0)) cs) x)
 
   -- **Anything that shows what the callee shows may run in its place.**
-  pub other-engine : (s : State) (u : Tree Writes Ended) → Shows_like Alike (meaning ci bs (alone s)) u → Shows_like Alike (meaning ci bs s) (u >>= below (State.callers s))
-  other-engine s u h = subst (λ t. Shows_like Alike t (u >>= below (State.callers s))) (sym (call-is ci bs s))
-    (bind-like Alike Alike (meaning ci bs (alone s)) u (below (State.callers s)) (below (State.callers s)) h (rest-like (map (refuel_caller (λ f. 0)) (State.callers s))))
+  pub other-engine : (s : State) (u : Tree Writes Ended) → No_difference (meaning ci bs (alone s)) u → No_difference (meaning ci bs s) (u >>= below (State.callers s))
+  other-engine s u h =
+    let t = meaning ci bs (alone s) in
+    let go = below (State.callers s) in
+    let on = rest-like (map (refuel_caller (λ f. 0)) (State.callers s)) in
+    (subst (λ z. Shows_like Alike z (u >>= go)) (sym (call-is ci bs s)) (bind-like Alike Alike t u go go h.0 on),
+     subst (λ z. Shows_like Alike (u >>= go) z) (sym (call-is ci bs s)) (bind-like Alike Alike u t go go h.1 on))
 
-  pub stand-in : (s s2 : State) → State.callers s ≡ State.callers s2 → Shows_like Alike (meaning ci bs (alone s)) (meaning ci bs (alone s2))
-      → Shows_like Alike (meaning ci bs s) (meaning ci bs s2)
+  pub stand-in : (s s2 : State) → State.callers s ≡ State.callers s2 → No_difference (meaning ci bs (alone s)) (meaning ci bs (alone s2))
+      → No_difference (meaning ci bs s) (meaning ci bs s2)
   stand-in s s2 same h =
-    subst (Shows_like Alike (meaning ci bs s)) (ap (λ cs. meaning ci bs (alone s2) >>= below cs) same ∙ sym (call-is ci bs s2)) (other-engine s (meaning ci bs (alone s2)) h)
+    subst (No_difference (meaning ci bs s)) (ap (λ cs. meaning ci bs (alone s2) >>= below cs) same ∙ sym (call-is ci bs s2)) (other-engine s (meaning ci bs (alone s2)) h)
 
   -- ---- From plain data
 
@@ -214,29 +223,33 @@ mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
   -- **Two bodies that were proved, over plain data, to end alike from the same process may stand in for each other, in any program.**
   pub swap : (s s2 : State) → State.callers s ≡ State.callers s2 → Machine.process (State.m s) ≡ Machine.process (State.m s2)
       → (n n2 : ℕ) (r : Result) (m m2 : Machine) → free_walk ci bs n (alone s) ≡ stopped r m → free_walk ci bs n2 (alone s2) ≡ stopped r m2
-      → Machine.process m ≡ Machine.process m2 → Shows_like Alike (meaning ci bs (quiet s)) (meaning ci bs (quiet s2))
+      → Machine.process m ≡ Machine.process m2 → No_difference (meaning ci bs (quiet s)) (meaning ci bs (quiet s2))
   swap s s2 same from n n2 r m m2 w w2 p =
     let a = walk-ends n (alone s) r m w in
     let b = walk-ends n2 (alone s2) r m2 w2 in
     let t = trace_of (State.m s) in
     let both : t ++ a.0 ≡ t ++ b.0 = sym a.1 ∙ ap Process.trace p ∙ b.1 ∙ ap (λ q. Process.trace q ++ b.0) (sym from) in
     let es : a.0 ≡ b.0 = cancel t a.0 b.0 both in
-    stand-in (quiet s) (quiet s2) same (ends-like Alike (meaning ci bs (alone (quiet s))) (meaning ci bs (alone (quiet s2))) a.0 (r, hushed m) (r, hushed m2)
-      a.2 (subst (λ l. Ends (meaning ci bs (alone (quiet s2))) l (r, hushed m2)) (sym es) b.2) (refl, ap hushed_process p))
+    let mine = meaning ci bs (alone (quiet s)) in
+    let other = meaning ci bs (alone (quiet s2)) in
+    let e2 : Ends other a.0 (r, hushed m2) = subst (λ l. Ends other l (r, hushed m2)) (sym es) b.2 in
+    let same_process = ap hushed_process p in
+    stand-in (quiet s) (quiet s2) same (ends-like Alike mine other a.0 (r, hushed m) (r, hushed m2) a.2 e2 (refl, same_process),
+      ends-like Alike other mine a.0 (r, hushed m2) (r, hushed m) e2 a.2 (refl, sym same_process))
 
 -- ---- Two bodies
 
--- `same(x) = x`, and the longer way round: `same(x) = (y = x; y)`.
-abbrev pub SHORT : CodeInfo
-SHORT = record { code = ret (slot 2) ∷ []; slotnames = bytes "#self#" ∷ bytes "x" ∷ []; nargs = 2; isva = false; site = none }
+-- What Verne lowers `same(x) = x` to, and `same(x) = (y = x; y)`.
+abbrev pub SHORT : Option ℕ → CodeInfo
+SHORT at = record { code = [ atom (slot 2), ret (ssa 1) ]; slotnames = [ bytes "#self#", bytes "x" ]; nargs = 2; isva = false; site = at }
 
-abbrev pub LONG : CodeInfo
-LONG = record { code = assign (to_slot 3) (rhs_atom (slot 2)) ∷ atom (slot 3) ∷ ret (ssa 2) ∷ [];
-  slotnames = bytes "#self#" ∷ bytes "x" ∷ bytes "y" ∷ []; nargs = 2; isva = false; site = none }
+abbrev pub LONG : Option ℕ → CodeInfo
+LONG at = record { code = [ newvar 3, atom (slot 2), assign (to_slot 3) (rhs_atom (ssa 2)), atom (slot 3), ret (ssa 4) ];
+  slotnames = [ bytes "#self#", bytes "x", bytes "y" ]; nargs = 2; isva = false; site = at }
 
--- A call that has just been made: of `body`, number `k`, on the function `f` and the argument `x`.
-abbrev pub just_called : ℕ → CodeInfo → Value → Value → Process → ℕ → List Suspended → State
-just_called k body f x p w cs = record { code = k; pc = 1; fuel = 0; m = record { frame = entry_frame body (f ∷ x ∷ []); process = p; world = w }; callers = cs }
+-- A call that has just been made: of `body`, number `k`, on these arguments.
+abbrev pub just_called : ℕ → CodeInfo → List Value → Process → ℕ → List Suspended → State
+just_called k body vs p w cs = record { code = k; pc = 1; fuel = 0; m = record { frame = entry_frame body vs; process = p; world = w }; callers = cs }
 
 -- A walk's first move.
 first-move : (ci : CodeInfo) (bs : Option (List CodeInfo)) (n : ℕ) (s : State) (x : Moved) → free_move ci bs s ≡ x
@@ -244,20 +257,26 @@ first-move : (ci : CodeInfo) (bs : Option (List CodeInfo)) (n : ℕ) (s : State)
 first-move ci bs n s x e = ap (λ x. elim x [ | going u ↦ free_walk ci bs n u | stopped r m ↦ stopped r m ]) e
 
 -- **No program can tell the two apart,** whatever `x` is and whoever calls.
-pub short-for-long : (ci : CodeInfo) (bs : Option (List CodeInfo)) (k j : ℕ) → code_at ci bs k ≡ some SHORT → code_at ci bs j ≡ some LONG
+pub short-for-long : (ci : CodeInfo) (bs : Option (List CodeInfo)) (k j : ℕ) (at at2 : Option ℕ) → code_at ci bs k ≡ some (SHORT at) → code_at ci bs j ≡ some (LONG at2)
     → (f x : Value) (p : Process) (w : ℕ) (cs : List Suspended)
-    → Shows_like Alike (meaning ci bs (quiet (just_called k SHORT f x p w cs))) (meaning ci bs (quiet (just_called j LONG f x p w cs)))
+    → No_difference (meaning ci bs (quiet (just_called k (SHORT at) [ f, x ] p w cs))) (meaning ci bs (quiet (just_called j (LONG at2) [ f, x ] p w cs)))
 unfolding native.List.replicate
-short-for-long ci bs k j here there f x p w cs =
-  let s = just_called k SHORT f x p w [] in
-  let one : free_move ci bs s ≡ stopped (finished (ok x)) (State.m s) = rw (here) refl in
-  -- `y` set, then read, then returned.
-  let long : ℕ → Option Value → Option Value → State = λ pc y v. record { code = j; pc = pc; fuel = 0; callers = []; m = record { process = p; world = w;
-    frame = record { slots = some f ∷ some x ∷ y ∷ []; values = none ∷ v ∷ none ∷ []; handlers = [] } } } in
-  let set : free_move ci bs (long 1 none none) ≡ going (long 2 (some x) none) = rw (there) refl in
-  let read : free_move ci bs (long 2 (some x) none) ≡ going (long 3 (some x) (some x)) = rw (there) refl in
-  let back : free_move ci bs (long 3 (some x) (some x)) ≡ stopped (finished (ok x)) (State.m (long 3 (some x) (some x))) = rw (there) refl in
-  swap ci bs (just_called k SHORT f x p w cs) (just_called j LONG f x p w cs) refl refl 1 3 (finished (ok x)) (State.m s) (State.m (long 3 (some x) (some x)))
-    (first-move ci bs 0 s (stopped (finished (ok x)) (State.m s)) one)
-    (first-move ci bs 2 (long 1 none none) (going (long 2 (some x) none)) set ∙ first-move ci bs 1 (long 2 (some x) none) (going (long 3 (some x) (some x))) read
-      ∙ first-move ci bs 0 (long 3 (some x) (some x)) (stopped (finished (ok x)) (State.m (long 3 (some x) (some x)))) back) refl
+short-for-long ci bs k j at at2 here there f x p w cs =
+  let S : ℕ → Option Value → State = λ pc a. record { code = k; pc = pc; fuel = 0; callers = []; m = record { process = p; world = w;
+    frame = record { slots = [ some f, some x ]; values = [ a, none ]; handlers = [] } } } in
+  let L : ℕ → (y b d : Option Value) → State = λ pc y b d. record { code = j; pc = pc; fuel = 0; callers = []; m = record { process = p; world = w;
+    frame = record { slots = [ some f, some x, y ]; values = [ none, b, none, d, none ]; handlers = [] } } } in
+  let v = some x in
+  let end = λ (s : State). stopped (finished (ok x)) (State.m s) in
+  let s1 : free_move ci bs (S 1 none) ≡ going (S 2 v) = rw (here) refl in
+  let s2 : free_move ci bs (S 2 v) ≡ end (S 2 v) = rw (here) refl in
+  let l1 : free_move ci bs (L 1 none none none) ≡ going (L 2 none none none) = rw (there) refl in
+  let l2 : free_move ci bs (L 2 none none none) ≡ going (L 3 none v none) = rw (there) refl in
+  let l3 : free_move ci bs (L 3 none v none) ≡ going (L 4 v v none) = rw (there) refl in
+  let l4 : free_move ci bs (L 4 v v none) ≡ going (L 5 v v v) = rw (there) refl in
+  let l5 : free_move ci bs (L 5 v v v) ≡ end (L 5 v v v) = rw (there) refl in
+  swap ci bs (just_called k (SHORT at) [ f, x ] p w cs) (just_called j (LONG at2) [ f, x ] p w cs) refl refl 2 5 (finished (ok x)) (State.m (S 2 v)) (State.m (L 5 v v v))
+    (first-move ci bs 1 (S 1 none) (going (S 2 v)) s1 ∙ first-move ci bs 0 (S 2 v) (end (S 2 v)) s2)
+    (first-move ci bs 4 (L 1 none none none) (going (L 2 none none none)) l1 ∙ first-move ci bs 3 (L 2 none none none) (going (L 3 none v none)) l2
+      ∙ first-move ci bs 2 (L 3 none v none) (going (L 4 v v none)) l3 ∙ first-move ci bs 1 (L 4 v v none) (going (L 5 v v v)) l4 ∙ first-move ci bs 0 (L 5 v v v) (end (L 5 v v v)) l5)
+    refl
