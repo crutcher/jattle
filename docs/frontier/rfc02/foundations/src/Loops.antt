@@ -1,0 +1,114 @@
+-- A language with loops, recursive functions, input, output, throw and catch. Its meaning is a tree with no fuel and no depth in it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from foundations.Iter use iter
+from foundations.Itree use Layer, Ret, Sig, Tree, Vis, bind, out, ret, tau, vis
+from foundations.Sim use Sys, behave
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+pub data Bin : Type 0 where
+  plus minus : Bin
+
+abbrev pub apply : Bin → ℕ → ℕ → ℕ
+apply plus m n = m + n
+apply minus m n = m - n
+
+-- a function has one local, which starts as its argument
+pub data Expr : Type 0 where
+  num : ℕ → Expr
+  local : Expr
+  assign : Expr → Expr
+  bin : Bin → Expr → Expr → Expr
+  seq : Expr → Expr → Expr
+  input : Expr
+  show : Expr → Expr
+  throw : Expr
+  catch : Expr → Expr → Expr
+  while : Expr → Expr → Expr
+  call : ℕ → Expr → Expr
+
+-- what is seen from outside. A call is marked when it is entered and when it is left, however it is left.
+pub data Event : Type 0 where
+  read : Event
+  write : ℕ → Event
+  enter : Event
+  leave : Event
+
+abbrev pub seen : Sig
+seen = record { Op = Event; Reply = elim [ read ↦ ℕ | _ ↦ Unit {0} ] }
+
+-- inside a function a call is one more operation, answered by its result
+pub data Op : Type 0 where
+  ev : Event → Op
+  calls : ℕ → ℕ → Op
+
+abbrev pub open_calls : Sig
+open_calls = record { Op = Op; Reply = elim [ ev e ↦ seen.Reply e | calls _ _ ↦ Option ℕ ] }
+
+-- the local, and a value or a throw
+abbrev pub Out : Type 0
+Out = ℕ × Option ℕ
+
+abbrev pub Den : Type 0
+Den = Tree open_calls Out
+
+-- go on with a value; a throw passes
+abbrev pub onward : (ℕ → ℕ → Den) → Out → Den
+onward k (x, none) = Ret (x, none)
+onward k (x, some n) = k x n
+
+abbrev pub rescue : (ℕ → Den) → Out → Den
+rescue h (x, none) = h x
+rescue h (x, some n) = Ret (x, some n)
+
+-- a turn of a loop: again from a local (`inl`), or out of it
+abbrev pub again : Out → Tree open_calls (ℕ ⊎ Out)
+again (x, none) = Ret (inr (x, none))
+again (x, some _) = Ret (inl x)
+
+abbrev pub test : (ℕ → Den) → Out → Tree open_calls (ℕ ⊎ Out)
+test b (x, none) = Ret (inr (x, none))
+test b (x, some zero) = Ret (inr (x, some 0))
+test b (x, some (suc _)) = bind again (b x)
+
+unfoldable pub eval : Expr → ℕ → Den
+eval (num n) x = Ret (x, some n)
+eval local x = Ret (x, some x)
+eval (assign a) x = bind (onward λ _ n. Ret (n, some n)) (eval a x)
+eval (bin o a b) x =
+    bind (onward λ x m. bind (onward λ x n. Ret (x, some (apply o m n))) (eval b x)) (eval a x)
+eval (seq a b) x = bind (onward λ x _. eval b x) (eval a x)
+eval input x = Vis (ev read) λ n. Ret (x, some n)
+eval (show a) x = bind (onward λ x n. Vis (ev (write n)) λ _. Ret (x, some n)) (eval a x)
+eval throw x = Ret (x, none)
+eval (catch a h) x = bind (rescue λ x. eval h x) (eval a x)
+eval (while c b) x = iter (λ x. bind (test λ x. eval b x) (eval c x)) x
+eval (call f a) x = bind (onward λ x n. Vis (calls f n) λ r. Ret (x, r)) (eval a x)
+
+pub data End : Type 0 where
+  value : ℕ → End
+  uncaught : End
+  stuck : End  -- only a machine can say so
+
+abbrev pub finish : Option ℕ → End
+finish none = uncaught
+finish (some n) = value n
+
+-- ── recursion: a call becomes the body of what it names ─────────────────
+abbrev pub Src : Type 0
+Src = Tree open_calls End
+
+mod _ (body : ℕ → Expr) where
+  abbrev pub tie : Layer open_calls End Src → Layer seen End Src
+  tie (ret r, _) = (ret r, λ x. absurd x)
+  tie (tau, k) = (tau, k)
+  tie (vis (ev e), k) = (vis e, k)
+  tie (vis (calls f n), k) =
+      (vis enter, λ _. bind (λ (r : Out). Vis (ev leave) λ _. k r.1) (eval (body f) n))
+
+  abbrev pub Source : Sys seen End
+  Source = record { S = Src; layer = λ t. tie (out t) }
+
+  -- the whole program: function `f` of `n`
+  unfoldable pub meaning : ℕ → ℕ → Tree seen End
+  meaning f n = behave Source (bind (λ (r : Out). Ret (finish r.1)) (eval (body f) n))

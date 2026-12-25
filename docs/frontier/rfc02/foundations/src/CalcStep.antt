@@ -1,0 +1,95 @@
+-- The same compiler against a machine that takes one step at a time and keeps handlers' code on its stack, as ours does.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from foundations.Calc use Expr, catch, eval, maybe, num, plus, throw
+from native.Nat use suc-add, zero-add
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub data Code : Type 0 where
+  HALT : Code
+  PUSH : ℕ → Code → Code
+  ADD : Code → Code
+  THROW : Code
+  MARK : Code → Code → Code
+  UNMARK : Code → Code
+
+pub data Item : Type 0 where
+  val : ℕ → Item
+  han : Code → Item
+
+pub data Config : Type 0 where
+  on : Code → List Item → Config
+  failing : List Item → Config
+  halted : Option ℕ → Config
+
+pub step : Config → Config
+step (on (PUSH n c) s) = on c (val n ∷ s)
+step (on (ADD c) (val b ∷ val a ∷ s)) = on c (val (a + b) ∷ s)
+step (on THROW s) = failing s
+step (on (MARK h c) s) = on c (han h ∷ s)
+step (on (UNMARK c) (val n ∷ han _ ∷ s)) = on c (val n ∷ s)
+step (on HALT (val n ∷ _)) = halted (some n)
+step (failing (val _ ∷ s)) = failing s
+step (failing (han h ∷ s)) = on h s
+step (failing []) = halted none
+step x = halted none
+
+abbrev pub after : ℕ → Config → Config
+after zero x = x
+after (suc n) x = after n (step x)
+
+after_add : (m n : ℕ) (x y : Config) → after m x ≡ y → after (m + n) x ≡ after n y
+after_add zero n x y e = rw (zero-add n) (ap (after n) e)
+after_add (suc m) n x y e = rw (suc-add m n) (after_add m n (step x) y e)
+
+infix 40 ◌↠◌
+abbrev pub ◌↠◌ : Config → Config → Type 0
+x ↠ y = (n : ℕ) × (after n x ≡ y)
+
+-- reasoning by chains: `one` step, equality, and joining
+join : {x y z : Config} → x ↠ y → y ↠ z → x ↠ z
+join {x} {y} {z} p q = (p.0 + q.0, after_add p.0 q.0 x y p.1 ∙ q.1)
+
+one : {x y : Config} → step x ↠ y → x ↠ y
+one p = (suc p.0, p.1)
+
+stop : {x : Config} → x ↠ x
+stop = (0, refl)
+
+pub comp : Expr → Code → Code
+comp (num n) c = PUSH n c
+comp (plus a b) c = comp a (comp b (ADD c))
+comp throw c = THROW
+comp (catch a h) c = MARK (comp h c) (comp a (UNMARK c))
+
+abbrev pub Goal : Code → List Item → Option ℕ → Config
+Goal c s r = maybe (failing s) (λ n. on c (val n ∷ s)) r
+
+pub correct : (e : Expr) (c : Code) (s : List Item) → on (comp e c) s ↠ Goal c s (eval e)
+unfolding comp eval step
+correct (num n) c s = one stop
+correct throw c s = one stop
+correct (plus a b) c s =
+    join (correct a (comp b (ADD c)) s) (on_a (eval a) λ x. correct b (ADD c) (val x ∷ s))
+  where
+    on_b : (x : ℕ) (q : Option ℕ)
+        → Goal (ADD c) (val x ∷ s) q ↠ Goal c s (maybe none (λ y. some (x + y)) q)
+    on_b x none = one stop
+    on_b x (some y) = one stop
+
+    on_a : (r : Option ℕ)
+        → ((x : ℕ) → on (comp b (ADD c)) (val x ∷ s) ↠ Goal (ADD c) (val x ∷ s) (eval b))
+        → Goal (comp b (ADD c)) s r
+          ↠ Goal c s (maybe none (λ x. maybe none (λ y. some (x + y)) (eval b)) r)
+    on_a none h = stop
+    on_a (some x) h = join (h x) (on_b x (eval b))
+correct (catch a h) c s =
+    one (join (correct a (UNMARK c) (han (comp h c) ∷ s)) (after_a (correct h c s) (eval a)))
+  where
+    after_a :
+        on (comp h c) s ↠ Goal c s (eval h)
+        → (r : Option ℕ)
+        → Goal (UNMARK c) (han (comp h c) ∷ s) r ↠ Goal c s (maybe (eval h) (λ x. some x) r)
+    after_a ih none = one ih
+    after_a ih (some x) = one stop

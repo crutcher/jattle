@@ -1,0 +1,131 @@
+-- One use of the record: a machine with a fused instruction against the plain one, one step to two, and the two trees.
+from Prim.Native.Nat use ℕ, ◌+◌
+from foundations.Bisim use io, write
+from foundations.Itree use Layer, ret, tau, vis
+from foundations.Sim use Answer, Sim, Sys, behave, end, more, moves, quiet, shows, sim_then, sound
+from foundations.Weak use ◌≈◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from std.WellFounded use Acc
+
+pub data Plain : Type 0 where
+  push : ℕ → Plain
+  add : Plain
+  print : Plain
+
+pub data Fused : Type 0 where
+  plain : Plain → Fused
+  add_n : ℕ → Fused
+
+abbrev do_plain : {C : Type 0} → Plain → List ℕ → (List ℕ → C) → Layer io (List ℕ) C
+do_plain (push n) s k = (tau, λ _. k (n ∷ s))
+do_plain add (a ∷ b ∷ s) k = (tau, λ _. k ((b + a) ∷ s))
+do_plain add s k = (ret s, λ x. absurd x)
+do_plain print (a ∷ s) k = (vis (write a), λ _. k s)
+do_plain print [] k = (ret [], λ x. absurd x)
+
+abbrev pub plain_layer : List Plain × List ℕ → Layer io (List ℕ) (List Plain × List ℕ)
+plain_layer ([], s) = (ret s, λ x. absurd x)
+plain_layer (i ∷ c, s) = do_plain i s λ s. (c, s)
+
+abbrev pub fused_layer : List Fused × List ℕ → Layer io (List ℕ) (List Fused × List ℕ)
+fused_layer ([], s) = (ret s, λ x. absurd x)
+fused_layer (plain i ∷ c, s) = do_plain i s λ s. (c, s)
+fused_layer (add_n n ∷ c, a ∷ s) = (tau, λ _. (c, (a + n) ∷ s))
+fused_layer (add_n n ∷ c, []) = (ret [ n ], λ x. absurd x)
+
+abbrev pub P : Sys io (List ℕ)
+P = record { S = List Plain × List ℕ; layer = plain_layer }
+
+abbrev pub F : Sys io (List ℕ)
+F = record { S = List Fused × List ℕ; layer = fused_layer }
+
+abbrev pub expand : List Fused → List Plain
+expand [] = []
+expand (plain i ∷ c) = i ∷ expand c
+expand (add_n n ∷ c) = push n ∷ add ∷ expand c
+
+-- ── one step answered by two ────────────────────────────────────────────
+-- every shared instruction is answered alike
+same_step :
+    {CA I : Type 0} (B : Sys io (List ℕ)) (lt : I → I → Type 0) (X : I → CA × List ℕ → B.S → Type 0)
+    (i j : I) (o : Plain) (s : List ℕ) (ka : List ℕ → CA × List ℕ) (kb : List ℕ → B.S) (b : B.S)
+    → B.layer b ≡ do_plain o s kb
+    → ((s : List ℕ) → X j (ka s) (kb s))
+    → Answer lt B X i (do_plain o s ka) b
+same_step B lt X i j (push n) s ka kb b e r = moves _ _ j refl (_, e, end) (r _)
+same_step B lt X i j add [] ka kb b e r = shows _ _ _ b tt refl end e λ p. absurd p
+same_step B lt X i j add [ _ ] ka kb b e r = shows _ _ _ b tt refl end e λ p. absurd p
+same_step B lt X i j add (_ ∷ _ ∷ _) ka kb b e r = moves _ _ j refl (_, e, end) (r _)
+same_step B lt X i j print [] ka kb b e r = shows _ _ _ b tt refl end e λ p. absurd p
+same_step B lt X i j print (_ ∷ _) ka kb b e r = shows _ _ _ b tt refl end e λ p. (j, r _)
+
+data At : Unit {0} → List Fused × List ℕ → List Plain × List ℕ → Type 0 where
+  at : (c : List Fused) (s : List ℕ) → At tt (c, s) (expand c, s)
+
+pub fused_plain : Sim F P
+fused_plain = record {
+  Ix = Unit {0};
+  lt = λ _ _. ⊥;
+  wf = record { apply = λ i. Acc.intro i λ _ h. absurd h };
+  rel = At;
+  answer = go;
+}
+  where
+    go : (i : Unit {0}) (a : List Fused × List ℕ) (b : List Plain × List ℕ)
+        → At i a b
+        → Answer (λ _ _. ⊥) P At i (fused_layer a) b
+    go _ _ _ (at [] s) = shows _ _ _ ([], s) tt refl end refl λ p. absurd p
+    go _ _ _ (at (plain o ∷ c) s) =
+        same_step P _ At tt tt o s _ (λ s. (expand c, s)) _ refl λ s. at c s
+    go _ _ _ (at (add_n n ∷ c) (a ∷ s)) =
+        moves _ _ tt refl (_, refl, more _ refl end) (at c ((a + n) ∷ s))
+    go _ _ _ (at (add_n n ∷ c) []) = shows _ _ _ _ tt refl (more _ refl end) refl λ p. absurd p
+
+-- ── two steps answered by one: the first goes unanswered, and the index falls ─
+data Half : Type 0 where
+  whole : Half
+  halfway : Half
+
+data Falls : Half → Half → Type 0 where
+  falls : Falls halfway whole
+
+data Un : Half → List Plain × List ℕ → List Fused × List ℕ → Type 0 where
+  un : (c : List Fused) (s : List ℕ) → Un whole (expand c, s) (c, s)
+  mid : (n : ℕ) (c : List Fused) (s : List ℕ) → Un halfway (add ∷ expand c, n ∷ s) (add_n n ∷ c, s)
+
+no_lower : (i : Half) → Falls i halfway → ⊥
+no_lower i d = elim d [ ]
+
+one_down : (i j : Half) → Falls i j → Acc Falls i
+one_down _ _ falls = Acc.intro halfway λ i d. absurd (no_lower i d)
+
+falls_wf : (h : Half) → Acc Falls h
+falls_wf h = Acc.intro h λ i d. one_down i h d
+
+pub plain_fused : Sim P F
+plain_fused = record {
+  Ix = Half;
+  lt = Falls;
+  wf = record { apply = falls_wf };
+  rel = Un;
+  answer = go;
+}
+  where
+    go : (i : Half) (a : List Plain × List ℕ) (b : List Fused × List ℕ)
+        → Un i a b
+        → Answer Falls F Un i (plain_layer a) b
+    go _ _ _ (un [] s) = shows _ _ _ ([], s) tt refl end refl λ p. absurd p
+    go _ _ _ (un (plain o ∷ c) s) =
+        same_step F _ Un whole whole o s _ (λ s. (c, s)) _ refl λ s. un c s
+    go _ _ _ (un (add_n n ∷ c) s) = quiet _ halfway refl falls (mid n c s)
+    go _ _ _ (mid n c (a ∷ s)) = moves _ _ whole refl (_, refl, end) (un c ((a + n) ∷ s))
+    go _ _ _ (mid n c []) = shows _ _ _ _ tt refl end refl λ p. absurd p
+
+-- composed, and what that says of the trees
+pub round : Sim F F
+round = sim_then fused_plain plain_fused
+
+pub same_behaviour : (c : List Fused) (s : List ℕ) → behave F (c, s) ≈ behave P (expand c, s)
+unfolding fused_plain
+same_behaviour c s = sound fused_plain tt (c, s) (expand c, s) (at c s)

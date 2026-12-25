@@ -1,0 +1,178 @@
+-- Handling respects weak equivalence. So a theorem about two engines' trees holds under every handler.
+from Prim.Native.Nat use ℕ
+from foundations.Flat use Machine, compile, on
+from foundations.Handlers use Script, interp_in, scripted, serve_in, turns_in
+from foundations.Iter use going, iter, loop_layer
+from foundations.Itree use
+    Layer, Pos, Ret, Shape, Sig, Tree, bind, bind_Ret, bind_kid, bind_layer, out, out_Ret, out_bind,
+    over, ret, tau, vis
+from foundations.Layout use correct
+from foundations.Loops use Expr, meaning
+from foundations.Meaning use settled_loud
+from foundations.Sim use
+    Answer, Sim, Star, Sys, behave, end, more, moves, quiet, shows, sound, star_plus, star_star
+from foundations.Weak use Loud, Next, Settles, both, here, later, look, loud, ◌≈◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+use std.Nat as U
+from std.Nat use lt-suc_self
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.WellFounded.Nat use lt-wf_rel
+
+mod _ {E F : Sig} {S R : Type 0} (hdl : (e : E.Op) → S → Tree F (S × E.Reply e)) where
+  abbrev Seed : Type 0
+  Seed = Tree F ((S × Tree E R) ⊎ (S × R))
+
+  -- the handled run, as a machine
+  abbrev Run : Sys F (S × R)
+  Run = record { S = Seed; layer = λ p. loop_layer (turns_in hdl) (out p) }
+
+  abbrev at : S → Tree E R → Seed
+  at s t = turns_in hdl (s, t)
+
+  -- what the handler is asked for: nothing, or the answer to an operation, with its new state
+  abbrev Given : Unit {0} ⊎ E.Op → Type 0
+  Given (inl _) = Unit {0}
+  Given (inr e) = S × E.Reply e
+
+  -- a handler at work, and what comes after it
+  abbrev leaf : (w : Unit {0} ⊎ E.Op) → (Given w → S) → (Given w → Tree E R) → Given w → Seed
+  leaf w f k a = Ret (inl (f a, k a))
+
+  abbrev then :
+      (w : Unit {0} ⊎ E.Op) → (Given w → S) → (Given w → Tree E R) → Tree F (Given w) → Seed
+  then w f k v = bind (leaf w f k) v
+
+  steps : {l : Layer E R (Tree E R)} {t : Tree E R} → Settles l t → U.ℕ
+  steps (here _ _) = U.zero
+  steps (later _ _ d) = U.suc (steps d)
+
+  data Rel (i : U.ℕ) (p q : Seed) : Type 0 where
+    -- the handler is at work on both sides, and what comes after is weakly equivalent
+    under :
+        (w : Unit {0} ⊎ E.Op) (f : Given w → S) (k l : Given w → Tree E R) (v : Tree F (Given w))
+        → ((a : Given w) → k a ≈ l a)
+        → p ≡ then w f k v
+        → q ≡ then w f l v
+        → Rel i p q
+    -- both will settle; the index counts the first one's silent steps
+    settling : (s : S) (t u : Tree E R) (x : Shape E R) (k l : Pos x → Tree E R)
+        → Loud x
+        → (d : Settles (x, k) t) → Settles (x, l) u
+        → ((a : Pos x) → k a ≈ l a)
+        → i ≡ steps d
+        → p ≡ at s t
+        → q ≡ at s u
+        → Rel i p q
+
+  abbrev Lt : U.ℕ → U.ℕ → Type 0
+  Lt = lt-wf_rel.rel
+
+  abbrev Ans : U.ℕ → Seed → Seed → Type 0
+  Ans i p q = Answer Lt Run Rel i (Run.layer p) q
+
+  -- wherever two weakly equivalent trees are about to be handled, they are related
+  start : (s : S) (t u : Tree E R) → t ≈ u → (i : U.ℕ) × Rel i (at s t) (at s u)
+  start s t u d = go (look t u d)
+    where
+      go : Next (λ i. i.0 ≈ i.1) (t, u) → (i : U.ℕ) × Rel i (at s t) (at s u)
+      go (both a b p q, r) = (U.zero,
+          under (inl tt) (λ _. s) (λ _. a) (λ _. b) (Ret tt) r
+            (ap (serve_in hdl s) p ∙ sym (bind_Ret _ tt))
+            (ap (serve_in hdl s) q ∙ sym (bind_Ret _ tt)))
+      go (loud x k l y z, r) =
+          (steps y, settling s t u x k l (settled_loud _ _ y) y z r refl refl refl)
+
+  first : (p : Seed) (l : Layer F ((S × Tree E R) ⊎ (S × R)) Seed)
+      → out p ≡ l
+      → Run.layer p ≡ loop_layer (turns_in hdl) l
+  first p l e = ap (loop_layer (turns_in hdl)) e
+
+  answer_under :
+      (i : U.ℕ) (w : Unit {0} ⊎ E.Op) (f : Given w → S) (k l : Given w → Tree E R)
+      (v : Tree F (Given w))
+      → ((a : Given w) → k a ≈ l a)
+      → Ans i (then w f k v) (then w f l v)
+  answer_under i w f k l v r = go (out v) refl
+    where
+      looks : (k : Given w → Tree E R) (y : Layer F (Given w) (Tree F (Given w)))
+          → out v ≡ y
+          → Run.layer (then w f k v)
+            ≡ loop_layer (turns_in hdl) (over (bind_kid (leaf w f k)) (bind_layer (leaf w f k) y))
+      looks k y e =
+          first _ _
+            (out_bind _ v ∙ ap (λ y. over (bind_kid (leaf w f k)) (bind_layer (leaf w f k) y)) e)
+
+      ends : (k : Given w → Tree E R) (a : Given w) (g : ⊥ → Tree F (Given w))
+          → out v ≡ (ret a, g)
+          → Run.layer (then w f k v) ≡ (tau, λ _. at (f a) (k a))
+      ends k a g e = looks k _ e ∙ ap (λ l. loop_layer (turns_in hdl) (over (λ t. t) l)) (out_Ret _)
+
+      go : (y : Layer F (Given w) (Tree F (Given w)))
+          → out v ≡ y
+          → Ans i (then w f k v) (then w f l v)
+      go (ret a, g) e =
+          let z = start (f a) (k a) (l a) (r a) in
+          moves _ _ z.0 (ends k a g e) (_, ends l a g e, end) z.1
+      go (tau, g) e =
+          moves _ _ i (looks k _ e) (_, looks l _ e, end) (under w f k l (g tt) r refl refl)
+      go (vis o, g) e =
+          shows (vis o) _ _ _ tt (looks k _ e) end (looks l _ e)
+            λ b. (i, under w f k l (g b) r refl refl)
+
+  -- the second side runs on to where it settles
+  runs_to : (s : S) (l : Layer E R (Tree E R)) (u : Tree E R)
+      → Settles l u
+      → Star Run (at s u) (serve_in hdl s l)
+  runs_to s l u (here _ p) = subst (Star Run (at s u)) (ap (serve_in hdl s) p) end
+  runs_to s l u (later u' p d) =
+      more (at s u') (first _ _ (ap (λ l. out (serve_in hdl s l)) p ∙ out_Ret _)) (runs_to s l u' d)
+
+  after_star : (i : U.ℕ) (p q q' : Seed) → Star Run q q' → Ans i p q' → Ans i p q
+  after_star i p q _ end a = a
+  after_star i p q q' (more c e' w) (quiet p' j e lt r) = moves p' q' j e (c, e', w) r
+  after_star i p q q' w (moves p' q'' j e m r) = moves p' q'' j e (star_plus w m) r
+  after_star i p q q' w (shows x k l q'' h e m e' r) = shows x k l q'' h e (star_star w m) e' r
+
+  -- the first side has settled, on a result or on an operation for the handler
+  answer_settled : (i : U.ℕ) (s : S) (x : Shape E R) (k l : Pos x → Tree E R)
+      → Loud x
+      → ((a : Pos x) → k a ≈ l a)
+      → Ans i (serve_in hdl s (x, k)) (serve_in hdl s (x, l))
+  answer_settled i s (ret r) k l h d =
+      let e = first (Ret (inr (s, r))) _ (out_Ret _) in
+      shows (ret (s, r)) _ _ _ tt e end e λ z. absurd z
+  answer_settled i s tau k l h d = absurd h
+  answer_settled i s (vis e) k l h d =
+      answer_under i (inr e) (λ a. a.0) (λ a. k a.1) (λ a. l a.1) (hdl e s) λ a. d a.1
+
+  answer_settling : (s : S) (t u : Tree E R) (x : Shape E R) (k l : Pos x → Tree E R)
+      → Loud x
+      → (d : Settles (x, k) t) → Settles (x, l) u
+      → ((a : Pos x) → k a ≈ l a)
+      → Ans (steps d) (at s t) (at s u)
+  unfolding steps
+  answer_settling s t u x k l h (here h' p) b r =
+      subst (λ p. Ans U.zero p (at s u)) (sym (ap (serve_in hdl s) p))
+        (after_star U.zero _ _ _ (runs_to s (x, l) u b) (answer_settled U.zero s x k l h r))
+  answer_settling s t u x k l h (later t' p d) b r =
+      quiet (at s t') (steps d) (first _ _ (ap (λ l. out (serve_in hdl s l)) p ∙ out_Ret _))
+        (lt-suc_self _) (settling s t' u x k l h d b r refl refl refl)
+
+  handled : Sim Run Run
+  handled = record { Ix = U.ℕ; lt = Lt; wf = lt-wf_rel.wf; rel = Rel; answer = go }
+    where
+      go : (i : U.ℕ) (p q : Seed) → Rel i p q → Ans i p q
+      go i p q (under w f k l v r e₁ e₂) = rw (e₁, e₂) (answer_under i w f k l v r)
+      go i p q (settling s t u x k l h d b r e₀ e₁ e₂) =
+          rw (e₀, e₁, e₂) (answer_settling s t u x k l h d b r)
+
+  pub interp_in_weak : (s : S) (t u : Tree E R) → t ≈ u → interp_in hdl s t ≈ interp_in hdl s u
+  unfolding interp_in iter going handled
+  interp_in_weak s t u d = let z = start s t u d in sound handled z.0 _ _ z.1
+
+-- the compiled machine under a script does what the meaning does under it, for every program and every script
+pub scripted_correct : (body : ℕ → Expr) (f n : ℕ) (s : Script)
+    → interp_in scripted s (meaning body f n)
+      ≈ interp_in scripted s (behave (Machine (compile body)) (on f 0 n [] []))
+scripted_correct body f n s = interp_in_weak scripted s _ _ (correct body f n)

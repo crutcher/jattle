@@ -1,0 +1,187 @@
+-- Handling commutes with `bind`, for handlers with and without a state, and one program under two handlers.
+from Prim.Native.Nat use ℕ
+from foundations.Bisim use Same, bisim, same_shape
+from foundations.Iter use going, interp, iter, loop_layer, serve, turns
+from foundations.Itree use
+    Layer, Pos, Ret, Shape, Sig, Tree, Vis, bind, bind_Ret, bind_assoc, bind_kid, bind_layer,
+    is_Ret, out, out_Ret, out_bind, out_unfold, over, ret, tau, vis
+from foundations.Loops use End, Event, Expr, enter, leave, meaning, read, seen, write
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ── the one coinduction: a loop that goes on where another ends ─────────
+mod _ {F : Sig} {C D R Q : Type 0} (body : C → Tree F (C ⊎ R)) (body' : D → Tree F (D ⊎ Q))
+    (m : C → D) (k : R → D) where
+  abbrev join : C ⊎ R → Tree F (D ⊎ Q)
+  join (inl c) = Ret (inl (m c))
+  join (inr r) = body' (k r)
+
+  mod _ (turn_alike : (c : C) → body' (m c) ≡ bind join (body c)) where
+    abbrev pub rest : R → Tree F Q
+    rest r = iter body' (k r)
+
+    abbrev X : Tree F Q → Tree F Q → Type 0
+    X a b =
+        (a ≡ b)
+        ⊎ ((u : Tree F (C ⊎ R)) × (a ≡ going body' (bind join u)) × (b ≡ bind rest (going body u)))
+
+    equal : (a b : Tree F Q) → a ≡ b → Same X (out a) (out b)
+    equal a b e =
+        subst (λ b. Same X (out a) (out b)) e
+          (same_shape X (out a).0 (out a).1 (out a).1 λ p. inl refl)
+
+    at : (a b : Tree F Q) (s : Shape F Q) (f g : Pos s → Tree F Q)
+        → out a ≡ (s, f)
+        → out b ≡ (s, g)
+        → ((p : Pos s) → X (f p) (g p))
+        → Same X (out a) (out b)
+    at a b s f g p q h =
+        subst (λ l. Same X l (out b)) (sym p) (subst (Same X (s, f)) (sym q) (same_shape X s f g h))
+
+    left : (u : Tree F (C ⊎ R)) (l : Layer F (C ⊎ R) (Tree F (C ⊎ R)))
+        → out u ≡ l
+        → out (going body' (bind join u))
+          ≡ over (going body') (loop_layer body' (over (bind_kid join) (bind_layer join l)))
+    unfolding going
+    left u l p =
+        out_unfold _ _
+        ∙ ap (λ l. over (going body') (loop_layer body' l))
+            (out_bind join u ∙ ap (λ l. over (bind_kid join) (bind_layer join l)) p)
+
+    goes : (u : Tree F (C ⊎ R)) (l : Layer F (C ⊎ R) (Tree F (C ⊎ R)))
+        → out u ≡ l
+        → out (going body u) ≡ over (going body) (loop_layer body l)
+    unfolding going
+    goes u l p = out_unfold _ u ∙ ap (λ l. over (going body) (loop_layer body l)) p
+
+    right : (u : Tree F (C ⊎ R)) (l : Layer F (C ⊎ R) (Tree F (C ⊎ R)))
+        → out u ≡ l
+        → out (bind rest (going body u))
+          ≡ over (bind_kid rest) (bind_layer rest (over (going body) (loop_layer body l)))
+    right u l p = out_bind rest _ ∙ ap (λ l. over (bind_kid rest) (bind_layer rest l)) (goes u l p)
+
+    step : (u : Tree F (C ⊎ R)) (l : Layer F (C ⊎ R) (Tree F (C ⊎ R)))
+        → out u ≡ l
+        → Same X (out (going body' (bind join u))) (out (bind rest (going body u)))
+    step u (ret (inl c), g) p =
+        at _ _ tau _ _
+          (left u _ p
+            ∙ ap (λ l. over (going body') (loop_layer body' (over (bind_kid join) (over inr l))))
+                (out_Ret (inl (m c))))
+          (right u _ p) λ _. inr (body c, ap (going body') (turn_alike c), refl)
+    step u (ret (inr r), g) p = equal _ _ (
+        ap (λ u. going body' (bind join u)) (is_Ret u (inr r) g p)
+        ∙ ap (going body') (bind_Ret join (inr r))
+        ∙ unfold iter in
+          refl ∙ sym (ap (bind rest) (is_Ret (going body u) r _ (goes u _ p)) ∙ bind_Ret rest r))
+    step u (tau, g) p = at _ _ tau _ _ (left u _ p) (right u _ p) λ _. inr (g tt, refl, refl)
+    step u (vis e, g) p = at _ _ (vis e) _ _ (left u _ p) (right u _ p) λ a. inr (g a, refl, refl)
+
+    pub iter_bind : (c : C) → iter body' (m c) ≡ bind rest (iter body c)
+    unfolding iter
+    iter_bind c = bisim X go _ _ (inr (body c, ap (going body') (turn_alike c), refl))
+      where
+        go : (a b : Tree F Q) → X a b → Same X (out a) (out b)
+        go a b (inl e) = equal a b e
+        go a b (inr (u, p, q)) = rw (p, q) (step u (out u) refl)
+
+-- ── handlers without a state ────────────────────────────────────────────
+mod _ {E F : Sig} (h : (e : E.Op) → Tree F (E.Reply e)) where
+  pub interp_bind : {R Q : Type 0} (k : R → Tree E Q) (t : Tree E R)
+      → interp h (bind k t) ≡ bind (λ r. interp h (k r)) (interp h t)
+  unfolding interp
+  interp_bind {R} {Q} k =
+      iter_bind (turns h) (turns h) (bind k) k λ t. ap (serve h) (out_bind k t) ∙ alike (out t)
+    where
+      both : Tree E R ⊎ R → Tree F (Tree E Q ⊎ Q)
+      both = join (turns h) (turns h) (bind k) k
+
+      alike : (l : Layer E R (Tree E R))
+          → serve h (over (bind_kid k) (bind_layer k l)) ≡ bind both (serve h l)
+      alike (ret r, g) = sym (bind_Ret both (inr r))
+      alike (tau, g) = sym (bind_Ret both _)
+      alike (vis e, g) =
+          sym (bind_assoc _ both (h e) ∙ ap (λ f. bind f (h e)) (fun_ext λ a. bind_Ret both _))
+
+-- ── handlers with a state, such as the replies that are left ────────────
+mod _ {E F : Sig} {S : Type 0} (h : (e : E.Op) → S → Tree F (S × E.Reply e)) where
+  abbrev pub serve_in : {R : Type 0} → S → Layer E R (Tree E R) → Tree F ((S × Tree E R) ⊎ (S × R))
+  serve_in s (ret r, _) = Ret (inr (s, r))
+  serve_in s (tau, k) = Ret (inl (s, k tt))
+  serve_in s (vis e, k) = bind (λ a. Ret (inl (a.0, k a.1))) (h e s)
+
+  abbrev pub turns_in : {R : Type 0} → S × Tree E R → Tree F ((S × Tree E R) ⊎ (S × R))
+  turns_in t = serve_in t.0 (out t.1)
+
+  unfoldable pub interp_in : {R : Type 0} → S → Tree E R → Tree F (S × R)
+  interp_in s t = iter turns_in (s, t)
+
+  pub interp_in_bind : {R Q : Type 0} (k : R → Tree E Q) (s : S) (t : Tree E R)
+      → interp_in s (bind k t) ≡ bind (λ r. interp_in r.0 (k r.1)) (interp_in s t)
+  unfolding interp_in
+  interp_in_bind {R} {Q} k s t =
+      iter_bind turns_in turns_in into next
+        (λ t. ap (serve_in t.0) (out_bind k t.1) ∙ alike t.0 (out t.1)) (s, t)
+    where
+      into : S × Tree E R → S × Tree E Q
+      into t = (t.0, bind k t.1)
+
+      next : S × R → S × Tree E Q
+      next r = (r.0, k r.1)
+
+      both : (S × Tree E R) ⊎ (S × R) → Tree F ((S × Tree E Q) ⊎ (S × Q))
+      both = join turns_in turns_in into next
+
+      alike : (s : S) (l : Layer E R (Tree E R))
+          → serve_in s (over (bind_kid k) (bind_layer k l)) ≡ bind both (serve_in s l)
+      alike s (ret r, g) = sym (bind_Ret both _)
+      alike s (tau, g) = sym (bind_Ret both _)
+      alike s (vis e, g) =
+          sym (bind_assoc _ both (h e s) ∙ ap (λ f. bind f (h e s)) (fun_ext λ a. bind_Ret both _))
+
+-- ── one use: a program under a console and under scripted replies ───────
+pub data Line : Type 0 where
+  get_line : Line
+  put_line : ℕ → Line
+
+abbrev pub terminal : Sig
+terminal = record { Op = Line; Reply = elim [ get_line ↦ ℕ | put_line _ ↦ Unit {0} ] }
+
+-- all that is left to the world of a script is that it may be too short
+abbrev pub short : Sig
+short = record { Op = Unit {0}; Reply = λ _. ⊥ }
+
+abbrev pub console : (e : Event) → Tree terminal (seen.Reply e)
+console read = Vis get_line λ n. Ret n
+console (write n) = Vis (put_line n) λ _. Ret tt
+console enter = Ret tt
+console leave = Ret tt
+
+-- the replies that are left, and the output so far, last first
+abbrev pub Script : Type 0
+Script = List ℕ × List ℕ
+
+abbrev pub scripted : (e : Event) → Script → Tree short (Script × seen.Reply e)
+scripted read ([], o) = Vis tt λ z. absurd z
+scripted read (i ∷ ins, o) = Ret ((ins, o), i)
+scripted (write n) (ins, o) = Ret ((ins, n ∷ o), tt)
+scripted enter s = Ret (s, tt)
+scripted leave s = Ret (s, tt)
+
+-- a session: one function after another, whatever the first ends with
+abbrev pub session : (body : ℕ → Expr) (f g n : ℕ) → Tree seen End
+session body f g n = bind (λ _. meaning body g n) (meaning body f n)
+
+pub on_console : (body : ℕ → Expr) (f g n : ℕ)
+    → interp console (session body f g n)
+      ≡ bind (λ _. interp console (meaning body g n)) (interp console (meaning body f n))
+on_console body f g n = interp_bind console (λ _. meaning body g n) (meaning body f n)
+
+-- the second function starts with the replies that the first left
+pub on_script : (body : ℕ → Expr) (f g n : ℕ) (s : Script)
+    → interp_in scripted s (session body f g n)
+      ≡ bind
+          (λ r. interp_in scripted r.0 (meaning body g n))
+          (interp_in scripted s (meaning body f n))
+on_script body f g n s = interp_in_bind scripted (λ _. meaning body g n) s (meaning body f n)

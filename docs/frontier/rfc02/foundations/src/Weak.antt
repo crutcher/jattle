@@ -1,0 +1,209 @@
+-- Weak equivalence of trees: equal up to finitely many silent steps at a time.
+-- One layer of the relation is a data type (`Meet`), the finite search inside it an inductive one (`Settles`), and the whole a greatest fixed point.
+from foundations.Itree use
+    Layer, Pos, Ret, Shape, Sig, Tau, Tree, bind, bind_kid, bind_layer, out, out_Ret, out_Tau,
+    out_bind, out_inj, over, ret, spin, spin_tau, tau, vis
+from std.Logic use inl, inr, ◌⊎◌
+use std.M.Indexed
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {E : Sig} {R : Type 0} where
+  -- a layer that an observer sees
+  abbrev pub Loud : Shape E R → Type 0
+  Loud (ret _) = Unit {0}
+  Loud tau = ⊥
+  Loud (vis _) = Unit {0}
+
+  -- `t` shows the layer `l` after finitely many silent steps
+  pub data Settles (l : Layer E R (Tree E R)) : Tree E R → Type 0 where
+    here : {t : Tree E R} → Loud l.0 → out t ≡ l → Settles l t
+    later : {t : Tree E R} (u : Tree E R) → out t ≡ (tau, λ _. u) → Settles l u → Settles l t
+
+  -- one layer: both are silent, or both settle, on one shape
+  pub data Meet (i : Tree E R × Tree E R) : Type 0 where
+    both : (a b : Tree E R) → out i.0 ≡ (tau, λ _. a) → out i.1 ≡ (tau, λ _. b) → Meet i
+    loud :
+        (s : Shape E R) (k l : Pos s → Tree E R) → Settles (s, k) i.0 → Settles (s, l) i.1 → Meet i
+
+  abbrev pub Place : (i : Tree E R × Tree E R) → Meet i → Type 0
+  Place i (both _ _ _ _) = Unit {0}
+  Place i (loud s _ _ _ _) = Pos s
+
+  abbrev pub next : (i : Tree E R × Tree E R) (m : Meet i) → Place i m → Tree E R × Tree E R
+  next i (both a b _ _) _ = (a, b)
+  next i (loud _ k l _ _) p = (k p, l p)
+
+  abbrev pub ◌≈◌ : Tree E R → Tree E R → Type 0
+  a ≈ b = std.M.Indexed.M Meet Place next (a, b)
+
+  infix 50 ◌≈◌
+  -- one layer of the relation, with X for what the children are in
+  abbrev pub Next : (Tree E R × Tree E R → Type 0) → Tree E R × Tree E R → Type 0
+  Next X i = (m : Meet i) × ((p : Place i m) → X (next i m p))
+
+  abbrev pub look : (a b : Tree E R) → a ≈ b → Next (λ i. i.0 ≈ i.1) (a, b)
+  look a b d = std.M.Indexed.out Meet Place next (a, b) d
+
+  -- coinduction: from a seed one layer, whose children are seeds or finished proofs
+  pub weak_by : (X : Tree E R × Tree E R → Type 0)
+      → ((i : Tree E R × Tree E R) → X i → Next (λ j. X j ⊎ (j.0 ≈ j.1)) i)
+      → (a b : Tree E R) → X (a, b)
+      → a ≈ b
+  weak_by X c a b x = std.M.Indexed.apo Meet Place next {X = X} c (a, b) x
+
+  -- ── what layers say of each other ─────────────────────────────────────
+  abbrev under : Tree E R → Layer E R (Tree E R) → Tree E R
+  under d (ret _, _) = d
+  under d (tau, kids) = kids tt
+  under d (vis _, _) = d
+
+  pub tau_inj :
+      (a b : Tree E R) → ◌≡◌ {A = Layer E R (Tree E R)} (tau, λ _. a) (tau, λ _. b) → a ≡ b
+  tau_inj a b p = ap (under a) p
+
+  pub not_loud : (l : Layer E R (Tree E R)) (u : Tree E R) → Loud l.0 → l ≡ (tau, λ _. u) → ⊥
+  not_loud l u h p = subst (λ (l : Layer E R (Tree E R)). Loud l.0) p h
+
+  pub settles_once : (l m : Layer E R (Tree E R)) (t : Tree E R) → Settles l t → Settles m t → l ≡ m
+  settles_once l m t (here h p) (here h' q) = sym p ∙ q
+  settles_once l m t (here h p) (later u q _) = absurd (not_loud l u h (sym p ∙ q))
+  settles_once l m t (later u q _) (here h p) = absurd (not_loud m u h (sym p ∙ q))
+  settles_once l m t (later u p s) (later v q s') =
+      settles_once l m u s (subst (Settles m) (tau_inj v u (sym q ∙ p)) s')
+
+  -- ── an equivalence relation ───────────────────────────────────────────
+  see : (t : Tree E R) (l : Layer E R (Tree E R)) → out t ≡ l → Next (λ i. i.0 ≡ i.1) (t, t)
+  see t (ret r, k) p = (loud (ret r) k k (here tt p) (here tt p), λ _. refl)
+  see t (tau, k) p = (both (k tt) (k tt) p p, λ _. refl)
+  see t (vis e, k) p = (loud (vis e) k k (here tt p) (here tt p), λ _. refl)
+
+  pub weak_of_eq : (a b : Tree E R) → a ≡ b → a ≈ b
+  weak_of_eq =
+      weak_by (λ i. i.0 ≡ i.1)
+        λ i e.
+          let s = subst (λ b. Next (λ i. i.0 ≡ i.1) (i.0, b)) e (see i.0 (out i.0) refl) in
+          (s.0, λ p. inl (s.1 p))
+
+  pub weak_refl : (a : Tree E R) → a ≈ a
+  weak_refl a = weak_of_eq a a refl
+
+  turn : (i : Tree E R × Tree E R)
+      → Next (λ i. i.0 ≈ i.1) (i.1, i.0)
+      → Next (λ j. (j.1 ≈ j.0) ⊎ (j.0 ≈ j.1)) i
+  turn i (both a b p q, d) = (both b a q p, λ x. inl (d x))
+  turn i (loud s k l x y, d) = (loud s l k y x, λ x. inl (d x))
+
+  pub weak_symm : (a b : Tree E R) → a ≈ b → b ≈ a
+  weak_symm a b = weak_by (λ i. i.1 ≈ i.0) (λ i d. turn i (look i.1 i.0 d)) b a
+
+  -- what one side shows, the other shows, with related children
+  abbrev pub Shows : Tree E R → Layer E R (Tree E R) → Type 0
+  Shows a l = (k : Pos l.0 → Tree E R) × Settles (l.0, k) a × ((p : Pos l.0) → k p ≈ l.1 p)
+
+  follow' : (l : Layer E R (Tree E R)) (a b : Tree E R)
+      → Settles l b
+      → Next (λ i. i.0 ≈ i.1) (a, b)
+      → Shows a l
+  follow' l a b s (loud s' k k' x y, d) = subst (Shows a) (settles_once (s', k') l b y s) (k, x, d)
+  follow' l a b (here h p) (both a' b' _ q, d) = absurd (not_loud l b' h (sym p ∙ q))
+  follow' l a b (later u p s) (both a' b' q q', d) =
+      let r =
+        follow' l a' u s (look a' u (subst (λ b. a' ≈ b) (tau_inj b' u (sym q' ∙ p)) (d tt))) in
+      (r.0, later a' q r.1, r.2)
+
+  pub follow : (l : Layer E R (Tree E R)) (a b : Tree E R) → Settles l b → a ≈ b → Shows a l
+  follow l a b s d = follow' l a b s (look a b d)
+
+  -- through the middle tree
+  Via : Tree E R × Tree E R → Type 0
+  Via i = (b : Tree E R) × (i.0 ≈ b) × (b ≈ i.1)
+
+  pub weak_trans : (a b c : Tree E R) → a ≈ b → b ≈ c → a ≈ c
+  unfolding Via
+  weak_trans a b c d e =
+      weak_by Via (λ i v. go i.0 v.0 i.1 (look i.0 v.0 v.1) (look v.0 i.1 v.2) v.1 v.2) a c
+        (b, d, e)
+    where
+      go : (a b c : Tree E R)
+          → Next (λ i. i.0 ≈ i.1) (a, b)
+          → Next (λ i. i.0 ≈ i.1) (b, c)
+          → a ≈ b
+          → b ≈ c
+          → Next (λ j. Via j ⊎ (j.0 ≈ j.1)) (a, c)
+      go a b c (loud s k l x y, d) _ _ e =
+          let r = follow (s, l) c b y (weak_symm b c e) in
+          (loud s k r.0 x r.1, λ p. inl (l p, d p, weak_symm (r.0 p) (l p) (r.2 p)))
+      go a b c (both _ _ _ _, _) (loud s k l x y, d) e _ =
+          let r = follow (s, k) a b x e in (loud s r.0 l r.1 y, λ p. inl (k p, r.2 p, d p))
+      go a b c (both a' b' p q, d) (both b'' c' q' r, d') _ _ = (both a' c' p r,
+          λ _. inl (b', d tt, subst (λ b. b ≈ c') (tau_inj b'' b' (sym q' ∙ q)) (d' tt)))
+
+  -- a silent step in front changes nothing
+  pub weak_tau : (a b : Tree E R) → out a ≡ (tau, λ _. b) → a ≈ b
+  weak_tau = weak_by (λ i. out i.0 ≡ (tau, λ _. i.1)) λ i e. go i.0 i.1 (out i.1) refl e
+    where
+      go : (a b : Tree E R) (l : Layer E R (Tree E R))
+          → out b ≡ l
+          → out a ≡ (tau, λ _. b)
+          → Next (λ j. (out j.0 ≡ (tau, λ _. j.1)) ⊎ (j.0 ≈ j.1)) (a, b)
+      go a b (tau, k) p e = (both b (k tt) e p, λ _. inl p)
+      go a b (ret r, k) p e =
+          (loud (ret r) k k (later b e (here tt p)) (here tt p), λ x. inr (weak_refl (k x)))
+      go a b (vis o, k) p e =
+          (loud (vis o) k k (later b e (here tt p)) (here tt p), λ x. inr (weak_refl (k x)))
+
+  pub Tau_weak : (t : Tree E R) → Tau t ≈ t
+  Tau_weak t = weak_tau (Tau t) t (out_Tau t)
+
+  -- the control: silence for ever is not a result, so the relation is not trivial
+  spin_never : (l : Layer E R (Tree E R)) (t : Tree E R) → t ≡ spin → Settles l t → ⊥
+  spin_never l t e (here h p) = not_loud l spin h (sym p ∙ ap out (e ∙ spin_tau) ∙ out_Tau spin)
+  spin_never l t e (later u p s) =
+      spin_never l u (tau_inj u spin (sym p ∙ ap out (e ∙ spin_tau) ∙ out_Tau spin)) s
+
+  pub spin_not_Ret : (r : R) → spin ≈ Ret r → ⊥
+  spin_not_Ret r d =
+      let s = follow (ret r, λ x. absurd x) spin (Ret r) (here tt (out_Ret r)) d in
+      spin_never _ spin refl s.1
+
+-- ── bind respects it, in the tree ───────────────────────────────────────
+mod _ {E : Sig} {R Q : Type 0} (k : R → Tree E Q) where
+  top : (t : Tree E R) (l : Layer E R (Tree E R))
+      → out t ≡ l
+      → out (bind k t) ≡ over (bind_kid k) (bind_layer k l)
+  top t l p = out_bind k t ∙ ap (λ l. over (bind_kid k) (bind_layer k l)) p
+
+  -- where `t` ends in `r`, `bind k t` is `k r` after silent steps
+  at_end : (r : R) (g : ⊥ → Tree E R) (t : Tree E R) → Settles (ret r, g) t → bind k t ≈ k r
+  at_end r g t (here _ p) = weak_of_eq _ _ (out_inj _ _ (top t _ p))
+  at_end r g t (later u p s) = weak_trans _ _ _ (weak_tau _ _ (top t _ p)) (at_end r g u s)
+
+  at_vis : (e : E.Op) (g : E.Reply e → Tree E R) (t : Tree E R)
+      → Settles (vis e, g) t
+      → Settles (vis e, λ p. bind k (g p)) (bind k t)
+  at_vis e g t (here _ p) = here tt (top t _ p)
+  at_vis e g t (later u p s) = later (bind k u) (top t _ p) (at_vis e g u s)
+
+  Bound : Tree E Q × Tree E Q → Type 0
+  Bound i = (t : Tree E R) × (u : Tree E R) × (i.0 ≡ bind k t) × (i.1 ≡ bind k u) × (t ≈ u)
+
+  pub bind_weak : (t u : Tree E R) → t ≈ u → bind k t ≈ bind k u
+  unfolding Bound
+  bind_weak t u d =
+      weak_by Bound (λ i s. rw (s.2, s.3) (go s.0 s.1 (look s.0 s.1 s.4))) _ _ (t, u, refl, refl, d)
+    where
+      go : (t u : Tree E R)
+          → Next (λ i. i.0 ≈ i.1) (t, u)
+          → Next (λ j. Bound j ⊎ (j.0 ≈ j.1)) (bind k t, bind k u)
+      go t u (both a b p q, d) =
+          (both (bind k a) (bind k b) (top t _ p) (top u _ q), λ _. inl (a, b, refl, refl, d tt))
+      go t u (loud (ret r) g h x y, d) =
+          let l = look _ _ (weak_trans _ _ _ (at_end r g t x) (weak_symm _ _ (at_end r h u y))) in
+          (l.0, λ p. inr (l.1 p))
+      go t u (loud (vis e) g h x y, d) =
+          (loud (vis e) _ _ (at_vis e g t x) (at_vis e h u y), λ p. inl (g p, h p, refl, refl, d p))
+      go t u (loud tau g h x y, d) = absurd (silent_never g t x)
+        where
+          silent_never : (g : Unit {0} → Tree E R) (t : Tree E R) → Settles (tau, g) t → ⊥
+          silent_never g t (here h _) = h
+          silent_never g t (later u _ s) = silent_never g u s

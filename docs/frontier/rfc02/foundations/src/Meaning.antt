@@ -1,0 +1,162 @@
+-- What an observer can find out of a tree in finite time, and that this is all of it:
+-- two trees have one meaning exactly if they are weakly equivalent, and a meaning is an ordinary function, so its equality is a path.
+from foundations.Itree use Layer, Pos, Shape, Sig, Tau, Tree, out, ret, tau, vis
+from foundations.Weak use
+    Loud, Next, Settles, Tau_weak, both, follow, here, later, loud, not_loud, settles_once, tau_inj,
+    weak_by, weak_symm, weak_tau, ◌≈◌
+from std.HProp use HProp, HProp-ext, HProp-set
+from std.Logic use inl, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop, ◌↔◌, ◌⊎◌
+from std.Path use PathP, ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Quot use Quot, lift, mk, sound
+from std.WellFounded use Acc, Acc-prop
+
+-- a finite observation: some answered requests, then a result or a request that is still open
+pub data Seen (E : Sig) (R : Type 0) : Type 0 where
+  ends : R → Seen E R
+  asks : E.Op → Seen E R
+  says : (e : E.Op) → E.Reply e → Seen E R → Seen E R
+
+mod _ {E : Sig} {R : Type 0} where
+  -- it settles on this shape
+  abbrev pub On : (s : Shape E R) → Tree E R → Type 0
+  On s t = (k : Pos s → Tree E R) × Settles (s, k) t
+
+  abbrev pub Shown : Seen E R → Tree E R → Type 0
+  Shown (ends r) t = On (ret r) t
+  Shown (asks e) t = On (vis e) t
+  Shown (says e a w) t = (k : E.Reply e → Tree E R) × Settles (vis e, k) t × Shown w (k a)
+
+  pub shown_along : (w : Seen E R) (a b : Tree E R) → a ≈ b → Shown w b → Shown w a
+  shown_along (ends r) a b d s = let f = follow (ret r, s.0) a b s.1 d in (f.0, f.1)
+  shown_along (asks e) a b d s = let f = follow (vis e, s.0) a b s.1 d in (f.0, f.1)
+  shown_along (says e p w) a b d s =
+      let f = follow (vis e, s.0) a b s.1 d in (f.0, f.1, shown_along w (f.0 p) (s.0 p) (f.2 p) s.2)
+
+  abbrev pub meaning : Tree E R → Seen E R → HProp {0}
+  meaning t w = (∥ Shown w t ∥₁, ∥∥₁_prop)
+
+  pub weak_to_meaning : (a b : Tree E R) → a ≈ b → meaning a ≡ meaning b
+  weak_to_meaning a b d = fun_ext λ w.
+      HProp-ext _ _ (λ s. ∥∥₁_map s (shown_along w b a (weak_symm a b d)))
+        λ s. ∥∥₁_map s (shown_along w a b d)
+
+  -- the quotient by weak equivalence, and the meaning as a function on it
+  abbrev pub Behaviour : Type 0
+  Behaviour = Quot {α = Tree E R} ◌≈◌
+
+  pub Tau_is_nothing : (t : Tree E R) → ◌≡◌ {A = Behaviour} (mk (Tau t)) (mk t)
+  Tau_is_nothing t = sound (Tau_weak t)
+
+  -- ── the other direction: a bounded search, by accessibility ───────────
+  abbrev Silent : Tree E R → Tree E R → Type 0
+  Silent u t = out t ≡ (tau, λ _. u)
+
+  ends_somewhere : (l : Layer E R (Tree E R)) (t : Tree E R) → Settles l t → Acc Silent t
+  ends_somewhere l t (here h p) = Acc.intro t λ u q. absurd (not_loud l u h (sym p ∙ q))
+  ends_somewhere l t (later u p s) =
+      Acc.intro t λ v q. subst (Acc Silent) (tau_inj u v (sym p ∙ q)) (ends_somewhere l u s)
+
+  abbrev Found : Tree E R → Type 0
+  Found t = (l : Layer E R (Tree E R)) × Settles l t
+
+  search_layer : (t : Tree E R) → Acc Silent t → Found t
+  search_layer t (Acc.intro _ h) = go (λ u q. search_layer u (h u q)) (out t) refl
+    where
+      go :
+          ((u : Tree E R) → Silent u t → Found u) → (l : Layer E R (Tree E R)) → out t ≡ l → Found t
+      go next (ret r, k) p = ((ret r, k), here tt p)
+      go next (vis e, k) p = ((vis e, k), here tt p)
+      go next (tau, k) p = let r = next (k tt) p in (r.0, later (k tt) p r.1)
+
+  pub settled_loud : (l : Layer E R (Tree E R)) (t : Tree E R) → Settles l t → Loud l.0
+  settled_loud l t (here h _) = h
+  settled_loud l t (later u _ s) = settled_loud l u s
+
+  mod _ (shapes : IsSet (Shape E R)) where
+    -- the truncation goes: there is one answer, and it can be found
+    found : (s : Shape E R) (t : Tree E R) → ∥ On s t ∥₁ → On s t
+    found s t some =
+        let r = search_layer t (∥∥₁_elim some Acc-prop λ o. ends_somewhere (s, o.0) t o.1) in
+        let e : r.0.0 ≡ s =
+          ∥∥₁_elim some (shapes _ _)
+            λ o. ap (λ (l : Layer E R (Tree E R)). l.0) (settles_once r.0 (s, o.0) t r.1 o.1) in
+        subst (λ s. On s t) e (r.0.1, r.1)
+
+    kids_once : (s : Shape E R) (k l : Pos s → Tree E R)
+        → ◌≡◌ {A = Layer E R (Tree E R)} (s, k) (s, l)
+        → k ≡ l
+    kids_once s k l p =
+        subst (λ (q : s ≡ s). PathP (λ i. Pos (q i) → Tree E R) k l)
+          (shapes s s (λ i. (p i).0) refl) λ i. (p i).1
+
+    abbrev Agree : Tree E R × Tree E R → Type 0
+    Agree i = (w : Seen E R) → ∥ Shown w i.0 ∥₁ ↔ ∥ Shown w i.1 ∥₁
+
+    says_iff : (e : E.Op) (p : E.Reply e) (w : Seen E R) (t : Tree E R) (k : E.Reply e → Tree E R)
+        → Settles (vis e, k) t
+        → ∥ Shown (says e p w) t ∥₁ ↔ ∥ Shown w (k p) ∥₁
+    says_iff e p w t k s =
+        (λ x. ∥∥₁_map x λ y.
+            subst (λ (k : E.Reply e → Tree E R). Shown w (k p))
+              (kids_once (vis e) y.0 k (settles_once _ _ t y.1 s)) y.2,
+          λ x. ∥∥₁_map x λ y. (k, s, y))
+
+    agree_layer : (s : Shape E R) (a b : Tree E R)
+        → Agree (a, b)
+        → On s a
+        → On s b
+        → Loud s
+        → Next (λ j. Agree j ⊎ (j.0 ≈ j.1)) (a, b)
+    agree_layer (ret r) a b h x y _ = (loud (ret r) x.0 y.0 x.1 y.1, λ p. absurd p)
+    agree_layer tau a b h x y l = absurd l
+    agree_layer (vis e) a b h x y _ = (loud (vis e) x.0 y.0 x.1 y.1,
+        λ p. inl λ w.
+          let f = says_iff e p w a x.0 x.1 in
+          let g = says_iff e p w b y.0 y.1 in
+          let m = h (says e p w) in (λ z. g.0 (m.0 (f.1 z)), λ z. f.0 (m.1 (g.1 z))))
+
+    pub agree_to_weak : (a b : Tree E R) → Agree (a, b) → a ≈ b
+    agree_to_weak = weak_by Agree λ i h. go i.0 i.1 h (out i.0) (out i.1) refl refl
+      where
+        go : (a b : Tree E R)
+            → Agree (a, b)
+            → (l m : Layer E R (Tree E R)) → out a ≡ l
+            → out b ≡ m
+            → Next (λ j. Agree j ⊎ (j.0 ≈ j.1)) (a, b)
+        go a b h (ret r, k) m p q =
+            let x : On (ret r) a = (k, here tt p) in
+            agree_layer (ret r) a b h x (found _ b ((h (ends r)).0 ∣ x ∣₁)) tt
+        go a b h (vis e, k) m p q =
+            let x : On (vis e) a = (k, here tt p) in
+            agree_layer (vis e) a b h x (found _ b ((h (asks e)).0 ∣ x ∣₁)) tt
+        go a b h (tau, k) (ret r, l) p q =
+            let y : On (ret r) b = (l, here tt q) in
+            agree_layer (ret r) a b h (found _ a ((h (ends r)).1 ∣ y ∣₁)) y tt
+        go a b h (tau, k) (vis e, l) p q =
+            let y : On (vis e) b = (l, here tt q) in
+            agree_layer (vis e) a b h (found _ a ((h (asks e)).1 ∣ y ∣₁)) y tt
+        go a b h (tau, k) (tau, l) p q = (both (k tt) (l tt) p q,
+            λ _. inl λ w.
+              (λ z.
+                  ∥∥₁_map ((h w).0 (∥∥₁_map z (shown_along w a (k tt) (weak_tau a (k tt) p))))
+                    (shown_along w (l tt) b (weak_symm _ _ (weak_tau b (l tt) q))),
+                λ z.
+                  ∥∥₁_map ((h w).1 (∥∥₁_map z (shown_along w b (l tt) (weak_tau b (l tt) q))))
+                    (shown_along w (k tt) a (weak_symm _ _ (weak_tau a (k tt) p)))))
+
+    -- the theorem: equal finite observations and weak equivalence are the same
+    pub meaning_to_weak : (a b : Tree E R) → meaning a ≡ meaning b → a ≈ b
+    meaning_to_weak a b e = agree_to_weak a b λ w.
+        (λ x. subst (λ (m : Seen E R → HProp {0}). (m w).0) e x,
+          λ x. subst (λ (m : Seen E R → HProp {0}). (m w).0) (sym e) x)
+
+    meanings_set : IsSet (Seen E R → HProp {0})
+    meanings_set = hlevel HProp-set
+
+    -- so a meaning lives on the quotient, and there it is injective: no two behaviours are confused, none is split
+    pub behaviour_meaning : Behaviour → Seen E R → HProp {0}
+    behaviour_meaning = lift meanings_set meaning weak_to_meaning
+
+    pub behaviour_exact : (a b : Tree E R) → ◌≡◌ {A = Behaviour} (mk a) (mk b) → a ≈ b
+    unfolding behaviour_meaning
+    behaviour_exact a b e = meaning_to_weak a b (ap behaviour_meaning e)

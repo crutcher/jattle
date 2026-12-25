@@ -1,0 +1,166 @@
+-- Interaction trees over a signature of effects, as M-types.
+-- Every law holds by a path. Nothing computes through `out (corec ..)`.
+from std.Logic use inl, inr, ⊎_elim, ◌⊎◌
+use std.M
+from std.M use F, M
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+pub record Sig : Type 1 where
+  pub Op : Type 0
+  pub Reply : Op → Type 0
+
+pub data Shape (E : Sig) (R : Type 0) : Type 0 where
+  ret : R → Shape E R
+  tau : Shape E R
+  vis : E.Op → Shape E R
+
+abbrev pub Pos : {E : Sig} {R : Type 0} → Shape E R → Type 0
+Pos (ret _) = ⊥
+Pos tau = Unit {0}
+Pos {E} (vis e) = E.Reply e
+
+-- one layer, with children in X
+abbrev pub Layer : Sig → Type 0 → Type 0 → Type 0
+Layer E R X = F (Shape E R) Pos X
+
+abbrev pub Tree : Sig → Type 0 → Type 0
+Tree E R = M (Shape E R) Pos
+
+abbrev pub over : {E : Sig} {R X Y : Type 0} → (X → Y) → Layer E R X → Layer E R Y
+over f t = (t.0, λ p. f (t.1 p))
+
+mod _ {E : Sig} {R : Type 0} where
+  abbrev pub out : Tree E R → Layer E R (Tree E R)
+  out = std.M.out (Shape E R) Pos
+
+  abbrev pub hold : Layer E R (Tree E R) → Tree E R
+  hold = std.M.hold (Shape E R) Pos
+
+  pub out_hold : (t : Layer E R (Tree E R)) → out (hold t) ≡ t
+  out_hold = std.M.out-hold (Shape E R) Pos
+
+  pub hold_out : (t : Tree E R) → hold (out t) ≡ t
+  hold_out = std.M.hold-out (Shape E R) Pos
+
+  pub out_inj : (a b : Tree E R) → out a ≡ out b → a ≡ b
+  out_inj a b p = sym (hold_out a) ∙ ap hold p ∙ hold_out b
+
+  -- the three constructors
+  unfoldable pub Ret : R → Tree E R
+  Ret r = hold (ret r, λ x. absurd x)
+
+  unfoldable pub Tau : Tree E R → Tree E R
+  Tau t = hold (tau, λ _. t)
+
+  unfoldable pub Vis : (e : E.Op) → (E.Reply e → Tree E R) → Tree E R
+  Vis e k = hold (vis e, k)
+
+  pub out_Ret : (r : R) → out (Ret r) ≡ (ret r, λ x. absurd x)
+  unfolding Ret
+  out_Ret r = out_hold _
+
+  pub out_Tau : (t : Tree E R) → out (Tau t) ≡ (tau, λ _. t)
+  unfolding Tau
+  out_Tau t = out_hold _
+
+  pub out_Vis : (e : E.Op) (k : E.Reply e → Tree E R) → out (Vis e k) ≡ (vis e, k)
+  unfolding Vis
+  out_Vis e k = out_hold _
+
+  pub is_Ret : (t : Tree E R) (r : R) (g : ⊥ → Tree E R) → out t ≡ (ret r, g) → t ≡ Ret r
+  is_Ret t r g p =
+      out_inj _ _
+        (p ∙ ap (λ (g : ⊥ → Tree E R). (ret r, g)) (fun_ext λ x. absurd x) ∙ sym (out_Ret r))
+
+  -- unfold a tree from a seed: any total step gives one, so it is productive by construction
+  mod _ {C : Type 0} (c : C → Layer E R C) where
+    unfoldable pub unfold_tree : C → Tree E R
+    unfold_tree = std.M.corec (Shape E R) Pos c
+
+    pub out_unfold : (x : C) → out (unfold_tree x) ≡ over unfold_tree (c x)
+    unfolding unfold_tree
+    out_unfold = std.M.out-corec (Shape E R) Pos c
+
+    pub unfold_unique :
+        (f : C → Tree E R) → ((x : C) → out (f x) ≡ over f (c x)) → (x : C) → f x ≡ unfold_tree x
+    unfolding unfold_tree
+    unfold_unique = std.M.unique (Shape E R) Pos c
+
+-- silence for ever
+unfoldable pub spin : {E : Sig} {R : Type 0} → Tree E R
+spin = unfold_tree (λ (_ : Unit {0}). (tau, λ _. tt)) tt
+
+pub spin_tau : {E : Sig} {R : Type 0} → spin {E = E} {R = R} ≡ Tau spin
+unfolding spin
+spin_tau = out_inj _ _ (out_unfold _ tt ∙ sym (out_Tau _))
+
+-- ── bind ──────────────────────────────────────────────────────────────
+mod _ {E : Sig} {R Q : Type 0} (k : R → Tree E Q) where
+  -- one layer of `bind`: at a leaf, the top of `k r`, whose children are finished trees (`inr`)
+  abbrev pub bind_layer : Layer E R (Tree E R) → Layer E Q (Tree E R ⊎ Tree E Q)
+  bind_layer (ret r, _) = over inr (out (k r))
+  bind_layer (tau, kids) = (tau, λ p. inl (kids p))
+  bind_layer (vis e, kids) = (vis e, λ p. inl (kids p))
+
+  unfoldable pub bind : Tree E R → Tree E Q
+  bind = std.M.apo (Shape E Q) Pos λ t. bind_layer (out t)
+
+  abbrev pub bind_kid : Tree E R ⊎ Tree E Q → Tree E Q
+  bind_kid = ⊎_elim bind λ t. t
+
+  pub out_bind : (t : Tree E R) → out (bind t) ≡ over bind_kid (bind_layer (out t))
+  unfolding bind
+  out_bind = std.M.out-apo (Shape E Q) Pos λ t. bind_layer (out t)
+
+  pub bind_unique : (f : Tree E R → Tree E Q)
+      → ((t : Tree E R) → out (f t) ≡ over (⊎_elim f λ t. t) (bind_layer (out t)))
+      → (t : Tree E R) → f t ≡ bind t
+  unfolding bind
+  bind_unique = std.M.apo_unique (Shape E Q) Pos λ t. bind_layer (out t)
+
+  pub bind_Ret : (r : R) → bind (Ret r) ≡ k r
+  bind_Ret r = out_inj _ _ (out_bind (Ret r) ∙ ap (λ l. over bind_kid (bind_layer l)) (out_Ret r))
+
+  pub bind_Tau : (t : Tree E R) → bind (Tau t) ≡ Tau (bind t)
+  bind_Tau t =
+      out_inj _ _
+        (out_bind (Tau t) ∙ ap (λ l. over bind_kid (bind_layer l)) (out_Tau t) ∙ sym (out_Tau _))
+
+  pub bind_Vis : (e : E.Op) (g : E.Reply e → Tree E R) → bind (Vis e g) ≡ Vis e λ a. bind (g a)
+  bind_Vis e g = out_inj _ _ (
+      out_bind (Vis e g) ∙ ap (λ l. over bind_kid (bind_layer l)) (out_Vis e g) ∙ sym (out_Vis _ _))
+
+-- the monad laws, as paths between trees
+mod _ {E : Sig} where
+  pub bind_right : {R : Type 0} (t : Tree E R) → bind Ret t ≡ t
+  bind_right {R} t = sym (bind_unique Ret (λ t. t) (λ t. layer (out t)) t)
+    where
+      layer : (l : Layer E R (Tree E R)) → l ≡ over (⊎_elim (λ t. t) λ t. t) (bind_layer Ret l)
+      layer (ret r, kids) =
+          ap (λ (g : ⊥ → Tree E R). (ret r, g)) (fun_ext λ x. absurd x)
+          ∙ sym (ap (over λ t. t) (out_Ret r))
+      layer (tau, kids) = refl
+      layer (vis e, kids) = refl
+
+  pub bind_assoc : {R Q S : Type 0} (k : R → Tree E Q) (h : Q → Tree E S) (t : Tree E R)
+      → bind h (bind k t) ≡ bind (λ r. bind h (k r)) t
+  bind_assoc {R} {Q} {S} k h t = bind_unique _ both (λ t. go t (out t) refl) t
+    where
+      both : Tree E R → Tree E S
+      both t = bind h (bind k t)
+
+      go : (t : Tree E R) (l : Layer E R (Tree E R))
+          → out t ≡ l
+          → out (bind h (bind k t))
+            ≡ over (⊎_elim (λ t. bind h (bind k t)) λ t. t) (bind_layer (λ r. bind h (k r)) l)
+      go t (ret r, kids) p =
+          ap (λ x. out (bind h x))
+            (out_inj _ _ (out_bind k t ∙ ap (λ l. over (bind_kid k) (bind_layer k l)) p))
+      go t (tau, kids) p =
+          out_bind h _
+          ∙ ap (λ l. over (bind_kid h) (bind_layer h l))
+              (out_bind k t ∙ ap (λ l. over (bind_kid k) (bind_layer k l)) p)
+      go t (vis e, kids) p =
+          out_bind h _
+          ∙ ap (λ l. over (bind_kid h) (bind_layer h l))
+              (out_bind k t ∙ ap (λ l. over (bind_kid k) (bind_layer k l)) p)

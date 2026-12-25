@@ -1,0 +1,92 @@
+-- What goes wrong when a program can catch the limit: a call without room throws, instead of ending the run.
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from foundations.Flat use Machine, Next, State, compile, failing, on
+from foundations.Itree use Layer, ret, tau, vis
+from foundations.Limits use IsAnswer, Report, done, no_input, over_depth, stays, watch
+from foundations.Loops use
+    End, Expr, assign, bin, call, catch, enter, input, leave, local, minus, num, plus, read, seen,
+    seq, show, throw, value, while, write
+from foundations.Sim use Sys
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- at a call that has no room, the state in which it has thrown
+abbrev pub thrown : State → State
+thrown (on g p x s fs) = failing g x s fs
+thrown (failing g x s fs) = failing g x s fs
+
+abbrev pub roomed : State → (room : ℕ) → Next → Layer seen End (State × ℕ)
+roomed s r (ret e, k) = (ret e, λ z. absurd z)
+roomed s r (tau, k) = (tau, λ _. (k tt, r))
+roomed s r (vis read, k) = (vis read, λ n. (k n, r))
+roomed s r (vis (write n), k) = (vis (write n), λ _. (k tt, r))
+roomed s zero (vis enter, k) = (tau, λ _. (thrown s, 0))  -- the limit, and the program goes on
+roomed s (suc r) (vis enter, k) = (vis enter, λ _. (k tt, r))
+roomed s r (vis leave, k) = (vis leave, λ _. (k tt, suc r))
+
+abbrev pub Catching : (body : ℕ → Expr) → Sys seen End
+Catching body = record {
+  S = State × ℕ;
+  layer = λ t. roomed t.0 t.1 ((Machine (compile body)).layer t.0);
+}
+
+-- the limit inside, and as much room as anyone wants outside
+abbrev pub run_catching : (body : ℕ → Expr) (n budget room : ℕ) → List ℕ → Report
+run_catching body n b r = watch (Catching body) b 1000 (on 0 0 n [] [], r)
+
+abbrev pub run : (body : ℕ → Expr) (n budget room : ℕ) → List ℕ → Report
+run body n b r = watch (Machine (compile body)) b r (on 0 0 n [] [])
+
+-- ── the counterexample: a program that asks whether it has room ─────────
+abbrev asks_room : ℕ → Expr
+asks_room zero = catch (call 1 local) (show (num 7))
+asks_room (suc _) = num 1
+
+no_room : run_catching asks_room 0 100 0 [] ≡ ([ 7 ], done (value 7))
+no_room = refl
+
+some_room : run_catching asks_room 0 100 1 [] ≡ ([], done (value 1))
+some_room = refl
+
+-- `stays`, said of the limit inside
+abbrev pub StaysCaught : Type 0
+StaysCaught =
+    (body : ℕ → Expr) (n b r r' : ℕ) (ins : List ℕ)
+    → r ≤ r'
+    → IsAnswer (run_catching body n b r ins).1
+    → run_catching body n b r' ins ≡ run_catching body n b r ins
+
+pub not_stays_caught : StaysCaught → ⊥
+not_stays_caught h = absurd (cc (h asks_room 0 100 0 1 [] omega tt))
+
+-- what is left: with the room fixed, a larger budget still changes nothing. The limit is then a part of the meaning.
+pub budget_stays_caught : (body : ℕ → Expr) (n b b' r : ℕ) (ins : List ℕ)
+    → b ≤ b'
+    → IsAnswer (run_catching body n b r ins).1
+    → run_catching body n b' r ins ≡ run_catching body n b r ins
+budget_stays_caught body n b b' r ins h =
+    stays (Catching body) b b' 1000 1000 h omega (on 0 0 n [] [], r) ins
+
+-- ── programs, run by the checker ────────────────────────────────────────
+-- the sum of what is read, until a 0
+abbrev adds : ℕ → Expr
+adds _ = seq (while (show input) (assign (bin plus local (num 1)))) local
+
+counts : run adds 0 200 0 [ 5, 6, 0 ] ≡ ([ 5, 6, 0 ], done (value 2))
+counts = refl
+
+waits : (run adds 0 200 0 [ 5, 6 ]).1 ≡ no_input
+waits = refl
+
+-- 1 + 2 + .. + n, by recursion: f n = while n (return n + f (n - 1)), with a throw from the bottom caught at the top
+abbrev sums : ℕ → Expr
+sums zero = call 1 local
+sums (suc zero) =
+    catch (seq (while local throw) (num 0)) (bin plus local (call 1 (bin minus local (num 1))))
+sums (suc (suc _)) = throw
+
+sum_10 : run sums 10 2000 11 [] ≡ ([], done (value 55))
+sum_10 = refl
+
+too_deep : (run sums 10 2000 10 []).1 ≡ over_depth
+too_deep = refl

@@ -1,0 +1,122 @@
+-- A limit inside a move. A host with notes of its own is asked before each verb of a primitive's program, and may refuse. A move is done whole,
+-- so if it refuses, nothing has happened: whoever runs the program still has the state from before the move.
+--
+-- One more reading of the programs of Verbs.antt, beside `perform`, `touches` and `careful`. What is proved here holds for every primitive, for
+-- it's proved of programs:
+-- - `answers_right`: if the host lets it through, it does what `perform` does.
+-- - `more_room`: a host that allows whatever another allows lets it through too, with the same answer and the same state.
+-- - `Room`: such a host, with room for so many cells and verbs.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from native.Bool use leb
+from std.Bool use cond
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+from julia.State use Ref, State
+from julia.Lists use len
+from julia.Verbs use
+    Do, Got, begin, define, find_cell, find_head, find_holder, give, got, known, load, locate, look, make, next_name, perform, stop, stopped,
+    store, stored, threw, throw, with_defs, with_new, with_task
+from julia.Commute use Verb, beginning, defining, knowing, loading, locating, looking, making, storing
+
+abbrev then : {G X : Type 0} → Option G → (G → Option X) → Option X
+then o f = elim o [ none ↦ none | some g ↦ f g ]
+
+abbrev pub metered : {G A : Type 0} → (G → Verb → Option G) → Ref → Do A → G → State → Option (Got A × State × G)
+metered ask me (give a) g s = some (got a, s, g)
+metered ask me (throw e) g s = some (threw e, s, g)
+metered ask me (stop w) g s = some (stopped w, s, g)
+metered ask me (load r i k) g s = then (ask g (loading r i)) (λ h. metered ask me (k (find_cell r i s)) h s)
+metered ask me (store r i c k) g s = then (ask g (storing r i c)) (λ h. metered ask me k h (stored r i c s))
+metered ask me (look r k) g s = then (ask g (looking r)) (λ h. metered ask me (k (find_head r s)) h s)
+metered ask me (locate n k) g s = then (ask g (locating n)) (λ h. metered ask me (k (find_holder n s)) h s)
+metered ask me (make T n x k) g s = then (ask g (making T n x)) (λ h. metered ask me (k (next_name me s)) h (with_new me T n x s))
+metered ask me (begin r T k) g s = then (ask g (beginning r T)) (λ h. metered ask me k h (with_task me r T s))
+metered ask me (known k) g s = then (ask g knowing) (λ h. metered ask me (k s.defs) h s)
+metered ask me (define ts ms es k) g s = then (ask g (defining ts ms es)) (λ h. metered ask me k h (with_defs ts ms es s))
+
+allowed : {G X : Type 0} (o : Option G) (f : G → Option X) (x : X) → then o f ≡ some x → (g : G) × (o ≡ some g) × (f g ≡ some x)
+allowed none f x e = absurd (cc (e))
+allowed (some g) f x e = (g, refl, e)
+
+mod _ {G : Type 0} (ask : G → Verb → Option G) where
+  pub answers_right : {A : Type 0} (me : Ref) (p : Do A) (g : G) (s : State) (a : Got A) (t : State) (h : G)
+      → metered ask me p g s ≡ some (a, t, h) → perform me p s ≡ (a, t)
+  answers_right me (give x) g s a t h e = grind (e)
+  answers_right me (throw x) g s a t h e = grind (e)
+  answers_right me (stop w) g s a t h e = grind (e)
+  answers_right me (load r i k) g s a t h e =
+    let z = allowed (ask g (loading r i)) (λ g'. metered ask me (k (find_cell r i s)) g' s) (a, t, h) e in answers_right me (k (find_cell r i s)) z.0 s a t h z.2
+  answers_right me (store r i c k) g s a t h e =
+    let z = allowed (ask g (storing r i c)) (λ g'. metered ask me k g' (stored r i c s)) (a, t, h) e in answers_right me k z.0 (stored r i c s) a t h z.2
+  answers_right me (look r k) g s a t h e =
+    let z = allowed (ask g (looking r)) (λ g'. metered ask me (k (find_head r s)) g' s) (a, t, h) e in answers_right me (k (find_head r s)) z.0 s a t h z.2
+  answers_right me (locate n k) g s a t h e =
+    let z = allowed (ask g (locating n)) (λ g'. metered ask me (k (find_holder n s)) g' s) (a, t, h) e in answers_right me (k (find_holder n s)) z.0 s a t h z.2
+  answers_right me (make T n x k) g s a t h e =
+    let z = allowed (ask g (making T n x)) (λ g'. metered ask me (k (next_name me s)) g' (with_new me T n x s)) (a, t, h) e in answers_right me (k (next_name me s)) z.0 (with_new me T n x s) a t h z.2
+  answers_right me (begin r T k) g s a t h e =
+    let z = allowed (ask g (beginning r T)) (λ g'. metered ask me k g' (with_task me r T s)) (a, t, h) e in answers_right me k z.0 (with_task me r T s) a t h z.2
+  answers_right me (known k) g s a t h e =
+    let z = allowed (ask g knowing) (λ g'. metered ask me (k s.defs) g' s) (a, t, h) e in answers_right me (k s.defs) z.0 s a t h z.2
+  answers_right me (define ts ms es k) g s a t h e =
+    let z = allowed (ask g (defining ts ms es)) (λ g'. metered ask me k g' (with_defs ts ms es s)) (a, t, h) e in answers_right me k z.0 (with_defs ts ms es s) a t h z.2
+
+mod _ {G H : Type 0} (ask : G → Verb → Option G) (ask2 : H → Verb → Option H) (R : G → H → Type 0)
+    (kinder : (g : G) (h : H) (v : Verb) (g' : G) → R g h → ask g v ≡ some g' → (h' : H) × (ask2 h v ≡ some h') × R g' h') where
+  abbrev Through : {A : Type 0} → Ref → Do A → H → State → Got A → State → G → Type 0
+  Through me p h s a t g' = (h' : H) × (metered ask2 me p h s ≡ some (a, t, h')) × R g' h'
+
+  pub more_room : {A : Type 0} (me : Ref) (p : Do A) (g : G) (h : H) (s : State) (a : Got A) (t : State) (g' : G)
+      → R g h → metered ask me p g s ≡ some (a, t, g') → Through me p h s a t g'
+  more_room me (give x) g h s a t g' r e = (h, grind (e), grind (r, e))
+  more_room me (throw x) g h s a t g' r e = (h, grind (e), grind (r, e))
+  more_room me (stop w) g h s a t g' r e = (h, grind (e), grind (r, e))
+  more_room me (load r i k) g h s a t g' r' e =
+    let z = allowed (ask g (loading r i)) (λ u. metered ask me (k (find_cell r i s)) u s) (a, t, g') e in
+    let y = kinder g h (loading r i) z.0 r' z.1 in
+    let w = more_room me (k (find_cell r i s)) z.0 y.0 s a t g' y.2 z.2 in (w.0, rw (y.1) w.1, w.2)
+  more_room me (store r i c k) g h s a t g' r' e =
+    let z = allowed (ask g (storing r i c)) (λ u. metered ask me k u (stored r i c s)) (a, t, g') e in
+    let y = kinder g h (storing r i c) z.0 r' z.1 in
+    let w = more_room me k z.0 y.0 (stored r i c s) a t g' y.2 z.2 in (w.0, rw (y.1) w.1, w.2)
+  more_room me (look r k) g h s a t g' r' e =
+    let z = allowed (ask g (looking r)) (λ u. metered ask me (k (find_head r s)) u s) (a, t, g') e in
+    let y = kinder g h (looking r) z.0 r' z.1 in
+    let w = more_room me (k (find_head r s)) z.0 y.0 s a t g' y.2 z.2 in (w.0, rw (y.1) w.1, w.2)
+  more_room me (locate n k) g h s a t g' r' e =
+    let z = allowed (ask g (locating n)) (λ u. metered ask me (k (find_holder n s)) u s) (a, t, g') e in
+    let y = kinder g h (locating n) z.0 r' z.1 in
+    let w = more_room me (k (find_holder n s)) z.0 y.0 s a t g' y.2 z.2 in (w.0, rw (y.1) w.1, w.2)
+  more_room me (make T n x k) g h s a t g' r' e =
+    let z = allowed (ask g (making T n x)) (λ u. metered ask me (k (next_name me s)) u (with_new me T n x s)) (a, t, g') e in
+    let y = kinder g h (making T n x) z.0 r' z.1 in
+    let w = more_room me (k (next_name me s)) z.0 y.0 (with_new me T n x s) a t g' y.2 z.2 in (w.0, rw (y.1) w.1, w.2)
+  more_room me (begin r T k) g h s a t g' r' e =
+    let z = allowed (ask g (beginning r T)) (λ u. metered ask me k u (with_task me r T s)) (a, t, g') e in
+    let y = kinder g h (beginning r T) z.0 r' z.1 in
+    let w = more_room me k z.0 y.0 (with_task me r T s) a t g' y.2 z.2 in (w.0, rw (y.1) w.1, w.2)
+  more_room me (known k) g h s a t g' r' e =
+    let z = allowed (ask g knowing) (λ u. metered ask me (k s.defs) u s) (a, t, g') e in
+    let y = kinder g h knowing z.0 r' z.1 in
+    let w = more_room me (k s.defs) z.0 y.0 s a t g' y.2 z.2 in (w.0, rw (y.1) w.1, w.2)
+  more_room me (define ts ms es k) g h s a t g' r' e =
+    let z = allowed (ask g (defining ts ms es)) (λ u. metered ask me k u (with_defs ts ms es s)) (a, t, g') e in
+    let y = kinder g h (defining ts ms es) z.0 r' z.1 in
+    let w = more_room me k z.0 y.0 (with_defs ts ms es s) a t g' y.2 z.2 in (w.0, rw (y.1) w.1, w.2)
+
+-- ---- Room for so much: each verb costs one, and an object as much as it has cells
+
+abbrev pub costs : Verb → ℕ
+costs (making T n x) = 1 + len x
+costs v = 1
+
+abbrev pub room : ℕ → Verb → Option ℕ
+room g v = cond (leb (costs v) g) (some (g - costs v)) none
+
+larger : (g h : ℕ) (v : Verb) (g' : ℕ) → g ≤ h → room g v ≡ some g' → (h' : ℕ) × (room h v ≡ some h') × (g' ≤ h')
+larger g h v g' l e = (h - costs v, grind (l, e), grind (l, e))
+
+-- **A primitive that got through with room for `g` gets through with room for more, and does the same.**
+pub larger_room : {A : Type 0} (me : Ref) (p : Do A) (g h : ℕ) (s : State) (a : Got A) (t : State) (g' : ℕ)
+    → g ≤ h → metered room me p g s ≡ some (a, t, g') → (h' : ℕ) × (metered room me p h s ≡ some (a, t, h')) × (g' ≤ h')
+larger_room = more_room room room (λ g h. g ≤ h) larger

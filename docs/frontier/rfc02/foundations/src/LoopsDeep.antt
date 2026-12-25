@@ -1,0 +1,368 @@
+-- The two engines agree also when a program can catch the limit on calls, if both start with the same room.
+-- Generated from LoopsCorrect.antt and then edited: `room` is carried through, and `good_call` has a case for a call without room.
+from Prim.Native.Nat use suc, zero, ℕ
+from foundations.Catchable use Catching, roomed
+from foundations.Flat use
+    BRZ, CALL, Frame, Instr, LOOP, Machine, Next, OP, POP, RET, SHOW, STORE, Slot, State, UNMARK,
+    act, compile, failing, han, on, val
+from foundations.Itree use
+    Layer, Ret, Tau, Vis, bind, bind_Ret, bind_Vis, out, out_Ret, out_Tau, out_Vis, ret, tau, vis
+from foundations.Layout use loaded
+from foundations.Loops use
+    Bin, End, Expr, Out, Src, apply, assign, bin, call, calls, catch, enter, ev, eval, finish,
+    input, leave, local, num, open_calls, read, seen, seq, show, throw, uncaught, value, while,
+    write
+from foundations.LoopsCorrect use
+    At, Fits, Kont, Lies, assign1, bin1, bin2, call1, catch1, f_assign, f_bin1, f_bin2, f_call,
+    f_catch, f_inside, f_loop1, f_loop2, f_seq, f_show, f_top, focus, focus_by, inside, l_assign,
+    l_bin, l_call, l_catch, l_input, l_local, l_num, l_seq, l_show, l_throw, l_while, loop1, loop2,
+    rescued, seq1, show1, src, top, unrolled
+from foundations.Sim use Answer, Sim, Sys, behave, end, more, moves, quiet, shows, sound
+from foundations.Weak use ◌≈◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.WellFounded use Acc
+use std.WellFounded.Acc
+
+-- the source with room for calls: a call without room answers as one that threw
+abbrev pub tie_in :
+    (body : ℕ → Expr) (room : ℕ) → Layer open_calls End Src → Layer seen End (Src × ℕ)
+tie_in body r (ret e, _) = (ret e, λ z. absurd z)
+tie_in body r (tau, k) = (tau, λ _. (k tt, r))
+tie_in body r (vis (ev read), k) = (vis read, λ n. (k n, r))
+tie_in body r (vis (ev (write n)), k) = (vis (write n), λ _. (k tt, r))
+tie_in body r (vis (ev enter), k) = (vis enter, λ _. (k tt, r))
+tie_in body r (vis (ev leave), k) = (vis leave, λ _. (k tt, suc r))
+tie_in body zero (vis (calls f n), k) = (tau, λ _. (k none, 0))
+tie_in body (suc r) (vis (calls f n), k) =
+    (vis enter, λ _. (bind (λ (r : Out). Vis (ev leave) λ _. k r.1) (eval (body f) n), r))
+
+abbrev pub Limited : (body : ℕ → Expr) → Sys seen End
+Limited body = record { S = Src × ℕ; layer = λ t. tie_in body t.1 (out t.0) }
+
+mod _ (body : ℕ → Expr) where
+  abbrev code : ℕ → List Instr
+  code = compile body
+
+  abbrev layer : State → Next
+  layer = (Machine code).layer
+
+  abbrev land : (g p : ℕ) → List Slot → List Frame → Out → State
+  land g p s fs (x, some n) = on g p x (val n ∷ s) fs
+  land g p s fs (x, none) = failing g x s fs
+
+  -- the relation between a source program and a machine
+  data Rel (i : Unit {0}) (t : Src × ℕ) (st : State × ℕ) : Type 0 where
+    starts : (K : Kont) (e : Expr) (g p q x : ℕ) (s : List Slot) (fs : List Frame)
+        → Lies code g e p q
+        → Fits code K g q s fs
+        → t.0 ≡ bind (src K) (eval e x)
+        → st.0 ≡ on g p x s fs
+        → t.1 ≡ st.1
+        → Rel i t st
+    lands : (K : Kont) (g p : ℕ) (s : List Slot) (fs : List Frame) (r : Out)
+        → Fits code K g p s fs
+        → t.0 ≡ src K r
+        → st.0 ≡ land g p s fs r
+        → t.1 ≡ st.1
+        → Rel i t st
+
+  abbrev No : Unit {0} → Unit {0} → Type 0
+  No _ _ = ⊥
+
+  abbrev Ans : Src → State → Type 0
+  Ans t st = (room : ℕ) → Answer No (Catching body) Rel tt (tie_in body room (out t)) (st, room)
+
+  -- a machine step before an answer
+  one : {t : Src} (st st' : State) → layer st ≡ (tau, λ _. st') → Ans t st' → Ans t st
+  one st st' e a room = go (a room)
+    where
+      go : {x : Layer seen End (Src × ℕ)}
+          → Answer No (Catching body) Rel tt x (st', room)
+          → Answer No (Catching body) Rel tt x (st, room)
+      go (quiet _ _ _ z _) = absurd z
+      go (moves t' b i h (c, e', p) r) =
+          moves t' b i h ((st', room), ap (roomed st room) e, more c e' p) r
+      go (shows s k l b lo h p e' r) =
+          shows s k l b lo h (more (st', room) (ap (roomed st room) e) p) e' r
+
+  abbrev Good : (Out → Src) → (g p : ℕ) → List Slot → List Frame → Type 0
+  Good κ g p s fs = (r : Out) → Ans (κ r) (land g p s fs r)
+
+  -- what is to be shown of an expression: it answers if what waits for it does
+  abbrev Runs : Expr → Type 0
+  Runs e =
+      (K : Kont) (g p q : ℕ) (s : List Slot) (fs : List Frame)
+      → Lies code g e p q
+      → Fits code K g q s fs
+      → Good (src K) g q s fs
+      → (x : ℕ) → Ans (bind (src K) (eval e x)) (on g p x s fs)
+
+  -- the source shows a silent step, and the machine has made one or more
+  abbrev by : {t t' : Src} → t ≡ t' → (st : State) → Ans t' st → Ans t st
+  by e st a = subst (λ t. Ans t st) (sym e) a
+
+  said : (t : Src) (st st' : State)
+      → layer st ≡ (tau, λ _. st')
+      → ((room : ℕ) → Rel tt (t, room) (st', room))
+      → Ans (Tau t) st
+  said t st st' e r room =
+      moves (t, room) (st', room) tt (ap (tie_in body room) (out_Tau t))
+        ((st', room), ap (roomed st room) e, end) (r room)
+
+  -- ── each thing that may wait ──────────────────────────────────────────
+  good_assign : (K : Kont) (g p : ℕ) (s : List Slot) (fs : List Frame)
+      → At code g p STORE
+      → Good (src K) g (suc p) s fs
+      → Good (src (assign1 K)) g p s fs
+  good_assign K g p s fs h good (x, none) = good (x, none)
+  good_assign K g p s fs h good (x, some n) =
+      one _ (on g (suc p) n (val n ∷ s) fs) (ap (λ i. act i g p x (val n ∷ s) fs) h)
+        (good (n, some n))
+
+  good_bin2 : (o : Bin) (m : ℕ) (K : Kont) (g p : ℕ) (s : List Slot) (fs : List Frame)
+      → At code g p (OP o)
+      → Good (src K) g (suc p) s fs
+      → Good (src (bin2 o m K)) g p (val m ∷ s) fs
+  good_bin2 o m K g p s fs h good (x, none) = one _ (failing g x s fs) refl (good (x, none))
+  good_bin2 o m K g p s fs h good (x, some n) =
+      one _ (on g (suc p) x (val (apply o m n) ∷ s) fs)
+        (ap (λ i. act i g p x (val n ∷ val m ∷ s) fs) h) (good (x, some (apply o m n)))
+
+  good_show : (K : Kont) (g p : ℕ) (s : List Slot) (fs : List Frame)
+      → At code g p SHOW
+      → Fits code K g (suc p) s fs
+      → Good (src K) g (suc p) s fs
+      → Good (src (show1 K)) g p s fs
+  good_show K g p s fs h fit good (x, none) = good (x, none)
+  good_show K g p s fs h fit good (x, some n) = λ room.
+      shows (vis (write n)) _ _ _ tt (ap (tie_in body room) (out_Vis (ev (write n)) _)) end
+        (ap (λ i. roomed (on g p x (val n ∷ s) fs) room (act i g p x (val n ∷ s) fs)) h)
+        λ _. (tt, lands K g (suc p) s fs (x, some n) fit refl refl refl)
+
+  good_call : (f : ℕ) (K : Kont) (g p : ℕ) (s : List Slot) (fs : List Frame)
+      → At code g p (CALL f)
+      → Fits code K g (suc p) s fs
+      → Good (src K) g (suc p) s fs
+      → Good (src (call1 f K)) g p s fs
+  good_call f K g p s fs h fit good (x, none) = good (x, none)
+  good_call f K g p s fs h fit good (x, some n) = go
+    where
+      calling : (room : ℕ)
+          → (Catching body).layer (on g p x (val n ∷ s) fs, room)
+            ≡ roomed (on g p x (val n ∷ s) fs) room (vis enter,
+                λ _. on f 0 n [] (record { fn = g; at = suc p; loc = x; items = s } ∷ fs))
+      calling room = ap (λ i. roomed (on g p x (val n ∷ s) fs) room (act i g p x (val n ∷ s) fs)) h
+
+      go : Ans (src (call1 f K) (x, some n)) (on g p x (val n ∷ s) fs)
+      go zero =
+          moves _ _ tt (ap (tie_in body 0) (out_Vis (calls f n) _))
+            ((failing g x (val n ∷ s) fs, 0), calling 0, more (failing g x s fs, 0) refl end)
+            (lands K g (suc p) s fs (x, none) fit refl refl refl)
+      go (suc room) =
+          shows (vis enter) _ _ _ tt (ap (tie_in body (suc room)) (out_Vis (calls f n) _)) end
+            (calling (suc room))
+            λ _. (tt,
+              starts (inside x K) (body f) f 0 (loaded body f).0 n [] _ (loaded body f).1
+                (f_inside (loaded body f).2 fit) refl refl refl)
+
+  good_seq : (b : Expr)
+      → Runs b
+      → (K : Kont) (g p q : ℕ) (s : List Slot) (fs : List Frame) → At code g p POP
+      → Lies code g b (suc p) q
+      → Fits code K g q s fs
+      → Good (src K) g q s fs
+      → Good (src (seq1 b K)) g p s fs
+  good_seq b run K g p q s fs h l fit good (x, none) = good (x, none)
+  good_seq b run K g p q s fs h l fit good (x, some n) =
+      one _ (on g (suc p) x s fs) (ap (λ i. act i g p x (val n ∷ s) fs) h)
+        (run K g (suc p) q s fs l fit good x)
+
+  good_bin1 : (o : Bin) (b : Expr)
+      → Runs b
+      → (K : Kont) (g p q : ℕ) (s : List Slot) (fs : List Frame) → Lies code g b p q
+      → At code g q (OP o)
+      → Fits code K g (suc q) s fs
+      → Good (src K) g (suc q) s fs
+      → Good (src (bin1 o b K)) g p s fs
+  good_bin1 o b run K g p q s fs l h fit good (x, none) = good (x, none)
+  good_bin1 o b run K g p q s fs l h fit good (x, some m) =
+      run (bin2 o m K) g p q (val m ∷ s) fs l (f_bin2 h fit) (good_bin2 o m K g q s fs h good) x
+
+  good_catch : (b : Expr)
+      → Runs b
+      → (K : Kont) (g p h q : ℕ) (s : List Slot) (fs : List Frame) → At code g p (UNMARK q)
+      → Lies code g b h q
+      → Fits code K g q s fs
+      → Good (src K) g q s fs
+      → Good (src (catch1 b K)) g p (han h ∷ s) fs
+  good_catch b run K g p h q s fs i l fit good (x, none) =
+      one _ (on g h x s fs) refl (run K g h q s fs l fit good x)
+  good_catch b run K g p h q s fs i l fit good (x, some n) =
+      one _ (on g q x (val n ∷ s) fs) (ap (λ i. act i g p x (val n ∷ han h ∷ s) fs) i)
+        (good (x, some n))
+
+  good_loop2 : (c b : Expr) (K : Kont) (g p m l q : ℕ) (s : List Slot) (fs : List Frame)
+      → Lies code g c p m
+      → At code g m (BRZ q)
+      → Lies code g b (suc m) l
+      → At code g l (LOOP p)
+      → Fits code K g q s fs
+      → Good (src K) g q s fs
+      → Good (src (loop2 c b K)) g l s fs
+  good_loop2 c b K g p m l q s fs lc i lb j fit good (x, none) = good (x, none)
+  good_loop2 c b K g p m l q s fs lc i lb j fit good (x, some n) =
+      said _ _ (on g p x s fs) (ap (λ i. act i g l x (val n ∷ s) fs) j)
+        λ _. starts K (while c b) g p q x s fs (l_while lc i lb j) fit refl refl refl
+
+  good_loop1 : (c b : Expr)
+      → Runs b
+      → (K : Kont) (g p m l q : ℕ) (s : List Slot) (fs : List Frame) → Lies code g c p m
+      → At code g m (BRZ q)
+      → Lies code g b (suc m) l
+      → At code g l (LOOP p)
+      → Fits code K g q s fs
+      → Good (src K) g q s fs
+      → Good (src (loop1 c b K)) g m s fs
+  good_loop1 c b run K g p m l q s fs lc i lb j fit good (x, none) = good (x, none)
+  good_loop1 c b run K g p m l q s fs lc i lb j fit good (x, some zero) =
+      one _ (on g q x (val 0 ∷ s) fs) (ap (λ i. act i g m x (val 0 ∷ s) fs) i) (good (x, some 0))
+  good_loop1 c b run K g p m l q s fs lc i lb j fit good (x, some (suc n)) =
+      one _ (on g (suc m) x s fs) (ap (λ i. act i g m x (val (suc n) ∷ s) fs) i) (
+        run (loop2 c b K) g (suc m) l s fs lb (f_loop2 lc i lb j fit)
+          (good_loop2 c b K g p m l q s fs lc i lb j fit good) x)
+
+  -- ── expressions, by induction on where their code lies ────────────────
+  runs : (e : Expr) (K : Kont) (g p q : ℕ) (s : List Slot) (fs : List Frame)
+      → Lies code g e p q
+      → Fits code K g q s fs
+      → Good (src K) g q s fs
+      → (x : ℕ) → Ans (bind (src K) (eval e x)) (on g p x s fs)
+  unfolding eval
+  runs (num n) K g p _ s fs (l_num i) fit good x =
+      by (bind_Ret _ _) _
+        (one _ (on g (suc p) x (val n ∷ s) fs) (ap (λ i. act i g p x s fs) i) (good (x, some n)))
+  runs local K g p _ s fs (l_local i) fit good x =
+      by (bind_Ret _ _) _
+        (one _ (on g (suc p) x (val x ∷ s) fs) (ap (λ i. act i g p x s fs) i) (good (x, some x)))
+  runs throw K g p _ s fs (l_throw i) fit good x =
+      by (bind_Ret _ _) _ (one _ (failing g x s fs) (ap (λ i. act i g p x s fs) i) (good (x, none)))
+  runs input K g p _ s fs (l_input i) fit good x =
+      by (bind_Vis _ _ _ ∙ ap (Vis (ev read)) (fun_ext λ n. bind_Ret _ _)) _ λ room.
+        shows (vis read) _ _ _ tt (ap (tie_in body room) (out_Vis (ev read) _)) end
+          (ap (λ i. roomed (on g p x s fs) room (act i g p x s fs)) i)
+          λ n. (tt, lands K g (suc p) s fs (x, some n) fit refl refl refl)
+  runs (assign a) K g p _ s fs (l_assign {q = q} l i) fit good x =
+      by (focus code body (loaded body) (src K) _ _ (λ _ n. bind_Ret _ _) (eval a x)) _
+        (runs a (assign1 K) g p q s fs l (f_assign i fit) (good_assign K g q s fs i good) x)
+  runs (show a) K g p _ s fs (l_show {q = q} l i) fit good x =
+      by
+        (focus code body (loaded body) (src K) _ _
+          (λ x n. bind_Vis _ _ _ ∙ ap (Vis (ev (write n))) (fun_ext λ _. bind_Ret _ _)) (eval a x))
+        _ (runs a (show1 K) g p q s fs l (f_show i fit) (good_show K g q s fs i fit good) x)
+  runs (call f a) K g p _ s fs (l_call {q = q} l i) fit good x =
+      by
+        (focus code body (loaded body) (src K) _ _
+          (λ x n. bind_Vis _ _ _ ∙ ap (Vis (calls f n)) (fun_ext λ r. bind_Ret _ _)) (eval a x))
+        _ (runs a (call1 f K) g p q s fs l (f_call i fit) (good_call f K g q s fs i fit good) x)
+  runs (seq a b) K g p q s fs (l_seq {m = m} l i l') fit good x =
+      by (focus code body (loaded body) (src K) _ _ (λ x n. refl) (eval a x)) _ (
+        runs a (seq1 b K) g p m s fs l (f_seq i l' fit)
+          (good_seq b (runs b) K g m q s fs i l' fit good) x)
+  runs (bin o a b) K g p _ s fs (l_bin {m = m} {q = q} l l' i) fit good x =
+      by
+        (focus code body (loaded body) (src K) _ _
+          (λ x n. focus code body (loaded body) (src K) _ _ (λ x n. bind_Ret _ _) (eval b x))
+          (eval a x))
+        _
+        (runs a (bin1 o b K) g p m s fs l (f_bin1 l' i fit)
+          (good_bin1 o b (runs b) K g m q s fs l' i fit good) x)
+  runs (catch a b) K g p q s fs (l_catch {m = m} {h = h} i l j l') fit good x =
+      by
+        (focus_by code body (loaded body) (src K) _ (src (catch1 b K))
+          (rescued code body (loaded body) b K) (eval a x))
+        _
+        (one _ (on g (suc p) x (han h ∷ s) fs) (ap (λ i. act i g p x s fs) i) (
+          runs a (catch1 b K) g (suc p) m (han h ∷ s) fs l (f_catch j l' fit)
+            (good_catch b (runs b) K g m h q s fs j l' fit good) x))
+  runs (while c b) K g p q s fs (l_while {m = m} {l = l} lc i lb j) fit good x =
+      by (unrolled code body (loaded body) c b K x) _ (
+        runs c (loop1 c b K) g p m s fs lc (f_loop1 lc i lb j fit)
+          (good_loop1 c b (runs b) K g p m l q s fs lc i lb j fit good) x)
+
+  good_top : (g p : ℕ) → At code g p RET → Good (src top) g p [] []
+  good_top g p i (x, none) = λ room.
+      shows (ret uncaught) _ _ _ tt (ap (tie_in body room) (out_Ret _)) end refl λ z. absurd z
+  good_top g p i (x, some n) = λ room.
+      shows (ret (value n)) _ _ _ tt (ap (tie_in body room) (out_Ret _)) end
+        (ap (λ i. roomed (on g p x [ val n ] []) room (act i g p x [ val n ] [])) i) λ z. absurd z
+
+  good_inside : (x : ℕ) (K : Kont) (g p g' p' : ℕ) (s : List Slot) (fs : List Frame)
+      → At code g p RET
+      → Fits code K g' p' s fs
+      → Good (src (inside x K)) g p [] (record { fn = g'; at = p'; loc = x; items = s } ∷ fs)
+  good_inside y K g p g' p' s fs i fit (x, none) = λ room.
+      shows (vis leave) _ _ _ tt (ap (tie_in body room) (out_Vis (ev leave) _)) end refl
+        λ _. (tt, lands K g' p' s fs (y, none) fit refl refl refl)
+  good_inside y K g p g' p' s fs i fit (x, some n) = λ room.
+      shows (vis leave) _ _ _ tt (ap (tie_in body room) (out_Vis (ev leave) _)) end
+        (ap
+          (λ i.
+            roomed (on g p x [ val n ] (record { fn = g'; at = p'; loc = y; items = s } ∷ fs)) room
+              (act i g p x [ val n ] (record { fn = g'; at = p'; loc = y; items = s } ∷ fs)))
+          i)
+        λ _. (tt, lands K g' p' s fs (y, some n) fit refl refl refl)
+
+  -- ── what waits, by induction on where it lies on the machine's stack ───
+  goods : (K : Kont) (g p : ℕ) (s : List Slot) (fs : List Frame)
+      → Fits code K g p s fs
+      → Good (src K) g p s fs
+  goods _ g p _ _ (f_top i) = good_top g p i
+  goods _ g p _ _ (f_inside {K = K} {g' = g'} {p' = p'} {x = x} {s = s} {fs = fs} i fit) =
+      good_inside x K g p g' p' s fs i fit
+  goods _ g p s fs (f_assign {K = K} i fit) = good_assign K g p s fs i (goods K g (suc p) s fs fit)
+  goods _ g p s fs (f_show {K = K} i fit) = good_show K g p s fs i fit (goods K g (suc p) s fs fit)
+  goods _ g p _ fs (f_bin2 {o = o} {n = n} {K = K} {s = s} i fit) =
+      good_bin2 o n K g p s fs i (goods K g (suc p) s fs fit)
+  goods _ g p s fs (f_bin1 {o = o} {b = b} {K = K} {q = q} l i fit) =
+      good_bin1 o b (runs b) K g p q s fs l i fit (goods K g (suc q) s fs fit)
+  goods _ g p s fs (f_seq {b = b} {K = K} {q = q} i l fit) =
+      good_seq b (runs b) K g p q s fs i l fit (goods K g q s fs fit)
+  goods _ g p _ fs (f_catch {b = b} {K = K} {h = h} {q = q} {s = s} i l fit) =
+      good_catch b (runs b) K g p h q s fs i l fit (goods K g q s fs fit)
+  goods _ g m s fs (f_loop1 {c = c} {b = b} {K = K} {p = p} {l = l} {q = q} lc i lb j fit) =
+      good_loop1 c b (runs b) K g p m l q s fs lc i lb j fit (goods K g q s fs fit)
+  goods _ g l s fs (f_loop2 {c = c} {b = b} {K = K} {p = p} {m = m} {q = q} lc i lb j fit) =
+      good_loop2 c b K g p m l q s fs lc i lb j fit (goods K g q s fs fit)
+  goods _ g p s fs (f_call {f = f} {K = K} i fit) =
+      good_call f K g p s fs i fit (goods K g (suc p) s fs fit)
+
+  answers : (i : Unit {0}) (t : Src × ℕ) (st : State × ℕ)
+      → Rel i t st
+      → Answer No (Catching body) Rel tt ((Limited body).layer t) st
+  answers _ t st (starts K e g p q x s fs l fit e₁ e₂ e₃) =
+      subst (λ r. Answer No (Catching body) Rel tt (tie_in body r (out t.0)) st) (sym e₃)
+        (subst (λ t. Ans t st.0) (sym e₁)
+          (subst (Ans _) (sym e₂) (runs e K g p q s fs l fit (goods K g q s fs fit) x)) st.1)
+  answers _ t st (lands K g p s fs r fit e₁ e₂ e₃) =
+      subst (λ r. Answer No (Catching body) Rel tt (tie_in body r (out t.0)) st) (sym e₃)
+        (subst (λ t. Ans t st.0) (sym e₁) (subst (Ans _) (sym e₂) (goods K g p s fs fit r)) st.1)
+
+  pub simulation : Sim (Limited body) (Catching body)
+  simulation = record {
+    Ix = Unit {0};
+    lt = No;
+    wf = record { apply = λ i. Acc.intro i λ _ z. absurd z };
+    rel = Rel;
+    answer = answers;
+  }
+
+  -- for every program, and every room
+  pub correct_limited : (f n room : ℕ)
+      → behave (Limited body) (bind (λ (r : Out). Ret (finish r.1)) (eval (body f) n), room)
+        ≈ behave (Catching body) (on f 0 n [] [], room)
+  unfolding simulation
+  correct_limited f n room = sound simulation tt _ _ (
+      starts top (body f) f 0 (loaded body f).0 n [] [] (loaded body f).1 (f_top (loaded body f).2)
+        refl refl refl)

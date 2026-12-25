@@ -1,0 +1,310 @@
+-- Refinement that composes: a record of a simulation between two step functions whose steps need not match one to one.
+-- An index that falls accounts for the steps that the other side does not answer.
+from foundations.Itree use
+    Layer, Pos, Shape, Sig, Tree, out, out_unfold, over, ret, tau, unfold_tree, vis
+from foundations.Weak use Loud, Next, Settles, both, here, later, loud, weak_by, ◌≈◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.WellFounded use Acc, WellFounded
+use std.WellFounded.Acc
+from std.WellFounded.Prod use Lex, Lex-left, Lex-right, lex_accessible
+
+-- a machine: any function from states to one layer
+pub record Sys (E : Sig) (R : Type 0) : Type 1 where
+  pub S : Type 0
+  pub layer : S → Layer E R S
+
+-- layers with a silent shape determine their child, and are not loud
+mod _ {E : Sig} {R X : Type 0} where
+  abbrev kid : X → Layer E R X → X
+  kid d (tau, k) = k tt
+  kid d (ret _, _) = d
+  kid d (vis _, _) = d
+
+  kid_eq : (a b : X) → ◌≡◌ {A = Layer E R X} (tau, λ _. a) (tau, λ _. b) → a ≡ b
+  kid_eq a b p = ap (kid a) p
+
+  clash : (s : Shape E R) (k : Pos s → X) (a : X)
+      → Loud s
+      → ◌≡◌ {A = Layer E R X} (s, k) (tau, λ _. a)
+      → ⊥
+  clash s k a h p = subst (λ (l : Layer E R X). Loud l.0) p h
+
+-- one or more steps down
+pub data Below {I : Type 0} (lt : I → I → Type 0) : I → I → Type 0 where
+  last : {i j : I} → lt i j → Below lt i j
+  then : {i k : I} (j : I) → Below lt i j → lt j k → Below lt i k
+
+mod _ {I : Type 0} {lt : I → I → Type 0} where
+  below_below : {i j k : I} → Below lt i j → Below lt j k → Below lt i k
+  below_below p (last h) = then _ p h
+  below_below p (then j q h) = then j (below_below p q) h
+
+  below_acc : (k : I) → Acc lt k → Acc (Below lt) k
+  below_acc k (Acc.intro _ h) = Acc.intro k λ i d. down (λ j e. below_acc j (h j e)) i d
+    where
+      down : ((j : I) → lt j k → Acc (Below lt) j) → (i : I) → Below lt i k → Acc (Below lt) i
+      down ih i (last e) = ih i e
+      down ih i (then j d e) = Acc.inv (ih j e) d
+
+mod _ {E : Sig} {R : Type 0} where
+  abbrev pub behave : (A : Sys E R) → A.S → Tree E R
+  behave A = unfold_tree A.layer
+
+  -- silent steps: any number, and at least one
+  pub data Star (A : Sys E R) : A.S → A.S → Type 0 where
+    end : {a : A.S} → Star A a a
+    more : {a : A.S} (b : A.S) {c : A.S} → A.layer a ≡ (tau, λ _. b) → Star A b c → Star A a c
+
+  abbrev pub Plus : (A : Sys E R) → A.S → A.S → Type 0
+  Plus A a c = (b : A.S) × (A.layer a ≡ (tau, λ _. b)) × Star A b c
+
+  pub star_star : {A : Sys E R} {a b c : A.S} → Star A a b → Star A b c → Star A a c
+  star_star end q = q
+  star_star (more b e p) q = more b e (star_star p q)
+
+  pub star_plus : {A : Sys E R} {a b c : A.S} → Star A a b → Plus A b c → Plus A a c
+  star_plus end q = q
+  star_plus (more b e p) q = let r = star_plus p q in (b, e, more r.0 r.1 r.2)
+
+  plus_star : {A : Sys E R} {a b : A.S} → Plus A a b → Star A a b
+  plus_star p = more p.0 p.1 p.2
+
+  -- how `b` answers the layer `x`, where X i relates what is left
+  pub data Answer {I AS : Type 0} (lt : I → I → Type 0) (B : Sys E R) (X : I → AS → B.S → Type 0)
+      (i : I) (x : Layer E R AS) (b : B.S) : Type 0 where
+    quiet : (a' : AS) (i' : I) → x ≡ (tau, λ _. a') → lt i' i → X i' a' b → Answer lt B X i x b
+    moves : (a' : AS) (b' : B.S) (i' : I)
+        → x ≡ (tau, λ _. a')
+        → Plus B b b'
+        → X i' a' b'
+        → Answer lt B X i x b
+    shows : (s : Shape E R) (k : Pos s → AS) (l : Pos s → B.S) (b' : B.S)
+        → Loud s
+        → x ≡ (s, k)
+        → Star B b b'
+        → B.layer b' ≡ (s, l)
+        → ((p : Pos s) → (j : I) × X j (k p) (l p))
+        → Answer lt B X i x b
+
+  pub record Sim (A B : Sys E R) : Type 1 where
+    pub Ix : Type 0
+    pub lt : Ix → Ix → Type 0
+    pub wf : WellFounded lt
+    pub rel : Ix → A.S → B.S → Type 0
+    pub answer : (i : Ix) (a : A.S) (b : B.S) → rel i a b → Answer lt B rel i (A.layer a) b
+
+  -- ── what it means: the two trees are weakly equivalent ───────────────
+  data Walk : Tree E R → Tree E R → Type 0 where
+    stay : {t : Tree E R} → Walk t t
+    walk :
+        {t : Tree E R} (u : Tree E R) {v : Tree E R} → out t ≡ (tau, λ _. u) → Walk u v → Walk t v
+
+  walk_walk : {t u v : Tree E R} → Walk t u → Walk u v → Walk t v
+  walk_walk stay q = q
+  walk_walk (walk u e p) q = walk u e (walk_walk p q)
+
+  settles_after : {l : Layer E R (Tree E R)} {t u : Tree E R} → Walk t u → Settles l u → Settles l t
+  settles_after stay s = s
+  settles_after (walk u e p) s = later u e (settles_after p s)
+
+  behave_star : (A : Sys E R) {a b : A.S} → Star A a b → Walk (behave A a) (behave A b)
+  behave_star A end = stay
+  behave_star A {a} (more b e p) =
+      walk (behave A b) (out_unfold A.layer a ∙ ap (over (behave A)) e) (behave_star A p)
+
+  -- at least one silent step, seen from the tree
+  Went : Tree E R → Tree E R → Type 0
+  Went t v = (u : Tree E R) × (out t ≡ (tau, λ _. u)) × Walk u v
+
+  went : (A : Sys E R) (t : Tree E R) (a b : A.S)
+      → Walk t (behave A a)
+      → Plus A a b
+      → Went t (behave A b)
+  unfolding Went
+  went A t a b w p =
+      go w (behave_star A (more p.0 p.1 p.2)) (behave A p.0)
+        (out_unfold A.layer a ∙ ap (over (behave A)) p.1) (behave_star A p.2)
+    where
+      go : {t v : Tree E R}
+          → Walk t v
+          → {z : Tree E R} → Walk v z
+          → (u : Tree E R) → out v ≡ (tau, λ _. u)
+          → Walk u z
+          → Went t z
+      go stay _ u e q = (u, e, q)
+      go (walk u' e' p') r u e q = (u', e', walk_walk p' r)
+
+  mod _ {A B : Sys E R} (M : Sim A B) where
+    -- the steps that go unanswered are finitely many: run on to the next answer
+    data Ahead (a : A.S) (b : B.S) : Type 0 where
+      go_on :
+          (a' : A.S) (b' : B.S) (i : M.Ix) → Plus A a a' → Plus B b b' → M.rel i a' b' → Ahead a b
+      settle : (s : Shape E R) (k : Pos s → A.S) (l : Pos s → B.S) (a' : A.S) (b' : B.S)
+          → Loud s
+          → Star A a a'
+          → Star B b b'
+          → A.layer a' ≡ (s, k)
+          → B.layer b' ≡ (s, l)
+          → ((p : Pos s) → (j : M.Ix) × M.rel j (k p) (l p))
+          → Ahead a b
+
+    ahead : (i : M.Ix) → Acc M.lt i → (a : A.S) (b : B.S) → M.rel i a b → Ahead a b
+    ahead i (Acc.intro _ h) a b r = on (λ j e. ahead j (h j e)) (M.answer i a b r)
+      where
+        first : (a' : A.S) → A.layer a ≡ (tau, λ _. a') → Ahead a' b → Ahead a b
+        first a' e (go_on a'' b' i p q r) = go_on a'' b' i (a', e, plus_star p) q r
+        first a' e (settle s k l a'' b' h p q x y z) = settle s k l a'' b' h (more a' e p) q x y z
+
+        on :
+            ((j : M.Ix) → M.lt j i → (a : A.S) (b : B.S) → M.rel j a b → Ahead a b)
+            → Answer M.lt B M.rel i (A.layer a) b
+            → Ahead a b
+        on ih (quiet a' i' e d r) = first a' e (ih i' d a' b r)
+        on ih (moves a' b' i' e p r) = go_on a' b' i' (a', e, end) p r
+        on ih (shows s k l b' h e p e' r) = settle s k l a b' h end p e e' r
+
+    Related : Tree E R × Tree E R → Type 0
+    Related i =
+        (a : A.S) × (b : B.S) × (j : M.Ix) × Walk i.0 (behave A a)
+        × Walk i.1 (behave B b)
+        × M.rel j a b
+
+    pub sound : (i : M.Ix) (a : A.S) (b : B.S) → M.rel i a b → behave A a ≈ behave B b
+    unfolding Related Went
+    sound i a b r =
+        weak_by Related (λ t x. on t.0 t.1 x.0 x.1 x.3 x.4 (ahead x.2 (M.wf.apply x.2) x.0 x.1 x.5))
+          _ _ (a, b, i, stay, stay, r)
+      where
+        on : (t u : Tree E R) (a : A.S) (b : B.S)
+            → Walk t (behave A a)
+            → Walk u (behave B b)
+            → Ahead a b
+            → Next (λ j. Related j ⊎ (j.0 ≈ j.1)) (t, u)
+        on t u a b w v (go_on a' b' j p q r) =
+            let x = went A t a a' w p in
+            let y = went B u b b' v q in (both x.0 y.0 x.1 y.1, λ _. inl (a', b', j, x.2, y.2, r))
+        on t u a b w v (settle s k l a' b' h p q e e' r) =
+            (loud s (λ p. behave A (k p)) (λ p. behave B (l p))
+                (settles_after (walk_walk w (behave_star A p))
+                  (here h (out_unfold A.layer a' ∙ ap (over (behave A)) e)))
+                (settles_after (walk_walk v (behave_star B q))
+                  (here h (out_unfold B.layer b' ∙ ap (over (behave B)) e'))),
+              λ p. inl (k p, l p, (r p).0, stay, stay, (r p).1))
+
+-- ── composition ─────────────────────────────────────────────────────────
+mod _ {E : Sig} {R : Type 0} {B C : Sys E R} (N : Sim B C) where
+  -- after steps of the middle machine: the last one moved, or it stood still and its index fell
+  abbrev Pushed : (j : N.Ix) (c : C.S) (b' : B.S) → Type 0
+  Pushed j c b' =
+      (j' : N.Ix) × (c' : C.S) × N.rel j' b' c' × (Plus C c c' ⊎ ((c ≡ c') × Below N.lt j' j))
+
+  push_one :
+      (j : N.Ix) (b b' : B.S) (c : C.S) → B.layer b ≡ (tau, λ _. b') → N.rel j b c → Pushed j c b'
+  push_one j b b' c e r = on (N.answer j b c r)
+    where
+      on : Answer N.lt C N.rel j (B.layer b) c → Pushed j c b'
+      on (quiet b'' j' e' d r) =
+          (j', c, subst (λ b. N.rel j' b c) (kid_eq b'' b' (sym e' ∙ e)) r, inr (refl, last d))
+      on (moves b'' c' j' e' p r) =
+          (j', c', subst (λ b. N.rel j' b c') (kid_eq b'' b' (sym e' ∙ e)) r, inl p)
+      on (shows s k l c' h e' _ _ _) = absurd (clash s k b' h (sym e' ∙ e))
+
+  push_on : {j : N.Ix} {c : C.S} {b b' : B.S} (p : Pushed j c b) → Pushed p.0 p.1 b' → Pushed j c b'
+  push_on {j} {c} (j₁, c₁, _, w) (j₂, c₂, r, w') = (j₂, c₂, r, both_ways w w')
+    where
+      both_ways :
+          Plus C c c₁ ⊎ ((c ≡ c₁) × Below N.lt j₁ j)
+          → Plus C c₁ c₂ ⊎ ((c₁ ≡ c₂) × Below N.lt j₂ j₁)
+          → Plus C c c₂ ⊎ ((c ≡ c₂) × Below N.lt j₂ j)
+      both_ways (inl p) (inl q) = inl (star_plus (plus_star p) q)
+      both_ways (inl p) (inr (e, _)) = inl (subst (Plus C c) e p)
+      both_ways (inr (e, _)) (inl q) = inl (subst (λ c. Plus C c c₂) (sym e) q)
+      both_ways (inr (e, d)) (inr (e', d')) = inr (e ∙ e', below_below d' d)
+
+  push_plus : (j : N.Ix) (b b₁ b' : B.S) (c : C.S)
+      → B.layer b ≡ (tau, λ _. b₁)
+      → Star B b₁ b'
+      → N.rel j b c
+      → Pushed j c b'
+  push_plus j b b₁ _ c e end r = push_one j b b₁ c e r
+  push_plus j b b₁ b' c e (more b₂ e' p) r =
+      let q = push_one j b b₁ c e r in
+      push_on {j = j} {c = c} {b = b₁} q (push_plus q.0 b₁ b₂ b' q.1 e' p q.2)
+
+  -- a loud layer of the middle machine, seen from the last
+  abbrev Shown : Layer E R B.S → C.S → Type 0
+  Shown x c =
+      (l : Pos x.0 → C.S) × (c' : C.S) × Star C c c'
+      × (C.layer c' ≡ (x.0, l))
+      × ((p : Pos x.0) → (j : N.Ix) × N.rel j (x.1 p) (l p))
+
+  push_shown : (s : Shape E R) (k : Pos s → B.S) (b b' : B.S)
+      → Loud s
+      → Star B b b'
+      → B.layer b' ≡ (s, k)
+      → (j : N.Ix) (c : C.S) → N.rel j b c
+      → Shown (s, k) c
+  push_shown s k b _ h end e j c r = on (N.answer j b c r)
+    where
+      on : Answer N.lt C N.rel j (B.layer b) c → Shown (s, k) c
+      on (quiet b'' _ e' _ _) = absurd (clash s k b'' h (sym e ∙ e'))
+      on (moves b'' _ _ e' _ _) = absurd (clash s k b'' h (sym e ∙ e'))
+      on (shows s' k' l c' _ e' p e'' r) = subst (λ x. Shown x c) (sym e' ∙ e) (l, c', p, e'', r)
+  push_shown s k b b' h (more b₁ e' p) e j c r =
+      let q = push_one j b b₁ c e' r in
+      let z = push_shown s k b₁ b' h p e q.0 q.1 q.2 in
+      (z.0, z.1, star_star (reached q.3) z.2, z.3, z.4)
+    where
+      reached : {c' : C.S} {j' : N.Ix} → Plus C c c' ⊎ ((c ≡ c') × Below N.lt j' j) → Star C c c'
+      reached (inl p) = plus_star p
+      reached (inr (e, _)) = subst (Star C c) e end
+
+mod _ {E : Sig} {R : Type 0} where
+  pub sim_id : (A : Sys E R) → Sim A A
+  sim_id A = record {
+    Ix = Unit {0};
+    lt = λ _ _. ⊥;
+    wf = record { apply = λ i. Acc.intro i λ _ h. absurd h };
+    rel = λ _ a b. a ≡ b;
+    answer = λ i a b e.
+        subst (Answer (λ _ _. ⊥) A (λ _ a b. a ≡ b) i (A.layer a)) e (same a (A.layer a) refl);
+  }
+    where
+      same : (a : A.S) (x : Layer E R A.S)
+          → A.layer a ≡ x
+          → Answer (λ (_ _ : Unit {0}). ⊥) A (λ _ a b. a ≡ b) tt x a
+      same a (tau, k) e = moves (k tt) (k tt) tt refl (k tt, e, end) refl
+      same a (ret r, k) e = shows (ret r) k k a tt refl end e λ p. (tt, refl)
+      same a (vis o, k) e = shows (vis o) k k a tt refl end e λ p. (tt, refl)
+
+  pub sim_then : {A B C : Sys E R} → Sim A B → Sim B C → Sim A C
+  sim_then {A} {B} {C} M N = record {
+    Ix = N.Ix × M.Ix;
+    lt = Lex (Below N.lt) M.lt;
+    wf = record { apply = λ i. lex_accessible (below_acc i.0 (N.wf.apply i.0)) M.wf.apply i.1 };
+    rel = Rel;
+    answer = λ i a c r. on i a c r.0 r.2 (M.answer i.1 a r.0 r.1);
+  }
+    where
+      Rel : N.Ix × M.Ix → A.S → C.S → Type 0
+      Rel i a c = (b : B.S) × M.rel i.1 a b × N.rel i.0 b c
+
+      on : (i : N.Ix × M.Ix) (a : A.S) (c : C.S) (b : B.S)
+          → N.rel i.0 b c
+          → Answer M.lt B M.rel i.1 (A.layer a) b
+          → Answer (Lex (Below N.lt) M.lt) C Rel i (A.layer a) c
+      on i a c b r (quiet a' i' e d q) = quiet a' (i.0, i') e (Lex-right i.0 d) (b, q, r)
+      on i a c b r (moves a' b' i' e p q) =
+          let z = push_plus N i.0 b p.0 b' c p.1 p.2 r in moved z.0 z.1 z.2 z.3
+        where
+          moved : (j' : N.Ix) (c' : C.S)
+              → N.rel j' b' c'
+              → Plus C c c' ⊎ ((c ≡ c') × Below N.lt j' i.0)
+              → Answer (Lex (Below N.lt) M.lt) C Rel i (A.layer a) c
+          moved j' c' r' (inl p) = moves a' c' (j', i') e p (b', q, r')
+          moved j' c' r' (inr (e', d)) =
+              quiet a' (j', i') e (Lex-left i' i.1 d) (b', q, subst (N.rel j' b') (sym e') r')
+      on i a c b r (shows s k l b' h e p e' q) =
+          let z = push_shown N s l b b' h p e' i.0 c r in
+          shows s k z.0 z.1 h e z.2 z.3 λ p. (((z.4 p).0, (q p).0), (l p, (q p).1, (z.4 p).1))

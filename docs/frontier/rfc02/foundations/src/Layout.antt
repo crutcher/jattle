@@ -1,0 +1,111 @@
+-- The compiler lays the code out as the proof wants it, and so the theorem holds of every program.
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from foundations.Flat use
+    BRZ, CALL, Instr, LOOP, Machine, OP, POP, RET, SHOW, STORE, UNMARK, comp, compile, on, size
+from foundations.Loops use
+    Expr, assign, bin, call, catch, input, local, meaning, num, seq, show, throw, while
+from foundations.LoopsCorrect use
+    Lies, correct_loaded, l_assign, l_bin, l_call, l_catch, l_input, l_local, l_num, l_seq, l_show,
+    l_throw, l_while
+from foundations.Sim use behave
+from foundations.Weak use ◌≈◌
+from native.List use get_elem?, length, length-append
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use refl, subst, ◌≡◌
+
+-- a stretch of code stands at an address
+abbrev Has : List Instr → ℕ → List Instr → Type 0
+Has code p [] = Unit {0}
+Has code p (i ∷ is) = (get_elem? code p ≡ some i) × Has code (suc p) is
+
+has_split : (code : List Instr) (p : ℕ) (is js : List Instr)
+    → Has code p (is ++ js)
+    → Has code p is × Has code (p + length is) js
+has_split code p [] js h = (tt, subst (λ q. Has code q js) omega h)
+has_split code p (i ∷ is) js h =
+    let r = has_split code (suc p) is js h.1 in ((h.0, r.0), subst (λ q. Has code q js) omega r.1)
+
+has_under : (i : Instr) (code : List Instr) (p : ℕ) (is : List Instr)
+    → Has code p is
+    → Has (i ∷ code) (suc p) is
+has_under i code p [] h = tt
+has_under i code p (j ∷ is) h = (h.0, has_under i code (suc p) is h.1)
+
+has_self : (is : List Instr) → Has is 0 is
+has_self [] = tt
+has_self (i ∷ is) = (refl, has_under i is 0 is (has_self is))
+
+sizes : (e : Expr) (p : ℕ) → length (comp e p) ≡ size e
+sizes (num _) p = refl
+sizes local p = refl
+sizes input p = refl
+sizes throw p = refl
+sizes (assign a) p = omega (length-append (comp a p) [ STORE ], sizes a p)
+sizes (show a) p = omega (length-append (comp a p) [ SHOW ], sizes a p)
+sizes (call f a) p = omega (length-append (comp a p) [ CALL f ], sizes a p)
+sizes (bin o a b) p = omega (length-append (comp a p) (comp b (p + size a) ++ [ OP o ]),
+    length-append (comp b (p + size a)) [ OP o ], sizes a p, sizes b (p + size a))
+sizes (seq a b) p = omega (length-append (comp a p) (POP ∷ comp b (suc (p + size a))), sizes a p,
+    sizes b (suc (p + size a)))
+sizes (catch a h) p =
+    let m : ℕ = suc p + size a in
+    omega (length-append (comp a (suc p)) (UNMARK (suc m + size h) ∷ comp h (suc m)),
+      sizes a (suc p), sizes h (suc m))
+sizes (while c b) p =
+    let m : ℕ = p + size c in
+    omega (length-append (comp c p) (BRZ (suc (suc m + size b)) ∷ (comp b (suc m) ++ [ LOOP p ])),
+      length-append (comp b (suc m)) [ LOOP p ], sizes c p, sizes b (suc m))
+
+mod _ (code : ℕ → List Instr) (g : ℕ) where
+  -- a part of the code, and what stands after it
+  parted : (p : ℕ) (e : Expr) (js : List Instr)
+      → Has (code g) p (comp e p ++ js)
+      → Has (code g) p (comp e p) × Has (code g) (p + size e) js
+  parted p e js h =
+      let r = has_split (code g) p (comp e p) js h in
+      (r.0, subst (λ n. Has (code g) (p + n) js) (sizes e p) r.1)
+
+  till : {e : Expr} {p : ℕ} (q q' : ℕ) → q ≡ q' → Lies code g e p q → Lies code g e p q'
+  till {e} {p} q q' = subst (Lies code g e p)
+
+  lay : (e : Expr) (p : ℕ) → Has (code g) p (comp e p) → Lies code g e p (p + size e)
+  lay (num n) p h = till (suc p) _ omega (l_num h.0)
+  lay local p h = till (suc p) _ omega (l_local h.0)
+  lay input p h = till (suc p) _ omega (l_input h.0)
+  lay throw p h = till (suc p) _ omega (l_throw h.0)
+  lay (assign a) p h =
+      let r = parted p a _ h in till (suc (p + size a)) _ omega (l_assign (lay a p r.0) r.1.0)
+  lay (show a) p h =
+      let r = parted p a _ h in till (suc (p + size a)) _ omega (l_show (lay a p r.0) r.1.0)
+  lay (call f a) p h =
+      let r = parted p a _ h in till (suc (p + size a)) _ omega (l_call (lay a p r.0) r.1.0)
+  lay (bin o a b) p h =
+      let r = parted p a _ h in
+      let r' = parted (p + size a) b _ r.1 in
+      till (suc (p + size a + size b)) _ omega
+        (l_bin (lay a p r.0) (lay b (p + size a) r'.0) r'.1.0)
+  lay (seq a b) p h =
+      let r = parted p a _ h in
+      till (suc (p + size a) + size b) _ omega
+        (l_seq (lay a p r.0) r.1.0 (lay b (suc (p + size a)) r.1.1))
+  lay (catch a b) p h =
+      let r = parted (suc p) a _ h.1 in
+      let m : ℕ = suc p + size a in
+      till (suc m + size b) _ omega (l_catch h.0 (lay a (suc p) r.0) r.1.0 (lay b (suc m) r.1.1))
+  lay (while c b) p h =
+      let m : ℕ = p + size c in
+      let r = parted p c _ h in
+      let r' = parted (suc m) b _ r.1.1 in
+      till (suc (suc m + size b)) _ omega (l_while (lay c p r.0) r.1.0 (lay b (suc m) r'.0) r'.1.0)
+
+pub loaded : (body : ℕ → Expr) (f : ℕ)
+    → (q : ℕ) × Lies (compile body) f (body f) 0 q × (get_elem? (compile body f) q ≡ some RET)
+loaded body f =
+    let r = parted (compile body) f 0 (body f) [ RET ] (has_self (compile body f)) in
+    (0 + size (body f), lay (compile body) f (body f) 0 r.0, r.1.0)
+
+-- THE THEOREM: every program, every function, every argument, with loops, recursion, throws and input
+pub correct : (body : ℕ → Expr) (f n : ℕ)
+    → meaning body f n ≈ behave (Machine (compile body)) (on f 0 n [] [])
+correct body f n = correct_loaded (compile body) body (loaded body) f n

@@ -1,0 +1,204 @@
+-- Limits are ways of looking, not parts of the meaning: a budget of layers, and room for calls that are open at once.
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from foundations.Flat use Machine, compile, on
+from foundations.Itree use Layer, Tree, out, out_unfold, over, ret, tau, vis
+from foundations.Layout use correct
+from foundations.Loops use End, Expr, enter, leave, meaning, read, seen, write
+from foundations.Sim use Sys, behave
+from foundations.Weak use Settles, follow, here, later, weak_symm, weak_tau, weak_trans, ◌≈◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Status : Type 0 where
+  done : End → Status
+  no_input : Status
+  over_budget over_depth : Status
+
+abbrev pub Report : Type 0
+Report = List ℕ × Status
+
+abbrev pub Watcher : Type 0 → Type 0
+Watcher S = (room : ℕ) → S → List ℕ → Report
+
+-- one layer, and what to do with the rest
+abbrev pub see : {S : Type 0} → Watcher S → (room : ℕ) → Layer seen End S → List ℕ → Report
+see go r (ret e, _) ins = ([], done e)
+see go r (tau, k) ins = go r (k tt) ins
+see go r (vis (write n), k) ins = let w = go r (k tt) ins in (n ∷ w.0, w.1)
+see go r (vis read, k) [] = ([], no_input)
+see go r (vis read, k) (i ∷ ins) = go r (k i) ins
+see go zero (vis enter, k) ins = ([], over_depth)
+see go (suc r) (vis enter, k) ins = go r (k tt) ins
+see go r (vis leave, k) ins = go (suc r) (k tt) ins
+
+abbrev pub watch : (A : Sys seen End) (budget : ℕ) → Watcher A.S
+watch A zero r s ins = ([], over_budget)
+watch A (suc b) r s ins = see (watch A b) r (A.layer s) ins
+
+abbrev pub Trees : Sys seen End
+Trees = record { S = Tree seen End; layer = out }
+
+-- a machine run under limits is a look at its tree
+pub watch_tree : (A : Sys seen End) (b r : ℕ) (s : A.S) (ins : List ℕ)
+    → watch Trees b r (behave A s) ins ≡ watch A b r s ins
+watch_tree A zero r s ins = refl
+watch_tree A (suc b) r s ins =
+    ap (λ l. see (watch Trees b) r l ins) (out_unfold A.layer s)
+    ∙ layer (watch_tree A b) r (A.layer s) ins
+  where
+    layer :
+        ((r : ℕ) (s : A.S) (ins : List ℕ) → watch Trees b r (behave A s) ins ≡ watch A b r s ins)
+        → (r : ℕ) (l : Layer seen End A.S) (ins : List ℕ)
+        → see (watch Trees b) r (over (behave A) l) ins ≡ see (watch A b) r l ins
+    layer ih r (ret e, _) ins = refl
+    layer ih r (tau, k) ins = ih r (k tt) ins
+    layer ih r (vis (write n), k) ins = ap (λ (w : Report). (n ∷ w.0, w.1)) (ih r (k tt) ins)
+    layer ih r (vis read, k) [] = refl
+    layer ih r (vis read, k) (i ∷ ins) = ih r (k i) ins
+    layer ih zero (vis enter, k) ins = refl
+    layer ih (suc r) (vis enter, k) ins = ih r (k tt) ins
+    layer ih r (vis leave, k) ins = ih (suc r) (k tt) ins
+
+-- ── larger limits ───────────────────────────────────────────────────────
+abbrev pub IsAnswer : Status → Type 0
+IsAnswer (done _) = Unit {0}
+IsAnswer no_input = Unit {0}
+IsAnswer over_budget = ⊥
+IsAnswer over_depth = ⊥
+
+abbrev pub Prefix : List ℕ → List ℕ → Type 0
+Prefix [] ys = Unit {0}
+Prefix (x ∷ xs) [] = ⊥
+Prefix (x ∷ xs) (y ∷ ys) = (x ≡ y) × Prefix xs ys
+
+prefix_refl : (xs : List ℕ) → Prefix xs xs
+prefix_refl [] = tt
+prefix_refl (x ∷ xs) = (refl, prefix_refl xs)
+
+mod _ (A : Sys seen End) where
+  -- an answer stays the same under any larger limits
+  pub stays : (b b' r r' : ℕ)
+      → b ≤ b'
+      → r ≤ r'
+      → (s : A.S) (ins : List ℕ) → IsAnswer (watch A b r s ins).1
+      → watch A b' r' s ins ≡ watch A b r s ins
+  stays zero b' r r' h h' s ins a = absurd a
+  stays (suc b) zero r r' h h' s ins a = absurd omega
+  stays (suc b) (suc b') r r' h h' s ins a =
+      layer (λ r r' h' s ins. stays b b' r r' omega h' s ins) r r' h' (A.layer s) ins a
+    where
+      layer :
+          ((r r' : ℕ)
+            → r ≤ r'
+            → (s : A.S) (ins : List ℕ) → IsAnswer (watch A b r s ins).1
+            → watch A b' r' s ins ≡ watch A b r s ins)
+          → (r r' : ℕ) → r ≤ r'
+          → (l : Layer seen End A.S) (ins : List ℕ) → IsAnswer (see (watch A b) r l ins).1
+          → see (watch A b') r' l ins ≡ see (watch A b) r l ins
+      layer ih r r' h (ret e, _) ins a = refl
+      layer ih r r' h (tau, k) ins a = ih r r' h (k tt) ins a
+      layer ih r r' h (vis (write n), k) ins a =
+          ap (λ (w : Report). (n ∷ w.0, w.1)) (ih r r' h (k tt) ins a)
+      layer ih r r' h (vis read, k) [] a = refl
+      layer ih r r' h (vis read, k) (i ∷ ins) a = ih r r' h (k i) ins a
+      layer ih zero r' h (vis enter, k) ins a = absurd a
+      layer ih (suc r) zero h (vis enter, k) ins a = absurd omega
+      layer ih (suc r) (suc r') h (vis enter, k) ins a = ih r r' omega (k tt) ins a
+      layer ih r r' h (vis leave, k) ins a = ih (suc r) (suc r') omega (k tt) ins a
+
+  -- whatever happened, the output so far is a prefix of the output under larger limits
+  pub output_grows : (b b' r r' : ℕ)
+      → b ≤ b'
+      → r ≤ r'
+      → (s : A.S) (ins : List ℕ) → Prefix (watch A b r s ins).0 (watch A b' r' s ins).0
+  output_grows zero b' r r' h h' s ins = tt
+  output_grows (suc b) zero r r' h h' s ins = absurd omega
+  output_grows (suc b) (suc b') r r' h h' s ins =
+      layer (λ r r' h' s ins. output_grows b b' r r' omega h' s ins) r r' h' (A.layer s) ins
+    where
+      layer :
+          ((r r' : ℕ)
+            → r ≤ r'
+            → (s : A.S) (ins : List ℕ) → Prefix (watch A b r s ins).0 (watch A b' r' s ins).0)
+          → (r r' : ℕ) → r ≤ r'
+          → (l : Layer seen End A.S) (ins : List ℕ)
+          → Prefix (see (watch A b) r l ins).0 (see (watch A b') r' l ins).0
+      layer ih r r' h (ret e, _) ins = tt
+      layer ih r r' h (tau, k) ins = ih r r' h (k tt) ins
+      layer ih r r' h (vis (write n), k) ins = (refl, ih r r' h (k tt) ins)
+      layer ih r r' h (vis read, k) [] = tt
+      layer ih r r' h (vis read, k) (i ∷ ins) = ih r r' h (k i) ins
+      layer ih zero r' h (vis enter, k) ins = tt
+      layer ih (suc r) zero h (vis enter, k) ins = absurd omega
+      layer ih (suc r) (suc r') h (vis enter, k) ins = ih r r' omega (k tt) ins
+      layer ih r r' h (vis leave, k) ins = ih (suc r) (suc r') omega (k tt) ins
+
+-- ── two engines under limits ────────────────────────────────────────────
+-- everything but the budget is the same for weakly equivalent trees, depth too
+abbrev pub IsWithin : Status → Type 0
+IsWithin over_budget = ⊥
+IsWithin _ = Unit {0}
+
+settled : (l : Layer seen End (Tree seen End)) (u : Tree seen End)
+    → Settles l u
+    → (n : ℕ)
+    → (m : ℕ) × ((r : ℕ) (ins : List ℕ) → watch Trees m r u ins ≡ see (watch Trees n) r l ins)
+settled l u (here _ p) n = (suc n, λ r ins. ap (λ l. see (watch Trees n) r l ins) p)
+settled l u (later u' p s) n =
+    let i = settled l u' s n in
+    (suc i.0, λ r ins. ap (λ l. see (watch Trees i.0) r l ins) p ∙ i.1 r ins)
+
+pub same_report : (b r : ℕ) (t u : Tree seen End) (ins : List ℕ)
+    → t ≈ u
+    → IsWithin (watch Trees b r t ins).1
+    → (b' : ℕ) × (watch Trees b' r u ins ≡ watch Trees b r t ins)
+same_report zero r t u ins d w = absurd w
+same_report (suc b) r t u ins d w = layer (same_report b) r (out t) refl ins w
+  where
+    layer :
+        ((r : ℕ) (t u : Tree seen End) (ins : List ℕ)
+          → t ≈ u
+          → IsWithin (watch Trees b r t ins).1
+          → (b' : ℕ) × (watch Trees b' r u ins ≡ watch Trees b r t ins))
+        → (r : ℕ) (l : Layer seen End (Tree seen End)) → out t ≡ l
+        → (ins : List ℕ) → IsWithin (see (watch Trees b) r l ins).1
+        → (b' : ℕ) × (watch Trees b' r u ins ≡ see (watch Trees b) r l ins)
+    layer ih r (tau, k) p ins w =
+        ih r (k tt) u ins (weak_trans _ _ _ (weak_symm _ _ (weak_tau t (k tt) p)) d) w
+    layer ih r (ret e, k) p ins w =
+        let f = follow (ret e, k) u t (here tt p) (weak_symm t u d) in
+        let m = settled _ u f.1 0 in (m.0, m.1 r ins)
+    layer ih r (vis (write n), k) p ins w =
+        let f = follow (vis (write n), k) u t (here tt p) (weak_symm t u d) in
+        let i = ih r (k tt) (f.0 tt) ins (weak_symm _ _ (f.2 tt)) w in
+        let m = settled _ u f.1 i.0 in (m.0, m.1 r ins ∙ ap (λ (w : Report). (n ∷ w.0, w.1)) i.1)
+    layer ih r (vis read, k) p [] w =
+        let f = follow (vis read, k) u t (here tt p) (weak_symm t u d) in
+        let m = settled _ u f.1 0 in (m.0, m.1 r [])
+    layer ih r (vis read, k) p (n ∷ ins) w =
+        let f = follow (vis read, k) u t (here tt p) (weak_symm t u d) in
+        let i = ih r (k n) (f.0 n) ins (weak_symm _ _ (f.2 n)) w in
+        let m = settled _ u f.1 i.0 in (m.0, m.1 r (n ∷ ins) ∙ i.1)
+    layer ih zero (vis enter, k) p ins w =
+        let f = follow (vis enter, k) u t (here tt p) (weak_symm t u d) in
+        let m = settled _ u f.1 0 in (m.0, m.1 0 ins)
+    layer ih (suc r) (vis enter, k) p ins w =
+        let f = follow (vis enter, k) u t (here tt p) (weak_symm t u d) in
+        let i = ih r (k tt) (f.0 tt) ins (weak_symm _ _ (f.2 tt)) w in
+        let m = settled _ u f.1 i.0 in (m.0, m.1 (suc r) ins ∙ i.1)
+    layer ih r (vis leave, k) p ins w =
+        let f = follow (vis leave, k) u t (here tt p) (weak_symm t u d) in
+        let i = ih (suc r) (k tt) (f.0 tt) ins (weak_symm _ _ (f.2 tt)) w in
+        let m = settled _ u f.1 i.0 in (m.0, m.1 r ins ∙ i.1)
+
+-- so for a compiled program: what the machine reports within its budget, the meaning shows, with the same room for calls
+pub machine_reports : (body : ℕ → Expr) (f n b r : ℕ) (ins : List ℕ)
+    → IsWithin (watch (Machine (compile body)) b r (on f 0 n [] []) ins).1
+    → (b' : ℕ) × (watch Trees b' r (meaning body f n) ins
+        ≡ watch (Machine (compile body)) b r (on f 0 n [] []) ins)
+machine_reports body f n b r ins w =
+    let e = watch_tree (Machine (compile body)) b r (on f 0 n [] []) ins in
+    let i =
+      same_report b r _ (meaning body f n) ins (weak_symm _ _ (correct body f n))
+        (subst (λ (w : Report). IsWithin w.1) (sym e) w) in
+    (i.0, i.1 ∙ e)

@@ -1,0 +1,125 @@
+-- A small machine with calls, output and one read, its tree, and that a run with fuel sees what the tree shows.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from foundations.Bisim use io, read, write
+from foundations.Itree use Layer, Tree, out, out_unfold, over, ret, tau, unfold_tree, vis
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub data Instr : Type 0 where
+  push : ℕ → Instr
+  add : Instr
+  print : Instr
+  input : Instr
+  call : ℕ → Instr
+
+-- the frames are the callers' remaining code
+pub record State : Type 0 where
+  pub code : List Instr
+  pub stack : List ℕ
+  pub frames : List (List Instr)
+
+pub data Moved : Type 0 where
+  steps : State → Moved
+  emits : ℕ → State → Moved
+  awaits : (ℕ → State) → Moved
+  ends : List ℕ → Moved
+  stuck : Moved
+
+mod _ (body : ℕ → List Instr) where
+  unfoldable pub move : State → Moved
+  move s = go s.code s.stack s.frames
+    where
+      go : List Instr → List ℕ → List (List Instr) → Moved
+      go [] st [] = ends st
+      go [] st (c ∷ fs) = steps (record { code = c; stack = st; frames = fs })
+      go (push n ∷ c) st fs = steps (record { code = c; stack = n ∷ st; frames = fs })
+      go (add ∷ c) (a ∷ b ∷ st) fs = steps (record { code = c; stack = (b + a) ∷ st; frames = fs })
+      go (add ∷ c) _ fs = stuck
+      go (print ∷ c) (a ∷ st) fs = emits a (record { code = c; stack = st; frames = fs })
+      go (print ∷ c) [] fs = stuck
+      go (input ∷ c) st fs = awaits λ n. record { code = c; stack = n ∷ st; frames = fs }
+      go (call f ∷ c) st fs = steps (record { code = body f; stack = st; frames = c ∷ fs })
+
+-- Everything below holds of any step function into `Moved`: the machine is a coalgebra, and that is all that is used.
+pub data Result : Type 0 where
+  done : List ℕ → Result
+  broke : Result
+
+mod _ (move : State → Moved) where
+  abbrev pub as_layer : Moved → Layer io Result State
+  as_layer (steps s) = (tau, λ _. s)
+  as_layer (emits n s) = (vis (write n), λ _. s)
+  as_layer (awaits k) = (vis read, k)
+  as_layer (ends st) = (ret (done st), λ x. absurd x)
+  as_layer stuck = (ret broke, λ x. absurd x)
+
+  unfoldable pub tree : State → Tree io Result
+  tree = unfold_tree λ s. as_layer (move s)
+
+-- what a bounded run reports: the output so far, and how it stands
+pub data Status : Type 0 where
+  finished : Result → Status
+  no_input : Status
+  out_of_fuel : Status
+
+abbrev pub Report : Type 0
+Report = List ℕ × Status
+
+abbrev pub and_wrote : ℕ → Report → Report
+and_wrote n r = (n ∷ r.0, r.1)
+
+-- (one layer, over what to do with the rest: AnTT refuses the mutual pair, whose fuel falls in one of the two only)
+abbrev pub run_on : (State → List ℕ → Report) → Moved → List ℕ → Report
+run_on go (steps s) ins = go s ins
+run_on go (emits x s) ins = and_wrote x (go s ins)
+run_on go (awaits k) [] = ([], no_input)
+run_on go (awaits k) (i ∷ ins) = go (k i) ins
+run_on go (ends st) ins = ([], finished (done st))
+run_on go stuck ins = ([], finished broke)
+
+-- the evaluator, as one would run it: fuel, a state, and the input still to come
+abbrev pub run : (State → Moved) → ℕ → State → List ℕ → Report
+run move zero s ins = ([], out_of_fuel)
+run move (suc n) s ins = run_on (run move n) (move s) ins
+
+-- the observer, who sees layers of a tree and knows of no machine
+abbrev pub watch_on :
+    (Tree io Result → List ℕ → Report) → Layer io Result (Tree io Result) → List ℕ → Report
+watch_on go (tau, k) ins = go (k tt) ins
+watch_on go (vis (write x), k) ins = and_wrote x (go (k tt) ins)
+watch_on go (vis read, k) [] = ([], no_input)
+watch_on go (vis read, k) (i ∷ ins) = go (k i) ins
+watch_on go (ret r, k) ins = ([], finished r)
+
+abbrev pub watch : ℕ → Tree io Result → List ℕ → Report
+watch zero t ins = ([], out_of_fuel)
+watch (suc n) t ins = watch_on (watch n) (out t) ins
+
+mod _ (move : State → Moved) where
+  pub run_is_watch :
+      (n : ℕ) (s : State) (ins : List ℕ) → watch n (tree move s) ins ≡ run move n s ins
+  unfolding tree
+  run_is_watch zero s ins = refl
+  run_is_watch (suc n) s ins =
+      ap (λ l. watch_on (watch n) l ins) (out_unfold _ s) ∙ on (run_is_watch n) (move s) ins
+    where
+      on :
+          ((s : State) (ins : List ℕ) → watch n (tree move s) ins ≡ run move n s ins)
+          → (m : Moved) (ins : List ℕ)
+          → watch_on (watch n) (over (tree move) (as_layer move m)) ins ≡ run_on (run move n) m ins
+      on ih (steps s) ins = ih s ins
+      on ih (emits x s) ins = ap (and_wrote x) (ih s ins)
+      on ih (awaits k) [] = refl
+      on ih (awaits k) (i ∷ ins) = ih (k i) ins
+      on ih (ends st) ins = refl
+      on ih stuck ins = refl
+
+-- one program run by the checker: f0 reads n, prints n + 1 and calls itself
+pub echo_code : ℕ → List Instr
+echo_code _ = [ input, push 1, add, print, call 0 ]
+
+pub demo :
+    run (move echo_code) 13 (record { code = [ call 0 ]; stack = []; frames = [] }) [ 4, 9 ]
+    ≡ ([ 5, 10 ], no_input)
+unfolding move echo_code
+demo = refl
