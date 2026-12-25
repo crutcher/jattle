@@ -661,8 +661,8 @@ fn same_var(mp: &[usize], i: u32, k: u32) -> bool
 }
 
 /// Parameters equal under the map (`sse.eq_args` with `eqc`).
-fn eq_args(fa: usize, fb: usize, g: &[GNode], cm: &[Option<u32>], mp: &[usize], xs: &[GArg], ys: &[GArg]) -> bool
-    ensures { result ≡ sse.eq_args (λ x y. sse.eqc fa fb g.now cm.now mp.now x y) xs.now ys.now }
+fn eq_args(fa: usize, fb: usize, store: &[Node], g: &[GNode], ia: &[(u32, u32, bool)], cm: &[Option<u32>], mp: &[usize], xs: &[GArg], ys: &[GArg]) -> bool
+    ensures { result ≡ sse.eq_args (λ x y. sse.eqc fa fb store.now g.now ia.now cm.now mp.now x y) xs.now ys.now }
 {
     if xs.len() != ys.len() {
         return false;
@@ -671,7 +671,7 @@ fn eq_args(fa: usize, fb: usize, g: &[GNode], cm: &[Option<u32>], mp: &[usize], 
     while i < xs.len() {
         let ok = match &xs[i] {
             GArg::GTy(x) => match &ys[i] {
-                GArg::GTy(y) => eqc(fa, fb, g, cm, mp, *x, *y),
+                GArg::GTy(y) => eqc(fa, fb, store, g, ia, cm, mp, *x, *y),
                 _ => false,
             },
             GArg::GInt(a) => match &ys[i] {
@@ -689,15 +689,15 @@ fn eq_args(fa: usize, fb: usize, g: &[GNode], cm: &[Option<u32>], mp: &[usize], 
 }
 
 /// Two lists equal pairwise under the map (`sse.all2` of `eqc`).
-fn eq_list(fa: usize, fb: usize, g: &[GNode], cm: &[Option<u32>], mp: &[usize], xs: &[u32], ys: &[u32]) -> bool
-    ensures { result ≡ sse.all2 (λ x y. sse.eqc fa fb g.now cm.now mp.now x y) xs.now ys.now }
+fn eq_list(fa: usize, fb: usize, store: &[Node], g: &[GNode], ia: &[(u32, u32, bool)], cm: &[Option<u32>], mp: &[usize], xs: &[u32], ys: &[u32]) -> bool
+    ensures { result ≡ sse.all2 (λ x y. sse.eqc fa fb store.now g.now ia.now cm.now mp.now x y) xs.now ys.now }
 {
     if xs.len() != ys.len() {
         return false;
     }
     let mut i: usize = 0;
     while i < xs.len() {
-        if !eqc(fa, fb, g, cm, mp, xs[i], ys[i]) {
+        if !eqc(fa, fb, store, g, ia, cm, mp, xs[i], ys[i]) {
             return false;
         }
         i += 1;
@@ -730,20 +730,129 @@ fn is_top(store: &[Node], d: u32) -> bool
     }
 }
 
-/// A closed left node against a right binder that took a closed type, equal (`sse.eq_mixed`).
-fn eq_mixed(cm: &[Option<u32>], nx: &GNode, ny: &GNode) -> bool
-    ensures { result ≡ sse.eq_mixed cm.now nx.now ny.now }
+/// A binder's one type, where its closed bounds are one type (`sse.one_type`).
+fn one_type(q: (u32, u32, bool)) -> Option<u32>
+    ensures { result ≡ sse.one_type q }
+{
+    if q.0 == q.1 {
+        Some(q.1)
+    } else {
+        None
+    }
+}
+
+/// A left node read as a closed type (`sse.lclosed`): a closed node, or a left binder whose bounds are
+/// one type.
+fn lclosed(ia: &[(u32, u32, bool)], nx: &GNode) -> Option<u32>
+    ensures { result ≡ sse.lclosed ia.now nx.now }
 {
     match nx {
-        GNode::Closed(c) => match ny {
-            GNode::BVar(k) => match rclosed_var(cm, *k) {
-                Some(d) => *c == d,
-                None => false,
-            },
-            _ => false,
-        },
-        _ => false,
+        GNode::Closed(c) => Some(*c),
+        GNode::BVar(i) => {
+            let ii = *i as usize;
+            if ii >= ia.len() {
+                return None;
+            }
+            one_type(ia[ii])
+        }
+        _ => None,
     }
+}
+
+/// A right node read as a closed type (`sse.rclosed_eq`): a closed node, a right binder that took a
+/// closed type, or one that took a left binder whose bounds are one type.
+fn rclosed_eq(ia: &[(u32, u32, bool)], cm: &[Option<u32>], mp: &[usize], ny: &GNode) -> Option<u32>
+    ensures { result ≡ sse.rclosed_eq ia.now cm.now mp.now ny.now }
+{
+    match ny {
+        GNode::Closed(d) => Some(*d),
+        GNode::BVar(k) => match rclosed_var(cm, *k) {
+            Some(d) => Some(d),
+            None => match rleft(ia, mp, *k) {
+                Some(q) => one_type(q),
+                None => None,
+            },
+        },
+        _ => None,
+    }
+}
+
+/// Two nodes that read as closed types, equal (`sse.eq_mixed`).
+fn eq_mixed(ia: &[(u32, u32, bool)], cm: &[Option<u32>], mp: &[usize], nx: &GNode, ny: &GNode) -> bool
+    ensures { result ≡ sse.eq_mixed ia.now cm.now mp.now nx.now ny.now }
+{
+    match lclosed(ia, nx) {
+        Some(c) => match rclosed_eq(ia, cm, mp, ny) {
+            Some(d) => c == d,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// The map under a left binder opened at index 0 (`sse.lift_map`): each left index below `tot` moves up
+/// by one, the others map to none.
+fn lift_map(tot: usize, mp: &[usize]) -> Vec<usize>
+    ensures { result ≡ sse.lift_map tot mp.now }
+{
+    match mp.split_first() {
+        None => Vec::new(),
+        Some((p, rest)) => {
+            let mut out = lift_map(tot, rest);
+            if (0 < *p) & (*p < tot) {
+                out.insert(0, *p + 1);
+            } else {
+                out.insert(0, 0);
+            }
+            out
+        }
+    }
+}
+
+/// `q` in front of the facts `xs`.
+fn infos_cons(q: (u32, u32, bool), xs: &[(u32, u32, bool)]) -> Vec<(u32, u32, bool)>
+    ensures { result ≡ q ∷ xs.now }
+{
+    match xs.split_first() {
+        None => {
+            let mut out: Vec<(u32, u32, bool)> = Vec::new();
+            out.push(q);
+            out
+        }
+        Some((y, rest)) => {
+            let mut out = infos_cons(*y, rest);
+            out.insert(0, q);
+            out
+        }
+    }
+}
+
+/// A left inner ∀ with bounds `l`, `u` and body `b`, against `y` in an invariant position
+/// (`sse.eq_open_at`): where its bounds are one closed type, its body under it equals `y`.
+fn eq_open(fa: usize, fb: usize, store: &[Node], g: &[GNode], ia: &[(u32, u32, bool)], cm: &[Option<u32>], mp: &[usize], l: u32, u: u32, b: u32, y: u32) -> bool
+    requires { 0 < fb }
+    ensures { result ≡ sse.eq_open_at (λ ia2 mp2 b2. sse.eqc fa (suc (fb - 1)) store.now g.now ia2 cm.now mp2 b2 y) store.now g.now ia.now mp.now fa l u b }
+{
+    if fa == 0 {
+        return false;
+    }
+    let cl = match closed_of(g, l) {
+        Some(c) => c,
+        None => return false,
+    };
+    let cu = match closed_of(g, u) {
+        Some(c) => c,
+        None => return false,
+    };
+    if cl != cu {
+        return false;
+    }
+    if (cu as usize) >= store.len() {
+        return false;
+    }
+    let ia2 = infos_cons((cl, cu, false), ia);
+    let mp2 = lift_map(ia2.len(), mp);
+    eqc(fa, fb, store, g, &ia2, cm, &mp2, b, y)
 }
 
 /// A left node below the closed type `d`, in a covariant position (`sse.lsub_node`): anything below `Any`,
@@ -824,8 +933,8 @@ fn sub_mixed(store: &[Node], ds: &[Decl], ia: &[(u32, u32, bool)], cm: &[Option<
 
 /// `x` and `y` equal under the map, read at fuels `fa` and `fb` (`sse.eqc`), `cm` the right binders'
 /// closed types.
-fn eqc(fa: usize, fb: usize, g: &[GNode], cm: &[Option<u32>], mp: &[usize], x: u32, y: u32) -> bool
-    ensures { result ≡ sse.eqc fa fb g.now cm.now mp.now x y }
+fn eqc(fa: usize, fb: usize, store: &[Node], g: &[GNode], ia: &[(u32, u32, bool)], cm: &[Option<u32>], mp: &[usize], x: u32, y: u32) -> bool
+    ensures { result ≡ sse.eqc fa fb store.now g.now ia.now cm.now mp.now x y }
 {
     if fa == 0 {
         return false;
@@ -851,28 +960,34 @@ fn eqc(fa: usize, fb: usize, g: &[GNode], cm: &[Option<u32>], mp: &[usize], x: u
             _ => false,
         },
         GNode::App(w, xs) => match &g[j] {
-            GNode::App(w2, ys) => (*w == *w2) && eq_args(pa, pb, g, cm, mp, xs, ys),
+            GNode::App(w2, ys) => (*w == *w2) && eq_args(pa, pb, store, g, ia, cm, mp, xs, ys),
             _ => false,
         },
         GNode::GUnion(xs) => match &g[j] {
-            GNode::GUnion(ys) => eq_list(pa, pb, g, cm, mp, xs, ys),
+            GNode::GUnion(ys) => eq_list(pa, pb, store, g, ia, cm, mp, xs, ys),
             _ => false,
         },
         GNode::GTuple(xs) => match &g[j] {
-            GNode::GTuple(ys) => eq_list(pa, pb, g, cm, mp, xs, ys),
+            GNode::GTuple(ys) => eq_list(pa, pb, store, g, ia, cm, mp, xs, ys),
             _ => false,
         },
         GNode::GVararg(xs, t) => match &g[j] {
-            GNode::GVararg(ys, r) => eq_list(pa, pb, g, cm, mp, xs, ys) && eqc(pa, pb, g, cm, mp, *t, *r),
+            GNode::GVararg(ys, r) => eq_list(pa, pb, store, g, ia, cm, mp, xs, ys) && eqc(pa, pb, store, g, ia, cm, mp, *t, *r),
             _ => false,
         },
         GNode::GTypeOf(a) => match &g[j] {
-            GNode::GTypeOf(b) => eqc(pa, pb, g, cm, mp, *a, *b),
+            GNode::GTypeOf(b) => eqc(pa, pb, store, g, ia, cm, mp, *a, *b),
             _ => false,
         },
         _ => false,
     };
-    same || eq_mixed(cm, &g[i], &g[j])
+    if same || eq_mixed(ia, cm, mp, &g[i], &g[j]) {
+        return true;
+    }
+    match &g[i] {
+        GNode::All(_, l, u, b) => eq_open(pa, fb, store, g, ia, cm, mp, *l, *u, *b, y),
+        _ => false,
+    }
 }
 
 /// Each of `xs` below `y` (`all_by` of `sse.bcheck`).
@@ -923,7 +1038,7 @@ fn all2_sub(n: usize, fa: usize, fb: usize, store: &[Node], ds: &[Decl], g: &[GN
 /// Two nodes, neither a union, the left below the right under the map (`sse.sub_pair`), parts checked
 /// by `bcheck` in `n` steps at fuels `fa` and `fb`.
 fn sub_pair(n: usize, fa: usize, fb: usize, store: &[Node], ds: &[Decl], g: &[GNode], ia: &[(u32, u32, bool)], cands: &[u32], cm: &[Option<u32>], mp: &[usize], nx: &GNode, ny: &GNode) -> bool
-    ensures { result ≡ sse.sub_pair (λ x y. sse.bcheck n fa fb store.now ds.now g.now ia.now cands.now cm.now mp.now x y) (λ x y. sse.eqc fa fb g.now cm.now mp.now x y) store.now ds.now mp.now nx.now ny.now }
+    ensures { result ≡ sse.sub_pair (λ x y. sse.bcheck n fa fb store.now ds.now g.now ia.now cands.now cm.now mp.now x y) (λ x y. sse.eqc fa fb store.now g.now ia.now cm.now mp.now x y) store.now ds.now mp.now nx.now ny.now }
 {
     match nx {
         GNode::BVar(a) => match ny {
@@ -935,7 +1050,7 @@ fn sub_pair(n: usize, fa: usize, fb: usize, store: &[Node], ds: &[Decl], g: &[GN
             _ => false,
         },
         GNode::App(w, xs) => match ny {
-            GNode::App(w2, ys) => (*w == *w2) && eq_args(fa, fb, g, cm, mp, xs, ys),
+            GNode::App(w2, ys) => (*w == *w2) && eq_args(fa, fb, store, g, ia, cm, mp, xs, ys),
             _ => false,
         },
         GNode::GTuple(xs) => match ny {
@@ -947,7 +1062,7 @@ fn sub_pair(n: usize, fa: usize, fb: usize, store: &[Node], ds: &[Decl], g: &[GN
             _ => false,
         },
         GNode::GTypeOf(a) => match ny {
-            GNode::GTypeOf(b) => eqc(fa, fb, g, cm, mp, *a, *b),
+            GNode::GTypeOf(b) => eqc(fa, fb, store, g, ia, cm, mp, *a, *b),
             _ => false,
         },
         _ => false,
@@ -1382,7 +1497,12 @@ fn cparts(f: usize, g: &[GNode], h: u32) -> Vec<u32>
             out
         }
         GNode::App(_, xs) => cparts_args(k, g, xs),
-        GNode::All(_, _, _, b) => cparts(k, g, *b),
+        GNode::All(_, l, _, b) => {
+            let mut out = cparts(k, g, *l);
+            let mut more = cparts(k, g, *b);
+            out.append(&mut more);
+            out
+        }
         _ => none,
     }
 }

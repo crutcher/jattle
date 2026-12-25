@@ -434,18 +434,68 @@ sub_mixed st ds ia cm mp (BVar j) (BVar k) = elim (rleft ia mp k) [
 ]
 sub_mixed st ds ia cm mp nx ny = false
 
--- Equal, where the left node is closed and the right one a right binder that took a closed type.
-abbrev pub eq_mixed : List (Option ℕ) → gstore-GNode → gstore-GNode → Bool
-eq_mixed cm (Closed c) (BVar k) = elim (rclosed cm (BVar k)) [ | some d ↦ eqb c d | none ↦ false ]
-eq_mixed cm nx ny = false
+-- A binder's one type: its closed bounds, where they are one type (#1788).
+abbrev pub one_type : LInfo → Option ℕ
+one_type q = cond (eqb q.0 q.1) (some q.1) none
 
--- Equal under the map, the left read at fuel `fa` and the right at `fb`; `cm` the right binders' closed
--- types.
-abbrev pub eqc : ℕ → ℕ → List gstore-GNode → List (Option ℕ) → List ℕ → ℕ → ℕ → Bool
-eqc zero fb g cm mp x y = false
-eqc (suc fa) zero g cm mp x y = false
-eqc (suc fa) (suc fb) g cm mp x y = elim (get_elem? g x) [
-  | some nx ↦ elim (get_elem? g y) [ | some ny ↦ eq_node (λ x2 y2. eqc fa fb g cm mp x2 y2) mp nx ny || eq_mixed cm nx ny | none ↦ false ]
+-- A left node read as a closed type: a closed node, or a left binder whose bounds are one type.
+abbrev pub lclosed : List LInfo → gstore-GNode → Option ℕ
+lclosed ia (Closed c) = some c
+lclosed ia (BVar i) = elim (get_elem? ia i) [ | some q ↦ one_type q | none ↦ none ]
+lclosed ia n = none
+
+-- A right node read as a closed type: `rclosed`, or a right binder that took a left binder whose bounds
+-- are one type (#1788).
+abbrev pub rclosed_eq : List LInfo → List (Option ℕ) → List ℕ → gstore-GNode → Option ℕ
+rclosed_eq ia cm mp (BVar k) = elim (rclosed cm (BVar k)) [
+  | some d ↦ some d
+  | none ↦ elim (rleft ia mp k) [ | some q ↦ one_type q | none ↦ none ]
+]
+rclosed_eq ia cm mp n = rclosed cm n
+
+-- Equal, where both nodes read as closed types: a closed node, a left binder whose bounds are one type,
+-- a right binder that took a closed type or such a left binder (#1679, #1788).
+abbrev pub eq_mixed : List LInfo → List (Option ℕ) → List ℕ → gstore-GNode → gstore-GNode → Bool
+eq_mixed ia cm mp nx ny = elim (lclosed ia nx) [
+  | some c ↦ elim (rclosed_eq ia cm mp ny) [ | some d ↦ eqb c d | none ↦ false ]
+  | none ↦ false
+]
+
+-- The map under a left binder opened at index 0: each left index below `tot` (the facts' count after
+-- the opening, which no index reaches) moves up by one, and the others map to none.
+abbrev pub lift_map : ℕ → List ℕ → List ℕ
+lift_map tot [] = []
+lift_map tot (p ∷ mp) = cond (ltb 0 p && ltb p tot) (suc p) 0 ∷ lift_map tot mp
+
+-- A left inner ∀ whose bounds are one closed type, in an invariant position (#1788): it is opened, its
+-- binder the left binder at 0 (`lift_map` moves the others up), and its body compared by `R`, given the
+-- facts and the map. Its bounds are read at `fa`, which must not be zero for their values to be the
+-- closed types'. Julia's invariant `AbstractVector{U} where Int64<:U<:Int64` against `AbstractVector{Int64}`
+-- holds both ways, as the binder's one value is `Int64`.
+abbrev pub eq_open_at : (List LInfo → List ℕ → ℕ → Bool) → List Node → List gstore-GNode → List LInfo → List ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+eq_open_at R st g ia mp fa l u b = cond (eqb fa 0) false (elim (closed_of g l) [
+  | some cl ↦ elim (closed_of g u) [
+      | some cu ↦ eqb cl cu && ltb cu (length st) && R ((cl, cu, false) ∷ ia) (lift_map (suc (length ia)) mp) b
+      | none ↦ false
+    ]
+  | none ↦ false
+])
+
+abbrev pub eq_open : (List LInfo → List ℕ → ℕ → Bool) → List Node → List gstore-GNode → List LInfo → List ℕ → ℕ → gstore-GNode → Bool
+eq_open R st g ia mp fa (All x l u b) = eq_open_at R st g ia mp fa l u b
+eq_open R st g ia mp fa n = false
+
+-- Equal under the map, the left read at fuel `fa` and the right at `fb`; `ia` the left binders' facts,
+-- `cm` the right binders' closed types.
+abbrev pub eqc : ℕ → ℕ → List Node → List gstore-GNode → List LInfo → List (Option ℕ) → List ℕ → ℕ → ℕ → Bool
+eqc zero fb st g ia cm mp x y = false
+eqc (suc fa) zero st g ia cm mp x y = false
+eqc (suc fa) (suc fb) st g ia cm mp x y = elim (get_elem? g x) [
+  | some nx ↦ elim (get_elem? g y) [
+      | some ny ↦ eq_node (λ x2 y2. eqc fa fb st g ia cm mp x2 y2) mp nx ny || eq_mixed ia cm mp nx ny
+          || eq_open (λ ia2 mp2 b. eqc fa (suc fb) st g ia2 cm mp2 b y) st g ia mp fa nx
+      | none ↦ false
+    ]
   | none ↦ false
 ]
 
@@ -538,7 +588,7 @@ bcheck (suc n) zero fb st ds g ia cands cm mp x y = false
 bcheck (suc n) (suc fa) zero st ds g ia cands cm mp x y = false
 bcheck (suc n) (suc fa) (suc fb) st ds g ia cands cm mp x y = elim (get_elem? g x) [
   | some nx ↦ elim (get_elem? g y) [
-      | some ny ↦ sub_node (λ fa2 fb2 x2 y2. bcheck n fa2 fb2 st ds g ia cands cm mp x2 y2) (λ x2 y2. eqc fa fb g cm mp x2 y2) st ds ia cm mp fa fb x y nx ny
+      | some ny ↦ sub_node (λ fa2 fb2 x2 y2. bcheck n fa2 fb2 st ds g ia cands cm mp x2 y2) (λ x2 y2. eqc fa fb st g ia cm mp x2 y2) st ds ia cm mp fa fb x y nx ny
           || ropen_node (λ mp2 cm2 y2. bcheck n (suc fa) fb st ds g ia cands cm2 mp2 x y2) st ds g ia cands mp cm fb ny
       | none ↦ false
     ]
@@ -552,7 +602,8 @@ cmap tot cands [] = []
 cmap tot cands (m ∷ mg) = cond (ltb m tot) none (get_elem? cands (m - tot)) ∷ cmap tot cands mg
 
 -- The closed parts of `h`, read at fuel `f`: the closed candidates for the right binders, reached through
--- tuples, unions, `Vararg`s, type parameters and inner ∀s' bodies.
+-- tuples, unions, `Vararg`s, type parameters and inner ∀s' bodies, and an inner ∀'s lower bound (#1788:
+-- the one type of `AbstractVector{U} where Int64<:U<:Int64`).
 abbrev pub arg_parts : (ℕ → List ℕ) → List gstore-GArg → List ℕ
 arg_parts R [] = []
 arg_parts R (GTy x ∷ xs) = R x ++ arg_parts R xs
@@ -564,7 +615,7 @@ cparts_node R (GTuple xs) = cat_map R xs
 cparts_node R (GUnion xs) = cat_map R xs
 cparts_node R (GVararg xs t) = cat_map R xs ++ R t
 cparts_node R (App w xs) = arg_parts R xs
-cparts_node R (All x l u b) = R b
+cparts_node R (All x l u b) = R l ++ R b
 cparts_node R n = []
 
 abbrev pub cparts : ℕ → List gstore-GNode → ℕ → List ℕ
