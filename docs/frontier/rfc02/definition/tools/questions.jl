@@ -149,6 +149,20 @@ function braided()
     UnionAll(T, UnionAll(S, Tuple{members...}))
 end
 
+"The same with types that stand inside others, where one from inside mustn't decide one from outside."
+function nested()
+    T = TypeVar(:T, Union{}, draw(Any[Any, Any, Integer, Vector]))
+    N = TypeVar(:N)
+    some(X, F) = (P = TypeVar(:P, X); UnionAll(P, F{P}))
+    inner = Any[Vector{T}, Vector, Vector{Int64}, Array{T}, Array, Array{Int64}, Array{Int64,N}, Array{T,N}, AbstractArray{T,N}, AbstractVector{T}, Tuple{T}, Tuple{Integer}, Tuple{S} where S,
+        Tuple{Vararg{T}}, NTuple{2,T}, NTuple{N,Int64}, T, Union{T,Int64}, Union{T,Nothing}, Union{T,Int64,Nothing}, Union{Vector{T},Nothing}, Union{Int64,Nothing}, Union{Vector{Int64},Nothing},
+        Any, Real, Nothing, Int64, Pair{T,T}, Pair{S,S} where S, Pair{S,Int64} where S, Pair, Vector{<:Vector}, Vector{Vector}]
+    around = Any[X -> Type{X}, X -> Vector{X}, X -> Ref{X}, X -> some(X, Type), X -> some(X, Vector), X -> some(X, Ref), X -> Tuple{X}, X -> X]
+    members = Any[draw(around)(draw(inner)) for _ in 1:draw(Any[1, 1, 2])]
+    chance(0.15) && push!(members, T)
+    UnionAll(T, UnionAll(N, Tuple{members...}))
+end
+
 const KINDS = Any[DataType, UnionAll, Union, Core.TypeofBottom, Core.TypeEq, Core.TypeEgal]
 const PAIRS = [
     "two signatures of one function" => () -> two_of(some_sigs()),
@@ -163,6 +177,7 @@ const PAIRS = [
     "a type and a form" => () -> (A = small(); B = small(); T = formed(A, B); (something(concrete(T), A), formed(A, B))),
     "a form with its variables filled in, and the form" => () -> (T = formed(small(), small()); (filled(T), T)),
     "two tuples with variables" => () -> (A = braided(); (A, chance(0.2) ? filled(A) : braided())),
+    "two tuples with types inside types" => () -> (nested(), nested()),
     "the type of one type, and kinds of types" => () -> (A = draw(PIECES); (Type{chance(0.5) ? A : formed(A, small())}, Union{draw(KINDS),draw(KINDS)})),
 ]
 
@@ -211,13 +226,19 @@ end
 
 more_specific(@nospecialize(a), @nospecialize(b)) = ccall(:jl_type_morespecific, Cint, (Any, Any), a, b) != 0
 
-"Pairs of signatures that meet, each both ways round. In two thirds neither is inside the other: then rc1's rule is all that decides."
+"Pairs of signatures that meet, each both ways round. In two thirds neither is inside the other: then rc1's rule is all that decides. A part of them, or all
+with ONLY, are tuples made from variables."
 function specific(n)
     found, asked = Tuple[], Set{Set{String}}()
     all_sigs = [(s, sigs) for (_, sigs) in SIGNATURES for s in sigs]        # a function with more methods comes up more often
     for _ in 1:1000n
-        a, sigs = draw(all_sigs)
-        b = draw(sigs)
+        a, b = if ONLY == "" && chance(0.7)
+            s, sigs = draw(all_sigs)
+            s, draw(sigs)
+        else
+            make = occursin("inside", ONLY) || ONLY == "" && chance(0.5) ? nested : braided
+            make(), make()
+        end
         names = Set((string(a), string(b)))
         (length(names) == 1 || names in asked || typeintersect(a, b) === Union{}) && continue
         inside = a <: b || b <: a
@@ -273,7 +294,7 @@ end
 function fitted(n)
     found, asked, left = Tuple[], Set{String}(), Dict(true => cld(3n, 4), false => fld(n, 4))
     for _ in 1:300n
-        sig = braided()
+        sig = chance(0.5) ? braided() : nested()
         types = call(sig)
         types === nothing && continue
         !isempty(types) && chance(0.4) && (types[draw(1:length(types))] = draw(LEAVES))
@@ -302,7 +323,7 @@ function main(n, seed, path)
     foreach(name -> push!(Export.TAKEN, name), ("defs", "subtypes", "specific", "fitted", "a_method"))
     Export.begin_with_the_known()
     below = subtypes(n)
-    more = specific(ONLY == "" ? n : 2)
+    more = specific(n)
     calls, methods_ = choices(ONLY == "" ? n : 1, 40)
     fitting = fitted(ONLY == "" ? cld(n, 2) : n)
     declarations = Export.declarations([]; with_fields = false)

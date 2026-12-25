@@ -100,6 +100,9 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 52. **The types in a C call are worked out when its code is taken in,** in the world of that moment, and refused if C has no such type. The result's type gets the static parameters of the call. Until the last morning neither happened: `Ptr{T}` kept its `T`, and code that a program had just made got `Any`.
 53. **A name that nobody seems to have.** If a module that `Main` uses isn't here whole, the name may be there, so the run ends as unsupported, unless the image says that the name means nothing (`NOWHERE`). Before, only names asked of `Base`'s own modules were treated so.
 54. **Programs that leave** with `exit(n)` are compared too: rc1 runs each in a process of its own, and the status, the output, exit hooks and finalizers have to be the same.
+55. **The rest of rc1's rule for variables in tuples.** On the last morning a new kind of question, two tuples made from the same two variables, showed 6 wrong answers in 100, nearly all of them a no where rc1 says yes. Four things were missing. A tuple with unions on the left is taken apart into tuples without, and each may choose the variables on the right anew. A lower bound counts as something that the variable contains, and if it's abstract, the variable needn't be one concrete type. A variable on the left is one concrete type only if its bound is, or if it stands twice in its tuple. And one that stands in an invariant place anywhere is free of that rule. *Lost:* 217 lines, a third more of `Choice`.
+56. **Where a value shows that rc1's yes is wrong, our answer is no.** rc1 calls `Tuple{T,S} where {T<:Union{Nothing,Int}, S<:T}` a subtype of `Tuple{Union{Int,T}, Union{Nothing,T}} where T`, and `(nothing, 1)` is of the first type and not of the second. It splits the bound of T although T bounds S. *Lost:* "the same answers as rc1", for about 1 in 2,300 pairs of that kind to which rc1 says yes.
+57. **A static parameter has a value only if something forced it,** as in rc1: `f(x::Union{T,S}, y::T) where {T,S}` finds no value for S if T would have done for `x` alone.
 
 ## What became of red team 1's findings
 
@@ -131,7 +134,7 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 - Two repairs of the same day were wrong, and only programs with tasks showed it: `finalize` counted as the collector, and a task's thread number was set nowhere.
 - A slow first run looked like the fault of the checker's threads. Repeated in turn, all settings took the same time.
 - **The toy hid two mistakes.** It hands a new method to rc1's own C code, which writes the worked-out types into the program's code before anybody looks. So nobody saw that our definition had none, until a program about something else stopped with a wrong reason. A stop isn't harmless until one knows why.
-- 24,000 questions about types missed two mistakes that 45,000 found. They were rare forms, such as a tuple of open length beside a variable that counts it.
+- **Questions about types that no longer found anything were the wrong questions.** They came from `Base`'s own signatures and from forms that I had thought of. After 91,500 of them, two wrong answers; after 2,000 of a new kind, 113. What finds nothing any more needs a new shape, not more seeds.
 - Names that clash with library names (`native`, `text`), helper functions that aren't `abbrev` in the library (`xor`), and a `cat` without input that waited for two minutes.
 
 ## Red team 2, the cold reader

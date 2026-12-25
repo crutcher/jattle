@@ -19,7 +19,7 @@ from julia.Types use
     alike, any_free, any_free_val, given, has_ty, kind_of, lower, members, no_repeats, open_ty, pack, put_ty, same_ty, same_val, super_of, union_of,
     upper, var_ref
 from julia.Rows use Choice, Judge, Verdict, fails, holds, in_table, nobody, runs, several, unsettled, unsure
-from julia.Specific use decide, more_specific
+from julia.Specific use apart as have_nothing_common, decide, more_specific
 
 -- A variable that the type on the right binds, and what the comparison found out about it so far.
 pub record Binder : Type 0 where
@@ -27,6 +27,7 @@ pub record Binder : Type 0 where
   pub pin : Option Val  -- the one thing that it can be: it stood where only an equal type will do, as in `Vector{T}`
   pub contains : List Ty  -- what it has to contain: it stood where a subtype will do, as in `Tuple{T}`
   pub above : List Ty  -- and what a variable that it bounds has turned out to be
+  pub within : List Ty  -- what it has to lie below, as T in `Vector{Union{T, Int}}`, which has to equal another type
   pub fixed : Bool  -- somewhere under its `where` it stands in an invariant place, used or not. Then the diagonal rule says nothing about it
   pub sure : Bool  -- something that had to be so said one of these. Else a method finds no value for it
   pub maybe : List (Ty × List Ty)  -- or a later member of a `Union` said it, for this type: then it had to be so if none of these earlier ones will do
@@ -93,7 +94,7 @@ abbrev mutual
 
 -- the variable of `t where v`, before anything is known
 abbrev pub unknown : Var → Ty → Binder
-unknown v t = record { name = v; pin = none; contains = []; above = []; fixed = tight (var_ref v) t; sure = false; maybe = [] }
+unknown v t = record { name = v; pin = none; contains = []; above = []; within = []; fixed = tight (var_ref v) t; sure = false; maybe = [] }
 
 abbrev pub found : Ref → List Binder → Option Binder
 found r [] = none
@@ -238,7 +239,7 @@ abbrev mutual
   loose r (var v) = cond (same_ref r (var_ref v)) 1 0
   loose r (named n ps) = cond (eqb n K.Tuple′) (looses r ps) 0
   loose r (union a b) = max (loose r a) (loose r b)
-  loose r (every v t) = loose r t
+  loose r (every (tvar q x lo hi) t) = max (loose r hi) (loose r t)  -- a bound is a place of its own
   loose r (vararg t) = 2 * loose r t
   loose r (varargs t n) = 2 * loose r t
   loose r _ = 0
@@ -306,11 +307,8 @@ abbrev pub crooked : Defs → Binder → Bool
 crooked D b = elim b.pin [ some v ↦ false | none ↦ elim (contained D b) [ some ts ↦ false | none ↦ true ] ]
 
 -- What it turned out to be. None: nothing was asked of it.
-abbrev pub meant : Defs → Binder → Option Val
-meant D b = elim b.pin [
-    some v ↦ some v
-  | none ↦ elim (join (or_else (contained D b) []) b.above) [ [] ↦ none | t ∷ ts ↦ some (typ (union_of (no_repeats (t ∷ ts)))) ]
-  ]
+abbrev pub meant : Binder → Option Val
+meant b = elim b.pin [ some v ↦ some v | none ↦ elim (join b.contains b.above) [ [] ↦ none | t ∷ ts ↦ some (typ (union_of (no_repeats (t ∷ ts)))) ] ]
 
 -- Does what is new about a variable go with its bound? If other variables of ours stand in there, it may.
 abbrev pub news_fit : Ask → List Binder → List Binder → Bool
@@ -347,10 +345,14 @@ is_sure J e b = b.sure || had_to b.maybe
 -- bound that is another type there are several that would do, and the method finds none.
 abbrev pub given_as : Ask → Defs → List Binder → Binder → Option Val
 given_as J D e b = elim b.pin [ some v ↦ cond (is_sure J e b) (some v) none | none ↦ cond (is_sure J e b) (elim (as_told (join (or_else (contained D b) []) b.above)) [
-    [] ↦ none
+    [] ↦ below_all b.within
   | t ∷ ts ↦ one_of (typ (union_of (no_repeats (t ∷ ts))))
-  ]) none ]
+  ]) (below_all b.within) ]
   where
+    -- nothing but `Union{}` lies below two concrete types
+    below_all : List Ty → Option Val
+    below_all (t ∷ u ∷ us) = cond (leaf D t && leaf D u && not (same_ty t u)) (some (typ bottom)) (below_all (u ∷ us))
+    below_all us = none
     as_told : List Ty → List Ty
     as_told ts = cond (leb 2 (len b.contains) && not b.fixed || eqb (len b.contains) 1 && eqb (len b.above) 0) (each as_kind ts) ts
     one_of : Val → Option Val
@@ -385,7 +387,11 @@ below_bound J e t (var w) = elim (found (var_ref w) e) [
     ]
   | none ↦ J.below e t (var w)
   ]
-below_bound J e t u = cond (is_any u) (yes e) (each_way (aside e) (J.below e t u))
+below_bound J e t u = cond (is_any u) (yes e) (each_one e (members t []))
+  where
+    each_one : List Binder → List Ty → Answer
+    each_one e [] = yes e
+    each_one e (t ∷ ts) = and_then (each_way (aside e) (J.below e t u)) (λ e'. each_one e' ts)
 
 -- What stands in an invariant place, as T in `Vector{T}`, is one type. If its bound mentions an N from outside, as in `T<:NTuple{N, Int}`, then an open
 -- length doesn't fit it.
@@ -393,16 +399,81 @@ abbrev pub either : Answer → Answer → Answer
 either (way e others) b = way e others
 either a b = or_try a b
 
--- Between the bounds, as rc1 asks it: what's below the lower one needs no look at the upper one, and the other way round.
+-- does something that we know about our variables mention this one?
+abbrev pub is_noted : List Binder → Ref → Bool
+is_noted [] r = false
+is_noted (b ∷ e) r = noted_in b.contains || noted_in b.above || noted_in b.within || in_pin b.pin || is_noted e r
+  where
+    noted_in : List Ty → Bool
+    noted_in [] = false
+    noted_in (t ∷ ts) = any_free (same_ref r) [] t || noted_in ts
+    in_pin : Option Val → Bool
+    in_pin none = false
+    in_pin (some v) = any_free_val (same_ref r) [] v
+
+-- What stands in an invariant place is one type, as `Vector` in `Type{Vector}`. If it's a `where` itself, that variable has all its values at once, and
+-- none of ours from outside can depend on it: `Type{Vector}` isn't below `Type{<:Vector{S}} where S`. Ours can only contain all that it can be.
+abbrev pub whole : (Ref → Bool) → Ty → Option Ty
+whole inner (var (tvar r x lo hi)) = cond (inner r) (whole inner hi) (some (var (tvar r x lo hi)))
+whole inner t = cond (any_free inner [] t) none (some t)
+
+abbrev pub wholes : (Ref → Bool) → List Ty → Option (List Ty)
+wholes inner [] = some []
+wholes inner (t ∷ ts) = elim (whole inner t) [ none ↦ none | some u ↦ elim (wholes inner ts) [ none ↦ none | some us ↦ some (u ∷ us) ] ]
+
+abbrev pub none_depends : (Ref → Bool) → List Binder → Option (List Binder)
+none_depends inner [] = some []
+none_depends inner (b ∷ e) = cond (elim b.pin [ some v ↦ any_free_val inner [] v | none ↦ any_free inner [] (union_of b.within) ]) none
+  (elim (wholes inner b.contains) [
+      none ↦ none
+    | some ts ↦ elim (wholes inner b.above) [
+        none ↦ none
+      | some us ↦ elim (none_depends inner e) [ none ↦ none | some e' ↦ some (record b { contains = ts; above = us } ∷ e') ]
+      ]
+    ])
+
+-- is it in there, or in the bounds of a variable in there?
+abbrev mutual
+  pub reaches : Ref → Ty → Bool
+  reaches r (var (tvar q x lo hi)) = same_ref r q || reaches r lo || reaches r hi
+  reaches r (named n ps) = reaches_one r ps
+  reaches r (union a b) = reaches r a || reaches r b
+  reaches r (every (tvar q x lo hi) t) = reaches r lo || reaches r hi || reaches r t
+  reaches r (vararg t) = reaches r t
+  reaches r (varargs t n) = reaches r t || reaches_val r n
+  reaches r (type v) = reaches_val r v
+  reaches r (only v) = reaches_val r v
+  reaches r bottom = false
+
+  pub reaches_one : Ref → Vals → Bool
+  reaches_one r (more v vs) = reaches_val r v || reaches_one r vs
+  reaches_one r (gap vs) = reaches_one r vs
+  reaches_one r empty = false
+
+  pub reaches_val : Ref → Val → Bool
+  reaches_val r (typ t) = reaches r t
+  reaches_val r v = false
+
+-- the ways in which none depends on a variable that came up inside `t`
+abbrev pub from_outside : List Binder → Ty → Answer → Answer
+from_outside e t (way e' others) = elim (none_depends (λ r. not (is_bound e r || is_noted e r || reaches r t)) e') [
+    none ↦ from_outside e t others
+  | some e2 ↦ way e2 (from_outside e t others)
+  ]
+from_outside e t a = a
+
+-- Between the bounds, as rc1 asks it: what is the lower one needs no look at the upper one, and the other way round.
 abbrev pub up_to_bounds : Ask → List Binder → Ty → Var → Answer
-up_to_bounds J e t v = cond (is_bottom (lower v)) (below_bound J e t (upper v)) (either (below_bound J e t (lower v)) (below_bound J e t (upper v)))
+up_to_bounds J e t v = cond (same_ty t (lower v)) (yes e) (below_bound J e t (upper v))
 
 abbrev pub in_bounds : Ask → List Binder → Binder → Val → Answer
 in_bounds J e b (typ t) = let v = b.name in each_way (sure_if (is_sure J (b ∷ e) b) e) (elim b.pin [
-    some x ↦ and_then (up_to_bounds J e t v) (λ e'. cond (not (eqb (open_lengths e) (open_lengths e'))) no
-      (cond (is_bottom (lower v)) (yes e')
-        (cond (mentions e' (lower v) || mentions e' (upper v)) (can't_tell "a lower bound with a variable in it")
-          (either (apart e' (J.below [] (lower v) t)) (apart e' (J.below [] (upper v) t))))))
+    some x ↦ and_then (from_outside e t (up_to_bounds J e t v)) (λ e'. cond (not (eqb (open_lengths e) (open_lengths e'))) no
+      (cond (is_bottom (lower v) || same_ty t (upper v)) (yes e')
+        (cond (mentions e' (lower v)) (elim (lower v) [
+            var w ↦ yes (changed (var_ref w) (λ c. record c { within = t ∷ c.within }) e')
+          | _ ↦ can't_tell "a lower bound with a variable in it"
+          ]) (apart e' (J.below [] (lower v) t)))))
   | none ↦ all_up_to e (members t [])
   ])
   where
@@ -411,10 +482,22 @@ in_bounds J e b (typ t) = let v = b.name in each_way (sure_if (is_sure J (b ∷ 
     all_up_to e (u ∷ us) = and_then (up_to_bounds J e u b.name) (λ e'. all_up_to e' us)
 in_bounds J e b x = cond (is_any (upper b.name)) (yes e) no
 
+-- Is what it turned out to be, or could least be, below all that it has to lie below?
+abbrev pub stays_within : Ask → Binder → List Ty → Answer
+stays_within J b [] = yes []
+stays_within J b (u ∷ us) = if_so (elim (or_else (meant b) (typ (lower b.name))) [ typ t ↦ J.below [] t u | _ ↦ no ]) (stays_within J b us)
+
+-- If only the kinds of its types are one type, that has to fit its bound too
+abbrev pub kinds_fit : Ask → Defs → Binder → Answer
+kinds_fit J D b = elim (contained D b) [
+    some ts ↦ elim ts [ t ∷ others ↦ cond (elim b.pin [ some v ↦ true | none ↦ false ] || open_ty [] (upper b.name) || all_same t b.contains) (yes []) (J.below [] t (upper b.name)) | [] ↦ yes [] ]
+  | none ↦ yes []
+  ]
+
 abbrev pub closing : Ask → Defs → List Binder → Answer
 closing J D [] = no
-closing J D (b ∷ e) = if_so (fits_pin J b.pin (join b.contains b.above)) (cond (crooked D b) no
-  (elim (meant D b) [ none ↦ yes e | some v ↦ in_bounds J e b v ]))
+closing J D (b ∷ e) = if_so (fits_pin J b.pin (join b.contains b.above)) (if_so (stays_within J b b.within) (cond (crooked D b) no
+  (if_so (kinds_fit J D b) (elim (meant b) [ none ↦ yes e | some v ↦ in_bounds J e b v ]))))
 
 -- ---- Below
 
@@ -473,17 +556,6 @@ below_named J D e n ps m qs = cond (eqb m K.Tuple′)
 -- Each `where` on the left stands for a type of its own, also if the same one stands there twice, as in `Tuple{Vector, Vector}`, or on the right too,
 -- when one side was made from the other. So its variable gets a new name, one that no variable of ours has been compared with. No object is called
 -- so: a variable makes none.
-abbrev pub is_noted : List Binder → Ref → Bool
-is_noted [] r = false
-is_noted (b ∷ e) r = noted_in b.contains || noted_in b.above || in_pin b.pin || is_noted e r
-  where
-    noted_in : List Ty → Bool
-    noted_in [] = false
-    noted_in (t ∷ ts) = any_free (same_ref r) [] t || noted_in ts
-    in_pin : Option Val → Bool
-    in_pin none = false
-    in_pin (some v) = any_free_val (same_ref r) [] v
-
 abbrev pub new_name : ℕ → (Ref → Bool) → Ref → Option Ref
 new_name zero taken r = none
 new_name (suc n) taken r = cond (taken r) (new_name n taken (made r (elim r [ made q k ↦ k | _ ↦ 0 ]))) (some r)
@@ -654,22 +726,40 @@ below_by J D e a b = no
 
 -- ---- Equal, for a parameter on the right with variables of ours in it
 
--- `ps` without the first type that equals `t`; none if there's none
-abbrev pub without : Ask → Ty → List Ty → Option (List Ty)
-without J t [] = none
-without J t (p ∷ ps) = elim (same_param J (typ p) (typ t)) [
-    way _ _ ↦ some ps
-  | _ ↦ elim (without J t ps) [ some qs ↦ some (p ∷ qs) | none ↦ none ]
+abbrev pub verdict : Answer → Verdict
+verdict (way e others) = holds
+verdict no = fails
+verdict (unclear why) = unsure why
+
+-- What each variable is so far, for a type that isn't a variable itself: what it was pinned to, or the one thing that it contains
+abbrev pub is_now : Binder → Option Val
+is_now b = elim b.pin [
+    some v ↦ cond (same_val v ANY_LENGTH) none (some v)
+  | none ↦ elim (meant b) [ some v ↦ elim v [ typ t ↦ elim t [ union s s' ↦ none | u ↦ some (typ u) ] | _ ↦ none ] | none ↦ none ]
   ]
 
-abbrev pub without_all : Ask → List Ty → List Ty → Option (List Ty)
-without_all J [] ps = some ps
-without_all J (t ∷ ts) ps = elim (without J t ps) [ some qs ↦ without_all J ts qs | none ↦ none ]
+abbrev pub as_now : List Binder → List (Ref × Val)
+as_now [] = []
+as_now (b ∷ e) = elim (is_now b) [ some v ↦ (var_ref b.name, v) ∷ as_now e | none ↦ as_now e ]
 
--- `Union{T, X}`, where only T mentions variables of ours: X's members have to be there, and T is the rest
-abbrev pub equal_union : Ask → List Binder → Ty → List Ty × List Ty → Answer
-equal_union J e p (t ∷ [], shut) = elim (without_all J shut (members p [])) [ some rest ↦ J.equal e (typ (union_of rest)) (typ t) | none ↦ no ]
-equal_union J e p _ = can't_tell "a union with several open members as a parameter"
+-- and it has to stay that way
+abbrev pub held : Ty → List Binder → List Binder
+held t [] = []
+held t (b ∷ e) = cond (any_free (same_ref (var_ref b.name)) [] t)
+  (elim (is_now b) [ some v ↦ elim v [ typ u ↦ record b { within = u ∷ b.within } | _ ↦ b ] | none ↦ b ] ∷ held t e)
+  (b ∷ held t e)
+
+-- `Union{T, X}` equals `p` if `p` is below it, and each of its members below `p`: so T has to lie within `p`
+abbrev pub both_ways : Ask → Defs → List Binder → Ty → Ty → Answer
+both_ways J D e p q = and_then (from_outside e p (J.below e p q)) (under (members q []))
+  where
+    under : List Ty → List Binder → Answer
+    under [] e' = yes e'
+    under (t ∷ ts) e' = cond (not (mentions e' t)) (if_so (J.below [] t p) (under ts e')) (elim t [
+        var v ↦ under ts (changed (var_ref v) (λ c. record c { within = p ∷ c.within }) e')
+      | other ↦ let u = put_ty (as_now e') other in cond (not (mentions e' u)) (if_so (J.below [] u p) (under ts (held other e')))
+          (cond (have_nothing_common D (λ a b. verdict (J.below [] a b)) 60 u p) no (can't_tell "whether an open member of a union lies below a type"))
+      ])
 
 abbrev pub popped : List Binder → List Binder
 popped [] = []
@@ -678,17 +768,19 @@ popped (b ∷ e) = e
 -- a `where` inside a parameter: the same, up to its variable's name
 abbrev pub equal_every : Ask → List Binder → Var → Ty → Var → Ty → Answer
 equal_every J e v p w q =
-  and_then (J.equal (record { name = w; pin = some (typ (var v)); contains = []; above = []; fixed = true; sure = true; maybe = [] } ∷ e) (typ p) (typ q))
+  and_then (J.equal (record { name = w; pin = some (typ (var v)); contains = []; above = []; within = []; fixed = true; sure = true; maybe = [] } ∷ e) (typ p) (typ q))
     (λ e1. and_then (J.equal (popped e1) (typ (upper v)) (typ (upper w))) (λ e2. J.equal e2 (typ (lower v)) (typ (lower w))))
 
-abbrev pub equal_open : Ask → List Binder → Ty → Ty → Answer
-equal_open J e (var v) q = no
-equal_open J e (named n ps) (named m qs) = cond (eqb n m) (all_equal J e (given ps) (given qs)) no
-equal_open J e (type x) (type y) = J.equal e x y
-equal_open J e (only x) (only y) = J.equal e x y
-equal_open J e p (union a b) = equal_union J e p (split e (members (union a b) []))
-equal_open J e (every v p) (every w q) = equal_every J e v p w q
-equal_open J e p q = no
+abbrev pub equal_open : Ask → Defs → List Binder → Ty → Ty → Answer
+equal_open J D e (named n ps) (named m qs) = cond (eqb n m) (all_equal J e (given ps) (given qs)) no
+equal_open J D e (type x) (type y) = J.equal e x y
+equal_open J D e (only x) (only y) = J.equal e x y
+-- two unions are first compared member by member
+equal_open J D e (union a a') (union b b') = or_try (and_then (J.equal e (typ a) (typ b)) (λ e'. J.equal e' (typ a') (typ b'))) (both_ways J D e (union a a') (union b b'))
+equal_open J D e p (union b b') = both_ways J D e p (union b b')
+equal_open J D e (every v p) (every w q) = equal_every J e v p w q
+equal_open J D e (every v p) (named m qs) = both_ways J D e (every v p) (named m qs)
+equal_open J D e p q = no
 
 abbrev pub equal_var : Ask → List Binder → Val → Var → Answer
 equal_var J e p v = elim (found (var_ref v) e) [
@@ -696,10 +788,10 @@ equal_var J e p v = elim (found (var_ref v) e) [
   | some b ↦ elim b.pin [ none ↦ yes (changed (var_ref v) (λ c. record c { pin = some p; sure = true }) e) | some x ↦ apart e (same_param J x p) ]
   ]
 
-abbrev pub equal_by : Ask → List Binder → Val → Val → Answer
-equal_by J e p (typ (var v)) = equal_var J e p v
-equal_by J e p q = cond (same_val p q) (yes e) (cond (mentions_val e q)
-  (elim p [ typ s ↦ elim q [ typ t ↦ equal_open J e s t | _ ↦ no ] | _ ↦ no ])
+abbrev pub equal_by : Ask → Defs → List Binder → Val → Val → Answer
+equal_by J D e p (typ (var v)) = equal_var J e p v
+equal_by J D e p q = cond (same_val p q) (yes e) (cond (mentions_val e q)
+  (elim p [ typ s ↦ elim q [ typ t ↦ equal_open J D e s t | _ ↦ no ] | _ ↦ no ])
   (apart e (same_param J p q)))
 
 -- ---- Both, with a bound on how deep one question leads into others
@@ -708,13 +800,8 @@ abbrev pub ask : ℕ → Defs → Ask
 ask zero D = record { below = λ e a b. can't_tell "types nested too deeply"; equal = λ e p q. can't_tell "types nested too deeply" }
 ask (suc n) D = record {
   below = λ e a b. cond (is_any b) (yes e) (cond (same_ty a b && not (mentions e b)) (yes e) (below_by (ask n D) D e a b));
-  equal = λ e p q. equal_by (ask n D) e p q;
+  equal = λ e p q. equal_by (ask n D) D e p q;
 }
-
-abbrev pub verdict : Answer → Verdict
-verdict (way e others) = holds
-verdict no = fails
-verdict (unclear why) = unsure why
 
 abbrev pub PATIENCE : ℕ
 PATIENCE = 60

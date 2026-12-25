@@ -159,3 +159,27 @@ t098() = Tuple{T, Union{Task, S}} where {T, S<:T} <: Tuple{T, Union{Task, T}} wh
 p99(x::Union{T,S}, y::Type{T}) where {T,S} = (@isdefined(S), T)
 t099() = p99(0x1, Int), p99(1, Int), hasmethod(p99, Tuple{Int,DataType})
 t100() = (nothing, 1) isa (Tuple{T, S} where {T<:Union{Nothing, Int}, S<:T}), (nothing, 1) isa (Tuple{Union{Int, T}, Union{Nothing, T}} where T)
+# ---- a type inside another type, where nothing from inside may decide a variable from outside
+p101(::Type{<:Vector{S}}) where S = @isdefined(S)
+t101() = Type{Vector} <: (Type{<:Vector{S}} where S), Vector{Vector} <: (Vector{<:Vector{S}} where S), Type{Array{Int}} <: (Type{<:AbstractArray{T,n}} where {T,n}), (Type{Array{T,1}} where T) <: (Type{<:AbstractArray{T,n}} where {T,n}), Union{Type{Array}, Type{Vector{Int}}} <: (Type{<:AbstractArray{T,n}} where {T,n}), Tuple{Type{Tuple{S} where S}} <: (Tuple{Type{Tuple{T}}} where T)
+t102() = hasmethod(p101, Tuple{Type{Vector}}), hasmethod(p101, Tuple{Type{Vector{Int}}}), p101(Vector{Int})
+# ---- a union with variables in it, where only an equal type will do
+t103() = Vector{Any} <: (Vector{Union{Missing, T}} where T), Vector{Missing} <: (Vector{Union{Missing, T}} where T), Vector{Int} <: (Vector{Union{Missing, T}} where T), Vector{Any} <: (Vector{Union{Int, T}} where T<:Integer), Vector{Integer} <: (Vector{Union{Int, T}} where T), Vector{Real} <: (Vector{Union{Int, T, S}} where {T, S}), Vector{Nothing} <: (Vector{Union{Int, T, S}} where {T, S}), Vector{Union{Int,Float64}} <: (Vector{Union{T,S}} where {T<:Integer,S<:Integer})
+t104() = Vector{Union{Nothing,Vector{Int}}} <: (Vector{Union{Nothing, Vector{T}}} where T), Vector{Union{Nothing,Vector{Int},Vector{Any}}} <: (Vector{Union{Nothing, Vector{T}}} where T), Vector{Union{Vector{Int},Vector{Any}}} <: (Vector{Union{Vector{T}, Vector{S}}} where {T,S}), Vector{Union{Missing, Array}} <: (Vector{Union{Missing, Array{T}}} where T), (Vector{Union{P,Int}} where P) <: (Vector{Union{Int,Nothing,T}} where T), (Vector{P} where P>:Int) <: (Vector{Union{Int,T}} where T)
+p105(::Type{Union{Int, T}}, ::T) where T = T
+t105() = p105(Any, :a), p105(Union{Int,Nothing}, nothing), p105(Union{Int,Nothing}, 1), p105(Union{Int,Symbol,Nothing}, :a)
+p106(::AbstractArray{Union{Missing, T}}) where T = @isdefined(T) ? T : :none
+t106() = p106(Any[1]), p106(Union{Missing,Int}[1]), p106(Union{Missing,Int,Symbol}[1]), p106(Missing[missing]), p106(Union{Missing, Array{Int}}[]), hasmethod(p106, Tuple{Vector{Int}})
+p107(::Vector{Union{T, S}}, ::S) where {T,S} = @isdefined(T) ? T : :none, @isdefined(S) ? S : :none
+t107() = p107(Any[], 1), p107(Int[], 1), p107(Union{Int,Symbol}[], 1), p107(Union{Int,Symbol,Nothing}[], 1), hasmethod(p107, Tuple{Vector{Int},Symbol})
+p108(::Type{Union{T, Missing}}, ::Type{Union{T, Nothing}}) where T = T
+t108() = p108(Union{Int,Missing}, Union{Int,Nothing}), p108(Missing, Nothing), p108(Any, Any), hasmethod(p108, Tuple{Type{Union{Int,Missing}},Type{Union{Symbol,Nothing}}})
+p109(x::S, y::S) where {T, S<:Union{Task,T}} = @isdefined(T) ? T : :none, S
+t109() = p109(Tuple, Tuple{Int64}), p109(Tuple, Tuple), p109(1, 2)
+# ---- a lower bound, also one that isn't below the upper one or is a variable itself
+t110() = Tuple{Int64} <: (Tuple{T} where Integer<:T<:Vector), Tuple{Int64} <: (Tuple{T} where Integer<:T<:Int64), Tuple{Integer} <: (Tuple{T} where Integer<:T<:Union{Nothing,Int64}), Tuple{UInt8} <: (Tuple{T} where Integer<:T<:Union{Nothing,Int64}), Tuple{Vector} <: (Tuple{T} where Integer<:T<:Vector), Vector{Int64} <: (Vector{T} where Integer<:T<:Union{Nothing,Int64}), Vector{Integer} <: (Vector{T} where Integer<:T<:Union{Nothing,Int64}), Vector{Vector} <: (Vector{T} where Integer<:T<:Vector)
+t111() = Tuple{Int64} <: (Tuple{T} where {S, T>:S}), Vector{Int64} <: (Vector{T} where {S, T>:S}), Tuple{Vector{Int64},Vector{Integer}} <: (Tuple{Vector{T},Vector{S}} where {S, T>:S}), Tuple{Vector{Integer},Vector{Int64}} <: (Tuple{Vector{T},Vector{S}} where {S, T>:S})
+# ---- a counted tail against an open one: which signature is the more specific
+p112(x::Int64, y::T, z::Vararg{T,2}) where T = 1
+p112(x::T, y::T...) where T = 2
+t112() = p112(1, 2, 3, 4), p112(1, 2, 3), p112(1, :a, :b, :c), p112(:a, :b, :c, :d)
