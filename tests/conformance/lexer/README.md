@@ -3,13 +3,13 @@
 Runs the proved lexer ([`lexer::lexer::tokenize`](../../../crates/verne/lexer)) on standard input and writes
 its tokens. The spec tools use it in place of evaluating the lexer's spec with `antt`:
 [`tools/typescript/src/spec_lex.ts --binary`](../../../tools/typescript/src/spec_lex.ts) for large fuzzing runs against Julia's
-lexer, and [`tools/python/spec_parse.py`](../../../tools/python/spec_parse.py) for the tokens it parses. The
+lexer, and [`tools/typescript/src/spec_parse.ts`](../../../tools/typescript/src/spec_parse.ts) for the tokens it parses. The
 lexer is proved to give what its spec gives; this driver is unproved because it only reads and
 writes, through [`driver`](../../driver).
 
 The package also holds [`julia_names.py`](julia_names.py), Julia's name for each of Verne's token
-kinds and tree heads (`HEAD_NAMES`), which `spec_parse.py` and `crates/verne/syntax/matchers/names.py` import
-(`tools/typescript/lib/julia_names.ts` is its TypeScript copy, for `classes.ts` and `spec_lex.ts`, kept the same by a test). [`check/`](check) is the lexer's conformance test on the
+kinds and tree heads (`HEAD_NAMES`), which `crates/verne/syntax/matchers/names.py` imports
+(`tools/typescript/lib/julia_names.ts` is its TypeScript copy, for `classes.ts`, `spec_lex.ts` and `spec_parse.ts`, kept the same by a test). [`check/`](check) is the lexer's conformance test on the
 corpus, a crate of its own.
 
 ## Running it

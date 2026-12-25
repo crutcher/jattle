@@ -41,7 +41,7 @@ export function cases(): Case[] {
       file: "0002-prime-after-closing-delimiter.md",
       issue: 47,
       what: "A `'` after a closing quote opens a character, swallowing the code after it",
-      places: ["tools/typescript/src/spec_lex.ts", "tools/python/spec_parse.py", "tools/python/difftest_gens/cli.py", "tests/conformance/fixed/README.md", `${lexer}/README.md`],
+      places: ["tools/typescript/src/spec_lex.ts", "tools/typescript/src/spec_parse.ts", "tools/python/difftest_gens/cli.py", "tests/conformance/fixed/README.md", `${lexer}/README.md`],
     },
     {
       n: "0003",

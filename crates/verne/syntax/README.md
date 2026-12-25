@@ -79,7 +79,7 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   `m.model src tokens result ≡ spec.parse_all depth src tokens`, given
   `m.total tokens ≤ length src`; each stream and parse function is proved equal to its namesake.
   `bazel build //crates/verne/syntax` is the verdict.
-- **The spec against Julia:** [`tools/python/spec_parse.py`](../../../tools/python/spec_parse.py) evaluates the spec
+- **The spec against Julia:** [`tools/typescript/src/spec_parse.ts`](../../../tools/typescript/src/spec_parse.ts) evaluates the spec
   with AnTT (after [`tools/shell/spec_check.sh`](../../../tools/shell/spec_check.sh)), on tokens from the proved
   lexer, and compares trees and diagnostics (through `validate`) with Julia: on the parse corpus
   (`--corpus`), on texts, and on random texts (`--fuzz`).
@@ -120,7 +120,7 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
 - **`parse_all` requires tokens that cover no more than the source.** Pass `tokenize(src)` of the
   same `src`.
 - **`depth` is a nesting limit, not fuel for the whole parse.** Past it the parser stops with
-  "expression is nested too deeply for the parser". The tests and `spec_parse.py` use 2000
+  "expression is nested too deeply for the parser". The tests and `spec_parse.ts` use 2000
   (`syntax_matchers::tree::DEPTH`).
 - **The diagnostics are before `validate_tokens`:** no messages for error tokens, and a bad escape
   or a long character is a plain `String` or `Char` (#70, #92).
