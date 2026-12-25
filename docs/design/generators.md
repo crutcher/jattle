@@ -60,6 +60,15 @@ Julia 1.14 has no interchange format for its AST or IR:
      - A prefix call and juxtaposition bind looser than `^` (`-x ^ 2`, `4y ^ 2`).
      - `+`, `*` and `:` chain (`(call-i a + b c)`), so a chain's own left operand is bracketed.
      - A comparison's operand that is a comparison is bracketed, or it would chain.
+   - **Every tree prints to source that reads back as it, or raises `PrintError`:**
+     - A head with more or fewer children than it has in Julia is refused, and so is a leaf that
+       isn't spelled as Julia shows it (`1.50`, `-0`, `µ`).
+     - `=>` binds just above assignment: `a => b < c` is `a => (b < c)`, and `if a => b` an error.
+     - `$x` is `$(x)` before text that could join the name. A string on the line before a statement
+       documents it, so a blank line follows it.
+     - `a <: b` is `(<: a b)` and `<:a` is `<:-pre`, so `(call-i a <: b)` is refused.
+     - A `return`, `break`, `local` or `global` that is an operand is bracketed, and so is the base of
+       `[…]` or `{…}` unless it binds as an atom.
    - **Hazards in the text:** a range in a `?` branch must be bracketed (`a ? (x : y) : b`).
      Unspaced operators can lex as one (`a--b`). An operand that starts with `(` after a prefix
      operator reads as a call (`!(2,) ^ y`).
