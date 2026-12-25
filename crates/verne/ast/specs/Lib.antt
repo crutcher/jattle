@@ -13,16 +13,16 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from native.Bool use eqb, leb
 from native.List use drop, length, take, get_elem?
 from Rattle.syntax.types use tree-Head as Head, tree-Node as Node, Call, Dotcall, Macrocall, Ref, Curly, Tuple, Vect, Braces, Parens, Tombstone, Token as HeadToken, Parameters, Block, Iteration, OpEq, DotsIdentifier
-from Rattle.syntax.types use Juxtapose, Comparison, DotOpEq, MacroName, StrMacroName, CmdMacroName, Importpath
+from Rattle.syntax.types use Juxtapose, Comparison, DotOpEq, MacroName, StrMacroName, CmdMacroName, Importpath, Splat, Placeholder
 from Rattle.syntax.types use Error as ErrorHead
 from Rattle.normalize.specs use symbol_of
 from Rattle.lexer.specs.Lex use same as same_text
 from text.TextBytes use bytes
 from Rattle.lexer.types use String as StringKind, CmdString, Char as CharKind
-from Rattle.syntax.types use StringLit, CharLit
+from Rattle.syntax.types use StringLit, CharLit, Cmdstring
 from Rattle.syntax.specs.Validate use string_value, char_value
 from Rattle.lexer.types use Integer, HexInt, OctInt, BinInt, Float, Float32, BoolLiteral, Eq, Question, KwIf, KwElseif, KwFor, KwLet, KwIn, ColonColon, KwFunction, KwStruct
-from Rattle.lexer.types use Dot, Prime, KwDo, Arrow, KwVar, KwModule, KwLocal, KwGlobal, KwConst, KwWhere, KwQuote
+from Rattle.lexer.types use Dot, Prime, KwDo, Arrow, KwVar, KwModule, KwLocal, KwGlobal, KwConst, KwWhere, KwQuote, KwTry, KwCatch, KwElse, KwFinally
 from Rattle.syntax.specs.Literal use IntLiteral, int_literal
 from Rattle.syntax.specs.Validate use Scaled, scaled, kind_of, sign_width, minus
 from Rattle.syntax.specs.Stream use same, is_trivia
@@ -86,6 +86,14 @@ pub data Rule : Type 0 where
   r_importpath : Rule
   -- `where {T, S}`: the braces spliced.
   r_where : Rule
+  -- `x -> body`: a lone argument out of its tuple, and the body in a block.
+  r_arrow : Rule
+  -- The long form of `function`: `function (xs...)`'s signature is `(... xs)`.
+  r_function : Rule
+  -- `catch` with no variable has `false` for it.
+  r_catch : Rule
+  -- `try`: its clauses as Julia's `Expr(:try, body, var, catch, [finally], [else])`.
+  r_try : Rule
   -- `..` or `...` as a name.
   r_dots : Rule
   -- `f(x) = body`.
@@ -380,6 +388,16 @@ args_rule n sp args = let r = row_of n in node n.head sp (reorder r.params_at (f
 -- A call, `dotcall` or `macrocall`, from its arguments in source order: fixed by its row, an operator's
 -- operand first, a postfix `'` the head `'`, a `do` block taken off, the `parameters` placed, the
 -- head's rewrite, and the `do` put around it.
+-- A custom command macro's string, `c` in ``c`a` ``: its `cmdstring`, which is Julia's `@cmd` call,
+-- is the string it holds (`_node_to_expr`'s fixup, when the first child is a `CmdMacroName`).
+abbrev pub uncmd : Expr → Expr
+uncmd (app (head h hs) x) = cond (same_head h Cmdstring) x (app (head h hs) x)
+uncmd e = e
+
+abbrev pub cmd_fix : Node → List Expr → List Expr
+cmd_fix c (a ∷ b ∷ rest) = cond (same_head c.head CmdMacroName) (a ∷ uncmd b ∷ rest) (a ∷ b ∷ rest)
+cmd_fix c args = args
+
 abbrev pub call_rule : Node → Span → List Expr → Expr
 call_rule n sp args =
     let r = row_of n in
@@ -459,16 +477,102 @@ abbrev pub where_expr : Node → Span → List Expr → Expr
 where_expr n sp (a ∷ b ∷ []) = cond (has_head Braces b) (node n.head sp (a ∷ reorder 2 (spine b).1)) (node n.head sp (a ∷ b ∷ []))
 where_expr n sp args = node n.head sp args
 
--- ---- M5's heads (#332), as JuliaSyntax's `_node_to_expr` rewrites them
+-- Whether a tuple was in parentheses, and whether it had a trailing comma: its flags' bits 8 and 9.
+abbrev pub in_parens_flag : Node → Bool
+in_parens_flag c = eqb (c.flags / 256 % 2) 1
+
+abbrev pub trailing_comma : Node → Bool
+trailing_comma c = eqb (c.flags / 512 % 2) 1
+
+-- A keyword argument as an assignment, `(kw b 1)` as `(= b 1)`.
+abbrev pub un_kw : Span → Expr → Expr
+un_kw sp (app (app kw a) b) = app (app (head (HeadToken Eq) sp) a) b
+un_kw sp e = e
+
+-- Whether a node has at most one argument.
+abbrev pub small : Expr → Bool
+small (head h hs) = true
+small (app (head h hs) a) = true
+small e = false
+
+-- `(a; b=1) -> …`'s arguments, `(tuple (parameters (kw b 1)) a)`, as `(block a (= b 1))`, the
+-- `parameters` `p` holding at most one.
+abbrev pub params_block : Span → Expr → Expr → Expr
+params_block sp y (app (head h hs) a) = app (app (head Block sp) y) (un_kw sp a)
+params_block sp y e = app (head Block sp) y
+
+-- `->`'s arguments, its tuple `t` read with its green node `c`'s flags: one argument alone leaves
+-- the tuple, but for `(x,)` and a `parameters`; `(a; b=1)` is a block (`params_block`), but for a
+-- splat `a...`.
+abbrev pub arrow_left : Node → Span → Expr → Expr
+arrow_left c sp (app (head h hs) x) =
+    cond (same_head h Tuple && (not (in_parens_flag c) || not (trailing_comma c)) && not (is_params x)) x (app (head h hs) x)
+arrow_left c sp (app (app (head h hs) p) y) =
+    cond (same_head h Tuple && is_params p && small p && not (has_head Splat y)) (params_block sp y p) (app (app (head h hs) p) y)
+arrow_left c sp e = e
+
+-- An `elseif`'s condition, in a block (where Julia keeps its line number).
+abbrev pub in_block : Span → Expr → Expr
+in_block sp c = app (head Block sp) c
+
+-- `x -> body`: its arguments by `arrow_left`, its body in a block unless it is one.
+abbrev pub arrow_expr : Node → Node → Span → List Expr → Expr
+arrow_expr n c sp (a ∷ b ∷ []) = node n.head sp (arrow_left c sp a ∷ cond (has_head Block b) b (in_block sp b) ∷ [])
+arrow_expr n c sp args = node n.head sp args
+
+-- A long-form `function`'s signature: `function (xs...)`'s one-splat tuple, without a trailing comma,
+-- is the splat.
+abbrev pub anon_sig : Node → Expr → Expr
+anon_sig c (app (head h hs) x) = cond (same_head h Tuple && not (trailing_comma c) && has_head Splat x) x (app (head h hs) x)
+anon_sig c e = e
+
+abbrev pub function_expr : Node → Node → Span → List Expr → Expr
+function_expr n c sp (a ∷ b ∷ rest) = node n.head sp (anon_sig c a ∷ b ∷ rest)
+function_expr n c sp args = node n.head sp args
+
+-- `false`, for a missing part.
+abbrev pub no : Span → Expr → Expr
+no sp e = lit (bool false) sp
 
 -- The first argument rewritten.
 abbrev pub first_arg : (Expr → Expr) → List Expr → List Expr
 first_arg g [] = []
 first_arg g (a ∷ rest) = g a ∷ rest
 
--- An `elseif`'s condition, in a block (where Julia keeps its line number).
-abbrev pub in_block : Span → Expr → Expr
-in_block sp c = app (head Block sp) c
+-- A `catch` whose first child is a `Placeholder` (no variable) has `false` for it.
+abbrev pub catch_expr : Node → Node → Span → List Expr → Expr
+catch_expr n c sp args = node n.head sp (cond (same_head c.head Placeholder) (first_arg (no sp) args) args)
+
+-- A `try`'s clauses read so far: the `catch` variable and body, the `else` and the `finally`.
+abbrev pub try_part : Option Expr × Option Expr × Option Expr × Option Expr → Expr → Option Expr × Option Expr × Option Expr × Option Expr
+try_part acc (app (app (head h hs) v) b) = cond (same_head h (HeadToken KwCatch)) (some v, some b, acc.2, acc.3) acc
+try_part acc (app (head h hs) x) =
+    cond (same_head h (HeadToken KwElse)) (acc.0, acc.1, some x, acc.3) (cond (same_head h (HeadToken KwFinally)) (acc.0, acc.1, acc.2, some x) acc)
+try_part acc e = acc
+
+abbrev pub try_parts : Option Expr × Option Expr × Option Expr × Option Expr → List Expr → Option Expr × Option Expr × Option Expr × Option Expr
+try_parts acc [] = acc
+try_parts acc (a ∷ rest) = try_parts (try_part acc a) rest
+
+abbrev pub or_false : Span → Option Expr → Expr
+or_false sp none = lit (bool false) sp
+or_false sp (some x) = x
+
+-- The `finally` and `else`, if either: `false` for the `finally` if there is only an `else`.
+abbrev pub try_tail : Span → Option Expr → Option Expr → List Expr
+try_tail sp none none = []
+try_tail sp none (some f) = f ∷ []
+try_tail sp (some e) none = lit (bool false) sp ∷ e ∷ []
+try_tail sp (some e) (some f) = f ∷ e ∷ []
+
+-- `try`: its body, then the `catch` variable and body (`false` if missing), then the `finally` and the
+-- `else`, if either.
+abbrev pub try_expr : Node → Span → List Expr → Expr
+try_expr n sp [] = node n.head sp []
+try_expr n sp (t ∷ clauses) = let p = try_parts (none, none, none, none) clauses in
+  node n.head sp (t ∷ or_false sp p.0 ∷ or_false sp p.1 ∷ try_tail sp p.2 p.3)
+
+-- ---- M5's heads (#332), as JuliaSyntax's `_node_to_expr` rewrites them
 
 -- An iteration spec, `x in xs` (also written `=` and `∈`), as `x = xs`.
 abbrev pub to_eq : Expr → Expr
@@ -523,12 +627,13 @@ abbrev pub dots_name : ℕ → List ℕ
 dots_name flags = cond (eqb (flags / 256 % 256) 2) (46 ∷ 46 ∷ []) (46 ∷ 46 ∷ 46 ∷ [])
 
 -- A short-form definition, `f(x) = body` (#656): JuliaSyntax's `function` node with the short-form flag
--- (bit 8), which `node_to_expr` makes `=`, the body in a block unless it is one.
+-- (bit 8), which `node_to_expr` makes `=`, the body in a block unless it is one or the signature is an
+-- adjoint, `x' = 1`.
 abbrev pub is_short_fn : Node → Bool
 is_short_fn n = same_head n.head (HeadToken KwFunction) && eqb (n.flags / 256 % 2) 1
 
 abbrev pub short_fn : Span → List Expr → Expr
-short_fn sp (sig ∷ body ∷ []) = node (HeadToken Eq) sp (sig ∷ cond (has_head Block body) body (in_block sp body) ∷ [])
+short_fn sp (sig ∷ body ∷ []) = node (HeadToken Eq) sp (sig ∷ cond (has_head Block body || has_head (HeadToken Prime) sig) body (in_block sp body) ∷ [])
 short_fn sp other = node (HeadToken KwFunction) sp other
 
 -- A `struct` (#740): Julia's `Expr(:struct, mutable, name, body)`, JuliaSyntax's mutable flag (bit 8)
@@ -596,8 +701,11 @@ rule_of n =
                                     (cond (same_head n.head (HeadToken KwModule)) r_module
                                       (cond (same_head n.head (HeadToken KwLocal) || same_head n.head (HeadToken KwGlobal)) r_scope
                                         (cond (same_head n.head Importpath) r_importpath
-                                          (cond (same_head n.head (HeadToken KwWhere)) r_where r_plain)))))))))))))))))))
-)
+                                          (cond (same_head n.head (HeadToken KwWhere)) r_where
+                                            (cond (same_head n.head (HeadToken Arrow)) r_arrow
+                                              (cond (same_head n.head (HeadToken KwFunction)) r_function
+                                                (cond (same_head n.head (HeadToken KwCatch)) r_catch
+                                                  (cond (same_head n.head (HeadToken KwTry)) r_try r_plain))))))))))))))))))))))))
 
 -- A node by its rule, from its arguments in source order; `c` is its first child (`firstchildhead`,
 -- whose kind and flags some rules read), or the node itself if it has none.
@@ -605,7 +713,7 @@ abbrev pub rewrite : Rule → Node → Node → Span → List Expr → Expr
 rewrite r_plain n c sp args = node n.head sp args
 rewrite r_parens n c sp args = elim (only args) [ | some a ↦ in_parens sp a | none ↦ node n.head sp args ]
 rewrite r_args n c sp args = args_rule n sp args
-rewrite r_call n c sp args = call_rule n sp args
+rewrite r_call n c sp args = call_rule n sp (cmd_fix c args)
 rewrite r_juxtapose n c sp args = juxtapose sp args
 rewrite r_dot_op_eq n c sp args = op_eq true n.head sp args
 rewrite r_comparison n c sp args = node n.head sp (dot_ops false args)
@@ -615,6 +723,10 @@ rewrite r_module n c sp args = module_expr n sp args
 rewrite r_scope n c sp args = scope_decl n sp args
 rewrite r_importpath n c sp args = node (HeadToken Dot) sp (unquote_all args)
 rewrite r_where n c sp args = where_expr n sp args
+rewrite r_arrow n c sp args = arrow_expr n c sp args
+rewrite r_function n c sp args = function_expr n c sp args
+rewrite r_catch n c sp args = catch_expr n c sp args
+rewrite r_try n c sp args = try_expr n sp args
 rewrite r_dots n c sp args = sym (dots_name n.flags) sp
 rewrite r_short_fn n c sp args = short_fn sp args
 rewrite r_struct n c sp args = struct_expr n sp args
