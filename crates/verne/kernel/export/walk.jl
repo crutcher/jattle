@@ -1,0 +1,319 @@
+# Writes rc1's own heap as an image: every object that `Main`, `Core` and `Base` reach, laid out as rc1 lays it out, at the
+# addresses it will have in the kernel. Loaded into a module of its own that `Main` doesn't name, so that it isn't in the image.
+#
+# The file is 64-bit words: MAGIC, the count of words, BASE, the count of roots, the roots, and then memory from BASE on.
+
+const BASE = UInt64(0x10000)
+const MAGIC = UInt64(0x31454e52454b4c4a)          # "JLKERNE1"
+
+const words = UInt64[]                            # memory, from BASE on
+const place = Dict{UInt64,UInt64}()               # rc1's address => the kernel's
+const work = Tuple{UInt64,UInt64}[]
+const CURRENT = Ref{Any}(nothing)                 # whose fields are being visited
+const from = Dict{UInt64,UInt64}()                # who reached an object first
+const keep = Any[]                                # objects made here, kept alive
+const dropped = Dict{String,Int}()                # what isn't carried over, by name: the ledger's first part
+const count_by_type = Dict{Any,Tuple{Int,Int}}()
+const methods_seen = Method[]
+
+drop(what::String) = (dropped[what] = get(dropped, what, 0) + 1; UInt64(0))
+raw(p::UInt64, i) = unsafe_load(Ptr{UInt64}(p), i + 1)               # word i of what is at p
+object(p::UInt64) = unsafe_pointer_to_objref(Ptr{Cvoid}(p))
+address(@nospecialize x) = UInt64(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x))
+
+# Room for `n` words of payload after a tag, on a 16-byte boundary.
+function room(tag::UInt64, n::Int)
+    isodd(length(words)) || push!(words, 0)       # the tag goes on an odd word, the payload on an even one
+    while iseven(length(words)); push!(words, 0); end
+    push!(words, tag)
+    at = length(words)
+    resize!(words, at + n)
+    for i in at+1:at+n; @inbounds words[i] = 0; end
+    BASE + 8at
+end
+slot(at::UInt64) = Int((at - BASE) >> 3) + 1
+put!(at::UInt64, i, v::UInt64) = (words[slot(at)+i] = v; nothing)
+function put_bytes!(at::UInt64, from::UInt64, n::Int)
+    GC.@preserve words unsafe_copyto!(Ptr{UInt8}(pointer(words, slot(at & ~UInt64(7)))) + (at & 7), Ptr{UInt8}(from), n)
+    nothing
+end
+
+struct Layout; size::UInt32; nfields::UInt32; npointers::UInt32; first_ptr::Int32; alignment::UInt16; flags::UInt16; end
+layout(T::DataType) = unsafe_load(Ptr{Layout}(T.layout))
+function layout_bytes(l::Layout)
+    w = 2 << ((l.flags >> 1) & 3)
+    20 + Int(l.nfields) * w + Int(l.npointers) * (w >> 1)
+end
+is_boxed(l::Layout) = (l.flags >> 3) & 1 == 1
+is_union(l::Layout) = (l.flags >> 4) & 1 == 1
+
+const table_type = typeof(Core.methodtable)
+
+# Whether an object is left out: inferred and compiled code.
+left_out(@nospecialize x) = x isa Core.CodeInstance || x isa Core.MethodInstance
+
+function visit(p::UInt64)
+    p == 0 && return p
+    known = get(place, p, UInt64(0))
+    known == 0 || return known
+    x = object(p)
+    T = typeof(x)
+    left_out(x) && return drop(string(nameof(T)))
+    if x === @__MODULE__()
+        println(stderr, "the exporter itself is reached:")
+        q = address(CURRENT[])
+        for _ in 1:12
+            q == 0 && break
+            y = object(q); println(stderr, "   from a ", typeof(y), "  ", first(replace(repr(y), '\n' => ' '), 150))
+            q = get(from, q, UInt64(0))
+        end
+    end
+    CURRENT[] === nothing || (from[p] = address(CURRENT[]))
+    n = payload(p, x, T)
+    at = room(UInt64(0), n)
+    place[p] = at
+    words[slot(at)-1] = visit(address(T))
+    a, b = get(count_by_type, T, (0, 0))
+    count_by_type[T] = (a + 1, b + n + 2)
+    push!(work, (p, at))
+    at
+end
+
+name_length(p::UInt64) = Int(ccall(:strlen, Csize_t, (Ptr{UInt8},), Ptr{UInt8}(p + 24)))
+
+function memory_bytes(p::UInt64, T::DataType)
+    n = Int(raw(p, 0)); l = layout(T)
+    is_boxed(l) ? 8n : is_union(l) ? n * Int(l.size) + n : n * Int(l.size)
+end
+
+# How many words an object's payload has.
+function payload(p::UInt64, @nospecialize(x), @nospecialize(T))
+    x isa Symbol && return 3 + (name_length(p) + 8) >> 3
+    x isa Core.SimpleVector && return 1 + length(x)
+    x isa String && return 1 + (Int(raw(p, 0)) + 8) >> 3
+    T.name === GenericMemory.body.body.body.name && return 2 + (memory_bytes(p, T) + 7) >> 3
+    x isa Module && return 8
+    x isa Union{} && return 0
+    x isa Array && return 2 + ndims(x)
+    (Int(layout(T).size) + 7) >> 3
+end
+
+function fill!(p::UInt64, at::UInt64)
+    x = object(p); T = typeof(x)
+    if x isa Symbol
+        put!(at, 1, UInt64(name_length(p))); put!(at, 2, raw(p, 2)); put_bytes!(at + 24, p + 24, name_length(p))
+    elseif x isa Core.SimpleVector
+        put!(at, 0, raw(p, 0))
+        for i in 1:length(x); put!(at, i, visit(raw(p, i))); end
+    elseif x isa String
+        put!(at, 0, raw(p, 0)); put_bytes!(at + 8, p + 8, Int(raw(p, 0)))
+    elseif T.name === GenericMemory.body.body.body.name
+        fill_memory!(p, at, T)
+    elseif x isa Module
+        fill_module!(p, at, x)
+    elseif x isa Array
+        fill_ref!(p, at, 0, typeof(getfield(x, :ref)))
+        for i in 1:ndims(x); put!(at, 1 + i, raw(p, 1 + i)); end
+    else
+        fill_struct!(p, at, x, T)
+    end
+    nothing
+end
+
+function fill_memory!(p::UInt64, at::UInt64, T::DataType)
+    n = Int(raw(p, 0)); data = raw(p, 1); l = layout(T)
+    put!(at, 0, UInt64(n)); put!(at, 1, at + 16)
+    if is_boxed(l)
+        for i in 0:n-1; put!(at, 2 + i, visit(raw(data, i))); end
+    else
+        put_bytes!(at + 16, data, memory_bytes(p, T))
+        E = T.parameters[2]
+        if !is_union(l) && l.npointers > 0
+            for i in 0:n-1; fill_fields!(data + i * l.size, at + 16 + i * l.size, E); end
+        elseif !is_union(l) && has_address(E)
+            for i in 0:n-1; fill_fields!(data + i * l.size, at + 16 + i * l.size, E); end
+        end
+    end
+end
+
+# A `MemoryRef` at p, whose first word points into its memory (or is a count, for unions and elements of no size).
+function fill_ref!(p::UInt64, at::UInt64, i, @nospecialize(R))
+    memory = raw(p, 1)
+    put!(at, i + 1, visit(memory))
+    memory == 0 && return
+    l = layout(typeof(object(memory)))
+    first = raw(p, 0)
+    put!(at, i, is_union(l) || l.size == 0 ? first : visit(memory) + 16 + (first - raw(memory, 1)))
+end
+
+function fill_module!(p::UInt64, at::UInt64, m::Module)
+    put!(at, 0, visit(address(nameof(m)))); put!(at, 1, visit(address(parentmodule(m))))
+    all = Any[b for b in unsafe_load(Ptr{Any}(p + 16)) if b isa Core.Binding]
+    push!(keep, Core.svec(all...)); put!(at, 2, visit(address(keep[end])))
+    put!(at, 4, visit(raw(p, 4))); put!(at, 5, raw(p, 5) & 0xffffffff)
+    used = Any[]
+    for u in ccall(:jl_module_usings, Any, (Any,), m); push!(used, u); end
+    push!(keep, Core.svec(used...)); put!(at, 6, visit(address(keep[end])))
+end
+
+# Whether a plain type holds a `Ptr`, which means nothing in another process.
+has_address(@nospecialize T) = T isa DataType && (T <: Ptr || (isconcretetype(T) && any(has_address, fieldtypes(T))))
+
+# Whether field `i` holds its value in place: the low bit of its record says that it is a pointer.
+function is_inline(T::DataType, i)
+    l = layout(T); w = 2 << ((l.flags >> 1) & 3)
+    unsafe_load(Ptr{UInt8}(T.layout) + 20 + (i - 1) * w) & 1 == 0
+end
+
+# The fields of a value of type T at p, copied to `at` already as bytes: pointers move, addresses of C's are dropped.
+function fill_fields!(p::UInt64, at::UInt64, @nospecialize(T))
+    T isa DataType || return
+    if T <: Ptr
+        unsafe_load(Ptr{UInt64}(p)) in (0, typemax(UInt64)) || store_word!(at, drop(string("a Ptr in a ", typeof(CURRENT[]))))
+        return
+    end
+    if T.name === GenericMemoryRef.body.body.body.name
+        fill_ref_at!(p, at)
+        return
+    end
+    for i in 1:fieldcount(T)
+        o = fieldoffset(T, i)
+        if !is_inline(T, i)
+            store_word!(at + o, visit(unsafe_load(Ptr{UInt64}(p + o))))
+        else
+            fill_fields!(p + o, at + o, fieldtype(T, i))
+        end
+    end
+end
+store_word!(at::UInt64, v::UInt64) = (at & 7 == 0 || error("a pointer off its boundary"); put!(at, 0, v))
+function fill_ref_at!(p, at)
+    fill_ref!(p, at, 0, nothing)
+end
+
+const EMPTY = Core.svec()
+
+function fill_struct!(p::UInt64, at::UInt64, @nospecialize(x), T::DataType)
+    size = Int(layout(T).size)
+    size == 0 && return
+    x isa Core.CodeInfo && return fill_code!(p, at, x, T)
+    if x isa Core.TypeName
+        fill_skipping!(p, at, T, SKIP[T])
+        put!(at, 4, field_bits(raw(p, 4), x)); put!(at, 5, field_bits(raw(p, 5), x))
+        put!(at, 8, visit(address(EMPTY))); put!(at, 9, visit(address(EMPTY))); put!(at, 10, UInt64(0))
+        return
+    end
+    put_bytes!(at, p, size)
+    fill_fields!(p, at, T)
+    if x isa DataType
+        put!(at, 5, copy_layout(raw(p, 5)))
+        put!(at, 6, (raw(p, 6) & 0x0000ffffffffffff) | short_form(x) << 48)
+        has_parameters(x) && push!(datatypes, x)
+    end
+    nothing
+end
+# Two spare bytes of a type's record, for the kernel: whether a value of it is held as its bits (1), and its size.
+function short_form(@nospecialize T)
+    T.layout == C_NULL && return UInt64(0)
+    l = layout(T)
+    held = isbitstype(T) && 0 < l.size <= 8 && !(T <: GenericMemory)
+    held ? UInt64(1) | UInt64(l.size) << 8 : UInt64(0)
+end
+has_parameters(T::DataType) = length(T.parameters) > 0
+const datatypes = Any[]
+field_bits(p::UInt64, n::Core.TypeName) = p == 0 ? p : copy_bytes(p, 4 * ((length(n.names) + 31) >> 5))
+copy_layout(p::UInt64) = p == 0 ? p : copy_bytes(p, layout_bytes(unsafe_load(Ptr{Layout}(p))))
+function copy_bytes(p::UInt64, n::Int)
+    get!(place, p) do
+        at = room(UInt64(0), (n + 7) >> 3)
+        put_bytes!(at, p, n)
+        at
+    end
+end
+
+fill_code!(p, at, x, T) = (put_bytes!(at, p, Int(layout(T).size)); fill_fields!(p, at, T))
+
+# Fields that aren't carried over: caches, inferred and compiled code, back edges.
+const SKIP = Dict{Any,Vector{Symbol}}(
+    Method => [:specializations, :speckeyset, :unspecialized, :invokes, :roots, :root_blocks, :interferences],
+    Core.Binding => [:backedges],
+    Core.TypeName => [:cache, :linearcache, :partial],
+    table_type => [:defs, :cache, :backedges, :contributors],
+    WeakRef => [:value],
+)
+
+# A method's fields: its code uncompressed, and none of the caches.
+function fill_method!(p::UInt64, at::UInt64, m::Method)
+    T = Method
+    put_bytes!(at, p, Int(layout(T).size))
+    for i in 1:fieldcount(T)
+        o = fieldoffset(T, i); is_inline(T, i) && continue
+        name = fieldname(T, i)
+        v = if name in SKIP[Method]
+            name === :specializations ? visit(address(EMPTY)) : UInt64(0)
+        elseif name === :source && isdefined(m, :source) && m.source !== nothing
+            code = Base.uncompressed_ir(m); push!(keep, code); visit(address(code))
+        else
+            visit(raw(p, Int(o >> 3)))
+        end
+        put!(at, Int(o >> 3), v)
+    end
+    push!(methods_seen, m)
+end
+
+function fill_skipping!(p::UInt64, at::UInt64, T::DataType, skip)
+    put_bytes!(at, p, Int(layout(T).size))
+    for i in 1:fieldcount(T)
+        o = fieldoffset(T, i)
+        if fieldname(T, i) in skip
+            is_inline(T, i) || put!(at, Int(o >> 3), UInt64(0))
+        elseif is_inline(T, i)
+            fill_fields!(p + o, at + o, fieldtype(T, i))
+        else
+            put!(at, Int(o >> 3), visit(raw(p, Int(o >> 3))))
+        end
+    end
+end
+
+function drain()
+    while !isempty(work)
+        p, at = pop!(work)
+        x = object(p); T = typeof(x)
+        CURRENT[] = x
+        if x isa Method; fill_method!(p, at, x)
+        elseif x isa Core.TypeName; fill_struct!(p, at, x, T)
+        elseif haskey(SKIP, T); fill_skipping!(p, at, T, SKIP[T])
+        else fill!(p, at) end
+    end
+end
+
+# Every method of the global table that is still valid, oldest first.
+function all_methods()
+    found = Method[]; world = Base.get_world_counter()
+    Base.visit(Core.methodtable) do m
+        m.module === @__MODULE__() || push!(found, m)
+    end
+    sort!(found; by = m -> m.primary_world)
+end
+
+function write_image(path::String)
+    GC.enable(false)
+    names = Core.svec((ccall(:jl_symbol, Any, (Cstring,), unsafe_string(ccall(:jl_intrinsic_name, Cstring, (Cint,), i)))
+                       for i in 0:reinterpret(Int32, Core.Intrinsics.llvmcall)+0)...)
+    table = Core.svec(all_methods()...)
+    push!(keep, names, table)
+    roots = Any[Main, Base, Core, table, names, current_task(), EMPTY, nothing, Core.methodtable]
+    found = UInt64[visit(address(x)) for x in roots]
+    push!(found, UInt64(Base.get_world_counter()))
+    drain()
+    push!(keep, Core.svec(datatypes...)); push!(found, visit(address(keep[end])))
+    drain()
+    open(path, "w") do io
+        write(io, MAGIC, UInt64(length(words)), BASE, UInt64(length(found)), found, words)
+    end
+    println(stderr, length(place), " objects, ", 8length(words) >> 20, " MB, ", length(table), " methods in the table, ",
+            length(methods_seen), " in the image")
+    println(stderr, "not carried over: ", sort!(collect(dropped); by = last, rev = true))
+    for (T, (n, w)) in first(sort!(collect(count_by_type); by = p -> -p[2][2]), 25)
+        println(stderr, lpad(n, 9), lpad(8w >> 10, 9), " KB  ", T)
+    end
+end
