@@ -1,7 +1,7 @@
 -- What a call does: a builtin, an operation on bits, a C function, or a method. Each is done whole, in one move, or it says what is next.
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
@@ -12,7 +12,7 @@ from julia.State use
     Body, Datum, Defs, Ref, Request, Task, Ty, Val, adds, bits, cells, def, empty, gave_up, inside, letters, named, primitive, ptr, ref, struct,
     sym, tvar, typ, var
 from julia.Lists use each, join, len, nth, or_else, same
-from julia.Verbs use Do, definitions, give, head, new, stop, throw, ◌>>=◌
+from julia.Verbs use Do, definitions, give, new, stop, throw, ◌>>=◌
 from julia.Types use alike, decl, given, is_named, looked_up, open_ty, pack, params, tys_of
 from julia.Layout use layout_of
 from julia.Bits use checked_quotient, convert, fits_checked, fits_quotient, lossy, one, quotient, shift, test, two
@@ -25,6 +25,8 @@ from julia.TypeRows use
     apply_type_row, fieldtype_row, ifelse_row, isa_row, need_type, sizeof_row, subtype_row, svec_len_row, svec_ref_row, tuple_row,
     typeassert_row, typeof_row
 from julia.Globals use binding_type_row, declare_const_row, declare_global_row, getglobal_row, isdefinedglobal_row, setglobal_row
+from julia.Code use body_of
+from julia.Define use generic_row, method_row, typegroup_row
 from julia.Tasks use task_number, task_row
 from julia.Outside use outside, says, wonders
 
@@ -54,26 +56,30 @@ value m = do v ← m; give (gives v)
 
 -- ---- Operations on bits
 
--- how many bits an operation sees. A Bool takes a byte, but it has only one bit
+-- how many bits an operation sees
 abbrev pub width : Defs → Ty → ℕ
-width D t = cond (alike K.Bool t) 1 (elim (decl D t) [ some d ↦ elim d.kind [ primitive n ↦ n | _ ↦ 0 ] | none ↦ 0 ])
+width D t = elim (decl D t) [ some d ↦ elim d.kind [ primitive n ↦ n | _ ↦ 0 ] | none ↦ 0 ]
+
+-- An answer as a value. A `Bool` is a byte to every operation, and of an answer it keeps the lowest bit.
+abbrev pub as_bits : Ty → ℕ → Val
+as_bits t n = bits t (cond (alike K.Bool t) (n % 2) n)
 
 abbrev pub DIVIDE : {A : Type 0} → Do A
 DIVIDE = throw (struct K.DivideError empty)
 
 abbrev pub on_two : Defs → Intrinsic → Ty → ℕ → ℕ → Do Val
 on_two D i t a b = let w = width D t in elim (two i) [
-    some f ↦ give (bits t (f w a b))
+    some f ↦ give (as_bits t (f w a b))
   | none ↦ elim (test i) [
     some f ↦ give (bool (f w a b))
   | none ↦ elim (lossy i) [
-    some f ↦ let (r, lost) = f w a b in give (tuple_of (t ∷ K.Bool ∷ []) (bits t r ∷ bool lost ∷ []))
+    some f ↦ let (r, lost) = f w a b in give (tuple_of (t ∷ K.Bool ∷ []) (as_bits t r ∷ bool lost ∷ []))
   | none ↦ elim (quotient i) [
-    some f ↦ cond (fits_quotient i w a b) (give (bits t (f w a b))) (nonsense "a division without an answer")
+    some f ↦ cond (fits_quotient i w a b) (give (as_bits t (f w a b))) (nonsense "a division without an answer")
   | none ↦ elim (checked_quotient i) [
-    some j ↦ cond (fits_checked j w a b) (elim (quotient j) [ some f ↦ give (bits t (f w a b)) | none ↦ DIVIDE ]) DIVIDE
+    some j ↦ cond (fits_checked j w a b) (elim (quotient j) [ some f ↦ give (as_bits t (f w a b)) | none ↦ DIVIDE ]) DIVIDE
   | none ↦ elim (shift i) [
-    some f ↦ give (bits t (f w a b))
+    some f ↦ give (as_bits t (f w a b))
   | none ↦ not_yet "this operation on two numbers"
   ] ] ] ] ] ]
 
@@ -86,10 +92,10 @@ intrinsic N.pointerset J (p ∷ v ∷ (i ∷ (align ∷ []))) = pointerset_row J
 intrinsic N.atomic_fence J vs = give unit
 intrinsic i J (bits t a ∷ []) = do
   D ← definitions
-  elim (one i) [ some f ↦ give (bits t (f (width D t) a)) | none ↦ not_yet "this operation on one number" ]
+  elim (one i) [ some f ↦ give (as_bits t (f (width D t) a)) | none ↦ not_yet "this operation on one number" ]
 intrinsic i J (typ t ∷ bits u a ∷ []) = do
   D ← definitions
-  elim (convert i) [ some f ↦ give (bits t (f (width D t) (width D u) a)) | none ↦ not_yet "this conversion of a number" ]
+  elim (convert i) [ some f ↦ give (as_bits t (f (width D t) (width D u) a)) | none ↦ not_yet "this conversion of a number" ]
 intrinsic i J (bits t a ∷ bits u b ∷ []) = do D ← definitions; on_two D i t a b
 intrinsic i J vs = not_yet "this operation on bits"
 
@@ -133,10 +139,15 @@ foreign N.jl_set_task_tid h t (_ ∷ n ∷ []) = give (gives (bits t 1))
 foreign N.jl_finalize_th h t (_ ∷ x ∷ []) = give (calls K.finalize_object (x ∷ []) h.world)
 foreign N.jl_exit h t (bits u n ∷ []) = give (calls K.exit_program (bits K.Int32 n ∷ []) h.world)
 foreign (N.other x) h t (bits u n ∷ []) = cond (same x (bytes "verne_exit")) (give (ends n)) (not_yet "this C function")
-foreign (N.other x) h t (ref u r ∷ struct a statics ∷ (struct b vs ∷ [])) =
-  cond (same x (bytes "verne_run_code"))
-    (do o ← head r; elim o [ some i ↦ elim i.body [ some c ↦ give (enters c (given vs) (given statics) h.world) | none ↦ nonsense "a generator that gave no code" ] | none ↦ nonsense "no such code" ])
-    (not_yet "this C function")
+foreign (N.other x) h t (ref u r ∷ struct a statics ∷ (struct b vs ∷ [])) = cond (same x (bytes "verne_run_code") && alike K.CodeInfo u)
+  (do b ← body_of r (bytes "generated") 0 [] (bytes "none"); give (enters b (given vs) (given statics) h.world))
+  (not_yet "this C function")
+foreign N.jl_eval_thunk h t (def a m ∷ ref u r ∷ _) = do
+  D ← definitions
+  b ← body_of r (bytes "top-level scope") m [] (bytes "none")
+  give (enters b [] [] (len D.events))
+foreign N.jl_method_def h t (data ∷ table ∷ (code ∷ (def a m ∷ []))) = value (method_row h.judge m data code)
+foreign N.jl_resolve_typegroup h t (def a m ∷ vars ∷ (infos ∷ (olds ∷ []))) = value (typegroup_row h.judge m vars infos olds)
 foreign f h t vs = do a ← outside f h.answer t vs; give (elim a [ says v ↦ gives v | wonders q ↦ asks q ])
 
 -- ---- Builtins
@@ -212,6 +223,8 @@ builtin N.declare_global h (m ∷ x ∷ (s ∷ [])) = value (declare_global_row 
 builtin N.declare_global h (m ∷ x ∷ (s ∷ (t ∷ []))) = need_type "declare_global" t (λ u. value (declare_global_row m x s (some u)))
 builtin N.declare_const h (m ∷ x ∷ []) = value (declare_const_row m x none)
 builtin N.declare_const h (m ∷ x ∷ (v ∷ [])) = value (declare_const_row m x (some v))
+builtin N.define_method h (def t m ∷ sym x ∷ []) = value (generic_row m x)
+builtin N.define_method h (def t m ∷ f ∷ (data ∷ (code ∷ []))) = value (method_row h.judge m data code)
 builtin N.throw h (e ∷ []) = throw e
 builtin N.throw_methoderror h (f ∷ vs) = method_error f vs h.world
 builtin N.current_scope h [] = give (gives h.task.scope)

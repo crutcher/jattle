@@ -37,7 +37,8 @@ def data(name, what, names, extra=()):
 
 print("-- The names of the primitives, written by tools/names.py from the sources of Julia 1.14.0-rc1. Table.antt says what each may touch.")
 print("from Prim.Native.Nat use ℕ")
-print("from std.List use List, [], ◌∷◌\n")
+print("from std.List use List, [], ◌∷◌")
+print("from text.TextBytes use bytes\n")
 data("Builtin", "Functions that no program can extend. `egal` is `===`, and `subtype` is `<:`.",
      [{"is": "egal", "issubtype": "subtype"}.get(c, c) for c, _ in builtins])
 data("Intrinsic", "The operations on bits, in the order of their numbers, which are their values in Julia.", intrinsics)
@@ -48,3 +49,8 @@ for i in range(0, len(intrinsics), 8):
     print("  " + ", ".join(intrinsics[i:i + 8]) + ("," if i + 8 < len(intrinsics) else ""))
 print("]\n")
 data("Foreign", "The C functions and globals that `Base` calls by name.", foreign, ["other : List ℕ → Foreign  -- any other, by its name: not supported"])
+print("-- by their names, for code that is read while the program runs")
+print("abbrev pub foreigns : List (List ℕ × Foreign)")
+print("foreigns = [")
+print(",\n".join(f'  (bytes "{n}", {n})' for n in foreign))
+print("]")

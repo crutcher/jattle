@@ -1,0 +1,249 @@
+-- Code that a running program made. `eval`, method definitions and generated functions hand over a `CodeInfo`: an object like any other,
+-- with `Expr`s in it. Here it's read, once, and becomes a body that can run. Changing the object later changes nothing.
+from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.String use String
+from native.Bool use eqb
+from std.Bool use Bool, cond, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.Names use Foreign, foreigns
+use julia.Names as N
+from julia.State use
+    Arg, Body, Cell, Ref, Rhs, Stmt, Text, Ty, Val, Vals, Var, arg, assign, bits, boundscheck, call, ccall, cfunction, closure, copyast,
+    def, enter, entry, eval, global, goto, gotoifnot, isdefined, item, latestworld, leave, lit, more, new, newvar, pop_exception,
+    preserve, ptr, ref, return, skip, slot, splatnew, ssa, static, struct, sym, the_exception, typ
+from julia.Lists use len, or_else, same, upto
+from julia.Verbs use Do, cell, definitions, give, ◌>>=◌
+from julia.Types use alike, field_names, given, place_of, tys_of
+from julia.Rows use nonsense, not_yet
+from julia.Memory use read_cells
+from julia.Fields use VOID
+
+abbrev pub is : Text → String → Bool
+is x s = same x (bytes s)
+
+-- ---- Vectors and expressions, as objects
+
+abbrev pub items_from : Option Cell → Option Cell → Do (List Cell)
+items_from (some (some (item t m i))) (some (some (struct u (more (bits v n) e)))) = read_cells m i n
+items_from a b = nonsense "an array without elements"
+
+-- the elements of a `Vector`
+abbrev pub items : Val → Do (List Cell)
+items (ref t r) = do a ← cell r 0; b ← cell r 1; items_from a b
+items v = nonsense "a list that is no array"
+
+abbrev pub values : List Cell → Do (List Val)
+values [] = give []
+values (some v ∷ cs) = do vs ← values cs; give (v ∷ vs)
+values (none ∷ cs) = nonsense "code with a hole in it"
+
+pub record Expression : Type 0 where
+  pub head : Text
+  pub args : List Val
+
+abbrev pub head_from : Option Cell → Do Text
+head_from (some (some (sym x))) = give x
+head_from c = nonsense "an `Expr` without a head"
+
+abbrev pub value_from : Option Cell → Do Val
+value_from (some (some v)) = give v
+value_from c = nonsense "a part of some code that isn't there"
+
+abbrev pub expression : Ref → Do Expression
+expression r = do
+  h ← cell r 0
+  a ← cell r 1
+  x ← head_from h
+  v ← value_from a
+  cs ← items v
+  vs ← values cs
+  give (record { head = x; args = vs })
+
+-- ---- Operands
+
+-- the one number in an `SSAValue`, a `SlotNumber`, a `GotoNode` or their like
+abbrev pub first_number : Vals → ℕ
+first_number (more (bits t n) vs) = n
+first_number vs = 0
+
+abbrev pub static_from : Expression → Do Arg
+static_from e = elim e.args [
+    bits t n ∷ [] ↦ cond (is e.head "static_parameter") (give (static n)) (not_yet "an expression inside another")
+  | _ ↦ not_yet "an expression inside another"
+  ]
+
+abbrev pub named_global : Vals → Do Arg
+named_global (more (def t m) (more (sym x) vs)) = give (global m x)
+named_global vs = nonsense "a `GlobalRef` to nothing"
+
+abbrev pub only_one : Vals → Do Arg
+only_one (more v vs) = give (lit v)
+only_one vs = nonsense "an empty `QuoteNode`"
+
+abbrev pub arg_of : Val → Do Arg
+arg_of (struct t vs) =
+  cond (alike K.SSAValue t) (give (ssa (first_number vs)))
+  (cond (alike K.SlotNumber t || alike K.Argument t) (give (slot (first_number vs)))
+  (cond (alike K.GlobalRef t) (named_global vs)
+  (cond (alike K.QuoteNode t) (only_one vs)
+  (give (lit (struct t vs))))))
+arg_of (ref t r) = cond (alike K.Expr t) (do e ← expression r; static_from e) (give (lit (ref t r)))
+arg_of v = give (lit v)
+
+abbrev pub args_of : List Val → Do (List Arg)
+args_of [] = give []
+args_of (v ∷ vs) = do a ← arg_of v; rest ← args_of vs; give (a ∷ rest)
+
+-- ---- Right sides
+
+abbrev pub foreign_named : Text → List (Text × Foreign) → Foreign
+foreign_named x [] = N.other x
+foreign_named x ((y, f) ∷ l) = cond (same x y) f (foreign_named x l)
+
+-- A C function's name: a symbol, or that and a library, which we drop: rc1's names are enough to tell them apart.
+abbrev pub c_function : Val → Do Arg
+c_function (struct t (more (sym x) vs)) = give (lit (ptr VOID (entry (foreign_named x foreigns)) 0))
+c_function (sym x) = give (lit (ptr VOID (entry (foreign_named x foreigns)) 0))
+c_function (ref t r) = cond (alike K.Expr t)
+  (do e ← expression r; elim e.args [ v ∷ _ ↦ c_named v | _ ↦ nonsense "a C function without a name" ])
+  (nonsense "a C function without a name")
+  where
+    c_named : Val → Do Arg
+    c_named (struct t (more (sym x) vs)) = give (lit (ptr VOID (entry (foreign_named x foreigns)) 0))
+    c_named v = nonsense "a C function without a name"
+c_function v = arg_of v
+
+abbrev pub type_of : Val → Ty
+type_of (typ t) = t
+type_of v = K.Any
+
+abbrev pub types_of : Val → List Ty
+types_of (struct t vs) = tys_of (given vs)
+types_of v = []
+
+abbrev pub c_call : List Val → Do Rhs
+c_call (f ∷ (t ∷ (ts ∷ (n ∷ (how ∷ vs))))) = do
+  g ← c_function f
+  as_ ← args_of (upto (len (types_of ts)) vs)
+  give (ccall g (type_of t) (types_of ts) as_)
+c_call vs = nonsense "a `foreigncall` without its parts"
+
+abbrev pub one_arg : List Val → (Arg → Rhs) → Do Rhs
+one_arg (v ∷ vs) f = do a ← arg_of v; give (f a)
+one_arg [] f = nonsense "an expression without an argument"
+
+abbrev pub two_args : List Val → Do Rhs
+two_args (v ∷ (w ∷ vs)) = do a ← arg_of v; b ← arg_of w; give (splatnew a b)
+two_args vs = nonsense "`splatnew` without two arguments"
+
+abbrev pub all_args : List Val → (List Arg → Rhs) → Do Rhs
+all_args vs f = do as_ ← args_of vs; give (f as_)
+
+abbrev pub expression_rhs : Expression → Do Rhs
+expression_rhs e =
+  cond (is e.head "call") (all_args e.args call)
+  (cond (is e.head "new") (all_args e.args new)
+  (cond (is e.head "splatnew") (two_args e.args)
+  (cond (is e.head "foreigncall") (c_call e.args)
+  (cond (is e.head "isdefined") (one_arg e.args isdefined)
+  (cond (is e.head "the_exception") (give the_exception)
+  (cond (is e.head "copyast") (one_arg e.args copyast)
+  (cond (is e.head "boundscheck") (give boundscheck)
+  (cond (is e.head "gc_preserve_begin") (all_args e.args preserve)
+  (cond (is e.head "static_parameter") (do a ← static_from e; give (arg a))
+  (cond (is e.head "cfunction") (all_args e.args cfunction)
+  (cond (is e.head "new_opaque_closure") (all_args e.args closure)
+  (not_yet "this kind of expression in code"))))))))))))
+
+abbrev pub rhs_of : Val → Do Rhs
+rhs_of (ref t r) = cond (alike K.Expr t) (do e ← expression r; expression_rhs e) (give (arg (lit (ref t r))))
+rhs_of v = do a ← arg_of v; give (arg a)
+
+-- ---- Statements
+
+abbrev pub not_nothing : List Val → ℕ
+not_nothing [] = 0
+not_nothing (struct t vs ∷ rest) = cond (alike K.Nothing t) 0 1 + not_nothing rest
+not_nothing (v ∷ rest) = 1 + not_nothing rest
+
+abbrev pub no_meaning : Text → Bool
+no_meaning x = is x "meta" || is x "inbounds" || is x "loopinfo" || is x "gc_preserve_end" || is x "code_coverage_effect" || is x "aliasscope" || is x "popaliasscope"
+
+abbrev pub expression_stmt : Val → Expression → Do Stmt
+expression_stmt v e =
+  cond (is e.head "=") (elim e.args [
+      struct t vs ∷ (w ∷ _) ↦ do r ← rhs_of w; give (assign (first_number vs) r)
+    | _ ↦ nonsense "an assignment to no slot"
+    ])
+  (cond (is e.head "leave") (give (leave (not_nothing e.args)))
+  (cond (is e.head "pop_exception") (elim e.args [ struct t vs ∷ _ ↦ give (pop_exception (first_number vs)) | _ ↦ nonsense "`pop_exception` of nothing" ])
+  (cond (is e.head "latestworld") (give latestworld)
+  (cond (no_meaning e.head) (give skip)
+  (do r ← expression_rhs e; give (eval r))))))
+
+abbrev pub branch_of : Vals → Do Stmt
+branch_of (more c (more (bits t n) vs)) = do a ← arg_of c; give (gotoifnot a n)
+branch_of vs = nonsense "a branch without a target"
+
+abbrev pub return_of : Vals → Do Stmt
+return_of (more v vs) = do a ← arg_of v; give (return a)
+return_of vs = nonsense "a statement that can't be reached"
+
+abbrev pub enter_of : Vals → Do Stmt
+enter_of (more (bits t n) (more s vs)) = do a ← arg_of s; give (enter n (some a))
+enter_of vs = give (enter (first_number vs) none)
+
+abbrev pub newvar_of : Vals → Do Stmt
+newvar_of (more (struct t vs) rest) = give (newvar (first_number vs))
+newvar_of vs = nonsense "a `NewvarNode` of no slot"
+
+abbrev pub stmt_of : Val → Do Stmt
+stmt_of (struct t vs) =
+  cond (alike K.GotoNode t) (give (goto (first_number vs)))
+  (cond (alike K.GotoIfNot t) (branch_of vs)
+  (cond (alike K.ReturnNode t) (return_of vs)
+  (cond (alike K.EnterNode t) (enter_of vs)
+  (cond (alike K.NewvarNode t) (newvar_of vs)
+  (cond (alike K.Nothing t || alike K.LineNumberNode t) (give skip)
+  (do r ← rhs_of (struct t vs); give (eval r)))))))
+stmt_of (ref t r) = cond (alike K.Expr t) (do e ← expression r; expression_stmt (ref t r) e) (give (eval (arg (lit (ref t r)))))
+stmt_of v = do r ← rhs_of v; give (eval r)
+
+abbrev pub stmts_of : List Val → Do (List Stmt)
+stmts_of [] = give []
+stmts_of (v ∷ vs) = do s ← stmt_of v; rest ← stmts_of vs; give (s ∷ rest)
+
+-- ---- A whole `CodeInfo`
+
+abbrev pub names_of : List Val → List Text
+names_of [] = []
+names_of (sym x ∷ vs) = x ∷ names_of vs
+names_of (v ∷ vs) = [] ∷ names_of vs
+
+abbrev pub field_of : Ref → Text → Do Val
+field_of r x = do
+  D ← definitions
+  c ← cell r (or_else (place_of x (field_names D K.CodeInfo) 0) 0)
+  value_from c
+
+abbrev pub number_of : Val → ℕ
+number_of (bits t n) = n
+number_of v = 0
+
+-- `name`, `home` and `statics` are its method's.
+abbrev pub body_of : Ref → Text → ℕ → List Var → Text → Do Body
+body_of r name home statics file = do
+  code ← field_of r (bytes "code")
+  cs ← items code
+  vs ← values cs
+  stmts ← stmts_of vs
+  slots ← field_of r (bytes "slotnames")
+  ss ← items slots
+  ns ← values ss
+  nargs ← field_of r (bytes "nargs")
+  isva ← field_of r (bytes "isva")
+  give (record { name = name; code = stmts; slots = names_of ns; nargs = number_of nargs; isva = eqb (number_of isva) 1; statics = statics;
+                 home = home; file = file; lines = [] })
