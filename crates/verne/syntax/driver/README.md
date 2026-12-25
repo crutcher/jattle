@@ -67,5 +67,6 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
 - **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
   `crates/verne/syntax/`, `tools/typescript/src/difftest.ts` or its oracle (`tools/julia/difftest/`) changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`)
   isn't on the PATH ([PITFALLS.md](../../../../docs/PITFALLS.md)).
-- **The operation tables:** `tools/python/difftest_test.py` checks that the operations this driver names
-  are those of `difftest.py` and of `syntax.jl`.
+- **The operation tables:** `tools/typescript/src/difftest_gens.test.ts` checks that the operations this
+  driver names are those of [`tools/typescript/lib/difftest_gens/syntax.ts`](../../../../tools/typescript/lib/difftest_gens/syntax.ts)'s
+  `CRATE` and of `syntax.jl`.

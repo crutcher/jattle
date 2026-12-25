@@ -310,6 +310,76 @@ export function genEscapeText(c: Choices): bigint {
   return bytesInt(out);
 }
 
+const CHAR_POINTS = [
+  7, 8, 9, 10, 11, 12, 13, 27, 31, 32, 39, 65, 92, 126, 127, 0x80, 0x85, 0xa0, 0xad, 0xe9, 0x378, 0x200b, 0x2028, 0x2200, 0xe000, 0xfeff, 0xfffd,
+  0xffff, 0x10000, 0x1f600, 0xe0001, 0x10ffff,
+].map(BigInt);
+const BAD_UTF8 = [
+  [0xc0, 0x80], [0xc1, 0xbf], [0xe0, 0x80, 0x80], [0xed, 0xa0, 0x80], [0xf4, 0x90, 0x80, 0x80], [0xf8, 0x88, 0x80, 0x80, 0x80],
+  [0x80], [0xbf], [0xc3], [0xe2, 0x88], [0xf0, 0x9f, 0x98], [0xff],
+];
+const CHAR_TAILS = [a("a"), [0x80], [0xc3], a("'")];
+
+/**
+ * A character's bytes, as an error token starts with one, then maybe a byte more: control characters and
+ * the ones `repr` names (`\e`, `'`, `\`; not NUL, which a text can't start with here), printable ASCII,
+ * code points across Unicode (unassigned, private use, format characters, the last one), and bad UTF-8:
+ * overlong forms, surrogates, past U+10FFFF, a lone continuation, and a lead cut short.
+ */
+export function genCharText(c: Choices): bigint {
+  const k = c.draw(3);
+  let out: number[];
+  if (k === 0n) out = at(BAD_UTF8, c.draw(BAD_UTF8.length - 1));
+  else {
+    let p = k === 1n ? at(CHAR_POINTS, c.draw(CHAR_POINTS.length - 1)) : c.draw(0x10ffff);
+    if ((0xd800n <= p && p <= 0xdfffn) || p === 0n) p = 0xfffdn;
+    out = a(String.fromCodePoint(Number(p)));
+  }
+  if (c.draw(2) === 0n) out = [...out, ...at(CHAR_TAILS, c.draw(3))];
+  return bytesInt(out);
+}
+
+const hex2 = (b: number | bigint) => b.toString(16).padStart(2, "0");
+/** `\x` escapes for each byte. */
+const hexEscapes = (bs: readonly (number | bigint)[]): number[] => a(bs.map((b) => `\\x${hex2(b)}`).join(""));
+const X_FORMS = [
+  a("A"), [0xc3, 0xa9], [0xe2, 0x88, 0x80], [0xf0, 0x9f, 0x98, 0x80], [0xc0, 0x80], [0xe0, 0x80], [0xe0, 0x80, 0x80], [0xed, 0xa0, 0x80],
+  [0xf4, 0x90, 0x80, 0x80], [0xf8, 0x88], [0xff], [0x80], [0x80, 0x80], [0xc3], [0xf0, 0x9f, 0x98],
+];
+const CHAR_POINTS_U = [0n, 0x41n, 0x7fn, 0x80n, 0xe9n, 0x7ffn, 0x800n, 0xd7ffn, 0xd800n, 0xdfffn, 0xe000n, 0xffffn, 0x10000n, 0x10ffffn, 0x110000n, 0xffffffffn];
+const CHAR_ESCAPES = [
+  a("\\n"), a("\\t"), a("\\0"), a("\\7"), a("\\377"), a("\\400"), a("\\'"), a("\\\\"), a("\\q"), a("\\"), a("\\x"),
+  a("\\xg"), a("\\u"), a("\\U110000"), a("a"), a("\u00e9"),
+];
+const CHAR_MORE = [a("a"), a("\\n"), a("\\x80"), [0x80], a("\\")];
+
+/**
+ * The text between a character literal's quotes (#70): a character's bytes (`genCharText`), or escapes that
+ * make one: `\x` bytes that form a character, an overlong or cut-short one, or more than one; `\u` and
+ * `\U` across Unicode, surrogates and past U+10FFFF; octal; one-letter escapes good and bad; and sometimes
+ * a byte or an escape more, which makes it more than one.
+ */
+export function genCharLiteral(c: Choices): bigint {
+  const k = c.draw(5);
+  let out: number[];
+  if (k === 0n) out = intBytes(genCharText(c));
+  // As `\x` escapes: whole characters, overlong, surrogate, past U+10FFFF, cut short, lone.
+  else if (k === 1n) out = hexEscapes(at(X_FORMS, c.draw(X_FORMS.length - 1)));
+  else if (k === 2n) {
+    const bs: bigint[] = [];
+    for (let i = 1n + c.draw(4); i > 0n; i--) bs.push(c.draw(255));
+    out = hexEscapes(bs);
+  } else if (k === 3n) {
+    // Python builds the list, its last entry a draw, before it draws the index.
+    const p = at([...CHAR_POINTS_U, c.draw(0x10ffff)], c.draw(16));
+    const digits = a(p.toString(16));
+    if (p <= 0xffffn && c.draw(1) !== 0n) out = [...a("\\u"), ...digits.slice(0, 4)];
+    else out = [...a("\\U"), ...digits.slice(0, 8)];
+  } else out = at(CHAR_ESCAPES, c.draw(15));
+  if (c.draw(3) === 0n) out = [...out, ...at(CHAR_MORE, c.draw(4))];
+  return bytesInt(out);
+}
+
 const CHAR_BODIES = [a("a"), a("\\n"), a("\\x41"), a("\\u2200"), a("\\q"), a("ab"), a("\\777"), a("\u00e9"), a("\\U110000"), a("")];
 const SIGNS = [a(""), a(""), a("-"), a("+"), a("\u2212")];
 const ERROR_TOKENS = [a("\u200b"), a("\u00a0"), [0xff], [0xed, 0xa0, 0x80], [0xf5, 0x80, 0x80, 0x80], a("\u2603"), [0x80]];
@@ -356,6 +426,11 @@ export const GENERATORS: Record<string, Generator> = {
   f64any: genF64Any,
   floatlit: genFloatLiteral,
   source: genSourceText,
+  // ast's generators use these too (in Python); registered here since syntax.py went (#1983), so the case
+  // server's `gen` check keeps them equal to common.py's.
+  esctext: genEscapeText,
+  charlit: genCharLiteral,
+  chartext: genCharText,
   // Also eval.py's (through gen_f64_print and gen_int_near), so registered here, where the `gen` check reaches them.
   f64bits: genF64Bits,
   intnear: genIntNear,

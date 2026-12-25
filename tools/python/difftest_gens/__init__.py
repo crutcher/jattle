@@ -7,7 +7,6 @@ import importlib
 # The crates, in the order `CRATES` lists them; `common` first.
 MODULES = [
     "common",
-    "syntax",
     "ast",
     "types",
     "lower",

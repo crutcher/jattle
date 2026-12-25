@@ -1311,6 +1311,11 @@ GENERATORS = {
     "precision": gen_precision,
     "floatlit": gen_float_literal,
     "source": gen_source_text,
+    # ast.py uses these too; registered here since syntax.py went (#1983), so the case server's `gen`
+    # check keeps them equal to common.ts's.
+    "esctext": gen_escape_text,
+    "charlit": gen_char_literal,
+    "chartext": gen_char_text,
     "m4expr": gen_m4_expr,
     "m5prog": gen_m5_program,
     "defprog": gen_def_program,
