@@ -113,7 +113,7 @@ within half a unit) and the cases of the bits (`bits-normal`, `bits-edge` at the
   (`typename_hash`'s constant, a shift in `int32hash`, `bswap64`'s byte mask). `src/objectid/tests.rt`
   checks `objectid` of types with no parameters (names `jl_init_types` makes, from build id 0, and
   three Core declares, from Core's), and of `1`, `-7`, `true`, `Int8(-1)` and `nothing`, against
-  values rc1 printed. The oracle, `tools/python/typehash_model.py`, recomputes all 89 values of two
+  values rc1 printed. The oracle, `tools/typescript/src/typehash_model.ts`, recomputes all 89 values of two
   recorded rc1 runs.
 - **Shortest digits:** `fshort` against Julia's `Base.Ryu.reduce_shortest` agrees on 60,000 floats over three seeds (zeros, subnormals, extremes, NaN payloads skipped) and 20 regressions (2^53 and its neighbours, 1e21 to 1e23, a binade's first float). Seven planted bugs in `shortest` were refused (ties, the lopsided interval, the even ends, the search's start, the skip's guard and its bound).
 - **Remainders:** `frem` and `fround` against Julia's `rem` and `round` agree on 40,000 cases and 18 regressions (signed zeros, subnormals, 1e308 rem 1e-308, ties); three planted bugs in `frem` and `fmod` were refused.

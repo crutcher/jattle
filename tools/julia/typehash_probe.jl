@@ -1,10 +1,10 @@
 # The reference side of the type-hash oracle (#1610; RFC 08's probe). Prints each module's build id, then
 # the reference's own `objectid` and `hash` of the types, instances and modules that
-# `tools/python/typehash_model.py` models, then the print order of four type- and struct-keyed `Dict`s.
+# `tools/typescript/src/typehash_model.ts` models, then the print order of four type- and struct-keyed `Dict`s.
 # Run it in several processes:
 #
 #   tools/shell/julia_probe.sh tools/julia/typehash_probe.jl > run1.txt
-#   python3 -I tools/python/typehash_model.py run1.txt run2.txt run3.txt
+#   bun tools/typescript/src/typehash_model.ts run1.txt run2.txt run3.txt
 #
 # The model reads only the `build_id` lines as input; every other line is what it is checked against.
 
