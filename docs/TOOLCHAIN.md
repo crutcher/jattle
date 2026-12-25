@@ -74,6 +74,46 @@ other work ran). After a change, Bazel still proves whatever depends on it.
 - This is in `~/.bazelrc` and not in this repository's `.bazelrc`, since where to keep the cache, and
   how much of it, is for each machine.
 
+## Portable profile
+
+An agent on another machine (a cloud session, another workstation, a contributor's) can claim items
+off the Agent Queue, build them and hand them off ([RFC #1459](https://github.com/crutcher/verne/issues/1459)).
+It needs less than the coordinator's machine. Run `tools/shell/doctor.sh` first: it reports what the
+machine has, then what an agent on it may claim (`--json` gives the same for agents). It exits 1 if a
+required tool is missing, and it only reads: it installs and changes nothing.
+
+**Required:**
+- **Bazel through Bazelisk,** which reads `.bazelversion` and runs `tools/bazel`, the slot gate. The
+  gate's directory, `~/.cache/verne/bazel-slots`, is made on the first build; with no count set
+  there, it lets two builds run at once.
+- **The Rattle checkout at the pin, with its compiler built:** the path that `MODULE.bazel`'s
+  `local_path_override` names (`../rattle/rattle`), or the `--override_module` line in `user.bazelrc`
+  above. `presubmit.sh` refuses a checkout off the pin, even with `--static`.
+- **`bun`,** for the TypeScript tools, and **Python 3.12 or later** for the rest; `flock`, for the
+  gate.
+
+**Optional.** Without some of these, an agent may claim less:
+
+| Tool | For | Without it |
+|---|---|---|
+| Julia 1.14.0-rc1 (`tools/reference_julia`), found as `julia_probe.sh` finds it (`julia`, or juliaup's `julia +VERSION`; `$JULIA` overrides) | difftests, conformance, the Julia generators | no items whose acceptance compares with Julia (difftests, conformance) |
+| `systemd-run --user`, with the memory controller | `probe.sh`'s memory caps | no limit probes |
+| `gh` | `schedule.py`'s claims, `handoff.sh`, pull requests | the claim comment and the PR made on GitHub by hand |
+| kache | speed only, for Rust builds such as Rattle's bootstrap | nothing |
+
+An agent off this machine claims only what its labels allow (`claim:any` for contributors' agents,
+also `claim:maintainer` for the maintainer's), never `claim:local`, and never one that the doctor's
+`except:` lines rule out.
+
+**Checks before the hand-off.** A portable agent runs what is below the full presubmit:
+`tools/shell/presubmit.sh --static`, the builds (with proofs) and tests of the crates it changes,
+and, with the reference Julia, their difftests. **The full presubmit and the merge stay with the
+coordinator** ([FLOW.md](../FLOW.md)), so a portable machine needn't have what only they need: the
+reference Julia first on the path as the binary itself (not the juliaup launcher), every crate built
+and proved at once (`bazel build //...`, many GB per build), every crate's 5000-case difftests under
+`probe.sh`'s caps, the conformance programs regenerated and compared with Julia, and the checks of the
+built `verne` binary (a long file, and the conformance programs run as `verne FILE`).
+
 ## Commands
 
 ```sh
