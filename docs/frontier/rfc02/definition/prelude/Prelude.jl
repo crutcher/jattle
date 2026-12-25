@@ -173,8 +173,6 @@ end
 
 # only those that were there when it began, each in the newest world
 function run_all(e)
-    t, was = ccall(:jl_get_current_task, Ref{Core.Task}, ()), ccall(:jl_gc_is_in_finalizer, Int8, ()) !== Int8(0)
-    note(t, 3, true)
     while e !== nothing
         try
             e.f === nothing ? Core.setfield!(e.x, :value, nothing) : Core.invokelatest(e.f, e.x)
@@ -183,12 +181,23 @@ function run_all(e)
         end
         e = e.next
     end
-    note(t, 3, was)
     return nothing
 end
 
 finalize_object(x) = run_all(take(e -> e.f !== nothing && e.x === x))
-on_event(n::UInt) = run_all(take(e -> e.number === n))
+
+# What the collector runs between two statements may not switch to another task, and the task's random numbers go on as if nothing had been.
+function on_event(n::UInt)
+    t = ccall(:jl_get_current_task, Ref{Core.Task}, ())
+    was = ccall(:jl_gc_is_in_finalizer, Int8, ()) !== Int8(0)
+    dice = (:rngState0, :rngState1, :rngState2, :rngState3, :rngState4)
+    before = map(x -> Core.getfield(t, x), dice)
+    note(t, 3, true)
+    run_all(take(e -> e.number === n))
+    note(t, 3, was)
+    foreach((x, d) -> Core.setfield!(t, x, d), dice, before)
+    return nothing
+end
 
 # A generated function: its generator is Julia code that gets the types of the arguments, in the world of its method, and gives a CodeInfo.
 # That is kept, for this method and these types, so a generator runs once, and whatever its code holds is the same at the next call.
@@ -437,7 +446,7 @@ end
 # Four things that Julia has no name for. The definition has a row for each, as for any other C function.
 wait_for_event() = ccall(:verne_event, Int, ())
 leave(code) = ccall(:verne_exit, Union{}, (Int32,), code)
-note(t, i, x) = ccall(:verne_note, Cvoid, (Any, Int, Any), t, i, x)       # in a task's object: 1, it has begun; 2, what it's handling now; 3, it's running a finalizer
+note(t, i, x) = ccall(:verne_note, Cvoid, (Any, Int, Any), t, i, x)       # in a task's object: 1, it has begun; 2, what it's handling now; 3, the collector has it run a finalizer
 run_code(code, statics, args) = ccall(:verne_run_code, Any, (Any, Any, Any), code, statics, args)
 
 # jl_lower. `Base._defaultctors` writes the constructors of a struct that has none of its own, and has rc1's lowerer turn them into statements while

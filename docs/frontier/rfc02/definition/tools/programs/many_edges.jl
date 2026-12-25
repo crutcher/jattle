@@ -76,3 +76,13 @@ t048() = f454(1), f454("a"), E(() -> g454(1)), g454(1.5)
 t049() = f455(nothing), f455([1])
 t050() = f456(()), f456((1,)), f456((1, 2))
 t051() = f457(()), f457((1, 2)), f458(()), f458((1, 2), 3)
+# a finalizer that waits; a task with a thread before it begins; types with one value; `invoke` of what has no methods
+mutable struct M52; n::Int; end
+t052() = (m = M52(1); finalizer(x -> (yield(); x.n = 9), m); finalize(m); m.n)
+t053() = (t = @task 1; a = Threads.threadid(t); ccall(:jl_set_task_tid, Cint, (Any, Cint), t, 0); (a, Threads.threadid(t), istaskstarted(t)))
+t054() = (s = String(gensym("")); u = String(gensym("a")); (startswith(s, "###"), startswith(u, "##a#"), startswith(String(gensym()), "###")))
+struct W55; x::Nothing; y::Tuple{}; end
+t055() = Base.issingletontype(W55), isdefined(W55, :instance), W55.instance === W55(nothing, ()), isdefined(Some{Nothing}, :instance), isdefined(M52, :instance), isdefined(Tuple{Nothing,Int}, :instance), Core.TypeofBottom.instance === Union{}
+L(f, xs...) = Base.invokelatest(f, xs...)
+t056() = L(invoke, tuple, Tuple{Int}, 1), L(invoke, isa, Tuple{Int,DataType}, 1, Int), E(() -> L(invoke, identity, Any, 1)), E(() -> L(invoke, tuple, Tuple{Int}, 1.5)), E(() -> L(invoke, identity, Tuple{Int,Int}, 1, 2))
+t057() = E(() -> L(Core.compilerbarrier, :bad, 1)), E(() -> L(Core.invoke_in_world, 5, identity, 1)), E(() -> L(Core._task, identity, -1)), E(() -> L(Core.memoryrefoffset, 1)), E(() -> L(Core.define_method, Main, :f57, 1, 1))
