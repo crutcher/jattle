@@ -116,6 +116,8 @@ the machine in it (#121). Anything else that isn't a report is refused, never re
 - **Only compare reports from the same machine and build.** A report doesn't know either.
 - **Pass inputs through `black_box`.** `repeat` keeps each result, but the optimizer may still compute it once,
   outside the loop, if it knows the inputs. A time that is the same at every size, or 40 doublings, shows that.
+- **Return the result from `work`.** If the closure discards it (`let _ = f(x);`, or a trailing `;`), `repeat`
+  keeps only `()`, and the optimizer may delete the work. The time is then tiny and the same at every size.
 - **Make inputs when the suite is made.** All that `run` does is timed.
 - **Freeing a result is timed too,** since `repeat` drops it.
 - **Give each benchmark a name of its own.** `--against` compares with the first line of that name.
