@@ -11,3 +11,4 @@ What `treeform` claims, and how each claim stands (#369; the format is `tools/py
 | `treeform.write-injective` | two trees with one text are one tree, if both are well formed for the same `kinds` and no deeper than `MAX_DEPTH` | proved: `write-injective` | `treeform.read-write` |
 | `treeform.julia` | the form is the one that JuliaSyntax's trees are written in: each `.tree` file of the parse corpus reads, and writes back the same bytes | checked: `rewrites_every_tree` | `treeform.write`, `treeform.read` |
 | `treeform.errors` | an error names the line it is on, and a tree of `MAX_DEPTH` levels is read, written and dropped within a test thread's stack | checked: `refuses_what_is_no_tree` and `bounds_the_depth` | |
+| `treeform.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` and `panics_only_if` for a test); a caller's proof uses both | proved: `marks` | |
