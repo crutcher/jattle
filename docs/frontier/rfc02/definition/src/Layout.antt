@@ -6,10 +6,13 @@ from native.Bool use eqb, leb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
-from julia.State use Decl, Defs, Kind, Ty, Vals, abstract, bottom, boxed, empty, more, mutable, named, plain, primitive, typ, union
-from julia.Lists use if_some, len, nth, then_some
-from julia.Types use decl, field_types, is_named, members, open_ty, params
-from julia.Known use GenericMemory′, NamedTuple′, Tuple′
+from julia.State use
+    Decl, Defs, Kind, Ref, Ty, Val, Vals, abstract, bottom, boxed, empty, every, more, mutable, named, only, plain, primitive, tvar, typ, type,
+    union, var
+from julia.Lists use if_some, join, len, nth, then_some
+from julia.Types use alike, decl, field_types, has_ty, is_named, kind_of, members, open_ty, params, super_of, types_given, unbound, var_ref
+from julia.Known use
+    DataType, GenericMemory′, NamedTuple′, Tuple′, TypeEgal, TypeEq, TypeofBottom, Union, UnionAll
 
 pub record Layout : Type 0 where
   pub size : ℕ  -- bytes of a value
@@ -92,6 +95,82 @@ abbrev mutual
   concretes D (more (typ t) vs) = concrete D t && concretes D vs
   concretes D vs = false
 
+-- ---- Types with a free variable: is the layout the same, whatever the variable stands for?
+
+-- the types of types, rc1's `jl_is_kind`
+abbrev pub is_kind : Ty → Bool
+is_kind t = has_ty t (DataType ∷ UnionAll ∷ Union ∷ TypeofBottom ∷ TypeEq ∷ TypeEgal ∷ [])
+
+-- a field, or a union's member, that is a reference whatever the variables stand for that aren't bound in `bs`
+abbrev pub always_boxed : Defs → List Ref → Ty → Bool
+always_boxed D bs (named k ps) = not (eqb k Tuple′ || eqb k NamedTuple′)
+  && elim (nth D.types k) [ some d ↦ elim d.kind [ plain n ↦ false | primitive n ↦ false | _ ↦ true ] | none ↦ false ]
+always_boxed D bs (type (typ bottom)) = false
+always_boxed D bs (type x) = not (open_ty bs (type x))
+always_boxed D bs (only x) = not (open_ty bs (only x))
+always_boxed D bs t = false
+
+-- Is the type, or one above it, made by declaration `m`?
+abbrev pub climbs : ℕ → Defs → ℕ → Ty → Bool
+climbs zero D m t = false
+climbs (suc k) D m t = is_named m t || (not (is_named 0 t) && elim (super_of D t) [ some u ↦ climbs k D m u | none ↦ false ])  -- 0 is `Any`
+
+-- Could a type of declaration `m` have a value in common with this one, going by names alone? rc1's `tname_intersection`
+abbrev pub on_one_line : Defs → Ty → Ty → Bool
+on_one_line D (named m qs) (named n ps) = climbs 100 D m (named n ps) || climbs 100 D n (named m qs)
+  || (alike TypeEq (named n ps) && is_kind (named m qs)) || (is_kind (named n ps) && (alike TypeEq (named m qs) || alike TypeEgal (named m qs)))
+on_one_line D s t = false
+
+abbrev pub may_meet : Defs → ℕ → Ty → Bool
+may_meet D m (named n ps) = on_one_line D (named m empty) (named n ps)
+may_meet D m (union a b) = may_meet D m a || may_meet D m b
+may_meet D m (every v t) = may_meet D m t
+may_meet D m (var (tvar r x lo hi)) = may_meet D m hi
+may_meet D m (type x) = on_one_line D (named m empty) TypeEq
+may_meet D m (only (typ t)) = on_one_line D (named m empty) (kind_of t)
+may_meet D m t = false
+
+-- a union's members, also those under a `where`: is a variable free in it, and may it stand inline?
+abbrev pub parts : Defs → Bool → List Ref → Ty → List (Ty × Bool × Bool)
+parts D inside bs (union a b) = join (parts D inside bs a) (parts D inside bs b)
+parts D inside bs (every v t) = parts D true (var_ref v ∷ bs) t
+parts D inside bs (var (tvar r x lo hi)) = (var (tvar r x lo hi), unbound r bs || open_ty bs lo || open_ty bs hi, not inside) ∷ []
+parts D inside bs t = (t, open_ty bs t, not inside && not (always_boxed D bs t)) ∷ []
+
+-- Could two of them become one, or one a part of the other? Two references may: that changes nothing.
+abbrev pub merges : Defs → Ty × Bool × Bool → List (Ty × Bool × Bool) → Bool
+merges D a [] = false
+merges D a (b ∷ bs) = ((a.1 || b.1) && (a.2 || b.2) && elim b.0 [
+    named n ps ↦ may_meet D n a.0
+  | _ ↦ elim a.0 [ named n ps ↦ may_meet D n b.0 | _ ↦ true ]
+  ]) || merges D a bs
+
+abbrev pub some_merge : Defs → List (Ty × Bool × Bool) → Bool
+some_merge D [] = false
+some_merge D (a ∷ bs) = merges D a bs || some_merge D bs
+
+abbrev pub any_waits : (Ty → Bool) → List Ty → Bool
+any_waits f [] = false
+any_waits f (t ∷ ts) = f t || any_waits f ts
+
+abbrev pub given_tys : List Val → List Ty
+given_tys [] = []
+given_tys (typ t ∷ vs) = t ∷ given_tys vs
+given_tys (_ ∷ vs) = given_tys vs
+
+-- **Does the layout of a field of this type wait for a variable that isn't bound in `bs`?** rc1's own rule, `layout_uses_free_typevars`, case by case.
+-- It says so of every tuple type that isn't concrete, also of one without a variable, such as `Tuple{Real}`.
+abbrev pub waits_in : ℕ → Defs → List Ref → Ty → Bool
+waits_in zero D bs t = true
+waits_in (suc n) D bs (var v) = unbound (var_ref v) bs
+waits_in (suc n) D bs (every v t) = open_ty bs (every v t) || waits_in n D (var_ref v ∷ bs) t
+waits_in (suc n) D bs (union a b) = some_merge D (parts D false bs (union a b)) || waits_in n D bs a || waits_in n D bs b
+waits_in (suc n) D bs (named k ps) = not (concrete D (named k ps) || always_boxed D bs (named k ps)) && (eqb k Tuple′
+  || any_waits (waits_in n D bs) (cond (eqb k NamedTuple′) (given_tys (params (named k ps))) (field_types D (named k ps))))
+waits_in (suc n) D bs (type (typ t)) = open_ty bs t && waits_in n D bs t
+waits_in (suc n) D bs (only (typ t)) = open_ty bs t && waits_in n D bs t
+waits_in (suc n) D bs t = false
+
 -- The layout of a declared type, by its declaration, from those of its fields. A tuple type without a value of its own, such as `Tuple{Any}`,
 -- stands for others, so its values are references.
 abbrev pub lay_named : (Ty → Option Layout) → Defs → ℕ → Ty → Decl → Option Layout
@@ -104,7 +183,7 @@ lay_named f D k t d = cond (eqb k Tuple′ || eqb k NamedTuple′) (cond (concre
 -- The layout of a field, or an element, of this type. The number bounds how deep types are nested in each other; none: it wasn't enough.
 abbrev pub lay : ℕ → Defs → Ty → Option Layout
 lay zero D t = none
-lay (suc n) D (named k ps) = cond (open_ty [] (named k ps)) (some pointer) (then_some (nth D.types k) (lay_named (λ u. lay n D u) D k (named k ps)))
+lay (suc n) D (named k ps) = cond (open_ty [] (named k ps) && waits_in (suc n) D [] (named k ps)) (some pointer) (then_some (nth D.types k) (lay_named (λ u. lay n D u) D k (named k ps)))
 lay (suc n) D (union a b) = if_some (every_one (λ u. lay n D u) (members (union a b) [])) union_layout
 lay (suc n) D _ = some pointer
 
@@ -114,6 +193,13 @@ DEEP = 1000
 
 abbrev pub layout_of : Defs → Ty → Option Layout
 layout_of D t = lay DEEP D t
+
+-- Do all types of this declaration have one layout, whatever their parameters are?
+abbrev pub one_layout : Defs → ℕ → Bool
+one_layout D n = not (eqb n Tuple′ || eqb n NamedTuple′ || eqb n GenericMemory′) && elim (nth D.types n) [
+    some d ↦ elim d.kind [ abstract ↦ false | _ ↦ not (any_waits (waits_in DEEP D []) (types_given D n d)) ]
+  | none ↦ false
+  ]
 
 -- Is a value of this type only bits: a number, or a struct of nothing but such?
 abbrev pub all_pass : (Ty → Bool) → List Ty → Bool
