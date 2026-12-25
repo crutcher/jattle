@@ -90,6 +90,9 @@ CORPUS = {
         "A where T>:Int",
         "A where Int<:T<:Number",
         "Pair{T, S} where {T, S<:T}",
+        "Vector{<:Integer}",
+        "Pair{<:Integer, >:Int}",
+        "Pair{<:Integer, T} where T",
     ],
 }
 

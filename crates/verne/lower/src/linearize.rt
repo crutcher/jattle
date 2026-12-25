@@ -72,12 +72,14 @@ pub struct Ctx {
     pub target: Option<LOperand>,
     pub pos: u64,
     pub count: u64,
+    /// The operands of the values bound to names (#1235), the innermost first.
+    pub ssa: Vec<(Vec<u8>, LOperand)>,
 }
 
 impl Model for Ctx {
     ghost Value = { lw.Ctx };
     ghost Ctx = {
-        λ slots loops elem target pos count. record { slots = slots; loops = loops; elem = elem; target = target; pos = pos; count = count }
+        λ slots loops elem target pos count ssa. record { slots = slots; loops = loops; elem = elem; target = target; pos = pos; count = count; ssa = ssa }
     };
 }
 
@@ -655,7 +657,7 @@ fn indices(n: u64, c: &Ctx, t: &LOperand, k: u64, m: u64, rev: Vec<Res>, b: &mut
 {
     let mut rest = rev;
     if let Some(i) = rest.pop() {
-        let at = Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: Some(dup(t)), pos: k, count: m };
+        let at = Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: Some(dup(t)), pos: k, count: m, ssa: copy_ssa(&c.ssa) };
         let v = cmp(n, &at, i, b);
         out.push(v);
         indices(n, c, t, k.saturating_add(1), m, rest, b, out);
@@ -726,7 +728,7 @@ fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> 
     } else {
         ex
     };
-    let inner = Ctx { slots: c.slots, loops: inside((cont, brk), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count };
+    let inner = Ctx { slots: c.slots, loops: inside((cont, brk), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa) };
     let _ = cmp(n, &inner, body, b);
     place(cont, b);
     let mut next: Vec<LOperand> = Vec::new();
@@ -1024,6 +1026,41 @@ fn copy_loops(loops: &[(usize, usize)]) -> Vec<(usize, usize)>
     out
 }
 
+/// The values bound to names, copied (#1235).
+fn copy_ssa(ssa: &[(Vec<u8>, LOperand)]) -> Vec<(Vec<u8>, LOperand)>
+    ensures { result ≡ ssa.now }
+{
+    let mut out: Vec<(Vec<u8>, LOperand)> = Vec::new();
+    for x in ssa {
+        out.push((copy(&x.0), dup(&x.1)));
+    }
+    out
+}
+
+/// The operand bound to a name, the innermost binding's (`lw.ssa_op`, #1235).
+fn ssa_op(x: &[u8], ssa: &[(Vec<u8>, LOperand)]) -> Option<LOperand>
+    ensures { result ≡ lw.ssa_op x.now ssa.now }
+{
+    for p in ssa {
+        if lexer::scan::same(&p.0, x) {
+            return Some(dup(&p.1));
+        }
+    }
+    None
+}
+
+/// The context with `x` bound to the operand `o` too (`lw.with_ssa`, #1235).
+fn with_ssa(c: &Ctx, x: Vec<u8>, o: LOperand) -> Ctx
+    ensures { result ≡ lw.with_ssa c.now x o }
+{
+    let mut ssa: Vec<(Vec<u8>, LOperand)> = Vec::new();
+    ssa.push((x, o));
+    for p in &c.ssa {
+        ssa.push((copy(&p.0), dup(&p.1)));
+    }
+    Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: dup_target(&c.target), pos: c.pos, count: c.count, ssa }
+}
+
 /// A loop's labels before the enclosing ones.
 fn inside(l: (usize, usize), loops: &[(usize, usize)]) -> Vec<(usize, usize)>
     ensures { result ≡ l ∷ loops.now }
@@ -1058,6 +1095,7 @@ fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
         target: dup_target(&c.target),
         pos: c.pos,
         count: c.count,
+        ssa: copy_ssa(&c.ssa),
     };
     emit_(LStmt::GotoIfNot(vk, ex), b);
     let _ = cmp(n, &inner, body, b);
@@ -1190,6 +1228,16 @@ fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
             let _ = cmp(n - 1, c, x1, b);
             cmp(n - 1, c, y, b)
         }
+        Res::SsaLet(x, p) => {
+            let (v, body) = *p;
+            let o = cmp(n - 1, c, v, b);
+            let inner = with_ssa(c, x, o);
+            cmp(n - 1, &inner, body, b)
+        }
+        Res::SsaRef(x) => match ssa_op(&x, &c.ssa) {
+            Some(o) => o,
+            None => unsupported(b),
+        },
         Res::Void => LOperand::Literal(Value::Nothing),
         Res::Head(h) => node(n - 1, c, h, Vec::new(), b),
         Res::App(p) => {
@@ -1523,7 +1571,7 @@ fn slot_names(names: &[Vec<u8>], extra: usize) -> Vec<Vec<u8>>
 fn lower_build(names: &[Vec<u8>], k: usize, r: Res) -> Build
     ensures { result ≡ lw.lower_build names.now k r }
 {
-    let c = Ctx { slots: names.len(), loops: Vec::new(), elem: LOperand::Literal(Value::Nothing), target: None, pos: 0, count: 0 };
+    let c = Ctx { slots: names.len(), loops: Vec::new(), elem: LOperand::Literal(Value::Nothing), target: None, pos: 0, count: 0, ssa: Vec::new() };
     let mut b = Build { items: Vec::new(), temps: 0, labels: 0, extra: 0, base: k, defs: Vec::new() };
     let v = cmp(FUEL, &c, r, &mut b);
     emit_(LStmt::Ret(v), &mut b);

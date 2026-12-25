@@ -44,7 +44,7 @@ from Rattle.ir.specs.Linear use
 from Rattle.lower.specs.Scopes use
     Res, r_lit, r_quoted, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void, r_destructure, loop,
     take_slot, take_global, r_elem, r_fn_decl, r_method, r_type_decl, r_struct_decl, r_new
-from Rattle.lower.specs.Scopes use r_core
+from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref
 from Rattle.types.specs.Typeof use type_value
 use Rattle.eval.specs.Eval as e
 
@@ -117,6 +117,18 @@ pub record Ctx : Type 0 where
   pub target : Option LOperand
   pub pos : ℕ
   pub count : ℕ
+  -- The operands of the values bound to names (`r_ssa_let`, #1235), the innermost first.
+  pub ssa : List (List ℕ × LOperand)
+
+-- The operand bound to a name, the innermost binding's (#1235).
+abbrev pub ssa_op : List ℕ → List (List ℕ × LOperand) → Option LOperand
+ssa_op x [] = none
+ssa_op x (p ∷ ps) = cond (same p.0 x) (some p.1) (ssa_op x ps)
+
+-- The context with `x` bound to the operand `o` too.
+abbrev pub with_ssa : Ctx → List ℕ → LOperand → Ctx
+with_ssa c x o = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c; pos = Ctx.pos c;
+  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c }
 
 -- A slot where branches meet, past the bindings' slots.
 abbrev pub merge_slot : Ctx → Build → ℕ × Build
@@ -343,7 +355,7 @@ curly_node go c args b = cond (has_assign args) (unsupported b)
 
 -- The context of index `k` of `m` into the value `t` (#417).
 abbrev pub at_index : Ctx → LOperand → ℕ → ℕ → Ctx
-at_index c t k m = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = some t; pos = k; count = m }
+at_index c t k m = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = some t; pos = k; count = m; ssa = Ctx.ssa c }
 
 -- The indices' values, index `k` on of `m`, into the value `t`.
 abbrev pub indices : (Ctx → Res → Build → LOperand × Build) → Ctx → LOperand → ℕ → ℕ → List Res → Build → List LOperand × Build
@@ -456,7 +468,7 @@ while_node go c (k ∷ body ∷ []) b =
   let ex = new_label top.1 in
   let rk = go c k (place top.0 ex.1) in
   let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0) ∷ Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
-    pos = Ctx.pos c; count = Ctx.count c } in
+    pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c } in
   let rb = go inner body (emit_ (l_gotoifnot rk.0 ex.0) rk.1) in
   (nothing_op, place ex.0 (emit_ (l_goto top.0) rb.1))
 while_node go c other b = unsupported b
@@ -596,7 +608,7 @@ for_node go c later it body b =
   let e = field_op n.0 1 (emit_ (l_gotoifnot going.0 ex.0) going.1) in
   let st = field_op n.0 2 e.1 in
   let inner : Ctx = record { slots = Ctx.slots c; loops = (cont.0, break_of later c ex.0) ∷ Ctx.loops c; elem = e.0;
-    target = Ctx.target c; pos = Ctx.pos c; count = Ctx.count c } in
+    target = Ctx.target c; pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c } in
   let rb = go inner body st.1 in
   let s1 = call_of (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) (place cont.0 rb.1) in
   (nothing_op, place ex.0 (emit_ (l_goto top.0) (set_to m.0 s1.0 s1.1)))
@@ -753,6 +765,9 @@ cmp (suc n) c (init k v (block ids body)) b =
   let r = cmp n c v b in cmp n c body (assigned (l_to_slot (sat_add k 1)) (r.0, newvars ids r.1)).1
 cmp (suc n) c (init k v body) b = cmp n c body (assigned (l_to_slot (sat_add k 1)) (cmp n c v b)).1
 cmp (suc n) c (r_seq x y) b = cmp n c y (cmp n c x b).1
+-- A value bound to a name (#1235): its operand, which the body reads for the name, as a statement's value.
+cmp (suc n) c (r_ssa_let x v body) b = let r = cmp n c v b in cmp n (with_ssa c x r.0) body r.1
+cmp (suc n) c (r_ssa_ref x) b = elim (ssa_op x (Ctx.ssa c)) [ | some o ↦ (o, b) | none ↦ unsupported b ]
 cmp (suc n) c void b = (nothing_op, b)
 cmp (suc n) c (r_head h) b = node (cmp n) c h [] b
 cmp (suc n) c (r_app f a) b = app_node (cmp n) c (rspine (r_app f a)) b
@@ -776,7 +791,7 @@ fuel = 1152921504606846976
 -- `k` method bodies: its value returned at the end; and its methods' bodies (#656).
 abbrev pub lower_build : List (List ℕ) → ℕ → Res → Build
 lower_build names k r =
-  let c0 : Ctx = record { slots = length names; loops = []; elem = nothing_op; target = none; pos = 0; count = 0 } in
+  let c0 : Ctx = record { slots = length names; loops = []; elem = nothing_op; target = none; pos = 0; count = 0; ssa = [] } in
   let res = cmp fuel c0 r (empty_at k) in
   emit_ (l_ret res.0) res.1
 

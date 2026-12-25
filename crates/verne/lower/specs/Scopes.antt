@@ -24,7 +24,7 @@ from Rattle.ast.specs use Lit, Span
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral, PType
-from Rattle.lower.specs.Desugar use core_ref as c_core_ref
+from Rattle.lower.specs.Desugar use core_ref as c_core_ref, ssa_let as c_ssa_let, ssa_ref as c_ssa_ref
 from Rattle.lower.specs.Desugar use lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
     app as c_app, assign, decl_local, decl_global, scope, let_in, loop_for, next_elem, seq as c_seq, bad as c_bad,
     destructure, pnames, next_outer, the_elem, kw_repeat, invalid, mem, fn_decl, method, param, type_decl, struct_decl
@@ -57,6 +57,7 @@ direct (decl_local x) = record { assigned = []; decls = (x, false) ∷ [] }
 direct (decl_global x) = record { assigned = []; decls = (x, true) ∷ [] }
 direct (next_elem x) = record { assigned = x ∷ []; decls = [] }
 direct (c_seq a b) = join (direct a) (direct b)
+direct (c_ssa_let x a b) = join (direct a) (direct b)
 direct (destructure p sp v) = join (record { assigned = pnames p; decls = [] }) (direct v)
 direct (let_in k x v body) = direct v
 direct (loop_for l it body) = join (direct it) (direct body)
@@ -100,6 +101,9 @@ pub data Res : Type 0 where
   r_quoted : List ℕ → Res
   -- A global of Core (#1235).
   r_core : List ℕ → Res
+  -- A value bound to a name for the body alone, with no local, and the name read (#1235): a curly's bounds.
+  r_ssa_let : List ℕ → Res → Res → Res
+  r_ssa_ref : List ℕ → Res
   r_head : Head → Res
   r_named : List ℕ → Res
   r_kw : Res
@@ -152,6 +156,7 @@ rsize (block ids b) = rsize b + 1
 rsize (init k v b) = rsize v + rsize b + 1
 rsize (loop l it b) = rsize it + rsize b + 1
 rsize (r_seq a b) = rsize a + rsize b + 1
+rsize (r_ssa_let x a b) = rsize a + rsize b + 1
 rsize (r_destructure p v) = rsize p + rsize v + 1
 rsize (r_method f at ns ts b) = rsize b + 1
 rsize other = 1
@@ -224,6 +229,7 @@ first_assign x (c_app f a) = first_of (first_assign x f) (first_assign x a)
 first_assign x (assign y sp v) = cond (same x y) (some sp) (first_assign x v)
 first_assign x (destructure p sp v) = cond (mem x (pnames p)) (some sp) (first_assign x v)
 first_assign x (c_seq a b) = first_of (first_assign x a) (first_assign x b)
+first_assign x (c_ssa_let y a b) = first_of (first_assign x a) (first_assign x b)
 first_assign x (let_in k y v body) = first_assign x v
 first_assign x (loop_for l it body) = first_of (first_assign x it) (first_assign x body)
 first_assign x other = none
@@ -297,6 +303,7 @@ abbrev pub outers : Core → List (List ℕ)
 outers (c_app f a) = outers f ++ outers a
 outers (assign x sp v) = outers v
 outers (c_seq a b) = outers a ++ outers b
+outers (c_ssa_let x a b) = outers a ++ outers b
 outers (let_in k x v body) = outers v
 outers (loop_for l it body) = outers it ++ outers body
 outers (next_outer x) = x ∷ []
@@ -332,6 +339,7 @@ jl_first (scope k b) = jl_first b
 jl_first (let_in k x v b) = or_else (jl_first v) (jl_first b)
 jl_first (loop_for l it b) = or_else (jl_first it) (jl_first b)
 jl_first (c_seq a b) = or_else (jl_first a) (jl_first b)
+jl_first (c_ssa_let x a b) = or_else (jl_first a) (jl_first b)
 jl_first (destructure p sp v) = cond (short p v) (some short_tuple) (jl_first v)
 jl_first (method f at ps b) = jl_first b
 jl_first kw_repeat = some repeated_kw
@@ -345,6 +353,7 @@ has_invalid (scope k b) = has_invalid b
 has_invalid (let_in k x v b) = has_invalid v || has_invalid b
 has_invalid (loop_for l it b) = has_invalid it || has_invalid b
 has_invalid (c_seq a b) = has_invalid a || has_invalid b
+has_invalid (c_ssa_let x a b) = has_invalid a || has_invalid b
 has_invalid (destructure p sp v) = has_invalid p || has_invalid v
 has_invalid (method f at ps b) = has_invalid b
 has_invalid invalid = true
@@ -422,6 +431,11 @@ res known env h (c_seq a b) st =
   let ra = res known env h a st in
   let rb = res known env h b ra.1 in
   (r_seq ra.0 rb.0, rb.1)
+res known env h (c_ssa_let x a b) st =
+  let ra = res known env h a st in
+  let rb = res known env h b ra.1 in
+  (r_ssa_let x ra.0 rb.0, rb.1)
+res known env h (c_ssa_ref x) st = (r_ssa_ref x, st)
 res known env h (scope k body) st =
   let o = open_block known env false (not (is_hard k) && not h) none (direct body) body (check_outers env (outers body) st) in
   let rb = res known (o.0 ∷ env) (h || is_hard k) body o.2 in
