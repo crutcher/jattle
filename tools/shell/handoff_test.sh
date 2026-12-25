@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests of tools/shell/handoff.sh against a fake `gh` on the PATH, without the network: the label-only
 # fallback for an account that can't write the schedule project (#1461), the `**Handed off**` comments,
-# and a second run posting nothing new. The presubmit's static checks run it.
+# a second run posting nothing new, and a gh as old as 2.46, which has no `closingIssuesReferences` in
+# `gh pr view --json` (#1526). The presubmit's static checks run it.
 #
 #   tools/shell/handoff_test.sh
 set -euo pipefail
@@ -13,9 +14,18 @@ mkdir -p "$WORK/bin" "$WORK/comments"
 # The fake gh: answers what handoff.sh asks, already filtered as its --jq would be, and logs each call.
 # PRs: 1470 closes #1460 and names it; 1471 closes #1461 and names #1459 (an open issue) and #1470 (a
 # PR); 1472 closes #1461 and names #1300 (closed). FAKE_GH_EDIT_FAILS=1: `gh project item-edit` fails.
+# FAKE_GH_OLD=1: gh 2.46.0, whose `gh pr view --json` refuses `closingIssuesReferences` as it does.
 cat > "$WORK/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "gh $*" >> "$FAKE_GH/log"
+info() {  # a PR's number and URL, closing issues, and title, as handoff.sh's jq writes them
+  case "$1" in
+    1470) printf '1470 https://github.com/crutcher/verne/pull/1470\n1460\nschedule.py: claims (#1460)\n' ;;
+    1471) printf '1471 https://github.com/crutcher/verne/pull/1471\n1461\nhandoff.sh (#1459 layer 2, on #1470)\n' ;;
+    1472) printf '1472 https://github.com/crutcher/verne/pull/1472\n1461\nmore of it (#1300)\n' ;;
+    *) echo "no PR $1" >&2; exit 1 ;;
+  esac
+}
 case "$1 $2" in
   "project view") echo PVT_1 ;;
   "project field-list") echo "F_status OPT_handoff" ;;
@@ -23,12 +33,16 @@ case "$1 $2" in
   "project item-edit")
     if [ "${FAKE_GH_EDIT_FAILS:-}" = 1 ]; then echo "GraphQL: Resource not accessible by user" >&2; exit 1; fi ;;
   "pr view")
-    case "$3" in
-      1470) printf '1470 https://github.com/crutcher/verne/pull/1470\n1460\nschedule.py: claims (#1460)\n' ;;
-      1471) printf '1471 https://github.com/crutcher/verne/pull/1471\n1461\nhandoff.sh (#1459 layer 2, on #1470)\n' ;;
-      1472) printf '1472 https://github.com/crutcher/verne/pull/1472\n1461\nmore of it (#1300)\n' ;;
-      *) echo "no PR $3" >&2; exit 1 ;;
-    esac ;;
+    if [[ "$*" == *closingIssuesReferences* ]] && [ "${FAKE_GH_OLD:-}" = 1 ]; then
+      echo 'Unknown JSON field: "closingIssuesReferences"' >&2; exit 1
+    fi
+    n=${3##*/}  # a number, or a URL's last part
+    [[ "$*" == *"--json number --jq .number"* ]] || { echo "fake gh: unexpected: $*" >&2; exit 3; }
+    info "$n" > /dev/null && echo "$n" ;;
+  "api graphql")
+    n=$(sed -nE 's/.* -F n=([0-9]+) .*/\1/p' <<< "$*")
+    [[ "$*" == *"closingIssuesReferences(first: 50)"* ]] || { echo "fake gh: unexpected query: $*" >&2; exit 3; }
+    info "$n" ;;
   *)
     [ "$1" = api ] || { echo "fake gh: unexpected: $*" >&2; exit 3; }
     shift
@@ -105,7 +119,18 @@ grep -q 'Resource not accessible' "$WORK/err" || fail "the note doesn't give gh'
 expect_eq "item-edit tries" "$(grep -c '^gh project item-edit' "$WORK/log")" 1
 expect_eq "#1461 after a refusal" "$(comments 1461)" '**Handed off** #1471 by `napes/7f3a21`'
 
-# 5. No PR: the usage, exit 2.
+# 5. gh 2.46.0 (#1526), a PR given by its URL: the label, Status Handoff and the comment, as with a
+#    current gh; no call asks `gh pr view` for closingIssuesReferences.
+rm -f "$WORK/comments/"*
+FAKE_GH_OLD=1 run --agent napes/7f3a21 https://github.com/crutcher/verne/pull/1471 || fail "the gh 2.46 run exits $? ($(cat "$WORK/err"))"
+grep -q 'pr view.*closingIssuesReferences' "$WORK/log" && fail "asked gh pr view for closingIssuesReferences"
+expect_eq "2.46 label" "$(grep -c 'api -X POST repos/crutcher/verne/issues/1471/labels' "$WORK/log")" 1
+expect_eq "2.46 item-edit" "$(grep -c '^gh project item-edit' "$WORK/log")" 1
+expect_eq "2.46 #1461" "$(comments 1461)" '**Handed off** #1471 by `napes/7f3a21`'
+expect_eq "2.46 #1459" "$(comments 1459)" '**Handed off** #1471 by `napes/7f3a21`'
+expect_eq "2.46 output" "$(cat "$WORK/out" | head -1)" "handoff: https://github.com/crutcher/verne/pull/1471"
+
+# 6. No PR: the usage, exit 2.
 code=0; run || code=$?
 expect_eq "usage exit" "$code" 2
 grep -q 'handoff.sh \[--agent REF\] PR' "$WORK/err" || fail "no usage: $(cat "$WORK/err")"
