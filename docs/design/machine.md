@@ -69,6 +69,21 @@ With no method bodies, nothing is ever pushed, and the machine is the evaluator 
 - `s_eval_ir-flat`: so `s_eval_ir` is `eval_ir`. Lowering's theorem, `lower-refines`, is stated over
   `s_eval_ir`.
 
+## One step, two drivers
+
+A statement is run by one piece of the spec, `s_step`, and by one piece of the code, `s_step`, on both
+roots. Dispatch is shared too: `s_apply` finds the method and builds its frame (`Called`: a value at once,
+or `enter k fr`). What differs is only what is done with an `enter`:
+
+- the recursion runs the body there, by `run_called` (the spec's `apply` is `s_apply` then
+  `run_called`), and the code's `step` calls `run_body`;
+- the machine pushes it (`moved`'s `s_call` case).
+
+`step-factor` (`lemmas/Machine.antt`) states it: the recursion's `step_with` is `s_step`, then
+`run_control` (a push run by recursion, its value put at its `Dest` by `deliver`). The code's `step` is
+proved against `step_with` through it. What is not shared is each root's driver: `run_from` with its
+recursive call, and `s_run` with its callers' list.
+
 ## Two roots
 
 The recursion (`eval_ir`, `eval_ir_in`, `run_program`) and the machine (`s_eval_ir`, `s_eval_ir_in`,
