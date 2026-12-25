@@ -20,6 +20,7 @@ What `base` claims, and how each claim stands (#369; the format is `tools/python
 | `base.same` | `same` is `===` | proved: `same` | |
 | `base.same-bytes` | `same_bytes` is equality of byte strings (a symbol's name, #740), symmetric and transitive as `===` needs | proved: `same_bytes` | |
 | `base.lookup-of` | `values::lookup_of` is `specs.lookup_of`, the type by which a call looks a value up, as a `MethodError` lists its arguments' (#1004): `Core.TypeEgal{T}` for a type `T`, `Core.TypeofBottom` for `Union{}`, and any other value's `type_of`, in which a type, inside a tuple too, is its kind (`kind_text`) | proved: `lookup_of` | |
+| `base.text` | `string` and `str_bytes` are `specs.str` and `specs.str_of` (#744); `print_char` writes a `Char`'s bytes, `p.char_bytes` (its top byte, then each next while a byte below it is set); a string is `===` by its bytes, a character by its word, and `identical`'s laws hold of both | proved: `print_char` | `base.same`, `base.same-bytes` |
 | `base.julia` | the builtins are Julia's | checked: `difftest base iadd`, and the other ops of `difftest base` | |
 | `base.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |
 | `base.exception-kind` | `Exception::kind` is an exception's Julia type, `specs.exception_kind` (MethodError's three printings and TypeError's two each one kind) | proved: `Exception::kind` | |
