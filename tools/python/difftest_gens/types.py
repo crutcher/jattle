@@ -572,6 +572,17 @@ def gen_value_program(c):
     return Program(out)
 
 
+def gen_vhash_program(c):
+    """A value for `vhash` (#1652): `typeof`'s leaves and twelve more (`-1`, `false`, `-0.0`, `:a`, `:b`, `+`,
+    `1.5`, and instances of structs of `Main`), tuples of up to 4 and `Q(x)` around any, nested; it starts
+    with a leaf."""
+    out = bytearray([c.draw(21)])
+    for _ in range(c.draw(10)):
+        k = c.draw(5)
+        out.append(c.draw(21) if k > 1 else (40 if k == 1 else 32 + c.draw(4)))
+    return Program(out)
+
+
 GENERATORS = {
     "typeprog": gen_type_program,
     "rangeprog": lambda c: gen_type_program(c, ranges=True),
@@ -582,6 +593,7 @@ GENERATORS = {
     "msprog": gen_ms_program,
     "dispatchprog": gen_dispatch_program,
     "valueprog": gen_value_program,
+    "vhashprog": gen_vhash_program,
     "gnormprog": gen_gnorm_program,
 }
 
@@ -596,6 +608,7 @@ CRATE = {
         "ms": ["msprog"],
         "dispatch": ["dispatchprog"],
         "typeof": ["valueprog"],
+        "vhash": ["vhashprog"],
         "flags": ["rangeprog"],
         "thash": ["rangeprog"],
         "layout": ["typeprog"],
