@@ -1,6 +1,6 @@
 # run_conformance: M4's and M5's programs against Julia
 
-Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`, the core of
+Each program in [`tests/conformance/run`](../run) runs through `cli::interpret` by each evaluator, the core of
 `verne FILE` (#291). It must give the status and output that the reference Julia (1.14, `tools/reference_julia`) gives (#292).
 
 ## What it checks
@@ -35,6 +35,11 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
   so a program here keeps the default.
   Each `.out` file is the status line, then the warnings (none for most), then what the program printed. `tests/conformance/regenerate.sh` writes it by running
   `julia FILE`, and presubmit checks that regenerating changes nothing.
+- **Both evaluators** (#921, #1566): every program runs by the recursion and by the machine
+  (`cli::interpret_deep(root, …)`), which must give the same text, byte for byte, before it is held
+  against Julia's; a difference prints both. `both_evaluators_agree_on_every_program` (checker
+  `Roots`) holds the two to each other on every program of `run`, `syntax_errors`, `reports` and
+  `unsupported`, Julia aside, so a program known to differ from Julia isn't let off.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the
   programs that must still differ; none do now. One that starts to agree fails the test until it
   leaves the list.
@@ -45,7 +50,8 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret`,
 bazel test //tests/conformance/run_check:run_test --test_output=errors
 ```
 
-- **On success:** the log says `run: N agree, and M differ as known`.
+- **On success:** the log says `run: N agree, and M differ as known`, once for Julia and once for the
+  evaluators against each other.
 - **On a failure:** the log names the program, then what `verne` gives and what Julia gives.
 - **To add a program:** add `run/NAME.jl` and run `tests/conformance/regenerate.sh`, with the reference
   Julia on the path.
@@ -56,6 +62,7 @@ bazel test //tests/conformance/run_check:run_test --test_output=errors
   whenever two more locks may be taken (`total_if { 2 < this-call.lock_limit }`), because `cli`'s
   `interpret_deep` runs the program on a thread of its own. The tests print, so they are `#[partial]`.
 - **Tested:** a changed expectation (`globals.out`'s `202` as `203`) made it fail, naming the program
-  and both outputs.
+  and both outputs. A byte appended to the machine's text on some programs made both checks fail,
+  each printing `the evaluators differ` with both texts (#1566).
 - **The expectations:** presubmit regenerates them from the reference Julia, so they can't drift from
   Julia's.
