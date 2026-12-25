@@ -269,9 +269,9 @@ def build(target, timeout, tests=()):
     too long."""
     for command in [["bazel", "build", target]] + ([["bazel", "test", *tests]] if tests else []):
         try:
-            # errors="replace": a mutant can make a test print bytes that aren't UTF-8 (a show mutant did
-            # in batch B27's presubmit), and only the exit status is read here.
-            done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, errors="replace", timeout=timeout)
+            # Only the exit status counts. Bytes, not text: a test may print bytes that aren't UTF-8
+            # (syntax_matchers' do), which a text decode refused, ending the run.
+            done = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return "timeout"
         if done.returncode != 0:
