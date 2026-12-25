@@ -32,18 +32,27 @@ aren't, and it is thin: each part calls something proved elsewhere.
 | `put_nat(out, n)`, `put_word(out, w)` | appends lowercase hex with no leading zeros, and `0` for zero |
 | `put_hex_bytes(out, bytes)` | appends each byte as two lowercase hex digits |
 | `put_number(out, n)` | appends `n` in decimal |
+| `answers::is(op, name)` | whether the operation is `name`: facts' `same_bytes`, which a spec can name (#1883) |
+| `answers::flag(b)`, `answers::word(w)` | `1` or `0`, and a word such as `none`, as a fresh answer |
+| `answers::hex(n)` | `n` in hex as a fresh answer, as `put_nat` writes it |
+
+**Answers** (`src/answers.rt`, `specs/Answers.antt`, #1883): a proved driver returns each answer as a
+fresh `Vec` with an `ensures` against its operation table, a `When` chain over `is op "name"`, with
+`Flag` and `Hex` for its answers' shapes (nat_driver's pattern, #1049). The proved drivers
+([`bigint`](../drivers/bigint), [`unicode`](../drivers/unicode)) build theirs from these. `is` is a byte
+comparison of its own until #1769 gives byte equality one home.
 
 The evaluators' outcomes are written by [`driver_outcome`](outcome), a package of its own so that only the
 drivers that evaluate depend on `eval` (#1098).
 
 ## How it is checked
 
-- **Proofs:** `write_all` gives true only when all of the bytes were written, in order, to fd 1. Reading a
+- **Proofs:** `is` is `same_bytes`, `flag`, `word` and `hex` are what `Answers` says (#1883); `write_all` gives true only when all of the bytes were written, in order, to fd 1. Reading a
   number gives the one its text stands for (`Nat`'s `specs.read`), and writing one appends a text that
   reads back as it. Nothing panics but `hex_nat`, `hex_word` and `hex_text`, and those only on a text
   that isn't a number in hex (`panics_only_if`). `read_all` and `write_all` are `#[partial]`, since they do
   IO; the rest is total.
-- **Not proved:** what `read_all` gives, what `put_hex_bytes` writes, and what `hex_bytes` reads (it never panics). The drivers themselves are unproved, but for [`nat_driver`](../drivers/nat), whose answer to its input is proved total and never to panic (#1049).
+- **Not proved:** what `read_all` gives, what `put_hex_bytes` writes, and what `hex_bytes` reads (it never panics). The drivers are unproved, but for those that #1049 and #1883 prove: [`nat`](../drivers/nat), [`bigint`](../drivers/bigint) and [`unicode`](../drivers/unicode).
 - **Tests** (`src/tests.rt`, #1189, #130): `lines`, `words` and the hex functions on examples, and the round
   trips as properties, 500 cases each: a number through `put_nat` and `hex_nat`, from capitals too; a word
   through `put_word` and `hex_word`, and in decimal through `put_number`; a number's bytes through `hex_text`
