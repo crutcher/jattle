@@ -20,6 +20,8 @@ from Rattle.types.types use Node, Tuple, Vararg, Decl, gstore-GNode, Closed, App
 from Rattle.types.specs use intern
 from Rattle.types.specs.GSets use put_a, fit_a, fail_a, close_node, close_at, intern_node, intern_pass
 from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.GSets use tfree, tfree_node, reads_ok, reads_node
+from Rattle.types.specs.Lemmas.GSets use all_by-imp
 from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
 from Rattle.types.specs.Lemmas.Merge use intern-lt
 from Rattle.types.specs.Lemmas.GIntern use Up, up-mono, Good, Bad, big-bad, escape-of-ext, fit-done, fit-stop, te-done, 
@@ -305,4 +307,52 @@ pass-plain ds g L0 ok pbd gb (suc f) σ env h n nl eb pp = λ s p. elim (dec_opt
       λ G. subst (λ o. FindsOpt (λ σ2 env2 h2. FindsPass f G ds g σ2 env2 h2) f G ds g σ env h o) (sym n0) tt in
     subst (λ z. ((w : ⊤) × (z.0 ≡ done w) × Up ds (λ G. FindsPass (suc f) G ds g σ env h) z.1) ⊎ Bad ds z.1) (sym eqI)
       (inl (tt, refl, λ G e gG. fe G))
+]
+
+-- ---- The pass's run has no `Type{…}`, so `check` reads it (#1305)
+
+pub plain_node-tfree : (f : ℕ) (g : List gstore-GNode) (n : ℕ) (x : gstore-GNode)
+    → ((k : ℕ) → plain f g n k ≡ true → tfree f g k ≡ true) → plain_node (λ k. plain f g n k) n x ≡ true
+    → tfree_node (tfree f g) x ≡ true
+plain_node-tfree f g n (Closed c) ih e = refl
+plain_node-tfree f g n (BVar k) ih e = refl
+plain_node-tfree f g n (GTuple xs) ih e = all_by-imp (λ k. plain f g n k) (tfree f g) ih xs e
+plain_node-tfree f g n (GVararg xs t) ih e =
+  grind (all_by-imp (λ k. plain f g n k) (tfree f g) ih xs (and-l (all_by (λ k. plain f g n k) xs) (plain f g n t) e),
+    ih t (and-r (all_by (λ k. plain f g n k) xs) (plain f g n t) e))
+plain_node-tfree f g n x ih e = absurd (grind (e))
+
+pub plain-tfree : (f : ℕ) (g : List gstore-GNode) (n h : ℕ) → plain f g n h ≡ true → tfree f g h ≡ true
+plain-tfree zero g n h e = refl
+plain-tfree (suc f) g n h e = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let pn : plain_node (λ k. plain f g n k) n y.0 ≡ true =
+      sym (ap (λ o. elim o [ | some x ↦ plain_node (λ k. plain f g n k) n x | none ↦ false ]) y.1) ∙ e in
+    ap (λ o. elim o [ | some m ↦ tfree_node (tfree f g) m | none ↦ true ]) y.1 ∙ plain_node-tfree f g n y.0 (plain-tfree f g n) pn
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+
+pub pass_node-reads : (f : ℕ) (g : List gstore-GNode) (n : ℕ) (env : List ℕ) (h : ℕ) (x : gstore-GNode)
+    → ((n2 : ℕ) (env2 : List ℕ) (h2 : ℕ) → pass_plain f g n2 env2 h2 ≡ true → reads_ok f g env2 h2 ≡ true)
+    → pass_node (λ n2 env2 h2. pass_plain f g n2 env2 h2) f g n env h x ≡ true
+    → reads_node (λ env2 h2. reads_ok f g env2 h2) f g env h x ≡ true
+pass_node-reads f g n (t ∷ env) h (All x l u b) ih e =
+  let r1 = and-r (plain f g n l) (plain f g n u && pass_plain f g (suc n) env b) e in
+  grind (plain-tfree f g n l (and-l (plain f g n l) (plain f g n u && pass_plain f g (suc n) env b) e),
+    plain-tfree f g n u (and-l (plain f g n u) (pass_plain f g (suc n) env b) r1),
+    ih (suc n) env b (and-r (plain f g n u) (pass_plain f g (suc n) env b) r1))
+pass_node-reads f g n [] h x ih e = plain-tfree (suc f) g n h e
+pass_node-reads f g n env h x ih e = refl
+
+-- A run without type names reads only closings without `Type{…}`.
+pub pass-reads : (f : ℕ) (g : List gstore-GNode) (n : ℕ) (env : List ℕ) (h : ℕ) → pass_plain f g n env h ≡ true
+    → reads_ok f g env h ≡ true
+pass-reads zero g n env h e = refl
+pass-reads (suc f) g n env h e = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let pn : pass_node (λ n2 env2 h2. pass_plain f g n2 env2 h2) f g n env h y.0 ≡ true =
+      sym (ap (λ o. elim o [ | some x ↦ pass_node (λ n2 env2 h2. pass_plain f g n2 env2 h2) f g n env h x | none ↦ true ]) y.1) ∙ e in
+    ap (λ o. elim o [ | some x ↦ reads_node (λ env2 h2. reads_ok f g env2 h2) f g env h x | none ↦ true ]) y.1
+      ∙ pass_node-reads f g n env h y.0 (pass-reads f g) pn
+  | inr n0 ↦ ap (λ o. elim o [ | some x ↦ reads_node (λ env2 h2. reads_ok f g env2 h2) f g env h x | none ↦ true ]) n0
 ]
