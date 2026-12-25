@@ -10,6 +10,7 @@
 # its body is the commit's body without its trailers, then the Claude Code line and the session's URL
 # (the `Claude-Session:` trailer), as STYLE.md's commit form has them. The merge's subject is the title and `(#N)`.
 # One branch, one PR: a stack ships through `gh stack submit` and `gh stack merge`.
+# Many PRs at once (handed-off layers, a batch of 6 to 10): tools/typescript/src/merge_queue.ts (FLOW.md).
 set -euo pipefail
 # One function, read whole before it runs: this script checks out `main` partway, which may rewrite
 # this very file (spill 054).

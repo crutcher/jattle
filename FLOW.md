@@ -145,6 +145,22 @@ Each outcome gets a comment on the PR saying what was found and why.
 - Work that is in flight has priority. If a Handoff stack changes files that a claimed item is
   changing, it waits until that item merges, then rebases onto it.
 
+**Merging handed-off work in batches.** The coordinator's merge agent lands Handoff PRs 6 to 10
+layers at a time, with `tools/typescript/src/merge_queue.ts` (#1741). One branch of one's own ships
+with `tools/shell/ship.sh` instead; a batch is for others' handed-off layers, or many of one's own.
+1. **Assemble** on a local branch from `origin/main`: `merge_queue.ts range --record PR...` gives
+   each PR's own commits; `merge_queue.ts pick SHA...` picks them in order. A conflict it can't
+   resolve line by line stops it, for a faithful hand repair that keeps both sides' intent.
+2. **Precheck**, minutes: `merge_queue.ts precheck` catches the clashes no single layer has, such as
+   two layers importing one name, a generated file one layer's change made stale, or an unsupported
+   program that another layer's change made run.
+3. **Presubmit**, the full one, on the batch head: `merge_queue.ts presubmit start HEAD NAME`, then
+   `presubmit wait NAME`. On a failure, the fix goes into the PR that caused it, as a commit of its
+   own, or that PR leaves the batch with a comment saying why.
+4. **Land**: `merge_queue.ts land HEAD PR=SHA,...`, in tested order. Each PR's branch is rebuilt from
+   exactly the tested commits, and it ends only when `main`'s tree equals the tested head.
+5. **Chase** each PR until GitHub shows it merged, and comment on #39 with the batch.
+
 ## Float
 
 Float is for work that should keep up with `main` but must not merge yet. Examples: a stack that

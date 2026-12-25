@@ -11,7 +11,7 @@ one tool per layer, in the order #829 gives). The first port is `split_default`.
   reference Julia, `walk` and `isDir`, and Python's `\w`, whitespace, lines and path order, for ports
   whose output must match), `lib/repo.ts` (which files count, the tracked ones, and the crates with
   their deps and files: a new tool's crates and files come from here), `lib/crate_size.ts` (the crates and their lines), `lib/crate_dirs.ts`
-  (where each crate is), `lib/devout.ts` (a `.dev` output, parsed). A shared Python module's port goes
+  (where each crate is), `lib/devout.ts` (a `.dev` output, parsed), `lib/merge3.ts` (diff3 conflict blocks resolved line by line) and `lib/merge_queue.ts` (the merge queue's steps, over a `Runner` and a `Hub` that tests replace). A shared Python module's port goes
   here while its Python copy stays for its Python importers (#829's one exception to one copy of a
   tool); the tool's command line moves to `src/` at once, and the Python copy keeps only what its
   importers use. `lib/`'s tests sit in `src/`, beside the tool's.

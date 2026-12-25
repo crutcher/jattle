@@ -1,0 +1,373 @@
+/**
+ * The merge queue's logic (#1741; the merge coordinator's scratchpad scripts `prrange.sh`, `pick_all.sh`,
+ * `precheck.sh` and `merge_batch.py`, ported): which commits are a PR's own, picking them onto a batch with
+ * diff3 blocks resolved (`merge3.ts`), the cheap checks before a batch's full presubmit, and landing a
+ * tested batch so that `main`'s tree ends equal to the tested head. `src/merge_queue.ts` is the command
+ * line; FLOW.md's "Merging" section says when each step runs.
+ *
+ * Git and GitHub are reached through `Runner`, so that the tests drive it on fixture repositories with
+ * a fake GitHub.
+ */
+import { spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { hasMarkers, resolveText } from "./merge3.ts";
+
+/** Runs a command in a directory: its status and output. */
+export type Runner = (cmd: string[], cwd: string, input?: string) => { status: number; stdout: string; stderr: string };
+
+export const spawnRunner: Runner = (cmd, cwd, input) => {
+  const r = spawnSync(cmd[0]!, cmd.slice(1), { cwd, encoding: "utf8", input, maxBuffer: 1 << 30 });
+  return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: (r.stderr ?? "") + (r.error ? String(r.error) : "") };
+};
+
+/** A git command's output, or a thrown error naming it. */
+export function git(run: Runner, cwd: string, ...args: string[]): string {
+  const r = run(["git", ...args], cwd);
+  if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.trim()}`);
+  return r.stdout.trim();
+}
+
+/** What a PR is, as the queue needs it. */
+export interface PrInfo { number: number; base: string; head: string; draft: boolean; state: string; merged: boolean; title: string }
+
+/** A linked GitHub stack: its number, base and PRs bottom first. */
+export interface Stack { number: number; base: string; prs: { number: number; state: string }[] }
+
+/** GitHub, as the queue uses it; `ghHub` is the real one, through `gh api`. */
+export interface Hub {
+  pr(n: number): PrInfo;
+  stacks(): Stack[];
+  retarget(n: number, base: string): { ok: boolean; message: string };
+  ready(n: number): void;
+  squash(n: number, title: string): { ok: boolean; message: string };
+  stackMerge(top: number): string;
+  unstack(stack: number): void;
+  link(prs: number[]): void;
+}
+
+export function ghHub(run: Runner, cwd: string, repo: string): Hub {
+  const api = (...args: string[]) => run(["gh", "api", ...args], cwd);
+  const json = (...args: string[]) => {
+    const r = api(...args);
+    if (r.status !== 0) throw new Error(`gh api ${args.join(" ")}: ${r.stderr.trim() || r.stdout.trim()}`);
+    return JSON.parse(r.stdout);
+  };
+  return {
+    pr(n) {
+      const p = json(`repos/${repo}/pulls/${n}`);
+      return { number: n, base: p.base.ref, head: p.head.ref, draft: p.draft, state: p.state, merged: p.merged_at !== null, title: p.title };
+    },
+    stacks() {
+      return (json(`repos/${repo}/stacks`) as any[]).filter(s => s.open).map(s => ({
+        number: s.number, base: s.base.ref, prs: s.pull_requests.map((p: any) => ({ number: p.number, state: p.state })),
+      }));
+    },
+    retarget(n, base) {
+      const r = api("-X", "PATCH", `repos/${repo}/pulls/${n}`, "-f", `base=${base}`);
+      return { ok: r.status === 0, message: (r.stderr + r.stdout).trim() };
+    },
+    // GraphQL only (REST has no draft-to-ready): a failure, such as the shared rate limit, stops the run
+    ready(n) { const r = run(["gh", "pr", "ready", String(n)], cwd); if (r.status !== 0) throw new Error(`gh pr ready ${n}: ${r.stderr.trim()}`); },
+    squash(n, title) {
+      const r = api("-X", "PUT", `repos/${repo}/pulls/${n}/merge`, "-f", "merge_method=squash", "-f", `commit_title=${title}`, "--jq", ".message");
+      return { ok: r.status === 0, message: (r.stdout + r.stderr).trim() };
+    },
+    stackMerge(top) {
+      const r = run(["gh", "stack", "merge", String(top), "--squash", "--yes"], cwd);
+      return (r.stdout + r.stderr).trim();
+    },
+    unstack(stack) { run(["gh", "stack", "unstack", String(stack)], cwd); },
+    link(prs) { run(["gh", "stack", "link", ...prs.map(String)], cwd); },
+  };
+}
+
+// ---- A PR's own commits
+
+/** The subjects that mark a commit as already in main: main's squash titles with and without their
+ * trailing ` (#PR)`, the `* subject` lines a squash body lists, and the queue's ledger of landed commits
+ * (a PR's title may differ from its commit's subject). */
+export function knownSubjects(run: Runner, cwd: string, ledger: string | null): Set<string> {
+  const titles = git(run, cwd, "log", "--format=%s", "-3000", "origin/main").split("\n");
+  const bodies = git(run, cwd, "log", "--format=%b", "-3000", "origin/main").split("\n");
+  const s = new Set<string>();
+  for (const t of titles) { s.add(t); s.add(t.replace(/ \(#\d+\)$/, "")); }
+  for (const l of bodies) if (l.startsWith("* ")) s.add(l.slice(2));
+  if (ledger !== null) { try { for (const l of readFileSync(ledger, "utf8").split("\n")) if (l) s.add(l); } catch { /* none yet */ } }
+  return s;
+}
+
+export interface OwnCommit { sha: string; subject: string; verdict: "pick" | "merge" | "in main" | "in main? (subject)" }
+
+/**
+ * A PR's commits from its base to its head, each with whether to pick it: merge commits never; a commit
+ * whose patch main already has (`git cherry`), or whose subject marks it as landed, is skipped. The base
+ * is the merge base with main for a PR on main, else its base branch.
+ */
+export function ownCommits(run: Runner, cwd: string, info: Pick<PrInfo, "base" | "head">, known: Set<string>): OwnCommit[] {
+  const head = git(run, cwd, "rev-parse", `origin/${info.head}`);
+  const base = info.base === "main" ? git(run, cwd, "merge-base", "origin/main", head) : git(run, cwd, "rev-parse", `origin/${info.base}`);
+  const shas = git(run, cwd, "rev-list", "--reverse", `${base}..${head}`).split("\n").filter(Boolean);
+  return shas.map(sha => {
+    const subject = git(run, cwd, "log", "-1", "--format=%s", sha);
+    const parents = git(run, cwd, "rev-list", "--parents", "-n1", sha).split(" ").length - 1;
+    if (parents > 1) return { sha, subject, verdict: "merge" as const };
+    if (git(run, cwd, "cherry", "origin/main", sha, `${sha}~1`).startsWith("-")) return { sha, subject, verdict: "in main" as const };
+    if (known.has(subject)) return { sha, subject, verdict: "in main? (subject)" as const };
+    return { sha, subject, verdict: "pick" as const };
+  });
+}
+
+/** A commit's patch id (`git patch-id --stable`), which a rebase that changes nothing keeps. */
+export function patchId(run: Runner, cwd: string, sha: string): string {
+  const show = run(["git", "show", sha], cwd).stdout;
+  return run(["git", "patch-id", "--stable"], cwd, show).stdout.split(" ")[0] ?? "";
+}
+
+// ---- Picking
+
+export interface PickResult { picked: string[]; stoppedAt: string | null; notes: string[] }
+
+/**
+ * Cherry-pick each commit onto the checkout in `cwd`. On a conflict, each conflicted file's diff3 blocks
+ * are resolved (`resolveText`); the pick continues only if every block resolved, no marker is left and a
+ * Python file still parses. A delete/modify or add/add conflict always stops it. Otherwise it stops there, the conflict in place, for a hand repair.
+ */
+export function pickAll(run: Runner, cwd: string, shas: string[]): PickResult {
+  const picked: string[] = [], notes: string[] = [];
+  for (const c of shas) {
+    if (run(["git", "cherry-pick", c], cwd).status === 0) { picked.push(git(run, cwd, "rev-parse", "HEAD")); continue; }
+    const files = git(run, cwd, "diff", "--name-only", "--diff-filter=U").split("\n").filter(Boolean);
+    if (files.length === 0) return { picked, stoppedAt: c, notes: [...notes, `${c}: failed without conflicts`] };
+    // Only both-modified files are resolved here. A file deleted on one side and changed on the other has
+    // no markers, so it would pass whole: batch B26 re-added a file main had deleted that way.
+    const odd = git(run, cwd, "status", "--porcelain").split("\n").filter(l => /^(DU|UD|AU|UA|DD|AA) /.test(l));
+    if (odd.length > 0) return { picked, stoppedAt: c, notes: [...notes, ...odd.map(l => `${l.slice(3)}: ${l.slice(0, 2)} conflict (deleted or added on one side), for a hand repair`)] };
+    let left = false;
+    for (const f of files) {
+      const path = join(cwd, f);
+      const r = resolveText(readFileSync(path, "utf8"));
+      writeFileSync(path, r.text);
+      notes.push(...r.notes.map(n => `${f}: ${n}`));
+      if (r.unresolved > 0 || hasMarkers(r.text)) { left = true; notes.push(`${f}: ${r.unresolved} block(s) unresolved`); }
+      else if (f.endsWith(".py") && run(["python3", "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())", path], cwd).status !== 0) {
+        left = true; notes.push(`${f}: doesn't parse after the merge`);
+      }
+    }
+    if (left) return { picked, stoppedAt: c, notes };
+    git(run, cwd, "add", ...files);
+    const cont = run(["git", "-c", "core.editor=true", "cherry-pick", "--continue"], cwd);
+    if (cont.status !== 0) return { picked, stoppedAt: c, notes: [...notes, cont.stderr.trim()] };
+    picked.push(git(run, cwd, "rev-parse", "HEAD"));
+  }
+  return { picked, stoppedAt: null, notes };
+}
+
+// ---- Prechecks
+
+/**
+ * The names a `.rt` file's `use` lines bind twice (each `use a::b;`, `use a::{b, c as d};`, at the start
+ * of a line; `ghost { … }` imports are the spec's, and left out). Two layers that each add an import of one
+ * name merge cleanly into two lines, and Rattle refuses the file ("the name `x` is already taken"):
+ * batches B19 and B20 failed on it after their full presubmits.
+ */
+export function duplicateImports(text: string): string[] {
+  const seen = new Map<string, number>();
+  for (const m of text.matchAll(/^use\s+([^;]+);/gm)) {
+    const body = m[1]!.replace(/\s+/g, " ").trim();
+    const brace = body.match(/^(.*?)::\{(.*)\}$/);
+    const items = brace ? splitTop(brace[2]!) : [body];
+    for (const item of items) {
+      const it = item.trim();
+      if (it === "" || it === "self" || it.endsWith("*") || it.includes("{")) continue;
+      const as = it.match(/\sas\s+(\w+)$/);
+      const name = as ? as[1]! : it.split("::").pop()!;
+      seen.set(name, (seen.get(name) ?? 0) + 1);
+    }
+  }
+  return [...seen].filter(([, k]) => k > 1).map(([n]) => n).sort();
+}
+
+/** Split on commas outside braces. */
+function splitTop(s: string): string[] {
+  const out: string[] = [];
+  let depth = 0, cur = "";
+  for (const ch of s) {
+    if (ch === "{") depth++;
+    if (ch === "}") depth--;
+    if (ch === "," && depth === 0) { out.push(cur); cur = ""; } else cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
+export interface Finding { check: string; detail: string }
+
+/**
+ * The checks that need nothing built, on the files a batch changed against main: no conflict marker;
+ * each changed Python file parses; no `.rt` file imports one name twice. The slower ones (`--static`,
+ * which runs `generated.ts --check`; `regenerate.sh`, which runs every unsupported program under the
+ * reference Julia) are `src/merge_queue.ts precheck`'s.
+ */
+export function quickChecks(run: Runner, cwd: string, files: string[], read: (f: string) => string | null): Finding[] {
+  const out: Finding[] = [];
+  for (const f of files) {
+    const text = read(f);
+    if (text === null) continue;
+    if (hasMarkers(text)) out.push({ check: "conflict markers", detail: f });
+    if (f.endsWith(".py") && run(["python3", "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())", join(cwd, f)], cwd).status !== 0) {
+      out.push({ check: "python parse", detail: f });
+    }
+    if (f.endsWith(".rt")) for (const n of duplicateImports(text)) out.push({ check: "imported twice", detail: `${f}: \`${n}\`` });
+  }
+  return out;
+}
+
+// ---- Landing
+
+/** One step of landing: a linked stack's bottom layers merged at once, or one PR over REST. */
+export type Group = { kind: "stack"; stack: number; items: [number, string[]][] } | { kind: "rest"; items: [number, string[]][] };
+
+/**
+ * The plan, in tested order: each run of consecutive PRs that are the bottom open layers of one stack on
+ * main goes by `gh stack merge` (atomic); every other PR alone, over REST. A stack whose bottom layers
+ * already merged goes over REST too (unstacked first), as batch B20 landed stack #1606: `gh stack merge`
+ * has only been seen working from a stack's first layer.
+ */
+export function groups(plan: [number, string[]][], stacks: Stack[]): Group[] {
+  const where = new Map<number, [number, number]>();
+  for (const s of stacks) {
+    if (s.base !== "main") continue;
+    s.prs.forEach((p, i) => where.set(p.number, [s.number, i]));
+  }
+  const out: Group[] = [];
+  for (let i = 0; i < plan.length;) {
+    const w = where.get(plan[i]![0]);
+    if (w !== undefined && w[1] === 0) {
+      let j = i;
+      while (j + 1 < plan.length) {
+        const n = where.get(plan[j + 1]![0]);
+        if (n === undefined || n[0] !== w[0] || n[1] !== j + 1 - i) break;
+        j++;
+      }
+      out.push({ kind: "stack", stack: w[0], items: plan.slice(i, j + 1) });
+      i = j + 1;
+    } else {
+      out.push({ kind: "rest", items: [plan[i]!] });
+      i++;
+    }
+  }
+  return out;
+}
+
+/** What `land` needs besides its plan: where to work, GitHub, and how to wait between API calls. */
+export interface LandEnv {
+  run: Runner;
+  /** A worktree of the repository for the queue alone: picks happen there, detached, so the main checkout
+   * (and a Bazel build reading it) is never disturbed. */
+  worktree: string;
+  hub: Hub;
+  sleep: (ms: number) => void;
+  log: (line: string) => void;
+  /** The patch ids recorded at assembly, by PR; landing refuses a PR whose commits changed since. */
+  recorded: (pr: number) => string[] | null;
+  /** The PR's own commits now (`ownCommits`' picks), to compare with what was recorded. */
+  currentPicks: (pr: number) => string[];
+}
+
+/** Rebuild a branch from the tested commits on `onto`, force-push it, and give the new head. */
+function rebuild(env: LandEnv, branch: string, shas: string[], onto: string): string {
+  const { run, worktree: w } = env;
+  git(run, w, "checkout", "-q", "--detach", onto);
+  for (const c of shas) {
+    if (run(["git", "cherry-pick", c], w).status !== 0) {
+      run(["git", "cherry-pick", "--abort"], w);
+      throw new Error(`conflict re-applying ${c} for ${branch}`);
+    }
+  }
+  const head = git(run, w, "rev-parse", "HEAD");
+  git(run, w, "push", "-q", "-f", "origin", `HEAD:refs/heads/${branch}`);
+  return head;
+}
+
+/**
+ * Land a tested batch: `plan` is each PR with its tested commits, in tested order. Before anything is
+ * pushed, each PR's own commits must still be the ones recorded at assembly (by patch id). Then each group
+ * lands (`groups`): a stack by `gh stack merge`, falling back to REST for what it leaves; a PR alone by
+ * REST, readied if a draft, retargeted to main, unstacked first if GitHub refuses a stacked PR. Stacks
+ * unstacked on the way are re-linked from their open rest. At the end main's tree must equal `tested`.
+ * Returns whether it did.
+ */
+export function land(env: LandEnv, tested: string, plan: [number, string[]][]): boolean {
+  const { run, worktree: w, hub, log } = env;
+  const pid = (c: string) => patchId(run, w, c);
+  for (const [n] of plan) {
+    const info = hub.pr(n);
+    if (info.state !== "open") { log(`#${n} is ${info.merged ? "merged" : info.state}: stop`); return false; }
+    const rec = env.recorded(n);
+    if (rec === null) { log(`#${n}: no picks recorded at assembly: stop`); return false; }
+    const now = env.currentPicks(n).map(pid);
+    if (now.join() !== rec.join()) { log(`#${n} changed since it was assembled: stop; assemble and test it again`); return false; }
+  }
+  const relink: number[][] = [];
+  const unstackHolding = (n: number) => {
+    for (const s of hub.stacks()) {
+      if (!s.prs.some(p => p.number === n)) continue;
+      hub.unstack(s.number);
+      relink.push(s.prs.filter(p => p.state === "open" && p.number !== n).map(p => p.number));
+      log(`  unstacked #${s.number}; its open rest is re-linked at the end`);
+      env.sleep(3000);
+    }
+  };
+  const rest = (n: number, shas: string[]): boolean => {
+    git(run, w, "fetch", "-q", "origin");
+    const info = hub.pr(n);
+    rebuild(env, info.head, shas, "origin/main");
+    if (info.draft) hub.ready(n);
+    if (hub.pr(n).base !== "main") {
+      const r = hub.retarget(n, "main");
+      if (!r.ok) { log(`  #${n}: retarget refused (${r.message.slice(0, 100)}); unstacking`); unstackHolding(n); hub.retarget(n, "main"); }
+    }
+    for (let attempt = 0; attempt < 6; attempt++) {
+      env.sleep(6000);
+      const r = hub.squash(n, `${info.title} (#${n})`);
+      if (r.ok) { log(`  #${n}: ${r.message}`); git(run, w, "fetch", "-q", "origin"); return true; }
+      if (/stacked/i.test(r.message)) { unstackHolding(n); continue; }
+      if (/Base branch was modified|not mergeable|405/i.test(r.message)) { log(`  #${n}: ${r.message.slice(0, 120)}; retrying`); continue; }
+      log(`  #${n}: MERGE FAILED: ${r.message.slice(0, 300)}`);
+      return false;
+    }
+    return false;
+  };
+  let ok = true;
+  for (const g of groups(plan, hub.stacks())) {
+    if (!ok) break;
+    if (g.kind === "stack") {
+      log(`stack #${g.stack}: ${g.items.map(i => i[0]).join(", ")} by gh stack merge`);
+      git(run, w, "fetch", "-q", "origin");
+      let onto = "origin/main";
+      for (const [n, shas] of g.items) {
+        const info = hub.pr(n);
+        if (info.draft) hub.ready(n);
+        onto = rebuild(env, info.head, shas, onto);
+      }
+      env.sleep(10000);
+      log("  " + hub.stackMerge(g.items[g.items.length - 1]![0]).split("\n").slice(-2).join("\n  "));
+      env.sleep(5000);
+      for (const [n, shas] of g.items) if (!hub.pr(n).merged) { log(`  #${n} left by the stack merge: REST`); ok = ok && rest(n, shas); }
+    } else {
+      const [n, shas] = g.items[0]!;
+      log(`#${n}: REST`);
+      ok = rest(n, shas);
+    }
+  }
+  for (const r of relink) {
+    const open = r.filter(n => hub.pr(n).state === "open");
+    if (open.length >= 2) { log(`re-linking ${open.join(", ")}`); hub.link(open); }
+  }
+  git(run, w, "fetch", "-q", "origin");
+  const diff = git(run, w, "diff", "--stat", tested, "origin/main");
+  if (ok && diff === "") { log(`MERGE OK: origin/main's tree equals ${tested.slice(0, 10)}`); return true; }
+  log(`MERGE FAIL: ${ok ? "" : "a merge failed; "}diff against the tested head:\n${diff}`);
+  return false;
+}

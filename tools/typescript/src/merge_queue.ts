@@ -1,0 +1,167 @@
+#!/usr/bin/env bun
+/**
+ * The merge queue: assemble a batch of handed-off PRs, check it cheaply, run its full presubmit, and land
+ * it so that `main`'s tree ends equal to the tested head (#1741; FLOW.md's "Merging"). Run from the
+ * repository's root, on a local branch that is not `main`.
+ *
+ *     bun tools/typescript/src/merge_queue.ts range [--record] PR...       # each PR's own commits, PICK lines
+ *     bun tools/typescript/src/merge_queue.ts pick SHA...                  # onto HEAD, diff3 blocks resolved
+ *     bun tools/typescript/src/merge_queue.ts precheck [--quick]           # before the full presubmit
+ *     bun tools/typescript/src/merge_queue.ts presubmit start REV NAME     # full presubmit, in the background
+ *     bun tools/typescript/src/merge_queue.ts presubmit wait NAME          # PASS SHA, or FAIL and why
+ *     bun tools/typescript/src/merge_queue.ts land TESTED PR=SHA[,SHA]...  # in tested order
+ *
+ * - **range** lists a PR's commits from its base (main's merge base, or its base branch) and marks each:
+ *   `pick`, `merge` (skipped), `in main` (git cherry), or `in main? (subject)` (main has a commit of that
+ *   subject: a squash title, a squash body's `* subject`, or the ledger of commits this tool landed). The
+ *   last line per PR is `PICK PR SHA…`. `--record` keeps the picks' patch ids for `land`'s check.
+ * - **pick** cherry-picks the commits; on a conflict it resolves each file's diff3 blocks line by line
+ *   (`lib/merge3.ts`: one side's change taken, two edits to one line merged when they don't overlap, rows
+ *   both sides added kept) and goes on, or stops with the conflict in place and says which blocks are left.
+ *   Set `git config merge.conflictstyle diff3` first: the resolver needs the base.
+ * - **precheck**: no uncommitted change; in the files changed against `origin/main`, no conflict marker,
+ *   every Python file parses, and no `.rt` file imports one name twice (two layers adding one import merge
+ *   into two lines, which Rattle refuses); then `tools/shell/presubmit.sh --static`, which checks every
+ *   generated file against its generator; then `tests/conformance/regenerate.sh` under the reference
+ *   Julia, which runs every unsupported program and must leave `tests/conformance` unchanged. `--quick`
+ *   stops before the last two.
+ * - **presubmit** runs `tools/shell/presubmit_snapshot.sh REV` to `build/merge_queue/NAME.log`, ending with
+ *   a line `PRESUBMIT-EXIT STATUS` of its own (a bare `exit 0` also appears inside the log, and once fooled
+ *   a wait loop).
+ * - **land** first checks that each PR's own commits are still those recorded at assembly (patch ids), so
+ *   a PR updated after testing is never overwritten with the older tested copy. Then it rebuilds each
+ *   PR's branch from its tested commits in a worktree of its own (`MERGE_WORKTREE`, default `../NAME-merge`)
+ *   and merges: the bottom layers of a stack on main by `gh stack merge`, any other PR by REST (readied if
+ *   a draft, retargeted to main, unstacked if GitHub refuses a stacked PR; re-linked after). It ends with
+ *   `MERGE OK` when `origin/main`'s tree equals TESTED, and appends the landed commits' subjects to the
+ *   ledger.
+ *
+ * State lives in `build/merge_queue/` (git-ignored): the ledger, the recorded picks, the presubmit logs.
+ */
+import { existsSync, mkdirSync, readdirSync, readFileSync, appendFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { ghHub, git, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, spawnRunner } from "../lib/merge_queue.ts";
+import { ROOT, referenceJulia } from "../lib/toolkit.ts";
+
+const REPO = "crutcher/verne";
+const STATE = join(ROOT, "build", "merge_queue");
+const LEDGER = join(STATE, "landed_subjects.txt");
+const run = spawnRunner;
+const out = (s: string) => console.log(s);
+
+function picksFor(pr: number, known: Set<string>, hub = ghHub(run, ROOT, REPO), verbose = false): string[] {
+  const info = hub.pr(pr);
+  const cs = ownCommits(run, ROOT, info, known);
+  if (verbose) {
+    out(`== #${pr} base=${info.base} head=${info.head} draft=${info.draft}`);
+    for (const c of cs) out(`   ${c.verdict.padEnd(18)} ${c.sha.slice(0, 8)} ${c.subject}`);
+  }
+  return cs.filter(c => c.verdict === "pick").map(c => c.sha.slice(0, 10));
+}
+
+/** Put juliaup's reference Julia first on PATH, as presubmit needs (`julia` may be another version). */
+function withJulia(): NodeJS.ProcessEnv {
+  const dir = join(homedir(), ".julia", "juliaup");
+  const ref = referenceJulia();
+  const hit = existsSync(dir) ? readdirSync(dir).find(d => d.startsWith(`julia-${ref}`)) : undefined;
+  return hit ? { ...process.env, PATH: `${join(dir, hit, "bin")}:${process.env.PATH}` } : process.env;
+}
+
+function main(argv: string[]): number {
+  const [cmd, ...args] = argv;
+  mkdirSync(STATE, { recursive: true });
+  git(run, ROOT, "fetch", "-q", "origin");
+  if (cmd === "range") {
+    const record = args[0] === "--record";
+    const prs = args.filter(a => a !== "--record").map(Number);
+    const known = knownSubjects(run, ROOT, LEDGER);
+    for (const pr of prs) {
+      const picks = picksFor(pr, known, undefined, true);
+      out(`PICK ${pr} ${picks.join(" ")}`);
+      if (record) {
+        mkdirSync(join(STATE, "picks"), { recursive: true });
+        writeFileSync(join(STATE, "picks", String(pr)), picks.map(c => patchId(run, ROOT, c)).join("\n") + "\n");
+      }
+    }
+    return 0;
+  }
+  if (cmd === "pick") {
+    if (git(run, ROOT, "config", "merge.conflictstyle") !== "diff3") { out("set `git config merge.conflictstyle diff3` first"); return 1; }
+    const r = pickAll(run, ROOT, args);
+    for (const n of r.notes) out(`  ${n}`);
+    for (const p of r.picked) out(`picked ${git(run, ROOT, "log", "-1", "--format=%h %s", p).slice(0, 100)}`);
+    if (r.stoppedAt !== null) { out(`STOPPED at ${r.stoppedAt}: resolve by hand, git add, cherry-pick --continue, then pick the rest`); return 2; }
+    return 0;
+  }
+  if (cmd === "precheck") {
+    if (git(run, ROOT, "status", "--porcelain", "--untracked-files=no") !== "") { out("PRECHECK FAIL: uncommitted changes"); return 1; }
+    const files = git(run, ROOT, "diff", "--name-only", "origin/main", "HEAD").split("\n").filter(Boolean);
+    const found = quickChecks(run, ROOT, files, f => (existsSync(join(ROOT, f)) ? readFileSync(join(ROOT, f), "utf8") : null));
+    for (const f of found) out(`  ${f.check}: ${f.detail}`);
+    if (found.length > 0) { out("PRECHECK FAIL: quick checks"); return 1; }
+    if (args.includes("--quick")) { out("PRECHECK OK (quick)"); return 0; }
+    const env = withJulia();
+    const log = join(STATE, "precheck.log");
+    for (const [name, c] of [["presubmit --static", ["tools/shell/presubmit.sh", "--static"]], ["regenerate.sh", ["tests/conformance/regenerate.sh"]]] as const) {
+      const r = spawnSync(c[0], c.slice(1), { cwd: ROOT, env, encoding: "utf8", maxBuffer: 1 << 30 });
+      appendFileSync(log, `== ${name}\n${r.stdout}${r.stderr}`);
+      if (r.status !== 0) { out(`PRECHECK FAIL: ${name} (log ${log})`); return 1; }
+    }
+    const changed = git(run, ROOT, "status", "--porcelain", "tests/conformance");
+    if (changed !== "") { out(`PRECHECK FAIL: regenerate.sh changed tests/conformance:\n${changed}`); return 1; }
+    out(`PRECHECK OK ${git(run, ROOT, "rev-parse", "--short", "HEAD")}`);
+    return 0;
+  }
+  if (cmd === "presubmit") {
+    const [sub, a, b] = args;
+    if (sub === "start" && a && b) {
+      const sha = git(run, ROOT, "rev-parse", a);
+      writeFileSync(join(STATE, `${b}.sha`), sha + "\n");
+      const log = join(STATE, `${b}.log`);
+      const child = spawn("bash", ["-c", `tools/shell/presubmit_snapshot.sh ${sha} > '${log}' 2>&1; echo "PRESUBMIT-EXIT $?" >> '${log}'`],
+        { cwd: ROOT, env: withJulia(), detached: true, stdio: "ignore" });
+      child.unref();
+      out(`started ${b} on ${sha} (log ${log})`);
+      return 0;
+    }
+    if (sub === "wait" && a) {
+      const log = join(STATE, `${a}.log`), sha = readFileSync(join(STATE, `${a}.sha`), "utf8").trim();
+      for (;;) {
+        const text = existsSync(log) ? readFileSync(log, "utf8") : "";
+        const last = text.trimEnd().split("\n").pop() ?? "";
+        if (last.startsWith("PRESUBMIT-EXIT ")) {
+          if (last === "PRESUBMIT-EXIT 0" && text.includes(`Presubmit passed for ${sha}`)) { out(`PASS ${sha}`); return 0; }
+          out(`FAIL ${a} (${sha})`);
+          for (const l of text.split("\n")) if (/did NOT|FAILED|^error|: error|FAIL:|differs$/.test(l)) out(`  ${l.slice(0, 200)}`);
+          return 1;
+        }
+        Bun.sleepSync(20_000);
+      }
+    }
+  }
+  if (cmd === "land" && args.length >= 2) {
+    const [tested, ...rest] = args;
+    const plan = rest.map(a => { const [n, s] = a.split("="); return [Number(n), s!.split(",")] as [number, string[]]; });
+    const worktree = process.env.MERGE_WORKTREE ?? join(dirname(ROOT), `${basename(ROOT)}-merge`);
+    if (!existsSync(worktree)) git(run, ROOT, "worktree", "add", "-q", "--detach", worktree, "origin/main");
+    if (git(run, worktree, "status", "--porcelain", "--untracked-files=no") !== "") {
+      run(["git", "cherry-pick", "--abort"], worktree);
+      git(run, worktree, "reset", "-q", "--hard");
+    }
+    const hub = ghHub(run, ROOT, REPO);
+    const known = knownSubjects(run, ROOT, LEDGER);
+    const ok = land({
+      run, worktree, hub, log: out, sleep: ms => Bun.sleepSync(ms),
+      recorded: pr => { const f = join(STATE, "picks", String(pr)); return existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean) : null; },
+      currentPicks: pr => picksFor(pr, known, hub),
+    }, git(run, ROOT, "rev-parse", tested!), plan);
+    if (ok) for (const [, shas] of plan) for (const c of shas) appendFileSync(LEDGER, git(run, ROOT, "log", "-1", "--format=%s", c) + "\n");
+    return ok ? 0 : 1;
+  }
+  out(readFileSync(import.meta.path, "utf8").split("\n").slice(2, 12).join("\n"));
+  return 2;
+}
+
+if (import.meta.main) process.exit(main(process.argv.slice(2)));

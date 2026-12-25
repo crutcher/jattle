@@ -1,0 +1,151 @@
+// Tests of tools/typescript/lib/merge_queue.ts (#1741): import clashes, the landing plan, and picking,
+// a PR's own commits and landing on fixture repositories, with a fake GitHub.
+import { expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { duplicateImports, git, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Stack } from "../lib/merge_queue.ts";
+
+const run = spawnRunner;
+
+test("a name imported twice after a merge (B19's builtin_supers, B20's Decl)", () => {
+  const text = [
+    "use types::templates::builtin_supers;",
+    "use types::{builtins, intern, Decl, Node, Param};",
+    "use types::templates::{builtin_supers, instantiate, Instance};",
+    "use types::{Decl, NO_WRAPPER};",
+    "ghost { use Rattle.types.specs.Show as ss };",
+    "use crate::show::{alias_name as an, push_name};",
+  ].join("\n");
+  expect(duplicateImports(text)).toEqual(["Decl", "builtin_supers"]);
+  expect(duplicateImports("use a::b;\nuse c::{d, e as b2};\n")).toEqual([]);
+  expect(duplicateImports("use a::{x as y};\nuse b::y;\n")).toEqual(["y"]);
+});
+
+const stack = (number: number, prs: [number, string][]): Stack => ({ number, base: "main", prs: prs.map(([n, s]) => ({ number: n, state: s })) });
+
+test("the plan: a stack's bottom layers at once, everything else alone", () => {
+  const plan: [number, string[]][] = [[1, ["a"]], [2, ["b"]], [3, ["c"]], [4, ["d"]], [5, ["e"]]];
+  const g = groups(plan, [stack(10, [[2, "open"], [3, "open"], [9, "open"]]), stack(11, [[7, "merged"], [4, "open"], [5, "open"]])]);
+  expect(g.map(x => [x.kind, x.items.map(i => i[0])])).toEqual([["rest", [1]], ["stack", [2, 3]], ["rest", [4]], ["rest", [5]]]);
+});
+
+/** A repository with an `origin` (bare) holding main, and a clone to work in. */
+function fixture(): { origin: string; work: string; commit: (file: string, text: string, msg: string) => string } {
+  const dir = mkdtempSync(join(tmpdir(), "merge-queue-"));
+  const origin = join(dir, "origin.git"), work = join(dir, "work");
+  git(run, dir, "init", "-q", "--bare", "-b", "main", origin);
+  git(run, dir, "clone", "-q", origin, work);
+  for (const [k, v] of [["user.name", "t"], ["user.email", "t@t"], ["merge.conflictstyle", "diff3"], ["commit.gpgsign", "false"]]) git(run, work, "config", k!, v!);
+  const commit = (file: string, text: string, msg: string) => {
+    writeFileSync(join(work, file), text);
+    git(run, work, "add", file);
+    git(run, work, "commit", "-q", "-m", msg);
+    return git(run, work, "rev-parse", "HEAD");
+  };
+  commit("README.md", "| a | 1 |\n| b | 1 |\n", "start");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  return { origin, work, commit };
+}
+
+test("picking resolves a row both layers edited apart, and stops on an overlap", () => {
+  const { work, commit } = fixture();
+  git(run, work, "checkout", "-q", "-b", "layer");
+  const theirs = commit("README.md", "| a | 1, more |\n| b | 1 |\n", "theirs edits a");
+  git(run, work, "checkout", "-q", "-b", "other", "origin/main");
+  const clash = commit("README.md", "| a | 1 |\n| b | 9 |\n", "theirs sets b");
+  git(run, work, "checkout", "-q", "-b", "batch", "origin/main");
+  commit("README.md", "| a | 1 |\n| new | 0 |\n| b | 1, also |\n", "ours edits b");
+  const r = pickAll(run, work, [theirs]);
+  expect(r.stoppedAt).toBeNull();
+  expect(readFileSync(join(work, "README.md"), "utf8")).toBe("| a | 1, more |\n| new | 0 |\n| b | 1, also |\n");
+  const s = pickAll(run, work, [clash]);
+  expect(s.stoppedAt).toBe(clash);
+  expect(s.notes.join("\n")).toContain("unresolved");
+  expect(readFileSync(join(work, "README.md"), "utf8")).toContain("<<<<<<<");
+});
+
+test("a file main deleted and a layer changed stops the pick, never comes back", () => {
+  const { work, commit } = fixture();
+  commit("old.py", "x = 1\n", "add old");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "checkout", "-q", "-b", "layer");
+  const edit = commit("old.py", "x = 2\n", "edit old");
+  git(run, work, "checkout", "-q", "-b", "batch", "main");
+  git(run, work, "rm", "-q", "old.py");
+  git(run, work, "commit", "-q", "-m", "port and delete old");
+  const r = pickAll(run, work, [edit]);
+  expect(r.stoppedAt).toBe(edit);
+  expect(r.notes.join("\n")).toContain("old.py: DU conflict");
+});
+
+test("a PR's own commits skip what main has, by patch or by subject", () => {
+  const { work, commit } = fixture();
+  git(run, work, "checkout", "-q", "-b", "pr");
+  const landed = commit("a.txt", "a\n", "layer one");
+  const mine = commit("b.txt", "b\n", "layer two");
+  // main has layer one squashed under its PR's title, with a different patch (a conflict was resolved)
+  git(run, work, "checkout", "-q", "main");
+  commit("a.txt", "a, resolved\n", "layer one (#7)");
+  git(run, work, "push", "-q", "origin", "main", "pr");
+  git(run, work, "fetch", "-q", "origin");
+  const known = new Set(["layer one"]);
+  const cs = ownCommits(run, work, { base: "main", head: "pr" }, known);
+  expect(cs.map(c => [c.sha, c.verdict])).toEqual([[landed, "in main? (subject)"], [mine, "pick"]]);
+});
+
+/** A GitHub that merges by fast-forwarding origin's main to the PR's branch (the tree is what counts). */
+function fakeHub(origin: string, work: string, prs: Map<number, PrInfo>, stacks: Stack[]): Hub & { calls: string[] } {
+  const calls: string[] = [];
+  const mergeInto = (n: number) => {
+    const p = prs.get(n)!;
+    const tmp = mkdtempSync(join(tmpdir(), "hub-"));
+    git(run, tmp, "clone", "-q", origin, "c");
+    const c = join(tmp, "c");
+    git(run, c, "config", "user.name", "t"); git(run, c, "config", "user.email", "t@t");
+    git(run, c, "fetch", "-q", "origin", p.head);
+    git(run, c, "checkout", "-q", "main");
+    git(run, c, "merge", "-q", "--squash", "FETCH_HEAD");
+    git(run, c, "commit", "-q", "-m", `${p.title} (#${n})`);
+    git(run, c, "push", "-q", "origin", "main");
+    prs.set(n, { ...p, state: "closed", merged: true });
+  };
+  void work;
+  return {
+    calls,
+    pr: n => ({ ...prs.get(n)! }),
+    stacks: () => stacks,
+    retarget: (n, base) => { calls.push(`retarget ${n}`); prs.set(n, { ...prs.get(n)!, base }); return { ok: true, message: "" }; },
+    ready: n => { calls.push(`ready ${n}`); prs.set(n, { ...prs.get(n)!, draft: false }); },
+    squash: (n) => { calls.push(`squash ${n}`); mergeInto(n); return { ok: true, message: "Pull Request successfully merged" }; },
+    stackMerge: top => { calls.push(`stack ${top}`); for (const s of stacks) for (const p of s.prs) { if (prs.get(p.number)?.state === "open") mergeInto(p.number); if (p.number === top) break; } return "merged"; },
+    unstack: s => { calls.push(`unstack ${s}`); },
+    link: ps => { calls.push(`link ${ps.join(",")}`); },
+  };
+}
+
+test("landing: drafts readied, bases retargeted, main ends at the tested tree; a changed PR stops it", () => {
+  const { origin, work, commit } = fixture();
+  git(run, work, "checkout", "-q", "-b", "p1", "origin/main");
+  const c1 = commit("x.txt", "x\n", "one");
+  git(run, work, "checkout", "-q", "-b", "p2");
+  const c2 = commit("y.txt", "y\n", "two");
+  git(run, work, "push", "-q", "origin", "p1", "p2");
+  const tested = c2;
+  const info = (number: number, head: string, base: string, draft = false): PrInfo => ({ number, head, base, draft, state: "open", merged: false, title: `pr ${number}` });
+  const prs = new Map([[1, info(1, "p1", "main")], [2, info(2, "p2", "p1", true)]]);
+  const hub = fakeHub(origin, work, prs, []);
+  const wt = join(work, "..", "wt");
+  git(run, work, "worktree", "add", "-q", "--detach", wt, "origin/main");
+  const lines: string[] = [];
+  const env = { run, worktree: wt, hub, sleep: () => {}, log: (l: string) => lines.push(l), recorded: (n: number) => [n === 1 ? c1 : c2], currentPicks: (n: number) => [n === 1 ? c1 : c2] };
+  // a recorded patch that differs: nothing is pushed
+  expect(land({ ...env, recorded: () => ["0000"] }, tested, [[1, [c1]], [2, [c2]]])).toBe(false);
+  expect(hub.calls).toEqual([]);
+  // recorded as the patch ids land compares
+  const pid = (c: string) => run(["git", "patch-id", "--stable"], work, run(["git", "show", c], work).stdout).stdout.split(" ")[0]!;
+  expect(land({ ...env, recorded: n => [pid(n === 1 ? c1 : c2)] }, tested, [[1, [c1]], [2, [c2]]])).toBe(true);
+  expect(hub.calls).toEqual(["squash 1", "ready 2", "retarget 2", "squash 2"]);
+  expect(lines.at(-1)).toContain("MERGE OK");
+});
