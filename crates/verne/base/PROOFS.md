@@ -26,6 +26,8 @@ What `base` claims, and how each claim stands (#369; the format is `tools/typesc
 | `base.print` | `print` of an `Int64`, a `Bool`, `nothing` and a `Float64` (shortest digits) | proved: `print_float` | |
 | `base.shortest` | the shortest digits read back as the same float (#322) | proved: `shortest` | |
 | `base.same` | `same` is `===` | proved: `same` | |
+| `base.type-ref` | a type value's handle is in the Stage A store or the open one (#1236): `same_ref` is `specs.same_ref`, symmetric and transitive (`same_ref-symm`, `same_ref-trans`) | proved: `same_ref` | `base.same` |
+| `base.stage-type` | `stage_type(h, shown)` is the Stage A type value `specs.typ (specs.ty_a h) shown` | proved: `stage_type` | `base.type-ref` |
 | `base.same-bytes` | `same_bytes` is equality of byte strings (a symbol's name, #740), symmetric and transitive as `===` needs | proved: `same_bytes` | |
 | `base.lookup-of` | `values::lookup_of` is `specs.lookup_of`, the type by which a call looks a value up, as a `MethodError` lists its arguments' (#1004): `Core.TypeEgal{T}` for a type `T`, `Core.TypeofBottom` for `Union{}`, and any other value's `type_of`, in which a type, inside a tuple too, is its kind (`kind_text`) | proved: `lookup_of` | |
 | `base.text` | `string` and `str_bytes` are `specs.str` and `specs.str_of` (#744); `print_char` writes a `Char`'s bytes, `p.char_bytes` (its top byte, then each next while a byte below it is set); a string is `===` by its bytes, a character by its word, and `identical`'s laws hold of both | proved: `print_char` | `base.same`, `base.same-bytes` |
