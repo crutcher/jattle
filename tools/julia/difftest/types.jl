@@ -194,11 +194,14 @@ function subenv_query(bs)
 end
 
 # A run of binders by their bound codes, outermost first: 0 none, 1 `<:Integer`, 2 `>:Integer`, 3
-# `Int64<:T<:Int64` (#1385).
+# `Int64<:T<:Int64` (#1385); unions of arms (#1518): 4 `<:Union{Int64,Float64}`, 5
+# `<:Union{DataType,UnionAll}`, 6 `<:Union{Int64,Bool,Float64}`.
+const BOUNDS = Dict(1 => (Union{}, Integer), 2 => (Integer, Any), 3 => (Int64, Int64), 4 => (Union{}, Union{Int64,Float64}),
+    5 => (Union{}, Union{DataType,UnionAll}), 6 => (Union{}, Union{Int64,Bool,Float64}))
 function binders_of(codes)
     vars = Any[]
     for (k, code) in enumerate(codes)
-        lb, ub = code == 1 ? (Union{}, Integer) : code == 2 ? (Integer, Any) : code == 3 ? (Int64, Int64) : (Union{}, Any)
+        lb, ub = get(BOUNDS, code, (Union{}, Any))
         push!(vars, TypeVar(Symbol("T", k), lb, ub))
     end
     vars
@@ -220,7 +223,7 @@ function open_body(bs, vars)
             push!(os, UnitRange{Int64})
         elseif 80 <= b < 80 + n
             push!(os, vars[b - 79])
-        elseif 112 <= b <= 116
+        elseif 112 <= b <= 118
             push!(inner, binders_of([b - 112])[1])
             inner[end] = TypeVar(Symbol("U", length(inner)), inner[end].lb, inner[end].ub)
         elseif b == 79
@@ -364,6 +367,7 @@ const OPS = Dict(
     "subopen" => subopen_of,
     # The same, on programs aimed at inner ∀s (#1518).
     "subinner" => subopen_of,
+    "subarm" => subopen_of,
     # A run of binders' values guessed by `sub_env`, against Julia's static parameters (#1230).
     "subenv" => subenv_of,
     # Unions and tuples of builtins, nested, in normal form and printed.

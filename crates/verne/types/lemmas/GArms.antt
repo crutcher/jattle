@@ -1,0 +1,348 @@
+-- The ∀ arm split (#1231 layer 4b, #1518).
+--
+-- Julia splits a left binder with a union upper bound into its arms (subtype.c S:1985–2000), so that
+-- `(Tuple{T,T} where T<:Union{Int,String}) <: Union{Tuple{Int,Int},Tuple{String,String}}`. Here
+-- `split_search` closes the body once per arm, the arm for the binder, and searches the union of the
+-- closings. That holds every value of `a` where each value the binder takes lies wholly in one arm:
+--   - the binder takes only leaves (diagonal, with a leaf lower bound: `diag_ok`), and each arm is
+--     concrete and a tuple or a declaration that isn't a kind (`arm_ok`);
+--   - `leaf-same`: a leaf that shares a value with such an arm has all its values in it. A concrete leaf
+--     by its tag (`isconcretetype-sound`, `concrete-by-tag`); a `TypeEgal` leaf, whose values all share
+--     one tag (`egal-same`); a `Type{…}` leaf has no value in such an arm, since its values' kinds are
+--     kinds (`kinds-all`) and a concrete declaration is a leaf of the declarations (`typeof-arm`);
+--   - `split-means`: the binder's value `t`, with a value in the upper bound, lies in one arm `x`
+--     (`arm-sub`), and the body grows from `t` to `x` (`grows`, no invariant occurrence); with no value,
+--     any arm holds it. The goal is a `Bool`, so the two cases are told apart by it (`dec`).
+--   - `split_search-ok`: a `Yes` for the union, confirmed by `Find` in the store the search left, holds
+--     for `a` (`verdict_open`).
+-- Kind arms are left out: `Type{Int}` has values of several kinds in Verne's model, so
+-- `Tuple{T,T} where T<:Union{DataType,UnionAll}` doesn't split.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr, ltb
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt, elim-some
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, bind, each, Keeps, step-cases, keeps-bind, keeps-each
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.types.types use Node, Decl, gstore-GNode, Nominal, Tuple, Union, Bottom, TypeOf, TypeEgal, All, Find, Intern,
+    gsets-Verdict, Yes, No, GaveUp, builtins-TYPEOFBOTTOM
+from Rattle.types.specs use nominal_le
+from Rattle.types.specs.Sets use Value, valid, member, member_node, has, tval, vbot, WellFormed
+from Rattle.types.specs.Atoms use teq, Declared as DeclaredIn
+from Rattle.types.specs.Kinds use member_kinds, every_kind
+from Rattle.types.specs.Flags use isconcretetype, concrete, concrete_node, decl_abstract
+from Rattle.types.specs.Premises use sup_abstract_from
+from Rattle.types.specs.Order use all_by
+from Rattle.types.specs.GSets use memA, memG, memG_node, in_all, memOpen, occurs, diagonal, leaf_lb, diag_ok, is_leaf, leaf_node,
+    put_a, UniqueInstances
+from Rattle.types.specs.Lemmas.Sets use DeclsOk, mem-at
+from Rattle.types.specs.Lemmas.Atoms use kinds-all
+from Rattle.types.specs.Lemmas.Flags use SupAbstract, sametag, nominal-leaf, isconcretetype-sound, concrete-by-tag
+from Rattle.types.specs.Lemmas.Premises use sup_abstract-ok, union-at, union-has
+from Rattle.types.specs.Lemmas.GSets use Same, same-refl-n, same-trans-n, bind-done, each-done, AllDone, put-find-done, keeps-put-find
+from Rattle.types.specs.Lemmas.GMatch use Keeps_promise
+from Rattle.types.specs.Lemmas.GSearch use search-ok
+from Rattle.types.specs.Lemmas.GUpper use AgreeBut, grows, keeps-upper, upper-means, Keeps_open, gave_up-open, close_search-ok
+from Rattle.types.specs.Lemmas.GRename use mem-unf, mem-closed, rename-step-ok
+use Rattle.types.specs.GSearch as sse
+
+-- ---- Lists
+
+pub all_by-at : (p : ℕ → Bool) (xs : List ℕ) → all_by p xs ≡ true → (i x : ℕ) → get_elem? xs i ≡ some x → p x ≡ true
+all_by-at p [] h i x e = absurd (grind (e))
+all_by-at p (y ∷ ys) h zero x e = let yx : y ≡ x = grind (e) in subst (λ z. p z ≡ true) yx (grind (h))
+all_by-at p (y ∷ ys) h (suc i) x e = all_by-at p ys (grind (h)) i x (grind (e))
+
+pub alldone-at : (f : ℕ → St (List Node) ⊤ ℕ) (s : List Node) (xs ys : List ℕ) → AllDone f s xs ys
+    → (i x : ℕ) → get_elem? xs i ≡ some x → (y : ℕ) × (get_elem? ys i ≡ some y) × (f x s ≡ (done y, s))
+alldone-at f s [] ys ad i x e = absurd (grind (e))
+alldone-at f s (x0 ∷ xs) [] ad i x e = absurd ad
+alldone-at f s (x0 ∷ xs) (y0 ∷ ys) ad zero x e =
+  let q : x0 ≡ x = grind (e) in (y0, refl, subst (λ z. f z s ≡ (done y0, s)) q ad.0)
+alldone-at f s (x0 ∷ xs) (y0 ∷ ys) ad (suc i) x e =
+  let r = alldone-at f s xs ys ad.1 i x (grind (e)) in (r.0, grind (r.1), r.2)
+
+pub first-of : (xs : List ℕ) → ltb 0 (length xs) ≡ true → (x : ℕ) × (get_elem? xs 0 ≡ some x)
+first-of [] h = absurd (grind (h))
+first-of (y ∷ ys) h = (y, refl)
+
+-- Binder values that differ only at the one binder.
+pub agree-one : (t x : ℕ) → AgreeBut (t ∷ []) (x ∷ []) 0
+agree-one t x zero e = absurd (grind (e))
+agree-one t x (suc k) e = refl
+
+-- ---- An arm, and a leaf's values in it
+
+-- The values of `TypeEgal{k, u}` share one tag.
+pub egal-same : (m : Value → ℕ → Bool) (eqt : ℕ → ℕ → Bool) (ks : ℕ → List ℕ) (ds : List Decl) (k u : ℕ) (v w : Value)
+    → member_node m eqt ks ds v (TypeEgal k u) ≡ true → member_node m eqt ks ds w (TypeEgal k u) ≡ true → sametag v w ≡ true
+egal-same m eqt ks ds k u (tval j x) (tval i y) h1 h2 = grind (h1, h2)
+egal-same m eqt ks ds k u (tval j x) vbot h1 h2 = grind (h1, h2)
+egal-same m eqt ks ds k u vbot (tval i y) h1 h2 = grind (h1, h2)
+egal-same m eqt ks ds k u vbot vbot h1 h2 = refl
+egal-same m eqt ks ds k u v w h1 h2 = absurd (grind (h1, h2))
+
+pub concrete-at : (st : List Node) (ds : List Decl) (x : ℕ) (n : Node) → get_elem? st x ≡ some n
+    → isconcretetype st ds x ≡ concrete_node (λ k. concrete (length st - 1) st ds k) ds n
+concrete-at st ds x n at =
+  let fuel : length st ≡ suc (length st - 1) = omega (at_bound st x at) in
+  ap (λ f. concrete f st ds x) fuel ∙ elim-some at
+
+-- What an arm is: its node, a tuple or a declaration that isn't a kind, and concrete.
+pub arm-node : (st : List Node) (ds : List Decl) (x : ℕ) → sse.arm_ok st ds x ≡ true
+    → (n : Node) × (get_elem? st x ≡ some n) × (sse.arm_node n ≡ true) × (isconcretetype st ds x ≡ true)
+arm-node st ds x h = elim (dec_opt (get_elem? st x)) [
+  | inl y ↦ (y.0, y.1, grind (h, y.1), grind (h))
+  | inr n0 ↦ absurd (grind (h, n0))
+]
+
+-- A `Type{u}` has no value in an arm: its values' kinds are kinds, and a concrete declaration that holds
+-- a kind's value is that kind.
+pub typeof-arm-node : (st : List Node) (ds : List Decl) → SupAbstract ds → (M M2 : Value → ℕ → Bool) (P : ℕ → Bool) (u : ℕ) (v : Value)
+    (n : Node) → sse.arm_node n ≡ true → concrete_node P ds n ≡ true
+    → member_node M (teq st ds) (λ z. member_kinds st z) ds v (TypeOf u) ≡ true
+    → member_node M2 (teq st ds) (λ z. member_kinds st z) ds v n ≡ true → ⊥
+typeof-arm-node st ds sa M M2 P u (tval k t) (Nominal d) an cn h1 h2 =
+  let kk : has k every_kind ≡ true = kinds-all st u k (grind (h1)) in
+  let kd : k ≡ d = nominal-leaf ds sa k d (grind (h2)) (grind (cn)) in
+  absurd (grind (an, subst (λ z. has z every_kind ≡ true) kd kk))
+typeof-arm-node st ds sa M M2 P u vbot (Nominal d) an cn h1 h2 =
+  let kk : has builtins-TYPEOFBOTTOM every_kind ≡ true = kinds-all st u builtins-TYPEOFBOTTOM (grind (h1)) in
+  let kd : builtins-TYPEOFBOTTOM ≡ d = nominal-leaf ds sa builtins-TYPEOFBOTTOM d (grind (h2)) (grind (cn)) in
+  absurd (grind (an, subst (λ z. has z every_kind ≡ true) kd kk))
+typeof-arm-node st ds sa M M2 P u v n an cn h1 h2 = absurd (grind (an, h1, h2))
+
+pub typeof-arm : (st : List Node) (ds : List Decl) → SupAbstract ds → (M : Value → ℕ → Bool) (u x : ℕ) (v : Value)
+    → sse.arm_ok st ds x ≡ true → member_node M (teq st ds) (λ z. member_kinds st z) ds v (TypeOf u) ≡ true
+    → memA st ds v x ≡ true → ⊥
+typeof-arm st ds sa M u x v ar h1 mx =
+  let an = arm-node st ds x ar in
+  let P : ℕ → Bool = λ k. concrete (length st - 1) st ds k in
+  let M2 : Value → ℕ → Bool = λ w k. member (teq st ds) (length st - 1) st ds w k in
+  typeof-arm-node st ds sa M M2 P u v an.0 an.2 (sym (concrete-at st ds x an.0 an.1) ∙ an.3) h1
+    (sym (mem-at (teq st ds) st ds v x an.0 an.1) ∙ mx)
+
+-- One leaf node: a value shared with arm `x` puts every value of the leaf in `x`, given that a value
+-- with the shared one's tag is in `x`.
+pub leaf-node-same : (st : List Node) (ds : List Decl) → SupAbstract ds → (x : ℕ) → sse.arm_ok st ds x ≡ true
+    → (v w : Value) (n : Node) → leaf_node n ≡ true
+    → member_node (λ y k. member (teq st ds) (length st - 1) st ds y k) (teq st ds) (λ z. member_kinds st z) ds v n ≡ true
+    → member_node (λ y k. member (teq st ds) (length st - 1) st ds y k) (teq st ds) (λ z. member_kinds st z) ds w n ≡ true
+    → memA st ds v x ≡ true → (sametag v w ≡ true → memA st ds w x ≡ true) → memA st ds w x ≡ true
+leaf-node-same st ds sa x ar v w Bottom lf hv hw mvx bt = absurd (grind (hv))
+leaf-node-same st ds sa x ar v w (TypeOf u) lf hv hw mvx bt =
+  absurd (typeof-arm st ds sa (λ y k. member (teq st ds) (length st - 1) st ds y k) u x v ar hv mvx)
+leaf-node-same st ds sa x ar v w (TypeEgal k u) lf hv hw mvx bt =
+  bt (egal-same (λ y j. member (teq st ds) (length st - 1) st ds y j) (teq st ds) (λ z. member_kinds st z) ds k u v w hv hw)
+leaf-node-same st ds sa x ar v w n lf hv hw mvx bt = absurd (grind (lf))
+
+-- A leaf that shares a value with arm `x` has all its values in `x`.
+pub leaf-same : (st : List Node) (ds : List Decl) → SupAbstract ds → decl_abstract ds builtins-TYPEOFBOTTOM ≡ false
+    → (t x : ℕ) → is_leaf st ds t ≡ true → sse.arm_ok st ds x ≡ true
+    → (v : Value) → memA st ds v t ≡ true → memA st ds v x ≡ true → (w : Value) → memA st ds w t ≡ true → memA st ds w x ≡ true
+leaf-same st ds sa tobc t x lf ar v mvt mvx w mwt =
+  let an = arm-node st ds x ar in
+  let bt : sametag v w ≡ true → memA st ds w x ≡ true = λ s. concrete-by-tag (teq st ds) (length st) st ds sa x an.3 v w mvx s in
+  elim (dec (isconcretetype st ds t)) [
+    | inl c ↦ bt ((isconcretetype-sound (teq st ds) st ds sa tobc t c).1 v w mvt mwt)
+    | inr nc ↦ elim (dec_opt (get_elem? st t)) [
+        | inl y ↦
+          leaf-node-same st ds sa x ar v w y.0 (grind (lf, nc, y.1))
+            (sym (mem-at (teq st ds) st ds v t y.0 y.1) ∙ mvt) (sym (mem-at (teq st ds) st ds w t y.0 y.1) ∙ mwt) mvx bt
+        | inr n0 ↦ absurd (grind (lf, n0))
+      ]
+  ]
+
+-- A leaf with a value in a union of arms has all its values in one arm.
+pub arm-sub : (st : List Node) (ds : List Decl) → WellFormed st → SupAbstract ds → decl_abstract ds builtins-TYPEOFBOTTOM ≡ false
+    → (t cu : ℕ) (xs : List ℕ) → get_elem? st cu ≡ some (Union xs) → all_by (sse.arm_ok st ds) xs ≡ true → is_leaf st ds t ≡ true
+    → (w0 : Value) → memA st ds w0 t ≡ true → memA st ds w0 cu ≡ true
+    → (i : ℕ) × (x : ℕ) × (get_elem? xs i ≡ some x) × ((w : Value) → memA st ds w t ≡ true → memA st ds w x ≡ true)
+arm-sub st ds wf sa tobc t cu xs at al lf w0 m0t m0u =
+  let ua = union-at st ds wf cu xs at w0 m0u in
+  let ar = all_by-at (sse.arm_ok st ds) xs al ua.0 ua.1 ua.2 in
+  (ua.0, ua.1, ua.2, λ w mwt. leaf-same st ds sa tobc t ua.1 lf ar w0 m0t ua.3 w mwt)
+
+-- ---- The arms a binder has
+
+pub arms_node-facts : (st : List Node) (ds : List Decl) (n : Node) (xs : List ℕ) → sse.arms_node st ds n ≡ some xs
+    → (n ≡ Union xs) × (all_by (sse.arm_ok st ds) xs ≡ true) × (ltb 0 (length xs) ≡ true)
+arms_node-facts st ds (Union ys) xs e = elim (dec (all_by (sse.arm_ok st ds) ys && ltb 0 (length ys))) [
+  | inl y ↦
+    let q : ys ≡ xs = grind (e, y) in
+    (ap Union q, subst (λ z. all_by (sse.arm_ok st ds) z ≡ true) q (grind (y)), subst (λ z. ltb 0 (length z) ≡ true) q (grind (y)))
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+arms_node-facts st ds n xs e = absurd (grind (e))
+
+-- What `arms_of` checked.
+abbrev pub ArmsFacts : List Node → List Decl → List gstore-GNode → ℕ → ℕ → ℕ → ℕ → List ℕ → Type 0
+ArmsFacts st ds g f l u b xs = (cu : ℕ) × (sse.closed_of g u ≡ some cu) × (get_elem? st cu ≡ some (Union xs))
+  × (all_by (sse.arm_ok st ds) xs ≡ true) × (ltb 0 (length xs) ≡ true) × (diagonal g b ≡ true) × (leaf_lb st ds g l ≡ true)
+  × ((occurs f g b 0 false).1 ≡ 0) × (sup_abstract_from ds ds ≡ true) × (decl_abstract ds builtins-TYPEOFBOTTOM ≡ false)
+
+pub arms-facts : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (f l u b : ℕ) (xs : List ℕ)
+    → sse.arms_of st ds g f l u b ≡ some xs → ArmsFacts st ds g f l u b xs
+arms-facts st ds g f l u b xs e =
+  let C : Bool = diagonal g b && leaf_lb st ds g l && eqb (occurs f g b 0 false).1 0 && sup_abstract_from ds ds
+    && not (decl_abstract ds builtins-TYPEOFBOTTOM) in
+  elim (dec C) [
+    | inl c ↦ elim (dec_opt (sse.closed_of g u)) [
+        | inl y ↦ elim (dec_opt (get_elem? st y.0)) [
+            | inl z ↦
+              let an : sse.arms_node st ds z.0 ≡ some xs = grind (e, c, y.1, z.1) in
+              let nf = arms_node-facts st ds z.0 xs an in
+              (y.0, y.1, z.1 ∙ ap some nf.0, nf.1, nf.2, grind (c), grind (c), grind (c), grind (c), grind (c))
+            | inr n0 ↦ absurd (grind (e, c, y.1, n0))
+          ]
+        | inr n0 ↦ absurd (grind (e, c, n0))
+      ]
+    | inr n0 ↦ absurd (grind (e, n0))
+  ]
+
+-- ---- The split's meaning
+
+-- The closings by `Find` keep the store.
+pub keeps-split : (ds : List Decl) (g : List gstore-GNode) (f b : ℕ) (xs : List ℕ) → Keeps Same (sse.split_close Find f ds g b xs)
+keeps-split ds g f b xs =
+  keeps-bind Same same-refl-n same-trans-n (each (λ x. sse.upper_at Find f ds g (x ∷ []) b) xs) (λ cs. put_a Find (Union cs))
+    (keeps-each Same same-refl-n same-trans-n (λ x. sse.upper_at Find f ds g (x ∷ []) b) (λ x. keeps-upper ds g f (x ∷ []) b) xs)
+    (λ cs. keeps-put-find (Union cs))
+
+-- In a store the closings by `Find` leave as they are, a value of the binder's `UnionAll` is a value of the
+-- union of the closings, one per arm.
+pub split-means : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
+    → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds
+    → (f l u b : ℕ) (xs : List ℕ) → sse.arms_of st ds g f l u b ≡ some xs
+    → (k : ℕ) → sse.split_close Find f ds g b xs st ≡ (done k, st) → (v : Value) → valid ds v ≡ true
+    → in_all (λ s w j. memG f st ds g ρ s w j) st ds g [] v l u b → memA st ds v k ≡ true
+split-means st ds g ρ wf ok dc ui zero l u b xs ar k e v vv ia = absurd ia.5
+split-means st ds g ρ wf ok dc ui (suc f) l u b xs ar k e v vv ia =
+  let af = arms-facts st ds g (suc f) l u b xs ar in
+  let sa : SupAbstract ds = sup_abstract-ok ds af.8 in
+  let lf : is_leaf st ds ia.0 ≡ true = grind (ia.4, af.5, af.6) in
+  let U : ℕ → St (List Node) ⊤ ℕ = λ y. sse.upper_at Find (suc f) ds g (y ∷ []) b in
+  let ku : (y : ℕ) → Keeps Same (U y) = λ y. keeps-upper ds g (suc f) (y ∷ []) b in
+  let bd = bind-done (each U xs) (λ cs. put_a Find (Union cs)) st st k (keeps-each Same same-refl-n same-trans-n U ku xs) e in
+  let pk : get_elem? st k ≡ some (Union bd.0) = put-find-done (Union bd.0) st st k bd.2 in
+  let ad = each-done U ku xs bd.0 st bd.1 in
+  let via : (i x : ℕ) → get_elem? xs i ≡ some x → ((w : Value) → valid ds w ≡ true → memA st ds w ia.0 ≡ true → memA st ds w x ≡ true)
+      → memA st ds v k ≡ true =
+    λ i x gx sub.
+      let c = alldone-at U st xs bd.0 ad i x gx in
+      let mg : memG (suc f) st ds g ρ (x ∷ []) v b =
+        grows (suc f) st ds g ρ (ia.0 ∷ []) (x ∷ []) 0 b v vv (agree-one ia.0 x) (λ w vw h. sub w vw h) af.7 ia.5 in
+      let mc : memA st ds v c.0 ≡ true = upper-means st ds g ρ wf ok dc ui (suc f) (x ∷ []) b c.0 c.2 v vv mg in
+      union-has st ds wf k bd.0 pk i c.0 c.1 v mc in
+  let one : (w0 : Value) → valid ds w0 ≡ true → memA st ds w0 ia.0 ≡ true → memA st ds v k ≡ true =
+    λ w0 vw0 m0.
+      let m0u : memA st ds w0 af.0 ≡ true = subst (λ T. T) (mem-closed f st ds g ρ [] w0 u af.0 af.1) (ia.3 w0 vw0 m0) in
+      let s = arm-sub st ds wf sa af.9 ia.0 af.0 xs af.2 af.3 lf w0 m0 m0u in
+      via s.0 s.1 s.2 (λ w vw h. s.3 w h) in
+  elim (dec (memA st ds v k)) [
+    | inl y ↦ y
+    | inr nk ↦
+      let x0 = first-of xs af.4 in
+      via 0 x0.0 x0.1 (λ w vw h. absurd (grind (nk, one w vw h)))
+  ]
+
+-- ---- The verdict keeps its promise
+
+-- The search's verdict on the union `k`, confirmed in the store it left.
+pub split_confirm-ok : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b f l u body k : ℕ)
+    → ((st : List Node) (v : Value) → memOpen st ds g ρ [] v a → in_all (λ s w j. memG f st ds g ρ s w j) st ds g [] v l u body)
+    → (r : gsets-Verdict × List Node) → Keeps_promise ds g ρ k b r → Keeps_open ds g ρ a b (sse.split_confirm ds g f l u body k r)
+split_confirm-ok ds g ρ a b f l u body k lift (Yes env, st) kp = elim (dec_opt (sse.arms_of st ds g f l u body)) [
+  | inl y ↦
+    let kept : (sse.split_close Find f ds g body y.0 st).1 ≡ st = keeps-split ds g f body y.0 st in
+    elim (step-cases (sse.split_close Find f ds g body y.0 st).0) [
+      | inl d ↦ elim (dec (eqb d.0 k)) [
+          | inl q ↦
+            let e : sse.split_confirm ds g f l u body k (Yes env, st) ≡ (Yes env, st) = grind (y.1, d.1, q) in
+            let dk : d.0 ≡ k = grind (q) in
+            let found : sse.split_close Find f ds g body y.0 st ≡ (done k, st) = grind (d.1, dk, kept) in
+            subst (λ r. Keeps_open ds g ρ a b r) (sym e) (λ wf ok dc ui v vv ma.
+              kp wf ok dc ui v vv (split-means st ds g ρ wf ok dc ui f l u body y.0 y.1 k found v vv (lift st v ma)))
+          | inr q ↦
+            let e : sse.split_confirm ds g f l u body k (Yes env, st) ≡ (GaveUp, st) = grind (y.1, d.1, q) in
+            subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b st)
+        ]
+      | inr sp ↦
+        let e : sse.split_confirm ds g f l u body k (Yes env, st) ≡ (GaveUp, st) = grind (y.1, sp.1) in
+        subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b st)
+    ]
+  | inr n0 ↦
+    let e : sse.split_confirm ds g f l u body k (Yes env, st) ≡ (GaveUp, st) = grind (n0) in
+    subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b st)
+]
+split_confirm-ok ds g ρ a b f l u body k lift (No, st) kp = gave_up-open ds g ρ a b st
+split_confirm-ok ds g ρ a b f l u body k lift (GaveUp, st) kp = gave_up-open ds g ρ a b st
+
+pub split_node-ok : (budget : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b f : ℕ)
+    → length g ≡ suc f → (n : gstore-GNode) → get_elem? g a ≡ some n → Keeps_open ds g ρ a b (sse.split_node budget st ds g f b n)
+split_node-ok budget st ds g ρ a b f lg (All x l u body) ga =
+  let lift : (s : List Node) (v : Value) → memOpen s ds g ρ [] v a → in_all (λ s2 w j. memG f s ds g ρ s2 w j) s ds g [] v l u body =
+    λ s v m. subst (λ T. T) (ap (λ F. memG F s ds g ρ [] v a) lg ∙ mem-unf f s ds g ρ [] v a (All x l u body) ga) m in
+  elim (dec_opt (sse.arms_of st ds g f l u body)) [
+    | inl y ↦
+      let c = sse.split_close Intern f ds g body y.0 st in
+      elim (step-cases c.0) [
+        | inl d ↦
+          let e : sse.split_node budget st ds g f b (All x l u body)
+              ≡ sse.split_confirm ds g f l u body d.0 (sse.search budget c.1 ds g d.0 b) = grind (y.1, d.1) in
+          subst (λ r. Keeps_open ds g ρ a b r) (sym e)
+            (split_confirm-ok ds g ρ a b f l u body d.0 lift (sse.search budget c.1 ds g d.0 b) (search-ok budget c.1 ds g ρ d.0 b))
+        | inr sp ↦
+          let e : sse.split_node budget st ds g f b (All x l u body) ≡ (GaveUp, c.1) = grind (y.1, sp.1) in
+          subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b c.1)
+      ]
+    | inr n0 ↦
+      let e : sse.split_node budget st ds g f b (All x l u body) ≡ (GaveUp, st) = grind (n0) in
+      subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b st)
+  ]
+split_node-ok budget st ds g ρ a b f lg n ga = gave_up-open ds g ρ a b st
+
+pub split_at-ok : (budget F : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ)
+    → F ≡ length g → Keeps_open ds g ρ a b (sse.split_at budget F st ds g a b)
+split_at-ok budget zero st ds g ρ a b lg = gave_up-open ds g ρ a b st
+split_at-ok budget (suc f) st ds g ρ a b lg = elim (dec_opt (get_elem? g a)) [
+  | inl y ↦
+    let e : sse.split_at budget (suc f) st ds g a b ≡ sse.split_node budget st ds g f b y.0 = grind (y.1) in
+    subst (λ r. Keeps_open ds g ρ a b r) (sym e) (split_node-ok budget st ds g ρ a b f (sym lg) y.0 y.1)
+  | inr n0 ↦
+    let e : sse.split_at budget (suc f) st ds g a b ≡ (GaveUp, st) = grind (n0) in
+    subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b st)
+]
+
+-- `split_search`'s verdict keeps its promise for the open `a`, in the store it leaves.
+pub split_search-ok : (budget : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ)
+    → Keeps_open ds g ρ a b (sse.split_search budget st ds g a b)
+split_search-ok budget st ds g ρ a b = elim (dec (sse.diag_run (length g) g b)) [
+  | inl y ↦
+    let e : sse.split_search budget st ds g a b ≡ (GaveUp, st) = grind (y) in
+    subst (λ r. Keeps_open ds g ρ a b r) (sym e) (gave_up-open ds g ρ a b st)
+  | inr n0 ↦
+    let e : sse.split_search budget st ds g a b ≡ sse.split_at budget (length g) st ds g a b = grind (n0) in
+    subst (λ r. Keeps_open ds g ρ a b r) (sym e) (split_at-ok budget (length g) st ds g ρ a b refl)
+]
+
+-- ---- `search_open` keeps its promise
+
+-- After the closing gives up: the arm split, then renaming.
+pub split-step-ok : (budget : ℕ) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ) (v : gsets-Verdict) (s : List Node)
+    → Keeps_open ds g ρ a b (v, s) → Keeps_open ds g ρ a b (sse.go_on v s (λ s2. sse.split_then budget s2 ds g a b))
+split-step-ok budget ds g ρ a b GaveUp s k =
+  let p = sse.split_search budget s ds g a b in
+  rename-step-ok budget ds g ρ a b p.0 p.1 (split_search-ok budget s ds g ρ a b)
+split-step-ok budget ds g ρ a b v s k = k
+
+-- `search_open`'s verdict keeps its promise for the open `a`, in the store it leaves.
+pub search_open-ok : (budget : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ)
+    → Keeps_open ds g ρ a b (sse.search_open budget st ds g a b)
+search_open-ok budget st ds g ρ a b =
+  let r = sse.close_search budget st ds g a b in
+  split-step-ok budget ds g ρ a b r.0 r.1 (close_search-ok budget st ds g ρ a b)

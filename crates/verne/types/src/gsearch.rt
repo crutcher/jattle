@@ -11,7 +11,10 @@
 //! S:1148), where that loses none of its values, and the closed result searched (`close_search`). Layer
 //! 4a (#1386): both sides open, where the closing gives up, each right binder takes a left binder
 //! (`rename`, Julia's `var_lt`/`var_gt` S:3090), and the bodies are compared under that map (`bcheck`).
-//! `search_open` tries layer 3, then 4a.
+//! Layer 4b (#1518): what follows a run closes through inner ∀s whose bounds are one type (`eclose_at`,
+//! the yes side of Julia's `depth0`); and a left binder that takes only leaves, with a union of arms for
+//! its upper bound, is split by its arms (`split_search`, Julia's ∀ arm split S:1985–2000).
+//! `search_open` tries layer 3, then the arm split, then 4a.
 
 use crate::gmatch::{copy_param, fresh, match_at, peel, values};
 use crate::gsets::{close_at, diagonal, instance_at, leaf_lb, occurs, param_at, put_a, tcov, tfree, try_env, Put, Verdict};
@@ -19,6 +22,9 @@ use crate::gstore::GArg;
 use crate::subtype::is_subtype;
 use crate::gstore::{copy_store, put_g, GNode};
 use crate::meet::copy_node;
+use crate::flags::{decl_abstract, is_concrete};
+use crate::premises::sup_abstract;
+use crate::builtins::{DATATYPE, TYPEEGAL, TYPEEQ, TYPEOFBOTTOM, UNION, UNIONALL};
 use crate::{Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GSearch as sse };
@@ -28,6 +34,8 @@ ghost { from Rattle.facts.specs.Lemmas.State use each };
 ghost { from Rattle.types.specs.Order use all_by };
 ghost { from Rattle.types.specs.Kinds use any_by };
 ghost { from native.List use replicate };
+ghost { from Rattle.types.specs.Sets use has };
+ghost { from Rattle.types.specs.Kinds use every_kind };
 
 /// The most tries a search makes before it gives up (`sse.search`'s budget).
 pub const SEARCH_BUDGET: usize = 256;
@@ -958,20 +966,189 @@ fn rename(store: &[Node], ds: &[Decl], g: &[GNode], a: u32, b: u32) -> bool
     }
 }
 
-/// Whether open `a` is below `b` (`sse.search_open`): by its upper bounds (`close_search`, layer 3),
-/// and where that gives up, by renaming (`rename`, layer 4a): a right binder takes a left one. A `Yes`
-/// keeps its promise for the open `a` (`lgre.search_open-ok`); it never says `No`.
+// ---- The ∀ arm split (layer 4b, #1518)
+
+/// Whether declaration `d` is a kind (`has d every_kind`).
+fn is_kind(d: u32) -> bool
+    ensures { result ≡ has d every_kind }
+{
+    (d == TYPEOFBOTTOM) | (d == DATATYPE) | (d == UNION) | (d == UNIONALL) | (d == TYPEEQ) | (d == TYPEEGAL)
+}
+
+/// Whether closed `x` may be an arm (`sse.arm_ok`): concrete, and a tuple or a declaration that isn't a
+/// kind.
+fn arm_ok(store: &[Node], ds: &[Decl], x: u32) -> bool
+    ensures { result ≡ sse.arm_ok store.now ds.now x }
+{
+    if !is_concrete(store, ds, x) {
+        return false;
+    }
+    let i = x as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Tuple(_) => true,
+        Node::Nominal(d) => !is_kind(*d),
+        _ => false,
+    }
+}
+
+/// Whether each of `xs` may be an arm (`all_by` of `sse.arm_ok`).
+fn all_arms(store: &[Node], ds: &[Decl], xs: &[u32]) -> bool
+    ensures { result ≡ all_by (sse.arm_ok store.now ds.now) xs.now }
+{
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if !arm_ok(store, ds, xs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The arms of a binder with bounds `l`, `u` and body `b`, read at fuel `f` (`sse.arms_of`): its closed
+/// upper bound's members, where it takes only leaves, doesn't occur invariantly, each member is an arm,
+/// and the declarations' supertypes are abstract with `TypeofBottom` concrete.
+fn arms_of(store: &[Node], ds: &[Decl], g: &[GNode], f: usize, l: u32, u: u32, b: u32) -> Option<Vec<u32>>
+    ensures { result ≡ sse.arms_of store.now ds.now g.now f l u b }
+{
+    let o = occurs(f, g, b, 0, false);
+    if !(diagonal(g, b) & leaf_lb(store, ds, g, l) & (o.1 == 0) & sup_abstract(ds) & !decl_abstract(ds, TYPEOFBOTTOM)) {
+        return None;
+    }
+    let cu = match closed_of(g, u) {
+        Some(c) => c as usize,
+        None => return None,
+    };
+    if cu >= store.len() {
+        return None;
+    }
+    match &store[cu] {
+        Node::Union(xs) => {
+            if all_arms(store, ds, xs) & (0 < xs.len()) {
+                Some(xs.to_vec())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The body closed by its upper bounds once per arm, the arm for the binder (`each` of `sse.upper_at`).
+fn split_list(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32, xs: &[u32]) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, store.new) ≡ each (λ x. sse.upper_at m.now f ds.now g.now (x ∷ []) b) xs.now store.old }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        let mut sigma: Vec<u32> = Vec::new();
+        sigma.push(xs[i]);
+        match upper_at(m, f, store, ds, g, &sigma, b) {
+            Some(c) => out.push(c),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// The union of the body's closings, one per arm (`sse.split_close`).
+fn split_close(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32, xs: &[u32]) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sse.split_close m.now f ds.now g.now b xs.now store.old }
+{
+    match split_list(m, f, store, ds, g, b, xs) {
+        Some(cs) => put_a(m, store, Node::Union(cs)),
+        None => None,
+    }
+}
+
+/// The union of the closings by `Find` (`sse.split_found`), the store left as it is.
+fn split_found(ds: &[Decl], g: &[GNode], f: usize, b: u32, xs: &[u32], store: &mut Vec<Node>) -> Option<u32>
+    ensures { result ≡ sse.split_found ds.now g.now f b xs.now store.old }
+    ensures { store.new ≡ store.old }
+{
+    split_close(&Put::Find, f, store, ds, g, b, xs)
+}
+
+/// The search's verdict on the union `k` of the closings (`sse.split_confirm`): a `Yes` stands where, in
+/// the store the search left, the binder with bounds `l`, `u` and body `b` still has arms and their
+/// closings by `Find` give `k` again.
+fn split_confirm(ds: &[Decl], g: &[GNode], f: usize, l: u32, u: u32, b: u32, k: u32, v: Verdict, store: &mut Vec<Node>) -> Verdict
+    ensures { (result, store.new) ≡ sse.split_confirm ds.now g.now f l u b k (v, store.old) }
+{
+    match v {
+        Verdict::Yes(env) => match arms_of(store, ds, g, f, l, u, b) {
+            Some(xs) => match split_found(ds, g, f, b, &xs, store) {
+                Some(k2) => {
+                    if k2 == k {
+                        Verdict::Yes(env)
+                    } else {
+                        Verdict::GaveUp
+                    }
+                }
+                None => Verdict::GaveUp,
+            },
+            None => Verdict::GaveUp,
+        },
+        Verdict::No => Verdict::GaveUp,
+        Verdict::GaveUp => Verdict::GaveUp,
+    }
+}
+
+/// `a <: b` by Julia's ∀ arm split (subtype.c S:1985–2000, `sse.split_search`): `a`'s outermost binder,
+/// where it takes only leaves and its closed upper bound is a union of arms (`arms_of`), is closed once
+/// per arm and the union of the closings searched. A `Yes` keeps its promise for the open `a`
+/// (`lgar.split_search-ok`); against a diagonal right binder it gives up, as `close_search` does.
+fn split_search(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sse.split_search 256 store.old ds.now g.now a b }
+{
+    if diag_run(g.len(), g, b) {
+        return Verdict::GaveUp;
+    }
+    if g.len() == 0 {
+        return Verdict::GaveUp;
+    }
+    let f = g.len() - 1;
+    let i = a as usize;
+    if i >= g.len() {
+        return Verdict::GaveUp;
+    }
+    match &g[i] {
+        GNode::All(_, l, u, body) => match arms_of(store, ds, g, f, *l, *u, *body) {
+            Some(xs) => match split_close(&Put::Intern, f, store, ds, g, *body, &xs) {
+                Some(k) => {
+                    let v = search(store, ds, g, k, b);
+                    split_confirm(ds, g, f, *l, *u, *body, k, v, store)
+                }
+                None => Verdict::GaveUp,
+            },
+            None => Verdict::GaveUp,
+        },
+        _ => Verdict::GaveUp,
+    }
+}
+
+/// Whether open `a` is below `b` (`sse.search_open`): by its upper bounds (`close_search`, layer 3);
+/// where that gives up, by the ∀ arm split (`split_search`, layer 4b); and where that gives up, by
+/// renaming (`rename`, layer 4a): a right binder takes a left one. A `Yes` keeps its promise for the
+/// open `a` (`lgar.search_open-ok`); it never says `No`.
 pub fn search_open(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
     ensures { (result, store.new) ≡ sse.search_open 256 store.old ds.now g.now a b }
 {
     match close_search(store, ds, g, a, b) {
-        Verdict::GaveUp => {
-            if rename(store, ds, g, a, b) {
-                Verdict::Yes(Vec::new())
-            } else {
-                Verdict::GaveUp
+        Verdict::GaveUp => match split_search(store, ds, g, a, b) {
+            Verdict::GaveUp => {
+                if rename(store, ds, g, a, b) {
+                    Verdict::Yes(Vec::new())
+                } else {
+                    Verdict::GaveUp
+                }
             }
-        }
+            other => other,
+        },
         other => other,
     }
 }
