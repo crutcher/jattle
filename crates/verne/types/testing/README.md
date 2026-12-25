@@ -26,6 +26,7 @@ check_types(Env::new(), |log: &mut Log, _rng: &mut Rng, s: &mut Vec<Node>, ds: &
 | `handle(h)`, `handle_of(o, what)` | A store's `usize` handle as a node's `u32`, or `Err(Failure)` if it doesn't fit or `o` is `None` |
 | `put(s, n)`, `tuple(s, xs)` | `n`, or the tuple of `xs`, interned as it is |
 | `tup(s, xs, va)`, `union(s, ds, xs)` | The normal tuple (`tuple_of`) or union (`union_of`) |
+| `shown(s, ds, h)` | Type `h`, as Julia prints it (`show_type`) |
 | `check_types(env, body)`, `check_types_partial(env, body)` | Runs `body(log, rng, store, builtins)` as `Env::check` and `Env::check_partial` do, asking the same of the body. Free functions: a trait's generic method can't ask that of its closure (Rattle note #959). |
 
 ## How it is checked
