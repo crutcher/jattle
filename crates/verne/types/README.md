@@ -1,4 +1,4 @@
-# types: Julia's types, Stage A
+# types: Julia's types
 
 Julia's types for M6 (#25; the survey and design are `docs/design/types.md`). A type is a handle
 into a store of nodes. Each node names its parts by their handles, and `intern` gives a node the
@@ -125,6 +125,13 @@ nodes are normal, type identity (`===`) is handle equality.
 | `subtype::atoms(f, bound, store, h)`, `subtype::product(lists)` | A type's atoms in code (`sa.atoms`; #560): unions concatenated, tuples' choices (`product`, `sa.cproduct`, which `lemmas/Atoms.antt`'s `product-c` ties to `sa.product`), and a `Vararg`'s split (`split`, `sa.var_atoms`). |
 | `specific::more_specific(store, decls, a, b)` | Whether `a` is more specific than `b`, as Julia 1.14's `Base.morespecific` decides it (#638, `specs/Specific.antt`): not obviously disjoint (`od`), `b` not under `a`, and `a` under `b` or ahead by `type_morespecific_`'s rules (`ms`: tuples, with the bottom-first rule and the loop; `Any`; unions on either side; `Type{…}` against kinds; declarations). Requires a well-formed store (`well_formed`) of at most 2^32 nodes. Irreflexive (proved), asymmetric (checked), not transitive. Tests: `specific/tests.rt` (`orders_as_julia`, `laws_hold_on_a_universe`); the driver's `ms`. |
 | `type_of::typeof_value(store, v)`, `type_of::lookup_type(store, v)`, `type_of::lookup_tuple(store, xs)`, `type_of::declare_function(decls, name, builtin, module)`, `type_of::egal_of(store, t)`, `type_of::type_kind(n)`, `type_of::seeded()`, `type_of::type_value(name)` | A value's type (#652, `specs/Typeof.antt`): `Int64`, `Float64`, `Bool`, `Nothing`, `UnitRange{Int64}`, and a tuple of its elements' types, interned bottom-up (`None` only past 32-bit handles); a struct's instance, its declaration (#740); a type, its kind (#1004). `lookup_type`, the type by which `isa`, `convert` and a call look a value up: the same, but `egal_of` a type; `lookup_tuple`, the tuple of a callee's and its arguments'. A function's declaration: `typeof(name)`, a size-0 bits type under `Function`, or `Core.Builtin` for a builtin, its type name `#name` module `module`'s (#1652). `egal_of`: the type value `t`'s lookup type, `Core.TypeEgal{t}` of `t`'s kind (`type_kind`), or `TypeofBottom` for `Union{}` (#655). `seeded`, the store a process starts from (each builtin at its own index, then `Any`), and `type_value`, the type a name gives as a value: `Int`, `UInt`, `Any`, `Type`, or a builtin Julia prints without `Core.`, by its handle there and how Julia prints it. `Type`, Julia's `UnionAll` `Type{T} where T`, takes `Core.AnyType`'s handle (equal as types); its own type isn't modelled, so `typeof_value` of it is `None`. Tests: `type_of/tests.rt`, `subtype/tests.rt`; the driver's `typeof` and its `65` op. |
+| `gunion::closed_id(g, h)`, `gunion::closed_from(g, hs)` | From the open store back to Stage A: the Stage A handle at `h` if it is closed (`su.closed_id`), and the handles of members that are all closed (`su.closed_from`); none if a variable occurs. |
+| `gshow::closed_any(store, g, h)`, `gshow::closed_bottom(store, g, h)`, `gshow::append_vars(out, xs)` | Whether an open handle is Stage A's `Any` (`sh.g_any`) or `Union{}` (`sh.g_bottom`); and a list of variables appended to another, copied. |
+| `gstore::no_free(g, h)` | Whether no free variable occurs in handle `h` (`sg.no_free`): Julia's `!jl_has_free_typevars`. |
+| `instances::bottom_at(store, h)`, `instances::any_at(store, h)` | Whether a Stage A handle is `Union{}` (`nd.is_bottom`) or `Any` (`nd.is_any`). Use these, not a match on the node written again. |
+| `order::num_cmp(a, b)`, `order::dt_module(ds, n)`, `order::dt_name(ds, n)`, `order::value_rank(p)`, `order::value_cmp(p, q)` | The parts of `union_cmp`, for other orders (`specs/Order.antt`): two numbers as 0, 1 or 2; a datatype's module and name (an instance's type name's, #1377; any other declaration is `Core`'s and has its own name); a value parameter's type's rank (`Bool`, `Int64`, `Symbol`, then a type) and Julia's `value_param_cmp`. |
+| `show::is_keyword_sym(n)` | Whether a name is one of Julia's `Meta.keyword_syms` (`ss.keyword_syms`), which print as `var"…"`. |
+| `builtins::MODULE_NAMES`, `MODULE_STARTS`, `MODULE_LENS`, `TYPENAME_MODULES`; `build_ids::MODULE_COUNT` | A type name's module (#1377): `TYPENAME_MODULES[w]` indexes the module names, module `m`'s being `MODULE_LENS[m]` bytes of `MODULE_NAMES` from `MODULE_STARTS[m]`. `build_ids` has tables of the same three names for the system image's modules, `MODULE_COUNT` (80) of them (#1610). |
 | `well_formed(store)` | Whether each node's parts are lesser handles (`ss.wf_from`), and then the store is `WellFormed` (`wf_from-wf`), as `more_specific` and the theorems need. |
 | `intern(store, node)` | `node`'s handle, new if the store doesn't hold it (`specs.intern`), and a distinct store stays distinct (`specs.distinct`: no two nodes the same). |
 
@@ -225,5 +232,11 @@ nodes are normal, type identity (`===`) is handle equality.
 
 ## Pitfalls
 
+- **`Grows` and `Same` each name more than one relation.** `Grows` is defined in
+  `lemmas/Typeof.antt` (a well-formed store that extends another), and again, for two
+  other relations, in `lemmas/GAgree.antt` (of parameter lists) and `lemmas/GUpper.antt` (of an open
+  type under substitutions); `Same` is `lemmas/GSets.antt`'s (`Same a b` is
+  `b ≡ a`, of stores) and facts' `State.antt`'s (a measure of the state unchanged). Import the one
+  you mean by its module, and read which one a lemma's statement uses before applying it.
 - **A store is only as canonical as its nodes.** `intern` dedups nodes exactly, but `Union{A,B}` and
   `Union{B,A}` are different nodes until normalization (the next layers) puts each type in one form.
