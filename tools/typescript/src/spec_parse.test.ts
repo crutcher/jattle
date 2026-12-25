@@ -2,8 +2,8 @@
 // Julia. The comparisons themselves were checked against tools/python/spec_parse.py, byte for byte
 // (#1820's PR). The expected values here are the Python tool's.
 import { expect, test } from "bun:test";
-import { corpusFiles, diagnosticsOf, fuzzTexts, greenText, headName, type Node, untokenize } from "./spec_parse.ts";
-import { ROOT } from "../lib/toolkit.ts";
+import { diagnosticsOf, fuzzTexts, greenText, headName, type Node, untokenize } from "./spec_parse.ts";
+import { pyGlob, ROOT } from "../lib/toolkit.ts";
 
 test("the random texts are the Python tool's, for the same seed", () => {
   expect(fuzzTexts(3, 9)).toEqual(["√elseif)<:'a macro\n", '.+- "s"√1end=>\n', "finallylet->=>$2.0=<macro#c\n1e5for\n"]);
@@ -43,7 +43,7 @@ test("a .tree's diagnostics", () => {
 });
 
 test("the corpus is every .jl under tests/conformance/parse, sorted", () => {
-  const files = corpusFiles(`${ROOT}/tests/conformance/parse`);
+  const files = pyGlob(`${ROOT}/tests/conformance/parse`, ".jl");
   expect(files.length).toBeGreaterThan(100);
   expect(files.every((f) => f.endsWith(".jl"))).toBe(true);
   expect([...files].sort()).toEqual(files);

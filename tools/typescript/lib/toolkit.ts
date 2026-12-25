@@ -183,3 +183,32 @@ export function rattleEnum(path: string, name: string): [string, string][] {
 
 /** The names of `pub enum NAME`'s variants, in order. */
 export const rattleVariants = (path: string, name: string) => rattleEnum(path, name).map(([v]) => v);
+
+/** Python's code-point order on strings (JavaScript's `<` compares UTF-16 units). */
+export function byCodePoint(a: string, b: string): number {
+  const x = [...a];
+  const y = [...b];
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const d = (x[i]?.codePointAt(0) ?? 0) - (y[i]?.codePointAt(0) ?? 0);
+    if (d) return d;
+  }
+  return x.length - y.length;
+}
+
+/**
+ * Python's `sorted(glob.glob(DIR + "/**" + "/*" + SUFFIX, recursive=True))`: the files under DIR whose
+ * names end in SUFFIX, hidden files and folders left out, symbolic links to folders followed.
+ */
+export function pyGlob(dir: string, suffix: string): string[] {
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      if (e.name.startsWith(".")) continue;
+      const path = `${d}/${e.name}`;
+      if (e.isDirectory() || (e.isSymbolicLink() && isDir(path))) walk(path);
+      else if (e.name.endsWith(suffix)) out.push(path);
+    }
+  };
+  if (isDir(dir)) walk(dir);
+  return out.sort(byCodePoint);
+}
