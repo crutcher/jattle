@@ -18,7 +18,7 @@ operation's contract is the mathematical function.
 | `clone`, `is_negative`, `magnitude` | `self`, `ltb_ℤ self (pos 0)`, `magnitude self` |
 | `negate` | `neg_ℤ self` |
 | `less`, `equal` | `ltb_ℤ self other`, `eqb_ℤ self other` |
-| `PartialEq`, `Eq`, `PartialOrd`, `Ord` | ℤ's order (`int_cmp`), with the traits' laws proved from core's `int_total` |
+| `PartialEq`, `Eq`, `PartialOrd`, `Ord` | ℤ's order (`int_cmp`), with the traits' laws from facts' `Order`, `int_ord` |
 | `add`, `sub`, `mul` | `self +ℤ other`, `self -ℤ other`, `self *ℤ other` |
 | `is_zero` | `eqb_ℤ self (pos 0)` |
 | `divide(d, how)` | `(quotient_by how self d, remainder_by how self d)`, for `how` one of `Truncate`, `Floor` or `Ceiling`, and `d` not 0 |
