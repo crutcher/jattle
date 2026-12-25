@@ -1,11 +1,42 @@
-# Operations of eval's driver, for oracle.jl: Julia's builtins called by name on Int64, Bool and
-# nothing, with what they print.
+# Operations of eval's driver, for oracle.jl: Julia's builtins called by name on Int64, Bool, Float64,
+# integers of other widths and nothing, with what they print.
 
 const NAMES = ["+", "-", "*", "÷", "div", "%", "rem", "mod", "fld", "cld", "&", "|", "⊻", "xor", "<<", ">>", ">>>", "==", "!=", "≠", "<", "<=", "≤", ">", ">=", "≥", "===", "≡", "!==", "≢", "!", "~", "println", "print", "/", "Float64", "Int64", "Bool", "^", "Char"]
 
-value(tag, w) = tag == 0 ? reinterpret(Int64, UInt64(w)) : tag == 1 ? isodd(w) : tag == 3 ? reinterpret(Float64, UInt64(w)) : nothing
+# Tags 4 to 12 are integers of other widths (#1645), as the driver's `value` makes them.
+const WIDE = (UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64)
+value(tag, w) = tag == 0 ? reinterpret(Int64, UInt64(w)) : tag == 1 ? isodd(w) : tag == 3 ? reinterpret(Float64, UInt64(w)) :
+    4 <= tag <= 10 ? UInt64(w) % WIDE[tag - 3] : tag == 11 ? Int128(reinterpret(Int64, UInt64(w))) :
+    tag == 12 ? (UInt128(w) << 64) | UInt128(w) : nothing
 
 include(joinpath(@__DIR__, "programs.jl"))
+
+# An integer of another width than `Int64`'s (#1645), and one that no `Int64` holds. Verne refuses: one with
+# a float, unless each such integer fits an `Int64`; `/` of two integers, unless both do at their promoted type; `Float64` of one that doesn't;
+# and `^` of one, with any number. A fold of three (`+`, `*`, `&`, `|`, `xor`, `⊻`) refuses where a step does.
+const OTHER_WIDTH = Union{UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int128, UInt128}
+nofit(x) = x isa OTHER_WIDTH && !(typemin(Int64) <= x <= typemax(Int64))
+const NOT_ARITH = (===, !==, println, print, Char, Float64, Int64, Bool, ^)
+function refused_pair(f, x, y)
+    any(g -> f === g, NOT_ARITH) && return f === (^) && x isa Number && y isa Number && (x isa OTHER_WIDTH || y isa OTHER_WIDTH)
+    (x isa Float64 || y isa Float64) && (nofit(x) || nofit(y)) && return true
+    f === (/) && x isa Integer && y isa Integer && (x isa OTHER_WIDTH || y isa OTHER_WIDTH) || return false
+    # `/` divides at the promoted type: Verne has it where an `Int64` holds both words' values there.
+    T = promote_type(typeof(x), typeof(y))
+    out64(v) = !(typemin(Int64) <= v <= typemax(Int64))
+    out64(x % T) || out64(y % T)
+end
+const NARY = (+, *, &, |, xor)
+function unsupported_width(f, args)
+    length(args) == 1 && return f === Float64 && nofit(args[1])
+    length(args) == 2 && return refused_pair(f, args...)
+    if length(args) == 3 && any(g -> f === g, NARY)
+        refused_pair(f, args[1], args[2]) && return true
+        r = try f(args[1], args[2]) catch; return false end
+        return refused_pair(f, r, args[3])
+    end
+    false
+end
 
 # `Char` of anything but one `Int64`, `Bool` or `Float64` (#1643): Verne refuses it, since Julia's
 # `MethodError` lists Base's constructors, one of them at a path in Julia's installation.
@@ -22,6 +53,7 @@ function call(k, n, t1, v1, t2, v2, t3, v3)
     unsupported_power(f, args) && return "Unsupported -"
     unsupported_char(f, args) && return "Unsupported -"
     unsupported_conversion(f, args) && return "Unsupported -"
+    unsupported_width(f, args) && return "Unsupported -"
     io = IOBuffer()
     result = try
         f === println ? println(io, args...) : f === print ? print(io, args...) : f(args...)
