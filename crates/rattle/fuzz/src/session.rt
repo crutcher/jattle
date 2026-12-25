@@ -10,7 +10,7 @@
 use crate::options::{Budget, Options};
 use crate::mutate::mutate;
 use crate::stream;
-use check::{case_seed, push_stream, shrink, Choices, Property};
+use check::{case_seed, push_stream, shrink, shrunk_report, Choices, Property};
 use std::collections::HashSet;
 use testkit::{Rng, Text};
 
@@ -77,8 +77,8 @@ impl Case {
 /// A failing case, before it is shrunk.
 #[derive(Drop)]
 struct Failing {
-    /// What failed, as the report begins.
-    title: Text,
+    /// Where it was found, as `check::shrunk_report` takes it: `seed 7, case 31`, or `corpus file F`.
+    at: Text,
     stream: Vec<u64>,
     /// Whether it is to be saved, unlike a find of the corpus, which is there already.
     is_new: bool,
@@ -256,9 +256,7 @@ impl Session {
     pub fn run<P: Property>(&mut self, p: &P, case: Case) -> Vec<Effect> {
         let mut effects: Vec<Effect> = Vec::new();
         let mut why = Text::new();
-        let mut title = Text::new();
-        title.push(&self.name);
-        title.push(b" fails (");
+        let mut at = Text::new();
         match case {
             Case::Kept(file, choices) => {
                 self.replayed = self.replayed.saturating_add(1);
@@ -268,10 +266,9 @@ impl Session {
                     self.pool.push(c.made());
                     return effects;
                 }
-                title.push(b"corpus file ");
-                title.push(&file);
-                title.push(b")");
-                self.fail(&mut effects, &title, c.made(), !is_kind(&file, FIND));
+                at.push(b"corpus file ");
+                at.push(&file);
+                self.fail(&mut effects, at, c.made(), !is_kind(&file, FIND));
             }
             Case::Generated(number, choices) => {
                 self.ran = self.ran.saturating_add(1);
@@ -281,12 +278,14 @@ impl Session {
                     self.keep(&mut effects, &c);
                     return effects;
                 }
-                title.push(b"seed ");
-                title.push_decimal(self.seed);
-                title.push(b", case ");
-                title.push_decimal(number);
-                title.push(if is_fresh { b")" } else { b", made from a kept stream)" });
-                self.fail(&mut effects, &title, c.made(), true);
+                at.push(b"seed ");
+                at.push_decimal(self.seed);
+                at.push(b", case ");
+                at.push_decimal(number);
+                if !is_fresh {
+                    at.push(b", made from a kept stream");
+                }
+                self.fail(&mut effects, at, c.made(), true);
             }
         }
         effects
@@ -294,46 +293,30 @@ impl Session {
 
     /// Leaves the failing `stream` to `settle`, and says so, since shrinking may take a while and isn't
     /// in the budget.
-    fn fail(&mut self, effects: &mut Vec<Effect>, title: &Text, stream: Vec<u64>, is_new: bool) {
+    fn fail(&mut self, effects: &mut Vec<Effect>, at: Text, stream: Vec<u64>, is_new: bool) {
         self.failed = true;
         let mut message = Text::new();
-        message.push_text(title);
-        message.push(b": shrinking its ");
+        message.push(b"property ");
+        message.push(&self.name);
+        message.push(b" fails (");
+        message.push_text(&at);
+        message.push(b"): shrinking its ");
         message.push_decimal(stream.len() as u64);
         message.push(b" choices\n");
         say(effects, &message);
-        let mut kept = Text::new();
-        kept.push_text(title);
-        self.failing = Some(Failing { title: kept, stream, is_new });
+        self.failing = Some(Failing { at, stream, is_new });
     }
 
     /// Shrinks the case that `run` last ran, if it failed, reports it, and saves it as a find if it is
-    /// new. The report and the file both give the call of `check_kept` that makes it a regression test.
+    /// new. The report is `check`'s (`shrunk_report`), and so gives the stream that makes it a regression test.
     pub fn settle<P: Property>(&mut self, p: &P) -> Vec<Effect> {
         let mut effects: Vec<Effect> = Vec::new();
-        let Some(Failing { title, stream, is_new }) = self.failing.take() else {
+        let Some(Failing { at, stream, is_new }) = self.failing.take() else {
             return effects
         };
-        let before = stream.len();
         let small = shrink(p, stream);
-        // Run once more, for what the property says of the shrunk case.
-        let mut why = Text::new();
-        p.holds(&mut Choices::replaying(small.clone()), &mut why);
-        let mut about = Text::new();
-        about.push_text(&title);
-        about.push(b", shrunk from ");
-        about.push_decimal(before as u64);
-        about.push(b" choices to ");
-        about.push_decimal(small.len() as u64);
-        about.push(b":\n");
-        about.push_text(&why);
-        about.push(b"\nTo keep it as a regression, in the property's test:\n  check_kept(b\"");
-        about.push(&self.name);
-        about.push(b"\", &");
-        about.push(&self.name);
-        about.push(b", &[");
-        push_stream(&mut about, &small);
-        about.push(b"], &mut recorder);\n");
+        let mut about = shrunk_report(&self.name, p, at.bytes(), &small);
+        about.push_byte(b'\n');
         say(&mut effects, &about);
         if is_new {
             effects.push(Effect::Save(stream::name(FIND, &small), stream::write(&small, about.bytes())));

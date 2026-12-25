@@ -65,21 +65,19 @@ that a mistyped `DIR` shows.
 
 ## A find
 
-A failing case is shrunk with `check`'s shrinker, reported with what the property says of the shrunk
-case, and saved. Shrinking isn't in the budget, so a line says when it begins. A run that is stopped
-before it ends saves no find, but leaves the case in `running` if there is a corpus. The report ends in
-the call that makes it a regression test:
+A failing case is shrunk with `check`'s shrinker, and saved. Shrinking isn't in the budget, so a line says
+when it begins. A run that is stopped before it ends saves no find, but leaves the case in `running` if
+there is a corpus. The report is `check`'s own (`check::shrunk_report`), so a find reads as a failing
+`check` does: the shrunk choices, the stream to keep as a regression test, and what the property says of
+the shrunk case:
 
 ```
-AddsBack fails (seed 7, case 31): shrinking its 58 choices
-AddsBack fails (seed 7, case 31), shrunk from 58 choices to 7:
-a = 0, b = 1
-...
-To keep it as a regression, in the property's test:
-  check_kept(b"AddsBack", &AddsBack, &[&[0x0, 0x0, 0x0, 0x1, 0x1, 0x1, 0x0]], &mut recorder);
+property AddsBack fails (seed 7, case 31): shrinking its 58 choices
+property AddsBack fails (seed 7, case 31)
+  shrunk choices: 0 0 0 1 1 1 0
+  to keep it, add to the property's kept cases (check_kept): &[0x0, 0x0, 0x0, 0x1, 0x1, 0x1, 0x0]
+  a = 0, b = 1
 ```
-
-In a test on `testkit`'s runner, it is `check_kept_pure`, with the body's `log` for `&mut recorder`.
 
 ## Guidance
 
