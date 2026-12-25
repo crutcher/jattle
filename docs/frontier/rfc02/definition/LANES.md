@@ -11,4 +11,4 @@
 
 **I'd go the first way:** it changes nothing in the definition, and gives equality where a renaming gives likeness. A renaming pays only if lanes are to outlive their loop.
 
-**What still clashes:** a lane that begins a task, with others that begin one or make an object; one that looks up an address (`whose`), with others that make an object; and two that each need a new stretch of addresses. An iteration that waits for the world, gives way or throws out of the loop ends the batch.
+**What still clashes:** a lane that begins a task, with others that begin one or make an object; one that looks up an address (`whose`), with others that make an object; and two that each need a new stretch of addresses. An iteration that waits for the host, gives way or throws out of the loop ends the batch.

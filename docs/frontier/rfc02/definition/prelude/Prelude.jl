@@ -104,7 +104,7 @@ function start_task(t::Task)
     leave(Int32(1))
 end
 
-# jl_task_get_next: ask Base's queue for a task, and if there is none, let the world do something
+# jl_task_get_next: ask Base's queue for a task, and if there is none, let the host do something
 function next_task(try_pop, queue, is_empty)
     while true
         t = try_pop(queue)
@@ -125,7 +125,7 @@ function exit_program(code::Int32)
 end
 
 # Finalizers and weak references: one list for the program, the newest first, as in rc1 with one thread. The definition itself never
-# collects anything, so a finalizer runs when a program asks (`finalize`) and at the end. The world may also say that nothing can reach an
+# collects anything, so a finalizer runs when a program asks (`finalize`) and at the end. The host may also say that nothing can reach an
 # entry's object any more (`on_event`): an engine that collects says it when it's so, and names the entry by its number.
 mutable struct Entry
     number::UInt
