@@ -12,7 +12,7 @@ from `nat`, since `nat_testing` is built on `nat`, so as a test dependency of `n
 ## What it checks
 
 `Nat`'s operations, on numbers that `nat_testing::nats()` draws: a few limbs, now and then many,
-each limb an edge value about half the time (the same mix as `tools/python/difftest.py`'s `gen_nat`).
+each limb an edge value about half the time (the same mix as difftest's `genNat`, in `tools/typescript/lib/difftest_gens/common.ts`).
 Shifts and bit indices come from `shifts()` (at most 400).
 
 - **Arithmetic:** `(a + b) - b == a`; `*` distributes over `+` and commutes; `mul_small_add` is

@@ -3,8 +3,8 @@
 Generators of [`Nat`](..)s and the shifts their operations take, as [`check`](../../../rattle/check)`::Gen`s,
 for the laws of `nat` and of the crates built on it ([`crates/math/nat/laws`](../laws),
 [`crates/math/bigint/laws`](../../bigint/laws)); and `laws`, the laws of `Nat`'s operations as `check`
-properties, which [`crates/math/nat/laws`](../laws) tests and [`nat_fuzz`](../fuzz) runs for longer. [`tools/python/difftest.py`](../../../../tools/python/difftest.py) draws
-the same distributions (`gen_nat`, `gen_shift`) from its own stream, so a law and the comparison with
+properties, which [`crates/math/nat/laws`](../laws) tests and [`nat_fuzz`](../fuzz) runs for longer. difftest's generators ([`tools/typescript/lib/difftest_gens/common.ts`](../../../../tools/typescript/lib/difftest_gens/common.ts), and their Python copies in `tools/python/difftest_gens/common.py` while other crates use them) draw
+the same distributions (`genNat`, `genShift`) from their own stream, so a law and the comparison with
 the reference test the same kinds of numbers.
 
 **Use it when** a law or test needs `Nat`s, or bit indices and shifts, biased to the edges of limbs; or to
@@ -48,14 +48,16 @@ check_all_pure!(log, Config { cases: 500, seed: 1 }; AddsBack, Distributes);
   edge and a long number both come up (the bound k ≤ 400 is proved by `gives`).
 - **Proofs:** the crate is `#![total]` and `#![never_panics]` (`nats()`' loop stops at 64 limbs), with
   `shifts()`'s `k ≤ 400`.
-- **Matched with difftest:** `tools/python/difftest_test.py`'s `test_nat_mix_matches_nat_testing` reads the
-  four constants from `src/lib.rt` and checks that `gen_nat` in `difftest.py` uses the same ones.
+- **Matched with difftest:** `tools/python/difftest_test.py`'s `test_nat_mix_matches_nat_testing` and
+  `tools/typescript/src/difftest_gens.test.ts` read the four constants from `src/lib.rt` and check that
+  `gen_nat` (Python) and `genNat` (TypeScript) use the same ones.
 - **`laws`:** proved to end and never to panic; what each law says of `nat` is tested by
   `crates/math/nat/laws` (500 cases each) and run for longer by `nat_fuzz`.
 - **Through its users:** the laws of `nat` and `bigint` draw from it.
 
 ## Pitfalls
 
-- **A change to the mix is a change in two places.** Change `gen_nat` in `tools/python/difftest.py` with
-  the constants here, or `difftest_test.py` fails. `shifts()` and `gen_shift` are the same mix too,
+- **A change to the mix is a change in three places.** Change `genNat` in
+  `tools/typescript/lib/difftest_gens/common.ts` and `gen_nat` in `tools/python/difftest_gens/common.py`
+  with the constants here, or the tests fail. `shifts()` and `gen_shift` are the same mix too,
   but no test checks that: keep them in step by hand.

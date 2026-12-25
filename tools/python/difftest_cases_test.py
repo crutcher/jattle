@@ -39,9 +39,9 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual(got, drawn(crate, None, 2000, seed), f"{crate}, seed {seed}")
 
     def test_make_replays_a_stream_and_clamps_it(self):
-        spec = CRATES["nat"]
+        spec = CRATES["bigint"]
         ops = sorted(spec["ops"])
-        for case in drawn("nat", None, 50, 3):
+        for case in drawn("bigint", None, 50, 3):
             text, stream = case.split("\t")
             self.assertEqual(difftest_cases.serve(spec, ops, f"make {stream}"), [case])
         # A choice past its bound is cut to it, and the stream is what was used.
@@ -50,7 +50,7 @@ class ServeTest(unittest.TestCase):
         self.assertTrue(first.split("\t")[1].startswith(format(len(ops) - 1, "x")))
 
     def test_the_empty_stream_is_a_case(self):
-        spec = CRATES["nat"]
+        spec = CRATES["bigint"]
         (case,) = difftest_cases.serve(spec, sorted(spec["ops"]), "make")
         self.assertEqual(case.split("\t")[0], "add 0 0")
 
@@ -73,7 +73,7 @@ class ServeTest(unittest.TestCase):
 
     def test_a_bad_request_stops_the_server(self):
         with self.assertRaises(SystemExit):
-            difftest_cases.serve(CRATES["nat"], ["add"], "mystery 1 2")
+            difftest_cases.serve(CRATES["bigint"], ["add"], "mystery 1 2")
 
 
 class ServerTest(unittest.TestCase):
@@ -87,10 +87,10 @@ class ServerTest(unittest.TestCase):
                                             "ops": sorted(spec["ops"])})
 
     def test_batches_are_answered_in_order_with_only(self):
-        status, out, _ = ask(["nat", "--only", "mul", "add"], "fuzz 20 7\nmake 1\nend\nfuzz 3 7\nend\n")
+        status, out, _ = ask(["bigint", "--only", "mul", "add"], "fuzz 20 7\nmake 1\nend\nfuzz 3 7\nend\n")
         self.assertEqual(status, 0)
-        first = drawn("nat", ["mul", "add"], 20, 7)
-        (made,) = difftest_cases.serve(CRATES["nat"], ["mul", "add"], "make 1")
+        first = drawn("bigint", ["mul", "add"], 20, 7)
+        (made,) = difftest_cases.serve(CRATES["bigint"], ["mul", "add"], "make 1")
         self.assertEqual(out, "\n".join(first + [made, "end"] + first[:3] + ["end"]) + "\n")
         self.assertTrue(made.startswith("add "))
 

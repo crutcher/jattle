@@ -16,7 +16,6 @@ MODULES = [
     "eval",
     "base",
     "bigint",
-    "nat",
     "unicode",
 ]
 
