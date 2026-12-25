@@ -19,7 +19,7 @@ use corpus::{run, Checker};
 struct Lexes;
 impl Checker for Lexes {
     /// Whether `source` gives `expected`; on a difference, say where in `why`.
-    fn agrees(&self, source: &[u8], expected: &[u8], why: &mut Text) -> bool { .. }
+    fn agrees(&self, path: &[u8], source: &[u8], expected: &[u8], why: &mut Text) -> bool { .. }
 }
 
 run(b"lexer", FILES, b".jl", b".tokens", KNOWN_TXT, &Lexes, &mut recorder);
@@ -41,7 +41,7 @@ with known differences): the corpus crate is made by
 
 | Item | What it does |
 |---|---|
-| `Checker::agrees(source, expected, why)` | Your comparison. |
+| `Checker::agrees(path, source, expected, why)` | Your comparison; `path` is the source's, as `FILES` names it, for a checker whose rule depends on the file (`tests/conformance/run_check` reads its folder's comparison modes by it). |
 | `run(name, files, source_end, expected_end, known, checker, recorder)` | Checks the corpus. `#[partial]`, since it prints. |
 | `listed(text)` | The paths a known-differences text lists. |
 | `ends_with(text, end)`, `with_end(path, from, to)` | The path helpers `run` uses. |

@@ -20,8 +20,11 @@
  *
  * A program's `# compare:` header, or its folder's default (`tests/conformance/compare_defaults.txt`),
  * names its modes, and each mode is one named normalisation of the Relation class, applied to both
- * sides alike. This is the one copy: `tests/conformance/regenerate.sh`, `tools/shell/compare_julia.sh`
- * and `tools/python/binary_check.py` all use it through the command line above.
+ * sides alike. This is the one copy for the tools: `tests/conformance/regenerate.sh`,
+ * `tools/shell/compare_julia.sh` and `tools/python/binary_check.py` all use it through the command line
+ * above. The in-process check, `tests/conformance/run_check` (Rattle, `src/compare.rt`), reads the same
+ * two files (embedded) and implements the same header reading, float relation and profile differences;
+ * a change to either is made to both, and each one's tests hold the same cases.
  *
  * The header is a comment among the program's first lines, before its first line of code:
  *

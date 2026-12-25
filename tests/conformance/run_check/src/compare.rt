@@ -1,0 +1,517 @@
+//! How `run_check` compares Verne's text with Julia's expectation (#1634, #1571), as
+//! `tools/typescript/src/compare.ts` does for `regenerate.sh` and `binary_check.py`
+//! (docs/design/fidelity.md, "Comparing output"):
+//! - a program's modes: its `# compare:` header, else its folder's default in
+//!   `tests/conformance/compare_defaults.txt` (embedded, the one copy), else `exact`;
+//! - its known profile differences (`tests/conformance/profile_differences.txt`, embedded): each
+//!   whole line of Julia's that an entry for the program names is made Verne's;
+//! - then byte for byte for an `exact` program, and by the float relation for a `float` one.
+//!
+//! compare.ts reads and checks the header grammar; this reads only which modes are named. The renaming
+//! modes (`worlds`, `gensyms`, `addresses`) aren't applied here yet (#1571): a program that names one
+//! fails, saying so. `paths`, `frames` and `merged` already hold in-process (Verne names the file
+//! `FILE`, writes no stack trace, and `merged` is the binary's).
+//!
+//! The float relation is compare.ts's `floatsAgree`: each float that `show` writes is compared by
+//! value, two Float64s agreeing when their bit patterns differ by at most `FLOAT_ULPS`, any NaN
+//! agreeing with any NaN of its type, `Inf` only with `Inf`, and all other text byte for byte. Here a
+//! Float32 (`1.5f0`) agrees only with the same text, which is stricter: Verne prints none yet.
+
+use compare_files::{COMPARE_DEFAULTS_TXT, PROFILE_DIFFERENCES_TXT};
+use expect::Text;
+use nat::Nat;
+use testfiles::lines;
+
+/// The float relation's tolerance, in floats of the type (compare.ts's `FLOAT_ULPS`).
+pub const FLOAT_ULPS: u64 = 4;
+
+/// Whether `b` is an ASCII digit.
+pub fn is_digit(b: u8) -> bool {
+    (b >= 48) & (b <= 57)
+}
+
+/// Whether `b` is a letter, a digit or `_`.
+fn is_word(b: u8) -> bool {
+    is_digit(b) | ((b >= 65) & (b <= 90)) | ((b >= 97) & (b <= 122)) | (b == 95)
+}
+
+/// Whether `b` separates the modes of a list: a space, a tab, `\r` or a comma.
+fn is_separator(b: u8) -> bool {
+    (b == 32) | (b == 9) | (b == 13) | (b == 44)
+}
+
+/// Whether `text` has `word` at `i`.
+fn has_at(text: &[u8], i: usize, word: &[u8]) -> bool
+    ensures { result ≡ true → i + length word.now ≤ length text.now }
+{
+    if i > text.len() {
+        return false;
+    }
+    if text.len() - i < word.len() {
+        return false;
+    }
+    &text[i..i + word.len()] == word
+}
+
+/// Whether the list of modes `list` (separated by spaces or commas) names `word`.
+pub fn names_mode(list: &[u8], word: &[u8]) -> bool {
+    let mut i = 0;
+    while i < list.len() {
+        if is_separator(list[i]) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < list.len() && !is_separator(list[j]) {
+            j += 1;
+        }
+        if &list[i..j] == word {
+            return true;
+        }
+        i = j;
+    }
+    false
+}
+
+/// The modes a program's `# compare:` header lists, the text after `compare:`, or `None` if it has
+/// none: a line `#`, any spaces, `compare:`, among the comments and blank lines before its first line of
+/// code (compare.ts's `headerModes`).
+pub fn header(source: &[u8]) -> Option<Vec<u8>> {
+    for (start, end) in lines(source) {
+        let line = &source[start..end];
+        if line.len() > 0 && line[0] == 35 {
+            let mut i = 1;
+            while i < line.len() && ((line[i] == 32) | (line[i] == 9)) {
+                i += 1;
+            }
+            if has_at(line, i, b"compare:") {
+                return Some(line[i + 8..].to_vec());
+            }
+        } else {
+            let mut k = 0;
+            while k < line.len() && ((line[k] == 32) | (line[k] == 9) | (line[k] == 13)) {
+                k += 1;
+            }
+            if k < line.len() {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// The default modes of `folder` (its path from `tests/conformance`) in `compare_defaults.txt`'s
+/// format: a folder and its modes a line, `#` comments. `None` if it isn't listed.
+pub fn folder_modes(defaults: &[u8], folder: &[u8]) -> Option<Vec<u8>> {
+    for (start, end) in lines(defaults) {
+        let line = &defaults[start..end];
+        let mut stop = 0;
+        while stop < line.len() && line[stop] != 35 {
+            stop += 1;
+        }
+        let mut i = 0;
+        while i < stop && is_separator(line[i]) {
+            i += 1;
+        }
+        let mut j = i;
+        while j < stop && !is_separator(line[j]) {
+            j += 1;
+        }
+        if j > i && &line[i..j] == folder {
+            return Some(line[j..stop].to_vec());
+        }
+    }
+    None
+}
+
+/// A program's folder from `tests/conformance`, by its path as `FILES` names it
+/// (`tests/conformance/run/x.jl` is `run`).
+pub fn folder_of(path: &[u8]) -> Vec<u8> {
+    let prefix: &[u8] = b"tests/conformance/";
+    let from = if has_at(path, 0, prefix) { prefix.len() } else { 0 };
+    let mut slash = path.len();
+    let mut k = path.len();
+    while k > from {
+        k -= 1;
+        if path[k] == 47 {
+            slash = k;
+            break;
+        }
+    }
+    if slash < from || slash == path.len() {
+        return Vec::new();
+    }
+    path[from..slash].to_vec()
+}
+
+/// How `run_check` compares a program, by its path and source (its header's modes, else its folder's
+/// default, else `exact`): whether by the float relation (`float`), and whether it names a mode that
+/// renames (`worlds`, `gensyms`, `addresses`), which isn't applied here yet (#1571).
+pub fn modes_of(path: &[u8], source: &[u8]) -> (bool, bool) {
+    let list = match header(source) {
+        Some(h) => h,
+        None => match folder_modes(COMPARE_DEFAULTS_TXT, &folder_of(path)) {
+            Some(d) => d,
+            None => b"exact".to_vec(),
+        },
+    };
+    let float = names_mode(&list, b"float");
+    let renames = names_mode(&list, b"worlds") | names_mode(&list, b"gensyms") | names_mode(&list, b"addresses");
+    (float, renames)
+}
+
+/// Where the float at `i` in `text` ends, as compare.ts's `floatTokens` reads one: `D.D`, `D.DeX`,
+/// `D.DfX`, `Inf` or `NaN` with an optional `32` or `16`; not after a letter, digit, `_` or `.`, and not
+/// before a letter, digit, `_`, or `.` and a digit. `i` if no float starts at `i`.
+pub fn float_end(text: &[u8], i: usize) -> usize
+    requires { i ≤ length text.now }
+    ensures { (i ≤ result) × (result ≤ length text.now) }
+{
+    if i >= text.len() {
+        return i;
+    }
+    if i > 0 && (is_word(text[i - 1]) | (text[i - 1] == 46)) {
+        return i;
+    }
+    let mut end = i;
+    if text.len() - i >= 3 && (has_at(text, i, b"Inf") | has_at(text, i, b"NaN")) {
+        end = i + 3;
+        if text.len() - end >= 2 && (has_at(text, end, b"32") | has_at(text, end, b"16")) {
+            end += 2;
+        }
+    } else {
+        let a = digits_end(text, i);
+        if (a == i) | (a >= text.len()) {
+            return i;
+        }
+        if text[a] != 46 {
+            return i;
+        }
+        let b = digits_end(text, a + 1);
+        if b == a + 1 {
+            return i;
+        }
+        end = b;
+        if b < text.len() && ((text[b] == 101) | (text[b] == 102)) {
+            let s = if b + 1 < text.len() && text[b + 1] == 45 { b + 2 } else { b + 1 };
+            let c = digits_end(text, s);
+            if c > s {
+                end = c;
+            }
+        }
+    }
+    if end < text.len() {
+        if is_word(text[end]) {
+            return i;
+        }
+        if text[end] == 46 && end + 1 < text.len() && is_digit(text[end + 1]) {
+            return i;
+        }
+    }
+    end
+}
+
+/// The end of the run of digits at `i` in `text`.
+fn digits_end(text: &[u8], i: usize) -> usize
+    requires { i ≤ length text.now }
+    ensures { (i ≤ result) × (result ≤ length text.now) }
+{
+    let mut j = i;
+    while j < text.len() && is_digit(text[j]) {
+        j += 1;
+    }
+    j
+}
+
+/// Where the first float in `text` from `from` starts, or the end of `text` if there is none.
+pub fn next_float(text: &[u8], from: usize) -> usize
+    requires { from ≤ length text.now }
+    ensures { (from ≤ result) × (result ≤ length text.now) }
+{
+    let mut i = from;
+    while i < text.len() {
+        if float_end(text, i) > i {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// A float's class by its text: 0 a number, 1 `Inf`, 2 `NaN`.
+fn class_of(float: &[u8]) -> u8 {
+    if float.len() > 0 && float[0] == 73 {
+        1
+    } else if float.len() > 0 && float[0] == 78 {
+        2
+    } else {
+        0
+    }
+}
+
+/// A float's type by its text: 16, 32 or 64 bits.
+fn width_of(float: &[u8]) -> u8 {
+    if class_of(float) == 0 {
+        let mut k = 0;
+        while k < float.len() {
+            if float[k] == 102 {
+                return 32;
+            }
+            k += 1;
+        }
+        64
+    } else if has_at(float, 3, b"32") {
+        32
+    } else if has_at(float, 3, b"16") {
+        16
+    } else {
+        64
+    }
+}
+
+/// The bits of the Float64 written `D.D` or `D.DeX`, rounded to nearest: `None` for more than 60
+/// digits or an exponent past 1000, which `show` never writes.
+pub fn f64_bits(float: &[u8]) -> Option<u64> {
+    let mut m: u128 = 0;
+    let mut digits: u64 = 0;
+    let mut frac: u64 = 0;
+    let mut point = false;
+    let mut k = 0;
+    while k < float.len() && float[k] != 101 {
+        let b = float[k];
+        k += 1;
+        if b == 46 {
+            point = true;
+            continue;
+        }
+        if (b < 48) | (b > 57) {
+            return None;
+        }
+        if (digits >= 60) | (m > 34028236692093846346337460743176821144) {
+            return None;
+        }
+        digits += 1;
+        m = m * 10 + ((b - 48) as u128);
+        if point {
+            frac += 1;
+        }
+    }
+    let mut negative = false;
+    let mut e: u64 = 0;
+    if k < float.len() {
+        k += 1;
+        if k < float.len() && float[k] == 45 {
+            negative = true;
+            k += 1;
+        }
+        while k < float.len() {
+            let b = float[k];
+            k += 1;
+            if (b < 48) | (b > 57) | (e > 1000) {
+                return None;
+            }
+            e = e * 10 + ((b - 48) as u64);
+        }
+    }
+    let ten = Nat::from_u64(10);
+    let num = Nat::from_u128(m);
+    let bits = if negative {
+        let den = ten.pow(e + frac);
+        num.ratio_to_f64_bits(&den, false)
+    } else if e >= frac {
+        let scale = ten.pow(e - frac);
+        num.mul(&scale).ratio_to_f64_bits(&Nat::from_u64(1), false)
+    } else {
+        let den = ten.pow(frac - e);
+        num.ratio_to_f64_bits(&den, false)
+    };
+    Some(bits)
+}
+
+/// Whether two floats, by their texts, agree by the float relation; if not, why.
+pub fn float_pair_agrees(x: &[u8], y: &[u8], why: &mut Text) -> bool {
+    if x == y {
+        return true;
+    }
+    if width_of(x) != width_of(y) {
+        why.push(b"floats of two types");
+        return false;
+    }
+    let (cx, cy) = (class_of(x), class_of(y));
+    if (cx == 2) | (cy == 2) {
+        if cx == cy {
+            return true;
+        }
+        why.push(b"NaN against a number");
+        return false;
+    }
+    if (cx == 1) | (cy == 1) {
+        why.push(b"Inf against a finite float");
+        return false;
+    }
+    if width_of(x) != 64 {
+        why.push(b"Float32s differ (run_check compares them as text)");
+        return false;
+    }
+    let Some(a) = f64_bits(x) else {
+        why.push(b"a float run_check can't read");
+        return false;
+    };
+    let Some(b) = f64_bits(y) else {
+        why.push(b"a float run_check can't read");
+        return false;
+    };
+    let d = if a > b { a - b } else { b - a };
+    if d <= FLOAT_ULPS {
+        return true;
+    }
+    why.push_decimal(d);
+    why.push(b" floats apart (at most ");
+    why.push_decimal(FLOAT_ULPS);
+    why.push(b")");
+    false
+}
+
+/// Whether `ours` agrees with `expected` by the float relation: the same text outside their floats,
+/// as many floats, and each pair agreeing (`float_pair_agrees`). If not, `why` says where.
+pub fn floats_agree(expected: &[u8], ours: &[u8], why: &mut Text) -> bool {
+    let mut i = 0;
+    let mut j = 0;
+    while i <= expected.len() && j <= ours.len() {
+        let x = next_float(expected, i);
+        let y = next_float(ours, j);
+        let x_end = float_end(expected, x);
+        let y_end = float_end(ours, y);
+        if &expected[i..x] != &ours[j..y] {
+            why.push(b"the text differs after byte ");
+            why.push_decimal(i as u64);
+            why.push(b" of Julia's\n");
+            return false;
+        }
+        let x_found = x_end > x;
+        let y_found = y_end > y;
+        if !x_found && !y_found {
+            return true;
+        }
+        if !x_found || !y_found {
+            why.push(b"a float on one side only, at byte ");
+            why.push_decimal(x as u64);
+            why.push(b" of Julia's\n");
+            return false;
+        }
+        if !float_pair_agrees(&expected[x..x_end], &ours[y..y_end], why) {
+            why.push(b": ");
+            why.push(&expected[x..x_end]);
+            why.push(b" against ");
+            why.push(&ours[y..y_end]);
+            why.push(b"\n");
+            return false;
+        }
+        i = x_end;
+        j = y_end;
+    }
+    false
+}
+
+/// The first ` | ` in `line` from `from`, separating the fields of a `profile_differences.txt` entry.
+fn find_separator(line: &[u8], from: usize) -> Option<usize>
+    ensures { (k : ℕ) → result ≡ Some k → (from ≤ k) × (k + 3 ≤ length line.now) }
+{
+    let mut k = from;
+    while k < line.len() {
+        if has_at(line, k, b" | ") {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// `text` without the spaces at its ends.
+fn trimmed(text: &[u8]) -> Vec<u8> {
+    let mut a = 0;
+    while a < text.len() && text[a] == 32 {
+        a += 1;
+    }
+    let mut b = text.len();
+    while b > a && text[b - 1] == 32 {
+        b -= 1;
+    }
+    text[a..b].to_vec()
+}
+
+/// The (Julia's line, Verne's line) pairs that `list`, in `profile_differences.txt`'s format, names for
+/// the program at `path`.
+pub fn profile_entries(list: &[u8], path: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (start, end) in lines(list) {
+        let line = &list[start..end];
+        if line.len() > 0 && line[0] == 35 {
+            continue;
+        }
+        // PROGRAM | JULIA | VERNE | WHY: the first three fields, each ended by a ` | `.
+        let Some(a) = find_separator(line, 0) else {
+            continue;
+        };
+        let Some(b) = find_separator(line, a + 3) else {
+            continue;
+        };
+        let Some(c) = find_separator(line, b + 3) else {
+            continue;
+        };
+        if trimmed(&line[..a]).as_slice() == path {
+            out.push((trimmed(&line[a + 3..b]), trimmed(&line[b + 3..c])));
+        }
+    }
+    out
+}
+
+/// `expected` with each whole line that an entry for `path` names as Julia's made Verne's.
+pub fn with_profile(list: &[u8], path: &[u8], expected: &[u8]) -> Vec<u8> {
+    let entries = profile_entries(list, path);
+    if entries.len() == 0 {
+        return expected.to_vec();
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut start = 0;
+    let mut k = 0;
+    while k <= expected.len() {
+        if k == expected.len() || expected[k] == 10 {
+            let line = &expected[start..k];
+            let mut replaced = false;
+            let mut n = 0;
+            while n < entries.len() && !replaced {
+                if entries[n].0.as_slice() == line {
+                    out.extend_from_slice(&entries[n].1);
+                    replaced = true;
+                }
+                n += 1;
+            }
+            if !replaced {
+                out.extend_from_slice(line);
+            }
+            if k < expected.len() {
+                out.push(10);
+            }
+            start = k + 1;
+        }
+        k += 1;
+    }
+    out
+}
+
+/// Whether `ours`, the text of the program at `path` whose source is `source`, agrees with
+/// `expected`, Julia's: by its modes and its profile differences. If not, `why` says how.
+pub fn agrees_with_julia(path: &[u8], source: &[u8], expected: &[u8], ours: &[u8], why: &mut Text) -> bool {
+    let (float, renames) = modes_of(path, source);
+    if renames {
+        why.push(b"its `# compare:` modes rename (`worlds`, `gensyms` or `addresses`), which run_check doesn't apply yet (#1571)\n");
+        return false;
+    }
+    let want = with_profile(PROFILE_DIFFERENCES_TXT, path, expected);
+    if float {
+        floats_agree(&want, ours, why)
+    } else {
+        want.as_slice() == ours
+    }
+}
