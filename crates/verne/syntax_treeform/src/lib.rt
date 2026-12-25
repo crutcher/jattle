@@ -1,0 +1,492 @@
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+//! Verne's parse tree in the `.tree` form (#755, layer 2). `project(src, nodes)` gives the tree that
+//! JuliaSyntax's `SyntaxNode` shows of the green tree `nodes` (in postorder, as
+//! `syntax::parser::parse_all` gives them) over `src`, as tests/conformance/tools/tree.jl writes it:
+//! trivia goes, heads keep their flags (`call-i`), and leaves are their text, names normalized as
+//! Julia's, with literals not yet read (#69, #70). It is proved equal to `specs.project` (specs/Lib.antt). See README.md.
+
+use lexer::kinds::code;
+use lexer::token::Kind;
+use normalize::symbol_of;
+use syntax::classes::{is_error, is_keyword, is_number, is_operator, join, kind_text};
+use syntax::parser::head_code;
+use syntax::tree::{Head, Node};
+use treeform::Tree;
+
+ghost { from std.List use reverse };
+
+// ---- Heads
+
+/// Whether two heads have one code (`specs.is`).
+fn is(h: Head, g: Head) -> bool
+    ensures { result ≡ specs.is h g }
+{
+    head_code(h) == head_code(g)
+}
+
+/// Whether a head's kind is an error, as JuliaSyntax's `is_error` says (`specs.error_head`).
+pub fn error_head(h: Head) -> bool
+    ensures { result ≡ specs.error_head h }
+{
+    match h {
+        Head::Token(k) => is_error(k),
+        Head::Error => true,
+        Head::ErrorInvalidEscapeSequence => true,
+        Head::ErrorNumericOverflow => true,
+        Head::ErrorOverLongCharacter => true,
+        _ => false,
+    }
+}
+
+/// A literal's bytes, as a vector.
+fn text(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    s.to_vec()
+}
+
+/// An error kind's name, as `untokenize(kind; unique = false)` writes it (`specs.error_name`).
+fn error_name(k: Kind) -> Vec<u8>
+    ensures { result ≡ specs.error_name k }
+{
+    match k {
+        Kind::ErrorInvalidOperator => text(b"ErrorInvalidOperator"),
+        Kind::ErrorStarStar => text(b"Error**"),
+        Kind::ErrorUnknownCharacter => text(b"ErrorUnknownCharacter"),
+        Kind::ErrorEofMultiComment => text(b"ErrorEofMultiComment"),
+        Kind::ErrorInvalidNumericConstant => text(b"ErrorInvalidNumericConstant"),
+        Kind::ErrorAmbiguousNumericConstant => text(b"ErrorAmbiguousNumericConstant"),
+        Kind::ErrorAmbiguousNumericDotMultiply => text(b"ErrorAmbiguousNumericDotMultiply"),
+        Kind::ErrorHexFloatMustContainP => text(b"ErrorHexFloatMustContainP"),
+        Kind::ErrorInvalidInterpolationTerminator => text(b"ErrorInvalidInterpolationTerminator"),
+        Kind::ErrorInvalidUTF8 => text(b"ErrorInvalidUTF8"),
+        Kind::ErrorIdentifierStart => text(b"ErrorIdentifierStart"),
+        Kind::ErrorInvisibleChar => text(b"ErrorInvisibleChar"),
+        _ => Vec::new(),
+    }
+}
+
+/// A head's name before its flags, as `untokenize(head)` writes it (`specs.head_name`).
+fn head_name(h: Head) -> Vec<u8>
+    ensures { result ≡ specs.head_name h }
+{
+    match h {
+        Head::Token(k) => if is_error(k) { error_name(k) } else { kind_text(k) },
+        Head::Block => text(b"block"),
+        Head::Call => text(b"call"),
+        Head::Dotcall => text(b"dotcall"),
+        Head::Comparison => text(b"comparison"),
+        Head::Curly => text(b"curly"),
+        Head::Juxtapose => text(b"juxtapose"),
+        Head::StringLit => text(b"string"),
+        Head::Cmdstring => text(b"cmdstring"),
+        Head::CharLit => text(b"char"),
+        Head::Macrocall => text(b"macrocall"),
+        Head::Parameters => text(b"parameters"),
+        Head::Toplevel => text(b"toplevel"),
+        Head::Tuple => text(b"tuple"),
+        Head::Ref => text(b"ref"),
+        Head::Vect => text(b"vect"),
+        Head::Parens => text(b"parens"),
+        Head::Importpath => text(b"importpath"),
+        Head::Braces => text(b"braces"),
+        Head::Bracescat => text(b"bracescat"),
+        Head::Hcat => text(b"hcat"),
+        Head::Vcat => text(b"vcat"),
+        Head::Ncat => text(b"ncat"),
+        Head::TypedHcat => text(b"typed_hcat"),
+        Head::TypedVcat => text(b"typed_vcat"),
+        Head::TypedNcat => text(b"typed_ncat"),
+        Head::Row => text(b"row"),
+        Head::Nrow => text(b"nrow"),
+        Head::Generator => text(b"generator"),
+        Head::Filter => text(b"filter"),
+        Head::Iteration => text(b"iteration"),
+        Head::Comprehension => text(b"comprehension"),
+        Head::TypedComprehension => text(b"typed_comprehension"),
+        Head::MacroName => text(b"macro_name"),
+        Head::Wrapper => text(b"wrapper"),
+        Head::DotEq => text(b".="),
+        Head::DotOpEq => text(b".op="),
+        Head::DotAndAnd => text(b".&&"),
+        Head::DotOrOr => text(b".||"),
+        Head::DotPrime => text(b".'"),
+        Head::StrMacroName => text(b"StrMacroName"),
+        Head::CmdMacroName => text(b"CmdMacroName"),
+        Head::Placeholder => text(b"Placeholder"),
+        Head::Error => text(b"error"),
+        Head::Tombstone => text(b"TOMBSTONE"),
+        Head::ErrorInvalidEscapeSequence => text(b"ErrorInvalidEscapeSequence"),
+        Head::ErrorNumericOverflow => text(b"ErrorNumericOverflow"),
+        Head::ErrorOverLongCharacter => text(b"ErrorOverLongCharacter"),
+        Head::OpEq => text(b"op="),
+        Head::DotsIdentifier => text(b"DotsIdentifier"),
+        Head::Splat => text(b"..."),
+    }
+}
+
+// ---- Flags
+
+/// Whether the bit of weight `w` is set (`specs.bit`).
+fn bit(flags: usize, w: usize) -> bool
+    requires { 0 < w }
+    ensures { result ≡ specs.bit flags w }
+{
+    flags / w % 2 == 1
+}
+
+/// `s` if `b`, else nothing (`specs.given`).
+fn given(b: bool, s: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.given b s.now }
+{
+    if b { s.to_vec() } else { Vec::new() }
+}
+
+/// The call's form (`specs.call_suffix`).
+fn call_suffix(c: usize) -> Vec<u8>
+    ensures { result ≡ specs.call_suffix c }
+{
+    if c == 1 {
+        text(b"-i")
+    } else if c == 2 {
+        text(b"-pre")
+    } else if c == 3 {
+        text(b"-post")
+    } else {
+        Vec::new()
+    }
+}
+
+/// `-` and a number below 256 in decimal, or nothing for 0 (`specs.number_suffix`).
+fn number_suffix(n: usize) -> Vec<u8>
+    requires { n < 256 }
+    ensures { result ≡ specs.number_suffix n }
+{
+    let mut out = Vec::new();
+    if n == 0 {
+        return out;
+    }
+    out.push(b'-');
+    if n < 10 {
+        out.push((48 + n) as u8);
+    } else if n < 100 {
+        out.push((48 + n / 10) as u8);
+        out.push((48 + n % 10) as u8);
+    } else {
+        out.push((48 + n / 100) as u8);
+        out.push((48 + n / 10 % 10) as u8);
+        out.push((48 + n % 10) as u8);
+    }
+    out
+}
+
+fn numbered(h: Head) -> bool
+    ensures { result ≡ specs.numbered h }
+{
+    is(h, Head::Nrow) | is(h, Head::Ncat) | is(h, Head::TypedNcat) | is(h, Head::DotsIdentifier)
+}
+
+fn stringy(h: Head) -> bool
+    ensures { result ≡ specs.stringy h }
+{
+    is(h, Head::StringLit) | is(h, Head::Cmdstring) | is(h, Head::Token(Kind::Identifier))
+}
+
+fn parened(h: Head) -> bool
+    ensures { result ≡ specs.parened h }
+{
+    is(h, Head::Tuple) | is(h, Head::Block) | is(h, Head::Macrocall)
+}
+
+fn head_flag(h: Head) -> Vec<u8>
+    ensures { result ≡ specs.head_flag h }
+{
+    if is(h, Head::Token(Kind::KwQuote)) {
+        text(b"-:")
+    } else if is(h, Head::Toplevel) {
+        text(b"-;")
+    } else if is(h, Head::Token(Kind::KwFunction)) {
+        text(b"-=")
+    } else if is(h, Head::Token(Kind::KwStruct)) {
+        text(b"-mut")
+    } else if is(h, Head::Token(Kind::KwModule)) {
+        text(b"-bare")
+    } else {
+        Vec::new()
+    }
+}
+
+fn comma(h: Head) -> bool
+    ensures { result ≡ specs.comma h }
+{
+    is(h, Head::Tuple) | is(h, Head::Call) | is(h, Head::Dotcall) | is(h, Head::Macrocall) | is(h, Head::Vect)
+        | is(h, Head::Curly) | is(h, Head::Braces) | is(h, Head::Token(Kind::Subtype))
+        | is(h, Head::Token(Kind::Supertype))
+}
+
+fn kind_suffix(h: Head, flags: usize) -> Vec<u8>
+    ensures { result ≡ specs.kind_suffix h flags }
+{
+    let first = if stringy(h) {
+        join(given(bit(flags, 256), b"-s"), given(bit(flags, 512), b"-r"))
+    } else if parened(h) {
+        given(bit(flags, 256), b"-p")
+    } else if bit(flags, 256) {
+        head_flag(h)
+    } else {
+        Vec::new()
+    };
+    join(first, given(comma(h) & bit(flags, 512), b"-,"))
+}
+
+/// The suffixes of a head's flags, as `untokenize(head)` writes them (`specs.suffixes`).
+fn suffixes(h: Head, flags: usize) -> Vec<u8>
+    ensures { result ≡ specs.suffixes h flags }
+{
+    let rest = if numbered(h) { number_suffix(flags / 256 % 256) } else { kind_suffix(h, flags) };
+    join(given(bit(flags, 1), b"-t"), join(call_suffix(flags / 8 % 4), rest))
+}
+
+/// A head with the suffixes of its flags, as JuliaSyntax's `untokenize(head)` writes it: `call-i`,
+/// `error-t`, `nrow-2` (`specs.head_text`).
+pub fn head_text(h: Head, flags: u16) -> Vec<u8>
+    ensures { result ≡ specs.head_text h flags }
+{
+    join(head_name(h), suffixes(h, flags as usize))
+}
+
+// ---- Leaves
+
+/// Appends `text` with each line break as `\n` (`specs.escape`).
+fn escape(text: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.escape text.now }
+{
+    for &c in text {
+        if c == b'\n' {
+            out.push(b'\\');
+            out.push(b'n');
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// The quote a literal's value is shown in (`specs.delimiter`).
+fn delimiter(k: Kind) -> Option<u8>
+    ensures { result ≡ specs.delimiter k }
+{
+    match k {
+        Kind::String => Some(b'"'),
+        Kind::CmdString => Some(b'"'),
+        Kind::Char => Some(b'\''),
+        _ => None,
+    }
+}
+
+/// Whether a token's leaf is its text normalized as a name: a name or an operator (`specs.named`).
+fn named(k: Kind) -> bool
+    ensures { result ≡ specs.named k }
+{
+    (code(k) == code(Kind::Identifier)) | is_operator(k)
+}
+
+/// Whether a token's leaf is its text as it is: a number (#69) or a keyword (`specs.plain`).
+fn plain(k: Kind) -> bool
+    ensures { result ≡ specs.plain k }
+{
+    is_number(k) | is_keyword(k)
+}
+
+/// A literal in its quotes, or `✘` (`specs.delimited`).
+fn delimited(q: Option<u8>, text: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.delimited q text.now }
+{
+    let mut out = Vec::new();
+    match q {
+        Some(q) => {
+            out.push(q);
+            escape(text, &mut out);
+            out.push(q);
+        }
+        None => {
+            out.push(226);
+            out.push(156);
+            out.push(152);
+        }
+    }
+    out
+}
+
+/// A leaf's text (`specs.leaf_text`).
+fn leaf_text(h: Head, text: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.leaf_text h text.now }
+{
+    let mut out = Vec::new();
+    match h {
+        Head::Token(k) => {
+            if named(k) {
+                out = symbol_of(text);
+            } else if plain(k) {
+                out.extend_from_slice(text);
+            } else {
+                out = delimited(delimiter(k), text);
+            }
+        }
+        Head::Placeholder => {
+            out.push(226);
+            out.push(150);
+            out.push(161);
+            out.extend_from_slice(&symbol_of(text));
+        }
+        Head::StrMacroName => {
+            out.push(b'@');
+            out.extend_from_slice(&symbol_of(text));
+            out.extend_from_slice(b"_str");
+        }
+        Head::CmdMacroName => {
+            out.push(b'@');
+            out.extend_from_slice(&symbol_of(text));
+            out.extend_from_slice(b"_cmd");
+        }
+        _ => out.extend_from_slice(b"nothing"),
+    }
+    out
+}
+
+/// Whether a node goes, with all under it: trivia that isn't an error (`specs.dropped`).
+fn dropped(h: Head, flags: u16) -> bool
+    ensures { result ≡ specs.dropped h flags }
+{
+    bit(flags as usize, 1) & !error_head(h)
+}
+
+/// A leaf as a tree, or none if it goes: trivia, or a tombstone (`specs.leaf_tree`).
+fn leaf_tree(h: Head, flags: u16, text: &[u8]) -> Option<Tree>
+    ensures { result ≡ specs.leaf_tree h flags text.now }
+{
+    if dropped(h, flags) | is(h, Head::Tombstone) {
+        None
+    } else if error_head(h) {
+        Some(Tree::Node { head: head_text(h, flags), children: Vec::new() })
+    } else {
+        Some(Tree::Leaf { text: leaf_text(h, text), kind: None })
+    }
+}
+
+// ---- The walk
+
+/// Takes items off the stack whose nodes add up to `count`, and gives the mark of the last one taken,
+/// or `mark` if none is (`specs.take_items`; the stack's top is its end).
+fn take_items(count: usize, mark: usize, items: &mut Vec<(usize, usize)>) -> Option<usize>
+    ensures { specs.take_items count mark (reverse items.old) ≡ specs.taken result (reverse items.new) }
+{
+    let mut left = count;
+    let mut m = mark;
+    while left > 0 {
+        let Some((under, from)) = items.pop() else { return None };
+        if under >= left {
+            return None;
+        }
+        left = left - under - 1;
+        m = from;
+    }
+    Some(m)
+}
+
+/// Moves the `k` latest trees off the stack, in the order of the source (`specs.move`).
+fn move_trees(k: usize, trees: &mut Vec<Tree>) -> Vec<Tree>
+    ensures { specs.move k (reverse trees.old) [] ≡ (result, reverse trees.new) }
+{
+    let mut held: Vec<Tree> = Vec::new();
+    let mut left = k;
+    while left > 0 {
+        match trees.pop() {
+            Some(t) => held.push(t),
+            None => break,
+        }
+        left -= 1;
+    }
+    let mut out: Vec<Tree> = Vec::new();
+    while let Some(t) = held.pop() {
+        out.push(t);
+    }
+    out
+}
+
+/// An inner node over the `k` latest trees (`specs.close`): a tombstone's children stand in its place,
+/// trivia goes with them, and `parens` around one child is that child.
+fn close(node: Node, k: usize, trees: &mut Vec<Tree>)
+    ensures { reverse trees.new ≡ specs.close node k (reverse trees.old) }
+{
+    if is(node.head, Head::Tombstone) {
+        return;
+    }
+    if dropped(node.head, node.flags) {
+        let gone = move_trees(k, trees);
+        drop(gone);
+        return;
+    }
+    if is(node.head, Head::Parens) & (k == 1) {
+        return;
+    }
+    let children = move_trees(k, trees);
+    trees.push(Tree::Node { head: head_text(node.head, node.flags), children });
+}
+
+/// One node (`specs.step`): false if it claims more descendants than the trees before it hold.
+fn step(src: &[u8], node: Node, at: &mut usize, items: &mut Vec<(usize, usize)>, trees: &mut Vec<Tree>) -> bool
+    requires { at.old ≤ length src.now }
+    ensures within { at.new ≤ length src.now }
+    ensures stepped {
+        specs.step src.now node (specs.state at.old (reverse items.old) (reverse trees.old))
+            ≡ cond result (Some (specs.state at.new (reverse items.new) (reverse trees.new))) None
+    }
+{
+    if node.leaf {
+        let from = *at;
+        let to = if node.span <= src.len() - from { from + node.span } else { src.len() };
+        items.push((0, trees.len()));
+        match leaf_tree(node.head, node.flags, &src[from..to]) {
+            Some(t) => trees.push(t),
+            None => {}
+        }
+        *at = to;
+        return true;
+    }
+    let len = trees.len();
+    match take_items(node.descendants, len, items) {
+        None => false,
+        Some(mark) => {
+            let k = if mark <= len { len - mark } else { 0 };
+            close(node, k, trees);
+            items.push((node.descendants, mark));
+            true
+        }
+    }
+}
+
+/// The tree that JuliaSyntax's `SyntaxNode` shows of the green tree `nodes`, in postorder over `src`,
+/// as tests/conformance/tools/tree.jl writes it (`specs.project`); none if the nodes aren't one tree.
+/// Leaves are their text, not their values (#69, #70): see README.md for what that changes.
+pub fn project(src: &[u8], nodes: &[Node]) -> Option<Tree>
+    ensures { result ≡ specs.project src.now nodes.now }
+{
+    let mut at: usize = 0;
+    let mut items: Vec<(usize, usize)> = Vec::new();
+    let mut trees: Vec<Tree> = Vec::new();
+    for &node in nodes {
+        if !step(src, node, &mut at, &mut items, &mut trees) {
+            return None;
+        }
+    }
+    if items.len() != 1 || trees.len() != 1 {
+        return None;
+    }
+    trees.pop()
+}
+
+#[cfg(test)]
+mod tests;

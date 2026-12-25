@@ -40,6 +40,9 @@ belongs to.
 - **Julia writes a file's path two ways in one report.** `julia FILE` names it in full in `# Error @`
   and `in expression starting at`, but with `~` for the home directory in a stack frame's `@`. Replace
   both when a test names it `FILE` (`tests/conformance/regenerate.sh`, #533).
+- **The parser marks a tombstone trivia,** over a dotted operator's `.` (`a .== b`), with the
+  operator under it. A walk over the green nodes that drops trivia first drops the operator too:
+  check for a tombstone first, whose children stand in its place (`syntax_treeform`, #755).
 
 ## Proofs and tactics
 

@@ -1,0 +1,123 @@
+//! syntax_treeform's tests: the projection of small programs, each written in the `.tree` form and
+//! compared with what tests/conformance/tools/tree.jl gives for them under Julia 1.14.0-rc1; head
+//! suffixes that the corpus doesn't reach; and nodes that aren't one tree. The whole parse corpus is
+//! tests/conformance/projection's.
+
+use super::{head_text, project};
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+use syntax::tree::{Head, Node, HEAD_FLAG, INFIX, SECOND_FLAG, TRIVIA};
+use lexer::token::Kind;
+use syntax_matchers::tree::parse;
+use treeform::write;
+
+/// The projection of `src`'s parse, in the `.tree` form; empty if there is none.
+fn tree_of(src: &[u8]) -> Vec<u8> {
+    let nodes = parse(src);
+    match project(src, &nodes) {
+        Some(tree) => match write(&tree) {
+            Some(text) => text,
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    }
+}
+
+fn text(s: &[u8]) -> Vec<u8> {
+    s.to_vec()
+}
+
+#[test]
+#[partial]
+fn projects_programs_as_julia_does() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // Trivia goes, and a chain of `+` is one call, infix.
+        expect_that_pure!(log, tree_of(b"a + b + c\n"), eq(text(b"(toplevel\n  (call-i\n    a\n    +\n    b\n    c))\n")));
+        // Parentheses around one expression go; a tuple's stay as a flag; `;` between statements is one.
+        expect_that_pure!(log, tree_of(b"(a); (b, c)"), eq(text(b"(toplevel\n  (toplevel-;\n    a\n    (tuple-p\n      b\n      c)))\n")));
+        // A prefix call, and a definition in the short form.
+        expect_that_pure!(log, tree_of(b"f(x) = -x"),
+            eq(text(b"(toplevel\n  (function-=\n    (call\n      f\n      x)\n    (call-pre\n      -\n      x)))\n")));
+        // Strings and characters in their quotes, a line break as `\\n`; an interpolation is a child.
+        expect_that_pure!(log, tree_of(b"\"a $b\"; 'c'; \"\"\"d\ne\"\"\""),
+            eq(text(b"(toplevel\n  (toplevel-;\n    (string\n      \"a \"\n      b)\n    (char\n      'c')\n    (string-s\n      \"d\\n\"\n      \"e\")))\n")));
+        // A string macro's name is lowered, and a `catch` with no name has the empty placeholder.
+        expect_that_pure!(log, tree_of(b"r\"a\"\n"), eq(text(b"(toplevel\n  (macrocall\n    @r_str\n    (string-r\n      \"a\")))\n")));
+        expect_that_pure!(log, tree_of(b"try x catch end"),
+            eq(text(b"(toplevel\n  (try\n    (block\n      x)\n    (catch\n      \xe2\x96\xa1\n      (block))))\n")));
+        // An error leaf is in parentheses with its flags, and a token kept in an error that isn't a value is `✘`.
+        expect_that_pure!(log, tree_of(b"f(a,,b)"),
+            eq(text(b"(toplevel\n  (call\n    f\n    a\n    (error-t\n      \xe2\x9c\x98\n      b)))\n")));
+        // A dotted operator: the parser puts its `.` under a tombstone marked trivia, which is no node.
+        expect_that_pure!(log, tree_of(b"a .== b"), eq(text(b"(toplevel\n  (dotcall-i\n    a\n    ==\n    b))\n")));
+        // Numbers are their text (#69), where Julia shows `1000`.
+        expect_that_pure!(log, tree_of(b"1_000"), eq(text(b"(toplevel\n  1_000)\n")));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn writes_each_flag() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, head_text(Head::Call, INFIX), eq(text(b"call-i")));
+        expect_that_pure!(log, head_text(Head::Toplevel, TRIVIA | HEAD_FLAG), eq(text(b"toplevel-t-;")));
+        expect_that_pure!(log, head_text(Head::Tuple, HEAD_FLAG | SECOND_FLAG), eq(text(b"tuple-p-,")));
+        expect_that_pure!(log, head_text(Head::StringLit, HEAD_FLAG | SECOND_FLAG), eq(text(b"string-s-r")));
+        expect_that_pure!(log, head_text(Head::Token(Kind::KwQuote), HEAD_FLAG), eq(text(b"quote-:")));
+        expect_that_pure!(log, head_text(Head::Token(Kind::KwStruct), HEAD_FLAG), eq(text(b"struct-mut")));
+        expect_that_pure!(log, head_text(Head::Token(Kind::KwModule), HEAD_FLAG), eq(text(b"module-bare")));
+        expect_that_pure!(log, head_text(Head::Token(Kind::Subtype), SECOND_FLAG), eq(text(b"<:-,")));
+        // A number in the high byte: one, two and three digits, and none for 0.
+        expect_that_pure!(log, head_text(Head::Nrow, 2 * HEAD_FLAG), eq(text(b"nrow-2")));
+        expect_that_pure!(log, head_text(Head::Ncat, 42 * HEAD_FLAG), eq(text(b"ncat-42")));
+        expect_that_pure!(log, head_text(Head::TypedNcat, 255 * HEAD_FLAG | TRIVIA), eq(text(b"typed_ncat-t-255")));
+        expect_that_pure!(log, head_text(Head::DotsIdentifier, 0), eq(text(b"DotsIdentifier")));
+        // Error kinds go by their own names; a flag a head doesn't have shows nothing.
+        expect_that_pure!(log, head_text(Head::Token(Kind::ErrorStarStar), TRIVIA), eq(text(b"Error**-t")));
+        expect_that_pure!(log, head_text(Head::Block, SECOND_FLAG), eq(text(b"block")));
+        Ok(())
+    }).finish()
+}
+
+fn leaf(head: Head, span: usize) -> Node {
+    Node { head, flags: 0, span, descendants: 0, leaf: true, orig: Kind::EndMarker }
+}
+
+fn inner(head: Head, span: usize, descendants: usize) -> Node {
+    Node { head, flags: 0, span, descendants, leaf: false, orig: Kind::EndMarker }
+}
+
+#[test]
+#[partial]
+fn refuses_what_is_no_tree() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let x = Head::Token(Kind::Identifier);
+        // No nodes, two trees side by side, and a node that claims more descendants than there are.
+        expect_that_pure!(log, project(b"", &[]).is_none(), eq(true));
+        expect_that_pure!(log, project(b"ab", &[leaf(x, 1), leaf(x, 1)]).is_none(), eq(true));
+        expect_that_pure!(log, project(b"ab", &[leaf(x, 1), leaf(x, 1), inner(Head::Block, 2, 3)]).is_none(), eq(true));
+        // A descendant count that cuts a subtree in two.
+        let cut = [leaf(x, 1), leaf(x, 1), inner(Head::Call, 2, 2), inner(Head::Block, 2, 1)];
+        expect_that_pure!(log, project(b"ab", &cut).is_none(), eq(true));
+        // Built by hand: a tombstone's children stand in its place, and a leaf's span past the source is cut.
+        let spliced = [leaf(x, 1), leaf(x, 9), inner(Head::Tombstone, 0, 2), inner(Head::Block, 2, 3)];
+        let tree = match project(b"ab", &spliced) {
+            Some(t) => write(&t),
+            None => None,
+        };
+        expect_that_pure!(log, tree, eq(Some(text(b"(block\n  a\n  b)\n"))));
+        Ok(())
+    }).finish()
+}
