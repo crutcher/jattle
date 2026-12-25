@@ -6,7 +6,7 @@ use core::marker::Model;
 use crate::builtins;
 use crate::process::{self, Cell, Defs, Process};
 use dispatch::new_cache;
-use types::builtins::{ABSTRACTFLOAT, ANYTYPE, BOOL, COUNT, DATATYPE, FLOAT64, INT64, INTEGER, NOTHING, SIGNED, TYPEEGAL, TYPEEQ, UNION, UNIONALL, UNITRANGE_INT64};
+use types::builtins::{ABSTRACTFLOAT, ANYTYPE, BOOL, COUNT, DATATYPE, FLOAT64, FUNCTION, INT64, INTEGER, NOTHING, SIGNED, TYPEEGAL, TYPEEQ, UNION, UNIONALL, UNITRANGE_INT64};
 use base::float64::{feq, to_float, to_int};
 use types::normal::{tuple_of, union_of};
 use types::show::show_type;
@@ -20,6 +20,8 @@ use types::type_of::{lookup_type, type_kind, typeof_value};
 ghost { use Rattle.eval.specs.Reflect as rf };
 ghost { use Rattle.types.specs.Nodes as nd };
 ghost { from native.List use set };
+ghost { from native.List use get_or, length };
+ghost { from std.Option use some };
 ghost { from Rattle.base.specs use field_error };
 
 ghost { from Rattle.facts.specs.Lemmas.State use stop };
@@ -777,8 +779,122 @@ pub fn call_process(n: &[u8], vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) ->
     call_defs(n, vs, ds)
 }
 
+/// The first `#` at or after `i` (`rf.hash_from`, #1578).
+fn hash_from(n: &[u8], i: usize) -> Option<usize>
+    ensures { result ≡ rf.hash_from n.now i }
+    ensures found { (k : _) → result ≡ some k → (i ≤ k) × (k < length n.now) }
+{
+    let mut k = i;
+    while k < n.len() {
+        if n[k] == 35 {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Byte `i`, or 0 past the end, as C reads a name's terminator (`get_or n i 0`).
+fn byte_at(n: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or n.now i 0 }
+{
+    if i < n.len() { n[i] } else { 0 }
+}
+
+/// Whether a byte is a decimal digit (`rf.is_digit`).
+fn is_digit(c: u8) -> bool
+    ensures { result ≡ rf.is_digit c }
+{
+    (48 <= c) & (c <= 57)
+}
+
+/// A type name's `singletonname` (`rf.demangle`, Julia's `jl_demangle_typename`, #1578).
+pub fn demangle(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ rf.demangle n.now }
+{
+    if byte_at(n, 0) != 35 {
+        return n.to_vec();
+    }
+    let first = hash_from(n, 1);
+    let end = match first {
+        Some(e) => {
+            if byte_at(n, e + 1) == 35 { hash_from(n, e + 2) } else { Some(e) }
+        }
+        None => None,
+    };
+    let len = match end {
+        Some(e) => {
+            if e == 1 { n.len() - 1 } else { e - 1 }
+        }
+        None => n.len() - 1,
+    };
+    let canon = match first {
+        Some(e) => (byte_at(n, e + 1) == 35) & is_digit(byte_at(n, e + 2)),
+        None => false,
+    };
+    if is_digit(byte_at(n, 1)) | canon {
+        n[..len + 1].to_vec()
+    } else {
+        n[1..len + 1].to_vec()
+    }
+}
+
+/// A value as `print` writes it (`rf.fn_view`): a closure as a function of its `singletonname`.
+fn fn_view(ds: &[Decl], v: Value) -> Option<Value>
+    ensures { result ≡ rf.fn_view ds.now v }
+{
+    match v {
+        Value::Instance(d, n, t) => {
+            let k = d as usize;
+            if k >= ds.len() {
+                return Some(Value::Instance(d, n, t));
+            }
+            let m = demangle(&ds[k].name);
+            if same(&m, &ds[k].name) {
+                Some(Value::Instance(d, n, t))
+            } else if ds[k].sup == FUNCTION {
+                Some(Value::Function(d, m))
+            } else {
+                None
+            }
+        }
+        other => Some(other),
+    }
+}
+
+/// Each value by `fn_view` (`rf.fn_views`); none if one isn't supported.
+fn fn_views(ds: &[Decl], ws: Vec<Value>) -> Option<Vec<Value>>
+    ensures { result ≡ rf.fn_views ds.now ws }
+{
+    let mut out: Vec<Value> = Vec::new();
+    for w in ws {
+        match fn_view(ds, w) {
+            Some(x) => out.push(x),
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
+/// `print`'s arguments as it prints them (`rf.print_args`): materialized from the heap when one holds a
+/// mutable instance (#740), then each by `fn_view` (#1578).
+pub fn print_args(ds: &[Decl], h: &[Cell], vs: &[Value]) -> Option<Vec<Value>>
+    ensures { result ≡ rf.print_args ds.now h.now vs.now }
+{
+    let ws = if builtins::refs_in(vs) {
+        match materialize_all(PRINT_FUEL, h, &[], vs) {
+            Some(ws) => ws,
+            None => return None,
+        }
+    } else {
+        vs.to_vec()
+    };
+    fn_views(ds, ws)
+}
+
 /// The builtin named `n` on `vs`, in process `p` (`rf.run_builtin`): a process operation on its
-/// definitions; any other on its values, with what it prints written.
+/// definitions; any other on its values, with what it prints written (`print`'s arguments by
+/// `print_args`).
 pub fn run_builtin(n: &[u8], vs: &[Value], p: &mut Process) -> Outcome
     ensures { result ≡ (rf.run_builtin n.now vs.now p.old).0 }
     ensures process { p.new ≡ (rf.run_builtin n.now vs.now p.old).1 }
@@ -786,10 +902,9 @@ pub fn run_builtin(n: &[u8], vs: &[Value], p: &mut Process) -> Outcome
     if builtins::proc_op(builtins::op_of(n)) {
         return call_process(n, vs, &mut p.defs, &mut p.heap);
     }
-    // `print`'s arguments, holding a mutable instance, read from the heap (`rf.heap_args`, #740).
     let o = builtins::op_of(n);
-    if ((o == 25) | (o == 26)) & builtins::refs_in(vs) {
-        return match materialize_all(PRINT_FUEL, &p.heap, &[], vs) {
+    if (o == 25) | (o == 26) {
+        return match print_args(&p.defs.decls, &p.heap, vs) {
             Some(ws) => {
                 let mut out: Vec<u8> = Vec::new();
                 let r = builtins::call(n, &ws, &mut out);

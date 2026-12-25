@@ -1437,9 +1437,10 @@ def gen_closure_run_program(c):
     parameters, `function (x) … end`) assigned to globals, a closure passed to a function, a local
     function in a `let`, a closure in a method's body and in another closure's body, a tuple of closures;
     then calls of them, printed. Each closure's type is named from Main's counter, so the order of
-    statements matters to the names, though nothing prints them yet. No closure reads a variable of an
-    enclosing scope (captures aren't lowered yet), and none is called with arguments it has no method
-    for (verne doesn't show that `MethodError` yet): `run` doesn't take refusals."""
+    statements matters to the names, which print now and then (`println(f)`, its type, in a tuple). No
+    closure reads a variable of an enclosing scope (captures aren't lowered yet), and none is called with
+    arguments it has no method for (verne doesn't show that `MethodError` yet): `run` doesn't take
+    refusals."""
     small = lambda: b"%d" % c.draw(9)
 
     def body(params):
@@ -1471,8 +1472,12 @@ def gen_closure_run_program(c):
             stmts.append(stmt)
             two = b"(x, y)" in stmt
             stmts.append(b"println(" + name + b"(" + b", ".join([small()] * (2 if two else 1)) + b"))")
+            if c.draw(1):
+                # Printed (layer 3): its name, its type, or shown in a tuple.
+                stmts.append(pick(c, [b"println(" + name + b")", b"println(typeof(" + name + b"))", b"println((" + name + b", 1))"]))
         elif form == 3:
-            stmts.append(b"let a = " + small() + b"\n    g(z) = " + body([b"z"]) + b"\n    println(g(" + small() + b"))\nend")
+            shown = pick(c, [b"", b"\n    println(g)", b"\n    println(typeof(g))"])
+            stmts.append(b"let a = " + small() + b"\n    g(z) = " + body([b"z"]) + b"\n    println(g(" + small() + b"))" + shown + b"\nend")
         elif form == 4:
             stmts.append(b"function h" + name + b"(a)\n    k = x -> " + body([b"x"]) + b"\n    k(a) + 1\nend")
             stmts.append(b"println(h" + name + b"(" + small() + b"))")
