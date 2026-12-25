@@ -397,6 +397,15 @@ its right side; `CRes` says what a step of `eval`'s `Chain` claims for it. A cha
 name (`named_call`), not through the name's value as a call does, so `Check`'s comparisons are proved a
 second time that way (`NamedOk`, `ctable-ok`). `chain-sound` makes every accepted chain a `Bool`.
 
+`tnone` is Julia's `Union{}`: no value has it, so a statement of type `tnone` always throws (`chk-throws`: no run
+of it goes on). It is the type of a name Base has no value for (`z`, never set: `z-throws`), of a call
+`Base.return_types` finds no method for (the table's 118 `tnone` rows, each proved to throw:
+`nomethod-throws`), of a builtin called with a keyword argument (`kwcall-sound`: the passes run, then
+`MethodError`; `kw-throws`), and of any block, call, assignment or `&&`/`||` that runs a `tnone` step
+first (`res-none`). A `tnone` right side of `&&`/`||` leaves the whole a `Bool`. Julia infers `Any`, not
+`Union{}`, for an undeclared global, since it may be set later; the checker's claim holds under `Typed`,
+which binds exactly the declared globals.
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,

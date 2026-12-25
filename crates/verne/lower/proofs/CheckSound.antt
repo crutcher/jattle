@@ -17,6 +17,9 @@ mod CheckSound ⦃this_target : ThisTarget⦄ where
 --     unions, refuses.
 --   - A name is typed if declared, or if Base gives it a constant of a checked type (`nothing`, `Inf`,
 --     `NaN`); Base's functions as values are not typed.
+--   - `tnone` is Julia's `Union{}`: a name Base has no value for, a call of no method (the table's `tnone`
+--     rows), a builtin called with a keyword, or any step that runs one of these first. Julia's inference
+--     gives `Union{}` for each, but for an undeclared global it gives `Any` (`z` may be set later).
 --   - A comparison chain is checked only when every comparison is the table's `Bool` row; Julia would type
 --     a chain whose last comparison isn't a `Bool` as a union with `Bool` (`1 < 2 < missing`).
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌^◌
@@ -41,8 +44,9 @@ from Rattle.lexer.types use Eq, AmpAmp, BarBar
 from Rattle.syntax.specs.Classes use same_head
 use Rattle.eval.specs.Eval as e
 use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Builtins as b
 use Rattle.base.specs.Int64 as i
-from Rattle.base.specs use Value, int, ok, bool, float, nothing, Outcome, thrown, Exception, unsupported, stack_overflow, type_error
+from Rattle.base.specs use Value, int, ok, bool, float, nothing, Outcome, thrown, Exception, unsupported, stack_overflow, type_error, method_error
 from Rattle.lower.specs.Run use run_one
 from Rattle.lower.crate.proofs.Front use inner_fuel, StmtOk, MatchesP, OneRuns, stmt-runs
 from Rattle.lower.crate.proofs.Stable use Stable, same-run, Int64, and_stmt
@@ -51,7 +55,7 @@ from Rattle.lower.specs.Run use flat
 use Rattle.ast.specs as ast
 from Rattle.eval.specs.Builtins use is_bool
 use Rattle.lexer.specs.Lex as lx
-from Rattle.lower.crate.proofs.Check use Ty, tint, tbool, tfloat, tnothing, has_ty, ty_eq, ty_eq-eq, all_ty, all_ty-snoc, not_so, okty, ty-canon, bv, fn_of, call_of, RowOk, table, table-ok, optype_in, optype-ok, NamedOk, ctable, ctable-ok, named-ok
+from Rattle.lower.crate.proofs.Check use Ty, tint, tbool, tfloat, tnothing, tnone, has_ty, ty_eq, ty_eq-eq, all_ty, all_ty-snoc, not_so, okty, ty-canon, bv, fn_of, call_of, RowOk, table, table-ok, optype_in, optype-ok, NamedOk, ctable, ctable-ok, named-ok
 
 -- ---- Small facts
 
@@ -267,6 +271,30 @@ res-cond g t false X Y A B ha hb h = hb h
 abbrev pub Sound : TyEnv → (Expr → Option Ty) → (Expr → e.State → Outcome × e.State) → Type 0
 Sound g ck ev = (x : Expr) (t : Ty) (s : e.State) → ck x ≡ some t → Typed g s → Res g t (ev x s)
 
+-- ---- `tnone`, Julia's `Union{}`: a step of it throws
+
+abbrev pub is_none : Ty → Bool
+is_none tnone = true
+is_none t = false
+
+pub is-none : (t : Ty) → is_none t ≡ true → t ≡ tnone
+is-none tnone h = refl
+is-none t h = absurd (false≢true h)
+
+pub none-no : (v : Value) → has_ty tnone v ≡ true → ⊥
+none-no v h = false≢true h
+
+-- A step of type `tnone` has any type.
+pub res-any : (g : TyEnv) (t : Ty) (r : Outcome × e.State) → Res g tnone r → Res g t r
+res-any g t (done v, s1) hr = absurd (none-no v hr.0)
+res-any g t (stop y, s1) hr = hr
+
+-- And whatever follows it throws too.
+pub res-none : {B : Type 0} (g : TyEnv) (r : Outcome × e.State) (R : B → e.State → Type 0) (k : Value → e.State → FStep Exception B × e.State)
+    → Res g tnone r → Res2 R (bind_step r k)
+res-none g (done v, s1) R k hr = absurd (none-no v hr.0)
+res-none g (stop y, s1) R k hr = hr
+
 -- ---- The rules, each with its soundness
 
 -- Literals: a decimal integer that fits is an `Int64`; a binary64 literal a `Float64`.
@@ -311,15 +339,20 @@ lit-sound g other t s h hs = absurd (none-some t h)
 
 -- Blocks: each statement checked, the block's type the last one's, `Nothing` if empty.
 abbrev pub chk_seq : (Expr → Option Ty) → Expr → Option Ty
-chk_seq ck (app f a) = elim (chk_seq ck f) [ | some u ↦ ck a | none ↦ none ]
+chk_seq ck (app f a) = elim (chk_seq ck f) [ | some u ↦ cond (is_none u) (some tnone) (ck a) | none ↦ none ]
 chk_seq ck other = some tnothing
 
 pub seq-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
     → (x : Expr) (t : Ty) (s : e.State) → chk_seq ck x ≡ some t → Typed g s → Res g t (e.seq ev x s)
 seq-sound g ck ev sd (app f a) t s h hs =
-  let c = opt-some (chk_seq ck f) (λ u. ck a) t h in
-  res-bind (ValTy g c.0) (ValTy g t) (e.seq ev f s) (λ v s1. ev a s1) (seq-sound g ck ev sd f c.0 s c.1 hs)
-    (λ v s1 q. sd a t s1 c.2 q.1)
+  let c = opt-some (chk_seq ck f) (λ u. cond (is_none u) (some tnone) (ck a)) t h in
+  let ih = seq-sound g ck ev sd f c.0 s c.1 hs in
+  elim (dec (is_none c.0)) [
+    | inl hn ↦ res-none g (e.seq ev f s) (ValTy g t) (λ v s1. ev a s1) (subst (λ u. Res g u (e.seq ev f s)) (is-none c.0 hn) ih)
+    | inr hn ↦
+        let ha : ck a ≡ some t = subst (λ b. cond b (some tnone) (ck a) ≡ some t) hn c.2 in
+        res-bind (ValTy g c.0) (ValTy g t) (e.seq ev f s) (λ v s1. ev a s1) ih (λ v s1 q. sd a t s1 ha q.1)
+  ]
 seq-sound g ck ev sd other t s h hs = (subst (λ u. has_ty u nothing ≡ true) (some-inj tnothing t h) refl, hs)
 
 -- A call's arguments, each checked, in order.
@@ -343,14 +376,54 @@ args-sound g ck ev sd (app (app f c) a) ts s hc hs =
       (λ v s2 q2. (subst (λ us. all_ty us (vs ++ (v ∷ [])) ≡ true) ets (all_ty-snoc c1.0 vs c2.0 v q.0 q2.0), q2.1)))
 args-sound g ck ev sd other ts s hc hs = (subst (λ us. all_ty us [] ≡ true) (some-inj [] ts hc) refl, hs)
 
--- A call `f(a, ...)`: `f` undeclared (so it reads as Base's), no keywords, and the table's row for `f` at
--- the arguments' types.
+-- A call `f(a, ...)`: `f` undeclared (so it reads as Base's), and
+--   - with a keyword argument: every argument checked, and `f`'s read safe; the call throws (`tnone`), as no
+--     builtin takes keywords;
+--   - with an argument of type `tnone`: `f`'s read safe; the call throws;
+--   - else the table's row for `f` at the arguments' types.
+abbrev pub safe_o : Outcome → Bool
+safe_o (done v) = true
+safe_o (stop y) = not_so y
+
+-- Reading Base's name `n` gives a value, or throws, but not `StackOverflowError`.
+abbrev pub base_safe : List ℕ → Bool
+base_safe n = safe_o (e.base_name n)
+
+abbrev pub is_some_ty : Option Ty → Bool
+is_some_ty (some t) = true
+is_some_ty none = false
+
+pub is-some-ty : (o : Option Ty) → is_some_ty o ≡ true → (u : Ty) × (o ≡ some u)
+is-some-ty (some u) h = (u, refl)
+is-some-ty none h = absurd (false≢true h)
+
+-- A keyword call's arguments, each checked (any type), as `e.pass` walks them.
+abbrev pub chk_kw : (Expr → Option Ty) → Expr → Bool
+chk_kw ck (app (head h sp) c) = true
+chk_kw ck (app (app f c) a) = chk_kw ck (app f c) && is_some_ty (ck (e.arg_of a))
+chk_kw ck other = true
+
+abbrev pub any_none : List Ty → Bool
+any_none [] = false
+any_none (t ∷ ts) = is_none t || any_none ts
+
+pub all-none : (ts : List Ty) (vs : List Value) → any_none ts ≡ true → all_ty ts vs ≡ true → ⊥
+all-none [] vs ha h = false≢true ha
+all-none (t ∷ ts) [] ha h = false≢true h
+all-none (t ∷ ts) (v ∷ vs) ha h =
+  elim (dec (is_none t)) [
+    | inl hn ↦ none-no v (subst (λ u. has_ty u v ≡ true) (is-none t hn) (and-l (has_ty t v) (all_ty ts vs) h))
+    | inr hn ↦ all-none ts vs (subst (λ b. (b || any_none ts) ≡ true) hn ha) (and-r (has_ty t v) (all_ty ts vs) h)
+  ]
+
 abbrev pub chk_call_at : TyEnv → (Expr → Option Ty) → Expr → Option (List ℕ) → Option Ty
 chk_call_at g ck x o = elim o [
   | none ↦ none
-  | some n ↦ cond (e.has_kw x) none (elim (ty_of g n) [
-      | some u ↦ none
-      | none ↦ elim (chk_args ck x) [ | some ts ↦ optype_in table n ts | none ↦ none ] ]) ]
+  | some n ↦ cond (e.has_kw x)
+      (elim (ty_of g n) [ | some u ↦ none | none ↦ cond (base_safe n && chk_kw ck x) (some tnone) none ])
+      (elim (ty_of g n) [
+        | some u ↦ none
+        | none ↦ elim (chk_args ck x) [ | some ts ↦ cond (any_none ts) (cond (base_safe n) (some tnone) none) (optype_in table n ts) | none ↦ none ] ]) ]
 
 abbrev pub chk_call : TyEnv → (Expr → Option Ty) → Expr → Option Ty
 chk_call g ck x = chk_call_at g ck x (e.callee x)
@@ -361,6 +434,69 @@ pub res-okty : (g : TyEnv) (t : Ty) (s : e.State) (r : Outcome × e.State) → o
 res-okty g t s (done v, s1) ho eq hs = (ho, typed-globals g s s1 eq hs)
 res-okty g t s (stop y, s1) ho eq hs = ho
 
+pub res-if : (g : TyEnv) (t : Ty) (b : Bool) (A B : Outcome × e.State) → Res g t A → Res g t B → Res g t (cond b A B)
+res-if g t true A B ha hb = ha
+res-if g t false A B ha hb = hb
+
+-- A keyword call's passes: each argument it evaluates checked, so `nothing` and a typed state, or a throw.
+pub pass-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
+    → (m : ℕ) (x : Expr) (s : e.State) → chk_kw ck x ≡ true → Typed g s → Res g tnothing (e.pass ev m x s)
+pass-sound g ck ev sd m (app (head h sp) c) s hc hs = (refl, hs)
+pass-sound g ck ev sd m (app (app f c) a) s hc hs =
+  let hf = and-l (chk_kw ck (app f c)) (is_some_ty (ck (e.arg_of a))) hc in
+  let u = is-some-ty (ck (e.arg_of a)) (and-r (chk_kw ck (app f c)) (is_some_ty (ck (e.arg_of a))) hc) in
+  res-bind (ValTy g tnothing) (ValTy g tnothing) (e.pass ev m (app f c) s)
+    (λ v s1. cond (e.pick m a) (e.then_o (ev (e.arg_of a) s1) (λ w s2. (ok nothing, s2))) (ok nothing, s1))
+    (pass-sound g ck ev sd m (app f c) s hf hs)
+    (λ v s1 q. res-if g tnothing (e.pick m a) (e.then_o (ev (e.arg_of a) s1) (λ w s2. (ok nothing, s2))) (ok nothing, s1)
+      (res-bind (ValTy g u.0) (ValTy g tnothing) (ev (e.arg_of a) s1) (λ w s2. (ok nothing, s2)) (sd (e.arg_of a) u.0 s1 u.1 q.1)
+        (λ w s2 q2. (refl, q2.1)))
+      (refl, q.1))
+pass-sound g ck ev sd m other s hc hs = (refl, hs)
+
+pub kw-opt : (o : Option (List ℕ)) → not_so (elim o [ | some n ↦ method_error n [] | none ↦ unsupported ]) ≡ true
+kw-opt (some n) = refl
+kw-opt none = refl
+
+pub kw-cond : (c : Bool) (y : Exception) → not_so y ≡ true → not_so (cond c unsupported y) ≡ true
+kw-cond true y h = refl
+kw-cond false y h = h
+
+pub kw-error-safe : (v : Value) → not_so (e.kw_error v) ≡ true
+kw-error-safe v = kw-cond (b.is_intrinsic_op (b.value_op v)) (elim (b.builtin_of v) [ | some n ↦ method_error n [] | none ↦ unsupported ]) (kw-opt (b.builtin_of v))
+
+pub kw-safe : (o : Outcome) → safe_o o ≡ true → not_so (e.kw_read_error o) ≡ true
+kw-safe (done v) h = kw-error-safe v
+kw-safe (stop y) h = h
+
+pub read-base : (g : TyEnv) (s : e.State) (n : List ℕ) → Typed g s → ty_of g n ≡ none → e.read_var n s ≡ e.base_name n
+read-base g s n hs hn =
+  subst (λ (o : Option Value). elim o [ | some w ↦ ok w | none ↦ e.base_name n ] ≡ e.base_name n) (psym (lookup-none g (e.State.globals s) n hs.0 hn)) refl
+
+pub kwlast-sound : (g : TyEnv) (t : Ty) (n : List ℕ) (r : Outcome × e.State) → ty_of g n ≡ none → base_safe n ≡ true
+    → Res g tnothing r → Res g t (e.kw_last n r.0 r.1)
+kwlast-sound g t n (done v, s1) hn hb hr =
+  subst (λ o. not_so (e.kw_read_error o) ≡ true) (psym (read-base g s1 n hr.1 hn)) (kw-safe (e.base_name n) hb)
+kwlast-sound g t n (stop y, s1) hn hb hr = hr
+
+-- A keyword call: its passes, then the callee's read, then the throw.
+pub kwcall-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
+    → (t : Ty) (n : List ℕ) (x : Expr) (s : e.State) → ty_of g n ≡ none → base_safe n ≡ true → chk_kw ck x ≡ true → Typed g s
+    → Res g t (e.kwcall ev n x s)
+kwcall-sound g ck ev sd t n x s hn hb hc hs =
+  res-bind (ValTy g tnothing) (ValTy g t) (e.pass ev 0 x s)
+    (λ v s1. e.then_o (e.pass ev 1 x s1) (λ w s2. let r2 = e.pass ev 2 x s2 in e.kw_last n r2.0 r2.1))
+    (pass-sound g ck ev sd 0 x s hc hs)
+    (λ v s1 q. res-bind (ValTy g tnothing) (ValTy g t) (e.pass ev 1 x s1) (λ w s2. let r2 = e.pass ev 2 x s2 in e.kw_last n r2.0 r2.1)
+      (pass-sound g ck ev sd 1 x s1 hc q.1)
+      (λ w s2 q2. kwlast-sound g t n (e.pass ev 2 x s2) hn hb (pass-sound g ck ev sd 2 x s2 hc q2.1)))
+
+-- A read that is safe, then anything: a throw, or what follows from its value.
+pub safe-bind : (g : TyEnv) (t : Ty) (o : Outcome) (s : e.State) (k : Value → e.State → Outcome × e.State) → safe_o o ≡ true
+    → ((v : Value) → Res g t (k v s)) → Res g t (bind_step (o, s) k)
+safe-bind g t (done v) s k h hk = hk v
+safe-bind g t (stop y) s k h hk = h
+
 pub call-sound-at : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
     → (x : Expr) (t : Ty) (s : e.State) (o : Option (List ℕ)) → chk_call_at g ck x o ≡ some t → Typed g s
     → Res g t (elim o [
@@ -370,54 +506,89 @@ pub call-sound-at : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State
 call-sound-at g ck ev sd x t s none h hs = absurd (none-some t h)
 call-sound-at g ck ev sd x t s (some n) h hs =
   elim (dec (e.has_kw x)) [
-    | inl hk ↦ absurd (none-some t (subst (λ c. cond c none (elim (ty_of g n) [ | some u ↦ none | none ↦ elim (chk_args ck x) [ | some ts ↦ optype_in table n ts | none ↦ none ] ]) ≡ some t) hk h))
+    | inl hk ↦
+        let h1 = subst (λ c. cond c (elim (ty_of g n) [ | some u ↦ none | none ↦ cond (base_safe n && chk_kw ck x) (some tnone) none ])
+            (elim (ty_of g n) [ | some u ↦ none | none ↦ elim (chk_args ck x) [ | some ts ↦ cond (any_none ts) (cond (base_safe n) (some tnone) none) (optype_in table n ts) | none ↦ none ] ]) ≡ some t) hk h in
+        let c1 = opt-none (ty_of g n) (cond (base_safe n && chk_kw ck x) (some tnone) none) t h1 in
+        elim (dec (base_safe n && chk_kw ck x)) [
+          | inl hb ↦
+              subst (λ c. Res g t (cond c (e.kwcall ev n x s)
+                  (e.then_o (e.read_var n s, s) (λ v s1. bind_step (e.values ev x s1) (λ vs s2. e.value_call v vs s2))))) (psym hk)
+                (kwcall-sound g ck ev sd t n x s c1.0 (and-l (base_safe n) (chk_kw ck x) hb) (and-r (base_safe n) (chk_kw ck x) hb) hs)
+          | inr hb ↦ absurd (none-some t (subst (λ c. cond c (some tnone) none ≡ some t) hb c1.1))
+        ]
     | inr hk ↦
-        let h1 = subst (λ c. cond c none (elim (ty_of g n) [ | some u ↦ none | none ↦ elim (chk_args ck x) [ | some ts ↦ optype_in table n ts | none ↦ none ] ]) ≡ some t) hk h in
-        let c1 = opt-none (ty_of g n) (elim (chk_args ck x) [ | some ts ↦ optype_in table n ts | none ↦ none ]) t h1 in
-        let c2 = opt-some (chk_args ck x) (λ ts. optype_in table n ts) t c1.1 in
-        let row : RowOk n c2.0 t = optype-ok table table-ok n c2.0 t c2.2 in
-        let rv : e.read_var n s ≡ ok (fn_of n) =
-          subst (λ (o : Option Value). elim o [ | some w ↦ ok w | none ↦ e.base_name n ] ≡ ok (fn_of n))
-            (psym (lookup-none g (e.State.globals s) n hs.0 c1.0)) row.0 in
+        let h1 = subst (λ c. cond c (elim (ty_of g n) [ | some u ↦ none | none ↦ cond (base_safe n && chk_kw ck x) (some tnone) none ])
+            (elim (ty_of g n) [ | some u ↦ none | none ↦ elim (chk_args ck x) [ | some ts ↦ cond (any_none ts) (cond (base_safe n) (some tnone) none) (optype_in table n ts) | none ↦ none ] ]) ≡ some t) hk h in
+        let c1 = opt-none (ty_of g n) (elim (chk_args ck x) [ | some ts ↦ cond (any_none ts) (cond (base_safe n) (some tnone) none) (optype_in table n ts) | none ↦ none ]) t h1 in
+        let c2 = opt-some (chk_args ck x) (λ ts. cond (any_none ts) (cond (base_safe n) (some tnone) none) (optype_in table n ts)) t c1.1 in
+        let rv : e.read_var n s ≡ e.base_name n = read-base g s n hs c1.0 in
         subst (λ c. Res g t (cond c (e.kwcall ev n x s)
             (e.then_o (e.read_var n s, s) (λ v s1. bind_step (e.values ev x s1) (λ vs s2. e.value_call v vs s2))))) (psym hk)
-          (subst (λ o. Res g t (bind_step (o, s) (λ v s1. bind_step (e.values ev x s1) (λ vs s2. e.value_call v vs s2)))) (psym rv)
-            (res-bind (ValsTy g c2.0) (ValTy g t) (e.values ev x s) (λ vs s2. e.value_call (fn_of n) vs s2)
-              (args-sound g ck ev sd x c2.0 s c2.1 hs)
-              (λ vs s2 q. let rr = row.1 vs s2 q.0 in res-okty g t s2 (call_of n vs s2) rr.0 rr.1 q.1)))
+          (elim (dec (any_none c2.0)) [
+            | inl ha ↦
+                let h3 = subst (λ c. cond c (cond (base_safe n) (some tnone) none) (optype_in table n c2.0) ≡ some t) ha c2.2 in
+                elim (dec (base_safe n)) [
+                  | inl hb ↦
+                      subst (λ o. Res g t (bind_step (o, s) (λ v s1. bind_step (e.values ev x s1) (λ vs s2. e.value_call v vs s2)))) (psym rv)
+                        (safe-bind g t (e.base_name n) s (λ v s1. bind_step (e.values ev x s1) (λ vs s2. e.value_call v vs s2)) hb
+                          (λ v. res-bind (ValsTy g c2.0) (ValTy g t) (e.values ev x s) (λ vs s2. e.value_call v vs s2)
+                            (args-sound g ck ev sd x c2.0 s c2.1 hs) (λ vs s2 q. absurd (all-none c2.0 vs ha q.0))))
+                  | inr hb ↦ absurd (none-some t (subst (λ c. cond c (some tnone) none ≡ some t) hb h3))
+                ]
+            | inr ha ↦
+                let h3 = subst (λ c. cond c (cond (base_safe n) (some tnone) none) (optype_in table n c2.0) ≡ some t) ha c2.2 in
+                let row : RowOk n c2.0 t = optype-ok table table-ok n c2.0 t h3 in
+                let rv2 : e.read_var n s ≡ ok (fn_of n) = rv ∙ row.0 in
+                subst (λ o. Res g t (bind_step (o, s) (λ v s1. bind_step (e.values ev x s1) (λ vs s2. e.value_call v vs s2)))) (psym rv2)
+                  (res-bind (ValsTy g c2.0) (ValTy g t) (e.values ev x s) (λ vs s2. e.value_call (fn_of n) vs s2)
+                    (args-sound g ck ev sd x c2.0 s c2.1 hs)
+                    (λ vs s2 q. let rr = row.1 vs s2 q.0 in res-okty g t s2 (call_of n vs s2) rr.0 rr.1 q.1))
+          ])
   ]
 
 pub call-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
     → (x : Expr) (t : Ty) (s : e.State) → chk_call g ck x ≡ some t → Typed g s → Res g t (e.call ev x s)
 call-sound g ck ev sd x t s h hs = call-sound-at g ck ev sd x t s (e.callee x) h hs
 
--- `x = e`: `x` declared `t`, and `e : t`.
+-- `x = e`: `x` declared `t`, and `e : t`; or `e : tnone`, which throws before any global is set.
 abbrev pub chk_assign : TyEnv → (Expr → Option Ty) → Expr → Option Ty
 chk_assign g ck (app (app (head h sp) (sym n sp2)) x) =
-  elim (ty_of g n) [ | some t ↦ elim (ck x) [ | some u ↦ cond (ty_eq t u) (some t) none | none ↦ none ] | none ↦ none ]
+  elim (ck x) [ | some u ↦ cond (is_none u) (some tnone) (elim (ty_of g n) [ | some t ↦ cond (ty_eq t u) (some t) none | none ↦ none ]) | none ↦ none ]
 chk_assign g ck other = none
 
 pub assign-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
     → (x : Expr) (t : Ty) (s : e.State) → chk_assign g ck x ≡ some t → Typed g s → Res g t (e.assign ev x s)
 assign-sound g ck ev sd (app (app (head h sp) (sym n sp2)) x) t s hc hs =
-  let c1 = opt-some (ty_of g n) (λ t0. elim (ck x) [ | some u ↦ cond (ty_eq t0 u) (some t0) none | none ↦ none ]) t hc in
-  let c2 = opt-some (ck x) (λ u. cond (ty_eq c1.0 u) (some c1.0) none) t c1.2 in
-  elim (dec (ty_eq c1.0 c2.0)) [
-    | inl he ↦
-        let e1 : c1.0 ≡ t = some-inj c1.0 t (subst (λ c. cond c (some c1.0) none ≡ some t) he c2.2) in
-        let eu : c2.0 ≡ t = psym (ty_eq-eq c1.0 c2.0 he) ∙ e1 in
-        let tn : ty_of g n ≡ some t = c1.1 ∙ ap some e1 in
-        res-bind (ValTy g c2.0) (ValTy g t) (ev x s) (λ v s1. (ok v, e.set_global n v s1)) (sd x c2.0 s c2.1 hs)
-          (λ v s1 q. let hv : has_ty t v ≡ true = subst (λ u. has_ty u v ≡ true) eu q.0 in (hv, set-typed g s1 n t v q.1 tn hv))
-    | inr he ↦ absurd (none-some t (subst (λ c. cond c (some c1.0) none ≡ some t) he c2.2))
+  let c1 = opt-some (ck x) (λ u. cond (is_none u) (some tnone) (elim (ty_of g n) [ | some t0 ↦ cond (ty_eq t0 u) (some t0) none | none ↦ none ])) t hc in
+  elim (dec (is_none c1.0)) [
+    | inl hn ↦ res-none g (ev x s) (ValTy g t) (λ v s1. (ok v, e.set_global n v s1)) (subst (λ u. Res g u (ev x s)) (is-none c1.0 hn) (sd x c1.0 s c1.1 hs))
+    | inr hn ↦
+        let h2 = subst (λ b. cond b (some tnone) (elim (ty_of g n) [ | some t0 ↦ cond (ty_eq t0 c1.0) (some t0) none | none ↦ none ]) ≡ some t) hn c1.2 in
+        let c2 = opt-some (ty_of g n) (λ t0. cond (ty_eq t0 c1.0) (some t0) none) t h2 in
+        elim (dec (ty_eq c2.0 c1.0)) [
+          | inl he ↦
+              let e1 : c2.0 ≡ t = some-inj c2.0 t (subst (λ c. cond c (some c2.0) none ≡ some t) he c2.2) in
+              let eu : c1.0 ≡ t = psym (ty_eq-eq c2.0 c1.0 he) ∙ e1 in
+              let tn : ty_of g n ≡ some t = c2.1 ∙ ap some e1 in
+              res-bind (ValTy g c1.0) (ValTy g t) (ev x s) (λ v s1. (ok v, e.set_global n v s1)) (sd x c1.0 s c1.1 hs)
+                (λ v s1 q. let hv : has_ty t v ≡ true = subst (λ u. has_ty u v ≡ true) eu q.0 in (hv, set-typed g s1 n t v q.1 tn hv))
+          | inr he ↦ absurd (none-some t (subst (λ c. cond c (some c2.0) none ≡ some t) he c2.2))
+        ]
   ]
 assign-sound g ck ev sd other t s hc hs = absurd (none-some t hc)
 
--- `a && b` and `a || b`: both sides `Bool`.
+-- `a && b` and `a || b`: the left `Bool`, the right `Bool` or `tnone` (then it throws when it runs), giving
+-- `Bool`; or the left `tnone`, which throws.
 abbrev pub chk_short : (Expr → Option Ty) → Expr → Option Ty
 chk_short ck (app (app (head h sp) x) y) =
-  elim (ck x) [ | some u ↦ elim (ck y) [ | some w ↦ cond (ty_eq u tbool && ty_eq w tbool) (some tbool) none | none ↦ none ] | none ↦ none ]
+  elim (ck x) [ | some u ↦ cond (is_none u) (some tnone) (elim (ck y) [ | some w ↦ cond (ty_eq u tbool && (ty_eq w tbool || is_none w)) (some tbool) none | none ↦ none ]) | none ↦ none ]
 chk_short ck other = none
+
+pub res-or : (g : TyEnv) (w : Ty) (r : Outcome × e.State) → (ty_eq w tbool || is_none w) ≡ true → Res g w r → Res g tbool r
+res-or g tbool r h hr = hr
+res-or g tnone r h hr = res-any g tbool r hr
+res-or g w r h hr = absurd (false≢true h)
 
 pub short-k : (g : TyEnv) (c a : Bool) (r : Outcome × e.State) (s1 : e.State) → Res g tbool r → Typed g s1
     → Res g tbool (cond c (cond a r (ok (bool true), s1)) (cond a (ok (bool false), s1) r))
@@ -438,22 +609,32 @@ short-v g is_and r v s1 hv hr hs =
 pub short-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
     → (is_and : Bool) (x : Expr) (t : Ty) (s : e.State) → chk_short ck x ≡ some t → Typed g s → Res g t (e.short is_and ev x s)
 short-sound g ck ev sd is_and (app (app (head h sp) x) y) t s hc hs =
-  let c1 = opt-some (ck x) (λ u. elim (ck y) [ | some w ↦ cond (ty_eq u tbool && ty_eq w tbool) (some tbool) none | none ↦ none ]) t hc in
-  let c2 = opt-some (ck y) (λ w. cond (ty_eq c1.0 tbool && ty_eq w tbool) (some tbool) none) t c1.2 in
-  elim (dec (ty_eq c1.0 tbool && ty_eq c2.0 tbool)) [
-    | inl he ↦
-        let et : tbool ≡ t = some-inj tbool t (subst (λ c. cond c (some tbool) none ≡ some t) he c2.2) in
-        let eu : c1.0 ≡ tbool = ty_eq-eq c1.0 tbool (and-l (ty_eq c1.0 tbool) (ty_eq c2.0 tbool) he) in
-        let ew : c2.0 ≡ tbool = ty_eq-eq c2.0 tbool (and-r (ty_eq c1.0 tbool) (ty_eq c2.0 tbool) he) in
-        subst (λ u. Res g u (e.short is_and ev (app (app (head h sp) x) y) s)) et
-          (res-bind (ValTy g c1.0) (ValTy g tbool) (ev x s)
-            (λ v s1. elim v [
-              | bool c ↦ cond c (cond is_and (ev y s1) (ok (bool true), s1)) (cond is_and (ok (bool false), s1) (ev y s1))
-              | other ↦ (thrown (type_error other), s1) ])
-            (sd x c1.0 s c1.1 hs)
-            (λ v s1 q. short-v g is_and (ev y s1) v s1 (subst (λ u. has_ty u v ≡ true) eu q.0)
-              (subst (λ u. Res g u (ev y s1)) ew (sd y c2.0 s1 c2.1 q.1)) q.1))
-    | inr he ↦ absurd (none-some t (subst (λ c. cond c (some tbool) none ≡ some t) he c2.2))
+  let c1 = opt-some (ck x) (λ u. cond (is_none u) (some tnone) (elim (ck y) [ | some w ↦ cond (ty_eq u tbool && (ty_eq w tbool || is_none w)) (some tbool) none | none ↦ none ])) t hc in
+  elim (dec (is_none c1.0)) [
+    | inl hn ↦
+        res-none g (ev x s) (ValTy g t)
+          (λ v s1. elim v [
+            | bool c ↦ cond c (cond is_and (ev y s1) (ok (bool true), s1)) (cond is_and (ok (bool false), s1) (ev y s1))
+            | other ↦ (thrown (type_error other), s1) ])
+          (subst (λ u. Res g u (ev x s)) (is-none c1.0 hn) (sd x c1.0 s c1.1 hs))
+    | inr hn ↦
+        let h2 = subst (λ b. cond b (some tnone) (elim (ck y) [ | some w ↦ cond (ty_eq c1.0 tbool && (ty_eq w tbool || is_none w)) (some tbool) none | none ↦ none ]) ≡ some t) hn c1.2 in
+        let c2 = opt-some (ck y) (λ w. cond (ty_eq c1.0 tbool && (ty_eq w tbool || is_none w)) (some tbool) none) t h2 in
+        elim (dec (ty_eq c1.0 tbool && (ty_eq c2.0 tbool || is_none c2.0))) [
+          | inl he ↦
+              let et : tbool ≡ t = some-inj tbool t (subst (λ c. cond c (some tbool) none ≡ some t) he c2.2) in
+              let eu : c1.0 ≡ tbool = ty_eq-eq c1.0 tbool (and-l (ty_eq c1.0 tbool) (ty_eq c2.0 tbool || is_none c2.0) he) in
+              let hw = and-r (ty_eq c1.0 tbool) (ty_eq c2.0 tbool || is_none c2.0) he in
+              subst (λ u. Res g u (e.short is_and ev (app (app (head h sp) x) y) s)) et
+                (res-bind (ValTy g c1.0) (ValTy g tbool) (ev x s)
+                  (λ v s1. elim v [
+                    | bool c ↦ cond c (cond is_and (ev y s1) (ok (bool true), s1)) (cond is_and (ok (bool false), s1) (ev y s1))
+                    | other ↦ (thrown (type_error other), s1) ])
+                  (sd x c1.0 s c1.1 hs)
+                  (λ v s1 q. short-v g is_and (ev y s1) v s1 (subst (λ u. has_ty u v ≡ true) eu q.0)
+                    (res-or g c2.0 (ev y s1) hw (sd y c2.0 s1 c2.1 q.1)) q.1))
+          | inr he ↦ absurd (none-some t (subst (λ c. cond c (some tbool) none ≡ some t) he c2.2))
+        ]
   ]
 short-sound g ck ev sd is_and other t s hc hs = absurd (none-some t hc)
 
@@ -636,14 +817,18 @@ val-ty other t h = absurd (none-some t h)
 
 abbrev pub base_ty : Outcome → Option Ty
 base_ty (done v) = val_ty v
-base_ty (stop y) = none
+base_ty (stop y) = cond (not_so y) (some tnone) none
 
 abbrev pub name_ty : TyEnv → List ℕ → Option Ty
 name_ty g x = elim (ty_of g x) [ | some t ↦ some t | none ↦ base_ty (e.base_name x) ]
 
 pub base-sound : (g : TyEnv) (t : Ty) (s : e.State) (r : Outcome) → base_ty r ≡ some t → Typed g s → Res g t (r, s)
 base-sound g t s (done v) h hs = (val-ty v t h, hs)
-base-sound g t s (stop y) h hs = absurd (none-some t h)
+base-sound g t s (stop y) h hs =
+  elim (dec (not_so y)) [
+    | inl hy ↦ hy
+    | inr hy ↦ absurd (none-some t (subst (λ b. cond b (some tnone) none ≡ some t) hy h))
+  ]
 
 pub name-at : (g : TyEnv) (s : e.State) (x : List ℕ) (t : Ty) (o : Option Ty) → Typed g s → ty_of g x ≡ o
     → elim o [ | some u ↦ some u | none ↦ base_ty (e.base_name x) ] ≡ some t → Res g t (e.read_var x s, s)
@@ -761,3 +946,34 @@ nothing_stmt = elim (flat (ast.spine (program_of (bytes "println(nothing)\n"))).
 pub nothing-checks : chk 4 g_n nothing_stmt ≡ some tnothing
 unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand
 nothing-checks = refl
+
+-- ---- `tnone`: a statement that always throws
+
+-- A statement the checker gives `tnone` never goes on: every run of it throws (or never ends).
+pub chk-throws : {A : Type 0} (In : A → Type 0) (P : A → pr.Process) (S : A → e.State) (g : TyEnv) (n : ℕ) (x : Expr)
+    → ((i : A) → In i → MatchesP (S i) (P i)) → ((i : A) → In i → Typed g (S i))
+    → StmtOk x → chk n g x ≡ some tnone → n ≤ inner_fuel
+    → (i : A) → In i → (k : ℕ) (v : Value) (q : pr.Process) → ((f : ℕ) → run_one (k + f) x (P i) ≡ (done v, q)) → ⊥
+chk-throws In P S g n x hm ht ok0 hc le i ii k v q r = none-no v (chk-stable In P S g n x tnone hm ht ok0 hc le i ii k v q r)
+
+-- `println(z)`, `z` never set, throws; so does a builtin called with a keyword, and `1 & 1.5` (no method).
+abbrev pub z_stmt : Expr
+z_stmt = elim (flat (ast.spine (program_of (bytes "println(z)\n"))).1) [ | [] ↦ kw | x ∷ rest ↦ x ]
+
+pub z-throws : chk 4 g_n z_stmt ≡ some tnone
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand Rattle.eval.specs.BaseNames.is_base_export
+z-throws = refl
+
+abbrev pub kw_stmt : Expr
+kw_stmt = elim (flat (ast.spine (program_of (bytes "println(n, a = 1)\n"))).1) [ | [] ↦ kw | x ∷ rest ↦ x ]
+
+pub kw-throws : chk 4 g_n kw_stmt ≡ some tnone
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand Rattle.eval.specs.BaseNames.is_base_export
+kw-throws = refl
+
+abbrev pub nomethod_stmt : Expr
+nomethod_stmt = elim (flat (ast.spine (program_of (bytes "n & 1.5\n"))).1) [ | [] ↦ kw | x ∷ rest ↦ x ]
+
+pub nomethod-throws : chk 4 g_n nomethod_stmt ≡ some tnone
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand Rattle.eval.specs.BaseNames.is_base_export
+nomethod-throws = refl
