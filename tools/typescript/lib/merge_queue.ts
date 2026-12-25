@@ -45,7 +45,8 @@ export interface Hub {
   stacks(): Stack[];
   retarget(n: number, base: string): { ok: boolean; message: string };
   ready(n: number): void;
-  squash(n: number, title: string): { ok: boolean; message: string };
+  /** Squash-merge; with `sha`, only if the PR's head is still that commit. */
+  squash(n: number, title: string, sha?: string): { ok: boolean; message: string };
   stackMerge(top: number): string;
   unstack(stack: number): void;
   link(prs: number[]): void;
@@ -77,8 +78,9 @@ export function ghHub(run: Runner, cwd: string, repo: string): Hub {
     },
     // GraphQL only (REST has no draft-to-ready): a failure, such as the shared rate limit, stops the run
     ready(n) { const r = run(["gh", "pr", "ready", String(n)], cwd); if (r.status !== 0) throw new Error(`gh pr ready ${n}: ${r.stderr.trim()}`); },
-    squash(n, title) {
-      const r = api("-X", "PUT", `repos/${repo}/pulls/${n}/merge`, "-f", "merge_method=squash", "-f", `commit_title=${title}`, "--jq", ".message");
+    squash(n, title, sha) {
+      const r = api("-X", "PUT", `repos/${repo}/pulls/${n}/merge`, "-f", "merge_method=squash", "-f", `commit_title=${title}`,
+        ...(sha ? ["-f", `sha=${sha}`] : []), "--jq", ".message");
       return { ok: r.status === 0, message: (r.stdout + r.stderr).trim() };
     },
     stackMerge(top) {
@@ -497,7 +499,13 @@ export interface LandEnv {
   recorded: (pr: number) => string[] | null;
   /** The PR's own commits now (`ownCommits`' picks), to compare with what was recorded. */
   currentPicks: (pr: number) => string[];
+  /** Whether a branch is the queue's own, to rebuild and force-push (default `OWN_BRANCH`). Any other
+   * branch (another author's PR in Handoff) is never rewritten: see `land`. */
+  own?: (branch: string) => boolean;
 }
+
+/** The branches the maintainer allowed the queue to force-push (2026-12-25): this session's own. */
+export const OWN_BRANCH = /^crutcher\/a469d9\//;
 
 function subjectOf(run: Runner, w: string, c: string): string {
   return run(["git", "log", "-1", "--format=%s", c], w).stdout.trim();
@@ -535,14 +543,24 @@ function rebuild(env: LandEnv, branch: string, shas: string[], onto: string): st
  * REST, readied if a draft, retargeted to main, unstacked first if GitHub refuses a stacked PR. Stacks
  * unstacked on the way are re-linked from their open rest. At the end main's tree must equal `tested`.
  * Returns whether it did.
+ *
+ * Another author's branch (not `env.own`) is never force-pushed (the coordinator, 2026-12-25). Its PR
+ * lands alone by REST, as it stands: the batch's fixups for it (the tested commits past its recorded
+ * picks) are cherry-picked onto its head and pushed as a fast-forward, the squash is pinned to that head,
+ * and main's tree must then equal its last tested commit, or landing stops there. Put such PRs last in
+ * the batch, after the queue's own, so each one's tested commit is main's tree after it. A linked stack
+ * of such PRs, with no fixups, lands by `gh stack merge` as it stands (REST refuses a stacked PR); one
+ * mixing in our layers or fixups is refused before anything is pushed.
  */
 export function land(env: LandEnv, tested: string, plan: [number, string[]][]): boolean {
   const { run, worktree: w, hub, log } = env;
   const pid = (c: string) => patchId(run, w, c);
   const below = new Set<string>();
+  const heads = new Map<number, string>();
   for (const [n, tested] of plan) {
     const info = hub.pr(n);
     if (info.state !== "open") { log(`#${n} is ${info.merged ? "merged" : info.state}: stop`); return false; }
+    heads.set(n, info.head);
     const rec = env.recorded(n);
     if (rec === null) { log(`#${n}: no picks recorded at assembly: stop`); return false; }
     // A layer below in this plan whose branch an earlier, stopped landing rebuilt leaves its old commit
@@ -573,10 +591,25 @@ export function land(env: LandEnv, tested: string, plan: [number, string[]][]): 
       env.sleep(3000);
     }
   };
+  const own = env.own ?? ((b: string) => OWN_BRANCH.test(b));
   const rest = (n: number, shas: string[]): boolean => {
     git(run, w, "fetch", "-q", "origin");
     const info = hub.pr(n);
-    rebuild(env, info.head, shas, "origin/main");
+    let pin: string | undefined;
+    if (own(info.head)) rebuild(env, info.head, shas, "origin/main");
+    else {
+      git(run, w, "fetch", "-q", "origin", info.head);
+      git(run, w, "checkout", "-q", "--detach", "FETCH_HEAD");
+      for (const c of shas.slice(env.recorded(n)?.length ?? shas.length)) {
+        if (run(["git", "cherry-pick", c], w).status !== 0) {
+          run(["git", "cherry-pick", "--abort"], w);
+          log(`  #${n}: the batch's fixup ${c.slice(0, 10)} doesn't apply on its head: stop`); return false;
+        }
+        log(`  #${n}: fixup ${c.slice(0, 10)} pushed onto its head, a fast-forward`);
+      }
+      pin = git(run, w, "rev-parse", "HEAD");
+      git(run, w, "push", "-q", "origin", `HEAD:refs/heads/${info.head}`);
+    }
     if (info.draft) hub.ready(n);
     if (hub.pr(n).base !== "main") {
       const r = hub.retarget(n, "main");
@@ -584,8 +617,15 @@ export function land(env: LandEnv, tested: string, plan: [number, string[]][]): 
     }
     for (let attempt = 0; attempt < 6; attempt++) {
       env.sleep(6000);
-      const r = hub.squash(n, `${info.title} (#${n})`);
-      if (r.ok) { log(`  #${n}: ${r.message}`); git(run, w, "fetch", "-q", "origin"); return true; }
+      const r = hub.squash(n, `${info.title} (#${n})`, pin);
+      if (r.ok) {
+        log(`  #${n}: ${r.message}`);
+        git(run, w, "fetch", "-q", "origin");
+        if (pin === undefined) return true;
+        const diff = git(run, w, "diff", "--stat", shas[shas.length - 1]!, "origin/main");
+        if (diff === "") return true;
+        log(`  #${n}: main's tree after it isn't its tested commit's: stop\n${diff}`); return false;
+      }
       if (/stacked/i.test(r.message)) {
         if (!hub.stacks().some(st => st.prs.some(p => p.number === n))) { log(`  #${n}: refused as stacked, and no open stack holds it: ${r.message.slice(0, 160)}`); return false; }
         unstackHolding(n); continue;
@@ -600,7 +640,20 @@ export function land(env: LandEnv, tested: string, plan: [number, string[]][]): 
   let ok = true;
   for (const g of groups(plan, hub.stacks())) {
     if (!ok) break;
-    if (g.kind === "stack") {
+    if (g.kind === "stack" && g.items.some(([n]) => !own(heads.get(n)!))) {
+      // Not rebuilt, so only as it stands: every layer another author's, none with a fixup of the batch's
+      // (REST refuses a stacked PR, and B53's napes stack #1179 → #1181 merged this way).
+      const asIs = g.items.every(([n, shas]) => !own(heads.get(n)!) && shas.length === (env.recorded(n)?.length ?? -1));
+      if (!asIs) { log(`stack #${g.stack} holds another author's branch, which landing never rewrites, and our layers or fixups: stop`); ok = false; continue; }
+      log(`stack #${g.stack}: ${g.items.map(i => i[0]).join(", ")}, another author's, by gh stack merge as they stand`);
+      for (const [n] of g.items) if (hub.pr(n).draft) hub.ready(n);
+      log("  " + hub.stackMerge(g.items[g.items.length - 1]![0]).split("\n").slice(-2).join("\n  "));
+      env.sleep(5000);
+      git(run, w, "fetch", "-q", "origin");
+      const last = g.items[g.items.length - 1]![1];
+      const diff = git(run, w, "diff", "--stat", last[last.length - 1]!, "origin/main");
+      if (g.items.some(([n]) => !hub.pr(n).merged) || diff !== "") { log(`  stack #${g.stack}: not all merged, or main's tree isn't the tested one after it: stop\n${diff}`); ok = false; }
+    } else if (g.kind === "stack") {
       log(`stack #${g.stack}: ${g.items.map(i => i[0]).join(", ")} by gh stack merge`);
       git(run, w, "fetch", "-q", "origin");
       let onto = "origin/main";

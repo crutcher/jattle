@@ -38,6 +38,9 @@
  *   a draft, retargeted to main, unstacked if GitHub refuses a stacked PR; re-linked after). It ends with
  *   `MERGE OK` when `origin/main`'s tree equals TESTED, and appends the landed commits' subjects to the
  *   ledger.
+ *   Another author's branch (outside `crutcher/a469d9/`) is never rewritten: its PR lands alone, as it
+ *   stands, its batch fixups pushed onto its head as a fast-forward, the squash pinned to that head, and
+ *   main's tree checked against its last tested commit. Put such PRs last in the batch.
  *
  * State lives in `build/merge_queue/` (git-ignored): the ledger, the recorded picks, the presubmit logs.
  */

@@ -203,7 +203,7 @@ test("landing: drafts readied, bases retargeted, main ends at the tested tree; a
   const wt = join(work, "..", "wt");
   git(run, work, "worktree", "add", "-q", "--detach", wt, "origin/main");
   const lines: string[] = [];
-  const env = { run, worktree: wt, hub, sleep: () => {}, log: (l: string) => lines.push(l), recorded: (n: number) => [n === 1 ? c1 : c2], currentPicks: (n: number) => [n === 1 ? c1 : c2] };
+  const env = { run, worktree: wt, hub, sleep: () => {}, log: (l: string) => lines.push(l), recorded: (n: number) => [n === 1 ? c1 : c2], currentPicks: (n: number) => [n === 1 ? c1 : c2], own: () => true };
   // a PR whose commits now differ from what was recorded and don't replay to the tested tree: nothing is pushed
   expect(land({ ...env, recorded: () => ["0000"], currentPicks: () => [c2] }, tested, [[1, [c1]], [2, [c2]]])).toBe(false);
   expect(hub.calls).toEqual([]);
@@ -232,7 +232,7 @@ test("a stack merges once GitHub knows its rebuilt layers mergeable", () => {
   git(run, work, "worktree", "add", "-q", "--detach", wt, "origin/main");
   const pid = (c: string) => run(["git", "patch-id", "--stable"], work, run(["git", "show", c], work).stdout).stdout.split(" ")[0]!;
   let sleeps = 0;
-  const env = { run, worktree: wt, hub, sleep: () => { sleeps++; }, log: () => {}, recorded: (n: number) => [pid(n === 1 ? c1 : c2)], currentPicks: (n: number) => [n === 1 ? c1 : c2] };
+  const env = { run, worktree: wt, hub, sleep: () => { sleeps++; }, log: () => {}, recorded: (n: number) => [pid(n === 1 ? c1 : c2)], currentPicks: (n: number) => [n === 1 ? c1 : c2], own: () => true };
   expect(land(env, c2, [[1, [c1]], [2, [c2]]])).toBe(true);
   expect(hub.calls).toEqual(["stack 2"]);
   expect(sleeps).toBeGreaterThanOrEqual(5);
@@ -262,7 +262,7 @@ test("landing goes on past a rebase whose commits replay to the tested tree, and
   const wt = join(work, "..", "wt");
   git(run, work, "worktree", "add", "-q", "--detach", wt, "origin/main");
   const lines: string[] = [];
-  const env = (picks: string[]) => ({ run, worktree: wt, hub: fakeHub(origin, work, prs, []), sleep: () => {}, log: (l: string) => lines.push(l), recorded: () => [pid(original)], currentPicks: () => picks });
+  const env = (picks: string[]) => ({ run, worktree: wt, hub: fakeHub(origin, work, prs, []), sleep: () => {}, log: (l: string) => lines.push(l), recorded: () => [pid(original)], currentPicks: () => picks, own: () => true });
   // a real change since assembly: stop, nothing pushed
   const stopped = env([rebased, changed]);
   expect(land(stopped, tested, [[1, [tested]]])).toBe(false);
@@ -271,6 +271,44 @@ test("landing goes on past a rebase whose commits replay to the tested tree, and
   const going = env([rebased]);
   expect(land(going, tested, [[1, [tested]]])).toBe(true);
   expect(lines.join("\n")).toContain("replayed give the tested tree");
+});
+
+test("another author's PR lands as it stands: a fixup pushed as a fast-forward, the squash pinned, no force", () => {
+  const { origin, work, commit } = fixture();
+  git(run, work, "checkout", "-q", "-b", "theirs", "origin/main");
+  const c1 = commit("x.txt", "x\n", "their layer");
+  git(run, work, "push", "-q", "origin", "theirs");
+  const theirHead = c1;
+  // the batch: their commit, then a fixup of the batch's own
+  git(run, work, "checkout", "-q", "-b", "batch", "origin/main");
+  run(["git", "cherry-pick", c1], work);
+  const fix = commit("x.txt", "x, fixed\n", "fixup for their layer");
+  const prs = new Map([[5, { number: 5, head: "napes/abc/theirs", base: "main", draft: false, state: "open", merged: false, title: "pr 5" } as PrInfo]]);
+  git(run, work, "push", "-q", "origin", "theirs:napes/abc/theirs");
+  const hub = fakeHub(origin, work, prs, []);
+  const pins: (string | undefined)[] = [];
+  const squash = hub.squash;
+  hub.squash = (n, t, sha) => { pins.push(sha); return squash(n, t, sha); };
+  const wt = join(work, "..", "wt");
+  git(run, work, "worktree", "add", "-q", "--detach", wt, "origin/main");
+  const pid = (c: string) => run(["git", "patch-id", "--stable"], work, run(["git", "show", c], work).stdout).stdout.split(" ")[0]!;
+  const lines: string[] = [];
+  const env = { run, worktree: wt, hub, sleep: () => {}, log: (l: string) => lines.push(l), recorded: () => [pid(c1)], currentPicks: () => [c1] };
+  // a linked stack holding their branch is refused, before anything is pushed
+  const stacked = { ...env, hub: { ...hub, stacks: () => [stack(9, [[5, "open"]])] } };
+  expect(land(stacked, fix, [[5, [c1, fix]]])).toBe(false);
+  expect(lines.join("\n")).toContain("never rewrites");
+  // a linked stack of their PRs alone, with no fixup, merges as it stands
+  const asIs = { ...env, hub: { ...hub, stacks: () => [stack(9, [[5, "open"]])], stackMerge: (top: number) => { pins.push(`stack ${top}`); return "merged"; }, pr: (n: number) => ({ ...hub.pr(n), merged: true }) } };
+  expect(land(asIs, c1, [[5, [c1]]])).toBe(false); // main never got c1: the tree check stops it
+  expect(pins).toEqual(["stack 5"]);
+  pins.length = 0;
+  expect(land(env, fix, [[5, [c1, fix]]])).toBe(true);
+  // their branch moved forward only: its old head is an ancestor of the pinned one
+  expect(pins.length).toBe(1);
+  expect(run(["git", "merge-base", "--is-ancestor", theirHead, pins[0]!], work).status).toBe(0);
+  expect(lines.join("\n")).toContain("a fast-forward");
+  expect(lines.at(-1)).toContain("MERGE OK");
 });
 
 test("a module one layer deletes and another still imports (B36's crate_size)", () => {
