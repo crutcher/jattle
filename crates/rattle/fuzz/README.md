@@ -12,11 +12,12 @@ Nor for comparing with a reference implementation, which is a differential test.
 
 ## A fuzz binary
 
-The properties are public unit structs in a library, so that a test and a fuzz binary share them:
+The properties are public unit structs in a library, a testing subcrate such as `nat_testing` (docs/CRATES.md), so
+that a test and a fuzz binary share them:
 
 ```rust
 use fuzz::fuzz_targets;
-use laws::{AddsBack, Distributes};
+use nat_testing::laws::{AddsBack, Distributes};
 
 #[never_panics]
 #[unconfined]

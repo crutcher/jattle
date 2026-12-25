@@ -66,7 +66,8 @@ depth), and `syntax_matchers`, the first of them, under its older name.
   - a **matcher** on the crate's values (with a spec, so `prove_that!` sees through it);
   - **property helpers:** generators of the crate's values or inputs (`nat_testing`'s `nats()`,
     `lower_testing`'s programs), and `Property` implementations of laws the API keeps (a round trip,
-    an operation against its spec), so that the crate's tests and its users' run the same properties;
+    an operation against its spec; `nat_testing`'s `laws`), so that the crate's tests and its users' (a fuzz
+    binary) run the same properties;
   - a **helper** that builds the crate's values without a panic (`Result<_, Failure>`);
   - an **`Env` extension** that hands a runner's body what the crate's tests set up again and again.
 - **Its rule:** a library with the marks above, and the README of a library.
