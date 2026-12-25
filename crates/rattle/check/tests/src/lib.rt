@@ -9,7 +9,7 @@
 #[cfg(test)]
 mod tests {
     use check::{
-        booleans, check_kept, check_kept_pure, check_pure, bytes, check, edgy, edgy_u64, falsified, falsify, one_of, shrunk_report, pick, vec_of, word, words, Choices, Config, Gen, Property,
+        any_word, boolean, booleans, check_kept, check_kept_pure, check_pure, bytes, check, edgy, edgy_u64, falsified, falsify, one_of, push_stream, shrink, shrunk_report, pick, vec_of, word, words, Choices, Config, Gen, Property,
     };
     use testkit::{Recorder, Text};
     use expect::{elements_are, eq, none, some, verify_that_pure, expect_that_pure, expect_true_pure, Env, Failure, Log, Rng};
@@ -371,5 +371,218 @@ mod tests {
             }
             Ok(())
         }).finish()
+    }
+    // ---- Pinned behavior (#1484): what each draw gives and makes from a given stream, and what
+    // shrinking finds. A kept case replays through these, so a change to them changes what every kept
+    // case in the repository means.
+
+    /// What `g` gives from `given`, and the choices it made.
+    fn drawn<G: Gen<u64>>(g: &G, given: &[u64]) -> (u64, Vec<u64>) {
+        let mut stream: Vec<u64> = Vec::new();
+        stream.extend_from_slice(given);
+        let mut c = Choices::replaying(stream);
+        let x = g.draw(&mut c);
+        (x, c.made())
+    }
+
+    #[test]
+    #[partial]
+    fn each_draw_maps_choices_to_values() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            // An empty range still makes one choice, 0.
+            expect_that_pure!(log, drawn(&words(5, 5), &[1]), eq((5, vec![0])));
+            expect_that_pure!(log, drawn(&edgy(5, 5), &[1]), eq((5, vec![0])));
+            expect_that_pure!(log, drawn(&words(5, 9), &[3]), eq((8, vec![3])));
+            // edgy: low, low + 1, high, high - 1, a power of two, or any (a choice above 9 is 9).
+            expect_that_pure!(log, drawn(&edgy(10, 100), &[0]), eq((10, vec![0])));
+            expect_that_pure!(log, drawn(&edgy(10, 100), &[1]), eq((11, vec![1])));
+            expect_that_pure!(log, drawn(&edgy(10, 100), &[2]), eq((100, vec![2])));
+            expect_that_pure!(log, drawn(&edgy(10, 100), &[3]), eq((99, vec![3])));
+            expect_that_pure!(log, drawn(&edgy(10, 100), &[4, 0]), eq((16, vec![4, 0])));
+            expect_that_pure!(log, drawn(&edgy(10, 100), &[4, 5]), eq((64, vec![4, 2])));
+            expect_that_pure!(log, drawn(&edgy(10, 100), &[5, 7]), eq((17, vec![5, 7])));
+            expect_that_pure!(log, drawn(&edgy(10, 100), &[10, 7]), eq((17, vec![9, 7])));
+            // The powers of two: from the least that reaches low, to the greatest at most high.
+            expect_that_pure!(log, drawn(&edgy(16, 100), &[4, 1]), eq((32, vec![4, 1])));
+            expect_that_pure!(log, drawn(&edgy(3, 4), &[4]), eq((4, vec![4, 0])));
+            expect_that_pure!(log, drawn(&edgy(1, 8), &[4, 3]), eq((8, vec![4, 3])));
+            // None between 5 and 7: low, and still one choice, 0.
+            expect_that_pure!(log, drawn(&edgy(5, 7), &[4, 1]), eq((5, vec![4, 0])));
+            // any_word: an edge for 0 to 9, else any word.
+            expect_that_pure!(log, drawn(&any_word(), &[3]), eq((0xffff_ffff_ffff_ffff, vec![3])));
+            expect_that_pure!(log, drawn(&any_word(), &[20, 5]), eq((5, vec![19, 5])));
+            // one_of: 0 is the first.
+            expect_that_pure!(log, drawn(&one_of(words(7, 7), words(9, 9)), &[0, 0]), eq((7, vec![0, 0])));
+            expect_that_pure!(log, drawn(&one_of(words(7, 7), words(9, 9)), &[2, 0]), eq((9, vec![1, 0])));
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn booleans_and_bytes_map_choices_to_values() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            let mut c = Choices::replaying(vec![0, 1, 2]);
+            expect_that_pure!(log, (booleans().draw(&mut c), booleans().draw(&mut c), booleans().draw(&mut c)), eq((false, true, true)));
+            expect_that_pure!(log, c.made(), eq(vec![0, 1, 1]));
+            let mut d = Choices::replaying(vec![0, 1, 2]);
+            expect_that_pure!(log, (boolean(&mut d), boolean(&mut d), boolean(&mut d)), eq((false, true, true)));
+            expect_that_pure!(log, d.made(), eq(vec![0, 1, 1]));
+            // One more byte, ASCII (up to 127), then one more, not ASCII (up to 255), then no more.
+            let mut e = Choices::replaying(vec![1, 1, 200, 1, 0, 300, 0]);
+            expect_that_pure!(log, bytes(&mut e, 3), eq(vec![127u8, 255u8]));
+            expect_that_pure!(log, e.made(), eq(vec![1, 1, 127, 1, 0, 255, 0]));
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn a_case_makes_at_most_limit_choices_and_features() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            let mut ones: Vec<u64> = Vec::new();
+            for _ in 0..8193u64 {
+                ones.push(1);
+            }
+            let mut c = Choices::replaying(ones);
+            let mut last: u64 = 9;
+            for _ in 0..8193u64 {
+                last = c.draw(1);
+            }
+            // The 8,193rd draw is past the limit: 0, though the stream gives 1.
+            expect_that_pure!(log, last, eq(0));
+            for i in 0..8193u64 {
+                c.feature(b"n", i);
+            }
+            expect_that_pure!(log, c.features().len(), eq(8192));
+            // A feature is FNV-1a over the label, mixed with the value.
+            let mut f = Choices::random(1);
+            f.feature(b"depth", 1);
+            f.feature(b"kind", 3);
+            f.feature(b"depth", 0xffff_ffff_ffff_ffff);
+            expect_that_pure!(log, f.features().to_vec(), eq(vec![0x7d60bb23808e38c2, 0x3e0fe379650c471a, 0x829f44dc808e38c3]));
+            expect_that_pure!(log, (Config::new().cases, Config::new().seed), eq((200, 1)));
+            Ok(())
+        }).finish()
+    }
+
+    /// Fails for a first word above 3 (at most 10), then a second: `shrink` lowers each of them.
+    struct Cascade;
+
+    impl Property for Cascade {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let a = c.draw(1000000);
+            let b = c.draw(1000000);
+            !(a + b >= 100 && a <= b + 1 && b <= a + 1)
+        }
+    }
+
+    /// Draws `k` (at most 10), then `k` words up to 100; fails when `k` is at least `least` and they
+    /// add up to `sum` or more.
+    struct LongAndLarge {
+        least: u64,
+        sum: u64,
+    }
+
+    impl Property for LongAndLarge {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let k = c.draw(10);
+            let mut total: u64 = 0;
+            for _ in 0..k {
+                total = total.saturating_add(c.draw(100));
+            }
+            !(k >= self.least && total >= self.sum)
+        }
+    }
+
+    /// Fails when its first word is 0 (and then draws five more), or at least 4.
+    struct ZeroDrawsMore;
+
+    impl Property for ZeroDrawsMore {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let k = c.draw(10);
+            if k == 0 {
+                for _ in 0..5u64 {
+                    c.draw(10);
+                }
+                return false;
+            }
+            k < 4
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn shrinks_to_what_it_found_before() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            // Each round lowers both words by about one, so this stops at the 100th round.
+            expect_that_pure!(log, shrink(&Cascade, vec![300, 300]), eq(vec![101, 100]));
+            // Deleting single choices, and blocks of them, then lowering each.
+            expect_that_pure!(log, shrink(&LongAndLarge { least: 1, sum: 10 }, vec![2, 1, 44]), eq(vec![1, 10]));
+            expect_that_pure!(log, shrink(&LongAndLarge { least: 3, sum: 120 }, vec![10, 2, 1, 100, 2, 100, 100, 0, 0, 0, 0]), eq(vec![4, 0, 18, 2, 100]));
+            // A 0 that fails but draws more isn't simpler; the search goes on to the least that fails.
+            expect_that_pure!(log, shrink(&ZeroDrawsMore, vec![9]), eq(vec![4]));
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn the_first_case_and_the_first_kept_case_count() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let pure = Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            // Every case fails, so the first is case 0.
+            let first = match falsify(&LongAndLarge { least: 0, sum: 0 }, Config::new()) {
+                Some((_, k)) => k,
+                None => 99,
+            };
+            expect_that_pure!(log, first, eq(0));
+            let mut kept = Log::new();
+            check_kept_pure(b"small", &Small, &[&[0x3e8], &[0x0]], &mut kept);
+            expect_that_pure!(log, kept.failures(), eq(1));
+            // A kept case's failure: its index, its stream, and what the property wrote.
+            expect_true_pure!(log, kept_text(&kept));
+            let mut stream = Text::new();
+            push_stream(&mut stream, &[0x3, 0x0, 0xff]);
+            expect_that_pure!(log, stream.bytes().to_vec(), eq(b"&[0x3, 0x0, 0xff]".to_vec()));
+            let report = shrunk_report(b"small", &Small, b"seed 3, case 4", &[0x3e8, 0x7]);
+            expect_true_pure!(log, report.bytes().starts_with(b"property small fails (seed 3, case 4)\n  shrunk choices: 3e8 7\n"));
+            Ok(())
+        });
+        // And through a Recorder, which prints the failure.
+        let mut recorder = Recorder::new();
+        check_kept(b"small", &Small, &[&[1000], &[999]], &mut recorder);
+        let failures = recorder.failures();
+        recorder.finish();
+        let status = pure.finish();
+        if failures == 1 && status == 0 {
+            return 0;
+        }
+        1
+    }
+
+    /// Whether `log` says that kept case 0 of `small` failed on `&[0x3e8]`, with what it wrote.
+    fn kept_text(log: &Log) -> bool {
+        log.text().bytes() == b"property small fails on kept case 0: &[0x3e8]\n  x = 1000\n".as_slice()
     }
 }

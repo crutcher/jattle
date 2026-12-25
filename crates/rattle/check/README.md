@@ -124,8 +124,13 @@ nothing more is known.
   tests use `check`) checks with `assert_that_panics!` that shrinking reaches the least failing case through
   each combinator: a list shrinks to its one least failing item, `edgy` finds its top edge and its least
   power of two, `pick`, `one_of` and pairs shrink to their least; `check_pure` and `check_kept_pure`
-  write a failing case, and only that, into a `Log`.
-- **Mutation testing:** `tools/python/mutants.py check`.
+  write a failing case, and only that, into a `Log`. Pinned behavior (#1484): what each generator gives and
+  which choices it makes from a given stream (a kept case replays through these), the 8,192-choice and
+  feature limits, the feature hash, and the exact results of `shrink` on four cases (one stops at its 100th
+  round), so a change to the shrinker shows in a test.
+- **Mutation testing:** `tools/python/mutants.py check --all` (#1484): 253 of 272 killed; the 19 others are
+  listed with why in `tests/mutants/check.txt`. The run found that a 0 that fails but draws more choices
+  stopped the search for that choice at its old value; it now goes on to the least value that fails.
 
 ## Pitfalls
 
