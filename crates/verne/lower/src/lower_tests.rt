@@ -371,7 +371,7 @@ fn reval_runs_calls_through_locals() -> u8
 /// intrinsics, called by name. A local `Core` or `Base` hides the module, as in Julia (whose answer is then the
 /// local's property): not supported. An intrinsic as a value is eval's `Core.IntrinsicFunction` (#1607), and a
 /// call through it the intrinsic's.
-const INTRINSIC_CALLS: [&[u8]; 10] = [
+const INTRINSIC_CALLS: [&[u8]; 15] = [
     b"Core.Intrinsics.add_float(1.5, 2.25)",
     b"Base.mul_float(2.0, 3.0)",
     b"Core.Intrinsics.bitcast(Int64, 1.0)",
@@ -382,6 +382,11 @@ const INTRINSIC_CALLS: [&[u8]; 10] = [
     b"Core.Intrinsics.add_float(print(1), print(2))",
     b"begin f = Base.sub_float; f(5.0, 2.0) end",
     b"begin c = Core.Intrinsics.ceil_llvm; c(Core.Intrinsics.bitcast(Float64, 9218868437227405313)) end",
+    b"Core.Intrinsics.ceil_llvm(Core.Intrinsics.bitcast(Float64, 9218868437227405313))",
+    b"Core.Intrinsics.fptosi(Int64, 1.0e300)",
+    b"Base.muladd_float(0.1, 10.0, -1.0)",
+    b"begin x = 0.1; Base.fma_float(x, 10.0, -1.0) end",
+    b"Core.Intrinsics.ceil_llvm(1.5)",
 ];
 
 #[test]
@@ -409,6 +414,13 @@ fn lowers_intrinsic_calls() -> u8
         // Through the value, the interpreter's profile: what it answers otherwise than compiled code is refused.
         runs_as(log, INTRINSIC_CALLS[8], Run::returned(Value::Float(3.0)), b"");
         runs_as(log, INTRINSIC_CALLS[9], Run::threw(Exception::Unsupported), b"");
+        // A direct call at top level (#1648) is Julia's interpreter's too, by the path: refused where the
+        // profiles differ, answered where they agree.
+        runs_as(log, INTRINSIC_CALLS[10], Run::threw(Exception::Unsupported), b"");
+        runs_as(log, INTRINSIC_CALLS[11], Run::threw(Exception::Unsupported), b"");
+        runs_as(log, INTRINSIC_CALLS[12], Run::threw(Exception::Unsupported), b"");
+        runs_as(log, INTRINSIC_CALLS[13], Run::returned(Value::Float(5.551115123125783e-17)), b"");
+        runs_as(log, INTRINSIC_CALLS[14], Run::returned(Value::Float(2.0)), b"");
         for src in INTRINSIC_CALLS {
             let mut why = Text::new();
             let agrees = reval_agrees_on(src, &mut why);
@@ -447,6 +459,21 @@ fn intrinsic_names_are_evals() -> u8
         let others: [&[u8]; 6] = [b"add_int", b"+", b"sqrt", b"Float64", b"indexed_iterate", b"Intrinsics"];
         for n in others {
             if !expect_that_pure!(log, crate::is_intrinsic(n), eq(false)) {
+                log.note(b"name", &quoted(n));
+            }
+            // Not an intrinsic: its own name at top level too (#1648).
+            if !expect_that_pure!(log, crate::linearize::core_callee(true, n.to_vec()), eq(n.to_vec())) {
+                log.note(b"name", &quoted(n));
+            }
+        }
+        // At top level an intrinsic's call is by its path, eval's row for the same operation, which its
+        // value shows; in a method body, by its name (#1648).
+        for n in INTRINSIC_NAMES {
+            let path = crate::linearize::core_callee(true, n.to_vec());
+            let o = eval::builtins::op_of(n);
+            let same_op = (eval::builtins::op_of(&path) == o) & (eval::builtins::canon(o).to_vec() == path);
+            let bare = crate::linearize::core_callee(false, n.to_vec()) == n.to_vec();
+            if !expect_that_pure!(log, same_op & bare, eq(true)) {
                 log.note(b"name", &quoted(n));
             }
         }
@@ -1170,6 +1197,13 @@ fn runs_definitions() -> u8
         let mut cs = Vec::new();
         cs.push((b"q(!Matched::Int64)".to_vec(), 0));
         expect_that_pure!(log, run_defs(b"q(x::Int) = x\nq(1.5)\n"), eq(Some((Run::threw(Exception::MethodCandidates(b"q".to_vec(), args, Box::new((cs, false)))), Vec::new()))));
+        // An intrinsic called directly in a method body: compiled code's answer, which quiets a signalling NaN
+        // and gives `typemin(Int64)` out of range, where a top-level call is refused (#1648).
+        expect_that_pure!(log,
+            run_defs(b"f(x) = Core.Intrinsics.bitcast(Int64, Core.Intrinsics.ceil_llvm(x))\nf(Core.Intrinsics.bitcast(Float64, 9218868437227405313))\n"),
+            eq(ran(9221120237041090561)));
+        expect_that_pure!(log, run_defs(b"h(x) = Core.Intrinsics.fptosi(Int64, x)\nh(1.0e300) == -9223372036854775807 - 1\n"),
+            eq(Some((Run::returned(Value::Bool(true)), Vec::new()))));
         // A method that doesn't end runs with its caller's fuel left (#664): the run ends out of fuel.
         expect_that_pure!(log, run_defs(b"function spin(x)\n  while true\n  end\nend\nspin(1)\n"), eq(Some((Run::OutOfFuel, Vec::new()))));
         Ok(())

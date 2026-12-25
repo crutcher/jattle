@@ -67,6 +67,7 @@ from std.Logic use ◌⊎◌
 from Rattle.syntax.specs.Classes use same_head
 use Rattle.eval.specs.Eval as e
 from Rattle.ast.specs use Lit
+from Rattle.lower.specs.Desugar use is_intrinsic
 
 -- A global read's statement, walked: as `reval` reads the global, it goes on with the value stored, or
 -- the run ends with the exception.
@@ -2409,9 +2410,10 @@ ret-walks lin xs ys t op v m is reads =
     grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_ret op)) in
   grind (found, reads)
 
--- The lowering is inside a loop just when `reval` is.
+-- The lowering is inside a loop just when `reval` is, and at top level, which is the code `reval` runs
+-- (#1648: an intrinsic called by its path there, `lw.core_callee`).
 abbrev pub InLoop : lw.Ctx → rv.RCtx → Type 0
-InLoop c rc = rv.RCtx.in_loop rc ≡ elim (lw.Ctx.loops c) [ | [] ↦ false | l ∷ ls ↦ true ]
+InLoop c rc = (rv.RCtx.in_loop rc ≡ elim (lw.Ctx.loops c) [ | [] ↦ false | l ∷ ls ↦ true ]) × (lw.Ctx.toplevel c ≡ true)
 
 -- `break` (`q` false) and `continue` (`q` true), as `jump_node` lowers them: a jump to the innermost
 -- loop's exit or top, where `Sim` follows them; outside a loop, `Unsupported`, as `jump_r` says.
@@ -2432,7 +2434,7 @@ jump-sim c rc q il = λ b.
         let code : lw.jump_node q c b ≡ (l_literal nothing, lw.emit_ l_unreachable b) = grind (e) in
         ((item (lw.Build.temps b) l_unreachable ∷ [], grind (code), λ lt. grind (code), λ lt. grind (code),
           λ lt tok. ok-via (lw.jump_node q c b) (l_literal nothing, lw.emit_ l_unreachable b) code (λ l2. emit-ok l_unreachable b l2 tok) lt, λ lt. tt), λ post lin m s is h2 agree room rm lab tg.
-          let run : rv.jump_r (cond q rv.continued rv.broke) rc s ≡ (rv.threw unsupported, s) = grind (il, e) in
+          let run : rv.jump_r (cond q rv.continued rv.broke) rc s ≡ (rv.threw unsupported, s) = grind (il.0, e) in
           let w = unreachable-walks lin (lw.Build.items b) post (lw.Build.temps b) m (grind (is, code, append_assoc)) in
           let thrown : Sim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.jump_node q c b).1) + 1)
               (lw.jump_node q c b).0 m (rv.threw unsupported) s = (1, m, w, agree.0) in
@@ -2442,7 +2444,7 @@ jump-sim c rc q il = λ b.
         let code : lw.jump_node q c b ≡ (l_literal nothing, lw.emit_ st b) = grind (e) in
         ((item (lw.Build.temps b) st ∷ [], grind (code), λ lt. grind (code), λ lt. grind (code),
           λ lt tok. ok-via (lw.jump_node q c b) (l_literal nothing, lw.emit_ st b) code (λ l2. emit-ok st b l2 tok) lt, λ lt. tt), λ post lin m s is h2 agree room rm lab tg.
-          let run : rv.jump_r (cond q rv.continued rv.broke) rc s ≡ (cond q rv.continued rv.broke, s) = grind (il, e) in
+          let run : rv.jump_r (cond q rv.continued rv.broke) rc s ≡ (cond q rv.continued rv.broke, s) = grind (il.0, e) in
           let w = goto-at lin (lw.Build.items b) post (lw.Build.temps b) (cond q l.0 l.1) m (grind (is, code, append_assoc)) in
           let jumped : Jumped lin (count (lw.Build.items b) + 1) (target lin (cond q l.0 l.1)) m s = (1, m, w, agree, λ i lt. refl, refl, refl) in
           elim q as (λ p. q ≡ p → Sim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count (lw.Build.items (lw.jump_node q c b).1) + 1)
@@ -2501,7 +2503,7 @@ return-bare-sim n f c rc = λ b.
 -- The context a loop's body is lowered in: its labels innermost.
 abbrev pub loop_ctx : lw.Ctx → ℕ → ℕ → lw.Ctx
 loop_ctx c t e = record { slots = lw.Ctx.slots c; loops = (t, e) ∷ lw.Ctx.loops c; elem = lw.Ctx.elem c; target = lw.Ctx.target c;
-  pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c }
+  pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c }
 
 -- A `while`'s code, walked from its top with the state agreeing: what `while_r` does with the
 -- iterations left, by induction on them. The condition's `false` exits with `nothing`; the body's
@@ -2697,7 +2699,7 @@ while-sim n f c rc k body ihk ihb = λ b.
 -- element the iteration's operand.
 abbrev pub for_ctx : lw.Ctx → ℕ → ℕ → LOperand → lw.Ctx
 for_ctx c t e op = record { slots = lw.Ctx.slots c; loops = (t, e) ∷ lw.Ctx.loops c; elem = op; target = lw.Ctx.target c;
-  pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c }
+  pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c }
 
 -- A `for`'s code before its top: the iterable's, its first `iterate`, and the state slot's assignment.
 abbrev pub for_pre : ℕ → lw.Ctx → Res → lw.Build → lw.Build
@@ -4803,17 +4805,27 @@ read-any n c rc o callee args reads il ih sup =
           (mcall-sim n n c rc o callee (lw.pos_of (lw.classify args)) reads (each-map (Supp n c) NS up (lw.pos_of (lw.classify args)) s1))
   ] refl
 
--- `Core.g(args…)` (#1235): a builtin's call on the values, when `g` is callable; else `Unsupported` on both
--- sides.
+-- A callable global of Core's name at top level, its intrinsic's path or itself (#1648), is callable: the path
+-- starts `C`, neither `kwcall` nor `apply_type`.
+pub core-callee-callable : (g : List ℕ) → lw.core_callable g ≡ true → Callable core (lw.core_callee true g)
+core-callee-callable g e =
+  elim (is_intrinsic g) as (λ q. is_intrinsic g ≡ q → Callable core (lw.core_callee true g)) [
+    | true ↦ λ i. grind (i)
+    | false ↦ λ i. grind (i, e)
+  ] refl
+
+-- `Core.g(args…)` (#1235): a builtin's call on the values, when `g` is callable, at top level an intrinsic by
+-- its path (#1648); else `Unsupported` on both sides.
 pub core-call-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g : List ℕ) (args : List Res) → InLoop c rc → IH n → Each (Supp n c) args
     → Simulates c rc (lw.core_call (lw.cmp n) c g args) (rv.core_call_r (rv.reval n) rc g args)
 core-call-any n c rc g args il ih sup =
   elim (lw.core_callable g) as (λ q. lw.core_callable g ≡ q → Simulates c rc (lw.core_call (lw.cmp n) c g args) (rv.core_call_r (rv.reval n) rc g args)) [
     | false ↦ λ e. unsup-eq c rc (lw.core_call (lw.cmp n) c g args) (rv.core_call_r (rv.reval n) rc g args) (λ b. grind (e)) (λ s. grind (e))
     | true ↦ λ e.
-        sim-eq c rc (lw.core_call (lw.cmp n) c g args) (vcall (lw.cmp n) c core g args)
-          (rv.core_call_r (rv.reval n) rc g args) (λ s. rv.call_vals g (rv.values_r (rv.reval n) rc args s)) (λ b. grind (e)) (λ s. grind (e))
-          (vcall-sim n n c rc core g args (grind (e))
+        sim-eq c rc (lw.core_call (lw.cmp n) c g args) (vcall (lw.cmp n) c core (lw.core_callee true g) args)
+          (rv.core_call_r (rv.reval n) rc g args) (λ s. rv.call_vals (lw.core_callee true g) (rv.values_r (rv.reval n) rc args s))
+          (λ b. grind (e, il.1)) (λ s. grind (e))
+          (vcall-sim n n c rc core (lw.core_callee true g) args (core-callee-callable g e)
             (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args sup))
   ] refl
 
@@ -4890,7 +4902,7 @@ while_args_r f c args s = elim args [
 pub while-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n → SuppWhile (Supp n) c args
     → Simulates c rc (lw.while_node (lw.cmp n) c args) (while_args_r n rc args)
 while-any n c rc (k ∷ body ∷ []) il ih sup =
-  while-sim n n c rc k body (ih c rc k il sup.0) (λ t e. ih (loop_ctx c t e) (rv.in_loop_r rc) body refl (sup.1 t e))
+  while-sim n n c rc k body (ih c rc k il sup.0) (λ t e. ih (loop_ctx c t e) (rv.in_loop_r rc) body (refl, il.1) (sup.1 t e))
 while-any n c rc [] il ih sup = unsup-eq c rc (lw.while_node (lw.cmp n) c []) (while_args_r n rc []) (λ b. refl) (λ s. refl)
 while-any n c rc (k ∷ []) il ih sup = unsup-eq c rc (lw.while_node (lw.cmp n) c (k ∷ [])) (while_args_r n rc (k ∷ [])) (λ b. refl) (λ s. refl)
 while-any n c rc (k ∷ body ∷ x ∷ xs) il ih sup =
@@ -5113,7 +5125,7 @@ pass-refines (suc n) c rc (sc.r_app g a) il sup =
   ] refl
 pass-refines (suc n) c rc (sc.r_destructure p v) il sup = destructure-any n c rc p v il (pass-refines n) sup
 pass-refines (suc n) c rc (sc.loop l it body) il sup =
-  for-node n n c rc l it body (pass-refines n c rc it il sup.0) (λ t e op ev. pass-refines n (for_ctx c t e op) (rv.for_ctx_r rc ev) body refl (sup.1 t e op))
+  for-node n n c rc l it body (pass-refines n c rc it il sup.0) (λ t e op ev. pass-refines n (for_ctx c t e op) (rv.for_ctx_r rc ev) body (refl, il.1) (sup.1 t e op))
 pass-refines (suc n) c rc (sc.take_slot k) il sup = take-slot-node n n c rc k sup
 pass-refines (suc n) c rc sc.r_elem il sup = elem-node n n c rc
 pass-refines (suc n) c rc (sc.take_global x) il sup = take-global-node n n c rc x
@@ -5144,7 +5156,7 @@ ordered-of n k (label l ∷ xs) lo hi sq e f = grind (f.2, has-label-placed l xs
 -- The contexts and the state a top-level statement starts in: its bindings' slots, outside any loop or
 -- index, every local undefined, in process `p`.
 abbrev pub ctx0 : List (List ℕ) → lw.Ctx
-ctx0 names = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = [] }
+ctx0 names = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = true }
 
 abbrev pub rctx0 : List (List ℕ) → rv.RCtx
 rctx0 names = record { names = names; in_loop = false; target = none; pos = 0; count = 0; elem = nothing; ssa = [] }
@@ -5185,7 +5197,7 @@ lower-refines names r p sup small-c small-l small-s =
   let m = entry ci p in
   let cR = count (lw.Build.items res.1) in
   let is : Linear.items lin ≡ lw.Build.items res.1 ++ (it ∷ []) = refl in
-  let ext0 = (pass-refines lw.fuel c rc r refl sup lw.empty).0 in
+  let ext0 = (pass-refines lw.fuel c rc r (refl, refl) sup lw.empty).0 in
   let c-res : count (lw.Build.items res.1) < lw.top = emit-before (l_ret res.0) res.1 small-c in
   let tok-fin : TempsOK (lw.emit_ (l_ret res.0) res.1) = emit-ok (l_ret res.0) res.1 small-c (ext0.4 c-res (refl, tt)) in
   let fr : Fresh 0 (lw.Build.labels res.1) (placed (Linear.items lin)) =
@@ -5198,7 +5210,7 @@ lower-refines names r p sup small-c small-l small-s =
   let room : Room c res.1 m s = (grind (lengths), grind (ls), grind (ls, small-s, lengths)) in
   let lab : InRange res.1 lin = (grind, small-l) in
   let tg : CtxAgree lin c rc (count (lw.Build.items lw.empty) + 1 - 1) m = (refl, refl, refl, λ k lt. grind (elements, lengths, lt), λ m' kept. refl, tt) in
-  let sm = (pass-refines lw.fuel c rc r refl sup lw.empty).1 (it ∷ []) lin m s is h agree (grind (lc)) room lab tg in
+  let sm = (pass-refines lw.fuel c rc r (refl, refl) sup lw.empty).1 (it ∷ []) lin m s is h agree (grind (lc)) room lab tg in
   let R = rv.reval lw.fuel rc r s in
   elim R.0 as (λ fl. R.0 ≡ fl → Sim lin [] 1 (cR + 1) res.0 m fl R.1 → Refines ci p fl R.1) [
     | rv.value v ↦ λ e sm2.

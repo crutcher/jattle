@@ -29,9 +29,11 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret` 
   - `Core.Intrinsics`' float functions by their paths (#1595). Julia has two profiles for an intrinsic:
     compiled code, and at top level (or called as a value) its interpreter, which calls C, with other NaNs
     (ADR 0008's note on #923: `ceil_llvm` keeps a signalling NaN, `fptosi(1e300)` is 0, `muladd_float` is
-    unfused). Verne follows compiled code everywhere. So `intrinsics` calls each inside a function, its
-    arguments from the top level so that none folds at compile time, and has the NaN edges;
-    `intrinsics_top_level` calls them at top level only on values where both profiles agree.
+    unfused). Verne follows compiled code in a function, and refuses a top-level call or a call through a
+    value where the profiles differ. So `intrinsics` calls each inside a function, its arguments from
+    the top level so that none folds at compile time, and has the NaN edges; `intrinsics_top_level`
+    calls them at top level only on values where both profiles agree, and Verne refuses the others
+    (#1648: `unsupported/intrinsic_top_level_profile.jl`, `_fptosi.jl`, `_muladd.jl`).
     `intrinsic_values` (#1607) has them as values: their type, printing, `===` and dispatch, and calls
     through them, which Julia's interpreter runs; Verne refuses such a call where the profiles differ
     (`unsupported/intrinsic_value_profile.jl`, `unsupported/intrinsic_value_muladd.jl`).

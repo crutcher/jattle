@@ -74,12 +74,15 @@ pub struct Ctx {
     pub count: u64,
     /// The operands of the values bound to names (#1235), the innermost first.
     pub ssa: Vec<(Vec<u8>, LOperand)>,
+    /// Whether the code is a top-level statement's, which Julia interprets, not a method body's (#1648).
+    pub toplevel: bool,
 }
 
 impl Model for Ctx {
     ghost Value = { lw.Ctx };
     ghost Ctx = {
-        λ slots loops elem target pos count ssa. record { slots = slots; loops = loops; elem = elem; target = target; pos = pos; count = count; ssa = ssa }
+        λ slots loops elem target pos count ssa toplevel.
+            record { slots = slots; loops = loops; elem = elem; target = target; pos = pos; count = count; ssa = ssa; toplevel = toplevel }
     };
 }
 
@@ -532,7 +535,22 @@ pub(crate) fn core_callable(f: &[u8]) -> bool
     !(lexer::scan::same(f, b"kwcall") | lexer::scan::same(f, b"apply_type"))
 }
 
-/// `Core.f(args…)` (`lw.core_call`, #1235): the arguments' values, then the builtin's call.
+/// The name a call of Core's global `f` runs by (`lw.core_callee`, #1648): at top level, an intrinsic's
+/// path, `Core.Intrinsics.f`, which eval refuses where Julia's interpreter and compiled code differ.
+pub(crate) fn core_callee(top: bool, f: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ lw.core_callee top f }
+{
+    if top & crate::is_intrinsic(&f) {
+        let mut out: Vec<u8> = b"Core.Intrinsics.".to_vec();
+        base::print::append(&mut out, &f);
+        out
+    } else {
+        f
+    }
+}
+
+/// `Core.f(args…)` (`lw.core_call`, #1235): the arguments' values, then the builtin's call, at top level an
+/// intrinsic by its path (#1648).
 fn core_call(n: u64, c: &Ctx, f: Vec<u8>, rev: Vec<Res>, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.core_call (lw.cmp n) c.now f (reverse rev) b.old).0 }
     ensures { b.new ≡ (lw.core_call (lw.cmp n) c.now f (reverse rev) b.old).1 }
@@ -541,7 +559,7 @@ fn core_call(n: u64, c: &Ctx, f: Vec<u8>, rev: Vec<Res>, b: &mut Build) -> LOper
         return unsupported(b);
     }
     let mut xs: Vec<LOperand> = Vec::new();
-    xs.push(LOperand::Global(Module::Core, f));
+    xs.push(LOperand::Global(Module::Core, core_callee(c.toplevel, f)));
     values(n, c, rev, b, &mut xs);
     emit(LStmt::Call(xs), b)
 }
@@ -671,7 +689,7 @@ fn indices(n: u64, c: &Ctx, t: &LOperand, k: u64, m: u64, rev: Vec<Res>, b: &mut
 {
     let mut rest = rev;
     if let Some(i) = rest.pop() {
-        let at = Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: Some(dup(t)), pos: k, count: m, ssa: copy_ssa(&c.ssa) };
+        let at = Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: Some(dup(t)), pos: k, count: m, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel };
         let v = cmp(n, &at, i, b);
         out.push(v);
         indices(n, c, t, k.saturating_add(1), m, rest, b, out);
@@ -742,7 +760,7 @@ fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> 
     } else {
         ex
     };
-    let inner = Ctx { slots: c.slots, loops: inside((cont, brk), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa) };
+    let inner = Ctx { slots: c.slots, loops: inside((cont, brk), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel };
     let _ = cmp(n, &inner, body, b);
     place(cont, b);
     let mut next: Vec<LOperand> = Vec::new();
@@ -1072,7 +1090,7 @@ fn with_ssa(c: &Ctx, x: Vec<u8>, o: LOperand) -> Ctx
     for p in &c.ssa {
         ssa.push((copy(&p.0), dup(&p.1)));
     }
-    Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: dup_target(&c.target), pos: c.pos, count: c.count, ssa }
+    Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: dup_target(&c.target), pos: c.pos, count: c.count, ssa, toplevel: c.toplevel }
 }
 
 /// A loop's labels before the enclosing ones.
@@ -1110,6 +1128,7 @@ fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
         pos: c.pos,
         count: c.count,
         ssa: copy_ssa(&c.ssa),
+        toplevel: c.toplevel,
     };
     emit_(LStmt::GotoIfNot(vk, ex), b);
     let _ = cmp(n, &inner, body, b);
@@ -1700,12 +1719,21 @@ fn slot_names(names: &[Vec<u8>], extra: usize) -> Vec<Vec<u8>>
     out
 }
 
-/// A resolved top-level expression, with its bindings' names, lowered after `k` method bodies: its
-/// value returned at the end (`lw.lower_build`).
-fn lower_build(names: &[Vec<u8>], k: usize, r: Res) -> Build
-    ensures { result ≡ lw.lower_build names.now k r }
+/// A resolved top-level expression (`top`) or method body, with its bindings' names, lowered after `k`
+/// method bodies: its value returned at the end (`lw.lower_build`).
+fn lower_build(names: &[Vec<u8>], k: usize, top: bool, r: Res) -> Build
+    ensures { result ≡ lw.lower_build names.now k top r }
 {
-    let c = Ctx { slots: names.len(), loops: Vec::new(), elem: LOperand::Literal(Value::Nothing), target: None, pos: 0, count: 0, ssa: Vec::new() };
+    let c = Ctx {
+        slots: names.len(),
+        loops: Vec::new(),
+        elem: LOperand::Literal(Value::Nothing),
+        target: None,
+        pos: 0,
+        count: 0,
+        ssa: Vec::new(),
+        toplevel: top,
+    };
     let mut b = Build { items: Vec::new(), temps: 0, labels: 0, extra: 0, base: k, defs: Vec::new() };
     let v = cmp(FUEL, &c, r, &mut b);
     emit_(LStmt::Ret(v), &mut b);
@@ -1726,7 +1754,7 @@ pub fn lower_at(names: &[Vec<u8>], k: usize, r: Res) -> (Linear, Vec<Def>)
     ensures { result.0 ≡ lw.lower_at names.now k r }
     ensures { result.1 ≡ lw.defs_at names.now k r }
 {
-    linear_of(names, 0, false, None, lower_build(names, k, r))
+    linear_of(names, 0, false, None, lower_build(names, k, true, r))
 }
 
 /// A method's body lowered (`lw.body_of`).
@@ -1734,7 +1762,7 @@ pub fn body_of(d: Def) -> Linear
     ensures { result ≡ lw.body_of d }
 {
     let Def { names, nargs, isva, body, site } = d;
-    let (lin, _) = linear_of(&names, nargs, isva, Some(site), lower_build(&names, 0, body));
+    let (lin, _) = linear_of(&names, nargs, isva, Some(site), lower_build(&names, 0, false, body));
     lin
 }
 
