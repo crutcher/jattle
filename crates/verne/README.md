@@ -15,6 +15,7 @@ flat; `tools/python/group_check.py` checks only that no other group depends on i
 | [lower](lower) | `Expr` to lowered code, in JuliaLowering's order: desugaring, scopes, linearizing. |
 | [lower_testing](lower/testing) | `lower`'s testing subcrate: generators of Julia programs (`expr`, `statement`, `program`) for its property tests, total by their depth. |
 | [ir](ir) | Lowered code: Julia's untyped `CodeInfo`, and the linear form lowering builds. |
+| [xir](xir) | The compiler stage's IR (RFC 13, #1690): `XStmt` (a Julia statement as `Julia`, and later kinds of the stage's own), `XCode`, and `embed`/`erase` from and to `ir`'s `CodeInfo`, proved inverse on the Julia subset. Its lemmas, `lemmas/`: `erase (embed c) ≡ c`, places kept, well-formedness kept. Exported as `Rattle.xir.specs.Lemmas.*`. Its [`laws`](xir/laws) check the round trip on the run corpus's lowered code and on generated programs. |
 | [base](base) | The values the interpreter holds, its exceptions and its outcomes. |
 | [base_testing](base/testing) | `base`'s testing subcrate: matchers on an `Outcome` (`throws(kind)`, `throws_that`, `thrown`, `returns`), for every check form, `prove_that!` included. |
 | [types](types) | Julia's types, Stage A (#25): a store that interns type nodes to handles, so that a store never holds two equal nodes (#354). Later: normalization, the subtype relation, the flags. |

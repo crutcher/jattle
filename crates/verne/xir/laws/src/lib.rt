@@ -1,0 +1,149 @@
+//! The laws of `xir`'s translations on lowering's output (#1691): `erase(embed(c))` gives `c` back,
+//! field by field, and `ir::well_formed` gives the same verdict on both. `lemmas/Embed.antt` proves both
+//! for every `CodeInfo`; these check the code against the specs on the code lowering makes: every
+//! top-level statement of the run corpus with its method bodies (`RoundTrips`), and `lower_testing`'s
+//! generated programs (`LoweredRoundTrips`). A crate of its own, apart from `xir`, since it needs
+//! `lower`, which will stand above `xir` (#1693).
+
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+use check::{Choices, Property};
+use corpus::Checker;
+use expect::{eq, note, quoted, verify_that_why};
+use ir::{well_formed, CodeInfo};
+use lower_testing::program;
+use testkit::Text;
+use xir::{embed, erase};
+
+/// Every top-level statement of a program, lowered with no globals known, each followed by the method
+/// bodies it defines; none if the program doesn't parse. A statement that doesn't lower gives nothing.
+pub fn lowered(src: &[u8]) -> Vec<CodeInfo> {
+    let mut out: Vec<CodeInfo> = Vec::new();
+    if src.len() >= 0x1000000000000000 {
+        return out;
+    }
+    let Some(top) = lower::parse_top(src) else { return out };
+    let (_, rev) = ast::spine(top);
+    let none: Vec<Vec<u8>> = Vec::new();
+    let g = eval::process::gen0();
+    for e in rev {
+        let (r, bodies, _, _, _) = lower::run::lower_stmt_warns(&none, &none, &g, 0, e);
+        if let Ok(ci) = r {
+            out.push(ci);
+        }
+        for b in bodies {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Whether `erase(embed(ci))` is `ci`, field by field, with `well_formed`'s verdict kept; on a failure,
+/// `why` says which field differs.
+pub fn round_trips(ci: CodeInfo, why: &mut Text) -> bool {
+    let want = ci.clone();
+    let verdict = well_formed(&ci);
+    let back = erase(embed(ci));
+    let kept = well_formed(&back);
+    verify_that_why!(why, back.code, eq(want.code))
+        && verify_that_why!(why, back.slotnames, eq(want.slotnames))
+        && verify_that_why!(why, back.nargs, eq(want.nargs))
+        && verify_that_why!(why, back.isva, eq(want.isva))
+        && verify_that_why!(why, back.site, eq(want.site))
+        && verify_that_why!(why, kept, eq(verdict))
+}
+
+/// Whether every code in `codes` round-trips.
+pub fn all_round_trip(codes: Vec<CodeInfo>, why: &mut Text) -> bool {
+    let mut ok = true;
+    for ci in codes {
+        ok = ok && round_trips(ci, why);
+    }
+    ok
+}
+
+/// How many codes the files' programs lower to, all told.
+pub fn count_codes(files: &[(&[u8], &[u8])]) -> usize {
+    let mut n: usize = 0;
+    for f in files {
+        let (_, source) = *f;
+        n = n.saturating_add(lowered(source).len());
+    }
+    n
+}
+
+/// A corpus program's lowered code round-trips; the expected output is not read.
+pub struct RoundTrips;
+
+impl Checker for RoundTrips {
+    fn agrees(&self, _path: &[u8], source: &[u8], _expected: &[u8], why: &mut Text) -> bool {
+        all_round_trip(lowered(source), why)
+    }
+}
+
+/// A generated program (`lower_testing::program`) lowers to code, and all of it round-trips.
+pub struct LoweredRoundTrips;
+
+impl Property for LoweredRoundTrips {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let src = program(c);
+        let shown = quoted(&src);
+        note!(why, shown);
+        let codes = lowered(&src);
+        verify_that_why!(why, codes.len() > 0, eq(true)) && all_round_trip(codes, why)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{count_codes, LoweredRoundTrips, RoundTrips};
+    use check::{check_pure, Config};
+    use corpus::run;
+    use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+    use run_files::FILES;
+    use testkit::Recorder;
+
+    /// Every program of the run corpus: its lowered code round-trips.
+    #[test]
+    #[partial]
+    fn the_run_corpus_round_trips() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run(b"run", FILES, b".jl", b".out", b"", &RoundTrips, &mut recorder);
+        recorder.finish()
+    }
+
+    /// The corpus is no empty check: most of its programs lower to code.
+    #[test]
+    #[partial]
+    fn the_corpus_lowers() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            let codes = count_codes(FILES);
+            expect_that_pure!(log, codes > 300, eq(true));
+            Ok(())
+        }).finish()
+    }
+
+    /// Generated programs: their lowered code round-trips.
+    #[test]
+    #[partial]
+    fn generated_programs_round_trip() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            check_pure(b"lowered_round_trips", &LoweredRoundTrips, Config { cases: 2000, seed: 1 }, log);
+            Ok(())
+        }).finish()
+    }
+}

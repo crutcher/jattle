@@ -1,0 +1,86 @@
+-- The compiler stage's IR (RFC 13, #1690, design A): a parallel IR that starts as `ir`'s `CodeInfo`
+-- and grows kinds of its own. `XStmt` holds every Julia statement as it is (`julia`); a new kind (the
+-- first, `tail_call`, in #1696) is a constructor of `XStmt` only, so `ir` and lowering never see one.
+-- `embed` brings lowering's `CodeInfo` in, as Julia's `inflate_ir` brings it into `IRCode`; `erase`
+-- takes code back to `CodeInfo`, keeping each statement's Julia meaning, as `replace_code_newstyle!`.
+-- Lemmas that other crates import are in ../lemmas, listed in Lemmas.antt.
+pub mod Allows
+pub mod Lemmas
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option
+from Rattle.ir.specs use Stmt, CodeInfo
+use Rattle.ir.specs as ir
+from std.Logic use inl, ◌⊎◌
+
+-- A statement of the stage's IR: today only a Julia statement, as lowering made it.
+pub data XStmt : Type 0 where
+  julia : Stmt → XStmt
+
+-- The stage's code: its statements, and `CodeInfo`'s other fields as they are.
+pub record XCode : Type 0 where
+  pub code : List XStmt
+  pub slotnames : List (List ℕ)
+  pub nargs : ℕ
+  pub isva : Bool
+  pub site : Option ℕ
+
+-- ---- From CodeInfo
+
+abbrev pub embed_code : List Stmt → List XStmt
+embed_code [] = []
+embed_code (s ∷ rest) = julia s ∷ embed_code rest
+
+-- Lowering's code in the stage's IR: each statement as `julia`, the other fields copied.
+abbrev pub embed : CodeInfo → XCode
+embed c = record {
+  code = embed_code (CodeInfo.code c);
+  slotnames = CodeInfo.slotnames c;
+  nargs = CodeInfo.nargs c;
+  isva = CodeInfo.isva c;
+  site = CodeInfo.site c;
+}
+
+-- ---- Back to CodeInfo
+
+-- A statement's Julia meaning: a Julia statement is itself.
+abbrev pub erase_stmt : XStmt → Stmt
+erase_stmt (julia s) = s
+
+abbrev pub erase_code : List XStmt → List Stmt
+erase_code [] = []
+erase_code (s ∷ rest) = erase_stmt s ∷ erase_code rest
+
+abbrev pub erase : XCode → CodeInfo
+erase x = record {
+  code = erase_code (XCode.code x);
+  slotnames = XCode.slotnames x;
+  nargs = XCode.nargs x;
+  isva = XCode.isva x;
+  site = XCode.site x;
+}
+
+-- ---- The Julia subset: code with no kind of the stage's own, where `erase` undoes nothing
+
+abbrev pub is_julia : XStmt → Bool
+is_julia (julia s) = true
+
+abbrev pub julia_code : List XStmt → Bool
+julia_code [] = true
+julia_code (s ∷ rest) = is_julia s && julia_code rest
+
+abbrev pub julia_only : XCode → Bool
+julia_only x = julia_code (XCode.code x)
+
+-- ---- Well-formedness: `ir`'s, of the erased code
+
+-- Well formed: the erased code is, by `ir.well_formed` (slots, labels, dominating SSA uses, a final
+-- terminator). A kind of the stage's own adds its own condition beside this one.
+abbrev pub well_formed : XCode → Bool
+well_formed x = ir.well_formed (erase x)
+
+-- ---- The fields of each, for derived `PartialEq` (tests compare code with `expect`'s `eq`)
+
+abbrev pub XStmt-fields : XStmt → (Stmt × Unit {0}) ⊎ ⊥
+XStmt-fields (julia s) = inl (s, tt)
