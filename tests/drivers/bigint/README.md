@@ -17,7 +17,8 @@ printf 'add -ff 1\ndiv 7 0\n' | bazel-bin/tests/drivers/bigint/bigint_driver
 - **Input:** one operation a line, `op a b`, with signed operands in hex (`-1f`). Blank lines are
   skipped. A missing operand reads as 0. `pow`, `shl` and `shr` take the lowest 64 bits of `b`'s
   magnitude as a word; `totext` and `fromtext` take a base, read so too.
-  The operations are those of `CRATES["bigint"]` in `difftest.py` and of
+  The operations are those of `CRATE` in
+  [`tools/typescript/lib/difftest_gens/bigint.ts`](../../../tools/typescript/lib/difftest_gens/bigint.ts) and of
   [`tools/julia/difftest/bigint.jl`](../../../tools/julia/difftest/bigint.jl).
 - **Output:** one line for each operation: an integer in signed hex, `1` or `0` for `lt` and `eq`,
   `none` where `BigInt` gives `None`, `unknown` for an operation it doesn't know, or `malformed`
@@ -61,5 +62,5 @@ printf 'add -ff 1\ndiv 7 0\n' | bazel-bin/tests/drivers/bigint/bigint_driver
 - **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
   `crates/math/bigint/`, `tools/typescript/src/difftest.ts` or its oracle (`tools/julia/difftest/`) changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`)
   isn't on the PATH ([PITFALLS.md](../../../docs/PITFALLS.md)).
-- **The operation tables:** `tools/python/difftest_test.py` checks that the operations this driver names
-  are those of `difftest.py` and of `bigint.jl`.
+- **The operation tables:** `tools/typescript/src/difftest_gens.test.ts` checks that the operations this
+  driver names are those of `bigint.ts` and of `bigint.jl`.
