@@ -29,10 +29,10 @@ from Rattle.types.specs.Atoms use Declared as DeclaredIn
 from Rattle.types.specs.Lemmas.Sets use DeclsOk
 from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
 from Rattle.types.specs.GSets use memA, memG, memG_node, in_all, anyG, eachG, allG, each_thenG, sameG, param_eqG, params_eqG,
-    sat, occurs, occ_node, occ_list, occ_args, occ_arg, occ_add, close_at, fail_a, step_opt, memOpen, UniqueInstances
+    sat, occurs, occ_node, occ_list, occ_args, occ_arg, occ_add, close_at, fail_a, step_opt, memOpen, UniqueInstances, tfree, tcov
 from Rattle.types.specs.GStore use as_step
 from Rattle.types.specs.GMatch use in_bv
-from Rattle.types.specs.Lemmas.GSets use Iff, Same, same-refl-n, same-trans-n, keeps-close, keeps-fail, bind-done, close-means
+from Rattle.types.specs.Lemmas.GSets use Iff, Same, same-refl-n, same-trans-n, keeps-close, keeps-fail, bind-done, close-means, close-back
 from Rattle.types.specs.Lemmas.GMatch use Keeps_promise
 from Rattle.types.specs.Lemmas.GSearch use search-ok
 use Rattle.types.specs.GSearch as sse
@@ -312,14 +312,22 @@ pub keeps-unode : (ds : List Decl) (g : List gstore-GNode) (f : ℕ) (σ : List 
     → Keeps Same (sse.upper_node (λ σ2 h2. sse.upper_at Find f ds g σ2 h2) Find f ds g σ h n)
 keeps-unode ds g f σ h ih (All x l u b) =
   let R : List ℕ → ℕ → St (List Node) ⊤ ℕ = λ σ2 h2. sse.upper_at Find f ds g σ2 h2 in
+  keeps-cond (tfree f g u && tcov f g l) (bind (close_at Find f ds g σ u) (λ cu. cond (eqb (occurs f g b 0 false).1 0) (R (cu ∷ σ) b)
+    (bind (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a)))) fail_a (
   keeps-bind Same same-refl-n same-trans-n (close_at Find f ds g σ u)
     (λ cu. cond (eqb (occurs f g b 0 false).1 0) (R (cu ∷ σ) b) (bind (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a)))
     (keeps-close ds g σ f u)
     (λ cu. keeps-cond (eqb (occurs f g b 0 false).1 0) (R (cu ∷ σ) b) (bind (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a))
       (ih (cu ∷ σ) b)
       (keeps-bind Same same-refl-n same-trans-n (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a) (keeps-close ds g σ f l)
-        (λ cl. keeps-cond (eqb cl cu) (R (cu ∷ σ) b) fail_a (ih (cu ∷ σ) b) keeps-fail)))
-keeps-unode ds g f σ h ih n = keeps-close ds g σ (suc f) h
+        (λ cl. keeps-cond (eqb cl cu) (R (cu ∷ σ) b) fail_a (ih (cu ∷ σ) b) keeps-fail)))) keeps-fail
+keeps-unode ds g f σ h ih n = keeps-cond (tfree (suc f) g h) (close_at Find (suc f) ds g σ h) fail_a (keeps-close ds g σ (suc f) h) keeps-fail
+
+-- A step guarded by `cond` that fails otherwise, done: the guard held and the step was done.
+pub cond-fail-done : (c : Bool) (X : St (List Node) ⊤ ℕ) (st : List Node) (d : ℕ) (st2 : List Node)
+    → cond c X fail_a st ≡ (done d, st2) → (c ≡ true) × (X st ≡ (done d, st2))
+cond-fail-done true X st d st2 e = (refl, e)
+cond-fail-done false X st d st2 e = absurd (grind (e))
 
 pub keeps-upper : (ds : List Decl) (g : List gstore-GNode) (f : ℕ) (σ : List ℕ) (h : ℕ) → Keeps Same (sse.upper_at Find f ds g σ h)
 keeps-upper ds g zero σ h s = refl
@@ -353,8 +361,13 @@ pub upper-node-means : (st : List Node) (ds : List Decl) (g : List gstore-GNode)
     → (σ : List ℕ) (h c : ℕ) (n : gstore-GNode) → get_elem? g h ≡ some n
     → sse.upper_node (λ σ2 h2. sse.upper_at Find f ds g σ2 h2) Find f ds g σ h n st ≡ (done c, st)
     → (v : Value) → valid ds v ≡ true → memG (suc f) st ds g ρ σ v h → memA st ds v c ≡ true
-upper-node-means st ds g ρ wf ok dc ui f ih σ h c (All x l u b) at e v vv m0 =
+upper-node-means st ds g ρ wf ok dc ui f ih σ h c (All x l u b) at e0 v vv m0 =
   let R : List ℕ → ℕ → St (List Node) ⊤ ℕ = λ σ2 h2. sse.upper_at Find f ds g σ2 h2 in
+  let cd = cond-fail-done (tfree f g u && tcov f g l) (bind (close_at Find f ds g σ u) (λ cu. cond (eqb (occurs f g b 0 false).1 0) (R (cu ∷ σ) b)
+    (bind (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a)))) st c st e0 in
+  let tu : tfree f g u ≡ true = and-l (tfree f g u) (tcov f g l) cd.0 in
+  let tl : tcov f g l ≡ true = and-r (tfree f g u) (tcov f g l) cd.0 in
+  let e = cd.1 in
   let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
   let unf : memG (suc f) st ds g ρ σ v h ≡ memG_node M st ds g ρ σ v (All x l u b) =
     ap (λ q. elim q [ | some n ↦ memG_node M st ds g ρ σ v n | none ↦ ⊥ ]) at in
@@ -363,7 +376,7 @@ upper-node-means st ds g ρ wf ok dc ui f ih σ h c (All x l u b) at e v vv m0 =
     (bind (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a)) in
   let bd = bind-done (close_at Find f ds g σ u) K st st c (keeps-close ds g σ f u) e in
   let cu = bd.0 in
-  let mu = close-means st ds g ρ σ wf ok dc ui f u cu bd.1 in
+  let mu = close-means st ds g ρ σ wf ok dc ui f u cu tu bd.1 in
   let up : (w : Value) → valid ds w ≡ true → memA st ds w m.0 ≡ true → memA st ds w cu ≡ true =
     λ w vw mt. (mu w vw).0 (m.3 w vw mt) in
   elim (dec (eqb (occurs f g b 0 false).1 0)) [
@@ -374,19 +387,20 @@ upper-node-means st ds g ρ wf ok dc ui f ih σ h c (All x l u b) at e v vv m0 =
     | inr n0 ↦
       let r1 : bind (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a) st ≡ (done c, st) = grind (bd.2, n0) in
       let bl = bind-done (close_at Find f ds g σ l) (λ cl. cond (eqb cl cu) (R (cu ∷ σ) b) fail_a) st st c (keeps-close ds g σ f l) r1 in
-      let ml = close-means st ds g ρ σ wf ok dc ui f l bl.0 bl.1 in
+      let ml = close-back st ds g ρ σ wf ok dc ui f l bl.0 tl bl.1 in
       elim (dec (eqb bl.0 cu)) [
         | inl q ↦
           let r : R (cu ∷ σ) b st ≡ (done c, st) = grind (bl.2, q) in
           let lc : bl.0 ≡ cu = grind (q) in
           let same : SameAt st ds (m.0 ∷ σ) (cu ∷ σ) 0 =
-            λ w vw. (up w vw, λ mc. m.2 w vw ((ml w vw).1 (subst (λ k. memA st ds w k ≡ true) (sym lc) mc))) in
+            λ w vw. (up w vw, λ mc. m.2 w vw (ml w vw (subst (λ k. memA st ds w k ≡ true) (sym lc) mc))) in
           ih (cu ∷ σ) b c r v vv (moves f st ds g ρ (m.0 ∷ σ) (cu ∷ σ) 0 b v vv (agree-head m.0 cu σ) (inr same) m.5)
         | inr q ↦ absurd (grind (bl.2, q))
       ]
   ]
 upper-node-means st ds g ρ wf ok dc ui f ih σ h c n at e v vv m0 =
-  (close-means st ds g ρ σ wf ok dc ui (suc f) h c e v vv).0 m0
+  let cd = cond-fail-done (tfree (suc f) g h) (close_at Find (suc f) ds g σ h) st c st e in
+  (close-means st ds g ρ σ wf ok dc ui (suc f) h c cd.0 cd.1 v vv).0 m0
 
 -- The meaning, by the fuel.
 pub upper-means : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
