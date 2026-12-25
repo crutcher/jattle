@@ -14,6 +14,7 @@ use types::{intern, Decl, Node};
 use base::print;
 use lexer::scan::same;
 use crate::define;
+use crate::store::{lost, Store};
 use types::subtype::is_subtype;
 use types::type_of::{lookup_type, type_kind, typeof_value};
 
@@ -632,19 +633,21 @@ fn is_any(store: &[Node], h: u32) -> bool
 }
 
 /// Cell `c`'s field `k` (`rf.cell_field`, #740).
-fn cell_field(h: &[Cell], c: u32, k: usize) -> Outcome
+fn cell_field(h: &Store, c: u32, k: usize) -> Outcome
     ensures { result ≡ rf.cell_field h.now c k }
 {
-    if (c as usize) < h.len() {
-        if k < h[c as usize].fields.len() {
-            return Outcome::Ok(h[c as usize].fields[k].clone());
-        }
+    let Some(i) = h.place(c) else {
+        lost(c);
+        return Outcome::Thrown(Exception::Unsupported)
+    };
+    if k < h.cells[i].fields.len() {
+        return Outcome::Ok(h.cells[i].fields[k].clone());
     }
     Outcome::Thrown(Exception::Unsupported)
 }
 
 /// `getproperty(v, :x)` with the heap (`rf.getprop`, #740): a mutable instance's field from its cell.
-fn getprop(v: &Value, w: &Value, ds: &Defs, h: &[Cell]) -> Outcome
+fn getprop(v: &Value, w: &Value, ds: &Defs, h: &Store) -> Outcome
     ensures { result ≡ rf.getprop v.now w.now ds.now h.now }
 {
     if let (Value::Ref(d, c, n), Value::Symbol(x)) = (v, w) {
@@ -725,7 +728,7 @@ fn field_value(ds: &mut Defs, d: u32, k: usize, v: &Value) -> Outcome
 
 /// `setproperty!(u, :x, v)` (`rf.setprop`, #740): a mutable instance's field set in its cell to what it
 /// stores for `v` (`field_value`), its value.
-fn setprop(u: &Value, w: &Value, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+fn setprop(u: &Value, w: &Value, v: &Value, ds: &mut Defs, h: &mut Store) -> Outcome
     ensures { result ≡ (rf.setprop u.now w.now v.now ds.old h.old).0 }
     ensures defs { ds.new ≡ (rf.setprop u.now w.now v.now ds.old h.old).1.0 }
     ensures heap { h.new ≡ (rf.setprop u.now w.now v.now ds.old h.old).1.1 }
@@ -738,12 +741,12 @@ fn setprop(u: &Value, w: &Value, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) ->
                     Outcome::Ok(y) => y,
                     Outcome::Thrown(e) => return Outcome::Thrown(e),
                 };
-                let i = *c as usize;
-                if i >= h.len() {
-                    return Outcome::Thrown(Exception::Unsupported);
-                }
-                let cell = Cell { decl: h[i].decl, name: copy_bytes(&h[i].name), fields: set_value(&h[i].fields, k, &stored) };
-                h[i] = cell;
+                let Some(i) = h.place(*c) else {
+                    lost(*c);
+                    return Outcome::Thrown(Exception::Unsupported)
+                };
+                let cell = Cell { decl: h.cells[i].decl, name: copy_bytes(&h.cells[i].name), fields: set_value(&h.cells[i].fields, k, &stored) };
+                h.cells[i] = cell;
                 Outcome::Ok(stored)
             }
             None => Outcome::Thrown(Exception::FieldError(Box::new(copy_bytes(n)), Box::new(copy_bytes(x)), Box::new(fs))),
@@ -756,7 +759,7 @@ fn setprop(u: &Value, w: &Value, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) ->
 }
 
 /// A process operation on the definitions `ds` and the heap `h` (`rf.call_process`).
-pub fn call_process(n: &[u8], vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+pub fn call_process(n: &[u8], vs: &[Value], ds: &mut Defs, h: &mut Store) -> Outcome
     ensures { result ≡ (rf.call_process n.now vs.now ds.old h.old).0 }
     ensures defs { ds.new ≡ (rf.call_process n.now vs.now ds.old h.old).1.0 }
     ensures heap { h.new ≡ (rf.call_process n.now vs.now ds.old h.old).1.1 }
@@ -856,7 +859,7 @@ fn inside<'a>(v: &'a Value, up: &[&'a Value]) -> Vec<&'a Value>
 
 /// A value with its mutable instances read from the heap as immutable ones (`rf.materialize`, #740), and
 /// `circular` for one met again inside itself (#836).
-fn materialize(f: u64, h: &[Cell], up: &[&Value], v: &Value) -> Option<Value>
+fn materialize(f: u64, h: &Store, up: &[&Value], v: &Value) -> Option<Value>
     ensures { result ≡ rf.materialize f h.now (rf.looked up.now) v.now }
 {
     if f == 0 {
@@ -867,10 +870,11 @@ fn materialize(f: u64, h: &[Cell], up: &[&Value], v: &Value) -> Option<Value>
             if let Some(k) = levels_up(v, up) {
                 return Some(circular(n, k));
             }
-            if (*c as usize) >= h.len() {
-                return None;
-            }
-            match materialize_all(f - 1, h, &inside(v, up), &h[*c as usize].fields) {
+            let Some(i) = h.place(*c) else {
+                lost(*c);
+                return None
+            };
+            match materialize_all(f - 1, h, &inside(v, up), &h.cells[i].fields) {
                 Some(ws) => Some(Value::Instance(*d, Box::new(copy_bytes(n)), Box::new(Value::Tuple(ws)))),
                 None => None,
             }
@@ -898,7 +902,7 @@ fn materialize(f: u64, h: &[Cell], up: &[&Value], v: &Value) -> Option<Value>
 }
 
 /// Each value materialized (`rf.materialize_all`).
-pub fn materialize_all(f: u64, h: &[Cell], up: &[&Value], vs: &[Value]) -> Option<Vec<Value>>
+pub fn materialize_all(f: u64, h: &Store, up: &[&Value], vs: &[Value]) -> Option<Vec<Value>>
     ensures { result ≡ rf.materialize_all f h.now (rf.looked up.now) vs.now }
 {
     if vs.len() == 0 {
