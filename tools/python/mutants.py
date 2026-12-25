@@ -7,6 +7,7 @@
     tools/python/mutants.py nat --all --list           list them all, and build none
     tools/python/mutants.py nat --check-known          check the known-survivors list, and build nothing
     tools/python/mutants.py --changed origin/main      presubmit's sample: a few mutants of each crate changed
+    tools/python/mutants.py syntax_matchers --all      a library nested in another crate's directory (#1709)
 
 It makes small changes to the crate's code, one at a time (a comparison, an operator, a negation, a
 literal, a deleted statement), and checks each: `bazel build //crates/GROUP/NAME:NAME`, then the crate's tests
@@ -35,6 +36,7 @@ mutant that is killed now, or one that timed out, is a note. `tools/python/mutan
 """
 
 import argparse
+import functools
 import pathlib
 import random
 import re
@@ -44,7 +46,8 @@ import time
 
 from plant import Planting, PlantError
 from toolkit import ROOT
-from crate_dirs import crate_dirs, crate_path, label
+from crate_dirs import crate_dirs
+from crate_dirs import crates
 
 # (name, pattern, replacement). A pattern matches within one line of code. Each match is one mutant.
 OPERATORS = [
@@ -183,17 +186,56 @@ def known_path_of(name):
     return ROOT / "tests/mutants" / f"{name}.txt"
 
 
+@functools.lru_cache(maxsize=None)
+def library_dirs():
+    """Every library this tool can run, name → directory: the top-level crates (crate_dirs), and a
+    library nested in another's directory (#1709), such as `crates/verne/syntax/matchers`, by its
+    target's name when no other package has that name and it isn't a top-level crate's."""
+    tops = crate_dirs()
+    top_dirs = {str(d) for d in tops.values()}
+    nested = [(pathlib.PurePosixPath(str(pkg)), name) for pkg, name in crates() if str(pkg) not in top_dirs]
+    counts = {}
+    for _, name in nested:
+        counts[name] = counts.get(name, 0) + 1
+    out = dict(tops)
+    for pkg, name in nested:
+        if name not in tops and counts[name] == 1:
+            out[name] = pkg
+    return out
+
+
+def library_of(arg, dirs):
+    """The library NAME, or the one whose package is the path ARG: its name. An error names the choices."""
+    arg = arg.rstrip("/")
+    if arg in dirs:
+        return arg
+    for name, d in dirs.items():
+        if str(d) == arg:
+            return name
+    sys.exit(f"error: no library named {arg}: give a crate's name (as in crates/GROUP/NAME), a nested library's "
+             f"target name (syntax_matchers), or its package's path")
+
+
+def sampled_dirs(dirs):
+    """The libraries presubmit's sample maps a change to: every top-level crate, and a nested library
+    once it has a recorded run (its known-survivors file). Before that, a change under it counts for
+    the crate around it, as it did before #1709."""
+    tops = crate_dirs()
+    return {name: d for name, d in dirs.items() if name in tops or known_path_of(name).exists()}
+
+
 def changed_crates(paths, dirs):
-    """The crates that `paths` (relative to the root) touch: a file under the crate's directory, or
-    its known-survivors file. `dirs` is crate_dirs(): name → directory."""
+    """The libraries that `paths` (relative to the root) touch: a file under the library's directory
+    (the innermost, for a nested one), or its known-survivors file. `dirs` is name → directory."""
     out = set()
+    deepest = sorted(dirs.items(), key=lambda item: len(pathlib.PurePosixPath(str(item[1])).parts), reverse=True)
     for path in paths:
         p = pathlib.PurePosixPath(path)
         if p.parent == pathlib.PurePosixPath("tests/mutants") and p.suffix == ".txt" and p.stem in dirs:
             out.add(p.stem)
             continue
-        for name, d in dirs.items():
-            if d in p.parents:
+        for name, d in deepest:
+            if pathlib.PurePosixPath(str(d)) in p.parents:
                 out.add(name)
                 break
     return sorted(out)
@@ -206,8 +248,18 @@ def changed_paths(base):
     return done.stdout.split()
 
 
+def crate_path(name):
+    """A library's directory relative to the root, as text."""
+    return str(library_dirs()[name])
+
+
+def label(name):
+    """A library's target: `//crates/math/nat:nat`, `//crates/verne/syntax/matchers:syntax_matchers`."""
+    return f"//{crate_path(name)}:{name}"
+
+
 def crate_tests(name):
-    """Every test target under the crate's directory."""
+    """Every test target under the library's directory."""
     done = subprocess.run(["bazel", "query", f"tests(//{crate_path(name)}/...)"], cwd=ROOT, capture_output=True, text=True)
     return [t for t in done.stdout.split() if t.startswith("//")]
 
@@ -217,9 +269,9 @@ def build(target, timeout, tests=()):
     too long."""
     for command in [["bazel", "build", target]] + ([["bazel", "test", *tests]] if tests else []):
         try:
-            # errors="replace": a mutant can make a test print bytes that aren't UTF-8 (a show mutant did
-            # in batch B27's presubmit), and only the exit status is read here.
-            done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, errors="replace", timeout=timeout)
+            # Only the exit status counts. Bytes, not text: a test may print bytes that aren't UTF-8
+            # (syntax_matchers' do), which a text decode refused, ending the run.
+            done = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return "timeout"
         if done.returncode != 0:
@@ -317,7 +369,7 @@ def sample_changed(args):
         commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
         seed = commit_seed(commit)
     count = args.count if args.count is not None else 4
-    names = changed_crates(changed_paths(args.changed), crate_dirs())
+    names = changed_crates(changed_paths(args.changed), sampled_dirs(library_dirs()))
     if not names:
         print(f"no crate changed since {args.changed}")
         return 0
@@ -396,7 +448,7 @@ def main():
         return sample_changed(args)
     if not args.crate:
         ap.error("give a crate, or --changed BASE")
-    name = args.crate.rstrip("/").rsplit("/", 1)[-1]
+    name = library_of(args.crate, library_dirs())
     crate_dir, paths, lines_of, rel, mutants = prepare(name, args.file, args.only_fn)
     target = label(name)
     known_path = pathlib.Path(args.known) if args.known else known_path_of(name)
