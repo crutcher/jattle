@@ -1471,8 +1471,9 @@ fn runs_docstrings() -> u8
 }
 
 /// Annotation macros (#2077): a definition or an expression they annotate is kept, a hint alone is
-/// `nothing`, and a parameter under `@nospecialize` or `@specialize` is the parameter. `@boundscheck`,
-/// what Julia refuses to expand, and a macro `Main` doesn't see by a bare name stay refused.
+/// `nothing`, and a parameter under `@nospecialize` or `@specialize` is the parameter. `@boundscheck`'s
+/// block always runs, and `Base.@_boundscheck` is `true`. What Julia refuses to expand, and a macro `Main`
+/// doesn't see by a bare name, stay refused.
 #[test]
 #[partial]
 fn runs_annotations() -> u8
@@ -1519,9 +1520,26 @@ fn runs_annotations() -> u8
         expect_that_pure!(log, run_defs(b"l = (@nospecialize(x), y) -> x + y\nl(2, 1)\n"), eq(ran(3)));
         // A docstring on an annotated definition.
         expect_that_pure!(log, run_defs(b"\"doc\"\n@inline f(x) = 7\nf(0)\n"), eq(ran(7)));
-        // Refused: `@boundscheck`, whose block runs or not by inlining, and what Julia can't expand.
-        expect_that_pure!(log, run_defs(b"@boundscheck 1\n"), eq(refused()));
-        expect_that_pure!(log, run_defs(b"Base.@_boundscheck\n"), eq(refused()));
+        // `@boundscheck blk` is `blk`, the check always on (the maintainer's answer B), and
+        // `Base.@_boundscheck` is `true`; checked against rc1.
+        expect_that_pure!(log, run_defs(b"@boundscheck 3\n"), eq(ran(3)));
+        expect_that_pure!(log, run_defs(b"g(x) = (@boundscheck println(\"checked\"); x)\ng(1)\n"),
+            eq(Some((Run::returned(Value::Int(1)), b"checked\n".to_vec()))));
+        expect_that_pure!(log, run_defs(b"q(x) = @boundscheck begin\n  y = x + 1\n  y * 2\nend\nq(1)\n"), eq(ran(4)));
+        expect_that_pure!(log, run_defs(b"@noinline nb(x) = (@boundscheck println(\"nb\"); x)\nf2() = @inbounds nb(5)\nf2()\n"),
+            eq(Some((Run::returned(Value::Int(5)), b"nb\n".to_vec()))));
+        expect_that_pure!(log, run_defs(b"Base.@_boundscheck\n"), eq(Some((Run::returned(Value::Bool(true)), Vec::new()))));
+        expect_that_pure!(log, run_defs(b"m() = Base.@_boundscheck\nm()\n"), eq(Some((Run::returned(Value::Bool(true)), Vec::new()))));
+        // Refused: what Julia can't expand, and a macro `Main` doesn't see bare.
+        expect_that_pure!(log, run_defs(b"@boundscheck\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"@boundscheck 1 2\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"Base.@_boundscheck 1\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"@_boundscheck\n"), eq(refused()));
+        // A docstring on a definition under `@inbounds` or `@boundscheck`, which expand to a block or an
+        // `if` that rc1's `Docs` can't document ("cannot document the following expression").
+        expect_that_pure!(log, run_defs(b"\"doc\"\n@boundscheck f(x) = 1\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"\"doc\"\n@inbounds f(x) = 1\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"\"doc\"\n@inline @boundscheck f(x) = 1\n"), eq(refused()));
         expect_that_pure!(log, run_defs(b"@propagate_inbounds h(x) = 1\n"), eq(refused()));
         expect_that_pure!(log, run_defs(b"Base.@constprop :wrong f(x) = 1\n"), eq(refused()));
         expect_that_pure!(log, run_defs(b"Base.@propagate_inbounds (1, 2)\n"), eq(refused()));

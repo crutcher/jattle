@@ -70,6 +70,10 @@ desugaring drops them:
   `function f end`), as 1.14's JuliaLowering `annotate_meta` does.
 - `@inbounds x` is `x`: Verne always checks bounds, so it differs only where Julia's answer is
   undefined.
+- `@boundscheck blk` is `blk`, and `Base.@_boundscheck` is `true` (the maintainer's answer B): the
+  check always runs. Julia runs it too, except in code it inlines under a caller's `@inbounds`, where
+  it may skip it. Verne inlines nothing, so a program that depends on that skip differs from Julia,
+  and only where Julia's answer would have been undefined.
 - `Base.@propagate_inbounds`, `Base.@nospecializeinfer`, `Base.@constprop s` and
   `Base.@assume_effects e…` keep the definition. `@assume_effects` also keeps a call site's expression.
 - A hint alone gives `nothing`, as a `meta` statement's value: `@inline`, `@nospecialize x` in a body,
@@ -79,7 +83,6 @@ desugaring drops them:
   `@nospecialize(x = v)` has a default.
 
 Some cases stay the macro call and are refused:
-- `@boundscheck`, because whether its block runs depends on inlining;
 - what Julia refuses to expand (`Base.@constprop :wrong`, `@inbounds` with no argument);
 - a macro that `Base` doesn't export, written without `Base.` (`@propagate_inbounds`), which `Main`
   doesn't see.
