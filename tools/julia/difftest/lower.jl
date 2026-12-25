@@ -92,7 +92,7 @@ function scopes(known, t)
     "L:" * join(slots, ",") * " W:" * join(warns, ",") * " E:-"
 end
 
-# ---- `ir`: each top-level statement's lowered code, for tools/python/ir_parity.py (#368)
+# ---- `ir`: each top-level statement's lowered code, for tools/typescript/src/ir_parity.ts (#368)
 
 # An operand as `ir`'s `Show` writes one (crates/verne/ir): `%3`, `_1`, `Main.x` (the program's
 # module is `Main`), `Int64(0x1)`, `:k`. What verne has no form for is written so that it can't equal
@@ -206,6 +206,6 @@ const OPS = Dict(
     "types" => run,
     # The machine's run (#921): Verne runs it by its other evaluator; Julia, as any program.
     "mrun" => run,
-    # Not one of difftest.py's operations: tools/python/ir_parity.py's (#368).
+    # Not one of difftest.py's operations: tools/typescript/src/ir_parity.ts's (#368).
     "ir" => ir,
 )

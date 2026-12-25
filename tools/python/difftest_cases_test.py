@@ -55,7 +55,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(case.split("\t")[0], "add 0 0")
 
     def test_ir_gives_ir_paritys_programs(self):
-        # ir_parity.py's own loop, before its port (#1967).
+        # ir_parity.py's own loop, before its port to ir_parity.ts (#1967).
         rng, want = random.Random(7), []
         for _ in range(40):
             c = Choices(rng=rng)

@@ -1,5 +1,5 @@
-"""Tests of tools/python/difftest.py: choices, generators, the operation tables, and running a driver, with
-no Julia. The engine's (shrinking, refusals, the tally) are tools/typescript/src/difftest.test.ts's (#1948).
+"""Tests of tools/python/difftest.py: choices, generators and the operation tables, with no driver or Julia.
+The engine's (running, shrinking, refusals, the tally) are tools/typescript/src/difftest.test.ts's (#1948).
 
     python3 -m unittest discover -s tools/python -p '*_test.py'
 """
@@ -64,7 +64,7 @@ class LineTest(unittest.TestCase):
 
 # Driver operations that difftest.py doesn't run. `lower`'s `premises` checks Verne's own state, with no
 # Julia oracle: the load checks of the store premises on what a program leaves (#1313). Its `ir`, with
-# lower.jl's, is ir_parity.py's, which measures how far the two differ and never requires them equal (#368). `unicode`'s
+# lower.jl's, is tools/typescript/src/ir_parity.ts's, which measures how far the two differ and never requires them equal (#368). `unicode`'s
 # `runs` is tools/shell/unicode_check.sh's, which compares every code point (#1452).
 NOT_DIFFTESTED = {"lower": {"premises", "ir"}, "unicode": {"runs"}}
 
@@ -309,30 +309,6 @@ class ProgramsTest(unittest.TestCase):
             c = Choices(given=[])
             self.assertGreater(difftest.GENERATORS[name](c), 0)
             self.assertLess(len(c.made), 40, name)
-
-
-class TimeLimitTest(unittest.TestCase):
-    """A slow case is answered as too slow, and the rest of its chunk still answered (#622)."""
-
-    def test_a_slow_case_is_set_apart(self):
-        with tempfile.TemporaryDirectory() as d:
-            fake = os.path.join(d, "driver")
-            with open(fake, "w") as f:
-                f.write("#!/bin/sh\nwhile read -r op x; do\n"
-                        "  if [ \"$op\" = slow ]; then sleep 30; fi\n  echo \"$op $x\"\ndone\n")
-            os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
-            difftest.CRATES["fake"] = {"binary": fake}
-            saved = difftest.CHUNK_PATIENCE[0], difftest.CASE_PATIENCE[0], difftest.CHUNK
-            difftest.CHUNK_PATIENCE[0], difftest.CASE_PATIENCE[0], difftest.CHUNK = 2.0, 1.0, 3
-            try:
-                lines = ["a 1", "b 2", "slow 3", "c 4", "d 5"]
-                start = time.monotonic()
-                got = difftest.run_driver("fake", lines)
-                self.assertEqual(got, ["a 1", "b 2", difftest.TOO_SLOW, "c 4", "d 5"])
-                self.assertLess(time.monotonic() - start, 20)
-            finally:
-                difftest.CHUNK_PATIENCE[0], difftest.CASE_PATIENCE[0], difftest.CHUNK = saved
-                del difftest.CRATES["fake"]
 
 
 if __name__ == "__main__":

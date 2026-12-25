@@ -30,7 +30,7 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   code (a line `slots` and its slots' names, then a statement a line, as `ir`'s `Show` writes them),
   then `body` and the code of each method the statement defines; `error` where a statement doesn't
   lower, which ends it, as an exception does. It isn't part of the difftest: it is
-  [`tools/python/ir_parity.py`](../../../../tools/python/ir_parity.py)'s, which compares it with
+  [`tools/typescript/src/ir_parity.ts`](../../../../tools/typescript/src/ir_parity.ts)'s, which compares it with
   Julia's `Meta.lower` (#368).
 - `premises T`: the program `T` (in hex) run as `run` runs it, then the load checks of `sub_env`'s store
   premises (#1313, `types::premises`) on the store and declarations it leaves. It prints `ok`, or the
